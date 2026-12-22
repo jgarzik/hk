@@ -4,15 +4,19 @@
 //! (`brd`, `scsi`) live exclusively in loadable `.ko` modules under
 //! `modules/`.
 
+pub mod bdev;
+pub mod bio;
 pub mod blk_mq;
-pub mod blkdev;
 pub mod claim;
 pub mod dio;
+pub mod flush;
+pub mod gendisk;
 pub mod genhd;
+pub mod ioprio;
 pub mod part;
 pub mod plug;
+pub mod queue;
+pub mod request;
 
-pub use blkdev::{
-    Bio, BioOp, BioSeg, BlockDevice, BlockDriver, DevId, DevMajor, DevMinor, Disk, QueueLimits,
-    RequestQueue, SECTOR_SIZE, get_blkdev, major, register_blkdev,
-};
+pub use crate::fs::chardev::DevId;
+pub use bdev::{BlockDevice, get_blkdev};

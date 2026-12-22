@@ -40,8 +40,9 @@ use super::netns::TcpNet;
 use super::recovery::{CaState, Rack};
 use super::req::{Limits, ReqState, Request};
 use super::sack::Dsack;
-use crate::mm::page_alloc::Gfp;
-use crate::mm::page_frag::PageFrag;
+pub use super::seq::Seq;
+use crate::mm::alloc::page_alloc::Gfp;
+use crate::mm::alloc::page_frag::PageFrag;
 use crate::net::mib::*;
 use crate::net::skb::{NUM_SACKS, Sacks, SkBuff, SkbHead, SkbTree};
 use crate::sync::{SoleCell, Word};
@@ -156,6 +157,8 @@ pub const MSS_DEFAULT: u32 = 536;
 pub const MSS_MIN: u32 = 48;
 /// IPv4 + TCP header bytes (no options) per segment
 pub const HDRS: u32 = 40;
+/// IPv6 + TCP header bytes (no options) per segment
+pub const HDRS6: u32 = 60;
 /// Option bytes of a timestamp on a non-SYN segment (NOP NOP TS)
 pub const TS_LEN: u32 = 12;
 /// Largest window field
@@ -375,7 +378,7 @@ pub(super) fn adv_mss(mss: u32, user_mss: u32) -> u32 {
 /// Per-connection values for opening (ISN, timestamp offset, our MSS)
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Open {
-    pub iss: u32,
+    pub iss: Seq,
     pub ts_off: u32,
     /// MSS we advertise: route MTU - 40
     pub mss: u32,
@@ -405,10 +408,10 @@ impl Default for GsoMax {
 /// block builds (the socket's are put on as it is sent)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Seg {
-    pub seq: u32,
+    pub seq: Seq,
     /// `seq` + data length + SYN + FIN
-    pub end_seq: u32,
-    pub ack: u32,
+    pub end_seq: Seq,
+    pub ack: Seq,
     pub flags: u8,
     pub wnd: u16,
     pub urg_ptr: u16,
@@ -448,7 +451,7 @@ impl Seg {
 
     /// Sequence space occupied: data plus SYN and FIN
     pub fn seq_len(&self) -> u32 {
-        self.end_seq.wrapping_sub(self.seq)
+        self.end_seq.distance(self.seq)
     }
 
     /// Payload bytes
@@ -458,9 +461,8 @@ impl Seg {
 
     /// Set `end_seq` for `len` payload bytes and the flags
     pub fn set_len(&mut self, len: u32) {
-        self.end_seq = self
-            .seq
-            .wrapping_add(len + u32::from(self.has(flags::SYN)) + u32::from(self.has(flags::FIN)));
+        self.end_seq =
+            self.seq + (len + u32::from(self.has(flags::SYN)) + u32::from(self.has(flags::FIN)));
     }
 }
 
@@ -634,22 +636,330 @@ pub(super) const TCP_URG_READ: u16 = 0x0400;
 
 /// Socket shutdown bits (same values as `net::sock`)
 pub const RCV_SHUTDOWN: u8 = 1;
-pub const SEND_SHUTDOWN: u8 = 2;
 pub const SHUTDOWN_MASK: u8 = 3;
 
-/// a before b (mod 2^32)
-pub fn before(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) < 0
+/// Active Fast Open option format carried on the SYN (Linux `syn_fastopen`
+/// + `syn_fastopen_exp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FastOpenOpt {
+    /// No Fast Open option on the SYN (e.g. `TCP_FASTOPEN_NO_COOKIE`).
+    #[default]
+    None,
+    /// Standard RFC 7413 option (kind 34).
+    Standard,
+    /// Experimental option (kind 254, magic 0xF989).
+    Experimental,
 }
 
-/// a after b (mod 2^32)
-pub fn after(a: u32, b: u32) -> bool {
-    before(b, a)
+/// Active Fast Open SYN payload lifecycle (Linux `syn_data` + `syn_data_acked`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SynData {
+    /// SYN carried no payload.
+    #[default]
+    None,
+    /// SYN carried payload data, not yet acknowledged (or retransmitted).
+    Sent,
+    /// SYN-ACK acknowledged the SYN payload.
+    Acked,
 }
 
-/// lo <= x <= hi (mod 2^32)
-pub fn between(x: u32, lo: u32, hi: u32) -> bool {
-    hi.wrapping_sub(lo) >= x.wrapping_sub(lo)
+/// Active (client-side) Fast Open state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActiveFastOpen {
+    /// Standard active open (no Fast Open).
+    #[default]
+    None,
+    /// `TCP_FASTOPEN_CONNECT` deferred the SYN to the first write
+    /// (Linux `DEFER_CONNECT`).
+    Deferred,
+    /// Fast Open SYN sent (with a Fast Open option and/or SYN data).
+    Sent { opt: FastOpenOpt, data: SynData },
+}
+
+/// Active-open handshake state (mutually exclusive with passive-open state).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActiveHandshake {
+    pub fastopen: ActiveFastOpen,
+    /// Blackhole recovery check is armed (Linux `syn_fastopen_ch`).
+    pub blackhole_check: bool,
+}
+
+/// Passive (server-side) listener child handshake state (Linux `passive`,
+/// `tp->fastopen_rsk`, and `reqsk_fastopen_remove`'s reset flag).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PassiveHandshake {
+    /// Regular 3-way handshake child (no Fast Open).
+    #[default]
+    Normal,
+    /// Fast Open child whose SYN-ACK is not yet acknowledged (in
+    /// `SYN_RECEIVED` or `FIN_WAIT_1`): already accepted, may send/receive.
+    FastOpenPending,
+    /// Fast Open child whose SYN-ACK was acknowledged normally.
+    FastOpenAcked,
+    /// Fast Open child ended by a valid RST while pending (counted for 60 s
+    /// on the listener's Fast Open queue).
+    FastOpenReset,
+}
+
+/// Mutually exclusive active vs. passive handshake role and Fast Open state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenRole {
+    /// Active open (including unopened/closed sockets and simultaneous open).
+    Active(ActiveHandshake),
+    /// Listener child (`open_req` / `fastopen_open`).
+    Passive(PassiveHandshake),
+}
+
+impl Default for OpenRole {
+    fn default() -> Self {
+        Self::Active(ActiveHandshake::default())
+    }
+}
+
+/// Structured handshake and Fast Open state for a [`TcpCb`].
+///
+/// Replaces the cluster of independent handshake/TFO booleans so impossible
+/// combinations (such as passive-TFO + active `defer_connect`, or
+/// `syn_data_acked` without `syn_data`) cannot be constructed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HandshakeState {
+    /// When our SYN or SYN-ACK last went out, us (Linux: the SYN skb's
+    /// `skb_mstamp_ns`, the request's `snt_synack`).
+    pub(super) syn_mstamp: u64,
+    /// Our SYN or SYN-ACK was retransmitted (Karn's algorithm).
+    pub(super) syn_rtx: bool,
+    /// Our SYN or SYN-ACK is not yet acknowledged (Linux: the SYN skb heads
+    /// the retransmit queue).
+    pub(super) syn_unacked: bool,
+    /// Active vs. passive open role and Fast Open lifecycle.
+    pub(super) role: OpenRole,
+}
+
+impl HandshakeState {
+    /// True if this control block is a listener's passive child (not a
+    /// simultaneous open).
+    #[inline]
+    pub const fn is_passive(&self) -> bool {
+        matches!(self.role, OpenRole::Passive(_))
+    }
+
+    /// True if this is a passive Fast Open child whose SYN-ACK has not yet
+    /// been acknowledged (Linux `tp->fastopen_rsk`).
+    #[inline]
+    pub const fn is_passive_tfo(&self) -> bool {
+        matches!(
+            self.role,
+            OpenRole::Passive(PassiveHandshake::FastOpenPending)
+        )
+    }
+
+    /// True if a passive Fast Open child was ended by a valid RST while
+    /// pending (Linux `reqsk_fastopen_remove`'s reset path).
+    #[inline]
+    pub const fn is_tfo_reset(&self) -> bool {
+        matches!(
+            self.role,
+            OpenRole::Passive(PassiveHandshake::FastOpenReset)
+        )
+    }
+
+    /// True if `TCP_FASTOPEN_CONNECT` deferred the SYN to the first write
+    /// (Linux `DEFER_CONNECT`).
+    #[inline]
+    pub const fn is_deferred(&self) -> bool {
+        matches!(
+            self.role,
+            OpenRole::Active(ActiveHandshake {
+                fastopen: ActiveFastOpen::Deferred,
+                ..
+            })
+        )
+    }
+
+    /// True if an active SYN carried a Fast Open option (Linux `syn_fastopen`).
+    #[inline]
+    pub const fn syn_fastopen(&self) -> bool {
+        matches!(
+            self.role,
+            OpenRole::Active(ActiveHandshake {
+                fastopen: ActiveFastOpen::Sent {
+                    opt: FastOpenOpt::Standard | FastOpenOpt::Experimental,
+                    ..
+                },
+                ..
+            })
+        )
+    }
+
+    /// True if an active SYN carried the experimental Fast Open option
+    /// (Linux `syn_fastopen_exp`).
+    #[inline]
+    pub const fn syn_fastopen_exp(&self) -> bool {
+        matches!(
+            self.role,
+            OpenRole::Active(ActiveHandshake {
+                fastopen: ActiveFastOpen::Sent {
+                    opt: FastOpenOpt::Experimental,
+                    ..
+                },
+                ..
+            })
+        )
+    }
+
+    /// True if an active SYN carried payload data (Linux `syn_data`).
+    #[inline]
+    pub const fn syn_data(&self) -> bool {
+        matches!(
+            self.role,
+            OpenRole::Active(ActiveHandshake {
+                fastopen: ActiveFastOpen::Sent {
+                    data: SynData::Sent | SynData::Acked,
+                    ..
+                },
+                ..
+            })
+        )
+    }
+
+    /// True if the peer's SYN-ACK acknowledged our SYN payload
+    /// (Linux `syn_data_acked`).
+    #[inline]
+    #[cfg_attr(not(test), expect(dead_code, reason = "Active Fast Open state query"))]
+    pub const fn syn_data_acked(&self) -> bool {
+        matches!(
+            self.role,
+            OpenRole::Active(ActiveHandshake {
+                fastopen: ActiveFastOpen::Sent {
+                    data: SynData::Acked,
+                    ..
+                },
+                ..
+            })
+        )
+    }
+
+    /// True if an active Fast Open SYN carried an option or payload data.
+    #[inline]
+    pub const fn active_fastopen_sent(&self) -> bool {
+        self.syn_fastopen() || self.syn_data()
+    }
+
+    /// True if active Fast Open blackhole recovery check is armed
+    /// (Linux `syn_fastopen_ch`).
+    #[inline]
+    pub const fn blackhole_check(&self) -> bool {
+        matches!(
+            self.role,
+            OpenRole::Active(ActiveHandshake {
+                blackhole_check: true,
+                ..
+            })
+        )
+    }
+
+    /// Mark this connection as a normal passive child.
+    #[inline]
+    pub fn set_passive(&mut self) {
+        self.role = OpenRole::Passive(PassiveHandshake::Normal);
+    }
+
+    /// Mark this passive child as a Fast Open child awaiting its ACK.
+    #[inline]
+    pub fn enter_passive_fastopen(&mut self) {
+        self.role = OpenRole::Passive(PassiveHandshake::FastOpenPending);
+    }
+
+    /// Transition a pending passive Fast Open child to acknowledged.
+    #[inline]
+    pub fn ack_passive_fastopen(&mut self) {
+        if let OpenRole::Passive(p @ PassiveHandshake::FastOpenPending) = &mut self.role {
+            *p = PassiveHandshake::FastOpenAcked;
+        }
+    }
+
+    /// Transition a pending passive Fast Open child to reset-aborted.
+    #[inline]
+    pub fn reset_passive_fastopen(&mut self) {
+        if let OpenRole::Passive(p @ PassiveHandshake::FastOpenPending) = &mut self.role {
+            *p = PassiveHandshake::FastOpenReset;
+        }
+    }
+
+    /// Defer the active SYN until the first write (`TCP_FASTOPEN_CONNECT`).
+    #[inline]
+    pub fn set_deferred(&mut self) {
+        debug_assert!(matches!(self.role, OpenRole::Active(_)));
+        if let OpenRole::Active(a) = &mut self.role {
+            a.fastopen = ActiveFastOpen::Deferred;
+        }
+    }
+
+    /// Clear a deferred active SYN without disturbing already-sent Fast Open state.
+    #[inline]
+    pub fn clear_deferred(&mut self) {
+        if let OpenRole::Active(a) = &mut self.role
+            && a.fastopen == ActiveFastOpen::Deferred
+        {
+            a.fastopen = ActiveFastOpen::None;
+        }
+    }
+
+    /// Arm the active Fast Open blackhole-recovery check.
+    #[inline]
+    pub fn arm_blackhole_check(&mut self) {
+        debug_assert!(matches!(self.role, OpenRole::Active(_)));
+        if let OpenRole::Active(a) = &mut self.role {
+            a.blackhole_check = true;
+        }
+    }
+
+    /// Record that the active SYN carried a Fast Open option.
+    #[inline]
+    pub fn mark_active_fastopen_opt(&mut self, exp: bool) {
+        debug_assert!(matches!(self.role, OpenRole::Active(_)));
+        let opt = if exp {
+            FastOpenOpt::Experimental
+        } else {
+            FastOpenOpt::Standard
+        };
+        if let OpenRole::Active(a) = &mut self.role {
+            let data = match a.fastopen {
+                ActiveFastOpen::Sent { data, .. } => data,
+                ActiveFastOpen::None | ActiveFastOpen::Deferred => SynData::None,
+            };
+            a.fastopen = ActiveFastOpen::Sent { opt, data };
+        }
+    }
+
+    /// Record that the active SYN carried payload data.
+    #[inline]
+    pub fn mark_active_syn_data(&mut self) {
+        debug_assert!(matches!(self.role, OpenRole::Active(_)));
+        if let OpenRole::Active(a) = &mut self.role {
+            let opt = match a.fastopen {
+                ActiveFastOpen::Sent { opt, .. } => opt,
+                ActiveFastOpen::None | ActiveFastOpen::Deferred => FastOpenOpt::None,
+            };
+            a.fastopen = ActiveFastOpen::Sent {
+                opt,
+                data: SynData::Sent,
+            };
+        }
+    }
+
+    /// Record that the peer's SYN-ACK acknowledged our active SYN payload.
+    #[inline]
+    pub fn mark_active_syn_data_acked(&mut self) {
+        if let OpenRole::Active(ActiveHandshake {
+            fastopen: ActiveFastOpen::Sent { data, .. },
+            ..
+        }) = &mut self.role
+            && *data == SynData::Sent
+        {
+            *data = SynData::Acked;
+        }
+    }
 }
 
 /// What the retransmission timer is running for
@@ -781,8 +1091,6 @@ impl Live {
 #[derive(Default)]
 pub struct Ooo {
     tree: SkbTree,
-    /// Payload bytes held
-    bytes: usize,
     /// The skbs' truesize (their part of Linux sk_rmem_alloc)
     truesize: usize,
     /// Skbs dropped as covered since the owner last looked (Linux
@@ -795,21 +1103,22 @@ pub struct Ooo {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OooRange {
     /// Its first skb's sequence number
-    pub head: u32,
-    pub start: u32,
-    pub end: u32,
+    pub head: Seq,
+    pub start: Seq,
+    pub end: Seq,
     pub head_truesize: usize,
     pub truesize: usize,
 }
 
 /// `skb`'s payload end (its `end_seq` less a FIN)
-fn data_end(skb: &SkBuff) -> u32 {
-    skb.tcp().seq.wrapping_add(skb.len() as u32)
+fn data_end(skb: &SkBuff) -> Seq {
+    skb.tcp().seq + skb.len() as u32
 }
 
 impl Ooo {
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.tree.iter().map(|s| s.len()).sum()
     }
 
     /// The skbs' truesize, charged to the receive buffer
@@ -817,6 +1126,7 @@ impl Ooo {
         self.truesize
     }
 
+    #[cfg(test)]
     pub fn pieces(&self) -> usize {
         self.tree.len()
     }
@@ -834,10 +1144,10 @@ impl Ooo {
     pub fn insert(&mut self, mut skb: Box<SkBuff>, mut d: Option<&mut Dsack>) -> (Ins, u64) {
         let (seq, end) = (skb.tcp().seq, data_end(&skb));
         let mut sets = 0;
-        let mut c = self.tree.cursor_floor_mut(|x| !after(x.tcp().seq, seq));
+        let mut c = self.tree.cursor_floor_mut(|x| x.tcp().seq.before_eq(seq));
         if let Some(prev) = c.current() {
             let pend = data_end(prev);
-            if !after(end, pend) {
+            if end.before_eq(pend) {
                 // Wholly inside one held: drop
                 self.merged += 1;
                 if let Some(d) = d.as_deref_mut() {
@@ -849,9 +1159,8 @@ impl Ooo {
             if prev.tcp().seq == seq {
                 // It covers `prev` (Linux rb_replace_node)
                 let pseq = prev.tcp().seq;
-                let (len, ts) = (skb.len(), skb.truesize());
+                let ts = skb.truesize();
                 let old = c.replace_current(skb);
-                self.bytes = self.bytes + len - old.len();
                 self.truesize = self.truesize + ts - old.truesize();
                 self.merged += 1;
                 if let Some(d) = d.as_deref_mut() {
@@ -860,7 +1169,7 @@ impl Ooo {
                 sets += self.drop_covered(seq, end, d);
                 return (Ins::Queued, sets);
             }
-            if before(seq, pend) {
+            if seq.before(pend) {
                 // Partial overlap with the one before
                 if let Some(d) = d.as_deref_mut() {
                     d.on = false;
@@ -869,7 +1178,6 @@ impl Ooo {
             } else {
                 // Linux tcp_ooo_try_coalesce. What it covers beyond
                 // stays, as there: `take` drops it
-                let len = skb.len();
                 let mut s = Some(skb);
                 let r = c.with_current_mut(|p| {
                     let s = s.take().expect("insert: taken once");
@@ -877,7 +1185,6 @@ impl Ooo {
                 });
                 skb = match r {
                     Some(Ok(delta)) => {
-                        self.bytes += len;
                         self.truesize += delta;
                         return (Ins::Merged, sets);
                     }
@@ -886,10 +1193,9 @@ impl Ooo {
                 };
             }
         }
-        self.bytes += skb.len();
         self.truesize += skb.truesize();
         self.tree
-            .insert_by(skb, |a, b| before(a.tcp().seq, b.tcp().seq));
+            .insert_by(skb, |a, b| a.tcp().seq.before(b.tcp().seq));
         sets += self.drop_covered(seq, end, d);
         (Ins::Queued, sets)
     }
@@ -897,23 +1203,22 @@ impl Ooo {
     /// Remove the skbs after the one at `seq` that [`seq`, `end`)
     /// covers, their bytes D-SACKed, and D-SACK the overlap with the
     /// first it does not cover (Linux tcp_data_queue_ofo merge_right)
-    fn drop_covered(&mut self, seq: u32, end: u32, mut d: Option<&mut Dsack>) -> u64 {
+    fn drop_covered(&mut self, seq: Seq, end: Seq, mut d: Option<&mut Dsack>) -> u64 {
         let mut sets = 0;
-        let mut c = self.tree.cursor_floor_mut(|x| !after(x.tcp().seq, seq));
+        let mut c = self.tree.cursor_floor_mut(|x| x.tcp().seq.before_eq(seq));
         c.move_next();
         while let Some(n) = c.current() {
             let (nseq, nend) = (n.tcp().seq, data_end(n));
-            if !after(end, nseq) {
+            if end.before_eq(nseq) {
                 break;
             }
-            if after(nend, end) {
+            if nend.after(end) {
                 if let Some(d) = d.as_deref_mut() {
                     sets += u64::from(d.extend(nseq, end));
                 }
                 break;
             }
             if let Some(gone) = c.remove_current() {
-                self.bytes -= gone.len();
                 self.truesize -= gone.truesize();
                 self.merged += 1;
             }
@@ -925,18 +1230,18 @@ impl Ooo {
     }
 
     /// The end of the last skb's payload (Linux ooo_last_skb)
-    pub(super) fn last_end(&self) -> Option<u32> {
+    pub(super) fn last_end(&self) -> Option<Seq> {
         self.tree.last().map(data_end)
     }
 
     /// The range of contiguous or overlapping skbs that starts with the
     /// first skb after `from` (None: the first skb), read in place
     /// (Linux tcp_collapse_ofo_queue's walk)
-    pub(super) fn range_after(&mut self, from: Option<u32>) -> Option<OooRange> {
+    pub(super) fn range_after(&mut self, from: Option<Seq>) -> Option<OooRange> {
         let mut c = match from {
             None => self.tree.cursor_front_mut(),
             Some(f) => {
-                let mut c = self.tree.cursor_floor_mut(|x| !after(x.tcp().seq, f));
+                let mut c = self.tree.cursor_floor_mut(|x| x.tcp().seq.before_eq(f));
                 if c.current().is_some() {
                     c.move_next();
                 } else {
@@ -955,14 +1260,14 @@ impl Ooo {
         };
         while let Some(n) = c.peek_next() {
             let (seq, end) = (n.tcp().seq, data_end(n));
-            if after(seq, r.end) || before(end, r.start) {
+            if seq.after(r.end) || end.before(r.start) {
                 break;
             }
             r.truesize += n.truesize();
-            if before(seq, r.start) {
+            if seq.before(r.start) {
                 r.start = seq;
             }
-            if after(end, r.end) {
+            if end.after(r.end) {
                 r.end = end;
             }
             c.move_next();
@@ -974,15 +1279,16 @@ impl Ooo {
     /// sequence order, leaving the rest of the tree as it is
     pub(super) fn take_range(&mut self, r: &OooRange) -> SkbHead<Box<SkBuff>> {
         let mut q = SkbHead::new();
-        let mut c = self.tree.cursor_floor_mut(|x| !after(x.tcp().seq, r.head));
+        let mut c = self
+            .tree
+            .cursor_floor_mut(|x| x.tcp().seq.before_eq(r.head));
         while let Some(s) = c.current() {
-            if after(s.tcp().seq, r.end) {
+            if s.tcp().seq.after(r.end) {
                 break;
             }
             let Some(s) = c.remove_current() else {
                 break;
             };
-            self.bytes -= s.len();
             self.truesize -= s.truesize();
             q.push_back(s);
         }
@@ -992,24 +1298,22 @@ impl Ooo {
     /// Queue the skbs of `q` (a range `take_range` gave, collapsed)
     pub(super) fn put_all(&mut self, mut q: SkbHead<Box<SkBuff>>) {
         while let Some(s) = q.pop_front() {
-            self.bytes += s.len();
             self.truesize += s.truesize();
             self.tree
-                .insert_by(s, |a, b| before(a.tcp().seq, b.tcp().seq));
+                .insert_by(s, |a, b| a.tcp().seq.before(b.tcp().seq));
         }
     }
 
     /// Drop the last skb unless `seq` lies after it: its truesize if
     /// one went (Linux tcp_prune_ofo_queue, from the highest sequence
     /// down, stopping where the incoming skb would land last)
-    pub fn prune_after(&mut self, seq: u32) -> Option<usize> {
+    pub fn prune_after(&mut self, seq: Seq) -> Option<usize> {
         let mut c = self.tree.cursor_back_mut();
         match c.current() {
-            Some(l) if !after(seq, l.tcp().seq) => {}
+            Some(l) if seq.before_eq(l.tcp().seq) => {}
             _ => return None,
         }
         let gone = c.remove_current()?;
-        self.bytes -= gone.len();
         self.truesize -= gone.truesize();
         Some(gone.truesize())
     }
@@ -1020,8 +1324,8 @@ impl Ooo {
     /// walk) are D-SACKed into `d`; returns how many blocks that started
     pub fn take(
         &mut self,
-        nxt: u32,
-        high: u32,
+        nxt: Seq,
+        high: Seq,
         mut d: Option<&mut Dsack>,
     ) -> (Option<Box<SkBuff>>, u64) {
         let mut sets = 0;
@@ -1029,23 +1333,22 @@ impl Ooo {
             let Some(first) = self.tree.first() else {
                 return (None, sets);
             };
-            if after(first.tcp().seq, nxt) {
+            if first.tcp().seq.after(nxt) {
                 return (None, sets);
             }
             let Some(mut skb) = self.tree.pop_first() else {
                 return (None, sets);
             };
-            self.bytes -= skb.len();
             self.truesize -= skb.truesize();
             let (seq, end) = (skb.tcp().seq, data_end(&skb));
-            if before(seq, high)
+            if seq.before(high)
                 && let Some(d) = d.as_deref_mut()
             {
-                let e = if before(end, high) { end } else { high };
+                let e = if end.before(high) { end } else { high };
                 sets += u64::from(d.extend(seq, e));
             }
-            if after(end, nxt) {
-                let skip = nxt.wrapping_sub(seq) as usize;
+            if end.after(nxt) {
+                let skip = nxt.distance(seq) as usize;
                 // Without memory it is dropped, as tcp_prune_ofo_queue
                 // drops what was SACKed: the peer keeps it until ACKed
                 if skb.eat(skip) {
@@ -1073,17 +1376,17 @@ pub struct TcpCb {
     pub cfg: Cfg,
     pub opts: Opts,
 
-    pub iss: u32,
-    pub snd_una: u32,
+    pub iss: Seq,
+    pub snd_una: Seq,
     /// Next sequence number to send (Linux snd_nxt: never moves back)
-    pub snd_nxt: u32,
+    pub snd_nxt: Seq,
     /// Highest sequence number sent + 1
-    pub snd_max: u32,
+    pub snd_max: Seq,
     /// Peer's window in bytes (scaled)
     pub snd_wnd: u32,
     /// Linux snd_wl1: the sequence of the segment that last updated the
     /// window
-    pub(super) snd_wl1: u32,
+    pub(super) snd_wl1: Seq,
     /// Largest window the peer offered (RFC 5961 ACK range)
     pub(super) max_wnd: u32,
     /// Unsent data (Linux sk_write_queue): skbs of up to an MSS each,
@@ -1094,7 +1397,7 @@ pub struct TcpCb {
     /// The same skbs by send time (Linux tsorted_sent_queue)
     pub(super) sent: super::tsorted::Sent,
     /// End of the data queued (Linux write_seq; the FIN is after it)
-    pub(super) write_seq: u32,
+    pub(super) write_seq: Seq,
     /// Linux sk_sndbuf: the send buffer, in skb truesize (the socket's
     /// SO_SNDBUF, grown by tcp_sndbuf_expand)
     pub sndbuf: u32,
@@ -1104,34 +1407,34 @@ pub struct TcpCb {
     /// The user closed the sending side: a FIN follows the queued data
     pub(super) fin_queued: bool,
     /// End of the last segment shorter than the MSS (Nagle, Minshall)
-    pub(super) snd_sml: u32,
+    pub(super) snd_sml: Seq,
 
-    pub irs: u32,
-    pub rcv_nxt: u32,
+    pub irs: Seq,
+    pub rcv_nxt: Seq,
     /// Right edge of the window last advertised (it moves left only for
     /// the zero window of `ack_nomem`)
-    pub(super) rcv_adv: u32,
+    pub(super) rcv_adv: Seq,
     /// The furthest right edge ever advertised: the peer may have sent
     /// that far (Linux rcv_mwnd_seq, RFC 7323 2.4)
-    pub(super) rcv_mwnd_seq: u32,
+    pub(super) rcv_mwnd_seq: Seq,
     /// RCV.NXT when that window was sent (RFC 7323 Last.ACK.sent)
-    pub(super) rcv_wup: u32,
+    pub(super) rcv_wup: Seq,
     /// In-order data not yet read (Linux sk_receive_queue): skbs from
     /// `copied_seq` on (the first may start before it)
     pub(super) rcvq: SkbHead<Box<SkBuff>>,
     /// The next byte the reader takes (Linux copied_seq)
-    pub(super) copied_seq: u32,
+    pub(super) copied_seq: Seq,
     /// Send urgent pointer (Linux tp->snd_up): equals snd_una outside urgent mode
-    pub(super) snd_up: u32,
+    pub(super) snd_up: Seq,
     /// Sequence number of the received urgent byte (Linux tp->urg_seq)
-    pub(super) urg_seq: u32,
+    pub(super) urg_seq: Seq,
     /// Urgent byte state (0, TCP_URG_NOTYET, TCP_URG_VALID | byte, TCP_URG_READ)
     pub(super) urg_data: u16,
     /// Bytes readable: RCV.NXT - copied_seq, less a received FIN
     pub(super) rcv_bytes: usize,
     pub(super) ooo: Ooo,
     /// A FIN seen beyond a hole: its sequence number
-    pub(super) ooo_fin: Option<u32>,
+    pub(super) ooo_fin: Option<Seq>,
     /// The peer's FIN was taken (Linux SOCK_DONE): nothing more comes
     pub fin_rcvd: bool,
     /// Linux sk_rcvbuf: the receive buffer, in skb truesize (the
@@ -1202,13 +1505,15 @@ pub struct TcpCb {
     pub(super) tcp_mstamp: u64,
 
     pub(super) peer_mss: u32,
-    /// Path MTU - 40 (route, then ICMP frag needed)
+    /// Fixed IP + TCP header bytes (40 for IPv4, 60 for IPv6)
+    pub hdr_len: u16,
+    /// Path MTU - `hdr_len` (route, then ICMP frag needed / Packet Too Big)
     pub(super) path_mss: u32,
     /// Path MTU probing (`mtup`)
     pub(super) mtup: super::mtup::Mtup,
     /// Extra IP header option bytes (`IP_OPTIONS`, Linux `icsk_ext_hdr_len`)
     pub(super) ext_hdr_len: u32,
-    /// MSS we advertise (our device MTU - 40)
+    /// MSS we advertise (our device MTU - `hdr_len`)
     pub adv_mss: u32,
 
     /// Linux srtt_us (8 x SRTT), mdev_us (4 x mean deviation),
@@ -1218,43 +1523,9 @@ pub struct TcpCb {
     pub(super) mdev_us: u32,
     pub(super) mdev_max_us: u32,
     pub(super) rttvar_us: u32,
-    pub(super) rtt_seq: u32,
-    /// When our SYN or SYN-ACK last went out, us (Linux: the SYN skb's
-    /// skb_mstamp_ns, the request's snt_synack)
-    pub(super) syn_mstamp: u64,
-    pub(super) syn_rtx: bool,
-    /// Our SYN is not yet acknowledged (Linux: the SYN skb heads the
-    /// retransmit queue): a retransmission resends the SYN or SYN-ACK,
-    /// in FIN_WAIT_1 too after a close in SYN_RECEIVED
-    pub(super) syn_unacked: bool,
-    /// A listener's child: in SYN_RECEIVED it is Linux's request sock
-    /// (tcp_check_req rules), not a simultaneous open
-    pub(super) passive: bool,
-    /// A listener's Fast Open child whose SYN-ACK is not acknowledged
-    /// yet, in SYN_RECEIVED or closed to FIN_WAIT_1 (Linux
-    /// tp->fastopen_rsk): already accepted, it may send and receive
-    pub tfo: bool,
-    /// The Fast Open child left SYN_RECEIVED by a valid RST (Linux
-    /// reqsk_fastopen_remove's reset)
-    pub(super) tfo_reset: bool,
-    /// The cookie its first SYN-ACK carries (Linux tcp_conn_request's
-    /// foc; retransmissions carry none)
-    pub(super) synack_foc: Option<Foc>,
-    /// The Fast Open option of a connecting socket's first SYN (Linux
-    /// fastopen_req->cookie, -1 after it: SYN retries carry none)
-    pub(super) syn_foc: Option<Foc>,
-    /// Active Fast Open: the SYN carried the option (and in the
-    /// experimental format), data, the SYN-ACK acknowledged it, the
-    /// blackhole check is armed (Linux syn_fastopen, syn_fastopen_exp,
-    /// syn_data, syn_data_acked, syn_fastopen_ch)
-    pub syn_fastopen: bool,
-    pub(super) syn_fastopen_exp: bool,
-    pub syn_data: bool,
-    pub syn_data_acked: bool,
-    pub syn_fastopen_ch: bool,
-    /// TCP_FASTOPEN_CONNECT deferred the SYN to the first write (Linux
-    /// inet DEFER_CONNECT)
-    pub defer_connect: bool,
+    pub(super) rtt_seq: Seq,
+    /// Structured handshake & Fast Open state
+    pub handshake: HandshakeState,
     /// Header prediction (Linux pred_flags): the header length, flags
     /// (ACK only, PSH ignored) and window field word of the segment the
     /// fast path takes, 0 when off
@@ -1289,10 +1560,10 @@ pub struct TcpCb {
     /// Congestion state (Linux icsk_ca_state)
     pub(super) ca_state: CaState,
     /// SND.NXT when the recovery or loss episode began (Linux high_seq)
-    pub(super) high_seq: u32,
+    pub(super) high_seq: Seq,
     /// Undo (Linux undo_marker, None for 0; undo_retrans; prior_ssthresh,
     /// 0 for none; prior_cwnd), windows in packets
-    pub(super) undo_marker: Option<u32>,
+    pub(super) undo_marker: Option<Seq>,
     pub(super) undo_retrans: i32,
     pub(super) prior_ssthresh: u32,
     pub(super) prior_cwnd: u32,
@@ -1303,22 +1574,22 @@ pub struct TcpCb {
     pub(super) prr_out: u32,
     /// Where retransmission resumes: the seq of that skb (Linux
     /// retransmit_skb_hint)
-    pub(super) rtx_hint: Option<u32>,
+    pub(super) rtx_hint: Option<Seq>,
     /// The skb after the highest SACKed one, by seq; None: past the
     /// queue (Linux highest_sack)
-    pub(super) highest_sack: Option<u32>,
+    pub(super) highest_sack: Option<Seq>,
     /// RACK loss detection state (Linux rack)
     pub(super) rack: Rack,
     /// SND.NXT after a loss probe went out, until its episode ends
     /// (Linux tlp_high_seq, None for 0); the probe was a retransmission
     /// (tlp_retrans)
-    pub(super) tlp_high_seq: Option<u32>,
+    pub(super) tlp_high_seq: Option<Seq>,
     pub(super) tlp_retrans: bool,
     /// Duplicates the peer D-SACKed (Linux dsack_dups)
     pub(super) dsack_dups: u32,
     /// The last ACK's SACK blocks, sorted, at the end (Linux
     /// recv_sack_cache)
-    pub(super) recv_sack_cache: [(u32, u32); NUM_SACKS],
+    pub(super) recv_sack_cache: [(Seq, Seq); NUM_SACKS],
     /// The receiver reneged on SACKs; until the loss is recovered from
     /// (Linux is_sack_reneg)
     pub(super) is_sack_reneg: bool,
@@ -1414,6 +1685,29 @@ impl TcpCb {
         Ok(Self::write_box(slot, cfg, live, net))
     }
 
+    /// A closed IPv6 control block (`hdr_len = HDRS6`, 40 IPv6 + 20 TCP).
+    #[cfg(test)]
+    #[inline(always)]
+    pub fn new_v6(cfg: Cfg, live: Arc<Live>, net: Arc<TcpNet>) -> Self {
+        let mut cb = Self::new(cfg, live, net);
+        cb.set_ip_hdr_len(crate::net::inet6::ipv6::IPV6_HLEN as u16);
+        cb
+    }
+
+    /// Fixed IP + TCP header length in bytes (40 for IPv4, 60 for IPv6).
+    #[inline]
+    pub fn hdr_len(&self) -> u32 {
+        u32::from(self.hdr_len)
+    }
+
+    /// Configure the fixed IP header length (`20` for IPv4, `40` for IPv6);
+    /// sets `hdr_len = ip_hlen + 20` and adjusts initial `path_mss`.
+    #[inline]
+    pub fn set_ip_hdr_len(&mut self, ip_hlen: u16) {
+        self.hdr_len = ip_hlen + super::output::HLEN as u16;
+        self.path_mss = self.path_mss.min(65535u32.saturating_sub(self.hdr_len()));
+    }
+
     /// A closed control block, its lockless fields in `live` (reset,
     /// but for the socket's own: see `Live`)
     #[inline(always)]
@@ -1445,8 +1739,8 @@ impl TcpCb {
             rcv_wup: Default::default(),
             rcvq: Default::default(),
             copied_seq: Default::default(),
-            snd_up: 0,
-            urg_seq: 0,
+            snd_up: Seq::ZERO,
+            urg_seq: Seq::ZERO,
             urg_data: 0,
             rcv_bytes: Default::default(),
             ooo: Default::default(),
@@ -1480,6 +1774,7 @@ impl TcpCb {
             tcp_clock_cache: 0,
             tcp_mstamp: 0,
             peer_mss: MSS_DEFAULT,
+            hdr_len: HDRS as u16,
             path_mss: 65495,
             mtup: Default::default(),
             ext_hdr_len: 0,
@@ -1488,22 +1783,9 @@ impl TcpCb {
             mdev_us: 0,
             mdev_max_us: 0,
             rttvar_us: 0,
-            rtt_seq: 0,
-            syn_mstamp: 0,
-            syn_rtx: Default::default(),
-            syn_unacked: Default::default(),
-            passive: Default::default(),
+            rtt_seq: Seq::ZERO,
+            handshake: HandshakeState::default(),
             pred_flags: 0,
-            tfo: false,
-            tfo_reset: false,
-            synack_foc: None,
-            syn_foc: None,
-            syn_fastopen: false,
-            syn_fastopen_exp: false,
-            syn_data: false,
-            syn_data_acked: false,
-            syn_fastopen_ch: false,
-            defer_connect: false,
             rtx_stamp: Default::default(),
             probes_tstamp: None,
             rcv_tstamp: Default::default(),
@@ -1518,7 +1800,7 @@ impl TcpCb {
             reordering: cfg.reordering,
             reord_seen: 0,
             ca_state: CaState::Open,
-            high_seq: 0,
+            high_seq: Seq::ZERO,
             undo_marker: None,
             undo_retrans: -1,
             prior_ssthresh: 0,
@@ -1532,7 +1814,7 @@ impl TcpCb {
             tlp_high_seq: None,
             tlp_retrans: false,
             dsack_dups: 0,
-            recv_sack_cache: [(0, 0); NUM_SACKS],
+            recv_sack_cache: [(Seq::ZERO, Seq::ZERO); NUM_SACKS],
             is_sack_reneg: false,
             rcv_tsecr: None,
             rtt_min: min_rtt_none(),
@@ -1574,7 +1856,7 @@ impl TcpCb {
     fn open(&mut self, o: &Open, now: u64) {
         self.tick(now);
         self.set_iss(o.iss);
-        self.syn_unacked = true;
+        self.handshake.syn_unacked = true;
         self.ts_off = if self.cfg.ts == 1 { o.ts_off } else { 0 };
         self.assign_cc(self.opts.ca);
         self.set_adv_mss(o.mss);
@@ -1583,17 +1865,18 @@ impl TcpCb {
         self.lsndtime = now;
     }
 
-    fn set_iss(&mut self, iss: u32) {
+    fn set_iss(&mut self, iss: Seq) {
         self.iss = iss;
         self.snd_una = iss;
         self.snd_up = iss;
-        self.snd_nxt = iss.wrapping_add(1);
+        self.snd_nxt = iss + 1;
         self.snd_max = self.snd_nxt;
         self.write_seq = self.snd_nxt;
     }
 
     /// Active open (Linux tcp_connect): send SYN with our MSS, window
     /// scale and timestamp options as the sysctls allow
+    #[cfg(test)]
     pub fn connect(&mut self, o: Open, now: u64, out: &mut Out) {
         self.connect_init(o, now);
         self.connect_send(None, now, out);
@@ -1626,23 +1909,18 @@ impl TcpCb {
     /// for a cookie; the SYN's retries carry no option
     pub fn connect_send(&mut self, fo: Option<FoReq>, now: u64, out: &mut Out) {
         self.tick(now);
-        self.defer_connect = false;
-        let sent = match fo {
-            Some(f) if f.ok => {
-                self.syn_foc = f.cookie;
-                self.wq.front().is_some() && self.syn_data_send(out)
-            }
-            Some(f) => {
-                // fallback: "a regular SYN with Fast Open cookie request"
-                self.syn_foc = f.cookie.map(|c| Foc { len: 0, ..c });
-                false
-            }
-            None => false,
+        self.handshake.clear_deferred();
+        let mut syn_foc = match fo {
+            Some(f) if f.ok => f.cookie,
+            Some(f) => f.cookie.map(|c| Foc { len: 0, ..c }),
+            None => None,
         };
-        if sent || self.syn_seg(out).is_ok() {
+        let sent = fo.is_some_and(|f| f.ok)
+            && self.wq.front().is_some()
+            && self.syn_data_send(&mut syn_foc, out);
+        if sent || self.syn_seg_foc(syn_foc, out).is_ok() {
             self.tcp_stat(TCP_MIB_OUTSEGS);
         }
-        self.syn_foc = None;
         self.tcp_stat(TCP_MIB_ACTIVEOPENS);
         self.arm_rtx(now);
     }
@@ -1650,7 +1928,7 @@ impl TcpCb {
     /// Nothing received out of order but a FIN (Linux: the ofo queue
     /// holds one skb, a FIN)
     pub fn ooo_fin_only(&self) -> bool {
-        self.ooo.is_empty() && self.ooo_fin.is_some_and(|f| after(f, self.rcv_nxt))
+        self.ooo.is_empty() && self.ooo_fin.is_some_and(|f| f.after(self.rcv_nxt))
     }
 
     /// Linux tcp_send_syn_data's sizing: the SYN's MSS is the cached one
@@ -1673,8 +1951,8 @@ impl TcpCb {
     }
 
     /// The first SYN-ACK and its timer
-    fn synack_send(&mut self, now: u64, out: &mut Out) {
-        if self.syn_seg(out).is_ok() {
+    fn synack_send(&mut self, foc: Option<Foc>, now: u64, out: &mut Out) {
+        if self.syn_seg_foc(foc, out).is_ok() {
             self.tcp_stat(TCP_MIB_OUTSEGS);
         }
         self.arm_rtx(now);
@@ -1720,7 +1998,7 @@ impl TcpCb {
         syn.set_len(0);
         self.syn_rcvd(&syn, now);
         self.set_state(TcpState::SynReceived);
-        self.passive = true;
+        self.handshake.set_passive();
         // Linux tcp_create_openreq_child: the request became a socket
         self.tcp_stat(TCP_MIB_PASSIVEOPENS);
     }
@@ -1728,18 +2006,21 @@ impl TcpCb {
     /// A Fast Open child for `syn`, its payload `data` (Linux
     /// tcp_fastopen_create_child, tcp_fastopen_add_skb): a full socket
     /// in SYN_RECEIVED at once, the SYN's data queued and acknowledged by
-    /// the SYN-ACK, its transfer state set up (tcp_init_transfer)
+    /// the SYN-ACK, its transfer state set up (tcp_init_transfer). `foc`
+    /// is the cookie carried on the first SYN-ACK only (retransmissions
+    /// carry none).
     pub fn fastopen_open(
         &mut self,
         syn: &SegIn,
         mut data: Box<SkBuff>,
         o: Open,
+        foc: Option<Foc>,
         now: u64,
         out: &mut Out,
     ) {
         let r = self.request(syn, &o);
         self.open_req(&r, &o, syn.wnd, now);
-        self.tfo = true;
+        self.handshake.enter_passive_fastopen();
         self.init_transfer();
         // Linux keeps rcv_wnd, a length: the edge moves with RCV.NXT
         let wnd = self.rcv_wnd_adv();
@@ -1748,22 +2029,22 @@ impl TcpCb {
             data.dev = None;
             let c = data.tcp_mut();
             c.seq = self.rcv_nxt;
-            c.end_seq = self.rcv_nxt.wrapping_add(len as u32);
+            c.end_seq = self.rcv_nxt + len as u32;
             c.flags &= !flags::SYN;
             // sk_forced_mem_schedule, skb_set_owner_r
             let ts = data.truesize();
             self.mem_force(ts);
             self.rcvq_truesize += ts;
             self.stats.bytes_received = len as u64;
-            self.rcv_nxt = self.rcv_nxt.wrapping_add(len as u32);
+            self.rcv_nxt += len as u32;
             self.rcv_bytes += len;
             self.rcvq.push_back(data);
             out.wake |= wake::DATA;
         }
         self.rcv_wup = self.rcv_nxt;
-        self.rcv_adv = self.rcv_nxt.wrapping_add(wnd);
+        self.rcv_adv = self.rcv_nxt + wnd;
         self.rcv_mwnd_seq = self.rcv_adv;
-        self.synack_send(now, out);
+        self.synack_send(foc, now, out);
     }
 
     /// The request `r` (its SYN-ACKs' history `st`) becomes the child
@@ -1772,8 +2053,8 @@ impl TcpCb {
     /// tcp_child_process). A SYN cookie's has no history (snt_synack 0)
     pub fn child_open(&mut self, r: &Request, st: &ReqState, o: Open, s: &SegIn, now: u64) {
         self.open_req(r, &o, s.wnd, now);
-        self.syn_rtx = st.num_retrans != 0 || st.snt_synack == 0;
-        self.syn_mstamp = st.snt_synack;
+        self.handshake.syn_rtx = st.num_retrans != 0 || st.snt_synack == 0;
+        self.handshake.syn_mstamp = st.snt_synack;
         self.stats.total_retrans = st.num_retrans;
         self.stats.rto_count = st.num_timeout;
         // Linux undo_marker, unless the ACK echoes the first SYN-ACK
@@ -1788,12 +2069,12 @@ impl TcpCb {
     pub(super) fn syn_rcvd(&mut self, s: &SegIn, now: u64) {
         let wnd = self.rcv_wnd_adv();
         self.irs = s.seq;
-        self.rcv_nxt = s.seq.wrapping_add(1);
+        self.rcv_nxt = s.seq + 1;
         self.copied_seq = self.rcv_nxt;
         // The initial window, from RCV.NXT (Linux: rcv_wup moves, the
         // offered rcv_wnd stays)
         self.rcv_wup = self.rcv_nxt;
-        self.rcv_adv = self.rcv_nxt.wrapping_add(wnd);
+        self.rcv_adv = self.rcv_nxt + wnd;
         self.rcv_mwnd_seq = self.rcv_adv;
         self.snd_wnd = u32::from(s.wnd);
         self.max_wnd = self.snd_wnd;
@@ -1850,7 +2131,7 @@ impl TcpCb {
     /// gives, at most half the peer's largest window, no more than MTU
     /// probing found to work
     pub(super) fn update_mss(&mut self) {
-        let pmtu = self.path_mss + HDRS;
+        let pmtu = self.path_mss + self.hdr_len();
         self.mtup.high = self.mtup.high.min(pmtu);
         let mut m = self.bound_half_wnd(self.mtu_to_mss(pmtu));
         if self.mtup.enabled {
@@ -1886,7 +2167,7 @@ impl TcpCb {
     /// flight in the new size (Linux tcp_v4_mtu_reduced: tcp_sync_mss,
     /// tcp_simple_retransmit)
     pub fn pmtu(&mut self, mtu: u32, now: u64, out: &mut Out) {
-        let m = mtu.saturating_sub(HDRS).max(68);
+        let m = mtu.saturating_sub(self.hdr_len()).max(68);
         if m >= self.path_mss {
             return;
         }
@@ -1962,8 +2243,8 @@ impl TcpCb {
             // truesize and sk_wmem_queued
             skb.set_truesize(skb.truesize() + got);
             self.wmem_queued += got;
-            skb.tcp_mut().end_seq = skb.tcp().end_seq.wrapping_add(got as u32);
-            self.write_seq = self.write_seq.wrapping_add(got as u32);
+            skb.tcp_mut().end_seq += got as u32;
+            self.write_seq += got as u32;
             done += got;
             if skb.is_empty() {
                 self.wmem_free(skb);
@@ -2084,13 +2365,13 @@ impl TcpCb {
     /// Data bytes queued for sending, sent or not (SIOCOUTQ: Linux
     /// write_seq - snd_una, the SYN and FIN left out)
     pub fn sndq_len(&self) -> usize {
-        let start = if after(self.snd_una, self.iss) {
+        let start = if self.snd_una.after(self.iss) {
             self.snd_una
         } else {
-            self.iss.wrapping_add(1)
+            self.iss + 1
         };
-        if after(self.write_seq, start) {
-            self.write_seq.wrapping_sub(start) as usize
+        if self.write_seq.after(start) {
+            self.write_seq.distance(start) as usize
         } else {
             0
         }
@@ -2098,8 +2379,8 @@ impl TcpCb {
 
     /// Bytes not sent yet (Linux write_seq - snd_nxt, SIOCOUTQNSD)
     pub fn unsent(&self) -> usize {
-        if after(self.write_seq, self.snd_max) {
-            self.write_seq.wrapping_sub(self.snd_max) as usize
+        if self.write_seq.after(self.snd_max) {
+            self.write_seq.distance(self.snd_max) as usize
         } else {
             0
         }
@@ -2168,8 +2449,8 @@ impl TcpCb {
     /// normal non-inline readers see `rcvq_len() - 1` readable bytes).
     pub fn has_urg_in_rcvq(&self) -> bool {
         self.urg_data != 0
-            && !before(self.urg_seq, self.copied_seq)
-            && (self.urg_seq.wrapping_sub(self.copied_seq) as usize) < self.rcv_bytes
+            && self.urg_seq.after_eq(self.copied_seq)
+            && (self.urg_seq.distance(self.copied_seq) as usize) < self.rcv_bytes
     }
 
     /// Readable bytes visible to a normal reader (excluding 1 non-inline OOB
@@ -2202,9 +2483,9 @@ impl TcpCb {
         let mut stop_at_urg = false;
         let mut skipped_oob = 0usize;
         if self.urg_data != 0 {
-            let seq = self.copied_seq.wrapping_add(skip as u32);
-            if !before(self.urg_seq, seq) {
-                let offset = self.urg_seq.wrapping_sub(seq) as usize;
+            let seq = self.copied_seq + skip as u32;
+            if self.urg_seq.after_eq(seq) {
+                let offset = self.urg_seq.distance(seq) as usize;
                 if offset == 0 {
                     // Linux tcp_recvmsg_locked: if we already copied data in
                     // this recvmsg, stop at the urgent mark so SIOCATMARK == 1.
@@ -2254,21 +2535,21 @@ impl TcpCb {
     ) -> Result<usize, KernelError> {
         let want = max.min(self.rcv_bytes.saturating_sub(skip));
         let (mut done, mut err) = (0, None);
-        let mut seq = self.copied_seq.wrapping_add(skip as u32);
+        let mut seq = self.copied_seq + skip as u32;
         'skbs: for skb in self.rcvq.iter() {
             if done == want {
                 break;
             }
-            if !after(data_end(skb), seq) {
+            if data_end(skb).before_eq(seq) {
                 continue;
             }
-            let off = seq.wrapping_sub(skb.tcp().seq) as usize;
+            let off = seq.distance(skb.tcp().seq) as usize;
             for piece in skb.view().skip(off).first(want - done).pieces() {
                 match sink(piece) {
                     Ok(k) => {
                         let k = k.min(piece.len());
                         done += k;
-                        seq = seq.wrapping_add(k as u32);
+                        seq += k as u32;
                         if k < piece.len() {
                             break 'skbs;
                         }
@@ -2294,15 +2575,15 @@ impl TcpCb {
     /// The reader took `n` bytes: free the skbs it read through (Linux
     /// tcp_recvmsg's copied_seq update + sk_eat_skb)
     fn consume(&mut self, n: usize) {
-        self.copied_seq = self.copied_seq.wrapping_add(n as u32);
+        self.copied_seq += n as u32;
         self.rcv_bytes -= n;
-        if self.urg_data != 0 && before(self.urg_seq, self.copied_seq) {
+        if self.urg_data != 0 && self.urg_seq.before(self.copied_seq) {
             self.urg_data = 0;
         }
         while self
             .rcvq
             .front()
-            .is_some_and(|s| !after(data_end(s), self.copied_seq))
+            .is_some_and(|s| data_end(s).before_eq(self.copied_seq))
         {
             if let Some(skb) = self.rcvq.pop_front() {
                 self.rcvq_truesize -= skb.truesize();
@@ -2338,7 +2619,7 @@ impl TcpCb {
     pub(super) fn cleanup_rbuf(&mut self, out: &mut Out) {
         let pushed = self.dack.pushed2 || (self.dack.pushed && !self.live.pingpong.get());
         if self.dack.pending
-            && (self.rcv_nxt.wrapping_sub(self.rcv_wup) > self.dack.rcv_mss
+            && (self.rcv_nxt.distance(self.rcv_wup) > self.dack.rcv_mss
                 || (pushed && self.rmem_alloc() == 0))
         {
             self.send_ack(out);
@@ -2472,7 +2753,7 @@ impl TcpCb {
     /// reported whether or not one was set; no state change wakeup.
     pub fn disconnect(&mut self, out: &mut Out) {
         let unsent = matches!(self.state, TcpState::Closing | TcpState::LastAck)
-            && self.snd_max != self.write_seq.wrapping_add(1);
+            && self.snd_max != self.write_seq + 1;
         let reset = unsent || self.state == TcpState::SynSent || self.need_reset();
         if unsent {
             self.send_reset(out);
@@ -2509,7 +2790,7 @@ impl TcpCb {
         self.packets_out = 0;
         self.rtx_hint = None;
         self.highest_sack = None;
-        if after(self.write_seq, self.snd_una) {
+        if self.write_seq.after(self.snd_una) {
             self.write_seq = self.snd_una;
         }
     }
@@ -2527,7 +2808,7 @@ impl TcpCb {
     fn done(&mut self, out: &mut Out) {
         let opening = match self.state {
             TcpState::SynSent => true,
-            TcpState::SynReceived => !self.passive,
+            TcpState::SynReceived => !self.handshake.is_passive(),
             _ => false,
         };
         self.tcp_stat_if(opening, TCP_MIB_ATTEMPTFAILS);
@@ -2674,17 +2955,17 @@ impl TcpCb {
 
     /// Window currently offered (Linux tcp_receive_window)
     pub fn rcv_wnd(&self) -> u32 {
-        if before(self.rcv_adv, self.rcv_nxt) {
+        if self.rcv_adv.before(self.rcv_nxt) {
             0
         } else {
-            self.rcv_adv.wrapping_sub(self.rcv_nxt)
+            self.rcv_adv.distance(self.rcv_nxt)
         }
     }
 
     /// The window left of the furthest edge ever offered (Linux
     /// tcp_max_receive_window)
     pub(super) fn max_rcv_wnd(&self) -> u32 {
-        (self.rcv_mwnd_seq.wrapping_sub(self.rcv_nxt) as i32).max(0) as u32
+        self.rcv_mwnd_seq.diff(self.rcv_nxt).max(0) as u32
     }
 
     /// Window we would offer now (Linux __tcp_select_window): the free
@@ -2755,9 +3036,9 @@ impl TcpCb {
             w = cur.div_ceil(unit) * unit;
         }
         let w = w.min(MAX_WINDOW << self.rcv_wscale);
-        self.rcv_adv = self.rcv_nxt.wrapping_add(w);
+        self.rcv_adv = self.rcv_nxt + w;
         self.rcv_wup = self.rcv_nxt;
-        if after(self.rcv_adv, self.rcv_mwnd_seq) {
+        if self.rcv_adv.after(self.rcv_mwnd_seq) {
             self.rcv_mwnd_seq = self.rcv_adv;
         }
         let field = (w >> self.rcv_wscale) as u16;
@@ -2880,6 +3161,7 @@ impl TcpCb {
     }
 
     /// Earliest deadline the caller must call `on_timer` at
+    #[cfg(test)]
     pub fn next_timer(&self) -> Option<u64> {
         [
             self.live.tmr.get().map(|t| t.1),
@@ -2905,5 +3187,105 @@ impl TcpCb {
         self.dack.compressed = 0;
         self.dack.comp_at = None;
         self.live.keep_at.set(None);
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+
+    #[test]
+    fn handshake_state_compact_size() {
+        assert!(
+            core::mem::size_of::<HandshakeState>() <= 16,
+            "HandshakeState grew to {} bytes",
+            core::mem::size_of::<HandshakeState>()
+        );
+    }
+
+    #[test]
+    fn active_fastopen_transitions() {
+        let mut h = HandshakeState::default();
+        assert!(!h.is_passive());
+        assert!(!h.is_passive_tfo());
+        assert!(!h.is_tfo_reset());
+        assert!(!h.is_deferred());
+        assert!(!h.syn_fastopen());
+        assert!(!h.syn_data());
+        assert!(!h.syn_data_acked());
+        assert!(!h.blackhole_check());
+
+        // TCP_FASTOPEN_CONNECT defers the SYN while preserving blackhole check
+        h.arm_blackhole_check();
+        h.set_deferred();
+        assert!(h.is_deferred());
+        assert!(h.blackhole_check());
+        assert!(!h.active_fastopen_sent());
+
+        // Sending SYN+data clears Deferred and transitions to Sent
+        h.clear_deferred();
+        assert!(!h.is_deferred());
+        assert!(h.blackhole_check());
+        h.mark_active_fastopen_opt(true);
+        h.mark_active_syn_data();
+        assert!(h.syn_fastopen());
+        assert!(h.syn_fastopen_exp());
+        assert!(h.syn_data());
+        assert!(!h.syn_data_acked());
+        assert!(h.active_fastopen_sent());
+
+        // Calling clear_deferred after Sent must not clobber Sent state
+        h.clear_deferred();
+        assert!(h.syn_fastopen());
+        assert!(h.syn_data());
+
+        // SYN-ACK acknowledges SYN payload
+        h.mark_active_syn_data_acked();
+        assert!(h.syn_data_acked());
+        assert!(h.blackhole_check());
+    }
+
+    #[test]
+    fn active_no_cookie_syn_data() {
+        let mut h = HandshakeState::default();
+        h.mark_active_syn_data();
+        assert!(!h.syn_fastopen());
+        assert!(!h.syn_fastopen_exp());
+        assert!(h.syn_data());
+        assert!(!h.syn_data_acked());
+        assert!(h.active_fastopen_sent());
+        h.mark_active_syn_data_acked();
+        assert!(h.syn_data_acked());
+    }
+
+    #[test]
+    fn passive_fastopen_transitions() {
+        let mut h = HandshakeState::default();
+        h.set_passive();
+        assert!(h.is_passive());
+        assert!(!h.is_passive_tfo());
+        assert!(!h.is_tfo_reset());
+        assert!(!h.is_deferred());
+
+        // Pending -> Acked
+        h.enter_passive_fastopen();
+        assert!(h.is_passive());
+        assert!(h.is_passive_tfo());
+        assert!(!h.is_tfo_reset());
+        h.ack_passive_fastopen();
+        assert!(h.is_passive());
+        assert!(!h.is_passive_tfo());
+        assert!(!h.is_tfo_reset());
+
+        // Pending -> Reset
+        let mut r = HandshakeState::default();
+        r.enter_passive_fastopen();
+        r.reset_passive_fastopen();
+        assert!(r.is_passive());
+        assert!(!r.is_passive_tfo());
+        assert!(r.is_tfo_reset());
+        // Ack after reset is a no-op
+        r.ack_passive_fastopen();
+        assert!(r.is_tfo_reset());
     }
 }

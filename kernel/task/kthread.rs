@@ -30,21 +30,20 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::sync::waitqueue::WaitQueue;
-use crate::task::percpu::{
-    SleepState, WakeMode, cpu_has_scheduler, create_kthread_task, current_tid, schedule,
-    set_current_state, try_to_wake_up,
+use crate::task::current::current_tid;
+use crate::task::fork::spawn_kthread;
+use crate::task::sched::{
+    SleepState, WakeMode, cpu_has_scheduler, schedule, set_current_state, try_to_wake_up,
 };
 use crate::task::tasklist::TaskRef;
-use crate::task::{PRIORITY_NORMAL, Priority, Tid};
+use crate::task::{KthreadClass, Tid};
 use crate::util::error::KernelError;
 
 /// Kernel thread control block (Linux struct kthread)
 pub struct KThread {
     /// The thread (set before it first runs)
     task: spin::Once<TaskRef>,
-    /// CPU the thread is bound to
-    pub cpu: u32,
-    func: spin::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    func: crate::sync::Spinlock<Option<Box<dyn FnOnce() + Send>>>,
     should_stop: AtomicBool,
     should_park: AtomicBool,
     parked: AtomicBool,
@@ -71,7 +70,7 @@ static NEXT_CPU: AtomicU32 = AtomicU32::new(0);
 
 /// Control block of the current task, if it is a kthread
 pub fn current_kthread() -> Option<Arc<KThread>> {
-    crate::task::percpu::current().kthread.lock().clone()
+    crate::task::current::current().kthread.lock().clone()
 }
 
 /// Create and start a kernel thread running `func`.
@@ -83,14 +82,14 @@ pub fn kthread_run(
     cpu: Option<u32>,
     func: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<KThread>, KernelError> {
-    kthread_run_prio(name, cpu, PRIORITY_NORMAL, func)
+    kthread_run_class(name, cpu, KthreadClass::Normal, func)
 }
 
-/// [`kthread_run`] with an explicit scheduling priority
-pub fn kthread_run_prio(
+/// [`kthread_run`] with an explicit kernel thread scheduling class
+pub fn kthread_run_class(
     name: &str,
     cpu: Option<u32>,
-    priority: Priority,
+    class: KthreadClass,
     func: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<KThread>, KernelError> {
     let cpu = match cpu {
@@ -101,8 +100,7 @@ pub fn kthread_run_prio(
     let boxed: Box<dyn FnOnce() + Send> = try_box(func)?;
     let k = try_arc(KThread {
         task: spin::Once::new(),
-        cpu,
-        func: spin::Mutex::new(Some(boxed)),
+        func: crate::sync::Spinlock::new(Some(boxed)),
         should_stop: AtomicBool::new(false),
         should_park: AtomicBool::new(false),
         parked: AtomicBool::new(false),
@@ -110,7 +108,7 @@ pub fn kthread_run_prio(
         ack: WaitQueue::new(),
     })?;
     // The task is created asleep: register it before it can look itself up
-    let task = create_kthread_task(cpu, name, kthread_entry as *const () as usize, priority)?;
+    let task = spawn_kthread(cpu, name, kthread_entry as *const () as usize, class)?;
     // Found by the thread itself through its task (Linux to_kthread)
     *task.kthread.lock() = Some(k.clone());
     k.task.call_once(|| task);
@@ -156,7 +154,7 @@ extern "C" fn kthread_entry() -> ! {
 fn kthread_exit() -> ! {
     let tid = current_tid();
     // Its control block goes (others hold their own references)
-    let k = crate::task::percpu::current().kthread.lock().take();
+    let k = crate::task::current::current().kthread.lock().take();
     drop(k);
     // Dropped after TASKLIST (nothing is released under it)
     let me = crate::task::tasklist::TASKLIST.write().remove(tid);

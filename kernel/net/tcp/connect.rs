@@ -4,157 +4,165 @@
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
-use crate::net::dev;
-use crate::net::inet::fib::RouteType;
-use crate::net::inet::route;
-use crate::net::ipv4::{self, Ipv4Addr};
+use crate::net::IpAddr;
+use crate::net::core::dev;
+use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::inet6::af_inet6;
+use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::msg::{MSG_DONTWAIT, SendMsg};
 use crate::net::socket::AF_UNSPEC;
+use crate::net::tcp::af_ops::{IPV4_SPECIFIC, IPV6_MAPPED, IPV6_SPECIFIC, TcpAfOps, is_any_addr};
 use crate::net::tcp::cb::{Open, Out, TcpCb};
 use crate::net::tcp::output::Tuple;
+use crate::net::uapi::Family;
 use crate::sync::waitqueue::Relock;
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::util::error::KernelError;
 
 use super::*;
 
 impl TcpSock {
-    /// The route of the connection's segments from `saddr`:`sport` to
-    /// `daddr`:`dport` (Linux inet_sk_init_flowi4's flow: through its
-    /// source route, with its mark, owner, TOS and device)
-    pub(super) fn route(
-        &self,
-        (saddr, sport): (Ipv4Addr, u16),
-        (daddr, dport): (Ipv4Addr, u16),
-    ) -> Result<route::Rtable, KernelError> {
-        let opt = ipv4::TxOpt::of(self.inet.options(), daddr);
-        let hop = ipv4::TxOpt::first_hop(&opt, daddr);
-        let mut k = self.sk.out_key(IPPROTO_TCP, sport, dport);
-        k.tos = self.inet.tos() & 0xfc;
-        k.anysrc = self.inet.anysrc();
-        route::output_key(&self.sk.net, hop, saddr, self.oif(), &k)
-    }
-
     /// The path takes only `mtu` bytes: teach the route, and if the
     /// route's path MTU is now less than the segments were sized for,
-    /// resend them smaller (Linux tcp_v4_mtu_reduced,
+    /// resend them smaller (Linux tcp_v4_mtu_reduced / tcp_v6_mtu_reduced,
     /// inet_csk_update_pmtu)
     pub(super) fn mtu_reduced(&self, g: &mut Inner, mtu: u32, now: u64, out: &mut Out) {
         if matches!(g.cb.state, TcpState::Listen | TcpState::Closed) {
             return;
         }
-        let a = self.inet.get();
-        let rt = || self.route((a.saddr, a.sport), (a.daddr, a.dport));
-        let Ok(old) = rt() else {
+        let Some(u) = self.af_ops().update_pmtu(self, mtu) else {
             return;
         };
-        route::update_pmtu(&self.sk.net, &old, mtu);
-        let Ok(new) = rt() else {
-            return;
-        };
-        let disc = self.inet.pmtudisc();
-        // "Something is about to be wrong": a smaller path than the
-        // route believes, and no fragments (Linux ip_dont_fragment)
-        let df = disc == pmtu::DO || (disc == pmtu::WANT && !new.mtu_locked);
-        if mtu < new.mtu && df {
+        if u.set_soft_err {
             g.cb.soft_err = Some(KernelError::MessageTooLong);
         }
-        if disc != pmtu::DONT {
-            g.cb.pmtu(new.mtu, now, out);
+        if u.apply {
+            g.cb.pmtu(u.new_mtu, now, out);
         }
     }
 
+    /// Decode a user `connect()` / `MSG_FASTOPEN` destination sockaddr and
+    /// choose the matching `TcpAfOps` (`IPV4_SPECIFIC` for `AF_INET`;
+    /// `IPV6_MAPPED` for `::ffff:a.b.c.d` on dual-stack `AF_INET6`;
+    /// `IPV6_SPECIFIC` for native IPv6).
+    pub(super) fn parse_connect_addr(
+        &self,
+        a: &[u8],
+    ) -> Result<(IpAddr, u16, u32, &'static dyn TcpAfOps), KernelError> {
+        if self.sk_family == Family::Inet {
+            let (d4, dport) = af_inet::sin_parse(a, false)?;
+            return Ok((IpAddr::V4(d4), dport, 0, &IPV4_SPECIFIC));
+        }
+        let sa = af_inet6::parse_sin6(a)?;
+        if let Some(d4) = sa.addr.to_ipv4_mapped() {
+            if self.v6only() {
+                return Err(KernelError::NetworkUnreachable);
+            }
+            // Linux tcp_v6_connect: a socket bound to a native IPv6 address
+            // cannot connect to an IPv4-mapped peer.
+            let cur = self.addr().rcv_saddr;
+            if let IpAddr::V6(l6) = cur
+                && !l6.is_unspecified()
+                && l6.to_ipv4_mapped().is_none()
+            {
+                return Err(KernelError::InvalidArgument);
+            }
+            return Ok((IpAddr::V4(d4), sa.port, 0, &IPV6_MAPPED));
+        }
+        // Linux tcp_v6_connect: a socket bound to a `::ffff:` address cannot
+        // connect to a native IPv6 peer.
+        let cur = self.addr().rcv_saddr;
+        if let IpAddr::V6(l6) = cur
+            && l6.to_ipv4_mapped().is_some()
+        {
+            return Err(KernelError::InvalidArgument);
+        }
+        Ok((IpAddr::V6(sa.addr), sa.port, sa.scope_id, &IPV6_SPECIFIC))
+    }
+
     /// Begin a connection to `daddr:dport`, the socket locked (Linux
-    /// tcp_v4_connect: route, local address and port, ISN, SYN_SENT;
-    /// the SYN follows from `connect_syn` or a Fast Open sendmsg)
+    /// tcp_v4_connect / tcp_v6_connect: route, local address and port,
+    /// ISN, SYN_SENT; the SYN follows from `connect_syn` or a Fast Open
+    /// sendmsg)
     pub(super) fn start_connect(
         &self,
         g: &mut Inner,
-        daddr: Ipv4Addr,
+        daddr: IpAddr,
         dport: u16,
+        scope_id: u32,
+        target_ops: &'static dyn TcpAfOps,
     ) -> Result<(), KernelError> {
         let me = self.arc();
-        {
-            if g.cb.state != TcpState::Closed {
-                return Err(KernelError::AlreadyConnected);
-            }
-            let a = self.inet.get();
-            let ip_opt = self.inet.options();
-            let srr = ip_opt.as_ref().is_some_and(|o| o.m.srr != 0);
-            if srr && daddr.is_unspecified() {
-                return Err(KernelError::InvalidArgument);
-            }
-            let rt = self
-                .route((a.saddr, a.sport), (daddr, dport))
-                .inspect_err(|e| self.sk.net.mib.route_err(e))?;
-            if matches!(rt.rtype, RouteType::Broadcast | RouteType::Multicast) {
-                return Err(KernelError::NetworkUnreachable);
-            }
-            // Linux tcp_v4_connect: without a source route, adopt the
-            // routed destination (rewrites 0.0.0.0 -> 127.0.0.1 so ehash
-            // matches incoming SYN-ACK/RST segments).
-            let daddr = if srr { daddr } else { rt.daddr };
-            let saddr = if a.saddr.is_unspecified() {
-                rt.saddr
-            } else {
-                a.saddr
-            };
-            let want = Tuple {
-                laddr: saddr,
-                lport: a.sport,
-                raddr: daddr,
-                rport: dport,
-            };
-            let range = self.sk.net.port_range.get();
-            // Pre-allocate both `Eh` and `Box<TcpCb>` before touching
-            // the hash/bind tables or mutating `self.inet.addr` so OOM
-            // leaves socket state untouched.
-            let eh = table::Eh::new(&self.sk.net, Ent::Sk(me.clone()), Gfp::KERNEL)?;
-            let cb_slot = crate::util::kalloc::try_box_uninit::<TcpCb>()?;
-            let (t, reuse) = self.sk.net.tcp.connect(&me, &eh, want, range)?;
-            g.tuple = Some(t);
-            g.eh = Some(eh);
-            if a.sport == 0 {
-                g.bound = true;
-            }
-            {
-                let mut ad = self.inet.addr.lock();
-                ad.saddr = saddr;
-                if ad.rcv_saddr.is_unspecified() {
-                    ad.rcv_saddr = saddr;
-                }
-                ad.sport = t.lport;
-                ad.daddr = daddr;
-                ad.dport = dport;
-            }
-            g.ss = Ss::Connecting;
-            self.sk.clear_shutdown();
-            // A new connection starts with no pending error (Linux
-            // tcp_connect_init)
-            self.sk.store_err(0);
-            let mut c = cfg(&self.sk.net);
-            c.syn_retries = self.syncnt(&g.cb.opts);
-            let net = Arc::clone(&self.sk.net.tcp_net);
-            let mut cb = TcpCb::write_box(cb_slot, c, Arc::clone(&self.live), net);
-            cb.mib = Some(Arc::clone(&self.sk.net.mib));
-            cb.opts = g.cb.opts;
-            cb.ext_hdr_len = ip_opt.map_or(0, |o| u32::from(o.m.optlen));
-            (cb.rcvbuf, cb.sndbuf, cb.userlocks) = (g.cb.rcvbuf, g.cb.sndbuf, g.cb.userlocks);
-            // Writers may wait across a disconnect by another thread
-            cb.write_pending = g.cb.write_pending;
-            g.cb = cb;
-            let o = Open {
-                iss: isn(&t),
-                ts_off: ts_off(&t),
-                mss: rt.mtu.saturating_sub(cb::HDRS),
-                gso: gso_max(&rt.dev),
-            };
-            g.cb.connect_init(o, now_ms());
-            if let Some(r) = reuse {
-                g.cb.tw_reuse(&r);
-            }
-            Ok(())
+        if g.cb.state != TcpState::Closed {
+            return Err(KernelError::AlreadyConnected);
         }
+        let a = self.addr();
+        let rt = target_ops.route_connect(self, a.saddr, a.sport, daddr, dport, scope_id)?;
+        let want = Tuple {
+            laddr: rt.saddr,
+            lport: a.sport,
+            raddr: rt.daddr,
+            rport: dport,
+        }
+        .canonical();
+        let range = self.sk.net.port_range.get();
+        // Pre-allocate both `Eh` and `Box<TcpCb>` before touching
+        // the hash/bind tables, `af_ops`, or `self.addr` so OOM
+        // leaves socket state untouched.
+        let eh = table::Eh::new(&self.sk.net, Ent::Sk(me.clone()), Gfp::KERNEL)?;
+        let cb_slot = crate::util::kalloc::try_box_uninit::<TcpCb>()?;
+        let (t, reuse) = self.sk.net.tcp.connect(&me, &eh, want, range)?;
+        self.set_af_ops(target_ops);
+        g.tuple = Some(t);
+        g.eh = Some(eh);
+        if a.sport == 0 {
+            g.bound = true;
+        }
+        let snap = {
+            let mut ad = self.addr.lock();
+            ad.saddr = rt.saddr;
+            if is_any_addr(ad.rcv_saddr) {
+                ad.rcv_saddr = rt.saddr;
+            }
+            ad.sport = t.lport;
+            ad.daddr = rt.daddr;
+            ad.dport = dport;
+            ad.rscope = if matches!(rt.daddr, IpAddr::V6(v6) if v6.needs_scope_id()) {
+                scope_id
+            } else {
+                0
+            };
+            *ad
+        };
+        self.sync_inet_addr(&snap);
+        g.ss = Ss::Connecting;
+        self.sk.clear_shutdown();
+        // A new connection starts with no pending error (Linux
+        // tcp_connect_init)
+        self.sk.store_err(0);
+        let mut c = cfg(&self.sk.net);
+        c.syn_retries = self.syncnt(&g.cb.opts);
+        let net = Arc::clone(&self.sk.net.tcp_net);
+        let mut cb = TcpCb::write_box(cb_slot, c, Arc::clone(&self.live), net);
+        cb.set_ip_hdr_len(target_ops.hdr_len().saturating_sub(output::HLEN as u16));
+        cb.mib = Some(Arc::clone(&self.sk.net.mib));
+        cb.opts = g.cb.opts;
+        cb.ext_hdr_len = rt.ext_hdr_len;
+        (cb.rcvbuf, cb.sndbuf, cb.userlocks) = (g.cb.rcvbuf, g.cb.sndbuf, g.cb.userlocks);
+        // Writers may wait across a disconnect by another thread
+        cb.write_pending = g.cb.write_pending;
+        g.cb = cb;
+        let o = Open {
+            iss: target_ops.init_isn(&t),
+            ts_off: target_ops.init_ts_off(&t),
+            mss: rt.mtu.saturating_sub(u32::from(target_ops.hdr_len())),
+            gso: rt.gso,
+        };
+        g.cb.connect_init(o, now_ms());
+        if let Some(r) = reuse {
+            g.cb.tw_reuse(&r);
+        }
+        Ok(())
     }
 
     /// The rest of Linux tcp_v4_connect once SYN_SENT: TCP_FASTOPEN_CONNECT
@@ -166,7 +174,7 @@ impl TcpSock {
         if g.cb.opts.tfo_connect && !g.fastopen_req {
             let f = self.fastopen_cookie_check(g);
             if f.ok {
-                g.cb.defer_connect = true;
+                g.cb.handshake.set_deferred();
                 return true;
             }
             fo = Some(f);
@@ -185,10 +193,12 @@ impl TcpSock {
     pub(super) fn fastopen_cookie_check(&self, g: &mut Inner) -> cb::FoReq {
         let net = &self.sk.net;
         let now = now_ms();
-        let a = self.inet.get();
+        let a = self.addr();
         let (mss, cookie) = metrics::cache_get(metrics::Key::of(net), a.saddr, a.daddr, now);
         let (pause, check) = fastopen::active_should_disable(net, now);
-        g.cb.syn_fastopen_ch |= check;
+        if check {
+            g.cb.handshake.arm_blackhole_check();
+        }
         if pause {
             return cb::FoReq {
                 ok: false,
@@ -213,7 +223,7 @@ impl TcpSock {
 
     /// Linux tcp_fastopen_cache_set for this connection's addresses
     pub(super) fn fastopen_cache_set(&self, f: &cb::FoCache) {
-        let a = self.inet.get();
+        let a = self.addr();
         let net = &self.sk.net;
         let k = metrics::Key::of(net);
         metrics::cache_set(
@@ -234,7 +244,7 @@ impl TcpSock {
     /// loopback ends the pauses
     pub(super) fn fastopen_ofo_check(&self, g: &Inner) {
         let c = &g.cb;
-        if !c.syn_fastopen {
+        if !c.handshake.syn_fastopen() {
             return;
         }
         let net = &self.sk.net;
@@ -242,13 +252,11 @@ impl TcpSock {
             if c.ooo_fin_only() {
                 fastopen::active_disable(net, now_ms());
             }
-        } else if c.syn_fastopen_ch && net.tcp.tfo_disable_times.load(Ordering::Relaxed) != 0 {
-            let a = self.inet.get();
-            let lo = route::output(net, a.daddr, a.saddr, self.oif())
-                .is_ok_and(|rt| rt.dev.is_loopback());
-            if !lo {
-                net.tcp.tfo_disable_times.store(0, Ordering::Relaxed);
-            }
+        } else if c.handshake.blackhole_check()
+            && net.tcp.tfo_disable_times.load(Ordering::Relaxed) != 0
+            && !self.af_ops().is_loopback_route(self)
+        {
+            net.tcp.tfo_disable_times.store(0, Ordering::Relaxed);
         }
     }
 
@@ -278,7 +286,7 @@ impl TcpSock {
         g.fastopen_req = true;
         let mut out = self.out();
         let mut copied = 0;
-        let r = if g.cb.defer_connect {
+        let r = if g.cb.handshake.is_deferred() {
             copied = self.syn_data(g, &mut out, m);
             Err(KernelError::InProgress)
         } else {
@@ -288,9 +296,9 @@ impl TcpSock {
                         .addr
                         .as_deref()
                         .map_or(Err(KernelError::InvalidArgument), |a| {
-                            af_inet::sin_parse(a, false)
+                            self.parse_connect_addr(a)
                         });
-                    match r.and_then(|(d, p)| self.start_connect(g, d, p)) {
+                    match r.and_then(|(d, p, sc, ops)| self.start_connect(g, d, p, sc, ops)) {
                         Ok(()) => {
                             copied = self.syn_data(g, &mut out, m);
                             Err(KernelError::InProgress)
@@ -311,7 +319,7 @@ impl TcpSock {
             r => r,
         };
         g.fastopen_req = false;
-        g.cb.defer_connect = false;
+        g.cb.handshake.clear_deferred();
         (copied, r)
     }
 
@@ -352,14 +360,18 @@ impl TcpSock {
         match g.ss {
             Ss::Disconnecting => Err(Err(KernelError::InvalidArgument)),
             Ss::Connected => Err(Err(KernelError::AlreadyConnected)),
-            Ss::Connecting if g.cb.defer_connect => Err(Err(KernelError::AlreadyConnected)),
+            Ss::Connecting if g.cb.handshake.is_deferred() => {
+                Err(Err(KernelError::AlreadyConnected))
+            }
             Ss::Connecting => Ok(KernelError::AlreadyInProgress),
             Ss::Unconnected if g.cb.state != TcpState::Closed => {
                 Err(Err(KernelError::AlreadyConnected))
             }
             Ss::Unconnected => {
-                af_inet::sin_parse(a, false)
-                    .and_then(|(daddr, dport)| self.start_connect(g, daddr, dport))
+                self.parse_connect_addr(a)
+                    .and_then(|(daddr, dport, scope, ops)| {
+                        self.start_connect(g, daddr, dport, scope, ops)
+                    })
                     .map_err(Err)?;
                 // Deferred: connected as far as the caller sees (Linux:
                 // DEFER_CONNECT returns 0)
@@ -487,10 +499,7 @@ impl TcpSock {
     pub(super) fn disconnect_locked(&self, g: &mut Inner, out: &mut Out) {
         if g.cb.state == TcpState::Listen {
             self.sk.set_flag(sf::ACCEPTCONN, false);
-            self.sk
-                .net
-                .tcp
-                .listen_del(self.inet.get().sport, &self.arc());
+            self.sk.net.tcp.listen_del(self.addr().sport, &self.arc());
             let q = self.take_queue();
             if let Some(q) = q {
                 self.listen_stop(q);
@@ -498,6 +507,13 @@ impl TcpSock {
         }
         self.fastopen_ofo_check(g);
         g.cb.disconnect(out);
+        // Restore native IPv6 af_ops and header geometry on dual-stack sockets
+        // after a failed connect or explicit AF_UNSPEC disconnect (Linux
+        // tcp_disconnect / tcp_v6_connect failure path).
+        if self.sk_family == Family::Inet6 {
+            self.set_af_ops(&IPV6_SPECIFIC);
+            g.cb.set_ip_hdr_len(IPV6_SPECIFIC.hdr_len().saturating_sub(output::HLEN as u16));
+        }
         out.shut = 0;
         self.sk.clear_shutdown();
         g.ss = Ss::Unconnected;
@@ -516,13 +532,23 @@ impl TcpSock {
     /// The peer gone, and the local address if bind() did not fix it
     /// (Linux tcp_disconnect: inet_dport, inet_bhash2_reset_saddr)
     pub(super) fn reset_addrs(&self) {
-        let mut ad = self.inet.addr.lock();
-        ad.daddr = Ipv4Addr::default();
-        ad.dport = 0;
-        if !ad.addr_lock {
-            ad.saddr = Ipv4Addr::default();
-            ad.rcv_saddr = Ipv4Addr::default();
-        }
+        let unspec = match self.sk_family {
+            Family::Inet6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            Family::Inet | Family::Unspec => IpAddr::V4(Ipv4Addr::default()),
+        };
+        let snap = {
+            let mut ad = self.addr.lock();
+            ad.daddr = unspec;
+            ad.dport = 0;
+            ad.rscope = 0;
+            if !ad.addr_lock {
+                ad.saddr = unspec;
+                ad.rcv_saddr = unspec;
+                ad.lscope = 0;
+            }
+            *ad
+        };
+        self.sync_inet_addr(&snap);
     }
 
     /// SO_LINGER's time in ns, if close() waits; an exiting task does

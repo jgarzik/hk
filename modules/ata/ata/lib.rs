@@ -180,21 +180,27 @@ pub fn build_atapi_packet_tf(direction: u8, byte_len: usize, atapi_dmadir: bool)
 
 #[cfg(not(test))]
 mod ko {
-    extern "C" fn ata_init() -> i32 {
-        hk_mod::printkln!("ata: ATA/SATA midlayer & SAT translator initialized");
-        0
+    use hk_mod::err::ModResult;
+
+    struct AtaMod;
+
+    impl Drop for AtaMod {
+        fn drop(&mut self) {
+            hk_mod::printkln!("ata: unloaded");
+        }
     }
 
-    extern "C" fn ata_exit() {
-        hk_mod::printkln!("ata: unloaded");
+    fn ata_init() -> ModResult<AtaMod> {
+        hk_mod::printkln!("ata: ATA/SATA midlayer & SAT translator initialized");
+        Ok(AtaMod)
     }
 
     hk_mod::define_module! {
         name: "ata",
         license: "MIT",
         description: "ATA/SATA midlayer and SCSI-to-ATA Translation (SAT) layer",
+        state: AtaMod,
         init: ata_init,
-        exit: Some(ata_exit),
     }
 }
 

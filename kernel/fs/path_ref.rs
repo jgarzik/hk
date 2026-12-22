@@ -55,24 +55,6 @@ impl Path {
         MountRef::ptr_eq(&self.mnt, &o.mnt) && DentryRef::ptr_eq(&self.dentry, &o.dentry)
     }
 
-    /// Check if this path points to a directory
-    pub fn is_dir(&self) -> bool {
-        self.dentry
-            .get_inode()
-            .map(|i| i.mode().is_dir())
-            .unwrap_or(false)
-    }
-
-    /// Get the dentry
-    pub fn dentry(&self) -> &DentryRef {
-        &self.dentry
-    }
-
-    /// Get the mount
-    pub fn mnt(&self) -> &MountRef {
-        &self.mnt
-    }
-
     /// The mount and dentry (path_get of both, then path_put of this)
     pub fn into_parts(self) -> (MountRef, DentryRef) {
         (self.mnt.clone(), self.dentry.clone())

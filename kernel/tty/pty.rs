@@ -24,16 +24,15 @@ use spin::Once;
 
 use crate::fs::chardev::{CharDevice, DevId, major};
 use crate::fs::flags::O_CLOEXEC;
-use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::{File, Path};
-use crate::io::poll::PollTable;
 use crate::sync::Mutex;
 use crate::uaccess::{ioctl_read, ioctl_write};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
+use super::chardev::{TtyCharNode, TtyOpenPolicy};
 use super::ioctl::{TIOCGPTLCK, TIOCGPTN, TIOCGPTPEER, TIOCSPTLCK};
-use super::{Redirect, Termios, Tty, TtyDriver, TtyRef, Via, flip};
+use super::{Redirect, Termios, Tty, TtyDriver, Via, flip};
 
 /// Shared state of a Unix98 pty pair. Holds `Weak<Tty>` (never strong `Arc`)
 /// to avoid reference cycles through `Tty.driver`. Frees its devpts index on
@@ -44,7 +43,7 @@ pub struct PtyPair {
     /// Linux TTY_PTY_LOCK: starts locked until TIOCSPTLCK(0) (unlockpt)
     locked: AtomicBool,
     master_closed: AtomicBool,
-    pool: Weak<crate::fs::devpts::PtsIda>,
+    pool: Weak<crate::fs::filesystems::devpts::PtsIda>,
     /// Slave `(mnt, dentry)` path; keeps the devpts mount active while master
     /// is open and is dropped synchronously in master `post_close` (Linux
     /// `pts_mount` / `devpts_mntput`).
@@ -55,7 +54,7 @@ pub struct PtyPair {
 
 impl Drop for PtyPair {
     fn drop(&mut self) {
-        crate::fs::devpts::pty_free_index(&self.pool, self.index);
+        crate::fs::filesystems::devpts::pty_free_index(&self.pool, self.index);
     }
 }
 
@@ -218,7 +217,7 @@ impl TtyDriver for PtyDriver {
             let slave = self.pair.slave();
             let path = self.pair.peer_path.lock().take();
             let dentry = path.as_ref().map(|p| p.dentry.clone());
-            crate::fs::devpts::pty_unlink(dentry);
+            crate::fs::filesystems::devpts::pty_unlink(dentry);
             drop(path);
             if let Some(s) = slave {
                 s.hangup(false);
@@ -288,21 +287,17 @@ fn open_peer(_master_file: &File, pair: &Arc<PtyPair>, raw_flags: u32) -> Result
     Ok(i64::from(fd))
 }
 
-/// `/dev/ptmx` (5:2) character device (Linux ptmx_open)
-pub struct PtmxCharDevice;
+/// `/dev/ptmx` (5:2) open policy (Linux `ptmx_open`).
+pub struct PtmxPolicy;
 
-impl CharDevice for PtmxCharDevice {
+impl TtyOpenPolicy for PtmxPolicy {
     fn name(&self) -> &str {
         "ptmx"
     }
 
-    fn can_poll(&self) -> bool {
-        true
-    }
-
-    fn open(&self, file: &File) -> Result<(), KernelError> {
-        let (mnt, sb) = crate::fs::devpts::resolve_sb(file)?;
-        let (idx, pool) = crate::fs::devpts::pty_alloc_index(&sb)?;
+    fn open_tty(&self, file: &File) -> Result<(), KernelError> {
+        let (mnt, sb) = crate::fs::filesystems::devpts::resolve_sb(file)?;
+        let (idx, pool) = crate::fs::filesystems::devpts::pty_alloc_index(&sb)?;
         // Once `pair` is built, its `Drop` owns freeing `idx`.
         let pair = match try_arc(PtyPair {
             index: idx,
@@ -315,7 +310,7 @@ impl CharDevice for PtmxCharDevice {
         }) {
             Ok(p) => p,
             Err(e) => {
-                crate::fs::devpts::pty_free_index(&pool, idx);
+                crate::fs::filesystems::devpts::pty_free_index(&pool, idx);
                 return Err(e);
             }
         };
@@ -348,7 +343,7 @@ impl CharDevice for PtmxCharDevice {
         )?;
         let slave = Tty::alloc_pty(
             "pts",
-            crate::fs::devpts::slave_dev_id(idx),
+            crate::fs::filesystems::devpts::slave_dev_id(idx),
             s_drv,
             Termios::cooked(),
             s_end,
@@ -356,110 +351,40 @@ impl CharDevice for PtmxCharDevice {
         pair.master.call_once(|| Arc::downgrade(&master));
         pair.slave.call_once(|| Arc::downgrade(&slave));
 
-        flip::register_dyn(&master)?;
-        flip::register_dyn(&slave)?;
+        flip::register(&master)?;
+        flip::register(&slave)?;
 
-        let dentry = crate::fs::devpts::pty_create_node(&sb, idx, &pair, &slave)?;
+        let dentry = crate::fs::filesystems::devpts::pty_create_node(&sb, idx, &pair, &slave)?;
         *pair.peer_path.lock() = Some(Path::new(mnt, dentry));
 
-        if let Err(e) = Redirect::open(file, TtyRef::Dyn(master), Via::Master) {
+        if let Err(e) = Redirect::open(file, master, Via::Master) {
             pair.master_closed.store(true, Ordering::Release);
             let path = pair.peer_path.lock().take();
             let dentry = path.as_ref().map(|p| p.dentry.clone());
-            crate::fs::devpts::pty_unlink(dentry);
+            crate::fs::filesystems::devpts::pty_unlink(dentry);
             drop(path);
             return Err(e);
         }
         Ok(())
     }
-
-    fn release(&self, file: &File) {
-        Redirect::release(file);
-    }
-
-    fn read(&self, file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
-        let tty = Redirect::tty(file)?;
-        CharDevice::read(&*tty, file, to)
-    }
-
-    fn write(&self, file: &File, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
-        let tty = Redirect::tty(file)?;
-        CharDevice::write(&*tty, file, from)
-    }
-
-    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
-        let tty = Redirect::tty(file)?;
-        CharDevice::ioctl(&*tty, file, cmd, arg)
-    }
-
-    fn fasync(&self, file: &File, fd: i32, on: bool) -> Option<Result<(), KernelError>> {
-        match Redirect::tty(file) {
-            Ok(t) => CharDevice::fasync(&*t, file, fd, on),
-            Err(e) => Some(Err(e)),
-        }
-    }
-
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
-        match Redirect::tty(file) {
-            Ok(t) => CharDevice::poll(&*t, file, pt),
-            Err(_) => crate::io::poll::POLLERR,
-        }
-    }
 }
 
-/// `/dev/pts/<N>` (136:N) character device (Linux pts_unix98_lookup + pty_open)
-pub struct PtsCharDevice;
+/// `/dev/pts/<N>` (136:N) open policy (Linux `pts_unix98_lookup` + `pty_open`).
+struct PtsPolicy;
 
-impl CharDevice for PtsCharDevice {
+impl TtyOpenPolicy for PtsPolicy {
     fn name(&self) -> &str {
         "pts"
     }
 
-    fn can_poll(&self) -> bool {
-        true
-    }
-
-    fn open(&self, file: &File) -> Result<(), KernelError> {
+    fn open_tty(&self, file: &File) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::Io)?;
-        let pair = crate::fs::devpts::inode_pty(&inode).ok_or(KernelError::Io)?;
+        let pair = crate::fs::filesystems::devpts::inode_pty(&inode).ok_or(KernelError::Io)?;
         if pair.master_closed.load(Ordering::Acquire) || pair.is_locked() {
             return Err(KernelError::Io);
         }
         let slave = pair.slave().ok_or(KernelError::Io)?;
-        Redirect::open(file, TtyRef::Dyn(slave), Via::Node)
-    }
-
-    fn release(&self, file: &File) {
-        Redirect::release(file);
-    }
-
-    fn read(&self, file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
-        let tty = Redirect::tty(file)?;
-        CharDevice::read(&*tty, file, to)
-    }
-
-    fn write(&self, file: &File, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
-        let tty = Redirect::tty(file)?;
-        CharDevice::write(&*tty, file, from)
-    }
-
-    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
-        let tty = Redirect::tty(file)?;
-        CharDevice::ioctl(&*tty, file, cmd, arg)
-    }
-
-    fn fasync(&self, file: &File, fd: i32, on: bool) -> Option<Result<(), KernelError>> {
-        match Redirect::tty(file) {
-            Ok(t) => CharDevice::fasync(&*t, file, fd, on),
-            Err(e) => Some(Err(e)),
-        }
-    }
-
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
-        match Redirect::tty(file) {
-            Ok(t) => CharDevice::poll(&*t, file, pt),
-            Err(_) => crate::io::poll::POLLERR,
-        }
+        Redirect::open(file, slave, Via::Node)
     }
 }
 
@@ -468,6 +393,8 @@ static PTS_DEV: Once<Arc<dyn CharDevice>> = Once::new();
 /// Singleton `/dev/pts/<N>` character device handler for major 136..=143
 pub fn pts_chardev() -> Arc<dyn CharDevice> {
     PTS_DEV
-        .call_once(|| crate::util::kalloc::arc_nofail(PtsCharDevice) as Arc<dyn CharDevice>)
+        .call_once(|| {
+            crate::util::kalloc::arc_nofail(TtyCharNode(PtsPolicy)) as Arc<dyn CharDevice>
+        })
         .clone()
 }

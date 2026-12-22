@@ -10,6 +10,7 @@
 use alloc::vec::Vec;
 
 use super::{AF_INET, AF_INET6, InetDiagEntry};
+use crate::net::uapi::IpAddr;
 use crate::util::error::KernelError;
 
 const NOP: u8 = 0;
@@ -103,32 +104,44 @@ impl<'a> Op<'a> {
             D_LE => e.dport <= self.port()?,
             // Its port is not one bind() asked for
             AUTO => !e.full.as_ref().is_some_and(|f| f.inet.get().port_lock),
-            S_COND => self.host(e.sport, e.saddr.to_be_bytes())?,
-            D_COND => self.host(e.dport, e.daddr.to_be_bytes())?,
+            S_COND => self.host(e.sport, e.saddr)?,
+            D_COND => self.host(e.dport, e.daddr)?,
             DEV_COND => e.bound_if == self.word(0)?,
             MARK_COND => e.mark & self.word(1)? == self.word(0)?,
             _ => return None,
         })
     }
 
-    /// Linux inet_diag_bc_run's INET_DIAG_BC_S_COND / D_COND on an
-    /// AF_INET socket
-    fn host(&self, port: u16, addr: [u8; 4]) -> Option<bool> {
-        let (family, plen) = (self.arg.first()?, u32::from(*self.arg.get(1)?));
+    /// Linux `inet_diag_bc_run`'s `INET_DIAG_BC_S_COND` / `D_COND` on an
+    /// `AF_INET` or `AF_INET6` socket.
+    fn host(&self, port: u16, addr: IpAddr) -> Option<bool> {
+        let (family, plen) = (*self.arg.first()?, u32::from(*self.arg.get(1)?));
         let want = self.word(1)? as i32;
         if want != -1 && want != i32::from(port) {
             return Some(false);
         }
-        if *family != 0 && *family != AF_INET {
+        let sock_family = addr.family().as_u8();
+        if family != 0 && family != sock_family {
             return Some(false);
         }
         if plen == 0 {
             return Some(true);
         }
-        let mask = u32::MAX.checked_shl(32 - plen).unwrap_or(0);
-        let cond = self.arg.get(HOSTCOND..HOSTCOND + 4)?;
-        let cond = u32::from_be_bytes(cond.try_into().ok()?);
-        Some((cond ^ u32::from_be_bytes(addr)) & mask == 0)
+        match addr {
+            IpAddr::V4(v4) => {
+                let mask = u32::MAX.checked_shl(32 - plen).unwrap_or(0);
+                let cond = self.arg.get(HOSTCOND..HOSTCOND + 4)?;
+                let cond = u32::from_be_bytes(cond.try_into().ok()?);
+                Some((cond ^ u32::from_be_bytes(v4.to_be_bytes())) & mask == 0)
+            }
+            IpAddr::V6(v6) => {
+                let mask = u128::MAX.checked_shl(128 - plen).unwrap_or(0);
+                let cond = self.arg.get(HOSTCOND..HOSTCOND + 16)?;
+                let cond = u128::from_be_bytes(cond.try_into().ok()?);
+                let a = u128::from_be_bytes(v6.octets());
+                Some((cond ^ a) & mask == 0)
+            }
+        }
     }
 }
 
@@ -211,13 +224,13 @@ pub(super) fn run(bc: &[u8], e: &InetDiagEntry<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::ipv4::Ipv4Addr;
+    use crate::net::inet::ipv4::Ipv4Addr;
 
     fn entry() -> InetDiagEntry<'static> {
         InetDiagEntry {
             sport: 80,
             dport: 4000,
-            saddr: Ipv4Addr::from_be_bytes([10, 1, 2, 3]),
+            saddr: IpAddr::V4(Ipv4Addr::from_be_bytes([10, 1, 2, 3])),
             mark: 0x12,
             bound_if: 3,
             ..InetDiagEntry::default()
@@ -266,6 +279,41 @@ mod tests {
         assert!(!accepts(&host(32, -1, [10, 1, 2, 99])));
         assert!(accepts(&host(32, 80, [10, 1, 2, 3])));
         assert!(!accepts(&host(0, 81, [0; 4])));
+
+        // IPv6 host prefix matching
+        let v6_addr = crate::net::inet6::ipv6::Ipv6Addr::from_bytes([
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5,
+        ]);
+        let e6 = InetDiagEntry {
+            sport: 443,
+            saddr: IpAddr::V6(v6_addr),
+            daddr: IpAddr::V6(crate::net::inet6::ipv6::Ipv6Addr::UNSPECIFIED),
+            ..InetDiagEntry::default()
+        };
+        let host6 = |plen: u8, port: i32, a: [u8; 16]| {
+            [
+                op(S_COND, 28, 32),
+                alloc::vec![AF_INET6, plen, 0, 0],
+                port.to_ne_bytes().to_vec(),
+                a.to_vec(),
+            ]
+            .concat()
+        };
+        let bc6_match = host6(
+            64,
+            -1,
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 99],
+        );
+        let bc6_miss = host6(
+            128,
+            -1,
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 99],
+        );
+        assert_eq!(audit(&bc6_match, true), Ok(()));
+        assert!(run(&bc6_match, &e6));
+        assert!(!run(&bc6_match, &entry()));
+        assert_eq!(audit(&bc6_miss, true), Ok(()));
+        assert!(!run(&bc6_miss, &e6));
     }
 
     /// "sport = :81 or sport = :80", as ss compiles it: a jump joins

@@ -29,7 +29,8 @@
 use alloc::sync::{Arc, Weak};
 
 use crate::sync::IrqSpinlock;
-use crate::task::percpu::{WakeMode, current, try_to_wake_up};
+use crate::task::current::current;
+use crate::task::sched::{WakeMode, try_to_wake_up};
 use crate::task::{Task, tif};
 use crate::util::error::KernelError;
 use crate::util::list::{Link, List};

@@ -6,6 +6,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use hk_mod::err::{EINVAL, ModResult};
 use hk_mod::{define_module, printkln};
 
 #[repr(C)]
@@ -19,7 +20,15 @@ unsafe extern "C" {
     fn hk_modtest_calls() -> u64;
 }
 
-extern "C" fn mod_init() -> i32 {
+struct ModTest;
+
+impl Drop for ModTest {
+    fn drop(&mut self) {
+        printkln!("hk_modtest: unloaded");
+    }
+}
+
+fn mod_init() -> ModResult<ModTest> {
     // Exercise kernel heap allocation from inside a .ko module.
     let mut v = Vec::new();
     for i in 0..16u64 {
@@ -34,20 +43,16 @@ extern "C" fn mod_init() -> i32 {
     // SAFETY: `hk_modtest_calls` has no preconditions.
     let calls = unsafe { hk_modtest_calls() };
     if sum != 42 || calls == 0 {
-        return -22; // -EINVAL
+        return Err(EINVAL);
     }
     printkln!("hk_modtest: initialized (sum={}, calls={})", sum, calls);
-    0
-}
-
-extern "C" fn mod_exit() {
-    printkln!("hk_modtest: unloaded");
+    Ok(ModTest)
 }
 
 define_module! {
     name: "hk_modtest",
     license: "MIT",
     description: "hk module loader consumer test",
+    state: ModTest,
     init: mod_init,
-    exit: Some(mod_exit),
 }

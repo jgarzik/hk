@@ -41,9 +41,9 @@ pub mod uapi;
 use core::arch::asm;
 
 use crate::arch::{
-    Arch, ArchBusOps, ContextOps, CpuOps, ExceptionOps, FrameAlloc, HaltOps, HwCpuId, InitramfsOps,
-    LocalTimerOps, MemoryLayoutOps, PerCpuOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps,
-    SchedArch, SmpOps, TimekeeperOps, UserModeOps, VfsInitOps,
+    Arch, ArchBusOps, ContextOps, CpuOps, ExceptionOps, HaltOps, HwCpuId, InitramfsOps,
+    LocalTimerOps, MemoryLayoutOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps, SchedArch,
+    SmpOps, TimekeeperOps, UserModeOps,
 };
 
 /// AArch64 trap frame for saving/restoring CPU state on exception entry
@@ -134,7 +134,7 @@ impl crate::arch::UserRegs for Aarch64TrapFrame {
     /// (Linux setup_restart_syscall)
     fn restart_block(&mut self) {
         self.restart_syscall();
-        self.x[8] = syscall::SYS_RESTART_SYSCALL;
+        self.x[8] = crate::syscall::arm64_nr_of(crate::syscall::Sys::RestartSyscall);
     }
 
     fn sync_syscall_args(&mut self) {
@@ -149,15 +149,10 @@ pub use context::Aarch64TaskContext;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Aarch64Arch;
 
-impl Arch for Aarch64Arch {
-    type TrapFrame = Aarch64TrapFrame;
-    type VirtAddr = u64;
-    type PhysAddr = u64;
-
-    fn user_entry_frame(entry: Self::VirtAddr, user_stack_top: Self::VirtAddr) -> Self::TrapFrame {
-        // SPSR: EL0t (return to EL0, use SP_EL0), DAIF clear (interrupts enabled)
-        // Bits [3:0] = 0b0000 (EL0t), bits [9:6] = 0 (DAIF clear)
-        Aarch64TrapFrame {
+impl Aarch64TrapFrame {
+    /// A frame for entering EL0t user mode with interrupts enabled.
+    fn new_user(entry: u64, user_stack_top: u64) -> Self {
+        Self {
             elr: entry,
             sp: user_stack_top,
             spsr: 0,
@@ -165,6 +160,10 @@ impl Arch for Aarch64Arch {
             ..Default::default()
         }
     }
+}
+
+impl Arch for Aarch64Arch {
+    type TrapFrame = Aarch64TrapFrame;
 }
 
 // ============================================================================
@@ -180,11 +179,6 @@ impl CpuOps for Aarch64Arch {
     #[inline]
     fn disable_interrupts() {
         cpu::disable_interrupts();
-    }
-
-    #[inline]
-    fn halt() {
-        cpu::halt();
     }
 
     #[inline]
@@ -267,10 +261,7 @@ impl PlatformOps for Aarch64Arch {
 // ============================================================================
 
 impl SmpOps for Aarch64Arch {
-    fn smp_init<FA: FrameAlloc<PhysAddr = u64>>(
-        platform: &PlatformInfo,
-        _frame_alloc: &mut FA,
-    ) -> usize {
+    fn smp_init(platform: &PlatformInfo) -> usize {
         smp::init(&platform.cpus)
     }
 
@@ -408,8 +399,8 @@ impl ArchBusOps for Aarch64Arch {
                 );
             }
         }
-        serial::PL011_DRIVER.register();
-        rtc::PL031_DRIVER.register();
+        serial::register_pl011_driver();
+        rtc::register_pl031_driver();
     }
 
     /// Discover PCI ECAM (`reg`/`bus-range`) and 32-bit MMIO window (`ranges`)
@@ -426,7 +417,7 @@ impl ArchBusOps for Aarch64Arch {
         };
         PCI_MMIO_WINDOW.call_once(|| mmio);
         // SAFETY: DT-discovered (or QEMU virt fallback) ECAM device memory
-        let ecam_virt = unsafe { crate::mm::ioremap::ioremap(ecam_phys, ecam_size) }
+        let ecam_virt = unsafe { crate::mm::pgtable::ioremap::ioremap(ecam_phys, ecam_size) }
             .expect("PCI: Failed to ioremap ECAM region");
         // SAFETY: ecam_size bytes just mapped, never unmapped
         unsafe {
@@ -450,7 +441,7 @@ impl ArchBusOps for Aarch64Arch {
 impl UserModeOps for Aarch64Arch {
     unsafe fn jump_to_user(entry: u64, user_stack: u64, kernel_stack: u64, syscall_nr: u64) -> ! {
         // Enter user mode at `entry` (the task's TTBR0 is loaded:
-        // mm::tlb::switch_mm): every register zero, EL0t with
+        // mm::pgtable::tlb::switch_mm): every register zero, EL0t with
         // interrupts enabled (Linux start_thread; the FP/SIMD state was
         // zeroed by exec's fpsimd::flush_thread), in the pt_regs at the
         // top of its kernel stack,
@@ -461,7 +452,7 @@ impl UserModeOps for Aarch64Arch {
             as *mut Aarch64TrapFrame;
         // The exec syscall's number stays (Linux start_thread keeps
         // syscallno)
-        let mut frame = Self::user_entry_frame(entry, user_stack);
+        let mut frame = Aarch64TrapFrame::new_user(entry, user_stack);
         frame.syscallno = syscall_nr;
         // SAFETY: the top of this task's kernel stack, below the caller's
         // frames only if the caller runs on another stack (init)
@@ -484,61 +475,6 @@ impl UserModeOps for Aarch64Arch {
                 options(noreturn)
             );
         }
-    }
-}
-
-// ============================================================================
-// PerCpuOps trait implementation
-// ============================================================================
-
-impl PerCpuOps for Aarch64Arch {
-    #[inline]
-    fn try_current_cpu_id() -> Option<u32> {
-        percpu::try_current_cpu().map(percpu::PerCpu::id)
-    }
-
-    #[inline]
-    fn current_task_ptr() -> usize {
-        match percpu::try_current_cpu() {
-            Some(p) => p.curr.load(core::sync::atomic::Ordering::Relaxed),
-            None => crate::task::percpu::no_percpu_task(),
-        }
-    }
-
-    #[inline]
-    fn set_current_task_ptr(t: usize) {
-        if let Some(p) = percpu::try_current_cpu() {
-            p.curr.store(t, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    fn current_task_ptr_of(cpu: u32) -> usize {
-        percpu::get_percpu(cpu)
-            .curr
-            .load(core::sync::atomic::Ordering::Relaxed)
-    }
-
-    #[inline]
-    fn interrupt_depth() -> u32 {
-        percpu::try_current_cpu()
-            .map(|p| {
-                p.interrupt_depth
-                    .load(core::sync::atomic::Ordering::Relaxed)
-            })
-            .unwrap_or(0)
-    }
-
-    #[inline]
-    fn irq_from_user() -> bool {
-        percpu::try_current_cpu()
-            .is_some_and(|p| p.irq_user.load(core::sync::atomic::Ordering::Relaxed))
-    }
-
-    fn cpu_online(cpu: u32) -> bool {
-        (cpu as usize) < percpu::MAX_CPUS
-            && percpu::get_percpu(cpu)
-                .is_online
-                .load(core::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -620,9 +556,9 @@ impl MemoryLayoutOps for Aarch64Arch {
     fn memblock_init() {
         // `kmap::init` told it the RAM and the ranges in use; now the
         // whole linear map can be allocated from
-        crate::mm::memblock::MEMBLOCK
+        crate::mm::alloc::memblock::MEMBLOCK
             .lock()
-            .set_limit(crate::mm::swapper::direct_end());
+            .set_limit(crate::mm::pgtable::swapper::direct_end());
     }
 }
 
@@ -641,7 +577,7 @@ impl ExceptionOps for Aarch64Arch {
 }
 
 impl InitramfsOps for Aarch64Arch {
-    fn get_initramfs() -> crate::fs::ramfs::cpio::Initrd {
+    fn get_initramfs() -> crate::fs::filesystems::ramfs::cpio::Initrd {
         // The boot loader's, from the DTB
         if let Some(info) = dtb::extract_initramfs() {
             crate::printkln!(
@@ -652,7 +588,9 @@ impl InitramfsOps for Aarch64Arch {
             );
             // SAFETY: the DTB's initrd range, reserved since boot
             // (`memblock_init`) and read by nothing else
-            return unsafe { crate::fs::ramfs::cpio::Initrd::loaded(info.start, info.end) };
+            return unsafe {
+                crate::fs::filesystems::ramfs::cpio::Initrd::loaded(info.start, info.end)
+            };
         }
 
         // Fall back to embedded initramfs (built into kernel binary)
@@ -660,23 +598,13 @@ impl InitramfsOps for Aarch64Arch {
             "Using embedded initramfs ({} bytes)",
             EMBEDDED_INITRAMFS.len()
         );
-        crate::fs::ramfs::cpio::Initrd::builtin(EMBEDDED_INITRAMFS)
+        crate::fs::filesystems::ramfs::cpio::Initrd::builtin(EMBEDDED_INITRAMFS)
     }
 }
 
 /// Embedded initramfs for aarch64 (fallback when DTB doesn't provide initramfs)
 /// This embeds the initramfs directly into the kernel binary.
 static EMBEDDED_INITRAMFS: &[u8] = include_bytes!("../../../target/user/initramfs-aarch64.cpio");
-
-impl VfsInitOps for Aarch64Arch {
-    fn init_vfs_extras() {
-        // Create /vfat_test mount point for USB disk VFAT testing
-        // (Similar to x86's init_vfat_ramdisk which creates this directory)
-        if let Ok(root_dentry) = crate::fs::lookup_path(b"/") {
-            let _ = crate::fs::ramfs::ramfs_create_dir(&root_dentry, b"vfat_test");
-        }
-    }
-}
 
 /// AArch64 Kernel entry point called from boot.S
 ///

@@ -182,25 +182,19 @@ fn answer(r: &Outcome) -> Answer {
 
 #[cfg(not(test))]
 pub(crate) mod ko {
-    use alloc::boxed::Box;
     use alloc::string::String;
     use alloc::sync::Arc;
-    use core::ffi::c_void;
     use core::fmt::Write as _;
     use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
     use hk_mod::abi::CAP_SYS_RAWIO;
-    use hk_mod::dev::{
-        Bus, Class, DeviceRef, Driver, dev_create_file_show, device_args_named, device_create_raw,
-    };
+    use hk_mod::dev::{Bus, Class, DeviceBuilder, DeviceRef, Driver, DriverOps};
     use hk_mod::dma::phys_to_virt;
-    use hk_mod::drv_abi::{
-        BdevOpen, Extent, HkBio, HkDevice, HkDiskOps, HkDriverOps, HkQueueLimits, Medium,
-    };
+    use hk_mod::drv_abi::{BdevOpen, Extent, HkQueueLimits, Medium};
     use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEDIUM, ENOTTY, ENXIO, ModResult};
     use hk_mod::gendisk::{
-        BioOp, BioRef, DiskRegistration, SECTOR_SHIFT, disk_name, major, register_blkdev,
-        unregister_blkdev,
+        BioOp, BioRef, DiskConfig, DiskOps, DiskRegistration, SECTOR_SHIFT, disk_name, major,
+        register_blkdev, unregister_blkdev,
     };
     use hk_mod::sync::{Ida, SleepMutex, capable, monotonic_ns, msleep, with_memalloc_noio};
     use hk_mod::{try_arc, try_box, try_vec};
@@ -211,7 +205,7 @@ pub(crate) mod ko {
         media_changed, no_medium, retry, spin, validate_geometry,
     };
     use crate::Index;
-    use crate::bus::sdev_from_hk_device;
+    use crate::bus::sdev_from_device;
     use crate::cache::{self, Cache};
     use crate::cmd::ScsiCmd;
     use crate::device::ScsiDevice;
@@ -551,7 +545,7 @@ pub(crate) mod ko {
                 return self.sync_cache().map_err(|_| EIO);
             }
             let mut pos = bio.sector() << SECTOR_SHIFT;
-            let nsegs = bio.seg_count();
+            let nsegs = bio.nr_segs();
             for idx in 0..nsegs {
                 let seg = bio.seg(idx).ok_or(EIO)?;
                 if !pos.is_multiple_of(ss) || !(seg.len as u64).is_multiple_of(ss) {
@@ -585,114 +579,61 @@ pub(crate) mod ko {
         _index: Index,
     }
 
-    /// # Safety
-    /// Invoked by kernel block layer with live `ctx` (`Box<DiskCtx>`) and owned `bio`.
-    unsafe extern "C" fn sd_submit_bio(ctx: *mut c_void, bio: *mut HkBio) {
-        // SAFETY: `ctx` is a live `DiskCtx` owned by the registered disk.
-        let dctx = unsafe { &*ctx.cast::<DiskCtx>() };
-        // SAFETY: kernel transfers ownership of `bio`.
-        let bio_ref = unsafe { BioRef::from_raw(bio) };
-        let res = dctx.disk.do_bio(&bio_ref);
-        bio_ref.finish(res);
-    }
+    impl DiskOps for DiskCtx {
+        const HAS_IOCTL: bool = true;
 
-    /// # Safety
-    /// Invoked by kernel block ioctl path with live `ctx` and writable `ret_out`.
-    unsafe extern "C" fn sd_ioctl(
-        ctx: *mut c_void,
-        from: BdevOpen,
-        cmd: u32,
-        arg: u64,
-        ret_out: *mut i64,
-    ) -> i32 {
-        // SAFETY: `ctx` is a live `DiskCtx`.
-        let dctx = unsafe { &*ctx.cast::<DiskCtx>() };
-        let sdev = &dctx.disk.sdev;
-        // A command reaches all of the disk, not the partition alone
-        if from.extent == Extent::Partition && !capable(CAP_SYS_RAWIO) {
-            return ENOTTY;
+        fn has_check_media(&self) -> bool {
+            self.disk.changed.is_some()
         }
-        if !sdev.state().online() {
-            return ENODEV;
+
+        fn submit_bio(&self, bio: BioRef) {
+            let res = self.disk.do_bio(&bio);
+            bio.finish(res);
         }
-        match scsi_ioctl(sdev, Filter::By(from.access), cmd, arg) {
-            Ok(v) => {
-                // SAFETY: `ret_out` is writable.
-                unsafe { *ret_out = v };
-                0
+
+        fn ioctl(&self, from: BdevOpen, cmd: u32, arg: u64) -> ModResult<i64> {
+            let sdev = &self.disk.sdev;
+            // A command reaches all of the disk, not the partition alone
+            if from.extent == Extent::Partition && !capable(CAP_SYS_RAWIO) {
+                return Err(ENOTTY);
             }
-            Err(e) => e,
-        }
-    }
-
-    /// The type of `HkDiskOps::check_media`
-    type CheckMedia = unsafe extern "C" fn(ctx: *mut c_void, medium: *mut Medium) -> i32;
-
-    /// # Safety
-    /// Invoked by the block layer with live `ctx` and writable `medium`.
-    unsafe extern "C" fn sd_check_media(ctx: *mut c_void, medium: *mut Medium) -> i32 {
-        // SAFETY: `ctx` is a live `DiskCtx`.
-        let dctx = unsafe { &*ctx.cast::<DiskCtx>() };
-        match dctx.disk.check_media(&dctx.name) {
-            Ok(None) => 0,
-            Ok(Some(m)) => {
-                // SAFETY: `medium` is writable.
-                unsafe { *medium = m };
-                1
+            if !sdev.state().online() {
+                return Err(ENODEV);
             }
-            Err(e) => e,
+            scsi_ioctl(sdev, Filter::By(from.access), cmd, arg)
+        }
+
+        fn check_media(&self) -> ModResult<Option<Medium>> {
+            self.disk.check_media(&self.name)
         }
     }
 
-    /// # Safety
-    /// Invoked once when the kernel `Disk` is finally dropped.
-    unsafe extern "C" fn sd_disk_drop(ctx: *mut c_void) {
-        if !ctx.is_null() {
-            // SAFETY: `ctx` came from `Box::into_raw(try_box(DiskCtx))`.
-            unsafe { drop(Box::from_raw(ctx.cast::<DiskCtx>())) };
-        }
-    }
-
-    /// # Safety
-    /// Invoked by `hk_device_create` for `/sys/class/scsi_disk/H:C:I:L`,
-    /// `ctx` a live `Arc<ScsiDisk>`.
-    unsafe extern "C" fn scsi_disk_attrs_cb(ctx: *mut c_void, dev: *const HkDevice) -> i32 {
-        // SAFETY: the caller's contract.
-        let disk = unsafe { &*ctx.cast::<Arc<ScsiDisk>>() };
-        let create = || -> ModResult<()> {
-            let cache_type = Arc::downgrade(disk);
-            let fua = Arc::downgrade(disk);
-            // SAFETY: `dev` is live during `attrs` callback.
-            unsafe {
-                dev_create_file_show(dev, "cache_type", 0o444, move |o| {
-                    if let Some(d) = cache_type.upgrade() {
-                        let _ = writeln!(o, "{}", d.cache().as_str());
-                    }
-                })?;
-                dev_create_file_show(dev, "FUA", 0o444, move |o| {
-                    if let Some(d) = fua.upgrade() {
-                        let _ = writeln!(o, "{}", u8::from(d.cache().dpofua));
-                    }
-                })?;
-                dev_create_file_show(dev, "allow_restart", 0o444, |o| {
-                    let _ = writeln!(o, "0");
-                })?;
-                dev_create_file_show(dev, "manage_start_stop", 0o444, |o| {
-                    let _ = writeln!(o, "0");
-                })?;
-                dev_create_file_show(dev, "protection_type", 0o444, |o| {
-                    let _ = writeln!(o, "0");
-                })?;
+    fn scsi_disk_attrs(dev: &DeviceRef, disk: &Arc<ScsiDisk>) -> ModResult<()> {
+        let cache_type = Arc::downgrade(disk);
+        let fua = Arc::downgrade(disk);
+        dev.create_file_show("cache_type", 0o444, move |o| {
+            if let Some(d) = cache_type.upgrade() {
+                let _ = writeln!(o, "{}", d.cache().as_str());
             }
-            Ok(())
-        };
-        match create() {
-            Ok(()) => 0,
-            Err(e) => e,
-        }
+        })?;
+        dev.create_file_show("FUA", 0o444, move |o| {
+            if let Some(d) = fua.upgrade() {
+                let _ = writeln!(o, "{}", u8::from(d.cache().dpofua));
+            }
+        })?;
+        dev.create_file_show("allow_restart", 0o444, |o| {
+            let _ = writeln!(o, "0");
+        })?;
+        dev.create_file_show("manage_start_stop", 0o444, |o| {
+            let _ = writeln!(o, "0");
+        })?;
+        dev.create_file_show("protection_type", 0o444, |o| {
+            let _ = writeln!(o, "0");
+        })?;
+        Ok(())
     }
 
-    struct SdDrvCtx {
+    struct SdDriver {
         /// `/sys/class/scsi_disk`
         class: Class,
         index: Arc<Ida>,
@@ -717,30 +658,11 @@ pub(crate) mod ko {
     }
 
     struct BoundSd {
-        disk_reg: Option<DiskRegistration>,
+        disk_reg: SleepMutex<Option<DiskRegistration>>,
         scsi_disk: Arc<ScsiDisk>,
         disk_cls: DeviceRef,
         dev_name: String,
         disk_name: String,
-    }
-
-    /// # Safety
-    /// Invoked by driver core when a matching `ScsiDevice` binds.
-    unsafe extern "C" fn sd_probe(
-        ctx: *mut c_void,
-        dev: *const HkDevice,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        // SAFETY: `ctx` is the live `SdDrvCtx` registered with the driver.
-        let drv_ctx = unsafe { &*ctx.cast::<SdDrvCtx>() };
-        match sd_probe_inner(drv_ctx, dev) {
-            Ok(bound) => {
-                // SAFETY: `bound_out` is writable.
-                unsafe { *bound_out = Box::into_raw(bound).cast::<c_void>() };
-                0
-            }
-            Err(e) => e,
-        }
     }
 
     #[inline(never)]
@@ -750,139 +672,103 @@ pub(crate) mod ko {
         dev_name: &str,
         disk: &Arc<ScsiDisk>,
     ) -> ModResult<DeviceRef> {
-        let mut cargs = device_args_named(dev_name);
-        cargs.parent = parent.as_ptr();
-        cargs.class = class.as_ptr();
-        cargs.attrs = Some(scsi_disk_attrs_cb);
-        cargs.attrs_ctx = core::ptr::from_ref(disk).cast_mut().cast::<c_void>();
-        // SAFETY: all pointers in `cargs` are valid.
-        unsafe { device_create_raw(cargs) }
+        DeviceBuilder::new(dev_name)
+            .parent(parent)
+            .class(class)
+            .create_with_attrs(|dev| scsi_disk_attrs(dev, disk))
     }
 
     #[inline(never)]
-    fn probe_sd_unit(
-        dev: *const HkDevice,
-    ) -> ModResult<(String, String, DeviceRef, Arc<ScsiDisk>)> {
-        let sdev = sdev_from_hk_device(dev).ok_or(ENODEV)?;
+    fn probe_sd_unit(dev: &DeviceRef) -> ModResult<(String, String, Arc<ScsiDisk>)> {
+        let sdev = sdev_from_device(dev).ok_or(ENODEV)?;
         if !SD_TYPES.contains(&sdev.dev_type) {
             return Err(ENODEV);
         }
         let dev_name = sdev.name();
         let model = core::str::from_utf8(&sdev.inquiry[16..32]).unwrap_or("");
         let model_str = String::from(model.trim());
-        // SAFETY: `dev` is live for the duration of `probe`.
-        let parent_ref = unsafe { DeviceRef::from_borrowed_raw(dev) }.ok_or(ENODEV)?;
         let scsi_disk = try_arc(ScsiDisk::probe(sdev, &dev_name)?)?;
-        Ok((dev_name, model_str, parent_ref, scsi_disk))
+        Ok((dev_name, model_str, scsi_disk))
     }
 
-    #[inline(never)]
-    fn sd_probe_inner(drv_ctx: &SdDrvCtx, dev: *const HkDevice) -> ModResult<Box<BoundSd>> {
-        let (dev_name, model_str, parent_ref, scsi_disk) = probe_sd_unit(dev)?;
-        let index = Index::alloc(&drv_ctx.index, SD_MAX)?;
-        let i = index.id();
+    impl DriverOps for SdDriver {
+        type Bound = BoundSd;
 
-        let ss = scsi_disk.sector_size;
-        let limits = HkQueueLimits {
-            logical_block_size: ss,
-            physical_block_size: ss,
-            dma_alignment: ss.saturating_sub(1),
-            rotational: true,
-            ..HkQueueLimits::default()
-        };
-        let dname = disk_name("sd", i);
-        let disk_cls = create_sd_class_dev(&drv_ctx.class, &parent_ref, &dev_name, &scsi_disk)?;
+        #[inline(never)]
+        fn probe(&self, dev: &DeviceRef) -> ModResult<BoundSd> {
+            let (dev_name, model_str, scsi_disk) = probe_sd_unit(dev)?;
+            let index = Index::alloc(&self.index, SD_MAX)?;
+            let i = index.id();
 
-        let dctx = match try_box(DiskCtx {
-            disk: scsi_disk.clone(),
-            name: dev_name.clone(),
-            _index: index,
-        }) {
-            Ok(b) => b,
-            Err(e) => {
-                disk_cls.del();
-                return Err(e);
-            }
-        };
-        let dctx_raw = Box::into_raw(dctx).cast::<c_void>();
-        let disk_ops = HkDiskOps {
-            ctx: dctx_raw,
-            submit_bio: sd_submit_bio,
-            ioctl: Some(sd_ioctl),
-            drop_ctx: Some(sd_disk_drop),
-            check_media: scsi_disk
-                .changed
-                .as_ref()
-                .map(|_| sd_check_media as CheckMedia),
-        };
-        // SAFETY: `disk_ops` callbacks live until `sd_disk_drop`; the host's owner
-        // pins its module, and so this one, while any open bdev exists.
-        let disk_reg = match unsafe {
-            DiskRegistration::add_raw(
-                major::SCSI_DISK,
-                i as u16 * SD_MINORS,
-                SD_MINORS,
-                &dname,
-                scsi_disk.capacity_bytes() >> SECTOR_SHIFT,
+            let ss = scsi_disk.sector_size;
+            let limits = HkQueueLimits {
+                logical_block_size: ss,
+                physical_block_size: ss,
+                dma_alignment: ss.saturating_sub(1),
+                rotational: true,
+                ..HkQueueLimits::default()
+            };
+            let dname = disk_name("sd", i);
+            let disk_cls = create_sd_class_dev(&self.class, dev, &dev_name, &scsi_disk)?;
+
+            let disk_reg_lock = match SleepMutex::try_new(None, 0) {
+                Ok(l) => l,
+                Err(e) => {
+                    disk_cls.del();
+                    return Err(e);
+                }
+            };
+            let cfg = DiskConfig {
+                major: major::SCSI_DISK,
+                first_minor: i as u16 * SD_MINORS,
+                minors: SD_MINORS,
+                name: &dname,
+                sectors: scsi_disk.capacity_bytes() >> SECTOR_SHIFT,
                 limits,
-                scsi_disk.cache().queue(),
-                false,
-                Some(&parent_ref),
-                Some(&scsi_disk.sdev.host.owner),
-                disk_ops,
-            )
-        } {
-            Ok(reg) => reg,
-            Err(e) => {
-                disk_cls.del();
-                return Err(e);
-            }
-        };
+                cache: scsi_disk.cache().queue(),
+                read_only: false,
+                parent: Some(dev),
+                owner: Some(&scsi_disk.sdev.host.owner),
+            };
+            let dctx = DiskCtx {
+                disk: scsi_disk.clone(),
+                name: dev_name.clone(),
+                _index: index,
+            };
+            let disk_reg = match DiskRegistration::add_bio(&cfg, dctx) {
+                Ok(reg) => reg,
+                Err(e) => {
+                    disk_cls.del();
+                    return Err(e);
+                }
+            };
 
-        hk_mod::printkln!(
-            "sd {}: [{}] {} ({} MB, {} byte sectors)",
-            dev_name,
-            dname,
-            model_str,
-            scsi_disk.capacity_bytes() / (1024 * 1024),
-            ss
-        );
+            hk_mod::printkln!(
+                "sd {}: [{}] {} ({} MB, {} byte sectors)",
+                dev_name,
+                dname,
+                model_str,
+                scsi_disk.capacity_bytes() / (1024 * 1024),
+                ss
+            );
 
-        let disk_cls_rollback = disk_cls.clone();
-        match try_box(BoundSd {
-            disk_reg: Some(disk_reg),
-            scsi_disk,
-            disk_cls,
-            dev_name,
-            disk_name: dname,
-        }) {
-            Ok(b) => Ok(b),
-            Err(e) => {
-                // `disk_reg` was already dropped (`del_gendisk`) when `BoundSd` failed to box.
-                disk_cls_rollback.del();
-                Err(e)
-            }
+            *disk_reg_lock.lock() = Some(disk_reg);
+            Ok(BoundSd {
+                disk_reg: disk_reg_lock,
+                scsi_disk,
+                disk_cls,
+                dev_name,
+                disk_name: dname,
+            })
         }
-    }
 
-    /// # Safety
-    /// Invoked by driver core on shutdown with `bound` from `sd_probe`.
-    unsafe extern "C" fn sd_shutdown(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` is a live `BoundSd`.
-            let b = unsafe { &*bound.cast::<BoundSd>() };
+        fn shutdown(&self, b: &BoundSd) {
             b.scsi_disk.shutdown(&b.dev_name, &b.disk_name);
         }
-    }
 
-    /// # Safety
-    /// Invoked by driver core on unbind/remove with `bound` from `sd_probe`.
-    unsafe extern "C" fn sd_remove(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` is a live `BoundSd` exclusively unbinding.
-            let b = unsafe { &mut *bound.cast::<BoundSd>() };
+        fn remove(&self, b: &BoundSd) {
             b.disk_cls.del();
-            let pages = b.disk_reg.take().map_or(0, DiskRegistration::del);
+            let pages = b.disk_reg.lock().take().map_or(0, DiskRegistration::del);
             b.scsi_disk.shutdown(&b.dev_name, &b.disk_name);
             hk_mod::printkln!(
                 "sd {}: {} removed ({} cached pages freed)",
@@ -893,50 +779,18 @@ pub(crate) mod ko {
         }
     }
 
-    /// # Safety
-    /// Invoked once when `BoundSd` is dropped by driver core.
-    unsafe extern "C" fn sd_drop_bound(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` came from `Box::into_raw(try_box(BoundSd))`.
-            unsafe { drop(Box::from_raw(bound.cast::<BoundSd>())) };
-        }
-    }
-
-    /// # Safety
-    /// Invoked once when the `sd` driver unregisters.
-    unsafe extern "C" fn sd_drop_ctx(ctx: *mut c_void) {
-        if !ctx.is_null() {
-            // SAFETY: `ctx` came from `Box::into_raw(try_box(SdDrvCtx))`.
-            unsafe { drop(Box::from_raw(ctx.cast::<SdDrvCtx>())) };
-        }
-    }
-
     /// The types the driver binds
     const SD_TYPES: [u8; 3] = [device_type::DISK, device_type::MOD, device_type::RBC];
 
-    /// Register the driver on `bus`, until the result drops
-    ///
-    /// # Safety
-    /// `bus` outlives the result.
-    pub(crate) unsafe fn register(bus: &Bus) -> ModResult<Driver> {
+    /// Register the driver on `bus`, until the result drops.
+    pub(crate) fn register(bus: &Bus) -> ModResult<Driver> {
         let major = SdMajor::register()?;
-        let ctx = try_box(SdDrvCtx {
-            // SAFETY: default class with no callbacks.
-            class: unsafe { Class::register_raw("scsi_disk", None) }?,
+        let drv = SdDriver {
+            class: Class::register_simple("scsi_disk")?,
             index: try_arc(Ida::try_new()?)?,
             _major: major,
-        })?;
-        let ops = HkDriverOps {
-            ctx: Box::into_raw(ctx).cast::<c_void>(),
-            probe: sd_probe,
-            remove: Some(sd_remove),
-            shutdown: Some(sd_shutdown),
-            drop_bound: Some(sd_drop_bound),
-            drop_ctx: Some(sd_drop_ctx),
         };
-        // SAFETY: `bus` outlives the result, as the caller warrants; the
-        // callbacks live as long as the module.
-        unsafe { Driver::register_raw("sd", bus.as_ptr(), Some("scsi"), ops) }
+        Driver::register("sd", bus, Some("scsi"), drv)
     }
 }
 

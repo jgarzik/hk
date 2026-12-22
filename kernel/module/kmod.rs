@@ -7,7 +7,7 @@
 use alloc::string::String;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::util::error::{KernelError, KernelResult};
 
 /// Default modprobe helper path (Linux `CONFIG_MODPROBE_PATH`).
@@ -39,7 +39,7 @@ impl ModprobeBuf {
 }
 
 /// Configurable helper path (`/proc/sys/kernel/modprobe`), leaf spinlock.
-static MODPROBE_PATH: SpinMutex<ModprobeBuf> = SpinMutex::new(ModprobeBuf::new());
+static MODPROBE_PATH: Spinlock<ModprobeBuf> = Spinlock::new(ModprobeBuf::new());
 
 /// Number of currently running `request_module` helpers.
 static KMOD_CONCURRENT: AtomicU32 = AtomicU32::new(0);

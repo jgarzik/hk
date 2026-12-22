@@ -74,6 +74,7 @@ impl Minmax {
     }
 
     /// Linux minmax_running_max: as `running_min` for the maximum
+    #[cfg(test)]
     pub fn running_max(&mut self, win: u32, t: u32, meas: u32) -> u32 {
         let val = Sample { t, v: meas };
         if val.v >= self.s[0].v || val.t.wrapping_sub(self.s[2].t) > win {

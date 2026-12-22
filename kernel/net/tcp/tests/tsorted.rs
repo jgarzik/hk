@@ -5,7 +5,7 @@ use super::super::recovery::tag;
 use super::*;
 
 /// The list, by its links
-fn order(c: &mut TcpCb) -> Vec<u32> {
+fn order(c: &mut TcpCb) -> Vec<Seq> {
     let mut v = Vec::new();
     let mut cur = c.sent_first();
     while let Some(seq) = cur {

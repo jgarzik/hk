@@ -20,14 +20,20 @@ use crate::net::socket::{
     NewSock, OptIn, ProtoOps, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_TYPE_MASK, SOL_SOCKET, file_nb,
     put_opt, sock_alloc_file, sock_create, sock_getsockopt, sock_of, sock_sendmsg, sock_setsockopt,
 };
-use crate::time::time_syscall::LinuxTimespec;
+use crate::time::ClockId;
+use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::{UserPtr, copy_to_user};
 use crate::util::error::{KernelError, KernelResult};
+
+/// The socket behind an already-resolved `file`: ENOTSOCK for other files
+fn sock_from_file(file: &File) -> KernelResult<Arc<dyn ProtoOps>> {
+    sock_of(file).ok_or(KernelError::NotSocket)
+}
 
 /// The socket behind `fd`: EBADF, or ENOTSOCK for other files
 fn sockfd(fd: i32) -> KernelResult<(FileRef, Arc<dyn ProtoOps>)> {
     let file = fget(crate::task::Fd::from_raw(fd))?;
-    let s = sock_of(&file).ok_or(KernelError::NotSocket)?;
+    let s = sock_from_file(&file)?;
     Ok((file, s))
 }
 
@@ -116,13 +122,19 @@ pub fn sys_bind(fd: i32, addr: UserPtr<u8>, len: u64) -> KernelResult<()> {
     s.bind(&addr_arg(addr, len)?)
 }
 
-pub fn sys_connect(fd: i32, addr: UserPtr<u8>, len: u64) -> KernelResult<()> {
-    let (file, s) = sockfd(fd)?;
+/// `connect` on an already-resolved socket file (supports `io_uring` fixed files)
+pub fn connect_file(file: &File, addr: UserPtr<u8>, len: u64) -> KernelResult<()> {
+    let s = sock_from_file(file)?;
     let a = addr_arg(addr, len)?;
-    let nb = file_nb(&file, 0) & MSG_DONTWAIT != 0;
+    let nb = file_nb(file, 0) & MSG_DONTWAIT != 0;
     let r = s.connect(&a, nb);
-    crate::net::dev::netif_rx_flush_local();
+    crate::net::core::dev::netif_rx_flush_local();
     r
+}
+
+pub fn sys_connect(fd: i32, addr: UserPtr<u8>, len: u64) -> KernelResult<()> {
+    let file = fget(crate::task::Fd::from_raw(fd))?;
+    connect_file(&file, addr, len)
 }
 
 pub fn sys_listen(fd: i32, backlog: i32) -> KernelResult<()> {
@@ -132,6 +144,30 @@ pub fn sys_listen(fd: i32, backlog: i32) -> KernelResult<()> {
 
 pub fn sys_accept(fd: i32, addr: UserPtr<u8>, lenp: UserPtr<u32>) -> KernelResult<i32> {
     sys_accept4(fd, addr, lenp, 0)
+}
+
+/// `accept4` on an already-resolved listening socket file (supports `io_uring`
+/// fixed files; Linux `__sys_accept4_file`)
+pub fn accept4_file(
+    file: &File,
+    addr: UserPtr<u8>,
+    lenp: UserPtr<u32>,
+    flags: i32,
+) -> KernelResult<i32> {
+    let (nb_new, cloexec) = type_flags(flags)?;
+    let s = sock_from_file(file)?;
+    let nb = file_nb(file, 0) & MSG_DONTWAIT != 0;
+    let newfd = crate::fs::io::get_unused_fd_flags(fd_flags(cloexec))?;
+    let newsock = NewSock::alloc(nb_new)?;
+    let child = s.accept(nb)?;
+    let newfile = newsock.graft(child.clone());
+    if !addr.is_null() {
+        let a = child
+            .getname(true)
+            .map_err(|_| KernelError::ConnectionAborted)?;
+        addr_out(addr, lenp, &a)?;
+    }
+    Ok(newfd.install(newfile).raw())
 }
 
 /// accept4(fd, addr, addrlen, flags) (Linux __sys_accept4_file: the
@@ -145,20 +181,8 @@ pub fn sys_accept4(
     lenp: UserPtr<u32>,
     flags: i32,
 ) -> KernelResult<i32> {
-    let (nb_new, cloexec) = type_flags(flags)?;
-    let (file, s) = sockfd(fd)?;
-    let nb = file_nb(&file, 0) & MSG_DONTWAIT != 0;
-    let newfd = crate::fs::io::get_unused_fd_flags(fd_flags(cloexec))?;
-    let newsock = NewSock::alloc(nb_new)?;
-    let child = s.accept(nb)?;
-    let newfile = newsock.graft(child.clone());
-    if !addr.is_null() {
-        let a = child
-            .getname(true)
-            .map_err(|_| KernelError::ConnectionAborted)?;
-        addr_out(addr, lenp, &a)?;
-    }
-    Ok(newfd.install(newfile).raw())
+    let file = fget(crate::task::Fd::from_raw(fd))?;
+    accept4_file(&file, addr, lenp, flags)
 }
 
 pub fn sys_getsockname(fd: i32, addr: UserPtr<u8>, lenp: UserPtr<u32>) -> KernelResult<()> {
@@ -174,11 +198,17 @@ fn getname(fd: i32, addr: UserPtr<u8>, lenp: UserPtr<u32>, peer: bool) -> Kernel
     addr_out(addr, lenp, &s.getname(peer)?)
 }
 
-pub fn sys_shutdown(fd: i32, how: i32) -> KernelResult<()> {
-    let (_, s) = sockfd(fd)?;
+/// `shutdown` on an already-resolved socket file (supports `io_uring` fixed files)
+pub fn shutdown_file(file: &File, how: i32) -> KernelResult<()> {
+    let s = sock_from_file(file)?;
     let r = s.shutdown(how);
-    crate::net::dev::netif_rx_flush_local();
+    crate::net::core::dev::netif_rx_flush_local();
     r
+}
+
+pub fn sys_shutdown(fd: i32, how: i32) -> KernelResult<()> {
+    let file = fget(crate::task::Fd::from_raw(fd))?;
+    shutdown_file(&file, how)
 }
 
 pub fn sys_setsockopt(
@@ -251,6 +281,27 @@ pub fn sys_getsockopt(
     put_opt(out, val, lenp, len)
 }
 
+/// `sendto` on an already-resolved socket file (supports `io_uring` fixed files)
+pub fn sendto_file(
+    file: &File,
+    buf: UserPtr<u8>,
+    len: u64,
+    flags: i32,
+    addr: UserPtr<u8>,
+    alen: u64,
+) -> KernelResult<usize> {
+    let s = sock_from_file(file)?;
+    let data = Src::User(Iov::single(buf.addr(), len)?);
+    let mut m = SendMsg {
+        addr: addr_in(addr, alen)?,
+        data,
+        control: Vec::new(),
+    };
+    let r = sock_sendmsg(&*s, &mut m, file_nb(file, flags));
+    crate::net::core::dev::netif_rx_flush_local();
+    r
+}
+
 pub fn sys_sendto(
     fd: i32,
     buf: UserPtr<u8>,
@@ -259,16 +310,26 @@ pub fn sys_sendto(
     addr: UserPtr<u8>,
     alen: u64,
 ) -> KernelResult<usize> {
-    let (file, s) = sockfd(fd)?;
-    let data = Src::User(Iov::single(buf.addr(), len)?);
-    let mut m = SendMsg {
-        addr: addr_in(addr, alen)?,
-        data,
-        control: Vec::new(),
-    };
-    let r = sock_sendmsg(&*s, &mut m, file_nb(&file, flags));
-    crate::net::dev::netif_rx_flush_local();
-    r
+    let file = fget(crate::task::Fd::from_raw(fd))?;
+    sendto_file(&file, buf, len, flags, addr, alen)
+}
+
+/// `recvfrom` on an already-resolved socket file (supports `io_uring` fixed files)
+pub fn recvfrom_file(
+    file: &File,
+    buf: UserPtr<u8>,
+    len: u64,
+    flags: i32,
+    addr: UserPtr<u8>,
+    lenp: UserPtr<u32>,
+) -> KernelResult<usize> {
+    let s = sock_from_file(file)?;
+    let mut m = RecvMsg::new(Dst::User(Iov::single(buf.addr(), len)?), !addr.is_null(), 0);
+    let n = s.recvmsg(&mut m, file_nb(file, flags))?;
+    if !addr.is_null() {
+        addr_out(addr, lenp, m.name.as_deref().unwrap_or(&[]))?;
+    }
+    Ok(n)
 }
 
 pub fn sys_recvfrom(
@@ -279,13 +340,8 @@ pub fn sys_recvfrom(
     addr: UserPtr<u8>,
     lenp: UserPtr<u32>,
 ) -> KernelResult<usize> {
-    let (file, s) = sockfd(fd)?;
-    let mut m = RecvMsg::new(Dst::User(Iov::single(buf.addr(), len)?), !addr.is_null(), 0);
-    let n = s.recvmsg(&mut m, file_nb(&file, flags))?;
-    if !addr.is_null() {
-        addr_out(addr, lenp, m.name.as_deref().unwrap_or(&[]))?;
-    }
-    Ok(n)
+    let file = fget(crate::task::Fd::from_raw(fd))?;
+    recvfrom_file(&file, buf, len, flags, addr, lenp)
 }
 
 /// One sendmsg on an already resolved socket
@@ -303,13 +359,19 @@ fn sendmsg_one(
         control: h.control_in()?,
     };
     let r = sock_sendmsg(s, &mut m, file_nb(file, flags));
-    crate::net::dev::netif_rx_flush_local();
+    crate::net::core::dev::netif_rx_flush_local();
     r
 }
 
+/// `sendmsg` on an already-resolved socket file (supports `io_uring` fixed files)
+pub fn sendmsg_file(file: &File, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
+    let s = sock_from_file(file)?;
+    sendmsg_one(file, &*s, msg, flags)
+}
+
 pub fn sys_sendmsg(fd: i32, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
-    let (file, s) = sockfd(fd)?;
-    sendmsg_one(&file, &*s, msg, flags)
+    let file = fget(crate::task::Fd::from_raw(fd))?;
+    sendmsg_file(&file, msg, flags)
 }
 
 /// One recvmsg; writes msg_namelen (with a name buffer, as Linux
@@ -348,9 +410,15 @@ fn recvmsg_one(
     Ok((n, fl))
 }
 
+/// `recvmsg` on an already-resolved socket file (supports `io_uring` fixed files)
+pub fn recvmsg_file(file: &File, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
+    let s = sock_from_file(file)?;
+    recvmsg_one(file, &*s, msg, flags).map(|(n, _)| n)
+}
+
 pub fn sys_recvmsg(fd: i32, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
-    let (file, s) = sockfd(fd)?;
-    recvmsg_one(&file, &*s, msg, flags).map(|(n, _)| n)
+    let file = fget(crate::task::Fd::from_raw(fd))?;
+    recvmsg_file(&file, msg, flags)
 }
 
 /// sendmmsg(fd, msgvec, vlen, flags): the count sent, or the first
@@ -438,7 +506,7 @@ fn do_recvmmsg(
         if fl & MSG_OOB != 0 {
             break;
         }
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
     Ok((n, left))
 }
@@ -456,15 +524,7 @@ fn mmsg_err(sk: &crate::net::sock::Sock, e: KernelError) {
 
 /// CLOCK_MONOTONIC deadline of a recvmmsg timeout
 fn mmsg_deadline(ts: UserPtr<LinuxTimespec>) -> KernelResult<Option<u64>> {
-    if ts.is_null() {
-        return Ok(None);
-    }
-    let LinuxTimespec { tv_sec, tv_nsec } = ts.read()?;
-    if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
-        return Err(KernelError::InvalidArgument);
-    }
-    let d = (tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(tv_nsec as u64);
-    Ok(Some(crate::time::monotonic_ns().saturating_add(d)))
+    LinuxTimespec::read_user_opt(ts)?
+        .map(|t| t.to_rel_deadline(ClockId::Monotonic))
+        .transpose()
 }

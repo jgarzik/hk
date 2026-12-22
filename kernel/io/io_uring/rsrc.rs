@@ -13,7 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::fs::iov::IoVec;
-use crate::mm::gup::{FOLL_LONGTERM, FOLL_WRITE, PinnedPages, PinnedSlice, pin_user};
+use crate::mm::vma::gup::{FOLL_LONGTERM, FOLL_WRITE, PinnedPages, PinnedSlice, pin_user};
 use crate::task::{Ucount, UcountsRef};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -27,8 +27,7 @@ const PAGE: u64 = 4096;
 /// none with CAP_IPC_LOCK (Linux ctx->user = get_uid(current_user()),
 /// set unless ns_capable(CAP_IPC_LOCK))
 pub fn acct_user() -> Option<UcountsRef> {
-    (!crate::task::capable(crate::task::CAP_IPC_LOCK))
-        .then(|| crate::task::percpu::current_cred().ucounts)
+    (!crate::task::capable(crate::task::CAP_IPC_LOCK)).then(crate::task::current_ucounts)
 }
 
 /// Charge `pages` to `user` (Linux __io_account_mem): ENOMEM past its

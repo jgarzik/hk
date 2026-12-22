@@ -4,16 +4,16 @@
 //! Strictly generic kernel-wide primitives only — zero driver-specific or
 //! bus-specific symbols live here.
 
-mod blk;
-mod chardev;
-mod dev;
-mod dma;
-mod drm;
-mod input;
-mod net;
-mod pci;
-mod sync;
-mod tty;
+pub(super) mod blk;
+pub(super) mod chardev;
+pub(super) mod dev;
+pub(super) mod dma;
+pub(super) mod drm;
+pub(super) mod input;
+pub(super) mod net;
+pub(super) mod pci;
+pub(super) mod sync;
+pub(super) mod tty;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -24,28 +24,16 @@ use core::ffi::c_void;
 use crate::base::core::Device;
 use crate::export_symbol;
 use crate::module::{self, Module};
-use crate::trace::{self, TraceEvent, TraceSystem};
+use crate::trace::{self, TraceEvent, TraceSystem, TraceSystemReg};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
 
 use super::drv_abi::*;
+pub(super) use super::{errno_to_err, set_err};
 
 // ============================================================================
 // Internal conversion helpers
 // ============================================================================
-
-#[inline]
-pub(super) fn errno_to_err(rc: i32) -> KernelError {
-    KernelError::from_errno(rc.unsigned_abs() as i32).unwrap_or(KernelError::Io)
-}
-
-#[inline]
-pub(super) fn set_err(err_out: *mut i32, e: KernelError) {
-    if !err_out.is_null() {
-        // SAFETY: caller provided a valid writable `err_out`.
-        unsafe { *err_out = e.to_errno_neg() };
-    }
-}
 
 /// Read a UTF-8 string slice from `(ptr, len)` passed across FFI.
 ///
@@ -355,18 +343,22 @@ pub unsafe extern "C" fn hk_trace_register_system(
         };
         names.push(s);
     }
-    let Ok(sys) = trace::register_dynamic_system(String::from(sys_name), &names) else {
+    let Ok(reg) = trace::register_dynamic_system(String::from(sys_name), &names) else {
         return core::ptr::null_mut();
     };
-    for (i, &ev) in sys.events.iter().enumerate() {
-        // SAFETY: `events_out` has space for `event_count == sys.events.len()` pointers.
+    for i in 0..event_count {
+        let Some(ev) = reg.system().event(i) else {
+            return core::ptr::null_mut();
+        };
+        // SAFETY: `events_out` has space for `event_count == sys.len()` pointers, and
+        // `TraceSystem` owns a fixed `Box<[TraceEvent]>` behind `Arc`.
         unsafe { *events_out.add(i) = core::ptr::from_ref(ev).cast::<HkTraceEvent>() };
     }
-    core::ptr::from_ref(sys).cast_mut().cast::<HkTraceSystem>()
+    reg.into_raw().cast::<HkTraceSystem>()
 }
 export_symbol!(hk_trace_register_system);
 
-/// Unregister and free a dynamic trace system returned by `hk_trace_register_system`.
+/// Unregister a dynamic trace system returned by `hk_trace_register_system`.
 ///
 /// # Safety
 /// `sys` must be null or a pointer returned by `hk_trace_register_system` with
@@ -374,8 +366,8 @@ export_symbol!(hk_trace_register_system);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_trace_unregister_system(sys: *mut HkTraceSystem) {
     if !sys.is_null() {
-        // SAFETY: caller contract.
-        unsafe { trace::unregister_dynamic_system(&*sys.cast::<TraceSystem>()) };
+        // SAFETY: `sys` came from `TraceSystemReg::into_raw` in `hk_trace_register_system`.
+        drop(unsafe { TraceSystemReg::from_raw(sys.cast::<TraceSystem>()) });
     }
 }
 export_symbol!(hk_trace_unregister_system);

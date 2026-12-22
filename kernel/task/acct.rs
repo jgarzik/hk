@@ -26,7 +26,7 @@ use crate::fs::FileRef;
 use crate::fs::KernelError;
 use crate::fs::file::File;
 use crate::ns::PidNamespace;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::task::CAP_SYS_PACCT;
 use crate::task::Task;
 use crate::uaccess::UserPtr;
@@ -42,6 +42,7 @@ pub const AFORK: u8 = 0x01;
 /// Used superuser privileges
 pub const ASU: u8 = 0x02;
 /// Compatibility mode (unused)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const ACOMPAT: u8 = 0x04;
 /// Dumped core
 pub const ACORE: u8 = 0x08;
@@ -186,11 +187,11 @@ fn encode_float(mut value: u64) -> u32 {
 /// acct->file). A leaf spin lock, thread context only: users clone the
 /// file out and write with no lock held (the write sleeps), and a
 /// replaced file is released after unlocking.
-pub struct Acct(Mutex<Option<FileRef>>);
+pub struct Acct(Spinlock<Option<FileRef>>);
 
 impl Default for Acct {
     fn default() -> Self {
-        Self(Mutex::new(None))
+        Self(Spinlock::new(None))
     }
 }
 
@@ -220,7 +221,7 @@ fn set_acct_file(file: Option<FileRef>) {
 /// The record of the calling process into `old`, which is then
 /// released (Linux acct_pin_kill)
 fn close(old: &File, ns: &PidNamespace) {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let info = get_task_info(&me);
     write_record(old, ns, &me, &info, 0);
 }
@@ -271,25 +272,16 @@ fn open_acct_file(path: &[u8]) -> KernelResult<FileRef> {
             .into_parts();
 
     // file_open_name(O_WRONLY | O_APPEND): may_open, then a regular file
-    if let Some(inode) = dentry.get_inode() {
-        let wflags = flags::O_WRONLY | flags::O_APPEND;
-        dac::may_open(&dac::cred(), &inode, dac::acc_mode(wflags), wflags)?;
-        if !inode.mode().is_file() {
-            return Err(KernelError::PermissionDenied); // not a regular file
-        }
+    let inode = dentry.get_inode().ok_or(KernelError::NotFound)?;
+    let wflags = flags::O_WRONLY | flags::O_APPEND;
+    crate::task::with_current_cred(|c| dac::may_open(c, &inode, dac::acc_mode(wflags), wflags))?;
+    if !inode.mode().is_file() {
+        return Err(KernelError::PermissionDenied); // not a regular file
     }
 
     // Open for writing: hold write access (EROFS on a read-only fs)
-    let w = match dentry.get_inode() {
-        Some(_) => Some(mnt.want_write()?),
-        None => None,
-    };
-    // The filesystem's file operations, as an open(2) of it gets
-    // (NULL_FILE_OPS made every record write fail)
-    let f_op: &'static dyn crate::fs::FileOps = dentry
-        .superblock()
-        .map(|sb| sb.fs_type.file_ops)
-        .unwrap_or(&crate::fs::ramfs::RAMFS_FILE_OPS);
+    let w = Some(mnt.want_write()?);
+    let f_op = inode.i_fop();
     File::try_alloc_with(
         dentry,
         Some(mnt),
@@ -313,7 +305,7 @@ fn open_acct_file(path: &[u8]) -> KernelResult<FileRef> {
 /// file of its pid namespace and of each one above it.
 /// It's best-effort - failures are silently ignored to not block the exit path.
 pub fn write_acct_record(exit_status: i32) {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let mut info = None;
     let mut ns = Some(crate::task::pid::current_pid_ns());
     while let Some(n) = ns {
@@ -421,8 +413,11 @@ fn get_task_info(t: &Task) -> TaskInfo {
     // Its name (NUL-terminated, Linux get_task_comm)
     let comm = t.task_lock().comm();
 
-    let cred = t.cred();
-    let (uid, gid) = (cred.uid, cred.gid);
+    let (uid, gid) = {
+        let g = crate::sync::rcu::read_lock();
+        let cred = t.cred_rcu(&g);
+        (cred.uid.raw(), cred.gid.raw())
+    };
 
     // Calculate elapsed time using t.start_time (monotonic ns since boot)
     let now_ns = crate::time::monotonic_ns();

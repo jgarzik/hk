@@ -16,7 +16,6 @@ use crate::util::kmem::try_vec;
 
 use super::consolemap::{CharsetMap, uni_to_glyph_with};
 use super::consw::{CellAttrSpec, Consw, ScrollDir};
-use super::dummycon::{DUMMY_COLS, DUMMY_ROWS};
 use super::parse::{EsState, NPAR, SavedCursor};
 
 /// Linux `KD_TEXT` / `KD_GRAPHICS` display modes.
@@ -256,11 +255,6 @@ impl VcState {
             dirty_hi: 0,
             dirty_all: true,
         })
-    }
-
-    /// Create an 80x25 default screen state (used before `con_init` sets renderer size).
-    pub fn try_default() -> Result<Self, KernelError> {
-        Self::try_new(DUMMY_COLS, DUMMY_ROWS)
     }
 
     #[inline]
@@ -597,12 +591,6 @@ impl VcState {
         self.csi_j(2);
     }
 
-    /// Recompute `erase_char` from `attr`.
-    #[inline]
-    pub fn update_erase_char(&mut self) {
-        self.erase_char = self.encode_cell(u16::from(b' '), self.attr);
-    }
-
     /// Move cursor to `(new_x, new_y)` clamped to screen bounds and clear `need_wrap`.
     pub fn gotoxy(&mut self, new_x: usize, new_y: usize) {
         self.x = new_x.min(self.cols.saturating_sub(1));
@@ -816,7 +804,7 @@ impl VcState {
         }
     }
 
-    /// Process a single byte with basic C0 control semantics (used by P1 `con_write`
+    /// Process a single byte with basic C0 control semantics (used by `con_write`
     /// and kernel `vt_console_print`, which never runs escape parsing).
     pub fn write_basic_byte(&mut self, b: u8, sw: Option<&dyn Consw>, raw_printk: bool) {
         match b {

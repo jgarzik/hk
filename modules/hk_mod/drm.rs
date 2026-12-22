@@ -10,7 +10,7 @@ use crate::drv_abi::{
 use crate::err::{ENODEV, ModResult};
 use crate::try_box;
 
-/// Pixel format tags matching `kernel/gfx/mod_drm.rs`.
+/// Pixel format tags matching `kernel/module/drv_exports/drm.rs`.
 pub mod format {
     pub const XRGB8888: u32 = 0;
     pub const XBGR8888: u32 = 1;
@@ -68,9 +68,9 @@ pub struct DrmDev {
     minor: u32,
 }
 
-// SAFETY: `HkDrmDev` is thread-safe and synchronized inside `kernel/gfx/mod_drm.rs`.
+// SAFETY: `HkDrmDev` is thread-safe and synchronized inside `kernel/gfx/core.rs`.
 unsafe impl Send for DrmDev {}
-// SAFETY: `HkDrmDev` is thread-safe and synchronized inside `kernel/gfx/mod_drm.rs`.
+// SAFETY: `HkDrmDev` is thread-safe and synchronized inside `kernel/gfx/core.rs`.
 unsafe impl Sync for DrmDev {}
 
 impl DrmDev {

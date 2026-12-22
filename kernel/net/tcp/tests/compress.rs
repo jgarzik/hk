@@ -23,8 +23,8 @@ fn receiver() -> (Pair, Arc<NetMib>) {
 fn seg(p: &mut Pair, k: u32) -> Vec<Seg> {
     let data = pattern(100);
     let s = Seg {
-        seq: p.b.rcv_nxt.wrapping_add(k * 100),
-        ack: p.b.snd_una,
+        seq: (p.b.rcv_nxt + k * 100).raw(),
+        ack: p.b.snd_una.raw(),
         flags: flags::ACK,
         wnd: 1000,
         data,
@@ -54,11 +54,8 @@ fn one_for_many() {
     let acks = wire(&out);
     assert_eq!(acks.len(), 1);
     let nxt = p.b.rcv_nxt;
-    assert_eq!(acks[0].ack, nxt);
-    assert_eq!(
-        acks[0].sack.blocks(),
-        [(nxt.wrapping_add(100), nxt.wrapping_add(2100))]
-    );
+    assert_eq!(acks[0].ack, nxt.raw());
+    assert_eq!(acks[0].sack.blocks(), [(nxt + 100, nxt + 2100)]);
     // 17 held, one sent
     assert_eq!(m.net.fold(LINUX_MIB_TCPACKCOMPRESSED), 16);
     assert_eq!(p.b.next_timer(), None);
@@ -88,7 +85,7 @@ fn filled_hole_acks() {
     for k in 1..=8 {
         seg(&mut p, k);
     }
-    let end = p.b.rcv_nxt.wrapping_add(900);
+    let end = (p.b.rcv_nxt + 900).raw();
     let acks = seg(&mut p, 0);
     assert_eq!((acks.len(), acks[0].ack), (1, end));
     assert_eq!(m.net.fold(LINUX_MIB_TCPACKCOMPRESSED), 5);

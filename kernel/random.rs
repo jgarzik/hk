@@ -253,7 +253,7 @@ pub fn stream(len: usize, mut out: impl FnMut(usize, &[u8]) -> bool) -> usize {
             if crate::sync::waitqueue::signal_pending() {
                 break;
             }
-            crate::task::percpu::cond_resched();
+            crate::task::sched::cond_resched();
         }
         let mut b = chacha20_block(&key, ctr, &[0; 3]);
         ctr = ctr.wrapping_add(1);
@@ -339,6 +339,48 @@ pub fn get_random_u32() -> u32 {
     let mut buf = [0u8; 4];
     fill(&mut buf);
     u32::from_ne_bytes(buf)
+}
+
+/// sys_getrandom - get random bytes
+///
+/// Fills a buffer with random bytes from the kernel CRNG.
+///
+/// # Arguments
+/// * `buf` - User pointer to buffer to fill
+/// * `buflen` - Number of bytes to generate
+/// * `flags` - GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE
+///
+/// # Returns
+/// Number of bytes written on success, negative errno on error.
+///
+/// # Errors
+/// * EFAULT - Invalid buffer pointer
+/// * EINVAL - Invalid flags
+pub fn sys_getrandom(
+    buf: crate::uaccess::UserPtr<u8>,
+    buflen: usize,
+    flags: u32,
+) -> KernelResult<usize> {
+    use crate::uaccess::{access_ok, copy_to_user};
+
+    // Flags first (EINVAL even for an empty buffer, as on Linux)
+    get_random_bytes(&mut [], flags)?;
+    // Linux getrandom: at most MAX_RW_COUNT per call; a fault before
+    // any byte is EFAULT, after some returns the count
+    let len = buflen.min(crate::fs::syscall::MAX_RW_COUNT);
+    if len == 0 {
+        return Ok(0);
+    }
+    if !access_ok(buf.addr(), len) {
+        return Err(KernelError::BadAddress);
+    }
+    let n = stream(len, |off, b| {
+        copy_to_user(buf.addr() + off as u64, b).is_ok()
+    });
+    if n == 0 {
+        return Err(KernelError::BadAddress);
+    }
+    Ok(n)
 }
 
 #[cfg(test)]

@@ -29,7 +29,7 @@ fn data(nr: i32, arch: u32, a0: u64) -> SeccompData {
 }
 
 fn filter(p: &[Insn]) -> Arc<SeccompFilter> {
-    SeccompFilter::new(p.to_vec(), None, false).unwrap()
+    SeccompFilter::new(p.to_vec(), None).unwrap()
 }
 
 fn run(p: &[Insn], d: &SeccompData) -> u32 {
@@ -152,7 +152,7 @@ fn len_and_high_word() {
 #[test]
 fn rejects() {
     let ret = stmt(RET | K, 0);
-    let bad = |f: Insn| SeccompFilter::new(alloc::vec![f, ret], None, false).is_err();
+    let bad = |f: Insn| SeccompFilter::new(alloc::vec![f, ret], None).is_err();
     assert!(bad(stmt(LD | H | ABS, 0)));
     assert!(bad(stmt(LD | B | ABS, 0)));
     assert!(bad(stmt(LD | W | IND, 0)));
@@ -163,15 +163,8 @@ fn rejects() {
     assert!(bad(stmt(ALU | MOD | K, 3)));
     assert!(bad(stmt(ALU | MOD | X, 0)));
     assert!(bad(stmt(ALU | DIV | K, 0)));
-    assert!(
-        SeccompFilter::new(
-            alloc::vec![stmt(LD | IMM, 0), stmt(RET | X, 0)],
-            None,
-            false
-        )
-        .is_err()
-    );
-    assert!(SeccompFilter::new(alloc::vec![ret; BPF_MAXINSNS + 1], None, false).is_err());
+    assert!(SeccompFilter::new(alloc::vec![stmt(LD | IMM, 0), stmt(RET | X, 0)], None).is_err());
+    assert!(SeccompFilter::new(alloc::vec![ret; BPF_MAXINSNS + 1], None).is_err());
 }
 
 /// The most restrictive action wins; on a tie the newest filter's
@@ -179,7 +172,7 @@ fn rejects() {
 fn chains() {
     let ret = |v: u32| filter(&[stmt(RET | K, v)]);
     let on = |f: &Arc<SeccompFilter>, v: u32| {
-        SeccompFilter::new(alloc::vec![stmt(RET | K, v)], Some(f.clone()), false).unwrap()
+        SeccompFilter::new(alloc::vec![stmt(RET | K, v)], Some(f.clone())).unwrap()
     };
     let d = data(0, 0, 0);
     let kill = ret(SECCOMP_RET_KILL_PROCESS);
@@ -216,10 +209,10 @@ fn path_limit() {
     p[BPF_MAXINSNS - 1] = stmt(RET | K, SECCOMP_RET_ALLOW);
     let mut f = None;
     for _ in 0..7 {
-        f = Some(SeccompFilter::new(p.clone(), f, false).unwrap());
+        f = Some(SeccompFilter::new(p.clone(), f).unwrap());
     }
     assert_eq!(
-        SeccompFilter::new(p, f, false).unwrap_err(),
+        SeccompFilter::new(p, f).unwrap_err(),
         KernelError::OutOfMemory
     );
 }
@@ -234,7 +227,6 @@ fn deep_drop() {
             prog: Vec::new(),
             cache: [0; CACHE_NR / 64],
             prev: f,
-            log: false,
         }));
     }
     drop(f);
@@ -271,7 +263,7 @@ fn action_cache() {
         stmt(RET | K, ERRNO5),
         stmt(RET | K, SECCOMP_RET_ALLOW),
     ];
-    let g = SeccompFilter::new(q.to_vec(), Some(f), false).unwrap();
+    let g = SeccompFilter::new(q.to_vec(), Some(f)).unwrap();
     assert!(!g.cache_allows(1) && !g.cache_allows(39) && g.cache_allows(2));
     // Anything else than nr/arch loads, AND, K jumps and RET K is
     // not cached
@@ -293,4 +285,48 @@ fn action_cache() {
     assert_eq!(v(&g, 39, 1), Verdict::KillProcess);
     assert_eq!(v(&g, 39, 0), Verdict::Allow);
     assert_eq!(v(&g, 2, 0), Verdict::Allow);
+}
+
+/// Seccomp filter chains live in `TaskSignalState` under `SigHand.siglock`,
+/// supporting stacked install, ancestor checks (TSYNC), and clean detach.
+#[test]
+fn seccomp_filter_under_siglock() {
+    use crate::signal::{SigGuard, SigHand, TaskSignalState};
+    use crate::sync::InstanceCell;
+
+    let sighand = SigHand::new();
+    let cell: InstanceCell<TaskSignalState, SigHand> = InstanceCell::new(TaskSignalState::new());
+
+    let f1 = filter(&[stmt(RET | K, SECCOMP_RET_ALLOW)]);
+    let f2 = SeccompFilter::new(vec![stmt(RET | K, SECCOMP_RET_ALLOW)], Some(f1.clone())).unwrap();
+
+    {
+        let mut g = SigGuard::lock(&sighand);
+        cell.set_owner(&mut g, &sighand);
+        assert!(cell.borrow(&g).seccomp_filter.is_none());
+        cell.borrow_mut(&g).seccomp_filter = Some(f1.clone());
+    }
+
+    {
+        let g = SigGuard::lock(&sighand);
+        let cur = cell.borrow(&g).seccomp_filter.clone();
+        assert!(SeccompFilter::is_ancestor_of(cur.as_ref(), Some(&f2)));
+        assert!(!SeccompFilter::is_ancestor_of(Some(&f2), cur.as_ref()));
+    }
+
+    // Install stacked filter and detach on exit, dropping outside siglock.
+    let old = {
+        let g = SigGuard::lock(&sighand);
+        cell.borrow_mut(&g).seccomp_filter.replace(f2.clone())
+    };
+    assert!(old.as_ref().is_some_and(|f| Arc::ptr_eq(f, &f1)));
+    drop(old);
+
+    let detached = {
+        let g = SigGuard::lock(&sighand);
+        cell.borrow_mut(&g).seccomp_filter.take()
+    };
+    assert!(detached.as_ref().is_some_and(|f| Arc::ptr_eq(f, &f2)));
+    assert!(SigGuard::lock(&sighand).len() == crate::signal::NSIG as usize);
+    drop(detached);
 }

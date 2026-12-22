@@ -5,10 +5,12 @@
 
 use core::fmt;
 
-use super::page::PAGE_SHIFT;
+use super::alloc::page::PAGE_SHIFT;
 
 /// Page size in bytes (`1 << PAGE_SHIFT`).
+#[cfg(test)]
 const PAGE_SIZE_U64: u64 = 1 << PAGE_SHIFT;
+#[cfg(test)]
 const PAGE_MASK: u64 = PAGE_SIZE_U64 - 1;
 
 /// A physical memory address (RAM frame, DMA buffer, or MMIO address).
@@ -23,6 +25,7 @@ pub struct Pfn(u64);
 
 impl PhysAddr {
     /// Null / zero physical address.
+    #[cfg(test)]
     pub const ZERO: Self = Self(0);
 
     /// Wrap a raw physical address.
@@ -38,6 +41,7 @@ impl PhysAddr {
     }
 
     /// True if this address is zero.
+    #[cfg(test)]
     #[inline]
     pub const fn is_zero(self) -> bool {
         self.0 == 0
@@ -56,30 +60,28 @@ impl PhysAddr {
     }
 
     /// Align down to the containing 4 KiB page boundary.
+    #[cfg(test)]
     #[inline]
     pub const fn page_align_down(self) -> Self {
         Self(self.0 & !PAGE_MASK)
     }
 
     /// Byte offset within the containing 4 KiB page (`0..4096`).
+    #[cfg(test)]
     #[inline]
     pub const fn page_offset(self) -> usize {
         (self.0 & PAGE_MASK) as usize
     }
 
     /// True when aligned to a 4 KiB page boundary.
+    #[cfg(test)]
     #[inline]
     pub const fn is_page_aligned(self) -> bool {
         self.0 & PAGE_MASK == 0
     }
 
-    /// Add a byte offset (wrapping, matching pointer/address arithmetic).
-    #[inline]
-    pub const fn add(self, bytes: u64) -> Self {
-        Self(self.0.wrapping_add(bytes))
-    }
-
     /// Add a byte offset, returning `None` on overflow.
+    #[cfg(test)]
     #[inline]
     pub const fn checked_add(self, bytes: u64) -> Option<Self> {
         match self.0.checked_add(bytes) {
@@ -90,9 +92,6 @@ impl PhysAddr {
 }
 
 impl Pfn {
-    /// Page frame number 0.
-    pub const ZERO: Self = Self(0);
-
     /// Wrap a raw page frame number.
     #[inline]
     pub const fn new(raw: u64) -> Self {
@@ -112,12 +111,14 @@ impl Pfn {
     }
 
     /// Advance by `pages` frames (wrapping).
+    #[cfg(test)]
     #[inline]
     pub const fn add(self, pages: u64) -> Self {
         Self(self.0.wrapping_add(pages))
     }
 
     /// Subtract `pages` frames (wrapping).
+    #[cfg(test)]
     #[inline]
     pub const fn sub(self, pages: u64) -> Self {
         Self(self.0.wrapping_sub(pages))

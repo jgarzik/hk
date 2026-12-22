@@ -10,21 +10,22 @@
 pub use super::dir::*;
 pub use super::fd::*;
 pub use super::io::*;
+pub use super::ioctl::sys_ioctl;
 pub use super::iov::*;
 pub use super::link::*;
-pub use super::misc::*;
+pub use super::mount::syscall::{sys_mount, sys_pivot_root, sys_umount2};
 pub use super::nav::*;
 pub use super::open::*;
 pub use super::pageio::sync::*;
 pub use super::perm::*;
-pub use super::pollsys::*;
 pub use super::stat::*;
+pub use super::xattr::*;
 
 // =============================================================================
 // RWF flags for preadv2/pwritev2
 // =============================================================================
 
-/// High priority request (hint, accepted but no-op)
+/// High priority request (poll for completion on async polled I/O; ignored on sync I/O)
 pub const RWF_HIPRI: i32 = 0x00000001;
 /// Per-IO O_DSYNC - sync data after write
 pub const RWF_DSYNC: i32 = 0x00000002;
@@ -34,7 +35,7 @@ pub const RWF_SYNC: i32 = 0x00000004;
 pub const RWF_NOWAIT: i32 = 0x00000008;
 /// Per-IO O_APPEND - append to file
 pub const RWF_APPEND: i32 = 0x00000010;
-/// Negate O_APPEND (no-op in our implementation)
+/// Negate O_APPEND for this write (Linux `RWF_NOAPPEND`)
 pub const RWF_NOAPPEND: i32 = 0x00000020;
 /// Atomic write (not supported)
 pub const RWF_ATOMIC: i32 = 0x00000040;
@@ -89,7 +90,7 @@ pub fn get_nofile_limit() -> u64 {
 /// Panics if the current task doesn't have an FD table registered,
 /// which would indicate a kernel bug.
 pub fn current_fd_table() -> alloc::sync::Arc<crate::task::fdtable::Files> {
-    crate::task::percpu::current()
+    crate::task::current::current()
         .files()
         .expect("current task has no FD table")
 }

@@ -29,36 +29,32 @@
 
 extern crate alloc;
 
+pub mod core;
 pub mod dumb;
 pub mod earlyfb;
 pub mod fb;
 pub mod fbcon;
 pub mod font;
 pub mod ioctl;
-pub mod mod_drm;
 pub mod mode;
 
-use crate::base::{Class, DevNode, Device, DeviceInfo, device_create};
+pub use self::core::{DrmConfig, DrmRegistration, ScanoutOps, SgRun, register_drm_device};
+
+use crate::base::{Class, ClassOps, ClassReg, DevNode, Device, DeviceInfo, device_create};
 use crate::fs::File;
 use crate::fs::chardev::{CharDevice, DevId};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::sync::RwSem;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
+use ::core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// DRM major device number (Linux convention)
 pub const GFX_MAJOR: u16 = 226;
-
-// Add DRI to chardev major module
-pub mod gfx_major {
-    /// DRI (Direct Rendering Infrastructure) major number
-    pub const DRI: u16 = 226;
-}
 
 /// DRM driver error types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,24 +187,14 @@ pub trait GfxDriver: Send + Sync {
         Ok(())
     }
 
-    /// True if dumb buffers are RAM-backed and mapped via `map_dumb_page` (`VM_MIXEDMAP`).
-    fn maps_driver_pages(&self) -> bool {
-        false
-    }
-
-    /// Validate byte `(offset, len)` passed to `mmap` on `/dev/dri/cardN` by `file_id`.
-    fn validate_mmap_range(
+    /// Validate an `mmap` request on `/dev/dri/cardN` by `file_id` and return
+    /// its [`MmapSpec`](crate::fs::MmapSpec).
+    fn mmap(
         &self,
         _file_id: u64,
-        _offset: u64,
-        _len: u64,
-    ) -> Result<(), KernelError> {
-        Ok(())
-    }
-
-    /// Return the refcounted RAM frame PA for page `idx` of `file_id`'s dumb buffer at `offset`.
-    fn map_dumb_page(&self, _file_id: u64, _offset: u64, _idx: u64) -> Option<u64> {
-        None
+        _req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
+        Ok(crate::fs::MmapSpec::page_cache())
     }
 
     /// Release all per-open resources (FBs, dumb buffers) owned by `file_id` on close.
@@ -253,6 +239,7 @@ pub struct GfxCharDevice {
     /// Device minor number
     minor: u32,
     /// Device name (e.g., "card0")
+    #[expect(dead_code, reason = "returned by CharDevice::name")]
     name: String,
     /// Active open file count shared with [`GfxOpenFile`] so `lastclose()` fires
     /// only when the last fd opened on THIS card instance closes.
@@ -272,11 +259,6 @@ impl GfxCharDevice {
             open_count,
             sysfs_dev: crate::sync::Mutex::new(None),
         })
-    }
-
-    /// Get the minor number
-    pub fn minor(&self) -> u32 {
-        self.minor
     }
 
     /// Resolve the `(driver, file_id)` bound to `file` during `open()`.
@@ -305,7 +287,7 @@ impl CharDevice for GfxCharDevice {
             self.open_count.fetch_add(1, Ordering::AcqRel);
             handle.armed.store(true, Ordering::Release);
             installed = true;
-            handle as Arc<dyn core::any::Any + Send + Sync>
+            handle as Arc<dyn ::core::any::Any + Send + Sync>
         });
         if !installed {
             return Err(KernelError::Busy);
@@ -323,30 +305,13 @@ impl CharDevice for GfxCharDevice {
         true
     }
 
-    fn mmap_ok(&self) -> bool {
-        true
-    }
-
-    fn mmap_check(&self, file: &File, shared: bool) -> Result<(), KernelError> {
-        let (drv, _) = Self::bound_file(file).ok_or(KernelError::NoDeviceOrAddress)?;
-        if drv.maps_driver_pages() && !shared {
-            return Err(KernelError::InvalidArgument);
-        }
-        Ok(())
-    }
-
-    fn maps_driver_pages(&self, file: &File) -> bool {
-        Self::bound_file(file).is_some_and(|(drv, _)| drv.maps_driver_pages())
-    }
-
-    fn mmap_range(&self, file: &File, offset: u64, len: u64) -> Result<(), KernelError> {
+    fn mmap(
+        &self,
+        file: &File,
+        req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
         let (drv, fid) = Self::bound_file(file).ok_or(KernelError::NoDeviceOrAddress)?;
-        drv.validate_mmap_range(fid, offset, len)
-    }
-
-    unsafe fn map_page(&self, file: &File, off: u64, idx: u64) -> Option<Result<u64, KernelError>> {
-        let (drv, fid) = Self::bound_file(file)?;
-        drv.map_dumb_page(fid, off, idx).map(Ok)
+        drv.mmap(fid, req)
     }
 
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
@@ -379,8 +344,20 @@ fn drm_devnode(d: &Device) -> Option<DevNode> {
     })
 }
 
+struct DrmClassOps;
+
+impl ClassOps for DrmClassOps {
+    fn devnode(&self, d: &Device) -> Option<DevNode> {
+        drm_devnode(d)
+    }
+}
+
 /// `/sys/class/drm` class creating `/dev/dri/cardN` nodes.
-pub static DRM_CLASS: Class = Class::new("drm", Some(drm_devnode));
+static DRM_CLASS: spin::Once<ClassReg> = spin::Once::new();
+
+fn drm_class() -> &'static Arc<Class> {
+    DRM_CLASS.get().expect("gfx::init").class()
+}
 
 /// Global DRM device registry (thread-only sleeping lock)
 static GFX_DEVICES: RwSem<Vec<Arc<GfxCharDevice>>> = RwSem::new(Vec::new());
@@ -406,7 +383,7 @@ pub fn register_gfx_device(driver: Arc<dyn GfxDriver>) -> Result<u32, GfxError> 
     // Create `/sys/class/drm/cardN` and devtmpfs `/dev/dri/cardN` node.
     let card_name = format!("card{}", minor);
     let Ok(sys_dev) = device_create(DeviceInfo {
-        class: Some(&DRM_CLASS),
+        class: Some(drm_class().clone()),
         devt: Some(dev_id),
         ..DeviceInfo::named(&card_name)
     }) else {
@@ -449,22 +426,13 @@ pub fn unregister_gfx_device(minor: u32) {
     }
 }
 
-/// Get a DRM device by minor number
-pub fn get_gfx_device(minor: u32) -> Option<Arc<GfxCharDevice>> {
-    GFX_DEVICES
-        .read()
-        .iter()
-        .find(|d| d.minor == minor)
-        .cloned()
-}
-
 /// Publish the `simple-framebuffer` platform device with a `modalias` sysfs
 /// attribute (`platform:simple-framebuffer`) so userspace coldplug / `udev`
 /// autoloads `simpledrm.ko` when firmware provided a linear framebuffer.
 fn register_simple_framebuffer_device(fb: &FramebufferInfo) {
     use crate::base::platform::{PlatformDevice, platform_device_register};
-    use crate::fs::kernfs;
-    use core::fmt::Write as _;
+    use crate::fs::filesystems::kernfs;
+    use ::core::fmt::Write as _;
 
     let Ok(dev) = platform_device_register(PlatformDevice {
         name: "simple-framebuffer",
@@ -485,7 +453,15 @@ fn register_simple_framebuffer_device(fb: &FramebufferInfo) {
 
 /// Initialize the DRM subsystem
 pub fn init() {
-    DRM_CLASS.register();
+    DRM_CLASS.call_once(|| {
+        Class::register(
+            "drm",
+            crate::util::kalloc::box_nofail(DrmClassOps),
+            false,
+            None,
+        )
+        .expect("drm class")
+    });
     if let Some(fb) = get_boot_framebuffer() {
         register_simple_framebuffer_device(fb);
     }
@@ -567,13 +543,6 @@ impl FramebufferInfo {
             format,
         }
     }
-
-    /// Calculate console dimensions in characters for a given font size
-    pub const fn console_dimensions(&self, font_width: u32, font_height: u32) -> (u32, u32) {
-        let cols = self.width / font_width;
-        let rows = self.height / font_height;
-        (cols, rows)
-    }
 }
 
 /// Global boot framebuffer info
@@ -583,6 +552,7 @@ impl FramebufferInfo {
 pub static BOOT_FRAMEBUFFER: spin::Once<FramebufferInfo> = spin::Once::new();
 
 /// Check if a boot framebuffer is available
+#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub fn has_boot_framebuffer() -> bool {
     BOOT_FRAMEBUFFER.get().is_some()
 }
@@ -608,25 +578,9 @@ impl Color {
     /// Standard VGA colors
     pub const BLACK: Color = Color::new(0, 0, 0);
     pub const WHITE: Color = Color::new(255, 255, 255);
-    pub const RED: Color = Color::new(255, 0, 0);
-    pub const GREEN: Color = Color::new(0, 255, 0);
-    pub const BLUE: Color = Color::new(0, 0, 255);
-    pub const CYAN: Color = Color::new(0, 255, 255);
-    pub const MAGENTA: Color = Color::new(255, 0, 255);
-    pub const YELLOW: Color = Color::new(255, 255, 0);
-
-    /// Light variants for bright colors
-    pub const BRIGHT_BLACK: Color = Color::new(85, 85, 85);
-    pub const BRIGHT_WHITE: Color = Color::new(255, 255, 255);
-    pub const BRIGHT_RED: Color = Color::new(255, 85, 85);
-    pub const BRIGHT_GREEN: Color = Color::new(85, 255, 85);
-    pub const BRIGHT_BLUE: Color = Color::new(85, 85, 255);
-    pub const BRIGHT_CYAN: Color = Color::new(85, 255, 255);
-    pub const BRIGHT_MAGENTA: Color = Color::new(255, 85, 255);
-    pub const BRIGHT_YELLOW: Color = Color::new(255, 255, 85);
 
     /// Convert to pixel value for given format
-    pub const fn to_pixel(&self, format: PixelFormat) -> u32 {
+    pub const fn to_pixel(self, format: PixelFormat) -> u32 {
         match format {
             PixelFormat::Xrgb8888 | PixelFormat::Rgb888 => {
                 ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)

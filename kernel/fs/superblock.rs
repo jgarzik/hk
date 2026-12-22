@@ -3,11 +3,13 @@
 //! Each mounted filesystem has a superblock that holds filesystem-wide
 //! state and provides operations for managing inodes.
 
+use alloc::borrow::Cow;
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 
 use crate::sync::rcu::{RcuOnceArc, RcuReadGuard};
-use crate::sync::spin::{Mutex, RwLock};
 use crate::sync::{LockedBy, UniqueOwner};
+use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::list::{Adapter, Link, WeakList};
 use ::core::mem::ManuallyDrop;
 use ::core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -16,22 +18,11 @@ use crate::sync;
 
 use super::KernelError;
 use super::dentry::DentryRef;
-use super::inode::{Inode, InodeId, InodeMode, InodeOps, InodeRef};
+use super::inode::{Inode, InodeId};
 use crate::util::kalloc::try_arc;
 
 /// Superblock operations trait - filesystem-specific behavior
 pub trait SuperOps: Send + Sync {
-    /// Allocate a new inode
-    fn alloc_inode(
-        &self,
-        sb: &Arc<SuperBlock>,
-        mode: InodeMode,
-        i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError>;
-
-    /// Called when inode is no longer referenced
-    fn drop_inode(&self, _inode: &Inode) {}
-
     /// Write a dirty inode's metadata (Linux ->write_inode): called by
     /// writeback, fsync and the write-back before an eviction, after
     /// its pages, for an inode marked dirty other than by its pages;
@@ -105,6 +96,13 @@ pub trait SuperOps: Send + Sync {
         let _ = root;
         None
     }
+
+    /// Root dentry for a new mount of this superblock (Linux `fc->root`, e.g.
+    /// `cgroup_do_mount` returning `kernfs_node_dentry` for a non-root cgroup
+    /// namespace). Called after `s_umount` is released. Default: `sb.get_root()`.
+    fn mount_root(&self, sb: &Arc<SuperBlock>) -> Result<DentryRef, KernelError> {
+        sb.get_root().ok_or(KernelError::InvalidArgument)
+    }
 }
 
 /// Linux vfs_parse_sb_flag: generic words every filesystem takes in its
@@ -157,6 +155,7 @@ pub const TMPFS_MAGIC: u64 = 0x01021994;
 /// Procfs filesystem magic number
 pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 /// FAT/VFAT filesystem magic number
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
 
 // ============================================================================
@@ -230,16 +229,39 @@ impl StatFs {
     }
 }
 
-use super::file::FileOps;
-
 use crate::block::BlockDevice;
+
+/// Reference to either a built-in static or dynamically registered [`FileSystemType`].
+#[derive(Clone)]
+pub enum FsType {
+    Static(&'static FileSystemType),
+    Dyn(Arc<FileSystemType>),
+}
+
+impl FsType {
+    /// True if both handles refer to the same `FileSystemType` instance.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        core::ptr::eq(&raw const **self, &raw const **other)
+    }
+}
+
+impl core::ops::Deref for FsType {
+    type Target = FileSystemType;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Static(t) => t,
+            Self::Dyn(t) => t,
+        }
+    }
+}
 
 /// What a mount asks of a filesystem (Linux struct fs_context, the
 /// part hk uses): the type, the SB_* flags a new superblock starts with
 /// (Linux fc->sb_flags), the source (a device path for a device
 /// filesystem) and the mount data (comma-separated options)
 pub struct FsContext<'a> {
-    pub fs_type: &'static FileSystemType,
+    pub fs_type: FsType,
     pub sb_flags: u32,
     pub source: &'a [u8],
     pub data: &'a [u8],
@@ -252,7 +274,7 @@ impl<'a> FsContext<'a> {
     /// fs_context_for_mount for vfs_kern_mount)
     pub fn new(fs_type: &'static FileSystemType, data: &'a [u8]) -> Self {
         Self {
-            fs_type,
+            fs_type: FsType::Static(fs_type),
             sb_flags: 0,
             source: b"",
             data,
@@ -276,7 +298,7 @@ pub type KillSbFn = for<'a> fn(&'a SuperBlock, SbUmount<'a>);
 /// Filesystem type descriptor
 pub struct FileSystemType {
     /// Filesystem name (e.g., "ramfs", "procfs", "vfat")
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
 
     /// Mount flags
     pub fs_flags: u32,
@@ -289,30 +311,41 @@ pub struct FileSystemType {
     /// kill_block_super, or the filesystem's own around one of them)
     pub kill_sb: KillSbFn,
 
-    /// Default file operations for files on this filesystem
-    pub file_ops: &'static dyn FileOps,
-
     /// Owning loadable module, if registered dynamically (`None` for
     /// built-in filesystems; Linux `file_system_type.owner`).
     pub owner: Option<Arc<crate::module::Module>>,
-
-    /// The next registered type (Linux file_system_type.next, under
-    /// file_systems_lock): `FsNext::new(None)`
-    pub next: FsNext,
 
     /// Its superblocks (Linux fs_supers, the sbs' s_instances, under
     /// sb_lock): `FsSupers::new(WeakList::new())`
     pub fs_supers: FsSupers,
 }
 
-/// [`FileSystemType::next`]
-pub type FsNext = LockedBy<Option<&'static FileSystemType>, FsList>;
+impl FileSystemType {
+    /// Construct a static built-in `FileSystemType`.
+    pub const fn new_static(
+        name: &'static str,
+        fs_flags: u32,
+        mount: MountFn,
+        kill_sb: KillSbFn,
+    ) -> Self {
+        Self {
+            name: Cow::Borrowed(name),
+            fs_flags,
+            mount,
+            kill_sb,
+            owner: None,
+            fs_supers: FsSupers::new(WeakList::new()),
+        }
+    }
+}
+
 /// [`FileSystemType::fs_supers`]
 pub type FsSupers = LockedBy<WeakList<SInstanceA>, SbLists>;
 
 /// Filesystem type flags
 pub mod fs_flags {
     /// Filesystem is in-memory (no backing device needed)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const FS_IN_MEMORY: u32 = 0;
     /// Filesystem is pseudo (procfs, sysfs, etc.)
     pub const FS_PSEUDO: u32 = 1;
@@ -425,7 +458,7 @@ unsafe impl UniqueOwner for SbLists {}
 /// changes, `sget`'s test, and setting SB_DEAD with its wakeup (the
 /// flags' wait queue lock). Walkers drop it per superblock; no
 /// reference to a superblock is dropped under it.
-static SB_LOCK: Mutex<SbLists> = Mutex::new(SbLists {
+static SB_LOCK: Spinlock<SbLists> = Spinlock::new(SbLists {
     supers: WeakList::new(),
 });
 
@@ -626,7 +659,7 @@ pub fn kill_anon_super(sb: &SuperBlock, g: SbUmount<'_>) {
 pub fn kill_block_super(sb: &SuperBlock, g: SbUmount<'_>) {
     generic_shutdown_super(sb, g);
     if let Some(b) = sb.bdev() {
-        let _ = crate::block::blkdev::sync_blockdev(b);
+        let _ = crate::block::bdev::sync_blockdev(b);
     }
     let file = sb.s_bdev_file.lock().take();
     drop(file);
@@ -643,7 +676,7 @@ const MINORBITS: u32 = 20;
 /// they are all taken. Called under sb_lock: the bitmap grows atomically
 /// (Linux GFP_ATOMIC).
 fn get_anon_bdev() -> Result<u32, KernelError> {
-    use crate::mm::page_alloc::Gfp;
+    use crate::mm::alloc::page_alloc::Gfp;
     use crate::util::kalloc::with_gfp;
     let dev = with_gfp(Gfp::ATOMIC, || UNNAMED_DEV_IDA.try_alloc_min(1))?;
     if dev >= 1 << MINORBITS {
@@ -724,7 +757,9 @@ pub fn generic_shutdown_super(sb: &SuperBlock, g: SbUmount<'_>) {
         sb.s_flags.fetch_and(!SB_ACTIVE, Ordering::Relaxed);
         sb.s_op.put_super(sb);
         if super::inode::sb_poison(sb) {
-            let id = sb.bdev().map_or(sb.fs_type.name, |b| b.name.as_str());
+            let id = sb
+                .bdev()
+                .map_or(sb.fs_type.name.as_ref(), |b| b.name.as_str());
             crate::printkln!(
                 "VFS: Busy inodes after unmount of {} ({})",
                 id,
@@ -787,6 +822,7 @@ pub fn iterate_supers(f: impl FnMut(&Arc<SuperBlock>)) {
 }
 
 /// `f` on every superblock of `fs_type` (Linux iterate_supers_type)
+#[cfg(test)]
 pub fn iterate_supers_type(fs_type: &'static FileSystemType, f: impl FnMut(&Arc<SuperBlock>)) {
     walk(f, |l| fs_type.fs_supers.access(l), super_lock_shared);
 }
@@ -892,7 +928,7 @@ fn grab_super(sb: Arc<SuperBlock>) -> Option<SbLocked> {
 /// `sb_flags`, one active reference and s_umount held for writing
 /// (leaked: no one else can reach it yet, so it is free)
 fn alloc_super(
-    fs_type: &'static FileSystemType,
+    fs_type: FsType,
     s_op: &'static dyn SuperOps,
     sb_flags: u32,
 ) -> Result<Arc<SuperBlock>, KernelError> {
@@ -954,7 +990,7 @@ pub fn sget(
         }
         let Some(new) = s.take() else {
             drop(l);
-            s = Some(alloc_super(fc.fs_type, s_op, fc.sb_flags)?);
+            s = Some(alloc_super(fc.fs_type.clone(), s_op, fc.sb_flags)?);
             continue;
         };
         if let Err(e) = set(&new) {
@@ -1065,7 +1101,7 @@ pub fn vfs_get_tree(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
 
 pub struct SuperBlock {
     /// Filesystem type
-    pub fs_type: &'static FileSystemType,
+    pub fs_type: FsType,
 
     /// On super_blocks (Linux s_list, under sb_lock)
     s_list: Link,
@@ -1073,7 +1109,7 @@ pub struct SuperBlock {
     s_instances: Link,
 
     /// Root dentry of this filesystem
-    pub root: RwLock<Option<DentryRef>>,
+    pub root: SpinRwLock<Option<DentryRef>>,
 
     /// Superblock operations
     pub s_op: &'static dyn SuperOps,
@@ -1098,7 +1134,7 @@ pub struct SuperBlock {
     /// Its mounts (Linux s_mounts, through `Mount.mnt_instance`), for a
     /// read-only remount to hold their writers: a spin leaf, added to
     /// under MOUNT_LOCK; a mount leaves it in its teardown
-    pub(super) s_mounts: Mutex<WeakList<MntInstanceA>>,
+    pub(super) s_mounts: Spinlock<WeakList<MntInstanceA>>,
 
     /// Inode numbers, handed out in per-CPU batches (Linux shmem's
     /// ino_batch, get_next_ino)
@@ -1144,7 +1180,7 @@ pub struct SuperBlock {
     s_bdev: spin::Once<Arc<BlockDevice>>,
     /// The device held open until its shutdown's kill_sb releases it
     /// (Linux s_bdev_file): a spin leaf, taken to set and to take it
-    s_bdev_file: Mutex<Option<crate::block::blkdev::BdevHandle>>,
+    s_bdev_file: Spinlock<Option<crate::block::bdev::BdevHandle>>,
 
     /// Its inodes (Linux s_inodes, under its s_inode_list_lock)
     pub(super) s_inodes: super::inode::SbInodes,
@@ -1154,7 +1190,7 @@ pub struct SuperBlock {
     /// count's `var_waitqueue` by the last put
     pub(crate) s_fsnotify_watched: AtomicUsize,
 
-    /// Mutex for cross-directory renames (like Linux s_vfs_rename_mutex)
+    /// Spinlock for cross-directory renames (like Linux s_vfs_rename_mutex)
     ///
     /// Serializes all cross-directory renames on this filesystem to
     /// prevent races during ancestor relationship checks. Same-directory
@@ -1216,27 +1252,29 @@ impl SuperBlock {
 
     /// A superblock's fields, before `alloc_super` puts it in its `Arc`
     /// (Linux alloc_super's initialisation): one active reference
-    fn init(fs_type: &'static FileSystemType, s_op: &'static dyn SuperOps, flags: u32) -> Self {
+    fn init(fs_type: FsType, s_op: &'static dyn SuperOps, flags: u32) -> Self {
         Self {
             fs_type,
             s_list: Link::new(),
             s_instances: Link::new(),
-            root: RwLock::new(None),
+            root: SpinRwLock::new(None),
             s_op,
             s_flags: AtomicU32::new(flags),
             s_active: AtomicU32::new(1),
             s_d_op: spin::Once::new(),
             s_writers: AtomicU64::new(0),
             s_readonly_remount: AtomicBool::new(false),
-            s_mounts: Mutex::new(WeakList::new()),
+            s_mounts: Spinlock::new(WeakList::new()),
             next_ino: crate::util::id_batch::IdBatch::new(),
             s_dev: AtomicU32::new(0),
             s_maxbytes: AtomicU64::new(MAX_LFS_FILESIZE),
-            s_blocksize_bits: core::sync::atomic::AtomicU8::new(crate::mm::page::PAGE_SHIFT as u8),
+            s_blocksize_bits: core::sync::atomic::AtomicU8::new(
+                crate::mm::alloc::page::PAGE_SHIFT as u8,
+            ),
             s_fs_info: RcuOnceArc::none(),
             s_fsnotify_watched: AtomicUsize::new(0),
             s_bdev: spin::Once::new(),
-            s_bdev_file: Mutex::new(None),
+            s_bdev_file: Spinlock::new(None),
             s_inodes: super::inode::sb_inodes(),
             s_vfs_rename_mutex: sync::Mutex::new(()),
             s_wb_err: crate::util::errseq::ErrSeq::new(),
@@ -1357,12 +1395,6 @@ impl SuperBlock {
         self.s_flags.load(Ordering::Relaxed) & SB_SYNCHRONOUS != 0
     }
 
-    /// True if directory changes are synchronous (Linux IS_DIRSYNC of
-    /// the superblock: SB_SYNCHRONOUS implies it)
-    pub fn dirsync(&self) -> bool {
-        self.s_flags.load(Ordering::Relaxed) & (SB_SYNCHRONOUS | SB_DIRSYNC) != 0
-    }
-
     /// Replace SB_SYNCHRONOUS and SB_DIRSYNC with `f` (mount, remount)
     pub fn set_sync_flags(&self, f: u32) {
         let mask = SB_SYNCHRONOUS | SB_DIRSYNC;
@@ -1392,13 +1424,6 @@ impl SuperBlock {
     pub(super) fn add_mount(&self, m: &Arc<super::mount::Mount>) {
         let _ml = super::mount::MOUNT_LOCK.write();
         self.s_mounts.lock().push_back(m);
-    }
-
-    /// Some mount of it is alive
-    pub fn is_mounted(&self) -> bool {
-        // A mount whose last reference went may wait for its teardown,
-        // still on the list: not mounted
-        self.s_mounts.lock().iter().any(|e| e.get().is_live())
     }
 
     /// Read-only, or a read-only state change in progress (Linux
@@ -1471,7 +1496,7 @@ impl SuperBlock {
 
     /// The block device it is mounted from, held open until its
     /// shutdown (Linux s_bdev, s_bdev_file); once, at mount
-    pub fn set_bdev(&self, h: crate::block::blkdev::BdevHandle) {
+    pub fn set_bdev(&self, h: crate::block::bdev::BdevHandle) {
         self.s_bdev.call_once(|| h.bdev().clone());
         let old = self.s_bdev_file.lock().replace(h);
         debug_assert!(old.is_none(), "superblock: device set twice");
@@ -1569,99 +1594,88 @@ impl FsInfo {
 }
 
 /// Null superblock ops - minimal implementation
+#[cfg(test)]
 pub struct NullSuperOps;
 
-impl SuperOps for NullSuperOps {
-    fn alloc_inode(
-        &self,
-        _sb: &Arc<SuperBlock>,
-        _mode: InodeMode,
-        _i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-}
+#[cfg(test)]
+impl SuperOps for NullSuperOps {}
 
 /// Static null superblock ops
+#[cfg(test)]
 pub static NULL_SUPER_OPS: NullSuperOps = NullSuperOps;
 
 // ============================================================================
 // Filesystem Type Registry
 // ============================================================================
 
-/// What file_systems_lock guards (Linux file_systems): the head of the
-/// registered types, linked through [`FileSystemType::next`] in
-/// registration order
-pub struct FsList {
-    head: Option<&'static FileSystemType>,
-}
+/// Linux file_systems_lock: a spin rwlock leaf, thread context only.
+/// Always grown via `grow_locked` and removed entries dropped outside the lock.
+static FILE_SYSTEMS: SpinRwLock<Vec<FsType>> = SpinRwLock::new(Vec::new());
 
-// SAFETY: one instance, `FILE_SYSTEMS`'s, made here (the field is private)
-unsafe impl UniqueOwner for FsList {}
-
-/// Linux file_systems_lock: a spin rwlock leaf, thread context only
-static FILE_SYSTEMS: RwLock<FsList> = RwLock::new(FsList { head: None });
-
-/// The registered types, in registration order
-fn types(l: &FsList) -> impl Iterator<Item = &'static FileSystemType> + '_ {
-    core::iter::successors(l.head, |t| *t.next.access(l))
-}
-
-/// Register a filesystem type (Linux register_filesystem): appended to
-/// the list; EBUSY if one of that name is registered
+/// Register a static built-in filesystem type (Linux register_filesystem):
+/// appended to the list; EBUSY if one of that name is registered.
 pub fn register_filesystem(fs_type: &'static FileSystemType) -> Result<(), KernelError> {
-    let mut l = FILE_SYSTEMS.write();
-    assert!(fs_type.next.access(&l).is_none(), "fs type relinked");
-    if types(&l).any(|t| t.name == fs_type.name) {
+    register_fs(FsType::Static(fs_type))
+}
+
+/// Register a static or dynamic filesystem type: appended to `FILE_SYSTEMS`;
+/// EBUSY if one of that name is already registered.
+pub fn register_fs(fs_type: FsType) -> Result<(), KernelError> {
+    let mut slot = Some(fs_type);
+    crate::util::kmem::grow_locked(
+        || FILE_SYSTEMS.write(),
+        |g| &mut **g,
+        |mut list| {
+            if let Some(ft) = slot.as_ref()
+                && !list.iter().any(|t| t.name == ft.name)
+            {
+                list.push(slot.take().expect("slot present"));
+            }
+        },
+    )?;
+    if slot.is_some() {
+        // Dropped outside `FILE_SYSTEMS.write()`.
+        drop(slot);
         return Err(KernelError::Busy);
-    }
-    match types(&l).last() {
-        Some(t) => *t.next.access_mut(&mut l) = Some(fs_type),
-        None => l.head = Some(fs_type),
     }
     Ok(())
 }
 
 /// Unregister a filesystem type (Linux unregister_filesystem): removes it from
-/// `FILE_SYSTEMS`; returns EINVAL if not registered.
-pub fn unregister_filesystem(fs_type: &'static FileSystemType) -> Result<(), KernelError> {
-    let mut l = FILE_SYSTEMS.write();
-    if l.head.is_some_and(|h| core::ptr::eq(h, fs_type)) {
-        l.head = *fs_type.next.access(&l);
-        *fs_type.next.access_mut(&mut l) = None;
-        return Ok(());
-    }
-    let mut cur = l.head;
-    while let Some(c) = cur {
-        let next = *c.next.access(&l);
-        if next.is_some_and(|n| core::ptr::eq(n, fs_type)) {
-            let after = *fs_type.next.access(&l);
-            *c.next.access_mut(&mut l) = after;
-            *fs_type.next.access_mut(&mut l) = None;
-            return Ok(());
+/// `FILE_SYSTEMS` and drops it outside the lock; returns EINVAL if not registered.
+pub fn unregister_fs(fs_type: &FsType) -> Result<(), KernelError> {
+    let removed = {
+        let mut l = FILE_SYSTEMS.write();
+        l.iter()
+            .position(|t| t.ptr_eq(fs_type))
+            .map(|pos| l.remove(pos))
+    };
+    match removed {
+        Some(ft) => {
+            drop(ft);
+            Ok(())
         }
-        cur = next;
+        None => Err(KernelError::InvalidArgument),
     }
-    Err(KernelError::InvalidArgument)
 }
 
 /// A looked-up filesystem type pinned against module unload (Linux
 /// `get_fs_type` / `put_filesystem`).
 pub struct FsTypeRef {
-    ft: &'static FileSystemType,
+    ft: FsType,
     _owner: Option<crate::module::ModuleRef>,
 }
 
 impl FsTypeRef {
     /// Wrap a filesystem type whose lifetime is already pinned by an active
     /// mount or built-in static storage (e.g., `fspick(2)`).
-    pub fn from_pinned(ft: &'static FileSystemType) -> Self {
+    pub fn from_pinned(ft: FsType) -> Self {
         Self { ft, _owner: None }
     }
 
-    /// Borrow the underlying `&'static FileSystemType` while this ref is live.
-    pub fn as_type(&self) -> &'static FileSystemType {
-        self.ft
+    /// Clone the underlying [`FsType`] handle while this ref is live.
+    pub fn as_type(&self) -> FsType {
+        self.ft.clone()
     }
 }
 
@@ -1669,7 +1683,7 @@ impl core::ops::Deref for FsTypeRef {
     type Target = FileSystemType;
 
     fn deref(&self) -> &Self::Target {
-        self.ft
+        &self.ft
     }
 }
 
@@ -1677,26 +1691,29 @@ impl core::ops::Deref for FsTypeRef {
 /// `FILE_SYSTEMS.read()` (Linux `get_fs_type`).
 pub fn find_filesystem(name: &str) -> Option<FsTypeRef> {
     let list = FILE_SYSTEMS.read();
-    let ft = types(&list).find(|t| t.name == name)?;
+    let ft = list.iter().find(|t| &*t.name == name)?;
     let owner = match &ft.owner {
         Some(m) => Some(crate::module::try_module_get(m)?),
         None => None,
     };
-    Some(FsTypeRef { ft, _owner: owner })
+    Some(FsTypeRef {
+        ft: ft.clone(),
+        _owner: owner,
+    })
 }
 
 /// Format `/proc/filesystems` (Linux fs/filesystems.c filesystems_proc_show)
 pub fn proc_filesystems() -> alloc::vec::Vec<u8> {
     use core::fmt::Write;
-    // Copy names into stack buffers under FILE_SYSTEMS.read() so a
-    // concurrent unregister_mod_fs cannot free ft.name after unlock.
+    // Copy names into stack buffers under FILE_SYSTEMS.read() so no heap
+    // allocation happens under the spinlock.
     const MAX_FS: usize = 32;
     const MAX_NAME: usize = 64;
     let mut snap: [([u8; MAX_NAME], usize, u32); MAX_FS] = [([0u8; MAX_NAME], 0, 0); MAX_FS];
     let mut n = 0usize;
     {
         let list = FILE_SYSTEMS.read();
-        for t in types(&list) {
+        for t in list.iter() {
             if n < MAX_FS {
                 let bytes = t.name.as_bytes();
                 let len = bytes.len().min(MAX_NAME);
@@ -1725,11 +1742,11 @@ pub fn proc_filesystems() -> alloc::vec::Vec<u8> {
 /// Should be called during VFS initialization before any mounts.
 pub fn init_fs_registry() {
     for t in [
-        &super::ramfs::RAMFS_TYPE,
-        &super::ramfs::tmpfs::TMPFS_TYPE,
-        &super::proc::PROCFS_TYPE,
-        &super::devpts::DEVPTS_TYPE,
-        &super::autofs::AUTOFS_TYPE,
+        &super::filesystems::ramfs::RAMFS_TYPE,
+        &super::filesystems::ramfs::tmpfs::TMPFS_TYPE,
+        &super::filesystems::proc::PROCFS_TYPE,
+        &super::filesystems::devpts::DEVPTS_TYPE,
+        &super::filesystems::autofs::AUTOFS_TYPE,
         &crate::cgroup::cgroupfs::CGROUPFS_TYPE,
     ] {
         register_filesystem(t).expect("built-in fs type");

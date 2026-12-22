@@ -13,8 +13,9 @@ Linux: `Documentation/arch/x86/x86_64/mm.rst`.
 |---|---|---|
 | `0000000000000000 - 00007fffffffefff` | 128 TB | user space (`TASK_SIZE`) |
 | `ffff888000000000 - ...` | RAM | direct map of all RAM (`PAGE_OFFSET`) |
-| `ffffc90000000000 - ffffc9003fffffff` | 1 GB | vmalloc/ioremap window (`VMALLOC_START`) |
+| `ffffc90000000000 - ffffc9003fffffff` | 1 GB | ioremap window (`VMALLOC_START`) |
 | `ffffc90040000000 - ffffc9005fffffff` | 512 MB | kernel stacks, 64 KB slots (`VMSTACK_START`) |
+| `ffffc90100000000 - ffffc904ffffffff` | 16 GB | vmalloc window (`VMALLOC_AREA`) |
 | `ffffea0000000000 - ...` | 1/64 of RAM | struct page array (`VMEMMAP_START`) |
 | `ffffffff80000000 - ...` | image | kernel image (`__START_KERNEL_map`, -2 GB) |
 | `ffffffffc0000000 - ffffffffc3ffffff` | 64 MB | loadable `.ko` modules (`MODULES_VADDR`) |
@@ -22,7 +23,7 @@ Linux: `Documentation/arch/x86/x86_64/mm.rst`.
 - **Kernel image**: GRUB loads it at physical 1 MB; it is linked at
   `0xffffffff80000000 + physical` (the kernel code model). Text is
   read-only and executable, rodata read-only, data and bss writable;
-  nothing is both writable and executable (`kmap.rs::map_image`).
+  nothing is both writable and executable (`arch/x86_64/kmap.rs`).
 - **Direct map**: every 2 MB chunk holding RAM (multiboot memory map
   types available, ACPI, NVS) plus the first 1 MB; 1 GB pages where a
   whole gigabyte is RAM and the CPU has them, otherwise 2 MB pages. All
@@ -31,24 +32,24 @@ Linux: `Documentation/arch/x86/x86_64/mm.rst`.
   (`kmap::init`) and copied into each new address space; the lower
   tables are shared, so kernel mappings added later (ioremap) are seen
   everywhere (see `doc/LOCKING.md`, Kernel Page Tables).
-- **Boot**: `boot.S` runs at the physical load address with temporary
-  tables that identity-map 0-4 GB and map the image high; it jumps to
-  the high-half `_start`, whose first act is `kmap::init`, switching to
+- **Boot**: `arch/x86_64/boot.S` runs at the physical load address with
+  temporary tables that identity-map 0-4 GB and map the image high; it jumps
+  to the high-half `_start`, whose first act is `kmap::init`, switching to
   the kernel table (no low mappings). The AP trampoline (copied to
   physical 0x8000) enables paging on the boot table (identity map plus
   the kernel half) and `ap_entry` switches to the kernel table.
-- **Kernel memory**: the heap is the slab allocator (`mm/slab.rs`,
+- **Kernel memory**: the heap is the slab allocator (`mm/alloc/slab.rs`,
   kmalloc caches 8 B-8 KB, pages above; named caches for VMAs,
   dentries, inodes, buffer heads and TCP TIME_WAIT entries, chosen by
   exact layout) over the page allocator,
   through the direct map (a 256 KB boot arena in the image serves boot
   until the page allocator is up); DMA buffers are physically
   contiguous frame runs, also through the direct map. Kernel stacks
-  (`mm/vmstack.rs`, Linux VMAP_STACK) are 16 KB of single pages at the
+  (`mm/alloc/vmstack.rs`, Linux VMAP_STACK) are 16 KB of single pages at the
   start of a 64 KB slot of their own area, the rest of the slot
   unmapped: an overflow faults in that gap (a double fault, on its IST
   stack) and panics with "kernel stack overflow". Each CPU's IRQ stack
-  (`irq_stack.rs`) is one of them. They are not in the
+  (`arch/x86_64/irq_stack.rs`) is one of them. They are not in the
   direct map, so no DMA from the stack.
 
 ## arm64 (4KB granule, 48-bit virtual)
@@ -61,12 +62,13 @@ Linux: `Documentation/arch/arm64/memory.rst`.
 | `ffff000000000000 - ...` | RAM | linear map of RAM (`PAGE_OFFSET` + phys) |
 | `ffff800040100000 - ...` | image | kernel image (`KIMAGE_OFFSET` + phys) |
 | `ffff800044000000 - ffff800047ffffff` | 64 MB | loadable `.ko` modules (`MODULES_VADDR`) |
-| `ffff800100000000 - ffff80013fffffff` | 1 GB | vmalloc/ioremap window |
+| `ffff800100000000 - ffff80013fffffff` | 1 GB | ioremap window (`VMALLOC_START`) |
 | `ffff800140000000 - ffff80015fffffff` | 512 MB | kernel stacks, 64 KB slots (`VMSTACK_START`) |
 | `ffff800200000000 - ffff80023fffffff` | 1 GB | device window: physical 0-1 GB as Device-nGnRnE (`io_va`) |
+| `ffff800400000000 - ffff8007ffffffff` | 16 GB | vmalloc window (`VMALLOC_AREA`) |
 | `fffffc0000000000 - ...` | 1/64 of RAM | struct page array (`VMEMMAP_START`) |
 
-- **Kernel stacks**: as on x86 (`mm/vmstack.rs`). Every EL1 stack is
+- **Kernel stacks**: as on x86 (`mm/alloc/vmstack.rs`). Every EL1 stack is
   at most 32 KB at a 64 KB-aligned base (the BSP boot stack too), so
   the exception entry finds an overflow by bit 15 of SP (Linux
   kernel_ventry) and continues on this CPU's overflow stack to panic.
@@ -89,8 +91,8 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   executable, relocations and ptrace/process_vm writes. **TTBR1** is the kernel table, built
   once by `kmap::init` and never switched per process.
 - **Kernel image**: QEMU loads the ELF at physical 0x40100000 and
-  enters at the physical entry point with the MMU off. `boot.S` is
-  position independent until it enables the MMU on boot tables (1 GB
+  enters at the physical entry point with the MMU off. `arch/aarch64/boot.S`
+  is position independent until it enables the MMU on boot tables (1 GB
   blocks: an identity map of the kernel's RAM gigabyte in TTBR0; in
   TTBR1 the first RAM gigabyte, the image and the device window), then
   jumps to the linked address. W^X as on x86.
@@ -109,7 +111,7 @@ Linux: `Documentation/arch/arm64/memory.rst`.
 
 ## Physical memory (both arches)
 
-- **memblock** (`mm/memblock.rs`, Linux mm/memblock.c): at boot the
+- **memblock** (`mm/alloc/memblock.rs`, Linux mm/memblock.c): at boot the
   arch reports every firmware RAM range the direct map covers
   (`MemoryLayoutOps::memblock_init`: multiboot2 available ranges on
   x86, every DTB `/memory` reg on arm64) and reserves what is in use:
@@ -119,7 +121,7 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   early allocations (top down below the direct-map end). Every free
   range (memory minus reserved) is then handed to the frame allocator
   once; MemTotal counts those pages (Linux totalram_pages).
-- **struct page** (`mm/page.rs`, Linux SPARSEMEM_VMEMMAP): every pfn
+- **struct page** (`mm/alloc/page.rs`, Linux SPARSEMEM_VMEMMAP): every pfn
   of a 128 MB section holding RAM has a 64-byte `Page` at
   `VMEMMAP_START + pfn * 64`, in memory memblock gives at boot (a
   section's 2 MB of struct pages is one 2 MB block mapping, 4 KB pages
@@ -127,7 +129,7 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   backed, `pfn_valid` checks a section bitmap). Pages memblock kept start `PG_RESERVED` and are
   never freed. Flags, map count, mapping (an anonymous page's AnonVma,
   which it holds a reference on) and list links live there.
-- **Zones** (`mm/pgdat.rs`, Linux pg_data_t): one node, RAM below 4GB
+- **Zones** (`mm/alloc/pgdat.rs`, Linux pg_data_t): one node, RAM below 4GB
   in ZONE_DMA32 and the rest in ZONE_NORMAL (no ZONE_DMA); either may
   be empty. An allocation takes from ZONE_NORMAL first, then from
   ZONE_DMA32; one with `Gfp::DMA32` from ZONE_DMA32 only. What could
@@ -142,13 +144,14 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   made there, copied on map and unmap; at most 252 KB each
   (`dma_max_mapping_size`). `swiotlb=<2KB slabs>[,<areas>][,force|noforce]`
   as Linux.
-- **Page allocator** (`mm/page_alloc.rs`, Linux buddy allocator), per
-  zone: free blocks of 2^0..2^10 pages on per-order lists
-  in struct page, merged with their buddy on free; order-0 pages pass
-  through per-CPU lists (batch = managed/1024 capped, /4, rounded to
-  2^n-1; high = 4 batches). Reference counts are struct page atomics;
-  2 MB huge pages are compound pages counted on the head. MemFree
-  counts the per-CPU lists too (Linux's NR_FREE_PAGES does not).
+- **Page allocator** (`mm/alloc/page_alloc.rs`, Linux buddy allocator), per
+  zone: free blocks of 2^0..2^10 pages on per-order lists in struct page,
+  merged with their buddy on free; order-0 pages pass through per-CPU lists
+  (batch = managed/1024 capped, /4, rounded to 2^n-1; high = 4 batches).
+  Callers allocate and own pages through typed `OwnedFrame`, `Folio`, and
+  `PhysAddr` APIs (`mm/alloc/`, `mm/addr.rs`); reference counts are struct
+  page atomics, and 2 MB huge pages are compound pages counted on the head.
+  MemFree counts the per-CPU lists too (Linux's NR_FREE_PAGES does not).
 
 ## User address space (both arches)
 
@@ -168,7 +171,7 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   (STACK_TOP less RLIMIT_STACK, at least 128 MB); hints are used when
   the whole range is free and mappable.
 - Page faults on user addresses (user mode, or a kernel uaccess) go to
-  the generic `mm::fault::handle_mm_fault` on both arches: the VMA must
+  the generic `mm::vma::fault::handle_mm_fault` on both arches: the VMA must
   allow the access (Linux access_error: a read needs any of
   PROT_READ/WRITE/EXEC, a write PROT_WRITE, an instruction fetch
   PROT_EXEC), then a missing page is mapped (zeroed, a 2MB page for a
@@ -178,21 +181,22 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   access, EFAULT for a kernel uaccess.
 - Out of memory: pages for user data (pipe buffers included) and user
   page tables stop at the zones' low watermarks (vm.min_free_kbytes,
-  Linux's formula, split by zone size, `mm/pgdat.rs`); kernel allocations, the heap
+  Linux's formula, split by zone size, `mm/alloc/pgdat.rs`); kernel allocations, the heap
   included, go on to min; `__GFP_HIGH` ones to half of it, atomic ones
   (the heap in interrupt context) a quarter lower. A fault that finds
   free memory at low reclaims (direct reclaim: swaps the oldest
-  anonymous pages out, `mm/swap/vmscan.rs`), with no spinlock held, then
-  drains the per-CPU lists and retries while reclaim frees pages. User
-  allocations stop at low until the OOM killer (P6); then Linux's min.
-  A page read
-  back from swap keeps its slot as a clean copy, unless swap is over
-  half full (Linux vm_swap_full). mlock that cannot fault its range in fails with EAGAIN. A user fault that finds no memory kills its process
-  with SIGKILL, logged as `Out of memory: Killed process <pid> (<comm>)`
-  (Linux pagefault_out_of_memory; hk has no OOM killer choosing another
-  victim, and never retries the fault in a loop); a kernel uaccess that
-  finds none fails with EFAULT (Linux kernelmode_fixup_or_oops). Past
-  RLIMIT_AS, mmap/mremap fail with ENOMEM and brk keeps the break.
+  anonymous pages out, `mm/reclaim/vmscan.rs`), with no spinlock held, then
+  drains the per-CPU lists and retries while reclaim frees pages. When
+  system or memcg memory is exhausted after reclaim, `mm/reclaim/oom_kill.rs`
+  (`out_of_memory`) scores candidates by `oom_badness` (`oom_score_adj`
+  + RSS/swap/pgtables, skipping PID 1, kthreads, and `-1000`) and kills
+  the highest-scoring victim with SIGKILL, logged as
+  `Out of memory: Killed process <pid> (<comm>)`. A page read back from
+  swap keeps its slot as a clean copy, unless swap is over half full
+  (Linux `vm_swap_full`). `mlock` that cannot fault its range in fails
+  with `EAGAIN`. A kernel uaccess that finds no memory fails with
+  `EFAULT` (Linux `kernelmode_fixup_or_oops`). Past `RLIMIT_AS`,
+  `mmap`/`mremap` fail with `ENOMEM` and `brk` keeps the break.
 - `access_ok` accepts a range only if it ends at or below `TASK_SIZE`;
   SMAP (x86) and PAN (arm64) catch stray kernel accesses to user memory.
 
@@ -200,8 +204,10 @@ Linux: `Documentation/arch/arm64/memory.rst`.
 ## Address space lifetime (both arches)
 
 An address space is an `Mm` (Linux mm_struct, `mm/mod.rs`): its
-top-level table (x86 PML4, arm64 TTBR0 L0) and its VMAs. Locking and the
-reference rules are in `doc/LOCKING.md` (Address Spaces).
+top-level table (x86 PML4, arm64 TTBR0 L0) and its `VmaMap`, which stores
+VMAs in an ordered `BTreeMap<u64, Arc<Vma>>` with typed `VmFlags`/`Prot`
+bitflags and private metadata behind `Vma.core` (`mm/vma/mod.rs`). Locking
+and the reference rules are in `doc/LOCKING.md` (Address Spaces).
 
 - **Two counts, as in Linux.** `users` (mm_users): the tasks running in
   it (threads and a vfork parent share one) and short-lived pinned users
@@ -213,7 +219,7 @@ reference rules are in `doc/LOCKING.md` (Address Spaces).
   holds its own on each of its pages, splitting a 2MB page gives each 4KB frame the head's count.
   Unmapping drops the reference and the last one frees the frame. Frames
   outside the allocator (MMIO) have no count and are never freed.
-- **Pins (Linux FOLL_PIN, `mm/gup.rs`).** Direct I/O pins the caller's
+- **Pins (Linux FOLL_PIN, `mm/vma/gup.rs`).** Direct I/O pins the caller's
   pages for the device: 1024 references per pin on the 4KB page (a 2MB
   mapping is split first), dropped when the I/O is done, the page
   dirtied first after a read. Block-device direct I/O (`block/dio.rs`)
@@ -229,15 +235,17 @@ reference rules are in `doc/LOCKING.md` (Address Spaces).
   process keeps seeing the page the device uses. A pin of a page still shared copy-on-write first gives
   the mapping its own (a write pin through a write fault, a read pin of
   an anonymous page through an unshare).
-- **Reverse map (Linux anon_vma).** Every private anonymous VMA (mmap,
-  brk, the image and stack) has an AnonVma, shared by fork's copies and
-  the pieces of a split, whose chain lists each VMA with its range and
-  page offset (`pgoff`, Linux vm_pgoff: `start / 4KB` at creation, kept
-  by mremap, lowered when a stack grows). An anonymous page records its
-  AnonVma and linear index (`pgoff + (addr - start) / 4KB`), so the
-  reverse map finds its address in each VMA of the chain directly.
-  Pages exec copies the image into are not on the reverse map. Every
-  user page's map count, a file's too, counts the PTEs mapping it.
+- **Reverse map (Linux anon_vma, `mm/vma/anon_vma.rs`).** Every private
+  anonymous VMA (mmap, brk, the image and stack) has an `AnonVma`, shared by
+  fork's copies and the pieces of a split, whose chain lists `Avc` entries
+  holding `Weak<Vma>` references. Reverse-map walks snapshot live VMA range,
+  `pgoff`, `locked`, and `exec` state directly through `Vma.core` (so
+  `mprotect`, `mlock`, and `madvise` mutations are immediately visible with
+  no stale cached copies or relinking). An anonymous page records its
+  `AnonVma` and linear index (`pgoff + (addr - start) / 4KB`), so the
+  reverse map finds its address in each VMA of the chain directly. Pages
+  exec copies the image into are not on the reverse map. Every user page's
+  map count, a file's too, counts the PTEs mapping it.
 - **Shared anonymous memory.** A MAP_SHARED|MAP_ANONYMOUS mapping (or a
   shared one of /dev/zero) maps a file of its size on the kernel's
   tmpfs (Linux shmem_zero_setup: "/dev/zero (deleted)" in maps): every
@@ -288,13 +296,13 @@ reference rules are in `doc/LOCKING.md` (Address Spaces).
   switches the task to it, then drops its user reference on the old one,
   which is torn down only if no vfork parent or other thread uses it.
 - **munmap / MAP_FIXED / brk shrink / shmdt** split VMAs at the range
-  edges and release what the entries inside hold (`memory::zap_range`:
-  pages, protnone ones included, and swap slots), the pages only after
-  one TLB flush of the range (`mm::gather::Gather`, Linux mmu_gather);
-  then the page tables whose whole span lies in the gap between the
-  neighbouring VMAs are unlinked and freed after the same flush
-  (`memory::free_pgtables`, Linux free_pgtables; mremap does it for the
-  range it moved away from).
+  edges and release what the entries inside hold (`mm/vma/memory.rs`
+  `zap_range`: pages, protnone ones included, and swap slots), the pages
+  only after one TLB flush of the range (`mm/pgtable/gather.rs` `Gather`,
+  Linux mmu_gather); then the page tables whose whole span lies in the gap
+  between the neighbouring VMAs are unlinked and freed after the same flush
+  (`mm/vma/memory.rs` `free_pgtables`, Linux free_pgtables; mremap does it
+  for the range it moved away from).
 - **mprotect (Linux change_protection)** changes the VMAs and rewrites
   the PTEs already mapped in the range (`pte_modify`), then flushes the
   range's TLB. With no access left (PROT_NONE) an entry becomes
@@ -327,10 +335,10 @@ reference rules are in `doc/LOCKING.md` (Address Spaces).
   the next mapping, or shrinks a heap no longer mapped.
   Every walk over a user-supplied range goes VMA by VMA (holes are
   jumped, not stepped through page by page: population for mlock,
-  mlockall and MAP_POPULATE too), and the user page-table walkers
-  (`paging::pte_ptr`, `pmd_ptr`, `pte_alloc`) refuse addresses at or
-  past TASK_SIZE, so no range reaches the kernel half (x86 PML4
-  256-511) or aliases a user entry (arm64).
+  mlockall and MAP_POPULATE too), and the shared 4-level user page-table
+  walker (`mm/pgtable/walker.rs`) refuses addresses at or past `TASK_SIZE`,
+  so no range reaches the kernel half (x86 PML4 256-511) or aliases a user
+  entry (arm64).
 - **mremap move (Linux move_page_tables)** allocates first: the old
   range's 2MB pages are split and the new range's page tables
   allocated before any VMA or entry changes (ENOMEM then leaves the
@@ -347,17 +355,18 @@ reference rules are in `doc/LOCKING.md` (Address Spaces).
   entry allows, and none may be executable by the kernel (arm64 PXN);
   a violation prints `MMCHECK:FAIL`. A page freed while its map count is
   not 0, or unmapped with the count at 0, panics (Linux bad_page).
-- **Swap (Linux mm/vmscan.c, swapfile.c, swap_state.c).** Private
-  anonymous pages sit on the LRU (`mm/swap/lru.rs`). Reclaim
-  (`mm/swap/vmscan.rs`; MADV_PAGEOUT, and the allocator's slow path) gives a
-  page a swap slot and a place in the device's swap cache, replaces
-  every PTE mapping it by the swap entry through the reverse map,
-  writes it out and frees it; a page still mapped somewhere, or busy,
-  stays. A slot counts its swap PTEs and its cache page; fork shares
-  slots, munmap and exit give them back, a fault reads the page into
-  the swap cache and maps it (writable at once only on a write fault
-  that leaves no one else needing the slot), swapoff reads every page
-  back.
+- **Reclaim and swap (Linux mm/vmscan.c, swapfile.c, swap_state.c).**
+  Private anonymous, file, and shmem pages sit on the 4-list LRU
+  (`mm/reclaim/lru.rs`). Reclaim (`mm/reclaim/vmscan.rs` unified
+  `shrink_folio_list`; `MADV_PAGEOUT`, `kswapd0`, and direct reclaim)
+  unmaps and frees clean file pages or allocates swap slots for anonymous
+  and shmem pages, replaces every PTE mapping them through the reverse map,
+  writes them out, and removes them via shared `remove_mapping`; a page
+  still mapped somewhere, memory-locked, or DMA-pinned stays. A slot counts
+  its swap PTEs and its cache page; fork shares slots, munmap and exit give
+  them back, a fault reads the page into the swap cache and maps it
+  (writable at once only on a write fault that leaves no one else needing
+  the slot), and swapoff reads every page back.
 - `/proc/meminfo` reports MemTotal and MemFree from the frame allocator
   (exact free count), MemAvailable (free less the zones' high
   watermarks and reserves, Linux totalreserve_pages, plus the clean page

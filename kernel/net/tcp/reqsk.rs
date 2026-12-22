@@ -13,21 +13,24 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
-use super::cb::{Foc, SegIn};
+use super::af_ops::{SendErr, TcpAfOps};
+use super::cb::{Foc, SegIn, Seq};
 use super::output::{self, Tuple};
 use super::req::{ReqState, Request, Verdict, max_retries};
 use super::table::{Eh, Ent};
 use super::timer::now_ms;
-use super::{MAX_SYNCNT, SendErr, TcpSock, send, send_reset, xmit};
-use crate::mm::page_alloc::Gfp;
+use super::{MAX_SYNCNT, TcpSock};
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::device::NetDevice;
-use crate::net::icmp::{IcmpErr, code, icmp_type};
+use crate::net::inet::icmp::{IcmpErr, code, icmp_type};
+use crate::net::inet::ipv4::{IpParams, TxOpt};
 use crate::net::inet::options::IpOptions;
-use crate::net::ipv4::{IpParams, TxOpt};
+use crate::net::inet6::icmpv6::{self, Icmp6Err};
 use crate::net::mib::*;
 use crate::net::netlink::sock_diag::InetDiagEntry;
 use crate::net::skb::SkBuff;
-use crate::sync::spin::Mutex;
+use crate::net::uapi::Family;
+use crate::sync::Spinlock;
 use crate::time::timer::ArcTimer;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_gfp;
@@ -37,10 +40,14 @@ pub struct ReqSock {
     /// Linux rsk_listener
     listener: Arc<TcpSock>,
     pub tuple: Tuple,
+    /// Network-layer operations for this request (Linux `rsk_ops` / child `icsk_af_ops`).
+    af_ops: &'static dyn TcpAfOps,
+    /// Output interface index (`SO_BINDTODEVICE` or incoming link-local interface).
+    oif: u32,
     r: Request,
     /// The SYN's IP options, echoed (Linux ireq_opt)
     opt: Option<IpOptions>,
-    st: Mutex<State>,
+    st: Spinlock<State>,
     timer: ArcTimer<ReqSock>,
 }
 
@@ -100,15 +107,18 @@ impl ReqSock {
         was
     }
 
-    /// Our SYN-ACK (Linux tcp_v4_send_synack); `foc` with the first one
+    /// Socket address family of the listener that owns this request.
+    pub(super) fn sk_family(&self) -> Family {
+        self.listener.sk_family
+    }
+
+    /// Our SYN-ACK (Linux tcp_v4_send_synack / tcp_v6_send_synack); `foc` with the first one
     fn send_synack(&self, foc: Option<Foc>) -> Result<(), SendErr> {
         let (l, t) = (&self.listener, &self.tuple);
         let us = crate::time::monotonic_ns() / 1000;
         let ts = self.st.lock().s.stamp(&self.r, us);
-        let net = &l.sk.net;
-        let skb = output::build(&self.r.synack(ts, foc), t, Gfp::ATOMIC).ok_or(SendErr::NoRoute)?;
-        net.mib.tcp.inc(TCP_MIB_OUTSEGS);
-        send(net, t, skb, l.req_params(self.opt, t), l.oif())
+        let seg = self.r.synack(ts, foc);
+        self.af_ops.send_synack(l, t, &seg, self.opt, self.oif)
     }
 
     /// Our SYN-ACK again (Linux tcp_rtx_synack)
@@ -199,7 +209,7 @@ impl ReqSock {
             self.r.check(&mut st.s, &s, defer, now, &mut inc)
         };
         match v {
-            Verdict::Listener => l.listen_rcv(skb, self.tuple, dev),
+            Verdict::Listener => l.listen_rcv(skb, self.tuple, self.af_ops, dev),
             Verdict::Drop => {}
             Verdict::SynAck => self.syn_again(now),
             Verdict::Ack => self.send_ack(&skb, now),
@@ -216,7 +226,7 @@ impl ReqSock {
                 }
                 mib.net.inc(LINUX_MIB_EMBRYONICRSTS);
                 if let Some(r) = output::reset_for(&s) {
-                    send_reset(&l.sk.net, &self.tuple, &r, &skb);
+                    self.af_ops.send_reset(&l.sk.net, &self.tuple, &r, &skb);
                 }
             }
             Verdict::Child => return self.accept(&s, doff, skb, now),
@@ -240,7 +250,10 @@ impl ReqSock {
             opt: self.opt,
             req: Some(self),
         };
-        match self.listener.open_child(&p, self.tuple, s, doff, skb, now) {
+        match self
+            .listener
+            .open_child(&p, self.tuple, self.af_ops, self.oif, s, doff, skb, now)
+        {
             Opened::Yes => {}
             Opened::No => {
                 // Linux listen_overflow: the request stays, its SYN-ACK
@@ -257,21 +270,16 @@ impl ReqSock {
         self.end();
     }
 
-    /// Linux tcp_v4_reqsk_send_ack, answering `skb`
+    /// Linux tcp_v4_reqsk_send_ack / tcp_v6_reqsk_send_ack, answering `skb`
     fn send_ack(&self, skb: &SkBuff, now: u64) {
-        let net = &self.listener.sk.net;
-        let p = IpParams {
-            opt: TxOpt::of(super::save_ip_opts(net, skb), self.tuple.raddr),
-            ..Default::default()
-        };
-        xmit(net, &self.tuple, &self.r.ack(now), p, 0);
-        net.mib.tcp.inc(TCP_MIB_OUTSEGS);
+        self.af_ops
+            .send_req_ack(&self.listener, &self.tuple, &self.r.ack(now), skb);
     }
 
     /// An ICMP error `e` quoting `seq` (Linux tcp_req_err): one about
     /// our SYN-ACK ends the request silently, as "there is no good way
     /// to pass the error to the newly created socket"
-    pub(super) fn err(&self, e: &IcmpErr<'_>, seq: u32) {
+    pub(super) fn err(&self, e: &IcmpErr<'_>, seq: Seq) {
         let l = &self.listener;
         if seq != self.r.snt_isn {
             l.sk.net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
@@ -284,17 +292,46 @@ impl ReqSock {
         }
     }
 
+    /// An ICMPv6 error `e` quoting `seq` (Linux `tcp_v6_err` -> `tcp_req_err`).
+    pub(super) fn err6(&self, e: &Icmp6Err, seq: Seq) {
+        let l = &self.listener;
+        if seq != self.r.snt_isn {
+            l.sk.net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
+            return;
+        }
+        if matches!(
+            e.ty,
+            icmpv6::ty::DEST_UNREACH | icmpv6::ty::TIME_EXCEED | icmpv6::ty::PARAMPROB
+        ) {
+            self.unlink();
+            l.listen_drop();
+        }
+    }
+
     /// As inet_diag shows it (Linux inet_req_diag_fill)
     pub(super) fn diag_entry(&self) -> InetDiagEntry<'static> {
         let (t, p) = (&self.tuple, self.pending());
+        let (saddr, daddr) = match self.sk_family() {
+            Family::Inet6 => (
+                crate::net::uapi::IpAddr::V6(t.laddr.to_v6_mapped()),
+                crate::net::uapi::IpAddr::V6(t.raddr.to_v6_mapped()),
+            ),
+            Family::Inet | Family::Unspec => {
+                let (s, d) = t.v4_addrs().unwrap_or_default();
+                (
+                    crate::net::uapi::IpAddr::V4(s),
+                    crate::net::uapi::IpAddr::V4(d),
+                )
+            }
+        };
         InetDiagEntry {
             state: super::TcpState::SynReceived.linux(),
             timer: 1,
             retrans: p.num_retrans.min(255) as u8,
             sport: t.lport,
             dport: t.rport,
-            saddr: t.laddr,
-            daddr: t.raddr,
+            saddr,
+            daddr,
             bound_if: self.listener.oif(),
             mark: self.listener.sk.mark.load(Ordering::Relaxed),
             expires: p.left.min(u64::from(u32::MAX)) as u32,
@@ -314,7 +351,7 @@ impl ReqSock {
 
     /// Its listener's owner
     pub(super) fn owner_euid(&self) -> u32 {
-        self.listener.sk.cred.euid
+        self.listener.sk.cred.euid.raw()
     }
 }
 
@@ -346,13 +383,14 @@ pub(super) enum Opened {
 }
 
 impl TcpSock {
-    /// How our SYN-ACKs go out to `t`: as the listener's (Linux
+    /// How our IPv4 SYN-ACKs go out to `t`: as the listener's (Linux
     /// inet_csk_route_req, ip_build_and_send_pkt), with the request's IP
     /// options `opt`
     pub(super) fn req_params(&self, opt: Option<IpOptions>, t: &Tuple) -> IpParams {
         let k = self.sk.out_key(0, 0, 0);
+        let raddr = t.canonical().v4_addrs().map(|(_, r)| r).unwrap_or_default();
         IpParams {
-            opt: TxOpt::of(opt, t.raddr),
+            opt: TxOpt::of(opt, raddr),
             mark: k.mark,
             uid: k.uid,
             ..self.inet.params()
@@ -386,10 +424,13 @@ impl TcpSock {
     /// SYN-ACK (Linux tcp_conn_request's end). Nothing happens if a
     /// racing SYN's request has the tuple; out of memory the SYN is
     /// dropped. Allocated GFP_ATOMIC, no lock held
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn add_request(
         &self,
         r: Request,
         t: Tuple,
+        af_ops: &'static dyn TcpAfOps,
+        oif: u32,
         opt: Option<IpOptions>,
         foc: Option<Foc>,
         now: u64,
@@ -397,10 +438,12 @@ impl TcpSock {
         let req = try_arc_gfp(
             ReqSock {
                 listener: self.arc(),
-                tuple: t,
+                tuple: t.canonical(),
+                af_ops,
+                oif,
                 r,
                 opt,
-                st: Mutex::new(State::default()),
+                st: Spinlock::new(State::default()),
                 timer: ArcTimer::new(ReqSock::on_timer),
             },
             Gfp::ATOMIC,
@@ -419,10 +462,13 @@ impl TcpSock {
     /// tcp_child_process): under the child's `slock`, new and never
     /// owned, it inherits the port, takes the request's place in ehash
     /// and is queued to be accepted
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_child(
         &self,
         p: &Parent<'_>,
         t: Tuple,
+        af_ops: &'static dyn TcpAfOps,
+        oif: u32,
         s: &SegIn,
         doff: usize,
         mut skb: Box<SkBuff>,
@@ -432,11 +478,11 @@ impl TcpSock {
             self.listen_overflow();
             return Opened::No;
         }
-        let Some(o) = super::route_open(&self.sk.net, t.raddr, t.laddr, self.oif()) else {
+        let Some(o) = af_ops.route_open(&self.sk.net, &t, oif) else {
             self.listen_drop();
             return Opened::No;
         };
-        let Some((c, eh)) = self.new_child(&t) else {
+        let Some((c, eh)) = self.new_child(&t, af_ops, oif) else {
             return Opened::No;
         };
         c.inet.set_options(p.opt);

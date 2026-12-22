@@ -15,7 +15,7 @@ use crate::task::kthread::{
     kthread_park, kthread_parkme, kthread_run, kthread_should_park, kthread_should_stop,
     kthread_stop, kthread_unpark,
 };
-use crate::task::percpu::{TICK_MS, cpu_has_scheduler, get_ticks, sleep_until_ns};
+use crate::task::sched::{TICK_MS, cpu_has_scheduler, get_ticks, sleep_until_ns};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 
 mod hardware;
@@ -51,10 +51,10 @@ fn selftest_thread() {
     net::run(&mut check);
 
     for test in [
-        crate::mm::mremap::selftest,
-        crate::mm::pagewalk::selftest,
+        crate::mm::vma::mremap::selftest,
+        crate::mm::pgtable::pagewalk::selftest,
         crate::mm::pgtable::selftest,
-        crate::mm::swap::lru::selftest,
+        crate::mm::reclaim::lru::selftest,
         crate::hw::dma::selftest,
     ] {
         if let Some(what) = test() {

@@ -21,55 +21,59 @@
 extern crate alloc;
 
 // Core modules (formerly in core/ subdir)
-pub mod base;
-pub mod block;
-pub mod console;
-pub mod cpu;
-pub mod entry;
-pub mod irq;
-pub mod irq_stack;
+mod base;
+mod block;
+mod console;
+mod cpu;
+mod entry;
+mod irq;
+mod irq_stack;
 mod ksysfs;
-pub mod printk;
-pub mod selftest;
-pub mod smp;
-pub mod sync;
-pub mod syscall;
-pub mod sysctl;
-pub mod system_state;
-pub mod time;
-pub mod trace;
-pub mod uaccess;
+mod printk;
+mod selftest;
+mod smp;
+mod sync;
+mod syscall;
+mod sysctl;
+mod system_state;
+mod time;
+mod trace;
+mod uaccess;
 
 // Device subsystems
-pub mod dt;
-pub mod gfx;
-pub mod hw;
-pub mod input;
-pub mod io;
-pub mod net;
-pub mod tty;
-pub mod util;
+#[cfg_attr(
+    not(target_arch = "aarch64"),
+    expect(dead_code, reason = "device tree is aarch64-only")
+)]
+mod dt;
+mod gfx;
+mod hw;
+mod input;
+mod io;
+mod net;
+mod tty;
+mod util;
 
 // printkln macro is re-exported at crate root via #[macro_export]
 
 // Multiboot2 header is in boot.S
 
 mod arch;
-pub mod bpf;
-pub mod cgroup;
+mod bpf;
+mod cgroup;
 mod cmdline;
-pub mod fs;
-pub mod ipc;
-pub mod keys;
+mod fs;
+mod ipc;
+mod keys;
 mod kmsg;
-pub mod mm;
-pub mod module;
-pub mod ns;
+mod mm;
+mod module;
+mod ns;
 mod power;
 mod random;
-pub mod seccomp;
-pub mod signal;
-pub mod task;
+mod seccomp;
+mod signal;
+mod task;
 
 #[cfg(not(test))]
 use ::core::panic::PanicInfo;
@@ -80,27 +84,25 @@ use crate::arch::ArchPageTable;
 use crate::arch::CurrentArch;
 use crate::arch::{
     CpuOps, ExceptionOps, HaltOps, InitramfsOps, LocalTimerOps, MemoryLayoutOps, PlatformOps,
-    PowerOps, SmpOps, TimekeeperOps, VfsInitOps,
+    PowerOps, SmpOps, TimekeeperOps,
 };
 
 use crate::hw::dma::{DirectDmaOps, dma_init};
 
-#[expect(unused_imports)]
-use fs::inode::AsAny; // Trait needed for .as_any() on dyn InodeData
-
 /// Kernel heap: boot arena, then slab (host unit tests use the std
 /// allocator)
 #[cfg_attr(not(test), global_allocator)]
-static ALLOCATOR: mm::heap::KernelAlloc = mm::heap::KernelAlloc::new();
+static ALLOCATOR: mm::alloc::heap::KernelAlloc = mm::alloc::heap::KernelAlloc::new();
 
 /// Global frame allocator
-static FRAME_ALLOCATOR: mm::frame_alloc::FrameAllocator =
-    mm::frame_alloc::FrameAllocator::new(&mm::frame_alloc::DMA32_PCP, &mm::frame_alloc::NORMAL_PCP);
+static FRAME_ALLOCATOR: mm::alloc::frame_alloc::FrameAllocator =
+    mm::alloc::frame_alloc::FrameAllocator::new(
+        &mm::alloc::frame_alloc::DMA32_PCP,
+        &mm::alloc::frame_alloc::NORMAL_PCP,
+    );
 
 /// Global DMA operations (direct mapping backend)
 static DIRECT_DMA_OPS: DirectDmaOps = DirectDmaOps::new(&FRAME_ALLOCATOR);
-
-use crate::mm::STACK_TOP as USER_STACK_TOP;
 
 /// NUMA topology from firmware (ACPI SRAT/SLIT on x86-64, DT
 /// numa-node-id on aarch64), else one node
@@ -108,8 +110,8 @@ fn init_numa_topology() {
     if CurrentArch::numa_init() {
         return;
     }
-    let total_pages = mm::memblock::MEMBLOCK.lock().memory.total() / 4096;
-    mm::numa::init_single_node_fallback(total_pages);
+    let total_pages = mm::alloc::memblock::MEMBLOCK.lock().memory.total() / 4096;
+    mm::alloc::numa::init_single_node_fallback(total_pages);
 }
 
 /// Discover the boot framebuffer from firmware (multiboot2 tag on
@@ -129,7 +131,7 @@ fn discover_boot_framebuffer() {
         );
 
         // Keep it from the frame allocator (when it is in RAM)
-        mm::memblock::reserve(info.phys_addr, info.size);
+        mm::alloc::memblock::reserve(info.phys_addr, info.size);
 
         // Store for later use by graphics subsystem
         BOOT_FRAMEBUFFER.call_once(|| info);
@@ -142,13 +144,12 @@ pub(crate) fn kmain() -> ! {
     init_numa_topology();
     CurrentArch::init_exceptions();
 
-    let mut frame_alloc = mm::frame_alloc::FrameAllocRef(&FRAME_ALLOCATOR);
-    boot_platform_smp(&mut frame_alloc);
+    boot_platform_smp();
     hw::swiotlb::init();
     CurrentArch::power_enable();
     crate::net::init();
 
-    let init = boot_scheduler(&mut frame_alloc);
+    let init = boot_scheduler();
     boot_vfs_and_drivers(&init);
     boot_initramfs();
 
@@ -166,10 +167,10 @@ fn boot_memory() {
     CurrentArch::memblock_init();
     discover_boot_framebuffer();
     hw::swiotlb::reserve();
-    let (lo, hi) = mm::memblock::MEMBLOCK.lock().span();
-    mm::page::vmemmap_init();
+    let (lo, hi) = mm::alloc::memblock::MEMBLOCK.lock().span();
+    mm::alloc::page::vmemmap_init();
     FRAME_ALLOCATOR.init(lo, hi - lo);
-    mm::memblock::MEMBLOCK
+    mm::alloc::memblock::MEMBLOCK
         .lock()
         .for_each_free(|start, end| FRAME_ALLOCATOR.free_range(start, end));
     FRAME_ALLOCATOR.init_done();
@@ -178,7 +179,7 @@ fn boot_memory() {
     printkln!("MEM: {} MB", FRAME_ALLOCATOR.stats().total_bytes >> 20);
 
     dma_init(&DIRECT_DMA_OPS);
-    crate::mm::ioremap::init();
+    crate::mm::pgtable::ioremap::init();
     // SAFETY: once, at boot, after ioremap is up and the boot framebuffer
     // is reserved
     unsafe { gfx::earlyfb::init() };
@@ -186,7 +187,7 @@ fn boot_memory() {
 
 /// Phase 3: ACPI/DT platform discovery, per-CPU areas, local interrupt
 /// controller, SMP bring-up, local timer, timekeeper, and CRNG.
-fn boot_platform_smp(frame_alloc: &mut mm::frame_alloc::FrameAllocRef<'_>) {
+fn boot_platform_smp() {
     let Some(platform) = CurrentArch::platform_info() else {
         panic!("no usable ACPI tables or device tree");
     };
@@ -199,20 +200,21 @@ fn boot_platform_smp(frame_alloc: &mut mm::frame_alloc::FrameAllocRef<'_>) {
     }
 
     // SAFETY: the interrupt controller's registers from ACPI/DTB
-    let ic_virt =
-        match unsafe { crate::mm::ioremap::ioremap(platform.interrupt_controller_base, 4096) } {
-            Ok(v) => v,
-            Err(e) => {
-                printkln!("SMP: Failed to ioremap interrupt controller: {:?}", e);
-                return;
-            }
-        };
+    let ic_virt = match unsafe {
+        crate::mm::pgtable::ioremap::ioremap(platform.interrupt_controller_base, 4096)
+    } {
+        Ok(v) => v,
+        Err(e) => {
+            printkln!("SMP: Failed to ioremap interrupt controller: {:?}", e);
+            return;
+        }
+    };
     // SAFETY: the controller just mapped, on the BSP, once
     unsafe { CurrentArch::init_local_interrupt_controller(ic_virt as u64) };
 
-    let online = CurrentArch::smp_init(&platform, frame_alloc);
+    let online = CurrentArch::smp_init(&platform);
     smp::init(online as u32);
-    mm::numa::print_topology();
+    mm::alloc::numa::print_topology();
 
     let ticks_per_ms = CurrentArch::calibrate_and_start_timer(CurrentArch::TIMER_VECTOR, 10);
     printkln!("TIMER: {} ticks/ms, {} CPUs", ticks_per_ms, online);
@@ -231,33 +233,32 @@ fn boot_platform_smp(frame_alloc: &mut mm::frame_alloc::FrameAllocRef<'_>) {
 
 /// Phase 4: create PID 1, start core kernel threads (RCU, timers, workqueue,
 /// softnet), enable interrupts, and enter `SystemState::Scheduling`.
-fn boot_scheduler(frame_alloc: &mut mm::frame_alloc::FrameAllocRef<'_>) -> task::tasklist::TaskRef {
-    let Some(mut user_pt) = ArchPageTable::new_user(frame_alloc) else {
+fn boot_scheduler() -> task::tasklist::TaskRef {
+    let Some(mut user_pt) = ArchPageTable::new_user() else {
         printkln!("ERR: page table alloc");
         CurrentArch::halt_loop();
     };
     user_pt.copy_kernel_mappings();
-    let kernel_stack = mm::vmstack::alloc()
+    let kernel_stack = mm::alloc::vmstack::alloc()
         .expect("Failed to allocate kernel stack for init")
         .leak()
-        + task::percpu::KERNEL_STACK_SIZE as u64;
+        + task::sched::KERNEL_STACK_SIZE as u64;
 
     cgroup::cgroup_init_early();
-    task::percpu::init();
-    let init = task::percpu::create_user_task(task::percpu::UserTaskConfig {
+    task::sched::init();
+    let init = task::fork::spawn_init_user(task::fork::InitUserConfig {
         pgid: 0,
         sid: 0,
         kstack_top: kernel_stack,
-        user_stack_top: USER_STACK_TOP,
         page_table: user_pt,
     })
     .expect("Failed to create user task");
 
     crate::sync::rcu::start();
-    task::percpu::init_ap_schedulers();
+    task::sched::init_ap_schedulers();
     crate::sync::rcu::spawn_core_kthreads();
     crate::time::timer::start_ktimers();
-    crate::task::stop_machine::start();
+    crate::task::sched::stop_machine::start();
     crate::task::workqueue::init();
     crate::net::start_threads();
     CurrentArch::enable_interrupts();
@@ -272,23 +273,23 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     fs::dentry::dcache_init(pages);
     fs::file::files_init();
     fs::mount::mnt_hash_init(pages);
-    fs::mntput::mnt_init();
+    fs::mount::mntput::mnt_init();
     mnt_init();
-    pseudo_init(&fs::pseudo::BDEV);
-    pseudo_init(&fs::pseudo::NSFS);
+    pseudo_init(&fs::filesystems::pseudo::BDEV);
+    pseudo_init(&fs::filesystems::pseudo::NSFS);
     cgroup::cgroup_init();
-    fs::ramfs::devtmpfs::init();
+    fs::filesystems::ramfs::devtmpfs::init();
     base::driver_init();
     ksysfs::init();
     module::init();
-    fs::debugfs::init();
-    fs::tracefs::init();
+    fs::filesystems::debugfs::init();
+    fs::filesystems::tracefs::init();
     trace::init();
-    pseudo_init(&fs::pseudo::SOCKFS);
+    pseudo_init(&fs::filesystems::pseudo::SOCKFS);
     base::topology_init();
     net::sysfs::net_sysfs_init();
-    pseudo_init(&fs::pseudo::PIPEFS);
-    if let Err(e) = fs::anon_inodes::anon_inode_init() {
+    pseudo_init(&fs::filesystems::pseudo::PIPEFS);
+    if let Err(e) = fs::filesystems::anon_inodes::anon_inode_init() {
         printkln!("ERR: anon_inodefs: {:?}", e);
     }
     chr_dev_init();
@@ -298,22 +299,21 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     input::init();
     tty::vt::keyboard::kbd_init();
 
-    mm::writeback::default_bdi_init();
+    mm::cache::writeback::default_bdi_init();
     block::genhd::genhd_init();
     base::amba::amba_init();
-    hw::rtc::rtc_init();
+    time::rtc::rtc_init();
     CurrentArch::platform_init();
     hw::pci::pci_scan();
     trace::register_system(&trace::compat::TRACE_SYSTEM);
 
-    mm::shrinker::init();
-    mm::swap::vmscan::start_kswapd();
-    mm::fault_inject::init_debugfs();
+    mm::reclaim::shrinker::init();
+    mm::reclaim::vmscan::start_kswapd();
+    mm::alloc::fault_inject::init_debugfs();
 
     if let Some(fs) = crate::fs::FsStruct::new_root() {
         crate::fs::init_task_fs(init, fs);
     }
-    CurrentArch::init_vfs_extras();
 }
 
 /// Phase 6: unpack initramfs into rootfs and release the boot archive.
@@ -324,7 +324,7 @@ fn boot_initramfs() {
         .expect("VFS root not initialized")
         .dentry
         .clone();
-    match fs::ramfs::cpio::unpack_cpio(initrd.data(), &root_dentry) {
+    match fs::filesystems::ramfs::cpio::unpack_cpio(initrd.data(), &root_dentry) {
         Ok(n) => printkln!("initramfs: {} files", n),
         Err(e) => {
             printkln!("ERR: initramfs: {:?}", e);
@@ -391,15 +391,8 @@ fn try_init(path: &str, args: &cmdline::InitArgs) -> util::error::KernelError {
     if let Err(e) = args_ok {
         return e;
     }
-    let mut frame_alloc = mm::frame_alloc::FrameAllocRef(&FRAME_ALLOCATOR);
     // From the kernel: no syscall in its frame (Linux kernel_execve)
-    match task::exec::do_execve(
-        path.as_bytes().to_vec(),
-        argv,
-        envp,
-        u64::MAX,
-        &mut frame_alloc,
-    ) {
+    match task::exec::do_execve(path.as_bytes().to_vec(), argv, envp, u64::MAX) {
         Ok(never) => match never {},
         Err(e) => e,
     }
@@ -419,10 +412,11 @@ fn mnt_init() {
     use fs::{init_fs_registry, ramfs_create_dir};
 
     init_fs_registry();
-    fs::kernfs::sysfs::init();
+    fs::filesystems::kernfs::sysfs::init();
+    fs::filesystems::proc::init();
     // The kernel's tmpfs (Linux shmem_init, before init_rootfs and
     // init_mount_tree)
-    if let Err(e) = fs::ramfs::tmpfs::shmem_init() {
+    if let Err(e) = fs::filesystems::ramfs::tmpfs::shmem_init() {
         printkln!("ERR: tmpfs: {:?}", e);
     }
     let root_mount = match fs::mount::init_mount_tree() {
@@ -437,7 +431,7 @@ fn mnt_init() {
 }
 
 /// Mount a pseudo filesystem for the kernel (Linux kern_mount)
-fn pseudo_init(p: &'static fs::pseudo::Pseudo) {
+fn pseudo_init(p: &'static fs::filesystems::pseudo::Pseudo) {
     if let Err(e) = p.init() {
         printkln!("ERR: pseudo fs: {:?}", e);
     }

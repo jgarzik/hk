@@ -14,36 +14,40 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
+#[cfg(not(test))]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ffi::c_void;
-use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
+#[cfg(not(test))]
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
+#[cfg(not(test))]
 use hk_mod::dev::DeviceRef;
+#[cfg(not(test))]
 use hk_mod::dma::{DmaAddr, DmaBox};
 use hk_mod::drv_abi::{
     HK_GSO_NONE, HK_GSO_TCP4, HK_GSO_UDP_L4, HK_NETIF_F_GSO_UDP_L4, HK_NETIF_F_HW_CSUM,
-    HK_NETIF_F_SG, HK_NETIF_F_TSO, HK_NETIF_F_TSO_ECN, HK_SKB_MAX_SEGS, HkDevice,
-    HkEthtoolChannels, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkRxMode, HkSkb,
-    HkSkbTx,
+    HK_NETIF_F_SG, HK_NETIF_F_TSO, HK_NETIF_F_TSO_ECN, HK_SKB_MAX_SEGS, HkSkbTx,
 };
-use hk_mod::err::{EINVAL, EIO, EMSGSIZE, ENOBUFS, ENODEV, ENOENT, ENOMEM, ModResult};
 #[cfg(not(test))]
-use hk_mod::net::RxMode;
+use hk_mod::drv_abi::{HkEthtoolChannels, HkEthtoolInfo, HkEthtoolRing};
+#[cfg(not(test))]
+use hk_mod::err::{EINVAL, EIO, EMSGSIZE, ENOBUFS, ENODEV, ENOENT};
+use hk_mod::err::{ENOMEM, ModResult};
+#[cfg(not(test))]
 use hk_mod::net::{
-    EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
-    NetDevRegistration, NetDevWeak, Sent, Skb, TxSkb, ethtool,
-};
-use hk_mod::sync::{SleepMutex, SpinLock};
-use hk_mod::{printkln, try_arc, try_box};
-use hk_virtio_abi::{
-    Desc, HkVirtioDev, HkVirtioDriverOps, HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, Virtqueue, VringCb,
-    id, set_chain,
+    EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevConfig, NetDevOps,
+    NetDevRef, NetDevRegistration, NetDevWeak, RxMode, Sent, Skb, TxSkb, ethtool,
 };
 #[cfg(not(test))]
-use hk_virtio_abi::{VirtioDevRef, VirtioDriverReg, VirtioIrq};
+use hk_mod::sync::{OnceSlot, SleepMutex, SpinLock};
+#[cfg(not(test))]
+use hk_mod::{printkln, try_arc};
+use hk_virtio_abi::Desc;
+#[cfg(not(test))]
+use hk_virtio_abi::{
+    HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, VirtioDevRef, VirtioDriverOps, VirtioDriverReg, VirtioIrq,
+    Virtqueue, VringCb, id, set_chain,
+};
 
 mod net_feature {
     pub const CSUM: u32 = 0;
@@ -299,9 +303,9 @@ mod driver {
         cvq: SleepMutex<Option<CtrlQueue>>,
         rx_cb: VringCb,
         tx_cb: VringCb,
-        /// Lock-free pointer to owned `Box<NapiHandle>` set before `request_irq`
-        /// and taken/freed on `remove` after `free_irq`.
-        napi: AtomicPtr<NapiHandle>,
+        /// Lock-free write-once NAPI handle set before `request_irq` and
+        /// dropped automatically when `VirtioNet` drops after teardown.
+        napi: OnceSlot<NapiHandle>,
         netdev: SpinLock<Option<NetDevWeak>>,
         config_pending: AtomicBool,
         rx_ring_num: u32,
@@ -321,13 +325,7 @@ mod driver {
         }
 
         fn napi_ref(&self) -> Option<&NapiHandle> {
-            let p = self.napi.load(Ordering::Acquire);
-            if p.is_null() {
-                None
-            } else {
-                // SAFETY: `p` stays valid while IRQ/NAPI/netdev callbacks can run.
-                Some(unsafe { &*p })
-            }
+            self.napi.get()
         }
 
         fn link_up(&self) -> bool {
@@ -589,164 +587,109 @@ mod driver {
         }
     }
 
-    /// # Safety
-    /// Kernel calls with `ctx` = `Arc<VirtioNet>` and owned `skb`.
-    unsafe extern "C" fn vn_xmit(ctx: *mut c_void, skb: *mut HkSkb) -> i32 {
-        // SAFETY: `ctx` points to live `VirtioNet`.
-        let d = unsafe { &*ctx.cast::<VirtioNet>() };
-        // SAFETY: kernel transfers ownership of `skb`; `Drop` calls `hk_skb_free`.
-        let skb = unsafe { Skb::from_raw(skb) };
-        match d.transmit(skb) {
-            Ok(()) => 0,
-            Err(e) => e,
-        }
-    }
+    impl NetDevOps for VirtioNet {
+        const HAS_SET_LINK: bool = true;
+        const HAS_SET_RING: bool = true;
+        const HAS_SET_CHANNELS: bool = true;
 
-    /// # Safety
-    /// Kernel calls with `ctx` = `Arc<VirtioNet>` and live `dev`.
-    unsafe extern "C" fn vn_open(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
-        // SAFETY: `ctx` points to live `VirtioNet`.
-        let d = unsafe { &*ctx.cast::<VirtioNet>() };
-        // SAFETY: `dev` is live during `open`.
-        let nd = unsafe { NetDevBorrow::from_raw(dev) };
-        d.update_carrier_borrow(nd);
-        if let Some(napi) = d.napi_ref() {
-            napi.enable();
+        fn xmit(&self, skb: Skb) -> ModResult<()> {
+            self.transmit(skb)
         }
-        if let Some(rx) = d.rx.lock().as_mut() {
-            rx.napi_off = false;
+
+        fn open(&self, nd: NetDevBorrow) -> ModResult<()> {
+            self.update_carrier_borrow(nd);
+            if let Some(napi) = self.napi_ref() {
+                napi.enable();
+            }
+            if let Some(rx) = self.rx.lock().as_mut() {
+                rx.napi_off = false;
+            }
+            if self.rearm(|| nd.is_running()) {
+                self.disable_cbs();
+                if let Some(napi) = self.napi_ref() {
+                    napi.schedule();
+                }
+            }
+            Ok(())
         }
-        if d.rearm(|| nd.is_running()) {
-            d.disable_cbs();
-            if let Some(napi) = d.napi_ref() {
-                napi.schedule();
+
+        fn stop(&self, nd: NetDevBorrow) -> ModResult<()> {
+            if let Some(napi) = self.napi_ref() {
+                napi.disable();
+            }
+            let sent = self.tx.lock().as_mut().map(TxQueue::take_sent);
+            nd.tx_sent(sent.unwrap_or_default());
+            let mut rx = self.rx.lock();
+            if let Some(rx) = rx.as_mut() {
+                rx.napi_off = true;
+            }
+            self.disable_cbs();
+            Ok(())
+        }
+
+        fn set_rx_mode(&self, mode: &RxMode<'_>) {
+            VirtioNet::set_rx_mode(self, mode);
+        }
+
+        fn ethtool_info(&self) -> Option<HkEthtoolInfo> {
+            let mut info = ethtool::info_default("virtio_net");
+            info.has_link_settings = true;
+            info.speed = self.speed.load(Ordering::Relaxed);
+            info.duplex = self.duplex.load(Ordering::Relaxed);
+            info.has_ring = true;
+            info.ring = HkEthtoolRing {
+                rx_max_pending: self.rx_ring_num,
+                tx_max_pending: self.tx_ring_num,
+                rx_pending: self.rx_ring_num,
+                tx_pending: self.tx_ring_num,
+            };
+            info.has_channels = true;
+            info.channels = HkEthtoolChannels {
+                max_rx: 0,
+                max_tx: 0,
+                max_other: 0,
+                max_combined: 1,
+                rx_count: 0,
+                tx_count: 0,
+                other_count: 0,
+                combined_count: 1,
+            };
+            Some(info)
+        }
+
+        fn post_alloc(&self, nd: NetDevBorrow) -> ModResult<()> {
+            let weak = nd.downgrade().ok_or(ENOMEM)?;
+            if self.link_up() {
+                nd.carrier_on();
+            } else {
+                nd.carrier_off();
+            }
+            *self.netdev.lock() = Some(weak);
+            Ok(())
+        }
+
+        /// Linux virtnet_set_link_ksettings
+        fn set_link(&self, speed: u32, duplex: u8) -> ModResult<()> {
+            self.speed.store(speed, Ordering::Relaxed);
+            self.duplex.store(duplex, Ordering::Relaxed);
+            Ok(())
+        }
+
+        /// The rings keep their size: VIRTIO_F_RING_RESET is not used (Linux
+        /// virtnet_set_ringparam, whose virtqueue_resize fails so without it)
+        fn set_ring(&self, rx: u32, tx: u32) -> ModResult<()> {
+            if (rx, tx) == (self.rx_ring_num, self.tx_ring_num) {
+                Ok(())
+            } else if rx == 0 || tx == 0 {
+                Err(EINVAL)
+            } else {
+                Err(ENOENT)
             }
         }
-        0
-    }
 
-    /// # Safety
-    /// Kernel calls with `ctx` = `Arc<VirtioNet>` and live `dev`.
-    unsafe extern "C" fn vn_stop(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
-        // SAFETY: `ctx` points to live `VirtioNet`.
-        let d = unsafe { &*ctx.cast::<VirtioNet>() };
-        if let Some(napi) = d.napi_ref() {
-            napi.disable();
-        }
-        let sent = d.tx.lock().as_mut().map(TxQueue::take_sent);
-        // SAFETY: `dev` is live during `stop`.
-        unsafe { NetDevBorrow::from_raw(dev) }.tx_sent(sent.unwrap_or_default());
-        let mut rx = d.rx.lock();
-        if let Some(rx) = rx.as_mut() {
-            rx.napi_off = true;
-        }
-        d.disable_cbs();
-        0
-    }
-
-    /// # Safety
-    /// Kernel calls with `ctx` = `Arc<VirtioNet>` and a live `mode`.
-    unsafe extern "C" fn vn_set_rx_mode(ctx: *mut c_void, mode: *const HkRxMode) {
-        // SAFETY: `ctx` points to live `VirtioNet`.
-        let d = unsafe { &*ctx.cast::<VirtioNet>() };
-        // SAFETY: `mode` is live for this call.
-        d.set_rx_mode(&unsafe { RxMode::from_raw(mode) });
-    }
-
-    /// # Safety
-    /// Kernel calls with `ctx` = `Arc<VirtioNet>` and writable `out`.
-    unsafe extern "C" fn vn_ethtool(ctx: *mut c_void, out: *mut HkEthtoolInfo) {
-        // SAFETY: `ctx` points to live `VirtioNet`.
-        let d = unsafe { &*ctx.cast::<VirtioNet>() };
-        let mut info = ethtool::info_default("virtio_net");
-        info.has_link_settings = true;
-        info.speed = d.speed.load(Ordering::Relaxed);
-        info.duplex = d.duplex.load(Ordering::Relaxed);
-        info.has_ring = true;
-        info.ring = HkEthtoolRing {
-            rx_max_pending: d.rx_ring_num,
-            tx_max_pending: d.tx_ring_num,
-            rx_pending: d.rx_ring_num,
-            tx_pending: d.tx_ring_num,
-        };
-        info.has_channels = true;
-        info.channels = HkEthtoolChannels {
-            max_rx: 0,
-            max_tx: 0,
-            max_other: 0,
-            max_combined: 1,
-            rx_count: 0,
-            tx_count: 0,
-            other_count: 0,
-            combined_count: 1,
-        };
-        // SAFETY: `out` is writable.
-        unsafe { *out = info };
-    }
-
-    /// Linux virtnet_set_link_ksettings
-    ///
-    /// # Safety
-    /// Kernel calls under RTNL with `ctx` = `Arc<VirtioNet>`.
-    unsafe extern "C" fn vn_set_link(ctx: *mut c_void, speed: u32, duplex: u8) -> i32 {
-        // SAFETY: `ctx` points to live `VirtioNet`.
-        let d = unsafe { &*ctx.cast::<VirtioNet>() };
-        d.speed.store(speed, Ordering::Relaxed);
-        d.duplex.store(duplex, Ordering::Relaxed);
-        0
-    }
-
-    /// The rings keep their size: VIRTIO_F_RING_RESET is not used (Linux
-    /// virtnet_set_ringparam, whose virtqueue_resize fails so without
-    /// it)
-    ///
-    /// # Safety
-    /// Kernel calls under RTNL with `ctx` = `Arc<VirtioNet>`.
-    unsafe extern "C" fn vn_set_ring(ctx: *mut c_void, rx: u32, tx: u32) -> i32 {
-        // SAFETY: `ctx` points to live `VirtioNet`.
-        let d = unsafe { &*ctx.cast::<VirtioNet>() };
-        if (rx, tx) == (d.rx_ring_num, d.tx_ring_num) {
-            0
-        } else if rx == 0 || tx == 0 {
-            EINVAL
-        } else {
-            ENOENT
-        }
-    }
-
-    /// There is one pair of queues (Linux virtnet_set_channels)
-    ///
-    /// # Safety
-    /// Kernel calls under RTNL.
-    unsafe extern "C" fn vn_set_channels(_ctx: *mut c_void, combined: u32) -> i32 {
-        if combined == 1 { 0 } else { EINVAL }
-    }
-
-    /// # Safety
-    /// Kernel calls under RTNL right before publishing `dev`.
-    unsafe extern "C" fn vn_post_alloc(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
-        // SAFETY: `ctx` points to live `VirtioNet`.
-        let d = unsafe { &*ctx.cast::<VirtioNet>() };
-        // SAFETY: `dev` is a live `Arc<NetDevice>`.
-        let nd = unsafe { NetDevBorrow::from_raw(dev) };
-        let Some(weak) = nd.downgrade() else {
-            return ENOMEM;
-        };
-        if d.link_up() {
-            nd.carrier_on();
-        } else {
-            nd.carrier_off();
-        }
-        *d.netdev.lock() = Some(weak);
-        0
-    }
-
-    /// # Safety
-    /// `ctx` came from `Arc::into_raw(VirtioNet)`.
-    unsafe extern "C" fn vn_drop_ops_ctx(ctx: *mut c_void) {
-        if !ctx.is_null() {
-            // SAFETY: transfers ownership back to drop `Arc<VirtioNet>`.
-            unsafe { drop(Arc::from_raw(ctx.cast::<VirtioNet>())) };
+        /// There is one pair of queues (Linux virtnet_set_channels)
+        fn set_channels(&self, combined: u32) -> ModResult<()> {
+            if combined == 1 { Ok(()) } else { Err(EINVAL) }
         }
     }
 
@@ -827,11 +770,6 @@ mod driver {
     }
 
     fn virtnet_del_vqs(d: &VirtioNet) {
-        let napi_ptr = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !napi_ptr.is_null() {
-            // SAFETY: `napi_ptr` came from `Box::into_raw`; the NAPI is disabled (or was never enabled), IRQ freed.
-            unsafe { drop(Box::from_raw(napi_ptr)) };
-        }
         let weak = d.netdev.lock().take();
         drop(weak);
         let rx = d.rx.lock().take();
@@ -926,7 +864,7 @@ mod driver {
             cvq: cvq_lock,
             rx_cb: rx.vq.cb(),
             tx_cb: tx.vq.cb(),
-            napi: AtomicPtr::new(core::ptr::null_mut()),
+            napi: OnceSlot::new(),
             netdev: nd_weak_lock,
             config_pending: AtomicBool::new(false),
             rx_ring_num: u32::from(rx.vq.num()),
@@ -968,9 +906,7 @@ mod driver {
         let napi = NapiHandle::create(NAPI_POLL_WEIGHT, move |budget| {
             weak_dev.upgrade().map_or(0, |d| d.poll(budget))
         })?;
-        device
-            .napi
-            .store(Box::into_raw(try_box(napi)?), Ordering::Release);
+        let _ = device.napi.set(napi);
 
         let irq = vdev
             .request_irq(VnIrq {
@@ -982,30 +918,18 @@ mod driver {
             rx.vq.kick();
         }
 
-        let ops = HkNetDevOps {
-            ctx: Arc::into_raw(Arc::clone(&device))
-                .cast_mut()
-                .cast::<c_void>(),
-            xmit: vn_xmit,
-            open: Some(vn_open),
-            stop: Some(vn_stop),
-            // Without VIRTIO_NET_F_CTRL_RX the device passes every frame
-            set_rx_mode: Some(vn_set_rx_mode),
-            ethtool_info: Some(vn_ethtool),
-            post_alloc: Some(vn_post_alloc),
-            drop_ctx: Some(vn_drop_ops_ctx),
+        let cfg = NetDevConfig {
+            template: "eth%d",
+            mac: addr,
+            parent: Some(dev),
+            init_carrier_off: false,
             mtu: 1500,
             max_mtu: 1500,
             features: netdev_features(|f| vdev.has_feature(f)),
             // Without the control queue it passes on every frame anyway
             unicast_filter: true,
-            set_link: Some(vn_set_link),
-            set_ring: Some(vn_set_ring),
-            set_channels: Some(vn_set_channels),
         };
-        // SAFETY: `ops` callbacks match `VirtioNet`; `register_raw` drops `ctx` on failure.
-        let netdev =
-            unsafe { NetDevRegistration::register_raw("eth%d", addr, Some(dev), false, ops) }?;
+        let netdev = NetDevRegistration::register(cfg, Arc::clone(&device))?;
         undo.vdev = None;
 
         printkln!(
@@ -1031,72 +955,13 @@ mod driver {
         })
     }
 
-    /// # Safety
-    /// Virtio bus calls `probe` with live `dev` and `vdev`.
-    pub unsafe extern "C" fn vn_probe(
-        _ctx: *mut c_void,
-        dev: *const HkDevice,
-        vdev_raw: *const HkVirtioDev,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        let slot = match try_box(MaybeUninit::<VirtioNetBound>::uninit()) {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-        // SAFETY: `dev` is a live `Arc<Device>`.
-        let Some(dev_ref) = (unsafe { DeviceRef::from_borrowed_raw(dev) }) else {
-            return ENODEV;
-        };
-        // SAFETY: `vdev_raw` is a live `HkVirtioDev`.
-        let Some(vdev) = (unsafe { VirtioDevRef::from_borrowed_raw(vdev_raw) }) else {
-            return ENODEV;
-        };
-        let bound = match probe(&dev_ref, &vdev) {
-            Ok(b) => Box::write(slot, b),
-            Err(e) => return e,
-        };
-        // SAFETY: `bound_out` is a valid writable output pointer.
-        unsafe { *bound_out = Box::into_raw(bound).cast::<c_void>() };
-        0
-    }
+    struct VirtioNetDriver;
 
-    /// # Safety
-    /// `bound` came from `vn_probe`.
-    pub unsafe extern "C" fn vn_remove(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` points to live `VirtioNetBound`.
-            unsafe { &*bound.cast::<VirtioNetBound>() }.remove();
-        }
-    }
+    impl VirtioDriverOps for VirtioNetDriver {
+        type Bound = VirtioNetBound;
 
-    /// # Safety
-    /// `bound` came from `vn_probe`.
-    pub unsafe extern "C" fn vn_shutdown(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` points to live `VirtioNetBound`.
-            unsafe { &*bound.cast::<VirtioNetBound>() }.shutdown();
-        }
-    }
-
-    /// # Safety
-    /// `bound` came from `Box::into_raw(VirtioNetBound)`.
-    pub unsafe extern "C" fn vn_drop_bound(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: transfers ownership back to drop `VirtioNetBound`.
-            unsafe { drop(Box::from_raw(bound.cast::<VirtioNetBound>())) };
-        }
-    }
-
-    static DRIVER: AtomicPtr<VirtioDriverReg> = AtomicPtr::new(core::ptr::null_mut());
-
-    pub extern "C" fn virtio_net_init() -> i32 {
-        static IDS: [HkVirtioId; 1] = [HkVirtioId {
-            device: id::NET,
-            vendor: VIRTIO_DEV_ANY_ID,
-        }];
-        let ops = HkVirtioDriverOps {
-            ctx: core::ptr::null_mut(),
-            features: [
+        fn features(&self) -> u64 {
+            [
                 net_feature::CSUM,
                 net_feature::MAC,
                 net_feature::HOST_TSO4,
@@ -1107,33 +972,28 @@ mod driver {
                 net_feature::HOST_USO,
             ]
             .iter()
-            .fold(0, |v, f| v | 1u64 << f),
-            probe: vn_probe,
-            remove: Some(vn_remove),
-            shutdown: Some(vn_shutdown),
-            drop_bound: Some(vn_drop_bound),
-            drop_ctx: None,
-        };
-        // SAFETY: callbacks match `VirtioNetBound`.
-        let drv =
-            match unsafe { VirtioDriverReg::register_raw("virtio_net", "virtio_net", &IDS, ops) } {
-                Ok(d) => d,
-                Err(e) => return e,
-            };
-        let boxed = match try_box(drv) {
-            Ok(b) => b,
-            Err(e) => return e,
-        };
-        DRIVER.store(Box::into_raw(boxed), Ordering::Release);
-        0
+            .fold(0, |v, f| v | (1u64 << f))
+        }
+
+        fn probe(&self, dev: &DeviceRef, vdev: &VirtioDevRef) -> ModResult<VirtioNetBound> {
+            probe(dev, vdev)
+        }
+
+        fn remove(&self, bound: &VirtioNetBound) {
+            bound.remove();
+        }
+
+        fn shutdown(&self, bound: &VirtioNetBound) {
+            bound.shutdown();
+        }
     }
 
-    pub extern "C" fn virtio_net_exit() {
-        let p = DRIVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            // SAFETY: `p` came from `Box::into_raw` in `virtio_net_init`.
-            unsafe { drop(Box::from_raw(p)) };
-        }
+    fn virtio_net_init() -> ModResult<VirtioDriverReg> {
+        static IDS: [HkVirtioId; 1] = [HkVirtioId {
+            device: id::NET,
+            vendor: VIRTIO_DEV_ANY_ID,
+        }];
+        VirtioDriverReg::register("virtio_net", "virtio_net", &IDS, VirtioNetDriver)
     }
 
     hk_mod::define_module! {
@@ -1141,8 +1001,8 @@ mod driver {
         license: "MIT",
         description: "Virtio network device driver",
         alias: "virtio:d00000001v*",
+        state: VirtioDriverReg,
         init: virtio_net_init,
-        exit: Some(virtio_net_exit),
     }
 }
 

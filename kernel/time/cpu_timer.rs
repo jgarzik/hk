@@ -36,7 +36,7 @@ use crate::time::posix_timer::ElistAdapter;
 use crate::util::list::ArcList;
 
 use crate::task::Tid;
-use crate::task::cputime::TaskCputime;
+use crate::task::sched::cputime::TaskCputime;
 
 /// No expiry
 pub const NONE: u64 = u64::MAX;
@@ -192,7 +192,7 @@ fn past(c: &TaskCputime, next: &[AtomicU64; 3]) -> bool {
 pub fn group_sample(sig: &crate::signal::SignalStruct, pid: crate::task::Pid) -> TaskCputime {
     sig.cputimer.totals().unwrap_or_else(|| {
         let table = crate::task::tasklist::TASKLIST.read();
-        crate::task::cputime::thread_group_cputime(&table, pid)
+        crate::task::sched::cputime::thread_group_cputime(&table, pid)
     })
 }
 
@@ -200,14 +200,14 @@ pub fn group_sample(sig: &crate::signal::SignalStruct, pid: crate::task::Pid) ->
 /// with the running slice, or its utime/stime samples
 pub fn cpu_clock_sample(t: &crate::task::Task, s: Sample) -> u64 {
     match s {
-        Sample::Sched => crate::task::percpu::task_sched_runtime(t),
-        _ => s.pick(&crate::task::cputime::task_cputime(t)),
+        Sample::Sched => crate::task::sched::task_sched_runtime(t),
+        _ => s.pick(&crate::task::sched::cputime::task_cputime(t)),
     }
 }
 
 /// Thread `tid`'s clock `s` now, if it is alive
 pub fn thread_sample(tid: Tid, s: Sample) -> Option<u64> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     if me.tid() == tid {
         return Some(cpu_clock_sample(&me, s));
     }
@@ -243,7 +243,7 @@ pub fn arm(clock: CpuClock, at: u64) {
             // The thread's task, then its hint under the group's
             // posix_timers (which that thread's `run` holds while it
             // recomputes the hint), so a pass under way cannot erase it
-            let me = crate::task::percpu::current();
+            let me = crate::task::current::current();
             let task = if me.tid() == tid {
                 Some(crate::task::tasklist::task_ref(&me))
             } else {
@@ -260,7 +260,7 @@ pub fn arm(clock: CpuClock, at: u64) {
         }
         None => {
             if let Some(g) = crate::signal::current_signal() {
-                let sample = group_sample(&g, crate::task::percpu::current_pid());
+                let sample = group_sample(&g, crate::task::current::current_pid());
                 arm_group(&g, clock.sample, at, sample);
             }
         }
@@ -272,7 +272,7 @@ pub fn arm(clock: CpuClock, at: u64) {
 /// user mode (Linux run_posix_cpu_timers' fastpath + task_work)
 pub fn tick(t: &crate::task::Task) {
     let armed = t.cpu_next.iter().any(|n| n.load(Ordering::Relaxed) != NONE);
-    let mut due = armed && past(&crate::task::cputime::task_cputime(t), &t.cpu_next);
+    let mut due = armed && past(&crate::task::sched::cputime::task_cputime(t), &t.cpu_next);
     if !due {
         due = t.cpu_group().is_some_and(|g| g.cputimer.due());
     }
@@ -288,15 +288,15 @@ pub fn tick(t: &crate::task::Task) {
 /// arm64
 #[inline(never)]
 pub fn run() {
-    use crate::task::percpu;
-    let me = percpu::current();
+    use crate::task::current;
+    let me = current::current();
     let tid = me.tid();
     let Some(sig) = me.cpu_group().cloned() else {
         return;
     };
     // Its samples as of the last charge (Linux check_thread_timers:
     // task_sample_cputime)
-    let mine = crate::task::cputime::task_cputime(&me);
+    let mine = crate::task::sched::cputime::task_cputime(&me);
     // Expired timers, linked under the lock and fired after it (Linux
     // collect_timerqueue's firing list); the process signals of the
     // itimers (VIRT, PROF) and RLIMIT_CPU, at most one each

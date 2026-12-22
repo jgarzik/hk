@@ -18,12 +18,14 @@ pub mod si_code {
     /// Sent by the kernel
     pub const SI_KERNEL: i32 = 0x80;
     /// Sent by sigqueue
+    #[cfg_attr(not(test), expect(dead_code, reason = "Linux uapi constant"))]
     pub const SI_QUEUE: i32 = -1;
     /// Sent by timer expiration
     pub const SI_TIMER: i32 = -2;
     /// Sent by a message queue state change
     pub const SI_MESGQ: i32 = -3;
     /// Sent by AIO completion
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SI_ASYNCIO: i32 = -4;
     /// Sent by queued SIGIO
     pub const SI_SIGIO: i32 = -5;
@@ -34,16 +36,25 @@ pub mod si_code {
     /// Sent by glibc async name lookup completion
     pub const SI_ASYNCNL: i32 = -60;
     /// SIGILL: illegal opcode / illegal operand
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     pub const ILL_ILLOPC: i32 = 1;
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub const ILL_ILLOPN: i32 = 2;
     pub const NSIGILL: i32 = 11;
     /// SIGFPE codes
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub const FPE_INTDIV: i32 = 1;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const FPE_INTOVF: i32 = 2;
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub const FPE_FLTDIV: i32 = 3;
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub const FPE_FLTOVF: i32 = 4;
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub const FPE_FLTUND: i32 = 5;
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub const FPE_FLTRES: i32 = 6;
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub const FPE_FLTINV: i32 = 7;
     pub const NSIGFPE: i32 = 15;
     /// SIGSEGV: address not mapped / no permission for the mapping
@@ -59,6 +70,7 @@ pub mod si_code {
     pub const BUS_MCEERR_AO: i32 = 5;
     pub const NSIGBUS: i32 = 5;
     /// SIGTRAP: breakpoint / trace trap
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     pub const TRAP_BRKPT: i32 = 1;
     pub const TRAP_TRACE: i32 = 2;
     pub const TRAP_PERF: i32 = 6;
@@ -405,9 +417,9 @@ impl SigInfo {
     }
 
     /// The user form: this, then zeroes
-    pub fn to_user(&self) -> UserSigInfo {
+    pub fn to_user(self) -> UserSigInfo {
         UserSigInfo {
-            k: *self,
+            k: self,
             _expansion: [0; EXPANSION],
         }
     }

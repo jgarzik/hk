@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::task::Task;
 use crate::util::error::KernelError;
 
@@ -52,7 +52,7 @@ pub struct SignalStruct {
     group_exit: AtomicU64,
     /// The timer_create timers (Linux signal->posix_timers): spin,
     /// thread context only
-    pub posix_timers: Mutex<crate::time::posix_timer::PosixTimerRegistry>,
+    pub posix_timers: Spinlock<crate::time::posix_timer::PosixTimerRegistry>,
     /// The interval timers (Linux signal->real_timer, signal->it[]),
     /// made with the SignalStruct, so setitimer cannot fail
     pub itimers: crate::time::posix_timer::ITimers,
@@ -97,7 +97,7 @@ pub struct SignalStruct {
     /// CPU time (ns) of the group's threads already gone (Linux
     /// signal->utime, stime, sum_sched_runtime): added when one leaves
     /// the group, under TASKLIST's write lock; read under its read lock
-    dead_times: crate::task::TableCell<crate::task::cputime::TaskCputime>,
+    dead_times: crate::task::TableCell<crate::task::sched::cputime::TaskCputime>,
     /// CPU time (ns) of reaped children and theirs (Linux
     /// signal->cutime/cstime): updated under TASKLIST's write lock and
     /// read under its read lock
@@ -106,7 +106,7 @@ pub struct SignalStruct {
     pub cputimer: crate::time::cpu_timer::GroupCputimer,
     /// The group's utime/stime last reported, adjusted (Linux
     /// signal->prev_cputime)
-    pub prev_cputime: crate::task::cputime::PrevCputime,
+    pub prev_cputime: crate::task::sched::cputime::PrevCputime,
     /// The group's pending signals (Linux signal->shared_pending, and
     /// curr_target, multiprocess): under the siglock of the table its
     /// threads name (the cell's owner, moved with `threads`)
@@ -135,10 +135,10 @@ pub struct SignalStruct {
         SigHand,
     >,
     /// PR_SET_CHILD_SUBREAPER (Linux signal->is_child_subreaper): the
-    /// process adopts its descendants' orphans; set by any thread,
-    /// under TASKLIST's write lock, read under its read lock by the
-    /// reparenting it decides (find_reaper). Not inherited by fork.
-    subreaper: crate::task::TableCell<bool>,
+    /// process adopts its descendants' orphans; set by any thread via
+    /// atomic store, read lock-free by `PR_GET_CHILD_SUBREAPER` and
+    /// `find_reaper`. Not inherited by fork.
+    subreaper: AtomicBool,
     /// The group is a pid namespace's init and takes no signal whose
     /// action is SIG_DFL from its namespace (Linux SIGNAL_UNKILLABLE):
     /// set before the group is visible, cleared once and for good when
@@ -148,7 +148,7 @@ pub struct SignalStruct {
     /// The process's controlling tty and the group of one a hangup took
     /// (Linux signal->tty, signal->tty_old_pgrp, under siglock): spin
     /// leaf, thread context, under TASKLIST when held
-    pub ctty: Mutex<crate::tty::jobctrl::Ctty>,
+    pub ctty: Spinlock<crate::tty::jobctrl::Ctty>,
     /// Packed `(oom_score_adj: i16, oom_score_adj_min: i16)` in low/high 16 bits
     /// (Linux signal->oom_score_adj, signal->oom_score_adj_min); lock-free atomic.
     oom_score_adj: core::sync::atomic::AtomicU32,
@@ -157,7 +157,7 @@ pub struct SignalStruct {
     /// `exit_mmap()` finishes freeing pages and sets `MMF_OOM_SKIP`, even
     /// after `SIGKILL` is dequeued and `exit_mm()` drops `mm_users` to 0.
     /// Spin leaf, thread context, under `OOM_LOCK`.
-    oom_mm: Mutex<Option<Arc<crate::mm::Mm>>>,
+    oom_mm: Spinlock<Option<Arc<crate::mm::Mm>>>,
 }
 
 const GROUP_EXIT: u64 = 1 << 63;
@@ -255,11 +255,6 @@ impl SignalStruct {
         Ok(Self::owned(Self::init(a)))
     }
 
-    /// [`alloc`](Self::alloc) at boot, where failure cannot be reported
-    pub(super) fn alloc_nofail() -> Arc<Self> {
-        Self::alloc().expect("boot: SignalStruct allocation")
-    }
-
     /// Fill the new block `a` in place (the struct is large: built on
     /// the stack it cost fork ~3 KB of frame on arm64, as Inode::alloc)
     fn init(mut a: Arc<core::mem::MaybeUninit<Self>>) -> Arc<Self> {
@@ -321,26 +316,26 @@ impl SignalStruct {
             cred_guard: crate::sync::Mutex::new(()),
             exec_update: crate::sync::RwSem::new(()),
             group_exit: AtomicU64::new(0),
-            posix_timers: Mutex::new(crate::time::posix_timer::PosixTimerRegistry::new()),
+            posix_timers: Spinlock::new(crate::time::posix_timer::PosixTimerRegistry::new()),
             itimers: itimers,
             leader_pid: crate::sync::rcu::RcuLockedArc::none(),
             pgrp: crate::sync::rcu::RcuLockedArc::none(),
             session: crate::sync::rcu::RcuLockedArc::none(),
             wait_chldexit: crate::sync::waitqueue::WaitQueue::new(),
             live: AtomicU32::new(1),
-            dead_times: crate::task::TableCell::new(crate::task::cputime::TaskCputime::default()),
+            dead_times: crate::task::TableCell::new(crate::task::sched::cputime::TaskCputime::default()),
             child_times: crate::task::TableCell::new((0, 0)),
             cputimer: crate::time::cpu_timer::GroupCputimer::new(),
-            prev_cputime: crate::task::cputime::PrevCputime::new(),
+            prev_cputime: crate::task::sched::cputime::PrevCputime::new(),
             shared: crate::sync::InstanceCell::new(GroupPending::new()),
             threads: crate::sync::LockedByBoth::new(crate::util::list::OwnedList::new()),
             jobctl: crate::sync::InstanceCell::new(stop::GroupStop::new()),
             ignored_timers: crate::sync::InstanceCell::new(crate::util::list::OwnedList::new()),
-            subreaper: crate::task::TableCell::new(false),
+            subreaper: AtomicBool::new(false),
             unkillable: AtomicBool::new(false),
-            ctty: Mutex::new(crate::tty::jobctrl::Ctty::new()),
+            ctty: Spinlock::new(crate::tty::jobctrl::Ctty::new()),
             oom_score_adj: core::sync::atomic::AtomicU32::new(0),
-            oom_mm: Mutex::new(None),
+            oom_mm: Spinlock::new(None),
         }
     }
 
@@ -485,15 +480,14 @@ impl SignalStruct {
             .store(GROUP_EXIT | u64::from(code as u32), Ordering::Release);
     }
 
-    /// The process is a child subreaper (TASKLIST held)
-    pub fn subreaper(&self, table: &crate::task::tasklist::GlobalTaskTable) -> bool {
-        *self.subreaper.access(table)
+    /// The process is a child subreaper (lock-free)
+    pub fn subreaper(&self) -> bool {
+        self.subreaper.load(Ordering::Acquire)
     }
 
-    /// Make the process a child subreaper or not (TASKLIST held for
-    /// writing; Linux PR_SET_CHILD_SUBREAPER)
-    pub fn set_subreaper(&self, table: &mut crate::task::tasklist::GlobalTaskTable, on: bool) {
-        *self.subreaper.access_mut(table) = on;
+    /// Make the process a child subreaper or not (Linux PR_SET_CHILD_SUBREAPER)
+    pub fn set_subreaper(&self, on: bool) {
+        self.subreaper.store(on, Ordering::Release);
     }
 
     /// A thread leaving the group takes its CPU time here (Linux
@@ -501,7 +495,7 @@ impl SignalStruct {
     pub fn add_dead_times(
         &self,
         table: &mut crate::task::tasklist::GlobalTaskTable,
-        t: crate::task::cputime::TaskCputime,
+        t: crate::task::sched::cputime::TaskCputime,
     ) {
         let d = self.dead_times.access_mut(table);
         *d = *d + t;
@@ -511,7 +505,7 @@ impl SignalStruct {
     pub fn dead_times(
         &self,
         table: &crate::task::tasklist::GlobalTaskTable,
-    ) -> crate::task::cputime::TaskCputime {
+    ) -> crate::task::sched::cputime::TaskCputime {
         *self.dead_times.access(table)
     }
 
@@ -699,13 +693,13 @@ impl Drop for SignalStruct {
 /// The calling process's signal struct (Linux current->signal); None
 /// for a kernel thread without one
 pub fn current_signal() -> Option<Arc<SignalStruct>> {
-    crate::task::percpu::current().cpu_group().cloned()
+    crate::task::current::current().cpu_group().cloned()
 }
 
 /// `f` on the calling process's signal struct, borrowed: no reference
 /// taken (Linux reads current->signal in place)
 pub fn with_current_signal<R>(f: impl FnOnce(&SignalStruct) -> R) -> Option<R> {
-    crate::task::percpu::current().cpu_group().map(|s| f(s))
+    crate::task::current::current().cpu_group().map(|s| f(s))
 }
 
 /// Task `t`'s signal struct (Linux t->signal: fixed for the task's

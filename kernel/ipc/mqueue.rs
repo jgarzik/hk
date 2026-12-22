@@ -27,6 +27,10 @@ use crate::fs::FileRef;
 use crate::fs::name::FileName;
 use crate::signal::Signal;
 use crate::time::hrtimer::HrClock;
+use crate::time::uapi::{
+    LinuxTimespec, SigEvent,
+    sigev_notify::{SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGEV_THREAD_ID},
+};
 use crate::util::kalloc::{try_arc, try_box};
 use crate::util::list::{BoxList, Link};
 use crate::util::rbtree::{RbTree, RbTreeNode, RbTreeNodeReservation};
@@ -45,7 +49,7 @@ use crate::fs::iov_iter::IovDest;
 use crate::io::pipe::FD_CLOEXEC;
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::sync::RwSem;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::rlimit;
 use crate::task::{Ucount, UcountsRef};
@@ -84,12 +88,6 @@ const O_EXCL: i32 = 0o200;
 const O_NONBLOCK: i32 = 0o4000;
 const O_CLOEXEC: i32 = 0o2000000;
 
-// Notification types
-const SIGEV_SIGNAL: i32 = 0;
-const SIGEV_NONE: i32 = 1;
-const SIGEV_THREAD: i32 = 2;
-const SIGEV_THREAD_ID: i32 = 4;
-
 /// `SIGEV_THREAD` netlink cookie constants (Linux `include/linux/mqueue.h`).
 const NOTIFY_COOKIE_LEN: usize = 32;
 const NOTIFY_WOKENUP: u8 = 1;
@@ -115,24 +113,6 @@ crate::pod!(MqAttr {
     mq_msgsize,
     mq_curmsgs,
     __reserved
-});
-
-/// sigevent structure (Linux ABI compatible)
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct SigEvent {
-    pub sigev_value: u64,
-    pub sigev_signo: i32,
-    pub sigev_notify: i32,
-    pub sigev_notify_tid: i32,
-    pub _pad: [i32; 11],
-}
-crate::pod!(SigEvent {
-    sigev_value,
-    sigev_signo,
-    sigev_notify,
-    sigev_notify_tid,
-    _pad
 });
 
 /// A queued message (Linux struct msg_msg, m_type the priority),
@@ -189,7 +169,7 @@ impl MsgTree {
             let node = match self.node_cache.take() {
                 Some(n) => n,
                 None => match crate::util::kalloc::with_gfp(
-                    crate::mm::page_alloc::Gfp::ATOMIC,
+                    crate::mm::alloc::page_alloc::Gfp::ATOMIC,
                     MsgNode::new,
                 ) {
                     Ok(n) => n,
@@ -258,7 +238,7 @@ impl MqNotify {
 pub struct MqQueue {
     maxmsg: i64,
     msgsize: i64,
-    messages: Mutex<MsgTree>,
+    messages: Spinlock<MsgTree>,
     /// `messages.node_cache` is empty, read without the lock to decide
     /// whether to allocate a spare first (Linux reads info->node_cache
     /// unlocked); written under it
@@ -314,16 +294,16 @@ impl MqQueue {
     /// A queue charged as `charge` (see [`mq_charge`])
     fn new(mode: u32, maxmsg: i64, msgsize: i64, charge: (UcountsRef, u64)) -> Self {
         // Get current task's effective uid/gid as owner
-        let cred = crate::task::percpu::current_cred();
+        let (fsuid, fsgid) = crate::task::with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
         Self {
             maxmsg,
             msgsize,
-            messages: Mutex::new(MsgTree::new()),
+            messages: Spinlock::new(MsgTree::new()),
             cache_empty: core::sync::atomic::AtomicBool::new(true),
             mode,
             // Linux mqueue_get_inode: the creator's fsuid and fsgid
-            uid: cred.fsuid,
-            gid: cred.fsgid,
+            uid: fsuid,
+            gid: fsgid,
             waitq_send: WaitQueue::new(),
             waitq_recv: WaitQueue::new(),
             charge,
@@ -339,15 +319,16 @@ impl MqQueue {
             O_WRONLY => MAY_WRITE,
             _ => MAY_READ | MAY_WRITE,
         };
-        let cred = crate::task::percpu::current_cred();
-        crate::fs::dac::permission_ids(
-            &cred,
-            self.uid,
-            self.gid,
-            self.mode as u16 & 0o7777,
-            false,
-            mask,
-        )
+        crate::task::with_current_cred(|cred| {
+            crate::fs::dac::permission_ids(
+                cred,
+                self.uid,
+                self.gid,
+                self.mode as u16 & 0o7777,
+                false,
+                mask,
+            )
+        })
         .is_ok()
     }
 
@@ -356,8 +337,8 @@ impl MqQueue {
     /// there are everyone's, so the sticky bit decides (check_sticky):
     /// the queue's owner, the directory's (root) or CAP_FOWNER
     fn may_unlink(&self) -> bool {
-        let cred = crate::task::percpu::current_cred();
-        cred.fsuid == self.uid || cred.fsuid == 0 || crate::task::capable(crate::task::CAP_FOWNER)
+        let fsuid = crate::task::current_fsuid();
+        fsuid.raw() == self.uid || fsuid.is_root() || crate::task::capable(crate::task::CAP_FOWNER)
     }
 
     fn get_attr(&self, nonblock: bool) -> MqAttr {
@@ -497,10 +478,10 @@ impl MqQueue {
 /// ns_of_pid(notify_owner)))
 fn mesgq_info(sig: Signal, value: u64, owner: &crate::task::pid::Pid) -> crate::signal::SendInfo {
     use crate::signal::{SendInfo, SigFields, SigInfo, si_code};
-    let me = crate::task::percpu::current_pid();
+    let me = crate::task::current::current_pid();
     let fields = SigFields::Rt {
         pid: crate::task::pid::nr_ns(me, owner.ns()) as i32,
-        uid: crate::task::current_cred().uid,
+        uid: crate::task::current_uid().raw(),
         value,
     };
     SendInfo::Info(SigInfo::new(sig, si_code::SI_MESGQ, fields))
@@ -525,6 +506,10 @@ fn mq_of(file: &File) -> Option<&MqFile> {
 impl FileOps for MqFileOps {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
     }
 
     /// The queue's status line (Linux mqueue_read_file): bytes queued
@@ -573,7 +558,7 @@ impl FileOps for MqFileOps {
     /// (Linux mqueue_flush_file)
     fn flush(&self, file: &File) {
         if let Some(mq) = mq_of(file) {
-            let me = crate::task::percpu::current_pid();
+            let me = crate::task::current::current_pid();
             let removed = {
                 let mut msgs = mq.queue.messages.lock();
                 if msgs
@@ -617,7 +602,7 @@ const MSG_TREE_NODE_SIZE: u64 = 48;
 /// (UCOUNT_RLIMIT_MSGQUEUE) and returned under it too, as Linux
 /// mqueue_get_inode and mqueue_evict_inode do. A leaf, taken under
 /// `MQ_REGISTRY` by a create and by a queue's Drop
-static MQ_ACCT: Mutex<u32> = Mutex::new(0);
+static MQ_ACCT: Spinlock<u32> = Spinlock::new(0);
 
 /// What a queue of `maxmsg` messages of `msgsize` bytes charges its
 /// creator against RLIMIT_MSGQUEUE (Linux mqueue_get_inode's mq_bytes);
@@ -632,7 +617,7 @@ fn mq_bytes(maxmsg: i64, msgsize: i64) -> u64 {
 /// without CAP_SYS_RESOURCE, EMFILE past `limit` (the caller's
 /// RLIMIT_MSGQUEUE); the charge, holding a reference to the counters
 fn mq_charge(bytes: u64, limit: u64) -> Result<(UcountsRef, u64), KernelError> {
-    let ucounts = crate::task::percpu::current_cred().ucounts;
+    let ucounts = crate::task::current_ucounts();
     let cap = crate::task::capable(crate::task::CAP_SYS_RESOURCE);
     let mut queues = MQ_ACCT.lock();
     if *queues >= QUEUES_MAX && !cap {
@@ -828,18 +813,13 @@ pub fn sys_mq_unlink(name_ptr: UserPtr<u8>) -> KernelResult<()> {
     Ok(())
 }
 
-/// The absolute CLOCK_REALTIME deadline of a timeout (`struct timespec
-/// *`, NULL = none; EINVAL for a bad tv_nsec, EFAULT), kept on that clock
+/// The absolute CLOCK_REALTIME deadline of a timeout (`struct timespec *`,
+/// NULL = none; EINVAL for negative/unnormalized, EFAULT), kept on that clock
 /// so it follows clock_settime (Linux do_mq_timedsend: HRTIMER_MODE_ABS)
-fn mq_deadline(abs: UserPtr<[i64; 2]>) -> KernelResult<Option<u64>> {
-    if abs.is_null() {
-        return Ok(None);
-    }
-    let [sec, nsec] = abs.read()?;
-    if !(0..1_000_000_000).contains(&nsec) || sec < 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    Ok(Some(crate::time::timespec_to_ns(sec, nsec)))
+fn mq_deadline(abs: UserPtr<LinuxTimespec>) -> KernelResult<Option<u64>> {
+    LinuxTimespec::read_user_opt(abs)?
+        .map(|ts| ts.to_abs_deadline())
+        .transpose()
 }
 
 /// mq_timedsend - send a message to a queue
@@ -848,7 +828,7 @@ pub fn sys_mq_timedsend(
     msg_ptr: UserPtr<u8>,
     msg_len: usize,
     msg_prio: u32,
-    abs_timeout: UserPtr<[i64; 2]>,
+    abs_timeout: UserPtr<LinuxTimespec>,
 ) -> KernelResult<()> {
     // Validate priority
     if msg_prio >= MQ_PRIO_MAX {
@@ -890,7 +870,7 @@ pub fn sys_mq_timedreceive(
     msg_ptr: UserPtr<u8>,
     msg_len: usize,
     prio_ptr: UserPtr<u32>,
-    abs_timeout: UserPtr<[i64; 2]>,
+    abs_timeout: UserPtr<LinuxTimespec>,
 ) -> KernelResult<usize> {
     let file = fget(mqdes)?;
     let mq_ops = mq_of(&file).ok_or(KernelError::BadFd)?;
@@ -927,15 +907,13 @@ pub fn sys_mq_timedreceive(
 pub fn sys_mq_notify(mqdes: crate::task::Fd, sevp_ptr: UserPtr<SigEvent>) -> KernelResult<()> {
     // The sigevent is read and checked before the descriptor is looked
     // up (Linux sys_mq_notify, do_mq_notify)
-    let kind = if sevp_ptr.is_null() {
-        None
-    } else {
-        Some(notify_event(sevp_ptr.read()?)?)
-    };
+    let kind = SigEvent::read_user_opt(sevp_ptr)?
+        .map(notify_event)
+        .transpose()?;
     let file = fget(mqdes)?;
     let mq_ops = mq_of(&file).ok_or(KernelError::BadFd)?;
 
-    let current_pid = crate::task::percpu::current_pid();
+    let current_pid = crate::task::current::current_pid();
 
     let Some(kind) = kind else {
         // Remove notification (only if we own it)

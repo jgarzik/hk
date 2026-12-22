@@ -24,7 +24,7 @@ use super::poll::PollIocb;
 use crate::block::dio::AsyncIo;
 use crate::fs::FileRef;
 use crate::io::eventfd::Eventfd;
-use crate::mm::gup::{PageSeg, PinnedPages};
+use crate::mm::vma::gup::{PageSeg, PinnedPages};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_cyclic;
 use crate::util::list::Link;
@@ -143,10 +143,7 @@ impl Kiocb {
     pub fn set_res(&self, r: Result<usize, KernelError>) {
         let v = match r {
             Ok(n) => i64::try_from(n).unwrap_or(i64::MAX),
-            Err(
-                KernelError::RestartSys | KernelError::RestartNoIntr | KernelError::RestartNoHand,
-            ) => KernelError::Interrupted.to_errno_neg().into(),
-            Err(e) => e.to_errno_neg().into(),
+            Err(e) => crate::io::kiocb::restart_to_eintr(e).to_errno_neg().into(),
         };
         self.res.store(v, Ordering::Relaxed);
     }

@@ -38,36 +38,37 @@
 //! - `PTYPE_BASE`: an RCU list of static `PacketType`s (Linux ptype_base),
 //!   added to at boot, read under RCU; the handler is copied out and
 //!   called after the guard is dropped.
-//! - `PTYPE_ALL`: `crate::sync::spin::RwLock`, thread context only, leaf;
+//! - `PTYPE_ALL`: `crate::sync::SpinRwLock`, thread context only, leaf;
 //!   taps are copied out and called after the guard is dropped. They
 //!   run in the receive path (softnet or an inline backlog flush) and in
 //!   `dev_queue_xmit` callers, with no lock held by this module.
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::util::error::KernelError;
 use crate::util::kalloc::arc_nofail;
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::list::{ArcList, Link};
 use crate::util::rculist::RcuList;
 use spin::Once;
 
+use crate::net::core::features;
 use crate::net::csum::Summed;
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{self, PktType};
-use crate::net::features;
 use crate::net::gso::{self, Gso};
 use crate::net::skb::data::View;
 use crate::net::skb::{SkBuff, SkbHead, SkbQueue};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::kthread::KThread;
-use crate::task::percpu::cpu_has_scheduler;
+use crate::task::sched::cpu_has_scheduler;
 
 const ETH_P_IP: u16 = 0x0800;
+const ETH_P_IPV6: u16 = 0x86DD;
 
 /// Default NAPI weight (Linux NAPI_POLL_WEIGHT)
 pub const NAPI_POLL_WEIGHT: usize = 64;
@@ -108,10 +109,14 @@ pub struct Tap<'a> {
 impl Tap<'_> {
     /// What a socket filter sees of the frame, its packet bytes being
     /// `data` (Linux: the skb as the packet hook gets it)
-    pub fn filter_ctx<'a>(&'a self, data: View<'a>, proto: u16) -> crate::net::filter::Ctx<'a> {
+    pub fn filter_ctx<'a>(
+        &'a self,
+        data: View<'a>,
+        proto: u16,
+    ) -> crate::net::core::filter::Ctx<'a> {
         let ifindex = self.dev.ifindex();
         let out = self.pkt_type == crate::net::ethernet::PktType::Outgoing;
-        crate::net::filter::Ctx {
+        crate::net::core::filter::Ctx {
             data,
             frame: self.frame,
             net_off: crate::net::ethernet::ETH_HLEN,
@@ -156,11 +161,11 @@ impl PacketType {
     }
 }
 
-/// The protocol handlers (IPv4, ARP; IPv6 later; Linux ptype_base):
+/// The protocol handlers (IPv4, IPv6, ARP; Linux ptype_base):
 /// read under RCU, added to at boot
 static PTYPE_BASE: RcuList<PtypeLink, &'static PacketType> = RcuList::new();
 /// Taps that see all frames, both directions (AF_PACKET)
-static PTYPE_ALL: RwLock<[Option<PacketTap>; MAX_TAPS]> = RwLock::new([None; MAX_TAPS]);
+static PTYPE_ALL: SpinRwLock<[Option<PacketTap>; MAX_TAPS]> = SpinRwLock::new([None; MAX_TAPS]);
 
 /// Register a protocol handler (Linux dev_add_pack: first on the list)
 pub fn dev_add_pack(pt: &'static PacketType) {
@@ -252,11 +257,6 @@ impl Napi {
 
     pub fn polls(&self) -> u64 {
         self.polls.load(Ordering::Relaxed)
-    }
-
-    /// True while scheduled or being polled
-    pub fn is_scheduled(&self) -> bool {
-        self.state.load(Ordering::Acquire) & st::SCHED != 0
     }
 
     fn disable_pending(&self) -> bool {
@@ -392,7 +392,7 @@ pub fn napi_enable(napi: &Napi) {
 /// Back off while a poll finishes
 fn napi_wait() {
     let ms = crate::time::monotonic_ns() + 1_000_000;
-    let _ = crate::task::percpu::sleep_until_ns(ms, false);
+    let _ = crate::task::sched::sleep_until_ns(ms, false);
 }
 
 /// Per-CPU receive state (Linux struct softnet_data)
@@ -544,7 +544,7 @@ fn softnet_thread(cpu: u32) {
         if sd.has_work() {
             // Work left after the budget: a scheduling point (Linux
             // net_rx_action defers to ksoftirqd, which cond_rescheds)
-            crate::task::percpu::cond_resched();
+            crate::task::sched::cond_resched();
         }
     }
 }
@@ -593,7 +593,7 @@ fn process_backlog(sd: &Softnet, napi: &Napi, quota: usize) -> usize {
 pub fn netif_rx(skb: Box<SkBuff>) -> bool {
     let cpu = crate::cpu::this_id();
     let sd = SOFTNET.get(cpu);
-    crate::task::percpu::current()
+    crate::task::current::current()
         .rx_cpu
         .store(cpu, Ordering::Relaxed);
     let napi = sd.backlog_napi(cpu);
@@ -632,8 +632,18 @@ pub fn netif_rx(skb: Box<SkBuff>) -> bool {
 /// (`Task.rx_cpu`), possibly another CPU's (deviation: Linux processes
 /// only the local CPU's softirqs). Packets queued before an earlier move
 /// still arrive, through that CPU's softnet thread.
+/// Serialize host unit tests that share CPU 0's `SOFTNET.backlog` under
+/// parallel `cargo test` threads.
+#[cfg(test)]
+pub(crate) fn test_backlog_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Flush the calling CPU's backlog queue immediately (Linux `local_bh_enable` ->
+/// `net_rx_action` for loopback frames).
 pub fn netif_rx_flush_local() {
-    let cpu = match crate::task::percpu::current()
+    let cpu = match crate::task::current::current()
         .rx_cpu
         .swap(u32::MAX, Ordering::Relaxed)
     {
@@ -654,7 +664,7 @@ pub fn netif_rx_flush_local() {
     // sockets over lo) does not add to the task's stack
     let mut again = false;
     crate::irq_stack::run_softirq(|| {
-        again = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        again = crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
             let mut budget = NETDEV_BUDGET;
             loop {
                 let quota = budget.min(NAPI_POLL_WEIGHT);
@@ -700,7 +710,7 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
     if skb.pkt_type == PktType::Loopback {
         // It starts at its network header, and no tap takes it (Linux
         // packet_rcv drops PACKET_LOOPBACK)
-        return crate::net::ipv4::ip_rcv(skb);
+        return crate::net::inet::ipv4::ip_rcv(skb);
     }
     let Some(ethertype) = ethernet::eth_type_trans(&mut skb, &dev) else {
         dev.stats.inc_rx_errors();
@@ -745,7 +755,10 @@ fn validate_xmit_skb(
 ) -> Result<SkbHead<Box<SkBuff>>, KernelError> {
     let mut f = dev.features();
     if skb.gso.is_gso() {
-        if skb.view().be16(12) != Some(ETH_P_IP) {
+        let proto = skb.view().be16(12);
+        if proto != Some(ETH_P_IP)
+            && !(proto == Some(ETH_P_IPV6) && skb.gso.ty == gso::GsoType::UdpL4)
+        {
             // Linux skb_mac_gso_segment: no such offload
             return Err(KernelError::ProtocolNotSupported);
         }
@@ -814,17 +827,6 @@ fn xmit_one(skb: Box<SkBuff>, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
         protocol: (skb.owner != 0).then(|| skb.protocol.to_be()),
     });
     dev.xmit(skb)
-}
-
-/// Per-CPU softnet statistics: (processed, dropped, time_squeeze), for
-/// `/proc/net/softnet_stat`-style reporting
-pub fn softnet_stats(cpu: usize) -> Option<(u64, u64, u64)> {
-    let sd = SOFTNET.try_get(u32::try_from(cpu).ok()?)?;
-    Some((
-        sd.processed.load(Ordering::Relaxed),
-        sd.dropped.load(Ordering::Relaxed),
-        sd.time_squeeze.load(Ordering::Relaxed),
-    ))
 }
 
 #[cfg(test)]

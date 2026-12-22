@@ -3,45 +3,53 @@
 pub mod acct;
 pub(crate) mod argstr;
 pub(crate) mod binfmt_script;
-pub mod cputime;
-pub mod futex;
-pub mod kcmp;
-pub mod membarrier;
-pub mod pidfd;
-pub(crate) mod rlimit;
-pub mod task_work;
-pub mod tasklist;
-pub mod wake_q;
-pub mod workqueue;
-
+pub mod cap;
+pub mod cred;
+pub mod current;
 pub mod exec;
-pub mod fair;
+pub mod exit;
 pub mod fdbits;
 pub use fdbits::FdTable;
-pub mod cred;
-pub mod exit;
 pub mod fdtable;
 pub mod fork;
+pub mod futex;
 pub mod id;
+pub mod kcmp;
 pub mod kthread;
-pub mod loadavg;
-pub mod misc;
-pub mod percpu;
 pub mod pgrp;
 pub mod pid;
+pub mod pidfd;
 pub mod pidns;
+pub mod prctl;
 pub mod proc;
 pub mod process_vm;
 pub mod ptrace;
 mod ptrace_regs;
-pub mod rt;
+pub(crate) mod rlimit;
+pub mod rusage;
 pub mod sched;
-pub mod schedsys;
-pub mod stop_machine;
-pub mod syscall;
+pub mod task_work;
+pub mod tasklist;
 pub mod ucount;
 pub mod umh;
-pub use ucount::{Ucount, Ucounts, UcountsRef, alloc_ucounts, set_cred_ucounts};
+pub mod workqueue;
+pub use cap::{
+    CAP_AUDIT_CONTROL, CAP_BLOCK_SUSPEND, CAP_BPF, CAP_CHECKPOINT_RESTORE, CAP_CHOWN,
+    CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_EMPTY_SET, CAP_FOWNER, CAP_FSETID, CAP_FULL_SET,
+    CAP_IPC_LOCK, CAP_IPC_OWNER, CAP_KILL, CAP_LAST_CAP, CAP_MKNOD, CAP_NET_ADMIN,
+    CAP_NET_BIND_SERVICE, CAP_NET_BROADCAST, CAP_NET_RAW, CAP_SETFCAP, CAP_SETGID, CAP_SETPCAP,
+    CAP_SETUID, CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_CHROOT, CAP_SYS_MODULE, CAP_SYS_NICE,
+    CAP_SYS_PACCT, CAP_SYS_PTRACE, CAP_SYS_RAWIO, CAP_SYS_RESOURCE, CAP_SYS_TIME,
+    CAP_SYS_TTY_CONFIG, CAP_SYSLOG, CAP_WAKE_ALARM, Cap, KernelCap, capable, securebits,
+};
+pub use cred::{Cred, Gid, GroupInfo, NGROUPS_MAX, Uid, commit_creds, copy_creds, prepare_creds};
+pub use current::{
+    CredRef, current_cred_arc, current_euid, current_fsgid, current_fsuid, current_ucounts,
+    current_uid, with_current_cred,
+};
+#[cfg(test)]
+pub use ucount::alloc_ucounts;
+pub use ucount::{Ucount, Ucounts, UcountsRef, set_cred_ucounts};
 
 /// Clone flags for clone() syscall (subset of Linux flags)
 ///
@@ -91,10 +99,7 @@ pub mod clone_flags {
     pub const CLONE_INTO_CGROUP: u64 = 0x200000000;
 
     // Namespace clone flags (re-exported from ns module for convenience)
-    pub use crate::ns::{
-        CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER,
-        CLONE_NEWUTS, CLONE_NS_FLAGS,
-    };
+    pub use crate::ns::{CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER};
 }
 
 /// Wait options for waitpid/wait4/waitid
@@ -130,7 +135,7 @@ pub mod wait_options {
 }
 
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kalloc::{arc_nofail, try_arc};
+use crate::util::kalloc::arc_nofail;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -138,10 +143,9 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, 
 use crate::fs::FsStruct;
 use crate::ipc::sem::SemUndoList;
 use crate::ns::NsProxy;
-use crate::seccomp::SeccompFilter;
 use crate::signal::{SigHand, TaskSignalState};
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
 /// Process ID type
 pub type Pid = u64;
@@ -149,285 +153,13 @@ pub type Pid = u64;
 /// Thread ID type
 pub type Tid = u64;
 
-/// User ID type (Linux-compatible)
-pub type Uid = u32;
-
-/// Group ID type (Linux-compatible)
-pub type Gid = u32;
-
-/// Task credentials (Linux-compatible model)
-///
-/// Linux has multiple credential sets: real, effective, saved, filesystem.
-/// For permission checking, fsuid/fsgid are used. This tracks all eight IDs
-/// as Linux does, plus the five capability sets.
-///
-/// Mirrors Linux's `struct cred` from include/linux/cred.h
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cred {
-    /// Real user ID
-    pub uid: Uid,
-    /// Real group ID
-    pub gid: Gid,
-    /// Saved set-user-ID (for setuid binaries and privilege switching)
-    pub suid: Uid,
-    /// Saved set-group-ID (for setgid binaries and privilege switching)
-    pub sgid: Gid,
-    /// Effective user ID
-    pub euid: Uid,
-    /// Effective group ID
-    pub egid: Gid,
-    /// Filesystem user ID (used for permission checks)
-    pub fsuid: Uid,
-    /// Filesystem group ID (used for permission checks)
-    pub fsgid: Gid,
-
-    // Capability sets (mirrors Linux's struct cred)
-    /// Capabilities children can inherit
-    pub cap_inheritable: KernelCap,
-    /// Capabilities we're permitted to use
-    pub cap_permitted: KernelCap,
-    /// Capabilities we can actually use (checked by capable())
-    pub cap_effective: KernelCap,
-    /// Capability bounding set (limits caps that can be gained)
-    pub cap_bset: KernelCap,
-    /// Ambient capability set (automatically inherited by children)
-    pub cap_ambient: KernelCap,
-    /// Capability securebits (Linux `cred->securebits`: `securebits::SECBIT_*`)
-    pub securebits: u32,
-    /// Supplementary groups, sorted (Linux group_info)
-    pub groups: GroupInfo,
-    /// The real uid's counters (Linux cred->ucounts): a counted
-    /// reference, pointed at a new uid's by `set_cred_ucounts` before a
-    /// uid change is committed
-    pub ucounts: UcountsRef,
-    /// Its deferred release once a task stops publishing it (Linux
-    /// cred->rcu, put_cred_rcu): [`TaskCred`]'s retired references
-    /// go through `put_rcu`
-    pub rcu: CredRcu,
-}
-
-/// A [`Cred`]'s `RcuPuts`: a copy gets a fresh one, and it takes no
-/// part in comparison or printing
-#[derive(Default)]
-pub struct CredRcu(crate::sync::rcu::RcuPuts);
-
-impl CredRcu {
-    pub const fn new() -> Self {
-        Self(crate::sync::rcu::RcuPuts::new())
-    }
-}
-
-impl Clone for CredRcu {
-    fn clone(&self) -> Self {
-        Self::new()
-    }
-}
-
-impl PartialEq for CredRcu {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for CredRcu {}
-
-impl core::fmt::Debug for CredRcu {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("CredRcu")
-    }
-}
-
-// SAFETY: a field of Cred named for this use only (CredRcu.0)
-unsafe impl crate::sync::rcu::HasRcuPuts for Cred {
-    fn rcu_puts(&self) -> &crate::sync::rcu::RcuPuts {
-        &self.rcu.0
-    }
-}
-
-/// Supplementary group list (Linux struct group_info): sorted and
-/// shared, replaced whole by setgroups; empty without an allocation
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GroupInfo(Option<Arc<[Gid]>>);
-
-/// Linux NGROUPS_MAX
-pub const NGROUPS_MAX: usize = 65536;
-
-impl GroupInfo {
-    pub const EMPTY: Self = Self(None);
-
-    /// A list from any order (Linux groups_sort; duplicates kept, as
-    /// Linux does)
-    pub fn new(mut gids: alloc::vec::Vec<Gid>) -> Self {
-        if gids.is_empty() {
-            return Self::EMPTY;
-        }
-        gids.sort_unstable();
-        Self(Some(gids.into()))
-    }
-
-    pub fn as_slice(&self) -> &[Gid] {
-        self.0.as_deref().unwrap_or(&[])
-    }
-
-    /// Linux groups_search
-    pub fn contains(&self, gid: Gid) -> bool {
-        self.as_slice().binary_search(&gid).is_ok()
-    }
-}
-
-impl Cred {
-    /// Root credentials (uid=0, gid=0, full capabilities)
-    pub const fn root() -> Self {
-        Self {
-            uid: 0,
-            gid: 0,
-            suid: 0,
-            sgid: 0,
-            euid: 0,
-            egid: 0,
-            fsuid: 0,
-            fsgid: 0,
-            cap_inheritable: CAP_EMPTY_SET,
-            cap_permitted: CAP_FULL_SET,
-            cap_effective: CAP_FULL_SET,
-            cap_bset: CAP_FULL_SET,
-            cap_ambient: CAP_EMPTY_SET, // Ambient starts empty even for root
-            securebits: 0,
-            groups: GroupInfo::EMPTY,
-            ucounts: UcountsRef::INIT,
-            rcu: CredRcu::new(),
-        }
-    }
-
-    /// No privileges at all (overflow uid/gid 65534, no capabilities,
-    /// empty bounding set): what a context without a task gets, so a
-    /// missing task never runs privileged
-    pub const fn nobody() -> Self {
-        Self {
-            uid: 65534,
-            gid: 65534,
-            suid: 65534,
-            sgid: 65534,
-            euid: 65534,
-            egid: 65534,
-            fsuid: 65534,
-            fsgid: 65534,
-            cap_inheritable: CAP_EMPTY_SET,
-            cap_permitted: CAP_EMPTY_SET,
-            cap_effective: CAP_EMPTY_SET,
-            cap_bset: CAP_EMPTY_SET,
-            cap_ambient: CAP_EMPTY_SET,
-            securebits: 0,
-            groups: GroupInfo::EMPTY,
-            ucounts: UcountsRef::INIT,
-            rcu: CredRcu::new(),
-        }
-    }
-
-    /// Create credentials for a specific user/group
-    ///
-    /// Sets all credential fields (uid, suid, euid, fsuid) to the same value.
-    /// For root (uid=0), grants full capabilities.
-    /// For non-root, grants empty capabilities. The counters are root's
-    /// until `set_cred_ucounts` points them at `uid`'s.
-    pub const fn new(uid: Uid, gid: Gid) -> Self {
-        // Root gets full caps, non-root gets empty caps
-        let (caps, bset) = if uid == 0 {
-            (CAP_FULL_SET, CAP_FULL_SET)
-        } else {
-            (CAP_EMPTY_SET, CAP_FULL_SET) // Bounding set is full even for non-root
-        };
-
-        Self {
-            uid,
-            gid,
-            suid: uid,
-            sgid: gid,
-            euid: uid,
-            egid: gid,
-            fsuid: uid,
-            fsgid: gid,
-            cap_inheritable: CAP_EMPTY_SET,
-            cap_permitted: caps,
-            cap_effective: caps,
-            cap_bset: bset,
-            cap_ambient: CAP_EMPTY_SET,
-            securebits: 0,
-            groups: GroupInfo::EMPTY,
-            ucounts: UcountsRef::INIT,
-            rcu: CredRcu::new(),
-        }
-    }
-
-    /// Check if running as root (fsuid == 0)
-    ///
-    /// Root bypasses most permission checks.
-    pub fn is_root(&self) -> bool {
-        self.fsuid == 0
-    }
-}
-
-impl Default for Cred {
-    fn default() -> Self {
-        Self::root()
-    }
-}
-
-// =============================================================================
-// Credential APIs (Linux kernel/cred.c pattern)
-// =============================================================================
-
-/// The current task's credentials, copied (Linux current_cred: read
-/// lock-free, only the task itself replaces them)
-pub fn current_cred() -> Cred {
-    percpu::current_cred()
-}
-
-/// Prepare a new credential set by cloning current credentials
-///
-/// Like Linux's `prepare_creds()` - creates a mutable copy that can be
-/// modified before committing. Returns owned Cred (not Arc) for modification.
-///
-/// Usage pattern (like Linux):
-/// ```ignore
-/// let mut new_cred = prepare_creds();
-/// new_cred.uid = new_uid;
-/// new_cred.euid = new_uid;
-/// commit_creds(try_arc(new_cred)?);
-/// ```
-pub fn prepare_creds() -> Cred {
-    current_cred()
-}
-
-/// Commit new credentials to current task
-///
-/// Like Linux's `commit_creds()`: the task's credential pointer is
-/// replaced under TASKLIST (others read it under the lock; the task
-/// itself without). The new credentials take effect immediately.
-pub fn commit_creds(new: Arc<Cred>) {
-    let old = current_cred().ucounts;
-    if old.uid() != new.uid {
-        flag_nproc_exceeded(&new);
-    }
-    // The task's RLIMIT_NPROC charge moves to its new user (Linux
-    // commit_creds: inc_rlimit_ucounts before, dec after the switch)
-    let moved = old != new.ucounts;
-    if moved {
-        new.ucounts.inc(Ucount::Nproc, 1);
-    }
-    cred::commit_creds_impl(new);
-    if moved {
-        old.dec(Ucount::Nproc, 1);
-    }
-}
-
-/// execve's RLIMIT_NPROC check (Linux do_execveat_common): EAGAIN if a
+/// execve's RLIMIT_NPROC check (Linux `do_execveat_common`): EAGAIN if a
 /// real-uid change flagged the task and it is still over; else the flag
 /// is cleared
 pub fn nproc_exec_check() -> KernelResult<()> {
-    let me = percpu::current();
+    let me = current::current();
     // rlimit() takes TASKLIST: decide before locking it
-    let over = nproc_overlimit(&current_cred().ucounts);
+    let over = with_current_cred(|c| nproc_overlimit(&c.ucounts));
     let table = tasklist::TASKLIST.read();
     let Some(t) = table.view(&me) else {
         return Ok(());
@@ -439,41 +171,20 @@ pub fn nproc_exec_check() -> KernelResult<()> {
     Ok(())
 }
 
-/// Copy credentials for fork/clone
-///
-/// Like Linux's `copy_creds()` - handles credential inheritance during clone:
-/// - CLONE_THREAD: Share credentials (clone Arc reference)
-/// - Otherwise (fork): Deep copy credentials (new Arc with copied data)
-///
-/// This follows Linux's pattern from kernel/cred.c:copy_creds().
-pub fn copy_creds(clone_flags: u64, parent_cred: &Arc<Cred>) -> Result<Arc<Cred>, KernelError> {
-    use clone_flags::CLONE_THREAD;
-
-    if clone_flags & CLONE_THREAD != 0 {
-        // Threads share credentials - just clone the Arc (bump refcount)
-        Ok(parent_cred.clone())
-    } else {
-        // Fork: deep copy credentials (child gets independent copy)
-        try_arc((**parent_cred).clone())
-    }
+/// Scheduling class for kernel threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KthreadClass {
+    /// Per-CPU idle thread (`swapper`, `Class::Idle`).
+    Idle,
+    /// Ordinary kernel thread (`SCHED_NORMAL`, nice 0).
+    Normal,
+    /// High-priority workqueue worker (`SCHED_NORMAL`, nice -20).
+    HighPri,
+    /// Realtime kernel thread (`SCHED_FIFO` 1, e.g. `ktimers/N`, `rcu_gp`).
+    Rt,
+    /// Stop-machine thread (`Class::Stop`, `SCHED_FIFO` 99).
+    Stop,
 }
-
-/// Task priority type (0 = lowest, 255 = highest)
-pub type Priority = u8;
-
-/// Idle priority - only runs when nothing else is ready
-pub const PRIORITY_IDLE: Priority = 0;
-/// Low priority for background tasks
-pub const PRIORITY_LOW: Priority = 64;
-/// Normal priority for regular tasks
-pub const PRIORITY_NORMAL: Priority = 128;
-/// SCHED_NORMAL at nice -20: a kernel thread that must run before
-/// ordinary ones (Linux the workqueue highpri pools, WQ_HIGHPRI)
-pub const PRIORITY_NICE_MIN: Priority = 160;
-/// High priority for important tasks
-pub const PRIORITY_HIGH: Priority = 192;
-/// Realtime priority - preempts everything else
-pub const PRIORITY_REALTIME: Priority = 255;
 
 /// Priority "which" values for getpriority/setpriority syscalls
 pub const PRIO_PROCESS: i32 = 0;
@@ -550,17 +261,31 @@ pub enum TaskKind {
     UserProcess,
 }
 
-/// Task state
+/// Task exit state (Linux `exit_state` + `exit_code`).
+///
+/// Live run/sleep state is tracked by the scheduler (`SleepState` in
+/// `SchedEntity`); this records only whether the task has exited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskState {
-    /// Ready to run
-    Ready,
-    /// Currently running
-    Running,
-    /// Sleeping/waiting
-    Sleeping,
-    /// Exited with status
+pub enum ExitState {
+    /// Task is alive (not yet exited).
+    Alive,
+    /// Task has exited with wait status.
     Zombie(i32),
+}
+
+impl ExitState {
+    /// True once the task has become a zombie.
+    pub const fn is_zombie(self) -> bool {
+        matches!(self, Self::Zombie(_))
+    }
+
+    /// Exit wait status (0 while alive).
+    pub const fn exit_code(self) -> i32 {
+        match self {
+            Self::Alive => 0,
+            Self::Zombie(code) => code,
+        }
+    }
 }
 
 // =============================================================================
@@ -638,22 +363,6 @@ pub mod prctl_ops {
     pub const PR_TSC_SIGSEGV: i32 = 2;
 }
 
-/// Capability securebits (Linux `include/uapi/linux/securebits.h`)
-pub mod securebits {
-    pub const SECBIT_NOROOT: u32 = 1 << 0;
-    pub const SECBIT_NOROOT_LOCKED: u32 = 1 << 1;
-    pub const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
-    pub const SECBIT_NO_SETUID_FIXUP_LOCKED: u32 = 1 << 3;
-    pub const SECBIT_KEEP_CAPS: u32 = 1 << 4;
-    pub const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
-    pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
-    pub const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: u32 = 1 << 7;
-
-    pub const SECURE_ALL_BITS: u32 =
-        SECBIT_NOROOT | SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS | SECBIT_NO_CAP_AMBIENT_RAISE;
-    pub const SECURE_ALL_LOCKS: u32 = SECURE_ALL_BITS << 1;
-}
-
 /// Dumpable flag values for PR_SET_DUMPABLE
 pub mod dumpable {
     /// Not dumpable
@@ -661,34 +370,42 @@ pub mod dumpable {
     /// Dumpable by user (default)
     pub const SUID_DUMP_USER: u8 = 1;
     /// Dumpable by root only
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SUID_DUMP_ROOT: u8 = 2;
 }
 
-/// Per-task prctl state
-///
-/// Stores settings controlled by the prctl() syscall.
-/// These are per-thread (not shared across clone).
-#[derive(Clone)]
-pub struct PrctlState {
-    /// No-new-privileges flag (PR_SET_NO_NEW_PRIVS) - irreversible once set
-    pub no_new_privs: bool,
-    /// Timer slack in nanoseconds (PR_SET_TIMERSLACK)
-    pub timer_slack_ns: u64,
-    /// TSC mode: PR_TSC_ENABLE or PR_TSC_SIGSEGV (set only where the
-    /// arch has PR_SET_TSC, `uapi::TSC_CTL`): whether RDTSC is allowed
+/// Default timer slack in nanoseconds (Linux TASK_TIMER_SLACK: 50 us)
+pub const DEFAULT_TIMER_SLACK_NS: u64 = 50_000;
+
+/// Strictly task-private fields accessed only by the running task through
+/// [`Cur`](crate::task::current::Cur) (or by its creator via `&mut Task`
+/// before it runs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskPrivate {
+    /// Address to clear and futex-wake on thread exit (`set_tid_address`,
+    /// `CLONE_CHILD_CLEARTID`).
+    pub clear_child_tid: u64,
+    /// One-time address to write child TID on first schedule
+    /// (`CLONE_CHILD_SETTID` for non-`CLONE_VM` fork).
+    pub set_child_tid: u64,
+    /// TSC mode: `PR_TSC_ENABLE` or `PR_TSC_SIGSEGV` (set only where the
+    /// arch has `PR_SET_TSC`, `uapi::TSC_CTL`).
     pub tsc_mode: u8,
-    /// Transparent Huge Pages disabled for this process
-    pub thp_disable: bool,
 }
 
-impl Default for PrctlState {
-    fn default() -> Self {
+impl TaskPrivate {
+    pub const fn new() -> Self {
         Self {
-            no_new_privs: false,
-            timer_slack_ns: 50_000, // 50 microseconds default
-            tsc_mode: prctl_ops::PR_TSC_ENABLE as u8, // RDTSC allowed by default
-            thp_disable: false,
+            clear_child_tid: 0,
+            set_child_tid: 0,
+            tsc_mode: prctl_ops::PR_TSC_ENABLE as u8,
         }
+    }
+}
+
+impl Default for TaskPrivate {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -791,7 +508,7 @@ pub mod pf {
     /// A cgroup v2 `memory.max` charge failed on this task; prevents
     /// `pagefault_out_of_memory()` from escalating to system-wide OOM
     pub const MEMCG_OOM: u32 = 0x0040_0000;
-    /// Currently inside `mm::fault::handle_mm_fault`: memcg charge breaches
+    /// Currently inside `mm::vma::fault::handle_mm_fault`: memcg charge breaches
     /// defer OOM kill/wait to `pagefault_out_of_memory()` after `mmap_lock`
     /// is released (Linux `mem_cgroup_oom_synchronize`).
     pub const IN_PAGEFAULT: u32 = 0x0080_0000;
@@ -829,6 +546,7 @@ pub mod tif {
     /// PTRACE_SINGLESTEP on aarch64: MDSCR_EL1.SS on each return to user
     /// mode (Linux TIF_SINGLESTEP; set and cleared by the tracer while
     /// the task is stopped)
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     pub const SINGLESTEP: u32 = 1 << 6;
     /// arm64: this CPU's FP/SIMD registers do not hold the task's user
     /// state; it is loaded on the way back to user mode (Linux
@@ -839,19 +557,26 @@ pub mod tif {
 /// A task (thread or process; Linux task_struct), shared as
 /// [`TaskRef`]: the task table, run queues and lookups hold references
 ///
-/// Three kinds of fields:
+/// Seven kinds of fields:
 /// - fixed at creation: `tid`, `pid`, `pid_ns`, `kind`, `kstack_top`;
-/// - hot counters and flags: atomics written by the task itself (or
-///   its creator before it first runs) or under TASKLIST, and read
-///   lock-free by anyone (accounting, `flags`, `thread_flags`, `cpu`,
-///   `seccomp_mode`);
+/// - hot counters, flags, and lock-free task settings: atomics written
+///   by the task itself (or its creator before it first runs, or sibling
+///   TSYNC / under siglock) and read lock-free by anyone (accounting,
+///   `flags`, `thread_flags`, `cpu`, `seccomp_mode`, `robust_list`,
+///   `personality`, `no_new_privs`, `pdeath_signal`, `timer_slack_ns`,
+///   `thp_disable`);
+/// - strictly task-private state (`private: CurrentCell<TaskPrivate>`):
+///   `clear_child_tid`, `set_child_tid`, `tsc_mode`, accessed only by
+///   the running task via `&Cur` (zero locks);
 /// - `cred`: read by the task itself without a lock and by others under
-///   TASKLIST, replaced by the task under TASKLIST (commit_creds);
+///   RCU, replaced by the task under no lock (`commit_creds`);
 /// - the `alloc_lock` fields (Linux task_lock: `mm`, `files`, `fs`,
-///   `nsproxy`, `comm`, `mempolicy`, `io_context`): read by the task
-///   itself without a lock (all but `io_context`) and by others under
-///   its `alloc_lock` ([`Task::task_lock`]), changed under it by the
-///   task (or its creator before it runs; `io_context` by anyone);
+///   `nsproxy`, `comm`, `mempolicy`, `io_context`, `sysvsem`): read by
+///   the task itself without a lock (all but `io_context`) and by others
+///   under its `alloc_lock` ([`Task::task_lock`]), changed under it by
+///   the task (or its creator before it runs; `io_context` by anyone);
+/// - the `siglock` fields (`sig`: blocked/pending/altstack/ptrace stop
+///   and `seccomp_filter`), owned by the `siglock` of `sighand`;
 /// - the relations RCU readers follow (`real_parent`, `ptracer`,
 ///   `pgrp`, `session`; Linux real_parent, parent,
 ///   signal->pids[PIDTYPE_PGID, PIDTYPE_SID]): written under
@@ -919,7 +644,7 @@ pub struct Task {
     /// by the task itself (`uaccess::pagefault_disable`)
     pub pagefault_disabled: AtomicU32,
     /// Fault-injection countdown (Linux p->fail_nth): the allocation
-    /// that takes it to 0 fails (`mm::fault_inject`); written by the
+    /// that takes it to 0 fails (`mm::alloc::fault_inject`); written by the
     /// task itself through /proc/thread-self/fail-nth
     pub fail_nth: AtomicU32,
     /// Audit login UID (Linux p->loginuid, default AUDIT_UID_UNSET = u32::MAX):
@@ -950,13 +675,40 @@ pub struct Task {
     /// thread.gsbase; 0 on arm64), saved at switch-out and loaded at
     /// switch-in like `tls`; inherited by a fork child, 0 after exec
     pub gsbase: AtomicU64,
-    /// Arch thread state (Linux thread_struct): arm64 the user FP/SIMD
-    /// state while it is not live in a CPU's registers; its own access
-    /// rules (`arch::ThreadStruct`)
+    /// Arch thread state (Linux thread_struct): x86-64 emulated IOPL,
+    /// arm64 the user FP/SIMD state while it is not live in a CPU's
+    /// registers; its own access rules (`arch::ThreadStruct`)
     pub thread: crate::arch::ThreadStruct,
-    /// Seccomp mode (0 = DISABLED, 1 = STRICT, 2 = FILTER), set by the
-    /// task itself; read at every syscall entry
+    /// Seccomp mode (0 = DISABLED, 1 = STRICT, 2 = FILTER), written under
+    /// `sighand->siglock` (by the task itself or a sibling's TSYNC); read
+    /// lock-free at every syscall entry and `/proc/<pid>/status`. The
+    /// filter chain head lives beside it in `Task.sig` under `siglock`.
     pub seccomp_mode: AtomicU8,
+    /// Robust futex list head user address (`set_robust_list` /
+    /// `get_robust_list` / `exit_robust_list`): written by the task
+    /// itself, readable lock-free.
+    robust_list: AtomicU64,
+    /// Process personality / execution domain (`personality(2)`,
+    /// default 0 = `PER_LINUX`): written by the task itself (and cleared
+    /// on secure/set-id exec), readable lock-free.
+    personality: AtomicU32,
+    /// No-new-privileges bit (`PR_SET_NO_NEW_PRIVS`, irreversible once
+    /// set): written by the task itself or a sibling's seccomp TSYNC;
+    /// read lock-free by exec, seccomp, and `/proc/<pid>/status`.
+    no_new_privs: AtomicBool,
+    /// Parent death signal (`PR_SET_PDEATHSIG`, 0 = none, 1..=NSIG =
+    /// `Signal`): written by the task itself (cleared on credential
+    /// change / secure exec), read remotely by a dying parent in
+    /// `forget_original_parent`.
+    pdeath_signal: AtomicU8,
+    /// Timer slack in nanoseconds (`PR_SET_TIMERSLACK`, default 50 us).
+    timer_slack_ns: AtomicU64,
+    /// Transparent Huge Pages disabled (`PR_SET_THP_DISABLE`).
+    thp_disable: AtomicBool,
+    /// Strictly task-private fields (`clear_child_tid`, `set_child_tid`,
+    /// `tsc_mode`), writable and readable only through `&Cur` (or via
+    /// `&mut Task` before the task is shared at fork).
+    pub(super) private: CurrentCell<TaskPrivate>,
 
     /// Its signal state (blocked mask, private pending set, altstack,
     /// ptrace stop; Linux task->blocked, ->pending, ->jobctl..., no lock
@@ -967,12 +719,12 @@ pub struct Task {
     pub sig: crate::sync::InstanceCell<TaskSignalState, SigHand>,
     /// Keyring references (Linux cred->thread_keyring etc.): spin lock,
     /// thread context; the key database is taken under it
-    pub keyrings: crate::sync::spin::Mutex<crate::keys::keyring::TaskKeyrings>,
-    /// Its cgroup (Linux task->cgroups): spin leaf, thread context
+    pub keyrings: crate::sync::Spinlock<crate::keys::keyring::TaskKeyrings>,
     /// A kernel thread's control block (Linux task->worker_private, read
     /// by to_kthread); taken when the thread exits (spin leaf)
-    pub kthread: crate::sync::spin::Mutex<Option<Arc<crate::task::kthread::KThread>>>,
-    pub cgroup: crate::sync::spin::Mutex<Option<Arc<crate::cgroup::Cgroup>>>,
+    pub kthread: crate::sync::Spinlock<Option<Arc<crate::task::kthread::KThread>>>,
+    /// Its cgroup (Linux task->cgroups): spin leaf, thread context
+    pub cgroup: crate::sync::Spinlock<Option<Arc<crate::cgroup::Cgroup>>>,
     /// On its cgroup's task list (Linux task->cg_list on its css_set),
     /// under that cgroup's `tasks` lock
     pub cg_node: crate::util::list::Link,
@@ -995,20 +747,25 @@ pub struct Task {
     /// Next task on the `wake_q::WakeQ` it is queued on (Linux
     /// task->wake_q): null when on none
     pub wake_q: AtomicPtr<Task>,
-    /// Credentials (Linux task->cred): read lock-free by the task, under
-    /// TASKLIST by others; replaced only by the task (commit_creds)
-    /// under TASKLIST
+    /// Credentials (Linux `task->real_cred`): read lock-free by the task,
+    /// under RCU by others; replaced only by the task (`commit_creds`),
+    /// retiring the old `Arc<Cred>` through `put_rcu`.
     cred: TaskCred,
-    /// Subjective credentials in force over `cred` (Linux task->cred
-    /// when it differs from real_cred: override_creds), null for none;
+    /// Subjective credentials in force over `cred` (Linux `task->cred`
+    /// when it differs from `real_cred`: `override_creds`), null for none;
     /// the task's own checks use them, others see `cred`. Only the task
     /// itself reads or writes it.
     cred_override: CredOverride,
-    /// Linux task_lock(p) (p->alloc_lock): guards the cells below. Spin
-    /// Mutex, thread context only; order TASKLIST -> pidmap ->
+    /// Active [`CredRef`](crate::task::CredRef) borrows held by the running
+    /// task. `Task::set_cred`, `override_creds`, and `CredGuard::drop` assert
+    /// this is `0` before replacing or dropping credentials, making `&Cred`
+    /// borrows sound without disabling preemption or cloning.
+    pub(super) cred_borrows: AtomicU32,
+    /// Linux task_lock(p) (p->alloc_lock): guards the cells below.
+    /// Spinlock, thread context only; order TASKLIST -> pidmap ->
     /// alloc_lock -> `sig`; only memory is freed under it (rule 4: the
     /// old value is taken or replaced under it, dropped after)
-    alloc_lock: Mutex<()>,
+    alloc_lock: Spinlock<()>,
     /// Address space, one mm_users reference (shared when CLONE_VM)
     mm: OwnCell<Option<crate::mm::MmRef>>,
     /// File descriptor table (shared when CLONE_FILES)
@@ -1023,13 +780,17 @@ pub struct Task {
     /// remain race-free.
     comm: [AtomicU64; 2],
     /// NUMA memory policy (set_mempolicy; inherited by fork)
-    mempolicy: OwnCell<crate::mm::mempolicy::TaskMempolicy>,
+    mempolicy: OwnCell<crate::mm::vma::mempolicy::TaskMempolicy>,
     /// Where its socket sends copy into page fragments (Linux
     /// task_frag)
-    pub task_frag: crate::mm::page_frag::FragCell,
+    pub task_frag: crate::mm::alloc::page_frag::FragCell,
     /// I/O context (shared when CLONE_IO); also set by others
     /// (ioprio_set), so read only under `alloc_lock`
-    io_context: OwnCell<Option<Arc<IoContext>>>,
+    io_context: OwnCell<Option<Arc<crate::block::ioprio::IoContext>>>,
+    /// SysV semaphore undo list (shared when `CLONE_SYSVSEM`): owner reads
+    /// lock-free via `Cur::sysvsem()`, writes under `alloc_lock`, remote
+    /// readers (`kcmp(KCMP_SYSVSEM)`) read under `alloc_lock`.
+    sysvsem: OwnCell<Option<Arc<SemUndoList>>>,
 
     /// User CPU time, ns: tick samples (Linux p->utime), added only by
     /// the tick of the CPU running the task (a load and a store), read
@@ -1038,7 +799,7 @@ pub struct Task {
     /// System CPU time, ns: tick samples (Linux p->stime), as `utime`
     pub stime: AtomicU64,
     /// utime/stime last reported, adjusted (Linux p->prev_cputime)
-    pub prev_cputime: cputime::PrevCputime,
+    pub prev_cputime: sched::cputime::PrevCputime,
     /// Earliest expiry (ns of its PROF, VIRT, SCHED time) of a CPU
     /// timer on this thread's clock: a hint for the tick (`cpu_timer`;
     /// Linux posix_cputimers' expiry cache)
@@ -1129,90 +890,29 @@ pub struct TaskInner {
     /// `session`'s lists
     pids_linked: bool,
     /// The user namespace of its credentials (Linux
-    /// real_cred->user_ns; hk keeps the namespace itself in the
+    /// `real_cred->user_ns`; hk keeps the namespace itself in the
     /// nsproxy, `NsProxy.user_ns`, which goes at exit): while the task
-    /// is in the task list, zombie included, it holds an active
-    /// reference to it (Linux get_cred_namespaces at fork,
-    /// exit_cred_namespaces at release_task), moved by
-    /// `cred::switch_cred_namespaces`. None for kernel threads (the
-    /// initial one, always active)
-    user_ns: Option<Arc<crate::ns::UserNamespace>>,
+    /// is in the task list, zombie included, this [`NsActive`] guard
+    /// holds an active reference to it (Linux `get_cred_namespaces` at
+    /// fork, `exit_cred_namespaces` at `release_task`), moved by
+    /// `cred::switch_cred_namespaces`. `None` for kernel threads (the
+    /// initial one, always active).
+    user_ns: Option<crate::ns::NsActive<crate::ns::UserNamespace>>,
     // =========================================================================
     // Exit handling (like Linux task_struct exit fields)
     // =========================================================================
-    /// Exit status code (set when task becomes zombie)
-    exit_code: i32,
     /// Signal to send to parent on exit (default SIGCHLD, from clone3
     /// exit_signal; -1 for a thread, Linux)
     exit_signal: crate::signal::ExitSignal,
     /// Its parent's exec count when it was made (Linux parent_exec_id):
     /// a non-SIGCHLD exit signal is sent only to the image that set it
     parent_exec_id: u64,
-    /// Signal to send when parent dies (set via prctl PR_SET_PDEATHSIG)
-    pdeath_signal: Option<crate::signal::Signal>,
 
-    // =========================================================================
-    // Credentials (like Linux task_struct->cred)
-    // =========================================================================
-    /// Current state
-    state: TaskState,
-    /// CPU affinity mask (bit N = CPU N is allowed)
+    /// Exit state and wait status (Linux `exit_state` + `exit_code`)
+    exit_state: ExitState,
     /// Top-level page table it runs on: its mm's, else the kernel's
     /// (`ArchPageTable::kernel_root`)
     pgd: u64,
-
-    // =========================================================================
-    // TLS and thread-exit fields (Linux: embedded in task_struct/thread_struct)
-    // =========================================================================
-    /// Address to clear and futex-wake on thread exit (set_tid_address syscall)
-    /// Used by pthread library for thread cleanup notification.
-    clear_child_tid: u64,
-
-    /// Address to write child TID on first schedule (CLONE_CHILD_SETTID for fork)
-    /// Consumed after first use (one-time operation).
-    set_child_tid: u64,
-
-    // =========================================================================
-    // Shared resources (Arc for clone-sharing, like Linux pointers)
-    // =========================================================================
-    /// SysV semaphore undo list (shared when CLONE_SYSVSEM)
-    sysvsem: Option<Arc<SemUndoList>>,
-
-    // =========================================================================
-    // Per-task signal state (not shared)
-    // =========================================================================
-    /// Robust futex list head address
-    robust_list: u64,
-
-    // =========================================================================
-    // prctl state (not shared)
-    // =========================================================================
-    /// Per-task prctl state (name, dumpable, no_new_privs, timer_slack)
-    prctl: PrctlState,
-
-    // =========================================================================
-    // Personality (execution domain)
-    // =========================================================================
-    /// Process personality (execution domain, affects syscall behavior)
-    /// See personality(2). Default is 0 (PER_LINUX).
-    personality: u32,
-
-    // =========================================================================
-    // Seccomp state (sandboxing)
-    // =========================================================================
-    /// Seccomp filter chain (head, reference counted)
-    /// Filters are chained: when a new filter is installed, it points to the previous.
-    /// On syscall entry, filters are run in order (newest first), and the most
-    /// restrictive result wins.
-    seccomp_filter: Option<Arc<SeccompFilter>>,
-
-    // =========================================================================
-    // I/O port permissions (x86-64 only)
-    // =========================================================================
-    /// Emulated I/O privilege level (x86-64 iopl(2), Linux
-    /// thread.iopl_emul; 0 elsewhere)
-    /// 0-2 = no direct I/O access, 3 = full I/O port access
-    pub(crate) iopl_emul: u8,
 
     /// Thread-group leader (Linux thread_group_leader): created without
     /// CLONE_THREAD, or the thread whose exec ended the others
@@ -1243,27 +943,17 @@ pub struct TaskInner {
 }
 
 impl TaskInner {
-    /// A task in `state` on page table `pgd`: a leader with no exit
-    /// signal, nothing shared, not traced; each creation path sets the
-    /// rest (struct update)
-    pub fn new(state: TaskState, pgd: u64) -> Self {
+    /// A live task on page table `pgd`: a leader with no exit signal,
+    /// nothing shared, not traced; each creation path sets the rest
+    /// (struct update)
+    pub fn new(pgd: u64) -> Self {
         Self {
             pids_linked: false,
             user_ns: None,
-            exit_code: 0,
             exit_signal: crate::signal::ExitSignal::NONE,
             parent_exec_id: 0,
-            pdeath_signal: None,
-            state,
+            exit_state: ExitState::Alive,
             pgd,
-            clear_child_tid: 0,
-            set_child_tid: 0,
-            sysvsem: None,
-            robust_list: 0,
-            prctl: PrctlState::default(),
-            personality: 0,
-            seccomp_filter: None,
-            iopl_emul: 0,
             leader: true,
             children: crate::util::list::ArcList::new(),
             in_children: false,
@@ -1278,14 +968,19 @@ impl TaskInner {
         self.leader
     }
 
-    /// Its current state
-    pub fn state(&self) -> TaskState {
-        self.state
+    /// Its exit state
+    pub fn exit_state(&self) -> ExitState {
+        self.exit_state
+    }
+
+    /// Whether the task is a zombie
+    pub fn is_zombie(&self) -> bool {
+        self.exit_state.is_zombie()
     }
 
     /// Its exit status, once a zombie
     pub fn exit_code(&self) -> i32 {
-        self.exit_code
+        self.exit_state.exit_code()
     }
 
     /// The signal its exit sends its parent
@@ -1296,46 +991,6 @@ impl TaskInner {
     /// Its parent's exec count when it was made
     pub fn parent_exec_id(&self) -> u64 {
         self.parent_exec_id
-    }
-
-    /// Its no_new_privs bit
-    pub fn no_new_privs(&self) -> bool {
-        self.prctl.no_new_privs
-    }
-
-    /// Set its no_new_privs bit (never cleared)
-    pub fn set_no_new_privs(&mut self) {
-        self.prctl.no_new_privs = true;
-    }
-
-    /// Its seccomp filter chain's head
-    pub fn seccomp_filter(&self) -> Option<&Arc<SeccompFilter>> {
-        self.seccomp_filter.as_ref()
-    }
-
-    /// Install seccomp filter chain head `f`
-    pub fn set_seccomp_filter(&mut self, f: Arc<SeccompFilter>) {
-        self.seccomp_filter = Some(f);
-    }
-
-    /// Detach its seccomp filter chain
-    pub fn take_seccomp_filter(&mut self) -> Option<Arc<SeccompFilter>> {
-        self.seccomp_filter.take()
-    }
-
-    /// Its SysV semaphore undo list
-    pub fn sysvsem(&self) -> Option<&Arc<SemUndoList>> {
-        self.sysvsem.as_ref()
-    }
-
-    /// Install SysV semaphore undo list `u`
-    pub fn set_sysvsem(&mut self, u: Arc<SemUndoList>) {
-        self.sysvsem = Some(u);
-    }
-
-    /// Detach its SysV semaphore undo list
-    pub fn take_sysvsem(&mut self) -> Option<Arc<SemUndoList>> {
-        self.sysvsem.take()
     }
 }
 
@@ -1366,12 +1021,104 @@ unsafe impl crate::util::list::Adapter for Sibling {
 // `thread_owner`
 crate::owned_adapter!(pub ThreadNode, Task, thread_node, thread_owner);
 
-/// The ids a new task starts with
-pub struct TaskIds {
+/// Initialization arguments for allocating a new [`Task`] via [`Task::alloc`].
+pub struct TaskInit {
+    pub tid: Tid,
     pub pid: Pid,
-    pub seccomp_mode: u8,
-    /// Its struct pid (None for the idle tasks)
+    /// Its `struct pid` (`None` for idle tasks or before `fork::copy_process`
+    /// allocates one).
     pub thread_pid: Option<Arc<pid::Pid>>,
+    pub kind: TaskKind,
+    pub kstack_top: u64,
+    pub cpu: u32,
+    pub cpus: crate::util::cpumask::CpuSet,
+    pub cred: Arc<Cred>,
+    pub mm: Option<crate::mm::MmRef>,
+    pub alloc: TaskAlloc,
+    pub sig: TaskSignalState,
+    pub inner: TaskInner,
+}
+
+/// A task-private cell writable and readable ONLY by the running task
+/// through [`Cur`](crate::task::current::Cur) (or by its creator via
+/// `&mut self` before the task is shared).
+///
+/// # Invariants
+/// Once the owning [`Task`] is shared (after `Task::alloc` / `fork`),
+/// `data` is accessed solely through [`Cur::with_private`] /
+/// [`Cur::with_private_mut`] on the CPU currently executing that task
+/// (never from another task or interrupt context). `borrowed` prevents
+/// aliased `&mut T` from re-entrant `current()` calls on the same CPU.
+pub struct CurrentCell<T> {
+    borrowed: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: only the running task accesses `data` after sharing (a task
+// executes on at most one CPU at a time, kernel code is non-preemptive,
+// and no interrupt handler touches this cell); re-entrant borrows on the
+// same CPU are prevented by `borrowed`.
+unsafe impl<T: Send> Sync for CurrentCell<T> {}
+
+impl<T> CurrentCell<T> {
+    pub const fn new(v: T) -> Self {
+        Self {
+            borrowed: AtomicBool::new(false),
+            data: UnsafeCell::new(v),
+        }
+    }
+
+    /// Exclusive access before the owning task is shared (fork setup).
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+
+    /// Borrow the cell immutably for the duration of `f`.
+    ///
+    /// # Safety
+    /// The caller must be the task that owns this cell (proven by holding
+    /// `&Cur` for that task), and no interrupt handler may access it.
+    pub(super) unsafe fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        struct Guard<'a>(&'a AtomicBool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        assert!(
+            !self.borrowed.swap(true, Ordering::Acquire),
+            "CurrentCell: re-entrant borrow"
+        );
+        let _guard = Guard(&self.borrowed);
+        // SAFETY: caller is the sole running owner of this task (no
+        // concurrent CPU runs it), and `borrowed` ensures no re-entrant
+        // borrow on this CPU is live.
+        let data = unsafe { &*self.data.get() };
+        f(data)
+    }
+
+    /// Borrow the cell mutably for the duration of `f`.
+    ///
+    /// # Safety
+    /// Same as [`Self::with`].
+    pub(super) unsafe fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        struct Guard<'a>(&'a AtomicBool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        assert!(
+            !self.borrowed.swap(true, Ordering::Acquire),
+            "CurrentCell: re-entrant borrow"
+        );
+        let _guard = Guard(&self.borrowed);
+        // SAFETY: caller is the sole running owner of this task (no
+        // concurrent CPU runs it), and `borrowed` ensures no re-entrant
+        // borrow on this CPU is live.
+        let data = unsafe { &mut *self.data.get() };
+        f(data)
+    }
 }
 
 /// An owner field (Linux current->mm, ->files): the owning task reads it
@@ -1576,7 +1323,12 @@ pub struct CredGuard {
 /// stay as they are. Guards nest; the boot task keeps its static root
 /// credentials.
 pub fn override_creds(c: Arc<Cred>) -> CredGuard {
-    let me = percpu::current();
+    let me = current::current();
+    assert_eq!(
+        me.cred_borrows.load(Ordering::Acquire),
+        0,
+        "override_creds while credentials are borrowed"
+    );
     CredGuard {
         old: me.cred_override.swap(Arc::into_raw(c).cast_mut()),
     }
@@ -1584,7 +1336,12 @@ pub fn override_creds(c: Arc<Cred>) -> CredGuard {
 
 impl Drop for CredGuard {
     fn drop(&mut self) {
-        let me = percpu::current();
+        let me = current::current();
+        assert_eq!(
+            me.cred_borrows.load(Ordering::Acquire),
+            0,
+            "CredGuard dropped while credentials are borrowed"
+        );
         let p = me.cred_override.swap(self.old);
         if !p.is_null() {
             // SAFETY: the count `override_creds` installed with it
@@ -1597,7 +1354,7 @@ impl Drop for CredGuard {
 /// attached after it joins the table, before it first runs)
 pub struct TaskAlloc {
     pub comm: [u8; 16],
-    pub mempolicy: crate::mm::mempolicy::TaskMempolicy,
+    pub mempolicy: crate::mm::vma::mempolicy::TaskMempolicy,
 }
 
 impl TaskAlloc {
@@ -1608,7 +1365,7 @@ impl TaskAlloc {
         comm[..n].copy_from_slice(&name[..n]);
         Self {
             comm,
-            mempolicy: crate::mm::mempolicy::TaskMempolicy::new(),
+            mempolicy: crate::mm::vma::mempolicy::TaskMempolicy::new(),
         }
     }
 }
@@ -1617,7 +1374,7 @@ impl TaskAlloc {
 /// fields readable, and writable under the owner rule ([`OwnCell`])
 pub struct TaskLock<'a> {
     task: &'a Task,
-    _g: crate::sync::spin::MutexGuard<'a, ()>,
+    _g: crate::sync::SpinlockGuard<'a, ()>,
 }
 
 impl TaskLock<'_> {
@@ -1625,7 +1382,7 @@ impl TaskLock<'_> {
     /// before it first runs, replaces an owner field (one load and
     /// compare: a violation would free what the task is using)
     fn owner_check(&self) {
-        let me = crate::task::percpu::current();
+        let me = crate::task::current::current();
         assert!(
             me.is(self.task) || !self.task.started.load(Ordering::Acquire),
             "owner field of task {} changed by task {}",
@@ -1664,20 +1421,40 @@ impl TaskLock<'_> {
     }
 
     /// Its memory policy
-    pub fn mempolicy(&self) -> crate::mm::mempolicy::TaskMempolicy {
+    pub fn mempolicy(&self) -> crate::mm::vma::mempolicy::TaskMempolicy {
         // SAFETY: as above
         unsafe { *self.task.mempolicy.get() }
     }
 
     /// Its I/O context
-    pub fn io_context(&self) -> Option<&Arc<IoContext>> {
+    pub fn io_context(&self) -> Option<&Arc<crate::block::ioprio::IoContext>> {
         // SAFETY: as above
         unsafe { self.task.io_context.get() }.as_ref()
     }
 
+    /// Its SysV semaphore undo list
+    pub fn sysvsem(&self) -> Option<&Arc<SemUndoList>> {
+        // SAFETY: as above
+        unsafe { self.task.sysvsem.get() }.as_ref()
+    }
+
+    /// Install or detach its SysV semaphore undo list, returning the old
+    /// one for the caller to drop after unlocking.
+    ///
+    /// Panics unless the caller is the task itself or it has not run yet
+    /// (the owner rule, [`OwnCell`]).
+    pub fn set_sysvsem(&mut self, u: Option<Arc<SemUndoList>>) -> Option<Arc<SemUndoList>> {
+        self.owner_check();
+        // SAFETY: alloc_lock is held (the guard), the owner rule checked
+        unsafe { self.task.sysvsem.replace(u) }
+    }
+
     /// Install an I/O context (anyone: ioprio_set), returning the old
     /// one for the caller to drop after unlocking
-    pub fn set_io_context(&mut self, c: Option<Arc<IoContext>>) -> Option<Arc<IoContext>> {
+    pub fn set_io_context(
+        &mut self,
+        c: Option<Arc<crate::block::ioprio::IoContext>>,
+    ) -> Option<Arc<crate::block::ioprio::IoContext>> {
         // SAFETY: alloc_lock is held; `io_context` is never read
         // without it
         unsafe { self.task.io_context.replace(c) }
@@ -1723,7 +1500,7 @@ impl TaskLock<'_> {
     /// Install a memory policy (Linux do_set_mempolicy)
     ///
     /// Panics as [`TaskLock::set_mm`]
-    pub fn set_mempolicy(&mut self, p: crate::mm::mempolicy::TaskMempolicy) {
+    pub fn set_mempolicy(&mut self, p: crate::mm::vma::mempolicy::TaskMempolicy) {
         self.owner_check();
         // SAFETY: as above
         unsafe { self.task.mempolicy.replace(p) };
@@ -1736,61 +1513,95 @@ impl TaskLock<'_> {
     }
 }
 
-impl Task {
-    /// A task with its locked fields (not yet in the table). Always
-    /// inline, for `kalloc::try_arc_with`: built straight in the task's
-    /// block, never on a stack
-    #[expect(clippy::too_many_arguments)]
-    #[inline(always)]
-    pub fn new(
-        tid: Tid,
-        ids: TaskIds,
-        kind: TaskKind,
-        kstack_top: u64,
-        cpu: u32,
-        cpus: &crate::util::cpumask::CpuSet,
-        cred: Arc<Cred>,
-        mm: Option<crate::mm::MmRef>,
-        alloc: TaskAlloc,
-        sig: TaskSignalState,
-        inner: TaskInner,
-    ) -> Self {
-        let now = crate::time::monotonic_ns();
-        let flags = match kind {
-            TaskKind::KernelThread => pf::KTHREAD | pf::NO_SETAFFINITY,
-            TaskKind::UserProcess => pf::FORKNOEXEC,
-        };
-        Self {
-            tid: AtomicU64::new(tid),
-            pid: ids.pid,
-            pid_ns: ids.thread_pid.as_ref().map(|p| p.ns().clone()),
-            kind,
-            kstack_top,
-            start_time: AtomicU64::new(now),
-            flags: AtomicU32::new(flags),
-            // No CPU's registers hold its user state (Linux copy_thread:
-            // fpsimd_flush_task_state)
+// Distinct `const fn` constructors for each `Task` spinlock so `#[track_caller]`
+// gives every field its own lockdep class (a macro expansion inside `task_literal!`
+// would otherwise collapse all five locks onto the macro's call site).
+const fn new_task_pi_lock() -> crate::sync::IrqSpinlock<()> {
+    crate::sync::IrqSpinlock::new(())
+}
+
+const fn new_task_keyrings_lock() -> crate::sync::Spinlock<crate::keys::keyring::TaskKeyrings> {
+    crate::sync::Spinlock::new(crate::keys::keyring::TaskKeyrings::new())
+}
+
+const fn new_task_kthread_lock() -> crate::sync::Spinlock<Option<Arc<kthread::KThread>>> {
+    crate::sync::Spinlock::new(None)
+}
+
+const fn new_task_cgroup_lock() -> crate::sync::Spinlock<Option<Arc<crate::cgroup::Cgroup>>> {
+    crate::sync::Spinlock::new(None)
+}
+
+const fn new_task_alloc_lock() -> Spinlock<()> {
+    Spinlock::new(())
+}
+
+/// Exhaustive single-literal `Task` initializer shared by [`Task::alloc`] and
+/// [`Task::boot`], so adding a field to [`Task`] updates ONE struct literal.
+///
+/// A macro is used instead of a `const fn` taking a struct with `Arc`/`Cred`/
+/// `TaskInner` fields because Rust rejects `const fn` parameters that have
+/// `Drop` glue (E0493), while `Task::boot` must remain `const fn` for
+/// `static INIT_TASK` and `Task::alloc` must expand inline inside
+/// `kalloc::try_arc_with`.
+macro_rules! task_literal {
+    (
+        tid: $tid:expr,
+        pid: $pid:expr,
+        pid_ns: $pid_ns:expr,
+        kind: $kind:expr,
+        kstack_top: $kstack_top:expr,
+        start_time: $start_time:expr,
+        flags: $flags:expr,
+        cpu: $cpu:expr,
+        cpus_mask: $cpus_mask:expr,
+        started: $started:expr,
+        sig: $sig:expr,
+        cred: $cred:expr,
+        mm: $mm:expr,
+        comm: $comm:expr,
+        mempolicy: $mempolicy:expr,
+        thread_pid: $thread_pid:expr,
+        inner: $inner:expr $(,)?
+    ) => {
+        Task {
+            tid: AtomicU64::new($tid),
+            pid: $pid,
+            pid_ns: $pid_ns,
+            kind: $kind,
+            kstack_top: $kstack_top,
+            start_time: AtomicU64::new($start_time),
+            flags: AtomicU32::new($flags),
+            // No CPU's registers hold its user state (Linux copy_thread /
+            // init_task: TIF_FOREIGN_FPSTATE)
             thread_flags: AtomicU32::new(tif::FOREIGN_FPSTATE),
             exec_event: AtomicU64::new(0),
-            cpu: AtomicU32::new(cpu),
-            wake_cpu: AtomicU32::new(cpu),
-            cpus_mask: crate::util::cpumask::CpuMask::from_set(cpus),
+            cpu: AtomicU32::new($cpu),
+            wake_cpu: AtomicU32::new($cpu),
+            cpus_mask: $cpus_mask,
             pagefault_disabled: AtomicU32::new(0),
             fail_nth: AtomicU32::new(0),
             loginuid: AtomicU32::new(u32::MAX),
             plug: AtomicPtr::new(core::ptr::null_mut()),
             rx_cpu: AtomicU32::new(u32::MAX),
             se: sched::SchedEntity::new(0),
-            started: AtomicBool::new(false),
-            pi_lock: crate::sync::IrqSpinlock::new(()),
+            started: AtomicBool::new($started),
+            pi_lock: new_task_pi_lock(),
             tls: AtomicU64::new(0),
             gsbase: AtomicU64::new(0),
             thread: crate::arch::ThreadStruct::new(),
-            seccomp_mode: AtomicU8::new(ids.seccomp_mode),
-            sig: crate::sync::InstanceCell::new(sig),
-            keyrings: crate::sync::spin::Mutex::new(crate::keys::keyring::TaskKeyrings::new()),
-            kthread: crate::sync::spin::Mutex::new(None),
-            cgroup: crate::sync::spin::Mutex::new(None),
+            seccomp_mode: AtomicU8::new(crate::seccomp::SECCOMP_MODE_DISABLED),
+            robust_list: AtomicU64::new(0),
+            personality: AtomicU32::new(0),
+            no_new_privs: AtomicBool::new(false),
+            pdeath_signal: AtomicU8::new(0),
+            timer_slack_ns: AtomicU64::new(DEFAULT_TIMER_SLACK_NS),
+            thp_disable: AtomicBool::new(false),
+            private: CurrentCell::new(TaskPrivate::new()),
+            sig: crate::sync::InstanceCell::new($sig),
+            keyrings: new_task_keyrings_lock(),
+            kthread: new_task_kthread_lock(),
+            cgroup: new_task_cgroup_lock(),
             cg_node: crate::util::list::Link::new(),
             task_works: task_work::TaskWorks::new(),
             io_thread: spin::Once::new(),
@@ -1798,20 +1609,22 @@ impl Task {
             io_uring: spin::Once::new(),
             vfork_done: AtomicPtr::new(core::ptr::null_mut()),
             wake_q: AtomicPtr::new(core::ptr::null_mut()),
-            cred: TaskCred::new(cred),
+            cred: $cred,
             cred_override: CredOverride::none(),
-            alloc_lock: Mutex::new(()),
-            mm: OwnCell::new(mm),
+            cred_borrows: AtomicU32::new(0),
+            alloc_lock: new_task_alloc_lock(),
+            mm: OwnCell::new($mm),
             files: OwnCell::new(None),
             fs: OwnCell::new(None),
             nsproxy: OwnCell::new(None),
-            comm: Self::comm_words(alloc.comm),
-            mempolicy: OwnCell::new(alloc.mempolicy),
-            task_frag: crate::mm::page_frag::FragCell::new(),
+            comm: Task::comm_words($comm),
+            mempolicy: OwnCell::new($mempolicy),
+            task_frag: crate::mm::alloc::page_frag::FragCell::new(),
             io_context: OwnCell::new(None),
+            sysvsem: OwnCell::new(None),
             utime: AtomicU64::new(0),
             stime: AtomicU64::new(0),
-            prev_cputime: cputime::PrevCputime::new(),
+            prev_cputime: sched::cputime::PrevCputime::new(),
             cpu_next: [const { AtomicU64::new(crate::time::cpu_timer::NONE) }; 3],
             cpu_group: spin::Once::new(),
             nvcsw: AtomicU64::new(0),
@@ -1829,89 +1642,71 @@ impl Task {
             ptracer: crate::sync::rcu::RcuPtr::null(),
             rcu: crate::sync::rcu::RcuHead::new(),
             sighand: crate::sync::rcu::RcuLockedArc::none(),
-            thread_pid: crate::sync::rcu::RcuLockedArc::new(ids.thread_pid),
+            thread_pid: $thread_pid,
             ptrace: AtomicU32::new(0),
-            inner: TableCell::new(Some(inner)),
+            inner: TableCell::new($inner),
             lockdep_sleep: crate::sync::lockdep::SleepStack::new(),
         }
+    };
+}
+
+impl Task {
+    /// Allocate a new task directly inside an `Arc` (never placed on the
+    /// caller's stack; not yet in `TASKLIST`).
+    pub fn alloc(init: TaskInit) -> KernelResult<tasklist::TaskRef> {
+        let now = crate::time::monotonic_ns();
+        let flags = match init.kind {
+            TaskKind::KernelThread => pf::KTHREAD | pf::NO_SETAFFINITY,
+            TaskKind::UserProcess => pf::FORKNOEXEC,
+        };
+        let pid_ns = init.thread_pid.as_ref().map(|p| p.ns().clone());
+        let cpus_mask = crate::util::cpumask::CpuMask::from_set(&init.cpus);
+        let cred = TaskCred::new(init.cred);
+        let thread_pid = crate::sync::rcu::RcuLockedArc::new(init.thread_pid);
+        crate::util::kalloc::try_arc_with(|| {
+            task_literal! {
+                tid: init.tid,
+                pid: init.pid,
+                pid_ns: pid_ns,
+                kind: init.kind,
+                kstack_top: init.kstack_top,
+                start_time: now,
+                flags: flags,
+                cpu: init.cpu,
+                cpus_mask: cpus_mask,
+                started: false,
+                sig: init.sig,
+                cred: cred,
+                mm: init.mm,
+                comm: init.alloc.comm,
+                mempolicy: init.alloc.mempolicy,
+                thread_pid: thread_pid,
+                inner: Some(init.inner),
+            }
+        })
     }
 
     /// The boot task (Linux init_task): current on every CPU until its
     /// first switch, root, never in the task table
     pub const fn boot(kstack_top: u64) -> Self {
-        Self {
-            tid: AtomicU64::new(0),
+        task_literal! {
+            tid: 0,
             pid: 0,
             pid_ns: None,
             kind: TaskKind::KernelThread,
-            kstack_top,
-            start_time: AtomicU64::new(0),
-            flags: AtomicU32::new(pf::KTHREAD | pf::NO_SETAFFINITY),
-            // Its registers hold no user state (Linux init_task:
-            // _TIF_FOREIGN_FPSTATE)
-            thread_flags: AtomicU32::new(tif::FOREIGN_FPSTATE),
-            exec_event: AtomicU64::new(0),
-            cpu: AtomicU32::new(0),
-            wake_cpu: AtomicU32::new(0),
+            kstack_top: kstack_top,
+            start_time: 0,
+            flags: pf::KTHREAD | pf::NO_SETAFFINITY,
+            cpu: 0,
             cpus_mask: crate::util::cpumask::CpuMask::new(),
-            pagefault_disabled: AtomicU32::new(0),
-            fail_nth: AtomicU32::new(0),
-            loginuid: AtomicU32::new(u32::MAX),
-            plug: AtomicPtr::new(core::ptr::null_mut()),
-            rx_cpu: AtomicU32::new(u32::MAX),
-            se: sched::SchedEntity::new(0),
-            started: AtomicBool::new(true),
-            pi_lock: crate::sync::IrqSpinlock::new(()),
-            tls: AtomicU64::new(0),
-            gsbase: AtomicU64::new(0),
-            thread: crate::arch::ThreadStruct::new(),
-            seccomp_mode: AtomicU8::new(0),
-            sig: crate::sync::InstanceCell::new(TaskSignalState::boot()),
-            keyrings: crate::sync::spin::Mutex::new(crate::keys::keyring::TaskKeyrings::new()),
-            kthread: crate::sync::spin::Mutex::new(None),
-            cgroup: crate::sync::spin::Mutex::new(None),
-            cg_node: crate::util::list::Link::new(),
-            task_works: task_work::TaskWorks::new(),
-            io_thread: spin::Once::new(),
-            umh_done: spin::Once::new(),
-            io_uring: spin::Once::new(),
-            vfork_done: AtomicPtr::new(core::ptr::null_mut()),
-            wake_q: AtomicPtr::new(core::ptr::null_mut()),
+            started: true,
+            sig: TaskSignalState::boot(),
             cred: TaskCred::boot(),
-            cred_override: CredOverride::none(),
-            alloc_lock: Mutex::new(()),
-            mm: OwnCell::new(None),
-            files: OwnCell::new(None),
-            fs: OwnCell::new(None),
-            nsproxy: OwnCell::new(None),
-            comm: Self::comm_words(*b"swapper\0\0\0\0\0\0\0\0\0"),
-            mempolicy: OwnCell::new(crate::mm::mempolicy::TaskMempolicy::new()),
-            task_frag: crate::mm::page_frag::FragCell::new(),
-            io_context: OwnCell::new(None),
-            utime: AtomicU64::new(0),
-            stime: AtomicU64::new(0),
-            prev_cputime: cputime::PrevCputime::new(),
-            cpu_next: [const { AtomicU64::new(crate::time::cpu_timer::NONE) }; 3],
-            cpu_group: spin::Once::new(),
-            nvcsw: AtomicU64::new(0),
-            nivcsw: AtomicU64::new(0),
-            min_flt: AtomicU64::new(0),
-            nr_dirtied: AtomicU64::new(0),
-            maj_flt: AtomicU64::new(0),
-            tasks_link: crate::util::list::Link::new(),
-            sibling: crate::util::list::Link::new(),
-            thread_node: crate::util::list::Link::new(),
-            thread_owner: crate::util::list::Owner::new(),
-            pgrp_link: crate::util::rcuhlist::HNode::new(),
-            session_link: crate::util::rcuhlist::HNode::new(),
-            real_parent: crate::sync::rcu::RcuPtr::null(),
-            ptracer: crate::sync::rcu::RcuPtr::null(),
-            rcu: crate::sync::rcu::RcuHead::new(),
-            sighand: crate::sync::rcu::RcuLockedArc::none(),
+            mm: None,
+            comm: *b"swapper\0\0\0\0\0\0\0\0\0",
+            mempolicy: crate::mm::vma::mempolicy::TaskMempolicy::new(),
             thread_pid: crate::sync::rcu::RcuLockedArc::none(),
-            ptrace: AtomicU32::new(0),
-            inner: TableCell::new(None),
-            lockdep_sleep: crate::sync::lockdep::SleepStack::new(),
+            inner: None,
         }
     }
 
@@ -2089,9 +1884,83 @@ impl Task {
         &self.inner
     }
 
-    /// Seccomp mode (syscall entry)
+    /// Seccomp mode (syscall entry, `/proc/<pid>/status`)
     pub fn seccomp_mode(&self) -> u8 {
-        self.seccomp_mode.load(Ordering::Relaxed)
+        self.seccomp_mode.load(Ordering::Acquire)
+    }
+
+    /// Robust futex list head user address (lock-free)
+    pub fn robust_list(&self) -> u64 {
+        self.robust_list.load(Ordering::Acquire)
+    }
+
+    /// Set robust futex list head user address
+    pub fn set_robust_list(&self, addr: u64) {
+        self.robust_list.store(addr, Ordering::Release);
+    }
+
+    /// Take and clear the robust futex list head address on exit
+    pub fn take_robust_list(&self) -> Option<u64> {
+        let addr = self.robust_list.swap(0, Ordering::AcqRel);
+        (addr != 0).then_some(addr)
+    }
+
+    /// Process personality / execution domain (lock-free)
+    pub fn personality(&self) -> u32 {
+        self.personality.load(Ordering::Acquire)
+    }
+
+    /// Set process personality / execution domain
+    pub fn set_personality(&self, personality: u32) {
+        self.personality.store(personality, Ordering::Release);
+    }
+
+    /// Clear `mask` bits from personality (set-id / cap-gaining exec)
+    pub fn clear_personality(&self, mask: u32) {
+        if mask != 0 {
+            self.personality.fetch_and(!mask, Ordering::AcqRel);
+        }
+    }
+
+    /// No-new-privileges flag (`PR_GET_NO_NEW_PRIVS`, exec, seccomp, `/proc`)
+    pub fn no_new_privs(&self) -> bool {
+        self.no_new_privs.load(Ordering::Acquire)
+    }
+
+    /// Set no-new-privileges flag (irreversible once set)
+    pub fn set_no_new_privs(&self) {
+        self.no_new_privs.store(true, Ordering::Release);
+    }
+
+    /// Parent death signal (`PR_GET_PDEATHSIG`, `forget_original_parent`)
+    pub fn pdeath_signal(&self) -> Option<crate::signal::Signal> {
+        crate::signal::Signal::new(u32::from(self.pdeath_signal.load(Ordering::Acquire)))
+    }
+
+    /// Set or clear parent death signal (`PR_SET_PDEATHSIG`, `commit_creds`, exec)
+    pub fn set_pdeath_signal(&self, sig: Option<crate::signal::Signal>) {
+        let raw = sig.map_or(0, |s| s.nr() as u8);
+        self.pdeath_signal.store(raw, Ordering::Release);
+    }
+
+    /// Timer slack in nanoseconds (`PR_GET_TIMERSLACK`)
+    pub fn timer_slack_ns(&self) -> u64 {
+        self.timer_slack_ns.load(Ordering::Acquire)
+    }
+
+    /// Set timer slack in nanoseconds (`PR_SET_TIMERSLACK`)
+    pub fn set_timer_slack_ns(&self, ns: u64) {
+        self.timer_slack_ns.store(ns, Ordering::Release);
+    }
+
+    /// Transparent Huge Pages disabled flag (`PR_GET_THP_DISABLE`)
+    pub fn thp_disable(&self) -> bool {
+        self.thp_disable.load(Ordering::Acquire)
+    }
+
+    /// Set Transparent Huge Pages disabled flag (`PR_SET_THP_DISABLE`)
+    pub fn set_thp_disable(&self, on: bool) {
+        self.thp_disable.store(on, Ordering::Release);
     }
 
     /// The task's credentials, valid while `g` is held (Linux
@@ -2130,30 +1999,17 @@ impl Task {
         }
     }
 
-    /// As [`Task::subj_cred_arc`], borrowed (Linux current_cred: no
-    /// reference taken)
+    /// As [`Task::subj_cred_arc`], borrowed (Linux `current_cred`: no
+    /// reference taken).
     ///
     /// # Safety
-    /// The caller is the task itself, and drops the borrow before it
-    /// changes its credentials or their override (commit_creds,
-    /// override_creds, revert_creds).
-    pub unsafe fn subj_cred_ref(&self) -> &Cred {
+    /// The caller is the task itself, and holds a `cred_borrows` count
+    /// preventing `set_cred`, `override_creds`, and `CredGuard::drop`
+    /// until the borrow ends.
+    pub(super) unsafe fn subj_cred_ref(&self) -> &Cred {
         // SAFETY: the task itself, which keeps both as they are while
-        // borrowed (the caller's contract)
+        // borrowed (enforced by `cred_borrows`)
         unsafe { self.cred_override.get().unwrap_or_else(|| self.cred.own()) }
-    }
-
-    /// As [`Task::subj_cred_arc`], copied
-    ///
-    /// # Safety
-    /// As [`Task::subj_cred_arc`].
-    pub unsafe fn subj_cred(&self) -> Cred {
-        // SAFETY: the task itself (see above)
-        match unsafe { self.cred_override.arc() } {
-            Some(c) => (*c).clone(),
-            // SAFETY: the task itself, borrowed only for the copy
-            None => unsafe { self.cred.own() }.clone(),
-        }
     }
 
     /// Take its `alloc_lock` (Linux task_lock(p))
@@ -2170,6 +2026,11 @@ impl Task {
     /// # Safety
     /// The caller is the task itself, or the task has not run yet.
     pub unsafe fn set_cred(&self, new: Arc<Cred>) {
+        assert_eq!(
+            self.cred_borrows.load(Ordering::Acquire),
+            0,
+            "set_cred while credentials are borrowed"
+        );
         // SAFETY: see above
         unsafe { self.cred.replace(new) }
     }
@@ -2209,6 +2070,15 @@ impl Task {
     pub unsafe fn nsproxy(&self) -> &Option<Arc<NsProxy>> {
         // SAFETY: see above
         unsafe { self.nsproxy.get() }
+    }
+
+    /// The SysV semaphore undo list, lock-free
+    ///
+    /// # Safety
+    /// As [`Task::files`].
+    pub unsafe fn sysvsem(&self) -> &Option<Arc<SemUndoList>> {
+        // SAFETY: see above
+        unsafe { self.sysvsem.get() }
     }
 
     const fn comm_words(c: [u8; 16]) -> [AtomicU64; 2] {
@@ -2324,320 +2194,14 @@ impl Task {
     }
 }
 
-// =============================================================================
-// Linux capability system (full implementation)
-// =============================================================================
-
-/// Kernel capability set (64-bit bitmask)
-///
-/// Mirrors Linux's `kernel_cap_t` - a single 64-bit value that can hold
-/// all 41 Linux capabilities (CAP_CHOWN=0 through CAP_CHECKPOINT_RESTORE=40).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(transparent)]
-pub struct KernelCap(pub u64);
-
-// POSIX-draft capabilities (0-7)
-/// Override chown restrictions
-pub const CAP_CHOWN: u32 = 0;
-/// Override DAC access restrictions
-pub const CAP_DAC_OVERRIDE: u32 = 1;
-/// Override DAC read/search restrictions
-pub const CAP_DAC_READ_SEARCH: u32 = 2;
-/// Override file ownership checks
-pub const CAP_FOWNER: u32 = 3;
-/// Override setuid/setgid bits
-pub const CAP_FSETID: u32 = 4;
-/// Override signal sending restrictions
-pub const CAP_KILL: u32 = 5;
-/// Allow setgid manipulation
-pub const CAP_SETGID: u32 = 6;
-/// Allow setuid manipulation
-pub const CAP_SETUID: u32 = 7;
-
-// Linux-specific capabilities (8-40)
-/// Transfer/remove capabilities
-pub const CAP_SETPCAP: u32 = 8;
-/// Modify S_IMMUTABLE and S_APPEND attributes
-pub const CAP_LINUX_IMMUTABLE: u32 = 9;
-/// Bind to ports below 1024
-pub const CAP_NET_BIND_SERVICE: u32 = 10;
-/// Allow broadcasting/multicasting
-pub const CAP_NET_BROADCAST: u32 = 11;
-/// Allow network administration
-pub const CAP_NET_ADMIN: u32 = 12;
-/// Allow raw sockets
-pub const CAP_NET_RAW: u32 = 13;
-/// Lock memory (mlock, mlockall, etc.)
-pub const CAP_IPC_LOCK: u32 = 14;
-/// Override IPC ownership checks
-pub const CAP_IPC_OWNER: u32 = 15;
-/// Insert/remove kernel modules
-pub const CAP_SYS_MODULE: u32 = 16;
-/// Allow raw I/O access
-pub const CAP_SYS_RAWIO: u32 = 17;
-/// Use chroot()
-pub const CAP_SYS_CHROOT: u32 = 18;
-/// Allow ptrace of any process
-pub const CAP_SYS_PTRACE: u32 = 19;
-/// Configure process accounting
-pub const CAP_SYS_PACCT: u32 = 20;
-/// System administration capabilities
-pub const CAP_SYS_ADMIN: u32 = 21;
-/// Use reboot()
-pub const CAP_SYS_BOOT: u32 = 22;
-/// Raise process nice value, set real-time priorities
-pub const CAP_SYS_NICE: u32 = 23;
-/// Override resource limits
-pub const CAP_SYS_RESOURCE: u32 = 24;
-/// Manipulate system clock
-pub const CAP_SYS_TIME: u32 = 25;
-/// Configure TTY devices
-pub const CAP_SYS_TTY_CONFIG: u32 = 26;
-/// Privileged mknod operations
-pub const CAP_MKNOD: u32 = 27;
-/// Take file leases
-pub const CAP_LEASE: u32 = 28;
-/// Write to audit log
-pub const CAP_AUDIT_WRITE: u32 = 29;
-/// Configure audit
-pub const CAP_AUDIT_CONTROL: u32 = 30;
-/// Set file capabilities
-pub const CAP_SETFCAP: u32 = 31;
-/// Override MAC access
-pub const CAP_MAC_OVERRIDE: u32 = 32;
-/// Configure MAC
-pub const CAP_MAC_ADMIN: u32 = 33;
-/// Configure syslog
-pub const CAP_SYSLOG: u32 = 34;
-/// Trigger wake alarms
-pub const CAP_WAKE_ALARM: u32 = 35;
-/// Prevent system suspend
-pub const CAP_BLOCK_SUSPEND: u32 = 36;
-/// Read audit log
-pub const CAP_AUDIT_READ: u32 = 37;
-/// Performance monitoring
-pub const CAP_PERFMON: u32 = 38;
-/// BPF operations
-pub const CAP_BPF: u32 = 39;
-/// Checkpoint/restore operations
-pub const CAP_CHECKPOINT_RESTORE: u32 = 40;
-
-/// Last valid capability number
-pub const CAP_LAST_CAP: u32 = CAP_CHECKPOINT_RESTORE;
-
-/// Bitmask of all valid capabilities
-pub const CAP_VALID_MASK: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
-
-/// Full capability set (all capabilities enabled)
-pub const CAP_FULL_SET: KernelCap = KernelCap(CAP_VALID_MASK);
-
-/// Empty capability set (no capabilities enabled)
-pub const CAP_EMPTY_SET: KernelCap = KernelCap(0);
-
-impl KernelCap {
-    /// Create a new empty capability set
-    pub const fn empty() -> Self {
-        Self(0)
-    }
-
-    /// Create a new full capability set
-    pub const fn full() -> Self {
-        Self(CAP_VALID_MASK)
-    }
-
-    /// Check if a capability is set
-    #[inline]
-    pub const fn has(&self, cap: u32) -> bool {
-        if cap > CAP_LAST_CAP {
-            return false;
-        }
-        (self.0 & (1u64 << cap)) != 0
-    }
-
-    /// Raise (enable) a capability
-    #[inline]
-    pub fn raise(&mut self, cap: u32) {
-        if cap <= CAP_LAST_CAP {
-            self.0 |= 1u64 << cap;
-        }
-    }
-
-    /// Drop (disable) a capability
-    #[inline]
-    pub fn drop(&mut self, cap: u32) {
-        if cap <= CAP_LAST_CAP {
-            self.0 &= !(1u64 << cap);
-        }
-    }
-
-    /// Check if this set is a subset of another
-    #[inline]
-    pub const fn is_subset(&self, superset: &KernelCap) -> bool {
-        (self.0 & !superset.0) == 0
-    }
-
-    /// Intersect two capability sets
-    #[inline]
-    pub const fn intersect(&self, other: &KernelCap) -> KernelCap {
-        KernelCap(self.0 & other.0)
-    }
-
-    /// Union two capability sets
-    #[inline]
-    pub const fn union(&self, other: &KernelCap) -> KernelCap {
-        KernelCap(self.0 | other.0)
-    }
-
-    /// Get lower 32 bits (for syscall ABI)
-    #[inline]
-    pub const fn low(&self) -> u32 {
-        self.0 as u32
-    }
-
-    /// Get upper 32 bits (for syscall ABI)
-    #[inline]
-    pub const fn high(&self) -> u32 {
-        (self.0 >> 32) as u32
-    }
-
-    /// Create from low and high 32-bit values (for syscall ABI)
-    #[inline]
-    pub const fn from_u32s(low: u32, high: u32) -> Self {
-        Self((low as u64) | ((high as u64) << 32))
-    }
-}
-
-// Linux capability version constants (for syscall ABI)
-/// Legacy 32-bit capability version
-pub const _LINUX_CAPABILITY_VERSION_1: u32 = 0x19980330;
-/// Deprecated 64-bit capability version
-pub const _LINUX_CAPABILITY_VERSION_2: u32 = 0x20071026;
-/// Current 64-bit capability version
-pub const _LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
-/// Number of u32s per capability set in version 3
-pub const _LINUX_CAPABILITY_U32S_3: usize = 2;
-
-/// User-space capability header (for syscall ABI)
-///
-/// Matches Linux's `struct __user_cap_header_struct`
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CapUserHeader {
-    pub version: u32,
-    pub pid: i32,
-}
-crate::pod!(CapUserHeader { version, pid });
-
-/// User-space capability data (for syscall ABI)
-///
-/// Matches Linux's `struct __user_cap_data_struct`
-/// Note: For version 3, userspace provides an array of 2 of these
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CapUserData {
-    pub effective: u32,
-    pub permitted: u32,
-    pub inheritable: u32,
-}
-crate::pod!(CapUserData {
-    effective,
-    permitted,
-    inheritable
-});
-
-/// Check if a capability number is valid
-#[inline]
-pub const fn cap_valid(cap: u32) -> bool {
-    cap <= CAP_LAST_CAP
-}
-
-/// Check if the current task has a specific capability
-///
-/// Checks the effective capability set of the current task.
-/// This is the Linux-compatible capability check function.
-///
-/// # Arguments
-/// * `cap` - The capability constant (CAP_IPC_LOCK, CAP_SYS_RESOURCE, etc.)
-///
-/// # Returns
-/// true if the current task has the capability in its effective set
-/// Linux `cap_task_fix_setuid` (`LSM_SETID_ID`/`RE`/`RES`): skipped when
-/// `SECBIT_NO_SETUID_FIXUP` is set; otherwise leaving uid 0 entirely
-/// (real, effective and saved all non-zero) clears permitted and
-/// effective capabilities (unless `SECBIT_KEEP_CAPS`) and ambient ones;
-/// an effective uid change away from 0 clears effective capabilities,
-/// back to 0 restores them from permitted
-pub fn cap_fix_setuid(old: &Cred, new: &mut Cred) {
-    if old.securebits & securebits::SECBIT_NO_SETUID_FIXUP != 0 {
-        return;
-    }
-    let keep_caps = old.securebits & securebits::SECBIT_KEEP_CAPS != 0;
-    let had_root = old.uid == 0 || old.euid == 0 || old.suid == 0;
-    let has_root = new.uid == 0 || new.euid == 0 || new.suid == 0;
-    if had_root && !has_root {
-        if !keep_caps {
-            new.cap_permitted = CAP_EMPTY_SET;
-            new.cap_effective = CAP_EMPTY_SET;
-        }
-        new.cap_ambient = CAP_EMPTY_SET;
-    }
-    if old.euid == 0 && new.euid != 0 {
-        new.cap_effective = CAP_EMPTY_SET;
-    }
-    if old.euid != 0 && new.euid == 0 {
-        new.cap_effective = new.cap_permitted;
-    }
-}
-
-/// How many times task `t`'s process has exec'd (Linux self_exec_id:
-/// the process's struct pid's count, which an exec bumps), 0 if it is
+/// How many times task `t`'s process has exec'd (Linux `self_exec_id`:
+/// the process's `struct pid`'s count, which an exec bumps), 0 if it is
 /// gone
 pub fn self_exec_id(t: &Task) -> u64 {
     u32::try_from(t.pid)
         .ok()
         .and_then(|n| crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, n))
         .map_or(0, |p| p.exec_gen())
-}
-
-/// Capabilities that fsuid 0 historically implied (Linux CAP_FS_SET)
-pub const CAP_FS_SET: KernelCap = KernelCap(
-    1 << CAP_CHOWN
-        | 1 << CAP_MKNOD
-        | 1 << CAP_DAC_OVERRIDE
-        | 1 << CAP_DAC_READ_SEARCH
-        | 1 << CAP_FOWNER
-        | 1 << CAP_FSETID
-        | 1 << CAP_MAC_OVERRIDE
-        | 1 << CAP_LINUX_IMMUTABLE,
-);
-
-/// Linux cap_task_fix_setuid(LSM_SETID_FS): skipped when
-/// `SECBIT_NO_SETUID_FIXUP` is set; otherwise leaving fsuid 0 drops the
-/// file system capabilities from the effective set, returning to fsuid 0
-/// raises them again from the permitted set
-pub fn cap_fix_setfsuid(old: &Cred, new: &mut Cred) {
-    if old.securebits & securebits::SECBIT_NO_SETUID_FIXUP != 0 {
-        return;
-    }
-    if old.fsuid == 0 && new.fsuid != 0 {
-        new.cap_effective = KernelCap(new.cap_effective.0 & !CAP_FS_SET.0);
-    }
-    if old.fsuid != 0 && new.fsuid == 0 {
-        new.cap_effective = KernelCap(new.cap_effective.0 | (new.cap_permitted.0 & CAP_FS_SET.0));
-    }
-}
-
-/// The current task holds `cap` (Linux capable: ns_capable_common, which
-/// marks the task PF_SUPERPRIV when it does)
-pub fn capable(cap: u32) -> bool {
-    if cap > CAP_LAST_CAP {
-        return false;
-    }
-    let ok = percpu::current_cred().cap_effective.has(cap);
-    if ok {
-        percpu::current().set_flag(pf::SUPERPRIV);
-    }
-    ok
 }
 
 // =============================================================================
@@ -2656,7 +2220,10 @@ pub fn nproc_overlimit(u: &Ucounts) -> bool {
 /// clone's check (Linux copy_process): over the limit fails unless the
 /// task's user is root or it has CAP_SYS_RESOURCE/CAP_SYS_ADMIN
 pub fn nproc_over(u: &Ucounts) -> bool {
-    nproc_overlimit(u) && u.uid() != 0 && !capable(CAP_SYS_RESOURCE) && !capable(CAP_SYS_ADMIN)
+    nproc_overlimit(u)
+        && !u.uid().is_root()
+        && !capable(CAP_SYS_RESOURCE)
+        && !capable(CAP_SYS_ADMIN)
 }
 
 /// A pending RLIMIT_NPROC charge for a task being created (Linux
@@ -2690,12 +2257,12 @@ impl Drop for NprocCharge {
     }
 }
 
-/// Linux set_user / flag_nproc_exceeded: a task whose real uid becomes
-/// `new`'s is flagged if that user is already over RLIMIT_NPROC (root's
+/// Linux `set_user` / `flag_nproc_exceeded`: a task whose real uid becomes
+/// `new`'s is flagged if that user is already over `RLIMIT_NPROC` (root's
 /// user never is); the flag is cleared otherwise
-fn flag_nproc_exceeded(new: &Cred) {
-    let over = new.uid != 0 && nproc_overlimit(&new.ucounts);
-    let me = percpu::current();
+pub(super) fn flag_nproc_exceeded(new: &Cred) {
+    let over = !new.uid.is_root() && nproc_overlimit(&new.ucounts);
+    let me = current::current();
     let table = tasklist::TASKLIST.read();
     if let Some(t) = table.view(&me) {
         if over {
@@ -2707,241 +2274,12 @@ fn flag_nproc_exceeded(new: &Cred) {
 }
 
 // =============================================================================
-// I/O Priority (ioprio) support for CLONE_IO
-// =============================================================================
-
-use core::sync::atomic::AtomicU16;
-
-/// I/O priority type (matches Linux: 3-bit class + 13-bit data)
-pub type IoPrio = u16;
-
-/// No I/O priority class (use default)
-pub const IOPRIO_CLASS_NONE: u16 = 0;
-/// Real-time I/O class (highest priority)
-pub const IOPRIO_CLASS_RT: u16 = 1;
-/// Best-effort I/O class (default for normal processes)
-pub const IOPRIO_CLASS_BE: u16 = 2;
-/// Idle I/O class (only when system is otherwise idle)
-pub const IOPRIO_CLASS_IDLE: u16 = 3;
-
-/// Number of bits for I/O priority class
-pub const IOPRIO_CLASS_SHIFT: u16 = 13;
-/// Mask for I/O priority data
-pub const IOPRIO_PRIO_MASK: u16 = (1 << IOPRIO_CLASS_SHIFT) - 1;
-
-/// The level bits of a priority's data (Linux IOPRIO_LEVEL_MASK); the
-/// bits above them up to the class are hints
-pub const IOPRIO_LEVEL_MASK: u16 = 7;
-
-/// Default I/O priority (best-effort class, level 4)
-pub const IOPRIO_DEFAULT: IoPrio = ioprio_prio_value(IOPRIO_CLASS_BE, 4);
-
-/// Extract priority class from ioprio value
-#[inline]
-pub const fn ioprio_prio_class(ioprio: IoPrio) -> u16 {
-    ioprio >> IOPRIO_CLASS_SHIFT
-}
-
-/// Extract priority data/level from ioprio value
-#[inline]
-pub const fn ioprio_prio_data(ioprio: IoPrio) -> u16 {
-    ioprio & IOPRIO_PRIO_MASK
-}
-
-/// Construct ioprio value from class and data
-#[inline]
-pub const fn ioprio_prio_value(class: u16, data: u16) -> IoPrio {
-    ((class & 0x7) << IOPRIO_CLASS_SHIFT) | (data & IOPRIO_PRIO_MASK)
-}
-
-/// An I/O priority a request may carry (Linux ioprio_check_cap): the
-/// RT class needs CAP_SYS_ADMIN or CAP_SYS_NICE (EPERM); BE and IDLE
-/// anyone; NONE only with level 0; any other class EINVAL
-pub fn ioprio_check_cap(ioprio: IoPrio) -> KernelResult<()> {
-    match ioprio_prio_class(ioprio) {
-        IOPRIO_CLASS_RT if !capable(CAP_SYS_ADMIN) && !capable(CAP_SYS_NICE) => {
-            Err(KernelError::NotPermitted)
-        }
-        IOPRIO_CLASS_RT | IOPRIO_CLASS_BE | IOPRIO_CLASS_IDLE => Ok(()),
-        // Only the level must be 0: hint bits are accepted (Linux
-        // IOPRIO_PRIO_LEVEL)
-        IOPRIO_CLASS_NONE if ioprio & IOPRIO_LEVEL_MASK == 0 => Ok(()),
-        _ => Err(KernelError::InvalidArgument),
-    }
-}
-
-/// I/O context for a task (shareable via CLONE_IO)
-///
-/// Contains I/O scheduling priority and related state.
-/// When CLONE_IO is used, multiple tasks share the same IoContext,
-/// so changes to ioprio affect all sharing tasks.
-pub struct IoContext {
-    /// I/O priority (3-bit class + 13-bit data)
-    pub ioprio: AtomicU16,
-}
-
-impl IoContext {
-    /// Create a new I/O context with default priority
-    pub fn new() -> Self {
-        Self {
-            ioprio: AtomicU16::new(IOPRIO_DEFAULT),
-        }
-    }
-
-    /// Create a new I/O context with specific priority
-    pub fn with_ioprio(ioprio: IoPrio) -> Self {
-        Self {
-            ioprio: AtomicU16::new(ioprio),
-        }
-    }
-
-    /// Get current I/O priority
-    #[inline]
-    pub fn get_ioprio(&self) -> IoPrio {
-        self.ioprio.load(Ordering::Relaxed)
-    }
-
-    /// Set I/O priority
-    #[inline]
-    pub fn set_ioprio(&self, ioprio: IoPrio) {
-        self.ioprio.store(ioprio, Ordering::Relaxed);
-    }
-}
-
-impl Clone for IoContext {
-    fn clone(&self) -> Self {
-        Self {
-            ioprio: AtomicU16::new(self.ioprio.load(Ordering::Relaxed)),
-        }
-    }
-}
-
-// =============================================================================
-// Task I/O context accessors - Task.io_context under its alloc_lock
-// =============================================================================
-
-/// The I/O context of task `t`
-pub fn get_task_io_context(t: &Task) -> Option<Arc<IoContext>> {
-    t.task_lock().io_context().cloned()
-}
-
-/// Set the I/O context of task `t` (its old one dropped after the lock)
-pub fn set_task_io_context(t: &Task, ctx: Arc<IoContext>) {
-    drop(t.task_lock().set_io_context(Some(ctx)));
-}
-
-/// Set task `t`'s I/O priority (Linux set_task_ioprio), making it an
-/// I/O context if it has none, but not once it is exiting (its context
-/// would outlive exit_io_context); ENOMEM if one cannot be made. The
-/// context is allocated only when `t` has none, outside its alloc_lock,
-/// and the lock retaken to recheck; a spare is dropped after unlocking.
-pub fn set_task_ioprio(t: &Task, ioprio: IoPrio) -> Result<(), KernelError> {
-    if let Some(c) = t.task_lock().io_context() {
-        c.set_ioprio(ioprio);
-        return Ok(());
-    }
-    let new = try_arc(IoContext::with_ioprio(ioprio))?;
-    let mut a = t.task_lock();
-    let spare = if let Some(c) = a.io_context() {
-        c.set_ioprio(ioprio);
-        Some(new)
-    } else if t.has_flag(pf::EXITING) {
-        Some(new)
-    } else {
-        a.set_io_context(Some(new));
-        None
-    };
-    drop(a);
-    drop(spare);
-    Ok(())
-}
-
-/// Remove the I/O context of task `t` (on exit)
-pub fn remove_task_io_context(t: &Task) {
-    drop(t.task_lock().set_io_context(None));
-}
-
-/// The I/O context for a new task, built before it exists (installed
-/// with `set_task_io_context`)
-///
-/// If `share` is true (CLONE_IO set), the child shares the caller's
-/// Arc<IoContext>; otherwise it gets a new one inheriting the caller's
-/// ioprio. Read under the caller's alloc_lock: ioprio_set may install
-/// one in it meanwhile.
-pub fn fork_io(share: bool) -> Result<Arc<IoContext>, KernelError> {
-    match get_task_io_context(&percpu::current()) {
-        // CLONE_IO: share the same context
-        Some(parent_ctx) if share => Ok(parent_ctx),
-        // No CLONE_IO: create new context with inherited ioprio
-        Some(parent_ctx) => try_arc(IoContext::with_ioprio(parent_ctx.get_ioprio())),
-        // Parent has no context, create default for child
-        None => try_arc(IoContext::new()),
-    }
-}
-
-// =============================================================================
-// ioprio syscall "which" constants
-// =============================================================================
-
-/// ioprio_get/set for a specific process
-pub const IOPRIO_WHO_PROCESS: i32 = 1;
-/// ioprio_get/set for a process group
-pub const IOPRIO_WHO_PGRP: i32 = 2;
-/// ioprio_get/set for all processes of a user
-pub const IOPRIO_WHO_USER: i32 = 3;
-
-// =============================================================================
 // Per-task Thread-Local Storage (TLS) pointer
 // =============================================================================
 //
 // `Task.tls` (Linux thread.fsbase / thread.uw.tp_value): written by the
 // task itself (arch_prctl, the switch-out save) or its creator, read at
 // switch-in.
-
-// =============================================================================
-// Per-task clear_child_tid pointer (for set_tid_address syscall)
-// =============================================================================
-//
-// Stored directly in Task struct (clear_child_tid field), following Linux's
-// task_struct->clear_child_tid pattern.
-
-/// Set task `t`'s clear_child_tid pointer
-pub fn set_clear_child_tid(t: &Task, addr: u64) {
-    let mut table = tasklist::TASKLIST.write();
-    if let Some(mut task) = table.view_mut(t) {
-        task.clear_child_tid = addr;
-    }
-}
-
-// =============================================================================
-// Per-task set_child_tid pointer (for CLONE_CHILD_SETTID on fork)
-// =============================================================================
-//
-// Stored directly in Task struct (set_child_tid field), following Linux's
-// task_struct->set_child_tid pattern.
-
-/// Get and remove task `t`'s set_child_tid pointer (one-time use)
-pub fn get_set_child_tid(t: &Task) -> Option<u64> {
-    let mut table = tasklist::TASKLIST.write();
-    if let Some(mut task) = table.view_mut(t) {
-        let addr = task.set_child_tid;
-        if addr != 0 {
-            task.set_child_tid = 0; // Consume (one-time use)
-            return Some(addr);
-        }
-    }
-    None
-}
-
-/// Set task `t`'s set_child_tid pointer
-pub fn set_set_child_tid(t: &Task, addr: u64) {
-    if addr != 0 {
-        let mut table = tasklist::TASKLIST.write();
-        if let Some(mut task) = table.view_mut(t) {
-            task.set_child_tid = addr;
-        }
-    }
-}
 
 // =============================================================================
 // Cgroup file descriptor lookup (for CLONE_INTO_CGROUP)
@@ -2952,26 +2290,12 @@ pub fn set_set_child_tid(t: &Task, addr: u64) {
 /// cgroup directory, ENOENT for a removed one
 /// (css_tryget_online_from_dir)
 pub fn cgroup_from_fd(fd: i32) -> KernelResult<Arc<crate::cgroup::Cgroup>> {
-    use crate::cgroup::cgroupfs::CgroupfsInodeData;
-    let file = percpu::current()
+    let file = current::current()
         .files()
         .and_then(|t| t.lock().get(Fd::from_raw(fd)))
         .ok_or(KernelError::BadFd)?;
-    let private = file
-        .get_inode()
-        .and_then(|i| i.get_private())
-        .ok_or(KernelError::BadFd)?;
-    let data = private
-        .as_any()
-        .downcast_ref::<CgroupfsInodeData>()
-        .ok_or(KernelError::BadFd)?;
-    let CgroupfsInodeData::Directory { cgroup } = data else {
-        return Err(KernelError::BadFd);
-    };
-    cgroup
-        .upgrade()
-        .filter(|c| !c.is_dead())
-        .ok_or(KernelError::NotFound)
+    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+    crate::cgroup::cgroupfs::cgroup_from_inode(&inode)
 }
 
 /// A task freed while still on a cgroup's task list (it never ran its
@@ -2983,5 +2307,121 @@ impl Drop for Task {
         {
             cg.remove_task(self);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_cell_read_write_and_get_mut() {
+        let mut cell = CurrentCell::new(TaskPrivate::new());
+        assert_eq!(cell.get_mut().clear_child_tid, 0);
+        assert_eq!(cell.get_mut().set_child_tid, 0);
+        assert_eq!(cell.get_mut().tsc_mode, prctl_ops::PR_TSC_ENABLE as u8);
+
+        cell.get_mut().set_child_tid = 0x1000;
+        cell.get_mut().clear_child_tid = 0x2000;
+
+        // SAFETY: single-threaded unit test owning `cell` exclusively.
+        let snapshot = unsafe { cell.with(|p| *p) };
+        assert_eq!(snapshot.set_child_tid, 0x1000);
+        assert_eq!(snapshot.clear_child_tid, 0x2000);
+
+        // SAFETY: single-threaded unit test owning `cell` exclusively.
+        let taken = unsafe {
+            cell.with_mut(|p| {
+                let addr = p.set_child_tid;
+                p.set_child_tid = 0;
+                p.tsc_mode = prctl_ops::PR_TSC_SIGSEGV as u8;
+                addr
+            })
+        };
+        assert_eq!(taken, 0x1000);
+        // SAFETY: single-threaded unit test owning `cell` exclusively.
+        unsafe {
+            cell.with(|p| {
+                assert_eq!(p.set_child_tid, 0);
+                assert_eq!(p.clear_child_tid, 0x2000);
+                assert_eq!(p.tsc_mode, prctl_ops::PR_TSC_SIGSEGV as u8);
+            });
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "CurrentCell: re-entrant borrow")]
+    fn current_cell_reentrant_borrow_panics() {
+        let cell = CurrentCell::new(TaskPrivate::new());
+        // SAFETY: intentionally exercising the re-entrancy guard in a
+        // single-threaded host test.
+        unsafe {
+            cell.with_mut(|_| {
+                cell.with_mut(|_| {});
+            });
+        }
+    }
+
+    #[test]
+    fn task_atomic_fields_and_remote_reads() {
+        let task = Arc::new(Task::boot(0));
+        assert_eq!(task.robust_list(), 0);
+        assert_eq!(task.personality(), 0);
+        assert!(!task.no_new_privs());
+        assert_eq!(task.pdeath_signal(), None);
+        assert_eq!(task.timer_slack_ns(), DEFAULT_TIMER_SLACK_NS);
+        assert!(!task.thp_disable());
+
+        task.set_robust_list(0x7fff_1234_0000);
+        task.set_personality(0x0040_0008);
+        task.set_no_new_privs();
+        task.set_pdeath_signal(Some(crate::signal::SIGTERM));
+        task.set_timer_slack_ns(123_456);
+        task.set_thp_disable(true);
+
+        // Simulate a remote reader thread (/proc/<pid>/status,
+        // get_robust_list, forget_original_parent) reading atomically.
+        let remote = Arc::clone(&task);
+        let handle = std::thread::spawn(move || {
+            assert_eq!(remote.robust_list(), 0x7fff_1234_0000);
+            assert_eq!(remote.personality(), 0x0040_0008);
+            assert!(remote.no_new_privs());
+            assert_eq!(remote.pdeath_signal(), Some(crate::signal::SIGTERM));
+            assert_eq!(remote.timer_slack_ns(), 123_456);
+            assert!(remote.thp_disable());
+        });
+        handle.join().expect("remote reader thread panicked");
+
+        task.clear_personality(0x0040_0000);
+        assert_eq!(task.personality(), 0x0000_0008);
+        assert_eq!(task.take_robust_list(), Some(0x7fff_1234_0000));
+        assert_eq!(task.take_robust_list(), None);
+        task.set_pdeath_signal(None);
+        assert_eq!(task.pdeath_signal(), None);
+    }
+
+    #[test]
+    fn signal_struct_subreaper_atomic() {
+        let sig = crate::signal::SignalStruct::alloc().expect("alloc SignalStruct");
+        assert!(!sig.subreaper());
+        sig.set_subreaper(true);
+        let remote = Arc::clone(&sig);
+        let handle = std::thread::spawn(move || {
+            assert!(remote.subreaper());
+        });
+        handle.join().expect("remote subreaper reader panicked");
+        sig.set_subreaper(false);
+        assert!(!sig.subreaper());
+    }
+
+    #[test]
+    #[should_panic(expected = "set_cred while credentials are borrowed")]
+    fn set_cred_panics_while_borrowed() {
+        let task = Task::boot(0);
+        task.cred_borrows.fetch_add(1, Ordering::Acquire);
+        let new = Arc::new(Cred::new(Uid::new(1000), Gid::new(1000)));
+        // SAFETY: host unit test verifying the borrow-count guard panics
+        // before modifying `task.cred`.
+        unsafe { task.set_cred(new) };
     }
 }

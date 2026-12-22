@@ -19,7 +19,7 @@ use core::sync::atomic::{
 
 use alloc::sync::{Arc, Weak};
 
-use crate::mm::page::PAGE_SHIFT;
+use crate::mm::alloc::page::PAGE_SHIFT;
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::sysctl::range;
@@ -523,11 +523,98 @@ impl CtlGrab {
     }
 }
 
+/// A network sysctl entry bound to a specific network namespace (Linux
+/// `net_sysctl_root`'s inode `ctl_table_header` + `ctl_table` entry).
+///
+/// Implements [`crate::sysctl::CtlSet`] so generic `kernel/sysctl.rs` has
+/// no dependency on the network stack.
+pub struct NetCtlEntry {
+    ctl: CtlRef,
+    net: Weak<NetNamespace>,
+    id: u64,
+    mode: u16,
+    set: Arc<SysctlSet>,
+}
+
+/// Live grabbed network sysctl handle holding an active [`NetRef`] so
+/// namespace teardown waits for in-flight reads and writes.
+struct NetCtlHandle {
+    ctl: CtlGrab,
+    net: crate::net::NetRef,
+}
+
+impl crate::sysctl::CtlHandle for NetCtlHandle {
+    fn show(&self) -> Vec<i64> {
+        self.ctl.show(&self.net)
+    }
+
+    fn store(&self, v: &[i64]) -> Result<(), KernelError> {
+        self.ctl.store(&self.net, v)
+    }
+
+    fn text_show(&self) -> Option<String> {
+        self.ctl.text().map(|t| (t.show)(&self.net))
+    }
+
+    fn text_store(&self, s: &str) -> Option<Result<(), KernelError>> {
+        self.ctl.text().map(|t| (t.store)(&self.net, s))
+    }
+}
+
+impl crate::sysctl::CtlSet for NetCtlEntry {
+    fn grab(&self) -> Result<alloc::boxed::Box<dyn crate::sysctl::CtlHandle>, KernelError> {
+        if self.set.unregistering() {
+            return Err(KernelError::NotFound);
+        }
+        let net = self
+            .net
+            .upgrade()
+            .and_then(|n| n.maybe_get())
+            .ok_or(KernelError::NotFound)?;
+        let ctl = self.ctl.grab()?;
+        let handle = crate::util::kalloc::try_box(NetCtlHandle { ctl, net })?;
+        Ok(handle as alloc::boxed::Box<dyn crate::sysctl::CtlHandle>)
+    }
+
+    fn unregistering(&self) -> bool {
+        self.set.unregistering() || self.ctl.gone()
+    }
+
+    fn perm(&self) -> crate::sysctl::Perm {
+        crate::sysctl::Perm::with_cap(self.mode, crate::task::CAP_NET_ADMIN)
+    }
+
+    fn is_text(&self) -> bool {
+        self.ctl.is_text()
+    }
+
+    fn ns_id(&self) -> Option<u64> {
+        Some(self.id)
+    }
+}
+
+impl NetCtlEntry {
+    /// Construct a type-erased [`crate::sysctl::Entry`] bound to `net`.
+    pub fn entry(
+        ctl: CtlRef,
+        net: &Arc<NetNamespace>,
+    ) -> Result<crate::sysctl::Entry, KernelError> {
+        let e = crate::util::kalloc::try_arc(Self {
+            mode: ctl.mode_in(net),
+            ctl,
+            net: Arc::downgrade(net),
+            id: net.id,
+            set: net.sysctls.clone(),
+        })?;
+        Ok(crate::sysctl::Entry::new(e))
+    }
+}
+
 /// The per-device directories (Linux devinet's, addrconf's, and neigh's tables)
 pub static DEV_DIRS: &[&DevDir] = &[
     &crate::net::inet::devconf::CONF_DIR,
     &crate::net::inet6::devconf::CONF6_DIR,
-    &crate::net::neigh_sysctl::NEIGH_DIR,
+    &crate::net::core::neigh_sysctl::NEIGH_DIR,
 ];
 
 /// `net` is the initial namespace (Linux net_eq(net, &init_net))
@@ -1362,7 +1449,11 @@ pub static CTLS: &[NetCtl] = &[
         global: false,
         show: |n| vec![n.frags6.high_thresh.load(Ordering::Relaxed) as i64],
         store: |n, v| {
-            range(v[0], 0, i64::MAX)?;
+            range(
+                v[0],
+                n.frags6.low_thresh.load(Ordering::Relaxed) as i64,
+                i64::MAX,
+            )?;
             n.frags6.high_thresh.store(v[0] as usize, Ordering::Relaxed);
             Ok(())
         },
@@ -1374,7 +1465,7 @@ pub static CTLS: &[NetCtl] = &[
         global: false,
         show: |n| vec![n.frags6.low_thresh.load(Ordering::Relaxed) as i64],
         store: |n, v| {
-            range(v[0], 0, i64::MAX)?;
+            range(v[0], 0, n.frags6.high_thresh.load(Ordering::Relaxed) as i64)?;
             n.frags6.low_thresh.store(v[0] as usize, Ordering::Relaxed);
             Ok(())
         },

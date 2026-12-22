@@ -1,7 +1,7 @@
 //! AF_NETLINK sockets (Linux net/netlink/af_netlink.c)
 //!
 //! Protocols are described by `NlProto` (Linux netlink_kernel_cfg):
-//! NETLINK_ROUTE (`rtnetlink.rs`), NETLINK_USERSOCK, NETLINK_SOCK_DIAG
+//! NETLINK_ROUTE (`rtnetlink/`), NETLINK_USERSOCK, NETLINK_SOCK_DIAG
 //! (`sock_diag`), NETLINK_KOBJECT_UEVENT (`base/uevent.rs`: events to
 //! user space, and a privileged sender's rebroadcast in its namespace),
 //! and NETLINK_GENERIC (`genetlink.rs`); others are EPROTONOSUPPORT. A
@@ -73,10 +73,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use self::attr::NlBuf;
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::skb::{SkBuff, SkbCb, SkbQueue};
+use crate::sync::Spinlock;
 use crate::sync::rcu::RcuPuts;
-use crate::sync::spin::Mutex;
 use crate::sync::{LockedBy, UniqueOwner};
 use crate::util::kalloc::try_arc_gfp;
 use crate::util::rcuhlist::{HNode, RcuHList};
@@ -109,6 +109,7 @@ pub const NETLINK_EXT_ACK: i32 = 11;
 pub const NETLINK_GET_STRICT_CHK: i32 = 12;
 
 /// Control message types
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const NLMSG_NOOP: u16 = 1;
 pub const NLMSG_ERROR: u16 = 2;
 pub const NLMSG_DONE: u16 = 3;
@@ -362,7 +363,7 @@ pub struct NlSock {
     groups: AtomicU64,
     /// Destination (portid, group) of a connected socket (Linux
     /// NETLINK_CONNECTED, dst_portid, dst_group)
-    dst: Mutex<Option<(u32, u32)>>,
+    dst: Spinlock<Option<(u32, u32)>>,
     /// Receive queue (Linux sk_receive_queue): each message an skb in
     /// its `Arc`, made before the lock
     rxq: SkbQueue,
@@ -525,7 +526,7 @@ impl NlSock {
             proto,
             portid: AtomicU32::new(0),
             groups: AtomicU64::new(0),
-            dst: Mutex::new(None),
+            dst: Spinlock::new(None),
             rxq: SkbQueue::new(),
             rmem: AtomicUsize::new(0),
             flags: AtomicU32::new(0),
@@ -549,8 +550,8 @@ impl NlSock {
     /// explicitly (NETLINK_SKB_DST). A privileged program that merely
     /// write()s to a descriptor it was handed cannot be abused as a
     /// confused deputy.
-    pub fn net_capable(&self, cap: u32, explicit_dst: bool) -> bool {
-        (explicit_dst || self.sk.cred.cap_effective.has(cap)) && crate::task::capable(cap)
+    pub fn net_capable(&self, cap: crate::task::Cap, explicit_dst: bool) -> bool {
+        (explicit_dst || self.sk.cred.has_cap(cap)) && crate::task::capable(cap)
     }
 
     pub fn portid(&self) -> u32 {
@@ -581,10 +582,6 @@ impl NlSock {
 
     pub fn net(&self) -> &NetRef {
         &self.sk.net
-    }
-
-    pub fn protocol(&self) -> i32 {
-        self.sk.protocol
     }
 
     /// Connected destination (portid, group), (0, 0) if unconnected
@@ -724,7 +721,7 @@ impl NlSock {
                 return r;
             }
         };
-        let mut id = crate::task::pid::vnr(crate::task::percpu::current_pid());
+        let mut id = crate::task::pid::vnr(crate::task::current::current_pid());
         if id == 0 {
             id = next_rover();
         }
@@ -1294,12 +1291,12 @@ unsafe impl UniqueOwner for NlLocked {}
 /// nl_table[].hash: read under RCU)
 struct NlTable {
     hash: spin::Once<Box<[RcuHList<NlNode, NlLocked>]>>,
-    lock: Mutex<NlLocked>,
+    lock: Spinlock<NlLocked>,
 }
 
 static NL_TABLE: NlTable = NlTable {
     hash: spin::Once::new(),
-    lock: Mutex::new(NlLocked(())),
+    lock: Spinlock::new(NlLocked(())),
 };
 
 /// Size the port id table from memory (Linux grows its rhashtable;
@@ -1477,6 +1474,63 @@ pub fn rcv_skb(
 #[inline]
 fn group_mask(ngroups: u32) -> u64 {
     1u64.checked_shl(ngroups).map_or(u64::MAX, |v| v - 1)
+}
+
+#[cfg(test)]
+impl NlSock {
+    /// Create a netlink socket in `net` subscribed to `groups` (bitmask
+    /// `1 << (grp - 1)`) for host unit tests.
+    pub(crate) fn test_subscribe(net: NetRef, protocol: i32, groups: u64) -> Arc<Self> {
+        let p = proto(protocol).expect("valid netlink protocol");
+        let s = try_arc_cyclic(|me| Self {
+            sk: Sock::with_cred(
+                net,
+                AF_NETLINK as u16,
+                SOCK_RAW,
+                protocol,
+                alloc::sync::Arc::new(crate::task::Cred::root()),
+            ),
+            proto: p,
+            portid: AtomicU32::new(1),
+            groups: AtomicU64::new(groups),
+            dst: Spinlock::new(None),
+            rxq: SkbQueue::new(),
+            rmem: AtomicUsize::new(0),
+            flags: AtomicU32::new(0),
+            congested: AtomicBool::new(false),
+            drops: AtomicU32::new(0),
+            max_recvmsg_len: AtomicUsize::new(0),
+            dump: crate::sync::Mutex::new(None),
+            running: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            wait: WaitQueue::new(),
+            node: HNode::new(),
+            rcu: RcuPuts::new(),
+            mc_node: HNode::new(),
+            mc_gen: LockedBy::new((0, 0)),
+            me: me.clone(),
+        })
+        .expect("test NlSock alloc");
+        s.mc_update();
+        s
+    }
+
+    /// Drain all queued netlink message payloads received by this socket.
+    pub(crate) fn test_drain(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut q = self.rxq.lock();
+        while let Some(skb) = q.pop_front() {
+            self.rmem.fetch_sub(skb.truesize(), Ordering::AcqRel);
+            out.push(skb.data().to_vec());
+        }
+        out
+    }
+
+    /// Unsubscribe from all multicast groups so the socket unlinks cleanly.
+    pub(crate) fn test_close(self: &Arc<Self>) {
+        self.groups.store(0, Ordering::Release);
+        self.mc_update();
+    }
 }
 
 #[cfg(test)]

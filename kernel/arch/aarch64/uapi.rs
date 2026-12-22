@@ -26,14 +26,14 @@ pub const R_RELATIVE: u32 = crate::util::elf::R_AARCH64_RELATIVE;
 /// exit_group, rt_sigreturn (Linux __NR_seccomp_*; an int, like the
 /// number seccomp checks)
 pub const SECCOMP_STRICT: [i32; 5] = {
-    use super::syscall::{SYS_EXIT, SYS_EXIT_GROUP, SYS_READ, SYS_RT_SIGRETURN, SYS_WRITE};
+    use crate::syscall::{Sys, arm64_nr_of};
     // Syscall numbers fit an int
     [
-        SYS_READ as i32,
-        SYS_WRITE as i32,
-        SYS_EXIT as i32,
-        SYS_EXIT_GROUP as i32,
-        SYS_RT_SIGRETURN as i32,
+        arm64_nr_of(Sys::Read) as i32,
+        arm64_nr_of(Sys::Write) as i32,
+        arm64_nr_of(Sys::Exit) as i32,
+        arm64_nr_of(Sys::ExitGroup) as i32,
+        super::syscall::SYS_RT_SIGRETURN as i32,
     ]
 };
 

@@ -1,6 +1,6 @@
 //! Network Subsystem
 //!
-//! This module implements a TCP/IP network stack for the hk kernel.
+//! Implements a dual-stack IPv4/IPv6 TCP/IP network stack for the hk kernel.
 //!
 //! ## Architecture
 //!
@@ -14,22 +14,19 @@
 //! Socket layer (socket.rs: sockfs + per-family ops; sock.rs: common state)
 //!         |
 //!         v
-//! Transport Layer (tcp/, udp/)
+//! Transport Layer (tcp/, udp/, inet/{raw,ping})
 //!         |
 //!         v
-//! Network Layer (ipv4.rs, inet/{ifaddr,fib,route}.rs, icmp.rs)
+//! Network Layer (inet/{ipv4,ifaddr,fib,route,icmp}, inet6/{ipv6,ifaddr,fib,route,icmpv6,ndisc})
 //!         |
 //!         v
-//! Link Layer (ethernet.rs, arp.rs)
+//! Link Layer (ethernet.rs, inet/arp.rs, core/neigh.rs)
 //!         |
 //!         v
 //! Device core (core/dev.rs: netif_receive_skb, NAPI, softnet/N threads)
 //!         |
 //!         v
-//! Device Driver (modules/net/{virtio_net,e1000}; loopback in ns/net.rs)
-//!         |
-//!         v
-//! Hardware (virtio-net / Intel 82540EM via PCI)
+//! Device Driver (modules/net/{virtio_net,e1000,e1000e,r8169}; loopback in net/netns.rs)
 //! ```
 //!
 //! Receive processing never runs in interrupt context: driver ISRs only
@@ -40,88 +37,61 @@
 //! ## Configuration
 //!
 //! Like Linux, interfaces start down and unconfigured (`lo` included; it
-//! gets 127.0.0.1/8 when brought up). Userspace configures links,
+//! gets 127.0.0.1/8 and ::1/128 when brought up). Userspace configures links,
 //! addresses and routes with NETLINK_ROUTE (`netlink/`) or SIOC* ioctls
 //! (`devioctl.rs`); all changes serialize on RTNL (`rtnl.rs`).
 
 use crate::util::kalloc::arc_nofail;
 use alloc::sync::Arc;
 
-pub use crate::ns::{INIT_NET_NS, NetNamespace, NetRef, current_net_ns, init_net_ns};
+pub use crate::ns::current_net_ns;
+pub use netns::{INIT_NET_NS, NetNamespace, NetRef, init_net_ns};
 
-pub mod af_inet;
-pub mod af_inet6;
-pub mod arp;
+pub mod core;
 pub mod csum;
-#[path = "core/dev.rs"]
-pub mod dev;
-#[path = "core/dev_addr.rs"]
-pub mod dev_addr;
 pub mod device;
 pub mod devioctl;
 pub mod dgram;
+pub mod errqueue;
 pub mod ethernet;
 pub mod ethtool;
-#[path = "core/features.rs"]
-pub mod features;
-#[path = "core/fib_rules.rs"]
-pub mod fib_rules;
-#[path = "core/filter.rs"]
-pub mod filter;
 pub mod gso;
-pub mod icmp;
-pub mod icmpv6;
 pub mod inet;
 pub mod inet6;
-pub mod ipv4;
-pub mod ipv6;
-#[path = "core/link_watch.rs"]
-pub mod link_watch;
 pub mod mib;
 pub mod msg;
-pub mod ndisc;
-#[path = "core/neigh.rs"]
-pub mod neigh;
-#[path = "core/neigh_nl.rs"]
-pub mod neigh_nl;
-#[path = "core/neigh_sysctl.rs"]
-pub mod neigh_sysctl;
 pub mod netlink;
+pub mod netns;
 pub mod packet;
-pub mod ping;
-pub mod ping6;
-#[path = "core/pneigh.rs"]
-pub mod pneigh;
 pub mod proc;
-pub mod raw;
-pub mod raw6;
 pub mod rtnl;
 pub mod skb;
 pub mod sock;
-#[path = "core/sock_lock.rs"]
-pub mod sock_lock;
-#[path = "core/sock_reuseport.rs"]
-pub mod sock_reuseport;
 pub mod sockcm;
 pub mod socket;
 pub mod syscall;
 pub mod sysctl;
 pub mod sysfs;
 pub mod tcp;
-pub mod tcp6;
+pub mod uapi;
 pub mod udp;
-pub mod udp6;
 pub mod unix;
 pub mod vdev;
 pub mod wmem;
 
-pub use device::{NetDevice, NetDeviceOps, NetDeviceStats};
+pub use device::NetDevice;
 pub use ethernet::EtherType;
-pub use ipv4::Ipv4Addr;
-pub use ipv6::Ipv6Addr;
-pub use skb::SkBuff;
+pub use inet::ipv4::Ipv4Addr;
+pub use inet6::ipv6::Ipv6Addr;
+pub use uapi::IpAddr;
 
 use crate::util::error::KernelError;
+
+/// Milliseconds on the monotonic clock (single shared network clock helper).
+#[inline]
+pub fn now_ms() -> u64 {
+    crate::time::monotonic_ns() / 1_000_000
+}
 
 /// May the network log another line (Linux net_ratelimit: one limit
 /// for all it says about packets)?
@@ -136,17 +106,17 @@ pub fn net_ratelimit() -> bool {
 
 /// Start the per-CPU softnet threads (after scheduling is enabled)
 pub fn start_threads() {
-    dev::softnet_init();
-    crate::ns::net::net_ns_start();
+    core::dev::softnet_init();
+    netns::net_ns_start();
     tcp::mem::start();
 }
 
 /// Initialize the network subsystem
 pub fn init() {
-    dev::net_dev_init();
+    core::dev::net_dev_init();
     netlink::init();
-    link_watch::init();
-    crate::ns::net::net_ns_init();
+    core::link_watch::init();
+    netns::net_ns_init();
     netlink::genetlink::init();
     ethtool::netlink::init();
     tcp::mem::init();
@@ -155,20 +125,21 @@ pub fn init() {
     tcp::tsq::init();
     udp::init();
     inet::frag::init();
-    arp::arp_init();
-    ndisc::ndisc_init();
+    inet6::frag::init();
+    inet::arp::arp_init();
+    inet6::ndisc::ndisc_init();
     // Protocol handlers by EtherType (Linux dev_add_pack puts each first)
-    static IP_PACKET_TYPE: dev::PacketType =
-        dev::PacketType::new(EtherType::Ipv4.to_be(), ipv4::ip_rcv);
-    static IPV6_PACKET_TYPE: dev::PacketType =
-        dev::PacketType::new(EtherType::Ipv6.to_be(), ipv6::ipv6_rcv);
-    static ARP_PACKET_TYPE: dev::PacketType =
-        dev::PacketType::new(EtherType::Arp.to_be(), arp::arp_rcv);
-    dev::dev_add_pack(&IP_PACKET_TYPE);
-    dev::dev_add_pack(&IPV6_PACKET_TYPE);
-    dev::dev_add_pack(&ARP_PACKET_TYPE);
+    static IP_PACKET_TYPE: core::dev::PacketType =
+        core::dev::PacketType::new(EtherType::Ipv4.to_be(), inet::ipv4::ip_rcv);
+    static IPV6_PACKET_TYPE: core::dev::PacketType =
+        core::dev::PacketType::new(EtherType::Ipv6.to_be(), inet6::ipv6::ipv6_rcv);
+    static ARP_PACKET_TYPE: core::dev::PacketType =
+        core::dev::PacketType::new(EtherType::Arp.to_be(), inet::arp::arp_rcv);
+    core::dev::dev_add_pack(&IP_PACKET_TYPE);
+    core::dev::dev_add_pack(&IPV6_PACKET_TYPE);
+    core::dev::dev_add_pack(&ARP_PACKET_TYPE);
     // AF_PACKET sees frames in both directions
-    dev::dev_add_tap(packet::tap);
+    core::dev::dev_add_tap(packet::tap);
 }
 
 /// A new physical device named from `template` ("eth%d"), with RTNL

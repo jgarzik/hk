@@ -41,7 +41,7 @@ use super::sched::{
 };
 use super::{might_sleep, spin};
 use crate::task::Task;
-use crate::task::percpu::SleepState;
+use crate::task::sched::SleepState;
 use crate::util::error::KernelError;
 use crate::util::list::{Link, List};
 
@@ -99,8 +99,8 @@ type WaitList = List<WaiterAdapter>;
 
 /// Construct `Mutex`'s internal leaf wait-list spinlock with its own
 /// dedicated lockdep class (never colliding with the owning `Mutex`'s class).
-const fn new_wait() -> spin::Mutex<WaitList> {
-    spin::Mutex::new(List::new())
+const fn new_wait() -> spin::Spinlock<WaitList> {
+    spin::Spinlock::new(List::new())
 }
 
 /// Sleeping mutual-exclusion lock
@@ -115,7 +115,7 @@ const fn new_wait() -> spin::Mutex<WaitList> {
 pub struct Mutex<T> {
     class: Class,
     owner: AtomicU64,
-    wait: spin::Mutex<WaitList>,
+    wait: spin::Spinlock<WaitList>,
     data: UnsafeCell<T>,
 }
 
@@ -152,24 +152,6 @@ impl<T> Mutex<T> {
             owner: AtomicU64::new(0),
             wait: new_wait(),
             data: UnsafeCell::new(v),
-        }
-    }
-
-    /// Initialize an unlocked mutex in place at `p`, letting `init_data` build
-    /// a large `T` directly in the destination without touching the stack.
-    ///
-    /// # Safety
-    /// `p` must be valid for writes and unshared, and `init_data` must
-    /// completely initialize the `T` at the pointer it is given.
-    #[track_caller]
-    pub unsafe fn init_at(p: *mut Self, init_data: impl FnOnce(*mut T)) {
-        // SAFETY: `p` is valid for writes and unshared (caller contract).
-        // `UnsafeCell::raw_get` avoids creating any reference to uninitialized `T`.
-        unsafe {
-            (&raw mut (*p).class).write(Class::caller());
-            (&raw mut (*p).owner).write(AtomicU64::new(0));
-            (&raw mut (*p).wait).write(new_wait());
-            init_data(UnsafeCell::raw_get(&raw const (*p).data));
         }
     }
 
@@ -403,18 +385,6 @@ impl<T> Mutex<T> {
     #[track_caller]
     pub fn lock(&self) -> MutexGuard<'_, T> {
         self.lock_raw();
-        MutexGuard {
-            m: self,
-            _not_send: PhantomData,
-        }
-    }
-
-    /// Acquire with an explicit lockdep nesting subclass (Linux
-    /// `mutex_lock_nested`).
-    #[track_caller]
-    pub fn lock_nested(&self, subclass: u8) -> MutexGuard<'_, T> {
-        let r = self.lock_wait(SleepState::Uninterruptible, subclass);
-        debug_assert!(r.is_ok());
         MutexGuard {
             m: self,
             _not_send: PhantomData,

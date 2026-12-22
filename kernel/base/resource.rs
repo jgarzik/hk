@@ -9,7 +9,7 @@
 //! The architecture claims the legacy ranges at boot (x86
 //! reserve_standard_io_resources).
 //!
-//! Locking: `IOPORT` is a spin RwLock leaf (Linux resource_lock), thread
+//! Locking: `IOPORT` is a spin SpinRwLock leaf (Linux resource_lock), thread
 //! context only; a new range is allocated before it is taken, and the
 //! tree is relinked or copied out under it, nothing allocated or freed
 //! there.
@@ -17,7 +17,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 
 bitflags::bitflags! {
@@ -35,6 +35,10 @@ struct Resource {
     start: u64,
     end: u64,
     name: &'static str,
+    #[cfg_attr(
+        all(target_arch = "aarch64", not(test)),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     flags: ResourceFlags,
     /// First sub-range; they are disjoint and by start
     child: Option<Box<Resource>>,
@@ -58,6 +62,10 @@ impl Resource {
     /// loop over __request_resource): into the first child it overlaps
     /// that is not busy and contains it, else among the children if it
     /// overlaps none; a busy overlap refuses it (handed back)
+    #[cfg_attr(
+        all(target_arch = "aarch64", not(test)),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     fn insert(&mut self, mut new: Box<Resource>) -> Result<(), Box<Resource>> {
         // Where, found by reading, then linked
         let (mut at, mut into) = (0, false);
@@ -90,6 +98,10 @@ impl Resource {
 
     /// The link to the `n`th child (`child` for 0); there are at least
     /// `n` children
+    #[cfg_attr(
+        all(target_arch = "aarch64", not(test)),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     fn link_at(&mut self, n: usize) -> &mut Option<Box<Resource>> {
         let mut link = &mut self.child;
         for _ in 0..n {
@@ -100,6 +112,10 @@ impl Resource {
 
     /// Unlink the busy range exactly [start, end] below this one (Linux
     /// __release_region)
+    #[cfg_attr(
+        all(target_arch = "aarch64", not(test)),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     fn remove(&mut self, start: u64, end: u64) -> Option<Box<Resource>> {
         let (mut at, mut exact) = (0, false);
         let mut cur = self.child.as_deref();
@@ -171,11 +187,12 @@ struct Line {
 impl Resource {}
 
 /// Linux ioport_resource
-static IOPORT: RwLock<Resource> = RwLock::new(Resource::root("PCI IO", 0xffff));
+static IOPORT: SpinRwLock<Resource> = SpinRwLock::new(Resource::root("PCI IO", 0xffff));
 
 /// Claim the I/O ports [start, start + n) for `name` (Linux
 /// request_region); EBUSY if a busy range overlaps them or they lie
 /// outside the root (Linux __request_region's NULL), ENOMEM
+#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub fn request_region(start: u64, n: u64, name: &'static str) -> Result<(), KernelError> {
     if n == 0 || start.checked_add(n - 1).is_none_or(|e| e > 0xffff) {
         return Err(KernelError::Busy);
@@ -195,6 +212,7 @@ pub fn request_region(start: u64, n: u64, name: &'static str) -> Result<(), Kern
 
 /// Give back the I/O ports [start, start + n) a [`request_region`]
 /// claimed (Linux release_region)
+#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub fn release_region(start: u64, n: u64) {
     let gone = IOPORT.write().remove(start, start + n - 1);
     drop(gone);

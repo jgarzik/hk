@@ -252,30 +252,42 @@ crate::pod!(Statx {
 
 // STATX mask bits - what fields caller wants / kernel provided
 /// Want/got stx_mode & S_IFMT
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const STATX_TYPE: u32 = 0x0001;
 /// Want/got stx_mode & ~S_IFMT
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const STATX_MODE: u32 = 0x0002;
 /// Want/got stx_nlink
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const STATX_NLINK: u32 = 0x0004;
 /// Want/got stx_uid
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const STATX_UID: u32 = 0x0008;
 /// Want/got stx_gid
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const STATX_GID: u32 = 0x0010;
 /// Want/got stx_atime
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const STATX_ATIME: u32 = 0x0020;
 /// Want/got stx_mtime
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const STATX_MTIME: u32 = 0x0040;
 /// Want/got stx_ctime
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const STATX_CTIME: u32 = 0x0080;
 /// Want/got stx_ino
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const STATX_INO: u32 = 0x0100;
 /// Want/got stx_size
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const STATX_SIZE: u32 = 0x0200;
 /// Want/got stx_blocks
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const STATX_BLOCKS: u32 = 0x0400;
 /// Basic stats - everything in normal stat struct
 pub const STATX_BASIC_STATS: u32 = 0x07ff;
 /// Want/got stx_btime
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const STATX_BTIME: u32 = 0x0800;
 /// Got stx_mnt_id
 pub const STATX_MNT_ID: u32 = 0x1000;
@@ -289,6 +301,7 @@ pub const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
 
 // AT_* flags used by statx
 /// Sync as stat (default)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const AT_STATX_SYNC_AS_STAT: i32 = 0x0000;
 /// Force sync
 pub const AT_STATX_FORCE_SYNC: i32 = 0x2000;

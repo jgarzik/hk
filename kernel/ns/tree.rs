@@ -441,7 +441,7 @@ impl Iterator for Walk {
 mod tests {
     use super::*;
     use crate::ns::inum::Inum;
-    use crate::ns::{INIT_USER_NS, INIT_UTS_NS, Namespace, UidGidMap};
+    use crate::ns::{INIT_USER_NS, INIT_UTS_NS, NsActive, UidGidMap};
     use alloc::vec::Vec;
 
     /// A user namespace below the initial one, listed
@@ -453,29 +453,11 @@ mod tests {
             level: 1,
             parent: Some(INIT_USER_NS.clone()),
             owner: 0,
-            group: 0,
             ns: NsCommon::new(Inum::alloc().unwrap()),
         })
         .unwrap();
         add(&NsRef::User(u.clone()), nodes);
         u
-    }
-
-    /// An active reference to a namespace (as an installed nsproxy's),
-    /// put as it drops, before the namespace's own
-    struct Held<T: Namespace>(Arc<T>);
-
-    impl<T: Namespace> core::ops::Deref for Held<T> {
-        type Target = Arc<T>;
-        fn deref(&self) -> &Arc<T> {
-            &self.0
-        }
-    }
-
-    impl<T: Namespace> Drop for Held<T> {
-        fn drop(&mut self) {
-            self.0.active_put();
-        }
     }
 
     /// A UTS namespace owned by `owner`, listed and not yet active
@@ -484,10 +466,8 @@ mod tests {
     }
 
     /// A UTS namespace owned by `owner`, listed, held active
-    fn uts_ns(owner: &Arc<UserNamespace>) -> Held<UtsNamespace> {
-        let n = new_uts_ns(owner);
-        n.active_get();
-        Held(n)
+    fn uts_ns(owner: &Arc<UserNamespace>) -> NsActive<UtsNamespace> {
+        NsActive::new_initial(new_uts_ns(owner))
     }
 
     fn ids(it: impl Iterator<Item = NsRef>) -> Vec<u64> {
@@ -516,7 +496,7 @@ mod tests {
         assert!(
             lookup(Tree::All, id)
                 .unwrap()
-                .ptr_eq(&NsRef::Uts(a.clone()))
+                .ptr_eq(&NsRef::Uts(a.passive().clone()))
         );
         assert!(lookup(Tree::Type(CLONE_NEWUTS), id).is_some());
         assert!(lookup(Tree::owned_by(&u), id).is_some());
@@ -586,19 +566,20 @@ mod tests {
         assert!(lookup(Tree::All, id).is_none());
         assert!(lookup(Tree::All, uid).is_none());
         assert!(walk(Tree::owned_by(&u)).next().is_none());
-        a.active_get();
+        let g1 = NsActive::new_initial(a.clone());
         assert!(lookup(Tree::All, id).is_some());
         assert!(lookup(Tree::Type(CLONE_NEWUSER), uid).is_some());
         // A second holder: the owner is not counted again
-        a.active_get();
-        a.active_put();
+        let g2 = g1.clone();
+        drop(g2);
         assert!(u.ns.is_active());
-        a.active_put();
+        drop(g1);
         assert!(!a.ns.is_active() && !u.ns.is_active());
         assert!(lookup(Tree::All, id).is_none());
         assert!(lookup_at(Tree::owned_by(&u), 0).is_none());
         // The initial ones are always active, never counted
-        INIT_UTS_NS.active_put();
+        let init_g = NsActive::new_initial(INIT_UTS_NS.clone());
+        drop(init_g);
         assert!(lookup(Tree::All, INIT_UTS_NS.ns.ns_id).is_some());
     }
 }

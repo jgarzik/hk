@@ -189,7 +189,7 @@ fn drop_releases_entries() {
 struct WNode {
     v: u32,
     link: Link,
-    list: *const crate::sync::spin::Mutex<WeakList<WNodeA>>,
+    list: *const crate::sync::Spinlock<WeakList<WNodeA>>,
 }
 crate::adapter!(WNodeA, WNode, link);
 // SAFETY: the tests use the list pointer only under its lock
@@ -211,7 +211,7 @@ impl Drop for WNode {
 
 #[test]
 fn weak_list_entries_leave_in_teardown() {
-    let l = crate::sync::spin::Mutex::new(WeakList::<WNodeA>::new());
+    let l = crate::sync::Spinlock::new(WeakList::<WNodeA>::new());
     let mk = |v| {
         Arc::new(WNode {
             v,

@@ -126,12 +126,11 @@ impl ScancodeDecoder {
 
 #[cfg(not(test))]
 mod ko {
-    use alloc::boxed::Box;
-    use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+    use alloc::sync::{Arc, Weak};
+    use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
     use hk_mod::drv_abi::HkInputId;
-    use hk_mod::err::{ENODEV, ModResult};
+    use hk_mod::err::{EBUSY, ENODEV, ModResult};
     use hk_mod::input::codes::{
         BUS_I8042, EV_KEY, EV_LED, EV_MSC, EV_REP, LED_CAPSL, LED_NUML, LED_SCROLLL, MSC_RAW,
         MSC_SCAN,
@@ -139,9 +138,9 @@ mod ko {
     use hk_mod::input::{InputDev, InputDevBuilder, InputDevOps};
     use hk_mod::ioport::{inb, outb};
     use hk_mod::irq::{IrqRegistration, IrqReturn};
-    use hk_mod::sync::{IrqSpinlock, udelay};
+    use hk_mod::sync::{IrqSpinlock, OnceSlot, udelay};
     use hk_mod::work::Work;
-    use hk_mod::{printkln, try_arc, try_box};
+    use hk_mod::{printkln, try_arc};
 
     use super::{ATKBD_KEYMAP_SIZE, ScancodeDecoder, TRANSLATED_KEYMAP};
 
@@ -184,7 +183,14 @@ mod ko {
         led_work: Arc<Work>,
     }
 
-    static STATE: AtomicPtr<AtkbdState> = AtomicPtr::new(core::ptr::null_mut());
+    impl Drop for AtkbdState {
+        fn drop(&mut self) {
+            self.shared.unloading.store(true, Ordering::Release);
+            drop(self.irq.take());
+            self.shared.input.unregister();
+            self.led_work.flush();
+        }
+    }
 
     fn wait_write() -> bool {
         for _ in 0..10_000 {
@@ -314,7 +320,7 @@ mod ko {
         }
     }
 
-    fn init_inner() -> ModResult<Box<AtkbdState>> {
+    fn atkbd_init() -> ModResult<AtkbdState> {
         if !i8042_init_port1() {
             return Err(ENODEV);
         }
@@ -357,20 +363,18 @@ mod ko {
             1,
         )?;
 
-        // Defer LED writes via SYSTEM_WQ using a pointer resolved through `STATE`
-        // once registered (flushed before `STATE` is cleared in `atkbd_exit`).
+        // Defer LED writes via SYSTEM_WQ using a Weak<AtkbdShared> published into
+        // a lock-free OnceSlot once `shared` exists (no Arc cycle; flushed in Drop).
+        let shared_slot: Arc<OnceSlot<Weak<AtkbdShared>>> = try_arc(OnceSlot::new())?;
+        let slot_for_work = Arc::clone(&shared_slot);
         let unloading_for_work = Arc::clone(&unloading_arc);
         let led_work = try_arc(Work::try_new(move || {
             if unloading_for_work.load(Ordering::Acquire) {
                 return;
             }
-            let p = STATE.load(Ordering::Acquire);
-            if p.is_null() {
-                return;
+            if let Some(sh) = slot_for_work.get().and_then(Weak::upgrade) {
+                write_leds(&sh);
             }
-            // SAFETY: `STATE` stays valid until after `led_work.flush()` in `atkbd_exit`.
-            let st = unsafe { &*p };
-            write_leds(&st.shared);
         })?)?;
 
         builder.set_ops(AtkbdLedOps {
@@ -393,6 +397,13 @@ mod ko {
                 return Err(e);
             }
         };
+
+        if shared_slot.set(Arc::downgrade(&shared)).is_err() {
+            shared.unloading.store(true, Ordering::Release);
+            shared.input.unregister();
+            led_work.flush();
+            return Err(EBUSY);
+        }
 
         let irq_shared = Arc::clone(&shared);
         let irq = match IrqRegistration::request(KBD_IRQ, move |_irq| {
@@ -454,53 +465,15 @@ mod ko {
             i8042_flush();
         }
 
+        // Re-queue initial LED sync now that `shared_slot` is published (in case
+        // VT LED sync fired while `shared_slot` was still empty during register).
+        let _ = led_work.queue_system();
         printkln!("atkbd: AT Translated Set 2 keyboard registered (i8042 IRQ 1)");
-        let led_work_flush = Arc::clone(&led_work);
-        let shared_cleanup = Arc::clone(&shared);
-        match try_box(AtkbdState {
+        Ok(AtkbdState {
             shared,
             irq: Some(irq),
             led_work,
-        }) {
-            Ok(b) => Ok(b),
-            Err(e) => {
-                shared_cleanup.unloading.store(true, Ordering::Release);
-                shared_cleanup.input.unregister();
-                led_work_flush.flush();
-                Err(e)
-            }
-        }
-    }
-
-    extern "C" fn atkbd_init() -> i32 {
-        match init_inner() {
-            Ok(st) => {
-                let led_work = Arc::clone(&st.led_work);
-                STATE.store(Box::into_raw(st), Ordering::Release);
-                // Re-queue initial LED sync now that `STATE` is published (in case
-                // VT LED sync fired while `STATE` was still null during register).
-                let _ = led_work.queue_system();
-                0
-            }
-            Err(e) => e,
-        }
-    }
-
-    extern "C" fn atkbd_exit() {
-        let p = STATE.load(Ordering::Acquire);
-        if p.is_null() {
-            return;
-        }
-        // SAFETY: `p` came from `Box::into_raw` in `atkbd_init`; exclusive in `mod_exit`.
-        let st = unsafe { &mut *p };
-        st.shared.unloading.store(true, Ordering::Release);
-        let irq = st.irq.take();
-        drop(irq);
-        st.shared.input.unregister();
-        st.led_work.flush();
-        STATE.store(core::ptr::null_mut(), Ordering::Release);
-        // SAFETY: `p` is no longer referenced by IRQ, InputDevOps, or LED work.
-        drop(unsafe { Box::from_raw(p) });
+        })
     }
 
     hk_mod::define_module! {
@@ -508,8 +481,8 @@ mod ko {
         license: "MIT",
         description: "AT/PS2 i8042 keyboard driver",
         alias: "acpi*:PNP0303:*",
+        state: AtkbdState,
         init: atkbd_init,
-        exit: Some(atkbd_exit),
     }
 }
 

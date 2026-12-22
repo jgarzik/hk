@@ -276,10 +276,10 @@ fn gp_kthread() {
 /// Start `rcu_gp` once the boot CPU's scheduler runs, before any other
 /// CPU's (Linux rcu_spawn_gp_kthread, an early_initcall before smp_init)
 pub fn start() {
-    match crate::task::kthread::kthread_run_prio(
+    match crate::task::kthread::kthread_run_class(
         "rcu_gp",
         None,
-        crate::task::PRIORITY_HIGH,
+        crate::task::KthreadClass::Rt,
         gp_kthread,
     ) {
         Ok(_) => STARTED.store(true, Ordering::Release),
@@ -577,23 +577,8 @@ impl<T> RcuOnceArc<T> {
         unsafe { p.as_ref() }
     }
 
-    /// A reference to the current version, if any
-    pub fn get(&self) -> Option<Arc<T>> {
-        let g = read_lock();
-        let a = self.read(&g).map(|v| {
-            let p = core::ptr::from_ref(v);
-            // SAFETY: `v` is borrowed from a version still allocated
-            // (`read`, `g` held), an `Arc::into_raw`, so its count is live
-            unsafe {
-                Arc::increment_strong_count(p);
-                Arc::from_raw(p)
-            }
-        });
-        drop(g);
-        a
-    }
-
     /// The cell holds nothing
+    #[cfg(test)]
     pub fn is_none(&self) -> bool {
         self.ptr.load(Ordering::Relaxed).is_null()
     }
@@ -1152,7 +1137,7 @@ fn rcuc(cpu: u32) {
             )
         });
         do_batch(d);
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
 }
 
@@ -1160,7 +1145,7 @@ fn rcuc(cpu: u32) {
 /// rcu_spawn_core_kthreads); callbacks queued before wait for it
 pub fn spawn_core_kthreads() {
     for cpu in 0..crate::cpu::nr_cpu_ids() {
-        if !crate::task::percpu::cpu_has_scheduler(cpu) {
+        if !crate::task::sched::cpu_has_scheduler(cpu) {
             continue;
         }
         let name = alloc::format!("rcuc/{}", cpu);

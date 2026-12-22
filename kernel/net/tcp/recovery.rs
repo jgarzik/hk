@@ -16,7 +16,7 @@
 //! 6937), after a timeout it slow-starts from one packet (CA_Loss).
 //! Reductions found spurious (timestamps, D-SACKs) are undone.
 
-use super::cb::{RTO_INIT, RTO_MIN, TcpCb, TcpState, Tmr, after, before, skb_mstamp_us};
+use super::cb::{RTO_INIT, RTO_MIN, Seq, TcpCb, TcpState, Tmr, skb_mstamp_us};
 use super::cong::{CaEvent, INFINITE_SSTHRESH};
 use super::timer::usecs_to_jiffies;
 use crate::net::mib::*;
@@ -82,7 +82,7 @@ pub struct Rack {
     /// Send time (us) and end of the most recently (re)sent packet
     /// s/acked (Linux rack.mstamp, rack.end_seq)
     pub mstamp: u64,
-    pub end_seq: u32,
+    pub end_seq: Seq,
     /// Its RTT, us (Linux rack.rtt_us)
     pub rtt_us: u64,
     /// The reordering window in min_rtt/4 steps, the recoveries it
@@ -101,7 +101,7 @@ impl Default for Rack {
     fn default() -> Self {
         Self {
             mstamp: 0,
-            end_seq: 0,
+            end_seq: Seq::ZERO,
             rtt_us: 0,
             reo_wnd_steps: 1,
             reo_wnd_persist: 0,
@@ -143,8 +143,8 @@ pub(super) fn seglen(skb: &SkBuff) -> u32 {
 
 impl TcpCb {
     /// Run `f` on the sent skb starting at `seq`
-    pub(super) fn rtx_with<R>(&mut self, seq: u32, f: impl FnOnce(&mut SkBuff) -> R) -> Option<R> {
-        let mut c = self.rtx.cursor_floor_mut(|s| !after(s.tcp().seq, seq));
+    pub(super) fn rtx_with<R>(&mut self, seq: Seq, f: impl FnOnce(&mut SkBuff) -> R) -> Option<R> {
+        let mut c = self.rtx.cursor_floor_mut(|s| s.tcp().seq.before_eq(seq));
         if c.current().is_none_or(|s| s.tcp().seq != seq) {
             return None;
         }
@@ -152,14 +152,14 @@ impl TcpCb {
     }
 
     /// The seq of the sent skb after the one starting at `seq`
-    pub(super) fn rtx_next(&mut self, seq: u32) -> Option<u32> {
-        let mut c = self.rtx.cursor_floor_mut(|s| !after(s.tcp().seq, seq));
+    pub(super) fn rtx_next(&mut self, seq: Seq) -> Option<Seq> {
+        let mut c = self.rtx.cursor_floor_mut(|s| s.tcp().seq.before_eq(seq));
         c.move_next();
         c.current().map(|s| s.tcp().seq)
     }
 
     /// The first sent skb's seq (Linux tcp_rtx_queue_head)
-    pub(super) fn rtx_head(&self) -> Option<u32> {
+    pub(super) fn rtx_head(&self) -> Option<Seq> {
         self.rtx.first().map(|s| s.tcp().seq)
     }
 
@@ -286,10 +286,10 @@ impl TcpCb {
 
     /// Linux tcp_verify_retransmit_hint: called before lost_out or
     /// retrans_out change on a new loss
-    fn verify_retransmit_hint(&mut self, seq: u32) {
+    fn verify_retransmit_hint(&mut self, seq: Seq) {
         let set = match self.rtx_hint {
             None => self.retrans_out >= self.lost_out,
-            Some(h) => before(seq, h),
+            Some(h) => seq.before(h),
         };
         if set {
             self.rtx_hint = Some(seq);
@@ -298,7 +298,7 @@ impl TcpCb {
 
     /// Linux tcp_mark_skb_lost: the skb at `seq` is lost (a lost
     /// retransmission too: it may go again)
-    pub(super) fn mark_skb_lost(&mut self, seq: u32) {
+    pub(super) fn mark_skb_lost(&mut self, seq: Seq) {
         let Some((sacked, pc)) = self.rtx_with(seq, |s| (s.tcp().sacked, s.tcp().pcount())) else {
             return;
         };
@@ -363,7 +363,7 @@ impl TcpCb {
         let new_recovery = self.ca_state < CaState::Recovery;
         self.timeout_mark_lost();
         if self.ca_state <= CaState::Disorder
-            || !after(self.high_seq, self.snd_una)
+            || self.high_seq.before_eq(self.snd_una)
             || (self.ca_state == CaState::Loss && self.live.retransmits.get() == 0)
         {
             self.prior_ssthresh = self.current_ssthresh();
@@ -431,7 +431,8 @@ impl TcpCb {
     /// tcp_tsopt_ecr_before)
     fn tsopt_ecr_before(&self, when: u64) -> bool {
         let ts = (when as u32).wrapping_add(self.ts_off);
-        self.rcv_tsecr.is_some_and(|e| e != 0 && before(e, ts))
+        self.rcv_tsecr
+            .is_some_and(|e| e != 0 && (e.wrapping_sub(ts) as i32) < 0)
     }
 
     /// Linux tcp_packet_delayed: nothing was retransmitted, or the echo
@@ -440,7 +441,7 @@ impl TcpCb {
         if let Some(t) = self.rtx_stamp {
             return self.tsopt_ecr_before(t);
         }
-        if !self.is_sack() && !before(self.snd_una, self.high_seq) {
+        if !self.is_sack() && self.snd_una.after_eq(self.high_seq) {
             return false;
         }
         self.state != TcpState::SynSent
@@ -557,7 +558,7 @@ impl TcpCb {
     }
 
     /// Linux tcp_try_undo_partial: a partial ACK of a delayed packet
-    fn try_undo_partial(&mut self, prior_snd_una: u32) -> bool {
+    fn try_undo_partial(&mut self, prior_snd_una: Seq) -> bool {
         if self.undo_marker.is_none() || !self.packet_delayed() {
             return false;
         }
@@ -577,13 +578,13 @@ impl TcpCb {
     /// Linux tcp_check_sack_reordering: data at `low_seq` arrived after
     /// higher data was SACKed: the reordering degree is at least that
     /// distance in segments
-    pub(super) fn check_sack_reordering(&mut self, low_seq: u32, ts: bool) {
+    pub(super) fn check_sack_reordering(&mut self, low_seq: Seq, ts: bool) {
         let mss = self.live.mss.get();
         let fack = self.highest_sack_seq();
-        if !before(low_seq, fack) {
+        if low_seq.after_eq(fack) {
             return;
         }
-        let metric = fack.wrapping_sub(low_seq);
+        let metric = fack.distance(low_seq);
         if mss != 0 && metric > self.reordering.saturating_mul(mss) {
             self.reordering = metric.div_ceil(mss).min(self.cfg.max_reordering);
         }
@@ -596,7 +597,7 @@ impl TcpCb {
     }
 
     /// Linux tcp_highest_sack_seq
-    pub(super) fn highest_sack_seq(&self) -> u32 {
+    pub(super) fn highest_sack_seq(&self) -> Seq {
         if self.sacked_out == 0 {
             return self.snd_una;
         }
@@ -709,7 +710,7 @@ impl TcpCb {
     /// data is recovered or found spurious (F-RTO, RFC 5682 3.1, or the
     /// timestamp echo); else it retransmits more
     fn process_loss(&mut self, flg: u32, num_dupack: u32, rexmit: &mut Rexmit) {
-        let recovered = !before(self.snd_una, self.high_seq);
+        let recovered = self.snd_una.after_eq(self.high_seq);
         if flg & flag::SND_UNA_ADVANCED != 0 && self.try_undo_loss(false) {
             return;
         }
@@ -719,7 +720,7 @@ impl TcpCb {
             if flg & flag::ORIG_SACK_ACKED != 0 && self.try_undo_loss(true) {
                 return;
             }
-            if after(self.snd_max, self.high_seq) {
+            if self.snd_max.after(self.high_seq) {
                 // Step 3.a: the loss was real
                 if flg & flag::DATA_SACKED != 0 || num_dupack != 0 {
                     self.frto = false;
@@ -728,8 +729,8 @@ impl TcpCb {
                 self.high_seq = self.snd_max;
                 // Step 2.b: send new data (once cwnd is updated in
                 // tcp_ack), else the conventional recovery
-                let wnd_end = self.snd_una.wrapping_add(self.snd_wnd);
-                if !self.wq.is_empty() && after(wnd_end, self.snd_max) {
+                let wnd_end = self.snd_una + self.snd_wnd;
+                if !self.wq.is_empty() && wnd_end.after(self.snd_max) {
                     *rexmit = Rexmit::New;
                     return;
                 }
@@ -741,7 +742,7 @@ impl TcpCb {
             return;
         }
         if self.is_reno() {
-            if after(self.snd_max, self.high_seq) && num_dupack != 0 {
+            if self.snd_max.after(self.high_seq) && num_dupack != 0 {
                 self.add_reno_sack(num_dupack);
             } else if flg & flag::SND_UNA_ADVANCED != 0 {
                 self.reset_reno_sack();
@@ -805,7 +806,7 @@ impl TcpCb {
     /// retransmit; the window itself changes in `cong_control`
     pub(super) fn fastretrans_alert(
         &mut self,
-        prior_snd_una: u32,
+        prior_snd_una: Seq,
         num_dupack: u32,
         flg: &mut u32,
         rexmit: &mut Rexmit,
@@ -822,7 +823,7 @@ impl TcpCb {
         // D. State exit when high_seq is acked
         if self.ca_state == CaState::Open {
             self.rtx_stamp = None;
-        } else if !before(self.snd_una, self.high_seq) {
+        } else if self.snd_una.after_eq(self.high_seq) {
             match self.ca_state {
                 CaState::Cwr => {
                     if self.snd_una != self.high_seq {
@@ -930,7 +931,7 @@ impl TcpCb {
 
     /// Linux tcp_cong_control (no cong_control op): PRR while reducing,
     /// else the algorithm's growth for the packets delivered up to `ack`
-    pub(super) fn cong_control(&mut self, ack: u32, acked_sacked: u32, losses: u32, f: u32) {
+    pub(super) fn cong_control(&mut self, ack: Seq, acked_sacked: u32, losses: u32, f: u32) {
         if self.in_cwnd_reduction() {
             self.cwnd_reduction(acked_sacked, losses, f);
         } else if self.may_raise_cwnd(f) {
@@ -964,7 +965,7 @@ impl TcpCb {
         }
         if rexmit == Rexmit::New {
             self.xmit(self.clock, super::output::Push::NagleOff, out);
-            if after(self.snd_max, self.high_seq) {
+            if self.snd_max.after(self.high_seq) {
                 return;
             }
             self.frto = false;
@@ -1016,7 +1017,7 @@ impl TcpCb {
     /// Linux tcp_rack_advance: the most recently (re)sent packet
     /// s/acked; a retransmission acked sooner than min_rtt is ambiguous
     /// and skipped
-    pub(super) fn rack_advance(&mut self, sacked: u8, end_seq: u32, xmit: u64) {
+    pub(super) fn rack_advance(&mut self, sacked: u8, end_seq: Seq, xmit: u64) {
         let rtt = self.tcp_mstamp.saturating_sub(xmit);
         if rtt < self.min_rtt() && sacked & tag::RETRANS != 0 {
             return;
@@ -1142,7 +1143,7 @@ impl TcpCb {
         if self.cfg.recovery & RACK_STATIC_REO_WND != 0 {
             return;
         }
-        if before(pd, self.rack.last_delivered) {
+        if (pd.wrapping_sub(self.rack.last_delivered) as i32) < 0 {
             self.rack.dsack_seen = false;
         }
         if self.rack.dsack_seen {
@@ -1215,10 +1216,10 @@ impl TcpCb {
     fn loss_probe(&mut self, now: u64, out: &mut super::cb::Out) -> bool {
         self.tlp_retrans = false;
         let mss = self.cur_mss();
-        let wnd_end = self.snd_una.wrapping_add(self.snd_wnd);
+        let wnd_end = self.snd_una + self.snd_wnd;
         if let Some(head) = self.wq.front() {
             let len = (head.len() as u32).min(mss);
-            if !after(self.snd_nxt.wrapping_add(len), wnd_end) {
+            if (self.snd_nxt + len).before_eq(wnd_end) {
                 let pc = self.packets_out;
                 self.xmit(now, super::output::Push::Tlp, out);
                 return self.packets_out > pc;
@@ -1254,18 +1255,18 @@ impl TcpCb {
     /// Linux tcp_process_tlp_ack: ACKs during a probe episode; one
     /// beyond it after a retransmitted probe means a loss repaired by
     /// the probe: reduce the window once (CWR)
-    pub(super) fn process_tlp_ack(&mut self, ack: u32, f: u32) {
+    pub(super) fn process_tlp_ack(&mut self, ack: Seq, f: u32) {
         let Some(h) = self.tlp_high_seq else {
             return;
         };
-        if before(ack, h) {
+        if ack.before(h) {
             return;
         }
         if !self.tlp_retrans || f & flag::DSACK_TLP != 0 {
             // New data probed, or the original and the probe both
             // arrived: no loss
             self.tlp_high_seq = None;
-        } else if after(ack, h) {
+        } else if ack.after(h) {
             self.init_cwnd_reduction();
             self.set_ca_state(CaState::Cwr);
             self.end_cwnd_reduction();

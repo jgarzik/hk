@@ -8,7 +8,7 @@ pub(super) fn run(check: &mut dyn FnMut(&str, bool, u64)) {
     // init namespace belongs to userspace): bring lo up (127.0.0.1/8
     // appears, like Linux), add 192.0.2.1/24 on it, ping both. Request
     // and reply travel xmit -> netif_rx backlog -> softnet -> icmp_rcv.
-    use crate::net::icmp;
+    use crate::net::inet::icmp;
     use crate::net::inet::ifaddr::{InIfaddr, inet_insert_ifa};
     use crate::net::netlink::NlInfo;
     use crate::net::{Ipv4Addr, device::flags::IFF_UP, rtnl};
@@ -44,10 +44,12 @@ pub(super) fn run(check: &mut dyn FnMut(&str, bool, u64)) {
             if let Some(lo) = net.loopback().map(|l| alloc::sync::Arc::downgrade(&l)) {
                 // A Fast Open cookie under its key, which a later
                 // namespace at its address would have too
+                use crate::net::IpAddr;
                 use crate::net::tcp::metrics;
                 let key = metrics::Key::of(&net);
-                metrics::cache_set(key, extra, extra, 1460, None, false, 0, 0);
-                let cached = || metrics::cache_get(key, extra, extra, 0).0;
+                let extra_ip = IpAddr::V4(extra);
+                metrics::cache_set(key, extra_ip, extra_ip, 1460, None, false, 0, 0);
+                let cached = || metrics::cache_get(key, extra_ip, extra_ip, 0).0;
                 check("netns_tfo_cached", cached() == 1460, u64::from(cached()));
                 drop(net);
                 // Unregistered and freed: its neighbour entries, addresses

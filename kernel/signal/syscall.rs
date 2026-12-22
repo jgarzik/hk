@@ -16,9 +16,9 @@ use crate::signal::{
     dequeue_signal, get_task_sighand, kill_pgrp, proc_target, send_group_signal, send_sig_info,
     si_code, ss_flags, with_task_signal_state,
 };
-use crate::task::percpu::{current, current_tid, get_all_pids};
+use crate::task::current::{current, current_tid, get_all_pids};
 use crate::task::tasklist::TaskRef;
-use crate::time::time_syscall::LinuxTimespec;
+use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
@@ -200,15 +200,18 @@ fn group_target(pid: u64, sig: KillSig) -> KernelResult<TaskRef> {
 pub(crate) struct Sender {
     tgid: u64,
     sid: u64,
-    cred: crate::task::Cred,
+    uid: crate::task::Uid,
+    euid: crate::task::Uid,
 }
 
 impl Sender {
     pub(crate) fn current() -> Self {
+        let (uid, euid) = crate::task::with_current_cred(|c| (c.uid, c.euid));
         Self {
-            tgid: crate::task::percpu::current_pid(),
-            sid: crate::task::percpu::current_sid(),
-            cred: crate::task::current_cred(),
+            tgid: crate::task::current::current_pid(),
+            sid: crate::task::current::current_sid(),
+            uid,
+            euid,
         }
     }
 
@@ -226,9 +229,9 @@ impl Sender {
             return Ok(());
         }
         let g = crate::sync::rcu::read_lock();
-        let c = &self.cred;
         let tc = t.cred_rcu(&g);
-        if c.euid == tc.suid || c.euid == tc.uid || c.uid == tc.suid || c.uid == tc.uid {
+        if self.euid == tc.suid || self.euid == tc.uid || self.uid == tc.suid || self.uid == tc.uid
+        {
             return Ok(());
         }
         if sig == Some(SIGCONT) && self.sid == t.sid(&g) {
@@ -300,15 +303,16 @@ fn user_thread_send(
 /// What tkill and tgkill send: SI_TKILL from the caller's process and
 /// real uid (Linux prepare_kill_siginfo, PIDTYPE_PID)
 fn tkill_info(sig: Signal) -> SendInfo {
-    let pid = crate::task::pid::vnr(crate::task::percpu::current_pid()) as i32;
-    let uid = crate::task::current_cred().uid;
+    let pid = crate::task::pid::vnr(crate::task::current::current_pid()) as i32;
+    let uid = crate::task::current_uid().raw();
     SendInfo::Info(SigInfo::kill(sig, si_code::SI_TKILL, pid, uid))
 }
 
 /// kill(pid, sig): `pid` > 0 a process, 0 the caller's process group,
 /// -1 every process it may signal but init, < -1 the group -pid; signal
 /// 0 only checks
-pub fn sys_kill(pid: i64, sig: u32) -> KernelResult<()> {
+pub fn sys_kill(pid: i32, sig: u32) -> KernelResult<()> {
+    let pid = i64::from(pid);
     let sig = kill_sig(sig);
     // Numbers are the caller's (Linux find_vpid): none it sees is ESRCH
     let vpid = |nr: u64| crate::task::pid::from_vnr(nr).ok_or(KernelError::NoProcess);
@@ -360,7 +364,9 @@ fn kill_all(sig: KillSig) -> KernelResult<()> {
 }
 
 /// tgkill(tgid, tid, sig): a signal to thread `tid` of process `tgid`
-pub fn sys_tgkill(tgid: i64, tid: i64, sig: u32) -> KernelResult<()> {
+pub fn sys_tgkill(tgid: i32, tid: i32, sig: u32) -> KernelResult<()> {
+    let tgid = i64::from(tgid);
+    let tid = i64::from(tid);
     if tid <= 0 || tgid <= 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -368,7 +374,8 @@ pub fn sys_tgkill(tgid: i64, tid: i64, sig: u32) -> KernelResult<()> {
 }
 
 /// tkill(tid, sig): tgkill without the process check (deprecated)
-pub fn sys_tkill(tid: i64, sig: u32) -> KernelResult<()> {
+pub fn sys_tkill(tid: i32, sig: u32) -> KernelResult<()> {
+    let tid = i64::from(tid);
     if tid <= 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -377,7 +384,8 @@ pub fn sys_tkill(tid: i64, sig: u32) -> KernelResult<()> {
 
 /// rt_sigqueueinfo(pid, sig, uinfo): a signal with caller-made info to
 /// a process; the info is read first, the number checked last (Linux)
-pub fn sys_rt_sigqueueinfo(pid: i64, sig: u32, uinfo: UserPtr<UserSigInfo>) -> KernelResult<()> {
+pub fn sys_rt_sigqueueinfo(pid: i32, sig: u32, uinfo: UserPtr<UserSigInfo>) -> KernelResult<()> {
+    let pid = i64::from(pid);
     let info = read_info(uinfo, sig)?;
 
     // Security check (Linux kernel/signal.c do_rt_sigqueueinfo): si_code
@@ -393,11 +401,13 @@ pub fn sys_rt_sigqueueinfo(pid: i64, sig: u32, uinfo: UserPtr<UserSigInfo>) -> K
 
 /// rt_tgsigqueueinfo(tgid, tid, sig, uinfo): the same to one thread
 pub fn sys_rt_tgsigqueueinfo(
-    tgid: i64,
-    tid: i64,
+    tgid: i32,
+    tid: i32,
     sig: u32,
     uinfo: UserPtr<UserSigInfo>,
 ) -> KernelResult<()> {
+    let tgid = i64::from(tgid);
+    let tid = i64::from(tid);
     let info = read_info(uinfo, sig)?;
     if tid <= 0 || tgid <= 0 {
         return Err(KernelError::InvalidArgument);
@@ -438,7 +448,7 @@ pub fn sys_rt_sigsuspend(mask: UserPtr<u64>, sigsetsize: u64) -> KernelResult<()
 
 /// Sleep interruptibly until a signal is deliverable
 fn wait_for_signal() {
-    use crate::task::percpu::{SleepState, schedule, set_current_state};
+    use crate::task::sched::{SleepState, schedule, set_current_state};
     loop {
         set_current_state(SleepState::Interruptible);
         if crate::sync::waitqueue::signal_pending() {
@@ -484,11 +494,9 @@ pub fn sys_rt_sigtimedwait(
         return Err(KernelError::InvalidArgument);
     }
     let wait_set = SigSet::from_bits(set.read()?);
-    let timeout_ns = if uts.is_null() {
-        None // Infinite wait
-    } else {
-        Some(uts.read()?.to_ns()?)
-    };
+    let timeout_ns = LinuxTimespec::read_user_opt(uts)?
+        .map(|ts| ts.to_duration_ns())
+        .transpose()?;
 
     let me = current();
 
@@ -505,7 +513,8 @@ pub fn sys_rt_sigtimedwait(
             st.blocked = old.subtract(&mask);
             old
         });
-        let deadline = timeout_ns.map(|ns| crate::time::monotonic_ns().saturating_add(ns));
+        let deadline =
+            timeout_ns.map(|ns| crate::time::deadline_after(crate::time::monotonic_ns(), ns));
         sleep_until_signal(deadline);
         if let Some(old) = saved {
             with_task_signal_state(&me, |st| {
@@ -535,26 +544,19 @@ pub fn sys_rt_sigtimedwait(
 /// Sleep interruptibly until a signal is deliverable or the
 /// CLOCK_MONOTONIC `deadline` (ns) passes
 fn sleep_until_signal(deadline: Option<u64>) {
-    use crate::task::percpu::{SleepState, set_current_state};
-    use crate::time::hrtimer::{HrClock, schedule_hrtimeout};
-    loop {
-        set_current_state(SleepState::Interruptible);
-        if crate::sync::waitqueue::signal_pending_run_work() {
-            break;
-        }
-        if deadline.is_some_and(|d| crate::time::monotonic_ns() >= d) {
-            break;
-        }
-        schedule_hrtimeout(deadline, HrClock::Monotonic);
-    }
-    set_current_state(SleepState::Running);
+    let _ = crate::time::hrtimer::sleep_until_woken(
+        || false,
+        deadline,
+        crate::time::hrtimer::HrClock::Monotonic,
+        crate::task::sched::SleepState::Interruptible,
+    );
 }
 
 /// sigaltstack(ss, oss): set and/or read the alternate signal stack;
 /// either pointer may be NULL
 pub fn sys_sigaltstack(ss: UserPtr<UserStack>, oss: UserPtr<UserStack>) -> KernelResult<()> {
     // Get current user stack pointer to check if on signal stack
-    let user_sp = crate::task::percpu::current_pt_regs().sp();
+    let user_sp = crate::task::current::current_pt_regs().sp();
     // Read the new stack before locking the signal state (Linux
     // copy_from_user, then do_sigaltstack, then copy_to_user)
     let new = if ss.is_null() { None } else { Some(ss.read()?) };

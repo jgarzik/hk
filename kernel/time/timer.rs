@@ -2,7 +2,7 @@
 //!
 //! A [`TimerList`] (Linux timer_list) is embedded in its owner, pinned
 //! (a static, a heap object, or the stack of a sleeper), and fires at a
-//! jiffy (`task::percpu::get_ticks`, TICK_MS = 10 ms), optionally not
+//! jiffy (`task::sched::get_ticks`, TICK_MS = 10 ms), optionally not
 //! before a CLOCK_MONOTONIC instant (`mod_timer_ns`). Each CPU has two
 //! bases, each a 64-slot hashed wheel:
 //! - HARD: callbacks run in that CPU's tick interrupt, with interrupts
@@ -41,7 +41,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering
 
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{IrqSpinlock, LockedCell};
-use crate::task::percpu::{TICK_NS, get_ticks};
+use crate::task::sched::{TICK_NS, get_ticks};
 use crate::util::list::{Link, List};
 
 /// A timer callback (Linux timer_list.function); the owner is reached
@@ -208,7 +208,7 @@ impl TimerList {
             if w.detach(self) {
                 detached += 1;
             }
-            if w.running != me || w.runner == crate::task::percpu::current_tid() {
+            if w.running != me || w.runner == crate::task::current::current_tid() {
                 return detached;
             }
             drop(w);
@@ -385,7 +385,7 @@ impl TimerBase {
             // under the lock, the lock dropped for the callback, cleared
             // once it is taken again
             w.running = p.addr();
-            w.runner = crate::task::percpu::current_tid();
+            w.runner = crate::task::current::current_tid();
             drop(w);
             // `t` may be freed by its callback: not touched after it
             (t.func)(t);
@@ -464,7 +464,7 @@ fn ktimers(cpu: u32) {
         crate::time::hrtimer::run_soft(cpu);
         // A scheduling point between passes: callbacks due again at
         // once cannot keep this CPU's tasks off it
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
 }
 
@@ -485,17 +485,55 @@ pub fn wait_soft(cpu: u32, cond: impl FnMut() -> bool) {
     BASES.get(cpu)[1].sync_wq.wait_event(cond);
 }
 
+/// Host unit-test serialization guard for [`run_soft_at_for_test`].
+#[cfg(test)]
+pub(crate) static TEST_SOFT_TIMER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Test helper: run due SOFT timers on `cpu` as if the clock were at
+/// `(now_ticks, now_ns)`, without permanently advancing the wheel cursor
+/// `clk` past unrelated timers. Returns the number of callbacks executed.
+#[cfg(test)]
+pub fn run_soft_at_for_test(cpu: u32, now_ticks: u64, now_ns: u64) -> usize {
+    let soft = &BASES.get(cpu)[1];
+    let mut ran = 0usize;
+    let mut w = soft.wheel.lock();
+    for _ in 0..MAX_RUN {
+        let found = w.slots.as_ref().and_then(|slots| {
+            slots.iter().find_map(|list| {
+                list.iter()
+                    .find(|t| {
+                        let p = w.pos(t);
+                        p.expires <= now_ticks && (p.not_before == 0 || p.not_before <= now_ns)
+                    })
+                    .map(core::ptr::from_ref::<TimerList>)
+            })
+        });
+        let Some(p) = found else { break };
+        // SAFETY: a pending timer is live (its drop unlinks it).
+        let t = unsafe { &*p };
+        w.detach(t);
+        w.running = p.addr();
+        w.runner = crate::task::current::current_tid();
+        drop(w);
+        (t.func)(t);
+        ran += 1;
+        w = soft.wheel.lock();
+        w.running = 0;
+    }
+    ran
+}
+
 /// Start `ktimers/N` on every CPU with a scheduler
 pub fn start_ktimers() {
     for cpu in 0..crate::cpu::nr_cpu_ids() {
-        if !crate::task::percpu::cpu_has_scheduler(cpu) {
+        if !crate::task::sched::cpu_has_scheduler(cpu) {
             continue;
         }
         let name = alloc::format!("ktimers/{}", cpu);
-        if let Err(e) = crate::task::kthread::kthread_run_prio(
+        if let Err(e) = crate::task::kthread::kthread_run_class(
             &name,
             Some(cpu),
-            crate::task::PRIORITY_HIGH,
+            crate::task::KthreadClass::Rt,
             move || ktimers(cpu),
         ) {
             crate::printkln!("timer: cannot start {}: {:?}", name, e);
@@ -687,12 +725,12 @@ pub fn selftest() -> bool {
 ///
 /// The callback must call [`Alarm::fired`] before it scans its state and
 /// then re-arm for the earliest remaining deadline, so a deadline set
-/// concurrently is never lost. Locking: `st` is a `crate::sync::spin::Mutex`
+/// concurrently is never lost. Locking: `st` is a `crate::sync::Spinlock`
 /// taken in thread context only and held across arming (-> the timer
 /// base's IrqSpinlock); the callback runs in `ktimers/N`.
 pub struct Alarm {
     /// Armed deadline (ns; u64::MAX: none)
-    st: crate::sync::spin::Mutex<u64>,
+    st: crate::sync::Spinlock<u64>,
     timer: TimerList,
     cb: fn(u64),
 }
@@ -700,7 +738,7 @@ pub struct Alarm {
 impl Alarm {
     pub const fn new(cb: fn(u64)) -> Self {
         Self {
-            st: crate::sync::spin::Mutex::new(u64::MAX),
+            st: crate::sync::Spinlock::new(u64::MAX),
             timer: TimerList::new(alarm_fire, 0),
             cb,
         }

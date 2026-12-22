@@ -82,18 +82,26 @@ pub mod ad {
     pub const PROTOCOL: u32 = 0;
     pub const PKTTYPE: u32 = 4;
     pub const IFINDEX: u32 = 8;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const NLATTR: u32 = 12;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const NLATTR_NEST: u32 = 16;
     pub const MARK: u32 = 20;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const QUEUE: u32 = 24;
     pub const HATYPE: u32 = 28;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const RXHASH: u32 = 32;
     pub const CPU: u32 = 36;
     pub const ALU_XOR_X: u32 = 40;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const VLAN_TAG: u32 = 44;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const VLAN_TAG_PRESENT: u32 = 48;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const PAY_OFFSET: u32 = 52;
     pub const RANDOM: u32 = 56;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const VLAN_TPID: u32 = 60;
 }
 
@@ -118,7 +126,7 @@ impl Insn {
     }
 
     /// Encode it as user space gave it
-    pub fn to_bytes(&self) -> [u8; 8] {
+    pub fn to_bytes(self) -> [u8; 8] {
         let (c, k) = (self.code.to_ne_bytes(), self.k.to_ne_bytes());
         [c[0], c[1], self.jt, self.jf, k[0], k[1], k[2], k[3]]
     }
@@ -141,6 +149,13 @@ pub trait Env {
         0
     }
     /// Native-endian context word at offset `k` (LDX_W_ABS)
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by classic BPF interpreter in tests and implemented by seccomp::filter"
+        )
+    )]
     fn word(&self, k: u32) -> Option<u32> {
         let _ = k;
         None
@@ -282,6 +297,7 @@ pub fn check(insns: &[Insn]) -> Result<(), KernelError> {
 // Interpreter
 // ============================================================================
 
+#[cfg(test)]
 fn size_of(code: u16) -> usize {
     match code & 0x18 {
         W => 4,
@@ -290,6 +306,7 @@ fn size_of(code: u16) -> usize {
     }
 }
 
+#[cfg(test)]
 fn alu(op: u16, a: u32, v: u32) -> Option<u32> {
     Some(match op {
         ADD => a.wrapping_add(v),
@@ -306,6 +323,7 @@ fn alu(op: u16, a: u32, v: u32) -> Option<u32> {
     })
 }
 
+#[cfg(test)]
 fn jump(op: u16, a: u32, v: u32) -> bool {
     match op {
         JEQ => a == v,
@@ -316,6 +334,7 @@ fn jump(op: u16, a: u32, v: u32) -> bool {
 }
 
 /// LD|ABS at `k`: an ancillary value or a packet load
+#[cfg(test)]
 fn ld_abs<E: Env>(env: &E, code: u16, k: u32, a: u32, x: u32) -> Option<u32> {
     if anc_known(k) {
         let ad = k.wrapping_sub(SKF_AD_OFF as u32);
@@ -329,6 +348,7 @@ fn ld_abs<E: Env>(env: &E, code: u16, k: u32, a: u32, x: u32) -> Option<u32> {
 }
 
 /// What one instruction does to the program counter
+#[cfg(test)]
 enum Step {
     Next,
     Skip(usize),
@@ -336,6 +356,7 @@ enum Step {
 }
 
 /// A, X and the scratch memory
+#[cfg(test)]
 #[derive(Default)]
 struct Machine {
     a: u32,
@@ -343,6 +364,7 @@ struct Machine {
     mem: [u32; BPF_MEMWORDS as usize],
 }
 
+#[cfg(test)]
 impl Machine {
     /// Execute `f`; None for a failed load or a division by zero
     fn exec<E: Env>(&mut self, f: &Insn, env: &E) -> Option<Step> {
@@ -386,6 +408,7 @@ impl Machine {
 }
 
 /// Run a checked program: its return value, 0 on a failed load
+#[cfg(test)]
 pub fn run<E: Env>(insns: &[Insn], env: &E) -> u32 {
     let mut m = Machine::default();
     let mut pc = 0;

@@ -16,17 +16,20 @@ use core::marker::PhantomPinned;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use crate::ipc::util::{
-    IPC_PERM_READ, IPC_PERM_WRITE, IpcObject, IpcOps, KernIpcPerm, ipc_checkperm, ipcget,
+    IPC_PERM_READ, IPC_PERM_WRITE, IpcObject, IpcOps, KernIpcPerm, StatKind, ipc_checkperm, ipcget,
 };
 use crate::ipc::{
-    IPC_64, IPC_NOWAIT, IPC_RMID, IPC_SET, IPC_STAT, IpcNamespace, Sembuf, Semid64Ds,
+    IPC_64, IPC_INFO, IPC_NOWAIT, IPC_RMID, IPC_SET, IPC_STAT, IpcNamespace, Sembuf, Semid64Ds,
     current_ipc_ns,
 };
-use crate::sync::spin::Mutex;
-use crate::task::Task;
-use crate::task::percpu::current_pid;
-use crate::task::wake_q::WakeQ;
-use crate::time::TIMEKEEPER;
+use crate::sync::Spinlock;
+use crate::task::current::current_pid;
+use crate::task::sched::SleepState;
+use crate::task::sched::wake_q::WakeQ;
+use crate::task::{Cred, Gid, Task, Uid};
+use crate::time::hrtimer::{HrClock, WakeReason, sleep_until_woken};
+use crate::time::uapi::LinuxTimespec;
+use crate::time::{ClockId, TIMEKEEPER};
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -56,6 +59,38 @@ pub const SEM_STAT_ANY: i32 = 20;
 
 /// Maximum semaphore value
 pub const SEMVMX: i32 = 32767;
+/// Legacy `SEMUSZ` (`sizeof(struct sem_undo)` in Linux uapi)
+const SEMUSZ: i32 = 20;
+
+/// Semaphore limits and usage summary (Linux `struct seminfo` for
+/// `IPC_INFO` / `SEM_INFO`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SemInfo {
+    pub semmap: i32,
+    pub semmni: i32,
+    pub semmns: i32,
+    pub semmnu: i32,
+    pub semmsl: i32,
+    pub semopm: i32,
+    pub semume: i32,
+    pub semusz: i32,
+    pub semvmx: i32,
+    pub semaem: i32,
+}
+crate::pod!(SemInfo {
+    semmap,
+    semmni,
+    semmns,
+    semmnu,
+    semmsl,
+    semopm,
+    semume,
+    semusz,
+    semvmx,
+    semaem
+});
+const _: () = assert!(core::mem::size_of::<SemInfo>() == 40);
 
 // ============================================================================
 // Semaphore Structures and locking (Linux ipc/sem.c sem_lock)
@@ -208,7 +243,7 @@ impl PerSem {
 
 /// A semaphore and its lock; `data` is reached only through `SemLock`
 struct SemSlot {
-    lock: Mutex<()>,
+    lock: Spinlock<()>,
     data: UnsafeCell<PerSem>,
 }
 
@@ -226,8 +261,6 @@ struct GlobalState {
     pending_const: List<QueueA>,
     /// Multi-operation waiters queued (Linux complex_count)
     complex_count: usize,
-    /// Last change time
-    ctime: i64,
     /// The undo structures of this array (Linux sma->list_id)
     list_id: ArcList<UndoIdA>,
 }
@@ -241,7 +274,7 @@ pub struct SemArray {
     /// The semaphores
     sems: Vec<SemSlot>,
     /// Linux sem_perm.lock
-    global: Mutex<GlobalState>,
+    global: Spinlock<GlobalState>,
     /// Complex mode (Linux use_global_lock): written under `global`,
     /// read by the single-operation fast path without it
     use_global_lock: AtomicU32,
@@ -262,11 +295,11 @@ enum SemLock<'a> {
     One {
         arr: &'a SemArray,
         n: usize,
-        _g: crate::sync::spin::MutexGuard<'a, ()>,
+        _g: crate::sync::SpinlockGuard<'a, ()>,
     },
     All {
         arr: &'a SemArray,
-        g: crate::sync::spin::MutexGuard<'a, GlobalState>,
+        g: crate::sync::SpinlockGuard<'a, GlobalState>,
     },
 }
 
@@ -657,7 +690,7 @@ impl SemArray {
     pub fn new(key: i32, nsems: u32, mode: u16, ns: Arc<IpcNamespace>) -> KernelResult<Arc<Self>> {
         let sems = (0..nsems)
             .map(|_| SemSlot {
-                lock: Mutex::new(()),
+                lock: Spinlock::new(()),
                 data: UnsafeCell::new(PerSem::new()),
             })
             .collect();
@@ -665,11 +698,10 @@ impl SemArray {
             perm: KernIpcPerm::new(key, mode),
             nsems,
             sems,
-            global: Mutex::new(GlobalState {
+            global: Spinlock::new(GlobalState {
                 pending_alter: List::new(),
                 pending_const: List::new(),
                 complex_count: 0,
-                ctime: current_time_secs(),
                 list_id: ArcList::new(),
             }),
             use_global_lock: AtomicU32::new(0),
@@ -747,12 +779,11 @@ impl SemArray {
 
     /// Fill semid64_ds structure for IPC_STAT (complex mode)
     fn fill_semid64_ds(&self, l: &mut SemLock<'_>, ds: &mut Semid64Ds) {
-        self.perm.fill_ipc64_perm(&mut ds.sem_perm);
+        ds.sem_ctime = self.perm.fill_ipc64_perm(&mut ds.sem_perm);
         ds.sem_otime = (0..self.nsems as usize)
             .map(|i| l.sem(i).otime)
             .max()
             .unwrap_or(0);
-        ds.sem_ctime = l.global().map_or(0, |g| g.ctime);
         ds.sem_nsems = u64::from(self.nsems);
         ds.__unused3 = 0;
         ds.__unused4 = 0;
@@ -874,15 +905,6 @@ pub fn sys_semop(semid: i32, sops_ptr: UserPtr<Sembuf>, nsops: usize) -> KernelR
     sys_semtimedop(semid, sops_ptr, nsops, UserPtr::new(0))
 }
 
-/// Timespec structure for semtimedop timeout (matches Linux ABI)
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SemTimespec {
-    tv_sec: i64,
-    tv_nsec: i64,
-}
-crate::pod!(SemTimespec { tv_sec, tv_nsec });
-
 /// semtimedop - semaphore operations with timeout
 ///
 /// # Arguments
@@ -894,18 +916,14 @@ pub fn sys_semtimedop(
     semid: i32,
     sops_ptr: UserPtr<Sembuf>,
     nsops: usize,
-    timeout_ptr: UserPtr<SemTimespec>,
+    timeout_ptr: UserPtr<LinuxTimespec>,
 ) -> KernelResult<i32> {
     let ns = current_ipc_ns();
     let einval = KernelError::InvalidArgument;
 
     // Linux order: the timeout is copied in, then nsops (E2BIG, EINVAL),
     // the operations, semid and the timeout's validity
-    let ts = if timeout_ptr.is_null() {
-        None
-    } else {
-        Some(timeout_ptr.read()?)
-    };
+    let ts = LinuxTimespec::read_user_opt(timeout_ptr)?;
     if nsops > ns.sem_ctls[2] as usize {
         return Err(KernelError::ArgListTooLong);
     }
@@ -922,16 +940,9 @@ pub fn sys_semtimedop(
         return Err(einval);
     }
     // A relative timeout on CLOCK_MONOTONIC (Linux ktime_get() + timeout)
-    let deadline_ns = match ts {
-        Some(ts) if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) => {
-            return Err(einval);
-        }
-        Some(ts) => Some(crate::time::deadline_after(
-            crate::time::monotonic_ns(),
-            crate::time::timespec_to_ns(ts.tv_sec, ts.tv_nsec),
-        )),
-        None => None,
-    };
+    let deadline_ns = ts
+        .map(|ts| ts.to_rel_deadline(ClockId::Monotonic))
+        .transpose()?;
 
     let max = sops.iter().map(|s| u32::from(s.sem_num)).max().unwrap_or(0);
     let has_undo = sops.iter().any(|s| s.sem_flg & SEM_UNDO != 0);
@@ -948,7 +959,7 @@ pub fn sys_semtimedop(
     // The caller's undo structure for this array, made before the lock
     // (Linux find_alloc_undo)
     let un = if has_undo {
-        let ulp = get_or_create_undo_list(&crate::task::percpu::current())?;
+        let ulp = get_or_create_undo_list(&crate::task::current::current())?;
         Some(find_alloc_undo(&ulp, &sem_array_ref, semid)?)
     } else {
         None
@@ -977,7 +988,7 @@ pub fn sys_semtimedop(
     // a waker completes the operation)
     let q = core::pin::pin!(SemQueue {
         link: Link::new(),
-        sleeper: &raw const *crate::task::percpu::current(),
+        sleeper: &raw const *crate::task::current::current(),
         pid,
         sops,
         alter,
@@ -990,7 +1001,12 @@ pub fn sys_semtimedop(
     queue(&mut l, q);
     drop(l);
     loop {
-        let why = sem_sleep(q, deadline_ns);
+        let why = sleep_until_woken(
+            || q.status.load(Ordering::Acquire) != WAITING,
+            deadline_ns,
+            HrClock::Monotonic,
+            SleepState::Interruptible,
+        );
         let st = q.status.load(Ordering::Acquire);
         if st != WAITING {
             return status_result(st).map(|()| 0);
@@ -1006,46 +1022,14 @@ pub fn sys_semtimedop(
             KernelError::IdentifierRemoved
         } else {
             match why {
-                SemSleep::Woken => continue,
-                SemSleep::Timeout => KernelError::WouldBlock,
-                SemSleep::Signal => KernelError::Interrupted,
+                WakeReason::Woken => continue,
+                WakeReason::Timeout => KernelError::WouldBlock,
+                WakeReason::Signal => KernelError::Interrupted,
             }
         };
         unlink_queue(&mut l, q);
         return Err(err);
     }
-}
-
-/// Why a semop sleep ended
-enum SemSleep {
-    /// Its status is set
-    Woken,
-    Signal,
-    Timeout,
-}
-
-/// Sleep until `q` is completed, a signal arrives or the deadline (on
-/// CLOCK_MONOTONIC) passes (Linux do_semtimedop's schedule loop; semop
-/// is never restarted: EINTR)
-fn sem_sleep(q: &SemQueue, deadline: Option<u64>) -> SemSleep {
-    use crate::task::percpu::{SleepState, set_current_state};
-    use crate::time::hrtimer::{HrClock, schedule_hrtimeout};
-    let clock = HrClock::Monotonic;
-    let why = loop {
-        set_current_state(SleepState::Interruptible);
-        if q.status.load(Ordering::Acquire) != WAITING {
-            break SemSleep::Woken;
-        }
-        if crate::sync::waitqueue::signal_pending() {
-            break SemSleep::Signal;
-        }
-        if deadline.is_some_and(|d| clock.now() >= d) {
-            break SemSleep::Timeout;
-        }
-        schedule_hrtimeout(deadline, clock);
-    };
-    set_current_state(SleepState::Running);
-    why
 }
 
 /// The waiters blocked on semaphore `n`: decrements, or waits for zero
@@ -1070,27 +1054,34 @@ fn count_semcnt(l: &mut SemLock<'_>, n: usize, zero: bool) -> usize {
 /// semctl - semaphore control
 pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: u64) -> KernelResult<i32> {
     let ns = current_ipc_ns();
+    crate::task::with_current_cred(|cred| semctl_in(&ns, semid, semnum, cmd, arg, cred))
+}
+
+fn semctl_in(
+    ns: &IpcNamespace,
+    semid: i32,
+    semnum: i32,
+    cmd: i32,
+    arg: u64,
+    cred: &Cred,
+) -> KernelResult<i32> {
     let cmd_only = cmd & !IPC_64;
 
     match cmd_only {
-        IPC_STAT | SEM_STAT | SEM_STAT_ANY => semctl_stat(&ns, semid, cmd_only, arg),
-        IPC_SET => semctl_set(&ns, semid, arg),
-        IPC_RMID => semctl_rmid(&ns, semid),
-        GETVAL | GETPID | GETNCNT | GETZCNT => semctl_get_single(&ns, semid, semnum, cmd_only),
-        SETVAL => semctl_setval(&ns, semid, semnum, arg as i32),
-        GETALL => semctl_getall(&ns, semid, arg),
-        SETALL => semctl_setall(&ns, semid, arg),
+        IPC_STAT | SEM_STAT | SEM_STAT_ANY => semctl_stat(ns, semid, cmd_only, arg, cred),
+        IPC_INFO | SEM_INFO => semctl_info(ns, cmd_only, arg),
+        IPC_SET => semctl_set(ns, semid, arg, cred),
+        IPC_RMID => semctl_rmid(ns, semid, cred),
+        GETVAL | GETPID | GETNCNT | GETZCNT => semctl_get_single(ns, semid, semnum, cmd_only),
+        SETVAL => semctl_setval(ns, semid, semnum, arg as i32),
+        GETALL => semctl_getall(ns, semid, arg),
+        SETALL => semctl_setall(ns, semid, arg),
         _ => Err(KernelError::InvalidArgument),
     }
 }
 
 fn semctl_lookup(ns: &super::IpcNamespace, semid: i32, perm: u16) -> KernelResult<Arc<SemArray>> {
-    let sem = ns
-        .sem_ids()
-        .find_by_id(semid)
-        .ok_or(KernelError::InvalidArgument)?;
-    ipc_checkperm(sem.perm(), perm)?;
-    Ok(sem)
+    ns.sem_ids().obtain_check(semid, |p| ipc_checkperm(p, perm))
 }
 
 fn semctl_index(sem: &SemArray, semnum: i32) -> KernelResult<usize> {
@@ -1100,65 +1091,75 @@ fn semctl_index(sem: &SemArray, semnum: i32) -> KernelResult<usize> {
     Ok(semnum as usize)
 }
 
-fn semctl_stat(ns: &super::IpcNamespace, semid: i32, cmd: i32, arg: u64) -> KernelResult<i32> {
+fn semctl_stat(
+    ns: &super::IpcNamespace,
+    semid: i32,
+    cmd: i32,
+    arg: u64,
+    cred: &Cred,
+) -> KernelResult<i32> {
     // Linux semctl_stat: IPC_STAT by id (returns 0), SEM_STAT / SEM_STAT_ANY
     // by table index (returns the full id); SEM_STAT_ANY skips the read check.
-    let einval = KernelError::InvalidArgument;
-    let (sem, ret) = if cmd == IPC_STAT {
-        (ns.sem_ids().find_by_id(semid).ok_or(einval)?, 0)
-    } else {
-        ns.sem_ids().find_by_idx(semid).ok_or(einval)?
+    let kind = match cmd {
+        IPC_STAT => StatKind::Id,
+        SEM_STAT => StatKind::Index,
+        SEM_STAT_ANY => StatKind::IndexAny,
+        _ => unreachable!(),
     };
-    if cmd != SEM_STAT_ANY {
-        ipc_checkperm(sem.perm(), IPC_PERM_READ)?;
-    }
+    let (sem, ret) = ns.sem_ids().stat_object_cred(semid, kind, cred)?;
     let mut ds = Semid64Ds::default();
     let mut l = sem.lock_all();
     sem.fill_semid64_ds(&mut l, &mut ds);
     drop(l);
-    let buf = UserPtr::<Semid64Ds>::new(arg);
-    if !buf.is_null() {
-        buf.write(&ds)?;
-    }
+    UserPtr::<Semid64Ds>::new(arg).write(&ds)?;
     Ok(ret)
 }
 
-fn semctl_set(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult<i32> {
+fn semctl_info(ns: &super::IpcNamespace, cmd: i32, arg: u64) -> KernelResult<i32> {
+    let ids = ns.sem_ids();
+    let (semusz, semaem) = if cmd == SEM_INFO {
+        (
+            ids.in_use() as i32,
+            ns.used_sems.load(Ordering::Relaxed) as i32,
+        )
+    } else {
+        (SEMUSZ, SEMVMX)
+    };
+    let info = SemInfo {
+        semmap: ns.sem_ctls[1],
+        semmni: ns.sem_ctls[3],
+        semmns: ns.sem_ctls[1],
+        semmnu: ns.sem_ctls[1],
+        semmsl: ns.sem_ctls[0],
+        semopm: ns.sem_ctls[2],
+        semume: ns.sem_ctls[2],
+        semusz,
+        semvmx: SEMVMX,
+        semaem,
+    };
+    let max_id = ids.max_id();
+    UserPtr::<SemInfo>::new(arg).write(&info)?;
+    Ok(max_id)
+}
+
+fn semctl_set(ns: &super::IpcNamespace, semid: i32, arg: u64, cred: &Cred) -> KernelResult<i32> {
     // Copied in first, before the IPC locks (Linux: the copy may fault).
     let ds: Semid64Ds = UserPtr::<Semid64Ds>::new(arg).read()?;
     let _w = ns.sem_ids().rwsem.write();
-    let sem = ns
-        .sem_ids()
-        .find_by_id(semid)
-        .ok_or(KernelError::InvalidArgument)?;
-    let uid = crate::task::percpu::current_cred().euid;
-    let perm = sem.perm();
-    {
-        let mut p = perm.lock.lock();
-        if !KernIpcPerm::is_owner(&p, perm.cuid, uid) {
-            return Err(KernelError::NotPermitted);
-        }
-        p.uid = ds.sem_perm.uid;
-        p.gid = ds.sem_perm.gid;
-        p.mode = ds.sem_perm.mode & 0o777;
-    }
-    if let Some(g) = sem.lock_all().global() {
-        g.ctime = current_time_secs();
-    }
+    let sem = ns.sem_ids().obtain_for_set_or_rmid_cred(semid, cred)?;
+    let _l = sem.lock_all();
+    ns.sem_ids().update_perm(
+        sem.perm(),
+        Uid::new(ds.sem_perm.uid),
+        Gid::new(ds.sem_perm.gid),
+        ds.sem_perm.mode,
+    );
     Ok(0)
 }
 
-fn semctl_rmid(ns: &super::IpcNamespace, semid: i32) -> KernelResult<i32> {
+fn semctl_rmid(ns: &super::IpcNamespace, semid: i32, cred: &Cred) -> KernelResult<i32> {
     let _w = ns.sem_ids().rwsem.write();
-    let sem = ns
-        .sem_ids()
-        .find_by_id(semid)
-        .ok_or(KernelError::InvalidArgument)?;
-    let uid = crate::task::percpu::current_cred().euid;
-    let perm = sem.perm();
-    if !KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, uid) {
-        return Err(KernelError::NotPermitted);
-    }
+    let _sem = ns.sem_ids().obtain_for_set_or_rmid_cred(semid, cred)?;
     if let Some(removed) = ns.sem_ids().remove(semid) {
         removed.destroy();
     }
@@ -1199,9 +1200,7 @@ fn semctl_setval(ns: &super::IpcNamespace, semid: i32, semnum: i32, val: i32) ->
     let s = l.sem(idx);
     s.val = val;
     s.pid = crate::task::pid::vnr(current_pid()) as i32;
-    if let Some(g) = l.global() {
-        g.ctime = current_time_secs();
-    }
+    sem.perm().touch_ctime();
     sem.unlock_and_wake(l, None);
     Ok(0)
 }
@@ -1240,9 +1239,7 @@ fn semctl_setall(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult
         s.val = v;
         s.pid = pid;
     }
-    if let Some(g) = l.global() {
-        g.ctime = current_time_secs();
-    }
+    sem.perm().touch_ctime();
     sem.unlock_and_wake(l, None);
     Ok(0)
 }
@@ -1318,7 +1315,7 @@ pub struct SemUndoList {
     refcnt: AtomicU32,
     /// Its undo structures, most recently used first (Linux ulp->lock
     /// and list_proc); taken under an array's global lock, or alone
-    list_proc: Mutex<ArcList<UndoProcA>>,
+    list_proc: Spinlock<ArcList<UndoProcA>>,
 }
 
 impl SemUndoList {
@@ -1326,7 +1323,7 @@ impl SemUndoList {
     pub fn new() -> Self {
         Self {
             refcnt: AtomicU32::new(1),
-            list_proc: Mutex::new(ArcList::new()),
+            list_proc: Spinlock::new(ArcList::new()),
         }
     }
 }
@@ -1382,33 +1379,22 @@ fn find_alloc_undo(
 }
 
 // =============================================================================
-// Task SemUndo accessors - uses Task.sysvsem field directly via TASKLIST
+// Task SemUndo accessors - Task.sysvsem OwnCell under alloc_lock
 // =============================================================================
 
-use crate::task::tasklist::TASKLIST;
-
-/// Task `t`'s undo list, created if it has none (Linux get_undo_list):
-/// allocated before TASKLIST, which is checked again
-pub fn get_or_create_undo_list(t: &Task) -> Result<Arc<SemUndoList>, KernelError> {
-    if let Some(ul) = get_undo_list(t) {
+/// Current task's undo list, created if it has none (Linux get_undo_list):
+/// fast path reads lock-free through `&Cur`; slow path allocates before
+/// taking `alloc_lock`.
+pub fn get_or_create_undo_list(
+    me: &crate::task::current::Cur,
+) -> Result<Arc<SemUndoList>, KernelError> {
+    if let Some(ul) = me.sysvsem() {
         return Ok(ul);
     }
     let new = try_arc(SemUndoList::new())?;
-    let mut table = TASKLIST.write();
-    let Some(mut task) = table.view_mut(t) else {
-        // Task not found - shouldn't happen but return a new list
-        return Ok(new);
-    };
-    if let Some(ul) = task.sysvsem() {
-        return Ok(ul.clone());
-    }
-    task.set_sysvsem(new.clone());
+    let old = me.task_lock().set_sysvsem(Some(new.clone()));
+    drop(old);
     Ok(new)
-}
-
-/// Task `t`'s undo list, if it has one
-pub fn get_undo_list(t: &Task) -> Option<Arc<SemUndoList>> {
-    TASKLIST.read().view(t)?.sysvsem().cloned()
 }
 
 /// Clone semaphore undo list for a new task
@@ -1416,18 +1402,15 @@ pub fn get_undo_list(t: &Task) -> Option<Arc<SemUndoList>> {
 /// If `share` is true (CLONE_SYSVSEM set), the child shares the parent's
 /// list (Linux copy_semundo: refcount_inc). Otherwise, child starts with
 /// None (lazy allocation on first SEM_UNDO operation).
-pub fn clone_task_semundo(parent: &Task, child: &Task, share: bool) {
+pub fn clone_task_semundo(parent: &crate::task::current::Cur, child: &Task, share: bool) {
     if share {
-        // CLONE_SYSVSEM: share the same undo list
-        let parent_undo = get_undo_list(parent);
-        if let Some(undo) = parent_undo {
-            let mut table = TASKLIST.write();
-            if let Some(mut child) = table.view_mut(child) {
-                undo.refcnt.fetch_add(1, Ordering::Relaxed);
-                child.set_sysvsem(undo);
-            }
+        // CLONE_SYSVSEM: share the same undo list (parent's list was
+        // created before the child in copy_process; child has not started)
+        if let Some(undo) = parent.sysvsem() {
+            undo.refcnt.fetch_add(1, Ordering::Relaxed);
+            let old = child.task_lock().set_sysvsem(Some(undo));
+            drop(old);
         }
-        // The parent's list was made before the child (do_clone)
     }
     // Without CLONE_SYSVSEM: child starts with no undo list
     // It will be created lazily if the child uses SEM_UNDO
@@ -1438,10 +1421,7 @@ pub fn clone_task_semundo(parent: &Task, child: &Task, share: bool) {
 /// lets go: one undo structure at a time, each looked up again under
 /// its array's lock and taken off both lists there
 pub fn exit_sem(t: &Task) {
-    let ulp = {
-        let mut table = TASKLIST.write();
-        table.view_mut(t).and_then(|mut t| t.take_sysvsem())
-    };
+    let ulp = t.task_lock().set_sysvsem(None);
     let Some(ulp) = ulp else {
         return;
     };
@@ -1470,11 +1450,11 @@ pub fn exit_sem(t: &Task) {
         // Removed (IPC_RMID): avoid hammering `sma.lock_all()` while
         // `destroy()` is acquiring it to unlink `un` from `ulp.list_proc`.
         if sma.perm().is_deleted() {
-            crate::task::percpu::yield_now();
+            crate::task::sched::yield_now();
             continue;
         }
         let Ok(mut l) = sma.lock_valid() else {
-            crate::task::percpu::yield_now();
+            crate::task::sched::yield_now();
             continue;
         };
         let mut lp = ulp.list_proc.lock();
@@ -1497,5 +1477,129 @@ pub fn exit_sem(t: &Task) {
         sma.unlock_and_wake(l, None);
         drop(id_ref);
         drop(un);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::IPC_PRIVATE;
+    use crate::task::{CAP_SYS_ADMIN, KernelCap};
+    use crate::uaccess::UserMem;
+    use crate::util::pod::IntoBytes;
+
+    fn make_sem(ns: &Arc<IpcNamespace>, nsems: u32, mode: u16, cred: &Cred) -> Arc<SemArray> {
+        let sems = (0..nsems)
+            .map(|_| SemSlot {
+                lock: Spinlock::new(()),
+                data: UnsafeCell::new(PerSem::new()),
+            })
+            .collect();
+        Arc::new(SemArray {
+            perm: KernIpcPerm::new_with_cred(IPC_PRIVATE, mode, cred),
+            nsems,
+            sems,
+            global: Spinlock::new(GlobalState {
+                pending_alter: List::new(),
+                pending_const: List::new(),
+                complex_count: 0,
+                list_id: ArcList::new(),
+            }),
+            use_global_lock: AtomicU32::new(0),
+            ns: Arc::downgrade(ns),
+        })
+    }
+
+    #[test]
+    fn semctl_stat_null_efault_and_info() {
+        let ns = Arc::new(IpcNamespace::new_init());
+        let owner = Cred::new(Uid::new(1000), Gid::new(1000));
+        let other = Cred::new(Uid::new(2000), Gid::new(2000));
+
+        // Wrap to slot 0 with non-zero sequence so full_id != 0.
+        ns.sem_ids().inner.write().last_idx = 32767;
+        let arr = make_sem(&ns, 3, 0o600, &owner);
+        let full_id = ns
+            .sem_ids()
+            .alloc_id(arr, ns.sem_ctls[3] as u32)
+            .expect("alloc sem");
+        ns.used_sems.fetch_add(3, Ordering::Relaxed);
+        assert_eq!(full_id & 0x7fff, 0);
+        assert_ne!(full_id, 0);
+
+        let ds_mem = UserMem::zeroed(core::mem::size_of::<Semid64Ds>());
+        // SEM_STAT by index returns full_id; IPC_STAT by full_id returns 0.
+        assert_eq!(
+            semctl_in(&ns, 0, 0, SEM_STAT, ds_mem.addr(), &owner),
+            Ok(full_id)
+        );
+        assert_eq!(
+            semctl_in(&ns, full_id, 0, IPC_STAT, ds_mem.addr(), &owner),
+            Ok(0)
+        );
+        assert_eq!(
+            semctl_in(&ns, 0, 0, SEM_STAT, ds_mem.addr(), &other),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(
+            semctl_in(&ns, 0, 0, SEM_STAT_ANY, ds_mem.addr(), &other),
+            Ok(full_id)
+        );
+
+        // Null buffer returns EFAULT for stat/set/info commands.
+        assert_eq!(
+            semctl_in(&ns, full_id, 0, IPC_STAT, 0, &owner),
+            Err(KernelError::BadAddress)
+        );
+        assert_eq!(
+            semctl_in(&ns, 0, 0, SEM_STAT, 0, &owner),
+            Err(KernelError::BadAddress)
+        );
+        assert_eq!(
+            semctl_in(&ns, 0, 0, SEM_STAT_ANY, 0, &owner),
+            Err(KernelError::BadAddress)
+        );
+        assert_eq!(
+            semctl_in(&ns, full_id, 0, IPC_SET, 0, &owner),
+            Err(KernelError::BadAddress)
+        );
+        assert_eq!(
+            semctl_in(&ns, 0, 0, IPC_INFO, 0, &owner),
+            Err(KernelError::BadAddress)
+        );
+        assert_eq!(
+            semctl_in(&ns, 0, 0, SEM_INFO, 0, &owner),
+            Err(KernelError::BadAddress)
+        );
+
+        // IPC_INFO / SEM_INFO report limits, usage, and max_id.
+        let info_mem = UserMem::zeroed(core::mem::size_of::<SemInfo>());
+        assert_eq!(
+            semctl_in(&ns, 0, 0, SEM_INFO, info_mem.addr(), &owner),
+            Ok(0)
+        );
+        let info = info_mem.get::<SemInfo>(0);
+        assert_eq!(info.semusz, 1);
+        assert_eq!(info.semaem, 3);
+        assert_eq!(info.semvmx, SEMVMX);
+
+        // IPC_SET updates perm; non-owner rejected; CAP_SYS_ADMIN can IPC_RMID.
+        let mut ds = ds_mem.get::<Semid64Ds>(0);
+        ds.sem_perm.mode = 0o644;
+        ds_mem.write(0, ds.as_bytes());
+        assert_eq!(
+            semctl_in(&ns, full_id, 0, IPC_SET, ds_mem.addr(), &other),
+            Err(KernelError::NotPermitted)
+        );
+        assert_eq!(
+            semctl_in(&ns, full_id, 0, IPC_SET, ds_mem.addr(), &owner),
+            Ok(0)
+        );
+
+        let mut admin = Cred::new(Uid::new(2000), Gid::new(2000));
+        admin.cap_effective = KernelCap(CAP_SYS_ADMIN.bit());
+        admin.cap_permitted = admin.cap_effective;
+        assert_eq!(semctl_in(&ns, full_id, 0, IPC_RMID, 0, &admin), Ok(0));
+        assert_eq!(ns.used_sems.load(Ordering::Relaxed), 0);
     }
 }

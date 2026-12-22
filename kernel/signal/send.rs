@@ -16,7 +16,7 @@ use super::*;
 /// SIGKILL is pending for the current task (Linux
 /// fatal_signal_pending): killable sleeps end on it
 pub fn fatal_signal_pending() -> bool {
-    task_fatal_pending(&crate::task::percpu::current())
+    task_fatal_pending(&crate::task::current::current())
 }
 
 /// SIGKILL is pending for task `t` (Linux __fatal_signal_pending)
@@ -96,9 +96,9 @@ impl SendInfo {
     fn resolve(&self, sig: Signal, ns: &crate::ns::PidNamespace) -> SigInfo {
         match self {
             Self::User => {
-                let me = crate::task::percpu::current_pid();
+                let me = crate::task::current::current_pid();
                 let pid = crate::task::pid::nr_ns(me, ns) as i32;
-                SigInfo::kill(sig, si_code::SI_USER, pid, crate::task::current_cred().uid)
+                SigInfo::kill(sig, si_code::SI_USER, pid, crate::task::current_uid().raw())
             }
             Self::Kernel => SigInfo::kill(sig, si_code::SI_KERNEL, 0, 0),
             Self::Info(i) | Self::Notice(i) => *i,
@@ -154,7 +154,7 @@ type PidNs = crate::ns::PidNamespace;
 /// current, ns) after release_task's detach_pid), read under RCU
 fn sender_nr(ns: &PidNs) -> u32 {
     let g = crate::sync::rcu::read_lock();
-    crate::task::percpu::current().pid_nr_ns(ns, &g)
+    crate::task::current::current().pid_nr_ns(ns, &g)
 }
 
 /// Lock task `t`'s handler table (Linux lock_task_sighand): the table it
@@ -461,7 +461,7 @@ impl EntryOf<'_> {
     /// (Linux __send_signal_locked: __sigqueue_alloc(.., GFP_ATOMIC, ..));
     /// None past the limit or without memory
     fn make(&self, sig: Signal) -> Option<Box<SigQueue>> {
-        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
             SigQueue::alloc(
                 sig,
                 self.info,
@@ -597,7 +597,7 @@ fn deliver(g: &SigGuard<'_>, p: &Task, sig: Signal, chosen: Option<Chosen>) {
     if kill {
         group_kill(g, p, sig);
     }
-    use crate::task::percpu::WakeMode;
+    use crate::task::sched::WakeMode;
     let mode = if sig == SIGKILL {
         WakeMode::Fatal
     } else {
@@ -647,9 +647,9 @@ fn wants_signal(g: &SigGuard<'_>, t: &crate::task::Task, sig: Signal) -> bool {
 /// it from a sleep `mode` ends, else, if it runs on another CPU, kick it
 /// into the kernel so its return to user mode delivers the signal
 /// (kick_process). Any context a send runs in, TASKLIST held or not.
-pub(super) fn signal_wake_task(t: &Task, mode: crate::task::percpu::WakeMode) {
-    if !crate::task::percpu::try_to_wake_up(t, mode) {
-        crate::task::percpu::kick_process(t);
+pub(super) fn signal_wake_task(t: &Task, mode: crate::task::sched::WakeMode) {
+    if !crate::task::sched::try_to_wake_up(t, mode) {
+        crate::task::sched::kick_process(t);
     }
 }
 
@@ -800,7 +800,7 @@ pub fn kill_own_pgrp(
 ) -> KernelResult<()> {
     let mut gone = SigPending::new();
     let table = TASKLIST.read();
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let pg = table.view(&me).and_then(|t| t.pgrp());
     let pg = pg.ok_or(KernelError::NoProcess)?;
     pgrp_send(&table, pg, sig, info, &check, &mut gone)
@@ -827,17 +827,6 @@ fn pgrp_send(
         ok |= ret.is_ok();
     }
     if ok { Ok(()) } else { ret }
-}
-
-/// Send signal to all processes in a process group, from the kernel
-/// (no permission check: Linux kill_pgrp with SEND_SIG_PRIV)
-///
-/// This is used by TTY signal generation (SIGINT, SIGTSTP, etc.)
-/// when control characters are received.
-///
-/// As [`kill_pgrp`].
-pub fn send_signal_to_pgrp(pgid: Pid, sig: Signal) -> KernelResult<()> {
-    kill_pgrp(pgid, Ok(Some(sig)), SendInfo::Kernel, |_, _| Ok(()))
 }
 
 /// `sig` from the kernel to each process of the group `pg` names (Linux
@@ -906,8 +895,7 @@ fn group_kill(g: &SigGuard<'_>, p: &Task, sig: Signal) {
 
 /// `t` has not started exiting (Linux !PF_EXITING, not a zombie)
 pub fn task_live(t: &crate::task::tasklist::TaskView<'_>) -> bool {
-    !t.task.has_flag(crate::task::pf::EXITING)
-        && !matches!(t.state(), crate::task::TaskState::Zombie(_))
+    !t.task.has_flag(crate::task::pf::EXITING) && !t.is_zombie()
 }
 
 /// SIGKILL every thread of group `s` that has not started exiting
@@ -940,7 +928,7 @@ fn zap_threads(g: &SigGuard<'_>, s: &SignalStruct, except: Option<&Task>) {
         }
         let mut ts = sigkill_task(g, t);
         stop::clear_pending(&mut ts, jobctl::PENDING_MASK);
-        signal_wake_task(t, crate::task::percpu::WakeMode::Fatal);
+        signal_wake_task(t, crate::task::sched::WakeMode::Fatal);
         drop(ts);
     }
     drop(j);
@@ -1029,7 +1017,7 @@ pub fn do_group_exit(status: i32) -> ! {
 /// across the SIGNAL_GROUP_EXIT check, its setting and
 /// zap_other_threads)
 fn group_exit_code(status: i32) -> i32 {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let Some(s) = me.cpu_group() else {
         return status;
     };

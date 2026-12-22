@@ -51,11 +51,6 @@ impl Iov {
         Ok(Self { segs, total })
     }
 
-    /// Copy in the first `min(total, max)` bytes
-    pub fn gather(&self, max: usize) -> Result<Vec<u8>, KernelError> {
-        self.gather_at(0, max)
-    }
-
     /// Copy in up to `max` bytes starting `skip` bytes into the vector
     pub fn gather_at(&self, skip: usize, max: usize) -> Result<Vec<u8>, KernelError> {
         let want = self.total.saturating_sub(skip).min(max);
@@ -126,11 +121,13 @@ pub const OPTMEM_MAX: usize = 20480;
 /// recv/send flags
 pub const MSG_OOB: i32 = 0x01;
 pub const MSG_PEEK: i32 = 0x02;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const MSG_DONTROUTE: i32 = 0x04;
 pub const MSG_CTRUNC: i32 = 0x08;
 pub const MSG_PROBE: i32 = 0x10;
 pub const MSG_TRUNC: i32 = 0x20;
 pub const MSG_DONTWAIT: i32 = 0x40;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const MSG_EOR: i32 = 0x80;
 pub const MSG_WAITALL: i32 = 0x100;
 pub const MSG_CONFIRM: i32 = 0x800;
@@ -336,6 +333,7 @@ impl<'a> Src<'a> {
         }
     }
 
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -407,6 +405,7 @@ impl<'a> Dst<'a> {
         }
     }
 
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

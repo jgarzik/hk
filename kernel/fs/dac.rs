@@ -16,7 +16,8 @@ use super::inode::{Gid, Inode, InodeMode, Uid};
 use super::superblock::WriteAccess;
 use crate::task::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_EMPTY_SET, CAP_FOWNER, CAP_FSETID,
-    CAP_FULL_SET, CAP_SETFCAP, CAP_SYS_ADMIN, Cred, KernelCap,
+    CAP_FULL_SET, CAP_SETFCAP, CAP_SYS_ADMIN, Cap, Cred, Gid as TaskGid, KernelCap,
+    with_current_cred,
 };
 
 /// Permission mask: may execute / search
@@ -41,32 +42,27 @@ pub const MAY_NOT_BLOCK: u32 = 128;
 
 pub use super::file::flags::O_NOATIME;
 
-const S_ISUID: u16 = 0o4000;
-const S_ISGID: u16 = 0o2000;
+pub(super) const S_ISUID: u16 = 0o4000;
+pub(super) const S_ISGID: u16 = 0o2000;
 const S_ISVTX: u16 = 0o1000;
-const S_IXGRP: u16 = 0o010;
+pub(super) const S_IXGRP: u16 = 0o010;
 const S_IXUGO: u16 = 0o111;
-
-/// Credentials of the current task
-pub fn cred() -> Cred {
-    crate::task::current_cred()
-}
 
 /// Effective capability check against explicit credentials (the
 /// caller's, or its override credentials: capable_wrt_inode_uidgid; hk
 /// has a single user namespace); a granted one marks the task
 /// PF_SUPERPRIV, as Linux ns_capable_common
-pub fn capable(c: &Cred, cap: u32) -> bool {
-    let ok = c.cap_effective.has(cap);
+pub fn capable(c: &Cred, cap: Cap) -> bool {
+    let ok = c.has_cap(cap);
     if ok {
-        crate::task::percpu::current().set_flag(crate::task::pf::SUPERPRIV);
+        crate::task::current::current().set_flag(crate::task::pf::SUPERPRIV);
     }
     ok
 }
 
 /// in_group_p: the fsgid or a supplementary group
 pub fn in_group(c: &Cred, gid: Gid) -> bool {
-    c.fsgid == gid || c.groups.contains(gid)
+    c.in_group(TaskGid::new(gid))
 }
 
 /// in_group_or_capable: may keep or set S_ISGID for group `gid`
@@ -76,14 +72,14 @@ pub fn in_group_or_capable(c: &Cred, gid: Gid) -> bool {
 
 /// inode_owner_or_capable
 pub fn owner_or_capable(c: &Cred, inode: &Inode) -> bool {
-    c.fsuid == inode.uid() || capable(c, CAP_FOWNER)
+    c.fsuid.raw() == inode.uid() || capable(c, CAP_FOWNER)
 }
 
 /// acl_permission_check: only the caller's class (owner, group, other)
 /// of mode bits counts
 fn mode_ok(c: &Cred, uid: Uid, gid: Gid, perm: u16, mask: u32) -> bool {
     let m = u32::from(perm);
-    let bits = if c.fsuid == uid {
+    let bits = if c.fsuid.raw() == uid {
         m >> 6
     } else if in_group(c, gid) {
         m >> 3
@@ -178,7 +174,7 @@ pub fn permission_as(c: &Cred, inode: &Inode, mask: u32) -> Result<(), KernelErr
 
 /// inode_permission for the current task
 pub fn permission(inode: &Inode, mask: u32) -> Result<(), KernelError> {
-    permission_as(&cred(), inode, mask)
+    with_current_cred(|c| permission_as(c, inode, mask))
 }
 
 /// access_override_creds: access()/faccessat() without AT_EACCESS check
@@ -188,7 +184,7 @@ pub fn access_cred(c: &Cred) -> Cred {
     let mut o = c.clone();
     o.fsuid = c.uid;
     o.fsgid = c.gid;
-    o.cap_effective = if c.uid == 0 {
+    o.cap_effective = if c.uid.is_root() {
         c.cap_permitted
     } else {
         CAP_EMPTY_SET
@@ -246,8 +242,8 @@ pub fn may_create(c: &Cred, dir: &Inode) -> Result<(), KernelError> {
 /// the directory (or CAP_FOWNER) may remove or replace it
 fn sticky(c: &Cred, dir: &Inode, inode: &Inode) -> bool {
     dir.mode().perm() & S_ISVTX != 0
-        && c.fsuid != inode.uid()
-        && c.fsuid != dir.uid()
+        && c.fsuid.raw() != inode.uid()
+        && c.fsuid.raw() != dir.uid()
         && !capable(c, CAP_FOWNER)
 }
 
@@ -277,7 +273,7 @@ pub fn may_delete(c: &Cred, dir: &Inode, victim: &Inode, isdir: bool) -> Result<
 /// mode_strip_sgid (a group-executable SGID file only in a SGID
 /// directory whose group the caller is in, or with CAP_FSETID)
 pub fn create_mode(c: &Cred, dir: &Inode, mode: u16) -> u16 {
-    let umask = crate::task::percpu::current_fs().map_or(0o022, |fs| fs.get_umask());
+    let umask = crate::task::current::current_fs().map_or(0o022, |fs| fs.get_umask());
     let mode = mode & !umask;
     let ty = InodeMode(mode);
     if mode & (S_ISGID | S_IXGRP) != (S_ISGID | S_IXGRP)
@@ -294,16 +290,16 @@ pub fn create_mode(c: &Cred, dir: &Inode, mode: u16) -> u16 {
 /// parent's group under a SGID parent (whose subdirectories inherit
 /// S_ISGID)
 pub fn init_owner(dir: &Inode, mode: InodeMode) -> (Uid, Gid, InodeMode) {
-    let c = cred();
+    let (fsuid, fsgid) = with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
     if dir.mode().perm() & S_ISGID == 0 {
-        return (c.fsuid, c.fsgid, mode);
+        return (fsuid, fsgid, mode);
     }
     let mode = if mode.is_dir() {
         InodeMode(mode.0 | S_ISGID)
     } else {
         mode
     };
-    (c.fsuid, dir.gid(), mode)
+    (fsuid, dir.gid(), mode)
 }
 
 // =============================================================================
@@ -344,7 +340,6 @@ pub struct VfsFileCaps {
     pub effective: bool,
     pub permitted: KernelCap,
     pub inheritable: KernelCap,
-    pub rootid: Uid,
 }
 
 fn le_u32(b: &[u8], off: usize) -> u32 {
@@ -367,7 +362,7 @@ pub fn validate_vfs_cap_set(value: &[u8]) -> Result<(), KernelError> {
     if !is_v2 && !is_v3 {
         return Err(KernelError::InvalidArgument);
     }
-    if !capable(&cred(), CAP_SETFCAP) {
+    if !crate::task::capable(CAP_SETFCAP) {
         return Err(KernelError::NotPermitted);
     }
     if is_v3 {
@@ -418,7 +413,6 @@ pub fn parse_vfs_cap(
         effective: magic & VFS_CAP_FLAGS_EFFECTIVE != 0,
         permitted: KernelCap(perm).intersect(&CAP_FULL_SET),
         inheritable: KernelCap(inh).intersect(&CAP_FULL_SET),
-        rootid,
     }))
 }
 
@@ -441,7 +435,7 @@ pub fn read_vfs_cap(
 /// Remove `security.capability` if present on `inode` (Linux
 /// `cap_inode_need_killpriv` + `cap_inode_killpriv`). Caller holds
 /// exclusive `i_rwsem`.
-fn kill_fcap(inode: &Inode) {
+pub(super) fn kill_fcap(inode: &Inode) {
     if inode
         .i_op()
         .getxattr(inode, XATTR_NAME_CAPS, &mut [])
@@ -460,7 +454,7 @@ pub fn remove_privs(inode: &Inode) {
         return;
     }
     if mode.perm() & (S_ISUID | S_ISGID) != 0 {
-        let kill = kill_bits(&cred(), inode);
+        let kill = with_current_cred(|c| kill_bits(c, inode));
         if kill != 0 {
             inode.clear_mode_bits(kill);
         }
@@ -476,33 +470,27 @@ pub fn remove_privs(inode: &Inode) {
 /// around notify_change), so a racing chown or write cannot slip
 /// between them.
 pub fn chmod(p: &super::Path, perm: u16) -> Result<(), KernelError> {
-    let inode = &*p.dentry.get_inode().ok_or(KernelError::NotFound)?;
+    let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     let _w = p.mnt.want_write()?;
     let _l = inode.lock();
-    inode.i_op().setattr_ok(inode)?;
-    let c = cred();
-    if !owner_or_capable(&c, inode) {
-        return Err(KernelError::NotPermitted);
-    }
-    let mut perm = perm & 0o7777;
-    if !in_group_or_capable(&c, inode.gid()) {
-        perm &= !S_ISGID;
-    }
-    inode.i_op().chmod_ok(inode, perm)?;
-    inode.set_mode_perm(perm);
-    inode.set_times(None, None, Some(crate::time::TIMEKEEPER.current_time()));
-    Ok(())
+    let attr = super::inode::Iattr {
+        mode: Some(perm & 0o7777),
+        ctime: Some(crate::time::TIMEKEEPER.current_time()),
+        ..Default::default()
+    };
+    super::inode::notify_change(&inode, &attr)
 }
 
 /// chown_ok: CAP_CHOWN, or the owner "changing" the owner to itself
-fn chown_ok(c: &Cred, inode: &Inode, uid: Uid) -> bool {
-    (c.fsuid == inode.uid() && uid == inode.uid()) || capable(c, CAP_CHOWN)
+pub(super) fn chown_ok(c: &Cred, inode: &Inode, uid: Uid) -> bool {
+    (c.fsuid.raw() == inode.uid() && uid == inode.uid()) || capable(c, CAP_CHOWN)
 }
 
 /// chgrp_ok: CAP_CHOWN, or the owner moving the file to its own group
 /// or to a group it is in
-fn chgrp_ok(c: &Cred, inode: &Inode, gid: Gid) -> bool {
-    (c.fsuid == inode.uid() && (gid == inode.gid() || in_group(c, gid))) || capable(c, CAP_CHOWN)
+pub(super) fn chgrp_ok(c: &Cred, inode: &Inode, gid: Gid) -> bool {
+    (c.fsuid.raw() == inode.uid() && (gid == inode.gid() || in_group(c, gid)))
+        || capable(c, CAP_CHOWN)
 }
 
 /// chown_common + notify_change: permission per id, then for
@@ -511,68 +499,20 @@ fn chgrp_ok(c: &Cred, inode: &Inode, gid: Gid) -> bool {
 /// Under i_rwsem across the checks, the kill computed from the current
 /// mode, and the id, mode and ctime changes (Linux chown_common).
 pub fn chown(p: &super::Path, uid: Option<Uid>, gid: Option<Gid>) -> Result<(), KernelError> {
-    let inode = &*p.dentry.get_inode().ok_or(KernelError::NotFound)?;
+    let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     let _w = p.mnt.want_write()?;
     let _l = inode.lock();
-    inode.i_op().setattr_ok(inode)?;
-    let c = cred();
-    if uid.is_some_and(|u| !chown_ok(&c, inode, u)) || gid.is_some_and(|g| !chgrp_ok(&c, inode, g))
-    {
-        return Err(KernelError::NotPermitted);
-    }
-    let mode = inode.mode();
-    let p = mode.perm();
-    let mut kill = 0;
-    if !mode.is_dir() {
-        kill = p & S_ISUID;
-        if p & S_ISGID != 0 && (p & S_IXGRP != 0 || !in_group_or_capable(&c, inode.gid())) {
-            kill |= S_ISGID;
-        }
-    }
-    // The implied mode change is itself a setattr ATTR_MODE
-    if kill != 0 && !owner_or_capable(&c, inode) {
-        return Err(KernelError::NotPermitted);
-    }
-    if uid.is_some() || gid.is_some() {
-        inode.i_op().chown_ok(inode)?;
-    }
-    // The filesystem learns which ids change before they do (Linux
-    // tracefs_setattr sets its PERM_SET flags, then simple_setattr)
-    if uid.is_some() || gid.is_some() {
-        inode
-            .i_op()
-            .setattr_ids(inode, uid.is_some(), gid.is_some());
-    }
-    if let Some(u) = uid {
-        inode.set_uid(u);
-    }
-    if let Some(g) = gid {
-        inode.set_gid(g);
-    }
-    if kill != 0 {
-        inode.clear_mode_bits(kill);
-    }
-    // Linux `chown_common`: ATTR_KILL_PRIV strips security.capability
-    // on non-directories even for root
-    if !mode.is_dir() {
-        kill_fcap(inode);
-    }
-    // chown_common: ATTR_CTIME even when no id changes
-    inode.set_times(None, None, Some(crate::time::TIMEKEEPER.current_time()));
-    Ok(())
-}
-
-/// Timestamp updates: explicit times need ownership (or CAP_FOWNER);
-/// "now" needs ownership or write permission
-pub fn may_utimes(inode: &Inode, explicit: bool) -> Result<(), KernelError> {
-    let c = cred();
-    if owner_or_capable(&c, inode) {
-        return Ok(());
-    }
-    if explicit {
-        return Err(KernelError::NotPermitted);
-    }
-    permission_as(&c, inode, MAY_WRITE)
+    let is_dir = inode.mode().is_dir();
+    let attr = super::inode::Iattr {
+        uid,
+        gid,
+        ctime: Some(crate::time::TIMEKEEPER.current_time()),
+        kill_suid: !is_dir,
+        kill_sgid: !is_dir,
+        kill_priv: !is_dir,
+        ..Default::default()
+    };
+    super::inode::notify_change(&inode, &attr)
 }
 
 /// vfs_truncate checks by path: directories EISDIR, other non-regular
@@ -596,50 +536,54 @@ pub fn may_truncate(inode: &Inode) -> Result<(), KernelError> {
 /// directories and sockets (sticky directories: owner only for writes);
 /// then plain permission. Denials that hide a name are ENODATA for reads.
 pub fn xattr_permission(inode: &Inode, name: &[u8], mask: u32) -> Result<(), KernelError> {
-    let c = cred();
-    let hidden = if mask & MAY_WRITE != 0 {
-        KernelError::NotPermitted
-    } else {
-        KernelError::NoData
-    };
-    if name.starts_with(b"security.") {
-        if mask & MAY_WRITE == 0 {
-            return Ok(());
-        }
-        if name == XATTR_NAME_CAPS {
-            return if capable(&c, CAP_SETFCAP) {
+    with_current_cred(|c| {
+        let hidden = if mask & MAY_WRITE != 0 {
+            KernelError::NotPermitted
+        } else {
+            KernelError::NoData
+        };
+        if name.starts_with(b"security.") {
+            if mask & MAY_WRITE == 0 {
+                return Ok(());
+            }
+            if name == XATTR_NAME_CAPS {
+                return if capable(c, CAP_SETFCAP) {
+                    Ok(())
+                } else {
+                    Err(KernelError::NotPermitted)
+                };
+            }
+            return if capable(c, CAP_SYS_ADMIN) {
                 Ok(())
             } else {
                 Err(KernelError::NotPermitted)
             };
         }
-        return if capable(&c, CAP_SYS_ADMIN) {
-            Ok(())
-        } else {
-            Err(KernelError::NotPermitted)
-        };
-    }
-    if name.starts_with(b"system.") {
-        return Ok(());
-    }
-    if name.starts_with(b"trusted.") {
-        return if capable(&c, CAP_SYS_ADMIN) {
-            Ok(())
-        } else {
-            Err(hidden)
-        };
-    }
-    if name.starts_with(b"user.") {
-        let mode = inode.mode();
-        if mode.is_dir() {
-            if mode.perm() & S_ISVTX != 0 && mask & MAY_WRITE != 0 && !owner_or_capable(&c, inode) {
-                return Err(KernelError::NotPermitted);
-            }
-        } else if !mode.is_file() && !mode.is_socket() {
-            return Err(hidden);
+        if name.starts_with(b"system.") {
+            return Ok(());
         }
-    }
-    permission_as(&c, inode, mask)
+        if name.starts_with(b"trusted.") {
+            return if capable(c, CAP_SYS_ADMIN) {
+                Ok(())
+            } else {
+                Err(hidden)
+            };
+        }
+        if name.starts_with(b"user.") {
+            let mode = inode.mode();
+            if mode.is_dir() {
+                if mode.perm() & S_ISVTX != 0
+                    && mask & MAY_WRITE != 0
+                    && !owner_or_capable(c, inode)
+                {
+                    return Err(KernelError::NotPermitted);
+                }
+            } else if !mode.is_file() && !mode.is_socket() {
+                return Err(hidden);
+            }
+        }
+        permission_as(c, inode, mask)
+    })
 }
 
 // fs.protected_* (Linux fs/namei.c sysctl_protected_*): kernel defaults
@@ -687,7 +631,7 @@ const S_IWGRP: u16 = 0o020;
 /// is followed only by its owner or when the directory's owner owns it
 /// (EACCES)
 pub fn may_follow_link(c: &Cred, dir: &Inode, link: &Inode) -> Result<(), KernelError> {
-    if knob(&PROTECTED_SYMLINKS) == 0 || link.uid() == c.fsuid {
+    if knob(&PROTECTED_SYMLINKS) == 0 || link.uid() == c.fsuid.raw() {
         return Ok(());
     }
     let mode = dir.mode().raw();
@@ -743,7 +687,7 @@ pub fn may_create_in_sticky(
     if dmode & S_ISVTX == 0 || level == Some(0) {
         return Ok(());
     }
-    if inode.uid() == duid || inode.uid() == c.fsuid {
+    if inode.uid() == duid || inode.uid() == c.fsuid.raw() {
         return Ok(());
     }
     // World-writable: refused; group-writable: only at level 2
@@ -756,7 +700,7 @@ pub fn may_create_in_sticky(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::GroupInfo;
+    use crate::task::{Gid as CredGid, GroupInfo, Uid as CredUid};
 
     const R: u32 = MAY_READ;
     const W: u32 = MAY_WRITE;
@@ -770,7 +714,7 @@ mod tests {
     /// owner denied by the owner bits is not let in by group or other
     #[test]
     fn class_bits_only() {
-        let u = Cred::new(1000, 1000);
+        let u = Cred::new(CredUid::new(1000), CredGid::new(1000));
         assert!(ok(&u, 1000, 0, 0o600, false, R | W));
         assert!(!ok(&u, 1000, 0, 0o066, false, R));
         assert!(ok(&u, 0, 1000, 0o040, false, R));
@@ -783,11 +727,11 @@ mod tests {
     /// The fsuid and fsgid decide, and a supplementary group is a group
     #[test]
     fn fs_ids_and_groups() {
-        let mut u = Cred::new(1000, 1000);
-        u.fsuid = 2000;
+        let mut u = Cred::new(CredUid::new(1000), CredGid::new(1000));
+        u.fsuid = CredUid::new(2000);
         assert!(!ok(&u, 1000, 0, 0o600, false, R));
         assert!(ok(&u, 2000, 0, 0o600, false, R));
-        u.groups = GroupInfo::new(alloc::vec![27, 5]);
+        u.groups = GroupInfo::new(alloc::vec![CredGid::new(27), CredGid::new(5)]);
         assert!(ok(&u, 0, 27, 0o060, false, R | W));
         assert!(!ok(&u, 0, 28, 0o060, false, R));
     }
@@ -795,7 +739,7 @@ mod tests {
     /// MAY_OPEN and MAY_APPEND are not mode bits: they never refuse
     #[test]
     fn extra_mask_bits_ignored() {
-        let u = Cred::new(1000, 1000);
+        let u = Cred::new(CredUid::new(1000), CredGid::new(1000));
         assert!(ok(&u, 1000, 1000, 0o200, false, W | MAY_APPEND | MAY_OPEN));
     }
 
@@ -814,12 +758,12 @@ mod tests {
     /// for a real root (Linux access_override_creds)
     #[test]
     fn access_uses_real_ids() {
-        let mut c = Cred::new(1000, 1000);
-        c.euid = 0;
-        c.fsuid = 0;
+        let mut c = Cred::new(CredUid::new(1000), CredGid::new(1000));
+        c.euid = CredUid::ROOT;
+        c.fsuid = CredUid::ROOT;
         c.cap_permitted = crate::task::KernelCap::full();
         let a = access_cred(&c);
-        assert_eq!((a.fsuid, a.fsgid), (1000, 1000));
+        assert_eq!((a.fsuid, a.fsgid), (CredUid::new(1000), CredGid::new(1000)));
         assert!(!a.cap_effective.has(CAP_DAC_OVERRIDE));
         let r = access_cred(&Cred::root());
         assert!(r.cap_effective.has(CAP_DAC_OVERRIDE));

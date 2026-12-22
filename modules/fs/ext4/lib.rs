@@ -35,21 +35,24 @@ pub use runtime::{Ext4Inode, Ext4Sb, InodeMeta, SbState};
 #[cfg(not(test))]
 mod runtime {
     use alloc::vec::Vec;
-    use core::ffi::c_void;
-    use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use core::ffi::CStr;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use hk_mod::abi::{
-        FS_REQUIRES_DEV, HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_TIME_ATIME, HkBh, HkDentry, HkDirCtx,
-        HkExportOps, HkFile, HkFound, HkFsHandle, HkFsOps, HkInode, HkInodeAttr, HkSb, HkStatFs,
-        HkTimespec, S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, hk_register_fs,
-        hk_unregister_fs,
+        FS_REQUIRES_DEV, HK_ATTR_ATIME, HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_ATTR_CTIME,
+        HK_ATTR_GID, HK_ATTR_MODE, HK_ATTR_MTIME, HK_ATTR_SIZE, HK_ATTR_UID, HK_TIME_ATIME,
+        HkIattr, HkInodeAttr, HkStatFs, HkTimespec, S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT,
+        S_IFREG,
     };
     use hk_mod::blk::{Bdev, Bh, MapBh};
     use hk_mod::err::{
         EEXIST, EFSCORRUPTED, EINVAL, EIO, EISDIR, EMLINK, ENAMETOOLONG, ENOENT, ENOMEM, ENOTDIR,
         ENOTEMPTY, EOPNOTSUPP, EPERM, EROFS, ESTALE, ModResult,
     };
-    use hk_mod::fs::{Dentry, DirCtx, File, Inode, OwnedInode, Sb, sb_flag_word};
+    use hk_mod::fs::{
+        Dentry, DirCtx, EncodeFhResult, File, FileSystem, Found, FsHandle, Inode, OptionsEmitter,
+        OwnedInode, Sb, sb_flag_word,
+    };
     use hk_mod::sync::{SleepMutex, current_fsgid, current_fsuid, current_time};
 
     use crate::balloc::{self, write_meta_block, write_superblock_locked};
@@ -474,26 +477,7 @@ mod runtime {
     // Superblock operations
     // ============================================================================
 
-    extern "C" fn ext4_fill_super(
-        sb_raw: *const HkSb,
-        opts_ptr: *const u8,
-        opts_len: usize,
-    ) -> i32 {
-        // SAFETY: `sb_raw` is valid for `fill_super`.
-        let sb = unsafe { Sb::from_raw(sb_raw) };
-        let opts = if opts_ptr.is_null() || opts_len == 0 {
-            &[]
-        } else {
-            // SAFETY: kernel guarantees `opts_ptr..opts_ptr+opts_len` is valid.
-            unsafe { core::slice::from_raw_parts(opts_ptr, opts_len) }
-        };
-        match fill_super_inner(sb, opts) {
-            Ok(()) => 0,
-            Err(e) => e,
-        }
-    }
-
-    fn fill_super_inner(sb: Sb, opts: &[u8]) -> ModResult<()> {
+    fn ext4_fill_super(sb: Sb, opts: &[u8]) -> ModResult<()> {
         let noload = parse_mount_opts(opts)?;
         let want_ro = sb.rdonly();
         let bdev = sb.bdev().ok_or(EINVAL)?;
@@ -598,9 +582,7 @@ mod runtime {
         Ok(())
     }
 
-    extern "C" fn ext4_put_super(sb_raw: *const HkSb) {
-        // SAFETY: `sb_raw` is valid for `put_super`.
-        let sb = unsafe { Sb::from_raw(sb_raw) };
+    fn ext4_put_super(sb: Sb) {
         let Ok(esb) = sb_data(sb) else {
             return;
         };
@@ -622,42 +604,30 @@ mod runtime {
         }
     }
 
-    extern "C" fn ext4_sync_fs(sb_raw: *const HkSb, wait: bool) -> i32 {
-        // SAFETY: `sb_raw` is valid.
-        let sb = unsafe { Sb::from_raw(sb_raw) };
-        let res = (|| -> ModResult<()> {
-            let esb = sb_data(sb)?;
-            if esb.is_rdonly() {
-                return Ok(());
-            }
-            if let Some(j) = &esb.journal {
-                j.force_commit()?;
-            }
-            if wait {
-                esb.bdev.sync()?;
-                esb.bdev.issue_flush()?;
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
+    fn ext4_sync_fs(sb: Sb, wait: bool) -> ModResult<()> {
+        let esb = sb_data(sb)?;
+        if esb.is_rdonly() {
+            return Ok(());
         }
+        if let Some(j) = &esb.journal {
+            j.force_commit()?;
+        }
+        if wait {
+            esb.bdev.sync()?;
+            esb.bdev.issue_flush()?;
+        }
+        Ok(())
     }
 
-    extern "C" fn ext4_statfs(sb_raw: *const HkSb, out: *mut HkStatFs) -> i32 {
-        // SAFETY: `sb_raw` and `out` are valid.
-        let sb = unsafe { Sb::from_raw(sb_raw) };
-        let Ok(esb) = sb_data(sb) else {
-            return EIO;
-        };
+    fn ext4_statfs(sb: Sb) -> ModResult<HkStatFs> {
+        let esb = sb_data(sb)?;
         let st = esb.state.lock();
         let bs = u64::from(esb.block_size);
         let bavail = st
             .disk
             .free_blocks_count
             .saturating_sub(st.disk.r_blocks_count);
-        let stat = HkStatFs {
+        Ok(HkStatFs {
             f_type: EXT4_SUPER_MAGIC,
             f_bsize: bs,
             f_blocks: st.disk.blocks_count,
@@ -667,97 +637,67 @@ mod runtime {
             f_ffree: u64::from(st.disk.free_inodes_count),
             f_namelen: 255,
             f_frsize: bs,
-        };
-        drop(st);
-        // SAFETY: `out` is writable.
-        unsafe { *out = stat };
-        0
+        })
     }
 
-    extern "C" fn ext4_remount(
-        sb_raw: *const HkSb,
-        ro: bool,
-        opts_ptr: *const u8,
-        opts_len: usize,
-    ) -> i32 {
-        // SAFETY: `sb_raw` is valid.
-        let sb = unsafe { Sb::from_raw(sb_raw) };
-        let opts = if opts_ptr.is_null() || opts_len == 0 {
-            &[]
-        } else {
-            // SAFETY: kernel guarantees valid slice.
-            unsafe { core::slice::from_raw_parts(opts_ptr, opts_len) }
-        };
-        let res = (|| -> ModResult<()> {
-            let noload = parse_mount_opts(opts)?;
-            let esb = sb_data(sb)?;
-            let was_ro = esb.is_rdonly();
-            if was_ro && !ro {
-                // Transition `ro -> rw`.
-                {
-                    let st = esb.state.lock();
-                    check_rw_compat(&st.disk, esb.bdev)?;
-                    if (noload || esb.noload) && st.disk.has_journal() {
-                        return Err(EINVAL);
-                    }
+    fn ext4_remount(sb: Sb, ro: bool, opts: &[u8]) -> ModResult<()> {
+        let noload = parse_mount_opts(opts)?;
+        let esb = sb_data(sb)?;
+        let was_ro = esb.is_rdonly();
+        if was_ro && !ro {
+            // Transition `ro -> rw`.
+            {
+                let st = esb.state.lock();
+                check_rw_compat(&st.disk, esb.bdev)?;
+                if (noload || esb.noload) && st.disk.has_journal() {
+                    return Err(EINVAL);
                 }
-                if let Some(j) = &esb.journal {
-                    let was_dirty = j.is_dirty();
-                    j.load(false)?;
-                    if was_dirty {
-                        esb.reload_sb_and_groups()?;
-                    }
-                }
-                esb.rdonly.store(false, Ordering::Release);
-                let rw_res = (|| -> ModResult<()> {
-                    orphan::cleanup_orphans(esb, sb)?;
-                    let tx = esb.start_tx()?;
-                    let mut st = esb.state.lock();
-                    write_superblock_locked(esb, &mut st, false, tx.as_ref())?;
-                    drop(st);
-                    if let Some(h) = tx {
-                        h.stop()?;
-                    }
-                    Ok(())
-                })();
-                if let Err(e) = rw_res {
-                    esb.rdonly.store(true, Ordering::Release);
-                    return Err(e);
-                }
-            } else if !was_ro && ro {
-                // Transition `rw -> ro`.
-                sb.sync_filesystem()?;
-                if let Some(j) = &esb.journal {
-                    j.force_commit()?;
-                }
-                {
-                    let mut st = esb.state.lock();
-                    write_superblock_locked(esb, &mut st, true, None)?;
-                }
-                esb.bdev.sync()?;
-                esb.bdev.issue_flush()?;
-                esb.rdonly.store(true, Ordering::Release);
             }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
+            if let Some(j) = &esb.journal {
+                let was_dirty = j.is_dirty();
+                j.load(false)?;
+                if was_dirty {
+                    esb.reload_sb_and_groups()?;
+                }
+            }
+            esb.rdonly.store(false, Ordering::Release);
+            let rw_res = (|| -> ModResult<()> {
+                orphan::cleanup_orphans(esb, sb)?;
+                let tx = esb.start_tx()?;
+                let mut st = esb.state.lock();
+                write_superblock_locked(esb, &mut st, false, tx.as_ref())?;
+                drop(st);
+                if let Some(h) = tx {
+                    h.stop()?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = rw_res {
+                esb.rdonly.store(true, Ordering::Release);
+                return Err(e);
+            }
+        } else if !was_ro && ro {
+            // Transition `rw -> ro`.
+            sb.sync_filesystem()?;
+            if let Some(j) = &esb.journal {
+                j.force_commit()?;
+            }
+            {
+                let mut st = esb.state.lock();
+                write_superblock_locked(esb, &mut st, true, None)?;
+            }
+            esb.bdev.sync()?;
+            esb.bdev.issue_flush()?;
+            esb.rdonly.store(true, Ordering::Release);
         }
+        Ok(())
     }
 
-    extern "C" fn ext4_show_options(
-        sb_raw: *const HkSb,
-        emit: extern "C" fn(*mut c_void, *const u8, usize),
-        ctx: *mut c_void,
-    ) {
-        // SAFETY: `sb_raw` is valid.
-        let sb = unsafe { Sb::from_raw(sb_raw) };
+    fn ext4_show_options(sb: Sb, out: &mut OptionsEmitter) {
         if let Ok(esb) = sb_data(sb)
             && esb.noload
         {
-            let s = b",noload";
-            emit(ctx, s.as_ptr(), s.len());
+            out.emit(",noload");
         }
     }
 
@@ -765,7 +705,7 @@ mod runtime {
     // Inode writeback & eviction
     // ============================================================================
 
-    fn write_inode_inner(inode: Inode) -> ModResult<()> {
+    fn ext4_write_inode(inode: Inode, _sync: bool) -> ModResult<()> {
         let sb = inode.sb();
         let esb = sb_data(sb)?;
         if esb.is_rdonly() {
@@ -785,18 +725,7 @@ mod runtime {
         r
     }
 
-    extern "C" fn ext4_write_inode(inode_raw: *const HkInode, _sync: bool) -> i32 {
-        // SAFETY: `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        match write_inode_inner(inode) {
-            Ok(()) => 0,
-            Err(e) => e,
-        }
-    }
-
-    extern "C" fn ext4_evict_inode(inode_raw: *const HkInode) {
-        // SAFETY: `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
+    fn ext4_evict_inode(inode: Inode) {
         inode.truncate_pagecache(0);
         if inode.nlink() != 0 {
             return;
@@ -836,67 +765,27 @@ mod runtime {
     // Directory lookup & readdir
     // ============================================================================
 
-    extern "C" fn ext4_lookup(
-        dir_raw: *const HkInode,
-        name_ptr: *const u8,
-        name_len: usize,
-        out: *mut HkFound,
-    ) -> i32 {
-        // SAFETY: kernel guarantees `dir_raw`, `name_ptr..name_ptr+name_len`, and `out` are valid.
-        let dir_i = unsafe { Inode::from_raw(dir_raw) };
-        // SAFETY: caller contract.
-        let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-        let res = (|| -> ModResult<Option<OwnedInode>> {
-            let sb = dir_i.sb();
-            let esb = sb_data(sb)?;
-            let ed = inode_data(dir_i)?;
-            let child_ino = {
-                let meta = ed.meta.lock();
-                dir::lookup(esb, ed.ino, ed.generation, &meta, name)?
-            };
-            match child_ino {
-                Some(ino) => Ok(Some(ext4_iget(sb, esb, ino)?)),
-                None => Ok(None),
-            }
-        })();
-        match res {
-            Ok(Some(child)) => {
-                // SAFETY: `out` is writable.
-                unsafe {
-                    (*out).inode = child.into_raw();
-                    (*out).d_time = 0;
-                }
-                0
-            }
-            Ok(None) => {
-                // SAFETY: `out` is writable.
-                unsafe {
-                    (*out).inode = core::ptr::null_mut();
-                    (*out).d_time = 0;
-                }
-                0
-            }
-            Err(e) => e,
+    fn ext4_lookup(dir_i: Inode, name: &[u8], _flags: u32) -> ModResult<Found> {
+        let sb = dir_i.sb();
+        let esb = sb_data(sb)?;
+        let ed = inode_data(dir_i)?;
+        let child_ino = {
+            let meta = ed.meta.lock();
+            dir::lookup(esb, ed.ino, ed.generation, &meta, name)?
+        };
+        match child_ino {
+            Some(ino) => Ok(Found::some(ext4_iget(sb, esb, ino)?)),
+            None => Ok(Found::none()),
         }
     }
 
-    extern "C" fn ext4_readdir(file_raw: *const HkFile, ctx_raw: *mut HkDirCtx) -> i32 {
-        // SAFETY: kernel guarantees `file_raw` and `ctx_raw` are valid.
-        let file = unsafe { File::from_raw(file_raw) };
-        // SAFETY: kernel guarantees `ctx_raw` is valid.
-        let mut ctx = unsafe { DirCtx::from_raw(ctx_raw) };
-        let res = (|| -> ModResult<()> {
-            let dir_i = file.inode().ok_or(EIO)?;
-            let sb = dir_i.sb();
-            let esb = sb_data(sb)?;
-            let ed = inode_data(dir_i)?;
-            let meta = ed.meta.lock();
-            dir::readdir(esb, ed.ino, ed.generation, &meta, &mut ctx)
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
-        }
+    fn ext4_readdir(file: File, ctx: &mut DirCtx) -> ModResult<()> {
+        let dir_i = file.inode().ok_or(EIO)?;
+        let sb = dir_i.sb();
+        let esb = sb_data(sb)?;
+        let ed = inode_data(dir_i)?;
+        let meta = ed.meta.lock();
+        dir::readdir(esb, ed.ino, ed.generation, &meta, ctx)
     }
 
     // ============================================================================
@@ -1138,556 +1027,289 @@ mod runtime {
         res
     }
 
-    extern "C" fn ext4_create(
-        dir_raw: *const HkInode,
-        name_ptr: *const u8,
-        name_len: usize,
-        mode: u16,
-        err_out: *mut i32,
-    ) -> *mut HkInode {
-        // SAFETY: kernel guarantees valid pointers.
-        let dir_i = unsafe { Inode::from_raw(dir_raw) };
-        // SAFETY: caller contract.
-        let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-        match create_child(dir_i, name, S_IFREG | (mode & 0o7777), 0, None) {
-            Ok(child) => child.into_raw(),
-            Err(e) => {
-                if !err_out.is_null() {
-                    // SAFETY: writable out pointer.
-                    unsafe { *err_out = e };
-                }
-                core::ptr::null_mut()
-            }
-        }
+    fn ext4_create(dir_i: Inode, name: &[u8], mode: u16) -> ModResult<OwnedInode> {
+        create_child(dir_i, name, S_IFREG | (mode & 0o7777), 0, None)
     }
 
-    extern "C" fn ext4_mkdir(
-        dir_raw: *const HkInode,
-        name_ptr: *const u8,
-        name_len: usize,
-        mode: u16,
-        err_out: *mut i32,
-    ) -> *mut HkInode {
-        // SAFETY: kernel guarantees valid pointers.
-        let dir_i = unsafe { Inode::from_raw(dir_raw) };
-        // SAFETY: caller contract.
-        let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-        match create_child(dir_i, name, S_IFDIR | (mode & 0o7777), 0, None) {
-            Ok(child) => child.into_raw(),
-            Err(e) => {
-                if !err_out.is_null() {
-                    // SAFETY: writable out pointer.
-                    unsafe { *err_out = e };
-                }
-                core::ptr::null_mut()
-            }
-        }
+    fn ext4_mkdir(dir_i: Inode, name: &[u8], mode: u16) -> ModResult<OwnedInode> {
+        create_child(dir_i, name, S_IFDIR | (mode & 0o7777), 0, None)
     }
 
-    extern "C" fn ext4_mknod(
-        dir_raw: *const HkInode,
-        name_ptr: *const u8,
-        name_len: usize,
-        mode: u16,
-        rdev: u64,
-        err_out: *mut i32,
-    ) -> *mut HkInode {
-        // SAFETY: kernel guarantees valid pointers.
-        let dir_i = unsafe { Inode::from_raw(dir_raw) };
-        // SAFETY: caller contract.
-        let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-        match create_child(dir_i, name, mode, rdev, None) {
-            Ok(child) => child.into_raw(),
-            Err(e) => {
-                if !err_out.is_null() {
-                    // SAFETY: writable out pointer.
-                    unsafe { *err_out = e };
-                }
-                core::ptr::null_mut()
-            }
-        }
+    fn ext4_mknod(dir_i: Inode, name: &[u8], mode: u16, rdev: u64) -> ModResult<OwnedInode> {
+        create_child(dir_i, name, mode, rdev, None)
     }
 
-    extern "C" fn ext4_symlink(
-        dir_raw: *const HkInode,
-        name_ptr: *const u8,
-        name_len: usize,
-        target_ptr: *const u8,
-        target_len: usize,
-        err_out: *mut i32,
-    ) -> *mut HkInode {
-        // SAFETY: kernel guarantees valid pointers.
-        let dir_i = unsafe { Inode::from_raw(dir_raw) };
-        // SAFETY: caller contract.
-        let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-        // SAFETY: caller contract.
-        let target = unsafe { core::slice::from_raw_parts(target_ptr, target_len) };
-        let res = if target.is_empty() {
+    fn ext4_symlink(dir_i: Inode, name: &[u8], target: &[u8]) -> ModResult<OwnedInode> {
+        if target.is_empty() {
             Err(ENOENT)
         } else if target.len() > 4095 {
             Err(ENAMETOOLONG)
         } else {
             create_child(dir_i, name, S_IFLNK | 0o777, 0, Some(target))
-        };
-        match res {
-            Ok(child) => child.into_raw(),
-            Err(e) => {
-                if !err_out.is_null() {
-                    // SAFETY: writable out pointer.
-                    unsafe { *err_out = e };
-                }
-                core::ptr::null_mut()
-            }
         }
     }
 
-    extern "C" fn ext4_link(
-        dir_raw: *const HkInode,
-        name_ptr: *const u8,
-        name_len: usize,
-        target_raw: *const HkInode,
-    ) -> i32 {
-        // SAFETY: kernel guarantees valid pointers.
-        let dir_i = unsafe { Inode::from_raw(dir_raw) };
-        // SAFETY: caller contract.
-        let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-        // SAFETY: caller contract.
-        let target = unsafe { Inode::from_raw(target_raw) };
-        let res = (|| -> ModResult<()> {
-            check_name(name)?;
-            if target.is_dir() {
-                return Err(EPERM);
-            }
-            if target.nlink() >= 65000 {
-                return Err(EMLINK);
-            }
-            let sb = dir_i.sb();
-            let esb = sb_data(sb)?;
-            if esb.is_rdonly() {
-                return Err(EROFS);
-            }
-            let ed = inode_data(dir_i)?;
-            let et = inode_data(target)?;
-            let now = current_time();
-            let tx = esb.start_tx()?;
-            let r = (|| -> ModResult<()> {
-                {
-                    let mut dmeta = ed.meta.lock();
-                    if dir::lookup(esb, ed.ino, ed.generation, &dmeta, name)?.is_some() {
-                        return Err(EEXIST);
-                    }
-                    dir::add_entry(
-                        esb,
-                        sb,
-                        ed.ino,
-                        ed.generation,
-                        &mut dmeta,
-                        name,
-                        et.ino,
-                        ft::from_mode(target.mode()),
-                        tx.as_ref(),
-                    )?;
-                    dir_i.set_size(dmeta.size);
-                    dir_i.set_times_raw(None, Some(now), Some(now));
-                    persist_inode(esb, dir_i, ed, &dmeta, tx.as_ref())?;
-                }
-                {
-                    let tmeta = et.meta.lock();
-                    target.inc_nlink();
-                    target.set_times_raw(None, None, Some(now));
-                    persist_inode(esb, target, et, &tmeta, tx.as_ref())?;
-                }
-                Ok(())
-            })();
-            if let Some(h) = tx {
-                h.stop()?;
-            }
-            r
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
+    fn ext4_link(dir_i: Inode, name: &[u8], target: Inode) -> ModResult<()> {
+        check_name(name)?;
+        if target.is_dir() {
+            return Err(EPERM);
         }
-    }
-
-    extern "C" fn ext4_unlink(
-        dir_raw: *const HkInode,
-        name_ptr: *const u8,
-        name_len: usize,
-        dentry_raw: *const HkDentry,
-    ) -> i32 {
-        // SAFETY: kernel guarantees valid pointers.
-        let dir_i = unsafe { Inode::from_raw(dir_raw) };
-        // SAFETY: caller contract.
-        let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-        // SAFETY: caller contract.
-        let dentry = unsafe { Dentry::from_raw(dentry_raw) };
-        let res = (|| -> ModResult<()> {
-            let sb = dir_i.sb();
-            let esb = sb_data(sb)?;
-            if esb.is_rdonly() {
-                return Err(EROFS);
-            }
-            let ed = inode_data(dir_i)?;
-            let now = current_time();
-            let tx = esb.start_tx()?;
-            let r = (|| -> ModResult<()> {
-                let child_ino = {
-                    let mut dmeta = ed.meta.lock();
-                    let ino = dir::remove_entry(
-                        esb,
-                        sb,
-                        ed.ino,
-                        ed.generation,
-                        &mut dmeta,
-                        name,
-                        tx.as_ref(),
-                    )?;
-                    dir_i.set_size(dmeta.size);
-                    dir_i.set_times_raw(None, Some(now), Some(now));
-                    persist_inode(esb, dir_i, ed, &dmeta, tx.as_ref())?;
-                    ino
-                };
-                let child_owned = match dentry.inode() {
-                    Some(i) => i,
-                    None => ext4_iget(sb, esb, child_ino)?,
-                };
-                let ci = child_owned.as_inode();
-                let cei = inode_data(ci)?;
-                let mut cmeta = cei.meta.lock();
-                ci.dec_nlink();
-                ci.set_times_raw(None, None, Some(now));
-                if ci.nlink() == 0 {
-                    orphan::orphan_add(esb, cei.ino, &mut cmeta, tx.as_ref())?;
-                }
-                persist_inode(esb, ci, cei, &cmeta, tx.as_ref())
-            })();
-            if let Some(h) = tx {
-                h.stop()?;
-            }
-            r
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
+        if target.nlink() >= 65000 {
+            return Err(EMLINK);
         }
-    }
-
-    extern "C" fn ext4_rmdir(
-        dir_raw: *const HkInode,
-        name_ptr: *const u8,
-        name_len: usize,
-        dentry_raw: *const HkDentry,
-    ) -> i32 {
-        // SAFETY: kernel guarantees valid pointers.
-        let dir_i = unsafe { Inode::from_raw(dir_raw) };
-        // SAFETY: caller contract.
-        let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-        // SAFETY: caller contract.
-        let dentry = unsafe { Dentry::from_raw(dentry_raw) };
-        let res = (|| -> ModResult<()> {
-            let sb = dir_i.sb();
-            let esb = sb_data(sb)?;
-            if esb.is_rdonly() {
-                return Err(EROFS);
-            }
-            let ed = inode_data(dir_i)?;
-            let target_owned = match dentry.inode() {
-                Some(i) => i,
-                None => {
-                    let ino = {
-                        let dmeta = ed.meta.lock();
-                        dir::lookup(esb, ed.ino, ed.generation, &dmeta, name)?.ok_or(ENOENT)?
-                    };
-                    ext4_iget(sb, esb, ino)?
-                }
-            };
-            let ti = target_owned.as_inode();
-            if !ti.is_dir() {
-                return Err(ENOTDIR);
-            }
-            let tei = inode_data(ti)?;
+        let sb = dir_i.sb();
+        let esb = sb_data(sb)?;
+        if esb.is_rdonly() {
+            return Err(EROFS);
+        }
+        let ed = inode_data(dir_i)?;
+        let et = inode_data(target)?;
+        let now = current_time();
+        let tx = esb.start_tx()?;
+        let r = (|| -> ModResult<()> {
             {
-                let tmeta = tei.meta.lock();
-                if !dir::is_empty(esb, tei.ino, tei.generation, &tmeta)? {
-                    return Err(ENOTEMPTY);
+                let mut dmeta = ed.meta.lock();
+                if dir::lookup(esb, ed.ino, ed.generation, &dmeta, name)?.is_some() {
+                    return Err(EEXIST);
                 }
+                dir::add_entry(
+                    esb,
+                    sb,
+                    ed.ino,
+                    ed.generation,
+                    &mut dmeta,
+                    name,
+                    et.ino,
+                    ft::from_mode(target.mode()),
+                    tx.as_ref(),
+                )?;
+                dir_i.set_size(dmeta.size);
+                dir_i.set_times_raw(None, Some(now), Some(now));
+                persist_inode(esb, dir_i, ed, &dmeta, tx.as_ref())?;
             }
-
-            let now = current_time();
-            let tx = esb.start_tx()?;
-            let r = (|| -> ModResult<()> {
-                {
-                    let mut dmeta = ed.meta.lock();
-                    let _ = dir::remove_entry(
-                        esb,
-                        sb,
-                        ed.ino,
-                        ed.generation,
-                        &mut dmeta,
-                        name,
-                        tx.as_ref(),
-                    )?;
-                    dir_i.dec_nlink();
-                    dir_i.set_size(dmeta.size);
-                    dir_i.set_times_raw(None, Some(now), Some(now));
-                    persist_inode(esb, dir_i, ed, &dmeta, tx.as_ref())?;
-                }
-                {
-                    let mut tmeta = tei.meta.lock();
-                    ti.set_nlink(0);
-                    ti.set_times_raw(None, None, Some(now));
-                    orphan::orphan_add(esb, tei.ino, &mut tmeta, tx.as_ref())?;
-                    persist_inode(esb, ti, tei, &tmeta, tx.as_ref())?;
-                }
-                Ok(())
-            })();
-            if let Some(h) = tx {
-                h.stop()?;
+            {
+                let tmeta = et.meta.lock();
+                target.inc_nlink();
+                target.set_times_raw(None, None, Some(now));
+                persist_inode(esb, target, et, &tmeta, tx.as_ref())?;
             }
-            r
+            Ok(())
         })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
+        if let Some(h) = tx {
+            h.stop()?;
         }
+        r
     }
 
-    extern "C" fn ext4_rename(
-        old_dir_raw: *const HkInode,
-        old_name_ptr: *const u8,
-        old_len: usize,
-        new_dir_raw: *const HkInode,
-        new_name_ptr: *const u8,
-        new_len: usize,
+    fn ext4_unlink(dir_i: Inode, name: &[u8], dentry: Dentry) -> ModResult<()> {
+        let sb = dir_i.sb();
+        let esb = sb_data(sb)?;
+        if esb.is_rdonly() {
+            return Err(EROFS);
+        }
+        let ed = inode_data(dir_i)?;
+        let now = current_time();
+        let tx = esb.start_tx()?;
+        let r = (|| -> ModResult<()> {
+            let child_ino = {
+                let mut dmeta = ed.meta.lock();
+                let ino = dir::remove_entry(
+                    esb,
+                    sb,
+                    ed.ino,
+                    ed.generation,
+                    &mut dmeta,
+                    name,
+                    tx.as_ref(),
+                )?;
+                dir_i.set_size(dmeta.size);
+                dir_i.set_times_raw(None, Some(now), Some(now));
+                persist_inode(esb, dir_i, ed, &dmeta, tx.as_ref())?;
+                ino
+            };
+            let child_owned = match dentry.inode() {
+                Some(i) => i,
+                None => ext4_iget(sb, esb, child_ino)?,
+            };
+            let ci = child_owned.as_inode();
+            let cei = inode_data(ci)?;
+            let mut cmeta = cei.meta.lock();
+            ci.dec_nlink();
+            ci.set_times_raw(None, None, Some(now));
+            if ci.nlink() == 0 {
+                orphan::orphan_add(esb, cei.ino, &mut cmeta, tx.as_ref())?;
+            }
+            persist_inode(esb, ci, cei, &cmeta, tx.as_ref())
+        })();
+        if let Some(h) = tx {
+            h.stop()?;
+        }
+        r
+    }
+
+    fn ext4_rmdir(dir_i: Inode, name: &[u8], dentry: Dentry) -> ModResult<()> {
+        let sb = dir_i.sb();
+        let esb = sb_data(sb)?;
+        if esb.is_rdonly() {
+            return Err(EROFS);
+        }
+        let ed = inode_data(dir_i)?;
+        let target_owned = match dentry.inode() {
+            Some(i) => i,
+            None => {
+                let ino = {
+                    let dmeta = ed.meta.lock();
+                    dir::lookup(esb, ed.ino, ed.generation, &dmeta, name)?.ok_or(ENOENT)?
+                };
+                ext4_iget(sb, esb, ino)?
+            }
+        };
+        let ti = target_owned.as_inode();
+        if !ti.is_dir() {
+            return Err(ENOTDIR);
+        }
+        let tei = inode_data(ti)?;
+        {
+            let tmeta = tei.meta.lock();
+            if !dir::is_empty(esb, tei.ino, tei.generation, &tmeta)? {
+                return Err(ENOTEMPTY);
+            }
+        }
+
+        let now = current_time();
+        let tx = esb.start_tx()?;
+        let r = (|| -> ModResult<()> {
+            {
+                let mut dmeta = ed.meta.lock();
+                let _ = dir::remove_entry(
+                    esb,
+                    sb,
+                    ed.ino,
+                    ed.generation,
+                    &mut dmeta,
+                    name,
+                    tx.as_ref(),
+                )?;
+                dir_i.dec_nlink();
+                dir_i.set_size(dmeta.size);
+                dir_i.set_times_raw(None, Some(now), Some(now));
+                persist_inode(esb, dir_i, ed, &dmeta, tx.as_ref())?;
+            }
+            {
+                let mut tmeta = tei.meta.lock();
+                ti.set_nlink(0);
+                ti.set_times_raw(None, None, Some(now));
+                orphan::orphan_add(esb, tei.ino, &mut tmeta, tx.as_ref())?;
+                persist_inode(esb, ti, tei, &tmeta, tx.as_ref())?;
+            }
+            Ok(())
+        })();
+        if let Some(h) = tx {
+            h.stop()?;
+        }
+        r
+    }
+
+    fn ext4_rename(
+        old_dir: Inode,
+        old_name: &[u8],
+        new_dir: Inode,
+        new_name: &[u8],
         flags: u32,
-    ) -> i32 {
-        // SAFETY: kernel guarantees valid pointers.
-        let old_dir = unsafe { Inode::from_raw(old_dir_raw) };
-        // SAFETY: caller contract.
-        let new_dir = unsafe { Inode::from_raw(new_dir_raw) };
-        // SAFETY: caller contract.
-        let old_name = unsafe { core::slice::from_raw_parts(old_name_ptr, old_len) };
-        // SAFETY: caller contract.
-        let new_name = unsafe { core::slice::from_raw_parts(new_name_ptr, new_len) };
+    ) -> ModResult<()> {
+        let noreplace = flags & RENAME_NOREPLACE != 0;
+        let exchange = flags & RENAME_EXCHANGE != 0;
+        if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0 || (noreplace && exchange) {
+            return Err(EINVAL);
+        }
+        check_name(old_name)?;
+        check_name(new_name)?;
 
-        let res = (|| -> ModResult<()> {
-            let noreplace = flags & RENAME_NOREPLACE != 0;
-            let exchange = flags & RENAME_EXCHANGE != 0;
-            if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0 || (noreplace && exchange) {
-                return Err(EINVAL);
-            }
-            check_name(old_name)?;
-            check_name(new_name)?;
+        let sb = old_dir.sb();
+        let esb = sb_data(sb)?;
+        if esb.is_rdonly() {
+            return Err(EROFS);
+        }
+        let od = inode_data(old_dir)?;
+        let nd = inode_data(new_dir)?;
+        let same_dir = od.ino == nd.ino;
 
-            let sb = old_dir.sb();
-            let esb = sb_data(sb)?;
-            if esb.is_rdonly() {
-                return Err(EROFS);
-            }
-            let od = inode_data(old_dir)?;
-            let nd = inode_data(new_dir)?;
-            let same_dir = od.ino == nd.ino;
+        let src_ino = {
+            let m = od.meta.lock();
+            dir::lookup(esb, od.ino, od.generation, &m, old_name)?.ok_or(ENOENT)?
+        };
+        if same_dir && old_name == new_name {
+            return if noreplace { Err(EEXIST) } else { Ok(()) };
+        }
+        let dst_ino = {
+            let m = nd.meta.lock();
+            dir::lookup(esb, nd.ino, nd.generation, &m, new_name)?
+        };
 
-            let src_ino = {
-                let m = od.meta.lock();
-                dir::lookup(esb, od.ino, od.generation, &m, old_name)?.ok_or(ENOENT)?
-            };
-            if same_dir && old_name == new_name {
-                return if noreplace { Err(EEXIST) } else { Ok(()) };
-            }
-            let dst_ino = {
-                let m = nd.meta.lock();
-                dir::lookup(esb, nd.ino, nd.generation, &m, new_name)?
-            };
+        let src_owned = ext4_iget(sb, esb, src_ino)?;
+        let src_i = src_owned.as_inode();
+        let src_e = inode_data(src_i)?;
+        let now = current_time();
 
-            let src_owned = ext4_iget(sb, esb, src_ino)?;
-            let src_i = src_owned.as_inode();
-            let src_e = inode_data(src_i)?;
-            let now = current_time();
-
-            if exchange {
-                let d_ino = dst_ino.ok_or(ENOENT)?;
-                let dst_owned = ext4_iget(sb, esb, d_ino)?;
-                let dst_i = dst_owned.as_inode();
-                let dst_e = inode_data(dst_i)?;
-                let src_ft = ft::from_mode(src_i.mode());
-                let dst_ft = ft::from_mode(dst_i.mode());
-
-                let tx = esb.start_tx()?;
-                let r = (|| -> ModResult<()> {
-                    {
-                        let mut om = od.meta.lock();
-                        let _ = dir::replace_entry(
-                            esb,
-                            sb,
-                            od.ino,
-                            od.generation,
-                            &mut om,
-                            old_name,
-                            d_ino,
-                            dst_ft,
-                            tx.as_ref(),
-                        )?;
-                        if !same_dir {
-                            if src_i.is_dir() && !dst_i.is_dir() {
-                                old_dir.dec_nlink();
-                            } else if !src_i.is_dir() && dst_i.is_dir() {
-                                old_dir.inc_nlink();
-                            }
-                        }
-                        old_dir.set_size(om.size);
-                        old_dir.set_times_raw(None, Some(now), Some(now));
-                        persist_inode(esb, old_dir, od, &om, tx.as_ref())?;
-                    }
-                    {
-                        let mut nm = nd.meta.lock();
-                        let _ = dir::replace_entry(
-                            esb,
-                            sb,
-                            nd.ino,
-                            nd.generation,
-                            &mut nm,
-                            new_name,
-                            src_ino,
-                            src_ft,
-                            tx.as_ref(),
-                        )?;
-                        if !same_dir {
-                            if src_i.is_dir() && !dst_i.is_dir() {
-                                new_dir.inc_nlink();
-                            } else if !src_i.is_dir() && dst_i.is_dir() {
-                                new_dir.dec_nlink();
-                            }
-                        }
-                        new_dir.set_size(nm.size);
-                        new_dir.set_times_raw(None, Some(now), Some(now));
-                        persist_inode(esb, new_dir, nd, &nm, tx.as_ref())?;
-                    }
-                    if !same_dir && src_i.is_dir() {
-                        let mut sm = src_e.meta.lock();
-                        dir::update_dotdot(
-                            esb,
-                            sb,
-                            src_e.ino,
-                            src_e.generation,
-                            &mut sm,
-                            nd.ino,
-                            tx.as_ref(),
-                        )?;
-                        src_i.set_times_raw(None, None, Some(now));
-                        persist_inode(esb, src_i, src_e, &sm, tx.as_ref())?;
-                    }
-                    if !same_dir && dst_i.is_dir() {
-                        let mut dm = dst_e.meta.lock();
-                        dir::update_dotdot(
-                            esb,
-                            sb,
-                            dst_e.ino,
-                            dst_e.generation,
-                            &mut dm,
-                            od.ino,
-                            tx.as_ref(),
-                        )?;
-                        dst_i.set_times_raw(None, None, Some(now));
-                        persist_inode(esb, dst_i, dst_e, &dm, tx.as_ref())?;
-                    }
-                    Ok(())
-                })();
-                if let Some(h) = tx {
-                    h.stop()?;
-                }
-                return r;
-            }
-
-            // Standard rename (possibly overwriting `dst_ino`).
-            if noreplace && dst_ino.is_some() {
-                return Err(EEXIST);
-            }
-            if dst_ino == Some(src_ino) {
-                return Ok(());
-            }
-
-            let dst_owned = if let Some(d_ino) = dst_ino {
-                let d = ext4_iget(sb, esb, d_ino)?;
-                let di = d.as_inode();
-                if src_i.is_dir() && !di.is_dir() {
-                    return Err(ENOTDIR);
-                }
-                if !src_i.is_dir() && di.is_dir() {
-                    return Err(EISDIR);
-                }
-                if di.is_dir() {
-                    let de = inode_data(di)?;
-                    let dm = de.meta.lock();
-                    if !dir::is_empty(esb, de.ino, de.generation, &dm)? {
-                        return Err(ENOTEMPTY);
-                    }
-                }
-                Some(d)
-            } else {
-                None
-            };
-
+        if exchange {
+            let d_ino = dst_ino.ok_or(ENOENT)?;
+            let dst_owned = ext4_iget(sb, esb, d_ino)?;
+            let dst_i = dst_owned.as_inode();
+            let dst_e = inode_data(dst_i)?;
             let src_ft = ft::from_mode(src_i.mode());
+            let dst_ft = ft::from_mode(dst_i.mode());
+
             let tx = esb.start_tx()?;
             let r = (|| -> ModResult<()> {
-                // 1. Place `src_ino` at `(new_dir, new_name)`.
-                {
-                    let mut nm = nd.meta.lock();
-                    if dst_owned.is_some() {
-                        let _ = dir::replace_entry(
-                            esb,
-                            sb,
-                            nd.ino,
-                            nd.generation,
-                            &mut nm,
-                            new_name,
-                            src_ino,
-                            src_ft,
-                            tx.as_ref(),
-                        )?;
-                    } else {
-                        dir::add_entry(
-                            esb,
-                            sb,
-                            nd.ino,
-                            nd.generation,
-                            &mut nm,
-                            new_name,
-                            src_ino,
-                            src_ft,
-                            tx.as_ref(),
-                        )?;
-                    }
-                    if src_i.is_dir() && !same_dir && dst_owned.is_none() {
-                        new_dir.inc_nlink();
-                    }
-                    new_dir.set_size(nm.size);
-                    new_dir.set_times_raw(None, Some(now), Some(now));
-                    persist_inode(esb, new_dir, nd, &nm, tx.as_ref())?;
-                }
-                // 2. Remove `old_name` from `old_dir`.
                 {
                     let mut om = od.meta.lock();
-                    let _ = dir::remove_entry(
+                    let _ = dir::replace_entry(
                         esb,
                         sb,
                         od.ino,
                         od.generation,
                         &mut om,
                         old_name,
+                        d_ino,
+                        dst_ft,
                         tx.as_ref(),
                     )?;
-                    if src_i.is_dir() && !same_dir {
-                        old_dir.dec_nlink();
+                    if !same_dir {
+                        if src_i.is_dir() && !dst_i.is_dir() {
+                            old_dir.dec_nlink();
+                        } else if !src_i.is_dir() && dst_i.is_dir() {
+                            old_dir.inc_nlink();
+                        }
                     }
                     old_dir.set_size(om.size);
                     old_dir.set_times_raw(None, Some(now), Some(now));
                     persist_inode(esb, old_dir, od, &om, tx.as_ref())?;
                 }
-                // 3. Update `..` if moving a directory across parents.
-                if src_i.is_dir() && !same_dir {
+                {
+                    let mut nm = nd.meta.lock();
+                    let _ = dir::replace_entry(
+                        esb,
+                        sb,
+                        nd.ino,
+                        nd.generation,
+                        &mut nm,
+                        new_name,
+                        src_ino,
+                        src_ft,
+                        tx.as_ref(),
+                    )?;
+                    if !same_dir {
+                        if src_i.is_dir() && !dst_i.is_dir() {
+                            new_dir.inc_nlink();
+                        } else if !src_i.is_dir() && dst_i.is_dir() {
+                            new_dir.dec_nlink();
+                        }
+                    }
+                    new_dir.set_size(nm.size);
+                    new_dir.set_times_raw(None, Some(now), Some(now));
+                    persist_inode(esb, new_dir, nd, &nm, tx.as_ref())?;
+                }
+                if !same_dir && src_i.is_dir() {
                     let mut sm = src_e.meta.lock();
                     dir::update_dotdot(
                         esb,
@@ -1700,38 +1322,156 @@ mod runtime {
                     )?;
                     src_i.set_times_raw(None, None, Some(now));
                     persist_inode(esb, src_i, src_e, &sm, tx.as_ref())?;
-                } else {
-                    let sm = src_e.meta.lock();
-                    src_i.set_times_raw(None, None, Some(now));
-                    persist_inode(esb, src_i, src_e, &sm, tx.as_ref())?;
                 }
-                // 4. Drop link count (and add to orphan list if 0) on overwritten target.
-                if let Some(d_owned) = dst_owned {
-                    let di = d_owned.as_inode();
-                    let de = inode_data(di)?;
-                    let mut dm = de.meta.lock();
-                    if di.is_dir() {
-                        di.set_nlink(0);
-                    } else {
-                        di.dec_nlink();
-                    }
-                    di.set_times_raw(None, None, Some(now));
-                    if di.nlink() == 0 {
-                        orphan::orphan_add(esb, de.ino, &mut dm, tx.as_ref())?;
-                    }
-                    persist_inode(esb, di, de, &dm, tx.as_ref())?;
+                if !same_dir && dst_i.is_dir() {
+                    let mut dm = dst_e.meta.lock();
+                    dir::update_dotdot(
+                        esb,
+                        sb,
+                        dst_e.ino,
+                        dst_e.generation,
+                        &mut dm,
+                        od.ino,
+                        tx.as_ref(),
+                    )?;
+                    dst_i.set_times_raw(None, None, Some(now));
+                    persist_inode(esb, dst_i, dst_e, &dm, tx.as_ref())?;
                 }
                 Ok(())
             })();
             if let Some(h) = tx {
                 h.stop()?;
             }
-            r
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
+            return r;
         }
+
+        // Standard rename (possibly overwriting `dst_ino`).
+        if noreplace && dst_ino.is_some() {
+            return Err(EEXIST);
+        }
+        if dst_ino == Some(src_ino) {
+            return Ok(());
+        }
+
+        let dst_owned = if let Some(d_ino) = dst_ino {
+            let d = ext4_iget(sb, esb, d_ino)?;
+            let di = d.as_inode();
+            if src_i.is_dir() && !di.is_dir() {
+                return Err(ENOTDIR);
+            }
+            if !src_i.is_dir() && di.is_dir() {
+                return Err(EISDIR);
+            }
+            if di.is_dir() {
+                let de = inode_data(di)?;
+                let dm = de.meta.lock();
+                if !dir::is_empty(esb, de.ino, de.generation, &dm)? {
+                    return Err(ENOTEMPTY);
+                }
+            }
+            Some(d)
+        } else {
+            None
+        };
+
+        let src_ft = ft::from_mode(src_i.mode());
+        let tx = esb.start_tx()?;
+        let r = (|| -> ModResult<()> {
+            // 1. Place `src_ino` at `(new_dir, new_name)`.
+            {
+                let mut nm = nd.meta.lock();
+                if dst_owned.is_some() {
+                    let _ = dir::replace_entry(
+                        esb,
+                        sb,
+                        nd.ino,
+                        nd.generation,
+                        &mut nm,
+                        new_name,
+                        src_ino,
+                        src_ft,
+                        tx.as_ref(),
+                    )?;
+                } else {
+                    dir::add_entry(
+                        esb,
+                        sb,
+                        nd.ino,
+                        nd.generation,
+                        &mut nm,
+                        new_name,
+                        src_ino,
+                        src_ft,
+                        tx.as_ref(),
+                    )?;
+                }
+                if src_i.is_dir() && !same_dir && dst_owned.is_none() {
+                    new_dir.inc_nlink();
+                }
+                new_dir.set_size(nm.size);
+                new_dir.set_times_raw(None, Some(now), Some(now));
+                persist_inode(esb, new_dir, nd, &nm, tx.as_ref())?;
+            }
+            // 2. Remove `old_name` from `old_dir`.
+            {
+                let mut om = od.meta.lock();
+                let _ = dir::remove_entry(
+                    esb,
+                    sb,
+                    od.ino,
+                    od.generation,
+                    &mut om,
+                    old_name,
+                    tx.as_ref(),
+                )?;
+                if src_i.is_dir() && !same_dir {
+                    old_dir.dec_nlink();
+                }
+                old_dir.set_size(om.size);
+                old_dir.set_times_raw(None, Some(now), Some(now));
+                persist_inode(esb, old_dir, od, &om, tx.as_ref())?;
+            }
+            // 3. Update `..` if moving a directory across parents.
+            if src_i.is_dir() && !same_dir {
+                let mut sm = src_e.meta.lock();
+                dir::update_dotdot(
+                    esb,
+                    sb,
+                    src_e.ino,
+                    src_e.generation,
+                    &mut sm,
+                    nd.ino,
+                    tx.as_ref(),
+                )?;
+                src_i.set_times_raw(None, None, Some(now));
+                persist_inode(esb, src_i, src_e, &sm, tx.as_ref())?;
+            } else {
+                let sm = src_e.meta.lock();
+                src_i.set_times_raw(None, None, Some(now));
+                persist_inode(esb, src_i, src_e, &sm, tx.as_ref())?;
+            }
+            // 4. Drop link count (and add to orphan list if 0) on overwritten target.
+            if let Some(d_owned) = dst_owned {
+                let di = d_owned.as_inode();
+                let de = inode_data(di)?;
+                let mut dm = de.meta.lock();
+                if di.is_dir() {
+                    di.set_nlink(0);
+                } else {
+                    di.dec_nlink();
+                }
+                di.set_times_raw(None, None, Some(now));
+                if di.nlink() == 0 {
+                    orphan::orphan_add(esb, de.ino, &mut dm, tx.as_ref())?;
+                }
+                persist_inode(esb, di, de, &dm, tx.as_ref())?;
+            }
+            Ok(())
+        })();
+        if let Some(h) = tx {
+            h.stop()?;
+        }
+        r
     }
 
     // ============================================================================
@@ -1739,411 +1479,317 @@ mod runtime {
     // truncate, fallocate, fsync
     // ============================================================================
 
-    extern "C" fn ext4_readlink(inode_raw: *const HkInode, buf: *mut u8, cap: usize) -> isize {
-        // SAFETY: kernel guarantees valid pointers.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        // SAFETY: caller contract.
-        let out = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
-        let res = (|| -> ModResult<usize> {
-            let sb = inode.sb();
-            let esb = sb_data(sb)?;
-            let ei = inode_data(inode)?;
-            let meta = ei.meta.lock();
-            if meta.mode & S_IFMT != S_IFLNK {
-                return Err(EINVAL);
+    fn ext4_readlink(inode: Inode, out: &mut [u8]) -> ModResult<usize> {
+        let sb = inode.sb();
+        let esb = sb_data(sb)?;
+        let ei = inode_data(inode)?;
+        let meta = ei.meta.lock();
+        if meta.mode & S_IFMT != S_IFLNK {
+            return Err(EINVAL);
+        }
+        let target_len = usize::try_from(meta.size).map_err(|_| ENAMETOOLONG)?;
+        if target_len == 0 {
+            return Ok(0);
+        }
+        let copy_len = target_len.min(out.len());
+        if meta.has_inline_data() {
+            let data = xattr::read_inline_bytes_locked(esb, &meta)?;
+            let n = copy_len.min(data.len());
+            out[..n].copy_from_slice(&data[..n]);
+            return Ok(n);
+        }
+        if !meta.uses_extents() && meta.blocks_512 == 0 && target_len <= 60 {
+            out[..copy_len].copy_from_slice(&meta.i_block[..copy_len]);
+            return Ok(copy_len);
+        }
+        let bs = esb.block_size as usize;
+        let mut copied = 0usize;
+        let mut lblk = 0u64;
+        while copied < copy_len {
+            let chunk = (copy_len - copied).min(bs);
+            if let Some(pblk) =
+                extents::map_block_ro_locked(esb, ei.ino, ei.generation, &meta, lblk)?
+            {
+                let bh = esb.bread(pblk)?;
+                bh.read_data(0, &mut out[copied..copied + chunk]);
+            } else {
+                out[copied..copied + chunk].fill(0);
             }
-            let target_len = usize::try_from(meta.size).map_err(|_| ENAMETOOLONG)?;
-            if target_len == 0 {
-                return Ok(0);
-            }
-            let copy_len = target_len.min(out.len());
+            copied += chunk;
+            lblk += 1;
+        }
+        Ok(copied)
+    }
+
+    fn ext4_pre_write(inode: Inode, _pos: u64, _len: usize) -> ModResult<()> {
+        let sb = inode.sb();
+        let esb = sb_data(sb)?;
+        let ei = inode_data(inode)?;
+        let needs_convert = ei.meta.lock().has_inline_data();
+        if !needs_convert {
+            return Ok(());
+        }
+        if esb.is_rdonly() {
+            return Err(EROFS);
+        }
+        let tx = esb.start_tx()?;
+        let r = {
+            let mut meta = ei.meta.lock();
             if meta.has_inline_data() {
-                let data = xattr::read_inline_bytes_locked(esb, &meta)?;
-                let n = copy_len.min(data.len());
-                out[..n].copy_from_slice(&data[..n]);
-                return Ok(n);
+                extents::convert_inline_file(esb, sb, ei.ino, &mut meta, tx.as_ref())?;
+                persist_inode(esb, inode, ei, &meta, tx.as_ref())?;
             }
-            if !meta.uses_extents() && meta.blocks_512 == 0 && target_len <= 60 {
-                out[..copy_len].copy_from_slice(&meta.i_block[..copy_len]);
-                return Ok(copy_len);
+            Ok(())
+        };
+        if let Some(h) = tx {
+            h.stop()?;
+        }
+        r
+    }
+
+    fn ext4_get_block(inode: Inode, iblock: u64, bh: MapBh, create: bool) -> ModResult<()> {
+        let sb = inode.sb();
+        let esb = sb_data(sb)?;
+        let ei = inode_data(inode)?;
+        if !create {
+            let meta = ei.meta.lock();
+            // Inline files are served by `read_inline_page`; return EOPNOTSUPP so
+            // `fs_dio::direct_read` falls back to buffered `filemap::read_iter`.
+            if meta.has_inline_data() {
+                return Err(EOPNOTSUPP);
             }
-            let bs = esb.block_size as usize;
-            let mut copied = 0usize;
-            let mut lblk = 0u64;
-            while copied < copy_len {
-                let chunk = (copy_len - copied).min(bs);
-                if let Some(pblk) =
-                    extents::map_block_ro_locked(esb, ei.ino, ei.generation, &meta, lblk)?
-                {
-                    let bh = esb.bread(pblk)?;
-                    bh.read_data(0, &mut out[copied..copied + chunk]);
-                } else {
-                    out[copied..copied + chunk].fill(0);
+            if let Some(pblk) =
+                extents::map_block_ro_locked(esb, ei.ino, ei.generation, &meta, iblock)?
+            {
+                bh.map(sb, pblk, false)?;
+            }
+            return Ok(());
+        }
+        if esb.is_rdonly() {
+            return Err(EROFS);
+        }
+        let tx = esb.start_tx()?;
+        let r = (|| -> ModResult<()> {
+            let mut meta = ei.meta.lock();
+            let (mapped, is_new) = extents::map_block_rw(
+                esb,
+                sb,
+                ei.ino,
+                ei.generation,
+                &mut meta,
+                iblock,
+                true,
+                tx.as_ref(),
+            )?;
+            if let Some(pblk) = mapped {
+                if is_new {
+                    persist_inode(esb, inode, ei, &meta, tx.as_ref())?;
                 }
-                copied += chunk;
-                lblk += 1;
+                bh.map(sb, pblk, is_new)?;
             }
-            Ok(copied)
+            Ok(())
         })();
-        match res {
-            Ok(n) => n as isize,
-            Err(e) => e as isize,
+        if let Some(h) = tx {
+            h.stop()?;
+        }
+        r
+    }
+
+    fn ext4_post_write(inode: Inode, _start: u64, end: u64, is_dio: bool) -> ModResult<()> {
+        let sb = inode.sb();
+        let esb = sb_data(sb)?;
+        let ei = inode_data(inode)?;
+        if is_dio && end > inode.size() {
+            inode.set_size(end);
+        }
+        let cur_size = inode.size();
+        let now = current_time();
+        inode.set_times_raw(None, Some(now), Some(now));
+        {
+            let mut meta = ei.meta.lock();
+            if cur_size > meta.size {
+                meta.size = cur_size;
+            }
+        }
+        inode.mark_dirty();
+        if inode.is_sync() {
+            let tx = esb.start_tx()?;
+            {
+                let meta = ei.meta.lock();
+                persist_inode(esb, inode, ei, &meta, tx.as_ref())?;
+            }
+            if let Some(h) = tx {
+                h.stop()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ext4_read_inline_page(inode: Inode, index: u64, page: &mut [u8]) -> ModResult<bool> {
+        let sb = inode.sb();
+        let esb = sb_data(sb)?;
+        let ei = inode_data(inode)?;
+        let meta = ei.meta.lock();
+        if !meta.has_inline_data() {
+            return Ok(false);
+        }
+        if index > 0 {
+            return Ok(true);
+        }
+        let data = xattr::read_inline_bytes_locked(esb, &meta)?;
+        let n = (meta.size as usize).min(data.len()).min(page.len());
+        page[..n].copy_from_slice(&data[..n]);
+        Ok(true)
+    }
+
+    /// Apply non-size attribute fields from `attr` to `inode` and `meta`.
+    fn ext4_apply_attr_fields(inode: Inode, meta: &mut InodeMeta, attr: &HkIattr) {
+        if attr.valid & HK_ATTR_MODE != 0 {
+            inode.set_mode_perm(attr.mode);
+            meta.mode = inode.mode();
+        }
+        if attr.valid & (HK_ATTR_UID | HK_ATTR_GID) != 0 {
+            let uid = if attr.valid & HK_ATTR_UID != 0 {
+                attr.uid
+            } else {
+                inode.uid()
+            };
+            let gid = if attr.valid & HK_ATTR_GID != 0 {
+                attr.gid
+            } else {
+                inode.gid()
+            };
+            inode.set_uid_gid(uid, gid);
+        }
+        let a = (attr.valid & HK_ATTR_ATIME != 0).then_some(attr.atime);
+        let m = (attr.valid & HK_ATTR_MTIME != 0).then_some(attr.mtime);
+        let c = (attr.valid & HK_ATTR_CTIME != 0).then_some(attr.ctime);
+        if a.is_some() || m.is_some() || c.is_some() {
+            inode.set_times_raw(a, m, c);
         }
     }
 
-    extern "C" fn ext4_pre_write(inode_raw: *const HkInode, _pos: u64, _len: usize) -> i32 {
-        // SAFETY: kernel guarantees `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        let res = (|| -> ModResult<()> {
-            let sb = inode.sb();
-            let esb = sb_data(sb)?;
-            let ei = inode_data(inode)?;
-            let needs_convert = ei.meta.lock().has_inline_data();
-            if !needs_convert {
-                return Ok(());
-            }
-            if esb.is_rdonly() {
-                return Err(EROFS);
-            }
+    fn ext4_do_truncate(
+        esb: &Ext4Sb,
+        sb: Sb,
+        inode: Inode,
+        ei: &Ext4Inode,
+        attr: &HkIattr,
+    ) -> ModResult<()> {
+        let new_size = attr.size;
+        inode.dio_wait();
+
+        let old_size = inode.size();
+        let bs = u64::from(esb.block_size);
+
+        // Promote inline file to extent file before non-zero truncate.
+        if new_size > 0 && ei.meta.lock().has_inline_data() {
             let tx = esb.start_tx()?;
-            let r = {
+            {
                 let mut meta = ei.meta.lock();
                 if meta.has_inline_data() {
                     extents::convert_inline_file(esb, sb, ei.ino, &mut meta, tx.as_ref())?;
                     persist_inode(esb, inode, ei, &meta, tx.as_ref())?;
                 }
-                Ok(())
-            };
+            }
             if let Some(h) = tx {
                 h.stop()?;
             }
-            r
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
         }
-    }
 
-    extern "C" fn ext4_get_block(
-        inode_raw: *const HkInode,
-        iblock: u64,
-        bh_raw: *const HkBh,
-        create: bool,
-    ) -> i32 {
-        // SAFETY: kernel guarantees valid pointers.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        // SAFETY: caller contract.
-        let bh = unsafe { MapBh::from_raw(bh_raw) };
-        let res = (|| -> ModResult<()> {
-            let sb = inode.sb();
-            let esb = sb_data(sb)?;
-            let ei = inode_data(inode)?;
-            if !create {
-                let meta = ei.meta.lock();
-                // Inline files are served by `read_inline_page`; return EOPNOTSUPP so
-                // `fs_dio::direct_read` falls back to buffered `filemap::read_iter`.
-                if meta.has_inline_data() {
-                    return Err(EOPNOTSUPP);
-                }
-                if let Some(pblk) =
-                    extents::map_block_ro_locked(esb, ei.ino, ei.generation, &meta, iblock)?
-                {
-                    bh.map(sb, pblk, false)?;
-                }
-                return Ok(());
+        if new_size < old_size {
+            if new_size > 0 && !new_size.is_multiple_of(bs) {
+                inode.block_truncate_page(new_size)?;
             }
-            if esb.is_rdonly() {
-                return Err(EROFS);
-            }
+            inode.truncate_setsize(new_size);
+            let keep_blocks = new_size.div_ceil(bs);
             let tx = esb.start_tx()?;
-            let r = (|| -> ModResult<()> {
+            let r = {
                 let mut meta = ei.meta.lock();
-                let (mapped, is_new) = extents::map_block_rw(
+                extents::truncate_blocks(
                     esb,
                     sb,
                     ei.ino,
                     ei.generation,
                     &mut meta,
-                    iblock,
-                    true,
+                    keep_blocks,
                     tx.as_ref(),
                 )?;
-                if let Some(pblk) = mapped {
-                    if is_new {
-                        persist_inode(esb, inode, ei, &meta, tx.as_ref())?;
-                    }
-                    bh.map(sb, pblk, is_new)?;
-                }
-                Ok(())
-            })();
+                meta.size = new_size;
+                ext4_apply_attr_fields(inode, &mut meta, attr);
+                persist_inode(esb, inode, ei, &meta, tx.as_ref())
+            };
             if let Some(h) = tx {
                 h.stop()?;
             }
             r
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
-        }
-    }
-
-    extern "C" fn ext4_post_write(
-        inode_raw: *const HkInode,
-        _start: u64,
-        end: u64,
-        is_dio: bool,
-    ) -> i32 {
-        // SAFETY: `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        let res = (|| -> ModResult<()> {
-            let sb = inode.sb();
-            let esb = sb_data(sb)?;
-            let ei = inode_data(inode)?;
-            if is_dio && end > inode.size() {
-                inode.set_size(end);
-            }
-            let cur_size = inode.size();
-            let now = current_time();
-            inode.set_times_raw(None, Some(now), Some(now));
-            {
+        } else {
+            inode.set_size(new_size);
+            let tx = esb.start_tx()?;
+            let r = {
                 let mut meta = ei.meta.lock();
-                if cur_size > meta.size {
-                    meta.size = cur_size;
-                }
+                meta.size = new_size;
+                ext4_apply_attr_fields(inode, &mut meta, attr);
+                persist_inode(esb, inode, ei, &meta, tx.as_ref())
+            };
+            if let Some(h) = tx {
+                h.stop()?;
             }
-            inode.mark_dirty();
-            if inode.is_sync() {
-                let tx = esb.start_tx()?;
-                {
-                    let meta = ei.meta.lock();
-                    persist_inode(esb, inode, ei, &meta, tx.as_ref())?;
-                }
-                if let Some(h) = tx {
-                    h.stop()?;
-                }
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
+            r
         }
     }
 
-    extern "C" fn ext4_read_inline_page(
-        inode_raw: *const HkInode,
-        index: u64,
-        dst: *mut u8,
-        len: usize,
-    ) -> i32 {
-        // SAFETY: kernel guarantees valid pointers.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        // SAFETY: caller contract.
-        let page = unsafe { core::slice::from_raw_parts_mut(dst, len) };
+    fn ext4_fallocate(inode: Inode, mode: i32, offset: u64, len: u64) -> ModResult<()> {
         let sb = inode.sb();
-        let Ok(esb) = sb_data(sb) else {
-            return EIO;
-        };
-        let Ok(ei) = inode_data(inode) else {
-            return EIO;
-        };
-        let meta = ei.meta.lock();
-        if !meta.has_inline_data() {
-            return 0;
+        let esb = sb_data(sb)?;
+        if esb.is_rdonly() {
+            return Err(EROFS);
         }
-        if index > 0 {
-            return 1;
+        if len == 0 {
+            return Ok(());
         }
-        match xattr::read_inline_bytes_locked(esb, &meta) {
-            Ok(data) => {
-                let n = (meta.size as usize).min(data.len()).min(page.len());
-                page[..n].copy_from_slice(&data[..n]);
-                1
-            }
-            Err(e) => e,
+        let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
+        let punch_hole = mode & FALLOC_FL_PUNCH_HOLE != 0;
+        if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE) != 0 {
+            return Err(EOPNOTSUPP);
         }
-    }
-
-    extern "C" fn ext4_truncate(inode_raw: *const HkInode, new_size: u64) -> i32 {
-        // SAFETY: `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        let res = (|| -> ModResult<()> {
-            let sb = inode.sb();
-            let esb = sb_data(sb)?;
-            if esb.is_rdonly() {
-                return Err(EROFS);
-            }
-            let ei = inode_data(inode)?;
-            inode.dio_wait();
-
-            let old_size = inode.size();
-            let bs = u64::from(esb.block_size);
-            let now = current_time();
-
-            // Promote inline file to extent file before non-zero truncate.
-            if new_size > 0 && ei.meta.lock().has_inline_data() {
-                let tx = esb.start_tx()?;
-                {
-                    let mut meta = ei.meta.lock();
-                    if meta.has_inline_data() {
-                        extents::convert_inline_file(esb, sb, ei.ino, &mut meta, tx.as_ref())?;
-                        persist_inode(esb, inode, ei, &meta, tx.as_ref())?;
-                    }
-                }
-                if let Some(h) = tx {
-                    h.stop()?;
-                }
-            }
-
-            if new_size < old_size {
-                if new_size > 0 && !new_size.is_multiple_of(bs) {
-                    inode.block_truncate_page(new_size)?;
-                }
-                inode.truncate_setsize(new_size);
-                let keep_blocks = new_size.div_ceil(bs);
-                let tx = esb.start_tx()?;
-                let r = {
-                    let mut meta = ei.meta.lock();
-                    extents::truncate_blocks(
-                        esb,
-                        sb,
-                        ei.ino,
-                        ei.generation,
-                        &mut meta,
-                        keep_blocks,
-                        tx.as_ref(),
-                    )?;
-                    meta.size = new_size;
-                    inode.set_times_raw(None, Some(now), Some(now));
-                    persist_inode(esb, inode, ei, &meta, tx.as_ref())
-                };
-                if let Some(h) = tx {
-                    h.stop()?;
-                }
-                r?;
-            } else {
-                inode.set_size(new_size);
-                let tx = esb.start_tx()?;
-                let r = {
-                    let mut meta = ei.meta.lock();
-                    meta.size = new_size;
-                    inode.set_times_raw(None, Some(now), Some(now));
-                    persist_inode(esb, inode, ei, &meta, tx.as_ref())
-                };
-                if let Some(h) = tx {
-                    h.stop()?;
-                }
-                r?;
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
+        if punch_hole && !keep_size {
+            return Err(EOPNOTSUPP);
         }
-    }
+        let end = offset.checked_add(len).ok_or(EINVAL)?;
+        let ei = inode_data(inode)?;
+        let bs = u64::from(esb.block_size);
+        let first_blk = offset / bs;
+        let last_blk = (end - 1) / bs;
+        let now = current_time();
 
-    extern "C" fn ext4_fallocate(
-        inode_raw: *const HkInode,
-        mode: i32,
-        offset: u64,
-        len: u64,
-    ) -> i32 {
-        // SAFETY: `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        let res = (|| -> ModResult<()> {
-            let sb = inode.sb();
-            let esb = sb_data(sb)?;
-            if esb.is_rdonly() {
-                return Err(EROFS);
-            }
-            if len == 0 {
-                return Ok(());
-            }
-            let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
-            let punch_hole = mode & FALLOC_FL_PUNCH_HOLE != 0;
-            if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE) != 0 {
-                return Err(EOPNOTSUPP);
-            }
-            if punch_hole && !keep_size {
-                return Err(EOPNOTSUPP);
-            }
-            let end = offset.checked_add(len).ok_or(EINVAL)?;
-            let ei = inode_data(inode)?;
-            let bs = u64::from(esb.block_size);
-            let first_blk = offset / bs;
-            let last_blk = (end - 1) / bs;
-            let now = current_time();
-
-            if punch_hole {
-                // Flush ALL dirty pages of the file before `truncate_pagecache(0)` so
-                // dirty writes outside `[offset, end)` are never discarded.
-                inode.filemap_write_and_wait_range(0, u64::MAX)?;
-                let mut blk = hk_mod::try_vec(esb.block_size as usize, 0u8)?;
-                let tx = esb.start_tx()?;
-                let r = (|| -> ModResult<()> {
-                    let mut meta = ei.meta.lock();
-                    if meta.has_inline_data() {
-                        extents::convert_inline_file(esb, sb, ei.ino, &mut meta, tx.as_ref())?;
-                    }
-                    for lblk in first_blk..=last_blk {
-                        let Some(pblk) =
-                            extents::map_block_ro_locked(esb, ei.ino, ei.generation, &meta, lblk)?
-                        else {
-                            continue;
-                        };
-                        let blk_start = lblk * bs;
-                        let z0 = offset.saturating_sub(blk_start) as usize;
-                        let z1 = (end - blk_start).min(bs) as usize;
-                        esb.bread(pblk)?.read_data(0, &mut blk);
-                        blk[z0..z1].fill(0);
-                        let bh = esb.bdev.getblk(pblk, esb.block_size)?;
-                        bh.write_data(0, &blk);
-                        bh.set_uptodate();
-                        bh.mark_dirty();
-                        bh.sync_dirty()?;
-                    }
-                    inode.set_times_raw(None, Some(now), Some(now));
-                    persist_inode(esb, inode, ei, &meta, tx.as_ref())
-                })();
-                if let Some(h) = tx {
-                    h.stop()?;
-                }
-                r?;
-                inode.truncate_pagecache(0);
-                return Ok(());
-            }
-
-            // Standard preallocation (`0` or `FALLOC_FL_KEEP_SIZE`): allocate & zero new blocks.
-            let zeros = hk_mod::try_vec(esb.block_size as usize, 0u8)?;
+        if punch_hole {
+            // Flush ALL dirty pages of the file before `truncate_pagecache(0)` so
+            // dirty writes outside `[offset, end)` are never discarded.
+            inode.filemap_write_and_wait_range(0, u64::MAX)?;
+            let mut blk = hk_mod::try_vec(esb.block_size as usize, 0u8)?;
             let tx = esb.start_tx()?;
             let r = (|| -> ModResult<()> {
                 let mut meta = ei.meta.lock();
-                for lblk in first_blk..=last_blk {
-                    let (Some(pblk), is_new) = extents::map_block_rw(
-                        esb,
-                        sb,
-                        ei.ino,
-                        ei.generation,
-                        &mut meta,
-                        lblk,
-                        true,
-                        tx.as_ref(),
-                    )?
-                    else {
-                        return Err(EFSCORRUPTED);
-                    };
-                    if is_new {
-                        let bh = esb.bdev.getblk(pblk, esb.block_size)?;
-                        bh.write_data(0, &zeros);
-                        bh.set_uptodate();
-                        bh.mark_dirty();
-                    }
+                if meta.has_inline_data() {
+                    extents::convert_inline_file(esb, sb, ei.ino, &mut meta, tx.as_ref())?;
                 }
-                if !keep_size && end > inode.size() {
-                    inode.set_size(end);
-                    meta.size = end;
+                for lblk in first_blk..=last_blk {
+                    let Some(pblk) =
+                        extents::map_block_ro_locked(esb, ei.ino, ei.generation, &meta, lblk)?
+                    else {
+                        continue;
+                    };
+                    let blk_start = lblk * bs;
+                    let z0 = offset.saturating_sub(blk_start) as usize;
+                    let z1 = (end - blk_start).min(bs) as usize;
+                    esb.bread(pblk)?.read_data(0, &mut blk);
+                    blk[z0..z1].fill(0);
+                    let bh = esb.bdev.getblk(pblk, esb.block_size)?;
+                    bh.write_data(0, &blk);
+                    bh.set_uptodate();
+                    bh.mark_dirty();
+                    bh.sync_dirty()?;
                 }
                 inode.set_times_raw(None, Some(now), Some(now));
                 persist_inode(esb, inode, ei, &meta, tx.as_ref())
@@ -2151,54 +1797,76 @@ mod runtime {
             if let Some(h) = tx {
                 h.stop()?;
             }
-            r
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
+            r?;
+            inode.truncate_pagecache(0);
+            return Ok(());
         }
+
+        // Standard preallocation (`0` or `FALLOC_FL_KEEP_SIZE`): allocate & zero new blocks.
+        let zeros = hk_mod::try_vec(esb.block_size as usize, 0u8)?;
+        let tx = esb.start_tx()?;
+        let r = (|| -> ModResult<()> {
+            let mut meta = ei.meta.lock();
+            for lblk in first_blk..=last_blk {
+                let (Some(pblk), is_new) = extents::map_block_rw(
+                    esb,
+                    sb,
+                    ei.ino,
+                    ei.generation,
+                    &mut meta,
+                    lblk,
+                    true,
+                    tx.as_ref(),
+                )?
+                else {
+                    return Err(EFSCORRUPTED);
+                };
+                if is_new {
+                    let bh = esb.bdev.getblk(pblk, esb.block_size)?;
+                    bh.write_data(0, &zeros);
+                    bh.set_uptodate();
+                    bh.mark_dirty();
+                }
+            }
+            if !keep_size && end > inode.size() {
+                inode.set_size(end);
+                meta.size = end;
+            }
+            inode.set_times_raw(None, Some(now), Some(now));
+            persist_inode(esb, inode, ei, &meta, tx.as_ref())
+        })();
+        if let Some(h) = tx {
+            h.stop()?;
+        }
+        r
     }
 
-    extern "C" fn ext4_fsync(file_raw: *const HkFile, start: u64, end: u64, datasync: bool) -> i32 {
-        // SAFETY: `file_raw` is valid.
-        let file = unsafe { File::from_raw(file_raw) };
-        let res = (|| -> ModResult<()> {
-            file.simple_fsync_noflush(start, end, datasync)?;
-            let inode = file.inode().ok_or(EIO)?;
-            let esb = sb_data(inode.sb())?;
-            if let Some(j) = &esb.journal {
-                j.force_commit()?;
-            }
-            esb.bdev.sync()?;
-            esb.bdev.issue_flush()
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
+    fn ext4_fsync(file: File, start: u64, end: u64, datasync: bool) -> ModResult<()> {
+        file.simple_fsync_noflush(start, end, datasync)?;
+        let inode = file.inode().ok_or(EIO)?;
+        let esb = sb_data(inode.sb())?;
+        if let Some(j) = &esb.journal {
+            j.force_commit()?;
         }
+        esb.bdev.sync()?;
+        esb.bdev.issue_flush()
     }
 
     // ============================================================================
     // Attributes & extended attributes
     // ============================================================================
 
-    extern "C" fn ext4_getattr(inode_raw: *const HkInode, out: *mut HkInodeAttr) {
-        // SAFETY: `inode_raw` and `out` are valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
+    fn ext4_getattr(inode: Inode) -> HkInodeAttr {
+        let mut out = HkInodeAttr::default();
         if let (Ok(esb), Ok(ei)) = (sb_data(inode.sb()), inode_data(inode)) {
-            let blocks = ei.meta.lock().blocks_512;
-            // SAFETY: `out` is writable.
-            unsafe {
-                (*out).valid_mask = HK_ATTR_BLOCKS | HK_ATTR_BLKSIZE;
-                (*out).blocks = blocks;
-                (*out).blksize = esb.block_size;
-            }
+            out.valid_mask = HK_ATTR_BLOCKS | HK_ATTR_BLKSIZE;
+            out.blocks = ei.meta.lock().blocks_512;
+            out.blksize = esb.block_size;
         }
+        out
     }
 
-    extern "C" fn ext4_update_time(inode_raw: *const HkInode, what: u32, now: HkTimespec) {
-        // SAFETY: `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
+    fn ext4_update_time(inode: Inode, what: u32, now: HkTimespec) {
         if what == HK_TIME_ATIME {
             inode.set_times_raw(Some(now), None, None);
         } else {
@@ -2207,218 +1875,113 @@ mod runtime {
         inode.mark_dirty();
     }
 
-    extern "C" fn ext4_setattr(
-        inode_raw: *const HkInode,
-        has_a: bool,
-        a: HkTimespec,
-        has_m: bool,
-        m: HkTimespec,
-        has_c: bool,
-        c: HkTimespec,
-    ) {
-        // SAFETY: `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        inode.set_times_raw(has_a.then_some(a), has_m.then_some(m), has_c.then_some(c));
-        inode.mark_dirty();
-    }
-
-    extern "C" fn ext4_chmod_ok(inode_raw: *const HkInode, _perm: u16) -> i32 {
-        // SAFETY: `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        if let Ok(esb) = sb_data(inode.sb())
-            && esb.is_rdonly()
+    fn ext4_setattr(inode: Inode, attr: &HkIattr) -> ModResult<()> {
+        let sb = inode.sb();
+        let esb = sb_data(sb)?;
+        if esb.is_rdonly() {
+            return Err(EROFS);
+        }
+        let ei = inode_data(inode)?;
+        if attr.valid & HK_ATTR_SIZE != 0 {
+            return ext4_do_truncate(esb, sb, inode, ei, attr);
+        }
         {
-            return EROFS;
+            let mut meta = ei.meta.lock();
+            ext4_apply_attr_fields(inode, &mut meta, attr);
         }
         inode.mark_dirty();
-        0
+        Ok(())
     }
 
-    extern "C" fn ext4_chown_ok(inode_raw: *const HkInode) -> i32 {
-        // SAFETY: `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        if let Ok(esb) = sb_data(inode.sb())
-            && esb.is_rdonly()
-        {
-            return EROFS;
+    fn ext4_getxattr(inode: Inode, name: &[u8], dst: &mut [u8]) -> ModResult<usize> {
+        let sb = inode.sb();
+        let esb = sb_data(sb)?;
+        let ei = inode_data(inode)?;
+        let meta = ei.meta.lock();
+        xattr::getxattr(esb, &meta, name, dst)
+    }
+
+    fn ext4_setxattr(inode: Inode, name: &[u8], val: &[u8], flags: u32) -> ModResult<()> {
+        let sb = inode.sb();
+        let esb = sb_data(sb)?;
+        if esb.is_rdonly() {
+            return Err(EROFS);
         }
-        inode.mark_dirty();
-        0
-    }
-
-    extern "C" fn ext4_getxattr(
-        inode_raw: *const HkInode,
-        name_ptr: *const u8,
-        name_len: usize,
-        val_ptr: *mut u8,
-        val_len: usize,
-    ) -> isize {
-        // SAFETY: kernel guarantees pointers/lengths are valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        // SAFETY: caller contract.
-        let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-        let dst = if val_ptr.is_null() || val_len == 0 {
-            &mut []
-        } else {
-            // SAFETY: caller contract.
-            unsafe { core::slice::from_raw_parts_mut(val_ptr, val_len) }
+        let ei = inode_data(inode)?;
+        let now = current_time();
+        let tx = esb.start_tx()?;
+        let r = {
+            let mut meta = ei.meta.lock();
+            xattr::set_or_remove_xattr(
+                esb,
+                sb,
+                ei.ino,
+                &mut meta,
+                name,
+                Some(val),
+                flags,
+                tx.as_ref(),
+            )?;
+            inode.set_times_raw(None, None, Some(now));
+            persist_inode(esb, inode, ei, &meta, tx.as_ref())
         };
-        let res = (|| -> ModResult<usize> {
-            let sb = inode.sb();
-            let esb = sb_data(sb)?;
-            let ei = inode_data(inode)?;
-            let meta = ei.meta.lock();
-            xattr::getxattr(esb, &meta, name, dst)
-        })();
-        match res {
-            Ok(n) => n as isize,
-            Err(e) => e as isize,
+        if let Some(h) = tx {
+            h.stop()?;
         }
+        r
     }
 
-    extern "C" fn ext4_setxattr(
-        inode_raw: *const HkInode,
-        name_ptr: *const u8,
-        name_len: usize,
-        val_ptr: *const u8,
-        val_len: usize,
-        flags: u32,
-    ) -> i32 {
-        // SAFETY: kernel guarantees pointers/lengths are valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        // SAFETY: caller contract.
-        let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-        let val = if val_ptr.is_null() || val_len == 0 {
-            &[]
-        } else {
-            // SAFETY: caller contract.
-            unsafe { core::slice::from_raw_parts(val_ptr, val_len) }
+    fn ext4_listxattr(inode: Inode, dst: &mut [u8]) -> ModResult<usize> {
+        let sb = inode.sb();
+        let esb = sb_data(sb)?;
+        let ei = inode_data(inode)?;
+        let meta = ei.meta.lock();
+        xattr::listxattr(esb, &meta, dst)
+    }
+
+    fn ext4_removexattr(inode: Inode, name: &[u8]) -> ModResult<()> {
+        let sb = inode.sb();
+        let esb = sb_data(sb)?;
+        if esb.is_rdonly() {
+            return Err(EROFS);
+        }
+        let ei = inode_data(inode)?;
+        let now = current_time();
+        let tx = esb.start_tx()?;
+        let r = {
+            let mut meta = ei.meta.lock();
+            xattr::set_or_remove_xattr(esb, sb, ei.ino, &mut meta, name, None, 0, tx.as_ref())?;
+            inode.set_times_raw(None, None, Some(now));
+            persist_inode(esb, inode, ei, &meta, tx.as_ref())
         };
-        let res = (|| -> ModResult<()> {
-            let sb = inode.sb();
-            let esb = sb_data(sb)?;
-            if esb.is_rdonly() {
-                return Err(EROFS);
-            }
-            let ei = inode_data(inode)?;
-            let now = current_time();
-            let tx = esb.start_tx()?;
-            let r = {
-                let mut meta = ei.meta.lock();
-                xattr::set_or_remove_xattr(
-                    esb,
-                    sb,
-                    ei.ino,
-                    &mut meta,
-                    name,
-                    Some(val),
-                    flags,
-                    tx.as_ref(),
-                )?;
-                inode.set_times_raw(None, None, Some(now));
-                persist_inode(esb, inode, ei, &meta, tx.as_ref())
-            };
-            if let Some(h) = tx {
-                h.stop()?;
-            }
-            r
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
+        if let Some(h) = tx {
+            h.stop()?;
         }
-    }
-
-    extern "C" fn ext4_listxattr(inode_raw: *const HkInode, buf: *mut u8, buf_len: usize) -> isize {
-        // SAFETY: kernel guarantees pointers/lengths are valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        let dst = if buf.is_null() || buf_len == 0 {
-            &mut []
-        } else {
-            // SAFETY: caller contract.
-            unsafe { core::slice::from_raw_parts_mut(buf, buf_len) }
-        };
-        let res = (|| -> ModResult<usize> {
-            let sb = inode.sb();
-            let esb = sb_data(sb)?;
-            let ei = inode_data(inode)?;
-            let meta = ei.meta.lock();
-            xattr::listxattr(esb, &meta, dst)
-        })();
-        match res {
-            Ok(n) => n as isize,
-            Err(e) => e as isize,
-        }
-    }
-
-    extern "C" fn ext4_removexattr(
-        inode_raw: *const HkInode,
-        name_ptr: *const u8,
-        name_len: usize,
-    ) -> i32 {
-        // SAFETY: kernel guarantees pointers/lengths are valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        // SAFETY: caller contract.
-        let name = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-        let res = (|| -> ModResult<()> {
-            let sb = inode.sb();
-            let esb = sb_data(sb)?;
-            if esb.is_rdonly() {
-                return Err(EROFS);
-            }
-            let ei = inode_data(inode)?;
-            let now = current_time();
-            let tx = esb.start_tx()?;
-            let r = {
-                let mut meta = ei.meta.lock();
-                xattr::set_or_remove_xattr(esb, sb, ei.ino, &mut meta, name, None, 0, tx.as_ref())?;
-                inode.set_times_raw(None, None, Some(now));
-                persist_inode(esb, inode, ei, &meta, tx.as_ref())
-            };
-            if let Some(h) = tx {
-                h.stop()?;
-            }
-            r
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
-        }
+        r
     }
 
     // ============================================================================
     // Exportfs file handles
     // ============================================================================
 
-    extern "C" fn ext4_encode_fh(inode_raw: *const HkInode, fh: *mut u32, max_words: usize) -> i32 {
-        const FILEID_INO32_GEN: i32 = 1;
-        if max_words < 2 {
-            return -2;
+    fn ext4_encode_fh(inode: Inode, fh: &mut [u32]) -> EncodeFhResult {
+        const FILEID_INO32_GEN: u16 = 1;
+        if fh.len() < 2 {
+            return EncodeFhResult::TooSmall(2);
         }
-        // SAFETY: `inode_raw` and `fh[..2]` are valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        // SAFETY: `fh` has room for 2 `u32` words.
-        unsafe {
-            *fh = inode.ino() as u32;
-            *fh.add(1) = inode.generation();
+        fh[0] = inode.ino() as u32;
+        fh[1] = inode.generation();
+        EncodeFhResult::Encoded {
+            handle_type: FILEID_INO32_GEN,
+            words: 2,
         }
-        (FILEID_INO32_GEN << 16) | 2
     }
 
-    extern "C" fn ext4_fh_to_inode(
-        sb_raw: *const HkSb,
-        fh: *const u32,
-        words: usize,
-        fh_type: i32,
-        err_out: *mut i32,
-    ) -> *mut HkInode {
-        if fh_type != 1 || words < 2 {
-            return core::ptr::null_mut();
+    fn ext4_fh_to_inode(sb: Sb, fh: &[u32], fh_type: i32) -> ModResult<Option<OwnedInode>> {
+        if fh_type != 1 || fh.len() < 2 {
+            return Ok(None);
         }
-        // SAFETY: `sb_raw` and `fh[..2]` are valid.
-        let sb = unsafe { Sb::from_raw(sb_raw) };
-        // SAFETY: `words >= 2`.
-        let (ino, generation) = unsafe { (*fh, *fh.add(1)) };
+        let (ino, generation) = (fh[0], fh[1]);
         let res = (|| -> ModResult<OwnedInode> {
             let esb = sb_data(sb)?;
             let i = ext4_iget(sb, esb, ino)?;
@@ -2428,15 +1991,9 @@ mod runtime {
             Ok(i)
         })();
         match res {
-            Ok(i) => i.into_raw(),
-            Err(ESTALE) | Err(ENOENT) => core::ptr::null_mut(),
-            Err(e) => {
-                if !err_out.is_null() {
-                    // SAFETY: caller provided writable `err_out`.
-                    unsafe { *err_out = e };
-                }
-                core::ptr::null_mut()
-            }
+            Ok(i) => Ok(Some(i)),
+            Err(ESTALE) | Err(ENOENT) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -2444,73 +2001,155 @@ mod runtime {
     // Module registration
     // ============================================================================
 
-    static EXT4_HANDLE: AtomicPtr<HkFsHandle> = AtomicPtr::new(core::ptr::null_mut());
+    struct Ext4Fs;
 
-    static EXT4_OPS: HkFsOps = {
-        let mut ops = HkFsOps::new(
-            c"ext4".as_ptr().cast::<u8>(),
-            FS_REQUIRES_DEV,
-            ext4_fill_super,
-        );
-        ops.maps_cache = 1;
-        ops.can_odirect = 1;
-        ops.put_super = Some(ext4_put_super);
-        ops.sync_fs = Some(ext4_sync_fs);
-        ops.statfs = Some(ext4_statfs);
-        ops.remount = Some(ext4_remount);
-        ops.show_options = Some(ext4_show_options);
-        ops.write_inode = Some(ext4_write_inode);
-        ops.sync_inode_metadata = Some(ext4_write_inode);
-        ops.evict_inode = Some(ext4_evict_inode);
-        ops.get_block = Some(ext4_get_block);
-        ops.pre_write = Some(ext4_pre_write);
-        ops.post_write = Some(ext4_post_write);
-        ops.fsync = Some(ext4_fsync);
-        ops.read_inline_page = Some(ext4_read_inline_page);
-        ops.lookup = Some(ext4_lookup);
-        ops.readdir = Some(ext4_readdir);
-        ops.create = Some(ext4_create);
-        ops.mkdir = Some(ext4_mkdir);
-        ops.mknod = Some(ext4_mknod);
-        ops.symlink = Some(ext4_symlink);
-        ops.readlink = Some(ext4_readlink);
-        ops.link = Some(ext4_link);
-        ops.unlink = Some(ext4_unlink);
-        ops.rmdir = Some(ext4_rmdir);
-        ops.rename = Some(ext4_rename);
-        ops.truncate = Some(ext4_truncate);
-        ops.fallocate = Some(ext4_fallocate);
-        ops.update_time = Some(ext4_update_time);
-        ops.setattr = Some(ext4_setattr);
-        ops.chmod_ok = Some(ext4_chmod_ok);
-        ops.chown_ok = Some(ext4_chown_ok);
-        ops.getattr = Some(ext4_getattr);
-        ops.getxattr = Some(ext4_getxattr);
-        ops.setxattr = Some(ext4_setxattr);
-        ops.listxattr = Some(ext4_listxattr);
-        ops.removexattr = Some(ext4_removexattr);
-        ops.export_ops = HkExportOps {
-            encode_fh: Some(ext4_encode_fh),
-            fh_to_inode: Some(ext4_fh_to_inode),
-        };
-        ops
-    };
+    impl FileSystem for Ext4Fs {
+        const NAME: &'static CStr = c"ext4";
+        const FS_FLAGS: u32 = FS_REQUIRES_DEV;
+        const MAPS_CACHE: bool = true;
+        const CAN_ODIRECT: bool = true;
 
-    extern "C" fn ext4_init() -> i32 {
-        // SAFETY: `EXT4_OPS` is `'static` for the lifetime of this loaded module.
-        let h = unsafe { hk_register_fs(core::ptr::from_ref(&EXT4_OPS)) };
-        if h.is_null() {
-            return ENOMEM;
+        const HAS_PUT_SUPER: bool = true;
+        const HAS_SYNC_FS: bool = true;
+        const HAS_STATFS: bool = true;
+        const HAS_REMOUNT: bool = true;
+        const HAS_SHOW_OPTIONS: bool = true;
+        const HAS_WRITE_INODE: bool = true;
+        const HAS_SYNC_INODE_METADATA: bool = true;
+        const HAS_EVICT_INODE: bool = true;
+        const HAS_GET_BLOCK: bool = true;
+        const HAS_PRE_WRITE: bool = true;
+        const HAS_POST_WRITE: bool = true;
+        const HAS_FSYNC: bool = true;
+        const HAS_READ_INLINE_PAGE: bool = true;
+        const HAS_LOOKUP: bool = true;
+        const HAS_READDIR: bool = true;
+        const HAS_CREATE: bool = true;
+        const HAS_MKDIR: bool = true;
+        const HAS_MKNOD: bool = true;
+        const HAS_SYMLINK: bool = true;
+        const HAS_READLINK: bool = true;
+        const HAS_LINK: bool = true;
+        const HAS_UNLINK: bool = true;
+        const HAS_RMDIR: bool = true;
+        const HAS_RENAME: bool = true;
+        const HAS_FALLOCATE: bool = true;
+        const HAS_UPDATE_TIME: bool = true;
+        const HAS_SETATTR: bool = true;
+        const HAS_GETATTR: bool = true;
+        const HAS_XATTRS: bool = true;
+        const HAS_EXPORT_OPS: bool = true;
+
+        fn fill_super(sb: Sb, opts: &[u8]) -> ModResult<()> {
+            ext4_fill_super(sb, opts)
         }
-        EXT4_HANDLE.store(h, Ordering::Release);
-        0
-    }
-
-    extern "C" fn ext4_exit() {
-        let h = EXT4_HANDLE.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !h.is_null() {
-            // SAFETY: `h` was returned by `hk_register_fs` in `ext4_init`.
-            let _ = unsafe { hk_unregister_fs(h) };
+        fn put_super(sb: Sb) {
+            ext4_put_super(sb);
+        }
+        fn sync_fs(sb: Sb, wait: bool) -> ModResult<()> {
+            ext4_sync_fs(sb, wait)
+        }
+        fn statfs(sb: Sb) -> ModResult<HkStatFs> {
+            ext4_statfs(sb)
+        }
+        fn remount(sb: Sb, ro: bool, opts: &[u8]) -> ModResult<()> {
+            ext4_remount(sb, ro, opts)
+        }
+        fn show_options(sb: Sb, out: &mut OptionsEmitter) {
+            ext4_show_options(sb, out);
+        }
+        fn write_inode(inode: Inode, sync: bool) -> ModResult<()> {
+            ext4_write_inode(inode, sync)
+        }
+        fn sync_inode_metadata(inode: Inode, sync: bool) -> ModResult<()> {
+            ext4_write_inode(inode, sync)
+        }
+        fn evict_inode(inode: Inode) {
+            ext4_evict_inode(inode);
+        }
+        fn get_block(inode: Inode, iblock: u64, bh: MapBh, create: bool) -> ModResult<()> {
+            ext4_get_block(inode, iblock, bh, create)
+        }
+        fn pre_write(inode: Inode, pos: u64, len: usize) -> ModResult<()> {
+            ext4_pre_write(inode, pos, len)
+        }
+        fn post_write(inode: Inode, start: u64, end: u64, is_dio: bool) -> ModResult<()> {
+            ext4_post_write(inode, start, end, is_dio)
+        }
+        fn fsync(file: File, start: u64, end: u64, datasync: bool) -> ModResult<()> {
+            ext4_fsync(file, start, end, datasync)
+        }
+        fn read_inline_page(inode: Inode, index: u64, dst: &mut [u8]) -> ModResult<bool> {
+            ext4_read_inline_page(inode, index, dst)
+        }
+        fn lookup(dir: Inode, name: &[u8], flags: u32) -> ModResult<Found> {
+            ext4_lookup(dir, name, flags)
+        }
+        fn readdir(file: File, ctx: &mut DirCtx) -> ModResult<()> {
+            ext4_readdir(file, ctx)
+        }
+        fn create(dir: Inode, name: &[u8], mode: u16) -> ModResult<OwnedInode> {
+            ext4_create(dir, name, mode)
+        }
+        fn mkdir(dir: Inode, name: &[u8], mode: u16) -> ModResult<OwnedInode> {
+            ext4_mkdir(dir, name, mode)
+        }
+        fn mknod(dir: Inode, name: &[u8], mode: u16, rdev: u64) -> ModResult<OwnedInode> {
+            ext4_mknod(dir, name, mode, rdev)
+        }
+        fn symlink(dir: Inode, name: &[u8], target: &[u8]) -> ModResult<OwnedInode> {
+            ext4_symlink(dir, name, target)
+        }
+        fn readlink(inode: Inode, buf: &mut [u8]) -> ModResult<usize> {
+            ext4_readlink(inode, buf)
+        }
+        fn link(dir: Inode, name: &[u8], inode: Inode) -> ModResult<()> {
+            ext4_link(dir, name, inode)
+        }
+        fn unlink(dir: Inode, name: &[u8], dentry: Dentry) -> ModResult<()> {
+            ext4_unlink(dir, name, dentry)
+        }
+        fn rmdir(dir: Inode, name: &[u8], dentry: Dentry) -> ModResult<()> {
+            ext4_rmdir(dir, name, dentry)
+        }
+        fn rename(
+            old_dir: Inode,
+            old_name: &[u8],
+            new_dir: Inode,
+            new_name: &[u8],
+            flags: u32,
+        ) -> ModResult<()> {
+            ext4_rename(old_dir, old_name, new_dir, new_name, flags)
+        }
+        fn fallocate(inode: Inode, mode: i32, offset: u64, len: u64) -> ModResult<()> {
+            ext4_fallocate(inode, mode, offset, len)
+        }
+        fn update_time(inode: Inode, what: u32, now: HkTimespec) {
+            ext4_update_time(inode, what, now);
+        }
+        fn setattr(inode: Inode, attr: &HkIattr) -> ModResult<()> {
+            ext4_setattr(inode, attr)
+        }
+        fn getattr(inode: Inode) -> HkInodeAttr {
+            ext4_getattr(inode)
+        }
+        fn getxattr(inode: Inode, name: &[u8], val: &mut [u8]) -> ModResult<usize> {
+            ext4_getxattr(inode, name, val)
+        }
+        fn setxattr(inode: Inode, name: &[u8], val: &[u8], flags: u32) -> ModResult<()> {
+            ext4_setxattr(inode, name, val, flags)
+        }
+        fn listxattr(inode: Inode, buf: &mut [u8]) -> ModResult<usize> {
+            ext4_listxattr(inode, buf)
+        }
+        fn removexattr(inode: Inode, name: &[u8]) -> ModResult<()> {
+            ext4_removexattr(inode, name)
+        }
+        fn encode_fh(inode: Inode, fh: &mut [u32]) -> EncodeFhResult {
+            ext4_encode_fh(inode, fh)
+        }
+        fn fh_to_inode(sb: Sb, fh: &[u32], fh_type: i32) -> ModResult<Option<OwnedInode>> {
+            ext4_fh_to_inode(sb, fh, fh_type)
         }
     }
 
@@ -2519,7 +2158,7 @@ mod runtime {
         license: "MIT",
         description: "ext4 filesystem",
         alias: "fs-ext4",
-        init: ext4_init,
-        exit: Some(ext4_exit),
+        state: FsHandle,
+        init: FsHandle::register::<Ext4Fs>,
     }
 }

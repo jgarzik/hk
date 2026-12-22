@@ -12,7 +12,7 @@ type Hdr = super::super::cb::SegIn;
 /// at 5000 ms
 fn request(ts: bool) -> (Hdr, Request, ReqState) {
     let mut syn = Hdr {
-        seq: 10,
+        seq: Seq::new(10),
         flags: flags::SYN,
         wnd: 4000,
         mss: Some(1400),
@@ -42,8 +42,8 @@ fn check(r: &Request, st: &mut ReqState, s: &Hdr, defer: u32, now: u64) -> (Verd
 /// A segment from the peer with `len` bytes
 fn seg(seq: u32, ack: u32, fl: u8, len: u32) -> Hdr {
     let mut h = Hdr {
-        seq,
-        ack,
+        seq: Seq::new(seq),
+        ack: Seq::new(ack),
         flags: fl,
         wnd: 100,
         ..Hdr::default()
@@ -57,7 +57,7 @@ fn synack_answers_syn() {
     let (_, r, mut st) = request(true);
     let ts = st.stamp(&r, 6_000_000);
     let sa = r.synack(ts, None);
-    assert_eq!((sa.seq, sa.ack), (99, 11));
+    assert_eq!((sa.seq, sa.ack), (Seq::new(99), Seq::new(11)));
     assert_eq!(sa.flags, flags::SYN | flags::ACK);
     assert_eq!(sa.mss, Some(1460));
     assert!(sa.ws.is_some() && sa.sack_perm);
@@ -111,7 +111,10 @@ fn out_of_window() {
     let data = seg(end + 1, 100, flags::ACK, 5);
     assert_eq!(check(&r, &mut st, &data, 0, 5200).0, Verdict::Ack);
     let a = r.ack(5200);
-    assert_eq!((a.seq, a.ack, a.flags), (100, 11, flags::ACK));
+    assert_eq!(
+        (a.seq, a.ack, a.flags),
+        (Seq::new(100), Seq::new(11), flags::ACK)
+    );
     assert_eq!(u32::from(a.wnd), r.window() >> r.rcv_wscale);
     assert_eq!(a.ts, None);
     // A RST there is ignored

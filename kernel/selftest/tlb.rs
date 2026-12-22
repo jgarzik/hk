@@ -49,18 +49,16 @@ pub(super) fn run() -> Result<(), (&'static str, u64)> {
     let Some(other) = crate::smp::active_cpus().iter().find(|&c| c != me) else {
         return Ok(());
     };
-    let fa = &crate::FRAME_ALLOCATOR;
-    let (Some(f1), Some(f2)) = (fa.alloc(), fa.alloc()) else {
-        return Err(("tlb_canary_alloc", 0));
-    };
-    // SAFETY: fresh frames, through the direct map
-    unsafe {
-        *crate::arch::phys_to_virt(f1).cast::<u64>() = OLD;
-        *crate::arch::phys_to_virt(f2).cast::<u64>() = NEW;
-    }
-    let r = canary_run(f1, f2, other);
-    fa.free(f1);
-    fa.free(f2);
+    let mut f1 = crate::FRAME_ALLOCATOR
+        .alloc_frame()
+        .ok_or(("tlb_canary_alloc", 0))?;
+    let mut f2 = crate::FRAME_ALLOCATOR
+        .alloc_frame()
+        .ok_or(("tlb_canary_alloc", 0))?;
+    f1.as_bytes_mut()[..8].copy_from_slice(&OLD.to_ne_bytes());
+    f2.as_bytes_mut()[..8].copy_from_slice(&NEW.to_ne_bytes());
+    let r = canary_run(f1.phys_u64(), f2.phys_u64(), other);
+    drop((f1, f2));
     match r? {
         (OLD, NEW) => Ok(()),
         (OLD, seen) => Err(("tlb_canary_stale", seen)),
@@ -71,7 +69,7 @@ pub(super) fn run() -> Result<(), (&'static str, u64)> {
 /// Map `f1`, have `cpu` read it, retarget to `f2`, have it read again:
 /// what it saw
 fn canary_run(f1: u64, f2: u64, cpu: u32) -> Result<(u64, u64), (&'static str, u64)> {
-    use crate::mm::ioremap::{ioremap, iounmap, retarget};
+    use crate::mm::pgtable::ioremap::{ioremap, iounmap, retarget};
     // SAFETY: a frame this test owns and does not touch through the
     // direct map while the uncached alias exists (lockdep self-test)
     let va = unsafe { ioremap(f1, 4096) }.map_err(|_| ("tlb_canary_ioremap", 0))? as u64;

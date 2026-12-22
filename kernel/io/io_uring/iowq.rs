@@ -28,7 +28,7 @@
 //! gone (Linux io_wq_exit_start, io_wq_put_and_exit); SIGKILL (a group
 //! exit, exec's de_thread) ends them too.
 //!
-//! Locking: `Acct.q` and `IoWq.workers` are spin Mutex leaves, thread
+//! Locking: `Acct.q` and `IoWq.workers` are spin Spinlock leaves, thread
 //! context (no work is queued from an interrupt handler: completions go
 //! through the task context first); workers are started and woken after
 //! they are released. Work comes boxed (`Work::new`) and a worker's node
@@ -37,18 +37,17 @@
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::opreq::{OpReq, run_chain};
-use super::rw::Req;
-use crate::sync::spin::Mutex;
+use super::req::{IoReq, run_chain};
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::task::task_work::{TaskWork, WorkHead, task_work_run};
 use crate::task::tasklist::{TaskRef, task_ref};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::{try_arc, try_box};
-use crate::util::kmem::KVec;
 use crate::util::list::{ArcList, BoxList, Link};
 
 /// A worker idle this long exits, unless it is its pool's last (Linux
@@ -59,11 +58,11 @@ const IDLE_MS: u64 = 5000;
 pub enum WorkKind {
     /// An asynchronous O_DIRECT request whose nonblocking issue would
     /// wait: issued again, blocking (its end comes through its bios)
-    Dio(Arc<Req>),
+    Dio(Arc<IoReq>),
     /// An operation run to its end
-    Op(OpReq),
+    Req(IoReq),
     /// A link chain, its members in order (Linux IOSQE_IO_LINK)
-    Chain(KVec<OpReq>),
+    Chain(Vec<IoReq>),
 }
 
 /// A queued work item (Linux io_wq_work on its acct's work_list)
@@ -86,19 +85,19 @@ impl Work {
     /// Run it to its end
     fn run(self) {
         match self.kind {
-            WorkKind::Dio(r) => r.issue_blocking(),
-            WorkKind::Op(o) => o.run(),
+            WorkKind::Dio(r) => r.dio_issue_blocking(),
+            WorkKind::Req(o) => o.run(),
             WorkKind::Chain(c) => run_chain(c),
         }
     }
 
     /// End it unrun: ECANCELED (Linux io_wq_cancel_cb)
-    fn cancel(self) {
+    pub(super) fn cancel(self) {
         match self.kind {
-            WorkKind::Dio(r) => r.cancel(),
-            WorkKind::Op(o) => o.cancel(),
+            WorkKind::Dio(r) => r.dio_cancel(),
+            WorkKind::Req(o) => o.cancel(),
             WorkKind::Chain(c) => {
-                for o in c.into_vec() {
+                for o in c {
                     o.cancel();
                 }
             }
@@ -108,7 +107,7 @@ impl Work {
 
 /// One pool (Linux io_wq_acct)
 struct Acct {
-    q: Mutex<AcctQ>,
+    q: Spinlock<AcctQ>,
     /// Its workers wait here for work
     wait: WaitQueue,
 }
@@ -124,7 +123,7 @@ struct AcctQ {
 impl Acct {
     const fn new() -> Self {
         Self {
-            q: Mutex::new(AcctQ {
+            q: Spinlock::new(AcctQ {
                 list: BoxList::new(),
                 workers: 0,
                 idle: 0,
@@ -148,7 +147,7 @@ pub struct IoWq {
     /// The running workers, to interrupt them at `cancel` (Linux
     /// wq->all_list through io_worker.all_list): each links itself, its
     /// node allocated when it was started
-    workers: Mutex<ArcList<WorkerLink>>,
+    workers: Spinlock<ArcList<WorkerLink>>,
     /// Woken when a worker exits
     gone: WaitQueue,
     /// Queued on the owner to start workers asked for elsewhere
@@ -196,7 +195,7 @@ impl IoWq {
             owner,
             me: spin::Once::new(),
             exiting: AtomicBool::new(false),
-            workers: Mutex::new(ArcList::new()),
+            workers: Spinlock::new(ArcList::new()),
             gone: WaitQueue::new(),
             spawn: spawn.clone(),
             retry,
@@ -262,56 +261,87 @@ impl IoWq {
     /// Start a worker of pool `i` in the owner's process (Linux
     /// create_io_worker); the owner runs this
     fn start(&self, i: usize) {
-        let Some(wq) = self.me.get().and_then(Weak::upgrade) else {
-            return;
-        };
+        #[cfg(test)]
         {
-            let mut q = self.accts[i].q.lock();
-            if self.exiting.load(Ordering::Acquire)
-                || q.workers >= Self::max(i)
-                || q.list.is_empty()
-            {
+            // Host unit tests have no kernel scheduler / `create_io_thread`;
+            // tests drive queued work explicitly via `drain_for_test()`.
+            let _ = i;
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let Some(wq) = self.me.get().and_then(Weak::upgrade) else {
                 return;
-            }
-            q.workers += 1;
-        }
-        let started = try_arc(IoWorker {
-            link: Link::new(),
-            task: spin::Once::new(),
-        })
-        .and_then(|worker| try_arc(WorkerArg { wq, i, worker }))
-        .and_then(|a| {
-            let a: Arc<dyn core::any::Any + Send + Sync> = a;
-            crate::task::fork::create_io_thread(worker, a)
-        });
-        if started.is_ok() {
-            self.retries.store(0, Ordering::Relaxed);
-        }
-        if let Err(e) = started {
-            if self.should_retry(e) {
-                // Asked again a little later, the signal handled by
-                // then (Linux queue_create_worker_retry: 5 ms per try)
+            };
+            {
+                let mut q = self.accts[i].q.lock();
+                if self.exiting.load(Ordering::Acquire)
+                    || q.workers >= Self::max(i)
+                    || q.list.is_empty()
                 {
+                    return;
+                }
+                q.workers += 1;
+            }
+            let started = try_arc(IoWorker {
+                link: Link::new(),
+                task: spin::Once::new(),
+            })
+            .and_then(|worker| try_arc(WorkerArg { wq, i, worker }))
+            .and_then(|a| {
+                let a: Arc<dyn core::any::Any + Send + Sync> = a;
+                crate::task::fork::create_io_thread(worker, a)
+            });
+            if started.is_ok() {
+                self.retries.store(0, Ordering::Relaxed);
+            }
+            if let Err(e) = started {
+                if self.should_retry(e) {
+                    // Asked again a little later, the signal handled by
+                    // then (Linux queue_create_worker_retry: 5 ms per try)
+                    {
+                        let mut q = self.accts[i].q.lock();
+                        q.workers -= 1;
+                        q.want = true;
+                    }
+                    let n = self.retries.fetch_add(1, Ordering::Relaxed) + 1;
+                    let ticks = crate::task::sched::ms_to_ticks(u64::from(n) * 5).max(1);
+                    crate::task::workqueue::SYSTEM_WQ.queue_delayed_work(self.retry.clone(), ticks);
+                    return;
+                }
+                let orphans = {
                     let mut q = self.accts[i].q.lock();
                     q.workers -= 1;
-                    q.want = true;
-                }
-                let n = self.retries.fetch_add(1, Ordering::Relaxed) + 1;
-                let ticks = crate::task::percpu::ms_to_ticks(u64::from(n) * 5).max(1);
-                crate::task::workqueue::SYSTEM_WQ.queue_delayed_work(self.retry.clone(), ticks);
-                return;
+                    // None left to run them: they end unrun
+                    if q.workers == 0 {
+                        core::mem::take(&mut q.list)
+                    } else {
+                        BoxList::new()
+                    }
+                };
+                cancel_all(orphans);
             }
-            let orphans = {
-                let mut q = self.accts[i].q.lock();
-                q.workers -= 1;
-                // None left to run them: they end unrun
-                if q.workers == 0 {
-                    core::mem::take(&mut q.list)
-                } else {
-                    BoxList::new()
+        }
+    }
+
+    /// Execute all currently queued work items synchronously (host unit tests).
+    #[cfg(test)]
+    pub(super) fn drain_for_test(&self) {
+        loop {
+            let mut ran = false;
+            for a in &self.accts {
+                while let Some(w) = a.q.lock().list.pop_front() {
+                    ran = true;
+                    if self.exiting.load(Ordering::Acquire) {
+                        (*w).cancel();
+                    } else {
+                        (*w).run();
+                    }
                 }
-            };
-            cancel_all(orphans);
+            }
+            if !ran {
+                break;
+            }
         }
     }
 
@@ -346,7 +376,7 @@ impl IoWq {
         }
         // Collect tasks onto a WakeQ under leaf `self.workers` and wake
         // after releasing `self.workers` (preserves leaf discipline).
-        let mut wq = crate::task::wake_q::WakeQ::new();
+        let mut wq = crate::task::sched::wake_q::WakeQ::new();
         {
             let workers = self.workers.lock();
             for w in workers.iter() {
@@ -441,7 +471,7 @@ fn work_loop(wq: &IoWq, i: usize) -> bool {
             continue;
         }
         a.q.lock().idle += 1;
-        let ticks = crate::task::percpu::ms_to_ticks(IDLE_MS);
+        let ticks = crate::task::sched::ms_to_ticks(IDLE_MS);
         let left = a.wait.wait_event_interruptible_timeout(
             || {
                 !a.q.lock().list.is_empty()

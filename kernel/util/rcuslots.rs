@@ -108,6 +108,7 @@ impl<R: RcuRef> Slots<R> {
     }
 
     /// Whether it has none
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.s.is_empty()
     }
@@ -186,15 +187,11 @@ impl<R: RcuRef> SlotsOwner<R> {
         SlotsRef(self.0.clone())
     }
 
-    /// The array, borrowed
-    pub fn slots(&self) -> &Slots<R> {
-        &self.0
-    }
-
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

@@ -44,7 +44,7 @@ use core::sync::atomic::{
 };
 
 use crate::sync::rcu::{HasRcuPuts, RcuReadGuard, put_rcu, synchronize};
-use crate::sync::spin::{Mutex, MutexGuard};
+use crate::sync::{Spinlock, SpinlockGuard};
 use crate::util::error::KernelError;
 
 /// The marker ending a chain whose value is `v` (Linux
@@ -177,7 +177,7 @@ pub struct NullsHead<A: NullsAdapter> {
     id: AtomicUsize,
     /// Writers' lock; one lockdep class per table (where `new` or
     /// `table` was called), and two of a table are never held at once
-    lock: Mutex<()>,
+    lock: Spinlock<()>,
     /// It drops `Arc<Item>`s wherever it goes: Send/Sync as Arc's
     _owns: PhantomData<Arc<A::Item>>,
 }
@@ -192,7 +192,7 @@ impl<A: NullsAdapter> NullsHead<A> {
             first: AtomicPtr::new(self::nulls(nulls)),
             nulls,
             id: AtomicUsize::new(0),
-            lock: Mutex::new(()),
+            lock: Spinlock::new(()),
             _owns: PhantomData,
         }
     }
@@ -291,7 +291,7 @@ impl<A: NullsAdapter> Drop for NullsHead<A> {
 #[must_use]
 pub struct NullsGuard<'a, A: NullsAdapter> {
     head: &'a NullsHead<A>,
-    _lock: MutexGuard<'a, ()>,
+    _lock: SpinlockGuard<'a, ()>,
 }
 
 impl<A: NullsAdapter> NullsGuard<'_, A> {
@@ -499,6 +499,7 @@ pub struct NullsUnlinked<A: NullsAdapter>(Option<Arc<A::Item>>, PhantomData<fn()
 
 impl<A: NullsAdapter> NullsUnlinked<A> {
     /// The entry
+    #[cfg(test)]
     pub fn item(&self) -> &A::Item {
         self.0.as_deref().expect("NullsUnlinked: taken")
     }

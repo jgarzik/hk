@@ -1,306 +1,1227 @@
-//! Credential switches (Linux kernel/cred.c): commit_creds' publish and
-//! the current task's id setters the set*id syscalls build on.
+//! Task credentials, identity newtypes, and credential transitions
+//!
+//! Mirrors Linux `kernel/cred.c`:
+//! - [`Uid`] and [`Gid`] distinct `#[repr(transparent)]` newtypes
+//! - [`Cred`], [`CredRcu`], and [`GroupInfo`]
+//! - Single [`prepare_creds`] / edit / [`commit_creds`] builder lifecycle
+//! - Pure credential transition helpers shared by `set*uid` / `set*gid`
+//! - `capget` and `capset` syscalls
 
-use super::percpu::{current, current_cred};
+use super::cap::{
+    CAP_EMPTY_SET, CAP_FULL_SET, CAP_SETPCAP, Cap, KernelCap, cap_fix_setfsuid, cap_fix_setuid,
+    capable,
+};
+use super::clone_flags::CLONE_THREAD;
+use super::current::{current, current_pid, with_current_cred};
 use super::tasklist::TASKLIST;
-use crate::ns::Namespace;
-use crate::task::{Cred, Task};
-use crate::util::error::KernelError;
+use super::ucount::{Ucount, UcountsRef};
+use super::{Task, flag_nproc_exceeded};
+use crate::uaccess::UserPtr;
+use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;
+use core::fmt;
+use core::ops::{Deref, DerefMut};
 
-/// commit_creds' switch (Linux kernel/cred.c commit_creds): the new set
-/// is published under no lock (rcu_assign_pointer), the old one dropped
-/// a grace period later (put_cred_rcu); others read it under RCU
-pub fn commit_creds_impl(new: alloc::sync::Arc<Cred>) {
+// =============================================================================
+// Uid / Gid newtypes
+// =============================================================================
+
+/// User ID newtype (Linux `kuid_t`).
+///
+/// Distinct from [`Gid`] so accidentally swapping a user ID and group ID
+/// is caught at compile time.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Uid(u32);
+
+impl Uid {
+    /// Superuser UID (`0`).
+    pub const ROOT: Self = Self(0);
+    /// Invalid / sentinel UID (`u32::MAX`, `-1` in `setre*`/`setres*`/`setfsuid`).
+    pub const INVALID: Self = Self(u32::MAX);
+
+    /// Wrap a raw `u32` UID (at syscall/ABI or filesystem boundaries).
+    #[inline]
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Convert a raw `-1`-sentinel `u32` into `Option<Uid>` (`None` for [`Self::INVALID`]).
+    #[inline]
+    pub const fn from_opt(raw: u32) -> Option<Self> {
+        if raw == Self::INVALID.0 {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    /// Return the underlying raw `u32`.
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// True if this is root (`Uid::ROOT`).
+    #[inline]
+    pub const fn is_root(self) -> bool {
+        self.0 == Self::ROOT.0
+    }
+
+    /// True if this is not the invalid sentinel (`Uid::INVALID`).
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 != Self::INVALID.0
+    }
+}
+
+impl fmt::Display for Uid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// Group ID newtype (Linux `kgid_t`).
+///
+/// Distinct from [`Uid`] so accidentally swapping a group ID and user ID
+/// is caught at compile time.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Gid(u32);
+
+impl Gid {
+    /// Root GID (`0`).
+    pub const ROOT: Self = Self(0);
+    /// Invalid / sentinel GID (`u32::MAX`, `-1` in `setre*`/`setres*`/`setfsgid`).
+    pub const INVALID: Self = Self(u32::MAX);
+
+    /// Wrap a raw `u32` GID (at syscall/ABI or filesystem boundaries).
+    #[inline]
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Convert a raw `-1`-sentinel `u32` into `Option<Gid>` (`None` for [`Self::INVALID`]).
+    #[inline]
+    pub const fn from_opt(raw: u32) -> Option<Self> {
+        if raw == Self::INVALID.0 {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    /// Return the underlying raw `u32`.
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// True if this is root (`Gid::ROOT`).
+    #[inline]
+    pub const fn is_root(self) -> bool {
+        self.0 == Self::ROOT.0
+    }
+
+    /// True if this is not the invalid sentinel (`Gid::INVALID`).
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 != Self::INVALID.0
+    }
+}
+
+impl fmt::Display for Gid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+// =============================================================================
+// Cred, CredRcu, GroupInfo
+// =============================================================================
+
+/// Task credentials (Linux-compatible model)
+///
+/// Linux has multiple credential sets: real, effective, saved, filesystem.
+/// For permission checking, fsuid/fsgid are used. This tracks all eight IDs
+/// as Linux does, plus the five capability sets.
+///
+/// Mirrors Linux's `struct cred` from `include/linux/cred.h`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cred {
+    /// Real user ID
+    pub uid: Uid,
+    /// Real group ID
+    pub gid: Gid,
+    /// Saved set-user-ID (for setuid binaries and privilege switching)
+    pub suid: Uid,
+    /// Saved set-group-ID (for setgid binaries and privilege switching)
+    pub sgid: Gid,
+    /// Effective user ID
+    pub euid: Uid,
+    /// Effective group ID
+    pub egid: Gid,
+    /// Filesystem user ID (used for permission checks)
+    pub fsuid: Uid,
+    /// Filesystem group ID (used for permission checks)
+    pub fsgid: Gid,
+
+    // Capability sets (mirrors Linux's struct cred)
+    /// Capabilities children can inherit
+    pub cap_inheritable: KernelCap,
+    /// Capabilities we're permitted to use
+    pub cap_permitted: KernelCap,
+    /// Capabilities we can actually use (checked by capable())
+    pub cap_effective: KernelCap,
+    /// Capability bounding set (limits caps that can be gained)
+    pub cap_bset: KernelCap,
+    /// Ambient capability set (automatically inherited by children)
+    pub cap_ambient: KernelCap,
+    /// Capability securebits (Linux `cred->securebits`: `securebits::SECBIT_*`)
+    pub securebits: u32,
+    /// Supplementary groups, sorted (Linux `group_info`)
+    pub groups: GroupInfo,
+    /// The real uid's counters (Linux `cred->ucounts`): a counted
+    /// reference, pointed at a new uid's by `set_cred_ucounts` before a
+    /// uid change is committed
+    pub ucounts: UcountsRef,
+    /// Its deferred release once a task stops publishing it (Linux
+    /// `cred->rcu`, `put_cred_rcu`): `TaskCred`'s retired references
+    /// go through `put_rcu`
+    pub rcu: CredRcu,
+}
+
+/// A [`Cred`]'s `RcuPuts`: a copy gets a fresh one, and it takes no
+/// part in comparison or printing
+#[derive(Default)]
+pub struct CredRcu(crate::sync::rcu::RcuPuts);
+
+impl CredRcu {
+    pub const fn new() -> Self {
+        Self(crate::sync::rcu::RcuPuts::new())
+    }
+}
+
+impl Clone for CredRcu {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for CredRcu {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CredRcu {}
+
+impl fmt::Debug for CredRcu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CredRcu")
+    }
+}
+
+// SAFETY: a field of Cred named for this use only (CredRcu.0)
+unsafe impl crate::sync::rcu::HasRcuPuts for Cred {
+    fn rcu_puts(&self) -> &crate::sync::rcu::RcuPuts {
+        &self.rcu.0
+    }
+}
+
+/// Supplementary group list (Linux `struct group_info`): sorted and
+/// shared, replaced whole by `setgroups`; empty without an allocation
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupInfo(Option<Arc<[Gid]>>);
+
+/// Linux `NGROUPS_MAX`
+pub const NGROUPS_MAX: usize = 65536;
+
+impl GroupInfo {
+    pub const EMPTY: Self = Self(None);
+
+    /// A list from any order (Linux `groups_sort`; duplicates kept, as
+    /// Linux does)
+    pub fn new(mut gids: alloc::vec::Vec<Gid>) -> Self {
+        if gids.is_empty() {
+            return Self::EMPTY;
+        }
+        gids.sort_unstable();
+        Self(Some(gids.into()))
+    }
+
+    pub fn as_slice(&self) -> &[Gid] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+
+    /// Linux `groups_search`
+    pub fn contains(&self, gid: Gid) -> bool {
+        self.as_slice().binary_search(&gid).is_ok()
+    }
+}
+
+impl Cred {
+    /// Root credentials (uid=0, gid=0, full capabilities)
+    pub const fn root() -> Self {
+        Self {
+            uid: Uid::ROOT,
+            gid: Gid::ROOT,
+            suid: Uid::ROOT,
+            sgid: Gid::ROOT,
+            euid: Uid::ROOT,
+            egid: Gid::ROOT,
+            fsuid: Uid::ROOT,
+            fsgid: Gid::ROOT,
+            cap_inheritable: CAP_EMPTY_SET,
+            cap_permitted: CAP_FULL_SET,
+            cap_effective: CAP_FULL_SET,
+            cap_bset: CAP_FULL_SET,
+            cap_ambient: CAP_EMPTY_SET, // Ambient starts empty even for root
+            securebits: 0,
+            groups: GroupInfo::EMPTY,
+            ucounts: UcountsRef::INIT,
+            rcu: CredRcu::new(),
+        }
+    }
+
+    /// Create credentials for a specific user/group
+    ///
+    /// Sets all credential fields (uid, suid, euid, fsuid) to the same value.
+    /// For root (`Uid::ROOT`), grants full capabilities.
+    /// For non-root, grants empty capabilities. The counters are root's
+    /// until `set_cred_ucounts` points them at `uid`'s.
+    #[cfg(test)]
+    pub const fn new(uid: Uid, gid: Gid) -> Self {
+        let (caps, bset) = if uid.is_root() {
+            (CAP_FULL_SET, CAP_FULL_SET)
+        } else {
+            (CAP_EMPTY_SET, CAP_FULL_SET) // Bounding set is full even for non-root
+        };
+
+        Self {
+            uid,
+            gid,
+            suid: uid,
+            sgid: gid,
+            euid: uid,
+            egid: gid,
+            fsuid: uid,
+            fsgid: gid,
+            cap_inheritable: CAP_EMPTY_SET,
+            cap_permitted: caps,
+            cap_effective: caps,
+            cap_bset: bset,
+            cap_ambient: CAP_EMPTY_SET,
+            securebits: 0,
+            groups: GroupInfo::EMPTY,
+            ucounts: UcountsRef::INIT,
+            rcu: CredRcu::new(),
+        }
+    }
+
+    /// Whether `cap` is set in the effective capability set.
+    #[inline]
+    pub const fn has_cap(&self, cap: Cap) -> bool {
+        self.cap_effective.has(cap)
+    }
+
+    /// Linux `in_group_p`: matches `fsgid` or any supplementary group.
+    #[inline]
+    pub fn in_group(&self, gid: Gid) -> bool {
+        self.fsgid == gid || self.groups.contains(gid)
+    }
+}
+
+impl Default for Cred {
+    fn default() -> Self {
+        Self::root()
+    }
+}
+
+// =============================================================================
+// Linux-style prepare_creds / edit / commit_creds builder
+// =============================================================================
+
+/// Uniquely-owned mutable credential draft returned by [`prepare_creds`].
+///
+/// The backing `Arc<Cred>` is allocated up front so OOM is reported by
+/// [`prepare_creds`] before any edits, callers mutate the draft in place
+/// via `DerefMut<Target = Cred>`, and [`commit_creds`] publishes it
+/// infallibly. Dropping a `PreparedCred` without committing aborts the
+/// credential change (Linux `abort_creds`).
+pub struct PreparedCred(Arc<Cred>);
+
+impl PreparedCred {
+    /// Wrap a newly constructed [`Cred`] into a uniquely-owned draft.
+    pub fn from_cred(cred: Cred) -> Result<Self, KernelError> {
+        Ok(Self(try_arc(cred)?))
+    }
+
+    /// Consume the draft and return the underlying `Arc<Cred>`.
+    pub fn into_arc(self) -> Arc<Cred> {
+        self.0
+    }
+}
+
+impl Deref for PreparedCred {
+    type Target = Cred;
+    #[inline]
+    fn deref(&self) -> &Cred {
+        &self.0
+    }
+}
+
+impl DerefMut for PreparedCred {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Cred {
+        Arc::get_mut(&mut self.0).expect("PreparedCred is uniquely owned")
+    }
+}
+
+/// Prepare a mutable credential draft cloned once from the current task's
+/// credentials (Linux `prepare_creds`).
+pub fn prepare_creds() -> Result<PreparedCred, KernelError> {
+    let draft = with_current_cred(Cred::clone);
+    PreparedCred::from_cred(draft)
+}
+
+/// Publish a prepared credential set to the current task (Linux
+/// `commit_creds`).
+///
+/// Handles all side effects in one place:
+/// - checks `PF_NPROC_EXCEEDED` and migrates `Ucount::Nproc` when real UID /
+///   `ucounts` changed;
+/// - clears `mm.dumpable` and `pdeath_signal` when effective/fs IDs changed
+///   or permitted capabilities increased;
+/// - publishes the new `Arc<Cred>` lock-free (`rcu_assign_pointer`), retiring
+///   the old credentials via `put_rcu`.
+pub fn commit_creds(new: PreparedCred) {
+    let new = new.into_arc();
     let me = current();
     if me.tid() == 0 {
         return; // The boot task keeps its static root credentials
     }
-    // Its own credentials, not an override in force (Linux commit_creds
-    // replaces real_cred and cred together)
-    let old = Task::cred(&me);
+    let (old_ucounts, ids_changed) = {
+        // Objective credentials, not an override in force (Linux commit_creds
+        // replaces real_cred and cred together).
+        let g = crate::sync::rcu::read_lock();
+        let old = me.cred_rcu(&g);
+        let gains_caps = new.cap_permitted.0 & !old.cap_permitted.0 != 0;
+        let ids_changed = old.euid != new.euid
+            || old.egid != new.egid
+            || old.fsuid != new.fsuid
+            || old.fsgid != new.fsgid
+            || gains_caps;
+        (old.ucounts.clone(), ids_changed)
+    };
 
-    // Changing euid/egid/fsuid/fsgid makes the task non-dumpable
-    // (suid_dumpable, default 0), so a less-privileged identity can't ptrace
-    // or core-dump state obtained under the old one (Linux kernel/cred.c
-    // commit_creds)
-    let gains_caps = new.cap_permitted.0 & !old.cap_permitted.0 != 0;
-    let ids_changed = old.euid != new.euid
-        || old.egid != new.egid
-        || old.fsuid != new.fsuid
-        || old.fsgid != new.fsgid
-        || gains_caps;
-    drop(old);
+    if old_ucounts.uid() != new.uid {
+        flag_nproc_exceeded(&new);
+    }
+    // Move the task's RLIMIT_NPROC charge to its new user (Linux
+    // commit_creds: inc_rlimit_ucounts before, dec after the switch).
+    let moved = old_ucounts != new.ucounts;
+    if moved {
+        new.ucounts.inc(Ucount::Nproc, 1);
+    }
+
     if ids_changed {
         // SAFETY: the task itself
         if let Some(mm) = unsafe { Task::mm(&me) } {
-            // On the mm: every thread sharing it (Linux set_dumpable(
-            // task->mm))
+            // On the mm: every thread sharing it (Linux set_dumpable(task->mm))
             mm.set_dumpable(crate::task::dumpable::SUID_DUMP_DISABLE);
         }
         // Its parent no longer signals it at death (Linux commit_creds:
-        // pdeath_signal = 0 before the new set is published); a
-        // TaskInner field, written under TASKLIST
-        if let Some(mut t) = TASKLIST.write().view_mut(&me) {
-            t.pdeath_signal = None;
-        }
+        // pdeath_signal = 0 before the new set is published); lock-free
+        // atomic on Task.
+        me.set_pdeath_signal(None);
     }
+
     // SAFETY: the task itself
     unsafe { me.set_cred(new) };
+
+    if moved {
+        old_ucounts.dec(Ucount::Nproc, 1);
+    }
+}
+
+/// Copy credentials for fork/clone (Linux `copy_creds`):
+/// - `CLONE_THREAD`: share the `Arc<Cred>`
+/// - Otherwise (fork): allocate an independent deep copy
+pub fn copy_creds(clone_flags: u64, parent_cred: &Arc<Cred>) -> Result<Arc<Cred>, KernelError> {
+    if clone_flags & CLONE_THREAD != 0 {
+        Ok(parent_cred.clone())
+    } else {
+        try_arc((**parent_cred).clone())
+    }
 }
 
 /// Task `t` (the caller itself) moves to user namespace `new` (Linux
-/// commit_creds -> switch_cred_namespaces when the user namespace
+/// `commit_creds` -> `switch_cred_namespaces` when the user namespace
 /// changes): the active reference its credentials hold moves, under
-/// TASKLIST, as `TaskInner.user_ns` is written; the old namespace is
-/// dropped after it
+/// `TASKLIST`, as `TaskInner.user_ns` is written; the old namespace is
+/// dropped after it.
 pub fn switch_cred_namespaces(t: &Task, new: &Arc<crate::ns::UserNamespace>) {
     let old = {
         let mut table = TASKLIST.write();
         let Some(mut v) = table.view_mut(t) else {
             return;
         };
-        if v.user_ns.as_ref().is_some_and(|u| Arc::ptr_eq(u, new)) {
+        if v.user_ns
+            .as_ref()
+            .is_some_and(|u| Arc::ptr_eq(u.passive(), new))
+        {
             return;
         }
-        new.active_get();
-        let old = v.user_ns.replace(new.clone());
-        if let Some(o) = &old {
-            o.active_put();
-        }
-        old
+        v.user_ns
+            .replace(crate::ns::NsActive::new_initial(new.clone()))
     };
     drop(old);
 }
 
-/// Update current task's UID (all fields: uid, suid, euid, fsuid)
-///
-/// Called by sys_setuid when privileged (euid==0) changes UID.
-/// Sets real, saved, effective, and filesystem UID - permanently drops root.
-/// This matches Linux setuid() semantics for privileged callers.
-///
-/// Uses Linux prepare_creds/commit_creds pattern to ensure credentials
-/// are persisted to TASKLIST for context switch.
-pub fn set_current_uid_all(uid: crate::task::Uid) -> Result<(), KernelError> {
-    let mut new_cred = crate::task::prepare_creds();
-    new_cred.uid = uid;
-    new_cred.suid = uid;
-    new_cred.euid = uid;
-    new_cred.fsuid = uid;
-    commit_uid_change(new_cred)
+// =============================================================================
+// Deduplicated UID/GID transition helpers (pure, unit-testable)
+// =============================================================================
+
+/// Apply selective `(ruid, euid, suid)` updates to `new` (with `fsuid`
+/// following `euid`) and run the Linux `cap_fix_setuid` transition.
+fn apply_resuid(
+    old: &Cred,
+    new: &mut Cred,
+    ruid: Option<Uid>,
+    euid: Option<Uid>,
+    suid: Option<Uid>,
+) {
+    if let Some(u) = ruid {
+        new.uid = u;
+    }
+    if let Some(u) = euid {
+        new.euid = u;
+        new.fsuid = u;
+    }
+    if let Some(u) = suid {
+        new.suid = u;
+    }
+    cap_fix_setuid(old, new);
 }
 
-/// Commit a uid change after the Linux capability fixup
-/// (cap_task_fix_setuid / cap_emulate_setxuid)
-fn commit_uid_change(mut new_cred: crate::task::Cred) -> Result<(), KernelError> {
-    let old = current_cred();
-    crate::task::cap_fix_setuid(&old, &mut new_cred);
-    // The new real uid's counters (Linux __sys_setuid et al.:
-    // set_cred_ucounts before commit_creds): EAGAIN without them
-    crate::task::set_cred_ucounts(&mut new_cred)?;
-    crate::task::commit_creds(try_arc(new_cred)?);
+/// Apply selective `(rgid, egid, sgid)` updates to `new` (with `fsgid`
+/// following `egid`).
+fn apply_resgid(new: &mut Cred, rgid: Option<Gid>, egid: Option<Gid>, sgid: Option<Gid>) {
+    if let Some(g) = rgid {
+        new.gid = g;
+    }
+    if let Some(g) = egid {
+        new.egid = g;
+        new.fsgid = g;
+    }
+    if let Some(g) = sgid {
+        new.sgid = g;
+    }
+}
+
+/// Validate and apply Linux `setuid(uid)` semantics onto `new`.
+pub fn transition_setuid(
+    old: &Cred,
+    new: &mut Cred,
+    uid: Uid,
+    can_setuid: impl FnOnce() -> bool,
+) -> KernelResult<()> {
+    if !uid.is_valid() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if can_setuid() {
+        apply_resuid(old, new, Some(uid), Some(uid), Some(uid));
+        return Ok(());
+    }
+    if uid == old.uid || uid == old.suid {
+        apply_resuid(old, new, None, Some(uid), None);
+        return Ok(());
+    }
+    Err(KernelError::NotPermitted)
+}
+
+/// Validate and apply Linux `setgid(gid)` semantics onto `new`.
+pub fn transition_setgid(
+    old: &Cred,
+    new: &mut Cred,
+    gid: Gid,
+    can_setgid: impl FnOnce() -> bool,
+) -> KernelResult<()> {
+    if !gid.is_valid() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if can_setgid() {
+        apply_resgid(new, Some(gid), Some(gid), Some(gid));
+        return Ok(());
+    }
+    if gid == old.gid || gid == old.sgid {
+        apply_resgid(new, None, Some(gid), None);
+        return Ok(());
+    }
+    Err(KernelError::NotPermitted)
+}
+
+/// Validate and apply Linux `setresuid(ruid, euid, suid)` semantics onto `new`.
+pub fn transition_setresuid(
+    old: &Cred,
+    new: &mut Cred,
+    ruid: Option<Uid>,
+    euid: Option<Uid>,
+    suid: Option<Uid>,
+    mut can_setuid: impl FnMut() -> bool,
+) -> KernelResult<()> {
+    if [ruid, euid, suid]
+        .into_iter()
+        .flatten()
+        .any(|u| !u.is_valid())
+    {
+        return Err(KernelError::InvalidArgument);
+    }
+    let is_permitted = |v: Uid| v == old.uid || v == old.euid || v == old.suid;
+    for target in [ruid, euid, suid].into_iter().flatten() {
+        if !is_permitted(target) && !can_setuid() {
+            return Err(KernelError::NotPermitted);
+        }
+    }
+    apply_resuid(old, new, ruid, euid, suid);
     Ok(())
 }
 
-/// Update current task's effective UID only (euid and fsuid)
-///
-/// Called by sys_setuid for non-root privilege drop.
-/// Sets effective and filesystem UID, leaving real UID unchanged.
-///
-/// Uses Linux prepare_creds/commit_creds pattern to ensure credentials
-/// are persisted to TASKLIST for context switch.
-pub fn set_current_euid(euid: crate::task::Uid) -> Result<(), KernelError> {
-    let mut new_cred = crate::task::prepare_creds();
-    new_cred.euid = euid;
-    new_cred.fsuid = euid; // fsuid follows euid
-    commit_uid_change(new_cred)
-}
-
-/// Update current task's GID (all fields: gid, sgid, egid, fsgid)
-///
-/// Called by sys_setgid when privileged (euid==0) changes GID.
-/// Sets real, saved, effective, and filesystem GID.
-/// This matches Linux setgid() semantics for privileged callers.
-///
-/// Uses Linux prepare_creds/commit_creds pattern to ensure credentials
-/// are persisted to TASKLIST for context switch.
-pub fn set_current_gid_all(gid: crate::task::Gid) -> Result<(), KernelError> {
-    let mut new_cred = crate::task::prepare_creds();
-    new_cred.gid = gid;
-    new_cred.sgid = gid;
-    new_cred.egid = gid;
-    new_cred.fsgid = gid;
-    crate::task::commit_creds(try_arc(new_cred)?);
+/// Validate and apply Linux `setresgid(rgid, egid, sgid)` semantics onto `new`.
+pub fn transition_setresgid(
+    old: &Cred,
+    new: &mut Cred,
+    rgid: Option<Gid>,
+    egid: Option<Gid>,
+    sgid: Option<Gid>,
+    mut can_setgid: impl FnMut() -> bool,
+) -> KernelResult<()> {
+    if [rgid, egid, sgid]
+        .into_iter()
+        .flatten()
+        .any(|g| !g.is_valid())
+    {
+        return Err(KernelError::InvalidArgument);
+    }
+    let is_permitted = |v: Gid| v == old.gid || v == old.egid || v == old.sgid;
+    for target in [rgid, egid, sgid].into_iter().flatten() {
+        if !is_permitted(target) && !can_setgid() {
+            return Err(KernelError::NotPermitted);
+        }
+    }
+    apply_resgid(new, rgid, egid, sgid);
     Ok(())
 }
 
-/// Update current task's effective GID only (egid and fsgid)
-///
-/// Called by sys_setgid for non-root privilege drop.
-/// Sets effective and filesystem GID, leaving real GID unchanged.
-///
-/// Uses Linux prepare_creds/commit_creds pattern to ensure credentials
-/// are persisted to TASKLIST for context switch.
-pub fn set_current_egid(egid: crate::task::Gid) -> Result<(), KernelError> {
-    let mut new_cred = crate::task::prepare_creds();
-    new_cred.egid = egid;
-    new_cred.fsgid = egid; // fsgid follows egid
-    crate::task::commit_creds(try_arc(new_cred)?);
+/// Validate and apply Linux `setreuid(ruid, euid)` semantics onto `new`.
+pub fn transition_setreuid(
+    old: &Cred,
+    new: &mut Cred,
+    ruid: Option<Uid>,
+    euid: Option<Uid>,
+    mut can_setuid: impl FnMut() -> bool,
+) -> KernelResult<()> {
+    if [ruid, euid].into_iter().flatten().any(|u| !u.is_valid()) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if let Some(r) = ruid
+        && r != old.uid
+        && r != old.euid
+        && !can_setuid()
+    {
+        return Err(KernelError::NotPermitted);
+    }
+    if let Some(e) = euid
+        && e != old.uid
+        && e != old.euid
+        && e != old.suid
+        && !can_setuid()
+    {
+        return Err(KernelError::NotPermitted);
+    }
+    // Linux: suid = new_euid if (ruid != -1) || (euid != -1 && new_euid != old.uid)
+    let new_suid = if ruid.is_some() {
+        Some(euid.unwrap_or(old.euid))
+    } else if euid.is_some_and(|e| e != old.uid) {
+        euid
+    } else {
+        None
+    };
+    apply_resuid(old, new, ruid, euid, new_suid);
     Ok(())
 }
 
-/// Get current task's saved UID (suid)
-pub fn get_current_suid() -> crate::task::Uid {
-    current_cred().suid
-}
-
-/// Get current task's saved GID (sgid)
-pub fn get_current_sgid() -> crate::task::Gid {
-    current_cred().sgid
-}
-
-/// Update current task's real, effective, and saved UIDs selectively
-///
-/// Called by sys_setresuid. Each field is only updated if Some.
-/// When euid changes, fsuid follows (Linux semantics).
-///
-/// Uses Linux prepare_creds/commit_creds pattern to ensure credentials
-/// are persisted to TASKLIST for context switch.
-pub fn set_current_resuid(
-    ruid: Option<crate::task::Uid>,
-    euid: Option<crate::task::Uid>,
-    suid: Option<crate::task::Uid>,
-) -> Result<(), KernelError> {
-    let mut new_cred = crate::task::prepare_creds();
-    if let Some(uid) = ruid {
-        new_cred.uid = uid;
+/// Validate and apply Linux `setregid(rgid, egid)` semantics onto `new`.
+pub fn transition_setregid(
+    old: &Cred,
+    new: &mut Cred,
+    rgid: Option<Gid>,
+    egid: Option<Gid>,
+    mut can_setgid: impl FnMut() -> bool,
+) -> KernelResult<()> {
+    if [rgid, egid].into_iter().flatten().any(|g| !g.is_valid()) {
+        return Err(KernelError::InvalidArgument);
     }
-    if let Some(uid) = euid {
-        new_cred.euid = uid;
-        new_cred.fsuid = uid; // fsuid follows euid
+    if let Some(r) = rgid
+        && r != old.gid
+        && r != old.egid
+        && !can_setgid()
+    {
+        return Err(KernelError::NotPermitted);
     }
-    if let Some(uid) = suid {
-        new_cred.suid = uid;
+    if let Some(e) = egid
+        && e != old.gid
+        && e != old.egid
+        && e != old.sgid
+        && !can_setgid()
+    {
+        return Err(KernelError::NotPermitted);
     }
-    commit_uid_change(new_cred)
-}
-
-/// Update current task's real, effective, and saved GIDs selectively
-///
-/// Called by sys_setresgid. Each field is only updated if Some.
-/// When egid changes, fsgid follows (Linux semantics).
-///
-/// Uses Linux prepare_creds/commit_creds pattern to ensure credentials
-/// are persisted to TASKLIST for context switch.
-pub fn set_current_resgid(
-    rgid: Option<crate::task::Gid>,
-    egid: Option<crate::task::Gid>,
-    sgid: Option<crate::task::Gid>,
-) -> Result<(), KernelError> {
-    let mut new_cred = crate::task::prepare_creds();
-    if let Some(gid) = rgid {
-        new_cred.gid = gid;
-    }
-    if let Some(gid) = egid {
-        new_cred.egid = gid;
-        new_cred.fsgid = gid; // fsgid follows egid
-    }
-    if let Some(gid) = sgid {
-        new_cred.sgid = gid;
-    }
-    crate::task::commit_creds(try_arc(new_cred)?);
+    // Linux: sgid = new_egid if (rgid != -1) || (egid != -1 && new_egid != old.gid)
+    let new_sgid = if rgid.is_some() {
+        Some(egid.unwrap_or(old.egid))
+    } else if egid.is_some_and(|e| e != old.gid) {
+        egid
+    } else {
+        None
+    };
+    apply_resgid(new, rgid, egid, new_sgid);
     Ok(())
 }
 
-/// Get current task's filesystem UID (fsuid)
-pub fn get_current_fsuid() -> crate::task::Uid {
-    current_cred().fsuid
+/// Validate and apply Linux `setfsuid(fsuid)` semantics onto `new`.
+///
+/// Returns `true` if `new` was updated and should be committed.
+pub fn transition_setfsuid(
+    old: &Cred,
+    new: &mut Cred,
+    fsuid: Uid,
+    can_setuid: impl FnOnce() -> bool,
+) -> bool {
+    if !fsuid.is_valid() {
+        return false;
+    }
+    let permitted = fsuid == old.uid
+        || fsuid == old.euid
+        || fsuid == old.suid
+        || fsuid == old.fsuid
+        || can_setuid();
+    if !permitted {
+        return false;
+    }
+    new.fsuid = fsuid;
+    cap_fix_setfsuid(old, new);
+    true
 }
 
-/// Get current task's filesystem GID (fsgid)
-pub fn get_current_fsgid() -> crate::task::Gid {
-    current_cred().fsgid
+/// Validate and apply Linux `setfsgid(fsgid)` semantics onto `new`.
+///
+/// Returns `true` if `new` was updated and should be committed.
+pub fn transition_setfsgid(
+    old: &Cred,
+    new: &mut Cred,
+    fsgid: Gid,
+    can_setgid: impl FnOnce() -> bool,
+) -> bool {
+    if !fsgid.is_valid() {
+        return false;
+    }
+    let permitted = fsgid == old.gid
+        || fsgid == old.egid
+        || fsgid == old.sgid
+        || fsgid == old.fsgid
+        || can_setgid();
+    if !permitted {
+        return false;
+    }
+    new.fsgid = fsgid;
+    true
 }
 
-/// Update current task's real and effective UIDs (setreuid semantics)
+// =============================================================================
+// Capability syscalls (capget, capset)
+// =============================================================================
+
+/// Legacy 32-bit capability version
+pub const _LINUX_CAPABILITY_VERSION_1: u32 = 0x19980330;
+/// Deprecated 64-bit capability version
+pub const _LINUX_CAPABILITY_VERSION_2: u32 = 0x20071026;
+/// Current 64-bit capability version
+pub const _LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
+/// Number of u32s per capability set in version 3
+pub const _LINUX_CAPABILITY_U32S_3: usize = 2;
+
+/// User-space capability header (for syscall ABI)
 ///
-/// Called by sys_setreuid. Each field is only updated if Some.
-/// Also updates suid if new_suid is Some.
-/// fsuid always follows euid (set to new euid value).
+/// Matches Linux's `struct __user_cap_header_struct`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CapUserHeader {
+    pub version: u32,
+    pub pid: i32,
+}
+crate::pod!(CapUserHeader { version, pid });
+
+/// User-space capability data (for syscall ABI)
 ///
-/// Uses Linux prepare_creds/commit_creds pattern to ensure credentials
-/// are persisted to TASKLIST for context switch.
-pub fn set_current_reuid(
-    ruid: Option<crate::task::Uid>,
-    euid: Option<crate::task::Uid>,
-    new_suid: Option<crate::task::Uid>,
-) -> Result<(), KernelError> {
-    let mut new_cred = crate::task::prepare_creds();
-    if let Some(uid) = ruid {
-        new_cred.uid = uid;
+/// Matches Linux's `struct __user_cap_data_struct`
+/// Note: For version 3, userspace provides an array of 2 of these
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CapUserData {
+    pub effective: u32,
+    pub permitted: u32,
+    pub inheritable: u32,
+}
+crate::pod!(CapUserData {
+    effective,
+    permitted,
+    inheritable
+});
+
+/// Validate capability header version and return number of u32s to copy
+///
+/// If the version is invalid, writes the current version back to the header
+/// and returns EINVAL.
+fn cap_validate_magic(header: UserPtr<CapUserHeader>) -> KernelResult<(usize, i32)> {
+    use crate::uaccess::{get_user, put_user};
+
+    if header.is_null() {
+        return Err(KernelError::BadAddress);
     }
-    if let Some(uid) = euid {
-        new_cred.euid = uid;
-        new_cred.fsuid = uid; // fsuid always follows euid
+    let hdr: CapUserHeader = get_user::<CapUserHeader>(header.addr())?;
+    match hdr.version {
+        _LINUX_CAPABILITY_VERSION_1 => Ok((1, hdr.pid)),
+        _LINUX_CAPABILITY_VERSION_2 | _LINUX_CAPABILITY_VERSION_3 => {
+            Ok((_LINUX_CAPABILITY_U32S_3, hdr.pid))
+        }
+        _ => {
+            let current_version = CapUserHeader {
+                version: _LINUX_CAPABILITY_VERSION_3,
+                pid: 0,
+            };
+            let _ = put_user::<CapUserHeader>(header.addr(), current_version);
+            Err(KernelError::InvalidArgument)
+        }
     }
-    if let Some(uid) = new_suid {
-        new_cred.suid = uid;
-    }
-    commit_uid_change(new_cred)
 }
 
-/// Update current task's real and effective GIDs (setregid semantics)
-///
-/// Called by sys_setregid. Each field is only updated if Some.
-/// Also updates sgid if new_sgid is Some.
-/// fsgid always follows egid (set to new egid value).
-///
-/// Uses Linux prepare_creds/commit_creds pattern to ensure credentials
-/// are persisted to TASKLIST for context switch.
-pub fn set_current_regid(
-    rgid: Option<crate::task::Gid>,
-    egid: Option<crate::task::Gid>,
-    new_sgid: Option<crate::task::Gid>,
-) -> Result<(), KernelError> {
-    let mut new_cred = crate::task::prepare_creds();
-    if let Some(gid) = rgid {
-        new_cred.gid = gid;
+/// sys_capget - get capabilities of a process
+pub fn sys_capget(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) -> KernelResult<()> {
+    use crate::uaccess::put_user;
+
+    let (tocopy, pid) = match cap_validate_magic(header) {
+        Ok(r) => r,
+        Err(KernelError::InvalidArgument) if data.is_null() => return Ok(()),
+        Err(e) => return Err(e),
+    };
+
+    if data.is_null() {
+        return Ok(());
     }
-    if let Some(gid) = egid {
-        new_cred.egid = gid;
-        new_cred.fsgid = gid; // fsgid always follows egid
+
+    let current_pid = super::pid::vnr(current_pid()) as i32;
+
+    if pid < 0 {
+        return Err(KernelError::InvalidArgument);
     }
-    if let Some(gid) = new_sgid {
-        new_cred.sgid = gid;
+    if pid != 0 && pid != current_pid {
+        // Querying another process's capabilities is not yet implemented
+        return Err(KernelError::NoProcess);
     }
-    crate::task::commit_creds(try_arc(new_cred)?);
+
+    let kdata = with_current_cred(|cred| {
+        [
+            CapUserData {
+                effective: cred.cap_effective.low(),
+                permitted: cred.cap_permitted.low(),
+                inheritable: cred.cap_inheritable.low(),
+            },
+            CapUserData {
+                effective: cred.cap_effective.high(),
+                permitted: cred.cap_permitted.high(),
+                inheritable: cred.cap_inheritable.high(),
+            },
+        ]
+    });
+
+    for (i, item) in kdata.iter().enumerate().take(tocopy) {
+        let dst = data.offset(i).ok_or(KernelError::BadAddress)?;
+        put_user::<CapUserData>(dst.addr(), *item)?;
+    }
     Ok(())
 }
 
-/// Set current task's filesystem UID directly
-///
-/// Called by sys_setfsuid. Does NOT auto-update when euid changes elsewhere.
-///
-/// Uses Linux prepare_creds/commit_creds pattern to ensure credentials
-/// are persisted to TASKLIST for context switch.
-pub fn set_current_fsuid(fsuid: crate::task::Uid) -> Result<(), KernelError> {
-    let mut new_cred = crate::task::prepare_creds();
-    new_cred.fsuid = fsuid;
-    crate::task::cap_fix_setfsuid(&current_cred(), &mut new_cred);
-    crate::task::commit_creds(try_arc(new_cred)?);
+/// sys_capset - set capabilities of current process
+pub fn sys_capset(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) -> KernelResult<()> {
+    use crate::uaccess::get_user;
+
+    let (tocopy, pid) = cap_validate_magic(header)?;
+
+    let current_pid = super::pid::vnr(current_pid()) as i32;
+    if pid != 0 && pid != current_pid {
+        return Err(KernelError::NotPermitted);
+    }
+
+    let mut kdata = [CapUserData::default(); 2];
+    for (i, item) in kdata.iter_mut().enumerate().take(tocopy) {
+        let src = data.offset(i).ok_or(KernelError::BadAddress)?;
+        *item = get_user::<CapUserData>(src.addr())?;
+    }
+
+    // Mask invalid capability bits (Linux `sys_capset` / `CAP_VALID_MASK`)
+    let mask = CAP_FULL_SET;
+    let effective = KernelCap::from_u32s(kdata[0].effective, kdata[1].effective).intersect(&mask);
+    let permitted = KernelCap::from_u32s(kdata[0].permitted, kdata[1].permitted).intersect(&mask);
+    let inheritable =
+        KernelCap::from_u32s(kdata[0].inheritable, kdata[1].inheritable).intersect(&mask);
+
+    // Validate and edit on a single prepared credential draft
+    let mut new = prepare_creds()?;
+    // Linux `security/commoncap.c` `cap_capset`:
+    // 1. Without CAP_SETPCAP, new pI must be subset of old pI | old pP
+    // 2. Always, new pI must be subset of old pI | old bset
+    // 3. New pP must be subset of old pP
+    // 4. New pE must be subset of new pP
+    if !capable(CAP_SETPCAP)
+        && !inheritable.is_subset(&new.cap_inheritable.union(&new.cap_permitted))
+    {
+        return Err(KernelError::NotPermitted);
+    }
+    if !inheritable.is_subset(&new.cap_inheritable.union(&new.cap_bset))
+        || !permitted.is_subset(&new.cap_permitted)
+        || !effective.is_subset(&permitted)
+    {
+        return Err(KernelError::NotPermitted);
+    }
+
+    // Preserve ambient invariant: pA' = pA & pP' & pI'
+    new.cap_effective = effective;
+    new.cap_permitted = permitted;
+    new.cap_inheritable = inheritable;
+    new.cap_ambient = new
+        .cap_ambient
+        .intersect(&permitted.intersect(&inheritable));
+    commit_creds(new);
     Ok(())
 }
 
-/// Set current task's filesystem GID directly
-///
-/// Called by sys_setfsgid. Does NOT auto-update when egid changes elsewhere.
-///
-/// Uses Linux prepare_creds/commit_creds pattern to ensure credentials
-/// are persisted to TASKLIST for context switch.
-pub fn set_current_fsgid(fsgid: crate::task::Gid) -> Result<(), KernelError> {
-    let mut new_cred = crate::task::prepare_creds();
-    new_cred.fsgid = fsgid;
-    crate::task::commit_creds(try_arc(new_cred)?);
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::cap::{
+        CAP_CHECKPOINT_RESTORE, CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_FS_SET, CAP_LAST_CAP,
+        CAP_NET_ADMIN, CAP_SETUID, CAP_VALID_MASK, securebits,
+    };
+
+    #[test]
+    fn uid_gid_newtype_invariants() {
+        assert_eq!(Uid::ROOT.raw(), 0);
+        assert!(Uid::ROOT.is_root());
+        assert!(Uid::ROOT.is_valid());
+        assert!(!Uid::INVALID.is_valid());
+        assert!(!Uid::INVALID.is_root());
+        assert_eq!(Uid::from_opt(u32::MAX), None);
+        assert_eq!(Uid::from_opt(1000), Some(Uid::new(1000)));
+        assert_eq!(alloc::format!("{}", Uid::new(42)), "42");
+
+        assert_eq!(Gid::ROOT.raw(), 0);
+        assert!(Gid::ROOT.is_root());
+        assert!(Gid::ROOT.is_valid());
+        assert!(!Gid::INVALID.is_valid());
+        assert!(!Gid::INVALID.is_root());
+        assert_eq!(Gid::from_opt(u32::MAX), None);
+        assert_eq!(Gid::from_opt(2000), Some(Gid::new(2000)));
+        assert_eq!(alloc::format!("{}", Gid::new(99)), "99");
+    }
+
+    #[test]
+    fn cap_newtype_bounds_and_bits() {
+        assert_eq!(CAP_CHOWN.raw(), 0);
+        assert_eq!(CAP_CHOWN.bit(), 1u64);
+        assert_eq!(CAP_CHECKPOINT_RESTORE.raw(), 40);
+        assert_eq!(CAP_LAST_CAP, CAP_CHECKPOINT_RESTORE);
+        assert_eq!(CAP_CHECKPOINT_RESTORE.bit(), 1u64 << 40);
+
+        for n in 0..=40 {
+            let cap = Cap::from_u32(n).expect("valid cap");
+            assert_eq!(cap.raw(), n);
+            assert_eq!(cap.bit(), 1u64 << n);
+            assert!(CAP_FULL_SET.has(cap));
+            assert!(!CAP_EMPTY_SET.has(cap));
+        }
+        assert_eq!(Cap::from_u32(41), None);
+        assert_eq!(Cap::from_u32(u32::MAX), None);
+        assert_eq!(CAP_VALID_MASK, (1u64 << 41) - 1);
+
+        let mut set = CAP_EMPTY_SET;
+        set.raise(CAP_NET_ADMIN);
+        assert!(set.has(CAP_NET_ADMIN));
+        assert!(!set.has(CAP_SETUID));
+        set.drop(CAP_NET_ADMIN);
+        assert!(!set.has(CAP_NET_ADMIN));
+    }
+
+    #[test]
+    fn cred_helpers_and_prepared_cred() {
+        let mut c = Cred::new(Uid::new(1000), Gid::new(1000));
+        assert!(!c.has_cap(CAP_DAC_OVERRIDE));
+        c.groups = GroupInfo::new(alloc::vec![Gid::new(30), Gid::new(10), Gid::new(20)]);
+        assert!(c.in_group(Gid::new(1000)));
+        assert!(c.in_group(Gid::new(20)));
+        assert!(!c.in_group(Gid::new(99)));
+        assert_eq!(
+            c.groups.as_slice(),
+            &[Gid::new(10), Gid::new(20), Gid::new(30)]
+        );
+
+        let mut draft = PreparedCred::from_cred(c).expect("alloc PreparedCred");
+        draft.cap_effective.raise(CAP_NET_ADMIN);
+        assert!(draft.has_cap(CAP_NET_ADMIN));
+        let arc = draft.into_arc();
+        assert!(arc.has_cap(CAP_NET_ADMIN));
+    }
+
+    #[test]
+    fn setuid_privileged_drops_caps_and_respects_keepcaps() {
+        // Privileged root -> non-root permanently drops all caps
+        let old = Cred::root();
+        let mut new = old.clone();
+        transition_setuid(&old, &mut new, Uid::new(1000), || true).expect("setuid");
+        assert_eq!(
+            (new.uid, new.euid, new.suid, new.fsuid),
+            (
+                Uid::new(1000),
+                Uid::new(1000),
+                Uid::new(1000),
+                Uid::new(1000)
+            )
+        );
+        assert_eq!(new.cap_permitted, CAP_EMPTY_SET);
+        assert_eq!(new.cap_effective, CAP_EMPTY_SET);
+        assert_eq!(new.cap_ambient, CAP_EMPTY_SET);
+
+        // With PR_SET_KEEPCAPS (SECBIT_KEEP_CAPS): permitted preserved, effective & ambient cleared
+        let mut old_keep = Cred::root();
+        old_keep.securebits = securebits::SECBIT_KEEP_CAPS;
+        old_keep.cap_inheritable = CAP_FULL_SET;
+        old_keep.cap_ambient.raise(CAP_NET_ADMIN);
+        let mut new_keep = old_keep.clone();
+        transition_setuid(&old_keep, &mut new_keep, Uid::new(1000), || true)
+            .expect("setuid keepcaps");
+        assert_eq!(new_keep.cap_permitted, CAP_FULL_SET);
+        assert_eq!(new_keep.cap_effective, CAP_EMPTY_SET);
+        assert_eq!(new_keep.cap_ambient, CAP_EMPTY_SET);
+
+        // Unprivileged setuid binary toggling euid between uid=1000 and suid=0
+        let mut suid_prog = Cred::new(Uid::new(1000), Gid::new(1000));
+        suid_prog.euid = Uid::ROOT;
+        suid_prog.suid = Uid::ROOT;
+        suid_prog.fsuid = Uid::ROOT;
+        suid_prog.cap_permitted = CAP_FULL_SET;
+        suid_prog.cap_effective = CAP_FULL_SET;
+
+        let mut dropped = suid_prog.clone();
+        transition_setuid(&suid_prog, &mut dropped, Uid::new(1000), || false)
+            .expect("drop euid to real uid");
+        assert_eq!(dropped.euid, Uid::new(1000));
+        assert_eq!(dropped.fsuid, Uid::new(1000));
+        assert_eq!(dropped.suid, Uid::ROOT);
+        assert_eq!(dropped.cap_permitted, CAP_FULL_SET);
+        assert_eq!(dropped.cap_effective, CAP_EMPTY_SET);
+
+        // Switching euid back to 0 restores effective caps from permitted
+        let mut restored = dropped.clone();
+        transition_setuid(&dropped, &mut restored, Uid::ROOT, || false)
+            .expect("restore euid to saved root");
+        assert_eq!(restored.euid, Uid::ROOT);
+        assert_eq!(restored.cap_effective, CAP_FULL_SET);
+
+        // Unprivileged cannot switch to arbitrary UID
+        let mut denied = dropped.clone();
+        assert_eq!(
+            transition_setuid(&dropped, &mut denied, Uid::new(2000), || false),
+            Err(KernelError::NotPermitted)
+        );
+    }
+
+    #[test]
+    fn setreuid_and_setresuid_transitions() {
+        let mut old = Cred::new(Uid::new(1000), Gid::new(1000));
+        old.euid = Uid::new(2000);
+        old.suid = Uid::new(3000);
+        old.fsuid = Uid::new(2000);
+
+        // setreuid(None, Some(3000)): euid != old.uid, so suid becomes 3000 and fsuid follows euid
+        let mut new = old.clone();
+        transition_setreuid(&old, &mut new, None, Some(Uid::new(3000)), || false)
+            .expect("setreuid euid=suid");
+        assert_eq!(new.uid, Uid::new(1000));
+        assert_eq!(new.euid, Uid::new(3000));
+        assert_eq!(new.fsuid, Uid::new(3000));
+        assert_eq!(new.suid, Uid::new(3000));
+
+        // setreuid(Some(2000), None): ruid changed, so suid becomes old.euid (2000)
+        let mut new2 = old.clone();
+        transition_setreuid(&old, &mut new2, Some(Uid::new(2000)), None, || false)
+            .expect("setreuid ruid=euid");
+        assert_eq!(new2.uid, Uid::new(2000));
+        assert_eq!(new2.euid, Uid::new(2000));
+        assert_eq!(new2.suid, Uid::new(2000));
+
+        // setreuid(Some(3000), None): unprivileged cannot set ruid to suid
+        let mut new3 = old.clone();
+        assert_eq!(
+            transition_setreuid(&old, &mut new3, Some(Uid::new(3000)), None, || false),
+            Err(KernelError::NotPermitted)
+        );
+
+        // setresuid can set ruid to suid when unprivileged
+        let mut new4 = old.clone();
+        transition_setresuid(&old, &mut new4, Some(Uid::new(3000)), None, None, || false)
+            .expect("setresuid ruid=suid");
+        assert_eq!(new4.uid, Uid::new(3000));
+        assert_eq!(new4.euid, Uid::new(2000));
+        assert_eq!(new4.suid, Uid::new(3000));
+
+        // setresuid privileged root -> non-root drops all caps
+        let root = Cred::root();
+        let mut dropped = root.clone();
+        transition_setresuid(
+            &root,
+            &mut dropped,
+            Some(Uid::new(1000)),
+            Some(Uid::new(1000)),
+            Some(Uid::new(1000)),
+            || true,
+        )
+        .expect("setresuid drop root");
+        assert_eq!(dropped.cap_permitted, CAP_EMPTY_SET);
+        assert_eq!(dropped.cap_effective, CAP_EMPTY_SET);
+    }
+
+    #[test]
+    fn setfsuid_cap_fs_set_and_setgid_transitions() {
+        // Leaving fsuid 0 clears CAP_FS_SET from effective; returning restores it
+        let root = Cred::root();
+        let mut nonroot_fs = root.clone();
+        assert!(transition_setfsuid(
+            &root,
+            &mut nonroot_fs,
+            Uid::new(1000),
+            || true
+        ));
+        assert_eq!(nonroot_fs.fsuid, Uid::new(1000));
+        assert_eq!(nonroot_fs.cap_effective.0 & CAP_FS_SET.0, 0);
+        assert!(nonroot_fs.has_cap(CAP_NET_ADMIN));
+
+        let mut back_to_root = nonroot_fs.clone();
+        assert!(transition_setfsuid(
+            &nonroot_fs,
+            &mut back_to_root,
+            Uid::ROOT,
+            || false
+        ));
+        assert_eq!(back_to_root.fsuid, Uid::ROOT);
+        assert_eq!(back_to_root.cap_effective.0 & CAP_FS_SET.0, CAP_FS_SET.0);
+
+        // Invalid sentinel does not change anything
+        let mut unchanged = root.clone();
+        assert!(!transition_setfsuid(
+            &root,
+            &mut unchanged,
+            Uid::INVALID,
+            || true
+        ));
+
+        // GID transitions: setgid, setregid, setresgid, setfsgid
+        let mut g_old = Cred::new(Uid::new(1000), Gid::new(100));
+        g_old.egid = Gid::new(200);
+        g_old.sgid = Gid::new(300);
+        g_old.fsgid = Gid::new(200);
+
+        let mut g1 = g_old.clone();
+        transition_setgid(&g_old, &mut g1, Gid::new(300), || false).expect("setgid to sgid");
+        assert_eq!(g1.egid, Gid::new(300));
+        assert_eq!(g1.fsgid, Gid::new(300));
+        assert_eq!(g1.gid, Gid::new(100));
+
+        let mut g2 = g_old.clone();
+        transition_setregid(&g_old, &mut g2, Some(Gid::new(200)), None, || false)
+            .expect("setregid rgid=egid");
+        assert_eq!(g2.gid, Gid::new(200));
+        assert_eq!(g2.sgid, Gid::new(200));
+
+        let mut g3 = g_old.clone();
+        transition_setresgid(
+            &g_old,
+            &mut g3,
+            Some(Gid::new(300)),
+            Some(Gid::new(100)),
+            None,
+            || false,
+        )
+        .expect("setresgid");
+        assert_eq!(
+            (g3.gid, g3.egid, g3.sgid, g3.fsgid),
+            (Gid::new(300), Gid::new(100), Gid::new(300), Gid::new(100))
+        );
+
+        let mut g4 = g_old.clone();
+        assert!(transition_setfsgid(&g_old, &mut g4, Gid::new(300), || {
+            false
+        }));
+        assert_eq!(g4.fsgid, Gid::new(300));
+        assert!(!transition_setfsgid(&g_old, &mut g4, Gid::new(999), || {
+            false
+        }));
+    }
+
+    #[test]
+    fn setuid_and_setgid_transitions_reject_invalid_sentinel() {
+        let root = Cred::root();
+        let unpriv = Cred::new(Uid::new(1000), Gid::new(1000));
+
+        let mut new = root.clone();
+        assert_eq!(
+            transition_setuid(&root, &mut new, Uid::INVALID, || true),
+            Err(KernelError::InvalidArgument)
+        );
+        let mut new = unpriv.clone();
+        assert_eq!(
+            transition_setuid(&unpriv, &mut new, Uid::INVALID, || false),
+            Err(KernelError::InvalidArgument)
+        );
+
+        let mut new = root.clone();
+        assert_eq!(
+            transition_setgid(&root, &mut new, Gid::INVALID, || true),
+            Err(KernelError::InvalidArgument)
+        );
+        let mut new = unpriv.clone();
+        assert_eq!(
+            transition_setgid(&unpriv, &mut new, Gid::INVALID, || false),
+            Err(KernelError::InvalidArgument)
+        );
+
+        let mut new = root.clone();
+        assert_eq!(
+            transition_setreuid(&root, &mut new, Some(Uid::INVALID), None, || true),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            transition_setregid(&root, &mut new, None, Some(Gid::INVALID), || true),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            transition_setresuid(&root, &mut new, None, None, Some(Uid::INVALID), || true),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            transition_setresgid(&root, &mut new, Some(Gid::INVALID), None, None, || true),
+            Err(KernelError::InvalidArgument)
+        );
+    }
 }

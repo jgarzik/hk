@@ -374,7 +374,7 @@ pub fn kd_mksound(hz: u32, duration_ms: u32) {
         && let Some(dw) = KBD_NOSOUND_WORK.get()
     {
         KBD_NOSOUND_GEN.store(sound_gen, Ordering::Release);
-        let ticks = crate::task::percpu::ms_to_ticks(u64::from(duration_ms)).max(1);
+        let ticks = crate::task::sched::ms_to_ticks(u64::from(duration_ms)).max(1);
         SYSTEM_WQ.mod_delayed_work(dw, ticks);
     }
 }
@@ -1063,10 +1063,6 @@ fn kbd_keycode_locked(
 struct KbdInputHandler;
 
 impl InputHandler for KbdInputHandler {
-    fn name(&self) -> &'static str {
-        "kbd"
-    }
-
     fn match_dev(&self, dev: &InputDev) -> bool {
         let st = dev.event_lock.lock();
         if st.caps.evbit.test(usize::from(EV_SND)) {

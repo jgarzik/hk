@@ -11,15 +11,16 @@
 //! Top:          console framework (kernel log + active console(s)).
 //! ```
 
-use crate::base::{Class, DevNode, Device, DeviceInfo, device_create};
+use crate::base::{Class, ClassOps, ClassReg, DevNode, Device, DeviceInfo, device_create};
 use crate::fs::File;
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::sync::RwSem;
 use crate::util::error::KernelError;
-use crate::util::kalloc::arc_nofail;
+use crate::util::kalloc::{arc_nofail, box_nofail};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use spin::Once;
 
 /// Major device number type
 pub type DevMajor = u16;
@@ -49,18 +50,13 @@ impl DevId {
         Self { major: 0, minor: 0 }
     }
 
-    /// Check if this is the null device
-    pub const fn is_null(&self) -> bool {
-        self.major == 0 && self.minor == 0
-    }
-
     /// Encode as a single u32 (Linux dev_t style: 12-bit major, 20-bit minor)
     pub const fn encode(&self) -> u32 {
         ((self.major as u32) << 20) | (self.minor as u32 & 0xFFFFF)
     }
 
     /// Encode as a user dev_t (st_rdev; Linux new_encode_dev)
-    pub const fn to_user(&self) -> u64 {
+    pub const fn to_user(self) -> u64 {
         let (ma, mi) = (self.major as u64, self.minor as u64);
         (mi & 0xff) | (ma << 8) | ((mi & !0xff) << 12)
     }
@@ -72,14 +68,6 @@ impl DevId {
             minor: ((dev & 0xff) | ((dev >> 12) & !0xff)) as u16,
         }
     }
-
-    /// Decode from a single u32
-    pub const fn decode(dev: u32) -> Self {
-        Self {
-            major: ((dev >> 20) & 0xFFF) as u16,
-            minor: (dev & 0xFFFFF) as u16,
-        }
-    }
 }
 
 /// Well-known major device numbers (following Linux conventions)
@@ -87,12 +75,17 @@ pub mod major {
     use super::DevMajor;
 
     /// Unnamed/null device
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const UNNAMED: DevMajor = 0;
     /// Memory devices (/dev/null, /dev/zero, /dev/random)
     pub const MEM: DevMajor = 1;
     /// TTY devices (ttyS*)
     pub const TTY: DevMajor = 4;
     /// Serial ports (ttyS*)
+    #[cfg_attr(
+        all(not(test), target_arch = "aarch64"),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     pub const TTYS: DevMajor = 4;
     /// TTY special devices (/dev/tty, /dev/console, /dev/ptmx)
     pub const TTYAUX: DevMajor = 5;
@@ -103,37 +96,24 @@ pub mod major {
     /// Input event devices (/dev/input/event*, Linux INPUT_MAJOR)
     pub const INPUT: DevMajor = 13;
     /// SCSI generic devices (/dev/sg*, Linux SCSI_GENERIC_MAJOR)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SCSI_GENERIC: DevMajor = 21;
     /// Unix98 pty slave devices (/dev/pts/*, majors 136..=143)
     pub const UNIX98_PTY_SLAVE_MAJOR: DevMajor = 136;
     /// USB serial ports (ttyUSB*)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const TTYUSB: DevMajor = 188;
     /// USB device nodes (/dev/bus/usb/BBB/DDD, Linux USB_DEVICE_MAJOR)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const USB_DEVICE: DevMajor = 189;
     /// AMBA serial ports (ttyAMA*, the arm64 PL011)
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     pub const AMBA: DevMajor = 204;
     /// Real-Time Clocks (/dev/rtc*, Linux dynamic RTC major)
     pub const RTC: DevMajor = 254;
     /// Block device placeholder (for future)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const BLOCK: DevMajor = 0;
-}
-
-/// Device type enumeration
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeviceType {
-    /// No device (regular file, directory, etc.)
-    None,
-    /// Character device
-    Char,
-    /// Block device (placeholder for future)
-    Block,
-}
-
-impl DeviceType {
-    /// Check if this is a device type (char or block)
-    pub const fn is_device(&self) -> bool {
-        matches!(self, DeviceType::Char | DeviceType::Block)
-    }
 }
 
 /// Character device trait (Linux file_operations of a cdev)
@@ -143,6 +123,10 @@ impl DeviceType {
 /// syscall returns.
 pub trait CharDevice: Send + Sync {
     /// Device name for identification
+    #[expect(
+        dead_code,
+        reason = "implemented by character device drivers outside fs/"
+    )]
     fn name(&self) -> &str;
 
     /// Open (Linux f_op->open): `file` carries the open flags and may
@@ -182,48 +166,14 @@ pub trait CharDevice: Send + Sync {
         Err(KernelError::OperationNotSupported)
     }
 
-    /// The device can be mapped (Linux: its fops have mmap)
-    fn mmap_ok(&self) -> bool {
-        false
-    }
-
-    /// Check whether `mmap` (`shared` vs `MAP_PRIVATE`) is allowed on this device.
-    fn mmap_check(&self, _file: &File, _shared: bool) -> Result<(), KernelError> {
-        if self.mmap_ok() {
-            Ok(())
-        } else {
-            Err(KernelError::NoDevice)
-        }
-    }
-
-    /// The device maps driver-owned RAM frames via `map_page` (`VM_MIXEDMAP`).
-    fn maps_driver_pages(&self, _file: &File) -> bool {
-        false
-    }
-
-    /// Validate byte `(offset, len)` for an `mmap` request on this device.
-    fn mmap_range(&self, _file: &File, _offset: u64, _len: u64) -> Result<(), KernelError> {
-        Ok(())
-    }
-
-    /// Return the physical RAM frame (with a refcount taken for the PTE) for
-    /// page `idx` of a mapping at byte `off`, or `None` past the end.
-    ///
-    /// # Safety
-    /// Same contract as [`crate::fs::FileOps::map_page`].
-    unsafe fn map_page(
+    /// Validate an `mmap` request and return its [`MmapSpec`] (Linux
+    /// `f_op->mmap`). Default: no mmap (`ENODEV`).
+    fn mmap(
         &self,
         _file: &File,
-        _off: u64,
-        _idx: u64,
-    ) -> Option<Result<u64, KernelError>> {
-        None
-    }
-
-    /// A shared mapping of it is shared anonymous memory (Linux
-    /// mmap_zero -> shmem_zero_setup)
-    fn shared_anon(&self) -> bool {
-        false
+        _req: &crate::fs::file::MmapReq,
+    ) -> Result<crate::fs::file::MmapSpec, KernelError> {
+        Err(KernelError::NoDevice)
     }
 
     /// SIGIO list membership (Linux f_op->fasync; see
@@ -300,21 +250,6 @@ impl CharDeviceRegistry {
     pub fn get(&self, id: DevId) -> Option<Arc<dyn CharDevice>> {
         self.devices.get(&id).cloned()
     }
-
-    /// Check if a device is registered
-    pub fn contains(&self, id: DevId) -> bool {
-        self.devices.contains_key(&id)
-    }
-
-    /// Get number of registered devices
-    pub fn len(&self) -> usize {
-        self.devices.len()
-    }
-
-    /// Check if registry is empty
-    pub fn is_empty(&self) -> bool {
-        self.devices.is_empty()
-    }
 }
 
 /// Global character device registry instance (Linux chrdevs and
@@ -330,15 +265,6 @@ pub fn register_chardev(id: DevId, device: Arc<dyn CharDevice>) -> Result<(), Ke
 /// Unregister a character device globally
 pub fn unregister_chardev(id: DevId) -> Option<Arc<dyn CharDevice>> {
     CHARDEV_REGISTRY.write().unregister(id)
-}
-
-/// A shared mapping of `file` is shared anonymous memory instead (a
-/// character device such as /dev/zero; Linux shmem_zero_setup)
-pub fn maps_shared_anon(file: &crate::fs::File) -> bool {
-    file.get_inode()
-        .filter(|i| i.mode().is_chrdev())
-        .and_then(|i| get_chardev(i.rdev))
-        .is_some_and(|d| d.shared_anon())
 }
 
 /// Look up a character device by ID
@@ -385,7 +311,7 @@ fn read_zero(to: &mut IovDest<'_>) -> Result<usize, KernelError> {
             if crate::sync::waitqueue::signal_pending() {
                 break;
             }
-            crate::task::percpu::cond_resched();
+            crate::task::sched::cond_resched();
         }
         let n = to.len().min(4096);
         match to.zero(n) {
@@ -417,12 +343,16 @@ impl CharDevice for ZeroCharDevice {
     }
 
     /// Linux mmap_zero: private zero pages, or shared anonymous memory
-    fn mmap_ok(&self) -> bool {
-        true
-    }
-
-    fn shared_anon(&self) -> bool {
-        true
+    fn mmap(
+        &self,
+        _file: &File,
+        req: &crate::fs::file::MmapReq,
+    ) -> Result<crate::fs::file::MmapSpec, KernelError> {
+        Ok(if req.shared {
+            crate::fs::file::MmapSpec::shared_anon()
+        } else {
+            crate::fs::file::MmapSpec::page_cache()
+        })
     }
 
     fn read(&self, _file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
@@ -524,14 +454,20 @@ impl CharDevice for RandomCharDevice {
     }
 }
 
-/// Static null device instance
-pub static NULL_CHARDEV: NullCharDevice = NullCharDevice;
+struct MemClassOps;
 
-/// Static zero device instance
-pub static ZERO_CHARDEV: ZeroCharDevice = ZeroCharDevice;
+impl ClassOps for MemClassOps {
+    fn devnode(&self, d: &Device) -> Option<DevNode> {
+        mem_devnode(d)
+    }
+}
 
 /// The mem class (Linux drivers/char/mem.c mem_class)
-pub static MEM_CLASS: Class = Class::new("mem", Some(mem_devnode));
+static MEM_CLASS: Once<ClassReg> = Once::new();
+
+fn mem_class() -> &'static Arc<Class> {
+    MEM_CLASS.get().expect("register_builtin_chardevs").class()
+}
 
 /// Name and minor of each mem device, and its node mode (Linux devlist)
 const MEM_DEVS: [(&str, u16, u16); 6] = [
@@ -552,8 +488,20 @@ fn mem_devnode(d: &Device) -> Option<DevNode> {
     })
 }
 
+struct MiscClassOps;
+
+impl ClassOps for MiscClassOps {
+    fn devnode(&self, d: &Device) -> Option<DevNode> {
+        misc_devnode(d)
+    }
+}
+
 /// The misc class (Linux drivers/char/misc.c misc_class)
-pub static MISC_CLASS: Class = Class::new("misc", Some(misc_devnode));
+static MISC_CLASS: Once<ClassReg> = Once::new();
+
+fn misc_class() -> &'static Arc<Class> {
+    MISC_CLASS.get().expect("register_builtin_chardevs").class()
+}
 
 fn misc_devnode(d: &Device) -> Option<DevNode> {
     let minor = d.devt?.minor;
@@ -578,7 +526,7 @@ pub fn register_misc_device(
     let devt = DevId::new(major::MISC, minor);
     register_chardev(devt, dev)?;
     let _ = device_create(DeviceInfo {
-        class: Some(&MISC_CLASS),
+        class: Some(misc_class().clone()),
         devt: Some(devt),
         ..DeviceInfo::named(name)
     });
@@ -606,14 +554,18 @@ pub fn register_builtin_chardevs() {
     let kmsg = arc_nofail(crate::kmsg::KmsgCharDevice);
     let _ = register_chardev(DevId::new(major::MEM, 11), kmsg);
 
-    MEM_CLASS.register();
+    MEM_CLASS.call_once(|| {
+        Class::register("mem", box_nofail(MemClassOps), false, None).expect("mem class")
+    });
     for (name, minor, _) in MEM_DEVS {
         let _ = device_create(DeviceInfo {
-            class: Some(&MEM_CLASS),
+            class: Some(mem_class().clone()),
             devt: Some(DevId::new(major::MEM, minor)),
             ..DeviceInfo::named(name)
         });
     }
-    MISC_CLASS.register();
-    crate::fs::autofs::init_autofs_dev();
+    MISC_CLASS.call_once(|| {
+        Class::register("misc", box_nofail(MiscClassOps), false, None).expect("misc class")
+    });
+    crate::fs::filesystems::autofs::init_autofs_dev();
 }

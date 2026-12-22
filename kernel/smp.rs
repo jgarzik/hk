@@ -119,8 +119,8 @@ pub fn set_active(cpu: u32) {
     // Before the local flush: a kernel-range flush that missed this
     // CPU changed its page tables before reading the mask
     fence(Ordering::SeqCst);
-    crate::mm::tlb::cpu_active();
-    crate::task::percpu::sched_cpu_update(cpu);
+    crate::mm::pgtable::tlb::cpu_active();
+    crate::task::sched::sched_cpu_update(cpu);
 }
 
 /// The CPUs that take call-function IPIs
@@ -296,7 +296,7 @@ pub fn call_function_interrupt() {
 /// next scheduling point (the idle loop's, right after this interrupt),
 /// or the running task's return to user mode (TIF_NEED_RESCHED)
 pub fn reschedule_interrupt() {
-    crate::task::percpu::current().set_tif(crate::task::tif::NEED_RESCHED);
+    crate::task::current::current().set_tif(crate::task::tif::NEED_RESCHED);
 }
 
 /// Take every call queued for `me` and run them in queue order

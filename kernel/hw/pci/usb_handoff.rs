@@ -373,12 +373,6 @@ pub fn switch_intel_ports(cfg: &impl Config) -> (u32, u32) {
     (ss, cfg.read32(USB_INTEL_XUSB2PR))
 }
 
-/// Route ports back to EHCI (Linux usb_disable_xhci_ports)
-pub fn disable_intel_ports(cfg: &impl Config) {
-    cfg.write32(USB_INTEL_USB3_PSSEN, 0);
-    cfg.write32(USB_INTEL_XUSB2PR, 0);
-}
-
 /// Switch an Intel xHCI's ports over, if an Intel EHCI shares them
 /// (Linux usb_enable_intel_xhci_ports). Sony VAIO T-series (subsystem
 /// 104d:90a8) cannot switch.

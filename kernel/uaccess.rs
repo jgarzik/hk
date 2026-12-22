@@ -33,20 +33,20 @@ use crate::util::pod::{FromBytes, IntoBytes};
 /// p->pagefault_disabled), so it follows the task to whatever CPU it
 /// runs on.
 pub fn pagefault_disable() {
-    let c = &crate::task::percpu::current().pagefault_disabled;
+    let c = &crate::task::current::current().pagefault_disabled;
     // `pagefault_disabled` is only mutated by `current()` itself.
     crate::sync::Sole::sole_add(c, 1);
 }
 
 pub fn pagefault_enable() {
-    let c = &crate::task::percpu::current().pagefault_disabled;
+    let c = &crate::task::current::current().pagefault_disabled;
     // `pagefault_disabled` is only mutated by `current()` itself.
     crate::sync::Sole::sole_add(c, u32::MAX);
 }
 
 /// Faults on user addresses must not be resolved here
 pub fn pagefault_disabled() -> bool {
-    crate::task::percpu::current()
+    crate::task::current::current()
         .pagefault_disabled
         .load(Ordering::Relaxed)
         != 0
@@ -320,6 +320,10 @@ pub fn fault_in_readable(addr: u64, len: usize) -> usize {
 /// overwrites the range). Returns the bytes from the first page that
 /// could not be faulted in to the end (0: all present). Call with no
 /// spinlock and no mmap_lock held.
+#[cfg_attr(
+    all(not(test), not(target_arch = "x86_64")),
+    expect(dead_code, reason = "used by x86-64 signal frame setup")
+)]
 pub fn fault_in_writeable(addr: u64, len: usize) -> usize {
     let end = addr.saturating_add(len as u64);
     let mut a = addr;
@@ -330,24 +334,6 @@ pub fn fault_in_writeable(addr: u64, len: usize) -> usize {
         a = (a & !0xfff) + 0x1000;
     }
     0
-}
-
-/// `copy_from_user` for a copy made under a lock that a fault must not
-/// nest under (Linux generic_perform_write: i_rwsem, later the page
-/// lock): the copy runs with page faults disabled; a missing page is
-/// faulted in (`fault_in_readable`) and the copy retried, EFAULT if it
-/// cannot be
-#[track_caller]
-pub fn copy_from_user_atomic(to: &mut [u8], from: u64, len: usize) -> UaccessResult<usize> {
-    loop {
-        pagefault_disable();
-        let r = copy_from_user(to, from, len);
-        pagefault_enable();
-        match r {
-            Err(UaccessError::Fault) if fault_in_readable(from, len) == 0 => continue,
-            r => return r,
-        }
-    }
 }
 
 /// Write a single value to user space
@@ -466,13 +452,6 @@ pub fn copy_val_from_user<T: FromBytes>(from: u64) -> UaccessResult<T> {
     copy_from_user(bytes, from, size)?;
     // SAFETY: any bit pattern is a valid T (FromBytes)
     Ok(unsafe { value.assume_init() })
-}
-
-/// Copy a plain-data value to user space; `T` has no padding, which
-/// would leak kernel stack bytes
-pub fn copy_val_to_user<T: IntoBytes>(to: u64, value: &T) -> UaccessResult<()> {
-    copy_to_user(to, value.as_bytes())?;
-    Ok(())
 }
 
 /// Read a null-terminated string from user space
@@ -768,15 +747,6 @@ pub struct UserSliceWriter {
 impl UserSliceWriter {
     pub const fn new(addr: u64, len: usize) -> Self {
         Self { addr, len }
-    }
-
-    /// Room left
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// Append `data`; Overflow if it does not fit (nothing written then)

@@ -5,7 +5,7 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
-use crate::abi::{
+use crate::drv_abi::{
     HkSleepMutex, HkSpinLock, HkTimespec, hk_capable, hk_cond_resched, hk_current_fsgid,
     hk_current_fsuid, hk_current_time, hk_current_umask, hk_sleep_mutex_free, hk_sleep_mutex_lock,
     hk_sleep_mutex_new, hk_sleep_mutex_unlock, hk_spin_lock_acquire, hk_spin_lock_free,
@@ -764,4 +764,108 @@ pub fn with_memalloc_noio<R, F: FnOnce() -> R>(f: F) -> R {
         hk_with_memalloc_noio(tramp::<R, F>, core::ptr::from_mut(&mut st).cast::<c_void>());
     }
     st.out.expect("with_memalloc_noio: callback ran")
+}
+
+/// Lock-free write-once cell (`no_std` equivalent of `std::sync::OnceLock`).
+///
+/// Written at most once (typically during device probe before IRQs or
+/// callbacks are enabled), then read lock-free via [`get`](Self::get) from
+/// any context (including hardirq). The stored value is dropped when the
+/// `OnceSlot` itself is dropped.
+pub struct OnceSlot<T> {
+    state: core::sync::atomic::AtomicU8,
+    val: UnsafeCell<core::mem::MaybeUninit<T>>,
+}
+
+const ONCE_EMPTY: u8 = 0;
+const ONCE_INITING: u8 = 1;
+const ONCE_READY: u8 = 2;
+
+// SAFETY: `OnceSlot` publishes `T` with Release/Acquire ordering and drops it on `&mut self`.
+unsafe impl<T: Send> Send for OnceSlot<T> {}
+// SAFETY: readers obtain `&T` only after `ONCE_READY` is observed with Acquire ordering.
+unsafe impl<T: Send + Sync> Sync for OnceSlot<T> {}
+
+impl<T> OnceSlot<T> {
+    pub const fn new() -> Self {
+        Self {
+            state: core::sync::atomic::AtomicU8::new(ONCE_EMPTY),
+            val: UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+        }
+    }
+
+    /// Store `value` if empty; returns `Err(value)` if already initialized.
+    pub fn set(&self, value: T) -> Result<(), T> {
+        use core::sync::atomic::Ordering;
+        if self
+            .state
+            .compare_exchange(
+                ONCE_EMPTY,
+                ONCE_INITING,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return Err(value);
+        }
+        // SAFETY: we transitioned `ONCE_EMPTY -> ONCE_INITING`, so we have exclusive write access.
+        unsafe { (*self.val.get()).write(value) };
+        self.state.store(ONCE_READY, Ordering::Release);
+        Ok(())
+    }
+
+    /// Borrow the stored value if initialized (lock-free, IRQ-safe).
+    #[inline]
+    pub fn get(&self) -> Option<&T> {
+        use core::sync::atomic::Ordering;
+        (self.state.load(Ordering::Acquire) == ONCE_READY).then(|| {
+            // SAFETY: `ONCE_READY` is written with Release only after `val` is initialized
+            // and never mutated again until `Drop`.
+            unsafe { (*self.val.get()).assume_init_ref() }
+        })
+    }
+}
+
+impl<T> Default for OnceSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Drop for OnceSlot<T> {
+    fn drop(&mut self) {
+        if *self.state.get_mut() == ONCE_READY {
+            // SAFETY: `&mut self` guarantees exclusive access and `ONCE_READY` guarantees init.
+            unsafe { self.val.get_mut().assume_init_drop() };
+        }
+    }
+}
+
+#[cfg(test)]
+mod once_slot_tests {
+    use super::OnceSlot;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn once_slot_set_get_and_drop() {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct Counted(u32);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        {
+            let slot = OnceSlot::new();
+            assert!(slot.get().is_none());
+            assert!(slot.set(Counted(42)).is_ok());
+            assert_eq!(slot.get().unwrap().0, 42);
+            // Second set returns Err(value) and drops the rejected value.
+            assert!(slot.set(Counted(99)).is_err());
+            assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+            assert_eq!(slot.get().unwrap().0, 42);
+        }
+        assert_eq!(DROPS.load(Ordering::Relaxed), 2);
+    }
 }

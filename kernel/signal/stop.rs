@@ -27,7 +27,7 @@ use super::{
     sig_of,
 };
 use crate::task::Task;
-use crate::task::percpu::WakeMode;
+use crate::task::sched::WakeMode;
 
 /// SignalStruct.flags' stop bits (Linux SIGNAL_STOP_*, SIGNAL_CLD_*)
 pub mod flags {
@@ -245,7 +245,7 @@ pub fn prepare(
             if !seized(t) {
                 if s.jobctl & STOPPED != 0 {
                     s.jobctl &= !STOPPED;
-                    crate::task::percpu::try_to_wake_up(t, WakeMode::Any);
+                    crate::task::sched::try_to_wake_up(t, WakeMode::Any);
                 }
             } else {
                 trap_notify(t, &mut s);
@@ -284,8 +284,8 @@ pub fn end_for_kill(g: &mut Group<'_>) {
 /// false if no stop happened, or it is traced and will report the stop
 /// in a ptrace trap (JOBCTL_TRAP_STOP set).
 pub fn do_signal_stop(signr: Option<Signal>) -> bool {
-    use crate::task::percpu::{SleepState, set_current_state};
-    let me = crate::task::percpu::current();
+    use crate::task::sched::{SleepState, set_current_state};
+    let me = crate::task::current::current();
     let Some(sig_struct) = me.cpu_group().cloned() else {
         return false;
     };
@@ -360,7 +360,7 @@ pub fn do_signal_stop(signr: Option<Signal>) -> bool {
         if jobctl_of(&me) & STOPPED == 0 {
             break;
         }
-        crate::task::percpu::schedule();
+        crate::task::sched::schedule();
     }
     set_current_state(SleepState::Running);
     true
@@ -371,7 +371,7 @@ pub fn do_signal_stop(signr: Option<Signal>) -> bool {
 /// over), another as for the stop signal
 pub fn do_jobctl_trap() {
     use crate::task::ptrace::{PT_SEIZED, PTRACE_EVENT_STOP};
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let Some(sig_struct) = me.cpu_group().cloned() else {
         return;
     };
@@ -423,7 +423,7 @@ pub fn trap_locked(g: &mut Group<'_>, s: &mut TaskSignalState, why: Why, event_s
 /// work: CLD_CONTINUED (or CLD_STOPPED for a stop it cut short) to the
 /// real parent, and to the leader's tracer if it is another process
 pub fn notify_cld() {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     // The task's own reference: nothing is cloned on the common pass
     // with no notice due (Linux tests signal->flags under the siglock
     // get_signal holds)
@@ -465,7 +465,7 @@ pub fn notify_cld() {
 /// was to join counts it as stopped, and one it completes is told to
 /// the parent
 pub fn exit_participate() {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let table = crate::task::tasklist::TASKLIST.read();
     let Some(sg) = super::lock_sighand_in(&me, &table) else {
         me.set_flag(crate::task::pf::EXITING);
@@ -544,7 +544,7 @@ pub fn attach_stopped(t: &Task) {
     if s.jobctl & STOPPED != 0 && set_pending(t, &mut s, TRAP_STOP | TRAPPING) {
         s.jobctl &= !STOPPED;
         t.set_sigpending(true);
-        crate::task::percpu::try_to_wake_up(t, WakeMode::Any);
+        crate::task::sched::try_to_wake_up(t, WakeMode::Any);
     }
 }
 
@@ -605,7 +605,7 @@ pub fn unlink(t: &Task) {
 /// (Linux get_signal: JOBCTL_STOP_PENDING, then JOBCTL_TRAP_MASK): done
 /// here; true if the signal work is to look again
 pub fn pending_step() -> bool {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let rcu = crate::sync::rcu::read_lock();
     let Some((j, killed)) = super::lock_task_sighand(&me, &rcu).map(|g| {
         let s = sig_of(&me, &g);
@@ -634,7 +634,7 @@ pub fn stop_applies(sig: Signal) -> bool {
     if sig == SIGSTOP {
         return true;
     }
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let pg = me
         .cpu_group()
         .and_then(|s| s.pgrp.get(&crate::sync::rcu::read_lock()));

@@ -206,12 +206,13 @@ crate::pod!(
 
 /// True if `tty` is the calling process's controlling terminal.
 fn is_caller_ctty(tty: &Tty) -> bool {
-    crate::tty::jobctrl::current_tty().is_some_and(|t| core::ptr::eq(t.as_ptr(), tty))
+    crate::tty::jobctrl::current_tty()
+        .is_some_and(|t| core::ptr::eq(alloc::sync::Arc::as_ptr(&t), tty))
 }
 
 /// Current task's `Arc<Pid>` for `VT_PROCESS` signal ownership (Linux `get_pid(task_pid(current))`).
 fn current_task_pid() -> Option<alloc::sync::Arc<crate::task::pid::Pid>> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     crate::task::tasklist::TASKLIST
         .read()
         .view(&me)?
@@ -592,10 +593,4 @@ pub fn vt_ioctl(
         return res;
     }
     vt_console_ioctl(vc_idx, cmd, arg, perm)
-}
-
-/// Expose `switch` helper for P6 keyboard Alt-Fn / Alt-Left/Right VT switches.
-#[allow(dead_code)]
-pub fn request_console_switch(vc_idx: usize) {
-    set_console(vc_idx);
 }

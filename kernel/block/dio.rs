@@ -41,17 +41,18 @@ use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use crate::fs::file::RwFlags;
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::mm::gup::{PageSeg, PinnedPages, PinnedWriteSegs};
+use crate::mm::vma::gup::{PageSeg, PinnedPages, PinnedWriteSegs};
 use crate::sync::completion::Completion;
 use crate::util::error::KernelError;
 use crate::util::kmem::KVec;
 use crate::util::seg::{step_back, trim_tail};
 use crate::util::smallvec::SmallVec;
 
-use super::blkdev::{
-    Bio, BioArcCb, BioEndIo, BioFlags, BioOp, BioRefCb, BioSeg, BioSegs, BlockDevice, QueueLimits,
-    SECTOR_SHIFT, submit_bio,
+use super::bdev::{BlockDevice, submit_bio};
+use super::bio::{
+    Bio, BioArcCb, BioEndIo, BioFlags, BioOp, BioRefCb, BioSeg, BioSegs, SECTOR_SHIFT,
 };
+use super::queue::QueueLimits;
 
 /// Most pages one bio carries (Linux BIO_MAX_VECS)
 pub const BIO_MAX_VECS: usize = 256;

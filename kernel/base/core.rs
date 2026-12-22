@@ -34,10 +34,10 @@ use super::class::Class;
 use super::driver::{Bound, Driver};
 use crate::fs::KernelError;
 use crate::fs::chardev::DevId;
-use crate::fs::kernfs::sysfs;
-use crate::fs::kernfs::{self, Attr, KNode, SysBuf};
+use crate::fs::filesystems::kernfs::sysfs;
+use crate::fs::filesystems::kernfs::{self, Attr, KNode, SysBuf};
 use crate::sync::Mutex;
-use crate::sync::spin::{Mutex as SpinMutex, RwLock};
+use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
 
 static DEVICES: Once<Arc<KNode>> = Once::new();
@@ -110,8 +110,8 @@ pub type AttrsDynFn = Box<dyn FnOnce(&Arc<Device>) -> Result<(), KernelError>>;
 pub struct DeviceInfo<'a> {
     pub name: String,
     pub parent: Option<&'a Arc<Device>>,
-    pub bus: Option<&'static BusType>,
-    pub class: Option<&'static Class>,
+    pub bus: Option<Arc<BusType>>,
+    pub class: Option<Arc<Class>>,
     pub devt: Option<DevId>,
     /// Optional devtmpfs node naming/mode callback (Linux `device_type.devnode`;
     /// overrides `class.devnode` when set, e.g. `usb_device` -> `bus/usb/BBB/DDD`)
@@ -152,20 +152,17 @@ impl DeviceInfo<'_> {
 
 /// Every registered device, parents before children (Linux
 /// devices_kset list, linked through `Device.kset_link`)
-static DEVICES_LIST: SpinMutex<crate::util::list::ArcList<DevKset>> =
-    SpinMutex::new(crate::util::list::ArcList::new());
+static DEVICES_LIST: Spinlock<crate::util::list::ArcList<DevKset>> =
+    Spinlock::new(crate::util::list::ArcList::new());
 
 /// A device (Linux struct device)
 pub struct Device {
-    name: RwLock<Arc<str>>,
-    parent: Option<Arc<Device>>,
+    name: SpinRwLock<Arc<str>>,
     /// Depth in the device hierarchy (0 for root devices), used to give
     /// `Device.lock` a per-bus/class/depth lockdep class so parent->child
     /// locking across subsystem locks (RTNL, Disk.open_mutex, USB/SCSI)
     /// does not alias into a single class.
     depth: u8,
-    pub bus: Option<&'static BusType>,
-    pub class: Option<&'static Class>,
     pub devt: Option<DevId>,
     devnode_fn: Option<fn(&Device) -> Option<DevNode>>,
     devnode_dyn: Option<DevnodeDynFn>,
@@ -182,10 +179,16 @@ pub struct Device {
     /// device is not bound again
     pub lock: Mutex<bool>,
     /// What `add` registered so far, for `del` and failure unwinding
-    added: SpinMutex<Added>,
-    driver: RwLock<Option<&'static Driver>>,
-    /// The bound driver's state (Linux drvdata)
-    bound: SpinMutex<Option<Arc<dyn Bound>>>,
+    added: Spinlock<Added>,
+    /// The bound driver's state (Linux drvdata). Declared before `driver`,
+    /// `bus`, `class`, and `parent` (and `devnode_dyn` / `data` above) so
+    /// `.ko` destructors run while owning `Arc<Module>` references remain
+    /// alive.
+    bound: Spinlock<Option<Arc<dyn Bound>>>,
+    driver: SpinRwLock<Option<Arc<Driver>>>,
+    pub bus: Option<Arc<BusType>>,
+    pub class: Option<Arc<Class>>,
+    parent: Option<Arc<Device>>,
     /// On its bus's device klist (Linux p->knode_bus)
     pub(super) knode_bus: crate::util::klist::KlistNode,
     /// On `DEVICES_LIST` (Linux kobj.entry in devices_kset)
@@ -251,8 +254,9 @@ impl Device {
 
         dir.rename_ns(new_name.as_bytes(), new_ns)?;
 
-        if let Some(c) = self.class
-            && let Some(link) = c.dir().find_ns(old_name.as_bytes(), old_ns)
+        if let Some(ref c) = self.class
+            && let Some(cdir) = c.try_dir()
+            && let Some(link) = cdir.find_ns(old_name.as_bytes(), old_ns)
             && let Err(e) = link.rename_ns(new_name.as_bytes(), new_ns)
         {
             let _ = dir.rename_ns(old_name.as_bytes(), old_ns);
@@ -299,8 +303,8 @@ impl Device {
         {
             return n;
         }
-        if let Some(f) = self.class.and_then(|c| c.devnode)
-            && let Some(n) = f(self)
+        if let Some(ref c) = self.class
+            && let Some(n) = c.devnode(self)
         {
             return n;
         }
@@ -317,8 +321,11 @@ impl Device {
 
     /// SUBSYSTEM of its uevents: the bus, else the class (Linux
     /// dev_uevent_name)
-    pub fn subsystem(&self) -> Option<&'static str> {
-        self.bus.map(|b| b.name).or(self.class.map(|c| c.name))
+    pub fn subsystem(&self) -> Option<&str> {
+        self.bus
+            .as_deref()
+            .map(|b| &*b.name)
+            .or_else(|| self.class.as_deref().map(|c| &*c.name))
     }
 
     /// The bus-specific data, if it is a `T`
@@ -331,12 +338,13 @@ impl Device {
         self.data.clone()?.downcast::<T>().ok()
     }
 
-    pub fn driver(&self) -> Option<&'static Driver> {
-        *self.driver.read()
+    pub fn driver(&self) -> Option<Arc<Driver>> {
+        self.driver.read().clone()
     }
 
-    pub(super) fn set_driver(&self, d: Option<&'static Driver>) {
-        *self.driver.write() = d;
+    pub(super) fn set_driver(&self, d: Option<Arc<Driver>>) {
+        let prev = core::mem::replace(&mut *self.driver.write(), d);
+        drop(prev);
     }
 
     /// Install or take the bound driver's state
@@ -350,7 +358,7 @@ impl Device {
     }
 
     fn is_blk(&self) -> bool {
-        self.class.is_some_and(|c| c.blk)
+        self.class.as_deref().is_some_and(|c| c.blk)
     }
 
     /// Environment of the device's uevents (Linux dev_uevent)
@@ -376,11 +384,11 @@ impl Device {
         if let Some(d) = self.driver() {
             kv(format_args!("DRIVER={}", d.name));
         }
-        if let Some(f) = self.bus.and_then(|b| b.uevent) {
-            f(self, &mut env);
+        if let Some(ref b) = self.bus {
+            b.uevent(self, &mut env);
         }
-        if let Some(f) = self.class.and_then(|c| c.uevent) {
-            f(self, &mut env);
+        if let Some(ref c) = self.class {
+            c.uevent(self, &mut env);
         }
         env
     }
@@ -400,7 +408,7 @@ impl Device {
         if let Some(d) = &self.dir {
             return Ok(d.clone());
         }
-        match (self.class, &self.parent) {
+        match (&self.class, &self.parent) {
             (Some(c), None) => dir_in(virtual_dir(), c.name.as_bytes()),
             (Some(c), Some(p)) if p.class.is_none() => dir_in(p.kobj(), c.name.as_bytes()),
             (_, Some(p)) => Ok(p.kobj().clone()),
@@ -432,8 +440,8 @@ impl Device {
         self.added.lock().dir = true;
         dir.create_file(b"uevent", 0o644, try_arc(UeventAttr(self.me.clone()))?)?;
         let me = self.me.upgrade().expect("device alive");
-        if let Some(c) = self.class {
-            let cdir = c.dir();
+        if let Some(ref c) = self.class {
+            let cdir = c.try_dir().ok_or(KernelError::NoDevice)?;
             dir.create_link(b"subsystem", &cdir)?;
             cdir.create_link_ns(name.as_bytes(), &dir, ns)?;
             self.added.lock().class_link = true;
@@ -454,7 +462,7 @@ impl Device {
             self.added.lock().sys_dev = true;
             let n = self.devnode();
             let mode = if n.mode != 0 { n.mode } else { 0o600 };
-            crate::fs::ramfs::devtmpfs::device_add(&n.name, dt, self.is_blk(), mode);
+            crate::fs::filesystems::ramfs::devtmpfs::device_add(&n.name, dt, self.is_blk(), mode);
             self.added.lock().devnode = true;
         }
         if let Some(f) = self.attrs {
@@ -463,7 +471,7 @@ impl Device {
         if let Some(f) = attrs_dyn {
             f(&me)?;
         }
-        if let Some(b) = self.bus {
+        if let Some(ref b) = self.bus {
             b.add_device(&me)?;
             self.added.lock().bus = true;
         }
@@ -471,7 +479,7 @@ impl Device {
         self.added.lock().listed = true;
         super::uevent::uevent(self, super::uevent::Action::Add);
         self.added.lock().announced = true;
-        if self.bus.is_some_and(|b| b.autoprobe()) {
+        if self.bus.as_deref().is_some_and(|b| b.autoprobe()) {
             super::dd::device_attach(&me);
         }
         Ok(())
@@ -483,11 +491,11 @@ impl Device {
         *self.lock.lock() = true;
         let added = *self.added.lock();
         if added.bus
-            && let Some(b) = self.bus
+            && let Some(ref b) = self.bus
         {
             // Release driver BEFORE removing `self` from `b.devices` so any concurrent
             // `Driver::unregister` still sees `self` on the bus and serializes on
-            // `self.lock` before freeing `Driver` / unmapping the driver's `.ko`.
+            // `self.lock` before unbinding completes.
             super::dd::device_release_driver(self);
             b.remove_device(self);
             self.added.lock().bus = false;
@@ -514,23 +522,24 @@ impl Device {
             drop(gone);
         }
         if a.bus
-            && let Some(b) = self.bus
+            && let Some(ref b) = self.bus
         {
             b.remove_device(self);
         }
         if let Some(dt) = self.devt {
             if a.devnode {
-                crate::fs::ramfs::devtmpfs::device_del(&self.devnode().name);
+                crate::fs::filesystems::ramfs::devtmpfs::device_del(&self.devnode().name);
             }
             if a.sys_dev {
                 let mm = alloc::format!("{}:{}", dt.major, dt.minor);
                 self.sys_dev_dir().remove_child(mm.as_bytes());
             }
         }
-        if let Some(c) = self.class
+        if let Some(ref c) = self.class
             && a.class_link
+            && let Some(cdir) = c.try_dir()
         {
-            c.dir().remove_child_ns(self.name().as_bytes(), self.ns());
+            cdir.remove_child_ns(self.name().as_bytes(), self.ns());
         }
         if !a.dir {
             return;
@@ -540,7 +549,7 @@ impl Device {
         let glue = dir.parent();
         dir.remove();
         // An emptied class glue directory goes too (cleanup_glue_dir)
-        if let (Some(g), Some(c)) = (glue, self.class)
+        if let (Some(g), Some(c)) = (glue, &self.class)
             && g.name() == c.name.as_bytes()
             && g.is_empty()
         {
@@ -555,13 +564,13 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
     let depth = info.parent.map_or(0, |p| p.depth.saturating_add(1));
     let lock_key = {
         let mut h = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(depth);
-        if let Some(b) = info.bus {
+        if let Some(ref b) = info.bus {
             for &byte in b.name.as_bytes() {
                 h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
             }
         }
         h = (h ^ 0xff).wrapping_mul(0x100_0000_01b3);
-        if let Some(c) = info.class {
+        if let Some(ref c) = info.class {
             for &byte in c.name.as_bytes() {
                 h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
             }
@@ -576,7 +585,7 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
         h
     };
     let d = try_arc_cyclic(|me| Device {
-        name: RwLock::new(Arc::from(info.name.as_str())),
+        name: SpinRwLock::new(Arc::from(info.name.as_str())),
         parent: info.parent.cloned(),
         depth,
         bus: info.bus,
@@ -595,9 +604,9 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
             false,
             crate::sync::lockdep::Class::from_named("dev", lock_key),
         ),
-        added: SpinMutex::new(Added::default()),
-        driver: RwLock::new(None),
-        bound: SpinMutex::new(None),
+        added: Spinlock::new(Added::default()),
+        driver: SpinRwLock::new(None),
+        bound: Spinlock::new(None),
         knode_bus: crate::util::klist::KlistNode::new(),
         kset_link: crate::util::list::Link::new(),
         me: me.clone(),

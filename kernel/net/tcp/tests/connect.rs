@@ -19,8 +19,8 @@ fn handshake_options_and_isn() {
     assert_eq!(p.a.rcv_wscale, 7);
     // The SYN-ACK echoes the SYN's TSval
     assert_eq!(synack.ts.unwrap().1, syn.ts.unwrap().0);
-    assert_eq!(p.a.snd_una, 1001);
-    assert_eq!(p.b.rcv_nxt, 1001);
+    assert_eq!(p.a.snd_una, Seq::new(1001));
+    assert_eq!(p.b.rcv_nxt, Seq::new(1001));
 }
 
 #[test]
@@ -243,18 +243,13 @@ fn shutdown_in_syn_received_sends_fin() {
 /// and the child, ESTABLISHED by that ACK, carries data both ways
 #[test]
 fn syncookie_handshake() {
-    use crate::net::ipv4::Ipv4Addr;
+    use crate::net::inet::ipv4::Ipv4Addr;
     use crate::net::tcp::output::Tuple;
     use crate::net::tcp::req::{Limits, ReqState, Request};
     use crate::net::tcp::syncookies::{
         check, init_sequence, init_timestamp, request, timestamp_decode,
     };
-    let t = Tuple {
-        laddr: Ipv4Addr(0x0a00_0001),
-        lport: 80,
-        raddr: Ipv4Addr(0x0a00_0002),
-        rport: 40000,
-    };
+    let t = Tuple::v4(Ipv4Addr(0x0a00_0001), 80, Ipv4Addr(0x0a00_0002), 40000);
     let mut p = Pair::bare();
     p.now = 100_000;
     let mut out = Out::default();
@@ -269,10 +264,10 @@ fn syncookie_handshake() {
         rcvbuf: 128 * 1024,
         ..Limits::default()
     };
-    let req = Request::with(&syn, r, mss, &open(isn, 1460), &c, &lim, None);
+    let req = Request::with(&syn, r, mss, &open(isn.raw(), 1460), &c, &lim, None);
     let sa = req.synack(init_timestamp(&r, p.now).wrapping_add(req.ts_off), None);
     assert!(sa.ws.is_some() && sa.sack_perm && sa.ts.is_some());
-    assert_eq!(sa.ack, syn.seq.wrapping_add(1));
+    assert_eq!(sa.ack, syn.seq + 1);
     p.now += 10;
     let mut out = Out::default();
     let skb = SkBuff::alloc_tx(0, Gfp::KERNEL).unwrap();
@@ -287,10 +282,10 @@ fn syncookie_handshake() {
     let r2 = timestamp_decode(ts, &c).unwrap();
     assert_eq!(r2, r);
     p.b.rcvbuf = 128 * 1024;
-    let o = open(ah.ack.wrapping_sub(1), 1460);
+    let o = open((ah.ack - 1).raw(), 1460);
     let o = Open { ts_off: off, ..o };
     let mut syn = ah.clone();
-    syn.seq = ah.seq.wrapping_sub(1);
+    syn.seq = ah.seq - 1;
     let req = Request::with(&syn, r2, mss, &o, &c, &lim, Some(1440));
     p.b.child_open(&req, &ReqState::default(), o, &ah, p.now);
     let mut out = Out::default();

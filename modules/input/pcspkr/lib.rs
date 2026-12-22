@@ -23,9 +23,7 @@ pub const fn pit_divisor_for_hz(hz: i32) -> u16 {
 
 #[cfg(not(test))]
 mod ko {
-    use alloc::boxed::Box;
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicPtr, Ordering};
 
     use hk_mod::drv_abi::HkInputId;
     use hk_mod::err::{EINVAL, ModResult};
@@ -33,7 +31,7 @@ mod ko {
     use hk_mod::input::{InputDev, InputDevBuilder, InputDevOps};
     use hk_mod::ioport::{inb, outb};
     use hk_mod::sync::IrqSpinlock;
-    use hk_mod::{printkln, try_arc, try_box};
+    use hk_mod::{printkln, try_arc};
 
     use super::pit_divisor_for_hz;
 
@@ -91,9 +89,14 @@ mod ko {
         input: InputDev,
     }
 
-    static STATE: AtomicPtr<PcspkrState> = AtomicPtr::new(core::ptr::null_mut());
+    impl Drop for PcspkrState {
+        fn drop(&mut self) {
+            self.input.unregister();
+            self.pit.set_hz(0);
+        }
+    }
 
-    fn init_inner() -> ModResult<Box<PcspkrState>> {
+    fn pcspkr_init() -> ModResult<PcspkrState> {
         let pit = try_arc(PitSpeaker {
             lock: IrqSpinlock::try_new((), 1)?,
         })?;
@@ -112,28 +115,7 @@ mod ko {
         })?;
         let input = builder.register()?;
         printkln!("pcspkr: PC Speaker registered (PIT ch2 0x42/0x43/0x61)");
-        try_box(PcspkrState { pit, input })
-    }
-
-    extern "C" fn pcspkr_init() -> i32 {
-        match init_inner() {
-            Ok(st) => {
-                STATE.store(Box::into_raw(st), Ordering::Release);
-                0
-            }
-            Err(e) => e,
-        }
-    }
-
-    extern "C" fn pcspkr_exit() {
-        let p = STATE.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            // SAFETY: `p` came from `Box::into_raw` in `pcspkr_init`.
-            let st = unsafe { Box::from_raw(p) };
-            st.input.unregister();
-            st.pit.set_hz(0);
-            drop(st);
-        }
+        Ok(PcspkrState { pit, input })
     }
 
     hk_mod::define_module! {
@@ -141,8 +123,8 @@ mod ko {
         license: "MIT",
         description: "PC Speaker beeper driver",
         alias: "platform:pcspkr",
+        state: PcspkrState,
         init: pcspkr_init,
-        exit: Some(pcspkr_exit),
     }
 }
 

@@ -1,17 +1,19 @@
-//! TCP, UDP and raw sockets (Linux net/ipv4/inet_diag.c, tcp_diag.c,
-//! udp_diag.c, raw_diag.c)
+//! TCP, UDP and raw sockets (Linux `net/ipv4/inet_diag.c`, `tcp_diag.c`,
+//! `udp_diag.c`, `raw_diag.c`).
 
 use alloc::vec::Vec;
 use core::mem::size_of;
+use core::sync::atomic::Ordering;
 
 use super::{AF_INET, AF_INET6, Attrs, NlBuf, Pos, Reply, SkMemInfo, bc, cookie, cookie_ok};
 use crate::net::NetNamespace;
-use crate::net::af_inet::{Inet, ipf};
-use crate::net::ipv4::Ipv4Addr;
+use crate::net::inet::af_inet::{Inet, ipf};
+use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::sock::Sock;
+use crate::net::uapi::IpAddr;
 use crate::util::error::KernelError;
 use crate::util::pod::{FromBytes, IntoBytes};
-use core::sync::atomic::Ordering;
 
 pub(super) const IPPROTO_TCP: u32 = 6;
 const IPPROTO_UDP: u32 = 17;
@@ -35,10 +37,10 @@ const INET_DIAG_MARK: u16 = 15;
 const INET_DIAG_CLASS_ID: u16 = 17;
 const INET_DIAG_SOCKOPT: u16 = 22;
 
-/// TCP_LISTEN's bit in `states`
+/// `TCP_LISTEN`'s bit in `states`
 const TCPF_LISTEN: u32 = 1 << 10;
 
-/// struct inet_diag_sockid
+/// `struct inet_diag_sockid`
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SockId {
@@ -50,7 +52,7 @@ struct SockId {
     cookie: [u32; 2],
 }
 
-/// struct inet_diag_req, of TCPDIAG_GETSOCK
+/// `struct inet_diag_req`, of `TCPDIAG_GETSOCK`
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct CompatReq {
@@ -63,7 +65,7 @@ struct CompatReq {
     dbs: u32,
 }
 
-/// struct inet_diag_req_v2 (`raw_protocol`: inet_diag_req_raw)
+/// `struct inet_diag_req_v2` (`raw_protocol`: `inet_diag_req_raw`)
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ReqV2 {
@@ -75,7 +77,7 @@ struct ReqV2 {
     id: SockId,
 }
 
-/// struct inet_diag_msg
+/// `struct inet_diag_msg`
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Msg {
@@ -91,7 +93,7 @@ struct Msg {
     inode: u32,
 }
 
-/// struct inet_diag_meminfo
+/// `struct inet_diag_meminfo`
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MemInfo {
@@ -117,8 +119,39 @@ const _: () = {
     assert!(size_of::<MemInfo>() == 16);
 };
 
-/// What a full socket has beyond a request or TIME_WAIT one (Linux
-/// sk_fullsock)
+/// Encode a family-neutral [`IpAddr`] into a `struct inet_diag_sockid`
+/// 4x4-byte address slot (`id.src` / `id.dst`).
+fn encode_ip(addr: IpAddr) -> [[u8; 4]; 4] {
+    let mut out = [[0u8; 4]; 4];
+    match addr {
+        IpAddr::V4(v4) => out[0] = v4.to_be_bytes(),
+        IpAddr::V6(v6) => {
+            let b = v6.octets();
+            for (dst, chunk) in out.iter_mut().zip(b.as_chunks::<4>().0) {
+                *dst = *chunk;
+            }
+        }
+    }
+    out
+}
+
+/// Decode a `struct inet_diag_sockid` 4x4-byte address slot for `family`.
+fn decode_ip(family: u8, raw: &[[u8; 4]; 4]) -> Result<IpAddr, KernelError> {
+    match family {
+        AF_INET => Ok(IpAddr::V4(Ipv4Addr::from_be_bytes(raw[0]))),
+        AF_INET6 => {
+            let mut b = [0u8; 16];
+            for (i, word) in raw.iter().enumerate() {
+                b[4 * i..4 * i + 4].copy_from_slice(word);
+            }
+            Ok(IpAddr::V6(Ipv6Addr::from_bytes(b)))
+        }
+        _ => Err(KernelError::InvalidArgument),
+    }
+}
+
+/// What a full socket has beyond a request or `TIME_WAIT` one (Linux
+/// `sk_fullsock`).
 pub(crate) struct FullSock<'a> {
     pub sk: &'a Sock,
     pub inet: &'a Inet,
@@ -128,7 +161,7 @@ pub(crate) struct FullSock<'a> {
     pub tcp: Option<&'a crate::net::tcp::TcpSock>,
 }
 
-/// One AF_INET/AF_INET6 socket as a walk finds it
+/// One `AF_INET` or `AF_INET6` socket as a walk finds it.
 #[derive(Default)]
 pub(crate) struct InetDiagEntry<'a> {
     pub state: u8,
@@ -136,12 +169,12 @@ pub(crate) struct InetDiagEntry<'a> {
     pub retrans: u8,
     pub sport: u16,
     pub dport: u16,
-    pub saddr: Ipv4Addr,
-    pub daddr: Ipv4Addr,
-    pub saddr6: Option<crate::net::Ipv6Addr>,
-    pub daddr6: Option<crate::net::Ipv6Addr>,
-    pub uid6: u32,
-    pub ino6: u64,
+    pub saddr: IpAddr,
+    pub daddr: IpAddr,
+    /// Fallback UID when `full` is `None`.
+    pub uid: u32,
+    /// Fallback inode when `full` is `None`.
+    pub ino: u64,
     pub bound_if: u32,
     pub mark: u32,
     /// ms until the timer ends
@@ -152,23 +185,59 @@ pub(crate) struct InetDiagEntry<'a> {
 }
 
 impl InetDiagEntry<'_> {
+    fn family(&self) -> u8 {
+        self.saddr.family().as_u8()
+    }
+
     fn ino(&self) -> u64 {
-        let f = self.full.as_ref();
-        f.map_or(self.ino6, |f| f.sk.ino.load(Ordering::Relaxed))
+        self.full
+            .as_ref()
+            .map_or(self.ino, |f| f.sk.ino.load(Ordering::Relaxed))
+    }
+
+    fn uid(&self) -> u32 {
+        self.full
+            .as_ref()
+            .map_or(self.uid, |f| f.sk.cred.fsuid.raw())
     }
 }
 
-/// Which sockets a dump lists, asked before a reference is taken
+/// Build the family-neutral `struct inet_diag_msg` header for `e`.
+fn build_diag_msg(e: &InetDiagEntry<'_>) -> Msg {
+    debug_assert_eq!(e.saddr.family(), e.daddr.family());
+    let ino = e.ino();
+    Msg {
+        family: e.family(),
+        state: e.state,
+        timer: e.timer,
+        retrans: e.retrans,
+        id: SockId {
+            sport: e.sport.to_be_bytes(),
+            dport: e.dport.to_be_bytes(),
+            src: encode_ip(e.saddr),
+            dst: encode_ip(e.daddr),
+            idiag_if: e.bound_if,
+            cookie: cookie(ino),
+        },
+        expires: e.expires,
+        rqueue: e.rqueue,
+        wqueue: e.wqueue,
+        uid: e.uid(),
+        inode: ino as u32,
+    }
+}
+
+/// Which sockets a dump lists, asked before a reference is taken.
 pub(crate) struct InetWant {
     states: u32,
     sport: u16,
     dport: u16,
-    /// INET_DIAG_REQ_BYTECODE
+    /// `INET_DIAG_REQ_BYTECODE`
     bc: Option<Vec<u8>>,
 }
 
 impl InetWant {
-    /// Listeners (Linux tcp_diag_dump: none with a peer's port)
+    /// Listeners (Linux `tcp_diag_dump`: none with a peer's port)
     pub fn listeners(&self) -> bool {
         self.states & TCPF_LISTEN != 0 && self.dport == 0
     }
@@ -186,15 +255,14 @@ impl InetWant {
     }
 }
 
-/// A protocol's walk of its sockets that pass the `InetWant`, from the
-/// `Pos` on
+/// A protocol's walk of its sockets that pass the [`InetWant`], from `Pos` on.
 type Walk = fn(&NetNamespace, &mut Pos, &InetWant, &mut dyn FnMut(&InetDiagEntry<'_>) -> bool);
 
-/// A parsed request
+/// A parsed request.
 pub(super) struct InetReq {
-    /// AF_INET6 has no sockets yet
+    /// Address family (`AF_INET` or `AF_INET6`)
     family: u8,
-    /// INET_DIAG_REQ_PROTOCOL, else the header's
+    /// `INET_DIAG_REQ_PROTOCOL`, else the header's
     protocol: u32,
     raw_protocol: u8,
     ext: u8,
@@ -203,13 +271,13 @@ pub(super) struct InetReq {
 }
 
 impl InetReq {
-    /// SOCK_DIAG_BY_FAMILY (Linux inet_diag_handler_cmd)
+    /// `SOCK_DIAG_BY_FAMILY` (Linux `inet_diag_handler_cmd`)
     pub fn parse(p: &[u8]) -> Result<Self, KernelError> {
         let q = ReqV2::read_from(p).ok_or(KernelError::InvalidArgument)?;
         Self::new(q, &p[size_of::<ReqV2>()..])
     }
 
-    /// TCPDIAG_GETSOCK (Linux inet_diag_rcv_msg_compat), whose dump is
+    /// `TCPDIAG_GETSOCK` (Linux `inet_diag_rcv_msg_compat`), whose dump is
     /// of every family
     pub fn compat(p: &[u8], dump: bool) -> Result<Self, KernelError> {
         let q = CompatReq::read_from(p).ok_or(KernelError::InvalidArgument)?;
@@ -224,7 +292,7 @@ impl InetReq {
         Self::new(v2, &p[size_of::<CompatReq>()..])
     }
 
-    /// With the attributes `a` (Linux inet_diag_parse_attrs)
+    /// With the attributes `a` (Linux `inet_diag_parse_attrs`)
     fn new(q: ReqV2, a: &[u8]) -> Result<Self, KernelError> {
         let a = Attrs::parse_lenient(a, INET_DIAG_REQ_PROTOCOL);
         let protocol = match a.get(INET_DIAG_REQ_PROTOCOL) {
@@ -262,125 +330,38 @@ impl InetReq {
     }
 
     /// Show the sockets asked for from `pos` on, until `emit` has no
-    /// room; ENOENT for a protocol without a table (Linux
-    /// __inet_diag_dump)
+    /// room; `ENOENT` for a protocol without a table (Linux `__inet_diag_dump`).
     pub fn walk(
         &self,
         net: &NetNamespace,
         pos: &mut Pos,
         emit: &mut dyn FnMut(&InetDiagEntry<'_>) -> bool,
     ) -> Result<(), KernelError> {
-        if self.family == AF_INET6 {
-            return self.walk6(net, pos, emit);
-        }
-        let walk: Walk = match self.protocol {
-            IPPROTO_TCP => crate::net::tcp::diag::walk,
-            IPPROTO_UDP => crate::net::udp::walk_diag,
-            IPPROTO_RAW => crate::net::raw::walk_diag,
+        let walk: Walk = match (self.family, self.protocol) {
+            (AF_INET, IPPROTO_TCP) => crate::net::tcp::diag::walk,
+            (AF_INET, IPPROTO_UDP) => crate::net::udp::walk_diag,
+            (AF_INET, IPPROTO_RAW) => crate::net::inet::raw::walk_diag,
+            (AF_INET6, IPPROTO_TCP) => crate::net::tcp::diag::walk6,
+            (AF_INET6, IPPROTO_UDP) => crate::net::udp::walk_diag6,
+            (AF_INET6, IPPROTO_RAW) => crate::net::inet::raw::walk_diag6,
+            (_, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_RAW) => return Ok(()),
             _ => return Err(KernelError::NotFound),
         };
-        if self.family == AF_INET {
-            walk(net, pos, &self.want, emit);
-        }
+        walk(net, pos, &self.want, emit);
         Ok(())
     }
 
-    fn walk6(
-        &self,
-        net: &NetNamespace,
-        pos: &mut Pos,
-        emit: &mut dyn FnMut(&InetDiagEntry<'_>) -> bool,
-    ) -> Result<(), KernelError> {
-        let skip = pos.slot;
-        match self.protocol {
-            IPPROTO_TCP => {
-                let rows = crate::net::tcp6::snapshot_diag(net);
-                for (i, r) in rows.iter().enumerate().skip(skip) {
-                    let e = InetDiagEntry {
-                        state: r.state,
-                        sport: r.lport,
-                        dport: r.rport,
-                        saddr6: Some(r.laddr),
-                        daddr6: Some(r.raddr),
-                        uid6: r.uid,
-                        ino6: r.ino,
-                        rqueue: r.rxq as u32,
-                        wqueue: r.txq as u32,
-                        ..Default::default()
-                    };
-                    if self.want.matches(&e) && !emit(&e) {
-                        pos.slot = i;
-                        return Ok(());
-                    }
-                    pos.slot = i + 1;
-                }
-            }
-            IPPROTO_UDP => {
-                let rows = crate::net::udp6::snapshot_diag(net);
-                for (i, r) in rows.iter().enumerate().skip(skip) {
-                    let e = InetDiagEntry {
-                        state: if r.connected { 1 } else { 7 },
-                        sport: r.lport,
-                        dport: r.rport,
-                        saddr6: Some(r.laddr),
-                        daddr6: Some(r.raddr),
-                        uid6: r.uid,
-                        ino6: r.ino,
-                        rqueue: r.rxq_bytes as u32,
-                        ..Default::default()
-                    };
-                    if self.want.matches(&e) && !emit(&e) {
-                        pos.slot = i;
-                        return Ok(());
-                    }
-                    pos.slot = i + 1;
-                }
-            }
-            IPPROTO_RAW => {
-                let rows = crate::net::raw6::snapshot_diag(net);
-                for (i, r) in rows.iter().enumerate().skip(skip) {
-                    let e = InetDiagEntry {
-                        state: 7,
-                        sport: u16::from(r.proto),
-                        saddr6: Some(r.laddr),
-                        daddr6: Some(r.raddr),
-                        uid6: r.uid,
-                        ino6: r.ino,
-                        rqueue: r.rxq_bytes as u32,
-                        ..Default::default()
-                    };
-                    if self.want.matches(&e) && !emit(&e) {
-                        pos.slot = i;
-                        return Ok(());
-                    }
-                    pos.slot = i + 1;
-                }
-            }
-            _ => return Err(KernelError::NotFound),
-        }
-        Ok(())
-    }
-
-    /// The one socket the request names (Linux inet_diag_cmd_exact ->
-    /// dump_one), each protocol by its own lookup: TCP's local address
-    /// is the request's source, UDP's the destination ("swapped for
-    /// historical reasons")
+    /// The one socket the request names (Linux `inet_diag_cmd_exact` ->
+    /// `dump_one`).
     pub fn one(
         &self,
         net: &NetNamespace,
         f: &mut dyn FnMut(&InetDiagEntry<'_>) -> Result<(), KernelError>,
     ) -> Result<(), KernelError> {
-        let (src, dst) = (
-            Ipv4Addr::from_be_bytes(self.id.src[0]),
-            Ipv4Addr::from_be_bytes(self.id.dst[0]),
-        );
         let (sport, dport, dif) = (self.want.sport, self.want.dport, self.id.idiag_if);
         let known = matches!(self.protocol, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_RAW);
-        if !known || self.family == AF_INET6 {
+        if !known {
             return Err(KernelError::NotFound);
-        }
-        if self.family != AF_INET {
-            return Err(KernelError::InvalidArgument);
         }
         let checked = |stale| {
             move |e: &InetDiagEntry<'_>| {
@@ -391,34 +372,53 @@ impl InetReq {
                 }
             }
         };
-        let r = match self.protocol {
-            IPPROTO_TCP => {
+        let src = decode_ip(self.family, &self.id.src)?;
+        let dst = decode_ip(self.family, &self.id.dst)?;
+        match (src, dst) {
+            (IpAddr::V6(src6), IpAddr::V6(dst6)) => {
+                if self.protocol != IPPROTO_TCP {
+                    return Err(KernelError::NotFound);
+                }
                 let ok = checked(KernelError::NotFound);
-                let tuple = crate::net::tcp::output::Tuple {
-                    laddr: src,
-                    lport: sport,
-                    raddr: dst,
-                    rport: dport,
+                let tuple = crate::net::tcp::output::Tuple::v6(src6, sport, dst6, dport);
+                crate::net::tcp::diag::one6(net, &tuple, dif, &mut |e| ok(e).and_then(|()| f(e)))
+                    .unwrap_or(Err(KernelError::NotFound))
+            }
+            (IpAddr::V4(src4), IpAddr::V4(dst4)) => {
+                let r = match self.protocol {
+                    IPPROTO_TCP => {
+                        let ok = checked(KernelError::NotFound);
+                        let tuple = crate::net::tcp::output::Tuple::v4(src4, sport, dst4, dport);
+                        crate::net::tcp::diag::one(net, &tuple, dif, &mut |e| {
+                            ok(e).and_then(|()| f(e))
+                        })
+                    }
+                    IPPROTO_UDP => {
+                        let ok = checked(KernelError::StaleHandle);
+                        crate::net::udp::diag_one(
+                            net,
+                            (src4, sport),
+                            (dst4, dport),
+                            dif,
+                            &mut |e| ok(e).and_then(|()| f(e)),
+                        )
+                    }
+                    _ => {
+                        crate::net::inet::raw::diag_one(net, self.raw_protocol, dst4, src4, dif, f)
+                    }
                 };
-                crate::net::tcp::diag::one(net, &tuple, dif, &mut |e| ok(e).and_then(|()| f(e)))
+                r.unwrap_or(Err(KernelError::NotFound))
             }
-            IPPROTO_UDP => {
-                let ok = checked(KernelError::StaleHandle);
-                crate::net::udp::diag_one(net, (src, sport), (dst, dport), dif, &mut |e| {
-                    ok(e).and_then(|()| f(e))
-                })
-            }
-            _ => crate::net::raw::diag_one(net, self.raw_protocol, dst, src, dif, f),
-        };
-        r.unwrap_or(Err(KernelError::NotFound))
+            _ => Err(KernelError::InvalidArgument),
+        }
     }
 
     fn asks(&self, ext: u16) -> bool {
         self.ext & (1 << (ext - 1)) != 0
     }
 
-    /// The message of one socket (Linux inet_sk_diag_fill,
-    /// tcp_twsk_diag_fill, tcp_req_diag_fill)
+    /// The message of one socket (Linux `inet_sk_diag_fill`,
+    /// `tcp_twsk_diag_fill`, `tcp_req_diag_fill`).
     pub fn fill(
         &self,
         nb: &mut NlBuf<'_>,
@@ -426,37 +426,7 @@ impl InetReq {
         e: &InetDiagEntry<'_>,
         net_admin: bool,
     ) -> Result<(), KernelError> {
-        let mut id = SockId::zeroed();
-        id.sport = e.sport.to_be_bytes();
-        id.dport = e.dport.to_be_bytes();
-        id.src[0] = e.saddr.to_be_bytes();
-        let family = if let (Some(s6), Some(d6)) = (e.saddr6, e.daddr6) {
-            let sb = s6.octets();
-            let db = d6.octets();
-            for i in 0..4 {
-                id.src[i].copy_from_slice(&sb[4 * i..4 * i + 4]);
-                id.dst[i].copy_from_slice(&db[4 * i..4 * i + 4]);
-            }
-            AF_INET6
-        } else {
-            id.src[0] = e.saddr.to_be_bytes();
-            id.dst[0] = e.daddr.to_be_bytes();
-            AF_INET
-        };
-        id.idiag_if = e.bound_if;
-        id.cookie = cookie(e.ino());
-        let hdr = Msg {
-            family,
-            state: e.state,
-            timer: e.timer,
-            retrans: e.retrans,
-            id,
-            expires: e.expires,
-            rqueue: e.rqueue,
-            wqueue: e.wqueue,
-            uid: e.full.as_ref().map_or(e.uid6, |f| f.sk.cred.fsuid),
-            inode: e.ino() as u32,
-        };
+        let hdr = build_diag_msg(e);
         r.put(nb, hdr.as_bytes(), |nb| {
             if let Some(f) = &e.full {
                 nb.put(INET_DIAG_SHUTDOWN, &[f.sk.shutdown()])?;
@@ -474,10 +444,9 @@ impl InetReq {
         })
     }
 
-    /// The other attributes (Linux inet_diag_msg_attrs_fill, then
-    /// inet_sk_diag_fill)
+    /// The other attributes (Linux `inet_diag_msg_attrs_fill`, then
+    /// `inet_sk_diag_fill`).
     fn fill_full(&self, nb: &mut NlBuf<'_>, f: &FullSock<'_>) -> Result<(), KernelError> {
-        // INET_DIAG_CLASS_ID's own bit does not fit in `ext`
         if self.asks(INET_DIAG_TCLASS) {
             nb.put_u32(INET_DIAG_CLASS_ID, f.sk.priority.load(Ordering::Relaxed))?;
         }
@@ -512,7 +481,7 @@ impl InetReq {
     }
 }
 
-/// struct inet_diag_sockopt: two bytes of flags
+/// `struct inet_diag_sockopt`: two bytes of flags.
 fn sockopt(f: &FullSock<'_>) -> [u8; 2] {
     let bit = |on: bool, n: u32| u8::from(on) << n;
     let i = f.inet;
@@ -527,4 +496,119 @@ fn sockopt(f: &FullSock<'_>) -> [u8; 2] {
             | bit(true, 6),
         bit(i.flag(ipf::BIND_NO_PORT), 0) | bit(f.tcp.is_some_and(|t| t.defer_connect()), 2),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::netlink::attr::{Hdr, NLMSG_HDRLEN, nlmsg_new};
+
+    #[test]
+    fn ip_encode_decode_roundtrip_v4_and_v6() {
+        let v4 = IpAddr::V4(Ipv4Addr::from_be_bytes([192, 0, 2, 10]));
+        let enc4 = encode_ip(v4);
+        assert_eq!(enc4[0], [192, 0, 2, 10]);
+        assert_eq!(enc4[1..], [[0; 4]; 3]);
+        assert_eq!(decode_ip(AF_INET, &enc4), Ok(v4));
+
+        let v6_bytes = [
+            0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x42,
+        ];
+        let v6 = IpAddr::V6(Ipv6Addr::from_bytes(v6_bytes));
+        let enc6 = encode_ip(v6);
+        assert_eq!(decode_ip(AF_INET6, &enc6), Ok(v6));
+        assert_eq!(decode_ip(99, &enc6), Err(KernelError::InvalidArgument));
+    }
+
+    #[test]
+    fn fill_encodes_v4_and_v6_diag_msg() {
+        let reply = Reply {
+            ty: super::super::SOCK_DIAG_BY_FAMILY,
+            flags: 0,
+            seq: 42,
+            pid: 7,
+        };
+        let req = InetReq {
+            family: AF_INET,
+            protocol: IPPROTO_TCP,
+            raw_protocol: 0,
+            ext: 0,
+            id: SockId::zeroed(),
+            want: InetWant {
+                states: !0,
+                sport: 0,
+                dport: 0,
+                bc: None,
+            },
+        };
+
+        // IPv4 entry
+        let s4 = Ipv4Addr::from_be_bytes([10, 0, 0, 1]);
+        let d4 = Ipv4Addr::from_be_bytes([10, 0, 0, 2]);
+        let e4 = InetDiagEntry {
+            state: 1,
+            sport: 443,
+            dport: 51234,
+            saddr: IpAddr::V4(s4),
+            daddr: IpAddr::V4(d4),
+            uid: 1000,
+            ino: 0x0001_0002_0003_0004,
+            bound_if: 2,
+            mark: 0x99,
+            rqueue: 12,
+            wqueue: 34,
+            ..InetDiagEntry::default()
+        };
+        let mut buf4 = nlmsg_new(256).unwrap();
+        {
+            let mut nb = NlBuf::new(&mut buf4, 256);
+            req.fill(&mut nb, &reply, &e4, true).unwrap();
+        }
+        let h4 = Hdr::parse(&buf4).unwrap();
+        assert_eq!(h4.seq, 42);
+        let msg4 = Msg::read_from(&buf4[NLMSG_HDRLEN..]).unwrap();
+        assert_eq!(msg4.family, AF_INET);
+        assert_eq!(msg4.state, 1);
+        assert_eq!(u16::from_be_bytes(msg4.id.sport), 443);
+        assert_eq!(u16::from_be_bytes(msg4.id.dport), 51234);
+        assert_eq!(decode_ip(AF_INET, &msg4.id.src), Ok(IpAddr::V4(s4)));
+        assert_eq!(decode_ip(AF_INET, &msg4.id.dst), Ok(IpAddr::V4(d4)));
+        assert_eq!(msg4.id.idiag_if, 2);
+        assert_eq!(msg4.id.cookie, cookie(e4.ino));
+        assert_eq!(msg4.uid, 1000);
+        assert_eq!(msg4.inode, e4.ino as u32);
+        assert_eq!(msg4.rqueue, 12);
+        assert_eq!(msg4.wqueue, 34);
+
+        // IPv6 entry
+        let s6 = Ipv6Addr::from_bytes([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let d6 = Ipv6Addr::from_bytes([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let e6 = InetDiagEntry {
+            state: 10,
+            sport: 8080,
+            dport: 0,
+            saddr: IpAddr::V6(s6),
+            daddr: IpAddr::V6(d6),
+            uid: 0,
+            ino: 77,
+            bound_if: 5,
+            ..InetDiagEntry::default()
+        };
+        let mut buf6 = nlmsg_new(256).unwrap();
+        {
+            let mut nb = NlBuf::new(&mut buf6, 256);
+            req.fill(&mut nb, &reply, &e6, false).unwrap();
+        }
+        let msg6 = Msg::read_from(&buf6[NLMSG_HDRLEN..]).unwrap();
+        assert_eq!(msg6.family, AF_INET6);
+        assert_eq!(msg6.state, 10);
+        assert_eq!(u16::from_be_bytes(msg6.id.sport), 8080);
+        assert_eq!(u16::from_be_bytes(msg6.id.dport), 0);
+        assert_eq!(decode_ip(AF_INET6, &msg6.id.src), Ok(IpAddr::V6(s6)));
+        assert_eq!(decode_ip(AF_INET6, &msg6.id.dst), Ok(IpAddr::V6(d6)));
+        assert_eq!(msg6.id.idiag_if, 5);
+        assert_eq!(msg6.id.cookie, cookie(77));
+        assert_eq!(msg6.inode, 77);
+    }
 }

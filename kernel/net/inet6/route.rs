@@ -7,11 +7,11 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use crate::net::NetNamespace;
 use crate::net::device::{NetDevice, flags as dev_flags};
-use crate::net::inet::fib::RouteType;
 use crate::net::inet6::devconf;
 use crate::net::inet6::ifaddr::{ipv6_chk_addr, ipv6_dev_get_saddr};
-use crate::net::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
-use crate::sync::spin::Mutex;
+use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
+use crate::net::uapi::RouteType;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
 /// Flow lookup key for IPv6 routing (Linux `struct flowi6`).
@@ -30,6 +30,24 @@ pub struct Flowi6 {
     pub uid: u32,
 }
 
+impl crate::net::sock::OutKey {
+    /// Build an IPv6 routing lookup key from this family-neutral socket key.
+    pub fn flow6(&self, daddr: Ipv6Addr, saddr: Ipv6Addr, oif: u32) -> Flowi6 {
+        Flowi6 {
+            saddr,
+            daddr,
+            oif,
+            proto: self.proto,
+            sport: self.sport,
+            dport: self.dport,
+            tclass: self.tos,
+            mark: self.mark,
+            uid: self.uid,
+            ..Flowi6::default()
+        }
+    }
+}
+
 /// Resolved IPv6 route (Linux `struct rt6_info`).
 #[derive(Clone)]
 pub struct Rt6Info {
@@ -41,8 +59,6 @@ pub struct Rt6Info {
     pub table: u32,
     pub mtu: u32,
     pub hoplimit: u8,
-    pub flags: u32,
-    pub prefixlen: u8,
 }
 
 impl Rt6Info {
@@ -62,30 +78,21 @@ struct Pmtu6Entry {
     expires_ms: u64,
 }
 
-/// Per-namespace IPv6 PMTU exception table (leaf spin `Mutex`).
+/// Per-namespace IPv6 PMTU exception table (leaf spin `Spinlock`).
 pub struct Pmtu6Table {
-    entries: Mutex<Vec<Pmtu6Entry>>,
+    entries: Spinlock<Vec<Pmtu6Entry>>,
 }
 
 const PMTU6_MAX: usize = 256;
 /// Default PMTU expiry (Linux `ip6_rt_mtu_expires` = 10 minutes).
 const PMTU6_EXPIRES_MS: u64 = 600_000;
 
-fn now_ms() -> u64 {
-    #[cfg(not(test))]
-    {
-        crate::time::monotonic_ns() / 1_000_000
-    }
-    #[cfg(test)]
-    {
-        0
-    }
-}
+use crate::net::now_ms;
 
 impl Default for Pmtu6Table {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(Vec::new()),
+            entries: Spinlock::new(Vec::new()),
         }
     }
 }
@@ -120,7 +127,7 @@ impl Pmtu6Table {
         if l.len() >= PMTU6_MAX {
             l.remove(0);
         }
-        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
             if l.try_reserve(1).is_ok() {
                 l.push(Pmtu6Entry {
                     daddr,
@@ -170,29 +177,35 @@ pub fn ip6_route_output(net: &NetNamespace, fl: &Flowi6) -> Result<Rt6Info, Kern
             daddr: fl.daddr,
             rtype,
             table: if rtype == RouteType::Local {
-                crate::net::inet::fib::RT_TABLE_LOCAL
+                crate::net::uapi::RT_TABLE_LOCAL
             } else {
-                crate::net::inet::fib::RT_TABLE_MAIN
+                crate::net::uapi::RT_TABLE_MAIN
             },
             mtu,
             hoplimit,
-            flags: 0,
-            prefixlen: if rtype == RouteType::Local { 128 } else { 64 },
         });
     }
 
-    let entry = net.fib6.rules.lookup(fl, |rule, table_id| {
-        let tbl = net.fib6.get_table(table_id)?;
-        let e = tbl.lookup(fl.daddr, fl.saddr, fl.oif)?;
-        if rule.suppresses(e.dst_len, e.dev.as_deref()) {
-            return None;
-        }
-        Some(e)
-    })?;
-
-    let Some(e) = entry else {
-        return Err(KernelError::NetworkUnreachable);
-    };
+    use crate::net::inet6::fib_rules as r6;
+    let e = net
+        .fib6
+        .rules
+        .lookup(
+            &r6::rule_flow(fl),
+            |r| r6::fib6_rule_match(r, fl),
+            |r| {
+                let table = r6::fib6_rule_action(r)?;
+                Ok(net
+                    .fib6
+                    .get_table(table)
+                    .and_then(|tbl| tbl.lookup(fl.daddr, fl.saddr, fl.oif)))
+            },
+            |r, e| r6::fib6_rule_suppress(r, e.dst_len, e.dev.as_deref()),
+        )
+        .map_err(|err| match err {
+            KernelError::NoProcess => KernelError::NetworkUnreachable,
+            err => err,
+        })?;
 
     match e.rtype {
         RouteType::Blackhole => return Err(KernelError::InvalidArgument),
@@ -229,8 +242,6 @@ pub fn ip6_route_output(net: &NetNamespace, fl: &Flowi6) -> Result<Rt6Info, Kern
         table: e.table,
         mtu,
         hoplimit,
-        flags: e.flags,
-        prefixlen: e.dst_len,
     })
 }
 

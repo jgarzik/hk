@@ -227,11 +227,9 @@ pub mod imp {
     use core::mem::offset_of;
     use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering, fence};
 
-    use hk_mod::dev::DeviceRef;
     use hk_mod::dma::{DmaAddr, DmaBox, DmaRing, FRAME_SIZE, IoMem, IoRemap};
-    use hk_mod::drv_abi::{HkDevice, HkDriverOps};
     use hk_mod::err::{EIO, ENODEV, ENOMEM, ModResult};
-    use hk_mod::pci::{PCI_IRQ_LEGACY, PCI_IRQ_MSI, PCI_IRQ_MSIX, PciDev, PciIrq};
+    use hk_mod::pci::{PCI_IRQ_LEGACY, PCI_IRQ_MSI, PCI_IRQ_MSIX, PciDev, PciDriverOps, PciIrq};
     use hk_mod::sync::{Completion, IrqSpinlock, SleepMutex, SpinLock, poll_timeout, udelay};
     use hk_mod::work::DelayedWork;
     use hk_mod::{try_arc, try_box};
@@ -734,7 +732,7 @@ pub mod imp {
     }
 
     pub struct Xhci {
-        pci_dev_ref: DeviceRef,
+        pci: PciDev,
         pub dma_mask: u64,
         pub regs: Regs,
         pub quirks: XhciQuirks,
@@ -768,9 +766,9 @@ pub mod imp {
     }
 
     impl Xhci {
-        pub fn pci_dev(&self) -> PciDev {
-            // SAFETY: `self.pci_dev_ref` keeps the PCI `Device` alive.
-            unsafe { PciDev::from_raw(self.pci_dev_ref.as_ptr()) }
+        #[inline]
+        pub fn pci_dev(&self) -> &PciDev {
+            &self.pci
         }
 
         pub fn cmd_timer_ref(&self) -> Option<&DelayedWork> {
@@ -784,9 +782,7 @@ pub mod imp {
         }
 
         #[inline(never)]
-        fn setup(pci_dev_ref: DeviceRef, mmio_base: u64) -> Result<Arc<Self>, UsbError> {
-            // SAFETY: `pci_dev_ref` is live.
-            let pci_dev = unsafe { PciDev::from_raw(pci_dev_ref.as_ptr()) };
+        fn setup(pci_dev: PciDev, mmio_base: u64) -> Result<Arc<Self>, UsbError> {
             let bar_size = pci_dev.bar_size(0) as usize;
             // SAFETY: BAR0 of this xHCI PCI device.
             let mmio = unsafe { IoRemap::new(mmio_base, bar_size) }.ok_or_else(|| {
@@ -872,7 +868,7 @@ pub mod imp {
             let cmd_ring_stop = Completion::try_new().map_err(|_| UsbError::NoResources)?;
 
             let x = try_arc(Self {
-                pci_dev_ref,
+                pci: pci_dev,
                 dma_mask,
                 regs,
                 quirks,
@@ -1014,7 +1010,13 @@ pub mod imp {
         fn shutdown_hc(&self) {
             let spurious_wakeup = self.quirks.contains(XhciQuirks::SPURIOUS_WAKEUP);
             if self.quirks.contains(XhciQuirks::SPURIOUS_REBOOT) {
-                self.pci_dev().disable_intel_ports();
+                // Intel Panther/Lynx Point quirk (Linux `usb_disable_xhci_ports`):
+                // route switchable SuperSpeed/USB2 ports back to EHCI on shutdown.
+                const USB_INTEL_XUSB2PR: u8 = 0xD0;
+                const USB_INTEL_USB3_PSSEN: u8 = 0xD8;
+                let pci = self.pci_dev();
+                pci.cfg_write32(USB_INTEL_USB3_PSSEN, 0);
+                pci.cfg_write32(USB_INTEL_XUSB2PR, 0);
             }
             let mut st = self.lock.lock();
             st.xhc_state |= xhc_state::HALTED;
@@ -1587,34 +1589,19 @@ pub mod imp {
     // PCI probe / remove / shutdown
     // ========================================================================
 
-    struct XhciDeviceHandle {
-        xhci: Arc<Xhci>,
+    struct XhciHandles {
         hcd: *mut HkUsbHcd,
-        irq: SpinLock<Option<PciIrq>>,
         usb2: *mut HkUsbRootHub,
         usb3: *mut HkUsbRootHub,
     }
 
-    // SAFETY: `XhciDeviceHandle` owns the root hubs and HCD handle exclusively.
-    unsafe impl Send for XhciDeviceHandle {}
-    // SAFETY: `remove` / `shutdown` run serialized by driver core.
-    unsafe impl Sync for XhciDeviceHandle {}
+    // SAFETY: `XhciHandles` owns the root hubs and HCD handle exclusively.
+    unsafe impl Send for XhciHandles {}
 
-    /// # Safety
-    /// Invoked by PCI bus driver core when an xHCI controller binds.
-    unsafe extern "C" fn xhci_probe(
-        _ctx: *mut c_void,
-        dev: *const HkDevice,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        match xhci_probe_inner(dev) {
-            Ok(b) => {
-                // SAFETY: `bound_out` is writable.
-                unsafe { *bound_out = Box::into_raw(b).cast::<c_void>() };
-                0
-            }
-            Err(e) => e,
-        }
+    pub struct XhciDeviceHandle {
+        xhci: Arc<Xhci>,
+        handles: SpinLock<Option<XhciHandles>>,
+        irq: SpinLock<Option<PciIrq>>,
     }
 
     #[inline(never)]
@@ -1646,11 +1633,9 @@ pub mod imp {
     }
 
     #[inline(never)]
-    fn xhci_probe_inner(dev: *const HkDevice) -> ModResult<Box<XhciDeviceHandle>> {
-        // SAFETY: `dev` is live during `probe`.
-        let dev_ref = unsafe { DeviceRef::from_borrowed_raw(dev) }.ok_or(ENODEV)?;
-        // SAFETY: `dev` is a live PCI device.
-        let pci_dev = unsafe { PciDev::from_raw(dev) };
+    fn xhci_probe_inner(pci_dev: &PciDev) -> ModResult<XhciDeviceHandle> {
+        let handles_lock = SpinLock::try_new(None, 2)?;
+        let irq_lock = SpinLock::try_new(None, 1)?;
         let mmio_base = pci_dev.bar_addr(0).ok_or(ENODEV)?;
 
         pci_dev.enable_memory_space();
@@ -1661,7 +1646,7 @@ pub mod imp {
             mmio_base
         );
 
-        let xhci = match Xhci::setup(dev_ref.clone(), mmio_base) {
+        let xhci = match Xhci::setup(pci_dev.clone(), mmio_base) {
             Ok(x) => x,
             Err(e) => {
                 hk_mod::printkln!("xHCI: Failed to initialize controller: {:?}", e);
@@ -1694,12 +1679,13 @@ pub mod imp {
             }
         };
 
+        let dev_ptr = pci_dev.as_device().as_ptr();
         let mut rh_err = ENOMEM;
-        // SAFETY: `hcd`, `dev`, and `usb2_ports` are valid.
+        // SAFETY: `hcd`, `dev_ptr`, and `usb2_ports` are valid.
         let usb2 = unsafe {
             hk_usb_register_root_hub(
                 hcd,
-                dev,
+                dev_ptr,
                 false,
                 xhci.usb2_ports.as_ptr(),
                 xhci.usb2_ports.len(),
@@ -1720,11 +1706,11 @@ pub mod imp {
 
         let usb3 = if !xhci.usb3_ports.is_empty() {
             let mut rh3_err = ENOMEM;
-            // SAFETY: `hcd`, `dev`, and `usb3_ports` are valid.
+            // SAFETY: `hcd`, `dev_ptr`, and `usb3_ports` are valid.
             let u3 = unsafe {
                 hk_usb_register_root_hub(
                     hcd,
-                    dev,
+                    dev_ptr,
                     true,
                     xhci.usb3_ports.as_ptr(),
                     xhci.usb3_ports.len(),
@@ -1749,109 +1735,49 @@ pub mod imp {
             core::ptr::null_mut()
         };
 
-        let irq_lock = match SpinLock::try_new(Some(irq), 1) {
-            Ok(l) => l,
-            Err(e) => {
-                // SAFETY: tear down root hubs and HCD on OOM.
-                unsafe {
-                    hk_usb_unregister_root_hub(usb3);
-                    hk_usb_unregister_root_hub(usb2);
-                }
-                xhci.stop();
-                // SAFETY: detach HCD callbacks before releasing owned `hcd`.
-                unsafe {
-                    hk_usb_hcd_remove(hcd);
-                    hk_usb_hcd_put(hcd);
-                }
-                pci_dev.disable_device();
-                return Err(e);
-            }
-        };
-
-        match try_box(XhciDeviceHandle {
-            xhci: xhci.clone(),
-            hcd,
+        *handles_lock.lock() = Some(XhciHandles { hcd, usb2, usb3 });
+        *irq_lock.lock() = Some(irq);
+        Ok(XhciDeviceHandle {
+            xhci,
+            handles: handles_lock,
             irq: irq_lock,
-            usb2,
-            usb3,
-        }) {
-            Ok(b) => Ok(b),
-            Err(e) => {
-                // SAFETY: tear down root hubs and HCD on OOM (`irq_lock` dropped with `XhciDeviceHandle`).
-                unsafe {
-                    hk_usb_unregister_root_hub(usb3);
-                    hk_usb_unregister_root_hub(usb2);
-                }
-                xhci.stop();
-                // SAFETY: detach HCD callbacks before releasing owned `hcd`.
-                unsafe {
-                    hk_usb_hcd_remove(hcd);
-                    hk_usb_hcd_put(hcd);
-                }
-                pci_dev.disable_device();
-                Err(e)
+        })
+    }
+
+    pub struct XhciDriver;
+
+    impl PciDriverOps for XhciDriver {
+        type Bound = XhciDeviceHandle;
+
+        fn probe(&self, dev: &PciDev) -> ModResult<XhciDeviceHandle> {
+            xhci_probe_inner(dev)
+        }
+
+        fn remove(&self, bound: &XhciDeviceHandle) {
+            let Some(h) = bound.handles.lock().take() else {
+                return;
+            };
+            // SAFETY: unregister USB 3.0 shared root hub first, then USB 2.0 primary.
+            unsafe {
+                hk_usb_unregister_root_hub(h.usb3);
+                hk_usb_unregister_root_hub(h.usb2);
             }
+            bound.xhci.stop();
+            let irq = bound.irq.lock().take();
+            drop(irq);
+            // SAFETY: detach HCD callbacks synchronously while `xhci_hcd.ko` is still live,
+            // then release owned HCD reference.
+            unsafe {
+                hk_usb_hcd_remove(h.hcd);
+                hk_usb_hcd_put(h.hcd);
+            }
+            let pdev = bound.xhci.pci_dev();
+            pdev.disable_device();
+            hk_mod::printkln!("xHCI: {} stopped", pdev.bus_id());
         }
-    }
 
-    /// # Safety
-    /// Invoked on PCI driver unbind/remove.
-    unsafe extern "C" fn xhci_remove(bound: *mut c_void) {
-        if bound.is_null() {
-            return;
-        }
-        // SAFETY: `bound` is a live `XhciDeviceHandle` exclusively unbinding.
-        let b = unsafe { &mut *bound.cast::<XhciDeviceHandle>() };
-        let u3 = core::mem::replace(&mut b.usb3, core::ptr::null_mut());
-        let u2 = core::mem::replace(&mut b.usb2, core::ptr::null_mut());
-        // SAFETY: unregister USB 3.0 shared root hub first, then USB 2.0 primary.
-        unsafe {
-            hk_usb_unregister_root_hub(u3);
-            hk_usb_unregister_root_hub(u2);
-        }
-        b.xhci.stop();
-        let irq = b.irq.lock().take();
-        drop(irq);
-        let hcd = core::mem::replace(&mut b.hcd, core::ptr::null_mut());
-        // SAFETY: detach HCD callbacks synchronously while `xhci_hcd.ko` is still live,
-        // then release owned HCD reference.
-        unsafe {
-            hk_usb_hcd_remove(hcd);
-            hk_usb_hcd_put(hcd);
-        }
-        let pdev = b.xhci.pci_dev();
-        pdev.disable_device();
-        hk_mod::printkln!("xHCI: {} stopped", pdev.bus_id());
-    }
-
-    /// # Safety
-    /// Invoked on system power-off/reboot.
-    unsafe extern "C" fn xhci_shutdown(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` is a live `XhciDeviceHandle`.
-            unsafe { &*bound.cast::<XhciDeviceHandle>() }
-                .xhci
-                .shutdown_hc();
-        }
-    }
-
-    /// # Safety
-    /// Invoked once when `XhciDeviceHandle` drops.
-    unsafe extern "C" fn xhci_drop_bound(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` came from `Box::into_raw`.
-            unsafe { drop(Box::from_raw(bound.cast::<XhciDeviceHandle>())) };
-        }
-    }
-
-    pub fn xhci_driver_ops() -> HkDriverOps {
-        HkDriverOps {
-            ctx: core::ptr::null_mut(),
-            probe: xhci_probe,
-            remove: Some(xhci_remove),
-            shutdown: Some(xhci_shutdown),
-            drop_bound: Some(xhci_drop_bound),
-            drop_ctx: None,
+        fn shutdown(&self, bound: &XhciDeviceHandle) {
+            bound.xhci.shutdown_hc();
         }
     }
 

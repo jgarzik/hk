@@ -13,7 +13,7 @@
 //! writeback writes only the dirty buffers.
 //!
 //! Lifetime: buffers are made with their page's ring (`folio_alloc_buffers`,
-//! boxes served by their own slab cache, `mm::slab::BH_CACHE`)
+//! boxes served by their own slab cache, `mm::alloc::slab::BH_CACHE`)
 //! and freed with it by `try_to_free_buffers` alone, when none is busy
 //! (referenced, dirty or locked), under the page lock and the mapping's
 //! `i_private_lock`. So whoever holds the page lock, `i_private_lock`,
@@ -54,12 +54,13 @@ use alloc::sync::{Arc, Weak};
 use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering, fence};
 
-use crate::block::blkdev::{Bio, BioOp, BlockDevice, SECTOR_SHIFT, bio_io_error, submit_bio};
+use crate::block::bdev::{BlockDevice, submit_bio};
+use crate::block::bio::{Bio, BioOp, SECTOR_SHIFT, bio_io_error};
 use crate::fs::inode::Inode;
 use crate::fs::superblock::SuperBlock;
 use crate::mm::PhysAddr;
-use crate::mm::filemap::{self, AddressSpace, PAGE_SIZE};
-use crate::mm::page::{FolioLock, LockedFolio, zero_frame_racy};
+use crate::mm::alloc::page::{FolioLock, LockedFolio, zero_frame_racy};
+use crate::mm::cache::filemap::{self, AddressSpace, PAGE_SIZE};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::{page_wait_queue, var_waitqueue};
 use crate::util::error::KernelError;
@@ -256,10 +257,6 @@ impl BufferHead {
         self.set(BH_NEW);
     }
 
-    pub fn req(&self) -> bool {
-        self.test(BH_REQ)
-    }
-
     pub fn write_io_error(&self) -> bool {
         self.test(BH_WRITE_EIO)
     }
@@ -337,7 +334,7 @@ impl BufferHead {
         // SAFETY: the page is held by the ring (type invariant) while
         // the buffer lives; the range lies in the buffer, inside the page
         unsafe {
-            crate::mm::page::copy_from_frame_racy(
+            crate::mm::alloc::page::copy_from_frame_racy(
                 dst,
                 PhysAddr::new(self.b_folio),
                 self.offset() + off,
@@ -350,7 +347,7 @@ impl BufferHead {
         assert!(off.checked_add(src.len()).is_some_and(|e| e <= self.size()));
         // SAFETY: as `read_data`; page-cache data, not kernel memory
         unsafe {
-            crate::mm::page::copy_to_frame_racy(
+            crate::mm::alloc::page::copy_to_frame_racy(
                 PhysAddr::new(self.b_folio),
                 self.offset() + off,
                 src,
@@ -401,13 +398,6 @@ pub(crate) fn ring(head: &BufferHead) -> impl Iterator<Item = &BufferHead> {
 /// buffer, its ring and its page's data stay while it is held
 #[must_use]
 pub struct BhRef(NonNull<BufferHead>);
-
-impl BhRef {
-    /// Both reference the same buffer
-    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-        a.0 == b.0
-    }
-}
 
 // SAFETY: the buffer is all atomics and locks (Sync); the reference
 // only counts it, from any thread (Linux get_bh/put_bh are atomic)
@@ -594,7 +584,7 @@ pub(crate) fn folio_end_read(phys: u64, uptodate: bool) {
     if uptodate {
         filemap::set_uptodate(phys);
     }
-    crate::mm::page::unlock_page(PhysAddr::new(phys));
+    crate::mm::alloc::page::unlock_page(PhysAddr::new(phys));
 }
 
 /// The locked page `phys` goes under writeback (Linux
@@ -622,7 +612,7 @@ pub(crate) fn folio_wait_writeback(phys: u64) {
 // ============================================================================
 
 /// Buffer completion handler type (Linux `bh_end_io_t`).
-pub trait BhEndIo: crate::block::blkdev::BioRefCb<BufferHead> {}
+pub trait BhEndIo: crate::block::bio::BioRefCb<BufferHead> {}
 
 /// Truncate `bio` to `bdev`'s end, returning the bytes kept if it ran past EOD.
 fn bio_eod_keep(bdev: &BlockDevice, bio: &Bio) -> Option<usize> {
@@ -697,7 +687,7 @@ pub fn bh_submit<C: BhEndIo>(bh: &BufferHead, op: BioOp) {
     bio.add_seg(bh.folio(), bh.offset(), bh.size());
     // SAFETY: `bh` is locked (checked above), so it stays alive until `C`
     // unlocks it on completion.
-    bio.end_io = Some(unsafe { crate::block::blkdev::BioEndIo::from_ref::<C, BufferHead>(bh) });
+    bio.end_io = Some(unsafe { crate::block::bio::BioEndIo::from_ref::<C, BufferHead>(bh) });
     // A removed device's buffer fails (Linux: the dead disk's bio ends
     // with an error)
     let Some(bdev) = bh.bdev() else {
@@ -754,7 +744,7 @@ struct BhEndRead;
 
 impl BhEndIo for BhEndRead {}
 
-impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndRead {
+impl crate::block::bio::BioRefCb<BufferHead> for BhEndRead {
     fn complete(bio: Box<Bio>, bh: &BufferHead) {
         let ok = bio.status.is_ok();
         drop(bio);
@@ -767,7 +757,7 @@ struct BhEndWrite;
 
 impl BhEndIo for BhEndWrite {}
 
-impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndWrite {
+impl crate::block::bio::BioRefCb<BufferHead> for BhEndWrite {
     fn complete(bio: Box<Bio>, bh: &BufferHead) {
         let ok = bio.status.is_ok();
         drop(bio);
@@ -833,7 +823,7 @@ struct BhEndAsyncRead;
 
 impl BhEndIo for BhEndAsyncRead {}
 
-impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndAsyncRead {
+impl crate::block::bio::BioRefCb<BufferHead> for BhEndAsyncRead {
     fn complete(bio: Box<Bio>, bh: &BufferHead) {
         let ok = bio.status.is_ok();
         drop(bio);
@@ -847,7 +837,7 @@ struct BhEndAsyncWrite;
 
 impl BhEndIo for BhEndAsyncWrite {}
 
-impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndAsyncWrite {
+impl crate::block::bio::BioRefCb<BufferHead> for BhEndAsyncWrite {
     fn complete(bio: Box<Bio>, bh: &BufferHead) {
         let ok = bio.status.is_ok();
         drop(bio);
@@ -1070,7 +1060,9 @@ unsafe fn create_empty_buffers<'a>(
 /// # Safety
 /// The caller holds the page lock for `'a`.
 unsafe fn folio_create_buffers<'a>(inode: &Inode, phys: u64, b_state: u32) -> &'a BufferHead {
-    assert!(crate::mm::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked()));
+    assert!(
+        crate::mm::alloc::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
+    );
     // SAFETY: the caller holds the page lock
     if let Some(h) = unsafe { folio_buffers(phys) } {
         return h;
@@ -1205,7 +1197,7 @@ fn getblk_slow(bdev: &Arc<BlockDevice>, block: u64, size: usize) -> Result<BhRef
         }
         // Old buffers of another size not freed yet: let their holder
         // run (hk's kernel is not preemptive)
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
 }
 
@@ -1231,7 +1223,7 @@ fn find_get_block_slow(bdev: &BlockDevice, block: u64, atomic: bool) -> Option<B
 fn ring_find(bdev: &BlockDevice, inode: &Inode, head: &BufferHead, block: u64) -> Option<BhRef> {
     /// Linux last_warned: once a second, no suppressed-count report
     static LAST_WARNED: crate::util::ratelimit::RatelimitState =
-        crate::util::ratelimit::RatelimitState::new(1000 / crate::task::percpu::TICK_MS, 1)
+        crate::util::ratelimit::RatelimitState::new(1000 / crate::task::sched::TICK_MS, 1)
             .msg_on_release();
     let mut all_mapped = true;
     for bh in ring(head) {
@@ -1375,14 +1367,6 @@ pub fn sb_bread(sb: &SuperBlock, block: u64) -> Result<BhRef, KernelError> {
 /// sb_getblk)
 pub fn sb_getblk(sb: &SuperBlock, block: u64) -> Result<BhRef, KernelError> {
     bdev_getblk(sb_bdev(sb)?, block, sb.s_blocksize() as usize)
-}
-
-/// Start reading block `block` of a device filesystem (Linux
-/// sb_breadahead)
-pub fn sb_breadahead(sb: &SuperBlock, block: u64) {
-    if let Ok(b) = sb_bdev(sb) {
-        breadahead(b, block, sb.s_blocksize() as usize);
-    }
 }
 
 /// A get_block's mapping of `bh` to block `block` of the filesystem's
@@ -1555,7 +1539,7 @@ fn drop_buffers(phys: u64, head: &BufferHead) -> bool {
 /// clean too. `m`: its mapping (None: removed from it). Never sleeps.
 pub fn try_to_free_buffers(m: Option<&AddressSpace>, phys: u64) -> bool {
     debug_assert!(
-        crate::mm::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
+        crate::mm::alloc::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
     );
     if filemap::writeback(phys) {
         return false;
@@ -1622,7 +1606,7 @@ pub fn clean_bdev_aliases(bdev: &BlockDevice, block: u64, len: u64) {
         }
         drop(folio);
         index = i + 1;
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
 }
 
@@ -2069,7 +2053,7 @@ fn cont_expand_zero(inode: &Inode, pos: u64, bytes: &AtomicU64) -> Result<(), Ke
         let zerofrom = curpos % ps;
         round_bytes(bytes, blocksize);
         cont_zero(inode, curpos, (ps - zerofrom) as usize)?;
-        crate::mm::writeback::balance_dirty_pages(inode);
+        crate::mm::cache::writeback::balance_dirty_pages(inode);
         if crate::signal::fatal_signal_pending() {
             return Err(KernelError::Interrupted);
         }
@@ -2171,34 +2155,6 @@ pub fn generic_cont_expand_simple(inode: &Inode, size: u64) -> Result<(), Kernel
     let n = a.write_end(inode, size, 0, 0, phys);
     debug_assert_eq!(n, 0);
     Ok(())
-}
-
-/// The bytes [from, from + count) of the locked `page` are all in uptodate
-/// buffers (Linux block_is_partially_uptodate)
-pub fn block_is_partially_uptodate(page: &FolioLock<'_>, from: usize, count: usize) -> bool {
-    // SAFETY: `page` holds the page lock
-    let Some(head) = (unsafe { folio_buffers(page.phys_u64()) }) else {
-        return false;
-    };
-    let blocksize = head.size();
-    let to = from + (PAGE_SIZE - from).min(count);
-    if from < blocksize && to > PAGE_SIZE - blocksize {
-        return false;
-    }
-    let mut block_start = 0;
-    for bh in ring(head) {
-        let block_end = block_start + blocksize;
-        if block_end > from && block_start < to {
-            if !bh.uptodate() {
-                return false;
-            }
-            if block_end >= to {
-                break;
-            }
-        }
-        block_start = block_end;
-    }
-    true
 }
 
 // ============================================================================
@@ -2348,7 +2304,7 @@ struct MmbInner {
 /// a running `mmb_sync` holds on its own list; all of them change under
 /// `lock` (a spin lock, Linux mmb->lock): `i_private_lock` -> it.
 pub struct MappingMetadataBhs {
-    lock: crate::sync::spin::Mutex<MmbInner>,
+    lock: crate::sync::Spinlock<MmbInner>,
     /// The `wb_err` of the mapping whose fsync writes them, where a write
     /// error goes (Linux mmb->mapping's): the only part of the mapping
     /// a completion touches, valid after the mapping's drop (`new`)
@@ -2383,7 +2339,7 @@ impl MappingMetadataBhs {
         const { assert!(!core::mem::needs_drop::<crate::util::errseq::ErrSeq>()) };
         let sb = mapping.host_sb().unwrap_or_default();
         Self {
-            lock: crate::sync::spin::Mutex::new(MmbInner {
+            lock: crate::sync::Spinlock::new(MmbInner {
                 list: AssocHead::new(),
                 used: false,
             }),
@@ -2563,7 +2519,7 @@ pub fn mmb_sync(mmb: &MappingMetadataBhs) -> Result<(), KernelError> {
 
 mod lru {
     use super::{BhRef, BufferHead, get_bh};
-    use crate::block::blkdev::BlockDevice;
+    use crate::block::bdev::BlockDevice;
     use crate::sync::IrqSpinlock;
 
     /// Buffers per CPU (Linux BH_LRU_SIZE)
@@ -2663,21 +2619,21 @@ mod lru {
 
 pub use lru::{count_bh_lrus, invalidate_bh_lrus};
 
-/// Buffer-head per-CPU LRU shrinker registered with `mm::shrinker`
+/// Buffer-head per-CPU LRU shrinker registered with `mm::reclaim::shrinker`
 pub struct BhLruShrinker;
 
 pub static BH_LRU_SHRINKER: BhLruShrinker = BhLruShrinker;
 
-impl crate::mm::shrinker::Shrinker for BhLruShrinker {
+impl crate::mm::reclaim::shrinker::Shrinker for BhLruShrinker {
     fn name(&self) -> &'static str {
         "bh_lru"
     }
 
-    fn count_objects(&self, _sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+    fn count_objects(&self, _sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         count_bh_lrus()
     }
 
-    fn scan_objects(&self, _sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+    fn scan_objects(&self, _sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         let before = count_bh_lrus();
         if before > 0 {
             invalidate_bh_lrus();

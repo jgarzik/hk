@@ -2,9 +2,10 @@
 //! kernel/printk/printk.c, the log_buf of Linux 3.5-5.9)
 //!
 //! Every printk line becomes a record {seq, timestamp, facility/level,
-//! text} in a ring of [`LOG_BUF_LEN`] bytes; the oldest records are
-//! dropped to make room. printk output still goes to the console as
-//! before (printk.rs keeps its byte ring for the boot-time flush).
+//! text} in a single statically-allocated ring of [`LOG_BUF_LEN`] bytes;
+//! the oldest records are dropped to make room. Consoles, `/dev/kmsg`,
+//! and `syslog(2)` all read from this one record ring via independent
+//! sequence cursors (Linux `con->seq` / `devkmsg_user` / `syslog_seq`).
 //!
 //! - Reading needs CAP_SYSLOG (dmesg_restrict = 1): every syslog(2)
 //!   action, and opening /dev/kmsg other than write-only.
@@ -39,6 +40,8 @@ use crate::util::kalloc::try_arc;
 pub const LOG_BUF_LEN: usize = 1 << 17;
 /// Longest record text (Linux LOG_LINE_MAX: 1024 - 32)
 pub const LOG_LINE_MAX: usize = 992;
+/// Longest formatted console line (`LOG_LINE_MAX` + trailing `'\n'`)
+pub const CONSOLE_LINE_MAX: usize = LOG_LINE_MAX + 1;
 /// Level of printk lines without one (Linux MESSAGE_LOGLEVEL_DEFAULT)
 pub const DEFAULT_LEVEL: u8 = 4;
 /// syslog facility of user-written records (Linux LOG_USER)
@@ -91,6 +94,77 @@ impl LogBuf {
 
     pub fn next_idx(&self) -> usize {
         self.next_idx
+    }
+
+    /// Bytes currently occupied by retained records in the ring
+    pub fn used_bytes(&self) -> usize {
+        if self.first_seq == self.next_seq {
+            0
+        } else if self.next_idx >= self.first_idx {
+            self.next_idx - self.first_idx
+        } else {
+            (LOG_BUF_LEN - self.first_idx) + self.next_idx
+        }
+    }
+
+    /// True if at least one oldest record was dropped due to ring wrap-around
+    pub fn has_overflow(&self) -> bool {
+        self.first_seq > 0
+    }
+
+    /// Find the ring index of record `target_seq` by walking from `first_seq`
+    fn find_idx(&self, target_seq: u64) -> Option<usize> {
+        if target_seq < self.first_seq || target_seq >= self.next_seq {
+            return None;
+        }
+        let mut seq = self.first_seq;
+        let mut idx = self.first_idx;
+        while seq < target_seq {
+            let at = self.unwrap_idx(idx);
+            let len = self.rd16(at);
+            if len == 0 {
+                return None;
+            }
+            idx = at + len;
+            seq += 1;
+        }
+        Some(idx)
+    }
+
+    /// Read the next record starting at `*seq`, advancing `*seq` past it.
+    ///
+    /// If `*seq` has fallen behind `first_seq` due to ring wrap-around, `*seq`
+    /// is clamped to `first_seq` and `dropped` is returned as `true`.
+    ///
+    /// `idx_hint` caches `(seq, ring_idx)` for O(1) sequential traversal; if
+    /// `None` or mismatched, the ring index is resolved from `first_seq`.
+    pub fn read_seq(
+        &self,
+        seq: &mut u64,
+        idx_hint: &mut Option<(u64, usize)>,
+    ) -> (Option<Rec<'_>>, bool) {
+        let dropped = *seq < self.first_seq;
+        if dropped {
+            *seq = self.first_seq;
+            *idx_hint = Some((self.first_seq, self.first_idx));
+        }
+        if *seq >= self.next_seq {
+            return (None, dropped);
+        }
+        let idx = match *idx_hint {
+            Some((h_seq, h_idx)) if h_seq == *seq => h_idx,
+            _ if *seq == self.first_seq => self.first_idx,
+            _ => match self.find_idx(*seq) {
+                Some(i) => i,
+                None => return (None, dropped),
+            },
+        };
+        let Some((rec, next_idx)) = self.read(*seq, idx) else {
+            return (None, dropped);
+        };
+        *seq = seq.wrapping_add(1);
+        *idx_hint = Some((*seq, next_idx));
+        (Some(rec), dropped)
     }
 
     fn rd16(&self, at: usize) -> usize {
@@ -225,14 +299,77 @@ fn valid(buf: &LogBuf, c: (u64, usize)) -> (u64, usize) {
     }
 }
 
-/// Feed printk output (any context): complete lines become records at
-/// the default level, a `\x01N` (KERN_SOH) prefix sets the level
-pub fn log_text(bytes: &[u8], panicking: bool) {
-    let mut log = if panicking {
+/// Format a log record for console output (`text` + `'\n'`), returning the
+/// number of bytes written into `out`.
+pub fn format_console(r: &Rec<'_>, out: &mut [u8]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let max_text = out.len() - 1;
+    let n = r.text.len().min(max_text);
+    out[..n].copy_from_slice(&r.text[..n]);
+    out[n] = b'\n';
+    n + 1
+}
+
+/// Current monotonic `next_seq` of the single kernel log record ring.
+/// Non-blocking when `panicking` is true.
+pub(crate) fn next_seq(panicking: bool) -> Option<u64> {
+    let log = if panicking {
+        LOG.try_lock()?
+    } else {
+        LOG.lock()
+    };
+    Some(log.buf.next_seq())
+}
+
+/// Return `(used_bytes, capacity_bytes, has_overflow)` for the single record
+/// ring (non-blocking when `panicking` is true).
+pub(crate) fn stats(panicking: bool) -> (usize, usize, bool) {
+    let log = if panicking {
+        let Some(l) = LOG.try_lock() else {
+            return (0, LOG_BUF_LEN, false);
+        };
+        l
+    } else {
+        LOG.lock()
+    };
+    (log.buf.used_bytes(), LOG_BUF_LEN, log.buf.has_overflow())
+}
+
+/// Read and format the next record starting at `*seq` into `out` for console
+/// output (`text\n`), advancing `*seq` and updating `idx_hint`.
+///
+/// Returns `(Some(len), dropped)` when a record was read, or `(None, dropped)`
+/// when caught up to `next_seq` (or when `panicking` and `LOG` is contended).
+pub(crate) fn read_console_record(
+    seq: &mut u64,
+    idx_hint: &mut Option<(u64, usize)>,
+    out: &mut [u8],
+    panicking: bool,
+) -> (Option<usize>, bool) {
+    let log = if panicking {
         match LOG.try_lock() {
             Some(l) => l,
-            None => return,
+            None => return (None, false),
         }
+    } else {
+        LOG.lock()
+    };
+    let (rec, dropped) = log.buf.read_seq(seq, idx_hint);
+    let len = rec.map(|r| format_console(&r, out));
+    (len, dropped)
+}
+
+/// Feed printk output (any context): complete lines become records at
+/// the default level, a `\x01N` (KERN_SOH) prefix sets the level.
+///
+/// Returns `Some((start_seq, end_seq))` covering any records completed by
+/// this call (`start_seq == end_seq` if no `'\n'` was seen yet), or `None`
+/// when `panicking` is true and `LOG` is contended.
+pub fn log_text(bytes: &[u8], panicking: bool) -> Option<(u64, u64)> {
+    let mut log = if panicking {
+        LOG.try_lock()?
     } else {
         LOG.lock()
     };
@@ -243,6 +380,7 @@ pub fn log_text(bytes: &[u8], panicking: bool) {
     } else {
         crate::time::monotonic_ns()
     };
+    let start_seq = log.buf.next_seq();
     for &b in bytes {
         if log.line_len == 0 {
             log.line_ts = now;
@@ -268,6 +406,26 @@ pub fn log_text(bytes: &[u8], panicking: bool) {
             log.line_len += 1;
         }
     }
+    Some((start_seq, log.buf.next_seq()))
+}
+
+/// Push one structured record directly (used by `/dev/kmsg` writes under
+/// `printk::OUTPUT_LOCK`). Returns the assigned `seq`, or `None` when
+/// `panicking` is true and `LOG` is contended.
+pub(crate) fn push_record(pri: u16, text: &[u8], panicking: bool) -> Option<u64> {
+    let mut log = if panicking {
+        LOG.try_lock()?
+    } else {
+        LOG.lock()
+    };
+    let now = if panicking {
+        0
+    } else {
+        crate::time::monotonic_ns()
+    };
+    let seq = log.buf.push(pri, now, text);
+    WAKE_PENDING.store(true, Ordering::Release);
+    Some(seq)
 }
 
 /// Wake readers if records came in (the scheduler tick: no locks held)
@@ -280,9 +438,7 @@ pub fn tick() {
 
 /// Add a record directly (a /dev/kmsg write) and show it on the console
 fn emit(pri: u16, text: &[u8]) {
-    LOG.lock().buf.push(pri, crate::time::monotonic_ns(), text);
-    WAKE_PENDING.store(true, Ordering::Release);
-    crate::printk::console_line(text);
+    crate::printk::emit_kmsg_record(pri, text);
 }
 
 /// Append `n` in decimal
@@ -551,9 +707,9 @@ fn syslog_take(
 
 /// One open of /dev/kmsg
 struct KmsgUser {
-    cur: crate::sync::spin::Mutex<(u64, usize)>,
+    cur: crate::sync::Spinlock<(u64, usize)>,
     /// Writes in the current 5 s window, and when it began
-    rate: crate::sync::spin::Mutex<(u32, u64)>,
+    rate: crate::sync::Spinlock<(u32, u64)>,
 }
 
 fn user(file: &crate::fs::File) -> Result<&KmsgUser, KernelError> {
@@ -633,8 +789,8 @@ impl crate::fs::FileOps for KmsgFileOps {
             (log.buf.first_seq(), log.buf.first_idx())
         };
         let u = try_arc(KmsgUser {
-            cur: crate::sync::spin::Mutex::new(first),
-            rate: crate::sync::spin::Mutex::new((0, 0)),
+            cur: crate::sync::Spinlock::new(first),
+            rate: crate::sync::Spinlock::new((0, 0)),
         })?;
         file.private.call_once(|| u);
         Ok(())
@@ -730,6 +886,10 @@ impl crate::fs::FileOps for KmsgFileOps {
         Ok(0)
     }
 
+    fn f_mode(&self, _file: &crate::fs::File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
+    }
+
     fn poll(&self, file: &crate::fs::File, pt: Option<&mut crate::io::poll::PollTable<'_>>) -> u16 {
         use crate::io::poll::{POLLERR, POLLIN, POLLPRI, POLLRDNORM};
         if let Some(pt) = pt {
@@ -773,6 +933,125 @@ impl crate::fs::chardev::CharDevice for KmsgCharDevice {
 
     fn fops(&self) -> Option<&'static dyn crate::fs::FileOps> {
         Some(&KMSG_FILE_OPS)
+    }
+}
+
+// =============================================================================
+// syslog syscall - Kernel logging operations
+// =============================================================================
+
+/// Syslog action codes (from Linux include/linux/syslog.h)
+pub mod syslog_action {
+    /// Close the log (nop for us)
+    pub const SYSLOG_ACTION_CLOSE: i32 = 0;
+    /// Open the log (nop for us)
+    pub const SYSLOG_ACTION_OPEN: i32 = 1;
+    /// Read from the log
+    pub const SYSLOG_ACTION_READ: i32 = 2;
+    /// Read all messages (and mark as read)
+    pub const SYSLOG_ACTION_READ_ALL: i32 = 3;
+    /// Read all messages and clear ring buffer
+    pub const SYSLOG_ACTION_READ_CLEAR: i32 = 4;
+    /// Clear ring buffer
+    pub const SYSLOG_ACTION_CLEAR: i32 = 5;
+    /// Disable printk to console
+    pub const SYSLOG_ACTION_CONSOLE_OFF: i32 = 6;
+    /// Enable printk to console
+    pub const SYSLOG_ACTION_CONSOLE_ON: i32 = 7;
+    /// Set console log level
+    pub const SYSLOG_ACTION_CONSOLE_LEVEL: i32 = 8;
+    /// Return number of unread characters
+    pub const SYSLOG_ACTION_SIZE_UNREAD: i32 = 9;
+    /// Return size of the log buffer
+    pub const SYSLOG_ACTION_SIZE_BUFFER: i32 = 10;
+}
+
+/// sys_syslog - read and/or clear kernel message ring buffer
+///
+/// Provides access to the kernel's message buffer (dmesg).
+///
+/// # Arguments
+/// * `type_` - Operation to perform (SYSLOG_ACTION_*)
+/// * `buf` - User buffer for read operations
+/// * `len` - Length of buffer
+///
+/// # Returns
+/// * >= 0 on success (depends on operation)
+/// * < 0 on error
+///
+/// # Permissions
+/// Most operations require CAP_SYSLOG or CAP_SYS_ADMIN.
+pub fn sys_syslog(
+    type_: i32,
+    buf: crate::uaccess::UserPtr<u8>,
+    len: i32,
+) -> crate::util::error::KernelResult<i64> {
+    use syslog_action::*;
+
+    // Basic validation
+    if len < 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    // Linux check_syslog_permissions with dmesg_restrict = 1
+    // (syslog_action_restricted is then true for every action): all of
+    // them need CAP_SYSLOG
+    if !syslog_read_allowed() {
+        return Err(KernelError::NotPermitted);
+    }
+
+    match type_ {
+        SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => {
+            // No-op, just return success
+            Ok(0)
+        }
+
+        SYSLOG_ACTION_READ | SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_READ_CLEAR => {
+            // Read from kernel log buffer
+            if buf.is_null() || len == 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            if !crate::uaccess::access_ok(buf.addr(), len as usize) {
+                return Err(KernelError::BadAddress);
+            }
+            let data = match type_ {
+                SYSLOG_ACTION_READ => syslog_read(len as usize)?,
+                _ => syslog_read_all(len as usize, type_ == SYSLOG_ACTION_READ_CLEAR),
+            };
+            crate::uaccess::copy_to_user(buf.addr(), &data)?;
+            Ok(data.len() as i64)
+        }
+
+        SYSLOG_ACTION_CLEAR => {
+            syslog_clear();
+            Ok(0)
+        }
+
+        SYSLOG_ACTION_CONSOLE_OFF => {
+            // Disable console logging - no-op for now
+            Ok(0)
+        }
+
+        SYSLOG_ACTION_CONSOLE_ON => {
+            // Enable console logging - no-op for now
+            Ok(0)
+        }
+
+        SYSLOG_ACTION_CONSOLE_LEVEL => {
+            // Set console log level
+            // len parameter is the log level (1-8 typically)
+            if !(1..=8).contains(&len) {
+                return Err(KernelError::InvalidArgument);
+            }
+            // No-op for now
+            Ok(0)
+        }
+
+        SYSLOG_ACTION_SIZE_UNREAD => Ok(syslog_size_unread() as i64),
+
+        SYSLOG_ACTION_SIZE_BUFFER => Ok(syslog_size_buffer() as i64),
+
+        _ => Err(KernelError::InvalidArgument),
     }
 }
 
@@ -854,5 +1133,121 @@ mod tests {
         let mut out = Vec::new();
         format_kmsg(&r, &mut out);
         assert_eq!(out, b"14,7,1500,-;a\\x09b\\x5c\n");
+    }
+
+    #[test]
+    fn static_record_ring_works_without_heap() {
+        // Static storage (BSS) with const construction — usable before heap init
+        static STATIC_RING: IrqSpinlock<LogBuf> = IrqSpinlock::new(LogBuf::new());
+        let mut ring = STATIC_RING.lock();
+        assert_eq!(ring.used_bytes(), 0);
+        assert!(!ring.has_overflow());
+
+        let s0 = ring.push(u16::from(DEFAULT_LEVEL), 0, b"early boot 0");
+        let s1 = ring.push(6, 1000, b"early boot 1");
+        assert_eq!((s0, s1), (0, 1));
+        assert!(ring.used_bytes() > 0);
+        assert!(!ring.has_overflow());
+
+        let mut seq = 0u64;
+        let mut hint = None;
+        let mut line = [0u8; CONSOLE_LINE_MAX];
+
+        let (r0, d0) = ring.read_seq(&mut seq, &mut hint);
+        assert!(!d0);
+        let n0 = format_console(&r0.unwrap(), &mut line);
+        assert_eq!(&line[..n0], b"early boot 0\n");
+        assert_eq!(seq, 1);
+
+        let (r1, d1) = ring.read_seq(&mut seq, &mut hint);
+        assert!(!d1);
+        let n1 = format_console(&r1.unwrap(), &mut line);
+        assert_eq!(&line[..n1], b"early boot 1\n");
+        assert_eq!(seq, 2);
+
+        let (r2, d2) = ring.read_seq(&mut seq, &mut hint);
+        assert!(!d2 && r2.is_none() && seq == 2);
+    }
+
+    #[test]
+    fn read_seq_independent_consoles_and_wraparound() {
+        let mut b = Box::new(LogBuf::new());
+        b.push(4, 1, b"first");
+        let mid = b.next_seq();
+        b.push(6, 2, b"second");
+        b.push(3, 3, b"third");
+
+        // Console 1 replays from seq 0 without losing or duplicating lines
+        let mut seq1 = 0u64;
+        let mut hint1 = None;
+        let mut got1 = Vec::new();
+        while let (Some(r), dropped) = b.read_seq(&mut seq1, &mut hint1) {
+            assert!(!dropped);
+            got1.push(r.text.to_vec());
+        }
+        assert_eq!(
+            got1,
+            [b"first".to_vec(), b"second".to_vec(), b"third".to_vec()]
+        );
+        assert_eq!(seq1, b.next_seq());
+
+        // Console 2 replays independently from `mid` with a mismatched hint
+        let mut seq2 = mid;
+        let mut hint2 = Some((0, 0)); // stale hint forces find_idx fallback
+        let mut got2 = Vec::new();
+        while let (Some(r), dropped) = b.read_seq(&mut seq2, &mut hint2) {
+            assert!(!dropped);
+            got2.push(r.text.to_vec());
+        }
+        assert_eq!(got2, [b"second".to_vec(), b"third".to_vec()]);
+        assert_eq!(seq2, b.next_seq());
+
+        // Overflow the ring so first_seq advances past 0
+        let payload = [b'z'; 900];
+        for i in 0..300u64 {
+            let mut msg = payload.to_vec();
+            msg[..8].copy_from_slice(&i.to_le_bytes());
+            b.push(4, i, &msg);
+        }
+        assert!(b.has_overflow());
+        assert!(b.first_seq() > 0);
+        assert!(b.used_bytes() > 0 && b.used_bytes() <= LOG_BUF_LEN);
+
+        // Stale console cursor at seq = 0 clamps cleanly to first_seq with dropped = true
+        let mut stale_seq = 0u64;
+        let mut stale_hint = Some((0, 0));
+        let (first_rec, dropped) = b.read_seq(&mut stale_seq, &mut stale_hint);
+        assert!(dropped);
+        let first_rec = first_rec.expect("should return oldest surviving record");
+        assert_eq!(first_rec.seq, b.first_seq());
+        assert_eq!(stale_seq, b.first_seq() + 1);
+
+        // Remaining records stream sequentially without reporting dropped again
+        let mut count = 1u64;
+        while let (Some(r), d) = b.read_seq(&mut stale_seq, &mut stale_hint) {
+            assert!(!d);
+            assert_eq!(r.seq, b.first_seq() + count);
+            count += 1;
+        }
+        assert_eq!(count, b.next_seq() - b.first_seq());
+        assert_eq!(stale_seq, b.next_seq());
+    }
+
+    #[test]
+    fn panic_path_trylock_never_deadlocks() {
+        // Hold LOG on the current thread and verify every panicking=true entry
+        // point returns immediately instead of spinning/deadlocking.
+        let _held = LOG.lock();
+        assert_eq!(log_text(b"panic line\n", true), None);
+        assert_eq!(push_record(3, b"panic rec", true), None);
+        assert_eq!(next_seq(true), None);
+        assert_eq!(stats(true), (0, LOG_BUF_LEN, false));
+        let mut seq = 0u64;
+        let mut hint = None;
+        let mut out = [0u8; 64];
+        assert_eq!(
+            read_console_record(&mut seq, &mut hint, &mut out, true),
+            (None, false)
+        );
     }
 }

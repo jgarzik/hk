@@ -495,7 +495,7 @@ impl<'g, 'h> Stack<'g, 'h> {
         if self.frames.has_room() {
             return true;
         }
-        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
             self.frames.reserve_more() && self.held.0.reserve_more()
         })
     }
@@ -862,7 +862,7 @@ impl Nd<'_> {
         if !inode.mode().is_dir() {
             return Err(KernelError::NotDirectory);
         }
-        permission_as(self.cred(), inode, MAY_EXEC | MAY_NOT_BLOCK)
+        permission_as(&self.cred(), inode, MAY_EXEC | MAY_NOT_BLOCK)
     }
 
     /// lookup_fast under LOOKUP_RCU: `name` in `cur` from the dcache,
@@ -1093,7 +1093,7 @@ impl Nd<'_> {
         self.count_link()?;
         if l.last
             && let Some(d) = cur.inode
-            && may_follow_link(self.cred(), d, l.inode).is_err()
+            && may_follow_link(&self.cred(), d, l.inode).is_err()
         {
             return Err(ECHILD);
         }

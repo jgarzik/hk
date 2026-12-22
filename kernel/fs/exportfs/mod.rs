@@ -56,6 +56,7 @@ pub const FILEID_VALID_USER_FLAGS: i32 = FILEID_IS_CONNECTABLE | FILEID_IS_DIR;
 
 /// How open_by_handle_at checks a decoded dentry (Linux enum
 /// handle_to_path_flags): the ids on the way to it must be mapped
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const HANDLE_CHECK_PERMS: u32 = 1 << 0;
 /// It must be below the mount fd's directory
 pub const HANDLE_CHECK_SUBTREE: u32 = 1 << 1;

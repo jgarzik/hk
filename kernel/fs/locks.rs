@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::flock::FileLock;
 use super::posix_lock::InodeLocks;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::util::error::KernelError;
 use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
@@ -41,7 +41,7 @@ pub struct Locks {
 /// An inode's lock state (Linux file_lock_context)
 pub struct FileLockCtx {
     /// Linux flc_lock: flc_flock and flc_posix
-    flc_lock: Mutex<Locks>,
+    flc_lock: Spinlock<Locks>,
     /// Blocked lockers (Linux the waiters' fl_wait)
     wait: WaitQueue,
     /// Changes so far: a waiter sleeps until it moves
@@ -51,7 +51,7 @@ pub struct FileLockCtx {
 impl FileLockCtx {
     pub fn new() -> Self {
         Self {
-            flc_lock: Mutex::new(Locks::default()),
+            flc_lock: Spinlock::new(Locks::default()),
             wait: WaitQueue::new(),
             changes: AtomicU64::new(0),
         }
@@ -78,7 +78,7 @@ impl FileLockCtx {
     pub fn wait_change(&self, g: u64) -> Result<(), KernelError> {
         // A pending signal ends the wait even when the locks already
         // changed: every pass of a lock retry loop can be interrupted
-        if crate::task::percpu::current().sigpending() {
+        if crate::task::current::current().sigpending() {
             return Err(KernelError::RestartSys);
         }
         self.wait
@@ -92,7 +92,7 @@ const MAX_DEADLK_ITERATIONS: usize = 10;
 /// Waiting POSIX lock threads keyed by waiter TID (`tid -> (owner, blocker)`),
 /// so sibling threads in a `CLONE_FILES` process (sharing `owner`) never
 /// overwrite or delete each other's deadlock-detection edges.
-static BLOCKED: Mutex<RbTree<u64, (u64, u64)>> = Mutex::new(RbTree::new());
+static BLOCKED: Spinlock<RbTree<u64, (u64, u64)>> = Spinlock::new(RbTree::new());
 
 /// Record that thread `tid` (owning locks under `owner`) waits on `blocker`,
 /// unless that closes a cycle across any waiting thread of `blocker`

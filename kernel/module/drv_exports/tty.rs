@@ -5,11 +5,11 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use crate::base::core::Device;
-use crate::console::{self, ConsoleDriver, ConsoleFlags};
+use crate::console::{self, ConsoleFlags, ConsoleReg};
 use crate::export_symbol;
 use crate::fs::chardev::{self, DevId};
 use crate::tty::termios::{KTermios, Termios};
-use crate::tty::{self, DynTtyConsole, Tty, TtyCharDyn, TtyDriver};
+use crate::tty::{self, Tty, TtyConsole, TtyDriver, tty_chardev};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
@@ -125,8 +125,30 @@ impl TtyDriver for ModTtyDriver {
         }
     }
 
-    fn set_termios(&self, _tty: &Tty, _new: &mut KTermios, _old: &KTermios) {
-        // Accept software termios changes for module USB/serial TTYs.
+    fn set_termios(&self, _tty: &Tty, new: &mut KTermios, old: &KTermios) {
+        let Some(f) = self.ops.set_termios else {
+            new.copy_hw(old);
+            return;
+        };
+        let mut new_abi = HkTtyTermios {
+            c_cflag: new.c_cflag,
+            c_ispeed: new.c_ispeed,
+            c_ospeed: new.c_ospeed,
+        };
+        let old_abi = HkTtyTermios {
+            c_cflag: old.c_cflag,
+            c_ispeed: old.c_ispeed,
+            c_ospeed: old.c_ospeed,
+        };
+        // SAFETY: `new_abi` and `old_abi` are valid stack locals; `Tty::set_termios`
+        // holds only `Tty.ldata` (sleeping Mutex), never a spinlock.
+        unsafe { f(self.ops.ctx, &raw mut new_abi, &raw const old_abi) };
+        new.c_cflag = new_abi.c_cflag;
+        new.c_ispeed = new_abi.c_ispeed;
+        new.c_ospeed = new_abi.c_ospeed;
+        if new_abi.c_ospeed != new.baud() || new_abi.c_ispeed != new.input_baud() {
+            new.encode_baud_rate(new_abi.c_ispeed, new_abi.c_ospeed);
+        }
     }
 
     fn console_write(&self, data: &[u8]) {
@@ -206,7 +228,7 @@ pub unsafe extern "C" fn hk_tty_create(
             return core::ptr::null_mut();
         }
     };
-    let cdev = match try_arc(TtyCharDyn(tty.clone())) {
+    let cdev = match try_arc(tty_chardev(tty.clone())) {
         Ok(c) => c,
         Err(e) => {
             set_err(err_out, e);
@@ -222,7 +244,7 @@ pub unsafe extern "C" fn hk_tty_create(
     } else {
         // SAFETY: caller contract.
         let p = unsafe { device_arc_borrow(parent) };
-        tty::tty_register_device_dyn(&tty, &p)
+        tty::tty_register_device(&tty, &p)
     };
     let cls_dev_rollback = cls_dev.clone();
     match try_box(ModTtyHandle { tty, devt, cls_dev }) {
@@ -300,7 +322,7 @@ pub unsafe extern "C" fn hk_tty_destroy(tty: *mut HkTtyHandle) {
 export_symbol!(hk_tty_destroy);
 
 struct ModConsoleHandle {
-    ptr: *const dyn ConsoleDriver,
+    _reg: ConsoleReg,
 }
 
 /// Register a dynamic TTY handle as a kernel console (`register_console`).
@@ -317,23 +339,19 @@ pub unsafe extern "C" fn hk_console_register_tty(
     }
     // SAFETY: caller contract.
     let t = unsafe { &*tty.cast::<ModTtyHandle>() }.tty.clone();
-    let Ok(con_box) = try_box(DynTtyConsole(t)) else {
+    let Ok(con_arc) = try_arc(TtyConsole(t)) else {
         return core::ptr::null_mut();
     };
     let cflags = ConsoleFlags::from_bits_truncate(flags);
-    let (ptr, _primary) = console::register_dynamic_console(con_box, cflags);
-    match try_box(ModConsoleHandle { ptr }) {
+    let (reg, _primary) = console::register_dynamic_console(con_arc, cflags);
+    match try_box(ModConsoleHandle { _reg: reg }) {
         Ok(h) => Box::into_raw(h).cast::<HkConsoleHandle>(),
-        Err(_) => {
-            // SAFETY: rollback registration on OOM.
-            unsafe { console::unregister_dynamic_console(ptr) };
-            core::ptr::null_mut()
-        }
+        Err(_) => core::ptr::null_mut(),
     }
 }
 export_symbol!(hk_console_register_tty);
 
-/// Unregister and free a dynamic console returned by `hk_console_register_tty`.
+/// Unregister a dynamic console returned by `hk_console_register_tty`.
 ///
 /// # Safety
 /// `con` must be null or an owned pointer returned by `hk_console_register_tty`.
@@ -343,9 +361,7 @@ pub unsafe extern "C" fn hk_console_unregister(con: *mut HkConsoleHandle) {
         return;
     }
     // SAFETY: caller contract.
-    let h = unsafe { Box::from_raw(con.cast::<ModConsoleHandle>()) };
-    // SAFETY: `h.ptr` came from `register_dynamic_console`.
-    unsafe { console::unregister_dynamic_console(h.ptr) };
+    drop(unsafe { Box::from_raw(con.cast::<ModConsoleHandle>()) });
 }
 export_symbol!(hk_console_unregister);
 
@@ -355,3 +371,174 @@ pub extern "C" fn hk_console_defer_kick() {
     console::console_defer_kick();
 }
 export_symbol!(hk_console_defer_kick);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tty::termios::{B115200, CBAUD, CS5, CS8, CSIZE, CSTOPB, PARENB};
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    struct RecordedTermios {
+        calls: AtomicUsize,
+        seen_old_ospeed: AtomicU32,
+        seen_new_ospeed: AtomicU32,
+        seen_new_cflag: AtomicU32,
+    }
+
+    impl RecordedTermios {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                seen_old_ospeed: AtomicU32::new(0),
+                seen_new_ospeed: AtomicU32::new(0),
+                seen_new_cflag: AtomicU32::new(0),
+            }
+        }
+    }
+
+    /// # Safety
+    /// Test callback; ignores inputs and reports all bytes written.
+    unsafe extern "C" fn dummy_write(
+        _ctx: *mut c_void,
+        _data: *const u8,
+        len: usize,
+        written_out: *mut usize,
+    ) -> i32 {
+        // SAFETY: `written_out` is a valid stack pointer from `ModTtyDriver::write`.
+        unsafe { *written_out = len };
+        0
+    }
+
+    /// # Safety
+    /// `ctx` must point to a live `RecordedTermios`; `new` and `old` must be valid.
+    unsafe extern "C" fn fake_usb_set_termios(
+        ctx: *mut c_void,
+        new: *mut HkTtyTermios,
+        old: *const HkTtyTermios,
+    ) {
+        // SAFETY: test passes a `&RecordedTermios` leaked/borrowed for the duration of the test,
+        // and `ModTtyDriver::set_termios` passes valid stack references for `new` and `old`.
+        let rec = unsafe { &*ctx.cast::<RecordedTermios>() };
+        // SAFETY: valid stack pointer from `ModTtyDriver::set_termios`.
+        let new_ref = unsafe { &mut *new };
+        // SAFETY: valid stack pointer from `ModTtyDriver::set_termios`.
+        let old_ref = unsafe { &*old };
+
+        rec.calls.fetch_add(1, Ordering::SeqCst);
+        rec.seen_old_ospeed
+            .store(old_ref.c_ospeed, Ordering::SeqCst);
+        rec.seen_new_ospeed
+            .store(new_ref.c_ospeed, Ordering::SeqCst);
+        rec.seen_new_cflag.store(new_ref.c_cflag, Ordering::SeqCst);
+
+        // Mirror ftdi_sio hardware clamping: promote CS5 to CS8 and clamp baud to 3_000_000.
+        if (new_ref.c_cflag & CSIZE) == CS5 {
+            new_ref.c_cflag = (new_ref.c_cflag & !CSIZE) | CS8;
+        }
+        if new_ref.c_ospeed > 3_000_000 {
+            new_ref.c_ospeed = 3_000_000;
+            new_ref.c_ispeed = 3_000_000;
+        }
+    }
+
+    /// Regression test: `Tty::set_termios` forwards baud and data-format changes
+    /// through `ModTtyDriver` to the module's `HkTtyOps.set_termios` callback
+    /// and propagates hardware-clamped settings back to the TTY; when no callback
+    /// is provided, hardware flags stay unchanged (`copy_hw`).
+    #[test]
+    fn mod_tty_driver_set_termios_forwards_baud_and_format() {
+        let rec = Box::new(RecordedTermios::new());
+        let rec_ptr = core::ptr::from_ref(rec.as_ref())
+            .cast_mut()
+            .cast::<c_void>();
+
+        let drv = Arc::new(ModTtyDriver {
+            ops: HkTtyOps {
+                ctx: rec_ptr,
+                write: dummy_write,
+                stop: None,
+                start: None,
+                send_xchar: None,
+                write_room: None,
+                chars_in_buffer: None,
+                flush_buffer: None,
+                shutdown: None,
+                activate: None,
+                set_termios: Some(fake_usb_set_termios),
+                console_write: None,
+                console_kick: None,
+                drop_ctx: None,
+            },
+            serial_termios: true,
+        });
+        let tty = Tty::alloc_dyn("ttyUSB_test", DevId::new(188, 0), drv, None).unwrap();
+
+        // Change baud to 115200, parity on, 2 stop bits, and CS5 (hardware promotes to CS8).
+        let mut req = tty.get_termios();
+        req.c_cflag = (req.c_cflag & !(CBAUD | CSIZE)) | B115200 | CS5 | PARENB | CSTOPB;
+        req.c_ospeed = 115_200;
+        req.c_ispeed = 115_200;
+        tty.set_termios(req);
+
+        assert_eq!(rec.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rec.seen_new_ospeed.load(Ordering::SeqCst), 115_200);
+        assert_eq!(rec.seen_new_cflag.load(Ordering::SeqCst) & CSIZE, CS5);
+
+        let cur = tty.get_termios();
+        assert_eq!(cur.baud(), 115_200);
+        assert_eq!(cur.c_cflag & CSIZE, CS8);
+        assert_ne!(cur.c_cflag & PARENB, 0);
+        assert_ne!(cur.c_cflag & CSTOPB, 0);
+
+        // Request an out-of-range speed (5_000_000): driver clamps to 3_000_000 and
+        // `ModTtyDriver::set_termios` re-encodes the clamped baud rate on `Tty`.
+        let mut hi = cur;
+        hi.encode_baud_rate(5_000_000, 5_000_000);
+        tty.set_termios(hi);
+
+        assert_eq!(rec.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(rec.seen_old_ospeed.load(Ordering::SeqCst), 115_200);
+        assert_eq!(rec.seen_new_ospeed.load(Ordering::SeqCst), 5_000_000);
+        let cur2 = tty.get_termios();
+        assert_eq!(cur2.baud(), 3_000_000);
+        assert_eq!(cur2.input_baud(), 3_000_000);
+
+        // Without a `set_termios` callback, hardware flags/speed stay at the old values.
+        let drv_none = Arc::new(ModTtyDriver {
+            ops: HkTtyOps {
+                ctx: core::ptr::null_mut(),
+                write: dummy_write,
+                stop: None,
+                start: None,
+                send_xchar: None,
+                write_room: None,
+                chars_in_buffer: None,
+                flush_buffer: None,
+                shutdown: None,
+                activate: None,
+                set_termios: None,
+                console_write: None,
+                console_kick: None,
+                drop_ctx: None,
+            },
+            serial_termios: true,
+        });
+        let tty_none = Tty::alloc_dyn("ttyUSB_noop", DevId::new(188, 1), drv_none, None).unwrap();
+        let orig = tty_none.get_termios();
+        let mut changed = orig;
+        changed.c_cflag = (changed.c_cflag & !CBAUD) | B115200 | PARENB;
+        changed.c_ospeed = 115_200;
+        tty_none.set_termios(changed);
+        let after = tty_none.get_termios();
+        assert_eq!(
+            after.c_cflag & (CBAUD | PARENB),
+            orig.c_cflag & (CBAUD | PARENB)
+        );
+        assert_eq!(after.baud(), orig.baud());
+
+        // Drop `tty` before `rec` so `drv` never outlives `rec_ptr`.
+        drop(tty);
+        drop(rec);
+    }
+}

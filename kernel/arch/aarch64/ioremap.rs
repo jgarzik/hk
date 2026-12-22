@@ -1,4 +1,4 @@
-//! Kernel page-table primitives behind `mm::ioremap` (Linux
+//! Kernel page-table primitives behind `mm::pgtable::ioremap` (Linux
 //! arch/arm64/include/asm/pgtable.h): TTBR1 descriptors, and the
 //! permanent device window over physical 0-1GB (`kmap::map_io`)
 
@@ -65,5 +65,15 @@ impl IoremapOps for Aarch64Arch {
 
     fn in_io_window(va: u64) -> bool {
         (IO_BASE..IO_BASE + IO_SIZE).contains(&va)
+    }
+
+    fn verify_wc_attrs() -> Result<(), (&'static str, u64)> {
+        let mair: u64;
+        // SAFETY: reading MAIR_EL1 at EL1 has no side effects.
+        unsafe { asm!("mrs {}, mair_el1", out(reg) mair, options(nostack)) };
+        if ((mair >> 16) & 0xff) != 0x44 {
+            return Err(("ioremap_wc_mair", mair));
+        }
+        Ok(())
     }
 }

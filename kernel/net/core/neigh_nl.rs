@@ -9,19 +9,19 @@
 
 use alloc::sync::Arc;
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::arp::arp_tbl;
+use crate::net::core::neigh::{Key, NeighInfo, NeighTable, Neighbour, ntf, nud, upd};
+use crate::net::core::pneigh::PneighEntry;
 use crate::net::device::NetDevice;
-use crate::net::inet::fib::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RouteType};
-use crate::net::ndisc::nd_tbl;
-use crate::net::neigh::{Key, NeighInfo, NeighTable, Neighbour, ntf, nud, upd};
+use crate::net::inet::arp::arp_tbl;
+use crate::net::inet6::ndisc::nd_tbl;
 use crate::net::netlink::attr::{Attrs, NlBuf, align, attr_size, msg_size, nlmsg_new};
 use crate::net::netlink::policy::{Attr, DEPRECATED_STRICT, Kind, LIBERAL, Policy, table, with};
 use crate::net::netlink::{
     ExtAck, NETLINK_ROUTE, NLM_F_DUMP_FILTERED, NlSock, kernel_skb, notify as nl_notify,
 };
-use crate::net::pneigh::PneighEntry;
+use crate::net::uapi::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RouteType};
 use crate::util::error::KernelError;
 use crate::util::kalloc::with_gfp;
 
@@ -30,8 +30,7 @@ pub const RTM_DELNEIGH: u16 = 29;
 /// Multicast group (Linux RTNLGRP_NEIGH)
 pub const RTNLGRP_NEIGH: u32 = 3;
 
-const AF_INET: u8 = 2;
-const AF_INET6: u8 = 10;
+use crate::net::uapi::{AF_INET, AF_INET6};
 
 // NDA_*
 const NDA_DST: u16 = 1;
@@ -610,50 +609,33 @@ pub fn dump_req(p: &[u8], strict: bool, ext: &ExtAck) -> Result<NeighFilter, Ker
     Ok(f)
 }
 
-/// `net`'s IPv4 ARP neighbours a dump with `f` lists, under `g`.
+/// `net`'s ARP or NDP neighbours for `family` that a dump with `f` lists, under `g`.
 pub fn dump_neighs<'a>(
+    family: u8,
     g: &'a crate::sync::rcu::RcuReadGuard,
     net: &'a NetNamespace,
     f: NeighFilter,
-) -> impl Iterator<Item = (u32, &'a Neighbour)> + 'a {
-    arp_tbl()
-        .iter_buckets(g)
-        .filter(move |(_, n)| n.dev.net_is(net) && !f.filtered(Some(&n.dev)))
+) -> Option<impl Iterator<Item = (u32, &'a Neighbour)> + 'a> {
+    let tbl = tbl_for(family).ok()?;
+    Some(
+        tbl.iter_buckets(g)
+            .filter(move |(_, n)| n.dev.net_is(net) && !f.filtered(Some(&n.dev))),
+    )
 }
 
-/// `net`'s IPv6 NDP neighbours a dump with `f` lists, under `g`.
-pub fn dump_neighs6<'a>(
-    g: &'a crate::sync::rcu::RcuReadGuard,
-    net: &'a NetNamespace,
-    f: NeighFilter,
-) -> impl Iterator<Item = (u32, &'a Neighbour)> + 'a {
-    nd_tbl()
-        .iter_buckets(g)
-        .filter(move |(_, n)| n.dev.net_is(net) && !f.filtered(Some(&n.dev)))
-}
-
-/// `net`'s IPv4 proxy entries a dump with `f` lists, under `g`.
+/// `net`'s ARP or NDP proxy entries for `family` that a dump with `f` lists, under `g`.
 pub fn dump_pneighs<'a>(
+    family: u8,
     g: &'a crate::sync::rcu::RcuReadGuard,
     net: &'a NetNamespace,
     f: NeighFilter,
-) -> impl Iterator<Item = (u32, &'a PneighEntry)> + 'a {
-    arp_tbl()
-        .phash
-        .iter(g, net)
-        .filter(move |(_, n)| !f.filtered(n.dev.as_deref()))
-}
-
-/// `net`'s IPv6 proxy entries a dump with `f` lists, under `g`.
-pub fn dump_pneighs6<'a>(
-    g: &'a crate::sync::rcu::RcuReadGuard,
-    net: &'a NetNamespace,
-    f: NeighFilter,
-) -> impl Iterator<Item = (u32, &'a PneighEntry)> + 'a {
-    nd_tbl()
-        .phash
-        .iter(g, net)
-        .filter(move |(_, n)| !f.filtered(n.dev.as_deref()))
+) -> Option<impl Iterator<Item = (u32, &'a PneighEntry)> + 'a> {
+    let tbl = tbl_for(family).ok()?;
+    Some(
+        tbl.phash
+            .iter(g, net)
+            .filter(move |(_, n)| !f.filtered(n.dev.as_deref())),
+    )
 }
 
 #[cfg(test)]

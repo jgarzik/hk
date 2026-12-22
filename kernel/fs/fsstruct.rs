@@ -387,6 +387,11 @@ pub struct ForkFs {
 }
 
 impl ForkFs {
+    /// Wrap a freshly constructed, unshared `FsStruct` (init / UMH).
+    pub fn owned(fs: Arc<FsStruct>) -> Self {
+        Self { fs, shared: false }
+    }
+
     /// Borrow the underlying `FsStruct` (e.g. for `fork_nsproxy`)
     pub fn as_fs(&self) -> &FsStruct {
         &self.fs
@@ -415,7 +420,7 @@ impl Drop for ForkFs {
 /// otherwise makes an independent copy. A failed fork drops `ForkFs`,
 /// undoing the count.
 pub fn fork_fs(share: bool) -> Result<Option<ForkFs>, KernelError> {
-    match crate::task::percpu::current().fs() {
+    match crate::task::current::current().fs() {
         Some(fs) if share => {
             let inner = fs.seq.read_excl();
             if inner.in_exec {

@@ -135,7 +135,7 @@ pub(super) fn walk(
             pos.next_table();
             break;
         };
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
         let g = crate::sync::rcu::read_lock();
         let on = chain.iter_ref(&g).enumerate().skip(pos.num);
         for (num, s) in on {

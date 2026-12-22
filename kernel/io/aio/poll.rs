@@ -20,84 +20,60 @@
 //! waits (its completion's reference), so the work and a cancel always
 //! find it.
 
-use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
-use core::pin::Pin;
 
 use super::kiocb::{Base, Kiocb, Op};
-use crate::io::poll::{POLLERR, POLLHUP, PollTable};
+use crate::io::poll::{
+    POLLERR, POLLHUP, PollConsumer, PollOwner, PollQueue, PollReg, PollTable, PollWakeAction,
+};
 use crate::sync::IrqSpinlock;
 use crate::sync::Mutex;
-use crate::sync::waitqueue::{WaitEntry, WaitQueue};
-use crate::task::percpu::WakeMode;
+use crate::sync::waitqueue::WaitQueue;
 use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kalloc::{arc_nofail, try_box};
+use crate::util::kalloc::{arc_nofail, try_arc};
 
-/// The entry a poll request put on its file's wait queue, and the
-/// owners that queue lives in (Linux aio_poll_table)
-pub struct AioRegs {
-    /// The queue and the entry on it
-    reg: Option<(*const WaitQueue, Pin<Box<WaitEntry>>)>,
-    /// What the queue lives in, besides the file (a signalfd's SigHand)
-    owners: Vec<Arc<dyn core::any::Any + Send + Sync>>,
-    /// The request the entry wakes
-    me: *const Kiocb,
-    /// A second queue, or no memory for the entry
+/// [`PollConsumer`] adapter for an AIO `IOCB_CMD_POLL` [`Kiocb`]
+/// (Linux `aio_poll_wake`).
+struct AioPollConsumer(Weak<Kiocb>);
+
+impl PollConsumer for AioPollConsumer {
+    /// A wakeup on the polled file's queue (Linux `aio_poll_wake`), under the
+    /// queue's lock, possibly in an interrupt handler.
+    fn wake(&self, key: u32) -> PollWakeAction {
+        let Some(k) = self.0.upgrade() else {
+            return PollWakeAction::Ignore;
+        };
+        let Op::Poll(p) = k.op() else {
+            return PollWakeAction::Ignore;
+        };
+        // Keyed wakeups: only the events it waits for (Linux key_to_poll)
+        if key != 0 && key & p.events == 0 {
+            return PollWakeAction::Ignore;
+        }
+        p.schedule();
+        PollWakeAction::Keep
+    }
+}
+
+/// Sink for `PollTable` during `aio_poll` submission (Linux `aio_poll_queue_proc`):
+/// accepts at most one wait queue (a second queue records `EINVAL`).
+struct AioPollSink<'a> {
+    reg: &'a mut Option<PollReg>,
+    consumer: Arc<dyn PollConsumer>,
+    /// A second queue (`EINVAL`), or no memory for the entry (`ENOMEM`).
     error: Option<KernelError>,
 }
 
-// SAFETY: the queue pointer is followed only while the request holds
-// the queue's file or owner (`owners`), under `PollIocb.reg`, and `me`
-// points to the owning `Kiocb` kept alive while registered.
-unsafe impl Send for AioRegs {}
-
-impl AioRegs {
-    fn new(me: *const Kiocb) -> Self {
-        Self {
-            reg: None,
-            owners: Vec::new(),
-            me,
-            error: None,
-        }
-    }
-
-    /// Put the request's entry on `wq` (Linux aio_poll_queue_proc); a
-    /// second queue is EINVAL
-    pub(crate) fn add(&mut self, wq: &WaitQueue) {
+impl PollQueue for AioPollSink<'_> {
+    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner) {
         if self.reg.is_some() {
             self.error = Some(KernelError::InvalidArgument);
             return;
         }
-        // SAFETY: `self.me` is the `Kiocb` owning this `PollIocb.reg`, which
-        // keeps itself alive via `PollIocb.me` until `reg.remove()` unlinks
-        // this entry.
-        let entry = unsafe { WaitEntry::for_handler::<Kiocb>(self.me) };
-        let Ok(e) = try_box(entry) else {
-            self.error = Some(KernelError::OutOfMemory);
-            return;
-        };
-        let e = Box::into_pin(e);
-        wq.add_wait_queue(e.as_ref());
-        self.reg = Some((core::ptr::from_ref(wq), e));
-    }
-
-    /// Keep `owner` alive while registered
-    pub(crate) fn hold(&mut self, owner: Arc<dyn core::any::Any + Send + Sync>) {
-        if self.owners.try_reserve(1).is_ok() {
-            self.owners.push(owner);
-        } else {
-            self.error = Some(KernelError::OutOfMemory);
-        }
-    }
-
-    /// Take the entry off its queue, if it is on one
-    fn remove(&mut self) {
-        if let Some((wq, e)) = self.reg.take() {
-            // SAFETY: the queue lives in the request's file or in
-            // `owners`, both held (type invariant of the Send impl)
-            unsafe { (*wq).remove_wait_queue(e.as_ref()) };
+        match PollReg::register(wq, self.consumer.clone(), owner) {
+            Ok(reg) => *self.reg = Some(reg),
+            Err(e) => self.error = Some(e),
         }
     }
 }
@@ -117,10 +93,10 @@ struct PollSt {
 pub struct PollIocb {
     /// The events waited for, POLLERR and POLLHUP included
     events: u32,
-    reg: Mutex<AioRegs>,
+    reg: Mutex<Option<PollReg>>,
     st: IrqSpinlock<PollSt>,
     /// The request while it waits (its completion's reference)
-    me: crate::sync::spin::Mutex<Option<Arc<Kiocb>>>,
+    me: crate::sync::Spinlock<Option<Arc<Kiocb>>>,
     work: Arc<IrqSpinlock<Work>>,
 }
 
@@ -129,9 +105,9 @@ impl PollIocb {
         let w = me.clone();
         Self {
             events,
-            reg: Mutex::new(AioRegs::new(Weak::as_ptr(me))),
+            reg: Mutex::new(None),
             st: IrqSpinlock::new(PollSt::default()),
-            me: crate::sync::spin::Mutex::new(None),
+            me: crate::sync::Spinlock::new(None),
             work: arc_nofail(IrqSpinlock::new(Work::new(move || {
                 if let Some(k) = w.upgrade() {
                     complete_work(&k);
@@ -168,23 +144,6 @@ fn poll_of(k: &Kiocb) -> &PollIocb {
     }
 }
 
-impl crate::sync::waitqueue::WaitHandler for Kiocb {
-    /// A wakeup on the polled file's queue (Linux aio_poll_wake), under the
-    /// queue's lock, possibly in an interrupt handler
-    fn wake(&self, _e: &WaitEntry, _mode: WakeMode, key: usize) -> bool {
-        let Op::Poll(p) = self.op() else {
-            return false;
-        };
-        // Keyed wakeups: only the events it waits for (Linux key_to_poll)
-        let mask = key as u32;
-        if mask != 0 && mask & p.events == 0 {
-            return false;
-        }
-        p.schedule();
-        true
-    }
-}
-
 /// The poll work (Linux aio_poll_complete_work): poll again; not ready
 /// and not cancelled, wait on (or run once more after a wakeup that
 /// came meanwhile); else off the queue and the cancellable list, and
@@ -198,14 +157,14 @@ fn complete_work(k: &Arc<Kiocb>) {
         u32::from(k.file().poll(None)) & p.events
     };
     let ctx = k.ctx().clone();
-    let me = {
+    let (me, dropped_reg) = {
         // Sleeps while its submission still registers
         let mut reg = p.reg.lock();
         let mut active = ctx.active_lock();
         // Off its queue already (io_submit stole the entry, ready, just
         // after a wakeup queued this): whoever takes `me` first under
         // `p.reg` completes it, with its own mask
-        if mask == 0 && reg.reg.is_some() {
+        if mask == 0 && reg.is_some() {
             let mut st = p.st.lock();
             if !st.cancelled {
                 if st.resched {
@@ -219,13 +178,18 @@ fn complete_work(k: &Arc<Kiocb>) {
                 return;
             }
         }
-        reg.remove();
+        if let Some(r) = reg.as_ref() {
+            r.unlink();
+        }
+        let dropped_reg = reg.take();
         if k.on_active() {
             // SAFETY: linked through `active` only on its context's list
             drop(unsafe { active.remove(k) });
         }
-        p.me.lock().take()
+        let me = p.me.lock().take();
+        (me, dropped_reg)
     };
+    drop(dropped_reg);
     finish(me, mask);
 }
 
@@ -247,15 +211,29 @@ pub fn aio_poll(b: Base, buf: u64, offset: i64, nbytes: u64, rw_flags: i32) -> K
     // demangle_poll is the identity on x86-64 and arm64
     let events = u32::from(buf as u16 | POLLERR | POLLHUP);
     let k = Kiocb::new_with(b, |me| Op::Poll(PollIocb::new(events, me)))?;
+    let consumer: Arc<dyn PollConsumer> = match try_arc(AioPollConsumer(Arc::downgrade(&k))) {
+        Ok(c) => c,
+        Err(e) => {
+            k.abandon();
+            return Err(e);
+        }
+    };
     let p = poll_of(&k);
     *p.me.lock() = Some(k.clone());
     // Held across the poll (which may sleep) and the decision below: the
     // work, should a wakeup queue it meanwhile, waits for both
-    let mut regs = p.reg.lock();
-    let mut pt = PollTable::for_aio(&mut regs);
-    pt.key = events;
-    let mask = u32::from(k.file().poll(Some(&mut pt))) & events;
-    let (queued, error) = (regs.reg.is_some(), regs.error);
+    let mut reg_guard = p.reg.lock();
+    let (mask, queued, error) = {
+        let mut sink = AioPollSink {
+            reg: &mut reg_guard,
+            consumer,
+            error: None,
+        };
+        let mut pt = PollTable::new(&mut sink);
+        pt.key = events;
+        let mask = u32::from(k.file().poll(Some(&mut pt))) & events;
+        (mask, sink.reg.is_some(), sink.error)
+    };
     // Linux: EINVAL for a file that registers on no queue and is not
     // ready ("same as no support for IOCB_CMD_POLL")
     let mut err = if queued {
@@ -265,6 +243,7 @@ pub fn aio_poll(b: Base, buf: u64, offset: i64, nbytes: u64, rw_flags: i32) -> K
     };
     let mut mask = mask;
     let ctx = k.ctx().clone();
+    let mut dropped_reg = None;
     {
         let mut active = ctx.active_lock();
         let mut cancel = false;
@@ -277,7 +256,10 @@ pub fn aio_poll(b: Base, buf: u64, offset: i64, nbytes: u64, rw_flags: i32) -> K
         }
         if mask != 0 || err.is_some() {
             // Ready now, or failed: steal the entry back, done here
-            regs.remove();
+            if let Some(r) = reg_guard.as_ref() {
+                r.unlink();
+            }
+            dropped_reg = reg_guard.take();
         } else if cancel {
             // The queued work completes it, cancelled
             p.st.lock().cancelled = true;
@@ -290,7 +272,7 @@ pub fn aio_poll(b: Base, buf: u64, offset: i64, nbytes: u64, rw_flags: i32) -> K
             active.push_back(k.clone());
         }
     }
-    // Claim `p.me` before releasing `regs` so a concurrently queued
+    // Claim `p.me` before releasing `reg_guard` so a concurrently queued
     // `complete_work()` cannot beat a ready submission to `p.me` with mask 0.
     let finish_me = if mask != 0 {
         err = None;
@@ -301,7 +283,8 @@ pub fn aio_poll(b: Base, buf: u64, offset: i64, nbytes: u64, rw_flags: i32) -> K
     } else {
         None
     };
-    drop(regs);
+    drop(reg_guard);
+    drop(dropped_reg);
     if mask != 0 {
         finish(finish_me, mask);
     }

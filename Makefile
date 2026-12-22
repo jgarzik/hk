@@ -31,7 +31,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 MACHINE ?=
 
 .PHONY: all build debug user modules modules-debug modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
-.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-uefi check-dell check-gfx check-apps check-apps-arm check-apps-systemd check-apps-systemd-arm
+.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-dup check-bigmem check-uefi check-dell check-gfx check-apps check-apps-arm check-apps-systemd check-apps-systemd-arm
 
 # Default: build everything (kernel, user binaries, ISO)
 all: iso
@@ -75,6 +75,7 @@ help:
 	@echo "  make clippy-arm - Run clippy linter (aarch64)"
 	@echo "  make fmt      - Format code"
 	@echo "  make unsafe-stats - unsafe use and SAFETY coverage per directory"
+	@echo "  make check-dup - Cross-file Rust code duplication report"
 	@echo ""
 	@echo "  make clean    - Remove all build artifacts"
 	@echo "  make info     - Show kernel binary info"
@@ -174,6 +175,7 @@ run-debug: iso-debug vfat-image disk-image
 	./run-qemu.sh -d
 
 test:
+	cd abi && cargo test
 	cd kernel && cargo test -p hk-kernel
 	cd modules && cargo test --lib
 
@@ -181,6 +183,9 @@ test:
 # qemu-user: packages qemu-user, qemu-user-binfmt, libc6-dev-arm64-cross)
 # (QEMU_CPU, meant for qemu-system, would also steer qemu-user)
 test-arm:
+	cd abi && env -u QEMU_CPU CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+	QEMU_LD_PREFIX=/usr/aarch64-linux-gnu \
+	cargo test --target aarch64-unknown-linux-gnu
 	cd kernel && env -u QEMU_CPU CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 	QEMU_LD_PREFIX=/usr/aarch64-linux-gnu \
 	cargo test -p hk-kernel --target aarch64-unknown-linux-gnu
@@ -334,31 +339,35 @@ info-arm: build-arm
 CLIPPY_FLAGS ?=
 CLIPPY_FEATURES ?=
 
-# Run clippy for x86-64 kernel (and the modules and user workspaces when no
+# Run clippy for x86-64 kernel (and the abi, modules, and user workspaces when no
 # kernel-only features set); user/ builds with --release only (panic=abort)
 clippy:
 	cd kernel && cargo clippy --target $(TARGET) -p hk-kernel $(CLIPPY_FEATURES) -- $(CLIPPY_FLAGS)
 	@if [ -z "$(CLIPPY_FEATURES)" ]; then \
+		(cd abi && cargo clippy --target $(TARGET) -- $(CLIPPY_FLAGS)) && \
 		(cd modules && cargo clippy --target $(TARGET) --workspace -- $(CLIPPY_FLAGS)) && \
 		(cd user && cargo clippy --release --target x86_64-unknown-linux-gnu --workspace -- $(CLIPPY_FLAGS)); \
 	fi
 
-# Run clippy for aarch64 kernel, and the modules and user workspaces
+# Run clippy for aarch64 kernel, and the abi, modules, and user workspaces
 clippy-arm: user-arm
 	cd kernel && cargo clippy --target $(TARGET_ARM) -p hk-kernel $(CLIPPY_FEATURES) -- $(CLIPPY_FLAGS)
 	@if [ -z "$(CLIPPY_FEATURES)" ]; then \
+		(cd abi && cargo clippy --target $(TARGET_ARM) -- $(CLIPPY_FLAGS)) && \
 		(cd modules && cargo clippy --target $(TARGET_ARM) --workspace -- $(CLIPPY_FLAGS)) && \
 		(cd user && cargo clippy --release --target aarch64-unknown-linux-gnu --workspace -- $(CLIPPY_FLAGS)); \
 	fi
 
-# Format all code (kernel/, modules/, and user/ areas)
+# Format all code (abi/, kernel/, modules/, and user/ areas)
 fmt:
+	cd abi && cargo fmt
 	cd kernel && cargo fmt
 	cd user && cargo fmt
 	cd modules && cargo fmt
 
 # Check formatting without modifying
 fmt-check:
+	cd abi && cargo fmt --check
 	cd kernel && cargo fmt --check
 	cd user && cargo fmt --check
 	cd modules && cargo fmt --check
@@ -419,3 +428,7 @@ check-stress:
 # unsafe use per kernel directory (doc/UNSAFE.md)
 unsafe-stats:
 	@tools/unsafe-stats.sh
+
+# cross-file Rust code duplication report (tools/check-dup.py)
+check-dup:
+	@python3 -B tools/check-dup.py $(DUP_FLAGS)

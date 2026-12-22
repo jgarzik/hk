@@ -28,7 +28,7 @@
 //! (IrqSpinlock).
 
 use super::cb::{
-    Live, ORPHAN_RETRIES, Out, RTO_FALLBACK, RTO_INIT, RTO_MAX, RTO_MIN, TIMEWAIT_LEN, TcpCb,
+    Live, ORPHAN_RETRIES, Out, RTO_FALLBACK, RTO_INIT, RTO_MAX, RTO_MIN, Seq, TIMEWAIT_LEN, TcpCb,
     TcpState, Tmr, TxErr,
 };
 use super::recovery::CaState;
@@ -120,7 +120,7 @@ impl TcpCb {
     fn write_timeout(&mut self, now: u64, out: &mut Out) -> bool {
         let mut expired = false;
         let mut retry_until;
-        if self.tfo {
+        if self.handshake.is_passive_tfo() {
             // Linux tcp_fastopen_synack_timer: one more retry
             // ("Paranoid") unless TCP_SYNCNT set it
             retry_until = match self.opts.syncnt {
@@ -157,9 +157,7 @@ impl TcpCb {
         // consecutive timeout (or giving up before it) of an active
         // Fast Open connection pauses Fast Open
         let timeouts = self.live.retransmits.get();
-        if (self.syn_fastopen || self.syn_data || self.syn_data_acked)
-            && (timeouts == 2 || (timeouts < 2 && expired))
-        {
+        if self.handshake.active_fastopen_sent() && (timeouts == 2 || (timeouts < 2 && expired)) {
             out.tfo_disable = true;
             self.net_stat(LINUX_MIB_TCPFASTOPENACTIVEFAIL);
         }
@@ -197,7 +195,7 @@ impl TcpCb {
                     self.rttvar_us = self.mdev_max_us;
                 }
             }
-            if super::cb::after(self.snd_una, self.rtt_seq) {
+            if self.snd_una.after(self.rtt_seq) {
                 if self.mdev_max_us < self.rttvar_us {
                     self.rttvar_us -= (self.rttvar_us - self.mdev_max_us) >> 2;
                 }
@@ -306,7 +304,7 @@ impl TcpCb {
     /// tcp_enter_loss), resend the head
     fn rtx_timer(&mut self, now: u64, out: &mut Out) {
         let handshake = matches!(self.state, TcpState::SynSent | TcpState::SynReceived);
-        if !handshake && self.packets_out == 0 && !self.syn_unacked {
+        if !handshake && self.packets_out == 0 && !self.handshake.syn_unacked {
             return;
         }
         if !handshake && self.snd_wnd == 0 && !self.orphan && self.packets_out != 0 {
@@ -336,18 +334,18 @@ impl TcpCb {
         }
         // A Fast Open child lowers its window at its second timeout
         // (Linux tcp_fastopen_synack_timer)
-        if !self.tfo || self.live.retransmits.get() == 1 {
+        if !self.handshake.is_passive_tfo() || self.live.retransmits.get() == 1 {
             self.enter_loss();
         }
         // Linux tcp_update_rto_stats
         self.live.retransmits.set(self.live.retransmits.get() + 1);
         self.stats.rto_count = self.stats.rto_count.wrapping_add(1);
         let mut sent = Ok(());
-        if handshake || self.syn_unacked {
+        if handshake || self.handshake.syn_unacked {
             // Closed in SYN_RECEIVED: the SYN-ACK heads the queue and
             // goes alone (a SYN is never collapsed), what follows once
             // it is acked (the loss state resends it)
-            self.syn_rtx = handshake || self.syn_rtx;
+            self.handshake.syn_rtx = handshake || self.handshake.syn_rtx;
             self.stats.total_retrans = self.stats.total_retrans.wrapping_add(1);
             sent = self.syn_rtx(out);
             // tcp_retransmit_skb of the SYN: the episode's first stamp,
@@ -355,12 +353,12 @@ impl TcpCb {
             self.rtx_stamp.get_or_insert(now);
             self.undo_retrans = self.undo_retrans.max(0) + 1;
         } else if !handshake
-            && !self.syn_unacked
+            && !self.handshake.syn_unacked
             && let Some(head) = self.rtx_head()
         {
             sent = self.retransmit_skb(head, 1, now, out).map(|_| ());
         }
-        if sent == Err(TxErr::Dropped) && !(self.passive && handshake) {
+        if sent == Err(TxErr::Dropped) && !(self.handshake.is_passive() && handshake) {
             // "Let senders fight for local resources conservatively"
             self.live
                 .tmr
@@ -380,10 +378,14 @@ impl TcpCb {
     /// the retransmission, so one step of the backoff is taken back and
     /// the timer runs from the head's last transmission, resending it
     /// now if that time is over
-    pub fn rto_revert(&mut self, seq: u32, now: u64, out: &mut Out) {
+    pub fn rto_revert(&mut self, seq: Seq, now: u64, out: &mut Out) {
         self.tick(now);
         let backoff = self.live.backoff.get();
-        if seq != self.snd_una || self.tfo || self.live.retransmits.get() == 0 || backoff == 0 {
+        if seq != self.snd_una
+            || self.handshake.is_passive_tfo()
+            || self.live.retransmits.get() == 0
+            || backoff == 0
+        {
             return;
         }
         let Some(sent) = self.rtx.first().map(super::cb::skb_mstamp_us) else {
@@ -452,7 +454,7 @@ impl TcpCb {
     /// retransmission timer (Linux tcp_rtx_synack, and tcp_check_req's
     /// request timer restart)
     pub(super) fn rtx_synack(&mut self, now: u64, out: &mut Out) {
-        self.syn_rtx = true;
+        self.handshake.syn_rtx = true;
         self.stats.total_retrans = self.stats.total_retrans.wrapping_add(1);
         let _ = self.syn_rtx(out);
         self.arm_rtx(now);
@@ -682,12 +684,6 @@ const RESOURCE_PROBE_INTERVAL: u64 = 500;
 /// Linux TCP_TIMEOUT_MIN (2 jiffies), ms
 pub(super) const TIMEOUT_MIN: u64 = 2;
 
-/// Which of a connection's timers a deadline is for
-pub const RTX: usize = 0;
-pub const DELACK: usize = 1;
-pub const KEEPALIVE: usize = 2;
-pub const COMPRESSED: usize = 3;
-
 impl TcpCb {
     /// The deadlines of the retransmit, delayed ACK, keepalive and
     /// compressed ACK timers (`RTX`, `DELACK`, `KEEPALIVE`, `COMPRESSED`;
@@ -708,7 +704,4 @@ impl TcpCb {
     }
 }
 
-/// Milliseconds on the monotonic clock
-pub fn now_ms() -> u64 {
-    crate::time::monotonic_ns() / 1_000_000
-}
+pub use crate::net::now_ms;

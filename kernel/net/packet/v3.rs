@@ -23,8 +23,8 @@ use crate::net::skb::data::View;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{Ordering, fence};
 
-use crate::mm::shared::SharedRegion;
-use crate::net::dev::Tap;
+use crate::mm::vma::shared::SharedRegion;
+use crate::net::core::dev::Tap;
 use crate::net::ethernet::ETH_HLEN;
 use crate::net::socket::SOCK_DGRAM;
 use crate::time::timer::ArcTimer;

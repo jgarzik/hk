@@ -182,18 +182,22 @@ pub const SIGFPE: Signal = sig(8);
 /// Kill (cannot be caught or ignored)
 pub const SIGKILL: Signal = sig(9);
 /// User-defined signal 1
+#[cfg_attr(not(test), expect(dead_code, reason = "Linux uapi constant"))]
 pub const SIGUSR1: Signal = sig(10);
 /// Segmentation fault
 pub const SIGSEGV: Signal = sig(11);
 /// User-defined signal 2
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const SIGUSR2: Signal = sig(12);
 /// Broken pipe
 pub const SIGPIPE: Signal = sig(13);
 /// Alarm clock
 pub const SIGALRM: Signal = sig(14);
 /// Termination
+#[cfg_attr(not(test), expect(dead_code, reason = "Linux uapi constant"))]
 pub const SIGTERM: Signal = sig(15);
 /// Stack fault (unused on modern Linux)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const SIGSTKFLT: Signal = sig(16);
 /// Child stopped or terminated
 pub const SIGCHLD: Signal = sig(17);
@@ -222,12 +226,14 @@ pub const SIGWINCH: Signal = sig(28);
 /// I/O possible
 pub const SIGIO: Signal = sig(29);
 /// Power failure
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const SIGPWR: Signal = sig(30);
 /// Bad system call
 pub const SIGSYS: Signal = sig(31);
 /// First real-time signal
 pub const SIGRTMIN: Signal = sig(32);
 /// Last real-time signal
+#[cfg_attr(not(test), expect(dead_code, reason = "Linux uapi constant"))]
 pub const SIGRTMAX: Signal = sig(NSIG);
 
 #[cfg(test)]

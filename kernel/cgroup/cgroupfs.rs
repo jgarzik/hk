@@ -1,68 +1,114 @@
-//! Cgroupfs - cgroup v2 virtual filesystem
+//! Cgroupfs - cgroup v2 virtual filesystem on `kernfs` (Linux `kernel/cgroup/cgroup.c`)
 //!
-//! Cgroupfs provides a filesystem interface for managing cgroups.
-//! It is typically mounted at /sys/fs/cgroup.
+//! All cgroup2 mounts share one unified `kernfs` hierarchy (`CGROUP_ROOT.kernfs_root()`)
+//! and one `SuperBlock` (keyed by `(KernfsRoot, ns = 0)` via `kernfs_get_tree`).
+//! Each `Cgroup` owns its directory `KNode`, its core control file `KNode`s, and
+//! the `KNode`s of its enabled controllers' files.
 //!
-//! ## Directory Structure
-//!
-//! - `/sys/fs/cgroup/` - Root cgroup
-//! - `/sys/fs/cgroup/<name>/` - Child cgroups (created via mkdir)
-//! - `cgroup.procs` - List/migrate tasks (read/write PIDs)
-//! - `cgroup.controllers` - Available controllers
-//! - `cgroup.subtree_control` - Enabled controllers for children
-//! - `cgroup.events` - Event counters
-//! - `cgroup.freeze` - Freeze/thaw control (freezer controller)
-//! - `pids.max`, `pids.current` - Pids controller files
-//! - `cpu.max`, `cpu.weight`, `cpu.stat` - CPU controller files
-//! - `memory.max`, `memory.current`, `memory.stat` - Memory controller files
-//! - `io.max`, `io.stat` - IO controller files
+//! - `mkdir`/`rmdir` run through `kernfs::SyscallOps` (`CGROUP_SYSCALL_OPS`).
+//! - `CgroupNamespace` isolation sets `Mount.root` via `SuperOps::mount_root` ->
+//!   `kernfs::vfs::kernfs_node_dentry(sb, &ns_root_cg.kn())` while sharing the
+//!   same `SuperBlock`.
+//! - `cgroup.events` notifications call `kernfs::KNode::notify` when `populated`
+//!   or `frozen` flips 0↔1, waking pollers with `POLLPRI | POLLERR`.
+//! - Writes to cgroupfs files break kernfs active protection before taking
+//!   `CGROUP_MUTEX` (Linux `cgroup_kn_lock_live`), preventing AB-BA deadlocks
+//!   with `KNode::remove` active-ref draining during `rmdir` and
+//!   `cgroup.subtree_control` controller teardown.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use crate::fs::KernelError;
-use crate::fs::dentry::Dentry;
-use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, WRITE_CHUNK};
-use crate::fs::inode::{
-    AsAny, FileType, Inode, InodeData, InodeMode, InodeOps, InodeRef, Timespec,
+use crate::cgroup::{
+    CGROUP_MUTEX, CGROUP_ROOT, CGROUP_THREADGROUP_RWSEM, Cgroup, CgroupHierarchy, CgroupSubsysOps,
+    CgroupSubsysState, ControllerType, cgroup_destroy_kn, cgroup_mkdir_mode,
 };
-use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps};
-
-use crate::cgroup::{CGROUP_ROOT, Cgroup, ControllerType, cgroup_mkdir, cgroup_rmdir};
+use crate::fs::KernelError;
+use crate::fs::dentry::{Dentry, DentryRef};
+use crate::fs::filesystems::kernfs::{self, Attr, KNode, SysBuf, SyscallOps};
+use crate::fs::inode::Inode;
+use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, sb_flag_word};
 use crate::task::Pid;
 use crate::util::kalloc::try_arc;
 
-/// Cgroup2 superblock magic
+/// Cgroup2 superblock magic (Linux `CGROUP2_SUPER_MAGIC`)
 pub const CGROUP2_SUPER_MAGIC: u64 = 0x63677270;
 
-/// Get current timestamp for new inodes
-fn current_time() -> Timespec {
-    use crate::time::TIMEKEEPER;
-    TIMEKEEPER.current_time()
+/// Cgroup2 hierarchy mount flags (Linux `CGRP_ROOT_*`)
+pub mod cgrp_flags {
+    pub const NS_DELEGATE: u32 = 1 << 0;
+    pub const FAVOR_DYNMODS: u32 = 1 << 1;
+    pub const MEMORY_LOCAL_EVENTS: u32 = 1 << 2;
+    pub const MEMORY_RECURSIVE_PROT: u32 = 1 << 3;
+    pub const MEMORY_HUGETLB_ACCOUNTING: u32 = 1 << 4;
+    pub const PIDS_LOCAL_EVENTS: u32 = 1 << 5;
 }
 
-/// Control file types (built-in cgroup control files)
+/// Private data stored on each cgroup directory `KNode` (`KNode.priv_data`,
+/// Linux `kn->priv`). Holds a `Weak<Cgroup>` so the `Cgroup -> Arc<KNode>`
+/// ownership edge never forms a reference cycle.
+pub(crate) struct CgDirPriv {
+    cgroup: Weak<Cgroup>,
+}
+
+impl CgDirPriv {
+    pub(crate) fn new(cg: &Arc<Cgroup>) -> Self {
+        Self {
+            cgroup: Arc::downgrade(cg),
+        }
+    }
+}
+
+/// Resolve the `Cgroup` behind a kernfs directory node, if it is a live cgroup
+/// directory node.
+pub(crate) fn cgroup_of_kn(kn: &KNode) -> Option<Arc<Cgroup>> {
+    kn.priv_data::<CgDirPriv>()?.cgroup.upgrade()
+}
+
+/// Resolve the live `Cgroup` from a VFS inode (for `CLONE_INTO_CGROUP`, Linux
+/// `cgroup_get_from_file`): `EBADF` if `inode` is not a cgroup2 directory,
+/// `ENOENT` if the cgroup has been removed.
+pub fn cgroup_from_inode(inode: &Inode) -> Result<Arc<Cgroup>, KernelError> {
+    let kn = kernfs::vfs::knode(inode).ok_or(KernelError::BadFd)?;
+    if !kn.is_dir() {
+        return Err(KernelError::BadFd);
+    }
+    let priv_data = kn.priv_data::<CgDirPriv>().ok_or(KernelError::BadFd)?;
+    if kn.removed() {
+        return Err(KernelError::NotFound);
+    }
+    priv_data
+        .cgroup
+        .upgrade()
+        .filter(|c| !c.is_dead())
+        .ok_or(KernelError::NotFound)
+}
+
+// ============================================================================
+// Core Control Files & Controller Files (kernfs Attrs)
+// ============================================================================
+
+/// Built-in cgroup2 control file types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CgroupControlFileType {
-    /// cgroup.procs - list/migrate tasks
+    /// `cgroup.procs` - list/migrate processes (TGIDs)
     Procs,
-    /// cgroup.controllers - available controllers
+    /// `cgroup.controllers` - available controllers
     Controllers,
-    /// cgroup.subtree_control - enabled controllers for children
+    /// `cgroup.subtree_control` - enabled controllers for children
     SubtreeControl,
-    /// cgroup.events - event notifications
+    /// `cgroup.events` - populated/frozen event notifications (pollable)
     Events,
-    /// cgroup.type - domain vs threaded mode
+    /// `cgroup.type` - domain vs threaded mode
     Type,
-    /// cgroup.stat - statistics
+    /// `cgroup.stat` - hierarchy statistics
     Stat,
 }
 
 impl CgroupControlFileType {
-    /// Get filename for this control file type
+    /// Filename for this control file type
     pub fn filename(&self) -> &'static str {
         match self {
             Self::Procs => "cgroup.procs",
@@ -74,30 +120,15 @@ impl CgroupControlFileType {
         }
     }
 
-    /// Check if this file is writable
-    pub fn is_writable(&self) -> bool {
-        matches!(self, Self::Procs | Self::SubtreeControl)
-    }
-
-    /// Get file mode
+    /// Permission mode bits
     pub fn mode(&self) -> u16 {
-        if self.is_writable() { 0o644 } else { 0o444 }
-    }
-
-    /// Parse filename to control file type
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "cgroup.procs" => Some(Self::Procs),
-            "cgroup.controllers" => Some(Self::Controllers),
-            "cgroup.subtree_control" => Some(Self::SubtreeControl),
-            "cgroup.events" => Some(Self::Events),
-            "cgroup.type" => Some(Self::Type),
-            "cgroup.stat" => Some(Self::Stat),
-            _ => None,
+        match self {
+            Self::Procs | Self::SubtreeControl => 0o644,
+            Self::Controllers | Self::Events | Self::Type | Self::Stat => 0o444,
         }
     }
 
-    /// List all control file types
+    /// All built-in core control files
     pub fn all() -> &'static [Self] {
         &[
             Self::Procs,
@@ -110,266 +141,161 @@ impl CgroupControlFileType {
     }
 }
 
-/// Cgroupfs inode private data: fixed when the inode is made, so read
-/// without a lock (Linux kernfs_node->priv)
-#[derive(Clone)]
-pub enum CgroupfsInodeData {
-    /// Cgroup directory
-    Directory { cgroup: Weak<Cgroup> },
-    /// Built-in control file
-    ControlFile {
-        cgroup: Weak<Cgroup>,
-        file_type: CgroupControlFileType,
-    },
-    /// Controller-specific file
-    SubsysFile {
-        cgroup: Weak<Cgroup>,
-        controller: ControllerType,
-        file_name: &'static str,
-    },
+/// `kernfs::Attr` implementation for built-in `cgroup.*` control files
+struct ControlAttr {
+    cgroup: Weak<Cgroup>,
+    file_type: CgroupControlFileType,
 }
 
-impl CgroupfsInodeData {
-    /// Get the cgroup for this inode
-    pub fn cgroup(&self) -> Option<Arc<Cgroup>> {
-        match self {
-            Self::Directory { cgroup }
-            | Self::ControlFile { cgroup, .. }
-            | Self::SubsysFile { cgroup, .. } => cgroup.upgrade(),
-        }
-    }
-
-    /// Check if this is a directory
-    pub fn is_directory(&self) -> bool {
-        matches!(self, Self::Directory { .. })
-    }
-}
-
-impl AsAny for CgroupfsInodeData {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl InodeData for CgroupfsInodeData {}
-
-/// Cgroupfs inode operations
-pub struct CgroupfsInodeOps;
-
-/// The cgroup of an inode
-fn cgroup_of(inode: &Inode) -> Option<Arc<Cgroup>> {
-    let p = inode.get_private()?;
-    p.as_any().downcast_ref::<CgroupfsInodeData>()?.cgroup()
-}
-
-impl InodeOps for CgroupfsInodeOps {
-    /// Linux kernfs_iop_lookup (cgroup2 is kernfs there): a missing
-    /// name is a negative dentry stamped with the directory's revision,
-    /// read before the lookup (a change after the read moves it on)
-    fn lookup_neg(&self, dir: &Inode, name: &[u8]) -> Result<crate::fs::inode::Found, KernelError> {
-        let rev = cgroup_of(dir).map_or(0, |c| c.rev());
-        match self.lookup(dir, name) {
-            Ok(i) => Ok(crate::fs::inode::Found {
-                inode: Some(i),
-                d_time: rev,
-            }),
-            Err(KernelError::NotFound) => Ok(crate::fs::inode::Found {
-                inode: None,
-                d_time: rev,
-            }),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
-        let private = dir.get_private().ok_or(KernelError::Io)?;
-        let data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<CgroupfsInodeData>()
-            .ok_or(KernelError::Io)?;
-
-        match data {
-            CgroupfsInodeData::Directory { cgroup } => {
-                let cg = cgroup.upgrade().ok_or(KernelError::NotFound)?;
-
-                // First check for child cgroups
-                if let Some(child) = cg.lookup_child(name) {
-                    return create_cgroup_dir_inode(dir, &child);
-                }
-
-                // Control files have text names
-                let Ok(name) = core::str::from_utf8(name) else {
-                    return Err(KernelError::NotFound);
-                };
-
-                // Check for built-in control files
-                if let Some(file_type) = CgroupControlFileType::from_name(name) {
-                    return create_control_file_inode(dir, &cg, file_type);
-                }
-
-                // Check for controller-specific files
-                for controller in cg.enabled_controllers() {
-                    if let Some(ops) = CGROUP_ROOT.get_controller(controller) {
-                        for cf in ops.control_files() {
-                            if cf.name == name {
-                                return create_subsys_file_inode(dir, &cg, controller, cf.name);
-                            }
-                        }
-                    }
-                }
-
-                Err(KernelError::NotFound)
-            }
-            _ => Err(KernelError::NotDirectory),
-        }
-    }
-
-    fn mkdir(&self, dir: &Inode, name: &[u8], _mode: InodeMode) -> Result<InodeRef, KernelError> {
-        let private = dir.get_private().ok_or(KernelError::Io)?;
-        let data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<CgroupfsInodeData>()
-            .ok_or(KernelError::Io)?;
-
-        let parent = match data {
-            CgroupfsInodeData::Directory { cgroup } => cgroup.clone(),
-            _ => return Err(KernelError::NotDirectory),
-        };
-        let parent_cg = parent.upgrade().ok_or(KernelError::NoDevice)?;
-        let new_cg = cgroup_mkdir(&parent_cg, name)?;
-        // No inode, no cgroup: a failed mkdir leaves the name free
-        // (Linux cgroup_mkdir destroys what it built on an error)
-        let i = create_cgroup_dir_inode(dir, &new_cg).inspect_err(|_| {
-            let _ = cgroup_rmdir(&parent_cg, name);
-        })?;
-        // The parent's times (Linux kernfs_link_sibling's parent iattr)
-        dir.touch_mc();
-        Ok(i)
-    }
-
-    fn rmdir(&self, dir: &Inode, name: &[u8], d: &Dentry) -> Result<(), KernelError> {
-        let private = dir.get_private().ok_or(KernelError::Io)?;
-        let data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<CgroupfsInodeData>()
-            .ok_or(KernelError::Io)?;
-
-        let parent = match data {
-            CgroupfsInodeData::Directory { cgroup } => cgroup.clone(),
-            _ => return Err(KernelError::NotDirectory),
-        };
-        let parent_cg = parent.upgrade().ok_or(KernelError::NotFound)?;
-        cgroup_rmdir(&parent_cg, name)?;
-        // The parent's and the victim's times (Linux kernfs_remove's
-        // parent iattr)
-        let now = crate::time::TIMEKEEPER.current_time();
-        dir.set_ctime(now);
-        dir.set_mtime(now);
-        if let Some(i) = d.get_inode() {
-            i.set_ctime(now);
-        }
+impl Attr for ControlAttr {
+    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+        let cg = self
+            .cgroup
+            .upgrade()
+            .filter(|c| !c.is_dead())
+            .ok_or(KernelError::NoDevice)?;
+        let content = generate_control_file_content(&cg, self.file_type)?;
+        out.0.extend_from_slice(&content);
         Ok(())
     }
+
+    fn store_node(&self, kn: &KNode, data: &[u8]) -> Result<usize, KernelError> {
+        // Linux `cgroup_kn_lock_live`: break active protection before acquiring
+        // `CGROUP_MUTEX` so `KNode::remove` under `CGROUP_MUTEX` (from `rmdir`
+        // or `subtree_control`) never deadlocks draining this write.
+        let _brk = kn.break_active_protection();
+        let mut hier = CGROUP_MUTEX.lock();
+        if kn.removed() {
+            return Err(KernelError::NoDevice);
+        }
+        let cg = self
+            .cgroup
+            .upgrade()
+            .filter(|c| !c.is_dead())
+            .ok_or(KernelError::NoDevice)?;
+        handle_control_file_write(&mut hier, &cg, self.file_type, data)?;
+        Ok(data.len())
+    }
 }
 
-/// Static cgroupfs inode ops
-pub static CGROUPFS_INODE_OPS: CgroupfsInodeOps = CgroupfsInodeOps;
-
-// ============================================================================
-// Inode Creation Helpers
-// ============================================================================
-
-/// Create a cgroup directory inode
-fn create_cgroup_dir_inode(parent: &Inode, cgroup: &Arc<Cgroup>) -> Result<InodeRef, KernelError> {
-    let sb = parent.superblock().expect("superblock dropped");
-    let inode = Inode::alloc(Inode::new(
-        cgroup.ino,
-        InodeMode::directory(0o755),
-        0,
-        0,
-        0,
-        current_time(),
-        Some(sb),
-        &CGROUPFS_INODE_OPS,
-    ))?;
-    inode.set_private(try_arc(CgroupfsInodeData::Directory {
-        cgroup: Arc::downgrade(cgroup),
-    })?);
-    Ok(inode)
-}
-
-/// Create a control file inode
-fn create_control_file_inode(
-    parent: &Inode,
-    cgroup: &Arc<Cgroup>,
-    file_type: CgroupControlFileType,
-) -> Result<InodeRef, KernelError> {
-    let sb = parent.superblock().expect("superblock dropped");
-    let mode = if file_type.is_writable() {
-        0o644
-    } else {
-        0o444
-    };
-    let inode = Inode::alloc(Inode::new(
-        sb.alloc_ino(),
-        InodeMode::regular(mode),
-        0,
-        0,
-        0,
-        current_time(),
-        Some(sb),
-        &CGROUPFS_INODE_OPS,
-    ))?;
-    inode.set_private(try_arc(CgroupfsInodeData::ControlFile {
-        cgroup: Arc::downgrade(cgroup),
-        file_type,
-    })?);
-    Ok(inode)
-}
-
-/// Create a controller-specific file inode
-fn create_subsys_file_inode(
-    parent: &Inode,
-    cgroup: &Arc<Cgroup>,
+/// `kernfs::Attr` implementation for controller-specific files (`pids.*`,
+/// `memory.*`, `cpu.*`, `io.*`, `cgroup.freeze`)
+struct SubsysAttr {
+    cgroup: Weak<Cgroup>,
     controller: ControllerType,
     file_name: &'static str,
-) -> Result<InodeRef, KernelError> {
-    let sb = parent.superblock().expect("superblock dropped");
+}
 
-    // Determine mode from controller's control file definition
-    let mode = if let Some(ops) = CGROUP_ROOT.get_controller(controller) {
-        ops.control_files()
-            .iter()
-            .find(|cf| cf.name == file_name)
-            .map(|cf| cf.mode)
-            .unwrap_or(0o444)
-    } else {
-        0o444
+impl Attr for SubsysAttr {
+    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+        let cg = self
+            .cgroup
+            .upgrade()
+            .filter(|c| !c.is_dead())
+            .ok_or(KernelError::NoDevice)?;
+        let content = generate_subsys_file_content(&cg, self.controller, self.file_name)?;
+        out.0.extend_from_slice(&content);
+        Ok(())
+    }
+
+    fn store_node(&self, kn: &KNode, data: &[u8]) -> Result<usize, KernelError> {
+        let _brk = kn.break_active_protection();
+        let _hier = CGROUP_MUTEX.lock();
+        if kn.removed() {
+            return Err(KernelError::NoDevice);
+        }
+        let cg = self
+            .cgroup
+            .upgrade()
+            .filter(|c| !c.is_dead())
+            .ok_or(KernelError::NoDevice)?;
+        handle_subsys_file_write(&cg, self.controller, self.file_name, data)?;
+        Ok(data.len())
+    }
+}
+
+/// Creator `(uid, gid)` for a newly created cgroup directory (Linux
+/// `cgroup_kn_set_ugid`: uses `current_fsuid()` and `current_fsgid()`).
+pub(crate) fn cgroup_kn_creator_ugid() -> (u32, u32) {
+    crate::task::current::with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()))
+}
+
+/// Populate the built-in `cgroup.*` kernfs files inside `cg.kn()`, inheriting
+/// the directory's owner UID/GID (Linux `cgroup_add_file` +
+/// `cgroup_kn_set_ugid`).
+pub(crate) fn populate_core_files(cg: &Arc<Cgroup>) -> Result<(), KernelError> {
+    let dir = cg.kn();
+    let (uid, gid) = dir.ugid();
+    for &file_type in CgroupControlFileType::all() {
+        let attr: Arc<dyn Attr> = try_arc(ControlAttr {
+            cgroup: Arc::downgrade(cg),
+            file_type,
+        })?;
+        let kn = dir.create_file_ugid(
+            file_type.filename().as_bytes(),
+            file_type.mode(),
+            uid,
+            gid,
+            attr,
+        )?;
+        if file_type == CgroupControlFileType::Events {
+            cg.set_events_kn(kn);
+        }
+    }
+    Ok(())
+}
+
+/// Populate the kernfs files for `controller` inside `cg.kn()`, inheriting the
+/// directory's owner UID/GID (Linux `cgroup_addrm_files(..., is_add = true)` +
+/// `cgroup_add_file`).
+pub(crate) fn populate_subsys_files(
+    cg: &Arc<Cgroup>,
+    controller: ControllerType,
+) -> Result<(), KernelError> {
+    let Some(ops) = CGROUP_ROOT.get_controller(controller) else {
+        return Ok(());
     };
+    let dir = cg.kn();
+    let (uid, gid) = dir.ugid();
+    let files = ops.control_files();
+    for (idx, cf) in files.iter().enumerate() {
+        let attr: Arc<dyn Attr> = match try_arc(SubsysAttr {
+            cgroup: Arc::downgrade(cg),
+            controller,
+            file_name: cf.name,
+        }) {
+            Ok(a) => a,
+            Err(e) => {
+                for prev in &files[..idx] {
+                    dir.remove_child(prev.name.as_bytes());
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = dir.create_file_ugid(cf.name.as_bytes(), cf.mode, uid, gid, attr) {
+            for prev in &files[..idx] {
+                dir.remove_child(prev.name.as_bytes());
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
 
-    let inode = Inode::alloc(Inode::new(
-        sb.alloc_ino(),
-        InodeMode::regular(mode),
-        0,
-        0,
-        0,
-        current_time(),
-        Some(sb),
-        &CGROUPFS_INODE_OPS,
-    ))?;
-    inode.set_private(try_arc(CgroupfsInodeData::SubsysFile {
-        cgroup: Arc::downgrade(cgroup),
-        controller,
-        file_name,
-    })?);
-    Ok(inode)
+/// Remove the kernfs files for `controller` from `cg.kn()` (Linux
+/// `cgroup_addrm_files(..., is_add = false)`).
+pub(crate) fn clear_subsys_files(cg: &Cgroup, controller: ControllerType) {
+    let Some(ops) = CGROUP_ROOT.get_controller(controller) else {
+        return;
+    };
+    let dir = cg.kn();
+    for cf in ops.control_files() {
+        dir.remove_child(cf.name.as_bytes());
+    }
 }
 
 // ============================================================================
-// Content Generation
+// Content Generation & Write Handlers
 // ============================================================================
 
 /// Generate content for a built-in control file
@@ -379,8 +305,7 @@ fn generate_control_file_content(
 ) -> Result<Vec<u8>, KernelError> {
     match file_type {
         CgroupControlFileType::Procs => {
-            // Each member process once, by its tgid (Linux cgroup.procs;
-            // cgroup.threads would list the threads)
+            // Each member process once, by its tgid (Linux cgroup.procs)
             let mut tgids = cgroup.task_tgids();
             tgids.sort_unstable();
             tgids.dedup();
@@ -391,7 +316,6 @@ fn generate_control_file_content(
             Ok(content.into_bytes())
         }
         CgroupControlFileType::Controllers => {
-            // List available controllers
             let mut content = String::new();
             let controllers = CGROUP_ROOT.registered_controllers();
             for (i, ctrl) in controllers.iter().enumerate() {
@@ -404,7 +328,6 @@ fn generate_control_file_content(
             Ok(content.into_bytes())
         }
         CgroupControlFileType::SubtreeControl => {
-            // List enabled controllers for children
             let mut content = String::new();
             let mut first = true;
             for ctrl in ControllerType::all() {
@@ -420,21 +343,15 @@ fn generate_control_file_content(
             Ok(content.into_bytes())
         }
         CgroupControlFileType::Events => {
-            // Show events (populated, frozen)
-            let populated = if cgroup.nr_tasks() > 0 { 1 } else { 0 };
-            let frozen = if cgroup.is_frozen() { 1 } else { 0 };
+            let populated = u8::from(cgroup.is_populated());
+            let frozen = u8::from(cgroup.is_frozen());
             let content = format!("populated {}\nfrozen {}\n", populated, frozen);
             Ok(content.into_bytes())
         }
-        CgroupControlFileType::Type => {
-            // cgroup type (domain or threaded)
-            let content = String::from("domain\n");
-            Ok(content.into_bytes())
-        }
+        CgroupControlFileType::Type => Ok(String::from("domain\n").into_bytes()),
         CgroupControlFileType::Stat => {
-            // Basic statistics
             let nr_descendants = cgroup.children().len();
-            let nr_dying_descendants = 0u64; // We don't track dying cgroups
+            let nr_dying_descendants = 0u64;
             let content = format!(
                 "nr_descendants {}\nnr_dying_descendants {}\n",
                 nr_descendants, nr_dying_descendants
@@ -446,62 +363,173 @@ fn generate_control_file_content(
 
 /// Handle write to a built-in control file (under `CGROUP_MUTEX`)
 fn handle_control_file_write(
-    hier: &mut crate::cgroup::CgroupHierarchy,
+    hier: &mut CgroupHierarchy,
     cgroup: &Arc<Cgroup>,
     file_type: CgroupControlFileType,
     data: &[u8],
 ) -> Result<(), KernelError> {
     match file_type {
         CgroupControlFileType::Procs => {
-            // Migrate a task to this cgroup
             let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
             let pid: Pid = s.trim().parse().map_err(|_| KernelError::InvalidArgument)?;
-            // The whole thread group moves, against forks (Linux
-            // cgroup_procs_write: cgroup_attach_lock, threadgroup)
-            let tg = crate::cgroup::CGROUP_THREADGROUP_RWSEM.write();
+            let tg = CGROUP_THREADGROUP_RWSEM.write();
             crate::cgroup::migrate_thread_group(hier, &tg, cgroup, pid)
         }
-        CgroupControlFileType::SubtreeControl => {
-            // Enable/disable controllers for children
-            // Format: "+controller -controller"
-            // Linux cgroup_subtree_control_write: every token parsed
-            // first (an unknown one is EINVAL), then a controller can be
-            // enabled only where it is available: on the root, or in a
-            // cgroup that has it itself (ENOENT)
-            let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
-            let mut changes = Vec::new();
-            for token in s.split_whitespace() {
-                let (on, name) = match (token.strip_prefix('+'), token.strip_prefix('-')) {
-                    (Some(n), _) => (true, n),
-                    (_, Some(n)) => (false, n),
-                    _ => return Err(KernelError::InvalidArgument),
-                };
-                let ctrl = ControllerType::from_name(name).ok_or(KernelError::InvalidArgument)?;
-                changes.push((on, ctrl));
-            }
-            let is_root = cgroup.parent().is_none();
-            if changes
-                .iter()
-                .any(|&(on, c)| on && !is_root && cgroup.css(c).is_none())
-            {
-                return Err(KernelError::NotFound);
-            }
-            // Compute the final mask locally and publish once with Release
-            // so concurrent readers never observe half-applied token writes.
-            let mut mask = cgroup.subtree_control_mask();
-            for (on, ctrl) in changes {
-                let bit = 1u64 << ctrl as u64;
-                if on {
-                    mask |= bit;
-                } else {
-                    mask &= !bit;
-                }
-            }
-            cgroup.set_subtree_control(hier, mask);
-            Ok(())
-        }
+        CgroupControlFileType::SubtreeControl => handle_subtree_control_write(hier, cgroup, data),
         _ => Err(KernelError::OperationNotSupported),
     }
+}
+
+/// Parse and apply a `cgroup.subtree_control` write under `CGROUP_MUTEX`,
+/// dynamically creating/removing controller CSSs and kernfs control files on
+/// existing direct child cgroups (Linux `cgroup_subtree_control_write` +
+/// `cgroup_apply_control` / `cgroup_addrm_files`).
+fn handle_subtree_control_write(
+    hier: &mut CgroupHierarchy,
+    cgroup: &Arc<Cgroup>,
+    data: &[u8],
+) -> Result<(), KernelError> {
+    let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
+    let mut changes = Vec::new();
+    for token in s.split_whitespace() {
+        let (on, name) = match (token.strip_prefix('+'), token.strip_prefix('-')) {
+            (Some(n), _) => (true, n),
+            (_, Some(n)) => (false, n),
+            _ => return Err(KernelError::InvalidArgument),
+        };
+        let ctrl = ControllerType::from_name(name).ok_or(KernelError::InvalidArgument)?;
+        changes.push((on, ctrl));
+    }
+    let is_root = cgroup.parent().is_none();
+    if changes
+        .iter()
+        .any(|&(on, c)| on && !is_root && cgroup.css(c).is_none())
+    {
+        return Err(KernelError::NotFound);
+    }
+
+    let old_mask = cgroup.subtree_control_mask();
+    let mut new_mask = old_mask;
+    for (on, ctrl) in changes {
+        let bit = 1u64 << ctrl as u64;
+        if on {
+            new_mask |= bit;
+        } else {
+            new_mask &= !bit;
+        }
+    }
+    if new_mask == old_mask {
+        return Ok(());
+    }
+
+    let added = new_mask & !old_mask;
+    let removed = old_mask & !new_mask;
+    let children = cgroup.children();
+
+    // Refuse disabling a controller still enabled in a child's subtree_control.
+    if removed != 0 {
+        for child in &children {
+            if child.subtree_control_mask() & removed != 0 {
+                return Err(KernelError::Busy);
+            }
+        }
+    }
+
+    struct CreatedCss {
+        child: Arc<Cgroup>,
+        ctrl: ControllerType,
+        ops: &'static dyn CgroupSubsysOps,
+        css: Arc<CgroupSubsysState>,
+    }
+
+    // Enable newly added controllers on existing children, rolling back cleanly
+    // if any allocation fails.
+    let mut created: Vec<CreatedCss> = Vec::new();
+    let add_res: Result<(), KernelError> = (|| {
+        for ctrl in CGROUP_ROOT.registered_controllers() {
+            let bit = 1u64 << ctrl as u64;
+            if added & bit == 0 {
+                continue;
+            }
+            let Some(ops) = CGROUP_ROOT.get_controller(ctrl) else {
+                continue;
+            };
+            let parent_css = cgroup.css(ctrl);
+            for child in &children {
+                if child.css(ctrl).is_some() {
+                    continue;
+                }
+                let private = ops.css_alloc(parent_css.as_ref())?;
+                let css = CgroupSubsysState::new(child, Some(private))?;
+                if ctrl == ControllerType::Memory {
+                    crate::mm::memcontrol::bind_cgroup(&css, child);
+                }
+                {
+                    let _tg = CGROUP_THREADGROUP_RWSEM.write();
+                    for tid in child.task_tids() {
+                        ops.attach(&css, tid);
+                    }
+                    child.set_css(hier, ctrl, css.clone());
+                }
+                created.push(CreatedCss {
+                    child: child.clone(),
+                    ctrl,
+                    ops,
+                    css,
+                });
+                populate_subsys_files(child, ctrl)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = add_res {
+        for CreatedCss {
+            child,
+            ctrl,
+            ops,
+            css,
+        } in created.into_iter().rev()
+        {
+            clear_subsys_files(&child, ctrl);
+            {
+                let _tg = CGROUP_THREADGROUP_RWSEM.write();
+                for tid in child.task_tids() {
+                    ops.detach(&css, tid);
+                }
+                child.remove_css(hier, ctrl);
+            }
+            ops.css_free(&css);
+        }
+        return Err(e);
+    }
+
+    // Disable removed controllers on existing children: remove kernfs files
+    // first (no threadgroup lock held across active drain), then detach & free.
+    for ctrl in CGROUP_ROOT.registered_controllers() {
+        let bit = 1u64 << ctrl as u64;
+        if removed & bit == 0 {
+            continue;
+        }
+        let Some(ops) = CGROUP_ROOT.get_controller(ctrl) else {
+            continue;
+        };
+        for child in &children {
+            if let Some(css) = child.css(ctrl) {
+                clear_subsys_files(child, ctrl);
+                {
+                    let _tg = CGROUP_THREADGROUP_RWSEM.write();
+                    for tid in child.task_tids() {
+                        ops.detach(&css, tid);
+                    }
+                    child.remove_css(hier, ctrl);
+                }
+                ops.css_free(&css);
+            }
+        }
+    }
+
+    cgroup.set_subtree_control(hier, new_mask);
+    Ok(())
 }
 
 /// Generate content for a controller-specific file
@@ -548,414 +576,700 @@ fn handle_subsys_file_write(
 }
 
 // ============================================================================
-// File Operations
+// kernfs SyscallOps (mkdir / rmdir / options)
 // ============================================================================
 
-/// The content of the cgroupfs file `file`
-fn cgroupfs_content(file: &File) -> Result<Vec<u8>, KernelError> {
-    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-    let private = inode.get_private().ok_or(KernelError::Io)?;
-    let data = private
-        .as_ref()
-        .as_any()
-        .downcast_ref::<CgroupfsInodeData>()
-        .ok_or(KernelError::Io)?;
-    match data {
-        CgroupfsInodeData::ControlFile { cgroup, file_type } => {
-            let cg = cgroup
-                .upgrade()
-                .filter(|c| !c.is_dead())
-                .ok_or(KernelError::NoDevice)?;
-            generate_control_file_content(&cg, *file_type)
-        }
-        CgroupfsInodeData::SubsysFile {
-            cgroup,
-            controller,
-            file_name,
-        } => {
-            let cg = cgroup
-                .upgrade()
-                .filter(|c| !c.is_dead())
-                .ok_or(KernelError::NoDevice)?;
-            generate_subsys_file_content(&cg, *controller, file_name)
-        }
-        CgroupfsInodeData::Directory { .. } => Err(KernelError::IsDirectory),
+/// Cgroup2 `kernfs_syscall_ops` (Linux `cgroup_kf_syscall_ops`)
+pub(crate) struct CgroupSyscallOps;
+
+impl SyscallOps for CgroupSyscallOps {
+    fn mkdir(&self, parent: &Arc<KNode>, name: &[u8], mode: u16) -> Result<(), KernelError> {
+        let parent_cg = cgroup_of_kn(parent).ok_or(KernelError::NoDevice)?;
+        cgroup_mkdir_mode(&parent_cg, name, mode)?;
+        Ok(())
+    }
+
+    fn rmdir(&self, kn: &Arc<KNode>) -> Result<(), KernelError> {
+        cgroup_destroy_kn(kn, true)
+    }
+
+    fn show_options(&self, _sb: &SuperBlock, out: &mut Vec<u8>) {
+        format_cgroup_options(CGROUP_ROOT.flags(), out);
+    }
+
+    fn remount(&self, _sb: &SuperBlock, _ro: bool, data: &[u8]) -> Result<(), KernelError> {
+        let (set, clr) = parse_cgroup_opts(data)?;
+        CGROUP_ROOT.set_flags(set & !clr);
+        Ok(())
     }
 }
 
-/// Hand `buf` to the write handler of the cgroupfs file `file`
-fn cgroupfs_write(file: &File, buf: &[u8]) -> Result<usize, KernelError> {
-    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-    let private = inode.get_private().ok_or(KernelError::Io)?;
-    let data = private
-        .as_ref()
-        .as_any()
-        .downcast_ref::<CgroupfsInodeData>()
-        .ok_or(KernelError::Io)?;
+/// Static cgroup2 `kernfs_syscall_ops`
+pub(crate) static CGROUP_SYSCALL_OPS: CgroupSyscallOps = CgroupSyscallOps;
 
-    // Writes run under CGROUP_MUTEX (Linux cgroup_kn_lock_live for
-    // cgroup.procs, subtree_control and freeze); a removed cgroup's
-    // files are ENODEV (Linux kernfs_fop_write: no active reference to
-    // a removed node)
-    let mut hier = crate::cgroup::CGROUP_MUTEX.lock();
-    let live = |c: &alloc::sync::Weak<Cgroup>| {
-        c.upgrade()
-            .filter(|c| !c.is_dead())
-            .ok_or(KernelError::NoDevice)
-    };
-    match data {
-        CgroupfsInodeData::ControlFile { cgroup, file_type } => {
-            let cg = live(cgroup)?;
-            handle_control_file_write(&mut hier, &cg, *file_type, buf)?;
-            Ok(buf.len())
+// ============================================================================
+// Mount Options & Superblock Operations
+// ============================================================================
+
+/// Parse comma-separated cgroup2 mount options (Linux `cgroup2_parse_param`).
+/// Returns `(set_bits, clear_bits)`.
+fn parse_cgroup_opts(data: &[u8]) -> Result<(u32, u32), KernelError> {
+    let mut set = 0u32;
+    let mut clr = 0u32;
+    for opt in data.split(|&b| b == b',') {
+        if opt.is_empty() || sb_flag_word(opt) {
+            continue;
         }
-        CgroupfsInodeData::SubsysFile {
-            cgroup,
-            controller,
-            file_name,
-        } => {
-            let cg = live(cgroup)?;
-            handle_subsys_file_write(&cg, *controller, file_name, buf)?;
-            Ok(buf.len())
-        }
-        CgroupfsInodeData::Directory { .. } => Err(KernelError::IsDirectory),
-    }
-}
-
-/// Cgroupfs file operations
-pub struct CgroupfsFileOps;
-
-impl FileOps for CgroupfsFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    /// Control files are kernfs attributes, which poll; directories do
-    /// not (Linux kernfs_dir_fops)
-    fn can_poll(&self, file: &File) -> bool {
-        file.get_inode().is_some_and(|i| !i.mode().is_dir())
-    }
-
-    /// Generate the content and copy it from `at` or the file position
-    /// on (Linux kernfs_fop_read_iter: iocb->ki_pos); no FMODE_NOWAIT
-    /// (EOPNOTSUPP)
-    fn read_iter(
-        &self,
-        file: &File,
-        to: &mut IovDest<'_>,
-        at: Option<u64>,
-        rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        if rw.nowait() {
-            return Err(KernelError::OperationNotSupported);
-        }
-        let content = cgroupfs_content(file)?;
-        let pos = at.unwrap_or_else(|| file.get_pos());
-        let rest = usize::try_from(pos).ok().and_then(|p| content.get(p..));
-        let n = match rest {
-            Some(rest) if !rest.is_empty() => to.copy_to(rest)?,
-            _ => 0,
-        };
-        if at.is_none() {
-            file.advance_pos(n as u64);
-        }
-        Ok(n)
-    }
-
-    /// One write handler call on at most `WRITE_CHUNK` bytes, copied in
-    /// before `CGROUP_MUTEX` is taken; the offset of a pwrite is ignored
-    /// (Linux cgroup_file_write)
-    fn write_iter(
-        &self,
-        file: &File,
-        from: &mut IovSource<'_>,
-        _at: Option<u64>,
-        rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        if rw.nowait() {
-            return Err(KernelError::OperationNotSupported);
-        }
-        if from.is_empty() {
-            return Ok(0);
-        }
-        let mut buf = crate::util::kmem::try_vec(from.len().min(WRITE_CHUNK), 0u8)?;
-        // Whole or EFAULT (Linux kernfs_fop_write_iter)
-        from.copy_from_full(&mut buf)?;
-        cgroupfs_write(file, &buf)
-    }
-
-    fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let private = inode.get_private().ok_or(KernelError::Io)?;
-        let data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<CgroupfsInodeData>()
-            .ok_or(KernelError::Io)?;
-
-        match data {
-            CgroupfsInodeData::Directory { cgroup } => {
-                let cg = cgroup.upgrade().ok_or(KernelError::NotFound)?;
-
-                // Emit "."
-                if !ctx.emit(DirEntry {
-                    ino: cg.ino,
-                    file_type: FileType::Directory,
-                    name: Vec::from(b".".as_slice()),
-                }) {
-                    return Ok(());
-                }
-
-                // Emit ".."
-                let parent_ino = cg.parent().map(|p| p.ino).unwrap_or(cg.ino);
-                if !ctx.emit(DirEntry {
-                    ino: parent_ino,
-                    file_type: FileType::Directory,
-                    name: Vec::from(b"..".as_slice()),
-                }) {
-                    return Ok(());
-                }
-
-                // Emit child cgroups
-                for child in cg.children() {
-                    if !ctx.emit(DirEntry {
-                        ino: child.ino,
-                        file_type: FileType::Directory,
-                        name: child.name.clone(),
-                    }) {
-                        return Ok(());
-                    }
-                }
-
-                // Emit control files
-                for file_type in CgroupControlFileType::all() {
-                    if !ctx.emit(DirEntry {
-                        ino: cg.ino + 1000 + *file_type as u64,
-                        file_type: FileType::Regular,
-                        name: Vec::from(file_type.filename().as_bytes()),
-                    }) {
-                        return Ok(());
-                    }
-                }
-
-                // Emit controller-specific files
-                for controller in cg.enabled_controllers() {
-                    if let Some(ops) = CGROUP_ROOT.get_controller(controller) {
-                        for cf in ops.control_files() {
-                            if !ctx.emit(DirEntry {
-                                ino: cg.ino + 2000 + controller as u64 * 100,
-                                file_type: FileType::Regular,
-                                name: Vec::from(cf.name.as_bytes()),
-                            }) {
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
-
-                Ok(())
+        match opt {
+            b"nsdelegate" => set |= cgrp_flags::NS_DELEGATE,
+            b"favordynmods" => {
+                set |= cgrp_flags::FAVOR_DYNMODS;
+                clr &= !cgrp_flags::FAVOR_DYNMODS;
             }
-            _ => Err(KernelError::NotDirectory),
+            b"nofavordynmods" => {
+                clr |= cgrp_flags::FAVOR_DYNMODS;
+                set &= !cgrp_flags::FAVOR_DYNMODS;
+            }
+            b"memory_localevents" => set |= cgrp_flags::MEMORY_LOCAL_EVENTS,
+            b"memory_recursiveprot" => set |= cgrp_flags::MEMORY_RECURSIVE_PROT,
+            b"memory_hugetlb_accounting" => set |= cgrp_flags::MEMORY_HUGETLB_ACCOUNTING,
+            b"pids_localevents" => set |= cgrp_flags::PIDS_LOCAL_EVENTS,
+            _ => return Err(KernelError::InvalidArgument),
+        }
+    }
+    Ok((set, clr))
+}
+
+/// Format active cgroup2 mount options for `/proc/mounts` (Linux
+/// `cgroup_show_options`).
+fn format_cgroup_options(flags: u32, out: &mut Vec<u8>) {
+    for &(bit, name) in &[
+        (cgrp_flags::NS_DELEGATE, &b",nsdelegate"[..]),
+        (cgrp_flags::FAVOR_DYNMODS, b",favordynmods"),
+        (cgrp_flags::MEMORY_LOCAL_EVENTS, b",memory_localevents"),
+        (cgrp_flags::MEMORY_RECURSIVE_PROT, b",memory_recursiveprot"),
+        (
+            cgrp_flags::MEMORY_HUGETLB_ACCOUNTING,
+            b",memory_hugetlb_accounting",
+        ),
+        (cgrp_flags::PIDS_LOCAL_EVENTS, b",pids_localevents"),
+    ] {
+        if flags & bit != 0 {
+            out.extend_from_slice(name);
         }
     }
 }
-
-/// Static cgroupfs file ops
-pub static CGROUPFS_FILE_OPS: CgroupfsFileOps = CgroupfsFileOps;
-
-// ============================================================================
-// Superblock Operations
-// ============================================================================
 
 /// Cgroupfs super ops
 pub struct CgroupfsSuperOps;
 
 impl SuperOps for CgroupfsSuperOps {
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok({
-            StatFs {
-                f_type: CGROUP2_SUPER_MAGIC,
-                f_bsize: 4096,
-                f_namelen: 255,
-                ..StatFs::default()
-            }
+        Ok(StatFs {
+            f_type: CGROUP2_SUPER_MAGIC,
+            f_bsize: 4096,
+            f_namelen: 255,
+            ..StatFs::default()
         })
     }
 
-    fn alloc_inode(
-        &self,
-        sb: &Arc<SuperBlock>,
-        mode: InodeMode,
-        i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        let inode = Inode::alloc(Inode::new(
-            sb.alloc_ino(),
-            mode,
-            0,
-            0,
-            0,
-            current_time(),
-            Some(sb),
-            i_op,
-        ))?;
-        inode.set_private(try_arc(CgroupfsInodeData::Directory {
-            cgroup: Weak::new(),
-        })?);
-        Ok(inode)
+    fn remount(&self, sb: &SuperBlock, ro: bool, data: &[u8]) -> Result<(), KernelError> {
+        CGROUP_SYSCALL_OPS.remount(sb, ro, data)
+    }
+
+    fn show_options(&self, sb: &SuperBlock, out: &mut Vec<u8>) {
+        CGROUP_SYSCALL_OPS.show_options(sb, out);
+    }
+
+    fn show_path(&self, root: &Dentry) -> Option<Vec<u8>> {
+        let inode = root.get_inode()?;
+        let kn = kernfs::vfs::knode(&inode)?;
+        let cg = cgroup_of_kn(&kn)?;
+        Some(crate::ns::current_cgroup_ns().translate_path(&cg))
+    }
+
+    /// Mount root dentry for the caller's `CgroupNamespace` (Linux
+    /// `cgroup_do_mount` -> `kernfs_node_dentry`), called after `s_umount` is
+    /// released so `kernfs_node_dentry` never nests `i_rwsem` under `s_umount`.
+    fn mount_root(&self, sb: &Arc<SuperBlock>) -> Result<DentryRef, KernelError> {
+        let ns_root_cg = crate::ns::current_cgroup_ns().root();
+        if ns_root_cg.is_dead() {
+            return Err(KernelError::NoDevice);
+        }
+        kernfs::vfs::kernfs_node_dentry(sb, &ns_root_cg.kn())
     }
 }
 
 /// Static cgroupfs super ops
 pub static CGROUPFS_SUPER_OPS: CgroupfsSuperOps = CgroupfsSuperOps;
 
-// ============================================================================
-// Mount Function
-// ============================================================================
-
-/// What a cgroup2 superblock shows (Linux kernfs_super_info: its kernfs
-/// root, cgrp_dfl_root's, and namespace tag, none for cgroup2): the key
-/// its mounts share it by
-struct CgSuper {
-    root: Arc<crate::cgroup::CgroupRoot>,
-}
-
-impl crate::fs::superblock::SuperBlockData for CgSuper {}
-
-/// Whether `sb` shows the hierarchy `root` (Linux kernfs_test_super:
-/// the same kernfs root and namespace tag)
-fn shows(sb: &SuperBlock, root: &Arc<crate::cgroup::CgroupRoot>) -> bool {
-    let g = crate::sync::rcu::read_lock();
-    sb.fs_info_rcu::<CgSuper>(&g)
-        .is_some_and(|c| Arc::ptr_eq(&c.root, root))
-}
-
-/// Mount cgroup2 (Linux cgroup_get_tree -> kernfs_get_tree): the
-/// default hierarchy's superblock, one shared by all its mounts (sget
-/// keyed on the hierarchy, kernfs_test_super / kernfs_set_super), so
-/// they have one device number and one dcache; filled if new
+/// Mount cgroup2 (Linux `cgroup_get_tree` -> `kernfs_get_tree`): one shared
+/// `SuperBlock` keyed on `CGROUP_ROOT.kernfs_root()`, filled if new; each mount
+/// gets its `CgroupNamespace` root dentry via `CgroupfsSuperOps::mount_root`.
 fn cgroupfs_mount(
     fc: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<crate::fs::superblock::SbLocked, KernelError> {
-    let root = CGROUP_ROOT.clone();
-    let info = crate::fs::superblock::FsInfo::new(try_arc(CgSuper { root: root.clone() })?)?;
-    let test = |sb: &SuperBlock| shows(sb, &root);
-    let sb = crate::fs::superblock::sget(fc, &CGROUPFS_SUPER_OPS, Some(&test), &|sb| {
-        // Linux kernfs_set_super
-        sb.set_fs_info(info.clone());
-        crate::fs::superblock::set_anon_super(sb)
-    })?;
-    if !sb.has_root() {
-        cgroupfs_fill(&sb)?;
-        sb.set_active();
+    let (set, clr) = parse_cgroup_opts(fc.data)?;
+    let kf_root = CGROUP_ROOT
+        .kernfs_root()
+        .ok_or(KernelError::InvalidArgument)?;
+    let sb = kernfs::vfs::kernfs_get_tree(fc, &CGROUPFS_SUPER_OPS, &kf_root, 0)?;
+    if !fc.data.is_empty() {
+        let cur = CGROUP_ROOT.flags();
+        CGROUP_ROOT.set_flags((cur | set) & !clr);
     }
     Ok(sb)
 }
 
-/// cgroup2's dentry operations (Linux kernfs_dops: cgroup2 is a kernfs
-/// filesystem there)
-static CGROUPFS_DOPS: crate::fs::dentry::DentryOps = crate::fs::dentry::DentryOps {
-    d_revalidate: Some(cgroupfs_revalidate),
-    ..crate::fs::dentry::DentryOps::NONE
-};
-
-/// Linux kernfs_dop_revalidate: ECHILD in an RCU walk; a negative
-/// dentry is valid while its directory's revision is the one its
-/// lookup saw (kernfs_dir_changed); a positive one while its node is
-/// active and still that directory's child of that name
-/// ([`still_there`])
-fn cgroupfs_revalidate(
-    dir: &Inode,
-    d: &Dentry,
-    inode: Option<&Inode>,
-    flags: crate::fs::dentry::LookupBits,
-) -> Result<bool, KernelError> {
-    if flags.contains(crate::fs::dentry::LookupBits::RCU) {
-        return Err(KernelError::NoChild);
-    }
-    match inode {
-        Some(i) => Ok(still_there(dir, d, i)),
-        None => Ok(cgroup_of(dir).is_none_or(|c| c.rev() == d.d_time())),
-    }
-}
-
-/// kernfs_dop_revalidate's checks of a positive cgroupfs dentry `d` of
-/// `inode` in `dir`: its cgroup is not removed (kernfs_active), and it
-/// is still `dir`'s entry of that name (the parent and name checks): a
-/// child cgroup that parent's child by the dentry's name, a control
-/// file its own directory's, a controller's file while the controller
-/// is enabled there (Linux css_clear_dir removes its nodes)
-fn still_there(dir: &Inode, d: &Dentry, inode: &Inode) -> bool {
-    let Some(p) = inode.get_private() else {
-        return false;
-    };
-    let Some(data) = p.as_any().downcast_ref::<CgroupfsInodeData>() else {
-        return false;
-    };
-    let (Some(cg), Some(parent)) = (data.cgroup(), cgroup_of(dir)) else {
-        return false;
-    };
-    if cg.is_dead() {
-        return false;
-    }
-    match data {
-        CgroupfsInodeData::Directory { .. } => parent
-            .lookup_child(&d.name())
-            .is_some_and(|c| Arc::ptr_eq(&c, &cg)),
-        CgroupfsInodeData::ControlFile { .. } => Arc::ptr_eq(&parent, &cg),
-        CgroupfsInodeData::SubsysFile { controller, .. } => {
-            Arc::ptr_eq(&parent, &cg) && cg.css(*controller).is_some()
-        }
-    }
-}
-
-/// The root directory, the root cgroup's
-fn cgroupfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
-    sb.set_d_op(&CGROUPFS_DOPS);
-    // Get root cgroup
-    let root_cg = CGROUP_ROOT
-        .root_cgroup()
-        .ok_or(KernelError::InvalidArgument)?;
-
-    // Create root inode
-    let root_inode = Inode::alloc(Inode::new(
-        root_cg.ino,
-        InodeMode::directory(0o755),
-        0,
-        0,
-        0,
-        current_time(),
-        Some(sb),
-        &CGROUPFS_INODE_OPS,
-    ))?;
-    root_inode.set_private(try_arc(CgroupfsInodeData::Directory {
-        cgroup: Arc::downgrade(&root_cg),
-    })?);
-
-    // Create root dentry
-    let root_dentry = crate::fs::DentryRef::new(Dentry::new_root(root_inode, Arc::downgrade(sb)))?;
-
-    // Set root in superblock
-    sb.set_root(root_dentry);
-
-    Ok(())
-}
-
-/// cgroup2's kill_sb (Linux cgroup_kill_sb, ending in kernfs_kill_sb:
-/// kill_anon_super, then the kernfs info freed; the default hierarchy
-/// is never killed)
-fn cgroup_kill_sb(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
-    crate::fs::superblock::kill_anon_super(sb, g);
-    sb.kill_fs_info();
-}
-
 /// Cgroupfs filesystem type
-pub static CGROUPFS_TYPE: FileSystemType = FileSystemType {
-    name: "cgroup2",
-    fs_flags: crate::fs::superblock::fs_flags::FS_PSEUDO,
-    mount: cgroupfs_mount,
-    kill_sb: cgroup_kill_sb,
-    file_ops: &CGROUPFS_FILE_OPS,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+pub static CGROUPFS_TYPE: FileSystemType = FileSystemType::new_static(
+    "cgroup2",
+    crate::fs::superblock::fs_flags::FS_PSEUDO,
+    cgroupfs_mount,
+    kernfs::vfs::kernfs_kill_sb,
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cgroup::{cgroup_init, cgroup_init_early, cgroup_mkdir, cgroup_rmdir};
+    use crate::fs::dentry::LookupBits;
+    use crate::fs::file::{DirContext, DirEntry, File, RwFlags, flags as fflags};
+    use crate::fs::inode::{FileType, InodeMode};
+    use crate::fs::iov_iter::{IovDest, IovSource};
+    use crate::fs::mount::Mount;
+    use crate::fs::namei::lookup_one;
+    use crate::fs::superblock::{FsContext, vfs_get_tree};
+    use crate::io::poll::{POLLERR, POLLPRI};
+    use alloc::collections::BTreeMap;
+    use alloc::vec;
+
+    fn ensure_cgroup_init() {
+        cgroup_init_early();
+        cgroup_init();
+    }
+
+    fn mount_test_sb() -> crate::fs::superblock::SbActive {
+        ensure_cgroup_init();
+        vfs_get_tree(&FsContext::new(&CGROUPFS_TYPE, b""))
+            .expect("cgroup2 vfs_get_tree")
+            .unlock()
+    }
+
+    fn open_kernfs_file(dentry: &DentryRef, flags: u32) -> File {
+        let inode = dentry.get_inode().expect("positive dentry");
+        let f = File::new(dentry.clone(), None, flags, inode.i_fop());
+        f.f_op.open(&f).expect("kernfs open");
+        f
+    }
+
+    fn read_chunk(file: &File, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        let mut dst = IovDest::kernel(&mut buf);
+        let n = file
+            .f_op
+            .read_iter(file, &mut dst, None, RwFlags::default())
+            .expect("read_iter");
+        buf.truncate(n);
+        buf
+    }
+
+    fn write_all(file: &File, data: &[u8]) -> usize {
+        let mut src = IovSource::kernel(data);
+        file.f_op
+            .write_iter(file, &mut src, None, RwFlags::default())
+            .expect("write_iter")
+    }
+
+    /// Bug 1: Poll on `cgroup.events` receives `POLLPRI | POLLERR` via
+    /// `kernfs_notify` whenever `populated` (0↔1) or `frozen` (0↔1) changes,
+    /// and clears the notification once the file is re-read from offset 0.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn cgroup_events_poll_notifies_on_populated_and_frozen() {
+        let sb = mount_test_sb();
+        let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
+        let cg = cgroup_mkdir(&root_cg, b"ut_cg_poll").expect("mkdir");
+        let cg_dentry = kernfs::vfs::kernfs_node_dentry(&sb, &cg.kn()).expect("node_dentry");
+        let ev_dentry = {
+            let dir = cg_dentry.get_inode().unwrap();
+            let _l = dir.lock_shared();
+            lookup_one(&cg_dentry, b"cgroup.events", LookupBits::empty()).expect("lookup events")
+        };
+
+        let f = open_kernfs_file(&ev_dentry, fflags::O_RDONLY);
+        assert!(f.f_op.f_mode(&f).contains(crate::fs::FMode::CAN_POLL));
+
+        // Initial poll: no event pending yet.
+        let initial = f.f_op.poll(&f, None);
+        assert_eq!(initial & (POLLPRI | POLLERR), 0);
+        assert_eq!(read_chunk(&f, 64), b"populated 0\nfrozen 0\n");
+
+        // Populated 0 -> 1 fires kernfs_notify.
+        cg.test_bump_populated(true);
+        let mask = f.f_op.poll(&f, None);
+        assert_eq!(mask & (POLLPRI | POLLERR), POLLPRI | POLLERR);
+
+        // Seeking back to 0 and reading updates the snapshot and clears poll.
+        f.f_op.llseek(&f, 0, 0).expect("llseek 0");
+        assert_eq!(read_chunk(&f, 64), b"populated 1\nfrozen 0\n");
+        assert_eq!(f.f_op.poll(&f, None) & (POLLPRI | POLLERR), 0);
+
+        // Frozen 0 -> 1 fires kernfs_notify.
+        cg.set_frozen(true);
+        assert_eq!(
+            f.f_op.poll(&f, None) & (POLLPRI | POLLERR),
+            POLLPRI | POLLERR
+        );
+        f.f_op.llseek(&f, 0, 0).expect("llseek 0");
+        assert_eq!(read_chunk(&f, 64), b"populated 1\nfrozen 1\n");
+        assert_eq!(f.f_op.poll(&f, None) & (POLLPRI | POLLERR), 0);
+
+        // Frozen 1 -> 0 and populated 1 -> 0 each fire kernfs_notify.
+        cg.set_frozen(false);
+        assert_eq!(
+            f.f_op.poll(&f, None) & (POLLPRI | POLLERR),
+            POLLPRI | POLLERR
+        );
+        f.f_op.llseek(&f, 0, 0).expect("llseek 0");
+        assert_eq!(read_chunk(&f, 64), b"populated 1\nfrozen 0\n");
+
+        cg.test_bump_populated(false);
+        assert_eq!(
+            f.f_op.poll(&f, None) & (POLLPRI | POLLERR),
+            POLLPRI | POLLERR
+        );
+        f.f_op.llseek(&f, 0, 0).expect("llseek 0");
+        assert_eq!(read_chunk(&f, 64), b"populated 0\nfrozen 0\n");
+
+        drop(f);
+        drop(ev_dentry);
+        drop(cg_dentry);
+        cgroup_rmdir(&root_cg, b"ut_cg_poll").expect("rmdir");
+    }
+
+    /// Bug 2: `readdir` and `stat`/`lookup` report identical, unique, stable
+    /// inode numbers for every directory, core file, and controller file
+    /// (including multiple files from the same controller such as `pids.*`).
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn readdir_and_stat_share_unique_stable_ino() {
+        let sb = mount_test_sb();
+        let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
+        let cg = cgroup_mkdir(&root_cg, b"ut_cg_ino").expect("mkdir ut_cg_ino");
+
+        // Enable +pids on root so `ut_cg_ino` has all 4 pids.* files, and
+        // create a child directory inside `ut_cg_ino` so directories, core
+        // files, and controller files are all tested in isolation.
+        let root_d = sb.get_root().expect("sb root");
+        let root_sc_d = {
+            let i = root_d.get_inode().unwrap();
+            let _l = i.lock_shared();
+            lookup_one(&root_d, b"cgroup.subtree_control", LookupBits::empty()).unwrap()
+        };
+        let root_sc_f = open_kernfs_file(&root_sc_d, fflags::O_RDWR);
+        write_all(&root_sc_f, b"+pids");
+        drop(root_sc_f);
+        drop(root_sc_d);
+
+        let _child = cgroup_mkdir(&cg, b"sub").expect("mkdir sub");
+        let cg_d = kernfs::vfs::kernfs_node_dentry(&sb, &cg.kn()).expect("node_dentry");
+        let dir_f = open_kernfs_file(&cg_d, fflags::O_RDONLY);
+
+        let mut entries: Vec<DirEntry> = Vec::new();
+        {
+            let mut actor = |e: &DirEntry, _off: u64| {
+                entries.push(e.clone());
+                true
+            };
+            let mut ctx = DirContext::new(0, &mut actor);
+            dir_f.f_op.readdir(&dir_f, &mut ctx).expect("readdir");
+        }
+
+        // Collect all non-dot entries and verify every inode number is unique.
+        let mut by_ino: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut seen_pids = 0usize;
+        let mut seen_sub = false;
+        let dir_inode = cg_d.get_inode().unwrap();
+        for e in &entries {
+            if e.name == b"." || e.name == b".." {
+                continue;
+            }
+            assert!(
+                by_ino.insert(e.ino, e.name.clone()).is_none(),
+                "duplicate inode number {} for {:?}",
+                e.ino,
+                core::str::from_utf8(&e.name)
+            );
+            if e.name.starts_with(b"pids.") {
+                seen_pids += 1;
+            }
+            if e.name == b"sub" {
+                seen_sub = true;
+                assert_eq!(e.file_type, FileType::Directory);
+            }
+            // Look up the same name and verify stat/lookup ino matches readdir.
+            let d1 = {
+                let _l = dir_inode.lock_shared();
+                lookup_one(&cg_d, &e.name, LookupBits::empty()).expect("lookup 1")
+            };
+            let i1 = d1.get_inode().unwrap();
+            assert_eq!(i1.ino, e.ino, "readdir vs lookup ino mismatch");
+            let attr = i1.i_op().getattr(&i1);
+            assert_eq!(attr.ino, e.ino, "readdir vs getattr ino mismatch");
+            if e.file_type == FileType::Regular {
+                assert_eq!(attr.nlink, 1);
+            }
+        }
+        // All 4 pids.* files + child directory must appear with distinct inos.
+        assert_eq!(seen_pids, 4);
+        assert!(seen_sub);
+
+        drop(dir_f);
+        drop(cg_d);
+        cgroup_rmdir(&cg, b"sub").expect("rmdir sub");
+        cgroup_rmdir(&root_cg, b"ut_cg_ino").expect("rmdir ut_cg_ino");
+    }
+
+    /// Bug 3: Chunked reads from one open `File` slice a per-open buffered
+    /// snapshot (`OpenAttr.buf`) and never mix two versions even if the cgroup
+    /// state changes between read calls.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn chunked_read_uses_per_open_snapshot() {
+        let sb = mount_test_sb();
+        let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
+        let cg = cgroup_mkdir(&root_cg, b"ut_cg_chunk").expect("mkdir");
+        let cg_dentry = kernfs::vfs::kernfs_node_dentry(&sb, &cg.kn()).expect("node_dentry");
+        let ev_dentry = {
+            let dir = cg_dentry.get_inode().unwrap();
+            let _l = dir.lock_shared();
+            lookup_one(&cg_dentry, b"cgroup.events", LookupBits::empty()).expect("lookup events")
+        };
+
+        let f = open_kernfs_file(&ev_dentry, fflags::O_RDONLY);
+
+        // First chunk reads the beginning of "populated 0\nfrozen 0\n".
+        let c1 = read_chunk(&f, 10);
+        assert_eq!(c1, b"populated ");
+
+        // Mutate BOTH populated and frozen before the second chunk!
+        cg.test_bump_populated(true);
+        cg.set_frozen(true);
+
+        // Continuing read must still finish the original snapshot ("0\nfrozen 0\n"),
+        // NEVER mixing old prefix with new suffix ("0\nfrozen 1\n" or "1\nfrozen 1\n").
+        let c2 = read_chunk(&f, 64);
+        assert_eq!(c2, b"0\nfrozen 0\n");
+        let mut combined = c1;
+        combined.extend_from_slice(&c2);
+        assert_eq!(combined, b"populated 0\nfrozen 0\n");
+
+        // Rewinding to offset 0 refreshes the snapshot to the new state.
+        f.f_op.llseek(&f, 0, 0).expect("llseek 0");
+        assert_eq!(read_chunk(&f, 64), b"populated 1\nfrozen 1\n");
+
+        cg.test_bump_populated(false);
+        cg.set_frozen(false);
+        drop(f);
+        drop(ev_dentry);
+        drop(cg_dentry);
+        cgroup_rmdir(&root_cg, b"ut_cg_chunk").expect("rmdir");
+    }
+
+    /// `kernfs_syscall_ops` (`mkdir`/`rmdir`), `kernfs_node_dentry` for nested
+    /// sub-node mount roots sharing ONE `SuperBlock`, and `EPERM` on sysfs.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn kernfs_mkdir_rmdir_and_node_dentry_mount_root() {
+        let sb = mount_test_sb();
+        let root_d = sb.get_root().expect("sb root");
+        let root_i = root_d.get_inode().unwrap();
+
+        // Create /ut_cg_sub and /ut_cg_sub/leaf through KernfsIops::mkdir!
+        let sub_i = {
+            let _l = root_i.lock();
+            root_i
+                .i_op()
+                .mkdir(&root_i, b"ut_cg_sub", InodeMode::directory(0o755))
+                .expect("kernfs mkdir parent")
+        };
+        let sub_kn = kernfs::vfs::knode(&sub_i).expect("sub knode");
+        let sub_d = kernfs::vfs::kernfs_node_dentry(&sb, &sub_kn).expect("node_dentry sub");
+        assert_eq!(sub_d.get_inode().unwrap().ino, sub_kn.ino);
+
+        let leaf_i = {
+            let _l = sub_i.lock();
+            sub_i
+                .i_op()
+                .mkdir(&sub_i, b"leaf", InodeMode::directory(0o755))
+                .expect("kernfs mkdir leaf")
+        };
+        let leaf_kn = kernfs::vfs::knode(&leaf_i).expect("leaf knode");
+
+        // Resolve nested KNode directly to its DentryRef via kernfs_node_dentry.
+        let leaf_d = kernfs::vfs::kernfs_node_dentry(&sb, &leaf_kn).expect("node_dentry leaf");
+        assert_eq!(leaf_d.get_inode().unwrap().ino, leaf_kn.ino);
+
+        // Mount rooted at `sub_d` shares the exact same SuperBlock as a root mount!
+        let m_root =
+            Mount::alloc(sb.clone(), root_d.clone(), 0, b"cgroup2".as_slice().into()).unwrap();
+        let m_ns =
+            Mount::alloc(sb.clone(), sub_d.clone(), 0, b"cgroup2".as_slice().into()).unwrap();
+        assert!(Arc::ptr_eq(&m_root.sb, &m_ns.sb));
+        assert!(DentryRef::ptr_eq(&m_ns.root, &sub_d));
+        assert_eq!(
+            m_ns.root.get_inode().unwrap().ino,
+            sub_kn.ino,
+            "namespace mount root inode matches sub-cgroup KNode"
+        );
+        drop(m_ns);
+        drop(m_root);
+
+        // Removing non-empty parent fails with EBUSY; removing leaf then parent succeeds.
+        {
+            let _l = root_i.lock();
+            let err = root_i.i_op().rmdir(&root_i, b"ut_cg_sub", &sub_d);
+            assert!(matches!(err, Err(KernelError::Busy)));
+        }
+        {
+            let _l = sub_i.lock();
+            sub_i
+                .i_op()
+                .rmdir(&sub_i, b"leaf", &leaf_d)
+                .expect("kernfs rmdir leaf");
+        }
+        assert!(leaf_kn.removed());
+        assert!(matches!(
+            kernfs::vfs::kernfs_node_dentry(&sb, &leaf_kn),
+            Err(KernelError::NotFound)
+        ));
+        {
+            let _l = root_i.lock();
+            root_i
+                .i_op()
+                .rmdir(&root_i, b"ut_cg_sub", &sub_d)
+                .expect("kernfs rmdir sub");
+        }
+        assert!(sub_kn.removed());
+
+        // Sysfs has no SyscallOps: mkdir must fail with EPERM!
+        let sys_sb = vfs_get_tree(&FsContext::new(&kernfs::sysfs::SYSFS_TYPE, b""))
+            .expect("sysfs vfs_get_tree")
+            .unlock();
+        let sys_root = sys_sb.get_root().unwrap().get_inode().unwrap();
+        let sys_err = sys_root
+            .i_op()
+            .mkdir(&sys_root, b"no_mkdir", InodeMode::directory(0o755));
+        assert!(matches!(sys_err, Err(KernelError::NotPermitted)));
+    }
+
+    /// Writing `+pids` / `-pids` to `cgroup.subtree_control` dynamically adds
+    /// and removes `pids.*` `KNode` files on existing child cgroups.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn subtree_control_dynamically_adds_and_removes_child_files() {
+        let sb = mount_test_sb();
+        let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
+        let parent = cgroup_mkdir(&root_cg, b"ut_cg_sc_p").expect("mkdir p");
+        // Ensure parent itself has pids enabled by enabling +pids on root first.
+        let root_d = sb.get_root().unwrap();
+        let root_sc_d = {
+            let i = root_d.get_inode().unwrap();
+            let _l = i.lock_shared();
+            lookup_one(&root_d, b"cgroup.subtree_control", LookupBits::empty()).unwrap()
+        };
+        let root_sc_f = open_kernfs_file(&root_sc_d, fflags::O_RDWR);
+        write_all(&root_sc_f, b"+pids");
+
+        // Parent now has pids CSS dynamically added!
+        assert!(parent.kn().find(b"pids.max").is_some());
+
+        // Create child BEFORE parent enables +pids in its own subtree_control.
+        let child = cgroup_mkdir(&parent, b"c").expect("mkdir c");
+        assert!(child.kn().find(b"pids.max").is_none());
+
+        // Enable +pids on parent -> child dynamically gets pids.* KNodes.
+        let p_d = kernfs::vfs::kernfs_node_dentry(&sb, &parent.kn()).unwrap();
+        let p_sc_d = {
+            let i = p_d.get_inode().unwrap();
+            let _l = i.lock_shared();
+            lookup_one(&p_d, b"cgroup.subtree_control", LookupBits::empty()).unwrap()
+        };
+        let p_sc_f = open_kernfs_file(&p_sc_d, fflags::O_RDWR);
+        write_all(&p_sc_f, b"+pids");
+        assert!(child.kn().find(b"pids.max").is_some());
+        assert!(child.kn().find(b"pids.current").is_some());
+
+        // Disable -pids on parent -> child's pids.* KNodes are removed.
+        write_all(&p_sc_f, b"-pids");
+        assert!(child.kn().find(b"pids.max").is_none());
+        assert!(child.kn().find(b"pids.current").is_none());
+
+        drop(p_sc_f);
+        drop(p_sc_d);
+        drop(p_d);
+        drop(root_sc_f);
+        drop(root_sc_d);
+        cgroup_rmdir(&parent, b"c").expect("rmdir c");
+        cgroup_rmdir(&root_cg, b"ut_cg_sc_p").expect("rmdir p");
+    }
+
+    #[test]
+    fn mount_options_parse_and_show() {
+        let (set, clr) =
+            parse_cgroup_opts(b"nsdelegate,memory_recursiveprot,memory_localevents,ro").unwrap();
+        assert_eq!(clr, 0);
+        let mut out = Vec::new();
+        format_cgroup_options(set, &mut out);
+        assert_eq!(out, b",nsdelegate,memory_localevents,memory_recursiveprot");
+        assert!(matches!(
+            parse_cgroup_opts(b"no_such_cgroup_opt"),
+            Err(KernelError::InvalidArgument)
+        ));
+    }
+
+    /// Finding #9: A cgroup created by a non-root `fsuid`/`fsgid` must own its
+    /// directory and control files (core + controller files), and controller
+    /// files added later via `cgroup.subtree_control` must inherit the target
+    /// cgroup directory's owner UID/GID.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn cgroup_mkdir_and_subtree_control_set_ugid_from_creator() {
+        use crate::task::current::set_test_current;
+        use crate::task::{Cred, Gid, Task, TaskAlloc, TaskInit, TaskInner, TaskKind, Uid};
+        use crate::util::cpumask::CpuSet;
+
+        let sb = mount_test_sb();
+        let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
+
+        // Ensure +pids is enabled on root so newly created children under root
+        // also receive controller files during `cgroup_mkdir`.
+        let root_d = sb.get_root().unwrap();
+        let root_sc_d = {
+            let i = root_d.get_inode().unwrap();
+            let _l = i.lock_shared();
+            lookup_one(&root_d, b"cgroup.subtree_control", LookupBits::empty()).unwrap()
+        };
+        let root_sc_f = open_kernfs_file(&root_sc_d, fflags::O_RDWR);
+        write_all(&root_sc_f, b"+pids");
+        drop(root_sc_f);
+        drop(root_sc_d);
+
+        let make_task_with_fsugid = |fsuid: u32, fsgid: u32| -> Arc<Task> {
+            let mut cred = Cred::new(Uid::new(fsuid), Gid::new(fsgid));
+            // Keep real/effective uid distinct to prove fsuid/fsgid are used.
+            cred.uid = Uid::ROOT;
+            cred.euid = Uid::ROOT;
+            cred.gid = Gid::ROOT;
+            cred.egid = Gid::ROOT;
+            cred.fsuid = Uid::new(fsuid);
+            cred.fsgid = Gid::new(fsgid);
+            Task::alloc(TaskInit {
+                tid: 0,
+                pid: 0,
+                thread_pid: None,
+                kind: TaskKind::UserProcess,
+                kstack_top: 0,
+                cpu: 0,
+                cpus: CpuSet::all(),
+                cred: Arc::new(cred),
+                mm: None,
+                alloc: TaskAlloc::named(b"cg-ugid"),
+                sig: crate::signal::TaskSignalState::new(),
+                inner: TaskInner::new(0),
+            })
+            .expect("Task::alloc")
+        };
+
+        let lookup_uid_gid = |dir_d: &DentryRef, name: &[u8]| -> (u32, u32) {
+            let dir_i = dir_d.get_inode().unwrap();
+            let d = {
+                let _l = dir_i.lock_shared();
+                lookup_one(dir_d, name, LookupBits::empty()).expect("lookup")
+            };
+            let i = d.get_inode().unwrap();
+            (i.uid(), i.gid())
+        };
+
+        // 1. Create parent cgroup as fsuid=1000, fsgid=1001.
+        let parent_cg = {
+            let _cur = set_test_current(make_task_with_fsugid(1000, 1001));
+            cgroup_mkdir(&root_cg, b"ut_cg_ugid").expect("mkdir ut_cg_ugid")
+        };
+        struct CgCleanup {
+            parent: Arc<Cgroup>,
+            root: Arc<Cgroup>,
+            has_child: bool,
+        }
+        impl Drop for CgCleanup {
+            fn drop(&mut self) {
+                if self.has_child {
+                    let _ = cgroup_rmdir(&self.parent, b"sub");
+                }
+                let _ = cgroup_rmdir(&self.root, b"ut_cg_ugid");
+            }
+        }
+        let mut cleanup = CgCleanup {
+            parent: parent_cg.clone(),
+            root: root_cg.clone(),
+            has_child: false,
+        };
+
+        let p_d = kernfs::vfs::kernfs_node_dentry(&sb, &parent_cg.kn()).expect("node_dentry");
+        let p_i = p_d.get_inode().unwrap();
+        assert_eq!(
+            (p_i.uid(), p_i.gid()),
+            (1000, 1001),
+            "new cgroup directory must inherit creator's fsuid/fsgid"
+        );
+        assert_eq!(
+            lookup_uid_gid(&p_d, b"cgroup.procs"),
+            (1000, 1001),
+            "cgroup.procs must inherit creator's fsuid/fsgid"
+        );
+        assert_eq!(
+            lookup_uid_gid(&p_d, b"cgroup.events"),
+            (1000, 1001),
+            "cgroup.events must inherit creator's fsuid/fsgid"
+        );
+        assert_eq!(
+            lookup_uid_gid(&p_d, b"pids.max"),
+            (1000, 1001),
+            "controller files created at mkdir must inherit creator's fsuid/fsgid"
+        );
+
+        // 2. Create child `sub` as fsuid=2000, fsgid=2001 BEFORE parent enables
+        //    +pids in its subtree_control.
+        let sub_cg = {
+            let _cur = set_test_current(make_task_with_fsugid(2000, 2001));
+            cgroup_mkdir(&parent_cg, b"sub").expect("mkdir sub")
+        };
+        cleanup.has_child = true;
+        assert!(sub_cg.kn().find(b"pids.max").is_none());
+
+        // 3. As root (0:0), write `+pids` to parent's `cgroup.subtree_control`.
+        //    Dynamically added `sub/pids.max` must inherit `sub`'s dir owner (2000:2001).
+        let p_sc_d = {
+            let _l = p_i.lock_shared();
+            lookup_one(&p_d, b"cgroup.subtree_control", LookupBits::empty()).unwrap()
+        };
+        let p_sc_f = open_kernfs_file(&p_sc_d, fflags::O_RDWR);
+        write_all(&p_sc_f, b"+pids");
+
+        let sub_d = kernfs::vfs::kernfs_node_dentry(&sb, &sub_cg.kn()).expect("node_dentry sub");
+        assert_eq!(
+            lookup_uid_gid(&sub_d, b"pids.max"),
+            (2000, 2001),
+            "controller files added via subtree_control must inherit cgroup dir owner"
+        );
+
+        write_all(&p_sc_f, b"-pids");
+        drop(sub_d);
+        drop(p_sc_f);
+        drop(p_sc_d);
+        drop(p_i);
+        drop(p_d);
+        drop(cleanup);
+    }
+}

@@ -1,5 +1,6 @@
 use super::*;
 use crate::fs::dentry::Dentry;
+use crate::fs::inode::{InodeMode, InodeOps, InodeRef};
 use core::sync::atomic::AtomicUsize;
 
 /// Evictions of `T1`'s inodes
@@ -12,7 +13,12 @@ static EVICTS: AtomicUsize = AtomicUsize::new(0);
 struct EvictOps;
 
 impl InodeOps for EvictOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         Err(KernelError::NotFound)
     }
 
@@ -36,7 +42,7 @@ static EVICT_OPS: EvictOps = EvictOps;
 /// the superblock's last passive reference went
 #[test]
 fn wb_err_through_weak() {
-    let sb = alloc_super(&T1, &NULL_SUPER_OPS, 0).unwrap();
+    let sb = alloc_super(FsType::Static(&T1), &NULL_SUPER_OPS, 0).unwrap();
     let since = sb.s_wb_err.sample();
     let w = Arc::downgrade(&sb);
     sb_wb_err_set(&w, KernelError::Io);
@@ -67,16 +73,7 @@ fn t1_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
     get_tree_nodev(fc, &NULL_SUPER_OPS, |sb| t_fill(sb, &EVICT_OPS))
 }
 
-static T1: FileSystemType = FileSystemType {
-    name: "sbtest1",
-    fs_flags: 0,
-    mount: t1_mount,
-    kill_sb: kill_anon_super,
-    file_ops: &crate::fs::RAMFS_FILE_OPS,
-    owner: None,
-    next: FsNext::new(None),
-    fs_supers: FsSupers::new(WeakList::new()),
-};
+static T1: FileSystemType = FileSystemType::new_static("sbtest1", 0, t1_mount, kill_anon_super);
 
 /// One superblock shared by every mount (Linux get_tree_single); its
 /// fill checks it runs as Linux fill_super: listed, s_umount held
@@ -97,16 +94,7 @@ fn t2_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
 static T2_FAIL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static T2_FILLS: AtomicUsize = AtomicUsize::new(0);
 
-static T2: FileSystemType = FileSystemType {
-    name: "sbtest2",
-    fs_flags: 0,
-    mount: t2_mount,
-    kill_sb: kill_anon_super,
-    file_ops: &crate::fs::RAMFS_FILE_OPS,
-    owner: None,
-    next: FsNext::new(None),
-    fs_supers: FsSupers::new(WeakList::new()),
-};
+static T2: FileSystemType = FileSystemType::new_static("sbtest2", 0, t2_mount, kill_anon_super);
 
 /// An inode a failing fill made and kept (`T3`)
 static T3_KEPT: std::sync::Mutex<Option<InodeRef>> = std::sync::Mutex::new(None);
@@ -130,16 +118,7 @@ fn t3_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
     })
 }
 
-static T3: FileSystemType = FileSystemType {
-    name: "sbtest3",
-    fs_flags: 0,
-    mount: t3_mount,
-    kill_sb: kill_anon_super,
-    file_ops: &crate::fs::RAMFS_FILE_OPS,
-    owner: None,
-    next: FsNext::new(None),
-    fs_supers: FsSupers::new(WeakList::new()),
-};
+static T3: FileSystemType = FileSystemType::new_static("sbtest3", 0, t3_mount, kill_anon_super);
 
 /// Drops of `T4Data`
 static T4_DROPS: AtomicUsize = AtomicUsize::new(0);
@@ -174,16 +153,7 @@ fn t4_kill_sb(sb: &SuperBlock, g: SbUmount<'_>) {
     sb.kill_fs_info();
 }
 
-static T4: FileSystemType = FileSystemType {
-    name: "sbtest4",
-    fs_flags: 0,
-    mount: t4_mount,
-    kill_sb: t4_kill_sb,
-    file_ops: &crate::fs::RAMFS_FILE_OPS,
-    owner: None,
-    next: FsNext::new(None),
-    fs_supers: FsSupers::new(WeakList::new()),
-};
+static T4: FileSystemType = FileSystemType::new_static("sbtest4", 0, t4_mount, t4_kill_sb);
 
 /// Drops of `T5Data`
 static T5_DROPS: AtomicUsize = AtomicUsize::new(0);
@@ -206,15 +176,6 @@ impl Drop for T5Data {
 struct T5Ops;
 
 impl SuperOps for T5Ops {
-    fn alloc_inode(
-        &self,
-        _sb: &Arc<SuperBlock>,
-        _mode: InodeMode,
-        _i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-
     fn put_super(&self, sb: &SuperBlock) {
         sb.kill_fs_info_rcu();
     }
@@ -248,16 +209,7 @@ fn t5_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
 
 static T5_KEEP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-static T5: FileSystemType = FileSystemType {
-    name: "sbtest5",
-    fs_flags: 0,
-    mount: t5_mount,
-    kill_sb: kill_anon_super,
-    file_ops: &crate::fs::RAMFS_FILE_OPS,
-    owner: None,
-    next: FsNext::new(None),
-    fs_supers: FsSupers::new(WeakList::new()),
-};
+static T5: FileSystemType = FileSystemType::new_static("sbtest5", 0, t5_mount, kill_anon_super);
 
 /// The active reference `T6Ops` drops from an eviction, and the
 /// inode `T6`'s fill made
@@ -269,7 +221,12 @@ static T6_KEPT: std::sync::Mutex<Option<InodeRef>> = std::sync::Mutex::new(None)
 struct T6Ops;
 
 impl InodeOps for T6Ops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         Err(KernelError::NotFound)
     }
 
@@ -299,16 +256,7 @@ fn t6_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
     })
 }
 
-static T6: FileSystemType = FileSystemType {
-    name: "sbtest6",
-    fs_flags: 0,
-    mount: t6_mount,
-    kill_sb: kill_anon_super,
-    file_ops: &crate::fs::RAMFS_FILE_OPS,
-    owner: None,
-    next: FsNext::new(None),
-    fs_supers: FsSupers::new(WeakList::new()),
-};
+static T6: FileSystemType = FileSystemType::new_static("sbtest6", 0, t6_mount, kill_anon_super);
 
 fn get(t: &'static FileSystemType) -> Result<SbActive, KernelError> {
     vfs_get_tree(&FsContext::new(t, b"")).map(SbLocked::unlock)

@@ -40,11 +40,14 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::signal::restart::{RestartBlock, set_restart};
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::task::Task;
 use crate::task::Tid;
-use crate::task::wake_q::WakeQ;
-use crate::time::time_syscall::LinuxTimespec;
+use crate::task::sched::SleepState;
+use crate::task::sched::wake_q::WakeQ;
+use crate::time::ClockId;
+use crate::time::hrtimer::{HrClock, WakeReason, sleep_until_woken};
+use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::{UserPtr, get_user};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::list::{CursorMut, Link, List};
@@ -195,7 +198,7 @@ impl FutexQ {
         Self {
             link: Link::new(),
             key: UnsafeCell::new(key),
-            task: &raw const *crate::task::percpu::current(),
+            task: &raw const *crate::task::current::current(),
             bitset,
             lock_ptr: AtomicPtr::new(core::ptr::null_mut()),
             _pin: PhantomPinned,
@@ -276,57 +279,6 @@ fn wake_mark_current(b: &FutexHashBucket, cur: &mut CursorMut<'_, QAdapter>, wq:
     wq.add_safe(t);
 }
 
-/// Why a futex sleep ended
-enum FutexSleep {
-    /// Our queue entry was removed by a waker
-    Woken,
-    /// A signal is pending
-    Signal,
-    /// The deadline passed
-    Timeout,
-}
-
-/// Current time on the futex timeout clock, in ns
-fn futex_clock_ns(realtime: bool) -> u64 {
-    use crate::time::{ClockId, TIMEKEEPER};
-    let clock = if realtime {
-        ClockId::Realtime
-    } else {
-        ClockId::Monotonic
-    };
-    let ts = TIMEKEEPER.read(clock, TIMEKEEPER.get_read_cycles());
-    (ts.sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(u64::from(ts.nsec))
-}
-
-/// Sleep interruptibly until `queued()` turns false (a waker dequeued us),
-/// a signal arrives, or `deadline_ns` (on the given clock) passes
-fn futex_sleep<F: Fn() -> bool>(queued: F, deadline_ns: Option<u64>, realtime: bool) -> FutexSleep {
-    use crate::task::percpu::{SleepState, set_current_state};
-    use crate::time::hrtimer::{HrClock, schedule_hrtimeout};
-    let clock = if realtime {
-        HrClock::Realtime
-    } else {
-        HrClock::Monotonic
-    };
-    let result = loop {
-        set_current_state(SleepState::Interruptible);
-        if !queued() {
-            break FutexSleep::Woken;
-        }
-        if crate::sync::waitqueue::signal_pending_run_work() {
-            break FutexSleep::Signal;
-        }
-        if deadline_ns.is_some_and(|d| clock.now() >= d) {
-            break FutexSleep::Timeout;
-        }
-        schedule_hrtimeout(deadline_ns, clock);
-    };
-    set_current_state(SleepState::Running);
-    result
-}
-
 // =============================================================================
 // Futex Hash Bucket
 // =============================================================================
@@ -339,7 +291,7 @@ fn futex_sleep<F: Fn() -> bool>(queued: F, deadline_ns: Option<u64>, realtime: b
 /// lock acquisition when there are no waiters.
 pub struct FutexHashBucket {
     /// Queued entries (FIFO)
-    waiters: SpinMutex<List<QAdapter>>,
+    waiters: Spinlock<List<QAdapter>>,
     /// Waiter count for fast-path optimization
     waiter_count: AtomicU32,
 }
@@ -348,7 +300,7 @@ impl FutexHashBucket {
     /// Create a new empty hash bucket
     pub const fn new() -> Self {
         Self {
-            waiters: SpinMutex::new(List::new()),
+            waiters: Spinlock::new(List::new()),
             waiter_count: AtomicU32::new(0),
         }
     }
@@ -398,10 +350,8 @@ fn futex_bucket(key: &FutexKey) -> &'static FutexHashBucket {
 }
 
 // =============================================================================
-// Robust Futex Support - uses Task.robust_list field via TASKLIST
+// Robust Futex Support - lock-free atomic Task.robust_list
 // =============================================================================
-
-use crate::task::tasklist::TASKLIST;
 
 /// Robust list head structure (matches Linux ABI)
 #[repr(C)]
@@ -462,24 +412,35 @@ fn read_user_u64(addr: u64) -> KernelResult<u64> {
     Ok(get_user::<u64>(addr)?)
 }
 
-/// Read a timespec from user memory and convert to nanoseconds
-fn read_user_timeout(timeout_ptr: UserPtr<LinuxTimespec>) -> KernelResult<Option<u64>> {
-    if timeout_ptr.is_null() {
-        return Ok(None);
+/// Validate and convert a futex `LinuxTimespec` timeout into an absolute
+/// nanosecond deadline (relative for `FUTEX_WAIT`, absolute for
+/// `FUTEX_WAIT_BITSET` / `futex_waitv`).
+///
+/// Rejects negative `tv_sec`, negative `tv_nsec`, or `tv_nsec >= 1_000_000_000`
+/// with `EINVAL` in both modes (Linux `timespec64_valid`).
+fn parse_futex_timeout(ts: LinuxTimespec, absolute: bool, realtime: bool) -> KernelResult<u64> {
+    if absolute {
+        ts.to_abs_deadline()
+    } else {
+        let clock = if realtime {
+            ClockId::Realtime
+        } else {
+            ClockId::Monotonic
+        };
+        ts.to_rel_deadline(clock)
     }
+}
 
-    // struct timespec read whole: no field address is computed from
-    // the user pointer
-    let ts = timeout_ptr.read()?;
-    let (tv_sec, tv_nsec) = (ts.tv_sec as u64, ts.tv_nsec as u64);
-
-    // Validate
-    if tv_nsec >= 1_000_000_000 {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    let ns = tv_sec.saturating_mul(1_000_000_000).saturating_add(tv_nsec);
-    Ok(Some(ns))
+/// Read an optional timespec timeout from user memory and convert it to a
+/// validated deadline in nanoseconds.
+fn read_user_timeout(
+    timeout_ptr: UserPtr<LinuxTimespec>,
+    absolute: bool,
+    realtime: bool,
+) -> KernelResult<Option<u64>> {
+    LinuxTimespec::read_user_opt(timeout_ptr)?
+        .map(|ts| parse_futex_timeout(ts, absolute, realtime))
+        .transpose()
 }
 
 // =============================================================================
@@ -519,11 +480,11 @@ fn object_key(vma: &crate::mm::vma::Vma, uaddr: u64) -> Option<FutexKey> {
     if !vma.is_shared() {
         return None;
     }
-    let id = vma.file.as_ref()?.mapping_inode()?.i_sequence.get();
+    let id = vma.file()?.mapping_inode()?.i_sequence.get();
     Some(FutexKey {
         kind: KeyKind::Object,
         id,
-        off: vma.offset + (uaddr - vma.start),
+        off: vma.offset() + (uaddr - vma.start()),
     })
 }
 
@@ -568,17 +529,22 @@ pub fn futex_wait(
     let q = core::pin::pin!(FutexQ::new(key, bitset));
     queue_if(bucket, q.as_ref(), uaddr, expected)?;
 
-    let why = futex_sleep(|| q.queued(), deadline_ns, realtime);
+    let why = sleep_until_woken(
+        || !q.queued(),
+        deadline_ns,
+        HrClock::from_realtime(realtime),
+        SleepState::Interruptible,
+    );
 
     // Dequeue ourselves unless a waker already did
     if !q.unqueue() {
         return Ok(()); // woken by futex_wake (possibly racing a signal/timeout)
     }
     match why {
-        FutexSleep::Woken => Ok(()),
-        FutexSleep::Timeout => Err(KernelError::TimedOut),
+        WakeReason::Woken => Ok(()),
+        WakeReason::Timeout => Err(KernelError::TimedOut),
         // With a timeout, taken up again with the same deadline
-        FutexSleep::Signal => Err(deadline_ns.map_or(KernelError::RestartSys, |deadline| {
+        WakeReason::Signal => Err(deadline_ns.map_or(KernelError::RestartSys, |deadline| {
             set_restart(RestartBlock::Futex {
                 uaddr,
                 val: expected,
@@ -831,12 +797,7 @@ pub fn sys_set_robust_list(head: UserPtr<RobustListHead>, len: u64) -> KernelRes
         return Err(KernelError::InvalidArgument);
     }
 
-    let me = crate::task::percpu::current();
-
-    let mut table = TASKLIST.write();
-    if let Some(mut task) = table.view_mut(&me) {
-        task.robust_list = head.addr();
-    }
+    crate::task::current::current().set_robust_list(head.addr());
     Ok(())
 }
 
@@ -854,12 +815,12 @@ pub fn sys_get_robust_list(
     head_ptr: UserPtr<u64>,
     len_ptr: UserPtr<u64>,
 ) -> KernelResult<()> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     // Only the caller itself for now: pid 0 or its own number
     if pid != 0 && pid as Tid != u64::from(crate::task::pid::vnr(me.tid())) {
         return Err(KernelError::NoProcess);
     }
-    let head = TASKLIST.read().view(&me).map_or(0, |t| t.robust_list);
+    let head = me.robust_list();
 
     // Write head pointer and length to user memory
     if !head_ptr.is_null() {
@@ -881,19 +842,8 @@ pub fn sys_get_robust_list(
 /// * `me` - The exiting task
 pub fn exit_robust_list(me: &crate::task::Task) {
     let tid = me.tid();
-    // Get and remove robust list for this task
-    let head_addr = {
-        let mut table = TASKLIST.write();
-        if let Some(mut task) = table.view_mut(me) {
-            let addr = task.robust_list;
-            task.robust_list = 0;
-            (addr != 0).then_some(addr)
-        } else {
-            None
-        }
-    };
-
-    let Some(head_addr) = head_addr else {
+    // Atomically get and clear the robust list for this task
+    let Some(head_addr) = me.take_robust_list() else {
         // No robust list registered
         return;
     };
@@ -968,7 +918,7 @@ fn handle_futex_death(entry: u64, futex_offset: i64, tid: Tid, pi: bool, pending
         match crate::uaccess::cmpxchg_user_u32(futex_addr, uval, mval) {
             Ok(nval) if nval == uval => break uval,
             Ok(_) => {}
-            Err(crate::uaccess::UaccessError::Again) => crate::task::percpu::cond_resched(),
+            Err(crate::uaccess::UaccessError::Again) => crate::task::sched::cond_resched(),
             Err(_) => return,
         }
     };
@@ -1016,8 +966,7 @@ pub fn sys_futex(
     match op {
         FUTEX_WAIT => {
             // Relative timeout, always on CLOCK_MONOTONIC
-            let timeout = read_user_timeout(timeout)?;
-            let deadline = timeout.map(|ns| futex_clock_ns(false).saturating_add(ns));
+            let deadline = read_user_timeout(timeout, false, false)?;
             futex_wait(
                 uaddr,
                 val,
@@ -1036,7 +985,7 @@ pub fn sys_futex(
                 return Err(KernelError::InvalidArgument);
             }
             // Absolute timeout on CLOCK_MONOTONIC (or REALTIME if flagged)
-            let deadline = read_user_timeout(timeout)?;
+            let deadline = read_user_timeout(timeout, true, use_realtime)?;
             futex_wait(uaddr, val, deadline, use_realtime, val3, is_private)?;
             Ok(0)
         }
@@ -1167,7 +1116,7 @@ pub fn sys_futex_waitv(
     let use_realtime = clockid == CLOCK_REALTIME;
 
     // Parse timeout (absolute time)
-    let timeout_ns = read_user_timeout(timeout_ptr)?;
+    let timeout_ns = read_user_timeout(timeout_ptr, true, use_realtime)?;
 
     // Copy and validate waiters from userspace
     let mut entries: Vec<FutexWaitvEntry> = Vec::with_capacity(nr_futexes as usize);
@@ -1222,7 +1171,7 @@ fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
     let naddr = uaddr + 4;
     let mut node = get_user::<u32>(naddr)?;
     if node != FUTEX_NO_NODE {
-        return match crate::mm::numa::node_is_online(node) {
+        return match crate::mm::alloc::numa::node_is_online(node) {
             true => Ok(()),
             false => Err(KernelError::InvalidArgument),
         };
@@ -1231,7 +1180,7 @@ fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
         node = futex_mpol(uaddr)?;
     }
     if node == FUTEX_NO_NODE {
-        node = crate::mm::numa::current_cpu_node();
+        node = crate::mm::alloc::numa::current_cpu_node();
     }
     Ok(crate::uaccess::put_user::<u32>(naddr, node)?)
 }
@@ -1240,12 +1189,12 @@ fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
 /// MPOL_PREFERRED's node; MPOL_BIND and MPOL_PREFERRED_MANY name one
 /// only by a home node, which hk does not keep
 fn futex_mpol(uaddr: u64) -> KernelResult<u32> {
-    use crate::mm::mempolicy::MPOL_PREFERRED;
-    let mm = crate::task::percpu::current()
+    use crate::mm::vma::mempolicy::MPOL_PREFERRED;
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::BadAddress)?;
     let map = mm.mmap_read();
-    let pol = map.find_vma(uaddr).and_then(|v| v.mempolicy);
+    let pol = map.find_vma(uaddr).and_then(crate::mm::Vma::mempolicy);
     Ok(match pol {
         Some(p) if p.mode == MPOL_PREFERRED && p.nodes != 0 => p.nodes.trailing_zeros(),
         _ => FUTEX_NO_NODE,
@@ -1305,7 +1254,12 @@ fn futex_wait_multiple(
             }
         }
 
-        let why = futex_sleep(|| qs.iter().all(|q| q.queued()), timeout_ns, use_realtime);
+        let why = sleep_until_woken(
+            || qs.iter().any(|q| !q.queued()),
+            timeout_ns,
+            HrClock::from_realtime(use_realtime),
+            SleepState::Interruptible,
+        );
 
         // Dequeue from the futexes nobody woke us from; the first one a
         // waker dequeued is the result
@@ -1320,9 +1274,81 @@ fn futex_wait_multiple(
             return Ok(woken_index);
         }
         match why {
-            FutexSleep::Timeout => return Err(KernelError::TimedOut),
-            FutexSleep::Signal => return Err(KernelError::RestartSys),
-            FutexSleep::Woken => {}
+            WakeReason::Timeout => return Err(KernelError::TimedOut),
+            WakeReason::Signal => return Err(KernelError::RestartSys),
+            WakeReason::Woken => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::KTIME_MAX;
+    use crate::uaccess::UserMem;
+    use crate::util::pod::IntoBytes;
+
+    #[test]
+    fn futex_timeout_rejects_negative_tv_sec_and_bad_nsec() {
+        for absolute in [false, true] {
+            for realtime in [false, true] {
+                // Regression test: negative tv_sec MUST return EINVAL (never cast to u64!)
+                for bad_sec in [-1, -42, i64::MIN] {
+                    let bad = LinuxTimespec {
+                        tv_sec: bad_sec,
+                        tv_nsec: 0,
+                    };
+                    assert_eq!(
+                        parse_futex_timeout(bad, absolute, realtime),
+                        Err(KernelError::InvalidArgument)
+                    );
+                    let mem = UserMem::with(bad.as_bytes(), 0);
+                    assert_eq!(
+                        read_user_timeout(UserPtr::new(mem.addr()), absolute, realtime),
+                        Err(KernelError::InvalidArgument)
+                    );
+                }
+
+                // Negative or >= 1e9 tv_nsec MUST return EINVAL
+                for bad_nsec in [-1, i64::MIN, 1_000_000_000, i64::MAX] {
+                    let bad = LinuxTimespec {
+                        tv_sec: 0,
+                        tv_nsec: bad_nsec,
+                    };
+                    assert_eq!(
+                        parse_futex_timeout(bad, absolute, realtime),
+                        Err(KernelError::InvalidArgument)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn futex_timeout_valid_and_clamping() {
+        assert_eq!(read_user_timeout(UserPtr::new(0), false, false), Ok(None));
+        assert_eq!(read_user_timeout(UserPtr::new(0), true, true), Ok(None));
+
+        let ts = LinuxTimespec {
+            tv_sec: 5,
+            tv_nsec: 250_000_000,
+        };
+        assert_eq!(parse_futex_timeout(ts, true, false), Ok(5_250_000_000));
+        let mem = UserMem::with(ts.as_bytes(), 0);
+        assert_eq!(
+            read_user_timeout(UserPtr::new(mem.addr()), true, false),
+            Ok(Some(5_250_000_000))
+        );
+
+        let rel = parse_futex_timeout(ts, false, false).expect("valid relative timeout");
+        assert!(rel >= 5_250_000_000);
+
+        // Overflow clamps to KTIME_MAX
+        let huge = LinuxTimespec {
+            tv_sec: i64::MAX,
+            tv_nsec: 999_999_999,
+        };
+        assert_eq!(parse_futex_timeout(huge, true, false), Ok(KTIME_MAX));
+        assert_eq!(parse_futex_timeout(huge, false, false), Ok(KTIME_MAX));
     }
 }

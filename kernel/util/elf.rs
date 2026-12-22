@@ -49,9 +49,11 @@ pub const ET_EXEC: u16 = 2;
 pub const ET_DYN: u16 = 3;
 
 /// ELF machine: x86-64
+#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub const EM_X86_64: u16 = 62;
 
 /// ELF machine: aarch64
+#[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
 pub const EM_AARCH64: u16 = 183;
 
 /// Program header type: loadable segment
@@ -64,9 +66,11 @@ pub const PT_DYNAMIC: u32 = 2;
 pub const PT_INTERP: u32 = 3;
 
 /// Relocation type: R_X86_64_RELATIVE (adjust by base address)
+#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub const R_X86_64_RELATIVE: u32 = 8;
 
 /// Relocation type: R_AARCH64_RELATIVE (adjust by base address)
+#[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
 pub const R_AARCH64_RELATIVE: u32 = 1027; // 0x403
 
 /// Expected ELF machine type for current architecture
@@ -226,6 +230,7 @@ pub struct ElfExecutable {
     /// Requested program interpreter (PT_INTERP), without the NUL
     pub interp: Option<Vec<u8>>,
     /// Highest end of a loaded segment (before the PIE base)
+    #[cfg_attr(not(test), expect(dead_code, reason = "verified by unit tests"))]
     pub end: u64,
 }
 

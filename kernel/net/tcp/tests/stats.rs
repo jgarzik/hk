@@ -47,7 +47,7 @@ fn mib_timewait_paws_rejects() {
     let last = p.log.iter().rev().find(|l| !l.1).unwrap().2.clone();
     let (tsv, tse) = last.ts.unwrap();
     let old = Seg {
-        seq: tw.rcv_nxt.wrapping_sub(1),
+        seq: (tw.rcv_nxt - 1).raw(),
         ack: last.ack,
         flags: flags::ACK,
         wnd: last.wnd,
@@ -63,7 +63,7 @@ fn mib_timewait_paws_rejects() {
     // An in-window RST with an old timestamp is rejected until
     // TS.Recent is PAWS_MSL (60 s) old (Linux tcp_paws_reject)
     let rst = Seg {
-        seq: tw.rcv_nxt,
+        seq: tw.rcv_nxt.raw(),
         flags: flags::RST,
         ts: Some((tsv.wrapping_sub(1000), 0)),
         ..Default::default()

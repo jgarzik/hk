@@ -24,21 +24,32 @@ pub const PORT_TP: u8 = 0x00;
 pub const PORT_OTHER: u8 = 0xff;
 /// Autoneg constants (Linux `AUTONEG_*`)
 pub const AUTONEG_DISABLE: u8 = 0x00;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const AUTONEG_ENABLE: u8 = 0x01;
 /// Transceiver constants (Linux `XCVR_*`)
 pub const XCVR_INTERNAL: u8 = 0x00;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const XCVR_EXTERNAL: u8 = 0x01;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const XCVR_DUMMY1: u8 = 0x02;
 
 /// Link mode bit indices (Linux `enum ethtool_link_mode_bit_indices`)
 pub mod link_mode {
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const BIT_10BASE_T_HALF: u32 = 1 << 0;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const BIT_10BASE_T_FULL: u32 = 1 << 1;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const BIT_100BASE_T_HALF: u32 = 1 << 2;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const BIT_100BASE_T_FULL: u32 = 1 << 3;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const BIT_1000BASE_T_HALF: u32 = 1 << 4;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const BIT_1000BASE_T_FULL: u32 = 1 << 5;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const BIT_AUTONEG: u32 = 1 << 6;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const BIT_TP: u32 = 1 << 7;
 
     /// Number of u32 words in link mode bitmaps (Linux
@@ -171,7 +182,7 @@ impl Default for EthtoolInfo {
 }
 
 /// Feature names for `ETH_SS_FEATURES`
-pub use crate::net::features::NAMES as FEATURE_NAMES;
+pub use crate::net::core::features::NAMES as FEATURE_NAMES;
 
 /// Link mode names for indices 0..8 (`ETH_SS_LINK_MODES`, Linux
 /// `link_mode_names`)
@@ -242,7 +253,7 @@ pub fn get_link(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) -> Option<bool> {
     if !dev.is_up() {
         return Some(false);
     }
-    crate::net::link_watch::sync_dev(rtnl, dev);
+    crate::net::core::link_watch::sync_dev(rtnl, dev);
     Some(dev.carrier_ok())
 }
 
@@ -258,7 +269,12 @@ pub fn want_features(
 ) {
     if dev.features.want(rtnl, val, mask) {
         netlink::notify(rtnl, net, dev, netlink::Ntf::Features);
-        crate::net::netlink::rtnetlink::notify_link(net, dev, 0);
+        crate::net::rtnl::call_netdevice_notifiers(
+            rtnl,
+            net,
+            dev,
+            crate::net::rtnl::NetdevEvent::ChangeFeatures,
+        );
     }
 }
 

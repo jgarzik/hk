@@ -11,7 +11,7 @@ use super::entry;
 use super::lapic;
 use super::pic;
 use crate::arch::UserFrame;
-use crate::mm::fault::{Access, VmFault};
+use crate::mm::vma::fault::{Access, VmFault};
 use crate::signal::{Signal, Trap, TrapSet, si_code};
 use crate::uaccess::pagefault_disabled;
 use crate::{printk, printkln};
@@ -259,7 +259,7 @@ fn populate_idt(idt: &mut [IdtEntry; IDT_ENTRIES]) {
             GATE_INTERRUPT,
         );
 
-        // IPIs (mm::tlb shootdown, smp calls, remote wakeups)
+        // IPIs (mm::pgtable::tlb shootdown, smp calls, remote wakeups)
         idt[CALL_FUNCTION_VECTOR as usize]
             .set_handler(entry::call_function_ipi as *const () as u64, GATE_INTERRUPT);
         idt[RESCHEDULE_VECTOR as usize]
@@ -489,7 +489,7 @@ fn handle_exception(uframe: &UserFrame, vector: u64) {
             let bus = error_code & 8 != 0 || err == VmFault::Bus;
             enable();
             if err == VmFault::Oom {
-                crate::mm::fault::pagefault_out_of_memory();
+                crate::mm::vma::fault::pagefault_out_of_memory();
                 return;
             }
             let (sig, code) = if bus {
@@ -576,7 +576,7 @@ fn handle_exception(uframe: &UserFrame, vector: u64) {
     // With RSP itself there the page fault could not push its frame
     // either, so it became a double fault, running on its IST stack
     // (Linux exc_double_fault, handle_stack_overflow)
-    let guard = |a| crate::mm::vmstack::in_guard(a);
+    let guard = |a| crate::mm::alloc::vmstack::in_guard(a);
     if matches!(vector, 8 | 14) && (guard(cr2) || guard(rsp)) {
         let bad = if guard(rsp) { rsp } else { cr2 };
         panic!(
@@ -585,7 +585,7 @@ fn handle_exception(uframe: &UserFrame, vector: u64) {
             rip,
             rsp,
             cr2,
-            crate::task::percpu::current_tid()
+            crate::task::current::current_tid()
         );
     }
 
@@ -605,7 +605,7 @@ fn die(frame: &PtRegs, vector: u8, error_code: u64, cr2: u64) -> ! {
         vector,
         error_code,
         cpu,
-        crate::task::percpu::current_tid()
+        crate::task::current::current_tid()
     );
     printkln!(
         "RIP: {:#018x} CS: {:#x} RFLAGS: {:#x}",
@@ -733,7 +733,7 @@ fn frame_in(stack: &core::ops::Range<u64>, fp: u64) -> bool {
 /// The kernel stack `sp` is on: a `vmstack` stack's bounds, else (a
 /// boot stack) the 64 KiB above `sp`
 fn stack_of(sp: u64) -> core::ops::Range<u64> {
-    crate::mm::vmstack::bounds(sp).unwrap_or(sp..sp.saturating_add(0x10000))
+    crate::mm::alloc::vmstack::bounds(sp).unwrap_or(sp..sp.saturating_add(0x10000))
 }
 
 /// If `stack` is this CPU's IRQ stack: the stack it was entered from,
@@ -767,7 +767,7 @@ fn handle_page_fault(ec: u64, addr: u64) -> Result<(), VmFault> {
         _ => Access::Read,
     };
     let mm = crate::mm::current_mm().ok_or(VmFault::Segv)?;
-    crate::mm::fault::handle_mm_fault(&mm, addr, access)
+    crate::mm::vma::fault::handle_mm_fault(&mm, addr, access)
 }
 
 /// Call-function IPI vector (Linux CALL_FUNCTION_VECTOR)
@@ -869,7 +869,7 @@ fn handle_lapic_timer() {
     // Track interrupt nesting depth
     let Some(percpu) = super::percpu::try_current_cpu() else {
         // Per-CPU not set up yet: re-arm the one-shot timer, EOI
-        lapic::set_next_event(crate::task::percpu::TICK_NS);
+        lapic::set_next_event(crate::task::sched::TICK_NS);
         lapic::eoi();
         return;
     };
@@ -877,8 +877,7 @@ fn handle_lapic_timer() {
     super::percpu::irq_depth_enter();
 
     // This CPU's tick count: its only writer (a plain add; others read)
-    let t = percpu.ticks.load(Ordering::Relaxed);
-    percpu.ticks.store(t.wrapping_add(1), Ordering::Relaxed);
+    percpu.common.inc_ticks();
 
     // Update global timekeeper (only on CPU 0 to avoid contention)
     if percpu.id() == 0 {

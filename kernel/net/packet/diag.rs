@@ -127,7 +127,7 @@ impl PacketSock {
         r.put(nb, hdr.as_bytes(), |nb| {
             if want(SHOW_INFO) {
                 nb.put(PACKET_DIAG_INFO, self.diag_info().as_bytes())?;
-                nb.put_u32(PACKET_DIAG_UID, self.sk.cred.fsuid)?;
+                nb.put_u32(PACKET_DIAG_UID, self.sk.cred.fsuid.raw())?;
             }
             if want(SHOW_MCLIST) {
                 self.put_mclist(nb)?;
@@ -225,7 +225,7 @@ pub(crate) fn walk(
     emit: &mut dyn FnMut(&Arc<PacketSock>) -> bool,
 ) {
     loop {
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
         let mut b = Batch::<Arc<PacketSock>>::default();
         let mut n = 0;
         {

@@ -38,7 +38,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::sync::{IrqSpinlock, IrqSpinlockGuard, LockedCell};
-use crate::task::percpu::TICK_NS;
+use crate::task::sched::TICK_NS;
 use crate::util::list::{Link, List};
 
 /// A timer callback; the owner is reached through `data`
@@ -57,6 +57,15 @@ pub enum HrClock {
 }
 
 impl HrClock {
+    /// Select `Realtime` when `realtime` is true, else `Monotonic`.
+    pub const fn from_realtime(realtime: bool) -> Self {
+        if realtime {
+            HrClock::Realtime
+        } else {
+            HrClock::Monotonic
+        }
+    }
+
     /// The clock's time now, in ns
     pub fn now(self) -> u64 {
         match self {
@@ -210,12 +219,6 @@ impl HrTimer {
             reprogram(cpu);
         }
         was
-    }
-
-    /// Stop it if queued (Linux hrtimer_try_to_cancel without the
-    /// running check); true if it was pending
-    pub fn cancel(&self) -> bool {
-        self.lock_base().is_some_and(|(_, mut q)| q.detach(self))
     }
 
     /// Non-blocking cancel (Linux `hrtimer_try_to_cancel`): returns `None`
@@ -493,7 +496,7 @@ crate::percpu! {
 /// The tick: scheduler work, then the next tick (catching up from now
 /// if ticks were lost)
 fn tick_fire(t: &HrTimer) {
-    crate::task::percpu::scheduler_tick();
+    crate::task::sched::scheduler_tick();
     let now = crate::time::monotonic_ns();
     let mut next = t.expires().saturating_add(TICK_NS);
     if next <= now {
@@ -517,7 +520,7 @@ pub fn interrupt() {
     crate::sync::lockdep::irq_enter();
     crate::sync::rcu::clock_irq();
     if !crate::time::TIMEKEEPER.is_initialized() {
-        crate::task::percpu::scheduler_tick();
+        crate::task::sched::scheduler_tick();
         crate::arch::clockevent_next(TICK_NS);
         crate::sync::lockdep::irq_exit();
         return;
@@ -556,22 +559,86 @@ pub fn run_soft(cpu: u32) {
     reprogram(cpu);
 }
 
+/// Why [`sleep_until_woken`] returned.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WakeReason {
+    /// The caller's wakeup predicate returned `true`.
+    Woken,
+    /// A pending signal permitted by `state` interrupted the sleep.
+    Signal,
+    /// The optional deadline passed.
+    Timeout,
+}
+
+/// Sleep until `woken()` returns `true`, a signal permitted by `state`
+/// arrives, or `deadline` (absolute ns on `clock`) expires (`None` = no
+/// timeout).
+///
+/// Sets `state` before evaluating `woken()` on every iteration so a
+/// concurrent waker that updates the condition and wakes this task can never
+/// be missed. Always restores `SleepState::Running` before returning.
+pub fn sleep_until_woken(
+    mut woken: impl FnMut() -> bool,
+    deadline: Option<u64>,
+    clock: HrClock,
+    state: crate::task::sched::SleepState,
+) -> WakeReason {
+    use crate::task::sched::{SleepState, set_current_state};
+
+    let reason = loop {
+        // State first, then check `woken()`: pairs with the waker's Release
+        // store + try_to_wake_up (no missed wakeup).
+        set_current_state(state);
+        if woken() {
+            break WakeReason::Woken;
+        }
+        match state {
+            SleepState::Interruptible => {
+                // Run TIF_NOTIFY_SIGNAL task_work in-place without returning
+                // a spurious Signal; since running task_work resets state to
+                // Running, loop around to re-arm state and recheck `woken()`.
+                let me = crate::task::current::current();
+                if me.has_tif(crate::task::tif::NOTIFY_SIGNAL) && !me.sigpending() {
+                    set_current_state(SleepState::Running);
+                    crate::task::task_work::task_work_run();
+                    continue;
+                }
+                if me.sigpending() {
+                    break WakeReason::Signal;
+                }
+            }
+            SleepState::Killable => {
+                if crate::signal::fatal_signal_pending() {
+                    break WakeReason::Signal;
+                }
+            }
+            SleepState::Running | SleepState::Uninterruptible | SleepState::Dead => {}
+        }
+        if deadline.is_some_and(|d| clock.now() >= d) {
+            break WakeReason::Timeout;
+        }
+        schedule_hrtimeout(deadline, clock);
+    };
+    set_current_state(SleepState::Running);
+    reason
+}
+
 /// Sleep until woken or `deadline` ns on `clock` passes (Linux
 /// schedule_hrtimeout): the caller set its sleep state; true if the
 /// deadline passed. `None` sleeps until woken.
 pub fn schedule_hrtimeout(deadline: Option<u64>, clock: HrClock) -> bool {
     let Some(d) = deadline else {
-        crate::task::percpu::schedule();
+        crate::task::sched::schedule();
         return false;
     };
     if clock.now() >= d {
-        crate::task::percpu::set_current_state(crate::task::percpu::SleepState::Running);
+        crate::task::sched::set_current_state(crate::task::sched::SleepState::Running);
         return true;
     }
     let t = core::pin::pin!(HrTimer::new(wakeup_fire, HRTIMER_HARD));
-    t.set_data(&raw const *crate::task::percpu::current() as usize);
+    t.set_data(&raw const *crate::task::current::current() as usize);
     t.as_ref().start(d, clock);
-    crate::task::percpu::schedule();
+    crate::task::sched::schedule();
     t.cancel_sync();
     clock.now() >= d
 }
@@ -580,7 +647,7 @@ pub fn schedule_hrtimeout(deadline: Option<u64>, clock: HrClock) -> bool {
 fn wakeup_fire(t: &HrTimer) {
     // SAFETY: the sleeper, which cancels the timer before it returns
     let task = unsafe { &*(t.data() as *const crate::task::Task) };
-    crate::task::percpu::try_to_wake_up(task, crate::task::percpu::WakeMode::Any);
+    crate::task::sched::try_to_wake_up(task, crate::task::sched::WakeMode::Any);
 }
 
 /// The base `p` names (null: none)

@@ -328,26 +328,24 @@ fn invoke_transport_cmd(
 
 #[cfg(not(test))]
 mod ko {
-    use alloc::boxed::Box;
     use alloc::sync::Arc;
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicPtr, Ordering};
 
-    use hk_mod::dev::device_name_raw;
-    use hk_mod::drv_abi::{HkDevice, HkDriver, HkDriverOps};
+    use hk_mod::dev::DeviceRef;
     use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult, check};
     use hk_mod::sync::{Completion, ModuleOwner, SleepMutex, with_memalloc_noio};
     use hk_mod::work::{DelayedWork, HK_WQ_UNBOUND, Workqueue};
-    use hk_mod::{modparam_u32, try_arc, try_box};
+    use hk_mod::{modparam_u32, try_arc};
     use hk_scsi_abi::{
         HkScsiCmd, HkScsiCompletion, HkScsiHost, HkScsiHostOps, ModeSense, SCSI_DIR_FROM_DEV,
         SCSI_DIR_NONE, SCSI_DIR_TO_DEV, hk_scsi_host_add, hk_scsi_host_alloc, hk_scsi_host_put,
         hk_scsi_host_remove, hk_scsi_host_scan,
     };
     use hk_usb_abi::{
-        HkUsbIntf, HkUsbIntfInfo, SetupPacket, UsbDeviceId, UsbError, class, hk_usb_bulk_msg,
-        hk_usb_clear_halt, hk_usb_control_msg, hk_usb_driver_register, hk_usb_driver_unregister,
-        hk_usb_intf_from_device, hk_usb_intf_info, hk_usb_intf_put,
+        HkUsbIntf, HkUsbIntfInfo, SetupPacket, UsbDeviceId, UsbDriverOps, UsbDriverReg, UsbError,
+        class, hk_usb_bulk_msg, hk_usb_clear_halt, hk_usb_control_msg, hk_usb_intf_from_device,
+        hk_usb_intf_info, hk_usb_intf_put,
     };
 
     use super::{BotIo, UsbMscState, bulk_transport, invoke_transport_cmd};
@@ -560,7 +558,7 @@ mod ko {
 
     struct UsbStorage {
         device: Arc<UsbMscDevice>,
-        shost: *mut HkScsiHost,
+        shost: AtomicPtr<HkScsiHost>,
         /// The delayed scan, cancelled by the remove, then its queue: one
         /// for each device, so a disk that spins up delays no other
         scan: DelayedWork,
@@ -575,37 +573,13 @@ mod ko {
         }
     }
 
-    // SAFETY: `shost` is an owned `*mut HkScsiHost` managed exclusively by `UsbStorage`.
-    unsafe impl Send for UsbStorage {}
-    // SAFETY: driver core serializes `remove`.
-    unsafe impl Sync for UsbStorage {}
-
-    /// # Safety
-    /// Invoked by `usbcore.ko` when a BOT mass-storage interface binds.
-    unsafe extern "C" fn usb_storage_probe(
-        ctx: *mut c_void,
-        dev: *const HkDevice,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        // SAFETY: `ctx` is the live `ModuleOwner` the driver was registered with.
-        let owner = unsafe { &*ctx.cast::<ModuleOwner>() };
-        match usb_storage_probe_inner(owner, dev) {
-            Ok(b) => {
-                // SAFETY: `bound_out` is writable.
-                unsafe { *bound_out = Box::into_raw(b).cast::<c_void>() };
-                0
-            }
-            Err(e) => e,
-        }
-    }
-
     #[inline(never)]
     fn alloc_msc_host(
         owner: &ModuleOwner,
-        dev: *const HkDevice,
+        dev: &DeviceRef,
     ) -> ModResult<(Arc<UsbMscDevice>, *mut HkScsiHost)> {
         // SAFETY: `dev` is live during `probe`.
-        let intf_raw = unsafe { hk_usb_intf_from_device(dev) };
+        let intf_raw = unsafe { hk_usb_intf_from_device(dev.as_ptr()) };
         if intf_raw.is_null() {
             return Err(ENODEV);
         }
@@ -615,8 +589,7 @@ mod ko {
         if !unsafe { hk_usb_intf_info(intf.raw, &raw mut info) } {
             return Err(ENODEV);
         }
-        // SAFETY: `dev` is live.
-        let dname = unsafe { device_name_raw(dev) };
+        let dname = dev.name();
         if !info.has_bulk_eps {
             hk_mod::printkln!("usb-storage {}: no bulk endpoints", dname);
             return Err(ENODEV);
@@ -674,13 +647,10 @@ mod ko {
     }
 
     #[inline(never)]
-    fn usb_storage_probe_inner(
-        owner: &ModuleOwner,
-        dev: *const HkDevice,
-    ) -> ModResult<Box<UsbStorage>> {
+    fn usb_storage_probe_inner(owner: &ModuleOwner, dev: &DeviceRef) -> ModResult<UsbStorage> {
         let (msc_dev, shost) = alloc_msc_host(owner, dev)?;
         // SAFETY: `shost` and `dev` are live.
-        let add_rc = unsafe { hk_scsi_host_add(shost, dev) };
+        let add_rc = unsafe { hk_scsi_host_add(shost, dev.as_ptr()) };
         if add_rc != 0 {
             // SAFETY: release owned `shost`.
             unsafe { hk_scsi_host_put(shost) };
@@ -705,57 +675,46 @@ mod ko {
     }
 
     /// The bound state of the added host `shost`, its scan not queued yet
-    fn bind_host(device: Arc<UsbMscDevice>, shost: *mut HkScsiHost) -> ModResult<Box<UsbStorage>> {
+    fn bind_host(device: Arc<UsbMscDevice>, shost: *mut HkScsiHost) -> ModResult<UsbStorage> {
         let host = ScanHost(shost);
-        try_box(UsbStorage {
+        Ok(UsbStorage {
             device,
-            shost,
+            shost: AtomicPtr::new(shost),
             scan: DelayedWork::try_new(move || host.scan())?,
             wq: Workqueue::try_new("usb_stor_scan", HK_WQ_UNBOUND)?,
         })
     }
 
-    /// # Safety
-    /// Invoked on unbind/disconnect of a mass-storage interface.
-    unsafe extern "C" fn usb_storage_remove(bound: *mut c_void) {
-        if bound.is_null() {
-            return;
-        }
-        // SAFETY: `bound` is a live `UsbStorage` exclusively unbinding.
-        let b = unsafe { &mut *bound.cast::<UsbStorage>() };
-        // Linux quiesce_and_remove_host: a device that is gone gets no more
-        // commands or recovery delays, then the scan is cancelled or waited
-        // for. It takes no lock of this interface, whose lock we hold
-        if b.disconnected() {
-            b.device.disconnect();
-        }
-        b.wq.cancel_delayed_sync(&b.scan);
-        let shost = core::mem::replace(&mut b.shost, core::ptr::null_mut());
-        if !shost.is_null() {
-            // SAFETY: remove SCSI host first, then disconnect transport, then release host ref.
-            unsafe { hk_scsi_host_remove(shost) };
-            b.device.disconnect();
-            // SAFETY: releases our owned reference to `shost`.
-            unsafe { hk_scsi_host_put(shost) };
-        } else {
-            b.device.disconnect();
-        }
+    struct UsbStorageDriver {
+        owner: ModuleOwner,
     }
 
-    /// # Safety
-    /// Invoked once on `UsbStorage` drop.
-    unsafe extern "C" fn usb_storage_drop_bound(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` came from `Box::into_raw`.
-            unsafe { drop(Box::from_raw(bound.cast::<UsbStorage>())) };
-        }
-    }
+    impl UsbDriverOps for UsbStorageDriver {
+        type Bound = UsbStorage;
 
-    /// # Safety
-    /// Invoked once, when the driver is unregistered, with its `ModuleOwner`.
-    unsafe extern "C" fn usb_storage_drop_ctx(ctx: *mut c_void) {
-        // SAFETY: `ctx` came from `Box::into_raw` in `usb_storage_init`.
-        unsafe { drop(Box::from_raw(ctx.cast::<ModuleOwner>())) };
+        fn probe(&self, dev: &DeviceRef) -> ModResult<UsbStorage> {
+            usb_storage_probe_inner(&self.owner, dev)
+        }
+
+        fn remove(&self, b: &UsbStorage) {
+            // Linux quiesce_and_remove_host: a device that is gone gets no more
+            // commands or recovery delays, then the scan is cancelled or waited
+            // for. It takes no lock of this interface, whose lock we hold
+            if b.disconnected() {
+                b.device.disconnect();
+            }
+            b.wq.cancel_delayed_sync(&b.scan);
+            let shost = b.shost.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            if !shost.is_null() {
+                // SAFETY: remove SCSI host first, then disconnect transport, then release host ref.
+                unsafe { hk_scsi_host_remove(shost) };
+                b.device.disconnect();
+                // SAFETY: releases our owned reference to `shost`.
+                unsafe { hk_scsi_host_put(shost) };
+            } else {
+                b.device.disconnect();
+            }
+        }
     }
 
     static STORAGE_IDS: [UsbDeviceId; 1] = [UsbDeviceId::interface_info(
@@ -763,49 +722,28 @@ mod ko {
         USB_SC_SCSI,
         USB_PR_BULK,
     )];
-    static STORAGE_DRV: AtomicPtr<HkDriver> = AtomicPtr::new(core::ptr::null_mut());
 
-    extern "C" fn usb_storage_init() -> i32 {
-        let owner = match try_box(ModuleOwner::capture()) {
-            Ok(b) => b,
-            Err(e) => return e,
-        };
-        let ops = HkDriverOps {
-            ctx: Box::into_raw(owner).cast::<c_void>(),
-            probe: usb_storage_probe,
-            remove: Some(usb_storage_remove),
-            shutdown: None,
-            drop_bound: Some(usb_storage_drop_bound),
-            drop_ctx: Some(usb_storage_drop_ctx),
-        };
-        let name = b"usb-storage";
-        let mname = b"usb_storage";
-        // SAFETY: `STORAGE_IDS` is static; callbacks live until `usb_storage_exit`.
-        let drv = unsafe {
-            hk_usb_driver_register(
-                name.as_ptr(),
-                name.len(),
-                mname.as_ptr(),
-                mname.len(),
-                STORAGE_IDS.as_ptr(),
-                STORAGE_IDS.len(),
-                &raw const ops,
-            )
-        };
-        if drv.is_null() {
-            return ENOMEM;
-        }
-        STORAGE_DRV.store(drv, Ordering::Release);
-        0
+    struct UsbStorageMod {
+        drv: Option<UsbDriverReg>,
     }
 
-    extern "C" fn usb_storage_exit() {
-        let drv = STORAGE_DRV.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !drv.is_null() {
-            // SAFETY: `drv` was returned by `hk_usb_driver_register`.
-            unsafe { hk_usb_driver_unregister(drv) };
+    impl Drop for UsbStorageMod {
+        fn drop(&mut self) {
+            drop(self.drv.take());
+            hk_mod::printkln!("usb_storage: unloaded");
         }
-        hk_mod::printkln!("usb_storage: unloaded");
+    }
+
+    fn usb_storage_init() -> ModResult<UsbStorageMod> {
+        let drv = UsbDriverReg::register(
+            "usb-storage",
+            Some("usb_storage"),
+            &STORAGE_IDS,
+            UsbStorageDriver {
+                owner: ModuleOwner::capture(),
+            },
+        )?;
+        Ok(UsbStorageMod { drv: Some(drv) })
     }
 
     hk_mod::define_module! {
@@ -813,8 +751,8 @@ mod ko {
         license: "MIT",
         description: "USB Mass Storage (Bulk-Only Transport) driver",
         alias: "usb:v*p*d*dc*dsc*dp*ic08isc06ip50*",
+        state: UsbStorageMod,
         init: usb_storage_init,
-        exit: Some(usb_storage_exit),
     }
 }
 

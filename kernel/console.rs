@@ -13,14 +13,15 @@
 //! ## Locking
 //!
 //! `CONSOLE_REGISTRY` is an `IrqSpinlock` leaf beneath `printk::OUTPUT_LOCK`
-//! (order: `OUTPUT_LOCK` -> `PRINTK` -> `CONSOLE_REGISTRY` -> driver `write`).
+//! (order: `OUTPUT_LOCK` -> `kmsg::LOG` / `CONSOLE_REGISTRY` -> driver `write`;
+//! `kmsg::LOG` and `CONSOLE_REGISTRY` are never held simultaneously).
 //! Console I/O (`write`, `flush`, `kick`) always runs after releasing
 //! `CONSOLE_REGISTRY`.
 
 use crate::arch::{CurrentArch, EarlyConOps};
 use crate::cmdline::{self, ConsoleMatch};
 use crate::sync::IrqSpinlock;
-use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Maximum number of console drivers that can be registered
@@ -42,21 +43,48 @@ pub trait ConsoleDriver: Send + Sync {
     /// lock held), so it may queue work
     fn kick(&self) {}
 
-    /// The tty behind the console, if it is one (Linux console->device)
-    fn tty(&'static self) -> Option<&'static crate::tty::Tty> {
-        None
+    /// Whether this console is backed by a TTY device (may return `true`
+    /// during early boot before the heap-allocated `Arc<Tty>` is initialized).
+    fn has_tty(&self) -> bool {
+        self.tty().is_some()
     }
 
-    /// Dynamic or static tty reference behind the console (used for loadable
-    /// module ttys such as `ttyUSB0`).
-    fn tty_ref(&self) -> Option<crate::tty::TtyRef> {
+    /// The tty behind the console, if initialized (Linux `console->device`).
+    fn tty(&self) -> Option<Arc<crate::tty::Tty>> {
         None
     }
 }
 
-fn entry_tty(c: &'static dyn ConsoleDriver) -> Option<crate::tty::TtyRef> {
-    c.tty_ref()
-        .or_else(|| c.tty().map(crate::tty::TtyRef::Static))
+/// Either a static built-in console (usable before heap init with zero
+/// allocation) or a refcounted dynamically registered `.ko` console.
+#[derive(Clone)]
+enum ConsoleRef {
+    Static(&'static dyn ConsoleDriver),
+    Dynamic(Arc<dyn ConsoleDriver>),
+}
+
+impl ConsoleRef {
+    #[inline]
+    fn as_driver(&self) -> &dyn ConsoleDriver {
+        match self {
+            Self::Static(c) => *c,
+            Self::Dynamic(c) => &**c,
+        }
+    }
+
+    #[inline]
+    fn name(&self) -> &str {
+        self.as_driver().name()
+    }
+
+    #[inline]
+    fn has_tty(&self) -> bool {
+        self.as_driver().has_tty()
+    }
+
+    fn tty(&self) -> Option<Arc<crate::tty::Tty>> {
+        self.as_driver().tty()
+    }
 }
 
 bitflags::bitflags! {
@@ -75,11 +103,10 @@ bitflags::bitflags! {
 }
 
 /// Console registration entry
-#[derive(Clone, Copy)]
 struct ConsoleEntry {
-    console: Option<&'static dyn ConsoleDriver>,
+    console: Option<ConsoleRef>,
     flags: ConsoleFlags,
-    /// Per-console byte sequence cursor in `printk`'s ring buffer (Linux `con->seq`)
+    /// Per-console record sequence cursor in `kmsg::LOG` (Linux `con->seq`)
     seq: u64,
     /// True while `register_console` is replaying `CON_PRINTBUFFER` in chunks.
     /// Live `console_write_at` skips replaying entries so live writes never
@@ -109,7 +136,7 @@ struct RegisterOutcome {
     #[cfg(test)]
     replay_from: Option<u64>,
     replay_gen: Option<u64>,
-    boot_to_unregister: [Option<&'static str>; MAX_CONSOLES],
+    boot_to_unregister: [Option<ConsoleRef>; MAX_CONSOLES],
 }
 
 impl RegisterOutcome {
@@ -120,7 +147,7 @@ impl RegisterOutcome {
             #[cfg(test)]
             replay_from: None,
             replay_gen: None,
-            boot_to_unregister: [None; MAX_CONSOLES],
+            boot_to_unregister: [const { None }; MAX_CONSOLES],
         }
     }
 }
@@ -141,7 +168,7 @@ impl ConsoleRegistry {
     /// Create a new empty registry
     pub const fn new() -> Self {
         Self {
-            consoles: [ConsoleEntry::empty(); MAX_CONSOLES],
+            consoles: [const { ConsoleEntry::empty() }; MAX_CONSOLES],
             count: 0,
             registered: false,
             next_gen: 1,
@@ -160,7 +187,7 @@ impl ConsoleRegistry {
     /// - Return any `CON_BOOT` consoles to unregister unless `keep_bootcon`.
     fn register(
         &mut self,
-        console: &'static dyn ConsoleDriver,
+        console: ConsoleRef,
         req_flags: ConsoleFlags,
         match_res: ConsoleMatch,
         next_seq: u64,
@@ -170,7 +197,7 @@ impl ConsoleRegistry {
         let mut realcon_registered = false;
 
         for entry in &self.consoles[..self.count] {
-            if let Some(existing) = entry.console
+            if let Some(ref existing) = entry.console
                 && existing.name() == console.name()
             {
                 return RegisterOutcome::rejected();
@@ -196,13 +223,16 @@ impl ConsoleRegistry {
             ConsoleMatch::NoPreference => {
                 // Linux: enable by default if list is empty, head has no tty
                 // binding, or head is a CON_BOOT console
-                let head_has_tty =
-                    self.count > 0 && self.consoles[0].console.and_then(entry_tty).is_some();
+                let head_has_tty = self.count > 0
+                    && self.consoles[0]
+                        .console
+                        .as_ref()
+                        .is_some_and(ConsoleRef::has_tty);
                 let head_is_boot =
                     self.count > 0 && self.consoles[0].flags.contains(ConsoleFlags::BOOT);
                 if self.count == 0 || !head_has_tty || head_is_boot {
                     flags |= ConsoleFlags::ENABLED;
-                    if entry_tty(console).is_some() {
+                    if console.has_tty() {
                         flags |= ConsoleFlags::CONSDEV;
                     }
                 }
@@ -231,9 +261,9 @@ impl ConsoleRegistry {
         }
 
         let init_seq = if flags.contains(ConsoleFlags::PRINTBUFFER) {
-            // Start at 0 so the first `read_ring_line_from` detects ring overflow
-            // (`0 < oldest_seq`) and emits the overflow notice before clamping
-            // to `oldest_seq`.
+            // Start at 0 so the first `kmsg::read_console_record` detects ring
+            // overflow (`0 < first_seq`) and emits the overflow notice before
+            // clamping to `first_seq`.
             0
         } else {
             next_seq
@@ -242,6 +272,8 @@ impl ConsoleRegistry {
         let will_replay = flags.contains(ConsoleFlags::PRINTBUFFER) && init_seq < next_seq;
         let generation = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);
+
+        let became_primary = self.count == 0 || flags.contains(ConsoleFlags::CONSDEV);
 
         let entry = ConsoleEntry {
             console: Some(console),
@@ -260,14 +292,14 @@ impl ConsoleRegistry {
             // Only the new head keeps CON_CONSDEV
             self.consoles[0].flags.remove(ConsoleFlags::CONSDEV);
             for i in (0..self.count).rev() {
-                self.consoles[i + 1] = self.consoles[i];
+                self.consoles.swap(i, i + 1);
             }
             self.consoles[0] = entry;
             self.count += 1;
         } else {
             // Insert behind head (Linux hlist_add_behind_rcu)
             for i in (1..self.count).rev() {
-                self.consoles[i + 1] = self.consoles[i];
+                self.consoles.swap(i, i + 1);
             }
             self.consoles[1] = entry;
             self.count += 1;
@@ -275,13 +307,10 @@ impl ConsoleRegistry {
 
         self.registered = true;
 
-        let became_primary = self.consoles[0]
-            .console
-            .is_some_and(|c| c.name() == console.name());
         let boot_to_unregister = if bootcon_registered && is_real_consdev && !keep_bootcon {
-            self.boot_console_names()
+            self.boot_consoles()
         } else {
-            [None; MAX_CONSOLES]
+            [const { None }; MAX_CONSOLES]
         };
 
         RegisterOutcome {
@@ -300,7 +329,7 @@ impl ConsoleRegistry {
         for entry in &self.consoles[..self.count] {
             if entry.generation == generation
                 && entry.replaying
-                && let Some(c) = entry.console
+                && let Some(ref c) = entry.console
                 && c.name() == name
             {
                 return Some(entry.seq);
@@ -314,7 +343,7 @@ impl ConsoleRegistry {
     fn advance_replay(&mut self, name: &str, generation: u64, seq: u64, done: bool) -> bool {
         for entry in &mut self.consoles[..self.count] {
             if entry.generation == generation
-                && let Some(c) = entry.console
+                && let Some(ref c) = entry.console
                 && c.name() == name
             {
                 entry.seq = seq;
@@ -328,52 +357,38 @@ impl ConsoleRegistry {
     }
 
     /// Find a console by name
-    fn find(&self, name: &str) -> Option<&'static dyn ConsoleDriver> {
+    fn find(&self, name: &str) -> Option<ConsoleRef> {
         self.consoles[..self.count]
             .iter()
-            .find_map(|e| e.console.filter(|c| c.name() == name))
+            .find_map(|e| e.console.as_ref().filter(|c| c.name() == name).cloned())
     }
 
     /// Unregister a console driver by name (Linux `unregister_console_locked`).
     /// Promotes the new head to `CON_CONSDEV` if the removed head had it.
-    fn unregister(&mut self, name: &str) -> bool {
-        let mut removed_consdev = false;
-        let mut found = false;
-        let mut write_idx = 0;
-
-        for read_idx in 0..self.count {
-            if let Some(console) = self.consoles[read_idx].console
-                && console.name() == name
-            {
-                found = true;
-                removed_consdev = self.consoles[read_idx]
-                    .flags
-                    .contains(ConsoleFlags::CONSDEV);
-                continue;
-            }
-            if write_idx != read_idx {
-                self.consoles[write_idx] = self.consoles[read_idx];
-            }
-            write_idx += 1;
+    /// Returns the removed `ConsoleRef` so the caller can drop it outside
+    /// `CONSOLE_REGISTRY` and `OUTPUT_LOCK`.
+    fn unregister(&mut self, name: &str) -> Option<ConsoleRef> {
+        let pos = self.consoles[..self.count]
+            .iter()
+            .position(|e| e.console.as_ref().is_some_and(|c| c.name() == name))?;
+        let removed_consdev = self.consoles[pos].flags.contains(ConsoleFlags::CONSDEV);
+        let removed = self.consoles[pos].console.take();
+        for i in pos..self.count - 1 {
+            self.consoles.swap(i, i + 1);
         }
-
-        if found {
-            self.count = write_idx;
-            for entry in &mut self.consoles[write_idx..] {
-                *entry = ConsoleEntry::empty();
-            }
-            if self.count > 0 && removed_consdev {
-                self.consoles[0].flags |= ConsoleFlags::CONSDEV;
-            }
+        self.count -= 1;
+        self.consoles[self.count] = ConsoleEntry::empty();
+        if self.count > 0 && removed_consdev {
+            self.consoles[0].flags |= ConsoleFlags::CONSDEV;
         }
-
-        found
+        removed
     }
 
     /// Get the primary (`CON_CONSDEV`) console at head
-    pub fn primary(&self) -> Option<&'static dyn ConsoleDriver> {
+    #[cfg(test)]
+    fn primary(&self) -> Option<&dyn ConsoleDriver> {
         if self.count > 0 {
-            self.consoles[0].console
+            self.consoles[0].console.as_ref().map(ConsoleRef::as_driver)
         } else {
             None
         }
@@ -384,27 +399,27 @@ impl ConsoleRegistry {
         self.count > 0
     }
 
-    /// Collect names of all registered `CON_BOOT` consoles
-    fn boot_console_names(&self) -> [Option<&'static str>; MAX_CONSOLES] {
-        let mut names = [None; MAX_CONSOLES];
+    /// Collect all registered `CON_BOOT` consoles
+    fn boot_consoles(&self) -> [Option<ConsoleRef>; MAX_CONSOLES] {
+        let mut out = [const { None }; MAX_CONSOLES];
         let mut idx = 0;
         for entry in &self.consoles[..self.count] {
             if entry.flags.contains(ConsoleFlags::BOOT)
-                && let Some(console) = entry.console
+                && let Some(ref console) = entry.console
             {
-                names[idx] = Some(console.name());
+                out[idx] = Some(console.clone());
                 idx += 1;
             }
         }
-        names
+        out
     }
 
     /// Snapshot enabled consoles for writing outside the lock
-    pub fn enabled_consoles_snapshot(&self) -> [Option<&'static dyn ConsoleDriver>; MAX_CONSOLES] {
-        let mut snapshot = [None; MAX_CONSOLES];
+    fn enabled_consoles_snapshot(&self) -> [Option<ConsoleRef>; MAX_CONSOLES] {
+        let mut snapshot = [const { None }; MAX_CONSOLES];
         for (i, entry) in self.consoles.iter().take(self.count).enumerate() {
             if entry.flags.contains(ConsoleFlags::ENABLED) {
-                snapshot[i] = entry.console;
+                snapshot[i] = entry.console.clone();
             }
         }
         snapshot
@@ -419,14 +434,16 @@ impl ConsoleRegistry {
         &mut self,
         next_seq: u64,
         include_replaying: bool,
-    ) -> [Option<&'static dyn ConsoleDriver>; MAX_CONSOLES] {
-        let mut snapshot = [None; MAX_CONSOLES];
+    ) -> [Option<ConsoleRef>; MAX_CONSOLES] {
+        let mut snapshot = [const { None }; MAX_CONSOLES];
         for (i, entry) in self.consoles.iter_mut().take(self.count).enumerate() {
             if entry.flags.contains(ConsoleFlags::ENABLED)
                 && (!entry.replaying || include_replaying)
             {
-                entry.seq = next_seq;
-                snapshot[i] = entry.console;
+                if next_seq > entry.seq {
+                    entry.seq = next_seq;
+                }
+                snapshot[i] = entry.console.clone();
             }
         }
         snapshot
@@ -436,57 +453,65 @@ impl ConsoleRegistry {
 /// Global console registry
 static CONSOLE_REGISTRY: IrqSpinlock<ConsoleRegistry> = IrqSpinlock::new(ConsoleRegistry::new());
 
-/// Maximum bytes replayed per `OUTPUT_LOCK` hold (at most one line)
-const REPLAY_CHUNK_BYTES: usize = 128;
+/// Upper bound on bytes replayed in one `register_console` call before snapping
+/// to `kmsg::next_seq`, preventing livelock under a continuous concurrent
+/// printk flood.
+const REPLAY_MAX_BYTES: usize = crate::kmsg::LOG_BUF_LEN * 4;
 
-/// Replay missed `printk` ring bytes to `console` one line/chunk at a time,
-/// releasing `OUTPUT_LOCK` (and re-enabling IRQs) between chunks so slow
+/// Replay missed records from `kmsg::LOG` to `console` one record at a time,
+/// releasing `OUTPUT_LOCK` (and re-enabling IRQs) between records so slow
 /// consoles (e.g. 115200 baud UART, WC framebuffer scroll) cannot starve timer
 /// ticks, IPIs, or other CPUs' `printk` calls.
-fn replay_console(console: &'static dyn ConsoleDriver, replay_gen: u64) {
+fn replay_console(console: &ConsoleRef, replay_gen: u64) {
     enum Step {
         More(usize),
         Done,
     }
 
+    let drv = console.as_driver();
     let mut replayed_bytes = 0usize;
-    let mut chunk = [0u8; REPLAY_CHUNK_BYTES];
+    let mut hint: Option<(u64, usize)> = None;
 
     loop {
-        let step = crate::printk::with_output_lock(|| {
+        if crate::printk::oops_in_progress() {
+            break;
+        }
+        let step = crate::printk::with_output_lock_buf(|line_buf| {
             let Some(mut seq) = CONSOLE_REGISTRY
                 .lock()
-                .replay_cursor(console.name(), replay_gen)
+                .replay_cursor(drv.name(), replay_gen)
             else {
                 return Step::Done;
             };
 
-            if replayed_bytes >= crate::printk::REPLAY_MAX_BYTES {
-                let cur = crate::printk::next_seq();
-                console.write(b"\n*** printk replay throttled - some messages skipped ***\n");
+            let oops = crate::printk::oops_in_progress();
+            if replayed_bytes >= REPLAY_MAX_BYTES {
+                let cur = crate::kmsg::next_seq(oops).unwrap_or(seq);
+                drv.write(b"\n*** printk replay throttled - some messages skipped ***\n");
                 CONSOLE_REGISTRY
                     .lock()
-                    .advance_replay(console.name(), replay_gen, cur, true);
+                    .advance_replay(drv.name(), replay_gen, cur, true);
                 return Step::Done;
             }
 
-            let (n, dropped) = crate::printk::read_ring_line_from(&mut seq, &mut chunk);
+            let (rec, dropped) =
+                crate::kmsg::read_console_record(&mut seq, &mut hint, line_buf, oops);
             if dropped {
-                console.write(b"\n*** printk buffer overflow - some messages lost ***\n");
+                drv.write(b"\n*** printk buffer overflow - some messages lost ***\n");
             }
-            if n == 0 {
+            let Some(n) = rec else {
                 // Caught up atomically under OUTPUT_LOCK: clear `replaying`
                 // so the very next live `printk` delivers straight to `console`.
                 CONSOLE_REGISTRY
                     .lock()
-                    .advance_replay(console.name(), replay_gen, seq, true);
+                    .advance_replay(drv.name(), replay_gen, seq, true);
                 return Step::Done;
-            }
+            };
 
-            console.write(&chunk[..n]);
+            drv.write(&line_buf[..n]);
             if CONSOLE_REGISTRY
                 .lock()
-                .advance_replay(console.name(), replay_gen, seq, false)
+                .advance_replay(drv.name(), replay_gen, seq, false)
             {
                 Step::More(n)
             } else {
@@ -498,14 +523,14 @@ fn replay_console(console: &'static dyn ConsoleDriver, replay_gen: u64) {
             Some(Step::More(n)) => {
                 replayed_bytes += n;
                 // OUTPUT_LOCK is dropped and IRQs are restored; give pending
-                // interrupts and other CPUs a window before the next chunk.
+                // interrupts and other CPUs a window before the next record.
                 core::hint::spin_loop();
                 #[cfg(not(test))]
-                if crate::task::percpu::can_sleep()
+                if crate::task::sched::can_sleep()
                     && !crate::sync::in_atomic()
                     && !crate::sync::irqs_disabled()
                 {
-                    crate::task::percpu::cond_resched();
+                    crate::task::sched::cond_resched();
                 }
             }
             Some(Step::Done) | None => break,
@@ -513,40 +538,43 @@ fn replay_console(console: &'static dyn ConsoleDriver, replay_gen: u64) {
     }
 }
 
-/// Register a console driver globally (Linux `register_console`).
-///
-/// Selection and ordering follow `console=` / DT `stdout-path` rules:
-/// - Returns true if this console became the primary (`CON_CONSDEV`) console.
-/// - Replays missed `printk` buffer bytes in bounded line chunks if
-///   `CON_PRINTBUFFER` remains set, releasing `OUTPUT_LOCK` between chunks.
-/// - Automatically unregisters `CON_BOOT` consoles when a real `CON_CONSDEV`
-///   registers (unless `keep_bootcon` was passed).
-pub fn register_console(console: &'static dyn ConsoleDriver, flags: ConsoleFlags) -> bool {
+fn register_console_ref(console: ConsoleRef, flags: ConsoleFlags) -> bool {
     let match_res = cmdline::match_console(console.name());
     let keep = cmdline::keep_bootcon();
 
-    let outcome = crate::printk::with_output_lock(|| {
-        let next_seq = crate::printk::next_seq();
-        let outcome = CONSOLE_REGISTRY
-            .lock()
-            .register(console, flags, match_res, next_seq, keep);
+    let (outcome, removed_boots) = crate::printk::with_output_lock(|| {
+        let next_seq = crate::kmsg::next_seq(crate::printk::oops_in_progress()).unwrap_or(0);
+        let outcome =
+            CONSOLE_REGISTRY
+                .lock()
+                .register(console.clone(), flags, match_res, next_seq, keep);
 
         // Unregister superseded CON_BOOT consoles while still holding OUTPUT_LOCK
         // so no concurrent printk or IRQ sees both boot and real consoles enabled.
-        for name in outcome.boot_to_unregister.into_iter().flatten() {
-            let con = CONSOLE_REGISTRY.lock().find(name);
-            if let Some(c) = con {
-                c.flush();
+        // Return removed `ConsoleRef`s so any `Arc` drops happen outside locks.
+        let mut removed_boots: [Option<ConsoleRef>; MAX_CONSOLES] = [const { None }; MAX_CONSOLES];
+        let mut idx = 0;
+        for boot_con in outcome.boot_to_unregister.iter().flatten() {
+            boot_con.as_driver().flush();
+            if let Some(rem) = CONSOLE_REGISTRY.lock().unregister(boot_con.name()) {
+                removed_boots[idx] = Some(rem);
+                idx += 1;
             }
-            CONSOLE_REGISTRY.lock().unregister(name);
         }
 
-        outcome
+        (outcome, removed_boots)
     })
-    .unwrap_or_else(RegisterOutcome::rejected);
+    .unwrap_or_else(|| (RegisterOutcome::rejected(), [const { None }; MAX_CONSOLES]));
+
+    if removed_boots.iter().any(Option::is_some) {
+        while IN_TICK.load(Ordering::Acquire) != 0 {
+            core::hint::spin_loop();
+        }
+    }
+    drop(removed_boots);
 
     if let Some(replay_gen) = outcome.replay_gen {
-        replay_console(console, replay_gen);
+        replay_console(&console, replay_gen);
     }
 
     if outcome.registered {
@@ -556,72 +584,109 @@ pub fn register_console(console: &'static dyn ConsoleDriver, flags: ConsoleFlags
     outcome.became_primary
 }
 
+/// Register a static console driver globally (Linux `register_console`).
+/// Zero heap allocation — safe during early boot before the heap is initialized.
+pub fn register_console(console: &'static dyn ConsoleDriver, flags: ConsoleFlags) -> bool {
+    register_console_ref(ConsoleRef::Static(console), flags)
+}
+
 /// Active `tick()` invocations holding a console snapshot (drained before
-/// freeing a dynamically unregistered console).
+/// dropping a dynamically unregistered console's last `Arc`).
 static IN_TICK: AtomicUsize = AtomicUsize::new(0);
 
 /// Unregister a console driver by name (Linux `unregister_console`).
 /// Flushes the console before removal and notifies `console/active`.
 pub fn unregister_console(name: &str) -> bool {
-    let removed = crate::printk::with_output_lock(|| {
+    let res = crate::printk::with_output_lock(|| {
         let con = CONSOLE_REGISTRY.lock().find(name);
-        if let Some(c) = con {
-            c.flush();
+        if let Some(ref c) = con {
+            c.as_driver().flush();
         }
-        CONSOLE_REGISTRY.lock().unregister(name)
-    })
-    .unwrap_or(false);
+        let removed = CONSOLE_REGISTRY.lock().unregister(name);
+        (con, removed)
+    });
 
-    if removed {
-        // Wait for any in-flight `tick()` IRQ holding a snapshot pointer to finish.
+    let Some((con, removed)) = res else {
+        return false;
+    };
+    let was_removed = removed.is_some();
+    if was_removed {
+        // Wait for any in-flight `tick()` IRQ holding a snapshot to finish
+        // before dropping `removed` / `con`.
         while IN_TICK.load(Ordering::Acquire) != 0 {
             core::hint::spin_loop();
         }
         crate::tty::console_active_changed();
     }
-    removed
+    drop(con);
+    drop(removed);
+    was_removed
 }
 
-/// Register a heap-allocated console driver (for loadable `.ko` modules).
-/// Returns `(raw_ptr, became_primary)`. Pass `raw_ptr` to
-/// [`unregister_dynamic_console`] on teardown.
-pub fn register_dynamic_console(
-    console: Box<dyn ConsoleDriver>,
-    flags: ConsoleFlags,
-) -> (*const dyn ConsoleDriver, bool) {
-    let leaked: &'static dyn ConsoleDriver = Box::leak(console);
-    let became_primary = register_console(leaked, flags);
-    (core::ptr::from_ref(leaked), became_primary)
+/// RAII registration guard for a dynamically registered `.ko` console driver.
+/// Dropping the guard flushes and unregisters the console, waits for any
+/// in-flight `tick()` snapshot to finish, and drops the `Arc` outside all locks.
+pub struct ConsoleReg {
+    console: Option<Arc<dyn ConsoleDriver>>,
 }
 
-/// Unregister and free a console registered by [`register_dynamic_console`].
-///
-/// # Safety
-/// `ptr` must have been returned by [`register_dynamic_console`] and not yet
-/// freed.
-pub unsafe fn unregister_dynamic_console(ptr: *const dyn ConsoleDriver) {
-    // SAFETY: `ptr` is live until reclaimed below.
-    let name = unsafe { (*ptr).name() };
-    let res = crate::printk::with_output_lock(|| {
-        let con = CONSOLE_REGISTRY.lock().find(name);
-        if let Some(c) = con {
-            c.flush();
-        }
-        CONSOLE_REGISTRY.lock().unregister(name)
-    });
-    // Free `ptr` whenever `OUTPUT_LOCK` succeeded (whether `ptr` was removed
-    // from `CONSOLE_REGISTRY` or was never registered into it, e.g. a module
-    // tty not named on `console=`). During oops (`None`), leak rather than UAF.
-    if let Some(removed) = res {
-        if removed {
-            while IN_TICK.load(Ordering::Acquire) != 0 {
-                core::hint::spin_loop();
+impl Drop for ConsoleReg {
+    fn drop(&mut self) {
+        let Some(con) = self.console.take() else {
+            return;
+        };
+        let name = con.name();
+        let res = crate::printk::with_output_lock(|| {
+            let found = CONSOLE_REGISTRY.lock().find(name);
+            if let Some(ref c) = found {
+                c.as_driver().flush();
             }
-            crate::tty::console_active_changed();
+            let removed = CONSOLE_REGISTRY.lock().unregister(name);
+            (found, removed)
+        });
+        if let Some((found, removed)) = res {
+            if removed.is_some() {
+                while IN_TICK.load(Ordering::Acquire) != 0 {
+                    core::hint::spin_loop();
+                }
+                crate::tty::console_active_changed();
+            }
+            drop(found);
+            drop(removed);
         }
-        // SAFETY: `ptr` is no longer in `CONSOLE_REGISTRY` and any in-flight
-        // `tick()` snapshot has drained.
-        unsafe { drop(Box::from_raw(ptr.cast_mut())) };
+        drop(con);
+    }
+}
+
+/// Register a dynamically allocated console driver (for loadable `.ko` modules).
+/// Returns `(guard, became_primary)`; dropping `guard` unregisters the console.
+pub fn register_dynamic_console(
+    console: Arc<dyn ConsoleDriver>,
+    flags: ConsoleFlags,
+) -> (ConsoleReg, bool) {
+    let became_primary = register_console_ref(ConsoleRef::Dynamic(console.clone()), flags);
+    (
+        ConsoleReg {
+            console: Some(console),
+        },
+        became_primary,
+    )
+}
+
+/// Lock-free panic-path flush hook registered by the VT console subsystem so
+/// `console.rs` and `printk.rs` have no direct dependency on `tty::vt`.
+static PANIC_FLUSH: spin::Once<fn(&[u8])> = spin::Once::new();
+
+/// Register a lock-free panic-path flush handler (called once during console
+/// bring-up, e.g. by `tty::vt::con_init`).
+pub fn register_panic_flush(f: fn(&[u8])) {
+    PANIC_FLUSH.call_once(|| f);
+}
+
+/// Invoke the registered panic-path flush handler, if any. Wait-free.
+pub(crate) fn panic_flush(data: &[u8]) {
+    if let Some(f) = PANIC_FLUSH.get() {
+        f(data);
     }
 }
 
@@ -635,7 +700,7 @@ pub(crate) fn console_write_at(data: &[u8], next_seq: u64) {
             // by tick()/proc_consoles()/etc.; never block on it during oops.
             let Some(reg) = CONSOLE_REGISTRY.try_lock() else {
                 CurrentArch::early_write(data);
-                crate::tty::vt::console::console_flush_on_panic(data);
+                panic_flush(data);
                 return;
             };
             reg
@@ -652,8 +717,30 @@ pub(crate) fn console_write_at(data: &[u8], next_seq: u64) {
         registry.snapshot_and_advance(next_seq, oops)
     };
 
-    for console in snapshot.into_iter().flatten() {
-        console.write(data);
+    for console in snapshot.iter().flatten() {
+        console.as_driver().write(data);
+    }
+}
+
+/// Panic-path raw write when `kmsg::LOG` could not be locked: emits directly
+/// to enabled consoles without mutating `seq`, falling back to direct early
+/// UART + `panic_flush` if `CONSOLE_REGISTRY` is contended or empty.
+pub(crate) fn console_write_oops_raw(data: &[u8]) {
+    let snapshot = {
+        let Some(registry) = CONSOLE_REGISTRY.try_lock() else {
+            CurrentArch::early_write(data);
+            panic_flush(data);
+            return;
+        };
+        if !registry.has_console() {
+            CurrentArch::early_write(data);
+            return;
+        }
+        registry.enabled_consoles_snapshot()
+    };
+
+    for console in snapshot.iter().flatten() {
+        console.as_driver().write(data);
     }
 }
 
@@ -678,23 +765,23 @@ pub fn tick() {
     }
     IN_TICK.fetch_add(1, Ordering::AcqRel);
     let snapshot = CONSOLE_REGISTRY.lock().enabled_consoles_snapshot();
-    for console in snapshot.into_iter().flatten() {
-        console.kick();
+    for console in snapshot.iter().flatten() {
+        console.as_driver().kick();
     }
+    drop(snapshot);
     IN_TICK.fetch_sub(1, Ordering::Release);
 }
 
 /// The ttys of the enabled consoles, in `CON_CONSDEV`-first list order
 /// (Linux `show_cons_active` reverses this so the preferred console is last).
-pub fn console_ttys() -> [Option<crate::tty::TtyRef>; MAX_CONSOLES] {
-    let reg = CONSOLE_REGISTRY.lock();
+pub fn console_ttys() -> [Option<Arc<crate::tty::Tty>>; MAX_CONSOLES] {
+    // Snapshot under `CONSOLE_REGISTRY` and drop the IRQ spinlock before
+    // calling `.tty()`, which may allocate lazily (e.g. `VtConsole::tty`).
+    let snapshot = CONSOLE_REGISTRY.lock().enabled_consoles_snapshot();
     let mut out = [const { None }; MAX_CONSOLES];
     let mut idx = 0;
-    for entry in reg.consoles.iter().take(reg.count) {
-        if entry.flags.contains(ConsoleFlags::ENABLED)
-            && let Some(c) = entry.console
-            && let Some(tty) = entry_tty(c)
-        {
+    for c in snapshot.iter().flatten() {
+        if let Some(tty) = c.tty() {
             out[idx] = Some(tty);
             idx += 1;
         }
@@ -704,36 +791,9 @@ pub fn console_ttys() -> [Option<crate::tty::TtyRef>; MAX_CONSOLES] {
 
 /// The tty of the first enabled console with a tty binding: `/dev/console`'s
 /// target (Linux `console_device`).
-pub fn console_device() -> Option<crate::tty::TtyRef> {
-    let reg = CONSOLE_REGISTRY.lock();
-    for entry in reg.consoles.iter().take(reg.count) {
-        if entry.flags.contains(ConsoleFlags::ENABLED)
-            && let Some(c) = entry.console
-            && let Some(tty) = entry_tty(c)
-        {
-            return Some(tty);
-        }
-    }
-    None
-}
-
-/// Alias for [`console_device`]
-pub fn console_tty() -> Option<crate::tty::TtyRef> {
-    console_device()
-}
-
-/// Check if any consoles are registered
-pub fn has_console() -> bool {
-    CONSOLE_REGISTRY.lock().has_console()
-}
-
-/// Get primary console name (if any); owned copy so dynamic console
-/// unregistration cannot leave a dangling `&'static str`.
-pub fn primary_console_name() -> Option<alloc::string::String> {
-    CONSOLE_REGISTRY
-        .lock()
-        .primary()
-        .map(|c| alloc::string::String::from(c.name()))
+pub fn console_device() -> Option<Arc<crate::tty::Tty>> {
+    let snapshot = CONSOLE_REGISTRY.lock().enabled_consoles_snapshot();
+    snapshot.into_iter().flatten().find_map(|c| c.tty())
 }
 
 /// Early boot console (`CON_BOOT`) registered only when `earlycon` or
@@ -778,38 +838,22 @@ pub fn init_null_console() {
 /// Format `/proc/consoles` (Linux fs/proc/consoles.c `show_console_dev`)
 pub fn proc_consoles() -> alloc::vec::Vec<u8> {
     use core::fmt::Write;
-    #[derive(Clone, Copy)]
-    struct Snap {
-        name: [u8; 32],
-        name_len: usize,
-        flags: ConsoleFlags,
-        dev: Option<crate::fs::chardev::DevId>,
-    }
-    let mut snap: [Option<Snap>; MAX_CONSOLES] = [None; MAX_CONSOLES];
+    let mut snap: [Option<(ConsoleRef, ConsoleFlags)>; MAX_CONSOLES] =
+        [const { None }; MAX_CONSOLES];
     let mut n = 0usize;
     {
         let reg = CONSOLE_REGISTRY.lock();
         for entry in &reg.consoles[..reg.count] {
-            if let Some(con) = entry.console {
-                let bytes = con.name().as_bytes();
-                let mut name = [0u8; 32];
-                let name_len = bytes.len().min(name.len());
-                name[..name_len].copy_from_slice(&bytes[..name_len]);
-                snap[n] = Some(Snap {
-                    name,
-                    name_len,
-                    flags: entry.flags,
-                    dev: entry_tty(con).map(|t| t.dev()),
-                });
+            if let Some(ref con) = entry.console {
+                snap[n] = Some((con.clone(), entry.flags));
                 n += 1;
             }
         }
     }
     let mut out = alloc::string::String::new();
-    for item in snap[..n].iter().flatten() {
-        let name = core::str::from_utf8(&item.name[..item.name_len]).unwrap_or("?");
-        let flags = item.flags;
-        let dev = item.dev;
+    for (con, flags) in snap[..n].iter().flatten() {
+        let name = con.name();
+        let dev = con.tty().map(|t| t.dev());
         let f_en = if flags.contains(ConsoleFlags::ENABLED) {
             'E'
         } else {

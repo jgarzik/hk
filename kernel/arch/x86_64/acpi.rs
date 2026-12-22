@@ -14,7 +14,7 @@
 use crate::arch::PowerInfo;
 use crate::hw::acpi::aml::{self, SleepType};
 use crate::hw::acpi::hw::{PmRegs, ResetReg, Space};
-use crate::mm::ioremap::{ioremap, iounmap};
+use crate::mm::pgtable::ioremap::{ioremap, iounmap};
 use crate::util::error::KernelError;
 use alloc::vec::Vec;
 
@@ -794,7 +794,7 @@ fn srat_entry_pxm(e: &[u8]) -> Option<u32> {
 /// SRAT, returns Ok(false) and caller should use single-node fallback. An
 /// unusable SRAT is an error, its reason logged here.
 pub fn init_numa_topology() -> Result<bool, KernelError> {
-    use crate::mm::numa::{LOCAL_DISTANCE, MAX_NUMA_NODES, NUMA_TOPOLOGY, REMOTE_DISTANCE};
+    use crate::mm::alloc::numa::{LOCAL_DISTANCE, MAX_NUMA_NODES, NUMA_TOPOLOGY, REMOTE_DISTANCE};
 
     // No RSDP is no SRAT: one node (parse_acpi reports it)
     let Some(RootTable {
@@ -885,7 +885,7 @@ fn srat_body(t: &[u8]) -> Result<&[u8], KernelError> {
 /// Fill NUMA_TOPOLOGY from a SRAT (`t`: the whole table); NotFound when
 /// it has no usable node (Linux acpi_numa_init: -ENOENT)
 fn parse_srat(t: &[u8]) -> Result<(), KernelError> {
-    use crate::mm::numa::{MAX_NUMA_NODES, NUMA_TOPOLOGY, NumaNode};
+    use crate::mm::alloc::numa::{MAX_NUMA_NODES, NUMA_TOPOLOGY, NumaNode};
 
     let entries = srat_body(t)?;
     let mut topology = NUMA_TOPOLOGY.lock();
@@ -970,7 +970,7 @@ fn parse_srat(t: &[u8]) -> Result<(), KernelError> {
 
 /// Parse SLIT table for inter-node distance matrix
 fn parse_slit_mapped(slit_phys: u64) -> Result<(), KernelError> {
-    use crate::mm::numa::NUMA_TOPOLOGY;
+    use crate::mm::alloc::numa::NUMA_TOPOLOGY;
 
     // SAFETY: `map_acpi_table` maps the SLIT table for its full declared
     // length; all reads are unaligned and bounds-checked against `slit_length`.

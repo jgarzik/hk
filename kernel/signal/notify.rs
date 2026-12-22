@@ -17,9 +17,9 @@ fn chld_info(
     ns: &crate::ns::PidNamespace,
 ) -> Option<SigInfo> {
     let v = table.view(t)?;
-    let uid = v.cred_arc().uid;
+    let uid = v.cred_arc().uid.raw();
     // Raw samples (Linux task_cputime)
-    let c = crate::task::cputime::task_cputime(v.task);
+    let c = crate::task::sched::cputime::task_cputime(v.task);
     let (utime, stime) = (c.utime, c.stime);
     let fields = SigFields::Chld {
         pid: crate::task::pid::nr_ns(t.tid(), ns) as i32,
@@ -310,7 +310,7 @@ pub fn notify(table: &GlobalTaskTable, z: Zombie) -> Told {
 /// status, and its CPU times with its group's exited threads
 fn chld_notice(table: &GlobalTaskTable, tid: Tid, ns: &crate::ns::PidNamespace) -> Option<SigInfo> {
     let t = table.get(tid)?;
-    let crate::task::TaskState::Zombie(own) = t.state() else {
+    let crate::task::ExitState::Zombie(own) = t.exit_state() else {
         return None;
     };
     let status = match t.task.cpu_group().map(|s| s.group_exit()) {
@@ -319,7 +319,7 @@ fn chld_notice(table: &GlobalTaskTable, tid: Tid, ns: &crate::ns::PidNamespace) 
     };
     // Its raw samples and its group's exited threads' (Linux
     // do_notify_parent: task_cputime + signal->utime/stime)
-    let mut c = crate::task::cputime::task_cputime(t.task);
+    let mut c = crate::task::sched::cputime::task_cputime(t.task);
     if let Some(s) = t.task.cpu_group() {
         c = c + s.dead_times(table);
     }
@@ -327,7 +327,7 @@ fn chld_notice(table: &GlobalTaskTable, tid: Tid, ns: &crate::ns::PidNamespace) 
     let (code, st) = chld_code(status);
     let fields = SigFields::Chld {
         pid: crate::task::pid::nr_ns(tid, ns) as i32,
-        uid: t.cred_arc().uid,
+        uid: t.cred_arc().uid.raw(),
         status: st,
         utime: crate::time::ns_to_clock_t(utime) as i64,
         stime: crate::time::ns_to_clock_t(stime) as i64,

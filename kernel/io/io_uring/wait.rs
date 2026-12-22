@@ -15,10 +15,12 @@ use core::sync::atomic::Ordering;
 use super::IoRing;
 use super::abi::IORING_ENTER_EXT_ARG;
 use crate::sync::waitqueue::WaitEntry;
-use crate::task::percpu::{SleepState, current, set_current_state};
+use crate::task::current::current;
+use crate::task::sched::{SleepState, set_current_state};
 use crate::task::task_work::task_work_run;
 use crate::time::hrtimer::{HrClock, schedule_hrtimeout};
-use crate::uaccess::copy_val_from_user;
+use crate::time::uapi::LinuxTimespec;
+use crate::uaccess::{UserPtr, copy_val_from_user};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kmem::KVec;
 
@@ -63,22 +65,12 @@ pub fn get_ext_arg(flags: u32, argp: u64, argsz: usize) -> KernelResult<ExtArg> 
         return Err(KernelError::InvalidArgument);
     }
     let a: GeteventsArg = copy_val_from_user(argp)?;
-    let ts = match a.ts {
-        0 => None,
-        p => Some(timespec_ns(copy_val_from_user::<[i64; 2]>(p)?)),
-    };
+    let ts = LinuxTimespec::read_user_opt(UserPtr::new(a.ts))?.map(|t| t.to_ktime_clamped());
     Ok(ExtArg {
         sig: a.sigmask,
         sigsz: u64::from(a.sigmask_sz),
         ts,
     })
-}
-
-/// A __kernel_timespec as ns, unvalidated as Linux's
-/// timespec64_to_ktime: negative is 0 (already due), huge saturates
-fn timespec_ns([sec, nsec]: [i64; 2]) -> u64 {
-    let ns = i128::from(sec) * 1_000_000_000 + i128::from(nsec);
-    ns.clamp(0, i128::from(u64::MAX)) as u64
 }
 
 impl IoRing {
@@ -92,6 +84,7 @@ impl IoRing {
     pub fn cq_wait(&self, min: u32, ext: &ExtArg, consume_drop: bool) -> KernelResult<()> {
         let min = min.min(self.rings.cq_entries());
         task_work_run();
+        super::timeout::reap_done_timeouts(self);
         self.flush_overflow();
         if self.cq_events() >= min {
             return Ok(());

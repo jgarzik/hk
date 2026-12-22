@@ -35,7 +35,7 @@
 //! mapping are its owner's until `unmap`.
 
 use super::dma::DmaDirection;
-use crate::mm::memblock::MEMBLOCK;
+use crate::mm::alloc::memblock::MEMBLOCK;
 use crate::sync::IrqSpinlock;
 use crate::util::error::KernelError;
 use crate::util::kmem::KVec;

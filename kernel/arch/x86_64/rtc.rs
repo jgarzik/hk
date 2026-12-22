@@ -111,17 +111,15 @@ pub fn read_rtc() -> i64 {
 
     // A time the clock cannot hold starts the system at 0 (Linux
     // rtc_valid_tm, then mach_get_cmos_time)
-    let (month, day, hour, min, sec) = (
+    crate::time::rtc::ymd_hms_to_unix(
+        year_full,
         i64::from(month),
         i64::from(day),
         i64::from(hour),
         i64::from(min),
         i64::from(sec),
-    );
-    if !valid(year_full, month, day, hour, min, sec) {
-        return 0;
-    }
-    date_to_unix(year_full, month, day, hour, min, sec)
+    )
+    .unwrap_or(0)
 }
 
 /// A 12-hour clock's hour in 24 hours: 12 AM is 0, 12 PM is 12
@@ -129,69 +127,35 @@ fn hour12(hour: u8, pm: bool) -> u8 {
     hour % 12 + if pm { 12 } else { 0 }
 }
 
-/// A real date and time (Linux rtc_valid_tm; month 1-based here)
-fn valid(year: i64, month: i64, day: i64, hour: i64, min: i64, sec: i64) -> bool {
-    const DAYS_IN_MONTH: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if !(1..=12).contains(&month) || year < 1970 {
-        return false;
-    }
-    let mdays = DAYS_IN_MONTH[(month - 1) as usize] + i64::from(month == 2 && is_leap_year(year));
-    (1..=mdays).contains(&day) && hour < 24 && min < 60 && sec < 60 && hour >= 0
-}
-
-/// Convert date/time to Unix timestamp (seconds since 1970-01-01 00:00:00 UTC)
-fn date_to_unix(year: i64, month: i64, day: i64, hour: i64, min: i64, sec: i64) -> i64 {
-    // Days in each month (non-leap year)
-    const DAYS_IN_MONTH: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-
-    let mut days = 0i64;
-
-    // Count days from 1970 to year-1
-    for y in 1970..year {
-        days += if is_leap_year(y) { 366 } else { 365 };
-    }
-
-    // Count days from January to month-1 in the current year
-    for m in 1..month {
-        days += DAYS_IN_MONTH[(m - 1) as usize];
-        // Add leap day if February and leap year
-        if m == 2 && is_leap_year(year) {
-            days += 1;
-        }
-    }
-
-    // Add days in current month (day is 1-indexed)
-    days += day - 1;
-
-    // Convert to seconds and add time
-    days * 86400 + hour * 3600 + min * 60 + sec
-}
-
-/// Check if a year is a leap year
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
 /// Platform driver exposing the x86 CMOS RTC via `/sys/class/rtc/rtc0` and
 /// `/dev/rtc0` (Linux `rtc_cmos`).
-pub static RTC_CMOS_DRIVER: crate::base::Driver = crate::base::Driver::new(
-    "rtc_cmos",
-    &crate::base::platform::PLATFORM_BUS,
-    None,
-    &crate::base::platform::Names(&["rtc_cmos"]),
-    rtc_cmos_probe,
-);
+static RTC_CMOS_DRIVER: spin::Once<crate::base::DriverReg> = spin::Once::new();
+
+/// Register the built-in `rtc_cmos` platform driver.
+pub fn register_rtc_cmos_driver() {
+    RTC_CMOS_DRIVER.call_once(|| {
+        crate::base::Driver::register(
+            "rtc_cmos",
+            crate::base::platform::platform_bus().clone(),
+            None,
+            crate::util::kalloc::arc_nofail(crate::base::platform::Names(&["rtc_cmos"])),
+            crate::util::kalloc::box_nofail(crate::base::FnDriverOps(rtc_cmos_probe)),
+            None,
+        )
+        .expect("rtc_cmos driver")
+    });
+}
 
 struct CmosRtcOps;
 
-impl crate::hw::rtc::RtcOps for CmosRtcOps {
+impl crate::time::rtc::RtcOps for CmosRtcOps {
     fn read_time(&self) -> Result<i64, crate::util::error::KernelError> {
         Ok(read_rtc())
     }
 }
 
 struct CmosRtcBound {
-    rtc: crate::hw::rtc::RtcDevice,
+    rtc: crate::time::rtc::RtcDevice,
 }
 
 impl crate::base::Bound for CmosRtcBound {
@@ -209,7 +173,7 @@ fn rtc_cmos_probe(
 ) -> Result<alloc::boxed::Box<dyn crate::base::Bound>, crate::util::error::KernelError> {
     let slot = crate::util::kalloc::try_box(core::mem::MaybeUninit::<CmosRtcBound>::uninit())?;
     let ops = crate::util::kalloc::try_arc(CmosRtcOps)?;
-    let rtc = crate::hw::rtc::rtc_device_register(dev, "rtc_cmos", ops)?;
+    let rtc = crate::time::rtc::rtc_device_register(dev, "rtc_cmos", ops)?;
     Ok(alloc::boxed::Box::write(slot, CmosRtcBound { rtc }))
 }
 
@@ -223,15 +187,5 @@ mod tests {
         assert_eq!(hour12(12, true), 12);
         assert_eq!(hour12(1, true), 13);
         assert_eq!(hour12(11, false), 11);
-        assert!(valid(2026, 2, 28, 23, 59, 59));
-        assert!(!valid(2026, 2, 29, 0, 0, 0));
-        assert!(valid(2028, 2, 29, 0, 0, 0));
-        assert!(!valid(2026, 13, 1, 0, 0, 0));
-        assert!(!valid(2026, 14, 1, 0, 0, 0));
-        assert!(!valid(2026, 0, 1, 0, 0, 0));
-        assert!(!valid(2026, 1, 32, 0, 0, 0));
-        assert!(!valid(2026, 1, 1, 24, 0, 0));
-        assert_eq!(date_to_unix(1970, 1, 1, 0, 0, 0), 0);
-        assert_eq!(date_to_unix(2000, 3, 1, 0, 0, 0), 951_868_800);
     }
 }

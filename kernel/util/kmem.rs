@@ -4,7 +4,7 @@
 //! meet panics). A buffer whose size comes from outside the kernel must
 //! therefore grow through a fallible path that returns
 //! [`KernelError::OutOfMemory`] (ENOMEM), as Linux's kvmalloc callers
-//! do. The heap serves large blocks from `mm::vmalloc` (kvmalloc), up
+//! do. The heap serves large blocks from `mm::alloc::vmalloc` (kvmalloc), up
 //! to [`MAX_KMALLOC`], Linux kvmalloc's INT_MAX.
 //!
 //! - [`try_vec`] allocates a filled buffer of a known size.
@@ -37,9 +37,9 @@ fn fits<T>(count: usize) -> Result<usize, KernelError> {
 }
 
 /// An allocation is about to be made: ENOMEM if fault injection picked
-/// it (`mm::fault_inject`)
+/// it (`mm::alloc::fault_inject`)
 pub(crate) fn inject() -> Result<(), KernelError> {
-    if crate::mm::fault_inject::should_failslab() {
+    if crate::mm::alloc::fault_inject::should_failslab() {
         return Err(KernelError::OutOfMemory);
     }
     Ok(())
@@ -324,7 +324,7 @@ impl<T> KDeque<T> {
     pub fn try_push_back_gfp(
         &mut self,
         v: T,
-        gfp: crate::mm::page_alloc::Gfp,
+        gfp: crate::mm::alloc::page_alloc::Gfp,
     ) -> Result<(), KernelError> {
         crate::util::kalloc::with_gfp(gfp, || self.try_push_back(v))
     }
@@ -337,24 +337,12 @@ impl<T> KDeque<T> {
         self.0.front()
     }
 
-    pub fn front_mut(&mut self) -> Option<&mut T> {
-        self.0.front_mut()
-    }
-
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
-    }
-
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    pub fn iter(&self) -> alloc::collections::vec_deque::Iter<'_, T> {
-        self.0.iter()
     }
 }
 

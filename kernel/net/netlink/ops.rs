@@ -146,7 +146,7 @@ impl ProtoOps for NlSock {
 
     /// connect(2): AF_UNSPEC disconnects
     fn connect(&self, a: &[u8], _nonblock: bool) -> Result<(), KernelError> {
-        if crate::net::af_inet::sa_family(a)? == AF_UNSPEC {
+        if crate::net::inet::af_inet::sa_family(a)? == AF_UNSPEC {
             self.disconnect();
             return Ok(());
         }

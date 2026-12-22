@@ -25,8 +25,6 @@ pub enum Summed {
     /// Nothing: complete when sent, to be verified when received
     #[default]
     None,
-    /// The receiving device found it right
-    Unnecessary,
     /// Left to the device: the field's offset from the checksum mark
     /// (Linux csum_offset)
     Partial(u16),
@@ -61,7 +59,6 @@ impl SkBuff {
     pub fn csum_unnecessary(&self) -> bool {
         match self.ip_summed {
             Summed::None => false,
-            Summed::Unnecessary => true,
             Summed::Partial(_) => self.csum_start().is_some(),
         }
     }
@@ -154,8 +151,8 @@ pub const fn finish(init: u32, sum: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::page_alloc::Gfp;
-    use crate::mm::page_frag::PageFrag;
+    use crate::mm::alloc::page_alloc::Gfp;
+    use crate::mm::alloc::page_frag::PageFrag;
     use crate::net::skb::data::SkbData;
     use alloc::vec::Vec;
 
@@ -189,7 +186,7 @@ mod tests {
     /// the packet is refused
     #[test]
     fn help_finishes_partial() {
-        use crate::net::ipv4::{Ipv4Addr, pseudo_header_checksum};
+        use crate::net::inet::ipv4::{Ipv4Addr, pseudo_header_checksum};
         let (a, b) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
         let mut p = PageFrag::new();
         for n in [0usize, 1, 7, 1000] {

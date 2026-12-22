@@ -75,7 +75,7 @@ impl SigQueue {
     /// task's user within its RLIMIT_SIGPENDING (Linux
     /// posixtimer_init_sigqueue)
     pub fn alloc_timer(sig: Signal, info: SigInfo, timer: Weak<PosixTimer>) -> Option<Box<Self>> {
-        let ucounts = crate::task::current_cred().ucounts;
+        let ucounts = crate::task::current_ucounts();
         let limit = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_SIGPENDING);
         let mut q = Self::alloc(sig, info, &ucounts, limit, false)?;
         q.timer = Some(timer);
@@ -166,17 +166,13 @@ impl SigPending {
         }
     }
 
-    /// Check if any signals are pending
-    pub fn any(&self) -> bool {
-        self.signal.any()
-    }
-
     /// Mark `sig` pending with no info queued (SIGKILL needs none)
     pub fn add(&mut self, sig: Signal) {
         self.signal.add(sig);
     }
 
     /// `sig` is pending
+    #[cfg(test)]
     pub fn is_pending(&self, sig: Signal) -> bool {
         self.signal.contains(sig)
     }
@@ -284,6 +280,7 @@ impl SigPending {
     /// Take the signals of `mask` out, their queued info with them
     /// (Linux flush_sigqueue_mask): returned to be dropped after the
     /// lock is released
+    #[cfg(test)]
     pub fn flush_mask(&mut self, mask: &SigSet) -> SigPending {
         let mut gone = SigPending::new();
         gone.signal = self.signal.intersect(mask);
@@ -318,7 +315,7 @@ mod tests {
     }
 
     fn rt(sig: Signal, value: u64) -> Box<SigQueue> {
-        rt_as(4242, sig, value)
+        rt_as(Uid::new(4242), sig, value)
     }
 
     /// An RT entry charged to `uid` (each test its own uid: they run in
@@ -365,7 +362,7 @@ mod tests {
     #[test]
     fn rt_queue_order() {
         let sig = rtsig(3);
-        let u = alloc_ucounts(4242).unwrap();
+        let u = alloc_ucounts(Uid::new(4242)).unwrap();
         let mut p = SigPending::new();
         for v in 1..=3 {
             p.queue(rt(sig, v));
@@ -385,9 +382,9 @@ mod tests {
     fn flush() {
         let sig = rtsig(5);
         let mut p = SigPending::new();
-        p.queue(rt_as(4244, sig, 1));
-        p.queue(rt_as(4244, rtsig(6), 2));
-        p.queue(rt_as(4244, sig, 3));
+        p.queue(rt_as(Uid::new(4244), sig, 1));
+        p.queue(rt_as(Uid::new(4244), rtsig(6), 2));
+        p.queue(rt_as(Uid::new(4244), sig, 3));
         let mut m = SigSet::EMPTY;
         m.add(sig);
         let gone = p.flush_mask(&m);
@@ -402,7 +399,7 @@ mod tests {
     fn sync_and_limit() {
         let mut p = SigPending::new();
         p.add(SIGHUP);
-        let u = alloc_ucounts(4243).unwrap();
+        let u = alloc_ucounts(Uid::new(4243)).unwrap();
         let segv = SigInfo::fault(SIGSEGV, si_code::SEGV_MAPERR, 0x1000);
         p.queue(SigQueue::alloc(SIGSEGV, segv, &u, 1, false).unwrap());
         assert!(SigQueue::alloc(SIGSEGV, segv, &u, 1, false).is_none());

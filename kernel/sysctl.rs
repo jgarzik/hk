@@ -1,25 +1,24 @@
 //! /proc/sys tables (Linux kernel/sysctl.c, fs/proc/proc_sysctl.c subset)
 //!
-//! A `Ctl` is one /proc/sys file: a path below /proc/sys, a mode and
+//! A `Ctl` is one global /proc/sys file: a path below /proc/sys, a mode and
 //! show/store functions over a vector of integers (Linux proc_dointvec
-//! family). Values live with their subsystem, so this module holds no
-//! state and no locks. Network sysctls are per namespace
-//! (`net::sysctl::NetCtl`, Linux net_sysctl_root): a /proc/sys/net file
-//! is an [`Entry`] bound to the namespace its directory was looked up
-//! in (Linux the inode's ctl_table_header, of that net->sysctls set).
+//! family). Per-namespace sysctl sets (such as network sysctls in
+//! `net::sysctl`) implement the generic [`CtlSet`] / [`CtlHandle`] traits
+//! so this module stays completely decoupled from any subsystem.
 //!
 //! Writes follow Linux semantics: whitespace-separated decimal integers,
 //! fewer values than the vector leaves the rest unchanged, anything
 //! unparsable or out of range is EINVAL, writes at a non-zero file
 //! offset are ignored (sysctl_writes_strict = 1).
 
+use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Weak;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::net::sysctl::{CtlGrab, CtlRef};
-use crate::net::{NetNamespace, NetRef};
+use crate::task::Cap;
 use crate::util::error::KernelError;
+use crate::util::kalloc::{try_arc, try_box};
 
 /// One /proc/sys entry
 pub struct Ctl {
@@ -43,139 +42,156 @@ pub struct Text {
     pub store: fn(&str) -> Result<(), KernelError>,
 }
 
-/// What a /proc/sys file acts on (Linux an inode's ctl_table_header and
-/// ctl_table entry): a global entry, or a network namespace's, bound to
-/// the namespace whose tree it was found in by a weak reference (the
-/// file does not keep the namespace: Linux's header outlives it,
-/// unregistering) and that namespace's id
-#[derive(Clone)]
-pub enum Entry {
-    Global(&'static Ctl),
-    Net {
-        ctl: CtlRef,
-        net: Weak<NetNamespace>,
-        id: u64,
-        /// The entry's mode in that namespace (`NetCtl::mode_in`)
-        mode: u16,
-        set: alloc::sync::Arc<crate::net::sysctl::SysctlSet>,
-    },
-}
-
-/// An entry in use (Linux sysctl_head_grab, use_table): a network one
-/// holds its namespace active, so the namespace's teardown waits for it
-/// (Linux start_unregistering waits for the users)
-enum Grab {
-    Global(&'static Ctl),
-    Net(CtlGrab, NetRef),
-}
-
-/// What a permission check needs of an entry (Linux sysctl_perm: the
-/// mode, and whether its root is net_sysctl_root, whose
-/// net_ctl_permissions lets CAP_NET_ADMIN act as root)
-#[derive(Clone, Copy)]
+/// What a permission check needs of an entry (Linux `sysctl_perm`: the
+/// mode bits, plus an optional capability that grants owner-bit access,
+/// such as `CAP_NET_ADMIN` for `net_sysctl_root`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Perm {
     pub mode: u16,
-    pub net: bool,
+    pub admin_cap: Option<Cap>,
 }
 
-impl Entry {
-    /// A network entry of `net`
-    pub fn net(ctl: CtlRef, net: &alloc::sync::Arc<NetNamespace>) -> Self {
-        Self::Net {
-            mode: ctl.mode_in(net),
-            ctl,
-            net: alloc::sync::Arc::downgrade(net),
-            id: net.id,
-            set: net.sysctls.clone(),
+impl Perm {
+    /// Standard global sysctl permissions (only euid 0 gets owner bits).
+    pub const fn global(mode: u16) -> Self {
+        Self {
+            mode,
+            admin_cap: None,
         }
     }
 
-    /// In use, or ENOENT once its namespace is going or its device's
-    /// directory went (Linux sysctl_head_grab: -ENOENT while
-    /// unregistering)
-    fn grab(&self) -> Result<Grab, KernelError> {
-        match self {
-            Self::Global(c) => Ok(Grab::Global(c)),
-            Self::Net { set, .. } if set.unregistering() => Err(KernelError::NotFound),
-            Self::Net { ctl, net, .. } => {
-                let n = net
-                    .upgrade()
-                    .and_then(|n| n.maybe_get())
-                    .ok_or(KernelError::NotFound)?;
-                Ok(Grab::Net(ctl.grab()?, n))
-            }
-        }
-    }
-
-    /// Its namespace's teardown started (Linux head->unregistering):
-    /// a flag read, no reference taken
-    pub fn unregistering(&self) -> bool {
-        match self {
-            Self::Global(_) => false,
-            Self::Net { set, ctl, .. } => set.unregistering() || ctl.gone(),
-        }
-    }
-
-    /// Its permission data
-    pub fn perm(&self) -> Perm {
-        match self {
-            Self::Global(c) => Perm {
-                mode: c.mode,
-                net: false,
-            },
-            Self::Net { mode, .. } => Perm {
-                mode: *mode,
-                net: true,
-            },
-        }
-    }
-
-    /// A string sysctl (proc_dostring)
-    pub fn is_text(&self) -> bool {
-        match self {
-            Self::Global(c) => c.text.is_some(),
-            Self::Net { ctl, .. } => ctl.is_text(),
-        }
-    }
-
-    /// The id of the network namespace it is bound to
-    pub fn net_id(&self) -> Option<u64> {
-        match self {
-            Self::Global(_) => None,
-            Self::Net { id, .. } => Some(*id),
+    /// Subsystem/namespace sysctl permissions where `cap` grants owner bits.
+    pub const fn with_cap(mode: u16, cap: Cap) -> Self {
+        Self {
+            mode,
+            admin_cap: Some(cap),
         }
     }
 }
 
-impl Grab {
+/// A live handle to a grabbed sysctl entry (Linux `sysctl_head_grab` /
+/// `use_table`).
+///
+/// While held, any owning namespace or subsystem registration stays pinned
+/// active so teardown waits for in-flight reads and writes.
+pub trait CtlHandle: Send + Sync {
+    /// Current numeric vector value.
+    fn show(&self) -> Vec<i64>;
+
+    /// Validate and store a numeric vector value.
+    fn store(&self, v: &[i64]) -> Result<(), KernelError>;
+
+    /// Current string value, or `None` for a numeric sysctl.
+    fn text_show(&self) -> Option<String> {
+        None
+    }
+
+    /// Validate and store a string value, or `None` for a numeric sysctl.
+    fn text_store(&self, _s: &str) -> Option<Result<(), KernelError>> {
+        None
+    }
+}
+
+/// A sysctl entry belonging to a global table or a per-namespace sysctl set
+/// (Linux `ctl_table_header` + `ctl_table` entry).
+pub trait CtlSet: Send + Sync {
+    /// Grab a live handle to this entry, or `ENOENT` once its namespace or
+    /// subsystem registration is unregistering.
+    fn grab(&self) -> Result<Box<dyn CtlHandle>, KernelError>;
+
+    /// True once the entry's owning namespace or device has begun tearing
+    /// down (lock-free flag read; takes no reference).
+    fn unregistering(&self) -> bool {
+        false
+    }
+
+    /// Permission metadata for `sysctl_perm`.
+    fn perm(&self) -> Perm;
+
+    /// True for a string (`proc_dostring`) sysctl.
+    fn is_text(&self) -> bool {
+        false
+    }
+
+    /// Optional namespace identity tag for dcache matching (`d_compare`).
+    fn ns_id(&self) -> Option<u64> {
+        None
+    }
+}
+
+impl CtlHandle for &'static Ctl {
     fn show(&self) -> Vec<i64> {
-        match self {
-            Self::Global(c) => (c.show)(),
-            Self::Net(c, n) => c.show(n),
-        }
+        (self.show)()
     }
 
     fn store(&self, v: &[i64]) -> Result<(), KernelError> {
-        match self {
-            Self::Global(c) => (c.store)(v),
-            Self::Net(c, n) => c.store(n, v),
-        }
+        (self.store)(v)
     }
 
-    /// A string sysctl's value
     fn text_show(&self) -> Option<String> {
-        match self {
-            Self::Global(c) => c.text.as_ref().map(|t| (t.show)()),
-            Self::Net(c, n) => c.text().map(|t| (t.show)(n)),
-        }
+        self.text.as_ref().map(|t| (t.show)())
     }
 
-    /// Store a string sysctl's value; None for a numeric one
     fn text_store(&self, s: &str) -> Option<Result<(), KernelError>> {
-        match self {
-            Self::Global(c) => c.text.as_ref().map(|t| (t.store)(s)),
-            Self::Net(c, n) => c.text().map(|t| (t.store)(n, s)),
-        }
+        self.text.as_ref().map(|t| (t.store)(s))
+    }
+}
+
+impl CtlSet for &'static Ctl {
+    fn grab(&self) -> Result<Box<dyn CtlHandle>, KernelError> {
+        try_box(*self).map(|b| b as Box<dyn CtlHandle>)
+    }
+
+    fn perm(&self) -> Perm {
+        Perm::global(self.mode)
+    }
+
+    fn is_text(&self) -> bool {
+        self.text.is_some()
+    }
+}
+
+/// What a `/proc/sys` file acts on (Linux an inode's `ctl_table_header` and
+/// `ctl_table` entry): type-erased [`CtlSet`] for both global and
+/// per-namespace sysctls.
+#[derive(Clone)]
+pub struct Entry(Arc<dyn CtlSet>);
+
+impl Entry {
+    /// Wrap any [`CtlSet`] implementation as a `/proc/sys` entry.
+    pub fn new(set: Arc<dyn CtlSet>) -> Self {
+        Self(set)
+    }
+
+    /// Wrap a static global [`Ctl`] entry.
+    pub fn from_global(ctl: &'static Ctl) -> Result<Self, KernelError> {
+        let a = try_arc(ctl)?;
+        Ok(Self(a))
+    }
+
+    /// In use, or `ENOENT` once its namespace/device is unregistering.
+    fn grab(&self) -> Result<Box<dyn CtlHandle>, KernelError> {
+        self.0.grab()
+    }
+
+    /// Its owning namespace/device teardown started (flag read, no reference).
+    pub fn unregistering(&self) -> bool {
+        self.0.unregistering()
+    }
+
+    /// Its permission data.
+    pub fn perm(&self) -> Perm {
+        self.0.perm()
+    }
+
+    /// A string sysctl (`proc_dostring`).
+    pub fn is_text(&self) -> bool {
+        self.0.is_text()
+    }
+
+    /// The namespace id this entry is bound to, if per-namespace.
+    pub fn ns_id(&self) -> Option<u64> {
+        self.0.ns_id()
     }
 }
 
@@ -196,7 +212,8 @@ pub fn call_check(e: &Entry, write: bool) -> Result<(), KernelError> {
     } else {
         crate::fs::MAY_READ
     };
-    permission(e.perm(), &crate::task::current_cred(), mask).map_err(|_| KernelError::NotPermitted)
+    crate::task::with_current_cred(|c| permission(e.perm(), c, mask))
+        .map_err(|_| KernelError::NotPermitted)
 }
 
 /// Current text of `e` (Linux proc_sys_call_handler: ENOENT once its
@@ -216,10 +233,10 @@ pub fn read(e: &Entry) -> Result<Vec<u8>, KernelError> {
 /// per namespace: `net::sysctl::registered`)
 pub fn tables() -> &'static [&'static [Ctl]] {
     static TABLES: &[&[Ctl]] = &[
-        crate::mm::frame_alloc::VM_CTLS,
-        crate::mm::writeback::WB_CTLS,
+        crate::mm::alloc::frame_alloc::VM_CTLS,
+        crate::mm::cache::writeback::WB_CTLS,
         crate::mm::MM_CTLS,
-        crate::mm::memfd::MEMFD_CTLS,
+        crate::mm::cache::memfd::MEMFD_CTLS,
         crate::task::fdbits::FS_CTLS,
         crate::fs::dac::PROTECTED_CTLS,
         crate::io::pipe::PIPE_CTLS,
@@ -318,19 +335,19 @@ pub fn write(e: &Entry, buf: &[u8], pos: u64) -> Result<usize, KernelError> {
     Ok(buf.len())
 }
 
-/// Linux sysctl_perm / net_ctl_permissions for credentials `c`: euid 0
-/// or CAP_NET_ADMIN use the owner bits, egid 0 the group bits, others the
-/// rest (no CAP_DAC_OVERRIDE: a read-only sysctl is read-only for root
-/// too). `mask` holds MAY_READ / MAY_WRITE / MAY_EXEC bits.
+/// Linux `sysctl_perm` for credentials `c`: euid 0 or the entry's optional
+/// `admin_cap` use the owner bits, egid 0 the group bits, others the rest
+/// (no `CAP_DAC_OVERRIDE`: a read-only sysctl is read-only for root too).
+/// `mask` holds `MAY_READ` / `MAY_WRITE` / `MAY_EXEC` bits.
 pub fn permission(p: Perm, c: &crate::task::Cred, mask: u32) -> Result<(), KernelError> {
     let m = u32::from(p.mode);
-    // Linux test_perm: root gets the owner bits; CAP_NET_ADMIN counts
-    // as root only for the network namespace's own files
-    // (net_ctl_permissions), never for vm/ and the rest
-    let net_admin = p.net && c.cap_effective.has(crate::task::CAP_NET_ADMIN);
-    let bits = if c.euid == 0 || net_admin {
+    // Linux test_perm: root gets the owner bits; an entry's admin_cap (e.g.
+    // CAP_NET_ADMIN for net_sysctl_root) counts as owner only for entries
+    // that advertise it, never for vm/ and the rest.
+    let cap_admin = p.admin_cap.is_some_and(|cap| c.cap_effective.has(cap));
+    let bits = if c.euid.is_root() || cap_admin {
         m >> 6
-    } else if c.egid == 0 {
+    } else if c.egid.is_root() {
         m >> 3
     } else {
         m
@@ -352,6 +369,152 @@ pub fn range(v: i64, lo: i64, hi: i64) -> Result<(), KernelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::Spinlock;
+    use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+
+    struct MockState {
+        val: AtomicI64,
+        text: Spinlock<Option<String>>,
+        unregistering: AtomicBool,
+        grabs: AtomicU32,
+        drops: AtomicU32,
+        perm: Perm,
+        ns_id: Option<u64>,
+    }
+
+    struct MockHandle(Arc<MockState>);
+
+    impl Drop for MockHandle {
+        fn drop(&mut self) {
+            self.0.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    impl CtlHandle for MockHandle {
+        fn show(&self) -> Vec<i64> {
+            alloc::vec![self.0.val.load(Ordering::Acquire)]
+        }
+
+        fn store(&self, v: &[i64]) -> Result<(), KernelError> {
+            range(v[0], 0, 1000)?;
+            self.0.val.store(v[0], Ordering::Release);
+            Ok(())
+        }
+
+        fn text_show(&self) -> Option<String> {
+            self.0.text.lock().clone()
+        }
+
+        fn text_store(&self, s: &str) -> Option<Result<(), KernelError>> {
+            let mut g = self.0.text.lock();
+            g.as_mut()?;
+            *g = Some(String::from(s));
+            Some(Ok(()))
+        }
+    }
+
+    struct MockCtlSet(Arc<MockState>);
+
+    impl CtlSet for MockCtlSet {
+        fn grab(&self) -> Result<Box<dyn CtlHandle>, KernelError> {
+            if self.0.unregistering.load(Ordering::Acquire) {
+                return Err(KernelError::NotFound);
+            }
+            self.0.grabs.fetch_add(1, Ordering::AcqRel);
+            try_box(MockHandle(self.0.clone())).map(|b| b as Box<dyn CtlHandle>)
+        }
+
+        fn unregistering(&self) -> bool {
+            self.0.unregistering.load(Ordering::Acquire)
+        }
+
+        fn perm(&self) -> Perm {
+            self.0.perm
+        }
+
+        fn is_text(&self) -> bool {
+            self.0.text.lock().is_some()
+        }
+
+        fn ns_id(&self) -> Option<u64> {
+            self.0.ns_id
+        }
+    }
+
+    #[test]
+    fn ctl_set_numeric_text_perm_and_unregister() {
+        let state = try_arc(MockState {
+            val: AtomicI64::new(42),
+            text: Spinlock::new(None),
+            unregistering: AtomicBool::new(false),
+            grabs: AtomicU32::new(0),
+            drops: AtomicU32::new(0),
+            perm: Perm::with_cap(0o644, crate::task::CAP_SYS_ADMIN),
+            ns_id: Some(77),
+        })
+        .unwrap();
+        let entry = Entry::new(try_arc(MockCtlSet(state.clone())).unwrap());
+
+        assert_eq!(entry.ns_id(), Some(77));
+        assert!(!entry.is_text());
+        assert!(!entry.unregistering());
+
+        // open / read / write dispatch through CtlSet + CtlHandle
+        open(&entry).unwrap();
+        assert_eq!(read(&entry).unwrap(), b"42\n");
+        assert_eq!(write(&entry, b"99\n", 0).unwrap(), 3);
+        assert_eq!(read(&entry).unwrap(), b"99\n");
+        // Non-zero offset write ignored (sysctl_writes_strict = 1)
+        assert_eq!(write(&entry, b"123\n", 4).unwrap(), 4);
+        assert_eq!(state.val.load(Ordering::Acquire), 99);
+        // Out-of-range write rejected with EINVAL
+        assert_eq!(
+            write(&entry, b"5000\n", 0),
+            Err(KernelError::InvalidArgument)
+        );
+        // Every grab was paired with a drop
+        assert_eq!(
+            state.grabs.load(Ordering::Acquire),
+            state.drops.load(Ordering::Acquire)
+        );
+
+        // Capability-aware permission check without mentioning net
+        let mut unpriv = crate::task::Cred::root();
+        unpriv.euid = crate::task::Uid::new(1000);
+        unpriv.egid = crate::task::Gid::new(1000);
+        unpriv.cap_effective = crate::task::KernelCap(0);
+        assert!(permission(entry.perm(), &unpriv, crate::fs::MAY_READ).is_ok());
+        assert_eq!(
+            permission(entry.perm(), &unpriv, crate::fs::MAY_WRITE),
+            Err(KernelError::PermissionDenied)
+        );
+        unpriv.cap_effective.raise(crate::task::CAP_SYS_ADMIN);
+        assert!(permission(entry.perm(), &unpriv, crate::fs::MAY_WRITE).is_ok());
+
+        // String sysctl mode
+        let text_state = try_arc(MockState {
+            val: AtomicI64::new(0),
+            text: Spinlock::new(Some(String::from("hello"))),
+            unregistering: AtomicBool::new(false),
+            grabs: AtomicU32::new(0),
+            drops: AtomicU32::new(0),
+            perm: Perm::global(0o644),
+            ns_id: None,
+        })
+        .unwrap();
+        let text_entry = Entry::new(try_arc(MockCtlSet(text_state)).unwrap());
+        assert!(text_entry.is_text());
+        assert_eq!(read(&text_entry).unwrap(), b"hello\n");
+        write(&text_entry, b"world\n\0", 0).unwrap();
+        assert_eq!(read(&text_entry).unwrap(), b"world\n");
+
+        // Unregistering returns ENOENT on open/read/write
+        state.unregistering.store(true, Ordering::Release);
+        assert!(entry.unregistering());
+        assert_eq!(open(&entry), Err(KernelError::NotFound));
+        assert_eq!(read(&entry), Err(KernelError::NotFound));
+        assert_eq!(write(&entry, b"1\n", 0), Err(KernelError::NotFound));
+    }
 
     #[test]
     fn parse_vectors() {

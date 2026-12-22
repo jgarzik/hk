@@ -7,6 +7,7 @@
 
 use crate::signal::restart::{RestartBlock, set_restart};
 use crate::time::hrtimer::HrClock;
+use crate::time::uapi::{ITimerSpec, LinuxTimespec, LinuxTimeval, NSEC_PER_SEC, USEC_PER_SEC};
 use crate::time::{ClockId, STA_NANO, STA_UNSYNC, TIMEKEEPER};
 use crate::uaccess::{UserPtr, access_ok};
 use crate::util::error::{KernelError, KernelResult};
@@ -101,11 +102,11 @@ impl PosixClock {
     /// 1, coarse clocks a tick, CPU clocks 1 for SCHED else a tick)
     pub fn res_ns(self) -> u64 {
         match self {
-            Self::RealtimeCoarse | Self::MonotonicCoarse => crate::task::percpu::TICK_NS,
+            Self::RealtimeCoarse | Self::MonotonicCoarse => crate::task::sched::TICK_NS,
             Self::Cpu {
                 which: CPUCLOCK_PROF | CPUCLOCK_VIRT,
                 ..
-            } => crate::task::percpu::TICK_NS,
+            } => crate::task::sched::TICK_NS,
             _ => 1,
         }
     }
@@ -114,7 +115,7 @@ impl PosixClock {
     /// not exist or may not be read (EINVAL)
     pub fn now_ns(self) -> Result<i128, KernelError> {
         let read = |c| TIMEKEEPER.read(c, TIMEKEEPER.get_read_cycles()).to_nanos();
-        let coarse = |ns: i128| ns - ns.rem_euclid(i128::from(crate::task::percpu::TICK_NS));
+        let coarse = |ns: i128| ns - ns.rem_euclid(i128::from(crate::task::sched::TICK_NS));
         Ok(match self {
             Self::Realtime | Self::RealtimeAlarm => read(ClockId::Realtime),
             Self::Monotonic | Self::MonotonicRaw | Self::Boottime | Self::BoottimeAlarm => {
@@ -159,11 +160,11 @@ pub fn tai_offset_ns() -> i128 {
 /// only for a thread group leader, or (`gettime`: clock_gettime) the
 /// caller's own tid
 fn cpu_clock_ns(pid: u64, thread: bool, which: u8, gettime: bool) -> Result<u64, KernelError> {
-    use crate::task::percpu;
+    use crate::task::current;
     use crate::task::tasklist;
     use crate::time::cpu_timer::{Sample, cpu_clock_sample, group_sample};
     let pid = clock_pid(pid).ok_or(KernelError::InvalidArgument)?;
-    let me = percpu::current_tid();
+    let me = current::current_tid();
     let sample = Sample::of(which);
     if thread {
         let tid = if pid == 0 {
@@ -176,7 +177,7 @@ fn cpu_clock_ns(pid: u64, thread: bool, which: u8, gettime: bool) -> Result<u64,
         let g = crate::sync::rcu::read_lock();
         let t = tasklist::pid_ns_task(tid, &crate::ns::INIT_PID_NS, &g)
             .ok_or(KernelError::InvalidArgument)?;
-        if t.pid != percpu::current_pid() {
+        if t.pid != current::current_pid() {
             return Err(KernelError::InvalidArgument);
         }
         return Ok(cpu_clock_sample(t, sample));
@@ -184,7 +185,7 @@ fn cpu_clock_ns(pid: u64, thread: bool, which: u8, gettime: bool) -> Result<u64,
     // Linux pid_for_clock (gettime): pid 0, or the caller's own tid from
     // any thread, is its process
     let (tgid, sig) = if pid == 0 || (gettime && pid == me) {
-        (percpu::current_pid(), crate::signal::current_signal())
+        (current::current_pid(), crate::signal::current_signal())
     } else {
         // A group leader's, found under RCU (Linux pid_for_clock:
         // find_task_by_vpid, has_group_leader_pid)
@@ -201,7 +202,7 @@ fn cpu_clock_ns(pid: u64, thread: bool, which: u8, gettime: bool) -> Result<u64,
         Some(sig) => group_sample(&sig, tgid),
         None => {
             let table = tasklist::TASKLIST.read();
-            crate::task::cputime::thread_group_cputime(&table, tgid)
+            crate::task::sched::cputime::thread_group_cputime(&table, tgid)
         }
     };
     Ok(sample.pick(&c))
@@ -217,7 +218,7 @@ fn cpu_nanosleep(
     req: UserPtr<LinuxTimespec>,
     rem: UserPtr<LinuxTimespec>,
 ) -> KernelResult<()> {
-    let ns = req.read()?.to_ns()?;
+    let ns = LinuxTimespec::read_user(req)?.to_duration_ns()?;
     let abs = flags & TIMER_ABSTIME != 0;
     match crate::time::posix_timer::cpu_nanosleep(clockid, abs, ns) {
         Ok(()) => Ok(()),
@@ -233,43 +234,6 @@ fn cpu_nanosleep(
 
 /// TIMER_ABSTIME flag for clock_nanosleep
 pub const TIMER_ABSTIME: i32 = 1;
-
-/// Linux timespec structure for clock_gettime
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct LinuxTimespec {
-    pub tv_sec: i64,
-    pub tv_nsec: i64,
-}
-crate::pod!(LinuxTimespec { tv_sec, tv_nsec });
-
-impl LinuxTimespec {
-    /// `ns` nanoseconds
-    pub fn from_ns(ns: u64) -> Self {
-        Self {
-            tv_sec: (ns / 1_000_000_000) as i64,
-            tv_nsec: (ns % 1_000_000_000) as i64,
-        }
-    }
-
-    /// A sleep length or timeout in ns; EINVAL if negative or
-    /// unnormalized
-    pub fn to_ns(self) -> KernelResult<u64> {
-        if self.tv_sec < 0 || !(0..1_000_000_000).contains(&self.tv_nsec) {
-            return Err(KernelError::InvalidArgument);
-        }
-        Ok(crate::time::timespec_to_ns(self.tv_sec, self.tv_nsec))
-    }
-}
-
-/// Linux timeval structure (gettimeofday, itimerval)
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct Timeval {
-    pub tv_sec: i64,
-    pub tv_usec: i64,
-}
-crate::pod!(Timeval { tv_sec, tv_usec });
 
 /// Linux timezone structure for gettimeofday (deprecated, usually ignored)
 #[repr(C)]
@@ -306,10 +270,10 @@ fn user_ok<T>(p: UserPtr<T>) -> bool {
 
 /// gettimeofday(tv, tz): either may be NULL; the timezone reads as
 /// zeros
-pub fn sys_gettimeofday(tv: UserPtr<Timeval>, tz: UserPtr<Timezone>) -> KernelResult<()> {
+pub fn sys_gettimeofday(tv: UserPtr<LinuxTimeval>, tz: UserPtr<Timezone>) -> KernelResult<()> {
     if !tv.is_null() {
         let ts = TIMEKEEPER.read(ClockId::Realtime, TIMEKEEPER.get_read_cycles());
-        let result = Timeval {
+        let result = LinuxTimeval {
             tv_sec: ts.sec,
             tv_usec: i64::from(ts.nsec) / 1000,
         };
@@ -324,8 +288,7 @@ pub fn sys_gettimeofday(tv: UserPtr<Timeval>, tz: UserPtr<Timezone>) -> KernelRe
 /// nanosleep(req, rem): -ERESTART_RESTARTBLOCK on a signal, the time left
 /// in `rem` (if non-NULL)
 pub fn sys_nanosleep(req: UserPtr<LinuxTimespec>, rem: UserPtr<LinuxTimespec>) -> KernelResult<()> {
-    let total_ns = req.read()?.to_ns()?;
-    let deadline = crate::time::deadline_after(crate::time::monotonic_ns(), total_ns);
+    let deadline = LinuxTimespec::read_user(req)?.to_rel_deadline(ClockId::Monotonic)?;
     do_nanosleep(deadline, rem)
 }
 
@@ -349,7 +312,7 @@ pub fn sys_clock_nanosleep(
         None => return Err(KernelError::OperationNotSupported),
     };
 
-    let req_ns = req.read()?.to_ns()?;
+    let req_ns = LinuxTimespec::read_user(req)?.to_duration_ns()?;
     if flags & TIMER_ABSTIME != 0 {
         // Absolute time on `clockid`, kept on that clock: a realtime
         // sleep follows clock_settime (Linux hrtimer_nanosleep)
@@ -360,7 +323,7 @@ pub fn sys_clock_nanosleep(
             req_ns
         };
         // Absolute sleeps are restarted unchanged; no remaining time
-        crate::task::percpu::sleep_until(deadline, base, true)
+        crate::task::sched::sleep_until(deadline, base, true)
             .map_err(|_| KernelError::RestartNoHand)
     } else {
         let now = crate::time::monotonic_ns();
@@ -387,7 +350,7 @@ pub fn sys_clock_getres(clockid: i32, res: UserPtr<LinuxTimespec>) -> KernelResu
 /// -ERESTART_RESTARTBLOCK: -EINTR once a handler runs, else the sleep
 /// goes on to the same deadline (Linux hrtimer_nanosleep).
 pub fn do_nanosleep(deadline: u64, rem: UserPtr<LinuxTimespec>) -> KernelResult<()> {
-    let Err(left) = crate::task::percpu::sleep_until_ns(deadline, true) else {
+    let Err(left) = crate::task::sched::sleep_until_ns(deadline, true) else {
         return Ok(());
     };
     if !rem.is_null() {
@@ -405,8 +368,8 @@ pub fn sys_clock_settime(clockid: i32, tp: UserPtr<LinuxTimespec>) -> KernelResu
     if clockid != CLOCK_REALTIME {
         return Err(KernelError::InvalidArgument);
     }
-    let ts = tp.read()?;
-    if !(0..1_000_000_000).contains(&ts.tv_nsec) {
+    let ts = LinuxTimespec::read_user(tp)?;
+    if !(0..NSEC_PER_SEC).contains(&ts.tv_nsec) {
         return Err(KernelError::InvalidArgument);
     }
     // Linux do_sys_settimeofday64 -> security_settime64 (cap_settime)
@@ -430,18 +393,18 @@ fn set_realtime(t: crate::time::Timespec) -> KernelResult<()> {
 }
 
 /// settimeofday(tv, tz): either may be NULL; the timezone is ignored
-pub fn sys_settimeofday(tv: UserPtr<Timeval>, tz: UserPtr<Timezone>) -> KernelResult<()> {
-    let new_time = if tv.is_null() {
-        None
-    } else {
-        let timeval = tv.read()?;
-        if !(0..1_000_000).contains(&timeval.tv_usec) {
-            return Err(KernelError::InvalidArgument);
+pub fn sys_settimeofday(tv: UserPtr<LinuxTimeval>, tz: UserPtr<Timezone>) -> KernelResult<()> {
+    let new_time = match LinuxTimeval::read_user_opt(tv)? {
+        None => None,
+        Some(timeval) => {
+            if !(0..USEC_PER_SEC).contains(&timeval.tv_usec) {
+                return Err(KernelError::InvalidArgument);
+            }
+            Some(crate::time::Timespec {
+                sec: timeval.tv_sec,
+                nsec: (timeval.tv_usec * 1000) as u32,
+            })
         }
-        Some(crate::time::Timespec {
-            sec: timeval.tv_sec,
-            nsec: (timeval.tv_usec * 1000) as u32,
-        })
     };
     // Linux copies the timezone, then checks CAP_SYS_TIME
     // (security_settime64), even for a timezone-only (or empty) call
@@ -458,9 +421,8 @@ pub fn sys_settimeofday(tv: UserPtr<Timeval>, tz: UserPtr<Timezone>) -> KernelRe
 // Timerfd syscalls
 // =============================================================================
 
-use crate::io::eventfd::{create_eventfd, efd_flags};
 use crate::io::pipe::FD_CLOEXEC;
-use crate::time::timerfd::{ITimerSpec, create_timerfd, get_timerfd, tfd_flags, tfd_timer_flags};
+use crate::time::timerfd::{create_timerfd, get_timerfd, tfd_flags, tfd_timer_flags};
 
 /// fd flags for a new descriptor: close-on-exec if `on`
 pub(crate) fn cloexec(on: bool) -> u32 {
@@ -498,11 +460,9 @@ pub fn sys_timerfd_settime(
     if flags & !valid_flags != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let new_spec = new_value.read()?;
+    let new_spec = ITimerSpec::read_user(new_value)?;
     // Linux itimerspec64_valid
-    if !new_spec.is_valid() {
-        return Err(KernelError::InvalidArgument);
-    }
+    new_spec.validate()?;
     let file = crate::fs::io::fget(fd)?;
     let timerfd = get_timerfd(&file).ok_or(KernelError::BadFd)?;
     let old_spec = timerfd.settime(&new_spec, flags);
@@ -526,31 +486,8 @@ pub fn sys_timerfd_gettime(
 }
 
 // ============================================================================
-// eventfd syscalls
-// ============================================================================
-
-/// eventfd2(initval, flags): the new descriptor
-pub fn sys_eventfd2(initval: u32, flags: i32) -> KernelResult<crate::task::Fd> {
-    let valid_flags = efd_flags::EFD_CLOEXEC | efd_flags::EFD_NONBLOCK | efd_flags::EFD_SEMAPHORE;
-    if flags & !valid_flags != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    let file = create_eventfd(u64::from(initval), flags)?;
-    crate::fs::io::fd_install(file, cloexec(flags & efd_flags::EFD_CLOEXEC != 0))
-}
-
-// ============================================================================
 // adjtimex syscall
 // ============================================================================
-
-/// Linux __kernel_timex_timeval (used inside timex)
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct TimexTimeval {
-    pub tv_sec: i64,
-    pub tv_usec: i64,
-}
-crate::pod!(TimexTimeval { tv_sec, tv_usec });
 
 /// Linux __kernel_timex structure for adjtimex syscall
 #[repr(C)]
@@ -577,7 +514,7 @@ pub struct Timex {
     /// Clock frequency tolerance (ppm, read-only)
     pub tolerance: i64,
     /// Current time (read-only except for ADJ_SETOFFSET)
-    pub time: TimexTimeval,
+    pub time: LinuxTimeval,
     /// Usec between clock ticks
     pub tick: i64,
     /// PPS frequency (scaled ppm, read-only)
@@ -904,10 +841,43 @@ mod clock_tests {
         assert_eq!(PosixClock::MonotonicRaw.timer_base(), None);
         assert_eq!(
             PosixClock::RealtimeCoarse.res_ns(),
-            crate::task::percpu::TICK_NS
+            crate::task::sched::TICK_NS
         );
         assert_eq!(PosixClock::Monotonic.res_ns(), 1);
     }
+}
+
+/// time(tloc): seconds since the epoch, also stored at `tloc` if
+/// non-NULL (Linux `__ARCH_WANT_SYS_TIME`; x86-64 legacy syscall,
+/// aarch64 has clock_gettime only)
+pub fn sys_time(tloc: UserPtr<i64>) -> KernelResult<i64> {
+    let seconds = TIMEKEEPER
+        .read(ClockId::Realtime, TIMEKEEPER.get_read_cycles())
+        .sec;
+    if !tloc.is_null() {
+        tloc.write(&seconds)?;
+    }
+    Ok(seconds)
+}
+
+/// alarm(seconds): arm ITIMER_REAL once, returning the seconds left on
+/// the previous alarm, rounded to the nearest second but at least 1 if
+/// one was pending (Linux `alarm_setitimer`, `__ARCH_WANT_SYS_ALARM`)
+pub fn sys_alarm(seconds: u32) -> KernelResult<i64> {
+    use crate::time::posix_timer::{ITIMER_REAL, do_setitimer};
+    let spec = ITimerSpec {
+        it_interval: LinuxTimespec::default(),
+        it_value: LinuxTimespec {
+            tv_sec: i64::from(seconds),
+            tv_nsec: 0,
+        },
+    };
+    let prev = do_setitimer(ITIMER_REAL, &spec).it_value;
+    let mut secs = prev.tv_sec;
+    if (secs == 0 && prev.tv_usec != 0) || prev.tv_usec >= 500_000 {
+        secs += 1;
+    }
+    Ok(secs)
 }
 
 #[cfg(test)]

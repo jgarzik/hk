@@ -104,14 +104,17 @@ pub fn secure_computing(regs: &crate::arch::UserFrame, nr: u64) -> Option<u64> {
 /// PTRACE_EVENT_SECCOMP stop, where a second RET_TRACE allows the
 /// syscall (Linux __seccomp_filter's recheck_after_trace)
 fn secure_computing_in(regs: &crate::arch::UserFrame, nr: u64, recheck: bool) -> Option<u64> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let mode = me.seccomp_mode();
     if mode == SECCOMP_MODE_DISABLED {
         return None;
     }
-    let filter = {
-        let table = crate::task::tasklist::TASKLIST.read();
-        table.view(&me)?.seccomp_filter().cloned()
+    let filter = if mode == SECCOMP_MODE_FILTER {
+        let rcu = crate::sync::rcu::read_lock();
+        let g = crate::signal::lock_task_sighand(&me, &rcu)?;
+        crate::signal::sig_of(&me, &g).seccomp_filter.clone()
+    } else {
+        None
     };
     match check_syscall(mode, filter.as_ref(), nr, regs.ip(), regs.syscall_args()) {
         Verdict::Allow => None,
@@ -174,7 +177,7 @@ fn force_sigsys(me: &crate::task::Task, regs: &crate::arch::UserFrame, nr: u64, 
 /// unless signal->live is 1, else force_sig_seccomp with the handler
 /// reset so the process dies)
 fn kill(sig: crate::signal::Signal, thread: bool) -> ! {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let others = crate::signal::get_task_signal_struct(&me).is_some_and(|s| s.live() > 1);
     if thread && others {
         crate::task::proc::do_exit(sig.into())

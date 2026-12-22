@@ -16,7 +16,7 @@
 //! - `keep_bootcon` - Do not unregister `CON_BOOT` consoles when a real
 //!   console registers
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Maximum number of console specifications (Linux MAX_CMDLINECONSOLES)
@@ -179,7 +179,7 @@ impl ConsoleCmdline {
     }
 }
 
-static CMDLINE_CONSOLE: Mutex<ConsoleCmdline> = Mutex::new(ConsoleCmdline::new());
+static CMDLINE_CONSOLE: Spinlock<ConsoleCmdline> = Spinlock::new(ConsoleCmdline::new());
 static EARLYCON_REQUESTED: AtomicBool = AtomicBool::new(false);
 static EARLYPRINTK_VGA: AtomicBool = AtomicBool::new(false);
 /// `earlycon=efifb` was passed

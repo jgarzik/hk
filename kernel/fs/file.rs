@@ -3,12 +3,12 @@
 //! A File represents an open file handle. Multiple file descriptors
 //! can point to the same file (e.g., after dup()).
 //!
-//! Page-cache file I/O is `mm::filemap` (read_iter, write_iter).
+//! Page-cache file I/O is `mm::cache::filemap` (read_iter, write_iter).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use ::core::mem::ManuallyDrop;
 use ::core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
@@ -143,8 +143,10 @@ bitflags::bitflags! {
         const SYNC = 1 << 2;
         /// RWF_NOWAIT: EAGAIN rather than block
         const NOWAIT = 1 << 3;
-        /// O_APPEND
+        /// O_APPEND / RWF_APPEND
         const APPEND = 1 << 4;
+        /// RWF_NOAPPEND: suppress O_APPEND for this write (cleared before FileOps)
+        const NOAPPEND = 1 << 5;
         /// O_DIRECT: bypass the page cache
         const DIRECT = 1 << 17;
     }
@@ -173,6 +175,173 @@ impl RwFlags {
             r = r.union(Self::SYNC);
         }
         r
+    }
+
+    /// Resolve effective I/O flags from file-level flags (`O_APPEND`,
+    /// `O_DIRECT`, `O_DSYNC`, `__O_SYNC`) and per-call `RWF_*` flags
+    /// (Linux `init_sync_kiocb` + `kiocb_set_rw_flags`). `RWF_NOAPPEND`
+    /// overrides `O_APPEND` and is stripped from the resolved mask.
+    #[inline]
+    pub const fn resolve(file: Self, call: Self) -> Self {
+        let mut combined = file.union(call);
+        if call.contains(Self::NOAPPEND) {
+            combined = combined.difference(Self::APPEND.union(Self::NOAPPEND));
+        }
+        combined
+    }
+}
+
+bitflags::bitflags! {
+    /// Open file mode and capability flags fixed at open time (Linux `fmode_t`, `FMODE_*`).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct FMode: u32 {
+        /// File is open for reading (Linux `FMODE_READ`)
+        const READ = 1 << 0;
+        /// File is open for writing (Linux `FMODE_WRITE`)
+        const WRITE = 1 << 1;
+        /// File supports `lseek` (Linux `FMODE_LSEEK`)
+        const LSEEK = 1 << 2;
+        /// File supports positioned `pread` (Linux `FMODE_PREAD`)
+        const PREAD = 1 << 3;
+        /// File supports positioned `pwrite` (Linux `FMODE_PWRITE`)
+        const PWRITE = 1 << 4;
+        /// File is open `O_PATH` only (Linux `FMODE_PATH`)
+        const PATH = 1 << 14;
+        /// Position updates are serialized by `f_pos_lock` (Linux `FMODE_ATOMIC_POS`)
+        const ATOMIC_POS = 1 << 15;
+        /// File has a real `poll` implementation; accepted by `epoll_ctl` (Linux `file_can_poll`)
+        const CAN_POLL = 1 << 16;
+        /// File supports `O_DIRECT` (Linux `FMODE_CAN_ODIRECT`)
+        const CAN_ODIRECT = 1 << 17;
+        /// File supports asynchronous `O_DIRECT` via `dio_submit`
+        const CAN_ASYNC_DIO = 1 << 18;
+        /// File supports polled I/O reaping via `iopoll` (Linux `f_op->iopoll`)
+        const CAN_IOPOLL = 1 << 19;
+        /// File supports nonblocking `RWF_NOWAIT` (Linux `FMODE_NOWAIT`)
+        const NOWAIT = 1 << 20;
+    }
+}
+
+impl FMode {
+    /// Base `FMode` bits derived from open flags and dentry inode type
+    /// (`READ`, `WRITE`, `PATH`, `ATOMIC_POS`).
+    pub fn from_open_flags(open_flags: u32, dentry: &DentryRef) -> Self {
+        if open_flags & flags::O_PATH != 0 {
+            return Self::PATH;
+        }
+        let mut m = Self::empty();
+        match open_flags & flags::O_ACCMODE {
+            flags::O_RDONLY => m |= Self::READ,
+            flags::O_WRONLY => m |= Self::WRITE,
+            flags::O_RDWR => m |= Self::READ | Self::WRITE,
+            _ => {}
+        }
+        if dentry
+            .get_inode()
+            .is_some_and(|i| i.mode().is_file() || i.mode().is_dir())
+        {
+            m |= Self::ATOMIC_POS;
+        }
+        m
+    }
+}
+
+/// Request passed to [`FileOps::mmap`] (Linux `f_op->mmap` / `vm_area_desc`).
+#[derive(Debug, Clone, Copy)]
+pub struct MmapReq {
+    /// Byte offset in the file (page-aligned)
+    pub offset: u64,
+    /// Mapping length in bytes (page-aligned, non-zero)
+    pub len: u64,
+    /// `true` for `MAP_SHARED` / `MAP_SHARED_VALIDATE`, `false` for `MAP_PRIVATE`
+    pub shared: bool,
+    /// Requested page protections
+    #[expect(
+        dead_code,
+        reason = "part of MmapReq for FileOps::mmap implementations"
+    )]
+    pub prot: crate::mm::vma::Prot,
+}
+
+/// Source of driver-owned RAM frames inserted into a VMA at `mmap` time
+/// (`VM_MIXEDMAP`; Linux `vm_insert_pages` from `f_op->mmap`).
+///
+/// # Safety
+/// Every physical frame address returned by [`DriverPages::page`] must be a
+/// valid RAM frame carrying a fresh reference taken for the caller's PTE
+/// (dropped when the PTE is unmapped) and containing only memory user space
+/// may read and write.
+pub unsafe trait DriverPages: Send + Sync {
+    /// Physical address of page `idx` of the mapping (with a reference taken
+    /// for its PTE), or `None` past the end of the driver's pages.
+    fn page(&self, idx: u64) -> Option<u64>;
+}
+
+/// Backing strategy returned by [`FileOps::mmap`].
+pub enum MmapKind {
+    /// Regular page-cache file mapping (`filemap::fault`).
+    PageCache,
+    /// Shared anonymous memory backed by kernel tmpfs (`/dev/zero` with
+    /// `MAP_SHARED`, Linux `shmem_zero_setup`).
+    SharedAnon,
+    /// Driver-owned RAM frames inserted eagerly at `mmap` time (`VM_MIXEDMAP`).
+    DriverPages(Arc<dyn DriverPages>),
+}
+
+/// VMA specification returned by [`FileOps::mmap`] (Linux `f_op->mmap` filling
+/// flags, `vm_ops`, and backing).
+pub struct MmapSpec {
+    /// How the VMA's pages are backed.
+    pub kind: MmapKind,
+    /// Additional VMA flags requested by the file/driver (e.g. `MIXEDMAP`,
+    /// `DONTCOPY`, `DONTEXPAND`, `IO`).
+    pub vm_flags: crate::mm::vma::VmFlags,
+    /// Optional driver mapping hold (`vm_ops` open/close accounting).
+    pub hold: Option<crate::mm::vma::VmHold>,
+}
+
+impl MmapSpec {
+    /// Standard page-cache file mapping (Linux `generic_file_mmap`).
+    pub const fn page_cache() -> Self {
+        Self {
+            kind: MmapKind::PageCache,
+            vm_flags: crate::mm::vma::VmFlags::empty(),
+            hold: None,
+        }
+    }
+
+    /// Shared anonymous memory (`/dev/zero` with `MAP_SHARED`).
+    pub const fn shared_anon() -> Self {
+        Self {
+            kind: MmapKind::SharedAnon,
+            vm_flags: crate::mm::vma::VmFlags::empty(),
+            hold: None,
+        }
+    }
+
+    /// Driver-owned RAM frames inserted eagerly (`VM_MIXEDMAP`).
+    pub fn driver_pages(pages: Arc<dyn DriverPages>) -> Self {
+        Self {
+            kind: MmapKind::DriverPages(pages),
+            vm_flags: crate::mm::vma::VmFlags::MIXEDMAP,
+            hold: None,
+        }
+    }
+
+    /// Attach a `VmHold` (`vm_ops` open/close accounting) to this spec.
+    pub fn with_hold(mut self, hold: crate::mm::vma::VmHold) -> Self {
+        self.hold = Some(hold);
+        self
+    }
+
+    /// Add extra `VmFlags` to this spec.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "builder for FileOps::mmap VMA flag overrides")
+    )]
+    pub fn with_flags(mut self, flags: crate::mm::vma::VmFlags) -> Self {
+        self.vm_flags |= flags;
+        self
     }
 }
 
@@ -356,36 +525,12 @@ pub trait FileOps: Send + Sync {
         Err(KernelError::NotDirectory)
     }
 
-    /// May the file be mapped (Linux: f_op->mmap exists and accepts
-    /// it), shared or private? Default: no mmap, ENODEV from mmap(2)
-    fn mmap(&self, _file: &File, _shared: bool) -> Result<(), KernelError> {
+    /// Validate an `mmap` request and return its [`MmapSpec`] (Linux
+    /// `f_op->mmap`): backing kind (`PageCache`, `SharedAnon`, or
+    /// `DriverPages`), additional `VmFlags`, and optional `VmHold`.
+    /// Default: no mmap, `ENODEV` from `mmap(2)`.
+    fn mmap(&self, _file: &File, _req: &MmapReq) -> Result<MmapSpec, KernelError> {
         Err(KernelError::NoDevice)
-    }
-
-    /// May a mapping start at byte `off` of the file (Linux f_op->mmap
-    /// looking at vm_pgoff, e.g. io_uring_validate_mmap_request)? Asked
-    /// after `mmap` accepted the mapping. Default: any offset.
-    fn mmap_offset(&self, _file: &File, _off: u64) -> Result<(), KernelError> {
-        Ok(())
-    }
-
-    /// Validate `(off, len)` for a mapping starting at byte `off` of length `len`
-    /// bytes. Default delegates to [`mmap_offset`](Self::mmap_offset).
-    fn mmap_range(&self, file: &File, off: u64, _len: u64) -> Result<(), KernelError> {
-        self.mmap_offset(file, off)
-    }
-
-    /// The new mapping of `len` bytes, its offset accepted, is about to
-    /// be linked, the mmap_lock held for writing (Linux f_op->mmap with
-    /// the VMA built, as packet_mmap checking the size and counting the
-    /// mapping): refuse it, or give the VMA a hold that counts it
-    /// (cloned and dropped with the VMA). Default: any size, no hold.
-    fn mmap_hold(
-        &self,
-        _file: &File,
-        _len: u64,
-    ) -> Result<Option<crate::mm::vma::VmHold>, KernelError> {
-        Ok(None)
     }
 
     /// A mapping of the file in address space `mm` moved to `start`,
@@ -400,33 +545,6 @@ pub trait FileOps: Send + Sync {
         _len: u64,
     ) -> Result<(), KernelError> {
         Ok(())
-    }
-
-    /// The file's mappings are its driver's pages, inserted at mmap
-    /// (`map_page`; Linux vm_insert_pages from f_op->mmap). Default: no.
-    fn maps_driver_pages(&self, _file: &File) -> bool {
-        false
-    }
-
-    /// The kernel page that page `idx` of a mapping made at byte `off`
-    /// of the file maps, with a reference taken for its PTE (Linux
-    /// vm_insert_pages from f_op->mmap: pages of the driver, not of a
-    /// page cache); None past the driver's pages. Asked at mmap, only
-    /// for a file that `maps_driver_pages`.
-    ///
-    /// # Safety
-    /// The caller maps the page into user space with the reference
-    /// taken here and drops that reference when the mapping goes. The
-    /// implementor returns a RAM frame that stays allocated while the
-    /// reference is held and holds nothing but what user space may
-    /// read and write.
-    unsafe fn map_page(
-        &self,
-        _file: &File,
-        _off: u64,
-        _idx: u64,
-    ) -> Option<Result<u64, KernelError>> {
-        None
     }
 
     /// Sync bytes [start, end] of the file and, unless `datasync`, its
@@ -478,11 +596,15 @@ pub trait FileOps: Send + Sync {
         DEFAULT_POLLMASK
     }
 
-    /// O_DIRECT I/O on `file` can be started without waiting
-    /// (`dio_submit`; Linux: ->read_iter/->write_iter return -EIOCBQUEUED
-    /// for an async IOCB_DIRECT kiocb). Default: no.
-    fn can_async_dio(&self, _file: &File) -> bool {
-        false
+    /// Capability flags fixed onto `file.f_mode` at open (Linux `file->f_mode`
+    /// bits set by `f_op` / `->open`: `CAN_POLL`, `CAN_ODIRECT`, `CAN_ASYNC_DIO`,
+    /// `CAN_IOPOLL`, `NOWAIT`, ...).
+    ///
+    /// Default: `FMode::empty()` — notably **without** `FMode::CAN_POLL`,
+    /// matching Linux `file_can_poll` where only files with a real `f_op->poll`
+    /// are accepted by `epoll_ctl` (`EPERM` otherwise).
+    fn f_mode(&self, _file: &File) -> FMode {
+        FMode::empty()
     }
 
     /// Start O_DIRECT I/O of `io`'s pinned memory at `pos`, a read from
@@ -493,7 +615,7 @@ pub trait FileOps: Send + Sync {
     /// (`io` completes later, from any context), Ok(Some(n)) when done at
     /// once (n bytes: nothing to do, the end of the file); an error means
     /// nothing was started (EAGAIN with RWF_NOWAIT where it would wait).
-    /// Only called when `can_async_dio`; `io` holds `file` until it
+    /// Only called when `file.can_async_dio()`; `io` holds `file` until it
     /// completes (an implementation may drop its own references to the
     /// file's inode in `complete`, any context, knowing they are not the
     /// last).
@@ -508,30 +630,10 @@ pub trait FileOps: Send + Sync {
         Err(KernelError::OperationNotSupported)
     }
 
-    /// Polled I/O of the file can be reaped (`iopoll`; Linux
-    /// f_op->iopoll is set). Default: no.
-    fn can_iopoll(&self, _file: &File) -> bool {
-        false
-    }
-
     /// Reap polled I/O of the file once (Linux f_op->iopoll): whether
     /// anything ended. Default: nothing to poll.
     fn iopoll(&self, _file: &File) -> bool {
         false
-    }
-
-    /// O_DIRECT may be set on `file`, asked once at the end of its open
-    /// (Linux FMODE_CAN_ODIRECT: the mapping has ->direct_IO, or ->open
-    /// sets it). Default: no.
-    fn can_odirect(&self, _file: &File) -> bool {
-        false
-    }
-
-    /// The file has a poll of its own (Linux file_can_poll: f_op->poll
-    /// set): epoll accepts only these (EPERM otherwise); poll and select
-    /// see `poll`'s DEFAULT_POLLMASK either way (Linux vfs_poll)
-    fn can_poll(&self, _file: &File) -> bool {
-        true
     }
 }
 
@@ -557,7 +659,7 @@ pub struct File {
     f_pos_lock: sync::Mutex<()>,
 
     /// Open flags (protected by f_lock, like Linux)
-    f_lock: Mutex<u32>,
+    f_lock: Spinlock<u32>,
 
     /// The flags' I/O part (Linux f_iocb_flags, `RwFlags::from_file`):
     /// written under `f_lock` with the flags, read lock-free by each
@@ -565,16 +667,19 @@ pub struct File {
     /// already started, as in Linux)
     f_iocb: AtomicU32,
 
-    /// O_DIRECT may be set (Linux FMODE_CAN_ODIRECT): fixed by
-    /// `open::dentry_open` from `FileOps::can_odirect`; false for a file
-    /// made without an open (memfd, pipe, socket)
-    can_odirect: bool,
+    /// Open mode and capability bits fixed at open (Linux `file->f_mode`):
+    /// access mode (`READ`/`WRITE`/`PATH`), `ATOMIC_POS`, and `FileOps::f_mode`
+    /// capabilities (`CAN_POLL`, `CAN_ODIRECT`, `CAN_ASYNC_DIO`, `CAN_IOPOLL`, ...).
+    f_mode: FMode,
 
     /// File operations
     pub f_op: &'static dyn FileOps,
 
-    /// Opened O_PATH (Linux FMODE_PATH): fixed at open
-    path_only: bool,
+    /// Optional override for the inode whose page cache backs this file
+    /// (Linux `file->f_mapping->host`, e.g. `blkdev_open` binds a block device
+    /// node to its bdev inode). When unset, [`File::mapping_inode`] falls back
+    /// to `dentry.get_inode()`.
+    f_mapping: spin::Once<InodeRef>,
 
     /// SIGIO owner (Linux f_owner), allocated on first use
     /// (`io::fasync`)
@@ -589,7 +694,7 @@ pub struct File {
     /// Credentials of the opener (Linux file->f_cred): permission checks
     /// that must not be satisfied by whoever later uses the descriptor
     /// (confused deputy), e.g. netlink configuration requests
-    pub f_cred: crate::task::Cred,
+    pub f_cred: Arc<crate::task::Cred>,
 
     /// Per-open state of the file's filesystem (Linux private_data), set
     /// at most once, by `FileOps::open`
@@ -598,7 +703,7 @@ pub struct File {
     /// The epoll items watching this file (Linux f_ep), linked through
     /// their `fllink` (no allocation), removed at its last close (spin
     /// leaf)
-    pub f_ep: Mutex<crate::util::list::ArcList<crate::io::epoll::FlAdapter>>,
+    pub f_ep: Spinlock<crate::util::list::ArcList<crate::io::epoll::FlAdapter>>,
 
     /// The writeback errors of its mapping and filesystem it has seen
     /// (Linux f_wb_err, f_sb_err): sampled at open, advanced by fsync
@@ -659,28 +764,32 @@ impl File {
         flags: u32,
         f_op: &'static dyn FileOps,
     ) -> Self {
-        Self {
+        let base_mode = FMode::from_open_flags(flags, &dentry);
+        let mut f = Self {
             dentry,
             mnt,
             pos: AtomicU64::new(0),
             f_pos_lock: sync::Mutex::new(()),
-            f_ep: Mutex::new(crate::util::list::ArcList::new()),
-            f_lock: Mutex::new(flags),
+            f_ep: Spinlock::new(crate::util::list::ArcList::new()),
+            f_lock: Spinlock::new(flags),
             f_iocb: AtomicU32::new(RwFlags::from_file(flags).bits()),
-            can_odirect: false,
+            f_mode: base_mode,
             f_op,
-            path_only: flags & flags::O_PATH != 0,
+            f_mapping: spin::Once::new(),
             f_owner: spin::Once::new(),
             write_access: None,
             i_write: None,
-            f_cred: crate::task::current_cred(),
+            f_cred: crate::task::current_cred_arc(),
             private: spin::Once::new(),
             f_wb_err: AtomicU32::new(0),
             f_sb_err: AtomicU32::new(0),
             f_task_work: CallbackHead::new(____fput),
             mod_ref: None,
+        };
+        if !base_mode.contains(FMode::PATH) {
+            f.f_mode |= f_op.f_mode(&f);
         }
-        .sampled()
+        f.sampled()
     }
 
     /// With the writeback errors of its mapping and filesystem sampled
@@ -738,8 +847,9 @@ impl File {
         f_op: &'static dyn FileOps,
         private: Arc<dyn core::any::Any + Send + Sync>,
     ) -> Self {
-        let f = Self::new(dentry, mnt, flags, f_op);
+        let mut f = Self::new(dentry, mnt, flags, f_op);
         f.private.call_once(|| private);
+        f.refresh_f_mode();
         f
     }
 
@@ -753,12 +863,19 @@ impl File {
         self.private.get()?.clone().downcast::<T>().ok()
     }
 
+    /// Override the inode whose page cache backs this file (Linux setting
+    /// `file->f_mapping` during `f_op->open`, e.g. `blkdev_open`). Set at most
+    /// once during open.
+    pub fn set_mapping(&self, inode: InodeRef) {
+        self.f_mapping.call_once(|| inode);
+    }
+
     /// The inode whose page cache holds the file's data (Linux
-    /// f_mapping->host): a block device node's is the device's bdev
-    /// inode, every other file's its own
+    /// `f_mapping->host`): the `f_mapping` override if set (e.g. a block
+    /// device node's bdev inode), else the dentry's own inode.
     pub fn mapping_inode(&self) -> Option<InodeRef> {
-        if let Some(b) = self.private_ref::<crate::fs::pageio::blkdev_ops::BdevFile>() {
-            return Some(b.bdev.bd_inode.clone());
+        if let Some(m) = self.f_mapping.get() {
+            return Some(m.clone());
         }
         self.get_inode()
     }
@@ -781,8 +898,9 @@ impl File {
     /// Take f_pos_lock for a position-based syscall (Linux fdget_pos):
     /// only regular files and directories need it (FMODE_ATOMIC_POS)
     pub fn pos_lock(&self) -> Option<sync::MutexGuard<'_, ()>> {
-        let m = self.get_inode()?.mode();
-        (m.is_file() || m.is_dir()).then(|| self.f_pos_lock.lock())
+        self.f_mode
+            .contains(FMode::ATOMIC_POS)
+            .then(|| self.f_pos_lock.lock())
     }
 
     /// Advance the position by `n` bytes, the old one (Linux: `f_pos`
@@ -792,6 +910,25 @@ impl File {
         let p = self.pos.load(Ordering::Relaxed);
         self.pos.store(p.wrapping_add(n), Ordering::Relaxed);
         p
+    }
+
+    /// Run `f` with the effective I/O offset: `at` for positioned I/O
+    /// (`pread`/`pwrite`, leaving `f_pos` untouched), or the current `f_pos`
+    /// when `at` is `None` (writing the updated `*pos` back on `Ok`).
+    ///
+    /// Callers in the syscall layer already hold `f_pos_lock` when `at` is
+    /// `None`, so this does not re-acquire it.
+    pub fn with_pos<R>(
+        &self,
+        at: Option<u64>,
+        f: impl FnOnce(&mut u64) -> Result<R, KernelError>,
+    ) -> Result<R, KernelError> {
+        let mut pos = at.unwrap_or_else(|| self.get_pos());
+        let r = f(&mut pos)?;
+        if at.is_none() {
+            self.set_pos(pos);
+        }
+        Ok(r)
     }
 
     /// Drop open-only flags before the file is shared (Linux
@@ -838,16 +975,62 @@ impl File {
         RwFlags::from_bits_retain(self.f_iocb.load(Ordering::Relaxed))
     }
 
+    /// Resolve effective I/O flags for one read or write by combining this
+    /// file's `f_iocb` flags with per-call `RWF_*` flags (Linux
+    /// `init_sync_kiocb` + `kiocb_set_rw_flags`).
+    #[inline]
+    pub fn resolve_rw_flags(&self, call: RwFlags) -> RwFlags {
+        RwFlags::resolve(self.iocb_flags(), call)
+    }
+
+    /// The open file's mode and capability flags (Linux `file->f_mode`).
+    #[inline]
+    pub fn f_mode(&self) -> FMode {
+        self.f_mode
+    }
+
+    /// Recompute `f_mode` before the file is shared (e.g. after `->open` or
+    /// `prepare_file` populates `file.private`).
+    pub fn refresh_f_mode(&mut self) {
+        let open_flags = *self.f_lock.get_mut();
+        let base = FMode::from_open_flags(open_flags, &self.dentry);
+        self.f_mode = if base.contains(FMode::PATH) {
+            base
+        } else {
+            base | self.f_op.f_mode(self)
+        };
+    }
+
+    /// Clear specific `FMode` capability bits before the file is shared
+    /// (e.g. `shmem_file_setup` leaving `CAN_ODIRECT` unset on a memfd until
+    /// reopened through `/proc/self/fd`).
+    pub fn clear_f_mode(&mut self, bits: FMode) {
+        self.f_mode.remove(bits);
+    }
+
+    /// File has a real `poll` implementation and may be added to epoll
+    /// (Linux `file_can_poll`).
+    #[inline]
+    pub fn can_poll(&self) -> bool {
+        self.f_mode.contains(FMode::CAN_POLL)
+    }
+
     /// O_DIRECT may be set on the file (Linux FMODE_CAN_ODIRECT)
     #[inline]
     pub fn can_odirect(&self) -> bool {
-        self.can_odirect
+        self.f_mode.contains(FMode::CAN_ODIRECT)
     }
 
-    /// Fix FMODE_CAN_ODIRECT at the end of the open, before the file is
-    /// shared (`open::dentry_open`)
-    pub fn set_can_odirect(&mut self) {
-        self.can_odirect = self.f_op.can_odirect(self);
+    /// O_DIRECT I/O on this file can be submitted asynchronously (`dio_submit`).
+    #[inline]
+    pub fn can_async_dio(&self) -> bool {
+        self.f_mode.contains(FMode::CAN_ASYNC_DIO)
+    }
+
+    /// Polled I/O on this file can be reaped via `iopoll`.
+    #[inline]
+    pub fn can_iopoll(&self) -> bool {
+        self.f_mode.contains(FMode::CAN_IOPOLL)
     }
 
     /// A path-only (O_PATH) file (Linux FMODE_PATH): it names a place
@@ -855,25 +1038,19 @@ impl File {
     /// of the descriptor is EBADF
     #[inline]
     pub fn is_path(&self) -> bool {
-        self.path_only
+        self.f_mode.contains(FMode::PATH)
     }
 
     /// Check if file is readable
+    #[inline]
     pub fn is_readable(&self) -> bool {
-        if self.path_only {
-            return false;
-        }
-        let mode = self.get_flags() & flags::O_ACCMODE;
-        mode == flags::O_RDONLY || mode == flags::O_RDWR
+        self.f_mode.contains(FMode::READ)
     }
 
     /// Check if file is writable
+    #[inline]
     pub fn is_writable(&self) -> bool {
-        if self.path_only {
-            return false;
-        }
-        let mode = self.get_flags() & flags::O_ACCMODE;
-        mode == flags::O_WRONLY || mode == flags::O_RDWR
+        self.f_mode.contains(FMode::WRITE)
     }
 
     /// Check if this is a directory
@@ -890,7 +1067,7 @@ impl File {
     /// `io::fasync::fasync_helper`, which sets or clears O_ASYNC with the
     /// list change under it, so the flag means "on a fasync list" (Linux
     /// fasync_insert_entry / fasync_remove_entry)
-    pub(crate) fn f_lock(&self) -> crate::sync::spin::MutexGuard<'_, u32> {
+    pub(crate) fn f_lock(&self) -> crate::sync::SpinlockGuard<'_, u32> {
         self.f_lock.lock()
     }
 
@@ -902,11 +1079,12 @@ impl File {
 
     /// Read from file
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, KernelError> {
-        self.read_iter(&mut IovDest::kernel(buf), None, RwFlags::empty())
+        self.read_iter(&mut IovDest::kernel(buf), None, self.iocb_flags())
     }
 
     /// Read into `to` at `at` (None: the file position, which advances)
-    /// (Linux vfs_read / vfs_iter_read)
+    /// (Linux vfs_read / vfs_iter_read). `flags` must be resolved via
+    /// [`File::resolve_rw_flags`] or [`File::iocb_flags`].
     pub fn read_iter(
         &self,
         to: &mut IovDest<'_>,
@@ -916,8 +1094,8 @@ impl File {
         if !self.is_readable() {
             return Err(KernelError::PermissionDenied);
         }
+        debug_assert!(!flags.contains(RwFlags::NOAPPEND));
         let want = !to.is_empty();
-        let flags = flags | self.iocb_flags();
         let r = self.f_op.read_iter(self, to, at, flags);
         // A regular file read asking for data (Linux filemap_read)
         if want && let Some(i) = self.get_inode().filter(|i| i.mode().is_file()) {
@@ -939,52 +1117,33 @@ impl File {
 
     /// Write at the file position
     pub fn write(&self, buf: &[u8]) -> Result<usize, KernelError> {
-        self.write_at(buf, None, RwFlags::empty(), None)
+        self.write_at(buf, None, self.iocb_flags())
     }
 
     /// Positioned read - read at given offset without modifying file position
     pub fn pread(&self, buf: &mut [u8], offset: u64) -> Result<usize, KernelError> {
-        self.read_iter(&mut IovDest::kernel(buf), Some(offset), RwFlags::empty())
+        self.read_iter(&mut IovDest::kernel(buf), Some(offset), self.iocb_flags())
     }
 
     /// Positioned write (the file position is not used or changed)
     pub fn pwrite(&self, buf: &[u8], offset: u64) -> Result<usize, KernelError> {
-        self.write_at(buf, Some(offset), RwFlags::empty(), None)
-    }
-
-    /// Read with RWF flags (for preadv2/pwritev2 with RWF_NOWAIT support)
-    pub fn read_with_flags(&self, buf: &mut [u8], flags: RwFlags) -> Result<usize, KernelError> {
-        self.read_iter(&mut IovDest::kernel(buf), None, flags)
-    }
-
-    /// Positioned read with RWF flags
-    pub fn pread_with_flags(
-        &self,
-        buf: &mut [u8],
-        offset: u64,
-        flags: RwFlags,
-    ) -> Result<usize, KernelError> {
-        self.read_iter(&mut IovDest::kernel(buf), Some(offset), flags)
+        self.write_at(buf, Some(offset), self.iocb_flags())
     }
 
     /// Write `buf` at `at` (None: the file position, which advances);
-    /// see [`File::write_iter`]
+    /// see [`File::write_iter`].
     pub fn write_at(
         &self,
         buf: &[u8],
         at: Option<u64>,
         flags: RwFlags,
-        append: Option<bool>,
     ) -> Result<usize, KernelError> {
-        self.write_iter(&mut IovSource::kernel(buf), at, flags, append)
+        self.write_iter(&mut IovSource::kernel(buf), at, flags)
     }
 
-    /// Write `from` at `at` (None: the file position, which advances)
-    /// (Linux vfs_write + generic_file_write_iter). Regular files are
-    /// written under the inode's
-    /// i_rwsem, held across all chunks: in append mode (`append`:
-    /// RWF_APPEND / RWF_NOAPPEND, None = the file's O_APPEND) the data
     /// Write `from` through `f_op->write_iter` (Linux `vfs_write`).
+    /// `flags` must be resolved via [`File::resolve_rw_flags`] or
+    /// [`File::iocb_flags`] (carrying the effective `RwFlags::APPEND` bit).
     /// Does not acquire `i_rwsem`; regular storage filesystems use
     /// [`generic_file_write_iter`] so virtual filesystems (`tracefs`,
     /// `kernfs`, `procfs`, `cgroupfs`, `debugfs`) do not nest subsystem
@@ -994,15 +1153,11 @@ impl File {
         from: &mut IovSource<'_>,
         at: Option<u64>,
         flags: RwFlags,
-        append: Option<bool>,
     ) -> Result<usize, KernelError> {
         if !self.is_writable() {
             return Err(KernelError::PermissionDenied);
         }
-        let mut flags = flags | self.iocb_flags();
-        if let Some(a) = append {
-            flags.set(RwFlags::APPEND, a);
-        }
+        debug_assert!(!flags.contains(RwFlags::NOAPPEND));
         self.f_op.write_iter(self, from, at, flags)
     }
 
@@ -1038,7 +1193,7 @@ impl File {
 fn advance(
     seq: &crate::util::errseq::ErrSeq,
     since: &AtomicU32,
-    lock: &Mutex<u32>,
+    lock: &Spinlock<u32>,
 ) -> Result<(), KernelError> {
     if seq.check(since.load(Ordering::Relaxed)).is_none() {
         return Ok(());
@@ -1092,13 +1247,14 @@ impl File {
         f_op: &'static dyn FileOps,
         init: impl FnOnce(&mut File) -> Result<(), KernelError>,
     ) -> Result<FileRef, KernelError> {
-        let obj = crate::mm::slab::FILP_CACHE.alloc().cast::<FileObj>();
+        let obj = crate::mm::alloc::slab::FILP_CACHE.alloc().cast::<FileObj>();
         if obj.is_null() {
             return Err(KernelError::OutOfMemory);
         }
         // SAFETY: freshly allocated `FILP_CACHE` object; no reference names it.
         let slot = unsafe { (&raw mut (*obj).f).cast::<File>() };
-        let f_cred = crate::task::current_cred();
+        let f_cred = crate::task::current_cred_arc();
+        let base_mode = FMode::from_open_flags(flags, &dentry);
         // SAFETY: `slot` is aligned and writable for `File`.
         unsafe {
             slot.write(File {
@@ -1106,12 +1262,12 @@ impl File {
                 mnt,
                 pos: AtomicU64::new(0),
                 f_pos_lock: sync::Mutex::new(()),
-                f_ep: Mutex::new(crate::util::list::ArcList::new()),
-                f_lock: Mutex::new(flags),
+                f_ep: Spinlock::new(crate::util::list::ArcList::new()),
+                f_lock: Spinlock::new(flags),
                 f_iocb: AtomicU32::new(RwFlags::from_file(flags).bits()),
-                can_odirect: false,
+                f_mode: base_mode,
                 f_op,
-                path_only: flags & flags::O_PATH != 0,
+                f_mapping: spin::Once::new(),
                 f_owner: spin::Once::new(),
                 write_access: None,
                 i_write: None,
@@ -1125,12 +1281,15 @@ impl File {
         }
         // SAFETY: `slot` is now initialized and exclusively owned.
         let f_mut = unsafe { &mut *slot };
+        if !base_mode.contains(FMode::PATH) {
+            f_mut.f_mode |= f_op.f_mode(f_mut);
+        }
         f_mut.sample_wb_err();
         if let Err(e) = init(f_mut) {
             // SAFETY: drop initialized `File` before returning the slab slot.
             unsafe {
                 core::ptr::drop_in_place(slot);
-                crate::mm::slab::FILP_CACHE.free(obj.cast());
+                crate::mm::alloc::slab::FILP_CACHE.free(obj.cast());
             }
             return Err(e);
         }
@@ -1157,7 +1316,7 @@ impl File {
     /// setting f_ref to one last): the one way to a [`FileRef`]; ENOMEM
     /// (the file dropped: released as never opened)
     pub fn alloc(self) -> Result<FileRef, KernelError> {
-        let obj = crate::mm::slab::FILP_CACHE.alloc().cast::<FileObj>();
+        let obj = crate::mm::alloc::slab::FILP_CACHE.alloc().cast::<FileObj>();
         if obj.is_null() {
             return Err(KernelError::OutOfMemory);
         }
@@ -1191,6 +1350,7 @@ impl Drop for File {
     fn drop(&mut self) {
         self.__fput();
         drop(core::mem::take(&mut self.private));
+        drop(core::mem::take(&mut self.f_mapping));
         drop(self.i_write.take());
         drop(self.write_access.take());
         drop(self.mod_ref.take());
@@ -1469,14 +1629,6 @@ impl Drop for DenyWrite {
     }
 }
 
-/// Drop a reference (Linux fput): the last one's release runs later,
-/// with nothing held, in the dropping task on its way back to user mode
-/// (task_work), or from interrupt context, a kernel thread or a task
-/// past `exit_task_work` in the system workqueue (`delayed_fput`)
-pub fn fput(f: FileRef) {
-    drop(f);
-}
-
 /// close(2)'s drop (Linux fput_close_sync): the last reference releases
 /// the file before returning, so the close is complete when the call
 /// returns (a pipe's reader sees EOF, a socket is gone). The caller
@@ -1504,12 +1656,12 @@ fn release(f: Last) {
 /// count stays 0 there (type-stable), so an RCU reader that loaded its
 /// address finds no file to count until a new one is put there
 fn file_free(p: *mut File) {
-    crate::mm::slab::FILP_CACHE.free(p.cast());
+    crate::mm::alloc::slab::FILP_CACHE.free(p.cast());
 }
 
 /// Queue the release of `f` (Linux __fput_deferred)
 fn fput_deferred(f: Last) {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let p = f.as_ptr();
     if !crate::sync::in_interrupt() && !me.is_kthread() {
         // SAFETY: `p` is live; its head is on no list (it is queued once,
@@ -1620,8 +1772,6 @@ pub fn generic_write_sync(
     Ok(n)
 }
 
-pub use super::ioctl::{FIONREAD, put_fionread};
-
 /// The operations of a path-only (O_PATH) file (Linux do_dentry_open's
 /// empty_fops): none, as no I/O reaches it
 pub struct EmptyFileOps;
@@ -1634,38 +1784,21 @@ impl FileOps for EmptyFileOps {
 
 pub static EMPTY_FOPS: EmptyFileOps = EmptyFileOps;
 
-/// Null file ops - returns errors for all operations
-pub struct NullFileOps;
+/// Default `i_fop` for inodes that cannot be opened directly (Linux
+/// `no_open_fops`: pseudo inodes, symlinks, sockets): `ENXIO` on open.
+pub struct NoOpenFileOps;
 
-impl FileOps for NullFileOps {
+impl FileOps for NoOpenFileOps {
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
 
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _flags: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-
-    fn write_iter(
-        &self,
-        _file: &File,
-        _from: &mut IovSource<'_>,
-        _at: Option<u64>,
-        _flags: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-
-    fn poll(&self, _file: &File, _pt: Option<&mut PollTable<'_>>) -> u16 {
-        POLLERR
+    fn open(&self, _file: &File) -> Result<(), KernelError> {
+        Err(KernelError::NoDeviceOrAddress)
     }
 }
+
+pub static NO_OPEN_FOPS: NoOpenFileOps = NoOpenFileOps;
 
 /// Generic regular-file write under `inode.i_rwsem` (Linux
 /// `generic_file_write_iter`). Enforces `IS_SWAPFILE`, `O_APPEND` /
@@ -1719,9 +1852,6 @@ pub fn generic_file_write_iter(
     generic_write_sync(file, pos, n, flags)
 }
 
-/// Static null file ops
-pub static NULL_FILE_OPS: NullFileOps = NullFileOps;
-
 // ============================================================================
 // Character Device File Operations
 // ============================================================================
@@ -1758,22 +1888,8 @@ impl FileOps for CharDevFileOps {
         Ok(())
     }
 
-    fn mmap(&self, file: &File, shared: bool) -> Result<(), KernelError> {
-        Self::dev(file)?.mmap_check(file, shared)
-    }
-
-    fn mmap_range(&self, file: &File, offset: u64, len: u64) -> Result<(), KernelError> {
-        Self::dev(file)?.mmap_range(file, offset, len)
-    }
-
-    fn maps_driver_pages(&self, file: &File) -> bool {
-        Self::dev(file).is_ok_and(|d| d.maps_driver_pages(file))
-    }
-
-    unsafe fn map_page(&self, file: &File, off: u64, idx: u64) -> Option<Result<u64, KernelError>> {
-        let dev = Self::dev(file).ok()?;
-        // SAFETY: forwards `FileOps::map_page` contract to `CharDevice::map_page`.
-        unsafe { dev.map_page(file, off, idx) }
+    fn mmap(&self, file: &File, req: &MmapReq) -> Result<MmapSpec, KernelError> {
+        Self::dev(file)?.mmap(file, req)
     }
 
     /// Positioned I/O only for a positional device (else ESPIPE from
@@ -1830,8 +1946,12 @@ impl FileOps for CharDevFileOps {
         }
     }
 
-    fn can_poll(&self, file: &File) -> bool {
-        Self::dev(file).is_ok_and(|d| d.can_poll())
+    fn f_mode(&self, file: &File) -> FMode {
+        if Self::dev(file).is_ok_and(|d| d.can_poll()) {
+            FMode::CAN_POLL
+        } else {
+            FMode::empty()
+        }
     }
 }
 
@@ -1852,4 +1972,131 @@ pub fn filp_flush(file: &File, owner: u64) {
         crate::fs::posix_lock::release_posix_locks_on_close(file, owner);
     }
     file.f_op.flush(file);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::dentry::Dentry;
+    use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS, Timespec};
+
+    struct DefaultFops;
+    impl FileOps for DefaultFops {
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+    }
+    static DEFAULT_FOPS: DefaultFops = DefaultFops;
+
+    struct PollableFops;
+    impl FileOps for PollableFops {
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+
+        fn f_mode(&self, _file: &File) -> FMode {
+            FMode::CAN_POLL
+        }
+    }
+    static POLLABLE_FOPS: PollableFops = PollableFops;
+
+    fn test_inode(ino: u64, mode: InodeMode, f_op: Option<&'static dyn FileOps>) -> InodeRef {
+        let mut init = Inode::new(ino, mode, 0, 0, 0, Timespec::ZERO, None, &NULL_INODE_OPS);
+        if let Some(op) = f_op {
+            init = init.with_fop(op);
+        }
+        Inode::alloc(init).unwrap()
+    }
+
+    /// Default `FileOps` does not opt into `FMode::CAN_POLL` (Linux
+    /// `file_can_poll`), while an explicit `f_mode` opt-in sets it on `File`.
+    #[test]
+    // `File::new` calls `current_cred()`, which reads an EL1 per-CPU register on aarch64.
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn default_fops_cannot_poll_and_opt_in_sets_can_poll() {
+        let inode = test_inode(1, InodeMode::regular(0o644), Some(&DEFAULT_FOPS));
+        let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
+
+        let default_file = File::new(dentry.clone(), None, flags::O_RDWR, &DEFAULT_FOPS);
+        assert!(!default_file.f_mode().contains(FMode::CAN_POLL));
+        assert!(!default_file.can_poll());
+        assert!(default_file.is_readable());
+        assert!(default_file.is_writable());
+
+        let poll_file = File::new(dentry, None, flags::O_RDONLY, &POLLABLE_FOPS);
+        assert!(poll_file.f_mode().contains(FMode::CAN_POLL));
+        assert!(poll_file.can_poll());
+        assert!(poll_file.is_readable());
+        assert!(!poll_file.is_writable());
+    }
+
+    /// Per-inode `i_fop` dispatches directly without `sb.fs_type.file_ops`:
+    /// custom `with_fop`, special-inode defaults, and `NO_OPEN_FOPS` fallback.
+    #[test]
+    fn inode_i_fop_dispatch_without_sb_file_ops() {
+        let custom = test_inode(10, InodeMode::regular(0o644), Some(&POLLABLE_FOPS));
+        assert!(custom.i_fop().as_any().is::<PollableFops>());
+
+        let default_reg = test_inode(11, InodeMode::regular(0o644), None);
+        assert!(default_reg.i_fop().as_any().is::<NoOpenFileOps>());
+
+        let fifo = test_inode(12, InodeMode::fifo(0o600), None);
+        assert!(fifo.i_fop().as_any().is::<crate::io::pipe::FifoFileOps>());
+
+        let chr = test_inode(13, InodeMode::chardev(0o600), None);
+        assert!(chr.i_fop().as_any().is::<CharDevFileOps>());
+
+        let blk = test_inode(14, InodeMode::blockdev(0o600), None);
+        assert!(
+            blk.i_fop()
+                .as_any()
+                .is::<crate::fs::pageio::blkdev_ops::BlockFileOps>()
+        );
+    }
+
+    /// `File::mapping_inode` returns the dentry inode by default and returns
+    /// the `f_mapping` override cleanly without downcasting `File::private`.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn file_mapping_inode_uses_f_mapping_override() {
+        let node_inode = test_inode(20, InodeMode::blockdev(0o600), None);
+        let bdev_inode = test_inode(21, InodeMode::blockdev(0o600), None);
+        let dentry = DentryRef::new(Dentry::new_root(
+            node_inode.clone(),
+            alloc::sync::Weak::new(),
+        ))
+        .unwrap();
+
+        let file = File::new(dentry, None, flags::O_RDWR, &DEFAULT_FOPS);
+        assert!(InodeRef::ptr_eq(
+            &file.mapping_inode().unwrap(),
+            &node_inode
+        ));
+
+        file.set_mapping(bdev_inode.clone());
+        assert!(InodeRef::ptr_eq(
+            &file.mapping_inode().unwrap(),
+            &bdev_inode
+        ));
+        assert!(InodeRef::ptr_eq(&file.get_inode().unwrap(), &node_inode));
+    }
+
+    /// `RwFlags::resolve` merges file-level `O_APPEND` with per-call
+    /// `RWF_APPEND` / `RWF_NOAPPEND` and strips `NOAPPEND`.
+    #[test]
+    fn rw_flags_resolve_append_and_noappend() {
+        assert!(RwFlags::resolve(RwFlags::APPEND, RwFlags::empty()).contains(RwFlags::APPEND));
+        assert!(RwFlags::resolve(RwFlags::empty(), RwFlags::APPEND).contains(RwFlags::APPEND));
+        let cleared = RwFlags::resolve(RwFlags::APPEND | RwFlags::DIRECT, RwFlags::NOAPPEND);
+        assert!(!cleared.contains(RwFlags::APPEND));
+        assert!(!cleared.contains(RwFlags::NOAPPEND));
+        assert!(cleared.contains(RwFlags::DIRECT));
+    }
+
+    #[test]
+    fn mmap_spec_flags_and_defaults() {
+        let spec = MmapSpec::page_cache().with_flags(crate::mm::vma::VmFlags::DONTCOPY);
+        assert!(spec.vm_flags.contains(crate::mm::vma::VmFlags::DONTCOPY));
+        assert!(spec.hold.is_none());
+    }
 }

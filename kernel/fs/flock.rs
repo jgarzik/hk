@@ -75,11 +75,6 @@ impl FileLock {
         }
     }
 
-    /// Check if currently unlocked
-    pub fn is_unlocked(&self) -> bool {
-        self.lock_type == LockType::None
-    }
-
     /// Try to acquire a shared lock
     ///
     /// Returns Ok(()) if lock acquired, Err if would block or conflict

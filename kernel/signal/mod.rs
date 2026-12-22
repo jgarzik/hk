@@ -71,9 +71,6 @@ impl SigSet {
     /// Empty signal set (no signals)
     pub const EMPTY: Self = Self(0);
 
-    /// Full signal set (all signals)
-    pub const FULL: Self = Self(!0);
-
     /// Create a new empty signal set
     pub const fn new() -> Self {
         Self(0)
@@ -163,6 +160,7 @@ pub mod sa_flags {
     /// Don't create zombie on child death
     pub const SA_NOCLDWAIT: u64 = 2;
     /// Call handler with siginfo_t
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SA_SIGINFO: u64 = 4;
     /// Use alternate signal stack
     pub const SA_ONSTACK: u64 = 0x08000000;
@@ -171,6 +169,7 @@ pub mod sa_flags {
     /// Don't block signal during handler
     pub const SA_NODEFER: u64 = 0x40000000;
     /// Reset handler to default after handling
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SA_RESETHAND: u64 = 0x80000000;
     /// Handler has restorer function
     pub const SA_RESTORER: u64 = 0x04000000;
@@ -209,8 +208,10 @@ impl Trap {
 #[derive(Debug, Clone, Copy)]
 pub enum TrapSet {
     /// Nothing (arm64 BRK: Linux arm64_force_sig_fault alone)
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     Keep,
     /// The vector and error code, not the address (x86-64 do_trap)
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     Code { trapno: u64, error: u64 },
     /// Everything (a page fault: set_signal_archinfo, set_thread_esr;
     /// arm64_notify_die with address 0)
@@ -234,7 +235,7 @@ impl TrapSet {
 /// bad_area_access_error): SEGV_ACCERR if a VMA of the current task
 /// covers it, else SEGV_MAPERR
 pub fn segv_code(addr: u64) -> i32 {
-    let mapped = crate::task::percpu::current()
+    let mapped = crate::task::current::current()
         .mm()
         .is_some_and(|mm| mm.mmap_read().find_vma(addr).is_some());
     if mapped {
@@ -253,6 +254,7 @@ pub const SIG_DFL: u64 = 0;
 /// Special handler value: ignore signal
 pub const SIG_IGN: u64 = 1;
 /// Special handler value: error
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const SIG_ERR: u64 = !0;
 
 /// Signal disposition
@@ -318,16 +320,6 @@ impl SigAction {
         }
     }
 
-    /// Create a signal action to ignore the signal
-    pub const fn ignore() -> Self {
-        Self {
-            handler: SigHandler::Ignore,
-            flags: 0,
-            restorer: 0,
-            mask: SigSet::EMPTY,
-        }
-    }
-
     /// Check if this action ignores the signal
     pub fn is_ignore(&self) -> bool {
         matches!(self.handler, SigHandler::Ignore)
@@ -382,7 +374,7 @@ pub struct SigHand {
     /// table, one per signal at [`Signal::idx`] (Linux action[sig - 1]),
     /// built in the heap: the array moved through fork's stack frames
     /// used ~9 KB of the 16 KB kernel stack
-    siglock: crate::sync::spin::Mutex<Box<[SigAction]>>,
+    siglock: crate::sync::Spinlock<Box<[SigAction]>>,
     /// References dropped a grace period late: a table a task stops
     /// naming may still be read under RCU (Linux frees it
     /// SLAB_TYPESAFE_BY_RCU)
@@ -397,8 +389,8 @@ crate::instance_lock!(SigHand, siglock, Box<[SigAction]>);
 pub type SigGuard<'a> = crate::sync::InstanceGuard<'a, SigHand>;
 
 /// A table's siglock over its actions, one lockdep class for every table
-fn new_siglock(actions: Box<[SigAction]>) -> crate::sync::spin::Mutex<Box<[SigAction]>> {
-    crate::sync::spin::Mutex::new(actions)
+fn new_siglock(actions: Box<[SigAction]>) -> crate::sync::Spinlock<Box<[SigAction]>> {
+    crate::sync::Spinlock::new(actions)
 }
 
 /// `sig`'s action in the table whose siglock `g` holds (Linux
@@ -481,17 +473,6 @@ impl SigHand {
             }
         }
         (ign, cgt)
-    }
-
-    /// Set `sig`'s action under its siglock; the old one, or EINVAL for
-    /// SIGKILL and SIGSTOP, whose action cannot change (Linux
-    /// do_sigaction)
-    pub fn set_action(&self, sig: Signal, action: SigAction) -> Result<SigAction, KernelError> {
-        if sig.kernel_only() {
-            return Err(KernelError::InvalidArgument);
-        }
-        let mut g = SigGuard::lock(self);
-        Ok(core::mem::replace(&mut g[sig.idx()], action))
     }
 
     /// Deep clone for fork (without CLONE_SIGHAND)
@@ -674,6 +655,11 @@ pub struct TaskSignalState {
     /// reads and PTRACE_SETSIGINFO replaces (Linux last_siginfo); none
     /// outside a ptrace stop
     pub last_siginfo: Option<SigInfo>,
+    /// Seccomp filter chain head (Linux `task->seccomp.filter`, under
+    /// `sighand->siglock` beside `Task.seccomp_mode`): stacked filters
+    /// are immutable and reference-counted; TSYNC validates and updates
+    /// every live thread of the group under one `siglock` hold.
+    pub seccomp_filter: Option<Arc<crate::seccomp::SeccompFilter>>,
 }
 
 /// [`TaskSignalState::jobctl`] bits (Linux JOBCTL_*, same positions)
@@ -790,7 +776,7 @@ impl ForkDelay {
         // Under the forking task's siglock (Linux copy_process, and its
         // failure path: hlist_del_init(&delayed.node) under siglock); its
         // group keeps that table while it lives
-        let me = crate::task::percpu::current();
+        let me = crate::task::current::current();
         let rcu = crate::sync::rcu::read_lock();
         let g = lock_task_sighand(&me, &rcu).expect("a forking task names a table");
         let mut gp = grp.shared(&g);
@@ -930,11 +916,12 @@ impl TaskSignalState {
             jobctl: 0,
             ptrace_code: 0,
             last_siginfo: None,
+            seccomp_filter: None,
         }
     }
 
     /// A task's state with nothing pending or blocked (a kernel thread;
-    /// a user task's comes from `fork_signal` or `init_task_signal`)
+    /// a user task's comes from `fork_signal` or `init_fresh_signal_locked`)
     pub fn new() -> Self {
         Self::boot()
     }
@@ -997,62 +984,22 @@ use crate::task::tasklist::TASKLIST;
 // Task Signal APIs
 // =============================================================================
 
-/// Initialize signal state for new task `t`
-///
-/// Called when creating the init process at boot (failure cannot be
-/// reported). Also initializes the SignalStruct (which contains
-/// rlimits), in process group and session `pids` (Linux
-/// init_signals.pids: init_struct_pid).
-pub fn init_task_signal(
-    t: &Task,
-    sighand: Arc<SigHand>,
-    pids: [Option<Arc<crate::task::pid::Pid>>; 2],
-) {
-    // Built before TASKLIST is taken, with init's limits (init_rlimits)
-    let s = SignalStruct::alloc_nofail();
-    // The global init (Linux init_signals: SIGNAL_UNKILLABLE)
-    s.set_unkillable();
-    let state = TaskSignalState::new();
-    let mut table = TASKLIST.write();
-    if table.view(t).is_some() {
-        sighand.get(&mut table);
-        // The group's thread list, under its table's siglock (Linux
-        // init_signals: thread_head holds init_task)
-        let mut g = SigGuard::lock(&sighand);
-        s.set_owner(&mut table, &mut g, &sighand);
-        let me = crate::task::tasklist::task_ref(t);
-        s.threads.access_mut(&mut table, &mut g).push_back(me);
-        // Its own state is the table's from now on
-        t.sig.set_owner(&mut g, &sighand);
-        *sig_of(t, &g) = state;
-        t.set_sigpending(false);
-        drop(g);
-        // Named before anyone can lock it
-        t.sighand.replace(Some(sighand), &mut table).defer_put();
-    }
-    let pid = table.view(t).and_then(|v| v.thread_pid());
-    s.set_leader_pid(&mut table, pid);
-    if table.view(t).is_some() {
-        let [pg, ses] = pids;
-        // The group had none (new: nothing to retire)
-        s.pgrp.replace(pg, &mut table).defer_put();
-        s.session.replace(ses, &mut table).defer_put();
-        t.set_cpu_group(&s);
-        // Its leader joins their lists (Linux attach_pid)
-        table.attach_pids(t);
-    }
-}
-
-/// Initialize signal handlers and `SignalStruct` for a kernel usermode helper
-/// process under an existing `TASKLIST` write hold, so concurrent walkers
-/// never observe a half-initialized `UserProcess` without `sighand`.
-pub fn init_umh_signal_locked(
+/// Initialize signal handlers and `SignalStruct` for a freshly created
+/// process (boot init PID 1 or a kernel usermode helper) under an existing
+/// `TASKLIST` write hold, so concurrent walkers never observe a
+/// half-initialized `UserProcess` without `sighand`.
+pub fn init_fresh_signal_locked(
     table: &mut crate::task::tasklist::GlobalTaskTable,
     t: &Task,
     sighand: Arc<SigHand>,
     s: Arc<SignalStruct>,
     pids: [Option<Arc<crate::task::pid::Pid>>; 2],
+    unkillable: bool,
 ) {
+    if unkillable {
+        // Namespace / global init (Linux init_signals: SIGNAL_UNKILLABLE)
+        s.set_unkillable();
+    }
     let state = TaskSignalState::new();
     if table.view(t).is_some() {
         sighand.get(table);
@@ -1096,7 +1043,7 @@ pub enum Disposition {
 
 /// The current task's disposition of `sig`
 pub fn disposition(sig: Signal) -> Disposition {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     if with_task_signal_state(&me, |st| st.blocked.contains(sig)).unwrap_or(false) {
         return Disposition::Ignored;
     }
@@ -1194,7 +1141,7 @@ fn retarget(g: &SigGuard<'_>, t: &Task, which: SigSet) {
         left = left.intersect(&s.blocked);
         if !u.sigpending() {
             recalc_sigpending_tsk(g, u, &s);
-            signal_wake_task(u, crate::task::percpu::WakeMode::Interruptible);
+            signal_wake_task(u, crate::task::sched::WakeMode::Interruptible);
         }
         drop(s);
         if left.is_empty() {
@@ -1208,7 +1155,7 @@ fn retarget(g: &SigGuard<'_>, t: &Task, which: SigSet) {
 /// have taken go to another thread (Linux exit_signals)
 #[inline(never)]
 pub fn exit_signals() {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     stop::exit_participate();
     if !me.sigpending() {
         return;
@@ -1237,9 +1184,50 @@ pub struct ForkSignal {
     joined: bool,
 }
 
+/// Seccomp state snapshotted atomically from a parent under its `siglock`
+/// (Linux `copy_seccomp`): `no_new_privs`, `seccomp_mode`, and
+/// `seccomp_filter` must be read together so a child can never inherit a
+/// TSYNC-installed filter without `no_new_privs`.
+struct ForkSeccomp {
+    mode: u8,
+    filter: Option<Arc<crate::seccomp::SeccompFilter>>,
+    no_new_privs: bool,
+}
+
+impl ForkSeccomp {
+    const fn disabled() -> Self {
+        Self {
+            mode: crate::seccomp::SECCOMP_MODE_DISABLED,
+            filter: None,
+            no_new_privs: false,
+        }
+    }
+
+    fn snapshot(parent: &Task, s: &TaskSignalState) -> Self {
+        Self {
+            mode: parent.seccomp_mode(),
+            filter: s.seccomp_filter.clone(),
+            no_new_privs: parent.no_new_privs(),
+        }
+    }
+
+    /// Apply `no_new_privs` and `seccomp_mode` onto `child`. Sets
+    /// `no_new_privs` before releasing `seccomp_mode` so no reader can observe
+    /// a filter mode without `no_new_privs`.
+    fn apply_task_flags(&self, child: &Task) {
+        if self.no_new_privs {
+            child.set_no_new_privs();
+        }
+        child
+            .seccomp_mode
+            .store(self.mode, core::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Build a child's signal state for fork/clone, or ENOMEM (Linux
-/// copy_sighand, copy_signal): its per-task state (for `Task::new`) and
-/// its shared objects
+/// copy_sighand, copy_signal, copy_seccomp): installs its per-task signal
+/// state and seccomp flags (`no_new_privs`, `seccomp_mode`, `seccomp_filter`)
+/// onto `child` and returns its shared objects (`ForkSignal`).
 ///
 /// If `share_sighand` is true (CLONE_SIGHAND), share the Arc<SigHand>.
 /// Otherwise, deep clone the signal handlers.
@@ -1254,14 +1242,15 @@ pub struct ForkSignal {
 /// memory at once, so it starts without one).
 pub fn fork_signal(
     parent: &Task,
+    child: &mut Task,
     share_sighand: bool,
     share_pending: bool,
     clear_sighand: bool,
     reset_sas: bool,
-) -> Result<(TaskSignalState, ForkSignal), KernelError> {
+) -> Result<ForkSignal, KernelError> {
     // Get parent's sighand and signal_state
-    // The parent's blocked mask and shared set (no queued info is
-    // copied: a child starts with nothing pending)
+    // The parent's blocked mask, seccomp state and shared set (no queued
+    // info is copied: a child starts with nothing pending)
     let (parent_sighand, parent_state) = {
         let table = TASKLIST.read();
         let parent = table.view(parent);
@@ -1270,7 +1259,20 @@ pub fn fork_signal(
             parent.and_then(|p| {
                 let g = lock_sighand_in(p.task, &table)?;
                 let s = sig_of(p.task, &g);
-                Some((s.blocked, s.trap, s.altstack))
+                // For CLONE_THREAD (`share_pending`), seccomp state is
+                // inherited under the shared siglock in `install_fork_signal`
+                // as the child joins `signal.threads` so it is serialized
+                // with any concurrent TSYNC (and avoids dropping a filter
+                // under siglock). For non-thread fork, snapshot
+                // `(no_new_privs, seccomp_mode, seccomp_filter)` atomically
+                // under `siglock` so a TSYNC filter is never inherited without
+                // `no_new_privs`.
+                let seccomp = if share_pending {
+                    ForkSeccomp::disabled()
+                } else {
+                    ForkSeccomp::snapshot(p.task, &s)
+                };
+                Some((s.blocked, s.trap, s.altstack, seccomp))
             }),
         )
     };
@@ -1300,31 +1302,37 @@ pub fn fork_signal(
     // pending set): CLONE_THREAD shares it
     let (signal, joined) = fork_signal_struct(parent, share_pending)?;
 
-    // Clone per-task signal state
-    let child_state = match parent_state {
-        Some((blocked, trap, altstack)) => TaskSignalState {
-            blocked, // Inherit blocked mask
-            saved_sigmask: SigSet::EMPTY,
-            restart_block: restart::RestartBlock::None,
-            pending: SigPending::new(), // Fresh private pending
-            altstack: if reset_sas { AltStack::new() } else { altstack },
-            real_blocked: SigSet::EMPTY,
-            // The thread struct is copied (Linux arch_dup_task_struct)
-            trap,
-            // In no ptrace stop: the parent, running fork, is in none
-            jobctl: 0,
-            ptrace_code: 0,
-            last_siginfo: None,
-        },
-        None => TaskSignalState::new(),
+    // Clone per-task signal state and apply seccomp state onto `child`.
+    let (child_state, seccomp) = match parent_state {
+        Some((blocked, trap, altstack, mut seccomp)) => (
+            TaskSignalState {
+                blocked, // Inherit blocked mask
+                saved_sigmask: SigSet::EMPTY,
+                restart_block: restart::RestartBlock::None,
+                pending: SigPending::new(), // Fresh private pending
+                altstack: if reset_sas { AltStack::new() } else { altstack },
+                real_blocked: SigSet::EMPTY,
+                // The thread struct is copied (Linux arch_dup_task_struct)
+                trap,
+                // In no ptrace stop: the parent, running fork, is in none
+                jobctl: 0,
+                ptrace_code: 0,
+                last_siginfo: None,
+                seccomp_filter: seccomp.filter.take(),
+            },
+            seccomp,
+        ),
+        None => (TaskSignalState::new(), ForkSeccomp::disabled()),
     };
+    *child.sig.get_mut() = child_state;
+    seccomp.apply_task_flags(child);
     let fork = ForkSignal {
         sighand: child_sighand,
         signal,
         share_signal: share_pending,
         joined,
     };
-    Ok((child_state, fork))
+    Ok(fork)
 }
 
 impl ForkSignal {
@@ -1388,6 +1396,16 @@ pub fn install_fork_signal(
         f.signal.threads.access_mut(table, &mut g).push_back(c);
         // Its own state, set up unseen, is the table's from now on
         child.sig.set_owner(&mut g, &f.sighand);
+        // CLONE_THREAD: inherit parent's seccomp mode/filter/no_new_privs
+        // under the shared siglock as the child joins `signal.threads`,
+        // serializing with any concurrent TSYNC (Linux copy_seccomp).
+        if f.share_signal {
+            let me = crate::task::current::current();
+            let mut sc = ForkSeccomp::snapshot(&me, &sig_of(&me, &g));
+            debug_assert!(sig_of(child, &g).seccomp_filter.is_none());
+            sig_of(child, &g).seccomp_filter = sc.filter.take();
+            sc.apply_task_flags(child);
+        }
         drop(g);
         // Not named before (the child is new): nothing to retire
         child.sighand.replace(Some(f.sighand), table).defer_put();
@@ -1395,7 +1413,7 @@ pub fn install_fork_signal(
     // A new process: the child leads it, in its parent's process group
     // and session and with its parent's controlling tty (Linux
     // copy_process, under tasklist_lock)
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     if !f.share_signal {
         let pid = table.view(child).and_then(|c| c.thread_pid());
         f.signal.set_leader_pid(table, pid);
@@ -1431,7 +1449,7 @@ pub fn install_fork_signal(
 /// (posixtimer_exec). Blocked and pending signals stay. The caller is
 /// its process's only thread (after de_thread).
 pub fn exec_signals() -> Result<(), KernelError> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let Some(old) = get_task_sighand(&me) else {
         return Ok(());
     };
@@ -1516,7 +1534,7 @@ pub fn do_sigaction(sig: Signal, new: SigAction) -> KernelResult<SigAction> {
     if sig.kernel_only() {
         return Err(KernelError::InvalidArgument);
     }
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let mut gone = SigPending::new();
     let rcu = crate::sync::rcu::read_lock();
     let mut g = lock_task_sighand(&me, &rcu).ok_or(KernelError::NoProcess)?;

@@ -7,13 +7,13 @@
 use alloc::boxed::Box;
 use core::alloc::Layout;
 
+use crate::base::firmware::{self, Firmware};
 use crate::export_symbol;
-use crate::hw::firmware::{self, Firmware};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
 
 use super::drv_abi::HkFirmware;
-use super::{KernelSymbol, ModVersionInfo, ThisModule};
+use super::{KernelSymbol, ModVersionInfo, ThisModule, set_err};
 
 /// Sentinel symbol versioning core module loader structs (Linux
 /// `kernel/module/version.c::module_layout`).
@@ -131,17 +131,6 @@ pub unsafe extern "C" fn hk_module_panic(msg: *const u8, len: usize) -> ! {
 }
 export_symbol!(hk_module_panic);
 
-/// Write a negative errno to `err_out` if non-null.
-///
-/// # Safety
-/// `err_out` must be null or point to a writable `i32`.
-unsafe fn set_fw_err(err_out: *mut i32, e: KernelError) {
-    if !err_out.is_null() {
-        // SAFETY: caller contract.
-        unsafe { *err_out = e.to_errno_neg() };
-    }
-}
-
 /// Shared implementation for `hk_request_firmware` and `hk_firmware_request_nowarn`.
 ///
 /// # Safety
@@ -153,15 +142,13 @@ unsafe fn do_request_firmware(
     warn: bool,
 ) -> *mut HkFirmware {
     if name.is_null() || name_len == 0 {
-        // SAFETY: caller contract.
-        unsafe { set_fw_err(err_out, KernelError::InvalidArgument) };
+        set_err(err_out, KernelError::InvalidArgument);
         return core::ptr::null_mut();
     }
     // SAFETY: caller guarantees `name..name+name_len` is valid readable memory.
     let bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
     let Ok(name_str) = core::str::from_utf8(bytes) else {
-        // SAFETY: caller contract.
-        unsafe { set_fw_err(err_out, KernelError::InvalidArgument) };
+        set_err(err_out, KernelError::InvalidArgument);
         return core::ptr::null_mut();
     };
     let res = if warn {
@@ -173,14 +160,12 @@ unsafe fn do_request_firmware(
         Ok(fw) => match try_box(fw) {
             Ok(b) => Box::into_raw(b).cast::<HkFirmware>(),
             Err(e) => {
-                // SAFETY: caller contract.
-                unsafe { set_fw_err(err_out, e) };
+                set_err(err_out, e);
                 core::ptr::null_mut()
             }
         },
         Err(e) => {
-            // SAFETY: caller contract.
-            unsafe { set_fw_err(err_out, e) };
+            set_err(err_out, e);
             core::ptr::null_mut()
         }
     }

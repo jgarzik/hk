@@ -13,7 +13,7 @@ use crate::gfx::fb::FbSurface;
 use crate::gfx::font::{DEFAULT_FONT, Font};
 use crate::gfx::{BOOT_FRAMEBUFFER, Color, FramebufferInfo};
 use crate::hw::mmio::IoMem;
-use crate::mm::shared::SharedRegion;
+use crate::mm::vma::shared::SharedRegion;
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{SYSTEM_WQ, Work, flush_work};
 use crate::tty::vt::consw::{BlankMode, Consw, ScrollDir};

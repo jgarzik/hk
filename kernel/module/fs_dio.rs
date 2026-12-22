@@ -15,8 +15,8 @@ use crate::fs::file::{File, RwFlags};
 use crate::fs::inode::{Inode, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::pageio::buffer::BufferHead;
-use crate::mm::filemap::{self, PAGE_SIZE};
-use crate::mm::gup::PageSeg;
+use crate::mm::cache::filemap::{self, PAGE_SIZE};
+use crate::mm::vma::gup::PageSeg;
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::util::error::KernelError;
@@ -405,9 +405,8 @@ fn write_async(
     flags: RwFlags,
 ) -> Result<Option<usize>, KernelError> {
     let count = io_len(&*io);
-    let append = Some(flags.contains(RwFlags::APPEND));
     let sync = |io: &dyn AsyncIo| {
-        file.write_iter(&mut IovSource::async_io(io), Some(pos), flags, append)
+        file.write_iter(&mut IovSource::async_io(io), Some(pos), flags)
             .map(Some)
     };
     if count == 0

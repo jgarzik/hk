@@ -36,7 +36,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+use core::sync::atomic::{AtomicI64, Ordering};
 
 use crate::fs::KernelError;
 use crate::fs::file::{File, FileOps, RwFlags, flags, stream_rw};
@@ -46,7 +46,7 @@ use crate::fs::{Inode, InodeRef};
 use crate::io::fasync::{FasyncList, POLL_IN, fasync_helper, kill_fasync};
 use crate::io::poll::{POLLIN, POLLRDNORM, PollTable};
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::{WaitQueue, var_waitqueue};
 use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
@@ -89,8 +89,10 @@ pub const IN_Q_OVERFLOW: u32 = 0x00004000;
 pub const IN_IGNORED: u32 = 0x00008000;
 
 /// Helper: close events
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IN_CLOSE: u32 = IN_CLOSE_WRITE | IN_CLOSE_NOWRITE;
 /// Helper: move events
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IN_MOVE: u32 = IN_MOVED_FROM | IN_MOVED_TO;
 
 /// Only watch if path is directory
@@ -98,6 +100,7 @@ pub const IN_ONLYDIR: u32 = 0x01000000;
 /// Don't follow symlink
 pub const IN_DONT_FOLLOW: u32 = 0x02000000;
 /// Exclude events on unlinked objects
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IN_EXCL_UNLINK: u32 = 0x04000000;
 /// Only create watches (error if exists)
 pub const IN_MASK_CREATE: u32 = 0x10000000;
@@ -106,6 +109,7 @@ pub const IN_MASK_ADD: u32 = 0x20000000;
 /// Event occurred against directory
 pub const IN_ISDIR: u32 = 0x40000000;
 /// Only send event once
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IN_ONESHOT: u32 = 0x80000000;
 
 /// All events user can watch for
@@ -378,7 +382,7 @@ struct Mark {
 /// Under `m`, with room for one more item: `f` pushes it, or not; the
 /// vector grows with the lock released first if it is full
 /// (`kmem::grow_locked`): ENOMEM if it cannot
-fn push_if<T>(m: &Mutex<Vec<T>>, f: impl FnOnce(&mut Vec<T>)) -> Result<(), KernelError> {
+fn push_if<T>(m: &Spinlock<Vec<T>>, f: impl FnOnce(&mut Vec<T>)) -> Result<(), KernelError> {
     crate::util::kmem::grow_locked(|| m.lock(), |v| &mut **v, |mut v| f(&mut v))
 }
 
@@ -386,7 +390,7 @@ fn push_if<T>(m: &Mutex<Vec<T>>, f: impl FnOnce(&mut Vec<T>)) -> Result<(), Kern
 /// spin leaf
 #[derive(Default)]
 pub struct Marks {
-    list: Mutex<Vec<Mark>>,
+    list: Spinlock<Vec<Mark>>,
 }
 
 impl Marks {
@@ -442,6 +446,28 @@ pub fn d_iput(inode: &Inode) {
     }
 }
 
+/// Deliver `mask` (`IN_ATTRIB`, `IN_MODIFY`, `IN_ACCESS`, ...) to every watch
+/// on `inode` interested in any bit of `mask` (Linux `fsnotify_inode`).
+/// Fast-path returns immediately without allocating when `inode` has no watches.
+pub fn notify_inode(inode: &Inode, mask: u32) {
+    if mask == 0 || inode.fsnotify.is_empty() {
+        return;
+    }
+    let targets: Vec<(Weak<Inotify>, i32)> = {
+        let list = inode.fsnotify.list.lock();
+        if list.is_empty() {
+            return;
+        }
+        list.iter().map(|m| (m.group.clone(), m.wd)).collect()
+    };
+    let isdir = if inode.mode().is_dir() { IN_ISDIR } else { 0 };
+    for (group, wd) in targets {
+        if let Some(g) = group.upgrade() {
+            g.deliver_watch(wd, inode, mask, isdir);
+        }
+    }
+}
+
 /// Every watch on `inode` gets `mask` (IN_DELETE_SELF if it asked for
 /// it; IN_UNMOUNT always), with IN_ISDIR for a directory, then
 /// IN_IGNORED, and goes (Linux fsnotify_inode, then
@@ -484,7 +510,7 @@ fn max_user_watches() -> i64 {
 /// UCOUNT_INOTIFY_WATCHES ucounts); a leaf, never taken under a group's
 /// `inner` lock. It grows with the lock released (`push_if`, Linux
 /// alloc_ucounts allocating before ucounts_lock)
-static USER_WATCHES: Mutex<Vec<(u32, i64)>> = Mutex::new(Vec::new());
+static USER_WATCHES: Spinlock<Vec<(u32, i64)>> = Spinlock::new(Vec::new());
 
 /// Charge one watch to `uid`: ENOSPC at max_user_watches (Linux
 /// inc_inotify_watches -> inc_ucount)
@@ -547,15 +573,12 @@ pub struct Inotify {
     mark_mutex: crate::sync::Mutex<()>,
 }
 
-/// Global cookie counter for rename event pairing
-static NEXT_RENAME_COOKIE: AtomicI32 = AtomicI32::new(1);
-
 impl Inotify {
     /// Create a new inotify instance
     pub fn new() -> Result<Arc<Self>, KernelError> {
         try_arc(Self {
             inner: IrqSpinlock::new(InotifyInner::new()),
-            uid: crate::task::percpu::current_cred().euid,
+            uid: crate::task::current_euid().raw(),
             wait_queue: WaitQueue::new(),
             fasync: FasyncList::new(),
             mark_mutex: crate::sync::Mutex::new(()),
@@ -622,6 +645,34 @@ impl Inotify {
     /// (Linux idr_preload); under `mark_mutex`, so it stays for this add
     fn watch_preload(&self) -> Result<(), KernelError> {
         crate::util::kmem::grow_locked(|| self.inner.lock(), |i| &mut i.watches, drop)
+    }
+
+    /// Deliver `mask` to watch `wd` on `inode` if its mask intersects `mask`
+    /// (Linux `inotify_handle_inode_event` + `fsnotify_insert_event`).
+    fn deliver_watch(self: &Arc<Self>, wd: i32, inode: &Inode, mask: u32, isdir: u32) {
+        let ev = ev_alloc(wd, mask | isdir);
+        let mut inner = self.inner.lock();
+        let Ok(i) = inner.find(wd) else {
+            drop(inner);
+            drop(ev);
+            return;
+        };
+        if !core::ptr::eq(InodeRef::as_ptr(&inner.watches[i].1.inode), inode) {
+            drop(inner);
+            drop(ev);
+            return;
+        }
+        let (q, left) = if inner.watches[i].1.mask & mask != 0 {
+            inner.events.insert(ev)
+        } else {
+            (false, ev)
+        };
+        drop(inner);
+        drop(left);
+        if q {
+            self.wait_queue.wake_all();
+            kill_fasync(&self.fasync, crate::signal::SIGIO, POLL_IN);
+        }
     }
 
     /// Watch `wd` on `inode` gets `mask` (if it asks for it, or it is
@@ -771,6 +822,10 @@ impl FileOps for InotifyFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
+    }
+
     /// Linux fsnotify_fasync: the group's list; a failure is EIO
     fn fasync(&self, file: &File, fd: i32, on: bool) -> Option<Result<(), KernelError>> {
         let Some(g) = file.private_ref::<Inotify>() else {
@@ -837,19 +892,18 @@ pub fn create_inotify(in_flags: i32) -> Result<FileRef, KernelError> {
         file_flags |= flags::O_NONBLOCK;
     }
 
-    let file =
-        crate::fs::anon_inodes::anon_inode_getfile("inotify", &INOTIFY_FOPS, inotify, file_flags)?;
+    let file = crate::fs::filesystems::anon_inodes::anon_inode_getfile(
+        "inotify",
+        &INOTIFY_FOPS,
+        inotify,
+        file_flags,
+    )?;
     Ok(file)
 }
 
 /// Get the Inotify from a File
 pub fn get_inotify(file: &File) -> Option<Arc<Inotify>> {
     file.private_arc::<Inotify>()
-}
-
-/// Generate a unique cookie for rename event pairing
-pub fn generate_cookie() -> u32 {
-    NEXT_RENAME_COOKIE.fetch_add(1, Ordering::Relaxed) as u32
 }
 
 // =============================================================================

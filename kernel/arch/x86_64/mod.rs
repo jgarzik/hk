@@ -77,14 +77,6 @@ impl CpuOps for X86_64Arch {
     }
 
     #[inline]
-    fn halt() {
-        // SAFETY: `hlt` halts this CPU in ring 0 until an interrupt arrives.
-        unsafe {
-            core::arch::asm!("hlt", options(nostack, preserves_flags));
-        }
-    }
-
-    #[inline]
     fn enable_and_halt() {
         // STI;HLT is a special pattern - interrupts are enabled only after
         // HLT completes, preventing the race where an interrupt fires between
@@ -99,7 +91,7 @@ impl CpuOps for X86_64Arch {
 /// The user (or interrupted kernel) registers of an entry (Linux struct
 /// pt_regs, exact layout: `user_regs_struct` starts with it). Every
 /// entry builds one (entry.rs); for an entry from user mode it is at
-/// the top of the task's kernel stack (`task::percpu::current_pt_regs`).
+/// the top of the task's kernel stack (`task::current::current_pt_regs`).
 #[derive(Debug, Clone, Default)]
 #[repr(C)]
 pub struct PtRegs {
@@ -186,34 +178,13 @@ impl crate::arch::UserRegs for PtRegs {
 
     /// (Linux get_nr_restart_syscall)
     fn restart_block(&mut self) {
-        self.orig_rax = syscall::SYS_RESTART_SYSCALL;
+        self.orig_rax = crate::syscall::x86_nr_of(crate::syscall::Sys::RestartSyscall);
         self.restart_syscall();
-    }
-}
-
-impl PtRegs {
-    /// A frame for entering user mode
-    pub fn new_user(entry: u64, user_stack: u64) -> Self {
-        Self {
-            rip: entry,
-            rsp: user_stack,
-            cs: u64::from(cpu::USER_CODE_SELECTOR),
-            ss: u64::from(cpu::USER_DATA_SELECTOR),
-            rflags: 0x202, // IF (interrupt enable) + reserved bit 1
-            orig_rax: u64::MAX,
-            ..Default::default()
-        }
     }
 }
 
 impl Arch for X86_64Arch {
     type TrapFrame = PtRegs;
-    type VirtAddr = u64;
-    type PhysAddr = u64;
-
-    fn user_entry_frame(entry: Self::VirtAddr, user_stack_top: Self::VirtAddr) -> Self::TrapFrame {
-        PtRegs::new_user(entry, user_stack_top)
-    }
 }
 
 // ============================================================================
@@ -247,7 +218,6 @@ impl SchedArch for X86_64Arch {
 use crate::arch::{
     ArchBusOps, EarlyConOps, ExceptionOps, HaltOps, HwCpuId, InitramfsOps, LocalTimerOps,
     MemoryLayoutOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps, SmpOps, TimekeeperOps,
-    VfsInitOps,
 };
 
 impl HaltOps for X86_64Arch {
@@ -335,11 +305,8 @@ impl PlatformOps for X86_64Arch {
 }
 
 impl SmpOps for X86_64Arch {
-    fn smp_init<FA: crate::arch::FrameAlloc<PhysAddr = u64>>(
-        platform: &PlatformInfo,
-        frame_alloc: &mut FA,
-    ) -> usize {
-        smp::init(&platform.cpus, frame_alloc)
+    fn smp_init(platform: &PlatformInfo) -> usize {
+        smp::init(&platform.cpus)
     }
 
     fn enable_ap_scheduling() {
@@ -434,8 +401,8 @@ impl ArchBusOps for X86_64Arch {
             base: Some(0x70),
             irq: Some(8),
         });
-        crate::hw::serial::SERIAL8250_DRIVER.register();
-        rtc::RTC_CMOS_DRIVER.register();
+        crate::hw::serial::register_serial8250_driver();
+        rtc::register_rtc_cmos_driver();
     }
 
     // Below the LAPIC/IOAPIC region, before typical BIOS allocations
@@ -458,21 +425,21 @@ impl ArchBusOps for X86_64Arch {
 
 impl MemoryLayoutOps for X86_64Arch {
     fn memblock_init() {
-        use crate::mm::memblock;
+        use crate::mm::alloc::memblock;
         crate::arch::x86_64::multiboot2::for_each_region(|base, len, kind| {
             if kind == crate::arch::x86_64::multiboot2::MEMORY_AVAILABLE {
                 memblock::add(base, len);
             }
         });
         // Frames are used through the direct map
-        let end = crate::mm::swapper::direct_end();
+        let end = crate::mm::pgtable::swapper::direct_end();
         let mut mb = memblock::MEMBLOCK.lock();
         mb.remove(end, u64::MAX);
         mb.set_limit(end);
         // The first 1MB: BIOS data, EBDA, the AP trampoline (Linux
         // reserves it all, arch/x86/realmode)
         mb.reserve(0, 1 << 20);
-        let (start, end) = crate::mm::swapper::image_range();
+        let (start, end) = crate::mm::pgtable::swapper::image_range();
         mb.reserve(start, end - start);
         crate::arch::x86_64::multiboot2::boot_ranges(|_, s, e| mb.reserve(s, e.saturating_sub(s)));
     }
@@ -485,21 +452,12 @@ impl ExceptionOps for X86_64Arch {
 }
 
 impl InitramfsOps for X86_64Arch {
-    fn get_initramfs() -> crate::fs::ramfs::cpio::Initrd {
+    fn get_initramfs() -> crate::fs::filesystems::ramfs::cpio::Initrd {
         let (start, end) = crate::arch::x86_64::multiboot2::initrd_range()
             .expect("initramfs module not loaded by bootloader");
         // SAFETY: a module the info structure lists, reserved since
         // boot (`boot_ranges`); `find_module` never returns it
-        unsafe { crate::fs::ramfs::cpio::Initrd::loaded(start, end) }
-    }
-}
-
-impl VfsInitOps for X86_64Arch {
-    fn init_vfs_extras() {
-        // Create /vfat_test mount point for USB disk VFAT testing (matches aarch64)
-        if let Ok(root_dentry) = crate::fs::lookup_path(b"/") {
-            let _ = crate::fs::ramfs::ramfs_create_dir(&root_dentry, b"vfat_test");
-        }
+        unsafe { crate::fs::filesystems::ramfs::cpio::Initrd::loaded(start, end) }
     }
 }
 

@@ -27,14 +27,13 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use crate::base::{DeviceInfo, device_create};
 use crate::console::{ConsoleFlags, register_console};
 use crate::fs::File;
-use crate::fs::chardev::{CharDevice, DevId, major, register_chardev};
-use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::io::poll::PollTable;
+use crate::fs::chardev::{DevId, major, register_chardev};
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::tty::{
-    Redirect, TTY_CLASS, Termios, Tty, TtyDriver, TtyRef, Via, Winsize, termios::IUTF8,
+    Redirect, Termios, Tty, TtyCharNode, TtyDriver, TtyOpenPolicy, Via, Winsize, termios::IUTF8,
+    tty_class,
 };
 use crate::util::error::KernelError;
 use crate::util::kalloc::arc_nofail;
@@ -58,7 +57,7 @@ struct VtGlobalSealed;
 /// # Invariants
 /// Exactly one `VtGlobal` exists, inside the static [`CONSOLE_SEM`].
 pub struct VtGlobal {
-    /// Pending foreground console switch target (P4).
+    /// Pending foreground console switch target.
     pub want_console: Option<usize>,
     /// Previous foreground console index.
     pub last_console: usize,
@@ -205,8 +204,8 @@ pub static VC_TABLE: IrqSpinlock<[Option<Arc<Vc>>; MAX_NR_CONSOLES]> =
 pub static FG_CONSOLE: AtomicUsize = AtomicUsize::new(0);
 
 /// Lazily allocated `Tty` instances for `tty1..tty63` (live for kernel lifetime).
-static VT_TTYS: Mutex<[Option<Arc<Tty>>; MAX_NR_CONSOLES]> =
-    Mutex::new([const { None }; MAX_NR_CONSOLES]);
+static VT_TTYS: Spinlock<[Option<Arc<Tty>>; MAX_NR_CONSOLES]> =
+    Spinlock::new([const { None }; MAX_NR_CONSOLES]);
 
 /// Lock-free pointers to live VT `Tty`s for IRQ keyboard input lookup.
 static VT_TTY_PTRS: [AtomicPtr<Tty>; MAX_NR_CONSOLES] =
@@ -432,107 +431,33 @@ impl TtyDriver for VtTtyDriver {
 
 /// `/dev/tty0` (major 4, minor 0): opens the current foreground virtual console
 /// and may become the caller's controlling terminal (only `/dev/console` is noctty).
-struct Vt0CharDevice;
+struct Vt0Policy;
 
-impl CharDevice for Vt0CharDevice {
+impl TtyOpenPolicy for Vt0Policy {
     fn name(&self) -> &str {
         "tty0"
     }
 
-    fn can_poll(&self) -> bool {
-        true
-    }
-
-    fn open(&self, file: &File) -> Result<(), KernelError> {
+    fn open_tty(&self, file: &File) -> Result<(), KernelError> {
         let fg = FG_CONSOLE.load(Ordering::Acquire);
         let tty = vt_tty_get_or_alloc(fg)?;
-        Redirect::open(file, TtyRef::Dyn(tty), Via::Node)
-    }
-
-    fn release(&self, file: &File) {
-        Redirect::release(file);
-    }
-
-    fn read(&self, file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
-        let tty = Redirect::tty(file)?;
-        CharDevice::read(&*tty, file, to)
-    }
-
-    fn write(&self, file: &File, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
-        let tty = Redirect::tty(file)?;
-        CharDevice::write(&*tty, file, from)
-    }
-
-    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
-        let tty = Redirect::tty(file)?;
-        CharDevice::ioctl(&*tty, file, cmd, arg)
-    }
-
-    fn fasync(&self, file: &File, fd: i32, on: bool) -> Option<Result<(), KernelError>> {
-        match Redirect::tty(file) {
-            Ok(t) => CharDevice::fasync(&*t, file, fd, on),
-            Err(e) => Some(Err(e)),
-        }
-    }
-
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
-        match Redirect::tty(file) {
-            Ok(t) => CharDevice::poll(&*t, file, pt),
-            Err(_) => crate::io::poll::POLLERR,
-        }
+        Redirect::open(file, tty, Via::Node)
     }
 }
 
 /// `/dev/tty1..tty63` (major 4, minor 1..=63): opens VC `vc_idx`.
-struct VtCharDevice {
+struct VtPolicy {
     vc_idx: usize,
 }
 
-impl CharDevice for VtCharDevice {
+impl TtyOpenPolicy for VtPolicy {
     fn name(&self) -> &str {
         "tty"
     }
 
-    fn can_poll(&self) -> bool {
-        true
-    }
-
-    fn open(&self, file: &File) -> Result<(), KernelError> {
+    fn open_tty(&self, file: &File) -> Result<(), KernelError> {
         let tty = vt_tty_get_or_alloc(self.vc_idx)?;
-        Redirect::open(file, TtyRef::Dyn(tty), Via::Node)
-    }
-
-    fn release(&self, file: &File) {
-        Redirect::release(file);
-    }
-
-    fn read(&self, file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
-        let tty = Redirect::tty(file)?;
-        CharDevice::read(&*tty, file, to)
-    }
-
-    fn write(&self, file: &File, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
-        let tty = Redirect::tty(file)?;
-        CharDevice::write(&*tty, file, from)
-    }
-
-    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
-        let tty = Redirect::tty(file)?;
-        CharDevice::ioctl(&*tty, file, cmd, arg)
-    }
-
-    fn fasync(&self, file: &File, fd: i32, on: bool) -> Option<Result<(), KernelError>> {
-        match Redirect::tty(file) {
-            Ok(t) => CharDevice::fasync(&*t, file, fd, on),
-            Err(e) => Some(Err(e)),
-        }
-    }
-
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
-        match Redirect::tty(file) {
-            Ok(t) => CharDevice::poll(&*t, file, pt),
-            Err(_) => crate::io::poll::POLLERR,
-        }
+        Redirect::open(file, tty, Via::Node)
     }
 }
 
@@ -672,13 +597,14 @@ pub fn con_init() {
     if let Some(idx) = crate::cmdline::vt_console_index() {
         console::set_console_index(idx);
     }
+    crate::console::register_panic_flush(console::console_flush_on_panic);
     register_console(&console::VT_CONSOLE, ConsoleFlags::PRINTBUFFER);
 }
 
 /// `/sys/class/tty/tty0/active` kernfs node (wakes pollers on VT switch).
-static TTY0_ACTIVE: spin::Once<Arc<crate::fs::kernfs::KNode>> = spin::Once::new();
+static TTY0_ACTIVE: spin::Once<Arc<crate::fs::filesystems::kernfs::KNode>> = spin::Once::new();
 
-fn show_tty0_active(out: &mut crate::fs::kernfs::SysBuf) {
+fn show_tty0_active(out: &mut crate::fs::filesystems::kernfs::SysBuf) {
     let fg = FG_CONSOLE.load(Ordering::Acquire) + 1;
     let s = format!("tty{}\n", fg);
     out.bytes(s.as_bytes());
@@ -694,13 +620,19 @@ pub fn tty0_active_changed() {
 /// Register `/dev/tty0` and `/dev/tty1..tty63` character devices and sysfs
 /// class entries (Linux `vty_init`). Called from `tty::init_tty_chardevs()`.
 pub fn vty_init() {
-    let _ = register_chardev(DevId::new(major::TTY, 0), arc_nofail(Vt0CharDevice));
+    let _ = register_chardev(
+        DevId::new(major::TTY, 0),
+        arc_nofail(TtyCharNode(Vt0Policy)),
+    );
     if let Ok(d) = device_create(DeviceInfo {
-        class: Some(&TTY_CLASS),
+        class: Some(tty_class().clone()),
         devt: Some(DevId::new(major::TTY, 0)),
         ..DeviceInfo::named("tty0")
-    }) && let Ok(a) = d.create_file(b"active", 0o444, crate::fs::kernfs::show(show_tty0_active))
-    {
+    }) && let Ok(a) = d.create_file(
+        b"active",
+        0o444,
+        crate::fs::filesystems::kernfs::show(show_tty0_active),
+    ) {
         TTY0_ACTIVE.call_once(|| a);
     }
 
@@ -708,11 +640,11 @@ pub fn vty_init() {
         let minor = (vc_idx + 1) as u16;
         let _ = register_chardev(
             DevId::new(major::TTY, minor),
-            arc_nofail(VtCharDevice { vc_idx }),
+            arc_nofail(TtyCharNode(VtPolicy { vc_idx })),
         );
         let name = format!("tty{}", minor);
         let _ = device_create(DeviceInfo {
-            class: Some(&TTY_CLASS),
+            class: Some(tty_class().clone()),
             devt: Some(DevId::new(major::TTY, minor)),
             ..DeviceInfo::named(&name)
         });

@@ -50,7 +50,7 @@ static C_A_D: AtomicI32 = AtomicI32::new(1);
 /// The process Ctrl-Alt-Del signals when C_A_D is off (Linux cad_pid:
 /// init's, set as it starts, changed through kernel.cad_pid); a spin
 /// leaf, its reference dropped after it
-static CAD_PID: crate::sync::spin::Mutex<Option<Arc<Pid>>> = crate::sync::spin::Mutex::new(None);
+static CAD_PID: crate::sync::Spinlock<Option<Arc<Pid>>> = crate::sync::Spinlock::new(None);
 
 /// Deferred work item for Ctrl-Alt-Del triggered from keyboard IRQ context
 /// (Linux `cad_work` / `deferred_cad`).
@@ -257,4 +257,13 @@ fn do_power_transition(cmd: u32) -> KernelResult<()> {
         cmd::HALT => crate::arch::power::halt(),
         _ => Err(KernelError::InvalidArgument),
     }
+}
+
+/// kexec_load(entry, nr_segments, segments, flags) - not implemented, but
+/// preserves Linux's `CAP_SYS_BOOT` check before returning `ENOSYS`.
+pub fn sys_kexec_load() -> KernelResult<()> {
+    if !crate::task::capable(crate::task::CAP_SYS_BOOT) {
+        return Err(KernelError::NotPermitted);
+    }
+    Err(KernelError::NotImplemented)
 }

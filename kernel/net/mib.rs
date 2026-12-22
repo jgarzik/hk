@@ -136,7 +136,6 @@ pub const INUSE_MAX: usize = 8;
 pub const ICMP6_MIB_INMSGS: usize = 1;
 pub const ICMP6_MIB_INERRORS: usize = 2;
 pub const ICMP6_MIB_OUTMSGS: usize = 3;
-pub const ICMP6_MIB_OUTERRORS: usize = 4;
 pub const ICMP6_MIB_CSUMERRORS: usize = 5;
 pub const ICMP6_MIB_RATELIMITHOST: usize = 6;
 pub const ICMP6_MIB_MAX: usize = 7;
@@ -240,10 +239,6 @@ impl NetMib {
 
     pub fn icmp6msg_in(&self, ty: u8) {
         self.icmp6msg[usize::from(ty)].fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn icmp6msg(&self, i: usize) -> u64 {
-        self.icmp6msg[i].load(Ordering::Relaxed)
     }
 }
 

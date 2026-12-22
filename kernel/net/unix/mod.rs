@@ -32,7 +32,7 @@
 //! - `iolock` (`sync::Mutex`, sleeping): one reader at a time across
 //!   dequeue -> user copy -> consume (Linux u->iolock); never held
 //!   while waiting for data.
-//! - `st` (`crate::sync::spin::Mutex`, Linux unix_state_lock): peer
+//! - `st` (`crate::sync::Spinlock`, Linux unix_state_lock): peer
 //!   pointer; `state`, shutdown bits and `dead` change under it. Two at
 //!   once: a listener's before the connecting socket's (stream connect),
 //!   otherwise in ascending address order (`lock2`, Linux
@@ -49,15 +49,15 @@
 //!   `UnixCb.fp` when a message is queued, above `rq` (the collector
 //!   takes dead sockets' queues under it). See `gc.rs`.
 //! - `UnixTable` buckets (per netns) and `BSD` buckets (global):
-//!   `crate::sync::spin::Mutex` per bucket (Linux unx.table.locks,
+//!   `crate::sync::Spinlock` per bucket (Linux unx.table.locks,
 //!   bsd_socket_locks), sockets linked intrusively and held weakly;
 //!   after `bindlock`. A bind makes its address first, then moves the
 //!   socket between two buckets locked in index order and publishes
-//!   `addr` (`crate::sync::spin::RwLock` leaf) under them, so a name
+//!   `addr` (`crate::sync::SpinRwLock` leaf) under them, so a name
 //!   found in a bucket always has its address. Lookups return `Arc`s,
 //!   dropped after the bucket lock; no socket lock is taken under one;
 //!   /proc/net/unix formats each bucket under its lock into a `SeqBuf`.
-//! - `relay` (`crate::sync::spin::Mutex`; Linux peer_wait.lock for
+//! - `relay` (`crate::sync::Spinlock`; Linux peer_wait.lock for
 //!   peer_wake registrations) -> `peer_wait`'s head: a datagram poller
 //!   (or sender) that finds its peer's queue full links its own
 //!   `peer_wake` entry there, under its own `st` (the peer stays its
@@ -82,10 +82,10 @@ use core::any::Any;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-use crate::sync::spin::{Mutex, MutexGuard, RwLock};
+use crate::sync::{SpinRwLock, Spinlock, SpinlockGuard};
 
+use crate::fs::filesystems::proc::seq::SeqBuf;
 use crate::fs::path_ref::Path;
-use crate::fs::proc::seq::SeqBuf;
 use crate::io::fasync::{POLL_HUP, POLL_IN};
 use crate::io::poll::{POLLOUT, POLLWRBAND, POLLWRNORM};
 use crate::net::msg::{RecvMsg, SendMsg};
@@ -151,15 +151,16 @@ pub struct PeerCred {
 
 impl PeerCred {
     fn current() -> Self {
-        let c = crate::task::current_cred();
+        let (uid, gid, groups) =
+            crate::task::with_current_cred(|c| (c.euid.raw(), c.egid.raw(), c.groups.clone()));
         Self {
             pid: crate::task::pid::find_pid(
                 &crate::ns::INIT_PID_NS,
-                crate::task::percpu::current_pid() as u32,
+                crate::task::current::current_pid() as u32,
             ),
-            uid: c.euid,
-            gid: c.egid,
-            groups: c.groups.clone(),
+            uid,
+            gid,
+            groups,
         }
     }
 }
@@ -189,7 +190,7 @@ pub struct UnixCb {
     /// The files (Linux UNIXCB.fp): changed only by the `iolock`
     /// holder (the reader that takes them, a peek that copies them);
     /// a leaf lock, nothing allocated under it
-    pub fp: Mutex<Option<FpList>>,
+    pub fp: Spinlock<Option<FpList>>,
     /// Bytes already read (stream; Linux UNIXCB.consumed): written
     /// under `iolock`
     consumed: AtomicUsize,
@@ -213,13 +214,13 @@ fn unix_skb(from: &Arc<UnixSock>, data: Vec<u8>) -> Result<Arc<SkBuff>, KernelEr
     let cb = try_box(UnixCb {
         wmem,
         creds: None,
-        fp: Mutex::new(None),
+        fp: Spinlock::new(None),
         consumed: AtomicUsize::new(0),
         peeked: AtomicBool::new(false),
         embryo: None,
     })?;
     let mut skb =
-        crate::util::kalloc::try_arc_gfp_with(crate::mm::page_alloc::Gfp::KERNEL, || {
+        crate::util::kalloc::try_arc_gfp_with(crate::mm::alloc::page_alloc::Gfp::KERNEL, || {
             SkBuff::from_vec(data)
         })?;
     Arc::get_mut(&mut skb).expect("unix_skb: unshared").cb = SkbCb::Unix(cb);
@@ -282,7 +283,7 @@ pub struct UnixSock {
     pub sk: Sock,
     me: Weak<UnixSock>,
     /// unix_state_lock: the peer (Linux unix_peer)
-    st: Mutex<Option<Arc<UnixSock>>>,
+    st: Spinlock<Option<Arc<UnixSock>>>,
     /// ESTABLISHED / CLOSE / LISTEN, written under `st`
     state: AtomicU8,
     /// Receive queue (Linux sk_receive_queue): messages in their
@@ -295,15 +296,15 @@ pub struct UnixSock {
     /// changed under `st` and `rq`'s lock (a leaf beneath them), read
     /// under it alone by poll and SIOCATMARK; the skb it replaces or
     /// clears is dropped after the locks
-    oob: Mutex<Option<Arc<SkBuff>>>,
-    addr: RwLock<Option<Arc<UnixAddr>>>,
+    oob: Spinlock<Option<Arc<SkBuff>>>,
+    addr: SpinRwLock<Option<Arc<UnixAddr>>>,
     /// The socket inode a filesystem name binds, with its mount (Linux
     /// unix_sock.path: a bound socket keeps the filesystem busy for
     /// umount): set by bind before the socket is on its `BSD` bucket,
     /// copied to an accepted socket, taken by the release after it left
     /// the bucket. A spin leaf, taken under a `BSD` bucket's lock
     /// (`find_bsd`) and under `st` (accept)
-    path: Mutex<Option<Path>>,
+    path: Spinlock<Option<Path>>,
     iolock: SMutex<()>,
     /// Serializes bind/autobind and owns this socket's table bucket
     /// hash (Linux `sk_hash`; also the `BSD` bucket index when bound to
@@ -314,7 +315,7 @@ pub struct UnixSock {
     peer_wait: WaitQueue,
     /// Serializes peer_wake registrations on our `peer_wait` (Linux
     /// takes peer_wait.lock for them)
-    relay: Mutex<()>,
+    relay: Spinlock<()>,
     /// Address of the socket whose `peer_wait` has our `peer_wake`
     /// (0 = none; Linux peer_wake.private): set under that socket's
     /// `relay`, cleared under it or by the relay wakeup
@@ -327,7 +328,7 @@ pub struct UnixSock {
     backlog: AtomicU32,
     /// SO_INQ (Linux recvmsg_inq; READ_ONCE/WRITE_ONCE, no lock)
     inq_cmsg: AtomicBool,
-    peercred: Mutex<Option<PeerCred>>,
+    peercred: Spinlock<Option<PeerCred>>,
     /// Our in-flight vertex (Linux u->vertex), the listener of an
     /// embryo not yet accepted (u->listener), files of unix sockets
     /// queued to us (scm_stat.nr_unix_fds): `gc::UNIX_GC`'s
@@ -352,7 +353,7 @@ impl Drop for UnixSock {
 }
 
 /// A held unix_state_lock
-type StGuard<'a> = MutexGuard<'a, Option<Arc<UnixSock>>>;
+type StGuard<'a> = SpinlockGuard<'a, Option<Arc<UnixSock>>>;
 
 /// Buckets per half of a namespace's table (Linux UNIX_HASH_SIZE)
 const UNIX_HASH_SIZE: usize = 256;
@@ -364,7 +365,7 @@ crate::adapter!(UnixBindNode, UnixSock, bind_node);
 /// A hash bucket: sockets linked through `node` (or `bind_node`), held
 /// weakly (Linux __sk_add_node takes no reference); a socket leaves it
 /// at release or, if never released, first thing in its drop
-type Bucket<A> = Mutex<WeakList<A>>;
+type Bucket<A> = Spinlock<WeakList<A>>;
 
 /// All sockets of a network namespace (Linux net->unx.table): unbound
 /// and filesystem-bound ones in the lower half, by address or inode
@@ -379,7 +380,7 @@ impl Default for UnixTable {
     fn default() -> Self {
         Self {
             buckets: (0..2 * UNIX_HASH_SIZE)
-                .map(|_| Mutex::new(WeakList::new()))
+                .map(|_| Spinlock::new(WeakList::new()))
                 .collect(),
         }
     }
@@ -389,7 +390,7 @@ impl Default for UnixTable {
 /// bsd_socket_buckets and bsd_socket_locks; global: a path reaches
 /// across namespaces), linked through `bind_node`
 static BSD: [Bucket<UnixBindNode>; UNIX_HASH_SIZE] =
-    [const { Mutex::new(WeakList::new()) }; UNIX_HASH_SIZE];
+    [const { Spinlock::new(WeakList::new()) }; UNIX_HASH_SIZE];
 
 /// Linux unix_unbound_hash
 fn unbound_hash(s: &UnixSock) -> u32 {
@@ -453,8 +454,8 @@ impl UnixTable {
         h1: u32,
         h2: u32,
     ) -> (
-        MutexGuard<'_, WeakList<UnixNode>>,
-        Option<MutexGuard<'_, WeakList<UnixNode>>>,
+        SpinlockGuard<'_, WeakList<UnixNode>>,
+        Option<SpinlockGuard<'_, WeakList<UnixNode>>>,
     ) {
         if h1 == h2 {
             return (self.bucket(h1).lock(), None);
@@ -564,23 +565,23 @@ impl UnixSock {
             peer_wake: unsafe { WaitEntry::for_handler::<Self>(me.as_ptr()) },
             sk: Sock::new(net, AF_UNIX, stype, 0),
             me: me.clone(),
-            st: Mutex::new(None),
+            st: Spinlock::new(None),
             state: AtomicU8::new(CLOSE),
             rq: SkbOwnedQueue::new(),
             inq_len: AtomicUsize::new(0),
-            oob: Mutex::new(None),
-            addr: RwLock::new(None),
-            path: Mutex::new(None),
+            oob: Spinlock::new(None),
+            addr: SpinRwLock::new(None),
+            path: Spinlock::new(None),
             iolock: SMutex::new(()),
             bindlock: SMutex::new(0),
             peer_wait: WaitQueue::new(),
-            relay: Mutex::new(()),
+            relay: Spinlock::new(()),
             peer_wake_to: AtomicUsize::new(0),
             wmem: AtomicUsize::new(0),
             dead: AtomicBool::new(false),
             backlog: AtomicU32::new(qlen),
             inq_cmsg: AtomicBool::new(false),
-            peercred: Mutex::new(None),
+            peercred: Spinlock::new(None),
             vertex: gc::GcCell::new(None),
             listener: gc::GcCell::new(None),
             nr_unix_fds: gc::GcCell::new(0),
@@ -964,7 +965,7 @@ impl UnixSock {
         b.try_reserve_exact(g.len() * 4)
             .map_err(|_| KernelError::OutOfMemory)?;
         for &k in g {
-            b.extend_from_slice(&ns.from_kgid_munged(k).to_ne_bytes());
+            b.extend_from_slice(&ns.from_kgid_munged(k.raw()).to_ne_bytes());
         }
         Ok(OptOut::Whole(b))
     }
@@ -1080,7 +1081,9 @@ fn find_other(net: &NetNamespace, a: &[u8], stype: i32) -> Result<Arc<UnixSock>,
     let (path, _) = bsd_name(a)?;
     let d = crate::fs::namei::lookup_path(&path)?;
     let inode = d.get_inode().ok_or(KernelError::NotFound)?;
-    crate::fs::dac::permission_as(&crate::task::current_cred(), &inode, crate::fs::MAY_WRITE)?;
+    crate::task::with_current_cred(|c| {
+        crate::fs::dac::permission_as(c, &inode, crate::fs::MAY_WRITE)
+    })?;
     if !inode.mode().is_socket() {
         return Err(KernelError::ConnectionRefused);
     }
@@ -1339,7 +1342,7 @@ fn proc_line(m: &mut SeqBuf, s: &UnixSock, refs: usize) {
 
 /// `/proc/net/unix` of `net` (Linux unix_seq_show)
 pub fn proc_net_unix(net: &crate::net::NetNamespace) -> Vec<u8> {
-    crate::fs::proc::seq::generate(|m| {
+    crate::fs::filesystems::proc::seq::generate(|m| {
         let _ = m.write_str("Num       RefCount Protocol Flags    Type St Inode Path\n");
         net.unix.show(m);
     })

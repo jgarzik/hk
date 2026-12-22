@@ -13,8 +13,8 @@
 use alloc::boxed::Box;
 
 use super::buf::win_from_space;
-use super::cb::{TcpCb, before, flags};
-use crate::mm::page_alloc::Gfp;
+use super::cb::{Seq, TcpCb, flags};
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::mib::LINUX_MIB_TCPRCVCOLLAPSED;
 use crate::net::skb::{SkBuff, SkbHead};
 
@@ -29,8 +29,8 @@ const PAGE_WITH_OVERHEAD: u32 = 4096 - 320;
 type Queue = SkbHead<Box<SkBuff>>;
 
 /// `skb`'s payload end
-fn data_end(skb: &SkBuff) -> u32 {
-    skb.tcp().seq.wrapping_add(skb.len() as u32)
+fn data_end(skb: &SkBuff) -> Seq {
+    skb.tcp().seq + skb.len() as u32
 }
 
 /// SYN or FIN: not collapsed ("only because this simplifies code")
@@ -43,14 +43,14 @@ fn syn_fin(skb: &SkBuff) -> bool {
 /// returns the skbs freed and the truesize gone and made. `ratio`: the
 /// connection's scaling ratio (tcp_win_from_space). Skbs it does not
 /// copy are moved as they are, never reallocated.
-fn collapse(q: &mut Queue, mut start: u32, end: u32, keep: &mut Queue, ratio: u8) -> Collapsed {
+fn collapse(q: &mut Queue, mut start: Seq, end: Seq, keep: &mut Queue, ratio: u8) -> Collapsed {
     let mut c = Collapsed::default();
     // First, the point where collapsing can be useful
     loop {
         let Some(skb) = q.front() else {
             return c;
         };
-        if !before(start, data_end(skb)) {
+        if start.after_eq(data_end(skb)) {
             // No new bits
             c.drop(q.pop_front());
             continue;
@@ -61,7 +61,7 @@ fn collapse(q: &mut Queue, mut start: u32, end: u32, keep: &mut Queue, ratio: u8
             .is_some_and(|n| data_end(skb) != n.tcp().seq);
         let useful = !syn_fin(skb)
             && (win_from_space(ratio, skb.truesize() as i64) > skb.len() as i64
-                || before(skb.tcp().seq, start));
+                || skb.tcp().seq.before(start));
         if useful || next_gap {
             break;
         }
@@ -76,11 +76,11 @@ fn collapse(q: &mut Queue, mut start: u32, end: u32, keep: &mut Queue, ratio: u8
         }
         return c;
     }
-    'copy: while before(start, end) {
+    'copy: while start.before(end) {
         let Some(head) = q.front() else {
             break;
         };
-        let mut copy = COLLAPSE_MAX.min(end.wrapping_sub(start) as usize);
+        let mut copy = COLLAPSE_MAX.min(end.distance(start) as usize);
         let Some(mut nskb) = SkBuff::alloc(0, copy, Gfp::ATOMIC) else {
             break;
         };
@@ -93,8 +93,8 @@ fn collapse(q: &mut Queue, mut start: u32, end: u32, keep: &mut Queue, ratio: u8
             let Some(skb) = q.front() else {
                 break;
             };
-            let off = start.wrapping_sub(skb.tcp().seq) as usize;
-            let size = data_end(skb).wrapping_sub(start) as i32;
+            let off = start.distance(skb.tcp().seq) as usize;
+            let size = data_end(skb).diff(start);
             if size > 0 {
                 let size = copy.min(size as usize);
                 let to = nskb.put(size);
@@ -102,11 +102,11 @@ fn collapse(q: &mut Queue, mut start: u32, end: u32, keep: &mut Queue, ratio: u8
                     break;
                 }
                 let c = nskb.tcp_mut();
-                c.end_seq = c.end_seq.wrapping_add(size as u32);
+                c.end_seq += size as u32;
                 copy -= size;
-                start = start.wrapping_add(size as u32);
+                start += size as u32;
             }
-            if !before(start, data_end(skb)) {
+            if start.after_eq(data_end(skb)) {
                 c.drop(q.pop_front());
                 if q.front().is_none_or(syn_fin) {
                     keep.push_back(nskb);
@@ -170,7 +170,7 @@ impl TcpCb {
         let (mut sum_tiny, mut freed) = (0, 0);
         let mut from = None;
         while let Some(r) = self.ooo.range_after(from) {
-            if r.truesize != r.head_truesize || r.end.wrapping_sub(r.start) >= PAGE_WITH_OVERHEAD {
+            if r.truesize != r.head_truesize || r.end.distance(r.start) >= PAGE_WITH_OVERHEAD {
                 let mut range = self.ooo.take_range(&r);
                 let mut keep = Queue::new();
                 freed += collapse(&mut range, r.start, r.end, &mut keep, ratio).freed;
@@ -199,8 +199,8 @@ mod tests {
         let mut s = SkBuff::alloc(0, len + room, Gfp::KERNEL).unwrap();
         s.put_slice(&alloc::vec![seq as u8; len]).unwrap();
         let t = s.tcp_mut();
-        t.seq = seq;
-        t.end_seq = seq + len as u32;
+        t.seq = Seq::new(seq);
+        t.end_seq = Seq::new(seq) + len as u32;
         s
     }
 
@@ -218,10 +218,10 @@ mod tests {
     fn collapse_bloated() {
         let mut q = queue([skb(100, 10, 2000), skb(110, 10, 2000), skb(120, 10, 2000)]);
         let mut keep = Queue::new();
-        let n = collapse(&mut q, 105, 130, &mut keep, RATIO).freed;
+        let n = collapse(&mut q, Seq::new(105), Seq::new(130), &mut keep, RATIO).freed;
         assert_eq!(n, 3);
         let v: alloc::vec::Vec<_> = keep.iter().map(|s| (s.tcp().seq, s.len())).collect();
-        assert_eq!(v, [(105, 25)]);
+        assert_eq!(v, [(Seq::new(105), 25)]);
         let d = keep.front().unwrap().data();
         assert!(d[..5].iter().all(|&b| b == 100) && d[5..15].iter().all(|&b| b == 110));
         // A FIN skb stays as it is
@@ -229,9 +229,12 @@ mod tests {
         fin.tcp_mut().flags = flags::FIN;
         let mut q = queue([skb(120, 10, 2000), fin]);
         let mut keep = Queue::new();
-        assert_eq!(collapse(&mut q, 120, 140, &mut keep, RATIO).freed, 1);
+        assert_eq!(
+            collapse(&mut q, Seq::new(120), Seq::new(140), &mut keep, RATIO).freed,
+            1
+        );
         let v: alloc::vec::Vec<_> = keep.iter().map(|s| (s.tcp().seq, s.len())).collect();
-        assert_eq!(v, [(120, 10), (130, 10)]);
+        assert_eq!(v, [(Seq::new(120), 10), (Seq::new(130), 10)]);
     }
 
     /// The out-of-order queue's contiguous ranges collapse into compact
@@ -247,8 +250,8 @@ mod tests {
         );
         let mib = NetMib::new().unwrap();
         cb.mib = Some(mib.clone());
-        cb.rcv_nxt = 1000;
-        cb.copied_seq = 990;
+        cb.rcv_nxt = Seq::new(1000);
+        cb.copied_seq = Seq::new(990);
         // Last first: an skb joins the one before it, not the one after
         for i in (0..8).rev() {
             cb.ooo.insert(skb(2000 + i * 100, 100, 1500), None);
@@ -266,7 +269,7 @@ mod tests {
         cb.collapse_rcvq();
         assert_eq!(cb.rcvq.len(), 1);
         let f = cb.rcvq.front().unwrap();
-        assert_eq!((f.tcp().seq, f.len()), (990, 10));
+        assert_eq!((f.tcp().seq, f.len()), (Seq::new(990), 10));
         assert_eq!(cb.rcvq_truesize, f.truesize());
     }
 
@@ -282,8 +285,8 @@ mod tests {
             Default::default(),
         );
         cb.rcvbuf = 64 * 1024;
-        cb.rcv_nxt = 1000;
-        cb.copied_seq = 1000;
+        cb.rcv_nxt = Seq::new(1000);
+        cb.copied_seq = Seq::new(1000);
         // A collapsible range, then tiny lone skbs past the budget,
         // then another collapsible range
         for i in (0..4).rev() {
@@ -298,8 +301,8 @@ mod tests {
         for &t in tail.iter().rev() {
             cb.ooo.insert(skb(t, 10, 1500), None);
         }
-        let ids = |cb: &mut TcpCb| -> alloc::vec::Vec<(u32, usize)> {
-            let r = cb.ooo.range_after(Some(seq)).unwrap();
+        let ids = |cb: &mut TcpCb| -> alloc::vec::Vec<(Seq, usize)> {
+            let r = cb.ooo.range_after(Some(Seq::new(seq))).unwrap();
             let q = cb.ooo.take_range(&r);
             let v = q
                 .iter()
@@ -321,7 +324,10 @@ mod tests {
     fn collapse_compact_untouched() {
         let mut q = queue([skb(100, 1000, 0), skb(1100, 1000, 0)]);
         let mut keep = Queue::new();
-        assert_eq!(collapse(&mut q, 100, 2100, &mut keep, RATIO).freed, 0);
+        assert_eq!(
+            collapse(&mut q, Seq::new(100), Seq::new(2100), &mut keep, RATIO).freed,
+            0
+        );
         assert_eq!(keep.len(), 2);
     }
 }

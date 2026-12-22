@@ -18,7 +18,7 @@
 
 use alloc::boxed::Box;
 
-use super::blkdev::BlockDevice;
+use super::bdev::BlockDevice;
 use crate::sync::waitqueue::{WaitEntry, var_waitqueue};
 use crate::sync::{LockedBy, UniqueOwner};
 use crate::util::error::KernelError;
@@ -119,9 +119,9 @@ pub fn prepare(bdev: &BlockDevice, holder: Holder) -> Result<(), KernelError> {
         // A claim in progress: wait for it to finish, then retry
         let q = var_waitqueue(core::ptr::from_ref(dc) as usize);
         let w = core::pin::pin!(WaitEntry::new());
-        q.prepare_to_wait(w.as_ref(), crate::task::percpu::SleepState::Uninterruptible);
+        q.prepare_to_wait(w.as_ref(), crate::task::sched::SleepState::Uninterruptible);
         drop(g);
-        crate::task::percpu::schedule();
+        crate::task::sched::schedule();
         q.finish_wait(w.as_ref());
     }
 }

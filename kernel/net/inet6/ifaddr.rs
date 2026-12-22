@@ -8,22 +8,21 @@
 //! ## Locking (thread context only; see `doc/LOCKING.md`)
 //!
 //! Order: `RTNL` -> `Inet6Dev.addr_list` writer lock -> `Inet6Ifaddr.meta`
-//! (`spin::RwLock`, leaf). Readers take RCU only (plus `Inet6Ifaddr.meta` read
+//! (`SpinRwLock`, leaf). Readers take RCU only (plus `Inet6Ifaddr.meta` read
 //! when inspecting lifetimes/origin) and never allocate under a lock.
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
+use crate::net::core::neigh::NeighParms;
 use crate::net::device::{NetDevice, flags as dev_flags};
-use crate::net::inet::ifaddr::{
-    IFA_F_DEPRECATED, IFA_F_PERMANENT, IFA_F_SECONDARY, INFINITY_LIFE_TIME,
-};
+use crate::net::inet::ifaddr::{IFA_F_DEPRECATED, IFA_F_PERMANENT, IFA_F_SECONDARY};
 use crate::net::inet6::devconf::{DevConf6, addr_gen, ci};
-use crate::net::ipv6::{IPV6_MIN_MTU, Ipv6Addr, addr_type};
-use crate::net::neigh::NeighParms;
+use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr, addr_type};
 use crate::net::rtnl::{self, RtnlGuard};
+use crate::net::uapi::INFINITY_LIFE_TIME;
 use crate::sync::IrqSpinlock;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
@@ -32,14 +31,19 @@ use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList};
 
 /// Additional IPv6 `IFA_F_*` flags (Linux `include/uapi/linux/if_addr.h`).
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IFA_F_TEMPORARY: u32 = IFA_F_SECONDARY;
 pub const IFA_F_NODAD: u32 = 0x02;
 pub const IFA_F_OPTIMISTIC: u32 = 0x04;
 pub const IFA_F_DADFAILED: u32 = 0x08;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IFA_F_HOMEADDRESS: u32 = 0x10;
 pub const IFA_F_TENTATIVE: u32 = 0x40;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IFA_F_MANAGETEMPADDR: u32 = 0x100;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IFA_F_MCAUTOJOIN: u32 = 0x400;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IFA_F_STABLE_PRIVACY: u32 = 0x800;
 
 /// Address originating protocol (`IFAPROT_*`, Linux `include/uapi/linux/if_addr.h`).
@@ -48,7 +52,7 @@ pub const IFAPROT_KERNEL_LO: u8 = 1;
 pub const IFAPROT_KERNEL_RA: u8 = 2;
 pub const IFAPROT_KERNEL_LL: u8 = 3;
 
-/// Mutable non-hot-path metadata of an [`Inet6Ifaddr`] (leaf `spin::RwLock`).
+/// Mutable non-hot-path metadata of an [`Inet6Ifaddr`] (leaf `SpinRwLock`).
 #[derive(Clone, Copy)]
 struct Ifa6Meta {
     rt_priority: u32,
@@ -57,7 +61,6 @@ struct Ifa6Meta {
     prefered_lft: u32,
     cstamp_ms: u64,
     tstamp_ms: u64,
-    dad_probes: u32,
 }
 
 /// One IPv6 address on a device (Linux `struct inet6_ifaddr`).
@@ -68,9 +71,8 @@ pub struct Inet6Ifaddr {
     pub scope: u8,
     /// `IFA_F_*` flags read locklessly under RCU.
     flags: AtomicU32,
-    /// Lifetimes, protocol, prefix-route priority, and DAD probe count.
-    meta: crate::sync::spin::RwLock<Ifa6Meta>,
-    dev: Weak<NetDevice>,
+    /// Lifetimes, protocol, and prefix-route priority.
+    meta: crate::sync::SpinRwLock<Ifa6Meta>,
     link: Link,
     rcu: RcuHead,
 }
@@ -78,16 +80,7 @@ pub struct Inet6Ifaddr {
 crate::adapter!(pub Ifa6List, Inet6Ifaddr, link);
 crate::rcu_head!(Inet6Ifaddr, rcu);
 
-fn now_ms() -> u64 {
-    #[cfg(not(test))]
-    {
-        crate::time::monotonic_ns() / 1_000_000
-    }
-    #[cfg(test)]
-    {
-        0
-    }
-}
+use crate::net::now_ms;
 
 impl Inet6Ifaddr {
     pub fn new(addr: Ipv6Addr, prefixlen: u8) -> Self {
@@ -97,16 +90,14 @@ impl Inet6Ifaddr {
             prefixlen,
             scope: addr.rt_scope(),
             flags: AtomicU32::new(IFA_F_PERMANENT),
-            meta: crate::sync::spin::RwLock::new(Ifa6Meta {
+            meta: crate::sync::SpinRwLock::new(Ifa6Meta {
                 rt_priority: 0,
                 proto: IFAPROT_UNSPEC,
                 valid_lft: INFINITY_LIFE_TIME,
                 prefered_lft: INFINITY_LIFE_TIME,
                 cstamp_ms: now,
                 tstamp_ms: now,
-                dad_probes: 0,
             }),
-            dev: Weak::new(),
             link: Link::new(),
             rcu: RcuHead::new(),
         }
@@ -159,14 +150,6 @@ impl Inet6Ifaddr {
 
     pub fn set_proto(&self, v: u8) {
         self.meta.write().proto = v;
-    }
-
-    pub fn valid_lft(&self) -> u32 {
-        self.meta.read().valid_lft
-    }
-
-    pub fn prefered_lft(&self) -> u32 {
-        self.meta.read().prefered_lft
     }
 
     pub fn set_lifetime(&self, prefered: u32, valid: u32) {
@@ -260,18 +243,6 @@ impl Inet6Ifaddr {
             (m.tstamp_ms / 10) as u32,
         )
     }
-
-    pub fn dad_probes(&self) -> u32 {
-        self.meta.read().dad_probes
-    }
-
-    pub fn set_dad_probes(&self, n: u32) {
-        self.meta.write().dad_probes = n;
-    }
-
-    pub fn dev(&self) -> Option<Arc<NetDevice>> {
-        self.dev.upgrade()
-    }
 }
 
 /// Per-device IPv6 state (Linux `struct inet6_dev`).
@@ -280,17 +251,15 @@ pub struct Inet6Dev {
     pub cnf: DevConf6,
     pub nd_parms: NeighParms,
     /// IPv6 multicast group subscriptions (`ff02::1`, solicited-node, `IPV6_ADD_MEMBERSHIP`).
-    mc_list: crate::sync::spin::RwLock<Vec<(Ipv6Addr, u32)>>,
+    mc_list: crate::sync::SpinRwLock<Vec<(Ipv6Addr, u32)>>,
     /// Whether this device currently holds its own `ff01::1` / `ff02::1` memberships.
     all_nodes: AtomicBool,
     /// Whether this device currently holds its own `ff02::2` / `ff05::2` router memberships.
     all_routers: AtomicBool,
-    off: AtomicBool,
-    genid: AtomicU32,
     /// `IF_RS_SENT` / `IF_RA_RCVD` / `IF_READY` flags (Linux `idev->if_flags`).
     if_flags: AtomicU32,
     /// Sysctl registration handle for `net/ipv6/{conf,neigh}/<dev>`.
-    sysctl: crate::sync::spin::Mutex<Option<Arc<crate::net::sysctl::DevSysctl>>>,
+    sysctl: crate::sync::Spinlock<Option<Arc<crate::net::sysctl::DevSysctl>>>,
 }
 
 /// `Inet6Dev.if_flags` bits (Linux `include/net/if_inet6.h`).
@@ -306,13 +275,11 @@ impl Default for Inet6Dev {
             addr_list: RcuList::new(),
             cnf: DevConf6::dflt(),
             nd_parms: NeighParms::arp_default(),
-            mc_list: crate::sync::spin::RwLock::new(Vec::new()),
+            mc_list: crate::sync::SpinRwLock::new(Vec::new()),
             all_nodes: AtomicBool::new(false),
             all_routers: AtomicBool::new(false),
-            off: AtomicBool::new(false),
-            genid: AtomicU32::new(0),
             if_flags: AtomicU32::new(0),
-            sysctl: crate::sync::spin::Mutex::new(None),
+            sysctl: crate::sync::Spinlock::new(None),
         }
     }
 }
@@ -321,18 +288,11 @@ impl Inet6Dev {
     pub fn init(&self, net: &NetNamespace, dev_mtu: u32, name: &str) {
         self.cnf.copy_from(&net.devconf6_dflt);
         self.cnf.set(ci::MTU6, dev_mtu.max(IPV6_MIN_MTU) as i32);
+        if let Some(tbl) = crate::net::inet6::ndisc::nd_tbl_get() {
+            self.nd_parms.copy_from(&tbl.parms);
+        }
         self.sysctl_register(name);
-        self.genid.fetch_add(1, Relaxed);
         self.if_flags.store(0, Relaxed);
-        self.off.store(false, Ordering::Release);
-    }
-
-    pub fn is_on(&self) -> bool {
-        !self.off.load(Ordering::Acquire)
-    }
-
-    pub fn genid(&self) -> u32 {
-        self.genid.load(Relaxed)
     }
 
     pub fn if_flags(&self) -> u32 {
@@ -363,10 +323,6 @@ impl Inet6Dev {
         }
     }
 
-    pub fn sysctl(&self) -> Option<Arc<crate::net::sysctl::DevSysctl>> {
-        self.sysctl.lock().clone()
-    }
-
     pub fn addrs_rcu<'a>(&'a self, g: &'a RcuReadGuard) -> RcuIter<'a, Ifa6List> {
         self.addr_list.iter(g)
     }
@@ -384,7 +340,7 @@ impl Inet6Dev {
         if let Some(e) = l.iter_mut().find(|(a, _)| *a == mc) {
             e.1 = e.1.saturating_add(1);
         } else {
-            crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
                 if l.try_reserve(1).is_ok() {
                     l.push((mc, 1));
                 }
@@ -439,7 +395,7 @@ pub fn inet6_insert_ifa(
     _rtnl: &RtnlGuard,
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
-    mut ifa: Inet6Ifaddr,
+    ifa: Inet6Ifaddr,
 ) -> Result<Arc<Inet6Ifaddr>, KernelError> {
     if ifa.prefixlen > 128 {
         return Err(KernelError::InvalidArgument);
@@ -451,7 +407,6 @@ pub fn inet6_insert_ifa(
     if idev.find_addr(ifa.addr).is_some() {
         return Err(KernelError::AlreadyExists);
     }
-    ifa.dev = Arc::downgrade(dev);
     let arc = crate::util::kalloc::try_arc(ifa)?;
     idev.addr_list.push_back(Arc::clone(&arc));
     idev.mc_join(arc.addr.solicited_node_multicast());
@@ -539,7 +494,7 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
         ifa.set_flags(IFA_F_PERMANENT);
         ifa.set_proto(IFAPROT_KERNEL_LL);
         if let Ok(added) = inet6_insert_ifa(rtnl, net, dev, ifa) {
-            crate::net::ndisc::start_dad(net, dev, &added);
+            crate::net::inet6::ndisc::start_dad(net, dev, &added);
         }
     }
 }
@@ -551,7 +506,7 @@ pub fn inet6dev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>)
     let idev = dev.in6_dev();
     idev.clear_if_flags();
     net.fib6.sync_down_dev(rtnl, dev);
-    if let Some(tbl) = crate::net::ndisc::nd_tbl_get() {
+    if let Some(tbl) = crate::net::inet6::ndisc::nd_tbl_get() {
         tbl.flush_dev(dev);
     }
     if idev.cnf.get(ci::KEEP_ADDR_ON_DOWN) <= 0 {
@@ -567,10 +522,9 @@ pub fn inet6dev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>)
 /// Permanently tear down IPv6 state on `NETDEV_UNREGISTER`.
 pub fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     let idev = dev.in6_dev();
-    idev.off.store(true, Ordering::Release);
     idev.clear_if_flags();
     net.fib6.sync_down_dev(rtnl, dev);
-    if let Some(tbl) = crate::net::ndisc::nd_tbl_get() {
+    if let Some(tbl) = crate::net::inet6::ndisc::nd_tbl_get() {
         tbl.flush_dev(dev);
     }
     inet6_flush_addrs(rtnl, net, dev);
@@ -578,6 +532,34 @@ pub fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevic
     idev.all_routers.store(false, Ordering::Release);
     idev.mc_clear();
     idev.sysctl_unregister();
+    crate::net::inet6::rtnetlink::notify_netconf6_del(net, dev);
+}
+
+/// Handle `NETDEV_CHANGEMTU` for IPv6 (Linux `addrconf_notify`): below
+/// `IPV6_MIN_MTU` tear down IPv6; at or above `IPV6_MIN_MTU` update `MTU6`
+/// and bring IPv6 back up if the device is up and was not ready.
+pub fn inet6dev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    let mtu = dev.mtu();
+    if mtu < IPV6_MIN_MTU {
+        inet6dev_down(rtnl, net, dev);
+    } else {
+        let idev = dev.in6_dev();
+        idev.cnf.set(ci::MTU6, mtu as i32);
+        if dev.is_up() && idev.if_flags() & if_flags::READY == 0 {
+            inet6dev_up(rtnl, net, dev);
+        }
+    }
+}
+
+/// Handle `NETDEV_CHANGENAME` for IPv6 (Linux `addrconf_notify`): move its
+/// sysctl directories to the new name and re-announce IPv6 netconf.
+pub fn inet6dev_changename(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
+    let dev_name = dev.name();
+    let idev = dev.in6_dev();
+    idev.sysctl_unregister();
+    crate::net::inet6::rtnetlink::notify_netconf6_del(net, dev);
+    idev.sysctl_register(&dev_name);
+    crate::net::inet6::rtnetlink::notify_netconf6_new(net, dev);
 }
 
 #[cfg(not(test))]
@@ -602,7 +584,7 @@ pub(crate) fn schedule_lifetime_check6(delay_ms: u64) {
         match NEXT_WAKE6_MS.compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => {
-                let ticks = crate::task::percpu::ms_to_ticks(delay_ms.max(50)).max(1);
+                let ticks = crate::task::sched::ms_to_ticks(delay_ms.max(50)).max(1);
                 SYSTEM_WQ.mod_delayed_work(lifetime_work6(), ticks);
                 return;
             }
@@ -625,7 +607,7 @@ fn check_lifetimes6() {
     let now = now_ms();
     let mut next_delay: Option<u64> = None;
 
-    for net in crate::ns::net::all_net_ns() {
+    for net in crate::net::netns::all_net_ns() {
         for dev in net.devices() {
             let addrs = dev.in6_dev().addrs();
             for ifa in addrs {
@@ -694,18 +676,6 @@ pub fn ipv6_chk_addr(
     } else {
         net.devices_rcu(&g).any(check_dev)
     }
-}
-
-/// Check if `addr` is assigned on any device in `net` (ignoring DAD state),
-/// returning the owning `NetDevice`.
-pub fn ipv6_dev_find(net: &NetNamespace, addr: Ipv6Addr) -> Option<Arc<NetDevice>> {
-    let g = crate::sync::rcu::read_lock();
-    for d in net.devices_rcu(&g) {
-        if d.in6_dev().addrs_rcu(&g).any(|ifa| ifa.addr == addr) {
-            return net.dev_get_by_index(d.ifindex());
-        }
-    }
-    None
 }
 
 /// RFC 6724 section 5 source address selection (Linux `ipv6_dev_get_saddr`).

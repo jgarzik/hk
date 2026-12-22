@@ -13,7 +13,7 @@
 //! segments with little overhead raise towards `window_clamp`
 //! (tcp_grow_window); memory pressure pulls it back.
 
-use super::cb::{MAX_WINDOW, MAX_WSCALE, TcpCb, before};
+use super::cb::{MAX_WINDOW, MAX_WSCALE, Seq, TcpCb};
 use super::mem;
 use crate::util::error::KernelError;
 
@@ -48,7 +48,7 @@ const SKB: u32 = 256;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RcvRtt {
     pub rtt_us: u32,
-    seq: u32,
+    seq: Seq,
     time: u64,
     /// The TSecr last sampled (Linux rcv_rtt_last_tsecr)
     last_tsecr: u32,
@@ -59,7 +59,7 @@ pub struct RcvRtt {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RcvqSpace {
     pub space: u32,
-    seq: u32,
+    seq: Seq,
     time: u64,
 }
 
@@ -147,7 +147,7 @@ impl TcpCb {
 
     /// The window last offered, from RCV.WUP (Linux tp->rcv_wnd)
     pub(super) fn rcv_wnd_adv(&self) -> u32 {
-        self.rcv_adv.wrapping_sub(self.rcv_wup)
+        self.rcv_adv.distance(self.rcv_wup)
     }
 
     /// Linux __tcp_adjust_rcv_ssthresh: no SO_RESERVE_MEM, nothing
@@ -177,9 +177,9 @@ impl TcpCb {
     pub(super) fn set_initial_window(&mut self, wnd: u32, wscale: u8, clamp: u32) {
         self.rcv_wscale = wscale;
         self.window_clamp = clamp;
-        self.rcv_wup = 0;
-        self.rcv_adv = wnd;
-        self.rcv_mwnd_seq = wnd;
+        self.rcv_wup = Seq::ZERO;
+        self.rcv_adv = Seq::new(wnd);
+        self.rcv_mwnd_seq = Seq::new(wnd);
         self.rcv_ssthresh = wnd;
     }
 
@@ -250,13 +250,13 @@ impl TcpCb {
     /// worth of data since the last measurement took one RTT
     pub(super) fn rcv_rtt_measure(&mut self) {
         if self.rcv_rtt.time != 0 {
-            if before(self.rcv_nxt, self.rcv_rtt.seq) {
+            if self.rcv_nxt.before(self.rcv_rtt.seq) {
                 return;
             }
             let d = self.tcp_mstamp.saturating_sub(self.rcv_rtt.time).max(1);
             self.rcv_rtt_update(d.min(u64::from(u32::MAX)) as u32, true);
         }
-        self.rcv_rtt.seq = self.rcv_nxt.wrapping_add(self.rcv_wnd_adv());
+        self.rcv_rtt.seq = self.rcv_nxt + self.rcv_wnd_adv();
         self.rcv_rtt.time = self.tcp_mstamp;
     }
 
@@ -298,8 +298,8 @@ impl TcpCb {
         if time < u64::from(rtt >> 3) || rtt == 0 {
             return;
         }
-        let inq = self.rcv_nxt.wrapping_sub(self.copied_seq);
-        let copied = self.copied_seq.wrapping_sub(self.rcvq_space.seq);
+        let inq = self.rcv_nxt.distance(self.copied_seq);
+        let copied = self.copied_seq.distance(self.rcvq_space.seq);
         let copied = copied.wrapping_sub(inq) as i32;
         if copied > self.rcvq_space.space as i32 {
             self.rcvbuf_grow(copied as u32);
@@ -337,7 +337,7 @@ impl TcpCb {
             (rcvwin << 1).wrapping_mul(u64::from(newval).wrapping_sub(old)) / old
         });
         if let Some(end) = self.ooo.last_end() {
-            rcvwin = rcvwin.wrapping_add(u64::from(end.wrapping_sub(self.rcv_nxt)));
+            rcvwin = rcvwin.wrapping_add(u64::from(end.distance(self.rcv_nxt)));
         }
         let rcvbuf = self
             .space_from_win(rcvwin & u64::from(u32::MAX))

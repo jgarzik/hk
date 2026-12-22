@@ -86,8 +86,6 @@ impl GfxModeInfo {
 /// DRM Connector - represents a physical display output
 #[derive(Debug, Clone, Default)]
 pub struct GfxConnector {
-    /// Unique connector ID
-    pub id: u32,
     /// Connector type (VGA, HDMI, DP, etc.)
     pub connector_type: u32,
     /// Connector type ID (for multiple connectors of same type)
@@ -110,9 +108,8 @@ pub struct GfxConnector {
 
 impl GfxConnector {
     /// Create a new connector
-    pub fn new(id: u32, connector_type: u32, connector_type_id: u32) -> Self {
+    pub fn new(connector_type: u32, connector_type_id: u32) -> Self {
         Self {
-            id,
             connector_type,
             connector_type_id,
             connection: super::ioctl::GFX_MODE_DISCONNECTED,
@@ -139,8 +136,6 @@ impl GfxConnector {
 /// DRM Encoder - converts pixel data to connector-specific format
 #[derive(Debug, Clone, Default)]
 pub struct GfxEncoder {
-    /// Unique encoder ID
-    pub id: u32,
     /// Encoder type (DAC, TMDS, LVDS, etc.)
     pub encoder_type: u32,
     /// Currently attached CRTC ID (0 if none)
@@ -153,9 +148,8 @@ pub struct GfxEncoder {
 
 impl GfxEncoder {
     /// Create a new encoder
-    pub fn new(id: u32, encoder_type: u32) -> Self {
+    pub fn new(encoder_type: u32) -> Self {
         Self {
-            id,
             encoder_type,
             ..Default::default()
         }
@@ -165,8 +159,6 @@ impl GfxEncoder {
 /// DRM CRTC - display controller that scans out framebuffer
 #[derive(Debug, Clone, Default)]
 pub struct GfxCrtc {
-    /// Unique CRTC ID
-    pub id: u32,
     /// Currently displayed framebuffer ID (0 if none)
     pub fb_id: u32,
     /// X position in framebuffer
@@ -183,9 +175,8 @@ pub struct GfxCrtc {
 
 impl GfxCrtc {
     /// Create a new CRTC
-    pub fn new(id: u32) -> Self {
+    pub fn new() -> Self {
         Self {
-            id,
             gamma_size: 256,
             ..Default::default()
         }
@@ -208,36 +199,12 @@ pub struct GfxFramebuffer {
     pub width: u32,
     /// Height in pixels
     pub height: u32,
-    /// Bytes per scanline
-    pub pitch: u32,
-    /// Bits per pixel
-    pub bpp: u32,
-    /// Color depth
-    pub depth: u32,
-    /// Handle to backing buffer (GEM handle in real DRM)
-    pub handle: u32,
 }
 
 impl GfxFramebuffer {
     /// Create a new framebuffer
-    pub fn new(
-        id: u32,
-        width: u32,
-        height: u32,
-        pitch: u32,
-        bpp: u32,
-        depth: u32,
-        handle: u32,
-    ) -> Self {
-        Self {
-            id,
-            width,
-            height,
-            pitch,
-            bpp,
-            depth,
-            handle,
-        }
+    pub fn new(id: u32, width: u32, height: u32) -> Self {
+        Self { id, width, height }
     }
 }
 

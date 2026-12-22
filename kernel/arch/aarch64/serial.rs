@@ -4,26 +4,28 @@
 //! and many real ARM platforms: the early console, and the tty ttyAMA0
 //! (Linux amba-pl011).
 
+use alloc::sync::Arc;
 use core::fmt;
 
+use crate::console::ConsoleDriver;
 use crate::fs::chardev::{DevId, major};
 use crate::hw::mmio::IoMem;
 use crate::irq::{IrqFn, IrqRegistration, IrqReturn};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::time::timer::{TIMER_HARD, TimerList};
 use crate::tty::serial_core::{
-    PORT_AMBA, PORT_UNKNOWN, UPF_BOOT_AUTOCONF, UPIO_MEM, UartCfg, UartDesc, UartOps, UartPort,
+    PORT_AMBA, PORT_UNKNOWN, UPF_BOOT_AUTOCONF, UPIO_MEM, UartCfg, UartDesc, UartDevice, UartOps,
+    UartPort, UartTty,
 };
 use crate::tty::termios::{
     CLOCAL, CMSPAR, CRTSCTS, CS5, CS6, CS7, CSIZE, CSTOPB, KTermios, PARENB, PARODD, TIOCM_CAR,
     TIOCM_CTS, TIOCM_DSR, TIOCM_DTR, TIOCM_LOOP, TIOCM_OUT1, TIOCM_OUT2, TIOCM_RNG, TIOCM_RTS,
-    Termios,
 };
 use crate::tty::{Tty, TtyDriver};
 use crate::util::error::KernelError;
-use crate::util::kalloc::{try_arc, try_box};
+use crate::util::kalloc::{arc_nofail, try_arc, try_box};
 use core::ptr::NonNull;
 
 /// PL011 UART physical address on QEMU virt machine (Linux mapbase)
@@ -255,6 +257,13 @@ impl Pl011 {
         true
     }
 
+    /// Wait until the transmitter is idle
+    fn flush(&self) {
+        while self.read_reg(regs::FR) & fr::BUSY != 0 {
+            core::hint::spin_loop();
+        }
+    }
+
     /// Write a string
     pub fn write_str(&self, s: &str) {
         for byte in s.bytes() {
@@ -300,11 +309,11 @@ impl UartOps for Pl011 {
     }
 
     fn tx_drain(&self) {
-        TtyDriver::flush(self);
+        self.flush();
     }
 
     fn arm_poll(&self) {
-        core::pin::Pin::static_ref(&POLL).mod_timer(crate::task::percpu::get_ticks() + 1);
+        core::pin::Pin::static_ref(&POLL).mod_timer(crate::task::sched::get_ticks() + 1);
     }
 
     /// Linux pl011_verify_port: an AMBA port at its own address
@@ -419,163 +428,75 @@ impl UartOps for Pl011 {
     }
 }
 
-impl TtyDriver for Pl011 {
-    /// Linux uart_write: into the transmit buffer, the transmitter
-    /// started
-    fn write(&self, tty: &Tty, data: &[u8]) -> Result<usize, KernelError> {
-        let (n, wake) = self.uart.write(self, data);
-        if wake {
-            tty.write_wakeup();
-        }
-        Ok(n)
+impl UartDevice for Pl011 {
+    fn uart_port(&self) -> &UartPort {
+        &self.uart
+    }
+}
+
+/// Early-boot and runtime kernel console backed by the PL011 UART.
+struct Pl011Console {
+    tty: spin::Once<Arc<Tty>>,
+}
+
+impl ConsoleDriver for Pl011Console {
+    fn name(&self) -> &str {
+        "ttyAMA0"
     }
 
-    /// Linux uart_stop
-    fn stop(&self) {
-        self.uart.stop(self);
-    }
-
-    /// Linux uart_start (the tty layer wakes writers after)
-    fn start(&self) {
-        self.uart.start(self);
-    }
-
-    /// Linux uart_send_xchar
-    fn send_xchar(&self, tty: &Tty, ch: u8) {
-        if self.uart.send_xchar(self, ch) {
-            tty.write_wakeup();
-        }
-    }
-
-    /// Linux uart_throttle
-    fn throttle(&self, tty: &Tty) {
-        if let Some(ch) = crate::tty::serial_core::ixoff_char(tty, true) {
-            self.send_xchar(tty, ch);
-        }
-    }
-
-    /// Linux uart_unthrottle
-    fn unthrottle(&self, tty: &Tty) {
-        if let Some(ch) = crate::tty::serial_core::ixoff_char(tty, false) {
-            self.send_xchar(tty, ch);
-        }
+    fn write(&self, data: &[u8]) {
+        UART.uart.console_write(&UART, data);
     }
 
     fn flush(&self) {
-        while self.read_reg(regs::FR) & fr::BUSY != 0 {
-            core::hint::spin_loop();
-        }
+        UART.flush();
     }
 
-    fn write_room(&self) -> usize {
-        self.uart.write_room()
-    }
-
-    fn chars_in_buffer(&self) -> usize {
-        self.uart.chars_in_buffer()
-    }
-
-    fn flush_buffer(&self) {
-        self.uart.flush_buffer();
-    }
-
-    /// Linux uart_port_activate
-    fn activate(&self, tty: &Tty, admin: bool) -> Result<bool, KernelError> {
-        self.uart.activate(self, tty, admin)
-    }
-
-    fn init_termios(&self) -> Termios {
-        Termios::serial()
-    }
-
-    /// Linux uart_set_termios
-    fn set_termios(&self, tty: &Tty, new: &mut KTermios, old: &KTermios) {
-        self.uart.set_termios(self, tty, new, old);
-    }
-
-    fn has_modem(&self) -> bool {
+    fn has_tty(&self) -> bool {
         true
     }
 
-    /// Linux uart_tiocmget
-    fn tiocmget(&self, tty: &Tty) -> Result<i32, KernelError> {
-        self.uart.tiocmget(self, tty)
-    }
-
-    /// Linux uart_tiocmset
-    fn tiocmset(&self, tty: &Tty, set: u32, clear: u32) -> Result<(), KernelError> {
-        self.uart.tiocmset(self, tty, set, clear)
-    }
-
-    /// Linux uart_carrier_raised
-    fn carrier_raised(&self) -> bool {
-        self.uart.carrier_raised(self)
-    }
-
-    /// Linux uart_state.uart_port, set and cleared
-    fn detach(&self, gone: bool) {
-        self.uart.detach(gone);
-    }
-
-    /// Linux uart_hangup
-    fn hangup(&self, up: bool, drop_dtr: bool) {
-        self.uart.down(self, up, drop_dtr);
-    }
-
-    /// Linux uart_tty_port_shutdown
-    fn shutdown(&self, down: bool, drop_dtr: bool) {
-        self.uart.shutdown(self, down, drop_dtr);
-    }
-
-    /// Linux pl011_console_write: under the port lock
-    fn console_write(&self, data: &[u8]) {
-        self.uart.console_write(self, data);
-    }
-
-    /// Linux uart_get_info
-    fn get_serial(
-        &self,
-        port: &crate::tty::TtyPort,
-    ) -> Result<crate::tty::SerialStruct, KernelError> {
-        self.uart.get_info(port)
-    }
-
-    /// Linux uart_set_info
-    fn set_serial(
-        &self,
-        tty: &crate::tty::Tty,
-        port: &mut crate::tty::TtyPort,
-        ss: &crate::tty::SerialStruct,
-        users: usize,
-    ) -> Result<(), KernelError> {
-        let admin = crate::task::capable(crate::task::CAP_SYS_ADMIN);
-        self.uart.set_info(self, tty, port, ss, users, admin)
+    fn tty(&self) -> Option<Arc<Tty>> {
+        self.tty.get().cloned()
     }
 }
+
+static PL011_CONSOLE: Pl011Console = Pl011Console {
+    tty: spin::Once::new(),
+};
 
 /// Polls the transmitter while the PL011 has no interrupt
 static POLL: TimerList = TimerList::new(poll, TIMER_HARD);
 
 fn poll(_t: &TimerList) {
-    if UART.uart.poll_tx(&UART) {
-        TTY_AMA0.write_wakeup();
+    if UART.uart.poll_tx(&UART)
+        && let Some(tty) = PL011_CONSOLE.tty.get()
+    {
+        tty.write_wakeup();
     }
 }
 
-/// The PL011's tty, ttyAMA0 = (204, 64) (Linux devices.txt)
-pub static TTY_AMA0: Tty = Tty::new("ttyAMA0", DevId::new(major::AMBA, 64), &UART);
+/// Post-heap `Arc<Tty>` instance for `ttyAMA0` (204, 64).
+static SERIAL_TTYS: spin::Once<[Arc<Tty>; 1]> = spin::Once::new();
 
 /// The serial ports' ttys
-pub fn serial_ttys() -> &'static [&'static Tty] {
-    static TTYS: [&Tty; 1] = [&TTY_AMA0];
-    &TTYS
+pub fn serial_ttys() -> &'static [Arc<Tty>] {
+    SERIAL_TTYS.call_once(|| {
+        let drv: Arc<dyn TtyDriver> = arc_nofail(UartTty(&UART));
+        let tty = Tty::new_arc("ttyAMA0", DevId::new(major::AMBA, 64), drv);
+        PL011_CONSOLE.tty.call_once(|| tty.clone());
+        [tty]
+    })
 }
 
 /// The PL011's interrupt handler (IRQ context; Linux pl011_int): input
 /// to ttyAMA0, modem status (DCD drop -> carrier_lost), then the
 /// transmitter refilled under the port lock, its writers woken after
 fn pl011_irq(_irq: u32) -> IrqReturn {
-    let rx = UART.rx_chars(&TTY_AMA0);
+    let Some(tty) = PL011_CONSOLE.tty.get() else {
+        return IrqReturn::None;
+    };
+    let rx = UART.rx_chars(tty);
     let mis = UART.read_reg(regs::MIS);
     let dcd_mis = mis & int::DCD != 0;
     if dcd_mis {
@@ -587,12 +508,12 @@ fn pl011_irq(_irq: u32) -> IrqReturn {
             dcd_en && prev && !now
         });
         if dcd_lost {
-            TTY_AMA0.carrier_lost();
+            tty.carrier_lost();
         }
     }
     let tx = mis & int::TX != 0;
     if tx && UART.uart.interrupt_tx(&UART) {
-        TTY_AMA0.write_wakeup();
+        tty.write_wakeup();
     }
     (rx || dcd_mis || tx).into()
 }
@@ -634,7 +555,7 @@ impl crate::arch::EarlyConOps for super::Aarch64Arch {
 /// Make ttyAMA0 a console (Linux pl011 console; `/dev/console`'s tty)
 pub fn register_console() {
     use crate::console::ConsoleFlags;
-    crate::console::register_console(&TTY_AMA0, ConsoleFlags::PRINTBUFFER);
+    crate::console::register_console(&PL011_CONSOLE, ConsoleFlags::PRINTBUFFER);
 }
 
 /// Initialize the serial console
@@ -693,18 +614,27 @@ static PL011_AMBA_IDS: [crate::base::amba::AmbaId; 1] = [crate::base::amba::Amba
 
 /// The PL011 driver (Linux amba-pl011 "uart-pl011"): the UART is set up
 /// at boot; probing makes its tty a console and takes input by IRQ
-pub static PL011_DRIVER: crate::base::Driver = crate::base::Driver::new(
-    "uart-pl011",
-    &crate::base::amba::AMBA_BUS,
-    None,
-    &crate::base::amba::AmbaIds(&PL011_AMBA_IDS),
-    pl011_probe,
-);
+static PL011_DRIVER: spin::Once<crate::base::DriverReg> = spin::Once::new();
+
+/// Register the built-in `uart-pl011` AMBA driver.
+pub fn register_pl011_driver() {
+    PL011_DRIVER.call_once(|| {
+        crate::base::Driver::register(
+            "uart-pl011",
+            crate::base::amba::amba_bus().clone(),
+            None,
+            crate::util::kalloc::arc_nofail(crate::base::amba::AmbaIds(&PL011_AMBA_IDS)),
+            crate::util::kalloc::box_nofail(crate::base::FnDriverOps(pl011_probe)),
+            None,
+        )
+        .expect("uart-pl011 driver")
+    });
+}
 
 /// A bound PL011: its IRQ and tty device
 struct Pl011Port {
     /// Set by probe, taken by remove (spin leaf: dropped unlocked)
-    irq: Mutex<Option<IrqRegistration<IrqFn>>>,
+    irq: Spinlock<Option<IrqRegistration<IrqFn>>>,
     tty: Option<alloc::sync::Arc<crate::base::Device>>,
 }
 
@@ -720,13 +650,14 @@ impl crate::base::Bound for Pl011Port {
         if let Some(t) = &self.tty {
             t.del();
         }
-        TTY_AMA0.hangup(false);
-        crate::console::unregister_console(TTY_AMA0.name());
+        let tty = &serial_ttys()[0];
+        tty.hangup(false);
+        crate::console::unregister_console(tty.name());
         let irq = self.irq.lock().take();
         if let Some(irq) = irq {
             rx_irq_exit(irq);
         }
-        crate::tty::flip::flush_work(&TTY_AMA0);
+        crate::tty::flip::flush_work(tty);
     }
 }
 
@@ -735,12 +666,12 @@ fn pl011_probe(
 ) -> Result<alloc::boxed::Box<dyn crate::base::Bound>, crate::util::error::KernelError> {
     // Allocated first, so ENOMEM leaves nothing registered
     let mut port = try_box(Pl011Port {
-        irq: Mutex::new(None),
+        irq: Spinlock::new(None),
         tty: None,
     })?;
     register_console();
     let irq = crate::base::amba::adev(dev).and_then(|a| a.irq);
     *port.irq.get_mut() = irq.and_then(rx_irq_init);
-    port.tty = crate::tty::tty_register_device(&TTY_AMA0, dev);
+    port.tty = crate::tty::tty_register_device(&serial_ttys()[0], dev);
     Ok(port)
 }

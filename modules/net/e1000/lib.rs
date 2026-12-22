@@ -10,28 +10,24 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ffi::c_void;
-use core::mem::{MaybeUninit, offset_of};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::mem::offset_of;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaBox, DmaRing, IoRemap, wmb};
 use hk_mod::drv_abi::{
-    HK_NETIF_F_HW_CSUM, HK_NETIF_F_SG, HK_NETIF_F_TSO, HkDevice, HkDriverOps, HkEthtoolInfo,
-    HkEthtoolRing, HkNetDev, HkNetDevOps, HkRxMode, HkSkb,
+    HK_NETIF_F_HW_CSUM, HK_NETIF_F_SG, HK_NETIF_F_TSO, HkEthtoolInfo, HkEthtoolRing,
 };
 use hk_mod::err::{ENODEV, ENOMEM, ModResult};
 use hk_mod::irq::{IrqRegistration, IrqReturn};
 use hk_mod::net::{
-    EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
-    NetDevRegistration, NetDevWeak, RxMode, Skb, ethtool, intel_mta,
+    EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevConfig, NetDevOps,
+    NetDevRef, NetDevRegistration, NetDevWeak, RxMode, Skb, ethtool, intel_mta,
 };
-use hk_mod::pci::{PciDev, PciDriver, PciId};
-use hk_mod::sync::{SpinLock, msleep};
-use hk_mod::{printkln, try_arc, try_box};
+use hk_mod::pci::{PciDev, PciDriver, PciDriverOps, PciId};
+use hk_mod::sync::{OnceSlot, SpinLock, msleep};
+use hk_mod::{printkln, try_arc};
 
 use hk_intel_tx::{Frame, Limits, TX_BATCH, TX_RING_SIZE, TxRing};
 
@@ -155,14 +151,15 @@ struct RxRing {
 }
 
 struct E1000 {
-    pdev: DeviceRef,
+    pci: PciDev,
     regs: IoRemap,
     mac: [u8; 6],
     rx: SpinLock<Option<RxRing>>,
     tx: SpinLock<Option<TxRing>>,
-    /// Lock-free pointer to owned `Box<NapiHandle>` set before `request_irq`
-    /// and taken/freed on `remove` after `irq` is freed.
-    napi: AtomicPtr<NapiHandle>,
+    /// Lock-free write-once NAPI handle set before `request_irq` and dropped
+    /// automatically when `E1000` drops after `unregister_netdev`, `napi.disable()`,
+    /// and `free_irq`.
+    napi: OnceSlot<NapiHandle>,
     netdev: SpinLock<Option<NetDevWeak>>,
     pending_icr: AtomicU32,
     /// Promiscuous mode wanted; written under RTNL
@@ -173,11 +170,6 @@ struct E1000 {
 }
 
 impl E1000 {
-    fn pci(&self) -> PciDev {
-        // SAFETY: `self.pdev` owns a live PCI `DeviceRef`.
-        unsafe { PciDev::from_raw(self.pdev.as_ptr()) }
-    }
-
     fn read_reg(&self, offset: u32) -> u32 {
         self.regs.read32(offset as usize)
     }
@@ -345,14 +337,7 @@ impl E1000 {
     }
 
     fn napi_ref(&self) -> Option<&NapiHandle> {
-        let p = self.napi.load(Ordering::Acquire);
-        if p.is_null() {
-            None
-        } else {
-            // SAFETY: `p` stays valid while IRQ/NAPI/netdev callbacks can run
-            // (only freed after `unregister_netdev`, `napi_disable`, and `free_irq`).
-            Some(unsafe { &*p })
-        }
+        self.napi.get()
     }
 
     /// Linux e1000_xmit_frame. What was sent, and a frame refused, are
@@ -552,129 +537,84 @@ impl E1000 {
     }
 }
 
-/// # Safety
-/// Kernel calls with `ctx` from `Arc::into_raw(E1000)` and owned `skb`.
-unsafe extern "C" fn e1000_xmit(ctx: *mut c_void, skb: *mut HkSkb) -> i32 {
-    // SAFETY: `ctx` points to live `E1000`.
-    let dev = unsafe { &*ctx.cast::<E1000>() };
-    // SAFETY: kernel transfers ownership of `skb`; `Drop` calls `hk_skb_free`.
-    let skb = unsafe { Skb::from_raw(skb) };
-    match dev.transmit(skb) {
-        Ok(()) => 0,
-        Err(e) => e,
+impl NetDevOps for E1000 {
+    fn xmit(&self, skb: Skb) -> ModResult<()> {
+        self.transmit(skb)
     }
-}
 
-/// # Safety
-/// Kernel calls with `ctx` from `Arc::into_raw(E1000)` and live `dev`.
-unsafe extern "C" fn e1000_open(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
-    // SAFETY: `ctx` points to live `E1000`.
-    let d = unsafe { &*ctx.cast::<E1000>() };
-    // SAFETY: `dev` is live during `open`.
-    let nd = unsafe { NetDevBorrow::from_raw(dev) };
-    let c = d.read_reg(reg::CTRL);
-    d.write_reg(reg::CTRL, c | ctrl::SLU | ctrl::ASDE);
-    // Linux e1000_configure: probe and stop leave the device reset
-    d.set_mac_filter();
-    d.init_tx();
-    d.init_rx();
-    d.write_reg(reg::ITR, 0);
-    // The ring is empty: nothing to restart for
-    let _ = d.set_link(nd, d.link_up());
-    if let Some(napi) = d.napi_ref() {
-        napi.enable();
+    fn open(&self, nd: NetDevBorrow) -> ModResult<()> {
+        let c = self.read_reg(reg::CTRL);
+        self.write_reg(reg::CTRL, c | ctrl::SLU | ctrl::ASDE);
+        // Linux e1000_configure: probe and stop leave the device reset
+        self.set_mac_filter();
+        self.init_tx();
+        self.init_rx();
+        self.write_reg(reg::ITR, 0);
+        // The ring is empty: nothing to restart for
+        let _ = self.set_link(nd, self.link_up());
+        if let Some(napi) = self.napi_ref() {
+            napi.enable();
+        }
+        if let Some(rx) = self.rx.lock().as_mut() {
+            rx.napi_off = false;
+        }
+        self.write_reg(reg::IMS, int::ENABLE);
+        // Have the poll look at the link once more
+        self.write_reg(reg::ICS, int::LSC);
+        Ok(())
     }
-    if let Some(rx) = d.rx.lock().as_mut() {
-        rx.napi_off = false;
+
+    fn stop(&self, nd: NetDevBorrow) -> ModResult<()> {
+        self.down(nd);
+        Ok(())
     }
-    d.write_reg(reg::IMS, int::ENABLE);
-    // Have the poll look at the link once more
-    d.write_reg(reg::ICS, int::LSC);
-    0
-}
 
-/// # Safety
-/// Kernel calls with `ctx` from `Arc::into_raw(E1000)` and live `dev`.
-unsafe extern "C" fn e1000_stop(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
-    // SAFETY: `ctx` points to live `E1000`.
-    let d = unsafe { &*ctx.cast::<E1000>() };
-    // SAFETY: `dev` is live during `stop`.
-    d.down(unsafe { NetDevBorrow::from_raw(dev) });
-    0
-}
-
-/// # Safety
-/// Kernel calls with `ctx` from `Arc::into_raw(E1000)`.
-unsafe extern "C" fn e1000_set_rx_mode(ctx: *mut c_void, mode: *const HkRxMode) {
-    // SAFETY: `ctx` points to live `E1000`.
-    let d = unsafe { &*ctx.cast::<E1000>() };
-    // SAFETY: `mode` is live for this call.
-    d.set_rx_mode(&unsafe { RxMode::from_raw(mode) });
-}
-
-/// # Safety
-/// Kernel calls with `ctx` from `Arc::into_raw(E1000)` and writable `out`.
-unsafe extern "C" fn e1000_ethtool(ctx: *mut c_void, out: *mut HkEthtoolInfo) {
-    // SAFETY: `ctx` points to live `E1000`.
-    let d = unsafe { &*ctx.cast::<E1000>() };
-    let up = d.link_up();
-    let modes = ethtool::link_mode::BIT_10BASE_T_HALF
-        | ethtool::link_mode::BIT_10BASE_T_FULL
-        | ethtool::link_mode::BIT_100BASE_T_HALF
-        | ethtool::link_mode::BIT_100BASE_T_FULL
-        | ethtool::link_mode::BIT_1000BASE_T_FULL
-        | ethtool::link_mode::BIT_AUTONEG
-        | ethtool::link_mode::BIT_TP;
-    let mut info = ethtool::info_default("e1000");
-    info.has_link_settings = true;
-    info.speed = if up { 1000 } else { ethtool::SPEED_UNKNOWN };
-    info.duplex = if up {
-        ethtool::DUPLEX_FULL
-    } else {
-        ethtool::DUPLEX_UNKNOWN
-    };
-    info.port = ethtool::PORT_TP;
-    info.autoneg = ethtool::AUTONEG_ENABLE;
-    info.supported = modes;
-    info.advertising = modes;
-    info.has_ring = true;
-    info.has_msglevel = true;
-    info.msglevel = ethtool::MSG_DRV_PROBE_LINK;
-    info.ring = HkEthtoolRing {
-        rx_max_pending: 4096,
-        tx_max_pending: 4096,
-        rx_pending: RX_RING_SIZE as u32,
-        tx_pending: TX_RING_SIZE as u32,
-    };
-    // SAFETY: `out` is a valid writable `HkEthtoolInfo`.
-    unsafe { *out = info };
-}
-
-/// # Safety
-/// Kernel calls under RTNL right before publishing `dev`.
-unsafe extern "C" fn e1000_post_alloc(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
-    // SAFETY: `ctx` points to live `E1000`.
-    let d = unsafe { &*ctx.cast::<E1000>() };
-    // SAFETY: `dev` is a live `Arc<NetDevice>`.
-    let nd = unsafe { NetDevBorrow::from_raw(dev) };
-    let Some(weak) = nd.downgrade() else {
-        return ENOMEM;
-    };
-    if d.link_up() {
-        nd.carrier_on();
-    } else {
-        nd.carrier_off();
+    fn set_rx_mode(&self, mode: &RxMode<'_>) {
+        E1000::set_rx_mode(self, mode);
     }
-    *d.netdev.lock() = Some(weak);
-    0
-}
 
-/// # Safety
-/// Kernel calls once when `ModNetDevOps` drops.
-unsafe extern "C" fn e1000_drop_ops_ctx(ctx: *mut c_void) {
-    if !ctx.is_null() {
-        // SAFETY: `ctx` came from `Arc::into_raw` in `e1000_setup`.
-        unsafe { drop(Arc::from_raw(ctx.cast::<E1000>())) };
+    fn ethtool_info(&self) -> Option<HkEthtoolInfo> {
+        let up = self.link_up();
+        let modes = ethtool::link_mode::BIT_10BASE_T_HALF
+            | ethtool::link_mode::BIT_10BASE_T_FULL
+            | ethtool::link_mode::BIT_100BASE_T_HALF
+            | ethtool::link_mode::BIT_100BASE_T_FULL
+            | ethtool::link_mode::BIT_1000BASE_T_FULL
+            | ethtool::link_mode::BIT_AUTONEG
+            | ethtool::link_mode::BIT_TP;
+        let mut info = ethtool::info_default("e1000");
+        info.has_link_settings = true;
+        info.speed = if up { 1000 } else { ethtool::SPEED_UNKNOWN };
+        info.duplex = if up {
+            ethtool::DUPLEX_FULL
+        } else {
+            ethtool::DUPLEX_UNKNOWN
+        };
+        info.port = ethtool::PORT_TP;
+        info.autoneg = ethtool::AUTONEG_ENABLE;
+        info.supported = modes;
+        info.advertising = modes;
+        info.has_ring = true;
+        info.has_msglevel = true;
+        info.msglevel = ethtool::MSG_DRV_PROBE_LINK;
+        info.ring = HkEthtoolRing {
+            rx_max_pending: 4096,
+            tx_max_pending: 4096,
+            rx_pending: RX_RING_SIZE as u32,
+            tx_pending: TX_RING_SIZE as u32,
+        };
+        Some(info)
+    }
+
+    fn post_alloc(&self, nd: NetDevBorrow) -> ModResult<()> {
+        let weak = nd.downgrade().ok_or(ENOMEM)?;
+        if self.link_up() {
+            nd.carrier_on();
+        } else {
+            nd.carrier_off();
+        }
+        *self.netdev.lock() = Some(weak);
+        Ok(())
     }
 }
 
@@ -716,15 +656,10 @@ impl E1000Bound {
         d.reset();
         let irq = self.irq.lock().take();
         drop(irq);
-        let napi_ptr = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !napi_ptr.is_null() {
-            // SAFETY: `napi_ptr` came from `Box::into_raw`; IRQ is freed and NAPI disabled.
-            unsafe { drop(Box::from_raw(napi_ptr)) };
-        }
         let weak = d.netdev.lock().take();
         drop(weak);
         d.free_rings();
-        d.pci().disable_device();
+        d.pci.disable_device();
     }
 }
 
@@ -737,7 +672,7 @@ fn alloc_bufs(n: usize) -> ModResult<Vec<DmaBox>> {
     Ok(v)
 }
 
-fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1000Bound> {
+fn e1000_setup(pci: &PciDev, mmio_phys: u64) -> ModResult<E1000Bound> {
     // SAFETY: BAR0 of this e1000, its 128 KiB register space.
     let Some(regs) = (unsafe { IoRemap::new(mmio_phys, 128 * 1024) }) else {
         printkln!("e1000: Failed to ioremap MMIO region");
@@ -748,7 +683,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
     let rx_bufs = alloc_bufs(RX_RING_SIZE)?;
 
     let mut dev = E1000 {
-        pdev: pdev_ref.clone(),
+        pci: pci.clone(),
         regs,
         mac: [0; 6],
         rx: SpinLock::try_new(
@@ -761,7 +696,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
             5,
         )?,
         tx: SpinLock::try_new(Some(TxRing::new(TX_LIMITS)?), 6)?,
-        napi: AtomicPtr::new(core::ptr::null_mut()),
+        napi: OnceSlot::new(),
         netdev: SpinLock::try_new(None, 7)?,
         pending_icr: AtomicU32::new(0),
         promisc: AtomicBool::new(false),
@@ -788,20 +723,10 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
     let device = try_arc(dev)?;
 
     let weak_dev = Arc::downgrade(&device);
-    let napi_box = try_box(NapiHandle::create(NAPI_POLL_WEIGHT, move |budget| {
+    let napi = NapiHandle::create(NAPI_POLL_WEIGHT, move |budget| {
         weak_dev.upgrade().map_or(0, |d| d.poll(budget))
-    })?)?;
-    device
-        .napi
-        .store(Box::into_raw(napi_box), Ordering::Release);
-
-    let cleanup_napi = |d: &E1000| {
-        let p = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            // SAFETY: the NAPI was never enabled; `p` came from `Box::into_raw`.
-            unsafe { drop(Box::from_raw(p)) };
-        }
-    };
+    })?;
+    let _ = device.napi.set(napi);
 
     let irq_dev = Arc::clone(&device);
     let irq = match pci.request_irq(move |_irq| irq_dev.isr()) {
@@ -809,7 +734,6 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         Err(e) => {
             printkln!("e1000: no IRQ ({}), RX disabled", e);
             device.reset();
-            cleanup_napi(&device);
             return Err(e);
         }
     };
@@ -819,35 +743,22 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         if device.link_up() { "up" } else { "down" }
     );
 
-    let ops = HkNetDevOps {
-        ctx: Arc::into_raw(Arc::clone(&device))
-            .cast_mut()
-            .cast::<c_void>(),
-        xmit: e1000_xmit,
-        open: Some(e1000_open),
-        stop: Some(e1000_stop),
-        set_rx_mode: Some(e1000_set_rx_mode),
-        ethtool_info: Some(e1000_ethtool),
-        post_alloc: Some(e1000_post_alloc),
-        drop_ctx: Some(e1000_drop_ops_ctx),
+    let cfg = NetDevConfig {
+        template: "eth%d",
+        mac: EthAddr::Perm(mac),
+        parent: Some(pci.as_device()),
+        init_carrier_off: false,
         mtu: 1500,
         max_mtu: 1500,
         features: HK_NETIF_F_SG | HK_NETIF_F_HW_CSUM | HK_NETIF_F_TSO,
         unicast_filter: false,
-        set_link: None,
-        set_ring: None,
-        set_channels: None,
     };
-    // SAFETY: `ops` callbacks match `E1000`; `register_raw` drops `ctx` on failure.
-    let netdev = match unsafe {
-        NetDevRegistration::register_raw("eth%d", EthAddr::Perm(mac), Some(&pdev_ref), false, ops)
-    } {
+    let netdev = match NetDevRegistration::register(cfg, Arc::clone(&device)) {
         Ok(nd) => nd,
         Err(e) => {
             // Reset hardware before freeing IRQ so no spurious shared interrupt fires.
             device.reset();
             drop(irq);
-            cleanup_napi(&device);
             return Err(e);
         }
     };
@@ -861,116 +772,55 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
     })
 }
 
-/// # Safety
-/// Kernel PCI bus invokes `probe` on a matching `dev`.
-unsafe extern "C" fn e1000_pci_probe(
-    _ctx: *mut c_void,
-    dev: *const HkDevice,
-    bound_out: *mut *mut c_void,
-) -> i32 {
-    let slot = match try_box(MaybeUninit::<E1000Bound>::uninit()) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    // SAFETY: `dev` is a live PCI `HkDevice`.
-    let pci = unsafe { PciDev::from_raw(dev) };
-    // SAFETY: `dev` is a live `Arc<Device>`.
-    let Some(pdev_ref) = (unsafe { DeviceRef::from_borrowed_raw(dev) }) else {
-        return ENODEV;
-    };
+struct E1000Driver;
 
-    printkln!(
-        "e1000: probing {:04x}:{:04x} at {}",
-        pci.vendor_id(),
-        pci.device_id(),
-        pci.bus_id()
-    );
+impl PciDriverOps for E1000Driver {
+    type Bound = E1000Bound;
 
-    let Some(bar0) = pci.bar_addr(0) else {
-        printkln!("e1000: BAR0 not configured");
-        return ENODEV;
-    };
-    if bar0 == 0 || !pci.bar_is_mmio(0) {
-        printkln!("e1000: BAR0 not MMIO");
-        return ENODEV;
-    }
+    fn probe(&self, pci: &PciDev) -> ModResult<E1000Bound> {
+        printkln!(
+            "e1000: probing {:04x}:{:04x} at {}",
+            pci.vendor_id(),
+            pci.device_id(),
+            pci.bus_id()
+        );
 
-    pci.enable_memory_space();
-    pci.enable_bus_master();
-    let bound = match e1000_setup(pdev_ref, pci, bar0) {
-        Ok(b) => b,
-        Err(e) => {
-            pci.disable_device();
-            return e;
+        let Some(bar0) = pci.bar_addr(0) else {
+            printkln!("e1000: BAR0 not configured");
+            return Err(ENODEV);
+        };
+        if bar0 == 0 || !pci.bar_is_mmio(0) {
+            printkln!("e1000: BAR0 not MMIO");
+            return Err(ENODEV);
         }
-    };
-    let boxed = Box::write(slot, bound);
-    // SAFETY: `bound_out` is a valid writable output pointer from PCI probe.
-    unsafe { *bound_out = Box::into_raw(boxed).cast::<c_void>() };
-    0
-}
 
-/// # Safety
-/// `bound` came from `e1000_pci_probe`.
-unsafe extern "C" fn e1000_pci_remove(bound: *mut c_void) {
-    if !bound.is_null() {
-        // SAFETY: `bound` points to live `E1000Bound`.
-        unsafe { &*bound.cast::<E1000Bound>() }.remove();
+        pci.enable_memory_space();
+        pci.enable_bus_master();
+        match e1000_setup(pci, bar0) {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                pci.disable_device();
+                Err(e)
+            }
+        }
+    }
+
+    fn remove(&self, bound: &E1000Bound) {
+        bound.remove();
+    }
+
+    fn shutdown(&self, bound: &E1000Bound) {
+        bound.shutdown();
     }
 }
 
-/// # Safety
-/// `bound` came from `e1000_pci_probe`.
-unsafe extern "C" fn e1000_pci_shutdown(bound: *mut c_void) {
-    if !bound.is_null() {
-        // SAFETY: `bound` points to live `E1000Bound`.
-        unsafe { &*bound.cast::<E1000Bound>() }.shutdown();
-    }
-}
-
-/// # Safety
-/// `bound` came from `Box::into_raw(E1000Bound)` in `e1000_pci_probe`.
-unsafe extern "C" fn e1000_pci_drop_bound(bound: *mut c_void) {
-    if !bound.is_null() {
-        // SAFETY: transfers ownership back to drop `E1000Bound`.
-        unsafe { drop(Box::from_raw(bound.cast::<E1000Bound>())) };
-    }
-}
-
-static DRIVER: AtomicPtr<PciDriver> = AtomicPtr::new(core::ptr::null_mut());
-
-extern "C" fn e1000_init() -> i32 {
+#[cfg(not(test))]
+fn e1000_init() -> ModResult<PciDriver> {
     static IDS: [PciId; 2] = [
         PciId::device(VENDOR_INTEL, DEVICE_82540EM),
         PciId::device(VENDOR_INTEL, DEVICE_82545EM_COPPER),
     ];
-    let ops = HkDriverOps {
-        ctx: core::ptr::null_mut(),
-        probe: e1000_pci_probe,
-        remove: Some(e1000_pci_remove),
-        shutdown: Some(e1000_pci_shutdown),
-        drop_bound: Some(e1000_pci_drop_bound),
-        drop_ctx: None,
-    };
-    // SAFETY: callbacks match `E1000Bound`.
-    let drv = match unsafe { PciDriver::register_raw("e1000", Some("e1000"), &IDS, ops) } {
-        Ok(d) => d,
-        Err(e) => return e,
-    };
-    let boxed = match try_box(drv) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    DRIVER.store(Box::into_raw(boxed), Ordering::Release);
-    0
-}
-
-extern "C" fn e1000_exit() {
-    let p = DRIVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    if !p.is_null() {
-        // SAFETY: `p` came from `Box::into_raw` in `e1000_init`.
-        unsafe { drop(Box::from_raw(p)) };
-    }
+    PciDriver::register("e1000", Some("e1000"), &IDS, E1000Driver)
 }
 
 #[cfg(not(test))]
@@ -980,6 +830,6 @@ hk_mod::define_module! {
     description: "Intel 82540EM/82545EM Gigabit Ethernet driver",
     alias: "pci:v00008086d0000100Esv*sd*bc*sc*i*",
     alias: "pci:v00008086d0000100Fsv*sd*bc*sc*i*",
+    state: PciDriver,
     init: e1000_init,
-    exit: Some(e1000_exit),
 }

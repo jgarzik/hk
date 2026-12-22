@@ -20,19 +20,22 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use hk_mod::abi::{
-    DT_DIR, DT_REG, FALLOC_FL_KEEP_SIZE, FS_REQUIRES_DEV, HkBh, HkDentry, HkDentryOps, HkDirCtx,
-    HkFile, HkFound, HkFsOps, HkInode, HkInodeAttr, HkSb, HkStatFs, HkTimespec as Timespec,
-    LOOKUP_CREATE, LOOKUP_RCU, LOOKUP_RENAME_TARGET, PAGE_SIZE, S_IFDIR, S_IFREG,
+    DT_DIR, DT_REG, FALLOC_FL_KEEP_SIZE, FS_REQUIRES_DEV, HkIattr, HkInode, HkInodeAttr, HkStatFs,
+    HkTimespec as Timespec, LOOKUP_CREATE, LOOKUP_RCU, LOOKUP_RENAME_TARGET, PAGE_SIZE, S_IFDIR,
+    S_IFREG,
 };
 use hk_mod::blk::{Bdev, MapBh};
 use hk_mod::err::{
     EBADF, ECHILD, EFBIG, EINVAL, EIO, ENAMETOOLONG, ENOMEM, ENOTBLK, ENOTDIR, EOPNOTSUPP,
     ModResult,
 };
-use hk_mod::fs::{Dentry, DirCtx, File, FsHandle, Inode, OwnedInode, Sb, name_hash_nocase};
+use hk_mod::fs::{
+    Dentry, DirCtx, File, FileSystem, Found, FsHandle, Inode, OwnedInode, Sb, name_hash_nocase,
+};
 use hk_mod::sync::{SleepMutex, SpinLock};
 use hk_mod::{define_module, try_box};
 
@@ -700,45 +703,24 @@ fn striptail(name: &[u8]) -> &[u8] {
     &name[..n]
 }
 
-extern "C" fn vfat_d_hash(_parent: *const HkDentry, name: *const u8, len: usize) -> u64 {
-    // SAFETY: kernel passes valid name slice.
-    let slice = unsafe { core::slice::from_raw_parts(name, len) };
-    name_hash_nocase(striptail(slice))
+fn vfat_d_hash(_parent: Dentry, name: &[u8]) -> u64 {
+    name_hash_nocase(striptail(name))
 }
 
-extern "C" fn vfat_d_compare(
-    _d: *const HkDentry,
-    stored: *const u8,
-    stored_len: usize,
-    name: *const u8,
-    name_len: usize,
-) -> bool {
-    // SAFETY: kernel passes valid slices.
-    let a = unsafe { core::slice::from_raw_parts(stored, stored_len) };
-    // SAFETY: kernel passes valid slices.
-    let b = unsafe { core::slice::from_raw_parts(name, name_len) };
-    striptail(a).eq_ignore_ascii_case(striptail(b))
+fn vfat_d_compare(_d: Dentry, stored: &[u8], name: &[u8]) -> bool {
+    striptail(stored).eq_ignore_ascii_case(striptail(name))
 }
 
-extern "C" fn vfat_d_revalidate(
-    dir: *const HkInode,
-    d: *const HkDentry,
-    inode: *const HkInode,
-    flags: u32,
-) -> i32 {
+fn vfat_d_revalidate(dir: Inode, d: Dentry, inode: Option<Inode>, flags: u32) -> i32 {
     if flags & LOOKUP_RCU != 0 {
         return ECHILD;
     }
-    if !inode.is_null() {
+    if inode.is_some() {
         return 1;
     }
     if flags == 0 || flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET) != 0 {
         return 0;
     }
-    // SAFETY: kernel passes valid `dir` and `d`.
-    let dir = unsafe { Inode::from_raw(dir) };
-    // SAFETY: kernel passes valid `d`.
-    let d = unsafe { Dentry::from_raw(d) };
     i32::from(dir.iversion() == d.d_time())
 }
 
@@ -1176,363 +1158,155 @@ fn fat_read_root(sb: Sb, sb_data: &VfatSbData, root_cluster: u32) -> ModResult<(
     sb.set_root(root_inode)
 }
 
-// --- extern "C" ABI trampolines ---
+// --- FileSystem registration ---
 
-extern "C" fn cb_fill_super(sb: *const HkSb, opts: *const u8, opts_len: usize) -> i32 {
-    // SAFETY: kernel passes valid `sb` and `opts..opts+opts_len`.
-    let sb = unsafe { Sb::from_raw(sb) };
-    let slice = if opts.is_null() || opts_len == 0 {
-        &[]
-    } else {
-        // SAFETY: kernel passes valid mount options slice.
-        unsafe { core::slice::from_raw_parts(opts, opts_len) }
-    };
-    match vfat_fill_super(sb, slice) {
-        Ok(()) => 0,
-        Err(e) => e,
+struct VfatFs;
+
+impl FileSystem for VfatFs {
+    const NAME: &'static CStr = c"vfat";
+    const FS_FLAGS: u32 = FS_REQUIRES_DEV;
+    const MAPS_CACHE: bool = true;
+    const USE_CONT_WRITE: bool = true;
+    const CAN_ODIRECT: bool = true;
+    const MAX_FILE_SIZE: u64 = u32::MAX as u64;
+
+    const HAS_PUT_SUPER: bool = true;
+    const HAS_STATFS: bool = true;
+    const HAS_REMOUNT: bool = true;
+    const HAS_WRITE_INODE: bool = true;
+    const HAS_SYNC_INODE_METADATA: bool = true;
+    const HAS_EVICT_INODE: bool = true;
+    const HAS_GET_BLOCK: bool = true;
+    const HAS_GET_BLOCK_BMAP: bool = true;
+    const HAS_MMU_PRIVATE: bool = true;
+    const HAS_WRITE_FAILED: bool = true;
+    const HAS_FSYNC: bool = true;
+    const HAS_LOOKUP: bool = true;
+    const HAS_READDIR: bool = true;
+    const HAS_CREATE: bool = true;
+    const HAS_MKDIR: bool = true;
+    const HAS_UNLINK: bool = true;
+    const HAS_RMDIR: bool = true;
+    const HAS_RENAME: bool = true;
+    const HAS_FALLOCATE: bool = true;
+    const HAS_UPDATE_TIME: bool = true;
+    const HAS_SETATTR: bool = true;
+    const HAS_GETATTR: bool = true;
+    const HAS_D_OPS: bool = true;
+
+    fn fill_super(sb: Sb, opts: &[u8]) -> ModResult<()> {
+        vfat_fill_super(sb, opts)
     }
-}
 
-extern "C" fn cb_put_super(sb: *const HkSb) {
-    // SAFETY: kernel passes valid `sb` during unmount.
-    fat_put_data(unsafe { Sb::from_raw(sb) });
-}
-
-extern "C" fn cb_statfs(sb: *const HkSb, out: *mut HkStatFs) -> i32 {
-    // SAFETY: kernel passes valid `sb` and `out`.
-    match vfat_statfs(unsafe { Sb::from_raw(sb) }) {
-        Ok(st) => {
-            // SAFETY: `out` is a valid writable `HkStatFs`.
-            unsafe { *out = st };
-            0
-        }
-        Err(e) => e,
+    fn put_super(sb: Sb) {
+        fat_put_data(sb);
     }
-}
 
-extern "C" fn cb_remount(sb: *const HkSb, _ro: bool, _opts: *const u8, _opts_len: usize) -> i32 {
-    // SAFETY: kernel passes valid `sb`.
-    let _ = unsafe { Sb::from_raw(sb) }.sync_filesystem();
-    0
-}
-
-extern "C" fn cb_write_inode(inode: *const HkInode, _sync: bool) -> i32 {
-    // SAFETY: kernel passes valid `inode`.
-    match fat_write_inode(unsafe { Inode::from_raw(inode) }) {
-        Ok(()) => 0,
-        Err(e) => e,
+    fn statfs(sb: Sb) -> ModResult<HkStatFs> {
+        vfat_statfs(sb)
     }
-}
 
-extern "C" fn cb_sync_inode_metadata(inode: *const HkInode, _sync: bool) -> i32 {
-    // SAFETY: kernel passes valid `inode`.
-    match fat_sync_inode_metadata(unsafe { Inode::from_raw(inode) }) {
-        Ok(()) => 0,
-        Err(e) => e,
+    fn remount(sb: Sb, _ro: bool, _opts: &[u8]) -> ModResult<()> {
+        let _ = sb.sync_filesystem();
+        Ok(())
     }
-}
 
-extern "C" fn cb_evict_inode(inode: *const HkInode) {
-    // SAFETY: kernel passes valid `inode`.
-    vfat_evict_inode(unsafe { Inode::from_raw(inode) });
-}
-
-extern "C" fn cb_get_block(
-    inode: *const HkInode,
-    iblock: u64,
-    bh: *const HkBh,
-    create: bool,
-) -> i32 {
-    // SAFETY: kernel passes valid `inode` and `bh`.
-    let r = aops::fat_get_block(
-        unsafe { Inode::from_raw(inode) },
-        iblock,
-        unsafe { MapBh::from_raw(bh) },
-        create,
-    );
-    match r {
-        Ok(()) => 0,
-        Err(e) => e,
+    fn write_inode(inode: Inode, _sync: bool) -> ModResult<()> {
+        fat_write_inode(inode)
     }
-}
 
-extern "C" fn cb_get_block_bmap(inode: *const HkInode, iblock: u64, bh: *const HkBh) -> i32 {
-    // SAFETY: kernel passes valid `inode` and `bh`.
-    let r = aops::fat_get_block_bmap(unsafe { Inode::from_raw(inode) }, iblock, unsafe {
-        MapBh::from_raw(bh)
-    });
-    match r {
-        Ok(()) => 0,
-        Err(e) => e,
+    fn sync_inode_metadata(inode: Inode, _sync: bool) -> ModResult<()> {
+        fat_sync_inode_metadata(inode)
     }
-}
 
-extern "C" fn cb_mmu_private_ptr(inode: *const HkInode) -> *const AtomicU64 {
-    // SAFETY: kernel passes valid `inode`; `VfatInode` outlives the borrow.
-    let i = unsafe { Inode::from_raw(inode) };
-    // SAFETY: vfat inodes always attach `VfatInode`.
-    match unsafe { i.data_ref::<VfatInode>() } {
-        Some(v) => core::ptr::from_ref(&v.mmu_private),
-        None => core::ptr::null(),
+    fn evict_inode(inode: Inode) {
+        vfat_evict_inode(inode);
     }
-}
 
-extern "C" fn cb_write_failed(inode: *const HkInode, to: u64) {
-    // SAFETY: kernel passes valid `inode`.
-    aops::fat_write_failed(unsafe { Inode::from_raw(inode) }, to);
-}
-
-extern "C" fn cb_fsync(file: *const HkFile, start: u64, end: u64, datasync: bool) -> i32 {
-    // SAFETY: kernel passes valid `file`.
-    match vfat_fsync(unsafe { File::from_raw(file) }, start, end, datasync) {
-        Ok(()) => 0,
-        Err(e) => e,
+    fn get_block(inode: Inode, iblock: u64, bh: MapBh, create: bool) -> ModResult<()> {
+        aops::fat_get_block(inode, iblock, bh, create)
     }
-}
 
-extern "C" fn cb_lookup(
-    dir: *const HkInode,
-    name: *const u8,
-    len: usize,
-    out: *mut HkFound,
-) -> i32 {
-    // SAFETY: kernel passes valid `dir`, `name..name+len`, and `out`.
-    let dir = unsafe { Inode::from_raw(dir) };
-    // SAFETY: valid name slice.
-    let slice = unsafe { core::slice::from_raw_parts(name, len) };
-    match vfat_lookup_neg(dir, slice) {
-        Ok(found) => {
-            // SAFETY: `out` is writable.
-            unsafe { *out = found };
-            0
-        }
-        Err(e) => e,
+    fn get_block_bmap(inode: Inode, iblock: u64, bh: MapBh) -> ModResult<()> {
+        aops::fat_get_block_bmap(inode, iblock, bh)
     }
-}
 
-extern "C" fn cb_readdir(file: *const HkFile, ctx: *mut HkDirCtx) -> i32 {
-    // SAFETY: kernel passes valid `file` and `ctx`.
-    let file = unsafe { File::from_raw(file) };
-    // SAFETY: valid `ctx`.
-    let mut ctx = unsafe { DirCtx::from_raw(ctx) };
-    match vfat_readdir(file, &mut ctx) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-extern "C" fn cb_create(
-    dir: *const HkInode,
-    name: *const u8,
-    len: usize,
-    mode: u16,
-    err_out: *mut i32,
-) -> *mut HkInode {
-    // SAFETY: kernel passes valid `dir`, `name`, `err_out`.
-    let dir = unsafe { Inode::from_raw(dir) };
-    // SAFETY: valid name slice.
-    let slice = unsafe { core::slice::from_raw_parts(name, len) };
-    match vfat_create(dir, slice, mode) {
-        Ok(i) => i.into_raw(),
-        Err(e) => {
-            if !err_out.is_null() {
-                // SAFETY: `err_out` is writable.
-                unsafe { *err_out = e };
-            }
-            core::ptr::null_mut()
+    fn mmu_private_ptr(inode: Inode) -> *const AtomicU64 {
+        // SAFETY: vfat inodes always attach `VfatInode`.
+        match unsafe { inode.data_ref::<VfatInode>() } {
+            Some(v) => core::ptr::from_ref(&v.mmu_private),
+            None => core::ptr::null(),
         }
     }
-}
 
-extern "C" fn cb_mkdir(
-    dir: *const HkInode,
-    name: *const u8,
-    len: usize,
-    mode: u16,
-    err_out: *mut i32,
-) -> *mut HkInode {
-    // SAFETY: kernel passes valid `dir`, `name`, `err_out`.
-    let dir = unsafe { Inode::from_raw(dir) };
-    // SAFETY: valid name slice.
-    let slice = unsafe { core::slice::from_raw_parts(name, len) };
-    match vfat_mkdir(dir, slice, mode) {
-        Ok(i) => i.into_raw(),
-        Err(e) => {
-            if !err_out.is_null() {
-                // SAFETY: `err_out` is writable.
-                unsafe { *err_out = e };
-            }
-            core::ptr::null_mut()
-        }
+    fn write_failed(inode: Inode, to: u64) {
+        aops::fat_write_failed(inode, to);
     }
-}
 
-extern "C" fn cb_unlink(
-    dir: *const HkInode,
-    name: *const u8,
-    len: usize,
-    d: *const HkDentry,
-) -> i32 {
-    // SAFETY: kernel passes valid `dir`, `name`, `d`.
-    let dir = unsafe { Inode::from_raw(dir) };
-    // SAFETY: valid name slice.
-    let slice = unsafe { core::slice::from_raw_parts(name, len) };
-    // SAFETY: valid dentry.
-    let d = unsafe { Dentry::from_raw(d) };
-    match vfat_unlink(dir, slice, d) {
-        Ok(()) => 0,
-        Err(e) => e,
+    fn fsync(file: File, start: u64, end: u64, datasync: bool) -> ModResult<()> {
+        vfat_fsync(file, start, end, datasync)
     }
-}
 
-extern "C" fn cb_rmdir(
-    dir: *const HkInode,
-    name: *const u8,
-    len: usize,
-    d: *const HkDentry,
-) -> i32 {
-    // SAFETY: kernel passes valid `dir`, `name`, `d`.
-    let dir = unsafe { Inode::from_raw(dir) };
-    // SAFETY: valid name slice.
-    let slice = unsafe { core::slice::from_raw_parts(name, len) };
-    // SAFETY: valid dentry.
-    let d = unsafe { Dentry::from_raw(d) };
-    match vfat_rmdir(dir, slice, d) {
-        Ok(()) => 0,
-        Err(e) => e,
+    fn lookup(dir: Inode, name: &[u8], _flags: u32) -> ModResult<Found> {
+        vfat_lookup_found(dir, name)
     }
-}
 
-extern "C" fn cb_rename(
-    old_dir: *const HkInode,
-    old_name: *const u8,
-    old_len: usize,
-    new_dir: *const HkInode,
-    new_name: *const u8,
-    new_len: usize,
-    flags: u32,
-) -> i32 {
-    // SAFETY: kernel passes valid directories and name slices.
-    let old_dir = unsafe { Inode::from_raw(old_dir) };
-    // SAFETY: valid name slice.
-    let old_slice = unsafe { core::slice::from_raw_parts(old_name, old_len) };
-    // SAFETY: valid dir.
-    let new_dir = unsafe { Inode::from_raw(new_dir) };
-    // SAFETY: valid name slice.
-    let new_slice = unsafe { core::slice::from_raw_parts(new_name, new_len) };
-    match vfat_rename(old_dir, old_slice, new_dir, new_slice, flags) {
-        Ok(()) => 0,
-        Err(e) => e,
+    fn readdir(file: File, ctx: &mut DirCtx) -> ModResult<()> {
+        vfat_readdir(file, ctx)
     }
-}
 
-extern "C" fn cb_truncate(inode: *const HkInode, len: u64) -> i32 {
-    // SAFETY: kernel passes valid `inode`.
-    match vfat_truncate(unsafe { Inode::from_raw(inode) }, len) {
-        Ok(()) => 0,
-        Err(e) => e,
+    fn create(dir: Inode, name: &[u8], mode: u16) -> ModResult<OwnedInode> {
+        vfat_create(dir, name, mode)
     }
-}
 
-extern "C" fn cb_fallocate(inode: *const HkInode, mode: i32, offset: u64, len: u64) -> i32 {
-    // SAFETY: kernel passes valid `inode`.
-    match vfat_fallocate(unsafe { Inode::from_raw(inode) }, mode, offset, len) {
-        Ok(()) => 0,
-        Err(e) => e,
+    fn mkdir(dir: Inode, name: &[u8], mode: u16) -> ModResult<OwnedInode> {
+        vfat_mkdir(dir, name, mode)
     }
-}
 
-extern "C" fn cb_update_time(inode: *const HkInode, what: u32, now: Timespec) {
-    // SAFETY: kernel passes valid `inode`.
-    vfat_update_time(unsafe { Inode::from_raw(inode) }, what, now);
-}
-
-extern "C" fn cb_setattr(
-    inode: *const HkInode,
-    has_a: bool,
-    a: Timespec,
-    has_m: bool,
-    m: Timespec,
-    has_c: bool,
-    c: Timespec,
-) {
-    // SAFETY: kernel passes valid `inode`.
-    vfat_setattr(
-        unsafe { Inode::from_raw(inode) },
-        has_a.then_some(a),
-        has_m.then_some(m),
-        has_c.then_some(c),
-    );
-}
-
-extern "C" fn cb_getattr(inode: *const HkInode, out: *mut HkInodeAttr) {
-    // SAFETY: kernel passes valid `inode` and `out`.
-    let attr = vfat_getattr(unsafe { Inode::from_raw(inode) });
-    // SAFETY: `out` is writable.
-    unsafe { *out = attr };
-}
-
-static VFAT_OPS: HkFsOps = {
-    let mut o = HkFsOps::new(
-        c"vfat".as_ptr().cast::<u8>(),
-        FS_REQUIRES_DEV,
-        cb_fill_super,
-    );
-    o.maps_cache = 1;
-    o.use_cont_write = 1;
-    o.can_odirect = 1;
-    o.max_file_size = u32::MAX as u64;
-    o.put_super = Some(cb_put_super);
-    o.statfs = Some(cb_statfs);
-    o.remount = Some(cb_remount);
-    o.write_inode = Some(cb_write_inode);
-    o.sync_inode_metadata = Some(cb_sync_inode_metadata);
-    o.evict_inode = Some(cb_evict_inode);
-    o.get_block = Some(cb_get_block);
-    o.get_block_bmap = Some(cb_get_block_bmap);
-    o.mmu_private_ptr = Some(cb_mmu_private_ptr);
-    o.write_failed = Some(cb_write_failed);
-    o.fsync = Some(cb_fsync);
-    o.lookup = Some(cb_lookup);
-    o.readdir = Some(cb_readdir);
-    o.create = Some(cb_create);
-    o.mkdir = Some(cb_mkdir);
-    o.unlink = Some(cb_unlink);
-    o.rmdir = Some(cb_rmdir);
-    o.rename = Some(cb_rename);
-    o.truncate = Some(cb_truncate);
-    o.fallocate = Some(cb_fallocate);
-    o.update_time = Some(cb_update_time);
-    o.setattr = Some(cb_setattr);
-    o.getattr = Some(cb_getattr);
-    o.d_ops = HkDentryOps {
-        d_hash: Some(vfat_d_hash),
-        d_compare: Some(vfat_d_compare),
-        d_revalidate: Some(vfat_d_revalidate),
-    };
-    o
-};
-
-static FS_HANDLE: AtomicPtr<hk_mod::abi::HkFsHandle> = AtomicPtr::new(core::ptr::null_mut());
-
-extern "C" fn vfat_init() -> i32 {
-    match FsHandle::register(&VFAT_OPS) {
-        Ok(h) => {
-            let raw = core::mem::ManuallyDrop::new(h);
-            // SAFETY: store the registered handle pointer atomically for `vfat_exit`.
-            let ptr: *mut hk_mod::abi::HkFsHandle = unsafe { core::mem::transmute_copy(&*raw) };
-            FS_HANDLE.store(ptr, Ordering::Release);
-            0
-        }
-        Err(e) => e,
+    fn unlink(dir: Inode, name: &[u8], d: Dentry) -> ModResult<()> {
+        vfat_unlink(dir, name, d)
     }
-}
 
-extern "C" fn vfat_exit() {
-    let ptr = FS_HANDLE.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    if !ptr.is_null() {
-        // SAFETY: `ptr` came from `hk_register_fs` in `vfat_init`.
-        let _ = unsafe { hk_mod::abi::hk_unregister_fs(ptr) };
+    fn rmdir(dir: Inode, name: &[u8], d: Dentry) -> ModResult<()> {
+        vfat_rmdir(dir, name, d)
+    }
+
+    fn rename(
+        old_dir: Inode,
+        old_name: &[u8],
+        new_dir: Inode,
+        new_name: &[u8],
+        flags: u32,
+    ) -> ModResult<()> {
+        vfat_rename(old_dir, old_name, new_dir, new_name, flags)
+    }
+
+    fn fallocate(inode: Inode, mode: i32, offset: u64, len: u64) -> ModResult<()> {
+        vfat_fallocate(inode, mode, offset, len)
+    }
+
+    fn update_time(inode: Inode, what: u32, now: Timespec) {
+        vfat_update_time(inode, what, now);
+    }
+
+    fn setattr(inode: Inode, attr: &HkIattr) -> ModResult<()> {
+        vfat_setattr(inode, attr)
+    }
+
+    fn getattr(inode: Inode) -> HkInodeAttr {
+        vfat_getattr(inode)
+    }
+
+    fn d_hash(parent: Dentry, name: &[u8]) -> u64 {
+        vfat_d_hash(parent, name)
+    }
+
+    fn d_compare(d: Dentry, stored: &[u8], name: &[u8]) -> bool {
+        vfat_d_compare(d, stored, name)
+    }
+
+    fn d_revalidate(dir: Inode, d: Dentry, inode: Option<Inode>, flags: u32) -> i32 {
+        vfat_d_revalidate(dir, d, inode, flags)
     }
 }
 
@@ -1541,8 +1315,8 @@ define_module! {
     license: "MIT",
     description: "Loadable FAT32/VFAT filesystem module",
     alias: "fs-vfat",
-    init: vfat_init,
-    exit: Some(vfat_exit),
+    state: FsHandle,
+    init: FsHandle::register::<VfatFs>,
 }
 
 #[cfg(test)]

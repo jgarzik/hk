@@ -16,7 +16,7 @@
 //!
 //! - `Task.alloc_lock` (Linux task_lock): the nsproxy field (lock-free
 //!   for the task itself, which alone replaces it)
-//! - Per-namespace data: `crate::sync::spin::RwLock` (read-heavy)
+//! - Per-namespace data: `crate::sync::SpinRwLock` (read-heavy)
 //!
 //! ## Lock Ordering
 //!
@@ -26,28 +26,29 @@ pub mod cgroup;
 pub mod common;
 pub mod inum;
 pub mod listns;
-pub mod net;
 pub mod pid;
 pub mod setns;
 pub mod tree;
 pub mod user;
 pub mod uts;
 
-use crate::sync::spin::RwLock;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
 use spin::Lazy;
 
+pub use crate::fs::mount::ns::{INIT_MNT_NS, MntEvents, MntNamespace, init_mnt_ns};
+pub use crate::net::netns::{ActiveNetRef, INIT_NET_NS, NetNamespace, NetRef};
 pub use cgroup::{CgroupNamespace, INIT_CGROUP_NS};
-pub use common::{Namespace, NsCommon, NsRef};
+pub use common::{ActiveNsRef, Namespace, NsActive, NsCommon, NsRef};
 pub use pid::{INIT_PID_NS, PidNamespace};
 pub use setns::sys_setns;
-pub use user::{INIT_USER_NS, UidGidExtent, UidGidMap, UserNamespace};
-pub use uts::{__NEW_UTS_LEN, INIT_UTS_NS, NewUtsname, UTS_FIELD_SIZE, UtsNamespace};
+#[cfg(test)]
+pub use user::UidGidMap;
+pub use user::{INIT_USER_NS, UserNamespace};
+pub use uts::{INIT_UTS_NS, UtsNamespace};
 
 use crate::ipc::{INIT_IPC_NS, IpcNamespace};
-pub use net::{INIT_NET_NS, NetNamespace, NetRef, init_net_ns};
 
 // ============================================================================
 // Namespace Clone Flags (Linux compatible)
@@ -84,234 +85,12 @@ pub const CLONE_NS_FLAGS: u64 = CLONE_NEWNS
     | CLONE_NEWCGROUP;
 
 // ============================================================================
-// Mount Namespace
-// ============================================================================
-
-use crate::fs::mount::{Mount, MountRef};
-
-impl Drop for MntNamespace {
-    /// Linux put_mnt_ns: the tree is unmounted whole (sleeps: the last
-    /// reference goes in thread context with nothing held, an exit or
-    /// unshare/setns, or a namespace file's deferred release); first
-    /// it leaves the namespace tree (Linux mnt_ns_tree_remove)
-    fn drop(&mut self) {
-        tree::remove(&self.ns);
-        if let Some(root) = self.root.get_mut().take() {
-            crate::fs::mount::put_mnt_ns(root);
-        }
-    }
-}
-
-/// The mount namespaces numbered `a` and `b` are owned by the same user
-/// namespace (Linux a->user_ns == b->user_ns, each found from a mount's
-/// mnt_ns); false if either is gone
-pub fn mnt_ns_same_owner(a: u64, b: u64) -> bool {
-    // No reference taken: graft calls this under NAMESPACE_SEM, which a
-    // mount namespace's last put takes
-    match (tree::owner_id(MNT_TREE, a), tree::owner_id(MNT_TREE, b)) {
-        (Some(x), Some(y)) => x == y,
-        _ => false,
-    }
-}
-
-/// The mount namespaces' tree (Linux mnt_ns_tree)
-const MNT_TREE: tree::Tree = tree::Tree::Type(CLONE_NEWNS);
-
-/// The live mount namespace after (or with `previous` before) the one
-/// numbered `id` in id order whose owner the caller has CAP_SYS_ADMIN
-/// over (Linux get_sequential_mnt_ns, ns_tree_adjoined_rcu): ENOENT
-/// past the end; a dying one is skipped, an inactive one is not (Linux
-/// ns_ref_get, not ns_get_unless_inactive)
-pub fn mnt_ns_adjoined(id: u64, previous: bool) -> Result<Arc<MntNamespace>, KernelError> {
-    // Linux also requires ns_capable_noaudit(mntns->user_ns,
-    // CAP_SYS_ADMIN) per candidate; hk's capabilities ignore user
-    // namespaces (BUGS.md), so that is the caller's
-    // may_see_all_namespaces check, already made
-    match tree::adjoined_any(MNT_TREE, id, previous) {
-        Some(NsRef::Mnt(m)) => Ok(m),
-        Some(_) => unreachable!("ns: not a mount namespace in its tree"),
-        None => Err(KernelError::NotFound),
-    }
-}
-
-/// Mount namespace - per-namespace mount tree
-///
-/// Each mount namespace has its own view of the filesystem hierarchy.
-/// When CLONE_NEWNS is used, the entire mount tree is cloned.
-pub struct MntNamespace {
-    /// Root mount of this namespace
-    pub root: RwLock<Option<MountRef>>,
-    /// Its inode number and nsfs dentry (Linux ns)
-    pub ns: NsCommon,
-    /// The user namespace that owns it (Linux mnt_namespace.user_ns),
-    /// set at creation
-    pub user_ns: Arc<UserNamespace>,
-    /// Its change number and pollers, also listed with it in the
-    /// namespace tree so a change reaches them by id with no reference
-    /// to the namespace
-    pub events: Arc<MntEvents>,
-}
-
-/// A mount namespace's change number and the pollers of its mount lists
-/// (Linux mnt_namespace.event, .poll)
-pub struct MntEvents {
-    /// Written under MOUNT_LOCK write (fs::mount), read lock-free by
-    /// pollers (Linux READ_ONCE(ns->event))
-    event: core::sync::atomic::AtomicU64,
-    pub poll: crate::sync::waitqueue::WaitQueue,
-}
-
-impl MntEvents {
-    const fn new() -> Self {
-        Self {
-            event: core::sync::atomic::AtomicU64::new(0),
-            poll: crate::sync::waitqueue::WaitQueue::new(),
-        }
-    }
-
-    /// Its number is now `e` (Linux touch_mnt_namespace's ns->event =
-    /// ++event), under MOUNT_LOCK write; pollers are woken by the caller
-    pub fn set(&self, e: u64) {
-        self.event.store(e, core::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The number of its last change (Linux READ_ONCE(ns->event))
-    pub fn event(&self) -> u64 {
-        self.event.load(core::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-impl MntNamespace {
-    /// A new empty mount namespace owned by `user_ns`, not yet in the
-    /// namespace tree, or ENOMEM (Linux alloc_mnt_ns)
-    fn alloc(user_ns: Arc<UserNamespace>) -> Result<Arc<Self>, KernelError> {
-        let events = try_arc(MntEvents::new())?;
-        try_arc(Self::with(
-            NsCommon::new(inum::Inum::alloc()?),
-            user_ns,
-            events,
-        ))
-    }
-
-    /// Create initial mount namespace (boot: failure cannot be reported)
-    fn new_init() -> Arc<Self> {
-        let ns = arc_nofail(Self::with(
-            NsCommon::init(inum::Inum::fixed(inum::MNT_INIT)),
-            INIT_USER_NS.clone(),
-            arc_nofail(MntEvents::new()),
-        ));
-        // Linux mnt_init -> init_mount_tree: ns_tree_add(&init_mnt_ns)
-        tree::add(&NsRef::Mnt(ns.clone()), tree::Nodes::nofail());
-        ns
-    }
-
-    /// Its id, never reused, what `Mount::mnt_ns` names (Linux
-    /// mnt_ns->ns.ns_id)
-    pub fn id(&self) -> u64 {
-        self.ns.ns_id
-    }
-
-    /// The mounts in it (Linux mnt_ns->nr_mounts), by a walk of its
-    /// tree under NAMESPACE_SEM read
-    pub fn nr_mounts(&self) -> usize {
-        let Some(root) = self.get_root() else {
-            return 0;
-        };
-        let g = crate::fs::mount::namespace_read();
-        crate::fs::mount::walk(&root, &*g).count()
-    }
-
-    /// An empty namespace with common part `ns`, owned by `user_ns`
-    fn with(ns: NsCommon, user_ns: Arc<UserNamespace>, events: Arc<MntEvents>) -> Self {
-        Self {
-            root: RwLock::new(None),
-            ns,
-            user_ns,
-            events,
-        }
-    }
-
-    /// Clone this namespace for CLONE_NEWNS, owned by `user_ns` (Linux
-    /// copy_mnt_ns)
-    ///
-    /// Deep-copies the entire mount tree so the new namespace has
-    /// an independent view of the filesystem hierarchy: peers of the
-    /// originals, or their slaves for another user namespace (CL_SLAVE).
-    /// `fs` (the new task's, or the unsharer's own) moves its root and
-    /// pwd to the copies of their mounts
-    pub fn clone_ns(
-        &self,
-        fs: Option<&crate::fs::FsStruct>,
-        user_ns: &Arc<UserNamespace>,
-    ) -> KernelResult<Arc<Self>> {
-        // Its tree node first: once the copy is built, listing it
-        // cannot fail
-        let nodes = tree::Nodes::new()?;
-        let new_ns = Self::alloc(user_ns.clone())?;
-        let slave = !Arc::ptr_eq(user_ns, &self.user_ns);
-        let old_root = self.get_root();
-        if let Some(old_root) = old_root {
-            let (new_root, map) = Mount::clone_tree(&old_root, new_ns.id(), slave)?;
-            *new_ns.root.write() = Some(new_root);
-            if let Some(fs) = fs {
-                fs.repoint(&map);
-            }
-        }
-        // Listed only now, whole (Linux copy_mnt_ns: ns_tree_add_raw at
-        // the end), so NS_MNT_GET_NEXT/PREV never find a namespace
-        // half built or whose copy failed
-        tree::add(&NsRef::Mnt(new_ns.clone()), nodes);
-        Ok(new_ns)
-    }
-
-    /// Set the root mount, once (Linux: a namespace's root never
-    /// changes): the tree's reference to it; EBUSY if one is set
-    pub fn set_root(&self, mount: MountRef) -> KernelResult<()> {
-        let mut root = self.root.write();
-        if root.is_some() {
-            // A live root is never replaced (Linux: set once): its
-            // tree's references would leave by the fast path, uncounted
-            return Err(crate::util::error::KernelError::Busy);
-        }
-        *root = Some(mount);
-        Ok(())
-    }
-
-    /// Get the root mount
-    pub fn get_root(&self) -> Option<MountRef> {
-        self.root.read().clone()
-    }
-
-    /// Get the root dentry
-    pub fn get_root_dentry(&self) -> Option<crate::fs::dentry::DentryRef> {
-        self.get_root().map(|m| m.root.clone())
-    }
-
-    /// Where "/" lands in this namespace (Linux LOOKUP_DOWN from the
-    /// namespace root): the topmost mount on the nullfs root, the
-    /// rootfs until something is pivoted or mounted over it
-    pub fn root_path(&self) -> Option<crate::fs::Path> {
-        let m = self.get_root()?;
-        Some(crate::fs::mount::follow_mount(crate::fs::Path::new(
-            m.clone(),
-            m.root.clone(),
-        )))
-    }
-}
-
-/// Initial mount namespace
-pub static INIT_MNT_NS: Lazy<Arc<MntNamespace>> = Lazy::new(MntNamespace::new_init);
-
-/// Get the init mount namespace
-pub fn init_mnt_ns() -> Arc<MntNamespace> {
-    INIT_MNT_NS.clone()
-}
-
-// ============================================================================
 // NsProxy - Namespace Proxy
 // ============================================================================
 
-/// Namespace proxy - holds pointers to all namespaces for a task
+/// Namespace proxy - holds active references to all non-user namespaces for a
+/// task (and a passive reference to its user namespace, whose active reference
+/// is held by the task's credentials in `TaskInner.user_ns`).
 ///
 /// Like Linux's `struct nsproxy`, this is shared between threads
 /// that share namespaces. When a CLONE_NEW* flag is used, a new
@@ -321,98 +100,48 @@ pub fn init_mnt_ns() -> Arc<MntNamespace> {
 ///
 /// NsProxy is reference-counted via Arc. Multiple tasks can share
 /// the same NsProxy (e.g., threads created without CLONE_NEW* flags).
+/// Active namespace references are held via [`NsActive<T>`], so dropping
+/// the last `Arc<NsProxy>` automatically puts every active reference
+/// exactly once.
 pub struct NsProxy {
     /// UTS namespace (hostname, domainname)
-    pub uts_ns: Arc<UtsNamespace>,
+    pub uts_ns: NsActive<UtsNamespace>,
 
     /// Mount namespace (filesystem view)
-    pub mnt_ns: Arc<MntNamespace>,
+    pub mnt_ns: NsActive<MntNamespace>,
 
     /// PID namespace its children go to (Linux pid_ns_for_children;
     /// the task's own is `Task::pid_ns`)
-    pub pid_ns: Arc<PidNamespace>,
+    pub pid_ns: NsActive<PidNamespace>,
 
-    /// User namespace (UID/GID mapping)
+    /// User namespace (UID/GID mapping); the task's credentials hold the
+    /// active reference (`TaskInner.user_ns`)
     pub user_ns: Arc<UserNamespace>,
 
     /// IPC namespace (SysV IPC isolation)
-    pub ipc_ns: Arc<IpcNamespace>,
+    pub ipc_ns: NsActive<IpcNamespace>,
 
     /// Network namespace (network stack isolation)
-    pub net_ns: NetRef,
+    pub net_ns: ActiveNetRef,
 
     /// Cgroup namespace (cgroup hierarchy virtualization)
-    pub cgroup_ns: Arc<CgroupNamespace>,
+    pub cgroup_ns: NsActive<CgroupNamespace>,
     // Future namespaces:
-    // pub time_ns: Arc<TimeNamespace>,
-    /// It holds active references to its namespaces but the user one
-    /// ([`activate`]): set once, while it is still its installer's
-    /// alone, so the drop puts them only if they were taken (Linux
-    /// deactivate_nsproxy vs nsproxy_free of one never installed)
-    active: bool,
-}
-
-impl Drop for NsProxy {
-    /// Linux deactivate_nsproxy, the last put_nsproxy of one installed:
-    /// its active references go before its counted ones
-    fn drop(&mut self) {
-        if self.active {
-            self.active_put();
-        }
-    }
-}
-
-/// Install-time activation of `np` (Linux nsproxy_ns_active_get in
-/// copy_namespaces and switch_task_namespaces): a new set, still its
-/// installer's alone, takes its active references once; one already
-/// installed (a parent's or thread's shared, the initial one) holds
-/// them already
-fn activate(np: &mut Arc<NsProxy>) {
-    match Arc::get_mut(np) {
-        Some(n) if !n.active => {
-            n.active = true;
-            n.active_get();
-        }
-        _ => debug_assert!(np.active, "ns: a shared nsproxy never installed"),
-    }
+    // pub time_ns: NsActive<TimeNamespace>,
 }
 
 impl NsProxy {
     /// Create the initial (root) nsproxy
     fn new_init() -> Self {
         Self {
-            uts_ns: INIT_UTS_NS.clone(),
-            mnt_ns: INIT_MNT_NS.clone(),
-            pid_ns: INIT_PID_NS.clone(),
+            uts_ns: NsActive::new_initial(INIT_UTS_NS.clone()),
+            mnt_ns: NsActive::new_initial(INIT_MNT_NS.clone()),
+            pid_ns: NsActive::new_initial(INIT_PID_NS.clone()),
             user_ns: INIT_USER_NS.clone(),
-            ipc_ns: INIT_IPC_NS.clone(),
-            net_ns: INIT_NET_NS.clone(),
-            cgroup_ns: INIT_CGROUP_NS.clone(),
-            // The initial namespaces are always active (Linux
-            // init_nsproxy is never activated)
-            active: true,
+            ipc_ns: NsActive::new_initial(INIT_IPC_NS.clone()),
+            net_ns: ActiveNetRef::new(INIT_NET_NS.clone()),
+            cgroup_ns: NsActive::new_initial(INIT_CGROUP_NS.clone()),
         }
-    }
-
-    /// Linux nsproxy_ns_active_get: each namespace but the user one,
-    /// which the task's credentials hold (Linux's nsproxy has none)
-    fn active_get(&self) {
-        self.mnt_ns.active_get();
-        self.uts_ns.active_get();
-        self.ipc_ns.active_get();
-        self.pid_ns.active_get();
-        self.cgroup_ns.active_get();
-        self.net_ns.active_get();
-    }
-
-    /// Linux nsproxy_ns_active_put
-    fn active_put(&self) {
-        self.mnt_ns.active_put();
-        self.uts_ns.active_put();
-        self.ipc_ns.active_put();
-        self.pid_ns.active_put();
-        self.cgroup_ns.active_put();
-        self.net_ns.active_put();
     }
 
     /// A copy sharing every namespace (Linux create_new_namespaces with
@@ -426,7 +155,6 @@ impl NsProxy {
             ipc_ns: self.ipc_ns.clone(),
             net_ns: self.net_ns.clone(),
             cgroup_ns: self.cgroup_ns.clone(),
-            active: false,
         }
     }
 
@@ -451,31 +179,31 @@ impl NsProxy {
         };
 
         let uts_ns = if flags & CLONE_NEWUTS != 0 {
-            self.uts_ns.clone_ns(&user_ns)?
+            NsActive::new_initial(self.uts_ns.clone_ns(&user_ns)?)
         } else {
             self.uts_ns.clone()
         };
 
         let mnt_ns = if flags & CLONE_NEWNS != 0 {
-            self.mnt_ns.clone_ns(fs, &user_ns)?
+            NsActive::new_initial(self.mnt_ns.clone_ns(fs, &user_ns)?)
         } else {
             self.mnt_ns.clone()
         };
 
         let pid_ns = if flags & CLONE_NEWPID != 0 {
-            PidNamespace::clone_ns(&self.pid_ns, &user_ns)?
+            NsActive::new_initial(PidNamespace::clone_ns(self.pid_ns.passive(), &user_ns)?)
         } else {
             self.pid_ns.clone()
         };
 
         let ipc_ns = if flags & CLONE_NEWIPC != 0 {
-            self.ipc_ns.clone_ns(&user_ns)?
+            NsActive::new_initial(self.ipc_ns.clone_ns(&user_ns)?)
         } else {
             self.ipc_ns.clone()
         };
 
         let net_ns = if flags & CLONE_NEWNET != 0 {
-            self.net_ns.clone_ns(&user_ns)?
+            ActiveNetRef::new(self.net_ns.clone_ns(&user_ns)?)
         } else {
             self.net_ns.clone()
         };
@@ -483,9 +211,11 @@ impl NsProxy {
         let cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
             // Rooted at the caller's cgroup (Linux copy_cgroup_ns:
             // current's css_set, the parent's for a clone)
-            let cg = crate::task::percpu::current().cgroup.lock().clone();
-            self.cgroup_ns
-                .clone_ns(cg.unwrap_or_else(|| self.cgroup_ns.root()), &user_ns)?
+            let cg = crate::task::current::current().cgroup.lock().clone();
+            NsActive::new_initial(
+                self.cgroup_ns
+                    .clone_ns(cg.unwrap_or_else(|| self.cgroup_ns.root()), &user_ns)?,
+            )
         } else {
             self.cgroup_ns.clone()
         };
@@ -498,7 +228,6 @@ impl NsProxy {
             ipc_ns,
             net_ns,
             cgroup_ns,
-            active: false,
         })
     }
 }
@@ -517,15 +246,13 @@ pub static INIT_NSPROXY: Lazy<Arc<NsProxy>> = Lazy::new(|| arc_nofail(NsProxy::n
 // =============================================================================
 
 use crate::task::Task;
-use crate::task::percpu::current;
+use crate::task::current::current;
 
 /// Initialize the nsproxy of task `t`
 ///
 /// Called when creating a new task to set up its namespace context, or
 /// by the task itself (unshare, setns; Linux switch_task_namespaces).
-/// A new set takes its namespaces' active references first.
-pub fn init_task_ns(t: &Task, mut nsproxy: Arc<NsProxy>) {
-    activate(&mut nsproxy);
+pub fn init_task_ns(t: &Task, nsproxy: Arc<NsProxy>) {
     let old = t.task_lock().set_nsproxy(Some(nsproxy));
     drop(old);
 }
@@ -601,7 +328,7 @@ pub fn fork_nsproxy(
 pub fn current_uts_ns() -> Arc<UtsNamespace> {
     current()
         .nsproxy()
-        .map(|ns| ns.uts_ns.clone())
+        .map(|ns| ns.uts_ns.passive().clone())
         .unwrap_or_else(|| INIT_UTS_NS.clone())
 }
 
@@ -612,8 +339,19 @@ pub fn current_uts_ns() -> Arc<UtsNamespace> {
 pub fn current_mnt_ns() -> Arc<MntNamespace> {
     current()
         .nsproxy()
-        .map(|ns| ns.mnt_ns.clone())
+        .map(|ns| ns.mnt_ns.passive().clone())
         .unwrap_or_else(|| INIT_MNT_NS.clone())
+}
+
+/// Get current task's cgroup namespace
+///
+/// Returns the cgroup namespace for the calling task, or the init
+/// namespace if no namespace context is set.
+pub fn current_cgroup_ns() -> Arc<CgroupNamespace> {
+    current()
+        .nsproxy()
+        .map(|ns| ns.cgroup_ns.passive().clone())
+        .unwrap_or_else(|| INIT_CGROUP_NS.clone())
 }
 
 /// Get current task's user namespace
@@ -633,13 +371,13 @@ pub fn current_user_ns() -> Arc<UserNamespace> {
 pub fn is_current_namespace(ns: &NsRef) -> bool {
     let np = current().nsproxy().unwrap_or_else(|| INIT_NSPROXY.clone());
     match ns {
-        NsRef::Mnt(n) => Arc::ptr_eq(n, &np.mnt_ns),
-        NsRef::Uts(n) => Arc::ptr_eq(n, &np.uts_ns),
-        NsRef::Ipc(n) => Arc::ptr_eq(n, &np.ipc_ns),
+        NsRef::Mnt(n) => Arc::ptr_eq(n, np.mnt_ns.passive()),
+        NsRef::Uts(n) => Arc::ptr_eq(n, np.uts_ns.passive()),
+        NsRef::Ipc(n) => Arc::ptr_eq(n, np.ipc_ns.passive()),
         NsRef::Net(n) => Arc::ptr_eq(n.passive(), np.net_ns.passive()),
         NsRef::Pid(n) => core::ptr::eq(Arc::as_ptr(n), crate::task::pid::current_pid_ns()),
         NsRef::User(n) => Arc::ptr_eq(n, &np.user_ns),
-        NsRef::Cgroup(n) => Arc::ptr_eq(n, &np.cgroup_ns),
+        NsRef::Cgroup(n) => Arc::ptr_eq(n, np.cgroup_ns.passive()),
     }
 }
 
@@ -658,7 +396,7 @@ pub fn may_see_all_namespaces() -> bool {
 pub fn current_net_ns() -> NetRef {
     current()
         .nsproxy()
-        .map(|ns| ns.net_ns.clone())
+        .map(|ns| ns.net_ns.to_net_ref())
         .unwrap_or_else(|| INIT_NET_NS.clone())
 }
 
@@ -714,7 +452,7 @@ pub fn sys_unshare(unshare_flags: u64) -> KernelResult<()> {
     let mut new = None;
     if ns_flags != 0 {
         let fs = if ns_flags & CLONE_NEWNS != 0 {
-            crate::task::percpu::current_fs()
+            crate::task::current::current_fs()
                 .map(|f| f.copy())
                 .transpose()?
         } else {

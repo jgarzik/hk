@@ -5,10 +5,10 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::net::NetNamespace;
-use crate::net::ipv6::{Ipv6Addr, addr_type};
+use crate::net::inet6::ipv6::{Ipv6Addr, addr_type};
 use crate::net::mib::*;
 
-fn write_hex32(m: &mut crate::fs::proc::seq::SeqBuf, a: Ipv6Addr) {
+fn write_hex32(m: &mut crate::fs::filesystems::proc::seq::SeqBuf, a: Ipv6Addr) {
     for b in a.octets() {
         let _ = write!(m, "{b:02x}");
     }
@@ -16,7 +16,10 @@ fn write_hex32(m: &mut crate::fs::proc::seq::SeqBuf, a: Ipv6Addr) {
 
 /// Format an IPv6 address in `/proc/net/{tcp6,udp6,raw6}` order:
 /// 4 host-order `u32` words printed as `%08X` (Linux `get_tcp6_sock`).
-fn write_proc_sock_addr6(m: &mut crate::fs::proc::seq::SeqBuf, a: Ipv6Addr) {
+pub(crate) fn write_proc_sock_addr6(
+    m: &mut crate::fs::filesystems::proc::seq::SeqBuf,
+    a: Ipv6Addr,
+) {
     for chunk in a.octets().as_chunks::<4>().0 {
         let w = u32::from_ne_bytes(*chunk);
         let _ = write!(m, "{w:08X}");
@@ -26,7 +29,7 @@ fn write_proc_sock_addr6(m: &mut crate::fs::proc::seq::SeqBuf, a: Ipv6Addr) {
 /// `/proc/net/if_inet6` (Linux `if6_seq_show`):
 /// `%032x %02x %02x %02x %02x %8s\n`
 pub fn proc_net_if_inet6(net: &NetNamespace) -> Vec<u8> {
-    crate::fs::proc::seq::generate(|m| {
+    crate::fs::filesystems::proc::seq::generate(|m| {
         let g = crate::sync::rcu::read_lock();
         for dev in net.devices_rcu(&g) {
             let ifidx = dev.ifindex();
@@ -59,7 +62,7 @@ pub fn proc_net_if_inet6(net: &NetNamespace) -> Vec<u8> {
 
 /// `/proc/net/ipv6_route` (Linux `rt6_info_route_seq_show`).
 pub fn proc_net_ipv6_route(net: &NetNamespace) -> Vec<u8> {
-    crate::fs::proc::seq::generate(|m| {
+    crate::fs::filesystems::proc::seq::generate(|m| {
         let g = crate::sync::rcu::read_lock();
         for tbl in net.fib6.tables(&g) {
             for e in tbl.entries(&g) {
@@ -88,75 +91,23 @@ pub fn proc_net_ipv6_route(net: &NetNamespace) -> Vec<u8> {
 
 /// `/proc/net/tcp6` (Linux `tcp6_seq_show`).
 pub fn proc_net_tcp6(net: &NetNamespace) -> Vec<u8> {
-    let rows = crate::net::tcp6::snapshot_diag(net);
-    crate::fs::proc::seq::generate(|m| {
-        let _ = writeln!(
-            m,
-            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
-        );
-        for (i, r) in rows.iter().enumerate() {
-            let _ = write!(m, "{i:>4}: ");
-            write_proc_sock_addr6(m, r.laddr);
-            let _ = write!(m, ":{:04X} ", r.lport);
-            write_proc_sock_addr6(m, r.raddr);
-            let _ = writeln!(
-                m,
-                ":{:04X} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:>5}        0 {} 1 0000000000000000 100 0 0 10 0",
-                r.rport, r.state, r.txq, r.rxq, r.uid, r.ino
-            );
-        }
-    })
+    crate::net::tcp::info::proc_net_tcp6(net)
 }
 
 /// `/proc/net/udp6` (Linux `udp6_seq_show`).
 pub fn proc_net_udp6(net: &NetNamespace) -> Vec<u8> {
-    let rows = crate::net::udp6::snapshot_diag(net);
-    crate::fs::proc::seq::generate(|m| {
-        let _ = writeln!(
-            m,
-            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
-        );
-        for (i, r) in rows.iter().enumerate() {
-            let st: u8 = if r.connected { 1 } else { 7 };
-            let _ = write!(m, "{i:>4}: ");
-            write_proc_sock_addr6(m, r.laddr);
-            let _ = write!(m, ":{:04X} ", r.lport);
-            write_proc_sock_addr6(m, r.raddr);
-            let _ = writeln!(
-                m,
-                ":{:04X} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0000000000000000 0",
-                r.rport, st, 0u32, r.rxq_bytes, r.uid, r.ino
-            );
-        }
-    })
+    crate::net::udp::proc_net_udp6(net)
 }
 
 /// `/proc/net/raw6` (Linux `raw6_seq_show`).
 pub fn proc_net_raw6(net: &NetNamespace) -> Vec<u8> {
-    let rows = crate::net::raw6::snapshot_diag(net);
-    crate::fs::proc::seq::generate(|m| {
-        let _ = writeln!(
-            m,
-            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
-        );
-        for (i, r) in rows.iter().enumerate() {
-            let _ = write!(m, "{i:>4}: ");
-            write_proc_sock_addr6(m, r.laddr);
-            let _ = write!(m, ":{:04X} ", r.proto);
-            write_proc_sock_addr6(m, r.raddr);
-            let _ = writeln!(
-                m,
-                ":0000 07 00000000:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0000000000000000 0",
-                r.rxq_bytes, r.uid, r.ino
-            );
-        }
-    })
+    crate::net::inet::raw::proc_net_raw6(net)
 }
 
 /// `/proc/net/snmp6` (Linux `snmp6_seq_show`).
 pub fn proc_net_snmp6(net: &NetNamespace) -> Vec<u8> {
     let mib = &net.mib;
-    crate::fs::proc::seq::generate(|m| {
+    crate::fs::filesystems::proc::seq::generate(|m| {
         let rows: [(&str, u64); 24] = [
             ("Ip6InReceives", mib.ip6.fold(IPSTATS_MIB_INPKTS)),
             ("Ip6InHdrErrors", mib.ip6.fold(IPSTATS_MIB_INHDRERRORS)),
@@ -219,11 +170,12 @@ pub fn proc_net_snmp6(net: &NetNamespace) -> Vec<u8> {
 /// `/proc/net/sockstat6` (Linux `sockstat6_seq_show`).
 pub fn proc_net_sockstat6(net: &NetNamespace) -> Vec<u8> {
     let mib = &net.mib;
-    crate::fs::proc::seq::generate(|m| {
+    let (frags6, frag6_mem) = net.frags6.usage();
+    crate::fs::filesystems::proc::seq::generate(|m| {
         let _ = writeln!(m, "TCP6: inuse {}", mib.inuse_get(INUSE_TCP6));
         let _ = writeln!(m, "UDP6: inuse {}", mib.inuse_get(INUSE_UDP6));
         let _ = writeln!(m, "UDPLITE6: inuse 0");
         let _ = writeln!(m, "RAW6: inuse {}", mib.inuse_get(INUSE_RAW6));
-        let _ = writeln!(m, "FRAG6: inuse 0 memory 0");
+        let _ = writeln!(m, "FRAG6: inuse {} memory {}", frags6, frag6_mem);
     })
 }

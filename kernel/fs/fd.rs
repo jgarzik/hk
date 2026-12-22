@@ -3,7 +3,7 @@
 //! This module contains syscalls for file descriptor operations:
 //! - dup, dup2, dup3 (file descriptor duplication)
 //! - fcntl (file control operations)
-//! - truncate, ftruncate (file size modification)
+//! - truncate, ftruncate, fallocate (file size and space allocation)
 //! - pipe, pipe2 (pipe creation)
 
 use crate::fs::{KernelError, LookupFlags};
@@ -28,42 +28,27 @@ use crate::task::fdtable::UnusedFd;
 /// are set even when the size stays; without it only a size change
 /// sets them (the file system's setattr, as ext4, tmpfs and vfat).
 fn do_truncate(inode: &super::InodeRef, length: u64, times: bool) -> KernelResult<()> {
-    // Check RLIMIT_FSIZE when extending the file
-    let current_size = inode.get_size();
-    // RLIMIT_FSIZE (SIGXFSZ), then the filesystem's largest file (Linux
-    // inode_newsize_ok's order)
-    if length > current_size {
-        let limit = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_FSIZE);
-        if limit != crate::task::rlimit::RLIM_INFINITY && length > limit {
-            let _ =
-                crate::signal::send_signal(&crate::task::percpu::current(), crate::signal::SIGXFSZ);
-            return Err(KernelError::FileTooLarge);
-        }
-        if length > inode.maxbytes() {
-            return Err(KernelError::FileTooLarge);
-        }
-    }
-
     // Write access first (Linux vfs_truncate / do_sys_ftruncate):
     // ETXTBSY while the file runs
     let _w = inode.get_write_access()?;
     // Under i_rwsem, like Linux do_truncate: atomic with writes; an
-    // active swap area (set by swapon under i_rwsem) is ETXTBSY
+    // active swap area (set by swapon under i_rwsem) is ETXTBSY, and
+    // RLIMIT_FSIZE / s_maxbytes / SUID+SGID removal happen inside the
+    // single notify_change call.
     let lock = inode.lock();
-    let r = if inode.is_swapfile() {
-        Err(KernelError::TextBusy)
-    } else {
-        // The set-id kill with the size change (Linux do_truncate:
-        // ATTR_KILL_* in the same notify_change)
-        super::dac::remove_privs(inode);
-        let changed = inode.get_size() != length;
-        inode.i_op().truncate(inode, length).inspect(|()| {
-            if times || changed {
-                let now = crate::time::TIMEKEEPER.current_time();
-                inode.set_times(None, Some(now), Some(now));
-            }
-        })
+    let ts = times.then(|| crate::time::TIMEKEEPER.current_time());
+    let kill = crate::task::with_current_cred(|c| super::dac::kill_bits(c, inode));
+    let attr = super::inode::Iattr {
+        size: Some(length),
+        mtime: ts,
+        ctime: ts,
+        kill_suid: kill & super::dac::S_ISUID != 0,
+        kill_sgid: kill & super::dac::S_ISGID != 0,
+        kill_priv: inode.mode().is_file(),
+        force: kill != 0,
+        ..Default::default()
     };
+    let r = super::inode::notify_change(inode, &attr);
     drop(lock);
     // A file system without truncate: EINVAL; else its own error (Linux
     // do_truncate returns notify_change's)
@@ -71,6 +56,22 @@ fn do_truncate(inode: &super::InodeRef, length: u64, times: bool) -> KernelResul
         KernelError::OperationNotSupported => KernelError::InvalidArgument,
         e => e,
     })
+}
+
+/// Truncate an already-resolved open file to `length` bytes (Linux
+/// `do_ftruncate` / `vfs_truncate` on `file`).
+pub fn ftruncate_file(file: &File, length: i64) -> KernelResult<()> {
+    if length < 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+
+    // Linux do_ftruncate: a regular file open for writing, else EINVAL
+    if !file.is_writable() || !inode.mode().is_file() {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    do_truncate(&inode, length as u64, true)
 }
 
 /// sys_ftruncate - truncate a file to a specified length
@@ -88,14 +89,7 @@ pub fn sys_ftruncate(fd: Fd, length: i64) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
     let file = fget(fd)?;
-    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-
-    // Linux do_ftruncate: a regular file open for writing, else EINVAL
-    if !file.is_writable() || !inode.mode().is_file() {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    do_truncate(&inode, length as u64, true)
+    ftruncate_file(&file, length)
 }
 
 /// sys_truncate - truncate a file to a specified length by path
@@ -127,6 +121,102 @@ pub fn sys_truncate(path_ptr: UserPtr<u8>, length: i64) -> KernelResult<()> {
     let _w = fpath.mnt.want_write()?;
     super::dac::may_truncate(&inode)?;
     do_truncate(&inode, length as u64, false)
+}
+
+// =============================================================================
+// fallocate syscall
+// =============================================================================
+
+/// Mode flags for fallocate (from include/uapi/linux/falloc.h)
+pub mod falloc_mode {
+    /// Don't extend file size even if offset + len > size
+    pub const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+    /// Deallocate range (punch hole) - must be combined with KEEP_SIZE
+    pub const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+    /// Reserved for future use
+    #[expect(dead_code, reason = "Linux uapi constant")]
+    pub const FALLOC_FL_NO_HIDE_STALE: i32 = 0x04;
+    /// Collapse range, removing a hole
+    pub const FALLOC_FL_COLLAPSE_RANGE: i32 = 0x08;
+    /// Zero range without doing I/O
+    pub const FALLOC_FL_ZERO_RANGE: i32 = 0x10;
+    /// Insert range, creating a hole
+    pub const FALLOC_FL_INSERT_RANGE: i32 = 0x20;
+    /// Write zeroes to the range, allocating it (Linux 6.17+)
+    pub const FALLOC_FL_WRITE_ZEROES: i32 = 0x80;
+    /// Unshare shared blocks (for reflinked files)
+    pub const FALLOC_FL_UNSHARE_RANGE: i32 = 0x40;
+}
+
+/// sys_fallocate - manipulate file space
+///
+/// Preallocates or deallocates space in a file without doing I/O.
+///
+/// # Arguments
+/// * `fd` - File descriptor (must be open for writing)
+/// * `mode` - Operation mode (0 = allocate, or FALLOC_FL_* flags)
+/// * `offset` - Starting offset in file
+/// * `len` - Length of region to manipulate
+///
+/// # Errors
+/// * -EBADF: fd is not a valid file descriptor or not open for writing
+/// * -EINVAL: Invalid mode, offset, or len
+/// * -ENODEV: fd does not refer to a regular file
+/// * -ESPIPE: fd refers to a pipe or socket
+/// * -ENOSPC: Not enough space on device
+/// * -EOPNOTSUPP: Filesystem does not support this operation
+///
+/// Linux ksys_fallocate + vfs_fallocate: the argument and file checks in
+/// Linux's order, then the filesystem's op under i_rwsem
+pub fn sys_fallocate(fd: Fd, mode: i32, offset: i64, len: i64) -> KernelResult<()> {
+    let file = fget(fd)?;
+    vfs_fallocate(&file, mode, offset, len)
+}
+
+/// Linux vfs_fallocate on an open file (fallocate(2), MADV_REMOVE)
+pub fn vfs_fallocate(file: &File, mode: i32, offset: i64, len: i64) -> KernelResult<()> {
+    use falloc_mode::*;
+    if offset < 0 || len <= 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    const MODES: i32 = FALLOC_FL_PUNCH_HOLE
+        | FALLOC_FL_COLLAPSE_RANGE
+        | FALLOC_FL_ZERO_RANGE
+        | FALLOC_FL_INSERT_RANGE
+        | FALLOC_FL_UNSHARE_RANGE
+        | FALLOC_FL_WRITE_ZEROES;
+    if mode & !(MODES | FALLOC_FL_KEEP_SIZE) != 0 {
+        return Err(KernelError::OperationNotSupported);
+    }
+    let keep = mode & FALLOC_FL_KEEP_SIZE != 0;
+    match mode & MODES {
+        0 | FALLOC_FL_UNSHARE_RANGE | FALLOC_FL_ZERO_RANGE => {}
+        FALLOC_FL_PUNCH_HOLE if keep => {}
+        FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE | FALLOC_FL_WRITE_ZEROES if !keep => {}
+        _ => return Err(KernelError::OperationNotSupported),
+    }
+    if !file.is_writable() {
+        return Err(KernelError::BadFd);
+    }
+    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+    if inode.is_swapfile() {
+        return Err(KernelError::TextBusy);
+    }
+    let m = inode.mode();
+    if m.is_fifo() {
+        return Err(KernelError::IllegalSeek);
+    }
+    if m.is_dir() {
+        return Err(KernelError::IsDirectory);
+    }
+    if !m.is_file() && !m.is_blkdev() {
+        return Err(KernelError::NoDevice);
+    }
+    offset.checked_add(len).ok_or(KernelError::FileTooLarge)?;
+    let _lock = inode.lock();
+    inode
+        .i_op()
+        .fallocate(&inode, mode, offset as u64, len as u64)
 }
 
 // =============================================================================
@@ -428,8 +518,8 @@ pub fn sys_fcntl(fd: Fd, cmd: i32, arg: u64) -> KernelResult<i64> {
             Ok(0)
         }
 
-        crate::mm::memfd::F_ADD_SEALS | crate::mm::memfd::F_GET_SEALS => {
-            crate::mm::memfd::fcntl(&file, cmd, arg)
+        crate::mm::cache::memfd::F_ADD_SEALS | crate::mm::cache::memfd::F_GET_SEALS => {
+            crate::mm::cache::memfd::fcntl(&file, cmd, arg)
         }
 
         F_SETOWN | F_GETOWN | F_SETOWN_EX | F_GETOWN_EX | F_SETSIG | F_GETSIG => {
@@ -459,9 +549,9 @@ fn setfl(fd: i32, file: &File, arg: u32) -> Result<(), KernelError> {
     let noatime = super::dac::O_NOATIME;
     if arg & noatime != 0
         && file.get_flags() & noatime == 0
-        && !file
-            .get_inode()
-            .is_some_and(|i| super::dac::owner_or_capable(&super::dac::cred(), &i))
+        && !file.get_inode().is_some_and(|i| {
+            crate::task::with_current_cred(|c| super::dac::owner_or_capable(c, &i))
+        })
     {
         return Err(KernelError::NotPermitted);
     }

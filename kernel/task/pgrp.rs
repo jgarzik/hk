@@ -22,13 +22,18 @@ pub fn sys_getpgid(pid: i32) -> KernelResult<i64> {
     }
     // Its own: read under RCU, no lock (Linux task_pgrp(current))
     if pid == 0 {
-        return Ok(i64::from(super::percpu::current_pgid_vnr()));
+        return Ok(i64::from(super::current::current_pgid_vnr()));
     }
     // The caller's number (Linux find_task_by_vpid, under RCU);
     // reported in the caller's namespace, 0 for a group outside it
     // (Linux pid_vnr(task_pgrp(p)))
     let pgid = vpid_pgrp_vnr(pid as u64, false).ok_or(KernelError::NoProcess)?;
     Ok(i64::from(pgid))
+}
+
+/// sys_getpgrp - legacy x86-64 alias for `getpgid(0)`
+pub fn sys_getpgrp() -> KernelResult<i64> {
+    sys_getpgid(0)
 }
 
 /// sys_getsid - get session ID
@@ -46,7 +51,7 @@ pub fn sys_getsid(pid: i32) -> KernelResult<i64> {
     }
     // Its own: read under RCU, no lock (Linux task_session(current))
     if pid == 0 {
-        return Ok(i64::from(super::percpu::current_sid_vnr()));
+        return Ok(i64::from(super::current::current_sid_vnr()));
     }
     let sid = vpid_pgrp_vnr(pid as u64, true).ok_or(KernelError::NoProcess)?;
     Ok(i64::from(sid))
@@ -68,7 +73,8 @@ pub fn sys_getsid(pid: i32) -> KernelResult<i64> {
 /// * `pid` - Process to modify (0 = calling process)
 /// * `pgid` - New process group ID (0 = use pid)
 /// * `caller_pid` - PID of calling process
-pub fn sys_setpgid(pid: i32, pgid: i32, caller_pid: Pid) -> KernelResult<()> {
+pub fn sys_setpgid(pid: i32, pgid: i32) -> KernelResult<()> {
+    let caller_pid = super::current::current_pid();
     // Linux: a negative pgid is EINVAL, a negative pid names no task
     if pgid < 0 {
         return Err(KernelError::InvalidArgument);
@@ -100,8 +106,8 @@ pub fn sys_setpgid(pid: i32, pgid: i32, caller_pid: Pid) -> KernelResult<()> {
 /// # Returns
 /// - Session ID (== PID) on success
 /// - -EPERM if a session leader, or a process group with its id exists
-pub fn sys_setsid(caller_pid: Pid) -> KernelResult<i64> {
-    let new_sid = create_session(caller_pid)?;
+pub fn sys_setsid() -> KernelResult<i64> {
+    let new_sid = create_session(super::current::current_pid())?;
     Ok(i64::from(super::pid::vnr(new_sid)))
 }
 
@@ -122,7 +128,7 @@ pub fn pgrp_orphaned(pg: &crate::task::pid::Pid) -> bool {
         a.is_some_and(|a| core::ptr::eq(a, b))
     };
     !table.pgrp(pg).any(|m| {
-        if matches!(m.state, crate::task::TaskState::Zombie(_)) {
+        if m.is_zombie() {
             return false;
         }
         let Some(parent) = m.real_parent() else {
@@ -160,15 +166,6 @@ pub fn vpid_pgrp_vnr(nr: u64, session: bool) -> Option<u32> {
         None if t.has_flag(crate::task::pf::KTHREAD) => Some(0),
         None => None,
     }
-}
-
-/// True if some process is in group `pgid`
-pub fn pgrp_exists(pgid: Pid) -> bool {
-    let Some(pg) = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, pgid) else {
-        return false;
-    };
-    let table = TASKLIST.read();
-    table.pgrp(&pg).next().is_some()
 }
 
 /// Move process `target_pid` (every thread) to group `new_pgid`
@@ -263,7 +260,7 @@ pub fn create_session(caller_pid: Pid) -> KernelResult<Pid> {
         pid
     };
     // The whole process: pid becomes sid and pgid, with no controlling
-    // tty (Linux ksys_setsid: proc_clear_tty); drop displaced TtyRef outside TASKLIST
+    // tty (Linux ksys_setsid: proc_clear_tty); drop displaced Arc<Tty> outside TASKLIST
     let old = table.change_pids(caller_pid, &pid, Some(&pid));
     let old_tty = table
         .get(caller_pid)

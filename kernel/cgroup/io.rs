@@ -9,7 +9,7 @@
 //! - `io.max`: Per-device limits ("$MAJ:$MIN rbps=$N wbps=$N riops=$N wiops=$N")
 //! - `io.stat`: Per-device I/O statistics
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
 use alloc::format;
@@ -21,7 +21,7 @@ use core::any::Any;
 use crate::util::error::KernelError;
 
 use super::CgroupSubsysState;
-use super::subsys::{CgroupSubsysOps, ControlFile, ControllerType, CssPrivate};
+use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
 
 /// Device ID (major:minor encoded as u64)
 pub type DevId = u64;
@@ -60,13 +60,13 @@ impl IoMax {
 pub struct IoState {
     /// The devices with limits, by device (an entry without limits is
     /// removed)
-    devices: Mutex<RbTree<DevId, IoMax>>,
+    devices: Spinlock<RbTree<DevId, IoMax>>,
 }
 
 impl Default for IoState {
     fn default() -> Self {
         Self {
-            devices: Mutex::new(RbTree::new()),
+            devices: Spinlock::new(RbTree::new()),
         }
     }
 }
@@ -146,10 +146,6 @@ impl IoState {
 }
 
 impl CssPrivate for IoState {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
@@ -159,10 +155,6 @@ impl CssPrivate for IoState {
 pub struct IoController;
 
 impl CgroupSubsysOps for IoController {
-    fn controller_type(&self) -> ControllerType {
-        ControllerType::Io
-    }
-
     fn css_alloc(
         &self,
         parent_css: Option<&Arc<CgroupSubsysState>>,

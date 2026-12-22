@@ -1,28 +1,14 @@
 //! Splice, Tee, Sendfile, and Vmsplice syscall implementations
 //!
-//! This module implements zero-copy data transfer syscalls following Linux semantics.
+//! Implements Linux data-transfer syscalls (`fs/splice.c`):
+//! - **splice**: Move data between a pipe and a file or socket in kernel space
+//! - **tee**: Duplicate pipe page references to another pipe without consuming
+//! - **sendfile**: Copy file data to a socket or file in kernel space
+//! - **vmsplice**: Copy user memory into pipe pages
 //!
-//! ## Overview
-//!
-//! - **splice**: Move data between pipe and file/socket without copying through userspace
-//! - **tee**: Duplicate data from one pipe to another without consuming source
-//! - **sendfile**: Send file data to socket/file (zero-copy when possible)
-//! - **vmsplice**: Map user memory into pipe
-//!
-//! ## Zero-Copy Architecture
-//!
-//! These syscalls work by manipulating page references rather than copying data:
-//!
-//! 1. File-to-pipe: Get page from page cache, increment refcount, insert into pipe
-//! 2. Pipe-to-file: Extract page from pipe, write to file's page cache
-//! 3. Pipe-to-pipe (tee): Increment page refcount, share between pipes
-//! 4. User-to-pipe (vmsplice): Copy user data into pipe pages
-//!
-//! ## References
-//!
-//! - Linux fs/splice.c
-//! - Linux include/linux/pipe_fs_i.h
-//! - Linux include/linux/splice.h
+//! Pipe-to-pipe (`tee`) shares `PipePage` references zero-copy; file-to-pipe,
+//! pipe-to-file, `sendfile`, and `vmsplice` currently copy a page at a time
+//! through kernel buffers.
 
 use alloc::sync::Arc;
 
@@ -38,8 +24,8 @@ use crate::io::pipe::PipePage;
 use crate::io::pipe::{
     Pipe, PipeBuffer, PipeGuard, PipeReadFileOps, PipeWriteFileOps, pipe_buf_flags, sigpipe,
 };
-use crate::mm::filemap::PAGE_SIZE;
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
+use crate::mm::cache::filemap::PAGE_SIZE;
 use crate::uaccess::{UserPtr, copy_from_user};
 use crate::util::error::KernelResult;
 use crate::util::kalloc::try_arc;
@@ -64,61 +50,8 @@ pub const SPLICE_F_GIFT: u32 = 0x08;
 const SPLICE_F_ALL: u32 = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT;
 
 // =============================================================================
-// Splice helper types
-// =============================================================================
-
-/// Direction of splice operation
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpliceDirection {
-    /// From file/socket to pipe
-    ToPipe,
-    /// From pipe to file/socket
-    FromPipe,
-}
-
-// =============================================================================
 // Splice operations on pipe
 // =============================================================================
-
-/// Insert a page reference into a pipe (for splice file->pipe)
-///
-/// This is the core zero-copy operation: we take a page from the source
-/// (page cache) and insert a reference to it into the pipe without copying.
-///
-/// # Arguments
-/// * `pipe` - Target pipe to insert into
-/// * `page` - Page to insert (refcount already incremented by caller)
-/// * `offset` - Offset within page where data starts
-/// * `len` - Length of valid data
-///
-/// # Returns
-/// Number of bytes inserted, or error
-pub fn splice_to_pipe(
-    pipe: &Pipe,
-    page: Arc<PipePage>,
-    offset: u32,
-    len: u32,
-) -> Result<usize, KernelError> {
-    let mut inner = pipe.lock();
-
-    if inner.is_full() {
-        return Err(KernelError::WouldBlock);
-    }
-
-    // Create a pipe buffer for the page
-    // Don't set OWNED flag - the page belongs to page cache, not pipe
-    let buf = PipeBuffer::new(page, offset, len, 0);
-
-    match inner.push_buffer(buf) {
-        Ok(()) => {
-            // Wake readers - there's data
-            drop(inner);
-            pipe.wake_readers();
-            Ok(len as usize)
-        }
-        Err(_) => Err(KernelError::WouldBlock),
-    }
-}
 
 /// Link pipe buffers for tee() operation
 ///
@@ -582,9 +515,7 @@ fn bounce_page() -> KernelResult<alloc::vec::Vec<u8>> {
 
 /// Allocate an `Arc<PipePage>` backed by a fresh `OwnedFrame` with `gfp`.
 fn pipe_page(gfp: Gfp) -> Option<Arc<PipePage>> {
-    let frame = crate::FRAME_ALLOCATOR.alloc_gfp(gfp)?;
-    // SAFETY: freshly allocated, page-aligned, exclusively owned RAM frame.
-    let owned = unsafe { crate::mm::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(frame)) };
+    let owned = crate::FRAME_ALLOCATOR.alloc_frame_gfp(gfp)?;
     try_arc(PipePage::new(owned)).ok()
 }
 

@@ -10,10 +10,22 @@
 
 extern crate alloc;
 
+#[cfg(not(test))]
+use alloc::boxed::Box;
+#[cfg(not(test))]
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+#[cfg(not(test))]
+use core::mem::MaybeUninit;
 
-use hk_mod::drv_abi::{HkBus, HkDevice, HkDriver, HkDriverOps};
+#[cfg(not(test))]
+use hk_mod::dev::DeviceRef;
+use hk_mod::drv_abi::{HkBus, HkDevice};
+#[cfg(not(test))]
+use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult};
+#[cfg(not(test))]
+use hk_mod::{try_arc, try_box};
 
 // ============================================================================
 // USB protocol constants & types
@@ -656,6 +668,29 @@ pub struct HkUsbIntf {
     _opaque: [u8; 0],
 }
 
+/// Opaque registered USB driver handle (`Box<Driver>` inside `usbcore.ko`).
+#[repr(C)]
+pub struct HkUsbDrv {
+    _opaque: [u8; 0],
+}
+
+/// Driver operations registered with `usbcore.ko` by USB class drivers
+/// (`usb_storage.ko`, `ftdi_sio.ko`, `usbhid.ko`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkUsbDriverOps {
+    pub ctx: *mut c_void,
+    pub probe: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        dev: *const HkDevice,
+        bound_out: *mut *mut c_void,
+    ) -> i32,
+    pub remove: Option<unsafe extern "C" fn(bound: *mut c_void)>,
+    pub shutdown: Option<unsafe extern "C" fn(bound: *mut c_void)>,
+    pub drop_bound: Option<unsafe extern "C" fn(bound: *mut c_void)>,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
 /// Opaque USB Request Block handle (`Arc<Urb>` inside `usbcore.ko`).
 #[repr(C)]
 pub struct HkUsbUrb {
@@ -782,7 +817,7 @@ unsafe extern "C" {
     pub fn hk_usb_urb_mark_unlinked(urb: *const HkUsbUrb, status_code: i32) -> i32;
     pub fn hk_usb_hcd_giveback_urb(urb: *mut HkUsbUrb, status_code: i32, actual_length: usize);
 
-    // Driver & interface side (`usb_storage.ko`, `ftdi_sio.ko`)
+    // Driver & interface side (`usb_storage.ko`, `ftdi_sio.ko`, `usbhid.ko`)
     pub fn hk_usb_driver_register(
         name: *const u8,
         name_len: usize,
@@ -790,9 +825,9 @@ unsafe extern "C" {
         mod_name_len: usize,
         ids: *const UsbDeviceId,
         id_count: usize,
-        ops: *const HkDriverOps,
-    ) -> *mut HkDriver;
-    pub fn hk_usb_driver_unregister(drv: *mut HkDriver);
+        ops: *const HkUsbDriverOps,
+    ) -> *mut HkUsbDrv;
+    pub fn hk_usb_driver_unregister(drv: *mut HkUsbDrv);
     pub fn hk_usb_intf_from_device(dev: *const HkDevice) -> *mut HkUsbIntf;
     pub fn hk_usb_intf_get(intf: *const HkUsbIntf) -> *mut HkUsbIntf;
     pub fn hk_usb_intf_put(intf: *mut HkUsbIntf);
@@ -845,6 +880,174 @@ unsafe extern "C" {
     pub fn hk_usb_urb_poison(urb: *const HkUsbUrb);
     pub fn hk_usb_urb_status(urb: *const HkUsbUrb) -> i32;
     pub fn hk_usb_urb_actual_length(urb: *const HkUsbUrb) -> usize;
+}
+
+// ============================================================================
+// Safe Rust driver registration wrapper for USB interface drivers
+// ============================================================================
+
+#[cfg(not(test))]
+/// Safe USB interface driver callbacks implemented by loadable USB `.ko`
+/// drivers (`usbhid`, `usb_storage`, `ftdi_sio`).
+pub trait UsbDriverOps: Send + Sync + 'static {
+    /// Per-interface bound state returned by [`probe`](Self::probe).
+    type Bound: Send + Sync + 'static;
+
+    /// Probe a matching USB interface and return its bound state.
+    fn probe(&self, dev: &DeviceRef) -> ModResult<Self::Bound>;
+
+    /// Unbind / disconnect a bound USB interface (called before `Self::Bound` drops).
+    fn remove(&self, _bound: &Self::Bound) {}
+
+    /// Quiesce a bound USB interface prior to system power-off or reboot.
+    fn shutdown(&self, _bound: &Self::Bound) {}
+}
+
+#[cfg(not(test))]
+/// Registered USB interface driver handle; unregisters and unbinds on `Drop`.
+pub struct UsbDriverReg {
+    raw: *mut HkUsbDrv,
+}
+
+#[cfg(not(test))]
+// SAFETY: `HkUsbDrv` points to a kernel-registered USB `Driver`.
+unsafe impl Send for UsbDriverReg {}
+#[cfg(not(test))]
+// SAFETY: same as Send.
+unsafe impl Sync for UsbDriverReg {}
+
+#[cfg(not(test))]
+impl UsbDriverReg {
+    /// Register a USB interface driver on `usbcore.ko`'s `"usb"` bus backed by
+    /// safe [`UsbDriverOps`].
+    pub fn register<D: UsbDriverOps>(
+        name: &str,
+        mod_name: Option<&str>,
+        ids: &[UsbDeviceId],
+        driver: D,
+    ) -> ModResult<Self> {
+        struct BoundWrap<D: UsbDriverOps> {
+            drv: Arc<D>,
+            bound: D::Bound,
+        }
+
+        /// # Safety
+        /// Invoked by `usbcore.ko` with `ctx` from `Arc::into_raw(D)`, live `dev`,
+        /// and writable `bound_out`.
+        unsafe extern "C" fn tramp_probe<D: UsbDriverOps>(
+            ctx: *mut c_void,
+            dev: *const HkDevice,
+            bound_out: *mut *mut c_void,
+        ) -> i32 {
+            if ctx.is_null() || dev.is_null() || bound_out.is_null() {
+                return EINVAL;
+            }
+            let slot = match try_box(MaybeUninit::<BoundWrap<D>>::uninit()) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            // SAFETY: `dev` is a live `Arc<Device>` for the duration of `probe`.
+            let Some(dev_ref) = (unsafe { DeviceRef::from_borrowed_raw(dev) }) else {
+                return ENODEV;
+            };
+            // SAFETY: `ctx` is an `Arc<D>` owned by `usbcore.ko`; borrow without altering refcount.
+            let drv = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(ctx.cast::<D>()) });
+            match drv.probe(&dev_ref) {
+                Ok(bound) => {
+                    let boxed = Box::write(
+                        slot,
+                        BoundWrap {
+                            drv: Arc::clone(&drv),
+                            bound,
+                        },
+                    );
+                    // SAFETY: `bound_out` is writable per caller contract.
+                    unsafe { *bound_out = Box::into_raw(boxed).cast::<c_void>() };
+                    0
+                }
+                Err(e) => e,
+            }
+        }
+
+        /// # Safety
+        /// `bound` is null or a live `Box<BoundWrap<D>>` from `tramp_probe`.
+        unsafe extern "C" fn tramp_remove<D: UsbDriverOps>(bound: *mut c_void) {
+            if !bound.is_null() {
+                // SAFETY: `bound` points to live `BoundWrap<D>`.
+                let w = unsafe { &*bound.cast::<BoundWrap<D>>() };
+                w.drv.remove(&w.bound);
+            }
+        }
+
+        /// # Safety
+        /// `bound` is null or a live `Box<BoundWrap<D>>` from `tramp_probe`.
+        unsafe extern "C" fn tramp_shutdown<D: UsbDriverOps>(bound: *mut c_void) {
+            if !bound.is_null() {
+                // SAFETY: `bound` points to live `BoundWrap<D>`.
+                let w = unsafe { &*bound.cast::<BoundWrap<D>>() };
+                w.drv.shutdown(&w.bound);
+            }
+        }
+
+        /// # Safety
+        /// `bound` is null or an owned `Box<BoundWrap<D>>` from `tramp_probe`; called once.
+        unsafe extern "C" fn tramp_drop_bound<D: UsbDriverOps>(bound: *mut c_void) {
+            if !bound.is_null() {
+                // SAFETY: matches `Box::into_raw` in `tramp_probe`.
+                unsafe { drop(Box::from_raw(bound.cast::<BoundWrap<D>>())) };
+            }
+        }
+
+        /// # Safety
+        /// `ctx` is null or an owned `Arc<D>` from `Arc::into_raw`; called once.
+        unsafe extern "C" fn tramp_drop_ctx<D: UsbDriverOps>(ctx: *mut c_void) {
+            if !ctx.is_null() {
+                // SAFETY: matches `Arc::into_raw` below.
+                unsafe { drop(Arc::from_raw(ctx.cast::<D>())) };
+            }
+        }
+
+        let drv_arc = try_arc(driver)?;
+        let ops = HkUsbDriverOps {
+            ctx: Arc::into_raw(drv_arc).cast_mut().cast::<c_void>(),
+            probe: tramp_probe::<D>,
+            remove: Some(tramp_remove::<D>),
+            shutdown: Some(tramp_shutdown::<D>),
+            drop_bound: Some(tramp_drop_bound::<D>),
+            drop_ctx: Some(tramp_drop_ctx::<D>),
+        };
+        let (mptr, mlen) = match mod_name {
+            Some(m) => (m.as_ptr(), m.len()),
+            None => (core::ptr::null(), 0),
+        };
+        // SAFETY: `ops` callbacks match `D` and `BoundWrap<D>`; `usbcore.ko`
+        // invokes `drop_ctx` unconditionally on error.
+        let raw = unsafe {
+            hk_usb_driver_register(
+                name.as_ptr(),
+                name.len(),
+                mptr,
+                mlen,
+                ids.as_ptr(),
+                ids.len(),
+                &raw const ops,
+            )
+        };
+        if raw.is_null() {
+            return Err(ENOMEM);
+        }
+        Ok(Self { raw })
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for UsbDriverReg {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` came from `hk_usb_driver_register`.
+            unsafe { hk_usb_driver_unregister(self.raw) };
+        }
+    }
 }
 
 #[cfg(test)]

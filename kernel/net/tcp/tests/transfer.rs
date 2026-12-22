@@ -45,6 +45,44 @@ fn pmtu_shrinks_segments() {
     assert_eq!(p.a.wmem_queued, queued_truesize(&p.a));
 }
 
+/// IPv4 `TcpCb` subtracts 40 bytes (20 IPv4 + 20 TCP) in `mtu_to_mss` and `pmtu`;
+/// IPv6 `TcpCb` (`hdr_len = 60`, 40 IPv6 + 20 TCP) subtracts 60 bytes so an
+/// ICMPv6 Packet Too Big (e.g. MTU 1280) shrinks MSS to 1220 (1208 with 12-byte
+/// TCP timestamps), never 1240 (1228 with timestamps).
+#[test]
+fn pmtu_ipv4_vs_ipv6_hdr_len() {
+    // 1. Without timestamps: MTU 1280 -> 1240 for IPv4, 1220 for IPv6.
+    let mut no_ts = cfg();
+    no_ts.ts = 0;
+    let mut v4 = TcpCb::new(no_ts, Default::default(), Default::default());
+    v4.peer_mss = 1460;
+    assert_eq!(v4.hdr_len(), crate::net::tcp::cb::HDRS);
+    assert_eq!(v4.mtu_to_mss(1280), 1240);
+    v4.pmtu(1280, 10, &mut Out::default());
+    assert_eq!(v4.live.mss.get(), 1240);
+
+    let mut v6 = TcpCb::new_v6(no_ts, Default::default(), Default::default());
+    v6.peer_mss = 1440;
+    assert_eq!(v6.hdr_len(), crate::net::tcp::cb::HDRS6);
+    assert_eq!(v6.mtu_to_mss(1280), 1220);
+    v6.pmtu(1280, 10, &mut Out::default());
+    assert_eq!(v6.live.mss.get(), 1220);
+
+    // 2. Established IPv6 connection with timestamps (12 bytes) and data in
+    //    flight: Packet Too Big (MTU 1280) must retransmit segments <= 1208
+    //    bytes so payload + 12 TS + 60 (IPv6+TCP) <= 1280.
+    let mut p = Pair::new(1440);
+    p.a.set_ip_hdr_len(40);
+    assert_eq!(p.a.hdr_len(), 60);
+    p.filter = drop_all;
+    p.send_a(&pattern(4000));
+    let mut out = Out::default();
+    p.a.pmtu(1280, p.now, &mut out);
+    assert_eq!(p.a.live.mss.get(), 1208);
+    assert!(!wire(&out).is_empty());
+    assert!(wire(&out).iter().all(|s| s.data.len() <= 1208));
+}
+
 /// After the MSS fell with data queued, the old skbs leave short rests
 /// ahead of the queue's tail: they go with the rest of the window
 /// (Linux tcp_write_xmit: TCP_NAGLE_PUSH for all but the tail), not one
@@ -56,11 +94,11 @@ fn short_skb_ahead_of_tail_is_sent() {
     p.filter = drop_all;
     p.send_a(&pattern(60 * 1460));
     let una = p.a.snd_una;
-    assert_eq!(p.a.snd_nxt.wrapping_sub(una), 10 * p.a.live.mss.get());
+    assert_eq!(p.a.snd_nxt.distance(una), 10 * p.a.live.mss.get());
     // The flight arrived, then the path MTU fell
-    let ack = |p: &Pair, ack: u32| SegIn {
-        seq: p.a.rcv_nxt,
-        ack,
+    let ack = |p: &Pair, ack: Seq| SegIn {
+        seq: p.a.rcv_nxt.raw(),
+        ack: ack.raw(),
         flags: flags::ACK,
         wnd: 60_000,
         ..Default::default()
@@ -86,7 +124,7 @@ fn old_segment_from_last_ack_sent() {
     let d = pattern(100);
     let start = p.b.rcv_nxt;
     let mut out = Out::default();
-    p.b.feed(&to_b(&p, start, flags::ACK, &d), 0, &mut out);
+    p.b.feed(&to_b(&p, start.raw(), flags::ACK, &d), 0, &mut out);
     assert!(wire(&out).is_empty(), "delayed");
     assert_eq!(p.b.rcv_wup, start);
     // b has data in flight; an old pure segment acknowledges it
@@ -94,8 +132,8 @@ fn old_segment_from_last_ack_sent() {
     let wup = p.b.rcv_wup;
     p.b.output(0, &mut Out::default());
     p.b.rcv_wup = wup;
-    let mut s = to_b(&p, start, flags::ACK, &[]);
-    s.ack = p.b.snd_max;
+    let mut s = to_b(&p, start.raw(), flags::ACK, &[]);
+    s.ack = p.b.snd_max.raw();
     p.b.feed(&s, 0, &mut Out::default());
     assert_eq!(p.b.snd_una, p.b.snd_max);
 }
@@ -122,7 +160,7 @@ fn header_prediction() {
     assert_eq!(w.len(), 2);
     let second = w.pop().unwrap();
     let first = w.pop().unwrap();
-    assert_eq!(first.1.seq, s);
+    assert_eq!(first.1.seq, s.raw());
     let mut out = Out::default();
     p.b.feed(&seg_in(&second.1), p.now, &mut out);
     assert_eq!(p.b.pred_flags, 0);
@@ -132,15 +170,15 @@ fn header_prediction() {
     // Filled on the slow path, prediction back on
     assert_eq!(mb.net.fold(LINUX_MIB_TCPHPHITS), hits);
     assert_ne!(p.b.pred_flags, 0);
-    assert_eq!(p.b.rcv_nxt, s.wrapping_add(2 * 1448));
+    assert_eq!(p.b.rcv_nxt, s + 2 * 1448);
     // An ACK with the predicted window advancing SND.UNA: a fast ACK
     assert_ne!(p.a.pred_flags, 0);
     let s = p.a.snd_max;
     p.send_a(&pattern(1448));
     p.wire.clear();
     let ack = SegIn {
-        seq: p.a.rcv_nxt,
-        ack: s.wrapping_add(1448),
+        seq: p.a.rcv_nxt.raw(),
+        ack: (s + 1448).raw(),
         flags: flags::ACK,
         wnd: p.a.pred_flags as u16,
         ts: Some((p.a.ts_recent, p.a.tsval())),
@@ -152,7 +190,7 @@ fn header_prediction() {
     );
     let mut out = Out::default();
     p.a.feed(&ack, p.now, &mut out);
-    assert_eq!(p.a.snd_una, s.wrapping_add(1448));
+    assert_eq!(p.a.snd_una, s + 1448);
     assert_eq!(ma.net.fold(LINUX_MIB_TCPHPACKS), hp + 1);
     // The same again advances nothing: a pure ACK (Linux tcp_ack's
     // slow branch, entered from the fast path)
@@ -168,8 +206,8 @@ fn oow_acks_rate_limited() {
     // (Linux tcp_oow_rate_limited); data segments are not limited
     let mut p = Pair::new(1460);
     let stale = SegIn {
-        seq: p.a.rcv_nxt.wrapping_sub(5000),
-        ack: p.a.snd_una,
+        seq: (p.a.rcv_nxt - 5000).raw(),
+        ack: p.a.snd_una.raw(),
         flags: flags::ACK,
         wnd: 1000,
         ..Default::default()
@@ -186,7 +224,7 @@ fn oow_acks_rate_limited() {
     assert_eq!(wire(&out).len(), 1);
     // Challenge ACKs (in-window RST) share the limit
     let rst = SegIn {
-        seq: p.a.rcv_nxt.wrapping_add(10),
+        seq: (p.a.rcv_nxt + 10).raw(),
         flags: flags::RST,
         ..Default::default()
     };
@@ -204,15 +242,15 @@ fn ack_clears_soft_error() {
     p.send_a(&pattern(3000));
     p.run();
     let dup = SegIn {
-        seq: p.a.rcv_nxt,
-        ack: p.a.snd_una,
+        seq: p.a.rcv_nxt.raw(),
+        ack: p.a.snd_una.raw(),
         flags: flags::ACK,
         wnd: (p.a.snd_wnd >> p.a.snd_wscale) as u16,
         ts: Some((p.a.ts_recent, 0)),
         ..Default::default()
     };
     let old = SegIn {
-        ack: p.a.snd_una.wrapping_sub(500),
+        ack: (p.a.snd_una - 500).raw(),
         ..dup
     };
     p.a.soft_err = Some(KernelError::HostUnreachable);

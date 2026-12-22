@@ -146,7 +146,7 @@ impl Sock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::page_alloc::Gfp;
+    use crate::mm::alloc::page_alloc::Gfp;
     use crate::net::socket::{AF_INET, SOCK_DGRAM};
 
     struct S(Sock);
@@ -158,9 +158,9 @@ mod tests {
 
     fn sock() -> Arc<S> {
         // Without a current task, which a host test has not
-        let cred = crate::task::Cred::root();
+        let cred = Arc::new(crate::task::Cred::root());
         Arc::new(S(Sock::with_cred(
-            crate::ns::net::init_net_ns(),
+            crate::net::netns::init_net_ns(),
             AF_INET,
             SOCK_DGRAM,
             17,

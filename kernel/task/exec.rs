@@ -9,14 +9,17 @@ use crate::fs::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::arch::{FrameAlloc, PageFlags, PageTable, phys_to_virt};
+use crate::arch::phys_to_virt;
+use crate::mm::pgtable::PgTables;
+use crate::mm::{Mm, Prot};
 
-use super::percpu::{self, current};
+use super::current::{self, current};
+use super::sched;
 use super::tasklist::{TASKLIST, TaskRef, task_ref};
 use crate::arch::{CurrentArch, UserModeOps};
 use crate::fs::{File, kernel_open_exec};
 use crate::mm::{ELF_ET_DYN_BASE, MmLayout, STACK_TOP};
-use crate::task::{Task, TaskState};
+use crate::task::Task;
 use crate::uaccess::UserPtr;
 use crate::util::elf::ElfExecutable;
 use crate::util::error::{KernelError, KernelResult};
@@ -68,7 +71,7 @@ fn count(argv: UserPtr<u64>) -> KernelResult<usize> {
         if crate::signal::fatal_signal_pending() {
             return Err(KernelError::RestartNoHand);
         }
-        percpu::cond_resched();
+        sched::cond_resched();
     }
     Ok(i)
 }
@@ -157,7 +160,7 @@ pub struct ExecInfo<'a> {
 
 /// Writes the initial stack image through the new page table
 struct StackWriter<'a> {
-    pt: &'a ArchPageTable,
+    tables: PgTables<'a>,
     /// Next free byte below the data written so far
     top: u64,
 }
@@ -169,7 +172,7 @@ impl StackWriter<'_> {
         while done < data.len() {
             let at = va + done as u64;
             let n = ((PAGE_SIZE - at % PAGE_SIZE) as usize).min(data.len() - done);
-            let phys = self.pt.translate(at).ok_or(KernelError::BadAddress)?;
+            let phys = self.tables.translate(at).ok_or(KernelError::BadAddress)?;
             // SAFETY: `phys` is a stack frame of the new address space,
             // mapped above, and `n` bytes stay within its page
             unsafe {
@@ -275,10 +278,10 @@ fn write_auxv(
     emit(AT_BASE, info.base)?;
     emit(AT_FLAGS, 0)?;
     emit(AT_ENTRY, info.entry)?;
-    emit(AT_UID, u64::from(c.uid))?;
-    emit(AT_EUID, u64::from(c.euid))?;
-    emit(AT_GID, u64::from(c.gid))?;
-    emit(AT_EGID, u64::from(c.egid))?;
+    emit(AT_UID, u64::from(c.uid.raw()))?;
+    emit(AT_EUID, u64::from(c.euid.raw()))?;
+    emit(AT_GID, u64::from(c.gid.raw()))?;
+    emit(AT_EGID, u64::from(c.egid.raw()))?;
     emit(AT_SECURE, u64::from(info.secure))?;
     emit(AT_RANDOM, random)?;
     emit(AT_HWCAP2, crate::arch::elf_hwcap2())?;
@@ -339,28 +342,26 @@ impl StackSize {
 }
 
 /// Map the new image's page `frame` at `va`: the address space frees it
-/// from then on. It is freed here if a page table cannot be allocated
-fn map_frame<FA: FrameAlloc<PhysAddr = u64>>(
-    page_table: &mut ArchPageTable,
-    frame_alloc: &mut FA,
+/// from then on. It is freed automatically on drop if a page table cannot be allocated.
+fn map_frame(
+    mm: &Mm,
+    tables: PgTables<'_>,
     va: u64,
-    frame: u64,
-    flags: PageFlags,
+    frame: crate::mm::alloc::page::OwnedFrame,
+    prot: Prot,
 ) -> KernelResult<()> {
-    if page_table
-        .map_with_alloc(va, frame, flags, frame_alloc)
-        .is_err()
-    {
-        crate::FRAME_ALLOCATOR.free(frame);
+    let phys = frame.phys_u64();
+    if tables.map_user_page(mm, va, phys, prot).is_err() {
         return Err(KernelError::OutOfMemory);
     }
-    crate::mm::rmap::page_add_file_rmap(frame);
+    let _ = frame.into_raw_u64();
+    crate::mm::vma::rmap::page_add_file_rmap(phys);
     Ok(())
 }
 
-fn setup_user_stack<FA: FrameAlloc<PhysAddr = u64>>(
-    page_table: &mut ArchPageTable,
-    frame_alloc: &mut FA,
+fn setup_user_stack(
+    mm: &Mm,
+    tables: PgTables<'_>,
     argv: &ArgStrings,
     envp: &ArgStrings,
     info: &ExecInfo<'_>,
@@ -372,18 +373,13 @@ fn setup_user_stack<FA: FrameAlloc<PhysAddr = u64>>(
     let map_bottom = STACK_TOP - (mapped as u64 * PAGE_SIZE);
     for i in 0..mapped {
         let va = map_bottom + (i as u64 * PAGE_SIZE);
-        let frame = user_frame()?;
-        // SAFETY: `frame` is a newly allocated physical page mapped in the
-        // kernel direct map with no other references yet.
-        unsafe {
-            ::core::ptr::write_bytes(crate::arch::phys_to_virt(frame), 0, PAGE_SIZE as usize);
-        }
-        let flags = PageFlags::READ | PageFlags::WRITE | PageFlags::USER;
-        map_frame(page_table, frame_alloc, va, frame, flags)?;
+        let mut frame = user_frame()?;
+        frame.clear();
+        map_frame(mm, tables, va, frame, Prot::READ | Prot::WRITE)?;
     }
 
     let mut w = StackWriter {
-        pt: page_table,
+        tables,
         top: STACK_TOP - 8, // NULL end marker (Linux)
     };
     let execfn = w.push_str(info.execfn)?;
@@ -417,7 +413,7 @@ fn setup_user_stack<FA: FrameAlloc<PhysAddr = u64>>(
     // cache for the user mapping)
     let mut va = sp & !(PAGE_SIZE - 1);
     while va < STACK_TOP {
-        if let Some(phys) = page_table.translate(va) {
+        if let Some(phys) = tables.translate(va) {
             crate::arch::paging::sync_page(phys & !(PAGE_SIZE - 1), false);
         }
         va += PAGE_SIZE;
@@ -437,7 +433,7 @@ fn setup_user_stack<FA: FrameAlloc<PhysAddr = u64>>(
 /// The highest free page below mmap_base clear of `vmas` (Linux
 /// get_unmapped_area, top-down)
 fn free_page(vmas: &[crate::mm::Vma]) -> Option<u64> {
-    let mut spans: Vec<(u64, u64)> = vmas.iter().map(|v| (v.start, v.end)).collect();
+    let mut spans: Vec<(u64, u64)> = vmas.iter().map(crate::mm::Vma::range).collect();
     highest_gap(&mut spans, crate::mm::mmap_base(), crate::mm::MMAP_MIN_ADDR)
 }
 
@@ -466,31 +462,25 @@ fn highest_gap(spans: &mut [(u64, u64)], top: u64, low: u64) -> Option<u64> {
 /// The arch's signal return page, if it has one (arm64: Linux's vDSO
 /// sigtramp), mapped read+exec in free space clear of the new image's
 /// `vmas`; its VMA
-fn map_sigpage<FA: FrameAlloc<PhysAddr = u64>>(
-    page_table: &mut ArchPageTable,
-    frame_alloc: &mut FA,
+fn map_sigpage(
+    mm: &Mm,
+    tables: PgTables<'_>,
     vmas: &[crate::mm::Vma],
 ) -> KernelResult<Option<crate::mm::Vma>> {
-    use crate::mm::{PROT_EXEC, PROT_READ, VM_SIGPAGE};
+    use crate::mm::VmFlags;
     let Some(code) = crate::arch::signal::SIGPAGE else {
         return Ok(None);
     };
     let va = free_page(vmas).ok_or(KernelError::OutOfMemory)?;
-    let frame = user_frame()?;
-    let page = crate::arch::phys_to_virt(frame);
-    // SAFETY: a fresh frame of PAGE_SIZE bytes, ours alone, through the
-    // linear map
-    unsafe {
-        ::core::ptr::write_bytes(page, 0, PAGE_SIZE as usize);
-        for (i, w) in code.iter().enumerate() {
-            ::core::ptr::write_unaligned(page.add(i * 4).cast::<u32>(), w.to_le());
-        }
+    let mut frame = user_frame()?;
+    frame.clear();
+    let page = frame.as_bytes_mut();
+    for (i, w) in code.iter().enumerate() {
+        page[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
-    crate::arch::paging::sync_page(frame, true);
-    let flags = PageFlags::READ | PageFlags::EXECUTE | PageFlags::USER;
-    map_frame(page_table, frame_alloc, va, frame, flags)?;
-    let mut vma = anon_vma(va, va + PAGE_SIZE, PROT_READ | PROT_EXEC);
-    vma.flags |= VM_SIGPAGE;
+    crate::arch::paging::sync_page(frame.phys_u64(), true);
+    map_frame(mm, tables, va, frame, Prot::READ | Prot::EXEC)?;
+    let vma = anon_vma(va, va + PAGE_SIZE, Prot::READ | Prot::EXEC).with_flags(VmFlags::SIGPAGE);
     Ok(Some(vma))
 }
 
@@ -578,22 +568,22 @@ pub fn image_vmas(
     stack_bottom: u64,
     file: Option<&FileRef>,
 ) -> Vec<crate::mm::Vma> {
-    use crate::mm::{PROT_READ, PROT_WRITE, VM_GROWSDOWN};
+    use crate::mm::{Prot, VmFlags};
     let mut vmas = segment_vmas(elf, base, file);
-    let mut stack = anon_vma(stack_bottom, STACK_TOP, PROT_READ | PROT_WRITE);
-    stack.flags |= VM_GROWSDOWN;
+    let stack =
+        anon_vma(stack_bottom, STACK_TOP, Prot::READ | Prot::WRITE).with_flags(VmFlags::GROWSDOWN);
     vmas.push(stack);
     vmas
 }
 
-fn anon_vma(start: u64, end: u64, prot: u32) -> crate::mm::Vma {
-    use crate::mm::{MAP_ANONYMOUS, MAP_PRIVATE, Vma, anon_vma::AnonVma};
+fn anon_vma(start: u64, end: u64, prot: crate::mm::Prot) -> crate::mm::Vma {
+    use crate::mm::{VmFlags, Vma, vma::anon_vma::AnonVma};
     // Past exec's point of no return: failure cannot be reported
     Vma::new_anon(
         start,
         end,
         prot,
-        MAP_PRIVATE | MAP_ANONYMOUS,
+        VmFlags::ANONYMOUS,
         crate::util::kalloc::arc_nofail(AnonVma::default()),
     )
 }
@@ -670,11 +660,19 @@ fn span_file(elf: &ElfExecutable, base: u64, sp: &Span) -> Option<(u64, u64, u64
 }
 
 /// mmap protection of a segment
-fn seg_prot(f: &crate::util::elf::SegmentFlags) -> u32 {
-    use crate::mm::{PROT_EXEC, PROT_READ, PROT_WRITE};
-    (u32::from(f.read) * PROT_READ)
-        | (u32::from(f.write) * PROT_WRITE)
-        | (u32::from(f.execute) * PROT_EXEC)
+fn seg_prot(f: &crate::util::elf::SegmentFlags) -> crate::mm::Prot {
+    use crate::mm::Prot;
+    let mut prot = Prot::NONE;
+    if f.read {
+        prot |= Prot::READ;
+    }
+    if f.write {
+        prot |= Prot::WRITE;
+    }
+    if f.execute {
+        prot |= Prot::EXEC;
+    }
+    prot
 }
 
 /// The VMAs of `elf` loaded at `base`, one per span; with `file` (the
@@ -682,7 +680,7 @@ fn seg_prot(f: &crate::util::elf::SegmentFlags) -> u32 {
 /// private file VMA, the rest (a partial page, the bss) anonymous ones
 /// around it. They cover exactly the pages `load_elf_segments` maps.
 fn segment_vmas(elf: &ElfExecutable, base: u64, file: Option<&FileRef>) -> Vec<crate::mm::Vma> {
-    use crate::mm::{MAP_PRIVATE, Vma};
+    use crate::mm::{VmFlags, Vma};
     let mut vmas: Vec<Vma> = Vec::new();
     for sp in image_spans(elf, base) {
         let prot = seg_prot(&elf.segments[sp.seg].flags);
@@ -691,7 +689,7 @@ fn segment_vmas(elf: &ElfExecutable, base: u64, file: Option<&FileRef>) -> Vec<c
                 if sp.start < a {
                     vmas.push(anon_vma(sp.start, a, prot));
                 }
-                vmas.push(Vma::new_file(a, b, prot, MAP_PRIVATE, f.clone(), off));
+                vmas.push(Vma::new_file(a, b, prot, VmFlags::empty(), f.clone(), off));
                 if b < sp.end {
                     vmas.push(anon_vma(b, sp.end, prot));
                 }
@@ -753,11 +751,11 @@ fn interp_base(interp: &ElfExecutable, prog: &ElfExecutable, prog_base: u64) -> 
 /// (`span_file`), so the VMAs of `segment_vmas` cover each page mapped
 ///
 /// Returns the end address of the highest loaded segment (for setting brk).
-fn load_elf_segments<FA: FrameAlloc<PhysAddr = u64>>(
+fn load_elf_segments(
     elf: &ElfExecutable,
     image: &FileImage<'_>,
-    page_table: &mut ArchPageTable,
-    frame_alloc: &mut FA,
+    mm: &Mm,
+    tables: PgTables<'_>,
     base_addr: u64,
     lazy: bool,
 ) -> KernelResult<u64> {
@@ -768,12 +766,12 @@ fn load_elf_segments<FA: FrameAlloc<PhysAddr = u64>>(
         } else {
             None
         };
-        let mut flags = PageFlags::READ | PageFlags::USER;
+        let mut prot = Prot::READ;
         if seg.flags.write {
-            flags |= PageFlags::WRITE;
+            prot |= Prot::WRITE;
         }
         if seg.flags.execute {
-            flags |= PageFlags::EXECUTE;
+            prot |= Prot::EXEC;
         }
         let mut va = sp.start;
         while va < sp.end {
@@ -781,8 +779,8 @@ fn load_elf_segments<FA: FrameAlloc<PhysAddr = u64>>(
                 let frame = fill_page(elf, image, base_addr, va)?;
                 // The kernel wrote it: code reaches the instruction
                 // caches (arm64; Linux __sync_icache_dcache)
-                crate::arch::paging::sync_page(frame, seg.flags.execute);
-                map_frame(page_table, frame_alloc, va, frame, flags)?;
+                crate::arch::paging::sync_page(frame.phys_u64(), seg.flags.execute);
+                map_frame(mm, tables, va, frame, prot)?;
             }
             va += PAGE_SIZE;
         }
@@ -806,10 +804,14 @@ fn load_elf_segments<FA: FrameAlloc<PhysAddr = u64>>(
 /// range bounds-checked by elf::ElfSegment::page_fill), read straight
 /// into it. For the congruent offsets linkers produce this is what the
 /// owning segment's file page holds (Linux maps the file instead).
-fn fill_page(elf: &ElfExecutable, image: &FileImage<'_>, base: u64, va: u64) -> KernelResult<u64> {
-    let frame = user_frame()?;
-    // SAFETY: a fresh frame, ours alone, reached through the direct map
-    let page = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(frame), PAGE_SIZE as usize) };
+fn fill_page(
+    elf: &ElfExecutable,
+    image: &FileImage<'_>,
+    base: u64,
+    va: u64,
+) -> KernelResult<crate::mm::alloc::page::OwnedFrame> {
+    let mut frame = user_frame()?;
+    let page = frame.as_bytes_mut();
     page.fill(0);
     let size = usize::try_from(image.size).unwrap_or(usize::MAX);
     for seg in &elf.segments {
@@ -818,11 +820,8 @@ fn fill_page(elf: &ElfExecutable, image: &FileImage<'_>, base: u64, va: u64) -> 
         if !covers {
             continue;
         }
-        if let Some((dst, src, len)) = seg.page_fill(base, va, size)
-            && let Err(e) = image.read_into(&mut page[dst..dst + len], src as u64)
-        {
-            crate::FRAME_ALLOCATOR.free(frame);
-            return Err(e);
+        if let Some((dst, src, len)) = seg.page_fill(base, va, size) {
+            image.read_into(&mut page[dst..dst + len], src as u64)?;
         }
     }
     Ok(frame)
@@ -833,7 +832,7 @@ fn apply_relocations(
     elf: &ElfExecutable,
     image: &FileImage<'_>,
     base_addr: u64,
-    page_table: &ArchPageTable,
+    tables: PgTables<'_>,
 ) {
     elf.for_each_relocation(image, &mut |reloc| {
         // The 8-byte store must stay inside one user page of the image:
@@ -846,7 +845,7 @@ fn apply_relocations(
         }
         let value = (base_addr as i64).wrapping_add(reloc.addend) as u64;
 
-        if let Some(phys) = page_table.translate(target_vaddr) {
+        if let Some(phys) = tables.translate(target_vaddr) {
             // SAFETY: `target_vaddr` is 8-byte aligned and translated to a
             // newly allocated page owned exclusively by the not-yet-running
             // exec address space.
@@ -939,9 +938,9 @@ impl crate::util::elf::ElfSource for FileImage<'_> {
 }
 
 /// A frame for the new image's user memory: stops at the kernel's
-/// reserve like any user page (`mm::fault::alloc_user`), ENOMEM then
-fn user_frame() -> KernelResult<u64> {
-    crate::mm::fault::alloc_user().ok_or(KernelError::OutOfMemory)
+/// reserve like any user page (`mm::vma::fault::alloc_user`), ENOMEM then
+fn user_frame() -> KernelResult<crate::mm::alloc::page::OwnedFrame> {
+    crate::mm::vma::fault::alloc_user().ok_or(KernelError::OutOfMemory)
 }
 
 /// Personality flags cleared on set-id or capability-gaining exec
@@ -956,8 +955,8 @@ const PER_CLEAR_ON_SETID: u32 = 0x0040_0000 | 0x0004_0000 | 0x0020_0000 | 0x0010
 /// permitted caps changed (`commit_creds` dumpability / pdeath_signal
 /// trigger), and personality bits to clear (`bprm->per_clear`)
 struct ExecCreds {
-    cred: crate::task::Cred,
-    arc: Option<Arc<crate::task::Cred>>,
+    cred: Arc<crate::task::Cred>,
+    changed: bool,
     secure: bool,
     creds_raised: bool,
     per_clear: u32,
@@ -977,7 +976,7 @@ fn mnt_may_suid(file: &File) -> bool {
 /// sets `FsStruct.in_exec` via an RAII guard until `de_thread` completes
 /// so no racing `clone(CLONE_FS)` can attach.
 fn check_unsafe_fs() -> (bool, Option<crate::fs::fsstruct::InExecGuard>) {
-    let me = percpu::current();
+    let me = current();
     let Some(fs) = me.fs() else {
         return (false, None);
     };
@@ -1037,13 +1036,13 @@ fn read_exec_privs(
         let perm = mode.perm();
         if perm & S_ISUID != 0 {
             *per_clear |= PER_CLEAR_ON_SETID;
-            new.euid = uid;
+            new.euid = crate::task::Uid::new(uid);
         }
         // A setgid bit without group execute is mandatory locking, not a
         // privilege raise (Linux `bprm_fill_uid`)
         if perm & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP {
             *per_clear |= PER_CLEAR_ON_SETID;
-            new.egid = gid;
+            new.egid = crate::task::Gid::new(gid);
         }
     }
     Ok(fcaps)
@@ -1057,102 +1056,102 @@ fn read_exec_privs(
 /// privilege gain under `no_new_privs`, `LSM_UNSAFE_SHARE` (`CLONE_FS`),
 /// or an incapable ptracer (`ptracer_cred`).
 fn exec_creds(file: &File, unsafe_share: bool) -> KernelResult<ExecCreds> {
-    let old = crate::task::current_cred();
-    let me = percpu::current();
-    let no_new_privs = TASKLIST.read().view(&me).is_some_and(|t| t.no_new_privs());
+    let me = current();
+    let no_new_privs = me.no_new_privs();
     let ns = crate::ns::current_user_ns();
 
-    let mut new = old.clone();
+    let mut new = crate::task::prepare_creds()?;
     let mut per_clear = 0u32;
     let fcaps = read_exec_privs(file, no_new_privs, &ns, &mut new, &mut per_clear)?;
 
     // Linux `cap_bprm_creds_from_file` (runs unconditionally on every exec)
-    new.cap_permitted = crate::task::CAP_EMPTY_SET;
-    let mut effective = false;
-    let mut has_fcap = false;
-    if let Some(fc) = fcaps {
-        // Linux `bprm_caps_from_vfs_caps`:
-        // pP' = (X & fP) | (pI & fI); EPERM if forced fP bits are missing
-        // with the legacy effective bit set
-        effective = fc.effective;
-        has_fcap = true;
-        new.cap_permitted = old
-            .cap_bset
-            .intersect(&fc.permitted)
-            .union(&old.cap_inheritable.intersect(&fc.inheritable));
-        if (fc.permitted.0 & !new.cap_permitted.0) != 0 && effective {
-            return Err(KernelError::NotPermitted);
-        }
-    }
+    let (secure, creds_raised, changed) =
+        crate::task::with_current_cred(|old| -> KernelResult<_> {
+            new.cap_permitted = crate::task::CAP_EMPTY_SET;
+            let mut effective = false;
+            let mut has_fcap = false;
+            if let Some(fc) = fcaps {
+                // Linux `bprm_caps_from_vfs_caps`:
+                // pP' = (X & fP) | (pI & fI); EPERM if forced fP bits are missing
+                // with the legacy effective bit set
+                effective = fc.effective;
+                has_fcap = true;
+                new.cap_permitted = old
+                    .cap_bset
+                    .intersect(&fc.permitted)
+                    .union(&old.cap_inheritable.intersect(&fc.inheritable));
+                if (fc.permitted.0 & !new.cap_permitted.0) != 0 && effective {
+                    return Err(KernelError::NotPermitted);
+                }
+            }
 
-    let root_uid = ns.to_kuid(0);
-    // Linux `handle_privileged_root`: skipped when `SECBIT_NOROOT` is
-    // set, or when a setuid-root binary run by non-root also carries
-    // file capabilities (`has_fcap && __is_suid(root_uid, new)`)
-    let suid_root_with_fcap =
-        has_fcap && root_uid.is_some_and(|root| new.uid != root && new.euid == root);
-    if old.securebits & crate::task::securebits::SECBIT_NOROOT == 0 && !suid_root_with_fcap {
-        if root_uid.is_some_and(|root| new.euid == root || new.uid == root) {
-            new.cap_permitted = old.cap_bset.union(&old.cap_inheritable);
-        }
-        if root_uid.is_some_and(|root| new.euid == root) {
-            effective = true;
-        }
-    }
-    let cap_gained = !new.cap_permitted.is_subset(&old.cap_permitted);
-    if cap_gained {
-        per_clear |= PER_CLEAR_ON_SETID;
-    }
+            let root_uid = ns.to_kuid(0).map(crate::task::Uid::new);
+            // Linux `handle_privileged_root`: skipped when `SECBIT_NOROOT` is
+            // set, or when a setuid-root binary run by non-root also carries
+            // file capabilities (`has_fcap && __is_suid(root_uid, new)`)
+            let suid_root_with_fcap =
+                has_fcap && root_uid.is_some_and(|root| new.uid != root && new.euid == root);
+            if old.securebits & crate::task::securebits::SECBIT_NOROOT == 0 && !suid_root_with_fcap
+            {
+                if root_uid.is_some_and(|root| new.euid == root || new.uid == root) {
+                    new.cap_permitted = old.cap_bset.union(&old.cap_inheritable);
+                }
+                if root_uid.is_some_and(|root| new.euid == root) {
+                    effective = true;
+                }
+            }
+            let cap_gained = !new.cap_permitted.is_subset(&old.cap_permitted);
+            if cap_gained {
+                per_clear |= PER_CLEAR_ON_SETID;
+            }
 
-    let id_changed = new.euid != old.euid || !crate::fs::dac::in_group(&old, new.egid);
-    if (id_changed || cap_gained)
-        && (unsafe_share || no_new_privs || !crate::task::ptrace::ptracer_capable(&me))
-    {
-        // Downgrade: no new ids without CAP_SETUID (or under
-        // no_new_privs), and never more permitted caps than the caller
-        // had (Linux `cap_bprm_creds_from_file`)
-        if !crate::task::capable(crate::task::CAP_SETUID) || no_new_privs {
-            new.euid = new.uid;
-            new.egid = new.gid;
-        }
-        new.cap_permitted = new.cap_permitted.intersect(&old.cap_permitted);
-    }
+            let id_changed = new.euid != old.euid || !old.in_group(new.egid);
+            if (id_changed || cap_gained)
+                && (unsafe_share || no_new_privs || !crate::task::ptrace::ptracer_capable(&me))
+            {
+                // Downgrade: no new ids without CAP_SETUID (or under
+                // no_new_privs), and never more permitted caps than the caller
+                // had (Linux `cap_bprm_creds_from_file`)
+                if !crate::task::capable(crate::task::CAP_SETUID) || no_new_privs {
+                    new.euid = new.uid;
+                    new.egid = new.gid;
+                }
+                new.cap_permitted = new.cap_permitted.intersect(&old.cap_permitted);
+            }
 
-    new.suid = new.euid;
-    new.fsuid = new.euid;
-    new.sgid = new.egid;
-    new.fsgid = new.egid;
+            new.suid = new.euid;
+            new.fsuid = new.euid;
+            new.sgid = new.egid;
+            new.fsgid = new.egid;
 
-    if has_fcap || id_changed {
-        new.cap_ambient = crate::task::CAP_EMPTY_SET;
-    }
-    new.cap_permitted = new.cap_permitted.union(&new.cap_ambient);
-    new.cap_effective = if effective {
-        new.cap_permitted
-    } else {
-        new.cap_ambient
-    };
-    // Linux `cap_bprm_creds_from_file`: SECURE_KEEP_CAPS is always cleared on exec
-    new.securebits &= !crate::task::securebits::SECBIT_KEEP_CAPS;
+            if has_fcap || id_changed {
+                new.cap_ambient = crate::task::CAP_EMPTY_SET;
+            }
+            new.cap_permitted = new.cap_permitted.union(&new.cap_ambient);
+            new.cap_effective = if effective {
+                new.cap_permitted
+            } else {
+                new.cap_ambient
+            };
+            // Linux `cap_bprm_creds_from_file`: SECURE_KEEP_CAPS is always cleared on exec
+            new.securebits &= !crate::task::securebits::SECBIT_KEEP_CAPS;
 
-    let secure = id_changed
-        || new.euid != old.uid
-        || new.egid != old.gid
-        || (root_uid.is_some_and(|root| new.uid != root)
-            && (effective || !new.cap_permitted.is_subset(&new.cap_ambient)));
-    let creds_raised = old.euid != new.euid
-        || old.egid != new.egid
-        || old.fsuid != new.fsuid
-        || old.fsgid != new.fsgid
-        || !new.cap_permitted.is_subset(&old.cap_permitted);
-    let arc = if new == old {
-        None
-    } else {
-        Some(crate::util::kalloc::try_arc(new.clone())?)
-    };
+            let secure = id_changed
+                || new.euid != old.uid
+                || new.egid != old.gid
+                || (root_uid.is_some_and(|root| new.uid != root)
+                    && (effective || !new.cap_permitted.is_subset(&new.cap_ambient)));
+            let creds_raised = old.euid != new.euid
+                || old.egid != new.egid
+                || old.fsuid != new.fsuid
+                || old.fsgid != new.fsgid
+                || !new.cap_permitted.is_subset(&old.cap_permitted);
+            let changed = *new != *old;
+            Ok((secure, creds_raised, changed))
+        })?;
     Ok(ExecCreds {
-        cred: new,
-        arc,
+        cred: new.into_arc(),
+        changed,
         secure,
         creds_raised,
         per_clear,
@@ -1192,8 +1191,8 @@ fn exec_identity(path: &[u8], file: &File, staged: ExecCreds) -> ExecIdentity {
     let readable = file
         .get_inode()
         .is_some_and(|i| crate::fs::dac::permission(&i, crate::fs::MAY_READ).is_ok());
-    let old = crate::task::current_cred();
-    let old_ids_match = old.euid == old.uid && old.egid == old.gid;
+    let old_ids_match =
+        crate::task::with_current_cred(|old| old.euid == old.uid && old.egid == old.gid);
     let dumpable = if readable && old_ids_match && !staged.creds_raised {
         SUID_DUMP_USER
     } else {
@@ -1205,7 +1204,7 @@ fn exec_identity(path: &[u8], file: &File, staged: ExecCreds) -> ExecIdentity {
         secure: staged.secure,
         creds_raised: staged.creds_raised,
         per_clear: staged.per_clear,
-        cred: staged.arc,
+        cred: staged.changed.then_some(staged.cred),
     }
 }
 
@@ -1217,7 +1216,7 @@ fn exec_identity(path: &[u8], file: &File, staged: ExecCreds) -> ExecIdentity {
 /// running user code end at their next syscall or fault (P7: IRQ
 /// return).
 fn de_thread(me: &crate::task::Task) -> KernelResult<()> {
-    use crate::task::percpu::{SleepState, schedule, set_current_state};
+    use crate::task::sched::{SleepState, schedule, set_current_state};
 
     let Some(sig) = crate::signal::get_task_signal_struct(me) else {
         return Ok(());
@@ -1255,7 +1254,7 @@ fn de_thread(me: &crate::task::Task) -> KernelResult<()> {
 /// already pending)
 fn exec_fatal() {
     if !crate::signal::fatal_signal_pending() {
-        crate::signal::force_sigsegv(&percpu::current());
+        crate::signal::force_sigsegv(&current());
     }
 }
 
@@ -1271,43 +1270,38 @@ fn exec_fatal() {
 ///
 /// On success, this function never returns - it jumps to the new program.
 /// On error, it returns the error code and the process continues.
-pub fn do_execve<FA: FrameAlloc<PhysAddr = u64>>(
+pub fn do_execve(
     path: Vec<u8>,
     argv: ArgStrings,
     envp: ArgStrings,
     syscall_nr: u64,
-    frame_alloc: &mut FA,
 ) -> KernelResult<Infallible> {
     let mut open = kernel_open_exec;
-    exec_file(path, &mut open, false, argv, envp, syscall_nr, frame_alloc)
+    exec_file(path, &mut open, false, argv, envp, syscall_nr)
 }
 
 /// do_execve with the file opened by `open` from the name (Linux
 /// bprm->filename: the path, or /dev/fd/N[/path] for execveat), once
 /// the credential guard is held
 #[inline(never)]
-fn exec_file<FA>(
+fn exec_file(
     path: Vec<u8>,
     open: &mut dyn FnMut(&[u8]) -> KernelResult<FileRef>,
     path_inaccessible: bool,
     argv: ArgStrings,
     envp: ArgStrings,
     syscall_nr: u64,
-    frame_alloc: &mut FA,
-) -> KernelResult<Infallible>
-where
-    FA: FrameAlloc<PhysAddr = u64>,
-{
-    let guard = crate::signal::CredGuard::lock(&percpu::current())?;
+) -> KernelResult<Infallible> {
+    let guard = crate::signal::CredGuard::lock(&current())?;
     let (unsafe_share, in_exec) = check_unsafe_fs();
     crate::task::nproc_exec_check()?;
     let pathname = &path[..];
     let file = open(pathname)?;
     let (file, argv) = resolve_scripts(file, argv, pathname, path_inaccessible)?;
     let exe_file = DenyWrite::new(&file)?;
-    percpu::sched_exec();
+    sched::sched_exec();
 
-    let loaded = load_exec_image(&file, pathname, &argv, &envp, unsafe_share, frame_alloc)?;
+    let loaded = load_exec_image(&file, pathname, &argv, &envp, unsafe_share)?;
 
     // Point of no return (Linux begin_new_exec): failures below kill the
     // process instead of returning to the old image.
@@ -1352,13 +1346,12 @@ struct LoadedExec {
 /// Parse the executable and optional PT_INTERP, load segments into a fresh
 /// address space, apply static PIE relocations, and build the initial user
 /// stack and VMA list (all before the point of no return).
-fn load_exec_image<FA: FrameAlloc<PhysAddr = u64>>(
+fn load_exec_image(
     file: &FileRef,
     pathname: &[u8],
     argv: &ArgStrings,
     envp: &ArgStrings,
     unsafe_share: bool,
-    frame_alloc: &mut FA,
 ) -> KernelResult<LoadedExec> {
     let image = FileImage::new(file)?;
     let elf = ElfExecutable::parse(&image)?;
@@ -1394,7 +1387,7 @@ fn load_exec_image<FA: FrameAlloc<PhysAddr = u64>>(
         None => elf.entry + base_addr,
     };
 
-    let Some(mut new_page_table) = ArchPageTable::new_user(frame_alloc) else {
+    let Some(mut new_page_table) = ArchPageTable::new_user() else {
         return Err(KernelError::OutOfMemory);
     };
     new_page_table.copy_kernel_mappings();
@@ -1403,50 +1396,42 @@ fn load_exec_image<FA: FrameAlloc<PhysAddr = u64>>(
     let maps = |f: &File| f.get_inode().is_some_and(|i| i.i_op().maps_cache());
     let exe_map = (maps(file) && !(elf.is_pie && interp.is_none())).then_some(file);
     let interp_map = interp_file.as_ref().filter(|f| maps(f));
-    let segments_end = load_elf_segments(
-        &elf,
-        &image,
-        &mut new_page_table,
-        frame_alloc,
-        base_addr,
-        exe_map.is_some(),
-    )?;
-    if let (Some(ie), Some(iimg)) = (&interp, &interp_image) {
-        load_elf_segments(
-            ie,
-            iimg,
-            &mut new_page_table,
-            frame_alloc,
-            interp_base,
-            interp_map.is_some(),
-        )?;
-    }
-    if elf.is_pie && interp.is_none() {
-        apply_relocations(&elf, &image, base_addr, &new_page_table);
-    }
+    let (segments_end, args, vmas) = {
+        let map = mm.mmap_read();
+        let tables = PgTables::new(&mm, &map);
+        let segments_end =
+            load_elf_segments(&elf, &image, &mm, tables, base_addr, exe_map.is_some())?;
+        if let (Some(ie), Some(iimg)) = (&interp, &interp_image) {
+            load_elf_segments(ie, iimg, &mm, tables, interp_base, interp_map.is_some())?;
+        }
+        if elf.is_pie && interp.is_none() {
+            apply_relocations(&elf, &image, base_addr, tables);
+        }
 
-    let info = ExecInfo {
-        entry: elf.entry + base_addr,
-        base: interp_base,
-        phdr: if elf.phdr != 0 {
-            elf.phdr + base_addr
-        } else {
-            0
-        },
-        phent: elf.phent,
-        phnum: elf.phnum,
-        execfn: pathname,
-        cred: &staged.cred,
-        secure: staged.secure,
+        let info = ExecInfo {
+            entry: elf.entry + base_addr,
+            base: interp_base,
+            phdr: if elf.phdr != 0 {
+                elf.phdr + base_addr
+            } else {
+                0
+            },
+            phent: elf.phent,
+            phnum: elf.phnum,
+            execfn: pathname,
+            cred: &staged.cred,
+            secure: staged.secure,
+        };
+        let args = setup_user_stack(&mm, tables, argv, envp, &info, &stack)?;
+        let mut vmas = image_vmas(&elf, base_addr, stack.bottom(), exe_map);
+        if let Some(ie) = &interp {
+            vmas.extend(segment_vmas(ie, interp_base, interp_map));
+        }
+        if let Some(v) = map_sigpage(&mm, tables, &vmas)? {
+            vmas.push(v);
+        }
+        (segments_end, args, vmas)
     };
-    let args = setup_user_stack(&mut new_page_table, frame_alloc, argv, envp, &info, &stack)?;
-    let mut vmas = image_vmas(&elf, base_addr, stack.bottom(), exe_map);
-    if let Some(ie) = &interp {
-        vmas.extend(segment_vmas(ie, interp_base, interp_map));
-    }
-    if let Some(v) = map_sigpage(&mut new_page_table, frame_alloc, &vmas)? {
-        vmas.push(v);
-    }
     let start_brk = segments_end
         .checked_next_multiple_of(PAGE_SIZE)
         .unwrap_or(crate::mm::TASK_SIZE);
@@ -1473,7 +1458,7 @@ fn begin_new_exec_state(
     secure: bool,
 ) -> KernelResult<u64> {
     let exec_event = crate::task::ptrace::exec_event_begin();
-    if let Err(e) = de_thread(&percpu::current()) {
+    if let Err(e) = de_thread(&current()) {
         exec_fatal();
         return Err(e);
     }
@@ -1484,19 +1469,19 @@ fn begin_new_exec_state(
         return Err(e);
     }
     if secure
-        && let Some(sig) = crate::signal::get_task_signal_struct(&percpu::current())
+        && let Some(sig) = crate::signal::get_task_signal_struct(&current())
         && let Some(r) = sig.get_rlimit(crate::task::rlimit::RLIMIT_STACK)
         && r.rlim_cur > STK_LIM
     {
         sig.set_rlimit_cur(crate::task::rlimit::RLIMIT_STACK, STK_LIM);
     }
-    crate::keys::keyring::exec_keyrings(&percpu::current());
-    if let Ok(nr) = u32::try_from(percpu::current_pid())
+    crate::keys::keyring::exec_keyrings(&current());
+    if let Ok(nr) = u32::try_from(current::current_pid())
         && let Some(p) = crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, nr)
     {
         p.exec_done();
     }
-    percpu::current().clear_flag(crate::task::pf::FORKNOEXEC);
+    current().clear_flag(crate::task::pf::FORKNOEXEC);
     crate::arch::flush_thread();
     if let Err(e) = crate::task::fdtable::exec_task_fd() {
         exec_fatal();
@@ -1525,8 +1510,8 @@ fn install_exec_vmas(
         ..args
     });
     for vma in vmas {
-        if vma.flags & crate::mm::VM_SIGPAGE != 0 {
-            mm.set_sigpage(vma.start);
+        if vma.flags().contains(crate::mm::VmFlags::SIGPAGE) {
+            mm.set_sigpage(vma.start());
         }
         m.add_total_vm(vma.size() / crate::mm::PAGE_SIZE);
         m.insert_vma(vma);
@@ -1549,9 +1534,8 @@ pub fn sys_execve(
 ) -> KernelResult<i64> {
     let path = crate::fs::namei::getname(pathname, false)?;
     let (argv, envp) = copy_args(&path, argv, envp)?;
-    let mut frame_alloc = crate::mm::frame_alloc::FrameAllocRef(&crate::FRAME_ALLOCATOR);
-    let nr = percpu::current_pt_regs().syscall_nr();
-    match do_execve(path, argv, envp, nr, &mut frame_alloc)? {}
+    let nr = current::current_pt_regs().syscall_nr();
+    match do_execve(path, argv, envp, nr)? {}
 }
 
 /// sys_execveat - execute a program relative to a directory file descriptor
@@ -1588,17 +1572,8 @@ pub fn sys_execveat(
             & crate::io::pipe::FD_CLOEXEC
             != 0;
     let mut open = |_: &[u8]| exec_lookup(dirfd, &path, flags).and_then(crate::fs::open_exec);
-    let mut frame_alloc = crate::mm::frame_alloc::FrameAllocRef(&crate::FRAME_ALLOCATOR);
-    let nr = percpu::current_pt_regs().syscall_nr();
-    match exec_file(
-        name,
-        &mut open,
-        inaccessible,
-        argv,
-        envp,
-        nr,
-        &mut frame_alloc,
-    )? {}
+    let nr = current::current_pt_regs().syscall_nr();
+    match exec_file(name, &mut open, inaccessible, argv, envp, nr)? {}
 }
 
 /// bprm->filename for execveat: the path itself when absolute or from
@@ -1723,9 +1698,10 @@ mod tests {
 /// thread still listed, a traced zombie until its tracer releases it,
 /// but the leader once it is a zombie
 pub fn exec_waits(me: &Task) -> bool {
-    TASKLIST.read().threads(me.pid).any(|u| {
-        !core::ptr::eq(u.task, me) && !(u.leader && matches!(u.state, TaskState::Zombie(_)))
-    })
+    TASKLIST
+        .read()
+        .threads(me.pid)
+        .any(|u| !core::ptr::eq(u.task, me) && !(u.leader && u.is_zombie()))
 }
 
 /// After de_thread: `caller` is the only thread of its group left
@@ -1761,7 +1737,7 @@ pub fn take_leadership(caller: &Task) -> Vec<TaskRef> {
     }
     let (start, ucounts) = (l.task.start_time(), l.ucounts());
     for t in table.threads(tgid) {
-        if t.task.tid() != tid && matches!(t.state, TaskState::Zombie(_)) {
+        if t.task.tid() != tid && t.is_zombie() {
             zombies.push(task_ref(t.task));
         }
     }
@@ -1894,9 +1870,9 @@ pub fn exec_replace_image(
             // dangerous personality flags on set-id/cap-gaining exec,
             // and clear pdeath_signal on secure exec or cred raise
             task.exit_signal = crate::signal::ExitSignal::SIGCHLD;
-            task.personality &= !ident.per_clear;
+            me.clear_personality(ident.per_clear);
             if ident.secure || ident.creds_raised {
-                task.pdeath_signal = None;
+                me.set_pdeath_signal(None);
             }
             // The mm and name change as one under task_lock (Linux
             // exec_mmap, __set_task_comm): a reader sees both or neither
@@ -1918,10 +1894,10 @@ pub fn exec_replace_image(
 
     // Leave the old tables before releasing them: their frames may be
     // reused at once by another CPU
-    crate::mm::tlb::switch_mm(Some(&new));
+    crate::mm::pgtable::tlb::switch_mm(Some(&new));
     // Refresh this CPU's membarrier cache for the new mm before dropping
     // the old mm (Linux membarrier_exec_mmap).
-    crate::task::percpu::membarrier_exec_mm(&new);
+    crate::task::sched::membarrier_exec_mm(&new);
     drop(new);
     drop(old);
     // Wake a waiting vfork parent only after switching away from its mm

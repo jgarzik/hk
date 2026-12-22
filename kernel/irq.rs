@@ -66,6 +66,10 @@ pub trait IrqHandler: Send + Sync {
 }
 
 /// A handler with no state of its own
+#[cfg_attr(
+    all(not(test), not(target_arch = "aarch64")),
+    expect(dead_code, reason = "used by aarch64 PL011 IRQ handler")
+)]
 pub struct IrqFn(pub fn(u32) -> IrqReturn);
 
 impl IrqHandler for IrqFn {
@@ -218,13 +222,6 @@ impl Drop for MsiIrq {
     }
 }
 
-/// An MSI line aimed at `cpu`; None if the controller has no room or
-/// no MSI (arch `msi_alloc`). Thread context
-pub fn msi_alloc(cpu: u32) -> Option<MsiIrq> {
-    let (irq, msg) = CurrentArch::msi_alloc(cpu)?;
-    Some(MsiIrq { irq, msg })
-}
-
 /// An MSI line for requester `dev_id` aimed at `cpu` (used by MSI-X so
 /// controllers like GICv3 ITS can bind the PCI Requester ID). Thread context
 pub fn msi_alloc_for_dev(dev_id: u32, cpu: u32) -> Option<MsiIrq> {
@@ -282,6 +279,7 @@ pub struct IrqRegistration<T: IrqHandler + 'static, C: IrqChipOps + 'static = Cu
 
 impl<T: IrqHandler + 'static, C: IrqChipOps + 'static> IrqRegistration<T, C> {
     /// The registered handler
+    #[cfg(test)]
     pub fn handler(&self) -> &Arc<T> {
         &self.handler
     }

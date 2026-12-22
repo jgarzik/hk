@@ -238,7 +238,7 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
                 skb.destructor = Some(done);
                 f.set_status(version, TP_STATUS_SENDING);
                 s.tx_pending.fetch_add(1, Ordering::AcqRel);
-                if let Err(e) = crate::net::dev::dev_queue_xmit(skb) {
+                if let Err(e) = crate::net::core::dev::dev_queue_xmit(skb) {
                     // The skb went already: its frame is available;
                     // Linux puts it back as requested and reports
                     if f.status(version) == u64::from(TP_STATUS_AVAILABLE) {
@@ -269,7 +269,7 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
         if empty > ring.frame_max {
             break;
         }
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
     Ok(len_sum)
 }

@@ -13,14 +13,20 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::ptr::read_volatile;
 
-use super::bus::BusType;
+use spin::Once;
+
+use super::bus::{BusOps, BusReg, BusType};
 use super::core::{Device, DeviceInfo, device_create};
 use super::driver::Driver;
 use crate::fs::KernelError;
-use crate::fs::kernfs;
-use crate::util::kalloc::try_arc;
+use crate::fs::filesystems::kernfs;
+use crate::util::kalloc::{box_nofail, try_arc};
 
 /// Standard ARM PrimeCell Component ID (CID0..CID3 = 0x0D, 0xF0, 0x05, 0xB1).
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(dead_code, reason = "aarch64 only")
+)]
 pub const AMBA_CID: u32 = 0xb105_f00d;
 
 /// One match entry for an AMBA driver (`(dev.periphid & mask) == id`, Linux
@@ -34,17 +40,36 @@ pub struct AmbaId {
 /// AMBA driver match table stored in `Driver.ids`.
 pub struct AmbaIds(pub &'static [AmbaId]);
 
+struct AmbaBusOps;
+
+impl BusOps for AmbaBusOps {
+    fn matches(&self, dev: &Device, drv: &Driver) -> bool {
+        amba_match(dev, drv)
+    }
+
+    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+        amba_uevent(dev, env);
+    }
+}
+
 /// `/sys/bus/amba` (Linux `amba_bustype`).
-pub static AMBA_BUS: BusType = BusType::new("amba", amba_match, Some(amba_uevent));
+static AMBA_BUS: Once<BusReg> = Once::new();
+
+/// Borrow the registered `/sys/bus/amba` bus.
+#[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
+pub fn amba_bus() -> &'static Arc<BusType> {
+    AMBA_BUS.get().expect("amba_init").bus()
+}
 
 /// Data attached to each `AMBA_BUS` `Device` (Linux `struct amba_device`).
 pub struct AmbaDevice {
-    pub name: String,
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     pub base: u64,
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     pub size: u64,
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     pub irq: Option<u32>,
     pub periphid: u32,
-    pub cid: u32,
 }
 
 /// Borrow the [`AmbaDevice`] behind a `Device` on `AMBA_BUS`.
@@ -54,10 +79,11 @@ pub fn adev(dev: &Device) -> Option<&AmbaDevice> {
 
 /// Register `/sys/bus/amba` (Linux `amba_init`).
 pub fn amba_init() {
-    AMBA_BUS.register();
+    AMBA_BUS
+        .call_once(|| BusType::register("amba", box_nofail(AmbaBusOps), None).expect("amba bus"));
 }
 
-fn amba_match(dev: &Device, drv: &'static Driver) -> bool {
+fn amba_match(dev: &Device, drv: &Driver) -> bool {
     let Some(a) = adev(dev) else {
         return false;
     };
@@ -76,6 +102,7 @@ fn amba_uevent(dev: &Device, env: &mut Vec<Vec<u8>>) {
     env.push(format!("MODALIAS=amba:d{:08X}", a.periphid).into_bytes());
 }
 
+#[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
 fn amba_attrs(dev: &Arc<Device>) -> Result<(), KernelError> {
     let Some(a) = adev(dev) else {
         return Ok(());
@@ -97,6 +124,10 @@ fn amba_attrs(dev: &Arc<Device>) -> Result<(), KernelError> {
 ///
 /// # Safety
 /// `base` must point to a mapped MMIO region of at least `size` (>= 0x1000) bytes.
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(dead_code, reason = "aarch64 only")
+)]
 pub unsafe fn read_primecell_ids(base: *const u8, size: usize) -> (u32, u32) {
     if size < 0x1000 || !size.is_multiple_of(4) || !(base as usize).is_multiple_of(4) {
         return (0, 0);
@@ -119,6 +150,7 @@ pub unsafe fn read_primecell_ids(base: *const u8, size: usize) -> (u32, u32) {
 /// `amba_device_add`). If `periphid_override` is `Some(id)` (e.g. from DT
 /// `arm,primecell-periphid`), that ID is used directly; otherwise the hardware
 /// PID/CID registers at `base + size - 0x20` are probed via `ioremap`.
+#[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
 pub fn amba_device_register(
     name: String,
     base: u64,
@@ -131,11 +163,11 @@ pub fn amba_device_register(
         (pid, AMBA_CID)
     } else {
         // SAFETY: MMIO region discovered from DTB / platform description
-        let virt = unsafe { crate::mm::ioremap::ioremap(base, map_size) }?;
+        let virt = unsafe { crate::mm::pgtable::ioremap::ioremap(base, map_size) }?;
         // SAFETY: `virt` maps `map_size` (>= 0x1000) bytes of device MMIO
         let ids = unsafe { read_primecell_ids(virt.cast_const(), map_size as usize) };
         // SAFETY: `virt` was just mapped with `map_size` by `ioremap`
-        unsafe { crate::mm::ioremap::iounmap(virt, map_size) };
+        unsafe { crate::mm::pgtable::ioremap::iounmap(virt, map_size) };
         ids
     };
 
@@ -150,16 +182,14 @@ pub fn amba_device_register(
     }
 
     let data = try_arc(AmbaDevice {
-        name: name.clone(),
         base,
         size: map_size,
         irq,
         periphid,
-        cid,
     })?;
     device_create(DeviceInfo {
         name,
-        bus: Some(&AMBA_BUS),
+        bus: Some(amba_bus().clone()),
         data: Some(data),
         attrs: Some(amba_attrs),
         ..Default::default()

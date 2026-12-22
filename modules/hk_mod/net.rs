@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use core::ffi::c_void;
 
 use crate::dev::DeviceRef;
@@ -9,16 +10,16 @@ use crate::dma::DmaAddr;
 use crate::drv_abi::{
     HK_ETH_GSTRING_LEN, HK_NAPI_POLL_WEIGHT, HK_NET_SKB_PAD, HK_SKB_MAX_SEGS, HkDmaSeg,
     HkEthtoolChannels, HkEthtoolInfo, HkEthtoolRing, HkNapi, HkNetDev, HkNetDevOps, HkNetDevWeak,
-    HkSkb, HkSkbTx, hk_napi_complete_done, hk_napi_create, hk_napi_destroy, hk_napi_disable,
-    hk_napi_enable, hk_napi_polls, hk_napi_schedule, hk_netdev_carrier_off, hk_netdev_carrier_ok,
-    hk_netdev_carrier_on, hk_netdev_downgrade, hk_netdev_inc_multicast, hk_netdev_inc_rx_dropped,
-    hk_netdev_inc_rx_errors, hk_netdev_name, hk_netdev_put, hk_netdev_register, hk_netdev_restart,
-    hk_netdev_running, hk_netdev_rx_packet, hk_netdev_tx_sent, hk_netdev_unregister,
-    hk_netdev_weak_free, hk_netdev_weak_upgrade, hk_netif_receive_skb, hk_skb_alloc, hk_skb_data,
-    hk_skb_dma_map, hk_skb_dma_unmap, hk_skb_free, hk_skb_head_mut, hk_skb_len, hk_skb_may_pull,
-    hk_skb_pad_to, hk_skb_put, hk_skb_tx_info,
+    HkRxMode, HkSkb, HkSkbTx, hk_napi_complete_done, hk_napi_create, hk_napi_destroy,
+    hk_napi_disable, hk_napi_enable, hk_napi_polls, hk_napi_schedule, hk_netdev_carrier_off,
+    hk_netdev_carrier_ok, hk_netdev_carrier_on, hk_netdev_downgrade, hk_netdev_inc_multicast,
+    hk_netdev_inc_rx_dropped, hk_netdev_inc_rx_errors, hk_netdev_name, hk_netdev_put,
+    hk_netdev_register, hk_netdev_restart, hk_netdev_running, hk_netdev_rx_packet,
+    hk_netdev_tx_sent, hk_netdev_unregister, hk_netdev_weak_free, hk_netdev_weak_upgrade,
+    hk_netif_receive_skb, hk_skb_alloc, hk_skb_data, hk_skb_dma_map, hk_skb_dma_unmap, hk_skb_free,
+    hk_skb_head_mut, hk_skb_len, hk_skb_may_pull, hk_skb_pad_to, hk_skb_put, hk_skb_tx_info,
 };
-use crate::err::{ENOMEM, ModResult};
+use crate::err::{ENOMEM, EOPNOTSUPP, ModResult};
 use crate::try_box;
 
 pub const NAPI_POLL_WEIGHT: usize = HK_NAPI_POLL_WEIGHT;
@@ -469,6 +470,70 @@ impl EthAddr {
     }
 }
 
+/// Configuration parameters for [`NetDevRegistration::register`].
+pub struct NetDevConfig<'a> {
+    pub template: &'a str,
+    pub mac: EthAddr,
+    pub parent: Option<&'a DeviceRef>,
+    pub init_carrier_off: bool,
+    pub mtu: u32,
+    pub max_mtu: u32,
+    pub features: u64,
+    pub unicast_filter: bool,
+}
+
+/// Safe Ethernet device callbacks implemented by loadable NIC `.ko` drivers.
+pub trait NetDevOps: Send + Sync + 'static {
+    /// Set to `true` when implementing [`set_link`](Self::set_link) so ethtool advertises support.
+    const HAS_SET_LINK: bool = false;
+    /// Set to `true` when implementing [`set_ring`](Self::set_ring) so ethtool advertises support.
+    const HAS_SET_RING: bool = false;
+    /// Set to `true` when implementing [`set_channels`](Self::set_channels) so ethtool advertises support.
+    const HAS_SET_CHANNELS: bool = false;
+
+    /// Transmit an owned `Skb` (Linux `ndo_start_xmit`).
+    fn xmit(&self, skb: Skb) -> ModResult<()>;
+
+    /// Bring the interface up (`ndo_open`, called under RTNL).
+    fn open(&self, _dev: NetDevBorrow) -> ModResult<()> {
+        Ok(())
+    }
+
+    /// Bring the interface down (`ndo_stop`, called under RTNL).
+    fn stop(&self, _dev: NetDevBorrow) -> ModResult<()> {
+        Ok(())
+    }
+
+    /// Update hardware RX multicast/unicast/promiscuous filters (`ndo_set_rx_mode`).
+    fn set_rx_mode(&self, _mode: &RxMode<'_>) {}
+
+    /// Return ethtool link/ring/channel/driver metadata, if supported.
+    fn ethtool_info(&self) -> Option<HkEthtoolInfo> {
+        None
+    }
+
+    /// Invoked under RTNL right before publishing the interface, allowing the
+    /// driver to capture a [`NetDevWeak`] and initialize carrier state.
+    fn post_alloc(&self, _dev: NetDevBorrow) -> ModResult<()> {
+        Ok(())
+    }
+
+    /// Set virtual link speed/duplex (`ethtool -s`).
+    fn set_link(&self, _speed: u32, _duplex: u8) -> ModResult<()> {
+        Err(EOPNOTSUPP)
+    }
+
+    /// Set RX/TX ring sizes (`ethtool -G`).
+    fn set_ring(&self, _rx: u32, _tx: u32) -> ModResult<()> {
+        Err(EOPNOTSUPP)
+    }
+
+    /// Set combined queue count (`ethtool -L`).
+    fn set_channels(&self, _combined: u32) -> ModResult<()> {
+        Err(EOPNOTSUPP)
+    }
+}
+
 /// Registered Ethernet `NetDevice`; unregisters synchronously on `Drop` or [`unregister`](Self::unregister).
 pub struct NetDevRegistration {
     raw: *mut HkNetDev,
@@ -480,29 +545,179 @@ unsafe impl Send for NetDevRegistration {}
 unsafe impl Sync for NetDevRegistration {}
 
 impl NetDevRegistration {
-    /// Allocate and register an Ethernet device (`alloc_netdev` + `register_netdev`).
-    ///
-    /// # Safety
-    /// All callbacks in `ops` must be sound while the netdev is registered.
-    pub unsafe fn register_raw(
-        template: &str,
-        mac: EthAddr,
-        parent: Option<&DeviceRef>,
-        init_carrier_off: bool,
-        ops: HkNetDevOps,
-    ) -> ModResult<Self> {
-        let parent_ptr = parent.map_or(core::ptr::null(), DeviceRef::as_ptr);
+    /// Allocate and register an Ethernet device (`alloc_netdev` + `register_netdev`)
+    /// backed by safe [`NetDevOps`].
+    pub fn register<N: NetDevOps>(cfg: NetDevConfig<'_>, ops: Arc<N>) -> ModResult<Self> {
+        /// # Safety
+        /// Kernel passes `ctx` from `Arc::into_raw(N)` and owned `skb`.
+        unsafe extern "C" fn tramp_xmit<N: NetDevOps>(ctx: *mut c_void, skb: *mut HkSkb) -> i32 {
+            // SAFETY: `ctx` points to live `Arc<N>` owned by `ModNetDevOps`.
+            let n = unsafe { &*ctx.cast::<N>() };
+            // SAFETY: kernel transfers ownership of `skb`.
+            let skb = unsafe { Skb::from_raw(skb) };
+            match n.xmit(skb) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+
+        /// # Safety
+        /// Kernel passes `ctx` from `Arc::into_raw(N)` and live `dev`.
+        unsafe extern "C" fn tramp_open<N: NetDevOps>(
+            ctx: *mut c_void,
+            dev: *const HkNetDev,
+        ) -> i32 {
+            // SAFETY: `ctx` points to live `Arc<N>`.
+            let n = unsafe { &*ctx.cast::<N>() };
+            // SAFETY: `dev` is live for the duration of `open`.
+            let nd = unsafe { NetDevBorrow::from_raw(dev) };
+            match n.open(nd) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+
+        /// # Safety
+        /// Kernel passes `ctx` from `Arc::into_raw(N)` and live `dev`.
+        unsafe extern "C" fn tramp_stop<N: NetDevOps>(
+            ctx: *mut c_void,
+            dev: *const HkNetDev,
+        ) -> i32 {
+            // SAFETY: `ctx` points to live `Arc<N>`.
+            let n = unsafe { &*ctx.cast::<N>() };
+            // SAFETY: `dev` is live for the duration of `stop`.
+            let nd = unsafe { NetDevBorrow::from_raw(dev) };
+            match n.stop(nd) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+
+        /// # Safety
+        /// Kernel passes `ctx` from `Arc::into_raw(N)` and live `mode`.
+        unsafe extern "C" fn tramp_set_rx_mode<N: NetDevOps>(
+            ctx: *mut c_void,
+            mode: *const HkRxMode,
+        ) {
+            // SAFETY: `ctx` points to live `Arc<N>`.
+            let n = unsafe { &*ctx.cast::<N>() };
+            // SAFETY: `mode` is live for the duration of this call.
+            let m = unsafe { RxMode::from_raw(mode) };
+            n.set_rx_mode(&m);
+        }
+
+        /// # Safety
+        /// Kernel passes `ctx` from `Arc::into_raw(N)` and writable `out`.
+        unsafe extern "C" fn tramp_ethtool<N: NetDevOps>(
+            ctx: *mut c_void,
+            out: *mut HkEthtoolInfo,
+        ) {
+            // SAFETY: `ctx` points to live `Arc<N>`.
+            let n = unsafe { &*ctx.cast::<N>() };
+            if let Some(info) = n.ethtool_info() {
+                // SAFETY: `out` is a valid writable `HkEthtoolInfo`.
+                unsafe { *out = info };
+            }
+        }
+
+        /// # Safety
+        /// Kernel passes `ctx` from `Arc::into_raw(N)` and live `dev` under RTNL.
+        unsafe extern "C" fn tramp_post_alloc<N: NetDevOps>(
+            ctx: *mut c_void,
+            dev: *const HkNetDev,
+        ) -> i32 {
+            // SAFETY: `ctx` points to live `Arc<N>`.
+            let n = unsafe { &*ctx.cast::<N>() };
+            // SAFETY: `dev` is live for the duration of `post_alloc`.
+            let nd = unsafe { NetDevBorrow::from_raw(dev) };
+            match n.post_alloc(nd) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+
+        /// # Safety
+        /// Kernel passes `ctx` from `Arc::into_raw(N)` under RTNL.
+        unsafe extern "C" fn tramp_set_link<N: NetDevOps>(
+            ctx: *mut c_void,
+            speed: u32,
+            duplex: u8,
+        ) -> i32 {
+            // SAFETY: `ctx` points to live `Arc<N>`.
+            let n = unsafe { &*ctx.cast::<N>() };
+            match n.set_link(speed, duplex) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+
+        /// # Safety
+        /// Kernel passes `ctx` from `Arc::into_raw(N)` under RTNL.
+        unsafe extern "C" fn tramp_set_ring<N: NetDevOps>(
+            ctx: *mut c_void,
+            rx: u32,
+            tx: u32,
+        ) -> i32 {
+            // SAFETY: `ctx` points to live `Arc<N>`.
+            let n = unsafe { &*ctx.cast::<N>() };
+            match n.set_ring(rx, tx) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+
+        /// # Safety
+        /// Kernel passes `ctx` from `Arc::into_raw(N)` under RTNL.
+        unsafe extern "C" fn tramp_set_channels<N: NetDevOps>(
+            ctx: *mut c_void,
+            combined: u32,
+        ) -> i32 {
+            // SAFETY: `ctx` points to live `Arc<N>`.
+            let n = unsafe { &*ctx.cast::<N>() };
+            match n.set_channels(combined) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+
+        /// # Safety
+        /// Kernel invokes once when `ModNetDevOps` drops (or on register error).
+        unsafe extern "C" fn tramp_drop_ctx<N: NetDevOps>(ctx: *mut c_void) {
+            if !ctx.is_null() {
+                // SAFETY: matches `Arc::into_raw` below.
+                unsafe { drop(Arc::from_raw(ctx.cast::<N>())) };
+            }
+        }
+
+        let raw_ops = HkNetDevOps {
+            ctx: Arc::into_raw(ops).cast_mut().cast::<c_void>(),
+            xmit: tramp_xmit::<N>,
+            open: Some(tramp_open::<N>),
+            stop: Some(tramp_stop::<N>),
+            set_rx_mode: Some(tramp_set_rx_mode::<N>),
+            ethtool_info: Some(tramp_ethtool::<N>),
+            post_alloc: Some(tramp_post_alloc::<N>),
+            drop_ctx: Some(tramp_drop_ctx::<N>),
+            mtu: cfg.mtu,
+            max_mtu: cfg.max_mtu,
+            features: cfg.features,
+            unicast_filter: cfg.unicast_filter,
+            set_link: N::HAS_SET_LINK.then_some(tramp_set_link::<N>),
+            set_ring: N::HAS_SET_RING.then_some(tramp_set_ring::<N>),
+            set_channels: N::HAS_SET_CHANNELS.then_some(tramp_set_channels::<N>),
+        };
+        let parent_ptr = cfg.parent.map_or(core::ptr::null(), DeviceRef::as_ptr);
         let mut err = ENOMEM;
-        // SAFETY: caller contract.
+        // SAFETY: `raw_ops` callbacks match `N`; kernel invokes `drop_ctx` on error.
         let raw = unsafe {
             hk_netdev_register(
-                template.as_ptr(),
-                template.len(),
-                mac.bytes().as_ptr(),
-                matches!(mac, EthAddr::Random(_)),
+                cfg.template.as_ptr(),
+                cfg.template.len(),
+                cfg.mac.bytes().as_ptr(),
+                matches!(cfg.mac, EthAddr::Random(_)),
                 parent_ptr,
-                init_carrier_off,
-                &raw const ops,
+                cfg.init_carrier_off,
+                &raw const raw_ops,
                 &raw mut err,
             )
         };

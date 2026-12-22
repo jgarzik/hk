@@ -2,14 +2,13 @@
 //! reparenting, notification and release of a dying task, and the
 //! wait family's zombie, stop and continue reports.
 
+use super::current::{current, current_pgid, current_pid, current_pid_ns, current_tid};
 use super::fork::{do_clear_child_tid, signal_vfork_done};
-use super::percpu::{
-    Times, current, current_pgid, current_pid, current_pid_ns, current_tid, do_task_dead,
-    rusage_both,
-};
+use super::rusage::{Times, rusage_both};
+use super::sched::do_task_dead;
 use super::tasklist::{GlobalTaskTable, TASKLIST, TaskRef, TaskView, task_ref};
 use crate::signal::notify::{Told, Zombie, notify};
-use crate::task::{Pid, Task, TaskState, Tid};
+use crate::task::{ExitState, Pid, Task, Tid};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -19,22 +18,6 @@ use alloc::vec::Vec;
 /// releases it
 pub fn group_pending(table: &GlobalTaskTable, tgid: Pid, but: &[Tid]) -> bool {
     table.threads(tgid).any(|u| !but.contains(&u.task.tid()))
-}
-
-/// Reap a zombie child of the given parent
-///
-/// # Arguments
-/// * `parent_pid` - PID of the parent process
-/// * `target_pid` - Which child to wait for:
-///   - > 0: wait for specific child PID
-///   - -1: wait for any child
-///   - 0: wait for any child in same process group (not implemented)
-///
-/// # Returns
-/// * Some((child_pid, exit_status)) if a zombie child was found and reaped
-/// * None if no zombie child matches
-pub fn reap_zombie_child(parent_pid: Pid, target_pid: i64, wflags: i32) -> Option<(Pid, i32)> {
-    reap_zombie_child_times(parent_pid, target_pid, wflags).map(|(pid, status, _, _)| (pid, status))
 }
 
 /// Whether `child`'s exit_signal makes it eligible under `wflags`
@@ -93,7 +76,7 @@ struct Wait {
 /// parent an untraced leader by the __WALL/__WCLONE rule (a zombie
 /// ptracee is visible only to its ptracer)
 fn reapable(table: &GlobalTaskTable, t: &TaskView<'_>, w: &Wait) -> bool {
-    if !matches!(t.state, TaskState::Zombie(_)) || !wait_match(t, w.target_pid, w.pgid) {
+    if !t.is_zombie() || !wait_match(t, w.target_pid, w.pgid) {
         return false;
     }
     if t.leader && group_pending(table, t.task.pid, &[t.task.tid()]) {
@@ -203,15 +186,12 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
 /// time is its group's (every thread gone) and its children's (wait's
 /// rusage, Linux RUSAGE_BOTH); a thread's its own
 fn zombie_report(table: &GlobalTaskTable, z: &TaskView<'_>) -> WaitReport {
-    let own = match z.state {
-        TaskState::Zombie(s) => s,
-        _ => 0,
-    };
+    let own = z.exit_code();
     // Linux wait_task_zombie: thread_group_cputime_adjusted
     let (mut utime, mut stime) = if z.leader {
-        crate::task::cputime::thread_group_cputime_adjusted(table, z.task.pid)
+        crate::task::sched::cputime::thread_group_cputime_adjusted(table, z.task.pid)
     } else {
-        crate::task::cputime::task_cputime_adjusted(z.task)
+        crate::task::sched::cputime::task_cputime_adjusted(z.task)
     };
     if z.leader
         && let Some(s) = z.signal()
@@ -307,13 +287,11 @@ pub fn wait_jobctl(
         if !(child || traced) || !wait_match(&t, target_pid, pgid) {
             return None;
         }
-        if matches!(t.state, TaskState::Zombie(_))
-            && !group_pending(&table, t.task.pid, &[t.task.tid()])
-        {
+        if t.is_zombie() && !group_pending(&table, t.task.pid, &[t.task.tid()]) {
             return None;
         }
         let s = t.signal()?;
-        let uid = t.cred_arc().uid;
+        let uid = t.cred_arc().uid.raw();
         // Under its siglock (Linux wait_task_stopped/continued)
         let g = crate::signal::lock_sighand_in(t.task, &table)?;
         if child
@@ -424,7 +402,7 @@ fn forget_original_parent() {
     // moved child's threads get their pdeath_signal, from this task
     for c in &moved {
         let deaths = GlobalTaskTable::collect_threads(c.pid, |_, t| {
-            let sig = t.pdeath_signal?;
+            let sig = t.task.pdeath_signal()?;
             Some((task_ref(t.task), sig))
         });
         for (t, sig) in deaths {
@@ -508,7 +486,7 @@ fn find_reaper(table: &GlobalTaskTable, me: &TaskRef) -> Option<TaskRef> {
         if v.thread_pid_ref().map(|p| p.level) != level {
             break;
         }
-        if v.signal().is_some_and(|s| s.subreaper(table))
+        if v.signal().is_some_and(|s| s.subreaper())
             && let Some(r) = live_thread(table, t.pid)
         {
             return Some(r);
@@ -560,7 +538,7 @@ fn wake_exec(sig: &crate::signal::SignalStruct) {
     if let crate::signal::GroupExit::Exec(tid) = sig.group_exit()
         && let Some(t) = TASKLIST.read().task(tid)
     {
-        crate::task::percpu::try_to_wake_up(&t, crate::task::percpu::WakeMode::Any);
+        crate::task::sched::try_to_wake_up(&t, crate::task::sched::WakeMode::Any);
     }
 }
 
@@ -582,8 +560,7 @@ fn exit_locked(table: &mut GlobalTaskTable, tid: Tid, status: i32) -> Option<Unh
         thread_teller(table, pid, tid)
     };
     if let Some(mut t) = table.get_mut(tid) {
-        t.exit_code = status;
-        t.state = TaskState::Zombie(status);
+        t.exit_state = ExitState::Zombie(status);
     }
     if !stays {
         // An untraced thread's pidfd pollers (Linux exit_notify:
@@ -630,7 +607,7 @@ impl Unhashed {
     /// not held): an exec (de_thread) waiting for the thread
     fn finish(self) {
         if let Some((t, pid)) = self.thread {
-            crate::fs::proc::proc_flush_pid(&t, pid);
+            crate::fs::filesystems::proc::proc_flush_pid(&t, pid);
             if let Some(s) = t.cpu_group() {
                 wake_exec(s);
             }
@@ -733,9 +710,7 @@ fn detach_zombie(table: &mut GlobalTaskTable, me: &Task) -> Option<Unhashed> {
 /// A zombie `me` traces, a leader first: its tid, pid, whether it
 /// leads, its real parent's pid
 fn traced_zombie(table: &GlobalTaskTable, me: &Task) -> Option<(Tid, Pid, bool, Pid)> {
-    let mine = |t: &TaskView<'_>| {
-        t.task.ptrace() != 0 && t.traced_by(me) && matches!(t.state, TaskState::Zombie(_))
-    };
+    let mine = |t: &TaskView<'_>| t.task.ptrace() != 0 && t.traced_by(me) && t.is_zombie();
     table
         .find(|t| mine(t) && t.leader)
         .or_else(|| table.find(|t| mine(t)))
@@ -764,18 +739,16 @@ pub fn pidfd_exited(pid: &crate::task::pid::Pid) -> Option<bool> {
     let tid = table.pid_tid(pid)?;
     let t = table.get(tid)?;
     let delayed = t.leader && group_pending(&table, t.task.pid, &[tid]);
-    Some(matches!(t.state, TaskState::Zombie(_)) && !delayed)
+    Some(t.is_zombie() && !delayed)
 }
 
 /// Thread `tid` of process `pid` is the last but its zombie leader:
 /// its removal leaves the leader with no thread to wait for (Linux
 /// release_task: thread_group_empty and the leader's EXIT_ZOMBIE)
 fn last_thread(table: &GlobalTaskTable, pid: Pid, tid: Tid) -> bool {
-    table.get(pid).is_some_and(|l| {
-        l.leader
-            && matches!(l.state, TaskState::Zombie(_))
-            && !group_pending(table, pid, &[pid, tid])
-    })
+    table
+        .get(pid)
+        .is_some_and(|l| l.leader && l.is_zombie() && !group_pending(table, pid, &[pid, tid]))
 }
 
 /// Process `pid`'s leader is an untraced zombie with no other thread
@@ -783,10 +756,7 @@ fn last_thread(table: &GlobalTaskTable, pid: Pid, tid: Tid) -> bool {
 /// EXIT_ZOMBIE, thread_group_empty); a traced one is its tracer's
 fn leader_waits(table: &GlobalTaskTable, pid: Pid) -> bool {
     table.get(pid).is_some_and(|l| {
-        l.leader
-            && l.task.ptrace() == 0
-            && matches!(l.state, TaskState::Zombie(_))
-            && !group_pending(table, pid, &[pid])
+        l.leader && l.task.ptrace() == 0 && l.is_zombie() && !group_pending(table, pid, &[pid])
     })
 }
 
@@ -804,9 +774,7 @@ struct Reaped {
 /// Take zombie `tid` out of the task list for [`release`]
 fn reap_locked(table: &mut GlobalTaskTable, tid: Tid) -> Option<Reaped> {
     let (ucounts, pid, parent) = match table.get(tid) {
-        Some(t) if matches!(t.state, TaskState::Zombie(_)) => {
-            (t.ucounts(), t.thread_pid(), t.real_parent().map(task_ref))
-        }
+        Some(t) if t.is_zombie() => (t.ucounts(), t.thread_pid(), t.real_parent().map(task_ref)),
         _ => return None,
     };
     table.remove(tid).map(|t| Reaped {
@@ -832,7 +800,7 @@ fn release(gone: Option<Reaped>) {
     else {
         return;
     };
-    crate::fs::proc::proc_flush_pid(&t, pid);
+    crate::fs::filesystems::proc::proc_flush_pid(&t, pid);
     ucounts.dec(crate::task::Ucount::Nproc, 1);
     drop(t);
     if let Some(p) = parent {
@@ -930,7 +898,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
         crate::ipc::sem::exit_sem(&current());
 
         // Clean up I/O context for exiting task
-        crate::task::remove_task_io_context(&current());
+        crate::block::ioprio::remove_task_io_context(&current());
         current().task_frag.release();
 
         // Clean up namespace context for exiting task

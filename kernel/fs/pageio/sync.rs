@@ -8,13 +8,13 @@
 
 use crate::fs::inode::Inode;
 use crate::fs::io::fget;
-use crate::mm::filemap::{self, PAGE_SIZE};
+use crate::mm::cache::filemap::{self, PAGE_SIZE};
 use crate::util::error::{KernelError, KernelResult};
 
 /// sync(2) (Linux ksys_sync): every filesystem's dirty inodes, then
 /// every block device's cache, written and waited for
 pub fn sys_sync() -> KernelResult<()> {
-    crate::mm::writeback::sync_all();
+    crate::mm::cache::writeback::sync_all();
     Ok(())
 }
 
@@ -78,7 +78,7 @@ pub fn sys_syncfs(fd: crate::task::Fd) -> KernelResult<()> {
 /// one. hk's filesystems have no ->sync_fs. Under s_umount.
 pub fn sync_filesystem(sb: &crate::fs::superblock::SuperBlock) -> KernelResult<()> {
     use super::fs_writeback::{sync_inodes_sb, writeback_inodes_sb};
-    use crate::block::blkdev::sync_blockdev;
+    use crate::block::bdev::sync_blockdev;
     if sb.rdonly() {
         return Ok(());
     }
@@ -152,7 +152,9 @@ pub fn sys_sync_file_range(
 /// fadvise advice (Linux include/uapi/linux/fadvise.h; DONTNEED and
 /// NOREUSE are 4 and 5 on 64-bit architectures)
 pub const POSIX_FADV_NORMAL: i32 = 0;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const POSIX_FADV_RANDOM: i32 = 1;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const POSIX_FADV_SEQUENTIAL: i32 = 2;
 pub const POSIX_FADV_WILLNEED: i32 = 3;
 pub const POSIX_FADV_DONTNEED: i32 = 4;

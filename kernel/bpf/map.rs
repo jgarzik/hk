@@ -158,14 +158,6 @@ pub trait BpfMapOps: Send + Sync {
 
     /// Get the maximum number of entries
     fn max_entries(&self) -> u32;
-
-    /// Get the current number of entries
-    fn len(&self) -> usize;
-
-    /// Check if map is empty
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 // =============================================================================
@@ -199,7 +191,7 @@ impl MapCharge {
             let free = crate::FRAME_ALLOCATOR.stats().free_bytes;
             let charge = Self::try_charge(bytes, free, &BPF_MAP_MEM_USED)?;
             let user = if !crate::task::capable(crate::task::CAP_IPC_LOCK) {
-                let u = crate::task::percpu::current_cred().ucounts;
+                let u = crate::task::current_ucounts();
                 let pages = bytes.div_ceil(4096);
                 let lim = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_MEMLOCK) / 4096;
                 if !u.inc_max(crate::task::Ucount::LockedVm, pages, lim) {
@@ -303,7 +295,6 @@ struct Htab {
     kv: Vec<u8>,
     /// Head of the free elements
     free: u32,
-    len: usize,
     /// Random per-map hash seed (Linux htab->hashrnd): user space cannot
     /// pick keys that crowd one bucket
     seed: u32,
@@ -342,7 +333,6 @@ impl Htab {
             hash: try_vec(n, 0)?,
             kv: try_vec(n * kv_size, 0)?,
             free: 0,
-            len: 0,
             seed: crate::random::get_random_u32(),
         })
     }
@@ -507,7 +497,6 @@ impl BpfMapOps for BpfHashMap {
         let b = t.bucket(h);
         t.next[e as usize] = t.buckets[b];
         t.buckets[b] = e;
-        t.len += 1;
         Ok(())
     }
 
@@ -530,7 +519,6 @@ impl BpfMapOps for BpfHashMap {
                 }
                 t.next[e as usize] = t.free;
                 t.free = e;
-                t.len -= 1;
                 return Ok(());
             }
             prev = e;
@@ -578,7 +566,7 @@ impl BpfMapOps for BpfHashMap {
             }
             drop(t);
             b = end;
-            crate::task::percpu::cond_resched();
+            crate::task::sched::cond_resched();
         }
     }
 
@@ -596,10 +584,6 @@ impl BpfMapOps for BpfHashMap {
 
     fn max_entries(&self) -> u32 {
         self.max_entries
-    }
-
-    fn len(&self) -> usize {
-        self.data.lock().len
     }
 }
 
@@ -771,10 +755,6 @@ impl BpfMapOps for BpfArrayMap {
     fn max_entries(&self) -> u32 {
         self.max_entries
     }
-
-    fn len(&self) -> usize {
-        self.max_entries as usize
-    }
 }
 
 // =============================================================================
@@ -822,11 +802,6 @@ impl BpfMap {
             flags,
             _charge: charge,
         })
-    }
-
-    /// Get the underlying map operations
-    pub fn ops(&self) -> &dyn BpfMapOps {
-        &*self.ops
     }
 }
 
@@ -878,10 +853,6 @@ impl BpfMapOps for BpfMap {
 
     fn max_entries(&self) -> u32 {
         self.ops.max_entries()
-    }
-
-    fn len(&self) -> usize {
-        self.ops.len()
     }
 }
 

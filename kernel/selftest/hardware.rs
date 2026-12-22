@@ -1,27 +1,12 @@
 /// Verify write-combining attribute tables (x86 IA32_PAT / arm64 MAIR_EL1),
 /// `ioremap_wc` mapping/unmapping, and bulk `IoMem` copies on real hardware.
 pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let pat = crate::arch::x86_64::msr::rdmsr(0x277);
-        if ((pat >> 8) & 0xff) != 0x01 || ((pat >> 24) & 0xff) != 0x00 {
-            return Err(("ioremap_wc_pat", pat));
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let mair: u64;
-        // SAFETY: reading MAIR_EL1 at EL1 has no side effects.
-        unsafe { core::arch::asm!("mrs {}, mair_el1", out(reg) mair, options(nostack)) };
-        if ((mair >> 16) & 0xff) != 0x44 {
-            return Err(("ioremap_wc_mair", mair));
-        }
-    }
+    <crate::arch::CurrentArch as crate::arch::IoremapOps>::verify_wc_attrs()?;
 
     let frame = crate::FRAME_ALLOCATOR
-        .alloc()
+        .alloc_frame()
         .ok_or(("ioremap_wc_alloc", 0))?;
-    let direct_va = crate::arch::phys_to_virt(frame).cast_const();
+    let direct_va = crate::arch::phys_to_virt(frame.phys_u64()).cast_const();
     // Clean+invalidate any dirty WB cache lines from prior direct-map use
     // before establishing a WC / Normal-NC alias (arm64 cache coherency).
     <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_map(
@@ -32,13 +17,13 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
     // SAFETY: `frame` is freshly allocated, cache-cleaned, and exclusively
     // owned by this test; it is not accessed through the direct map while the
     // WC mapping exists.
-    let Ok(ptr) = (unsafe { crate::mm::ioremap::ioremap_wc(frame, 4096) }) else {
+    let Ok(ptr) = (unsafe { crate::mm::pgtable::ioremap::ioremap_wc(frame.phys_u64(), 4096) })
+    else {
         <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
             direct_va,
             4096,
             crate::hw::dma::DmaDirection::Bidirectional,
         );
-        crate::FRAME_ALLOCATOR.free_pages(frame, 0);
         return Err(("ioremap_wc_map", 0));
     };
     let r = (|| {
@@ -70,25 +55,25 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
         Ok(())
     })();
     // SAFETY: `ptr` was returned by `ioremap_wc(frame, 4096)` and `io` is gone.
-    unsafe { crate::mm::ioremap::iounmap(ptr, 4096) };
+    unsafe { crate::mm::pgtable::ioremap::iounmap(ptr, 4096) };
     // Invalidate direct-map cache lines before returning `frame` to WB pool.
     <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
         direct_va,
         4096,
         crate::hw::dma::DmaDirection::Bidirectional,
     );
-    crate::FRAME_ALLOCATOR.free_pages(frame, 0);
+    drop(frame);
     r
 }
 
-/// Boot self-test of `hw::firmware`: missing file returns `-ENOENT`, invalid
+/// Boot self-test of `base::firmware`: missing file returns `-ENOENT`, invalid
 /// traversal name returns `-EINVAL`, and a file under `/lib/firmware/` on the
 /// initramfs rootfs loads cleanly with exact payload bytes.
 pub(super) fn firmware() -> Result<(), (&'static str, u64)> {
+    use crate::base::firmware::{firmware_request_nowarn, release_firmware, request_firmware};
     use crate::fs::InodeMode;
+    use crate::fs::filesystems::ramfs::{ramfs_create_dir, ramfs_create_file_with_timestamp};
     use crate::fs::inode::Timespec;
-    use crate::fs::ramfs::{ramfs_create_dir, ramfs_create_file_with_timestamp};
-    use crate::hw::firmware::{firmware_request_nowarn, release_firmware, request_firmware};
     use crate::util::error::KernelError;
 
     if firmware_request_nowarn("hk_nonexistent_selftest.fw").err() != Some(KernelError::NotFound) {

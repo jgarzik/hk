@@ -7,15 +7,15 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::skb::{SkBuff, SkbCb, SkbQueue};
 use crate::util::kalloc::try_arc_gfp;
 use crate::util::rculist::RcuList;
 
 use super::{ETH_P_802_2, ETH_P_802_3, ETH_P_ALL, PacketSock, SLL_LEN, Sll, pf};
 use crate::io::poll::{POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
+use crate::net::core::dev::Tap;
 use crate::net::csum::Summed;
-use crate::net::dev::Tap;
 use crate::net::ethernet::{ETH_HLEN, PktType};
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
 use crate::net::skb::data::View;
@@ -27,7 +27,7 @@ use crate::util::error::KernelError;
 pub const SOL_PACKET: i32 = 263;
 /// PACKET_AUXDATA (option and control message type)
 pub const PACKET_AUXDATA: i32 = 8;
-use super::ring::{TP_STATUS_CSUM_VALID, TP_STATUS_CSUMNOTREADY, TP_STATUS_USER};
+use super::ring::{TP_STATUS_CSUMNOTREADY, TP_STATUS_USER};
 
 /// A frame's flow hash (Linux skb_get_hash; with `symmetric` the two
 /// directions of a flow hash alike, __skb_get_hash_symmetric): IPv4
@@ -123,8 +123,7 @@ impl PktCb {
 pub(super) fn csum_status(t: &Tap<'_>) -> u32 {
     match t.ip_summed {
         Summed::Partial(_) => TP_STATUS_CSUMNOTREADY,
-        Summed::Unnecessary if t.pkt_type != PktType::Outgoing => TP_STATUS_CSUM_VALID,
-        _ => 0,
+        Summed::None => 0,
     }
 }
 
@@ -305,7 +304,7 @@ pub struct PacketTable {
     sklist: RcuList<PacketLink>,
     /// Fanout groups (Linux fanout_list, its entries of this
     /// namespace; changed under the fanout mutex)
-    pub(super) fanouts: crate::sync::spin::RwLock<Vec<Arc<super::fanout::Fanout>>>,
+    pub(super) fanouts: crate::sync::SpinRwLock<Vec<Arc<super::fanout::Fanout>>>,
 }
 
 impl PacketTable {
@@ -463,7 +462,7 @@ pub fn tap(t: &Tap<'_>) {
 /// `/proc/net/packet` (Linux packet_seq_show; socket addresses
 /// hidden), generated under RCU into a buffer that never grows
 pub fn proc_net_packet(net: &crate::net::NetNamespace) -> Vec<u8> {
-    crate::fs::proc::seq::generate(|m| {
+    crate::fs::filesystems::proc::seq::generate(|m| {
         let _ = m.write_str("sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n");
         let g = crate::sync::rcu::read_lock();
         for s in net.packet.sklist.iter_ref(&g) {

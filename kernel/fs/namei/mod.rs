@@ -37,8 +37,8 @@ use crate::fs::path_ref::Path;
 use crate::fs::syscall::PATH_MAX;
 use crate::ns::current_mnt_ns;
 use crate::task::Cred;
+use crate::task::current::Cur;
 use crate::task::fdtable::FdRef;
-use crate::task::percpu::Cur;
 use crate::uaccess::UserPtr;
 
 /// Maximum number of symlinks to follow (prevent infinite loops)
@@ -55,8 +55,6 @@ pub struct LookupFlags {
     pub follow: bool,
     /// The final component must be a directory
     pub directory: bool,
-    /// Create the final component if it doesn't exist
-    pub create: bool,
     /// Don't cross mount points
     pub no_xdev: bool,
     /// linkat AT_EMPTY_PATH (Linux LOOKUP_LINKAT_EMPTY): a walk from
@@ -290,7 +288,7 @@ fn fs_of(me: &Cur) -> Option<&FsStruct> {
 fn start_path(start: Start<'_>) -> Result<Path, KernelError> {
     match start {
         Start::Root => nd_root(),
-        Start::Cwd => match fs_of(&crate::task::percpu::current()) {
+        Start::Cwd => match fs_of(&crate::task::current::current()) {
             Some(fs) => Ok(fs.get_pwd()),
             None => nd_root(),
         },
@@ -314,7 +312,7 @@ pub fn lookup_one(
     let d = match lookup_dcache(parent, &dir, name, flags)? {
         Some(d) => d,
         None if dir.is_dead() => return Err(KernelError::NotFound),
-        None => d_alloc_lookup(parent, &dir, name, false)?,
+        None => d_alloc_lookup(parent, &dir, name, flags)?,
     };
     positive(d)
 }
@@ -340,16 +338,16 @@ fn positive(d: DentryRef) -> Result<DentryRef, KernelError> {
 /// Ask the file system for `name` in `dir`, `parent`'s inode, whose
 /// lock the caller holds (Linux d_alloc + ->lookup + d_splice_alias):
 /// the new dentry is cached, negative where the file system keeps one
-/// (`InodeOps::lookup_neg`: vfat, kernfs, cgroupfs; one killed at its
-/// last put, as ramfs's always_delete_dentry, is gone at once), else
-/// none (procfs: ENOENT)
+/// (`InodeOps::lookup` returning `Found::negative`: vfat, kernfs,
+/// cgroupfs, ext4; one killed at its last put, as ramfs's
+/// always_delete_dentry, is gone at once), else none (procfs: ENOENT)
 fn d_alloc_lookup(
     parent: &DentryRef,
     dir: &Inode,
     name: &[u8],
-    may_automount: bool,
+    flags: LookupBits,
 ) -> Result<DentryRef, KernelError> {
-    let found = dir.i_op().lookup_for_walk(dir, name, may_automount)?;
+    let found = dir.i_op().lookup(dir, name, flags)?;
     // Stamped before it is hashed (Linux vfat_d_version_set,
     // kernfs_set_rev before d_splice_alias)
     let d = Dentry::prealloc(parent, name)?;
@@ -427,7 +425,7 @@ fn __lookup_slow(
     }
     match lookup_dcache(parent, dir, name, flags)? {
         Some(d) => Ok(d),
-        None => d_alloc_lookup(parent, dir, name, true),
+        None => d_alloc_lookup(parent, dir, name, flags | LookupBits::AUTOMOUNT),
     }
 }
 
@@ -675,7 +673,7 @@ impl<'a> Nd<'a> {
         let m_seq = MOUNT_LOCK.read_begin();
         let r_seq = super::dentry::rename_seq_begin();
         Ok(Self {
-            me: crate::task::percpu::current(),
+            me: crate::task::current::current(),
             top: start,
             root: OnceCell::new(),
             rcu: Cell::new(rcu),
@@ -729,11 +727,9 @@ impl<'a> Nd<'a> {
         self.dir.set((dir.mode().raw(), dir.uid()));
     }
 
-    /// The caller's credentials (Linux current_cred), borrowed
-    fn cred(&self) -> &Cred {
-        // SAFETY: the current task, which changes its credentials only
-        // itself, never while it walks a path
-        unsafe { self.me.subj_cred_ref() }
+    /// The caller's credentials (Linux `current_cred`), borrowed
+    fn cred(&self) -> crate::task::CredRef<'_> {
+        self.me.cred()
     }
 
     /// The current task's fs_struct, borrowed
@@ -880,7 +876,7 @@ impl<'a> Nd<'a> {
     /// from the link stack, the link held meanwhile
     fn walk_ref(&self, mut cur: Path, w: &mut RefWalk<'_, '_>) -> Result<Path, KernelError> {
         while let Some(c) = w.next()? {
-            let dir = may_lookup(self.cred(), &cur.dentry)?;
+            let dir = may_lookup(&self.cred(), &cur.dentry)?;
             if c.last {
                 self.set_dir(&dir);
             }
@@ -993,10 +989,17 @@ impl<'a> Nd<'a> {
         // (Linux ->lookup's NULL)
         let d = match lookup_dcache(parent, dir, name, bits)? {
             Some(d) => Some(d),
-            None => match d_alloc_lookup(parent, dir, name, !create) {
-                Err(KernelError::NotFound) => None,
-                r => Some(r?),
-            },
+            None => {
+                let lflags = if create {
+                    bits
+                } else {
+                    bits | LookupBits::AUTOMOUNT
+                };
+                match d_alloc_lookup(parent, dir, name, lflags) {
+                    Err(KernelError::NotFound) => None,
+                    r => Some(r?),
+                }
+            }
         };
         // A negative one is not held while the made inode fills its name
         if let Some(d) = d.filter(|d| !d.is_negative()) {
@@ -1007,8 +1010,8 @@ impl<'a> Nd<'a> {
         };
         let _w = w?;
         let c = self.cred();
-        super::dac::may_create(c, dir)?;
-        let perm = super::dac::create_mode(c, dir, (self.mode & 0o7777) as u16);
+        super::dac::may_create(&c, dir)?;
+        let perm = super::dac::create_mode(&c, dir, (self.mode & 0o7777) as u16);
         let d = Dentry::prealloc(parent, name)?;
         // The directory's times are its filesystem's (Linux ->create)
         let inode = dir.i_op().create(dir, name, InodeMode::regular(perm))?;
@@ -1145,7 +1148,7 @@ impl<'a> Nd<'a> {
     ) -> Result<(), KernelError> {
         let inode = link.get_inode().ok_or(KernelError::NotFound)?;
         if last && let Some(d) = dir.dentry.get_inode() {
-            super::dac::may_follow_link(self.cred(), &d, &inode)?;
+            super::dac::may_follow_link(&self.cred(), &d, &inode)?;
         }
         if f.no_symlinks || link.mnt.flags() & super::mount::MNT_NOSYMFOLLOW != 0 {
             return Err(KernelError::TooManySymlinks);
@@ -1239,7 +1242,7 @@ impl<'a> Nd<'a> {
         }
         .into_parts();
         // link_path_walk: search permission before the last component too
-        may_lookup(self.cred(), &dir)?;
+        may_lookup(&self.cred(), &dir)?;
         let last = match name {
             b"." => Last::Dot,
             b".." => Last::DotDot,
@@ -1268,7 +1271,7 @@ fn next_comp(p: &[u8]) -> Option<(&[u8], &[u8])> {
 /// the task's fs root (chroot), else, for boot code with no fs yet,
 /// where "/" lands in the namespace (the rootfs, not its nullfs root)
 pub fn nd_root() -> Result<Path, KernelError> {
-    if let Some(fs) = crate::task::percpu::current_fs() {
+    if let Some(fs) = crate::task::current::current_fs() {
         return Ok(fs.get_root());
     }
     current_mnt_ns().root_path().ok_or(KernelError::NotFound)
@@ -1327,7 +1330,8 @@ pub fn create_entry(
     if !dir.mode().is_dir() {
         return Err(KernelError::NotDirectory);
     }
-    let c = crate::fs::dac::cred();
+    let me = crate::task::current::current();
+    let c = me.cred();
     // filename_create: write access first, its EROFS reported after EEXIST
     let w = p.mnt.want_write();
     let _dir_lock = dir.lock();
@@ -1362,7 +1366,8 @@ pub fn delete_entry(p: &Parent, isdir: bool) -> Result<(), KernelError> {
     let (parent, name) = (&p.dir, p.name.as_slice());
     let dir = parent.get_inode().ok_or(KernelError::NotFound)?;
     let _w = p.mnt.want_write()?;
-    let c = crate::fs::dac::cred();
+    let me = crate::task::current::current();
+    let c = me.cred();
     let _dir_lock = dir.lock();
     (|| {
         let victim = lookup_one(parent, name, LookupBits::empty())?;
@@ -1480,7 +1485,7 @@ pub fn path_start(dirfd: i32, path: &[u8], f: LookupFlags) -> Result<Dfd, Kernel
 /// ns_capable(f_cred->user_ns); hk compares values (BUGS.md) and has
 /// one user namespace.
 fn may_linkat_empty(file: &File) -> bool {
-    file.f_cred == crate::task::current_cred()
+    crate::task::with_current_cred(|c| *file.f_cred == *c)
         || crate::task::capable(crate::task::CAP_DAC_READ_SEARCH)
 }
 

@@ -26,6 +26,7 @@ use super::{DropCtx, errno_to_err, owner_upgrade, str_from_raw};
 // ============================================================================
 
 struct ModCharDev {
+    #[expect(dead_code, reason = "returned by CharDevice::name")]
     name: String,
     ops: HkCharDevOps,
     /// Placed last so `ops.drop_ctx` runs before `Arc<Module>` drops (keeping `.ko` mapped
@@ -240,9 +241,15 @@ impl FileOps for ModCharFileOps {
         }
     }
 
-    fn can_poll(&self, file: &File) -> bool {
-        file.private_ref::<ModCharFile>()
+    fn f_mode(&self, file: &File) -> crate::fs::FMode {
+        if file
+            .private_ref::<ModCharFile>()
             .is_some_and(|st| st.cdev.ops.can_poll)
+        {
+            crate::fs::FMode::CAN_POLL
+        } else {
+            crate::fs::FMode::empty()
+        }
     }
 }
 

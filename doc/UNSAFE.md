@@ -56,7 +56,7 @@ abstraction instead, and the callers stay safe. The usual wrapper shapes are:
 | RCU callback head `RcuHead` / `HasRcuHead`, `call_rcu` (`sync/rcu.rs`, Linux rcu_head) | embedded queue node, claimed once |
 | slab RCU head `Page::slab_rcu_head` / `slab_rcu_end` (`mm/page.rs`, Linux struct slab's rcu_head in a union with slab_list, freelist and counters) | `RcuHead` over struct page fields dead once the slab is off its lists (layout const-asserted; a head has no uninitialized byte), zeroed back by its callback |
 | RCU pointers `RcuArc`, `RcuLockedArc` (nullable, writers proven by a `UniqueOwner`), `RcuOnceArc` (nullable, set and taken by atomic exchange), `RcuPtr` (no ownership, unsafe read) (`sync/rcu.rs`, Linux `__rcu`) | published pointer, old version released after a grace period |
-| dentry reference `DentryRef` (`fs/dentry.rs`, Linux dget/dput on d_lockref), mount reference `MountRef` (`fs/mntput.rs`, Linux mntget/mntput on mnt_pcp) | counted pointer, last put deferred (RCU free, queued teardown) |
+| dentry reference `DentryRef` (`fs/dentry.rs`, Linux dget/dput on d_lockref), mount reference `MountRef` (`fs/mount/mntput.rs`, Linux mntget/mntput on mnt_pcp) | counted pointer, last put deferred (RCU free, queued teardown) |
 | repeated deferred put `RcuPuts` / `HasRcuPuts`, `put_rcu` (`sync/rcu.rs`) | embedded counted queue node |
 | RCU-readable dentry name `DNameSlot` over `ExternalName` (`fs/name.rs`, Linux d_name over d_shortname / external_name) | atomics a reader may see torn, never out of bounds; a replaced long block released after a grace period (`put_rcu`) |
 | buffer head reference `BhRef` (`fs/pageio/buffer.rs`, Linux get_bh/brelse); a page's buffer ring reached under its page lock or `i_private_lock` (`folio_buffers`, unsafe: the caller holds one) | counted pointer: a buffer is freed only by `try_to_free_buffers`, under both locks, with no buffer of its ring referenced, dirty or locked |
@@ -205,7 +205,7 @@ put evicts and tears down through the raw pointer (`iput_final` ->
 `Inode` has no `Drop` and no drop glue; each field with drop glue is
 `ManuallyDrop`, dropped through its raw-pointer place by
 `destroy_inode` (or by `i_callback`, for what an RCU reader may read:
-`i_link`, `i_private_rcu`), so a reader, which reads only atomics,
+`i_link`, `i_private`), so a reader, which reads only atomics,
 `ino`, `i_op` and other fields with no drop glue, never sees a byte it
 reads written before the free. Compile-time checks name every field
 (an exhaustive pattern, no `..`): `no_glue` asserts `needs_drop` false

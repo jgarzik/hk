@@ -9,13 +9,14 @@
 //! work item sends the SIGIO of a write wakeup that came from a TX
 //! interrupt (`Tty::write_wakeup`).
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 
 use super::{Tty, n_tty};
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{self, SYSTEM_WQ, Work};
 use crate::util::error::KernelError;
-use crate::util::kalloc::{arc_nofail, try_arc};
+use crate::util::kalloc::{try_arc, try_box_array};
 
 /// Flip ring size; input beyond it (the line discipline full, or the
 /// worker not yet run) is dropped
@@ -25,34 +26,21 @@ const FLIP_SIZE: usize = 1024;
 /// `lookahead_bufs` drain up to a full `FLIP_SIZE` burst in one
 /// `n_tty::receive_buf` call without placing 1 KiB on the kernel stack.
 pub struct DrainBuf {
-    buf: [u8; FLIP_SIZE],
+    buf: Box<[u8; FLIP_SIZE]>,
 }
 
 impl DrainBuf {
-    pub const fn new() -> Self {
-        Self {
-            buf: [0; FLIP_SIZE],
-        }
-    }
-
-    /// Initialize a `DrainBuf` in place at `p` without putting 1 KiB on the stack.
-    ///
-    /// # Safety
-    /// `p` must be valid for writes and unshared.
-    pub unsafe fn init_at(p: *mut Self) {
-        let _ = |d: &Self| {
-            let Self { buf: _ } = d;
-        };
-        // SAFETY: `DrainBuf` is a plain `[u8; FLIP_SIZE]`.
-        unsafe {
-            core::ptr::write_bytes(p, 0, 1);
-        }
+    /// Allocate a zeroed `DrainBuf` directly on the heap.
+    pub fn try_new() -> Result<Self, KernelError> {
+        Ok(Self {
+            buf: try_box_array(|| 0u8)?,
+        })
     }
 }
 
 /// A tty's received bytes not yet given to the line discipline
 pub struct Flip {
-    buf: [u8; FLIP_SIZE],
+    buf: Box<[u8; FLIP_SIZE]>,
     head: usize,
     len: usize,
     /// Bytes from `head` whose flow control characters the line
@@ -61,32 +49,14 @@ pub struct Flip {
 }
 
 impl Flip {
-    pub const fn new() -> Self {
-        Self {
-            buf: [0; FLIP_SIZE],
+    /// Allocate a zeroed `Flip` ring directly on the heap.
+    pub fn try_new() -> Result<Self, KernelError> {
+        Ok(Self {
+            buf: try_box_array(|| 0u8)?,
             head: 0,
             len: 0,
             lookahead: 0,
-        }
-    }
-
-    /// Initialize a `Flip` in place at `p` without putting 1 KiB on the stack.
-    ///
-    /// # Safety
-    /// `p` must be valid for writes and unshared.
-    pub unsafe fn init_at(p: *mut Self) {
-        let _ = |f: &Self| {
-            let Self {
-                buf: _,
-                head: _,
-                len: _,
-                lookahead: _,
-            } = f;
-        };
-        // SAFETY: all fields of `Flip` are integers / `[u8; FLIP_SIZE]`.
-        unsafe {
-            core::ptr::write_bytes(p, 0, 1);
-        }
+        })
     }
 
     fn insert(&mut self, bytes: &[u8]) {
@@ -159,10 +129,9 @@ pub fn flush_work(tty: &Tty) {
     }
 }
 
-/// Initialize the per-port flip work item for a dynamically allocated tty
-/// (Unix98 pty master/slave). Captures only a `Weak<Tty>` so dropping the
-/// tty never leaks or forms a reference cycle.
-pub fn register_dyn(tty: &Arc<Tty>) -> Result<(), KernelError> {
+/// Initialize the per-port flip work item for a tty. Captures only a
+/// `Weak<Tty>` so dropping the tty never leaks or forms a reference cycle.
+pub fn register(tty: &Arc<Tty>) -> Result<(), KernelError> {
     let weak = Arc::downgrade(tty);
     let work = try_arc(IrqSpinlock::new(Work::try_new(move || {
         let Some(tty) = weak.upgrade() else {
@@ -170,7 +139,7 @@ pub fn register_dyn(tty: &Arc<Tty>) -> Result<(), KernelError> {
         };
         tty.deferred_hangup();
         tty.deferred_wakeup();
-        if flush_to_ldisc(&tty) {
+        if flush_to_ldisc(&tty) && tty.pty().is_some() {
             tty.driver.unthrottle(&tty);
         }
     })?))?;
@@ -228,7 +197,7 @@ fn flush_to_ldisc(tty: &Tty) -> bool {
     // splitting writes >256 B across premature read_wait wakeups.
     let mut drain = tty.buf_lock.lock();
     loop {
-        let n = tty.flip.lock().peek(&mut drain.buf);
+        let n = tty.flip.lock().peek(&mut *drain.buf);
         if n == 0 {
             return consumed;
         }
@@ -240,7 +209,7 @@ fn flush_to_ldisc(tty: &Tty) -> bool {
         if taken < n {
             // The line discipline is full: a read kicks it on; flow
             // control in what waits acts now (Linux lookahead_bufs)
-            lookahead_bufs(tty, &mut drain.buf);
+            lookahead_bufs(tty, &mut *drain.buf);
             return consumed;
         }
     }
@@ -289,20 +258,4 @@ pub fn kick_wakeup(tty: &Tty) {
 /// status check (`Tty::carrier_lost`): its flip work runs `hangup(false)`
 pub fn kick_hangup(tty: &Tty) {
     schedule(tty);
-}
-
-/// Initialize per-port flip work items for all static serial ttys.
-pub fn init() {
-    for &tty in super::all() {
-        tty.flip_work.call_once(|| {
-            arc_nofail(IrqSpinlock::new(Work::new(move || {
-                tty.deferred_hangup();
-                tty.deferred_wakeup();
-                let _ = flush_to_ldisc(tty);
-            })))
-        });
-        if !flip_empty(tty) || tty.has_wakeup_due() || tty.has_hangup_due() {
-            schedule(tty);
-        }
-    }
 }

@@ -1,8 +1,8 @@
-//! x86-64 TLB primitives for `mm::tlb` (Linux arch/x86/include/asm/tlbflush.h)
+//! x86-64 TLB primitives for `mm::pgtable::tlb` (Linux arch/x86/include/asm/tlbflush.h)
 //!
 //! No PCID and no global pages (CR4.PGE clear): a CR3 write drops every
 //! translation of this CPU, user and kernel, and paging-structure
-//! caches with them. Other CPUs are only reached by IPI (`mm::tlb`
+//! caches with them. Other CPUs are only reached by IPI (`mm::pgtable::tlb`
 //! shootdown): the hardware broadcasts nothing.
 
 /// Per-address-space arch state: none without PCID
@@ -65,4 +65,47 @@ pub fn flush_kernel_range(_start: u64, _end: u64) -> bool {
 pub unsafe fn load_mm(root: u64, _ctx: Option<&ArchCtx>) {
     // SAFETY: per the caller
     unsafe { core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
+}
+
+impl crate::arch::TlbOps for super::X86_64Arch {
+    type ArchCtx = ArchCtx;
+
+    const FLUSH_CEILING: u64 = FLUSH_CEILING;
+
+    #[inline]
+    fn new_ctx() -> Self::ArchCtx {
+        ArchCtx::new()
+    }
+
+    #[inline]
+    fn local_flush_one(va: u64) {
+        local_flush_one(va);
+    }
+
+    #[inline]
+    fn local_flush_all() {
+        local_flush_all();
+    }
+
+    #[inline]
+    fn flush_mm_range(
+        ctx: &Self::ArchCtx,
+        start: u64,
+        end: u64,
+        shift: u32,
+        freed_tables: bool,
+    ) -> bool {
+        flush_mm_range(ctx, start, end, shift, freed_tables)
+    }
+
+    #[inline]
+    fn flush_kernel_range(start: u64, end: u64) -> bool {
+        flush_kernel_range(start, end)
+    }
+
+    #[inline]
+    unsafe fn load_mm(root: u64, ctx: Option<&Self::ArchCtx>) {
+        // SAFETY: forwarded from caller.
+        unsafe { load_mm(root, ctx) };
+    }
 }

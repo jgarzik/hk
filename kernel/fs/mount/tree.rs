@@ -7,9 +7,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
+use super::mntput::MNT_NS_INTERNAL;
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryRef};
-use crate::fs::mntput::MNT_NS_INTERNAL;
 use crate::fs::path_ref::Path;
 use crate::fs::superblock::{FsContext, SbActive, SuperBlock, vfs_get_tree};
 use crate::sync::rcu::RcuReadGuard;
@@ -31,20 +31,20 @@ pub(super) static KNULLFS_FILE: spin::Once<MountRef> = spin::Once::new();
 /// mount of it on its regular file (id 4, Linux 7.4 knullfs_file), the
 /// stand-ins a cover shows. Returns the rootfs.
 pub fn init_mount_tree() -> Result<MountRef, KernelError> {
-    let nullfs = &crate::fs::nullfs::NULLFS_TYPE;
+    let nullfs = &crate::fs::filesystems::nullfs::NULLFS_TYPE;
     let null = attach(
         vfs_get_tree(&FsContext::new(nullfs, b""))?.unlock(),
         None,
         0,
         b"nullfs".as_slice().into(),
     )?;
-    let rootfs_type = &crate::fs::ramfs::tmpfs::ROOTFS_TYPE;
+    let rootfs_type = &crate::fs::filesystems::ramfs::tmpfs::ROOTFS_TYPE;
     let sb = vfs_get_tree(&FsContext::new(rootfs_type, b""))?.unlock();
     let on = Path::new(null.clone(), null.root.clone());
     let rootfs = attach(sb, Some(on), 0, b"rootfs".as_slice().into())?;
     let ksb = vfs_get_tree(&FsContext::new(nullfs, b""))?.unlock();
     let root = ksb.get_root().ok_or(KernelError::InvalidArgument)?;
-    let file = crate::fs::nullfs::new_file(&ksb)?;
+    let file = crate::fs::filesystems::nullfs::new_file(&ksb)?;
     let k = Mount::alloc(ksb.clone(), root, MNT_READONLY, b"nullfs".as_slice().into())?;
     k.set_internal();
     crate::fs::fsstruct::kthread_fs_init(k.clone());
@@ -67,7 +67,7 @@ pub fn attach(
     mnt_flags: u32,
     devname: crate::fs::name::FileName,
 ) -> Result<MountRef, KernelError> {
-    let root = sb.get_root().ok_or(KernelError::InvalidArgument)?;
+    let root = sb.s_op.mount_root(&sb)?;
     let mount = Mount::alloc(sb, root, mnt_flags, devname)?;
     let mnt_ns = crate::ns::current_mnt_ns();
     if let Some(mp) = mountpoint {
@@ -110,14 +110,14 @@ pub fn mount_too_revealing(sb: &SuperBlock, mnt_flags: &mut u32) -> bool {
 /// restrictive than `new` in its locked read-only and atime flags, and
 /// no locked submount covering anything but a permanently empty
 /// directory; `new` takes its locked flags. Under NAMESPACE_SEM read.
-fn mnt_already_visible(ns: &crate::ns::MntNamespace, sb: &SuperBlock, new: &mut u32) -> bool {
+fn mnt_already_visible(ns: &super::MntNamespace, sb: &SuperBlock, new: &mut u32) -> bool {
     let Some(root) = ns.get_root() else {
         return false;
     };
     let g = namespace_read();
     let flags = *new;
     let found = walk(&root, &*g).find_map(|m| {
-        if !core::ptr::eq(m.sb.fs_type, sb.fs_type) {
+        if !m.sb.fs_type.ptr_eq(&sb.fs_type) {
             return None;
         }
         if !m
@@ -196,7 +196,7 @@ fn clone_mnt(ns: &mut NsTree, m: &Mount, root: DentryRef, flag: u32) -> MountRef
         m.devname.clone(),
     );
     c.inherit_t_flags(m);
-    crate::fs::pnode::clone_links(ns, m, &c, flag);
+    crate::fs::mount::pnode::clone_links(ns, m, &c, flag);
     c
 }
 
@@ -227,7 +227,7 @@ pub(in crate::fs) struct CopyEnt {
 /// caller's (Linux mnt_ns_loop): mounting it in the caller's namespace
 /// could make a reference loop (a namespace whose tree holds itself)
 pub fn mnt_ns_loop(d: &Dentry) -> bool {
-    crate::fs::pseudo::nsfs::mnt_ns_from_dentry(d)
+    crate::fs::filesystems::pseudo::nsfs::mnt_ns_from_dentry(d)
         .is_some_and(|m| crate::ns::current_mnt_ns().id() >= m.id())
 }
 
@@ -249,7 +249,8 @@ pub(in crate::fs) fn copy_plan(
     root: &DentryRef,
     ns_files: bool,
 ) -> Result<Vec<CopyEnt>, KernelError> {
-    let is_ns_file = |d: &Dentry| !ns_files && crate::fs::pseudo::nsfs::is_mnt_ns_file(d);
+    let is_ns_file =
+        |d: &Dentry| !ns_files && crate::fs::filesystems::pseudo::nsfs::is_mnt_ns_file(d);
     if is_ns_file(root) {
         return Err(KernelError::InvalidArgument);
     }
@@ -350,7 +351,7 @@ pub(super) fn has_locked_children(ns: &NsTree, m: &Mount, d: &DentryRef) -> bool
 /// The tree at `p` may be copied by the caller (Linux may_copy_tree):
 /// it is in the caller's namespace, or is a namespace file
 pub(super) fn may_copy_tree(p: &Path) -> bool {
-    check_mnt(&p.mnt) || crate::fs::pseudo::nsfs::ns_of_dentry(&p.dentry).is_some()
+    check_mnt(&p.mnt) || crate::fs::filesystems::pseudo::nsfs::ns_of_dentry(&p.dentry).is_some()
 }
 
 /// Bind `old` (with its submounts if `rec`) on `mp` (Linux do_loopback,
@@ -523,10 +524,10 @@ pub(super) fn graft(ns: &mut NsTree, t: MountRef, at: &Path) -> Result<(), Kerne
     let top_root = topmost_overmount(&source, &*ns).root.clone();
     let root = get_mountpoint(&top_root);
     let dest = get_mountpoint(&at.dentry);
-    let shared = crate::fs::pnode::is_shared(ns, &at.mnt);
+    let shared = crate::fs::mount::pnode::is_shared(ns, &at.mnt);
     let ids = if shared {
         may_propagate(ns, &source, at)
-            .and_then(|()| crate::fs::pnode::invent_group_ids(ns, &source, true))
+            .and_then(|()| crate::fs::mount::pnode::invent_group_ids(ns, &source, true))
     } else {
         Ok(())
     };
@@ -535,7 +536,7 @@ pub(super) fn graft(ns: &mut NsTree, t: MountRef, at: &Path) -> Result<(), Kerne
         return Err(e);
     }
     let copies = if shared {
-        crate::fs::pnode::propagate_mnt(ns, &at.mnt, dest.mp(), &source)
+        crate::fs::mount::pnode::propagate_mnt(ns, &at.mnt, dest.mp(), &source)
     } else {
         Vec::new()
     };
@@ -563,7 +564,7 @@ pub(super) fn graft(ns: &mut NsTree, t: MountRef, at: &Path) -> Result<(), Kerne
 /// any copy is made, its top is no mount namespace file (EINVAL) and
 /// no locked submount is one (EPERM); what is not copied is left out
 pub(super) fn may_propagate(ns: &NsTree, t: &MountRef, at: &Path) -> Result<(), KernelError> {
-    if !crate::fs::pnode::propagates(ns, &at.mnt, &at.dentry) {
+    if !crate::fs::mount::pnode::propagates(ns, &at.mnt, &at.dentry) {
         return Ok(());
     }
     copy_plan(ns, t, &t.root, false).map(drop)
@@ -586,7 +587,7 @@ fn commit_one(ns: &mut NsTree, child: MountRef, is_source: bool, root_mp: MpPtr,
     // Propagated into a namespace of another user namespace (Linux:
     // its parent's mnt_ns->user_ns not the destination's)
     let pns = child.parent_in(&*ns).map_or(0, Mount::ns);
-    if pns != dest_ns && !crate::ns::mnt_ns_same_owner(pns, dest_ns) {
+    if pns != dest_ns && !super::mnt_ns_same_owner(pns, dest_ns) {
         lock_mnt_tree(ns, &child);
     }
     let q = {
@@ -768,7 +769,7 @@ pub fn do_move(old: &Path, mp: &Path) -> Result<(), KernelError> {
     }
     let mut l = lock_mount(mp)?;
     let (ns, mp): (&mut NsTree, _) = (&mut l.ns, &l.at);
-    let shared = |m: &Mount| crate::fs::pnode::is_shared(ns, m);
+    let shared = |m: &Mount| crate::fs::mount::pnode::is_shared(ns, m);
     let parent = old.mnt.get_parent(&*ns);
     if !check_mnt(&old.mnt)
         || parent.is_none()
@@ -790,9 +791,9 @@ pub fn do_move(old: &Path, mp: &Path) -> Result<(), KernelError> {
     // What propagation refuses, and peer groups, before anything moves
     // (Linux attach_recursive_mnt's propagate_mnt and invent_group_ids
     // precede the detach), so the graft cannot fail
-    if crate::fs::pnode::is_shared(ns, &mp.mnt) {
+    if crate::fs::mount::pnode::is_shared(ns, &mp.mnt) {
         may_propagate(ns, &old.mnt, mp)?;
-        crate::fs::pnode::invent_group_ids(ns, &old.mnt, true)?;
+        crate::fs::mount::pnode::invent_group_ids(ns, &old.mnt, true)?;
     }
     // It has a parent (checked above): it moves with its tree reference
     let Some(t) = detach_mnt(ns, &old.mnt) else {
@@ -807,7 +808,7 @@ pub fn do_move(old: &Path, mp: &Path) -> Result<(), KernelError> {
 /// `put_old`, reachable from `new`. Every task rooted or standing at
 /// the old root follows (chroot_fs_refs).
 pub fn do_pivot_root(new: &Path, put_old: &Path) -> Result<(), KernelError> {
-    let root = crate::task::percpu::current_fs()
+    let root = crate::task::current::current_fs()
         .ok_or(KernelError::InvalidArgument)?
         .get_root();
     let mut l = lock_mount(put_old)?;
@@ -819,7 +820,8 @@ pub fn do_pivot_root(new: &Path, put_old: &Path) -> Result<(), KernelError> {
     }
     // Nothing moves under a shared mount here without propagating
     // (Linux: put_old's mount, new's parent, root's parent not shared)
-    let shared = |m: Option<MountRef>| m.is_some_and(|m| crate::fs::pnode::is_shared(ns, &m));
+    let shared =
+        |m: Option<MountRef>| m.is_some_and(|m| crate::fs::mount::pnode::is_shared(ns, &m));
     if shared(Some(put_old.mnt.clone()))
         || shared(new.mnt.get_parent(&*ns))
         || shared(root.mnt.get_parent(&*ns))

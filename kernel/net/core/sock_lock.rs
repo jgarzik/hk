@@ -32,14 +32,14 @@ use core::ops::{Deref, DerefMut};
 
 use crate::net::skb::{SkBuff, SkbHead};
 use crate::sync::lockdep::{self, Class};
-use crate::sync::spin::{Mutex, MutexGuard};
 use crate::sync::waitqueue::{Relock, WaitQueue};
+use crate::sync::{Spinlock, SpinlockGuard};
 use crate::util::scope::ScopeGuard;
 
 /// Construct `SockLock`'s internal spinlock `slock` with a dedicated
 /// lockdep class distinct from the sleeping owner class.
-fn new_slock() -> Mutex<Slock> {
-    Mutex::new(Slock {
+fn new_slock() -> Spinlock<Slock> {
+    Spinlock::new(Slock {
         owned: false,
         backlog: SkbHead::new(),
         len: 0,
@@ -88,7 +88,7 @@ struct Slock {
 pub struct SockLock<T> {
     /// Lockdep class of the sleeping owner level (caller of `SockLock::new`).
     class: Class,
-    slock: Mutex<Slock>,
+    slock: Spinlock<Slock>,
     /// Lockers waiting for the owner (Linux sk_lock.wq)
     wq: WaitQueue,
     data: UnsafeCell<T>,
@@ -157,7 +157,7 @@ impl<T> SockLock<T> {
     /// # Safety
     /// - The caller owns the lock (a `SockGuard` that set `owned`) and
     ///   holds no borrow of `data`.
-    unsafe fn drain<H: SockHooks<T>>(&self, hooks: &H) -> MutexGuard<'_, Slock> {
+    unsafe fn drain<H: SockHooks<T>>(&self, hooks: &H) -> SpinlockGuard<'_, Slock> {
         let mut s = self.slock.lock();
         let mut nb = 0u32;
         while !s.backlog.is_empty() {
@@ -169,7 +169,7 @@ impl<T> SockLock<T> {
                 hooks.backlog_rcv(unsafe { &mut *self.data.get() }, skb);
                 nb = nb.wrapping_add(1);
                 if nb & 15 == 0 {
-                    crate::task::percpu::cond_resched();
+                    crate::task::sched::cond_resched();
                 }
             }
             s = self.slock.lock();
@@ -205,10 +205,6 @@ impl<T> SockLock<T> {
             s: self.slock.lock(),
             data: &self.data,
         }
-    }
-
-    pub fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
     }
 }
 
@@ -286,16 +282,11 @@ impl<T, H: SockHooks<T>> Drop for SockGuard<'_, T, H> {
 /// `slock` held (Linux bh_lock_sock)
 #[must_use]
 pub struct BhGuard<'a, T> {
-    s: MutexGuard<'a, Slock>,
+    s: SpinlockGuard<'a, Slock>,
     data: &'a UnsafeCell<T>,
 }
 
 impl<T> BhGuard<'_, T> {
-    /// Linux sock_owned_by_user
-    pub fn owned(&self) -> bool {
-        self.s.owned
-    }
-
     /// The protected state, unless an owner has it
     pub fn get(&mut self) -> Option<&mut T> {
         if self.s.owned {

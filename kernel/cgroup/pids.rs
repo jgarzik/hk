@@ -22,7 +22,7 @@ use crate::task::Pid;
 use crate::util::error::KernelError;
 
 use super::CgroupSubsysState;
-use super::subsys::{CgroupSubsysOps, ControlFile, ControllerType, CssPrivate};
+use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
 
 /// Sentinel value for unlimited pids
 pub const PIDS_MAX_UNLIMITED: u64 = u64::MAX;
@@ -140,10 +140,6 @@ impl PidsState {
 }
 
 impl CssPrivate for PidsState {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
@@ -153,10 +149,6 @@ impl CssPrivate for PidsState {
 pub struct PidsController;
 
 impl CgroupSubsysOps for PidsController {
-    fn controller_type(&self) -> ControllerType {
-        ControllerType::Pids
-    }
-
     fn css_alloc(
         &self,
         parent_css: Option<&Arc<CgroupSubsysState>>,

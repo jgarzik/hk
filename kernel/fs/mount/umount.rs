@@ -57,7 +57,7 @@ pub fn do_umount(mount: MountRef, flags: i32) -> Result<(), KernelError> {
         return Err(KernelError::InvalidArgument);
     }
     let detach = flags & MNT_DETACH != 0;
-    let is_root = crate::task::percpu::current_fs()
+    let is_root = crate::task::current::current_fs()
         .is_some_and(|fs| MountRef::ptr_eq(&fs.get_root().mnt, &mount));
     if flags & MNT_EXPIRE != 0 {
         if is_root || flags & (MNT_FORCE | MNT_DETACH) != 0 {
@@ -97,7 +97,7 @@ pub fn do_umount(mount: MountRef, flags: i32) -> Result<(), KernelError> {
         if detach {
             umount_tree(&mut ns, &mut ml, &mount, UMOUNT_PROPAGATE);
         } else {
-            if crate::fs::pnode::propagate_mount_busy(&ns, &mut ml, &mount, UMOUNT_REFS) {
+            if crate::fs::mount::pnode::propagate_mount_busy(&ns, &mut ml, &mount, UMOUNT_REFS) {
                 return Err(KernelError::Busy);
             }
             umount_tree(&mut ns, &mut ml, &mount, UMOUNT_PROPAGATE | UMOUNT_SYNC);
@@ -142,7 +142,7 @@ pub fn put_mnt_ns(root: MountRef) {
 /// be put by the exact path before).
 pub(super) fn umount_tree(ns: &mut NsTree, ml: &mut MntHash, mnt: &Mount, how: u32) {
     if how & UMOUNT_PROPAGATE != 0 {
-        crate::fs::pnode::propagate_mount_unlock(ns, ml, mnt);
+        crate::fs::mount::pnode::propagate_mount_unlock(ns, ml, mnt);
     }
     // Gather the mounts to umount
     let mut set = UmountList::new();
@@ -162,9 +162,9 @@ pub(super) fn umount_tree(ns: &mut NsTree, ml: &mut MntHash, mnt: &Mount, how: u
     }
     // Add propagated mounts to the set
     if how & UMOUNT_PROPAGATE != 0 {
-        crate::fs::pnode::propagate_umount(ns, ml, &mut set);
+        crate::fs::mount::pnode::propagate_umount(ns, ml, &mut set);
     }
-    crate::fs::pnode::bulk_make_private(ns, &set);
+    crate::fs::mount::pnode::bulk_make_private(ns, &set);
     while let Some(p) = set.pop_front() {
         ns.touch_cur(ml, p.ns());
         p.set_ns(0);

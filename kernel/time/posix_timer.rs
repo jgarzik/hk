@@ -26,81 +26,23 @@
 
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
-use crate::util::pod::FromBytes;
 use crate::util::rbtree::{RbTree, RbTreeNode, RbTreeNodeReservation};
 use alloc::sync::Arc;
 use core::pin::Pin;
 
 use crate::signal::{PidType, SIGALRM, SigQueue, Signal};
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::task::{Task, Tid};
 use crate::time::hrtimer::{HrClock, HrTimer};
 use crate::time::time_syscall::CLOCK_REALTIME;
-use crate::time::timerfd::ITimerSpec;
+use crate::time::uapi::{ITimerSpec, ITimerVal, SigEvent, sigev_notify};
 use alloc::boxed::Box;
-
-/// POSIX timer notification types (matches Linux)
-pub mod sigev_notify {
-    /// Notify via signal (default)
-    pub const SIGEV_SIGNAL: i32 = 0;
-    /// No notification
-    pub const SIGEV_NONE: i32 = 1;
-    /// Notify via thread (not supported)
-    pub const SIGEV_THREAD: i32 = 2;
-    /// Signal specific thread
-    pub const SIGEV_THREAD_ID: i32 = 4;
-}
 
 /// timer_settime flags
 pub mod timer_flags {
     /// Use absolute time
     pub const TIMER_ABSTIME: i32 = 1;
-}
-
-/// struct sigevent (Linux ABI compatible)
-///
-/// Note: Linux sigevent is 64 bytes with padding. We use the minimal
-/// fields needed for timer notification.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SigEvent {
-    /// Data passed with notification (union sigval: an int or a
-    /// pointer, its 8 bytes)
-    pub sigev_value: u64,
-    /// Signal number (for SIGEV_SIGNAL)
-    pub sigev_signo: i32,
-    /// Notification method (SIGEV_SIGNAL, SIGEV_NONE, etc.)
-    pub sigev_notify: i32,
-    /// Thread ID for SIGEV_THREAD_ID (union with sigev_notify_function/attributes)
-    pub sigev_notify_thread_id: i32,
-    /// Padding to match Linux sigevent size (64 bytes)
-    pub _pad: [i32; 11],
-}
-crate::pod!(SigEvent {
-    sigev_value,
-    sigev_signo,
-    sigev_notify,
-    sigev_notify_thread_id,
-    _pad
-});
-
-impl SigEvent {
-    /// Its signal: None for 0 or a number no signal has (a SIGEV_NONE
-    /// timer's, unchecked by timer_create)
-    pub fn signal(&self) -> Option<Signal> {
-        Signal::from_int(self.sigev_signo)
-    }
-}
-
-impl Default for SigEvent {
-    fn default() -> Self {
-        Self {
-            sigev_signo: i32::from(SIGALRM),
-            sigev_notify: sigev_notify::SIGEV_SIGNAL,
-            ..FromBytes::zeroed()
-        }
-    }
 }
 
 /// timer_t type (opaque timer ID)
@@ -182,7 +124,7 @@ pub struct PosixTimer {
     pid_type: PidType,
     /// Its preallocated signal entry while not queued (Linux sigq,
     /// SIGQUEUE_PREALLOC): spin leaf, thread context
-    sigq: Mutex<Option<Box<SigQueue>>>,
+    sigq: Spinlock<Option<Box<SigQueue>>>,
     /// Notification settings
     sigevent: SigEvent,
     /// Inner state protected by IRQ spinlock
@@ -233,7 +175,7 @@ impl PosixTimer {
             clockid,
             target: None,
             pid_type: PidType::Tgid,
-            sigq: Mutex::new(None),
+            sigq: Spinlock::new(None),
             sigevent,
             inner: IrqSpinlock::new(PosixTimerInner::new()),
             timer: HrTimer::new(fire, 0),
@@ -276,7 +218,7 @@ impl PosixTimer {
         };
         let nr = match pid_type {
             PidType::Pid => owner_tid,
-            PidType::Tgid | PidType::Pgid => crate::task::percpu::current_pid(),
+            PidType::Tgid | PidType::Pgid => crate::task::current::current_pid(),
         };
         let target = u32::try_from(nr)
             .ok()
@@ -286,7 +228,7 @@ impl PosixTimer {
             clockid,
             target,
             pid_type,
-            sigq: Mutex::new(None),
+            sigq: Spinlock::new(None),
             sigevent,
             inner: IrqSpinlock::new(PosixTimerInner::new()),
             timer: HrTimer::new(posix_timer_fire, 0),
@@ -394,7 +336,7 @@ impl PosixTimer {
     /// Get current timer value
     pub fn gettime(&self) -> ITimerSpec {
         if let Some(c) = self.cpu {
-            let now = crate::time::cpu_timer::sample_now(c, crate::task::percpu::current_pid());
+            let now = crate::time::cpu_timer::sample_now(c, crate::task::current::current_pid());
             let mut inner = self.inner.lock();
             return cpu_value(&mut inner, now.unwrap_or(0));
         }
@@ -413,7 +355,7 @@ impl PosixTimer {
     ) -> Result<ITimerSpec, KernelError> {
         // The clock's value, before `inner` (it may take TASKLIST)
         let now =
-            crate::time::cpu_timer::sample_now(c, crate::task::percpu::current_pid()).unwrap_or(0);
+            crate::time::cpu_timer::sample_now(c, crate::task::current::current_pid()).unwrap_or(0);
         let mut inner = self.inner.lock();
         if inner.deleted {
             return Err(KernelError::InvalidArgument);
@@ -528,7 +470,7 @@ impl PosixTimer {
         self.target
             .as_ref()
             .and_then(|p| p.task(&g))
-            .is_some_and(|t| t.pid == crate::task::percpu::current_pid())
+            .is_some_and(|t| t.pid == crate::task::current::current_pid())
     }
 
     /// Its expiry sends a signal
@@ -575,7 +517,7 @@ impl PosixTimer {
         // and a run-queue lock: LOCKING.md, CPU-time timers)
         let cpu_now = self
             .cpu
-            .map(|c| crate::time::cpu_timer::sample_now(c, crate::task::percpu::current_pid()));
+            .map(|c| crate::time::cpu_timer::sample_now(c, crate::task::current::current_pid()));
         let (rearm, value) = {
             let mut i = self.inner.lock();
             if i.signal_seq != i.sigqueue_seq {
@@ -982,7 +924,7 @@ impl PosixTimerRegistry {
 
 /// The timer a removed node held (freeing the node: no lock held)
 fn node_timer(n: TimerOut) -> Option<Arc<PosixTimer>> {
-    n.to_key_value().1
+    n.into_key_value().1
 }
 
 /// Delete every timer of `tree` (no lock held), then free it
@@ -1161,7 +1103,7 @@ fn make_timer(
 /// threads (pid 0, its own pid or tid; a thread clock any thread of its
 /// group)
 fn own_cpu_clock(clockid: i32) -> Option<crate::time::cpu_timer::CpuClock> {
-    use crate::task::percpu::{current_pid, current_tid};
+    use crate::task::current::{current_pid, current_tid};
     let crate::time::time_syscall::PosixClock::Cpu { pid, thread, which } =
         crate::time::time_syscall::PosixClock::decode(clockid)?
     else {
@@ -1194,11 +1136,11 @@ fn own_cpu_clock(clockid: i32) -> Option<crate::time::cpu_timer::CpuClock> {
 /// that clock (TIMER_ABSTIME) or that much more. On a signal, the time
 /// left is returned with the error (a relative sleep reports it).
 pub fn cpu_nanosleep(clockid: i32, abs: bool, value_ns: u64) -> Result<(), (KernelErrorT, u64)> {
-    use crate::task::percpu::current_pid;
+    use crate::task::current::current_pid;
     let Some(c) = own_cpu_clock(clockid).filter(|c| c.thread.is_none()) else {
         return Err((crate::util::error::KernelError::InvalidArgument, 0));
     };
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let tid = me.tid();
     let sev = SigEvent {
         sigev_notify: sigev_notify::SIGEV_NONE,
@@ -1275,7 +1217,7 @@ pub fn exec_timers(sig: &crate::signal::SignalStruct) {
 // Syscall implementations
 // =============================================================================
 
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 
@@ -1287,11 +1229,7 @@ pub fn sys_timer_create(
     timerid: UserPtr<TimerT>,
 ) -> KernelResult<()> {
     let me = current();
-    let sigevent = if sevp.is_null() {
-        None
-    } else {
-        Some(sevp.read()?)
-    };
+    let sigevent = SigEvent::read_user_opt(sevp)?;
     create_posix_timer(&me, clockid, sigevent, timerid)
 }
 
@@ -1306,11 +1244,9 @@ pub fn sys_timer_settime(
         return Err(KernelError::InvalidArgument);
     }
     let timer = user_timer(&current(), timerid).ok_or(KernelError::InvalidArgument)?;
-    let new_spec = new_value.read()?;
+    let new_spec = ITimerSpec::read_user(new_value)?;
     // Linux itimerspec64_valid: negative or unnormalized values -> EINVAL
-    if !new_spec.is_valid() {
-        return Err(KernelError::InvalidArgument);
-    }
+    new_spec.validate()?;
 
     // A thread CPU clock whose thread is gone: ESRCH (Linux
     // posix_cpu_timer_set finds no task, under RCU)
@@ -1447,56 +1383,11 @@ fn it_real_fn(t: &HrTimer) {
     }
 }
 
-/// struct itimerval
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct ITimerVal {
-    pub it_interval: crate::time::time_syscall::Timeval,
-    pub it_value: crate::time::time_syscall::Timeval,
-}
-crate::pod!(ITimerVal {
-    it_interval,
-    it_value
-});
-
 /// `f` on the current process's itimer `which` (a valid one); None for
 /// a task with no SignalStruct (never a syscall's caller)
 fn with_itimer<R>(which: i32, f: impl FnOnce(&PosixTimer) -> R) -> Option<R> {
     let sig = crate::signal::get_task_signal_struct(&current())?;
     Some(f(sig.itimers.get(which)))
-}
-
-/// timeval -> timespec; None if invalid (negative, usec >= 1e6)
-fn tv_to_ts(
-    tv: crate::time::time_syscall::Timeval,
-) -> Option<crate::time::time_syscall::LinuxTimespec> {
-    (tv.tv_sec >= 0 && (0..1_000_000).contains(&tv.tv_usec)).then(|| {
-        crate::time::time_syscall::LinuxTimespec {
-            tv_sec: tv.tv_sec,
-            tv_nsec: tv.tv_usec * 1000,
-        }
-    })
-}
-
-/// timespec -> timeval, rounding up a partial microsecond (Linux
-/// rounds remaining time so a live timer never reads as 0)
-fn ts_to_tv(ts: crate::time::time_syscall::LinuxTimespec) -> crate::time::time_syscall::Timeval {
-    let mut tv = crate::time::time_syscall::Timeval {
-        tv_sec: ts.tv_sec,
-        tv_usec: (ts.tv_nsec + 999) / 1000,
-    };
-    if tv.tv_usec >= 1_000_000 {
-        tv.tv_sec += 1;
-        tv.tv_usec -= 1_000_000;
-    }
-    tv
-}
-
-fn to_itimerval(s: ITimerSpec) -> ITimerVal {
-    ITimerVal {
-        it_interval: ts_to_tv(s.it_interval),
-        it_value: ts_to_tv(s.it_value),
-    }
 }
 
 /// Validate the timer kind
@@ -1511,7 +1402,7 @@ fn which_ok(which: i32) -> KernelResult<()> {
 pub fn sys_getitimer(which: i32, curr: UserPtr<ITimerVal>) -> KernelResult<()> {
     which_ok(which)?;
     let cur = with_itimer(which, PosixTimer::gettime).unwrap_or_default();
-    Ok(curr.write(&to_itimerval(cur))?)
+    Ok(curr.write(&ITimerVal::from_itimerspec(cur))?)
 }
 
 /// setitimer(which, new_value, old_value); a NULL new value disarms
@@ -1527,16 +1418,8 @@ pub fn sys_setitimer(
     } else {
         new.read()?
     };
-    let (Some(interval), Some(value)) = (tv_to_ts(nv.it_interval), tv_to_ts(nv.it_value)) else {
-        return Err(KernelError::InvalidArgument);
-    };
-    let prev = do_setitimer(
-        which,
-        &ITimerSpec {
-            it_interval: interval,
-            it_value: value,
-        },
-    );
+    let spec = nv.to_itimerspec()?;
+    let prev = do_setitimer(which, &spec);
     if !old.is_null() {
         old.write(&prev)?;
     }
@@ -1546,7 +1429,9 @@ pub fn sys_setitimer(
 /// Arm the current process's itimer `which` (a valid one) with `spec`,
 /// returning its previous setting (Linux do_setitimer)
 pub fn do_setitimer(which: i32, spec: &ITimerSpec) -> ITimerVal {
-    to_itimerval(with_itimer(which, |t| t.settime(spec, 0).unwrap_or_default()).unwrap_or_default())
+    ITimerVal::from_itimerspec(
+        with_itimer(which, |t| t.settime(spec, 0).unwrap_or_default()).unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]

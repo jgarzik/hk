@@ -6,6 +6,10 @@
 //! Functions are registered on the device core (`driver.rs`).
 
 pub mod driver;
+#[cfg_attr(
+    all(not(test), not(target_arch = "aarch64")),
+    expect(dead_code, reason = "PCI INTx DTB routing is aarch64-only")
+)]
 pub mod intx;
 pub mod msi;
 pub mod msix;
@@ -19,7 +23,6 @@ use alloc::vec::Vec;
 
 use spin::Once;
 
-use crate::hw::dma::{DmaConfig, DmaDevice};
 use crate::irq::{IrqHandler, IrqRegistration};
 use crate::printkln;
 use crate::util::error::KernelError;
@@ -81,6 +84,7 @@ mod bar_alloc {
 }
 
 /// PCI class codes
+#[expect(dead_code, reason = "PCI spec constant")]
 pub mod class {
     pub const MASS_STORAGE: u8 = 0x01;
     pub const NETWORK: u8 = 0x02;
@@ -92,11 +96,13 @@ pub mod class {
 }
 
 /// PCI serial bus subclass codes
+#[expect(dead_code, reason = "PCI spec constant")]
 pub mod subclass {
     pub const USB: u8 = 0x03;
 }
 
 /// USB programming interface codes
+#[expect(dead_code, reason = "PCI spec constant")]
 pub mod prog_if {
     pub const UHCI: u8 = 0x00;
     pub const OHCI: u8 = 0x10;
@@ -114,10 +120,7 @@ mod offset {
     pub const PROG_IF: u8 = 0x09;
     pub const SUBCLASS: u8 = 0x0A;
     pub const CLASS_CODE: u8 = 0x0B;
-    pub const CACHE_LINE_SIZE: u8 = 0x0C;
-    pub const LATENCY_TIMER: u8 = 0x0D;
     pub const HEADER_TYPE: u8 = 0x0E;
-    pub const BIST: u8 = 0x0F;
     pub const BAR0: u8 = 0x10;
     pub const BAR1: u8 = 0x14;
     pub const BAR2: u8 = 0x18;
@@ -141,6 +144,7 @@ mod status {
 pub mod cap_id {
     pub const PM: u8 = 0x01;
     pub const MSI: u8 = 0x05;
+    #[cfg_attr(not(test), expect(dead_code, reason = "PCI spec constant"))]
     pub const VNDR: u8 = 0x09;
     pub const MSIX: u8 = 0x11;
 }
@@ -250,11 +254,19 @@ pub trait PciConfigAccess: Send + Sync {
 ///
 /// Memory-mapped PCI config space access. Works on all architectures.
 /// Address formula: Base + (Bus << 20) | (Dev << 15) | (Func << 12) | Offset
+#[cfg_attr(
+    all(not(test), not(target_arch = "aarch64")),
+    expect(dead_code, reason = "used by aarch64 ECAM PCI config")
+)]
 pub struct EcamConfigAccess {
     /// The mapped ECAM window (bus 0 only: 1 MB)
     regs: crate::hw::mmio::IoMem,
 }
 
+#[cfg_attr(
+    all(not(test), not(target_arch = "aarch64")),
+    expect(dead_code, reason = "used by aarch64 ECAM PCI config")
+)]
 impl EcamConfigAccess {
     /// ECAM accessor over a mapped window
     pub const fn new(regs: crate::hw::mmio::IoMem) -> Self {
@@ -320,6 +332,10 @@ impl PciConfigAccess for EcamConfigAccess {
 static PCI_CONFIG: Once<&'static dyn PciConfigAccess> = Once::new();
 
 /// Initialize PCI config access with a static accessor (x86 port I/O)
+#[cfg_attr(
+    all(not(test), not(target_arch = "x86_64")),
+    expect(dead_code, reason = "used by x86-64 port I/O PCI config")
+)]
 pub fn init_config(access: &'static dyn PciConfigAccess) {
     PCI_CONFIG.call_once(|| access);
 }
@@ -328,6 +344,10 @@ pub fn init_config(access: &'static dyn PciConfigAccess) {
 ///
 /// # Safety
 /// `len` bytes at `base_addr` are a mapped ECAM window, never unmapped.
+#[cfg_attr(
+    all(not(test), not(target_arch = "aarch64")),
+    expect(dead_code, reason = "used by aarch64 ECAM PCI config")
+)]
 pub unsafe fn init_ecam(base_addr: *mut u8, len: usize) {
     let base = core::ptr::NonNull::new(base_addr).expect("ECAM base");
     // SAFETY: the caller's mapping, per this fn's contract
@@ -388,16 +408,11 @@ pub fn pci_write8(bus: u8, dev: u8, func: u8, offset: u8, val: u8) {
 pub struct PciDeviceHeader {
     pub vendor_id: u16,
     pub device_id: u16,
-    pub command: u16,
-    pub status: u16,
     pub revision_id: u8,
     pub prog_if: u8,
     pub subclass: u8,
     pub class_code: u8,
-    pub cache_line_size: u8,
-    pub latency_timer: u8,
     pub header_type: u8,
-    pub bist: u8,
     pub bar: [u32; 6],
     pub interrupt_line: u8,
     pub interrupt_pin: u8,
@@ -421,16 +436,11 @@ impl PciDeviceHeader {
         Self {
             vendor_id: pci_read16(bus, dev, func, offset::VENDOR_ID),
             device_id: pci_read16(bus, dev, func, offset::DEVICE_ID),
-            command: pci_read16(bus, dev, func, offset::COMMAND),
-            status: pci_read16(bus, dev, func, offset::STATUS),
             revision_id: pci_read8(bus, dev, func, offset::REVISION_ID),
             prog_if: pci_read8(bus, dev, func, offset::PROG_IF),
             subclass: pci_read8(bus, dev, func, offset::SUBCLASS),
             class_code: pci_read8(bus, dev, func, offset::CLASS_CODE),
-            cache_line_size: pci_read8(bus, dev, func, offset::CACHE_LINE_SIZE),
-            latency_timer: pci_read8(bus, dev, func, offset::LATENCY_TIMER),
             header_type: pci_read8(bus, dev, func, offset::HEADER_TYPE),
-            bist: pci_read8(bus, dev, func, offset::BIST),
             bar: [
                 pci_read32(bus, dev, func, offset::BAR0),
                 pci_read32(bus, dev, func, offset::BAR1),
@@ -493,8 +503,6 @@ pub struct PciDevice {
     pub device: u8,
     pub function: u8,
     pub header: PciDeviceHeader,
-    /// DMA configuration (addressing masks)
-    pub dma_config: DmaConfig,
     /// BAR sizes in bytes, probed once at scan (0: unused, or the upper
     /// half of a 64-bit BAR)
     bar_sizes: [u64; 6],
@@ -513,7 +521,6 @@ impl PciDevice {
             device,
             function,
             header: PciDeviceHeader::read(bus, device, function),
-            dma_config: DmaConfig::default(), // 32-bit DMA by default
             bar_sizes: [0; 6],
         };
         dev.size_bars();
@@ -565,29 +572,6 @@ impl PciDevice {
         }
         let hi = if wide { size_of(off + 4).1 } else { 0 };
         bar_size_from_mask(orig & 1 != 0, lo, hi)
-    }
-
-    /// Set the DMA mask for streaming DMA mappings
-    ///
-    /// Returns true if the mask is acceptable, false if the device
-    /// cannot support the requested addressing width.
-    pub fn set_dma_mask(&mut self, mask: u64) -> bool {
-        // For MVP, always accept (real impl would check device capability)
-        self.dma_config.dma_mask = mask;
-        true
-    }
-
-    /// Set the coherent DMA mask
-    ///
-    /// This mask is often more restrictive than the streaming DMA mask.
-    pub fn set_coherent_dma_mask(&mut self, mask: u64) -> bool {
-        self.dma_config.coherent_dma_mask = mask;
-        true
-    }
-
-    /// Set both DMA masks at once (common pattern)
-    pub fn set_dma_mask_and_coherent(&mut self, mask: u64) -> bool {
-        self.set_dma_mask(mask) && self.set_coherent_dma_mask(mask)
     }
 
     /// Get BAR address (handles 32-bit and 64-bit BARs)
@@ -868,13 +852,6 @@ impl PciDevice {
         Ok(reg)
     }
 
-    /// Check if this is an xHCI USB controller
-    pub fn is_xhci(&self) -> bool {
-        self.header.class_code == class::SERIAL_BUS
-            && self.header.subclass == subclass::USB
-            && self.header.prog_if == prog_if::XHCI
-    }
-
     /// Get a descriptive class name
     pub fn class_name(&self) -> &'static str {
         match (
@@ -952,20 +929,6 @@ pub fn pci_scan() {
     quirks::fixup_final(&devices);
     for d in devices {
         let _ = driver::pci_device_add(d);
-    }
-}
-
-// ============================================================================
-// DMA Support
-// ============================================================================
-
-impl DmaDevice for PciDevice {
-    fn dma_config(&self) -> &DmaConfig {
-        &self.dma_config
-    }
-
-    fn dma_config_mut(&mut self) -> &mut DmaConfig {
-        &mut self.dma_config
     }
 }
 

@@ -21,14 +21,15 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::block::blkdev::{Bio, BioOp, BlockDevice, SECTOR_SHIFT, submit_bio};
+use crate::block::bdev::{BlockDevice, submit_bio};
+use crate::block::bio::{Bio, BioOp, SECTOR_SHIFT};
 use crate::fs::inode::Inode;
 use crate::fs::pageio::buffer::{
     self, BufferHead, GetBlock, folio_buffers, folio_end_read, folio_end_writeback,
     folio_start_writeback, folio_wait_writeback, guard_bio_eod_folio, ring,
 };
-use crate::mm::filemap::{self, PAGE_SIZE};
-use crate::mm::page::FolioLock;
+use crate::mm::alloc::page::FolioLock;
+use crate::mm::cache::filemap::{self, PAGE_SIZE};
 use crate::util::error::KernelError;
 
 /// The disk run a page's first blocks map to: its first block, how many
@@ -65,7 +66,7 @@ fn build_bio(
     run: &Run,
     blkbits: u32,
     op: BioOp,
-    end_io: crate::block::blkdev::BioEndIo,
+    end_io: crate::block::bio::BioEndIo,
 ) -> Box<Bio> {
     let mut bio = Bio::new(op, run.first_block << (blkbits - SECTOR_SHIFT));
     bio.add_seg(page.phys_u64(), 0, run.blocks << blkbits);
@@ -78,7 +79,7 @@ fn build_bio(
 /// ends, uptodate if it worked
 struct MpageReadEndIo;
 
-impl crate::block::blkdev::BioU64Cb for MpageReadEndIo {
+impl crate::block::bio::BioU64Cb for MpageReadEndIo {
     fn complete(bio: Box<Bio>, phys: u64) {
         let ok = bio.status.is_ok();
         drop(bio);
@@ -163,7 +164,7 @@ pub fn mpage_read_folio(inode: &Inode, page: FolioLock<'_>, get_block: GetBlock)
                 &r,
                 blkbits,
                 BioOp::Read,
-                crate::block::blkdev::BioEndIo::from_u64::<MpageReadEndIo>(phys),
+                crate::block::bio::BioEndIo::from_u64::<MpageReadEndIo>(phys),
             );
             // Disarm `page` before `submit_bio` hands `PG_locked` to `MpageReadEndIo`.
             page.disarm();
@@ -192,7 +193,7 @@ struct WriteIo {
 /// mapping_set_error here)
 struct MpageWriteEndIo;
 
-impl crate::block::blkdev::BioRefCb<WriteIo> for MpageWriteEndIo {
+impl crate::block::bio::BioRefCb<WriteIo> for MpageWriteEndIo {
     fn complete(bio: Box<Bio>, w: &WriteIo) {
         if bio.status.is_err() {
             w.failed.store(true, Ordering::Relaxed);
@@ -330,9 +331,8 @@ pub fn mpage_write_folio(
     folio_start_writeback(phys);
     // SAFETY: `w` lives on this stack frame until `folio_wait_writeback`
     // returns, and `page` stays locked across the wait.
-    let end_io = unsafe {
-        crate::block::blkdev::BioEndIo::from_ref::<MpageWriteEndIo, WriteIo>(&raw const w)
-    };
+    let end_io =
+        unsafe { crate::block::bio::BioEndIo::from_ref::<MpageWriteEndIo, WriteIo>(&raw const w) };
     let bio = build_bio(page, &run, inode.blkbits(), BioOp::Write, end_io);
     submit_bio(&run.bdev, bio);
     folio_wait_writeback(phys);

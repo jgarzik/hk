@@ -77,14 +77,14 @@ impl PartialEq for Creds {
 impl Creds {
     /// The current task's (process, real uid, real gid)
     pub fn current() -> Self {
-        let c = crate::task::current_cred();
+        let (uid, gid) = crate::task::with_current_cred(|c| (c.uid.raw(), c.gid.raw()));
         Self {
             pid: crate::task::pid::find_pid(
                 &crate::ns::INIT_PID_NS,
-                crate::task::percpu::current_pid() as u32,
+                crate::task::current::current_pid() as u32,
             ),
-            uid: c.uid,
-            gid: c.gid,
+            uid,
+            gid,
         }
     }
 
@@ -129,9 +129,7 @@ pub struct FpList {
 /// Linux too_many_unix_fds: the sender's in-flight count is over its
 /// RLIMIT_NOFILE and it lacks CAP_SYS_RESOURCE and CAP_SYS_ADMIN
 pub fn too_many_fds() -> bool {
-    let n = crate::task::current_cred()
-        .ucounts
-        .get(Ucount::UnixInflight);
+    let n = crate::task::with_current_cred(|c| c.ucounts.get(Ucount::UnixInflight));
     let lim = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_NOFILE);
     n > lim
         && !crate::task::capable(crate::task::CAP_SYS_RESOURCE)
@@ -139,10 +137,6 @@ pub fn too_many_fds() -> bool {
 }
 
 impl FpList {
-    pub fn len(&self) -> usize {
-        self.files.len()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
@@ -290,11 +284,11 @@ impl Scm {
         }
         let fpl = self
             .fds
-            .get_or_insert_with(|| FpList::new(crate::task::current_cred().ucounts));
+            .get_or_insert_with(|| FpList::new(crate::task::current_ucounts()));
         if n > SCM_MAX_FD || fpl.files.len() + n > SCM_MAX_FD {
             return Err(KernelError::InvalidArgument);
         }
-        let table = crate::task::percpu::current()
+        let table = crate::task::current::current()
             .files()
             .ok_or(KernelError::BadFd)?;
         for c in data[..n * 4].as_chunks::<4>().0 {
@@ -330,13 +324,19 @@ fn check_creds(data: &[u8]) -> Result<Creds, KernelError> {
     let (Some(uid), Some(gid)) = (kid(uid, ns.to_kuid(uid)), kid(gid, ns.to_kgid(gid))) else {
         return Err(KernelError::InvalidArgument);
     };
-    let c = crate::task::current_cred();
     // The caller's numbers (Linux scm_check_creds: task_tgid_vnr)
-    let me = crate::task::pid::vnr(crate::task::percpu::current_pid()) as i32;
+    let me = crate::task::pid::vnr(crate::task::current::current_pid()) as i32;
     let cap = crate::task::capable;
+    let (uid_t, gid_t) = (crate::task::Uid::new(uid), crate::task::Gid::new(gid));
+    let (uid_match, gid_match) = crate::task::with_current_cred(|c| {
+        (
+            [c.uid, c.euid, c.suid].contains(&uid_t),
+            [c.gid, c.egid, c.sgid].contains(&gid_t),
+        )
+    });
     let pid_ok = pid == me || cap(crate::task::CAP_SYS_ADMIN);
-    let uid_ok = [c.uid, c.euid, c.suid].contains(&uid) || cap(crate::task::CAP_SETUID);
-    let gid_ok = [c.gid, c.egid, c.sgid].contains(&gid) || cap(crate::task::CAP_SETGID);
+    let uid_ok = uid_match || cap(crate::task::CAP_SETUID);
+    let gid_ok = gid_match || cap(crate::task::CAP_SETGID);
     if !(pid_ok && uid_ok && gid_ok) {
         return Err(KernelError::NotPermitted);
     }

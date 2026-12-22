@@ -28,11 +28,12 @@
 
 use alloc::boxed::Box;
 
+use super::core::features;
 use super::csum::{Summed, pseudo};
-use super::features;
-use super::ipv4::{IP_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, Ipv4Addr, ip_checksum};
+use super::inet::ipv4::{IP_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, Ipv4Addr, ip_checksum};
+use super::inet6::ipv6::{IPV6_HLEN, Ipv6Addr, NEXTHDR_UDP};
 use super::skb::{SkBuff, SkbHead};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::util::error::KernelError;
 
 /// Smallest payload of a TCP segment (Linux TCP_MIN_GSO_SIZE): with it
@@ -130,15 +131,33 @@ pub fn headers(skb: &mut SkBuff, nhoff: usize) -> Result<Hdrs, KernelError> {
         GsoType::UdpL4 => (IPPROTO_UDP, UDP_HLEN),
         GsoType::None => return Err(bad),
     };
-    if !skb.may_pull(nhoff + IP_HLEN_MIN) {
+    if !skb.may_pull(nhoff + 1) {
         return Err(bad);
     }
-    let ip = &skb.head()[nhoff..];
-    let ihl = usize::from(ip[0] & 0xf) * 4;
-    if ip[0] >> 4 != 4 || ihl < IP_HLEN_MIN || ip[9] != proto {
-        return Err(bad);
-    }
-    let th = nhoff + ihl;
+    let th = match skb.head()[nhoff] >> 4 {
+        4 => {
+            if !skb.may_pull(nhoff + IP_HLEN_MIN) {
+                return Err(bad);
+            }
+            let ip = &skb.head()[nhoff..];
+            let ihl = usize::from(ip[0] & 0xf) * 4;
+            if ihl < IP_HLEN_MIN || ip[9] != proto {
+                return Err(bad);
+            }
+            nhoff + ihl
+        }
+        6 if skb.gso.ty == GsoType::UdpL4 => {
+            if !skb.may_pull(nhoff + IPV6_HLEN) {
+                return Err(bad);
+            }
+            let ip = &skb.head()[nhoff..];
+            if ip[6] != NEXTHDR_UDP {
+                return Err(bad);
+            }
+            nhoff + IPV6_HLEN
+        }
+        _ => return Err(bad),
+    };
     if !skb.may_pull(th + min) {
         return Err(bad);
     }
@@ -223,14 +242,25 @@ pub fn segment(
     Ok(out)
 }
 
+/// Network-layer fields that differ between IPv4 and IPv6 GSO segments
+enum CutNet {
+    V4 {
+        saddr: Ipv4Addr,
+        daddr: Ipv4Addr,
+        id: u16,
+    },
+    V6 {
+        saddr: Ipv6Addr,
+        daddr: Ipv6Addr,
+    },
+}
+
 /// What differs between the headers of a GSO skb's packets
 struct Cut {
     nhoff: usize,
     th: usize,
     tcp: bool,
-    saddr: Ipv4Addr,
-    daddr: Ipv4Addr,
-    id: u16,
+    net: CutNet,
     seq: u32,
     flags: u8,
     /// The checksum field's offset in the transport header
@@ -244,13 +274,27 @@ impl Cut {
     fn new(h: &[u8], nhoff: usize, th: usize, ty: GsoType) -> Self {
         let tcp = ty == GsoType::Tcp4;
         let be32 = |o: usize| u32::from_be_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]);
+        let net = if h[nhoff] >> 4 == 6 {
+            let mut s = [0u8; 16];
+            let mut d = [0u8; 16];
+            s.copy_from_slice(&h[nhoff + 8..nhoff + 24]);
+            d.copy_from_slice(&h[nhoff + 24..nhoff + 40]);
+            CutNet::V6 {
+                saddr: Ipv6Addr::from_bytes(s),
+                daddr: Ipv6Addr::from_bytes(d),
+            }
+        } else {
+            CutNet::V4 {
+                saddr: Ipv4Addr(be32(nhoff + 12)),
+                daddr: Ipv4Addr(be32(nhoff + 16)),
+                id: u16::from_be_bytes([h[nhoff + 4], h[nhoff + 5]]),
+            }
+        };
         Self {
             nhoff,
             th,
             tcp,
-            saddr: Ipv4Addr(be32(nhoff + 12)),
-            daddr: Ipv4Addr(be32(nhoff + 16)),
-            id: u16::from_be_bytes([h[nhoff + 4], h[nhoff + 5]]),
+            net,
             seq: be32(th + 4),
             flags: if tcp { h[th + 13] } else { 0 },
             csum_off: if tcp { 16 } else { 6 },
@@ -263,28 +307,42 @@ impl Cut {
         let len = (h.len() - self.th + n) as u16;
         let tot = (h.len() - self.nhoff + n) as u16;
         let (ip, t) = h[self.nhoff..].split_at_mut(self.th - self.nhoff);
-        ip[2..4].copy_from_slice(&tot.to_be_bytes());
-        // Linux inet_gso_segment: one ID each, 16 bits going round
-        ip[4..6].copy_from_slice(&self.id.wrapping_add(i).to_be_bytes());
-        ip[10..12].fill(0);
-        let c = ip_checksum(ip);
-        ip[10..12].copy_from_slice(&c.to_be_bytes());
-        let proto = if self.tcp {
-            t[4..8].copy_from_slice(&self.seq.wrapping_add(at as u32).to_be_bytes());
-            let mut fl = self.flags;
-            if !last {
-                fl &= !FIN_PSH;
+        let init = match self.net {
+            CutNet::V4 { saddr, daddr, id } => {
+                ip[2..4].copy_from_slice(&tot.to_be_bytes());
+                // Linux inet_gso_segment: one ID each, 16 bits going round
+                ip[4..6].copy_from_slice(&id.wrapping_add(i).to_be_bytes());
+                ip[10..12].fill(0);
+                let c = ip_checksum(ip);
+                ip[10..12].copy_from_slice(&c.to_be_bytes());
+                let proto = if self.tcp {
+                    t[4..8].copy_from_slice(&self.seq.wrapping_add(at as u32).to_be_bytes());
+                    let mut fl = self.flags;
+                    if !last {
+                        fl &= !FIN_PSH;
+                    }
+                    if i != 0 {
+                        fl &= !CWR;
+                    }
+                    t[13] = fl;
+                    IPPROTO_TCP
+                } else {
+                    t[4..6].copy_from_slice(&len.to_be_bytes());
+                    IPPROTO_UDP
+                };
+                super::inet::ipv4::pseudo_header_checksum(saddr, daddr, proto, len)
             }
-            if i != 0 {
-                fl &= !CWR;
+            CutNet::V6 { saddr, daddr } => {
+                ip[4..6].copy_from_slice(&len.to_be_bytes());
+                t[4..6].copy_from_slice(&len.to_be_bytes());
+                super::inet6::ipv6::pseudo_header_checksum(
+                    saddr,
+                    daddr,
+                    NEXTHDR_UDP,
+                    u32::from(len),
+                )
             }
-            t[13] = fl;
-            IPPROTO_TCP
-        } else {
-            t[4..6].copy_from_slice(&len.to_be_bytes());
-            IPPROTO_UDP
         };
-        let init = super::ipv4::pseudo_header_checksum(self.saddr, self.daddr, proto, len);
         let o = usize::from(self.csum_off);
         t[o..o + 2].copy_from_slice(&pseudo(init).to_be_bytes());
     }
@@ -329,9 +387,9 @@ impl SkBuff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::page_frag::PageFrag;
+    use crate::mm::alloc::page_frag::PageFrag;
     use crate::net::csum::{csum_view, finish};
-    use crate::net::ipv4::pseudo_header_checksum;
+    use crate::net::inet::ipv4::pseudo_header_checksum;
     use alloc::vec::Vec;
 
     const A: Ipv4Addr = Ipv4Addr(0x0a00_0001);

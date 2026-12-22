@@ -9,7 +9,6 @@ use super::aml::SleepType;
 
 /// 8- and 16-bit I/O port access
 pub trait PortIo {
-    fn inb(&mut self, port: u16) -> u8;
     fn outb(&mut self, port: u16, val: u8);
     fn inw(&mut self, port: u16) -> u16;
     fn outw(&mut self, port: u16, val: u16);
@@ -259,9 +258,6 @@ mod tests {
     }
 
     impl PortIo for FakeChipset {
-        fn inb(&mut self, port: u16) -> u8 {
-            self.ports[port as usize]
-        }
         fn outb(&mut self, port: u16, val: u8) {
             self.writes.push((port, val as u16));
             if port == self.regs.smi_cmd && val == self.regs.acpi_enable && !self.deaf {

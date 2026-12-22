@@ -3,7 +3,7 @@
 //! it from, user segments or a kernel buffer, so a filesystem copies straight between its pages and the caller's
 //! memory (no bounce buffer) and in-kernel readers (exec, splice) use
 //! the same path. Direct I/O pins the pages of user segments
-//! (`get_pages`, `mm::gup`).
+//! (`get_pages`, `mm::vma::gup`).
 //!
 //! Both move forward (a write source can step back over what a failed
 //! page took, Linux iov_iter_revert). A user copy may fault and sleep:
@@ -21,7 +21,7 @@ use crate::uaccess::{
 use crate::util::error::KernelError;
 
 use super::iov::IoVec;
-use crate::mm::gup::{PageSeg, PinnedPages, PinnedSlice, pin_user};
+use crate::mm::vma::gup::{PageSeg, PinnedPages, PinnedSlice, pin_user};
 use crate::util::seg::step_back;
 
 /// Position in a list of user segments
@@ -174,7 +174,11 @@ impl<'a> Segs<'a> {
                 self.off = 0;
                 continue;
             }
-            let flags = if write { crate::mm::gup::FOLL_WRITE } else { 0 };
+            let flags = if write {
+                crate::mm::vma::gup::FOLL_WRITE
+            } else {
+                0
+            };
             match pin_user(&mut pp, addr, want, flags, max) {
                 Ok(n) => {
                     self.advance(n);
@@ -321,7 +325,7 @@ impl<'a> Pieces<'a> {
             k += 1;
             at = 0;
         }
-        let pp = crate::mm::gup::repin(&rest, max, mem_mask, len_mask)?;
+        let pp = crate::mm::vma::gup::repin(&rest, max, mem_mask, len_mask)?;
         let n = pp.len();
         self.step(n, &mut |_, _, _, _| {});
         Ok(pp)
@@ -385,11 +389,6 @@ impl<'a> IovDest<'a> {
         }
     }
 
-    /// User memory (Linux user_backed_iter)
-    pub fn user_backed(&self) -> bool {
-        matches!(self.0, Dest::User(_))
-    }
-
     /// Memory `get_pages` can pin for direct I/O: user memory, or pages
     /// pinned already (Linux: ITER_UBUF/IOVEC and ITER_BVEC)
     pub fn pinnable(&self) -> bool {
@@ -450,7 +449,7 @@ impl<'a> IovDest<'a> {
             Dest::Pages(p) => p.step(data.len(), &mut |phys, off, n, at| {
                 // SAFETY: a piece of pinned frames (`pinned`'s borrow),
                 // within its page
-                unsafe { crate::mm::page::copy_to_frame_racy(phys, off, &data[at..at + n]) }
+                unsafe { crate::mm::alloc::page::copy_to_frame_racy(phys, off, &data[at..at + n]) }
             }),
         };
         if n == 0 && !data.is_empty() && !self.is_empty() {
@@ -463,7 +462,7 @@ impl<'a> IovDest<'a> {
     /// folio reads so concurrent userspace writes cannot cause aliasing UB.
     pub fn copy_from_folio(
         &mut self,
-        folio: &crate::mm::page::Folio,
+        folio: &crate::mm::alloc::page::Folio,
         off: usize,
         n: usize,
     ) -> Result<usize, KernelError> {
@@ -573,11 +572,6 @@ impl<'a> IovSource<'a> {
         }
     }
 
-    /// User memory (Linux user_backed_iter)
-    pub fn user_backed(&self) -> bool {
-        matches!(self.0, Source::User(_))
-    }
-
     /// Memory `get_pages` can pin for direct I/O: user memory, or pages
     /// pinned already (Linux: ITER_UBUF/IOVEC and ITER_BVEC)
     pub fn pinnable(&self) -> bool {
@@ -659,7 +653,7 @@ impl<'a> IovSource<'a> {
     /// would, using volatile folio writes.
     pub fn copy_to_folio_nofault(
         &mut self,
-        folio: &crate::mm::page::LockedFolio,
+        folio: &crate::mm::alloc::page::LockedFolio,
         off: usize,
         n: usize,
     ) -> usize {
@@ -697,7 +691,9 @@ impl<'a> IovSource<'a> {
             Source::Pages(p) => p.step(want, &mut |phys, off, n, at| {
                 // SAFETY: a piece of pinned frames (`pinned`'s borrow),
                 // within its page
-                unsafe { crate::mm::page::copy_from_frame_racy(&mut buf[at..at + n], phys, off) }
+                unsafe {
+                    crate::mm::alloc::page::copy_from_frame_racy(&mut buf[at..at + n], phys, off)
+                }
             }),
         };
         if n == 0 && want != 0 && !self.is_empty() {

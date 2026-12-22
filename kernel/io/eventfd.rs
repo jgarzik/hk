@@ -194,6 +194,10 @@ impl FileOps for EventfdFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL | crate::fs::FMode::NOWAIT
+    }
+
     /// One counter read, 8 bytes; a smaller buffer is EINVAL. The
     /// counter is taken under the lock and copied out after it.
     fn read_iter(
@@ -258,7 +262,7 @@ pub fn create_eventfd(initval: u64, efd_flags: i32) -> Result<FileRef, KernelErr
         file_flags |= flags::O_NONBLOCK;
     }
 
-    let file = crate::fs::anon_inodes::anon_inode_getfile(
+    let file = crate::fs::filesystems::anon_inodes::anon_inode_getfile(
         "[eventfd]",
         &EVENTFD_FOPS,
         eventfd,
@@ -270,4 +274,24 @@ pub fn create_eventfd(initval: u64, efd_flags: i32) -> Result<FileRef, KernelErr
 /// Get the Eventfd from a File (for syscall implementations)
 pub fn get_eventfd(file: &File) -> Option<Arc<Eventfd>> {
     file.private_arc::<Eventfd>()
+}
+
+/// eventfd(initval): legacy x86-64 wrapper equivalent to `eventfd2(initval, 0)`
+pub fn sys_eventfd(initval: u32) -> crate::util::error::KernelResult<crate::task::Fd> {
+    sys_eventfd2(initval, 0)
+}
+
+/// eventfd2(initval, flags): the new descriptor
+pub fn sys_eventfd2(initval: u32, flags: i32) -> crate::util::error::KernelResult<crate::task::Fd> {
+    let valid_flags = efd_flags::EFD_CLOEXEC | efd_flags::EFD_NONBLOCK | efd_flags::EFD_SEMAPHORE;
+    if flags & !valid_flags != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let file = create_eventfd(u64::from(initval), flags)?;
+    let fd_flags = if flags & efd_flags::EFD_CLOEXEC != 0 {
+        crate::task::FD_CLOEXEC
+    } else {
+        0
+    };
+    crate::fs::io::fd_install(file, fd_flags)
 }

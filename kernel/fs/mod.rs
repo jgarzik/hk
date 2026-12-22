@@ -3,88 +3,66 @@
 //! This module provides the VFS layer and filesystem implementations
 //! including CPIO (initramfs), ramfs, and procfs.
 
-pub mod chardev;
-
-// Core VFS modules
-pub mod dac;
+// Core VFS objects and path resolution
 pub mod dentry;
 pub mod file;
+pub mod fs_parse;
 pub mod fsstruct;
+pub mod icache;
 pub mod inode;
-pub mod mntput;
+pub mod libfs;
 pub mod mount;
 pub mod name;
 pub mod namei;
 pub mod path_ref;
-pub mod pnode;
-pub mod splice;
+pub mod seq_file;
 pub mod superblock;
-pub mod syscall;
+
+// Devices, permissions, file locks, and I/O helpers
+pub mod chardev;
+pub mod dac;
+pub mod exportfs;
+pub mod flock;
+pub mod ioctl;
+pub mod iov_iter;
+pub mod locks;
+pub mod pageio;
+pub mod posix_lock;
+pub mod splice;
 
 // Syscall implementation modules
-pub mod anon_inodes;
 pub mod dir;
-pub mod exportfs;
 pub mod fd;
 pub mod fhandle;
-pub mod flock;
-pub mod icache;
 pub mod io;
-pub mod ioctl;
 pub mod iov;
-pub mod iov_iter;
-pub mod libfs;
 pub mod link;
-pub mod locks;
-pub mod misc;
-pub mod mount_api;
 pub mod nav;
 pub mod open;
-pub mod pageio;
 pub mod perm;
-#[path = "poll.rs"]
-pub mod pollsys;
-pub mod posix_lock;
-pub mod pseudo;
 pub mod stat;
+pub mod syscall;
+pub mod xattr;
 
-// Filesystem implementations
-pub mod autofs;
-pub mod debugfs;
-pub mod devpts;
-pub mod kernfs;
-pub mod nullfs;
-pub mod proc;
-pub mod ramfs;
-pub mod tracefs;
+// Concrete and pseudo filesystem implementations
+pub mod filesystems;
 
 // Re-exports for convenience
 pub use crate::util::error::KernelError;
 use crate::util::error::KernelResult;
 pub use dac::{MAY_EXEC, MAY_READ, MAY_WRITE};
-pub use dentry::{DCACHE, Dentry, DentryCache, DentryRef, is_subdir};
+pub use dentry::{DCACHE, Dentry, DentryRef, is_subdir};
 pub use file::{
-    CHAR_FILE_OPS, DirContext, DirEntry, File, FileOps, FileRef, RwFlags, file_count, flags, seek,
+    DirContext, DirEntry, DriverPages, FMode, File, FileOps, FileRef, MmapKind, MmapReq, MmapSpec,
+    RwFlags, file_count, flags,
 };
+pub use filesystems::ramfs::{ramfs_create_chrdev, ramfs_create_dir};
 pub use fsstruct::{FsStruct, exit_task_fs, get_task_fs, init_task_fs};
-pub use inode::{
-    DevId, DeviceType, FileType, Gid, Inode, InodeAttr, InodeMode, InodeOps, InodeRef, Uid,
-};
+pub use inode::{DevId, FileType, Inode, InodeMode, InodeRef};
 pub use ioctl::IoctlCmd;
-pub use mount::{Mount, do_umount, follow_mount, umount_flags};
 pub use namei::{LookupFlags, lookup_one, lookup_path, lookup_path_at, lookup_path_flags};
-pub use pageio::blkdev_ops::BLOCK_FILE_OPS;
 pub use path_ref::Path;
-pub use proc::{NamespaceType, PROCFS_FILE_OPS, PROCFS_TYPE, ProcfsInodeData, ProcfsInodeWrapper};
-pub use ramfs::{
-    RAMFS_FILE_OPS, RAMFS_INODE_OPS, RAMFS_TYPE, RamfsInodeData, ramfs_create_blkdev,
-    ramfs_create_chrdev, ramfs_create_dir, ramfs_create_dir_with_timestamp,
-    ramfs_create_file_with_timestamp, ramfs_mkpath_with_timestamp,
-};
-pub use superblock::{
-    FileSystemType, LinuxStatFs, MSDOS_SUPER_MAGIC, PROC_SUPER_MAGIC, RAMFS_MAGIC, StatFs,
-    SuperBlock, SuperOps, find_filesystem, init_fs_registry, register_filesystem,
-};
+pub use superblock::{LinuxStatFs, SuperBlock, init_fs_registry};
 
 use alloc::sync::Arc;
 
@@ -112,14 +90,11 @@ pub fn open_exec(path: Path) -> KernelResult<FileRef> {
     if inode.mode().is_file() && path.mnt.flags() & mount::MNT_NOEXEC != 0 {
         return Err(KernelError::PermissionDenied);
     }
-    dac::may_open(&dac::cred(), &inode, MAY_EXEC, flags::O_RDONLY)?;
+    crate::task::with_current_cred(|c| dac::may_open(c, &inode, MAY_EXEC, flags::O_RDONLY))?;
     if !inode.mode().is_file() {
         return Err(KernelError::PermissionDenied);
     }
-    let f_op: &'static dyn FileOps = dentry
-        .superblock()
-        .map(|sb| sb.fs_type.file_ops)
-        .unwrap_or(&ramfs::RAMFS_FILE_OPS);
+    let f_op = inode.i_fop();
     File::try_alloc(dentry, Some(path.mnt.clone()), flags::O_RDONLY, f_op)
 }
 
@@ -153,7 +128,6 @@ pub fn open_exec(path: Path) -> KernelResult<FileRef> {
 pub fn lock_rename(p1: &DentryRef, p2: &DentryRef) -> RenameLock {
     let lock = |d: &DentryRef| d.get_inode().map(|i| i.lock_arc());
     let mut g = RenameLock {
-        trap: None,
         locks: [None, None],
         sb: None,
     };
@@ -172,10 +146,8 @@ pub fn lock_rename(p1: &DentryRef, p2: &DentryRef) -> RenameLock {
 
     // Ancestor first (parent before child), else by address
     let first_p1 = if is_subdir(p2, p1) {
-        g.trap = Some(p1.clone());
         true
     } else if is_subdir(p1, p2) {
-        g.trap = Some(p2.clone());
         false
     } else {
         DentryRef::as_ptr(p1) < DentryRef::as_ptr(p2)
@@ -190,18 +162,10 @@ pub fn lock_rename(p1: &DentryRef, p2: &DentryRef) -> RenameLock {
 /// superblock's rename mutex (Linux unlock_rename)
 #[must_use]
 pub struct RenameLock {
-    trap: Option<DentryRef>,
     /// The parents' i_rwsem, in the order taken
     locks: [Option<inode::InodeLockArc>; 2],
     /// Its s_vfs_rename_mutex is held (cross-directory)
     sb: Option<Arc<SuperBlock>>,
-}
-
-impl RenameLock {
-    /// The parent that is an ancestor of the other, if one is
-    pub fn trap(&self) -> Option<&DentryRef> {
-        self.trap.as_ref()
-    }
 }
 
 impl Drop for RenameLock {

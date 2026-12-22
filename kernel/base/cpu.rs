@@ -9,16 +9,25 @@ use alloc::vec::Vec;
 
 use spin::Once;
 
-use super::bus::{BusType, system_dir};
+use super::bus::{BusOps, BusReg, BusType, system_dir};
 use super::{Device, DeviceInfo, Driver, device_create};
-use crate::fs::kernfs;
+use crate::fs::filesystems::kernfs;
 use crate::util::cpumask::{CpuSet, NR_CPUS};
+use crate::util::kalloc::box_nofail;
+
+struct CpuBusOps;
+
+impl BusOps for CpuBusOps {
+    fn matches(&self, _: &Device, _: &Driver) -> bool {
+        false
+    }
+}
 
 /// The cpu subsystem (Linux cpu_subsys; no drivers bind)
-pub static CPU_BUS: BusType = BusType::new("cpu", no_match, None);
+static CPU_BUS: Once<BusReg> = Once::new();
 
-fn no_match(_: &Device, _: &'static Driver) -> bool {
-    false
+fn cpu_bus() -> &'static Arc<BusType> {
+    CPU_BUS.get().expect("cpu_dev_init").bus()
 }
 
 /// /sys/devices/system/cpu
@@ -42,7 +51,7 @@ fn list(s: CpuSet) -> String {
 
 /// Linux cpu_dev_init: the subsystem and its root's masks
 pub fn cpu_dev_init() {
-    CPU_BUS.register();
+    CPU_BUS.call_once(|| BusType::register("cpu", box_nofail(CpuBusOps), None).expect("cpu bus"));
     let root = device_create(DeviceInfo {
         dir: Some(system_dir().clone()),
         ..DeviceInfo::named("cpu")
@@ -77,7 +86,7 @@ pub fn register_cpus() {
         .filter_map(|c| {
             device_create(DeviceInfo {
                 parent: Some(root),
-                bus: Some(&CPU_BUS),
+                bus: Some(cpu_bus().clone()),
                 ..DeviceInfo::named(&format!("cpu{}", c))
             })
             .ok()

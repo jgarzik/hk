@@ -10,7 +10,7 @@ use super::cpu;
 use super::lapic::LocalApic;
 use super::paging::phys_to_virt;
 use super::percpu::{self, MAX_CPUS};
-use crate::arch::{FrameAlloc, HwCpuId};
+use crate::arch::HwCpuId;
 use crate::printkln;
 
 /// Trampoline code location in low memory (must be below 1MB for real mode)
@@ -45,7 +45,7 @@ static AP_READY: AtomicU32 = AtomicU32::new(0);
 ///
 /// Returns the total number of CPUs online (including BSP).
 /// Note: Caller must have already initialized LAPIC via LocalApic::new()
-pub fn init<F: FrameAlloc<PhysAddr = u64>>(cpus: &[HwCpuId], frame_alloc: &mut F) -> usize {
+pub fn init(cpus: &[HwCpuId]) -> usize {
     // Use existing LAPIC instance (already mapped via ioremap in main.rs)
     let lapic = LocalApic::get();
     let bsp_apic_id = u32::from(lapic.id());
@@ -90,17 +90,15 @@ pub fn init<F: FrameAlloc<PhysAddr = u64>>(cpus: &[HwCpuId], frame_alloc: &mut F
 
         // Its stack, IST stacks (in its TSS before it loads it) and IRQ
         // stack (Linux irq_init_percpu_irqstack at bringup): all or none
-        let irq = crate::mm::vmstack::alloc();
-        let stack_base = allocate_ap_stack(frame_alloc);
-        let ist = stack_base != 0 && cpu::alloc_ist(cpu_id, frame_alloc);
-        let Some(irq) = irq.filter(|_| ist) else {
-            if stack_base != 0 {
-                cpu::free_stack(frame_alloc, stack_base, AP_STACK_SIZE);
-            }
+        let irq = crate::mm::alloc::vmstack::alloc();
+        let stack = allocate_ap_stack();
+        let ist = stack.is_some() && cpu::alloc_ist(cpu_id);
+        let (Some(irq), Some(stack)) = (irq.filter(|_| ist), stack) else {
             printkln!("SMP: Failed to allocate stacks for APIC {}", apic_id);
             continue;
         };
         crate::irq_stack::set(cpu_id, irq);
+        let stack_base = phys_to_virt(stack.into_raw_u64()) as u64;
         let stack_top = stack_base + AP_STACK_SIZE as u64;
 
         // Set up trampoline data for this AP
@@ -145,17 +143,15 @@ pub fn init<F: FrameAlloc<PhysAddr = u64>>(cpus: &[HwCpuId], frame_alloc: &mut F
     total
 }
 
-/// Allocate a stack for an AP (physically contiguous, used through
-/// the direct map); its virtual base, 0 if out of memory
-fn allocate_ap_stack<F: FrameAlloc<PhysAddr = u64>>(frame_alloc: &mut F) -> u64 {
-    let Some(phys) = frame_alloc.alloc_contig(AP_STACK_SIZE / PAGE_SIZE) else {
-        return 0;
-    };
-    let base = phys_to_virt(phys);
-    // SAFETY: `phys` is a freshly allocated contiguous `AP_STACK_SIZE` region
-    // mapped in the direct map with no other aliases.
-    unsafe { core::ptr::write_bytes(base, 0, AP_STACK_SIZE) };
-    base as u64
+/// Allocate a zeroed stack for an AP (physically contiguous, used through
+/// the direct map).
+fn allocate_ap_stack() -> Option<crate::mm::alloc::page::OwnedFrame> {
+    const AP_STACK_ORDER: u32 = (AP_STACK_SIZE / PAGE_SIZE).trailing_zeros();
+    const { assert!(AP_STACK_SIZE == PAGE_SIZE << AP_STACK_ORDER) };
+    let mut frame = crate::FRAME_ALLOCATOR
+        .alloc_order(AP_STACK_ORDER, crate::mm::alloc::page_alloc::Gfp::KERNEL)?;
+    frame.clear();
+    Some(frame)
 }
 
 /// Start an AP using INIT-SIPI-SIPI sequence
@@ -298,7 +294,7 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     // SAFETY: `swapper_phys()` is the permanent kernel PML4 mapping all
     // kernel text, data, stacks, and direct map needed by this AP.
     unsafe {
-        core::arch::asm!("mov cr3, {}", in(reg) crate::mm::swapper::swapper_phys(), options(nostack));
+        core::arch::asm!("mov cr3, {}", in(reg) crate::mm::pgtable::swapper::swapper_phys(), options(nostack));
     }
 
     // Set up per-CPU GS base BEFORE loading GDT/IDT so any early exception,
@@ -355,7 +351,7 @@ fn ap_idle_loop() -> ! {
     loop {
         // Once the BSP gave this CPU a scheduler (idle task), switch into it
         // for good; until then just take interrupts
-        crate::task::percpu::try_schedule();
+        crate::task::sched::try_schedule();
 
         // If no task was scheduled, wait for next interrupt
         // SAFETY: `hlt` halts this AP in ring 0 until an interrupt arrives.

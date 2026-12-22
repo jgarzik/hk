@@ -9,8 +9,8 @@ use alloc::sync::Arc;
 
 use super::map::BpfMap;
 use super::prog::BpfProg;
-use crate::fs::anon_inodes::anon_inode_getfile;
 use crate::fs::file::{File, FileOps, flags};
+use crate::fs::filesystems::anon_inodes::anon_inode_getfile;
 use crate::fs::syscall::current_fd_table;
 use crate::io::poll::{POLLERR, PollTable};
 use crate::task::Fd;
@@ -28,6 +28,10 @@ static BPF_MAP_FOPS: BpfMapFileOps = BpfMapFileOps;
 impl FileOps for BpfMapFileOps {
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
     }
 
     /// No map type here has a map_poll (ring buffers do): EPOLLERR
@@ -62,11 +66,6 @@ static BPF_PROG_FOPS: BpfProgFileOps = BpfProgFileOps;
 impl FileOps for BpfProgFileOps {
     fn as_any(&self) -> &dyn core::any::Any {
         self
-    }
-
-    /// No poll (Linux bpf_prog_fops): poll and select see it ready
-    fn can_poll(&self, _file: &File) -> bool {
-        false
     }
 
     fn release(&self, _file: &File) -> Result<(), KernelError> {
@@ -109,18 +108,6 @@ pub fn get_bpf_map_from_fd(fd: Fd) -> Result<Arc<BpfMap>, KernelError> {
 
     file.private_arc::<BpfMap>()
         .ok_or(KernelError::InvalidArgument)
-}
-
-/// Get a BPF program from a file descriptor
-pub fn get_bpf_prog_from_fd(fd: Fd) -> Result<Arc<BpfProg>, KernelError> {
-    let fd_table = current_fd_table();
-    let table = fd_table.lock();
-
-    let file = table.get(fd).ok_or(KernelError::BadFd)?;
-
-    file.private_ref::<BpfProgFile>()
-        .map(|p| Arc::clone(&p.prog))
-        .ok_or(KernelError::BadFd)
 }
 
 /// Get BPF program info from a file descriptor (Linux `bpf_prog_get_type_dev`:

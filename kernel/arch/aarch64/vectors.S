@@ -349,7 +349,7 @@ ret_to_user:
 /*
  * Kernel stack overflow (KERNEL_ENTRY): x0 holds the SP that left the
  * stack. Continue on this CPU's overflow stack (per-CPU data offset 8,
- * percpu::PerCpu::overflow_stack) and panic; with no per-CPU data or
+ * percpu::ArchPerCpu::overflow_stack) and panic; with no per-CPU data or
  * overflow stack yet, hang. TPIDRRO_EL0 is scratch (the system dies).
  */
 el1_stack_overflow:

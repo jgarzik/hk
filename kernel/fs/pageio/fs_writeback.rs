@@ -74,9 +74,9 @@ use crate::fs::inode::istate::{
 };
 use crate::fs::inode::{ILocked, Inode, InodeList, InodeRef};
 use crate::fs::superblock::{SuperBlock, iterate_supers, super_trylock_shared};
-use crate::mm::writeback::{BdiWriteback, WbLists};
-use crate::mm::xarray::{MARK_DIRTY, MARK_WRITEBACK};
-use crate::sync::spin::MutexGuard;
+use crate::mm::cache::writeback::{BdiWriteback, WbLists};
+use crate::mm::cache::xarray::{MARK_DIRTY, MARK_WRITEBACK};
+use crate::sync::SpinlockGuard;
 use crate::util::error::KernelError;
 
 crate::adapter!(pub IoListA, Inode, i_io_list);
@@ -121,7 +121,10 @@ impl WritebackControl {
 /// cache inode (sb_is_blkdev_sb)
 fn inode_to_wb(inode: &Inode) -> Option<Arc<BdiWriteback>> {
     let sb = inode.superblock()?;
-    if core::ptr::eq(sb.fs_type, crate::fs::pseudo::BDEV.fs_type()) {
+    if core::ptr::eq(
+        &raw const *sb.fs_type,
+        crate::fs::filesystems::pseudo::BDEV.fs_type(),
+    ) {
         return crate::fs::pageio::blkdev_ops::inode_bdev(inode)
             .ok()
             .map(|b| b.disk.bdi.clone());
@@ -143,7 +146,7 @@ fn inode_attach_wb(inode: &Inode) -> Option<&Arc<BdiWriteback>> {
 
 /// Its cache holds a page marked `mark` (Linux mapping_tagged)
 fn mapping_tagged(inode: &Inode, mark: usize) -> bool {
-    crate::mm::filemap::mapping_tagged(inode.i_mapping(), mark)
+    crate::mm::cache::filemap::mapping_tagged(inode.i_mapping(), mark)
 }
 
 /// `inode` has a new dirty page (Linux __folio_mark_dirty ->
@@ -341,8 +344,8 @@ fn inode_sync_complete(inode: &Inode, il: &ILocked) {
 /// asleep and held again on return. The caller keeps the inode live.
 pub(in crate::fs) fn inode_wait_for_writeback<'a>(
     inode: &'a Inode,
-    mut l: MutexGuard<'a, ILocked>,
-) -> MutexGuard<'a, ILocked> {
+    mut l: SpinlockGuard<'a, ILocked>,
+) -> SpinlockGuard<'a, ILocked> {
     use crate::sync::waitqueue::WaitEntry;
     inode.assert_locked(&l);
     if inode.state() & I_SYNC == 0 {
@@ -351,12 +354,12 @@ pub(in crate::fs) fn inode_wait_for_writeback<'a>(
     let q = sync_waitqueue(inode);
     let w = core::pin::pin!(WaitEntry::new());
     loop {
-        q.prepare_to_wait(w.as_ref(), crate::task::percpu::SleepState::Uninterruptible);
+        q.prepare_to_wait(w.as_ref(), crate::task::sched::SleepState::Uninterruptible);
         if inode.state() & I_SYNC == 0 {
             break;
         }
         drop(l);
-        crate::task::percpu::schedule();
+        crate::task::sched::schedule();
         l = inode.i_lock.lock();
     }
     q.finish_wait(w.as_ref());
@@ -366,16 +369,16 @@ pub(in crate::fs) fn inode_wait_for_writeback<'a>(
 /// Sleep until I_SYNC is cleared, once, for a caller holding no
 /// reference (Linux inode_sleep_on_writeback): its `i_lock` (`l`) is
 /// dropped here, after which the inode may go
-fn inode_sleep_on_writeback(inode: &Inode, l: MutexGuard<'_, ILocked>) {
+fn inode_sleep_on_writeback(inode: &Inode, l: SpinlockGuard<'_, ILocked>) {
     use crate::sync::waitqueue::WaitEntry;
     inode.assert_locked(&l);
     let q = sync_waitqueue(inode);
     let w = core::pin::pin!(WaitEntry::new());
-    q.prepare_to_wait(w.as_ref(), crate::task::percpu::SleepState::Uninterruptible);
+    q.prepare_to_wait(w.as_ref(), crate::task::sched::SleepState::Uninterruptible);
     let sleep = inode.state() & I_SYNC != 0;
     drop(l);
     if sleep {
-        crate::task::percpu::schedule();
+        crate::task::sched::schedule();
     }
     q.finish_wait(w.as_ref());
 }
@@ -384,7 +387,7 @@ fn inode_sleep_on_writeback(inode: &Inode, l: MutexGuard<'_, ILocked>) {
 /// balance_dirty_pages writes pages only). Its dirty state stays: the
 /// next pass finds the pages clean.
 pub fn writeback_inode(inode: &Inode) -> Result<(), KernelError> {
-    crate::mm::filemap::write_and_wait(inode)
+    crate::mm::cache::filemap::write_and_wait(inode)
 }
 
 /// Its pages (Linux do_writepages): none for a metadata-only write. hk's
@@ -393,7 +396,7 @@ fn do_writepages(inode: &Inode, wbc: &WritebackControl) -> Result<(), KernelErro
     if wbc.nr_to_write <= 0 {
         return Ok(());
     }
-    crate::mm::filemap::write_and_wait(inode)
+    crate::mm::cache::filemap::write_and_wait(inode)
 }
 
 /// Its filesystem's ->write_inode (Linux write_inode)

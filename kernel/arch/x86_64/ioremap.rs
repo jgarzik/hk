@@ -1,4 +1,4 @@
-//! Kernel page-table primitives behind `mm::ioremap` (Linux
+//! Kernel page-table primitives behind `mm::pgtable::ioremap` (Linux
 //! arch/x86/include/asm/pgtable_types.h): 4-level entries, MMIO
 //! uncached (PCD|PWT)
 
@@ -39,5 +39,13 @@ impl IoremapOps for X86_64Arch {
 
     fn mk_pte(pa: u64, prot: u64) -> u64 {
         (pa & PTE_ADDR_MASK) | prot
+    }
+
+    fn verify_wc_attrs() -> Result<(), (&'static str, u64)> {
+        let pat = super::msr::rdmsr(0x277);
+        if ((pat >> 8) & 0xff) != 0x01 || ((pat >> 24) & 0xff) != 0x00 {
+            return Err(("ioremap_wc_pat", pat));
+        }
+        Ok(())
     }
 }

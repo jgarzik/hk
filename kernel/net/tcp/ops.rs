@@ -9,23 +9,27 @@ use core::sync::atomic::Ordering;
 use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
-use crate::net::af_inet::{self, IPPROTO_TCP as PROTO_TCP, SOL_IP};
-use crate::net::dev;
-use crate::net::inet::fib::RouteType;
-use crate::net::ipv4::Ipv4Addr;
+use crate::net::IpAddr;
+use crate::net::core::dev;
+use crate::net::core::sock_reuseport;
+use crate::net::inet::af_inet::{self, IPPROTO_TCP as PROTO_TCP};
+use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::inet6::af_inet6::{self, IPV6_MTU, IPV6_V6ONLY, ip6f};
+use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::msg::{
     MSG_DONTWAIT, MSG_ERRQUEUE, MSG_FASTOPEN, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
     RecvMsg, SendMsg,
 };
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock};
-use crate::net::sock_reuseport;
 use crate::net::socket::{
     AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_KEEPALIVE, SO_RCVLOWAT,
     SOL_SOCKET, shut_bits,
 };
+use crate::net::tcp::af_ops::is_any_addr;
 use crate::net::tcp::cb::Out;
+use crate::net::uapi::{Family, RouteType};
 use crate::sync::waitqueue::Relock;
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::util::error::KernelError;
 use crate::util::list::OwnedList;
 
@@ -38,7 +42,7 @@ pub(super) fn tcp_recvmsg(
     flags: i32,
 ) -> Result<usize, KernelError> {
     if flags & MSG_ERRQUEUE != 0 {
-        return af_inet::ip_recv_error(&s.sk, &s.inet, m);
+        return s.af_ops().recv_error(s, m);
     }
     let mut g = s.lock_sock();
     let r = recvmsg_locked(s, &mut g, m, flags);
@@ -252,7 +256,7 @@ pub(super) fn wait_connected(
         match g.cb.state {
             TcpState::Established | TcpState::CloseWait => return Ok(()),
             // Linux tcp_sendmsg_locked: tcp_passive_fastopen
-            TcpState::SynReceived if g.cb.tfo => return Ok(()),
+            TcpState::SynReceived if g.cb.handshake.is_passive_tfo() => return Ok(()),
             TcpState::SynSent | TcpState::SynReceived => {
                 let t = *timeo;
                 g.cb.write_pending += 1;
@@ -355,7 +359,7 @@ pub(super) fn send_some(
     }
     // A passive Fast Open child sends in SYN_RECEIVED too (Linux
     // tcp_passive_fastopen)
-    let fastopen = g.cb.state == TcpState::SynReceived && g.cb.tfo;
+    let fastopen = g.cb.state == TcpState::SynReceived && g.cb.handshake.is_passive_tfo();
     if s.sk.shutdown() & SEND_SHUTDOWN != 0
         || !(fastopen || matches!(g.cb.state, TcpState::Established | TcpState::CloseWait))
     {
@@ -395,7 +399,7 @@ pub(super) fn sendmsg_locked(
     flags: i32,
 ) -> Result<usize, KernelError> {
     let mut sent = 0;
-    if flags & MSG_FASTOPEN != 0 || g.cb.defer_connect {
+    if flags & MSG_FASTOPEN != 0 || g.cb.handshake.is_deferred() {
         // Linux tcp_sendmsg_locked: the SYN's bytes count; still
         // connecting (non-blocking) they are the result
         let (n, r) = s.sendmsg_fastopen(g, m, flags);
@@ -464,6 +468,9 @@ impl ProtoOps for TcpSock {
 
     /// Last close (Linux tcp_close)
     fn release(&self) {
+        if let Some(ref i6) = self.inet6 {
+            i6.release_mc(&self.sk.net);
+        }
         let linger0 = self.sk.linger() == Some(0);
         let linger = self.linger_time();
         // The linger time over (Linux adjudge_to_death)
@@ -481,10 +488,7 @@ impl ProtoOps for TcpSock {
             if g.cb.state == TcpState::Listen {
                 orphan(g);
                 self.sk.set_flag(sf::ACCEPTCONN, false);
-                self.sk
-                    .net
-                    .tcp
-                    .listen_del(self.inet.get().sport, &self.arc());
+                self.sk.net.tcp.listen_del(self.addr().sport, &self.arc());
                 g.cb.set_closed(out);
                 // Its children stop as the owner (Linux tcp_close ->
                 // inet_csk_listen_stop under lock_sock, after TCP_CLOSE)
@@ -507,45 +511,60 @@ impl ProtoOps for TcpSock {
         }
     }
 
-    /// Linux inet_bind for TCP
+    /// Linux inet_bind / inet6_bind for TCP
     fn bind(&self, a: &[u8]) -> Result<(), KernelError> {
+        if self.sk_family == Family::Inet6 {
+            return self.bind6(a);
+        }
         let (addr, port, ty) = af_inet::bind_check(&self.sk, &self.inet, a)?;
         if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
             return Err(KernelError::AddressNotAvailable);
         }
         let me = self.arc();
         let mut g = self.lock_sock();
-        if g.cb.state != TcpState::Closed || self.inet.get().sport != 0 {
+        if g.cb.state != TcpState::Closed || self.addr().sport != 0 {
             return Err(KernelError::InvalidArgument);
         }
         let no_port = port == 0 && self.inet.flag(ipf::BIND_NO_PORT);
+        let ip = IpAddr::V4(addr);
         // Like Linux inet_bind: the address is set before the bhash entry
         // is published (conflict checks read it under bhash), reset if
         // that fails
-        self.inet.set_saddrs(addr, addr);
+        let snap = {
+            let mut ad = self.addr.lock();
+            ad.rcv_saddr = ip;
+            ad.saddr = ip;
+            *ad
+        };
+        self.sync_inet_addr(&snap);
         let p = if no_port {
             0
         } else {
             let range = self.sk.net.port_range.get();
-            match self
-                .sk
-                .net
-                .tcp
-                .bind(&me, &self.bind_info(addr), port, range)
-            {
+            match self.sk.net.tcp.bind(&me, &self.bind_info(ip), port, range) {
                 Ok(p) => p,
                 Err(e) => {
-                    self.inet
-                        .set_saddrs(Ipv4Addr::default(), Ipv4Addr::default());
+                    let unspec = IpAddr::V4(Ipv4Addr::default());
+                    let snap = {
+                        let mut ad = self.addr.lock();
+                        ad.rcv_saddr = unspec;
+                        ad.saddr = unspec;
+                        *ad
+                    };
+                    self.sync_inet_addr(&snap);
                     return Err(e);
                 }
             }
         };
         g.bound = !no_port;
-        let mut s = self.inet.addr.lock();
-        s.sport = p;
-        s.addr_lock = !addr.is_unspecified();
-        s.port_lock = port != 0;
+        let snap = {
+            let mut s = self.addr.lock();
+            s.sport = p;
+            s.addr_lock = !addr.is_unspecified();
+            s.port_lock = port != 0;
+            *s
+        };
+        self.sync_inet_addr(&snap);
         Ok(())
     }
 
@@ -617,7 +636,7 @@ impl ProtoOps for TcpSock {
         // answered at its release, before `apply` would copy them
         // (Linux tcp_conn_request reads the listener itself)
         *self.listen_opts.lock() = g.cb.opts;
-        let port = self.inet.get().sport;
+        let port = self.addr().sport;
         if let Err(e) = self.sk.net.tcp.listen_add(&me) {
             // Linux inet_csk_listen_start: closed, its port kept
             g.cb.state = TcpState::Closed;
@@ -672,19 +691,7 @@ impl ProtoOps for TcpSock {
     }
 
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
-        let a = self.inet.get();
-        if peer {
-            if a.dport == 0 || matches!(self.state(), TcpState::Closed | TcpState::SynSent) {
-                return Err(KernelError::NotConnected);
-            }
-            return Ok(af_inet::sin_bytes(a.daddr, a.dport));
-        }
-        let addr = if a.rcv_saddr.is_unspecified() {
-            a.saddr
-        } else {
-            a.rcv_saddr
-        };
-        Ok(af_inet::sin_bytes(addr, a.sport))
+        self.af_ops().fill_sockaddr(self, peer)
     }
 
     /// Linux tcp_poll: the lockless view (READ_ONCE fields)
@@ -814,19 +821,25 @@ impl ProtoOps for TcpSock {
             SOL_SOCKET if opt == SO_KEEPALIVE => Some(self.set_keepalive(v)),
             SOL_SOCKET if opt == SO_RCVLOWAT => Some(self.set_rcvlowat(v)),
             SOL_SOCKET => None,
-            SOL_IP => Some(self.set_ip_opt(opt, v)),
             PROTO_TCP => Some(self.set_tcp_opt(opt, v)),
-            _ => Some(Err(KernelError::NoProtocolOption)),
+            _ => Some(
+                self.af_ops()
+                    .setsockopt(self, level, opt, v)
+                    .unwrap_or(Err(KernelError::NoProtocolOption)),
+            ),
         }
     }
 
     fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
         match level {
             SOL_SOCKET => None,
-            SOL_IP => Some(self.inet.getsockopt(opt)),
             PROTO_TCP => Some(self.get_tcp_opt(opt)),
             // Linux do_ip_getsockopt: other levels are EOPNOTSUPP
-            _ => Some(Err(KernelError::OperationNotSupported)),
+            _ => Some(
+                self.af_ops()
+                    .getsockopt(self, level, opt)
+                    .unwrap_or(Err(KernelError::OperationNotSupported)),
+            ),
         }
     }
 
@@ -860,9 +873,145 @@ impl ProtoOps for TcpSock {
 }
 
 impl TcpSock {
+    /// Linux `inet6_bind` for TCP: supports native IPv6, `::`, link-local with
+    /// `scope_id`, and `::ffff:a.b.c.d` when `!v6only`.
+    fn bind6(&self, a: &[u8]) -> Result<(), KernelError> {
+        let sa = af_inet6::parse_sin6(a)?;
+        if sa.addr.is_multicast() {
+            return Err(KernelError::AddressNotAvailable);
+        }
+        if sa.port != 0
+            && sa.port < af_inet::PROT_SOCK
+            && !crate::task::capable(crate::task::CAP_NET_BIND_SERVICE)
+        {
+            return Err(KernelError::PermissionDenied);
+        }
+        let i6 = self.inet6.as_ref().ok_or(KernelError::InvalidArgument)?;
+        let nonlocal =
+            i6.flag(ip6f::FREEBIND) || i6.flag(ip6f::TRANSPARENT) || self.inet.nonlocal_bind();
+        let scope_id = if let Some(v4) = sa.addr.to_ipv4_mapped() {
+            if i6.v6only() {
+                return Err(KernelError::InvalidArgument);
+            }
+            if !v4.is_unspecified() {
+                let ty = self.sk.net.fib.addr_type(v4);
+                if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
+                    return Err(KernelError::AddressNotAvailable);
+                }
+                if ty != RouteType::Local && !nonlocal {
+                    return Err(KernelError::AddressNotAvailable);
+                }
+            }
+            0
+        } else {
+            let scope = if sa.addr.needs_scope_id() {
+                if sa.scope_id == 0 {
+                    return Err(KernelError::InvalidArgument);
+                }
+                if self.sk.net.dev_get_by_index(sa.scope_id).is_none() {
+                    return Err(KernelError::NoDevice);
+                }
+                let bif = self.oif();
+                if bif != 0 && bif != sa.scope_id {
+                    return Err(KernelError::InvalidArgument);
+                }
+                sa.scope_id
+            } else {
+                0
+            };
+            if !sa.addr.is_unspecified() && !nonlocal {
+                let dev = (scope != 0)
+                    .then(|| self.sk.net.dev_get_by_index(scope))
+                    .flatten();
+                if !crate::net::inet6::ifaddr::ipv6_chk_addr(
+                    &self.sk.net,
+                    sa.addr,
+                    dev.as_deref(),
+                    false,
+                ) {
+                    return Err(KernelError::AddressNotAvailable);
+                }
+            }
+            scope
+        };
+
+        let me = self.arc();
+        let mut g = self.lock_sock();
+        if g.cb.state != TcpState::Closed || self.addr().sport != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let no_port = sa.port == 0 && self.inet.flag(ipf::BIND_NO_PORT);
+        let ip = IpAddr::V6(sa.addr);
+        let snap = {
+            let mut ad = self.addr.lock();
+            ad.rcv_saddr = ip;
+            ad.saddr = ip;
+            ad.lscope = scope_id;
+            *ad
+        };
+        self.sync_inet_addr(&snap);
+        let p = if no_port {
+            0
+        } else {
+            let range = self.sk.net.port_range.get();
+            match self
+                .sk
+                .net
+                .tcp
+                .bind(&me, &self.bind_info(ip), sa.port, range)
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    let unspec = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+                    let snap = {
+                        let mut ad = self.addr.lock();
+                        ad.rcv_saddr = unspec;
+                        ad.saddr = unspec;
+                        ad.lscope = 0;
+                        *ad
+                    };
+                    self.sync_inet_addr(&snap);
+                    return Err(e);
+                }
+            }
+        };
+        g.bound = !no_port;
+        let snap = {
+            let mut s = self.addr.lock();
+            s.sport = p;
+            s.addr_lock = !is_any_addr(ip);
+            s.port_lock = sa.port != 0;
+            *s
+        };
+        self.sync_inet_addr(&snap);
+        Ok(())
+    }
+
+    /// SOL_IPV6 setsockopt (Linux `do_ipv6_setsockopt`), taking the socket
+    /// lock for `IPV6_V6ONLY` so it cannot race with `bind()` / `listen()`.
+    pub(crate) fn set_ipv6_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
+        let i6 = self.inet6.as_ref().ok_or(KernelError::NoProtocolOption)?;
+        if opt == IPV6_V6ONLY {
+            let g = self.lock_sock();
+            let a = self.addr();
+            let bound = g.cb.state != TcpState::Closed || a.sport != 0 || a.addr_lock;
+            return i6.setsockopt(&self.sk, opt, v, bound);
+        }
+        let a = self.addr();
+        let bound = self.state() != TcpState::Closed || a.sport != 0 || a.addr_lock;
+        i6.setsockopt(&self.sk, opt, v, bound)
+    }
+
+    /// SOL_IPV6 getsockopt (Linux `do_ipv6_getsockopt`).
+    pub(crate) fn get_ipv6_opt(&self, opt: i32) -> Result<OptOut, KernelError> {
+        let i6 = self.inet6.as_ref().ok_or(KernelError::NoProtocolOption)?;
+        let mtu = (opt == IPV6_MTU).then(|| self.current_mtu()).flatten();
+        i6.getsockopt(opt, mtu)
+    }
+
     /// SOL_IP setsockopt (Linux `do_ip_setsockopt` + `icsk_sync_mss` on
     /// `IP_OPTIONS`)
-    pub(super) fn set_ip_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
+    pub(crate) fn set_ip_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
         if opt == af_inet::IP_OPTIONS {
             // Parse outside the socket lock (usercopy), then install
             // `inet.opt` and `cb.ext_hdr_len` atomically inside `step`.

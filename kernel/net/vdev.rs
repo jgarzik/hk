@@ -20,18 +20,18 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 
+use crate::net::core::features;
 use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::ethernet::ETH_HLEN;
 use crate::net::ethtool::set::{EthtoolSet, SetOps};
 use crate::net::ethtool::{DUPLEX_FULL, EthtoolChannels, EthtoolInfo, PORT_TP};
-use crate::net::features;
 use crate::net::skb::SkBuff;
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
 /// Linux `IFNAMSIZ`
-pub const IFNAMSIZ: usize = 16;
+pub use crate::net::uapi::IFNAMSIZ;
 /// Linux `ETH_MAX_MTU`
 pub const ETH_MAX_MTU: u32 = 65535;
 
@@ -75,15 +75,7 @@ pub fn dev_valid_name(name: &str) -> bool {
 }
 
 /// Driver operations for a `dummy` interface (Linux `drivers/net/dummy.c`).
-pub struct DummyOps {
-    mac: [u8; 6],
-}
-
-impl DummyOps {
-    pub fn new(mac: [u8; 6]) -> Self {
-        Self { mac }
-    }
-}
+pub struct DummyOps;
 
 impl NetDeviceOps for DummyOps {
     /// Linux dummy_xmit
@@ -95,7 +87,7 @@ impl NetDeviceOps for DummyOps {
     }
 
     fn mac_address(&self) -> [u8; 6] {
-        self.mac
+        [0; 6]
     }
 
     fn mtu(&self) -> u32 {
@@ -142,23 +134,21 @@ impl NetDeviceOps for DummyOps {
 
 /// Construct a new unregistered `dummy` device.
 pub fn new_dummy(name: String, mac: [u8; 6]) -> Result<Arc<NetDevice>, KernelError> {
-    let ops = try_arc(DummyOps::new(mac))?;
+    let ops = try_arc(DummyOps)?;
     try_arc(NetDevice::new(name, mac, LinkInfo::DUMMY, ops))
 }
 
 /// Driver operations for one end of a `veth` pair (Linux
 /// `drivers/net/veth.c`).
 pub struct VethOps {
-    mac: [u8; 6],
     /// Peer device (weak to prevent reference cycles; cleared on teardown).
-    peer: RwLock<Weak<NetDevice>>,
+    peer: SpinRwLock<Weak<NetDevice>>,
 }
 
 impl VethOps {
-    pub fn new(mac: [u8; 6]) -> Self {
+    fn new() -> Self {
         Self {
-            mac,
-            peer: RwLock::new(Weak::new()),
+            peer: SpinRwLock::new(Weak::new()),
         }
     }
 
@@ -213,7 +203,7 @@ impl NetDeviceOps for VethOps {
         let len = skb.len();
         let dev = skb.dev.replace(Arc::clone(&peer));
         // Linux veth_forward_skb: NET_RX_DROP is a frame not sent
-        if !crate::net::dev::netif_rx(skb) {
+        if !crate::net::core::dev::netif_rx(skb) {
             return Err(KernelError::NoBufferSpace);
         }
         peer.stats.rx_packet(len);
@@ -224,7 +214,7 @@ impl NetDeviceOps for VethOps {
     }
 
     fn mac_address(&self) -> [u8; 6] {
-        self.mac
+        [0; 6]
     }
 
     fn features(&self) -> u64 {
@@ -318,8 +308,8 @@ pub fn new_veth_pair(
     peer_name: String,
     peer_mac: [u8; 6],
 ) -> Result<(Arc<NetDevice>, Arc<NetDevice>), KernelError> {
-    let ops_a = try_arc(VethOps::new(mac))?;
-    let ops_b = try_arc(VethOps::new(peer_mac))?;
+    let ops_a = try_arc(VethOps::new())?;
+    let ops_b = try_arc(VethOps::new())?;
     let dev_a = try_arc(NetDevice::new(
         name,
         mac,

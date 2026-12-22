@@ -6,7 +6,7 @@ use crate::fs::FileRef;
 use crate::fs::namei::{
     Dfd, Nd, filename_lookup, filename_lookup_from, filename_lookup_start, getname, path_start,
 };
-use crate::fs::{Dentry, File, InodeMode, KernelError, LookupFlags, Path, RAMFS_FILE_OPS, dac};
+use crate::fs::{Dentry, File, InodeMode, KernelError, LookupFlags, Path, dac};
 use core::cell::Cell;
 
 use super::file::flags::AT_FDCWD;
@@ -299,7 +299,7 @@ fn open_target_nd(
     // last name was looked up in (nd->dir_mode, nd->dir_vfsuid)
     if let Some(inode) = d.get_inode() {
         let (dmode, duid) = nd.dir();
-        dac::may_create_in_sticky(&dac::cred(), dmode, duid, &inode)?;
+        crate::task::with_current_cred(|c| dac::may_create_in_sticky(c, dmode, duid, &inode))?;
     }
     Ok((d, created))
 }
@@ -447,7 +447,7 @@ pub fn dentry_open_chrdev(path: &Path, raw_flags: u32) -> Result<FileRef, Kernel
     let f_op: &'static dyn super::FileOps = cdev
         .as_ref()
         .and_then(|d| d.fops())
-        .unwrap_or(&super::CHAR_FILE_OPS);
+        .unwrap_or_else(|| inode.i_fop());
     File::try_alloc_with(
         path.dentry.clone(),
         Some(path.mnt.clone()),
@@ -475,7 +475,8 @@ fn tmpfile_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, 
     let dir = at.lookup(path, lf)?;
     let dir_inode = dir.dentry.get_inode().ok_or(KernelError::NotFound)?;
     let w = dir.mnt.want_write()?;
-    let c = dac::cred();
+    let me = crate::task::current::current();
+    let c = me.cred();
     dac::may_create(&c, &dir_inode)?;
     let perm = dac::create_mode(&c, &dir_inode, (op.mode & 0o7777) as u16);
     let inode = dir_inode
@@ -486,10 +487,7 @@ fn tmpfile_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, 
     }
     let dentry = Dentry::tmpfile(&dir.dentry, inode.clone())?;
     let iw = inode.get_write_access()?;
-    let f_op = dentry
-        .superblock()
-        .map(|sb| sb.fs_type.file_ops)
-        .unwrap_or(&RAMFS_FILE_OPS);
+    let f_op = inode.i_fop();
     File::try_alloc_with(dentry, Some(dir.mnt.clone()), op.flags, f_op, |file| {
         file.write_access = Some(w);
         file.i_write = Some(iw);
@@ -512,7 +510,7 @@ fn do_o_path(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
 fn dentry_open_in_place(file: &mut File) -> Result<(), KernelError> {
     file.f_op.open(file)?;
     file.sample_wb_err();
-    file.set_can_odirect();
+    file.refresh_f_mode();
     file.clear_flags(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC);
     if file.get_flags() & O_DIRECT != 0 && !file.can_odirect() {
         return Err(KernelError::InvalidArgument);
@@ -548,7 +546,7 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
 
     // O_NOFOLLOW on a trailing symlink: ELOOP (may_open's symlink case)
     let acc = if created { 0 } else { op.acc };
-    dac::may_open(&dac::cred(), &inode, acc, flags)?;
+    crate::task::with_current_cred(|c| dac::may_open(c, &inode, acc, flags))?;
 
     // A socket inode cannot be opened (Linux sock_no_open): ENXIO; nor
     // a file of no filesystem (an mqueue: Linux opens it through the
@@ -573,34 +571,35 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
         None
     };
 
-    // O_TRUNC of an existing regular file (Linux handle_truncate)
+    // O_TRUNC of an existing regular file (Linux handle_truncate -> do_truncate -> notify_change)
     if flags & O_TRUNC != 0 && !created && inode.mode().is_file() {
         let _lock = inode.lock();
-        // An active swap file (S_SWAPFILE, set under i_rwsem): ETXTBSY
-        if inode.is_swapfile() {
-            return Err(KernelError::TextBusy);
-        }
-        dac::remove_privs(&inode);
+        let now = crate::time::TIMEKEEPER.current_time();
+        let kill = crate::task::with_current_cred(|c| dac::kill_bits(c, &inode));
         // ATTR_MTIME | ATTR_CTIME, also for a file already empty; a
-        // refusal (a sealed memfd: EPERM) fails the open
-        match inode.i_op().truncate(&inode, 0) {
-            Ok(()) => {
-                let now = crate::time::TIMEKEEPER.current_time();
-                inode.set_times(None, Some(now), Some(now));
-            }
-            Err(KernelError::OperationNotSupported) => {}
+        // refusal (a sealed memfd: EPERM, active swapfile: ETXTBSY) fails the open
+        let attr = super::inode::Iattr {
+            size: Some(0),
+            mtime: Some(now),
+            ctime: Some(now),
+            kill_suid: kill & dac::S_ISUID != 0,
+            kill_sgid: kill & dac::S_ISGID != 0,
+            kill_priv: true,
+            force: kill != 0,
+            open: true,
+            ..Default::default()
+        };
+        match super::inode::notify_change(&inode, &attr) {
+            Ok(()) | Err(KernelError::OperationNotSupported) => {}
             Err(e) => return Err(e),
         }
     }
 
-    // Get the file operations based on inode type
+    // Get the file operations from inode->i_fop (with cdev lookup for chrdev,
+    // matching Linux chrdev_open)
     let mut mod_ref: Option<crate::module::ModuleRef> = None;
     let mut bound_cdev: Option<alloc::sync::Arc<dyn crate::fs::chardev::CharDevice>> = None;
-    let f_op: &'static dyn super::FileOps = if inode.mode().is_blkdev() {
-        &super::BLOCK_FILE_OPS
-    } else if inode.mode().is_fifo() {
-        &crate::io::pipe::FIFO_FOPS
-    } else if inode.mode().is_chrdev() {
+    let f_op: &'static dyn super::FileOps = if inode.mode().is_chrdev() {
         let cdev = crate::fs::chardev::get_chardev(inode.rdev);
         if let Some(m) = cdev.as_ref().and_then(|d| d.owner()) {
             mod_ref =
@@ -609,14 +608,11 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
         let ops = cdev
             .as_ref()
             .and_then(|d| d.fops())
-            .unwrap_or(&super::CHAR_FILE_OPS);
+            .unwrap_or_else(|| inode.i_fop());
         bound_cdev = cdev;
         ops
     } else {
-        dentry
-            .superblock()
-            .map(|sb| sb.fs_type.file_ops)
-            .unwrap_or(&RAMFS_FILE_OPS)
+        inode.i_fop()
     };
 
     File::try_alloc_with(dentry, Some(path.mnt.clone()), flags, f_op, |file| {

@@ -11,14 +11,13 @@ use alloc::sync::Arc;
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::net::inet::devconf::{self, ci};
-use crate::net::inet::fib::{FibEntry, FlowKey, RouteType};
-use crate::net::inet::ifaddr::{
-    RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE, inet_addr_onlink, inet_select_addr,
-    ip_dev_find,
-};
+use crate::net::inet::fib::{FibEntry, FlowKey};
+use crate::net::inet::ifaddr::{inet_addr_onlink, inet_select_addr, ip_dev_find};
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::route::{self, LOOPBACK_IFINDEX, OutKey, Rtable};
-use crate::net::ipv4::Ipv4Addr;
 use crate::net::mib::LINUX_MIB_IPRPFILTER;
+use crate::net::uapi::RouteType;
+use crate::net::uapi::{RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE};
 use crate::util::error::KernelError;
 
 /// Why no route is made (Linux enum skb_drop_reason, the ones told

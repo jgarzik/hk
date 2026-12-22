@@ -32,13 +32,13 @@ use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLMSG, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM, POLLWRBAND,
     POLLWRNORM,
 };
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::signal::siginfo::{SigFields, SigInfo, si_code};
 use crate::signal::{SIGIO, SIGURG, SendInfo, Signal, send_sig_info_in, valid_signal};
 
 use crate::sync::IrqRwLock;
+use crate::sync::Spinlock;
 use crate::sync::rcu::RcuHead;
-use crate::sync::spin::Mutex;
 use crate::task::Uid;
 use crate::task::pid::Pid;
 use crate::task::tasklist::{TASKLIST, TaskRef, TaskView};
@@ -107,15 +107,15 @@ impl FOwner {
     /// Linux __f_setown: `pid` of `kind` with the caller's uids, unless
     /// an owner is set and not `force`; the old pid goes after unlocking
     fn set(&self, pid: Option<Arc<Pid>>, kind: PidType, force: bool) {
-        let cred = crate::task::current_cred();
+        let (uid, euid) = crate::task::with_current_cred(|c| (c.uid, c.euid));
         let mut st = self.st.write();
         if !force && st.pid.is_some() {
             drop(st);
             return;
         }
         if pid.is_some() {
-            st.uid = cred.uid;
-            st.euid = cred.euid;
+            st.uid = uid;
+            st.euid = euid;
         }
         st.kind = kind;
         let old = core::mem::replace(&mut st.pid, pid);
@@ -299,7 +299,7 @@ impl Fasync {
 /// Serializes changes to every fasync list (Linux fasync_lock): a
 /// find-then-insert or remove is one step. Spin, thread context; under
 /// `File.f_lock`, above each entry's `fa`
-static FASYNC_LOCK: Mutex<()> = Mutex::new(());
+static FASYNC_LOCK: Spinlock<()> = Spinlock::new(());
 
 /// The files to signal when an object becomes ready (Linux struct
 /// fasync_struct *, e.g. pipe->fasync_readers): read under RCU
@@ -442,8 +442,9 @@ fn band(reason: i32) -> i64 {
 /// The owner's setter may signal task `t` (Linux sigio_perm: setter
 /// root, or its uid or euid is the target's uid or saved uid)
 fn sigio_perm(o: &Owner, t: &TaskView<'_>) -> bool {
-    let cred = t.cred();
-    o.euid == 0
+    let g = crate::sync::rcu::read_lock();
+    let cred = t.task.cred_rcu(&g);
+    o.euid.is_root()
         || o.euid == cred.suid
         || o.euid == cred.uid
         || o.uid == cred.suid

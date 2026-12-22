@@ -53,6 +53,7 @@ pub const SK_BUFF_SIZE: usize = 192;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CtxAccess {
     /// Flat read-only context of `size` bytes with natural alignment
+    #[cfg(test)]
     Flat(usize),
     /// Linux `BPF_PROG_TYPE_SOCKET_FILTER` `struct __sk_buff`
     /// (`sk_filter_is_valid_access` + `bpf_skb_is_valid_access`)
@@ -608,6 +609,7 @@ impl Checker<'_> {
         let size = size as i64;
         match r {
             Region::Ctx => match self.kind.ctx {
+                #[cfg(test)]
                 CtxAccess::Flat(ctx_size) => {
                     if !write && at >= 0 && at + size <= ctx_size as i64 && at % size == 0 {
                         Ok((r, at as usize))
@@ -920,10 +922,10 @@ impl Checker<'_> {
                 // Linux do_check: a long check can be interrupted, and
                 // lets other tasks run
                 if steps.is_multiple_of(1024) {
-                    if crate::task::percpu::current().sigpending() {
+                    if crate::task::current::current().sigpending() {
                         return Err(KernelError::WouldBlock);
                     }
-                    crate::task::percpu::cond_resched();
+                    crate::task::sched::cond_resched();
                 }
                 if self.prune(pc, &st)? {
                     break;
@@ -1026,6 +1028,7 @@ fn offset(r: Region, o: i32, c: i64) -> Result<Val, KernelError> {
 }
 
 /// Check `insns` for a program of `kind` without map references (Linux bpf_check)
+#[cfg(test)]
 pub fn verify(insns: &[BpfInsn], kind: &Kind, max: usize) -> Result<Verified, KernelError> {
     verify_with_maps(insns, kind, &[], max)
 }

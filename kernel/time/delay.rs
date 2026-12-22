@@ -10,7 +10,7 @@
 //! bounded either way.
 //!
 //! These spin and may run in any context (interrupts off included);
-//! code that may sleep should prefer `task::percpu::sleep_current_ms`
+//! code that may sleep should prefer `task::sched::sleep_current_ms`
 //! for long waits.
 //!
 //! Locking: none.

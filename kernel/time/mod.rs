@@ -21,9 +21,11 @@ pub mod cpu_timer;
 pub mod delay;
 pub mod hrtimer;
 pub mod posix_timer;
+pub mod rtc;
 pub(crate) mod time_syscall;
 pub mod timer;
 pub mod timerfd;
+pub mod uapi;
 pub mod watchdog;
 
 use ::core::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
@@ -56,7 +58,7 @@ impl Timespec {
     }
 
     /// Convert to total nanoseconds
-    pub fn to_nanos(&self) -> i128 {
+    pub fn to_nanos(self) -> i128 {
         i128::from(self.sec) * 1_000_000_000 + i128::from(self.nsec)
     }
 }
@@ -71,6 +73,20 @@ pub enum ClockId {
     /// CLOCK_TAI - realtime plus the TAI offset, read in the same
     /// seqlock pass
     Tai,
+}
+
+impl ClockId {
+    /// Current time of this clock in nanoseconds (clamped to `[0, KTIME_MAX]`).
+    pub fn now_ns(self) -> u64 {
+        match self {
+            ClockId::Monotonic => monotonic_ns(),
+            ClockId::Realtime => realtime_ns(),
+            ClockId::Tai => {
+                let ts = TIMEKEEPER.read(ClockId::Tai, TIMEKEEPER.get_read_cycles());
+                timespec_to_ns(ts.sec, i64::from(ts.nsec))
+            }
+        }
+    }
 }
 
 /// Placeholder function for uninitialized TSC reader
@@ -100,7 +116,7 @@ pub fn ms_to_clock_t(ms: u64) -> u64 {
 
 /// Scheduler ticks to user clock ticks (Linux jiffies_to_clock_t)
 pub fn ticks_to_clock_t(ticks: u64) -> u64 {
-    ms_to_clock_t(ticks * crate::task::percpu::TICK_MS)
+    ms_to_clock_t(ticks * crate::task::sched::TICK_MS)
 }
 
 pub const STA_PLL: i32 = 0x0001;
@@ -538,21 +554,6 @@ pub fn deadline_ms(ms: i32) -> Deadline {
         0 => Some(0),
         t => Some(deadline_after(monotonic_ns(), t as u64 * 1_000_000)),
     }
-}
-
-/// The deadline of a relative (sec, nsec) timeout; EINVAL if invalid
-/// (Linux poll_select_set_timeout)
-pub fn deadline_ts(sec: i64, nsec: i64) -> Result<Deadline, crate::util::error::KernelError> {
-    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
-        return Err(crate::util::error::KernelError::InvalidArgument);
-    }
-    if sec == 0 && nsec == 0 {
-        return Ok(Some(0));
-    }
-    Ok(Some(deadline_after(
-        monotonic_ns(),
-        timespec_to_ns(sec, nsec),
-    )))
 }
 
 /// CLOCK_REALTIME now in ns (0 before the epoch)

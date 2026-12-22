@@ -13,16 +13,18 @@
 //! Offsets in [`OptMeta`] count from the start of the IP header, as
 //! Linux's struct ip_options.
 
-use crate::net::inet::fib::RouteType;
-use crate::net::ipv4::Ipv4Addr;
+use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::uapi::RouteType;
 
 pub const IPOPT_END: u8 = 0;
 pub const IPOPT_NOOP: u8 = 1;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IPOPT_SEC: u8 = 130;
 pub const IPOPT_LSRR: u8 = 131;
 pub const IPOPT_TIMESTAMP: u8 = 68;
 pub const IPOPT_CIPSO: u8 = 134;
 pub const IPOPT_RR: u8 = 7;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IPOPT_SID: u8 = 136;
 pub const IPOPT_SSRR: u8 = 137;
 pub const IPOPT_RA: u8 = 148;
@@ -249,7 +251,7 @@ fn compile_hdr(
                         }
                     }
                     if let Some(t) = timeptr {
-                        let now = crate::net::icmp::inet_current_timestamp().to_be_bytes();
+                        let now = crate::net::inet::icmp::inet_current_timestamp().to_be_bytes();
                         h[t..t + 4].copy_from_slice(&now);
                         o.is_changed = true;
                     }
@@ -362,7 +364,7 @@ pub fn build(h: &mut [u8], opt: &IpOptions, daddr: Ipv4Addr, saddr: Ipv4Addr) {
         at(
             h,
             p,
-            crate::net::icmp::inet_current_timestamp().to_be_bytes(),
+            crate::net::inet::icmp::inet_current_timestamp().to_be_bytes(),
         );
     }
 }

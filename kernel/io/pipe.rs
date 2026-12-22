@@ -65,11 +65,12 @@ use crate::fs::file::{File, FileOps, RwFlags, flags};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::fasync::{FasyncList, POLL_IN, POLL_OUT, fasync_helper, kill_fasync};
 use crate::io::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
-use crate::mm::filemap::PAGE_SIZE;
+use crate::mm::cache::filemap::PAGE_SIZE;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::UcountsRef;
 
 /// Pipe buffer size (matches Linux PIPE_BUF for atomic writes)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PIPE_BUF: usize = 4096;
 
 /// Buffer slots of a new pipe (Linux PIPE_DEF_BUFFERS)
@@ -167,8 +168,10 @@ pub static PIPE_CTLS: &[crate::sysctl::Ctl] = &[
 /// Pipe buffer flags
 pub mod pipe_buf_flags {
     /// Page is in LRU (can be reclaimed)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const LRU: u32 = 0x01;
     /// Page was atomically mapped
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const ATOMIC: u32 = 0x02;
     /// User donated this page (for vmsplice with SPLICE_F_GIFT)
     pub const GIFT: u32 = 0x04;
@@ -183,11 +186,11 @@ pub mod pipe_buf_flags {
 /// A page of pipe data (Linux the page of a pipe_buffer): shared by
 /// the buffers that hold it (tee, splice), freed with the last
 pub struct PipePage {
-    frame: crate::mm::page::OwnedFrame,
+    frame: crate::mm::alloc::page::OwnedFrame,
 }
 
 impl PipePage {
-    pub fn new(frame: crate::mm::page::OwnedFrame) -> Self {
+    pub fn new(frame: crate::mm::alloc::page::OwnedFrame) -> Self {
         Self { frame }
     }
 
@@ -240,24 +243,6 @@ impl PipeBuffer {
     /// Check if this buffer slot is empty
     pub fn is_empty(&self) -> bool {
         self.page.is_none() || self.len == 0
-    }
-
-    /// Check if this buffer can be merged with new data
-    pub fn can_merge(&self) -> bool {
-        if self.page.is_none() {
-            return false;
-        }
-        // Can merge if CAN_MERGE flag is set and there's space at the end
-        (self.flags & pipe_buf_flags::CAN_MERGE != 0)
-            && ((self.offset + self.len) as usize) < PAGE_SIZE
-    }
-
-    /// Get remaining space in this buffer for merging
-    pub fn space_available(&self) -> usize {
-        if self.page.is_none() {
-            return 0;
-        }
-        PAGE_SIZE - (self.offset + self.len) as usize
     }
 
     /// Release the page reference
@@ -361,34 +346,6 @@ impl PipeInner {
         self.total_len
     }
 
-    /// Get the tail buffer (for reading)
-    pub fn tail_buf(&self) -> Option<&PipeBuffer> {
-        if self.is_empty() {
-            None
-        } else {
-            Some(self.buf(self.tail))
-        }
-    }
-
-    /// Get mutable tail buffer
-    pub fn tail_buf_mut(&mut self) -> Option<&mut PipeBuffer> {
-        if self.is_empty() {
-            None
-        } else {
-            Some(self.buf_mut(self.tail))
-        }
-    }
-
-    /// Get the head buffer for writing (last used slot, for merging)
-    pub fn head_buf_for_merge(&self) -> Option<&PipeBuffer> {
-        if self.is_empty() {
-            None
-        } else {
-            // Head is the next free slot: the last one written is before
-            Some(self.buf(self.head.wrapping_sub(1)))
-        }
-    }
-
     /// Get mutable head buffer for merging
     fn head_buf_for_merge_mut(&mut self) -> Option<&mut PipeBuffer> {
         if self.is_empty() {
@@ -396,12 +353,6 @@ impl PipeInner {
         } else {
             Some(self.buf_mut(self.head.wrapping_sub(1)))
         }
-    }
-
-    /// Advance tail after consuming a buffer
-    pub fn advance_tail(&mut self, bytes: usize) {
-        self.total_len = self.total_len.saturating_sub(bytes);
-        self.tail = self.tail.wrapping_add(1);
     }
 
     /// Add a buffer at head position
@@ -549,9 +500,8 @@ fn allocate_pipe_page() -> Option<Arc<PipePage>> {
 
     // User data (Linux GFP_HIGHUSER | __GFP_ACCOUNT): stops at the low
     // watermark like the user pages it was copied from
-    let frame = FRAME_ALLOCATOR.alloc_gfp(crate::mm::page_alloc::Gfp::HIGHUSER_MOVABLE)?;
-    // SAFETY: freshly allocated, page-aligned, exclusively owned RAM frame.
-    let owned = unsafe { crate::mm::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(frame)) };
+    let owned =
+        FRAME_ALLOCATOR.alloc_frame_gfp(crate::mm::alloc::page_alloc::Gfp::HIGHUSER_MOVABLE)?;
     try_arc(PipePage::new(owned)).ok()
 }
 
@@ -593,7 +543,7 @@ impl Pipe {
     /// (without CAP_SYS_RESOURCE); PIPE_MIN_DEF_BUFFERS for an
     /// unprivileged user over fs.pipe-user-pages-soft, ENFILE over -hard
     pub fn new() -> Result<Arc<Self>, KernelError> {
-        let user = crate::task::current_cred().ucounts;
+        let user = crate::task::current_ucounts();
         let max_size = PIPE_MAX_SIZE.load(Ordering::Relaxed);
         let mut slots = PIPE_DEF_BUFFERS;
         if slots * PAGE_SIZE > max_size && !crate::task::capable(crate::task::CAP_SYS_RESOURCE) {
@@ -929,7 +879,7 @@ pub(crate) fn pipe_read(
 /// EPIPE's SIGPIPE to the writing thread
 pub fn sigpipe() {
     use crate::signal::{SIGPIPE, send_signal};
-    let _ = send_signal(&crate::task::percpu::current(), SIGPIPE);
+    let _ = send_signal(&crate::task::current::current(), SIGPIPE);
 }
 
 /// Linux pipe_write: a blocking writer stays until everything is
@@ -1010,6 +960,10 @@ impl FileOps for PipeReadFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
+    }
+
     fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         pipe_ioctl(file, cmd, arg)
     }
@@ -1079,6 +1033,10 @@ impl FileOps for PipeWriteFileOps {
 
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
     }
 
     fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
@@ -1199,6 +1157,10 @@ impl FileOps for FifoFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
+    }
+
     fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         pipe_ioctl(file, cmd, arg)
     }
@@ -1214,7 +1176,7 @@ impl FileOps for FifoFileOps {
         let nonblock = file.get_flags() & flags::O_NONBLOCK != 0;
         let mode = file.get_flags() & flags::O_ACCMODE;
         // Linux: inode->i_fop == &pipeanon_fops
-        let is_pipe = crate::fs::pseudo::PIPEFS.owns(&inode);
+        let is_pipe = crate::fs::filesystems::pseudo::PIPEFS.owns(&inode);
         // A FIFO with no pipe gets one allocated with the slot unlocked,
         // installed if still none (Linux fifo_open: alloc_pipe_info with
         // i_lock dropped, then recheck); a pipe another open installed
@@ -1468,15 +1430,15 @@ pub fn create_pipe(pipe_flags: u32) -> Result<(FileRef, FileRef), KernelError> {
 /// number, the creator's fsuid/fsgid, the current time; then
 /// alloc_file_pseudo)
 fn create_pipe_path() -> Result<crate::fs::Path, KernelError> {
+    use crate::fs::filesystems::pseudo::PIPEFS;
     use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS};
-    use crate::fs::pseudo::PIPEFS;
 
-    let cred = crate::task::percpu::current_cred();
+    let (fsuid, fsgid) = crate::task::with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
     let inode = Inode::alloc(Inode::new(
-        crate::fs::anon_inodes::get_next_ino(),
+        crate::fs::filesystems::anon_inodes::get_next_ino(),
         InodeMode::fifo(0o600),
-        cred.fsuid,
-        cred.fsgid,
+        fsuid,
+        fsgid,
         0,
         crate::time::TIMEKEEPER.current_time(),
         Some(&PIPEFS.sb()?),

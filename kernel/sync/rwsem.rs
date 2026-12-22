@@ -46,7 +46,7 @@ use super::sched::{
 };
 use super::{might_sleep, spin};
 use crate::task::Task;
-use crate::task::percpu::{SleepState, TICK_MS};
+use crate::task::sched::{SleepState, TICK_MS};
 use crate::util::error::KernelError;
 use crate::util::list::{Link, List};
 
@@ -177,8 +177,8 @@ fn is_first(l: &WaitList, w: &Waiter) -> bool {
 
 /// Construct `RwSem`'s internal leaf wait-list spinlock with its own
 /// dedicated lockdep class (never colliding with the owning `RwSem`'s class).
-const fn new_wait() -> spin::Mutex<WaitList> {
-    spin::Mutex::new(List::new())
+const fn new_wait() -> spin::Spinlock<WaitList> {
+    spin::Spinlock::new(List::new())
 }
 
 /// Sleeping reader/writer lock over a `T`
@@ -192,7 +192,7 @@ const fn new_wait() -> spin::Mutex<WaitList> {
 pub struct RwSem<T: ?Sized = ()> {
     class: Class,
     count: AtomicI64,
-    wait: spin::Mutex<WaitList>,
+    wait: spin::Spinlock<WaitList>,
     data: UnsafeCell<T>,
 }
 
@@ -687,32 +687,10 @@ impl<T: ?Sized> RwSem<T> {
         }
     }
 
-    /// Shared hold with an explicit lockdep nesting subclass
-    /// (Linux `down_read_nested`).
-    #[track_caller]
-    pub fn read_nested(&self, subclass: u8) -> RwSemReadGuard<'_, T> {
-        self.down_read_nested(subclass);
-        RwSemReadGuard {
-            s: self,
-            _not_send: PhantomData,
-        }
-    }
-
     /// Exclusive hold (Linux down_write)
     #[track_caller]
     pub fn write(&self) -> RwSemWriteGuard<'_, T> {
         self.down_write_nested(0);
-        RwSemWriteGuard {
-            s: self,
-            _not_send: PhantomData,
-        }
-    }
-
-    /// Exclusive hold with an explicit lockdep nesting subclass
-    /// (Linux `down_write_nested`).
-    #[track_caller]
-    pub fn write_nested(&self, subclass: u8) -> RwSemWriteGuard<'_, T> {
-        self.down_write_nested(subclass);
         RwSemWriteGuard {
             s: self,
             _not_send: PhantomData,
@@ -749,36 +727,6 @@ impl<T: ?Sized> RwSem<T> {
         })
     }
 
-    /// Shared hold, or EINTR once a signal is pending (Linux
-    /// down_read_interruptible)
-    #[track_caller]
-    pub fn read_interruptible(&self) -> Result<RwSemReadGuard<'_, T>, KernelError> {
-        might_sleep();
-        let at = core::panic::Location::caller();
-        lockdep::sleep_check(self.addr(), self.class, 0, at);
-        self.lock_read(SleepState::Interruptible)?;
-        lockdep::sleep_push(self.addr(), self.class, 0, at);
-        Ok(RwSemReadGuard {
-            s: self,
-            _not_send: PhantomData,
-        })
-    }
-
-    /// Exclusive hold, or EINTR once a signal is pending (Linux
-    /// down_write_interruptible)
-    #[track_caller]
-    pub fn write_interruptible(&self) -> Result<RwSemWriteGuard<'_, T>, KernelError> {
-        might_sleep();
-        let at = core::panic::Location::caller();
-        lockdep::sleep_check(self.addr(), self.class, 0, at);
-        self.lock_write(SleepState::Interruptible)?;
-        lockdep::sleep_push(self.addr(), self.class, 0, at);
-        Ok(RwSemWriteGuard {
-            s: self,
-            _not_send: PhantomData,
-        })
-    }
-
     /// Shared hold if no writer holds or waits and nobody queues,
     /// without sleeping (Linux down_read_trylock)
     #[track_caller]
@@ -794,6 +742,7 @@ impl<T: ?Sized> RwSem<T> {
 
     /// Exclusive hold if free and nobody queues, without sleeping (Linux
     /// down_write_trylock)
+    #[cfg(test)]
     #[track_caller]
     pub fn try_write(&self) -> Option<RwSemWriteGuard<'_, T>> {
         self.write_trylock().then(|| {

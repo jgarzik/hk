@@ -1,18 +1,20 @@
 //! Loadable kernel modules (`.ko`, Linux `kernel/module/`).
 //!
 //! Modules are ELF64 relocatable objects (`ET_REL`) linked against exported
-//! kernel (and dependency module) symbols in `__ksymtab`. Each exported symbol
+//! kernel (and dependency module) symbols in `__ksymtab`. Shared `#[repr(C)]`
+//! ABI types, descriptors, and symbol signatures live in the zero-dependency
+//! top-level `abi/` (`hk-abi`) leaf crate and are checked at compile time
+//! against every kernel export (`abi_check.rs`). Each exported symbol also
 //! carries a build-time DWARF type-graph CRC (`tools/genmodcrc.py`, matching
 //! Linux `CONFIG_MODVERSIONS` / `gendwarfksyms`) verified against the module's
 //! `__versions` section at load time, alongside `.modinfo` `vermagic` and
 //! strict W^X section mapping (`TEXT` R+X, `RODATA` R, `DATA`/`BSS` R+W NX).
 
+mod abi_check;
 pub mod blk_exports;
-pub mod drv_abi;
 pub mod drv_exports;
 pub mod elf;
 pub mod exports;
-pub mod fs_abi;
 pub mod fs_bridge;
 pub mod fs_dio;
 pub mod fs_exports;
@@ -24,99 +26,24 @@ pub mod syscall;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::ffi::CStr;
 
 use crate::arch::{CurrentArch, ModuleArchOps};
 use crate::sysctl::Ctl;
 use crate::util::error::KernelError;
 
+pub use hk_abi::drv as drv_abi;
+pub use hk_abi::fs as fs_abi;
+pub use hk_abi::module::{KernelSymbol, MODULE_NAME_LEN, ModVersionInfo, ThisModule};
+
 pub use kmod::request_module;
 pub use loader::{
-    Module, ModuleRef, delete_module, find_symbol, init, load_module, modparam_get,
-    modules_disabled, proc_modules, set_modules_disabled, try_module_get,
+    Module, ModuleRef, delete_module, init, load_module, modparam_get, modules_disabled,
+    proc_modules, set_modules_disabled, try_module_get,
 };
-
-/// Maximum module name length (Linux `MODULE_NAME_LEN`, including NUL).
-pub const MODULE_NAME_LEN: usize = 56;
 
 /// `finit_module(2)` flags (Linux `include/uapi/linux/module.h`).
 pub const MODULE_INIT_IGNORE_MODVERSIONS: u32 = 1;
 pub const MODULE_INIT_IGNORE_VERMAGIC: u32 = 2;
-
-/// One exported symbol entry in `__ksymtab` (32 bytes, 8-byte aligned).
-///
-/// The `crc` field starts as `0` at compile time and is patched in-place in
-/// the ELF `.__ksymtab` section by `tools/genmodcrc.py` from DWARF type DIEs.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct KernelSymbol {
-    pub addr: *const (),
-    pub name: *const u8,
-    pub namespace: *const u8,
-    pub crc: u32,
-    pub _pad: u32,
-}
-
-// SAFETY: `KernelSymbol` only stores immutable static pointers (`name`,
-// `namespace`) and an immutable code/data address (`addr`).
-unsafe impl Sync for KernelSymbol {}
-// SAFETY: same immutable static data.
-unsafe impl Send for KernelSymbol {}
-
-impl KernelSymbol {
-    /// Construct a `__ksymtab` entry for an exported symbol.
-    pub const fn new(addr: *const (), name: &'static CStr, namespace: &'static CStr) -> Self {
-        Self {
-            addr,
-            name: name.as_ptr().cast::<u8>(),
-            namespace: namespace.as_ptr().cast::<u8>(),
-            crc: 0,
-            _pad: 0,
-        }
-    }
-
-    /// Symbol name as a UTF-8 string slice.
-    pub fn name_str(&self) -> &str {
-        if self.name.is_null() {
-            return "";
-        }
-        // SAFETY: `self.name` points to a NUL-terminated static string from
-        // `KernelSymbol::new` or a validated module section.
-        unsafe { CStr::from_ptr(self.name.cast()) }
-            .to_str()
-            .unwrap_or("")
-    }
-
-    /// Symbol namespace as a UTF-8 string slice (`""` for default namespace).
-    pub fn namespace_str(&self) -> &str {
-        if self.namespace.is_null() {
-            return "";
-        }
-        // SAFETY: `self.namespace` points to a NUL-terminated static string.
-        unsafe { CStr::from_ptr(self.namespace.cast()) }
-            .to_str()
-            .unwrap_or("")
-    }
-}
-
-/// One symbol-version entry in a module's `__versions` section (Linux
-/// `struct modversion_info`: 64 bytes).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ModVersionInfo {
-    pub crc: u64,
-    pub name: [u8; MODULE_NAME_LEN],
-}
-
-/// Module descriptor placed in `.gnu.linkonce.this_module` by every `.ko`
-/// (Linux `struct module` minimal load-time header).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ThisModule {
-    pub name: [u8; MODULE_NAME_LEN],
-    pub init: Option<extern "C" fn() -> i32>,
-    pub exit: Option<extern "C" fn()>,
-}
 
 /// Kernel vermagic string matched against `.modinfo` `vermagic=` (Linux
 /// `VERMAGIC_STRING`).
@@ -215,6 +142,40 @@ pub static MODULE_CTLS: &[Ctl] = &[
 pub(crate) fn cstr_from_array(buf: &[u8]) -> Result<&str, KernelError> {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     core::str::from_utf8(&buf[..end]).map_err(|_| KernelError::ExecFormat)
+}
+
+/// Convert a positive or negative Linux errno from a `.ko` module into `KernelError`.
+#[inline]
+pub(in crate::module) fn errno_to_err(rc: i32) -> KernelError {
+    KernelError::from_errno(rc.unsigned_abs() as i32).unwrap_or(KernelError::Io)
+}
+
+/// Convert a C-ABI return code (`0` = Ok, non-zero = errno) into `Result<(), KernelError>`.
+#[inline]
+pub(in crate::module) fn errno_to_result(rc: i32) -> Result<(), KernelError> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(errno_to_err(rc))
+    }
+}
+
+/// Convert `Result<(), KernelError>` into a C-ABI return code (`0` or negative errno).
+#[inline]
+pub(in crate::module) fn err_to_i32(r: Result<(), KernelError>) -> i32 {
+    match r {
+        Ok(()) => 0,
+        Err(e) => e.to_errno_neg(),
+    }
+}
+
+/// Write a negative errno to `err_out` if non-null.
+#[inline]
+pub(in crate::module) fn set_err(err_out: *mut i32, e: KernelError) {
+    if !err_out.is_null() {
+        // SAFETY: caller provided a valid writable `err_out`.
+        unsafe { *err_out = e.to_errno_neg() };
+    }
 }
 
 /// Lookup an active module by name for callers holding a module reference

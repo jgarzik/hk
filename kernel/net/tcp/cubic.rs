@@ -8,7 +8,7 @@
 //! and the ACK's RTT the us sample of tcp_clean_rtx_queue, as Linux. No
 //! pacing (SK_PACING_NONE): the ACK-train threshold is halved.
 
-use super::cb::{TcpCb, before};
+use super::cb::{Seq, TcpCb};
 use super::cong::{AckSample, CaEvent, CongOps, reno_undo_cwnd};
 use super::recovery::CaState;
 use super::timer::usecs_to_jiffies;
@@ -77,7 +77,7 @@ pub struct Bictcp {
     /// HyStart round: its start (us), its end_seq, the last close ACK
     /// (us), its minimum RTT (us)
     pub round_start: u32,
-    pub end_seq: u32,
+    pub end_seq: Seq,
     pub last_ack: u32,
     pub curr_rtt: u32,
 }
@@ -190,7 +190,7 @@ impl Bictcp {
     pub fn tx_start(&mut self, delta: i32, now: u32) {
         if self.epoch_start != 0 && delta > 0 {
             self.epoch_start = self.epoch_start.wrapping_add(delta as u32);
-            if before(now, self.epoch_start) {
+            if (now.wrapping_sub(self.epoch_start) as i32) < 0 {
                 self.epoch_start = now;
             }
         }
@@ -255,7 +255,7 @@ impl Cubic {
     /// Linux hystart_update: leave slow start at the ACK train's end
     /// or once the round's delay rises
     fn hystart_update(tp: &mut TcpCb, delay: u32) {
-        if before(tp.cong.ca.cubic.end_seq, tp.snd_una) {
+        if tp.cong.ca.cubic.end_seq.before(tp.snd_una) {
             Self::hystart_reset(tp);
         }
         let cwnd = tp.cong.snd_cwnd();
@@ -321,7 +321,7 @@ impl CongOps for Cubic {
     }
 
     /// cubictcp_cong_avoid
-    fn cong_avoid(&self, tp: &mut TcpCb, _ack: u32, mut acked: u32) {
+    fn cong_avoid(&self, tp: &mut TcpCb, _ack: Seq, mut acked: u32) {
         if !tp.cong.cwnd_limited() {
             return;
         }
@@ -393,9 +393,9 @@ mod tests {
         let mut tp = TcpCb::new(Cfg::default(), Arc::default(), Default::default());
         tp.live.mss.set(1000);
         tp.state = TcpState::Established;
-        tp.snd_una = 1;
-        tp.snd_nxt = 1;
-        tp.snd_max = 1;
+        tp.snd_una = Seq::new(1);
+        tp.snd_nxt = Seq::new(1);
+        tp.snd_max = Seq::new(1);
         tp.assign_cc(find("cubic").unwrap());
         tp.init_cc();
         tp
@@ -517,7 +517,7 @@ mod tests {
         let mut tp = cb();
         tp.cong.ca.cubic.epoch_start = 7;
         tp.cong.ca.cubic.last_max_cwnd = 50;
-        tp.snd_max = tp.snd_max.wrapping_add(20_000);
+        tp.snd_max += 20_000;
         tp.cong.set_cwnd(20);
         tp.enter_loss();
         // ssthresh from the window before; then cubictcp_state(Loss)
@@ -541,11 +541,7 @@ mod tests {
     }
 
     fn sample(tp: &mut TcpCb, rtt_us: i32) {
-        let s = AckSample {
-            pkts_acked: 1,
-            rtt_us,
-            in_flight: 0,
-        };
+        let s = AckSample { rtt_us };
         Cubic.pkts_acked(tp, &s);
     }
 
@@ -553,7 +549,7 @@ mod tests {
     fn hystart_exits_on_delay_increase() {
         let mut tp = cb();
         tp.cong.set_cwnd(32);
-        tp.snd_max = tp.snd_max.wrapping_add(64_000);
+        tp.snd_max += 64_000;
         tp.cong.ca.cubic.end_seq = tp.snd_max;
         // Samples 10 ms apart in time (no ACK train), 20 ms RTT
         for i in 0..9 {
@@ -563,8 +559,8 @@ mod tests {
         assert!(!tp.cong.ca.cubic.found);
         assert_eq!(tp.cong.ca.cubic.delay_min, 20_000);
         // A new round whose minimum RTT exceeds 20 + 4 ms
-        tp.snd_max = tp.snd_max.wrapping_add(64_000);
-        tp.snd_una = tp.cong.ca.cubic.end_seq.wrapping_add(1000);
+        tp.snd_max += 64_000;
+        tp.snd_una = tp.cong.ca.cubic.end_seq + 1000;
         for i in 0..9 {
             tp.tick(300 + 10 * i);
             sample(&mut tp, 25_000);
@@ -578,7 +574,7 @@ mod tests {
     fn hystart_exits_on_ack_train() {
         let mut tp = cb();
         tp.cong.set_cwnd(32);
-        tp.snd_max = tp.snd_max.wrapping_add(64_000);
+        tp.snd_max += 64_000;
         tp.tick(1000);
         tp.cong.ca.cubic.end_seq = tp.snd_max;
         tp.cong.ca.cubic.round_start = tp.mstamp_us();
@@ -599,7 +595,7 @@ mod tests {
         for (rate, found) in [(u64::MAX, true), (1 << 20, false)] {
             let mut tp = cb();
             tp.cong.set_cwnd(32);
-            tp.snd_max = tp.snd_max.wrapping_add(64_000);
+            tp.snd_max += 64_000;
             tp.pacing_rate = rate;
             tp.tick(1000);
             tp.cong.ca.cubic.end_seq = tp.snd_max;
@@ -631,11 +627,11 @@ mod tests {
         tp.tick(5000);
         // First epoch: cnt 20, so 20 ACKed packets add one
         for _ in 0..19 {
-            Cubic.cong_avoid(&mut tp, 0, 1);
+            Cubic.cong_avoid(&mut tp, Seq::ZERO, 1);
         }
         assert_eq!(tp.cong.snd_cwnd(), 10);
         assert_eq!(tp.cong.ca.cubic.cnt, 20);
-        Cubic.cong_avoid(&mut tp, 0, 1);
+        Cubic.cong_avoid(&mut tp, Seq::ZERO, 1);
         assert_eq!(tp.cong.snd_cwnd(), 11);
     }
 }

@@ -12,6 +12,7 @@ name = "kernel"
 path = "main.rs"
 
 [dependencies]
+hk-abi = { path = "../abi" }
 spin.workspace = true
 bitflags.workspace = true
 

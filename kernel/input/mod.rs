@@ -3,13 +3,11 @@
 //! Provides:
 //! - [`InputDev`]: hardware or virtual input device (capabilities, live state,
 //!   software autorepeat timer, scancode->keycode table, driver event callback).
-//! - [`InputHandler`] / [`InputHandle`]: kernel event consumers (`evdev` in P5,
-//!   VT `keyboard` handler in P6).
+//! - [`InputHandler`] / [`InputHandle`]: kernel event consumers (`evdev`,
+//!   VT `keyboard` handler).
 //! - `/sys/class/input` class (`INPUT_CLASS`) and devtmpfs `input/` prefix.
-//! - Designed cleanly so P7 loadable `.ko` input drivers (`usbhid`, `i8042`,
+//! - Designed so loadable `.ko` input drivers (`usbhid`, `atkbd`,
 //!   `virtio_input`) can construct and register `InputDev`s directly.
-
-#![allow(dead_code)]
 
 pub mod codes;
 pub mod evdev;
@@ -55,11 +53,6 @@ impl<const WORDS: usize> Bitmap<WORDS> {
         Self {
             words: [u64::MAX; WORDS],
         }
-    }
-
-    #[inline]
-    pub const fn max_bits(&self) -> usize {
-        WORDS * 64
     }
 
     #[inline]
@@ -185,8 +178,6 @@ impl InputDevOps for NoopOps {}
 
 /// Kernel consumer of input events (Linux `struct input_handler`).
 pub trait InputHandler: Send + Sync {
-    fn name(&self) -> &'static str;
-
     /// Return `true` if this handler wants to bind to `dev`.
     fn match_dev(&self, dev: &InputDev) -> bool;
 
@@ -369,12 +360,6 @@ impl InputDev {
     /// Return the sysfs `Device` handle if registered.
     pub fn sysfs_device(&self) -> Option<Arc<Device>> {
         self.sysfs_dev.lock().clone()
-    }
-
-    /// Return true if the device is shutting down.
-    #[inline]
-    pub fn is_going_away(&self) -> bool {
-        self.event_lock.lock().going_away
     }
 
     /// Query keycode for scancode (`EVIOCGKEYCODE` / `EVIOCGKEYCODE_V2`).
@@ -1004,9 +989,25 @@ fn input_class_uevent(d: &Device, env: &mut Vec<Vec<u8>>) {
     push_env_line(env, modalias);
 }
 
+struct InputClassOps;
+
+impl crate::base::ClassOps for InputClassOps {
+    fn devnode(&self, dev: &Device) -> Option<DevNode> {
+        input_devnode(dev)
+    }
+
+    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+        input_class_uevent(dev, env);
+    }
+}
+
 /// `/sys/class/input` class (Linux `input_class`).
-pub static INPUT_CLASS: Class =
-    Class::with_devnode_and_uevent("input", input_devnode, input_class_uevent);
+static INPUT_CLASS: spin::Once<crate::base::ClassReg> = spin::Once::new();
+
+/// Borrow the registered `/sys/class/input` class.
+pub fn input_class() -> &'static Arc<Class> {
+    INPUT_CLASS.get().expect("input::init").class()
+}
 
 struct InputRegistry {
     devices: Vec<Arc<InputDev>>,
@@ -1028,11 +1029,11 @@ impl InputRegistry {
 static INPUT_MUTEX: Mutex<InputRegistry> = Mutex::new(InputRegistry::new());
 
 #[inline(never)]
-fn add_sysfs_line(dir: &Arc<crate::fs::kernfs::KNode>, file: &[u8], val: String) {
+fn add_sysfs_line(dir: &Arc<crate::fs::filesystems::kernfs::KNode>, file: &[u8], val: String) {
     let _ = dir.create_file(
         file,
         0o444,
-        crate::fs::kernfs::show(move |out| {
+        crate::fs::filesystems::kernfs::show(move |out| {
             out.bytes(val.as_bytes());
             out.bytes(b"\n");
         }),
@@ -1040,7 +1041,7 @@ fn add_sysfs_line(dir: &Arc<crate::fs::kernfs::KNode>, file: &[u8], val: String)
 }
 
 #[inline(never)]
-fn add_sysfs_hex4(dir: &Arc<crate::fs::kernfs::KNode>, file: &[u8], v: u16) {
+fn add_sysfs_hex4(dir: &Arc<crate::fs::filesystems::kernfs::KNode>, file: &[u8], v: u16) {
     let mut s = String::new();
     push_hex4_lower(&mut s, v);
     add_sysfs_line(dir, file, s);
@@ -1093,7 +1094,7 @@ pub fn input_register_device(dev: Arc<InputDev>) -> Result<(), KernelError> {
         .try_reserve(1)
         .map_err(|_| KernelError::OutOfMemory)?;
     let sdev = device_create(DeviceInfo {
-        class: Some(&INPUT_CLASS),
+        class: Some(input_class().clone()),
         data: Some(sysfs_ref),
         attrs_dyn: Some(attrs),
         ..DeviceInfo::named(&sysname)
@@ -1166,19 +1167,17 @@ pub fn input_register_handler(handler: &'static dyn InputHandler) -> Result<(), 
     Ok(())
 }
 
-/// Visit every registered `InputDev` (for P6 `KDGETKEYCODE`/`KDSETKEYCODE`/`KDKBDREP`).
-pub fn for_each_device(mut f: impl FnMut(&Arc<InputDev>) -> bool) {
-    let reg = INPUT_MUTEX.lock();
-    for dev in &reg.devices {
-        if !f(dev) {
-            break;
-        }
-    }
-}
-
 /// Initialize the input core, `evdev` handler, and `/dev/uinput` misc device.
 pub fn init() {
-    INPUT_CLASS.register();
+    INPUT_CLASS.call_once(|| {
+        Class::register(
+            "input",
+            crate::util::kalloc::box_nofail(InputClassOps),
+            false,
+            None,
+        )
+        .expect("input class")
+    });
     evdev::init();
     uinput::init();
 }
@@ -1220,9 +1219,6 @@ mod tests {
         struct RecHandler;
         static LOG: IrqSpinlock<Vec<(u16, u16, i32)>> = IrqSpinlock::new(Vec::new());
         impl InputHandler for RecHandler {
-            fn name(&self) -> &'static str {
-                "rec"
-            }
             fn match_dev(&self, _: &InputDev) -> bool {
                 false
             }

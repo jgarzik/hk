@@ -62,9 +62,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
+use crate::sync::Spinlock;
 use crate::sync::rcu::{self, RcuArc, RcuHead, RcuReadGuard};
-use crate::sync::spin::Mutex;
 use crate::sync::{IrqSpinlock, UniqueOwner};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::time::timer::{Alarm, ArcTimer};
@@ -155,6 +155,7 @@ pub struct Parms {
 
 impl Parms {
     /// Linux arp_tbl defaults, the reachable time not randomized
+    #[cfg(test)]
     pub const DEFAULT: Self = Self {
         base_reachable: 30_000,
         reachable: 30_000,
@@ -771,21 +772,13 @@ pub struct Neighbour {
     pub dev: Arc<NetDevice>,
     /// Its address's type, RTN_* (Linux neigh->type)
     ty: u8,
-    inner: Mutex<Inner>,
+    inner: Spinlock<Inner>,
 }
 
 crate::hadapter!(NeighHashLink, Neighbour, hash);
 crate::owned_adapter!(pub NeighDevLink, Neighbour, dev_list, dev_owner);
 crate::owned_adapter!(NeighGcLink, Neighbour, gc_list, gc_owner);
 crate::owned_adapter!(NeighManagedLink, Neighbour, managed_list, managed_owner);
-
-impl Neighbour {
-    /// Cached link-layer address if this neighbour currently has a valid NUD state.
-    pub fn ha_if_valid(&self) -> Option<[u8; 6]> {
-        let g = self.inner.lock();
-        (g.st.state & nud::VALID != 0).then_some(g.st.ha)
-    }
-}
 crate::rcu_head!(Neighbour, rcu);
 
 impl Drop for Neighbour {
@@ -829,7 +822,7 @@ unsafe impl UniqueOwner for TblLocked {}
 /// Shared writer lock for neighbour tables (`ARP` and `NDP`). Fast-path
 /// lookups run locklessly under RCU; only table mutations, GC, and
 /// device flush acquire this lock.
-static TBL_LOCK: Mutex<TblLocked> = Mutex::new(TblLocked(()));
+static TBL_LOCK: Spinlock<TblLocked> = Spinlock::new(TblLocked(()));
 
 /// Per-table GC and managed entry lists protected by [`TBL_LOCK`].
 struct TblLists {
@@ -915,9 +908,9 @@ pub struct NeighTable {
     /// Last forced GC, ms (Linux tbl->last_flush, READ_ONCE)
     last_flush: AtomicU64,
     /// Proxy entries (Linux tbl->phash_buckets)
-    pub phash: crate::net::pneigh::PneighTable,
+    pub phash: crate::net::core::pneigh::PneighTable,
     /// Proxied requests waiting for their delay (Linux tbl->proxy_queue)
-    proxy: Mutex<SkbHead<Box<SkBuff>>>,
+    proxy: Spinlock<SkbHead<Box<SkBuff>>>,
     /// Fires at the earliest one's time (Linux tbl->proxy_timer)
     proxy_timer: Alarm,
     /// neigh_periodic_work (Linux tbl->gc_work), set by `start`
@@ -927,9 +920,7 @@ pub struct NeighTable {
     managed_work: spin::Once<Arc<IrqSpinlock<DelayedWork>>>,
 }
 
-pub fn now_ms() -> u64 {
-    crate::time::monotonic_ns() / 1_000_000
-}
+use crate::net::now_ms;
 
 /// Linux neigh_rand_reach_time: uniform in [base/2, 3*base/2)
 fn rand_reach(base: u64) -> u64 {
@@ -971,8 +962,8 @@ impl NeighTable {
             entries: AtomicUsize::new(0),
             gc_entries: AtomicUsize::new(0),
             last_flush: AtomicU64::new(0),
-            phash: crate::net::pneigh::PneighTable::new(ops.key_len),
-            proxy: Mutex::new(SkbHead::new()),
+            phash: crate::net::core::pneigh::PneighTable::new(ops.key_len),
+            proxy: Spinlock::new(SkbHead::new()),
             proxy_timer: Alarm::new(ops.proxy_timer),
             gc_work: spin::Once::new(),
             managed_work: spin::Once::new(),
@@ -999,7 +990,7 @@ impl NeighTable {
     /// neigh_periodic_work's re-queue)
     fn gc_delay(&self) -> u64 {
         let base = self.parms.val(var::BASE_REACHABLE_TIME);
-        crate::task::percpu::ms_to_ticks((base / 2).max(1000))
+        crate::task::sched::ms_to_ticks((base / 2).max(1000))
     }
 
     /// gc_thresh1/2/3 (index 0..3; a negative write counts as 0)
@@ -1018,6 +1009,7 @@ impl NeighTable {
         self.entries.load(Relaxed)
     }
 
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -1125,7 +1117,7 @@ impl NeighTable {
                 key: *key,
                 dev: dev.clone(),
                 ty,
-                inner: Mutex::new(Inner {
+                inner: Spinlock::new(Inner {
                     st,
                     arp_queue: SkbHead::new(),
                     arp_queue_len_bytes: 0,
@@ -1264,7 +1256,7 @@ impl NeighTable {
             .filter(|_| !self.lists.access(&o).managed.is_empty())
         {
             let ms = self.parms.val(var::INTERVAL_PROBE_TIME_MS);
-            SYSTEM_WQ.queue_delayed_work(w.clone(), crate::task::percpu::ms_to_ticks(ms));
+            SYSTEM_WQ.queue_delayed_work(w.clone(), crate::task::sched::ms_to_ticks(ms));
         }
     }
 
@@ -1335,7 +1327,7 @@ impl NeighTable {
             }
             for slot in &mut notes[..n_notes] {
                 if let Some((dev, info)) = slot.take() {
-                    notify_dev(&dev, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
+                    notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
                 }
             }
             if timed_out {
@@ -1393,7 +1385,7 @@ impl NeighTable {
                 drop(o);
                 for slot in &mut notes[..n_notes] {
                     if let Some((dev, info)) = slot.take() {
-                        notify_dev(&dev, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
+                        notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
                     }
                 }
                 o = TBL_LOCK.lock();
@@ -1476,8 +1468,17 @@ impl NeighTable {
             Act::None => {}
             Act::Solicit(dst) => {
                 // Linux neigh_probe: the newest queued packet's source
-                let hint = n.inner.lock().arp_queue.back().and_then(|s| s.saddr);
-                (self.ops.solicit)(n, dst, hint.map(key4));
+                let hint = n
+                    .inner
+                    .lock()
+                    .arp_queue
+                    .back()
+                    .and_then(|s| s.src_ip())
+                    .map(|ip| match ip {
+                        crate::net::IpAddr::V4(a) => key4(a),
+                        crate::net::IpAddr::V6(a) => key6(a),
+                    });
+                (self.ops.solicit)(n, dst, hint);
             }
             Act::Flush(ha) => {
                 let mut q = n.inner.lock().take_queue();
@@ -1521,7 +1522,7 @@ impl NeighTable {
             (act, lists(&i.st) != old, note)
         };
         if let Some((dev, info)) = note {
-            notify_dev(&dev, &info, crate::net::neigh_nl::RTM_NEWNEIGH, pid);
+            notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_NEWNEIGH, pid);
         }
         if changed {
             self.update_lists(n);
@@ -1709,7 +1710,7 @@ impl NeighTable {
             }
             for slot in &mut notes[..n_notes] {
                 if let Some((d, info)) = slot.take() {
-                    notify_dev(&d, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
+                    notify_dev(&d, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
                 }
             }
         }
@@ -1805,7 +1806,7 @@ impl NeighTable {
             (!i.dead && self.unused(&o, n, 1)).then(|| self.unlink(&mut o, nht, n, &mut i))
         };
         if let Some((dev, info)) = note {
-            notify_dev(&dev, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
+            notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
         }
     }
 
@@ -1851,7 +1852,7 @@ fn neigh_timer_handler(n: Arc<Neighbour>) {
         (act, note)
     };
     if let Some((dev, info)) = note {
-        notify_dev(&dev, &info, crate::net::neigh_nl::RTM_NEWNEIGH, 0);
+        notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_NEWNEIGH, 0);
     }
     tbl.after(&n, act);
 }
@@ -1912,7 +1913,7 @@ fn notify_dev(dev: &NetDevice, info: &NeighInfo, ty: u16, pid: u32) {
     let Some(net) = dev.net() else {
         return;
     };
-    crate::net::neigh_nl::notify(&net, info, ty, pid);
+    crate::net::core::neigh_nl::notify(&net, info, ty, pid);
 }
 
 pub fn key4(a: crate::net::Ipv4Addr) -> Key {

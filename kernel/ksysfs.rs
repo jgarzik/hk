@@ -3,9 +3,9 @@
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::fs::kernfs::sysfs;
-use crate::fs::kernfs::{self, Attr, SysBuf};
-use crate::sync::spin::Mutex;
+use crate::fs::filesystems::kernfs::sysfs;
+use crate::fs::filesystems::kernfs::{self, Attr, SysBuf};
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::arc_nofail;
 
@@ -18,8 +18,8 @@ const UEVENT_HELPER_PATH_LEN: usize = 256;
 /// Program run for each uevent and its length; empty: none (Linux
 /// uevent_helper, a fixed char array, CONFIG_UEVENT_HELPER_PATH ""; spin
 /// leaf, nothing allocated under it)
-static UEVENT_HELPER: Mutex<([u8; UEVENT_HELPER_PATH_LEN], usize)> =
-    Mutex::new(([0; UEVENT_HELPER_PATH_LEN], 0));
+static UEVENT_HELPER: Spinlock<([u8; UEVENT_HELPER_PATH_LEN], usize)> =
+    Spinlock::new(([0; UEVENT_HELPER_PATH_LEN], 0));
 
 struct UeventHelper;
 

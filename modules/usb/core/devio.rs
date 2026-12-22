@@ -144,22 +144,18 @@ pub fn usb_devt(busnum: u8, devnum: u8) -> (u16, u16) {
 
 #[cfg(not(test))]
 pub mod imp {
-    use alloc::boxed::Box;
     use alloc::format;
+    use alloc::string::String;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::cell::UnsafeCell;
-    use core::ffi::c_void;
-    use core::mem::ManuallyDrop;
     use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
-    use hk_mod::abi::HkFile;
     use hk_mod::chardev::{
-        CharDevRegistration, FileRef, IovDestRef, POLLERR, POLLHUP, POLLOUT, POLLWRNORM,
-        PollTableRef, major as chr_major,
+        CharDevOps, CharDevRegistration, FileRef, IovDestRef, POLLERR, POLLHUP, POLLOUT,
+        POLLWRNORM, PollTableRef, major as chr_major,
     };
     use hk_mod::dev::{DeviceRef, driver_name_raw, driver_probe_device_raw};
-    use hk_mod::drv_abi::{HkCharDevOps, HkDevice, HkDriverOps, HkIovDest, HkPollTable};
     use hk_mod::err::{
         EAGAIN, EBUSY, ECONNRESET, EFAULT, EINVAL, EIO, ENODATA, ENODEV, ENOENT, ENOMEM, ENOTTY,
         EOVERFLOW, EPIPE, ESHUTDOWN, ETIMEDOUT, ModResult,
@@ -172,7 +168,7 @@ pub mod imp {
     use hk_usb_abi::{Pipe, SetupPacket, UsbError, UsbSpeed, descriptor_type};
 
     use super::*;
-    use crate::ko::{UsbDevNode, globals, usb_devnode_of_raw};
+    use crate::ko::{UsbDevNode, globals, usb_devnode_of};
     use crate::message::{clear_halt, usb_bulk_msg_len, usb_control_msg};
     use crate::urb::{Urb, usb_kill_urb, usb_poison_urb, usb_submit_urb, usb_unlink_urb};
 
@@ -208,63 +204,23 @@ pub mod imp {
     // `"usbfs"` pseudo-driver for claimed interfaces
     // ========================================================================
 
-    struct BoundUsbfs {
+    pub(crate) struct BoundUsbfs {
         idev_key: usize,
     }
 
-    /// # Safety
-    /// Invoked by driver core when `usbfs` explicitly claims an interface.
-    unsafe extern "C" fn usbfs_probe(
-        _ctx: *mut c_void,
-        dev: *const HkDevice,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        match try_box(BoundUsbfs {
-            idev_key: dev as usize,
-        }) {
-            Ok(b) => {
-                // SAFETY: `bound_out` is writable.
-                unsafe { *bound_out = Box::into_raw(b).cast::<c_void>() };
-                0
-            }
-            Err(e) => e,
-        }
+    pub(crate) fn usbfs_probe(dev: &DeviceRef) -> ModResult<BoundUsbfs> {
+        Ok(BoundUsbfs {
+            idev_key: dev.as_ptr() as usize,
+        })
     }
 
-    /// # Safety
-    /// Invoked when a `usbfs`-claimed interface unbinds.
-    unsafe extern "C" fn usbfs_remove(bound: *mut c_void) {
-        if bound.is_null() {
-            return;
-        }
-        // SAFETY: `bound` is a live `BoundUsbfs`.
-        let b = unsafe { &*bound.cast::<BoundUsbfs>() };
+    pub(crate) fn usbfs_remove(b: &BoundUsbfs) {
         let prev = globals().and_then(|g| g.usbfs_claims.lock().remove(&b.idev_key));
         if let Some((weak, ifno)) = prev
             && ifno < 64
             && let Some(ps) = weak.upgrade()
         {
             *ps.ifclaimed.lock() &= !(1u64 << ifno);
-        }
-    }
-
-    /// # Safety
-    /// Invoked once when `BoundUsbfs` drops.
-    unsafe extern "C" fn usbfs_drop_bound(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` came from `Box::into_raw`.
-            unsafe { drop(Box::from_raw(bound.cast::<BoundUsbfs>())) };
-        }
-    }
-
-    pub fn usbfs_driver_ops() -> HkDriverOps {
-        HkDriverOps {
-            ctx: core::ptr::null_mut(),
-            probe: usbfs_probe,
-            remove: Some(usbfs_remove),
-            shutdown: None,
-            drop_bound: Some(usbfs_drop_bound),
-            drop_ctx: None,
         }
     }
 
@@ -1125,30 +1081,22 @@ pub mod imp {
     // Character device callbacks (`/dev/bus/usb/BBB/DDD`, major 189)
     // ========================================================================
 
-    fn state_of(file: FileRef) -> ModResult<Arc<UsbDevState>> {
-        let p = file.get_private();
-        if p.is_null() {
-            return Err(ENODEV);
-        }
-        // SAFETY: `p` was stored via `Arc::into_raw` in `usbfs_open` and stays live until `usbfs_release`.
-        let borrowed = ManuallyDrop::new(unsafe { Arc::from_raw(p.cast::<UsbDevState>()) });
-        Ok(Arc::clone(&borrowed))
+    struct UsbfsCharDev {
+        node: Arc<UsbDevNode>,
     }
 
-    /// # Safety
-    /// Invoked on `open(/dev/bus/usb/BBB/DDD)`.
-    unsafe extern "C" fn usbfs_open(ctx: *mut c_void, file: *const HkFile) -> i32 {
-        if ctx.is_null() || file.is_null() {
-            return ENODEV;
-        }
-        // SAFETY: `ctx` is `Arc<UsbDevNode>` owned by the `ModCharDev`.
-        let node = ManuallyDrop::new(unsafe { Arc::from_raw(ctx.cast::<UsbDevNode>()) });
-        if node.is_disconnected() {
-            return ENODEV;
-        }
-        let build = || -> ModResult<Arc<UsbDevState>> {
-            try_arc(UsbDevState {
-                node: Arc::clone(&node),
+    impl CharDevOps for UsbfsCharDev {
+        type FileState = Arc<UsbDevState>;
+
+        const CAN_POLL: bool = true;
+        const POSITIONAL: bool = true;
+
+        fn open(&self, _file: &FileRef) -> ModResult<Arc<UsbDevState>> {
+            if self.node.is_disconnected() {
+                return Err(ENODEV);
+            }
+            let ps = try_arc(UsbDevState {
+                node: Arc::clone(&self.node),
                 async_state: IrqSpinlock::try_new(
                     AsyncState {
                         pending: AsyncList::new(1),
@@ -1159,59 +1107,27 @@ pub mod imp {
                 )?,
                 wait: WaitQueue::try_new()?,
                 ifclaimed: SleepMutex::try_new(0, 2)?,
-            })
-        };
-        let ps = match build() {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        node.add_open_file(&ps);
-        // SAFETY: `file` is live; ownership transfers to `file` until `usbfs_release`.
-        let f = unsafe { FileRef::from_raw(file) };
-        // SAFETY: paired with `Arc::from_raw` in `usbfs_release`.
-        unsafe { f.set_private(Arc::into_raw(ps).cast_mut().cast::<c_void>()) };
-        0
-    }
-
-    /// # Safety
-    /// Invoked on final `close` of a `/dev/bus/usb/BBB/DDD` fd.
-    unsafe extern "C" fn usbfs_release(_ctx: *mut c_void, file: *const HkFile) {
-        if file.is_null() {
-            return;
+            })?;
+            self.node.add_open_file(&ps);
+            Ok(ps)
         }
-        // SAFETY: `file` is live.
-        let f = unsafe { FileRef::from_raw(file) };
-        let p = f.get_private();
-        if !p.is_null() {
-            // SAFETY: clear private before dropping.
-            unsafe { f.set_private(core::ptr::null_mut()) };
-            // SAFETY: reclaims the `Arc<UsbDevState>` stored in `usbfs_open`.
-            let ps = unsafe { Arc::from_raw(p.cast::<UsbDevState>()) };
+
+        fn release(&self, _file: &FileRef, ps: Arc<UsbDevState>) {
             ps.cleanup_on_close();
             ps.node.remove_open_file(&ps);
         }
-    }
 
-    /// # Safety
-    /// Invoked on `read(/dev/bus/usb/BBB/DDD)`.
-    unsafe extern "C" fn usbfs_read(
-        _ctx: *mut c_void,
-        file: *const HkFile,
-        dst: *mut HkIovDest,
-        has_pos: bool,
-        pos_arg: u64,
-        read_out: *mut usize,
-    ) -> i32 {
-        let work = || -> ModResult<usize> {
-            // SAFETY: `file` and `dst` are live for this call.
-            let f = unsafe { FileRef::from_raw(file) };
-            // SAFETY: `dst` is live for this call.
-            let mut to = unsafe { IovDestRef::from_raw(dst) };
-            let ps = state_of(f)?;
+        fn read(
+            &self,
+            f: &FileRef,
+            ps: &Arc<UsbDevState>,
+            to: &mut IovDestRef,
+            at: Option<u64>,
+        ) -> ModResult<usize> {
             if ps.is_disconnected() {
                 return Err(ENODEV);
             }
-            let pos = if has_pos { pos_arg } else { f.pos() };
+            let pos = at.unwrap_or_else(|| f.pos());
             let dev_desc = &ps.node.dev.raw_device_desc;
             let cfg_desc = &ps.node.dev.raw_config_desc;
             let total = dev_desc.len() + cfg_desc.len();
@@ -1234,82 +1150,46 @@ pub mod imp {
                     copied += n;
                 }
             }
-            if !has_pos && copied > 0 {
+            if at.is_none() && copied > 0 {
                 f.set_pos(pos + copied as u64);
             }
             Ok(copied)
-        };
-        match work() {
-            Ok(n) => {
-                // SAFETY: `read_out` is writable.
-                unsafe { *read_out = n };
-                0
-            }
-            Err(e) => e,
         }
-    }
 
-    /// # Safety
-    /// Invoked on `llseek(/dev/bus/usb/BBB/DDD)`.
-    unsafe extern "C" fn usbfs_llseek(
-        _ctx: *mut c_void,
-        file: *const HkFile,
-        offset: i64,
-        whence: i32,
-        new_pos_out: *mut u64,
-    ) -> i32 {
-        let work = || -> ModResult<u64> {
-            // SAFETY: `file` is live.
-            let f = unsafe { FileRef::from_raw(file) };
-            let ps = state_of(f)?;
+        fn llseek(
+            &self,
+            f: &FileRef,
+            ps: &Arc<UsbDevState>,
+            offset: i64,
+            whence: i32,
+        ) -> ModResult<u64> {
             let size =
                 (ps.node.dev.raw_device_desc.len() + ps.node.dev.raw_config_desc.len()) as u64;
             f.generic_llseek(size, offset, whence)
-        };
-        match work() {
-            Ok(p) => {
-                // SAFETY: `new_pos_out` is writable.
-                unsafe { *new_pos_out = p };
-                0
-            }
-            Err(e) => e,
         }
-    }
 
-    /// # Safety
-    /// Invoked on `ioctl(/dev/bus/usb/BBB/DDD, cmd, arg)`.
-    unsafe extern "C" fn usbfs_ioctl(
-        _ctx: *mut c_void,
-        file: *const HkFile,
-        cmd: u32,
-        arg: u64,
-        ret_out: *mut i64,
-    ) -> i32 {
-        let work = || -> ModResult<i64> {
-            // SAFETY: `file` is live.
-            let f = unsafe { FileRef::from_raw(file) };
-            let ps = state_of(f)?;
+        fn ioctl(&self, _f: &FileRef, ps: &Arc<UsbDevState>, cmd: u32, arg: u64) -> ModResult<i64> {
             match cmd {
-                ioc::USBDEVFS_CONTROL => proc_control(&ps, arg),
-                ioc::USBDEVFS_BULK => proc_bulk(&ps, arg),
-                ioc::USBDEVFS_RESETEP => proc_resetep(&ps, arg),
-                ioc::USBDEVFS_CLEAR_HALT => proc_clear_halt(&ps, arg),
-                ioc::USBDEVFS_SETINTERFACE => proc_setinterface(&ps, arg),
-                ioc::USBDEVFS_SETCONFIGURATION => proc_setconfiguration(&ps, arg),
-                ioc::USBDEVFS_GETDRIVER => proc_getdriver(&ps, arg),
+                ioc::USBDEVFS_CONTROL => proc_control(ps, arg),
+                ioc::USBDEVFS_BULK => proc_bulk(ps, arg),
+                ioc::USBDEVFS_RESETEP => proc_resetep(ps, arg),
+                ioc::USBDEVFS_CLEAR_HALT => proc_clear_halt(ps, arg),
+                ioc::USBDEVFS_SETINTERFACE => proc_setinterface(ps, arg),
+                ioc::USBDEVFS_SETCONFIGURATION => proc_setconfiguration(ps, arg),
+                ioc::USBDEVFS_GETDRIVER => proc_getdriver(ps, arg),
                 ioc::USBDEVFS_CLAIMINTERFACE => {
                     if ps.is_disconnected() {
                         return Err(ENODEV);
                     }
-                    ioctl_write::<u32>(arg, |ifno| claim_interface_num(&ps, ifno))
+                    ioctl_write::<u32>(arg, |ifno| claim_interface_num(ps, ifno))
                 }
-                ioc::USBDEVFS_RELEASEINTERFACE => proc_releaseinterface(&ps, arg),
-                ioc::USBDEVFS_DISCONNECT_CLAIM => proc_disconnect_claim(&ps, arg),
-                ioc::USBDEVFS_IOCTL => proc_ioctl(&ps, arg),
-                ioc::USBDEVFS_SUBMITURB => proc_submiturb(&ps, arg),
-                ioc::USBDEVFS_DISCARDURB => proc_discardurb(&ps, arg),
-                ioc::USBDEVFS_REAPURB => proc_reapurb(&ps, arg, false),
-                ioc::USBDEVFS_REAPURBNDELAY => proc_reapurb(&ps, arg, true),
+                ioc::USBDEVFS_RELEASEINTERFACE => proc_releaseinterface(ps, arg),
+                ioc::USBDEVFS_DISCONNECT_CLAIM => proc_disconnect_claim(ps, arg),
+                ioc::USBDEVFS_IOCTL => proc_ioctl(ps, arg),
+                ioc::USBDEVFS_SUBMITURB => proc_submiturb(ps, arg),
+                ioc::USBDEVFS_DISCARDURB => proc_discardurb(ps, arg),
+                ioc::USBDEVFS_REAPURB => proc_reapurb(ps, arg, false),
+                ioc::USBDEVFS_REAPURBNDELAY => proc_reapurb(ps, arg, true),
                 ioc::USBDEVFS_CONNECTINFO => {
                     if ps.is_disconnected() {
                         return Err(ENODEV);
@@ -1339,82 +1219,25 @@ pub mod imp {
                 }
                 _ => Err(ENOTTY),
             }
-        };
-        match work() {
-            Ok(v) => {
-                // SAFETY: `ret_out` is writable.
-                unsafe { *ret_out = v };
-                0
+        }
+
+        fn poll(&self, _f: &FileRef, ps: &Arc<UsbDevState>, table: &mut PollTableRef) -> u16 {
+            table.poll_wait(&ps.wait);
+            let mut mask = 0u16;
+            if !ps.async_state.lock().completed.is_empty() {
+                mask |= POLLOUT | POLLWRNORM;
             }
-            Err(e) => e,
+            if ps.is_disconnected() {
+                mask |= POLLERR | POLLHUP;
+            }
+            mask
         }
     }
 
-    /// # Safety
-    /// Invoked on `poll(/dev/bus/usb/BBB/DDD)`.
-    unsafe extern "C" fn usbfs_poll(
-        _ctx: *mut c_void,
-        file: *const HkFile,
-        pt: *mut HkPollTable,
-    ) -> u16 {
-        // SAFETY: `file` is live.
-        let f = unsafe { FileRef::from_raw(file) };
-        let Ok(ps) = state_of(f) else {
-            return POLLERR | POLLHUP;
-        };
-        // SAFETY: `pt` is null or live.
-        let mut table = unsafe { PollTableRef::from_raw(pt) };
-        table.poll_wait(&ps.wait);
-        let mut mask = 0u16;
-        if !ps.async_state.lock().completed.is_empty() {
-            mask |= POLLOUT | POLLWRNORM;
-        }
-        if ps.is_disconnected() {
-            mask |= POLLERR | POLLHUP;
-        }
-        mask
-    }
-
-    /// # Safety
-    /// Invoked once when the `ModCharDev` for `/dev/bus/usb/BBB/DDD` drops.
-    unsafe extern "C" fn usbfs_drop_ctx(ctx: *mut c_void) {
-        if !ctx.is_null() {
-            // SAFETY: `ctx` came from `Arc::into_raw(node.clone())` in `register_usb_chardev`.
-            unsafe { drop(Arc::from_raw(ctx.cast::<UsbDevNode>())) };
-        }
-    }
-
-    /// Devnode callback (`bus/usb/BBB/DDD`, mode `0o664`).
-    ///
-    /// # Safety
-    /// Invoked by kernel devtmpfs when creating/removing a `usb_device` node.
-    pub unsafe extern "C" fn usb_devnode_cb(
-        _ctx: *mut c_void,
-        dev: *const HkDevice,
-        buf: *mut u8,
-        cap: usize,
-        len_out: *mut usize,
-        mode_out: *mut u16,
-    ) -> bool {
-        let Some(n) = usb_devnode_of_raw(dev) else {
-            return false;
-        };
-        let path = format!("bus/usb/{:03}/{:03}", n.busnum, n.devnum);
-        let bytes = path.as_bytes();
-        let copy = bytes.len().min(cap);
-        if copy > 0 && !buf.is_null() {
-            // SAFETY: `buf` is writable for `cap` bytes.
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copy) };
-        }
-        if !len_out.is_null() {
-            // SAFETY: `len_out` is writable.
-            unsafe { *len_out = bytes.len() };
-        }
-        if !mode_out.is_null() {
-            // SAFETY: `mode_out` is writable.
-            unsafe { *mode_out = 0o664 };
-        }
-        true
+    /// Devnode naming helper (`bus/usb/BBB/DDD`, mode `0o664`).
+    pub fn usb_devnode(dev: &DeviceRef) -> Option<(String, u16)> {
+        let n = usb_devnode_of(dev)?;
+        Some((format!("bus/usb/{:03}/{:03}", n.busnum, n.devnum), 0o664))
     }
 
     pub fn register_usb_chardev(
@@ -1423,32 +1246,13 @@ pub mod imp {
         let g = globals().ok_or(ENODEV)?;
         let (maj, min) = usb_devt(node.busnum, node.devnum);
         let name = format!("usbdev{}.{}", node.busnum, node.devnum);
-        let ctx_raw = Arc::into_raw(node.clone()).cast_mut().cast::<c_void>();
-        let ops = HkCharDevOps {
-            ctx: ctx_raw,
-            open: Some(usbfs_open),
-            release: Some(usbfs_release),
-            read: Some(usbfs_read),
-            write: None,
-            llseek: Some(usbfs_llseek),
-            ioctl: Some(usbfs_ioctl),
-            poll: Some(usbfs_poll),
-            drop_ctx: Some(usbfs_drop_ctx),
-            can_poll: true,
-            positional: true,
-            _pad: [0; 6],
-        };
-        // SAFETY: callbacks live until `usbfs_drop_ctx`; `g.owner` pins `usbcore.ko`
-        // while any `/dev/bus/usb/BBB/DDD` fd is open.
-        let reg = unsafe {
-            CharDevRegistration::register_raw(
-                chr_major::USB_DEVICE,
-                min,
-                &name,
-                Some(&g.owner),
-                ops,
-            )
-        }?;
+        let reg = CharDevRegistration::register(
+            chr_major::USB_DEVICE,
+            min,
+            &name,
+            Some(&g.owner),
+            UsbfsCharDev { node: node.clone() },
+        )?;
         Ok(((maj, min), reg))
     }
 }

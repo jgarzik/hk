@@ -1,9 +1,13 @@
 //! The attribute policies of NETLINK_ROUTE requests (Linux ifla_policy,
 //! ifa_ipv4_policy, rtm_ipv4_policy, rtm_nh_policy_*)
 
-use super::*;
+use super::addr::*;
+use super::link::*;
+use super::nexthop::*;
+use super::route::*;
 use crate::net::device::TXQLEN_MAX;
 use crate::net::netlink::policy::{Attr, Kind, Policy, table, with};
+use crate::net::uapi::IFNAMSIZ;
 use Kind::{Be16, Binary, Flag, Nested, NulStr, Reject, S32, Str, U8, U16, U32, Unspec};
 
 /// Longest hardware address, switch or port id (Linux MAX_ADDR_LEN,

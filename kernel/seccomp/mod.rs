@@ -22,7 +22,6 @@ pub mod check;
 mod filter;
 mod syscall;
 
-pub use check::check_syscall;
 pub use filter::SeccompFilter;
 pub use syscall::{prctl_get_seccomp, prctl_set_seccomp, sys_seccomp};
 
@@ -61,10 +60,12 @@ pub const SECCOMP_FILTER_FLAG_LOG: u32 = 1 << 1;
 /// Disable SSB (Speculative Store Bypass) mitigation
 pub const SECCOMP_FILTER_FLAG_SPEC_ALLOW: u32 = 1 << 2;
 /// Create a notification fd
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const SECCOMP_FILTER_FLAG_NEW_LISTENER: u32 = 1 << 3;
 /// TSYNC returns error count
 pub const SECCOMP_FILTER_FLAG_TSYNC_ESRCH: u32 = 1 << 4;
 /// Wait in killable state for notifications
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: u32 = 1 << 5;
 
 // =============================================================================
@@ -79,6 +80,7 @@ pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 /// Kill the thread (same as KILL for single-threaded)
 pub const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
 /// Alias for KILL_THREAD
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const SECCOMP_RET_KILL: u32 = SECCOMP_RET_KILL_THREAD;
 /// Disallow and send SIGSYS
 pub const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
@@ -96,6 +98,7 @@ pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 /// Mask for action field (upper 16 bits, but bit 15 is sign)
 pub const SECCOMP_RET_ACTION_FULL: u32 = 0xffff_0000;
 /// Mask for action field (unsigned comparison)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const SECCOMP_RET_ACTION: u32 = 0x7fff_0000;
 /// Mask for data field (lower 16 bits)
 pub const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
@@ -137,8 +140,13 @@ impl SeccompData {
 // =============================================================================
 
 /// x86_64 architecture
+#[cfg_attr(
+    all(target_arch = "aarch64", not(test)),
+    expect(dead_code, reason = "x86-64 only")
+)]
 pub const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 /// aarch64 architecture
+#[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
 pub const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
 
 /// Get the AUDIT_ARCH value for the current architecture
@@ -158,22 +166,19 @@ pub const MAX_ERRNO: u32 = 4095;
 // Task Exit Cleanup
 // =============================================================================
 
-use crate::task::tasklist::TASKLIST;
-
 /// Clean up task `t`'s seccomp state when it exits
 ///
-/// This releases the seccomp filter reference early (rather than waiting
-/// for the Task to be reaped). This follows the pattern used by other
-/// subsystems like namespaces and signal handling.
+/// Releases the seccomp filter reference early under `sighand->siglock`
+/// (rather than waiting for the Task to be reaped), dropping the filter
+/// after releasing the lock.
 pub fn exit_seccomp(t: &crate::task::Task) {
-    // The filter is released after TASKLIST
+    // The filter is released after siglock
     let _old = {
-        let mut table = TASKLIST.write();
-        table.view_mut(t).and_then(|mut task| {
-            task.task
-                .seccomp_mode
-                .store(SECCOMP_MODE_DISABLED, core::sync::atomic::Ordering::Relaxed);
-            task.take_seccomp_filter()
+        let rcu = crate::sync::rcu::read_lock();
+        crate::signal::lock_task_sighand(t, &rcu).and_then(|g| {
+            t.seccomp_mode
+                .store(SECCOMP_MODE_DISABLED, core::sync::atomic::Ordering::Release);
+            crate::signal::sig_of(t, &g).seccomp_filter.take()
         })
     };
 }

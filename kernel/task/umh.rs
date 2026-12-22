@@ -9,11 +9,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::system_state::{SystemState, system_state};
 use crate::task::argstr::ArgStrings;
-use crate::task::percpu::{WakeMode, can_sleep, create_umh_task, current, try_to_wake_up};
+use crate::task::current::current;
+use crate::task::fork::spawn_umh;
+use crate::task::sched::{WakeMode, can_sleep, try_to_wake_up};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::try_to_vec;
@@ -72,7 +74,7 @@ struct UmhArgs {
 }
 
 struct UmhWork {
-    args: SpinMutex<Option<UmhArgs>>,
+    args: Spinlock<Option<UmhArgs>>,
     done: Arc<UmhDone>,
 }
 
@@ -97,14 +99,14 @@ pub fn call_usermodehelper(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Kerne
 
     let done = try_arc(UmhDone::new())?;
     let work = try_arc(UmhWork {
-        args: SpinMutex::new(Some(UmhArgs {
+        args: Spinlock::new(Some(UmhArgs {
             path: path_vec,
             argv: arg_s,
             envp: env_s,
         })),
         done: done.clone(),
     })?;
-    let task = create_umh_task(
+    let task = spawn_umh(
         umh_entry,
         work as Arc<dyn core::any::Any + Send + Sync>,
         done.clone(),
@@ -134,8 +136,7 @@ fn umh_entry(arg: Arc<dyn core::any::Any + Send + Sync>) {
     let done = work.done.clone();
     drop(work);
 
-    let mut frame_alloc = crate::mm::frame_alloc::FrameAllocRef(&crate::FRAME_ALLOCATOR);
-    match crate::task::exec::do_execve(path, argv, envp, u64::MAX, &mut frame_alloc) {
+    match crate::task::exec::do_execve(path, argv, envp, u64::MAX) {
         Ok(never) => match never {},
         Err(e) => {
             done.complete(e.to_errno_neg());

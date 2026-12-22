@@ -15,15 +15,17 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
-use crate::net::icmp::IcmpErr;
 use crate::net::inet::devconf::{ci, orconf, rx_redirects};
-use crate::net::inet::fib::{FibEntry, FlowKey, RouteType};
-use crate::net::inet::ifaddr::{RT_SCOPE_LINK, inet_addr_onlink, inet_select_addr, ip_dev_find};
+use crate::net::inet::fib::{FibEntry, FlowKey};
+use crate::net::inet::icmp::IcmpErr;
+use crate::net::inet::ifaddr::{inet_addr_onlink, inet_select_addr, ip_dev_find};
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::nexthop::SelectedNh;
-use crate::net::ipv4::Ipv4Addr;
+use crate::net::uapi::RT_SCOPE_LINK;
+use crate::net::uapi::RouteType;
 use crate::sync::rcu::RcuHead;
 use crate::util::error::KernelError;
 use crate::util::rcuhlist::{HNode, RcuHList};
@@ -175,29 +177,15 @@ pub fn confirm_neigh(rt: &Rtable, daddr: Ipv4Addr) {
         }
         None => daddr,
     };
-    crate::net::arp::arp_tbl().confirm_key(&rt.dev, &crate::net::neigh::key4(key));
+    crate::net::inet::arp::arp_tbl().confirm_key(&rt.dev, &crate::net::core::neigh::key4(key));
 }
 
 /// lo's index (Linux LOOPBACK_IFINDEX): the input interface of an
 /// output lookup
 pub const LOOPBACK_IFINDEX: u32 = 1;
 
-/// What an output lookup knows of its sender besides the addresses
-/// (Linux flowi4_init_output's mark, uid, proto and ports): a socket's
-/// SO_MARK and owner, its protocol and ports; zeros for packets of no
-/// socket (Linux sock_net_uid(net, NULL): the namespace's root, 0 here)
-#[derive(Clone, Copy, Default)]
-pub struct OutKey {
-    pub tos: u8,
-    pub mark: u32,
-    pub uid: u32,
-    pub proto: u8,
-    pub sport: u16,
-    pub dport: u16,
-    /// `saddr` may be an address that is not local (Linux
-    /// FLOWI_FLAG_ANYSRC: IP_TRANSPARENT, IP_HDRINCL)
-    pub anysrc: bool,
-}
+/// Family-neutral output lookup key re-exported for IPv4 routing callers.
+pub use crate::net::sock::OutKey;
 
 impl OutKey {
     /// The flow from `saddr` to `daddr` through `oif` a lookup of ours
@@ -471,7 +459,7 @@ unsafe impl crate::sync::UniqueOwner for FnheLock {}
 /// Serializes the writers of every nexthop's exceptions (Linux
 /// fnhe_lock: a spin lock, leaf, thread context: ICMP input in softnet,
 /// expiry found by route output)
-static FNHE_LOCK: crate::sync::spin::Mutex<FnheLock> = crate::sync::spin::Mutex::new(FnheLock(()));
+static FNHE_LOCK: crate::sync::Spinlock<FnheLock> = crate::sync::Spinlock::new(FnheLock(()));
 
 /// A learned exception for one destination through a nexthop (Linux
 /// struct fib_nh_exception). Peer-driven (ICMP frag needed, redirects),
@@ -559,7 +547,7 @@ impl NhExceptions {
     /// older generation reset (rt_bind_exception)
     pub fn find(&self, daddr: Ipv4Addr, genid: u32) -> Option<Learned> {
         let chain = self.chain(daddr)?;
-        let now = crate::net::neigh::now_ms();
+        let now = crate::net::now_ms();
         {
             let g = crate::sync::rcu::read_lock();
             let e = chain.iter(&g).find(|e| e.daddr == daddr)?;
@@ -657,7 +645,7 @@ impl NhExceptions {
     /// under the lock, the oldest of a chain past its (randomized)
     /// depth removed first. No memory: nothing is learned.
     fn update(&self, daddr: Ipv4Addr, new: Learned, expires: u64, genid: u32) {
-        let now = crate::net::neigh::now_ms();
+        let now = crate::net::now_ms();
         let mut o = FNHE_LOCK.lock();
         let Some(chains) = self.chains(&o) else {
             return;
@@ -742,7 +730,7 @@ pub fn update_pmtu(net: &NetNamespace, rt: &Rtable, mtu: u32) {
             locked,
         }),
     };
-    let expires = crate::net::neigh::now_ms() + PMTU_EXPIRES;
+    let expires = crate::net::now_ms() + PMTU_EXPIRES;
     let genid = fnhe_genid(net);
     if let Some(fi) = &rt.fi
         && fi.nh_count() > 1
@@ -795,11 +783,11 @@ pub fn do_redirect(net: &NetNamespace, rt: &Rtable, key: &FlowKey, e: &IcmpErr<'
         }
         return;
     }
-    let tbl = crate::net::arp::arp_tbl();
-    let Ok(n) = tbl.create(&rt.dev, &crate::net::neigh::key4(gw), false) else {
+    let tbl = crate::net::inet::arp::arp_tbl();
+    let Ok(n) = tbl.create(&rt.dev, &crate::net::core::neigh::key4(gw), false) else {
         return;
     };
-    if n.state() & crate::net::neigh::nud::VALID == 0 {
+    if n.state() & crate::net::core::neigh::nud::VALID == 0 {
         // Ask; the next redirect will find it known
         tbl.event_send(&n);
         return;
@@ -813,7 +801,7 @@ pub fn do_redirect(net: &NetNamespace, rt: &Rtable, key: &FlowKey, e: &IcmpErr<'
             gw: Some(gw),
             pmtu: None,
         };
-        let expires = crate::net::neigh::now_ms() + GC_TIMEOUT;
+        let expires = crate::net::now_ms() + GC_TIMEOUT;
         nh.exceptions
             .update(key.daddr, new, expires, fnhe_genid(net));
     }
@@ -885,7 +873,7 @@ mod tests {
     fn redirected_exception() {
         let nh = NhExceptions::default();
         let (d, gw) = (ip(192, 0, 2, 1), ip(192, 0, 2, 254));
-        let later = crate::net::neigh::now_ms() + 60_000;
+        let later = crate::net::now_ms() + 60_000;
         let to = Learned {
             gw: Some(gw),
             pmtu: None,
@@ -912,7 +900,7 @@ mod tests {
         let nh = NhExceptions::default();
         // No exceptions yet
         nh.update_mtu(1400, 1500);
-        let later = crate::net::neigh::now_ms() + 60_000;
+        let later = crate::net::now_ms() + 60_000;
         let (a, b, c) = (ip(192, 0, 2, 1), ip(192, 0, 2, 2), ip(192, 0, 2, 3));
         let locked = Pmtu {
             mtu: 552,
@@ -939,7 +927,7 @@ mod tests {
         let nh = NhExceptions::default();
         let d = ip(192, 0, 2, 1);
         assert_eq!(found(&nh, d, 0), None);
-        let later = crate::net::neigh::now_ms() + 60_000;
+        let later = crate::net::now_ms() + 60_000;
         nh.update(d, pm(m(1400)), later, 0);
         assert_eq!(found(&nh, d, 0), Some(m(1400)));
         nh.update(d, pm(m(1300)), later, 0);
@@ -970,7 +958,7 @@ mod tests {
     fn exception_generations() {
         let nh = NhExceptions::default();
         let d = ip(198, 51, 100, 9);
-        let later = crate::net::neigh::now_ms() + 60_000;
+        let later = crate::net::now_ms() + 60_000;
         nh.update(d, pm(m(1280)), later, 4);
         assert_eq!(found(&nh, d, 4), Some(m(1280)));
         assert_eq!(found(&nh, d, 5), None);

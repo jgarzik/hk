@@ -12,7 +12,6 @@ pub mod completion;
 pub mod waitqueue;
 
 mod irqflags;
-mod irqspin;
 pub mod lockdep;
 mod locked_by;
 mod mutex;
@@ -25,38 +24,38 @@ mod seqlock;
 mod sole;
 pub mod spin;
 
-pub use irqflags::{
-    IrqFlags, IrqSaveGuard, irqs_disabled, local_irq_guard, local_irq_restore, local_irq_save,
-};
-pub use irqspin::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard, IrqSpinlock, IrqSpinlockGuard};
+pub use irqflags::{irqs_disabled, local_irq_guard};
 pub use locked_by::{
-    InstanceCell, InstanceGuard, InstanceLock, InstanceRef, InstanceRefMut, LockedBy, LockedByBoth,
+    InstanceCell, InstanceGuard, InstanceLock, InstanceRefMut, LockedBy, LockedByBoth,
     LockedByEither, LockedCell, UniqueOwner,
 };
 pub use mutex::{Mutex, MutexGuard};
 pub use racy::RacyCell;
 pub use rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard};
-pub use seqlock::{SeqCount, SeqCountGuard, SeqLock, SeqWriteGuard};
+pub use seqlock::{SeqCount, SeqCountGuard, SeqLock};
 pub use sole::{Sole, SoleCell, Word};
+#[cfg(test)]
+pub use spin::SpinRwReadGuard;
+pub use spin::{IrqRwLock, IrqSpinlock, IrqSpinlockGuard, SpinRwLock, Spinlock, SpinlockGuard};
 
 /// What the sleeping locks take from the scheduler
 #[cfg(not(test))]
 mod sched {
     pub use crate::sync::waitqueue::signal_pending_state;
     use crate::task::Task;
-    pub use crate::task::percpu::{get_ticks, schedule, set_current_state};
+    pub use crate::task::sched::wake_q::WakeQ;
+    pub use crate::task::sched::{get_ticks, schedule, set_current_state};
     pub use crate::task::tasklist::TaskRef;
-    pub use crate::task::wake_q::WakeQ;
 
     /// The caller is a task that may sleep (not tid 0: an idle task or
     /// the boot context, which never contend for a sleeping lock)
     pub fn can_sleep() -> bool {
-        crate::task::percpu::can_sleep()
+        crate::task::sched::can_sleep()
     }
 
     /// The current task, queued as a sleeping lock's waiter
     pub fn waiter_task() -> *const Task {
-        &raw const *crate::task::percpu::current()
+        &raw const *crate::task::current::current()
     }
 
     /// The current task's identity as a sleeping lock's owner (Linux
@@ -70,7 +69,7 @@ mod sched {
 
     /// The current task has an RT policy (rwsem handoff at once)
     pub fn current_rt() -> bool {
-        crate::task::is_rt_policy(crate::task::percpu::current().se.policy())
+        crate::task::is_rt_policy(crate::task::current::current().se.policy())
     }
 
     /// A reference to a waiter's task, to wake it after the wait lock
@@ -91,7 +90,7 @@ mod sched {
 mod sched {
     extern crate std;
     use crate::task::Task;
-    use crate::task::percpu::SleepState;
+    use crate::task::sched::SleepState;
     use core::sync::atomic::{AtomicU64, Ordering};
 
     pub type TaskRef = *const Task;
@@ -222,7 +221,7 @@ pub fn might_alloc_pages(order: u32) {
         && crate::cpu::try_this_id().is_some()
         && crate::system_state::checks_apply()
         && sched::can_sleep()
-        && !crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC)
+        && !crate::task::current::current().has_flag(crate::task::pf::MEMALLOC)
     {
         alloc_pages_fail(order, core::panic::Location::caller());
     }
@@ -262,7 +261,7 @@ fn alloc_pages_fail(order: u32, at: &'static core::panic::Location<'static>) {
         at,
         crate::arch::preempt_count(),
         irqs_disabled(),
-        crate::task::percpu::current_tid()
+        crate::task::current::current_tid()
     );
     CurrentArch::dump_stack();
 }
@@ -301,7 +300,7 @@ pub fn might_alloc_fail(size: usize, align: usize) {
         align,
         crate::arch::preempt_count(),
         irqs_disabled(),
-        crate::task::percpu::current_tid()
+        crate::task::current::current_tid()
     );
     CurrentArch::dump_stack();
     busy.store(false, Ordering::Release);
@@ -323,7 +322,7 @@ fn atomic_sleep(at: &'static core::panic::Location<'static>) {
         crate::arch::preempt_count(),
         irqs_disabled(),
         CurrentArch::interrupt_depth(),
-        crate::task::percpu::current_tid()
+        crate::task::current::current_tid()
     );
     CurrentArch::dump_stack();
 }

@@ -441,6 +441,7 @@ pub fn is_dot_or_dotdot(name: &[u8]) -> bool {
 
 /// A decimal number as /proc names spell it (Linux name_to_int): digits
 /// only, no sign, no leading zero (except "0" itself), no overflow
+#[cfg(test)]
 pub fn name_to_int(name: &[u8]) -> Option<u64> {
     if name.is_empty() || (name.len() > 1 && name[0] == b'0') {
         return None;

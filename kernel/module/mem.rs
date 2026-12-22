@@ -1,21 +1,22 @@
 //! Virtual memory allocator for loadable kernel modules (`MODULES_VADDR`).
 //!
 //! Allocates page-aligned regions inside `arch::paging::MODULES_VADDR..+MODULES_SIZE`
-//! using the shared `mm::vmalloc::Map` bitmap, maps pages initially RW+NX for
+//! using the shared `mm::alloc::vmalloc::Map` bitmap, maps pages initially RW+NX for
 //! section copying and relocation, and seals each region to strict W^X before
 //! module `init()` executes (`TEXT` R+X + icache sync, `RODATA` R, `DATA` RW NX).
 //!
 //! Locking (doc/LOCKING.md 3.11 Modules):
-//! - `AREA`: spin leaf (`sync::spin::Mutex<Map>`), bitmap updates only.
+//! - `AREA`: spin leaf (`sync::Spinlock<Map>`), bitmap updates only.
 //! - `FLUSH`: sleeping `sync::Mutex<()>`, serializes lazy TLB purges.
 
 use crate::arch::paging::{MODULES_SIZE, MODULES_VADDR};
 use crate::arch::{CurrentArch, IoremapOps};
-use crate::mm::ioremap::{vmap_page, vmap_set_prot, vunmap_page};
-use crate::mm::tlb::flush_tlb_kernel_range;
-use crate::mm::vmalloc::Map;
+use crate::mm::alloc::page::OwnedFrame;
+use crate::mm::alloc::vmalloc::Map;
+use crate::mm::pgtable::ioremap::{vmap_page, vmap_set_prot, vunmap_page};
+use crate::mm::pgtable::tlb::flush_tlb_kernel_range;
 use crate::sync::Mutex as SleepMutex;
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
 const PAGE_SIZE: u64 = 4096;
@@ -23,7 +24,7 @@ const PAGES: usize = (MODULES_SIZE / PAGE_SIZE) as usize;
 const WORDS: usize = PAGES / 64;
 const AREA_END: u64 = MODULES_VADDR + MODULES_SIZE;
 
-static AREA: SpinMutex<Map<WORDS>> = SpinMutex::new(Map::new());
+static AREA: Spinlock<Map<WORDS>> = Spinlock::new(Map::new());
 static FLUSH: SleepMutex<()> = SleepMutex::new(());
 
 fn page_va(p: usize) -> u64 {
@@ -75,28 +76,20 @@ impl ModRegion {
         // Reserve `pages + 1` so the trailing guard page stays unmapped.
         let base = take_pages(pages + 1)?;
         for i in 0..pages {
-            let Some(frame) = crate::FRAME_ALLOCATOR.alloc() else {
+            let Some(frame) = crate::FRAME_ALLOCATOR.alloc_zeroed_frame() else {
                 // SAFETY: unwind only the `i` pages mapped so far in this fresh region.
                 unsafe { Self::unmap_and_free(base, i, pages + 1) };
                 return Err(KernelError::OutOfMemory);
             };
-            // SAFETY: freshly allocated RAM frame reached via the direct map.
-            unsafe {
-                core::ptr::write_bytes(
-                    crate::arch::paging::phys_to_virt(frame),
-                    0,
-                    PAGE_SIZE as usize,
-                );
-            }
             let va = base + i as u64 * PAGE_SIZE;
             // SAFETY: `va` is inside our freshly allocated unmapped module range
             // and `frame` is exclusively owned by this `ModRegion`.
-            if let Err(e) = unsafe { vmap_page(va, frame) } {
-                crate::FRAME_ALLOCATOR.free_pages(frame, 0);
-                // SAFETY: unwind the `i` pages mapped before this one.
+            if let Err(e) = unsafe { vmap_page(va, frame.phys_u64()) } {
+                // SAFETY: unwind the `i` pages mapped before this one (`frame` drops here).
                 unsafe { Self::unmap_and_free(base, i, pages + 1) };
                 return Err(e);
             }
+            let _ = frame.into_raw_u64();
         }
         if CurrentArch::FLUSH_NEW {
             flush_tlb_kernel_range(base, base + pages as u64 * PAGE_SIZE);
@@ -173,7 +166,9 @@ impl ModRegion {
             let chunk_end = base + i as u64 * PAGE_SIZE;
             flush_tlb_kernel_range(chunk_start, chunk_end);
             for &pa in &frames[..n] {
-                crate::FRAME_ALLOCATOR.free_pages(pa, 0);
+                // SAFETY: `pa` was allocated by `alloc_zeroed_frame`, just unmapped
+                // by `vunmap_page`, and the kernel TLB range was flushed above.
+                drop(unsafe { OwnedFrame::from_raw_u64(pa) });
             }
         }
         AREA.lock().put(va_page(base), reserved);

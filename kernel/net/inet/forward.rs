@@ -11,16 +11,16 @@
 
 use alloc::boxed::Box;
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::ethernet::PktType;
 use crate::net::gso;
-use crate::net::icmp::{self, Offender, code, icmp_type};
 use crate::net::inet::devconf::{self, ci};
+use crate::net::inet::icmp::{self, Offender, code, icmp_type};
+use crate::net::inet::ipv4::{self, Ipv4Addr, ip_checksum};
 use crate::net::inet::options;
 use crate::net::inet::peer::RedirectLimit;
 use crate::net::inet::route::{self, Rtable};
-use crate::net::ipv4::{self, Ipv4Addr, ip_checksum};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
@@ -81,7 +81,7 @@ pub fn ip_forward(net: &NetNamespace, mut skb: Box<SkBuff>, rt: &Rtable, redirec
             [0; 4],
         );
     }
-    if skb.ip_opt.is_strictroute && rt.gateway.is_some() {
+    if skb.v4().is_some_and(|m| m.opt.is_strictroute) && rt.gateway.is_some() {
         // A strict source route names every router
         return answer(
             net,
@@ -103,23 +103,23 @@ pub fn ip_forward(net: &NetNamespace, mut skb: Box<SkBuff>, rt: &Rtable, redirec
         return;
     };
     decrease_ttl(h);
-    if redirect && skb.ip_opt.srr == 0 {
+    if redirect && skb.v4().is_none_or(|m| m.opt.srr == 0) {
         send_redirect(net, &mut skb, rt);
     }
     if net.sysctl.ip_fwd_update_priority() {
-        skb.priority = crate::net::af_inet::rt_tos2priority(skb.head()[1]);
+        skb.priority = crate::net::inet::af_inet::rt_tos2priority(skb.head()[1]);
     }
-    if skb.ip_opt.optlen != 0 && !forward_options(net, &mut skb, rt) {
+    if skb.v4().is_some_and(|m| m.opt.optlen != 0) && !forward_options(net, &mut skb, rt) {
         return;
     }
     // Linux skb_clear_tstamp
     skb.tstamp = 0;
-    skb.ip_forwarded = true;
+    skb.v4_or_init().forwarded = true;
     if rt.dev.is_loopback() {
         let Ok(dst) = try_arc_gfp(rt.hold(), Gfp::ATOMIC) else {
             return;
         };
-        skb.ip_dst = Some(dst);
+        skb.v4_or_init().dst = Some(dst);
     }
     let src = source(&skb);
     // An error is counted where it happens (FragFails, the device's
@@ -142,7 +142,7 @@ fn decrease_ttl(h: &mut [u8]) {
 /// memory for a header to write to
 #[cold]
 fn forward_options(net: &NetNamespace, skb: &mut SkBuff, rt: &Rtable) -> bool {
-    let mut m = skb.ip_opt;
+    let mut m = skb.v4().map(|v| v.opt).unwrap_or_default();
     let h = skb.head();
     let key = crate::net::inet::fib::FlowKey {
         daddr: Ipv4Addr::from_be_bytes([h[16], h[17], h[18], h[19]]),
@@ -157,7 +157,8 @@ fn forward_options(net: &NetNamespace, skb: &mut SkBuff, rt: &Rtable) -> bool {
     let ours = || {
         route::prefsrc(net, &key)
             .or_else(|| {
-                use crate::net::inet::ifaddr::{RT_SCOPE_UNIVERSE, inet_select_addr};
+                use crate::net::inet::ifaddr::inet_select_addr;
+                use crate::net::uapi::RT_SCOPE_UNIVERSE;
                 inet_select_addr(net, &rt.dev, rt.nexthop(), RT_SCOPE_UNIVERSE)
             })
             .unwrap_or_default()
@@ -172,7 +173,7 @@ fn forward_options(net: &NetNamespace, skb: &mut SkBuff, rt: &Rtable) -> bool {
         let c = ip_checksum(h);
         h[10..12].copy_from_slice(&c.to_be_bytes());
     }
-    skb.ip_opt = m;
+    skb.v4_or_init().opt = m;
     true
 }
 
@@ -190,7 +191,7 @@ fn send_redirect(net: &NetNamespace, skb: &mut SkBuff, rt: &Rtable) {
     let Some(peer) = net.peers.get(src) else {
         return;
     };
-    let n = match peer.redirect_allow(crate::net::neigh::now_ms()) {
+    let n = match peer.redirect_allow(crate::net::now_ms()) {
         RedirectLimit::Send(n) => n,
         RedirectLimit::Wait => return,
     };
@@ -240,7 +241,7 @@ pub fn ip_error(net: &NetNamespace, mut skb: Box<SkBuff>, err: KernelError) {
     // Without memory for the peer there is no limit (Linux); icmp_send
     // has its own
     let peer = net.peers.get(source(&skb));
-    if peer.is_none_or(|p| p.error_allow(crate::net::neigh::now_ms())) {
+    if peer.is_none_or(|p| p.error_allow(crate::net::now_ms())) {
         answer(net, &mut skb, icmp_type::DEST_UNREACH, code, [0; 4]);
     }
 }

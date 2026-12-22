@@ -13,19 +13,19 @@
 //! never allocate or take a sleeping lock.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
+use crate::net::core::fib_rules::FibRules;
 use crate::net::device::{NetDevice, flags as dev_flags};
-use crate::net::inet::fib::{
+use crate::net::inet6::fib_rules::{Fib6Rule, fib6_rules_init};
+use crate::net::inet6::ifaddr::Inet6Ifaddr;
+use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
+use crate::net::rtnl::RtnlGuard;
+use crate::net::uapi::{
     NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_LOCAL, RT_TABLE_MAIN, RTPROT_KERNEL,
     RouteType,
 };
-use crate::net::inet6::fib_rules::Fib6Rules;
-use crate::net::inet6::ifaddr::Inet6Ifaddr;
-use crate::net::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
-use crate::net::rtnl::RtnlGuard;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
@@ -46,7 +46,6 @@ pub mod rtf {
     pub const ADDRCONF: u32 = 0x0004_0000;
     pub const EXPIRES: u32 = 0x0040_0000;
     pub const LOCAL: u32 = 0x8000_0000;
-    pub const NONEXTHOP: u32 = 0x0020_0000;
 }
 
 /// Configuration for inserting or deleting an IPv6 route.
@@ -67,7 +66,6 @@ pub struct Fib6Config {
     pub mtu: u32,
     pub hoplimit: u8,
     pub expires_ms: u64,
-    pub onlink: bool,
 }
 
 impl Default for Fib6Config {
@@ -88,7 +86,6 @@ impl Default for Fib6Config {
             mtu: 0,
             hoplimit: 0,
             expires_ms: 0,
-            onlink: false,
         }
     }
 }
@@ -111,7 +108,6 @@ pub struct Fib6Entry {
     pub hoplimit: u8,
     /// Monotonic expiry timestamp in ms (`0` = never expires).
     pub expires_ms: u64,
-    pub onlink: bool,
     dead: AtomicBool,
     link: Link,
     rcu: RcuHead,
@@ -120,16 +116,7 @@ pub struct Fib6Entry {
 crate::adapter!(pub Fib6EntryList, Fib6Entry, link);
 crate::rcu_head!(Fib6Entry, rcu);
 
-fn now_ms() -> u64 {
-    #[cfg(not(test))]
-    {
-        crate::time::monotonic_ns() / 1_000_000
-    }
-    #[cfg(test)]
-    {
-        0
-    }
-}
+use crate::net::now_ms;
 
 impl Fib6Entry {
     pub fn from_cfg(cfg: Fib6Config) -> Self {
@@ -171,7 +158,6 @@ impl Fib6Entry {
             mtu: cfg.mtu,
             hoplimit: cfg.hoplimit,
             expires_ms: cfg.expires_ms,
-            onlink: cfg.onlink,
             dead: AtomicBool::new(false),
             link: Link::new(),
             rcu: RcuHead::new(),
@@ -250,10 +236,6 @@ impl Fib6Table {
 
     pub fn entries<'a>(&'a self, g: &'a RcuReadGuard) -> RcuIter<'a, Fib6EntryList> {
         self.entries.iter(g)
-    }
-
-    pub fn snapshot(&self) -> Vec<Arc<Fib6Entry>> {
-        self.entries.snapshot()
     }
 
     /// Lookup longest-prefix match (lowest metric breaks ties) under a single
@@ -363,7 +345,7 @@ impl Fib6Table {
 /// Per-namespace IPv6 FIB + policy routing rules.
 pub struct Fib6 {
     tables: RcuList<Fib6TableList>,
-    pub rules: Fib6Rules,
+    pub rules: FibRules<Fib6Rule>,
 }
 
 impl Fib6 {
@@ -374,16 +356,12 @@ impl Fib6 {
         // RTM_GETROUTE dumps resume monotonically without skipping tables.
         tables.push_back(try_arc(Fib6Table::new(RT_TABLE_MAIN))?);
         tables.push_back(try_arc(Fib6Table::new(RT_TABLE_LOCAL))?);
-        let rules = Fib6Rules::new()?;
+        let rules = fib6_rules_init()?;
         Ok(Self { tables, rules })
     }
 
     pub fn tables<'a>(&'a self, g: &'a RcuReadGuard) -> RcuIter<'a, Fib6TableList> {
         self.tables.iter(g)
-    }
-
-    pub fn has_table(&self, id: u32) -> bool {
-        self.tables.find(|t| t.id == id).is_some()
     }
 
     pub fn get_table(&self, id: u32) -> Option<Arc<Fib6Table>> {

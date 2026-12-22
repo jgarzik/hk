@@ -59,26 +59,25 @@ hk_mod::pod!(VirtioInputEvent { type_, code, value });
 
 #[cfg(not(test))]
 mod driver {
-    use alloc::boxed::Box;
     use alloc::format;
     use alloc::string::String;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use core::ffi::c_void;
-    use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use core::sync::atomic::{AtomicBool, Ordering};
 
+    use hk_mod::dev::DeviceRef;
     use hk_mod::dma::{DmaAddr, DmaRing};
-    use hk_mod::drv_abi::{HkDevice, HkInputAbsInfo, HkInputId};
-    use hk_mod::err::{ENODEV, ENOMEM, ModResult};
+    use hk_mod::drv_abi::{HkInputAbsInfo, HkInputId};
+    use hk_mod::err::{ENOMEM, ModResult};
     use hk_mod::input::codes::{
         BUS_VIRTUAL, EV_ABS, EV_KEY, EV_LED, EV_MSC, EV_REL, EV_REP, EV_SND, EV_SW,
     };
     use hk_mod::input::{InputDev, InputDevBuilder, InputDevOps};
     use hk_mod::sync::IrqSpinlock;
-    use hk_mod::{printkln, try_arc, try_box};
+    use hk_mod::{printkln, try_arc};
     use hk_virtio_abi::{
-        HkVirtioDev, HkVirtioDriverOps, HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, VirtioDevRef,
-        VirtioDriverReg, VirtioIrq, Virtqueue, id,
+        HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, VirtioDevRef, VirtioDriverOps, VirtioDriverReg,
+        VirtioIrq, Virtqueue, id,
     };
 
     use super::{VirtioInputEvent, cfg_off, cfg_sel};
@@ -96,8 +95,6 @@ mod driver {
     const EV_LED_CNT: usize = 0x10;
     const EV_SND_CNT: usize = 0x08;
     const INPUT_PROP_CNT: usize = 0x20;
-
-    static DRV_REG: AtomicPtr<VirtioDriverReg> = AtomicPtr::new(core::ptr::null_mut());
 
     struct EventPool {
         ring: DmaRing<VirtioInputEvent>,
@@ -398,13 +395,11 @@ mod driver {
         }
     }
 
-    fn probe_inner(vdev_raw: *const HkVirtioDev) -> ModResult<Arc<ViShared>> {
-        // SAFETY: `vdev_raw` is live during `probe`.
-        let vdev = unsafe { VirtioDevRef::from_borrowed_raw(vdev_raw) }.ok_or(ENODEV)?;
+    fn probe_inner(vdev: &VirtioDevRef) -> ModResult<Arc<ViShared>> {
         let evt_lock = IrqSpinlock::try_new(None, 1)?;
         let sts_lock = IrqSpinlock::try_new(None, 2).and_then(try_arc)?;
         let ready = try_arc(AtomicBool::new(false))?;
-        let (eq, sq) = setup_queues(&vdev)?;
+        let (eq, sq) = setup_queues(vdev)?;
         *evt_lock.lock() = Some(eq);
         *sts_lock.lock() = Some(sq);
 
@@ -424,13 +419,13 @@ mod driver {
             }
         };
 
-        let mut name = cfg_string(&vdev, cfg_sel::ID_NAME);
+        let mut name = cfg_string(vdev, cfg_sel::ID_NAME);
         if name.is_empty() {
             name = String::from("VirtIO Input");
         }
-        let serial = cfg_string(&vdev, cfg_sel::ID_SERIAL);
+        let serial = cfg_string(vdev, cfg_sel::ID_SERIAL);
         let phys = format!("virtio-{}/input0", vdev.bus_id());
-        let id_sz = cfg_select(&vdev, cfg_sel::ID_DEVIDS, 0);
+        let id_sz = cfg_select(vdev, cfg_sel::ID_DEVIDS, 0);
         let dev_id = if id_sz >= 8 {
             HkInputId {
                 bustype: vdev.cfg16(cfg_off::DATA),
@@ -456,15 +451,15 @@ mod driver {
         };
 
         let mut bits_buf = [0u8; 128];
-        let prop_bits = cfg_bits_into(&vdev, cfg_sel::PROP_BITS, 0, &mut bits_buf, INPUT_PROP_CNT);
+        let prop_bits = cfg_bits_into(vdev, cfg_sel::PROP_BITS, 0, &mut bits_buf, INPUT_PROP_CNT);
         for_each_set_bit(&bits_buf, prop_bits, |b| builder.set_propbit(b));
 
-        if cfg_select(&vdev, cfg_sel::EV_BITS, EV_REP as u8) != 0 {
+        if cfg_select(vdev, cfg_sel::EV_BITS, EV_REP as u8) != 0 {
             builder.set_evbit(EV_REP);
         }
 
         let key_bits = cfg_bits_into(
-            &vdev,
+            vdev,
             cfg_sel::EV_BITS,
             EV_KEY as u8,
             &mut bits_buf,
@@ -476,7 +471,7 @@ mod driver {
         }
 
         let rel_bits = cfg_bits_into(
-            &vdev,
+            vdev,
             cfg_sel::EV_BITS,
             EV_REL as u8,
             &mut bits_buf,
@@ -488,7 +483,7 @@ mod driver {
         }
 
         let abs_bits = cfg_bits_into(
-            &vdev,
+            vdev,
             cfg_sel::EV_BITS,
             EV_ABS as u8,
             &mut bits_buf,
@@ -498,7 +493,7 @@ mod driver {
             builder.set_evbit(EV_ABS);
             for_each_set_bit(&bits_buf, abs_bits, |axis| {
                 builder.set_absbit(axis);
-                if cfg_select(&vdev, cfg_sel::ABS_INFO, axis as u8) >= 20 {
+                if cfg_select(vdev, cfg_sel::ABS_INFO, axis as u8) >= 20 {
                     builder.set_abs(
                         axis,
                         HkInputAbsInfo {
@@ -515,7 +510,7 @@ mod driver {
         }
 
         let msc_bits = cfg_bits_into(
-            &vdev,
+            vdev,
             cfg_sel::EV_BITS,
             EV_MSC as u8,
             &mut bits_buf,
@@ -527,7 +522,7 @@ mod driver {
         }
 
         let sw_bits = cfg_bits_into(
-            &vdev,
+            vdev,
             cfg_sel::EV_BITS,
             EV_SW as u8,
             &mut bits_buf,
@@ -539,7 +534,7 @@ mod driver {
         }
 
         let led_bits = cfg_bits_into(
-            &vdev,
+            vdev,
             cfg_sel::EV_BITS,
             EV_LED as u8,
             &mut bits_buf,
@@ -551,7 +546,7 @@ mod driver {
         }
 
         let snd_bits = cfg_bits_into(
-            &vdev,
+            vdev,
             cfg_sel::EV_BITS,
             EV_SND as u8,
             &mut bits_buf,
@@ -610,56 +605,26 @@ mod driver {
         Ok(dev)
     }
 
-    /// # Safety
-    /// Invoked by `virtio.ko` on matching device probe.
-    unsafe extern "C" fn vi_probe(
-        _ctx: *mut c_void,
-        _dev: *const HkDevice,
-        vdev_raw: *const HkVirtioDev,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        match probe_inner(vdev_raw) {
-            Ok(b) => {
-                // SAFETY: `bound_out` is writable.
-                unsafe { *bound_out = Arc::into_raw(b).cast_mut().cast::<c_void>() };
-                0
-            }
-            Err(e) => e,
-        }
-    }
+    struct VirtioInputDriver;
 
-    /// # Safety
-    /// Invoked by `virtio.ko` on unbind / unload.
-    unsafe extern "C" fn vi_remove(bound: *mut c_void) {
-        if bound.is_null() {
-            return;
-        }
-        // SAFETY: `bound` points to live `Arc<ViShared>` (borrowed without altering refcount).
-        let dev = unsafe { &*bound.cast::<ViShared>() };
-        dev.ready.store(false, Ordering::Release);
-        let _ = dev.vdev.reset();
-        dev.vdev.free_irq();
-        dev.input.unregister();
-        del_vqs(dev);
-    }
+    impl VirtioDriverOps for VirtioInputDriver {
+        type Bound = Arc<ViShared>;
 
-    /// # Safety
-    /// Invoked by `virtio.ko` on power-off/reboot.
-    unsafe extern "C" fn vi_shutdown(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` points to live `Arc<ViShared>`.
-            let dev = unsafe { &*bound.cast::<ViShared>() };
+        fn probe(&self, _dev: &DeviceRef, vdev: &VirtioDevRef) -> ModResult<Arc<ViShared>> {
+            probe_inner(vdev)
+        }
+
+        fn remove(&self, dev: &Arc<ViShared>) {
             dev.ready.store(false, Ordering::Release);
             let _ = dev.vdev.reset();
+            dev.vdev.free_irq();
+            dev.input.unregister();
+            del_vqs(dev);
         }
-    }
 
-    /// # Safety
-    /// Invoked once when bound state drops.
-    unsafe extern "C" fn vi_drop_bound(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` came from `Arc::into_raw`.
-            drop(unsafe { Arc::from_raw(bound.cast::<ViShared>()) });
+        fn shutdown(&self, dev: &Arc<ViShared>) {
+            dev.ready.store(false, Ordering::Release);
+            let _ = dev.vdev.reset();
         }
     }
 
@@ -668,37 +633,8 @@ mod driver {
         vendor: VIRTIO_DEV_ANY_ID,
     }];
 
-    extern "C" fn virtio_input_init() -> i32 {
-        let ops = HkVirtioDriverOps {
-            ctx: core::ptr::null_mut(),
-            features: 0,
-            probe: vi_probe,
-            remove: Some(vi_remove),
-            shutdown: Some(vi_shutdown),
-            drop_bound: Some(vi_drop_bound),
-            drop_ctx: None,
-        };
-        // SAFETY: `IDS` and `ops` are valid until `virtio_input_exit`.
-        let reg = match unsafe {
-            VirtioDriverReg::register_raw("virtio_input", "virtio_input", &IDS, ops)
-        } {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let boxed = match try_box(reg) {
-            Ok(b) => b,
-            Err(e) => return e,
-        };
-        DRV_REG.store(Box::into_raw(boxed), Ordering::Release);
-        0
-    }
-
-    extern "C" fn virtio_input_exit() {
-        let p = DRV_REG.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            // SAFETY: `p` came from `Box::into_raw`.
-            drop(unsafe { Box::from_raw(p) });
-        }
+    fn virtio_input_init() -> ModResult<VirtioDriverReg> {
+        VirtioDriverReg::register("virtio_input", "virtio_input", &IDS, VirtioInputDriver)
     }
 
     hk_mod::define_module! {
@@ -706,8 +642,8 @@ mod driver {
         license: "MIT",
         description: "VirtIO input device driver",
         alias: "virtio:d00000012v*",
+        state: VirtioDriverReg,
         init: virtio_input_init,
-        exit: Some(virtio_input_exit),
     }
 }
 

@@ -1403,9 +1403,22 @@ mod tests {
     #[test]
     fn dma_addr_and_ring_roundtrip() {
         assert!(!DmaAddr::INVALID.is_valid());
+        assert_eq!(DmaAddr::INVALID.raw(), 0);
         assert_eq!(DmaAddr::INVALID.add(16), None);
         assert_eq!(DmaAddr::INVALID.offset(8), None);
+        assert_eq!(DmaAddr::INVALID.checked_sub(DmaAddr(0x1000)), None);
 
+        let a = DmaAddr(0x1000);
+        assert!(a.is_valid());
+        assert_eq!(a.raw(), 0x1000);
+        assert_eq!(a.as_u64(), 0x1000);
+        assert_eq!(a.add(0x40), Some(DmaAddr(0x1040)));
+        assert_eq!(a.offset(0x80), Some(DmaAddr(0x1080)));
+        assert_eq!(DmaAddr(0x1080).checked_sub(a), Some(0x80));
+        assert_eq!(a.checked_sub(DmaAddr(0x1080)), None);
+        assert_eq!(DmaAddr(u64::MAX).add(1), None);
+
+        assert!(DmaRing::<Desc>::alloc(u64::MAX, 0, false).is_none());
         let ring = DmaRing::<Desc>::alloc(u64::MAX, 16, false).unwrap();
         assert_eq!(ring.len(), 16);
         assert!(!ring.is_empty());
@@ -1426,6 +1439,8 @@ mod tests {
         };
         ring.write(4, d);
         assert_eq!(ring.read(4), d);
+        assert_eq!(ring.try_read(16), None);
+        assert!(!ring.try_write(16, d));
         ring.write_field::<u16>(4, offset_of!(Desc, status), 0x8001);
         assert_eq!(ring.read_field::<u16>(4, offset_of!(Desc, status)), 0x8001);
         ring.sync_for_device();
@@ -1439,6 +1454,10 @@ mod tests {
     #[test]
     fn dma_box_copy_and_streaming_mapping() {
         let b = DmaBox::alloc(u64::MAX, 64, false).unwrap();
+        assert_eq!(b.size(), 64);
+        assert_eq!(b.dma_addr_at(0), Some(b.dma_addr()));
+        assert_eq!(b.dma_addr_at(63), b.dma_addr().offset(63));
+        assert_eq!(b.dma_addr_at(64), None);
         let src: [u8; 19] = core::array::from_fn(|i| (i as u8).wrapping_mul(3).wrapping_add(7));
         b.copy_from_slice(5, &src);
         let mut dst = [0u8; 19];

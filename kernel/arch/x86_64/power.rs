@@ -40,9 +40,6 @@ static POWER: spin::Once<Power> = spin::Once::new();
 struct Ports;
 
 impl PortIo for Ports {
-    fn inb(&mut self, port: u16) -> u8 {
-        inb(port)
-    }
     fn outb(&mut self, port: u16, val: u8) {
         outb(port, val)
     }

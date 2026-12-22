@@ -11,17 +11,17 @@ fn control_seq_within_shrunk_window() {
         // Two segments from the initial window of the peer, unanswered
         p.send_a(&pattern(2000));
         let (una, nxt) = (p.a.snd_una, p.a.snd_max);
-        assert_eq!(nxt.wrapping_sub(una), 2000);
+        assert_eq!(nxt.distance(una), 2000);
         let s = SegIn {
-            seq: p.a.rcv_nxt,
-            ack: una,
+            seq: p.a.rcv_nxt.raw(),
+            ack: una.raw(),
             flags: flags::ACK,
             wnd,
             data: b"x",
             ..Default::default()
         };
         p.a.feed(&s, p.now, &mut Out::default());
-        let want = nxt.wrapping_sub(over);
+        let want = (nxt - over).raw();
         let mut out = Out::default();
         p.a.send_ack(&mut out);
         assert_eq!(wire(&out)[0].seq, want, "ACK, wnd {wnd}");
@@ -74,7 +74,7 @@ fn zero_window_then_recovery() {
     // never past twice what the buffer holds
     let q = p.b.rcvq_len();
     assert!(q >= 1000 && q <= 2 * p.b.full_space() as usize, "{q}");
-    let una = p.a.snd_una.wrapping_sub(1);
+    let una = (p.a.snd_una - 1).raw();
     let probes = p.log.iter().filter(|l| l.1 && l.2.seq == una).count();
     assert!(probes >= 3, "zero window probes: {}", probes);
     // b reads slowly: everything arrives in order
@@ -136,9 +136,9 @@ fn shrunk_window_reopen_resends_rest() {
     assert_eq!(p.send_a(&pattern(3000)), 3000);
     p.run();
     let una = p.a.snd_una;
-    let ack = |p: &Pair, ack: u32, wnd: u16| SegIn {
-        seq: p.a.rcv_nxt,
-        ack,
+    let ack = |p: &Pair, ack: Seq, wnd: u16| SegIn {
+        seq: p.a.rcv_nxt.raw(),
+        ack: ack.raw(),
         flags: flags::ACK,
         wnd,
         ..Default::default()
@@ -155,7 +155,7 @@ fn shrunk_window_reopen_resends_rest() {
         p.a.feed(&ack(&p, una, 0), t, &mut out);
     }
     // The window opens, the head acked: the rest goes out now
-    let head = una.wrapping_add(1000);
+    let head = una + 1000;
     let mut out = Out::default();
     let now = p.now;
     p.a.feed(&ack(&p, head, 60_000), now, &mut out);
@@ -163,7 +163,7 @@ fn shrunk_window_reopen_resends_rest() {
     assert!(
         wire(&out)
             .iter()
-            .any(|s| s.seq == head && !s.data.is_empty()),
+            .any(|s| s.seq == head.raw() && !s.data.is_empty()),
         "rest of the flight resent at once"
     );
     // The next ordinary timeout retransmits; no ETIMEDOUT
@@ -189,7 +189,7 @@ fn window_edge_never_moves_left() {
         for (_, _, s) in p.log.iter().filter(|l| !l.1 && !l.2.has(flags::SYN)) {
             let e = s.ack.wrapping_add((s.wnd as u32) << p.b.rcv_wscale);
             if edge != 0 {
-                assert!(!crate::net::tcp::cb::before(e, edge), "window shrank");
+                assert!(Seq::new(e).after_eq(Seq::new(edge)), "window shrank");
             }
             edge = e;
         }
@@ -213,8 +213,8 @@ fn partial_window_waits_for_probe() {
         let mut p = Pair::new(1000);
         // A window of 384 bytes (3 units of 128)
         let s = SegIn {
-            seq: p.a.rcv_nxt,
-            ack: p.a.snd_una,
+            seq: p.a.rcv_nxt.raw(),
+            ack: p.a.snd_una.raw(),
             flags: flags::ACK,
             wnd: 3,
             ..Default::default()
@@ -237,7 +237,7 @@ fn partial_window_waits_for_probe() {
         p.a.on_timer(t, &mut out);
         let w = wire(&out);
         assert_eq!(w.len(), 1);
-        assert_eq!((w[0].seq, w[0].data.len()), (una, 384));
+        assert_eq!((w[0].seq, w[0].data.len()), (una.raw(), 384));
         assert!(!w[0].has(flags::FIN));
     }
 }
@@ -256,14 +256,14 @@ fn data_past_window() {
     assert_eq!(p.b.rcv_wnd(), 10_156);
     let flood = pattern(30_000);
     let seg = |p: &Pair| SegIn {
-        seq: p.b.rcv_nxt,
-        ack: p.b.snd_una,
+        seq: p.b.rcv_nxt.raw(),
+        ack: p.b.snd_una.raw(),
         flags: flags::ACK,
         wnd: 1000,
         data: &flood,
         ..Default::default()
     };
-    let end = p.b.rcv_nxt.wrapping_add(30_000);
+    let end = p.b.rcv_nxt + 30_000;
     let mut out = Out::default();
     p.b.feed(&seg(&p), p.now, &mut out);
     assert_eq!(p.b.rcv_nxt, end);
@@ -287,7 +287,7 @@ fn nomem_window_reopens() {
     let mut p = Pair::new(1000);
     let d = pattern(1000);
     let nxt = p.b.rcv_nxt;
-    p.b.feed(&to_b(&p, nxt, flags::ACK, &d), 0, &mut Out::default());
+    p.b.feed(&to_b(&p, nxt.raw(), flags::ACK, &d), 0, &mut Out::default());
     // What rmem_ok leaves after a drop
     p.b.ack_nomem = true;
     let mut out = Out::default();
@@ -307,7 +307,7 @@ fn nomem_window_reopens() {
     p.b.ack_nomem = true;
     p.b.send_ack(&mut Out::default());
     assert_eq!(p.b.rcv_wnd(), 0);
-    let at = p.b.rcv_nxt.wrapping_add(2000);
+    let at = (p.b.rcv_nxt + 2000).raw();
     let mut out = Out::default();
     p.b.feed(&to_b(&p, at, flags::RST | flags::ACK, &[]), 0, &mut out);
     assert_eq!(wire(&out).len(), 1, "challenge ACK");
@@ -331,11 +331,11 @@ fn fast_path_checks_window_and_ack() {
     p.b.mib = Some(mib.clone());
     assert_ne!(p.b.pred_flags, 0);
     let d = pattern(500);
-    let mut s = to_b(&p, p.b.rcv_nxt, flags::ACK, &d);
+    let mut s = to_b(&p, p.b.rcv_nxt.raw(), flags::ACK, &d);
     s.wnd = (p.b.snd_wnd >> p.b.snd_wscale) as u16;
     // Past the window, data queued: refused
     let adv = p.b.rcv_adv;
-    p.b.rcv_adv = p.b.rcv_nxt.wrapping_add(100);
+    p.b.rcv_adv = p.b.rcv_nxt + 100;
     p.b.rcv_mwnd_seq = p.b.rcv_adv;
     let nxt = p.b.rcv_nxt;
     p.b.feed(&s, p.now, &mut Out::default());
@@ -344,12 +344,12 @@ fn fast_path_checks_window_and_ack() {
     p.b.rcv_adv = adv;
     p.b.rcv_mwnd_seq = adv;
     // An old ACK: the data is taken, not as a prediction hit
-    s.ack = p.b.snd_una.wrapping_sub(5);
+    s.ack = (p.b.snd_una - 5).raw();
     p.b.feed(&s, p.now, &mut Out::default());
-    assert_eq!(p.b.rcv_nxt, nxt.wrapping_add(500));
+    assert_eq!(p.b.rcv_nxt, nxt + 500);
     assert_eq!(mib.net.fold(LINUX_MIB_TCPHPHITS), 0);
     // A current one is a hit
-    let mut s = to_b(&p, p.b.rcv_nxt, flags::ACK, &d);
+    let mut s = to_b(&p, p.b.rcv_nxt.raw(), flags::ACK, &d);
     s.wnd = (p.b.snd_wnd >> p.b.snd_wscale) as u16;
     p.b.feed(&s, p.now, &mut Out::default());
     assert_eq!(mib.net.fold(LINUX_MIB_TCPHPHITS), 1);
@@ -398,7 +398,7 @@ fn wscale_opens_large_window() {
     p.a.live.cwnd.set(1000);
     p.filter = drop_all;
     p.send_a(&data[400_000..]);
-    assert!(p.a.snd_max.wrapping_sub(p.a.snd_una) > 65535);
+    assert!(p.a.snd_max.distance(p.a.snd_una) > 65535);
     // The locked buffer picks its own scale (Linux SOCK_RCVBUF_LOCK)
     let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     b.rcvbuf = 4096;
@@ -433,8 +433,8 @@ fn old_ack_does_not_update_window() {
     let wnd = p.a.snd_wnd;
     assert!(wnd > 0);
     let old = SegIn {
-        seq: p.a.rcv_nxt.wrapping_add(10),
-        ack: p.a.snd_una.wrapping_sub(500),
+        seq: (p.a.rcv_nxt + 10).raw(),
+        ack: (p.a.snd_una - 500).raw(),
         flags: flags::ACK,
         wnd: 0,
         ts: Some((p.a.ts_recent.wrapping_add(1), 0)),
@@ -448,8 +448,8 @@ fn old_ack_does_not_update_window() {
     q.send_a(b"x");
     q.run();
     let far = SegIn {
-        seq: q.a.rcv_nxt,
-        ack: q.a.snd_una.wrapping_sub(5000),
+        seq: q.a.rcv_nxt.raw(),
+        ack: (q.a.snd_una - 5000).raw(),
         flags: flags::ACK,
         wnd: 0,
         ts: Some((q.a.ts_recent.wrapping_add(1), 0)),
@@ -476,8 +476,8 @@ fn dup_ack_does_not_shrink_window() {
     let wnd = p.a.snd_wnd;
     assert!(wnd > 1 << p.a.snd_wscale);
     let dup = SegIn {
-        seq: p.a.rcv_nxt,
-        ack: p.a.snd_una,
+        seq: p.a.rcv_nxt.raw(),
+        ack: p.a.snd_una.raw(),
         flags: flags::ACK,
         wnd: 1,
         ts: Some((p.a.ts_recent.wrapping_add(1), 0)),

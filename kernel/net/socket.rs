@@ -21,15 +21,15 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::Ordering;
 
+use crate::fs::dentry::LookupBits;
 use crate::fs::file::{File, FileOps, RwFlags, flags as fflags, nowait_rw};
 use crate::fs::inode::{
-    AsAny, Inode, InodeData, InodeMode, InodeOps, InodeRef, setattr_copy_times,
+    Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, setattr_copy, setattr_prepare,
 };
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::PollTable;
 use crate::net::msg::{Dst, MSG_DONTWAIT, MSG_NOSIGNAL, RecvMsg, SendMsg, Src};
 use crate::net::sock::{Sock, TIMEO_FOREVER, sf};
-use crate::time::Timespec;
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user};
 use crate::util::error::KernelError;
 
@@ -164,28 +164,9 @@ pub trait ProtoOps: Send + Sync {
         self.getsockopt(level, opt)
     }
     /// mmap of the socket file (Linux proto_ops->mmap; sock_no_mmap's
-    /// ENODEV by default); its pages are inserted by `map_page`
-    fn mmap(&self) -> Result<(), KernelError> {
+    /// ENODEV by default).
+    fn mmap(&self, _req: &crate::fs::MmapReq) -> Result<crate::fs::MmapSpec, KernelError> {
         Err(KernelError::NoDevice)
-    }
-    /// May a mapping start at byte `off` (Linux: vm_pgoff checked by
-    /// proto_ops->mmap)? Default: any offset.
-    fn mmap_offset(&self, _off: u64) -> Result<(), KernelError> {
-        Ok(())
-    }
-    /// A mapping of `len` bytes is about to be linked (`FileOps::mmap_hold`)
-    fn mmap_hold(&self, _len: u64) -> Result<Option<crate::mm::vma::VmHold>, KernelError> {
-        Ok(None)
-    }
-    /// Page `idx` of a mapping (`FileOps::map_page`)
-    ///
-    /// # Safety
-    /// As `FileOps::map_page`: the caller maps the page with the
-    /// reference taken here and drops it with the mapping; the
-    /// implementor returns a RAM frame that stays allocated while the
-    /// reference is held and holds only what user space may access.
-    unsafe fn map_page(&self, _idx: u64) -> Option<u64> {
-        None
     }
     /// `flags` includes MSG_DONTWAIT for non-blocking files
     fn sendmsg(&self, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, KernelError>;
@@ -221,15 +202,10 @@ pub trait ProtoOps: Send + Sync {
 }
 
 /// Inode private data: the protocol socket (Linux SOCKET_I), once it
-/// has one (Linux sock->sk is NULL until sock_graft)
-struct SockInode(spin::Once<Arc<dyn ProtoOps>>);
-
-impl AsAny for SockInode {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-impl InodeData for SockInode {}
+/// has one (Linux sock->sk is NULL until sock_graft); cleared on eviction
+/// so protocol sockets drop synchronously in `evict_inode`, never in an
+/// RCU callback.
+struct SockInode(crate::sync::Spinlock<Option<Arc<dyn ProtoOps>>>);
 
 /// A new socket inode's permissions (Linux sock_alloc: S_IRWXUGO)
 pub const SOCK_MODE: u16 = 0o777;
@@ -238,24 +214,30 @@ pub const SOCK_MODE: u16 = 0o777;
 struct SockInodeOps;
 
 impl InodeOps for SockInodeOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         Err(KernelError::OperationNotSupported)
     }
 
     /// Linux sockfs_setattr; the socket learns the mode, as it has no
     /// way back to its inode
-    fn setattr(
-        &self,
-        inode: &Inode,
-        atime: Option<Timespec>,
-        mtime: Option<Timespec>,
-        ctime: Option<Timespec>,
-    ) {
-        setattr_copy_times(inode, atime, mtime, ctime);
-        if let Some(s) = inode_sock(inode) {
+    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+        setattr_prepare(inode, attr)?;
+        if attr.size.is_some() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        setattr_copy(inode, attr);
+        if attr.mode.is_some()
+            && let Some(s) = inode_sock(inode)
+        {
             let perm = inode.mode().perm();
             s.sk().mode.store(perm, Ordering::Relaxed);
         }
+        Ok(())
+    }
+
+    fn evict_inode(&self, inode: &Inode) {
+        let sock = inode.data::<SockInode>().and_then(|s| s.0.lock().take());
+        drop(sock);
     }
 }
 
@@ -269,8 +251,7 @@ pub fn sock_of(file: &File) -> Option<Arc<dyn ProtoOps>> {
 }
 
 fn inode_sock(inode: &Inode) -> Option<Arc<dyn ProtoOps>> {
-    let p = inode.get_private()?;
-    p.as_any().downcast_ref::<SockInode>()?.0.get().cloned()
+    inode.data::<SockInode>()?.0.lock().clone()
 }
 
 /// A new sockfs file without a protocol socket yet (Linux sock_alloc,
@@ -285,22 +266,22 @@ pub struct NewSock {
 
 impl NewSock {
     pub fn alloc(nonblock: bool) -> Result<Self, KernelError> {
-        let cred = crate::task::current_cred();
+        let (fsuid, fsgid) = crate::task::with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
         let inode = Inode::alloc(Inode::new(
-            crate::fs::anon_inodes::get_next_ino(),
+            crate::fs::filesystems::anon_inodes::get_next_ino(),
             InodeMode::socket(SOCK_MODE),
-            cred.fsuid,
-            cred.fsgid,
+            fsuid,
+            fsgid,
             0,
             crate::time::TIMEKEEPER.current_time(),
-            Some(&crate::fs::pseudo::SOCKFS.sb()?),
+            Some(&crate::fs::filesystems::pseudo::SOCKFS.sb()?),
             &SockInodeOps,
         ))?;
         let fown = try_arc(crate::io::fasync::FOwner::default())?;
-        inode.set_private(try_arc(SockInode(spin::Once::new()))?);
+        inode.set_data(SockInode(crate::sync::Spinlock::new(None)))?;
         // On sockfs (Linux sock_alloc_file: alloc_file_pseudo, dname
         // "socket:[ino]")
-        let path = crate::fs::pseudo::SOCKFS.path("", inode.clone())?;
+        let path = crate::fs::filesystems::pseudo::SOCKFS.path("", inode.clone())?;
         let (mnt, dentry) = path.into_parts();
         let mut flags = fflags::O_RDWR;
         if nonblock {
@@ -316,10 +297,8 @@ impl NewSock {
     pub fn graft(self, sock: Arc<dyn ProtoOps>) -> FileRef {
         sock.sk().ino.store(self.inode.ino, Ordering::Release);
         sock.sk().fown.call_once(|| self.fown);
-        if let Some(p) = self.inode.get_private()
-            && let Some(i) = p.as_any().downcast_ref::<SockInode>()
-        {
-            i.0.call_once(|| sock);
+        if let Some(i) = self.inode.data::<SockInode>() {
+            *i.0.lock() = Some(sock);
         }
         self.file
     }
@@ -362,8 +341,8 @@ type CreateFn = fn(i32, i32) -> Result<Arc<dyn ProtoOps>, KernelError>;
 /// Registered address families
 static FAMILIES: &[(u16, CreateFn)] = &[
     (AF_UNIX, crate::net::unix::create),
-    (AF_INET, crate::net::af_inet::create),
-    (AF_INET6, crate::net::af_inet6::create),
+    (AF_INET, crate::net::inet::af_inet::create),
+    (AF_INET6, crate::net::inet6::af_inet6::create),
     (AF_NETLINK, crate::net::netlink::create),
     (AF_PACKET, crate::net::packet::create),
 ];
@@ -390,7 +369,8 @@ pub fn sock_sendmsg(
 ) -> Result<usize, KernelError> {
     let r = s.sendmsg(m, flags);
     if r == Err(KernelError::BrokenPipe) && flags & MSG_NOSIGNAL == 0 && s.sigpipe() {
-        let _ = crate::signal::send_signal(&crate::task::percpu::current(), crate::signal::SIGPIPE);
+        let _ =
+            crate::signal::send_signal(&crate::task::current::current(), crate::signal::SIGPIPE);
     }
     r
 }
@@ -435,12 +415,16 @@ impl FileOps for SockFile {
         };
         let r = sock_sendmsg(&*s, &mut m, if nb { MSG_DONTWAIT } else { 0 });
         m.data.restore(from);
-        crate::net::dev::netif_rx_flush_local();
+        crate::net::core::dev::netif_rx_flush_local();
         r
     }
 
     fn llseek(&self, _file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
         Err(KernelError::IllegalSeek)
+    }
+
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL | crate::fs::FMode::NOWAIT
     }
 
     fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
@@ -466,41 +450,12 @@ impl FileOps for SockFile {
     }
 
     /// Linux sock_mmap: the protocol's mmap
-    fn mmap(&self, file: &File, _shared: bool) -> Result<(), KernelError> {
-        sock_of(file).ok_or(KernelError::NotSocket)?.mmap()
-    }
-
-    fn mmap_offset(&self, file: &File, off: u64) -> Result<(), KernelError> {
-        sock_of(file)
-            .ok_or(KernelError::NotSocket)?
-            .mmap_offset(off)
-    }
-
-    fn mmap_hold(
+    fn mmap(
         &self,
         file: &File,
-        len: u64,
-    ) -> Result<Option<crate::mm::vma::VmHold>, KernelError> {
-        match sock_of(file) {
-            Some(s) => s.mmap_hold(len),
-            None => Ok(None),
-        }
-    }
-
-    fn maps_driver_pages(&self, file: &File) -> bool {
-        sock_of(file).is_some_and(|s| s.mmap().is_ok())
-    }
-
-    // SAFETY: the protocol's `map_page` has the same contract
-    unsafe fn map_page(
-        &self,
-        file: &File,
-        _off: u64,
-        idx: u64,
-    ) -> Option<Result<u64, KernelError>> {
-        let s = sock_of(file)?;
-        // SAFETY: the caller's obligations are passed on unchanged
-        unsafe { s.map_page(idx) }.map(Ok)
+        req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
+        sock_of(file).ok_or(KernelError::NotSocket)?.mmap(req)
     }
 
     /// Linux sock_fasync: the socket's list; an allocation failure is
@@ -577,6 +532,7 @@ pub const SO_BINDTODEVICE: i32 = 25;
 pub const SO_ATTACH_FILTER: i32 = 26;
 pub const SO_GET_FILTER: i32 = SO_ATTACH_FILTER;
 pub const SO_DETACH_FILTER: i32 = 27;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const SO_DETACH_BPF: i32 = SO_DETACH_FILTER;
 pub const SO_INCOMING_CPU: i32 = 49;
 pub const SO_ATTACH_BPF: i32 = 50;
@@ -631,7 +587,7 @@ fn unix_only(family: u16) -> Result<(), KernelError> {
     }
 }
 
-fn cap(c: u32) -> bool {
+fn cap(c: crate::task::Cap) -> bool {
     crate::task::capable(c)
 }
 
@@ -639,7 +595,7 @@ fn cap(c: u32) -> bool {
 fn sk_is_tcp(sk: &Sock) -> bool {
     matches!(sk.family, AF_INET | AF_INET6)
         && sk.stype == SOCK_STREAM
-        && sk.protocol == crate::net::af_inet::IPPROTO_TCP
+        && sk.protocol == crate::net::inet::af_inet::IPPROTO_TCP
 }
 
 /// SO_PRIORITY `val`: TC_PRIO_BESTEFFORT..=TC_PRIO_INTERACTIVE for
@@ -666,7 +622,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             return Err(KernelError::NotPermitted);
         }
         let locked = sk.filter_locked();
-        let f = try_arc(crate::net::filter::read_fprog(v, locked)?)?;
+        let f = try_arc(crate::net::core::filter::read_fprog(v, locked)?)?;
         let old = {
             let mut slot = sk.filter.write();
             if slot.locked {
@@ -708,7 +664,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
                 return Err(KernelError::InvalidArgument);
             }
-            let f = try_arc(crate::net::filter::Filter::from_ebpf(prog))?;
+            let f = try_arc(crate::net::core::filter::Filter::from_ebpf(prog))?;
             let old = {
                 let mut slot = sk.filter.write();
                 if slot.locked {
@@ -800,45 +756,38 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
 /// struct timeval of SO_RCVTIMEO/SO_SNDTIMEO -> ns (Linux
 /// sock_set_timeout: EDOM for bad usec, negative = 0, zero = forever)
 fn read_timeval(v: OptIn) -> Result<u64, KernelError> {
-    if v.len < 16 {
+    use crate::time::uapi::{LinuxTimeval, USEC_PER_SEC};
+    if v.len < core::mem::size_of::<LinuxTimeval>() {
         return Err(KernelError::InvalidArgument);
     }
-    let sec = get_user::<i64>(v.ptr).map_err(|_| KernelError::BadAddress)?;
-    let usec = get_user::<i64>(v.ptr + 8).map_err(|_| KernelError::BadAddress)?;
-    if !(0..1_000_000).contains(&usec) {
+    let tv = LinuxTimeval::read_user(UserPtr::new(v.ptr))?;
+    if !(0..USEC_PER_SEC).contains(&tv.tv_usec) {
         return Err(KernelError::MathDomain);
     }
-    if sec < 0 {
+    if tv.tv_sec < 0 {
         return Ok(0);
     }
-    if sec == 0 && usec == 0 {
+    if tv.tv_sec == 0 && tv.tv_usec == 0 {
         return Ok(TIMEO_FOREVER);
     }
-    Ok((sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(usec as u64 * 1000)
-        .min(TIMEO_FOREVER - 1))
+    Ok(tv.to_duration_ns()?.min(TIMEO_FOREVER - 1))
 }
 
 fn timeval_bytes(ns: u64) -> Vec<u8> {
-    let (sec, usec) = if ns == TIMEO_FOREVER {
-        (0, 0)
+    use crate::time::uapi::LinuxTimeval;
+    use crate::util::pod::IntoBytes;
+    let tv = if ns == TIMEO_FOREVER {
+        LinuxTimeval::default()
     } else {
-        (
-            (ns / 1_000_000_000) as i64,
-            ((ns % 1_000_000_000) / 1000) as i64,
-        )
+        LinuxTimeval::from_ns(ns)
     };
-    let mut b = Vec::with_capacity(16);
-    b.extend_from_slice(&sec.to_ne_bytes());
-    b.extend_from_slice(&usec.to_ne_bytes());
-    b
+    tv.as_bytes().to_vec()
 }
 
 /// SO_BINDTODEVICE: interface name; empty unbinds; changing an existing
 /// binding needs CAP_NET_RAW (Linux sock_bindtoindex_locked)
 fn bindtodevice(sk: &Sock, v: OptIn) -> Result<(), KernelError> {
-    let b = v.bytes(crate::net::inet::ifaddr::IFNAMSIZ - 1)?;
+    let b = v.bytes(crate::net::uapi::IFNAMSIZ - 1)?;
     let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     let name = core::str::from_utf8(&b[..n]).map_err(|_| KernelError::NoDevice)?;
     let idx = if name.is_empty() {

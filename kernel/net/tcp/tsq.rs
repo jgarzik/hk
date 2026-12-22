@@ -18,7 +18,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{Ordering, fence};
 
 use super::{TcpSock, deferred};
-use crate::net::dev::{Napi, NapiPoll, napi_complete_done, napi_schedule, softnet_napi};
+use crate::net::core::dev::{Napi, NapiPoll, napi_complete_done, napi_schedule, softnet_napi};
 use crate::sync::IrqSpinlock;
 use crate::util::kalloc::arc_nofail;
 use crate::util::list::ArcList;

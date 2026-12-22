@@ -7,7 +7,7 @@
 //!
 //! ## Locking
 //!
-//! `PNP_DEVICES` (`sync::spin::Mutex<Vec<PnpDevice>>`, thread context only,
+//! `PNP_DEVICES` (`sync::Spinlock<Vec<PnpDevice>>`, thread context only,
 //! leaf): populated once during boot-time ACPI parsing and queried during
 //! platform/driver initialization.
 
@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 use super::aml::{self, EXT_DEVICE_OP, EXT_OP_PREFIX, METHOD_OP, NAME_OP, SCOPE_OP};
 use super::crs::{self, Resources};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
 /// One ACPI/PNP device discovered from DSDT/SSDT `Device (...)` scopes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub struct PnpDevice {
 }
 
 /// Global list of ACPI PNP devices discovered at boot (thread context only, leaf).
-static PNP_DEVICES: Mutex<Vec<PnpDevice>> = Mutex::new(Vec::new());
+static PNP_DEVICES: Spinlock<Vec<PnpDevice>> = Spinlock::new(Vec::new());
 
 /// Decode a compressed 32-bit ACPI EISA ID (ACPI 6.5 Section 6.1.5) into its
 /// canonical 7-character ASCII form (e.g. `0x0105_D041` -> `"PNP0501"`).
@@ -248,22 +248,6 @@ pub fn record_devices(devs: Vec<PnpDevice>) {
         }
     }
     *PNP_DEVICES.lock() = devs;
-}
-
-/// Return a snapshot of all enumerated ACPI PNP devices.
-pub fn devices() -> Vec<PnpDevice> {
-    PNP_DEVICES.lock().clone()
-}
-
-/// Find all enumerated ACPI PNP devices matching hardware ID `hid`
-/// (e.g. `"PNP0501"`, `"PNP0B00"`, `"PNP0303"`).
-pub fn find_by_hid(hid: &str) -> Vec<PnpDevice> {
-    PNP_DEVICES
-        .lock()
-        .iter()
-        .filter(|d| d.hid == hid)
-        .cloned()
-        .collect()
 }
 
 #[cfg(test)]

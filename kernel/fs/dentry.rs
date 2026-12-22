@@ -5,7 +5,7 @@
 //!
 //! ## Locking Model
 //!
-//! Following Linux's `d_lock` pattern, each dentry has a single RwLock (`d_lock`)
+//! Following Linux's `d_lock` pattern, each dentry has a single SpinRwLock (`d_lock`)
 //! that protects all mutable state. This simplifies lock ordering and matches
 //! the proven Linux design.
 //!
@@ -24,7 +24,7 @@ use core::sync::atomic::{
     AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed, fence,
 };
 
-use crate::sync::spin::{Mutex as SpinMutex, RwLock};
+use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::hlist_bl::BlHead;
 use crate::util::list::{Link, List, OwnedList, Owner};
 
@@ -109,7 +109,7 @@ struct DentryLru {
 // pointers to `Sync` `Dentry` items unlinked before they are freed.
 unsafe impl Send for DentryLru {}
 
-static DENTRY_LRU: SpinMutex<DentryLru> = SpinMutex::new(DentryLru { list: List::new() });
+static DENTRY_LRU: Spinlock<DentryLru> = Spinlock::new(DentryLru { list: List::new() });
 
 /// An inode's dentries (Linux i_dentry) are in what its `i_lock` guards
 type Aliases = super::inode::ILocked;
@@ -256,6 +256,8 @@ bitflags::bitflags! {
         const FOLLOW = 1 << 0;
         /// The result must be a directory
         const DIRECTORY = 1 << 1;
+        /// Path walk may trigger automounts on missing entries (Linux `LOOKUP_AUTOMOUNT`)
+        const AUTOMOUNT = 1 << 2;
         /// linkat AT_EMPTY_PATH
         const LINKAT_EMPTY = 1 << 4;
         /// An RCU walk asks (no reference held)
@@ -601,7 +603,7 @@ pub struct Dentry {
     d_name: DNameSlot,
 
     /// Single lock protecting all mutable state (like Linux d_lock)
-    d_lock: RwLock<DentryInner>,
+    d_lock: SpinRwLock<DentryInner>,
 }
 
 impl Drop for Dentry {
@@ -657,7 +659,7 @@ impl Dentry {
             d_lru: Link::new(),
             d_lru_flags: AtomicU8::new(0),
             d_name: DNameSlot::new(name),
-            d_lock: RwLock::new(DentryInner {
+            d_lock: SpinRwLock::new(DentryInner {
                 children: OwnedList::new(),
             }),
         }
@@ -1148,6 +1150,7 @@ impl Dentry {
     }
 
     /// Get number of children (cursors not counted)
+    #[cfg(test)]
     pub fn num_children(&self) -> usize {
         let dl = self.d_lock.read();
         dl.children.iter().filter(|c| !c.is_cursor()).count()
@@ -2089,27 +2092,27 @@ fn shrink_dcache_lru(budget: usize, may_io: bool) -> usize {
             }
         }
         #[cfg(not(test))]
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
     freed
 }
 
-/// Dcache shrinker registered with `mm::shrinker` (Linux `super_cache_count` /
+/// Dcache shrinker registered with `mm::reclaim::shrinker` (Linux `super_cache_count` /
 /// `super_cache_scan` dentry portion)
 pub struct DcacheShrinker;
 
 pub static DCACHE_SHRINKER: DcacheShrinker = DcacheShrinker;
 
-impl crate::mm::shrinker::Shrinker for DcacheShrinker {
+impl crate::mm::reclaim::shrinker::Shrinker for DcacheShrinker {
     fn name(&self) -> &'static str {
         "dcache"
     }
 
-    fn count_objects(&self, _sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+    fn count_objects(&self, _sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         dcache_lru_count()
     }
 
-    fn scan_objects(&self, sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+    fn scan_objects(&self, sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         shrink_dcache_lru(sc.nr_to_scan, sc.may_io)
     }
 }
@@ -2217,30 +2220,27 @@ pub fn d_exchange(a: &DentryRef, b: &DentryRef) {
     __d_move(a, b, true);
 }
 
-/// Global dentry cache
-/// For now, this is simple - dentries are cached implicitly via Arc references.
-/// A more sophisticated implementation would use an LRU cache with hash table.
+/// Global root dentry anchor (keeps the namespace root dentry pinned for
+/// liveness via `set_root`).
+///
+/// The dentry cache itself consists of the global hash table
+/// (`DENTRY_HASHTABLE`) and the unused-dentry LRU list (`DENTRY_LRU`).
 pub struct DentryCache {
-    /// Root dentry of the namespace
-    root: RwLock<Option<DentryRef>>,
+    /// Root dentry of the namespace (pinned for liveness via `set_root`)
+    _root: SpinRwLock<Option<DentryRef>>,
 }
 
 impl DentryCache {
     /// Create a new empty dentry cache
     pub const fn new() -> Self {
         Self {
-            root: RwLock::new(None),
+            _root: SpinRwLock::new(None),
         }
     }
 
     /// Set the root dentry
     pub fn set_root(&self, root: DentryRef) {
-        *self.root.write() = Some(root);
-    }
-
-    /// Get the root dentry
-    pub fn get_root(&self) -> Option<DentryRef> {
-        self.root.read().clone()
+        *self._root.write() = Some(root);
     }
 }
 

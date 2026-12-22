@@ -13,7 +13,8 @@ use core::sync::atomic::Ordering;
 
 use super::cb::{Live, RTO_INIT, RTO_MAX, TcpCb, TcpState, Tmr};
 use super::timer::now_ms;
-use crate::fs::proc::seq::{self, SeqBuf};
+use crate::fs::filesystems::proc::seq::{self, SeqBuf};
+use crate::net::uapi::Family;
 
 /// tcpi_options bits
 const OPT_TIMESTAMPS: u8 = 1;
@@ -115,7 +116,7 @@ pub fn tcp_info(cb: &TcpCb, now: u64) -> Vec<u8> {
     b.ms_ago(now, st.last_data_recv);
     b.ms_ago(now, cb.rcv_tstamp);
     // tcpi_pmtu, rcv_ssthresh, rtt, rttvar
-    b.u32(cb.path_mss + super::cb::HDRS);
+    b.u32(cb.path_mss + cb.hdr_len());
     b.u32(cb.rcv_ssthresh());
     let (srtt, var) = cb.rtt();
     b.u32(srtt);
@@ -169,7 +170,7 @@ pub fn tcp_info(cb: &TcpCb, now: u64) -> Vec<u8> {
 }
 
 /// Address as the raw network-order word (Linux prints __be32 with %08X)
-fn raw(a: crate::net::ipv4::Ipv4Addr) -> u32 {
+fn raw(a: crate::net::inet::ipv4::Ipv4Addr) -> u32 {
     u32::from_ne_bytes(a.to_be_bytes())
 }
 
@@ -262,7 +263,7 @@ impl ProcView {
 /// get_tcp4_sock): the state and queue sizes from `Snap`, the rest from
 /// the control block's `Live` fields; never waiting for an owner
 fn sock_line(m: &mut SeqBuf, i: usize, s: &super::TcpSock, now: u64) {
-    let a = s.inet.get();
+    let a = s.addr();
     let ino = s.sk.ino.load(Ordering::Relaxed);
     let uid = s.sk.cred.euid;
     let state = s.state();
@@ -283,9 +284,9 @@ fn sock_line(m: &mut SeqBuf, i: usize, s: &super::TcpSock, now: u64) {
         l,
         "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {} {} {} {} {}",
         i,
-        raw(a.rcv_saddr),
+        raw(a.rcv_saddr.as_v4().unwrap_or_default()),
         a.sport,
-        raw(a.daddr),
+        raw(a.daddr.as_v4().unwrap_or_default()),
         a.dport,
         state.linux(),
         sndq,
@@ -310,14 +311,15 @@ fn sock_line(m: &mut SeqBuf, i: usize, s: &super::TcpSock, now: u64) {
 /// A TIME_WAIT line (Linux get_timewait4_sock)
 fn tw_line(i: usize, tw: &super::timewait::TimeWait, now: u64) -> Line {
     let t = &tw.tuple;
+    let (laddr, raddr) = t.v4_addrs().unwrap_or_default();
     let mut l = Line::new();
     let _ = write!(
         l,
         "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x}",
         i,
-        raw(t.laddr),
+        raw(laddr),
         t.lport,
-        raw(t.raddr),
+        raw(raddr),
         t.rport,
         tw.substate().linux(),
         0,
@@ -337,14 +339,15 @@ fn tw_line(i: usize, tw: &super::timewait::TimeWait, now: u64) -> Line {
 /// A request's line (Linux get_openreq4)
 fn req_line(i: usize, r: &super::reqsk::ReqSock) -> Line {
     let (t, p) = (&r.tuple, r.pending());
+    let (laddr, raddr) = t.v4_addrs().unwrap_or_default();
     let mut l = Line::new();
     let _ = write!(
         l,
         "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:x}",
         i,
-        raw(t.laddr),
+        raw(laddr),
         t.lport,
-        raw(t.raddr),
+        raw(raddr),
         t.rport,
         TcpState::SynReceived.linux(),
         0,
@@ -361,9 +364,9 @@ fn req_line(i: usize, r: &super::reqsk::ReqSock) -> Line {
     l
 }
 
-/// `/proc/net/tcp` of `net`: listeners, then connections, requests and
-/// TIME_WAIT entries (the hash walk); a line takes no socket lock
-/// (`sock_line`), a request's its leaf
+/// `/proc/net/tcp` of `net`: IPv4 (`Family::Inet`) listeners, then
+/// connections, requests and TIME_WAIT entries (the hash walk); a line
+/// takes no socket lock (`sock_line`), a request's its leaf
 pub fn proc_net_tcp(net: &crate::net::NetNamespace) -> Vec<u8> {
     seq::generate(|m| {
         let mut l = Line::new();
@@ -382,10 +385,210 @@ pub fn proc_net_tcp(net: &crate::net::NetNamespace) -> Vec<u8> {
         let m = core::cell::RefCell::new(m);
         net.tcp.walk_rcu(
             &g,
-            |s| sock_line(&mut m.borrow_mut(), next(), s, now),
-            |s| sock_line(&mut m.borrow_mut(), next(), s, now),
-            |t| tw_line(next(), t, now).put(&mut m.borrow_mut()),
-            |r| req_line(next(), r).put(&mut m.borrow_mut()),
+            |s| {
+                if s.sk_family == Family::Inet {
+                    sock_line(&mut m.borrow_mut(), next(), s, now);
+                }
+            },
+            |s| {
+                if s.sk_family == Family::Inet {
+                    sock_line(&mut m.borrow_mut(), next(), s, now);
+                }
+            },
+            |t| {
+                if t.sk_family == Family::Inet {
+                    tw_line(next(), t, now).put(&mut m.borrow_mut());
+                }
+            },
+            |r| {
+                if r.sk_family() == Family::Inet {
+                    req_line(next(), r).put(&mut m.borrow_mut());
+                }
+            },
+        );
+    })
+}
+
+/// One IPv6 line, built on the stack (no allocation under the RCU guard).
+struct Line6 {
+    b: [u8; 256],
+    n: usize,
+}
+
+impl Line6 {
+    fn new() -> Self {
+        Self { b: [0; 256], n: 0 }
+    }
+
+    fn put(&self, m: &mut SeqBuf) {
+        let t = core::str::from_utf8(&self.b[..self.n]).unwrap_or("");
+        let _ = writeln!(m, "{t}");
+    }
+}
+
+impl Write for Line6 {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.n + s.len();
+        if end > self.b.len() {
+            return Err(core::fmt::Error);
+        }
+        self.b[self.n..end].copy_from_slice(s.as_bytes());
+        self.n = end;
+        Ok(())
+    }
+}
+
+/// Format an IPv6 address into `Line6` in Linux `/proc/net/tcp6` order:
+/// 4 host-order `u32` words printed as `%08X` (Linux `get_tcp6_sock`).
+fn write_v6_proc(l: &mut Line6, a: crate::net::Ipv6Addr) {
+    for chunk in a.octets().as_chunks::<4>().0 {
+        let w = u32::from_ne_bytes(*chunk);
+        let _ = write!(l, "{w:08X}");
+    }
+}
+
+/// A `/proc/net/tcp6` listener or connection line, read with no socket lock
+/// (Linux `get_tcp6_sock`).
+fn sock_line6(m: &mut SeqBuf, i: usize, s: &super::TcpSock, now: u64) {
+    let a = s.addr();
+    let ino = s.sk.ino.load(Ordering::Relaxed);
+    let uid = s.sk.cred.euid;
+    let state = s.state();
+    let v = ProcView::of(&s.live, state);
+    let sndq = s.snap.sndq.load(Ordering::Acquire);
+    let rxq = if state == TcpState::Listen {
+        s.ack_backlog.load(Ordering::Relaxed) as usize
+    } else {
+        s.snap.rcvq.load(Ordering::Acquire)
+    };
+    let when = if v.tr == 0 {
+        0
+    } else {
+        v.when.saturating_sub(now)
+    };
+    let mut l = Line6::new();
+    let _ = write!(l, "{i:4}: ");
+    write_v6_proc(&mut l, a.rcv_saddr.to_v6_mapped());
+    let _ = write!(l, ":{:04X} ", a.sport);
+    write_v6_proc(&mut l, a.daddr.to_v6_mapped());
+    let _ = write!(
+        l,
+        ":{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {} {} {} {} {}",
+        a.dport,
+        state.linux(),
+        sndq,
+        rxq,
+        v.tr,
+        ticks(when),
+        v.retransmits,
+        uid,
+        v.probes,
+        ino,
+        1,
+        0,
+        ticks(v.rto),
+        ticks(v.ato),
+        v.qp,
+        v.cwnd,
+        v.last
+    );
+    l.put(m);
+}
+
+/// A `/proc/net/tcp6` TIME_WAIT line (Linux `get_timewait6_sock`).
+fn tw_line6(i: usize, tw: &super::timewait::TimeWait, now: u64) -> Line6 {
+    let t = &tw.tuple;
+    let mut l = Line6::new();
+    let _ = write!(l, "{i:4}: ");
+    write_v6_proc(&mut l, t.laddr.to_v6_mapped());
+    let _ = write!(l, ":{:04X} ", t.lport);
+    write_v6_proc(&mut l, t.raddr.to_v6_mapped());
+    let _ = write!(
+        l,
+        ":{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x}",
+        t.rport,
+        tw.substate().linux(),
+        0,
+        0,
+        3,
+        ticks(tw.left(now)),
+        0,
+        0,
+        0,
+        0,
+        3,
+        0
+    );
+    l
+}
+
+/// A `/proc/net/tcp6` request line (Linux `get_openreq6`).
+fn req_line6(i: usize, r: &super::reqsk::ReqSock) -> Line6 {
+    let (t, p) = (&r.tuple, r.pending());
+    let mut l = Line6::new();
+    let _ = write!(l, "{i:4}: ");
+    write_v6_proc(&mut l, t.laddr.to_v6_mapped());
+    let _ = write!(l, ":{:04X} ", t.lport);
+    write_v6_proc(&mut l, t.raddr.to_v6_mapped());
+    let _ = write!(
+        l,
+        ":{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:x}",
+        t.rport,
+        TcpState::SynReceived.linux(),
+        0,
+        0,
+        1,
+        ticks(p.left),
+        p.num_timeout,
+        r.owner_euid(),
+        0,
+        0,
+        0,
+        0
+    );
+    l
+}
+
+/// `/proc/net/tcp6` of `net`: IPv6 (`Family::Inet6`) listeners, then
+/// connections, requests, and TIME_WAIT entries (Linux `tcp6_seq_show`).
+pub fn proc_net_tcp6(net: &crate::net::NetNamespace) -> Vec<u8> {
+    seq::generate(|m| {
+        let mut l = Line6::new();
+        let _ = l.write_str(
+            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+        );
+        l.put(m);
+        let now = now_ms();
+        let i = core::cell::Cell::new(0);
+        let next = || {
+            let n = i.get();
+            i.set(n + 1);
+            n
+        };
+        let g = crate::sync::rcu::read_lock();
+        let m = core::cell::RefCell::new(m);
+        net.tcp.walk_rcu(
+            &g,
+            |s| {
+                if s.sk_family == Family::Inet6 {
+                    sock_line6(&mut m.borrow_mut(), next(), s, now);
+                }
+            },
+            |s| {
+                if s.sk_family == Family::Inet6 {
+                    sock_line6(&mut m.borrow_mut(), next(), s, now);
+                }
+            },
+            |t| {
+                if t.sk_family == Family::Inet6 {
+                    tw_line6(next(), t, now).put(&mut m.borrow_mut());
+                }
+            },
+            |r| {
+                if r.sk_family() == Family::Inet6 {
+                    req_line6(next(), r).put(&mut m.borrow_mut());
+                }
+            },
         );
     })
 }

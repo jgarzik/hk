@@ -9,7 +9,7 @@
 
 use crate::fs::dac::{self, MAY_ACCESS};
 use crate::fs::{Dentry, InodeRef, KernelError, LookupFlags, Path};
-use crate::time::time_syscall::{LinuxTimespec, Timeval};
+use crate::time::uapi::{LinuxTimespec, LinuxTimeval, USEC_PER_SEC};
 use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 
@@ -55,14 +55,15 @@ fn do_faccessat(dirfd: i32, path_ptr: UserPtr<u8>, mode: i32, flags: i32) -> Ker
     }
     let d = resolve(dirfd, path_ptr, flags, true)?;
     let inode = inode_of(&d.dentry)?;
-    let cur = dac::cred();
-    let c = if flags & AT_EACCESS != 0 {
-        cur
-    } else {
-        dac::access_cred(&cur)
-    };
     // R_OK/W_OK/X_OK are MAY_READ/MAY_WRITE/MAY_EXEC
-    dac::permission_as(&c, &inode, mode as u32 | MAY_ACCESS)?;
+    if flags & AT_EACCESS != 0 {
+        crate::task::with_current_cred(|c| {
+            dac::permission_as(c, &inode, mode as u32 | MAY_ACCESS)
+        })?;
+    } else {
+        let c = crate::task::with_current_cred(dac::access_cred);
+        dac::permission_as(&c, &inode, mode as u32 | MAY_ACCESS)?;
+    }
     // SuS: W_OK of a file on a read-only mount is EROFS (devices,
     // FIFOs and sockets are fine)
     let special = inode.mode().is_device() || inode.mode().is_fifo() || inode.mode().is_socket();
@@ -183,7 +184,7 @@ pub fn sys_fchown(fd: crate::task::Fd, owner: u32, group: u32) -> KernelResult<(
 pub fn sys_umask(mask: u32) -> KernelResult<u32> {
     let new_mask = (mask & 0o7777) as u16;
 
-    if let Some(fs) = crate::task::percpu::current_fs() {
+    if let Some(fs) = crate::task::current::current_fs() {
         Ok(u32::from(fs.set_umask(new_mask)))
     } else {
         Ok(0o022)
@@ -249,26 +250,40 @@ fn do_utimes(
     // checks too (setattr_prepare: owner, CAP_FOWNER or write access),
     // so a racing chown cannot leave the old owner's decision standing
     let lock = inode.lock();
-    inode.i_op().setattr_ok(&inode)?;
-    dac::may_utimes(&inode, times.is_some())?;
     // The time is taken in the hold, so ctime never goes backwards
     // between racing updates (Linux notify_change under inode_lock)
     let now = current_time();
-    let pick = |t: &LinuxTimespec| match t.tv_nsec {
-        UTIME_OMIT => None,
-        UTIME_NOW => Some(now),
-        n => Some(crate::time::Timespec {
-            sec: t.tv_sec,
-            nsec: n as u32,
-        }),
+    let (atime, mtime, atime_set, mtime_set, touch) = match &times {
+        None => (Some(now), Some(now), false, false, true),
+        Some(t) => {
+            let pick = |ts: &LinuxTimespec| match ts.tv_nsec {
+                UTIME_OMIT => (None, false),
+                UTIME_NOW => (Some(now), true),
+                n => (
+                    Some(crate::time::Timespec {
+                        sec: ts.tv_sec,
+                        nsec: n as u32,
+                    }),
+                    true,
+                ),
+            };
+            let (a, aset) = pick(&t[0]);
+            let (m, mset) = pick(&t[1]);
+            (a, m, aset, mset, false)
+        }
     };
-    let (atime, mtime) = match &times {
-        None => (Some(now), Some(now)),
-        Some(t) => (pick(&t[0]), pick(&t[1])),
+    let attr = crate::fs::inode::Iattr {
+        atime,
+        mtime,
+        ctime: Some(now),
+        atime_set,
+        mtime_set,
+        touch,
+        ..Default::default()
     };
-    inode.set_times(atime, mtime, Some(now));
+    let res = crate::fs::inode::notify_change(&inode, &attr);
     drop(lock);
-    Ok(())
+    res
 }
 
 /// The `T` at `ptr`, None for NULL
@@ -294,17 +309,12 @@ pub fn sys_utimensat(
     do_utimes(dirfd, pathname, ts, flags)
 }
 
-/// sys_futimens - change file timestamps by fd
-pub fn sys_futimens(fd: i32, times: UserPtr<[LinuxTimespec; 2]>) -> KernelResult<()> {
-    sys_utimensat(fd, UserPtr::new(0), times, 0)
-}
-
 /// sys_utimes - change file timestamps (microsecond precision)
-pub fn sys_utimes(pathname: UserPtr<u8>, times: UserPtr<[Timeval; 2]>) -> KernelResult<()> {
+pub fn sys_utimes(pathname: UserPtr<u8>, times: UserPtr<[LinuxTimeval; 2]>) -> KernelResult<()> {
     let ts = match read_opt(times)? {
         None => None,
         Some(tv) => {
-            if tv.iter().any(|t| !(0..1_000_000).contains(&t.tv_usec)) {
+            if tv.iter().any(|t| !(0..USEC_PER_SEC).contains(&t.tv_usec)) {
                 return Err(KernelError::InvalidArgument);
             }
             Some(tv.map(|t| LinuxTimespec {

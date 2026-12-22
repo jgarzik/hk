@@ -16,7 +16,7 @@ use core::sync::atomic::Ordering;
 use super::abi::*;
 use crate::fs::file::{File, FileOps};
 use crate::mm::PAGE_SIZE;
-use crate::mm::shared::SharedRegion;
+use crate::mm::vma::shared::SharedRegion;
 use crate::util::error::KernelError;
 
 /// The ring's pages and the context they belong to (the "[aio]"
@@ -112,31 +112,27 @@ pub struct AioRingOps;
 
 pub static AIO_RING_FOPS: AioRingOps = AioRingOps;
 
+// SAFETY: `AioRing::region` holds only the ring header and event entries
+// shared with user space, and `SharedRegion::map_page` increments each
+// frame's refcount for its PTE.
+unsafe impl crate::fs::DriverPages for AioRing {
+    fn page(&self, idx: u64) -> Option<u64> {
+        self.region.map_page(idx)
+    }
+}
+
 impl FileOps for AioRingOps {
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
 
-    fn mmap(&self, _file: &File, _shared: bool) -> Result<(), KernelError> {
-        Ok(())
-    }
-
-    fn maps_driver_pages(&self, _file: &File) -> bool {
-        true
-    }
-
-    /// Page `idx` of the ring; none past it
-    // SAFETY: the ring's frames hold only the header and events shared
-    // with user space, and each one handed out carries a reference that
-    // keeps it allocated (`SharedRegion::map_page`)
-    unsafe fn map_page(
+    fn mmap(
         &self,
         file: &File,
-        _off: u64,
-        idx: u64,
-    ) -> Option<Result<u64, KernelError>> {
-        let r = file.private_ref::<AioRing>()?;
-        r.region.map_page(idx).map(Ok)
+        _req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
+        let r = file.private_arc::<AioRing>().ok_or(KernelError::BadFd)?;
+        Ok(crate::fs::MmapSpec::driver_pages(r))
     }
 
     /// The ring moved to `start` in `mm` (Linux aio_ring_mremap): the
@@ -155,10 +151,6 @@ impl FileOps for AioRingOps {
             .private_ref::<AioRing>()
             .ok_or(KernelError::InvalidArgument)?;
         mm.ioctx().ring_moved(ring, start, len)
-    }
-
-    fn can_poll(&self, _file: &File) -> bool {
-        false
     }
 }
 

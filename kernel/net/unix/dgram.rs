@@ -25,7 +25,7 @@ use crate::net::msg::{MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, RecvMsg, SendM
 use crate::net::sock::SHUTDOWN_MASK;
 use crate::net::socket::{AF_UNSPEC, SOCK_SEQPACKET};
 use crate::sync::waitqueue::WaitEntry;
-use crate::task::percpu::WakeMode;
+use crate::task::sched::WakeMode;
 use crate::util::error::KernelError;
 
 use super::scm::{Creds, FpList, Scm, too_many_fds};

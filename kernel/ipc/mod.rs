@@ -45,7 +45,7 @@ pub use mqueue::{
 pub use msg::{sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd};
 pub use sem::{sys_semctl, sys_semget, sys_semop, sys_semtimedop};
 pub use shm::{sys_shmat, sys_shmctl, sys_shmdt, sys_shmget};
-pub use util::{IpcIds, IpcIdsInner, KernIpcPerm, ipc_checkperm};
+pub use util::IpcIds;
 
 // ============================================================================
 // IPC Constants (Linux ABI compatible)
@@ -325,8 +325,8 @@ crate::pod!(Sembuf {
 /// Get the current task's IPC namespace
 pub fn current_ipc_ns() -> Arc<IpcNamespace> {
     // Get from task's namespace proxy
-    if let Some(ns_proxy) = crate::task::percpu::current().nsproxy() {
-        ns_proxy.ipc_ns.clone()
+    if let Some(ns_proxy) = crate::task::current::current().nsproxy() {
+        ns_proxy.ipc_ns.passive().clone()
     } else {
         INIT_IPC_NS.clone()
     }

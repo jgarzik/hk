@@ -76,7 +76,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::Tid;
-use crate::task::percpu::get_ticks;
+use crate::task::sched::get_ticks;
 
 // ============================================================================
 // Work Flags
@@ -312,16 +312,6 @@ impl DelayedWork {
             dnext: None,
         }
     }
-
-    /// The timer is armed: on the delayed list (Linux timer_pending)
-    pub fn is_timer_pending(&self) -> bool {
-        self.wake_tick != 0
-    }
-
-    /// Check if the work is pending execution (timed or queued)
-    pub fn is_pending(&self) -> bool {
-        self.work.is_pending()
-    }
 }
 
 // ============================================================================
@@ -543,16 +533,6 @@ impl Workqueue {
             wait: WaitQueue::new(),
             initialized: AtomicBool::new(false),
         }
-    }
-
-    /// Get the workqueue name
-    pub fn name(&self) -> &'static str {
-        self.name
-    }
-
-    /// Get the workqueue flags
-    pub fn flags(&self) -> u32 {
-        self.flags
     }
 
     /// Queue work for immediate execution
@@ -848,12 +828,12 @@ impl Workqueue {
     /// A WQ_HIGHPRI queue's worker runs at nice -20 (Linux the highpri
     /// worker pools)
     pub fn start(&'static self, cpu: Option<u32>) -> Result<(), crate::util::error::KernelError> {
-        let prio = if self.flags & wq_flags::WQ_HIGHPRI != 0 {
-            crate::task::PRIORITY_NICE_MIN
+        let class = if self.flags & wq_flags::WQ_HIGHPRI != 0 {
+            crate::task::KthreadClass::HighPri
         } else {
-            crate::task::PRIORITY_NORMAL
+            crate::task::KthreadClass::Normal
         };
-        let k = crate::task::kthread::kthread_run_prio(self.name, cpu, prio, move || {
+        let k = crate::task::kthread::kthread_run_class(self.name, cpu, class, move || {
             worker_thread_fn(self);
         })?;
         let mut inner = self.inner.lock();
@@ -916,7 +896,7 @@ impl Workqueue {
 /// until new work or the next delay expires
 fn worker_thread_fn(wq: &'static Workqueue) {
     use crate::task::kthread::kthread_should_stop;
-    use crate::task::percpu::MAX_SCHEDULE_TIMEOUT;
+    use crate::task::sched::MAX_SCHEDULE_TIMEOUT;
 
     loop {
         let (next, seen_gen) = wq.promote_delayed(get_ticks());
@@ -1005,7 +985,7 @@ pub fn flush_work(work: &Arc<IrqSpinlock<Work>>) -> bool {
 ///
 /// Call after the schedulers are up (main.rs, before user space).
 pub fn init() {
-    if !crate::task::percpu::cpu_has_scheduler(crate::cpu::this_id()) {
+    if !crate::task::sched::cpu_has_scheduler(crate::cpu::this_id()) {
         panic!("workqueue::init() called before the scheduler runs");
     }
     match SYSTEM_WQ.start(None) {
@@ -1045,9 +1025,9 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
 
-    use crate::sync::spin::Mutex;
+    use crate::sync::Spinlock;
 
-    static LOG: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    static LOG: Spinlock<Vec<u32>> = Spinlock::new(Vec::new());
 
     fn work(n: u32) -> Arc<IrqSpinlock<Work>> {
         Arc::new(IrqSpinlock::new(Work::new(move || LOG.lock().push(n))))
@@ -1146,7 +1126,7 @@ mod tests {
         static RUNQ: Workqueue = Workqueue::new("run", 0);
         static OTHER: Workqueue = Workqueue::new("other3", 0);
         static ME: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
-        static DONE: Mutex<Vec<Arc<Completion>>> = Mutex::new(Vec::new());
+        static DONE: Spinlock<Vec<Arc<Completion>>> = Spinlock::new(Vec::new());
         let w = ME.call_once(|| {
             Arc::new(IrqSpinlock::new(Work::new(|| {
                 if RUNS.fetch_add(1, Ordering::Relaxed) != 0 {

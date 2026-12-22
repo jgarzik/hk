@@ -7,8 +7,6 @@
 //! - Values `>= 0xf000` encode `(0xf0 + KT_*) << 8 | value`, where `KT_*` is
 //!   the keysym type (`KT_LATIN = 0` .. `KT_CSI = 15`).
 
-#![allow(dead_code)]
-
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -17,12 +15,17 @@ use alloc::vec::Vec;
 // =============================================================================
 
 pub const KG_SHIFT: usize = 0;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KG_ALTGR: usize = 1;
 pub const KG_CTRL: usize = 2;
 pub const KG_ALT: usize = 3;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KG_SHIFTL: usize = 4;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KG_SHIFTR: usize = 5;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KG_CTRLL: usize = 6;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KG_CTRLR: usize = 7;
 pub const KG_CAPSSHIFT: usize = 8;
 

@@ -21,7 +21,7 @@
 //!   once per site, attributed to the exact innermost atomic lock.
 //!
 //! State:
-//! - per-CPU stack of held atomic locks (`spin::Mutex`, `spin::RwLock`,
+//! - per-CPU stack of held atomic locks (`Spinlock`, `SpinRwLock`,
 //!   `IrqSpinlock`, `IrqRwLock`), updated with interrupts masked;
 //! - per-`Task` stack of held sleeping locks (`sync::Mutex`, `sync::RwSem`,
 //!   `SockLock`);
@@ -149,11 +149,6 @@ pub fn sleep_push(_id: usize, _class: Class, _subclass: u8, _at: Loc) {}
 #[inline(always)]
 pub fn sleep_release(_id: usize) {}
 
-/// Sleeping is about to be possible here (no-op without `lockdep`)
-#[cfg(not(feature = "lockdep"))]
-#[inline(always)]
-pub fn might_sleep() {}
-
 /// `local_irq_save` at `at` turned interrupts off / a restore turned
 /// them back on (no-ops without `lockdep`)
 #[cfg(not(feature = "lockdep"))]
@@ -190,8 +185,8 @@ pub fn might_alloc(size: usize, align: usize) {
             || crate::cpu::try_this_id().is_none()
             || crate::util::kalloc::named_gfp().is_some()
             || !crate::system_state::checks_apply()
-            || !crate::task::percpu::can_sleep()
-            || crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC)
+            || !crate::task::sched::can_sleep()
+            || crate::task::current::current().has_flag(crate::task::pf::MEMALLOC)
         {
             return;
         }
@@ -964,8 +959,8 @@ mod imp {
         });
     }
 
-    /// Before taking a non-IRQ-safe tracked spinlock (`spin::Mutex`,
-    /// `spin::RwLock`, `hlist_bl`).
+    /// Before taking a non-IRQ-safe tracked spinlock (`Spinlock`,
+    /// `SpinRwLock`, `hlist_bl`).
     pub fn acquire(id: usize, class: Class, at: Loc, check: bool) {
         let Some(c) = cpu() else {
             return;
@@ -1047,7 +1042,7 @@ mod imp {
                         held,
                         h.class,
                         h.at,
-                        crate::task::percpu::current_tid()
+                        crate::task::current::current_tid()
                     );
                 } else {
                     crate::printkln!(
@@ -1055,7 +1050,7 @@ mod imp {
                          releasing {:#x} out of order (tid {})",
                         held,
                         id,
-                        crate::task::percpu::current_tid()
+                        crate::task::current::current_tid()
                     );
                 }
             });
@@ -1171,7 +1166,7 @@ mod imp {
                              with {} IRQ-safe spin lock(s) held (tid {})",
                             at,
                             held,
-                            crate::task::percpu::current_tid()
+                            crate::task::current::current_tid()
                         );
                     });
                 }
@@ -1196,7 +1191,7 @@ mod imp {
                 pc,
                 irq,
                 irqs_off,
-                crate::task::percpu::current_tid()
+                crate::task::current::current_tid()
             );
             for h in held[..n].iter().flatten() {
                 crate::printkln!("LOCKDEP:   held {} taken at {}", h.class, h.at);
@@ -1208,7 +1203,7 @@ mod imp {
     /// IRQ-safe locks, preemption disable, interrupt context, or IRQs off).
     #[track_caller]
     pub fn might_sleep() {
-        let task = crate::task::percpu::can_sleep() || crate::sync::in_interrupt();
+        let task = crate::task::sched::can_sleep() || crate::sync::in_interrupt();
         if !task || !crate::system_state::checks_apply() {
             return;
         }
@@ -1244,8 +1239,8 @@ mod imp {
         }
         if crate::util::kalloc::named_gfp().is_some()
             || !crate::system_state::checks_apply()
-            || !crate::task::percpu::can_sleep()
-            || crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC)
+            || !crate::task::sched::can_sleep()
+            || crate::task::current::current().has_flag(crate::task::pf::MEMALLOC)
         {
             return;
         }
@@ -1290,7 +1285,7 @@ mod imp {
             Site(rcu),
             Site(irqoff),
             pc,
-            crate::task::percpu::current_tid()
+            crate::task::current::current_tid()
         );
         c.busy.set(false);
     }

@@ -64,7 +64,7 @@ fn dequeue_locked(
 /// sigtimedwait, signalfd)
 pub fn dequeue_signal(wanted: &SigSet) -> Option<(Signal, SigInfo)> {
     let skip = SigSet(!wanted.0);
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     loop {
         let (d, alrm) =
             with_task_sig_group(&me, |state, group| dequeue_locked(state, group, &skip))??;
@@ -92,7 +92,7 @@ pub fn send_timer_sigqueue(
     q: Box<SigQueue>,
 ) -> Result<(), Box<SigQueue>> {
     let sig = q.sig();
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     // The task its struct pid names now, if any (Linux pid_task under
     // RCU); a group signal is taken by the current thread if it is in
     // the group (posixtimer_get_target)
@@ -187,7 +187,7 @@ pub fn queue_timer_locked(
     ty: PidType,
     q: Box<SigQueue>,
 ) -> Result<(), Box<SigQueue>> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let rcu = crate::sync::rcu::read_lock();
     let Some(found) = pid.task(&rcu) else {
         return Err(q);
@@ -230,7 +230,7 @@ pub fn queue_timer_locked(
 /// process's threads (`PosixTimer::delete`; a process with none left
 /// puts its list in `posix_timer::drop_timers`)
 pub fn cleanup_ignored(t: &crate::time::posix_timer::PosixTimer) {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let rcu = crate::sync::rcu::read_lock();
     if let (Some(g), Some(s)) = (lock_task_sighand(&me, &rcu), me.cpu_group())
         && let Some(r) = s.ignored_timers(&g).remove(t)
@@ -283,7 +283,7 @@ fn tracer_info(t: &Task, sig: Signal) -> SigInfo {
     let (pid, uid) = {
         let g = crate::sync::rcu::read_lock();
         t.tracer(&g).map_or((0, 0), |tr| {
-            (tr.pid_nr_ns(t.pid_ns(), &g), tr.cred_rcu(&g).uid)
+            (tr.pid_nr_ns(t.pid_ns(), &g), tr.cred_rcu(&g).uid.raw())
         })
     };
     SigInfo::kill(sig, si_code::SI_USER, pid as i32, uid)
@@ -319,7 +319,7 @@ pub fn do_signal(regs: &UserFrame) {
     const ERESTARTBLOCK: i64 = KernelError::RestartBlock.sysret();
     const EINTR: u64 = KernelError::Interrupted.sysret() as u64;
 
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     // Queued callbacks run before any signal (Linux get_signal)
     if me.has_tif(crate::task::tif::NOTIFY_SIGNAL) {
         crate::task::task_work::task_work_run();
@@ -422,7 +422,7 @@ pub fn syscall_restarting(regs: &UserFrame) -> bool {
 /// and TIF_RESTORE_SIGMASK, put back on the way out or saved in a
 /// handler's frame. Returns the old mask.
 pub fn set_temp_sigmask(new: SigSet) -> Option<SigSet> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let old = with_task_signal_state(&me, |state| {
         state.saved_sigmask = state.blocked;
         state.blocked = new.blockable();
@@ -454,7 +454,7 @@ pub fn set_user_sigmask(
 /// Put back the mask a syscall replaced, if it did (Linux
 /// restore_saved_sigmask): lock-free when TIF_RESTORE_SIGMASK is clear
 pub fn restore_saved_sigmask() {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     if me.test_and_clear_tif(crate::task::tif::RESTORE_SIGMASK) {
         with_task_signal_state(&me, |state| state.blocked = state.saved_sigmask);
     }
@@ -527,15 +527,10 @@ fn deliver_to_handler(
     }
 }
 
-/// Force `sig` on task `t` (Linux force_sig_info_to_task with
-/// HANDLER_CURRENT): if blocked or ignored, its action goes back to
-/// SIG_DFL and it is unblocked, so it cannot be dodged; a handler that
+/// Force `sig` on task `t` with `info` (Linux `force_sig_info_to_task` with
+/// `HANDLER_CURRENT`): if blocked or ignored, its action goes back to
+/// `SIG_DFL` and it is unblocked, so it cannot be dodged; a handler that
 /// is not blocked still runs. Delivered on the way back to user mode.
-pub fn force_sig(t: &Task, sig: Signal) {
-    force_send(t, sig, SendInfo::Kernel);
-}
-
-/// [`force_sig`] with `info` (Linux force_sig_info)
 pub fn force_sig_info(t: &Task, sig: Signal, info: SigInfo) {
     force_send(t, sig, SendInfo::Info(info.with_sig(sig)));
 }
@@ -572,7 +567,7 @@ pub fn force_sig_fault(sig: Signal, code: i32, addr: u64, trap: TrapSet, regs: &
     let do_exit = do_group_exit;
     let info = SigInfo::fault(sig, code, addr);
 
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     with_task_signal_state(&me, |s| trap.apply(&mut s.trap));
     // A traced task's fault signal is queued like any other, so the
     // tracer sees its signal-delivery stop first (Linux force_sig_fault
@@ -627,6 +622,6 @@ pub fn force_sig_fault(sig: Signal, code: i32, addr: u64, trap: TrapSet, regs: &
 /// rt_sigreturn found an unusable frame (Linux badframe): kill the caller
 /// with SIGSEGV. Returns EFAULT for the (never seen) syscall result.
 pub fn sigreturn_badframe() -> KernelError {
-    force_sigsegv(&crate::task::percpu::current());
+    force_sigsegv(&crate::task::current::current());
     KernelError::BadAddress
 }

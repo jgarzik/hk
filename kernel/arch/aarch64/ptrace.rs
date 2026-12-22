@@ -132,7 +132,7 @@ fn stepping(t: &Task) -> bool {
 /// stepped task's MDSCR_EL1.SS goes off while the kernel runs, which
 /// may unmask debug exceptions; [`exit_to_user`] sets it again
 pub fn enter_from_user() {
-    if stepping(&crate::task::percpu::current()) {
+    if stepping(&crate::task::current::current()) {
         mdscr_write(mdscr_read() & !MDSCR_SS);
         // SAFETY: a barrier
         unsafe { core::arch::asm!("isb", options(nostack, nomem)) };
@@ -142,7 +142,7 @@ pub fn enter_from_user() {
 /// The last step back to EL0, interrupts masked (Linux ret_to_user's
 /// enable_step_tsk): a stepped task's MDSCR_EL1.SS on
 pub fn exit_to_user() {
-    if stepping(&crate::task::percpu::current()) {
+    if stepping(&crate::task::current::current()) {
         mdscr_write(mdscr_read() | MDSCR_SS);
     }
 }
@@ -154,7 +154,7 @@ pub fn el0_softstep(frame: &crate::arch::UserFrame) {
     use crate::signal::{SIGTRAP, TrapSet, si_code};
     let pc = frame.ip();
     crate::signal::force_sig_fault(SIGTRAP, si_code::TRAP_TRACE, pc, TrapSet::Keep, frame);
-    if stepping(&crate::task::percpu::current()) {
+    if stepping(&crate::task::current::current()) {
         // SAFETY: a field store in the current task's own frame
         unsafe { frame.with(|f| f.spsr |= SPSR_SS) };
     }

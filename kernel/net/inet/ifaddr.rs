@@ -37,9 +37,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::R
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::net::inet::devconf::{self, ci};
-use crate::net::inet::fib::{self, RouteType};
+use crate::net::inet::fib;
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::netconf;
-use crate::net::ipv4::Ipv4Addr;
 use crate::net::netlink::rtnetlink;
 use crate::net::netlink::{ExtAck, NlInfo};
 use crate::net::rtnl::{self, RtnlGuard};
@@ -58,17 +58,10 @@ pub const IFA_F_PERMANENT: u32 = 0x80;
 /// Flags that only make sense for IPv6 (cleared on IPv4 addresses)
 const IPV6ONLY_FLAGS: u32 = 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x100 | 0x800;
 
-/// Route/address scopes (Linux RT_SCOPE_*)
-pub const RT_SCOPE_UNIVERSE: u8 = 0;
-pub const RT_SCOPE_LINK: u8 = 253;
-pub const RT_SCOPE_HOST: u8 = 254;
-pub const RT_SCOPE_NOWHERE: u8 = 255;
-
-/// Infinite address lifetime
-pub const INFINITY_LIFE_TIME: u32 = 0xFFFF_FFFF;
-
-/// Linux IFNAMSIZ (label length limit incl. NUL)
-pub const IFNAMSIZ: usize = 16;
+use crate::net::now_ms;
+use crate::net::uapi::{
+    IFNAMSIZ, INFINITY_LIFE_TIME, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE,
+};
 
 /// An address label (Linux ifa_label[IFNAMSIZ]): at most 15 bytes,
 /// NUL-padded, held inline
@@ -131,7 +124,7 @@ pub struct InIfaddr {
     flags: AtomicU32,
     /// Label, prefix-route priority, originating protocol, and lifetime
     /// timestamps (all read/written coherently under leaf spin `RwLock`).
-    meta: crate::sync::spin::RwLock<IfaMeta>,
+    meta: crate::sync::SpinRwLock<IfaMeta>,
     /// The device it is on (Linux ifa_dev), set when inserted
     dev: Weak<NetDevice>,
     /// Its device's namespace (`NetNamespace::id`), the hash key's half
@@ -159,7 +152,7 @@ impl InIfaddr {
             broadcast: Ipv4Addr(0),
             scope: RT_SCOPE_UNIVERSE,
             flags: AtomicU32::new(IFA_F_PERMANENT),
-            meta: crate::sync::spin::RwLock::new(IfaMeta {
+            meta: crate::sync::SpinRwLock::new(IfaMeta {
                 label: IfaLabel::new(label),
                 rt_priority: 0,
                 proto: 0,
@@ -381,11 +374,11 @@ pub struct InDevice {
     /// Configuration (Linux in_dev->cnf): net/ipv4/conf/<dev>
     pub cnf: crate::net::inet::devconf::DevConf,
     /// ARP parameters (Linux in_dev->arp_parms): net/ipv4/neigh/<dev>
-    pub arp_parms: crate::net::neigh::NeighParms,
+    pub arp_parms: crate::net::core::neigh::NeighParms,
     /// The registration of its net/ipv4/{conf,neigh}/<name> directories
     /// (Linux cnf.sysctl, arp_parms->sysctl_table): set and taken
     /// under RTNL, read by /proc lookups (spin leaf)
-    sysctl: crate::sync::spin::Mutex<Option<Arc<crate::net::sysctl::DevSysctl>>>,
+    sysctl: crate::sync::Spinlock<Option<Arc<crate::net::sysctl::DevSysctl>>>,
     /// IPv4 left the device: it is unregistered or its MTU is too small
     /// (Linux dev->ip_ptr NULL). Written under RTNL; a reader may act
     /// on the old value as one of Linux's on the old in_device.
@@ -396,7 +389,7 @@ pub struct InDevice {
     genid: AtomicU32,
 
     /// The device is in the all-hosts group (ip_mc_up); serialized by RTNL
-    all_hosts: crate::sync::spin::Mutex<bool>,
+    all_hosts: crate::sync::Spinlock<bool>,
 }
 
 /// The least MTU IPv4 works on a device with (Linux IPV4_MIN_MTU,
@@ -408,11 +401,11 @@ impl Default for InDevice {
         Self {
             ifa_list: RcuList::new(),
             cnf: crate::net::inet::devconf::DevConf::dflt(),
-            arp_parms: crate::net::neigh::NeighParms::arp_default(),
-            sysctl: crate::sync::spin::Mutex::new(None),
+            arp_parms: crate::net::core::neigh::NeighParms::arp_default(),
+            sysctl: crate::sync::Spinlock::new(None),
             off: AtomicBool::new(false),
             genid: AtomicU32::new(0),
-            all_hosts: crate::sync::spin::Mutex::new(false),
+            all_hosts: crate::sync::Spinlock::new(false),
         }
     }
 }
@@ -425,7 +418,7 @@ impl InDevice {
     /// its sysctl directories (devinet_sysctl_register)
     pub fn init(&self, net: &crate::net::NetNamespace, name: &str) {
         self.cnf.copy_from(&net.devconf_dflt);
-        if let Some(tbl) = crate::net::arp::arp_tbl_get() {
+        if let Some(tbl) = crate::net::inet::arp::arp_tbl_get() {
             self.arp_parms.copy_from(&tbl.parms);
         }
         self.sysctl_register(name);
@@ -906,6 +899,7 @@ pub fn inetdev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevi
     match (dev.mtu() >= IPV4_MIN_MTU, in_dev.is_on()) {
         (true, false) => {
             in_dev.init(net, &dev.name());
+            netconf::notify_new(net, dev);
             if dev.is_up() {
                 ip_mc_up(rtnl, dev);
             }
@@ -945,7 +939,7 @@ fn ip_mc_down(rtnl: &RtnlGuard, dev: &NetDevice) {
 /// NETDEV_CHANGEADDR)
 pub fn arp_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     if devconf::maxconf(net, &dev.in_dev().cnf, ci::ARP_NOTIFY) != 0 {
-        crate::net::arp::send_gratuitous_arp(rtnl, dev);
+        crate::net::inet::arp::send_gratuitous_arp(rtnl, dev);
     }
 }
 
@@ -1025,15 +1019,6 @@ pub fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice)
     netconf::notify_new(net, dev);
 }
 
-/// Type of `addr` in the namespace (Linux inet_addr_type)
-pub fn inet_addr_type(net: &NetNamespace, addr: Ipv4Addr) -> RouteType {
-    net.fib.addr_type(addr)
-}
-
-fn now_ms() -> u64 {
-    crate::time::monotonic_ns() / 1_000_000
-}
-
 static ADDR_CHK_WORK: spin::Once<Arc<IrqSpinlock<DelayedWork>>> = spin::Once::new();
 static NEXT_WAKE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -1051,7 +1036,7 @@ fn schedule_lifetime_check(delay_ms: u64) {
     while target < cur {
         match NEXT_WAKE_MS.compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => {
-                let ticks = crate::task::percpu::ms_to_ticks(delay_ms.max(50)).max(1);
+                let ticks = crate::task::sched::ms_to_ticks(delay_ms.max(50)).max(1);
                 SYSTEM_WQ.mod_delayed_work(lifetime_work(), ticks);
                 return;
             }
@@ -1072,7 +1057,7 @@ fn check_lifetimes() {
     let now = now_ms();
     let mut next_delay: Option<u64> = None;
 
-    for net in crate::ns::net::all_net_ns() {
+    for net in crate::net::netns::all_net_ns() {
         for dev in net.devices() {
             let addrs = dev.in_dev().ifa_list.snapshot();
             for ifa in addrs {

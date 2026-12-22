@@ -1,7 +1,7 @@
 //! setns(2) (Linux kernel/nsproxy.c: setns, prepare_nsset, validate_ns,
 //! commit_nsset; each namespace type's ->install)
 //!
-//! A namespace file names the namespace it holds (`fs::pseudo::nsfs`),
+//! A namespace file names the namespace it holds (`fs::filesystems::pseudo::nsfs`),
 //! not a task: setns joins that namespace, even once every task in it
 //! has exited. A pidfd joins the namespaces its task is in, those the
 //! flags name. The new set is built aside ([`NsSet`]), each namespace
@@ -15,8 +15,9 @@
 use alloc::sync::Arc;
 
 use super::{
-    CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER,
-    CLONE_NEWUTS, CLONE_NS_FLAGS, INIT_NSPROXY, NsProxy, NsRef, current, switch_task_namespaces,
+    ActiveNetRef, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
+    CLONE_NEWUSER, CLONE_NEWUTS, CLONE_NS_FLAGS, INIT_NSPROXY, NsActive, NsProxy, NsRef, current,
+    switch_task_namespaces,
 };
 use crate::fs::FsStruct;
 use crate::task::{CAP_SYS_ADMIN, CAP_SYS_CHROOT, capable};
@@ -39,7 +40,7 @@ struct NsSet {
 /// The caller's fs context is shared with another task (Linux
 /// current->fs->users != 1)
 fn fs_shared() -> bool {
-    crate::task::percpu::current_fs()
+    crate::task::current::current_fs()
         .is_some_and(|fs| fs.users.load(core::sync::atomic::Ordering::SeqCst) != 1)
 }
 
@@ -71,9 +72,9 @@ impl NsSet {
         let fs = if flags & CLONE_NEWNS == 0 {
             None
         } else if flags == CLONE_NEWNS {
-            crate::task::percpu::current_fs()
+            crate::task::current::current_fs()
         } else {
-            crate::task::percpu::current_fs()
+            crate::task::current::current_fs()
                 .map(|f| f.copy())
                 .transpose()?
         };
@@ -115,28 +116,28 @@ impl NsSet {
                 if !core::ptr::eq(a, active) {
                     return Err(KernelError::InvalidArgument);
                 }
-                self.np().pid_ns = p.clone();
+                self.np().pid_ns = NsActive::new_initial(p.clone());
                 Ok(())
             }
             NsRef::Uts(u) => {
                 may_install()?;
-                self.np().uts_ns = u.clone();
+                self.np().uts_ns = NsActive::new_initial(u.clone());
                 Ok(())
             }
             NsRef::Ipc(i) => {
                 may_install()?;
-                self.np().ipc_ns = i.clone();
+                self.np().ipc_ns = NsActive::new_initial(i.clone());
                 Ok(())
             }
             NsRef::Net(n) => {
                 may_install()?;
-                self.np().net_ns = n.clone();
+                self.np().net_ns = ActiveNetRef::new(n.clone());
                 Ok(())
             }
             NsRef::Cgroup(c) => {
                 may_install()?;
-                if !Arc::ptr_eq(c, &self.nsproxy.cgroup_ns) {
-                    self.np().cgroup_ns = c.clone();
+                if !Arc::ptr_eq(c, self.nsproxy.cgroup_ns.passive()) {
+                    self.np().cgroup_ns = NsActive::new_initial(c.clone());
                 }
                 Ok(())
             }
@@ -159,12 +160,15 @@ impl NsSet {
             .ok_or(KernelError::NoProcess)?;
         let order = [
             (CLONE_NEWUSER, NsRef::User(nsp.user_ns.clone())),
-            (CLONE_NEWNS, NsRef::Mnt(nsp.mnt_ns.clone())),
-            (CLONE_NEWUTS, NsRef::Uts(nsp.uts_ns.clone())),
-            (CLONE_NEWIPC, NsRef::Ipc(nsp.ipc_ns.clone())),
+            (CLONE_NEWNS, NsRef::Mnt(nsp.mnt_ns.passive().clone())),
+            (CLONE_NEWUTS, NsRef::Uts(nsp.uts_ns.passive().clone())),
+            (CLONE_NEWIPC, NsRef::Ipc(nsp.ipc_ns.passive().clone())),
             (CLONE_NEWPID, NsRef::Pid(t.get_pid_ns())),
-            (CLONE_NEWCGROUP, NsRef::Cgroup(nsp.cgroup_ns.clone())),
-            (CLONE_NEWNET, NsRef::Net(nsp.net_ns.clone())),
+            (
+                CLONE_NEWCGROUP,
+                NsRef::Cgroup(nsp.cgroup_ns.passive().clone()),
+            ),
+            (CLONE_NEWNET, NsRef::Net(nsp.net_ns.to_net_ref())),
         ];
         for (flag, ns) in &order {
             if self.flags & flag != 0 {
@@ -185,7 +189,7 @@ impl NsSet {
             return Err(KernelError::InvalidArgument);
         }
         let root = m.root_path().ok_or(KernelError::NotFound)?;
-        self.np().mnt_ns = m.clone();
+        self.np().mnt_ns = NsActive::new_initial(m.clone());
         if let Some(fs) = &self.fs {
             fs.set_pwd(root.clone());
             fs.set_root(root);
@@ -200,7 +204,7 @@ impl NsSet {
         let me = current();
         if self.flags & CLONE_NEWNS != 0
             && self.flags & !CLONE_NEWNS != 0
-            && let (Some(tmp), Some(fs)) = (&self.fs, crate::task::percpu::current_fs())
+            && let (Some(tmp), Some(fs)) = (&self.fs, crate::task::current::current_fs())
         {
             fs.set_root(tmp.get_root());
             fs.set_pwd(tmp.get_pwd());
@@ -227,7 +231,7 @@ fn check_setns_flags(flags: u64) -> KernelResult<()> {
 /// names of the task the pidfd `fd` refers to. EBADF for a bad fd,
 /// EINVAL for any other file.
 pub fn sys_setns(fd: crate::task::Fd, flags: i32) -> KernelResult<()> {
-    use crate::fs::pseudo::nsfs;
+    use crate::fs::filesystems::pseudo::nsfs;
     let file = crate::fs::io::fget(fd)?;
     let flags = u64::from(flags as u32);
     if nsfs::proc_ns_file(&file) {

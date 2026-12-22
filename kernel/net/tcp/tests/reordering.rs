@@ -21,7 +21,7 @@ fn ooo_coalesces() {
     assert_eq!((o.pieces(), o.bytes()), (1, 3010));
     let shared = piece(3110, 10, 4);
     let held = shared
-        .clone_gfp(crate::mm::page_alloc::Gfp::KERNEL)
+        .clone_gfp(crate::mm::alloc::page_alloc::Gfp::KERNEL)
         .unwrap();
     assert_eq!(o.insert(shared, None).0, Ins::Queued);
     // Before another: not joined
@@ -29,10 +29,11 @@ fn ooo_coalesces() {
     assert_eq!((o.pieces(), o.bytes()), (3, 3030));
     let want = [(90, 10, 0), (100, 3010, 1), (3110, 10, 4)];
     for (seq, len, first) in want {
+        let seq = Seq::new(seq);
         let s = o.take(seq, seq, None).0.unwrap();
         assert_eq!((s.tcp().seq, s.len()), (seq, len));
         assert_eq!(s.view().bytes(0), Some([first]));
-        if seq == 100 {
+        if seq == Seq::new(100) {
             assert_eq!(s.view().bytes(9), Some([1, 2]));
             assert_eq!(s.view().bytes(1009), Some([2, 3]));
         }
@@ -55,23 +56,23 @@ fn ooo_insert_and_take() {
     // Covered: dropped, its bytes D-SACKed
     let mut d = Dsack::default();
     assert_eq!(o.insert(piece(112, 4, 9), Some(&mut d)), (Ins::Covered, 1));
-    assert_eq!((d.on, d.blk), (true, (112, 116)));
+    assert_eq!((d.on, d.blk), (true, (Seq::new(112), Seq::new(116))));
     // A partial overlap with the one before (and the one after)
     let mut d = Dsack::default();
     assert_eq!(o.insert(piece(118, 14, 2), Some(&mut d)), (Ins::Queued, 1));
-    assert_eq!(d.blk, (118, 120));
+    assert_eq!(d.blk, (Seq::new(118), Seq::new(120)));
     assert_eq!((o.pieces(), o.bytes()), (3, 34));
-    assert!(o.take(100, 100, None).0.is_none());
-    let a = o.take(110, 110, None).0.unwrap();
-    assert_eq!((a.tcp().seq, a.data()), (110, &[1u8; 10][..]));
+    assert!(o.take(Seq::new(100), Seq::new(100), None).0.is_none());
+    let a = o.take(Seq::new(110), Seq::new(110), None).0.unwrap();
+    assert_eq!((a.tcp().seq, a.data()), (Seq::new(110), &[1u8; 10][..]));
     // Bytes RCV.NXT passed before the walk are D-SACKed
     let mut d = Dsack::default();
-    let (b, n) = o.take(120, 120, Some(&mut d));
+    let (b, n) = o.take(Seq::new(120), Seq::new(120), Some(&mut d));
     let b = b.unwrap();
-    assert_eq!((b.tcp().seq, b.data()), (120, &[2u8; 12][..]));
-    assert_eq!((n, d.blk), (1, (118, 120)));
-    let c = o.take(132, 132, None).0.unwrap();
-    assert_eq!((c.tcp().seq, c.data()), (132, &[3u8; 8][..]));
+    assert_eq!((b.tcp().seq, b.data()), (Seq::new(120), &[2u8; 12][..]));
+    assert_eq!((n, d.blk), (1, (Seq::new(118), Seq::new(120))));
+    let c = o.take(Seq::new(132), Seq::new(132), None).0.unwrap();
+    assert_eq!((c.tcp().seq, c.data()), (Seq::new(132), &[3u8; 8][..]));
     assert!(o.is_empty() && o.bytes() == 0);
     // Same start, longer: replaces and swallows what it covers
     q(&mut o, piece(200, 5, 1));
@@ -81,12 +82,17 @@ fn ooo_insert_and_take() {
     assert_eq!(o.insert(piece(200, 22, 7), Some(&mut d)), (Ins::Queued, 1));
     assert_eq!(
         d.blk,
-        (200, 205),
+        (Seq::new(200), Seq::new(205)),
         "only blocks touching the first extend it"
     );
     assert_eq!((o.pieces(), o.bytes()), (2, 27));
     // An skb RCV.NXT already passed is dropped on the way
-    assert_eq!(o.take(230, 230, None).0.map(|s| s.tcp().seq), None);
+    assert_eq!(
+        o.take(Seq::new(230), Seq::new(230), None)
+            .0
+            .map(|s| s.tcp().seq),
+        None
+    );
     assert!(o.is_empty());
 }
 
@@ -99,11 +105,11 @@ fn ooo_prune_from_the_top() {
     // Only skbs at or beyond the incoming segment go, highest first
     // (Linux tcp_prune_ofo_queue stops where it would land last)
     let ts = piece(0, 10, 1).truesize();
-    assert_eq!(o.prune_after(120), Some(ts));
+    assert_eq!(o.prune_after(Seq::new(120)), Some(ts));
     assert_eq!(o.bytes(), 10);
-    assert_eq!(o.prune_after(120), None);
-    assert_eq!(o.prune_after(110), Some(ts));
-    assert!(o.is_empty() && o.prune_after(100).is_none());
+    assert_eq!(o.prune_after(Seq::new(120)), None);
+    assert_eq!(o.prune_after(Seq::new(110)), Some(ts));
+    assert!(o.is_empty() && o.prune_after(Seq::new(100)).is_none());
 }
 
 /// A FIN beyond a hole that header prediction's segments fill (Linux:
@@ -119,18 +125,18 @@ fn fin_beyond_hole() {
         let nxt = p.b.rcv_nxt;
         let (hole, tail) = (pattern(100), pattern(len));
         let mut out = Out::default();
-        let at = nxt.wrapping_add(100);
-        let fin = to_b(&p, at, flags::ACK | flags::FIN, &tail);
+        let at = nxt + 100;
+        let fin = to_b(&p, at.raw(), flags::ACK | flags::FIN, &tail);
         p.b.feed(&fin, 0, &mut out);
         assert_eq!(p.b.state, TcpState::Established);
         let w = wire(&out);
         assert_eq!(
             w[0].sack.blocks(),
-            &[(at, at.wrapping_add(len as u32 + 1))],
+            &[(at, at + (len as u32 + 1))],
             "len {len}"
         );
         let mut out = Out::default();
-        let mut s = to_b(&p, nxt, flags::ACK, &hole);
+        let mut s = to_b(&p, nxt.raw(), flags::ACK, &hole);
         s.wnd = (p.b.snd_wnd >> p.b.snd_wscale) as u16;
         p.b.feed(&s, 0, &mut out);
         assert_eq!(p.b.state, TcpState::CloseWait, "len {len}");
@@ -143,12 +149,12 @@ fn fin_beyond_hole() {
 fn covered_ooo_intervals_do_not_block_fin() {
     let mut p = Pair::new(1460);
     let base = p.b.rcv_nxt;
-    let seg = |off: u32, len: usize, fl: u8| (base.wrapping_add(off), alloc::vec![7u8; len], fl);
+    let seg = |off: u32, len: usize, fl: u8| ((base + off).raw(), alloc::vec![7u8; len], fl);
     let ack = p.b.snd_una;
     let mut feed = |b: &mut TcpCb, (seq, d, fl): (u32, Vec<u8>, u8)| {
         let s = SegIn {
             seq,
-            ack,
+            ack: ack.raw(),
             flags: flags::ACK | fl,
             wnd: 8000,
             data: &d,
@@ -165,7 +171,7 @@ fn covered_ooo_intervals_do_not_block_fin() {
     assert_eq!(p.b.rcvq_len(), 400);
     feed(&mut p.b, seg(400, 0, flags::FIN));
     assert_eq!(p.b.state, TcpState::CloseWait);
-    assert_eq!(p.b.rcv_nxt, base.wrapping_add(401));
+    assert_eq!(p.b.rcv_nxt, base + 401);
 }
 
 #[test]
@@ -184,10 +190,16 @@ fn ooo_truesize() {
     o.insert(piece(0xffff_fffc, 8, 4), None);
     o.insert(piece(10, 4, 5), None);
     assert_eq!(
-        o.take(0xffff_fffe, 0xffff_fffe, None).0.unwrap().data(),
+        o.take(Seq::new(0xffff_fffe), Seq::new(0xffff_fffe), None)
+            .0
+            .unwrap()
+            .data(),
         &[4u8; 6][..]
     );
-    assert_eq!(o.take(10, 10, None).0.unwrap().data(), &[5u8; 4][..]);
+    assert_eq!(
+        o.take(Seq::new(10), Seq::new(10), None).0.unwrap().data(),
+        &[5u8; 4][..]
+    );
 }
 
 /// SACK is offered on the SYN and SYN-ACK when tcp_sack allows, and
@@ -222,25 +234,25 @@ fn sack_blocks_for_out_of_order_data() {
     let segs = take_to_b(&mut p);
     assert_eq!(segs.len(), 10);
     let base = segs[0].seq;
-    let blk = |i: u32, j: u32| (base + i * mss, base + j * mss);
+    let blk = |i: u32, j: u32| (Seq::new(base + i * mss), Seq::new(base + j * mss));
     // 1, 3, 5, 7 lost: each arrival beyond a hole is SACKed at once
     let mut acks = Vec::new();
     for i in [0, 2, 4, 6, 8, 9] {
         acks.extend(feed_b(&mut p, &segs[i]));
     }
     let last = acks.last().unwrap();
-    assert_eq!(last.ack, blk(1, 1).0);
+    assert_eq!(last.ack, blk(1, 1).0.raw());
     assert_eq!(last.sack.blocks(), &[blk(8, 10), blk(6, 7), blk(4, 5)]);
     // Filling hole 3 merges two blocks; the oldest reappears
     let a = feed_b(&mut p, &segs[3]);
     assert_eq!(a[0].sack.blocks(), &[blk(2, 5), blk(8, 10), blk(6, 7)]);
     // Filling hole 1 moves RCV.NXT past a block
     let a = feed_b(&mut p, &segs[1]);
-    assert_eq!(a[0].ack, blk(5, 5).0);
+    assert_eq!(a[0].ack, blk(5, 5).0.raw());
     assert_eq!(a[0].sack.blocks(), &[blk(8, 10), blk(6, 7)]);
     feed_b(&mut p, &segs[5]);
     let a = feed_b(&mut p, &segs[7]);
-    assert_eq!((a[0].ack, a[0].sack.n), (blk(10, 10).0, 0));
+    assert_eq!((a[0].ack, a[0].sack.n), (blk(10, 10).0.raw(), 0));
     // Without SACK no blocks
     let mut p = Pair::with_cfgs(
         1000,
@@ -270,10 +282,13 @@ fn dsack_reports_duplicates() {
     feed_b(&mut p, &segs[0]);
     // An old duplicate: D-SACK of it, nothing else
     let a = feed_b(&mut p, &segs[0]);
-    assert_eq!(a[0].sack.blocks(), &[(segs[0].seq, segs[1].seq)]);
+    assert_eq!(
+        a[0].sack.blocks(),
+        &[(Seq::new(segs[0].seq), Seq::new(segs[1].seq))]
+    );
     // ... sent once
     let a = feed_b(&mut p, &segs[2]);
-    let ofo = (segs[2].seq, segs[2].seq + mss);
+    let ofo = (Seq::new(segs[2].seq), Seq::new(segs[2].seq) + mss);
     assert_eq!(a[0].sack.blocks(), &[ofo]);
     // An out-of-order duplicate: D-SACK first, then the block
     let a = feed_b(&mut p, &segs[2]);
@@ -308,7 +323,7 @@ fn sack_recovers_lost_segments_only() {
     use core::sync::atomic::Ordering::Relaxed;
     let (mut p, m) = sack_pair(1000);
     let mss = p.a.live.mss.get();
-    let base = p.a.snd_nxt;
+    let base = p.a.snd_nxt.raw();
     for (d, i) in DROP.iter().zip([2u32, 5, 6]) {
         d.store(base + i * mss, Relaxed);
     }
@@ -429,10 +444,10 @@ fn new_data_after_all_is_sacked_is_not_reordered() {
     p.send_a(&pattern(6 * 988));
     let new: Vec<Seg> = take_to_b(&mut p)
         .into_iter()
-        .filter(|s| !crate::net::tcp::cb::before(s.seq, segs[4].seq.wrapping_add(988)))
+        .filter(|s| Seq::new(s.seq).after_eq(Seq::new(segs[4].seq) + 988))
         .collect();
     assert!(new.len() >= 4);
-    assert_eq!(p.a.highest_sack, Some(new[0].seq));
+    assert_eq!(p.a.highest_sack, Some(Seq::new(new[0].seq)));
     // One ACK for all of them: a burst is SACKed at once
     let mut last = None;
     for s in &new {

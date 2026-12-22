@@ -10,14 +10,19 @@ use crate::fs::superblock::SbActive;
 
 use super::*;
 
-/// Create a detached anonymous mount of `sb` for `fsmount(2)` (Linux
+/// Create a detached anonymous mount of `sb` rooted at `root` (or
+/// `sb.s_op.mount_root(&sb)` if `None`) for `fsmount(2)` (Linux
 /// `vfs_create_mount` + anonymous mount namespace before `move_mount`).
 pub fn create_detached_mount(
     sb: SbActive,
+    root: Option<DentryRef>,
     mnt_flags: u32,
     devname: crate::fs::name::FileName,
 ) -> Result<MountRef, KernelError> {
-    let root = sb.get_root().ok_or(KernelError::InvalidArgument)?;
+    let root = match root {
+        Some(r) => r,
+        None => sb.s_op.mount_root(&sb)?,
+    };
     let mount = Mount::alloc(sb, root, mnt_flags, devname)?;
     mount.set_detached(true);
     Ok(mount)
@@ -50,7 +55,7 @@ pub fn clone_detached_tree(src: &Path, recursive: bool) -> Result<MountRef, Kern
             at: src.dentry.clone(),
         }]
     };
-    let t = copy_tree(&mut ns, &plan, crate::fs::pnode::CL_PRIVATE);
+    let t = copy_tree(&mut ns, &plan, crate::fs::mount::pnode::CL_PRIVATE);
     t.set_detached(true);
     Ok(t)
 }
@@ -105,7 +110,7 @@ fn lock_mount_beneath(p: &Path) -> Result<(LockedMp, MountRef), KernelError> {
         if top_mnt.flags() & MNT_LOCKED != 0 || !check_mnt(&parent) {
             return Err(KernelError::InvalidArgument);
         }
-        if let Some(fs) = crate::task::percpu::current_fs()
+        if let Some(fs) = crate::task::current::current_fs()
             && MountRef::ptr_eq(&top_mnt, &fs.get_root().mnt)
         {
             return Err(KernelError::InvalidArgument);
@@ -149,11 +154,11 @@ fn can_move_mount_beneath(
     if mount_is_ancestor(ns, top_mnt, from) {
         return Err(KernelError::InvalidArgument);
     }
-    if crate::fs::pnode::propagation_would_overmount(ns, &mp.mnt, top_mnt, &mp.dentry) {
+    if crate::fs::mount::pnode::propagation_would_overmount(ns, &mp.mnt, top_mnt, &mp.dentry) {
         return Err(KernelError::InvalidArgument);
     }
     if check_mnt(from)
-        && crate::fs::pnode::propagation_would_overmount(ns, &mp.mnt, from, &mp.dentry)
+        && crate::fs::mount::pnode::propagation_would_overmount(ns, &mp.mnt, from, &mp.dentry)
     {
         return Err(KernelError::InvalidArgument);
     }
@@ -185,7 +190,7 @@ pub fn do_move_mount_api(from: &Path, to: &Path, beneath: bool) -> Result<(), Ke
         can_move_mount_beneath(ns, &from.mnt, top, mp)?;
     }
 
-    let shared = |m: &Mount| crate::fs::pnode::is_shared(ns, m);
+    let shared = |m: &Mount| crate::fs::mount::pnode::is_shared(ns, m);
     if from.mnt.is_detached() {
         if !check_for_nsfs_mounts(ns, &from.mnt) {
             return Err(KernelError::TooManySymlinks);
@@ -195,7 +200,7 @@ pub fn do_move_mount_api(from: &Path, to: &Path, beneath: bool) -> Result<(), Ke
         }
         if shared(&mp.mnt) {
             may_propagate(ns, &from.mnt, mp)?;
-            crate::fs::pnode::invent_group_ids(ns, &from.mnt, true)?;
+            crate::fs::mount::pnode::invent_group_ids(ns, &from.mnt, true)?;
         }
         from.mnt.set_detached(false);
         let res = graft(ns, from.mnt.clone(), mp);
@@ -225,7 +230,7 @@ pub fn do_move_mount_api(from: &Path, to: &Path, beneath: bool) -> Result<(), Ke
     }
     if shared(&mp.mnt) {
         may_propagate(ns, &from.mnt, mp)?;
-        crate::fs::pnode::invent_group_ids(ns, &from.mnt, true)?;
+        crate::fs::mount::pnode::invent_group_ids(ns, &from.mnt, true)?;
     }
     let Some(t) = detach_mnt(ns, &from.mnt) else {
         unreachable!("move_mount: an attached mount off no parent");
@@ -253,7 +258,7 @@ pub fn do_set_group(from: &Path, to: &Path) -> Result<(), KernelError> {
     if has_locked_children(&ns, &from.mnt, &to.mnt.root) {
         return Err(KernelError::InvalidArgument);
     }
-    crate::fs::pnode::set_group(&mut ns, &from.mnt, &to.mnt)?;
+    crate::fs::mount::pnode::set_group(&mut ns, &from.mnt, &to.mnt)?;
     let id = to.mnt.ns();
     if id != 0 && id != MNT_NS_INTERNAL {
         ns.touch(&mut MOUNT_LOCK.write(), id);
@@ -268,7 +273,7 @@ pub fn do_mount_setattr(
     path: &Path,
     set_bits: u32,
     clr_bits: u32,
-    prop: Option<crate::fs::pnode::Prop>,
+    prop: Option<crate::fs::mount::pnode::Prop>,
     recursive: bool,
 ) -> Result<(), KernelError> {
     if !DentryRef::ptr_eq(&path.dentry, &path.mnt.root) {
@@ -281,8 +286,8 @@ pub fn do_mount_setattr(
     }
     // Allocate peer group IDs before mutating any flags or propagation (Linux
     // mount_setattr_prepare / change_type) so MS_SHARED actually creates a group.
-    if prop == Some(crate::fs::pnode::Prop::Shared) {
-        crate::fs::pnode::invent_group_ids(&mut ns, &path.mnt, recursive)?;
+    if prop == Some(crate::fs::mount::pnode::Prop::Shared) {
+        crate::fs::mount::pnode::invent_group_ids(&mut ns, &path.mnt, recursive)?;
     }
     let targets: Vec<MountRef> = if recursive {
         walk(&path.mnt, &*ns).collect()
@@ -318,7 +323,7 @@ pub fn do_mount_setattr(
 
     if let Some(p) = prop {
         for m in &targets {
-            crate::fs::pnode::change_mnt_propagation(&mut ns, m, p);
+            crate::fs::mount::pnode::change_mnt_propagation(&mut ns, m, p);
         }
     }
 
@@ -344,14 +349,14 @@ pub struct StatMountData {
     pub mnt_peer_group: u64,
     pub mnt_master: u64,
     pub propagate_from: u64,
-    pub fs_type: &'static str,
+    pub fs_type: crate::fs::superblock::FsType,
     pub mnt_root: Vec<u8>,
     pub mnt_point: Vec<u8>,
 }
 
 /// Look up a visible mount by its unique 64-bit `mnt_id_unique` for `statmount(2)`.
 pub fn statmount_lookup(mnt_id_unique: u64) -> Result<StatMountData, KernelError> {
-    let fs = crate::task::percpu::current_fs().ok_or(KernelError::NotFound)?;
+    let fs = crate::task::current::current_fs().ok_or(KernelError::NotFound)?;
     let root = fs.get_root();
     let ns_obj = crate::ns::current_mnt_ns();
     let g = namespace_read();
@@ -372,7 +377,7 @@ pub fn statmount_lookup(mnt_id_unique: u64) -> Result<StatMountData, KernelError
         .parent_in(&*g)
         .map_or((m.mnt_id_unique, m.mnt_id), |p| (p.mnt_id_unique, p.mnt_id));
     let (mnt_propagation, mnt_peer_group, mnt_master, propagate_from) =
-        crate::fs::pnode::propagation_info(&g, &m, &root);
+        crate::fs::mount::pnode::propagation_info(&g, &m, &root);
     let mnt_root =
         m.sb.s_op
             .show_path(&m.root)
@@ -392,7 +397,7 @@ pub fn statmount_lookup(mnt_id_unique: u64) -> Result<StatMountData, KernelError
         mnt_peer_group,
         mnt_master,
         propagate_from,
-        fs_type: m.sb.fs_type.name,
+        fs_type: m.sb.fs_type.clone(),
         mnt_root,
         mnt_point,
     })
@@ -408,7 +413,7 @@ pub fn listmount_lookup(
     reverse: bool,
     max: usize,
 ) -> Result<Vec<u64>, KernelError> {
-    let fs = crate::task::percpu::current_fs().ok_or(KernelError::NotFound)?;
+    let fs = crate::task::current::current_fs().ok_or(KernelError::NotFound)?;
     let root = fs.get_root();
     let ns_obj = crate::ns::current_mnt_ns();
     let g = namespace_read();
@@ -462,7 +467,7 @@ pub fn listmount_lookup(
 /// filesystem is currently mounted on top of it. Matches by `devid`
 /// (`new_encode_dev(major, minor)`) and/or mountpoint path.
 pub fn open_autofs_mount(devid: u32, path_hint: &[u8]) -> Result<Path, KernelError> {
-    let fs = crate::task::percpu::current_fs().ok_or(KernelError::NotFound)?;
+    let fs = crate::task::current::current_fs().ok_or(KernelError::NotFound)?;
     let root = fs.get_root();
     let ns_obj = crate::ns::current_mnt_ns();
     let g = namespace_read();
@@ -505,7 +510,7 @@ pub fn is_mountpoint_at(
     if path_bytes.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
-    let fs = crate::task::percpu::current_fs().ok_or(KernelError::NotFound)?;
+    let fs = crate::task::current::current_fs().ok_or(KernelError::NotFound)?;
     let root = fs.get_root();
     let ns_obj = crate::ns::current_mnt_ns();
     let found_sb: Option<(u32, SbActive)> = {
@@ -519,7 +524,7 @@ pub fn is_mountpoint_at(
                 continue;
             }
             if req_type != 0 {
-                let Some(t) = crate::fs::autofs::sb_autofs_type(&m.sb) else {
+                let Some(t) = crate::fs::filesystems::autofs::sb_autofs_type(&m.sb) else {
                     continue;
                 };
                 if t & req_type == 0 {
@@ -544,7 +549,7 @@ pub fn is_mountpoint_at(
 #[cfg(test)]
 pub(in crate::fs) fn test_mnt() -> MountRef {
     use crate::fs::superblock::{FsContext, vfs_get_tree};
-    let t = &crate::fs::nullfs::NULLFS_TYPE;
+    let t = &crate::fs::filesystems::nullfs::NULLFS_TYPE;
     let sb = vfs_get_tree(&FsContext::new(t, b"")).unwrap().unlock();
     let root = sb.get_root().unwrap();
     Mount::alloc(sb, root, 0, b"t".as_slice().into()).unwrap()
@@ -554,7 +559,7 @@ pub(in crate::fs) fn test_mnt() -> MountRef {
 #[cfg(test)]
 pub(in crate::fs) fn test_mnt_root(root: DentryRef) -> MountRef {
     use crate::fs::superblock::{FsContext, vfs_get_tree};
-    let t = &crate::fs::nullfs::NULLFS_TYPE;
+    let t = &crate::fs::filesystems::nullfs::NULLFS_TYPE;
     let sb = vfs_get_tree(&FsContext::new(t, b"")).unwrap().unlock();
     Mount::alloc(sb, root, 0, b"t".as_slice().into()).unwrap()
 }
@@ -680,7 +685,7 @@ mod tests {
     /// mounts wait on the unmounted list for namespace_unlock
     #[test]
     fn umount_tree_propagates_under_mount_lock() {
-        use crate::fs::pnode::{
+        use crate::fs::mount::pnode::{
             Prop, change_mnt_propagation, clone_links, invent_group_ids, is_shared,
         };
         let mut ns = namespace_lock();

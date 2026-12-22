@@ -21,7 +21,7 @@
 //! ECN and pacing do not exist, and no built-in algorithm uses the
 //! in_ack_event, min_tso_segs, sndbuf_expand or cong_control hooks.
 
-use super::cb::{TcpCb, TcpState, before};
+use super::cb::{Seq, TcpCb, TcpState};
 use super::cubic::{Bictcp, Cubic};
 use super::recovery::CaState;
 use crate::util::error::KernelError;
@@ -54,18 +54,15 @@ pub enum CaEvent {
 /// What an ACK delivered (Linux struct ack_sample)
 #[derive(Clone, Copy, Debug)]
 pub struct AckSample {
-    /// Packets newly acknowledged
-    pub pkts_acked: u32,
     /// Round trip of the ACK in us, -1 if none
     pub rtt_us: i32,
-    /// Bytes delivered over the sample's round trip
-    pub in_flight: u32,
 }
 
 /// A congestion control algorithm (Linux struct tcp_congestion_ops)
 pub trait CongOps: Sync {
     fn name(&self) -> &'static str;
     /// TCP_CONG_* flags (Linux tcp_congestion_ops.flags as registered)
+    #[cfg(test)]
     fn flags(&self) -> u32 {
         0
     }
@@ -77,7 +74,7 @@ pub trait CongOps: Sync {
     /// Slow start threshold after a loss (required)
     fn ssthresh(&self, tp: &mut TcpCb) -> u32;
     /// Grow the window: `acked` packets delivered up to `ack`
-    fn cong_avoid(&self, tp: &mut TcpCb, ack: u32, acked: u32);
+    fn cong_avoid(&self, tp: &mut TcpCb, ack: Seq, acked: u32);
     /// Called before the CA state changes
     fn set_state(&self, _tp: &mut TcpCb, _new: CaState) {}
     /// A window event
@@ -89,6 +86,7 @@ pub trait CongOps: Sync {
 }
 
 /// Linux TCP_CONG_NON_RESTRICTED: unprivileged users may select it
+#[cfg(test)]
 pub const NON_RESTRICTED: u32 = 1;
 
 /// RFC 5681 Reno (Linux tcp_reno)
@@ -99,6 +97,7 @@ impl CongOps for Reno {
         "reno"
     }
 
+    #[cfg(test)]
     fn flags(&self) -> u32 {
         NON_RESTRICTED
     }
@@ -107,7 +106,7 @@ impl CongOps for Reno {
         reno_ssthresh(tp)
     }
 
-    fn cong_avoid(&self, tp: &mut TcpCb, ack: u32, acked: u32) {
+    fn cong_avoid(&self, tp: &mut TcpCb, ack: Seq, acked: u32) {
         reno_cong_avoid(tp, ack, acked);
     }
 
@@ -117,7 +116,7 @@ impl CongOps for Reno {
 }
 
 /// Linux tcp_reno_cong_avoid
-pub fn reno_cong_avoid(tp: &mut TcpCb, _ack: u32, mut acked: u32) {
+pub fn reno_cong_avoid(tp: &mut TcpCb, _ack: Seq, mut acked: u32) {
     let c = &mut tp.cong;
     if !c.cwnd_limited() {
         return;
@@ -236,7 +235,7 @@ pub struct Cong {
     /// Linux is_cwnd_limited / max_packets_out / cwnd_usage_seq
     limited: bool,
     max_packets_out: u32,
-    usage_seq: u32,
+    usage_seq: Seq,
     /// Linux snd_cwnd_used: the most packets out while the window was
     /// not the limit; snd_cwnd_stamp: when the window was last used or
     /// changed (jiffies)
@@ -275,7 +274,7 @@ impl Cong {
             clamp: u32::MAX,
             limited: false,
             max_packets_out: 0,
-            usage_seq: 0,
+            usage_seq: Seq::ZERO,
             used: 0,
             stamp: 0,
             algo: DEFAULT,
@@ -329,6 +328,7 @@ impl Cong {
     }
 
     /// Linux tcp_in_initial_slowstart
+    #[cfg(test)]
     pub fn in_initial_slowstart(&self) -> bool {
         self.snd_ssthresh() >= INFINITE_SSTHRESH
     }
@@ -478,7 +478,7 @@ impl TcpCb {
     }
 
     /// Linux tcp_cong_avoid
-    pub(super) fn cong_avoid(&mut self, ack: u32, acked: u32) {
+    pub(super) fn cong_avoid(&mut self, ack: Seq, acked: u32) {
         self.ca_ops().cong_avoid(self, ack, acked);
         self.cong.stamp = self.jiffies32();
     }
@@ -490,7 +490,7 @@ impl TcpCb {
         let out = self.packets_out;
         let now = self.jiffies32();
         let c = &mut self.cong;
-        if !before(self.snd_una, c.usage_seq) || limited || (!c.limited && out > c.max_packets_out)
+        if self.snd_una.after_eq(c.usage_seq) || limited || (!c.limited && out > c.max_packets_out)
         {
             c.limited = limited;
             c.max_packets_out = out;
@@ -594,19 +594,19 @@ mod tests {
         let mut tp = cb(10);
         tp.cong.set_ssthresh(13);
         // Slow start: every acknowledged packet, up to ssthresh
-        tp.cong_avoid(0, 2);
+        tp.cong_avoid(Seq::ZERO, 2);
         assert_eq!(tp.cong.snd_cwnd(), 12);
         // Crossing ssthresh: the rest counts towards avoidance
-        tp.cong_avoid(0, 2);
+        tp.cong_avoid(Seq::ZERO, 2);
         assert_eq!(tp.cong.snd_cwnd(), 13);
         assert_eq!(tp.cong.cnt, 1);
         // Avoidance: one packet per cwnd acknowledged
         for _ in 0..12 {
-            tp.cong_avoid(0, 1);
+            tp.cong_avoid(Seq::ZERO, 1);
         }
         assert_eq!(tp.cong.snd_cwnd(), 14);
         for _ in 0..14 {
-            tp.cong_avoid(0, 1);
+            tp.cong_avoid(Seq::ZERO, 1);
         }
         assert_eq!(tp.cong.snd_cwnd(), 15);
     }
@@ -618,13 +618,13 @@ mod tests {
         tp.packets_out = 2;
         tp.cwnd_validate(false);
         for _ in 0..4 {
-            tp.cong_avoid(0, 1);
+            tp.cong_avoid(Seq::ZERO, 1);
         }
         assert_eq!(tp.cong.snd_cwnd(), 10);
         tp.packets_out = 6;
         tp.cwnd_validate(false);
         for _ in 0..6 {
-            tp.cong_avoid(0, 1);
+            tp.cong_avoid(Seq::ZERO, 1);
         }
         assert_eq!(tp.cong.snd_cwnd(), 12);
     }

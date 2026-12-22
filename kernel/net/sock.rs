@@ -18,7 +18,7 @@
 //! or not).
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
@@ -28,7 +28,7 @@ use crate::io::poll::{
     POLLERR, POLLIN, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
 use crate::net::NetRef;
-use crate::net::skb::{SkBuff, SkbCb, SkbHead};
+use crate::net::skb::{SkBuff, SkbHead};
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::Cred;
 use crate::util::error::KernelError;
@@ -79,7 +79,7 @@ pub mod sf {
 /// and `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`/`SO_ATTACH_BPF`.
 #[derive(Clone, Default)]
 pub struct FilterSlot {
-    pub prog: Option<Arc<crate::net::filter::Filter>>,
+    pub prog: Option<Arc<crate::net::core::filter::Filter>>,
     pub locked: bool,
 }
 
@@ -100,36 +100,23 @@ impl ErrQueue {
     }
 }
 
-/// sock_extended_err origins (SO_EE_ORIGIN_*)
-pub const EE_ORIGIN_LOCAL: u8 = 1;
-pub const EE_ORIGIN_ICMP: u8 = 2;
-pub const EE_ORIGIN_ICMP6: u8 = 3;
+use crate::net::errqueue::{EE_ORIGIN_ICMP, EE_ORIGIN_ICMP6, exterr};
 
-/// An error-queue entry's `struct sock_extended_err` and what
-/// recvmsg(MSG_ERRQUEUE) returns with it (Linux sock_exterr_skb, the
-/// cb of an skb on `Sock.errq` whose data is the quoted payload)
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ExtErr {
-    pub errno: u32,
-    pub origin: u8,
-    pub ty: u8,
-    pub code: u8,
-    pub info: u32,
-    /// msg_name: the offending packet's destination and port
-    pub addr: crate::net::ipv4::Ipv4Addr,
-    pub port: u16,
-    /// SO_EE_OFFENDER: who reported it (an ICMP error's sender)
-    pub offender: crate::net::ipv4::Ipv4Addr,
-    /// Receive metadata of the ICMP message (for IP_PKTINFO etc.)
-    pub rx: Option<crate::net::af_inet::RxInfo>,
-}
-
-/// The `ExtErr` of an error-queue skb
-pub fn exterr(skb: &SkBuff) -> ExtErr {
-    match skb.cb {
-        SkbCb::Exterr(e) => e,
-        _ => ExtErr::default(),
-    }
+/// Family-neutral output routing flow metadata of a socket (Linux
+/// `flowi4_init_output` / `flowi6` common fields: TOS/traffic-class,
+/// `SO_MARK`, owner UID, protocol, ports, and `FLOWI_FLAG_ANYSRC`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutKey {
+    /// IPv4 TOS / IPv6 Traffic Class
+    pub tos: u8,
+    pub mark: u32,
+    pub uid: u32,
+    pub proto: u8,
+    pub sport: u16,
+    pub dport: u16,
+    /// `saddr` may be an address that is not local (Linux
+    /// `FLOWI_FLAG_ANYSRC`: `IP_TRANSPARENT`, `IP_HDRINCL`)
+    pub anysrc: bool,
 }
 
 /// Async notification state (Linux socket_wq.flags bits, set and
@@ -177,7 +164,7 @@ pub struct Sock {
     /// Namespace (Linux sock_net)
     pub net: NetRef,
     /// Credentials of the creator (the socket file's f_cred)
-    pub cred: Cred,
+    pub cred: Arc<Cred>,
     /// Readers, writers, connect/accept waiters and pollers
     pub wq: WaitQueue,
     /// Pending error (positive errno; SO_ERROR reads and clears)
@@ -214,7 +201,7 @@ pub struct Sock {
     pub mode: AtomicU16,
     /// Error queue (IP_RECVERR, MSG_ERRQUEUE; Linux sk_error_queue)
     /// and its memory charge
-    errq: crate::sync::spin::Mutex<ErrQueue>,
+    errq: crate::sync::Spinlock<ErrQueue>,
     /// O_ASYNC files of the socket (Linux socket_wq.fasync_list)
     pub fasync: FasyncList,
     /// The socket file's owner (F_SETOWN; Linux sk->sk_socket->file's
@@ -232,10 +219,7 @@ pub struct Sock {
     /// `sk->sk_filter` + `SOCK_FILTER_LOCKED`). Spin RwLock leaf: readers
     /// clone the `Arc` and drop the guard before executing the filter;
     /// writers drop the replaced `Arc` after unlock.
-    pub filter: crate::sync::spin::RwLock<FilterSlot>,
-    /// Optional dual-stack parent socket to forward wakeups to (set once on
-    /// internal IPv4 shadow sockets created by AF_INET6 dual-stack sockets).
-    wake_peer: spin::Once<Weak<dyn crate::net::socket::ProtoOps>>,
+    pub filter: crate::sync::SpinRwLock<FilterSlot>,
 }
 
 /// `Sock.inuse`: not counted yet, counted, counted no more (for good)
@@ -256,11 +240,17 @@ impl Sock {
     /// New socket state in `net`, created by the current task; counted
     /// in its namespace while it lives (Linux sk_alloc's sock_inuse_add)
     pub fn new(net: NetRef, family: u16, stype: i32, protocol: i32) -> Self {
-        Self::with_cred(net, family, stype, protocol, crate::task::current_cred())
+        Self::with_cred(
+            net,
+            family,
+            stype,
+            protocol,
+            crate::task::current_cred_arc(),
+        )
     }
 
     /// `new`, created by a task with `cred`
-    pub fn with_cred(net: NetRef, family: u16, stype: i32, protocol: i32, cred: Cred) -> Self {
+    pub fn with_cred(net: NetRef, family: u16, stype: i32, protocol: i32, cred: Arc<Cred>) -> Self {
         let s = Self::uncounted(net, family, stype, protocol, cred);
         s.inuse_start();
         s
@@ -303,7 +293,7 @@ impl Sock {
     }
 
     /// `with_cred`, not yet counted
-    fn uncounted(net: NetRef, family: u16, stype: i32, protocol: i32, cred: Cred) -> Self {
+    fn uncounted(net: NetRef, family: u16, stype: i32, protocol: i32, cred: Arc<Cred>) -> Self {
         Self {
             family,
             stype,
@@ -329,34 +319,27 @@ impl Sock {
             drops: AtomicU32::new(0),
             ino: AtomicU64::new(0),
             mode: AtomicU16::new(super::socket::SOCK_MODE),
-            errq: crate::sync::spin::Mutex::new(ErrQueue::new()),
+            errq: crate::sync::Spinlock::new(ErrQueue::new()),
             fasync: FasyncList::new(),
             fown: spin::Once::new(),
             wq_flags: AtomicU32::new(0),
             inuse: AtomicU8::new(INUSE_NOT_YET),
             peek_off: AtomicI32::new(-1),
-            filter: crate::sync::spin::RwLock::new(FilterSlot {
+            filter: crate::sync::SpinRwLock::new(FilterSlot {
                 prog: None,
                 locked: false,
             }),
-            wake_peer: spin::Once::new(),
         }
     }
 
-    /// Register a dual-stack parent socket whose waitqueue mirrors wakeups on
-    /// this shadow IPv4 socket (lockless `spin::Once`).
-    pub fn set_wake_peer(&self, peer: Weak<dyn crate::net::socket::ProtoOps>) {
-        self.wake_peer.call_once(|| peer);
-    }
-
-    /// The flow keys of this socket's output lookups (Linux
-    /// flowi4_init_output's sk_mark and sk_uid: the socket inode's
-    /// owner, the creator's fsuid), with `proto` and the ports
-    pub fn out_key(&self, proto: u8, sport: u16, dport: u16) -> crate::net::inet::route::OutKey {
-        crate::net::inet::route::OutKey {
+    /// The family-neutral flow keys of this socket's output lookups (Linux
+    /// `flowi4_init_output` / `flowi6`'s `sk_mark` and `sk_uid`: the socket
+    /// inode's owner, the creator's fsuid), with `proto` and the ports.
+    pub fn out_key(&self, proto: u8, sport: u16, dport: u16) -> OutKey {
+        OutKey {
             tos: 0,
             mark: self.mark.load(Ordering::Relaxed),
-            uid: self.cred.fsuid,
+            uid: self.cred.fsuid.raw(),
             proto,
             sport,
             dport,
@@ -382,6 +365,10 @@ impl Sock {
         s.linger
             .store(p.linger.load(Ordering::Relaxed), Ordering::Relaxed);
         s.bound_dev_if.store(p.bound_dev_if(), Ordering::Relaxed);
+        s.mark
+            .store(p.mark.load(Ordering::Relaxed), Ordering::Relaxed);
+        s.priority
+            .store(p.priority.load(Ordering::Relaxed), Ordering::Relaxed);
         s.peek_off
             .store(p.peek_off.load(Ordering::Relaxed), Ordering::Relaxed);
         s.incoming_cpu_update();
@@ -392,7 +379,7 @@ impl Sock {
 
     /// Clone the attached socket filter, if any, without holding the lock
     /// across filter execution.
-    pub fn filter_clone(&self) -> Option<Arc<crate::net::filter::Filter>> {
+    pub fn filter_clone(&self) -> Option<Arc<crate::net::core::filter::Filter>> {
         self.filter.read().prog.clone()
     }
 
@@ -441,7 +428,7 @@ impl Sock {
             (None, None) => (data, 0),
         };
         let ifindex = skb.dev.as_ref().map_or(0, |d| d.ifindex());
-        let res = f.run(&crate::net::filter::Ctx {
+        let res = f.run(&crate::net::core::filter::Ctx {
             data,
             frame,
             net_off,
@@ -604,8 +591,8 @@ impl Sock {
             (skb, next)
         };
         match next {
-            Some((EE_ORIGIN_ICMP, errno)) => self.store_err(errno),
-            _ if exterr(&skb).origin == EE_ORIGIN_ICMP => self.store_err(0),
+            Some((EE_ORIGIN_ICMP | EE_ORIGIN_ICMP6, errno)) => self.store_err(errno),
+            _ if exterr(&skb).is_icmp() => self.store_err(0),
             _ => {}
         }
         if next.is_some() {
@@ -794,9 +781,6 @@ impl Sock {
         self.wq
             .wake_poll(u32::from(POLLIN | POLLPRI | POLLRDNORM | POLLRDBAND));
         self.wake_async(WakeHow::WaitData, POLL_IN);
-        if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
-            p.sk().data_ready();
-        }
     }
 
     /// Linux sock_def_write_space / unix_write_space (the caller found
@@ -805,9 +789,6 @@ impl Sock {
         self.wq
             .wake_poll(u32::from(POLLOUT | POLLWRNORM | POLLWRBAND));
         self.wake_async(WakeHow::Space, POLL_OUT);
-        if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
-            p.sk().write_space();
-        }
     }
 
     /// Linux sk_stream_write_space: as `write_space`, no SIGIO once
@@ -816,9 +797,6 @@ impl Sock {
         if self.shutdown() & SEND_SHUTDOWN != 0 {
             self.wq
                 .wake_poll(u32::from(POLLOUT | POLLWRNORM | POLLWRBAND));
-            if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
-                p.sk().stream_write_space();
-            }
         } else {
             self.write_space();
         }
@@ -827,18 +805,12 @@ impl Sock {
     /// Linux sock_def_wakeup
     pub fn state_change(&self) {
         self.wq.wake_all();
-        if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
-            p.sk().state_change();
-        }
     }
 
     /// Linux sock_def_error_report
     pub fn error_report(&self) {
         self.wq.wake_poll(u32::from(POLLERR));
         self.wake_async(WakeHow::Io, POLL_ERR);
-        if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
-            p.sk().error_report();
-        }
     }
 
     /// SIGIO to the O_ASYNC files for `band` (a POLL_* code) under rule
@@ -871,9 +843,6 @@ impl Sock {
                 crate::signal::SIGURG,
                 crate::io::fasync::POLL_PRI,
             );
-        }
-        if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
-            p.sk().send_sigurg();
         }
     }
 

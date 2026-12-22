@@ -8,9 +8,9 @@
 //! segment is a GSO skb, `dodgy` until `net/gso.rs` checked its headers
 //! (`dev::dev_queue_xmit`), as the sender may have written anything.
 
+use crate::net::core::dev::Tap;
 use crate::net::csum::Summed;
-use crate::net::dev::Tap;
-use crate::net::ethernet::{ETH_HLEN, PktType};
+use crate::net::ethernet::ETH_HLEN;
 use crate::net::gso::{Gso, GsoType, TCP_MIN_GSO_SIZE};
 use crate::net::skb::SkBuff;
 use crate::net::skb::data::View;
@@ -23,7 +23,6 @@ pub const VNET_HDR_MRG_LEN: usize = 12;
 
 const ETH_P_IP: u16 = 0x0800;
 const F_NEEDS_CSUM: u8 = 1;
-const F_DATA_VALID: u8 = 2;
 const GSO_NONE: u8 = 0;
 const GSO_TCPV4: u8 = 1;
 const GSO_UDP: u8 = 3;
@@ -84,14 +83,10 @@ pub fn from_tap(t: &Tap<'_>) -> VnetHdr {
             _ => GSO_TCPV4,
         } | if t.gso.ecn { GSO_ECN } else { 0 };
     }
-    match (t.ip_summed, t.csum_start) {
-        (Summed::Partial(off), Some(start)) => {
-            h.flags = F_NEEDS_CSUM;
-            h.csum_start = start as u16;
-            h.csum_offset = off;
-        }
-        (Summed::Unnecessary, _) if t.pkt_type != PktType::Outgoing => h.flags = F_DATA_VALID,
-        _ => {}
+    if let (Summed::Partial(off), Some(start)) = (t.ip_summed, t.csum_start) {
+        h.flags = F_NEEDS_CSUM;
+        h.csum_start = start as u16;
+        h.csum_offset = off;
     }
     h
 }
@@ -259,7 +254,7 @@ mod tests {
     }
 
     fn skb(f: &[u8]) -> alloc::boxed::Box<SkBuff> {
-        let mut s = SkBuff::alloc_tx(f.len(), crate::mm::page_alloc::Gfp::KERNEL).unwrap();
+        let mut s = SkBuff::alloc_tx(f.len(), crate::mm::alloc::page_alloc::Gfp::KERNEL).unwrap();
         s.put_slice(f).unwrap();
         s
     }
@@ -311,7 +306,7 @@ mod tests {
     #[test]
     fn to_skb_paged() {
         let f = udp_frame(5000);
-        let mut pf = crate::mm::page_frag::PageFrag::new();
+        let mut pf = crate::mm::alloc::page_frag::PageFrag::new();
         for flags in [0, F_NEEDS_CSUM] {
             let mut s = skb(&f[..ETH_HLEN]);
             assert!(s.append_frags(&mut pf, &f[ETH_HLEN..]));

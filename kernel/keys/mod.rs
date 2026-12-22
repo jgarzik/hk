@@ -23,13 +23,11 @@ pub mod keyring;
 pub mod syscall;
 pub mod types;
 
-pub use key::{Key, KeyPerm, KeySerial, KeyState};
-pub use keyctl::*;
-pub use keyring::*;
+pub use key::{Key, KeySerial, KeyState};
 pub use syscall::{sys_add_key, sys_keyctl, sys_request_key};
-pub use types::{KeyType, KeyringKeyType, UserKeyType};
+pub use types::KeyType;
 
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_cyclic_nofail, try_arc_cyclic};
 use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
@@ -51,10 +49,13 @@ pub const KEY_SPEC_USER_KEYRING: i32 = -4;
 /// Default session keyring for user
 pub const KEY_SPEC_USER_SESSION_KEYRING: i32 = -5;
 /// Group keyring
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_SPEC_GROUP_KEYRING: i32 = -6;
 /// Auth key for request_key
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_SPEC_REQKEY_AUTH_KEY: i32 = -7;
 /// Requestor keyring
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_SPEC_REQUESTOR_KEYRING: i32 = -8;
 
 // =============================================================================
@@ -86,26 +87,36 @@ pub const KEYCTL_SEARCH: i32 = 10;
 /// Read a key's payload
 pub const KEYCTL_READ: i32 = 11;
 /// Instantiate a partially constructed key
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEYCTL_INSTANTIATE: i32 = 12;
 /// Negate a partially constructed key
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEYCTL_NEGATE: i32 = 13;
 /// Set the default keyring for request_key
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEYCTL_SET_REQKEY_KEYRING: i32 = 14;
 /// Set a key's timeout
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEYCTL_SET_TIMEOUT: i32 = 15;
 /// Assume authority to instantiate a key
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEYCTL_ASSUME_AUTHORITY: i32 = 16;
 /// Get the security label of a key
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEYCTL_GET_SECURITY: i32 = 17;
 /// Apply session keyring to parent process
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEYCTL_SESSION_TO_PARENT: i32 = 18;
 /// Reject a key with specific error
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEYCTL_REJECT: i32 = 19;
 /// Instantiate a key with iovec data
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEYCTL_INSTANTIATE_IOV: i32 = 20;
 /// Invalidate a key
 pub const KEYCTL_INVALIDATE: i32 = 21;
 /// Get persistent keyring for a user
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEYCTL_GET_PERSISTENT: i32 = 22;
 
 // =============================================================================
@@ -127,7 +138,7 @@ struct KeyEntry {
 /// own entry (invalidated, or freed). Nothing drops an `Arc<Key>` under
 /// this lock (lookups upgrade after releasing it), so a key's Drop may
 /// take it.
-static KEY_DATABASE: RwLock<RbTree<KeySerial, KeyEntry>> = RwLock::new(RbTree::new());
+static KEY_DATABASE: SpinRwLock<RbTree<KeySerial, KeyEntry>> = SpinRwLock::new(RbTree::new());
 
 type SerialNode = RbTreeNodeReservation<KeySerial, KeyEntry>;
 
@@ -249,7 +260,7 @@ struct KeyUser {
 /// Users' key quotas (Linux key_user_tree under key_user_lock, a
 /// spinlock: key_user_lookup allocates a candidate before taking it and
 /// looks again); entries live as long as the system
-static KEY_USERS: RwLock<RbTree<u32, KeyUser>> = RwLock::new(RbTree::new());
+static KEY_USERS: SpinRwLock<RbTree<u32, KeyUser>> = SpinRwLock::new(RbTree::new());
 
 /// `uid`'s quota entry, made if absent: the node is allocated before the
 /// lock and dropped after it if another made the entry first
@@ -326,9 +337,4 @@ pub fn key_user_uncharge(uid: u32, bytes: usize) {
 #[cfg(test)]
 pub fn has_entry(serial: KeySerial) -> bool {
     KEY_DATABASE.read().get(&serial).is_some()
-}
-
-/// Get the number of keys in the database (for testing/debugging)
-pub fn key_count() -> usize {
-    KEY_DATABASE.read().len()
 }

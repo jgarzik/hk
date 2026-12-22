@@ -6,8 +6,8 @@
 //! 0000000000000000 - 00007fffffffefff  user space (TASK_SIZE)
 //! ffff888000000000 - ...               direct map of RAM (PAGE_OFFSET)
 //! ffffc90000000000 - ffffc9003fffffff  vmalloc/ioremap window
-//! ffffc90040000000 - ffffc9005fffffff  kernel stacks (mm::vmstack)
-//! ffffc90100000000 - ffffc904ffffffff  vmalloc allocations (mm::vmalloc)
+//! ffffc90040000000 - ffffc9005fffffff  kernel stacks (mm::alloc::vmstack)
+//! ffffc90100000000 - ffffc904ffffffff  vmalloc allocations (mm::alloc::vmalloc)
 //! ffffffff80000000 - ...               kernel image (__START_KERNEL_map)
 //! ```
 //!
@@ -19,7 +19,7 @@
 //! tables come from a static pool (the frame allocator does not exist yet).
 
 use crate::arch::{IoremapOps, KmapOps};
-use crate::mm::swapper::{idx, next, pa_symbol, set_direct_end, swapper, swapper_phys};
+use crate::mm::pgtable::swapper::{idx, next, pa_symbol, set_direct_end, swapper, swapper_phys};
 
 use super::X86_64Arch;
 use super::paging::{
@@ -99,7 +99,7 @@ impl RamMap for BootRam {
         multiboot2::for_each_region(|base, len, kind| {
             if matches!(kind, 1 | 3 | 4) {
                 let end = base.saturating_add(len);
-                f(base, end.min(crate::mm::memblock::PHYS_LIMIT));
+                f(base, end.min(crate::mm::alloc::memblock::PHYS_LIMIT));
             }
         });
     }

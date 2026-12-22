@@ -36,7 +36,7 @@ pub enum RestartBlock {
 }
 
 fn set(b: RestartBlock) {
-    super::with_task_signal_state(&crate::task::percpu::current(), |s| s.restart_block = b);
+    super::with_task_signal_state(&crate::task::current::current(), |s| s.restart_block = b);
 }
 
 /// Record `b` for restart_syscall; the error its system call returns
@@ -53,7 +53,7 @@ pub fn clear() {
 
 /// restart_syscall(2)
 pub fn sys_restart_syscall() -> KernelResult<usize> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let b = super::with_task_signal_state(&me, |s| s.restart_block).unwrap_or_default();
     match b {
         RestartBlock::None => Err(KernelError::Interrupted),
@@ -61,7 +61,7 @@ pub fn sys_restart_syscall() -> KernelResult<usize> {
             fds,
             nfds,
             deadline,
-        } => crate::fs::pollsys::poll_until(UserPtr::new(fds), nfds, deadline),
+        } => crate::io::poll_sys::poll_until(UserPtr::new(fds), nfds, deadline),
         RestartBlock::Nanosleep { deadline, rem } => {
             crate::time::time_syscall::do_nanosleep(deadline, UserPtr::new(rem)).map(|()| 0)
         }

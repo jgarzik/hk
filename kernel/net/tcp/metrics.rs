@@ -18,10 +18,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::cb::Foc;
-use crate::mm::page_alloc::Gfp;
-use crate::net::NetNamespace;
-use crate::net::ipv4::Ipv4Addr;
-use crate::sync::spin::Mutex;
+use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::{IpAddr, NetNamespace};
+use crate::sync::Spinlock;
 use crate::util::kalloc::with_gfp;
 
 /// Linux TCP_METRICS_RECLAIM_DEPTH
@@ -33,8 +32,8 @@ const TIMEOUT: u64 = 60 * 60 * 1000;
 #[derive(Clone, Copy)]
 struct Entry {
     net: usize,
-    saddr: u32,
-    daddr: u32,
+    saddr: IpAddr,
+    daddr: IpAddr,
     /// Linux tcpm_stamp (ms)
     stamp: u64,
     mss: u16,
@@ -45,7 +44,7 @@ struct Entry {
 }
 
 struct Table {
-    buckets: Box<[Mutex<Vec<Entry>>]>,
+    buckets: Box<[Spinlock<Vec<Entry>>]>,
     log: u32,
 }
 
@@ -60,7 +59,7 @@ pub fn init() {
         8 * 1024
     };
     let mut v = Vec::new();
-    v.resize_with(slots, || Mutex::new(Vec::new()));
+    v.resize_with(slots, || Spinlock::new(Vec::new()));
     TABLE.call_once(|| Table {
         buckets: v.into_boxed_slice(),
         log: slots.trailing_zeros(),
@@ -88,11 +87,30 @@ impl Key {
     }
 }
 
-/// Linux: ipv4_addr_hash(daddr) ^ net_hash_mix(net), hash_32
-fn bucket(t: &Table, net: Key, daddr: Ipv4Addr) -> &Mutex<Vec<Entry>> {
-    let h = daddr.0.to_be() ^ net.mix;
+/// Linux: ipv4_addr_hash(daddr) / ipv6_addr_hash(daddr) ^ net_hash_mix(net),
+/// hash_32
+fn bucket(t: &Table, net: Key, daddr: IpAddr) -> &Spinlock<Vec<Entry>> {
+    let w = match daddr {
+        IpAddr::V4(v4) => v4.0.to_be(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.0.to_be()
+            } else {
+                let [w0, w1, w2, w3] = v6.words_be();
+                w0 ^ w1 ^ w2 ^ w3
+            }
+        }
+    };
+    let h = w ^ net.mix;
     let i = h.wrapping_mul(0x61C8_8647) >> (32 - t.log);
     &t.buckets[i as usize]
+}
+
+fn norm(a: IpAddr) -> IpAddr {
+    match a {
+        IpAddr::V6(v6) => IpAddr::from_v4_mapped(v6),
+        IpAddr::V4(_) => a,
+    }
 }
 
 /// Linux tcpm_check_stamp: a block older than TCP_METRICS_TIMEOUT is
@@ -106,15 +124,16 @@ fn check_stamp(e: &mut Entry, now: u64) {
 /// What a connection from `saddr` to `daddr` reads (Linux
 /// tcp_fastopen_cache_get): the cached MSS (0: none) and cookie (length
 /// 0: none yet; `exp` when the experimental option should be tried)
-pub fn cache_get(net: Key, saddr: Ipv4Addr, daddr: Ipv4Addr, now: u64) -> (u16, Foc) {
+pub fn cache_get(net: Key, saddr: IpAddr, daddr: IpAddr, now: u64) -> (u16, Foc) {
     let Some(t) = TABLE.get() else {
         return (0, Foc::default());
     };
+    let (saddr, daddr) = (norm(saddr), norm(daddr));
     let id = net.id;
     let mut b = bucket(t, net, daddr).lock();
     let Some(e) = b
         .iter_mut()
-        .find(|e| e.net == id && e.saddr == saddr.0 && e.daddr == daddr.0)
+        .find(|e| e.net == id && e.saddr == saddr && e.daddr == daddr)
     else {
         return (0, Foc::default());
     };
@@ -135,11 +154,11 @@ pub fn flush(nets: &[alloc::sync::Arc<NetNamespace>]) {
     };
     for b in &t.buckets {
         flush_bucket(b, |id| nets.iter().any(|n| net_id(n) == id));
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
 }
 
-fn flush_bucket(b: &Mutex<Vec<Entry>>, gone: impl Fn(usize) -> bool) {
+fn flush_bucket(b: &Spinlock<Vec<Entry>>, gone: impl Fn(usize) -> bool) {
     b.lock().retain(|e| !gone(e.net));
 }
 
@@ -149,8 +168,8 @@ fn flush_bucket(b: &Mutex<Vec<Entry>>, gone: impl Fn(usize) -> bool) {
 #[allow(clippy::too_many_arguments)]
 pub fn cache_set(
     net: Key,
-    saddr: Ipv4Addr,
-    daddr: Ipv4Addr,
+    saddr: IpAddr,
+    daddr: IpAddr,
     mss: u16,
     cookie: Option<Foc>,
     syn_lost: bool,
@@ -160,15 +179,16 @@ pub fn cache_set(
     let Some(t) = TABLE.get() else {
         return;
     };
+    let (saddr, daddr) = (norm(saddr), norm(daddr));
     let id = net.id;
     let mut b = bucket(t, net, daddr).lock();
     let pos = b
         .iter()
-        .position(|e| e.net == id && e.saddr == saddr.0 && e.daddr == daddr.0);
+        .position(|e| e.net == id && e.saddr == saddr && e.daddr == daddr);
     let fresh = Entry {
         net: id,
-        saddr: saddr.0,
-        daddr: daddr.0,
+        saddr,
+        daddr,
         stamp: now,
         mss: 0,
         syn_loss: 0,
@@ -219,6 +239,7 @@ pub fn cache_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::inet::ipv4::Ipv4Addr;
 
     /// A cookie is kept per destination; an empty one leaves it; a
     /// failed request switches the option format (try_exp)
@@ -226,7 +247,10 @@ mod tests {
     fn cookie_cache() {
         init();
         let net = Key { id: 1, mix: 7 };
-        let (s, d) = (Ipv4Addr(0x0a00_0001), Ipv4Addr(0x0a00_0002));
+        let (s, d) = (
+            IpAddr::V4(Ipv4Addr(0x0a00_0001)),
+            IpAddr::V4(Ipv4Addr(0x0a00_0002)),
+        );
         assert_eq!(cache_get(net, s, d, 0), (0, Foc::default()));
         let mut c = Foc {
             len: 8,
@@ -237,7 +261,7 @@ mod tests {
         assert_eq!(cache_get(net, s, d, 0), (1460, c));
         cache_set(net, s, d, 0, None, false, 0, 0);
         assert_eq!(cache_get(net, s, d, 0), (1460, c));
-        let d2 = Ipv4Addr(0x0a00_0003);
+        let d2 = IpAddr::V4(Ipv4Addr(0x0a00_0003));
         cache_set(net, s, d2, 0, None, false, 1, 0);
         assert!(cache_get(net, s, d2, 0).1.exp);
     }
@@ -247,7 +271,10 @@ mod tests {
     fn flush_one_namespace() {
         init();
         let (gone, kept) = (Key { id: 901, mix: 7 }, Key { id: 902, mix: 7 });
-        let (s, d) = (Ipv4Addr(0x0a00_0001), Ipv4Addr(0x0a00_0901));
+        let (s, d) = (
+            IpAddr::V4(Ipv4Addr(0x0a00_0001)),
+            IpAddr::V4(Ipv4Addr(0x0a00_0901)),
+        );
         for k in [gone, kept] {
             cache_set(k, s, d, 1460, None, false, 0, 0);
         }

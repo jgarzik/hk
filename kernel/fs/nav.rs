@@ -3,7 +3,7 @@
 use crate::fs::dac::{self, MAY_CHDIR, MAY_EXEC};
 use crate::fs::namei::{Start, getname, path_lookup};
 use crate::fs::{Dentry, KernelError, LookupFlags, Path};
-use crate::task::percpu::current_fs;
+use crate::task::current::current_fs;
 use crate::uaccess::{UserPtr, copy_to_user};
 use crate::util::error::KernelResult;
 

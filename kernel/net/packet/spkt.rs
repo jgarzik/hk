@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use crate::net::dev::Tap;
+use crate::net::core::dev::Tap;
 use crate::net::ethernet::ETH_HLEN;
 use crate::net::msg::SendMsg;
 use crate::net::skb::{NET_SKB_PAD, SkBuff};
@@ -147,7 +147,7 @@ impl PacketSock {
             return Err(KernelError::MessageTooLong);
         }
         let sockc = SockCm::parse(&self.sk, &m.control)?;
-        let mut skb = SkBuff::alloc(NET_SKB_PAD, len, crate::mm::page_alloc::Gfp::KERNEL)
+        let mut skb = SkBuff::alloc(NET_SKB_PAD, len, crate::mm::alloc::page_alloc::Gfp::KERNEL)
             .ok_or(KernelError::NoBufferSpace)?;
         skb.put_slice(&data).ok_or(KernelError::NoBufferSpace)?;
         skb.protocol = crate::net::ethernet::EtherType::from_be(proto);
@@ -156,7 +156,7 @@ impl PacketSock {
         skb.mark = sockc.mark;
         skb.priority = sockc.priority;
         skb.set_owner_w(self.arc()?);
-        crate::net::dev::dev_queue_xmit(skb)?;
+        crate::net::core::dev::dev_queue_xmit(skb)?;
         Ok(len)
     }
 }

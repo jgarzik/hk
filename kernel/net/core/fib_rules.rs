@@ -8,8 +8,9 @@
 //! order (`rules_lookup`, Linux fib_rules_lookup); RTM_NEWRULE /
 //! RTM_DELRULE / RTM_GETRULE change and dump it (fib_newrule,
 //! fib_delrule, fib_nl_dumprule) and RTNLGRP_*_RULE hears the changes.
-//! The family supplies its part through `RulesOps` (IPv4:
-//! `inet::fib_rules`); this layer never reads an address.
+//! The family supplies its part through `RulesOps<A>` (IPv4:
+//! `inet::fib_rules`, IPv6: `inet6::fib_rules`); this layer never reads
+//! an address.
 //!
 //! A goto's target is the first rule of the target priority, found when
 //! the goto is taken: the same rule Linux's ctarget points at, kept
@@ -32,18 +33,17 @@ use core::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
-use crate::net::inet::fib::NLM_F_EXCL;
-use crate::net::inet::ifaddr::IFNAMSIZ;
 use crate::net::netlink::attr::{Attrs, NlBuf, attr_size, msg_size, nlmsg_new};
 use crate::net::netlink::policy::{Attr, Kind, LIBERAL, Policy, table, with};
 use crate::net::netlink::{
     ExtAck, NETLINK_ROUTE, NlInfo, kernel_skb, notify as nl_notify, set_err,
 };
 use crate::net::rtnl::RtnlGuard;
+use crate::net::uapi::{AF_INET, AF_INET6, AF_UNSPEC, IFNAMSIZ, NLM_F_EXCL};
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::util::error::KernelError;
 use crate::util::list::Link;
-use crate::util::rculist::RcuList;
+use crate::util::rculist::{RcuList, RcuUnlinked};
 
 pub const RTM_NEWRULE: u16 = 32;
 pub const RTM_DELRULE: u16 = 33;
@@ -271,7 +271,7 @@ impl<A: Default> FibRule<A> {
         r.action = FR_ACT_TO_TBL;
         r.pref = pref;
         r.table = table;
-        r.proto = crate::net::inet::fib::RTPROT_KERNEL;
+        r.proto = crate::net::uapi::RTPROT_KERNEL;
         r
     }
 }
@@ -283,6 +283,38 @@ impl<A> FibRule<A> {
 
     pub fn oifindex(&self) -> i32 {
         self.oifindex.load(Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn set_iifindex(&self, idx: i32) {
+        self.iifindex.store(idx, Relaxed);
+    }
+
+    #[cfg(test)]
+    pub fn set_oifindex(&self, idx: i32) {
+        self.oifindex.store(idx, Relaxed);
+    }
+
+    /// Linux fib{4,6}_rule_suppress: a result of too short a prefix, or
+    /// through a device of the suppressed group, is passed over
+    pub fn suppresses(&self, prefixlen: u8, dev: Option<&NetDevice>) -> bool {
+        if i32::from(prefixlen) <= self.suppress_prefixlen {
+            return true;
+        }
+        self.suppress_ifgroup != -1
+            && dev.is_some_and(|d| d.group() as i32 == self.suppress_ifgroup)
+    }
+
+    /// Linux fib{4,6}_rule_action's verdict before the table lookup:
+    /// Ok(table) to look up, or the action's error
+    pub fn action_table(&self) -> Result<u32, KernelError> {
+        match self.action {
+            FR_ACT_TO_TBL => Ok(self.table),
+            FR_ACT_UNREACHABLE => Err(KernelError::NetworkUnreachable),
+            FR_ACT_PROHIBIT => Err(KernelError::PermissionDenied),
+            FR_ACT_BLACKHOLE => Err(KernelError::InvalidArgument),
+            _ => Err(KernelError::InvalidArgument),
+        }
     }
 
     /// Linux uid_range_set
@@ -313,8 +345,33 @@ impl<A> FibRule<A> {
     }
 }
 
-crate::adapter!(pub RuleLink4, FibRule<crate::net::inet::fib_rules::Fib4Rule>, link);
-crate::rcu_head!(FibRule<crate::net::inet::fib_rules::Fib4Rule>, rcu);
+/// List adapter for [`FibRule<A>`]'s embedded `link`.
+pub struct RuleLink<A>(core::marker::PhantomData<fn() -> A>);
+
+// SAFETY: `offset_of!` gives the exact offset of `FibRule<A>.link`.
+unsafe impl<A> crate::util::list::Adapter for RuleLink<A> {
+    type Item = FibRule<A>;
+
+    fn link(item: &FibRule<A>) -> &Link {
+        &item.link
+    }
+
+    unsafe fn item(link: *const Link) -> *const FibRule<A> {
+        // SAFETY: caller passes a link inside a live `FibRule<A>`.
+        unsafe {
+            link.cast::<u8>()
+                .sub(core::mem::offset_of!(FibRule<A>, link))
+                .cast::<FibRule<A>>()
+        }
+    }
+}
+
+// SAFETY: `rcu` is a dedicated field of `FibRule<A>` used only for RCU deferral.
+unsafe impl<A> crate::sync::rcu::HasRcuHead for FibRule<A> {
+    fn rcu_head(&self) -> &RcuHead {
+        &self.rcu
+    }
+}
 
 /// Linux ops->configure: the family's selectors from the request, a
 /// table chosen for a table-less lookup rule
@@ -346,26 +403,21 @@ pub struct RulesOps<A: 'static> {
 
 /// The rules of one family in one namespace (Linux struct
 /// fib_rules_ops' rules_list)
-pub struct FibRules {
-    pub ops: &'static RulesOps<crate::net::inet::fib_rules::Fib4Rule>,
-    list: RcuList<RuleLink4>,
+pub struct FibRules<A: 'static> {
+    pub ops: &'static RulesOps<A>,
+    list: RcuList<RuleLink<A>>,
     /// Rules were ever added or deleted: the list may no longer be the
     /// default one (Linux fib_has_custom_rules)
     pub custom: AtomicBool,
 }
 
-type Rule = FibRule<crate::net::inet::fib_rules::Fib4Rule>;
-
-impl FibRules {
+impl<A: Default + 'static> FibRules<A> {
     /// The list with `defaults` in order (Linux fib_rules_register,
     /// then fib_default_rules_init)
-    pub fn new(
-        ops: &'static RulesOps<crate::net::inet::fib_rules::Fib4Rule>,
-        defaults: &[(u32, u32)],
-    ) -> Result<Self, KernelError> {
+    pub fn new(ops: &'static RulesOps<A>, defaults: &[(u32, u32)]) -> Result<Self, KernelError> {
         let list = RcuList::new();
         for &(pref, table) in defaults {
-            list.push_back(crate::util::kalloc::try_arc(Rule::default_rule(
+            list.push_back(crate::util::kalloc::try_arc(FibRule::default_rule(
                 pref, table,
             ))?);
         }
@@ -375,8 +427,10 @@ impl FibRules {
             custom: AtomicBool::new(false),
         })
     }
+}
 
-    pub fn iter<'a>(&'a self, g: &'a RcuReadGuard) -> impl Iterator<Item = &'a Rule> + 'a {
+impl<A: 'static> FibRules<A> {
+    pub fn iter<'a>(&'a self, g: &'a RcuReadGuard) -> impl Iterator<Item = &'a FibRule<A>> + 'a {
         self.list.iter(g)
     }
 
@@ -395,13 +449,13 @@ impl FibRules {
     pub fn lookup<R>(
         &self,
         fl: &RuleFlow,
-        af_match: impl Fn(&Rule) -> bool,
-        mut action: impl FnMut(&Rule) -> Result<Option<R>, KernelError>,
-        suppress: impl Fn(&Rule, &R) -> bool,
+        af_match: impl Fn(&FibRule<A>) -> bool,
+        mut action: impl FnMut(&FibRule<A>) -> Result<Option<R>, KernelError>,
+        suppress: impl Fn(&FibRule<A>, &R) -> bool,
     ) -> Result<R, KernelError> {
         let g = crate::sync::rcu::read_lock();
         // The rule to resume at after a goto
-        let mut from: Option<*const Rule> = None;
+        let mut from: Option<*const FibRule<A>> = None;
         'restart: loop {
             let mut it = self.iter(&g);
             if let Some(f) = from {
@@ -431,7 +485,10 @@ impl FibRules {
                 }
                 match r.action {
                     FR_ACT_GOTO => {
-                        if let Some(t) = self.iter(&g).find(|x| x.pref == r.target) {
+                        if let Some(t) = self
+                            .iter(&g)
+                            .find(|x| x.pref == r.target && x.pref > r.pref)
+                        {
                             from = Some(core::ptr::from_ref(t));
                             continue 'restart;
                         }
@@ -482,6 +539,155 @@ impl FibRules {
     fn default_pref(&self, g: &RcuReadGuard) -> u32 {
         self.iter(g).nth(1).map_or(0, |r| r.pref.saturating_sub(1))
     }
+
+    /// Assign default priority (when omitted) and reject backward gotos.
+    fn check_pref_and_goto(
+        &self,
+        r: &mut FibRule<A>,
+        user_pref: bool,
+        ext: &ExtAck,
+    ) -> Result<(), KernelError> {
+        let g = crate::sync::rcu::read_lock();
+        if !user_pref {
+            r.pref = self.default_pref(&g);
+        }
+        if r.action == FR_ACT_GOTO && r.target <= r.pref {
+            ext.msg("Backward goto not supported");
+            return Err(KernelError::InvalidArgument);
+        }
+        Ok(())
+    }
+
+    /// Insert `rule` after the last rule of its priority (RTNL held).
+    fn insert_ordered(&self, rule: Arc<FibRule<A>>) {
+        let pref = rule.pref;
+        self.list.insert_after(rule, |x| x.pref <= pref);
+        self.custom.store(true, Relaxed);
+    }
+
+    /// Find and remove the first rule matching `(h, nlrule, user_pref, tb)`;
+    /// returns `NotFound` (`-ENOENT`) if none matches, `NotPermitted`
+    /// (`-EPERM`) if the matched rule has `FIB_RULE_PERMANENT`.
+    fn remove_matching(
+        &self,
+        h: &RuleHdr,
+        nlrule: &FibRule<A>,
+        user_pref: bool,
+        tb: &Attrs<'_>,
+    ) -> Result<RcuUnlinked<RuleLink<A>>, KernelError> {
+        let found = {
+            let g = crate::sync::rcu::read_lock();
+            self.iter(&g)
+                .find(|x| {
+                    rule_matches(x, nlrule, user_pref) && (self.ops.compare)(x, h, nlrule, tb)
+                })
+                .map(|x| (core::ptr::from_ref(x), x.flags & FIB_RULE_PERMANENT != 0))
+        };
+        let Some((target, permanent)) = found else {
+            return Err(KernelError::NotFound);
+        };
+        if permanent {
+            return Err(KernelError::NotPermitted);
+        }
+        // RTNL keeps the list as walked: the rule is still there
+        let Some(gone) = self.list.remove_first(|x| core::ptr::eq(x, target)) else {
+            return Err(KernelError::NotFound);
+        };
+        self.custom.store(true, Relaxed);
+        Ok(gone)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_rule(&self, rule: FibRule<A>) {
+        self.insert_ordered(crate::util::kalloc::arc_nofail(rule));
+    }
+}
+
+impl<A: Default + Send + Sync + 'static> FibRules<A> {
+    /// Handle `RTM_NEWRULE` for this family's rule list (RTNL held).
+    fn newrule_req(
+        &self,
+        r: &RtnlGuard,
+        net: &NetNamespace,
+        nlflags: u16,
+        req: &RuleReq<'_>,
+        nl: NlInfo,
+        ext: &ExtAck,
+    ) -> Result<(), KernelError> {
+        let (mut rule, user_pref) = nl2rule(self.ops, &req.h, &req.a, ext)?;
+        if !matches!(
+            rule.action,
+            FR_ACT_TO_TBL
+                | FR_ACT_GOTO
+                | FR_ACT_NOP
+                | FR_ACT_BLACKHOLE
+                | FR_ACT_UNREACHABLE
+                | FR_ACT_PROHIBIT
+        ) {
+            ext.msg("Invalid rule action");
+            return Err(KernelError::InvalidArgument);
+        }
+        nl2rule_locked(self, net, &mut rule, user_pref, ext)?;
+        if nlflags & NLM_F_EXCL != 0 {
+            let g = crate::sync::rcu::read_lock();
+            let dup = self
+                .iter(&g)
+                .any(|x| same_rule(x, &rule) && (self.ops.compare)(x, &req.h, &rule, &req.a.tb));
+            if dup {
+                return Err(KernelError::AlreadyExists);
+            }
+        }
+        (self.ops.configure)(&mut rule, net, r, &req.h, &req.a.tb, ext)?;
+        let rule = crate::util::kalloc::try_arc(rule)?;
+        self.insert_ordered(Arc::clone(&rule));
+        notify_rule(net, self, &rule, RTM_NEWRULE, nl);
+        Ok(())
+    }
+
+    /// Handle `RTM_DELRULE` for this family's rule list (RTNL held).
+    fn delrule_req(
+        &self,
+        net: &NetNamespace,
+        req: &RuleReq<'_>,
+        nl: NlInfo,
+        ext: &ExtAck,
+    ) -> Result<(), KernelError> {
+        let (nlrule, user_pref) = nl2rule(self.ops, &req.h, &req.a, ext)?;
+        let gone = self.remove_matching(&req.h, &nlrule, user_pref, &req.a.tb)?;
+        notify_rule(net, self, gone.item(), RTM_DELRULE, nl);
+        gone.defer();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn del_from_nl(&self, p: &[u8], ext: &ExtAck) -> Result<(), KernelError> {
+        let req = parse_rule_req(p, ext)?;
+        let (nlrule, user_pref) = nl2rule(self.ops, &req.h, &req.a, ext)?;
+        let gone = self.remove_matching(&req.h, &nlrule, user_pref, &req.a.tb)?;
+        drop(gone);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parse_nl_for_test(&self, p: &[u8], ext: &ExtAck) -> Result<(), KernelError> {
+        let req = parse_rule_req(p, ext)?;
+        let (mut rule, user_pref) = nl2rule(self.ops, &req.h, &req.a, ext)?;
+        self.check_pref_and_goto(&mut rule, user_pref, ext)
+    }
+}
+
+/// Linux `fib_rules_event` (`NETDEV_REGISTER`, `NETDEV_CHANGENAME`): attach
+/// `dev` across every registered rule family (RTNL held).
+pub fn attach_dev(net: &NetNamespace, dev: &NetDevice) {
+    net.fib.rules.attach(dev);
+    net.fib6.rules.attach(dev);
+}
+
+/// Linux `fib_rules_event` (`NETDEV_UNREGISTER`, `NETDEV_CHANGENAME`): detach
+/// `dev` across every registered rule family (RTNL held).
+pub fn detach_dev(net: &NetNamespace, dev: &NetDevice) {
+    net.fib.rules.detach(dev);
+    net.fib6.rules.detach(dev);
 }
 
 /// `name` (NUL-padded) is `s`
@@ -626,12 +832,12 @@ fn port_mask(
 
 /// The rule a request describes (Linux fib_nl2rule); `user_pref`: it
 /// named a priority
-fn nl2rule(
-    ops: &RulesOps<crate::net::inet::fib_rules::Fib4Rule>,
+fn nl2rule<A: Default>(
+    ops: &RulesOps<A>,
     h: &RuleHdr,
     a: &RuleAttrs<'_>,
     ext: &ExtAck,
-) -> Result<(Rule, bool), KernelError> {
+) -> Result<(FibRule<A>, bool), KernelError> {
     use KernelError::InvalidArgument as E;
     let bits = ops.addr_size * 8;
     let bad = |len: u8, at: Option<&[u8]>| {
@@ -645,7 +851,7 @@ fn nl2rule(
         ext.msg("Invalid dst address");
         return Err(E);
     }
-    let mut r = Rule::blank();
+    let mut r = FibRule::blank();
     r.pref = a.pref.unwrap_or(0);
     r.proto = a.proto.unwrap_or(0);
     if let Some(n) = a.iifname {
@@ -734,21 +940,15 @@ fn nl2rule(
 
 /// Linux fib_nl2rule_locked: the default priority, no backward goto,
 /// the named devices resolved
-fn nl2rule_locked(
-    rules: &FibRules,
+fn nl2rule_locked<A: 'static>(
+    rules: &FibRules<A>,
     net: &NetNamespace,
-    r: &mut Rule,
+    r: &mut FibRule<A>,
     user_pref: bool,
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
+    rules.check_pref_and_goto(r, user_pref, ext)?;
     let g = crate::sync::rcu::read_lock();
-    if !user_pref {
-        r.pref = rules.default_pref(&g);
-    }
-    if r.action == FR_ACT_GOTO && r.target <= r.pref {
-        ext.msg("Backward goto not supported");
-        return Err(KernelError::InvalidArgument);
-    }
     for d in net.devices_rcu(&g) {
         let name = d.name();
         if r.iifname[0] != 0 && name_is(&r.iifname, &name) {
@@ -762,10 +962,11 @@ fn nl2rule_locked(
 }
 
 /// The common fields `a` and `b` share exactly (Linux rule_exists)
-fn same_rule(a: &Rule, b: &Rule) -> bool {
+fn same_rule<A>(a: &FibRule<A>, b: &FibRule<A>) -> bool {
     a.action == b.action
         && a.table == b.table
         && a.pref == b.pref
+        && a.target == b.target
         && a.iifname == b.iifname
         && a.oifname == b.oifname
         && a.mark == b.mark
@@ -784,10 +985,11 @@ fn same_rule(a: &Rule, b: &Rule) -> bool {
 }
 
 /// `r` has every common field the request `nl` sets (Linux rule_find)
-fn rule_matches(r: &Rule, nl: &Rule, user_pref: bool) -> bool {
+fn rule_matches<A>(r: &FibRule<A>, nl: &FibRule<A>, user_pref: bool) -> bool {
     (nl.action == 0 || r.action == nl.action)
         && (nl.table == 0 || r.table == nl.table)
         && (!user_pref || r.pref == nl.pref)
+        && (nl.target == 0 || r.target == nl.target)
         && (nl.iifname[0] == 0 || r.iifname == nl.iifname)
         && (nl.oifname[0] == 0 || r.oifname == nl.oifname)
         && (nl.mark == 0 || r.mark == nl.mark)
@@ -805,28 +1007,30 @@ fn rule_matches(r: &Rule, nl: &Rule, user_pref: bool) -> bool {
         && (nl.dport_mask == 0 || r.dport_mask == nl.dport_mask)
 }
 
-/// The rules of `family` in `net` (Linux lookup_rules_ops): IPv4 only
-fn rules_of(net: &NetNamespace, family: u8) -> Option<&FibRules> {
-    (family == net.fib.rules.ops.family).then_some(&net.fib.rules)
+/// Whether `family` has a registered rule table (Linux lookup_rules_ops).
+fn family_supported(family: u8) -> bool {
+    matches!(family, AF_INET | AF_INET6)
+}
+
+/// Parsed header and policy-validated attributes of a rule request.
+struct RuleReq<'a> {
+    h: RuleHdr,
+    a: RuleAttrs<'a>,
 }
 
 /// The header and attributes of a NEW/DELRULE request, with Linux's
 /// messages (fib_newrule / fib_delrule's first steps)
-fn rule_req<'a>(
-    net: &'a NetNamespace,
-    p: &'a [u8],
-    ext: &'a ExtAck,
-) -> Result<(&'a FibRules, RuleHdr, RuleAttrs<'a>), KernelError> {
+fn parse_rule_req<'a>(p: &'a [u8], ext: &'a ExtAck) -> Result<RuleReq<'a>, KernelError> {
     let Some(h) = RuleHdr::parse(p) else {
         ext.msg("Invalid msg length");
         return Err(KernelError::InvalidArgument);
     };
-    let Some(rules) = rules_of(net, h.family) else {
+    if !family_supported(h.family) {
         ext.msg("Rule family not supported");
         return Err(KernelError::AddressFamilyNotSupported);
-    };
+    }
     let a = rule_attrs(p, ext).inspect_err(|_| ext.msg("Error parsing msg"))?;
-    Ok((rules, h, a))
+    Ok(RuleReq { h, a })
 }
 
 /// RTM_NEWRULE (Linux fib_newrule; RTNL held)
@@ -838,27 +1042,15 @@ pub fn newrule(
     nl: NlInfo,
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
-    let (rules, h, a) = rule_req(net, p, ext)?;
-    let (mut rule, user_pref) = nl2rule(rules.ops, &h, &a, ext)?;
-    nl2rule_locked(rules, net, &mut rule, user_pref, ext)?;
-    if nlflags & NLM_F_EXCL != 0 {
-        let g = crate::sync::rcu::read_lock();
-        let dup = rules
-            .iter(&g)
-            .any(|x| same_rule(x, &rule) && (rules.ops.compare)(x, &h, &rule, &a.tb));
-        if dup {
-            return Err(KernelError::AlreadyExists);
+    let req = parse_rule_req(p, ext)?;
+    match req.h.family {
+        AF_INET => net.fib.rules.newrule_req(r, net, nlflags, &req, nl, ext),
+        AF_INET6 => net.fib6.rules.newrule_req(r, net, nlflags, &req, nl, ext),
+        _ => {
+            ext.msg("Rule family not supported");
+            Err(KernelError::AddressFamilyNotSupported)
         }
     }
-    (rules.ops.configure)(&mut rule, net, r, &h, &a.tb, ext)?;
-    let rule = crate::util::kalloc::try_arc(rule)?;
-    let pref = rule.pref;
-    rules
-        .list
-        .insert_after(Arc::clone(&rule), |x| x.pref <= pref);
-    rules.custom.store(true, Relaxed);
-    notify_rule(net, rules, &rule, RTM_NEWRULE, nl);
-    Ok(())
 }
 
 /// RTM_DELRULE (Linux fib_delrule; RTNL held): the first rule having
@@ -870,38 +1062,21 @@ pub fn delrule(
     nl: NlInfo,
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
-    let (rules, h, a) = rule_req(net, p, ext)?;
-    let (mut nlrule, user_pref) = nl2rule(rules.ops, &h, &a, ext)?;
-    nl2rule_locked(rules, net, &mut nlrule, user_pref, ext)?;
-    let found = {
-        let g = crate::sync::rcu::read_lock();
-        rules
-            .iter(&g)
-            .find(|x| {
-                rule_matches(x, &nlrule, user_pref) && (rules.ops.compare)(x, &h, &nlrule, &a.tb)
-            })
-            .map(|x| (core::ptr::from_ref(x), x.flags & FIB_RULE_PERMANENT != 0))
-    };
-    let Some((target, permanent)) = found else {
-        return Err(KernelError::NotFound);
-    };
-    if permanent {
-        return Err(KernelError::NotPermitted);
+    let req = parse_rule_req(p, ext)?;
+    match req.h.family {
+        AF_INET => net.fib.rules.delrule_req(net, &req, nl, ext),
+        AF_INET6 => net.fib6.rules.delrule_req(net, &req, nl, ext),
+        _ => {
+            ext.msg("Rule family not supported");
+            Err(KernelError::AddressFamilyNotSupported)
+        }
     }
-    // RTNL keeps the list as walked: the rule is still there
-    let Some(gone) = rules.list.remove_first(|x| core::ptr::eq(x, target)) else {
-        return Err(KernelError::NotFound);
-    };
-    rules.custom.store(true, Relaxed);
-    notify_rule(net, rules, gone.item(), RTM_DELRULE, nl);
-    gone.defer();
-    Ok(())
 }
 
 /// Largest rule message (Linux fib_rule_nlmsg_size, which leaves out
 /// FRA_GOTO and FRA_L3MDEV and relies on skb slack; an hk buffer has
 /// none, so every attribute fill_rule writes is counted)
-fn rule_nlmsg_size(ops: &RulesOps<crate::net::inet::fib_rules::Fib4Rule>) -> usize {
+pub(crate) fn rule_nlmsg_size<A>(ops: &RulesOps<A>) -> usize {
     msg_size(
         FIB_RULE_HDR_LEN
             + 2 * attr_size(IFNAMSIZ)
@@ -918,7 +1093,13 @@ fn rule_nlmsg_size(ops: &RulesOps<crate::net::inet::fib_rules::Fib4Rule>) -> usi
 /// Announce a rule change to its family's group (Linux
 /// notify_rule_change: echoed with NLM_F_ECHO; without memory the
 /// group's listeners get ENOMEM)
-fn notify_rule(net: &NetNamespace, rules: &FibRules, r: &Rule, ty: u16, nl: NlInfo) {
+fn notify_rule<A: 'static>(
+    net: &NetNamespace,
+    rules: &FibRules<A>,
+    r: &FibRule<A>,
+    ty: u16,
+    nl: NlInfo,
+) {
     let size = rule_nlmsg_size(rules.ops);
     let built = (|| {
         let mut v = nlmsg_new(size)?;
@@ -943,7 +1124,7 @@ fn notify_rule(net: &NetNamespace, rules: &FibRules, r: &Rule, ty: u16, nl: NlIn
             kernel_skb(v, group),
             nl.portid,
             nl.report,
-            crate::mm::page_alloc::Gfp::KERNEL,
+            crate::mm::alloc::page_alloc::Gfp::KERNEL,
         ),
         Err(_) => set_err(net, NETLINK_ROUTE, group, KernelError::OutOfMemory),
     }
@@ -953,11 +1134,11 @@ fn notify_rule(net: &NetNamespace, rules: &FibRules, r: &Rule, ty: u16, nl: NlIn
 /// see whether a goto resolves. EMSGSIZE, nothing left behind, if it
 /// does not fit.
 #[allow(clippy::too_many_arguments)]
-pub fn fill_rule(
+pub fn fill_rule<A: 'static>(
     nb: &mut NlBuf<'_>,
-    rules: &FibRules,
+    rules: &FibRules<A>,
     g: &RcuReadGuard,
-    r: &Rule,
+    r: &FibRule<A>,
     ty: u16,
     flags: u16,
     seq: u32,
@@ -996,10 +1177,10 @@ pub fn fill_rule(
 }
 
 /// A rule's attributes, in fib_nl_fill_rule's order
-fn rule_attrs_fill(
+fn rule_attrs_fill<A: 'static>(
     nb: &mut NlBuf<'_>,
-    rules: &FibRules,
-    r: &Rule,
+    rules: &FibRules<A>,
+    r: &FibRule<A>,
     h: &mut RuleHdr,
 ) -> Result<(), KernelError> {
     let str_put = |nb: &mut NlBuf<'_>, t, n: &[u8; IFNAMSIZ]| {
@@ -1062,12 +1243,8 @@ fn rule_attrs_fill(
 
 /// A rule dump request (Linux fib_nl_dumprule, fib_valid_dumprule_req
 /// when strict): the family's rules, or the error and its message.
-/// AF_UNSPEC lists every family's: IPv4's.
-pub fn dump_req(
-    net: &NetNamespace,
-    p: &[u8],
-    strict: bool,
-) -> Result<(), (KernelError, Option<&'static str>)> {
+/// AF_UNSPEC lists every registered family's rules (IPv4 and IPv6).
+pub fn dump_req(p: &[u8], strict: bool) -> Result<(), (KernelError, Option<&'static str>)> {
     use KernelError::InvalidArgument as E;
     if strict {
         let Some(h) = RuleHdr::parse(p) else {
@@ -1095,8 +1272,8 @@ pub fn dump_req(
         }
     }
     match p.first() {
-        Some(0) | Some(10) | None => Ok(()),
-        Some(&f) if rules_of(net, f).is_some() => Ok(()),
+        Some(&AF_UNSPEC) | None => Ok(()),
+        Some(&f) if family_supported(f) => Ok(()),
         Some(_) => Err((KernelError::AddressFamilyNotSupported, None)),
     }
 }
@@ -1104,16 +1281,18 @@ pub fn dump_req(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::inet::fib_rules::FIB4_RULES_OPS;
+    use crate::net::inet::fib_rules::{FIB4_RULES_OPS, Fib4Rule};
 
-    fn rule(pref: u32, action: u8, target: u32) -> Rule {
-        let mut r = Rule::default_rule(pref, pref);
+    type Rule4 = FibRule<Fib4Rule>;
+
+    fn rule(pref: u32, action: u8, target: u32) -> Rule4 {
+        let mut r = Rule4::default_rule(pref, pref);
         r.action = action;
         r.target = target;
         r
     }
 
-    fn rules(v: &[Rule]) -> FibRules {
+    fn rules(v: &[Rule4]) -> FibRules<Fib4Rule> {
         let r = FibRules::new(&FIB4_RULES_OPS, &[]).unwrap();
         for x in v {
             let mut y = rule(x.pref, x.action, x.target);
@@ -1124,7 +1303,7 @@ mod tests {
     }
 
     /// The table of the first lookup rule reached (its pref here)
-    fn walk(r: &FibRules, skip: &[u32]) -> Result<u32, KernelError> {
+    fn walk(r: &FibRules<Fib4Rule>, skip: &[u32]) -> Result<u32, KernelError> {
         r.lookup(
             &RuleFlow::default(),
             |_| true,

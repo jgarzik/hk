@@ -34,7 +34,7 @@ fn time_wait_reuse() {
     let (p, tw, _) = tw_pair();
     let now = p.now;
     let r = tw.reuse(None, now).expect("bound port");
-    assert_eq!(r.seq, p.a.snd_max.wrapping_add(65537));
+    assert_eq!(r.seq, p.a.snd_max + 65537);
     assert_eq!(r.ts_recent, tw.ts_recent);
     assert_eq!(tw.reuse(Some(1000), now + 1000), None);
     assert_eq!(tw.reuse(Some(1000), now + 1001), Some(r));
@@ -44,7 +44,7 @@ fn time_wait_reuse() {
     let mut out = Out::default();
     c.connect_send(None, now + 1001, &mut out);
     let w = wire(&out);
-    assert_eq!(w[0].seq, r.seq);
+    assert_eq!(w[0].seq, r.seq.raw());
     assert_eq!(w[0].ts.map(|t| t.1), Some(r.ts_recent));
     // Without a timestamp there is nothing to tell old segments by
     let off = Cfg { ts: 0, ..cfg() };
@@ -77,7 +77,7 @@ fn time_wait_reacks_fin_and_restarts() {
     assert_eq!(st, TwStatus::Ack);
     let a = tw.ack(p.now);
     assert!(a.has(flags::ACK) && !a.has(flags::SYN | flags::FIN | flags::RST));
-    assert_eq!(a.ack, fin.seq.wrapping_add(1));
+    assert_eq!(a.ack, Seq::new(fin.seq) + 1);
     assert_eq!(a.seq, p.a.snd_max);
     assert!(a.ts.is_some_and(|(_, e)| e == tw.ts_recent));
     assert_eq!(tw.expires(), p.now + TIMEWAIT_LEN);
@@ -89,18 +89,18 @@ fn time_wait_reacks_fin_and_restarts() {
 fn time_wait_bare_ack_and_rst() {
     let (mut p, mut tw, _) = tw_pair();
     p.now += 1000;
-    let ack = tw_seg(tw.rcv_nxt, flags::ACK, None);
+    let ack = tw_seg(tw.rcv_nxt.raw(), flags::ACK, None);
     assert_eq!(tw.rcv(&ack, p.now, false, None), TwStatus::Success);
     let at = p.now + TIMEWAIT_LEN;
     assert_eq!(tw.expires(), at);
-    let rst = tw_seg(tw.rcv_nxt, flags::RST, None);
+    let rst = tw_seg(tw.rcv_nxt.raw(), flags::RST, None);
     p.now += 1000;
     // RFC 1337: ignored, no reschedule either
     assert_eq!(tw.rcv(&rst, p.now, true, None), TwStatus::Success);
     assert_eq!(tw.expires(), at);
     assert_eq!(tw.rcv(&rst, p.now, false, None), TwStatus::Kill);
     // Out of window: dropped, the entry stays
-    let far = tw_seg(tw.rcv_nxt.wrapping_add(1000), flags::RST, None);
+    let far = tw_seg((tw.rcv_nxt + 1000).raw(), flags::RST, None);
     assert_eq!(tw.rcv(&far, p.now, false, None), TwStatus::Success);
 }
 
@@ -111,7 +111,7 @@ fn time_wait_oow_rate_limit() {
     use crate::net::mib::*;
     let m = NetMib::new().unwrap();
     let (mut p, mut tw, fin) = tw_pair();
-    let old = tw_seg(tw.rcv_nxt.wrapping_sub(5), flags::ACK, None);
+    let old = tw_seg((tw.rcv_nxt - 5).raw(), flags::ACK, None);
     assert_eq!(tw.rcv(&old, p.now, false, Some(&m)), TwStatus::Ack);
     p.now += 100;
     assert_eq!(tw.rcv(&old, p.now, false, Some(&m)), TwStatus::Success);
@@ -183,7 +183,7 @@ fn simultaneous_close() {
 #[test]
 fn rst_rules_rfc5961() {
     let mut p = Pair::new(1460);
-    let nxt = p.a.rcv_nxt;
+    let nxt = p.a.rcv_nxt.raw();
     let rst = |seq| SegIn {
         seq,
         flags: flags::RST,
@@ -212,7 +212,7 @@ fn rst_rules_rfc5961() {
     // ACK of data never sent: ACK back, segment dropped
     let bad = SegIn {
         flags: flags::ACK,
-        ack: p.a.snd_max.wrapping_add(1000),
+        ack: (p.a.snd_max + 1000).raw(),
         data: b"zz",
         ..rst(nxt)
     };
@@ -237,7 +237,7 @@ fn reset_errors_by_state() {
     p.run();
     assert_eq!(p.a.state, TcpState::CloseWait);
     let rst = SegIn {
-        seq: p.a.rcv_nxt,
+        seq: p.a.rcv_nxt.raw(),
         flags: flags::RST,
         ..Default::default()
     };
@@ -322,10 +322,10 @@ fn rst_after_fin_and_at_sack_edge() {
     let nxt = p.b.rcv_nxt;
     let d = pattern(100);
     for off in [400, 200] {
-        let s = to_b(&p, nxt.wrapping_add(off), flags::ACK, &d);
+        let s = to_b(&p, (nxt + off).raw(), flags::ACK, &d);
         p.b.feed(&s, 0, &mut Out::default());
     }
-    let rst = |p: &Pair, off: u32| to_b(p, nxt.wrapping_add(off), flags::RST, &[]);
+    let rst = |p: &Pair, off: u32| to_b(p, (nxt + off).raw(), flags::RST, &[]);
     for off in [300, 1] {
         let s = rst(&p, off);
         p.b.feed(&s, 0, &mut Out::default());
@@ -338,7 +338,7 @@ fn rst_after_fin_and_at_sack_edge() {
     assert_eq!(out.err, Some(KernelError::ConnectionReset));
 
     let mut p = Pair::new(1000);
-    let fin = p.b.rcv_nxt;
+    let fin = p.b.rcv_nxt.raw();
     let s = to_b(&p, fin, flags::ACK | flags::FIN, &[]);
     p.b.feed(&s, 0, &mut Out::default());
     assert_eq!(p.b.state, TcpState::CloseWait);
@@ -448,14 +448,14 @@ fn fin_wait1_resends_unacked_synack() {
 fn tw_reopens_with_newer_timestamp() {
     let (p, mut tw, _) = tw_pair();
     let now = p.now;
-    let old = tw.rcv_nxt.wrapping_sub(10);
-    let (r, next) = (tw.ts_recent, tw.rcv_nxt.wrapping_add(1));
+    let old = (tw.rcv_nxt - 10).raw();
+    let (r, next) = (tw.ts_recent, (tw.rcv_nxt + 1).raw());
     // An old SYN with an older timestamp fails PAWS: ACKed, no takeover
     let s = tw_seg(old, flags::SYN, Some((r.wrapping_sub(1), 0)));
     assert_eq!(tw.rcv(&s, now, false, None), TwStatus::Ack);
     // The new connection's ISN is past the old one's sequence space
     // (Linux tcp_tw_isn = tw_snd_nxt + 65535 + 2)
-    let isn = tw.snd_nxt.wrapping_add(65537);
+    let isn = tw.snd_nxt + 65537;
     let s = tw_seg(old, flags::SYN, Some((r.wrapping_add(1), 0)));
     assert_eq!(tw.rcv(&s, now, false, None), TwStatus::Syn(isn));
     let s = tw_seg(next, flags::SYN, None);
@@ -474,6 +474,10 @@ fn time_wait_entry_is_compact() {
     // well under the control block
     let tw = crate::util::kalloc::arc_layout::<crate::net::tcp::timewait::TimeWait>().size();
     assert!(tw <= 512 && tw < cb, "Arc<TimeWait> {tw} B vs TcpCb {cb} B");
+    // `Arc<Eh>` must stay in `kmalloc-128` so TIME_WAIT slab overhead stays
+    // bounded under both default and lockdep builds.
+    let eh = crate::util::kalloc::arc_layout::<crate::net::tcp::table::Eh>().size();
+    assert!(eh <= 128, "Arc<Eh> {eh} B exceeds kmalloc-128");
 }
 
 #[test]

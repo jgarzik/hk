@@ -1,35 +1,36 @@
 //! `AF_INET6` `NETLINK_ROUTE` handlers (Linux `net/ipv6/addrconf.c`,
-//! `net/ipv6/route.c`, `net/ipv6/fib6_rules.c`).
+//! `net/ipv6/route.c`).
 //!
 //! Handles `RTM_{NEW,DEL,GET}ADDR`, `RTM_{NEW,DEL,GET}ROUTE`,
-//! `RTM_{NEW,DEL,GET}RULE`, `RTM_GETNETCONF`, and `IFLA_AF_SPEC` (`AF_INET6`)
-//! for IPv6.
+//! `RTM_GETNETCONF`, and `IFLA_AF_SPEC` (`AF_INET6`) for IPv6.
+//! (`RTM_{NEW,DEL,GET}RULE` for both `AF_INET` and `AF_INET6` run through
+//! `net::core::fib_rules`.)
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
-use crate::net::inet::fib::{
-    NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_MAIN, RTPROT_KERNEL, RouteType,
-};
-use crate::net::inet::ifaddr::INFINITY_LIFE_TIME;
 use crate::net::inet6::devconf::{self, ci};
 use crate::net::inet6::fib::{Fib6Config, Fib6Entry, IP6_RT_PRIO_USER};
-use crate::net::inet6::fib_rules::{Fib6Rules, RTNLGRP_IPV6_RULE};
 use crate::net::inet6::ifaddr::{IFA_F_NODAD, Inet6Ifaddr, inet6_del_ifa, inet6_insert_ifa};
+use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::inet6::route::{Flowi6, ip6_route_output};
-use crate::net::ipv6::Ipv6Addr;
 use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, attr_size, msg_size, nlmsg_new};
 use crate::net::netlink::rtnetlink::{RTM_DELADDR, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWROUTE};
 use crate::net::netlink::{ExtAck, NETLINK_ROUTE, NlInfo, NlSock, kernel_skb, notify as nl_notify};
-use crate::net::rtnl::{self, RtnlGuard};
+use crate::net::rtnl;
+use crate::net::uapi::INFINITY_LIFE_TIME;
+use crate::net::uapi::{
+    NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_MAIN, RTPROT_KERNEL, RouteType,
+};
 use crate::util::error::KernelError;
 
-pub const AF_INET6: u8 = 10;
+pub use crate::net::uapi::AF_INET6;
 pub const RTNLGRP_IPV6_IFADDR: u32 = 9;
 pub const RTNLGRP_IPV6_ROUTE: u32 = 11;
+pub const RTNLGRP_IPV6_NETCONF: u32 = 25;
 
 // IFA_*
 const IFA_ADDRESS: u16 = 1;
@@ -209,7 +210,7 @@ pub fn newaddr6(
     ifa.set_proto(proto_opt.unwrap_or(0));
     let added = inet6_insert_ifa(&rtnl, net, &dev, ifa)?;
     if flags & IFA_F_NODAD == 0 && dev.is_up() {
-        crate::net::ndisc::start_dad(net, &dev, &added);
+        crate::net::inet6::ndisc::start_dad(net, &dev, &added);
     }
     drop(rtnl);
     notify_addr6(net, &dev, &added, RTM_NEWADDR, nl);
@@ -473,39 +474,6 @@ pub fn getroute6(sk: &NlSock, h: &Hdr, p: &[u8]) -> Result<Vec<u8>, KernelError>
     Ok(buf)
 }
 
-/// `RTM_NEWRULE` (`AF_INET6`).
-pub fn newrule6(
-    rtnl: &RtnlGuard,
-    net: &NetNamespace,
-    nlflags: u16,
-    p: &[u8],
-    nl: NlInfo,
-) -> Result<(), KernelError> {
-    let (rule, has_pref) = Fib6Rules::parse_nl(net, p)?;
-    let added = net.fib6.rules.add(rtnl, rule, has_pref, nlflags)?;
-    if let Ok(buf) = added.fill_nlmsg(crate::net::fib_rules::RTM_NEWRULE, nl.seq, nl.portid, 0) {
-        let skb = kernel_skb(buf, RTNLGRP_IPV6_RULE);
-        nl_notify(net, NETLINK_ROUTE, skb, nl.portid, nl.report, Gfp::KERNEL);
-    }
-    Ok(())
-}
-
-/// `RTM_DELRULE` (`AF_INET6`).
-pub fn delrule6(
-    rtnl: &RtnlGuard,
-    net: &NetNamespace,
-    p: &[u8],
-    nl: NlInfo,
-) -> Result<(), KernelError> {
-    let (spec, has_pref) = Fib6Rules::parse_nl(net, p)?;
-    let removed = net.fib6.rules.del(rtnl, &spec, has_pref)?;
-    if let Ok(buf) = removed.fill_nlmsg(crate::net::fib_rules::RTM_DELRULE, nl.seq, nl.portid, 0) {
-        let skb = kernel_skb(buf, RTNLGRP_IPV6_RULE);
-        nl_notify(net, NETLINK_ROUTE, skb, nl.portid, nl.report, Gfp::KERNEL);
-    }
-    Ok(())
-}
-
 /// Serialize one `RTM_NEWNETCONF` (`AF_INET6`) message.
 pub fn fill_netconf6(
     nb: &mut NlBuf<'_>,
@@ -538,6 +506,59 @@ pub fn fill_netconf6(
             nb.msg_cancel(m);
             Err(e)
         }
+    }
+}
+
+/// Broadcast `RTM_NEWNETCONF` (`AF_INET6`) for `dev` to `RTNLGRP_IPV6_NETCONF`
+/// (Linux `inet6_netconf_notify_devconf(..., RTM_NEWNETCONF, NETCONFA_ALL, ...)`).
+pub fn notify_netconf6_new(net: &NetNamespace, dev: &NetDevice) {
+    let cap = msg_size(4) + 6 * attr_size(4);
+    let Ok(mut buf) = nlmsg_new(cap) else {
+        return;
+    };
+    let mut nb = NlBuf::new(&mut buf, cap);
+    if fill_netconf6(
+        &mut nb,
+        dev.ifindex().cast_signed(),
+        &dev.in6_dev().cnf,
+        0,
+        0,
+        0,
+    )
+    .is_ok()
+    {
+        crate::net::netlink::rtnetlink::rtnl_notify(
+            net,
+            buf,
+            RTNLGRP_IPV6_NETCONF,
+            NlInfo::default(),
+        );
+    }
+}
+
+/// Broadcast `RTM_DELNETCONF` (`AF_INET6`) for `dev` to `RTNLGRP_IPV6_NETCONF`
+/// (Linux `inet6_netconf_notify_devconf(..., RTM_DELNETCONF, NETCONFA_ALL, ...)`).
+pub fn notify_netconf6_del(net: &NetNamespace, dev: &NetDevice) {
+    let cap = msg_size(4) + attr_size(4);
+    let Ok(mut buf) = nlmsg_new(cap) else {
+        return;
+    };
+    let mut nb = NlBuf::new(&mut buf, cap);
+    let h = [AF_INET6, 0, 0, 0];
+    let ok = nb
+        .msg_put(crate::net::inet::netconf::RTM_DELNETCONF, 0, 0, 0, &h)
+        .and_then(|m| {
+            let r = nb.put_u32(NETCONFA_IFINDEX, dev.ifindex());
+            nb.msg_close(m, r)
+        })
+        .is_ok();
+    if ok {
+        crate::net::netlink::rtnetlink::rtnl_notify(
+            net,
+            buf,
+            RTNLGRP_IPV6_NETCONF,
+            NlInfo::default(),
+        );
     }
 }
 

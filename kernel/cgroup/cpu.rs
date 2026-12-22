@@ -20,7 +20,7 @@ use core::any::Any;
 use crate::util::error::KernelError;
 
 use super::CgroupSubsysState;
-use super::subsys::{CgroupSubsysOps, ControlFile, ControllerType, CssPrivate};
+use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
 
 /// Default CPU weight
 pub const CPU_WEIGHT_DEFAULT: u64 = 100;
@@ -55,14 +55,14 @@ struct CpuBw {
 /// cpu.max write never tears against a read (thread context only; no
 /// bandwidth is enforced yet, see BUGS "cgroup controller application")
 pub struct CpuState {
-    bw: crate::sync::spin::Mutex<CpuBw>,
+    bw: crate::sync::Spinlock<CpuBw>,
 }
 
 impl CpuState {
     /// Create a new CPU state
     pub fn new() -> Self {
         Self {
-            bw: crate::sync::spin::Mutex::new(CpuBw {
+            bw: crate::sync::Spinlock::new(CpuBw {
                 weight: CPU_WEIGHT_DEFAULT,
                 quota: CPU_QUOTA_UNLIMITED,
                 period: CPU_PERIOD_DEFAULT,
@@ -105,10 +105,6 @@ impl CpuState {
 }
 
 impl CssPrivate for CpuState {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
@@ -118,10 +114,6 @@ impl CssPrivate for CpuState {
 pub struct CpuController;
 
 impl CgroupSubsysOps for CpuController {
-    fn controller_type(&self) -> ControllerType {
-        ControllerType::Cpu
-    }
-
     fn css_alloc(
         &self,
         parent_css: Option<&Arc<CgroupSubsysState>>,

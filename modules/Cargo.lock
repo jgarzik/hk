@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "hk-abi"
+version = "0.3.0"
+
+[[package]]
 name = "hk-ata-abi"
 version = "0.3.0"
 dependencies = [
@@ -19,6 +23,9 @@ dependencies = [
 [[package]]
 name = "hk-mod"
 version = "0.3.0"
+dependencies = [
+ "hk-abi",
+]
 
 [[package]]
 name = "hk-mod-ahci"

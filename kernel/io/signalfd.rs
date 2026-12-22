@@ -33,7 +33,7 @@ use crate::io::poll::{POLLIN, POLLRDNORM, PollTable};
 use crate::signal::siginfo::Layout;
 use crate::signal::{SigFields, SigInfo, SigSet, Signal, UNMASKABLE_SIGNALS};
 use crate::sync::IrqSpinlock;
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::util::pod::IntoBytes;
 
 /// Signalfd flags
@@ -152,11 +152,6 @@ impl Signalfd {
     pub fn update_mask(&self, new_mask: SigSet) {
         let mut inner = self.inner.lock();
         inner.mask = new_mask.subtract(&UNMASKABLE_SIGNALS);
-    }
-
-    /// Get current mask
-    pub fn get_mask(&self) -> SigSet {
-        self.inner.lock().mask
     }
 
     /// Check if any monitored signals are pending
@@ -316,6 +311,10 @@ impl FileOps for SignalfdFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL | crate::fs::FMode::NOWAIT
+    }
+
     fn read_iter(
         &self,
         file: &File,
@@ -355,7 +354,7 @@ pub fn create_signalfd(mask: SigSet, sfd_flags: i32) -> Result<FileRef, KernelEr
         file_flags |= flags::O_NONBLOCK;
     }
 
-    let file = crate::fs::anon_inodes::anon_inode_getfile(
+    let file = crate::fs::filesystems::anon_inodes::anon_inode_getfile(
         "[signalfd]",
         &SIGNALFD_FOPS,
         signalfd,

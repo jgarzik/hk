@@ -25,13 +25,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 
 use crate::mm::PAGE_SIZE;
-use crate::mm::shared::{PgVec, SharedRegion};
+use crate::mm::vma::shared::{PgVec, SharedRegion};
 use crate::mm::vma::{VmHold, VmOps};
-use crate::net::dev::Tap;
+use crate::net::core::dev::Tap;
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
 use crate::net::skb::data::View;
 use crate::net::socket::{AF_PACKET, SOCK_DGRAM};
 use crate::util::error::KernelError;
+use crate::util::kalloc::try_arc;
 
 use super::rcv::{PktCb, frame_skb};
 use super::{PacketSock, Sll, pf};
@@ -47,6 +48,7 @@ pub const TP_STATUS_USER: u32 = 1 << 0;
 pub const TP_STATUS_COPY: u32 = 1 << 1;
 pub const TP_STATUS_LOSING: u32 = 1 << 2;
 pub const TP_STATUS_CSUMNOTREADY: u32 = 1 << 3;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TP_STATUS_CSUM_VALID: u32 = 1 << 7;
 
 const TPACKET_ALIGNMENT: usize = 16;
@@ -624,33 +626,41 @@ pub fn set_ring(s: &PacketSock, req: &Req, closing: bool, tx: bool) -> Result<()
     r
 }
 
-/// Linux packet_mmap's size check and accounting: the mapping covers
-/// both rings exactly, from offset 0 (checked by `mmap_offset`)
-pub fn mmap_hold(s: &PacketSock, len: u64) -> Result<Option<VmHold>, KernelError> {
+/// Snapshot of a packet socket's RX and TX rings for `mmap` page insertion.
+struct PacketRingPages {
+    rx: Option<Arc<PgRing>>,
+    tx: Option<Arc<PgRing>>,
+}
+
+// SAFETY: `PgRing::pg` holds only packet ring frames dedicated to user space,
+// and `PgVec::map_page` increments each frame's refcount for its PTE.
+unsafe impl crate::fs::DriverPages for PacketRingPages {
+    fn page(&self, mut idx: u64) -> Option<u64> {
+        if let Some(r) = &self.rx {
+            if idx < r.pg.pages() as u64 {
+                return r.pg.map_page(idx);
+            }
+            idx -= r.pg.pages() as u64;
+        }
+        self.tx.as_ref()?.pg.map_page(idx)
+    }
+}
+
+/// Linux packet_mmap's size check, accounting, and page provider: the mapping
+/// covers both rings exactly, from offset 0.
+pub fn mmap(s: &PacketSock, len: u64) -> Result<crate::fs::MmapSpec, KernelError> {
     let _pg = s.pg_vec_lock.lock();
-    let rx = s.rx.lock().ring.as_ref().map_or(0, |r| r.pg.pages());
-    let pages = rx + s.tx.lock().ring.as_ref().map_or(0, |r| r.pg.pages());
+    let rx = s.rx.lock().ring.clone();
+    let tx = s.tx.lock().ring.clone();
+    let pages = rx.as_ref().map_or(0, |r| r.pg.pages()) + tx.as_ref().map_or(0, |r| r.pg.pages());
     let expected = pages as u64 * PAGE_SIZE;
     if expected == 0 || len != expected {
         return Err(KernelError::InvalidArgument);
     }
+    let prov = try_arc(PacketRingPages { rx, tx })?;
     s.mapped.open();
-    Ok(Some(VmHold::new(s.mapped.clone())))
-}
-
-/// Page `idx` of the mapping: the receive ring's pages, then the
-/// transmit ring's (Linux packet_mmap)
-pub fn map_page(s: &PacketSock, idx: u64) -> Option<u64> {
-    let mut idx = idx;
-    let rx = s.rx.lock().ring.clone();
-    if let Some(r) = rx {
-        if idx < r.pg.pages() as u64 {
-            return r.pg.map_page(idx);
-        }
-        idx -= r.pg.pages() as u64;
-    }
-    let r = s.tx.lock().ring.clone()?;
-    r.pg.map_page(idx)
+    let hold = VmHold::new(s.mapped.clone());
+    Ok(crate::fs::MmapSpec::driver_pages(prov).with_hold(hold))
 }
 
 #[cfg(test)]

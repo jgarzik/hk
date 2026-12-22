@@ -35,8 +35,8 @@
 //! while the first may still write it or free its blocks.
 //!
 //! Locking: one `INODE_HASH_LOCK` (Linux inode_hash_lock), a spin leaf
-//! apart from `test` (which may take `Inode.private` and the
-//! filesystem's inode data lock), `Inode::igrab` (a candidate's
+//! apart from `test` (which reads the lock-free `Inode::data` and may take
+//! the filesystem's inode data lock), `Inode::igrab` (a candidate's
 //! `i_lock`, Linux find_inode) and a hash or unhash (the inode's
 //! `i_lock`, Linux __insert_inode_hash), thread context only: an inode's last
 //! reference never goes in an interrupt handler (pinned pages and files
@@ -52,7 +52,7 @@ use spin::Once;
 
 use super::inode::{Inode, InodeList, InodeRef};
 use super::superblock::SuperBlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::{LockedBy, UniqueOwner};
 use crate::util::error::KernelError;
 
@@ -66,7 +66,7 @@ pub struct InodeHash(());
 unsafe impl UniqueOwner for InodeHash {}
 
 /// Linux inode_hash_lock
-static INODE_HASH_LOCK: Mutex<InodeHash> = Mutex::new(InodeHash(()));
+static INODE_HASH_LOCK: Spinlock<InodeHash> = Spinlock::new(InodeHash(()));
 
 /// One bucket (Linux hlist_head): the hashed inodes, holding no
 /// reference
@@ -141,13 +141,13 @@ fn find(
 /// `INODE_HASH_LOCK` (`l`, dropped here), so the eviction's wakeup after
 /// its unhash under that lock is never missed; one sleep, then the
 /// caller searches again (a shared queue's other wakeups included)
-fn wait_freed(l: crate::sync::spin::MutexGuard<'_, InodeHash>, addr: usize) {
+fn wait_freed(l: crate::sync::SpinlockGuard<'_, InodeHash>, addr: usize) {
     use crate::sync::waitqueue::{WaitEntry, var_waitqueue};
     let q = var_waitqueue(addr);
     let w = core::pin::pin!(WaitEntry::new());
-    q.prepare_to_wait(w.as_ref(), crate::task::percpu::SleepState::Uninterruptible);
+    q.prepare_to_wait(w.as_ref(), crate::task::sched::SleepState::Uninterruptible);
     drop(l);
-    crate::task::percpu::schedule();
+    crate::task::sched::schedule();
     q.finish_wait(w.as_ref());
 }
 
@@ -313,8 +313,8 @@ mod tests {
     use super::*;
     use crate::fs::inode::{InodeMode, InodeOps, Timespec, istate};
     use crate::fs::superblock::{
-        FileSystemType, FsContext, FsNext, FsSupers, NULL_SUPER_OPS, SbLocked, get_tree_nodev,
-        kill_anon_super, vfs_get_tree,
+        FileSystemType, FsContext, NULL_SUPER_OPS, SbLocked, get_tree_nodev, kill_anon_super,
+        vfs_get_tree,
     };
     use core::sync::atomic::AtomicUsize;
 
@@ -328,7 +328,12 @@ mod tests {
     struct DyingOps;
 
     impl InodeOps for DyingOps {
-        fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+        fn lookup(
+            &self,
+            _dir: &Inode,
+            _name: &[u8],
+            _flags: crate::fs::dentry::LookupBits,
+        ) -> Result<crate::fs::inode::Found, KernelError> {
             Err(KernelError::NotFound)
         }
 
@@ -350,16 +355,7 @@ mod tests {
         get_tree_nodev(fc, &NULL_SUPER_OPS, |_| Ok(()))
     }
 
-    static T: FileSystemType = FileSystemType {
-        name: "icachetest",
-        fs_flags: 0,
-        mount,
-        kill_sb: kill_anon_super,
-        file_ops: &crate::fs::RAMFS_FILE_OPS,
-        owner: None,
-        next: FsNext::new(None),
-        fs_supers: FsSupers::new(crate::util::list::WeakList::new()),
-    };
+    static T: FileSystemType = FileSystemType::new_static("icachetest", 0, mount, kill_anon_super);
 
     /// A hashed inode is found with a new reference while held; once
     /// its last reference went, a lookup during its eviction finds it

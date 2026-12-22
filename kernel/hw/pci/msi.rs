@@ -4,7 +4,7 @@
 //!
 //! ## Locking
 //!
-//! `MsiVectors.mask_lock` (`sync::spin::Mutex<()>`, thread context only, leaf)
+//! `MsiVectors.mask_lock` (`sync::Spinlock<()>`, thread context only, leaf)
 //! serializes read-modify-write updates to the PCI MSI per-vector mask register
 //! when handlers are registered or dropped concurrently.
 
@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use super::msix::{MsixHandler, MsixVectors};
 use super::{PciDevice, cap_id, command};
 use crate::irq::{IrqHandler, IrqRegistration, MsiIrq, MsiMsg, msi_alloc_contiguous, request_irq};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::KVec;
@@ -40,11 +40,11 @@ const CTRL_MME_MASK: u16 = 0x0070;
 const CTRL_64BIT: u16 = 1 << 7;
 const CTRL_PVM: u16 = 1 << 8;
 
-/// Flags for [`PciIrqVectors::alloc`] (matching Linux `PCI_IRQ_*`).
-pub const PCI_IRQ_LEGACY: u32 = 1 << 0;
-pub const PCI_IRQ_MSI: u32 = 1 << 1;
-pub const PCI_IRQ_MSIX: u32 = 1 << 2;
-pub const PCI_IRQ_ALL_TYPES: u32 = PCI_IRQ_LEGACY | PCI_IRQ_MSI | PCI_IRQ_MSIX;
+/// Flags for [`PciIrqVectors::alloc`] (matching Linux `PCI_IRQ_*` and `hk-abi`).
+pub const PCI_IRQ_LEGACY: u32 = hk_abi::drv::HK_PCI_IRQ_LEGACY;
+pub const PCI_IRQ_MSI: u32 = hk_abi::drv::HK_PCI_IRQ_MSI;
+pub const PCI_IRQ_MSIX: u32 = hk_abi::drv::HK_PCI_IRQ_MSIX;
+pub const PCI_IRQ_ALL_TYPES: u32 = hk_abi::drv::HK_PCI_IRQ_ALL_TYPES;
 
 /// Parsed MSI capability layout decoded from Message Control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +129,7 @@ pub const fn encode_msi_ctrl(orig_ctrl: u16, count: usize) -> u16 {
 pub struct MsiVectors {
     pci: PciDevice,
     info: MsiCapInfo,
-    mask_lock: Mutex<()>,
+    mask_lock: Spinlock<()>,
     irqs: Vec<MsiIrq>,
 }
 
@@ -196,7 +196,7 @@ impl MsiVectors {
         let v = Self {
             pci: pci.clone(),
             info,
-            mask_lock: Mutex::new(()),
+            mask_lock: Spinlock::new(()),
             irqs,
         };
         v.program(msg);
@@ -253,6 +253,7 @@ impl MsiVectors {
     }
 
     /// True if empty (never for an active `MsiVectors`).
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.irqs.is_empty()
     }
@@ -320,6 +321,7 @@ pub struct PciIrqVectors {
 
 /// Active per-vector IRQ handler acquired from [`PciIrqVectors::request`].
 #[must_use]
+#[expect(dead_code, reason = "RAII guard variants held for Drop")]
 pub enum PciIrqHandler<T: IrqHandler + 'static> {
     Msix(MsixHandler<T>),
     Msi(MsiHandler<T>),
@@ -329,16 +331,23 @@ pub enum PciIrqHandler<T: IrqHandler + 'static> {
 impl PciIrqVectors {
     /// Allocate between `min_vecs` and `max_vecs` interrupt vectors on `pci`
     /// using allowed modes in `flags` (`PCI_IRQ_MSIX | PCI_IRQ_MSI | PCI_IRQ_LEGACY`).
+    ///
+    /// When `cpus` is `Some` and non-empty, MSI-X vector `i` targets
+    /// `cpus[i % cpus.len()]` and classic MSI targets `cpus[0]`. When `None`
+    /// or empty, MSI-X vectors round-robin across possible CPUs and classic
+    /// MSI targets CPU 0.
     pub fn alloc(
         pci: &PciDevice,
         min_vecs: usize,
         max_vecs: usize,
         flags: u32,
+        cpus: Option<&[u32]>,
     ) -> Result<Arc<Self>, KernelError> {
         if min_vecs == 0 || max_vecs < min_vecs || (flags & PCI_IRQ_ALL_TYPES) == 0 {
             return Err(KernelError::InvalidArgument);
         }
 
+        let affinity = cpus.filter(|c| !c.is_empty());
         let mut last_err = KernelError::NoDevice;
 
         if flags & PCI_IRQ_MSIX != 0
@@ -348,11 +357,22 @@ impl PciIrqVectors {
             let mut n = max_vecs.min(cap_max);
             let nr_cpus = crate::cpu::nr_cpu_ids().max(1);
             loop {
-                let mut cpus = KVec::try_with_capacity(n)?;
-                for i in 0..n {
-                    cpus.try_push((i as u32) % nr_cpus)?;
-                }
-                match MsixVectors::enable(pci, &cpus) {
+                let res = if let Some(aff) = affinity
+                    && n <= aff.len()
+                {
+                    MsixVectors::enable(pci, &aff[..n])
+                } else {
+                    let mut target_cpus = KVec::try_with_capacity(n)?;
+                    for i in 0..n {
+                        let cpu = match affinity {
+                            Some(aff) => aff[i % aff.len()],
+                            None => (i as u32) % nr_cpus,
+                        };
+                        target_cpus.try_push(cpu)?;
+                    }
+                    MsixVectors::enable(pci, &target_cpus)
+                };
+                match res {
                     Ok(v) => {
                         let v_arc = try_arc(v)?;
                         return try_arc(Self {
@@ -371,7 +391,8 @@ impl PciIrqVectors {
         }
 
         if flags & PCI_IRQ_MSI != 0 {
-            match MsiVectors::enable(pci, min_vecs, max_vecs, 0) {
+            let target_cpu = affinity.map_or(0, |a| a[0]);
+            match MsiVectors::enable(pci, min_vecs, max_vecs, target_cpu) {
                 Ok(v) => {
                     let v_arc = try_arc(v)?;
                     return try_arc(Self {
@@ -419,6 +440,7 @@ impl PciIrqVectors {
     }
 
     /// Never true for a live allocation.
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -458,11 +480,6 @@ impl PciIrqVectors {
             }
         }
     }
-}
-
-/// Linux-style free helper (drops the `Arc<PciIrqVectors>`).
-pub fn pci_free_irq_vectors(vecs: Arc<PciIrqVectors>) {
-    drop(vecs);
 }
 
 #[cfg(test)]

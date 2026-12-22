@@ -74,9 +74,62 @@ pub fn siphash_bytes_map(key: [u64; 2], b: &[u8], f: impl Fn(u8) -> u8) -> u64 {
     finish(v, u64::from_le_bytes(last))
 }
 
+/// Streaming SipHash-2-4 [`core::hash::Hasher`] (stack-only, zero allocation).
+pub struct SipHasher {
+    v: [u64; 4],
+    tail: [u8; 8],
+    ntail: usize,
+    len: usize,
+}
+
+impl SipHasher {
+    /// Start a SipHash-2-4 stream under `key`.
+    pub fn new(key: [u64; 2]) -> Self {
+        Self {
+            v: init(key),
+            tail: [0; 8],
+            ntail: 0,
+            len: 0,
+        }
+    }
+}
+
+impl core::hash::Hasher for SipHasher {
+    fn write(&mut self, mut bytes: &[u8]) {
+        self.len = self.len.wrapping_add(bytes.len());
+        if self.ntail > 0 {
+            let take = (8 - self.ntail).min(bytes.len());
+            self.tail[self.ntail..self.ntail + take].copy_from_slice(&bytes[..take]);
+            self.ntail += take;
+            bytes = &bytes[take..];
+            if self.ntail == 8 {
+                compress(&mut self.v, u64::from_le_bytes(self.tail));
+                self.tail = [0; 8];
+                self.ntail = 0;
+            }
+        }
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for c in chunks {
+            compress(&mut self.v, u64::from_le_bytes(*c));
+        }
+        if !rest.is_empty() {
+            self.tail[..rest.len()].copy_from_slice(rest);
+            self.ntail = rest.len();
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        let mut last = [0u8; 8];
+        last[..self.ntail].copy_from_slice(&self.tail[..self.ntail]);
+        last[7] = self.len as u8;
+        finish(self.v, u64::from_le_bytes(last))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::hash::Hasher;
 
     fn key() -> [u64; 2] {
         [
@@ -101,5 +154,21 @@ mod tests {
             siphash_bytes_map(key(), &up, |c| c.to_ascii_lowercase()),
             siphash_bytes(key(), b"abcdefghi")
         );
+    }
+
+    #[test]
+    fn streaming_hasher_matches_bytes() {
+        let data: [u8; 37] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(3));
+        for len in 0..=data.len() {
+            let slice = &data[..len];
+            let expected = siphash_bytes(key(), slice);
+            for chunk in [1usize, 2, 3, 5, 7, 8, 13, 64] {
+                let mut h = SipHasher::new(key());
+                for part in slice.chunks(chunk) {
+                    h.write(part);
+                }
+                assert_eq!(h.finish(), expected, "len={len} chunk={chunk}");
+            }
+        }
     }
 }

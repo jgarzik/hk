@@ -23,14 +23,16 @@
 use alloc::sync::Arc;
 
 use crate::block::DevId;
-use crate::block::blkdev::{
-    Access, BdevOpen, BlockDevice, Extent, HdGeometry, SECTOR_SHIFT, blkdev_issue_flush,
-    get_blkdev, invalidate_bdev, set_blocksize, sync_blockdev,
+use crate::block::bdev::{
+    Access, BdevOpen, BlockDevice, Extent, blkdev_issue_flush, get_blkdev, invalidate_bdev,
+    set_blocksize, sync_blockdev,
 };
+use crate::block::bio::SECTOR_SHIFT;
 use crate::block::claim::Holder;
+use crate::block::gendisk::HdGeometry;
 use crate::block::genhd;
 use crate::fs::inode::{Inode, InodeMode, InodeRef, Timespec};
-use crate::mm::filemap::{self, Aops, PAGE_SIZE};
+use crate::mm::cache::filemap::{self, Aops, PAGE_SIZE};
 use crate::uaccess::{UserPtr, ioctl_read, ioctl_write};
 use crate::util::error::KernelError;
 
@@ -386,22 +388,11 @@ pub(crate) fn inode_bdev(inode: &Inode) -> Result<Arc<BlockDevice>, KernelError>
 /// The block device whose inode `inode` is (Linux I_BDEV), removed or
 /// not; None for another inode or one whose device is gone
 pub(crate) fn inode_owner(inode: &Inode) -> Option<Arc<BlockDevice>> {
-    let p = inode.get_private()?;
-    p.as_any()
-        .downcast_ref::<BdevOwner>()
-        .and_then(|o| o.0.upgrade())
+    inode.data::<BdevOwner>().and_then(|o| o.0.upgrade())
 }
 
 /// A bdev inode's back reference to its device (set at registration)
 pub struct BdevOwner(pub alloc::sync::Weak<BlockDevice>);
-
-impl crate::fs::inode::InodeData for BdevOwner {}
-
-impl crate::fs::inode::AsAny for BdevOwner {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
 
 /// Block `iblock` of the device is its own block (Linux
 /// blkdev_get_block)
@@ -430,7 +421,7 @@ impl Aops for BdevAops {
     fn read_folio(
         &self,
         inode: &Inode,
-        page: crate::mm::page::FolioLock<'_>,
+        page: crate::mm::alloc::page::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         let _b = inode_bdev(inode)?;
@@ -443,7 +434,7 @@ impl Aops for BdevAops {
     fn writepage(
         &self,
         inode: &Inode,
-        page: &crate::mm::page::FolioLock<'_>,
+        page: &crate::mm::alloc::page::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         let _b = inode_bdev(inode)?;
@@ -457,7 +448,7 @@ impl Aops for BdevAops {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::page::LockedFolio, KernelError> {
+    ) -> Result<crate::mm::alloc::page::LockedFolio, KernelError> {
         buffer::block_write_begin(inode, pos, len, blkdev_get_block)
     }
 
@@ -470,7 +461,7 @@ impl Aops for BdevAops {
         pos: u64,
         len: usize,
         copied: usize,
-        page: crate::mm::page::LockedFolio,
+        page: crate::mm::alloc::page::LockedFolio,
     ) -> usize {
         buffer::block_write_end(page.as_lock(), pos, len, copied)
     }
@@ -483,7 +474,7 @@ impl Aops for BdevAops {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::page::LockedFolio, KernelError> {
+    ) -> Result<crate::mm::alloc::page::LockedFolio, KernelError> {
         let page = filemap::grab_nowait(inode, pos, len)?;
         buffer::block_write_begin_int(inode, page.as_lock(), pos, len, blkdev_get_block)?;
         Ok(page)
@@ -493,7 +484,7 @@ impl Aops for BdevAops {
     fn invalidate_folio(
         &self,
         m: &filemap::AddressSpace,
-        page: &crate::mm::page::FolioLock<'_>,
+        page: &crate::mm::alloc::page::FolioLock<'_>,
         offset: usize,
         len: usize,
     ) {
@@ -508,7 +499,7 @@ static BDEV_AOPS: BdevAops = BdevAops;
 /// by the device), on the superblock's `s_inodes`, unhashed until the
 /// device is added; ENOMEM
 pub fn bdev_inode(dev: DevId, size: u64) -> Result<InodeRef, KernelError> {
-    let sb = crate::fs::pseudo::BDEV.sb()?;
+    let sb = crate::fs::filesystems::pseudo::BDEV.sb()?;
     let inode = Inode::alloc(Inode::new_device(
         u64::from(dev.encode()),
         InodeMode::blockdev(0o600),
@@ -528,7 +519,12 @@ pub fn bdev_inode(dev: DevId, size: u64) -> Result<InodeRef, KernelError> {
 struct BdevInodeOps;
 
 impl crate::fs::inode::InodeOps for BdevInodeOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         Err(KernelError::NotDirectory)
     }
 
@@ -674,19 +670,10 @@ impl FileOps for BlockFileOps {
         self
     }
 
-    /// No poll (Linux def_blk_fops)
-    fn can_poll(&self, _file: &File) -> bool {
-        false
-    }
-
-    /// Always (Linux bdev_open sets FMODE_CAN_ODIRECT)
-    fn can_odirect(&self, _file: &File) -> bool {
-        true
-    }
-
-    /// Always (Linux __blkdev_direct_IO_async)
-    fn can_async_dio(&self, _file: &File) -> bool {
-        true
+    /// No poll (Linux def_blk_fops); O_DIRECT, async DIO, and iopoll always supported.
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        use crate::fs::FMode;
+        FMode::CAN_ODIRECT | FMode::CAN_ASYNC_DIO | FMode::CAN_IOPOLL
     }
 
     /// The asynchronous O_DIRECT path (`dio_submit_async`)
@@ -701,11 +688,6 @@ impl FileOps for BlockFileOps {
         dio_submit_async(file, io, pos, write, flags)
     }
 
-    /// Always (Linux def_blk_fops.iopoll)
-    fn can_iopoll(&self, _file: &File) -> bool {
-        true
-    }
-
     /// Its disk's poll queues (Linux iocb_bio_iopoll -> bio_poll)
     fn iopoll(&self, file: &File) -> bool {
         bdev(file).is_ok_and(|b| b.disk.queue.poll())
@@ -714,21 +696,27 @@ impl FileOps for BlockFileOps {
     /// The device's page cache maps (Linux blkdev_mmap); a read-only
     /// device only privately or through a read-only file (Linux
     /// generic_file_readonly_mmap: no shared mapping that may write)
-    fn mmap(&self, file: &File, shared: bool) -> Result<(), KernelError> {
-        if shared && file.is_writable() && bdev(file)?.ro() {
+    fn mmap(
+        &self,
+        file: &File,
+        req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
+        if req.shared && file.is_writable() && bdev(file)?.ro() {
             return Err(KernelError::InvalidArgument);
         }
-        Ok(())
+        Ok(crate::fs::MmapSpec::page_cache())
     }
 
     /// Bind the file to its block device (Linux blkdev_open): O_EXCL
-    /// claims it, the file's state the holder
+    /// claims it, the file's state the holder, and `file->f_mapping` points
+    /// at the device's `bd_inode`.
     fn open(&self, file: &File) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let b = get_blkdev(inode.rdev).ok_or(KernelError::NoDeviceOrAddress)?;
         let excl = file.get_flags() & crate::fs::file::flags::O_EXCL != 0;
         let f = crate::util::kalloc::try_arc(BdevFile { bdev: b, excl })?;
         f.bdev.open(f.holder())?;
+        file.set_mapping(f.bdev.bd_inode.clone());
         file.private.call_once(|| f);
         Ok(())
     }

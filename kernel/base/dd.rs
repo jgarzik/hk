@@ -14,7 +14,7 @@ use crate::fs::KernelError;
 
 /// Bind `dev` to `drv` (Linux driver_probe_device + really_probe):
 /// EBUSY if bound already; the probe's error otherwise
-pub fn driver_probe_device(drv: &'static Driver, dev: &Arc<Device>) -> Result<(), KernelError> {
+pub fn driver_probe_device(drv: &Arc<Driver>, dev: &Arc<Device>) -> Result<(), KernelError> {
     let _probe_guard = drv.enter_probe().ok_or(KernelError::NoDevice)?;
     let Some(drv_dir) = drv.try_dir() else {
         return Err(KernelError::NoDevice);
@@ -33,8 +33,8 @@ pub fn driver_probe_device(drv: &'static Driver, dev: &Arc<Device>) -> Result<()
         drv_dir.remove_child(name);
         return Err(e);
     }
-    dev.set_driver(Some(drv));
-    match (drv.probe)(dev) {
+    dev.set_driver(Some(drv.clone()));
+    match drv.probe(dev) {
         Ok(b) => {
             dev.set_bound(Some(b.into()));
             drop(_g);
@@ -58,13 +58,15 @@ pub fn driver_probe_device(drv: &'static Driver, dev: &Arc<Device>) -> Result<()
 /// Try every driver of the device's bus (Linux device_attach): true if
 /// one bound it
 pub fn device_attach(dev: &Arc<Device>) -> bool {
-    let Some(bus) = dev.bus else { return false };
+    let Some(ref bus) = dev.bus else {
+        return false;
+    };
     if dev.driver().is_some() {
         return true;
     }
     for guard in bus.drivers_probing() {
-        let drv = guard.0;
-        if (bus.matches)(dev, drv) && driver_probe_device(drv, dev).is_ok() {
+        let drv = &guard.0;
+        if bus.matches(dev, drv) && driver_probe_device(drv, dev).is_ok() {
             return true;
         }
     }
@@ -73,9 +75,9 @@ pub fn device_attach(dev: &Arc<Device>) -> bool {
 
 /// Probe every unbound device of the driver's bus it matches (Linux
 /// driver_attach)
-pub fn driver_attach(drv: &'static Driver) {
+pub fn driver_attach(drv: &Arc<Driver>) {
     for dev in drv.bus.devices() {
-        if dev.driver().is_none() && (drv.bus.matches)(&dev, drv) {
+        if dev.driver().is_none() && drv.bus.matches(&dev, drv) {
             let _ = driver_probe_device(drv, &dev);
         }
     }
@@ -98,5 +100,6 @@ pub fn device_release_driver(dev: &Arc<Device>) {
     // `dev.lock` until we are done touching `drv`.
     dev.set_driver(None);
     drop(g);
+    drop(drv);
     uevent(dev, Action::Unbind);
 }

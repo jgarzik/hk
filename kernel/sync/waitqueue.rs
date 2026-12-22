@@ -72,9 +72,9 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::task::Task;
-use crate::task::percpu::{
-    MAX_SCHEDULE_TIMEOUT, SleepState, WakeMode, current, schedule_timeout, set_current_state,
-    try_to_wake_up,
+use crate::task::current::current;
+use crate::task::sched::{
+    MAX_SCHEDULE_TIMEOUT, SleepState, WakeMode, schedule_timeout, set_current_state, try_to_wake_up,
 };
 use crate::time::hrtimer::HrClock;
 use crate::util::error::KernelError;
@@ -90,9 +90,31 @@ pub const WQ_AUTOREMOVE: u8 = 2;
 /// when the callback clears its state and wakes pollers)
 pub const WQ_ONCE: u8 = 4;
 
+/// Outcome of a wait-queue entry's wake callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeOutcome {
+    /// Wakeup did not apply (e.g. poll key mismatch); keep the entry queued
+    /// and do not count it as woken.
+    Ignore,
+    /// Wakeup delivered; keep the entry queued unless `WQ_AUTOREMOVE` is set.
+    Keep,
+    /// Wakeup delivered; unlink this entry under the queue lock before
+    /// returning (one-shot wakeup).
+    Remove,
+}
+
+impl WakeOutcome {
+    /// Convert a boolean wake result into [`WakeOutcome::Keep`] or
+    /// [`WakeOutcome::Ignore`].
+    #[inline]
+    pub const fn from_woke(woke: bool) -> Self {
+        if woke { Self::Keep } else { Self::Ignore }
+    }
+}
+
 /// An entry's wake function (Linux wait_queue_func_t): called under the
-/// queue lock with the wake mode and key; true if it woke its waiter
-pub type WakeFn = fn(&WaitEntry, WakeMode, usize) -> bool;
+/// queue lock with the wake mode and key.
+pub type WakeFn = fn(&WaitEntry, WakeMode, usize) -> WakeOutcome;
 
 /// Typed wakeup handler borrowing `&Self` from a [`WaitEntry`] created with
 /// [`WaitEntry::for_handler`].
@@ -159,11 +181,11 @@ impl WaitEntry {
     /// `owner` must remain valid and immutable for `&T` for as long as this
     /// `WaitEntry` can be linked on any `WaitQueue`.
     pub unsafe fn for_handler<T: WaitHandler>(owner: *const T) -> Self {
-        fn trampoline<T: WaitHandler>(e: &WaitEntry, mode: WakeMode, key: usize) -> bool {
+        fn trampoline<T: WaitHandler>(e: &WaitEntry, mode: WakeMode, key: usize) -> WakeOutcome {
             // SAFETY: caller of `for_handler` guarantees `e.data` was exposed
             // from a live `*const T` while this entry is linked on a `WaitQueue`.
             let owner = unsafe { &*core::ptr::with_exposed_provenance::<T>(e.data) };
-            owner.wake(e, mode, key)
+            WakeOutcome::from_woke(owner.wake(e, mode, key))
         }
         Self::with_func(Some(trampoline::<T>), owner.expose_provenance())
     }
@@ -188,24 +210,38 @@ impl WaitEntry {
     pub fn is_queued(&self) -> bool {
         !self.wq.load(Ordering::Acquire).is_null()
     }
-}
 
-impl Drop for WaitEntry {
-    fn drop(&mut self) {
+    /// True if currently linked on `wq`.
+    pub fn is_on(&self, wq: &WaitQueue) -> bool {
+        core::ptr::eq(self.wq.load(Ordering::Acquire), wq)
+    }
+
+    /// Unlink this entry from whatever wait queue it is currently on, if any.
+    ///
+    /// # Safety
+    /// If this entry is currently linked on a [`WaitQueue`], that queue must
+    /// still be alive.
+    pub unsafe fn unlink(self: Pin<&Self>) {
         let wq = self.wq.load(Ordering::Acquire);
-        // SAFETY: the queue outlives its entries (module docs)
+        // SAFETY: caller guarantees the queue outlives this entry while linked
         if let Some(wq) = unsafe { wq.as_ref() } {
-            // SAFETY: pinned until now, and this is its last use
-            wq.remove_wait_queue(unsafe { Pin::new_unchecked(&*self) });
+            wq.remove_wait_queue(self);
         }
     }
 }
 
+impl Drop for WaitEntry {
+    fn drop(&mut self) {
+        // SAFETY: pinned until now, and the queue outlives its entries (module docs)
+        unsafe { Pin::new_unchecked(&*self).unlink() };
+    }
+}
+
 /// Wake `e`'s task (Linux default_wake_function)
-fn default_wake(e: &WaitEntry, mode: WakeMode, _key: usize) -> bool {
+fn default_wake(e: &WaitEntry, mode: WakeMode, _key: usize) -> WakeOutcome {
     // SAFETY: `default_wake` is only invoked for entries with `func == None`
     // while linked under `self.head`, so the waiting task is live.
-    try_to_wake_up(unsafe { e.task() }, mode)
+    WakeOutcome::from_woke(try_to_wake_up(unsafe { e.task() }, mode))
 }
 
 /// A wait queue for blocking synchronization
@@ -222,7 +258,7 @@ pub struct WaitQueue {
 /// restarts after them; Linux signal_pending)
 pub fn signal_pending() -> bool {
     use crate::task::tif;
-    crate::task::percpu::current().has_tif(tif::SIGPENDING | tif::NOTIFY_SIGNAL)
+    crate::task::current::current().has_tif(tif::SIGPENDING | tif::NOTIFY_SIGNAL)
 }
 
 /// A deliverable signal is pending; callbacks queued on the task alone
@@ -233,9 +269,9 @@ pub fn signal_pending() -> bool {
 /// with the same deadline anyway (futex and nanosleep timeouts).
 pub fn signal_pending_run_work() -> bool {
     use crate::task::tif;
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     if me.has_tif(tif::NOTIFY_SIGNAL) && !me.sigpending() {
-        crate::task::percpu::set_current_state(crate::task::percpu::SleepState::Running);
+        crate::task::sched::set_current_state(crate::task::sched::SleepState::Running);
         crate::task::task_work::task_work_run();
     }
     me.sigpending()
@@ -370,26 +406,6 @@ impl WaitQueue {
         debug_assert!(r.is_ok());
     }
 
-    /// Exclusive [`Self::wait_event_interruptible`] (Linux
-    /// wait_event_interruptible_exclusive)
-    pub fn wait_event_interruptible_exclusive<F: FnMut() -> bool>(
-        &self,
-        cond: F,
-    ) -> Result<(), KernelError> {
-        self.wait_common(cond, MAX_SCHEDULE_TIMEOUT, SleepState::Interruptible, true)
-            .map(|_| ())
-    }
-
-    /// Exclusive [`Self::wait_event_killable`] (Linux
-    /// wait_event_killable_exclusive)
-    pub fn wait_event_killable_exclusive<F: FnMut() -> bool>(
-        &self,
-        cond: F,
-    ) -> Result<(), KernelError> {
-        self.wait_common(cond, MAX_SCHEDULE_TIMEOUT, SleepState::Killable, true)
-            .map(|_| ())
-    }
-
     /// Sleep until `cond()` is true or a signal is pending
     ///
     /// Returns `Err(KernelError::RestartSys)` on a signal.
@@ -438,20 +454,6 @@ impl WaitQueue {
         self.wait_common(cond, timeout, SleepState::Interruptible, false)
     }
 
-    /// Sleep (uninterruptibly) until `cond()` is true or `deadline` ns on
-    /// `clock` passes (`None` = never). True if `cond()` holds.
-    pub fn wait_event_deadline<F: FnMut() -> bool>(
-        &self,
-        cond: F,
-        deadline: Option<u64>,
-        clock: HrClock,
-    ) -> bool {
-        match self.deadline_common(cond, deadline, clock, SleepState::Uninterruptible) {
-            Ok(done) => done,
-            Err(_) => unreachable!("uninterruptible wait interrupted"),
-        }
-    }
-
     /// Sleep until `cond()` is true, a signal, or `deadline` ns on `clock`
     /// (`None` = never). `Ok(true)`: condition true; `Ok(false)`: deadline
     /// passed; `Err(RestartSys)`: signal.
@@ -462,17 +464,6 @@ impl WaitQueue {
         clock: HrClock,
     ) -> Result<bool, KernelError> {
         self.deadline_common(cond, deadline, clock, SleepState::Interruptible)
-    }
-
-    /// As [`Self::wait_event_interruptible_deadline`], woken only by a
-    /// fatal signal (`Err(Interrupted)`)
-    pub fn wait_event_killable_deadline<F: FnMut() -> bool>(
-        &self,
-        cond: F,
-        deadline: Option<u64>,
-        clock: HrClock,
-    ) -> Result<bool, KernelError> {
-        self.deadline_common(cond, deadline, clock, SleepState::Killable)
     }
 
     /// The deadline wait loop (Linux ___wait_event with
@@ -650,16 +641,16 @@ impl WaitQueue {
                 // entries stay alive across the callback under `self.head`.
                 let e = unsafe { &*p };
                 e.wq.store(core::ptr::null_mut(), Ordering::Release);
-                if !e.func.unwrap_or(default_wake)(e, mode, key) {
+                if e.func.unwrap_or(default_wake)(e, mode, key) == WakeOutcome::Ignore {
                     continue;
                 }
             } else {
-                let woke = e.func.unwrap_or(default_wake)(e, mode, key);
-                if !woke {
+                let outcome = e.func.unwrap_or(default_wake)(e, mode, key);
+                if outcome == WakeOutcome::Ignore {
                     cur.move_next();
                     continue;
                 }
-                if flags & WQ_AUTOREMOVE != 0 {
+                if outcome == WakeOutcome::Remove || flags & WQ_AUTOREMOVE != 0 {
                     let Some(p) = cur.remove_current() else {
                         break;
                     };
@@ -703,11 +694,6 @@ impl WaitQueue {
     /// Check if the wait queue is empty
     pub fn is_empty(&self) -> bool {
         self.head.lock().is_empty()
-    }
-
-    /// Get the number of waiters
-    pub fn len(&self) -> usize {
-        self.head.lock().len()
     }
 }
 
@@ -788,14 +774,13 @@ pub fn run_locking_tests() {
 
 /// Verify that a failed `PageGuard::try_lock` leaves an already-held page lock intact.
 fn test_page_guard_try_lock() {
-    use crate::mm::PhysAddr;
-    use crate::mm::page::{PageGuard, phys_to_page};
+    use crate::mm::alloc::page::{PageGuard, phys_to_page};
     use crate::printkln;
 
     let frame = crate::FRAME_ALLOCATOR
-        .alloc()
+        .alloc_frame()
         .expect("page guard selftest frame alloc");
-    let pa = PhysAddr::new(frame);
+    let pa = frame.phys();
     let pg = phys_to_page(pa).expect("page guard selftest struct page");
     assert!(!pg.is_locked(), "fresh frame must be unlocked");
 
@@ -822,7 +807,7 @@ fn test_page_guard_try_lock() {
         "dropping PageGuard from try_lock must unlock the page"
     );
 
-    crate::FRAME_ALLOCATOR.free(frame);
+    drop(frame);
     printkln!("  PageGuard::try_lock: OK");
 }
 

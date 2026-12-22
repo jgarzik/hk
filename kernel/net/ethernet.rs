@@ -6,10 +6,13 @@ use crate::net::skb::SkBuff;
 pub const ETH_ALEN: usize = 6;
 pub const ETH_HLEN: usize = 14;
 /// Minimum Ethernet frame size without FCS.
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const ETH_ZLEN: usize = 60;
 /// Standard Ethernet payload MTU.
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const ETH_DATA_LEN: usize = 1500;
 /// Maximum Ethernet frame size without FCS.
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const ETH_FRAME_LEN: usize = 1514;
 pub const ETH_BROADCAST: [u8; 6] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
@@ -49,39 +52,6 @@ impl EtherType {
 impl Default for EtherType {
     fn default() -> Self {
         EtherType::Unknown(0)
-    }
-}
-
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct EthHdr {
-    pub h_dest: [u8; ETH_ALEN],
-    pub h_source: [u8; ETH_ALEN],
-    /// Big-endian EtherType.
-    pub h_proto: [u8; 2],
-}
-crate::pod!(EthHdr {
-    h_dest,
-    h_source,
-    h_proto
-});
-
-impl EthHdr {
-    pub fn protocol(&self) -> EtherType {
-        let proto = u16::from_be_bytes(self.h_proto);
-        EtherType::from_be(proto)
-    }
-
-    pub fn set_protocol(&mut self, proto: EtherType) {
-        self.h_proto = proto.to_be().to_be_bytes();
-    }
-
-    pub fn is_broadcast(&self) -> bool {
-        self.h_dest == ETH_BROADCAST
-    }
-
-    pub fn is_multicast(&self) -> bool {
-        self.h_dest[0] & 0x01 != 0
     }
 }
 
@@ -165,30 +135,4 @@ pub fn eth_header(
     let proto_bytes = proto.to_be().to_be_bytes();
     hdr[12..14].copy_from_slice(&proto_bytes);
     Some(())
-}
-
-/// Borrow the leading Ethernet header from `skb` without advancing data.
-pub fn eth_hdr(skb: &SkBuff) -> Option<&EthHdr> {
-    if skb.headlen() < ETH_HLEN {
-        return None;
-    }
-
-    // Packed (alignment 1): always in place
-    crate::util::pod::FromBytes::ref_from(skb.head())
-}
-
-pub fn format_mac(mac: &[u8; 6]) -> [u8; 17] {
-    let hex = b"0123456789abcdef";
-    let mut buf = [0u8; 17];
-
-    for (i, &byte) in mac.iter().enumerate() {
-        let pos = i * 3;
-        buf[pos] = hex[(byte >> 4) as usize];
-        buf[pos + 1] = hex[(byte & 0x0f) as usize];
-        if i < 5 {
-            buf[pos + 2] = b':';
-        }
-    }
-
-    buf
 }

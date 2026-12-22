@@ -14,15 +14,15 @@ use crate::fs::inode::{DevId, FileType, Inode, InodeMode, InodeRef};
 use crate::fs::pageio::buffer::{self, MappingMetadataBhs};
 use crate::fs::pageio::fs_writeback;
 use crate::fs::superblock::{SB_DIRSYNC, SB_SYNCHRONOUS, sb_flag_word};
-use crate::mm::filemap;
-use crate::util::kalloc::try_arc;
+use crate::mm::cache::filemap;
 
-use super::blk_exports::{err_to_i32, inode_ref, sb_ref};
+use super::blk_exports::{inode_ref, sb_ref};
+use super::err_to_i32;
 use super::fs_abi::{
     HkBdev, HkDentry, HkDirCtx, HkFile, HkFsHandle, HkFsOps, HkInode, HkSb, HkTimespec,
 };
 use super::fs_bridge::{
-    ModuleFs, ModuleInodeData, ModuleInodeRcu, hk_ts_from, inode_from_raw, inode_into_raw,
+    ModFsReg, ModuleInodeData, hk_ts_from, inode_from_raw, inode_into_raw,
     mod_get_block_trampoline, mod_sb_data, register_mod_fs, unregister_mod_fs,
 };
 
@@ -56,7 +56,7 @@ export_symbol!(hk_register_fs);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_unregister_fs(handle: *mut HkFsHandle) -> i32 {
     // SAFETY: caller contract.
-    err_to_i32(unsafe { unregister_mod_fs(handle.cast::<ModuleFs>()) })
+    err_to_i32(unsafe { unregister_mod_fs(handle.cast::<ModFsReg>()) })
 }
 export_symbol!(hk_unregister_fs);
 
@@ -275,10 +275,11 @@ pub unsafe extern "C" fn hk_inode_new(
     let Some(sb_arc) = msd.sb.upgrade() else {
         return core::ptr::null_mut();
     };
-    let fs = msd.fs;
+    let fs = &msd.fs;
+    let inode_mode = InodeMode(mode);
     let mut init = Inode::new(
         ino,
-        InodeMode(mode),
+        inode_mode,
         uid,
         gid,
         size,
@@ -286,43 +287,38 @@ pub unsafe extern "C" fn hk_inode_new(
         Some(&sb_arc),
         fs.i_ops(),
     );
+    if inode_mode.is_file() || inode_mode.is_dir() {
+        init.i_fop = fs.f_ops();
+    }
     init.rdev = DevId::from_user(rdev);
     init.i_generation = generation;
     let Ok(inode) = Inode::alloc(init) else {
         return core::ptr::null_mut();
     };
-    let rcu_arc = if has_mmb {
-        // SAFETY: `ModuleInodeRcu` is stored in `inode`'s RCU private slot and dropped
-        // from `i_callback` a grace period after eviction invalidates the metadata list.
-        let mmb = unsafe { MappingMetadataBhs::new(inode.i_mapping()) };
-        let Ok(r) = try_arc(ModuleInodeRcu { mmb }) else {
+    if !data.is_null() || has_mmb {
+        let mmb = has_mmb.then(|| {
+            // SAFETY: `ModuleInodeData` is stored in `inode`'s single private
+            // slot and dropped from `i_callback` a grace period after eviction
+            // invalidates the metadata list (or immediately below on OOM
+            // before any buffer is ever attached).
+            unsafe { MappingMetadataBhs::new(inode.i_mapping()) }
+        });
+        // Install with a null pointer first so `set_data` OOM never invokes
+        // `drop_fn(data)`: the caller retains ownership whenever `hk_inode_new`
+        // returns null.
+        if inode
+            .set_data(ModuleInodeData::new(core::ptr::null_mut(), drop_fn, mmb))
+            .is_err()
+        {
             return core::ptr::null_mut();
-        };
-        Some(r)
-    } else {
-        None
-    };
-    let mut priv_arc = if !data.is_null() {
-        // Allocate empty first so `try_arc` OOM never invokes `drop_fn(data)`:
-        // the caller retains ownership of `data` whenever `hk_inode_new` returns null.
-        let Ok(p) = try_arc(ModuleInodeData::new(core::ptr::null_mut(), None)) else {
-            return core::ptr::null_mut();
-        };
-        Some(p)
-    } else {
-        None
-    };
-    // Infallible from here on: transfer ownership of `data` into `priv_arc` and attach both.
-    if let Some(rcu) = rcu_arc {
-        inode.set_private_rcu(rcu);
-    }
-    if let Some(ref mut p) = priv_arc {
-        Arc::get_mut(p)
-            .expect("unique freshly allocated ModuleInodeData")
-            .set(data, drop_fn);
-    }
-    if let Some(p) = priv_arc {
-        inode.set_private(p);
+        }
+        // Infallible from here on: transfer ownership of `data` into the slot.
+        if !data.is_null() {
+            inode
+                .data::<ModuleInodeData>()
+                .expect("freshly attached ModuleInodeData")
+                .set_ptr(data);
+        }
     }
     if has_aops {
         inode.i_mapping().set_aops(fs.aops(), Some(&inode));
@@ -366,13 +362,8 @@ export_symbol!(hk_inode_put);
 pub unsafe extern "C" fn hk_inode_data(inode: *const HkInode) -> *mut c_void {
     // SAFETY: caller contract.
     unsafe { inode_ref(inode) }
-        .get_private()
-        .and_then(|p| {
-            p.as_any()
-                .downcast_ref::<ModuleInodeData>()
-                .map(ModuleInodeData::ptr)
-        })
-        .unwrap_or(core::ptr::null_mut())
+        .data::<ModuleInodeData>()
+        .map_or(core::ptr::null_mut(), ModuleInodeData::ptr)
 }
 export_symbol!(hk_inode_data);
 
@@ -656,29 +647,6 @@ pub unsafe extern "C" fn hk_inode_set_times_raw(
 }
 export_symbol!(hk_inode_set_times_raw);
 
-/// Set `inode`'s timestamps via `Inode::set_times`.
-///
-/// # Safety
-/// `inode` must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_inode_set_times(
-    inode: *const HkInode,
-    has_a: bool,
-    a: HkTimespec,
-    has_m: bool,
-    m: HkTimespec,
-    has_c: bool,
-    c: HkTimespec,
-) {
-    // SAFETY: caller contract.
-    unsafe { inode_ref(inode) }.set_times(
-        has_a.then(|| hk_ts_from(a)),
-        has_m.then(|| hk_ts_from(m)),
-        has_c.then(|| hk_ts_from(c)),
-    );
-}
-export_symbol!(hk_inode_set_times);
-
 /// Return whether `inode` requires synchronous writes (`IS_SYNC`).
 ///
 /// # Safety
@@ -816,7 +784,7 @@ export_symbol!(hk_inode_truncate_setsize);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_inode_balance_dirty_pages(inode: *const HkInode) {
     // SAFETY: caller contract.
-    crate::mm::writeback::balance_dirty_pages(unsafe { inode_ref(inode) });
+    crate::mm::cache::writeback::balance_dirty_pages(unsafe { inode_ref(inode) });
 }
 export_symbol!(hk_inode_balance_dirty_pages);
 

@@ -4,7 +4,7 @@
 //! an entry from user mode builds it at the top of the task's kernel
 //! stack (TSS.RSP0 for the IDT, the per-CPU top_of_stack for `syscall`),
 //! so it is the task's only copy of its user registers while it is in
-//! the kernel (`task::percpu::current_pt_regs`): signal frames, fork,
+//! the kernel (`task::current::current_pt_regs`): signal frames, fork,
 //! exec and ptrace read and write it there.
 //!
 //! - `syscall_entry`: swapgs, the kernel stack, the frame (orig_ax = the
@@ -19,7 +19,7 @@
 
 use super::PtRegs;
 use super::cpu::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
-use super::percpu::PerCpu;
+use super::percpu::ArchPerCpu;
 use crate::util::error::KernelError;
 
 /// RFLAGS.TF and RFLAGS.RF: SYSRET cannot restore them (Linux
@@ -95,8 +95,8 @@ pub unsafe extern "C" fn syscall_entry() {
         "mov rsp, [rsp + 24]",  // the user stack
         "swapgs",
         "sysretq",
-        user_rsp = const core::mem::offset_of!(PerCpu, user_rsp),
-        top = const core::mem::offset_of!(PerCpu, top_of_stack),
+        user_rsp = const core::mem::offset_of!(ArchPerCpu, user_rsp),
+        top = const core::mem::offset_of!(ArchPerCpu, top_of_stack),
         uds = const USER_DATA_SELECTOR as u64,
         ucs = const USER_CODE_SELECTOR as u64,
         enosys = const KernelError::NotImplemented.sysret(),
@@ -340,7 +340,7 @@ extern "C" fn fixup_bad_iret(bad: &PtRegs) -> *mut PtRegs {
         ss: user[4],
         ..bad.clone()
     };
-    let dst = crate::task::percpu::task_pt_regs(&crate::task::percpu::current());
+    let dst = crate::task::current::task_pt_regs(&crate::task::current::current());
     // SAFETY: the current task's pt_regs slot, nothing else lives there
     unsafe { dst.write(regs) };
     dst

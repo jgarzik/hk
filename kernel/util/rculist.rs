@@ -28,8 +28,8 @@ use core::marker::PhantomData;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
+use crate::sync::Spinlock;
 use crate::sync::rcu::{HasRcuHead, RcuReadGuard, call_rcu};
-use crate::sync::spin::Mutex;
 use crate::util::list::{Adapter, Link, ListPtr};
 
 /// The writers' end of a list
@@ -56,7 +56,7 @@ fn lk<A: Adapter>(item: &A::Item) -> *mut Link {
 /// it left (`RcuUnlinked`), and its link is not reused before.
 pub struct RcuList<A: Adapter, P: ListPtr<Target = A::Item> = Arc<<A as Adapter>::Item>> {
     head: AtomicPtr<Link>,
-    ends: Mutex<Ends>,
+    ends: Spinlock<Ends>,
     _owns: PhantomData<(P, fn() -> A)>,
 }
 
@@ -83,7 +83,7 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> RcuList<A, P> {
     pub const fn new() -> Self {
         Self {
             head: AtomicPtr::new(null_mut()),
-            ends: Mutex::new(Ends {
+            ends: Spinlock::new(Ends {
                 tail: null_mut(),
                 len: 0,
             }),

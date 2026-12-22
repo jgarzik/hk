@@ -139,7 +139,7 @@ extern "C" fn kernel_thread_start() {
 
 /// Called after context switch to a new kernel thread to release scheduler lock
 extern "C" fn finish_context_switch() {
-    crate::task::percpu::finish_context_switch();
+    crate::task::sched::finish_context_switch();
 }
 
 /// Called when a kernel thread returns (should not normally happen)
@@ -174,7 +174,7 @@ pub extern "C" fn clone_child_entry() -> ! {
         // Out through the child's pt_regs (ret_to_user masks DAIF)
         "b ret_to_user",
         finish_switch = sym finish_context_switch,
-        write_child_tid = sym crate::task::percpu::write_child_tid_if_needed,
+        write_child_tid = sym crate::task::sched::write_child_tid_if_needed,
         exit_work = sym ret_from_fork,
     );
 }
@@ -193,7 +193,7 @@ extern "C" fn ret_from_fork(regs: &crate::arch::UserFrame) {
 /// - `old_ctx` must point to valid, writable memory for storing the current context
 /// - `new_ctx` must point to a valid, previously saved context
 /// - `new_kstack` should be the new kernel stack top (informational on aarch64)
-/// - the next task's TTBR0 is loaded (`mm::tlb::switch_mm`)
+/// - the next task's TTBR0 is loaded (`mm::pgtable::tlb::switch_mm`)
 /// - Interrupts should be disabled during the switch
 /// - `next_tls` is the next task's user TLS register value
 pub unsafe fn context_switch(

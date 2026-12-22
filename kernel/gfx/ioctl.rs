@@ -67,37 +67,58 @@ pub const GFX_CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
 // Connector status
 pub const GFX_MODE_CONNECTED: u32 = 1;
 pub const GFX_MODE_DISCONNECTED: u32 = 2;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_UNKNOWNCONNECTION: u32 = 3;
 
 // Connector types (names match Linux DRM header for ABI compatibility)
 #[expect(non_upper_case_globals)]
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_Unknown: u32 = 0;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_VGA: u32 = 1;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_DVII: u32 = 2;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_DVID: u32 = 3;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_DVIA: u32 = 4;
 #[expect(non_upper_case_globals)]
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_Composite: u32 = 5;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_SVIDEO: u32 = 6;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_LVDS: u32 = 7;
 #[expect(non_upper_case_globals)]
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_Component: u32 = 8;
 #[expect(non_upper_case_globals)]
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_9PinDIN: u32 = 9;
 #[expect(non_upper_case_globals)]
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_DisplayPort: u32 = 10;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_HDMIA: u32 = 11;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_HDMIB: u32 = 12;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_TV: u32 = 13;
 #[expect(non_upper_case_globals)]
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_CONNECTOR_eDP: u32 = 14;
 pub const GFX_MODE_CONNECTOR_VIRTUAL: u32 = 15;
 
 // Encoder types
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_ENCODER_NONE: u32 = 0;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_ENCODER_DAC: u32 = 1;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_ENCODER_TMDS: u32 = 2;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_ENCODER_LVDS: u32 = 3;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const GFX_MODE_ENCODER_TVDAC: u32 = 4;
 pub const GFX_MODE_ENCODER_VIRTUAL: u32 = 5;
 

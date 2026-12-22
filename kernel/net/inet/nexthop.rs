@@ -3,7 +3,7 @@
 //!
 //! Per network namespace, nexthop objects live in an RCU-readable list sorted
 //! by ascending `id` (`NhTable`), mutated only under RTNL. Each `Nexthop`
-//! holds an `RwLock<Arc<NhKind>>` (strict leaf lock, never held across
+//! holds an `SpinRwLock<Arc<NhKind>>` (strict leaf lock, never held across
 //! allocations or other locks) so `NLM_F_REPLACE` atomically updates the
 //! nexthop definition seen by referencing groups and FIB routes.
 
@@ -16,25 +16,19 @@ use core::sync::atomic::{
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
-use crate::net::inet::fib::{
-    self, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RTNH_F_ONLINK, RouteType,
-};
-use crate::net::inet::ifaddr::{RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE};
+use crate::net::inet::fib;
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::route::NhExceptions;
-use crate::net::ipv4::Ipv4Addr;
 use crate::net::netlink::{NlInfo, rtnetlink};
 use crate::net::rtnl::RtnlGuard;
+use crate::net::uapi::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RTNH_F_ONLINK, RouteType};
+use crate::net::uapi::{RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE};
+use crate::sync::SpinRwLock;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
-use crate::sync::spin::RwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList};
-
-/// Address families used by nexthop objects.
-pub const AF_UNSPEC: u8 = 0;
-pub const AF_INET: u8 = 2;
-pub const AF_INET6: u8 = 10;
 
 /// Nexthop group types (Linux `NEXTHOP_GRP_TYPE_*`).
 pub const NEXTHOP_GRP_TYPE_MPATH: u16 = 0;
@@ -61,7 +55,6 @@ pub struct NhGroupMember {
 /// A multipath nexthop group.
 pub struct NhGroup {
     pub members: Vec<NhGroupMember>,
-    pub total_weight: u64,
 }
 
 /// Payload of a [`Nexthop`] object (swapped atomically on `NLM_F_REPLACE`).
@@ -115,10 +108,10 @@ impl NhGroup {
 /// The neighbour entry of `gw` on `dev` is usable, or there is none yet
 /// (Linux ipv4_good_nh)
 fn gw_good(dev: &Arc<NetDevice>, gw: Option<Ipv4Addr>) -> bool {
-    let key = crate::net::neigh::key4(gw.unwrap_or_default());
-    crate::net::arp::arp_tbl_get()
+    let key = crate::net::core::neigh::key4(gw.unwrap_or_default());
+    crate::net::inet::arp::arp_tbl_get()
         .and_then(|t| t.lookup(dev, &key))
-        .is_none_or(|n| n.state() & crate::net::neigh::nud::VALID != 0)
+        .is_none_or(|n| n.state() & crate::net::core::neigh::nud::VALID != 0)
 }
 
 /// The 31-bit hashes divided among nexthops by weight (Linux
@@ -173,7 +166,7 @@ pub struct Nexthop {
     flags: AtomicU32,
     dead: AtomicBool,
     /// Current definition; leaf lock (only held to clone or swap the `Arc`).
-    inner: RwLock<Arc<NhKind>>,
+    inner: SpinRwLock<Arc<NhKind>>,
     link: Link,
     rcu: RcuHead,
 }
@@ -411,7 +404,6 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
         members
             .try_reserve_exact(specs.len())
             .map_err(|_| KernelError::OutOfMemory)?;
-        let mut total_weight: u64 = 0;
         for (idx, &(mid, weight)) in specs.iter().enumerate() {
             if mid == 0 || weight == 0 {
                 return Err(KernelError::InvalidArgument);
@@ -427,15 +419,9 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
             if member.is_blackhole() && specs.len() > 1 {
                 return Err(KernelError::InvalidArgument);
             }
-            total_weight = total_weight
-                .checked_add(u64::from(weight))
-                .ok_or(KernelError::InvalidArgument)?;
             members.push(NhGroupMember { nh: member, weight });
         }
-        return Ok(NhKind::Group(NhGroup {
-            members,
-            total_weight,
-        }));
+        return Ok(NhKind::Group(NhGroup { members }));
     }
 
     if cfg.blackhole {
@@ -473,7 +459,7 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
             }
             RT_SCOPE_LINK
         } else {
-            let main = fib::RT_TABLE_MAIN;
+            let main = crate::net::uapi::RT_TABLE_MAIN;
             fib::fib_check_nh_gw_for_dev(net, oif, gw, main, RT_SCOPE_UNIVERSE, cfg.flags)?.1
         }
     } else {
@@ -573,7 +559,7 @@ pub fn nexthop_add(
         protocol: AtomicU8::new(cfg.protocol),
         flags: AtomicU32::new(cfg.flags),
         dead: AtomicBool::new(false),
-        inner: RwLock::new(new_kind),
+        inner: SpinRwLock::new(new_kind),
         link: Link::new(),
         rcu: RcuHead::new(),
     })?;
@@ -648,21 +634,14 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
             continue;
         };
         let mut remaining: Vec<NhGroupMember> = Vec::new();
-        let mut total_weight: u64 = 0;
         for m in &grp.members {
-            if m.nh.id != id {
-                total_weight += u64::from(m.weight);
-                if remaining.try_reserve(1).is_ok() {
-                    remaining.push(m.clone());
-                }
+            if m.nh.id != id && remaining.try_reserve(1).is_ok() {
+                remaining.push(m.clone());
             }
         }
         if remaining.is_empty() {
             remove_nexthop(rtnl, net, &grp_nh, NlInfo::default());
-        } else if let Ok(updated) = try_arc(NhKind::Group(NhGroup {
-            members: remaining,
-            total_weight,
-        })) {
+        } else if let Ok(updated) = try_arc(NhKind::Group(NhGroup { members: remaining })) {
             // Drop the previous Arc<NhKind> outside the leaf spinlock.
             let old = core::mem::replace(&mut *grp_nh.inner.write(), updated);
             drop(old);

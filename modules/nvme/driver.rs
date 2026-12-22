@@ -6,31 +6,28 @@
 //! `PciDev::alloc_irq_vectors`, and registers each active namespace as a
 //! `blk-mq` gendisk (`nvme<ctrl>n<nsid>`).
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{
     DmaBox, DmaDirection, DmaMapping, DmaRing, IoMem, IoRemap, dma_max_mapping_size, phys_to_virt,
 };
-use hk_mod::drv_abi::{
-    HK_MQ_FAILED, HK_MQ_RESOURCE, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice, HkDriverOps,
-    HkMqOps, HkQueueLimits, WriteCache,
-};
+use hk_mod::drv_abi::{HkBioSeg, HkQueueLimits, WriteCache};
 use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEM, ETIMEDOUT, ModResult};
 use hk_mod::gendisk::{
-    BioOp, BioRef, BlkMqHandle, DiskRegistration, SECTOR_SHIFT, register_blkdev, unregister_blkdev,
+    BioListRef, BioOp, BioRef, BlkMqHandle, DiskConfig, DiskRegistration, MqOps, MqQueued,
+    SECTOR_SHIFT, register_blkdev, unregister_blkdev,
 };
 use hk_mod::irq::IrqReturn;
-use hk_mod::pci::{PCI_IRQ_ALL_TYPES, PciDev, PciDriver, PciId, PciIrqHandler, PciIrqVectors};
+use hk_mod::pci::{
+    PCI_IRQ_ALL_TYPES, PciDev, PciDriver, PciDriverOps, PciId, PciIrqHandler, PciIrqVectors,
+};
 use hk_mod::sync::{Completion, Ida, IrqSpinlock, ModuleOwner, SleepMutex, poll_timeout};
-use hk_mod::{nr_cpu_ids, printkln, try_arc, try_box, try_to_vec, try_vec};
+use hk_mod::{nr_cpu_ids, printkln, try_arc, try_to_vec, try_vec};
 
 use crate::PCI_CLASS_STORAGE_NVME;
 use crate::proto::{
@@ -66,6 +63,7 @@ const DONE_NONE: u16 = u16::MAX;
 const CLASS_ADMIN_CMD: u32 = 0;
 const CLASS_ADMIN_STATE: u32 = 1;
 const CLASS_IO_QUEUE: u32 = 2;
+const CLASS_TEARDOWN: u32 = 3;
 
 // ============================================================================
 // BAR0 MMIO helpers
@@ -576,9 +574,7 @@ impl NvmeIoQueue {
         }
     }
 
-    /// # Safety
-    /// `done` must be the `*mut HkBioList` passed to `HkMqOps::complete`.
-    unsafe fn drain_ns_done(&self, ns_idx: u16, done: *mut HkBioList) {
+    fn drain_ns_done(&self, ns_idx: u16, done: &mut BioListRef) {
         let mut g = self.inner.lock();
         let g = &mut *g;
         let idx = usize::from(ns_idx);
@@ -608,16 +604,15 @@ impl NvmeIoQueue {
             if let Some(mut bio) = bio_opt {
                 if let Some(b) = bounce_opt {
                     if bio.op() == BioOp::Read && status.is_ok() {
-                        let n = bio.rq_nr_segs().min(g.segs_scratch.len());
-                        let got = bio.rq_fill_segs(&mut g.segs_scratch[..n]);
+                        let n = bio.nr_segs().min(g.segs_scratch.len());
+                        let got = bio.fill_segs(&mut g.segs_scratch[..n]);
                         b.copy_to_segs(&g.segs_scratch[..got]);
                     }
                     g.bounce_pool.push(b);
                 }
                 bio.set_status(status);
                 g.free_tags.push(tag);
-                // SAFETY: caller contract.
-                unsafe { bio.push_to_list(done) };
+                done.push(bio);
             } else {
                 if let Some(b) = bounce_opt {
                     g.bounce_pool.push(b);
@@ -676,11 +671,11 @@ impl IoQueueInner {
             return Ok(());
         }
 
-        let n = bio.rq_nr_segs();
+        let n = bio.nr_segs();
         if n == 0 || n > self.segs_scratch.len() {
             return Err((bio, Some(EIO)));
         }
-        let got = bio.rq_fill_segs(&mut self.segs_scratch[..n]);
+        let got = bio.fill_segs(&mut self.segs_scratch[..n]);
         if got != n {
             return Err((bio, Some(EIO)));
         }
@@ -877,7 +872,7 @@ impl IoQueueInner {
 }
 
 // ============================================================================
-// blk-mq trampolines
+// blk-mq ops
 // ============================================================================
 
 struct NvmeMqCtx {
@@ -888,57 +883,30 @@ struct NvmeMqCtx {
     max_xfer_bytes: usize,
 }
 
-/// # Safety
-/// Kernel blk-mq calls under hctx `IrqSpinlock` with `ctx` = `Box<NvmeMqCtx>`.
-unsafe extern "C" fn nvme_mq_queue_rq(ctx: *mut c_void, bio: *mut HkBio, err_out: *mut i32) -> i32 {
-    // SAFETY: `ctx` points to live `NvmeMqCtx`.
-    let c = unsafe { &*ctx.cast::<NvmeMqCtx>() };
-    // SAFETY: kernel transfers `bio` ownership; on Resource/Failed we reclaim via `into_raw`.
-    let bio_ref = unsafe { BioRef::from_raw(bio) };
-    match c
-        .ioq
-        .queue_rq(bio_ref, c.ns_idx, c.nsid, c.lbads, c.max_xfer_bytes)
-    {
-        Ok(()) => HK_MQ_STARTED,
-        // The controller queue serves every namespace: what it lacks may
-        // be held by requests of another disk
-        Err((b, None)) => {
-            let _ = b.into_raw();
-            HK_MQ_RESOURCE
-        }
-        Err((b, Some(e))) => {
-            let _ = b.into_raw();
-            if !err_out.is_null() {
-                // SAFETY: caller contract.
-                unsafe { *err_out = e };
-            }
-            HK_MQ_FAILED
+impl MqOps for NvmeMqCtx {
+    fn depth(&self) -> usize {
+        self.ioq.depth()
+    }
+
+    fn queue_rq(&mut self, bio: BioRef) -> MqQueued {
+        match self
+            .ioq
+            .queue_rq(bio, self.ns_idx, self.nsid, self.lbads, self.max_xfer_bytes)
+        {
+            Ok(()) => MqQueued::Started,
+            // The controller queue serves every namespace: what it lacks may
+            // be held by requests of another disk
+            Err((b, None)) => MqQueued::Resource(b),
+            Err((b, Some(e))) => MqQueued::Failed(b, e),
         }
     }
-}
 
-/// # Safety
-/// Kernel blk-mq calls under hctx `IrqSpinlock` with `ctx` = `Box<NvmeMqCtx>`.
-unsafe extern "C" fn nvme_mq_commit(ctx: *mut c_void) {
-    // SAFETY: `ctx` points to live `NvmeMqCtx`.
-    unsafe { &*ctx.cast::<NvmeMqCtx>() }.ioq.commit();
-}
+    fn commit(&mut self) {
+        self.ioq.commit();
+    }
 
-/// # Safety
-/// Kernel blk-mq calls under hctx `IrqSpinlock` with `ctx` = `Box<NvmeMqCtx>`.
-unsafe extern "C" fn nvme_mq_complete(ctx: *mut c_void, done: *mut HkBioList) {
-    // SAFETY: `ctx` points to live `NvmeMqCtx`; `done` is valid per caller contract.
-    let c = unsafe { &*ctx.cast::<NvmeMqCtx>() };
-    // SAFETY: caller contract.
-    unsafe { c.ioq.drain_ns_done(c.ns_idx, done) };
-}
-
-/// # Safety
-/// `ctx` came from `Box::into_raw(NvmeMqCtx)`.
-unsafe extern "C" fn nvme_mq_drop(ctx: *mut c_void) {
-    if !ctx.is_null() {
-        // SAFETY: transfers ownership back to drop `NvmeMqCtx`.
-        unsafe { drop(Box::from_raw(ctx.cast::<NvmeMqCtx>())) };
+    fn complete(&mut self, done: &mut BioListRef) {
+        self.ioq.drain_ns_done(self.ns_idx, done);
     }
 }
 
@@ -953,36 +921,31 @@ struct NvmeGlobals {
     owner: ModuleOwner,
 }
 
-static GLOBALS: AtomicPtr<NvmeGlobals> = AtomicPtr::new(core::ptr::null_mut());
-static PCI_DRIVER: AtomicPtr<PciDriver> = AtomicPtr::new(core::ptr::null_mut());
-
-fn globals() -> Option<&'static NvmeGlobals> {
-    let p = GLOBALS.load(Ordering::Acquire);
-    if p.is_null() {
-        None
-    } else {
-        // SAFETY: `GLOBALS` lives for the module's lifetime.
-        Some(unsafe { &*p })
+impl Drop for NvmeGlobals {
+    fn drop(&mut self) {
+        unregister_blkdev(self.major, "nvme");
     }
 }
 
-struct CtrlId(u32);
+struct CtrlId {
+    id: u32,
+    globals: Arc<NvmeGlobals>,
+}
 
 impl Drop for CtrlId {
     fn drop(&mut self) {
-        if let Some(g) = globals() {
-            g.ctrl_ida.free(self.0);
-        }
+        self.globals.ctrl_ida.free(self.id);
     }
 }
 
-struct MinorSlot(u32);
+struct MinorSlot {
+    id: u32,
+    globals: Arc<NvmeGlobals>,
+}
 
 impl Drop for MinorSlot {
     fn drop(&mut self) {
-        if let Some(g) = globals() {
-            g.minor_ida.free(self.0);
-        }
+        self.globals.minor_ida.free(self.id);
     }
 }
 
@@ -992,19 +955,18 @@ struct BoundNamespace {
     disk: Option<DiskRegistration>,
 }
 
-/// Driver-private state for one bound NVMe PCIe controller.
+/// Active driver-private state for one bound NVMe PCIe controller.
 ///
 /// # Invariants
-/// - `_dev_ref` keeps `pci_dev` live for the entire teardown sequence.
+/// - `pci_dev` owns the PCI `DeviceRef` for the entire teardown sequence.
 /// - `teardown()` always runs in strict order: delete gendisks (drains I/O) ->
 ///   release `BlkMqHandle`s -> delete I/O SQs/CQs via Admin Queue -> `CC.SHN`
 ///   normal shutdown (`CSTS.SHST == 0b10`) -> disable controller (`CC.EN = 0`) ->
 ///   drop IRQ handlers & vectors -> drop DMA rings -> unmap BAR0 -> disable PCI.
-struct BoundNvme {
+struct NvmeActive {
     ctrl_id: CtrlId,
     bus_id: String,
     pci_dev: PciDev,
-    _dev_ref: DeviceRef,
     torn_down: AtomicBool,
     namespaces: Vec<BoundNamespace>,
     irq_handlers: Vec<PciIrqHandler>,
@@ -1016,12 +978,10 @@ struct BoundNvme {
     cap_timeout_ms: u64,
 }
 
-// SAFETY: driver core serializes `remove`/`shutdown`; internal fields are `Send + Sync`.
-unsafe impl Send for BoundNvme {}
-// SAFETY: same as Send.
-unsafe impl Sync for BoundNvme {}
+/// Bound NVMe controller; `teardown` runs at most once across remove, shutdown, or drop.
+struct BoundNvme(SleepMutex<Option<NvmeActive>>);
 
-impl BoundNvme {
+impl NvmeActive {
     #[inline(never)]
     fn teardown(&mut self) {
         if self.torn_down.swap(true, Ordering::AcqRel) {
@@ -1074,7 +1034,7 @@ impl BoundNvme {
             let dis_ok = disable_ctrl(io, self.cap_timeout_ms).is_ok();
             halted = shn_ok || dis_ok;
             if !shn_ok {
-                printkln!("nvme{}: normal shutdown timed out", self.ctrl_id.0);
+                printkln!("nvme{}: normal shutdown timed out", self.ctrl_id.id);
             }
         }
 
@@ -1100,11 +1060,24 @@ impl BoundNvme {
 
         printkln!(
             "nvme{} ({}): removed (admin_irqs={}, io_irqs={})",
-            self.ctrl_id.0,
+            self.ctrl_id.id,
             self.bus_id,
             admin_irqs,
             io_irqs
         );
+    }
+}
+
+impl Drop for NvmeActive {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+impl BoundNvme {
+    fn teardown(&self) {
+        let active = self.0.lock().take();
+        drop(active);
     }
 }
 
@@ -1157,40 +1130,20 @@ fn build_ns_mq(
     lbads: u8,
     max_xfer_bytes: usize,
 ) -> ModResult<Arc<BlkMqHandle>> {
-    let mut hw_ops: Vec<HkMqOps> = Vec::new();
-    hw_ops
+    let mut hw_queues: Vec<NvmeMqCtx> = Vec::new();
+    hw_queues
         .try_reserve_exact(io_queues.len())
         .map_err(|_| ENOMEM)?;
     for ioq in io_queues {
-        let ctx = try_box(NvmeMqCtx {
+        hw_queues.push(NvmeMqCtx {
             ioq: Arc::clone(ioq),
             ns_idx,
             nsid,
             lbads,
             max_xfer_bytes,
         });
-        let ctx = match ctx {
-            Ok(b) => b,
-            Err(e) => {
-                for op in hw_ops.drain(..) {
-                    // SAFETY: `op.ctx` came from `Box::into_raw(NvmeMqCtx)`.
-                    unsafe { nvme_mq_drop(op.ctx) };
-                }
-                return Err(e);
-            }
-        };
-        hw_ops.push(HkMqOps {
-            ctx: Box::into_raw(ctx).cast::<c_void>(),
-            queue_rq: nvme_mq_queue_rq,
-            commit: nvme_mq_commit,
-            complete: nvme_mq_complete,
-            depth: ioq.depth(),
-            drop_ctx: Some(nvme_mq_drop),
-        });
     }
-    // SAFETY: `hw_ops` callbacks match `NvmeMqCtx`; `hk_blkmq_create` takes
-    // ownership of `ctx` and invokes `nvme_mq_drop` on error or release.
-    let mq = unsafe { BlkMqHandle::create_raw(&hw_ops, &[]) }?;
+    let mq = BlkMqHandle::create(hw_queues, Vec::new())?;
     try_arc(mq)
 }
 
@@ -1296,12 +1249,8 @@ fn wire_io_irqs(
 }
 
 #[inline(never)]
-fn nvme_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundNvme>> {
-    let g = globals().ok_or(ENODEV)?;
-    // SAFETY: `dev` is a live PCI `HkDevice` for the duration of `probe`.
-    let dev_ref = unsafe { DeviceRef::from_borrowed_raw(dev) }.ok_or(ENODEV)?;
-    // SAFETY: `dev_ref` keeps `dev` alive for the lifetime of `BoundNvme`.
-    let pci_dev = unsafe { PciDev::from_raw(dev_ref.as_ptr()) };
+fn nvme_probe_inner(g: &Arc<NvmeGlobals>, pci_dev: &PciDev) -> ModResult<BoundNvme> {
+    let slot = SleepMutex::try_new(None, CLASS_TEARDOWN)?;
     let bus_id = pci_dev.bus_id();
 
     if !pci_dev.bar_is_mmio(0) {
@@ -1350,12 +1299,14 @@ fn nvme_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundNvme>> {
     let ver = Version(io.read32(REG_VS));
     let timeout_ms = cap.timeout_ms();
 
-    let ctrl_id = CtrlId(g.ctrl_ida.alloc());
-    let mut bound = try_box(BoundNvme {
+    let ctrl_id = CtrlId {
+        id: g.ctrl_ida.alloc(),
+        globals: Arc::clone(g),
+    };
+    let mut bound = NvmeActive {
         ctrl_id,
         bus_id,
-        pci_dev,
-        _dev_ref: dev_ref,
+        pci_dev: pci_dev.clone(),
         torn_down: AtomicBool::new(false),
         namespaces: Vec::new(),
         irq_handlers: Vec::new(),
@@ -1365,7 +1316,7 @@ fn nvme_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundNvme>> {
         admin: None,
         bar: Some(bar),
         cap_timeout_ms: timeout_ms,
-    })?;
+    };
 
     // 1. Reset controller (`CC.EN = 0`, wait `CSTS.RDY == 0`).
     disable_ctrl(io, timeout_ms)?;
@@ -1474,7 +1425,7 @@ fn nvme_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundNvme>> {
         if ns_info.metadata_size != 0 || ns_info.logical_block_size > PRP_PAGE_SIZE as u32 {
             printkln!(
                 "nvme{}n{}: skipping unsupported format (lbs={}, ms={})",
-                bound.ctrl_id.0,
+                bound.ctrl_id.id,
                 nsid,
                 ns_info.logical_block_size,
                 ns_info.metadata_size
@@ -1517,10 +1468,13 @@ fn nvme_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundNvme>> {
         .map_err(|_| ENOMEM)?;
 
     for ((nsid, ns_info), mq) in pending_ns.into_iter().zip(mqs) {
-        let minor_slot = MinorSlot(g.minor_ida.alloc());
-        let first_minor = u16::try_from(minor_slot.0.saturating_mul(u32::from(NVME_MINORS)))
+        let minor_slot = MinorSlot {
+            id: g.minor_ida.alloc(),
+            globals: Arc::clone(g),
+        };
+        let first_minor = u16::try_from(minor_slot.id.saturating_mul(u32::from(NVME_MINORS)))
             .map_err(|_| ENOMEM)?;
-        let name = format!("nvme{}n{}", bound.ctrl_id.0, nsid);
+        let name = format!("nvme{}n{}", bound.ctrl_id.id, nsid);
         let lbs = ns_info.logical_block_size;
         let lbs_sectors = lbs >> SECTOR_SHIFT;
         let aligned_sectors = (max_hw_sectors / lbs_sectors) * lbs_sectors;
@@ -1539,27 +1493,23 @@ fn nvme_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundNvme>> {
             nowait: true,
             _pad: [0; 2],
         };
-        // SAFETY: `mq` stays alive in `BoundNamespace` until after `disk.del()`.
-        let disk = unsafe {
-            DiskRegistration::add_mq_raw(
-                g.major,
-                first_minor,
-                NVME_MINORS,
-                &name,
-                ns_info.sectors_512,
-                limits,
-                if vwc {
-                    WriteCache::Back
-                } else {
-                    WriteCache::Through
-                },
-                ns_info.read_only,
-                Some(&bound._dev_ref),
-                Some(&g.owner),
-                &mq,
-                None,
-            )
-        }?;
+        let cfg = DiskConfig {
+            major: g.major,
+            first_minor,
+            minors: NVME_MINORS,
+            name: &name,
+            sectors: ns_info.sectors_512,
+            limits,
+            cache: if vwc {
+                WriteCache::Back
+            } else {
+                WriteCache::Through
+            },
+            read_only: ns_info.read_only,
+            parent: Some(bound.pci_dev.as_device()),
+            owner: Some(&g.owner),
+        };
+        let disk = DiskRegistration::add_mq(&cfg, &mq)?;
         printkln!(
             "nvme: registered /dev/{} ({} sectors, lbs={} B, ro={}, vwc={})",
             name,
@@ -1577,7 +1527,7 @@ fn nvme_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundNvme>> {
 
     printkln!(
         "nvme{} ({}): NVMe {}.{}.{} model=\"{}\" sn=\"{}\" queues={} irq={:?}({} vecs) ns={}",
-        bound.ctrl_id.0,
+        bound.ctrl_id.id,
         bound.bus_id,
         ver.major(),
         ver.minor(),
@@ -1590,150 +1540,69 @@ fn nvme_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundNvme>> {
         bound.namespaces.len(),
     );
 
-    Ok(bound)
+    *slot.lock() = Some(bound);
+    Ok(BoundNvme(slot))
 }
 
-/// # Safety
-/// - Invoked by the PCI bus core during device bind.
-/// - `dev` must be a live PCI `HkDevice` pointer for the duration of the call.
-/// - `bound_out` must be a valid writable pointer.
-unsafe extern "C" fn nvme_probe(
-    _ctx: *mut c_void,
-    dev: *const HkDevice,
-    bound_out: *mut *mut c_void,
-) -> i32 {
-    if dev.is_null() || bound_out.is_null() {
-        return EINVAL;
-    }
-    match nvme_probe_inner(dev) {
-        Ok(b) => {
-            // SAFETY: `bound_out` is non-null and writable per caller contract.
-            unsafe { *bound_out = Box::into_raw(b).cast::<c_void>() };
-            0
-        }
-        Err(e) => e,
-    }
+struct NvmeDriver {
+    globals: Arc<NvmeGlobals>,
 }
 
-/// # Safety
-/// - Invoked by the PCI bus core on unbind / `rmmod nvme`.
-/// - `bound` must be null or a pointer previously stored via `nvme_probe`.
-unsafe extern "C" fn nvme_remove(bound: *mut c_void) {
-    if !bound.is_null() {
-        // SAFETY: `bound` is a live `BoundNvme` exclusively unbinding.
-        unsafe { &mut *bound.cast::<BoundNvme>() }.teardown();
+impl PciDriverOps for NvmeDriver {
+    type Bound = BoundNvme;
+
+    fn probe(&self, dev: &PciDev) -> ModResult<BoundNvme> {
+        nvme_probe_inner(&self.globals, dev)
+    }
+
+    fn remove(&self, bound: &BoundNvme) {
+        bound.teardown();
+    }
+
+    fn shutdown(&self, bound: &BoundNvme) {
+        bound.teardown();
     }
 }
 
-/// # Safety
-/// - Invoked by the PCI bus core on system shutdown.
-/// - `bound` must be null or a pointer previously stored via `nvme_probe`.
-unsafe extern "C" fn nvme_shutdown(bound: *mut c_void) {
-    if !bound.is_null() {
-        // SAFETY: `bound` is a live `BoundNvme`.
-        unsafe { &mut *bound.cast::<BoundNvme>() }.teardown();
-    }
+struct NvmeMod {
+    drv: Option<PciDriver>,
 }
 
-/// # Safety
-/// - Invoked at most once when the driver core drops `bound`.
-/// - `bound` must be null or a pointer previously stored via `nvme_probe`.
-unsafe extern "C" fn nvme_drop_bound(bound: *mut c_void) {
-    if !bound.is_null() {
-        // SAFETY: `bound` came from `Box::into_raw`.
-        unsafe { drop(Box::from_raw(bound.cast::<BoundNvme>())) };
+impl Drop for NvmeMod {
+    fn drop(&mut self) {
+        drop(self.drv.take());
+        printkln!("nvme: unloaded");
     }
 }
 
 static NVME_IDS: [PciId; 1] = [PciId::class(PCI_CLASS_STORAGE_NVME, 0xFF_FFFF)];
 
-extern "C" fn nvme_init() -> i32 {
+fn nvme_init() -> ModResult<NvmeMod> {
     let major =
-        match register_blkdev(NVME_BLOCK_MAJOR, "nvme").or_else(|_| register_blkdev(0, "nvme")) {
-            Ok(m) => m,
-            Err(e) => return e,
-        };
+        register_blkdev(NVME_BLOCK_MAJOR, "nvme").or_else(|_| register_blkdev(0, "nvme"))?;
     let ctrl_ida = match Ida::try_new() {
         Ok(i) => i,
         Err(e) => {
             unregister_blkdev(major, "nvme");
-            return e;
+            return Err(e);
         }
     };
     let minor_ida = match Ida::try_new() {
         Ok(i) => i,
         Err(e) => {
             unregister_blkdev(major, "nvme");
-            return e;
+            return Err(e);
         }
     };
-    let owner = ModuleOwner::capture();
-    let g = match try_box(NvmeGlobals {
+    // `NvmeGlobals::drop` unregisters `major` on any subsequent error or unload.
+    let globals = try_arc(NvmeGlobals {
         major,
         ctrl_ida,
         minor_ida,
-        owner,
-    }) {
-        Ok(b) => b,
-        Err(e) => {
-            unregister_blkdev(major, "nvme");
-            return e;
-        }
-    };
-    let g_ptr = Box::into_raw(g);
-    GLOBALS.store(g_ptr, Ordering::Release);
-
-    let ops = HkDriverOps {
-        ctx: core::ptr::null_mut(),
-        probe: nvme_probe,
-        remove: Some(nvme_remove),
-        shutdown: Some(nvme_shutdown),
-        drop_bound: Some(nvme_drop_bound),
-        drop_ctx: None,
-    };
-    // SAFETY: `NVME_IDS` is static; callbacks remain valid until `nvme_exit`.
-    let drv = match unsafe { PciDriver::register_raw("nvme", Some("nvme"), &NVME_IDS, ops) } {
-        Ok(d) => d,
-        Err(e) => {
-            let p = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
-            if !p.is_null() {
-                // SAFETY: `p` came from `Box::into_raw` above.
-                let b = unsafe { Box::from_raw(p) };
-                unregister_blkdev(b.major, "nvme");
-            }
-            return e;
-        }
-    };
-    let boxed = match try_box(drv) {
-        Ok(b) => b,
-        Err(e) => {
-            let p = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
-            if !p.is_null() {
-                // SAFETY: `p` came from `Box::into_raw` above.
-                let b = unsafe { Box::from_raw(p) };
-                unregister_blkdev(b.major, "nvme");
-            }
-            return e;
-        }
-    };
-    PCI_DRIVER.store(Box::into_raw(boxed), Ordering::Release);
-    0
-}
-
-extern "C" fn nvme_exit() {
-    let drv_ptr = PCI_DRIVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    if !drv_ptr.is_null() {
-        // SAFETY: `drv_ptr` came from `Box::into_raw` in `nvme_init`; dropping
-        // unregisters the PCI driver and unbinds every controller first.
-        unsafe { drop(Box::from_raw(drv_ptr)) };
-    }
-    let g_ptr = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    if !g_ptr.is_null() {
-        // SAFETY: all controllers are unbound; safe to free globals & major.
-        let g = unsafe { Box::from_raw(g_ptr) };
-        unregister_blkdev(g.major, "nvme");
-    }
-    printkln!("nvme: unloaded");
+        owner: ModuleOwner::capture(),
+    })?;
+    let drv = PciDriver::register("nvme", Some("nvme"), &NVME_IDS, NvmeDriver { globals })?;
+    Ok(NvmeMod { drv: Some(drv) })
 }
 
 hk_mod::define_module! {
@@ -1741,6 +1610,6 @@ hk_mod::define_module! {
     license: "MIT",
     description: "NVMe PCIe block storage host driver",
     alias: "pci:v*d*sv*sd*bc01sc08i02*",
+    state: NvmeMod,
     init: nvme_init,
-    exit: Some(nvme_exit),
 }

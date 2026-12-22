@@ -20,7 +20,7 @@
 //! to the entry: `time::timer::ArcTimer`) and runs in `ktimers/N`; it
 //! only unhashes the entry (Linux tw_timer_handler).
 //!
-//! Locking: `inner` is a `crate::sync::spin::Mutex` in the place of a
+//! Locking: `inner` is a `crate::sync::Spinlock` in the place of a
 //! socket's `TcpSock.lock` slock (thread context only; table and timer
 //! locks may be taken under it). Linux reads and writes the tw fields
 //! with READ_ONCE/WRITE_ONCE and no lock; hk keeps them under `inner`
@@ -30,21 +30,21 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_cyclic;
 use alloc::sync::{Arc, Weak};
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
-use super::cb::{
-    OOW_RATELIMIT, PAWS_WRAP, Seg, SegIn, TIMEWAIT_LEN, TcpCb, TcpState, after, before, flags,
-};
+use super::af_ops::TcpAfOps;
+use super::cb::{OOW_RATELIMIT, PAWS_WRAP, Seg, SegIn, Seq, TIMEWAIT_LEN, TcpCb, TcpState, flags};
 use super::output::Tuple;
 use super::timer::now_ms;
 use crate::net::NetNamespace;
+use crate::net::inet::ipv4::IpParams;
 use crate::net::inet::port::BindInfo;
-use crate::net::ipv4::IpParams;
 use crate::net::mib::{
     LINUX_MIB_PAWS_TW_REJECTED, LINUX_MIB_TCPACKSKIPPEDFINWAIT2, LINUX_MIB_TCPACKSKIPPEDTIMEWAIT,
-    NetMib, TCP_MIB_OUTSEGS,
+    NetMib,
 };
 use crate::net::skb::SkBuff;
+use crate::net::uapi::Family;
 use crate::sync::rcu::RcuPuts;
 use crate::time::timer::ArcTimer;
 use crate::util::list::Link;
@@ -62,9 +62,9 @@ pub struct TwCb {
     /// TIME_WAIT, or an orphan's FIN_WAIT_2 (Linux tw_substate)
     substate: TcpState,
     /// Linux tw_rcv_nxt
-    pub rcv_nxt: u32,
+    pub rcv_nxt: Seq,
     /// Linux tw_snd_nxt (hk's SND.MAX)
-    pub(super) snd_nxt: u32,
+    pub(super) snd_nxt: Seq,
     /// Window offered at entry (Linux tw_rcv_wnd), its scale
     /// (tw_rcv_wscale)
     rcv_wnd: u32,
@@ -75,8 +75,8 @@ pub struct TwCb {
     ts_off: u32,
     pub ts_recent: u32,
     ts_stamp: u64,
-    /// Last out-of-window ACK (Linux tw_last_oow_ack_time)
-    last_oow: Option<u64>,
+    /// Last out-of-window ACK (`u64::MAX` = none; Linux tw_last_oow_ack_time)
+    last_oow: u64,
     /// When 2MSL ends (ms; Linux tw_timer's expiry)
     at: u64,
     /// When TIME_WAIT was entered (ms; Linux tw_entry_stamp)
@@ -88,7 +88,7 @@ pub struct TwCb {
 /// old one sent, and TS.Recent with its age for PAWS
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reuse {
-    pub seq: u32,
+    pub seq: Seq,
     pub ts_recent: u32,
     pub ts_stamp: u64,
 }
@@ -103,7 +103,7 @@ pub enum TwStatus {
     /// A new connection's SYN: a listener may take the tuple over with
     /// this ISN (Linux TCP_SKB_CB(skb)->tcp_tw_isn), else ACK it
     /// (TCP_TW_SYN)
-    Syn(u32),
+    Syn(Seq),
     /// The entry ends (an in-window RST: inet_twsk_deschedule_put)
     Kill,
     /// Reset the sender and end the entry (TCP_TW_RST: data or a SYN
@@ -112,8 +112,8 @@ pub enum TwStatus {
 }
 
 /// Linux tcp_in_window: [seq, end) reaches into [s_win, e_win]
-fn in_window(seq: u32, end: u32, s_win: u32, e_win: u32) -> bool {
-    seq == s_win || (after(end, s_win) && before(seq, e_win)) || (seq == e_win && seq == end)
+fn in_window(seq: Seq, end: Seq, s_win: Seq, e_win: Seq) -> bool {
+    seq == s_win || (end.after(s_win) && seq.before(e_win)) || (seq == e_win && seq == end)
 }
 
 impl TwCb {
@@ -142,7 +142,7 @@ impl TwCb {
             ts_off: c.ts_off,
             ts_recent: c.ts_recent,
             ts_stamp: c.ts_stamp,
-            last_oow: None,
+            last_oow: u64::MAX,
             at: c.clock + timeo,
             entry: c.clock,
         }
@@ -163,8 +163,8 @@ impl TwCb {
 
     /// Past anything the old connection sent, 0 meaning none (Linux
     /// tw_snd_nxt + 65535 + 2)
-    fn next_isn(&self) -> u32 {
-        self.snd_nxt.wrapping_add(65535 + 2).max(1)
+    fn next_isn(&self) -> Seq {
+        Seq::new((self.snd_nxt + (65535 + 2)).raw().max(1))
     }
 
     /// Linux tw_substate
@@ -223,7 +223,7 @@ impl TwCb {
         if s.has(flags::SYN)
             && !s.has(flags::RST | flags::ACK)
             && !paws
-            && (after(s.seq, self.rcv_nxt)
+            && (s.seq.after(self.rcv_nxt)
                 || ts.is_some_and(|v| (self.ts_recent.wrapping_sub(v) as i32) < 0))
         {
             return TwStatus::Syn(self.next_isn());
@@ -258,8 +258,8 @@ impl TwCb {
         now: u64,
         mib: Option<&NetMib>,
     ) -> TwStatus {
-        let end = s.seq.wrapping_add(s.seq_len());
-        let edge = self.rcv_nxt.wrapping_add(self.rcv_wnd);
+        let end = s.seq + s.seq_len();
+        let edge = self.rcv_nxt + self.rcv_wnd;
         if paws || !in_window(s.seq, end, self.rcv_nxt, edge) {
             return if self.oow_limited(s, now, mib, LINUX_MIB_TCPACKSKIPPEDFINWAIT2) {
                 TwStatus::Success
@@ -270,13 +270,13 @@ impl TwCb {
         if s.has(flags::RST) {
             return TwStatus::Kill;
         }
-        if s.has(flags::SYN) && !before(s.seq, self.rcv_nxt) {
+        if s.has(flags::SYN) && s.seq.after_eq(self.rcv_nxt) {
             return TwStatus::Rst;
         }
-        if !s.has(flags::ACK) || !after(end, self.rcv_nxt) || s.seq_len() == 0 {
+        if !s.has(flags::ACK) || end.before_eq(self.rcv_nxt) || s.seq_len() == 0 {
             return TwStatus::Success;
         }
-        if !s.has(flags::FIN) || end != self.rcv_nxt.wrapping_add(1) {
+        if !s.has(flags::FIN) || end != self.rcv_nxt + 1 {
             return TwStatus::Rst;
         }
         self.substate = TcpState::TimeWait;
@@ -297,16 +297,14 @@ impl TwCb {
         if s.seq_len() != 0 && !s.has(flags::SYN) {
             return false;
         }
-        if let Some(t) = self.last_oow
-            && now >= t
-            && now - t < OOW_RATELIMIT
+        if self.last_oow != u64::MAX && now >= self.last_oow && now - self.last_oow < OOW_RATELIMIT
         {
             if let Some(m) = mib {
                 m.net.inc(skipped);
             }
             return true;
         }
-        self.last_oow = Some(now);
+        self.last_oow = now;
         false
     }
 
@@ -331,19 +329,24 @@ impl TwCb {
 
 pub struct TimeWait {
     pub tuple: Tuple,
+    /// Socket address family (`Family::Inet` or `Family::Inet6`; Linux
+    /// `tw_family`, used to filter `/proc/net/tcp` vs `/proc/net/tcp6` and
+    /// `sock_diag`).
+    pub sk_family: Family,
     /// Port owner record for the bind rules (`tw` set)
     pub bind: BindInfo,
     net: Arc<NetNamespace>,
     params: IpParams,
     oif: u32,
-    /// The connection's fields, armed deadline (ms), and `killed` latch
-    inner: Mutex<(TwCb, Option<u64>, bool)>,
+    /// The connection's fields, armed deadline in ms (`u64::MAX` = disarmed),
+    /// and `killed` latch
+    inner: Spinlock<(TwCb, u64, bool)>,
     /// 2MSL (Linux tw_timer)
     timer: ArcTimer<TimeWait>,
     /// Its ehash entry while hashed (a leaf: set before the hand-over,
     /// taken by whoever unhashes it), its bhash owner link (Linux
     /// tw_bind_node), and whether its socket took the port with bind()
-    eh: Mutex<Option<Arc<super::table::Eh>>>,
+    eh: Spinlock<Option<Arc<super::table::Eh>>>,
     pub(super) bind_link: Link,
     pub(super) by_bind: bool,
     /// Counted in its namespace's TIME_WAIT entries (from allocation to
@@ -366,8 +369,10 @@ impl Drop for TimeWait {
 
 impl TimeWait {
     /// Entry for `cb` (already in TIME_WAIT); register with [`start`]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         net: Arc<NetNamespace>,
+        sk_family: Family,
         tuple: Tuple,
         bind: BindInfo,
         by_bind: bool,
@@ -383,14 +388,15 @@ impl TimeWait {
         }
         tn.tw_add();
         let r = try_arc_cyclic(|me| Self {
-            tuple,
+            tuple: tuple.canonical(),
+            sk_family,
             bind,
             net,
             params,
             oif,
-            inner: Mutex::new((cb, None, false)),
+            inner: Spinlock::new((cb, u64::MAX, false)),
             timer: ArcTimer::new(TimeWait::tw_timer),
-            eh: Mutex::new(None),
+            eh: Spinlock::new(None),
             bind_link: Link::new(),
             by_bind,
             counted: AtomicBool::new(true),
@@ -439,6 +445,16 @@ impl TimeWait {
         self.params.mark
     }
 
+    /// Its IPv4 transmit parameters (used by `IPV4_SPECIFIC::send_tw_ack`).
+    pub(super) fn params(&self) -> IpParams {
+        self.params
+    }
+
+    /// Bound output interface index (0 = any).
+    pub(super) fn oif(&self) -> u32 {
+        self.oif
+    }
+
     /// TIME_WAIT or FIN_WAIT2 (/proc/net/tcp: Linux tw_substate)
     pub fn substate(&self) -> TcpState {
         self.inner.lock().0.substate()
@@ -477,25 +493,32 @@ impl TimeWait {
 
     /// Arm the timer for the entry's deadline, or stop it once the
     /// entry is `done` (the timer's reference goes)
-    fn sync(&self, g: &mut (TwCb, Option<u64>, bool), done: bool) {
+    fn sync(&self, g: &mut (TwCb, u64, bool), done: bool) {
         let want = if done || g.2 {
-            None
+            u64::MAX
         } else {
-            Some(g.0.expires())
+            g.0.expires().min(u64::MAX - 1)
         };
-        if want == g.1 && (want.is_none() || self.timer.pending()) {
+        if want == g.1 && (want == u64::MAX || self.timer.pending()) {
             return;
         }
-        match want {
-            Some(at) => {
-                let me = self.me.upgrade().expect("timewait entry alive");
-                self.timer.reset(&me, at.saturating_mul(1_000_000));
-            }
-            None => {
-                self.timer.stop();
-            }
+        if want != u64::MAX {
+            let me = self.me.upgrade().expect("timewait entry alive");
+            self.timer.reset(&me, want.saturating_mul(1_000_000));
+        } else {
+            self.timer.stop();
         }
         g.1 = want;
+    }
+
+    /// Derive the network-layer operations from `(sk_family, tuple.laddr)`
+    /// without storing a 16-byte trait-object fat pointer on every entry.
+    fn af_ops(&self) -> &'static dyn TcpAfOps {
+        match (self.sk_family, self.tuple.laddr.is_v4()) {
+            (Family::Inet | Family::Unspec, _) => &super::af_ops::IPV4_SPECIFIC,
+            (Family::Inet6, true) => &super::af_ops::IPV6_MAPPED,
+            (Family::Inet6, false) => &super::af_ops::IPV6_SPECIFIC,
+        }
     }
 
     /// A segment for this tuple (header in `skb.tcp`; Linux tcp_v4_rcv's
@@ -519,10 +542,10 @@ impl TimeWait {
             }
             TwStatus::Rst => {
                 drop(g);
-                // Linux do_time_wait's TCP_TW_RST: tcp_v4_send_reset,
-                // inet_twsk_deschedule_put
+                // Linux do_time_wait's TCP_TW_RST: tcp_v4_send_reset /
+                // tcp_v6_send_reset, inet_twsk_deschedule_put
                 if let Some(r) = super::output::reset_for(&s) {
-                    super::send_reset(&self.net, &self.tuple, &r, &skb);
+                    self.af_ops().send_reset(&self.net, &self.tuple, &r, &skb);
                 }
                 self.kill();
             }
@@ -544,10 +567,9 @@ impl TimeWait {
         self.send_ack(&h);
     }
 
-    /// Transmit `h` (Linux tcp_v4_send_ack: an skb of its own, GFP_ATOMIC)
+    /// Transmit `h` (Linux tcp_v4_send_ack / tcp_v6_send_ack)
     fn send_ack(&self, h: &Seg) {
-        super::xmit(&self.net, &self.tuple, h, self.params, self.oif);
-        self.net.mib.tcp.inc(TCP_MIB_OUTSEGS);
+        self.af_ops().send_tw_ack(self, h);
     }
 }
 

@@ -22,7 +22,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::uaccess::{UserPtr, copy_val_from_user, get_user, put_user};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
@@ -37,7 +37,7 @@ use ring::{AIO_RING_FOPS, AioRing, ring_size};
 
 /// Events asked for by every live context (Linux aio_nr under
 /// aio_nr_lock: system-wide by definition)
-static AIO_NR: Mutex<u64> = Mutex::new(0);
+static AIO_NR: Spinlock<u64> = Spinlock::new(0);
 /// Most events all contexts may ask for (Linux aio_max_nr)
 static AIO_MAX_NR: AtomicU64 = AtomicU64::new(0x10000);
 
@@ -93,7 +93,7 @@ pub static AIO_CTLS: &[crate::sysctl::Ctl] = &[
 /// An address space's AIO contexts by id (Linux kioctx_table): a spin
 /// leaf, thread context; taken under the mmap_lock by mremap
 pub struct IoctxTable {
-    slots: Mutex<Vec<Option<Arc<Kioctx>>>>,
+    slots: Spinlock<Vec<Option<Arc<Kioctx>>>>,
 }
 
 impl Default for IoctxTable {
@@ -105,7 +105,7 @@ impl Default for IoctxTable {
 impl IoctxTable {
     pub const fn new() -> Self {
         Self {
-            slots: Mutex::new(Vec::new()),
+            slots: Spinlock::new(Vec::new()),
         }
     }
 
@@ -180,7 +180,7 @@ impl IoctxTable {
 
 /// The current address space
 fn cur_mm() -> KernelResult<crate::mm::MmRef> {
-    crate::task::percpu::current()
+    crate::task::current::current()
         .mm_ref()
         .ok_or(KernelError::InvalidArgument)
 }
@@ -206,21 +206,24 @@ fn lookup(ctx_id: u64) -> KernelResult<CtxRef> {
 /// does not inherit it; VM_DONTEXPAND: mremap cannot grow it): its
 /// address
 fn map_ring(ring: &Arc<AioRing>) -> KernelResult<u64> {
-    let file = crate::fs::anon_inodes::anon_inode_getfile(
+    let file = crate::fs::filesystems::anon_inodes::anon_inode_getfile(
         "[aio]",
         &AIO_RING_FOPS,
         ring.clone(),
         crate::fs::file::flags::O_RDWR,
     )?;
-    use crate::mm::vma::{MAP_SHARED, PROT_READ, PROT_WRITE, VM_DONTCOPY, VM_DONTEXPAND};
-    crate::mm::syscall::do_mmap(
+    use crate::mm::vma::{MmapFlags, Prot, VmFlags};
+    crate::mm::vma::syscall::do_mmap(
         0,
         ring.bytes(),
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED,
+        Prot::READ | Prot::WRITE,
+        MmapFlags {
+            vm_flags: VmFlags::SHARED,
+            ..MmapFlags::default()
+        },
         Some(file),
         0,
-        VM_DONTCOPY | VM_DONTEXPAND,
+        VmFlags::DONTCOPY | VmFlags::DONTEXPAND,
     )
     .map_err(|e| match e {
         KernelError::Interrupted => e,
@@ -250,7 +253,7 @@ fn ioctx_alloc(nr_events: u32) -> KernelResult<Arc<Kioctx>> {
     let addr = map_ring(&ring)?;
     ctx.set_user_id(addr);
     let unmap = |e| {
-        let _ = crate::mm::syscall::sys_munmap(addr, ring.bytes());
+        let _ = crate::mm::vma::syscall::sys_munmap(addr, ring.bytes());
         e
     };
     aio_nr_add(max_reqs).map_err(unmap)?;
@@ -271,7 +274,7 @@ fn kill(table: &IoctxTable, ctx: &Kioctx, unmap: bool) -> KernelResult<()> {
     table.remove(ctx);
     aio_nr_sub(ctx.max_reqs());
     if unmap {
-        let _ = crate::mm::syscall::sys_munmap(ctx.user_id(), ctx.ring().bytes());
+        let _ = crate::mm::vma::syscall::sys_munmap(ctx.user_id(), ctx.ring().bytes());
     }
     Ok(())
 }
@@ -447,13 +450,12 @@ pub fn sys_io_cancel(ctx_id: u64, iocb: u64, _result: u64) -> KernelResult<i64> 
 /// timespec64_to_ktime, unvalidated: negative is now); 0 stays 0 (no
 /// wait)
 fn deadline(ts: u64) -> KernelResult<Option<u64>> {
-    if ts == 0 {
+    let Some(ts) =
+        crate::time::uapi::LinuxTimespec::read_user_opt(crate::uaccess::UserPtr::new(ts))?
+    else {
         return Ok(None);
-    }
-    let [sec, nsec]: [i64; 2] = copy_val_from_user(ts)?;
-    let ns = (i128::from(sec) * 1_000_000_000 + i128::from(nsec)).clamp(0, i128::from(u64::MAX));
-    // Lossless after the clamp
-    let ns = ns as u64;
+    };
+    let ns = ts.to_ktime_clamped();
     if ns == 0 {
         return Ok(Some(0));
     }

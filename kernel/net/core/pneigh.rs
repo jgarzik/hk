@@ -18,8 +18,8 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
+use crate::net::core::neigh::Key;
 use crate::net::device::NetDevice;
-use crate::net::neigh::Key;
 use crate::sync::rcu::{self, RcuHead, RcuReadGuard};
 use crate::sync::{Mutex, UniqueOwner};
 use crate::util::error::KernelError;
@@ -240,21 +240,6 @@ impl PneighTable {
         for head in &self.heads {
             while let Some(u) = head.remove_first(|n| n.net_id == net_id, &mut o) {
                 u.defer();
-            }
-        }
-    }
-
-    /// Call `f` on `net`'s entries while `g` is held (Linux
-    /// pneigh_dump_table, the /proc walk)
-    pub fn for_each<'a>(
-        &'a self,
-        g: &'a RcuReadGuard,
-        net: &'a NetNamespace,
-        mut f: impl FnMut(&PneighEntry),
-    ) {
-        for head in &self.heads {
-            for n in head.iter(g).filter(|n| n.net_id == net.id) {
-                f(n);
             }
         }
     }

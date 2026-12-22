@@ -37,13 +37,13 @@ fn paws_rejects_old_timestamps() {
     // A segment with an older TSval (a wrapped sequence replay): dropped
     // with a duplicate ACK
     let mut replay = old.clone();
-    replay.seq = p.b.rcv_nxt;
+    replay.seq = p.b.rcv_nxt.raw();
     replay.data = b"evil".to_vec();
     let mut out = Out::default();
     p.b.feed(&seg_in(&replay), p.now, &mut out);
     assert_eq!(p.b.rcvq_len(), 6);
     assert_eq!(wire(&out).len(), 1);
-    assert_eq!(wire(&out)[0].ack, p.b.rcv_nxt);
+    assert_eq!(wire(&out)[0].ack, p.b.rcv_nxt.raw());
     // The same with a fresh TSval is accepted
     replay.ts = Some((old.ts.unwrap().0.wrapping_add(5000), 0));
     let mut out = Out::default();
@@ -51,7 +51,7 @@ fn paws_rejects_old_timestamps() {
     assert_eq!(p.b.rcvq_len(), 10);
     // An old RST is still honoured (RFC 7323 5.3 / Linux)
     let rst = Seg {
-        seq: p.b.rcv_nxt,
+        seq: p.b.rcv_nxt.raw(),
         flags: flags::RST,
         ts: old.ts,
         ..Default::default()
@@ -132,7 +132,7 @@ fn delayed_ack_timing() {
     p.b.send(b"reply");
     p.b.output(p.now, &mut out);
     assert_eq!(wire(&out).len(), 1);
-    assert_eq!(wire(&out)[0].ack, p.b.rcv_nxt);
+    assert_eq!(wire(&out)[0].ack, p.b.rcv_nxt.raw());
     assert_eq!(p.b.dack.at, None);
 }
 
@@ -246,8 +246,8 @@ fn ts_recent_needs_valid_ack() {
     let mut p = Pair::new(1460);
     let before_ts = p.b.ts_recent;
     let bogus = SegIn {
-        seq: p.b.rcv_nxt,
-        ack: p.b.snd_max.wrapping_add(100_000),
+        seq: p.b.rcv_nxt.raw(),
+        ack: (p.b.snd_max + 100_000).raw(),
         flags: flags::ACK,
         wnd: 1000,
         ts: Some((before_ts.wrapping_add(0x7fff_0000), 0)),
@@ -271,8 +271,8 @@ fn old_ack_updates_ts_recent() {
     let wnd = p.a.snd_wnd;
     let tsv = p.a.ts_recent.wrapping_add(7);
     let old = SegIn {
-        seq: p.a.rcv_nxt,
-        ack: p.a.snd_una.wrapping_sub(500),
+        seq: p.a.rcv_nxt.raw(),
+        ack: (p.a.snd_una - 500).raw(),
         flags: flags::ACK,
         wnd: 0,
         ts: Some((tsv, 0)),

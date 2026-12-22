@@ -11,7 +11,7 @@ use core::sync::atomic::Ordering;
 use super::core::Device;
 use crate::fs::KernelError;
 use crate::ksysfs::UEVENT_SEQNUM;
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::netlink::{self, NETLINK_KOBJECT_UEVENT};
 use crate::net::unix::scm::Creds;
 
@@ -92,7 +92,7 @@ fn send(
         msg.extend_from_slice(v);
         msg.push(0);
     }
-    crate::ns::net::for_each_net(|net| {
+    crate::net::netns::for_each_net(|net| {
         if ns == 0 || net.id == ns {
             netlink::broadcast(
                 net,

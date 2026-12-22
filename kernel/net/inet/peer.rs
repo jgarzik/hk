@@ -22,9 +22,9 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 
-use crate::mm::page_alloc::Gfp;
-use crate::net::ipv4::Ipv4Addr;
-use crate::sync::spin::Mutex;
+use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::inet::ipv4::Ipv4Addr;
+use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc_gfp;
 use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
 
@@ -162,13 +162,13 @@ impl InetPeer {
 
 /// A namespace's peers (Linux struct inet_peer_base)
 pub struct InetPeerBase {
-    tree: Mutex<RbTree<Key, Arc<InetPeer>>>,
+    tree: Spinlock<RbTree<Key, Arc<InetPeer>>>,
 }
 
 impl Default for InetPeerBase {
     fn default() -> Self {
         Self {
-            tree: Mutex::new(RbTree::new()),
+            tree: Spinlock::new(RbTree::new()),
         }
     }
 }
@@ -210,7 +210,7 @@ impl InetPeerBase {
     /// The peer of `addr`, made if there is none (Linux inet_getpeer
     /// with a reference); None without memory
     pub fn get(&self, addr: Ipv4Addr) -> Option<Arc<InetPeer>> {
-        self.get_at(addr, crate::net::neigh::now_ms(), threshold())
+        self.get_at(addr, crate::net::now_ms(), threshold())
     }
 
     /// [`get`](Self::get) at `now` (ms) with collector threshold

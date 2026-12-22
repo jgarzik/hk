@@ -12,7 +12,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::{MmStruct, PROT_EXEC, PROT_READ, PROT_WRITE};
+use super::{Prot, VmaMap};
 use crate::arch::paging;
 
 static REPORTED: AtomicBool = AtomicBool::new(false);
@@ -31,13 +31,13 @@ fn fail(op: &str, what: &str, va: u64, entry: u64) {
 }
 
 /// What a VMA allowing `prot` misses for the leaf `entry`, if anything
-fn excess(entry: u64, prot: u32) -> Option<&'static str> {
+fn excess(entry: u64, prot: Prot) -> Option<&'static str> {
     let none = paging::pte_protnone(entry);
-    if !none && prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
+    if !none && prot.is_empty() {
         Some("accessible entry in a PROT_NONE VMA")
-    } else if !none && paging::pte_write(entry) && prot & PROT_WRITE == 0 {
+    } else if !none && paging::pte_write(entry) && !prot.contains(Prot::WRITE) {
         Some("writable entry in a VMA without PROT_WRITE")
-    } else if paging::pte_exec(entry) && prot & PROT_EXEC == 0 {
+    } else if paging::pte_exec(entry) && !prot.contains(Prot::EXEC) {
         Some("executable entry in a VMA without PROT_EXEC")
     } else if paging::pte_kexec(entry) {
         Some("user entry executable by the kernel")
@@ -49,13 +49,14 @@ fn excess(entry: u64, prot: u32) -> Option<&'static str> {
 }
 
 /// Check the address space `mm`, its VMA tree `map`, after `op`
-pub fn verify(mm: &super::Mm, map: &MmStruct, op: &str) {
+pub fn verify(mm: &super::Mm, map: &VmaMap, op: &str) {
     let mut prev_end = 0;
     for v in map.iter() {
-        if v.start >= v.end || v.start < prev_end {
-            return fail(op, "empty or overlapping VMA", v.start, v.end);
+        let (vs, ve) = v.range();
+        if vs >= ve || vs < prev_end {
+            return fail(op, "empty or overlapping VMA", vs, ve);
         }
-        prev_end = v.end;
+        prev_end = ve;
     }
     // Leaves come in address order: one pass over the VMAs
     let mut c = Leaves {
@@ -63,7 +64,7 @@ pub fn verify(mm: &super::Mm, map: &MmStruct, op: &str) {
         op,
     };
     let t = super::pgtable::PgTables::new(mm, map);
-    let _ = super::pagewalk::walk_pte_range(t, 0, super::TASK_SIZE, &mut c);
+    let _ = super::pgtable::pagewalk::walk_pte_range(t, 0, super::TASK_SIZE, &mut c);
 }
 
 /// `verify`'s walk over every user leaf that maps a page
@@ -74,12 +75,12 @@ struct Leaves<'a, I: Iterator<Item = &'a super::Vma>> {
 
 impl<'a, I: Iterator<Item = &'a super::Vma>> Leaves<'a, I> {
     fn leaf(&mut self, va: u64, entry: u64) {
-        while self.vmas.peek().is_some_and(|v| v.end <= va) {
+        while self.vmas.peek().is_some_and(|v| v.end() <= va) {
             self.vmas.next();
         }
         match self.vmas.peek() {
-            Some(v) if v.start <= va => {
-                if let Some(what) = excess(entry, v.prot) {
+            Some(v) if v.start() <= va => {
+                if let Some(what) = excess(entry, v.prot()) {
                     fail(self.op, what, va, entry);
                 }
             }
@@ -88,7 +89,7 @@ impl<'a, I: Iterator<Item = &'a super::Vma>> Leaves<'a, I> {
     }
 }
 
-impl<'a, I: Iterator<Item = &'a super::Vma>> super::pagewalk::PteWalk for Leaves<'a, I> {
+impl<'a, I: Iterator<Item = &'a super::Vma>> super::pgtable::pagewalk::PteWalk for Leaves<'a, I> {
     type Err = core::convert::Infallible;
 
     fn huge(&mut self, pmd: super::pgtable::Pmd<'_>, addr: u64, _: u64) -> Result<bool, Self::Err> {

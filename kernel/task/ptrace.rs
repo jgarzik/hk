@@ -13,11 +13,11 @@
 use crate::signal::jobctl::{LISTENING, PTRACE_FROZEN, TRACED, TRAP_NOTIFY, TRAP_STOP};
 use crate::signal::stop::Why;
 use crate::signal::{self, SIGKILL, SIGSTOP, SIGTRAP, Signal};
-use crate::task::percpu;
 use crate::task::tasklist;
 use crate::task::tasklist::TASKLIST;
 use crate::task::tasklist::TaskRef;
-use crate::task::{CAP_SYS_PTRACE, Pid, Task, TaskState, capable};
+use crate::task::{CAP_SYS_PTRACE, Pid, Task, capable};
+use crate::task::{current, sched};
 use crate::uaccess::{UserPtr, copy_to_user};
 use crate::util::error::{KernelError, KernelResult};
 use core::sync::atomic::Ordering;
@@ -81,16 +81,21 @@ pub const PTRACE_LISTEN: i64 = 0x4208;
 /// Peek at siginfo
 pub const PTRACE_PEEKSIGINFO: i64 = 0x4209;
 /// Get seccomp filter metadata
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PTRACE_SECCOMP_GET_FILTER: i64 = 0x420c;
 /// Get seccomp filter metadata
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PTRACE_SECCOMP_GET_METADATA: i64 = 0x420d;
 /// Get syscall info
 pub const PTRACE_GET_SYSCALL_INFO: i64 = 0x420e;
 /// Get RSeq configuration
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PTRACE_GET_RSEQ_CONFIGURATION: i64 = 0x420f;
 /// Set/clear syscall user dispatch config
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG: i64 = 0x4210;
 /// Get syscall user dispatch config
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG: i64 = 0x4211;
 
 // =============================================================================
@@ -188,7 +193,7 @@ fn attach_refused(t: &Task) -> bool {
         // PF_KTHREAD, PF_IO_WORKER)
         v.task.has_flag(crate::task::pf::KTHREAD)
             || v.task.has_flag(crate::task::pf::IO_WORKER)
-            || v.task.pid == percpu::current_pid()
+            || v.task.pid == current::current_pid()
     })
 }
 
@@ -212,7 +217,7 @@ fn ptrace_check_attach(task: &TaskRef) -> KernelResult<Frozen> {
         let target = table.view(task).ok_or(KernelError::NoProcess)?;
 
         // Check if we are the tracer
-        if !target.traced_by(&percpu::current()) {
+        if !target.traced_by(&current::current()) {
             return Err(KernelError::NoProcess);
         }
 
@@ -226,7 +231,7 @@ fn ptrace_check_attach(task: &TaskRef) -> KernelResult<Frozen> {
         s.jobctl |= PTRACE_FROZEN;
     }
     let frozen = Frozen(Some(task.clone()));
-    if !percpu::wait_task_inactive(frozen.0.as_ref().expect("frozen")) {
+    if !sched::wait_task_inactive(frozen.0.as_ref().expect("frozen")) {
         return Err(KernelError::NoProcess);
     }
     Ok(frozen)
@@ -262,7 +267,7 @@ impl Drop for Frozen {
             s.end_trace_stop();
             // Also ends a sleep a SIGKILL could not (ptrace_stop sleeps
             // uninterruptibly while frozen with one pending)
-            percpu::try_to_wake_up(task, percpu::WakeMode::Any);
+            sched::try_to_wake_up(task, sched::WakeMode::Any);
         }
     }
 }
@@ -289,7 +294,7 @@ pub fn with_stopped_regs<R>(t: &Task, f: impl FnOnce(&mut PtRegs) -> R) -> Kerne
     // stop its tracer's request holds (PTRACE_FROZEN, set before
     // ptrace_check_attach waited for it to switch out), which ends only
     // under its siglock, held here: no other access races this one
-    let r = f(unsafe { &mut *percpu::task_pt_regs(v.task) });
+    let r = f(unsafe { &mut *current::task_pt_regs(v.task) });
     drop(s);
     Ok(r)
 }
@@ -325,7 +330,7 @@ pub fn ptracer_capable(t: &Task) -> bool {
 ///
 /// This must be called before exec() to allow the parent to trace the child.
 fn ptrace_traceme() -> KernelResult<i64> {
-    let me = percpu::current();
+    let me = current::current();
 
     // Snapshot the caller's own creds before TASKLIST (Linux
     // `ptrace_traceme` -> `ptrace_link(current, real_parent)` ->
@@ -381,7 +386,7 @@ fn ptrace_attach(target_pid: Pid) -> KernelResult<i64> {
     }
 
     // Entries the SIGSTOP flushes and any replaced cred go after TASKLIST
-    let tracer_cred = Task::cred_arc(&percpu::current());
+    let tracer_cred = Task::cred_arc(&current::current());
     let mut gone = signal::SigPending::new();
     let old_cred = {
         let mut table = TASKLIST.write();
@@ -395,7 +400,7 @@ fn ptrace_attach(target_pid: Pid) -> KernelResult<i64> {
         // Set up tracing: the caller, running, is listed and not
         // exiting (Linux ptrace_link to current)
         target.set_ptrace(PT_PTRACED);
-        target.set_tracer(Some(&*percpu::current()));
+        target.set_tracer(Some(&*current::current()));
         let old = target.ptracer_cred.replace(tracer_cred);
 
         // SIGSTOP to stop it, in the section that attached (Linux
@@ -421,7 +426,7 @@ fn ptrace_attach(target_pid: Pid) -> KernelResult<i64> {
 /// by whatever ends the stop)
 fn wait_trapping(t: &Task) {
     use crate::sync::waitqueue::WaitEntry;
-    use percpu::SleepState;
+    use sched::SleepState;
     let wq = {
         let rcu = crate::sync::rcu::read_lock();
         let Some(g) = signal::lock_task_sighand(t, &rcu) else {
@@ -435,7 +440,7 @@ fn wait_trapping(t: &Task) {
         if !signal::stop::trapping(t) || signal::fatal_signal_pending() {
             break;
         }
-        percpu::schedule();
+        sched::schedule();
     }
     wq.finish_wait(w.as_ref());
 }
@@ -467,7 +472,7 @@ fn ptrace_seize(target_pid: Pid, options: u32) -> KernelResult<i64> {
         return Err(KernelError::NotPermitted);
     }
 
-    let tracer_cred = Task::cred_arc(&percpu::current());
+    let tracer_cred = Task::cred_arc(&current::current());
     let old_cred = {
         let mut table = TASKLIST.write();
         let mut target = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
@@ -479,7 +484,7 @@ fn ptrace_seize(target_pid: Pid, options: u32) -> KernelResult<i64> {
 
         // Set up tracing with SEIZED flag
         target.set_ptrace(PT_PTRACED | PT_SEIZED);
-        target.set_tracer(Some(&*percpu::current()));
+        target.set_tracer(Some(&*current::current()));
         let old = target.ptracer_cred.replace(tracer_cred);
         target.ptrace_options = options;
         // A task in a group stop re-traps for its tracer
@@ -553,7 +558,7 @@ fn ptrace_wake(task: &Task, sig: Option<Signal>) {
     }
     s.jobctl &= !(TRACED | PTRACE_FROZEN);
     s.ptrace_code = sig.map_or(0, Signal::nr);
-    percpu::try_to_wake_up(task, percpu::WakeMode::Any);
+    sched::try_to_wake_up(task, sched::WakeMode::Any);
 }
 
 // =============================================================================
@@ -626,7 +631,7 @@ fn ptrace_kill(target_pid: Pid) -> KernelResult<i64> {
         let table = TASKLIST.read();
         let target = table.view(&task).ok_or(KernelError::NoProcess)?;
 
-        if !target.traced_by(&percpu::current()) {
+        if !target.traced_by(&current::current()) {
             return Err(KernelError::NoProcess);
         }
     }
@@ -651,7 +656,7 @@ fn ptrace_interrupt(target_pid: Pid) -> KernelResult<i64> {
     let task = tracee(target_pid)?;
     let table = TASKLIST.read();
     let v = table.view(&task).ok_or(KernelError::NoProcess)?;
-    if !v.traced_by(&percpu::current()) {
+    if !v.traced_by(&current::current()) {
         return Err(KernelError::NoProcess);
     }
     // Linux: !seized || !lock_task_sighand
@@ -737,7 +742,7 @@ fn ptrace_peek_data(target_pid: Pid, addr: u64, data: u64) -> KernelResult<i64> 
 
     // Forced, as Linux ptrace_access_vm (FOLL_FORCE): any mapping reads
     let mut buf = [0u8; 8];
-    match crate::mm::remote::access_remote_vm_read(&target_mm, addr, &mut buf, true) {
+    match crate::mm::vma::remote::access_remote_vm_read(&target_mm, addr, &mut buf, true) {
         // The raw syscall stores the word at `data` and returns 0
         // (Linux generic_ptrace_peekdata; libc returns the word)
         Ok(8) => {
@@ -767,7 +772,7 @@ fn ptrace_poke_data(target_pid: Pid, addr: u64, data: u64) -> KernelResult<i64> 
     // Forced (FOLL_FORCE): a private read-only mapping, program text
     // for a breakpoint, gets its own read-only copy
     let buf = data.to_ne_bytes();
-    match crate::mm::remote::access_remote_vm_write(&target_mm, addr, &buf, true) {
+    match crate::mm::vma::remote::access_remote_vm_write(&target_mm, addr, &buf, true) {
         Ok(8) => Ok(0),
         _ => Err(KernelError::Io),
     }
@@ -967,8 +972,8 @@ pub fn ptrace_stop_why(
     why: Why,
     info: Option<crate::signal::SigInfo>,
 ) -> (Option<Signal>, Option<crate::signal::SigInfo>) {
-    use percpu::{SleepState, schedule, set_current_state};
-    let me = percpu::current();
+    use sched::{SleepState, schedule, set_current_state};
+    let me = current::current();
     {
         // Traced, under TASKLIST (which a detach writes); the stop set
         // under the group lock and Task.sig inside it, so a tracer's
@@ -1064,13 +1069,13 @@ pub fn ptrace_stop_why(
 /// ptrace_do_notify): SIGTRAP-style info with `signr` and si_code
 /// `exit_code`, reported with `exit_code`
 pub fn ptrace_do_notify(signr: u32, exit_code: u32, why: Why) -> Option<Signal> {
-    let me = percpu::current();
+    let me = current::current();
     let sig = Signal::new(signr).unwrap_or(SIGTRAP);
     let info = crate::signal::SigInfo::kill(
         sig,
         exit_code as i32,
         crate::task::pid::vnr(me.tid()) as i32,
-        crate::task::current_cred().uid,
+        crate::task::current_uid().raw(),
     );
     ptrace_stop_why(exit_code, why, Some(info)).0
 }
@@ -1082,7 +1087,7 @@ pub fn ptrace_do_notify(signr: u32, exit_code: u32, why: Why) -> Option<Signal> 
 /// is not delivered); without it, an exec under PTRACE_ATTACH (not
 /// PTRACE_SEIZE) still gets the legacy SIGTRAP
 pub fn ptrace_event(event: u32, msg: u64) {
-    let me = percpu::current();
+    let me = current::current();
     // Untraced: nothing to report, no lock (Linux ptrace_event reads
     // current->ptrace racily; only the task itself and its tracer
     // under TASKLIST's write lock change it, and a tracer that attaches
@@ -1123,7 +1128,7 @@ const EXEC_EVENT: u64 = 1 << 63;
 /// for [`exec_event_arm`]; 0 if untraced
 #[must_use]
 pub fn exec_event_begin() -> u64 {
-    let me = percpu::current();
+    let me = current::current();
     if me.ptrace() == 0 {
         return 0;
     }
@@ -1146,7 +1151,7 @@ pub fn exec_event_begin() -> u64 {
 /// exec_binprm reports only a successful exec)
 pub fn exec_event_arm(ev: u64) {
     if ev != 0 {
-        percpu::current().exec_event.store(ev, Ordering::Relaxed);
+        current::current().exec_event.store(ev, Ordering::Relaxed);
     }
 }
 
@@ -1156,7 +1161,7 @@ pub fn exec_event_arm(ev: u64) {
 /// PTRACE_SYSCALL exit stop (Linux: exec_binprm's ptrace_event, then
 /// syscall_exit_work)
 pub fn exec_event_end() {
-    let me = percpu::current();
+    let me = current::current();
     let ev = me.exec_event.swap(0, Ordering::Relaxed);
     if ev & EXEC_EVENT == 0 {
         return;
@@ -1170,7 +1175,7 @@ pub fn exec_event_end() {
 /// The event `event` is reported (its option set) for the current task
 /// (Linux ptrace_event_enabled)
 pub fn ptrace_event_enabled(event: u32) -> bool {
-    let me = percpu::current();
+    let me = current::current();
     if me.ptrace() == 0 {
         return false;
     }
@@ -1184,7 +1189,7 @@ pub fn ptrace_event_enabled(event: u32) -> bool {
 /// namespace numbers it, 0 if it cannot (Linux ptrace_event_pid)
 pub fn ptrace_event_pid(event: u32, pid: &crate::task::pid::Pid) {
     let msg = {
-        let me = percpu::current();
+        let me = current::current();
         let table = TASKLIST.read();
         table
             .view(&me)
@@ -1208,7 +1213,7 @@ fn stop_state(me: &Task) -> (bool, bool) {
 /// ptrace_report_syscall): SIGTRAP, | 0x80 with PTRACE_O_TRACESYSGOOD; a
 /// signal the tracer leaves is sent to the task
 pub fn ptrace_report_syscall(entry: bool) {
-    let me = percpu::current();
+    let me = current::current();
     let options = {
         let mut table = TASKLIST.write();
         let Some(mut t) = table.view_mut(&me) else {
@@ -1235,7 +1240,7 @@ pub fn ptrace_report_syscall(entry: bool) {
         SIGTRAP,
         code as i32,
         crate::task::pid::vnr(me.tid()) as i32,
-        crate::task::current_cred().uid,
+        crate::task::current_uid().raw(),
     );
     // Linux send_sig(exit_code, current, 1): SEND_SIG_PRIV
     if let (Some(sig), _) = ptrace_stop(code, Some(info)) {
@@ -1247,7 +1252,7 @@ pub fn ptrace_report_syscall(entry: bool) {
 /// sees it first (Linux ptrace_signal) and may cancel it (None) or
 /// change it
 pub fn ptrace_signal(info: &mut crate::signal::SigInfo, sig: Signal) -> Option<Signal> {
-    if !is_traced(&percpu::current()) {
+    if !is_traced(&current::current()) {
         return Some(sig);
     }
     let (new, left) = ptrace_stop(sig.nr(), Some(*info));
@@ -1281,7 +1286,7 @@ pub(crate) fn ptrace_unlink(
 /// TASKLIST write section: stopped ones go on, and PTRACE_O_EXITKILL
 /// ones are killed; then the zombies ([`crate::task::exit::detach_zombies`])
 pub fn exit_ptrace() {
-    let me = percpu::current();
+    let me = current::current();
     // Most tasks trace nothing: look under the read lock first
     let traces = TASKLIST
         .read()
@@ -1304,9 +1309,7 @@ fn detach_live(me: &crate::task::Task) -> bool {
     // SIGKILL flushes nothing; declared first, dropped after TASKLIST
     let mut gone = signal::SigPending::new();
     let mut table = TASKLIST.write();
-    let Some(v) = table.find(|t| {
-        t.task.ptrace() != 0 && t.traced_by(me) && !matches!(t.state, TaskState::Zombie(_))
-    }) else {
+    let Some(v) = table.find(|t| t.task.ptrace() != 0 && t.traced_by(me) && !t.is_zombie()) else {
         return false;
     };
     let exitkill = v.ptrace_options & PTRACE_O_EXITKILL != 0;
@@ -1341,7 +1344,8 @@ fn detach_live(me: &crate::task::Task) -> bool {
 /// # Returns
 /// 0 on success, or negative error code.
 /// For PEEKDATA/PEEKTEXT, the word goes to `data` (the raw syscall ABI).
-pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> KernelResult<i64> {
+pub fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> KernelResult<i64> {
+    let pid = i64::from(pid);
     match request {
         PTRACE_TRACEME => ptrace_traceme(),
         PTRACE_ATTACH => ptrace_attach(pid as Pid),
@@ -1399,20 +1403,9 @@ fn ptrace_unknown(pid: Pid) -> KernelResult<i64> {
     Err(KernelError::Io)
 }
 
-/// May the current task read process `pid`'s private state through
-/// /proc (Linux __ptrace_may_access with PTRACE_MODE_READ_FSCREDS): its
-/// own thread group always, else [`may_access`] with the caller's
-/// fsuid/fsgid
-pub fn may_read_proc(pid: crate::task::Pid) -> bool {
-    if pid == percpu::current_pid() {
-        return true;
-    }
-    may_access(|t| t.task.pid == pid, true)
-}
-
 /// Linux ptrace_may_access for task `t`: the caller's own thread
 /// group always (Linux __ptrace_may_access: same_thread_group, even
-/// once `t` is reaped), else [`may_access`] with its fsuid/fsgid
+/// once `t` is reaped), else `may_access_view` with its fsuid/fsgid
 /// (`fscreds`, PTRACE_MODE_*_FSCREDS) or its real ids
 /// (PTRACE_MODE_*_REALCREDS)
 pub fn may_access_task(t: &Task, fscreds: bool) -> bool {
@@ -1422,48 +1415,45 @@ pub fn may_access_task(t: &Task, fscreds: bool) -> bool {
 /// Is `t` a thread of the caller's process (Linux same_thread_group:
 /// the same signal_struct, which a task keeps until it is freed)
 pub(crate) fn same_thread_group(t: &Task) -> bool {
-    let me = percpu::current();
+    let me = current::current();
     match (t.cpu_group(), me.cpu_group()) {
         (Some(a), Some(b)) => alloc::sync::Arc::ptr_eq(a, b),
         _ => me.is(t),
     }
 }
 
-/// [`may_access`] for task `t` itself: false once it is reaped
+/// Linux __ptrace_may_access for task `t` itself: false once it is reaped
 fn may_access_view(t: &Task, fscreds: bool) -> bool {
     let target = TASKLIST.read().view(t).map(|v| access_ids(&v));
     access_ok(target, fscreds)
 }
 
-/// Linux __ptrace_may_access for the first task `pick` selects: the
-/// caller's ids (fsuid/fsgid with `fscreds`, else the real ones) must
-/// equal all of the target's real, effective and saved ids, or the
-/// caller has CAP_SYS_PTRACE; and a non-dumpable target with an address
-/// space needs CAP_SYS_PTRACE too (get_dumpable(mm) != SUID_DUMP_USER)
-pub fn may_access(pick: impl Fn(&tasklist::TaskView<'_>) -> bool, fscreds: bool) -> bool {
-    let target = TASKLIST.read().find(|t| pick(t)).map(|v| access_ids(&v));
-    access_ok(target, fscreds)
-}
-
 /// What the access check reads of a target (TASKLIST held): its
 /// credentials and its address space's dumpability, if it has one
-fn access_ids(v: &tasklist::TaskView<'_>) -> (crate::task::Cred, Option<u8>) {
-    (v.cred(), v.task.task_lock().mm().map(|m| m.dumpable()))
+fn access_ids(v: &tasklist::TaskView<'_>) -> (alloc::sync::Arc<crate::task::Cred>, Option<u8>) {
+    (
+        v.task.cred_arc(),
+        v.task.task_lock().mm().map(|m| m.dumpable()),
+    )
 }
 
 /// [`may_access`]'s decision on `target` ([`access_ids`]; None: no task)
-fn access_ok(target: Option<(crate::task::Cred, Option<u8>)>, fscreds: bool) -> bool {
+fn access_ok(
+    target: Option<(alloc::sync::Arc<crate::task::Cred>, Option<u8>)>,
+    fscreds: bool,
+) -> bool {
     use crate::task::dumpable::SUID_DUMP_USER;
-    let me = percpu::current_cred();
     let Some((c, dumpable)) = target else {
         return false;
     };
+    let (u, g) = crate::task::with_current_cred(|me| {
+        if fscreds {
+            (me.fsuid, me.fsgid)
+        } else {
+            (me.uid, me.gid)
+        }
+    });
     let cap = capable(CAP_SYS_PTRACE);
-    let (u, g) = if fscreds {
-        (me.fsuid, me.fsgid)
-    } else {
-        (me.uid, me.gid)
-    };
     let ids = u == c.uid && u == c.euid && u == c.suid && g == c.gid && g == c.egid && g == c.sgid;
     if !ids && !cap {
         return false;

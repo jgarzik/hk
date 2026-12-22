@@ -9,11 +9,11 @@ use core::pin::Pin;
 
 use crate::export_symbol;
 use crate::io::poll::PollTable;
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::completion::Completion;
 use crate::sync::waitqueue::WaitQueue;
-use crate::sync::{IrqSpinlock, RwSem};
-use crate::task::percpu::ms_to_ticks;
+use crate::sync::{IrqSpinlock, Mutex as SleepMutex, RwSem, Spinlock};
+use crate::task::sched::ms_to_ticks;
 use crate::task::workqueue::{self, DelayedWork, SYSTEM_WQ, Work, Workqueue};
 use crate::time::timer::{TIMER_HARD, TimerList};
 use crate::util::error::KernelError;
@@ -24,8 +24,154 @@ use super::super::drv_abi::*;
 use super::{DropCtx, str_from_raw};
 
 // ============================================================================
-// 2. Sync, wait queues, completions, workqueues, timers, time, alloc, IDA
+// 2. Sync, wait queues, completions, workqueues, timers, time, creds, alloc, IDA
 // ============================================================================
+
+/// Allocate a sleeping kernel mutex (`sync::Mutex<()>`).
+/// `class_key` is a per-site lockdep class key hashed by the calling module.
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_sleep_mutex_new(class_key: u64) -> *mut HkSleepMutex {
+    let m = SleepMutex::new_with_class((), crate::sync::lockdep::Class::from_module(class_key));
+    match try_box(m) {
+        Ok(b) => Box::into_raw(b).cast::<HkSleepMutex>(),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+export_symbol!(hk_sleep_mutex_new);
+
+/// Acquire a sleeping kernel mutex.
+///
+/// # Safety
+/// `m` must be a valid pointer returned by `hk_sleep_mutex_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_sleep_mutex_lock(m: *mut HkSleepMutex) {
+    // SAFETY: caller contract.
+    let mtx = unsafe { &*m.cast::<SleepMutex<()>>() };
+    mtx.lock_raw();
+}
+export_symbol!(hk_sleep_mutex_lock);
+
+/// Release a sleeping kernel mutex previously acquired by the current task.
+///
+/// # Safety
+/// `m` must be held by the current task via `hk_sleep_mutex_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_sleep_mutex_unlock(m: *mut HkSleepMutex) {
+    // SAFETY: caller contract.
+    let mtx = unsafe { &*m.cast::<SleepMutex<()>>() };
+    // SAFETY: caller holds `m` via `lock_raw`.
+    unsafe { mtx.unlock_raw() };
+}
+export_symbol!(hk_sleep_mutex_unlock);
+
+/// Free a sleeping kernel mutex.
+///
+/// # Safety
+/// `m` must have been returned by `hk_sleep_mutex_new` and no longer referenced.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_sleep_mutex_free(m: *mut HkSleepMutex) {
+    if !m.is_null() {
+        // SAFETY: caller contract.
+        unsafe { drop(Box::from_raw(m.cast::<SleepMutex<()>>())) };
+    }
+}
+export_symbol!(hk_sleep_mutex_free);
+
+/// Allocate a kernel spinlock (`sync::Spinlock<()>`, tracked by lockdep).
+/// `class_key` is a per-site lockdep class key hashed by the calling module.
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_spin_lock_new(class_key: u64) -> *mut HkSpinLock {
+    let m = Spinlock::new_with_class((), crate::sync::lockdep::Class::from_module(class_key));
+    match try_box(m) {
+        Ok(b) => Box::into_raw(b).cast::<HkSpinLock>(),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+export_symbol!(hk_spin_lock_new);
+
+/// Acquire a kernel spinlock.
+///
+/// # Safety
+/// `l` must be a valid pointer returned by `hk_spin_lock_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_spin_lock_acquire(l: *mut HkSpinLock) {
+    // SAFETY: caller contract.
+    let lock = unsafe { &*l.cast::<Spinlock<()>>() };
+    lock.lock_raw();
+}
+export_symbol!(hk_spin_lock_acquire);
+
+/// Release a kernel spinlock previously acquired on this CPU.
+///
+/// # Safety
+/// `l` must currently be held on this CPU via `hk_spin_lock_acquire`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_spin_lock_release(l: *mut HkSpinLock) {
+    // SAFETY: caller contract.
+    let lock = unsafe { &*l.cast::<Spinlock<()>>() };
+    // SAFETY: matches `lock.lock_raw()` above.
+    unsafe { lock.unlock_raw() };
+}
+export_symbol!(hk_spin_lock_release);
+
+/// Free a kernel spinlock.
+///
+/// # Safety
+/// `l` must have been returned by `hk_spin_lock_new` and no longer referenced.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_spin_lock_free(l: *mut HkSpinLock) {
+    if !l.is_null() {
+        // SAFETY: caller contract.
+        unsafe { drop(Box::from_raw(l.cast::<Spinlock<()>>())) };
+    }
+}
+export_symbol!(hk_spin_lock_free);
+
+/// Current wall-clock time (`TIMEKEEPER.current_time`).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_current_time() -> HkTimespec {
+    let ts = crate::time::TIMEKEEPER.current_time();
+    HkTimespec {
+        sec: ts.sec,
+        nsec: i64::from(ts.nsec),
+    }
+}
+export_symbol!(hk_current_time);
+
+/// Cooperative reschedule point (`cond_resched`).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_cond_resched() {
+    crate::task::sched::cond_resched();
+}
+export_symbol!(hk_cond_resched);
+
+/// Current task's filesystem UID (`current_fsuid`).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_current_fsuid() -> u32 {
+    crate::task::current_fsuid().raw()
+}
+export_symbol!(hk_current_fsuid);
+
+/// Current task's filesystem GID (`current_fsgid`).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_current_fsgid() -> u32 {
+    crate::task::current_fsgid().raw()
+}
+export_symbol!(hk_current_fsgid);
+
+/// Current task's umask (`current_umask`).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_current_umask() -> u16 {
+    crate::task::current::current_fs().map_or(0o022, |f| f.get_umask())
+}
+export_symbol!(hk_current_umask);
+
+/// Check whether the current task holds capability `cap` (`capable`).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_capable(cap: u32) -> bool {
+    crate::task::Cap::from_u32(cap).is_some_and(crate::task::capable)
+}
+export_symbol!(hk_capable);
 
 /// Allocate a kernel IRQ-safe spinlock (`IrqSpinlock<()>`).
 /// `class_key` is a per-site lockdep class key hashed by the calling module.
