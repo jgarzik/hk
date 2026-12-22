@@ -18,7 +18,7 @@ use alloc::sync::Arc;
 
 use super::anon_vma::AnonVma;
 use super::huge_page::{HUGE_PAGE_SIZE, split_huge_pmd};
-use super::{PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE};
+use super::{PAGE_SIZE, Prot, VmFlags};
 use crate::FRAME_ALLOCATOR;
 use crate::arch::{PageFlags, paging, phys_to_virt};
 use crate::fs::{File, FileRef};
@@ -55,7 +55,7 @@ pub enum VmFault {
 struct Area {
     start: u64,
     end: u64,
-    prot: u32,
+    prot: Prot,
     shared: bool,
     anon: bool,
     thp: bool,
@@ -88,11 +88,11 @@ impl Area {
 }
 
 /// The VMA allows `access` (Linux access_error / vma_is_accessible)
-fn access_ok(prot: u32, access: Access) -> bool {
+fn access_ok(prot: Prot, access: Access) -> bool {
     match access {
-        Access::Read => prot & (PROT_READ | PROT_WRITE | PROT_EXEC) != 0,
-        Access::Write => prot & PROT_WRITE != 0,
-        Access::Exec => prot & PROT_EXEC != 0,
+        Access::Read => !prot.is_empty(),
+        Access::Write => prot.contains(Prot::WRITE),
+        Access::Exec => prot.contains(Prot::EXEC),
     }
 }
 
@@ -128,7 +128,7 @@ fn area_of(vma: &super::Vma) -> Area {
             .first()
             .or(vma.anon_vma.as_ref())
             .cloned(),
-        mixed: vma.flags & super::VM_MIXEDMAP != 0,
+        mixed: vma.flags.contains(VmFlags::MIXEDMAP),
     }
 }
 
@@ -302,7 +302,7 @@ fn fault(mm: &Mm, addr: u64, access: Access, major: &mut bool) -> Result<(), VmF
         // Only mprotect makes protnone entries, with the VMA (which
         // allows this access): restore it, read-only, and retry (a
         // write then goes through do_wp_page; write implies read)
-        let prot = (area.prot & !PROT_WRITE) | PROT_READ;
+        let prot = (area.prot - Prot::WRITE) | Prot::READ;
         let l = ptep.lock();
         if l.set(addr, pte, paging::pte_modify(pte, prot)) {
             flush_tlb_page(mm, addr);
@@ -434,14 +434,14 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
     };
     // SAFETY: a fresh 2MB frame, reached through the direct map
     unsafe { core::ptr::write_bytes(phys_to_virt(frame), 0, HUGE_PAGE_SIZE as usize) };
-    if area.prot & PROT_EXEC != 0 {
+    if area.prot.contains(Prot::EXEC) {
         super::mprotect::sync_huge(frame);
     }
     let mut flags = PageFlags::READ | PageFlags::USER;
-    if area.prot & PROT_WRITE != 0 {
+    if area.prot.contains(Prot::WRITE) {
         flags |= PageFlags::WRITE;
     }
-    if area.prot & PROT_EXEC != 0 {
+    if area.prot.contains(Prot::EXEC) {
         flags |= PageFlags::EXECUTE;
     }
     // The upper tables first, outside the page_table_lock (Linux
@@ -486,7 +486,7 @@ fn fault_page(
     access: Access,
     major: &mut bool,
 ) -> Result<FaultPage, VmFault> {
-    let exec = area.prot & PROT_EXEC != 0;
+    let exec = area.prot.contains(Prot::EXEC);
     // A driver's pages are inserted at mmap (`insert_driver_pages`):
     // nothing faults back in (Linux: no vm_ops->fault, SIGBUS)
     if area.mixed {
@@ -537,14 +537,14 @@ fn file_page(
     if !inode.i_op().maps_cache() {
         return None;
     }
-    let exec = area.prot & PROT_EXEC != 0;
+    let exec = area.prot.contains(Prot::EXEC);
     let locked = match crate::mm::cache::filemap::fault(&inode, off / PAGE_SIZE, major) {
         Ok(l) => l,
         Err(e) => return Some(Err(e)),
     };
     let page = locked.phys_u64();
     paging::sync_page(page, exec);
-    if area.shared && area.prot & PROT_WRITE != 0 && inode.is_swapfile() {
+    if area.shared && area.prot.contains(Prot::WRITE) && inode.is_swapfile() {
         // An active swap file is written only by swap: a write through
         // a mapping made before swapon is SIGBUS (Linux
         // do_page_mkwrite), a read maps the page read-only
@@ -564,7 +564,7 @@ fn file_page(
         // writable (do_shared_fault), a read maps it read-only and clean
         // (do_read_fault), so its first write faults and dirties it
         // (do_wp_page). tmpfs and ramfs map as the VMA allows.
-        let notify = area.prot & PROT_WRITE != 0 && inode.i_mapping().aops().can_dirty();
+        let notify = area.prot.contains(Prot::WRITE) && inode.i_mapping().aops().can_dirty();
         if notify && access == Access::Write {
             crate::mm::cache::filemap::dirty_page(inode.i_mapping(), page);
         }
@@ -617,7 +617,7 @@ fn do_fault(
     wp: bool,
 ) -> Result<(), VmFault> {
     let prot = if wp {
-        area.prot & !PROT_WRITE
+        area.prot - Prot::WRITE
     } else {
         area.prot
     };
@@ -675,7 +675,7 @@ fn do_swap_page(
         Err(VmFault::Retry) => return Ok(()),
         r => r?,
     };
-    paging::sync_page(locked.phys_u64(), area.prot & PROT_EXEC != 0);
+    paging::sync_page(locked.phys_u64(), area.prot.contains(Prot::EXEC));
     map_swap_page(mm, ptep, pte, locked, addr, area, access)
 }
 
@@ -839,7 +839,7 @@ fn wp_locked(
     // This mapping's own page, writable only if the mapping is (a
     // forced remote write into a read-only one: Linux maybe_mkwrite)
     let own = |e: u64| {
-        if area.prot & PROT_WRITE != 0 {
+        if area.prot.contains(Prot::WRITE) {
             paging::pte_mkwrite(e)
         } else {
             paging::pte_wrprotect(paging::pte_mkwrite(e))
@@ -989,7 +989,7 @@ pub fn unshare_for_write(
     addr: u64,
     anon_vma: Option<Arc<AnonVma>>,
     index: u64,
-    prot: u32,
+    prot: Prot,
 ) -> Result<(), VmFault> {
     // Never a kernel-half address (shared kernel tables)
     if addr >= crate::mm::TASK_SIZE {

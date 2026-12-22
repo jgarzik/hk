@@ -13,7 +13,6 @@
 use crate::arch::paging;
 use crate::mm::pgtable::PgTables;
 use crate::mm::pgtable::ptl::pt_lock;
-use crate::mm::vma::{PROT_READ, PROT_WRITE};
 use crate::mm::{Mm, Vma, VmaMap};
 use crate::util::error::KernelError;
 
@@ -31,9 +30,9 @@ fn remote_vma(mm: &VmaMap, addr: u64, write: bool, force: bool) -> Result<&Vma, 
     }
     let vma = mm.find_vma(addr).ok_or(KernelError::BadAddress)?;
     let ok = if write {
-        vma.prot & PROT_WRITE != 0 || (force && !vma.is_shared())
+        vma.is_writable() || (force && !vma.is_shared())
     } else {
-        vma.prot & PROT_READ != 0 || force
+        vma.is_readable() || force
     };
     if ok {
         Ok(vma)
@@ -131,7 +130,7 @@ pub fn access_remote_vm_write(
             };
             let t = PgTables::new(target, &map);
             let r = write_page(target, t, vma, addr, &buf[done..done + chunk]);
-            (r, vma.prot & PROT_WRITE != 0)
+            (r, vma.is_writable())
         };
         match r {
             Ok(Wrote::Done(n)) => done += n,

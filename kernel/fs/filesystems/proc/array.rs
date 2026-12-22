@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::fs::KernelError;
-use crate::mm::{Mm, MmLayout, PROT_EXEC, PROT_WRITE, VM_GROWSDOWN, VM_SHARED, VmaMap};
+use crate::mm::{Mm, MmLayout, VmaMap};
 use crate::ns::PidNamespace;
 use crate::task::tasklist::{TASKLIST, TaskRef};
 use crate::task::{Cred, ExitState, Pid, Task, TaskKind};
@@ -275,12 +275,12 @@ fn vm_stat(mm: &Mm, m: &VmaMap) -> VmStat {
         v.total += pages;
         v.rss += rss;
         v.swap += swap;
-        if vma.flags & VM_GROWSDOWN != 0 {
+        if vma.is_growsdown() {
             v.stack += pages;
-        } else if vma.prot & PROT_WRITE != 0 && vma.flags & VM_SHARED == 0 {
+        } else if vma.is_writable() && !vma.is_shared() {
             v.data += pages;
         }
-        if vma.prot & PROT_EXEC != 0 {
+        if vma.is_executable() {
             exec += pages;
         }
     }

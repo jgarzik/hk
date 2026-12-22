@@ -29,10 +29,7 @@ use crate::ipc::util::{
     IPC_PERM_READ, IPC_PERM_WRITE, IpcObject, IpcOps, KernIpcPerm, ipc_checkperm, ipcget,
 };
 use crate::ipc::{IPC_64, IPC_RMID, IPC_SET, IPC_STAT, IpcNamespace, Shmid64Ds, current_ipc_ns};
-use crate::mm::Vma;
-use crate::mm::vma::{
-    MAP_SHARED, PROT_READ as VMA_PROT_READ, PROT_WRITE as VMA_PROT_WRITE, VM_SHARED, VM_SHM,
-};
+use crate::mm::{Prot, VmFlags, Vma};
 use crate::task::current::current_pid;
 use crate::time::TIMEKEEPER;
 use crate::uaccess::UserPtr;
@@ -427,13 +424,12 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         (aligned, att)
     };
     let prot = if shmflg & SHM_RDONLY != 0 {
-        VMA_PROT_READ
+        Prot::READ
     } else {
-        VMA_PROT_READ | VMA_PROT_WRITE
+        Prot::READ | Prot::WRITE
     };
     // A mapping of the segment's file (Linux shm_mmap)
-    let flags = MAP_SHARED | VM_SHARED | VM_SHM;
-    let mut vma = Vma::new_file(addr, addr + size, prot, flags, file, 0);
+    let mut vma = Vma::new_file(addr, addr + size, prot, VmFlags::SHARED, file, 0);
     vma.shm = Some(attach);
     mm_guard.insert_vma(vma);
     mm_guard.add_total_vm(size / PAGE_SIZE as u64);

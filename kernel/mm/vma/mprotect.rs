@@ -10,8 +10,8 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use super::Prot;
 use super::huge_page::{HUGE_PAGE_SIZE, split_huge_pmd};
-use super::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::FRAME_ALLOCATOR;
 use crate::arch::paging;
 use crate::mm::Mm;
@@ -20,8 +20,8 @@ use crate::mm::pgtable::{PgTables, Pmd};
 use crate::util::error::KernelError;
 
 /// `prot` grants no access at all
-fn prot_none(prot: u32) -> bool {
-    prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0
+fn prot_none(prot: Prot) -> bool {
+    prot.is_empty()
 }
 
 /// Split the 2MB pages of [start, end) that cannot keep a single entry
@@ -34,9 +34,9 @@ pub fn split_huge(
     t: PgTables<'_>,
     start: u64,
     end: u64,
-    prot: u32,
+    prot: Prot,
 ) -> Result<(), KernelError> {
-    struct Split<'a>(&'a Mm, u32);
+    struct Split<'a>(&'a Mm, Prot);
     impl PteWalk for Split<'_> {
         type Err = KernelError;
         const PTES: bool = false;
@@ -61,12 +61,12 @@ pub fn change_protection(
     t: PgTables<'_>,
     start: u64,
     end: u64,
-    prot: u32,
+    prot: Prot,
     up: WriteUpgrade,
 ) {
     struct Change<'a> {
         mm: &'a Mm,
-        prot: u32,
+        prot: Prot,
         up: WriteUpgrade,
     }
     impl PteWalk for Change<'_> {
@@ -74,7 +74,10 @@ pub fn change_protection(
         fn huge(&mut self, pmd: Pmd<'_>, _: u64, _: u64) -> Result<bool, Self::Err> {
             // Wholly inside and accessible (`split_huge`); never shared
             let pmdval = pmd.get();
-            let (w, x) = (self.prot & PROT_WRITE != 0, self.prot & PROT_EXEC != 0);
+            let (w, x) = (
+                self.prot.contains(Prot::WRITE),
+                self.prot.contains(Prot::EXEC),
+            );
             if x && !paging::pte_exec(pmdval) {
                 sync_huge(paging::pte_addr(pmdval) & !(HUGE_PAGE_SIZE - 1));
             }
@@ -117,12 +120,12 @@ pub(super) fn sync_huge(phys: u64) {
 
 /// Rewrite the entry `pte` for `prot` if it maps a page, its PTE lock
 /// held; writable as `up` allows
-fn change_pte(pte: &AtomicU64, prot: u32, up: WriteUpgrade) {
+fn change_pte(pte: &AtomicU64, prot: Prot, up: WriteUpgrade) {
     let old = pte.load(Ordering::Acquire);
     if !paging::pte_present(old) {
         return; // none, or a swap entry: the fault uses the VMA's prot
     }
-    if prot & PROT_EXEC != 0 && !paging::pte_exec(old) {
+    if prot.contains(Prot::EXEC) && !paging::pte_exec(old) {
         // Becomes executable: instruction caches see its data
         paging::sync_page(paging::pte_addr(old), true);
     }
@@ -136,10 +139,10 @@ fn change_pte(pte: &AtomicU64, prot: u32, up: WriteUpgrade) {
         }
     };
     // Write implies read (x86, arm64): a page left read-only keeps it
-    let prot = if write || prot & PROT_WRITE == 0 {
+    let prot = if write || !prot.contains(Prot::WRITE) {
         prot
     } else {
-        (prot & !PROT_WRITE) | PROT_READ
+        (prot - Prot::WRITE) | Prot::READ
     };
     // Under the PTE lock only the MMU changes the entry (accessed /
     // dirty bits, each set once): the update ends after a few attempts

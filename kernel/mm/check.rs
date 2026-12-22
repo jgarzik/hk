@@ -12,7 +12,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::{PROT_EXEC, PROT_READ, PROT_WRITE, VmaMap};
+use super::{Prot, VmaMap};
 use crate::arch::paging;
 
 static REPORTED: AtomicBool = AtomicBool::new(false);
@@ -31,13 +31,13 @@ fn fail(op: &str, what: &str, va: u64, entry: u64) {
 }
 
 /// What a VMA allowing `prot` misses for the leaf `entry`, if anything
-fn excess(entry: u64, prot: u32) -> Option<&'static str> {
+fn excess(entry: u64, prot: Prot) -> Option<&'static str> {
     let none = paging::pte_protnone(entry);
-    if !none && prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
+    if !none && prot.is_empty() {
         Some("accessible entry in a PROT_NONE VMA")
-    } else if !none && paging::pte_write(entry) && prot & PROT_WRITE == 0 {
+    } else if !none && paging::pte_write(entry) && !prot.contains(Prot::WRITE) {
         Some("writable entry in a VMA without PROT_WRITE")
-    } else if paging::pte_exec(entry) && prot & PROT_EXEC == 0 {
+    } else if paging::pte_exec(entry) && !prot.contains(Prot::EXEC) {
         Some("executable entry in a VMA without PROT_EXEC")
     } else if paging::pte_kexec(entry) {
         Some("user entry executable by the kernel")

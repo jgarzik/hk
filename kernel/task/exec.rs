@@ -466,7 +466,7 @@ fn map_sigpage(
     page_table: &mut ArchPageTable,
     vmas: &[crate::mm::Vma],
 ) -> KernelResult<Option<crate::mm::Vma>> {
-    use crate::mm::{PROT_EXEC, PROT_READ, VM_SIGPAGE};
+    use crate::mm::{Prot, VmFlags};
     let Some(code) = crate::arch::signal::SIGPAGE else {
         return Ok(None);
     };
@@ -484,8 +484,8 @@ fn map_sigpage(
     crate::arch::paging::sync_page(frame, true);
     let flags = PageFlags::READ | PageFlags::EXECUTE | PageFlags::USER;
     map_frame(page_table, va, frame, flags)?;
-    let mut vma = anon_vma(va, va + PAGE_SIZE, PROT_READ | PROT_EXEC);
-    vma.flags |= VM_SIGPAGE;
+    let mut vma = anon_vma(va, va + PAGE_SIZE, Prot::READ | Prot::EXEC);
+    vma.flags |= VmFlags::SIGPAGE;
     Ok(Some(vma))
 }
 
@@ -573,22 +573,22 @@ pub fn image_vmas(
     stack_bottom: u64,
     file: Option<&FileRef>,
 ) -> Vec<crate::mm::Vma> {
-    use crate::mm::{PROT_READ, PROT_WRITE, VM_GROWSDOWN};
+    use crate::mm::{Prot, VmFlags};
     let mut vmas = segment_vmas(elf, base, file);
-    let mut stack = anon_vma(stack_bottom, STACK_TOP, PROT_READ | PROT_WRITE);
-    stack.flags |= VM_GROWSDOWN;
+    let mut stack = anon_vma(stack_bottom, STACK_TOP, Prot::READ | Prot::WRITE);
+    stack.flags |= VmFlags::GROWSDOWN;
     vmas.push(stack);
     vmas
 }
 
-fn anon_vma(start: u64, end: u64, prot: u32) -> crate::mm::Vma {
-    use crate::mm::{MAP_ANONYMOUS, MAP_PRIVATE, Vma, vma::anon_vma::AnonVma};
+fn anon_vma(start: u64, end: u64, prot: crate::mm::Prot) -> crate::mm::Vma {
+    use crate::mm::{VmFlags, Vma, vma::anon_vma::AnonVma};
     // Past exec's point of no return: failure cannot be reported
     Vma::new_anon(
         start,
         end,
         prot,
-        MAP_PRIVATE | MAP_ANONYMOUS,
+        VmFlags::ANONYMOUS,
         crate::util::kalloc::arc_nofail(AnonVma::default()),
     )
 }
@@ -665,11 +665,19 @@ fn span_file(elf: &ElfExecutable, base: u64, sp: &Span) -> Option<(u64, u64, u64
 }
 
 /// mmap protection of a segment
-fn seg_prot(f: &crate::util::elf::SegmentFlags) -> u32 {
-    use crate::mm::{PROT_EXEC, PROT_READ, PROT_WRITE};
-    (u32::from(f.read) * PROT_READ)
-        | (u32::from(f.write) * PROT_WRITE)
-        | (u32::from(f.execute) * PROT_EXEC)
+fn seg_prot(f: &crate::util::elf::SegmentFlags) -> crate::mm::Prot {
+    use crate::mm::Prot;
+    let mut prot = Prot::NONE;
+    if f.read {
+        prot |= Prot::READ;
+    }
+    if f.write {
+        prot |= Prot::WRITE;
+    }
+    if f.execute {
+        prot |= Prot::EXEC;
+    }
+    prot
 }
 
 /// The VMAs of `elf` loaded at `base`, one per span; with `file` (the
@@ -677,7 +685,7 @@ fn seg_prot(f: &crate::util::elf::SegmentFlags) -> u32 {
 /// private file VMA, the rest (a partial page, the bss) anonymous ones
 /// around it. They cover exactly the pages `load_elf_segments` maps.
 fn segment_vmas(elf: &ElfExecutable, base: u64, file: Option<&FileRef>) -> Vec<crate::mm::Vma> {
-    use crate::mm::{MAP_PRIVATE, Vma};
+    use crate::mm::{VmFlags, Vma};
     let mut vmas: Vec<Vma> = Vec::new();
     for sp in image_spans(elf, base) {
         let prot = seg_prot(&elf.segments[sp.seg].flags);
@@ -686,7 +694,7 @@ fn segment_vmas(elf: &ElfExecutable, base: u64, file: Option<&FileRef>) -> Vec<c
                 if sp.start < a {
                     vmas.push(anon_vma(sp.start, a, prot));
                 }
-                vmas.push(Vma::new_file(a, b, prot, MAP_PRIVATE, f.clone(), off));
+                vmas.push(Vma::new_file(a, b, prot, VmFlags::empty(), f.clone(), off));
                 if b < sp.end {
                     vmas.push(anon_vma(b, sp.end, prot));
                 }
@@ -1511,7 +1519,7 @@ fn install_exec_vmas(
         ..args
     });
     for vma in vmas {
-        if vma.flags & crate::mm::VM_SIGPAGE != 0 {
+        if vma.flags.contains(crate::mm::VmFlags::SIGPAGE) {
             mm.set_sigpage(vma.start);
         }
         m.add_total_vm(vma.size() / crate::mm::PAGE_SIZE);

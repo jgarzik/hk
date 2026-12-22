@@ -17,7 +17,7 @@ use crate::mm::pgtable::pagewalk::{PteWalk, walk_pte_range};
 use crate::mm::pgtable::{PgTables, Pmd};
 use crate::mm::reclaim::swap::swapfile::swap_count;
 use crate::mm::vma::huge_page::{HUGE_PAGE_SIZE, can_use_huge_pages};
-use crate::mm::{self, Mm, PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE, SwapEntry, Vma, VmaMap};
+use crate::mm::{Mm, PAGE_SIZE, SwapEntry, VmFlags, Vma, VmaMap};
 use crate::util::kmem::KVec;
 
 /// /proc/<pid>/maps: one line per VMA
@@ -134,8 +134,8 @@ fn show_map_vma(out: &mut KVec<u8>, map: &VmaMap, v: &Vma) -> Result<(), KernelE
             crate::fs::name::mangle(&mut p, &name.unwrap_or_default(), b"\n");
             p
         }
-        None if v.flags & mm::VM_GROWSDOWN != 0 => b"[stack]".to_vec(),
-        None if v.flags & mm::VM_SIGPAGE != 0 => b"[sigpage]".to_vec(),
+        None if v.is_growsdown() => b"[stack]".to_vec(),
+        None if v.flags.contains(VmFlags::SIGPAGE) => b"[sigpage]".to_vec(),
         None if v.start >= start_brk
             && v.end <= brk.next_multiple_of(PAGE_SIZE)
             && brk > start_brk =>
@@ -148,9 +148,9 @@ fn show_map_vma(out: &mut KVec<u8>, map: &VmaMap, v: &Vma) -> Result<(), KernelE
     Header {
         range: (v.start, v.end),
         flags: [
-            bit(v.prot & PROT_READ != 0, b'r'),
-            bit(v.prot & PROT_WRITE != 0, b'w'),
-            bit(v.prot & PROT_EXEC != 0, b'x'),
+            bit(v.is_readable(), b'r'),
+            bit(v.is_writable(), b'w'),
+            bit(v.is_executable(), b'x'),
             if v.is_shared() { b's' } else { b'p' },
         ],
         offset: if v.file.is_some() { v.offset } else { 0 },
@@ -353,45 +353,45 @@ impl PteWalk for Stats {
 /// The VmFlags line (Linux show_smap_vma_flags): two letters for each
 /// flag, in the order of Linux's bits
 fn show_vma_flags(out: &mut KVec<u8>, v: &Vma) -> Result<(), KernelError> {
-    let f = |bit: u32| v.flags & bit != 0;
+    let f = |bit: VmFlags| v.flags.contains(bit);
     let shared = v.is_shared();
     // A shared mapping of a file not open for writing never becomes
     // writable (mprotect refuses it)
     let may_write = if shared && v.file.is_some() {
         v.shared_maywrite()
     } else {
-        !f(mm::vma::VM_NOMAYWRITE)
+        !f(VmFlags::NOMAYWRITE)
     };
     let shmem = v
         .file
         .as_ref()
         .and_then(|x| x.get_inode())
         .is_some_and(|i| i.i_mapping().has_flag(AS_SHMEM));
-    let account = (!shared && v.prot & PROT_WRITE != 0) || (shared && shmem);
+    let account = (!shared && v.is_writable()) || (shared && shmem);
     out.try_extend_from_slice(b"VmFlags: ")?;
     for (on, name) in [
-        (v.prot & PROT_READ != 0, b"rd "),
-        (v.prot & PROT_WRITE != 0, b"wr "),
-        (v.prot & PROT_EXEC != 0, b"ex "),
+        (v.is_readable(), b"rd "),
+        (v.is_writable(), b"wr "),
+        (v.is_executable(), b"ex "),
         (shared && may_write, b"sh "),
         (true, b"mr "),
         (may_write, b"mw "),
-        (!f(mm::vma::VM_NOMAYEXEC), b"me "),
+        (!f(VmFlags::NOMAYEXEC), b"me "),
         (shared, b"ms "),
-        (f(mm::VM_GROWSDOWN), b"gd "),
-        (f(mm::vma::VM_LOCKED), b"lo "),
-        (f(mm::vma::VM_SEQ_READ), b"sr "),
-        (f(mm::vma::VM_RAND_READ), b"rr "),
-        (f(mm::vma::VM_DONTCOPY), b"dc "),
-        (f(mm::vma::VM_DONTEXPAND), b"de "),
-        (f(mm::vma::VM_LOCKONFAULT), b"lf "),
-        (account && !f(mm::vma::VM_NORESERVE), b"ac "),
-        (f(mm::vma::VM_NORESERVE), b"nr "),
-        (f(mm::vma::VM_WIPEONFORK), b"wf "),
-        (f(mm::vma::VM_DONTDUMP), b"dd "),
-        (f(mm::vma::VM_MIXEDMAP), b"mm "),
-        (f(mm::vma::VM_HUGEPAGE), b"hg "),
-        (f(mm::vma::VM_NOHUGEPAGE), b"nh "),
+        (f(VmFlags::GROWSDOWN), b"gd "),
+        (f(VmFlags::LOCKED), b"lo "),
+        (f(VmFlags::SEQ_READ), b"sr "),
+        (f(VmFlags::RAND_READ), b"rr "),
+        (f(VmFlags::DONTCOPY), b"dc "),
+        (f(VmFlags::DONTEXPAND), b"de "),
+        (f(VmFlags::LOCKONFAULT), b"lf "),
+        (account && !f(VmFlags::NORESERVE), b"ac "),
+        (f(VmFlags::NORESERVE), b"nr "),
+        (f(VmFlags::WIPEONFORK), b"wf "),
+        (f(VmFlags::DONTDUMP), b"dd "),
+        (f(VmFlags::MIXEDMAP), b"mm "),
+        (f(VmFlags::HUGEPAGE), b"hg "),
+        (f(VmFlags::NOHUGEPAGE), b"nh "),
     ] {
         if on {
             out.try_extend_from_slice(name)?;

@@ -171,7 +171,7 @@ fn selftest_in(mm: &Mm, t: PgTables<'_>) -> Option<&'static str> {
         };
         // SAFETY: a fresh frame, reached through the direct map
         unsafe { *phys_to_virt(frame).cast::<u64>() = 0xa5a5_0000 + i as u64 };
-        *pte = paging::mk_pte(frame, super::PROT_READ | super::PROT_WRITE);
+        *pte = paging::mk_pte(frame, super::Prot::READ | super::Prot::WRITE);
         p.lock().store(va, *pte);
         super::rmap::page_add_file_rmap(frame);
     }

@@ -169,21 +169,21 @@ pub fn pte_protnone(pte: u64) -> bool {
     pte & (PAGE_PRESENT | PAGE_PROTNONE | crate::mm::SwapEntry::SWAP_MARKER) == PAGE_PROTNONE
 }
 
-/// `pte` with the protection `prot` (PROT_*; Linux pte_modify): none
+/// `pte` with the protection `prot` (Linux pte_modify): none
 /// at all makes it protnone; it is writable only if `prot` asks for it
 /// and it is not a copy-on-write share. Frame, accessed/dirty and cache
 /// bits are kept.
-pub fn pte_modify(pte: u64, prot: u32) -> u64 {
-    use crate::mm::{PROT_EXEC, PROT_READ, PROT_WRITE};
+pub fn pte_modify(pte: u64, prot: crate::mm::Prot) -> u64 {
+    use crate::mm::Prot;
     let keep = pte & !(PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE | PAGE_PROTNONE);
-    if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
+    if prot.is_empty() {
         return keep | PAGE_PROTNONE | PAGE_NO_EXECUTE;
     }
     let mut e = keep | PAGE_PRESENT;
-    if prot & PROT_WRITE != 0 && pte & PAGE_COW == 0 {
+    if prot.contains(Prot::WRITE) && pte & PAGE_COW == 0 {
         e |= PAGE_WRITABLE;
     }
-    if prot & PROT_EXEC == 0 {
+    if !prot.contains(Prot::EXEC) {
         e |= PAGE_NO_EXECUTE;
     }
     e
@@ -411,18 +411,19 @@ pub fn pmd_mkprot(pmd: u64, writable: bool, executable: bool) -> u64 {
     e
 }
 
-/// A user leaf entry for `phys` with the protection of a VMA (PROT_*),
-/// marked accessed (Linux mk_pte + pte_mkyoung); PROT_NONE gives a
+/// A user leaf entry for `phys` with the protection of a VMA,
+/// marked accessed (Linux mk_pte + pte_mkyoung); `Prot::NONE` gives a
 /// protnone entry (Linux vm_page_prot PAGE_NONE)
-pub fn mk_pte(phys: u64, prot: u32) -> u64 {
+pub fn mk_pte(phys: u64, prot: crate::mm::Prot) -> u64 {
+    use crate::mm::Prot;
     let mut pte = phys | PAGE_PRESENT | PAGE_USER | PAGE_ACCESSED;
-    if prot & crate::mm::PROT_WRITE != 0 {
+    if prot.contains(Prot::WRITE) {
         pte |= PAGE_WRITABLE;
     }
-    if prot & crate::mm::PROT_EXEC == 0 {
+    if !prot.contains(Prot::EXEC) {
         pte |= PAGE_NO_EXECUTE;
     }
-    if prot & (crate::mm::PROT_READ | crate::mm::PROT_WRITE | crate::mm::PROT_EXEC) == 0 {
+    if prot.is_empty() {
         return pte_modify(pte, prot);
     }
     pte

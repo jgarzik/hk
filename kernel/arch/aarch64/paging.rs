@@ -233,22 +233,22 @@ pub fn pte_protnone(pte: u64) -> bool {
     pte & (1 | PTE_PROTNONE | crate::mm::SwapEntry::SWAP_MARKER) == PTE_PROTNONE
 }
 
-/// `pte` with the protection `prot` (PROT_*; Linux pte_modify): none
+/// `pte` with the protection `prot` (Linux pte_modify): none
 /// at all makes it protnone (invalid); it is writable only if `prot`
 /// asks for it and it is not a copy-on-write share. Frame and memory
 /// attributes are kept: only permissions change, which needs no
 /// break-before-make.
-pub fn pte_modify(pte: u64, prot: u32) -> u64 {
-    use crate::mm::{PROT_EXEC, PROT_READ, PROT_WRITE};
+pub fn pte_modify(pte: u64, prot: crate::mm::Prot) -> u64 {
+    use crate::mm::Prot;
     let keep = pte & !(1 | AP_RDONLY | PXN | UXN | PTE_PROTNONE);
-    if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
+    if prot.is_empty() {
         return keep | PTE_PROTNONE | AP_RDONLY | PXN | UXN;
     }
     let mut e = keep | 1 | PXN;
-    if prot & PROT_WRITE == 0 || pte & PAGE_COW != 0 {
+    if !prot.contains(Prot::WRITE) || pte & PAGE_COW != 0 {
         e |= AP_RDONLY;
     }
-    if prot & PROT_EXEC == 0 {
+    if !prot.contains(Prot::EXEC) {
         e |= UXN;
     }
     e
@@ -509,22 +509,23 @@ pub fn pmd_mkprot(pmd: u64, writable: bool, executable: bool) -> u64 {
     (pmd & !perm) | (leaf_attrs(flags) & perm)
 }
 
-/// A user leaf entry for `phys` with the protection of a VMA (PROT_*),
-/// access flag set (Linux mk_pte + pte_mkyoung); PROT_NONE gives a
+/// A user leaf entry for `phys` with the protection of a VMA,
+/// access flag set (Linux mk_pte + pte_mkyoung); `Prot::NONE` gives a
 /// protnone entry (Linux vm_page_prot PAGE_NONE)
-pub fn mk_pte(phys: u64, prot: u32) -> u64 {
+pub fn mk_pte(phys: u64, prot: crate::mm::Prot) -> u64 {
+    use crate::mm::Prot;
     let mut pte = phys | DESC_PAGE | AF | SH_INNER | ATTR_IDX_NORMAL | NG;
-    pte |= if prot & crate::mm::PROT_WRITE != 0 {
+    pte |= if prot.contains(Prot::WRITE) {
         AP_EL0_RW
     } else {
         AP_EL0_RO
     };
     // Never executable at EL1 (Linux sets PXN on every user mapping)
     pte |= PXN;
-    if prot & crate::mm::PROT_EXEC == 0 {
+    if !prot.contains(Prot::EXEC) {
         pte |= UXN;
     }
-    if prot & (crate::mm::PROT_READ | crate::mm::PROT_WRITE | crate::mm::PROT_EXEC) == 0 {
+    if prot.is_empty() {
         return pte_modify(pte, prot);
     }
     pte

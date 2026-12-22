@@ -212,15 +212,18 @@ fn map_ring(ring: &Arc<AioRing>) -> KernelResult<u64> {
         ring.clone(),
         crate::fs::file::flags::O_RDWR,
     )?;
-    use crate::mm::vma::{MAP_SHARED, PROT_READ, PROT_WRITE, VM_DONTCOPY, VM_DONTEXPAND};
+    use crate::mm::vma::{MmapFlags, Prot, VmFlags};
     crate::mm::vma::syscall::do_mmap(
         0,
         ring.bytes(),
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED,
+        Prot::READ | Prot::WRITE,
+        MmapFlags {
+            vm_flags: VmFlags::SHARED,
+            ..MmapFlags::default()
+        },
         Some(file),
         0,
-        VM_DONTCOPY | VM_DONTEXPAND,
+        VmFlags::DONTCOPY | VmFlags::DONTEXPAND,
     )
     .map_err(|e| match e {
         KernelError::Interrupted => e,

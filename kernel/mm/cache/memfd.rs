@@ -167,19 +167,23 @@ pub fn fcntl(file: &FileRef, cmd: i32, arg: u64) -> KernelResult<i64> {
 /// shared writable mapping is EPERM, a read-only shared one may never
 /// become writable (VM_NOMAYWRITE in the result); private mappings are
 /// unaffected
-pub fn check_seals_mmap(file: &File, prot: u32, shared: bool) -> Result<u32, KernelError> {
+pub fn check_seals_mmap(
+    file: &File,
+    prot: crate::mm::Prot,
+    shared: bool,
+) -> Result<crate::mm::VmFlags, KernelError> {
     let Some(inode) = file.get_inode() else {
-        return Ok(0);
+        return Ok(crate::mm::VmFlags::empty());
     };
     let seals = crate::fs::filesystems::ramfs::with_seals(&inode, |s| s.load(Ordering::Acquire))
         .unwrap_or(0);
     if !shared || seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) == 0 {
-        return Ok(0);
+        return Ok(crate::mm::VmFlags::empty());
     }
-    if prot & crate::mm::PROT_WRITE != 0 {
+    if prot.contains(crate::mm::Prot::WRITE) {
         return Err(KernelError::NotPermitted);
     }
-    Ok(crate::mm::vma::VM_NOMAYWRITE)
+    Ok(crate::mm::VmFlags::NOMAYWRITE)
 }
 
 /// vm.memfd_noexec, per pid namespace (Linux

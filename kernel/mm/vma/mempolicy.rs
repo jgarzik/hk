@@ -1026,14 +1026,9 @@ mod tests {
 
     #[test]
     fn mbind_splits_and_merges() {
-        use crate::mm::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, Vma, VmaMap};
+        use crate::mm::{Prot, VmFlags, Vma, VmaMap};
         let mut m = VmaMap::new(0x7000_0000);
-        m.insert_vma(Vma::new(
-            0x10000,
-            0x14000,
-            PROT_READ,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-        ));
+        m.insert_vma(Vma::new(0x10000, 0x14000, Prot::READ, VmFlags::ANONYMOUS));
         let bind = mpol_set_nodemask(mpol_new(MPOL_BIND, 0, 1).unwrap().unwrap(), 1, 1).unwrap();
         let spans = |m: &VmaMap| -> alloc::vec::Vec<(u64, u64, bool)> {
             m.iter()

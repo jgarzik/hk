@@ -15,244 +15,195 @@ pub mod remote;
 pub mod rmap;
 pub mod shared;
 pub mod syscall;
+pub mod uapi;
 
 use alloc::sync::Arc;
 
 use self::anon_vma::AnonVma;
 use crate::fs::FileRef;
+use crate::util::error::KernelError;
 
-/// Protection flags - Linux PROT_* values
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const PROT_NONE: u32 = 0;
-pub const PROT_READ: u32 = 1;
-pub const PROT_WRITE: u32 = 2;
-pub const PROT_EXEC: u32 = 4;
-/// PROT_SEM - page may be used for atomic operations (futex)
-/// Linux accepts this flag but it's a no-op on x86-64/aarch64
-pub const PROT_SEM: u32 = 0x8;
-/// PROT_GROWSDOWN - mprotect: extend change to start of growsdown VMA
-pub const PROT_GROWSDOWN: u32 = 0x0100_0000;
-/// PROT_GROWSUP - mprotect: extend change to end of growsup VMA
-/// Note: Always fails with EINVAL on x86-64/aarch64 (no VM_GROWSUP VMAs)
-pub const PROT_GROWSUP: u32 = 0x0200_0000;
+bitflags::bitflags! {
+    /// Kernel-internal page protection flags stored on [`Vma::prot`].
+    ///
+    /// Empty ([`Prot::NONE`]) represents `PROT_NONE` (no access).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Prot: u8 {
+        /// Pages may be read.
+        const READ  = 1 << 0;
+        /// Pages may be written.
+        const WRITE = 1 << 1;
+        /// Pages may be executed.
+        const EXEC  = 1 << 2;
+    }
+}
 
-/// Map flags - Linux MAP_* values
-pub const MAP_SHARED: u32 = 0x01;
-pub const MAP_PRIVATE: u32 = 0x02;
-pub const MAP_FIXED: u32 = 0x10;
-pub const MAP_ANONYMOUS: u32 = 0x20;
-/// MAP_GROWSDOWN - stack-like segment that grows downward on page faults
-pub const MAP_GROWSDOWN: u32 = 0x0100;
-/// MAP_DENYWRITE - ignored for Linux ABI compatibility (deprecated)
-/// Linux kernel explicitly ignores this flag (see include/linux/mman.h)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MAP_DENYWRITE: u32 = 0x0800;
-/// MAP_EXECUTABLE - ignored for Linux ABI compatibility (deprecated)
-/// Linux kernel explicitly ignores this flag (see include/linux/mman.h)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MAP_EXECUTABLE: u32 = 0x1000;
-/// MAP_LOCKED - lock pages in memory (Linux mman.h value)
-/// Note: Same value as VM_LOCKED (0x2000) - Linux uses calc_vm_flag_bits() for identity mapping
-pub const MAP_LOCKED: u32 = 0x2000;
-/// MAP_POPULATE - prefault page tables (populate pages immediately after mmap)
-pub const MAP_POPULATE: u32 = 0x8000;
-/// MAP_NONBLOCK - don't block on I/O when used with MAP_POPULATE
-/// When combined with MAP_POPULATE, the populate step is skipped
-pub const MAP_NONBLOCK: u32 = 0x10000;
-/// MAP_STACK - hint for stack allocation (no-op in hk, no THP support)
-/// Linux uses this to set VM_NOHUGEPAGE when transparent huge pages are enabled
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MAP_STACK: u32 = 0x20000;
-/// MAP_FIXED_NOREPLACE - like MAP_FIXED but fails with EEXIST instead of unmapping
-/// Safer alternative to MAP_FIXED that doesn't silently replace existing mappings
-pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
-/// MAP_NORESERVE - don't reserve swap space for this mapping
-/// Allows large sparse mappings without requiring swap reservation upfront
-pub const MAP_NORESERVE: u32 = 0x4000;
-/// MAP_HUGETLB - use huge TLB pages (implemented via THP support)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MAP_HUGETLB: u32 = 0x40000;
-/// MAP_SYNC - perform synchronous page faults for DAX mappings
-/// Requires DAX filesystem support; returns EOPNOTSUPP without it
-pub const MAP_SYNC: u32 = 0x80000;
-/// MAP_SHARED_VALIDATE - like MAP_SHARED but validates unknown flags
-/// Required for MAP_SYNC to work; with plain MAP_SHARED, unknown flags are ignored
-pub const MAP_SHARED_VALIDATE: u32 = 0x03;
+impl Prot {
+    /// No access (`PROT_NONE`).
+    pub const NONE: Self = Self::empty();
 
-/// Return value for failed mmap
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MAP_FAILED: i64 = -1;
+    /// Translate raw Linux `PROT_*` syscall bits into typed [`Prot`].
+    ///
+    /// Accepts `PROT_NONE` (`0`), `PROT_READ`, `PROT_WRITE`, `PROT_EXEC`, and
+    /// `PROT_SEM` (Linux no-op on x86-64/aarch64). Rejects any unknown bit
+    /// (including `PROT_GROWSDOWN`/`PROT_GROWSUP`, which `sys_mprotect` strips
+    /// before calling this) with `EINVAL`.
+    pub const fn from_user(raw: u32) -> Result<Self, KernelError> {
+        let valid = uapi::PROT_READ | uapi::PROT_WRITE | uapi::PROT_EXEC | uapi::PROT_SEM;
+        if raw & !valid != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let mut p = Self::NONE;
+        if raw & uapi::PROT_READ != 0 {
+            p = p.union(Self::READ);
+        }
+        if raw & uapi::PROT_WRITE != 0 {
+            p = p.union(Self::WRITE);
+        }
+        if raw & uapi::PROT_EXEC != 0 {
+            p = p.union(Self::EXEC);
+        }
+        Ok(p)
+    }
+}
 
-// ============================================================================
-// VMA flags (internal kernel flags, stored in Vma.flags alongside MAP_*)
-// These use higher bits to avoid conflict with MAP_* flags
-// ============================================================================
+bitflags::bitflags! {
+    /// Kernel-internal VMA flags stored on [`Vma::flags`].
+    ///
+    /// Strictly disjoint from raw Linux UAPI `MAP_*` bits: all `MAP_*` flags
+    /// are translated once at the syscall boundary via [`MmapFlags::from_user`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct VmFlags: u32 {
+        /// Shared mapping (`MAP_SHARED` / `MAP_SHARED_VALIDATE`); unset means private.
+        const SHARED      = 1 << 0;
+        /// Anonymous mapping (not file-backed).
+        const ANONYMOUS   = 1 << 1;
+        /// VMA can expand downward on page faults (stack-like growth, `MAP_GROWSDOWN`).
+        const GROWSDOWN   = 1 << 2;
+        /// Pages in this VMA are memory-locked (cannot be swapped out).
+        const LOCKED      = 1 << 3;
+        /// Pages will be locked on fault (deferred locking for `mlock2`/`MCL_ONFAULT`).
+        const LOCKONFAULT = 1 << 4;
+        /// VMA has random access pattern (`madvise(MADV_RANDOM)`).
+        const RAND_READ   = 1 << 5;
+        /// VMA has sequential access pattern (`madvise(MADV_SEQUENTIAL)`).
+        const SEQ_READ    = 1 << 6;
+        /// VMA should not be copied on fork (`madvise(MADV_DONTFORK)` / AIO ring).
+        const DONTCOPY    = 1 << 7;
+        /// `mremap` may not grow the mapping or keep it with `MREMAP_DONTUNMAP` (AIO ring).
+        const DONTEXPAND  = 1 << 8;
+        /// VMA should not be included in core dumps (`madvise(MADV_DONTDUMP)`).
+        const DONTDUMP    = 1 << 9;
+        /// VMA explicitly allows transparent huge pages (`madvise(MADV_HUGEPAGE)`).
+        const HUGEPAGE    = 1 << 10;
+        /// VMA explicitly prohibits transparent huge pages (`madvise(MADV_NOHUGEPAGE)`).
+        const NOHUGEPAGE  = 1 << 11;
+        /// VMA does not require swap reservation (`MAP_NORESERVE`).
+        const NORESERVE   = 1 << 12;
+        /// VMA should be zeroed in child on fork (`madvise(MADV_WIPEONFORK)`).
+        const WIPEONFORK  = 1 << 13;
+        /// File mapping made from a `noexec` mount: never `PROT_EXEC` via `mprotect`.
+        const NOMAYEXEC   = 1 << 14;
+        /// Signal return trampoline page (arm64 `[sigpage]`).
+        const SIGPAGE     = 1 << 15;
+        /// Read-only shared mapping of a write-sealed memfd: never `PROT_WRITE`.
+        const NOMAYWRITE  = 1 << 16;
+        /// Driver pages inserted at mmap (`vm_insert_pages`): fork copies entries,
+        /// nothing faults back in (`SIGBUS`), never merges with a neighbour.
+        const MIXEDMAP    = 1 << 17;
+    }
+}
 
-/// Pages in this VMA are memory-locked (cannot be swapped out)
-/// Matches Linux VM_LOCKED bit position
-pub const VM_LOCKED: u32 = 0x2000;
+impl VmFlags {
+    /// Combined mask for all lock-related VMA flags.
+    pub const LOCKED_MASK: Self = Self::LOCKED.union(Self::LOCKONFAULT);
 
-/// Pages will be locked on fault (deferred locking for mlock2/MCL_ONFAULT)
-/// Matches Linux VM_LOCKONFAULT bit position
-pub const VM_LOCKONFAULT: u32 = 0x0001_0000;
+    /// Special mappings whose pages are not ordinary memory (`DONTEXPAND | MIXEDMAP`).
+    pub const SPECIAL: Self = Self::DONTEXPAND.union(Self::MIXEDMAP);
+}
 
-/// Combined mask for all lock-related VMA flags
-pub const VM_LOCKED_MASK: u32 = VM_LOCKED | VM_LOCKONFAULT;
+/// Placement policy requested by `mmap(2)` (`MAP_FIXED` / `MAP_FIXED_NOREPLACE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MapFixed {
+    /// Hint only: kernel may place the mapping at any free area.
+    #[default]
+    None,
+    /// Exact address required; replace any overlapping existing mappings (`MAP_FIXED`).
+    Fixed,
+    /// Exact address required; fail with `EEXIST` if any overlap (`MAP_FIXED_NOREPLACE`).
+    NoReplace,
+}
 
-/// VMA is backed by System V shared memory segment
-/// Uses a high bit to avoid conflicts with standard flags
-pub const VM_SHM: u32 = 0x0002_0000;
+/// Validated, kernel-typed translation of raw Linux `MAP_*` flags at the
+/// `mmap(2)` syscall boundary.
+///
+/// Transient directives (`MAP_FIXED*`, `MAP_ANONYMOUS`, `MAP_LOCKED`,
+/// `MAP_POPULATE`/`MAP_NONBLOCK`) live as explicit fields and are never stored
+/// as raw `MAP_*` bits in [`Vma::flags`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MmapFlags {
+    /// Initial kernel-internal [`VmFlags`] implied by `MAP_*` (`SHARED`,
+    /// `GROWSDOWN`, `NORESERVE`).
+    pub vm_flags: VmFlags,
+    /// `MAP_ANONYMOUS`: ignore `fd` and map zeroed memory (or tmpfs if shared).
+    pub anonymous: bool,
+    /// `MAP_FIXED` / `MAP_FIXED_NOREPLACE` placement policy.
+    pub fixed: MapFixed,
+    /// `MAP_LOCKED`: lock pages in memory (subject to `RLIMIT_MEMLOCK`).
+    pub locked: bool,
+    /// `MAP_POPULATE` without `MAP_NONBLOCK`: prefault pages after mapping.
+    pub populate: bool,
+}
 
-/// VMA is a shared mapping (MAP_SHARED)
-/// This affects how page faults are handled - shared mappings
-/// share the same physical pages and writes are visible to all
-pub const VM_SHARED: u32 = 0x0004_0000;
+impl MmapFlags {
+    /// Translate raw Linux `MAP_*` syscall bits once at the `mmap(2)` boundary.
+    pub const fn from_user(raw: u32) -> Result<Self, KernelError> {
+        let is_shared = match raw & uapi::MAP_SHARED_VALIDATE {
+            uapi::MAP_SHARED => true,
+            uapi::MAP_PRIVATE => false,
+            uapi::MAP_SHARED_VALIDATE => {
+                if raw & !uapi::LEGACY_MAP_MASK != 0 {
+                    return Err(KernelError::OperationNotSupported);
+                }
+                true
+            }
+            _ => return Err(KernelError::InvalidArgument),
+        };
 
-/// VMA can expand downward on page faults (stack-like growth)
-/// Set when MAP_GROWSDOWN is used during mmap
-pub const VM_GROWSDOWN: u32 = 0x0008_0000;
+        let mut vm_flags = VmFlags::empty();
+        if is_shared {
+            vm_flags = vm_flags.union(VmFlags::SHARED);
+        }
+        if raw & uapi::MAP_GROWSDOWN != 0 {
+            vm_flags = vm_flags.union(VmFlags::GROWSDOWN);
+        }
+        if raw & uapi::MAP_NORESERVE != 0 {
+            vm_flags = vm_flags.union(VmFlags::NORESERVE);
+        }
 
-/// VMA has random access pattern (madvise MADV_RANDOM)
-pub const VM_RAND_READ: u32 = 0x0010_0000;
+        let fixed = if raw & uapi::MAP_FIXED_NOREPLACE != 0 {
+            MapFixed::NoReplace
+        } else if raw & uapi::MAP_FIXED != 0 {
+            MapFixed::Fixed
+        } else {
+            MapFixed::None
+        };
 
-/// VMA has sequential access pattern (madvise MADV_SEQUENTIAL)
-pub const VM_SEQ_READ: u32 = 0x0020_0000;
+        Ok(Self {
+            vm_flags,
+            anonymous: raw & uapi::MAP_ANONYMOUS != 0,
+            fixed,
+            locked: raw & uapi::MAP_LOCKED != 0,
+            populate: (raw & (uapi::MAP_POPULATE | uapi::MAP_NONBLOCK)) == uapi::MAP_POPULATE,
+        })
+    }
 
-/// VMA should not be copied on fork (madvise MADV_DONTFORK)
-pub const VM_DONTCOPY: u32 = 0x0040_0000;
-
-/// mremap may not grow the mapping, nor keep it with MREMAP_DONTUNMAP
-/// (Linux VM_DONTEXPAND: AIO's ring)
-pub const VM_DONTEXPAND: u32 = 0x0000_0400;
-
-/// Mappings whose pages are not ordinary memory, nor to be grown,
-/// merged or inherited as such (Linux VM_SPECIAL: VM_IO, VM_DONTEXPAND,
-/// VM_PFNMAP, VM_MIXEDMAP; hk has no VM_IO or VM_PFNMAP mappings)
-pub const VM_SPECIAL: u32 = VM_DONTEXPAND | VM_MIXEDMAP;
-
-/// VMA should not be included in core dumps (madvise MADV_DONTDUMP)
-pub const VM_DONTDUMP: u32 = 0x0080_0000;
-
-/// VMA explicitly allows transparent huge pages (madvise MADV_HUGEPAGE)
-/// When set, the kernel will try to use 2MB pages for this VMA
-pub const VM_HUGEPAGE: u32 = 0x0100_0000;
-
-/// VMA explicitly prohibits transparent huge pages (madvise MADV_NOHUGEPAGE)
-/// When set, the kernel will never use huge pages for this VMA
-pub const VM_NOHUGEPAGE: u32 = 0x0200_0000;
-
-/// VMA does not require swap reservation (MAP_NORESERVE)
-/// Allows overcommit for this mapping without swap backing guarantee
-pub const VM_NORESERVE: u32 = 0x0400_0000;
-
-/// VMA should be zeroed in child on fork (madvise MADV_WIPEONFORK)
-/// Useful for sensitive data that shouldn't be inherited
-pub const VM_WIPEONFORK: u32 = 0x0800_0000;
-
-/// A file mapping made from a noexec mount: never PROT_EXEC later (Linux
-/// do_mmap clears VM_MAYEXEC, so mprotect is EACCES whatever the mount
-/// becomes)
-pub const VM_NOMAYEXEC: u32 = 0x1000_0000;
-
-/// The signal return trampoline's page (arm64; Linux: the vDSO special
-/// mapping), shown as [sigpage] in /proc/<pid>/maps
-pub const VM_SIGPAGE: u32 = 0x2000_0000;
-
-/// A read-only shared mapping of a write-sealed memfd: never PROT_WRITE
-/// (Linux memfd_check_seals_mmap clears VM_MAYWRITE)
-pub const VM_NOMAYWRITE: u32 = 0x4000_0000;
-
-/// A driver's pages inserted at mmap (Linux VM_MIXEDMAP from
-/// vm_insert_pages): fork copies the entries, nothing faults back in
-/// (SIGBUS), it never merges with a neighbour
-pub const VM_MIXEDMAP: u32 = 0x8000_0000;
-
-// ============================================================================
-// msync flags (MS_*)
-// ============================================================================
-
-/// MS_ASYNC - Schedule write but don't wait (no-op in modern Linux)
-pub const MS_ASYNC: i32 = 1;
-
-/// MS_INVALIDATE - Invalidate cached pages
-pub const MS_INVALIDATE: i32 = 2;
-
-/// MS_SYNC - Synchronously write dirty pages to disk
-pub const MS_SYNC: i32 = 4;
-
-// ============================================================================
-// madvise flags (MADV_*)
-// ============================================================================
-
-/// MADV_NORMAL - No special treatment (default)
-pub const MADV_NORMAL: i32 = 0;
-
-/// MADV_RANDOM - Expect random page references
-pub const MADV_RANDOM: i32 = 1;
-
-/// MADV_SEQUENTIAL - Expect sequential page references
-pub const MADV_SEQUENTIAL: i32 = 2;
-
-/// MADV_WILLNEED - Will need these pages soon (prefault)
-pub const MADV_WILLNEED: i32 = 3;
-
-/// MADV_DONTNEED - Don't need these pages (zap and free)
-pub const MADV_DONTNEED: i32 = 4;
-
-/// MADV_FREE - Mark pages as lazily freeable (kernel may free them if needed)
-pub const MADV_FREE: i32 = 8;
-
-/// MADV_DONTFORK - Don't copy this VMA on fork
-pub const MADV_DONTFORK: i32 = 10;
-
-/// MADV_DOFORK - Do copy this VMA on fork (undo MADV_DONTFORK)
-pub const MADV_DOFORK: i32 = 11;
-
-/// MADV_DONTDUMP - Don't include in core dumps
-pub const MADV_DONTDUMP: i32 = 16;
-
-/// MADV_DODUMP - Include in core dumps (undo MADV_DONTDUMP)
-pub const MADV_DODUMP: i32 = 17;
-
-/// MADV_HUGEPAGE - Mark region as suitable for transparent huge pages
-/// Linux value from include/uapi/asm-generic/mman-common.h
-pub const MADV_HUGEPAGE: i32 = 14;
-
-/// MADV_NOHUGEPAGE - Mark region as unsuitable for transparent huge pages
-/// Linux value from include/uapi/asm-generic/mman-common.h
-pub const MADV_NOHUGEPAGE: i32 = 15;
-
-/// MADV_REMOVE - Remove pages (punch hole in file, swap entries, or private anonymous)
-/// For file mappings: like fallocate(FALLOC_FL_PUNCH_HOLE) without file write permission
-pub const MADV_REMOVE: i32 = 9;
-
-/// MADV_WIPEONFORK - Zero this VMA in child on fork
-/// Useful for sensitive data that shouldn't be inherited
-pub const MADV_WIPEONFORK: i32 = 18;
-
-/// MADV_KEEPONFORK - Undo MADV_WIPEONFORK (normal fork behavior)
-pub const MADV_KEEPONFORK: i32 = 19;
-
-/// MADV_COLD - Deactivate pages (hint for LRU demotion)
-/// Pages will be moved to inactive list for faster reclaim
-pub const MADV_COLD: i32 = 20;
-
-/// MADV_PAGEOUT - Reclaim pages (swap out or writeback and free)
-/// Proactive memory reclaim hint
-pub const MADV_PAGEOUT: i32 = 21;
-
-// ============================================================================
-// mremap flags (MREMAP_*)
-// ============================================================================
-
-/// MREMAP_MAYMOVE - Allow kernel to move mapping if can't resize in-place
-pub const MREMAP_MAYMOVE: u32 = 1;
-
-/// MREMAP_FIXED - Move to exact new_addr (implies MREMAP_MAYMOVE)
-pub const MREMAP_FIXED: u32 = 2;
-
-/// MREMAP_DONTUNMAP - Keep original mapping after move (requires old_len == new_len)
-pub const MREMAP_DONTUNMAP: u32 = 4;
+    /// True if this request creates a shared mapping (`MAP_SHARED` / `MAP_SHARED_VALIDATE`).
+    #[inline]
+    pub const fn is_shared(self) -> bool {
+        self.vm_flags.contains(VmFlags::SHARED)
+    }
+}
 
 /// Page size (4KB)
 pub const PAGE_SIZE: u64 = 4096;
@@ -264,10 +215,10 @@ pub struct Vma {
     pub start: u64,
     /// End address (page-aligned, exclusive)
     pub end: u64,
-    /// Protection flags (PROT_READ | PROT_WRITE | PROT_EXEC)
-    pub prot: u32,
-    /// Map flags (MAP_SHARED, MAP_PRIVATE, MAP_ANONYMOUS, etc.)
-    pub flags: u32,
+    /// Protection flags (`Prot::READ | Prot::WRITE | Prot::EXEC`)
+    pub prot: Prot,
+    /// Kernel-internal VMA flags (`VmFlags`)
+    pub flags: VmFlags,
     /// File backing (None for anonymous mappings)
     pub file: Option<FileRef>,
     /// Offset within file (in bytes, page-aligned)
@@ -336,7 +287,7 @@ impl Drop for VmHold {
 
 impl Vma {
     /// Create a new VMA
-    pub fn new(start: u64, end: u64, prot: u32, flags: u32) -> Self {
+    pub fn new(start: u64, end: u64, prot: Prot, flags: VmFlags) -> Self {
         Self {
             start,
             end,
@@ -351,8 +302,8 @@ impl Vma {
     pub fn new_file(
         start: u64,
         end: u64,
-        prot: u32,
-        flags: u32,
+        prot: Prot,
+        flags: VmFlags,
         file: FileRef,
         offset: u64,
     ) -> Self {
@@ -365,12 +316,18 @@ impl Vma {
 
     /// Create a new anonymous VMA with anon_vma tracking
     ///
-    /// Used for MAP_ANONYMOUS | MAP_PRIVATE mappings that need
-    /// reverse mapping support for swap-out.
-    pub fn new_anon(start: u64, end: u64, prot: u32, flags: u32, anon_vma: Arc<AnonVma>) -> Self {
+    /// Used for private anonymous mappings that need reverse mapping support
+    /// for swap-out. Ensures [`VmFlags::ANONYMOUS`] is set.
+    pub fn new_anon(
+        start: u64,
+        end: u64,
+        prot: Prot,
+        flags: VmFlags,
+        anon_vma: Arc<AnonVma>,
+    ) -> Self {
         Self {
             anon_vma: Some(anon_vma),
-            ..Self::new(start, end, prot, flags)
+            ..Self::new(start, end, prot, flags | VmFlags::ANONYMOUS)
         }
     }
 
@@ -396,31 +353,37 @@ impl Vma {
     /// Check if this is an anonymous mapping
     #[inline]
     pub fn is_anonymous(&self) -> bool {
-        self.flags & MAP_ANONYMOUS != 0
+        self.flags.contains(VmFlags::ANONYMOUS)
     }
 
     /// Check if this is a private mapping
     #[inline]
     pub fn is_private(&self) -> bool {
-        self.flags & MAP_PRIVATE != 0
+        !self.is_shared()
     }
 
     /// Check if this is a shared mapping
     #[inline]
     pub fn is_shared(&self) -> bool {
-        self.flags & MAP_SHARED != 0
+        self.flags.contains(VmFlags::SHARED)
+    }
+
+    /// Check if this VMA is readable
+    #[inline]
+    pub fn is_readable(&self) -> bool {
+        self.prot.contains(Prot::READ)
     }
 
     /// Check if this VMA is writable
     #[inline]
     pub fn is_writable(&self) -> bool {
-        self.prot & PROT_WRITE != 0
+        self.prot.contains(Prot::WRITE)
     }
 
     /// Check if this VMA is executable
     #[inline]
     pub fn is_executable(&self) -> bool {
-        self.prot & PROT_EXEC != 0
+        self.prot.contains(Prot::EXEC)
     }
 
     /// A shared mapping whose pages are dirty-tracked (Linux
@@ -443,21 +406,21 @@ impl Vma {
     /// vma_is_shared_maywrite: VM_SHARED and VM_MAYWRITE, the file open
     /// for writing and not write-sealed at mmap)
     pub fn shared_maywrite(&self) -> bool {
-        self.flags & VM_SHARED != 0
-            && self.flags & VM_NOMAYWRITE == 0
+        self.flags.contains(VmFlags::SHARED)
+            && !self.flags.contains(VmFlags::NOMAYWRITE)
             && self.file.as_ref().is_some_and(|f| f.is_writable())
     }
 
     /// Check if this VMA is memory-locked
     #[inline]
     pub fn is_locked(&self) -> bool {
-        self.flags & VM_LOCKED != 0
+        self.flags.contains(VmFlags::LOCKED)
     }
 
     /// Check if this VMA can grow downward (stack-like)
     #[inline]
     pub fn is_growsdown(&self) -> bool {
-        self.flags & VM_GROWSDOWN != 0
+        self.flags.contains(VmFlags::GROWSDOWN)
     }
 
     /// Check if this VMA can merge with another adjacent VMA
@@ -533,12 +496,6 @@ impl Vma {
         self.is_anonymous() && self.is_private()
     }
 
-    /// Set the anon_vma for this VMA (clearing any prior ancestor chain)
-    pub fn set_anon_vma(&mut self, anon_vma: Arc<AnonVma>) {
-        self.anon_vma = Some(anon_vma);
-        self.anon_vma_ancestors.clear();
-    }
-
     // =========================================================================
     // Transparent Huge Page (THP) support
     // =========================================================================
@@ -562,7 +519,7 @@ impl Vma {
     /// Returns true if MADV_HUGEPAGE was called on this VMA.
     #[inline]
     pub fn wants_hugepage(&self) -> bool {
-        self.flags & VM_HUGEPAGE != 0
+        self.flags.contains(VmFlags::HUGEPAGE)
     }
 
     /// Check if this VMA explicitly prohibits transparent huge pages
@@ -570,6 +527,155 @@ impl Vma {
     /// Returns true if MADV_NOHUGEPAGE was called on this VMA.
     #[inline]
     pub fn prohibits_hugepage(&self) -> bool {
-        self.flags & VM_NOHUGEPAGE != 0
+        self.flags.contains(VmFlags::NOHUGEPAGE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_flags_bits_are_mutually_disjoint() {
+        let single_bits = [
+            VmFlags::SHARED,
+            VmFlags::ANONYMOUS,
+            VmFlags::GROWSDOWN,
+            VmFlags::LOCKED,
+            VmFlags::LOCKONFAULT,
+            VmFlags::RAND_READ,
+            VmFlags::SEQ_READ,
+            VmFlags::DONTCOPY,
+            VmFlags::DONTEXPAND,
+            VmFlags::DONTDUMP,
+            VmFlags::HUGEPAGE,
+            VmFlags::NOHUGEPAGE,
+            VmFlags::NORESERVE,
+            VmFlags::WIPEONFORK,
+            VmFlags::NOMAYEXEC,
+            VmFlags::SIGPAGE,
+            VmFlags::NOMAYWRITE,
+            VmFlags::MIXEDMAP,
+        ];
+        let mut seen = VmFlags::empty();
+        for flag in single_bits {
+            assert_eq!(
+                flag.bits().count_ones(),
+                1,
+                "{flag:?} must be a single distinct bit"
+            );
+            assert!(
+                !seen.intersects(flag),
+                "{flag:?} collides with an earlier VmFlags bit"
+            );
+            seen |= flag;
+        }
+        assert_eq!(seen, VmFlags::all());
+        assert_eq!(VmFlags::LOCKED_MASK, VmFlags::LOCKED | VmFlags::LOCKONFAULT);
+        assert_eq!(VmFlags::SPECIAL, VmFlags::DONTEXPAND | VmFlags::MIXEDMAP);
+    }
+
+    #[test]
+    fn mmap_flags_isolated_from_legacy_map_bit_collisions() {
+        // Formerly MAP_NONBLOCK (0x10000) == VM_LOCKONFAULT,
+        // MAP_STACK (0x20000) == VM_SHM, MAP_HUGETLB (0x40000) == VM_SHARED,
+        // MAP_SYNC (0x80000) == VM_GROWSDOWN, MAP_FIXED_NOREPLACE (0x100000) == VM_RAND_READ,
+        // and high bit 0x4000_0000 == VM_NOMAYWRITE.
+        // Passing these through MmapFlags::from_user must never toggle unrelated VmFlags.
+        let raw = uapi::MAP_PRIVATE
+            | uapi::MAP_ANONYMOUS
+            | uapi::MAP_NONBLOCK
+            | uapi::MAP_STACK
+            | uapi::MAP_HUGETLB
+            | uapi::MAP_SYNC
+            | uapi::MAP_FIXED_NOREPLACE
+            | 0x4000_0000;
+        let translated = MmapFlags::from_user(raw).unwrap();
+        assert_eq!(translated.vm_flags, VmFlags::empty());
+        assert!(!translated.is_shared());
+        assert!(translated.anonymous);
+        assert_eq!(translated.fixed, MapFixed::NoReplace);
+        assert!(!translated.locked);
+        assert!(!translated.populate);
+    }
+
+    #[test]
+    fn prot_from_user_valid_and_invalid() {
+        // All 8 combinations of READ | WRITE | EXEC round-trip cleanly.
+        for r in [0u32, uapi::PROT_READ] {
+            for w in [0u32, uapi::PROT_WRITE] {
+                for x in [0u32, uapi::PROT_EXEC] {
+                    let raw = r | w | x;
+                    let p = Prot::from_user(raw).unwrap();
+                    assert_eq!(p.contains(Prot::READ), r != 0);
+                    assert_eq!(p.contains(Prot::WRITE), w != 0);
+                    assert_eq!(p.contains(Prot::EXEC), x != 0);
+                    // PROT_SEM is accepted as a no-op on x86-64/aarch64.
+                    assert_eq!(Prot::from_user(raw | uapi::PROT_SEM).unwrap(), p);
+                }
+            }
+        }
+        assert_eq!(Prot::from_user(uapi::PROT_NONE).unwrap(), Prot::NONE);
+        assert!(Prot::from_user(uapi::PROT_NONE).unwrap().is_empty());
+
+        // Unknown / mprotect-only bits are rejected with EINVAL.
+        for bad in [
+            uapi::PROT_GROWSDOWN,
+            uapi::PROT_GROWSUP,
+            1 << 4,
+            0x8000_0000,
+            uapi::PROT_READ | (1 << 16),
+        ] {
+            assert_eq!(Prot::from_user(bad), Err(KernelError::InvalidArgument));
+        }
+    }
+
+    #[test]
+    fn mmap_flags_from_user_valid_and_invalid() {
+        // Missing sharing mode -> EINVAL.
+        assert_eq!(
+            MmapFlags::from_user(uapi::MAP_ANONYMOUS),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(MmapFlags::from_user(0), Err(KernelError::InvalidArgument));
+
+        // MAP_SHARED_VALIDATE rejects MAP_SYNC and unknown bits with EOPNOTSUPP.
+        assert_eq!(
+            MmapFlags::from_user(uapi::MAP_SHARED_VALIDATE | uapi::MAP_SYNC),
+            Err(KernelError::OperationNotSupported)
+        );
+        assert_eq!(
+            MmapFlags::from_user(uapi::MAP_SHARED_VALIDATE | 0x4000_0000),
+            Err(KernelError::OperationNotSupported)
+        );
+        // MAP_SHARED_VALIDATE with known legacy flags succeeds as shared.
+        let sv = MmapFlags::from_user(uapi::MAP_SHARED_VALIDATE | uapi::MAP_NORESERVE).unwrap();
+        assert_eq!(sv.vm_flags, VmFlags::SHARED | VmFlags::NORESERVE);
+
+        // Full valid combination.
+        let full = MmapFlags::from_user(
+            uapi::MAP_SHARED
+                | uapi::MAP_ANONYMOUS
+                | uapi::MAP_GROWSDOWN
+                | uapi::MAP_NORESERVE
+                | uapi::MAP_LOCKED
+                | uapi::MAP_FIXED
+                | uapi::MAP_POPULATE,
+        )
+        .unwrap();
+        assert_eq!(
+            full.vm_flags,
+            VmFlags::SHARED | VmFlags::GROWSDOWN | VmFlags::NORESERVE
+        );
+        assert!(full.anonymous);
+        assert_eq!(full.fixed, MapFixed::Fixed);
+        assert!(full.locked);
+        assert!(full.populate);
+
+        // MAP_POPULATE | MAP_NONBLOCK suppresses populate.
+        let nonblock =
+            MmapFlags::from_user(uapi::MAP_PRIVATE | uapi::MAP_POPULATE | uapi::MAP_NONBLOCK)
+                .unwrap();
+        assert!(!nonblock.populate);
     }
 }

@@ -24,7 +24,7 @@
 //! stays allocated until its last unpin.
 
 use super::fault::{Access, handle_mm_fault, unshare_for_write};
-use super::{PAGE_SIZE, PROT_READ, PROT_WRITE, Vma};
+use super::{PAGE_SIZE, Prot, Vma};
 use crate::FRAME_ALLOCATOR;
 use crate::arch::paging;
 use crate::mm::pgtable::PgTables;
@@ -296,8 +296,8 @@ fn pin_vma(map: &VmaMap, addr: u64, flags: u32) -> Result<&Vma, KernelError> {
     }
     let vma = map.find_vma(addr).ok_or(KernelError::BadAddress)?;
     let write = flags & FOLL_WRITE != 0;
-    let need = if write { PROT_WRITE } else { PROT_READ };
-    if vma.prot & need == 0 {
+    let need = if write { Prot::WRITE } else { Prot::READ };
+    if !vma.prot.contains(need) {
         return Err(KernelError::BadAddress);
     }
     if write && flags & FOLL_LONGTERM != 0 && needs_dirty_tracking(vma) {

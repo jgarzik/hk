@@ -12,13 +12,12 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::{
+use super::uapi::{
     MADV_COLD, MADV_DODUMP, MADV_DOFORK, MADV_DONTDUMP, MADV_DONTFORK, MADV_DONTNEED, MADV_FREE,
     MADV_HUGEPAGE, MADV_KEEPONFORK, MADV_NOHUGEPAGE, MADV_NORMAL, MADV_PAGEOUT, MADV_RANDOM,
-    MADV_REMOVE, MADV_SEQUENTIAL, MADV_WILLNEED, MADV_WIPEONFORK, PAGE_SIZE, VM_DONTCOPY,
-    VM_DONTDUMP, VM_HUGEPAGE, VM_NOHUGEPAGE, VM_RAND_READ, VM_SEQ_READ, VM_SPECIAL, VM_WIPEONFORK,
-    Vma,
+    MADV_REMOVE, MADV_SEQUENTIAL, MADV_WILLNEED, MADV_WIPEONFORK,
 };
+use super::{PAGE_SIZE, VmFlags, Vma};
 use crate::mm::pgtable::PgTables;
 use crate::mm::{Mm, VmaMap};
 use crate::sync::{RwSemReadGuard, RwSemWriteGuard};
@@ -389,26 +388,26 @@ fn remove(vma: &Vma, start: u64, end: u64, punch: &mut Vec<Punch>) -> Result<(),
 }
 
 /// The VMA flags `advice` asks for (Linux madvise_vma_behavior)
-fn new_flags(vma: &Vma, advice: i32) -> Result<u32, KernelError> {
+fn new_flags(vma: &Vma, advice: i32) -> Result<VmFlags, KernelError> {
     let f = vma.flags;
     Ok(match advice {
-        MADV_NORMAL => f & !(VM_RAND_READ | VM_SEQ_READ),
-        MADV_RANDOM => (f & !VM_SEQ_READ) | VM_RAND_READ,
-        MADV_SEQUENTIAL => (f & !VM_RAND_READ) | VM_SEQ_READ,
-        MADV_DONTFORK => f | VM_DONTCOPY,
+        MADV_NORMAL => f - (VmFlags::RAND_READ | VmFlags::SEQ_READ),
+        MADV_RANDOM => (f - VmFlags::SEQ_READ) | VmFlags::RAND_READ,
+        MADV_SEQUENTIAL => (f - VmFlags::RAND_READ) | VmFlags::SEQ_READ,
+        MADV_DONTFORK => f | VmFlags::DONTCOPY,
         // A special mapping stays out of the child (Linux: EINVAL)
-        MADV_DOFORK if f & VM_SPECIAL != 0 => return Err(KernelError::InvalidArgument),
-        MADV_DOFORK => f & !VM_DONTCOPY,
-        MADV_DONTDUMP => f | VM_DONTDUMP,
-        MADV_DODUMP => f & !VM_DONTDUMP,
-        MADV_HUGEPAGE => (f & !VM_NOHUGEPAGE) | VM_HUGEPAGE,
-        MADV_NOHUGEPAGE => (f & !VM_HUGEPAGE) | VM_NOHUGEPAGE,
+        MADV_DOFORK if f.intersects(VmFlags::SPECIAL) => return Err(KernelError::InvalidArgument),
+        MADV_DOFORK => f - VmFlags::DONTCOPY,
+        MADV_DONTDUMP => f | VmFlags::DONTDUMP,
+        MADV_DODUMP => f - VmFlags::DONTDUMP,
+        MADV_HUGEPAGE => (f - VmFlags::NOHUGEPAGE) | VmFlags::HUGEPAGE,
+        MADV_NOHUGEPAGE => (f - VmFlags::HUGEPAGE) | VmFlags::NOHUGEPAGE,
         // Only private anonymous memory can be wiped on fork
         MADV_WIPEONFORK if vma.file.is_some() || vma.is_shared() => {
             return Err(KernelError::InvalidArgument);
         }
-        MADV_WIPEONFORK => f | VM_WIPEONFORK,
-        MADV_KEEPONFORK => f & !VM_WIPEONFORK,
+        MADV_WIPEONFORK => f | VmFlags::WIPEONFORK,
+        MADV_KEEPONFORK => f - VmFlags::WIPEONFORK,
         _ => f,
     })
 }
@@ -421,7 +420,7 @@ fn update_flags(
     idx: usize,
     start: u64,
     end: u64,
-    flags: u32,
+    flags: VmFlags,
 ) -> Result<(), KernelError> {
     if mm.get_vma(idx).is_some_and(|v| v.flags == flags) {
         return Ok(());
@@ -458,21 +457,25 @@ mod tests {
         let v = Vma::new(
             0x10000,
             0x20000,
-            1,
-            super::super::MAP_PRIVATE | super::super::MAP_ANONYMOUS,
+            super::super::Prot::READ,
+            VmFlags::ANONYMOUS,
         );
         let r = new_flags(&v, MADV_RANDOM).unwrap();
-        assert!(r & VM_RAND_READ != 0 && r & VM_SEQ_READ == 0);
+        assert!(r.contains(VmFlags::RAND_READ) && !r.contains(VmFlags::SEQ_READ));
         let mut v2 = v.clone();
         v2.flags = r;
         let s = new_flags(&v2, MADV_SEQUENTIAL).unwrap();
-        assert!(s & VM_SEQ_READ != 0 && s & VM_RAND_READ == 0);
-        assert!(new_flags(&v, MADV_WIPEONFORK).unwrap() & VM_WIPEONFORK != 0);
+        assert!(s.contains(VmFlags::SEQ_READ) && !s.contains(VmFlags::RAND_READ));
+        assert!(
+            new_flags(&v, MADV_WIPEONFORK)
+                .unwrap()
+                .contains(VmFlags::WIPEONFORK)
+        );
         let shared = Vma::new(
             0x10000,
             0x20000,
-            1,
-            super::super::MAP_SHARED | super::super::MAP_ANONYMOUS,
+            super::super::Prot::READ,
+            VmFlags::SHARED | VmFlags::ANONYMOUS,
         );
         assert!(new_flags(&shared, MADV_WIPEONFORK).is_err());
     }

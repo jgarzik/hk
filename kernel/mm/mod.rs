@@ -30,10 +30,7 @@ pub use addr::{Pfn, PhysAddr};
 pub use reclaim::swap::swap_entry::SwapEntry;
 pub use reclaim::swap::swapfile::{sys_swapoff, sys_swapon};
 
-pub use vma::{
-    MAP_ANONYMOUS, MAP_PRIVATE, PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE, VM_DONTCOPY,
-    VM_GROWSDOWN, VM_LOCKED_MASK, VM_SHARED, VM_SIGPAGE, VM_WIPEONFORK, Vma,
-};
+pub use vma::{PAGE_SIZE, Prot, VmFlags, Vma};
 
 // User address space layout (doc/MEMORY.md): image at its link address
 // (PIE at ELF_ET_DYN_BASE), brk after it, mmap top-down from below the
@@ -142,8 +139,8 @@ pub struct VmaMap {
     /// Used for resource limit checking (RLIMIT_AS)
     total_vm: u64,
     /// Default flags for new VMAs (set by mlockall with MCL_FUTURE)
-    /// Contains VM_LOCKED and/or VM_LOCKONFAULT when MCL_FUTURE is active
-    def_flags: u32,
+    /// Contains VmFlags::LOCKED and/or VmFlags::LOCKONFAULT when MCL_FUTURE is active
+    def_flags: VmFlags,
     /// The executable, writes to it denied while this image runs (Linux
     /// mm->exe_file): /proc/<pid>/exe. Released with the mappings by
     /// the last user (Linux __mmput), never by the last mm_count
@@ -166,7 +163,7 @@ fn avc_of(owner: &Weak<Mm>, pgd: u64, v: &Vma) -> vma::anon_vma::Avc {
         start: v.start,
         end: v.end,
         pgoff: v.pgoff,
-        locked: v.flags & VM_LOCKED_MASK != 0,
+        locked: v.flags.intersects(VmFlags::LOCKED_MASK),
         exec: v.is_executable(),
     }
 }
@@ -327,7 +324,7 @@ impl VmaMap {
     }
 
     /// Set the flags of the VMA at `idx` (mlock state included)
-    pub fn set_flags(&mut self, idx: usize, flags: u32) {
+    pub fn set_flags(&mut self, idx: usize, flags: VmFlags) {
         let start = self.vmas[idx].start;
         self.vmas[idx].flags = flags;
         self.relink(idx, start);
@@ -335,7 +332,7 @@ impl VmaMap {
 
     /// Update flags on every VMA in address order, refreshing rmap entries
     /// whenever a VMA's flags change.
-    pub fn update_all_vma_flags(&mut self, mut f: impl FnMut(&Vma) -> u32) {
+    pub fn update_all_vma_flags(&mut self, mut f: impl FnMut(&Vma) -> VmFlags) {
         for idx in 0..self.vmas.len() {
             let flags = f(&self.vmas[idx]);
             if flags != self.vmas[idx].flags {
@@ -627,12 +624,12 @@ impl VmaMap {
     }
 
     /// Get the default VMA flags (set by mlockall MCL_FUTURE)
-    pub fn def_flags(&self) -> u32 {
+    pub fn def_flags(&self) -> VmFlags {
         self.def_flags
     }
 
     /// Set the default VMA flags
-    pub fn set_def_flags(&mut self, flags: u32) {
+    pub fn set_def_flags(&mut self, flags: VmFlags) {
         self.def_flags = flags;
     }
 
@@ -1270,7 +1267,7 @@ pub fn exit_task_mm(t: &crate::task::Task) -> Option<Arc<Mm>> {
 /// whose faults would read a private copy (Linux copies VM_PFNMAP and
 /// VM_MIXEDMAP mappings likewise).
 fn vma_needs_copy(v: &Vma) -> bool {
-    if v.flags & VM_WIPEONFORK != 0 {
+    if v.flags.contains(VmFlags::WIPEONFORK) {
         return false;
     }
     let refaults = v
@@ -1300,13 +1297,13 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
     let mut map = child.mmap_write();
     let mut res = Ok(());
     for vma in guard.iter() {
-        if vma.flags & VM_DONTCOPY != 0 {
+        if vma.flags.contains(VmFlags::DONTCOPY) {
             map.total_vm -= vma.size() / PAGE_SIZE;
             continue;
         }
         let mut v = vma.clone();
-        v.flags &= !VM_LOCKED_MASK;
-        if v.flags & VM_WIPEONFORK != 0 && v.anon_vma.is_some() {
+        v.flags.remove(VmFlags::LOCKED_MASK);
+        if v.flags.contains(VmFlags::WIPEONFORK) && v.anon_vma.is_some() {
             match vma::anon_vma::AnonVma::new() {
                 Ok(av) => {
                     v.anon_vma = Some(av);
@@ -1389,7 +1386,7 @@ mod tests {
     fn map(ranges: &[(u64, u64)]) -> VmaMap {
         let mut m = VmaMap::new(0x7000_0000);
         for &(a, b) in ranges {
-            m.insert_vma(Vma::new(a, b, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS));
+            m.insert_vma(Vma::new(a, b, Prot::READ, VmFlags::ANONYMOUS));
         }
         m
     }
@@ -1437,7 +1434,7 @@ mod tests {
         let mut m = map(&[(0x10000, 0x20000)]);
         m.split_at(0x14000);
         let i = m.find_vma_exact(0x14000).unwrap();
-        m.vmas[i].prot = PROT_READ | super::PROT_WRITE;
+        m.vmas[i].prot = Prot::READ | Prot::WRITE;
         m.merge_adjacent(i);
         assert_eq!(m.iter().count(), 2);
     }
@@ -1477,12 +1474,12 @@ mod tests {
         let mut m = VmaMap::new(0x7000_0000);
         m.set_owner(&Weak::new(), 7);
         let av = vma::anon_vma::AnonVma::new().unwrap();
-        let rw = PROT_READ | PROT_WRITE;
-        let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+        let rw = Prot::READ | Prot::WRITE;
+        let flags = VmFlags::ANONYMOUS;
         m.insert_vma(Vma::new_anon(0x10000, 0x20000, rw, flags, av.clone()));
         assert_eq!(chain(&av), [(0x10000, 0x20000, 0x10, false)]);
         let i = m.split_vma(0, 0x18000).unwrap();
-        m.set_flags(i, flags | vma::VM_LOCKED);
+        m.set_flags(i, flags | VmFlags::LOCKED);
         assert_eq!(
             chain(&av),
             [
