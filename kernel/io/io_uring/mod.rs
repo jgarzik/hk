@@ -2514,4 +2514,87 @@ mod tests {
             .expect("timer-expired non-ETIME_SUCCESS + CQE_SKIP_SUCCESS must post -ETIME");
         assert_eq!((cqe.user_data, cqe.res), (0xE022, etime));
     }
+
+    /// Regression test: post-`teardown()` `io-wq` chain issuance must refuse to
+    /// arm `POLL_ADD` or `TIMEOUT` so no `IoRing <-> ArmedTail` cycle can form.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn post_teardown_chain_does_not_arm_or_leak_ring() {
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let ring = IoRing::new_for_test(8, 16);
+        let weak_ring = Arc::downgrade(&ring);
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(InodeMode::fifo(0o600), flags::O_RDWR, &MOCK_POLL_FOPS, mock);
+
+        ring.teardown();
+
+        let poll_req = IoReq::from_data_for_test(
+            &ring,
+            0xF001,
+            IORING_OP_POLL_ADD,
+            IOSQE_IO_LINK,
+            Some(file),
+            req::OpData::PollAdd {
+                events: u32::from(POLLIN),
+                multishot: false,
+            },
+        );
+        let mut tail_poll = alloc::vec![IoReq::from_data_for_test(
+            &ring,
+            0xF002,
+            IORING_OP_NOP,
+            0,
+            None,
+            req::OpData::Nop,
+        )];
+        let res =
+            poll::issue_poll_add_with_tail(poll_req, IssueFlags::NONBLOCK, None, &mut tail_poll);
+        assert!(matches!(
+            res,
+            IssueResult::Done(e) if e == KernelError::Canceled.to_errno_neg()
+        ));
+        assert!(ring.polls.lock().is_empty());
+
+        let tmo_req = IoReq::from_data_for_test(
+            &ring,
+            0xF003,
+            IORING_OP_TIMEOUT,
+            IOSQE_IO_LINK,
+            None,
+            req::OpData::Timeout(req::TimeoutPrep {
+                clock: HrClock::Monotonic,
+                deadline: u64::MAX / 2,
+                count: 0,
+                etime_success: false,
+            }),
+        );
+        let mut tail_tmo = alloc::vec![IoReq::from_data_for_test(
+            &ring,
+            0xF004,
+            IORING_OP_NOP,
+            0,
+            None,
+            req::OpData::Nop,
+        )];
+        let res =
+            timeout::issue_timeout_with_tail(tmo_req, IssueFlags::NONBLOCK, None, &mut tail_tmo);
+        assert!(matches!(
+            res,
+            IssueResult::Done(e) if e == KernelError::Canceled.to_errno_neg()
+        ));
+        assert!(ring.cq.lock().timeouts.is_empty());
+
+        if let Some(t) = crate::task::current::current().io_uring.get() {
+            t.drain_iowq_for_test();
+        }
+        drop(ring);
+        assert!(
+            weak_ring.upgrade().is_none(),
+            "IoRing must not leak via post-teardown armed poll/timeout tail"
+        );
+    }
 }

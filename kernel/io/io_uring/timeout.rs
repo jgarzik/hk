@@ -329,16 +329,27 @@ pub(super) fn issue_timeout_with_tail(
         }
     }
 
-    {
+    let closed = {
         let mut cq = req.ring.cq.lock();
-        if prep.count > 0 {
-            arm.target_seq
-                .store(cq.cq_seq.wrapping_add(prep.count), Ordering::Release);
+        if req.ring.closed.load(Ordering::Acquire) {
+            true
+        } else {
+            if prep.count > 0 {
+                arm.target_seq
+                    .store(cq.cq_seq.wrapping_add(prep.count), Ordering::Release);
+            }
+            cq.timeouts.push_back(arm.clone());
+            // Start under `ring.cq` so `timeout_fire` can never acquire `ring.cq`
+            // before `arm` is linked on `cq.timeouts` (order: `IoRing.cq` -> `HrBase.q`).
+            arm.timer_pin().start(prep.deadline, prep.clock);
+            false
         }
-        cq.timeouts.push_back(arm.clone());
-        // Start under `ring.cq` so `timeout_fire` can never acquire `ring.cq`
-        // before `arm` is linked on `cq.timeouts` (order: `IoRing.cq` -> `HrBase.q`).
-        arm.timer_pin().start(prep.deadline, prep.clock);
+    };
+    if closed {
+        if let Some(tail) = arm.tail.lock().take() {
+            tail.dispatch(false);
+        }
+        return done(Err(KernelError::Canceled));
     }
 
     IssueResult::Queued
@@ -472,7 +483,7 @@ pub fn cancel_tctx_timeouts(ring: &IoRing, owner: &Tctx) {
         let mut cq = ring.cq.lock();
         let mut keep = ArcList::<TimeoutAdapter>::new();
         while let Some(arm) = cq.timeouts.pop_front() {
-            if core::ptr::eq(arm.owner_tctx.as_ptr(), owner) {
+            if arm.owner_tctx.strong_count() > 0 && core::ptr::eq(arm.owner_tctx.as_ptr(), owner) {
                 if !arm.done.swap(true, Ordering::AcqRel) {
                     let _ = arm.timer.try_cancel();
                     if arm.has_tail {

@@ -534,11 +534,15 @@ pub(super) fn issue_poll_add_with_tail(
     // `inflight` before it is accounted.
     let push_res = {
         let mut polls = req.ring.polls.lock();
-        let r = polls.try_push(arm.clone());
-        if r.is_ok() {
-            arm.count_ring(&req.ring);
+        if req.ring.closed.load(Ordering::Acquire) {
+            Err(KernelError::Canceled)
+        } else {
+            let r = polls.try_push(arm.clone());
+            if r.is_ok() {
+                arm.count_ring(&req.ring);
+            }
+            r
         }
-        r
     };
     if let Err(e) = push_res {
         arm.st.lock().completed = true;
@@ -635,22 +639,18 @@ pub fn cancel_polls(ring: &IoRing, target: u64, all: bool) -> i32 {
 }
 
 /// Cancel every armed [`PollArm`] on `ring` submitted by `tctx` (called on
-/// task exit/exec via `Tctx::cancel`).
+/// task exit/exec via `Tctx::cancel`). Allocation-free so OOM during exit
+/// cannot leave armed polls pinned.
 pub fn cancel_tctx_polls(ring: &IoRing, owner: &Tctx) {
-    let mut removed = KVec::<Arc<PollArm>>::new();
-    {
-        let mut polls = ring.polls.lock();
-        let matching = polls
-            .iter()
-            .filter(|a| core::ptr::eq(a.owner_tctx.as_ptr(), owner))
-            .count();
-        let _ = removed.try_reserve(matching);
-        polls.retain(|arm| {
-            !(core::ptr::eq(arm.owner_tctx.as_ptr(), owner)
-                && removed.try_push(arm.clone()).is_ok())
-        });
-    }
-    for arm in removed.into_vec() {
+    loop {
+        let arm = {
+            let mut polls = ring.polls.lock();
+            let pos = polls.iter().position(|a| {
+                a.owner_tctx.strong_count() > 0 && core::ptr::eq(a.owner_tctx.as_ptr(), owner)
+            });
+            pos.map(|i| polls.remove(i))
+        };
+        let Some(arm) = arm else { break };
         if arm.disarm_for_cancel() {
             ring.post_cqe(arm.user_data, KernelError::Canceled.to_errno_neg(), 0);
             if let Some(tail) = arm.tail.lock().take() {
