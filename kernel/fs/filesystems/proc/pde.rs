@@ -25,7 +25,7 @@ use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::{SeqBuf, SeqFile, SeqOps, try_generate};
 use crate::fs::superblock::SuperBlock;
 use crate::io::poll::{DEFAULT_POLLMASK, PollTable};
-use crate::sync::Spinlock;
+use crate::sync::RwSem;
 use crate::util::kalloc::try_arc;
 
 use super::{
@@ -93,7 +93,7 @@ pub type SingleVecShow = fn() -> Vec<u8>;
 pub enum PdeKind {
     /// Directory containing registered children (Linux `pde->subdir`).
     Dir {
-        children: Spinlock<BTreeMap<String, Arc<ProcDirEntry>>>,
+        children: RwSem<BTreeMap<String, Arc<ProcDirEntry>>>,
     },
     /// Single-shot generated file writing into a [`SeqBuf`] (`proc_create_single`).
     Single(SingleShow),
@@ -157,7 +157,7 @@ impl ProcDirEntry {
     /// Look up a direct child by name (returns `None` if not a directory or missing).
     pub fn lookup_child(&self, name: &str) -> Option<Arc<Self>> {
         match &self.kind {
-            PdeKind::Dir { children } => children.lock().get(name).cloned(),
+            PdeKind::Dir { children } => children.read().get(name).cloned(),
             _ => None,
         }
     }
@@ -168,7 +168,7 @@ impl ProcDirEntry {
         let PdeKind::Dir { children } = &self.kind else {
             return Vec::new();
         };
-        let guard = children.lock();
+        let guard = children.read();
         guard
             .iter()
             .map(|(name, child)| (child.ino, child.file_type(), Vec::from(name.as_bytes())))
@@ -179,7 +179,7 @@ impl ProcDirEntry {
         let PdeKind::Dir { children } = &self.kind else {
             return Err(KernelError::NotDirectory);
         };
-        let mut guard = children.lock();
+        let mut guard = children.write();
         if guard.contains_key(name) {
             return Err(KernelError::AlreadyExists);
         }
@@ -195,7 +195,7 @@ pub fn proc_root() -> &'static Arc<ProcDirEntry> {
             InodeMode::directory(0o555),
             true,
             PdeKind::Dir {
-                children: Spinlock::new(BTreeMap::new()),
+                children: RwSem::new(BTreeMap::new()),
             },
         )
         .expect("procfs: failed to allocate proc_root")
@@ -315,7 +315,7 @@ pub fn proc_mkdir(
         name,
         InodeMode::directory(0o555),
         PdeKind::Dir {
-            children: Spinlock::new(BTreeMap::new()),
+            children: RwSem::new(BTreeMap::new()),
         },
     )
 }
@@ -384,7 +384,7 @@ pub fn proc_remove(parent: Option<&Arc<ProcDirEntry>>, name: &str) -> Option<Arc
     let PdeKind::Dir { children } = &parent_or_root(parent).kind else {
         return None;
     };
-    let removed = children.lock().remove(name)?;
+    let removed = children.write().remove(name)?;
     removed.removed.store(true, Ordering::Release);
     Some(removed)
 }

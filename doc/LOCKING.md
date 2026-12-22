@@ -3729,7 +3729,12 @@ put by ->free_inode: set before the inode is visible, dropped by
 `task_dump_owner` (credentials under RCU, the mm under task_lock, a
 spin leaf), hidepid and fd/ checks with the superblock's options and
 `ptrace::may_access_task` (TASKLIST read, task_lock: spin, no sleep);
-ECHILD where Linux is (PDE entries, fd/<n>, /proc/sys). A stale answer invalidates that dentry (`dentry::d_invalidate`,
+ECHILD where Linux is (PDE entries, fd/<n>, /proc/sys). Global `/proc`
+directory children (`PdeKind::Dir.children` in `fs/filesystems/proc/pde.rs`)
+use a sleeping `sync::RwSem` (thread context only: `proc::init`, `lookup`,
+`readdir`, `proc_remove`, never taken in RCU walk or atomic context) so
+`BTreeMap` insertions and `readdir` snapshots allocate safely without
+holding a spinlock. A stale answer invalidates that dentry (`dentry::d_invalidate`,
 Linux d_invalidate: the parent's d_lock, then its own, as every
 unhook, the parent read again if a rename moved it meanwhile; then
 each mountpoint at or below it, found by a walk of child lists under
