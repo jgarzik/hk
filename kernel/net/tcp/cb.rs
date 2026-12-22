@@ -156,6 +156,8 @@ pub const MSS_DEFAULT: u32 = 536;
 pub const MSS_MIN: u32 = 48;
 /// IPv4 + TCP header bytes (no options) per segment
 pub const HDRS: u32 = 40;
+/// IPv6 + TCP header bytes (no options) per segment
+pub const HDRS6: u32 = 60;
 /// Option bytes of a timestamp on a non-SYN segment (NOP NOP TS)
 pub const TS_LEN: u32 = 12;
 /// Largest window field
@@ -1192,13 +1194,15 @@ pub struct TcpCb {
     pub(super) tcp_mstamp: u64,
 
     pub(super) peer_mss: u32,
-    /// Path MTU - 40 (route, then ICMP frag needed)
+    /// Fixed IP + TCP header bytes (40 for IPv4, 60 for IPv6)
+    pub hdr_len: u16,
+    /// Path MTU - `hdr_len` (route, then ICMP frag needed / Packet Too Big)
     pub(super) path_mss: u32,
     /// Path MTU probing (`mtup`)
     pub(super) mtup: super::mtup::Mtup,
     /// Extra IP header option bytes (`IP_OPTIONS`, Linux `icsk_ext_hdr_len`)
     pub(super) ext_hdr_len: u32,
-    /// MSS we advertise (our device MTU - 40)
+    /// MSS we advertise (our device MTU - `hdr_len`)
     pub adv_mss: u32,
 
     /// Linux srtt_us (8 x SRTT), mdev_us (4 x mean deviation),
@@ -1404,6 +1408,43 @@ impl TcpCb {
         Ok(Self::write_box(slot, cfg, live, net))
     }
 
+    /// Allocate a closed IPv6 control block directly on the heap via
+    /// `try_box_uninit`, initialized with `hdr_len = HDRS6` (60 bytes:
+    /// 40-byte IPv6 header + 20-byte TCP header).
+    #[inline(never)]
+    pub fn try_new_box_v6(
+        cfg: Cfg,
+        live: Arc<Live>,
+        net: Arc<TcpNet>,
+    ) -> Result<Box<Self>, KernelError> {
+        let mut slot = crate::util::kalloc::try_box_uninit::<Self>()?;
+        slot.write(Self::new_v6(cfg, live, net));
+        // SAFETY: `slot` was just initialized above.
+        Ok(unsafe { slot.assume_init() })
+    }
+
+    /// A closed IPv6 control block (`hdr_len = HDRS6`, 40 IPv6 + 20 TCP).
+    #[inline(always)]
+    pub fn new_v6(cfg: Cfg, live: Arc<Live>, net: Arc<TcpNet>) -> Self {
+        let mut cb = Self::new(cfg, live, net);
+        cb.set_ip_hdr_len(crate::net::inet6::ipv6::IPV6_HLEN as u16);
+        cb
+    }
+
+    /// Fixed IP + TCP header length in bytes (40 for IPv4, 60 for IPv6).
+    #[inline]
+    pub fn hdr_len(&self) -> u32 {
+        u32::from(self.hdr_len)
+    }
+
+    /// Configure the fixed IP header length (`20` for IPv4, `40` for IPv6);
+    /// sets `hdr_len = ip_hlen + 20` and adjusts initial `path_mss`.
+    #[inline]
+    pub fn set_ip_hdr_len(&mut self, ip_hlen: u16) {
+        self.hdr_len = ip_hlen + super::output::HLEN as u16;
+        self.path_mss = self.path_mss.min(65535u32.saturating_sub(self.hdr_len()));
+    }
+
     /// A closed control block, its lockless fields in `live` (reset,
     /// but for the socket's own: see `Live`)
     #[inline(always)]
@@ -1470,6 +1511,7 @@ impl TcpCb {
             tcp_clock_cache: 0,
             tcp_mstamp: 0,
             peer_mss: MSS_DEFAULT,
+            hdr_len: HDRS as u16,
             path_mss: 65495,
             mtup: Default::default(),
             ext_hdr_len: 0,
@@ -1840,7 +1882,7 @@ impl TcpCb {
     /// gives, at most half the peer's largest window, no more than MTU
     /// probing found to work
     pub(super) fn update_mss(&mut self) {
-        let pmtu = self.path_mss + HDRS;
+        let pmtu = self.path_mss + self.hdr_len();
         self.mtup.high = self.mtup.high.min(pmtu);
         let mut m = self.bound_half_wnd(self.mtu_to_mss(pmtu));
         if self.mtup.enabled {
@@ -1876,7 +1918,7 @@ impl TcpCb {
     /// flight in the new size (Linux tcp_v4_mtu_reduced: tcp_sync_mss,
     /// tcp_simple_retransmit)
     pub fn pmtu(&mut self, mtu: u32, now: u64, out: &mut Out) {
-        let m = mtu.saturating_sub(HDRS).max(68);
+        let m = mtu.saturating_sub(self.hdr_len()).max(68);
         if m >= self.path_mss {
             return;
         }

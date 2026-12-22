@@ -115,7 +115,7 @@ pub fn tcp_info(cb: &TcpCb, now: u64) -> Vec<u8> {
     b.ms_ago(now, st.last_data_recv);
     b.ms_ago(now, cb.rcv_tstamp);
     // tcpi_pmtu, rcv_ssthresh, rtt, rttvar
-    b.u32(cb.path_mss + super::cb::HDRS);
+    b.u32(cb.path_mss + cb.hdr_len());
     b.u32(cb.rcv_ssthresh());
     let (srtt, var) = cb.rtt();
     b.u32(srtt);

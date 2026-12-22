@@ -265,7 +265,7 @@ pub fn icmp_rcv(mut skb: SkBuff) {
         // which hk does not have (Linux's default is off)
         return;
     }
-    if skb.ip_bcast {
+    if skb.v4().is_some_and(|m| m.bcast) {
         // Linux icmp_rcv: errors to broadcasts are bogus; echo per sysctl
         use icmp_type::*;
         let echo = ty == ECHO || ty == TIMESTAMP;
@@ -356,9 +356,10 @@ fn icmp_reply(
     head: View<'_>,
     tail: &[u8],
 ) {
-    let (Some(src), Some(dst)) = (skb.saddr, skb.daddr) else {
+    let Some(v4) = skb.v4() else {
         return;
     };
+    let (src, dst) = (v4.saddr, v4.daddr);
     let bad = |a: Ipv4Addr| a.is_broadcast() || a.is_multicast() || a.is_unspecified();
     if bad(src) {
         return;
@@ -369,10 +370,10 @@ fn icmp_reply(
         return;
     };
     // A broadcast request is answered from our address on that link
-    let saddr = if skb.ip_bcast { Ipv4Addr(0) } else { dst };
+    let saddr = if v4.bcast { Ipv4Addr(0) } else { dst };
     // Linux icmp_reply: the request's options echoed (none sent if
     // they cannot be), a source route followed back
-    let Some(opt) = echo_opts(net, skb.network_view().map(|v| v.head()), &skb.ip_opt) else {
+    let Some(opt) = echo_opts(net, skb.network_view().map(|v| v.head()), &v4.opt) else {
         return;
     };
     let opt = ipv4::TxOpt::of(Some(opt), src);
@@ -404,12 +405,15 @@ fn icmp_reply(
     h[3] = 0;
     let c = ip_checksum(h);
     h[2..4].copy_from_slice(&c.to_be_bytes());
-    out.saddr = Some(saddr);
-    out.daddr = Some(src);
+    {
+        let m = out.v4_or_init();
+        m.saddr = saddr;
+        m.daddr = src;
+    }
     // Linux icmp_reply leaves fl4_icmp_type 0, so every reply counts
     // as an echo reply (Icmp OutEchoReps, IcmpMsg OutType0)
     let p = IpParams {
-        tos: skb.ip_tos,
+        tos: v4.tos,
         // Linux icmp_init: the ICMP sockets do no path MTU discovery
         pmtudisc: pmtu::DONT,
         icmp_type: Some(icmp_type::ECHO_REPLY),
@@ -519,18 +523,21 @@ fn icmp_unreach(net: &NetNamespace, skb: &SkBuff) {
         net.mib.icmp.inc(ICMP_MIB_INERRORS);
         return;
     }
+    let v4 = skb.v4().cloned().unwrap_or_default();
     let e = IcmpErr {
         ty,
         code,
         info,
         inner,
-        from: skb.saddr.unwrap_or_default(),
+        from: v4.saddr,
         rx: RxInfo {
             ifindex: skb.dev.as_ref().map_or(0, |d| d.ifindex()),
-            spec_dst: skb.daddr.unwrap_or_default(),
-            daddr: skb.daddr.unwrap_or_default(),
-            ttl: skb.ip_ttl,
-            tos: skb.ip_tos,
+            saddr: crate::net::IpAddr::V4(v4.saddr),
+            daddr: crate::net::IpAddr::V4(v4.daddr),
+            spec_dst: v4.daddr,
+            dport: 0,
+            ttl: v4.ttl,
+            tos: v4.tos,
         },
     };
     deliver_err(net, &e);
@@ -596,8 +603,8 @@ impl<'a> Offender<'a> {
             pkt: skb.network_view()?,
             in_lo: skb.dev.as_ref().is_some_and(|d| d.is_loopback()),
             host: skb.pkt_type == PktType::Host,
-            bcast: skb.ip_bcast,
-            opt: skb.ip_opt,
+            bcast: skb.v4().is_some_and(|m| m.bcast),
+            opt: skb.v4().map(|m| m.opt).unwrap_or_default(),
         })
     }
 }
@@ -734,8 +741,11 @@ fn xmit(
     if let Some(h) = skb.head_mut() {
         h[2..4].copy_from_slice(&c.to_be_bytes());
     }
-    skb.saddr = Some(rt.saddr);
-    skb.daddr = Some(rt.daddr);
+    {
+        let m = skb.v4_or_init();
+        m.saddr = rt.saddr;
+        m.daddr = rt.daddr;
+    }
     if ipv4::ip_send_rt(net, rt, skb, IPPROTO_ICMP, p).is_err() {
         // Linux ip_push_pending_frames -> ip_send_skb
         net.mib.out_discard();
@@ -821,7 +831,7 @@ pub fn icmp_send_echo(
     skb.put_slice(payload).ok_or(KernelError::NoBufferSpace)?;
     let c = ip_checksum(skb.data());
     skb.head_mut().ok_or(KernelError::NoBufferSpace)?[2..4].copy_from_slice(&c.to_be_bytes());
-    skb.daddr = Some(dest);
+    skb.v4_or_init().daddr = dest;
     ipv4::ip_queue_xmit(net, skb, IPPROTO_ICMP, IpParams::default())
 }
 

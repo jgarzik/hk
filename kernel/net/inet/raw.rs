@@ -268,8 +268,11 @@ impl RawSock {
         };
         let mut skb = SkBuff::alloc_tx(c.data.len(), Gfp::KERNEL).ok_or_else(nobufs)?;
         skb.put_slice(&c.data).ok_or_else(nobufs)?;
-        skb.saddr = Some(rt.saddr);
-        skb.daddr = Some(rt.daddr);
+        {
+            let m = skb.v4_or_init();
+            m.saddr = rt.saddr;
+            m.daddr = rt.daddr;
+        }
         (skb.mark, skb.priority) = (c.mark, c.priority);
         let mut p = self.inet.params();
         p.tos = c.tos;
@@ -837,7 +840,9 @@ pub fn raw_deliver(net: &NetNamespace, skb: &SkBuff) -> bool {
     let Some(nhoff) = skb.network_offset() else {
         return false;
     };
-    let (saddr, daddr) = (skb.saddr.unwrap_or_default(), skb.daddr.unwrap_or_default());
+    let (saddr, daddr) = skb
+        .v4()
+        .map_or((Ipv4Addr(0), Ipv4Addr(0)), |m| (m.saddr, m.daddr));
     let dif = skb.dev.as_ref().map_or(0, |d| d.ifindex());
     let info = RxInfo::of(net, skb);
     let icmp = skb.ip_protocol == IPPROTO_ICMP;

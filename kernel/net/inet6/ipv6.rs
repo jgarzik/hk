@@ -14,7 +14,7 @@ use crate::net::inet6::frag::{FRAG6_HLEN, Frag6Hdr, Frag6Params, Reasm6, fragmen
 use crate::net::inet6::icmpv6;
 use crate::net::inet6::route::{Input6, Rt6Info, ip6_route_input};
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
+use crate::net::skb::{Ip6Meta, SkBuff};
 use crate::util::error::KernelError;
 
 pub const IPV6_HLEN: usize = 40;
@@ -527,6 +527,13 @@ pub fn ipv6_rcv(mut skb: Box<SkBuff>) {
     }
 
     skb.mark_network_header();
+    skb.set_v6(Ip6Meta {
+        saddr,
+        daddr,
+        hop_limit: hdr.hop_limit,
+        tclass: hdr.tclass(),
+        orig_nexthdr: hdr.nexthdr,
+    });
 
     match ip6_route_input(&net, &dev, saddr, daddr, hdr.tclass(), hdr.flow_label()) {
         Input6::Local => ip6_local_deliver(&net, &dev, hdr, skb),
@@ -600,6 +607,9 @@ fn ip6_forward(
         return;
     };
     h[7] = hdr.hop_limit - 1;
+    if let Some(m) = skb.v6_mut() {
+        m.hop_limit = hdr.hop_limit - 1;
+    }
     skb.dev = Some(Arc::clone(&rt.dev));
     net.mib.ip6.inc(IPSTATS_MIB_OUTFORWDATAGRAMS);
     let _ = crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb);
@@ -771,6 +781,13 @@ fn ip6_local_deliver(
                         {
                             hdr = new_hdr;
                         }
+                        packet.set_v6(Ip6Meta {
+                            saddr: hdr.src(),
+                            daddr: hdr.dst(),
+                            hop_limit: hdr.hop_limit,
+                            tclass: hdr.tclass(),
+                            orig_nexthdr: hdr.nexthdr,
+                        });
                         skb = packet;
                         nexthdr = nh;
                         nexthdr_off = nh_off;
@@ -798,23 +815,14 @@ fn ip6_local_deliver(
         net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
         return;
     }
+    skb.ip_protocol = nexthdr;
     net.mib.ip6.inc(IPSTATS_MIB_INDELIVERS);
-    let raw_delivered = crate::net::inet6::raw6::raw6_rcv(net, dev, &hdr, nexthdr, &skb);
+    let raw_delivered = crate::net::inet6::raw6::raw6_rcv(net, &skb);
 
     match nexthdr {
-        NEXTHDR_ICMP => icmpv6::icmpv6_rcv(net, dev, saddr, daddr, hdr.hop_limit, skb),
-        NEXTHDR_TCP => crate::net::inet6::tcp6::tcp6_rcv(net, dev, saddr, daddr, skb),
-        NEXTHDR_UDP => crate::net::inet6::udp6::udp6_rcv(
-            net,
-            dev,
-            saddr,
-            daddr,
-            hdr.hop_limit,
-            hdr.tclass(),
-            off,
-            hdr.nexthdr,
-            skb,
-        ),
+        NEXTHDR_ICMP => icmpv6::icmpv6_rcv(skb),
+        NEXTHDR_TCP => crate::net::inet6::tcp6::tcp6_rcv(skb),
+        NEXTHDR_UDP => crate::net::inet6::udp6::udp6_rcv(skb),
         _ => {
             if !raw_delivered {
                 net.mib.ip6.inc(IPSTATS_MIB_INUNKNOWNPROTOS);
@@ -948,6 +956,14 @@ pub fn ip6_output(
         for mut frag in frags {
             frag.dev = Some(Arc::clone(&rt.dev));
             frag.mark_network_header();
+            frag.ip_protocol = NEXTHDR_FRAGMENT;
+            frag.set_v6(Ip6Meta {
+                saddr: rt.saddr,
+                daddr: rt.daddr,
+                hop_limit,
+                tclass,
+                orig_nexthdr: NEXTHDR_FRAGMENT,
+            });
             net.mib
                 .ip6
                 .upd_po(IPSTATS_MIB_OUTPKTS, IPSTATS_MIB_OUTOCTETS, frag.len());
@@ -970,6 +986,14 @@ pub fn ip6_output(
     dst.copy_from_slice(crate::util::pod::IntoBytes::as_bytes(&hdr));
     skb.mark_network_header();
     skb.dev = Some(Arc::clone(&rt.dev));
+    skb.ip_protocol = nexthdr;
+    skb.set_v6(Ip6Meta {
+        saddr: rt.saddr,
+        daddr: rt.daddr,
+        hop_limit,
+        tclass,
+        orig_nexthdr: nexthdr,
+    });
     net.mib
         .ip6
         .upd_po(IPSTATS_MIB_OUTPKTS, IPSTATS_MIB_OUTOCTETS, skb.len());

@@ -203,8 +203,13 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     // broadcast or an address the sender's lookup found local, or a
     // packet we pass on
     let looped = skb.pkt_type == ethernet::PktType::Loopback;
-    skb.ip_forwarded = false;
-    let dst = skb.ip_dst.take().filter(|_| dev.is_loopback());
+    let dst = skb
+        .v4_mut()
+        .and_then(|m| {
+            m.forwarded = false;
+            m.dst.take()
+        })
+        .filter(|_| dev.is_loopback());
     let key = InKey {
         dev: &dev,
         saddr,
@@ -235,9 +240,10 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     if ihl > IP_HLEN_MIN && !ip_rcv_options(&net, &key, &mut skb, &mut rt) {
         return;
     }
-    skb.ip_bcast = matches!(rt, Route::Broadcast);
+    let is_bcast = matches!(rt, Route::Broadcast);
+    skb.v4_or_init().bcast = is_bcast;
     let bc_forward = matches!(&rt, Route::Forward(rt, _) if rt.rtype == RouteType::Broadcast);
-    if skb.ip_bcast || bc_forward {
+    if is_bcast || bc_forward {
         // Linux ip_rcv_finish_core: RTN_BROADCAST route
         net.mib.ip.upd_po(
             IPSTATS_MIB_INBCASTPKTS,
@@ -251,7 +257,7 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
         ethernet::PktType::Broadcast | ethernet::PktType::Multicast
     );
     if l2_mcast
-        && !skb.ip_bcast
+        && !is_bcast
         && !bc_forward
         && devconf::orconf(
             &net,
@@ -403,15 +409,16 @@ fn ip_rcv_options(net: &NetNamespace, key: &InKey<'_>, skb: &mut SkBuff, rt: &mu
         return false;
     };
     match options::compile(h, &rcv, &at) {
-        Ok(m) => skb.ip_opt = m,
+        Ok(m) => skb.v4_or_init().opt = m,
         Err(pp) => {
             net.mib.ip.inc(IPSTATS_MIB_INHDRERRORS);
             param_prob(net, skb, pp);
             return false;
         }
     }
-    let go = skb.ip_opt.srr == 0 || ip_rcv_srr(net, key, skb, rt);
-    if skb.ip_opt.is_changed {
+    let srr = skb.v4().is_some_and(|m| m.opt.srr != 0);
+    let go = !srr || ip_rcv_srr(net, key, skb, rt);
+    if skb.v4().is_some_and(|m| m.opt.is_changed) {
         let Some(h) = cow_hdr(skb) else {
             discard();
             return false;
@@ -457,18 +464,18 @@ fn ip_rcv_srr(net: &NetNamespace, key: &InKey<'_>, skb: &mut SkBuff, rt: &mut Ro
     if skb.pkt_type != ethernet::PktType::Host {
         return false;
     }
+    let mut m = skb.v4().map(|v| v.opt).unwrap_or_default();
     match rt {
         Route::Local => {}
         // Only a loose route passes through a host it does not name
         Route::Forward(r, _) if r.rtype == RouteType::Unicast => {
-            if skb.ip_opt.is_strictroute {
+            if m.is_strictroute {
                 param_prob(net, skb, 16);
             }
-            return !skb.ip_opt.is_strictroute;
+            return !m.is_strictroute;
         }
         _ => return false,
     }
-    let mut m = skb.ip_opt;
     let mut to = |hop| {
         let r = rt_input::input(net, &InKey { daddr: hop, ..*key });
         let local = match &r {
@@ -484,7 +491,7 @@ fn ip_rcv_srr(net: &NetNamespace, key: &InKey<'_>, skb: &mut SkBuff, rt: &mut Ro
         return false;
     };
     let r = options::rcv_srr(h, &mut m, &mut to);
-    skb.ip_opt = m;
+    skb.v4_or_init().opt = m;
     match r {
         options::Srr::Done | options::Srr::Next => true,
         options::Srr::Drop => false,
@@ -503,10 +510,13 @@ fn ip_local_deliver(mut skb: Box<SkBuff>) {
     let ihl = ((h[0] & 0x0f) as usize) * 4;
     let proto = h[9];
     skb.ip_protocol = proto;
-    skb.ip_tos = h[1];
-    skb.ip_ttl = h[8];
-    skb.saddr = Some(Ipv4Addr::from_be_bytes([h[12], h[13], h[14], h[15]]));
-    skb.daddr = Some(Ipv4Addr::from_be_bytes([h[16], h[17], h[18], h[19]]));
+    {
+        let m = skb.v4_or_init();
+        m.tos = h[1];
+        m.ttl = h[8];
+        m.saddr = Ipv4Addr::from_be_bytes([h[12], h[13], h[14], h[15]]);
+        m.daddr = Ipv4Addr::from_be_bytes([h[16], h[17], h[18], h[19]]);
+    }
     skb.mark_network_header();
     if skb.pull(ihl).is_none() {
         return;
@@ -533,8 +543,8 @@ fn ip_local_deliver(mut skb: Box<SkBuff>) {
     }
 }
 
-/// Transmit a packet from `skb.saddr` (0 = the route's source) to
-/// `skb.daddr` in namespace `net` (Linux ip_queue_xmit without the
+/// Transmit a packet from `skb.v4().saddr` (0 = the route's source) to
+/// `skb.v4().daddr` in namespace `net` (Linux ip_queue_xmit without the
 /// socket's cached route)
 pub fn ip_queue_xmit(
     net: &NetNamespace,
@@ -542,8 +552,8 @@ pub fn ip_queue_xmit(
     protocol: u8,
     p: IpParams,
 ) -> Result<(), KernelError> {
-    let daddr = skb.daddr.ok_or(KernelError::InvalidArgument)?;
-    let src = skb.saddr.unwrap_or_default();
+    let v4 = skb.v4().ok_or(KernelError::InvalidArgument)?;
+    let (daddr, src) = (v4.daddr, v4.saddr);
     let rt = route::output(net, daddr, src, 0)?;
     ip_send_rt(net, &rt, skb, protocol, p)
 }
@@ -681,7 +691,7 @@ pub fn ip_send_rt(
     protocol: u8,
     p: IpParams,
 ) -> Result<(), KernelError> {
-    let src = skb.saddr.unwrap_or_default();
+    let src = skb.v4().map_or(Ipv4Addr(0), |m| m.saddr);
     let saddr = if src.is_unspecified() { rt.saddr } else { src };
     let hlen = IP_HLEN_MIN + TxOpt::len(&p.opt);
     let tot_len = hlen + skb.len();
@@ -740,13 +750,17 @@ pub fn ip_output(
     mtu: usize,
 ) -> Result<(), KernelError> {
     skb.dev = Some(Arc::clone(&rt.dev));
-    skb.saddr = Some(saddr);
-    skb.daddr = Some(rt.daddr);
+    let forwarded = {
+        let m = skb.v4_or_init();
+        m.saddr = saddr;
+        m.daddr = rt.daddr;
+        m.forwarded
+    };
     // Only an output route of ours has ip_mc_output (Linux
     // __mkroute_output); a broadcast passing through is not for us
     // (__mkroute_input: ip_output)
     let bcast = rt.rtype == crate::net::uapi::RouteType::Broadcast;
-    if bcast && !rt.dev.is_loopback() && !skb.ip_forwarded {
+    if bcast && !rt.dev.is_loopback() && !forwarded {
         bcast_loopback(&skb);
     }
     if skb.gso.is_gso() {
@@ -815,7 +829,7 @@ fn bcast_loopback(skb: &SkBuff) {
         .and_then(|c| crate::util::kalloc::try_box_gfp(c, gfp).ok());
     if let Some(mut c) = copy {
         c.pkt_type = ethernet::PktType::Loopback;
-        c.ip_bcast = true;
+        c.v4_or_init().bcast = true;
         c.owner = 0;
         crate::net::core::dev::netif_rx(c);
     }
@@ -897,13 +911,16 @@ pub fn fragment(skb: &SkBuff, mtu: usize) -> Result<Vec<Box<SkBuff>>, KernelErro
         let c = ip_checksum(&h[..ihl]);
         h[10..12].copy_from_slice(&c.to_be_bytes());
         f.dev = skb.dev.clone();
-        f.saddr = skb.saddr;
-        f.daddr = skb.daddr;
         // Linux ip_copy_metadata
         f.mark = skb.mark;
         f.priority = skb.priority;
-        f.ip_forwarded = skb.ip_forwarded;
-        f.ip_dst = skb.ip_dst.clone();
+        if let Some(m) = skb.v4() {
+            let fm = f.v4_or_init();
+            fm.saddr = m.saddr;
+            fm.daddr = m.daddr;
+            fm.forwarded = m.forwarded;
+            fm.dst = m.dst.clone();
+        }
         // Linux __ip_append_data marks the first skb only
         f.dst_pending_confirm = off == 0 && skb.dst_pending_confirm;
         // Linux ip_frag_next: skb_set_owner_w(skb2, skb->sk)

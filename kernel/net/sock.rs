@@ -28,7 +28,7 @@ use crate::io::poll::{
     POLLERR, POLLIN, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
 use crate::net::NetRef;
-use crate::net::skb::{SkBuff, SkbCb, SkbHead};
+use crate::net::skb::{SkBuff, SkbHead};
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::Cred;
 use crate::util::error::KernelError;
@@ -100,36 +100,23 @@ impl ErrQueue {
     }
 }
 
-/// sock_extended_err origins (SO_EE_ORIGIN_*)
-pub const EE_ORIGIN_LOCAL: u8 = 1;
-pub const EE_ORIGIN_ICMP: u8 = 2;
-pub const EE_ORIGIN_ICMP6: u8 = 3;
+use crate::net::errqueue::{EE_ORIGIN_ICMP, EE_ORIGIN_ICMP6, exterr};
 
-/// An error-queue entry's `struct sock_extended_err` and what
-/// recvmsg(MSG_ERRQUEUE) returns with it (Linux sock_exterr_skb, the
-/// cb of an skb on `Sock.errq` whose data is the quoted payload)
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ExtErr {
-    pub errno: u32,
-    pub origin: u8,
-    pub ty: u8,
-    pub code: u8,
-    pub info: u32,
-    /// msg_name: the offending packet's destination and port
-    pub addr: crate::net::inet::ipv4::Ipv4Addr,
-    pub port: u16,
-    /// SO_EE_OFFENDER: who reported it (an ICMP error's sender)
-    pub offender: crate::net::inet::ipv4::Ipv4Addr,
-    /// Receive metadata of the ICMP message (for IP_PKTINFO etc.)
-    pub rx: Option<crate::net::inet::af_inet::RxInfo>,
-}
-
-/// The `ExtErr` of an error-queue skb
-pub fn exterr(skb: &SkBuff) -> ExtErr {
-    match skb.cb {
-        SkbCb::Exterr(e) => e,
-        _ => ExtErr::default(),
-    }
+/// Family-neutral output routing flow metadata of a socket (Linux
+/// `flowi4_init_output` / `flowi6` common fields: TOS/traffic-class,
+/// `SO_MARK`, owner UID, protocol, ports, and `FLOWI_FLAG_ANYSRC`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutKey {
+    /// IPv4 TOS / IPv6 Traffic Class
+    pub tos: u8,
+    pub mark: u32,
+    pub uid: u32,
+    pub proto: u8,
+    pub sport: u16,
+    pub dport: u16,
+    /// `saddr` may be an address that is not local (Linux
+    /// `FLOWI_FLAG_ANYSRC`: `IP_TRANSPARENT`, `IP_HDRINCL`)
+    pub anysrc: bool,
 }
 
 /// Async notification state (Linux socket_wq.flags bits, set and
@@ -349,11 +336,11 @@ impl Sock {
         self.wake_peer.call_once(|| peer);
     }
 
-    /// The flow keys of this socket's output lookups (Linux
-    /// flowi4_init_output's sk_mark and sk_uid: the socket inode's
-    /// owner, the creator's fsuid), with `proto` and the ports
-    pub fn out_key(&self, proto: u8, sport: u16, dport: u16) -> crate::net::inet::route::OutKey {
-        crate::net::inet::route::OutKey {
+    /// The family-neutral flow keys of this socket's output lookups (Linux
+    /// `flowi4_init_output` / `flowi6`'s `sk_mark` and `sk_uid`: the socket
+    /// inode's owner, the creator's fsuid), with `proto` and the ports.
+    pub fn out_key(&self, proto: u8, sport: u16, dport: u16) -> OutKey {
+        OutKey {
             tos: 0,
             mark: self.mark.load(Ordering::Relaxed),
             uid: self.cred.fsuid,
@@ -604,8 +591,8 @@ impl Sock {
             (skb, next)
         };
         match next {
-            Some((EE_ORIGIN_ICMP, errno)) => self.store_err(errno),
-            _ if exterr(&skb).origin == EE_ORIGIN_ICMP => self.store_err(0),
+            Some((EE_ORIGIN_ICMP | EE_ORIGIN_ICMP6, errno)) => self.store_err(errno),
+            _ if exterr(&skb).is_icmp() => self.store_err(0),
             _ => {}
         }
         if next.is_some() {

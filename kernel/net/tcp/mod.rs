@@ -550,11 +550,9 @@ impl cb::Link for TcpSock {
 /// Save echoed IPv4 options from an incoming TCP segment (Linux
 /// `tcp_v4_save_options`): None if no options or echoing fails.
 fn save_ip_opts(net: &NetNamespace, skb: &SkBuff) -> Option<crate::net::inet::options::IpOptions> {
-    if skb.ip_opt.optlen == 0 {
-        return None;
-    }
+    let opt = skb.v4().map(|m| m.opt).filter(|o| o.optlen != 0)?;
     let iph = skb.network_view()?.head();
-    let o = crate::net::inet::options::echo(iph, &skb.ip_opt, &|a| net.fib.addr_type(a)).ok()?;
+    let o = crate::net::inet::options::echo(iph, &opt, &|a| net.fib.addr_type(a)).ok()?;
     (o.m.optlen != 0).then_some(o)
 }
 
@@ -1233,10 +1231,11 @@ impl SockHooks<Inner> for TcpSock {
 
 /// The tuple (local first) of a received segment with header `s`
 fn tuple_of(skb: &SkBuff, s: &Seg) -> Option<Tuple> {
+    let v4 = skb.v4()?;
     Some(Tuple {
-        laddr: skb.daddr?,
+        laddr: v4.daddr,
         lport: s.dport,
-        raddr: skb.saddr?,
+        raddr: v4.saddr,
         rport: s.sport,
     })
 }
@@ -1250,11 +1249,12 @@ fn seg_of(skb: &SkBuff) -> Option<Seg> {
 /// Receive a TCP segment (softnet or an inline loopback flush; thread
 /// context). Lookups use the receiving device's namespace.
 pub fn tcp_rcv(mut skb: Box<SkBuff>) {
-    let (Some(net), Some(saddr), Some(daddr)) = (skb.net(), skb.saddr, skb.daddr) else {
+    let (Some(net), Some(v4)) = (skb.net(), skb.v4()) else {
         return;
     };
+    let (saddr, daddr, is_bcast) = (v4.saddr, v4.daddr, v4.bcast);
     // Unicast to us only (Linux: pkt_type != PACKET_HOST is dropped)
-    if skb.ip_bcast {
+    if is_bcast {
         return;
     }
     let tcp = &net.mib.tcp;

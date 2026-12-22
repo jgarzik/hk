@@ -18,7 +18,7 @@ use crate::net::inet6::af_inet6::{
 };
 use crate::net::inet6::icmpv6::{ICMPV6_HLEN, ty as icmp6_ty};
 use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_ICMP, pseudo_header_checksum};
-use crate::net::inet6::route::{Flowi6, ip6_route_output};
+use crate::net::inet6::route::ip6_route_output;
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
 use crate::net::skb::SkBuff;
 use crate::net::sock::Sock;
@@ -309,17 +309,10 @@ impl ProtoOps for Ping6Sock {
                 return Err(KernelError::InvalidArgument);
             }
         }
+        let k = self.sk.out_key(NEXTHDR_ICMP, 0, 0);
         let rt = ip6_route_output(
             &self.sk.net,
-            &Flowi6 {
-                saddr: tx_cmsg.pktinfo_addr.unwrap_or(laddr),
-                daddr,
-                oif,
-                proto: NEXTHDR_ICMP,
-                mark: self.sk.mark.load(Ordering::Relaxed),
-                uid: self.sk.cred.fsuid,
-                ..Flowi6::default()
-            },
+            &k.flow6(daddr, tx_cmsg.pktinfo_addr.unwrap_or(laddr), oif),
         )?;
 
         payload[2..4].fill(0);
@@ -397,15 +390,13 @@ impl ProtoOps for Ping6Sock {
     }
 }
 
-/// Deliver an ICMPv6 Echo Reply (`skb` starts at `Icmp6Hdr`) to matching ping6 sockets.
-pub fn ping6_rcv(
-    net: &NetNamespace,
-    dev: &Arc<crate::net::device::NetDevice>,
-    saddr: Ipv6Addr,
-    daddr: Ipv6Addr,
-    hop_limit: u8,
-    skb: &SkBuff,
-) {
+/// Deliver an ICMPv6 Echo Reply (`skb` starts at `Icmp6Hdr`, with `NetMeta::V6`
+/// and `dev` populated by `ipv6_rcv`) to matching ping6 sockets.
+pub fn ping6_rcv(net: &NetNamespace, skb: &SkBuff) {
+    let (Some(dev), Some(v6)) = (skb.dev.as_ref(), skb.v6()) else {
+        return;
+    };
+    let (saddr, daddr, hop_limit, tclass) = (v6.saddr, v6.daddr, v6.hop_limit, v6.tclass);
     if skb.len() < ICMPV6_HLEN {
         return;
     }
@@ -430,7 +421,7 @@ pub fn ping6_rcv(
         dport: 0,
         ifindex: dev.ifindex(),
         hop_limit,
-        tclass: 0,
+        tclass,
     };
     for s in socks {
         if s.sk.net.id != net.id {

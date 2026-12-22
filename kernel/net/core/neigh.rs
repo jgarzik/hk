@@ -1468,8 +1468,17 @@ impl NeighTable {
             Act::None => {}
             Act::Solicit(dst) => {
                 // Linux neigh_probe: the newest queued packet's source
-                let hint = n.inner.lock().arp_queue.back().and_then(|s| s.saddr);
-                (self.ops.solicit)(n, dst, hint.map(key4));
+                let hint = n
+                    .inner
+                    .lock()
+                    .arp_queue
+                    .back()
+                    .and_then(|s| s.src_ip())
+                    .map(|ip| match ip {
+                        crate::net::IpAddr::V4(a) => key4(a),
+                        crate::net::IpAddr::V6(a) => key6(a),
+                    });
+                (self.ops.solicit)(n, dst, hint);
             }
             Act::Flush(ha) => {
                 let mut q = n.inner.lock().take_queue();

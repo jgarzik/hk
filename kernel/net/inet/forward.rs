@@ -81,7 +81,7 @@ pub fn ip_forward(net: &NetNamespace, mut skb: Box<SkBuff>, rt: &Rtable, redirec
             [0; 4],
         );
     }
-    if skb.ip_opt.is_strictroute && rt.gateway.is_some() {
+    if skb.v4().is_some_and(|m| m.opt.is_strictroute) && rt.gateway.is_some() {
         // A strict source route names every router
         return answer(
             net,
@@ -103,23 +103,23 @@ pub fn ip_forward(net: &NetNamespace, mut skb: Box<SkBuff>, rt: &Rtable, redirec
         return;
     };
     decrease_ttl(h);
-    if redirect && skb.ip_opt.srr == 0 {
+    if redirect && skb.v4().is_none_or(|m| m.opt.srr == 0) {
         send_redirect(net, &mut skb, rt);
     }
     if net.sysctl.ip_fwd_update_priority() {
         skb.priority = crate::net::inet::af_inet::rt_tos2priority(skb.head()[1]);
     }
-    if skb.ip_opt.optlen != 0 && !forward_options(net, &mut skb, rt) {
+    if skb.v4().is_some_and(|m| m.opt.optlen != 0) && !forward_options(net, &mut skb, rt) {
         return;
     }
     // Linux skb_clear_tstamp
     skb.tstamp = 0;
-    skb.ip_forwarded = true;
+    skb.v4_or_init().forwarded = true;
     if rt.dev.is_loopback() {
         let Ok(dst) = try_arc_gfp(rt.hold(), Gfp::ATOMIC) else {
             return;
         };
-        skb.ip_dst = Some(dst);
+        skb.v4_or_init().dst = Some(dst);
     }
     let src = source(&skb);
     // An error is counted where it happens (FragFails, the device's
@@ -142,7 +142,7 @@ fn decrease_ttl(h: &mut [u8]) {
 /// memory for a header to write to
 #[cold]
 fn forward_options(net: &NetNamespace, skb: &mut SkBuff, rt: &Rtable) -> bool {
-    let mut m = skb.ip_opt;
+    let mut m = skb.v4().map(|v| v.opt).unwrap_or_default();
     let h = skb.head();
     let key = crate::net::inet::fib::FlowKey {
         daddr: Ipv4Addr::from_be_bytes([h[16], h[17], h[18], h[19]]),
@@ -173,7 +173,7 @@ fn forward_options(net: &NetNamespace, skb: &mut SkBuff, rt: &Rtable) -> bool {
         let c = ip_checksum(h);
         h[10..12].copy_from_slice(&c.to_be_bytes());
     }
-    skb.ip_opt = m;
+    skb.v4_or_init().opt = m;
     true
 }
 

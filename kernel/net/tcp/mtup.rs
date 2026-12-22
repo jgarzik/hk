@@ -11,7 +11,7 @@
 
 use alloc::boxed::Box;
 
-use super::cb::{HDRS, Out, TcpCb, after};
+use super::cb::{Out, TcpCb, after};
 use super::output::{HEAD_TRUESIZE, stream_alloc};
 use super::recovery::CaState;
 use crate::mm::alloc::page_alloc::Gfp;
@@ -52,7 +52,7 @@ impl TcpCb {
     /// the IP and TCP options (Linux tcp_mtu_to_mss)
     pub(super) fn mtu_to_mss(&self, mtu: u32) -> u32 {
         let min = self.cfg.min_snd_mss;
-        mtu.saturating_sub(HDRS)
+        mtu.saturating_sub(self.hdr_len())
             .min(self.mss_clamp())
             .saturating_sub(self.ext_hdr_len)
             .max(min)
@@ -62,7 +62,7 @@ impl TcpCb {
 
     /// Linux tcp_mss_to_mtu
     fn mss_to_mtu(&self, mss: u32) -> u32 {
-        mss + HDRS + self.opt_len() + self.ext_hdr_len
+        mss + self.hdr_len() + self.opt_len() + self.ext_hdr_len
     }
 
     /// The most the peer and the user allow (Linux rx_opt.mss_clamp)
@@ -78,7 +78,7 @@ impl TcpCb {
         self.mtup = Mtup {
             enabled: self.cfg.mtu_probing > 1,
             low: self.mss_to_mtu(self.cfg.base_mss),
-            high: self.mss_clamp() + HDRS,
+            high: self.mss_clamp() + self.hdr_len(),
             probe: None,
             stamp: self.jiffies32(),
         };
@@ -154,7 +154,7 @@ impl TcpCb {
             return;
         }
         self.mtup.probe = None;
-        self.mtup.high = self.mss_clamp() + HDRS;
+        self.mtup.high = self.mss_clamp() + self.hdr_len();
         self.mtup.low = self.mss_to_mtu(self.cur_mss());
         self.mtup.stamp = self.jiffies32();
     }

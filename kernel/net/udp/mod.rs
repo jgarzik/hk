@@ -382,7 +382,7 @@ impl UdpSock {
         }
         let n = m.data.put_view(0, data.skip(off).first(copied))?;
         if m.want_name {
-            m.name = Some(af_inet::sin_bytes(skb.saddr.unwrap_or_default(), cb.sport));
+            m.name = Some(af_inet::sin_bytes(cb.info.saddr_v4(), cb.sport));
         }
         dgram::sock_cmsgs(&self.sk, m, skb.tstamp, skb.dropcount);
         if self.uflag(uf::GRO_ENABLED) && skb.gso.is_gso() {
@@ -663,8 +663,11 @@ impl UdpSock {
         if d.corked && !gso.is_gso() && !skb.checksum_help() {
             return Err(nobufs());
         }
-        skb.saddr = Some(saddr);
-        skb.daddr = Some(rt.daddr);
+        {
+            let m = skb.v4_or_init();
+            m.saddr = saddr;
+            m.daddr = rt.daddr;
+        }
         (skb.mark, skb.priority) = (d.mark, d.priority);
         // Linux udp_send_skb: what ip_send_skb failed with
         match ipv4::ip_send_rt(&self.sk.net, rt, skb, IPPROTO_UDP as u8, p) {
@@ -1131,9 +1134,10 @@ impl ProtoOps for UdpSock {
 /// datagram and pulled to its payload (Linux __udp4_lib_rcv ->
 /// udp_queue_rcv_skb).
 pub fn udp_rcv(mut skb: SkBuff) {
-    let (Some(net), Some(saddr), Some(daddr)) = (skb.net(), skb.saddr, skb.daddr) else {
+    let (Some(net), Some(v4)) = (skb.net(), skb.v4()) else {
         return;
     };
+    let (saddr, daddr, is_bcast) = (v4.saddr, v4.daddr, v4.bcast);
     let udp = &net.mib.udp;
     if !skb.may_pull(UDP_HLEN) {
         udp.inc(UDP_MIB_INERRORS);
@@ -1169,7 +1173,7 @@ pub fn udp_rcv(mut skb: SkBuff) {
         return;
     }
     dgram::prepare(&mut skb, info, k.sport);
-    if skb.ip_bcast || daddr.is_multicast() {
+    if is_bcast || daddr.is_multicast() {
         return table::mcast_deliver(&net, skb, &k);
     }
     match table::lookup(&net, &k) {

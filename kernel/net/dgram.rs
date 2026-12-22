@@ -18,13 +18,102 @@ use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::inet::af_inet::{self, Inet, RxInfo};
+use crate::net::inet::af_inet::{self, Inet};
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
-use crate::net::skb::{InetCb, SkBuff, SkbCb, SkbQueue};
+use crate::net::skb::{InetCb, NetMeta, SkBuff, SkbCb, SkbQueue};
 use crate::net::sock::{RCV_SHUTDOWN, SHUTDOWN_MASK, Sock, sf};
 use crate::net::socket::SOL_SOCKET;
+use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_gfp;
+
+/// Family-neutral per-datagram receive metadata kept for control messages
+/// (`IP_PKTINFO`/`IP_RECVTTL`/`IP_RECVTOS` for IPv4;
+/// `IPV6_PKTINFO`/`IPV6_RECVHOPLIMIT`/`IPV6_RECVTCLASS`/`IPV6_ORIGDSTADDR` for IPv6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RxInfo {
+    pub ifindex: u32,
+    /// Source address from the IP header
+    pub saddr: IpAddr,
+    /// Header destination address (`in_pktinfo.ipi_addr` / `in6_pktinfo.ipi6_addr`)
+    pub daddr: IpAddr,
+    /// Local address the IPv4 datagram was for (`in_pktinfo.ipi_spec_dst`;
+    /// differs from `daddr` on broadcast; unused for IPv6)
+    pub spec_dst: Ipv4Addr,
+    /// Destination port (for `IPV6_ORIGDSTADDR`; 0 for raw/ping)
+    pub dport: u16,
+    /// IPv4 TTL or IPv6 Hop Limit
+    pub ttl: u8,
+    /// IPv4 TOS or IPv6 Traffic Class
+    pub tos: u8,
+}
+
+impl RxInfo {
+    /// Extract metadata from a received IPv4 or IPv6 packet; an IPv4
+    /// broadcast's `spec_dst` is our address on the link (Linux
+    /// `ipv4_pktinfo_prepare`).
+    pub fn of(net: &crate::net::NetNamespace, skb: &SkBuff) -> Self {
+        let ifindex = skb.dev.as_ref().map_or(0, |d| d.ifindex());
+        match &skb.net_meta {
+            NetMeta::V4(m) => {
+                use crate::net::inet::ifaddr::inet_select_addr;
+                use crate::net::uapi::RT_SCOPE_LINK;
+                let spec_dst = if m.bcast {
+                    skb.dev
+                        .as_ref()
+                        .and_then(|d| inet_select_addr(net, d, m.saddr, RT_SCOPE_LINK))
+                        .unwrap_or_default()
+                } else {
+                    m.daddr
+                };
+                Self {
+                    ifindex,
+                    saddr: IpAddr::V4(m.saddr),
+                    daddr: IpAddr::V4(m.daddr),
+                    spec_dst,
+                    dport: 0,
+                    ttl: m.ttl,
+                    tos: m.tos,
+                }
+            }
+            NetMeta::V6(m) => Self {
+                ifindex,
+                saddr: IpAddr::V6(m.saddr),
+                daddr: IpAddr::V6(m.daddr),
+                spec_dst: Ipv4Addr(0),
+                dport: 0,
+                ttl: m.hop_limit,
+                tos: m.tclass,
+            },
+            NetMeta::None => Self {
+                ifindex,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[inline]
+    pub fn saddr_v4(&self) -> Ipv4Addr {
+        self.saddr.as_v4().unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn daddr_v4(&self) -> Ipv4Addr {
+        self.daddr.as_v4().unwrap_or_default()
+    }
+
+    #[inline]
+    #[expect(dead_code, reason = "used by IPv6 datagram unification (Commit 3.5)")]
+    pub fn saddr_v6(&self) -> Ipv6Addr {
+        self.saddr.as_v6().unwrap_or_default()
+    }
+
+    #[inline]
+    #[expect(dead_code, reason = "used by IPv6 datagram unification (Commit 3.5)")]
+    pub fn daddr_v6(&self) -> Ipv6Addr {
+        self.daddr.as_v6().unwrap_or_default()
+    }
+}
 
 /// SCM_TIMESTAMP / SCM_TIMESTAMPNS (= SO_TIMESTAMP*_OLD), SO_RXQ_OVFL
 const SCM_TIMESTAMP: i32 = 29;
@@ -200,7 +289,7 @@ pub fn deliver(
         m.flags |= MSG_TRUNC;
     }
     if m.want_name {
-        m.name = Some(af_inet::sin_bytes(skb.saddr.unwrap_or_default(), cb.sport));
+        m.name = Some(af_inet::sin_bytes(cb.info.saddr_v4(), cb.sport));
     }
     sock_cmsgs(sk, m, skb.tstamp, skb.dropcount);
     inet.recv_cmsgs(&sk.net, &mut m.cmsg, &cb.info, Some(skb));

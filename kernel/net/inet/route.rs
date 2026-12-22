@@ -184,22 +184,8 @@ pub fn confirm_neigh(rt: &Rtable, daddr: Ipv4Addr) {
 /// output lookup
 pub const LOOPBACK_IFINDEX: u32 = 1;
 
-/// What an output lookup knows of its sender besides the addresses
-/// (Linux flowi4_init_output's mark, uid, proto and ports): a socket's
-/// SO_MARK and owner, its protocol and ports; zeros for packets of no
-/// socket (Linux sock_net_uid(net, NULL): the namespace's root, 0 here)
-#[derive(Clone, Copy, Default)]
-pub struct OutKey {
-    pub tos: u8,
-    pub mark: u32,
-    pub uid: u32,
-    pub proto: u8,
-    pub sport: u16,
-    pub dport: u16,
-    /// `saddr` may be an address that is not local (Linux
-    /// FLOWI_FLAG_ANYSRC: IP_TRANSPARENT, IP_HDRINCL)
-    pub anysrc: bool,
-}
+/// Family-neutral output lookup key re-exported for IPv4 routing callers.
+pub use crate::net::sock::OutKey;
 
 impl OutKey {
     /// The flow from `saddr` to `daddr` through `oif` a lookup of ours

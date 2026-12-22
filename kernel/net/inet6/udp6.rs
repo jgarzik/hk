@@ -19,9 +19,11 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
 use crate::io::poll::{POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::IpAddr;
 use crate::net::NetNamespace;
 use crate::net::core::dev;
 use crate::net::csum::{csum, csum_view, finish};
+use crate::net::errqueue::EE_ORIGIN_ICMP6;
 use crate::net::inet::af_inet::IPPROTO_UDP;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet6::af_inet6::{
@@ -31,11 +33,11 @@ use crate::net::inet6::af_inet6::{
 use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ifaddr::ipv6_chk_addr;
 use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_UDP, pseudo_header_checksum};
-use crate::net::inet6::route::{Flowi6, ip6_route_output};
+use crate::net::inet6::route::ip6_route_output;
 use crate::net::mib::*;
 use crate::net::msg::{MSG_DONTWAIT, MSG_ERRQUEUE, MSG_OOB, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
-use crate::net::skb::SkBuff;
-use crate::net::sock::{EE_ORIGIN_ICMP6, SHUTDOWN_MASK, Sock, sf};
+use crate::net::skb::{Ip6Meta, SkBuff};
+use crate::net::sock::{SHUTDOWN_MASK, Sock, sf};
 use crate::net::socket::{
     AF_INET6, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, shut_bits,
 };
@@ -157,10 +159,6 @@ struct Udp6Pkt {
     info: RxInfo6,
 }
 
-struct Err6Pkt {
-    err: Icmp6Err,
-}
-
 struct Udp6State {
     laddr: Ipv6Addr,
     lport: u16,
@@ -182,7 +180,6 @@ pub struct Udp6Sock {
     state: Spinlock<Udp6State>,
     rxq: Spinlock<VecDeque<Udp6Pkt>>,
     rxq_bytes: AtomicUsize,
-    errq: Spinlock<VecDeque<Err6Pkt>>,
     me: Weak<Udp6Sock>,
     inuse_counted: AtomicBool,
 }
@@ -210,7 +207,6 @@ pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
         }),
         rxq: Spinlock::new(VecDeque::new()),
         rxq_bytes: AtomicUsize::new(0),
-        errq: Spinlock::new(VecDeque::new()),
         me: me.clone(),
         inuse_counted: AtomicBool::new(true),
     })?;
@@ -304,7 +300,7 @@ impl ProtoOps for Udp6Sock {
             s.release();
         }
         self.rxq.lock().clear();
-        self.errq.lock().clear();
+        self.sk.purge_err();
         self.sk.state_change();
     }
 
@@ -450,22 +446,13 @@ impl ProtoOps for Udp6Sock {
             0
         };
         let cur_laddr = self.state.lock().laddr;
-        let rt = ip6_route_output(
-            &self.sk.net,
-            &Flowi6 {
-                saddr: cur_laddr,
-                daddr,
-                oif: if scope != 0 {
-                    scope
-                } else {
-                    self.sk.bound_dev_if()
-                },
-                proto: NEXTHDR_UDP,
-                mark: self.sk.mark.load(Ordering::Relaxed),
-                uid: self.sk.cred.fsuid,
-                ..Flowi6::default()
-            },
-        )?;
+        let oif = if scope != 0 {
+            scope
+        } else {
+            self.sk.bound_dev_if()
+        };
+        let k = self.sk.out_key(NEXTHDR_UDP, 0, 0);
+        let rt = ip6_route_output(&self.sk.net, &k.flow6(daddr, cur_laddr, oif))?;
 
         // Allocate ephemeral port outside `self.state` to avoid nesting
         // `Udp6Sock.state` -> `UDP6_TABLE`.
@@ -531,7 +518,7 @@ impl ProtoOps for Udp6Sock {
             .v4_shadow
             .as_ref()
             .is_some_and(|s4| s4.poll() & POLLERR != 0);
-        if !self.errq.lock().is_empty() || self.sk.has_err() || v4_err {
+        if self.sk.err_pending() || v4_err {
             mask |= POLLERR;
         }
         if self.sk.shutdown() == SHUTDOWN_MASK {
@@ -715,21 +702,9 @@ impl ProtoOps for Udp6Sock {
         }
 
         let saddr_req = tx_cmsg.pktinfo_addr.unwrap_or(laddr_bound);
-        let rt = ip6_route_output(
-            &self.sk.net,
-            &Flowi6 {
-                saddr: saddr_req,
-                daddr,
-                oif,
-                proto: NEXTHDR_UDP,
-                sport,
-                dport,
-                tclass: tx_cmsg.tclass.unwrap_or_else(|| self.inet6.tclass()),
-                mark: self.sk.mark.load(Ordering::Relaxed),
-                uid: self.sk.cred.fsuid,
-                ..Flowi6::default()
-            },
-        )?;
+        let mut k = self.sk.out_key(NEXTHDR_UDP, sport, dport);
+        k.tos = tx_cmsg.tclass.unwrap_or_else(|| self.inet6.tclass());
+        let rt = ip6_route_output(&self.sk.net, &k.flow6(daddr, saddr_req, oif))?;
 
         let payload = if len > 0 {
             m.data.take(len)?
@@ -771,17 +746,16 @@ impl ProtoOps for Udp6Sock {
             && let Some(cbuf) = copy.put(ulen)
         {
             cbuf.copy_from_slice(skb.head());
-            udp6_rcv(
-                &self.sk.net,
-                &rt.dev,
-                rt.saddr,
+            copy.dev = Some(Arc::clone(&rt.dev));
+            copy.ip_protocol = NEXTHDR_UDP;
+            copy.set_v6(Ip6Meta {
+                saddr: rt.saddr,
                 daddr,
-                hops,
+                hop_limit: hops,
                 tclass,
-                0,
-                NEXTHDR_UDP,
-                copy,
-            );
+                orig_nexthdr: NEXTHDR_UDP,
+            });
+            udp6_rcv(copy);
         }
 
         self.sk.net.mib.udp6.inc(UDP_MIB_OUTDATAGRAMS);
@@ -877,42 +851,23 @@ impl ProtoOps for Udp6Sock {
 
 impl Udp6Sock {
     fn recv_err(&self, m: &mut RecvMsg<'_>) -> Result<usize, KernelError> {
-        let Some(e) = self.errq.lock().pop_front() else {
-            return Err(KernelError::WouldBlock);
-        };
-        // struct sock_extended_err (16 bytes) + struct sockaddr_in6 offender (28 bytes)
-        let mut data = alloc::vec![0u8; 16 + 28];
-        data[0..4].copy_from_slice(&e.err.errno.to_ne_bytes());
-        data[4] = EE_ORIGIN_ICMP6;
-        data[5] = e.err.ty;
-        data[6] = e.err.code;
-        data[8..12].copy_from_slice(&e.err.info.to_ne_bytes());
-        let off = encode_sin6(e.err.offender, 0, 0, 0);
-        data[16..44].copy_from_slice(&off);
-        m.cmsg
-            .put(SOL_IPV6, crate::net::inet6::af_inet6::IPV6_RECVERR, &data);
-        if m.want_name {
-            m.name = Some(encode_sin6(e.err.inner_dst, e.err.inner_dport, 0, 0));
-        }
-        m.flags |= MSG_ERRQUEUE;
-        Ok(0)
+        crate::net::errqueue::recv_error(&self.sk, m, |_, _| {})
     }
 }
 
-/// Deliver an incoming IPv6 UDP datagram (`skb` starts at the 8-byte UDP header;
-/// `hdr_off` bytes of IPv6/extension headers were pulled and can be restored via `unpull`).
-#[allow(clippy::too_many_arguments)]
-pub fn udp6_rcv(
-    net: &NetNamespace,
-    dev: &Arc<crate::net::device::NetDevice>,
-    saddr: Ipv6Addr,
-    daddr: Ipv6Addr,
-    hop_limit: u8,
-    tclass: u8,
-    hdr_off: usize,
-    orig_nexthdr: u8,
-    mut skb: Box<SkBuff>,
-) {
+/// Deliver an incoming IPv6 UDP datagram (`skb` starts at the 8-byte UDP header,
+/// with `NetMeta::V6` and `dev` populated by `ipv6_rcv`; `network_offset()` gives
+/// the pulled IPv6/extension header bytes to restore via `unpull`).
+pub fn udp6_rcv(mut skb: Box<SkBuff>) {
+    let (Some(dev), Some(v6)) = (skb.dev.clone(), skb.v6().copied()) else {
+        return;
+    };
+    let Some(net) = dev.net() else {
+        return;
+    };
+    let (saddr, daddr, hop_limit, tclass, orig_nexthdr) =
+        (v6.saddr, v6.daddr, v6.hop_limit, v6.tclass, v6.orig_nexthdr);
+    let hdr_off = skb.network_offset().unwrap_or(0);
     if !skb.may_pull(UDP_HLEN) {
         net.mib.udp6.inc(UDP_MIB_INERRORS);
         return;
@@ -1031,8 +986,8 @@ pub fn udp6_rcv(
             }) && skb.view().copy_bits(0, &mut orig)
             {
                 crate::net::inet6::icmpv6::icmpv6_send(
-                    net,
-                    dev,
+                    &net,
+                    &dev,
                     &crate::net::inet6::icmpv6::Icmp6Send {
                         orig_saddr: saddr,
                         orig_daddr: daddr,
@@ -1064,16 +1019,20 @@ pub fn udp6_err(net: &NetNamespace, err: &Icmp6Err) {
         let connected = st.connected;
         drop(st);
         if s.inet6.flag(ip6f::RECVERR) {
-            let mut eq = s.errq.lock();
-            if eq.len() < 32 {
-                crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
-                    if eq.try_reserve(1).is_ok() {
-                        eq.push_back(Err6Pkt { err: *err });
-                    }
-                });
+            let ee = crate::net::errqueue::ExtErr {
+                errno: err.errno,
+                origin: EE_ORIGIN_ICMP6,
+                ty: err.ty,
+                code: err.code,
+                info: err.info,
+                addr: IpAddr::V6(err.inner_dst),
+                port: err.inner_dport,
+                offender: IpAddr::V6(err.offender),
+                rx: None,
+            };
+            if let Some(skb) = crate::net::errqueue::err_skb(&[], ee) {
+                s.sk.queue_err(skb);
             }
-            drop(eq);
-            s.sk.error_report();
         } else if connected {
             s.sk.store_err(err.errno);
             s.sk.error_report();

@@ -30,6 +30,24 @@ pub struct Flowi6 {
     pub uid: u32,
 }
 
+impl crate::net::sock::OutKey {
+    /// Build an IPv6 routing lookup key from this family-neutral socket key.
+    pub fn flow6(&self, daddr: Ipv6Addr, saddr: Ipv6Addr, oif: u32) -> Flowi6 {
+        Flowi6 {
+            saddr,
+            daddr,
+            oif,
+            proto: self.proto,
+            sport: self.sport,
+            dport: self.dport,
+            tclass: self.tos,
+            mark: self.mark,
+            uid: self.uid,
+            ..Flowi6::default()
+        }
+    }
+}
+
 /// Resolved IPv6 route (Linux `struct rt6_info`).
 #[derive(Clone)]
 pub struct Rt6Info {

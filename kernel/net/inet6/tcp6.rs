@@ -38,7 +38,7 @@ use crate::net::inet6::af_inet6::{
 };
 use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ifaddr::ipv6_chk_addr;
-use crate::net::inet6::ipv6::{self, IPV6_HLEN, Ipv6Addr, NEXTHDR_TCP, pseudo_header_checksum};
+use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_TCP, pseudo_header_checksum};
 use crate::net::inet6::route::{Flowi6, Rt6Info, ip6_route_output};
 use crate::net::mib::*;
 use crate::net::msg::{
@@ -610,17 +610,9 @@ impl Tcp6Sock {
         } else {
             self.sk.bound_dev_if()
         };
-        let fl = Flowi6 {
-            saddr,
-            daddr,
-            oif,
-            proto: NEXTHDR_TCP,
-            tclass: self.inet6.tclass(),
-            mark: self.sk.mark.load(Ordering::Relaxed),
-            uid: self.sk.cred.fsuid,
-            ..Flowi6::default()
-        };
-        ip6_route_output(&self.sk.net, &fl)
+        let mut k = self.sk.out_key(NEXTHDR_TCP, 0, 0);
+        k.tos = self.inet6.tclass();
+        ip6_route_output(&self.sk.net, &k.flow6(daddr, saddr, oif))
     }
 
     fn transmit_seg(
@@ -802,7 +794,7 @@ impl Tcp6Sock {
             let Ok(rt) = self.route6(daddr, saddr, scope_id) else {
                 return;
             };
-            let adv_mss = rt.mtu.saturating_sub((IPV6_HLEN + HLEN) as u32).max(536);
+            let adv_mss = rt.mtu.saturating_sub(cb::HDRS6).max(536);
             let iss = crate::random::get_random_u32();
             let ts_off = crate::random::get_random_u32();
             let open = Open {
@@ -1035,7 +1027,7 @@ fn create_tcp6_from_sock(sk: Sock, inet6: Inet6) -> Result<Arc<Tcp6Sock>, Kernel
     let net = sk.net.clone();
     let live = try_arc(Live::default())?;
     let cfg = tcp::cfg(&net);
-    let mut cb = TcpCb::try_new_box(cfg, Arc::clone(&live), Arc::clone(&net.tcp_net))?;
+    let mut cb = TcpCb::try_new_box_v6(cfg, Arc::clone(&live), Arc::clone(&net.tcp_net))?;
     cb.mib = Some(Arc::clone(&net.mib));
     cb.opts.ca = net.sysctl.tcp_ca.load(Ordering::Relaxed) as usize;
     cb.assign_cc(cb.opts.ca);
@@ -1472,7 +1464,7 @@ impl ProtoOps for Tcp6Sock {
             }
         };
 
-        let adv_mss = rt.mtu.saturating_sub((IPV6_HLEN + HLEN) as u32).max(536);
+        let adv_mss = rt.mtu.saturating_sub(cb::HDRS6).max(536);
         let open = Open {
             iss: crate::random::get_random_u32(),
             ts_off: crate::random::get_random_u32(),
@@ -2039,7 +2031,7 @@ impl Tcp6Sock {
                 } else {
                     self.cached_mtu
                         .load(Ordering::Relaxed)
-                        .saturating_sub((IPV6_HLEN + HLEN) as u32)
+                        .saturating_sub(cb::HDRS6)
                         .max(536)
                 };
                 Ok(OptOut::Int(m as i32))
@@ -2116,14 +2108,16 @@ fn propagate_v4_opts(parent: &Sock, child: &dyn ProtoOps) {
     }
 }
 
-/// Receive a native IPv6 TCP segment (`skb` starts at the TCP header).
-pub fn tcp6_rcv(
-    net: &NetNamespace,
-    dev: &Arc<crate::net::device::NetDevice>,
-    saddr: Ipv6Addr,
-    daddr: Ipv6Addr,
-    mut skb: Box<SkBuff>,
-) {
+/// Receive a native IPv6 TCP segment (`skb` starts at the TCP header, with
+/// `NetMeta::V6` and `dev` populated by `ipv6_rcv`).
+pub fn tcp6_rcv(mut skb: Box<SkBuff>) {
+    let (Some(dev), Some(v6)) = (skb.dev.clone(), skb.v6().copied()) else {
+        return;
+    };
+    let Some(net) = dev.net() else {
+        return;
+    };
+    let (saddr, daddr) = (v6.saddr, v6.daddr);
     net.mib.tcp.inc(TCP_MIB_INSEGS);
     if !skb.may_pull(HLEN) {
         net.mib.tcp.inc(TCP_MIB_INERRS);
@@ -2185,11 +2179,11 @@ pub fn tcp6_rcv(
         proto: NEXTHDR_TCP,
         ..Flowi6::default()
     };
-    if let Ok(rt) = ip6_route_output(net, &fl)
+    if let Ok(rt) = ip6_route_output(&net, &fl)
         && let Some(pkt) = output::build6(&rst, daddr, dport, saddr, sport, Gfp::ATOMIC)
     {
         net.mib.tcp.inc(TCP_MIB_OUTRSTS);
-        let _ = ipv6::ip6_output(net, &rt, pkt, NEXTHDR_TCP, rt.hoplimit, 0, 0);
+        let _ = ipv6::ip6_output(&net, &rt, pkt, NEXTHDR_TCP, rt.hoplimit, 0, 0);
     }
 }
 

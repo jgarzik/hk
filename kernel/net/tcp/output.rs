@@ -1443,8 +1443,11 @@ pub fn finish_hdr(skb: &mut SkBuff, t: &Tuple) -> Option<()> {
     let init = ipv4::pseudo_header_checksum(t.laddr, t.raddr, IPPROTO_TCP, len as u16);
     d[16..18].copy_from_slice(&pseudo(init).to_be_bytes());
     skb.csum_partial(16);
-    skb.saddr = Some(t.laddr);
-    skb.daddr = Some(t.raddr);
+    {
+        let m = skb.v4_or_init();
+        m.saddr = t.laddr;
+        m.daddr = t.raddr;
+    }
     Some(())
 }
 

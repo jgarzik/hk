@@ -28,7 +28,7 @@ use crate::net::inet6::ipv6::{
 use crate::net::inet6::route::{Flowi6, ip6_route_output};
 use crate::net::mib::INUSE_RAW6;
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
-use crate::net::skb::SkBuff;
+use crate::net::skb::{Ip6Meta, SkBuff};
 use crate::net::sock::Sock;
 use crate::net::socket::{AF_INET6, OptIn, OptOut, ProtoOps, SIOCINQ, SOCK_RAW};
 use crate::sync::Spinlock;
@@ -380,6 +380,14 @@ impl ProtoOps for Raw6Sock {
                 .copy_from_slice(&payload);
             skb.mark_network_header();
             skb.dev = Some(Arc::clone(&rt.dev));
+            skb.ip_protocol = hdr.nexthdr;
+            skb.set_v6(Ip6Meta {
+                saddr: hdr.src(),
+                daddr: hdr.dst(),
+                hop_limit: hdr.hop_limit,
+                tclass: hdr.tclass(),
+                orig_nexthdr: hdr.nexthdr,
+            });
             crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb)?;
             dev::netif_rx_flush_local();
             return Ok(len);
@@ -395,18 +403,8 @@ impl ProtoOps for Raw6Sock {
         let laddr = tx_cmsg
             .pktinfo_addr
             .unwrap_or_else(|| self.state.lock().laddr);
-        let rt = ip6_route_output(
-            &self.sk.net,
-            &Flowi6 {
-                saddr: laddr,
-                daddr,
-                oif,
-                proto: self.proto,
-                mark: self.sk.mark.load(Ordering::Relaxed),
-                uid: self.sk.cred.fsuid,
-                ..Flowi6::default()
-            },
-        )?;
+        let k = self.sk.out_key(self.proto, 0, 0);
+        let rt = ip6_route_output(&self.sk.net, &k.flow6(daddr, laddr, oif))?;
 
         let csum_off = if self.proto == NEXTHDR_ICMP {
             2
@@ -493,20 +491,15 @@ impl ProtoOps for Raw6Sock {
     }
 }
 
-/// Fan out a locally delivered IPv6 upper-layer payload to matching raw sockets.
-/// Deliver an incoming IPv6 packet to matching `SOCK_RAW` sockets.
+/// Fan out a locally delivered IPv6 upper-layer payload to matching `SOCK_RAW`
+/// sockets (`NetMeta::V6`, `ip_protocol`, and `dev` populated on `skb`).
 /// Returns `true` if at least one raw socket matched the packet.
-pub fn raw6_rcv(
-    net: &NetNamespace,
-    dev: &Arc<crate::net::device::NetDevice>,
-    hdr: &Ipv6Hdr,
-    proto: u8,
-    skb: &SkBuff,
-) -> bool {
-    let saddr = hdr.src();
-    let daddr = hdr.dst();
-    let hop_limit = hdr.hop_limit;
-    let tclass = hdr.tclass();
+pub fn raw6_rcv(net: &NetNamespace, skb: &SkBuff) -> bool {
+    let (Some(dev), Some(v6)) = (skb.dev.as_ref(), skb.v6()) else {
+        return false;
+    };
+    let (saddr, daddr, hop_limit, tclass) = (v6.saddr, v6.daddr, v6.hop_limit, v6.tclass);
+    let proto = skb.ip_protocol;
     let socks: Vec<Arc<Raw6Sock>> = {
         let t = RAW6_TABLE.lock();
         crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {

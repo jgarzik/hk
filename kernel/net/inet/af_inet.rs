@@ -10,25 +10,25 @@
 //! `Inet.addr` is a `crate::sync::Spinlock` leaf (thread context only); the
 //! IP-level options are atomics.
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use crate::sync::Spinlock;
 
-use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::IpAddr;
 use crate::net::inet::icmp::IcmpErr;
 use crate::net::inet::ipv4::{IP_DEFAULT_TTL, IpParams, Ipv4Addr, pmtu};
 use crate::net::inet::route;
 use crate::net::msg::Cmsg;
-use crate::net::skb::{SkBuff, SkbCb};
 use crate::net::sock::Sock;
 use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
 use crate::net::uapi::RouteType;
 use crate::util::error::KernelError;
+
+pub use crate::net::dgram::RxInfo;
 
 pub const IPPROTO_IP: i32 = 0;
 pub const IPPROTO_ICMP: i32 = 1;
@@ -409,7 +409,7 @@ impl Inet {
             let mut b = [0u8; 12];
             b[..4].copy_from_slice(&info.ifindex.to_ne_bytes());
             b[4..8].copy_from_slice(&info.spec_dst.to_be_bytes());
-            b[8..12].copy_from_slice(&info.daddr.to_be_bytes());
+            b[8..12].copy_from_slice(&info.daddr_v4().to_be_bytes());
             c.put(SOL_IP, IP_PKTINFO, &b);
         }
         if self.flag(ipf::RECVTTL) {
@@ -418,13 +418,16 @@ impl Inet {
         if self.flag(ipf::RECVTOS) {
             c.put(SOL_IP, IP_TOS, &[info.tos]);
         }
-        let Some(skb) = skb.filter(|s| s.ip_opt.optlen != 0) else {
+        let Some(skb) = skb else {
+            return;
+        };
+        let Some(opt) = skb.v4().map(|m| m.opt).filter(|o| o.optlen != 0) else {
             return;
         };
         let Some(h) = skb.network_view().map(|v| v.head()) else {
             return;
         };
-        let n = usize::from(skb.ip_opt.optlen);
+        let n = usize::from(opt.optlen);
         let hl = crate::net::inet::ipv4::IP_HLEN_MIN;
         if h.len() < hl + n {
             return;
@@ -436,51 +439,13 @@ impl Inet {
         if self.flag(ipf::RETOPTS) {
             // Linux ip_cmsg_recv_retopts
             let at = |a| net.fib.addr_type(a);
-            match crate::net::inet::options::echo(h, &skb.ip_opt, &at) {
+            match crate::net::inet::options::echo(h, &opt, &at) {
                 Ok(mut o) => {
                     crate::net::inet::options::undo(&mut o);
                     c.put(SOL_IP, IP_RETOPTS, o.bytes());
                 }
                 Err(_) => c.trunc = true,
             }
-        }
-    }
-}
-
-/// Per-datagram receive metadata kept for control messages
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RxInfo {
-    pub ifindex: u32,
-    /// Local address the datagram was for (in_pktinfo.ipi_spec_dst)
-    pub spec_dst: Ipv4Addr,
-    /// Header destination (in_pktinfo.ipi_addr)
-    pub daddr: Ipv4Addr,
-    pub ttl: u8,
-    pub tos: u8,
-}
-
-impl RxInfo {
-    /// Metadata of a received IP packet; a broadcast's spec_dst is our
-    /// address on the link (Linux ipv4_pktinfo_prepare)
-    pub fn of(net: &crate::net::NetNamespace, skb: &crate::net::skb::SkBuff) -> Self {
-        use crate::net::inet::ifaddr::inet_select_addr;
-        use crate::net::uapi::RT_SCOPE_LINK;
-        let daddr = skb.daddr.unwrap_or_default();
-        let saddr = skb.saddr.unwrap_or_default();
-        let spec_dst = if skb.ip_bcast {
-            skb.dev
-                .as_ref()
-                .and_then(|d| inet_select_addr(net, d, saddr, RT_SCOPE_LINK))
-                .unwrap_or_default()
-        } else {
-            daddr
-        };
-        Self {
-            ifindex: skb.dev.as_ref().map_or(0, |d| d.ifindex()),
-            spec_dst,
-            daddr,
-            ttl: skb.ip_ttl,
-            tos: skb.ip_tos,
         }
     }
 }
@@ -591,32 +556,22 @@ pub fn ip_icmp_error(
     port: u16,
     payload: &[u8],
 ) {
-    let ee = crate::net::sock::ExtErr {
+    let ee = crate::net::errqueue::ExtErr {
         errno: errno as u32,
-        origin: crate::net::sock::EE_ORIGIN_ICMP,
+        origin: crate::net::errqueue::EE_ORIGIN_ICMP,
         ty: e.ty,
         code: e.code,
         info: e.info,
-        addr: e.inner_daddr(),
+        addr: IpAddr::V4(e.inner_daddr()),
         port,
-        offender: e.from,
+        offender: IpAddr::V4(e.from),
         rx: Some(e.rx),
     };
     // Linux ip_icmp_error: skb_clone(GFP_ATOMIC); no clone, no queued
     // error
-    if let Some(skb) = err_skb(payload, ee) {
+    if let Some(skb) = crate::net::errqueue::err_skb(payload, ee) {
         sk.queue_err(skb);
     }
-}
-
-/// An error-queue skb of `payload` with `ee` in its cb, allocated
-/// GFP_ATOMIC before the queue lock (the receive path, or Linux
-/// ip_local_error's alloc_skb(GFP_ATOMIC))
-fn err_skb(payload: &[u8], ee: crate::net::sock::ExtErr) -> Option<Box<SkBuff>> {
-    let mut skb = SkBuff::alloc(0, payload.len(), Gfp::ATOMIC)?;
-    skb.put_slice(payload)?;
-    skb.cb = SkbCb::Exterr(ee);
-    Some(skb)
 }
 
 /// Queue a locally detected error (EMSGSIZE) if IP_RECVERR is on (Linux
@@ -632,15 +587,15 @@ pub fn ip_local_error(
     if !inet.flag(ipf::RECVERR) {
         return;
     }
-    let ee = crate::net::sock::ExtErr {
+    let ee = crate::net::errqueue::ExtErr {
         errno: errno as u32,
-        origin: crate::net::sock::EE_ORIGIN_LOCAL,
+        origin: crate::net::errqueue::EE_ORIGIN_LOCAL,
         info,
-        addr: daddr,
+        addr: IpAddr::V4(daddr),
         port,
         ..Default::default()
     };
-    if let Some(skb) = err_skb(&[], ee) {
+    if let Some(skb) = crate::net::errqueue::err_skb(&[], ee) {
         sk.queue_err(skb);
     }
 }
@@ -653,29 +608,7 @@ pub fn ip_recv_error(
     inet: &Inet,
     m: &mut crate::net::msg::RecvMsg<'_>,
 ) -> Result<usize, KernelError> {
-    use crate::net::msg::{MSG_ERRQUEUE, MSG_TRUNC};
-    let skb = sk.dequeue_err().ok_or(KernelError::WouldBlock)?;
-    let e = crate::net::sock::exterr(&skb);
-    let n = m.data.put(0, skb.data())?;
-    if n < skb.len() {
-        m.flags |= MSG_TRUNC;
-    }
-    if m.want_name {
-        m.name = Some(sin_bytes(e.addr, e.port));
-    }
-    let mut ee = [0u8; 32];
-    ee[0..4].copy_from_slice(&e.errno.to_ne_bytes());
-    ee[4] = e.origin;
-    ee[5] = e.ty;
-    ee[6] = e.code;
-    ee[8..12].copy_from_slice(&e.info.to_ne_bytes());
-    if e.origin == crate::net::sock::EE_ORIGIN_ICMP {
-        ee[16..32].copy_from_slice(&sin_bytes(e.offender, 0)[..16]);
-        if let Some(rx) = &e.rx {
-            inet.recv_cmsgs(&sk.net, &mut m.cmsg, rx, None);
-        }
-    }
-    m.cmsg.put(SOL_IP, IP_RECVERR, &ee);
-    m.flags |= MSG_ERRQUEUE;
-    Ok(n)
+    crate::net::errqueue::recv_error(sk, m, |rx, c| {
+        inet.recv_cmsgs(&sk.net, c, rx, None);
+    })
 }

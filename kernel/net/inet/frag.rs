@@ -281,10 +281,13 @@ fn assemble(f: &Frags, last: &Meta) -> Option<Box<SkBuff>> {
     out[10..12].copy_from_slice(&c.to_be_bytes());
     s.dev = last.dev.clone();
     s.pkt_type = last.pkt_type;
-    s.ip_bcast = last.ip_bcast;
+    let m = s.v4_or_init();
+    m.bcast = last.ip_bcast;
     // The head's parsed options stay (Linux ip_frag_reasm keeps
     // IPCB(head)->opt)
-    s.ip_opt = first.ip_opt;
+    if let Some(fm) = first.v4() {
+        m.opt = fm.opt;
+    }
     Some(s)
 }
 
@@ -399,7 +402,7 @@ impl FragTable {
         let meta = Meta {
             dev: skb.dev.clone(),
             pkt_type: skb.pkt_type,
-            ip_bcast: skb.ip_bcast,
+            ip_bcast: skb.v4().is_some_and(|m| m.bcast),
         };
         // Declared before `st` so any old fragments from `reinit` drop after
         // `q.st` is released.
@@ -804,11 +807,12 @@ mod tests {
         let mut q = Frags::default();
         assert_eq!(ins(&mut q, 8, 8, 2, false), Ins::More);
         let mut head = frag(&HDR, 8, 1);
-        head.ip_opt.rr = 20;
-        head.ip_opt.optlen = 8;
+        head.v4_or_init().opt.rr = 20;
+        head.v4_or_init().opt.optlen = 8;
         assert_eq!(q.insert(head, 20, 0, true), Ins::Done);
         let s = assemble(&q, &meta()).unwrap();
-        assert_eq!((s.ip_opt.rr, s.ip_opt.optlen), (20, 8));
+        let opt = s.v4().unwrap().opt;
+        assert_eq!((opt.rr, opt.optlen), (20, 8));
     }
 
     /// Each fragment is charged its skb's truesize

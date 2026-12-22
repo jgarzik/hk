@@ -143,15 +143,16 @@ pub fn err_to_errno(t: u8, c: u8) -> (u32, bool) {
     }
 }
 
-/// Process a locally delivered ICMPv6 packet (`skb` starts at the ICMPv6 header).
-pub fn icmpv6_rcv(
-    net: &NetNamespace,
-    dev: &Arc<NetDevice>,
-    saddr: Ipv6Addr,
-    daddr: Ipv6Addr,
-    hop_limit: u8,
-    mut skb: Box<SkBuff>,
-) {
+/// Process a locally delivered ICMPv6 packet (`skb` starts at the ICMPv6 header,
+/// with `NetMeta::V6` and `dev` populated by `ipv6_rcv`).
+pub fn icmpv6_rcv(mut skb: Box<SkBuff>) {
+    let (Some(dev), Some(v6)) = (skb.dev.clone(), skb.v6().copied()) else {
+        return;
+    };
+    let Some(net) = dev.net() else {
+        return;
+    };
+    let (saddr, daddr, hop_limit) = (v6.saddr, v6.daddr, v6.hop_limit);
     net.mib.icmp6.inc(ICMP6_MIB_INMSGS);
     if skb.len() < ICMPV6_HLEN || !skb.may_pull(ICMPV6_HLEN) {
         net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
@@ -177,21 +178,21 @@ pub fn icmpv6_rcv(
     match hdr.icmp6_type {
         ty::ECHO_REQUEST => {
             if !saddr.is_multicast() && !saddr.is_unspecified() {
-                send_echo_reply(net, dev, saddr, daddr, &skb);
+                send_echo_reply(&net, &dev, saddr, daddr, &skb);
             }
         }
         ty::ECHO_REPLY => {
-            crate::net::inet6::ping6::ping6_rcv(net, dev, saddr, daddr, hop_limit, &skb);
+            crate::net::inet6::ping6::ping6_rcv(&net, &skb);
         }
         ty::ROUTER_SOLICITATION
         | ty::ROUTER_ADVERTISEMENT
         | ty::NEIGHBOR_SOLICITATION
         | ty::NEIGHBOR_ADVERTISEMENT
         | ty::REDIRECT => {
-            crate::net::inet6::ndisc::ndisc_rcv(net, dev, saddr, daddr, hop_limit, hdr, skb);
+            crate::net::inet6::ndisc::ndisc_rcv(&net, &dev, saddr, daddr, hop_limit, hdr, skb);
         }
         ty::DEST_UNREACH | ty::PKT_TOOBIG | ty::TIME_EXCEED | ty::PARAMPROB => {
-            handle_error(net, dev, saddr, hdr, &skb);
+            handle_error(&net, &dev, saddr, hdr, &skb);
         }
         _ => {}
     }

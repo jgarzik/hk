@@ -45,6 +45,44 @@ fn pmtu_shrinks_segments() {
     assert_eq!(p.a.wmem_queued, queued_truesize(&p.a));
 }
 
+/// IPv4 `TcpCb` subtracts 40 bytes (20 IPv4 + 20 TCP) in `mtu_to_mss` and `pmtu`;
+/// IPv6 `TcpCb` (`hdr_len = 60`, 40 IPv6 + 20 TCP) subtracts 60 bytes so an
+/// ICMPv6 Packet Too Big (e.g. MTU 1280) shrinks MSS to 1220 (1208 with 12-byte
+/// TCP timestamps), never 1240 (1228 with timestamps).
+#[test]
+fn pmtu_ipv4_vs_ipv6_hdr_len() {
+    // 1. Without timestamps: MTU 1280 -> 1240 for IPv4, 1220 for IPv6.
+    let mut no_ts = cfg();
+    no_ts.ts = 0;
+    let mut v4 = TcpCb::new(no_ts, Default::default(), Default::default());
+    v4.peer_mss = 1460;
+    assert_eq!(v4.hdr_len(), crate::net::tcp::cb::HDRS);
+    assert_eq!(v4.mtu_to_mss(1280), 1240);
+    v4.pmtu(1280, 10, &mut Out::default());
+    assert_eq!(v4.live.mss.get(), 1240);
+
+    let mut v6 = TcpCb::new_v6(no_ts, Default::default(), Default::default());
+    v6.peer_mss = 1440;
+    assert_eq!(v6.hdr_len(), crate::net::tcp::cb::HDRS6);
+    assert_eq!(v6.mtu_to_mss(1280), 1220);
+    v6.pmtu(1280, 10, &mut Out::default());
+    assert_eq!(v6.live.mss.get(), 1220);
+
+    // 2. Established IPv6 connection with timestamps (12 bytes) and data in
+    //    flight: Packet Too Big (MTU 1280) must retransmit segments <= 1208
+    //    bytes so payload + 12 TS + 60 (IPv6+TCP) <= 1280.
+    let mut p = Pair::new(1440);
+    p.a.set_ip_hdr_len(40);
+    assert_eq!(p.a.hdr_len(), 60);
+    p.filter = drop_all;
+    p.send_a(&pattern(4000));
+    let mut out = Out::default();
+    p.a.pmtu(1280, p.now, &mut out);
+    assert_eq!(p.a.live.mss.get(), 1208);
+    assert!(!wire(&out).is_empty());
+    assert!(wire(&out).iter().all(|s| s.data.len() <= 1208));
+}
+
 /// After the MSS fell with data queued, the old skbs leave short rests
 /// ahead of the queue's tail: they go with the rest of the window
 /// (Linux tcp_write_xmit: TCP_NAGLE_PUSH for all but the tail), not one

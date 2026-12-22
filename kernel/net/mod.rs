@@ -51,6 +51,7 @@ pub mod csum;
 pub mod device;
 pub mod devioctl;
 pub mod dgram;
+pub mod errqueue;
 pub mod ethernet;
 pub mod ethtool;
 pub mod gso;
@@ -80,6 +81,7 @@ pub use device::NetDevice;
 pub use ethernet::EtherType;
 pub use inet::ipv4::Ipv4Addr;
 pub use inet6::ipv6::Ipv6Addr;
+pub use uapi::IpAddr;
 
 use crate::util::error::KernelError;
 

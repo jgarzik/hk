@@ -38,9 +38,53 @@ use crate::util::rbtree::{RbNode, RbRoot};
 use self::data::{MAX_SKB_FRAGS, SkbData, View};
 use crate::mm::alloc::page_frag::{Frag, PageFrag};
 use crate::net::device::NetDevice;
+use crate::net::dgram::RxInfo;
 use crate::net::ethernet::{EtherType, PktType};
-use crate::net::inet::af_inet::RxInfo;
-use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// Per-packet IPv4 network-layer metadata carried on an [`SkBuff`].
+#[derive(Clone, Default)]
+pub struct Ip4Meta {
+    pub saddr: Ipv4Addr,
+    pub daddr: Ipv4Addr,
+    /// Received IP header TTL (for IP_RECVTTL)
+    pub ttl: u8,
+    /// Received IP header TOS (for IP_RECVTOS)
+    pub tos: u8,
+    /// Received IP packet was addressed to a broadcast address (Linux
+    /// RTCF_BROADCAST; set by ip_rcv)
+    pub bcast: bool,
+    /// We pass it on (Linux IPSKB_FORWARDED): should it come back on lo,
+    /// it goes around again and is not for us
+    pub forwarded: bool,
+    /// The route out of lo we pass it on by: it comes back with it
+    /// (Linux: its dst, which lo leaves on the skb)
+    pub dst: Option<Arc<crate::net::inet::route::HeldRt>>,
+    /// The received IP header's compiled options (Linux IPCB(skb)->opt)
+    pub opt: crate::net::inet::options::OptMeta,
+}
+
+/// Per-packet IPv6 network-layer metadata carried on an [`SkBuff`].
+#[derive(Clone, Copy, Default)]
+pub struct Ip6Meta {
+    pub saddr: Ipv6Addr,
+    pub daddr: Ipv6Addr,
+    /// Received/transmitted IPv6 Hop Limit (for IPV6_RECVHOPLIMIT)
+    pub hop_limit: u8,
+    /// Received/transmitted IPv6 Traffic Class (for IPV6_RECVTCLASS)
+    pub tclass: u8,
+    /// First Next Header of the fixed IPv6 header (for ICMPv6 error quoting)
+    pub orig_nexthdr: u8,
+}
+
+/// Family-tagged network-layer metadata carried on an [`SkBuff`].
+#[derive(Clone, Default)]
+pub enum NetMeta {
+    #[default]
+    None,
+    V4(Ip4Meta),
+    V6(Ip6Meta),
+}
 
 /// Standard headroom to reserve for headers
 pub const NET_SKB_PAD: usize = 64;
@@ -75,23 +119,11 @@ pub struct SkBuff {
     pub ip_protocol: u8,
     /// Source/destination device
     pub dev: Option<Arc<NetDevice>>,
-    pub saddr: Option<Ipv4Addr>,
-    pub daddr: Option<Ipv4Addr>,
+    /// Family-tagged network-layer metadata (IPv4 or IPv6)
+    pub net_meta: NetMeta,
 
     /// Receive classification (set by eth_type_trans)
     pub pkt_type: PktType,
-    /// Received IP packet was addressed to a broadcast address (Linux
-    /// RTCF_BROADCAST; set by ip_rcv)
-    pub ip_bcast: bool,
-    /// We pass it on (Linux IPSKB_FORWARDED): should it come back on lo,
-    /// it goes around again and is not for us
-    pub ip_forwarded: bool,
-    /// The route out of lo we pass it on by: it comes back with it
-    /// (Linux: its dst, which lo leaves on the skb)
-    pub ip_dst: Option<Arc<crate::net::inet::route::HeldRt>>,
-    /// Received IP header TTL and TOS (for IP_RECVTTL / IP_RECVTOS)
-    pub ip_ttl: u8,
-    pub ip_tos: u8,
     /// Sending socket of a frame from an AF_PACKET socket (its address
     /// as an id, 0 if none): its own outgoing tap skips it (Linux
     /// skb_loop_sk)
@@ -105,8 +137,6 @@ pub struct SkBuff {
     /// is confirmed as the packet goes out (Linux dst_pending_confirm,
     /// skb_set_dst_pending_confirm; sock_confirm_neigh)
     pub dst_pending_confirm: bool,
-    /// The received IP header's compiled options (Linux IPCB(skb)->opt)
-    pub ip_opt: crate::net::inet::options::OptMeta,
     /// Run when the skb is freed or orphaned, before `sk` goes (Linux
     /// another skb->destructor: a TX ring frame's completion); declared
     /// before `sk` so Rust drops it first; not cloned
@@ -152,8 +182,8 @@ pub enum SkbCb {
     /// message data (Linux IPCB + PKTINFO_SKB_CB) and source port
     Inet(InetCb),
     /// An extended error on a socket's error queue (Linux
-    /// SKB_EXT_ERR / sock_exterr_skb)
-    Exterr(crate::net::sock::ExtErr),
+    /// SKB_EXT_ERR / sock_exterr_skb); boxed so every skb stays small
+    Exterr(Box<crate::net::errqueue::ExtErr>),
     /// A frame queued to a packet socket (Linux PACKET_SKB_CB)
     Pkt(crate::net::packet::PktCb),
     /// A netlink message (Linux NETLINK_CB)
@@ -173,14 +203,13 @@ pub enum SkbCb {
 }
 
 impl SkbCb {
-    /// The cb of a clone (Linux skb_clone copies cb). AF_UNIX messages,
-    /// which own their files and their sender's charge, are never
-    /// cloned: theirs comes back empty.
+    /// The cb of a clone (Linux skb_clone copies cb). AF_UNIX messages
+    /// and boxed error-queue entries are never cloned: theirs come back
+    /// empty.
     fn dup(&self) -> Self {
         match self {
-            Self::None | Self::Unix(_) => Self::None,
+            Self::None | Self::Unix(_) | Self::Exterr(_) => Self::None,
             Self::Inet(c) => Self::Inet(*c),
-            Self::Exterr(e) => Self::Exterr(*e),
             Self::Pkt(p) => Self::Pkt(*p),
             Self::Nl(n) => Self::Nl(n.clone()),
             Self::Frag(f) => Self::Frag(*f),
@@ -510,10 +539,12 @@ impl SkBuff {
         if !self.d.trim_to(keep, Gfp::ATOMIC) {
             return None;
         }
-        if self.ip_opt.optlen != 0 {
-            let need = crate::net::inet::ipv4::IP_HLEN_MIN + usize::from(self.ip_opt.optlen);
+        if let NetMeta::V4(m) = &mut self.net_meta
+            && m.opt.optlen != 0
+        {
+            let need = crate::net::inet::ipv4::IP_HLEN_MIN + usize::from(m.opt.optlen);
             if self.d.network_headlen().is_none_or(|n| n < need) {
-                self.ip_opt = Default::default();
+                m.opt = Default::default();
             }
         }
         Some(())
@@ -677,19 +708,12 @@ impl SkBuff {
             protocol: self.protocol,
             ip_protocol: self.ip_protocol,
             dev: self.dev.clone(),
-            saddr: self.saddr,
-            daddr: self.daddr,
+            net_meta: self.net_meta.clone(),
             pkt_type: self.pkt_type,
-            ip_bcast: self.ip_bcast,
-            ip_forwarded: self.ip_forwarded,
-            ip_dst: self.ip_dst.clone(),
-            ip_ttl: self.ip_ttl,
-            ip_tos: self.ip_tos,
             owner: self.owner,
             ip_summed: self.ip_summed,
             gso: self.gso,
             dst_pending_confirm: self.dst_pending_confirm,
-            ip_opt: self.ip_opt,
             sk: None,
             destructor: None,
             fclone: None,
@@ -707,6 +731,157 @@ impl SkBuff {
     /// the packet arrived in; never the current task's)
     pub fn net(&self) -> Option<Arc<crate::net::NetNamespace>> {
         self.dev.as_ref()?.net()
+    }
+
+    /// IPv4 network metadata, if this skb carries IPv4 state.
+    #[inline]
+    pub fn v4(&self) -> Option<&Ip4Meta> {
+        match &self.net_meta {
+            NetMeta::V4(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Mutable IPv4 network metadata, if this skb carries IPv4 state.
+    #[inline]
+    pub fn v4_mut(&mut self) -> Option<&mut Ip4Meta> {
+        match &mut self.net_meta {
+            NetMeta::V4(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Return mutable IPv4 metadata, initializing `NetMeta::V4` with defaults
+    /// if another variant is currently stored.
+    #[inline]
+    pub fn v4_or_init(&mut self) -> &mut Ip4Meta {
+        if !matches!(self.net_meta, NetMeta::V4(_)) {
+            self.net_meta = NetMeta::V4(Ip4Meta::default());
+        }
+        match &mut self.net_meta {
+            NetMeta::V4(m) => m,
+            _ => unreachable!("net_meta just set to V4"),
+        }
+    }
+
+    /// Replace network metadata with IPv4 metadata.
+    #[inline]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "family-neutral SkBuff metadata API")
+    )]
+    pub fn set_v4(&mut self, m: Ip4Meta) {
+        self.net_meta = NetMeta::V4(m);
+    }
+
+    /// IPv6 network metadata, if this skb carries IPv6 state.
+    #[inline]
+    pub fn v6(&self) -> Option<&Ip6Meta> {
+        match &self.net_meta {
+            NetMeta::V6(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Mutable IPv6 network metadata, if this skb carries IPv6 state.
+    #[inline]
+    pub fn v6_mut(&mut self) -> Option<&mut Ip6Meta> {
+        match &mut self.net_meta {
+            NetMeta::V6(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Return mutable IPv6 metadata, initializing `NetMeta::V6` with defaults
+    /// if another variant is currently stored.
+    #[inline]
+    #[expect(dead_code, reason = "family-neutral SkBuff metadata API")]
+    pub fn v6_or_init(&mut self) -> &mut Ip6Meta {
+        if !matches!(self.net_meta, NetMeta::V6(_)) {
+            self.net_meta = NetMeta::V6(Ip6Meta::default());
+        }
+        match &mut self.net_meta {
+            NetMeta::V6(m) => m,
+            _ => unreachable!("net_meta just set to V6"),
+        }
+    }
+
+    /// Replace network metadata with IPv6 metadata.
+    #[inline]
+    pub fn set_v6(&mut self, m: Ip6Meta) {
+        self.net_meta = NetMeta::V6(m);
+    }
+
+    /// Family-neutral source IP address, if network metadata is present.
+    #[inline]
+    pub fn src_ip(&self) -> Option<IpAddr> {
+        match &self.net_meta {
+            NetMeta::None => None,
+            NetMeta::V4(m) => Some(IpAddr::V4(m.saddr)),
+            NetMeta::V6(m) => Some(IpAddr::V6(m.saddr)),
+        }
+    }
+
+    /// Family-neutral destination IP address, if network metadata is present.
+    #[inline]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "family-neutral SkBuff metadata API")
+    )]
+    pub fn dst_ip(&self) -> Option<IpAddr> {
+        match &self.net_meta {
+            NetMeta::None => None,
+            NetMeta::V4(m) => Some(IpAddr::V4(m.daddr)),
+            NetMeta::V6(m) => Some(IpAddr::V6(m.daddr)),
+        }
+    }
+
+    /// IPv4 TTL or IPv6 Hop Limit (0 if no network metadata is attached).
+    #[inline]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "family-neutral SkBuff metadata API")
+    )]
+    pub fn hop_limit(&self) -> u8 {
+        match &self.net_meta {
+            NetMeta::None => 0,
+            NetMeta::V4(m) => m.ttl,
+            NetMeta::V6(m) => m.hop_limit,
+        }
+    }
+
+    /// Alias for [`hop_limit`](Self::hop_limit) (IPv4 TTL / IPv6 Hop Limit).
+    #[inline]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "family-neutral SkBuff metadata API")
+    )]
+    pub fn ttl(&self) -> u8 {
+        self.hop_limit()
+    }
+
+    /// IPv4 TOS or IPv6 Traffic Class (0 if no network metadata is attached).
+    #[inline]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "family-neutral SkBuff metadata API")
+    )]
+    pub fn traffic_class(&self) -> u8 {
+        match &self.net_meta {
+            NetMeta::None => 0,
+            NetMeta::V4(m) => m.tos,
+            NetMeta::V6(m) => m.tclass,
+        }
+    }
+
+    /// Alias for [`traffic_class`](Self::traffic_class) (IPv4 TOS / IPv6 Traffic Class).
+    #[inline]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "family-neutral SkBuff metadata API")
+    )]
+    pub fn tos(&self) -> u8 {
+        self.traffic_class()
     }
 }
 
@@ -1134,19 +1309,74 @@ mod tests {
         let mut s = SkBuff::alloc(0, 32, Gfp::ATOMIC).unwrap();
         s.put(32).unwrap();
         s.mark_network_header();
-        s.ip_opt.optlen = 12;
+        s.v4_or_init().opt.optlen = 12;
         // 24 bytes < 20 + 12
         assert!(s.trim(8).is_some());
-        assert_eq!(s.ip_opt.optlen, 0);
+        assert_eq!(s.v4().unwrap().opt.optlen, 0);
+    }
+
+    /// Family-neutral `NetMeta` accessors cover both IPv4 and IPv6
+    #[test]
+    fn net_meta_accessors() {
+        let mut s = SkBuff::alloc(0, 16, Gfp::ATOMIC).unwrap();
+        assert!(s.src_ip().is_none());
+        assert!(s.dst_ip().is_none());
+        assert_eq!(s.ttl(), 0);
+        assert_eq!(s.tos(), 0);
+
+        let v4_src = Ipv4Addr::new(10, 0, 0, 1);
+        let v4_dst = Ipv4Addr::new(10, 0, 0, 2);
+        s.set_v4(Ip4Meta {
+            saddr: v4_src,
+            daddr: v4_dst,
+            ttl: 64,
+            tos: 0x10,
+            ..Default::default()
+        });
+        assert_eq!(s.src_ip(), Some(IpAddr::V4(v4_src)));
+        assert_eq!(s.dst_ip(), Some(IpAddr::V4(v4_dst)));
+        assert_eq!(s.ttl(), 64);
+        assert_eq!(s.hop_limit(), 64);
+        assert_eq!(s.tos(), 0x10);
+        assert_eq!(s.traffic_class(), 0x10);
+        assert!(s.v6().is_none());
+
+        let v6_src = Ipv6Addr::LOOPBACK;
+        let v6_dst = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]);
+        s.set_v6(Ip6Meta {
+            saddr: v6_src,
+            daddr: v6_dst,
+            hop_limit: 255,
+            tclass: 0x28,
+            orig_nexthdr: 17,
+        });
+        assert_eq!(s.src_ip(), Some(IpAddr::V6(v6_src)));
+        assert_eq!(s.dst_ip(), Some(IpAddr::V6(v6_dst)));
+        assert_eq!(s.hop_limit(), 255);
+        assert_eq!(s.ttl(), 255);
+        assert_eq!(s.traffic_class(), 0x28);
+        assert_eq!(s.tos(), 0x28);
+        assert!(s.v4().is_none());
     }
 }
 
 #[cfg(test)]
 mod tcp_cb_tests {
     /// TCP's per-skb state fits Linux's 48-byte skb->cb, which every
-    /// skb of every protocol carries
+    /// skb of every protocol carries; and `SkBuff` stays compact after
+    /// adding family-neutral `NetMeta` and `IpAddr` error/datagram metadata.
     #[test]
     fn tcp_cb_fits_linux_cb() {
         assert!(core::mem::size_of::<super::TcpSkbCb>() <= 48);
+        assert!(
+            core::mem::size_of::<super::SkbCb>() <= 72,
+            "SkbCb bloated to {} bytes",
+            core::mem::size_of::<super::SkbCb>()
+        );
+        assert!(
+            core::mem::size_of::<super::SkBuff>() <= 416,
+            "SkBuff bloated to {} bytes",
+            core::mem::size_of::<super::SkBuff>()
+        );
     }
 }

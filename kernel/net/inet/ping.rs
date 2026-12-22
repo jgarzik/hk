@@ -408,8 +408,11 @@ impl ProtoOps for PingSock {
         let mut skb = self
             .build(&user, a.sport)
             .inspect_err(|_| self.sk.net.mib.out_discard())?;
-        skb.saddr = Some(rt.saddr);
-        skb.daddr = Some(rt.daddr);
+        {
+            let m = skb.v4_or_init();
+            m.saddr = rt.saddr;
+            m.daddr = rt.daddr;
+        }
         (skb.mark, skb.priority) = (c.sockc.mark, c.sockc.priority);
         let mut p = self.inet.params();
         p.tos = c.tos.unwrap_or(p.tos);
@@ -620,7 +623,8 @@ pub fn ping_rcv(net: &NetNamespace, skb: &SkBuff) {
         return;
     };
     let dif = skb.dev.as_ref().map_or(0, |d| d.ifindex());
-    let Some(s) = ping_lookup(net, ident, skb.daddr.unwrap_or_default(), dif) else {
+    let daddr = skb.v4().map_or(Ipv4Addr(0), |m| m.daddr);
+    let Some(s) = ping_lookup(net, ident, daddr, dif) else {
         return;
     };
     let info = RxInfo::of(net, skb);
@@ -643,7 +647,7 @@ pub fn ping_err(net: &NetNamespace, e: &IcmpErr<'_>) {
         return;
     }
     let ident = u16::from_be_bytes([l4[4], l4[5]]);
-    let Some(s) = ping_lookup(net, ident, e.rx.daddr, e.rx.ifindex) else {
+    let Some(s) = ping_lookup(net, ident, e.rx.daddr_v4(), e.rx.ifindex) else {
         return;
     };
     s.inet.update_route(&s.sk, e);
