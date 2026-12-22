@@ -798,7 +798,7 @@ fn ip6_local_deliver(
     }
     skb.ip_protocol = nexthdr;
     net.mib.ip6.inc(IPSTATS_MIB_INDELIVERS);
-    let raw_delivered = crate::net::inet6::raw6::raw6_rcv(net, &skb);
+    let raw_delivered = crate::net::inet::raw::raw6_rcv(net, &skb);
 
     match nexthdr {
         NEXTHDR_ICMP => icmpv6::icmpv6_rcv(skb),

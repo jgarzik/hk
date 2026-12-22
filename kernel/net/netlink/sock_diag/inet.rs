@@ -337,24 +337,7 @@ impl InetReq {
                 }
             }
             IPPROTO_RAW => {
-                let rows = crate::net::inet6::raw6::snapshot_diag(net);
-                for (i, r) in rows.iter().enumerate().skip(skip) {
-                    let e = InetDiagEntry {
-                        state: 7,
-                        sport: u16::from(r.proto),
-                        saddr6: Some(r.laddr),
-                        daddr6: Some(r.raddr),
-                        uid6: r.uid,
-                        ino6: r.ino,
-                        rqueue: r.rxq_bytes as u32,
-                        ..Default::default()
-                    };
-                    if self.want.matches(&e) && !emit(&e) {
-                        pos.slot = i;
-                        return Ok(());
-                    }
-                    pos.slot = i + 1;
-                }
+                crate::net::inet::raw::walk_diag6(net, pos, &self.want, emit);
             }
             _ => return Err(KernelError::NotFound),
         }

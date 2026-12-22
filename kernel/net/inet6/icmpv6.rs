@@ -181,7 +181,7 @@ pub fn icmpv6_rcv(mut skb: Box<SkBuff>) {
             }
         }
         ty::ECHO_REPLY => {
-            crate::net::inet6::ping6::ping6_rcv(&net, &skb);
+            crate::net::inet::ping::ping6_rcv(&net, &skb);
         }
         ty::ROUTER_SOLICITATION
         | ty::ROUTER_ADVERTISEMENT

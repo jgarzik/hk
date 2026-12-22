@@ -33,10 +33,6 @@ impl Family {
         }
     }
 
-    #[expect(
-        dead_code,
-        reason = "used by dual-stack socket and fib_rules unification"
-    )]
     pub const fn as_u8(self) -> u8 {
         self as u8
     }

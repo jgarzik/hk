@@ -16,7 +16,10 @@ fn write_hex32(m: &mut crate::fs::filesystems::proc::seq::SeqBuf, a: Ipv6Addr) {
 
 /// Format an IPv6 address in `/proc/net/{tcp6,udp6,raw6}` order:
 /// 4 host-order `u32` words printed as `%08X` (Linux `get_tcp6_sock`).
-fn write_proc_sock_addr6(m: &mut crate::fs::filesystems::proc::seq::SeqBuf, a: Ipv6Addr) {
+pub(crate) fn write_proc_sock_addr6(
+    m: &mut crate::fs::filesystems::proc::seq::SeqBuf,
+    a: Ipv6Addr,
+) {
     for chunk in a.octets().as_chunks::<4>().0 {
         let w = u32::from_ne_bytes(*chunk);
         let _ = write!(m, "{w:08X}");
@@ -133,24 +136,7 @@ pub fn proc_net_udp6(net: &NetNamespace) -> Vec<u8> {
 
 /// `/proc/net/raw6` (Linux `raw6_seq_show`).
 pub fn proc_net_raw6(net: &NetNamespace) -> Vec<u8> {
-    let rows = crate::net::inet6::raw6::snapshot_diag(net);
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = writeln!(
-            m,
-            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
-        );
-        for (i, r) in rows.iter().enumerate() {
-            let _ = write!(m, "{i:>4}: ");
-            write_proc_sock_addr6(m, r.laddr);
-            let _ = write!(m, ":{:04X} ", r.proto);
-            write_proc_sock_addr6(m, r.raddr);
-            let _ = writeln!(
-                m,
-                ":0000 07 00000000:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0000000000000000 0",
-                r.rxq_bytes, r.uid, r.ino
-            );
-        }
-    })
+    crate::net::inet::raw::proc_net_raw6(net)
 }
 
 /// `/proc/net/snmp6` (Linux `snmp6_seq_show`).

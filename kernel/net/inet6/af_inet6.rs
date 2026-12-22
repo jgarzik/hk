@@ -361,6 +361,35 @@ impl Inet6 {
         self.checksum_off.store(off, Ordering::Release);
     }
 
+    /// Emit requested IPv6 receive cmsgs (`IPV6_PKTINFO`, `IPV6_HOPLIMIT`,
+    /// `IPV6_TCLASS`, `IPV6_ORIGDSTADDR`) from family-neutral [`RxInfo`].
+    pub fn recv_cmsgs(&self, cmsg_out: &mut Cmsg, info: &crate::net::dgram::RxInfo) {
+        let daddr = info.daddr_v6();
+        if self.flag(ip6f::RECVPKTINFO) {
+            let mut data = [0u8; 20];
+            data[0..16].copy_from_slice(&daddr.octets());
+            data[16..20].copy_from_slice(&(info.ifindex as i32).to_ne_bytes());
+            cmsg_out.put(SOL_IPV6, IPV6_PKTINFO, &data);
+        }
+        if self.flag(ip6f::RECVHOPLIMIT) {
+            let v = i32::from(info.ttl);
+            cmsg_out.put(SOL_IPV6, IPV6_HOPLIMIT, &v.to_ne_bytes());
+        }
+        if self.flag(ip6f::RECVTCLASS) {
+            let v = i32::from(info.tos);
+            cmsg_out.put(SOL_IPV6, IPV6_TCLASS, &v.to_ne_bytes());
+        }
+        if self.flag(ip6f::RECVORIGDSTADDR) {
+            let scope = if daddr.needs_scope_id() {
+                info.ifindex
+            } else {
+                0
+            };
+            let sa = encode_sin6(daddr, info.dport, 0, scope);
+            cmsg_out.put(SOL_IPV6, IPV6_RECVORIGDSTADDR, &sa);
+        }
+    }
+
     /// Leave every multicast group joined by this socket on release.
     pub fn release_mc(&self, net: &crate::net::NetNamespace) {
         let groups = core::mem::take(&mut *self.mc_groups.lock());
@@ -610,10 +639,10 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
         },
         SOCK_DGRAM => match protocol {
             IPPROTO_IP | IPPROTO_UDP => crate::net::inet6::udp6::create(),
-            IPPROTO_ICMPV6 => crate::net::inet6::ping6::create(),
+            IPPROTO_ICMPV6 => crate::net::inet::ping::create6(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
-        SOCK_RAW => crate::net::inet6::raw6::create(protocol),
+        SOCK_RAW => crate::net::inet::raw::create6(protocol),
         _ => Err(KernelError::SocketTypeNotSupported),
     }
 }
