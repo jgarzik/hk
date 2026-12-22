@@ -110,10 +110,6 @@ pub enum PollWakeAction {
     Keep,
     /// Wakeup delivered; atomically unlink this registration under the queue
     /// lock (one-shot wakeups such as single-shot `io_uring` `POLL_ADD`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by tests and upcoming io_uring POLL_ADD")
-    )]
     Remove,
 }
 

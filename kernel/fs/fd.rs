@@ -58,6 +58,22 @@ fn do_truncate(inode: &super::InodeRef, length: u64, times: bool) -> KernelResul
     })
 }
 
+/// Truncate an already-resolved open file to `length` bytes (Linux
+/// `do_ftruncate` / `vfs_truncate` on `file`).
+pub fn ftruncate_file(file: &File, length: i64) -> KernelResult<()> {
+    if length < 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+
+    // Linux do_ftruncate: a regular file open for writing, else EINVAL
+    if !file.is_writable() || !inode.mode().is_file() {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    do_truncate(&inode, length as u64, true)
+}
+
 /// sys_ftruncate - truncate a file to a specified length
 ///
 /// Truncates the file referred to by fd to the specified length.
@@ -73,14 +89,7 @@ pub fn sys_ftruncate(fd: Fd, length: i64) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
     let file = fget(fd)?;
-    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-
-    // Linux do_ftruncate: a regular file open for writing, else EINVAL
-    if !file.is_writable() || !inode.mode().is_file() {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    do_truncate(&inode, length as u64, true)
+    ftruncate_file(&file, length)
 }
 
 /// sys_truncate - truncate a file to a specified length by path

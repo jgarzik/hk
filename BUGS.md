@@ -713,23 +713,29 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 **Location**: `io/io_uring/`
 
+- Core uses a single unified `IoReq` (with uniform `IOSQE_FIXED_FILE`
+  resolution across all file-taking opcodes including `FSYNC`,
+  `FTRUNCATE`, and socket ops), a single static `OP_DEFS` opcode table,
+  real `PollReg`-backed `POLL_ADD`/`POLL_REMOVE`/`ASYNC_CANCEL`
+  (single-shot and `IORING_POLL_ADD_MULTI`), and real `HrTimer`-backed
+  `TIMEOUT`/`TIMEOUT_REMOVE`/`ASYNC_CANCEL` (including `count` early
+  completion, `IORING_TIMEOUT_ABS`, `BOOTTIME`/`REALTIME`, and
+  `ETIME_SUCCESS`). Remaining gaps:
 - GETEVENTS ignores io_uring_getevents_arg's min_wait_usec (Linux
   IORING_FEAT_MIN_TIMEOUT) and IORING_ENTER_ABS_TIMER (EINVAL)
 - What would block goes to io-wq workers that block where Linux arms
   poll (a read of an empty pipe or socket, Linux IORING_FEAT_FAST_POLL):
   one worker per blocked request; on an O_NONBLOCK pipe or socket the
   worker's read is EAGAIN (Linux polls until it is ready). Link chains
-  run in a worker, not issued inline one by one; a chain with
-  poll/timeout bookkeeping runs in io_uring_enter
+  run in a worker, not issued inline one by one; a chain containing
+  inline-chain ops (`POLL_*`/`TIMEOUT*`/`ASYNC_CANCEL`) runs in
+  `io_uring_enter`
 - A queued request with offset -1 does not move the file position (as
   Linux), an inline one does
-- IORING_OP_TIMEOUT has no timer (nothing ever completes it), and has
-  no count trigger, TIMEOUT_UPDATE or MULTISHOT
-- IORING_OP_LINK_TIMEOUT returns 0 without arming anything
-- poll ops never complete asynchronously: one that is not ready, like
-  a TIMEOUT, posts a CQE of 0 at once and stays pending, so a cancel
-  posts a second one for it
-- Most opcodes past IORING_OP_SHUTDOWN are not handled (EINVAL CQEs)
+- IORING_OP_TIMEOUT has no `TIMEOUT_UPDATE` or `MULTISHOT` yet
+- IORING_OP_LINK_TIMEOUT returns 0 without arming a link timer yet
+- Most opcodes past IORING_OP_SHUTDOWN (other than `FTRUNCATE`) are not
+  handled (`EINVAL` CQEs)
 - Setup flags: no SQPOLL (Linux allows it unprivileged), SUBMIT_ALL,
   COOP_TASKRUN, TASKRUN_FLAG, SINGLE_ISSUER, DEFER_TASKRUN,
   NO_SQARRAY, SQE128/CQE32, NO_MMAP, REGISTERED_FD_ONLY, R_DISABLED,

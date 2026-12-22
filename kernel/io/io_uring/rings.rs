@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use super::abi::{CqRingOffsets, IoUringCqe, IoUringSqe, SqRingOffsets};
 use crate::mm::vma::shared::SharedRegion;
 use crate::util::error::KernelError;
+use crate::util::pod::{FromBytes, IntoBytes};
 
 /// Offsets in the rings region (Linux struct io_rings)
 const SQ_HEAD: usize = 0;
@@ -39,10 +40,87 @@ const CACHE_LINE: usize = 64;
 const SQE_SIZE: usize = size_of::<IoUringSqe>();
 const CQE_SIZE: usize = size_of::<IoUringCqe>();
 
+/// Backing storage for one ring region: contiguous RAM frames in the kernel, or
+/// a safe heap-allocated `AtomicU32` array in host unit tests.
+enum RingMem {
+    Shared(SharedRegion),
+    #[cfg(test)]
+    Host(alloc::boxed::Box<[AtomicU32]>),
+}
+
+impl RingMem {
+    #[cfg(test)]
+    fn new_host(bytes: usize) -> Self {
+        let words = bytes.div_ceil(4).max(1);
+        let mut v = alloc::vec::Vec::with_capacity(words);
+        for _ in 0..words {
+            v.push(AtomicU32::new(0));
+        }
+        Self::Host(v.into_boxed_slice())
+    }
+
+    fn pages(&self) -> usize {
+        match self {
+            Self::Shared(r) => r.pages(),
+            #[cfg(test)]
+            Self::Host(b) => (b.len() * 4).div_ceil(4096),
+        }
+    }
+
+    fn shared(&self) -> Option<&SharedRegion> {
+        match self {
+            Self::Shared(r) => Some(r),
+            #[cfg(test)]
+            Self::Host(_) => None,
+        }
+    }
+
+    fn word(&self, off: usize) -> &AtomicU32 {
+        match self {
+            Self::Shared(r) => r.word(off),
+            #[cfg(test)]
+            Self::Host(b) => &b[off / 4],
+        }
+    }
+
+    fn read<T: FromBytes>(&self, off: usize) -> T {
+        match self {
+            Self::Shared(r) => r.read(off),
+            #[cfg(test)]
+            Self::Host(b) => {
+                debug_assert!(off.is_multiple_of(4) && size_of::<T>().is_multiple_of(4));
+                let mut bytes = alloc::vec![0u8; size_of::<T>()];
+                let base = off / 4;
+                for (i, chunk) in bytes.chunks_exact_mut(4).enumerate() {
+                    let w = b[base + i].load(Ordering::Relaxed);
+                    chunk.copy_from_slice(&w.to_ne_bytes());
+                }
+                T::read_from(&bytes).expect("host ring read size matches T")
+            }
+        }
+    }
+
+    fn write<T: IntoBytes>(&self, off: usize, val: T) {
+        match self {
+            Self::Shared(r) => r.write(off, val),
+            #[cfg(test)]
+            Self::Host(b) => {
+                debug_assert!(off.is_multiple_of(4) && size_of::<T>().is_multiple_of(4));
+                let bytes = val.as_bytes();
+                let base = off / 4;
+                for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+                    let w = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    b[base + i].store(w, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
 /// The rings and SQEs of one io_uring
 pub struct Rings {
-    rings: SharedRegion,
-    sqes: SharedRegion,
+    rings: RingMem,
+    sqes: RingMem,
     sq_entries: u32,
     cq_entries: u32,
     /// Offset of the SQ index array in `rings`
@@ -54,8 +132,21 @@ impl Rings {
     /// caller); ENOMEM
     pub fn new(sq: u32, cq: u32) -> Result<Self, KernelError> {
         let sq_array = (CQES + cq as usize * CQE_SIZE).next_multiple_of(CACHE_LINE);
-        let rings = SharedRegion::new(sq_array + sq as usize * 4)?;
-        let sqes = SharedRegion::new(sq as usize * SQE_SIZE)?;
+        let rings = RingMem::Shared(SharedRegion::new(sq_array + sq as usize * 4)?);
+        let sqes = RingMem::Shared(SharedRegion::new(sq as usize * SQE_SIZE)?);
+        Ok(Self::init(rings, sqes, sq, cq, sq_array))
+    }
+
+    /// Host-test rings backed by normal heap memory (no frame allocator needed).
+    #[cfg(test)]
+    pub fn new_for_test(sq: u32, cq: u32) -> Self {
+        let sq_array = (CQES + cq as usize * CQE_SIZE).next_multiple_of(CACHE_LINE);
+        let rings = RingMem::new_host(sq_array + sq as usize * 4);
+        let sqes = RingMem::new_host(sq as usize * SQE_SIZE);
+        Self::init(rings, sqes, sq, cq, sq_array)
+    }
+
+    fn init(rings: RingMem, sqes: RingMem, sq: u32, cq: u32, sq_array: usize) -> Self {
         let r = Self {
             rings,
             sqes,
@@ -67,7 +158,7 @@ impl Rings {
         r.set(CQ_RING_MASK, cq - 1);
         r.set(SQ_RING_ENTRIES, sq);
         r.set(CQ_RING_ENTRIES, cq);
-        Ok(r)
+        r
     }
 
     fn word(&self, off: usize) -> &AtomicU32 {
@@ -122,8 +213,8 @@ impl Rings {
     pub fn region(&self, off: u64) -> Option<&SharedRegion> {
         use super::abi::{IORING_OFF_CQ_RING, IORING_OFF_SQ_RING, IORING_OFF_SQES};
         match off {
-            IORING_OFF_SQ_RING | IORING_OFF_CQ_RING => Some(&self.rings),
-            IORING_OFF_SQES => Some(&self.sqes),
+            IORING_OFF_SQ_RING | IORING_OFF_CQ_RING => self.rings.shared(),
+            IORING_OFF_SQES => self.sqes.shared(),
             _ => None,
         }
     }
@@ -194,5 +285,31 @@ impl Rings {
         } else {
             self.word(SQ_FLAGS).fetch_and(!f, Ordering::Relaxed);
         }
+    }
+
+    /// Push one SQE into the SQ ring (host unit test helper).
+    #[cfg(test)]
+    pub fn test_push_sqe(&self, sqe: IoUringSqe) {
+        let tail = self.sq_tail();
+        let idx = tail & (self.sq_entries - 1);
+        self.sqes.write(idx as usize * SQE_SIZE, sqe);
+        self.rings.write(self.sq_array + idx as usize * 4, idx);
+        self.word(SQ_TAIL)
+            .store(tail.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Pop one CQE from the CQ ring (host unit test helper).
+    #[cfg(test)]
+    pub fn test_pop_cqe(&self) -> Option<IoUringCqe> {
+        let head = self.cq_head();
+        let tail = self.cq_tail();
+        if head == tail {
+            return None;
+        }
+        let idx = (head & (self.cq_entries - 1)) as usize;
+        let cqe: IoUringCqe = self.rings.read(CQES + idx * CQE_SIZE);
+        self.word(CQ_HEAD)
+            .store(head.wrapping_add(1), Ordering::Release);
+        Some(cqe)
     }
 }

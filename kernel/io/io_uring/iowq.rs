@@ -39,8 +39,7 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::opreq::{OpReq, run_chain};
-use super::rw::Req;
+use super::req::{IoReq, run_chain};
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::current::current;
@@ -59,11 +58,11 @@ const IDLE_MS: u64 = 5000;
 pub enum WorkKind {
     /// An asynchronous O_DIRECT request whose nonblocking issue would
     /// wait: issued again, blocking (its end comes through its bios)
-    Dio(Arc<Req>),
+    Dio(Arc<IoReq>),
     /// An operation run to its end
-    Op(OpReq),
+    Req(IoReq),
     /// A link chain, its members in order (Linux IOSQE_IO_LINK)
-    Chain(KVec<OpReq>),
+    Chain(KVec<IoReq>),
 }
 
 /// A queued work item (Linux io_wq_work on its acct's work_list)
@@ -86,8 +85,8 @@ impl Work {
     /// Run it to its end
     fn run(self) {
         match self.kind {
-            WorkKind::Dio(r) => r.issue_blocking(),
-            WorkKind::Op(o) => o.run(),
+            WorkKind::Dio(r) => r.dio_issue_blocking(),
+            WorkKind::Req(o) => o.run(),
             WorkKind::Chain(c) => run_chain(c),
         }
     }
@@ -95,8 +94,8 @@ impl Work {
     /// End it unrun: ECANCELED (Linux io_wq_cancel_cb)
     fn cancel(self) {
         match self.kind {
-            WorkKind::Dio(r) => r.cancel(),
-            WorkKind::Op(o) => o.cancel(),
+            WorkKind::Dio(r) => r.dio_cancel(),
+            WorkKind::Req(o) => o.cancel(),
             WorkKind::Chain(c) => {
                 for o in c.into_vec() {
                     o.cancel();

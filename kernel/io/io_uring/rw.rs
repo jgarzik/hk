@@ -1,241 +1,331 @@
-//! IORING_OP_READ, WRITE, READV and WRITEV (Linux io_uring/rw.c)
+//! `IORING_OP_READ`, `WRITE`, `READV`, `WRITEV`, `READ_FIXED`, and `WRITE_FIXED`
+//! (Linux `io_uring/rw.c`), integrated into the single unified [`IoReq`] and
+//! static [`super::opdef::OP_DEFS`] dispatch table.
 //!
-//! O_DIRECT I/O on a file that can start it without waiting (a block
-//! device, a vfat file: `FileOps::can_async_dio`) runs asynchronously: the memory is
-//! pinned in the submitter (Linux io_import_iovec + the bio's pin), the
-//! request issued with IOCB_NOWAIT (Linux io_read/io_write in the
-//! submitter, IO_URING_F_NONBLOCK); if that would wait (EAGAIN) it is
-//! issued again, blocking, by an io-wq worker (Linux -EAGAIN ->
-//! io_queue_iowq), unless the SQE asked RWF_NOWAIT. The bios' end
-//! completes the request (`AsyncIo::complete`, Linux io_complete_rw),
-//! which is finished in the submitter's context (`Tctx`).
-//!
-//! Everything else tries a nonblocking issue (IOCB_NOWAIT) inline, and
-//! goes to an io-wq worker that runs it blocking if that would wait
-//! (EAGAIN, or EOPNOTSUPP from a file without nonblocking I/O: Linux
-//! io_file_supports_nowait), or at once with IOSQE_ASYNC. A registered
-//! buffer is read or written through its pinned pages (Linux ITER_BVEC),
-//! not its user addresses.
+//! - `O_DIRECT` I/O on an async-DIO-capable file (`kiocb::can_async_dio`) pins
+//!   user pages (or slices a registered buffer) and issues asynchronously via
+//!   `FileOps::dio_submit` on `Arc<IoReq>` (implementing `AsyncIo`).
+//! - Buffered / stream / zero-length I/O tries a nonblocking `RwFlags::NOWAIT`
+//!   pass inline and returns `IssueResult::NeedAsync(req)` to punt to `io-wq`
+//!   on `WouldBlock` / `OperationNotSupported` (or immediately if `IOSQE_ASYNC`).
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::AtomicBool;
 
-use super::abi::{
-    IORING_OP_READ_FIXED, IORING_OP_READV, IORING_OP_WRITE_FIXED, IORING_OP_WRITEV, IOSQE_ASYNC,
-    IOSQE_CQE_SKIP_SUCCESS, IoUringSqe,
-};
-use super::iowq::{Work, WorkKind};
-use super::opreq::{Body, OpReq, RwMem};
+use super::abi::{IOSQE_ASYNC, IoUringSqe};
 use super::ops::cqe_count;
+use super::req::{IoReq, IssueFlags, IssueResult, OpData, done};
 use super::rsrc::RegBuf;
-use super::tctx::{Tctx, tctx};
 use super::{IoRing, Submit};
-use crate::block::dio::AsyncIo;
 use crate::fs::FileRef;
 use crate::fs::file::{File, RwFlags};
 use crate::fs::iov::IoVec;
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::kiocb;
 use crate::mm::vma::gup::{PageSeg, PinnedPages, PinnedSlice};
-use crate::task::current::current;
-use crate::task::tasklist::TaskRef;
-use crate::task::{Cred, override_creds};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
-use crate::util::list::Link;
 use crate::util::smallvec::SmallVec;
 
-/// The SQE's file, opened for reading (`write` false) or writing, like
-/// read(2)/write(2) (EBADF)
-fn rw_file(r: &IoRing, s: &Submit, sqe: &IoUringSqe, write: bool) -> KernelResult<FileRef> {
-    let file = r.sqe_file(s, sqe)?;
-    kiocb::check_file_mode(&file, write)?;
-    Ok(file)
-}
-
-/// The SQE's RWF_* flags (rw_flags): unknown ones are EOPNOTSUPP (Linux
-/// kiocb_set_rw_flags)
-fn rw_flags(sqe: &IoUringSqe) -> KernelResult<RwFlags> {
-    kiocb::check_rw_flags(sqe.op_flags as i32)
-}
-
-/// How a read or write names its memory
+/// How a read or write names its memory.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// `len` bytes at `addr` (READ, WRITE)
+    /// `len` bytes at `addr` (`READ`, `WRITE`)
     Buf,
-    /// `len` iovecs at `addr` (READV, WRITEV)
+    /// `len` iovecs at `addr` (`READV`, `WRITEV`)
     Vec,
     /// `len` bytes at `addr` of registered buffer `buf_index`
-    /// (READ_FIXED, WRITE_FIXED)
+    /// (`READ_FIXED`, `WRITE_FIXED`)
     Fixed,
 }
 
-/// The user memory of a READ/WRITE or _FIXED (`len` bytes at `addr`) or
-/// a READV/WRITEV (`len` iovecs at `addr`, checked and cut like readv's:
-/// Linux io_import_iovec -> __import_iovec)
-fn import(sqe: &IoUringSqe, kind: Kind) -> KernelResult<alloc::vec::Vec<IoVec>> {
-    kiocb::import(sqe.addr, u64::from(sqe.len), kind == Kind::Vec)
-}
-
-/// IORING_OP_READ/WRITE, READV/WRITEV and READ_FIXED/WRITE_FIXED: the
-/// result, or None when queued (its CQE comes when it ends)
-pub fn rw(
-    r: &Arc<IoRing>,
-    s: &Submit,
-    sqe: &IoUringSqe,
-    write: bool,
-    kind: Kind,
-) -> Option<KernelResult<i32>> {
-    let prep = rw_file(r, s, sqe, write).and_then(|f| {
-        let flags = rw_flags(sqe)?;
-        let fixed = match kind {
-            Kind::Fixed => {
-                let b = s.fixed_buf(sqe.buf_index)?;
-                Some((b.clone(), b.slice(sqe.addr, sqe.len as usize)?))
-            }
-            _ => None,
-        };
-        Ok((f, flags, import(sqe, kind)?, fixed))
-    });
-    let (file, flags, segs, fixed) = match prep {
-        Ok(p) => p,
-        Err(e) => return Some(Err(e)),
-    };
-    // IOPOLL: O_DIRECT only, polled (Linux io_rw_init_file: IOCB_HIPRI,
-    // EOPNOTSUPP without IOCB_DIRECT or ->iopoll)
-    let flags = match kiocb::check_iopoll_flags(&file, flags, r.iopoll) {
-        Ok(f) => f,
-        Err(e) => return Some(Err(e)),
-    };
-    let len = crate::fs::io::seg_len(&segs);
-    if len == 0 || !kiocb::can_async_dio(&file) {
-        let mem = match fixed {
-            Some((b, _)) => RwMem::Fixed(b),
-            None => RwMem::User(segs),
-        };
-        return rw_nowait(r, file, sqe, write, flags, mem);
-    }
-    let mem = match fixed {
-        Some((b, f)) => Ok(Mem::Fixed {
-            segs: f.into_segs(),
-            _held: b,
-        }),
-        None => kiocb::pin(&segs, write).map(Mem::Pinned),
-    };
-    match mem {
-        Ok(mem) => rw_async(r, file, mem, sqe, write, flags),
-        Err(e) => Some(Err(e)),
-    }
-}
-
-/// What a worker needs to read or write for `sqe` (Linux io_prep_rw +
-/// io_import_iovec / io_import_reg_buf at submission): the file, the
-/// I/O flags, the iovecs copied or the registered buffer held
-pub fn prep_body(r: &Arc<IoRing>, s: &Submit, sqe: &IoUringSqe, write: bool) -> KernelResult<Body> {
-    let file = rw_file(r, s, sqe, write)?;
-    let flags = rw_flags(sqe)?;
-    if flags.contains(RwFlags::HIPRI) {
-        return Err(KernelError::InvalidArgument);
-    }
-    let mem = match sqe.opcode {
-        IORING_OP_READ_FIXED | IORING_OP_WRITE_FIXED => {
-            let b = s.fixed_buf(sqe.buf_index)?;
-            // In range now, as Linux checks at import
-            b.slice(sqe.addr, sqe.len as usize)?;
-            RwMem::Fixed(b.clone())
-        }
-        IORING_OP_READV | IORING_OP_WRITEV => RwMem::User(import(sqe, Kind::Vec)?),
-        _ => RwMem::User(import(sqe, Kind::Buf)?),
-    };
-    Ok(Body::Rw {
-        file,
-        write,
-        flags,
-        mem,
-    })
-}
-
-/// The memory of an asynchronous request: pinned for it, or pieces of
-/// a registered buffer, held (its pages stay pinned if it is
-/// unregistered meanwhile)
-enum Mem {
-    Pinned(PinnedPages),
-    /// The buffer is held only to keep its pages pinned
-    Fixed {
+/// Memory backing an [`IoReq`]'s read or write payload.
+pub enum RwMem {
+    /// Imported user iovecs (`READ`, `WRITE`, `READV`, `WRITEV`)
+    User(Vec<IoVec>),
+    /// Registered buffer held across the request (`READ_FIXED`, `WRITE_FIXED`)
+    Fixed(Arc<RegBuf>),
+    /// User pages pinned for async `O_DIRECT`
+    DioPinned(PinnedPages),
+    /// Slices of a registered buffer pinned for async `O_DIRECT`
+    DioFixed {
         _held: Arc<RegBuf>,
         segs: SmallVec<PageSeg, 4>,
     },
 }
 
-/// The nonblocking attempt of a read or write through the read/write
-/// core (Linux io_read/io_write with IOCB_NOWAIT), else a worker:
-/// None when punted
-fn rw_nowait(
-    r: &Arc<IoRing>,
-    file: FileRef,
-    sqe: &IoUringSqe,
-    write: bool,
-    flags: RwFlags,
-    mem: RwMem,
-) -> Option<KernelResult<i32>> {
-    let rwf_nowait = flags.contains(RwFlags::NOWAIT);
-    if sqe.flags & IOSQE_ASYNC == 0 {
-        match run_blocking(&file, sqe, write, flags | RwFlags::NOWAIT, &mem) {
-            Err(KernelError::WouldBlock | KernelError::OperationNotSupported) if !rwf_nowait => {}
-            res => return Some(res),
+/// Prepared read/write payload inside [`OpData::Rw`].
+pub struct RwData {
+    pub write: bool,
+    pub off: u64,
+    pub addr: u64,
+    pub len: u32,
+    pub flags: RwFlags,
+    pub rwf_nowait: bool,
+    /// Resolved byte offset for async `O_DIRECT`
+    pub pos: u64,
+    /// True if `off == u64::MAX` (`REQ_F_CUR_POS`)
+    pub cur_pos: bool,
+    pub mem: RwMem,
+    /// Current `dio_submit` attempt is the nonblocking pass
+    pub nowait_issue: AtomicBool,
+    /// Nonblocking `dio_submit` ended with `EAGAIN`; reissue blocking in `io-wq`
+    pub reissue: AtomicBool,
+}
+
+impl RwData {
+    /// Total byte length requested by this read/write (for link-chain short I/O).
+    pub fn want_len(&self) -> usize {
+        match &self.mem {
+            RwMem::User(v) => crate::fs::io::seg_len(v),
+            RwMem::Fixed(_) => self.len as usize,
+            RwMem::DioPinned(p) => p.len(),
+            RwMem::DioFixed { segs, .. } => segs.iter().map(|s| s.len as usize).sum(),
         }
     }
-    let body = Body::Rw {
-        file,
+}
+
+/// Shared prep for all 6 read/write opcodes.
+fn prep_rw_common(
+    ring: &Arc<IoRing>,
+    s: &Submit,
+    sqe: &IoUringSqe,
+    file: Option<&FileRef>,
+    write: bool,
+    kind: Kind,
+) -> KernelResult<OpData> {
+    let file = file.ok_or(KernelError::BadFd)?;
+    kiocb::check_file_mode(file, write)?;
+    let raw_flags = kiocb::check_rw_flags(sqe.op_flags as i32)?;
+    let flags = kiocb::check_iopoll_flags(file, raw_flags, ring.iopoll)?;
+    if sqe.off != u64::MAX && sqe.off > i64::MAX as u64 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mem = match kind {
+        Kind::Fixed => {
+            let b = s.fixed_buf(sqe.buf_index)?;
+            // Validate range at prep time (Linux `io_import_reg_buf`)
+            b.slice(sqe.addr, sqe.len as usize)?;
+            RwMem::Fixed(b.clone())
+        }
+        Kind::Vec => RwMem::User(kiocb::import(sqe.addr, u64::from(sqe.len), true)?),
+        Kind::Buf => RwMem::User(kiocb::import(sqe.addr, u64::from(sqe.len), false)?),
+    };
+    Ok(OpData::Rw(RwData {
         write,
+        off: sqe.off,
+        addr: sqe.addr,
+        len: sqe.len,
+        rwf_nowait: flags.nowait(),
         flags,
+        pos: 0,
+        cur_pos: sqe.off == u64::MAX,
         mem,
-    };
-    Some(punt(r, sqe, body)).flatten()
+        nowait_issue: AtomicBool::new(false),
+        reissue: AtomicBool::new(false),
+    }))
 }
 
-/// Queue `body` for `sqe` on the submitter's io-wq: None when queued,
-/// the error if it could not be
-pub fn punt(r: &Arc<IoRing>, sqe: &IoUringSqe, body: Body) -> Option<KernelResult<i32>> {
-    let prep = tctx().and_then(|t| t.io_wq().map(|wq| (t, wq)));
-    let (t, wq) = match prep {
-        Ok(x) => x,
-        Err(e) => return Some(Err(e)),
-    };
-    let mut o = OpReq::new(r, &t, *sqe, body);
-    let unbound = o.unbound();
-    o.count();
-    match Work::new(WorkKind::Op(o)) {
-        Ok(w) => {
-            wq.queue(w, unbound);
-            None
-        }
-        Err(e) => Some(Err(e)),
-    }
-}
-
-/// Read or write `mem` at the SQE's offset to its end, blocking (or not,
-/// with RWF_NOWAIT in `flags`): user iovecs through the read/write core,
-/// a registered buffer's range through its pinned pages
-pub fn run_blocking(
-    file: &File,
+pub fn prep_read(
+    ring: &Arc<IoRing>,
+    s: &Submit,
     sqe: &IoUringSqe,
-    write: bool,
-    flags: RwFlags,
-    mem: &RwMem,
-) -> KernelResult<i32> {
-    match mem {
-        RwMem::User(segs) => rw_one(file, segs, sqe.off, write, flags),
-        RwMem::Fixed(b) => {
-            let slice = b.slice(sqe.addr, sqe.len as usize)?;
-            rw_pinned(file, &slice, sqe.off, write, flags)
+    file: Option<&FileRef>,
+) -> KernelResult<OpData> {
+    prep_rw_common(ring, s, sqe, file, false, Kind::Buf)
+}
+
+pub fn prep_write(
+    ring: &Arc<IoRing>,
+    s: &Submit,
+    sqe: &IoUringSqe,
+    file: Option<&FileRef>,
+) -> KernelResult<OpData> {
+    prep_rw_common(ring, s, sqe, file, true, Kind::Buf)
+}
+
+pub fn prep_readv(
+    ring: &Arc<IoRing>,
+    s: &Submit,
+    sqe: &IoUringSqe,
+    file: Option<&FileRef>,
+) -> KernelResult<OpData> {
+    prep_rw_common(ring, s, sqe, file, false, Kind::Vec)
+}
+
+pub fn prep_writev(
+    ring: &Arc<IoRing>,
+    s: &Submit,
+    sqe: &IoUringSqe,
+    file: Option<&FileRef>,
+) -> KernelResult<OpData> {
+    prep_rw_common(ring, s, sqe, file, true, Kind::Vec)
+}
+
+pub fn prep_read_fixed(
+    ring: &Arc<IoRing>,
+    s: &Submit,
+    sqe: &IoUringSqe,
+    file: Option<&FileRef>,
+) -> KernelResult<OpData> {
+    prep_rw_common(ring, s, sqe, file, false, Kind::Fixed)
+}
+
+pub fn prep_write_fixed(
+    ring: &Arc<IoRing>,
+    s: &Submit,
+    sqe: &IoUringSqe,
+    file: Option<&FileRef>,
+) -> KernelResult<OpData> {
+    prep_rw_common(ring, s, sqe, file, true, Kind::Fixed)
+}
+
+/// Issue any prepared read/write [`IoReq`].
+pub fn issue_rw(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+    let Some(file) = req.file.clone() else {
+        return done(Err(KernelError::BadFd));
+    };
+
+    // Direct non-chain inline submission on an async-DIO file uses `dio_submit`
+    // directly via `Arc<IoReq>: AsyncIo`.
+    let try_dio = issue_flags.contains(IssueFlags::NONBLOCK)
+        && !issue_flags.contains(IssueFlags::CHAIN)
+        && kiocb::can_async_dio(&file)
+        && matches!(&req.data, OpData::Rw(rw) if rw.want_len() > 0);
+    if try_dio {
+        return issue_async_dio(req, &file);
+    }
+
+    let (write, rw_flags, rwf_nowait) = match &req.data {
+        OpData::Rw(rw) => (rw.write, rw.flags, rw.rwf_nowait),
+        _ => return done(Err(KernelError::InvalidArgument)),
+    };
+
+    if issue_flags.contains(IssueFlags::NONBLOCK) {
+        if req.sqe_flags & IOSQE_ASYNC != 0 {
+            return IssueResult::NeedAsync(req);
         }
+        let OpData::Rw(rw) = &req.data else {
+            return done(Err(KernelError::InvalidArgument));
+        };
+        match run_blocking(&file, rw, write, rw_flags | RwFlags::NOWAIT) {
+            Err(KernelError::WouldBlock | KernelError::OperationNotSupported) if !rwf_nowait => {
+                return IssueResult::NeedAsync(req);
+            }
+            res => return done(res),
+        }
+    }
+
+    let OpData::Rw(rw) = &req.data else {
+        return done(Err(KernelError::InvalidArgument));
+    };
+    done(run_blocking(&file, rw, write, rw_flags))
+}
+
+/// Upgrade an [`IoReq`] to `Arc<IoReq>` and submit asynchronous `O_DIRECT` I/O.
+fn issue_async_dio(mut req: IoReq, file: &FileRef) -> IssueResult {
+    if req.ring.iopoll
+        && let Err(e) = req.ring.poll_add(file)
+    {
+        return done(Err(e));
+    }
+
+    // Prepare pinned pages / fixed buffer segments and resolve offset.
+    {
+        let OpData::Rw(rw) = &mut req.data else {
+            return done(Err(KernelError::InvalidArgument));
+        };
+        let (pos, cur_pos) = match rw.off {
+            u64::MAX => (file.get_pos(), true),
+            o if o > i64::MAX as u64 => return done(Err(KernelError::InvalidArgument)),
+            o => (o, false),
+        };
+        let len = rw.want_len();
+        if let Err(e) = crate::fs::io::verify_area(file, Some(pos), len) {
+            return done(Err(e));
+        }
+        let dio_mem = match &rw.mem {
+            RwMem::User(segs) => match kiocb::pin(segs, rw.write) {
+                Ok(pp) => RwMem::DioPinned(pp),
+                Err(e) => return done(Err(e)),
+            },
+            RwMem::Fixed(b) => match b.slice(rw.addr, rw.len as usize) {
+                Ok(slice) => RwMem::DioFixed {
+                    segs: slice.into_segs(),
+                    _held: b.clone(),
+                },
+                Err(e) => return done(Err(e)),
+            },
+            _ => return done(Err(KernelError::InvalidArgument)),
+        };
+        rw.mem = dio_mem;
+        rw.pos = pos;
+        rw.cur_pos = cur_pos;
+        rw.flags = kiocb::resolve_flags(file.iocb_flags(), rw.flags);
+    }
+
+    let tctx = match req.prepare_dio() {
+        Ok(t) => t,
+        Err(e) => return done(Err(e)),
+    };
+    if req.ring.iopoll
+        && let Err(e) = tctx.note_polled(&req.ring)
+    {
+        return done(Err(e));
+    }
+    req.count();
+    let force_async = req.sqe_flags & IOSQE_ASYNC != 0;
+    let rwf_nowait = match &req.data {
+        OpData::Rw(rw) => rw.rwf_nowait,
+        _ => false,
+    };
+    let req = match try_arc(req) {
+        Ok(r) => r,
+        Err(e) => return done(Err(e)),
+    };
+
+    if force_async {
+        return match req.dio_reissue() {
+            None => IssueResult::Queued,
+            Some(res) => done(res),
+        };
+    }
+
+    match req.dio_issue(true) {
+        Ok(None) => IssueResult::Queued,
+        Ok(Some(n)) => {
+            if let OpData::Rw(rw) = &req.data
+                && rw.cur_pos
+            {
+                file.set_pos(rw.pos + n as u64);
+            }
+            done(Ok(cqe_count(n)))
+        }
+        Err(KernelError::WouldBlock | KernelError::OperationNotSupported) if !rwf_nowait => {
+            match req.dio_reissue() {
+                None => IssueResult::Queued,
+                Some(res) => done(res),
+            }
+        }
+        Err(e) => done(Err(e)),
     }
 }
 
-/// Read or write pinned pages at `offset` (-1: the file position), as
-/// `rw_one` (Linux io_import_reg_buf: an ITER_BVEC iterator)
+/// Read or write `rw` at its offset to completion (or nonblocking with
+/// `RwFlags::NOWAIT` in `flags`).
+pub fn run_blocking(file: &File, rw: &RwData, write: bool, flags: RwFlags) -> KernelResult<i32> {
+    match &rw.mem {
+        RwMem::User(segs) => rw_one(file, segs, rw.off, write, flags),
+        RwMem::Fixed(b) => {
+            let slice = b.slice(rw.addr, rw.len as usize)?;
+            rw_pinned(file, &slice, rw.off, write, flags)
+        }
+        _ => Err(KernelError::InvalidArgument),
+    }
+}
+
+/// Read or write pinned pages at `offset` (`u64::MAX`: file position).
 fn rw_pinned(
     file: &File,
     p: &PinnedSlice<'_>,
@@ -259,15 +349,7 @@ fn rw_pinned(
     r.map(cqe_count)
 }
 
-/// A regular file or a block device: its work is bounded (Linux io_wq:
-/// unbound_nonreg_file otherwise)
-pub fn bounded_file(file: &File) -> bool {
-    kiocb::is_bounded_file(file)
-}
-
-/// Read or write `segs` at `offset`, or at the file position for -1
-/// (Linux io_kiocb_update_pos), through the read/write core; `flags`
-/// carries the SQE's RWF_* flags
+/// Read or write `segs` at `offset` (`u64::MAX`: file position).
 fn rw_one(
     file: &File,
     segs: &[IoVec],
@@ -276,7 +358,6 @@ fn rw_one(
     flags: RwFlags,
 ) -> KernelResult<i32> {
     let at = (offset != u64::MAX).then_some(offset);
-    // Any other negative offset is EINVAL (Linux rw_verify_area)
     if at.is_some_and(|o| o > i64::MAX as u64) {
         return Err(KernelError::InvalidArgument);
     }
@@ -289,248 +370,6 @@ fn rw_one(
         crate::fs::io::file_readv(file, segs, at, flags)
     };
     r.map(cqe_count)
-}
-
-/// Start the request asynchronously (Linux io_read / io_write issued
-/// nonblocking): None when queued; the result when it ended at once
-fn rw_async(
-    r: &Arc<IoRing>,
-    file: FileRef,
-    mem: Mem,
-    sqe: &IoUringSqe,
-    write: bool,
-    flags: RwFlags,
-) -> Option<KernelResult<i32>> {
-    if r.iopoll
-        && let Err(e) = r.poll_add(&file)
-    {
-        return Some(Err(e));
-    }
-    let flags = kiocb::resolve_flags(file.iocb_flags(), flags);
-    let req = match Req::new(r, file, mem, sqe, write, flags) {
-        Ok(req) => req,
-        Err(e) => return Some(Err(e)),
-    };
-    if r.iopoll
-        && let Err(e) = req.tctx.note_polled(r)
-    {
-        return Some(Err(e));
-    }
-    if sqe.flags & IOSQE_ASYNC != 0 {
-        return req.clone().reissue();
-    }
-    match req.issue(true) {
-        Ok(None) => None,
-        Ok(Some(n)) => {
-            // Done inline: the file position moves (Linux kiocb_done:
-            // REQ_F_CUR_POS, only for an inline completion)
-            if req.cur_pos {
-                req.file.set_pos(req.pos + n as u64);
-            }
-            Some(Ok(cqe_count(n)))
-        }
-        // A file without nonblocking issue says EOPNOTSUPP: blocking from
-        // a worker then (Linux io_file_supports_nowait; __io_read retries
-        // EOPNOTSUPP of an IOCB_NOWAIT issue from io-wq)
-        Err(KernelError::WouldBlock | KernelError::OperationNotSupported) if !req.rwf_nowait => {
-            req.clone().reissue()
-        }
-        Err(e) => Some(Err(e)),
-    }
-}
-
-/// An asynchronous read or write (Linux io_kiocb with its io_rw kiocb)
-pub struct Req {
-    /// On its submitter's ended list or a worker pool's queue
-    link: Link,
-    ring: Arc<IoRing>,
-    tctx: Arc<Tctx>,
-    /// The submitter: finishes the request in its context
-    task: TaskRef,
-    /// The submitter's credentials at submission: a worker's blocking
-    /// issue runs with them (Linux req->creds)
-    creds: Arc<Cred>,
-    user_data: u64,
-    skip_success: bool,
-    file: FileRef,
-    pos: u64,
-    /// The offset was -1: the file position (Linux REQ_F_CUR_POS)
-    cur_pos: bool,
-    write: bool,
-    /// The file's and the SQE's I/O flags, IOCB_NOWAIT not included
-    flags: RwFlags,
-    /// The SQE asked RWF_NOWAIT: EAGAIN is its result
-    rwf_nowait: bool,
-    mem: Mem,
-    /// The CQE result, set when it ends
-    res: AtomicI32,
-    /// The current issue is the nonblocking one
-    nowait_issue: AtomicBool,
-    /// It ended with EAGAIN from the nonblocking issue: issue it again
-    /// from a worker (Linux REQ_F_REISSUE)
-    reissue: AtomicBool,
-}
-
-crate::adapter!(pub ReqAdapter, Req, link);
-
-impl Req {
-    /// A request for `mem` at the SQE's offset, counted in flight on its
-    /// ring and task
-    fn new(
-        r: &Arc<IoRing>,
-        file: FileRef,
-        mem: Mem,
-        sqe: &IoUringSqe,
-        write: bool,
-        flags: RwFlags,
-    ) -> KernelResult<Arc<Self>> {
-        let (pos, cur_pos) = match sqe.off {
-            u64::MAX => (file.get_pos(), true),
-            o if o > i64::MAX as u64 => return Err(KernelError::InvalidArgument),
-            o => (o, false),
-        };
-        let len = match &mem {
-            Mem::Pinned(p) => p.len(),
-            Mem::Fixed { segs: f, .. } => f.iter().map(|s| s.len as usize).sum(),
-        };
-        crate::fs::io::verify_area(&file, Some(pos), len)?;
-        let tctx = tctx()?;
-        let req = try_arc(Self {
-            link: Link::new(),
-            ring: r.clone(),
-            tctx: tctx.clone(),
-            task: crate::task::tasklist::task_ref(&current()),
-            creds: current().cred_arc(),
-            user_data: sqe.user_data,
-            skip_success: sqe.flags & IOSQE_CQE_SKIP_SUCCESS != 0,
-            file: file.clone(),
-            pos,
-            cur_pos,
-            write,
-            rwf_nowait: flags.nowait(),
-            flags,
-            mem,
-            res: AtomicI32::new(0),
-            nowait_issue: AtomicBool::new(false),
-            reissue: AtomicBool::new(false),
-        })?;
-        r.inflight_get();
-        tctx.get();
-        Ok(req)
-    }
-
-    /// Its submitter
-    pub fn task(&self) -> &crate::task::Task {
-        &self.task
-    }
-
-    /// Issue it, nonblocking (`nowait`: IOCB_NOWAIT) or blocking
-    fn issue(self: &Arc<Self>, nowait: bool) -> KernelResult<Option<usize>> {
-        self.nowait_issue.store(nowait, Ordering::Relaxed);
-        let mut flags = self.flags;
-        flags.set(RwFlags::NOWAIT, nowait || self.rwf_nowait);
-        // Polled only where GETEVENTS polls: an IOPOLL ring
-        flags.set(RwFlags::HIPRI, self.ring.iopoll);
-        let io: Arc<dyn AsyncIo> = self.clone();
-        self.file
-            .f_op
-            .dio_submit(&self.file, io, self.pos, self.write, flags)
-    }
-
-    /// Queue it on its submitter's io-wq for a blocking issue: None when
-    /// queued, the error if it could not be (Linux io_queue_iowq)
-    fn reissue(self: Arc<Self>) -> Option<KernelResult<i32>> {
-        let wq = match self.tctx.io_wq() {
-            Ok(wq) => wq,
-            Err(e) => return Some(Err(e)),
-        };
-        match Work::new(WorkKind::Dio(self)) {
-            Ok(w) => {
-                wq.queue(w, false);
-                None
-            }
-            Err(e) => Some(Err(e)),
-        }
-    }
-
-    /// End it unissued (ECANCELED: its io-wq was cancelled)
-    pub fn cancel(self: Arc<Self>) {
-        self.complete(Err(KernelError::Canceled));
-    }
-
-    /// Issue it blocking (an io-wq worker; Linux io_wq_submit_work): its
-    /// end comes through `complete` either way
-    pub fn issue_blocking(self: Arc<Self>) {
-        let creds = override_creds(self.creds.clone());
-        let r = self.issue(false);
-        drop(creds);
-        match r {
-            Ok(None) => {}
-            Ok(Some(n)) => self.complete(Ok(n)),
-            Err(e) => self.complete(Err(e)),
-        }
-    }
-
-    /// Finish it in the submitter's context (Linux io_req_rw_complete ->
-    /// io_req_task_complete): again from a worker if its nonblocking
-    /// issue would have waited, else post its CQE; the pins go with the
-    /// last reference
-    pub fn finish(self: Arc<Self>) {
-        if self.reissue.swap(false, Ordering::Relaxed) {
-            if let Some(Err(e)) = self.clone().reissue() {
-                self.res.store(e.to_errno_neg(), Ordering::Relaxed);
-            } else {
-                return;
-            }
-        }
-        let res = self.res.load(Ordering::Relaxed);
-        if res < 0 || !self.skip_success {
-            self.ring.post_cqe(self.user_data, res, 0);
-        }
-    }
-}
-
-// SAFETY: the pieces are the request's own pins or a registered
-// buffer's pages, which it holds (`Mem`), unchanged while it lives;
-// `complete` only stores atomics and pushes the request onto its task's
-// list (an IrqSpinlock, no allocation), dropping no task reference
-unsafe impl AsyncIo for Req {
-    fn segs(&self) -> &[PageSeg] {
-        match &self.mem {
-            Mem::Pinned(p) => p.segs(),
-            Mem::Fixed { segs: f, .. } => f,
-        }
-    }
-
-    /// The I/O ended (Linux io_complete_rw), in any context: EAGAIN of the
-    /// nonblocking issue means issue it again (Linux
-    /// io_rw_should_reissue); either way it is finished in the
-    /// submitter's context
-    fn complete(self: Arc<Self>, res: Result<usize, KernelError>) {
-        let again = res == Err(KernelError::WouldBlock)
-            && self.nowait_issue.load(Ordering::Relaxed)
-            && !self.rwf_nowait;
-        if again {
-            self.reissue.store(true, Ordering::Relaxed);
-        } else {
-            let v = res.map_or_else(|e| kiocb::restart_to_eintr(e).to_errno_neg(), cqe_count);
-            self.res.store(v, Ordering::Relaxed);
-        }
-        // Dropping this reference is harmless in any context: a context
-        // freed here holds nothing but memory
-        let tctx = self.tctx.clone();
-        tctx.push(self);
-    }
-}
-
-impl Drop for Req {
-    /// No longer in flight: its pages are unpinned with it, in thread
-    /// context (the ended list and the workers drop requests only in the
-    /// submitter or a worker)
-    fn drop(&mut self) {
-        self.tctx.put();
-        self.ring.inflight_put();
-    }
 }
 
 #[cfg(test)]

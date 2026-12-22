@@ -36,6 +36,9 @@ pub const IOSQE_ASYNC: u8 = 1 << 4;
 pub const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
 pub const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
 
+/// CQE flags
+pub const IORING_CQE_F_MORE: u32 = 1 << 1;
+
 /// SQ ring flags
 #[expect(dead_code, reason = "Linux uapi constant")]
 pub const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
@@ -80,9 +83,26 @@ pub const IORING_OP_OPENAT2: u8 = 28;
 pub const IORING_FILE_INDEX_ALLOC: u32 = !0;
 pub const IORING_OP_SHUTDOWN: u8 = 34;
 pub const IORING_OP_FTRUNCATE: u8 = 46;
+/// Opcodes past Linux's last fail the SQE before it is queued (Linux
+/// io_init_req: opcode >= IORING_OP_LAST)
+pub const IORING_OP_LAST: u8 = 64;
 
+/// IORING_OP_POLL_ADD flags (in `sqe.len`)
+pub const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
+
+/// IORING_OP_ASYNC_CANCEL flags (in `sqe.op_flags`)
+pub const IORING_ASYNC_CANCEL_ALL: u32 = 1 << 0;
+
+/// IORING_OP_TIMEOUT flags (in `sqe.op_flags`)
+pub const IORING_TIMEOUT_ABS: u32 = 1 << 0;
+#[expect(dead_code, reason = "Linux uapi constant")]
+pub const IORING_TIMEOUT_UPDATE: u32 = 1 << 1;
+pub const IORING_TIMEOUT_BOOTTIME: u32 = 1 << 2;
 /// IORING_OP_TIMEOUT on CLOCK_REALTIME (Linux IORING_TIMEOUT_REALTIME)
 pub const IORING_TIMEOUT_REALTIME: u32 = 1 << 3;
+pub const IORING_TIMEOUT_ETIME_SUCCESS: u32 = 1 << 5;
+#[expect(dead_code, reason = "Linux uapi constant")]
+pub const IORING_TIMEOUT_MULTISHOT: u32 = 1 << 6;
 
 /// FSYNC flags (op_flags of IORING_OP_FSYNC)
 pub const IORING_FSYNC_DATASYNC: u32 = 1 << 0;

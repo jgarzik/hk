@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::IoRing;
 use super::iowq::IoWq;
-use super::rw::{Req, ReqAdapter};
+use super::req::{IoReq, ReqAdapter};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::current::current;
@@ -176,7 +176,7 @@ impl Tctx {
     /// still ours: no reference to the task is dropped here (that could
     /// free it in an interrupt handler). Lock order: `reqs` ->
     /// `TaskWorks.q` and the wakeup.
-    pub fn push(&self, req: Arc<Req>) {
+    pub fn push(&self, req: Arc<IoReq>) {
         let mut l = self.reqs.lock();
         // A task that has exited finishes its requests itself first
         // (`cancel`): nothing is lost if this fails

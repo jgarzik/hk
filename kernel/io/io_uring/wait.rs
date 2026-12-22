@@ -93,6 +93,7 @@ impl IoRing {
     pub fn cq_wait(&self, min: u32, ext: &ExtArg, consume_drop: bool) -> KernelResult<()> {
         let min = min.min(self.rings.cq_entries());
         task_work_run();
+        super::timeout::reap_done_timeouts(self);
         self.flush_overflow();
         if self.cq_events() >= min {
             return Ok(());
