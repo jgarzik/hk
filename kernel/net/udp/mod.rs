@@ -2302,18 +2302,14 @@ pub fn proc_net_udp6(net: &NetNamespace) -> Vec<u8> {
 fn diag_entry(s: &UdpSock) -> InetDiagEntry<'_> {
     let a = s.addr();
     let rmem = s.rxq.rmem();
-    let (saddr, daddr, saddr6, daddr6) = match s.family {
+    let (saddr, daddr) = match s.family {
         Family::Inet6 => (
-            Ipv4Addr::default(),
-            Ipv4Addr::default(),
-            Some(a.rcv_saddr.to_v6_mapped()),
-            Some(a.daddr.to_v6_mapped()),
+            IpAddr::V6(a.rcv_saddr.to_v6_mapped()),
+            IpAddr::V6(a.daddr.to_v6_mapped()),
         ),
         Family::Inet | Family::Unspec => (
-            a.rcv_saddr.as_v4().unwrap_or_default(),
-            a.daddr.as_v4().unwrap_or_default(),
-            None,
-            None,
+            IpAddr::V4(a.rcv_saddr.as_v4().unwrap_or_default()),
+            IpAddr::V4(a.daddr.as_v4().unwrap_or_default()),
         ),
     };
     InetDiagEntry {
@@ -2326,10 +2322,6 @@ fn diag_entry(s: &UdpSock) -> InetDiagEntry<'_> {
         dport: a.dport,
         saddr,
         daddr,
-        saddr6,
-        daddr6,
-        uid6: s.sk.cred.euid,
-        ino6: s.sk.ino.load(Ordering::Relaxed),
         bound_if: s.sk.bound_dev_if(),
         mark: s.sk.mark.load(Ordering::Relaxed),
         rqueue: rmem as u32,

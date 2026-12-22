@@ -1,7 +1,7 @@
 //! AF_NETLINK sockets (Linux net/netlink/af_netlink.c)
 //!
 //! Protocols are described by `NlProto` (Linux netlink_kernel_cfg):
-//! NETLINK_ROUTE (`rtnetlink.rs`), NETLINK_USERSOCK, NETLINK_SOCK_DIAG
+//! NETLINK_ROUTE (`rtnetlink/`), NETLINK_USERSOCK, NETLINK_SOCK_DIAG
 //! (`sock_diag`), NETLINK_KOBJECT_UEVENT (`base/uevent.rs`: events to
 //! user space, and a privileged sender's rebroadcast in its namespace),
 //! and NETLINK_GENERIC (`genetlink.rs`); others are EPROTONOSUPPORT. A

@@ -20,7 +20,7 @@ use crate::net::NetNamespace;
 use crate::net::netlink::sock_diag::{
     BATCH, Batch, FullSock, InetDiagEntry, InetWant, Pos, SkMemInfo, emit_batch,
 };
-use crate::net::uapi::Family;
+use crate::net::uapi::{Family, IpAddr};
 use crate::util::error::KernelError;
 
 /// Offsets in struct tcp_info a listener uses for its accept queue
@@ -80,13 +80,15 @@ impl TcpSock {
             v.probes
         };
         let rmem = self.snap.rmem.load(Ordering::Acquire);
-        let (saddr6, daddr6) = if self.sk_family == Family::Inet6 {
-            (
-                Some(a.rcv_saddr.to_v6_mapped()),
-                Some(a.daddr.to_v6_mapped()),
-            )
-        } else {
-            (None, None)
+        let (saddr, daddr) = match self.sk_family {
+            Family::Inet6 => (
+                IpAddr::V6(a.rcv_saddr.to_v6_mapped()),
+                IpAddr::V6(a.daddr.to_v6_mapped()),
+            ),
+            Family::Inet | Family::Unspec => (
+                IpAddr::V4(a.rcv_saddr.as_v4().unwrap_or_default()),
+                IpAddr::V4(a.daddr.as_v4().unwrap_or_default()),
+            ),
         };
         InetDiagEntry {
             state: state.linux(),
@@ -94,10 +96,8 @@ impl TcpSock {
             retrans: if v.tr == 0 { 0 } else { retrans.min(255) as u8 },
             sport: a.sport,
             dport: a.dport,
-            saddr: a.rcv_saddr.as_v4().unwrap_or_default(),
-            daddr: a.daddr.as_v4().unwrap_or_default(),
-            saddr6,
-            daddr6,
+            saddr,
+            daddr,
             bound_if: self.sk.bound_dev_if(),
             mark: self.sk.mark.load(Ordering::Relaxed),
             expires: if v.tr == 0 {
@@ -124,14 +124,15 @@ impl TcpSock {
 
 /// Linux tcp_twsk_diag_fill
 fn tw_entry(t: &TimeWait) -> InetDiagEntry<'static> {
-    let (saddr, daddr) = t.tuple.v4_addrs().unwrap_or_default();
-    let (saddr6, daddr6) = if t.sk_family == Family::Inet6 {
-        (
-            Some(t.tuple.laddr.to_v6_mapped()),
-            Some(t.tuple.raddr.to_v6_mapped()),
-        )
-    } else {
-        (None, None)
+    let (saddr, daddr) = match t.sk_family {
+        Family::Inet6 => (
+            IpAddr::V6(t.tuple.laddr.to_v6_mapped()),
+            IpAddr::V6(t.tuple.raddr.to_v6_mapped()),
+        ),
+        Family::Inet | Family::Unspec => {
+            let (s, d) = t.tuple.v4_addrs().unwrap_or_default();
+            (IpAddr::V4(s), IpAddr::V4(d))
+        }
     };
     InetDiagEntry {
         state: t.substate().linux(),
@@ -140,8 +141,6 @@ fn tw_entry(t: &TimeWait) -> InetDiagEntry<'static> {
         dport: t.tuple.rport,
         saddr,
         daddr,
-        saddr6,
-        daddr6,
         bound_if: t.bind.dev,
         mark: t.mark(),
         expires: t.left(now_ms()).min(u64::from(u32::MAX)) as u32,

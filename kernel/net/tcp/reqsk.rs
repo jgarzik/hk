@@ -311,11 +311,18 @@ impl ReqSock {
     /// As inet_diag shows it (Linux inet_req_diag_fill)
     pub(super) fn diag_entry(&self) -> InetDiagEntry<'static> {
         let (t, p) = (&self.tuple, self.pending());
-        let (saddr, daddr) = t.v4_addrs().unwrap_or_default();
-        let (saddr6, daddr6) = if self.sk_family() == Family::Inet6 {
-            (Some(t.laddr.to_v6_mapped()), Some(t.raddr.to_v6_mapped()))
-        } else {
-            (None, None)
+        let (saddr, daddr) = match self.sk_family() {
+            Family::Inet6 => (
+                crate::net::uapi::IpAddr::V6(t.laddr.to_v6_mapped()),
+                crate::net::uapi::IpAddr::V6(t.raddr.to_v6_mapped()),
+            ),
+            Family::Inet | Family::Unspec => {
+                let (s, d) = t.v4_addrs().unwrap_or_default();
+                (
+                    crate::net::uapi::IpAddr::V4(s),
+                    crate::net::uapi::IpAddr::V4(d),
+                )
+            }
         };
         InetDiagEntry {
             state: super::TcpState::SynReceived.linux(),
@@ -325,8 +332,6 @@ impl ReqSock {
             dport: t.rport,
             saddr,
             daddr,
-            saddr6,
-            daddr6,
             bound_if: self.listener.oif(),
             mark: self.listener.sk.mark.load(Ordering::Relaxed),
             expires: p.left.min(u64::from(u32::MAX)) as u32,

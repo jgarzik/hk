@@ -1173,8 +1173,8 @@ fn diag_entry4(s: &RawSock) -> Option<InetDiagEntry<'_>> {
             7
         },
         sport: s.num,
-        saddr: a.rcv_saddr,
-        daddr: a.daddr,
+        saddr: IpAddr::V4(a.rcv_saddr),
+        daddr: IpAddr::V4(a.daddr),
         bound_if: s.sk.bound_dev_if(),
         mark: s.sk.mark.load(Ordering::Relaxed),
         rqueue: rmem as u32,
@@ -1206,12 +1206,12 @@ fn diag_entry6(s: &RawSock) -> Option<InetDiagEntry<'_>> {
             7
         },
         sport: s.num,
-        saddr6: Some(laddr),
-        daddr6: Some(raddr),
+        saddr: IpAddr::V6(laddr),
+        daddr: IpAddr::V6(raddr),
         bound_if: s.sk.bound_dev_if(),
         mark: s.sk.mark.load(Ordering::Relaxed),
-        uid6: s.sk.cred.euid,
-        ino6: s.sk.ino.load(Ordering::Relaxed),
+        uid: s.sk.cred.euid,
+        ino: s.sk.ino.load(Ordering::Relaxed),
         rqueue: rmem as u32,
         ..InetDiagEntry::default()
     })
