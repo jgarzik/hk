@@ -185,7 +185,7 @@ struct Dgram {
 
 /// A corked IPv4 datagram (Linux `up->pending`, `up->len`, `inet->cork` and
 /// the `sk_write_queue` it fills).
-struct Cork {
+struct Cork4 {
     rt: route::HeldRt,
     dport: u16,
     /// Linux `cork->tos` (the socket's or the `IP_TOS` cmsg's)
@@ -205,6 +205,28 @@ struct Cork {
     confirm: bool,
     /// Its options (Linux `cork->opt`, `ip_setup_cork`)
     opt: Option<ipv4::TxOpt>,
+}
+
+/// A corked native IPv6 datagram (Linux `up->pending == AF_INET6`,
+/// `inet->cork.base` and `inet->cork.v6`).
+struct Cork6 {
+    rt: crate::net::inet6::route::Rt6Info,
+    dport: u16,
+    hops: u8,
+    tclass: u8,
+    mark: u32,
+    priority: u32,
+    fragsize: usize,
+    gso: u16,
+    /// Bytes appended, the UDP header counted (Linux `up->len`)
+    len: usize,
+    data: Vec<u8>,
+}
+
+/// Pending corked UDP datagram (IPv4 or native IPv6).
+enum Cork {
+    V4(Cork4),
+    V6(Cork6),
 }
 
 /// Socket state protected by [`UdpSock::op`] (Linux `lock_sock`).
@@ -689,8 +711,171 @@ impl UdpSock {
         }
     }
 
-    /// Append `data` (`ulen` bytes counted) to the corked IPv4 datagram,
-    /// sending it unless `more`.
+    /// Queue a local `EMSGSIZE` error on `Sock::errq` for native IPv6.
+    fn local_error6(&self, errno: KernelError, daddr: Ipv6Addr, dport: u16, mtu: u32) {
+        if self.inet6().flag(ip6f::RECVERR) {
+            let ee = ExtErr {
+                errno: errno as u32,
+                origin: EE_ORIGIN_LOCAL,
+                info: mtu,
+                addr: IpAddr::V6(daddr),
+                port: dport,
+                ..Default::default()
+            };
+            if let Some(eskb) = crate::net::errqueue::err_skb(&[], ee) {
+                self.sk.queue_err(eskb);
+            }
+        }
+    }
+
+    /// May `len` bytes go out as a native IPv6 GSO datagram (Linux
+    /// `udp6_send_skb`'s checks of a GSO datagram)?
+    fn gso_ok6(&self, gso: u16, fragsize: usize, len: usize) -> Result<(), KernelError> {
+        let gso = usize::from(gso);
+        if gso == 0 {
+            return Ok(());
+        }
+        let hlen = ipv6::IPV6_HLEN + UDP_HLEN;
+        if hlen + len.min(gso) > fragsize {
+            return Err(KernelError::MessageTooLong);
+        }
+        // Segments need their checksums (Linux udp6_send_skb)
+        if len > gso * UDP_MAX_SEGMENTS || self.uflag(uf::NO_CHECK6_TX) {
+            return Err(KernelError::InvalidArgument);
+        }
+        Ok(())
+    }
+
+    /// Build and send one native IPv6 UDP datagram (or GSO skb when
+    /// `d.gso > 0 && data.len() > d.gso`; Linux `udp6_send_skb`).
+    fn send_out6(
+        &self,
+        rt: &crate::net::inet6::route::Rt6Info,
+        d: Dgram,
+        data: &[u8],
+        hops: u8,
+        tclass: u8,
+    ) -> Result<(), KernelError> {
+        let inet6 = self.inet6();
+        let err_mtu = rt.mtu.max(IPV6_MIN_MTU);
+        if let Err(e) = self.gso_ok6(d.gso, d.fragsize, data.len()) {
+            if e == KernelError::MessageTooLong {
+                self.local_error6(e, rt.daddr, d.dport, err_mtu);
+            }
+            return Err(e);
+        }
+        if d.gso == 0
+            && inet6.flag(ip6f::DONTFRAG)
+            && ipv6::IPV6_HLEN + UDP_HLEN + data.len() > d.fragsize
+        {
+            let e = KernelError::MessageTooLong;
+            self.local_error6(e, rt.daddr, d.dport, err_mtu);
+            return Err(e);
+        }
+
+        let gso = Gso::new(GsoType::UdpL4, d.gso, data.len());
+        let paged = gso.is_gso() && rt.dev.features() & features::SG != 0;
+        let lin = if paged { 0 } else { data.len() };
+        let mut skb =
+            SkBuff::alloc_tx(UDP_HLEN + lin, Gfp::KERNEL).ok_or(KernelError::OutOfMemory)?;
+        if !paged {
+            skb.put_slice(data).ok_or(KernelError::OutOfMemory)?;
+        } else if !current().task_frag.with(|f| skb.append_frags(f, data)) {
+            return Err(KernelError::OutOfMemory);
+        }
+        skb.gso = gso;
+        let ulen = UDP_HLEN + data.len();
+        let h = skb.push(UDP_HLEN).ok_or(KernelError::OutOfMemory)?;
+        h[0..2].copy_from_slice(&d.sport.to_be_bytes());
+        h[2..4].copy_from_slice(&d.dport.to_be_bytes());
+        h[4..6].copy_from_slice(&(ulen as u16).to_be_bytes());
+        if self.uflag(uf::NO_CHECK6_TX) {
+            h[6..8].fill(0);
+        } else {
+            let init = ipv6::pseudo_header_checksum(rt.saddr, rt.daddr, NEXTHDR_UDP, ulen as u32);
+            h[6..8].copy_from_slice(&pseudo(init).to_be_bytes());
+            skb.csum_partial(6);
+        }
+        if d.corked && !gso.is_gso() && !skb.checksum_help() {
+            return Err(KernelError::OutOfMemory);
+        }
+        (skb.mark, skb.priority) = (d.mark, d.priority);
+
+        // Multicast loopback when MC_LOOP is set (skip when rt.dev is loopback
+        // since ip6_output will loop it back once).
+        if rt.daddr.is_multicast() && !rt.dev.is_loopback() && inet6.flag(ip6f::MC_LOOP) {
+            let chunk_size = if gso.is_gso() {
+                usize::from(d.gso)
+            } else {
+                data.len().max(1)
+            };
+            let chunks: &[u8] = data;
+            let mut off = 0;
+            loop {
+                let end = (off + chunk_size).min(chunks.len());
+                let seg = &chunks[off..end];
+                let sulen = UDP_HLEN + seg.len();
+                if let Some(mut copy) = SkBuff::alloc_tx(sulen, Gfp::ATOMIC)
+                    && let Some(cbuf) = copy.put(sulen)
+                {
+                    cbuf[0..2].copy_from_slice(&d.sport.to_be_bytes());
+                    cbuf[2..4].copy_from_slice(&d.dport.to_be_bytes());
+                    cbuf[4..6].copy_from_slice(&(sulen as u16).to_be_bytes());
+                    cbuf[6..8].fill(0);
+                    if !seg.is_empty() {
+                        cbuf[UDP_HLEN..].copy_from_slice(seg);
+                    }
+                    if !self.uflag(uf::NO_CHECK6_TX) {
+                        let init = ipv6::pseudo_header_checksum(
+                            rt.saddr,
+                            rt.daddr,
+                            NEXTHDR_UDP,
+                            sulen as u32,
+                        );
+                        let ck = finish(init, raw_csum(cbuf));
+                        let ck = if ck == 0 { 0xffff } else { ck };
+                        cbuf[6..8].copy_from_slice(&ck.to_be_bytes());
+                    }
+                    copy.dev = Some(Arc::clone(&rt.dev));
+                    copy.ip_protocol = NEXTHDR_UDP;
+                    copy.set_v6(Ip6Meta {
+                        saddr: rt.saddr,
+                        daddr: rt.daddr,
+                        hop_limit: hops,
+                        tclass,
+                        orig_nexthdr: NEXTHDR_UDP,
+                    });
+                    udp6_rcv(copy);
+                }
+                off = end;
+                if off >= chunks.len() {
+                    break;
+                }
+            }
+        }
+
+        match ipv6::ip6_output(&self.sk.net, rt, skb, NEXTHDR_UDP, hops, tclass, 0) {
+            Ok(()) => {
+                self.sk.net.mib.udp6.inc(UDP_MIB_OUTDATAGRAMS);
+                dev::netif_rx_flush_local();
+                Ok(())
+            }
+            Err(KernelError::MessageTooLong) => {
+                let e = KernelError::MessageTooLong;
+                self.local_error6(e, rt.daddr, d.dport, err_mtu);
+                Err(e)
+            }
+            Err(e) => {
+                if e == KernelError::NoBufferSpace {
+                    self.sk.net.mib.udp6.inc(UDP_MIB_SNDBUFERRORS);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Append `data` (`ulen` bytes counted) to the corked IPv4 or IPv6
+    /// datagram, sending it unless `more`.
     fn append(
         &self,
         g: &mut Option<Cork>,
@@ -698,66 +883,107 @@ impl UdpSock {
         ulen: usize,
         more: bool,
     ) -> Result<(), KernelError> {
-        let Some(c) = g.as_mut() else {
+        let Some(cork) = g.as_mut() else {
             return Err(KernelError::InvalidArgument);
         };
-        let mtu = if c.gso != 0 { IP_MAX_MTU } else { c.fragsize };
-        let now = IpParams {
-            pmtudisc: self.inet.pmtudisc(),
-            opt: c.opt,
-            ..Default::default()
-        };
-        let max = if now.may_frag() { IP_MAX_MTU } else { mtu };
-        let hlen = ipv4::IP_HLEN_MIN + TxOpt::len(&c.opt);
-        if c.len + ulen > max.saturating_sub(hlen) {
-            let daddr = c.rt.daddr();
-            self.flush(g);
-            let e = KernelError::MessageTooLong;
-            let dport = self.addr().dport;
-            self.local_error4(e, daddr, dport, now.err_mtu(mtu));
-            return Err(e);
+        match cork {
+            Cork::V4(c) => {
+                let mtu = if c.gso != 0 { IP_MAX_MTU } else { c.fragsize };
+                let now = IpParams {
+                    pmtudisc: self.inet.pmtudisc(),
+                    opt: c.opt,
+                    ..Default::default()
+                };
+                let max = if now.may_frag() { IP_MAX_MTU } else { mtu };
+                let hlen = ipv4::IP_HLEN_MIN + TxOpt::len(&c.opt);
+                if c.len + ulen > max.saturating_sub(hlen) {
+                    let daddr = c.rt.daddr();
+                    self.flush(g);
+                    let e = KernelError::MessageTooLong;
+                    let dport = self.addr().dport;
+                    self.local_error4(e, daddr, dport, now.err_mtu(mtu));
+                    return Err(e);
+                }
+                if c.data.try_reserve(data.len()).is_err() {
+                    self.sk.net.mib.out_discard();
+                    self.flush(g);
+                    return Err(KernelError::NoBufferSpace);
+                }
+                c.len += ulen;
+                c.data.extend_from_slice(data);
+            }
+            Cork::V6(c) => {
+                let max = if c.gso == 0 && self.inet6().flag(ip6f::DONTFRAG) {
+                    c.fragsize.saturating_sub(ipv6::IPV6_HLEN)
+                } else {
+                    usize::from(u16::MAX)
+                };
+                if c.len + ulen > max {
+                    let (daddr, dport, mtu) = (c.rt.daddr, c.dport, c.fragsize as u32);
+                    self.flush(g);
+                    let e = KernelError::MessageTooLong;
+                    self.local_error6(e, daddr, dport, mtu);
+                    return Err(e);
+                }
+                if c.data.try_reserve(data.len()).is_err() {
+                    self.flush(g);
+                    return Err(KernelError::NoBufferSpace);
+                }
+                c.len += ulen;
+                c.data.extend_from_slice(data);
+            }
         }
-        if c.data.try_reserve(data.len()).is_err() {
-            self.sk.net.mib.out_discard();
-            self.flush(g);
-            return Err(KernelError::NoBufferSpace);
-        }
-        c.len += ulen;
-        c.data.extend_from_slice(data);
         if more {
             return Ok(());
         }
         self.push(g)
     }
 
-    /// Send the corked IPv4 datagram (Linux `udp_push_pending_frames`).
+    /// Send the corked IPv4 or IPv6 datagram (Linux `udp_push_pending_frames`
+    /// / `udp_v6_push_pending_frames`).
     fn push(&self, g: &mut Option<Cork>) -> Result<(), KernelError> {
-        let Some(c) = g.take() else {
+        let Some(cork) = g.take() else {
             return Ok(());
         };
         self.pending.store(false, Ordering::Relaxed);
-        let mut p = self.inet.params_segs(gso_segs(c.gso, c.data.len()));
-        p.tos = c.tos;
-        p.ttl = c.ttl.unwrap_or(p.ttl);
-        p.confirm = c.confirm;
-        p.opt = c.opt;
-        let d = Dgram {
-            sport: self.addr().sport,
-            dport: c.dport,
-            gso: c.gso,
-            mark: c.mark,
-            priority: c.priority,
-            fragsize: c.fragsize,
-            corked: true,
-        };
-        let Some(rt) = c.rt.get(&self.sk.net) else {
-            self.gso_ok(&d, &p.opt, c.data.len())?;
-            let mib = &self.sk.net.mib;
-            mib.ip.inc(IPSTATS_MIB_OUTREQUESTS);
-            mib.udp.inc(UDP_MIB_OUTDATAGRAMS);
-            return Ok(());
-        };
-        self.send_out(&rt, d, &c.data, p)
+        match cork {
+            Cork::V4(c) => {
+                let mut p = self.inet.params_segs(gso_segs(c.gso, c.data.len()));
+                p.tos = c.tos;
+                p.ttl = c.ttl.unwrap_or(p.ttl);
+                p.confirm = c.confirm;
+                p.opt = c.opt;
+                let d = Dgram {
+                    sport: self.addr().sport,
+                    dport: c.dport,
+                    gso: c.gso,
+                    mark: c.mark,
+                    priority: c.priority,
+                    fragsize: c.fragsize,
+                    corked: true,
+                };
+                let Some(rt) = c.rt.get(&self.sk.net) else {
+                    self.gso_ok(&d, &p.opt, c.data.len())?;
+                    let mib = &self.sk.net.mib;
+                    mib.ip.inc(IPSTATS_MIB_OUTREQUESTS);
+                    mib.udp.inc(UDP_MIB_OUTDATAGRAMS);
+                    return Ok(());
+                };
+                self.send_out(&rt, d, &c.data, p)
+            }
+            Cork::V6(c) => {
+                let d = Dgram {
+                    sport: self.addr().sport,
+                    dport: c.dport,
+                    gso: c.gso,
+                    mark: c.mark,
+                    priority: c.priority,
+                    fragsize: c.fragsize,
+                    corked: true,
+                };
+                self.send_out6(&c.rt, d, &c.data, c.hops, c.tclass)
+            }
+        }
     }
 
     /// Drop the corked datagram (Linux `udp_flush_pending_frames`)
@@ -1335,7 +1561,7 @@ impl UdpSock {
         if g.cork.is_some() {
             return Err(KernelError::InvalidArgument);
         }
-        g.cork = Some(Cork {
+        g.cork = Some(Cork::V4(Cork4 {
             fragsize: now.mtu(&rt),
             rt: rt.hold(),
             dport,
@@ -1348,7 +1574,7 @@ impl UdpSock {
             data: Vec::new(),
             confirm: flags & MSG_CONFIRM != 0,
             opt,
-        });
+        }));
         self.pending.store(true, Ordering::Relaxed);
         self.append(&mut g.cork, &data, len + UDP_HLEN, corkreq)?;
         Ok(len)
@@ -1358,6 +1584,29 @@ impl UdpSock {
     fn sendmsg6(&self, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, KernelError> {
         if flags & MSG_OOB != 0 {
             return Err(KernelError::OperationNotSupported);
+        }
+        let len = m.data.len();
+        if len > 0xffff {
+            return Err(KernelError::MessageTooLong);
+        }
+        let corkreq = self.uflag(uf::CORK) || flags & MSG_MORE != 0;
+        if self.pending.load(Ordering::Relaxed) {
+            let mut g = self.op.lock();
+            if g.cork.is_some() {
+                if flags & MSG_PROBE != 0 {
+                    self.append(&mut g.cork, &[], 0, corkreq)?;
+                    return Ok(len);
+                }
+                let data = match m.data.take(len) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.flush(&mut g.cork);
+                        return Err(e);
+                    }
+                };
+                self.append(&mut g.cork, &data, len, corkreq)?;
+                return Ok(len);
+            }
         }
         let (daddr, dport, dscope) = if let Some(ref addr) = m.addr {
             let sa = parse_sin6(addr)?;
@@ -1383,10 +1632,10 @@ impl UdpSock {
         }
 
         // Native IPv6 UDP transmit.
-        let len = m.data.len();
         if len > UDP6_MAX {
             return Err(KernelError::MessageTooLong);
         }
+        let gso = self.cmsg_gso(&m.control)?;
         let tx_cmsg = parse_tx_cmsg6(&m.control)?;
         let mut sockc = SockCm::new(&self.sk);
         for r in cmsgs(&m.control) {
@@ -1447,24 +1696,6 @@ impl UdpSock {
         } else {
             Vec::new()
         };
-        let ulen = UDP_HLEN + len;
-        let mut skb = SkBuff::alloc_tx(ulen, Gfp::KERNEL).ok_or(KernelError::OutOfMemory)?;
-        let buf = skb.put(ulen).ok_or(KernelError::OutOfMemory)?;
-        buf[0..2].copy_from_slice(&a.sport.to_be_bytes());
-        buf[2..4].copy_from_slice(&dport.to_be_bytes());
-        buf[4..6].copy_from_slice(&(ulen as u16).to_be_bytes());
-        buf[6..8].fill(0);
-        if len > 0 {
-            buf[UDP_HLEN..].copy_from_slice(&payload);
-        }
-        if !self.uflag(uf::NO_CHECK6_TX) {
-            let init = ipv6::pseudo_header_checksum(rt.saddr, daddr, NEXTHDR_UDP, ulen as u32);
-            let ck = finish(init, raw_csum(buf));
-            let ck = if ck == 0 { 0xffff } else { ck };
-            buf[6..8].copy_from_slice(&ck.to_be_bytes());
-        }
-        (skb.mark, skb.priority) = (sockc.mark, sockc.priority);
-
         let hops = tx_cmsg.hop_limit.unwrap_or_else(|| {
             if daddr.is_multicast() {
                 inet6.mcast_hops()
@@ -1472,58 +1703,41 @@ impl UdpSock {
                 inet6.unicast_hops(rt.hoplimit)
             }
         });
+        let fragsize = rt.mtu.max(IPV6_MIN_MTU) as usize;
 
-        // Multicast loopback when MC_LOOP is set (skip when rt.dev is loopback
-        // since ip6_output will loop it back once).
-        if daddr.is_multicast()
-            && !rt.dev.is_loopback()
-            && inet6.flag(ip6f::MC_LOOP)
-            && let Some(mut copy) = SkBuff::alloc_tx(ulen, Gfp::ATOMIC)
-            && let Some(cbuf) = copy.put(ulen)
-        {
-            cbuf.copy_from_slice(skb.head());
-            copy.dev = Some(Arc::clone(&rt.dev));
-            copy.ip_protocol = NEXTHDR_UDP;
-            copy.set_v6(Ip6Meta {
-                saddr: rt.saddr,
-                daddr,
-                hop_limit: hops,
-                tclass,
-                orig_nexthdr: NEXTHDR_UDP,
-            });
-            udp6_rcv(copy);
+        if !corkreq {
+            let d = Dgram {
+                sport: a.sport,
+                dport,
+                gso,
+                mark: sockc.mark,
+                priority: sockc.priority,
+                fragsize,
+                corked: false,
+            };
+            self.send_out6(&rt, d, &payload, hops, tclass)?;
+            return Ok(len);
         }
 
-        match ipv6::ip6_output(&self.sk.net, &rt, skb, NEXTHDR_UDP, hops, tclass, 0) {
-            Ok(()) => {
-                self.sk.net.mib.udp6.inc(UDP_MIB_OUTDATAGRAMS);
-                dev::netif_rx_flush_local();
-                Ok(len)
-            }
-            Err(KernelError::MessageTooLong) => {
-                let e = KernelError::MessageTooLong;
-                if inet6.flag(ip6f::RECVERR) {
-                    let ee = ExtErr {
-                        errno: e as u32,
-                        origin: EE_ORIGIN_LOCAL,
-                        info: rt.mtu.max(IPV6_MIN_MTU),
-                        addr: IpAddr::V6(daddr),
-                        port: dport,
-                        ..Default::default()
-                    };
-                    if let Some(eskb) = crate::net::errqueue::err_skb(&[], ee) {
-                        self.sk.queue_err(eskb);
-                    }
-                }
-                Err(e)
-            }
-            Err(e) => {
-                if e == KernelError::NoBufferSpace {
-                    self.sk.net.mib.udp6.inc(UDP_MIB_SNDBUFERRORS);
-                }
-                Err(e)
-            }
+        let mut g = self.op.lock();
+        if g.cork.is_some() {
+            return Err(KernelError::InvalidArgument);
         }
+        g.cork = Some(Cork::V6(Cork6 {
+            rt,
+            dport,
+            hops,
+            tclass,
+            mark: sockc.mark,
+            priority: sockc.priority,
+            fragsize,
+            gso,
+            len: 0,
+            data: Vec::new(),
+        }));
+        self.pending.store(true, Ordering::Relaxed);
+        self.append(&mut g.cork, &payload, len + UDP_HLEN, corkreq)?;
+        Ok(len)
     }
 }
 
@@ -1963,7 +2177,7 @@ fn udp6_rcv_in(net: &NetNamespace, mut skb: Box<SkBuff>) {
         udp6.inc(UDP_MIB_INERRORS);
         return;
     }
-    let zero_csum = cksum == 0;
+    let zero_csum = cksum == 0 && !skb.csum_unnecessary();
     if !zero_csum && !skb.csum_unnecessary() {
         let pkt = skb.view().first(ulen);
         let init = ipv6::pseudo_header_checksum(saddr, daddr, NEXTHDR_UDP, ulen as u32);
@@ -2843,5 +3057,255 @@ mod tests {
         // Release clears rxq and uncharges rmem back to 0.
         s.release();
         assert_eq!(s.rxq.rmem(), 0);
+    }
+
+    /// Bring up a fresh network namespace with loopback (`127.0.0.1` + `::1`)
+    /// and wire IPv4/IPv6 packet handlers for synchronous loopback delivery.
+    fn net_with_lo() -> NetRef {
+        static INIT: spin::Once<()> = spin::Once::new();
+        INIT.call_once(|| {
+            crate::time::timer::init_cpu(0);
+            dev::net_dev_init();
+            crate::net::netns::net_ns_init();
+            table::init();
+            mem::init();
+            crate::net::inet::arp::arp_init();
+            crate::net::inet6::ndisc::ndisc_init();
+            static IP_PT: dev::PacketType =
+                dev::PacketType::new(EtherType::Ipv4.to_be(), crate::net::inet::ipv4::ip_rcv);
+            static IPV6_PT: dev::PacketType =
+                dev::PacketType::new(EtherType::Ipv6.to_be(), crate::net::inet6::ipv6::ipv6_rcv);
+            dev::dev_add_pack(&IP_PT);
+            dev::dev_add_pack(&IPV6_PT);
+        });
+        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let lo = net.loopback().expect("loopback device");
+        let r = crate::net::rtnl::lock();
+        lo.in6_dev()
+            .cnf
+            .set(crate::net::inet6::devconf::ci::DAD_TRANSMITS, 0);
+        crate::net::rtnl::dev_change_flags(&r, &net, &lo, crate::net::device::flags::IFF_UP)
+            .unwrap();
+        drop(r);
+        net
+    }
+
+    fn send_to_with(
+        s: &UdpSock,
+        data: &[u8],
+        addr: Option<Vec<u8>>,
+        control: Vec<u8>,
+        flags: i32,
+    ) -> Result<usize, KernelError> {
+        let mut m = SendMsg {
+            data: crate::net::msg::Src::Iter {
+                from: crate::fs::iov_iter::IovSource::kernel(data),
+                total: data.len(),
+            },
+            addr,
+            control,
+        };
+        s.sendmsg(&mut m, flags)
+    }
+
+    fn recv_with_cmsg(s: &UdpSock, buf: &mut [u8]) -> Result<(usize, Vec<u8>), KernelError> {
+        let total = buf.len();
+        let mut m = RecvMsg {
+            data: Dst::Iter {
+                to: IovDest::kernel(buf),
+                total,
+            },
+            want_name: false,
+            name: None,
+            cmsg: Cmsg::new(64),
+            flags: 0,
+        };
+        let n = s.recvmsg(&mut m, crate::net::msg::MSG_DONTWAIT)?;
+        Ok((n, m.cmsg.buf))
+    }
+
+    /// `UDP_SEGMENT` (both sockopt and `SOL_UDP`/`UDP_SEGMENT` cmsg) segments
+    /// native IPv6 sends into `gso_size`-byte datagrams (with final remainder),
+    /// rejects `> UDP_MAX_SEGMENTS` segments with `EINVAL`, and coalesces into
+    /// `UDP_GRO` when enabled on the IPv6 receiver.
+    #[test]
+    fn ipv6_udp_segment_gso_splits_datagrams() {
+        let _lo_guard = dev::test_backlog_lock();
+        let net = net_with_lo();
+        let tx = create_in(net.clone(), Family::Inet6).unwrap();
+        let rx = create_in(net.clone(), Family::Inet6).unwrap();
+        let rx_addr = encode_sin6(Ipv6Addr::LOOPBACK, 42001, 0, 0);
+        rx.bind(&rx_addr).unwrap();
+        tx.bind(&encode_sin6(Ipv6Addr::LOOPBACK, 0, 0, 0)).unwrap();
+
+        // 1. Sockopt UDP_SEGMENT = 1200: 12,000 bytes -> ten 1,200-byte datagrams.
+        tx.gso_size.store(1200, Ordering::Relaxed);
+        assert!(matches!(
+            tx.udp_getsockopt(UDP_SEGMENT),
+            Ok(OptOut::Int(1200))
+        ));
+        let payload: Vec<u8> = (0..12_000).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            send_to_with(&tx, &payload, Some(rx_addr.clone()), Vec::new(), 0),
+            Ok(12_000)
+        );
+        dev::netif_rx_flush_local();
+
+        let mut buf = alloc::vec![0u8; 13_000];
+        for seg in 0..10 {
+            let (n, _) = recv_into(&rx, &mut buf).unwrap_or_else(|e| {
+                panic!("expected segment {seg}/10, got {e:?}");
+            });
+            assert_eq!(n, 1200, "segment {seg} length mismatch");
+            assert_eq!(&buf[..n], &payload[seg * 1200..(seg + 1) * 1200]);
+        }
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+
+        // 2. Non-multiple remainder: 2,500 bytes with UDP_SEGMENT = 1200 -> 1200 + 1200 + 100.
+        assert_eq!(
+            send_to_with(&tx, &payload[..2500], Some(rx_addr.clone()), Vec::new(), 0),
+            Ok(2500)
+        );
+        dev::netif_rx_flush_local();
+        let mut off = 0;
+        for want in [1200usize, 1200, 100] {
+            let (n, _) = recv_into(&rx, &mut buf).unwrap();
+            assert_eq!(n, want);
+            assert_eq!(&buf[..n], &payload[off..off + want]);
+            off += want;
+        }
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+
+        // 3. SOL_UDP / UDP_SEGMENT cmsg overrides sockopt (0) for a single send.
+        tx.gso_size.store(0, Ordering::Relaxed);
+        let mut ctl = Cmsg::new(64);
+        ctl.put(SOL_UDP, UDP_SEGMENT, &1000u16.to_ne_bytes());
+        assert_eq!(
+            send_to_with(&tx, &payload[..2500], Some(rx_addr.clone()), ctl.buf, 0),
+            Ok(2500)
+        );
+        dev::netif_rx_flush_local();
+        let mut off = 0;
+        for want in [1000usize, 1000, 500] {
+            let (n, _) = recv_into(&rx, &mut buf).unwrap();
+            assert_eq!(n, want);
+            assert_eq!(&buf[..n], &payload[off..off + want]);
+            off += want;
+        }
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+
+        // 4. Too many segments (> UDP_MAX_SEGMENTS) rejected with EINVAL.
+        tx.gso_size.store(1, Ordering::Relaxed);
+        let too_many = alloc::vec![0x5Au8; UDP_MAX_SEGMENTS + 1];
+        assert_eq!(
+            send_to_with(&tx, &too_many, Some(rx_addr.clone()), Vec::new(), 0),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+
+        // 5. UDP_GRO on IPv6 receiver delivers the coalesced datagram with UDP_GRO cmsg.
+        rx.set_uflag(uf::GRO_ENABLED, true);
+        tx.gso_size.store(1200, Ordering::Relaxed);
+        assert_eq!(
+            send_to_with(&tx, &payload[..3000], Some(rx_addr), Vec::new(), 0),
+            Ok(3000)
+        );
+        dev::netif_rx_flush_local();
+        let (n, cbuf) = recv_with_cmsg(&rx, &mut buf).unwrap();
+        assert_eq!(n, 3000);
+        assert_eq!(&buf[..n], &payload[..3000]);
+        let gro = cmsgs(&cbuf).find_map(|r| {
+            let (lvl, ty, d) = r.ok()?;
+            (lvl == SOL_UDP && ty == UDP_GRO)
+                .then(|| <[u8; 4]>::try_from(d).ok().map(i32::from_ne_bytes))
+                .flatten()
+        });
+        assert_eq!(gro, Some(1200));
+
+        tx.release();
+        rx.release();
+    }
+
+    /// `MSG_MORE` and `UDP_CORK` coalesce multiple native IPv6 sends into one
+    /// datagram, holding everything until flush/uncork and dropping corked data
+    /// on socket release.
+    #[test]
+    fn ipv6_udp_cork_and_msg_more_coalesce_datagram() {
+        let _lo_guard = dev::test_backlog_lock();
+        let net = net_with_lo();
+        let tx = create_in(net.clone(), Family::Inet6).unwrap();
+        let rx = create_in(net.clone(), Family::Inet6).unwrap();
+        let other = create_in(net.clone(), Family::Inet6).unwrap();
+        let rx_addr = encode_sin6(Ipv6Addr::LOOPBACK, 42002, 0, 0);
+        let other_addr = encode_sin6(Ipv6Addr::LOOPBACK, 42003, 0, 0);
+        rx.bind(&rx_addr).unwrap();
+        other.bind(&other_addr).unwrap();
+        tx.bind(&encode_sin6(Ipv6Addr::LOOPBACK, 0, 0, 0)).unwrap();
+
+        let mut buf = [0u8; 64];
+
+        // 1. MSG_MORE holds data until final send without MSG_MORE; appends ignore new dest.
+        assert_eq!(
+            send_to_with(&tx, b"hello ", Some(rx_addr.clone()), Vec::new(), MSG_MORE),
+            Ok(6)
+        );
+        dev::netif_rx_flush_local();
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+
+        assert_eq!(
+            send_to_with(&tx, b"ipv6 ", Some(rx_addr.clone()), Vec::new(), MSG_MORE),
+            Ok(5)
+        );
+        dev::netif_rx_flush_local();
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+
+        assert_eq!(
+            send_to_with(&tx, b"world", Some(other_addr), Vec::new(), 0),
+            Ok(5)
+        );
+        dev::netif_rx_flush_local();
+        let (n, _) = recv_into(&rx, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello ipv6 world");
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+        assert_eq!(recv_into(&other, &mut buf), Err(KernelError::WouldBlock));
+
+        // 2. UDP_CORK holds until uncorked, then flushes one coalesced datagram.
+        tx.set_uflag(uf::CORK, true);
+        assert_eq!(
+            send_to_with(&tx, b"ab", Some(rx_addr.clone()), Vec::new(), 0),
+            Ok(2)
+        );
+        assert_eq!(
+            send_to_with(&tx, b"cd", Some(rx_addr.clone()), Vec::new(), 0),
+            Ok(2)
+        );
+        dev::netif_rx_flush_local();
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+
+        // Uncork via push (matching setsockopt(SOL_UDP, UDP_CORK, 0)).
+        tx.set_uflag(uf::CORK, false);
+        {
+            let mut g = tx.op.lock();
+            tx.push(&mut g.cork).unwrap();
+        }
+        dev::netif_rx_flush_local();
+        let (n, _) = recv_into(&rx, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"abcd");
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+
+        // 3. Closing a socket with corked IPv6 data drops it without transmitting.
+        let tx2 = create_in(net, Family::Inet6).unwrap();
+        tx2.set_uflag(uf::CORK, true);
+        assert_eq!(
+            send_to_with(&tx2, b"dropped", Some(rx_addr), Vec::new(), 0),
+            Ok(7)
+        );
+        tx2.release();
+        dev::netif_rx_flush_local();
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+
+        tx.release();
+        rx.release();
+        other.release();
     }
 }

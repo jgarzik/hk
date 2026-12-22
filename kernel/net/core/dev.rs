@@ -68,6 +68,7 @@ use crate::task::kthread::KThread;
 use crate::task::sched::cpu_has_scheduler;
 
 const ETH_P_IP: u16 = 0x0800;
+const ETH_P_IPV6: u16 = 0x86DD;
 
 /// Default NAPI weight (Linux NAPI_POLL_WEIGHT)
 pub const NAPI_POLL_WEIGHT: usize = 64;
@@ -631,6 +632,16 @@ pub fn netif_rx(skb: Box<SkBuff>) -> bool {
 /// (`Task.rx_cpu`), possibly another CPU's (deviation: Linux processes
 /// only the local CPU's softirqs). Packets queued before an earlier move
 /// still arrive, through that CPU's softnet thread.
+/// Serialize host unit tests that share CPU 0's `SOFTNET.backlog` under
+/// parallel `cargo test` threads.
+#[cfg(test)]
+pub(crate) fn test_backlog_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Flush the calling CPU's backlog queue immediately (Linux `local_bh_enable` ->
+/// `net_rx_action` for loopback frames).
 pub fn netif_rx_flush_local() {
     let cpu = match crate::task::current::current()
         .rx_cpu
@@ -744,7 +755,10 @@ fn validate_xmit_skb(
 ) -> Result<SkbHead<Box<SkBuff>>, KernelError> {
     let mut f = dev.features();
     if skb.gso.is_gso() {
-        if skb.view().be16(12) != Some(ETH_P_IP) {
+        let proto = skb.view().be16(12);
+        if proto != Some(ETH_P_IP)
+            && !(proto == Some(ETH_P_IPV6) && skb.gso.ty == gso::GsoType::UdpL4)
+        {
             // Linux skb_mac_gso_segment: no such offload
             return Err(KernelError::ProtocolNotSupported);
         }

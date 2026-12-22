@@ -6,11 +6,13 @@
 //! Active references (Linux `__ns_ref_active`, `kernel/nscommon.c`): a
 //! namespace is in active use while at least one [`NsActive<T>`] guard
 //! exists, as opposed to merely being kept in memory by a passive `Arc<T>`.
-//! An `NsProxy` holds `NsActive<T>` for each of its non-user namespaces, a
-//! listed task holds `NsActive<UserNamespace>` in `TaskInner.user_ns`, a
-//! hashed `Pid` holds `NsActive<PidNamespace>`, an nsfs inode holds an
-//! [`ActiveNsRef`], and network sockets/procfs entries hold `NetRef`
-//! (`NsActive<NetNamespace>`). Because active counts are exclusively
+//! An `NsProxy` holds `NsActive<T>` for each of its non-user namespaces
+//! (and `ActiveNetRef` for its network namespace), a listed task holds
+//! `NsActive<UserNamespace>` in `TaskInner.user_ns`, a hashed `Pid` holds
+//! `NsActive<PidNamespace>`, and an nsfs inode holds an [`ActiveNsRef`].
+//! Network sockets and procfs entries hold only a counted `NetRef`
+//! (`net->ns.count`), which keeps the network namespace alive without
+//! counting as active in `listns(2)`. Because active counts are exclusively
 //! managed by [`NsActive<T>`]'s constructors, `Clone`, and `Drop`, leaked
 //! or double-put active references are impossible by construction. The
 //! namespace tree hands out only active namespaces (`listns(2)`, Linux
@@ -33,8 +35,9 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use super::inum::Inum;
 use super::{
-    CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER,
-    CLONE_NEWUTS, CgroupNamespace, MntNamespace, NetRef, PidNamespace, UserNamespace, UtsNamespace,
+    ActiveNetRef, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
+    CLONE_NEWUSER, CLONE_NEWUTS, CgroupNamespace, MntNamespace, NetRef, PidNamespace,
+    UserNamespace, UtsNamespace,
 };
 use crate::fs::dentry::Dentry;
 use crate::ipc::IpcNamespace;
@@ -122,6 +125,7 @@ impl NsCommon {
 
     /// Increment the active count only if it is currently non-zero
     /// (Linux `refcount_inc_not_zero`).
+    #[cfg(test)]
     fn active_try_inc(&self) -> bool {
         let mut n = self.active.load(Ordering::Relaxed);
         loop {
@@ -203,14 +207,11 @@ pub trait Namespace: Sized {
 
     /// Hook invoked when the last [`NsActive<Self>`] drops (active count
     /// reaches 0 on a non-initial namespace), receiving the passive `Arc`.
-    ///
-    /// Most namespaces do nothing (their teardown runs in `Drop` when the
-    /// last passive `Arc` drops); `NetNamespace` queues `cleanup_net`.
     fn on_last_active(_ns: Arc<Self>) {}
 }
 
 /// RAII guard for an active reference to a namespace `T` (Linux
-/// `__ns_ref_active_get` / `__ns_ref_active_put`, and `get_net` / `put_net`).
+/// `__ns_ref_active_get` / `__ns_ref_active_put`).
 ///
 /// While at least one `NsActive<T>` exists, the namespace is active in
 /// `ns::tree` and keeps its owning user-namespace chain active. It derefs
@@ -231,7 +232,8 @@ impl<T: Namespace> NsActive<T> {
 
     /// Acquire an active reference only if `ns` is currently active
     /// (`active > 0` or an initial namespace), returning `None` once its
-    /// active count has reached 0 (Linux `maybe_get_net` / `refcount_inc_not_zero`).
+    /// active count has reached 0 (Linux `refcount_inc_not_zero`).
+    #[cfg(test)]
     pub fn try_new(ns: Arc<T>) -> Option<Self> {
         let c = ns.ns_common();
         (c.is_init() || c.active_try_inc()).then(|| Self(Some(ns)))
@@ -416,7 +418,7 @@ pub enum ActiveNsRef {
     Mnt(NsActive<MntNamespace>),
     Uts(NsActive<UtsNamespace>),
     Ipc(NsActive<IpcNamespace>),
-    Net(NetRef),
+    Net(ActiveNetRef),
     Pid(NsActive<PidNamespace>),
     User(NsActive<UserNamespace>),
     Cgroup(NsActive<CgroupNamespace>),
@@ -429,7 +431,7 @@ impl ActiveNsRef {
             NsRef::Mnt(n) => Self::Mnt(NsActive::new_initial(n)),
             NsRef::Uts(n) => Self::Uts(NsActive::new_initial(n)),
             NsRef::Ipc(n) => Self::Ipc(NsActive::new_initial(n)),
-            NsRef::Net(n) => Self::Net(n),
+            NsRef::Net(n) => Self::Net(ActiveNetRef::new(n)),
             NsRef::Pid(n) => Self::Pid(NsActive::new_initial(n)),
             NsRef::User(n) => Self::User(NsActive::new_initial(n)),
             NsRef::Cgroup(n) => Self::Cgroup(NsActive::new_initial(n)),
@@ -442,7 +444,7 @@ impl ActiveNsRef {
             Self::Mnt(n) => NsRef::Mnt(n.passive().clone()),
             Self::Uts(n) => NsRef::Uts(n.passive().clone()),
             Self::Ipc(n) => NsRef::Ipc(n.passive().clone()),
-            Self::Net(n) => NsRef::Net(n.clone()),
+            Self::Net(n) => NsRef::Net(n.to_net_ref()),
             Self::Pid(n) => NsRef::Pid(n.passive().clone()),
             Self::User(n) => NsRef::User(n.passive().clone()),
             Self::Cgroup(n) => NsRef::Cgroup(n.passive().clone()),

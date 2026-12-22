@@ -101,7 +101,8 @@ impl Strong {
     fn get(self) -> Option<NsRef> {
         match self {
             Self::Ref(r) => r.common().is_active().then_some(r),
-            Self::Net(n) => n.maybe_get().map(NsRef::Net),
+            Self::Net(n) if n.ns.is_active() => n.maybe_get().map(NsRef::Net),
+            Self::Net(_) => None,
         }
     }
 

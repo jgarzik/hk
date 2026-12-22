@@ -1111,8 +1111,7 @@ mod tests {
     /// Serialize loopback tests that share CPU 0's `SOFTNET.backlog` under
     /// parallel `cargo test` threads.
     fn lo_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        dev::test_backlog_lock()
     }
 
     /// Bring up a fresh network namespace with loopback (`127.0.0.1` + `::1`)

@@ -38,7 +38,7 @@ use alloc::sync::Arc;
 use spin::Lazy;
 
 pub use crate::fs::mount::ns::{INIT_MNT_NS, MntEvents, MntNamespace, init_mnt_ns};
-pub use crate::net::netns::{INIT_NET_NS, NetNamespace, NetRef};
+pub use crate::net::netns::{ActiveNetRef, INIT_NET_NS, NetNamespace, NetRef};
 pub use cgroup::{CgroupNamespace, INIT_CGROUP_NS};
 pub use common::{ActiveNsRef, Namespace, NsActive, NsCommon, NsRef};
 pub use pid::{INIT_PID_NS, PidNamespace};
@@ -122,7 +122,7 @@ pub struct NsProxy {
     pub ipc_ns: NsActive<IpcNamespace>,
 
     /// Network namespace (network stack isolation)
-    pub net_ns: NetRef,
+    pub net_ns: ActiveNetRef,
 
     /// Cgroup namespace (cgroup hierarchy virtualization)
     pub cgroup_ns: NsActive<CgroupNamespace>,
@@ -139,7 +139,7 @@ impl NsProxy {
             pid_ns: NsActive::new_initial(INIT_PID_NS.clone()),
             user_ns: INIT_USER_NS.clone(),
             ipc_ns: NsActive::new_initial(INIT_IPC_NS.clone()),
-            net_ns: INIT_NET_NS.clone(),
+            net_ns: ActiveNetRef::new(INIT_NET_NS.clone()),
             cgroup_ns: NsActive::new_initial(INIT_CGROUP_NS.clone()),
         }
     }
@@ -203,7 +203,7 @@ impl NsProxy {
         };
 
         let net_ns = if flags & CLONE_NEWNET != 0 {
-            self.net_ns.clone_ns(&user_ns)?
+            ActiveNetRef::new(self.net_ns.clone_ns(&user_ns)?)
         } else {
             self.net_ns.clone()
         };
@@ -396,7 +396,7 @@ pub fn may_see_all_namespaces() -> bool {
 pub fn current_net_ns() -> NetRef {
     current()
         .nsproxy()
-        .map(|ns| ns.net_ns.clone())
+        .map(|ns| ns.net_ns.to_net_ref())
         .unwrap_or_else(|| INIT_NET_NS.clone())
 }
 

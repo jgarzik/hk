@@ -912,6 +912,52 @@ pub fn ip6_output(
     let total = IPV6_HLEN + payload_len;
     let mtu = rt.mtu.max(IPV6_MIN_MTU) as usize;
 
+    if skb.gso.is_gso() {
+        let hdr = Ipv6Hdr::build(
+            rt.saddr,
+            rt.daddr,
+            payload_len as u16,
+            nexthdr,
+            hop_limit,
+            tclass,
+            flow_label,
+        );
+        let dst = skb.push(IPV6_HLEN).ok_or(KernelError::OutOfMemory)?;
+        dst.copy_from_slice(crate::util::pod::IntoBytes::as_bytes(&hdr));
+        skb.mark_network_header();
+        skb.dev = Some(Arc::clone(&rt.dev));
+        skb.ip_protocol = nexthdr;
+        skb.set_v6(Ip6Meta {
+            saddr: rt.saddr,
+            daddr: rt.daddr,
+            hop_limit,
+            tclass,
+            orig_nexthdr: nexthdr,
+        });
+        if crate::net::gso::validate_network_len(&mut skb, 0, mtu) {
+            net.mib
+                .ip6
+                .upd_po(IPSTATS_MIB_OUTPKTS, IPSTATS_MIB_OUTOCTETS, skb.len());
+            return crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb);
+        }
+        // Segments exceed current MTU: cut up in software and output each
+        // segment (fragmenting if needed, Linux ip6_finish_output_gso).
+        let f = rt.dev.features() & !crate::net::core::features::GSO_SOFTWARE;
+        let mut q =
+            crate::net::gso::segment(&mut skb, 0, f, crate::mm::alloc::page_alloc::Gfp::ATOMIC)?;
+        let mut r = Ok(());
+        while let Some(mut s) = q.pop_front() {
+            if s.pull(IPV6_HLEN).is_none() {
+                r = Err(KernelError::InvalidArgument);
+                continue;
+            }
+            if let Err(e) = ip6_output(net, rt, s, nexthdr, hop_limit, tclass, flow_label) {
+                r = Err(e);
+            }
+        }
+        return r;
+    }
+
     if total > mtu {
         if !skb.checksum_help() {
             return Err(KernelError::OutOfMemory);

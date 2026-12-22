@@ -175,7 +175,7 @@ impl NamespaceType {
         use crate::ns::NsRef;
         let ns = task_nsproxy(t)?;
         Some(match self {
-            Self::Net => NsRef::Net(ns.net_ns.clone()),
+            Self::Net => NsRef::Net(ns.net_ns.to_net_ref()),
             Self::Uts => NsRef::Uts(ns.uts_ns.passive().clone()),
             Self::Ipc => NsRef::Ipc(ns.ipc_ns.passive().clone()),
             Self::Pid => NsRef::Pid(t.get_pid_ns()),

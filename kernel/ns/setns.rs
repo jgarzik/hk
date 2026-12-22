@@ -15,8 +15,8 @@
 use alloc::sync::Arc;
 
 use super::{
-    CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER,
-    CLONE_NEWUTS, CLONE_NS_FLAGS, INIT_NSPROXY, NsActive, NsProxy, NsRef, current,
+    ActiveNetRef, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
+    CLONE_NEWUSER, CLONE_NEWUTS, CLONE_NS_FLAGS, INIT_NSPROXY, NsActive, NsProxy, NsRef, current,
     switch_task_namespaces,
 };
 use crate::fs::FsStruct;
@@ -131,7 +131,7 @@ impl NsSet {
             }
             NsRef::Net(n) => {
                 may_install()?;
-                self.np().net_ns = n.clone();
+                self.np().net_ns = ActiveNetRef::new(n.clone());
                 Ok(())
             }
             NsRef::Cgroup(c) => {
@@ -168,7 +168,7 @@ impl NsSet {
                 CLONE_NEWCGROUP,
                 NsRef::Cgroup(nsp.cgroup_ns.passive().clone()),
             ),
-            (CLONE_NEWNET, NsRef::Net(nsp.net_ns.clone())),
+            (CLONE_NEWNET, NsRef::Net(nsp.net_ns.to_net_ref())),
         ];
         for (flag, ns) in &order {
             if self.flags & flag != 0 {
