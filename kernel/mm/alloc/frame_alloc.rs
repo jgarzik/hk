@@ -8,6 +8,8 @@
 //! Everything here is IRQ-safe (per-CPU lists with interrupts off, the
 //! zone lock an `IrqSpinlock` leaf).
 
+use crate::mm::PhysAddr;
+use crate::mm::alloc::page::{Folio, OwnedFrame};
 use crate::mm::alloc::page_alloc::{Gfp, Pcp, Wmark, Zone};
 use crate::mm::alloc::pgdat::{Pgdat, ZoneType};
 
@@ -67,6 +69,12 @@ impl FrameAllocator {
         self.node.init(map, pfn(base), pfn(base + size), false);
     }
 
+    /// Clear zone watermarks for host unit tests
+    #[cfg(test)]
+    pub(crate) fn clear_wmarks_for_test(&self) {
+        self.node.clear_wmarks();
+    }
+
     /// Span [base, base + size) of the vmemmap (boot): only pfns of
     /// RAM sections have struct pages
     pub fn init(&self, base: u64, size: u64) {
@@ -109,11 +117,59 @@ impl FrameAllocator {
 
     /// Zone and head pfn of an allocated 2MB huge page
     fn huge(&self, frame: u64) -> Option<(&Zone, u64)> {
-        use core::sync::atomic::Ordering::Relaxed;
         let (z, p) = self.ours(frame)?;
         let pg = z.page(p);
-        let head = pg.flags.load(Relaxed) & crate::mm::alloc::page::PG_HEAD != 0;
-        (head && u32::from(pg.order.load(Relaxed)) == HUGE_ORDER).then_some((z, p))
+        (pg.is_head() && pg.compound_order() == HUGE_ORDER).then_some((z, p))
+    }
+
+    // =========================================================================
+    // First-class OwnedFrame / Folio allocation API
+    // =========================================================================
+
+    /// Allocate a single uniquely-owned 4 KiB kernel frame (`Gfp::KERNEL`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
+    #[track_caller]
+    pub fn alloc_frame(&self) -> Option<OwnedFrame> {
+        self.alloc_frame_gfp(Gfp::KERNEL)
+    }
+
+    /// Allocate a single uniquely-owned 4 KiB frame with `gfp`.
+    #[track_caller]
+    pub fn alloc_frame_gfp(&self, gfp: Gfp) -> Option<OwnedFrame> {
+        let phys = self.alloc_gfp(gfp)?;
+        // SAFETY: freshly allocated, page-aligned, exclusively owned RAM frame
+        // with refcount 1 and no aliases or mappings.
+        Some(unsafe { OwnedFrame::from_raw(PhysAddr::new(phys)) })
+    }
+
+    /// Allocate a single uniquely-owned, zero-filled 4 KiB kernel frame
+    /// (`Gfp::KERNEL | Gfp::ZERO`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
+    #[track_caller]
+    pub fn alloc_zeroed_frame(&self) -> Option<OwnedFrame> {
+        self.alloc_frame_gfp(Gfp::KERNEL.with(Gfp::ZERO))
+    }
+
+    /// Allocate a uniquely-owned contiguous block of `2^order` frames with `gfp`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
+    #[track_caller]
+    pub fn alloc_order(&self, order: u32, gfp: Gfp) -> Option<OwnedFrame> {
+        let phys = self.alloc_pages(order, gfp)?;
+        // SAFETY: freshly allocated, `(4096 << order)`-aligned, exclusively
+        // owned contiguous block of `2^order` RAM frames with refcount 1.
+        Some(unsafe { OwnedFrame::from_raw_order(PhysAddr::new(phys), order) })
+    }
+
+    /// Allocate a refcounted [`Folio`] of `2^order` frames (`Gfp::COMP` set
+    /// automatically when `order > 0` so refcounts live on the head page).
+    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
+    #[track_caller]
+    pub fn alloc_folio(&self, order: u32, gfp: Gfp) -> Option<Folio> {
+        let flags = if order > 0 { gfp.with(Gfp::COMP) } else { gfp };
+        let phys = self.alloc_pages(order, flags)?;
+        // SAFETY: freshly allocated, page-aligned RAM frame (or compound head
+        // for `order > 0`) with refcount 1 owned by the returned `Folio`.
+        Some(unsafe { Folio::from_raw(PhysAddr::new(phys)) })
     }
 
     /// Allocate a frame with `gfp`

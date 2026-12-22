@@ -30,7 +30,7 @@ use super::swap::swapfile::get_swap_page;
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::InodeRef;
 use crate::mm::PhysAddr;
-use crate::mm::alloc::page::{FolioLock, PG_DIRTY, PG_WRITEBACK, Page, PageGuard, phys_to_page};
+use crate::mm::alloc::page::{FolioLock, Page, PageFlags, PageGuard, phys_to_page};
 use crate::mm::alloc::page_alloc::Wmark;
 use crate::mm::alloc::pgdat::ZoneType;
 use crate::mm::cache::filemap::{self, ReclaimMapping};
@@ -292,7 +292,7 @@ impl ReclaimOps<'static> for KernelReclaimOps {
                 super::swap::swapfile::swapcache_clear(e);
                 return Err(ReclaimFate::Activate);
             }
-            pg.set_flag(PG_DIRTY);
+            pg.set_flag(PageFlags::DIRTY);
         }
         swap_state::entry_of(phys).ok_or(ReclaimFate::Activate)
     }
@@ -345,9 +345,9 @@ impl ReclaimOps<'static> for KernelReclaimOps {
                     if !opts.io {
                         return Err(ReclaimFate::Keep);
                     }
-                    pg.clear_flag(PG_DIRTY);
+                    pg.clear_flag(PageFlags::DIRTY);
                     if super::swap::swapfile::swap_write_page(e, phys).is_err() {
-                        pg.set_flag(PG_DIRTY);
+                        pg.set_flag(PageFlags::DIRTY);
                         return Err(ReclaimFate::Activate);
                     }
                 }
@@ -443,7 +443,7 @@ fn shrink_one_folio_with<'a, O: ReclaimOps<'a>>(
     if ops.maybe_dma_pinned(phys) {
         return ReclaimFate::Unevictable;
     }
-    if pg.flags.load(Ordering::Acquire) & PG_WRITEBACK != 0 {
+    if pg.is_writeback() {
         return ReclaimFate::Keep;
     }
 
@@ -987,7 +987,6 @@ fn balance_pgdat(highest: ZoneType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::alloc::page::{PG_ANON, PG_LOCKED, PG_REFERENCED, PG_SWAPBACKED, PG_SWAPCACHE};
     use crate::mm::memcontrol::{ChargeKind, MemoryState};
     use alloc::sync::Arc;
     use alloc::vec;
@@ -1179,11 +1178,11 @@ mod tests {
                 }
                 let e = SwapEntry::new(0, self.next_swap_off);
                 self.next_swap_off += 1;
-                pg.private.store(e.raw(), Ordering::Relaxed);
-                pg.set_flag(PG_SWAPCACHE | PG_DIRTY);
+                pg.set_swap_private(e.raw());
+                pg.set_flag(PageFlags::SWAPCACHE | PageFlags::DIRTY);
                 return Ok(e);
             }
-            Ok(SwapEntry::from_raw(pg.private.load(Ordering::Relaxed)))
+            Ok(SwapEntry::from_raw(pg.swap_private()))
         }
 
         fn try_to_unmap(
@@ -1199,7 +1198,7 @@ mod tests {
                 return UnmapResult::Unevictable;
             }
             if pg.mapcount() > 0 {
-                pg.mapcount.store(0, Ordering::Relaxed);
+                pg.set_mapcount(0);
                 m.unmapped = true;
             }
             UnmapResult::Unmapped
@@ -1223,7 +1222,7 @@ mod tests {
                         if !opts.io {
                             return Err(ReclaimFate::Keep);
                         }
-                        pg.clear_flag(PG_DIRTY);
+                        pg.clear_flag(PageFlags::DIRTY);
                         m.swap_writes += 1;
                     }
                     Ok(Some(e))
@@ -1233,13 +1232,13 @@ mod tests {
                         if !opts.io || !opts.may_writepage {
                             return Err(ReclaimFate::Activate);
                         }
-                        pg.clear_flag(PG_DIRTY);
+                        pg.clear_flag(PageFlags::DIRTY);
                         m.writepage_calls += 1;
                     }
                     Ok(None)
                 }
                 FolioKind::Shmem { .. } => {
-                    if pg.refcount.load(Ordering::Acquire) > 2 {
+                    if pg.refcount() > 2 {
                         return Err(ReclaimFate::Keep);
                     }
                     let e = SwapEntry::new(0, self.next_swap_off);
@@ -1266,16 +1265,14 @@ mod tests {
             if !state_ok {
                 return false;
             }
-            pg.refcount
-                .compare_exchange(2, 0, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
+            pg.try_freeze_refcount(2, 0)
         }
 
         fn unlock_and_free_frozen(&mut self, phys: u64, lock: Self::Lock) {
             let idx = Self::idx(phys);
             lock.unlock_frozen();
             let pg = &self.pages[idx];
-            assert_eq!(pg.refcount.load(Ordering::Acquire), 0);
+            assert_eq!(pg.refcount(), 0);
             self.meta[idx].freed = true;
             self.memcg.uncharge_for_test(1, self.meta[idx].charge_kind);
         }
@@ -1284,20 +1281,20 @@ mod tests {
             let idx = Self::idx(phys);
             self.meta[idx].putback_list = Some(list);
             // Drop the isolation reference (mirrors `lru::putback` -> `decref`)
-            self.pages[idx].refcount.fetch_sub(1, Ordering::AcqRel);
+            self.pages[idx].dec_refcount_for_test();
         }
     }
 
-    fn init_page(kind: MockKind, refcount: u32, mapcount: u32, extra_flags: u32) -> Page {
+    fn init_page(kind: MockKind, refcount: u32, mapcount: u32, extra_flags: PageFlags) -> Page {
         let p = Page::new();
         let base_flags = match kind {
-            MockKind::Anon => PG_ANON | PG_SWAPBACKED,
-            MockKind::File => 0,
-            MockKind::Shmem => PG_SWAPBACKED,
+            MockKind::Anon => PageFlags::ANON | PageFlags::SWAPBACKED,
+            MockKind::File => PageFlags::empty(),
+            MockKind::Shmem => PageFlags::SWAPBACKED,
         };
-        p.flags.store(base_flags | extra_flags, Ordering::Relaxed);
-        p.refcount.store(refcount, Ordering::Relaxed);
-        p.mapcount.store(mapcount, Ordering::Relaxed);
+        p.store_flags_for_test(base_flags | extra_flags);
+        p.set_refcount_for_test(refcount);
+        p.set_mapcount(mapcount);
         p
     }
 
@@ -1317,13 +1314,13 @@ mod tests {
 
         let pages = [
             // 0: clean file page, PG_REFERENCED + accessed PTE (hot -> Activate under normal reclaim)
-            init_page(MockKind::File, 2, 1, PG_REFERENCED),
+            init_page(MockKind::File, 2, 1, PageFlags::REFERENCED),
             // 1: clean file page, first PTE access (!PG_REFERENCED -> Keep under normal reclaim)
-            init_page(MockKind::File, 2, 1, 0),
+            init_page(MockKind::File, 2, 1, PageFlags::empty()),
             // 2: clean file page, PG_REFERENCED + accessed PTE (reclaimed under MADV_PAGEOUT)
-            init_page(MockKind::File, 2, 1, PG_REFERENCED),
+            init_page(MockKind::File, 2, 1, PageFlags::REFERENCED),
             // 3: clean file page, VM_LOCKED (unevictable even under MADV_PAGEOUT)
-            init_page(MockKind::File, 2, 1, PG_REFERENCED),
+            init_page(MockKind::File, 2, 1, PageFlags::REFERENCED),
         ];
 
         let mut meta = vec![
@@ -1357,13 +1354,13 @@ mod tests {
         assert_eq!(ops.meta[0].putback_list, Some(Lru::ActiveFile));
         assert!(!pages[0].is_locked());
         assert!(pages[0].is_referenced());
-        assert_eq!(pages[0].refcount.load(Ordering::Relaxed), 1);
+        assert_eq!(pages[0].refcount(), 1);
         // Page 1: second-chance keep on InactiveFile with PG_REFERENCED now set
         assert!(!ops.meta[1].freed);
         assert_eq!(ops.meta[1].putback_list, Some(Lru::InactiveFile));
         assert!(!pages[1].is_locked());
         assert!(pages[1].is_referenced());
-        assert_eq!(pages[1].refcount.load(Ordering::Relaxed), 1);
+        assert_eq!(pages[1].refcount(), 1);
         assert_eq!(memcg.kind_bytes(ChargeKind::File), 4 * 4096);
 
         // MADV_PAGEOUT (`ignore_references = true`) on pages 2 and 3
@@ -1383,14 +1380,14 @@ mod tests {
         assert!(ops.meta[2].unmapped);
         assert_eq!(ops.meta[2].putback_list, None);
         assert!(!pages[2].is_locked());
-        assert_eq!(pages[2].refcount.load(Ordering::Relaxed), 0);
+        assert_eq!(pages[2].refcount(), 0);
         assert_eq!(pages[2].mapcount(), 0);
         // Page 3: VM_LOCKED stays unevictable on ActiveFile even with ignore_references
         assert!(!ops.meta[3].freed);
         assert!(!ops.meta[3].unmapped);
         assert_eq!(ops.meta[3].putback_list, Some(Lru::ActiveFile));
         assert!(!pages[3].is_locked());
-        assert_eq!(pages[3].refcount.load(Ordering::Relaxed), 1);
+        assert_eq!(pages[3].refcount(), 1);
         // Exactly 1 page uncharged from memcg
         assert_eq!(memcg.kind_bytes(ChargeKind::File), 3 * 4096);
         assert_eq!(memcg.current(), 3 * 4096);
@@ -1409,37 +1406,35 @@ mod tests {
 
         let pages = [
             // 0: cold anon (io=true) -> Reclaimed
-            init_page(MockKind::Anon, 2, 1, 0),
+            init_page(MockKind::Anon, 2, 1, PageFlags::empty()),
             // 1: clean swapcache anon (io=false) -> Reclaimed without I/O
-            init_page(MockKind::Anon, 2, 1, PG_SWAPCACHE),
+            init_page(MockKind::Anon, 2, 1, PageFlags::SWAPCACHE),
             // 2: non-swapcache anon (io=false) -> Keep (InactiveAnon)
-            init_page(MockKind::Anon, 2, 1, 0),
+            init_page(MockKind::Anon, 2, 1, PageFlags::empty()),
             // 3: DMA-pinned anon -> Unevictable (ActiveAnon)
-            init_page(MockKind::Anon, 2, 1, 0),
+            init_page(MockKind::Anon, 2, 1, PageFlags::empty()),
             // 4: cold clean file -> Reclaimed
-            init_page(MockKind::File, 2, 1, 0),
+            init_page(MockKind::File, 2, 1, PageFlags::empty()),
             // 5: dirty file, may_writepage=false -> Activate (ActiveFile)
-            init_page(MockKind::File, 2, 0, PG_DIRTY),
+            init_page(MockKind::File, 2, 0, PageFlags::DIRTY),
             // 6: dirty file, may_writepage=true -> writepage + Reclaimed
-            init_page(MockKind::File, 2, 0, PG_DIRTY),
+            init_page(MockKind::File, 2, 0, PageFlags::DIRTY),
             // 7: AS_UNEVICTABLE file -> Unevictable (ActiveFile)
-            init_page(MockKind::File, 2, 0, 0),
+            init_page(MockKind::File, 2, 0, PageFlags::empty()),
             // 8: clean file with extra ref (refcount=3 -> freeze fails -> Keep)
-            init_page(MockKind::File, 3, 0, 0),
+            init_page(MockKind::File, 3, 0, PageFlags::empty()),
             // 9: cold shmem (io=true) -> Reclaimed
-            init_page(MockKind::Shmem, 2, 1, 0),
+            init_page(MockKind::Shmem, 2, 1, PageFlags::empty()),
             // 10: shmem (io=false) -> Keep (InactiveAnon), not unmapped
-            init_page(MockKind::Shmem, 2, 1, 0),
+            init_page(MockKind::Shmem, 2, 1, PageFlags::empty()),
             // 11: AS_UNEVICTABLE (noswap) shmem -> Unevictable (ActiveAnon)
-            init_page(MockKind::Shmem, 2, 1, 0),
+            init_page(MockKind::Shmem, 2, 1, PageFlags::empty()),
             // 12: already PG_LOCKED shmem -> Keep (InactiveAnon), lock stays held
-            init_page(MockKind::Shmem, 2, 1, PG_LOCKED),
+            init_page(MockKind::Shmem, 2, 1, PageFlags::LOCKED),
             // 13: PG_WRITEBACK file -> Keep (InactiveFile), unlocked cleanly
-            init_page(MockKind::File, 2, 0, PG_WRITEBACK),
+            init_page(MockKind::File, 2, 0, PageFlags::WRITEBACK),
         ];
-        pages[1]
-            .private
-            .store(SwapEntry::new(0, 99).raw(), Ordering::Relaxed);
+        pages[1].set_swap_private(SwapEntry::new(0, 99).raw());
 
         let mut meta = vec![
             MockFolioMeta::new(MockKind::Anon),
@@ -1534,7 +1529,7 @@ mod tests {
         assert!(
             !ops.meta[8].freed
                 && ops.meta[8].putback_list == Some(Lru::InactiveFile)
-                && pages[8].refcount.load(Ordering::Relaxed) == 2
+                && pages[8].refcount() == 2
         );
 
         assert!(ops.meta[9].freed && ops.meta[9].swap_writes == 1 && ops.meta[9].unmapped);

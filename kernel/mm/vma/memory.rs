@@ -432,7 +432,7 @@ fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelRes
     if cow {
         // Shared copy-on-write from now on: no longer the parent's alone
         if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(paging::pte_addr(pte))) {
-            pg.clear_flag(crate::mm::alloc::page::PG_ANON_EXCL);
+            pg.clear_flag(crate::mm::alloc::page::PageFlags::ANON_EXCL);
         }
     }
     if cow && !paging::pte_cow(pte) {

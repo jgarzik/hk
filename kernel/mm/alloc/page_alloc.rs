@@ -34,7 +34,8 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::pgdat::{NR_ZONES, ZoneType};
-use crate::mm::alloc::page::{PG_BUDDY, PG_HEAD, PG_RESERVED, PG_TAIL, Page, put_mapping};
+use crate::mm::PhysAddr;
+use crate::mm::alloc::page::{Page, PageFlags, frame_virt_ptr, put_mapping};
 use crate::sync::IrqSpinlock;
 
 /// Largest block order (2^10 pages = 4MB, Linux MAX_PAGE_ORDER)
@@ -352,36 +353,32 @@ impl Zone {
     // ------------------------------------------------------------------
 
     fn list_add(&self, fa: &mut FreeArea, pfn: u64, order: u32) {
-        let pg = self.page(pfn);
+        let pg = self.page(pfn).as_buddy();
         let o = order as usize;
         let old = fa.head[o];
-        pg.next.store(old, Ordering::Relaxed);
-        pg.prev.store(0, Ordering::Relaxed);
+        pg.set_next(old);
+        pg.set_prev(0);
         if old != 0 {
-            self.page(old - 1).prev.store(pfn + 1, Ordering::Relaxed);
+            self.page(old - 1).as_buddy().set_prev(pfn + 1);
         }
         fa.head[o] = pfn + 1;
         fa.nr[o] += 1;
-        pg.order.store(order as u16, Ordering::Relaxed);
-        pg.flags.store(PG_BUDDY, Ordering::Relaxed);
+        pg.mark_buddy(order);
     }
 
     fn list_del(&self, fa: &mut FreeArea, pfn: u64, order: u32) {
-        let pg = self.page(pfn);
-        let (next, prev) = (
-            pg.next.load(Ordering::Relaxed),
-            pg.prev.load(Ordering::Relaxed),
-        );
+        let pg = self.page(pfn).as_buddy();
+        let (next, prev) = (pg.next(), pg.prev());
         if prev != 0 {
-            self.page(prev - 1).next.store(next, Ordering::Relaxed);
+            self.page(prev - 1).as_buddy().set_next(next);
         } else {
             fa.head[order as usize] = next;
         }
         if next != 0 {
-            self.page(next - 1).prev.store(prev, Ordering::Relaxed);
+            self.page(next - 1).as_buddy().set_prev(prev);
         }
         fa.nr[order as usize] -= 1;
-        pg.flags.store(0, Ordering::Relaxed);
+        pg.clear_buddy();
     }
 
     /// Free block [pfn, pfn + 2^order): merge with free buddies (Linux
@@ -397,10 +394,8 @@ impl Zone {
             if !self.valid(buddy) {
                 break;
             }
-            let b = self.page(buddy);
-            if b.flags.load(Ordering::Relaxed) != PG_BUDDY
-                || u32::from(b.order.load(Ordering::Relaxed)) != order
-            {
+            let b = self.page(buddy).as_buddy();
+            if !b.is_free_buddy() || b.order() != order {
                 break;
             }
             self.list_del(fa, buddy, order);
@@ -438,7 +433,7 @@ impl Zone {
     }
 
     fn pcp_push(&self, p: &Pcp, head: &mut u64, pfn: u64) {
-        self.page(pfn).next.store(*head, Ordering::Relaxed);
+        self.page(pfn).as_buddy().set_next(*head);
         *head = pfn + 1;
         // Under `p.lock` (`head`): Linux pcp->count++
         crate::sync::Sole::sole_add(&p.count, 1);
@@ -446,7 +441,7 @@ impl Zone {
 
     fn pcp_pop(&self, p: &Pcp, head: &mut u64) -> Option<u64> {
         let pfn = head.checked_sub(1)?;
-        *head = self.page(pfn).next.load(Ordering::Relaxed);
+        *head = self.page(pfn).as_buddy().next();
         // Under `p.lock`: Linux pcp->count--
         crate::sync::Sole::sole_add(&p.count, usize::MAX);
         Some(pfn)
@@ -527,7 +522,13 @@ impl Zone {
             };
             // A free block must be unreferenced (Linux check_new_page);
             // one that is not stays out of circulation
-            if self.page(pfn).refcount.load(Ordering::Relaxed) != 0 {
+            if self
+                .page(pfn)
+                .as_buddy()
+                .refcount_atomic()
+                .load(Ordering::Relaxed)
+                != 0
+            {
                 self.bad_page(pfn, "allocating a referenced page");
                 continue;
             }
@@ -538,21 +539,18 @@ impl Zone {
 
     /// Set up the struct pages of a fresh block (Linux prep_new_page)
     fn prep_new(&self, pfn: u64, order: u32, gfp: Gfp) {
-        let head = self.page(pfn);
-        head.refcount.store(1, Ordering::Relaxed);
+        let head = self.page(pfn).as_buddy();
+        head.refcount_atomic().store(1, Ordering::Relaxed);
         if gfp.has(Gfp::COMP) && order > 0 {
-            head.order.store(order as u16, Ordering::Relaxed);
-            head.flags.store(PG_HEAD, Ordering::Relaxed);
+            head.mark_compound_head(order);
             for i in 1..1u64 << order {
-                let t = self.page(pfn + i);
-                t.private.store(pfn, Ordering::Relaxed);
-                t.flags.store(PG_TAIL, Ordering::Relaxed);
+                self.page(pfn + i).as_buddy().mark_compound_tail(pfn);
             }
         }
         if gfp.has(Gfp::ZERO) {
             let len = 4096usize << order;
             // SAFETY: the block is ours, reached through the direct map
-            unsafe { core::ptr::write_bytes(crate::arch::phys_to_virt(pfn << 12), 0, len) };
+            unsafe { core::ptr::write_bytes(frame_virt_ptr(PhysAddr::new(pfn << 12)), 0, len) };
         }
     }
 
@@ -565,11 +563,14 @@ impl Zone {
             return;
         }
         let pg = self.page(pfn);
-        if pg.flags.load(Ordering::Relaxed) & (PG_RESERVED | PG_BUDDY) != 0 {
+        if pg
+            .flags_relaxed()
+            .intersects(PageFlags::RESERVED | PageFlags::BUDDY)
+        {
             self.bad_page(pfn, "freeing a free or reserved page");
             return;
         }
-        if pg.refcount.swap(0, Ordering::AcqRel) == 0 {
+        if pg.as_buddy().refcount_atomic().swap(0, Ordering::AcqRel) == 0 {
             self.bad_page(pfn, "double free");
             return;
         }
@@ -579,7 +580,7 @@ impl Zone {
     /// Free an order-0 page whose count its owner froze to 0 (Linux
     /// free_unref_page after folio_ref_freeze: reclaim)
     pub fn free_frozen(&self, pfn: u64) {
-        if !self.valid(pfn) || self.page(pfn).refcount.load(Ordering::Acquire) != 0 {
+        if !self.valid(pfn) || self.page(pfn).refcount() != 0 {
             self.bad_page(pfn, "freeing a referenced frozen page");
             return;
         }
@@ -598,16 +599,17 @@ impl Zone {
         }
         // Uncharge memcg before returning frames to the buddy/pcp lists
         // (no allocator lock held; IRQ-safe lock-free atomic decrement).
-        let head_memcg = self.page(pfn).memcg_id.swap(0, Ordering::AcqRel);
+        let head_memcg = self.page(pfn).as_buddy().swap_memcg_id(0);
         if head_memcg != 0 {
             crate::mm::memcontrol::uncharge_page_tag(head_memcg, 1u64 << order);
         }
         for i in 0..1u64 << order {
             let pg = self.page(pfn + i);
-            pg.refcount.store(0, Ordering::Relaxed);
-            pg.private.store(0, Ordering::Relaxed);
+            let b = pg.as_buddy();
+            b.refcount_atomic().store(0, Ordering::Relaxed);
+            b.clear_private();
             if i > 0 {
-                let tail_memcg = pg.memcg_id.swap(0, Ordering::AcqRel);
+                let tail_memcg = b.swap_memcg_id(0);
                 if tail_memcg != 0 {
                     crate::mm::memcontrol::uncharge_page_tag(tail_memcg, 1);
                 }
@@ -626,12 +628,7 @@ impl Zone {
 
     /// Order of the block a page heads: its compound order, else 0
     fn order_of(&self, pfn: u64) -> u32 {
-        let pg = self.page(pfn);
-        if pg.flags.load(Ordering::Relaxed) & PG_HEAD != 0 {
-            u32::from(pg.order.load(Ordering::Relaxed))
-        } else {
-            0
-        }
+        self.page(pfn).compound_order()
     }
 
     // ------------------------------------------------------------------
@@ -642,7 +639,7 @@ impl Zone {
     /// get_page_unless_zero): false, and no reference, if its count is
     /// (or drops to) 0 meanwhile; a saturated count stays saturated
     pub fn get(&self, pfn: u64) -> bool {
-        let rc = &self.page(pfn).refcount;
+        let rc = self.page(pfn).as_buddy().refcount_atomic();
         let mut c = rc.load(Ordering::Relaxed);
         loop {
             match c {
@@ -663,7 +660,7 @@ impl Zone {
     /// freed (leaked instead of freed while still in use); a zero count
     /// (free page) is left alone.
     pub fn put(&self, pfn: u64) -> bool {
-        let rc = &self.page(pfn).refcount;
+        let rc = self.page(pfn).as_buddy().refcount_atomic();
         let mut c = rc.load(Ordering::Relaxed);
         loop {
             if c == 0 || c == u32::MAX {
@@ -685,7 +682,7 @@ impl Zone {
     /// the count would come near saturation (Linux try_grab_folio's
     /// overflow check)
     pub fn get_n(&self, pfn: u64, n: u32) -> bool {
-        let rc = &self.page(pfn).refcount;
+        let rc = self.page(pfn).as_buddy().refcount_atomic();
         let mut c = rc.load(Ordering::Relaxed);
         loop {
             if c == 0 || c >= u32::MAX / 2 {
@@ -701,7 +698,7 @@ impl Zone {
     /// Drop `n` references at once, freeing the page with the last (as
     /// `put`); true if freed
     pub fn put_n(&self, pfn: u64, n: u32) -> bool {
-        let rc = &self.page(pfn).refcount;
+        let rc = self.page(pfn).as_buddy().refcount_atomic();
         let mut c = rc.load(Ordering::Relaxed);
         loop {
             if c == 0 || c == u32::MAX {
@@ -721,38 +718,41 @@ impl Zone {
 
     /// Current reference count
     pub fn count(&self, pfn: u64) -> u32 {
-        self.page(pfn).refcount.load(Ordering::Relaxed)
+        self.page(pfn)
+            .as_buddy()
+            .refcount_atomic()
+            .load(Ordering::Relaxed)
     }
 
     /// Turn a compound page into independent pages, each with the head's
     /// count (a split 2MB mapping: every PTE releases its own page)
     pub fn split(&self, pfn: u64) {
         let head = self.page(pfn);
-        if head.flags.load(Ordering::Relaxed) & PG_HEAD == 0 {
+        if !head.is_head() {
             return;
         }
-        let order = u32::from(head.order.load(Ordering::Relaxed));
-        let count = head.refcount.load(Ordering::Relaxed);
-        let head_memcg = head.memcg_id.load(Ordering::Relaxed);
+        let head_b = head.as_buddy();
+        let order = head_b.order();
+        let count = head_b.refcount_atomic().load(Ordering::Relaxed);
+        let head_memcg = head.memcg_id();
         // Preserve per-page anon/swap flags on tail frames (Linux __split_huge_page_tail)
-        let inherit_flags = head.flags.load(Ordering::Relaxed)
-            & (super::page::PG_ANON_EXCL | super::page::PG_SWAPBACKED);
+        let inherit_flags = head.flags_relaxed() & (PageFlags::ANON_EXCL | PageFlags::SWAPBACKED);
         for i in 1..1u64 << order {
-            let t = self.page(pfn + i);
-            t.flags.store(inherit_flags, Ordering::Relaxed);
-            t.private.store(0, Ordering::Relaxed);
-            t.refcount.store(count, Ordering::Relaxed);
-            t.memcg_id.store(head_memcg, Ordering::Relaxed);
+            self.page(pfn + i)
+                .as_buddy()
+                .split_tail(inherit_flags, count, head_memcg);
         }
-        head.clear_flag(PG_HEAD);
-        head.order.store(0, Ordering::Relaxed);
+        head_b.clear_compound_head();
     }
 
     /// Order-n block split into 2^order order-0 pages of count 1 (Linux
     /// split_page)
     pub fn split_block(&self, pfn: u64, order: u32) {
         for i in 1..1u64 << order {
-            self.page(pfn + i).refcount.store(1, Ordering::Relaxed);
+            self.page(pfn + i)
+                .as_buddy()
+                .refcount_atomic()
+                .store(1, Ordering::Relaxed);
         }
     }
 
@@ -778,9 +778,7 @@ impl Zone {
                 continue;
             }
             for i in 0..1u64 << order {
-                let pg = self.page(start + i);
-                pg.flags.fetch_and(!PG_RESERVED, Ordering::Relaxed);
-                pg.refcount.store(0, Ordering::Relaxed);
+                self.page(start + i).as_buddy().release_reserved();
             }
             // Under the zone lock: a load and a store
             crate::sync::Sole::sole_add(&self.managed, 1 << order);

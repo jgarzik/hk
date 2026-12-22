@@ -515,10 +515,7 @@ fn bounce_page() -> KernelResult<alloc::vec::Vec<u8>> {
 
 /// Allocate an `Arc<PipePage>` backed by a fresh `OwnedFrame` with `gfp`.
 fn pipe_page(gfp: Gfp) -> Option<Arc<PipePage>> {
-    let frame = crate::FRAME_ALLOCATOR.alloc_gfp(gfp)?;
-    // SAFETY: freshly allocated, page-aligned, exclusively owned RAM frame.
-    let owned =
-        unsafe { crate::mm::alloc::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(frame)) };
+    let owned = crate::FRAME_ALLOCATOR.alloc_frame_gfp(gfp)?;
     try_arc(PipePage::new(owned)).ok()
 }
 

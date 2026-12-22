@@ -60,7 +60,7 @@ fn class() -> &'static core::panic::Location<'static> {
 pub fn table_lock(table: u64) -> PteLock {
     let page: &'static Page =
         phys_to_page(crate::mm::PhysAddr::new(table)).expect("page table outside RAM");
-    let word = &page.ptl;
+    let word = page.as_pgtable().ptl();
     // A spin lock like Linux spin_lock: no preemption, and in_atomic()
     // for what runs under it, so an allocation there never enters
     // direct reclaim (whose reverse-map walk takes PTE locks: this one

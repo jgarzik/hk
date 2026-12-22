@@ -32,7 +32,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::mm::alloc::page::{PG_SLAB, Page};
+use crate::mm::alloc::page::{Page, SlabPage};
 use crate::mm::alloc::page_alloc::{Gfp, this_cpu};
 use crate::sync::{IrqSpinlock, local_irq_guard};
 
@@ -226,6 +226,10 @@ impl KmemCache {
         self.src.page(base)
     }
 
+    fn slab(&self, base: usize) -> SlabPage<'_> {
+        self.head(base).as_slab()
+    }
+
     /// The free-list link of `obj`
     fn link(&self, obj: usize) -> *mut usize {
         (obj + self.freeptr) as *mut usize
@@ -236,44 +240,41 @@ impl KmemCache {
     // ------------------------------------------------------------------
 
     fn push(&self, list: &mut usize, base: usize) {
-        let pg = self.head(base);
-        pg.next.store(*list as u64, Ordering::Relaxed);
-        pg.prev.store(0, Ordering::Relaxed);
+        let s = self.slab(base);
+        s.set_next(*list);
+        s.set_prev(0);
         if *list != 0 {
-            self.head(*list).prev.store(base as u64, Ordering::Relaxed);
+            self.slab(*list).set_prev(base);
         }
         *list = base;
     }
 
     fn unlink(&self, list: &mut usize, base: usize) {
-        let pg = self.head(base);
-        let (next, prev) = (
-            pg.next.load(Ordering::Relaxed) as usize,
-            pg.prev.load(Ordering::Relaxed) as usize,
-        );
+        let s = self.slab(base);
+        let (next, prev) = (s.next(), s.prev());
         if prev != 0 {
-            self.head(prev).next.store(next as u64, Ordering::Relaxed);
+            self.slab(prev).set_next(next);
         } else {
             *list = next;
         }
         if next != 0 {
-            self.head(next).prev.store(prev as u64, Ordering::Relaxed);
+            self.slab(next).set_prev(prev);
         }
     }
 
     /// Take one free object of the slab at `base`, moving the slab
     /// between lists as its use count changes
     fn take_obj(&self, l: &mut Lists, base: usize) -> usize {
-        let pg = self.head(base);
-        let obj = pg.private.load(Ordering::Relaxed) as usize;
+        let s = self.slab(base);
+        let obj = s.freelist();
         // SAFETY: a free object of a slab we own, whose link word (no
         // reader's) names the next free object
         let next = unsafe { *self.link(obj) };
-        pg.private.store(next as u64, Ordering::Relaxed);
+        s.set_freelist(next);
         l.active += 1;
         // Under list_lock (`l`): Linux slab->inuse++
-        let inuse = pg.inuse.load(Ordering::Relaxed) as usize + 1;
-        pg.inuse.store(inuse as u32, Ordering::Relaxed);
+        let inuse = s.inuse() as usize + 1;
+        s.set_inuse(inuse as u32);
         if inuse == 1 {
             self.unlink(&mut l.empty, base);
             l.nr_empty -= 1;
@@ -289,15 +290,15 @@ impl KmemCache {
     /// Return an object to its slab
     fn put_obj(&self, l: &mut Lists, obj: usize) {
         let base = self.base_of(obj);
-        let pg = self.head(base);
+        let s = self.slab(base);
         // SAFETY: the object is free again; its link word (no reader's)
         // links the list
-        unsafe { *self.link(obj) = pg.private.load(Ordering::Relaxed) as usize };
-        pg.private.store(obj as u64, Ordering::Relaxed);
+        unsafe { *self.link(obj) = s.freelist() };
+        s.set_freelist(obj);
         l.active -= 1;
         // Under list_lock (`l`): Linux slab->inuse--
-        let inuse = pg.inuse.load(Ordering::Relaxed) as usize - 1;
-        pg.inuse.store(inuse as u32, Ordering::Relaxed);
+        let inuse = s.inuse() as usize - 1;
+        s.set_inuse(inuse as u32);
         if inuse + 1 < self.objs {
             if inuse == 0 {
                 self.unlink(&mut l.partial, base);
@@ -389,11 +390,7 @@ impl KmemCache {
             unsafe { *self.link(obj) = free };
             free = obj;
         }
-        pg.private.store(free as u64, Ordering::Relaxed);
-        pg.inuse.store(0, Ordering::Relaxed);
-        pg.mapping
-            .store(core::ptr::from_ref::<Self>(self) as u64, Ordering::Relaxed);
-        pg.set_flag(PG_SLAB);
+        let _ = pg.init_slab(core::ptr::from_ref::<Self>(self) as usize, free);
         self.nr_slabs.fetch_add(1, Ordering::Relaxed);
         let mut l = self.list_lock.lock();
         self.push(&mut l.empty, base);
@@ -424,7 +421,7 @@ impl KmemCache {
         // SAFETY: an empty slab off every list (`shrink_one`), the
         // caller's alone; its links, free list and counts stay untouched
         // until `rcu_free_slab`
-        let h = unsafe { pg.slab_rcu_head() };
+        let h = unsafe { pg.as_slab().rcu_head() };
         // SAFETY: the head is in the slab's struct page, which stays (the
         // memory map is never freed), and `rcu_free_slab` gets that page
         // of a slab of this cache, never dropped (`typesafe_by_rcu`'s
@@ -442,7 +439,7 @@ impl KmemCache {
         // SAFETY: an empty slab off every list (`shrink_one`), the
         // caller's alone, untouched until `grace_period` runs
         // `rcu_free_slab` on it
-        let _ = unsafe { pg.slab_rcu_head() };
+        let _ = unsafe { pg.as_slab().rcu_head() };
         tests::GP
             .lock()
             .unwrap()
@@ -451,10 +448,7 @@ impl KmemCache {
 
     /// Give an empty slab to the page allocator (Linux __free_slab)
     fn release(&self, base: usize) {
-        let pg = self.head(base);
-        pg.clear_flag(PG_SLAB);
-        pg.mapping.store(0, Ordering::Relaxed);
-        pg.private.store(0, Ordering::Relaxed);
+        self.slab(base).deinit();
         self.nr_slabs.fetch_sub(1, Ordering::Relaxed);
         self.src.free(base, self.order);
     }
@@ -587,11 +581,12 @@ unsafe impl Sync for KmemCache {}
 unsafe fn rcu_free_slab(p: *const ()) {
     // SAFETY: a struct page (the caller's contract), never freed
     let pg = unsafe { &*p.cast::<Page>() };
+    let slab = pg.as_slab();
     // SAFETY: a slab page's `mapping` is its cache (`grow`), never
     // dropped (`typesafe_by_rcu`'s contract)
-    let c = unsafe { &*(pg.mapping.load(Ordering::Relaxed) as *const KmemCache) };
+    let c = unsafe { &*(slab.cache_ptr() as *const KmemCache) };
     // SAFETY: its head's callback runs: on no list, never used again
-    unsafe { pg.slab_rcu_end() };
+    unsafe { slab.rcu_end() };
     c.release(c.src.base(pg));
 }
 
@@ -1012,7 +1007,7 @@ pub mod tests {
                 // SAFETY: a struct page queued by `free_rcu` (leaked,
                 // never freed)
                 let pg = unsafe { &*(p as *const Page) };
-                pg.mapping.load(Ordering::Relaxed) == core::ptr::from_ref(c) as u64
+                pg.as_slab().cache_ptr() == core::ptr::from_ref(c) as usize
             });
             *q = rest;
             mine

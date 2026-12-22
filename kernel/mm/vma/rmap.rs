@@ -25,7 +25,7 @@ use crate::mm::vma::anon_vma::{AnonVma, AvcSnapshot};
 pub fn page_add_anon_rmap(phys: u64, anon_vma: &Arc<AnonVma>, index: u64) {
     if let Some(page) = phys_to_page(PhysAddr::new(phys)) {
         page.set_anon_mapping(anon_vma);
-        page.index.store(index, Ordering::Relaxed);
+        page.set_index(index);
         page.inc_mapcount();
     }
 }
@@ -67,7 +67,7 @@ pub fn rmap_walk(phys: u64, f: &mut RmapOne<'_>) -> bool {
     let Some(av) = pg.get_anon_vma() else {
         return true;
     };
-    let index = pg.index.load(Ordering::Relaxed);
+    let index = pg.index();
     // Reclaim (PF_MEMALLOC) only tries: the allocating task may hold
     // this chain for writing (Linux rmap_walk_anon with rwc->try_lock)
     let reclaiming = crate::task::current::current().has_flag(crate::task::pf::MEMALLOC);
@@ -132,7 +132,7 @@ pub fn try_to_unmap(phys: u64, e: crate::mm::SwapEntry) -> UnmapResult {
         }
         // No longer mapped: a swap-in decides again whose it is
         if let Some(pg) = phys_to_page(PhysAddr::new(phys)) {
-            pg.clear_flag(crate::mm::alloc::page::PG_ANON_EXCL);
+            pg.clear_flag(crate::mm::alloc::page::PageFlags::ANON_EXCL);
         }
         crate::mm::pgtable::tlb::flush_tlb_page(mm, addr);
         mm.add_rss(-1);

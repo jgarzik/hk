@@ -73,46 +73,46 @@ pub fn pmd_settled(pmd: &core::sync::atomic::AtomicU64) -> u64 {
 /// list headed in its page's `private` (pfn + 1), linked through the
 /// deposited pages' `next`.
 pub fn deposit(pmd: &Pmd<'_>, l: &PtLock<'_>, pt: u64) {
-    use core::sync::atomic::Ordering::Relaxed;
     assert_eq!(l.pgd(), pmd.pgd(), "page_table_lock of another mm");
-    let head = &pmd.table_page().private;
+    let head = pmd.table_page().as_pgtable();
     let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
-        .expect("page table outside RAM");
-    ptp.next.store(head.load(Relaxed), Relaxed);
-    head.store((pt >> 12) + 1, Relaxed);
+        .expect("page table outside RAM")
+        .as_pgtable();
+    ptp.set_deposit_next(head.deposit_head());
+    head.set_deposit_head((pt >> 12) + 1);
 }
 
 /// Take back a table deposited for a 2MB entry of the PMD table holding
 /// `pmd` (Linux pgtable_trans_huge_withdraw), its page_table_lock `l`
 /// held
 pub fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
-    use core::sync::atomic::Ordering::Relaxed;
     assert_eq!(l.pgd(), pmd.pgd(), "page_table_lock of another mm");
-    let head = &pmd.table_page().private;
-    let v = head.load(Relaxed);
+    let head = pmd.table_page().as_pgtable();
+    let v = head.deposit_head();
     if v == 0 {
         return None;
     }
     let pt = (v - 1) << 12;
     let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
-        .expect("page table outside RAM");
-    head.store(ptp.next.swap(0, Relaxed), Relaxed);
+        .expect("page table outside RAM")
+        .as_pgtable();
+    head.set_deposit_head(ptp.take_deposit_next());
     Some(pt)
 }
 
 /// Free every table deposited on the PMD table `table`, which is being
 /// freed with its address space (Linux zap_deposited_table at exit)
 pub fn free_deposits(table: u64) {
-    use core::sync::atomic::Ordering::Relaxed;
     let Some(tp) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(table)) else {
         return;
     };
-    let mut v = tp.private.swap(0, Relaxed);
+    let mut v = tp.as_pgtable().take_deposit_head();
     while v != 0 {
         let pt = (v - 1) << 12;
         let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
-            .expect("page table outside RAM");
-        v = ptp.next.swap(0, Relaxed);
+            .expect("page table outside RAM")
+            .as_pgtable();
+        v = ptp.take_deposit_next();
         crate::FRAME_ALLOCATOR.free(pt);
     }
 }
@@ -193,24 +193,23 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
 /// `Mm.page_table_lock`.
 fn split_rmap_locked(base: u64) -> bool {
     use crate::mm::alloc::page::phys_to_page;
-    use core::sync::atomic::Ordering;
     let Some(head) = phys_to_page(crate::mm::PhysAddr::new(base)) else {
         return false;
     };
     let maps = head.mapcount();
     for i in 1..PAGES_PER_HUGE_PAGE as u64 {
         if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(base + i * PAGE_SIZE)) {
-            pg.mapcount.store(maps, Ordering::Relaxed);
+            pg.set_mapcount(maps);
         }
     }
     let Some(av) = head.get_anon_vma() else {
         return false;
     };
-    let index = head.index.load(Ordering::Relaxed);
+    let index = head.index();
     for i in 1..PAGES_PER_HUGE_PAGE as u64 {
         if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(base + i * PAGE_SIZE)) {
             pg.set_anon_mapping(&av);
-            pg.index.store(index + i, Ordering::Relaxed);
+            pg.set_index(index + i);
         }
     }
     true

@@ -620,7 +620,7 @@ pub fn page_matches_slot_mask(phys: u64, mask: &[u64; MEMCG_SLOT_WORDS]) -> bool
     let Some(pg) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys)) else {
         return false;
     };
-    let slot = usize::from(pg.memcg_id.load(Ordering::Relaxed) & SLOT_MASK);
+    let slot = usize::from(pg.memcg_id() & SLOT_MASK);
     slot != 0 && slot < MAX_MEMCG_SLOTS && (mask[slot / 64] & (1u64 << (slot % 64))) != 0
 }
 
@@ -692,8 +692,7 @@ fn try_charge_current_inner(
     // Fast path (per-CPU stock + batching)
     if try_charge_with_stock(&state, pages, kind, force).is_ok() {
         if let Some(pg) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys)) {
-            pg.memcg_id
-                .store(make_tag(kind, slot_id), Ordering::Release);
+            pg.set_memcg_id(make_tag(kind, slot_id));
         }
         return Ok(());
     }
@@ -711,8 +710,7 @@ fn try_charge_current_inner(
                 if let Some(pg) =
                     crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
                 {
-                    pg.memcg_id
-                        .store(make_tag(kind, slot_id), Ordering::Release);
+                    pg.set_memcg_id(make_tag(kind, slot_id));
                 }
                 return Ok(());
             }
@@ -730,8 +728,7 @@ fn try_charge_current_inner(
                         if let Some(pg) =
                             crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
                         {
-                            pg.memcg_id
-                                .store(make_tag(kind, slot_id), Ordering::Release);
+                            pg.set_memcg_id(make_tag(kind, slot_id));
                         }
                         return Ok(());
                     }
@@ -782,8 +779,7 @@ fn try_charge_current_inner(
                         if let Some(pg) =
                             crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
                         {
-                            pg.memcg_id
-                                .store(make_tag(kind, slot_id), Ordering::Release);
+                            pg.set_memcg_id(make_tag(kind, slot_id));
                         }
                         return Ok(());
                     }
@@ -796,8 +792,7 @@ fn try_charge_current_inner(
                         if let Some(pg) =
                             crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
                         {
-                            pg.memcg_id
-                                .store(make_tag(kind, slot_id), Ordering::Release);
+                            pg.set_memcg_id(make_tag(kind, slot_id));
                         }
                         return Ok(());
                     }

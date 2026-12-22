@@ -1,8 +1,6 @@
 //! Shmem / tmpfs swap-in, swap-out, fallocate, and swapoff (`shmem_unuse`)
 //! (Linux `mm/shmem.c`)
 
-use core::sync::atomic::Ordering;
-
 use super::filemap::{
     AS_SHMEM, AddressSpace, Lookup, PAGE_SIZE, count_file, find_get, grab, lookup_entry, page,
     put_page, remove, set_uptodate, uptodate,
@@ -10,7 +8,7 @@ use super::filemap::{
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::Inode;
 use crate::mm::PhysAddr;
-use crate::mm::alloc::page::{Folio, LockedFolio, PG_LOCKED, PG_SWAPBACKED};
+use crate::mm::alloc::page::{Folio, LockedFolio, PageFlags};
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::util::error::KernelError;
 
@@ -55,10 +53,11 @@ pub(super) fn shmem_swapin(
     };
     let phys = crate::mm::vma::fault::alloc_user_charged(kind).ok_or(KernelError::OutOfMemory)?;
     let pg = page(phys);
-    pg.flags
-        .fetch_or(PG_LOCKED | PG_SWAPBACKED, Ordering::Acquire);
-    pg.index.store(index, Ordering::Relaxed);
-    pg.mapping.store(m.key(), Ordering::Release);
+    let acquired = pg.try_lock();
+    debug_assert!(acquired, "freshly allocated shmem page already locked");
+    pg.set_flag(PageFlags::SWAPBACKED);
+    pg.set_index(index);
+    pg.set_mapping_key(m.key());
     FRAME_ALLOCATOR.incref(phys);
 
     let installed = {
@@ -74,9 +73,9 @@ pub(super) fn shmem_swapin(
         }
     };
     if !installed {
-        pg.mapping.store(0, Ordering::Release);
-        pg.flags
-            .fetch_and(!(PG_LOCKED | PG_SWAPBACKED), Ordering::Release);
+        pg.clear_mapping_key();
+        pg.clear_flag(PageFlags::SWAPBACKED);
+        pg.unlock();
         // Drop cache ref + our alloc ref
         put_page(phys);
         put_page(phys);
@@ -84,17 +83,17 @@ pub(super) fn shmem_swapin(
     }
 
     // SAFETY: `phys` is a freshly allocated shmem frame with our refcount and
-    // `PG_LOCKED` set above before publication in `i_pages`.
+    // `PageFlags::LOCKED` set above before publication in `i_pages`.
     let locked = unsafe { LockedFolio::from_locked_raw(PhysAddr::new(phys)) };
 
     // Read the page from swap with only the page lock held (I/O sleeps).
     if crate::mm::reclaim::swap::swapfile::swap_read_page(e, phys).is_err() {
         let restored = {
             let mut pages = m.i_pages.lock();
-            if pg.mapping.load(Ordering::Acquire) == m.key() {
+            if pg.mapping_key() == m.key() {
                 let old = pages.store(index, xa_mk_swap(e), &mut || None);
                 debug_assert_eq!(old, Some(phys));
-                pg.mapping.store(0, Ordering::Release);
+                pg.clear_mapping_key();
                 crate::sync::Sole::sole_add(&m.nrpages, u64::MAX);
                 crate::sync::Sole::sole_add(&m.swapped, 1);
                 true
@@ -213,7 +212,7 @@ fn undo_falloc(m: &AddressSpace, first: u64, last: u64) {
 pub fn shmem_pageout(phys: u64) -> Option<SwapEntry> {
     let pg = page(phys);
     // Fast-fail before allocating swap / doing I/O if another reader holds a ref
-    if pg.refcount.load(Ordering::Acquire) > 2 {
+    if pg.refcount() > 2 {
         return None;
     }
 

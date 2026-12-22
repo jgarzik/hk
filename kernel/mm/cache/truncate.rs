@@ -12,7 +12,7 @@ use super::shmem::{find_get_or_swapin, xa_is_swap, xa_to_swap};
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::Inode;
 use crate::mm::PhysAddr;
-use crate::mm::alloc::page::{Folio, FolioLock, PG_DIRTY, PG_WRITEBACK};
+use crate::mm::alloc::page::{Folio, FolioLock, PageFlags};
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::util::error::KernelError;
 
@@ -28,7 +28,7 @@ pub(super) fn folio_invalidate(m: &AddressSpace, page: &FolioLock<'_>, offset: u
 /// page whose data stays busy leaves the cache with it
 fn truncate_folio(m: &AddressSpace, lock: &FolioLock<'_>) {
     let phys = lock.phys_u64();
-    if page(phys).mapping.load(Ordering::Acquire) != m.key() {
+    if page(phys).mapping_key() != m.key() {
         return;
     }
     if folio_private(phys).is_some() {
@@ -91,7 +91,7 @@ pub(super) fn truncate_pages(m: &AddressSpace, from: u64, last: u64) {
             }
             Some(Found::Page(index, folio)) => {
                 let locked = folio.lock_owned();
-                let still_ours = page(locked.phys_u64()).mapping.load(Ordering::Acquire) == m.key();
+                let still_ours = page(locked.phys_u64()).mapping_key() == m.key();
                 if still_ours {
                     truncate_folio(m, locked.as_lock());
                 }
@@ -162,7 +162,7 @@ pub(super) fn truncate_final(m: &AddressSpace) {
         pages.destroy(&mut |v| {
             if !xa_is_swap(v) {
                 let pg = page(v);
-                pg.mapping.store(0, Ordering::Release);
+                pg.clear_mapping_key();
                 test_clear_dirty(pg);
                 put_page(v);
             }
@@ -193,7 +193,7 @@ pub fn invalidate_pages2(inode: &Inode, first: u64, last: u64) -> Result<(), Ker
         }
         let locked = folio.lock_owned();
         let phys = locked.phys_u64();
-        if page(phys).mapping.load(Ordering::Acquire) == m.key()
+        if page(phys).mapping_key() == m.key()
             && let Err(e) = unmap_invalidate(m, phys, index)
         {
             ret = Err(e);
@@ -256,9 +256,7 @@ pub fn invalidate_clean(inode: &Inode, first: u64, last: u64) -> u64 {
 /// else (Linux mapping_evict_folio): its private data released first
 fn evict_folio(m: &AddressSpace, phys: u64) -> bool {
     let pg = page(phys);
-    if pg.mapping.load(Ordering::Acquire) != m.key()
-        || pg.flags.load(Ordering::Acquire) & (PG_DIRTY | PG_WRITEBACK) != 0
-    {
+    if pg.mapping_key() != m.key() || pg.has_any_flag(PageFlags::DIRTY | PageFlags::WRITEBACK) {
         return false;
     }
     // The cache's reference, ours, and the private data's: no PTE or
@@ -274,20 +272,17 @@ fn evict_folio(m: &AddressSpace, phys: u64) -> bool {
     // (`2 -> 1`, leaving the caller's reference for `put_page`) under
     // `i_pages.lock()` (Linux `__remove_mapping`), closing any race with
     // concurrent `find_get`.
-    let index = pg.index.load(Ordering::Relaxed);
+    let index = pg.index();
     let evicted = {
         let mut pages = m.i_pages.lock();
-        if pg.mapping.load(Ordering::Acquire) == m.key()
+        if pg.mapping_key() == m.key()
             && !page_dirty(phys)
             && !writeback(phys)
-            && pg
-                .refcount
-                .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
+            && pg.try_freeze_refcount(2, 1)
         {
             let old = pages.erase(index);
             debug_assert_eq!(old, phys);
-            pg.mapping.store(0, Ordering::Release);
+            pg.clear_mapping_key();
             crate::sync::Sole::sole_add(&m.nrpages, u64::MAX);
             true
         } else {
@@ -378,7 +373,7 @@ pub fn truncate_pagecache(inode: &Inode, size: u64) {
         }
         // Linux truncate_inode_partial_folio: the private data past the
         // size goes too
-        if page(phys).mapping.load(Ordering::Acquire) == m.key() && folio_private(phys).is_some() {
+        if page(phys).mapping_key() == m.key() && folio_private(phys).is_some() {
             folio_invalidate(m, locked.as_lock(), off, PAGE_SIZE - off);
         }
     }

@@ -35,8 +35,7 @@ use crate::fs::inode::{Inode, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::mm::PhysAddr;
 use crate::mm::alloc::page::{
-    Folio, FolioLock, LockedFolio, PG_ANON, PG_DIRTY, PG_LOCKED, PG_PRIVATE, PG_SLAB,
-    PG_SWAPBACKED, PG_UPTODATE, PG_WRITEBACK, Page, PageGuard, phys_to_page,
+    Folio, FolioLock, LockedFolio, Page, PageFlags, PageGuard, phys_to_page,
 };
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::mm::vma::anon_vma::AnonVma;
@@ -427,12 +426,12 @@ pub fn nr_dirty() -> u64 {
 /// Set the page's dirty bit; true if it was set already (Linux
 /// folio_test_set_dirty)
 pub fn test_set_page_dirty(phys: u64) -> bool {
-    page(phys).flags.fetch_or(PG_DIRTY, Ordering::AcqRel) & PG_DIRTY != 0
+    page(phys).test_and_set_flag(PageFlags::DIRTY)
 }
 
 /// The page's dirty bit (Linux folio_test_dirty)
 pub fn page_dirty(phys: u64) -> bool {
-    page(phys).flags.load(Ordering::Acquire) & PG_DIRTY != 0
+    page(phys).is_dirty()
 }
 
 /// A page of `m` just got its dirty bit: count it and set its DIRTY
@@ -440,13 +439,13 @@ pub fn page_dirty(phys: u64) -> bool {
 /// i_pages lock)
 pub fn account_dirtied(m: &AddressSpace, phys: u64) {
     let pg = page(phys);
-    if pg.mapping.load(Ordering::Acquire) != m.key() {
+    if pg.mapping_key() != m.key() {
         return;
     }
     let mut pages = m.i_pages.lock();
-    if pg.mapping.load(Ordering::Acquire) == m.key() {
+    if pg.mapping_key() == m.key() {
         count_dirty(1);
-        pages.set_mark(pg.index.load(Ordering::Relaxed), MARK_DIRTY);
+        pages.set_mark(pg.index(), MARK_DIRTY);
     }
 }
 
@@ -454,14 +453,14 @@ pub fn account_dirtied(m: &AddressSpace, phys: u64) {
 /// any more (Linux folio_cancel_dirty)
 pub fn cancel_dirty(m: &AddressSpace, phys: u64) {
     let pg = page(phys);
-    if pg.mapping.load(Ordering::Acquire) == m.key() {
+    if pg.mapping_key() == m.key() {
         test_clear_dirty(pg);
     }
 }
 
 /// Clear the page's dirty bit; true (and uncounted) if it was set
 pub(super) fn test_clear_dirty(pg: &Page) -> bool {
-    let was = pg.flags.fetch_and(!PG_DIRTY, Ordering::AcqRel) & PG_DIRTY != 0;
+    let was = pg.test_and_clear_flag(PageFlags::DIRTY);
     if was {
         count_dirty(-1);
     }
@@ -474,63 +473,60 @@ pub(super) fn page(phys: u64) -> &'static Page {
 
 /// The page is uptodate (Linux folio_test_uptodate)
 pub fn uptodate(phys: u64) -> bool {
-    page(phys).flags.load(Ordering::Acquire) & PG_UPTODATE != 0
+    page(phys).is_uptodate()
 }
 
 /// Mark the (locked) page uptodate (Linux folio_mark_uptodate): its
 /// data is published before the flag
 pub fn set_uptodate(phys: u64) {
-    page(phys).flags.fetch_or(PG_UPTODATE, Ordering::Release);
+    page(phys).set_flag(PageFlags::UPTODATE);
 }
 
 /// The page's private data, if it has some (Linux folio_get_private
 /// under folio_test_private)
 pub fn folio_private(phys: u64) -> Option<u64> {
-    let pg = page(phys);
-    (pg.flags.load(Ordering::Acquire) & PG_PRIVATE != 0).then(|| pg.private.load(Ordering::Acquire))
+    page(phys).private_data()
 }
 
 /// Hang `data` on the locked page, which takes a reference for it
 /// (Linux folio_attach_private)
 pub fn folio_attach_private(phys: u64, data: u64) {
     let pg = page(phys);
-    debug_assert!(pg.flags.load(Ordering::Relaxed) & PG_PRIVATE == 0);
+    debug_assert!(!pg.has_private());
     FRAME_ALLOCATOR.incref(phys);
-    pg.private.store(data, Ordering::Release);
-    pg.flags.fetch_or(PG_PRIVATE, Ordering::Release);
+    pg.attach_private_data(data);
 }
 
 /// Take the locked page's private data off, with its reference (Linux
 /// folio_detach_private); the data
 pub fn folio_detach_private(phys: u64) -> u64 {
     let pg = page(phys);
-    if pg.flags.fetch_and(!PG_PRIVATE, Ordering::AcqRel) & PG_PRIVATE == 0 {
+    let Some(data) = pg.detach_private_data() else {
         return 0;
-    }
-    let data = pg.private.swap(0, Ordering::AcqRel);
+    };
     put_page(phys);
     data
 }
 
 /// The page is under writeback (Linux folio_test_writeback)
 pub fn writeback(phys: u64) -> bool {
-    page(phys).flags.load(Ordering::Acquire) & PG_WRITEBACK != 0
+    page(phys).is_writeback()
 }
 
 /// Set or clear the page's writeback flag (Linux
 /// folio_start_writeback / folio_end_writeback's flag); any context
 pub fn set_writeback(phys: u64, on: bool) {
-    let f = &page(phys).flags;
+    let pg = page(phys);
     if on {
-        f.fetch_or(PG_WRITEBACK, Ordering::Release);
+        pg.set_flag(PageFlags::WRITEBACK);
     } else {
-        f.fetch_and(!PG_WRITEBACK, Ordering::Release);
+        pg.clear_flag(PageFlags::WRITEBACK);
     }
 }
 
 /// Byte offset of the page in its file (Linux folio_pos)
 pub fn folio_pos(phys: u64) -> u64 {
-    page(phys).index.load(Ordering::Relaxed) * PAGE_SIZE as u64
+    page(phys).index() * PAGE_SIZE as u64
 }
 
 /// The page-cache mapping the page is in, if any (Linux
@@ -540,10 +536,10 @@ pub fn folio_pos(phys: u64) -> u64 {
 /// changes the mapping keeps the page from being truncated meanwhile.
 pub fn folio_mapping(phys: u64, _rcu: &crate::sync::rcu::RcuReadGuard) -> Option<&AddressSpace> {
     let pg = page(phys);
-    if pg.flags.load(Ordering::Acquire) & (PG_ANON | PG_SLAB) != 0 {
+    if pg.has_any_flag(PageFlags::ANON | PageFlags::SLAB) {
         return None;
     }
-    let key = pg.mapping.load(Ordering::Acquire);
+    let key = pg.mapping_key();
     if key == 0 || key & 1 != 0 {
         return None;
     }
@@ -641,10 +637,10 @@ fn add(m: &AddressSpace, phys: u64, index: u64) -> Result<(), KernelError> {
 /// The insertion of `add`, its block charged
 fn insert(m: &AddressSpace, phys: u64, index: u64) -> Result<(), KernelError> {
     let pg = page(phys);
-    pg.index.store(index, Ordering::Relaxed);
-    pg.mapping.store(m.key(), Ordering::Release);
+    pg.set_index(index);
+    pg.set_mapping_key(m.key());
     if m.has_flag(AS_SHMEM) {
-        pg.set_flag(PG_SWAPBACKED);
+        pg.set_flag(PageFlags::SWAPBACKED);
     }
     FRAME_ALLOCATOR.incref(phys);
     // Nothing allocated under the spin lock (Linux xas_nomem)
@@ -674,8 +670,8 @@ fn insert(m: &AddressSpace, phys: u64, index: u64) -> Result<(), KernelError> {
             Ok(())
         }
         Err(e) => {
-            pg.mapping.store(0, Ordering::Release);
-            pg.clear_flag(PG_SWAPBACKED);
+            pg.clear_mapping_key();
+            pg.clear_flag(PageFlags::SWAPBACKED);
             put_page(phys);
             Err(e)
         }
@@ -689,7 +685,7 @@ pub fn grab(m: &AddressSpace, index: u64) -> Result<LockedFolio, KernelError> {
         match lookup_entry(m, index) {
             Lookup::Page(folio) => {
                 let locked = folio.lock_owned();
-                if page(locked.phys_u64()).mapping.load(Ordering::Acquire) == m.key() {
+                if page(locked.phys_u64()).mapping_key() == m.key() {
                     return Ok(locked);
                 }
                 // Removed while we waited for the lock (truncate); `locked`
@@ -720,15 +716,16 @@ fn add_new(m: &AddressSpace, index: u64) -> Result<Option<LockedFolio>, KernelEr
     };
     let phys = crate::mm::vma::fault::alloc_user_charged(kind).ok_or(KernelError::OutOfMemory)?;
     let pg = page(phys);
-    pg.flags.fetch_or(PG_LOCKED, Ordering::Acquire);
+    let acquired = pg.try_lock();
+    debug_assert!(acquired, "freshly allocated page already locked");
     match add(m, phys, index) {
         // SAFETY: `phys` is a freshly allocated page-cache frame with our
-        // refcount and `PG_LOCKED` set above before publication in `i_pages`.
+        // refcount and `PageFlags::LOCKED` set above before publication in `i_pages`.
         Ok(()) => Ok(Some(unsafe {
             LockedFolio::from_locked_raw(PhysAddr::new(phys))
         })),
         Err(e) => {
-            pg.flags.fetch_and(!PG_LOCKED, Ordering::Release);
+            pg.unlock();
             put_page(phys);
             match e {
                 KernelError::AlreadyExists => Ok(None),
@@ -793,7 +790,7 @@ fn read_page_major(inode: &Inode, index: u64, major: &mut bool) -> Result<Folio,
             }
         };
         // Truncated from the mapping meanwhile
-        if page(phys).mapping.load(Ordering::Acquire) != m.key() {
+        if page(phys).mapping_key() != m.key() {
             continue;
         }
         // Someone else locked and filled the page in a very small window
@@ -808,15 +805,15 @@ fn read_page_major(inode: &Inode, index: u64, major: &mut bool) -> Result<Folio,
 /// __filemap_remove_folio + the cache's reference)
 pub fn remove(m: &AddressSpace, phys: u64) {
     let pg = page(phys);
-    if pg.mapping.load(Ordering::Acquire) != m.key() {
+    if pg.mapping_key() != m.key() {
         return;
     }
-    let index = pg.index.load(Ordering::Relaxed);
+    let index = pg.index();
     {
         let mut pages = m.i_pages.lock();
         let old = pages.erase(index);
         debug_assert_eq!(old, phys);
-        pg.mapping.store(0, Ordering::Release);
+        pg.clear_mapping_key();
         // Under the i_pages lock (Linux page_cache_delete: nrpages -= nr)
         crate::sync::Sole::sole_add(&m.nrpages, u64::MAX);
     }
@@ -884,10 +881,10 @@ pub fn folio_mark_dirty_lock(phys: u64) {
 /// The caller holds the page's lock as long as the borrow lives.
 pub(super) unsafe fn locked_mapping<'a>(phys: u64) -> Option<&'a AddressSpace> {
     let pg = page(phys);
-    if pg.flags.load(Ordering::Acquire) & (PG_ANON | PG_SLAB) != 0 {
+    if pg.has_any_flag(PageFlags::ANON | PageFlags::SLAB) {
         return None;
     }
-    let key = pg.mapping.load(Ordering::Acquire);
+    let key = pg.mapping_key();
     if key == 0 || key & 1 != 0 {
         return None;
     }
@@ -1024,7 +1021,7 @@ pub fn write_range(inode: &Inode, first: u64, last: u64) -> Result<(), KernelErr
         let folio = unsafe { Folio::from_raw(PhysAddr::new(phys)) };
         let locked = folio.lock_owned();
         let pg = page(phys);
-        if pg.mapping.load(Ordering::Acquire) == m.key() {
+        if pg.mapping_key() == m.key() {
             // Under writeback while it is written (Linux
             // folio_start_writeback): a concurrent write_range of the
             // same pages, which no longer finds it dirty, waits for it
@@ -1125,7 +1122,7 @@ pub fn range_needs_writeback(m: &AddressSpace, start: u64, end: u64) -> bool {
             return false;
         };
         if !xa_is_swap(phys)
-            && (wb || page(phys).flags.load(Ordering::Acquire) & (PG_DIRTY | PG_LOCKED) != 0)
+            && (wb || page(phys).has_any_flag(PageFlags::DIRTY | PageFlags::LOCKED))
         {
             return true;
         }
@@ -1352,7 +1349,7 @@ pub fn grab_nowait(inode: &Inode, at: u64, n: usize) -> Result<LockedFolio, Kern
         .try_lock_owned()
         .map_err(|_| KernelError::WouldBlock)?;
     let phys = locked.phys_u64();
-    if page(phys).mapping.load(Ordering::Acquire) != m.key() || !(whole || uptodate(phys)) {
+    if page(phys).mapping_key() != m.key() || !(whole || uptodate(phys)) {
         return Err(KernelError::WouldBlock);
     }
     if !uptodate(phys) && index * PAGE_SIZE as u64 >= inode.get_size() {
@@ -1449,7 +1446,7 @@ pub fn fault(inode: &Inode, index: u64, major: &mut bool) -> Result<LockedFolio,
     loop {
         let folio = read_page_major(inode, index, major).map_err(err)?;
         let locked = folio.lock_owned();
-        if page(locked.phys_u64()).mapping.load(Ordering::Acquire) != inode.i_mapping().key() {
+        if page(locked.phys_u64()).mapping_key() != inode.i_mapping().key() {
             // Truncated meanwhile; `locked` unlocks and drops its reference.
             drop(locked);
             if past(inode) {
@@ -1515,7 +1512,7 @@ pub fn active_file_referenced(phys: u64) -> bool {
             if m.has_flag(AS_UNEVICTABLE) {
                 true
             } else {
-                let index = pg.index.load(Ordering::Relaxed);
+                let index = pg.index();
                 let (refs, locked, exec) =
                     crate::mm::vma::rmap::folio_referenced_file(m, index, phys);
                 locked || (!m.has_flag(AS_SHMEM) && refs > 0 && exec)
@@ -1549,7 +1546,7 @@ pub fn classify_reclaim_folio(phys: u64, _lock: &FolioLock<'_>) -> ReclaimMappin
     let Some(inode) = host_igrab(m) else {
         return ReclaimMapping::NotReady;
     };
-    let index = page(phys).index.load(Ordering::Relaxed);
+    let index = page(phys).index();
     if is_shmem {
         ReclaimMapping::Shmem { inode, index }
     } else {
@@ -1612,15 +1609,10 @@ pub fn remove_mapping(m: &AddressSpace, phys: u64, index: u64, swap: Option<Swap
 
     let frozen = {
         let mut pages = m.i_pages.lock();
-        let state_ok = pg.mapping.load(Ordering::Acquire) == m.key()
+        let state_ok = pg.mapping_key() == m.key()
             && pages.load(index) == phys
             && (swap.is_some() || (!page_dirty(phys) && !writeback(phys)));
-        if state_ok
-            && pg
-                .refcount
-                .compare_exchange(2, 0, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
+        if state_ok && pg.try_freeze_refcount(2, 0) {
             match swap {
                 Some(e) => {
                     let old = pages.store(index, super::shmem::xa_mk_swap(e), &mut || None);
@@ -1632,7 +1624,7 @@ pub fn remove_mapping(m: &AddressSpace, phys: u64, index: u64, swap: Option<Swap
                     debug_assert_eq!(old, phys);
                 }
             }
-            pg.mapping.store(0, Ordering::Release);
+            pg.clear_mapping_key();
             crate::sync::Sole::sole_add(&m.nrpages, u64::MAX);
             true
         } else {

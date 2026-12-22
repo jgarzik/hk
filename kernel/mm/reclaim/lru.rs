@@ -24,7 +24,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::FRAME_ALLOCATOR;
-use crate::mm::alloc::page::{PG_ACTIVE, PG_LRU, PG_LRU_ANON, Page, pfn_to_page, phys_to_page};
+use crate::mm::alloc::page::{Page, pfn_to_page, phys_to_page};
 use crate::mm::alloc::pgdat::{NR_ZONES, ZoneType};
 use crate::sync::IrqSpinlock;
 
@@ -80,10 +80,7 @@ fn is_anon_lru(pg: &Page) -> bool {
 }
 
 fn list_of(pg: &Page) -> Lru {
-    match (
-        pg.flags.load(Ordering::Relaxed) & PG_LRU_ANON != 0,
-        pg.is_active(),
-    ) {
+    match (pg.as_lru().is_lru_anon(), pg.is_active()) {
         (true, true) => Lru::ActiveAnon,
         (true, false) => Lru::InactiveAnon,
         (false, true) => Lru::ActiveFile,
@@ -105,36 +102,26 @@ impl Lruvec {
     /// Link `pfn` at the head (or tail) of list `l` (Linux
     /// lruvec_add_folio), lock held
     fn add(&self, ls: &mut Lists, pfn: u64, l: Lru, tail: bool) {
-        let pg = page(pfn);
+        let lru = page(pfn).as_lru();
         let i = l as usize;
         if tail {
-            pg.next.store(0, Ordering::Relaxed);
-            pg.prev.store(ls.tail[i], Ordering::Relaxed);
+            lru.set_next(0);
+            lru.set_prev(ls.tail[i]);
             match ls.tail[i] {
                 0 => ls.head[i] = pfn + 1,
-                t => page(t - 1).next.store(pfn + 1, Ordering::Relaxed),
+                t => page(t - 1).as_lru().set_next(pfn + 1),
             }
             ls.tail[i] = pfn + 1;
         } else {
-            pg.prev.store(0, Ordering::Relaxed);
-            pg.next.store(ls.head[i], Ordering::Relaxed);
+            lru.set_prev(0);
+            lru.set_next(ls.head[i]);
             match ls.head[i] {
                 0 => ls.tail[i] = pfn + 1,
-                h => page(h - 1).prev.store(pfn + 1, Ordering::Relaxed),
+                h => page(h - 1).as_lru().set_prev(pfn + 1),
             }
             ls.head[i] = pfn + 1;
         }
-        pg.set_flag(PG_LRU);
-        if l.is_anon() {
-            pg.set_flag(PG_LRU_ANON);
-        } else {
-            pg.clear_flag(PG_LRU_ANON);
-        }
-        if l.is_active() {
-            pg.set_flag(PG_ACTIVE);
-        } else {
-            pg.clear_flag(PG_ACTIVE);
-        }
+        lru.mark_on_lru(l.is_anon(), l.is_active());
         // Under `self.lock`: single writer (Rule 10)
         crate::sync::Sole::sole_add(&self.nr[i][ZoneType::of(pfn) as usize], 1);
     }
@@ -142,22 +129,19 @@ impl Lruvec {
     /// Unlink `pfn` from its list (Linux lruvec_del_folio), lock held
     fn del(&self, ls: &mut Lists, pfn: u64) {
         let pg = page(pfn);
+        let lru = pg.as_lru();
         let i = list_of(pg) as usize;
-        let (next, prev) = (
-            pg.next.load(Ordering::Relaxed),
-            pg.prev.load(Ordering::Relaxed),
-        );
+        let (next, prev) = (lru.next(), lru.prev());
         match prev {
             0 => ls.head[i] = next,
-            p => page(p - 1).next.store(next, Ordering::Relaxed),
+            p => page(p - 1).as_lru().set_next(next),
         }
         match next {
             0 => ls.tail[i] = prev,
-            n => page(n - 1).prev.store(prev, Ordering::Relaxed),
+            n => page(n - 1).as_lru().set_prev(prev),
         }
-        pg.next.store(0, Ordering::Relaxed);
-        pg.prev.store(0, Ordering::Relaxed);
-        pg.clear_flag(PG_LRU | PG_ACTIVE | PG_LRU_ANON);
+        lru.clear_links();
+        lru.clear_lru_flags();
         // Under `self.lock`: single writer (Rule 10)
         crate::sync::Sole::sole_add(&self.nr[i][ZoneType::of(pfn) as usize], usize::MAX);
     }
@@ -237,7 +221,7 @@ pub fn lru_add(phys: u64) {
     let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys)) else {
         return;
     };
-    if pg.is_on_lru() || pg.flags.load(Ordering::Relaxed) & crate::mm::alloc::page::PG_HEAD != 0 {
+    if pg.is_on_lru() || pg.is_head() {
         return;
     }
     if !FRAME_ALLOCATOR.incref(phys) {
@@ -392,7 +376,7 @@ impl Lruvec {
         let mut scanned = 0;
         while cur != 0 && out.len() < limit && scanned < 4 * nr {
             let pfn = cur - 1;
-            cur = page(pfn).prev.load(Ordering::Relaxed);
+            cur = page(pfn).as_lru().prev();
             if ZoneType::of(pfn) > highest {
                 if skip == 0 {
                     break;

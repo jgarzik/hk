@@ -111,13 +111,13 @@ fn compound_counts_on_head() {
     let t = node(0, 2048);
     t.n.free_range(0, 2048);
     let h = t.n.alloc_pages(9, Gfp::KERNEL.with(Gfp::COMP)).unwrap();
-    assert!(t.z().page(h).flags.load(Ordering::Relaxed) & PG_HEAD != 0);
-    assert_eq!(t.z().page(h + 7).private.load(Ordering::Relaxed), h);
+    assert!(t.z().page(h).is_head());
+    assert_eq!(t.z().page(h + 7).as_buddy().compound_head_pfn(), h);
     t.z().get(h);
     assert!(!t.z().put(h));
     assert!(t.z().put(h));
     assert_eq!(t.z().nr_free(), 2048);
-    assert_eq!(t.z().page(h + 7).flags.load(Ordering::Relaxed), 0);
+    assert_eq!(t.z().page(h + 7).flags_relaxed(), PageFlags::empty());
 }
 
 #[test]
@@ -141,10 +141,7 @@ fn saturated_count_is_sticky() {
     let t = node(0, 16);
     t.n.free_range(0, 16);
     let p = t.n.alloc_pages(0, Gfp::KERNEL).unwrap();
-    t.z()
-        .page(p)
-        .refcount
-        .store(u32::MAX - 1, Ordering::Relaxed);
+    t.z().page(p).set_refcount_for_test(u32::MAX - 1);
     assert!(t.z().get(p) && t.z().get(p));
     assert_eq!(t.z().count(p), u32::MAX);
     assert!(!t.z().put(p));
@@ -173,12 +170,9 @@ fn pin_refs() {
     assert!(!t.z().put_n(p, 1024));
     assert_eq!(t.z().count(p), 0);
     let q = t.n.alloc_pages(0, Gfp::KERNEL).unwrap();
-    t.z()
-        .page(q)
-        .refcount
-        .store(u32::MAX / 2, Ordering::Relaxed);
+    t.z().page(q).set_refcount_for_test(u32::MAX / 2);
     assert!(!t.z().get_n(q, 1024));
-    t.z().page(q).refcount.store(1, Ordering::Relaxed);
+    t.z().page(q).set_refcount_for_test(1);
     assert!(t.z().put(q));
 }
 
@@ -218,7 +212,7 @@ fn get_never_revives_a_freed_page() {
                 assert!(got && t.z().put(p));
             } else if t.z().count(p) != 0 {
                 revived += 1;
-                t.z().page(p).refcount.store(0, Ordering::Relaxed);
+                t.z().page(p).set_refcount_for_test(0);
             }
         }
     });

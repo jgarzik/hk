@@ -24,7 +24,7 @@ use super::swapfile::{
     SwapInfo, get_swap_device, swap_count, swap_read_page, swapcache_clear, swapcache_prepare,
 };
 use crate::FRAME_ALLOCATOR;
-use crate::mm::alloc::page::{Folio, LockedFolio, PG_SWAPCACHE, PageGuard, phys_to_page};
+use crate::mm::alloc::page::{Folio, LockedFolio, PageFlags, PageGuard, phys_to_page};
 use crate::mm::vma::fault::VmFault;
 use crate::util::error::KernelError;
 
@@ -40,7 +40,7 @@ pub fn lookup(e: SwapEntry) -> Option<u64> {
 /// The page holds `e` in the swap cache
 fn holds(phys: u64, e: SwapEntry) -> bool {
     phys_to_page(crate::mm::PhysAddr::new(phys))
-        .is_some_and(|pg| pg.is_swapcache() && pg.private.load(Ordering::Relaxed) == e.raw())
+        .is_some_and(|pg| pg.is_swapcache() && pg.swap_private() == e.raw())
 }
 
 /// Put the locked page `phys` in the swap cache for `e`, whose slot
@@ -56,8 +56,8 @@ pub fn add(e: SwapEntry, phys: u64) -> bool {
     if !FRAME_ALLOCATOR.incref(phys) {
         return false;
     }
-    pg.private.store(e.raw(), Ordering::Relaxed);
-    pg.set_flag(PG_SWAPCACHE);
+    pg.set_swap_private(e.raw());
+    pg.set_flag(PageFlags::SWAPCACHE);
     // No index node allocated under the IRQ-safe lock (Linux
     // add_to_swap_cache: xas_nomem with the lock dropped)
     let stored =
@@ -73,8 +73,8 @@ pub fn add(e: SwapEntry, phys: u64) -> bool {
 }
 
 fn unhash(pg: &crate::mm::alloc::page::Page) {
-    pg.clear_flag(PG_SWAPCACHE);
-    pg.private.store(0, Ordering::Relaxed);
+    pg.clear_flag(PageFlags::SWAPCACHE);
+    pg.clear_swap_private();
 }
 
 /// Take the locked page `phys` out of the swap cache of `e` (Linux
@@ -107,11 +107,7 @@ pub fn delete_frozen(e: SwapEntry, phys: u64, expected: u32) -> bool {
     };
     {
         let mut cache = si.cache.lock();
-        if pg
-            .refcount
-            .compare_exchange(expected, 0, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
+        if !pg.try_freeze_refcount(expected, 0) {
             return false;
         }
         cache.erase(e.offset());
@@ -126,7 +122,7 @@ pub fn delete_frozen(e: SwapEntry, phys: u64, expected: u32) -> bool {
 pub fn entry_of(phys: u64) -> Option<SwapEntry> {
     let pg = phys_to_page(crate::mm::PhysAddr::new(phys))?;
     pg.is_swapcache()
-        .then(|| SwapEntry::from_raw(pg.private.load(Ordering::Relaxed)))
+        .then(|| SwapEntry::from_raw(pg.swap_private()))
 }
 
 /// Drop the locked page `phys` from the swap cache if no swap PTE needs
@@ -239,7 +235,7 @@ fn read_new(e: SwapEntry) -> Result<LockedFolio, VmFault> {
     // __read_swap_cache_async): `PG_ANON` is not set until `map_swap_page` runs,
     // so without `PG_SWAPBACKED` this page would land on `InactiveFile`.
     if let Some(pg) = phys_to_page(pa) {
-        pg.set_flag(crate::mm::alloc::page::PG_SWAPBACKED);
+        pg.set_flag(PageFlags::SWAPBACKED);
     }
     crate::mm::reclaim::lru::lru_add(phys);
     Ok(locked)

@@ -500,10 +500,8 @@ fn allocate_pipe_page() -> Option<Arc<PipePage>> {
 
     // User data (Linux GFP_HIGHUSER | __GFP_ACCOUNT): stops at the low
     // watermark like the user pages it was copied from
-    let frame = FRAME_ALLOCATOR.alloc_gfp(crate::mm::alloc::page_alloc::Gfp::HIGHUSER_MOVABLE)?;
-    // SAFETY: freshly allocated, page-aligned, exclusively owned RAM frame.
     let owned =
-        unsafe { crate::mm::alloc::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(frame)) };
+        FRAME_ALLOCATOR.alloc_frame_gfp(crate::mm::alloc::page_alloc::Gfp::HIGHUSER_MOVABLE)?;
     try_arc(PipePage::new(owned)).ok()
 }
 
