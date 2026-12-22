@@ -13,7 +13,8 @@
 //! ## Locking
 //!
 //! `CONSOLE_REGISTRY` is an `IrqSpinlock` leaf beneath `printk::OUTPUT_LOCK`
-//! (order: `OUTPUT_LOCK` -> `PRINTK` -> `CONSOLE_REGISTRY` -> driver `write`).
+//! (order: `OUTPUT_LOCK` -> `kmsg::LOG` / `CONSOLE_REGISTRY` -> driver `write`;
+//! `kmsg::LOG` and `CONSOLE_REGISTRY` are never held simultaneously).
 //! Console I/O (`write`, `flush`, `kick`) always runs after releasing
 //! `CONSOLE_REGISTRY`.
 
@@ -105,7 +106,7 @@ bitflags::bitflags! {
 struct ConsoleEntry {
     console: Option<ConsoleRef>,
     flags: ConsoleFlags,
-    /// Per-console byte sequence cursor in `printk`'s ring buffer (Linux `con->seq`)
+    /// Per-console record sequence cursor in `kmsg::LOG` (Linux `con->seq`)
     seq: u64,
     /// True while `register_console` is replaying `CON_PRINTBUFFER` in chunks.
     /// Live `console_write_at` skips replaying entries so live writes never
@@ -260,9 +261,9 @@ impl ConsoleRegistry {
         }
 
         let init_seq = if flags.contains(ConsoleFlags::PRINTBUFFER) {
-            // Start at 0 so the first `read_ring_line_from` detects ring overflow
-            // (`0 < oldest_seq`) and emits the overflow notice before clamping
-            // to `oldest_seq`.
+            // Start at 0 so the first `kmsg::read_console_record` detects ring
+            // overflow (`0 < first_seq`) and emits the overflow notice before
+            // clamping to `first_seq`.
             0
         } else {
             next_seq
@@ -439,7 +440,9 @@ impl ConsoleRegistry {
             if entry.flags.contains(ConsoleFlags::ENABLED)
                 && (!entry.replaying || include_replaying)
             {
-                entry.seq = next_seq;
+                if next_seq > entry.seq {
+                    entry.seq = next_seq;
+                }
                 snapshot[i] = entry.console.clone();
             }
         }
@@ -450,11 +453,13 @@ impl ConsoleRegistry {
 /// Global console registry
 static CONSOLE_REGISTRY: IrqSpinlock<ConsoleRegistry> = IrqSpinlock::new(ConsoleRegistry::new());
 
-/// Maximum bytes replayed per `OUTPUT_LOCK` hold (at most one line)
-const REPLAY_CHUNK_BYTES: usize = 128;
+/// Upper bound on bytes replayed in one `register_console` call before snapping
+/// to `kmsg::next_seq`, preventing livelock under a continuous concurrent
+/// printk flood.
+const REPLAY_MAX_BYTES: usize = crate::kmsg::LOG_BUF_LEN * 4;
 
-/// Replay missed `printk` ring bytes to `console` one line/chunk at a time,
-/// releasing `OUTPUT_LOCK` (and re-enabling IRQs) between chunks so slow
+/// Replay missed records from `kmsg::LOG` to `console` one record at a time,
+/// releasing `OUTPUT_LOCK` (and re-enabling IRQs) between records so slow
 /// consoles (e.g. 115200 baud UART, WC framebuffer scroll) cannot starve timer
 /// ticks, IPIs, or other CPUs' `printk` calls.
 fn replay_console(console: &ConsoleRef, replay_gen: u64) {
@@ -465,10 +470,13 @@ fn replay_console(console: &ConsoleRef, replay_gen: u64) {
 
     let drv = console.as_driver();
     let mut replayed_bytes = 0usize;
-    let mut chunk = [0u8; REPLAY_CHUNK_BYTES];
+    let mut hint: Option<(u64, usize)> = None;
 
     loop {
-        let step = crate::printk::with_output_lock(|| {
+        if crate::printk::oops_in_progress() {
+            break;
+        }
+        let step = crate::printk::with_output_lock_buf(|line_buf| {
             let Some(mut seq) = CONSOLE_REGISTRY
                 .lock()
                 .replay_cursor(drv.name(), replay_gen)
@@ -476,8 +484,9 @@ fn replay_console(console: &ConsoleRef, replay_gen: u64) {
                 return Step::Done;
             };
 
-            if replayed_bytes >= crate::printk::REPLAY_MAX_BYTES {
-                let cur = crate::printk::next_seq();
+            let oops = crate::printk::oops_in_progress();
+            if replayed_bytes >= REPLAY_MAX_BYTES {
+                let cur = crate::kmsg::next_seq(oops).unwrap_or(seq);
                 drv.write(b"\n*** printk replay throttled - some messages skipped ***\n");
                 CONSOLE_REGISTRY
                     .lock()
@@ -485,20 +494,21 @@ fn replay_console(console: &ConsoleRef, replay_gen: u64) {
                 return Step::Done;
             }
 
-            let (n, dropped) = crate::printk::read_ring_line_from(&mut seq, &mut chunk);
+            let (rec, dropped) =
+                crate::kmsg::read_console_record(&mut seq, &mut hint, line_buf, oops);
             if dropped {
                 drv.write(b"\n*** printk buffer overflow - some messages lost ***\n");
             }
-            if n == 0 {
+            let Some(n) = rec else {
                 // Caught up atomically under OUTPUT_LOCK: clear `replaying`
                 // so the very next live `printk` delivers straight to `console`.
                 CONSOLE_REGISTRY
                     .lock()
                     .advance_replay(drv.name(), replay_gen, seq, true);
                 return Step::Done;
-            }
+            };
 
-            drv.write(&chunk[..n]);
+            drv.write(&line_buf[..n]);
             if CONSOLE_REGISTRY
                 .lock()
                 .advance_replay(drv.name(), replay_gen, seq, false)
@@ -513,7 +523,7 @@ fn replay_console(console: &ConsoleRef, replay_gen: u64) {
             Some(Step::More(n)) => {
                 replayed_bytes += n;
                 // OUTPUT_LOCK is dropped and IRQs are restored; give pending
-                // interrupts and other CPUs a window before the next chunk.
+                // interrupts and other CPUs a window before the next record.
                 core::hint::spin_loop();
                 #[cfg(not(test))]
                 if crate::task::sched::can_sleep()
@@ -533,7 +543,7 @@ fn register_console_ref(console: ConsoleRef, flags: ConsoleFlags) -> bool {
     let keep = cmdline::keep_bootcon();
 
     let (outcome, removed_boots) = crate::printk::with_output_lock(|| {
-        let next_seq = crate::printk::next_seq();
+        let next_seq = crate::kmsg::next_seq(crate::printk::oops_in_progress()).unwrap_or(0);
         let outcome =
             CONSOLE_REGISTRY
                 .lock()
@@ -705,6 +715,28 @@ pub(crate) fn console_write_at(data: &[u8], next_seq: u64) {
             return;
         }
         registry.snapshot_and_advance(next_seq, oops)
+    };
+
+    for console in snapshot.iter().flatten() {
+        console.as_driver().write(data);
+    }
+}
+
+/// Panic-path raw write when `kmsg::LOG` could not be locked: emits directly
+/// to enabled consoles without mutating `seq`, falling back to direct early
+/// UART + `panic_flush` if `CONSOLE_REGISTRY` is contended or empty.
+pub(crate) fn console_write_oops_raw(data: &[u8]) {
+    let snapshot = {
+        let Some(registry) = CONSOLE_REGISTRY.try_lock() else {
+            CurrentArch::early_write(data);
+            panic_flush(data);
+            return;
+        };
+        if !registry.has_console() {
+            CurrentArch::early_write(data);
+            return;
+        }
+        registry.enabled_consoles_snapshot()
     };
 
     for console in snapshot.iter().flatten() {

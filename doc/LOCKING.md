@@ -878,13 +878,13 @@ Timekeeping (3.5):
     clock_settime, init; readers are lockless seqlock retries)
 
 Printk locks (ALL IRQ-safe - can be acquired from interrupt context):
-    OUTPUT_LOCK (IrqSpinlock, held for entire message)
+    OUTPUT_LOCK (IrqSpinlock, held for entire message / replay record)
         ↓
-    kmsg LOG (IrqSpinlock leaf, the record log; taken and released
-              before PRINTK)
-    PRINTK (IrqSpinlock, ring buffer)
-        ↓
-    CONSOLE_REGISTRY (IrqSpinlock, console dispatch)
+    kmsg LOG (IrqSpinlock leaf, single structured record ring; released
+              before CONSOLE_REGISTRY and console I/O)
+    CONSOLE_REGISTRY (IrqSpinlock leaf, console dispatch and per-console
+                      `seq` cursors; released before console I/O; never
+                      held simultaneously with LOG)
 
 /dev/kmsg (kmsg.rs):
     KmsgUser.cur (spin, per open; never held across a wait or the
@@ -5055,41 +5055,48 @@ raw samples (Linux do_notify_parent).
 
 ### 3.6 Kernel Logging (printk)
 
-**Location:** `printk.rs`, `console.rs`
+**Location:** `printk.rs`, `kmsg.rs`, `console.rs`
 
-The printk subsystem uses IRQ-safe locks to ensure SMP-safe message output
-while avoiding deadlocks in interrupt context:
+The printk subsystem uses IRQ-safe locks and a single statically-allocated
+structured record ring (`kmsg::LOG`, shared by consoles, `/dev/kmsg`, and
+`syslog(2)`) to ensure SMP-safe message output while avoiding deadlocks in
+interrupt context:
 
 ```rust
-/// Serializes console/serial writes and stages formatted lines (IRQ-safe)
+/// Serializes console/serial writes and stages/formats lines (IRQ-safe)
 static OUTPUT_LOCK: IrqSpinlock<LineBuf> = IrqSpinlock::new(LineBuf::new());
 
-/// Protects the ring buffer state (IRQ-safe)
-static PRINTK: IrqSpinlock<PrintkState> = IrqSpinlock::new(PrintkState::new());
+/// Single structured kernel log record ring (IRQ-safe leaf, static BSS)
+static LOG: IrqSpinlock<Log> = IrqSpinlock::new(...);
 
-/// Console driver registry (IRQ-safe)
+/// Console driver registry and per-console record cursors (IRQ-safe leaf)
 static CONSOLE_REGISTRY: IrqSpinlock<ConsoleRegistry> = IrqSpinlock::new(...);
 ```
 
 **Locking Hierarchy:**
 ```
-1. OUTPUT_LOCK (held for entire message, including newline) - IrqSpinlock
+1. OUTPUT_LOCK (held for entire message, /dev/kmsg emit, or replay record) - IrqSpinlock
    ↓
-2. PRINTK (held briefly for ring buffer write) - IrqSpinlock
+2. kmsg::LOG (brief record append/read, released before CONSOLE_REGISTRY & I/O) - IrqSpinlock leaf
    ↓
-3. CONSOLE_REGISTRY (console_write's snapshot of the enabled consoles) - IrqSpinlock
+3. CONSOLE_REGISTRY (snapshot of enabled consoles & `seq` cursor update) - IrqSpinlock leaf
+   ↓
+4. Console driver `write()` (e.g., `UartPort.xmit`)
 ```
 
-**The record log** (`kmsg.rs`): `LOG` (IrqSpinlock) holds the
-records that /dev/kmsg and syslog(2) read. printk adds each complete
-line under OUTPUT_LOCK (try_lock while panicking); a /dev/kmsg write
-adds its record under `LOG` alone, then writes the console under
-OUTPUT_LOCK. Nothing allocates under `LOG`: readers size their
-buffers before taking it, and syslog reads copy the ring out (one
-memcpy) and format after releasing it. printk may run with run-queue locks held,
-so it never wakes readers itself: it sets `WAKE_PENDING`, and the
-scheduler tick (no locks held) wakes them (Linux defers the klogd
-wakeup through irq_work).
+**The single record log** (`kmsg.rs`): `LOG` (IrqSpinlock leaf) is the
+sole kernel log ring buffer, shared by consoles, `/dev/kmsg`, and
+`syslog(2)`. It is statically allocated (zero heap allocation, usable
+from the very first `printk!` before heap init). Both `printk` and
+`/dev/kmsg` writes append records under `OUTPUT_LOCK -> LOG` (using
+`try_lock` during an oops) and then emit the completed records to
+enabled consoles after dropping `LOG`. Nothing allocates under `LOG`:
+readers size their buffers before taking it, `printk` / `replay_console`
+reuse `OUTPUT_LOCK`'s static `LineBuf`, and `syslog(2)` reads copy the
+ring out (one memcpy) and format after releasing it. `printk` may run
+with run-queue locks held, so it never wakes readers itself: it sets
+`WAKE_PENDING`, and the scheduler tick (no locks held) wakes them (Linux
+defers the klogd wakeup through irq_work).
 
 **Rate limits** (`util/ratelimit.rs`, Linux lib/ratelimit.c): a
 `RatelimitState` (a caller's static: `buffer_io_error`,
@@ -5115,9 +5122,9 @@ Using `IrqSpinlock` (like Linux's `raw_spin_lock_irqsave()`) ensures:
 **Lock Separation:**
 
 The three-lock design serves different purposes:
-- `OUTPUT_LOCK`: Ensures entire formatted messages are written atomically
-- `PRINTK`: Protects the ring buffer data structure
-- `CONSOLE_REGISTRY`: Protects the list of registered consoles
+- `OUTPUT_LOCK`: Ensures entire formatted messages and console replays are serialized atomically
+- `kmsg::LOG`: Protects the single structured record ring buffer
+- `CONSOLE_REGISTRY`: Protects the list of registered consoles and per-console `seq` cursors
 
 This separation allows:
 1. Buffering to proceed while another CPU writes to console
@@ -5183,9 +5190,10 @@ holds `OUTPUT_LOCK`. The printk subsystem handles this with:
 
 ```rust
 // In PrintkWriter::write_str() during panic:
-if self._guard.is_some() {
-    printk_write_locked(s.as_bytes());  // Normal path
+if let Some(ref mut g) = self.guard {
+    g.push(s.as_bytes());               // Normal path (stages under OUTPUT_LOCK)
 } else {
+    let _ = crate::kmsg::log_text(s.as_bytes(), true);
     direct_serial_write(s.as_bytes());  // Panic fallback
 }
 ```
@@ -5199,14 +5207,14 @@ with `CONSOLE_REGISTRY` dropped; the tty console's write waits until the
 transmitter is empty before it returns (Linux `serial8250_console_write`,
 `pl011_console_write`), so nothing else needs to flush a console: the idle
 loop never touches one. `console::register_console()` and `console::unregister_console()` likewise run
-under `OUTPUT_LOCK` (via `printk::with_output_lock`), taking `PRINTK` and
-`CONSOLE_REGISTRY` briefly and dropping both before console I/O. For
-`CON_PRINTBUFFER` replay, `register_console()` marks the entry `replaying`
+under `OUTPUT_LOCK` (via `printk::with_output_lock`), taking `kmsg::LOG` and
+`CONSOLE_REGISTRY` briefly (never simultaneously) and dropping both before console I/O. For
+`CON_PRINTBUFFER` replay, `register_console()` initializes `entry.seq = 0` and marks the entry `replaying`
 under `OUTPUT_LOCK` (so concurrent live `console_write_at()` skips it and does
 not interleave or overwrite its cursor), releases `OUTPUT_LOCK`, and then
-replays one line/chunk (up to 128 bytes) per `OUTPUT_LOCK` acquisition,
+replays one structured record per `OUTPUT_LOCK` acquisition (using `OUTPUT_LOCK`'s static `LineBuf`),
 re-enabling IRQs and calling `cond_resched()` (when in schedulable context)
-between chunks until caught up atomically under `OUTPUT_LOCK`; `tty::console_active_changed()`
+between records until caught up atomically under `OUTPUT_LOCK`; `tty::console_active_changed()`
 runs after `OUTPUT_LOCK` is released.
 
 A console whose output a thread sends (the USB serial console, 3.10)
@@ -5231,8 +5239,8 @@ pub(crate) fn console_write_at(data: &[u8], next_seq: u64) {
 }
 ```
 
-The lock order (OUTPUT_LOCK → PRINTK → CONSOLE_REGISTRY → driver `write`) is
-maintained throughout, and `PRINTK` and `CONSOLE_REGISTRY` are never held
+The lock order (OUTPUT_LOCK → kmsg::LOG / CONSOLE_REGISTRY → driver `write`) is
+maintained throughout, and `kmsg::LOG` and `CONSOLE_REGISTRY` are never held
 simultaneously or across console I/O.
 
 **Console Flags (Linux CON_* Pattern):**
@@ -5686,9 +5694,9 @@ context. Per-TTY locks use Mutex and are accessed from process context only.
 
 | Variable | Location | Type | Purpose |
 |----------|----------|------|---------|
-| `OUTPUT_LOCK` | `printk.rs` | `IrqSpinlock<LineBuf>` | Serializes all console writes across CPUs and stages formatted lines |
-| `PRINTK` | `printk.rs` | `IrqSpinlock<PrintkState>` | Protects ring buffer state |
-| `CONSOLE_REGISTRY` | `console.rs` | `IrqSpinlock<ConsoleRegistry>` | Protects console driver list |
+| `OUTPUT_LOCK` | `printk.rs` | `IrqSpinlock<LineBuf>` | Serializes all console writes across CPUs and stages/formats lines |
+| `LOG` | `kmsg.rs` | `IrqSpinlock<Log>` | Single structured kernel log record ring shared by consoles, `/dev/kmsg`, and `syslog(2)` |
+| `CONSOLE_REGISTRY` | `console.rs` | `IrqSpinlock<ConsoleRegistry>` | Protects console driver list and per-console `seq` cursors |
 | `UartPort.cfg` (8250 `SerialTty`, PL011) | `tty/serial_core.rs` | spin `Mutex<UartCfg>`, thread context | What TIOCSSERIAL changes of a port (Linux uart_port's irq, flags, uartclk, custom_divisor, fifosize under port->mutex): taken under the tty's `port` mutex by TIOC[GS]SERIAL, alone by probe (the interrupt number). A leaf |
 | `UartPort.xmit` (8250 `SerialTty`, PL011) | `tty/serial_core.rs` | `IrqSpinlock<Xmit>` | A UART's port lock (Linux uart_port.lock) and its transmit buffer (4 KiB, Linux xmit_fifo). A tty write (under the tty's `write_lock`, or N_TTY echo from flip work) copies into it and starts the transmitter under it (Linux uart_write); the TX interrupt (8250 THRE, PL011 TXIS) or, for a port without one, its HARD poll timer refills the transmitter under it (Linux serial8250_tx_chars, pl011_tx_chars, serial8250_timeout); the driver's interrupt-enable shadow (8250 IER, PL011 IMSC), the stopped flag (Linux tty->flow.stopped as uart_tx_stopped reads it; uart_stop, uart_start) and the pending flow control character (Linux x_char, uart_send_xchar) change under it. A console write holds it for the whole message (under `OUTPUT_LOCK`, any context; only tried during an oops, as Linux), so console output never interleaves with a tty write's bytes. Order: -> the timer wheel lock (arming the poll timer); nothing else. Writers are woken (`Tty.write_wait`) after it is released: a wakeup takes run-queue locks, and printk, so the console write, may run under one; the interrupt handler reads input (the flip buffer) before taking it |
 
@@ -5821,11 +5829,11 @@ change in between; the pid lookup (under RCU) comes before TASKLIST.
 #### Lock Ordering
 
 ```
-OUTPUT_LOCK (IrqSpinlock, held for entire formatted message)
+OUTPUT_LOCK (IrqSpinlock, held for entire formatted message / replay record)
     ↓
-PRINTK (IrqSpinlock, ring buffer, brief hold during write)
+kmsg::LOG (IrqSpinlock leaf, single record ring, brief hold during append/read)
     ↓
-CONSOLE_REGISTRY (IrqSpinlock, console dispatch to drivers)
+CONSOLE_REGISTRY (IrqSpinlock leaf, console dispatch and per-console `seq` cursors)
     ↓
 Per-TTY spin locks (termios, ctrl) - independent between TTYs
 ```
@@ -5848,8 +5856,9 @@ holds `OUTPUT_LOCK` or `CONSOLE_SEM`. The printk subsystem handles this with:
 ```rust
 // In PrintkWriter::write_str() during panic:
 if let Some(ref mut g) = self.guard {
-    g.push(s.as_bytes(), printk_write_locked);  // Normal path with lock
+    g.push(s.as_bytes());                        // Normal path with lock
 } else {
+    let _ = crate::kmsg::log_text(s.as_bytes(), true);
     direct_serial_write(s.as_bytes());           // Panic fallback, no lock
     if OOPS_IN_PROGRESS.load(Ordering::Acquire) {
         crate::console::panic_flush(s.as_bytes()); // Try-lock registered screen flush
@@ -7073,7 +7082,7 @@ this is the interrupt-safety invariant:
 With `make check LOCKDEP=1` (1.5) every tracked spin lock taken in an
 interrupt handler is reported (`LOCKDEP:FAIL ... in interrupt context`).
 
-Note: `OUTPUT_LOCK`, `PRINTK`, and `CONSOLE_REGISTRY` are now `IrqSpinlock` and
+Note: `OUTPUT_LOCK`, `kmsg::LOG`, and `CONSOLE_REGISTRY` are now `IrqSpinlock` and
 CAN be safely acquired from interrupt context. See Section 3.6.
 
 **Invariant**: Code running with interrupts enabled that acquires any of these

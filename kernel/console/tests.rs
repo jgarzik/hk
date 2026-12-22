@@ -316,3 +316,131 @@ fn dynamic_console_arc_unregister_returns_ref() {
     drop(removed);
     assert_eq!(Arc::strong_count(&dyn_con), 1);
 }
+
+#[test]
+fn replay_structured_records_from_seq_zero_and_wraparound() {
+    use crate::kmsg::{CONSOLE_LINE_MAX, LogBuf, format_console};
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+
+    struct CaptureCon {
+        name: &'static str,
+        out: crate::sync::Spinlock<Vec<u8>>,
+    }
+    impl ConsoleDriver for CaptureCon {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn write(&self, data: &[u8]) {
+            self.out.lock().extend_from_slice(data);
+        }
+    }
+
+    // Populate a single structured record ring before console registration
+    let mut ring = Box::new(LogBuf::new());
+    ring.push(4, 10, b"boot line 0");
+    ring.push(6, 20, b"boot line 1");
+
+    let mut reg = ConsoleRegistry::new();
+    let con = Arc::new(CaptureCon {
+        name: "ttyS0",
+        out: crate::sync::Spinlock::new(Vec::new()),
+    });
+    let r = reg.register(
+        ConsoleRef::Dynamic(con.clone()),
+        ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER,
+        ConsoleMatch::NoPreference,
+        ring.next_seq(),
+        false,
+    );
+    let gen1 = r.replay_gen.expect("should replay from seq 0");
+    assert_eq!(reg.replay_cursor("ttyS0", gen1), Some(0));
+
+    // Step 1: replay record 0
+    let mut hint = None;
+    let mut line = [0u8; CONSOLE_LINE_MAX];
+    let mut seq = reg.replay_cursor("ttyS0", gen1).unwrap();
+    let (rec0, d0) = ring.read_seq(&mut seq, &mut hint);
+    assert!(!d0);
+    let n0 = format_console(&rec0.unwrap(), &mut line);
+    con.write(&line[..n0]);
+    assert!(reg.advance_replay("ttyS0", gen1, seq, false));
+
+    // Concurrent live write arrives mid-replay (record 2): replaying console
+    // is skipped so live output does not interleave or duplicate.
+    ring.push(4, 30, b"live line 2");
+    let live_snap = reg.snapshot_and_advance(ring.next_seq(), false);
+    assert!(live_snap[0].is_none());
+
+    // Finish replaying remaining records (1 and 2) until caught up
+    loop {
+        let mut seq = reg.replay_cursor("ttyS0", gen1).unwrap();
+        let (rec, dropped) = ring.read_seq(&mut seq, &mut hint);
+        assert!(!dropped);
+        let Some(rec) = rec else {
+            assert!(reg.advance_replay("ttyS0", gen1, seq, true));
+            break;
+        };
+        let n = format_console(&rec, &mut line);
+        con.write(&line[..n]);
+        assert!(reg.advance_replay("ttyS0", gen1, seq, false));
+    }
+
+    // Live record 3 now delivers directly and advances cursor to 4
+    ring.push(4, 40, b"live line 3");
+    let live_snap = reg.snapshot_and_advance(ring.next_seq(), false);
+    assert_eq!(live_snap[0].as_ref().map(|c| c.name()), Some("ttyS0"));
+    let mut live_seq = 3;
+    let mut live_hint = None;
+    let (rec3, _) = ring.read_seq(&mut live_seq, &mut live_hint);
+    let n3 = format_console(&rec3.unwrap(), &mut line);
+    live_snap[0]
+        .as_ref()
+        .unwrap()
+        .as_driver()
+        .write(&line[..n3]);
+
+    assert_eq!(
+        *con.out.lock(),
+        b"boot line 0\nboot line 1\nlive line 2\nlive line 3\n"
+    );
+
+    // Overflow the ring and register a second console with PRINTBUFFER:
+    // its stale cursor 0 clamps cleanly to first_seq with dropped = true.
+    for i in 0..300u64 {
+        let payload = [b'a' + (i % 26) as u8; 800];
+        ring.push(4, 100 + i, &payload);
+    }
+    assert!(ring.first_seq() > 0);
+    let con2 = Arc::new(CaptureCon {
+        name: "vga0",
+        out: crate::sync::Spinlock::new(Vec::new()),
+    });
+    let r2 = reg.register(
+        ConsoleRef::Dynamic(con2.clone()),
+        ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER,
+        ConsoleMatch::NoPreference,
+        ring.next_seq(),
+        false,
+    );
+    let gen2 = r2.replay_gen.expect("vga0 should replay");
+    let mut hint2 = None;
+    let mut saw_dropped = 0usize;
+    let mut replayed_count = 0u64;
+    loop {
+        let mut seq = reg.replay_cursor("vga0", gen2).unwrap();
+        let (rec, dropped) = ring.read_seq(&mut seq, &mut hint2);
+        if dropped {
+            saw_dropped += 1;
+        }
+        let Some(rec) = rec else {
+            assert!(reg.advance_replay("vga0", gen2, seq, true));
+            break;
+        };
+        assert_eq!(rec.seq, ring.first_seq() + replayed_count);
+        replayed_count += 1;
+        assert!(reg.advance_replay("vga0", gen2, seq, false));
+    }
+    assert_eq!(saw_dropped, 1);
+    assert_eq!(replayed_count, ring.next_seq() - ring.first_seq());
+}
