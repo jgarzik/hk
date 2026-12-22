@@ -1513,6 +1513,29 @@ impl TaskLock<'_> {
     }
 }
 
+// Distinct `const fn` constructors for each `Task` spinlock so `#[track_caller]`
+// gives every field its own lockdep class (a macro expansion inside `task_literal!`
+// would otherwise collapse all five locks onto the macro's call site).
+const fn new_task_pi_lock() -> crate::sync::IrqSpinlock<()> {
+    crate::sync::IrqSpinlock::new(())
+}
+
+const fn new_task_keyrings_lock() -> crate::sync::Spinlock<crate::keys::keyring::TaskKeyrings> {
+    crate::sync::Spinlock::new(crate::keys::keyring::TaskKeyrings::new())
+}
+
+const fn new_task_kthread_lock() -> crate::sync::Spinlock<Option<Arc<kthread::KThread>>> {
+    crate::sync::Spinlock::new(None)
+}
+
+const fn new_task_cgroup_lock() -> crate::sync::Spinlock<Option<Arc<crate::cgroup::Cgroup>>> {
+    crate::sync::Spinlock::new(None)
+}
+
+const fn new_task_alloc_lock() -> Spinlock<()> {
+    Spinlock::new(())
+}
+
 /// Exhaustive single-literal `Task` initializer shared by [`Task::alloc`] and
 /// [`Task::boot`], so adding a field to [`Task`] updates ONE struct literal.
 ///
@@ -1563,7 +1586,7 @@ macro_rules! task_literal {
             rx_cpu: AtomicU32::new(u32::MAX),
             se: sched::SchedEntity::new(0),
             started: AtomicBool::new($started),
-            pi_lock: crate::sync::IrqSpinlock::new(()),
+            pi_lock: new_task_pi_lock(),
             tls: AtomicU64::new(0),
             gsbase: AtomicU64::new(0),
             thread: crate::arch::ThreadStruct::new(),
@@ -1576,9 +1599,9 @@ macro_rules! task_literal {
             thp_disable: AtomicBool::new(false),
             private: CurrentCell::new(TaskPrivate::new()),
             sig: crate::sync::InstanceCell::new($sig),
-            keyrings: crate::sync::Spinlock::new(crate::keys::keyring::TaskKeyrings::new()),
-            kthread: crate::sync::Spinlock::new(None),
-            cgroup: crate::sync::Spinlock::new(None),
+            keyrings: new_task_keyrings_lock(),
+            kthread: new_task_kthread_lock(),
+            cgroup: new_task_cgroup_lock(),
             cg_node: crate::util::list::Link::new(),
             task_works: task_work::TaskWorks::new(),
             io_thread: spin::Once::new(),
@@ -1589,7 +1612,7 @@ macro_rules! task_literal {
             cred: $cred,
             cred_override: CredOverride::none(),
             cred_borrows: AtomicU32::new(0),
-            alloc_lock: Spinlock::new(()),
+            alloc_lock: new_task_alloc_lock(),
             mm: OwnCell::new($mm),
             files: OwnCell::new(None),
             fs: OwnCell::new(None),
