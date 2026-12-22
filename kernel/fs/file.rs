@@ -912,6 +912,25 @@ impl File {
         p
     }
 
+    /// Run `f` with the effective I/O offset: `at` for positioned I/O
+    /// (`pread`/`pwrite`, leaving `f_pos` untouched), or the current `f_pos`
+    /// when `at` is `None` (writing the updated `*pos` back on `Ok`).
+    ///
+    /// Callers in the syscall layer already hold `f_pos_lock` when `at` is
+    /// `None`, so this does not re-acquire it.
+    pub fn with_pos<R>(
+        &self,
+        at: Option<u64>,
+        f: impl FnOnce(&mut u64) -> Result<R, KernelError>,
+    ) -> Result<R, KernelError> {
+        let mut pos = at.unwrap_or_else(|| self.get_pos());
+        let r = f(&mut pos)?;
+        if at.is_none() {
+            self.set_pos(pos);
+        }
+        Ok(r)
+    }
+
     /// Drop open-only flags before the file is shared (Linux
     /// do_dentry_open's f_flags strip)
     pub fn clear_flags(&mut self, f: u32) {

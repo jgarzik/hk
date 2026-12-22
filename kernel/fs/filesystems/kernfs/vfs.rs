@@ -441,12 +441,11 @@ impl FileOps for KernfsFops {
         if rw.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
-        let off = at.unwrap_or_else(|| file.get_pos());
-        let n = self.read_at(file, to, off)?;
-        if at.is_none() {
-            file.set_pos(off + n as u64);
-        }
-        Ok(n)
+        file.with_pos(at, |pos| {
+            let n = self.read_at(file, to, *pos)?;
+            *pos += n as u64;
+            Ok(n)
+        })
     }
 
     fn write_iter(
@@ -462,12 +461,11 @@ impl FileOps for KernfsFops {
         if from.is_empty() {
             return Ok(0);
         }
-        let off = at.unwrap_or_else(|| file.get_pos());
-        let n = self.write_any(file, from, off)?;
-        if at.is_none() {
-            file.set_pos(off + n as u64);
-        }
-        Ok(n)
+        file.with_pos(at, |pos| {
+            let n = self.write_any(file, from, *pos)?;
+            *pos += n as u64;
+            Ok(n)
+        })
     }
 
     /// Linux kernfs_fop_llseek: generic_file_llseek (SEEK_END is

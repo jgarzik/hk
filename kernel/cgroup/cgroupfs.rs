@@ -619,16 +619,9 @@ impl FileOps for CgroupfsFileOps {
             return Err(KernelError::OperationNotSupported);
         }
         let content = cgroupfs_content(file)?;
-        let pos = at.unwrap_or_else(|| file.get_pos());
-        let rest = usize::try_from(pos).ok().and_then(|p| content.get(p..));
-        let n = match rest {
-            Some(rest) if !rest.is_empty() => to.copy_to(rest)?,
-            _ => 0,
-        };
-        if at.is_none() {
-            file.advance_pos(n as u64);
-        }
-        Ok(n)
+        file.with_pos(at, |pos| {
+            crate::fs::libfs::simple_read_from_buffer(to, pos, &content)
+        })
     }
 
     /// One write handler call on at most `WRITE_CHUNK` bytes, copied in

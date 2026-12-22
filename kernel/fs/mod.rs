@@ -6,6 +6,7 @@
 // Core VFS objects and path resolution
 pub mod dentry;
 pub mod file;
+pub mod fs_parse;
 pub mod fsstruct;
 pub mod icache;
 pub mod inode;

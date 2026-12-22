@@ -23,15 +23,20 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::fs::KernelError;
-use crate::fs::dentry::{Dentry, DentryOps, DentryRef};
-use crate::fs::file::{DirContext, File, FileOps, RwFlags};
+use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::filesystems::kernfs::sysfs;
-use crate::fs::inode::{Inode, InodeMode, InodeOps, InodeRef};
+use crate::fs::inode::InodeMode;
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::libfs::{self, PinnedFs};
+use crate::fs::libfs::{
+    self, OptSpec, OptVal, PinnedFs, SimpleFileData, SimpleFs, UnknownOptPolicy,
+};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
+
+/// A debugfs file's operations (Linux the file_operations and data
+/// given to debugfs_create_file); backed by [`libfs::SimpleFileOps`].
+pub use crate::fs::libfs::SimpleFileOps as DebugFops;
 
 /// Linux DEBUGFS_MAGIC
 pub const DEBUGFS_MAGIC: u64 = 0x6462_6720;
@@ -39,91 +44,16 @@ pub const DEBUGFS_MAGIC: u64 = 0x6462_6720;
 /// The root's mode without a mode= option (Linux DEBUGFS_DEFAULT_MODE)
 const DEBUGFS_DEFAULT_MODE: u16 = 0o700;
 
-/// A debugfs file's operations (Linux the file_operations and data
-/// given to debugfs_create_file); a read or write moves `pos` as Linux
-/// ->read / ->write move *ppos
-pub trait DebugFops: Send + Sync {
-    /// Read into `to` at `*pos`
-    fn read(&self, to: &mut IovDest<'_>, pos: &mut u64) -> Result<usize, KernelError>;
-
-    /// Write from `from` at `*pos`: the bytes taken
-    fn write(&self, from: &mut IovSource<'_>, pos: &mut u64) -> Result<usize, KernelError>;
-}
-
-/// An inode's debugfs data: a file's operations (Linux i_fop and
-/// i_private); None for a directory
-struct DebugfsInode {
-    fops: Option<Arc<dyn DebugFops>>,
-}
-
-/// The operations of an open file's inode; None for a directory
-fn fops(file: &File) -> Option<Arc<dyn DebugFops>> {
-    let inode = file.get_inode()?;
-    inode.data::<DebugfsInode>()?.fops.clone()
-}
-
-/// Linux simple_dir_inode_operations / the files' default inode
-/// operations
-struct DebugfsIops;
-
-impl InodeOps for DebugfsIops {
-    /// Linux simple_lookup: every entry is in the dcache
-    fn lookup(
-        &self,
-        _dir: &Inode,
-        _name: &[u8],
-        _flags: crate::fs::dentry::LookupBits,
-    ) -> Result<crate::fs::inode::Found, KernelError> {
-        Err(KernelError::NotFound)
-    }
-}
-
-static DEBUGFS_IOPS: DebugfsIops = DebugfsIops;
-
-/// A new inode of `sb` (Linux debugfs_get_inode: the next pseudo inode
-/// number, the times now, owned by root)
-fn new_inode(
-    sb: Option<&Arc<SuperBlock>>,
-    ino: u64,
-    mode: InodeMode,
-    fops: Option<Arc<dyn DebugFops>>,
-) -> Result<InodeRef, KernelError> {
-    let now = crate::time::TIMEKEEPER.current_time();
-    let i = Inode::alloc(
-        Inode::new(ino, mode, 0, 0, 0, now, sb, &DEBUGFS_IOPS).with_fop(&DEBUGFS_FOPS),
-    )?;
-    i.set_data(DebugfsInode { fops })?;
-    // Directory inodes start with 2 links, for "." (Linux inc_nlink)
-    if mode.is_dir() {
-        i.inc_nlink();
-    }
-    Ok(i)
-}
-
 /// The kernel mount's holds (Linux debugfs_mount, debugfs_mount_count)
 static PIN: PinnedFs = PinnedFs::new();
 
-/// Make `name` in `parent` (None: the root) with the kernel mount held
-/// for it, given back if that fails (Linux start_creating,
-/// failed_creating, then __debugfs_create_file / debugfs_create_dir)
-fn create_in(
-    parent: Option<&DentryRef>,
-    name: &[u8],
-    mode: InodeMode,
-    f: Option<Arc<dyn DebugFops>>,
-) -> Result<DentryRef, KernelError> {
-    let m = libfs::simple_pin_fs(&DEBUGFS_TYPE, &PIN)?;
-    let p = parent.cloned().unwrap_or_else(|| m.root.clone());
-    libfs::simple_create(&p, name, |dir| {
-        let ino = crate::fs::filesystems::anon_inodes::get_next_ino();
-        let i = new_inode(dir.superblock(), ino, mode, f)?;
-        if mode.is_dir() {
-            dir.inc_nlink();
-        }
-        Ok(i)
-    })
-    .inspect_err(|_| libfs::simple_release_fs(&PIN))
-}
+static DEBUGFS: SimpleFs = SimpleFs {
+    fs_type: &DEBUGFS_TYPE,
+    pin: &PIN,
+    i_op: &libfs::SIMPLE_INODE_OPS,
+    inherit_owner: false,
+    child_flags: 0,
+};
 
 /// A file `name` with permissions `perm` and operations `f` in `parent`
 /// (None: the root) (Linux debugfs_create_file)
@@ -133,13 +63,13 @@ pub fn create_file(
     parent: Option<&DentryRef>,
     f: Arc<dyn DebugFops>,
 ) -> Result<DentryRef, KernelError> {
-    create_in(parent, name, InodeMode::regular(perm), Some(f))
+    libfs::simple_create_file(&DEBUGFS, name, perm, parent, f)
 }
 
 /// A directory `name` in `parent` (None: the root), mode 0755 (Linux
 /// debugfs_create_dir: S_IFDIR | S_IRWXU | S_IRUGO | S_IXUGO)
 pub fn create_dir(name: &[u8], parent: Option<&DentryRef>) -> Result<DentryRef, KernelError> {
-    create_in(parent, name, InodeMode::directory(0o755), None)
+    libfs::simple_create_dir(&DEBUGFS, name, 0o755, parent)
 }
 
 /// A bool's file: "Y\n" or "N\n"; a write takes kstrtobool's forms
@@ -231,88 +161,6 @@ pub fn create_u32(
     create_file(name, perm, parent, try_arc(DebugU32(v))?)
 }
 
-/// Linux the debugfs files' f_op, and simple_dir_operations for
-/// directories
-struct DebugfsFops;
-
-impl FileOps for DebugfsFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    /// A directory gets its reader's cursor (Linux dcache_dir_open)
-    fn open(&self, file: &File) -> Result<(), KernelError> {
-        match fops(file) {
-            Some(_) => Ok(()),
-            None => libfs::dcache_dir_open(file),
-        }
-    }
-
-    fn release(&self, file: &File) -> Result<(), KernelError> {
-        if fops(file).is_none() {
-            libfs::dcache_dir_close(file);
-        }
-        Ok(())
-    }
-
-    /// Linux dcache_dir_lseek for a directory, default_llseek for a file
-    fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
-        if fops(file).is_none() {
-            return libfs::dcache_dir_lseek(file, offset, whence);
-        }
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        crate::fs::file::generic_llseek(file, inode.get_size(), offset, whence)
-    }
-
-    /// No FMODE_NOWAIT: RWF_NOWAIT is EOPNOTSUPP
-    fn read_iter(
-        &self,
-        file: &File,
-        to: &mut IovDest<'_>,
-        at: Option<u64>,
-        rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        if rw.nowait() {
-            return Err(KernelError::OperationNotSupported);
-        }
-        let f = fops(file).ok_or(KernelError::IsDirectory)?;
-        let mut pos = at.unwrap_or_else(|| file.get_pos());
-        let n = f.read(to, &mut pos)?;
-        if at.is_none() {
-            file.set_pos(pos);
-        }
-        Ok(n)
-    }
-
-    fn write_iter(
-        &self,
-        file: &File,
-        from: &mut IovSource<'_>,
-        at: Option<u64>,
-        rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        if rw.nowait() {
-            return Err(KernelError::OperationNotSupported);
-        }
-        if from.is_empty() {
-            return Ok(0);
-        }
-        let f = fops(file).ok_or(KernelError::IsDirectory)?;
-        let mut pos = at.unwrap_or_else(|| file.get_pos());
-        let n = f.write(from, &mut pos)?;
-        if at.is_none() {
-            file.set_pos(pos);
-        }
-        Ok(n)
-    }
-
-    fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
-        libfs::dcache_readdir(file, ctx)
-    }
-}
-
-static DEBUGFS_FOPS: DebugfsFops = DebugfsFops;
-
 /// The superblock's mount options (Linux debugfs_fs_info: uid, gid,
 /// mode), a spin leaf: replaced by each mount or remount, read by
 /// show_options
@@ -329,30 +177,26 @@ struct DebugOpts {
     mode: Option<u16>,
 }
 
+const OPT_SPECS: &[OptSpec] = &[
+    OptSpec::u32("uid"),
+    OptSpec::u32("gid"),
+    OptSpec::octal_mode("mode"),
+];
+
 /// Linux debugfs_parse_param: uid=, gid=, mode= (octal), source=;
 /// anything else ignored ("traditionally debugfs has ignored all mount
 /// options"), a bad value EINVAL
 fn parse_opts(data: &[u8]) -> Result<DebugOpts, KernelError> {
     let mut o = DebugOpts::default();
-    let num = |v: &[u8], radix: u32| {
-        core::str::from_utf8(v)
-            .ok()
-            .and_then(|s| u32::from_str_radix(s, radix).ok())
-            .ok_or(KernelError::InvalidArgument)
-    };
-    let data = data.split(|&c| c == 0).next().unwrap_or(b"");
-    for w in data.split(|&c| c == b',').filter(|w| !w.is_empty()) {
-        let Some(i) = w.iter().position(|&c| c == b'=') else {
-            continue;
-        };
-        let (k, v) = (&w[..i], &w[i + 1..]);
-        match k {
-            b"uid" => o.uid = Some(num(v, 10)?),
-            b"gid" => o.gid = Some(num(v, 10)?),
-            b"mode" => o.mode = Some((num(v, 8)? & 0o7777) as u16),
-            _ => {}
+    libfs::fs_parse_bytes(data, OPT_SPECS, UnknownOptPolicy::Ignore, |k, v| {
+        match (k, v) {
+            ("uid", OptVal::U32(u)) => o.uid = Some(u),
+            ("gid", OptVal::U32(g)) => o.gid = Some(g),
+            ("mode", OptVal::OctalMode(m)) => o.mode = Some(m),
+            _ => return Err(KernelError::InvalidArgument),
         }
-    }
+        Ok(())
+    })?;
     Ok(o)
 }
 
@@ -412,44 +256,25 @@ impl SuperOps for DebugfsSops {
         let Some((uid, gid, mode)) = sb.fs_info::<FsInfo>().map(|f| *f.0.lock()) else {
             return;
         };
-        let mut s = alloc::string::String::new();
-        if uid != 0 {
-            let _ = write!(s, ",uid={uid}");
-        }
-        if gid != 0 {
-            let _ = write!(s, ",gid={gid}");
-        }
-        if mode != DEBUGFS_DEFAULT_MODE {
-            let _ = write!(s, ",mode={mode:o}");
-        }
-        out.extend_from_slice(s.as_bytes());
+        libfs::simple_show_uid_gid_mode(out, uid, gid, mode, DEBUGFS_DEFAULT_MODE);
     }
 }
 
 static DEBUGFS_SOPS: DebugfsSops = DebugfsSops;
 
-/// Linux debugfs_dops: d_delete always_delete_dentry (no
-/// d_automount: hk has no debugfs automount points)
-static DEBUGFS_DOPS: DentryOps = DentryOps {
-    d_delete: Some(always_delete),
-    ..DentryOps::NONE
-};
-
-fn always_delete(d: &Dentry) -> bool {
-    d.is_negative()
-}
-
 /// Linux debugfs_fill_super: simple_fill_super's root directory (inode
 /// 1), then debugfs_apply_options: the default mode, owned by root
 fn fill_super(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
-    sb.set_d_op(&DEBUGFS_DOPS);
+    sb.set_d_op(&libfs::SIMPLE_DOPS);
     let fsi = FsInfo(Spinlock::new((0, 0, DEBUGFS_DEFAULT_MODE)));
     sb.set_fs_info(crate::fs::superblock::FsInfo::new(try_arc(fsi)?)?);
-    let ri = new_inode(
+    let ri = libfs::simple_new_inode(
         Some(sb),
         1,
         InodeMode::directory(DEBUGFS_DEFAULT_MODE),
-        None,
+        (0, 0),
+        &libfs::SIMPLE_INODE_OPS,
+        SimpleFileData::new(None),
     )?;
     sb.set_root(DentryRef::new(Dentry::new_root(ri, Arc::downgrade(sb)))?);
     Ok(())

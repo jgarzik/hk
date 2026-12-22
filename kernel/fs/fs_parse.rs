@@ -1,0 +1,162 @@
+//! Table-driven mount-option parser (Linux `fs/fs_parser.c`).
+//!
+//! Filesystems declare a static `&[OptSpec]` table describing their accepted
+//! mount parameters and call [`fs_parse`] (or [`fs_parse_bytes`] on raw mount
+//! data) to split comma-separated `key` / `key=val` tokens, skip generic VFS
+//! superblock flag words (`ro`, `rw`, `sync`, ...), parse typed values, and
+//! enforce [`UnknownOptPolicy`].
+
+use crate::fs::KernelError;
+use crate::fs::superblock::sb_flag_word;
+
+/// Expected value kind for a mount option in [`OptSpec`] (Linux `fsparam_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptKind {
+    /// Valueless flag (`key`; rejects `key=val`).
+    Flag,
+    /// Unsigned 32-bit decimal integer (`key=<u32>`).
+    U32,
+    /// Octal permission mode (`key=<octal>`, masked to `0o7777`).
+    OctalMode,
+    /// Arbitrary UTF-8 string value (`key=<str>`).
+    Str,
+}
+
+/// Parsed value delivered to the [`fs_parse`] callback (Linux `struct fs_parse_result`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptVal<'a> {
+    /// Valueless flag.
+    Flag,
+    /// Parsed `u32` decimal integer.
+    U32(u32),
+    /// Parsed octal mode masked to `0o7777`.
+    OctalMode(u16),
+    /// String value after `=`.
+    Str(&'a str),
+}
+
+/// Single entry in a filesystem's mount-option table (Linux `struct fs_parameter_spec`).
+#[derive(Debug, Clone, Copy)]
+pub struct OptSpec {
+    /// Option name matched before `=` (or the whole token for [`OptKind::Flag`]).
+    pub name: &'static str,
+    /// Expected value kind.
+    pub kind: OptKind,
+}
+
+impl OptSpec {
+    /// Valueless flag option (`key`).
+    pub const fn flag(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: OptKind::Flag,
+        }
+    }
+
+    /// Unsigned 32-bit decimal option (`key=<u32>`).
+    pub const fn u32(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: OptKind::U32,
+        }
+    }
+
+    /// Octal permission mode option (`key=<octal>`).
+    pub const fn octal_mode(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: OptKind::OctalMode,
+        }
+    }
+
+    /// String option (`key=<str>`).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "fs_parse string parameter constructor")
+    )]
+    pub const fn str(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: OptKind::Str,
+        }
+    }
+}
+
+/// Policy for tokens not listed in `specs` (and not generic superblock flag
+/// words recognized by [`sb_flag_word`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnknownOptPolicy {
+    /// Return `Err(KernelError::InvalidArgument)` on unknown options (Linux default).
+    Reject,
+    /// Silently ignore unknown options (e.g. `debugfs`).
+    Ignore,
+}
+
+/// Parse a comma-separated mount option string against `specs` (Linux
+/// `vfs_parse_sb_flag` + `fs_parse`).
+///
+/// Stops at the first embedded NUL if present, skips empty segments and
+/// generic superblock flag words (`ro`, `rw`, ...), parses each matched option
+/// according to its [`OptKind`], and invokes `on_opt(name, val)`. Returns
+/// `Err(KernelError::InvalidArgument)` on malformed values, missing/unexpected
+/// `=`, or unknown options under [`UnknownOptPolicy::Reject`].
+pub fn fs_parse<F>(
+    opts: &str,
+    specs: &[OptSpec],
+    unknown: UnknownOptPolicy,
+    mut on_opt: F,
+) -> Result<(), KernelError>
+where
+    F: FnMut(&str, OptVal<'_>) -> Result<(), KernelError>,
+{
+    let opts = opts.split('\0').next().unwrap_or("");
+    for token in opts.split(',').filter(|t| !t.is_empty()) {
+        if sb_flag_word(token.as_bytes()) {
+            continue;
+        }
+        let (key, val) = match token.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (token, None),
+        };
+        let Some(spec) = specs.iter().find(|s| s.name == key) else {
+            match unknown {
+                UnknownOptPolicy::Reject => return Err(KernelError::InvalidArgument),
+                UnknownOptPolicy::Ignore => continue,
+            }
+        };
+        let parsed = match (spec.kind, val) {
+            (OptKind::Flag, None) => OptVal::Flag,
+            (OptKind::Flag, Some(_)) => return Err(KernelError::InvalidArgument),
+            (OptKind::U32, Some(v)) => {
+                let n = v.parse::<u32>().map_err(|_| KernelError::InvalidArgument)?;
+                OptVal::U32(n)
+            }
+            (OptKind::OctalMode, Some(v)) => {
+                let n = u32::from_str_radix(v, 8).map_err(|_| KernelError::InvalidArgument)?;
+                OptVal::OctalMode((n & 0o7777) as u16)
+            }
+            (OptKind::Str, Some(v)) => OptVal::Str(v),
+            (OptKind::U32 | OptKind::OctalMode | OptKind::Str, None) => {
+                return Err(KernelError::InvalidArgument);
+            }
+        };
+        on_opt(key, parsed)?;
+    }
+    Ok(())
+}
+
+/// Convenience wrapper around [`fs_parse`] for raw NUL-terminated mount data
+/// bytes (`SuperOps::remount`, `FsContext::data`).
+pub fn fs_parse_bytes<F>(
+    data: &[u8],
+    specs: &[OptSpec],
+    unknown: UnknownOptPolicy,
+    on_opt: F,
+) -> Result<(), KernelError>
+where
+    F: FnMut(&str, OptVal<'_>) -> Result<(), KernelError>,
+{
+    let raw = data.split(|&c| c == 0).next().unwrap_or(b"");
+    let s = core::str::from_utf8(raw).map_err(|_| KernelError::InvalidArgument)?;
+    fs_parse(s, specs, unknown, on_opt)
+}

@@ -26,11 +26,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::fs::KernelError;
 use crate::fs::chardev::{DevId, major};
-use crate::fs::dentry::{Dentry, DentryOps, DentryRef};
+use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
 use crate::fs::inode::{Inode, InodeMode, InodeOps};
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::libfs;
+use crate::fs::libfs::{self, OptSpec, OptVal, UnknownOptPolicy};
 use crate::fs::mount::MountRef;
 use crate::fs::namei::{LookupFlags, Start, path_lookup};
 use crate::fs::superblock::{
@@ -233,30 +233,25 @@ pub fn pty_unlink(dentry: Option<DentryRef>) {
     }
 }
 
+const OPT_SPECS: &[OptSpec] = &[
+    OptSpec::flag("newinstance"),
+    OptSpec::u32("uid"),
+    OptSpec::u32("gid"),
+    OptSpec::octal_mode("mode"),
+    OptSpec::octal_mode("ptmxmode"),
+    OptSpec::u32("max"),
+];
+
 /// Parse devpts mount options (Linux devpts_parse_param)
 fn parse_opts(data: &[u8], opts: &mut PtsOpts) -> Result<(), KernelError> {
-    let num = |v: &[u8], radix: u32| {
-        core::str::from_utf8(v)
-            .ok()
-            .and_then(|s| u32::from_str_radix(s, radix).ok())
-            .ok_or(KernelError::InvalidArgument)
-    };
-    let data = data.split(|&c| c == 0).next().unwrap_or(b"");
-    for w in data.split(|&c| c == b',').filter(|w| !w.is_empty()) {
-        if w == b"newinstance" || crate::fs::superblock::sb_flag_word(w) {
-            continue;
-        }
-        let (k, v) = match w.iter().position(|&c| c == b'=') {
-            Some(i) => (&w[..i], &w[i + 1..]),
-            None => return Err(KernelError::InvalidArgument),
-        };
-        match k {
-            b"uid" => opts.uid = Some(num(v, 10)?),
-            b"gid" => opts.gid = Some(num(v, 10)?),
-            b"mode" => opts.mode = (num(v, 8)? & 0o777) as u16,
-            b"ptmxmode" => opts.ptmxmode = (num(v, 8)? & 0o777) as u16,
-            b"max" => {
-                let m = num(v, 10)?;
+    libfs::fs_parse_bytes(data, OPT_SPECS, UnknownOptPolicy::Reject, |k, v| {
+        match (k, v) {
+            ("newinstance", OptVal::Flag) => {}
+            ("uid", OptVal::U32(u)) => opts.uid = Some(u),
+            ("gid", OptVal::U32(g)) => opts.gid = Some(g),
+            ("mode", OptVal::OctalMode(m)) => opts.mode = m & 0o777,
+            ("ptmxmode", OptVal::OctalMode(m)) => opts.ptmxmode = m & 0o777,
+            ("max", OptVal::U32(m)) => {
                 if m > PTY_HARD_MAX {
                     return Err(KernelError::InvalidArgument);
                 }
@@ -264,8 +259,8 @@ fn parse_opts(data: &[u8], opts: &mut PtsOpts) -> Result<(), KernelError> {
             }
             _ => return Err(KernelError::InvalidArgument),
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 struct DevptsInodeOps;
@@ -395,13 +390,8 @@ static DEVPTS_INODE_OPS: DevptsInodeOps = DevptsInodeOps;
 static DEVPTS_FILE_OPS: DevptsFileOps = DevptsFileOps;
 static DEVPTS_SUPER_OPS: DevptsSuperOps = DevptsSuperOps;
 
-static DEVPTS_DOPS: DentryOps = DentryOps {
-    d_delete: Some(|d| d.is_negative()),
-    ..DentryOps::NONE
-};
-
 fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
-    sb.set_d_op(&DEVPTS_DOPS);
+    sb.set_d_op(&libfs::SIMPLE_DOPS);
     let mut opts = PtsOpts::default();
     parse_opts(data, &mut opts)?;
 

@@ -104,16 +104,16 @@ impl ProcPid {
     }
 }
 
-/// Inode number for per-PID directories
+/// Inode number for per-PID entries.
 ///
-/// We use a simple scheme: PID * 1000 + offset
-/// - offset 0: /proc/<pid>
-/// - offset 1: /proc/<pid>/ns
-/// - offset 2+: /proc/<pid>/ns/<type>
+/// Layout: `(1 << 62) | (pid << 32) | offset`, placing all per-PID inodes
+/// above dynamically allocated inode numbers:
+/// - offset 0: `/proc/<pid>`
+/// - offset 1: `/proc/<pid>/ns`
+/// - offset 2+: `/proc/<pid>/ns/<type>` and fixed per-PID entries
+/// - `FD_INO + fd`: `/proc/<pid>/fd/<fd>`
+/// - `FDINFO_INO + fd`: `/proc/<pid>/fdinfo/<fd>`
 fn pid_ino(pid: Pid, offset: u64) -> u64 {
-    // Above every allocated inode: a marker bit, the pid, then a 32-bit
-    // offset (fixed entries below 2^24, fd links and fdinfo files at
-    // FD_INO / FDINFO_INO plus the fd)
     (1 << 62) | (pid << 32) | offset
 }
 
@@ -929,12 +929,19 @@ fn gen_version() -> Vec<u8> {
     Vec::from(output.as_bytes())
 }
 
-/// /proc/modules: empty while hk has no loadable modules
 /// /proc/cmdline: the kernel command line (Linux cmdline_proc_show)
 fn gen_cmdline() -> Vec<u8> {
     let mut v = Vec::from(crate::cmdline::saved().as_bytes());
     v.push(b'\n');
     v
+}
+
+/// /proc/cpuinfo: an entry per online CPU, in the architecture's format
+fn gen_cpuinfo() -> Vec<u8> {
+    let cpus: Vec<u32> = crate::smp::active_cpus().iter().collect();
+    let mut out = String::new();
+    crate::arch::show_cpuinfo(&cpus, &mut out);
+    out.into_bytes()
 }
 
 /// Generate /proc/meminfo content (Linux meminfo_proc_show subset:
@@ -945,14 +952,6 @@ fn gen_cmdline() -> Vec<u8> {
 /// plus the clean evictable cache. Writeback is 0 (writes are synchronous). Shmem is
 /// tmpfs's pages (SysV shm and shared anonymous memory included). Slab
 /// is the slab caches' pages.
-/// /proc/cpuinfo: an entry per online CPU, in the architecture's format
-fn gen_cpuinfo() -> Vec<u8> {
-    let cpus: Vec<u32> = crate::smp::active_cpus().iter().collect();
-    let mut out = String::new();
-    crate::arch::show_cpuinfo(&cpus, &mut out);
-    out.into_bytes()
-}
-
 fn gen_meminfo() -> Vec<u8> {
     use alloc::fmt::Write;
     let fa = &crate::FRAME_ALLOCATOR;

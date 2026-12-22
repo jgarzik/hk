@@ -25,7 +25,7 @@ pub use super::xattr::*;
 // RWF flags for preadv2/pwritev2
 // =============================================================================
 
-/// High priority request (hint, accepted but no-op)
+/// High priority request (poll for completion on async polled I/O; ignored on sync I/O)
 pub const RWF_HIPRI: i32 = 0x00000001;
 /// Per-IO O_DSYNC - sync data after write
 pub const RWF_DSYNC: i32 = 0x00000002;

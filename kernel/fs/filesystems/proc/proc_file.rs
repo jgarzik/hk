@@ -135,28 +135,27 @@ impl FileOps for ProcfsFileOps {
         if rw.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
-        let pos = at.unwrap_or_else(|| file.get_pos());
-        // A sysctl read is checked first (Linux proc_sys_call_handler:
-        // sysctl_perm MAY_READ); a numeric one reads only from offset 0
-        // (do_proc_dointvec: *ppos on a read is EOF), a text one from
-        // any (proc_dostring)
-        if let Some(c) = file.get_inode().and_then(|i| sysctl_of(&i)) {
-            crate::sysctl::call_check(&c, false)?;
-            if pos != 0 && !c.is_text() {
-                return Ok(0);
+        file.with_pos(at, |pos| {
+            // A sysctl read is checked first (Linux proc_sys_call_handler:
+            // sysctl_perm MAY_READ); a numeric one reads only from offset 0
+            // (do_proc_dointvec: *ppos on a read is EOF), a text one from
+            // any (proc_dostring)
+            if let Some(c) = file.get_inode().and_then(|i| sysctl_of(&i)) {
+                crate::sysctl::call_check(&c, false)?;
+                if *pos != 0 && !c.is_text() {
+                    return Ok(0);
+                }
             }
-        }
-        let n = match proc_open(file) {
-            Some(po) => seq_read(file, &po, to, pos)?,
-            None => {
-                let content = proc_content(file)?;
-                copy_from(&content, to, pos)?
-            }
-        };
-        if at.is_none() {
-            file.advance_pos(n as u64);
-        }
-        Ok(n)
+            let n = match proc_open(file) {
+                Some(po) => seq_read(file, &po, to, *pos)?,
+                None => {
+                    let content = proc_content(file)?;
+                    copy_from(&content, to, *pos)?
+                }
+            };
+            *pos += n as u64;
+            Ok(n)
+        })
     }
 
     /// Writes reach writable `/proc/<pid>/*` files (`PidRw`) and `/proc/sys`
@@ -185,11 +184,11 @@ impl FileOps for ProcfsFileOps {
         let mut buf = crate::util::kmem::try_vec(from.len().min(WRITE_CHUNK), 0u8)?;
         // Whole or EFAULT (Linux proc_sys_call_handler)
         from.copy_from_full(&mut buf)?;
-        let n = crate::sysctl::write(&ctl, &buf, at.unwrap_or_else(|| file.get_pos()))?;
-        if at.is_none() {
-            file.advance_pos(n as u64);
-        }
-        Ok(n)
+        file.with_pos(at, |pos| {
+            let n = crate::sysctl::write(&ctl, &buf, *pos)?;
+            *pos += n as u64;
+            Ok(n)
+        })
     }
 
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {

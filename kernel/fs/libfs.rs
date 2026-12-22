@@ -20,15 +20,24 @@
 //! NAMESPACE_SEM) and the callback. `PinnedFs` is a spin leaf (Linux
 //! pin_fs_lock): the kernel mount is made and put with it released.
 
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt::Write;
+use core::sync::atomic::AtomicU32;
+
 use crate::fs::KernelError;
-use crate::fs::dentry::{Dentry, DentryRef, LookupBits, d_invalidate};
-use crate::fs::file::{DirContext, DirEntry, File};
-use crate::fs::inode::{FileType, Inode, InodeRef};
-use crate::fs::iov_iter::IovDest;
+use crate::fs::dentry::{Dentry, DentryOps, DentryRef, LookupBits, d_invalidate};
+use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, generic_llseek};
+use crate::fs::inode::{FileType, Found, Inode, InodeMode, InodeOps, InodeRef};
+use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::mount::{Mount, MountRef};
-use crate::fs::superblock::{FileSystemType, FsContext, vfs_get_tree};
+use crate::fs::superblock::{FileSystemType, FsContext, SuperBlock, vfs_get_tree};
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
+
+#[cfg_attr(not(test), expect(unused_imports, reason = "re-exported fs_parse API"))]
+pub use crate::fs::fs_parse::{OptKind, fs_parse};
+pub use crate::fs::fs_parse::{OptSpec, OptVal, UnknownOptPolicy, fs_parse_bytes};
 
 /// The generic fsync of a simple filesystem, with no disk flush (Linux
 /// simple_fsync_noflush): bytes [start, end] of the file written and
@@ -355,6 +364,274 @@ pub fn simple_release_fs(p: &PinnedFs) {
     drop(last);
 }
 
+// ============================================================================
+// Shared simple pseudo-filesystem file/inode/dentry helpers (tracefs, debugfs)
+// ============================================================================
+
+/// Operations of a kernel-created pseudo-file (shared by `tracefs` and
+/// `debugfs`); `read` and `write` move `*pos` as Linux `->read` / `->write`
+/// move `*ppos`.
+pub trait SimpleFileOps: Send + Sync {
+    /// Called on open with whether the file is writable and its open flags.
+    fn open(&self, _writable: bool, _flags: u32) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    /// Read into `to` at `*pos`.
+    fn read(&self, to: &mut IovDest<'_>, pos: &mut u64) -> Result<usize, KernelError>;
+
+    /// Write from `from` at `*pos`; returns the number of bytes consumed.
+    fn write(&self, from: &mut IovSource<'_>, pos: &mut u64) -> Result<usize, KernelError>;
+}
+
+/// Per-inode private data for simple pseudo-filesystems (`tracefs`, `debugfs`):
+/// holds the file's [`SimpleFileOps`] (`None` for directories) plus an
+/// atomic filesystem-defined `flags` word (e.g. `tracefs` child / `PERM_SET`
+/// bits). RCU-readable via `Inode::data::<SimpleFileData>()`.
+pub struct SimpleFileData {
+    fops: Option<Arc<dyn SimpleFileOps>>,
+    flags: AtomicU32,
+}
+
+impl SimpleFileData {
+    /// Create private data with `flags == 0`.
+    pub fn new(fops: Option<Arc<dyn SimpleFileOps>>) -> Self {
+        Self::with_flags(fops, 0)
+    }
+
+    /// Create private data with initial filesystem-defined `flags`.
+    pub fn with_flags(fops: Option<Arc<dyn SimpleFileOps>>, flags: u32) -> Self {
+        Self {
+            fops,
+            flags: AtomicU32::new(flags),
+        }
+    }
+
+    /// Per-inode filesystem-defined atomic flags.
+    #[inline]
+    pub fn flags(&self) -> &AtomicU32 {
+        &self.flags
+    }
+}
+
+fn simple_fops(file: &File) -> Option<Arc<dyn SimpleFileOps>> {
+    file.get_inode()?.data::<SimpleFileData>()?.fops.clone()
+}
+
+/// Shared [`FileOps`] for simple pseudo-filesystems (`tracefs`, `debugfs`):
+/// dispatches regular files to [`SimpleFileData`]'s [`SimpleFileOps`] via
+/// [`File::with_pos`] and directories to `dcache_dir_*` / [`dcache_readdir`].
+pub struct SimpleFileFops;
+
+impl FileOps for SimpleFileFops {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn open(&self, file: &File) -> Result<(), KernelError> {
+        match simple_fops(file) {
+            Some(f) => f.open(file.is_writable(), file.get_flags()),
+            None => dcache_dir_open(file),
+        }
+    }
+
+    fn release(&self, file: &File) -> Result<(), KernelError> {
+        if simple_fops(file).is_none() {
+            dcache_dir_close(file);
+        }
+        Ok(())
+    }
+
+    fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
+        if simple_fops(file).is_none() {
+            return dcache_dir_lseek(file, offset, whence);
+        }
+        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+        generic_llseek(file, inode.get_size(), offset, whence)
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        let f = simple_fops(file).ok_or(KernelError::IsDirectory)?;
+        file.with_pos(at, |pos| f.read(to, pos))
+    }
+
+    fn write_iter(
+        &self,
+        file: &File,
+        from: &mut IovSource<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        if from.is_empty() {
+            return Ok(0);
+        }
+        let f = simple_fops(file).ok_or(KernelError::IsDirectory)?;
+        file.with_pos(at, |pos| f.write(from, pos))
+    }
+
+    fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
+        dcache_readdir(file, ctx)
+    }
+}
+
+/// Static [`SimpleFileFops`] instance shared by `tracefs` and `debugfs`.
+pub static SIMPLE_FILE_FOPS: SimpleFileFops = SimpleFileFops;
+
+/// Linux `simple_dir_inode_operations`: every entry lives in the dcache, so
+/// any lookup miss returns `ENOENT`.
+pub struct SimpleInodeOps;
+
+impl InodeOps for SimpleInodeOps {
+    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
+        Err(KernelError::NotFound)
+    }
+}
+
+/// Static [`SimpleInodeOps`] instance (Linux `simple_dir_inode_operations`).
+pub static SIMPLE_INODE_OPS: SimpleInodeOps = SimpleInodeOps;
+
+/// Dentry ops for dcache-backed persistent pseudo-filesystems (`tracefs`,
+/// `debugfs`, `devpts`): negative dentries are deleted on last put while
+/// positive entries stay pinned via `SuperOps::d_persistent`.
+pub static SIMPLE_DOPS: DentryOps = DentryOps {
+    d_delete: Some(|d| d.is_negative()),
+    ..DentryOps::NONE
+};
+
+/// Allocate an inode for a simple pseudo-filesystem wired to
+/// [`SIMPLE_FILE_FOPS`] and [`SimpleFileData`], initializing directory
+/// link count to 2 for `.` (Linux `inc_nlink`).
+pub fn simple_new_inode(
+    sb: Option<&Arc<SuperBlock>>,
+    ino: u64,
+    mode: InodeMode,
+    (uid, gid): (u32, u32),
+    i_op: &'static dyn InodeOps,
+    data: SimpleFileData,
+) -> Result<InodeRef, KernelError> {
+    let now = crate::time::TIMEKEEPER.current_time();
+    let inode = Inode::alloc(
+        Inode::new(ino, mode, uid, gid, 0, now, sb, i_op).with_fop(&SIMPLE_FILE_FOPS),
+    )?;
+    inode.set_data(data)?;
+    if mode.is_dir() {
+        inode.inc_nlink();
+    }
+    Ok(inode)
+}
+
+/// Configuration of a pinned simple pseudo-filesystem (`tracefs`, `debugfs`)
+/// passed to [`simple_create_file`], [`simple_create_dir`], and
+/// [`simple_create_in`].
+pub struct SimpleFs {
+    /// Registered filesystem type.
+    pub fs_type: &'static FileSystemType,
+    /// Kernel mount hold counter.
+    pub pin: &'static PinnedFs,
+    /// Inode operations attached to newly created entries.
+    pub i_op: &'static dyn InodeOps,
+    /// Whether child entries inherit `(uid, gid)` from their parent directory
+    /// (`true` for `tracefs`, `false` for `debugfs` which uses `0:0`).
+    pub inherit_owner: bool,
+    /// Initial per-inode flags stored in [`SimpleFileData`] on child entries.
+    pub child_flags: u32,
+}
+
+/// Create a file or directory `name` under `parent` without pinning `fs`'s
+/// kernel mount (for callers that already hold the parent dentry).
+pub fn simple_create_in(
+    fs: &SimpleFs,
+    parent: &DentryRef,
+    name: &[u8],
+    mode: InodeMode,
+    fops: Option<Arc<dyn SimpleFileOps>>,
+) -> Result<DentryRef, KernelError> {
+    simple_create(parent, name, |dir| {
+        let ino = crate::fs::filesystems::anon_inodes::get_next_ino();
+        let ids = if fs.inherit_owner {
+            (dir.uid(), dir.gid())
+        } else {
+            (0, 0)
+        };
+        let data = SimpleFileData::with_flags(fops, fs.child_flags);
+        let inode = simple_new_inode(dir.superblock(), ino, mode, ids, fs.i_op, data)?;
+        if mode.is_dir() {
+            dir.inc_nlink();
+        }
+        Ok(inode)
+    })
+}
+
+fn simple_create_pinned(
+    fs: &SimpleFs,
+    parent: Option<&DentryRef>,
+    name: &[u8],
+    mode: InodeMode,
+    fops: Option<Arc<dyn SimpleFileOps>>,
+) -> Result<DentryRef, KernelError> {
+    let m = simple_pin_fs(fs.fs_type, fs.pin)?;
+    let p = parent.cloned().unwrap_or_else(|| m.root.clone());
+    simple_create_in(fs, &p, name, mode, fops).inspect_err(|_| simple_release_fs(fs.pin))
+}
+
+/// Pin `fs`'s kernel mount and create a regular file `name` with permissions
+/// `perm` and operations `fops` in `parent` (`None`: root). Releases the pin
+/// on error (Linux `start_creating` / `failed_creating`).
+pub fn simple_create_file(
+    fs: &SimpleFs,
+    name: &[u8],
+    perm: u16,
+    parent: Option<&DentryRef>,
+    fops: Arc<dyn SimpleFileOps>,
+) -> Result<DentryRef, KernelError> {
+    simple_create_pinned(fs, parent, name, InodeMode::regular(perm), Some(fops))
+}
+
+/// Pin `fs`'s kernel mount and create a directory `name` with permissions
+/// `perm` in `parent` (`None`: root). Releases the pin on error.
+pub fn simple_create_dir(
+    fs: &SimpleFs,
+    name: &[u8],
+    perm: u16,
+    parent: Option<&DentryRef>,
+) -> Result<DentryRef, KernelError> {
+    simple_create_pinned(fs, parent, name, InodeMode::directory(perm), None)
+}
+
+/// Format standard `uid=`/`gid=`/`mode=` mount options for `SuperOps::show_options`,
+/// omitting default values (`uid == 0`, `gid == 0`, `mode == default_mode`).
+pub fn simple_show_uid_gid_mode(
+    out: &mut Vec<u8>,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    default_mode: u16,
+) {
+    let mut s = alloc::string::String::new();
+    if uid != 0 {
+        let _ = write!(s, ",uid={uid}");
+    }
+    if gid != 0 {
+        let _ = write!(s, ",gid={gid}");
+    }
+    if mode != default_mode {
+        let _ = write!(s, ",mode={mode:o}");
+    }
+    out.extend_from_slice(s.as_bytes());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,5 +697,242 @@ mod tests {
         assert_eq!(again, [&b"."[..], b"..", b"b"].map(<[u8]>::to_vec));
         root.cursor_move(&cur, None);
         drop(kids);
+    }
+
+    #[test]
+    fn fs_parse_flags_numbers_octal_str_and_policies() {
+        const SPECS: &[OptSpec] = &[
+            OptSpec::flag("newinstance"),
+            OptSpec::u32("uid"),
+            OptSpec::u32("gid"),
+            OptSpec::octal_mode("mode"),
+            OptSpec::str("tag"),
+        ];
+        assert_eq!(SPECS[0].kind, OptKind::Flag);
+        assert_eq!(SPECS[1].kind, OptKind::U32);
+        assert_eq!(SPECS[3].kind, OptKind::OctalMode);
+        assert_eq!(SPECS[4].kind, OptKind::Str);
+
+        let mut flag = false;
+        let mut uid = None;
+        let mut gid = None;
+        let mut mode = None;
+        let mut tag = alloc::string::String::new();
+
+        fs_parse(
+            "rw,newinstance,uid=1000,gid=42,mode=0750,tag=alpha,,sync",
+            SPECS,
+            UnknownOptPolicy::Reject,
+            |k, v| {
+                match (k, v) {
+                    ("newinstance", OptVal::Flag) => flag = true,
+                    ("uid", OptVal::U32(u)) => uid = Some(u),
+                    ("gid", OptVal::U32(g)) => gid = Some(g),
+                    ("mode", OptVal::OctalMode(m)) => mode = Some(m),
+                    ("tag", OptVal::Str(s)) => tag.push_str(s),
+                    _ => return Err(KernelError::InvalidArgument),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(flag);
+        assert_eq!((uid, gid, mode), (Some(1000), Some(42), Some(0o750)));
+        assert_eq!(tag, "alpha");
+
+        // Invalid values and missing/unexpected '=' are rejected under both policies
+        for bad in [
+            "uid=abc",
+            "uid=",
+            "uid",
+            "mode=888",
+            "mode",
+            "newinstance=1",
+            "tag",
+        ] {
+            assert_eq!(
+                fs_parse(bad, SPECS, UnknownOptPolicy::Reject, |_, _| Ok(())),
+                Err(KernelError::InvalidArgument),
+                "expected EINVAL for {bad:?}"
+            );
+            assert_eq!(
+                fs_parse(bad, SPECS, UnknownOptPolicy::Ignore, |_, _| Ok(())),
+                Err(KernelError::InvalidArgument),
+                "expected EINVAL under Ignore for known key {bad:?}"
+            );
+        }
+
+        // Unknown options: rejected under Reject, ignored under Ignore
+        assert_eq!(
+            fs_parse(
+                "uid=1,bogus,x=y",
+                SPECS,
+                UnknownOptPolicy::Reject,
+                |_, _| { Ok(()) }
+            ),
+            Err(KernelError::InvalidArgument)
+        );
+        let mut seen_uid = None;
+        fs_parse_bytes(
+            b"uid=7,bogus,x=y,mode=17777\0trailing=garbage",
+            SPECS,
+            UnknownOptPolicy::Ignore,
+            |k, v| {
+                match (k, v) {
+                    ("uid", OptVal::U32(u)) => seen_uid = Some(u),
+                    ("mode", OptVal::OctalMode(m)) => assert_eq!(m, 0o7777),
+                    _ => {}
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen_uid, Some(7));
+    }
+
+    /// `File::with_pos` uses and updates `f_pos` when `at` is `None`, leaves
+    /// `f_pos` untouched for positioned `at: Some`, and leaves `f_pos`
+    /// unchanged when the callback returns an error.
+    #[test]
+    // `File::new` calls `current_cred()`, which reads an EL1 per-CPU register on aarch64.
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn file_with_pos_updates_or_preserves_pos() {
+        let i = inode(10, InodeMode::regular(0o644));
+        let d = DentryRef::new(Dentry::new_root(i, Weak::new())).unwrap();
+        let file = File::new(d, None, crate::fs::file::flags::O_RDWR, &SIMPLE_FILE_FOPS);
+
+        let n = file
+            .with_pos(None, |pos| {
+                assert_eq!(*pos, 0);
+                *pos += 5;
+                Ok(5usize)
+            })
+            .unwrap();
+        assert_eq!((n, file.get_pos()), (5, 5));
+
+        // Positioned I/O does not read or overwrite f_pos
+        let n = file
+            .with_pos(Some(100), |pos| {
+                assert_eq!(*pos, 100);
+                *pos += 12;
+                Ok(12usize)
+            })
+            .unwrap();
+        assert_eq!((n, file.get_pos()), (12, 5));
+
+        // Errors preserve the prior f_pos even if the closure mutated *pos
+        let err: Result<usize, KernelError> = file.with_pos(None, |pos| {
+            *pos += 99;
+            Err(KernelError::Io)
+        });
+        assert_eq!(err, Err(KernelError::Io));
+        assert_eq!(file.get_pos(), 5);
+    }
+
+    /// `SIMPLE_FILE_FOPS` dispatches `open`, sequential/positioned `read_iter`,
+    /// `write_iter`, rejects `RWF_NOWAIT`, and returns `EISDIR` on directories.
+    #[test]
+    // `File::new` calls `current_cred()`, which reads an EL1 per-CPU register on aarch64.
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn simple_file_ops_dispatch() {
+        use core::sync::atomic::Ordering;
+
+        struct MemSimple {
+            opened: AtomicU32,
+            data: Spinlock<Vec<u8>>,
+        }
+
+        impl SimpleFileOps for MemSimple {
+            fn open(&self, writable: bool, _flags: u32) -> Result<(), KernelError> {
+                self.opened
+                    .fetch_add(if writable { 10 } else { 1 }, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn read(&self, to: &mut IovDest<'_>, pos: &mut u64) -> Result<usize, KernelError> {
+                let buf = self.data.lock();
+                simple_read_from_buffer(to, pos, &buf)
+            }
+
+            fn write(&self, from: &mut IovSource<'_>, pos: &mut u64) -> Result<usize, KernelError> {
+                let mut tmp = alloc::vec![0u8; from.len()];
+                from.copy_from_full(&mut tmp)?;
+                let mut buf = self.data.lock();
+                buf.clear();
+                buf.extend_from_slice(&tmp);
+                *pos += tmp.len() as u64;
+                Ok(tmp.len())
+            }
+        }
+
+        let ops = Arc::new(MemSimple {
+            opened: AtomicU32::new(0),
+            data: Spinlock::new(b"hello world".to_vec()),
+        });
+        let fi = simple_new_inode(
+            None,
+            20,
+            InodeMode::regular(0o644),
+            (0, 0),
+            &SIMPLE_INODE_OPS,
+            SimpleFileData::new(Some(ops.clone())),
+        )
+        .unwrap();
+        let fd = DentryRef::new(Dentry::new_root(fi, Weak::new())).unwrap();
+        let file = File::new(fd, None, crate::fs::file::flags::O_RDWR, &SIMPLE_FILE_FOPS);
+
+        SIMPLE_FILE_FOPS.open(&file).unwrap();
+        assert_eq!(ops.opened.load(Ordering::Relaxed), 10);
+
+        // Sequential read advances f_pos
+        let mut buf = [0u8; 5];
+        assert_eq!(file.read(&mut buf).unwrap(), 5);
+        assert_eq!(&buf, b"hello");
+        assert_eq!(file.get_pos(), 5);
+
+        // Positioned read leaves f_pos unchanged
+        let mut pbuf = [0u8; 5];
+        assert_eq!(file.pread(&mut pbuf, 6).unwrap(), 5);
+        assert_eq!(&pbuf, b"world");
+        assert_eq!(file.get_pos(), 5);
+
+        // RWF_NOWAIT is EOPNOTSUPP
+        assert_eq!(
+            SIMPLE_FILE_FOPS.read_iter(
+                &file,
+                &mut IovDest::kernel(&mut buf),
+                None,
+                RwFlags::NOWAIT
+            ),
+            Err(KernelError::OperationNotSupported)
+        );
+
+        // Write updates backing data and advances f_pos
+        assert_eq!(file.write(b"rust").unwrap(), 4);
+        assert_eq!(file.get_pos(), 9);
+        assert_eq!(file.pread(&mut pbuf[..4], 0).unwrap(), 4);
+        assert_eq!(&pbuf[..4], b"rust");
+
+        // Directory inode has no SimpleFileOps -> EISDIR on read_iter/write_iter
+        let di = simple_new_inode(
+            None,
+            21,
+            InodeMode::directory(0o755),
+            (0, 0),
+            &SIMPLE_INODE_OPS,
+            SimpleFileData::new(None),
+        )
+        .unwrap();
+        let dd = DentryRef::new(Dentry::new_root(di, Weak::new())).unwrap();
+        let dfile = File::new(dd, None, crate::fs::file::flags::O_RDWR, &SIMPLE_FILE_FOPS);
+        assert_eq!(
+            SIMPLE_FILE_FOPS.read_iter(
+                &dfile,
+                &mut IovDest::kernel(&mut buf),
+                None,
+                RwFlags::empty()
+            ),
+            Err(KernelError::IsDirectory)
+        );
     }
 }
