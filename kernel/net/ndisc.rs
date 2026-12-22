@@ -855,7 +855,6 @@ pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr
     }
 
     ifa.set_flag(IFA_F_TENTATIVE);
-    ifa.set_dad_probes(1);
     let sol = ifa.addr.solicited_node_multicast();
     ndisc_send_ns(net, dev, ifa.addr, sol, Ipv6Addr::UNSPECIFIED, mc_map(sol));
 

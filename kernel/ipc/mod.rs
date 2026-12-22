@@ -45,7 +45,7 @@ pub use mqueue::{
 pub use msg::{sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd};
 pub use sem::{sys_semctl, sys_semget, sys_semop, sys_semtimedop};
 pub use shm::{sys_shmat, sys_shmctl, sys_shmdt, sys_shmget};
-pub use util::{IpcIds, IpcIdsInner, KernIpcPerm, ipc_checkperm};
+pub use util::IpcIds;
 
 // ============================================================================
 // IPC Constants (Linux ABI compatible)
@@ -65,6 +65,7 @@ pub const IPC_SET: i32 = 1;
 /// Get ipc_perm options
 pub const IPC_STAT: i32 = 2;
 /// See ipcs
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IPC_INFO: i32 = 3;
 
 /// Private key - always creates new

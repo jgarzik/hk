@@ -21,9 +21,8 @@ mod prog;
 pub mod syscall;
 pub mod verifier;
 
-pub use fd::{create_bpf_map_fd, create_bpf_prog_fd, get_bpf_map_from_fd, get_bpf_prog_from_fd};
 pub use insn::*;
-pub use map::{BpfMap, BpfMapOps, SlotAtomic, create_map};
+pub use map::BpfMap;
 pub use prog::BpfProg;
 pub use syscall::sys_bpf;
 

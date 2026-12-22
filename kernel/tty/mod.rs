@@ -64,63 +64,7 @@ use crate::util::kalloc::{arc_nofail, try_arc};
 
 // Re-export commonly used types
 pub use serial_core::SerialStruct;
-pub use termios::{
-    B115200,
-    BRKINT,
-    CLOCAL,
-    CREAD,
-    CS5,
-    CS6,
-    CS7,
-    CS8,
-    // c_cflag bits
-    CSIZE,
-    CSTOPB,
-    ECHO,
-    ECHOCTL,
-    ECHOE,
-    ECHOK,
-    ECHOKE,
-    ECHONL,
-    HUPCL,
-    ICANON,
-    // c_iflag bits
-    ICRNL,
-    IEXTEN,
-    IGNBRK,
-    IGNCR,
-    IGNPAR,
-    INLCR,
-    INPCK,
-    // c_lflag bits
-    ISIG,
-    ISTRIP,
-    IXOFF,
-    IXON,
-    // line disciplines
-    N_TTY,
-    NOFLSH,
-    OCRNL,
-    ONLCR,
-    // c_oflag bits
-    OPOST,
-    PARENB,
-    PARMRK,
-    PARODD,
-    TOSTOP,
-    VEOF,
-    VERASE,
-    // c_cc indices
-    VINTR,
-    VKILL,
-    VMIN,
-    VQUIT,
-    VSTART,
-    VSTOP,
-    VSUSP,
-    VTIME,
-};
-pub use termios::{KTermios, Termios, Winsize};
+pub use termios::{HUPCL, IXON, KTermios, TOSTOP, Termios, Winsize};
 
 /// TTY driver trait - hardware interface (Linux tty_operations)
 ///
@@ -242,6 +186,7 @@ pub trait TtyDriver: Send + Sync {
     }
 
     /// True if carrier (DCD) is raised (Linux tty_port_operations.carrier_raised).
+    #[expect(dead_code, reason = "implemented by hw/serial and arch/aarch64/serial")]
     fn carrier_raised(&self) -> bool {
         true
     }
@@ -256,6 +201,10 @@ pub trait TtyDriver: Send + Sync {
 
     /// The port's device goes (true) or comes back (false), under the
     /// tty's `port` (Linux uart_state.uart_port)
+    #[cfg_attr(
+        all(target_arch = "aarch64", not(test)),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     fn detach(&self, gone: bool) {
         let _ = gone;
     }
@@ -1076,6 +1025,7 @@ impl Tty {
     /// Change termios in place (used by unit tests). Under ldata, so
     /// input, reads and polls see the old settings or the new ones with
     /// the ICANON change applied, never half; readers and pollers are woken.
+    #[cfg(test)]
     pub fn update_termios(&self, f: impl FnOnce(&mut KTermios)) {
         let mut ld = n_tty::ldata(self);
         let (canon, ixon_off) = {
@@ -1163,12 +1113,6 @@ impl Tty {
     /// POLL_IN), under `ldata` (Linux: under termios_rwsem)
     pub(crate) fn kill_input(&self) {
         kill_fasync(&self.fasync, crate::signal::SIGIO, POLL_IN);
-    }
-
-    /// Get the line discipline number
-    pub fn get_line_discipline(&self) -> u8 {
-        // Currently always N_TTY (0)
-        N_TTY
     }
 
     /// Wait for output to be sent (Linux tty_wait_until_sent): the
@@ -1334,6 +1278,10 @@ impl Tty {
     /// so by /dev/console files a hangup leaves alone, goes down
     /// without a tty (uart_shutdown(NULL)): those files' writes take
     /// nothing from now on, and their I/O error is not set
+    #[cfg_attr(
+        all(target_arch = "aarch64", not(test)),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     pub fn port_remove(&self) {
         let mut port = self.port.lock();
         if core::mem::replace(&mut port.initialized, false) {
@@ -1348,6 +1296,7 @@ impl Tty {
 
     /// The port's device comes (again) (Linux serial_core_add_one_port:
     /// state->uart_port set under port->mutex)
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub fn port_add(&self) {
         let _port = self.port.lock();
         self.driver.detach(false);
@@ -1864,13 +1813,6 @@ pub fn tty_register_device_dyn(tty: &Arc<Tty>, parent: &Arc<Device>) -> Option<A
         ..DeviceInfo::named(tty.name())
     })
     .ok()
-}
-
-/// Initialize a dynamically-bound tty's termios and register its character
-/// device (used by pluggable drivers such as USB serial `ttyUSB0`).
-pub fn register_tty_chardev(tty: &'static Tty) {
-    tty.init_driver_termios();
-    let _ = crate::fs::chardev::register_chardev(tty.dev, arc_nofail(TtyChar(tty)));
 }
 
 /// The class device of a port's tty, below the port's device (Linux

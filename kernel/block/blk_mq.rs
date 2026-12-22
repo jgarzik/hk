@@ -100,6 +100,10 @@ pub trait MqOps: Send {
     /// Requests it can have started at once (Linux tag set queue_depth)
     fn depth(&self) -> usize;
     /// The driver's own type, for its remove to take apart (`release`)
+    #[expect(
+        dead_code,
+        reason = "implemented by ModMqOps in module/drv_exports/blk.rs"
+    )]
     fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send>;
 }
 
@@ -294,6 +298,7 @@ impl HctxSet {
 impl BlkMq {
     /// One hardware queue per element of `ops`; EINVAL for none (Linux
     /// blk_mq_alloc_tag_set refuses nr_hw_queues 0)
+    #[cfg(test)]
     pub fn new(ops: Vec<Box<dyn MqOps>>) -> Result<Arc<Self>, KernelError> {
         Self::with_polls(ops, Vec::new())
     }
@@ -336,10 +341,6 @@ impl BlkMq {
         })?;
         mq.me.call_once(|| Arc::downgrade(&mq));
         Ok(mq)
-    }
-
-    pub fn nr_poll_queues(&self) -> usize {
-        self.polls.len()
     }
 
     /// It has poll queues (Linux blk_mq_can_poll)

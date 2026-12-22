@@ -812,21 +812,6 @@ impl X86_64PageTable {
             }
         }
     }
-
-    /// Get current CR3 value
-    pub fn current_cr3() -> u64 {
-        let cr3: u64;
-        // SAFETY: reads CR3 only (no memory access, no stack, flags
-        // kept)
-        unsafe {
-            ::core::arch::asm!(
-                "mov {}, cr3",
-                out(reg) cr3,
-                options(nomem, nostack, preserves_flags)
-            );
-        }
-        cr3
-    }
 }
 
 /// Extract page table indices from virtual address

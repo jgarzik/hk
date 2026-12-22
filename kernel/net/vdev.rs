@@ -75,15 +75,7 @@ pub fn dev_valid_name(name: &str) -> bool {
 }
 
 /// Driver operations for a `dummy` interface (Linux `drivers/net/dummy.c`).
-pub struct DummyOps {
-    mac: [u8; 6],
-}
-
-impl DummyOps {
-    pub fn new(mac: [u8; 6]) -> Self {
-        Self { mac }
-    }
-}
+pub struct DummyOps;
 
 impl NetDeviceOps for DummyOps {
     /// Linux dummy_xmit
@@ -95,7 +87,7 @@ impl NetDeviceOps for DummyOps {
     }
 
     fn mac_address(&self) -> [u8; 6] {
-        self.mac
+        [0; 6]
     }
 
     fn mtu(&self) -> u32 {
@@ -142,22 +134,20 @@ impl NetDeviceOps for DummyOps {
 
 /// Construct a new unregistered `dummy` device.
 pub fn new_dummy(name: String, mac: [u8; 6]) -> Result<Arc<NetDevice>, KernelError> {
-    let ops = try_arc(DummyOps::new(mac))?;
+    let ops = try_arc(DummyOps)?;
     try_arc(NetDevice::new(name, mac, LinkInfo::DUMMY, ops))
 }
 
 /// Driver operations for one end of a `veth` pair (Linux
 /// `drivers/net/veth.c`).
 pub struct VethOps {
-    mac: [u8; 6],
     /// Peer device (weak to prevent reference cycles; cleared on teardown).
     peer: RwLock<Weak<NetDevice>>,
 }
 
 impl VethOps {
-    pub fn new(mac: [u8; 6]) -> Self {
+    fn new() -> Self {
         Self {
-            mac,
             peer: RwLock::new(Weak::new()),
         }
     }
@@ -224,7 +214,7 @@ impl NetDeviceOps for VethOps {
     }
 
     fn mac_address(&self) -> [u8; 6] {
-        self.mac
+        [0; 6]
     }
 
     fn features(&self) -> u64 {
@@ -318,8 +308,8 @@ pub fn new_veth_pair(
     peer_name: String,
     peer_mac: [u8; 6],
 ) -> Result<(Arc<NetDevice>, Arc<NetDevice>), KernelError> {
-    let ops_a = try_arc(VethOps::new(mac))?;
-    let ops_b = try_arc(VethOps::new(peer_mac))?;
+    let ops_a = try_arc(VethOps::new())?;
+    let ops_b = try_arc(VethOps::new())?;
     let dev_a = try_arc(NetDevice::new(
         name,
         mac,

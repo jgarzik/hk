@@ -104,10 +104,6 @@ impl<T> WqSlot<T> {
         }
     }
 
-    fn get(&self) -> Option<Arc<T>> {
-        self.s.lock().wq.clone()
-    }
-
     /// A cancel begins (Linux io_uring_cancel_generic: in_cancel): the
     /// io-wq to cancel, which stays in place
     fn cancel_start(&self) -> Option<Arc<T>> {
@@ -195,12 +191,6 @@ impl Tctx {
     /// began without one
     pub fn io_wq(&self) -> KernelResult<Arc<IoWq>> {
         self.io_wq.get_or_make(IoWq::new)
-    }
-
-    /// Its io-wq if it has one (from a context other than the owner's,
-    /// which cannot make one)
-    pub fn io_wq_get(&self) -> Option<Arc<IoWq>> {
-        self.io_wq.get()
     }
 
     /// Note that the task issued polled requests on `r`

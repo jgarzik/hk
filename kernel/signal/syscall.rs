@@ -451,6 +451,7 @@ fn wait_for_signal() {
 
 /// pause() - sleep until a signal handler runs (x86-64 only; arm64 libc
 /// uses ppoll). Returns -EINTR after the handler, like Linux.
+#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub fn sys_pause() -> KernelResult<()> {
     wait_for_signal();
     Err(KernelError::RestartNoHand)
@@ -660,6 +661,7 @@ pub fn sys_signalfd4(
 
 /// signalfd(fd, mask, flags): signalfd4 with an 8-byte mask (x86-64
 /// only)
+#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub fn sys_signalfd(fd: i32, mask: UserPtr<u64>, flags: i32) -> KernelResult<crate::task::Fd> {
     sys_signalfd4(fd, mask, 8, flags)
 }

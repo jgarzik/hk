@@ -154,11 +154,6 @@ impl Signalfd {
         inner.mask = new_mask.subtract(&UNMASKABLE_SIGNALS);
     }
 
-    /// Get current mask
-    pub fn get_mask(&self) -> SigSet {
-        self.inner.lock().mask
-    }
-
     /// Check if any monitored signals are pending
     fn has_pending_signals(&self) -> bool {
         let mask = self.inner.lock().mask;

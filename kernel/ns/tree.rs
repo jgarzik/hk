@@ -453,7 +453,6 @@ mod tests {
             level: 1,
             parent: Some(INIT_USER_NS.clone()),
             owner: 0,
-            group: 0,
             ns: NsCommon::new(Inum::alloc().unwrap()),
         })
         .unwrap();

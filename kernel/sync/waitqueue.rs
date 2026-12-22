@@ -370,26 +370,6 @@ impl WaitQueue {
         debug_assert!(r.is_ok());
     }
 
-    /// Exclusive [`Self::wait_event_interruptible`] (Linux
-    /// wait_event_interruptible_exclusive)
-    pub fn wait_event_interruptible_exclusive<F: FnMut() -> bool>(
-        &self,
-        cond: F,
-    ) -> Result<(), KernelError> {
-        self.wait_common(cond, MAX_SCHEDULE_TIMEOUT, SleepState::Interruptible, true)
-            .map(|_| ())
-    }
-
-    /// Exclusive [`Self::wait_event_killable`] (Linux
-    /// wait_event_killable_exclusive)
-    pub fn wait_event_killable_exclusive<F: FnMut() -> bool>(
-        &self,
-        cond: F,
-    ) -> Result<(), KernelError> {
-        self.wait_common(cond, MAX_SCHEDULE_TIMEOUT, SleepState::Killable, true)
-            .map(|_| ())
-    }
-
     /// Sleep until `cond()` is true or a signal is pending
     ///
     /// Returns `Err(KernelError::RestartSys)` on a signal.
@@ -438,20 +418,6 @@ impl WaitQueue {
         self.wait_common(cond, timeout, SleepState::Interruptible, false)
     }
 
-    /// Sleep (uninterruptibly) until `cond()` is true or `deadline` ns on
-    /// `clock` passes (`None` = never). True if `cond()` holds.
-    pub fn wait_event_deadline<F: FnMut() -> bool>(
-        &self,
-        cond: F,
-        deadline: Option<u64>,
-        clock: HrClock,
-    ) -> bool {
-        match self.deadline_common(cond, deadline, clock, SleepState::Uninterruptible) {
-            Ok(done) => done,
-            Err(_) => unreachable!("uninterruptible wait interrupted"),
-        }
-    }
-
     /// Sleep until `cond()` is true, a signal, or `deadline` ns on `clock`
     /// (`None` = never). `Ok(true)`: condition true; `Ok(false)`: deadline
     /// passed; `Err(RestartSys)`: signal.
@@ -462,17 +428,6 @@ impl WaitQueue {
         clock: HrClock,
     ) -> Result<bool, KernelError> {
         self.deadline_common(cond, deadline, clock, SleepState::Interruptible)
-    }
-
-    /// As [`Self::wait_event_interruptible_deadline`], woken only by a
-    /// fatal signal (`Err(Interrupted)`)
-    pub fn wait_event_killable_deadline<F: FnMut() -> bool>(
-        &self,
-        cond: F,
-        deadline: Option<u64>,
-        clock: HrClock,
-    ) -> Result<bool, KernelError> {
-        self.deadline_common(cond, deadline, clock, SleepState::Killable)
     }
 
     /// The deadline wait loop (Linux ___wait_event with
@@ -703,11 +658,6 @@ impl WaitQueue {
     /// Check if the wait queue is empty
     pub fn is_empty(&self) -> bool {
         self.head.lock().is_empty()
-    }
-
-    /// Get the number of waiters
-    pub fn len(&self) -> usize {
-        self.head.lock().len()
     }
 }
 

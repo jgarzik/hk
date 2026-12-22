@@ -16,7 +16,6 @@ use crate::util::kmem::try_vec;
 
 use super::consolemap::{CharsetMap, uni_to_glyph_with};
 use super::consw::{CellAttrSpec, Consw, ScrollDir};
-use super::dummycon::{DUMMY_COLS, DUMMY_ROWS};
 use super::parse::{EsState, NPAR, SavedCursor};
 
 /// Linux `KD_TEXT` / `KD_GRAPHICS` display modes.
@@ -256,11 +255,6 @@ impl VcState {
             dirty_hi: 0,
             dirty_all: true,
         })
-    }
-
-    /// Create an 80x25 default screen state (used before `con_init` sets renderer size).
-    pub fn try_default() -> Result<Self, KernelError> {
-        Self::try_new(DUMMY_COLS, DUMMY_ROWS)
     }
 
     #[inline]
@@ -595,12 +589,6 @@ impl VcState {
         self.gotoxy(0, 0);
         self.save_cur();
         self.csi_j(2);
-    }
-
-    /// Recompute `erase_char` from `attr`.
-    #[inline]
-    pub fn update_erase_char(&mut self) {
-        self.erase_char = self.encode_cell(u16::from(b' '), self.attr);
     }
 
     /// Move cursor to `(new_x, new_y)` clamped to screen bounds and clear `need_wrap`.

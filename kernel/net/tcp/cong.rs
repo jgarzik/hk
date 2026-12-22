@@ -54,18 +54,15 @@ pub enum CaEvent {
 /// What an ACK delivered (Linux struct ack_sample)
 #[derive(Clone, Copy, Debug)]
 pub struct AckSample {
-    /// Packets newly acknowledged
-    pub pkts_acked: u32,
     /// Round trip of the ACK in us, -1 if none
     pub rtt_us: i32,
-    /// Bytes delivered over the sample's round trip
-    pub in_flight: u32,
 }
 
 /// A congestion control algorithm (Linux struct tcp_congestion_ops)
 pub trait CongOps: Sync {
     fn name(&self) -> &'static str;
     /// TCP_CONG_* flags (Linux tcp_congestion_ops.flags as registered)
+    #[cfg(test)]
     fn flags(&self) -> u32 {
         0
     }
@@ -89,6 +86,7 @@ pub trait CongOps: Sync {
 }
 
 /// Linux TCP_CONG_NON_RESTRICTED: unprivileged users may select it
+#[cfg(test)]
 pub const NON_RESTRICTED: u32 = 1;
 
 /// RFC 5681 Reno (Linux tcp_reno)
@@ -99,6 +97,7 @@ impl CongOps for Reno {
         "reno"
     }
 
+    #[cfg(test)]
     fn flags(&self) -> u32 {
         NON_RESTRICTED
     }
@@ -329,6 +328,7 @@ impl Cong {
     }
 
     /// Linux tcp_in_initial_slowstart
+    #[cfg(test)]
     pub fn in_initial_slowstart(&self) -> bool {
         self.snd_ssthresh() >= INFINITE_SSTHRESH
     }

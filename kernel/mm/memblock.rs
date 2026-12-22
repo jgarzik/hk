@@ -40,6 +40,10 @@ impl Range {
     }
 
     /// The whole pages inside it (empty if there are none)
+    #[cfg_attr(
+        all(not(test), not(target_arch = "aarch64")),
+        expect(dead_code, reason = "nomap memblock tracking is aarch64-only")
+    )]
     fn inner(self) -> Self {
         let (base, end) = inner(self.base, self.size());
         Self { base, end }
@@ -97,6 +101,10 @@ impl RangeSet {
     /// Remove [base, end) (splitting a range that straddles it), in
     /// place. False if a split found the set full (the set is then
     /// unchanged).
+    #[cfg_attr(
+        all(not(test), not(target_arch = "x86_64")),
+        expect(dead_code, reason = "direct-map limit trim is x86-64 only")
+    )]
     pub fn remove(&mut self, base: u64, end: u64) -> bool {
         if base >= end {
             return true;
@@ -130,6 +138,10 @@ impl RangeSet {
     }
 
     /// [base, end) meets one of the ranges
+    #[cfg_attr(
+        all(not(test), not(target_arch = "aarch64")),
+        expect(dead_code, reason = "nomap memblock tracking is aarch64-only")
+    )]
     pub fn overlaps(&self, base: u64, end: u64) -> bool {
         let i = self.ranges().partition_point(|x| x.end <= base);
         base < end && self.ranges().get(i).is_some_and(|x| x.base < end)
@@ -203,6 +215,10 @@ fn for_each_minus(
 
 /// Why `mark_nomap` refused a range
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(
+    all(not(test), not(target_arch = "aarch64")),
+    expect(dead_code, reason = "nomap memblock tracking is aarch64-only")
+)]
 pub enum NomapError {
     /// RAM in use already
     Busy,
@@ -245,6 +261,10 @@ impl Memblock {
     /// Forget RAM at [base, base + size) (e.g. past the direct map); if
     /// a split finds the set full, that RAM stays unused as well: the
     /// whole range straddling the hole is dropped
+    #[cfg_attr(
+        all(not(test), not(target_arch = "x86_64")),
+        expect(dead_code, reason = "direct-map limit trim is x86-64 only")
+    )]
     pub fn remove(&mut self, base: u64, size: u64) {
         let (b, e) = outer(base, size);
         if !self.memory.remove(b, e) {
@@ -253,6 +273,10 @@ impl Memblock {
     }
 
     /// Remove every memory range meeting [b, e) whole
+    #[cfg_attr(
+        all(not(test), not(target_arch = "x86_64")),
+        expect(dead_code, reason = "direct-map limit trim is x86-64 only")
+    )]
     fn drop_straddling(&mut self, b: u64, e: u64) {
         let m = &mut self.memory;
         let mut kept = 0;
@@ -283,6 +307,10 @@ impl Memblock {
     /// already is refused, as Linux does: the kernel needs it mapped. A
     /// range the table has no room for (Linux's grows) is reserved
     /// instead: mapped, but not used
+    #[cfg_attr(
+        all(not(test), not(target_arch = "aarch64")),
+        expect(dead_code, reason = "nomap memblock tracking is aarch64-only")
+    )]
     pub fn mark_nomap(&mut self, base: u64, size: u64) -> Result<(), NomapError> {
         let (b, e) = clip(base, size);
         if self.memory.overlaps(b, e) && self.reserved.overlaps(b, e) {
@@ -297,6 +325,10 @@ impl Memblock {
 
     /// Call `f(base, end)` for every RAM range of the linear map (memory
     /// minus nomap), in address order (Linux for_each_mem_range)
+    #[cfg_attr(
+        all(not(test), not(target_arch = "aarch64")),
+        expect(dead_code, reason = "nomap memblock tracking is aarch64-only")
+    )]
     pub fn for_each_mapped(&self, mut f: impl FnMut(u64, u64)) {
         for &m in self.memory.ranges() {
             for_each_minus(m, self.nomap.ranges(), Range::inner, &mut f);
@@ -305,6 +337,10 @@ impl Memblock {
 
     /// The first RAM range of the linear map that starts at or after
     /// `from` (for a caller that allocates between two)
+    #[cfg_attr(
+        all(not(test), not(target_arch = "aarch64")),
+        expect(dead_code, reason = "nomap memblock tracking is aarch64-only")
+    )]
     pub fn next_mapped(&self, from: u64) -> Option<Range> {
         let mut found = None;
         self.for_each_mapped(|base, end| {

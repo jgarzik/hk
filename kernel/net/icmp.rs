@@ -83,27 +83,6 @@ pub mod code {
     pub const EXC_FRAGTIME: u8 = 1;
 }
 
-/// ICMP header structure
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct IcmpHdr {
-    pub icmp_type: u8,
-    pub code: u8,
-    pub checksum: [u8; 2],
-    pub id: [u8; 2],
-    pub sequence: [u8; 2],
-}
-
-impl IcmpHdr {
-    pub fn id(&self) -> u16 {
-        u16::from_be_bytes(self.id)
-    }
-
-    pub fn sequence(&self) -> u16 {
-        u16::from_be_bytes(self.sequence)
-    }
-}
-
 /// Counters for the kernel self-test (global)
 pub static ICMP_IN_ECHO_REPS: AtomicU64 = AtomicU64::new(0);
 /// Woken on every received echo reply

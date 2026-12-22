@@ -499,6 +499,7 @@ pub struct NullsUnlinked<A: NullsAdapter>(Option<Arc<A::Item>>, PhantomData<fn()
 
 impl<A: NullsAdapter> NullsUnlinked<A> {
     /// The entry
+    #[cfg(test)]
     pub fn item(&self) -> &A::Item {
         self.0.as_deref().expect("NullsUnlinked: taken")
     }

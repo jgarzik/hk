@@ -21,7 +21,7 @@ use core::any::Any;
 use crate::util::error::KernelError;
 
 use super::CgroupSubsysState;
-use super::subsys::{CgroupSubsysOps, ControlFile, ControllerType, CssPrivate};
+use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
 
 /// Device ID (major:minor encoded as u64)
 pub type DevId = u64;
@@ -146,10 +146,6 @@ impl IoState {
 }
 
 impl CssPrivate for IoState {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
@@ -159,10 +155,6 @@ impl CssPrivate for IoState {
 pub struct IoController;
 
 impl CgroupSubsysOps for IoController {
-    fn controller_type(&self) -> ControllerType {
-        ControllerType::Io
-    }
-
     fn css_alloc(
         &self,
         parent_css: Option<&Arc<CgroupSubsysState>>,

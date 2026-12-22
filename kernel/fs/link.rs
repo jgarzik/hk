@@ -30,6 +30,10 @@ use super::mount::MountRef;
 /// * `target_ptr` - User pointer to target path string
 /// * `linkpath_ptr` - User pointer to link path string
 ///
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "x86-64 legacy syscall")
+)]
 pub fn sys_symlink(target_ptr: UserPtr<u8>, linkpath_ptr: UserPtr<u8>) -> KernelResult<()> {
     sys_symlinkat(target_ptr, AT_FDCWD, linkpath_ptr)
 }
@@ -80,6 +84,10 @@ pub(super) fn no_op_eperm(e: KernelError) -> KernelError {
 ///
 /// # Returns
 /// Number of bytes placed in buffer (not null-terminated)
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "x86-64 legacy syscall")
+)]
 pub fn sys_readlink(
     path_ptr: UserPtr<u8>,
     buf_ptr: UserPtr<u8>,
@@ -156,6 +164,10 @@ pub fn sys_readlinkat(
 /// * `oldpath_ptr` - User pointer to existing path
 /// * `newpath_ptr` - User pointer to new path
 ///
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "x86-64 legacy syscall")
+)]
 pub fn sys_link(oldpath_ptr: UserPtr<u8>, newpath_ptr: UserPtr<u8>) -> KernelResult<()> {
     sys_linkat(AT_FDCWD, oldpath_ptr, AT_FDCWD, newpath_ptr, 0)
 }
@@ -245,6 +257,10 @@ pub fn sys_linkat(
 /// # Arguments
 /// * `pathname_ptr` - User pointer to path string
 ///
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "x86-64 legacy syscall")
+)]
 pub fn sys_unlink(pathname_ptr: UserPtr<u8>) -> KernelResult<()> {
     sys_unlinkat(AT_FDCWD, pathname_ptr, 0)
 }
@@ -300,6 +316,10 @@ fn rename_flags_ok(flags: u32) -> bool {
 /// * `oldpath_ptr` - User pointer to existing path
 /// * `newpath_ptr` - User pointer to new path
 ///
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "x86-64 legacy syscall")
+)]
 pub fn sys_rename(oldpath_ptr: UserPtr<u8>, newpath_ptr: UserPtr<u8>) -> KernelResult<()> {
     sys_renameat2(AT_FDCWD, oldpath_ptr, AT_FDCWD, newpath_ptr, 0)
 }

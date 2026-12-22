@@ -64,7 +64,7 @@ pub mod xarray;
 
 pub use addr::{Pfn, PhysAddr};
 pub use swap::swap_entry::SwapEntry;
-pub use swap::swapfile::{SWAP_FLAG_DISCARD, SWAP_FLAG_PREFER, sys_swapoff, sys_swapon};
+pub use swap::swapfile::{sys_swapoff, sys_swapon};
 
 pub use vma::*;
 
@@ -478,14 +478,6 @@ impl MmStruct {
             .map(|v| &**v)
     }
 
-    /// Find VMA containing the given address (mutable reference)
-    pub fn find_vma_mut(&mut self, addr: u64) -> Option<&mut Vma> {
-        self.vmas
-            .iter_mut()
-            .find(|vma| vma.contains(addr))
-            .map(|v| &mut **v)
-    }
-
     /// Insert a VMA, maintaining sorted order by start address
     ///
     /// Returns the index where the VMA was inserted, for use with `merge_adjacent()`.
@@ -675,11 +667,6 @@ impl MmStruct {
     /// Set the default VMA flags
     pub fn set_def_flags(&mut self, flags: u32) {
         self.def_flags = flags;
-    }
-
-    /// Get mutable iterator over all VMAs
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Vma> {
-        self.vmas.iter_mut().map(|v| &mut **v)
     }
 
     // ========================================================================

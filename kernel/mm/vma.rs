@@ -8,6 +8,7 @@ use crate::fs::FileRef;
 use crate::mm::anon_vma::AnonVma;
 
 /// Protection flags - Linux PROT_* values
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PROT_NONE: u32 = 0;
 pub const PROT_READ: u32 = 1;
 pub const PROT_WRITE: u32 = 2;
@@ -30,9 +31,11 @@ pub const MAP_ANONYMOUS: u32 = 0x20;
 pub const MAP_GROWSDOWN: u32 = 0x0100;
 /// MAP_DENYWRITE - ignored for Linux ABI compatibility (deprecated)
 /// Linux kernel explicitly ignores this flag (see include/linux/mman.h)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const MAP_DENYWRITE: u32 = 0x0800;
 /// MAP_EXECUTABLE - ignored for Linux ABI compatibility (deprecated)
 /// Linux kernel explicitly ignores this flag (see include/linux/mman.h)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const MAP_EXECUTABLE: u32 = 0x1000;
 /// MAP_LOCKED - lock pages in memory (Linux mman.h value)
 /// Note: Same value as VM_LOCKED (0x2000) - Linux uses calc_vm_flag_bits() for identity mapping
@@ -44,6 +47,7 @@ pub const MAP_POPULATE: u32 = 0x8000;
 pub const MAP_NONBLOCK: u32 = 0x10000;
 /// MAP_STACK - hint for stack allocation (no-op in hk, no THP support)
 /// Linux uses this to set VM_NOHUGEPAGE when transparent huge pages are enabled
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const MAP_STACK: u32 = 0x20000;
 /// MAP_FIXED_NOREPLACE - like MAP_FIXED but fails with EEXIST instead of unmapping
 /// Safer alternative to MAP_FIXED that doesn't silently replace existing mappings
@@ -52,6 +56,7 @@ pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
 /// Allows large sparse mappings without requiring swap reservation upfront
 pub const MAP_NORESERVE: u32 = 0x4000;
 /// MAP_HUGETLB - use huge TLB pages (implemented via THP support)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const MAP_HUGETLB: u32 = 0x40000;
 /// MAP_SYNC - perform synchronous page faults for DAX mappings
 /// Requires DAX filesystem support; returns EOPNOTSUPP without it
@@ -61,6 +66,7 @@ pub const MAP_SYNC: u32 = 0x80000;
 pub const MAP_SHARED_VALIDATE: u32 = 0x03;
 
 /// Return value for failed mmap
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const MAP_FAILED: i64 = -1;
 
 // ============================================================================
@@ -397,12 +403,6 @@ impl Vma {
         self.prot & PROT_WRITE != 0
     }
 
-    /// Check if this VMA is readable
-    #[inline]
-    pub fn is_readable(&self) -> bool {
-        self.prot & PROT_READ != 0
-    }
-
     /// Check if this VMA is executable
     #[inline]
     pub fn is_executable(&self) -> bool {
@@ -440,22 +440,10 @@ impl Vma {
         self.flags & VM_LOCKED != 0
     }
 
-    /// Check if this VMA has lock-on-fault enabled
-    #[inline]
-    pub fn is_lockonfault(&self) -> bool {
-        self.flags & VM_LOCKONFAULT != 0
-    }
-
     /// Check if this VMA can grow downward (stack-like)
     #[inline]
     pub fn is_growsdown(&self) -> bool {
         self.flags & VM_GROWSDOWN != 0
-    }
-
-    /// Check if this VMA has no-reserve set (doesn't require swap reservation)
-    #[inline]
-    pub fn is_noreserve(&self) -> bool {
-        self.flags & VM_NORESERVE != 0
     }
 
     /// Check if this VMA can merge with another adjacent VMA
@@ -528,12 +516,6 @@ impl Vma {
     #[inline]
     pub fn is_anon_private(&self) -> bool {
         self.is_anonymous() && self.is_private()
-    }
-
-    /// Get the anon_vma for this VMA, if any
-    #[inline]
-    pub fn get_anon_vma(&self) -> Option<&Arc<AnonVma>> {
-        self.anon_vma.as_ref()
     }
 
     /// Set the anon_vma for this VMA (clearing any prior ancestor chain)

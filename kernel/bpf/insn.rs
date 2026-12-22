@@ -101,8 +101,10 @@ pub const BPF_DW: u8 = 0x18;
 /// Immediate value
 pub const BPF_IMM: u8 = 0x00;
 /// Absolute offset (cBPF: offset from packet start)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const BPF_ABS: u8 = 0x20;
 /// Indirect offset (cBPF: offset from X register)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const BPF_IND: u8 = 0x40;
 /// Memory (register + offset)
 pub const BPF_MEM: u8 = 0x60;
@@ -195,10 +197,13 @@ pub const BPF_REG_1: u8 = 1;
 /// Argument 2
 pub const BPF_REG_2: u8 = 2;
 /// Argument 3
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const BPF_REG_3: u8 = 3;
 /// Argument 4
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const BPF_REG_4: u8 = 4;
 /// Argument 5
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const BPF_REG_5: u8 = 5;
 /// Callee-saved register
 pub const BPF_REG_6: u8 = 6;
@@ -207,6 +212,7 @@ pub const BPF_REG_7: u8 = 7;
 /// Callee-saved register
 pub const BPF_REG_8: u8 = 8;
 /// Callee-saved register
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const BPF_REG_9: u8 = 9;
 /// Frame pointer (read-only, points to stack)
 pub const BPF_REG_10: u8 = 10;
@@ -224,6 +230,7 @@ pub const BPF_MAXINSNS: usize = 4096;
 pub const BPF_STACK_SIZE: usize = 512;
 
 /// Number of scratch memory words (cBPF)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const BPF_MEMWORDS: usize = 16;
 
 // =============================================================================
@@ -293,12 +300,17 @@ pub const fn bpf_src(code: u8) -> u8 {
 // =============================================================================
 
 /// cBPF: Return instruction class
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CBPF_RET: u8 = 0x06;
 /// cBPF: Misc instruction class
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CBPF_MISC: u8 = 0x07;
 /// cBPF: TAX (A -> X)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CBPF_TAX: u8 = 0x00;
 /// cBPF: TXA (X -> A)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CBPF_TXA: u8 = 0x80;
 /// cBPF: Return accumulator
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CBPF_RETA: u8 = 0x10;

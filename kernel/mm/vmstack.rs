@@ -321,6 +321,10 @@ pub fn overflowed(addr: u64) -> Option<u64> {
 
 /// The bounds of the stack `addr` lies on, if it is one of this area's
 /// (mapped or not: a slot's stack part)
+#[cfg_attr(
+    all(not(test), not(target_arch = "x86_64")),
+    expect(dead_code, reason = "used by x86-64 stack trace unwinder")
+)]
 pub fn bounds(addr: u64) -> Option<core::ops::Range<u64>> {
     if !contains(addr) || in_guard(addr) {
         return None;

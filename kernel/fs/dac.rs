@@ -344,7 +344,6 @@ pub struct VfsFileCaps {
     pub effective: bool,
     pub permitted: KernelCap,
     pub inheritable: KernelCap,
-    pub rootid: Uid,
 }
 
 fn le_u32(b: &[u8], off: usize) -> u32 {
@@ -418,7 +417,6 @@ pub fn parse_vfs_cap(
         effective: magic & VFS_CAP_FLAGS_EFFECTIVE != 0,
         permitted: KernelCap(perm).intersect(&CAP_FULL_SET),
         inheritable: KernelCap(inh).intersect(&CAP_FULL_SET),
-        rootid,
     }))
 }
 

@@ -54,12 +54,6 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 /// DRM major device number (Linux convention)
 pub const GFX_MAJOR: u16 = 226;
 
-// Add DRI to chardev major module
-pub mod gfx_major {
-    /// DRI (Direct Rendering Infrastructure) major number
-    pub const DRI: u16 = 226;
-}
-
 /// DRM driver error types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GfxError {
@@ -253,6 +247,7 @@ pub struct GfxCharDevice {
     /// Device minor number
     minor: u32,
     /// Device name (e.g., "card0")
+    #[expect(dead_code, reason = "returned by CharDevice::name")]
     name: String,
     /// Active open file count shared with [`GfxOpenFile`] so `lastclose()` fires
     /// only when the last fd opened on THIS card instance closes.
@@ -272,11 +267,6 @@ impl GfxCharDevice {
             open_count,
             sysfs_dev: crate::sync::Mutex::new(None),
         })
-    }
-
-    /// Get the minor number
-    pub fn minor(&self) -> u32 {
-        self.minor
     }
 
     /// Resolve the `(driver, file_id)` bound to `file` during `open()`.
@@ -449,15 +439,6 @@ pub fn unregister_gfx_device(minor: u32) {
     }
 }
 
-/// Get a DRM device by minor number
-pub fn get_gfx_device(minor: u32) -> Option<Arc<GfxCharDevice>> {
-    GFX_DEVICES
-        .read()
-        .iter()
-        .find(|d| d.minor == minor)
-        .cloned()
-}
-
 /// Publish the `simple-framebuffer` platform device with a `modalias` sysfs
 /// attribute (`platform:simple-framebuffer`) so userspace coldplug / `udev`
 /// autoloads `simpledrm.ko` when firmware provided a linear framebuffer.
@@ -567,13 +548,6 @@ impl FramebufferInfo {
             format,
         }
     }
-
-    /// Calculate console dimensions in characters for a given font size
-    pub const fn console_dimensions(&self, font_width: u32, font_height: u32) -> (u32, u32) {
-        let cols = self.width / font_width;
-        let rows = self.height / font_height;
-        (cols, rows)
-    }
 }
 
 /// Global boot framebuffer info
@@ -583,6 +557,7 @@ impl FramebufferInfo {
 pub static BOOT_FRAMEBUFFER: spin::Once<FramebufferInfo> = spin::Once::new();
 
 /// Check if a boot framebuffer is available
+#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub fn has_boot_framebuffer() -> bool {
     BOOT_FRAMEBUFFER.get().is_some()
 }
@@ -608,25 +583,9 @@ impl Color {
     /// Standard VGA colors
     pub const BLACK: Color = Color::new(0, 0, 0);
     pub const WHITE: Color = Color::new(255, 255, 255);
-    pub const RED: Color = Color::new(255, 0, 0);
-    pub const GREEN: Color = Color::new(0, 255, 0);
-    pub const BLUE: Color = Color::new(0, 0, 255);
-    pub const CYAN: Color = Color::new(0, 255, 255);
-    pub const MAGENTA: Color = Color::new(255, 0, 255);
-    pub const YELLOW: Color = Color::new(255, 255, 0);
-
-    /// Light variants for bright colors
-    pub const BRIGHT_BLACK: Color = Color::new(85, 85, 85);
-    pub const BRIGHT_WHITE: Color = Color::new(255, 255, 255);
-    pub const BRIGHT_RED: Color = Color::new(255, 85, 85);
-    pub const BRIGHT_GREEN: Color = Color::new(85, 255, 85);
-    pub const BRIGHT_BLUE: Color = Color::new(85, 85, 255);
-    pub const BRIGHT_CYAN: Color = Color::new(85, 255, 255);
-    pub const BRIGHT_MAGENTA: Color = Color::new(255, 85, 255);
-    pub const BRIGHT_YELLOW: Color = Color::new(255, 255, 85);
 
     /// Convert to pixel value for given format
-    pub const fn to_pixel(&self, format: PixelFormat) -> u32 {
+    pub const fn to_pixel(self, format: PixelFormat) -> u32 {
         match format {
             PixelFormat::Xrgb8888 | PixelFormat::Rgb888 => {
                 ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)

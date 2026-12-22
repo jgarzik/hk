@@ -24,6 +24,7 @@ pub mod flags {
     /// Loopback interface
     pub const IFF_LOOPBACK: u32 = 1 << 3;
     /// Point-to-point link
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const IFF_POINTOPOINT: u32 = 1 << 4;
     /// Resources allocated
     pub const IFF_RUNNING: u32 = 1 << 6;
@@ -51,6 +52,7 @@ pub mod flags {
 /// RFC 2863 operational states (Linux IF_OPER_*)
 pub mod operstate {
     pub const IF_OPER_UNKNOWN: u8 = 0;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const IF_OPER_NOTPRESENT: u8 = 1;
     pub const IF_OPER_DOWN: u8 = 2;
     pub const IF_OPER_LOWERLAYERDOWN: u8 = 3;
@@ -106,6 +108,7 @@ pub trait NetDeviceOps: Send + Sync {
     /// (`NetDeviceStats::tx_sent`).
     fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError>;
 
+    #[expect(dead_code, reason = "trait method implemented outside net/")]
     fn mac_address(&self) -> [u8; 6];
 
     /// Initial MTU (default: 1500)
@@ -229,14 +232,6 @@ impl NetDeviceStats {
     /// Counter `f` (a `stat::*`), every CPU's part summed
     pub fn get(&self, f: usize) -> u64 {
         self.mib.fold(f)
-    }
-
-    pub fn inc_rx_packets(&self) {
-        self.mib.inc(stat::RX_PACKETS);
-    }
-
-    pub fn add_rx_bytes(&self, bytes: u64) {
-        self.mib.add(stat::RX_BYTES, bytes);
     }
 
     pub fn inc_rx_errors(&self) {

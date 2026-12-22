@@ -41,7 +41,9 @@ pub mod stop_machine;
 pub mod syscall;
 pub mod ucount;
 pub mod umh;
-pub use ucount::{Ucount, Ucounts, UcountsRef, alloc_ucounts, set_cred_ucounts};
+#[cfg(test)]
+pub use ucount::alloc_ucounts;
+pub use ucount::{Ucount, Ucounts, UcountsRef, set_cred_ucounts};
 
 /// Clone flags for clone() syscall (subset of Linux flags)
 ///
@@ -91,10 +93,7 @@ pub mod clone_flags {
     pub const CLONE_INTO_CGROUP: u64 = 0x200000000;
 
     // Namespace clone flags (re-exported from ns module for convenience)
-    pub use crate::ns::{
-        CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER,
-        CLONE_NEWUTS, CLONE_NS_FLAGS,
-    };
+    pub use crate::ns::{CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER};
 }
 
 /// Wait options for waitpid/wait4/waitid
@@ -299,37 +298,13 @@ impl Cred {
         }
     }
 
-    /// No privileges at all (overflow uid/gid 65534, no capabilities,
-    /// empty bounding set): what a context without a task gets, so a
-    /// missing task never runs privileged
-    pub const fn nobody() -> Self {
-        Self {
-            uid: 65534,
-            gid: 65534,
-            suid: 65534,
-            sgid: 65534,
-            euid: 65534,
-            egid: 65534,
-            fsuid: 65534,
-            fsgid: 65534,
-            cap_inheritable: CAP_EMPTY_SET,
-            cap_permitted: CAP_EMPTY_SET,
-            cap_effective: CAP_EMPTY_SET,
-            cap_bset: CAP_EMPTY_SET,
-            cap_ambient: CAP_EMPTY_SET,
-            securebits: 0,
-            groups: GroupInfo::EMPTY,
-            ucounts: UcountsRef::INIT,
-            rcu: CredRcu::new(),
-        }
-    }
-
     /// Create credentials for a specific user/group
     ///
     /// Sets all credential fields (uid, suid, euid, fsuid) to the same value.
     /// For root (uid=0), grants full capabilities.
     /// For non-root, grants empty capabilities. The counters are root's
     /// until `set_cred_ucounts` points them at `uid`'s.
+    #[cfg(test)]
     pub const fn new(uid: Uid, gid: Gid) -> Self {
         // Root gets full caps, non-root gets empty caps
         let (caps, bset) = if uid == 0 {
@@ -357,13 +332,6 @@ impl Cred {
             ucounts: UcountsRef::INIT,
             rcu: CredRcu::new(),
         }
-    }
-
-    /// Check if running as root (fsuid == 0)
-    ///
-    /// Root bypasses most permission checks.
-    pub fn is_root(&self) -> bool {
-        self.fsuid == 0
     }
 }
 
@@ -653,12 +621,15 @@ pub mod prctl_ops {
 /// Capability securebits (Linux `include/uapi/linux/securebits.h`)
 pub mod securebits {
     pub const SECBIT_NOROOT: u32 = 1 << 0;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SECBIT_NOROOT_LOCKED: u32 = 1 << 1;
     pub const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SECBIT_NO_SETUID_FIXUP_LOCKED: u32 = 1 << 3;
     pub const SECBIT_KEEP_CAPS: u32 = 1 << 4;
     pub const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
     pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: u32 = 1 << 7;
 
     pub const SECURE_ALL_BITS: u32 =
@@ -673,6 +644,7 @@ pub mod dumpable {
     /// Dumpable by user (default)
     pub const SUID_DUMP_USER: u8 = 1;
     /// Dumpable by root only
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SUID_DUMP_ROOT: u8 = 2;
 }
 
@@ -841,6 +813,7 @@ pub mod tif {
     /// PTRACE_SINGLESTEP on aarch64: MDSCR_EL1.SS on each return to user
     /// mode (Linux TIF_SINGLESTEP; set and cleared by the tracer while
     /// the task is stopped)
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     pub const SINGLESTEP: u32 = 1 << 6;
     /// arm64: this CPU's FP/SIMD registers do not hold the task's user
     /// state; it is loaded on the way back to user mode (Linux
@@ -965,6 +938,7 @@ pub struct Task {
     /// Arch thread state (Linux thread_struct): arm64 the user FP/SIMD
     /// state while it is not live in a CPU's registers; its own access
     /// rules (`arch::ThreadStruct`)
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     pub thread: crate::arch::ThreadStruct,
     /// Seccomp mode (0 = DISABLED, 1 = STRICT, 2 = FILTER), set by the
     /// task itself; read at every syscall entry
@@ -2406,8 +2380,10 @@ pub const CAP_SYS_TTY_CONFIG: u32 = 26;
 /// Privileged mknod operations
 pub const CAP_MKNOD: u32 = 27;
 /// Take file leases
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CAP_LEASE: u32 = 28;
 /// Write to audit log
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CAP_AUDIT_WRITE: u32 = 29;
 /// Configure audit
 pub const CAP_AUDIT_CONTROL: u32 = 30;
@@ -2416,6 +2392,7 @@ pub const CAP_SETFCAP: u32 = 31;
 /// Override MAC access
 pub const CAP_MAC_OVERRIDE: u32 = 32;
 /// Configure MAC
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CAP_MAC_ADMIN: u32 = 33;
 /// Configure syslog
 pub const CAP_SYSLOG: u32 = 34;
@@ -2424,8 +2401,10 @@ pub const CAP_WAKE_ALARM: u32 = 35;
 /// Prevent system suspend
 pub const CAP_BLOCK_SUSPEND: u32 = 36;
 /// Read audit log
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CAP_AUDIT_READ: u32 = 37;
 /// Performance monitoring
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CAP_PERFMON: u32 = 38;
 /// BPF operations
 pub const CAP_BPF: u32 = 39;
@@ -2445,12 +2424,8 @@ pub const CAP_FULL_SET: KernelCap = KernelCap(CAP_VALID_MASK);
 pub const CAP_EMPTY_SET: KernelCap = KernelCap(0);
 
 impl KernelCap {
-    /// Create a new empty capability set
-    pub const fn empty() -> Self {
-        Self(0)
-    }
-
     /// Create a new full capability set
+    #[cfg(test)]
     pub const fn full() -> Self {
         Self(CAP_VALID_MASK)
     }
@@ -2750,12 +2725,6 @@ pub const IOPRIO_DEFAULT: IoPrio = ioprio_prio_value(IOPRIO_CLASS_BE, 4);
 #[inline]
 pub const fn ioprio_prio_class(ioprio: IoPrio) -> u16 {
     ioprio >> IOPRIO_CLASS_SHIFT
-}
-
-/// Extract priority data/level from ioprio value
-#[inline]
-pub const fn ioprio_prio_data(ioprio: IoPrio) -> u16 {
-    ioprio & IOPRIO_PRIO_MASK
 }
 
 /// Construct ioprio value from class and data

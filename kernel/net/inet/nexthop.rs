@@ -32,8 +32,11 @@ use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList};
 
 /// Address families used by nexthop objects.
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const AF_UNSPEC: u8 = 0;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const AF_INET: u8 = 2;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const AF_INET6: u8 = 10;
 
 /// Nexthop group types (Linux `NEXTHOP_GRP_TYPE_*`).
@@ -61,7 +64,6 @@ pub struct NhGroupMember {
 /// A multipath nexthop group.
 pub struct NhGroup {
     pub members: Vec<NhGroupMember>,
-    pub total_weight: u64,
 }
 
 /// Payload of a [`Nexthop`] object (swapped atomically on `NLM_F_REPLACE`).
@@ -411,7 +413,6 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
         members
             .try_reserve_exact(specs.len())
             .map_err(|_| KernelError::OutOfMemory)?;
-        let mut total_weight: u64 = 0;
         for (idx, &(mid, weight)) in specs.iter().enumerate() {
             if mid == 0 || weight == 0 {
                 return Err(KernelError::InvalidArgument);
@@ -427,15 +428,9 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
             if member.is_blackhole() && specs.len() > 1 {
                 return Err(KernelError::InvalidArgument);
             }
-            total_weight = total_weight
-                .checked_add(u64::from(weight))
-                .ok_or(KernelError::InvalidArgument)?;
             members.push(NhGroupMember { nh: member, weight });
         }
-        return Ok(NhKind::Group(NhGroup {
-            members,
-            total_weight,
-        }));
+        return Ok(NhKind::Group(NhGroup { members }));
     }
 
     if cfg.blackhole {
@@ -648,21 +643,14 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
             continue;
         };
         let mut remaining: Vec<NhGroupMember> = Vec::new();
-        let mut total_weight: u64 = 0;
         for m in &grp.members {
-            if m.nh.id != id {
-                total_weight += u64::from(m.weight);
-                if remaining.try_reserve(1).is_ok() {
-                    remaining.push(m.clone());
-                }
+            if m.nh.id != id && remaining.try_reserve(1).is_ok() {
+                remaining.push(m.clone());
             }
         }
         if remaining.is_empty() {
             remove_nexthop(rtnl, net, &grp_nh, NlInfo::default());
-        } else if let Ok(updated) = try_arc(NhKind::Group(NhGroup {
-            members: remaining,
-            total_weight,
-        })) {
+        } else if let Ok(updated) = try_arc(NhKind::Group(NhGroup { members: remaining })) {
             // Drop the previous Arc<NhKind> outside the leaf spinlock.
             let old = core::mem::replace(&mut *grp_nh.inner.write(), updated);
             drop(old);

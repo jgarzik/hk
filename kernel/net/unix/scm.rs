@@ -139,10 +139,6 @@ pub fn too_many_fds() -> bool {
 }
 
 impl FpList {
-    pub fn len(&self) -> usize {
-        self.files.len()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }

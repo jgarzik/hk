@@ -64,16 +64,6 @@ use crate::time::timer::ArcTimer;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
 
-/// Four-tuple + namespace key for IPv6 TCP connections.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tuple6 {
-    pub net_id: u64,
-    pub laddr: Ipv6Addr,
-    pub lport: u16,
-    pub raddr: Ipv6Addr,
-    pub rport: u16,
-}
-
 /// Snapshot entry for `/proc/net/tcp6` and `sock_diag`.
 #[derive(Clone, Copy)]
 pub struct Tcp6DiagRow {

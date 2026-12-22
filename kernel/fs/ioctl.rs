@@ -38,12 +38,14 @@ impl IocDir {
     }
 
     /// True if the command reads data from kernel to user (`_IOC_READ`).
+    #[cfg(test)]
     #[inline]
     pub const fn is_read(self) -> bool {
         matches!(self, Self::Read | Self::ReadWrite)
     }
 
     /// True if the command writes data from user to kernel (`_IOC_WRITE`).
+    #[cfg(test)]
     #[inline]
     pub const fn is_write(self) -> bool {
         matches!(self, Self::Write | Self::ReadWrite)
@@ -94,6 +96,7 @@ impl IoctlCmd {
     }
 
     /// Encode Linux `_IO(ty, nr)`.
+    #[cfg(test)]
     #[inline]
     pub const fn io(ty: u8, nr: u8) -> Self {
         Self::ioc(IocDir::None, ty, nr, 0)

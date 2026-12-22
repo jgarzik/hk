@@ -43,8 +43,10 @@ pub use cgroup::{CgroupNamespace, INIT_CGROUP_NS};
 pub use common::{Namespace, NsCommon, NsRef};
 pub use pid::{INIT_PID_NS, PidNamespace};
 pub use setns::sys_setns;
-pub use user::{INIT_USER_NS, UidGidExtent, UidGidMap, UserNamespace};
-pub use uts::{__NEW_UTS_LEN, INIT_UTS_NS, NewUtsname, UTS_FIELD_SIZE, UtsNamespace};
+#[cfg(test)]
+pub use user::UidGidMap;
+pub use user::{INIT_USER_NS, UserNamespace};
+pub use uts::{INIT_UTS_NS, UtsNamespace};
 
 use crate::ipc::{INIT_IPC_NS, IpcNamespace};
 pub use net::{INIT_NET_NS, NetNamespace, NetRef, init_net_ns};
@@ -280,11 +282,6 @@ impl MntNamespace {
     /// Get the root mount
     pub fn get_root(&self) -> Option<MountRef> {
         self.root.read().clone()
-    }
-
-    /// Get the root dentry
-    pub fn get_root_dentry(&self) -> Option<crate::fs::dentry::DentryRef> {
-        self.get_root().map(|m| m.root.clone())
     }
 
     /// Where "/" lands in this namespace (Linux LOOKUP_DOWN from the

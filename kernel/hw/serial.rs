@@ -748,10 +748,6 @@ pub mod ports {
     pub const COM1: u16 = 0x3F8;
     /// COM2 - Secondary serial port
     pub const COM2: u16 = 0x2F8;
-    /// COM3 - Tertiary serial port
-    pub const COM3: u16 = 0x3E8;
-    /// COM4 - Quaternary serial port
-    pub const COM4: u16 = 0x2E8;
 }
 
 /// Static serial hardware driver instances for standard COM ports

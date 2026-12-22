@@ -88,13 +88,6 @@ impl CgroupNamespace {
     pub fn translate_path(&self, cgroup: &Cgroup) -> Vec<u8> {
         cgroup.path_from(&self.root)
     }
-
-    /// Check if a cgroup is visible in this namespace
-    ///
-    /// A cgroup is visible if it's the namespace root or a descendant.
-    pub fn is_visible(&self, cgroup: &Arc<Cgroup>) -> bool {
-        Arc::ptr_eq(cgroup, &self.root) || cgroup.is_descendant_of(&self.root)
-    }
 }
 
 /// Initial (root) cgroup namespace

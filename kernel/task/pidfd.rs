@@ -202,8 +202,3 @@ pub fn pidfd_task(file: &File) -> Result<crate::task::tasklist::TaskRef, KernelE
     let pidfd = get_pidfd(file).ok_or(KernelError::BadFd)?;
     crate::task::tasklist::get_pid_task(&pidfd.pid).ok_or(KernelError::NoProcess)
 }
-
-/// Check if a file is a pidfd
-pub fn is_pidfd(file: &File) -> bool {
-    file.f_op.as_any().is::<PidfdFileOps>()
-}

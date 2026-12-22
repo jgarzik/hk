@@ -253,6 +253,7 @@ impl MsiVectors {
     }
 
     /// True if empty (never for an active `MsiVectors`).
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.irqs.is_empty()
     }
@@ -320,6 +321,7 @@ pub struct PciIrqVectors {
 
 /// Active per-vector IRQ handler acquired from [`PciIrqVectors::request`].
 #[must_use]
+#[expect(dead_code, reason = "RAII guard variants held for Drop")]
 pub enum PciIrqHandler<T: IrqHandler + 'static> {
     Msix(MsixHandler<T>),
     Msi(MsiHandler<T>),
@@ -419,6 +421,7 @@ impl PciIrqVectors {
     }
 
     /// Never true for a live allocation.
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -458,11 +461,6 @@ impl PciIrqVectors {
             }
         }
     }
-}
-
-/// Linux-style free helper (drops the `Arc<PciIrqVectors>`).
-pub fn pci_free_irq_vectors(vecs: Arc<PciIrqVectors>) {
-    drop(vecs);
 }
 
 #[cfg(test)]

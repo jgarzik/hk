@@ -25,16 +25,22 @@ pub type KeyPerm = u32;
 
 // Possessor permissions (bits 24-29)
 /// Possessor can view key attributes
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_POS_VIEW: u32 = 0x01000000;
 /// Possessor can read key payload
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_POS_READ: u32 = 0x02000000;
 /// Possessor can update key payload
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_POS_WRITE: u32 = 0x04000000;
 /// Possessor can search keyring
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_POS_SEARCH: u32 = 0x08000000;
 /// Possessor can link key to keyring
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_POS_LINK: u32 = 0x10000000;
 /// Possessor can change key attributes
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_POS_SETATTR: u32 = 0x20000000;
 /// All possessor permissions
 pub const KEY_POS_ALL: u32 = 0x3f000000;
@@ -45,44 +51,58 @@ pub const KEY_USR_VIEW: u32 = 0x00010000;
 /// Owner can read key payload
 pub const KEY_USR_READ: u32 = 0x00020000;
 /// Owner can update key payload
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_USR_WRITE: u32 = 0x00040000;
 /// Owner can search keyring
 pub const KEY_USR_SEARCH: u32 = 0x00080000;
 /// Owner can link key to keyring
 pub const KEY_USR_LINK: u32 = 0x00100000;
 /// Owner can change key attributes
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_USR_SETATTR: u32 = 0x00200000;
 /// All owner permissions
 pub const KEY_USR_ALL: u32 = 0x003f0000;
 
 // Group permissions (bits 8-13)
 /// Group can view key attributes
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_GRP_VIEW: u32 = 0x00000100;
 /// Group can read key payload
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_GRP_READ: u32 = 0x00000200;
 /// Group can update key payload
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_GRP_WRITE: u32 = 0x00000400;
 /// Group can search keyring
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_GRP_SEARCH: u32 = 0x00000800;
 /// Group can link key to keyring
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_GRP_LINK: u32 = 0x00001000;
 /// Group can change key attributes
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_GRP_SETATTR: u32 = 0x00002000;
 /// All group permissions
 pub const KEY_GRP_ALL: u32 = 0x00003f00;
 
 // Other permissions (bits 0-5)
 /// Others can view key attributes
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_OTH_VIEW: u32 = 0x00000001;
 /// Others can read key payload
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_OTH_READ: u32 = 0x00000002;
 /// Others can update key payload
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_OTH_WRITE: u32 = 0x00000004;
 /// Others can search keyring
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_OTH_SEARCH: u32 = 0x00000008;
 /// Others can link key to keyring
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_OTH_LINK: u32 = 0x00000010;
 /// Others can change key attributes
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_OTH_SETATTR: u32 = 0x00000020;
 /// All other permissions
 pub const KEY_OTH_ALL: u32 = 0x0000003f;
@@ -263,11 +283,6 @@ impl Key {
         self.payload.read().clone()
     }
 
-    /// Get the payload length (without copying)
-    pub fn payload_len(&self) -> usize {
-        self.payload.read().as_ref().map(|p| p.len()).unwrap_or(0)
-    }
-
     /// Get the key's current state
     pub fn state(&self) -> KeyState {
         KeyState::from(self.state.load(Ordering::Acquire))
@@ -281,11 +296,6 @@ impl Key {
     /// Check if key is revoked
     pub fn is_revoked(&self) -> bool {
         self.state() == KeyState::Revoked
-    }
-
-    /// Check if key is dead
-    pub fn is_dead(&self) -> bool {
-        self.state() == KeyState::Dead
     }
 
     /// Revoke the key (Linux key_revoke, under key->sem): an
@@ -480,21 +490,6 @@ impl Key {
     /// The serials of the live keys in this keyring
     pub fn keyring_keys(&self) -> Vec<KeySerial> {
         self.links().iter().map(|k| k.serial).collect()
-    }
-
-    /// Get the number of keys in this keyring
-    pub fn keyring_count(&self) -> usize {
-        self.links().len()
-    }
-
-    /// A matching key directly in this keyring
-    pub fn keyring_search(&self, type_name: &str, description: &str) -> Option<Arc<Key>> {
-        if !self.is_keyring() {
-            return None;
-        }
-        self.links()
-            .into_iter()
-            .find(|k| k.matches(type_name, description))
     }
 
     /// An instantiated, unrevoked key of this type and description

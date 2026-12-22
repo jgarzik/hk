@@ -49,18 +49,13 @@ impl DevId {
         Self { major: 0, minor: 0 }
     }
 
-    /// Check if this is the null device
-    pub const fn is_null(&self) -> bool {
-        self.major == 0 && self.minor == 0
-    }
-
     /// Encode as a single u32 (Linux dev_t style: 12-bit major, 20-bit minor)
     pub const fn encode(&self) -> u32 {
         ((self.major as u32) << 20) | (self.minor as u32 & 0xFFFFF)
     }
 
     /// Encode as a user dev_t (st_rdev; Linux new_encode_dev)
-    pub const fn to_user(&self) -> u64 {
+    pub const fn to_user(self) -> u64 {
         let (ma, mi) = (self.major as u64, self.minor as u64);
         (mi & 0xff) | (ma << 8) | ((mi & !0xff) << 12)
     }
@@ -72,14 +67,6 @@ impl DevId {
             minor: ((dev & 0xff) | ((dev >> 12) & !0xff)) as u16,
         }
     }
-
-    /// Decode from a single u32
-    pub const fn decode(dev: u32) -> Self {
-        Self {
-            major: ((dev >> 20) & 0xFFF) as u16,
-            minor: (dev & 0xFFFFF) as u16,
-        }
-    }
 }
 
 /// Well-known major device numbers (following Linux conventions)
@@ -87,12 +74,14 @@ pub mod major {
     use super::DevMajor;
 
     /// Unnamed/null device
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const UNNAMED: DevMajor = 0;
     /// Memory devices (/dev/null, /dev/zero, /dev/random)
     pub const MEM: DevMajor = 1;
     /// TTY devices (ttyS*)
     pub const TTY: DevMajor = 4;
     /// Serial ports (ttyS*)
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub const TTYS: DevMajor = 4;
     /// TTY special devices (/dev/tty, /dev/console, /dev/ptmx)
     pub const TTYAUX: DevMajor = 5;
@@ -103,37 +92,24 @@ pub mod major {
     /// Input event devices (/dev/input/event*, Linux INPUT_MAJOR)
     pub const INPUT: DevMajor = 13;
     /// SCSI generic devices (/dev/sg*, Linux SCSI_GENERIC_MAJOR)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SCSI_GENERIC: DevMajor = 21;
     /// Unix98 pty slave devices (/dev/pts/*, majors 136..=143)
     pub const UNIX98_PTY_SLAVE_MAJOR: DevMajor = 136;
     /// USB serial ports (ttyUSB*)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const TTYUSB: DevMajor = 188;
     /// USB device nodes (/dev/bus/usb/BBB/DDD, Linux USB_DEVICE_MAJOR)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const USB_DEVICE: DevMajor = 189;
     /// AMBA serial ports (ttyAMA*, the arm64 PL011)
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     pub const AMBA: DevMajor = 204;
     /// Real-Time Clocks (/dev/rtc*, Linux dynamic RTC major)
     pub const RTC: DevMajor = 254;
     /// Block device placeholder (for future)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const BLOCK: DevMajor = 0;
-}
-
-/// Device type enumeration
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeviceType {
-    /// No device (regular file, directory, etc.)
-    None,
-    /// Character device
-    Char,
-    /// Block device (placeholder for future)
-    Block,
-}
-
-impl DeviceType {
-    /// Check if this is a device type (char or block)
-    pub const fn is_device(&self) -> bool {
-        matches!(self, DeviceType::Char | DeviceType::Block)
-    }
 }
 
 /// Character device trait (Linux file_operations of a cdev)
@@ -143,6 +119,10 @@ impl DeviceType {
 /// syscall returns.
 pub trait CharDevice: Send + Sync {
     /// Device name for identification
+    #[expect(
+        dead_code,
+        reason = "implemented by character device drivers outside fs/"
+    )]
     fn name(&self) -> &str;
 
     /// Open (Linux f_op->open): `file` carries the open flags and may
@@ -299,21 +279,6 @@ impl CharDeviceRegistry {
     /// Look up a character device by ID
     pub fn get(&self, id: DevId) -> Option<Arc<dyn CharDevice>> {
         self.devices.get(&id).cloned()
-    }
-
-    /// Check if a device is registered
-    pub fn contains(&self, id: DevId) -> bool {
-        self.devices.contains_key(&id)
-    }
-
-    /// Get number of registered devices
-    pub fn len(&self) -> usize {
-        self.devices.len()
-    }
-
-    /// Check if registry is empty
-    pub fn is_empty(&self) -> bool {
-        self.devices.is_empty()
     }
 }
 
@@ -523,12 +488,6 @@ impl CharDevice for RandomCharDevice {
         Ok(done)
     }
 }
-
-/// Static null device instance
-pub static NULL_CHARDEV: NullCharDevice = NullCharDevice;
-
-/// Static zero device instance
-pub static ZERO_CHARDEV: ZeroCharDevice = ZeroCharDevice;
 
 /// The mem class (Linux drivers/char/mem.c mem_class)
 pub static MEM_CLASS: Class = Class::new("mem", Some(mem_devnode));

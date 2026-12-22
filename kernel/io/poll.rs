@@ -69,10 +69,13 @@ pub const POLLMSG: u16 = 0x0400;
 pub const POLLRDHUP: u16 = 0x2000;
 
 /// Default readable events mask
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const POLL_IN_EVENTS: u16 = POLLIN | POLLRDNORM;
 /// Default writable events mask
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const POLL_OUT_EVENTS: u16 = POLLOUT | POLLWRNORM;
 /// Error events (always checked)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const POLL_ERR_EVENTS: u16 = POLLERR | POLLHUP;
 
 // =============================================================================
@@ -95,76 +98,6 @@ crate::pod!(PollFd {
     events,
     revents
 });
-
-/// fd_set for select(2) - 1024 bits = 128 bytes
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FdSet {
-    pub bits: [u64; 16], // 16 * 64 = 1024 bits
-}
-
-impl FdSet {
-    /// Create an empty fd_set
-    pub const fn new() -> Self {
-        Self { bits: [0; 16] }
-    }
-
-    /// Check if fd is set
-    pub fn is_set(&self, fd: i32) -> bool {
-        if !(0..1024).contains(&fd) {
-            return false;
-        }
-        let idx = fd as usize / 64;
-        let bit = fd as usize % 64;
-        (self.bits[idx] >> bit) & 1 != 0
-    }
-
-    /// Set fd
-    pub fn set(&mut self, fd: i32) {
-        if !(0..1024).contains(&fd) {
-            return;
-        }
-        let idx = fd as usize / 64;
-        let bit = fd as usize % 64;
-        self.bits[idx] |= 1 << bit;
-    }
-
-    /// Clear fd
-    pub fn clear(&mut self, fd: i32) {
-        if !(0..1024).contains(&fd) {
-            return;
-        }
-        let idx = fd as usize / 64;
-        let bit = fd as usize % 64;
-        self.bits[idx] &= !(1 << bit);
-    }
-
-    /// Clear all
-    pub fn zero(&mut self) {
-        self.bits = [0; 16];
-    }
-
-    /// Count set bits up to nfds
-    pub fn count(&self, nfds: i32) -> i32 {
-        let mut count = 0;
-        for fd in 0..nfds.min(1024) {
-            if self.is_set(fd) {
-                count += 1;
-            }
-        }
-        count
-    }
-
-    /// Get number of bytes needed for nfds
-    pub fn bytes_for_nfds(nfds: i32) -> usize {
-        if nfds <= 0 {
-            return 0;
-        }
-        // Round up to nearest 8 bytes (64 bits)
-        let bits = nfds as usize;
-        bits.div_ceil(64) * 8
-    }
-}
 
 // =============================================================================
 // Poll Context (Per-Syscall State)
@@ -253,11 +186,6 @@ impl PollContext {
         wq.add_wait_queue(entry.as_ref());
         self.entries
             .push((core::ptr::from_ref::<WaitQueue>(wq), entry));
-    }
-
-    /// Number of registrations
-    pub fn entry_count(&self) -> usize {
-        self.entries.len()
     }
 }
 
@@ -380,11 +308,6 @@ impl<'a> PollTable<'a> {
         self.qproc_enabled = false;
     }
 
-    /// Check if registrations are enabled
-    pub fn is_enabled(&self) -> bool {
-        self.qproc_enabled
-    }
-
     /// Set the event key for the next poll_wait call
     pub fn set_key(&mut self, events: u16) {
         // Include error/hangup events that are always monitored
@@ -408,21 +331,6 @@ pub fn poll_to_select(events: u16) -> (bool, bool, bool) {
     (readable, writable, exceptional)
 }
 
-/// Convert select category to poll events
-pub fn select_to_poll(readable: bool, writable: bool, exceptional: bool) -> u16 {
-    let mut events = 0u16;
-    if readable {
-        events |= POLLIN | POLLRDNORM;
-    }
-    if writable {
-        events |= POLLOUT | POLLWRNORM;
-    }
-    if exceptional {
-        events |= POLLPRI;
-    }
-    events
-}
-
 // =============================================================================
 // Default Poll Mask
 // =============================================================================
@@ -431,8 +339,3 @@ pub fn select_to_poll(readable: bool, writable: bool, exceptional: bool) -> u16 
 ///
 /// Regular files are always readable and writable.
 pub const DEFAULT_POLLMASK: u16 = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
-
-/// Default poll mask for directories
-///
-/// Directories cannot be read/written via read()/write().
-pub const DIR_POLLMASK: u16 = POLLERR;

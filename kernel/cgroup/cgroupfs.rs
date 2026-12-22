@@ -79,11 +79,6 @@ impl CgroupControlFileType {
         matches!(self, Self::Procs | Self::SubtreeControl)
     }
 
-    /// Get file mode
-    pub fn mode(&self) -> u16 {
-        if self.is_writable() { 0o644 } else { 0o444 }
-    }
-
     /// Parse filename to control file type
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
@@ -137,11 +132,6 @@ impl CgroupfsInodeData {
             | Self::ControlFile { cgroup, .. }
             | Self::SubsysFile { cgroup, .. } => cgroup.upgrade(),
         }
-    }
-
-    /// Check if this is a directory
-    pub fn is_directory(&self) -> bool {
-        matches!(self, Self::Directory { .. })
     }
 }
 

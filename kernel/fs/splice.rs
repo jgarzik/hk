@@ -64,61 +64,8 @@ pub const SPLICE_F_GIFT: u32 = 0x08;
 const SPLICE_F_ALL: u32 = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT;
 
 // =============================================================================
-// Splice helper types
-// =============================================================================
-
-/// Direction of splice operation
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpliceDirection {
-    /// From file/socket to pipe
-    ToPipe,
-    /// From pipe to file/socket
-    FromPipe,
-}
-
-// =============================================================================
 // Splice operations on pipe
 // =============================================================================
-
-/// Insert a page reference into a pipe (for splice file->pipe)
-///
-/// This is the core zero-copy operation: we take a page from the source
-/// (page cache) and insert a reference to it into the pipe without copying.
-///
-/// # Arguments
-/// * `pipe` - Target pipe to insert into
-/// * `page` - Page to insert (refcount already incremented by caller)
-/// * `offset` - Offset within page where data starts
-/// * `len` - Length of valid data
-///
-/// # Returns
-/// Number of bytes inserted, or error
-pub fn splice_to_pipe(
-    pipe: &Pipe,
-    page: Arc<PipePage>,
-    offset: u32,
-    len: u32,
-) -> Result<usize, KernelError> {
-    let mut inner = pipe.lock();
-
-    if inner.is_full() {
-        return Err(KernelError::WouldBlock);
-    }
-
-    // Create a pipe buffer for the page
-    // Don't set OWNED flag - the page belongs to page cache, not pipe
-    let buf = PipeBuffer::new(page, offset, len, 0);
-
-    match inner.push_buffer(buf) {
-        Ok(()) => {
-            // Wake readers - there's data
-            drop(inner);
-            pipe.wake_readers();
-            Ok(len as usize)
-        }
-        Err(_) => Err(KernelError::WouldBlock),
-    }
-}
 
 /// Link pipe buffers for tee() operation
 ///

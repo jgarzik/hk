@@ -577,23 +577,8 @@ impl<T> RcuOnceArc<T> {
         unsafe { p.as_ref() }
     }
 
-    /// A reference to the current version, if any
-    pub fn get(&self) -> Option<Arc<T>> {
-        let g = read_lock();
-        let a = self.read(&g).map(|v| {
-            let p = core::ptr::from_ref(v);
-            // SAFETY: `v` is borrowed from a version still allocated
-            // (`read`, `g` held), an `Arc::into_raw`, so its count is live
-            unsafe {
-                Arc::increment_strong_count(p);
-                Arc::from_raw(p)
-            }
-        });
-        drop(g);
-        a
-    }
-
     /// The cell holds nothing
+    #[cfg(test)]
     pub fn is_none(&self) -> bool {
         self.ptr.load(Ordering::Relaxed).is_null()
     }

@@ -35,9 +35,6 @@ pub trait KeyType: Send + Sync {
     ///
     /// Format: "type;uid;gid;perm;description"
     fn describe(&self, key: &Key) -> String;
-
-    /// Called when the key is being destroyed
-    fn destroy(&self, _key: &Key) {}
 }
 
 // =============================================================================

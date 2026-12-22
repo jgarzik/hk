@@ -99,6 +99,7 @@ pub fn kstrtoll(s: &[u8], base: u32) -> Result<i64, KernelError> {
 }
 
 /// Linux kstrtoint: `kstrtoll` within i32
+#[cfg(test)]
 pub fn kstrtoint(s: &[u8], base: u32) -> Result<i32, KernelError> {
     i32::try_from(kstrtoll(s, base)?).map_err(|_| KernelError::Range)
 }

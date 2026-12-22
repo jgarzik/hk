@@ -379,7 +379,7 @@ impl Children {
     }
 
     /// Entries at position `pos` or later, in position order
-    pub fn from_pos(&self, pos: u64) -> impl Iterator<Item = (u64, &[u8], &InodeRef)> {
+    pub fn iter_from(&self, pos: u64) -> impl Iterator<Item = (u64, &[u8], &InodeRef)> {
         self.by_pos.range(pos..).filter_map(|(&p, name)| {
             self.by_name
                 .get(name)
@@ -1190,7 +1190,7 @@ impl FileOps for RamfsFileOps {
         }
 
         let children = ramfs_data.children.read();
-        for (pos, name, child) in children.from_pos(ctx.pos) {
+        for (pos, name, child) in children.iter_from(ctx.pos) {
             let file_type = child.mode().file_type().unwrap_or(FileType::Regular);
             let e = DirEntry {
                 ino: child.ino,

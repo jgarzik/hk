@@ -952,21 +952,6 @@ impl File {
         self.write_at(buf, Some(offset), RwFlags::empty(), None)
     }
 
-    /// Read with RWF flags (for preadv2/pwritev2 with RWF_NOWAIT support)
-    pub fn read_with_flags(&self, buf: &mut [u8], flags: RwFlags) -> Result<usize, KernelError> {
-        self.read_iter(&mut IovDest::kernel(buf), None, flags)
-    }
-
-    /// Positioned read with RWF flags
-    pub fn pread_with_flags(
-        &self,
-        buf: &mut [u8],
-        offset: u64,
-        flags: RwFlags,
-    ) -> Result<usize, KernelError> {
-        self.read_iter(&mut IovDest::kernel(buf), Some(offset), flags)
-    }
-
     /// Write `buf` at `at` (None: the file position, which advances);
     /// see [`File::write_iter`]
     pub fn write_at(
@@ -1469,14 +1454,6 @@ impl Drop for DenyWrite {
     }
 }
 
-/// Drop a reference (Linux fput): the last one's release runs later,
-/// with nothing held, in the dropping task on its way back to user mode
-/// (task_work), or from interrupt context, a kernel thread or a task
-/// past `exit_task_work` in the system workqueue (`delayed_fput`)
-pub fn fput(f: FileRef) {
-    drop(f);
-}
-
 /// close(2)'s drop (Linux fput_close_sync): the last reference releases
 /// the file before returning, so the close is complete when the call
 /// returns (a pipe's reader sees EOF, a socket is gone). The caller
@@ -1620,8 +1597,6 @@ pub fn generic_write_sync(
     Ok(n)
 }
 
-pub use super::ioctl::{FIONREAD, put_fionread};
-
 /// The operations of a path-only (O_PATH) file (Linux do_dentry_open's
 /// empty_fops): none, as no I/O reaches it
 pub struct EmptyFileOps;
@@ -1633,39 +1608,6 @@ impl FileOps for EmptyFileOps {
 }
 
 pub static EMPTY_FOPS: EmptyFileOps = EmptyFileOps;
-
-/// Null file ops - returns errors for all operations
-pub struct NullFileOps;
-
-impl FileOps for NullFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _flags: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-
-    fn write_iter(
-        &self,
-        _file: &File,
-        _from: &mut IovSource<'_>,
-        _at: Option<u64>,
-        _flags: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-
-    fn poll(&self, _file: &File, _pt: Option<&mut PollTable<'_>>) -> u16 {
-        POLLERR
-    }
-}
 
 /// Generic regular-file write under `inode.i_rwsem` (Linux
 /// `generic_file_write_iter`). Enforces `IS_SWAPFILE`, `O_APPEND` /
@@ -1718,9 +1660,6 @@ pub fn generic_file_write_iter(
     // After i_rwsem is released
     generic_write_sync(file, pos, n, flags)
 }
-
-/// Static null file ops
-pub static NULL_FILE_OPS: NullFileOps = NullFileOps;
 
 // ============================================================================
 // Character Device File Operations

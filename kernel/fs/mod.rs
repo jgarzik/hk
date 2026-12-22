@@ -62,29 +62,18 @@ pub mod tracefs;
 pub use crate::util::error::KernelError;
 use crate::util::error::KernelResult;
 pub use dac::{MAY_EXEC, MAY_READ, MAY_WRITE};
-pub use dentry::{DCACHE, Dentry, DentryCache, DentryRef, is_subdir};
+pub use dentry::{DCACHE, Dentry, DentryRef, is_subdir};
 pub use file::{
-    CHAR_FILE_OPS, DirContext, DirEntry, File, FileOps, FileRef, RwFlags, file_count, flags, seek,
+    CHAR_FILE_OPS, DirContext, DirEntry, File, FileOps, FileRef, RwFlags, file_count, flags,
 };
 pub use fsstruct::{FsStruct, exit_task_fs, get_task_fs, init_task_fs};
-pub use inode::{
-    DevId, DeviceType, FileType, Gid, Inode, InodeAttr, InodeMode, InodeOps, InodeRef, Uid,
-};
+pub use inode::{DevId, FileType, Inode, InodeMode, InodeRef};
 pub use ioctl::IoctlCmd;
-pub use mount::{Mount, do_umount, follow_mount, umount_flags};
 pub use namei::{LookupFlags, lookup_one, lookup_path, lookup_path_at, lookup_path_flags};
 pub use pageio::blkdev_ops::BLOCK_FILE_OPS;
 pub use path_ref::Path;
-pub use proc::{NamespaceType, PROCFS_FILE_OPS, PROCFS_TYPE, ProcfsInodeData, ProcfsInodeWrapper};
-pub use ramfs::{
-    RAMFS_FILE_OPS, RAMFS_INODE_OPS, RAMFS_TYPE, RamfsInodeData, ramfs_create_blkdev,
-    ramfs_create_chrdev, ramfs_create_dir, ramfs_create_dir_with_timestamp,
-    ramfs_create_file_with_timestamp, ramfs_mkpath_with_timestamp,
-};
-pub use superblock::{
-    FileSystemType, LinuxStatFs, MSDOS_SUPER_MAGIC, PROC_SUPER_MAGIC, RAMFS_MAGIC, StatFs,
-    SuperBlock, SuperOps, find_filesystem, init_fs_registry, register_filesystem,
-};
+pub use ramfs::{RAMFS_FILE_OPS, ramfs_create_chrdev, ramfs_create_dir};
+pub use superblock::{LinuxStatFs, SuperBlock, init_fs_registry};
 
 use alloc::sync::Arc;
 
@@ -153,7 +142,6 @@ pub fn open_exec(path: Path) -> KernelResult<FileRef> {
 pub fn lock_rename(p1: &DentryRef, p2: &DentryRef) -> RenameLock {
     let lock = |d: &DentryRef| d.get_inode().map(|i| i.lock_arc());
     let mut g = RenameLock {
-        trap: None,
         locks: [None, None],
         sb: None,
     };
@@ -172,10 +160,8 @@ pub fn lock_rename(p1: &DentryRef, p2: &DentryRef) -> RenameLock {
 
     // Ancestor first (parent before child), else by address
     let first_p1 = if is_subdir(p2, p1) {
-        g.trap = Some(p1.clone());
         true
     } else if is_subdir(p1, p2) {
-        g.trap = Some(p2.clone());
         false
     } else {
         DentryRef::as_ptr(p1) < DentryRef::as_ptr(p2)
@@ -190,18 +176,10 @@ pub fn lock_rename(p1: &DentryRef, p2: &DentryRef) -> RenameLock {
 /// superblock's rename mutex (Linux unlock_rename)
 #[must_use]
 pub struct RenameLock {
-    trap: Option<DentryRef>,
     /// The parents' i_rwsem, in the order taken
     locks: [Option<inode::InodeLockArc>; 2],
     /// Its s_vfs_rename_mutex is held (cross-directory)
     sb: Option<Arc<SuperBlock>>,
-}
-
-impl RenameLock {
-    /// The parent that is an ancestor of the other, if one is
-    pub fn trap(&self) -> Option<&DentryRef> {
-        self.trap.as_ref()
-    }
 }
 
 impl Drop for RenameLock {

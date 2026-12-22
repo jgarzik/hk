@@ -48,7 +48,7 @@ use crate::sync::waitqueue::WaitQueue;
 pub use crate::fs::chardev::{DevId, DevMajor, DevMinor};
 use crate::mm::writeback::{BdiWriteback, bdi_register, bdi_unregister};
 use crate::util::error::KernelError;
-use crate::util::kalloc::{arc_nofail, box_nofail, try_arc};
+use crate::util::kalloc::{box_nofail, try_arc};
 use crate::util::smallvec::SmallVec;
 
 use super::blk_mq::BlkMq;
@@ -63,8 +63,10 @@ pub mod major {
     use super::DevMajor;
 
     /// RAM disks
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const RAMDISK: DevMajor = 1;
     /// SCSI disks sda..sdp (16 minors each)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SCSI_DISK: DevMajor = 8;
 }
 
@@ -74,6 +76,7 @@ pub const SECTOR_SHIFT: u32 = 9;
 const PAGE: usize = 4096;
 /// Default cap on a request's sectors when the device has none (Linux
 /// BLK_DEF_MAX_SECTORS_CAP: 4 MiB)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const BLK_DEF_MAX_SECTORS_CAP: u32 = (4 << 20) >> SECTOR_SHIFT;
 
 // ============================================================================
@@ -87,12 +90,6 @@ const DYN_MAJOR_MAX: DevMajor = 254;
 /// mutex)
 static MAJORS: crate::sync::Mutex<BTreeMap<DevMajor, alloc::borrow::Cow<'static, str>>> =
     crate::sync::Mutex::new(BTreeMap::new());
-
-/// Register block major `major` for `name`; 0 picks the highest free
-/// one (Linux register_blkdev). Returns the major.
-pub fn register_blkdev(major: DevMajor, name: &'static str) -> Result<DevMajor, KernelError> {
-    register_blkdev_dyn(major, alloc::borrow::Cow::Borrowed(name))
-}
 
 /// Register block major `major` with an owned or static name (for loadable `.ko` modules).
 pub fn register_blkdev_dyn(
@@ -134,12 +131,6 @@ pub enum BioOp {
     Write,
     /// Make completed writes durable (Linux REQ_OP_FLUSH / REQ_PREFLUSH)
     Flush,
-}
-
-impl BioOp {
-    pub fn is_write(self) -> bool {
-        self != BioOp::Read
-    }
 }
 
 bitflags::bitflags! {
@@ -212,6 +203,7 @@ pub struct BioEndIo {
 
 impl BioEndIo {
     /// Completion callback taking no context payload.
+    #[cfg(test)]
     pub fn from_fn(f: fn(Box<Bio>)) -> Self {
         /// # Safety
         /// `data` is a `fn(Box<Bio>)` pointer stored by [`BioEndIo::from_fn`].
@@ -708,11 +700,6 @@ impl RequestQueue {
             in_flight: AtomicUsize::new(0),
             drain_wq: WaitQueue::new(),
         }
-    }
-
-    /// Queue of a blk-mq driver
-    pub fn new_mq(mq: BlkMq, limits: QueueLimits, cache: WriteCache) -> Self {
-        Self::new_mq_arc(arc_nofail(mq), limits, cache)
     }
 
     /// Queue of a blk-mq driver sharing an existing `Arc<BlkMq>`
@@ -1304,10 +1291,6 @@ impl Disk {
         let st = self.open_mutex.lock();
         st.part_tbl.iter().flatten().cloned().collect()
     }
-
-    pub fn devt(&self) -> DevId {
-        DevId::new(self.major, self.first_minor)
-    }
 }
 
 /// The whole disk or one partition (Linux struct block_device)
@@ -1322,8 +1305,6 @@ pub struct BlockDevice {
     nr_sects: u64,
     pub dev: DevId,
     pub name: String,
-    /// Partition UUID (GPT GUID `%pUl` or MBR `{sig:08x}-{partno:02x}`), if any.
-    pub part_uuid: Option<String>,
     /// GPT partition volume name (`PARTNAME`), if any.
     pub part_volname: Option<String>,
     /// Removed (hot unplug or partition rescan): I/O fails
@@ -1353,7 +1334,7 @@ impl BlockDevice {
         nr_sects: u64,
         name: String,
     ) -> Result<Self, KernelError> {
-        Self::new_with_meta(disk, partno, start, nr_sects, name, None, None)
+        Self::new_with_meta(disk, partno, start, nr_sects, name, None)
     }
 
     /// Construct a `BlockDevice` with optional GPT/MBR partition metadata.
@@ -1363,7 +1344,6 @@ impl BlockDevice {
         start: u64,
         nr_sects: u64,
         name: String,
-        part_uuid: Option<String>,
         part_volname: Option<String>,
     ) -> Result<Self, KernelError> {
         let dev = DevId::new(disk.major, disk.first_minor + partno);
@@ -1375,7 +1355,6 @@ impl BlockDevice {
             nr_sects,
             dev,
             name,
-            part_uuid,
             part_volname,
             dead: AtomicBool::new(false),
             read_only: AtomicBool::new(false),
@@ -1397,10 +1376,6 @@ impl BlockDevice {
     /// Size in bytes
     pub fn capacity(&self) -> u64 {
         self.nr_sects() << SECTOR_SHIFT
-    }
-
-    pub fn dev_id(&self) -> DevId {
-        self.dev
     }
 
     pub fn logical_block_size(&self) -> u32 {
@@ -1932,25 +1907,6 @@ pub fn bdev_rw_frame(
         off += n;
     }
     Ok(())
-}
-
-/// Read or write page `idx` of the device from/to `buf` (a page; the
-/// part past the end of the device is skipped, zeroed on reads)
-pub fn bdev_rw_page(
-    bdev: &BlockDevice,
-    op: BioOp,
-    idx: u64,
-    buf: &mut [u8],
-) -> Result<(), KernelError> {
-    let pos = idx * PAGE as u64;
-    let len = (buf.len() as u64).min(bdev.capacity().saturating_sub(pos)) as usize;
-    if len == 0 {
-        return Err(KernelError::Io);
-    }
-    if op == BioOp::Read {
-        buf[len..].fill(0);
-    }
-    bdev_rw_bytes(bdev, op, pos, &mut buf[..len])
 }
 
 /// Read or write `buf` at byte offset `pos`, any alignment: the I/O is

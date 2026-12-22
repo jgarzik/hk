@@ -10,11 +10,15 @@ pub const IORING_OFF_MMAP_MASK: u64 = 0xf800_0000;
 
 /// io_uring_setup flags
 pub const IORING_SETUP_IOPOLL: u32 = 1 << 0;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IORING_SETUP_SQPOLL: u32 = 1 << 1;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IORING_SETUP_SQ_AFF: u32 = 1 << 2;
 pub const IORING_SETUP_CQSIZE: u32 = 1 << 3;
 pub const IORING_SETUP_CLAMP: u32 = 1 << 4;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IORING_SETUP_ATTACH_WQ: u32 = 1 << 5;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IORING_SETUP_R_DISABLED: u32 = 1 << 6;
 
 /// io_uring_enter flags
@@ -33,6 +37,7 @@ pub const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
 pub const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
 
 /// SQ ring flags
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
 pub const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 

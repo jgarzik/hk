@@ -56,11 +56,6 @@ impl<const WORDS: usize> Bitmap<WORDS> {
     }
 
     #[inline]
-    pub const fn max_bits(&self) -> usize {
-        WORDS * 64
-    }
-
-    #[inline]
     pub fn set(&mut self, bit: usize) {
         if bit < WORDS * 64 {
             self.words[bit / 64] |= 1u64 << (bit % 64);
@@ -183,8 +178,6 @@ impl InputDevOps for NoopOps {}
 
 /// Kernel consumer of input events (Linux `struct input_handler`).
 pub trait InputHandler: Send + Sync {
-    fn name(&self) -> &'static str;
-
     /// Return `true` if this handler wants to bind to `dev`.
     fn match_dev(&self, dev: &InputDev) -> bool;
 
@@ -367,12 +360,6 @@ impl InputDev {
     /// Return the sysfs `Device` handle if registered.
     pub fn sysfs_device(&self) -> Option<Arc<Device>> {
         self.sysfs_dev.lock().clone()
-    }
-
-    /// Return true if the device is shutting down.
-    #[inline]
-    pub fn is_going_away(&self) -> bool {
-        self.event_lock.lock().going_away
     }
 
     /// Query keycode for scancode (`EVIOCGKEYCODE` / `EVIOCGKEYCODE_V2`).
@@ -1164,16 +1151,6 @@ pub fn input_register_handler(handler: &'static dyn InputHandler) -> Result<(), 
     Ok(())
 }
 
-/// Visit every registered `InputDev` (for `KDGETKEYCODE`/`KDSETKEYCODE`/`KDKBDREP`).
-pub fn for_each_device(mut f: impl FnMut(&Arc<InputDev>) -> bool) {
-    let reg = INPUT_MUTEX.lock();
-    for dev in &reg.devices {
-        if !f(dev) {
-            break;
-        }
-    }
-}
-
 /// Initialize the input core, `evdev` handler, and `/dev/uinput` misc device.
 pub fn init() {
     INPUT_CLASS.register();
@@ -1218,9 +1195,6 @@ mod tests {
         struct RecHandler;
         static LOG: IrqSpinlock<Vec<(u16, u16, i32)>> = IrqSpinlock::new(Vec::new());
         impl InputHandler for RecHandler {
-            fn name(&self) -> &'static str {
-                "rec"
-            }
             fn match_dev(&self, _: &InputDev) -> bool {
                 false
             }

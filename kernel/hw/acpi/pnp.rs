@@ -250,22 +250,6 @@ pub fn record_devices(devs: Vec<PnpDevice>) {
     *PNP_DEVICES.lock() = devs;
 }
 
-/// Return a snapshot of all enumerated ACPI PNP devices.
-pub fn devices() -> Vec<PnpDevice> {
-    PNP_DEVICES.lock().clone()
-}
-
-/// Find all enumerated ACPI PNP devices matching hardware ID `hid`
-/// (e.g. `"PNP0501"`, `"PNP0B00"`, `"PNP0303"`).
-pub fn find_by_hid(hid: &str) -> Vec<PnpDevice> {
-    PNP_DEVICES
-        .lock()
-        .iter()
-        .filter(|d| d.hid == hid)
-        .cloned()
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

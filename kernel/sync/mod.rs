@@ -25,18 +25,16 @@ mod seqlock;
 mod sole;
 pub mod spin;
 
-pub use irqflags::{
-    IrqFlags, IrqSaveGuard, irqs_disabled, local_irq_guard, local_irq_restore, local_irq_save,
-};
-pub use irqspin::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard, IrqSpinlock, IrqSpinlockGuard};
+pub use irqflags::{irqs_disabled, local_irq_guard};
+pub use irqspin::{IrqRwLock, IrqSpinlock, IrqSpinlockGuard};
 pub use locked_by::{
-    InstanceCell, InstanceGuard, InstanceLock, InstanceRef, InstanceRefMut, LockedBy, LockedByBoth,
+    InstanceCell, InstanceGuard, InstanceLock, InstanceRefMut, LockedBy, LockedByBoth,
     LockedByEither, LockedCell, UniqueOwner,
 };
 pub use mutex::{Mutex, MutexGuard};
 pub use racy::RacyCell;
 pub use rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard};
-pub use seqlock::{SeqCount, SeqCountGuard, SeqLock, SeqWriteGuard};
+pub use seqlock::{SeqCount, SeqCountGuard, SeqLock};
 pub use sole::{Sole, SoleCell, Word};
 
 /// What the sleeping locks take from the scheduler

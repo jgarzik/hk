@@ -25,8 +25,6 @@ pub enum Summed {
     /// Nothing: complete when sent, to be verified when received
     #[default]
     None,
-    /// The receiving device found it right
-    Unnecessary,
     /// Left to the device: the field's offset from the checksum mark
     /// (Linux csum_offset)
     Partial(u16),
@@ -61,7 +59,6 @@ impl SkBuff {
     pub fn csum_unnecessary(&self) -> bool {
         match self.ip_summed {
             Summed::None => false,
-            Summed::Unnecessary => true,
             Summed::Partial(_) => self.csum_start().is_some(),
         }
     }

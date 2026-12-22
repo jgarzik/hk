@@ -294,6 +294,7 @@ impl Evdev {
 /// `POLLHUP | POLLERR` on stale descriptors (matching Linux `evdev.c`).
 struct EvdevSlotCharDevice {
     minor: usize,
+    #[expect(dead_code, reason = "returned by CharDevice::name")]
     name: &'static str,
 }
 
@@ -849,10 +850,6 @@ struct EvdevHandler;
 static EVDEV_HANDLER: EvdevHandler = EvdevHandler;
 
 impl InputHandler for EvdevHandler {
-    fn name(&self) -> &'static str {
-        "evdev"
-    }
-
     fn match_dev(&self, _dev: &InputDev) -> bool {
         true
     }

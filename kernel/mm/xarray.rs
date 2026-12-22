@@ -35,6 +35,7 @@ pub const MARKS: usize = 3;
 /// Page cache marks (Linux PAGECACHE_TAG_*)
 pub const MARK_DIRTY: usize = 0;
 pub const MARK_WRITEBACK: usize = 1;
+#[expect(dead_code, reason = "Linux PAGECACHE_TAG_TOWRITE constant")]
 pub const MARK_TOWRITE: usize = 2;
 
 /// Most levels a 64-bit index needs
@@ -208,6 +209,7 @@ impl XArray {
     }
 
     /// The tree has no entry (and no node)
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.head == 0
     }
@@ -530,6 +532,7 @@ impl XArray {
 
     /// `f(index, entry)` for each entry with index in [from, to], in
     /// order (Linux xa_for_each_range)
+    #[cfg(test)]
     pub fn for_each(&self, from: u64, to: u64, f: &mut dyn FnMut(u64, u64)) {
         let mut at = from;
         while let Some((i, e)) = self.find(at, to, None) {
@@ -542,6 +545,7 @@ impl XArray {
     }
 
     /// Erase every entry with index in [from, to], handing each to `f`
+    #[cfg(test)]
     pub fn erase_range(&mut self, from: u64, to: u64, f: &mut dyn FnMut(u64, u64)) {
         let mut at = from;
         while let Some((i, e)) = self.find(at, to, None) {

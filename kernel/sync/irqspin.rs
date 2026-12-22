@@ -89,11 +89,6 @@ impl<T> IrqSpinlock<T> {
         core::ptr::from_ref(self).cast::<u8>() as usize
     }
 
-    /// The data, through exclusive access (no lock needed)
-    pub fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
-    }
-
     /// `data` is this lock's data (a guard's borrow proves the lock is
     /// held; this says which lock)
     pub fn owns(&self, data: &T) -> bool {
@@ -318,11 +313,6 @@ impl<T> IrqRwLock<T> {
             lock: super::qrwlock::QRwLock::new(),
             data: UnsafeCell::new(data),
         }
-    }
-
-    /// The data, through exclusive access (no lock needed)
-    pub fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
     }
 
     /// Take the read side (Linux read_lock_irqsave)

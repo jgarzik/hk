@@ -71,9 +71,6 @@ impl SigSet {
     /// Empty signal set (no signals)
     pub const EMPTY: Self = Self(0);
 
-    /// Full signal set (all signals)
-    pub const FULL: Self = Self(!0);
-
     /// Create a new empty signal set
     pub const fn new() -> Self {
         Self(0)
@@ -163,6 +160,7 @@ pub mod sa_flags {
     /// Don't create zombie on child death
     pub const SA_NOCLDWAIT: u64 = 2;
     /// Call handler with siginfo_t
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SA_SIGINFO: u64 = 4;
     /// Use alternate signal stack
     pub const SA_ONSTACK: u64 = 0x08000000;
@@ -171,6 +169,7 @@ pub mod sa_flags {
     /// Don't block signal during handler
     pub const SA_NODEFER: u64 = 0x40000000;
     /// Reset handler to default after handling
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SA_RESETHAND: u64 = 0x80000000;
     /// Handler has restorer function
     pub const SA_RESTORER: u64 = 0x04000000;
@@ -209,8 +208,10 @@ impl Trap {
 #[derive(Debug, Clone, Copy)]
 pub enum TrapSet {
     /// Nothing (arm64 BRK: Linux arm64_force_sig_fault alone)
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     Keep,
     /// The vector and error code, not the address (x86-64 do_trap)
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     Code { trapno: u64, error: u64 },
     /// Everything (a page fault: set_signal_archinfo, set_thread_esr;
     /// arm64_notify_die with address 0)
@@ -253,6 +254,7 @@ pub const SIG_DFL: u64 = 0;
 /// Special handler value: ignore signal
 pub const SIG_IGN: u64 = 1;
 /// Special handler value: error
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const SIG_ERR: u64 = !0;
 
 /// Signal disposition
@@ -312,16 +314,6 @@ impl SigAction {
     pub const fn new() -> Self {
         Self {
             handler: SigHandler::Default,
-            flags: 0,
-            restorer: 0,
-            mask: SigSet::EMPTY,
-        }
-    }
-
-    /// Create a signal action to ignore the signal
-    pub const fn ignore() -> Self {
-        Self {
-            handler: SigHandler::Ignore,
             flags: 0,
             restorer: 0,
             mask: SigSet::EMPTY,
@@ -481,17 +473,6 @@ impl SigHand {
             }
         }
         (ign, cgt)
-    }
-
-    /// Set `sig`'s action under its siglock; the old one, or EINVAL for
-    /// SIGKILL and SIGSTOP, whose action cannot change (Linux
-    /// do_sigaction)
-    pub fn set_action(&self, sig: Signal, action: SigAction) -> Result<SigAction, KernelError> {
-        if sig.kernel_only() {
-            return Err(KernelError::InvalidArgument);
-        }
-        let mut g = SigGuard::lock(self);
-        Ok(core::mem::replace(&mut g[sig.idx()], action))
     }
 
     /// Deep clone for fork (without CLONE_SIGHAND)

@@ -47,8 +47,6 @@ pub struct SeccompFilter {
     cache: [u64; CACHE_NR / 64],
     /// The filter this one was installed on (run after it)
     prev: Option<Arc<SeccompFilter>>,
-    /// Whether to log non-ALLOW actions
-    log: bool,
 }
 
 /// seccomp_data words (LDX_W_ABS; the classic interpreter's view)
@@ -171,7 +169,6 @@ impl SeccompFilter {
     pub fn new(
         mut insns: Vec<Insn>,
         prev: Option<Arc<SeccompFilter>>,
-        log: bool,
     ) -> Result<Arc<Self>, KernelError> {
         classic::check(&insns)?;
         check_filter(&mut insns)?;
@@ -187,12 +184,7 @@ impl SeccompFilter {
             return Err(KernelError::OutOfMemory);
         }
         let cache = cache_prepare(&insns, prev.as_deref());
-        try_arc(Self {
-            prog,
-            cache,
-            prev,
-            log,
-        })
+        try_arc(Self { prog, cache, prev })
     }
 
     /// Whether syscall `nr` is allowed without running the filters
@@ -216,16 +208,6 @@ impl SeccompFilter {
             f = cur.prev.as_deref();
         }
         ret
-    }
-
-    /// Get the previous filter in the chain
-    pub fn prev(&self) -> Option<&Arc<SeccompFilter>> {
-        self.prev.as_ref()
-    }
-
-    /// Check if logging is enabled for this filter
-    pub fn should_log(&self) -> bool {
-        self.log
     }
 }
 
@@ -259,7 +241,6 @@ crate::pod!(SockFprog { len, _pad, filter });
 pub fn create_filter_from_user(
     fprog_ptr: u64,
     prev: Option<Arc<SeccompFilter>>,
-    log: bool,
 ) -> Result<Arc<SeccompFilter>, KernelError> {
     use crate::uaccess::{copy_from_user, copy_val_from_user};
 
@@ -278,7 +259,7 @@ pub fn create_filter_from_user(
         .iter()
         .map(Insn::from_bytes)
         .collect();
-    SeccompFilter::new(insns, prev, log)
+    SeccompFilter::new(insns, prev)
 }
 
 #[cfg(test)]

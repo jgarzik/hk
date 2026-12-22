@@ -212,12 +212,6 @@ impl HrTimer {
         was
     }
 
-    /// Stop it if queued (Linux hrtimer_try_to_cancel without the
-    /// running check); true if it was pending
-    pub fn cancel(&self) -> bool {
-        self.lock_base().is_some_and(|(_, mut q)| q.detach(self))
-    }
-
     /// Non-blocking cancel (Linux `hrtimer_try_to_cancel`): returns `None`
     /// if the callback is currently executing (caller must drop its own
     /// lock and wait via `cancel_sync`), else `Some(was_pending)`.

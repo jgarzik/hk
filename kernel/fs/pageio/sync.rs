@@ -152,7 +152,9 @@ pub fn sys_sync_file_range(
 /// fadvise advice (Linux include/uapi/linux/fadvise.h; DONTNEED and
 /// NOREUSE are 4 and 5 on 64-bit architectures)
 pub const POSIX_FADV_NORMAL: i32 = 0;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const POSIX_FADV_RANDOM: i32 = 1;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const POSIX_FADV_SEQUENTIAL: i32 = 2;
 pub const POSIX_FADV_WILLNEED: i32 = 3;
 pub const POSIX_FADV_DONTNEED: i32 = 4;

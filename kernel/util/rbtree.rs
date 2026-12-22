@@ -653,6 +653,7 @@ impl<K, V> RbTree<K, V> {
         self.len
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "paired with len()"))]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -929,9 +930,8 @@ pub struct RbTreeNode<K, V> {
 }
 
 impl<K, V> RbTreeNode<K, V> {
-    /// The key and value, freeing the node (Rust-for-Linux
-    /// `to_key_value`)
-    pub fn to_key_value(self) -> (K, V) {
+    /// The key and value, freeing the node
+    pub fn into_key_value(self) -> (K, V) {
         let n = *self.node;
         (n.key, n.value)
     }
@@ -990,6 +990,7 @@ impl RbNode {
 
     /// On a tree (Linux !RB_EMPTY_NODE): exact under the lock of the
     /// tree it may be on, a hint without it
+    #[cfg(test)]
     pub fn is_linked(&self) -> bool {
         self.linked.load(Relaxed)
     }
@@ -1235,6 +1236,7 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> RbRoot<A, P> {
     ///
     /// # Safety
     /// `item` is on this tree.
+    #[cfg(test)]
     pub unsafe fn remove(&mut self, item: &A::Item) -> P {
         let l = A::node(item).raw();
         // SAFETY: the caller: a link of this tree
@@ -1385,6 +1387,7 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> RbCursorMut<'_, A, P> {
     }
 
     /// The item before the cursor (Linux rb_prev), without moving
+    #[cfg(test)]
     pub fn peek_prev(&self) -> Option<&A::Item> {
         let l = self.prev_link();
         // SAFETY: null or a link of the tree

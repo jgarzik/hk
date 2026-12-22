@@ -21,7 +21,7 @@ use super::KernelError;
 use super::superblock::SuperBlock;
 
 // Re-export device types from chardev module
-pub use crate::fs::chardev::{DevId, DeviceType};
+pub use crate::fs::chardev::DevId;
 
 use crate::task::Cred;
 /// Re-export credential types from task module
@@ -682,6 +682,7 @@ impl InodeRef {
 
     /// Its references (Linux icount_read): exact only where none can be
     /// taken or put meanwhile
+    #[cfg(test)]
     pub fn count(this: &Self) -> u32 {
         this.i_count.load(Ordering::Acquire)
     }
@@ -870,20 +871,12 @@ impl<A: list::Adapter<Item = Inode>> InodeList<A> {
         self.list.back().map(|p| unsafe { &*p })
     }
 
-    /// Append `inode` (Linux list_add_tail); panics if it is on a list
-    /// through this link
-    pub fn push_back(&mut self, inode: &InodeRef) {
+    /// Prepend `inode` (Linux list_add / hlist_add_head)
+    pub fn push_front(&mut self, inode: &InodeRef) {
         assert!(!A::link(inode).is_linked(), "inode: already listed");
         // SAFETY: a reference is held, so its eviction (which unlinks
         // it under this list's lock, the type's contract) has not run;
         // unlinked (checked under the lock)
-        unsafe { self.list.push_back(InodeRef::as_ptr(inode)) };
-    }
-
-    /// Prepend `inode` (Linux list_add / hlist_add_head)
-    pub fn push_front(&mut self, inode: &InodeRef) {
-        assert!(!A::link(inode).is_linked(), "inode: already listed");
-        // SAFETY: as in push_back
         unsafe { self.list.push_front(InodeRef::as_ptr(inode)) };
     }
 
@@ -901,16 +894,6 @@ impl<A: list::Adapter<Item = Inode>> InodeList<A> {
         // SAFETY: linked, so live (type invariant) while the list's lock
         // (the borrow) is held
         self.list.front().map(|p| unsafe { &*p })
-    }
-
-    /// Unlink the first inode, if any
-    pub fn pop_front(&mut self) {
-        let _ = self.list.pop_front();
-    }
-
-    /// Unlink every inode (a superblock's shutdown)
-    pub fn clear(&mut self) {
-        while self.list.pop_front().is_some() {}
     }
 
     /// The inodes, front to back, live while the list is borrowed
@@ -1870,15 +1853,6 @@ impl Inode {
     #[track_caller]
     pub fn lock(&self) -> InodeLock<'_> {
         self.i_rwsem.down_write();
-        InodeLock(self)
-    }
-
-    /// Take i_rwsem for writing with a lockdep nesting subclass
-    /// (Linux `inode_lock_nested`).
-    #[inline]
-    #[track_caller]
-    pub fn lock_nested(&self, subclass: u8) -> InodeLock<'_> {
-        self.i_rwsem.down_write_nested(subclass);
         InodeLock(self)
     }
 

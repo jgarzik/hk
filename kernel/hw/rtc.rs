@@ -200,13 +200,12 @@ struct RtcData {
 }
 
 struct RtcCharDev {
-    dev_name: String,
     ops: Arc<dyn RtcOps>,
 }
 
 impl CharDevice for RtcCharDev {
     fn name(&self) -> &str {
-        &self.dev_name
+        "rtc"
     }
 
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
@@ -324,10 +323,7 @@ pub fn rtc_device_register(
     let dev_name = format!("rtc{id}");
     let display_name = format!("{drv_name} {}", parent.name());
 
-    let cdev = try_arc(RtcCharDev {
-        dev_name: dev_name.clone(),
-        ops: ops.clone(),
-    })?;
+    let cdev = try_arc(RtcCharDev { ops: ops.clone() })?;
     let data = try_arc(RtcData {
         id,
         display_name,

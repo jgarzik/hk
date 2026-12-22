@@ -182,11 +182,6 @@ impl CpuOps for Aarch64Arch {
     }
 
     #[inline]
-    fn halt() {
-        cpu::halt();
-    }
-
-    #[inline]
     fn enable_and_halt() {
         // WFI wakes on any pending IRQ even with DAIF.I set (Linux
         // cpu_do_idle): execute `dsb sy; wfi` while IRQs are still masked

@@ -39,6 +39,7 @@ pub const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 6;
 /// Execute memory barrier for rseq critical sections
 pub const MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 7;
 /// Register for expedited rseq barriers
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 8;
 /// Query current registrations
 pub const MEMBARRIER_CMD_GET_REGISTRATIONS: i32 = 1 << 9;

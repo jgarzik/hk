@@ -25,6 +25,7 @@ pub struct Part {
     pub volname: Option<String>,
 }
 
+#[cfg(test)]
 impl Part {
     pub fn new(start: u64, size: u64) -> Self {
         Self {
@@ -55,11 +56,6 @@ impl Parsed {
 
     pub fn limit(&self) -> usize {
         self.parts.len()
-    }
-
-    /// Record partition `n` (ignored past the limit; Linux put_partition)
-    pub fn put(&mut self, n: usize, start: u64, size: u64) {
-        self.put_meta(n, start, size, None, None);
     }
 
     /// Record partition `n` with optional PARTUUID and PARTNAME metadata.

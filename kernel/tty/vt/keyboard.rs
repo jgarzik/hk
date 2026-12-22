@@ -1063,10 +1063,6 @@ fn kbd_keycode_locked(
 struct KbdInputHandler;
 
 impl InputHandler for KbdInputHandler {
-    fn name(&self) -> &'static str {
-        "kbd"
-    }
-
     fn match_dev(&self, dev: &InputDev) -> bool {
         let st = dev.event_lock.lock();
         if st.caps.evbit.test(usize::from(EV_SND)) {

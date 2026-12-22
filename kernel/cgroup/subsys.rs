@@ -62,9 +62,6 @@ impl ControllerType {
 ///
 /// Each controller stores its per-cgroup state in a struct implementing this trait.
 pub trait CssPrivate: Send + Sync + Any {
-    /// Downcast to Any for type checking
-    fn as_any(&self) -> &dyn Any;
-
     /// Downcast Arc to concrete type
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
 }
@@ -73,14 +70,6 @@ pub trait CssPrivate: Send + Sync + Any {
 ///
 /// Each resource controller implements this trait to provide its specific behavior.
 pub trait CgroupSubsysOps: Send + Sync {
-    /// Controller type
-    fn controller_type(&self) -> ControllerType;
-
-    /// Controller name (for cgroupfs)
-    fn name(&self) -> &'static str {
-        self.controller_type().name()
-    }
-
     /// Allocate CSS private data for a new cgroup
     ///
     /// Called when a cgroup enables this controller.
@@ -149,54 +138,4 @@ pub struct ControlFile {
 
     /// Write callback: handle file write
     pub write: Option<ControlFileWriteFn>,
-}
-
-impl ControlFile {
-    /// Create a read-only control file
-    pub const fn read_only(name: &'static str, read: ControlFileReadFn) -> Self {
-        Self {
-            name,
-            mode: 0o444,
-            read: Some(read),
-            write: None,
-        }
-    }
-
-    /// Create a read-write control file
-    pub const fn read_write(
-        name: &'static str,
-        read: ControlFileReadFn,
-        write: ControlFileWriteFn,
-    ) -> Self {
-        Self {
-            name,
-            mode: 0o644,
-            read: Some(read),
-            write: Some(write),
-        }
-    }
-
-    /// Create a write-only control file
-    pub const fn write_only(name: &'static str, write: ControlFileWriteFn) -> Self {
-        Self {
-            name,
-            mode: 0o200,
-            read: None,
-            write: Some(write),
-        }
-    }
-}
-
-/// Cgroup subsystem definition
-///
-/// Static structure defining a controller's metadata.
-pub struct CgroupSubsys {
-    /// Controller type
-    pub controller: ControllerType,
-
-    /// Controller name
-    pub name: &'static str,
-
-    /// Controller operations
-    pub ops: &'static dyn CgroupSubsysOps,
 }

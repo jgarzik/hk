@@ -1,6 +1,8 @@
 //! Linux input subsystem event codes and uapi ABI structures
 //! (`include/uapi/linux/input-event-codes.h`, `include/uapi/linux/input.h`).
 
+#![expect(dead_code, reason = "Linux uapi constant set")]
+
 // =============================================================================
 // Event types (`EV_*`)
 // =============================================================================

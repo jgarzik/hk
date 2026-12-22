@@ -50,11 +50,6 @@ pub const FLUSH_ALL: u64 = u64::MAX;
 /// address: those are aligned)
 pub const SWITCHING: usize = 1;
 
-/// Source of `MmContext::ctx_id` (Linux last_mm_ctx_id): unique ids
-/// across all address spaces need one global counter, taken once per
-/// address space
-static LAST_CTX_ID: AtomicU64 = AtomicU64::new(1);
-
 /// TLB state of an address space (Linux mm_context_t)
 pub struct MmContext {
     /// CPUs that have it loaded (x86 without PCID: a CPU that switched
@@ -62,8 +57,6 @@ pub struct MmContext {
     pub cpumask: CpuMask,
     /// Bumped by every flush (Linux context.tlb_gen)
     pub tlb_gen: AtomicU64,
-    /// Never reused, unlike the address of the `Mm`
-    pub ctx_id: u64,
     /// Arch state (arm64: the ASID)
     pub arch: ArchCtx,
 }
@@ -73,7 +66,6 @@ impl MmContext {
         Self {
             cpumask: CpuMask::new(),
             tlb_gen: AtomicU64::new(0),
-            ctx_id: LAST_CTX_ID.fetch_add(1, Ordering::Relaxed),
             arch: ArchCtx::new(),
         }
     }

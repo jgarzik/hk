@@ -50,6 +50,7 @@ pub mod code {
     pub const PORT_UNREACH: u8 = 4;
 
     pub const EXC_HOPLIMIT: u8 = 0;
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const EXC_FRAGTIME: u8 = 1;
 
     pub const HDR_FIELD: u8 = 0;
@@ -117,7 +118,6 @@ pub struct Icmp6Err {
     pub offender: Ipv6Addr,
     pub inner_src: Ipv6Addr,
     pub inner_dst: Ipv6Addr,
-    pub inner_proto: u8,
     pub inner_sport: u16,
     pub inner_dport: u16,
     /// Quoted TCP sequence number (bytes 4..8 of inner transport header; 0 if short).
@@ -309,7 +309,6 @@ fn handle_error(
         offender,
         inner_src,
         inner_dst,
-        inner_proto,
         inner_sport: sport,
         inner_dport: dport,
         inner_seq,

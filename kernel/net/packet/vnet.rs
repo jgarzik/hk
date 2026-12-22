@@ -10,7 +10,7 @@
 
 use crate::net::csum::Summed;
 use crate::net::dev::Tap;
-use crate::net::ethernet::{ETH_HLEN, PktType};
+use crate::net::ethernet::ETH_HLEN;
 use crate::net::gso::{Gso, GsoType, TCP_MIN_GSO_SIZE};
 use crate::net::skb::SkBuff;
 use crate::net::skb::data::View;
@@ -23,7 +23,6 @@ pub const VNET_HDR_MRG_LEN: usize = 12;
 
 const ETH_P_IP: u16 = 0x0800;
 const F_NEEDS_CSUM: u8 = 1;
-const F_DATA_VALID: u8 = 2;
 const GSO_NONE: u8 = 0;
 const GSO_TCPV4: u8 = 1;
 const GSO_UDP: u8 = 3;
@@ -84,14 +83,10 @@ pub fn from_tap(t: &Tap<'_>) -> VnetHdr {
             _ => GSO_TCPV4,
         } | if t.gso.ecn { GSO_ECN } else { 0 };
     }
-    match (t.ip_summed, t.csum_start) {
-        (Summed::Partial(off), Some(start)) => {
-            h.flags = F_NEEDS_CSUM;
-            h.csum_start = start as u16;
-            h.csum_offset = off;
-        }
-        (Summed::Unnecessary, _) if t.pkt_type != PktType::Outgoing => h.flags = F_DATA_VALID,
-        _ => {}
+    if let (Summed::Partial(off), Some(start)) = (t.ip_summed, t.csum_start) {
+        h.flags = F_NEEDS_CSUM;
+        h.csum_start = start as u16;
+        h.csum_offset = off;
     }
     h
 }

@@ -92,6 +92,7 @@ impl QRwLock {
 
     /// Take it shared if no writer holds or waits for it (Linux
     /// queued_read_trylock)
+    #[cfg(test)]
     #[inline]
     pub fn try_read(&self) -> bool {
         let cnts = self.cnts.load(Ordering::Relaxed);
@@ -156,6 +157,7 @@ impl QRwLock {
     }
 
     /// Take it exclusive if free (Linux queued_write_trylock)
+    #[cfg(test)]
     #[inline]
     pub fn try_write(&self) -> bool {
         self.cnts.load(Ordering::Relaxed) == 0

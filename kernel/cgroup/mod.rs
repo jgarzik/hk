@@ -45,10 +45,7 @@ pub mod io;
 pub mod memory;
 pub mod pids;
 
-pub use subsys::{CgroupSubsys, CgroupSubsysOps, ControllerType, CssPrivate};
-
-/// Unique cgroup identifier
-pub type CgroupId = u64;
+pub use subsys::{CgroupSubsysOps, ControllerType, CssPrivate};
 
 /// Cgroup - a node in the cgroup hierarchy
 ///
@@ -62,9 +59,6 @@ pub type CgroupId = u64;
 ///   readers do); thread context, never under a spin lock
 /// - `tasks`: spin RwLock (Linux css_set_lock), a leaf
 pub struct Cgroup {
-    /// Unique identifier for this cgroup
-    pub id: CgroupId,
-
     /// Name of this cgroup (directory name, empty for root): bytes, any
     /// but '/', NUL and newline (Linux kernfs, cgroup_mkdir)
     pub name: Vec<u8>,
@@ -75,9 +69,6 @@ pub struct Cgroup {
 
     /// Child cgroups (name -> Cgroup)
     children: RwSem<BTreeMap<Vec<u8>, Arc<Cgroup>>>,
-
-    /// Reference to the root of this hierarchy
-    root: Weak<CgroupRoot>,
 
     /// Hierarchy depth (0 for root)
     pub level: u32,
@@ -127,7 +118,6 @@ impl Cgroup {
         hier: &mut CgroupHierarchy,
         name: Vec<u8>,
         parent: Option<&Arc<Cgroup>>,
-        root: &Arc<CgroupRoot>,
     ) -> Result<Arc<Self>, KernelError> {
         // The ancestor chain, built before the cgroup (Linux
         // cgroup_create fills cgrp->ancestors[] once)
@@ -140,46 +130,29 @@ impl Cgroup {
             ancestors.try_push(Arc::downgrade(p))?;
         }
         let ancestors = ancestors.into_vec().into_boxed_slice();
-        let id = hier.alloc_cg_id();
         let ino = hier.alloc_ino();
-        try_arc(Self::fresh(id, ino, name, parent, root, ancestors))
+        try_arc(Self::fresh(ino, name, parent, ancestors))
     }
 
     /// A root cgroup made at boot (failure cannot be reported)
-    pub fn new_root(
-        hier: &mut CgroupHierarchy,
-        name: Vec<u8>,
-        root: &Arc<CgroupRoot>,
-    ) -> Arc<Self> {
-        let id = hier.alloc_cg_id();
+    pub fn new_root(hier: &mut CgroupHierarchy, name: Vec<u8>) -> Arc<Self> {
         let ino = hier.alloc_ino();
-        arc_nofail(Self::fresh(
-            id,
-            ino,
-            name,
-            None,
-            root,
-            Vec::new().into_boxed_slice(),
-        ))
+        arc_nofail(Self::fresh(ino, name, None, Vec::new().into_boxed_slice()))
     }
 
     /// A cgroup's state
     fn fresh(
-        id: CgroupId,
         ino: u64,
         name: Vec<u8>,
         parent: Option<&Arc<Cgroup>>,
-        root: &Arc<CgroupRoot>,
         ancestors: alloc::boxed::Box<[Weak<Cgroup>]>,
     ) -> Self {
         let level = parent.map(|p| p.level + 1).unwrap_or(0);
 
         Self {
-            id,
             name,
             parent: parent.map(Arc::downgrade),
             children: RwSem::new(BTreeMap::new()),
-            root: Arc::downgrade(root),
             level,
             ancestors,
             subsys: RwSem::new(BTreeMap::new()),
@@ -195,32 +168,6 @@ impl Cgroup {
     /// Get parent cgroup
     pub fn parent(&self) -> Option<Arc<Cgroup>> {
         self.parent.as_ref().and_then(Weak::upgrade)
-    }
-
-    /// Get the root of this hierarchy
-    pub fn root(&self) -> Option<Arc<CgroupRoot>> {
-        self.root.upgrade()
-    }
-
-    /// Check if `other` is an ancestor of this cgroup
-    pub fn is_descendant_of(&self, other: &Arc<Cgroup>) -> bool {
-        if self.level <= other.level {
-            return false;
-        }
-        if let Some(ancestor) = self.ancestors.get(other.level as usize)
-            && let Some(a) = ancestor.upgrade()
-        {
-            return Arc::ptr_eq(&a, other);
-        }
-        false
-    }
-
-    /// Get ancestor at a specific level
-    pub fn ancestor(&self, level: u32) -> Option<Arc<Cgroup>> {
-        if level >= self.level {
-            return None;
-        }
-        self.ancestors.get(level as usize).and_then(Weak::upgrade)
     }
 
     /// Lookup child by name
@@ -504,15 +451,6 @@ pub struct CgroupSubsysState {
     /// Back-pointer to the cgroup
     pub cgroup: Weak<Cgroup>,
 
-    /// Controller type
-    pub controller: ControllerType,
-
-    /// CSS ID (unique within the controller)
-    pub id: u64,
-
-    /// Parent CSS (for resource inheritance)
-    parent: Option<Weak<CgroupSubsysState>>,
-
     /// Controller-specific private data (immutable once constructed; no
     /// spinlock on hot fault/fork/migration paths)
     private: Option<Arc<dyn CssPrivate>>,
@@ -522,16 +460,10 @@ impl CgroupSubsysState {
     /// Create a new CSS for a cgroup
     pub fn new(
         cgroup: &Arc<Cgroup>,
-        controller: ControllerType,
-        id: u64,
-        parent_css: Option<&Arc<CgroupSubsysState>>,
         private: Option<Arc<dyn CssPrivate>>,
     ) -> Result<Arc<Self>, KernelError> {
         try_arc(Self {
             cgroup: Arc::downgrade(cgroup),
-            controller,
-            id,
-            parent: parent_css.map(Arc::downgrade),
             private,
         })
     }
@@ -539,11 +471,6 @@ impl CgroupSubsysState {
     /// Get the cgroup this CSS belongs to
     pub fn cgroup(&self) -> Option<Arc<Cgroup>> {
         self.cgroup.upgrade()
-    }
-
-    /// Get parent CSS
-    pub fn parent(&self) -> Option<Arc<CgroupSubsysState>> {
-        self.parent.as_ref().and_then(Weak::upgrade)
     }
 
     /// Get controller-specific private data
@@ -560,23 +487,12 @@ impl CgroupSubsysState {
 
 /// Hierarchy-wide state protected by [`CGROUP_MUTEX`] (Linux `cgroup_mutex`).
 pub struct CgroupHierarchy {
-    next_cg_id: u64,
     next_ino: u64,
 }
 
 impl CgroupHierarchy {
     const fn new() -> Self {
-        Self {
-            next_cg_id: 1,
-            next_ino: 1,
-        }
-    }
-
-    /// Allocate a new cgroup or CSS ID under `CGROUP_MUTEX`
-    pub fn alloc_cg_id(&mut self) -> CgroupId {
-        let id = self.next_cg_id;
-        self.next_cg_id = self.next_cg_id.wrapping_add(1);
-        id
+        Self { next_ino: 1 }
     }
 
     /// Allocate a new cgroupfs inode number under `CGROUP_MUTEX`
@@ -671,7 +587,7 @@ pub fn remove_task_cgroup(t: &Task) -> Option<Arc<Cgroup>> {
 pub fn cgroup_init_early() {
     let root = CGROUP_ROOT.clone();
     let mut hier = CGROUP_MUTEX.lock();
-    root.set_root_cgroup(Cgroup::new_root(&mut hier, Vec::new(), &root));
+    root.set_root_cgroup(Cgroup::new_root(&mut hier, Vec::new()));
 }
 
 /// The controllers' states in the root cgroup (Linux cgroup_init:
@@ -688,7 +604,7 @@ pub fn cgroup_init() {
     for controller in root.registered_controllers() {
         if let Some(ops) = root.get_controller(controller)
             && let Ok(private) = ops.css_alloc(None)
-            && let Ok(css) = CgroupSubsysState::new(&root_cg, controller, 1, None, Some(private))
+            && let Ok(css) = CgroupSubsysState::new(&root_cg, Some(private))
         {
             if controller == ControllerType::Memory {
                 memory::bind_cgroup(&css, &root_cg);
@@ -854,7 +770,7 @@ pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, Ke
     }
 
     // Create new cgroup
-    let new_cg = Cgroup::new(&mut hier, Vec::from(name), Some(parent), &root)?;
+    let new_cg = Cgroup::new(&mut hier, Vec::from(name), Some(parent))?;
 
     // Initialize CSS for controllers enabled in parent's subtree_control.
     // Track created CSSs so any partial failure unwinds via `css_free`
@@ -867,14 +783,7 @@ pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, Ke
             {
                 let parent_css = parent.css(controller);
                 let private = ops.css_alloc(parent_css.as_ref())?;
-                let css_id = hier.alloc_cg_id();
-                let css = match CgroupSubsysState::new(
-                    &new_cg,
-                    controller,
-                    css_id,
-                    parent_css.as_ref(),
-                    Some(private),
-                ) {
+                let css = match CgroupSubsysState::new(&new_cg, Some(private)) {
                     Ok(c) => c,
                     Err(e) => return Err(e),
                 };

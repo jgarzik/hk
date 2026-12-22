@@ -36,7 +36,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+use core::sync::atomic::{AtomicI64, Ordering};
 
 use crate::fs::KernelError;
 use crate::fs::file::{File, FileOps, RwFlags, flags, stream_rw};
@@ -89,8 +89,10 @@ pub const IN_Q_OVERFLOW: u32 = 0x00004000;
 pub const IN_IGNORED: u32 = 0x00008000;
 
 /// Helper: close events
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IN_CLOSE: u32 = IN_CLOSE_WRITE | IN_CLOSE_NOWRITE;
 /// Helper: move events
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IN_MOVE: u32 = IN_MOVED_FROM | IN_MOVED_TO;
 
 /// Only watch if path is directory
@@ -98,6 +100,7 @@ pub const IN_ONLYDIR: u32 = 0x01000000;
 /// Don't follow symlink
 pub const IN_DONT_FOLLOW: u32 = 0x02000000;
 /// Exclude events on unlinked objects
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IN_EXCL_UNLINK: u32 = 0x04000000;
 /// Only create watches (error if exists)
 pub const IN_MASK_CREATE: u32 = 0x10000000;
@@ -106,6 +109,7 @@ pub const IN_MASK_ADD: u32 = 0x20000000;
 /// Event occurred against directory
 pub const IN_ISDIR: u32 = 0x40000000;
 /// Only send event once
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IN_ONESHOT: u32 = 0x80000000;
 
 /// All events user can watch for
@@ -547,9 +551,6 @@ pub struct Inotify {
     mark_mutex: crate::sync::Mutex<()>,
 }
 
-/// Global cookie counter for rename event pairing
-static NEXT_RENAME_COOKIE: AtomicI32 = AtomicI32::new(1);
-
 impl Inotify {
     /// Create a new inotify instance
     pub fn new() -> Result<Arc<Self>, KernelError> {
@@ -847,16 +848,15 @@ pub fn get_inotify(file: &File) -> Option<Arc<Inotify>> {
     file.private_arc::<Inotify>()
 }
 
-/// Generate a unique cookie for rename event pairing
-pub fn generate_cookie() -> u32 {
-    NEXT_RENAME_COOKIE.fetch_add(1, Ordering::Relaxed) as u32
-}
-
 // =============================================================================
 // Syscall Handlers
 // =============================================================================
 
 /// sys_inotify_init() - create inotify instance (legacy, no flags)
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "x86-64 legacy syscall")
+)]
 pub fn sys_inotify_init() -> KernelResult<crate::task::Fd> {
     sys_inotify_init1(0)
 }

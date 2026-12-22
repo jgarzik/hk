@@ -73,6 +73,7 @@ impl Block {
         self.len
     }
 
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

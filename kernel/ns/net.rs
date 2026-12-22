@@ -429,11 +429,6 @@ impl NetNamespace {
         self.devices.snapshot()
     }
 
-    /// Number of devices in this namespace
-    pub fn device_count(&self) -> usize {
-        self.devices.count()
-    }
-
     /// The namespace's loopback device
     pub fn loopback(&self) -> Option<Arc<NetDevice>> {
         self.loopback.read().clone()

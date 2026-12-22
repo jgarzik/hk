@@ -29,6 +29,10 @@ pub struct Initrd(Image);
 
 enum Image {
     /// Built into the kernel image, which stays
+    #[cfg_attr(
+        target_arch = "x86_64",
+        expect(dead_code, reason = "aarch64 builtin initramfs")
+    )]
     Builtin(&'static [u8]),
     /// Pages the boot loader filled, reserved since boot: physical
     /// [start, end)
@@ -37,6 +41,10 @@ enum Image {
 
 impl Initrd {
     /// An image built into the kernel
+    #[cfg_attr(
+        target_arch = "x86_64",
+        expect(dead_code, reason = "aarch64 builtin initramfs")
+    )]
     pub const fn builtin(data: &'static [u8]) -> Self {
         Self(Image::Builtin(data))
     }

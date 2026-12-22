@@ -927,6 +927,7 @@ impl SkbOwnedQueue {
     }
 
     /// Linux skb_queue_tail
+    #[cfg(test)]
     pub fn push(&self, skb: Arc<SkBuff>) {
         self.q.lock().push_back(skb);
     }
@@ -949,6 +950,7 @@ impl SkbOwnedQueue {
 
     /// Take `skb` off (Linux skb_unlink): the queue's reference, which
     /// the caller drops after the lock; None if it is not queued here
+    #[cfg(test)]
     #[must_use]
     pub fn unlink(&self, skb: &SkBuff) -> Option<Arc<SkBuff>> {
         self.q.lock().remove(skb)
@@ -964,6 +966,7 @@ impl SkbOwnedQueue {
 
     /// Take every skb off at once; the caller drops them after the lock
     /// (Linux skb_queue_splice_init + __skb_queue_purge)
+    #[cfg(test)]
     #[must_use]
     pub fn purge(&self) -> OwnedList<SkbOwned> {
         core::mem::take(&mut *self.q.lock())

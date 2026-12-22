@@ -332,6 +332,10 @@ impl<F: RcuRef> FdTable<F> {
     }
 
     /// A file is installed at `fd`
+    #[cfg_attr(
+        all(target_arch = "aarch64", not(test)),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     pub fn is_valid(&self, fd: Fd) -> bool {
         fd.index().is_some_and(|i| self.fdt.fd.is_some(i))
     }

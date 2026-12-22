@@ -46,10 +46,6 @@ impl RespBuf {
     pub fn as_slice(&self) -> &[u8] {
         &self.buf[..self.len]
     }
-
-    pub fn clear(&mut self) {
-        self.len = 0;
-    }
 }
 
 /// Maximum CSI parameters (Linux `NPAR = 16`).

@@ -85,6 +85,7 @@ impl Mount {
     }
 
     /// It still has a reference (Linux: not MNT_DOOMED)
+    #[cfg(debug_assertions)]
     pub(super) fn is_live(&self) -> bool {
         !self.doomed.load(Ordering::Acquire)
     }
@@ -124,17 +125,7 @@ impl MountRef {
         ManuallyDrop::new(unsafe { Arc::from_raw(self.0.as_ptr()) })
     }
 
-    /// A reference to the mount `w` names, unless its last one is gone
-    /// (Linux legitimize_mnt): an add while it is long-term, else
-    /// decided under MOUNT_LOCK, where a mount is doomed
-    pub fn try_get(w: &Weak<Mount>) -> Option<Self> {
-        let a = w.upgrade()?;
-        Self::try_get_mnt(&a)
-        // `a` dropped: never the last strong count while a reference is
-        // held; after the teardown, only memory goes
-    }
-
-    /// [`MountRef::try_get`] for a mount whose memory the caller's lock
+    /// [`MountRef::try_get_mnt`] for a mount whose memory the caller's lock
     /// keeps (Linux legitimize_mnt on mnt_parent under namespace_sem)
     pub fn try_get_mnt(a: &Mount) -> Option<Self> {
         let p = NonNull::from(a);
@@ -239,12 +230,6 @@ impl MountRef {
         let p = NonNull::from(a.as_ref());
         drop(a);
         Self(p)
-    }
-
-    /// The mount `w` names is not doomed (a reference can still be
-    /// taken)
-    pub fn is_live(w: &Weak<Mount>) -> bool {
-        w.upgrade().is_some_and(|m| m.is_live())
     }
 
     /// A non-owning link to the mount (no reference)

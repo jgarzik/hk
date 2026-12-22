@@ -51,6 +51,7 @@ pub const GETZCNT: i32 = 15;
 pub const SETVAL: i32 = 16;
 pub const SETALL: i32 = 17;
 pub const SEM_STAT: i32 = 18;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const SEM_INFO: i32 = 19;
 pub const SEM_STAT_ANY: i32 = 20;
 

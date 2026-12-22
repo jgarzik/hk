@@ -70,6 +70,7 @@ use crate::sync::waitqueue::WaitQueue;
 use crate::task::UcountsRef;
 
 /// Pipe buffer size (matches Linux PIPE_BUF for atomic writes)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PIPE_BUF: usize = 4096;
 
 /// Buffer slots of a new pipe (Linux PIPE_DEF_BUFFERS)
@@ -167,8 +168,10 @@ pub static PIPE_CTLS: &[crate::sysctl::Ctl] = &[
 /// Pipe buffer flags
 pub mod pipe_buf_flags {
     /// Page is in LRU (can be reclaimed)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const LRU: u32 = 0x01;
     /// Page was atomically mapped
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const ATOMIC: u32 = 0x02;
     /// User donated this page (for vmsplice with SPLICE_F_GIFT)
     pub const GIFT: u32 = 0x04;
@@ -240,24 +243,6 @@ impl PipeBuffer {
     /// Check if this buffer slot is empty
     pub fn is_empty(&self) -> bool {
         self.page.is_none() || self.len == 0
-    }
-
-    /// Check if this buffer can be merged with new data
-    pub fn can_merge(&self) -> bool {
-        if self.page.is_none() {
-            return false;
-        }
-        // Can merge if CAN_MERGE flag is set and there's space at the end
-        (self.flags & pipe_buf_flags::CAN_MERGE != 0)
-            && ((self.offset + self.len) as usize) < PAGE_SIZE
-    }
-
-    /// Get remaining space in this buffer for merging
-    pub fn space_available(&self) -> usize {
-        if self.page.is_none() {
-            return 0;
-        }
-        PAGE_SIZE - (self.offset + self.len) as usize
     }
 
     /// Release the page reference
@@ -361,34 +346,6 @@ impl PipeInner {
         self.total_len
     }
 
-    /// Get the tail buffer (for reading)
-    pub fn tail_buf(&self) -> Option<&PipeBuffer> {
-        if self.is_empty() {
-            None
-        } else {
-            Some(self.buf(self.tail))
-        }
-    }
-
-    /// Get mutable tail buffer
-    pub fn tail_buf_mut(&mut self) -> Option<&mut PipeBuffer> {
-        if self.is_empty() {
-            None
-        } else {
-            Some(self.buf_mut(self.tail))
-        }
-    }
-
-    /// Get the head buffer for writing (last used slot, for merging)
-    pub fn head_buf_for_merge(&self) -> Option<&PipeBuffer> {
-        if self.is_empty() {
-            None
-        } else {
-            // Head is the next free slot: the last one written is before
-            Some(self.buf(self.head.wrapping_sub(1)))
-        }
-    }
-
     /// Get mutable head buffer for merging
     fn head_buf_for_merge_mut(&mut self) -> Option<&mut PipeBuffer> {
         if self.is_empty() {
@@ -396,12 +353,6 @@ impl PipeInner {
         } else {
             Some(self.buf_mut(self.head.wrapping_sub(1)))
         }
-    }
-
-    /// Advance tail after consuming a buffer
-    pub fn advance_tail(&mut self, bytes: usize) {
-        self.total_len = self.total_len.saturating_sub(bytes);
-        self.tail = self.tail.wrapping_add(1);
     }
 
     /// Add a buffer at head position

@@ -341,6 +341,7 @@ impl Zone {
     }
 
     /// Bad page states seen
+    #[cfg(test)]
     pub fn nr_bad(&self) -> usize {
         self.bad.load(Ordering::Relaxed)
     }
@@ -884,6 +885,7 @@ impl Zone {
     }
 
     /// Blocks on each buddy list (tests, diagnostics)
+    #[cfg(test)]
     pub fn nr_blocks(&self) -> [usize; ORDERS] {
         self.lock.lock().nr
     }

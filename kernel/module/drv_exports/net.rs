@@ -262,6 +262,7 @@ export_symbol!(hk_netif_receive_skb);
 
 struct ModNetDevOps {
     ops: HkNetDevOps,
+    #[expect(dead_code, reason = "returned by NetDeviceOps::mac_address")]
     mac: [u8; 6],
 }
 

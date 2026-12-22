@@ -371,6 +371,7 @@ impl ConsoleRegistry {
     }
 
     /// Get the primary (`CON_CONSDEV`) console at head
+    #[cfg(test)]
     pub fn primary(&self) -> Option<&'static dyn ConsoleDriver> {
         if self.count > 0 {
             self.consoles[0].console
@@ -715,25 +716,6 @@ pub fn console_device() -> Option<crate::tty::TtyRef> {
         }
     }
     None
-}
-
-/// Alias for [`console_device`]
-pub fn console_tty() -> Option<crate::tty::TtyRef> {
-    console_device()
-}
-
-/// Check if any consoles are registered
-pub fn has_console() -> bool {
-    CONSOLE_REGISTRY.lock().has_console()
-}
-
-/// Get primary console name (if any); owned copy so dynamic console
-/// unregistration cannot leave a dangling `&'static str`.
-pub fn primary_console_name() -> Option<alloc::string::String> {
-    CONSOLE_REGISTRY
-        .lock()
-        .primary()
-        .map(|c| alloc::string::String::from(c.name()))
 }
 
 /// Early boot console (`CON_BOOT`) registered only when `earlycon` or

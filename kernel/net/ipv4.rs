@@ -28,6 +28,7 @@ pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
 
 pub const IP_HLEN_MIN: usize = 20;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IP_HLEN_MAX: usize = 60;
 pub const IP_DEFAULT_TTL: u8 = 64;
 
@@ -44,16 +45,8 @@ impl Ipv4Addr {
         Self(u32::from_be_bytes(bytes))
     }
 
-    pub fn from_be(value: u32) -> Self {
-        Self(u32::from_be(value))
-    }
-
     pub fn to_be_bytes(self) -> [u8; 4] {
         self.0.to_be_bytes()
-    }
-
-    pub fn to_be(self) -> u32 {
-        self.0.to_be()
     }
 
     pub fn to_u32(self) -> u32 {
@@ -92,10 +85,6 @@ impl Ipv4Addr {
     pub fn mask(self, netmask: Self) -> Self {
         Self(self.0 & netmask.0)
     }
-
-    pub fn broadcast(self, netmask: Self) -> Self {
-        Self(self.0 | !netmask.0)
-    }
 }
 
 impl fmt::Debug for Ipv4Addr {
@@ -116,65 +105,6 @@ impl core::ops::BitAnd for Ipv4Addr {
 
     fn bitand(self, rhs: Self) -> Self::Output {
         Self(self.0 & rhs.0)
-    }
-}
-
-/// Fixed 20-byte IPv4 header (big-endian multi-byte fields).
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct Ipv4Hdr {
-    /// High nibble: version (4); low nibble: IHL in 32-bit words.
-    pub version_ihl: u8,
-    pub tos: u8,
-    pub tot_len: [u8; 2],
-    pub id: [u8; 2],
-    /// High 3 bits: flags; low 13 bits: fragment offset in 8-byte units.
-    pub frag_off: [u8; 2],
-    pub ttl: u8,
-    pub protocol: u8,
-    pub check: [u8; 2],
-    pub saddr: [u8; 4],
-    pub daddr: [u8; 4],
-}
-
-impl Ipv4Hdr {
-    pub fn version(&self) -> u8 {
-        self.version_ihl >> 4
-    }
-
-    /// Header length in bytes.
-    pub fn ihl(&self) -> usize {
-        ((self.version_ihl & 0x0F) as usize) * 4
-    }
-
-    pub fn tot_len(&self) -> u16 {
-        u16::from_be_bytes(self.tot_len)
-    }
-
-    pub fn flags(&self) -> u8 {
-        (self.frag_off[0] >> 5) & 0x07
-    }
-
-    /// Fragment offset in bytes.
-    pub fn frag_offset(&self) -> u16 {
-        u16::from_be_bytes([self.frag_off[0] & 0x1F, self.frag_off[1]]) * 8
-    }
-
-    pub fn is_fragment(&self) -> bool {
-        // More Fragments (MF) bit set or non-zero fragment offset.
-        (self.frag_off[0] & 0x20 != 0) || self.frag_offset() > 0
-    }
-
-    pub fn saddr(&self) -> Ipv4Addr {
-        Ipv4Addr::from_be_bytes(self.saddr)
-    }
-
-    pub fn daddr(&self) -> Ipv4Addr {
-        Ipv4Addr::from_be_bytes(self.daddr)
-    }
-
-    pub fn checksum(&self) -> u16 {
-        u16::from_be_bytes(self.check)
     }
 }
 
@@ -921,6 +851,10 @@ fn ip_finish_output2(
 /// with the whole header, the rest with only its copied options (Linux
 /// ip_do_fragment slow path); ENOMEM if one cannot be allocated (Linux
 /// ip_frag_next)
+#[expect(
+    clippy::vec_box,
+    reason = "SkBuff is large and always heap-boxed across the net stack"
+)]
 pub fn fragment(skb: &SkBuff, mtu: usize) -> Result<Vec<Box<SkBuff>>, KernelError> {
     let pkt = skb.head();
     let ihl = ((pkt[0] & 0x0f) as usize) * 4;

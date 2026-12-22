@@ -342,12 +342,6 @@ impl Fib6Rule {
     }
 }
 
-/// Outcome of evaluating a rule step.
-pub enum RuleAction {
-    Table(u32),
-    Error(KernelError),
-}
-
 /// Per-namespace IPv6 rule list.
 pub struct Fib6Rules {
     list: RcuList<Fib6RuleList>,
@@ -367,10 +361,6 @@ impl Fib6Rules {
 
     pub fn iter<'a>(&'a self, g: &'a RcuReadGuard) -> RcuIter<'a, Fib6RuleList> {
         self.list.iter(g)
-    }
-
-    pub fn snapshot(&self) -> Vec<Arc<Fib6Rule>> {
-        self.list.snapshot()
     }
 
     /// Walk rules in priority order, invoking `try_table(rule, table_id)` on each

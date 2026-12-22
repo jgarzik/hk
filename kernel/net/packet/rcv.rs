@@ -27,7 +27,7 @@ use crate::util::error::KernelError;
 pub const SOL_PACKET: i32 = 263;
 /// PACKET_AUXDATA (option and control message type)
 pub const PACKET_AUXDATA: i32 = 8;
-use super::ring::{TP_STATUS_CSUM_VALID, TP_STATUS_CSUMNOTREADY, TP_STATUS_USER};
+use super::ring::{TP_STATUS_CSUMNOTREADY, TP_STATUS_USER};
 
 /// A frame's flow hash (Linux skb_get_hash; with `symmetric` the two
 /// directions of a flow hash alike, __skb_get_hash_symmetric): IPv4
@@ -123,8 +123,7 @@ impl PktCb {
 pub(super) fn csum_status(t: &Tap<'_>) -> u32 {
     match t.ip_summed {
         Summed::Partial(_) => TP_STATUS_CSUMNOTREADY,
-        Summed::Unnecessary if t.pkt_type != PktType::Outgoing => TP_STATUS_CSUM_VALID,
-        _ => 0,
+        Summed::None => 0,
     }
 }
 

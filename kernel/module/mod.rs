@@ -32,8 +32,8 @@ use crate::util::error::KernelError;
 
 pub use kmod::request_module;
 pub use loader::{
-    Module, ModuleRef, delete_module, find_symbol, init, load_module, modparam_get,
-    modules_disabled, proc_modules, set_modules_disabled, try_module_get,
+    Module, ModuleRef, delete_module, init, load_module, modparam_get, modules_disabled,
+    proc_modules, set_modules_disabled, try_module_get,
 };
 
 /// Maximum module name length (Linux `MODULE_NAME_LEN`, including NUL).
@@ -83,17 +83,6 @@ impl KernelSymbol {
         // SAFETY: `self.name` points to a NUL-terminated static string from
         // `KernelSymbol::new` or a validated module section.
         unsafe { CStr::from_ptr(self.name.cast()) }
-            .to_str()
-            .unwrap_or("")
-    }
-
-    /// Symbol namespace as a UTF-8 string slice (`""` for default namespace).
-    pub fn namespace_str(&self) -> &str {
-        if self.namespace.is_null() {
-            return "";
-        }
-        // SAFETY: `self.namespace` points to a NUL-terminated static string.
-        unsafe { CStr::from_ptr(self.namespace.cast()) }
             .to_str()
             .unwrap_or("")
     }

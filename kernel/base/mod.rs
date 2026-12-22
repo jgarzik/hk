@@ -13,10 +13,9 @@ pub mod platform;
 pub mod resource;
 pub mod uevent;
 
-pub use bus::BusType;
 pub use class::Class;
 pub use core::{DevNode, Device, DeviceInfo, device_create, device_shutdown};
-pub use driver::{Bound, Driver, Ids};
+pub use driver::{Bound, Driver};
 
 /// Linux driver_init: the core directories, before any device
 /// registers (devtmpfs is initialized just before, by the caller)

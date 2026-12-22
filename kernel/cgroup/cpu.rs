@@ -20,7 +20,7 @@ use core::any::Any;
 use crate::util::error::KernelError;
 
 use super::CgroupSubsysState;
-use super::subsys::{CgroupSubsysOps, ControlFile, ControllerType, CssPrivate};
+use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
 
 /// Default CPU weight
 pub const CPU_WEIGHT_DEFAULT: u64 = 100;
@@ -105,10 +105,6 @@ impl CpuState {
 }
 
 impl CssPrivate for CpuState {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
@@ -118,10 +114,6 @@ impl CssPrivate for CpuState {
 pub struct CpuController;
 
 impl CgroupSubsysOps for CpuController {
-    fn controller_type(&self) -> ControllerType {
-        ControllerType::Cpu
-    }
-
     fn css_alloc(
         &self,
         parent_css: Option<&Arc<CgroupSubsysState>>,

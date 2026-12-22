@@ -206,10 +206,6 @@ impl<T> SockLock<T> {
             data: &self.data,
         }
     }
-
-    pub fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
-    }
 }
 
 /// The owner of a [`SockLock`]; dropping it releases (Linux
@@ -291,11 +287,6 @@ pub struct BhGuard<'a, T> {
 }
 
 impl<T> BhGuard<'_, T> {
-    /// Linux sock_owned_by_user
-    pub fn owned(&self) -> bool {
-        self.s.owned
-    }
-
     /// The protected state, unless an owner has it
     pub fn get(&mut self) -> Option<&mut T> {
         if self.s.owned {

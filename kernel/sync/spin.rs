@@ -119,10 +119,6 @@ impl<T> Mutex<T> {
             data: core::cell::UnsafeCell::new(v),
         }
     }
-
-    pub fn into_inner(self) -> T {
-        self.data.into_inner()
-    }
 }
 
 impl<T: ?Sized> Mutex<T> {
@@ -136,25 +132,6 @@ impl<T: ?Sized> Mutex<T> {
             id,
             m: self,
             _not_send: PhantomData,
-        }
-    }
-
-    #[track_caller]
-    #[inline]
-    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        let id = addr(self);
-        preempt_disable();
-        if self.lock.try_lock() {
-            #[cfg(feature = "lockdep")]
-            super::lockdep::acquire(id, self.class, core::panic::Location::caller(), false);
-            Some(MutexGuard {
-                id,
-                m: self,
-                _not_send: PhantomData,
-            })
-        } else {
-            preempt_enable();
-            None
         }
     }
 
@@ -266,10 +243,6 @@ impl<T> RwLock<T> {
             data: core::cell::UnsafeCell::new(v),
         }
     }
-
-    pub fn into_inner(self) -> T {
-        self.data.into_inner()
-    }
 }
 
 impl<T: ?Sized> RwLock<T> {
@@ -299,6 +272,7 @@ impl<T: ?Sized> RwLock<T> {
         }
     }
 
+    #[cfg(test)]
     #[track_caller]
     #[inline]
     pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
@@ -308,25 +282,6 @@ impl<T: ?Sized> RwLock<T> {
             #[cfg(feature = "lockdep")]
             super::lockdep::acquire(id, self.class, core::panic::Location::caller(), false);
             Some(RwLockReadGuard {
-                id,
-                l: self,
-                _not_send: PhantomData,
-            })
-        } else {
-            preempt_enable();
-            None
-        }
-    }
-
-    #[track_caller]
-    #[inline]
-    pub fn try_write(&self) -> Option<RwLockWriteGuard<'_, T>> {
-        let id = addr(self);
-        preempt_disable();
-        if self.lock.try_write() {
-            #[cfg(feature = "lockdep")]
-            super::lockdep::acquire(id, self.class, core::panic::Location::caller(), false);
-            Some(RwLockWriteGuard {
                 id,
                 l: self,
                 _not_send: PhantomData,

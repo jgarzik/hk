@@ -13,7 +13,6 @@
 //! never allocate or take a sleeping lock.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
@@ -46,7 +45,6 @@ pub mod rtf {
     pub const ADDRCONF: u32 = 0x0004_0000;
     pub const EXPIRES: u32 = 0x0040_0000;
     pub const LOCAL: u32 = 0x8000_0000;
-    pub const NONEXTHOP: u32 = 0x0020_0000;
 }
 
 /// Configuration for inserting or deleting an IPv6 route.
@@ -67,7 +65,6 @@ pub struct Fib6Config {
     pub mtu: u32,
     pub hoplimit: u8,
     pub expires_ms: u64,
-    pub onlink: bool,
 }
 
 impl Default for Fib6Config {
@@ -88,7 +85,6 @@ impl Default for Fib6Config {
             mtu: 0,
             hoplimit: 0,
             expires_ms: 0,
-            onlink: false,
         }
     }
 }
@@ -111,7 +107,6 @@ pub struct Fib6Entry {
     pub hoplimit: u8,
     /// Monotonic expiry timestamp in ms (`0` = never expires).
     pub expires_ms: u64,
-    pub onlink: bool,
     dead: AtomicBool,
     link: Link,
     rcu: RcuHead,
@@ -171,7 +166,6 @@ impl Fib6Entry {
             mtu: cfg.mtu,
             hoplimit: cfg.hoplimit,
             expires_ms: cfg.expires_ms,
-            onlink: cfg.onlink,
             dead: AtomicBool::new(false),
             link: Link::new(),
             rcu: RcuHead::new(),
@@ -250,10 +244,6 @@ impl Fib6Table {
 
     pub fn entries<'a>(&'a self, g: &'a RcuReadGuard) -> RcuIter<'a, Fib6EntryList> {
         self.entries.iter(g)
-    }
-
-    pub fn snapshot(&self) -> Vec<Arc<Fib6Entry>> {
-        self.entries.snapshot()
     }
 
     /// Lookup longest-prefix match (lowest metric breaks ties) under a single
@@ -380,10 +370,6 @@ impl Fib6 {
 
     pub fn tables<'a>(&'a self, g: &'a RcuReadGuard) -> RcuIter<'a, Fib6TableList> {
         self.tables.iter(g)
-    }
-
-    pub fn has_table(&self, id: u32) -> bool {
-        self.tables.find(|t| t.id == id).is_some()
     }
 
     pub fn get_table(&self, id: u32) -> Option<Arc<Fib6Table>> {

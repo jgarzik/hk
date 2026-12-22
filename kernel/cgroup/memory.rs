@@ -323,11 +323,6 @@ pub struct MemoryState {
 }
 
 impl MemoryState {
-    /// Create a new memory state (`slot_id == 0` for root)
-    pub fn new(parent: Option<Arc<MemoryState>>) -> Self {
-        Self::with_slot(0, parent)
-    }
-
     fn with_slot(slot_id: u16, parent: Option<Arc<MemoryState>>) -> Self {
         Self {
             slot_id,
@@ -865,10 +860,6 @@ pub fn oom_synchronize() -> bool {
 }
 
 impl CssPrivate for MemoryState {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
@@ -878,10 +869,6 @@ impl CssPrivate for MemoryState {
 pub struct MemoryController;
 
 impl CgroupSubsysOps for MemoryController {
-    fn controller_type(&self) -> ControllerType {
-        ControllerType::Memory
-    }
-
     fn css_alloc(
         &self,
         parent_css: Option<&Arc<CgroupSubsysState>>,

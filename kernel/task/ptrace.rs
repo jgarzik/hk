@@ -81,16 +81,21 @@ pub const PTRACE_LISTEN: i64 = 0x4208;
 /// Peek at siginfo
 pub const PTRACE_PEEKSIGINFO: i64 = 0x4209;
 /// Get seccomp filter metadata
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PTRACE_SECCOMP_GET_FILTER: i64 = 0x420c;
 /// Get seccomp filter metadata
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PTRACE_SECCOMP_GET_METADATA: i64 = 0x420d;
 /// Get syscall info
 pub const PTRACE_GET_SYSCALL_INFO: i64 = 0x420e;
 /// Get RSeq configuration
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PTRACE_GET_RSEQ_CONFIGURATION: i64 = 0x420f;
 /// Set/clear syscall user dispatch config
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG: i64 = 0x4210;
 /// Get syscall user dispatch config
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG: i64 = 0x4211;
 
 // =============================================================================
@@ -1397,20 +1402,9 @@ fn ptrace_unknown(pid: Pid) -> KernelResult<i64> {
     Err(KernelError::Io)
 }
 
-/// May the current task read process `pid`'s private state through
-/// /proc (Linux __ptrace_may_access with PTRACE_MODE_READ_FSCREDS): its
-/// own thread group always, else [`may_access`] with the caller's
-/// fsuid/fsgid
-pub fn may_read_proc(pid: crate::task::Pid) -> bool {
-    if pid == percpu::current_pid() {
-        return true;
-    }
-    may_access(|t| t.task.pid == pid, true)
-}
-
 /// Linux ptrace_may_access for task `t`: the caller's own thread
 /// group always (Linux __ptrace_may_access: same_thread_group, even
-/// once `t` is reaped), else [`may_access`] with its fsuid/fsgid
+/// once `t` is reaped), else `may_access_view` with its fsuid/fsgid
 /// (`fscreds`, PTRACE_MODE_*_FSCREDS) or its real ids
 /// (PTRACE_MODE_*_REALCREDS)
 pub fn may_access_task(t: &Task, fscreds: bool) -> bool {
@@ -1427,19 +1421,9 @@ pub(crate) fn same_thread_group(t: &Task) -> bool {
     }
 }
 
-/// [`may_access`] for task `t` itself: false once it is reaped
+/// Linux __ptrace_may_access for task `t` itself: false once it is reaped
 fn may_access_view(t: &Task, fscreds: bool) -> bool {
     let target = TASKLIST.read().view(t).map(|v| access_ids(&v));
-    access_ok(target, fscreds)
-}
-
-/// Linux __ptrace_may_access for the first task `pick` selects: the
-/// caller's ids (fsuid/fsgid with `fscreds`, else the real ones) must
-/// equal all of the target's real, effective and saved ids, or the
-/// caller has CAP_SYS_PTRACE; and a non-dumpable target with an address
-/// space needs CAP_SYS_PTRACE too (get_dumpable(mm) != SUID_DUMP_USER)
-pub fn may_access(pick: impl Fn(&tasklist::TaskView<'_>) -> bool, fscreds: bool) -> bool {
-    let target = TASKLIST.read().find(|t| pick(t)).map(|v| access_ids(&v));
     access_ok(target, fscreds)
 }
 

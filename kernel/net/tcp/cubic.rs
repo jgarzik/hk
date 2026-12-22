@@ -541,11 +541,7 @@ mod tests {
     }
 
     fn sample(tp: &mut TcpCb, rtt_us: i32) {
-        let s = AckSample {
-            pkts_acked: 1,
-            rtt_us,
-            in_flight: 0,
-        };
+        let s = AckSample { rtt_us };
         Cubic.pkts_acked(tp, &s);
     }
 

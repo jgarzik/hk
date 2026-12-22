@@ -109,6 +109,7 @@ pub const NETLINK_EXT_ACK: i32 = 11;
 pub const NETLINK_GET_STRICT_CHK: i32 = 12;
 
 /// Control message types
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const NLMSG_NOOP: u16 = 1;
 pub const NLMSG_ERROR: u16 = 2;
 pub const NLMSG_DONE: u16 = 3;
@@ -581,10 +582,6 @@ impl NlSock {
 
     pub fn net(&self) -> &NetRef {
         &self.sk.net
-    }
-
-    pub fn protocol(&self) -> i32 {
-        self.sk.protocol
     }
 
     /// Connected destination (portid, group), (0, 0) if unconnected

@@ -280,9 +280,6 @@ pub struct UserNamespace {
     /// Creator's UID in the parent namespace
     pub owner: u32,
 
-    /// Creator's GID in the parent namespace
-    pub group: u32,
-
     /// Its inode number and nsfs dentry (Linux ns)
     pub ns: super::NsCommon,
 }
@@ -297,7 +294,6 @@ impl UserNamespace {
             level: 0,
             parent: None,
             owner: 0,
-            group: 0,
             ns: super::NsCommon::init(super::inum::Inum::fixed(super::inum::USER_INIT)),
         });
         // Linux user_namespaces_init: ns_tree_add(&init_user_ns)
@@ -336,7 +332,6 @@ impl UserNamespace {
             level: parent.level + 1,
             parent: Some(parent.clone()),
             owner: cred.uid,
-            group: cred.gid,
             ns: super::NsCommon::new(inum),
         })?;
         // Linux create_user_ns: ns_tree_add once made
@@ -344,25 +339,14 @@ impl UserNamespace {
         Ok(ns)
     }
 
-    /// Check if this namespace is an ancestor of another
-    pub fn is_ancestor_of(&self, other: &UserNamespace) -> bool {
-        let self_ptr = core::ptr::from_ref::<UserNamespace>(self);
-        let mut current = other.parent.as_ref();
-
-        while let Some(ns) = current {
-            if Arc::as_ptr(ns) == self_ptr {
-                return true;
-            }
-            current = ns.parent.as_ref();
-        }
-
-        false
-    }
-
     /// Get the effective UID in the init namespace
     ///
     /// Maps the given UID through all ancestor namespaces to get
     /// the kernel-visible UID.
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "matches Linux from_kuid(ns, kuid)"
+    )]
     pub fn from_kuid(&self, kuid: u32) -> Option<u32> {
         self.uid_map.map_id_up(kuid)
     }
@@ -376,17 +360,29 @@ impl UserNamespace {
 
     /// The id `kuid` has in this namespace, or the overflow uid 65534
     /// if it has none (Linux from_kuid_munged)
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "matches Linux from_kuid_munged(ns, kuid)"
+    )]
     pub fn from_kuid_munged(&self, kuid: u32) -> u32 {
         self.from_kuid(kuid).unwrap_or(OVERFLOWUID)
     }
 
     /// Get the effective GID in the init namespace
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "matches Linux from_kgid(ns, kgid)"
+    )]
     pub fn from_kgid(&self, kgid: u32) -> Option<u32> {
         self.gid_map.map_id_up(kgid)
     }
 
     /// The id `kgid` has in this namespace, or the overflow gid 65534
     /// if it has none (Linux from_kgid_munged)
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "matches Linux from_kgid_munged(ns, kgid)"
+    )]
     pub fn from_kgid_munged(&self, kgid: u32) -> u32 {
         self.from_kgid(kgid).unwrap_or(OVERFLOWGID)
     }

@@ -256,10 +256,6 @@ impl BufferHead {
         self.set(BH_NEW);
     }
 
-    pub fn req(&self) -> bool {
-        self.test(BH_REQ)
-    }
-
     pub fn write_io_error(&self) -> bool {
         self.test(BH_WRITE_EIO)
     }
@@ -401,13 +397,6 @@ pub(crate) fn ring(head: &BufferHead) -> impl Iterator<Item = &BufferHead> {
 /// buffer, its ring and its page's data stay while it is held
 #[must_use]
 pub struct BhRef(NonNull<BufferHead>);
-
-impl BhRef {
-    /// Both reference the same buffer
-    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-        a.0 == b.0
-    }
-}
 
 // SAFETY: the buffer is all atomics and locks (Sync); the reference
 // only counts it, from any thread (Linux get_bh/put_bh are atomic)
@@ -1377,14 +1366,6 @@ pub fn sb_getblk(sb: &SuperBlock, block: u64) -> Result<BhRef, KernelError> {
     bdev_getblk(sb_bdev(sb)?, block, sb.s_blocksize() as usize)
 }
 
-/// Start reading block `block` of a device filesystem (Linux
-/// sb_breadahead)
-pub fn sb_breadahead(sb: &SuperBlock, block: u64) {
-    if let Ok(b) = sb_bdev(sb) {
-        breadahead(b, block, sb.s_blocksize() as usize);
-    }
-}
-
 /// A get_block's mapping of `bh` to block `block` of the filesystem's
 /// device, one block long (Linux map_bh)
 pub fn map_bh(bh: &BufferHead, sb: &SuperBlock, block: u64) -> Result<(), KernelError> {
@@ -2171,34 +2152,6 @@ pub fn generic_cont_expand_simple(inode: &Inode, size: u64) -> Result<(), Kernel
     let n = a.write_end(inode, size, 0, 0, phys);
     debug_assert_eq!(n, 0);
     Ok(())
-}
-
-/// The bytes [from, from + count) of the locked `page` are all in uptodate
-/// buffers (Linux block_is_partially_uptodate)
-pub fn block_is_partially_uptodate(page: &FolioLock<'_>, from: usize, count: usize) -> bool {
-    // SAFETY: `page` holds the page lock
-    let Some(head) = (unsafe { folio_buffers(page.phys_u64()) }) else {
-        return false;
-    };
-    let blocksize = head.size();
-    let to = from + (PAGE_SIZE - from).min(count);
-    if from < blocksize && to > PAGE_SIZE - blocksize {
-        return false;
-    }
-    let mut block_start = 0;
-    for bh in ring(head) {
-        let block_end = block_start + blocksize;
-        if block_end > from && block_start < to {
-            if !bh.uptodate() {
-                return false;
-            }
-            if block_end >= to {
-                break;
-            }
-        }
-        block_start = block_end;
-    }
-    true
 }
 
 // ============================================================================

@@ -337,24 +337,12 @@ impl<T> KDeque<T> {
         self.0.front()
     }
 
-    pub fn front_mut(&mut self) -> Option<&mut T> {
-        self.0.front_mut()
-    }
-
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
-    }
-
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    pub fn iter(&self) -> alloc::collections::vec_deque::Iter<'_, T> {
-        self.0.iter()
     }
 }
 

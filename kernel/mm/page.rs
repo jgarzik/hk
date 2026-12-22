@@ -43,6 +43,7 @@ pub const PG_ANON: u32 = 1 << 4;
 pub const PG_SWAPCACHE: u32 = 1 << 5;
 
 /// Page cannot be evicted (mlocked)
+#[cfg(test)]
 pub const PG_UNEVICTABLE: u32 = 1 << 6;
 
 /// Page is being written back
@@ -193,6 +194,7 @@ impl Page {
     }
 
     /// Check if page is unevictable (mlocked)
+    #[cfg(test)]
     #[inline]
     pub fn is_unevictable(&self) -> bool {
         self.has(PG_UNEVICTABLE)
@@ -620,18 +622,6 @@ impl OwnedFrame {
         Self { phys }
     }
 
-    /// Physical address of this frame.
-    #[inline]
-    pub fn phys(&self) -> PhysAddr {
-        self.phys
-    }
-
-    /// Physical address of this frame as a raw `u64`.
-    #[inline]
-    pub fn phys_u64(&self) -> u64 {
-        self.phys.as_u64()
-    }
-
     /// Shared view of the frame's 4 KiB bytes.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
@@ -770,16 +760,6 @@ impl Folio {
             guard: PageGuard::lock(self.phys),
             _folio: core::marker::PhantomData,
         }
-    }
-
-    /// Try to lock this folio (`PG_locked`) without sleeping while borrowing
-    /// its reference.
-    #[inline]
-    pub fn try_lock(&self) -> Option<FolioLock<'_>> {
-        PageGuard::try_lock(self.phys).map(|guard| FolioLock {
-            guard,
-            _folio: core::marker::PhantomData,
-        })
     }
 
     /// Lock this folio (`PG_locked`), returning a [`LockedFolio`] that owns
@@ -964,12 +944,6 @@ impl LockedFolio {
             },
             folio,
         }
-    }
-
-    /// Physical address of this locked folio frame.
-    #[inline]
-    pub fn phys(&self) -> PhysAddr {
-        self.folio.phys()
     }
 
     /// Physical address of this locked folio frame as a raw `u64`.

@@ -449,6 +449,7 @@ pub const VTIME: usize = 5;
 /// Minimum characters for read
 pub const VMIN: usize = 6;
 /// Switch character (unused)
+#[cfg_attr(not(test), expect(dead_code, reason = "Linux uapi constant"))]
 pub const VSWTC: usize = 7;
 /// Start character (Ctrl-Q, XON)
 pub const VSTART: usize = 8;
@@ -461,6 +462,7 @@ pub const VEOL: usize = 11;
 /// Reprint character (Ctrl-R)
 pub const VREPRINT: usize = 12;
 /// Discard character (Ctrl-O)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const VDISCARD: usize = 13;
 /// Word erase character (Ctrl-W)
 pub const VWERASE: usize = 14;
@@ -493,6 +495,7 @@ pub const IGNCR: u32 = 0x080;
 /// Map CR to NL on input
 pub const ICRNL: u32 = 0x100;
 /// Map uppercase to lowercase on input
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IUCLC: u32 = 0x200;
 /// Enable XON/XOFF flow control on output
 pub const IXON: u32 = 0x400;
@@ -501,6 +504,7 @@ pub const IXANY: u32 = 0x800;
 /// Enable XON/XOFF flow control on input
 pub const IXOFF: u32 = 0x1000;
 /// Ring bell when input queue is full
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IMAXBEL: u32 = 0x2000;
 /// Input is UTF-8
 pub const IUTF8: u32 = 0x4000;
@@ -513,70 +517,99 @@ pub const IUTF8: u32 = 0x4000;
 /// Perform output processing
 pub const OPOST: u32 = 0x01;
 /// Map lowercase to uppercase on output
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const OLCUC: u32 = 0x02;
 /// Map NL to CR-NL on output
 pub const ONLCR: u32 = 0x04;
 /// Map CR to NL on output
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const OCRNL: u32 = 0x08;
 /// Don't output CR at column 0
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const ONOCR: u32 = 0x10;
 /// Don't output CR
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const ONLRET: u32 = 0x20;
 /// Use fill characters for delay
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const OFILL: u32 = 0x40;
 /// Fill character is DEL (else NUL)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const OFDEL: u32 = 0x80;
 
 /// Newline delay mask
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const NLDLY: u32 = 0x100;
 /// Newline delay type 0
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const NL0: u32 = 0x000;
 /// Newline delay type 1
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const NL1: u32 = 0x100;
 
 /// Carriage return delay mask
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CRDLY: u32 = 0x600;
 /// CR delay type 0
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CR0: u32 = 0x000;
 /// CR delay type 1
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CR1: u32 = 0x200;
 /// CR delay type 2
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CR2: u32 = 0x400;
 /// CR delay type 3
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CR3: u32 = 0x600;
 
 /// Tab delay mask
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TABDLY: u32 = 0x1800;
 /// Tab delay type 0
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TAB0: u32 = 0x0000;
 /// Tab delay type 1
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TAB1: u32 = 0x0800;
 /// Tab delay type 2
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TAB2: u32 = 0x1000;
 /// Tab delay type 3 (expand tabs to spaces)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TAB3: u32 = 0x1800;
 /// Expand tabs to spaces
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const XTABS: u32 = 0x1800;
 
 /// Backspace delay mask
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const BSDLY: u32 = 0x2000;
 /// Backspace delay type 0
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const BS0: u32 = 0x0000;
 /// Backspace delay type 1
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const BS1: u32 = 0x2000;
 
 /// Vertical tab delay mask
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const VTDLY: u32 = 0x4000;
 /// VT delay type 0
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const VT0: u32 = 0x0000;
 /// VT delay type 1
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const VT1: u32 = 0x4000;
 
 /// Form feed delay mask
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FFDLY: u32 = 0x8000;
 /// FF delay type 0
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FF0: u32 = 0x0000;
 /// FF delay type 1
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FF1: u32 = 0x8000;
 
 // =============================================================================
@@ -680,6 +713,7 @@ pub const B3500000: u32 = 0x100e;
 pub const B4000000: u32 = 0x100f;
 
 /// Input baud rate mask
+#[cfg_attr(not(test), expect(dead_code, reason = "Linux uapi constant"))]
 pub const CIBAUD: u32 = 0x100f0000;
 /// Shift from CBAUD to CIBAUD
 pub const IBSHIFT: u32 = 16;
@@ -696,14 +730,17 @@ pub const CRTSCTS: u32 = 0x80000000;
 // =============================================================================
 
 /// Line Enable
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TIOCM_LE: u32 = 0x001;
 /// Data Terminal Ready
 pub const TIOCM_DTR: u32 = 0x002;
 /// Request To Send
 pub const TIOCM_RTS: u32 = 0x004;
 /// Secondary TXD
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TIOCM_ST: u32 = 0x008;
 /// Secondary RXD
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TIOCM_SR: u32 = 0x010;
 /// Clear To Send
 pub const TIOCM_CTS: u32 = 0x020;
@@ -714,8 +751,10 @@ pub const TIOCM_RNG: u32 = 0x080;
 /// Data Set Ready
 pub const TIOCM_DSR: u32 = 0x100;
 /// Alias for TIOCM_CAR
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TIOCM_CD: u32 = TIOCM_CAR;
 /// Alias for TIOCM_RNG
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TIOCM_RI: u32 = TIOCM_RNG;
 /// Auxiliary output 1
 pub const TIOCM_OUT1: u32 = 0x2000;
@@ -736,6 +775,7 @@ pub const ISIG: u32 = 0x001;
 /// Canonical mode (line editing)
 pub const ICANON: u32 = 0x002;
 /// Map uppercase to lowercase on input (obsolete)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const XCASE: u32 = 0x004;
 /// Echo input characters
 pub const ECHO: u32 = 0x008;
@@ -752,16 +792,20 @@ pub const TOSTOP: u32 = 0x100;
 /// Echo control characters as ^X
 pub const ECHOCTL: u32 = 0x200;
 /// Visual erase for line kill
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const ECHOPRT: u32 = 0x400;
 /// Kill whole line on KILL character
 pub const ECHOKE: u32 = 0x800;
 /// Output being flushed
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FLUSHO: u32 = 0x1000;
 /// Retype pending input
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const PENDIN: u32 = 0x4000;
 /// Enable implementation-defined input processing
 pub const IEXTEN: u32 = 0x8000;
 /// External processing
+#[cfg_attr(not(test), expect(dead_code, reason = "Linux uapi constant"))]
 pub const EXTPROC: u32 = 0x10000;
 
 // =============================================================================
@@ -771,10 +815,13 @@ pub const EXTPROC: u32 = 0x10000;
 /// N_TTY - standard terminal line discipline
 pub const N_TTY: u8 = 0;
 /// N_SLIP - SLIP protocol
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const N_SLIP: u8 = 1;
 /// N_MOUSE - Mouse protocol
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const N_MOUSE: u8 = 2;
 /// N_PPP - PPP protocol
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const N_PPP: u8 = 3;
 
 // =============================================================================
@@ -782,10 +829,13 @@ pub const N_PPP: u8 = 3;
 // =============================================================================
 
 /// Change immediately
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TCSANOW: u32 = 0;
 /// Change after all output transmitted
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TCSADRAIN: u32 = 1;
 /// Change after all output transmitted, flush input
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TCSAFLUSH: u32 = 2;
 
 // =============================================================================
@@ -793,12 +843,16 @@ pub const TCSAFLUSH: u32 = 2;
 // =============================================================================
 
 /// Suspend output
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TCOOFF: u32 = 0;
 /// Restart suspended output
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TCOON: u32 = 1;
 /// Send STOP character
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TCIOFF: u32 = 2;
 /// Send START character
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TCION: u32 = 3;
 
 // =============================================================================
@@ -806,10 +860,13 @@ pub const TCION: u32 = 3;
 // =============================================================================
 
 /// Discard data received but not read
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TCIFLUSH: u32 = 0;
 /// Discard data written but not sent
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TCOFLUSH: u32 = 1;
 /// Discard all pending data
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const TCIOFLUSH: u32 = 2;
 
 // The user's struct termios, termios2 and termio (asm-generic)

@@ -35,6 +35,7 @@ pub struct PlatformDevice {
     pub compatible: &'static [&'static str],
     /// Base I/O port or MMIO address
     pub base: Option<u64>,
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub irq: Option<u32>,
 }
 

@@ -682,12 +682,6 @@ const RESOURCE_PROBE_INTERVAL: u64 = 500;
 /// Linux TCP_TIMEOUT_MIN (2 jiffies), ms
 pub(super) const TIMEOUT_MIN: u64 = 2;
 
-/// Which of a connection's timers a deadline is for
-pub const RTX: usize = 0;
-pub const DELACK: usize = 1;
-pub const KEEPALIVE: usize = 2;
-pub const COMPRESSED: usize = 3;
-
 impl TcpCb {
     /// The deadlines of the retransmit, delayed ACK, keepalive and
     /// compressed ACK timers (`RTX`, `DELACK`, `KEEPALIVE`, `COMPRESSED`;

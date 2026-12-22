@@ -21,22 +21,6 @@ pub fn group_pending(table: &GlobalTaskTable, tgid: Pid, but: &[Tid]) -> bool {
     table.threads(tgid).any(|u| !but.contains(&u.task.tid()))
 }
 
-/// Reap a zombie child of the given parent
-///
-/// # Arguments
-/// * `parent_pid` - PID of the parent process
-/// * `target_pid` - Which child to wait for:
-///   - > 0: wait for specific child PID
-///   - -1: wait for any child
-///   - 0: wait for any child in same process group (not implemented)
-///
-/// # Returns
-/// * Some((child_pid, exit_status)) if a zombie child was found and reaped
-/// * None if no zombie child matches
-pub fn reap_zombie_child(parent_pid: Pid, target_pid: i64, wflags: i32) -> Option<(Pid, i32)> {
-    reap_zombie_child_times(parent_pid, target_pid, wflags).map(|(pid, status, _, _)| (pid, status))
-}
-
 /// Whether `child`'s exit_signal makes it eligible under `wflags`
 /// (Linux kernel/exit.c eligible_child): __WALL waits for all children;
 /// otherwise "clone" children (exit_signal != SIGCHLD) are waited for only

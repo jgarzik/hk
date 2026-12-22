@@ -409,18 +409,6 @@ impl<T> Mutex<T> {
         }
     }
 
-    /// Acquire with an explicit lockdep nesting subclass (Linux
-    /// `mutex_lock_nested`).
-    #[track_caller]
-    pub fn lock_nested(&self, subclass: u8) -> MutexGuard<'_, T> {
-        let r = self.lock_wait(SleepState::Uninterruptible, subclass);
-        debug_assert!(r.is_ok());
-        MutexGuard {
-            m: self,
-            _not_send: PhantomData,
-        }
-    }
-
     /// Acquire, or give up with EINTR if a signal is pending while
     /// contended (Linux mutex_lock_interruptible)
     #[track_caller]

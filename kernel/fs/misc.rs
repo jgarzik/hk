@@ -924,6 +924,7 @@ pub mod falloc_mode {
     /// Deallocate range (punch hole) - must be combined with KEEP_SIZE
     pub const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
     /// Reserved for future use
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const FALLOC_FL_NO_HIDE_STALE: i32 = 0x04;
     /// Collapse range, removing a hole
     pub const FALLOC_FL_COLLAPSE_RANGE: i32 = 0x08;

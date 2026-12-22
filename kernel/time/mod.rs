@@ -56,7 +56,7 @@ impl Timespec {
     }
 
     /// Convert to total nanoseconds
-    pub fn to_nanos(&self) -> i128 {
+    pub fn to_nanos(self) -> i128 {
         i128::from(self.sec) * 1_000_000_000 + i128::from(self.nsec)
     }
 }

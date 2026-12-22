@@ -62,6 +62,7 @@ impl SwapEntry {
     }
 
     /// Create a null/invalid swap entry
+    #[cfg(test)]
     #[inline]
     pub const fn null() -> Self {
         Self(0)
@@ -113,7 +114,7 @@ impl SwapEntry {
     /// 1. Page is not present (bit 0 = 0)
     /// 2. We can distinguish swap PTEs from other non-present PTEs
     #[inline]
-    pub fn to_pte(&self) -> u64 {
+    pub fn to_pte(self) -> u64 {
         // Shift entry left by 1 to leave room for present bit (0)
         // Add swap marker in high bits
         (self.0 << 1) | Self::SWAP_MARKER

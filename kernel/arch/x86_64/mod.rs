@@ -77,14 +77,6 @@ impl CpuOps for X86_64Arch {
     }
 
     #[inline]
-    fn halt() {
-        // SAFETY: `hlt` halts this CPU in ring 0 until an interrupt arrives.
-        unsafe {
-            core::arch::asm!("hlt", options(nostack, preserves_flags));
-        }
-    }
-
-    #[inline]
     fn enable_and_halt() {
         // STI;HLT is a special pattern - interrupts are enabled only after
         // HLT completes, preventing the race where an interrupt fires between
@@ -188,21 +180,6 @@ impl crate::arch::UserRegs for PtRegs {
     fn restart_block(&mut self) {
         self.orig_rax = syscall::SYS_RESTART_SYSCALL;
         self.restart_syscall();
-    }
-}
-
-impl PtRegs {
-    /// A frame for entering user mode
-    pub fn new_user(entry: u64, user_stack: u64) -> Self {
-        Self {
-            rip: entry,
-            rsp: user_stack,
-            cs: u64::from(cpu::USER_CODE_SELECTOR),
-            ss: u64::from(cpu::USER_DATA_SELECTOR),
-            rflags: 0x202, // IF (interrupt enable) + reserved bit 1
-            orig_rax: u64::MAX,
-            ..Default::default()
-        }
     }
 }
 

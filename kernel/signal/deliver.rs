@@ -527,15 +527,10 @@ fn deliver_to_handler(
     }
 }
 
-/// Force `sig` on task `t` (Linux force_sig_info_to_task with
-/// HANDLER_CURRENT): if blocked or ignored, its action goes back to
-/// SIG_DFL and it is unblocked, so it cannot be dodged; a handler that
+/// Force `sig` on task `t` with `info` (Linux `force_sig_info_to_task` with
+/// `HANDLER_CURRENT`): if blocked or ignored, its action goes back to
+/// `SIG_DFL` and it is unblocked, so it cannot be dodged; a handler that
 /// is not blocked still runs. Delivered on the way back to user mode.
-pub fn force_sig(t: &Task, sig: Signal) {
-    force_send(t, sig, SendInfo::Kernel);
-}
-
-/// [`force_sig`] with `info` (Linux force_sig_info)
 pub fn force_sig_info(t: &Task, sig: Signal, info: SigInfo) {
     force_send(t, sig, SendInfo::Info(info.with_sig(sig)));
 }

@@ -254,11 +254,6 @@ impl Napi {
         self.polls.load(Ordering::Relaxed)
     }
 
-    /// True while scheduled or being polled
-    pub fn is_scheduled(&self) -> bool {
-        self.state.load(Ordering::Acquire) & st::SCHED != 0
-    }
-
     fn disable_pending(&self) -> bool {
         self.state.load(Ordering::Acquire) & st::DISABLE != 0
     }
@@ -814,17 +809,6 @@ fn xmit_one(skb: Box<SkBuff>, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
         protocol: (skb.owner != 0).then(|| skb.protocol.to_be()),
     });
     dev.xmit(skb)
-}
-
-/// Per-CPU softnet statistics: (processed, dropped, time_squeeze), for
-/// `/proc/net/softnet_stat`-style reporting
-pub fn softnet_stats(cpu: usize) -> Option<(u64, u64, u64)> {
-    let sd = SOFTNET.try_get(u32::try_from(cpu).ok()?)?;
-    Some((
-        sd.processed.load(Ordering::Relaxed),
-        sd.dropped.load(Ordering::Relaxed),
-        sd.time_squeeze.load(Ordering::Relaxed),
-    ))
 }
 
 #[cfg(test)]

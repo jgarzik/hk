@@ -65,10 +65,6 @@ enum Fate {
 /// reference, Linux `shrink_folio_list`): returns the number freed; pages
 /// kept are returned to their appropriate active/inactive list.
 /// `ignore_references`: true for `MADV_PAGEOUT` (force reclaim even if young).
-pub fn shrink_folio_list(pages: Vec<u64>) -> usize {
-    shrink_folio_list_opts(pages, false)
-}
-
 fn shrink_folio_list_opts(pages: Vec<u64>, ignore_references: bool) -> usize {
     let io = may_io();
     let mut freed = 0;

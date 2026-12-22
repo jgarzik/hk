@@ -367,12 +367,6 @@ impl AddressSpace {
             .map_err(|_| KernelError::Busy)
     }
 
-    /// Undo a `deny_writable` (Linux mapping_allow_writable after a
-    /// failed seal)
-    pub fn undeny_writable(&self) {
-        self.writable.fetch_add(1, Ordering::AcqRel);
-    }
-
     pub fn set_flags(&self, f: u32) {
         self.flags.fetch_or(f, Ordering::Relaxed);
     }
@@ -1627,11 +1621,6 @@ pub fn simple_write_end(
 /// Data already moved wins over a later error
 fn short(done: usize, e: KernelError) -> Result<usize, KernelError> {
     if done > 0 { Ok(done) } else { Err(e) }
-}
-
-/// Read file data at `pos` into `buf` (Linux filemap_read): up to EOF
-pub fn read(inode: &Inode, buf: &mut [u8], pos: u64) -> Result<usize, KernelError> {
-    read_iter(inode, &mut IovDest::kernel(buf), pos)
 }
 
 /// Read file data at `pos` into `to` up to EOF (Linux filemap_read):

@@ -312,16 +312,6 @@ impl DelayedWork {
             dnext: None,
         }
     }
-
-    /// The timer is armed: on the delayed list (Linux timer_pending)
-    pub fn is_timer_pending(&self) -> bool {
-        self.wake_tick != 0
-    }
-
-    /// Check if the work is pending execution (timed or queued)
-    pub fn is_pending(&self) -> bool {
-        self.work.is_pending()
-    }
 }
 
 // ============================================================================
@@ -543,16 +533,6 @@ impl Workqueue {
             wait: WaitQueue::new(),
             initialized: AtomicBool::new(false),
         }
-    }
-
-    /// Get the workqueue name
-    pub fn name(&self) -> &'static str {
-        self.name
-    }
-
-    /// Get the workqueue flags
-    pub fn flags(&self) -> u32 {
-        self.flags
     }
 
     /// Queue work for immediate execution

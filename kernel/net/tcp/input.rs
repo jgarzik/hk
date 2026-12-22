@@ -1069,19 +1069,10 @@ impl TcpCb {
     }
 
     /// The algorithm's accounting of the ACK (Linux tcp_clean_rtx_queue
-    /// calling icsk_ca_ops->pkts_acked): the packets it acknowledged,
-    /// its RTT (us, -1 if none), the bytes delivered over that round
-    /// trip
+    /// calling icsk_ca_ops->pkts_acked): its RTT (us, -1 if none)
     fn ca_acked(&mut self, st: &SackState) {
         let rtt_us = st.ca_rtt_us.clamp(-1, i64::from(i32::MAX)) as i32;
-        let dlv = st
-            .prior_delivered
-            .map_or(0, |p| self.delivered.wrapping_sub(p));
-        let s = AckSample {
-            pkts_acked: st.pkts_acked,
-            rtt_us,
-            in_flight: self.live.mss.get().saturating_mul(dlv),
-        };
+        let s = AckSample { rtt_us };
         self.ca_pkts_acked(&s);
     }
 
@@ -1172,7 +1163,6 @@ impl TcpCb {
         {
             flg |= flag::SACK_RENEGING;
         }
-        st.pkts_acked = pkts_acked;
         // The RTTs: of the oldest and newest never retransmitted data
         // acked (Karn), of the newest SACKed
         let now = self.tcp_mstamp;

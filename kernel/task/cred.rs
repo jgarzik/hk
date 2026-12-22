@@ -150,16 +150,6 @@ pub fn set_current_egid(egid: crate::task::Gid) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// Get current task's saved UID (suid)
-pub fn get_current_suid() -> crate::task::Uid {
-    current_cred().suid
-}
-
-/// Get current task's saved GID (sgid)
-pub fn get_current_sgid() -> crate::task::Gid {
-    current_cred().sgid
-}
-
 /// Update current task's real, effective, and saved UIDs selectively
 ///
 /// Called by sys_setresuid. Each field is only updated if Some.
@@ -211,16 +201,6 @@ pub fn set_current_resgid(
     }
     crate::task::commit_creds(try_arc(new_cred)?);
     Ok(())
-}
-
-/// Get current task's filesystem UID (fsuid)
-pub fn get_current_fsuid() -> crate::task::Uid {
-    current_cred().fsuid
-}
-
-/// Get current task's filesystem GID (fsgid)
-pub fn get_current_fsgid() -> crate::task::Gid {
-    current_cred().fsgid
 }
 
 /// Update current task's real and effective UIDs (setreuid semantics)

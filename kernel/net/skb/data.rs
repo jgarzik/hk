@@ -195,6 +195,7 @@ impl<'a> View<'a> {
         self.len
     }
 
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -435,11 +436,6 @@ impl SkbData {
     /// The data starts at the network header
     pub fn mark_network(&mut self) {
         self.nh = Some(self.data);
-    }
-
-    pub fn clear_marks(&mut self) {
-        self.mac = None;
-        self.nh = None;
     }
 
     /// The checksum starts `at` bytes into the linear part; unmarked

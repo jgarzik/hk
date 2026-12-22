@@ -120,7 +120,7 @@ impl<'a> PgTables<'a> {
         // page-table entries are only accessed atomically
         let slot = unsafe { AtomicU64::from_ptr(p) };
         // INVARIANT: that entry, in a table kept for 'a
-        Some(Pte { slot, addr })
+        Some(Pte { slot })
     }
 
     /// The 2MB-level entry of `addr`'s 2MB region (Linux pmd_offset);
@@ -208,7 +208,7 @@ impl<'a> PgTables<'a> {
         // SAFETY: as in `pte`: the entry of `addr`, under `pgd`
         let slot = unsafe { AtomicU64::from_ptr(p) };
         // INVARIANT: as in `pte`
-        Some(Pte { slot, addr })
+        Some(Pte { slot })
     }
 }
 
@@ -248,7 +248,6 @@ unsafe fn install(mm: &Mm, slot: &AtomicU64) -> bool {
 #[derive(Clone, Copy)]
 pub struct Pte<'a> {
     slot: &'a AtomicU64,
-    addr: u64,
 }
 
 impl<'a> Pte<'a> {
@@ -257,12 +256,6 @@ impl<'a> Pte<'a> {
     #[inline]
     pub fn get(&self) -> u64 {
         self.slot.load(Ordering::Acquire)
-    }
-
-    /// The address it maps
-    #[inline]
-    pub fn addr(&self) -> u64 {
-        self.addr
     }
 
     /// The frame of its PTE table
@@ -568,11 +561,6 @@ pub struct PruneDir<'p> {
 }
 
 impl PruneDir<'_> {
-    /// Its level: 3 (top) to 1 (2MB entries)
-    pub fn level(&self) -> u32 {
-        self.level
-    }
-
     /// The first address it maps
     pub fn base(&self) -> u64 {
         self.base

@@ -12,7 +12,4 @@ pub mod genhd;
 pub mod part;
 pub mod plug;
 
-pub use blkdev::{
-    Bio, BioOp, BioSeg, BlockDevice, BlockDriver, DevId, DevMajor, DevMinor, Disk, QueueLimits,
-    RequestQueue, SECTOR_SIZE, get_blkdev, major, register_blkdev,
-};
+pub use blkdev::{BlockDevice, DevId, get_blkdev};

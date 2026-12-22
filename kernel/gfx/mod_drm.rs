@@ -413,7 +413,7 @@ impl GfxDriver for ModDrmDev {
         height: u32,
         pitch: u32,
         bpp: u32,
-        depth: u32,
+        _depth: u32,
         handle: u32,
     ) -> Result<u32, GfxError> {
         if width == 0 || height == 0 || bpp == 0 {
@@ -449,7 +449,7 @@ impl GfxDriver for ModDrmDev {
         st.dumb_buffers[idx].fb_refs = st.dumb_buffers[idx].fb_refs.saturating_add(1);
         let fb_id = st.next_fb_id;
         st.next_fb_id = st.next_fb_id.wrapping_add(1).max(1);
-        let fb = GfxFramebuffer::new(fb_id, width, height, pitch, bpp, depth, handle);
+        let fb = GfxFramebuffer::new(fb_id, width, height);
         st.framebuffers.push(FbEntry {
             owner: file_id,
             fb,
@@ -815,16 +815,16 @@ impl ModDrmHandle {
         };
         let mode = GfxModeInfo::new(cfg.width, cfg.height, refresh);
 
-        let mut connector = GfxConnector::new(CONNECTOR_ID, GFX_MODE_CONNECTOR_VIRTUAL, 1);
+        let mut connector = GfxConnector::new(GFX_MODE_CONNECTOR_VIRTUAL, 1);
         connector.set_connected(mode.clone());
         connector.add_encoder(ENCODER_ID);
         connector.encoder_id = ENCODER_ID;
 
-        let mut encoder = GfxEncoder::new(ENCODER_ID, GFX_MODE_ENCODER_VIRTUAL);
+        let mut encoder = GfxEncoder::new(GFX_MODE_ENCODER_VIRTUAL);
         encoder.crtc_id = CRTC_ID;
         encoder.possible_crtcs = 1;
 
-        let mut crtc = GfxCrtc::new(CRTC_ID);
+        let mut crtc = GfxCrtc::new();
         crtc.set_mode(0, mode);
 
         let mut resources = GfxModeResources::new();

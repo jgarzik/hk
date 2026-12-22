@@ -293,9 +293,11 @@ pub enum MapError {
     /// Address is already mapped
     AlreadyMapped,
     /// Invalid address or flags
+    #[cfg_attr(
+        all(not(test), not(target_arch = "aarch64")),
+        expect(dead_code, reason = "constructed by aarch64 L0 table check")
+    )]
     InvalidArgument,
-    /// Address is not properly aligned (e.g., for huge pages)
-    InvalidAddress,
 }
 
 /// A user mapping met while tearing down an address space
@@ -324,18 +326,30 @@ pub trait PageTable: Sized {
     ///
     /// This is the primary mapping function for user space page tables where
     /// intermediate page table levels may not exist yet.
+    #[expect(
+        dead_code,
+        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
+    )]
     fn map_with_alloc(&mut self, va: u64, pa: u64, flags: PageFlags) -> Result<(), MapError>;
 
     /// Create a new user-space page table
     ///
     /// Allocates the root page table (PML4 on x86-64, L0 on aarch64).
     /// Returns None if frame allocation fails.
+    #[expect(
+        dead_code,
+        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
+    )]
     fn new_user() -> Option<Self>;
 
     /// Copy kernel mappings from the current page table to this one
     ///
     /// This ensures kernel code/data remains accessible when this page
     /// table is loaded (e.g., during syscalls in user processes).
+    #[expect(
+        dead_code,
+        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
+    )]
     fn copy_kernel_mappings(&mut self);
 
     /// Get the physical address of the root page table
@@ -343,11 +357,19 @@ pub trait PageTable: Sized {
     /// Returns the address to load into the hardware page table register:
     /// - x86-64: CR3 (PML4 physical address)
     /// - aarch64: TTBR0/TTBR1 (translation table base)
+    #[expect(
+        dead_code,
+        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
+    )]
     fn root_table_phys(&self) -> u64;
 
     /// The root of the table kernel threads run on (x86 swapper, arm64
     /// empty TTBR0), to load only: the shared kernel table is never a
     /// page-table value, so nothing can map into it through one
+    #[expect(
+        dead_code,
+        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
+    )]
     fn kernel_root() -> u64;
 }
 
@@ -414,9 +436,6 @@ pub trait CpuOps {
 
     /// Disable interrupts
     fn disable_interrupts();
-
-    /// Halt the CPU until the next interrupt
-    fn halt();
 
     /// Enable interrupts and halt atomically
     ///

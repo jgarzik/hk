@@ -146,6 +146,7 @@ pub const TMPFS_MAGIC: u64 = 0x01021994;
 /// Procfs filesystem magic number
 pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 /// FAT/VFAT filesystem magic number
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
 
 // ============================================================================
@@ -302,6 +303,7 @@ pub type FsSupers = LockedBy<WeakList<SInstanceA>, SbLists>;
 /// Filesystem type flags
 pub mod fs_flags {
     /// Filesystem is in-memory (no backing device needed)
+    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const FS_IN_MEMORY: u32 = 0;
     /// Filesystem is pseudo (procfs, sysfs, etc.)
     pub const FS_PSEUDO: u32 = 1;
@@ -776,6 +778,7 @@ pub fn iterate_supers(f: impl FnMut(&Arc<SuperBlock>)) {
 }
 
 /// `f` on every superblock of `fs_type` (Linux iterate_supers_type)
+#[cfg(test)]
 pub fn iterate_supers_type(fs_type: &'static FileSystemType, f: impl FnMut(&Arc<SuperBlock>)) {
     walk(f, |l| fs_type.fs_supers.access(l), super_lock_shared);
 }
@@ -1346,12 +1349,6 @@ impl SuperBlock {
         self.s_flags.load(Ordering::Relaxed) & SB_SYNCHRONOUS != 0
     }
 
-    /// True if directory changes are synchronous (Linux IS_DIRSYNC of
-    /// the superblock: SB_SYNCHRONOUS implies it)
-    pub fn dirsync(&self) -> bool {
-        self.s_flags.load(Ordering::Relaxed) & (SB_SYNCHRONOUS | SB_DIRSYNC) != 0
-    }
-
     /// Replace SB_SYNCHRONOUS and SB_DIRSYNC with `f` (mount, remount)
     pub fn set_sync_flags(&self, f: u32) {
         let mask = SB_SYNCHRONOUS | SB_DIRSYNC;
@@ -1381,13 +1378,6 @@ impl SuperBlock {
     pub(super) fn add_mount(&self, m: &Arc<super::mount::Mount>) {
         let _ml = super::mount::MOUNT_LOCK.write();
         self.s_mounts.lock().push_back(m);
-    }
-
-    /// Some mount of it is alive
-    pub fn is_mounted(&self) -> bool {
-        // A mount whose last reference went may wait for its teardown,
-        // still on the list: not mounted
-        self.s_mounts.lock().iter().any(|e| e.get().is_live())
     }
 
     /// Read-only, or a read-only state change in progress (Linux
@@ -1558,11 +1548,14 @@ impl FsInfo {
 }
 
 /// Null superblock ops - minimal implementation
+#[cfg(test)]
 pub struct NullSuperOps;
 
+#[cfg(test)]
 impl SuperOps for NullSuperOps {}
 
 /// Static null superblock ops
+#[cfg(test)]
 pub static NULL_SUPER_OPS: NullSuperOps = NullSuperOps;
 
 // ============================================================================

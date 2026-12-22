@@ -18,11 +18,13 @@ use crate::net::ipv4::Ipv4Addr;
 
 pub const IPOPT_END: u8 = 0;
 pub const IPOPT_NOOP: u8 = 1;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IPOPT_SEC: u8 = 130;
 pub const IPOPT_LSRR: u8 = 131;
 pub const IPOPT_TIMESTAMP: u8 = 68;
 pub const IPOPT_CIPSO: u8 = 134;
 pub const IPOPT_RR: u8 = 7;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IPOPT_SID: u8 = 136;
 pub const IPOPT_SSRR: u8 = 137;
 pub const IPOPT_RA: u8 = 148;

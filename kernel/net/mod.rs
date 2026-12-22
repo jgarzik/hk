@@ -115,11 +115,10 @@ pub mod unix;
 pub mod vdev;
 pub mod wmem;
 
-pub use device::{NetDevice, NetDeviceOps, NetDeviceStats};
+pub use device::NetDevice;
 pub use ethernet::EtherType;
 pub use ipv4::Ipv4Addr;
 pub use ipv6::Ipv6Addr;
-pub use skb::SkBuff;
 
 use crate::util::error::KernelError;
 

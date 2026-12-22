@@ -78,13 +78,6 @@ pub struct TaskView<'a> {
     table: &'a GlobalTaskTable,
 }
 
-impl<'a> TaskView<'a> {
-    /// The locked fields, for the whole borrow of the table
-    pub fn fields(&self) -> &'a TaskInner {
-        self.inner
-    }
-}
-
 impl core::ops::Deref for TaskView<'_> {
     type Target = TaskInner;
     fn deref(&self) -> &TaskInner {
@@ -97,7 +90,6 @@ impl core::ops::Deref for TaskView<'_> {
 pub struct TaskViewMut<'a> {
     pub task: &'a Task,
     inner: &'a mut TaskInner,
-    table: &'a GlobalTaskTable,
 }
 
 impl core::ops::Deref for TaskViewMut<'_> {
@@ -126,130 +118,106 @@ unsafe fn view_mut<'a>(table: &'a GlobalTaskTable, task: &'a Task) -> TaskViewMu
     // SAFETY: see above
     let inner = unsafe { task.inner().access_mut_unchecked(table) };
     let inner = inner.as_mut().expect("task table: boot task");
-    TaskViewMut { task, inner, table }
+    TaskViewMut { task, inner }
 }
 
-/// Credentials of a listed task (read under RCU: `Task::cred`)
-macro_rules! owner_reads {
-    ($t:ident) => {
-        impl<'a> $t<'a> {
-            /// Its credentials, copied
-            pub fn cred(&self) -> Cred {
-                self.task.cred()
-            }
+impl<'a> TaskView<'a> {
+    /// Its credentials, copied
+    pub fn cred(&self) -> Cred {
+        self.task.cred()
+    }
 
-            /// A reference to its credentials
-            pub fn cred_arc(&self) -> Arc<Cred> {
-                self.task.cred_arc()
-            }
+    /// A reference to its credentials
+    pub fn cred_arc(&self) -> Arc<Cred> {
+        self.task.cred_arc()
+    }
 
-            /// A reference to its real uid's counters (Linux
-            /// task_ucounts)
-            pub fn ucounts(&self) -> crate::task::UcountsRef {
-                self.task.ucounts()
-            }
-        }
-    };
+    /// A reference to its real uid's counters (Linux task_ucounts)
+    pub fn ucounts(&self) -> crate::task::UcountsRef {
+        self.task.ucounts()
+    }
+
+    /// Its tracer, if it is traced (no reference taken: listed
+    /// while the table is borrowed)
+    pub fn tracer(&self) -> Option<&'a Task> {
+        self.task.tracer_locked(self.table)
+    }
+
+    /// Traced by `t` (pointer identity: never a recycled number)
+    pub fn traced_by(&self, t: &Task) -> bool {
+        core::ptr::eq(self.task.tracer_ptr(), t)
+    }
+
+    /// Its ptrace flags (`Task::ptrace`)
+    pub fn ptrace(&self) -> u32 {
+        self.task.ptrace()
+    }
+
+    /// Its struct pid (Linux task_pid), a counted reference;
+    /// none for an idle task
+    pub fn thread_pid(&self) -> Option<Arc<crate::task::pid::Pid>> {
+        self.task.thread_pid.get_protected(self.table)
+    }
+
+    /// Its struct pid, borrowed while the table is
+    pub fn thread_pid_ref(&self) -> Option<&'a crate::task::pid::Pid> {
+        self.task.thread_pid.protected(self.table)
+    }
+
+    /// Its thread group's signal struct (Linux task->signal;
+    /// none for a kernel thread)
+    pub fn signal(&self) -> Option<&'a Arc<crate::signal::SignalStruct>> {
+        self.task.cpu_group()
+    }
+
+    /// A reference to its signal handlers (none before fork
+    /// attaches them or once it is released)
+    pub fn sighand(&self) -> Option<Arc<crate::signal::SigHand>> {
+        self.task.sighand.get_protected(self.table)
+    }
+
+    /// Its real parent (no reference taken: listed while the
+    /// table is borrowed)
+    pub fn real_parent(&self) -> Option<&'a Task> {
+        self.task.parent_locked(self.table)
+    }
+
+    /// Its real parent's process (root number), 0 for none
+    /// (Linux task_tgid_nr(real_parent)); read through the
+    /// parent link, no reference taken
+    pub fn ppid(&self) -> Pid {
+        self.real_parent().map_or(0, |p| p.pid)
+    }
+
+    /// Its process group
+    pub fn pgrp(&self) -> Option<&'a crate::task::pid::Pid> {
+        self.task.cpu_group()?.pgrp.protected(self.table)
+    }
+
+    /// Its session
+    pub fn session(&self) -> Option<&'a crate::task::pid::Pid> {
+        self.task.cpu_group()?.session.protected(self.table)
+    }
+
+    /// Its process group (root number), 0 for none (Linux
+    /// pid_nr(task_pgrp))
+    pub fn pgid(&self) -> Pid {
+        self.pgrp().map_or(0, |p| Pid::from(p.nr()))
+    }
+
+    /// Its session (root number), 0 for none (Linux
+    /// pid_nr(task_session))
+    pub fn sid(&self) -> Pid {
+        self.session().map_or(0, |p| Pid::from(p.nr()))
+    }
 }
-owner_reads!(TaskView);
-owner_reads!(TaskViewMut);
-
-/// Tracer links of a task, read under TASKLIST (the views borrow it;
-/// Linux task->parent of a ptraced task under tasklist_lock)
-macro_rules! tracer_reads {
-    ($t:ident) => {
-        impl<'a> $t<'a> {
-            /// Its tracer, if it is traced (no reference taken: listed
-            /// while the table is borrowed)
-            pub fn tracer(&self) -> Option<&'a Task> {
-                self.task.tracer_locked(self.table)
-            }
-
-            /// Traced by `t` (pointer identity: never a recycled number)
-            pub fn traced_by(&self, t: &Task) -> bool {
-                core::ptr::eq(self.task.tracer_ptr(), t)
-            }
-        }
-    };
-}
-tracer_reads!(TaskView);
-tracer_reads!(TaskViewMut);
-
-/// Parent, group and session links of a task, read under TASKLIST (the
-/// views borrow it; Linux rcu_dereference_protected under
-/// tasklist_lock)
-macro_rules! relation_reads {
-    ($t:ident) => {
-        impl<'a> $t<'a> {
-            /// Its ptrace flags (`Task::ptrace`)
-            pub fn ptrace(&self) -> u32 {
-                self.task.ptrace()
-            }
-
-            /// Its struct pid (Linux task_pid), a counted reference;
-            /// none for an idle task
-            pub fn thread_pid(&self) -> Option<Arc<crate::task::pid::Pid>> {
-                self.task.thread_pid.get_protected(self.table)
-            }
-
-            /// Its struct pid, borrowed while the table is
-            pub fn thread_pid_ref(&self) -> Option<&'a crate::task::pid::Pid> {
-                self.task.thread_pid.protected(self.table)
-            }
-
-            /// Its thread group's signal struct (Linux task->signal;
-            /// none for a kernel thread)
-            pub fn signal(&self) -> Option<&'a Arc<crate::signal::SignalStruct>> {
-                self.task.cpu_group()
-            }
-
-            /// A reference to its signal handlers (none before fork
-            /// attaches them or once it is released)
-            pub fn sighand(&self) -> Option<Arc<crate::signal::SigHand>> {
-                self.task.sighand.get_protected(self.table)
-            }
-
-            /// Its real parent (no reference taken: listed while the
-            /// table is borrowed)
-            pub fn real_parent(&self) -> Option<&'a Task> {
-                self.task.parent_locked(self.table)
-            }
-
-            /// Its real parent's process (root number), 0 for none
-            /// (Linux task_tgid_nr(real_parent)); read through the
-            /// parent link, no reference taken
-            pub fn ppid(&self) -> Pid {
-                self.real_parent().map_or(0, |p| p.pid)
-            }
-
-            /// Its process group
-            pub fn pgrp(&self) -> Option<&'a crate::task::pid::Pid> {
-                self.task.cpu_group()?.pgrp.protected(self.table)
-            }
-
-            /// Its session
-            pub fn session(&self) -> Option<&'a crate::task::pid::Pid> {
-                self.task.cpu_group()?.session.protected(self.table)
-            }
-
-            /// Its process group (root number), 0 for none (Linux
-            /// pid_nr(task_pgrp))
-            pub fn pgid(&self) -> Pid {
-                self.pgrp().map_or(0, |p| Pid::from(p.nr()))
-            }
-
-            /// Its session (root number), 0 for none (Linux
-            /// pid_nr(task_session))
-            pub fn sid(&self) -> Pid {
-                self.session().map_or(0, |p| Pid::from(p.nr()))
-            }
-        }
-    };
-}
-relation_reads!(TaskView);
-relation_reads!(TaskViewMut);
 
 impl TaskViewMut<'_> {
+    /// Its ptrace flags (`Task::ptrace`)
+    pub fn ptrace(&self) -> u32 {
+        self.task.ptrace()
+    }
+
     /// Set its ptrace flags, TASKLIST held for writing (this view)
     pub fn set_ptrace(&mut self, v: u32) {
         self.task.ptrace.store(v, Ordering::Relaxed);
@@ -443,24 +411,9 @@ impl GlobalTaskTable {
         unsafe { TASKS.iter_locked() }.map(|t| view(self, t))
     }
 
-    /// Every task, writable
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = TaskViewMut<'_>> {
-        let me = &*self;
-        // SAFETY: as in `iter`
-        let all = unsafe { TASKS.iter_locked() };
-        // SAFETY: `me` comes from `&mut self`; the list holds each task
-        // once, so each view is handed out once
-        all.map(|t| unsafe { view_mut(me, t) })
-    }
-
     /// The first task `f` accepts
     pub fn find(&self, f: impl Fn(&TaskView<'_>) -> bool) -> Option<TaskView<'_>> {
         self.iter().find(|t| f(t))
-    }
-
-    /// The first task `f` accepts, writable
-    pub fn find_mut(&mut self, f: impl Fn(&TaskViewMut<'_>) -> bool) -> Option<TaskViewMut<'_>> {
-        self.iter_mut().find(|t| f(t))
     }
 
     /// The locked fields of a task, writable
@@ -876,6 +829,7 @@ impl GlobalTaskTable {
         TASKS.count()
     }
 
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         TASKS.is_empty()
     }

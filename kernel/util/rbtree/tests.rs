@@ -153,7 +153,7 @@ fn empty_iter_last() {
     t.insert(node(3, 30));
     assert_eq!(t.last(), Some((&3, &30)));
     assert_eq!(
-        t.remove_node(&3).map(RbTreeNode::to_key_value),
+        t.remove_node(&3).map(RbTreeNode::into_key_value),
         Some((3, 30))
     );
     assert!(t.iter().next().is_none());

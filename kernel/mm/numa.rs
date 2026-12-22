@@ -52,6 +52,7 @@ impl NumaNode {
     }
 
     /// Check if a CPU belongs to this node
+    #[cfg(test)]
     pub fn has_cpu(&self, cpu_id: u32) -> bool {
         (cpu_id as usize) < NR_CPUS && self.cpus.test(cpu_id)
     }
@@ -90,7 +91,15 @@ pub struct NumaTopology {
     /// ACPI proximity domain of each node, in the order first seen
     /// (Linux node_to_pxm_map): node numbers run from 0 whatever the
     /// firmware's domain numbers
+    #[cfg_attr(
+        all(not(test), not(target_arch = "x86_64")),
+        expect(dead_code, reason = "ACPI proximity domain mapping is x86-64 only")
+    )]
     pxm: [u32; MAX_NUMA_NODES],
+    #[cfg_attr(
+        all(not(test), not(target_arch = "x86_64")),
+        expect(dead_code, reason = "ACPI proximity domain mapping is x86-64 only")
+    )]
     nr_pxm: usize,
 }
 
@@ -113,6 +122,10 @@ impl NumaTopology {
 
     /// The node of ACPI proximity domain `pxm`, numbering it if new
     /// (Linux acpi_map_pxm_to_node); None once every node is taken
+    #[cfg_attr(
+        all(not(test), not(target_arch = "x86_64")),
+        expect(dead_code, reason = "ACPI proximity domain mapping is x86-64 only")
+    )]
     pub fn acpi_map_pxm(&mut self, pxm: u32) -> Option<usize> {
         if let Some(n) = self.pxm_to_node(pxm) {
             return Some(n);
@@ -126,6 +139,10 @@ impl NumaTopology {
     }
 
     /// The node proximity domain `pxm` was numbered (Linux pxm_to_node)
+    #[cfg_attr(
+        all(not(test), not(target_arch = "x86_64")),
+        expect(dead_code, reason = "ACPI proximity domain mapping is x86-64 only")
+    )]
     pub fn pxm_to_node(&self, pxm: u32) -> Option<usize> {
         self.pxm[..self.nr_pxm].iter().position(|&p| p == pxm)
     }
@@ -153,6 +170,7 @@ impl NumaTopology {
     }
 
     /// Add a NUMA node to the topology
+    #[cfg(test)]
     pub fn add_node(&mut self, node: NumaNode) {
         let node_id = node.node_id as usize;
         if node_id >= MAX_NUMA_NODES {
@@ -228,11 +246,6 @@ impl NumaTopology {
             return false;
         }
         (self.node_online_mask & (1u64 << node)) != 0
-    }
-
-    /// Get the number of online nodes
-    pub fn num_nodes(&self) -> usize {
-        self.nr_nodes
     }
 
     /// Get a node by ID

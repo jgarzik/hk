@@ -1148,6 +1148,7 @@ impl Dentry {
     }
 
     /// Get number of children (cursors not counted)
+    #[cfg(test)]
     pub fn num_children(&self) -> usize {
         let dl = self.d_lock.read();
         dl.children.iter().filter(|c| !c.is_cursor()).count()
@@ -2221,26 +2222,21 @@ pub fn d_exchange(a: &DentryRef, b: &DentryRef) {
 /// For now, this is simple - dentries are cached implicitly via Arc references.
 /// A more sophisticated implementation would use an LRU cache with hash table.
 pub struct DentryCache {
-    /// Root dentry of the namespace
-    root: RwLock<Option<DentryRef>>,
+    /// Root dentry of the namespace (pinned for liveness via `set_root`)
+    _root: RwLock<Option<DentryRef>>,
 }
 
 impl DentryCache {
     /// Create a new empty dentry cache
     pub const fn new() -> Self {
         Self {
-            root: RwLock::new(None),
+            _root: RwLock::new(None),
         }
     }
 
     /// Set the root dentry
     pub fn set_root(&self, root: DentryRef) {
-        *self.root.write() = Some(root);
-    }
-
-    /// Get the root dentry
-    pub fn get_root(&self) -> Option<DentryRef> {
-        self.root.read().clone()
+        *self._root.write() = Some(root);
     }
 }
 

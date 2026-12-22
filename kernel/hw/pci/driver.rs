@@ -71,38 +71,6 @@ pub struct PciDeviceId {
 }
 
 impl PciDeviceId {
-    /// Linux PCI_DEVICE
-    pub const fn device(vendor: u16, device: u16) -> Self {
-        Self {
-            vendor: vendor as u32,
-            device: device as u32,
-            subvendor: PCI_ANY_ID,
-            subdevice: PCI_ANY_ID,
-            class: 0,
-            class_mask: 0,
-        }
-    }
-
-    /// Any device of `vendor`
-    pub const fn vendor(vendor: u16) -> Self {
-        Self {
-            device: PCI_ANY_ID,
-            ..Self::device(vendor, 0)
-        }
-    }
-
-    /// Linux PCI_DEVICE_CLASS
-    pub const fn class(class: u32, class_mask: u32) -> Self {
-        Self {
-            vendor: PCI_ANY_ID,
-            device: PCI_ANY_ID,
-            subvendor: PCI_ANY_ID,
-            subdevice: PCI_ANY_ID,
-            class,
-            class_mask,
-        }
-    }
-
     /// Linux pci_match_one_device
     fn matches(&self, p: &PciDevice) -> bool {
         let h = &p.header;

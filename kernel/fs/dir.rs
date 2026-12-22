@@ -61,6 +61,10 @@ enum Fmt {
     Dirent64,
     /// Legacy struct linux_dirent (getdents, x86-64 only): d_ino, d_off,
     /// d_reclen, d_name, then d_type in the record's last byte
+    #[cfg_attr(
+        target_arch = "aarch64",
+        expect(dead_code, reason = "x86-64 legacy syscall")
+    )]
     Dirent,
 }
 
@@ -101,6 +105,10 @@ pub fn sys_getdents64(fd: crate::task::Fd, dirp: UserPtr<u8>, count: u64) -> Ker
 }
 
 /// sys_getdents - legacy getdents with struct linux_dirent (x86-64)
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "x86-64 legacy syscall")
+)]
 pub fn sys_getdents(fd: crate::task::Fd, dirp: UserPtr<u8>, count: u64) -> KernelResult<usize> {
     getdents(fd, dirp, count, Fmt::Dirent)
 }
@@ -164,6 +172,10 @@ fn getdents(fd: crate::task::Fd, dirp: UserPtr<u8>, count: u64, fmt: Fmt) -> Ker
 /// * `pathname_ptr` - User pointer to path string
 /// * `mode` - Permission bits for the new directory
 ///
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "x86-64 legacy syscall")
+)]
 pub fn sys_mkdir(pathname_ptr: UserPtr<u8>, mode: u32) -> KernelResult<()> {
     sys_mkdirat(AT_FDCWD, pathname_ptr, mode)
 }
@@ -188,6 +200,10 @@ pub fn sys_mkdirat(dirfd: i32, pathname_ptr: UserPtr<u8>, mode: u32) -> KernelRe
 }
 
 /// sys_rmdir - remove an empty directory
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "x86-64 legacy syscall")
+)]
 pub fn sys_rmdir(pathname_ptr: UserPtr<u8>) -> KernelResult<()> {
     do_rmdir(AT_FDCWD, &getname(pathname_ptr, false)?)
 }
@@ -206,6 +222,10 @@ pub fn do_rmdir(dirfd: i32, path: &[u8]) -> Result<(), KernelError> {
 }
 
 /// sys_mknod - create a special or ordinary file
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "x86-64 legacy syscall")
+)]
 pub fn sys_mknod(pathname_ptr: UserPtr<u8>, mode: u32, dev: u64) -> KernelResult<()> {
     sys_mknodat(AT_FDCWD, pathname_ptr, mode, dev)
 }

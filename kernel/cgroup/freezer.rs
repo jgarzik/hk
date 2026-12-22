@@ -18,7 +18,7 @@ use core::any::Any;
 use crate::util::error::KernelError;
 
 use super::CgroupSubsysState;
-use super::subsys::{CgroupSubsysOps, ControlFile, ControllerType, CssPrivate};
+use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
 
 /// Per-cgroup freezer state: none of its own. The one frozen flag is
 /// the cgroup's (`Cgroup::frozen`, set by cgroup.freeze under
@@ -28,10 +28,6 @@ use super::subsys::{CgroupSubsysOps, ControlFile, ControllerType, CssPrivate};
 pub struct FreezerState;
 
 impl CssPrivate for FreezerState {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
@@ -41,10 +37,6 @@ impl CssPrivate for FreezerState {
 pub struct FreezerController;
 
 impl CgroupSubsysOps for FreezerController {
-    fn controller_type(&self) -> ControllerType {
-        ControllerType::Freezer
-    }
-
     fn css_alloc(
         &self,
         parent_css: Option<&Arc<CgroupSubsysState>>,

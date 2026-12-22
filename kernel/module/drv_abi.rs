@@ -284,16 +284,21 @@ pub struct HkInputDev {
 // ============================================================================
 
 /// Workqueue flags (match `task::workqueue::wq_flags`).
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_WQ_MEM_RECLAIM: u32 = 1 << 0;
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_WQ_UNBOUND: u32 = 1 << 1;
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_WQ_HIGHPRI: u32 = 1 << 2;
 
 /// DMA transfer direction (match `hw::dma::DmaDirection`).
 pub const HK_DMA_TO_DEVICE: u32 = 0;
 pub const HK_DMA_FROM_DEVICE: u32 = 1;
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_DMA_BIDIRECTIONAL: u32 = 2;
 
 /// IRQ handler return values (match `irq::IrqReturn`).
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_IRQ_NONE: i32 = 0;
 pub const HK_IRQ_HANDLED: i32 = 1;
 
@@ -305,25 +310,33 @@ pub const HK_BIO_FLUSH: u32 = 2;
 /// blk-mq `queue_rq` return codes (match `block::blk_mq::Queued`).
 pub const HK_MQ_STARTED: i32 = 0;
 pub const HK_MQ_BUSY: i32 = 1;
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_MQ_FAILED: i32 = 2;
 pub const HK_MQ_RESOURCE: i32 = 3;
 
 /// Default NAPI poll weight (match `net::dev::NAPI_POLL_WEIGHT`).
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_NAPI_POLL_WEIGHT: usize = 64;
 
 /// Standard RX skb headroom (match `net::skb::NET_SKB_PAD`).
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_NET_SKB_PAD: usize = 64;
 
 /// Ethtool driver string length (match `net::ethtool::ETH_GSTRING_LEN`).
 pub const HK_ETH_GSTRING_LEN: usize = 32;
 
 /// Console flags (match `console::ConsoleFlags`).
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_CON_ENABLED: u16 = 1 << 0;
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_CON_BOOT: u16 = 1 << 1;
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_CON_PRINTBUFFER: u16 = 1 << 2;
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_CON_CONSDEV: u16 = 1 << 3;
 
 /// PCI wildcard ID (match `hw::pci::driver::PCI_ANY_ID`).
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_PCI_ANY_ID: u32 = !0;
 
 /// Capability bitmap selector for `hk_input_builder_set_bit`.
@@ -655,6 +668,7 @@ pub const HK_GSO_TCP4: u8 = 1;
 pub const HK_GSO_UDP_L4: u8 = 2;
 
 /// Most DMA segments of one skb: its head and MAX_SKB_FRAGS fragments
+#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_SKB_MAX_SEGS: usize = 18;
 
 /// What a driver needs to know to send an skb (Linux skb->len, ip_summed,

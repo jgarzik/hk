@@ -29,32 +29,18 @@ pub struct BpfProg {
     /// The eBPF instructions
     insns: Vec<BpfInsn>,
 
-    /// Original program length (for stats/debugging)
-    len: usize,
-
     /// Maps referenced via `BPF_PSEUDO_MAP_FD` / `BPF_PSEUDO_MAP_VALUE`
     maps: Vec<Arc<BpfMap>>,
 }
 
 impl BpfProg {
-    /// Create a new BPF program from validated instructions without maps
-    pub fn new(insns: Vec<BpfInsn>) -> Result<Arc<Self>, KernelError> {
-        Self::new_with_maps(insns, Vec::new())
-    }
-
     /// Create a new BPF program retaining `maps` for its lifetime
     pub fn new_with_maps(
         insns: Vec<BpfInsn>,
         maps: Vec<Arc<BpfMap>>,
     ) -> Result<Arc<Self>, KernelError> {
-        let len = insns.len();
         let id = NEXT_PROG_ID.fetch_add(1, Ordering::Relaxed);
-        try_arc(Self {
-            id,
-            insns,
-            len,
-            maps,
-        })
+        try_arc(Self { id, insns, maps })
     }
 
     /// Get the program's unique ID
@@ -73,17 +59,5 @@ impl BpfProg {
     #[inline]
     pub fn maps(&self) -> &[Arc<BpfMap>] {
         &self.maps
-    }
-
-    /// Get the number of instructions
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Check if the program is empty
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 }

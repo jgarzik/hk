@@ -91,23 +91,40 @@ crate::pod!(SerialStruct {
 
 /// closing_wait: wait for output as long as it takes, or not at all
 /// (Linux uapi/linux/serial.h)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const ASYNC_CLOSING_WAIT_INF: u16 = 0;
 pub const ASYNC_CLOSING_WAIT_NONE: u16 = 65535;
 
 /// Port types (Linux uapi/linux/serial.h, serial_core.h)
 pub const PORT_UNKNOWN: i32 = 0;
+#[cfg_attr(
+    all(target_arch = "aarch64", not(test)),
+    expect(dead_code, reason = "x86-64 only")
+)]
 pub const PORT_16550A: i32 = 4;
+#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub const PORT_CIRRUS: i32 = 5;
+#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub const PORT_STARTECH: i32 = 9;
+#[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
 pub const PORT_AMBA: i32 = 32;
 
 /// I/O types (Linux uart_port.iotype)
+#[cfg_attr(
+    all(target_arch = "aarch64", not(test)),
+    expect(dead_code, reason = "x86-64 only")
+)]
 pub const UPIO_PORT: u8 = 0;
+#[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
 pub const UPIO_MEM: u8 = 2;
 
 /// Port flags (Linux UPF_*, the ASYNC_* bits user space sees)
 pub const UPF_SPD_HI: u32 = 1 << 4;
 pub const UPF_SPD_VHI: u32 = 1 << 5;
+#[cfg_attr(
+    all(target_arch = "aarch64", not(test)),
+    expect(dead_code, reason = "x86-64 only")
+)]
 pub const UPF_SKIP_TEST: u32 = 1 << 6;
 pub const UPF_SPD_SHI: u32 = 1 << 12;
 pub const UPF_SPD_WARP: u32 = UPF_SPD_HI | UPF_SPD_SHI;
@@ -339,6 +356,10 @@ impl UartPort {
 
     /// The port's device goes (true) or comes (false) (Linux
     /// serial_core_remove_one_port, serial_core_add_one_port)
+    #[cfg_attr(
+        all(target_arch = "aarch64", not(test)),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     pub fn detach(&self, gone: bool) {
         self.detached.store(gone, Ordering::Release);
     }
@@ -366,18 +387,27 @@ impl UartPort {
     }
 
     /// Current shadow of modem control outputs (Linux `uart_port.mctrl`)
+    #[cfg_attr(
+        all(target_arch = "aarch64", not(test)),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     pub fn mctrl(&self) -> u32 {
         self.xmit.lock().mctrl
     }
 
     /// Set bits in the `mctrl` shadow under the port lock (e.g. `TIOCM_OUT2`
     /// during 8250 startup)
+    #[cfg_attr(
+        all(target_arch = "aarch64", not(test)),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     pub fn set_mctrl_bits(&self, bits: u32) {
         self.xmit.lock().mctrl |= bits;
     }
 
     /// Clear bits in the `mctrl` shadow under the port lock (e.g. `TIOCM_OUT2`
     /// during 8250 shutdown)
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub fn clear_mctrl_bits(&self, bits: u32) {
         self.xmit.lock().mctrl &= !bits;
     }
@@ -428,6 +458,7 @@ impl UartPort {
     }
 
     /// True if carrier (DCD) is raised (Linux `uart_carrier_raised`)
+    #[expect(dead_code, reason = "called by TtyDriver::carrier_raised")]
     pub fn carrier_raised(&self, ops: &dyn UartOps) -> bool {
         let _x = self.xmit.lock();
         ops.get_mctrl() & TIOCM_CAR != 0
@@ -773,6 +804,7 @@ impl UartPort {
     }
 
     /// The port's interrupt number, 0 if none (Linux uport->irq)
+    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub fn irq_nr(&self) -> i32 {
         self.cfg.lock().irq
     }
@@ -980,6 +1012,10 @@ impl UartPort {
     }
 
     /// The port's I/O address and type
+    #[cfg_attr(
+        all(target_arch = "aarch64", not(test)),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     pub fn port(&self) -> (u64, i32) {
         let c = self.cfg.lock();
         (c.iobase, c.type_)

@@ -48,8 +48,6 @@ pub fn default_bdi_init() {
 
 /// One disk's writeback state (Linux bdi_writeback)
 pub struct BdiWriteback {
-    /// The disk's device number
-    pub dev_id: DevId,
     /// Linux wb->list_lock and the inode lists it guards
     /// (`fs_writeback`): a spin leaf, thread context
     pub(crate) list_lock: Mutex<WbLists>,
@@ -79,7 +77,7 @@ pub(crate) struct WbLists {
 }
 
 impl BdiWriteback {
-    fn new(dev_id: DevId, me: &Weak<Self>) -> Self {
+    fn new(me: &Weak<Self>) -> Self {
         let me = me.clone();
         // `bdi_register`'s: not plumbed
         let dwork = arc_nofail(crate::sync::IrqSpinlock::new(DelayedWork::new(move || {
@@ -88,7 +86,6 @@ impl BdiWriteback {
             }
         })));
         Self {
-            dev_id,
             // SAFETY: an inode's eviction takes it off any list under
             // `list_lock` (`fs_writeback::inode_io_list_del`)
             list_lock: Mutex::new(unsafe {
@@ -365,9 +362,9 @@ pub fn sync_all() {
 
 /// Make a disk's writeback state (Linux bdi_alloc + bdi_register): its
 /// periodic work reaches it through a `Weak`
-pub fn bdi_register(dev_id: DevId) -> Arc<BdiWriteback> {
+pub fn bdi_register(_dev_id: DevId) -> Arc<BdiWriteback> {
     // Not plumbed: its caller, Disk::new, has no error path
-    arc_cyclic_nofail(|me| BdiWriteback::new(dev_id, me))
+    arc_cyclic_nofail(BdiWriteback::new)
 }
 
 /// Stop its periodic writeback when the disk goes (Linux

@@ -195,7 +195,6 @@ pub fn vermagic_matches(mod_magic: &str, kernel_magic: &str, has_crcs: bool) -> 
 #[derive(Clone)]
 pub struct ExportedSym {
     pub name: String,
-    pub namespace: String,
     pub addr: usize,
     pub crc: u32,
 }
@@ -718,7 +717,6 @@ fn extract_module_exports(
         if !sym_name.is_empty() {
             exports.push(ExportedSym {
                 name: sym_name.to_string(),
-                namespace: ks.namespace_str().to_string(),
                 addr: ks.addr as usize,
                 crc: ks.crc,
             });

@@ -62,6 +62,7 @@ impl FrameAllocator {
 
     /// Span the physical range [base, base + size) with struct pages at
     /// `map` + pfn * 64 (the vmemmap); every frame starts in use
+    #[cfg(test)]
     pub fn init_at(&self, map: usize, base: u64, size: u64) {
         self.node.init(map, pfn(base), pfn(base + size), false);
     }
@@ -188,54 +189,10 @@ impl FrameAllocator {
     // Typed PhysAddr wrappers
     // =========================================================================
 
-    /// Allocate a kernel frame as a typed [`PhysAddr`](crate::mm::PhysAddr).
-    #[inline]
-    #[track_caller]
-    pub fn alloc_phys(&self) -> Option<crate::mm::PhysAddr> {
-        self.alloc().map(crate::mm::PhysAddr::new)
-    }
-
-    /// Allocate a frame with `gfp` as a typed [`PhysAddr`](crate::mm::PhysAddr).
-    #[inline]
-    #[track_caller]
-    pub fn alloc_phys_gfp(&self, gfp: Gfp) -> Option<crate::mm::PhysAddr> {
-        self.alloc_gfp(gfp).map(crate::mm::PhysAddr::new)
-    }
-
-    /// Free a frame by typed [`PhysAddr`](crate::mm::PhysAddr).
-    #[inline]
-    pub fn free_phys(&self, frame: crate::mm::PhysAddr) {
-        self.free(frame.as_u64());
-    }
-
-    /// Free a refcount-frozen frame by typed [`PhysAddr`](crate::mm::PhysAddr).
-    #[inline]
-    pub fn free_frozen_phys(&self, frame: crate::mm::PhysAddr) {
-        self.free_frozen(frame.as_u64());
-    }
-
-    /// Increment refcount unless zero, by typed [`PhysAddr`](crate::mm::PhysAddr).
-    #[inline]
-    pub fn incref_phys(&self, frame: crate::mm::PhysAddr) -> bool {
-        self.incref(frame.as_u64())
-    }
-
-    /// Decrement refcount (returning true if freed), by typed [`PhysAddr`](crate::mm::PhysAddr).
-    #[inline]
-    pub fn decref_phys(&self, frame: crate::mm::PhysAddr) -> bool {
-        self.decref(frame.as_u64())
-    }
-
     /// Drop `n` references at once, by typed [`PhysAddr`](crate::mm::PhysAddr).
     #[inline]
     pub fn put_refs_phys(&self, frame: crate::mm::PhysAddr, n: u32) -> bool {
         self.put_refs(frame.as_u64(), n)
-    }
-
-    /// Return the frame's refcount, by typed [`PhysAddr`](crate::mm::PhysAddr).
-    #[inline]
-    pub fn refcount_phys(&self, frame: crate::mm::PhysAddr) -> u32 {
-        self.refcount(frame.as_u64())
     }
 
     // =========================================================================
@@ -271,6 +228,7 @@ impl FrameAllocator {
     }
 
     /// Take a reference on a huge page unless it is free
+    #[cfg(test)]
     pub fn incref_huge(&self, frame: u64) -> bool {
         self.huge(frame).is_some_and(|(z, p)| z.get(p))
     }
@@ -286,6 +244,7 @@ impl FrameAllocator {
     }
 
     /// `frame` heads an allocated 2MB huge page
+    #[cfg(test)]
     pub fn is_huge_page(&self, frame: u64) -> bool {
         self.refcount_huge(frame) > 0
     }
@@ -336,12 +295,6 @@ impl FrameAllocator {
     /// Free pages user data never gets (Linux totalreserve_pages)
     pub fn total_reserve(&self) -> usize {
         self.node.total_reserve()
-    }
-
-    /// Free memory is down to the low watermarks, where user data
-    /// (anonymous pages, unevictable page cache) stops
-    pub fn low(&self) -> bool {
-        !self.watermark_ok(Wmark::Low, ZoneType::Normal)
     }
 
     /// A zone that allocations up to `highest` may use is above its

@@ -41,8 +41,6 @@ pub struct Rt6Info {
     pub table: u32,
     pub mtu: u32,
     pub hoplimit: u8,
-    pub flags: u32,
-    pub prefixlen: u8,
 }
 
 impl Rt6Info {
@@ -176,8 +174,6 @@ pub fn ip6_route_output(net: &NetNamespace, fl: &Flowi6) -> Result<Rt6Info, Kern
             },
             mtu,
             hoplimit,
-            flags: 0,
-            prefixlen: if rtype == RouteType::Local { 128 } else { 64 },
         });
     }
 
@@ -229,8 +225,6 @@ pub fn ip6_route_output(net: &NetNamespace, fl: &Flowi6) -> Result<Rt6Info, Kern
         table: e.table,
         mtu,
         hoplimit,
-        flags: e.flags,
-        prefixlen: e.dst_len,
     })
 }
 

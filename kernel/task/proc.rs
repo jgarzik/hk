@@ -122,6 +122,7 @@ fn clone(config: super::fork::CloneConfig) -> KernelResult<i64> {
 /// * > 0: Child PID (to parent)
 /// * 0: Child returns 0
 /// * < 0: Error code
+#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub fn sys_fork() -> KernelResult<i64> {
     // fork() is clone() with no CLONE_* flags and child_stack = 0 (inherit parent stack)
     clone(super::fork::CloneConfig {
@@ -157,6 +158,7 @@ pub fn sys_fork() -> KernelResult<i64> {
 /// * > 0: Child PID (to parent, after child exits/execs)
 /// * 0: Child returns 0
 /// * < 0: Error code
+#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub fn sys_vfork() -> KernelResult<i64> {
     use crate::task::clone_flags::{CLONE_VFORK, CLONE_VM};
 
@@ -622,6 +624,7 @@ crate::pod!(CloneArgs {
 /// Size of clone_args version 0 (flags through tls)
 pub const CLONE_ARGS_SIZE_VER0: usize = 64;
 /// Size of clone_args version 1 (adds set_tid, set_tid_size)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const CLONE_ARGS_SIZE_VER1: usize = 80;
 /// Size of clone_args version 2 (adds cgroup)
 pub const CLONE_ARGS_SIZE_VER2: usize = 88;

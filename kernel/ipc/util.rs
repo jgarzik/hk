@@ -310,7 +310,7 @@ impl<T: IpcObject> IpcIds<T> {
     pub fn remove(&self, id: i32) -> Option<Arc<T>> {
         let (entry, key) = self.unlink(id)?;
         drop(key);
-        Some(entry.to_key_value().1)
+        Some(entry.into_key_value().1)
     }
 
     /// Take index `id`'s entry and key off the table (optionally requiring

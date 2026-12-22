@@ -37,7 +37,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::R
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::net::inet::devconf::{self, ci};
-use crate::net::inet::fib::{self, RouteType};
+use crate::net::inet::fib;
 use crate::net::inet::netconf;
 use crate::net::ipv4::Ipv4Addr;
 use crate::net::netlink::rtnetlink;
@@ -1023,11 +1023,6 @@ pub fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice)
     netconf::notify_del(net, dev);
     i.sysctl_register(&dev_name);
     netconf::notify_new(net, dev);
-}
-
-/// Type of `addr` in the namespace (Linux inet_addr_type)
-pub fn inet_addr_type(net: &NetNamespace, addr: Ipv4Addr) -> RouteType {
-    net.fib.addr_type(addr)
 }
 
 fn now_ms() -> u64 {

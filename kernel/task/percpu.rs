@@ -41,6 +41,7 @@ pub struct UserTaskConfig {
     /// Kernel stack top address
     pub kstack_top: u64,
     /// User stack top address
+    #[expect(dead_code, reason = "populated by main.rs UserTaskConfig")]
     pub user_stack_top: u64,
     /// Page table for the process
     pub page_table: ArchPageTable,
@@ -2013,11 +2014,6 @@ pub const TICK_NS: u64 = TICK_MS * 1_000_000;
 /// Convert milliseconds to ticks, rounding up
 pub fn ms_to_ticks(ms: u64) -> u64 {
     ms.div_ceil(TICK_MS)
-}
-
-/// Convert nanoseconds to ticks, rounding up
-pub fn ns_to_ticks(ns: u64) -> u64 {
-    ns.div_ceil(TICK_NS)
 }
 
 /// Per-CPU timer tick (IRQ context, every CPU)

@@ -123,6 +123,7 @@ pub const FAN_MARK_EVICTABLE: u32 = 0x00000200;
 pub const FAN_MARK_IGNORE: u32 = 0x00000400;
 
 /// Mark inode (default, no flag set)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_MARK_INODE: u32 = 0x00000000;
 
 // =============================================================================
@@ -130,58 +131,81 @@ pub const FAN_MARK_INODE: u32 = 0x00000000;
 // =============================================================================
 
 /// File was accessed
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_ACCESS: u64 = 0x00000001;
 /// File was modified
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_MODIFY: u64 = 0x00000002;
 /// Metadata changed
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_ATTRIB: u64 = 0x00000004;
 /// Writable file closed
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_CLOSE_WRITE: u64 = 0x00000008;
 /// Unwritable file closed
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_CLOSE_NOWRITE: u64 = 0x00000010;
 /// File was opened
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_OPEN: u64 = 0x00000020;
 /// File was moved from X
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_MOVED_FROM: u64 = 0x00000040;
 /// File was moved to Y
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_MOVED_TO: u64 = 0x00000080;
 /// File was created in watched directory
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_CREATE: u64 = 0x00000100;
 /// File was deleted from watched directory
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_DELETE: u64 = 0x00000200;
 /// Watched file/directory was deleted
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_DELETE_SELF: u64 = 0x00000400;
 /// Watched file/directory was moved
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_MOVE_SELF: u64 = 0x00000800;
 /// File was opened for execution
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_OPEN_EXEC: u64 = 0x00001000;
 
 /// Event queue overflowed
 pub const FAN_Q_OVERFLOW: u64 = 0x00004000;
 /// Filesystem error
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_FS_ERROR: u64 = 0x00008000;
 
 /// File open permission event
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_OPEN_PERM: u64 = 0x00010000;
 /// File access permission event
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_ACCESS_PERM: u64 = 0x00020000;
 /// File open execute permission event
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_OPEN_EXEC_PERM: u64 = 0x00040000;
 
 /// Helper: close (write + nowrite)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_CLOSE: u64 = FAN_CLOSE_WRITE | FAN_CLOSE_NOWRITE;
 /// Helper: move (from + to)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_MOVE: u64 = FAN_MOVED_FROM | FAN_MOVED_TO;
 
 /// Event occurred on directory
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_ONDIR: u64 = 0x40000000;
 /// Interested in events on children (only for directories)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_EVENT_ON_CHILD: u64 = 0x08000000;
 
 /// Rename event (requires FAN_REPORT_NAME)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_RENAME: u64 = 0x10000000;
 
 /// All notification events (no permission events)
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_ALL_EVENTS: u64 = FAN_ACCESS
     | FAN_MODIFY
     | FAN_ATTRIB
@@ -197,6 +221,7 @@ pub const FAN_ALL_EVENTS: u64 = FAN_ACCESS
     | FAN_OPEN_EXEC;
 
 /// Permission events
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const FAN_ALL_PERM_EVENTS: u64 = FAN_OPEN_PERM | FAN_ACCESS_PERM | FAN_OPEN_EXEC_PERM;
 
 // =============================================================================
@@ -332,18 +357,15 @@ pub struct Fanotify {
     inner: IrqSpinlock<NotifQueue<FanotifyEvent>>,
     /// Wait queue for blocking readers
     wait_queue: WaitQueue,
-    /// Init flags
-    init_flags: u32,
 }
 
 impl Fanotify {
     /// Create a new fanotify instance
-    pub fn new(init_flags: u32) -> Result<Arc<Self>, KernelError> {
+    pub fn new() -> Result<Arc<Self>, KernelError> {
         try_arc(Self {
             mark_mutex: crate::sync::Mutex::new(FanMarks::default()),
             inner: IrqSpinlock::new(NotifQueue::new(FANOTIFY_MAX_QUEUED_EVENTS, &OVERFLOW_EVENT)),
             wait_queue: WaitQueue::new(),
-            init_flags,
         })
     }
 
@@ -379,18 +401,6 @@ impl Fanotify {
         // The marks are freed after the lock
         let gone = core::mem::take(self.mark_mutex.lock().of(mark_flags));
         drop(gone);
-    }
-
-    /// Queue an event: allocated before the queue lock (Linux
-    /// fanotify_handle_event: fanotify_alloc_event, then
-    /// fsnotify_insert_event; no memory queues FAN_Q_OVERFLOW)
-    pub fn queue_event(&self, mask: u64, pid: i32) {
-        let ev = crate::io::fsnotify::ev_alloc(FanotifyEvent { mask, pid });
-        let (queued, left) = self.inner.lock().insert(ev);
-        drop(left);
-        if queued {
-            self.wait_queue.wake_all();
-        }
     }
 
     /// Check if any events are pending
@@ -466,11 +476,6 @@ impl Fanotify {
     pub fn queued_size(&self) -> usize {
         self.inner.lock().len() * FANOTIFY_METADATA_SIZE
     }
-
-    /// Get init flags
-    pub fn get_init_flags(&self) -> u32 {
-        self.init_flags
-    }
 }
 
 // =============================================================================
@@ -525,7 +530,7 @@ impl FileOps for FanotifyFileOps {
 
 /// Create a new fanotify instance
 pub fn create_fanotify(init_flags: u32) -> Result<FileRef, KernelError> {
-    let fanotify = Fanotify::new(init_flags)?;
+    let fanotify = Fanotify::new()?;
 
     // Create dummy dentry for fanotify
 

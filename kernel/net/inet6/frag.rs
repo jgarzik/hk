@@ -404,6 +404,10 @@ pub struct Frag6Params {
 
 /// Split an IPv6 upper-layer payload exceeding `p.mtu` into MTU-sized IPv6
 /// fragment `SkBuff`s (each starting at the 40-byte `Ipv6Hdr`).
+#[expect(
+    clippy::vec_box,
+    reason = "SkBuff is large and always heap-boxed across the net stack"
+)]
 pub fn fragment_ipv6(p: Frag6Params, payload: &[u8]) -> Result<Vec<Box<SkBuff>>, KernelError> {
     if payload.len() > MAX_DATAGRAM {
         return Err(KernelError::MessageTooLong);

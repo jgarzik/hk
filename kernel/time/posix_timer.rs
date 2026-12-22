@@ -982,7 +982,7 @@ impl PosixTimerRegistry {
 
 /// The timer a removed node held (freeing the node: no lock held)
 fn node_timer(n: TimerOut) -> Option<Arc<PosixTimer>> {
-    n.to_key_value().1
+    n.into_key_value().1
 }
 
 /// Delete every timer of `tree` (no lock held), then free it

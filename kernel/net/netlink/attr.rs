@@ -32,6 +32,7 @@ pub struct Hdr {
     pub ty: u16,
     pub flags: u16,
     pub seq: u32,
+    #[cfg(test)]
     pub pid: u32,
 }
 
@@ -48,6 +49,7 @@ impl Hdr {
             ty: u16_at(4),
             flags: u16_at(6),
             seq: u32_at(8),
+            #[cfg(test)]
             pid: u32_at(12),
         })
     }

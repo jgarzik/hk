@@ -385,11 +385,6 @@ impl<'a> IovDest<'a> {
         }
     }
 
-    /// User memory (Linux user_backed_iter)
-    pub fn user_backed(&self) -> bool {
-        matches!(self.0, Dest::User(_))
-    }
-
     /// Memory `get_pages` can pin for direct I/O: user memory, or pages
     /// pinned already (Linux: ITER_UBUF/IOVEC and ITER_BVEC)
     pub fn pinnable(&self) -> bool {
@@ -571,11 +566,6 @@ impl<'a> IovSource<'a> {
             Source::Kernel(b, at) => *b = &b[..at.saturating_add(n).min(b.len())],
             Source::Pages(p) => p.left = p.left.min(n),
         }
-    }
-
-    /// User memory (Linux user_backed_iter)
-    pub fn user_backed(&self) -> bool {
-        matches!(self.0, Source::User(_))
     }
 
     /// Memory `get_pages` can pin for direct I/O: user memory, or pages

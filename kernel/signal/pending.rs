@@ -166,17 +166,13 @@ impl SigPending {
         }
     }
 
-    /// Check if any signals are pending
-    pub fn any(&self) -> bool {
-        self.signal.any()
-    }
-
     /// Mark `sig` pending with no info queued (SIGKILL needs none)
     pub fn add(&mut self, sig: Signal) {
         self.signal.add(sig);
     }
 
     /// `sig` is pending
+    #[cfg(test)]
     pub fn is_pending(&self, sig: Signal) -> bool {
         self.signal.contains(sig)
     }
@@ -284,6 +280,7 @@ impl SigPending {
     /// Take the signals of `mask` out, their queued info with them
     /// (Linux flush_sigqueue_mask): returned to be dropped after the
     /// lock is released
+    #[cfg(test)]
     pub fn flush_mask(&mut self, mask: &SigSet) -> SigPending {
         let mut gone = SigPending::new();
         gone.signal = self.signal.intersect(mask);

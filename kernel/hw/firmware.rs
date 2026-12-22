@@ -52,6 +52,7 @@ impl Firmware {
     }
 
     /// True if the firmware image is zero bytes long.
+    #[cfg_attr(not(test), expect(dead_code, reason = "paired with len()"))]
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }

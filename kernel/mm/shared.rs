@@ -84,6 +84,7 @@ impl SharedRegion {
     }
 
     /// True if zero bytes (always false for constructed regions)
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.pages == 0
     }
@@ -262,6 +263,7 @@ impl PgVec {
     }
 
     /// No blocks
+    #[expect(dead_code, reason = "paired with len()")]
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
     }

@@ -40,9 +40,8 @@ pub fn sys_seccomp(op: u64, flags: u64, args: u64) -> KernelResult<i64> {
             if f & !known_flags != 0 {
                 return Err(KernelError::InvalidArgument);
             }
-            let log = f & SECCOMP_FILTER_FLAG_LOG != 0;
             let tsync = f & SECCOMP_FILTER_FLAG_TSYNC != 0;
-            let r = set_seccomp_filter(UserPtr::new(args), log, tsync)?;
+            let r = set_seccomp_filter(UserPtr::new(args), tsync)?;
             // Linux seccomp_set_mode_filter: a thread TSYNC cannot
             // cover is ESRCH, not its tid, with TSYNC_ESRCH
             if r > 0 && f & SECCOMP_FILTER_FLAG_TSYNC_ESRCH != 0 {
@@ -96,7 +95,7 @@ fn set_seccomp_strict() -> KernelResult<()> {
 /// Enable FILTER seccomp mode with a BPF program; `tsync` puts it on
 /// every thread of the group (Linux SECCOMP_FILTER_FLAG_TSYNC): 0, or
 /// with TSYNC the tid of a thread that cannot take it
-fn set_seccomp_filter(fprog: UserPtr<SockFprog>, log: bool, tsync: bool) -> KernelResult<i64> {
+fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i64> {
     if fprog.is_null() {
         return Err(KernelError::InvalidArgument);
     }
@@ -133,7 +132,7 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, log: bool, tsync: bool) -> Kern
             return Err(KernelError::PermissionDenied);
         }
 
-        let new_filter = create_filter_from_user(fprog.addr(), existing_filter.clone(), log)?;
+        let new_filter = create_filter_from_user(fprog.addr(), existing_filter.clone())?;
         let table = TASKLIST.write();
         let me = table.view(&cur).ok_or(KernelError::NoProcess)?;
         let same = match (me.seccomp_filter(), &existing_filter) {
@@ -233,7 +232,7 @@ pub fn prctl_get_seccomp() -> i64 {
 pub fn prctl_set_seccomp(mode: u64, filter: UserPtr<SockFprog>) -> KernelResult<i64> {
     match mode as u8 {
         SECCOMP_MODE_STRICT => set_seccomp_strict().map(|()| 0),
-        SECCOMP_MODE_FILTER => set_seccomp_filter(filter, false, false),
+        SECCOMP_MODE_FILTER => set_seccomp_filter(filter, false),
         _ => Err(KernelError::InvalidArgument),
     }
 }

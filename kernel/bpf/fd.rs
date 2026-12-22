@@ -111,18 +111,6 @@ pub fn get_bpf_map_from_fd(fd: Fd) -> Result<Arc<BpfMap>, KernelError> {
         .ok_or(KernelError::InvalidArgument)
 }
 
-/// Get a BPF program from a file descriptor
-pub fn get_bpf_prog_from_fd(fd: Fd) -> Result<Arc<BpfProg>, KernelError> {
-    let fd_table = current_fd_table();
-    let table = fd_table.lock();
-
-    let file = table.get(fd).ok_or(KernelError::BadFd)?;
-
-    file.private_ref::<BpfProgFile>()
-        .map(|p| Arc::clone(&p.prog))
-        .ok_or(KernelError::BadFd)
-}
-
 /// Get BPF program info from a file descriptor (Linux `bpf_prog_get_type_dev`:
 /// `EBADF` if `fd` is not open, `EINVAL` if it is not a BPF program fd).
 pub fn get_bpf_prog_info_from_fd(fd: Fd) -> Result<(Arc<BpfProg>, u32), KernelError> {

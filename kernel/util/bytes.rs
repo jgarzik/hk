@@ -5,7 +5,8 @@
 //! user buffers never panic on short slices.
 
 macro_rules! reader {
-    ($name:ident, $ty:ty, $conv:ident) => {
+    ($(#[$meta:meta])* $name:ident, $ty:ty, $conv:ident) => {
+        $(#[$meta])*
         #[inline]
         pub fn $name(b: &[u8], off: usize) -> Option<$ty> {
             b.get(off..)?.first_chunk().map(|a| <$ty>::$conv(*a))
@@ -16,9 +17,30 @@ macro_rules! reader {
 reader!(le16, u16, from_le_bytes);
 reader!(le32, u32, from_le_bytes);
 reader!(le64, u64, from_le_bytes);
-reader!(be16, u16, from_be_bytes);
-reader!(be32, u32, from_be_bytes);
-reader!(be64, u64, from_be_bytes);
+reader!(
+    #[cfg(test)]
+    be16,
+    u16,
+    from_be_bytes
+);
+reader!(
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(test)),
+        expect(dead_code, reason = "aarch64 only")
+    )]
+    be32,
+    u32,
+    from_be_bytes
+);
+reader!(
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(test)),
+        expect(dead_code, reason = "aarch64 only")
+    )]
+    be64,
+    u64,
+    from_be_bytes
+);
 reader!(ne16, u16, from_ne_bytes);
 reader!(ne32, u32, from_ne_bytes);
 reader!(ne64, u64, from_ne_bytes);

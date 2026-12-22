@@ -162,15 +162,6 @@ pub fn vpid_pgrp_vnr(nr: u64, session: bool) -> Option<u32> {
     }
 }
 
-/// True if some process is in group `pgid`
-pub fn pgrp_exists(pgid: Pid) -> bool {
-    let Some(pg) = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, pgid) else {
-        return false;
-    };
-    let table = TASKLIST.read();
-    table.pgrp(&pg).next().is_some()
-}
-
 /// Move process `target_pid` (every thread) to group `new_pgid`
 ///
 /// Returns Ok(()) on success, Err(errno) on failure.

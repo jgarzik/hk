@@ -405,11 +405,6 @@ impl VmUser {
         self.area.base() as *mut u8
     }
 
-    /// Its size in pages
-    pub fn pages(&self) -> usize {
-        self.frames.len()
-    }
-
     /// The frame of page `i` (None past the end)
     pub fn frame(&self, i: usize) -> Option<u64> {
         self.frames.get(i).copied()

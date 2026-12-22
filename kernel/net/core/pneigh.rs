@@ -243,19 +243,4 @@ impl PneighTable {
             }
         }
     }
-
-    /// Call `f` on `net`'s entries while `g` is held (Linux
-    /// pneigh_dump_table, the /proc walk)
-    pub fn for_each<'a>(
-        &'a self,
-        g: &'a RcuReadGuard,
-        net: &'a NetNamespace,
-        mut f: impl FnMut(&PneighEntry),
-    ) {
-        for head in &self.heads {
-            for n in head.iter(g).filter(|n| n.net_id == net.id) {
-                f(n);
-            }
-        }
-    }
 }

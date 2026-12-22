@@ -829,17 +829,6 @@ fn pgrp_send(
     if ok { Ok(()) } else { ret }
 }
 
-/// Send signal to all processes in a process group, from the kernel
-/// (no permission check: Linux kill_pgrp with SEND_SIG_PRIV)
-///
-/// This is used by TTY signal generation (SIGINT, SIGTSTP, etc.)
-/// when control characters are received.
-///
-/// As [`kill_pgrp`].
-pub fn send_signal_to_pgrp(pgid: Pid, sig: Signal) -> KernelResult<()> {
-    kill_pgrp(pgid, Ok(Some(sig)), SendInfo::Kernel, |_, _| Ok(()))
-}
-
 /// `sig` from the kernel to each process of the group `pg` names (Linux
 /// kill_pgrp(struct pid *)): unlike a number, the reference cannot come
 /// to name another group

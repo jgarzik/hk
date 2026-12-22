@@ -95,15 +95,6 @@ unsafe impl Send for DmaCoherent {}
 // SAFETY: synchronization between CPUs and devices is the caller's responsibility.
 unsafe impl Sync for DmaCoherent {}
 
-/// Trait for devices that can perform DMA
-pub trait DmaDevice {
-    /// Get the DMA configuration for this device
-    fn dma_config(&self) -> &DmaConfig;
-
-    /// Get mutable DMA configuration
-    fn dma_config_mut(&mut self) -> &mut DmaConfig;
-}
-
 /// Trait for pluggable DMA backends.
 pub trait DmaOps: Send + Sync {
     /// Allocate coherent DMA memory with `gfp`.

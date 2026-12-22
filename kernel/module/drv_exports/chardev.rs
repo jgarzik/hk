@@ -26,6 +26,7 @@ use super::{DropCtx, errno_to_err, owner_upgrade, str_from_raw};
 // ============================================================================
 
 struct ModCharDev {
+    #[expect(dead_code, reason = "returned by CharDevice::name")]
     name: String,
     ops: HkCharDevOps,
     /// Placed last so `ops.drop_ctx` runs before `Arc<Module>` drops (keeping `.ko` mapped

@@ -417,10 +417,6 @@ impl PolicyList {
         Ok(())
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.v.is_empty()
-    }
-
     /// The next attribute there is something to tell of: its policy's
     /// number, its type and policy
     fn next(&mut self) -> Option<(u16, u16, &'static Attr)> {

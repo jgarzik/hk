@@ -21,55 +21,59 @@
 extern crate alloc;
 
 // Core modules (formerly in core/ subdir)
-pub mod base;
-pub mod block;
-pub mod console;
-pub mod cpu;
-pub mod entry;
-pub mod irq;
-pub mod irq_stack;
+mod base;
+mod block;
+mod console;
+mod cpu;
+mod entry;
+mod irq;
+mod irq_stack;
 mod ksysfs;
-pub mod printk;
-pub mod selftest;
-pub mod smp;
-pub mod sync;
-pub mod syscall;
-pub mod sysctl;
-pub mod system_state;
-pub mod time;
-pub mod trace;
-pub mod uaccess;
+mod printk;
+mod selftest;
+mod smp;
+mod sync;
+mod syscall;
+mod sysctl;
+mod system_state;
+mod time;
+mod trace;
+mod uaccess;
 
 // Device subsystems
-pub mod dt;
-pub mod gfx;
-pub mod hw;
-pub mod input;
-pub mod io;
-pub mod net;
-pub mod tty;
-pub mod util;
+#[cfg_attr(
+    not(target_arch = "aarch64"),
+    expect(dead_code, reason = "device tree is aarch64-only")
+)]
+mod dt;
+mod gfx;
+mod hw;
+mod input;
+mod io;
+mod net;
+mod tty;
+mod util;
 
 // printkln macro is re-exported at crate root via #[macro_export]
 
 // Multiboot2 header is in boot.S
 
 mod arch;
-pub mod bpf;
-pub mod cgroup;
+mod bpf;
+mod cgroup;
 mod cmdline;
-pub mod fs;
-pub mod ipc;
-pub mod keys;
+mod fs;
+mod ipc;
+mod keys;
 mod kmsg;
-pub mod mm;
-pub mod module;
-pub mod ns;
+mod mm;
+mod module;
+mod ns;
 mod power;
 mod random;
-pub mod seccomp;
-pub mod signal;
-pub mod task;
+mod seccomp;
+mod signal;
+mod task;
 
 #[cfg(not(test))]
 use ::core::panic::PanicInfo;

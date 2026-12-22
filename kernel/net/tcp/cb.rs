@@ -634,7 +634,6 @@ pub(super) const TCP_URG_READ: u16 = 0x0400;
 
 /// Socket shutdown bits (same values as `net::sock`)
 pub const RCV_SHUTDOWN: u8 = 1;
-pub const SEND_SHUTDOWN: u8 = 2;
 pub const SHUTDOWN_MASK: u8 = 3;
 
 /// a before b (mod 2^32)
@@ -781,8 +780,6 @@ impl Live {
 #[derive(Default)]
 pub struct Ooo {
     tree: SkbTree,
-    /// Payload bytes held
-    bytes: usize,
     /// The skbs' truesize (their part of Linux sk_rmem_alloc)
     truesize: usize,
     /// Skbs dropped as covered since the owner last looked (Linux
@@ -808,8 +805,9 @@ fn data_end(skb: &SkBuff) -> u32 {
 }
 
 impl Ooo {
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.tree.iter().map(|s| s.len()).sum()
     }
 
     /// The skbs' truesize, charged to the receive buffer
@@ -817,6 +815,7 @@ impl Ooo {
         self.truesize
     }
 
+    #[cfg(test)]
     pub fn pieces(&self) -> usize {
         self.tree.len()
     }
@@ -849,9 +848,8 @@ impl Ooo {
             if prev.tcp().seq == seq {
                 // It covers `prev` (Linux rb_replace_node)
                 let pseq = prev.tcp().seq;
-                let (len, ts) = (skb.len(), skb.truesize());
+                let ts = skb.truesize();
                 let old = c.replace_current(skb);
-                self.bytes = self.bytes + len - old.len();
                 self.truesize = self.truesize + ts - old.truesize();
                 self.merged += 1;
                 if let Some(d) = d.as_deref_mut() {
@@ -869,7 +867,6 @@ impl Ooo {
             } else {
                 // Linux tcp_ooo_try_coalesce. What it covers beyond
                 // stays, as there: `take` drops it
-                let len = skb.len();
                 let mut s = Some(skb);
                 let r = c.with_current_mut(|p| {
                     let s = s.take().expect("insert: taken once");
@@ -877,7 +874,6 @@ impl Ooo {
                 });
                 skb = match r {
                     Some(Ok(delta)) => {
-                        self.bytes += len;
                         self.truesize += delta;
                         return (Ins::Merged, sets);
                     }
@@ -886,7 +882,6 @@ impl Ooo {
                 };
             }
         }
-        self.bytes += skb.len();
         self.truesize += skb.truesize();
         self.tree
             .insert_by(skb, |a, b| before(a.tcp().seq, b.tcp().seq));
@@ -913,7 +908,6 @@ impl Ooo {
                 break;
             }
             if let Some(gone) = c.remove_current() {
-                self.bytes -= gone.len();
                 self.truesize -= gone.truesize();
                 self.merged += 1;
             }
@@ -982,7 +976,6 @@ impl Ooo {
             let Some(s) = c.remove_current() else {
                 break;
             };
-            self.bytes -= s.len();
             self.truesize -= s.truesize();
             q.push_back(s);
         }
@@ -992,7 +985,6 @@ impl Ooo {
     /// Queue the skbs of `q` (a range `take_range` gave, collapsed)
     pub(super) fn put_all(&mut self, mut q: SkbHead<Box<SkBuff>>) {
         while let Some(s) = q.pop_front() {
-            self.bytes += s.len();
             self.truesize += s.truesize();
             self.tree
                 .insert_by(s, |a, b| before(a.tcp().seq, b.tcp().seq));
@@ -1009,7 +1001,6 @@ impl Ooo {
             _ => return None,
         }
         let gone = c.remove_current()?;
-        self.bytes -= gone.len();
         self.truesize -= gone.truesize();
         Some(gone.truesize())
     }
@@ -1035,7 +1026,6 @@ impl Ooo {
             let Some(mut skb) = self.tree.pop_first() else {
                 return (None, sets);
             };
-            self.bytes -= skb.len();
             self.truesize -= skb.truesize();
             let (seq, end) = (skb.tcp().seq, data_end(&skb));
             if before(seq, high)

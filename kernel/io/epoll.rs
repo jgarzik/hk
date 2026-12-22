@@ -69,13 +69,20 @@ pub const EPOLL_CTL_MOD: i32 = 3;
 
 /// epoll event masks (input)
 pub const EPOLLIN: u32 = 0x001;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const EPOLLPRI: u32 = 0x002;
 pub const EPOLLOUT: u32 = 0x004;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const EPOLLRDNORM: u32 = 0x040;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const EPOLLRDBAND: u32 = 0x080;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const EPOLLWRNORM: u32 = 0x100;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const EPOLLWRBAND: u32 = 0x200;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const EPOLLMSG: u32 = 0x400;
+#[expect(dead_code, reason = "Linux uapi constant")]
 pub const EPOLLRDHUP: u32 = 0x2000;
 
 /// epoll event masks (output only)
@@ -815,6 +822,10 @@ pub fn get_eventpoll(file: &File) -> Option<Arc<Eventpoll>> {
 // ============================================================================
 
 /// sys_epoll_create(size): size is ignored but must be positive
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "x86-64 legacy syscall")
+)]
 pub fn sys_epoll_create(size: i32) -> KernelResult<Fd> {
     if size <= 0 {
         return Err(KernelError::InvalidArgument);
@@ -901,6 +912,10 @@ pub fn sys_epoll_ctl(
 }
 
 /// sys_epoll_wait(epfd, events, maxevents, timeout)
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "x86-64 legacy syscall")
+)]
 pub fn sys_epoll_wait(
     epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,

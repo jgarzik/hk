@@ -55,8 +55,6 @@ pub struct LookupFlags {
     pub follow: bool,
     /// The final component must be a directory
     pub directory: bool,
-    /// Create the final component if it doesn't exist
-    pub create: bool,
     /// Don't cross mount points
     pub no_xdev: bool,
     /// linkat AT_EMPTY_PATH (Linux LOOKUP_LINKAT_EMPTY): a walk from

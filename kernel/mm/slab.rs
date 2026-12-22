@@ -208,11 +208,6 @@ impl KmemCache {
         c
     }
 
-    /// Object stride
-    pub fn size(&self) -> usize {
-        self.size
-    }
-
     /// Bytes of slab pages this cache holds
     pub fn bytes(&self) -> usize {
         self.nr_slabs.load(Ordering::Relaxed) * (4096 << self.order)

@@ -58,6 +58,7 @@ impl<T, O: UniqueOwner> LockedBy<T, O> {
 
     /// Two different cells at once, under a mutable borrow of the owner
     /// (panics if they are the same cell)
+    #[cfg(test)]
     pub fn access_pair_mut<'a>(
         &'a self,
         other: &'a Self,
@@ -137,11 +138,6 @@ impl<T, A: UniqueOwner, B: UniqueOwner> LockedByEither<T, A, B> {
         // SAFETY: both owners are borrowed mutably for 'a, so no shared
         // access (which borrows one of them) is live or can start
         unsafe { &mut *self.data.get() }
-    }
-
-    /// The data, writable, through exclusive access to the cell
-    pub fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
     }
 }
 

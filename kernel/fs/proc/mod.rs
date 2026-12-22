@@ -295,13 +295,6 @@ pub enum ProcfsInodeData {
 }
 
 impl ProcfsInodeData {
-    /// Create directory data
-    pub fn new_dir() -> Result<Self, KernelError> {
-        Ok(Self::Directory {
-            children: try_arc(BTreeMap::new())?,
-        })
-    }
-
     /// Create file data with generator
     pub fn new_file(generator: fn() -> Vec<u8>) -> Self {
         Self::File {
@@ -364,14 +357,6 @@ impl ProcfsInodeData {
         Self::PidFile { pid, generator }
     }
 
-    /// Get children map (for static directories)
-    pub fn children(&self) -> Option<&BTreeMap<String, InodeRef>> {
-        match self {
-            Self::Directory { children } => Some(children),
-            _ => None,
-        }
-    }
-
     /// Get PID for per-PID entries
     pub fn pid(&self) -> Option<ProcPid> {
         match self {
@@ -389,29 +374,6 @@ impl ProcfsInodeData {
             | Self::PidLink { pid, .. } => Some(pid.clone()),
             _ => None,
         }
-    }
-
-    /// Get namespace type for namespace files
-    pub fn ns_type(&self) -> Option<NamespaceType> {
-        match self {
-            Self::NamespaceFile { ns_type, .. } => Some(*ns_type),
-            _ => None,
-        }
-    }
-
-    /// Check if this is a directory type
-    pub fn is_directory(&self) -> bool {
-        matches!(
-            self,
-            Self::Directory { .. }
-                | Self::PidDirectory { .. }
-                | Self::PidNsDirectory { .. }
-                | Self::PidFdDirectory { .. }
-                | Self::PidTaskDirectory { .. }
-                | Self::PidNetDirectory { .. }
-                | Self::PidFdinfoDirectory { .. }
-                | Self::SysctlDir { .. }
-        )
     }
 }
 

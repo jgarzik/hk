@@ -332,6 +332,7 @@ impl NsRef {
     }
 
     /// The same namespace
+    #[cfg(test)]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         core::ptr::eq(self.common(), other.common())
     }

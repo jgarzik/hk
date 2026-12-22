@@ -5,15 +5,10 @@
 
 extern crate alloc;
 
-use alloc::format;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 #[cfg(test)]
 pub mod builder;
-pub mod registry;
-
-use registry::{DeviceInfo, DeviceRegistry};
 
 /// FDT magic number
 const FDT_MAGIC: u32 = 0xd00dfeed;
@@ -40,10 +35,6 @@ pub enum DtError {
     BadVersion,
     /// Data is truncated
     Truncated,
-    /// Invalid structure
-    InvalidStructure,
-    /// Invalid string reference
-    InvalidString,
 }
 
 /// Parsed device tree - contains metadata for parsing
@@ -210,17 +201,6 @@ impl<'a> DeviceTree<'a> {
         let prop = chosen.property("stdout-path")?;
         prop.as_str()
     }
-
-    /// Build a device registry from this device tree
-    pub fn build_registry(&self) -> DeviceRegistry {
-        let mut registry = DeviceRegistry::default();
-
-        if let Some(root) = self.root() {
-            build_registry_recursive(&root, String::new(), &mut registry);
-        }
-
-        registry
-    }
 }
 
 fn find_compatible_recursive<'a>(node: &Node<'a>, compatible: &str, result: &mut Vec<Node<'a>>) {
@@ -236,46 +216,6 @@ fn find_compatible_recursive<'a>(node: &Node<'a>, compatible: &str, result: &mut
 
     for child in node.children() {
         find_compatible_recursive(&child, compatible, result);
-    }
-}
-
-fn build_registry_recursive(node: &Node<'_>, path: String, registry: &mut DeviceRegistry) {
-    let name = node.name();
-    let node_path = if path.is_empty() || path == "/" {
-        format!("/{}", name)
-    } else {
-        format!("{}/{}", path, name)
-    };
-
-    // Only add nodes that have a compatible property
-    if let Some(compatible) = node.compatible() {
-        // Take the first compatible string
-        let compat = compatible.split('\0').next().unwrap_or("");
-
-        let (base_addr, size) = node.reg().unwrap_or((None, None));
-        let interrupts = node.interrupts();
-        let clock_frequency = node.clock_frequency();
-
-        let info = DeviceInfo {
-            name: String::from(name),
-            compatible: String::from(compat),
-            base_addr,
-            size,
-            interrupts,
-            clock_frequency,
-        };
-
-        registry.add(node_path.clone(), info);
-    }
-
-    // Recurse into children
-    let child_path = if name.is_empty() {
-        String::new()
-    } else {
-        node_path
-    };
-    for child in node.children() {
-        build_registry_recursive(&child, child_path.clone(), registry);
     }
 }
 
@@ -399,32 +339,6 @@ impl<'a> Node<'a> {
             let at = i * step;
             (read_cells(data, at, ac), read_cells(data, at + ac * 4, sc))
         })
-    }
-
-    /// Get the interrupts property
-    pub fn interrupts(&self) -> Option<Vec<u32>> {
-        let prop = self.property("interrupts")?;
-        let data = prop.data();
-
-        let count = data.len() / 4;
-        let mut result = Vec::with_capacity(count);
-
-        for i in 0..count {
-            result.push(read_be32(data, i * 4));
-        }
-
-        if result.is_empty() {
-            None
-        } else {
-            Some(result)
-        }
-    }
-
-    /// Get the clock-frequency property
-    pub fn clock_frequency(&self) -> Option<u32> {
-        let prop = self.property("clock-frequency")?;
-        let data = prop.data();
-        (data.len() >= 4).then(|| read_be32(data, 0))
     }
 
     /// Iterate over properties of this node
@@ -864,7 +778,6 @@ mod tests {
         let root = dt.root().unwrap();
         assert_eq!(below(&root), FDT_MAX_DEPTH - 2);
         assert!(dt.find_compatible("x").is_empty());
-        dt.build_registry();
     }
 
     #[test]

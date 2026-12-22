@@ -282,7 +282,6 @@ fn scan_partitions(st: &mut OpenState, whole: &BlockDevice) {
             p.start,
             p.size,
             part_name(&disk.name, no),
-            p.uuid,
             p.volname,
         )
         .and_then(try_arc) else {
