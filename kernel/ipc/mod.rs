@@ -65,7 +65,6 @@ pub const IPC_SET: i32 = 1;
 /// Get ipc_perm options
 pub const IPC_STAT: i32 = 2;
 /// See ipcs
-#[expect(dead_code, reason = "Linux uapi constant")]
 pub const IPC_INFO: i32 = 3;
 
 /// Private key - always creates new

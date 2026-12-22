@@ -26,11 +26,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use crate::ipc::util::{
-    IPC_PERM_READ, IPC_PERM_WRITE, IpcObject, IpcOps, KernIpcPerm, ipc_checkperm, ipcget,
+    IPC_PERM_READ, IPC_PERM_WRITE, IpcObject, IpcOps, KernIpcPerm, StatKind, ipc_checkperm, ipcget,
 };
-use crate::ipc::{IPC_64, IPC_RMID, IPC_SET, IPC_STAT, IpcNamespace, Shmid64Ds, current_ipc_ns};
+use crate::ipc::{
+    IPC_64, IPC_INFO, IPC_RMID, IPC_SET, IPC_STAT, IpcNamespace, Shmid64Ds, current_ipc_ns,
+};
 use crate::mm::{Prot, VmFlags, Vma};
 use crate::task::current::current_pid;
+use crate::task::{Gid, Uid};
 use crate::time::TIMEKEEPER;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
@@ -66,8 +69,6 @@ pub const SHM_STAT: i32 = 13;
 pub const SHM_INFO: i32 = 14;
 /// SHM_STAT without the read permission check
 pub const SHM_STAT_ANY: i32 = 15;
-/// Limits (Linux IPC_INFO)
-pub const IPC_INFO: i32 = 3;
 /// Removed, destroyed at its last detach (mode bit)
 pub const SHM_DEST: u16 = 0o1000;
 
@@ -87,8 +88,6 @@ pub struct ShmState {
     pub atim: i64,
     /// Last detach time
     pub dtim: i64,
-    /// Last change time
-    pub ctim: i64,
     /// Last operation PID
     pub lpid: i32,
     /// Destroyed (namespace totals given back): at most once
@@ -117,7 +116,6 @@ impl ShmidKernel {
     /// Create a new shared memory segment
     /// (Pages are allocated as they are first touched.)
     pub fn new(key: i32, size: usize, mode: u16, ns: Arc<IpcNamespace>) -> KernelResult<Arc<Self>> {
-        let now = current_time_secs();
         let pid = current_pid() as i32;
         let file = crate::fs::filesystems::ramfs::tmpfs::shmem_kernel_file_setup(
             alloc::format!("SYSV{:08x}", key as u32).as_bytes(),
@@ -133,7 +131,6 @@ impl ShmidKernel {
                 nattch: 0,
                 atim: 0,
                 dtim: 0,
-                ctim: now,
                 lpid: pid,
                 destroyed: false,
             }),
@@ -147,11 +144,10 @@ impl ShmidKernel {
     /// -> `perm.lock` so multi-field readers never observe torn state.
     pub fn fill_shmid64_ds(&self, ds: &mut Shmid64Ds) {
         let st = self.state.lock();
-        self.perm.fill_ipc64_perm(&mut ds.shm_perm);
+        ds.shm_ctime = self.perm.fill_ipc64_perm(&mut ds.shm_perm);
         ds.shm_segsz = self.segsz;
         ds.shm_atime = st.atim;
         ds.shm_dtime = st.dtim;
-        ds.shm_ctime = st.ctim;
         let lpid = st.lpid;
         let nattch = st.nattch;
         drop(st);
@@ -356,13 +352,14 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     let ns = current_ipc_ns();
     let einval = KernelError::InvalidArgument;
 
-    let shm_obj = ns.shm_ids().find_by_id(shmid).ok_or(einval)?;
     let access = if shmflg & SHM_RDONLY != 0 {
         IPC_PERM_READ
     } else {
         IPC_PERM_READ | IPC_PERM_WRITE
     };
-    ipc_checkperm(shm_obj.perm(), access)?;
+    let shm_obj = ns
+        .shm_ids()
+        .obtain_check(shmid, |p| ipc_checkperm(p, access))?;
     let shm_kernel: &ShmidKernel = &shm_obj;
     let size = (shm_kernel.segsz as u64).div_ceil(PAGE_SIZE as u64) * PAGE_SIZE as u64;
     let file = shm_kernel.file.clone();
@@ -485,15 +482,13 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
         // Linux shmctl_stat: IPC_STAT by id (0), SHM_STAT / SHM_STAT_ANY
         // by table index (the full id); SHM_STAT_ANY skips the read check
         IPC_STAT | SHM_STAT | SHM_STAT_ANY => {
-            let einval = KernelError::InvalidArgument;
-            let (shm, ret) = if cmd_only == IPC_STAT {
-                (ns.shm_ids().find_by_id(shmid).ok_or(einval)?, 0)
-            } else {
-                ns.shm_ids().find_by_idx(shmid).ok_or(einval)?
+            let kind = match cmd_only {
+                IPC_STAT => StatKind::Id,
+                SHM_STAT => StatKind::Index,
+                SHM_STAT_ANY => StatKind::IndexAny,
+                _ => unreachable!(),
             };
-            if cmd_only != SHM_STAT_ANY {
-                ipc_checkperm(shm.perm(), IPC_PERM_READ)?;
-            }
+            let (shm, ret) = ns.shm_ids().stat_object(shmid, kind)?;
             let mut ds = Shmid64Ds::default();
             shm.fill_shmid64_ds(&mut ds);
             buf.write(&ds)?;
@@ -509,8 +504,8 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
                 shmall: ns.shm_ctlall as u64,
                 unused: [0; 4],
             };
-            let idx = ns.shm_ids().max_idx().max(0);
-            UserPtr::<ShmInfo64>::new(buf.addr()).write(&info)?;
+            let idx = ns.shm_ids().max_id();
+            buf.cast::<ShmInfo64>().write(&info)?;
             Ok(idx)
         }
 
@@ -525,8 +520,8 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
                 swap_attempts: 0,
                 swap_successes: 0,
             };
-            let idx = ids.max_idx().max(0);
-            UserPtr::<ShmInfo>::new(buf.addr()).write(&info)?;
+            let idx = ids.max_id();
+            buf.cast::<ShmInfo>().write(&info)?;
             Ok(idx)
         }
 
@@ -535,45 +530,25 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
             // may fault)
             let ds = buf.read()?;
             let _w = ns.shm_ids().rwsem.write();
-            let shm = ns
-                .shm_ids()
-                .find_by_id(shmid)
-                .ok_or(KernelError::InvalidArgument)?;
+            let shm = ns.shm_ids().obtain_for_set_or_rmid(shmid)?;
 
-            // Must be owner or have CAP_SYS_ADMIN; only uid, gid, mode
-            // change
-            let uid = crate::task::current_euid().raw();
-            let now = current_time_secs();
-            let perm = shm.perm();
-            {
-                let mut st = shm.state.lock();
-                let mut p = perm.lock.lock();
-                if !KernIpcPerm::is_owner(&p, perm.cuid, uid) {
-                    return Err(KernelError::NotPermitted);
-                }
-                p.uid = ds.shm_perm.uid;
-                p.gid = ds.shm_perm.gid;
-                // SHM_DEST stays (Linux: only S_IRWXUGO change)
-                p.mode = (p.mode & !0o777) | (ds.shm_perm.mode & 0o777);
-                st.ctim = now;
-            }
+            // Hold state lock above perm.lock so fill_shmid64_ds sees a
+            // coherent snapshot; SHM_DEST stays (only low 9 bits change)
+            let _st = shm.state.lock();
+            ns.shm_ids().update_perm(
+                shm.perm(),
+                Uid::new(ds.shm_perm.uid),
+                Gid::new(ds.shm_perm.gid),
+                ds.shm_perm.mode,
+            );
 
             Ok(0)
         }
 
         IPC_RMID => {
             let _w = ns.shm_ids().rwsem.write();
-            // Must be owner or have CAP_SYS_ADMIN
-            let shm = ns
-                .shm_ids()
-                .find_by_id(shmid)
-                .ok_or(KernelError::InvalidArgument)?;
-
-            let uid = crate::task::current_euid().raw();
+            let shm = ns.shm_ids().obtain_for_set_or_rmid(shmid)?;
             let perm = shm.perm();
-            if !KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, uid) {
-                return Err(KernelError::NotPermitted);
-            }
 
             // Linux do_shm_rmid: attached, it becomes SHM_DEST without a
             // key and the last detach destroys it; else it goes now.
@@ -603,17 +578,18 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
         SHM_LOCK | SHM_UNLOCK => {
             // Without CAP_IPC_LOCK only the owner or creator (Linux
             // shmctl_do_lock); nothing to lock (pages are never swapped)
-            let shm = ns
-                .shm_ids()
-                .find_by_id(shmid)
-                .ok_or(KernelError::InvalidArgument)?;
-            let uid = crate::task::current_euid().raw();
-            let perm = shm.perm();
-            let owner = perm.lock.lock().uid;
-            if !crate::task::capable(crate::task::CAP_IPC_LOCK) && uid != owner && uid != perm.cuid
-            {
-                return Err(KernelError::NotPermitted);
-            }
+            let _shm = ns.shm_ids().obtain_check(shmid, |perm| {
+                let uid = crate::task::current_euid().raw();
+                let owner = perm.lock.lock().uid;
+                if crate::task::capable(crate::task::CAP_IPC_LOCK)
+                    || uid == owner
+                    || uid == perm.cuid
+                {
+                    Ok(())
+                } else {
+                    Err(KernelError::NotPermitted)
+                }
+            })?;
             Ok(0)
         }
 
@@ -704,7 +680,7 @@ pub fn proc_sysvipc_shm() -> Vec<u8> {
             let st = s.state.lock();
             let l = p.lock.lock();
             (
-                l.uid, l.gid, l.mode, st.lpid, st.nattch, st.atim, st.dtim, st.ctim,
+                l.uid, l.gid, l.mode, st.lpid, st.nattch, st.atim, st.dtim, l.ctime,
             )
         };
         let vnr = |pid: i32| crate::task::pid::vnr(pid as u64) as i32;
