@@ -711,8 +711,9 @@ fn cleanup_net() {
         // Linux the sysctl pernet exits: unregister_net_sysctl_table
         net.sysctls.start_unregistering();
         crate::net::rtnl::netns_exit(net);
-        // Linux ipv4_frags_exit_net
+        // Linux ipv4_frags_exit_net / ipv6_frags_exit_net
         crate::net::inet::frag::net_exit(net);
+        crate::net::inet6::frag::net_exit(net);
         // Linux loopback_net_exit: drop `Arc<NetDevice>` outside spinlock
         let lo = net.loopback.write().take();
         drop(lo);

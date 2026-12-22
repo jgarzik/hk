@@ -50,7 +50,6 @@ pub mod code {
     pub const PORT_UNREACH: u8 = 4;
 
     pub const EXC_HOPLIMIT: u8 = 0;
-    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const EXC_FRAGTIME: u8 = 1;
 
     pub const HDR_FIELD: u8 = 0;

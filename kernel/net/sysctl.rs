@@ -1362,7 +1362,11 @@ pub static CTLS: &[NetCtl] = &[
         global: false,
         show: |n| vec![n.frags6.high_thresh.load(Ordering::Relaxed) as i64],
         store: |n, v| {
-            range(v[0], 0, i64::MAX)?;
+            range(
+                v[0],
+                n.frags6.low_thresh.load(Ordering::Relaxed) as i64,
+                i64::MAX,
+            )?;
             n.frags6.high_thresh.store(v[0] as usize, Ordering::Relaxed);
             Ok(())
         },
@@ -1374,7 +1378,7 @@ pub static CTLS: &[NetCtl] = &[
         global: false,
         show: |n| vec![n.frags6.low_thresh.load(Ordering::Relaxed) as i64],
         store: |n, v| {
-            range(v[0], 0, i64::MAX)?;
+            range(v[0], 0, n.frags6.high_thresh.load(Ordering::Relaxed) as i64)?;
             n.frags6.low_thresh.store(v[0] as usize, Ordering::Relaxed);
             Ok(())
         },

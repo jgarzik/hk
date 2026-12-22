@@ -10,7 +10,9 @@ use crate::net::core::neigh::Lladdr;
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{self, EtherType};
 use crate::net::inet::ipv4::Ipv4Addr;
-use crate::net::inet6::frag::{FRAG6_HLEN, Frag6Hdr, Frag6Params, Reasm6, fragment_ipv6};
+use crate::net::inet6::frag::{
+    FRAG6_HLEN, Frag6Hdr, Frag6Params, Reasm6, fragment_ipv6, ipv6_select_ident,
+};
 use crate::net::inet6::icmpv6;
 use crate::net::inet6::route::{Input6, Rt6Info, ip6_route_input};
 use crate::net::mib::*;
@@ -618,7 +620,7 @@ fn ip6_forward(
 /// Walk IPv6 extension headers and deliver to the upper-layer protocol
 /// (Linux `ip6_input_finish`).
 fn ip6_local_deliver(
-    net: &NetNamespace,
+    net: &Arc<NetNamespace>,
     dev: &Arc<NetDevice>,
     mut hdr: Ipv6Hdr,
     mut skb: Box<SkBuff>,
@@ -715,53 +717,32 @@ fn ip6_local_deliver(
                 off += ext_len;
             }
             NEXTHDR_FRAGMENT => {
-                if off + FRAG6_HLEN > skb.len() {
+                if off + FRAG6_HLEN > skb.len() || !skb.may_pull(off + FRAG6_HLEN) {
                     net.mib.ip6.inc(IPSTATS_MIB_REASMFAILS);
-                    return;
-                }
-                net.mib.ip6.inc(IPSTATS_MIB_REASMREQDS);
-                let total = skb.len();
-                let Ok(mut full) = crate::util::kmem::try_vec(total, 0u8) else {
-                    net.mib.ip6.inc(IPSTATS_MIB_REASMFAILS);
-                    return;
-                };
-                if !skb.view().copy_bits(0, &mut full) {
                     return;
                 }
                 let Some(fh) = <Frag6Hdr as crate::util::pod::FromBytes>::ref_from(
-                    &full[off..off + FRAG6_HLEN],
+                    &skb.head()[off..off + FRAG6_HLEN],
                 )
                 .copied() else {
+                    net.mib.ip6.inc(IPSTATS_MIB_REASMFAILS);
                     return;
                 };
-                match net.frags6.insert(
-                    saddr,
-                    daddr,
-                    &full[..off],
-                    nexthdr_off,
-                    &fh,
-                    &full[off + FRAG6_HLEN..],
-                ) {
-                    Reasm6::Pending => return,
-                    Reasm6::Invalid => {
-                        net.mib.ip6.inc(IPSTATS_MIB_REASMFAILS);
-                        return;
-                    }
-                    Reasm6::ParamProblem(ptr) => {
-                        icmpv6::icmpv6_send(
+                // A fragment stands for itself: clear GSO metadata before queuing.
+                skb.gso = crate::net::gso::Gso::default();
+                match net.frags6.add(net, skb, off, nexthdr_off, fh) {
+                    Reasm6::Pending | Reasm6::Invalid => return,
+                    Reasm6::ParamProblem { skb: bad, ptr } => {
+                        send_param_prob(
                             net,
                             dev,
-                            &icmpv6::Icmp6Send {
-                                orig_saddr: saddr,
-                                orig_daddr: daddr,
-                                orig_nexthdr: hdr.nexthdr,
-                                orig_pkt: &full,
-                                err_type: icmpv6::ty::PARAMPROB,
-                                err_code: icmpv6::code::HDR_FIELD,
-                                info: ptr,
-                            },
+                            &bad,
+                            saddr,
+                            daddr,
+                            hdr.nexthdr,
+                            icmpv6::code::HDR_FIELD,
+                            ptr,
                         );
-                        net.mib.ip6.inc(IPSTATS_MIB_REASMFAILS);
                         return;
                     }
                     Reasm6::Complete {
@@ -948,7 +929,7 @@ pub fn ip6_output(
                 tclass,
                 flow_label,
                 mtu: rt.mtu,
-                frag_id: net.frags6.next_id(),
+                frag_id: ipv6_select_ident(net, rt.daddr, rt.saddr),
             },
             &payload,
         )?;

@@ -123,6 +123,7 @@ pub fn init() {
     tcp::tsq::init();
     udp::init();
     inet::frag::init();
+    inet6::frag::init();
     inet::arp::arp_init();
     inet6::ndisc::ndisc_init();
     // Protocol handlers by EtherType (Linux dev_add_pack puts each first)

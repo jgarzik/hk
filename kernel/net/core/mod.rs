@@ -5,6 +5,7 @@ pub mod dev_addr;
 pub mod features;
 pub mod fib_rules;
 pub mod filter;
+pub mod frag;
 pub mod link_watch;
 pub mod neigh;
 pub mod neigh_nl;

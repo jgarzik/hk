@@ -485,6 +485,44 @@ pub fn wait_soft(cpu: u32, cond: impl FnMut() -> bool) {
     BASES.get(cpu)[1].sync_wq.wait_event(cond);
 }
 
+/// Host unit-test serialization guard for [`run_soft_at_for_test`].
+#[cfg(test)]
+pub(crate) static TEST_SOFT_TIMER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Test helper: run due SOFT timers on `cpu` as if the clock were at
+/// `(now_ticks, now_ns)`, without permanently advancing the wheel cursor
+/// `clk` past unrelated timers. Returns the number of callbacks executed.
+#[cfg(test)]
+pub fn run_soft_at_for_test(cpu: u32, now_ticks: u64, now_ns: u64) -> usize {
+    let soft = &BASES.get(cpu)[1];
+    let mut ran = 0usize;
+    let mut w = soft.wheel.lock();
+    for _ in 0..MAX_RUN {
+        let found = w.slots.as_ref().and_then(|slots| {
+            slots.iter().find_map(|list| {
+                list.iter()
+                    .find(|t| {
+                        let p = w.pos(t);
+                        p.expires <= now_ticks && (p.not_before == 0 || p.not_before <= now_ns)
+                    })
+                    .map(core::ptr::from_ref::<TimerList>)
+            })
+        });
+        let Some(p) = found else { break };
+        // SAFETY: a pending timer is live (its drop unlinks it).
+        let t = unsafe { &*p };
+        w.detach(t);
+        w.running = p.addr();
+        w.runner = crate::task::current::current_tid();
+        drop(w);
+        (t.func)(t);
+        ran += 1;
+        w = soft.wheel.lock();
+        w.running = 0;
+    }
+    ran
+}
+
 /// Start `ktimers/N` on every CPU with a scheduler
 pub fn start_ktimers() {
     for cpu in 0..crate::cpu::nr_cpu_ids() {

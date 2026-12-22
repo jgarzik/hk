@@ -219,11 +219,12 @@ pub fn proc_net_snmp6(net: &NetNamespace) -> Vec<u8> {
 /// `/proc/net/sockstat6` (Linux `sockstat6_seq_show`).
 pub fn proc_net_sockstat6(net: &NetNamespace) -> Vec<u8> {
     let mib = &net.mib;
+    let (frags6, frag6_mem) = net.frags6.usage();
     crate::fs::filesystems::proc::seq::generate(|m| {
         let _ = writeln!(m, "TCP6: inuse {}", mib.inuse_get(INUSE_TCP6));
         let _ = writeln!(m, "UDP6: inuse {}", mib.inuse_get(INUSE_UDP6));
         let _ = writeln!(m, "UDPLITE6: inuse 0");
         let _ = writeln!(m, "RAW6: inuse {}", mib.inuse_get(INUSE_RAW6));
-        let _ = writeln!(m, "FRAG6: inuse 0 memory 0");
+        let _ = writeln!(m, "FRAG6: inuse {} memory {}", frags6, frag6_mem);
     })
 }
