@@ -613,6 +613,17 @@ pub fn current_mnt_ns() -> Arc<MntNamespace> {
         .unwrap_or_else(|| INIT_MNT_NS.clone())
 }
 
+/// Get current task's cgroup namespace
+///
+/// Returns the cgroup namespace for the calling task, or the init
+/// namespace if no namespace context is set.
+pub fn current_cgroup_ns() -> Arc<CgroupNamespace> {
+    current()
+        .nsproxy()
+        .map(|ns| ns.cgroup_ns.clone())
+        .unwrap_or_else(|| INIT_CGROUP_NS.clone())
+}
+
 /// Get current task's user namespace
 ///
 /// Returns the user namespace for the calling task, or the init

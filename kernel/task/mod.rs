@@ -2709,19 +2709,12 @@ pub fn set_set_child_tid(t: &Task, addr: u64) {
 /// cgroup directory, ENOENT for a removed one
 /// (css_tryget_online_from_dir)
 pub fn cgroup_from_fd(fd: i32) -> KernelResult<Arc<crate::cgroup::Cgroup>> {
-    use crate::cgroup::cgroupfs::CgroupfsInodeData;
     let file = current::current()
         .files()
         .and_then(|t| t.lock().get(Fd::from_raw(fd)))
         .ok_or(KernelError::BadFd)?;
     let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-    let Some(CgroupfsInodeData::Directory { cgroup }) = inode.data::<CgroupfsInodeData>() else {
-        return Err(KernelError::BadFd);
-    };
-    cgroup
-        .upgrade()
-        .filter(|c| !c.is_dead())
-        .ok_or(KernelError::NotFound)
+    crate::cgroup::cgroupfs::cgroup_from_inode(&inode)
 }
 
 /// A task freed while still on a cgroup's task list (it never ran its

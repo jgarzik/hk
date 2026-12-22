@@ -269,6 +269,7 @@ struct FsContextState {
     options: Vec<u8>,
     fd_file: Option<(i32, crate::fs::FileRef)>,
     sb: Option<SbActive>,
+    mount_root: Option<crate::fs::DentryRef>,
     pick_mnt: Option<MountRef>,
 }
 
@@ -586,6 +587,7 @@ pub fn sys_fsopen(fs_name_ptr: UserPtr<u8>, flags: u32) -> KernelResult<i64> {
             options: Vec::new(),
             fd_file: None,
             sb: None,
+            mount_root: None,
             pick_mnt: None,
         }),
     })?;
@@ -631,6 +633,7 @@ pub fn sys_fspick(dfd: i32, path_ptr: UserPtr<u8>, flags: u32) -> KernelResult<i
             options: Vec::new(),
             fd_file: None,
             sb: None,
+            mount_root: None,
             pick_mnt: Some(pick_mnt),
         }),
     })?;
@@ -841,7 +844,16 @@ fn fsconfig_cmd_create(
         drop(sb);
         return Err(KernelError::Busy);
     }
+    let mount_root = match sb.s_op.mount_root(&sb) {
+        Ok(r) => r,
+        Err(e) => {
+            st.phase = FcPhase::Failed;
+            drop(sb);
+            return Err(e);
+        }
+    };
     st.sb = Some(sb);
+    st.mount_root = Some(mount_root);
     st.phase = FcPhase::AwaitingMount;
     Ok(0)
 }
@@ -898,7 +910,7 @@ pub fn sys_fsmount(fs_fd: crate::task::Fd, flags: u32, attr_flags: u32) -> Kerne
     let file = fget(fs_fd)?;
     let fc = fscontext_of(&file)?;
 
-    let (sb, devname) = {
+    let (sb, mount_root, devname) = {
         let mut st = fc.state.lock();
         if st.phase != FcPhase::AwaitingMount {
             return Err(KernelError::Busy);
@@ -908,15 +920,16 @@ pub fn sys_fsmount(fs_fd: crate::task::Fd, flags: u32, attr_flags: u32) -> Kerne
             st.sb = Some(sb);
             return Err(KernelError::NotPermitted);
         }
+        let mount_root = st.mount_root.take();
         let devname = match st.source.as_deref() {
             Some(s) if !s.is_empty() => s.into(),
             _ => b"none".as_slice().into(),
         };
         st.phase = FcPhase::Done;
-        (sb, devname)
+        (sb, mount_root, devname)
     };
 
-    let mnt = create_detached_mount(sb, mnt_flags, devname)?;
+    let mnt = create_detached_mount(sb, mount_root, mnt_flags, devname)?;
     let root = mnt.root.clone();
     install_opath_fd(Path::new(mnt, root), flags & FSMOUNT_CLOEXEC != 0)
 }

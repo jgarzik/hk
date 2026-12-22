@@ -23,7 +23,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::{ATTR_MAX, AttrNode, BinAttr, KNode, Kind, SysBuf};
+use super::{ATTR_MAX, AttrNode, BinAttr, KNode, KernfsRoot, Kind, SysBuf, SyscallOps};
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, generic_llseek};
@@ -43,9 +43,10 @@ use crate::util::kmem::try_vec;
 /// Inode private data: the node
 pub struct KfInode(pub Arc<KNode>);
 
-/// A kernfs superblock's namespace: the network namespace whose tagged
-/// nodes its mount shows (Linux kernfs_super_info.ns)
+/// A kernfs superblock's identity (Linux `struct kernfs_super_info`):
+/// its kernfs hierarchy root (`root`) and namespace tag (`ns`, 0 for untagged).
 pub struct KfSuper {
+    pub root: Arc<KernfsRoot>,
     pub ns: u64,
 }
 
@@ -58,6 +59,113 @@ fn sb_ns(inode: &Inode) -> u64 {
     };
     let g = crate::sync::rcu::read_lock();
     sb.fs_info_rcu::<KfSuper>(&g).map_or(0, |k| k.ns)
+}
+
+/// The syscall ops of `inode`'s kernfs hierarchy, if any.
+fn sb_syscall_ops(inode: &Inode) -> Option<&'static dyn SyscallOps> {
+    let sb = inode.superblock()?;
+    let g = crate::sync::rcu::read_lock();
+    sb.fs_info_rcu::<KfSuper>(&g)?.root.syscall_ops
+}
+
+/// Mount a kernfs hierarchy rooted at `root` for namespace tag `ns` (Linux
+/// `kernfs_get_tree`): finds or creates the single shared `SuperBlock` keyed
+/// on `(root, ns)` (`kernfs_test_super` / `kernfs_set_super`), and fills it
+/// (`kernfs_fill_super`) if new.
+pub fn kernfs_get_tree(
+    fc: &crate::fs::superblock::FsContext<'_>,
+    s_op: &'static dyn crate::fs::superblock::SuperOps,
+    root: &Arc<KernfsRoot>,
+    ns: u64,
+) -> Result<crate::fs::superblock::SbLocked, KernelError> {
+    let info = crate::fs::superblock::FsInfo::new(try_arc(KfSuper {
+        root: root.clone(),
+        ns,
+    })?)?;
+    let test = |sb: &SuperBlock| {
+        let g = crate::sync::rcu::read_lock();
+        sb.fs_info_rcu::<KfSuper>(&g)
+            .is_some_and(|k| Arc::ptr_eq(&k.root, root) && k.ns == ns)
+    };
+    let sb = crate::fs::superblock::sget(fc, s_op, Some(&test), &|sb| {
+        sb.set_fs_info(info.clone());
+        crate::fs::superblock::set_anon_super(sb)
+    })?;
+    if !sb.has_root() {
+        sb.set_d_op(&KERNFS_DOPS);
+        let ri = inode(&sb, &root.kn)?;
+        sb.set_root(crate::fs::DentryRef::new(
+            crate::fs::dentry::Dentry::new_root(ri, Arc::downgrade(&sb)),
+        )?);
+        sb.set_active();
+    }
+    Ok(sb)
+}
+
+/// Shared kernfs `kill_sb` (Linux `kernfs_kill_sb`): `kill_anon_super`, then
+/// release `s_fs_info`.
+pub fn kernfs_kill_sb(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
+    crate::fs::superblock::kill_anon_super(sb, g);
+    sb.kill_fs_info();
+}
+
+/// Resolve or instantiate the `DentryRef` for `kn` within `sb` (Linux
+/// `kernfs_node_dentry`). Walks `kn`'s ancestors up to `sb`'s root `KNode` and
+/// looks up each component down from `sb.get_root()` under the parent's shared
+/// `i_rwsem` (never holding two `i_rwsem`s at once and never called under
+/// `s_umount`).
+pub fn kernfs_node_dentry(
+    sb: &Arc<SuperBlock>,
+    kn: &Arc<KNode>,
+) -> Result<crate::fs::dentry::DentryRef, KernelError> {
+    if kn.removed() {
+        return Err(KernelError::NotFound);
+    }
+    let mut dentry = sb.get_root().ok_or(KernelError::InvalidArgument)?;
+    let root_inode = dentry.get_inode().ok_or(KernelError::InvalidArgument)?;
+    let root_kn = knode(&root_inode).ok_or(KernelError::InvalidArgument)?;
+    if Arc::ptr_eq(&root_kn, kn) {
+        return Ok(dentry);
+    }
+
+    let mut chain = Vec::new();
+    let mut cur = kn.clone();
+    loop {
+        if cur.removed() {
+            return Err(KernelError::NotFound);
+        }
+        let Some(parent) = cur.parent() else {
+            return Err(KernelError::NotFound);
+        };
+        chain.push(cur);
+        if Arc::ptr_eq(&parent, &root_kn) {
+            break;
+        }
+        cur = parent;
+    }
+    chain.reverse();
+
+    for step in chain {
+        if step.removed() {
+            return Err(KernelError::NotFound);
+        }
+        let name = step.name_arc();
+        let dir = dentry.get_inode().ok_or(KernelError::NotFound)?;
+        let next = {
+            let _lock = dir.lock_shared();
+            crate::fs::namei::lookup_one(&dentry, &name, LookupBits::empty())?
+        };
+        let next_kn = next
+            .get_inode()
+            .and_then(|i| knode(&i))
+            .ok_or(KernelError::NotFound)?;
+        if !Arc::ptr_eq(&next_kn, &step) {
+            return Err(KernelError::NotFound);
+        }
+        dentry = next;
+    }
+
+    Ok(dentry)
 }
 
 /// The node behind `inode`
@@ -121,6 +229,52 @@ impl InodeOps for KernfsIops {
         }
         let sb = dir.superblock().ok_or(KernelError::Io)?;
         Ok(Found::positive_at(inode(sb, &kn)?, rev))
+    }
+
+    /// Linux `kernfs_iop_mkdir`: delegate to `syscall_ops.mkdir` under an
+    /// active reference on `dir`'s node, then instantiate the child inode
+    /// (unwinding via `rmdir` if inode allocation fails).
+    fn mkdir(&self, dir: &Inode, name: &[u8], mode: InodeMode) -> Result<InodeRef, KernelError> {
+        let parent_kn = knode(dir).ok_or(KernelError::Io)?;
+        let ops = sb_syscall_ops(dir).ok_or(KernelError::NotPermitted)?;
+        let _act = parent_kn.get_active().ok_or(KernelError::NoDevice)?;
+        ops.mkdir(&parent_kn, name, mode.perm())?;
+        let sb = dir.superblock().ok_or(KernelError::Io)?;
+        let child_kn = parent_kn
+            .find_ns(name, sb_ns(dir))
+            .ok_or(KernelError::NotFound)?;
+        let i = match inode(sb, &child_kn) {
+            Ok(i) => i,
+            Err(e) => {
+                if let Some(_cact) = child_kn.get_active() {
+                    let _ = ops.rmdir(&child_kn);
+                }
+                return Err(e);
+            }
+        };
+        dir.touch_mc();
+        Ok(i)
+    }
+
+    /// Linux `kernfs_iop_rmdir`: delegate to `syscall_ops.rmdir` under an
+    /// active reference on the victim node (the callback breaks active
+    /// protection before removing the node).
+    fn rmdir(
+        &self,
+        dir: &Inode,
+        _name: &[u8],
+        d: &crate::fs::dentry::Dentry,
+    ) -> Result<(), KernelError> {
+        let ops = sb_syscall_ops(dir).ok_or(KernelError::NotPermitted)?;
+        let victim_inode = d.get_inode().ok_or(KernelError::NotFound)?;
+        let kn = knode(&victim_inode).ok_or(KernelError::Io)?;
+        let _act = kn.get_active().ok_or(KernelError::NoDevice)?;
+        ops.rmdir(&kn)?;
+        let now = crate::time::TIMEKEEPER.current_time();
+        dir.set_ctime(now);
+        dir.set_mtime(now);
+        victim_inode.set_ctime(now);
+        Ok(())
     }
 
     /// Linux kernfs_iop_setattr: setattr_prepare + setattr_copy, then the
@@ -380,7 +534,7 @@ impl KernfsFops {
         attr_node(&kn)
             .ops()
             .ok_or(KernelError::NoDevice)?
-            .store(&data)
+            .store_node(&kn, &data)
     }
 }
 

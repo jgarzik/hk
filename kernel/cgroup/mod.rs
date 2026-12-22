@@ -22,13 +22,14 @@
 //! - `memory`: Memory usage limits and accounting
 //! - `io`: Block I/O bandwidth limits
 
+use crate::fs::filesystems::kernfs::{KNode, KernfsRoot};
 use crate::sync::RwSem;
 use crate::sync::SpinRwLock;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Lazy;
 
 use crate::task::{Pid, Task};
@@ -98,15 +99,19 @@ pub struct Cgroup {
     /// Frozen state (for cgroup.freeze)
     pub frozen: AtomicBool,
 
-    /// Inode number for cgroupfs
-    pub ino: u64,
+    /// Directory node in the unified cgroup2 kernfs hierarchy (Linux
+    /// `cgrp->kn`). Set once at cgroup creation before the cgroup becomes
+    /// visible.
+    kn: spin::Once<Arc<KNode>>,
 
-    /// Its directory's revision (Linux kernfs dir.rev of the cgroup's
-    /// kernfs node): bumped as a child cgroup or a controller's files
-    /// come or go (kernfs_inc_rev at each link and unlink), under the
-    /// lock of what changed; a negative cgroupfs dentry in it is valid
-    /// while it stands
-    rev: AtomicU64,
+    /// `cgroup.events` attribute node in this cgroup's directory, cached for
+    /// lock-free `kernfs_notify` on `populated` / `frozen` transitions.
+    events_kn: spin::Once<Arc<KNode>>,
+
+    /// Total live tasks in this cgroup and its descendants, for O(1)
+    /// lock-free `populated` reporting and exact 0↔1 `cgroup.events`
+    /// notifications.
+    subtree_tasks: AtomicU64,
 }
 
 crate::adapter!(CgTask, Task, cg_node);
@@ -114,7 +119,7 @@ crate::adapter!(CgTask, Task, cg_node);
 impl Cgroup {
     /// Create a new cgroup as a child of parent, or ENOMEM (under `CGROUP_MUTEX`)
     pub fn new(
-        hier: &mut CgroupHierarchy,
+        _hier: &mut CgroupHierarchy,
         name: Vec<u8>,
         parent: Option<&Arc<Cgroup>>,
     ) -> Result<Arc<Self>, KernelError> {
@@ -129,19 +134,16 @@ impl Cgroup {
             ancestors.try_push(Arc::downgrade(p))?;
         }
         let ancestors = ancestors.into_vec().into_boxed_slice();
-        let ino = hier.alloc_ino();
-        try_arc(Self::fresh(ino, name, parent, ancestors))
+        try_arc(Self::fresh(name, parent, ancestors))
     }
 
     /// A root cgroup made at boot (failure cannot be reported)
-    pub fn new_root(hier: &mut CgroupHierarchy, name: Vec<u8>) -> Arc<Self> {
-        let ino = hier.alloc_ino();
-        arc_nofail(Self::fresh(ino, name, None, Vec::new().into_boxed_slice()))
+    pub fn new_root(_hier: &mut CgroupHierarchy, name: Vec<u8>) -> Arc<Self> {
+        arc_nofail(Self::fresh(name, None, Vec::new().into_boxed_slice()))
     }
 
     /// A cgroup's state
     fn fresh(
-        ino: u64,
         name: Vec<u8>,
         parent: Option<&Arc<Cgroup>>,
         ancestors: alloc::boxed::Box<[Weak<Cgroup>]>,
@@ -159,9 +161,42 @@ impl Cgroup {
             dead: AtomicBool::new(false),
             subtree_control: AtomicU64::new(0),
             frozen: AtomicBool::new(false),
-            ino,
-            rev: AtomicU64::new(0),
+            kn: spin::Once::new(),
+            events_kn: spin::Once::new(),
+            subtree_tasks: AtomicU64::new(0),
         }
+    }
+
+    /// Attach this cgroup's directory `KNode` (once, at creation).
+    pub(crate) fn set_kn(&self, kn: Arc<KNode>) {
+        self.kn.call_once(|| kn);
+    }
+
+    /// This cgroup's directory `KNode` in the unified cgroup2 kernfs tree.
+    pub fn kn(&self) -> Arc<KNode> {
+        self.kn
+            .get()
+            .expect("cgroup: kernfs node not initialized")
+            .clone()
+    }
+
+    /// Attach this cgroup's `cgroup.events` attribute `KNode` (once, at creation).
+    pub(crate) fn set_events_kn(&self, kn: Arc<KNode>) {
+        self.events_kn.call_once(|| kn);
+    }
+
+    /// Notify pollers of this cgroup's `cgroup.events` file (Linux
+    /// `cgroup_file_notify(&cgrp->events_file)` -> `kernfs_notify`).
+    pub fn notify_events(&self) {
+        if let Some(kn) = self.events_kn.get() {
+            kn.notify();
+        }
+    }
+
+    /// True if this cgroup or any descendant has live tasks (Linux
+    /// `cgroup_is_populated`).
+    pub fn is_populated(&self) -> bool {
+        self.subtree_tasks.load(Ordering::Acquire) > 0
     }
 
     /// Get parent cgroup
@@ -191,31 +226,13 @@ impl Cgroup {
             return Err(KernelError::AlreadyExists);
         }
         children.insert(name, child);
-        self.inc_rev();
         Ok(())
     }
 
     /// Remove a child cgroup (under `CGROUP_MUTEX`)
     pub fn remove_child(&self, _hier: &mut CgroupHierarchy, name: &[u8]) -> Option<Arc<Cgroup>> {
         let mut children = self.children.write();
-        let c = children.remove(name);
-        if c.is_some() {
-            self.inc_rev();
-        }
-        c
-    }
-
-    /// The directory's revision (Linux kernfs dir.rev)
-    pub fn rev(&self) -> u64 {
-        self.rev.load(Ordering::Acquire)
-    }
-
-    /// An entry came or went (Linux kernfs_inc_rev): single writer under
-    /// `CGROUP_MUTEX` and the modified map's write lock, so plain load +
-    /// Release store without a locked RMW.
-    fn inc_rev(&self) {
-        let next = self.rev.load(Ordering::Relaxed).wrapping_add(1);
-        self.rev.store(next, Ordering::Release);
+        children.remove(name)
     }
 
     /// Get CSS for a controller (if enabled)
@@ -224,7 +241,6 @@ impl Cgroup {
     }
 
     /// Set CSS for a controller (under `CGROUP_MUTEX`).
-    /// Its files come with it (Linux css_populate_dir)
     pub fn set_css(
         &self,
         _hier: &mut CgroupHierarchy,
@@ -233,22 +249,16 @@ impl Cgroup {
     ) {
         let mut s = self.subsys.write();
         s.insert(controller, css);
-        self.inc_rev();
     }
 
-    /// Remove CSS for a controller (under `CGROUP_MUTEX`); its files go with it
-    /// (Linux css_clear_dir)
+    /// Remove CSS for a controller (under `CGROUP_MUTEX`).
     pub fn remove_css(
         &self,
         _hier: &mut CgroupHierarchy,
         controller: ControllerType,
     ) -> Option<Arc<CgroupSubsysState>> {
         let mut s = self.subsys.write();
-        let c = s.remove(&controller);
-        if c.is_some() {
-            self.inc_rev();
-        }
-        c
+        s.remove(&controller)
     }
 
     /// Get all enabled controllers for this cgroup
@@ -267,29 +277,91 @@ impl Cgroup {
             .collect()
     }
 
+    /// Update `subtree_tasks` on `self` and all ancestors by +1 (`inc = true`)
+    /// or -1 (`inc = false`), returning `(notify_self, ancestor_mask, overflow)`
+    /// for 0↔1 populated transitions without allocating.
+    fn update_populated_counts(&self, inc: bool) -> (bool, u64, bool) {
+        let step = |cg: &Cgroup| -> bool {
+            if inc {
+                cg.subtree_tasks.fetch_add(1, Ordering::AcqRel) == 0
+            } else {
+                cg.subtree_tasks.fetch_sub(1, Ordering::AcqRel) == 1
+            }
+        };
+        let notify_self = step(self);
+        let mut mask = 0u64;
+        let mut overflow = false;
+        for (i, a) in self.ancestors.iter().enumerate() {
+            if let Some(anc) = a.upgrade()
+                && step(&anc)
+            {
+                if i < 64 {
+                    mask |= 1u64 << i;
+                } else {
+                    overflow = true;
+                }
+            }
+        }
+        (notify_self, mask, overflow)
+    }
+
+    /// Fire `kernfs_notify` on `self` and any ancestors flagged by
+    /// [`Self::update_populated_counts`], called after releasing `self.tasks`.
+    fn flush_populated_notify(&self, notify_self: bool, mask: u64, overflow: bool) {
+        if notify_self {
+            self.notify_events();
+        }
+        if mask != 0 || overflow {
+            for (i, a) in self.ancestors.iter().enumerate() {
+                if ((i < 64 && (mask & (1u64 << i)) != 0) || (i >= 64 && overflow))
+                    && let Some(anc) = a.upgrade()
+                {
+                    anc.notify_events();
+                }
+            }
+        }
+    }
+
     /// Add task `t` to this cgroup, which becomes its `Task.cgroup`
     pub fn add_task(&self, t: &Task) {
-        let mut tasks = self.tasks.write();
-        if !t.cg_node.is_linked() {
-            // SAFETY: the task stays live while linked: it leaves when it
-            // exits (detach_task) or, at the latest, is freed (its Drop)
-            unsafe { tasks.push_back(t) };
+        let mut transition = None;
+        {
+            let mut tasks = self.tasks.write();
+            if !t.cg_node.is_linked() {
+                // SAFETY: the task stays live while linked: it leaves when it
+                // exits (detach_task) or, at the latest, is freed (its Drop)
+                unsafe { tasks.push_back(t) };
+                transition = Some(self.update_populated_counts(true));
+            }
+        }
+        if let Some((ns, mask, ov)) = transition {
+            self.flush_populated_notify(ns, mask, ov);
         }
     }
 
     /// Remove task `t`, whose `Task.cgroup` this is, from this cgroup
     pub fn remove_task(&self, t: &Task) {
-        let mut tasks = self.tasks.write();
-        if t.cg_node.is_linked() {
-            // SAFETY: a task's node is only ever on the list of the
-            // cgroup its `Task.cgroup` names, which the callers pass
-            unsafe { tasks.remove(t) };
+        let mut transition = None;
+        {
+            let mut tasks = self.tasks.write();
+            if t.cg_node.is_linked() {
+                // SAFETY: a task's node is only ever on the list of the
+                // cgroup its `Task.cgroup` names, which the callers pass
+                unsafe { tasks.remove(t) };
+                transition = Some(self.update_populated_counts(false));
+            }
+        }
+        if let Some((ns, mask, ov)) = transition {
+            self.flush_populated_notify(ns, mask, ov);
         }
     }
 
-    /// Get task count
-    pub fn nr_tasks(&self) -> u32 {
-        self.tasks.read().len() as u32
+    /// Simulate a populated count change in host unit tests (exercises the
+    /// exact same `update_populated_counts` + `flush_populated_notify` path).
+    #[cfg(test)]
+    pub(crate) fn test_bump_populated(&self, inc: bool) {
+        let (ns, mask, ov) = self.update_populated_counts(inc);
+        self.flush_populated_notify(ns, mask, ov);
     }
 
     /// Removed by rmdir (Linux cgroup_is_dead)
@@ -309,6 +381,21 @@ impl Cgroup {
                 continue;
             }
             v.extend(tasks.iter().map(|t| t.pid));
+            return v;
+        }
+    }
+
+    /// The member threads' TIDs (for attaching/detaching tasks when
+    /// `cgroup.subtree_control` enables/disables controllers on children).
+    pub fn task_tids(&self) -> Vec<Pid> {
+        loop {
+            let n = self.tasks.read().len();
+            let mut v = Vec::with_capacity(n);
+            let tasks = self.tasks.read();
+            if tasks.len() > n {
+                continue;
+            }
+            v.extend(tasks.iter().map(|t| t.tid() as Pid));
             return v;
         }
     }
@@ -355,9 +442,30 @@ impl Cgroup {
         self.frozen.load(Ordering::Acquire)
     }
 
-    /// Set frozen state (under CGROUP_MUTEX: cgroup.freeze writes)
+    /// Set frozen state (under CGROUP_MUTEX: cgroup.freeze writes) and notify
+    /// `cgroup.events` on every affected cgroup whose effective frozen state
+    /// changed (Linux `cgroup_freeze_task` -> `cgroup_file_notify`).
     pub fn set_frozen(&self, freeze: bool) {
-        self.frozen.store(freeze, Ordering::Release);
+        let prev = self.frozen.swap(freeze, Ordering::AcqRel);
+        if prev == freeze {
+            return;
+        }
+        let ancestor_frozen = self.ancestors.iter().any(|a| {
+            a.upgrade()
+                .is_some_and(|p| p.frozen.load(Ordering::Acquire))
+        });
+        if ancestor_frozen {
+            return;
+        }
+        self.notify_events();
+        let mut stack = self.children();
+        while let Some(child) = stack.pop() {
+            if child.self_frozen() {
+                continue;
+            }
+            child.notify_events();
+            stack.extend(child.children());
+        }
     }
 
     /// The full path of this cgroup, its names' bytes as they are
@@ -484,21 +592,12 @@ impl CgroupSubsysState {
     }
 }
 
-/// Hierarchy-wide state protected by [`CGROUP_MUTEX`] (Linux `cgroup_mutex`).
-pub struct CgroupHierarchy {
-    next_ino: u64,
-}
+/// Hierarchy-wide token protected by [`CGROUP_MUTEX`] (Linux `cgroup_mutex`).
+pub struct CgroupHierarchy;
 
 impl CgroupHierarchy {
     const fn new() -> Self {
-        Self { next_ino: 1 }
-    }
-
-    /// Allocate a new cgroupfs inode number under `CGROUP_MUTEX`
-    pub fn alloc_ino(&mut self) -> u64 {
-        let ino = self.next_ino;
-        self.next_ino = self.next_ino.wrapping_add(1);
-        ino
+        Self
     }
 }
 
@@ -509,6 +608,10 @@ impl CgroupHierarchy {
 pub struct CgroupRoot {
     /// Root cgroup of the hierarchy (set once at early boot)
     root_cgrp: spin::Once<Arc<Cgroup>>,
+    /// Shared kernfs hierarchy root for cgroup2 (Linux `cgrp_dfl_root.kf_root`)
+    kf_root: spin::Once<Arc<KernfsRoot>>,
+    /// Hierarchy mount option flags (Linux `cgrp_dfl_root.flags`)
+    flags: AtomicU32,
 }
 
 impl CgroupRoot {
@@ -516,6 +619,8 @@ impl CgroupRoot {
     pub const fn new() -> Self {
         Self {
             root_cgrp: spin::Once::new(),
+            kf_root: spin::Once::new(),
+            flags: AtomicU32::new(0),
         }
     }
 
@@ -527,6 +632,26 @@ impl CgroupRoot {
     /// Set the root cgroup (once at early boot)
     pub fn set_root_cgroup(&self, cg: Arc<Cgroup>) {
         self.root_cgrp.call_once(|| cg);
+    }
+
+    /// Get the shared kernfs root for cgroup2 (lock-free after boot init)
+    pub fn kernfs_root(&self) -> Option<Arc<KernfsRoot>> {
+        self.kf_root.get().cloned()
+    }
+
+    /// Set the shared kernfs root (once at early boot)
+    pub fn set_kernfs_root(&self, kf_root: Arc<KernfsRoot>) {
+        self.kf_root.call_once(|| kf_root);
+    }
+
+    /// Current cgroup2 hierarchy mount option flags
+    pub fn flags(&self) -> u32 {
+        self.flags.load(Ordering::Acquire)
+    }
+
+    /// Update cgroup2 hierarchy mount option flags
+    pub fn set_flags(&self, flags: u32) {
+        self.flags.store(flags, Ordering::Release);
     }
 
     /// A controller's operations (Linux cgroup_subsys[]: a static table)
@@ -579,19 +704,30 @@ pub fn remove_task_cgroup(t: &Task) -> Option<Arc<Cgroup>> {
     t.cgroup.lock().take()
 }
 
-/// The default hierarchy's root cgroup (Linux cgroup_init_early:
-/// init_cgroup_root of cgrp_dfl_root, which the initial cgroup
-/// namespace points at), once at boot before anything reaches a cgroup;
-/// every cgroup2 mount shows this one hierarchy
+/// The default hierarchy's root cgroup and shared kernfs root (Linux
+/// `cgroup_init_early`: `init_cgroup_root` of `cgrp_dfl_root`, which the
+/// initial cgroup namespace points at), once at boot before anything reaches a
+/// cgroup; every cgroup2 mount shows this one hierarchy.
 pub fn cgroup_init_early() {
     let root = CGROUP_ROOT.clone();
     let mut hier = CGROUP_MUTEX.lock();
-    root.set_root_cgroup(Cgroup::new_root(&mut hier, Vec::new()));
+    if root.root_cgroup().is_some() {
+        return;
+    }
+    let root_cg = Cgroup::new_root(&mut hier, Vec::new());
+    let kf_root = KernfsRoot::new_with_priv(
+        Some(&cgroupfs::CGROUP_SYSCALL_OPS),
+        arc_nofail(cgroupfs::CgDirPriv::new(&root_cg)),
+    );
+    root_cg.set_kn(kf_root.kn.clone());
+    cgroupfs::populate_core_files(&root_cg).expect("cgroup: root core files");
+    root.set_kernfs_root(kf_root);
+    root.set_root_cgroup(root_cg);
 }
 
-/// The controllers' states in the root cgroup (Linux cgroup_init:
-/// cgroup_init_subsys for each), once at boot after
-/// [`cgroup_init_early`]
+/// The controllers' states and root control files in the root cgroup (Linux
+/// `cgroup_init`: `cgroup_init_subsys` for each), once at boot after
+/// [`cgroup_init_early`].
 pub fn cgroup_init() {
     let root = CGROUP_ROOT.clone();
     let root_cg = root
@@ -599,8 +735,11 @@ pub fn cgroup_init() {
         .expect("cgroup: cgroup_init_early runs first");
     let mut hier = CGROUP_MUTEX.lock();
 
-    // Initialize CSS for root cgroup for each controller
+    // Initialize CSS and kernfs control files for root cgroup for each controller
     for controller in root.registered_controllers() {
+        if root_cg.css(controller).is_some() {
+            continue;
+        }
         if let Some(ops) = root.get_controller(controller)
             && let Ok(private) = ops.css_alloc(None)
             && let Ok(css) = CgroupSubsysState::new(&root_cg, Some(private))
@@ -609,6 +748,7 @@ pub fn cgroup_init() {
                 crate::mm::memcontrol::bind_cgroup(&css, &root_cg);
             }
             root_cg.set_css(&mut hier, controller, css);
+            let _ = cgroupfs::populate_subsys_files(&root_cg, controller);
         }
     }
 }
@@ -750,10 +890,16 @@ pub fn thread_group(pid: Pid) -> Result<Vec<crate::task::tasklist::TaskRef>, Ker
     }))
 }
 
-/// Create a child cgroup (Linux cgroup_mkdir: EINVAL for a name with a
-/// newline, which would break /proc/<pid>/cgroup; ENODEV in a removed
-/// parent)
-pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, KernelError> {
+/// Create a child cgroup with permissions `mode` (Linux `cgroup_mkdir`: EINVAL
+/// for a name with a newline, which would break `/proc/<pid>/cgroup`; ENODEV
+/// in a removed parent). Allocates the cgroup, its kernfs directory `KNode`,
+/// core control files, and enabled controller CSSs + files, unwinding cleanly
+/// on any allocation failure.
+pub fn cgroup_mkdir_mode(
+    parent: &Arc<Cgroup>,
+    name: &[u8],
+    mode: u16,
+) -> Result<Arc<Cgroup>, KernelError> {
     if name.contains(&b'\n') {
         return Err(KernelError::InvalidArgument);
     }
@@ -768,34 +914,38 @@ pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, Ke
         return Err(KernelError::AlreadyExists);
     }
 
-    // Create new cgroup
+    // Create new cgroup and its kernfs directory node
     let new_cg = Cgroup::new(&mut hier, Vec::from(name), Some(parent))?;
+    let priv_data: Arc<dyn core::any::Any + Send + Sync> =
+        try_arc(cgroupfs::CgDirPriv::new(&new_cg))?;
+    let child_kn = parent.kn().create_dir_priv(name, mode, priv_data)?;
+    new_cg.set_kn(child_kn.clone());
 
-    // Initialize CSS for controllers enabled in parent's subtree_control.
-    // Track created CSSs so any partial failure unwinds via `css_free`
-    // (preventing permanent `MEMCG_TABLE` slot leaks).
+    // Populate core files and enabled controller CSS + files. Track created
+    // CSSs so any partial failure unwinds via `css_free` and `child_kn.remove()`
+    // (preventing permanent `MEMCG_TABLE` slot leaks or stray kernfs nodes).
     let mut created: Vec<(&'static dyn CgroupSubsysOps, Arc<CgroupSubsysState>)> = Vec::new();
     let res: Result<(), KernelError> = (|| {
+        cgroupfs::populate_core_files(&new_cg)?;
         for controller in root.registered_controllers() {
             if parent.subtree_control_enabled(controller)
                 && let Some(ops) = root.get_controller(controller)
             {
                 let parent_css = parent.css(controller);
                 let private = ops.css_alloc(parent_css.as_ref())?;
-                let css = match CgroupSubsysState::new(&new_cg, Some(private)) {
-                    Ok(c) => c,
-                    Err(e) => return Err(e),
-                };
+                let css = CgroupSubsysState::new(&new_cg, Some(private))?;
                 if controller == ControllerType::Memory {
                     crate::mm::memcontrol::bind_cgroup(&css, &new_cg);
                 }
                 new_cg.set_css(&mut hier, controller, css.clone());
                 created.push((ops, css));
+                cgroupfs::populate_subsys_files(&new_cg, controller)?;
             }
         }
         parent.add_child(&mut hier, new_cg.clone())
     })();
     if let Err(e) = res {
+        child_kn.remove();
         for (ops, css) in created.into_iter().rev() {
             ops.css_free(&css);
         }
@@ -805,12 +955,27 @@ pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, Ke
     Ok(new_cg)
 }
 
-/// Remove a cgroup (Linux cgroup_destroy_locked, under cgroup_mutex):
-/// EBUSY while it has tasks or children, else it is dead from here on,
-/// so no attach or CLONE_INTO_CGROUP can join it after the check
-pub fn cgroup_rmdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<(), KernelError> {
+/// Create a child cgroup with default mode `0o755` (for host unit tests).
+#[cfg(test)]
+pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, KernelError> {
+    cgroup_mkdir_mode(parent, name, 0o755)
+}
+
+/// Destroy the cgroup owning directory `kn` (Linux `cgroup_rmdir` /
+/// `cgroup_destroy_locked`, under `CGROUP_MUTEX`). When `break_active` is true
+/// (called via `kernfs::SyscallOps::rmdir`, which holds an active ref on `kn`),
+/// breaks active protection before locking `CGROUP_MUTEX` so `kn.remove()` can
+/// drain cleanly without self-deadlocking.
+pub(crate) fn cgroup_destroy_kn(kn: &Arc<KNode>, break_active: bool) -> Result<(), KernelError> {
+    let _brk = break_active.then(|| kn.break_active_protection());
     let mut hier = CGROUP_MUTEX.lock();
-    let child = parent.lookup_child(name).ok_or(KernelError::NotFound)?;
+    if kn.removed() {
+        return Err(KernelError::NoDevice);
+    }
+    let child = cgroupfs::cgroup_of_kn(kn)
+        .filter(|c| !c.is_dead())
+        .ok_or(KernelError::NoDevice)?;
+    let parent = child.parent().ok_or(KernelError::Busy)?;
 
     // Check if empty
     if !child.is_empty() {
@@ -828,10 +993,24 @@ pub fn cgroup_rmdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<(), KernelError
         }
     }
 
-    // Remove from parent
-    parent.remove_child(&mut hier, name);
+    // Remove from parent hierarchy and unlink kernfs subtree (safe under
+    // CGROUP_MUTEX: every cgroupfs store breaks active protection before
+    // taking CGROUP_MUTEX, and no show takes CGROUP_MUTEX).
+    parent.remove_child(&mut hier, &child.name);
+    kn.remove();
 
     Ok(())
+}
+
+/// Remove a child cgroup by name (for host unit tests not holding a kernfs
+/// active reference).
+#[cfg(test)]
+pub fn cgroup_rmdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<(), KernelError> {
+    let child_kn = {
+        let _hier = CGROUP_MUTEX.lock();
+        parent.lookup_child(name).ok_or(KernelError::NotFound)?.kn()
+    };
+    cgroup_destroy_kn(&child_kn, false)
 }
 
 // ============================================================================

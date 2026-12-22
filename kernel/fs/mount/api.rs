@@ -10,14 +10,19 @@ use crate::fs::superblock::SbActive;
 
 use super::*;
 
-/// Create a detached anonymous mount of `sb` for `fsmount(2)` (Linux
+/// Create a detached anonymous mount of `sb` rooted at `root` (or
+/// `sb.s_op.mount_root(&sb)` if `None`) for `fsmount(2)` (Linux
 /// `vfs_create_mount` + anonymous mount namespace before `move_mount`).
 pub fn create_detached_mount(
     sb: SbActive,
+    root: Option<DentryRef>,
     mnt_flags: u32,
     devname: crate::fs::name::FileName,
 ) -> Result<MountRef, KernelError> {
-    let root = sb.get_root().ok_or(KernelError::InvalidArgument)?;
+    let root = match root {
+        Some(r) => r,
+        None => sb.s_op.mount_root(&sb)?,
+    };
     let mount = Mount::alloc(sb, root, mnt_flags, devname)?;
     mount.set_detached(true);
     Ok(mount)

@@ -557,19 +557,24 @@ VFS locks (detailed order):
                    address)
         ↓
     cgroup::CGROUP_MUTEX (sync::Mutex<CgroupHierarchy>; Linux cgroup_mutex:
-                         cgroupfs mkdir/rmdir/control writes under the
-                         directory's i_rwsem; CLONE_INTO_CGROUP fork holds
-                         it across TASKLIST insert)
+                         cgroupfs mkdir/rmdir under directory i_rwsem via
+                         kernfs::SyscallOps, and cgroupfs attribute store_node
+                         under OpenAttr.buf after breaking kernfs active
+                         protection; above CGROUP_THREADGROUP_RWSEM,
+                         Cgroup.{children, subsys}, kernfs::KERNFS_RWSEM,
+                         KNode.children, and TASKLIST)
         ↓
     cgroup::CGROUP_THREADGROUP_RWSEM (sync::RwSem; Linux
                          cgroup_threadgroup_rwsem: read by fork from
                          admission to post_fork, write by cgroup.procs
-                         migration; no spin lock held across it)
+                         migration and subtree_control child attach/detach;
+                         never held across KNode::remove; no spin lock held
+                         across it)
         ↓
     Cgroup.{children, subsys} (sync::RwSem, per cgroup; written under
-                         CGROUP_MUTEX; read by cgroupfs lookup/readdir
-                         under i_rwsem, fork, exit, and migration before
-                         Task.cgroup; one at a time, never under spinlock)
+                         CGROUP_MUTEX; read by cgroupfs show() callbacks,
+                         fork, exit, and migration before Task.cgroup; one
+                         at a time, never under spinlock)
         ↓
     mount::NAMESPACE_SEM (sync::RwSem; Linux namespace_sem: write for
                    attach, umount, namespace copy, open_tree clone,
@@ -3703,21 +3708,16 @@ what its d_revalidate compares, read under the lock the lookup holds:
 vfat's directory version (`Inode.i_version`, Linux i_version: bumped
 by an entry's add or removal under the directory's i_rwsem held for
 writing; the lookup holds it shared); kernfs's directory revision
-(`KNode.rev`, Linux dir.rev: bumped as a child is linked or unlinked
-under KERNFS_RWSEM write and the directory's `children` lock held for
-writing; the lookup reads it with the find under that lock held for
-reading); cgroupfs's (`Cgroup.rev`: bumped under the `children` or
-`subsys` lock held for writing as a child or a controller's files come
-or go; the lookup reads it, Acquire, before it looks, so a change after
-the read leaves the stamp stale). A positive cgroupfs dentry is
-checked in ref mode only (kernfs_dop_revalidate's active, parent and
-name checks: `still_there`): the cgroup's `dead` flag, the parent's
-`children` and the cgroup's `subsys` each taken for reading, alone. Asked by an RCU walk (`LookupBits::RCU`,
-Linux LOOKUP_RCU; and a permission check's MAY_NOT_BLOCK) the dentry,
-directory and inode are borrowed under the guard with no reference and may be
-torn down already: the answer may read only fields with no drop glue
-and take nothing that sleeps, else it is ECHILD; kernfs, cgroupfs and
-vfat (Linux kernfs_dop_revalidate, vfat_revalidate_ci) always are. procfs
+(`KNode.rev`, Linux dir.rev, used by both sysfs and cgroup2: bumped as
+a child is linked or unlinked under KERNFS_RWSEM write and the
+directory's `children` lock held for writing; the lookup reads it with
+the find under that lock held for reading). Asked by an RCU walk
+(`LookupBits::RCU`, Linux LOOKUP_RCU; and a permission check's
+MAY_NOT_BLOCK) the dentry, directory and inode are borrowed under the
+guard with no reference and may be torn down already: the answer may
+read only fields with no drop glue and take nothing that sleeps, else
+it is ECHILD; kernfs (sysfs and cgroup2) and vfat (Linux
+kernfs_dop_revalidate, vfat_revalidate_ci) always are. procfs
 answers directly from `ProcfsInodeData` (`Inode::data::<ProcfsInodeData>()`, Linux proc_inode's pid
 put by ->free_inode: set before the inode is visible, dropped by
 `i_callback` a grace period after the teardown): the task through its
@@ -3910,17 +3910,39 @@ like tracefs's. Its bool and u32 files read and write their values
 lock, as Linux reads and writes the plain variables; the allocators
 read the knobs lock-free.
 
-#### kernfs / sysfs (fs/filesystems/kernfs/, fs/filesystems/kernfs/sysfs.rs; Linux fs/kernfs)
+#### kernfs / sysfs / cgroup2 (fs/filesystems/kernfs/, cgroup/cgroupfs.rs; Linux fs/kernfs)
 
 | Lock | Type | Order / rule |
 |------|------|--------------|
-| `kernfs::KERNFS_RWSEM` | sync::RwSem (Linux kernfs_rwsem) | write: add, remove, rename a node; read: symlink target paths. Taken by subsystems registering objects (in thread context, under their own locks such as RTNL), never under a VFS lock, never across show()/store() |
-| `KNode.children` | sync::RwSem (Linux keeps a directory's rbtree under kernfs_rwsem) | inside KERNFS_RWSEM: alone (lookup, readdir under the walk's i_rwsem; getattr's link count) or under KERNFS_RWSEM for changes; thread context, never under a spin lock |
-| `KNode.parent` | spin RwLock, leaf | set when the node is linked, cleared when unlinked (KERNFS_RWSEM write); `KNode.name` is a leaf `SpinRwLock<Arc<[u8]>>` updated only during `rename_ns` under `KERNFS_RWSEM` (write) -> `parent.children` (write); `KNode.ns` is an `AtomicU64` |
-| `KNode.iattr` | spin Mutex, leaf (Linux kernfs_iattr_rwsem) | written by chmod/chown/utimes under the inode's i_rwsem; read (copied out) when lookup builds an inode, under the parent's i_rwsem |
-| `AttrNode.ops`, `BinNode.ops` | spin RwLock, leaf | read (clone) under an active reference by show()/store(); cleared by `KNode::remove` after the drain, with no lock held, the operations dropped after it is released (a removed node kept by a dentry or open file pins nothing) |
-| `OpenAttr.buf` | sync::Mutex (Linux kernfs_open_file.mutex), per open file | held across show()/store(), which take subsystem locks, and across a read's copy to the caller (may fault: -> mmap_lock; no active reference held then, Linux seq_read_iter under m->lock); a write copies its data in before taking it; under f_pos_lock for read/write |
-| `SB_LOCK` (sget) | spin Mutex (under it only `SuperBlock.s_fs_info` read by a test (RCU guard) or set by a set (an atomic exchange), `UNNAMED_DEV_IDA` (IrqSpinlock leaf, its bitmap grown GFP_ATOMIC), and the SB_DEAD wakeup's `var_waitqueue` lock) | a network namespace's sysfs superblock, and the default cgroup hierarchy's cgroup2 one (cgroupfs `CgSuper`, shared by every cgroup2 mount), is found in its type's `fs_supers` by `sget` (Linux kernfs_get_tree: kernfs_test_super on the kernfs root and namespace), its test reading `SuperBlock.s_fs_info` under the lock; the match is then taken by `grab_super` with the lock released |
+| `kernfs::KERNFS_RWSEM` | sync::RwSem (Linux kernfs_rwsem) | write: add, remove (deactivation and unlink phases; dropped across active-ref drain), rename a node; read: symlink target paths. Private to `kernfs/mod.rs`; only ever nests `KNode.children`, `KNode.parent`, and `KNode.name`. Taken under subsystem locks (such as `RTNL`, `Device.lock`, `Disk.open_mutex`, or `CGROUP_MUTEX` from cgroup2 `mkdir`/`rmdir`/`subtree_control`), never across `show()`/`store()` |
+| `KNode.children` | sync::RwSem (Linux keeps a directory's rbtree under kernfs_rwsem) | inside `KERNFS_RWSEM`: alone (lookup, readdir under the walk's `i_rwsem`; getattr's link count) or under `KERNFS_RWSEM` for changes; thread context, never under a spin lock |
+| `KNode.parent` | spin RwLock, leaf | set when the node is linked, cleared when unlinked (`KERNFS_RWSEM` write); `KNode.name` is a leaf `SpinRwLock<Arc<[u8]>>` updated only during `rename_ns` under `KERNFS_RWSEM` (write) -> `parent.children` (write); `KNode.ns` is an `AtomicU64`; `KNode.priv_data` is immutable after node creation |
+| `KNode.iattr` | spin Mutex, leaf (Linux kernfs_iattr_rwsem) | written by chmod/chown/utimes under the inode's `i_rwsem`; read (copied out) when lookup builds an inode, under the parent's `i_rwsem` |
+| `AttrNode.ops`, `BinNode.ops` | spin RwLock, leaf | read (clone) under an active reference by `show()`/`store()`; cleared by `KNode::remove` after the drain, with no lock held, the operations dropped after it is released (a removed node kept by a dentry or open file pins nothing) |
+| `OpenAttr.buf` | sync::Mutex (Linux kernfs_open_file.mutex), per open file | held across `show()`/`store_node()`, which take subsystem locks (e.g. `CGROUP_MUTEX`), and across a read's copy to the caller (may fault: -> `mmap_lock`; no active reference held then, Linux `seq_read_iter` under `m->lock`); a write copies its data in before taking it; under `f_pos_lock` for read/write |
+| `SB_LOCK` (sget) | spin Mutex (under it only `SuperBlock.s_fs_info` read by a test (RCU guard) or set by a set (an atomic exchange), `UNNAMED_DEV_IDA` (IrqSpinlock leaf, its bitmap grown GFP_ATOMIC), and the SB_DEAD wakeup's `var_waitqueue` lock) | a network namespace's sysfs superblock and the unified cgroup2 superblock are both found in their type's `fs_supers` by `kernfs_get_tree` (`sget` keyed on `KfSuper { root: Arc<KernfsRoot>, ns }`), its test reading `SuperBlock.s_fs_info` under the lock; `kernfs_node_dentry` (for `CgroupNamespace` sub-node `Mount.root`) runs in `SuperOps::mount_root` *after* `s_umount` is released so `i_rwsem` never nests under `s_umount` |
+
+**cgroup2 ↔ kernfs locking and active-protection protocol** (`cgroup/mod.rs`,
+`cgroup/cgroupfs.rs`):
+- Lock order: `File.f_pos_lock` → `OpenAttr.buf` / `Inode.i_rwsem` →
+  `CGROUP_MUTEX` → { `CGROUP_THREADGROUP_RWSEM`, `Cgroup.{children, subsys}`,
+  `KERNFS_RWSEM` → `KNode.children` }.
+- `show()` callbacks on cgroup2 files run under `KNode::get_active()` and
+  **never** acquire `CGROUP_MUTEX`, so `KNode::remove` draining them under
+  `CGROUP_MUTEX` cannot deadlock.
+- `store_node()` callbacks on cgroup2 files (`ControlAttr`, `SubsysAttr`) and
+  `CgroupSyscallOps::rmdir()` break kernfs active protection
+  (`KNode::break_active_protection`, Linux `cgroup_kn_lock_live`) **before**
+  acquiring `CGROUP_MUTEX`, re-check `kn.removed()` and `!cg.is_dead()` under
+  `CGROUP_MUTEX`, and drop `CGROUP_MUTEX` before unbreaking active protection.
+  This guarantees `KNode::remove()` (called under `CGROUP_MUTEX` from `rmdir`
+  and `cgroup.subtree_control` controller teardown) never blocks on a thread
+  waiting for `CGROUP_MUTEX`.
+- `cgroup.events` notifications (`Cgroup::notify_events` -> `KNode::notify`)
+  read the lock-free `Cgroup.events_kn: spin::Once<Arc<KNode>>` and call
+  `WaitQueue::wake_all()` after releasing `Cgroup.tasks` (in `add_task` /
+  `remove_task`) or under `CGROUP_MUTEX` (in `set_frozen`), never taking
+  `KERNFS_RWSEM` or `KNode.children`.
 
 Device model (base/): `Device.lock` (sync::Mutex, Linux device_lock)
 guards the device's "dead" flag, set first by `del` (a dead device is
@@ -3979,8 +4001,9 @@ held (Linux the same, in netdev_run_todo): no holder of a net device
 reference takes a device's lock (its attributes hold it weakly).
 Block devices: a disk's partitions are registered and removed (their
 sysfs entries, devtmpfs nodes, uevents) under the disk's `open_mutex`:
-`Disk.open_mutex` -> KERNFS_RWSEM -> devtmpfs root i_rwsem. Their
-attributes read the block device without it.
+`Disk.open_mutex` -> `{KERNFS_RWSEM, devtmpfs root i_rwsem}` (taken
+sequentially, never nested). Their attributes read the block device
+without it.
 
 uevents (base/uevent.rs) broadcast under `ns::net::NET_NAMESPACE_LIST`
 (sleeping `sync::RwSem`, Linux net_namespace_list under net_rwsem: read
@@ -4001,13 +4024,13 @@ show()/store() run under an active reference (`KNode::get_active`),
 not a lock. `KNode::remove` deactivates the subtree and sleeps until
 active references drain (Linux kernfs_drain), with no lock held: a
 caller must not hold a lock that a show()/store() of the removed nodes
-takes (Linux lockdep's kernfs active "lock"). The one attribute whose
-store removes its own device, a SCSI device's `delete`, gives its active
-reference up first (`break_active_protection`, Linux
-sysfs_break_active_protection), then takes `ScsiHostDev.scan`, which a
-removal holds while it drains the reference. It breaks the protection of
-the device it was called for, which needs no memory, and fails with
-ENODEV, no lock taken, if the attribute is already gone.
+takes (Linux lockdep's kernfs active "lock"). Attributes whose store
+acquires a lock held across `KNode::remove` — a SCSI device's `delete`
+(`ScsiHostDev.scan`) and cgroup2's writable control/controller files
+(`CGROUP_MUTEX`, via `Attr::store_node`) — give up their active
+reference first (`break_active_protection`, Linux
+`sysfs_break_active_protection` / `cgroup_kn_lock_live`), then take the
+subsystem lock and fail with `ENODEV` if the node was already removed.
 
 #### Mount Namespace & Mount Objects
 
@@ -4539,7 +4562,7 @@ Does not acquire `s_vfs_rename_mutex` - only the directory's `i_rwsem`.
 Linux holds the directory's `i_rwsem` shared across `iterate_shared` and
 `filldir64` copies each record straight to user memory. hk file systems
 emit entries while holding locks (ramfs `RamfsInodeData.children`
-read lock, a sleeping RwSem; procfs and cgroupfs emit unlocked), so
+read lock, a sleeping RwSem; procfs and kernfs emit unlocked), so
 user memory must
 not be touched from the emit callback (a fault could sleep under a
 spinlock). `sys_getdents64` holds the directory's `i_rwsem` shared

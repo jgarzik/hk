@@ -10,19 +10,21 @@ use alloc::sync::Arc;
 use spin::Once;
 
 use crate::fs::KernelError;
-use crate::fs::dentry::Dentry;
-use crate::fs::filesystems::kernfs::{self, KNode};
+use crate::fs::filesystems::kernfs::{self, KNode, KernfsRoot};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
-use crate::util::kalloc::try_arc;
 
 /// Linux SYSFS_MAGIC
 pub const SYSFS_MAGIC: u64 = 0x6265_6572;
 
-static ROOT: Once<Arc<KNode>> = Once::new();
+static ROOT: Once<Arc<KernfsRoot>> = Once::new();
+
+fn kernfs_root() -> &'static Arc<KernfsRoot> {
+    ROOT.call_once(|| KernfsRoot::new(None))
+}
 
 /// The root of /sys
 pub fn root() -> &'static Arc<KNode> {
-    ROOT.call_once(KNode::new_root)
+    &kernfs_root().kn
 }
 
 /// Top-level directory `name`, made on first use (Linux
@@ -52,13 +54,6 @@ impl SuperOps for SysfsSops {
 
 static SYSFS_SOPS: SysfsSops = SysfsSops;
 
-/// The network namespace a sysfs superblock shows (Linux
-/// kernfs_test_super's info->ns)
-fn sb_ns(sb: &SuperBlock) -> Option<u64> {
-    let g = crate::sync::rcu::read_lock();
-    sb.fs_info_rcu::<kernfs::vfs::KfSuper>(&g).map(|k| k.ns)
-}
-
 /// The namespace's superblock, shared by its mounts (Linux
 /// kernfs_get_tree: sget_fc with kernfs_test_super and
 /// kernfs_set_super, then kernfs_fill_super if new)
@@ -66,38 +61,14 @@ fn mount(
     fc: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<crate::fs::superblock::SbLocked, KernelError> {
     let ns = crate::net::current_net_ns().id;
-    let info = crate::fs::superblock::FsInfo::new(try_arc(kernfs::vfs::KfSuper { ns })?)?;
-    let sb =
-        crate::fs::superblock::sget(fc, &SYSFS_SOPS, Some(&|sb| sb_ns(sb) == Some(ns)), &|sb| {
-            // Linux kernfs_set_super
-            sb.set_fs_info(info.clone());
-            crate::fs::superblock::set_anon_super(sb)
-        })?;
-    if !sb.has_root() {
-        // Linux kernfs_fill_super: sb->s_d_op = &kernfs_dops
-        sb.set_d_op(&kernfs::vfs::KERNFS_DOPS);
-        let ri = kernfs::vfs::inode(&sb, root())?;
-        sb.set_root(crate::fs::DentryRef::new(Dentry::new_root(
-            ri,
-            Arc::downgrade(&sb),
-        ))?);
-        sb.set_active();
-    }
-    Ok(sb)
-}
-
-/// sysfs's kill_sb (Linux sysfs_kill_sb -> kernfs_kill_sb:
-/// kill_anon_super, then the kernfs info freed)
-fn sysfs_kill_sb(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
-    crate::fs::superblock::kill_anon_super(sb, g);
-    sb.kill_fs_info();
+    kernfs::vfs::kernfs_get_tree(fc, &SYSFS_SOPS, kernfs_root(), ns)
 }
 
 pub static SYSFS_TYPE: FileSystemType = FileSystemType {
     name: "sysfs",
     fs_flags: fs_flags::FS_PSEUDO | fs_flags::FS_USERNS_MOUNT_RESTRICTED,
     mount,
-    kill_sb: sysfs_kill_sb,
+    kill_sb: kernfs::vfs::kernfs_kill_sb,
     owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),

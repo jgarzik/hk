@@ -94,6 +94,13 @@ pub trait SuperOps: Send + Sync {
         let _ = root;
         None
     }
+
+    /// Root dentry for a new mount of this superblock (Linux `fc->root`, e.g.
+    /// `cgroup_do_mount` returning `kernfs_node_dentry` for a non-root cgroup
+    /// namespace). Called after `s_umount` is released. Default: `sb.get_root()`.
+    fn mount_root(&self, sb: &Arc<SuperBlock>) -> Result<DentryRef, KernelError> {
+        sb.get_root().ok_or(KernelError::InvalidArgument)
+    }
 }
 
 /// Linux vfs_parse_sb_flag: generic words every filesystem takes in its

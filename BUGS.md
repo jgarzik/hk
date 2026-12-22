@@ -63,15 +63,12 @@ infallible, so each one is investigated, not written off.
 
 **Location**: `cgroup/mod.rs`, `cgroup/cgroupfs.rs`
 
-Enabling a controller in cgroup.subtree_control creates its state only
-for cgroups made afterwards (Linux cgroup_apply_control creates it for
-the existing children and migrates their tasks), and disabling it
-removes nothing. A task in a cgroup without a controller is charged
-nowhere; Linux charges the nearest ancestor that has it (the effective
-css). The no-internal-processes rule (EBUSY when enabling in a cgroup
-with tasks) is not enforced. A pids charge goes back when the task
-exits; Linux keeps a zombie charged until it is reaped (pids_release
-from release_task).
+A task in a cgroup without a controller is charged nowhere for non-memory
+controllers; Linux charges the nearest ancestor that has it (the effective
+css; memory uses effective css). The no-internal-processes rule (EBUSY when
+enabling in a cgroup with tasks) is not enforced. A pids charge goes back
+when the task exits; Linux keeps a zombie charged until it is reaped
+(pids_release from release_task).
 
 Memory charging and cgroup OOM enforcement are implemented for user
 pages (`cgroup/memory.rs` + `mm/fault.rs` + `mm/oom_kill.rs`). CPU
@@ -608,11 +605,13 @@ hub6, where Linux moves the port (uart_change_port).
 Accepted without effect: MS_SILENT, MS_MANDLOCK, MS_POSIXACL,
 MS_I_VERSION, MS_LAZYTIME. Mount options are
 parsed by vfat (Linux's set; long names UTF-16 in UTF-8, iso8859-1 or
-cp437 only), ramfs (mode=), tmpfs and devtmpfs (see "tmpfs gaps") and
+cp437 only), ramfs (mode=), tmpfs and devtmpfs (see "tmpfs gaps"),
 procfs (hidepid=, gid=, subset=pid; devtmpfs drops a new mount's after
-parsing them, as Linux 6.15+); cgroupfs ignores its own, and only
-procfs, tmpfs and devtmpfs apply options on a remount or show them in
-/proc/mounts.
+parsing them, as Linux 6.15+), and cgroupfs (nsdelegate, favordynmods,
+nofavordynmods, memory_localevents, memory_recursiveprot,
+memory_hugetlb_accounting, pids_localevents; stored and shown in
+/proc/mounts and updated on remount, though their behavioral effects
+are not yet enforced).
 A mount names its namespace by id (`Mount::mnt_ns`; Linux
 mnt->mnt_ns points to it), so a namespace keeps no mount count:
 NS_MNT_GET_INFO's nr_mounts is a walk of its tree under NAMESPACE_SEM
@@ -1185,8 +1184,8 @@ Designs that grew one commit at a time. Tag = roadmap phase
   nothing (the other events have no fsnotify hooks in the VFS
   operations); rename has no
   IN_MOVED_FROM/IN_MOVED_TO cookie pairing (Linux fsnotify_get_cookie).
-- **Copied helpers** (J, or as touched): `current_time` in cgroupfs,
-  perm, procfs and ramfs, `current_time_secs` in ipc msg/sem/shm;
+- **Copied helpers** (J, or as touched): `current_time` in perm, procfs
+  and ramfs, `current_time_secs` in ipc msg/sem/shm;
   user-timespec readers each validating (futex `read_user_timeout`,
   poll `read_ts`, mqueue, posix_timer...; Linux get_timespec64); Timespec
   types `time::Timespec`, `LinuxTimespec` (time_syscall), `SemTimespec`

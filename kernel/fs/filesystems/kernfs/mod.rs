@@ -78,6 +78,81 @@ pub trait Attr: Send + Sync {
         let _ = data;
         Err(KernelError::Io)
     }
+
+    /// Consume one write with access to the owning `KNode` (for callbacks that
+    /// must break active protection before acquiring a subsystem lock such as
+    /// `CGROUP_MUTEX`, matching Linux `cgroup_kn_lock_live`). Defaults to
+    /// [`Attr::store`].
+    fn store_node(&self, _kn: &KNode, data: &[u8]) -> Result<usize, KernelError> {
+        self.store(data)
+    }
+}
+
+/// Syscall operations on a kernfs hierarchy (Linux `struct kernfs_syscall_ops`).
+///
+/// Attached to a [`KernfsRoot`]: sysfs has none (`mkdir`/`rmdir` return
+/// `EPERM`), while cgroup2 provides `mkdir`/`rmdir` (and option handling).
+pub trait SyscallOps: Send + Sync {
+    /// Create a child directory under `parent` (Linux `mkdir`).
+    fn mkdir(&self, parent: &Arc<KNode>, name: &[u8], mode: u16) -> Result<(), KernelError> {
+        let _ = (parent, name, mode);
+        Err(KernelError::NotPermitted)
+    }
+
+    /// Remove directory `kn` (Linux `rmdir`). Called with an active reference
+    /// held on `kn`; implementations that call `kn.remove()` must break active
+    /// protection first.
+    fn rmdir(&self, kn: &Arc<KNode>) -> Result<(), KernelError> {
+        let _ = kn;
+        Err(KernelError::NotPermitted)
+    }
+
+    /// Show filesystem mount options in `/proc/mounts` (Linux `show_options`).
+    fn show_options(&self, sb: &crate::fs::superblock::SuperBlock, out: &mut Vec<u8>) {
+        let _ = (sb, out);
+    }
+
+    /// Reconfigure mount options on remount (Linux `remount_fs`).
+    fn remount(
+        &self,
+        sb: &crate::fs::superblock::SuperBlock,
+        ro: bool,
+        data: &[u8],
+    ) -> Result<(), KernelError> {
+        let _ = (sb, ro, data);
+        Ok(())
+    }
+}
+
+/// Root of a kernfs hierarchy (Linux `struct kernfs_root`).
+pub struct KernfsRoot {
+    /// Root directory node of this hierarchy.
+    pub kn: Arc<KNode>,
+    /// Optional syscall operations (`mkdir`, `rmdir`, `show_options`, `remount`).
+    pub syscall_ops: Option<&'static dyn SyscallOps>,
+}
+
+impl KernfsRoot {
+    /// Create a new kernfs hierarchy root (boot-time infallible).
+    pub fn new(syscall_ops: Option<&'static dyn SyscallOps>) -> Arc<Self> {
+        arc_nofail(Self {
+            kn: KNode::new_root(),
+            syscall_ops,
+        })
+    }
+
+    /// Create a new kernfs hierarchy root with private data attached to its
+    /// root `KNode` (Linux `kernfs_create_root` with `priv`, boot-time
+    /// infallible).
+    pub fn new_with_priv(
+        syscall_ops: Option<&'static dyn SyscallOps>,
+        priv_data: Arc<dyn core::any::Any + Send + Sync>,
+    ) -> Arc<Self> {
+        arc_nofail(Self {
+            kn: KNode::new_root_priv(priv_data),
+            syscall_ops,
+        })
+    }
 }
 
 /// A binary attribute (Linux bin_attribute): raw reads and writes at an
@@ -198,6 +273,10 @@ pub struct KNode {
     /// `KERNFS_RWSEM` write and the children's lock; a negative dentry
     /// in it is valid while it stands (kernfs_dir_changed)
     rev: AtomicU64,
+    /// Optional immutable private data (Linux `kernfs_node.priv`).
+    /// Callers owning a strong `Arc<KNode>` should store a `Weak` inside
+    /// `priv_data` to avoid reference cycles.
+    priv_data: Option<Arc<dyn core::any::Any + Send + Sync>>,
 }
 
 /// Linux kernfs_name_hash: positions 0, 1 and i32::MAX are reserved
@@ -295,6 +374,16 @@ impl KNode {
     }
 
     fn new_ns(name: &[u8], mode: u16, kind: Kind, ns: u64) -> Self {
+        Self::new_full(name, mode, kind, ns, None)
+    }
+
+    fn new_full(
+        name: &[u8],
+        mode: u16,
+        kind: Kind,
+        ns: u64,
+        priv_data: Option<Arc<dyn core::any::Any + Send + Sync>>,
+    ) -> Self {
         Self {
             name: SpinRwLock::new(Arc::from(name)),
             parent: SpinRwLock::new(Weak::new()),
@@ -307,6 +396,7 @@ impl KNode {
             drain: WaitQueue::new(),
             iattr: crate::sync::Spinlock::new(None),
             rev: AtomicU64::new(0),
+            priv_data,
         }
     }
 
@@ -317,6 +407,22 @@ impl KNode {
             0o755,
             Kind::Dir(RwSem::new(BTreeMap::new())),
         ))
+    }
+
+    /// A new root directory with private data attached (Linux `kernfs_node.priv`)
+    pub fn new_root_priv(priv_data: Arc<dyn core::any::Any + Send + Sync>) -> Arc<Self> {
+        arc_nofail(Self::new_full(
+            b"",
+            0o755,
+            Kind::Dir(RwSem::new(BTreeMap::new())),
+            0,
+            Some(priv_data),
+        ))
+    }
+
+    /// Borrow typed private data attached to this node (Linux `kernfs_node.priv`).
+    pub fn priv_data<T: core::any::Any + Send + Sync>(&self) -> Option<&T> {
+        self.priv_data.as_deref()?.downcast_ref::<T>()
     }
 
     pub fn name(&self) -> Vec<u8> {
@@ -475,6 +581,24 @@ impl KNode {
     /// New directory `name` (EEXIST if taken)
     pub fn create_dir(self: &Arc<Self>, name: &[u8], mode: u16) -> Result<Arc<KNode>, KernelError> {
         self.create_dir_ns(name, mode, 0)
+    }
+
+    /// New directory `name` with private data attached (Linux
+    /// `kernfs_create_dir_ns` with `priv`)
+    pub fn create_dir_priv(
+        self: &Arc<Self>,
+        name: &[u8],
+        mode: u16,
+        priv_data: Arc<dyn core::any::Any + Send + Sync>,
+    ) -> Result<Arc<KNode>, KernelError> {
+        let kind = Kind::Dir(RwSem::new(BTreeMap::new()));
+        self.add(try_arc(Self::new_full(
+            name,
+            mode,
+            kind,
+            0,
+            Some(priv_data),
+        ))?)
     }
 
     /// New permanently empty directory `name`, r-x for all (Linux

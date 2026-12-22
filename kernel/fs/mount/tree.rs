@@ -67,7 +67,7 @@ pub fn attach(
     mnt_flags: u32,
     devname: crate::fs::name::FileName,
 ) -> Result<MountRef, KernelError> {
-    let root = sb.get_root().ok_or(KernelError::InvalidArgument)?;
+    let root = sb.s_op.mount_root(&sb)?;
     let mount = Mount::alloc(sb, root, mnt_flags, devname)?;
     let mnt_ns = crate::ns::current_mnt_ns();
     if let Some(mp) = mountpoint {
