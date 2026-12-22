@@ -542,7 +542,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
 
             // Must be owner or have CAP_SYS_ADMIN; only uid, gid, mode
             // change
-            let uid = crate::task::current::current_cred().euid;
+            let uid = crate::task::current_euid().raw();
             let now = current_time_secs();
             let perm = shm.perm();
             {
@@ -569,7 +569,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
                 .find_by_id(shmid)
                 .ok_or(KernelError::InvalidArgument)?;
 
-            let uid = crate::task::current::current_cred().euid;
+            let uid = crate::task::current_euid().raw();
             let perm = shm.perm();
             if !KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, uid) {
                 return Err(KernelError::NotPermitted);
@@ -607,7 +607,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
                 .shm_ids()
                 .find_by_id(shmid)
                 .ok_or(KernelError::InvalidArgument)?;
-            let uid = crate::task::current::current_cred().euid;
+            let uid = crate::task::current_euid().raw();
             let perm = shm.perm();
             let owner = perm.lock.lock().uid;
             if !crate::task::capable(crate::task::CAP_IPC_LOCK) && uid != owner && uid != perm.cuid

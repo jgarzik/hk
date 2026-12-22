@@ -196,7 +196,9 @@ impl InetDiagEntry<'_> {
     }
 
     fn uid(&self) -> u32 {
-        self.full.as_ref().map_or(self.uid, |f| f.sk.cred.fsuid)
+        self.full
+            .as_ref()
+            .map_or(self.uid, |f| f.sk.cred.fsuid.raw())
     }
 }
 

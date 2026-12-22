@@ -54,10 +54,16 @@ pub fn sys_add_key(
         alloc::vec::Vec::new()
     };
 
-    let cred = current::current_cred();
+    let (uid, gid, fsuid, fsgid) = current::with_current_cred(|cred| {
+        (
+            cred.uid.raw(),
+            cred.gid.raw(),
+            cred.fsuid.raw(),
+            cred.fsgid.raw(),
+        )
+    });
     // Resolve destination keyring (create if needed for special IDs)
-    let dest_keyring =
-        resolve_special_keyring(keyring, true, &current::current(), cred.uid, cred.gid)?;
+    let dest_keyring = resolve_special_keyring(keyring, true, &current::current(), uid, gid)?;
     if !dest_keyring.is_keyring() {
         return Err(KernelError::NotDirectory);
     }
@@ -69,7 +75,7 @@ pub fn sys_add_key(
 
     // Charge the user's key quota (Linux key_alloc), EDQUOT past it
     let charge = description.len() + 1 + payload.len();
-    super::key_user_charge(cred.fsuid, charge)?;
+    super::key_user_charge(fsuid, charge)?;
 
     // Owned by the fsuid and fsgid (Linux key_create_or_update ->
     // key_alloc); ENOMEM returns the charge
@@ -78,15 +84,15 @@ pub fn sys_add_key(
             serial,
             key_type.clone(),
             description,
-            cred.fsuid,
-            cred.fsgid,
+            fsuid,
+            fsgid,
             KEY_DEFAULT_PERM,
         );
         // Record the charge so a later failure (or invalidate) returns it
-        key.set_quota(cred.fsuid, charge);
+        key.set_quota(fsuid, charge);
         key
     })
-    .inspect_err(|_| super::key_user_uncharge(cred.fsuid, charge))?;
+    .inspect_err(|_| super::key_user_uncharge(fsuid, charge))?;
     let serial = key.serial;
     key_type.instantiate(&key, &payload)?;
     register_key(&key);
@@ -106,7 +112,7 @@ pub fn sys_request_key(
 ) -> KernelResult<i32> {
     let type_name = user_str(type_ptr, MAX_TYPE_LEN)?;
     let description = user_str(desc_ptr, MAX_DESC_LEN)?;
-    let cred = current::current_cred();
+    let (uid, gid) = current::with_current_cred(|cred| (cred.uid.raw(), cred.gid.raw()));
     let me = current::current();
     let key = search_process_keyrings(&type_name, &description, &me).ok_or(KernelError::NoKey)?;
     if key.is_revoked() {
@@ -116,7 +122,7 @@ pub fn sys_request_key(
     // on the destination (Linux request_key -> construct_get_dest_keyring
     // / lookup_user_key)
     if dest_keyring != 0
-        && let Ok(dest) = resolve_special_keyring(dest_keyring, false, &me, cred.uid, cred.gid)
+        && let Ok(dest) = resolve_special_keyring(dest_keyring, false, &me, uid, gid)
         && super::key::check_key_permission(&key, super::key::KEY_NEED_LINK)
         && super::key::check_key_permission(&dest, super::key::KEY_NEED_WRITE)
     {

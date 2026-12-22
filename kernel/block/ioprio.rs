@@ -3,7 +3,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU16, Ordering};
 
-use crate::task::current::{current, current_cred, current_pgid, current_tid};
+use crate::task::current::{current, current_pgid, current_tid, with_current_cred};
 use crate::task::{CAP_SYS_ADMIN, CAP_SYS_NICE, Task, capable, pf};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
@@ -248,11 +248,11 @@ pub fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> KernelResult<()> {
 /// set_task_ioprio): its uid is the caller's euid or uid, or the caller
 /// has CAP_SYS_NICE; its credentials read under RCU (__task_cred)
 fn ioprio_owner_ok(t: &Task) -> bool {
-    let me = current_cred();
+    let (my_uid, my_euid) = with_current_cred(|me| (me.uid, me.euid));
     let ok = {
         let g = crate::sync::rcu::read_lock();
         let tc = t.cred_rcu(&g);
-        tc.uid == me.euid || tc.uid == me.uid
+        tc.uid == my_euid || tc.uid == my_uid
     };
     ok || capable(CAP_SYS_NICE)
 }

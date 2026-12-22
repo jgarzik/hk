@@ -694,7 +694,7 @@ pub struct File {
     /// Credentials of the opener (Linux file->f_cred): permission checks
     /// that must not be satisfied by whoever later uses the descriptor
     /// (confused deputy), e.g. netlink configuration requests
-    pub f_cred: crate::task::Cred,
+    pub f_cred: Arc<crate::task::Cred>,
 
     /// Per-open state of the file's filesystem (Linux private_data), set
     /// at most once, by `FileOps::open`
@@ -779,7 +779,7 @@ impl File {
             f_owner: spin::Once::new(),
             write_access: None,
             i_write: None,
-            f_cred: crate::task::current_cred(),
+            f_cred: crate::task::current_cred_arc(),
             private: spin::Once::new(),
             f_wb_err: AtomicU32::new(0),
             f_sb_err: AtomicU32::new(0),
@@ -1253,7 +1253,7 @@ impl File {
         }
         // SAFETY: freshly allocated `FILP_CACHE` object; no reference names it.
         let slot = unsafe { (&raw mut (*obj).f).cast::<File>() };
-        let f_cred = crate::task::current_cred();
+        let f_cred = crate::task::current_cred_arc();
         let base_mode = FMode::from_open_flags(flags, &dentry);
         // SAFETY: `slot` is aligned and writable for `File`.
         unsafe {

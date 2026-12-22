@@ -17,7 +17,7 @@ fn chld_info(
     ns: &crate::ns::PidNamespace,
 ) -> Option<SigInfo> {
     let v = table.view(t)?;
-    let uid = v.cred_arc().uid;
+    let uid = v.cred_arc().uid.raw();
     // Raw samples (Linux task_cputime)
     let c = crate::task::sched::cputime::task_cputime(v.task);
     let (utime, stime) = (c.utime, c.stime);
@@ -327,7 +327,7 @@ fn chld_notice(table: &GlobalTaskTable, tid: Tid, ns: &crate::ns::PidNamespace) 
     let (code, st) = chld_code(status);
     let fields = SigFields::Chld {
         pid: crate::task::pid::nr_ns(tid, ns) as i32,
-        uid: t.cred_arc().uid,
+        uid: t.cred_arc().uid.raw(),
         status: st,
         utime: crate::time::ns_to_clock_t(utime) as i64,
         stime: crate::time::ns_to_clock_t(stime) as i64,

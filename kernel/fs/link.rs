@@ -221,7 +221,7 @@ pub fn sys_linkat(
 
     // Linux do_linkat: may_linkat (fs.protected_hardlinks), then
     // vfs_link: may_create on the new parent, then no directories
-    crate::fs::dac::may_linkat(&crate::task::current_cred(), &old_inode)?;
+    crate::task::with_current_cred(|c| crate::fs::dac::may_linkat(c, &old_inode))?;
     create_entry(&p, |dir, _| {
         if old_inode.mode().is_dir() {
             return Err(KernelError::NotPermitted);
@@ -445,7 +445,8 @@ fn rename_locked(old: Side<'_>, new: Side<'_>, flags: u32) -> Result<(), KernelE
         return Ok(());
     }
 
-    let c = dac::cred();
+    let me = crate::task::current::current();
+    let c = me.cred();
     dac::may_delete(&c, odir, &sinode, is_dir)?;
     match &dinode {
         None => dac::may_create(&c, ndir)?,

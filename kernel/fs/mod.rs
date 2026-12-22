@@ -90,7 +90,7 @@ pub fn open_exec(path: Path) -> KernelResult<FileRef> {
     if inode.mode().is_file() && path.mnt.flags() & mount::MNT_NOEXEC != 0 {
         return Err(KernelError::PermissionDenied);
     }
-    dac::may_open(&dac::cred(), &inode, MAY_EXEC, flags::O_RDONLY)?;
+    crate::task::with_current_cred(|c| dac::may_open(c, &inode, MAY_EXEC, flags::O_RDONLY))?;
     if !inode.mode().is_file() {
         return Err(KernelError::PermissionDenied);
     }

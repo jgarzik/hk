@@ -299,7 +299,7 @@ fn open_target_nd(
     // last name was looked up in (nd->dir_mode, nd->dir_vfsuid)
     if let Some(inode) = d.get_inode() {
         let (dmode, duid) = nd.dir();
-        dac::may_create_in_sticky(&dac::cred(), dmode, duid, &inode)?;
+        crate::task::with_current_cred(|c| dac::may_create_in_sticky(c, dmode, duid, &inode))?;
     }
     Ok((d, created))
 }
@@ -475,7 +475,8 @@ fn tmpfile_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, 
     let dir = at.lookup(path, lf)?;
     let dir_inode = dir.dentry.get_inode().ok_or(KernelError::NotFound)?;
     let w = dir.mnt.want_write()?;
-    let c = dac::cred();
+    let me = crate::task::current::current();
+    let c = me.cred();
     dac::may_create(&c, &dir_inode)?;
     let perm = dac::create_mode(&c, &dir_inode, (op.mode & 0o7777) as u16);
     let inode = dir_inode
@@ -545,7 +546,7 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
 
     // O_NOFOLLOW on a trailing symlink: ELOOP (may_open's symlink case)
     let acc = if created { 0 } else { op.acc };
-    dac::may_open(&dac::cred(), &inode, acc, flags)?;
+    crate::task::with_current_cred(|c| dac::may_open(c, &inode, acc, flags))?;
 
     // A socket inode cannot be opened (Linux sock_no_open): ENXIO; nor
     // a file of no filesystem (an mqueue: Linux opens it through the
@@ -574,7 +575,7 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
     if flags & O_TRUNC != 0 && !created && inode.mode().is_file() {
         let _lock = inode.lock();
         let now = crate::time::TIMEKEEPER.current_time();
-        let kill = dac::kill_bits(&dac::cred(), &inode);
+        let kill = crate::task::with_current_cred(|c| dac::kill_bits(c, &inode));
         // ATTR_MTIME | ATTR_CTIME, also for a file already empty; a
         // refusal (a sealed memfd: EPERM, active swapfile: ETXTBSY) fails the open
         let attr = super::inode::Iattr {

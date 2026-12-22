@@ -200,15 +200,18 @@ fn group_target(pid: u64, sig: KillSig) -> KernelResult<TaskRef> {
 pub(crate) struct Sender {
     tgid: u64,
     sid: u64,
-    cred: crate::task::Cred,
+    uid: crate::task::Uid,
+    euid: crate::task::Uid,
 }
 
 impl Sender {
     pub(crate) fn current() -> Self {
+        let (uid, euid) = crate::task::with_current_cred(|c| (c.uid, c.euid));
         Self {
             tgid: crate::task::current::current_pid(),
             sid: crate::task::current::current_sid(),
-            cred: crate::task::current_cred(),
+            uid,
+            euid,
         }
     }
 
@@ -226,9 +229,9 @@ impl Sender {
             return Ok(());
         }
         let g = crate::sync::rcu::read_lock();
-        let c = &self.cred;
         let tc = t.cred_rcu(&g);
-        if c.euid == tc.suid || c.euid == tc.uid || c.uid == tc.suid || c.uid == tc.uid {
+        if self.euid == tc.suid || self.euid == tc.uid || self.uid == tc.suid || self.uid == tc.uid
+        {
             return Ok(());
         }
         if sig == Some(SIGCONT) && self.sid == t.sid(&g) {
@@ -301,7 +304,7 @@ fn user_thread_send(
 /// real uid (Linux prepare_kill_siginfo, PIDTYPE_PID)
 fn tkill_info(sig: Signal) -> SendInfo {
     let pid = crate::task::pid::vnr(crate::task::current::current_pid()) as i32;
-    let uid = crate::task::current_cred().uid;
+    let uid = crate::task::current_uid().raw();
     SendInfo::Info(SigInfo::kill(sig, si_code::SI_TKILL, pid, uid))
 }
 

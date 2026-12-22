@@ -196,7 +196,8 @@ pub fn call_check(e: &Entry, write: bool) -> Result<(), KernelError> {
     } else {
         crate::fs::MAY_READ
     };
-    permission(e.perm(), &crate::task::current_cred(), mask).map_err(|_| KernelError::NotPermitted)
+    crate::task::with_current_cred(|c| permission(e.perm(), c, mask))
+        .map_err(|_| KernelError::NotPermitted)
 }
 
 /// Current text of `e` (Linux proc_sys_call_handler: ENOENT once its
@@ -328,9 +329,9 @@ pub fn permission(p: Perm, c: &crate::task::Cred, mask: u32) -> Result<(), Kerne
     // as root only for the network namespace's own files
     // (net_ctl_permissions), never for vm/ and the rest
     let net_admin = p.net && c.cap_effective.has(crate::task::CAP_NET_ADMIN);
-    let bits = if c.euid == 0 || net_admin {
+    let bits = if c.euid.is_root() || net_admin {
         m >> 6
-    } else if c.egid == 0 {
+    } else if c.egid.is_root() {
         m >> 3
     } else {
         m

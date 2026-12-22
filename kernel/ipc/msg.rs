@@ -458,7 +458,7 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: UserPtr<Msqid64Ds>) -> KernelResult
                 .find_by_id(msqid)
                 .ok_or(KernelError::InvalidArgument)?;
 
-            let uid = crate::task::current::current_cred().euid;
+            let uid = crate::task::current_euid().raw();
             let perm = queue.perm();
             if !KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, uid) {
                 return Err(KernelError::NotPermitted);
@@ -493,7 +493,7 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: UserPtr<Msqid64Ds>) -> KernelResult
                 .find_by_id(msqid)
                 .ok_or(KernelError::InvalidArgument)?;
 
-            let uid = crate::task::current::current_cred().euid;
+            let uid = crate::task::current_euid().raw();
             let perm = queue.perm();
             if !KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, uid) {
                 return Err(KernelError::NotPermitted);

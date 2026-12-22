@@ -543,7 +543,7 @@ impl Pipe {
     /// (without CAP_SYS_RESOURCE); PIPE_MIN_DEF_BUFFERS for an
     /// unprivileged user over fs.pipe-user-pages-soft, ENFILE over -hard
     pub fn new() -> Result<Arc<Self>, KernelError> {
-        let user = crate::task::current_cred().ucounts;
+        let user = crate::task::current_ucounts();
         let max_size = PIPE_MAX_SIZE.load(Ordering::Relaxed);
         let mut slots = PIPE_DEF_BUFFERS;
         if slots * PAGE_SIZE > max_size && !crate::task::capable(crate::task::CAP_SYS_RESOURCE) {
@@ -1433,12 +1433,12 @@ fn create_pipe_path() -> Result<crate::fs::Path, KernelError> {
     use crate::fs::filesystems::pseudo::PIPEFS;
     use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS};
 
-    let cred = crate::task::current::current_cred();
+    let (fsuid, fsgid) = crate::task::with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
     let inode = Inode::alloc(Inode::new(
         crate::fs::filesystems::anon_inodes::get_next_ino(),
         InodeMode::fifo(0o600),
-        cred.fsuid,
-        cred.fsgid,
+        fsuid,
+        fsgid,
         0,
         crate::time::TIMEKEEPER.current_time(),
         Some(&PIPEFS.sb()?),

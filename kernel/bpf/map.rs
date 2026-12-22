@@ -191,7 +191,7 @@ impl MapCharge {
             let free = crate::FRAME_ALLOCATOR.stats().free_bytes;
             let charge = Self::try_charge(bytes, free, &BPF_MAP_MEM_USED)?;
             let user = if !crate::task::capable(crate::task::CAP_IPC_LOCK) {
-                let u = crate::task::current::current_cred().ucounts;
+                let u = crate::task::current_ucounts();
                 let pages = bytes.div_ceil(4096);
                 let lim = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_MEMLOCK) / 4096;
                 if !u.inc_max(crate::task::Ucount::LockedVm, pages, lim) {

@@ -550,8 +550,8 @@ impl NlSock {
     /// explicitly (NETLINK_SKB_DST). A privileged program that merely
     /// write()s to a descriptor it was handed cannot be abused as a
     /// confused deputy.
-    pub fn net_capable(&self, cap: u32, explicit_dst: bool) -> bool {
-        (explicit_dst || self.sk.cred.cap_effective.has(cap)) && crate::task::capable(cap)
+    pub fn net_capable(&self, cap: crate::task::Cap, explicit_dst: bool) -> bool {
+        (explicit_dst || self.sk.cred.has_cap(cap)) && crate::task::capable(cap)
     }
 
     pub fn portid(&self) -> u32 {
@@ -1488,7 +1488,7 @@ impl NlSock {
                 AF_NETLINK as u16,
                 SOCK_RAW,
                 protocol,
-                crate::task::Cred::root(),
+                alloc::sync::Arc::new(crate::task::Cred::root()),
             ),
             proto: p,
             portid: AtomicU32::new(1),

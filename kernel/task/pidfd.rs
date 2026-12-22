@@ -363,7 +363,7 @@ fn pidfd_info(
             return Ok(SendInfo::User);
         };
         let me = super::pid::vnr(super::current::current_pid()) as i32;
-        let uid = crate::task::current_cred().uid;
+        let uid = crate::task::current_uid().raw();
         return Ok(SendInfo::Info(SigInfo::kill(
             sig,
             si_code::SI_TKILL,

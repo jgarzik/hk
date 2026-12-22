@@ -274,7 +274,7 @@ fn open_acct_file(path: &[u8]) -> KernelResult<FileRef> {
     // file_open_name(O_WRONLY | O_APPEND): may_open, then a regular file
     let inode = dentry.get_inode().ok_or(KernelError::NotFound)?;
     let wflags = flags::O_WRONLY | flags::O_APPEND;
-    dac::may_open(&dac::cred(), &inode, dac::acc_mode(wflags), wflags)?;
+    crate::task::with_current_cred(|c| dac::may_open(c, &inode, dac::acc_mode(wflags), wflags))?;
     if !inode.mode().is_file() {
         return Err(KernelError::PermissionDenied); // not a regular file
     }
@@ -413,8 +413,11 @@ fn get_task_info(t: &Task) -> TaskInfo {
     // Its name (NUL-terminated, Linux get_task_comm)
     let comm = t.task_lock().comm();
 
-    let cred = t.cred();
-    let (uid, gid) = (cred.uid, cred.gid);
+    let (uid, gid) = {
+        let g = crate::sync::rcu::read_lock();
+        let cred = t.cred_rcu(&g);
+        (cred.uid.raw(), cred.gid.raw())
+    };
 
     // Calculate elapsed time using t.start_time (monotonic ns since boot)
     let now_ns = crate::time::monotonic_ns();

@@ -727,11 +727,9 @@ impl<'a> Nd<'a> {
         self.dir.set((dir.mode().raw(), dir.uid()));
     }
 
-    /// The caller's credentials (Linux current_cred), borrowed
-    fn cred(&self) -> &Cred {
-        // SAFETY: the current task, which changes its credentials only
-        // itself, never while it walks a path
-        unsafe { self.me.subj_cred_ref() }
+    /// The caller's credentials (Linux `current_cred`), borrowed
+    fn cred(&self) -> crate::task::CredRef<'_> {
+        self.me.cred()
     }
 
     /// The current task's fs_struct, borrowed
@@ -878,7 +876,7 @@ impl<'a> Nd<'a> {
     /// from the link stack, the link held meanwhile
     fn walk_ref(&self, mut cur: Path, w: &mut RefWalk<'_, '_>) -> Result<Path, KernelError> {
         while let Some(c) = w.next()? {
-            let dir = may_lookup(self.cred(), &cur.dentry)?;
+            let dir = may_lookup(&self.cred(), &cur.dentry)?;
             if c.last {
                 self.set_dir(&dir);
             }
@@ -1012,8 +1010,8 @@ impl<'a> Nd<'a> {
         };
         let _w = w?;
         let c = self.cred();
-        super::dac::may_create(c, dir)?;
-        let perm = super::dac::create_mode(c, dir, (self.mode & 0o7777) as u16);
+        super::dac::may_create(&c, dir)?;
+        let perm = super::dac::create_mode(&c, dir, (self.mode & 0o7777) as u16);
         let d = Dentry::prealloc(parent, name)?;
         // The directory's times are its filesystem's (Linux ->create)
         let inode = dir.i_op().create(dir, name, InodeMode::regular(perm))?;
@@ -1150,7 +1148,7 @@ impl<'a> Nd<'a> {
     ) -> Result<(), KernelError> {
         let inode = link.get_inode().ok_or(KernelError::NotFound)?;
         if last && let Some(d) = dir.dentry.get_inode() {
-            super::dac::may_follow_link(self.cred(), &d, &inode)?;
+            super::dac::may_follow_link(&self.cred(), &d, &inode)?;
         }
         if f.no_symlinks || link.mnt.flags() & super::mount::MNT_NOSYMFOLLOW != 0 {
             return Err(KernelError::TooManySymlinks);
@@ -1244,7 +1242,7 @@ impl<'a> Nd<'a> {
         }
         .into_parts();
         // link_path_walk: search permission before the last component too
-        may_lookup(self.cred(), &dir)?;
+        may_lookup(&self.cred(), &dir)?;
         let last = match name {
             b"." => Last::Dot,
             b".." => Last::DotDot,
@@ -1332,7 +1330,8 @@ pub fn create_entry(
     if !dir.mode().is_dir() {
         return Err(KernelError::NotDirectory);
     }
-    let c = crate::fs::dac::cred();
+    let me = crate::task::current::current();
+    let c = me.cred();
     // filename_create: write access first, its EROFS reported after EEXIST
     let w = p.mnt.want_write();
     let _dir_lock = dir.lock();
@@ -1367,7 +1366,8 @@ pub fn delete_entry(p: &Parent, isdir: bool) -> Result<(), KernelError> {
     let (parent, name) = (&p.dir, p.name.as_slice());
     let dir = parent.get_inode().ok_or(KernelError::NotFound)?;
     let _w = p.mnt.want_write()?;
-    let c = crate::fs::dac::cred();
+    let me = crate::task::current::current();
+    let c = me.cred();
     let _dir_lock = dir.lock();
     (|| {
         let victim = lookup_one(parent, name, LookupBits::empty())?;
@@ -1485,7 +1485,7 @@ pub fn path_start(dirfd: i32, path: &[u8], f: LookupFlags) -> Result<Dfd, Kernel
 /// ns_capable(f_cred->user_ns); hk compares values (BUGS.md) and has
 /// one user namespace.
 fn may_linkat_empty(file: &File) -> bool {
-    file.f_cred == crate::task::current_cred()
+    crate::task::with_current_cred(|c| *file.f_cred == *c)
         || crate::task::capable(crate::task::CAP_DAC_READ_SEARCH)
 }
 

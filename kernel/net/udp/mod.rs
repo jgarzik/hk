@@ -360,7 +360,7 @@ impl UdpSock {
             dev: self.sk.bound_dev_if(),
             reuse: self.sk.flag(sf::REUSEADDR),
             reuseport: self.sk.flag(sf::REUSEPORT),
-            uid: self.sk.cred.euid,
+            uid: self.sk.cred.euid.raw(),
         }
     }
 
@@ -2791,7 +2791,7 @@ mod tests {
             dev: 0,
             reuse: false,
             reuseport: true,
-            uid: s1.sk.cred.euid.wrapping_add(1),
+            uid: s1.sk.cred.euid.raw().wrapping_add(1),
         };
         assert!(table::bind_conflict(
             &b_other_uid,

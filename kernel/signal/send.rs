@@ -98,7 +98,7 @@ impl SendInfo {
             Self::User => {
                 let me = crate::task::current::current_pid();
                 let pid = crate::task::pid::nr_ns(me, ns) as i32;
-                SigInfo::kill(sig, si_code::SI_USER, pid, crate::task::current_cred().uid)
+                SigInfo::kill(sig, si_code::SI_USER, pid, crate::task::current_uid().raw())
             }
             Self::Kernel => SigInfo::kill(sig, si_code::SI_KERNEL, 0, 0),
             Self::Info(i) | Self::Notice(i) => *i,

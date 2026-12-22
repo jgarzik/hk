@@ -62,7 +62,7 @@ pub struct Ucounts {
 
 /// Root's counters (Linux init_ucounts): static, so the boot task's
 /// credentials need no allocation
-static INIT_UCOUNTS: Ucounts = Ucounts::new(0);
+static INIT_UCOUNTS: Ucounts = Ucounts::new(Uid::ROOT);
 
 /// Every other user's counters by uid (Linux ucounts_hashtable and
 /// ucounts_lock): an IrqSpinlock leaf, as Linux takes it with interrupts
@@ -194,7 +194,7 @@ fn find(t: &RbTree<Uid, Weak<Ucounts>>, uid: Uid) -> Option<UcountsRef> {
 /// inserting (a racer's entry wins; the spare is freed after the
 /// unlock). ENOMEM.
 pub fn alloc_ucounts(uid: Uid) -> KernelResult<UcountsRef> {
-    if uid == 0 {
+    if uid.is_root() {
         return Ok(UcountsRef::INIT);
     }
     if let Some(u) = find(&UCOUNTS.lock(), uid) {
@@ -233,25 +233,27 @@ mod tests {
     /// One entry per uid while referenced; gone with the last reference
     #[test]
     fn lookup_and_free() {
-        let a = alloc_ucounts(5001).unwrap();
-        let b = alloc_ucounts(5001).unwrap();
+        let u1 = Uid::new(5001);
+        let u2 = Uid::new(5002);
+        let a = alloc_ucounts(u1).unwrap();
+        let b = alloc_ucounts(u1).unwrap();
         assert_eq!(a, b);
-        assert_ne!(a, alloc_ucounts(5002).unwrap());
-        assert_eq!(alloc_ucounts(0).unwrap(), UcountsRef::INIT);
+        assert_ne!(a, alloc_ucounts(u2).unwrap());
+        assert_eq!(alloc_ucounts(Uid::ROOT).unwrap(), UcountsRef::INIT);
         a.inc(Ucount::Nproc, 2);
         assert_eq!(b.get(Ucount::Nproc), 2);
         assert!(!b.dec(Ucount::Nproc, 1));
         assert!(a.dec(Ucount::Nproc, 1));
         drop(a);
-        assert!(UCOUNTS.lock().get(&5001).is_some());
+        assert!(UCOUNTS.lock().get(&u1).is_some());
         drop(b);
-        assert!(UCOUNTS.lock().get(&5001).is_none());
+        assert!(UCOUNTS.lock().get(&u1).is_none());
     }
 
     /// A capped charge stops at its limit and leaves the count alone
     #[test]
     fn inc_max() {
-        let u = alloc_ucounts(5003).unwrap();
+        let u = alloc_ucounts(Uid::new(5003)).unwrap();
         assert!(u.inc_max(Ucount::LockedVm, 3, 4));
         assert!(!u.inc_max(Ucount::LockedVm, 2, 4));
         assert_eq!(u.get(Ucount::LockedVm), 3);
@@ -263,11 +265,12 @@ mod tests {
     /// set_cred_ucounts follows the real uid only
     #[test]
     fn cred_follows_uid() {
-        let mut c = super::super::Cred::new(5004, 5004);
+        let uid = Uid::new(5004);
+        let mut c = super::super::Cred::new(uid, super::super::Gid::new(5004));
         assert_eq!(c.ucounts, UcountsRef::INIT);
         set_cred_ucounts(&mut c).unwrap();
-        assert_eq!(c.ucounts.uid(), 5004);
-        c.euid = 0;
+        assert_eq!(c.ucounts.uid(), uid);
+        c.euid = Uid::ROOT;
         let before = c.ucounts.clone();
         set_cred_ucounts(&mut c).unwrap();
         assert_eq!(c.ucounts, before);

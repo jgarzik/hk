@@ -291,7 +291,7 @@ pub fn wait_jobctl(
             return None;
         }
         let s = t.signal()?;
-        let uid = t.cred_arc().uid;
+        let uid = t.cred_arc().uid.raw();
         // Under its siglock (Linux wait_task_stopped/continued)
         let g = crate::signal::lock_sighand_in(t.task, &table)?;
         if child

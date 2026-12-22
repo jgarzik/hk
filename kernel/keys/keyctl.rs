@@ -20,8 +20,7 @@ use super::syscall::{MAX_DESC_LEN, MAX_TYPE_LEN, user_str};
 /// The caller's real uid and gid (the user keyrings belong to the real
 /// uid, Linux cred->user)
 fn current_cred() -> (u32, u32) {
-    let cred = current::current_cred();
-    (cred.uid, cred.gid)
+    current::with_current_cred(|cred| (cred.uid.raw(), cred.gid.raw()))
 }
 
 /// The key `serial` names: a special keyring id (optionally created) or a
@@ -122,7 +121,8 @@ pub fn keyctl_chown(key_serial: i32, new_uid: i32, new_gid: i32) -> KernelResult
     need(&key, KEY_NEED_SETATTR)?;
     // Another owner, or a group the caller is not in, takes
     // CAP_SYS_ADMIN (EACCES); decided under the key's lock
-    let cred = current::current_cred();
+    let me = current::current();
+    let cred = me.cred();
     key.chown(uid, gid, |cur_uid, cur_gid| {
         let privileged = uid.is_some_and(|u| u != cur_uid)
             || gid.is_some_and(|g| g != cur_gid && !crate::fs::dac::in_group(&cred, g));
@@ -144,7 +144,7 @@ pub fn keyctl_setperm(key_serial: i32, perm: u32) -> KernelResult<()> {
     need(&key, KEY_NEED_SETATTR)?;
     // The owner (fsuid) or CAP_SYS_ADMIN, else EACCES; decided under
     // the key's lock
-    let fsuid = current::current_cred().fsuid;
+    let fsuid = current::current_fsuid().raw();
     key.setperm(perm, |owner| {
         if owner != fsuid && !crate::task::capable(crate::task::CAP_SYS_ADMIN) {
             return Err(KernelError::PermissionDenied);

@@ -376,7 +376,7 @@ fn reuseport_add(
             && o.family == info.family
             && o.v6only() == info.v6only
             && o.sk.flag(sf::REUSEPORT)
-            && o.sk.cred.euid == info.uid
+            && o.sk.cred.euid.raw() == info.uid
             && o.sk.bound_dev_if() == info.dev
             && {
                 let a = o.addr.lock();

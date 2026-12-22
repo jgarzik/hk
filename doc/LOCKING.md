@@ -1398,8 +1398,9 @@ serializes wakers (3.1), the siglock of its handler table owns its signal state
 |----------|------|---------|
 | `TASKLIST` | `RwLock<GlobalTaskTable>` | Every task: the intrusive `RcuList` `TASKS` (Linux init_task.tasks) holding a `TaskRef` (`Arc<Task>`) each, changed only under the write lock (list_add_tail_rcu, list_del_rcu: the reference goes a grace period after the unlink, `RcuUnlinked::defer`), walked under TASKLIST (`GlobalTaskTable::iter`) or an RCU read guard (`tasklist::for_each_task_rcu`, Linux for_each_process_thread under rcu_read_lock: PRIO_USER's set/getpriority, whose per-task work takes only spin locks); found by tid through the pid hash (`Pid.task`, an `RcuPtr` set and cleared under the write lock, read under it or an RCU read guard) |
 | Per-CPU `curr` | `*const Task` in PerCpu | The running task (no lock) |
-| `Task.cred` | `Arc<Cred>` (raw, `TaskCred`) | Credentials (Linux real_cred/cred, `__rcu`): replaced only by the task, published with Release, the old reference dropped a grace period later (`put_rcu`); read by the task lock-free, by others under an RCU read guard (Credential Handling) |
+| `Task.cred` | `Arc<Cred>` (raw, `TaskCred`) | Credentials (Linux real_cred/cred, `__rcu`): replaced only by the task, published with Release, the old reference dropped a grace period later (`put_rcu`); borrowed zero-clone by the task via `CredRef` (`Cur::cred()` / `with_current_cred`), read by others under an RCU read guard (Credential Handling) |
 | `Task.cred_override` | `Arc<Cred>` (raw) or null | Override credentials, the task's own (no lock) |
+| `Task.cred_borrows` | `AtomicU32` | Active `CredRef` borrows held by the running task; `set_cred`, `override_creds`, and `CredGuard::drop` assert `0` before replacing or dropping credentials, making zero-clone `&Cred` borrows sound across blocking calls and nesting |
 | `Task.real_parent` | `RcuPtr<Task>` | The real parent, no reference: written under TASKLIST's write lock, read under it or an RCU read guard (Relations) |
 | `Task.ptrace` | `AtomicU32` | Ptrace flags (Linux task->ptrace): written under TASKLIST's write lock (a `TaskViewMut`: attach, seize, resume, unlink, CLONE_PTRACE), read with a Relaxed load anywhere (Linux's racy reads under siglock: sig_ignored, the stop prepare's PT_SEIZED, a group kill); a decision that must hold reads it under TASKLIST (ptrace_stop, wait, the tracer's checks) |
 | `Task.ptracer` | `RcuPtr<Task>` | The tracer while traced, no reference: written under TASKLIST's write lock, read under it or an RCU read guard (Relations) |
@@ -1764,10 +1765,17 @@ Following Linux's `kernel/cred.c` pattern (see `include/linux/cred.h`):
    the `Cred`'s `RcuPuts` (`Cred.rcu`; Linux put_cred_rcu: a set
    shared by threads may be retired by several within one grace
    period), dropped in `rcuc/N` (only memory and the `UCOUNTS` leaf).
-   The task reads its own lock-free (`current().cred()`, Linux
-   current_cred); others read them under an RCU read guard
-   (`Task::cred_rcu`, Linux __task_cred; `Task::cred`, `cred_arc` and
-   `ucounts` copy or count them under one: get_task_cred), whether
+   The task borrows its own lock-free without cloning (`current().cred()`
+   returning a `!Send` `CredRef<'_>` guard, or `with_current_cred(|c| ...)`,
+   Linux `current_cred`): `CredRef` increments `Task.cred_borrows` while
+   held and decrements on drop, and `set_cred` / `override_creds` /
+   `CredGuard::drop` assert `cred_borrows == 0` so borrows are sound
+   even when nested or held across blocking calls. Sites that genuinely
+   need an owned reference (`File.f_cred`, `Sock.cred`, `fork`, `exec`)
+   take a counted `Arc<Cred>` (`current_cred_arc()` / `Cur::cred_arc()`).
+   Others read a task's credentials under an RCU read guard
+   (`Task::cred_rcu`, Linux `__task_cred`; `Task::cred`, `cred_arc` and
+   `ucounts` copy or count them under one: `get_task_cred`), whether
    they hold TASKLIST or not
 4. **Override** - `Task.cred_override` (Linux task->cred apart from
    real_cred) is touched by the task alone, no lock: `override_creds`
@@ -1798,10 +1806,10 @@ Following Linux's `kernel/cred.c` pattern (see `include/linux/cred.h`):
    Nothing allocates under it.
 
 **Credential APIs (like Linux):**
-- `prepare_creds()` - Clone current credentials, return mutable copy
-- `commit_creds(new)` - publish `Task.cred` under no lock (clearing
-  the dumpable bit on the mm and `Task.pdeath_signal` atomically first
-  when the ids change); the old `Arc<Cred>` goes through `put_rcu`
+- `with_current_cred(|c| ...)` / `Cur::cred() -> CredRef<'_>` / `current_{uid,euid,gid,egid,fsuid,fsgid,ucounts}()` - Zero-clone borrowed reads of the current task's subjective credentials
+- `current_cred_arc() -> Arc<Cred>` - Counted `Arc<Cred>` for owned storage (`File.f_cred`, `Sock.cred`, `fork`, `exec`)
+- `prepare_creds() -> Result<PreparedCred, KernelError>` - Clone current credentials once into a uniquely-owned pre-allocated `Arc<Cred>` draft (`DerefMut<Target = Cred>`); dropping without committing aborts (`abort_creds`)
+- `commit_creds(new: PreparedCred)` - Infallibly publish `Task.cred` under no lock in one place (checking `PF_NPROC_EXCEEDED`, moving `Ucount::Nproc`, clearing `mm.dumpable` and `Task.pdeath_signal` atomically when ids change or permitted caps grow); the old `Arc<Cred>` goes through `put_rcu`
 - `copy_creds(flags, parent)` - For fork/clone: share Arc (CLONE_THREAD) or deep copy
 
 #### Exec vs. Credential Checks (Linux cred_guard_mutex, exec_update_lock)

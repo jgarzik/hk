@@ -1716,7 +1716,7 @@ pub(super) fn task_dump_owner(t: &crate::task::Task, mode: InodeMode) -> (u32, u
     let (uid, gid) = {
         let g = crate::sync::rcu::read_lock();
         let c = t.cred_rcu(&g);
-        (c.euid, c.egid)
+        (c.euid.raw(), c.egid.raw())
     };
     if mode.raw() == InodeMode::directory(0o555).raw() {
         return (uid, gid);

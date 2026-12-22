@@ -266,12 +266,12 @@ pub struct NewSock {
 
 impl NewSock {
     pub fn alloc(nonblock: bool) -> Result<Self, KernelError> {
-        let cred = crate::task::current_cred();
+        let (fsuid, fsgid) = crate::task::with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
         let inode = Inode::alloc(Inode::new(
             crate::fs::filesystems::anon_inodes::get_next_ino(),
             InodeMode::socket(SOCK_MODE),
-            cred.fsuid,
-            cred.fsgid,
+            fsuid,
+            fsgid,
             0,
             crate::time::TIMEKEEPER.current_time(),
             Some(&crate::fs::filesystems::pseudo::SOCKFS.sb()?),
@@ -587,7 +587,7 @@ fn unix_only(family: u16) -> Result<(), KernelError> {
     }
 }
 
-fn cap(c: u32) -> bool {
+fn cap(c: crate::task::Cap) -> bool {
     crate::task::capable(c)
 }
 

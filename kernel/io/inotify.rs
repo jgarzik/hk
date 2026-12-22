@@ -578,7 +578,7 @@ impl Inotify {
     pub fn new() -> Result<Arc<Self>, KernelError> {
         try_arc(Self {
             inner: IrqSpinlock::new(InotifyInner::new()),
-            uid: crate::task::current::current_cred().euid,
+            uid: crate::task::current_euid().raw(),
             wait_queue: WaitQueue::new(),
             fasync: FasyncList::new(),
             mark_mutex: crate::sync::Mutex::new(()),

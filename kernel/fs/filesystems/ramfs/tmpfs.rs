@@ -52,8 +52,7 @@ fn totalram_pages() -> u64 {
 fn fs_ids() -> (Uid, Gid) {
     #[cfg(not(test))]
     {
-        let c = crate::task::current_cred();
-        (c.fsuid, c.fsgid)
+        crate::task::with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()))
     }
     #[cfg(test)]
     (0, 0)

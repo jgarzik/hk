@@ -1314,9 +1314,9 @@ fn new_inode(
 /// owned by the caller's fsuid and fsgid (Linux shmem_get_inode for
 /// shmem_file_setup: inode_init_owner with no directory)
 pub fn new_file(sb: &Arc<SuperBlock>, perm: u16) -> Result<InodeRef, KernelError> {
-    let c = crate::task::current_cred();
+    let (fsuid, fsgid) = crate::task::with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
     let mode = InodeMode::regular(perm);
-    new_inode(sb, Kind::File, mode, c.fsuid, c.fsgid, current_time())
+    new_inode(sb, Kind::File, mode, fsuid, fsgid, current_time())
 }
 
 /// Make a new inode and enter it in `dir` as `name` (EEXIST if taken):

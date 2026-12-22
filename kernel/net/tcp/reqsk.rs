@@ -351,7 +351,7 @@ impl ReqSock {
 
     /// Its listener's owner
     pub(super) fn owner_euid(&self) -> u32 {
-        self.listener.sk.cred.euid
+        self.listener.sk.cred.euid.raw()
     }
 }
 

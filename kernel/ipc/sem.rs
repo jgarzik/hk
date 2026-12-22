@@ -1132,7 +1132,7 @@ fn semctl_set(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult<i3
         .sem_ids()
         .find_by_id(semid)
         .ok_or(KernelError::InvalidArgument)?;
-    let uid = crate::task::current::current_cred().euid;
+    let uid = crate::task::current_euid().raw();
     let perm = sem.perm();
     {
         let mut p = perm.lock.lock();
@@ -1155,7 +1155,7 @@ fn semctl_rmid(ns: &super::IpcNamespace, semid: i32) -> KernelResult<i32> {
         .sem_ids()
         .find_by_id(semid)
         .ok_or(KernelError::InvalidArgument)?;
-    let uid = crate::task::current::current_cred().euid;
+    let uid = crate::task::current_euid().raw();
     let perm = sem.perm();
     if !KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, uid) {
         return Err(KernelError::NotPermitted);

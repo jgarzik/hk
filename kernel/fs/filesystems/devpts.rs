@@ -194,11 +194,11 @@ pub fn pty_create_node(
 ) -> Result<DentryRef, KernelError> {
     let info = sb.fs_info::<PtsFsInfo>().ok_or(KernelError::NoDevice)?;
     let root = sb.get_root().ok_or(KernelError::NoDevice)?;
-    let cred = crate::task::current_cred();
+    let (fsuid, fsgid) = crate::task::with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
     let opts = *info.opts.lock();
 
-    let uid = opts.uid.unwrap_or(cred.fsuid);
-    let gid = opts.gid.unwrap_or(cred.fsgid);
+    let uid = opts.uid.unwrap_or(fsuid);
+    let gid = opts.gid.unwrap_or(fsgid);
     let mode = InodeMode::chardev(opts.mode & 0o777);
     let ino = u64::from(idx) + 3; // 1 = root, 2 = ptmx, 3+ = slaves
     let dev = slave_dev_id(idx);

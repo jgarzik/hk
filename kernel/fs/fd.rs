@@ -37,7 +37,7 @@ fn do_truncate(inode: &super::InodeRef, length: u64, times: bool) -> KernelResul
     // single notify_change call.
     let lock = inode.lock();
     let ts = times.then(|| crate::time::TIMEKEEPER.current_time());
-    let kill = super::dac::kill_bits(&super::dac::cred(), inode);
+    let kill = crate::task::with_current_cred(|c| super::dac::kill_bits(c, inode));
     let attr = super::inode::Iattr {
         size: Some(length),
         mtime: ts,
@@ -549,9 +549,9 @@ fn setfl(fd: i32, file: &File, arg: u32) -> Result<(), KernelError> {
     let noatime = super::dac::O_NOATIME;
     if arg & noatime != 0
         && file.get_flags() & noatime == 0
-        && !file
-            .get_inode()
-            .is_some_and(|i| super::dac::owner_or_capable(&super::dac::cred(), &i))
+        && !file.get_inode().is_some_and(|i| {
+            crate::task::with_current_cred(|c| super::dac::owner_or_capable(c, &i))
+        })
     {
         return Err(KernelError::NotPermitted);
     }

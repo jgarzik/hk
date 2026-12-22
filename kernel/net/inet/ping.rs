@@ -112,9 +112,11 @@ pub struct PingSock {
 /// must be in `ping_group_range`.
 fn group_ok(net: &NetNamespace) -> bool {
     let (lo, hi) = net.sysctl.ping_group();
-    let c = crate::task::current_cred();
-    let ok = |g: u32| lo <= g && g <= hi;
-    ok(c.egid) || c.groups.as_slice().iter().any(|&g| ok(g))
+    let ok = |g: crate::task::Gid| {
+        let g = g.raw();
+        lo <= g && g <= hi
+    };
+    crate::task::with_current_cred(|c| ok(c.egid) || c.groups.as_slice().iter().any(|&g| ok(g)))
 }
 
 /// `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)`

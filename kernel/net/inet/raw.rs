@@ -1210,7 +1210,7 @@ fn diag_entry6(s: &RawSock) -> Option<InetDiagEntry<'_>> {
         daddr: IpAddr::V6(raddr),
         bound_if: s.sk.bound_dev_if(),
         mark: s.sk.mark.load(Ordering::Relaxed),
-        uid: s.sk.cred.euid,
+        uid: s.sk.cred.euid.raw(),
         ino: s.sk.ino.load(Ordering::Relaxed),
         rqueue: rmem as u32,
         ..InetDiagEntry::default()

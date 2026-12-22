@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use crate::arch::CurrentArch;
 use crate::arch::PerCpuOps;
 use crate::task::tasklist::{GlobalTaskTable, TASKLIST};
-use crate::task::{Cred, Pid, Task, Tid};
+use crate::task::{Cred, Gid, Pid, Task, Tid, UcountsRef, Uid};
 
 /// The boot CPU has per-CPU data (`init_bsp`); from then on every CPU
 /// running kernel code has its own
@@ -27,6 +27,35 @@ pub fn no_percpu_task() -> usize {
 /// switches (per-CPU `curr` 0). Root, tid 0, never in TASKLIST.
 pub static INIT_TASK: Task = Task::boot(0);
 
+/// Zero-clone borrowed view of the current task's subjective credentials (`!Send`).
+///
+/// While alive, increments the owning [`Task`]'s `cred_borrows` counter so
+/// `Task::set_cred` (`commit_creds`), `override_creds`, and dropping a
+/// `CredGuard` cannot replace or free the underlying `Cred` (they assert
+/// `cred_borrows == 0` before swapping). Safe to nest and safe to hold
+/// across blocking calls.
+pub struct CredRef<'a> {
+    task: &'a Task,
+    cred: &'a Cred,
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl core::ops::Deref for CredRef<'_> {
+    type Target = Cred;
+
+    #[inline]
+    fn deref(&self) -> &Cred {
+        self.cred
+    }
+}
+
+impl Drop for CredRef<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.task.cred_borrows.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// The running task (Linux `current`): a `!Send` handle valid while
 /// the task runs (the run queue holds its reference)
 pub struct Cur {
@@ -42,14 +71,30 @@ impl core::ops::Deref for Cur {
 }
 
 impl Cur {
-    /// Its credentials, copied (Linux current_cred: an override in
-    /// force, `task::override_creds`, else its own)
-    pub fn cred(&self) -> Cred {
-        // SAFETY: the task itself
-        unsafe { self.task.subj_cred() }
+    /// Borrow this task's subjective credentials without cloning (Linux
+    /// `current_cred`: an override in force via `task::override_creds`,
+    /// else its own credentials).
+    #[inline]
+    pub fn cred(&self) -> CredRef<'_> {
+        let prev = self.task.cred_borrows.fetch_add(1, Ordering::Acquire);
+        if prev == u32::MAX {
+            self.task.cred_borrows.fetch_sub(1, Ordering::Relaxed);
+            panic!("Task::cred_borrows overflow");
+        }
+        // SAFETY: `self` is `Cur` (`!Send`), proving `self.task` is the
+        // running task on this CPU; `cred_borrows > 0` prevents `set_cred`,
+        // `override_creds`, and `CredGuard::drop` from swapping or freeing
+        // either `cred` or `cred_override` while `CredRef` is live.
+        let cred = unsafe { self.task.subj_cred_ref() };
+        CredRef {
+            task: self.task,
+            cred,
+            _not_send: core::marker::PhantomData,
+        }
     }
 
-    /// A reference to its credentials (as `cred`)
+    /// A counted reference to its subjective credentials (only for sites
+    /// that truly need an owned `Arc<Cred>`, such as `File`, `Sock`, `fork`)
     pub fn cred_arc(&self) -> Arc<Cred> {
         // SAFETY: the task itself
         unsafe { self.task.subj_cred_arc() }
@@ -139,6 +184,67 @@ pub fn current() -> Cur {
         task,
         _not_send: core::marker::PhantomData,
     }
+}
+
+/// Borrow the current task's subjective credentials for the duration of `f`
+/// with zero `Cred` or `Arc` cloning.
+#[inline]
+pub fn with_current_cred<R>(f: impl FnOnce(&Cred) -> R) -> R {
+    let me = current();
+    let cred = me.cred();
+    f(&cred)
+}
+
+/// Obtain a counted `Arc<Cred>` for the current task's subjective credentials.
+///
+/// Prefer [`with_current_cred`] or [`Cur::cred`] unless storing an owned
+/// credential reference (e.g. `File::f_cred`, `Sock::cred`, `fork`, `exec`).
+#[inline]
+pub fn current_cred_arc() -> Arc<Cred> {
+    current().cred_arc()
+}
+
+/// Current task's real UID (zero-clone).
+#[inline]
+pub fn current_uid() -> Uid {
+    with_current_cred(|c| c.uid)
+}
+
+/// Current task's effective UID (zero-clone).
+#[inline]
+pub fn current_euid() -> Uid {
+    with_current_cred(|c| c.euid)
+}
+
+/// Current task's real GID (zero-clone).
+#[inline]
+pub fn current_gid() -> Gid {
+    with_current_cred(|c| c.gid)
+}
+
+/// Current task's effective GID (zero-clone).
+#[inline]
+pub fn current_egid() -> Gid {
+    with_current_cred(|c| c.egid)
+}
+
+/// Current task's filesystem UID (zero-clone).
+#[inline]
+pub fn current_fsuid() -> Uid {
+    with_current_cred(|c| c.fsuid)
+}
+
+/// Current task's filesystem GID (zero-clone).
+#[inline]
+pub fn current_fsgid() -> Gid {
+    with_current_cred(|c| c.fsgid)
+}
+
+/// Counted reference to the current task's per-user rlimit counters
+/// (clones only `UcountsRef`, never `Cred`).
+#[inline]
+pub fn current_ucounts() -> UcountsRef {
+    with_current_cred(|c| c.ucounts.clone())
 }
 
 /// The user registers of task `t` while it is in the kernel (Linux
@@ -249,12 +355,6 @@ pub fn current_fs() -> Option<alloc::sync::Arc<crate::fs::FsStruct>> {
 /// Returns None if there is no current task or no filesystem context.
 pub fn current_cwd() -> Option<crate::fs::Path> {
     current_fs().map(|fs| fs.get_pwd())
-}
-
-/// The current task's credentials, copied (Linux current_cred; the
-/// boot task's are root)
-pub fn current_cred() -> crate::task::Cred {
-    current().cred()
 }
 
 /// Get the total number of tasks in the system

@@ -8,7 +8,7 @@
 //! - sched_rr_get_interval
 //! - getcpu
 
-use crate::task::current::{current_cred, current_pgid, current_pid_ns, current_tid};
+use crate::task::current::{current_euid, current_pgid, current_pid_ns, current_tid, current_uid};
 use crate::task::tasklist::TaskRef;
 use crate::task::{SchedParam, Task};
 use crate::time::time_syscall::LinuxTimespec;
@@ -108,9 +108,9 @@ fn prio_tasks(which: i32, who: u64) -> KernelResult<alloc::vec::Vec<TaskRef>> {
 /// uid) && task_pid_vnr(p)); `f` takes only spin locks
 fn for_each_user_task(who: u64, mut f: impl FnMut(&Task)) {
     let uid = if who == 0 {
-        current_cred().uid
+        current_uid()
     } else {
-        who as crate::task::Uid
+        crate::task::Uid::new(who as u32)
     };
     let ns = current_pid_ns();
     let g = crate::sync::rcu::read_lock();
@@ -184,7 +184,7 @@ pub fn sys_setpriority(which: i32, who: i32, niceval: i32) -> KernelResult<()> {
         return Err(KernelError::NoProcess);
     }
     let who = u64::from(who as u32);
-    let caller_euid = current_cred().euid;
+    let caller_euid = current_euid();
 
     // Every thread named (Linux set_one_prio each): the first success
     // clears ESRCH, an error stays
@@ -271,7 +271,7 @@ pub fn sys_sched_setscheduler(
     }
 
     let t = sched_target(pid)?;
-    let euid = current_cred().euid;
+    let euid = current_euid();
     check_setscheduler(&t, policy, param.sched_priority, euid)?;
 
     // Set the scheduler
@@ -429,12 +429,7 @@ pub fn sys_sched_setparam(pid: i32, param_ptr: UserPtr<SchedParam>) -> KernelRes
     // Get current policy to preserve it
     let current_policy = super::core::lookup_task_policy(&t).ok_or(KernelError::NoProcess)?;
 
-    check_setscheduler(
-        &t,
-        current_policy,
-        param.sched_priority,
-        current_cred().euid,
-    )?;
+    check_setscheduler(&t, current_policy, param.sched_priority, current_euid())?;
 
     // Set the scheduler with current policy
     super::core::set_task_scheduler(&t, current_policy, param.sched_priority)
@@ -547,7 +542,7 @@ pub fn sys_sched_setaffinity(pid: i32, cpusetsize: u32, mask_ptr: UserPtr<u8>) -
 
     // Linux sched_setaffinity: the caller's own tasks (check_same_owner:
     // its euid is their uid or euid) or CAP_SYS_NICE
-    let euid = current_cred().euid;
+    let euid = current_euid();
     let owner = {
         let g = crate::sync::rcu::read_lock();
         let c = t.cred_rcu(&g);

@@ -556,10 +556,11 @@ impl Key {
 /// bits (Linux `key_task_permission(make_key_ref(key, 0), ...)`), used by
 /// `find_keyring_by_name` where possession is not granted by lookup.
 pub fn check_key_permission_unpossessed(key: &Key, needed: u32) -> bool {
-    let c = crate::task::current::current_cred();
+    let me = crate::task::current::current();
+    let c = me.cred();
     let perm = key.perm();
     let gid = key.gid();
-    let k = if key.uid() == c.fsuid {
+    let k = if key.uid() == c.fsuid.raw() {
         perm >> 16
     } else if gid != u32::MAX && perm & KEY_GRP_ALL != 0 && crate::fs::dac::in_group(&c, gid) {
         perm >> 8
@@ -576,10 +577,11 @@ pub fn check_key_permission_unpossessed(key: &Key, needed: u32) -> bool {
 /// thread, process or session keyring) adds the possessor bits. No root
 /// bypass: privileged operations check their own capability.
 pub fn check_key_permission(key: &Key, needed: u32) -> bool {
-    let c = crate::task::current::current_cred();
+    let me = crate::task::current::current();
+    let c = me.cred();
     let perm = key.perm();
     let gid = key.gid();
-    let mut k = if key.uid() == c.fsuid {
+    let mut k = if key.uid() == c.fsuid.raw() {
         perm >> 16
     } else if gid != u32::MAX && perm & KEY_GRP_ALL != 0 && crate::fs::dac::in_group(&c, gid) {
         perm >> 8

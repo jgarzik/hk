@@ -24,8 +24,10 @@ use super::superblock::SuperBlock;
 pub use crate::fs::chardev::DevId;
 
 use crate::task::Cred;
-/// Re-export credential types from task module
-pub use crate::task::{Gid, Uid};
+/// Raw filesystem / on-disk user ID (converted at the DAC / `Cred` boundary).
+pub type Uid = u32;
+/// Raw filesystem / on-disk group ID (converted at the DAC / `Cred` boundary).
+pub type Gid = u32;
 
 /// Re-export Timespec from time module
 pub use crate::time::Timespec;
@@ -2062,7 +2064,7 @@ pub fn setattr_prepare_as(c: &Cred, inode: &Inode, attr: &Iattr) -> Result<(), K
 
 /// Validate an attribute change for the current task (Linux `setattr_prepare`).
 pub fn setattr_prepare(inode: &Inode, attr: &Iattr) -> Result<(), KernelError> {
-    setattr_prepare_as(&super::dac::cred(), inode, attr)
+    crate::task::with_current_cred(|c| setattr_prepare_as(c, inode, attr))
 }
 
 /// Apply validated attribute fields (`mode`, `uid`, `gid`, `atime`, `mtime`,
@@ -2120,7 +2122,7 @@ pub fn simple_setattr(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError>
 /// - On success, strips `security.capability` when `kill_priv` is set and
 ///   emits `IN_ATTRIB` / `IN_MODIFY` / `IN_ACCESS` inotify events.
 pub fn notify_change(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-    use super::dac::{S_ISGID, S_ISUID, S_IXGRP, cred, in_group_or_capable, kill_fcap};
+    use super::dac::{S_ISGID, S_ISUID, S_IXGRP, in_group_or_capable, kill_fcap};
     use crate::io::inotify::{IN_ACCESS, IN_ATTRIB, IN_MODIFY, notify_inode};
 
     if inode.is_immutable() {
@@ -2142,7 +2144,6 @@ pub fn notify_change(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> 
     }
 
     let mut local = *attr;
-    let c = cred();
 
     // Sample one timestamp under i_rwsem if any field needs current time.
     let size_changed = local.size.is_some_and(|sz| sz != inode.get_size());
@@ -2182,7 +2183,8 @@ pub fn notify_change(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> 
         }
         if local.kill_sgid
             && p & S_ISGID != 0
-            && (p & S_IXGRP != 0 || !in_group_or_capable(&c, inode.gid()))
+            && (p & S_IXGRP != 0
+                || !crate::task::with_current_cred(|c| in_group_or_capable(c, inode.gid())))
         {
             kill |= S_ISGID;
         }
@@ -2194,7 +2196,7 @@ pub fn notify_change(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> 
         local.kill_suid = false;
         local.kill_sgid = false;
         let target_gid = local.gid.unwrap_or_else(|| inode.gid());
-        if !local.force && !in_group_or_capable(&c, target_gid) {
+        if !local.force && !crate::task::with_current_cred(|c| in_group_or_capable(c, target_gid)) {
             *perm &= !S_ISGID;
         }
     }
@@ -2799,10 +2801,11 @@ mod tests {
         ))
         .unwrap();
 
-        let owner = Cred::new(1000, 1000);
-        let mut other = Cred::new(2000, 2000);
-        let mut owner_in_grp = Cred::new(1000, 1000);
-        owner_in_grp.groups = GroupInfo::new(alloc::vec![3000]);
+        use crate::task::{Gid as CredGid, Uid as CredUid};
+        let owner = Cred::new(CredUid::new(1000), CredGid::new(1000));
+        let mut other = Cred::new(CredUid::new(2000), CredGid::new(2000));
+        let mut owner_in_grp = Cred::new(CredUid::new(1000), CredGid::new(1000));
+        owner_in_grp.groups = GroupInfo::new(alloc::vec![CredGid::new(3000)]);
 
         // Unprivileged non-owner: uid/gid/mode/explicit-times -> EPERM
         assert_eq!(
@@ -2931,7 +2934,7 @@ mod tests {
         );
 
         // Force bypasses ownership checks
-        other.fsuid = 2000;
+        other.fsuid = CredUid::new(2000);
         assert_eq!(
             setattr_prepare_as(
                 &other,

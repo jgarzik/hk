@@ -151,15 +151,16 @@ pub struct PeerCred {
 
 impl PeerCred {
     fn current() -> Self {
-        let c = crate::task::current_cred();
+        let (uid, gid, groups) =
+            crate::task::with_current_cred(|c| (c.euid.raw(), c.egid.raw(), c.groups.clone()));
         Self {
             pid: crate::task::pid::find_pid(
                 &crate::ns::INIT_PID_NS,
                 crate::task::current::current_pid() as u32,
             ),
-            uid: c.euid,
-            gid: c.egid,
-            groups: c.groups.clone(),
+            uid,
+            gid,
+            groups,
         }
     }
 }
@@ -964,7 +965,7 @@ impl UnixSock {
         b.try_reserve_exact(g.len() * 4)
             .map_err(|_| KernelError::OutOfMemory)?;
         for &k in g {
-            b.extend_from_slice(&ns.from_kgid_munged(k).to_ne_bytes());
+            b.extend_from_slice(&ns.from_kgid_munged(k.raw()).to_ne_bytes());
         }
         Ok(OptOut::Whole(b))
     }
@@ -1080,7 +1081,9 @@ fn find_other(net: &NetNamespace, a: &[u8], stype: i32) -> Result<Arc<UnixSock>,
     let (path, _) = bsd_name(a)?;
     let d = crate::fs::namei::lookup_path(&path)?;
     let inode = d.get_inode().ok_or(KernelError::NotFound)?;
-    crate::fs::dac::permission_as(&crate::task::current_cred(), &inode, crate::fs::MAY_WRITE)?;
+    crate::task::with_current_cred(|c| {
+        crate::fs::dac::permission_as(c, &inode, crate::fs::MAY_WRITE)
+    })?;
     if !inode.mode().is_socket() {
         return Err(KernelError::ConnectionRefused);
     }

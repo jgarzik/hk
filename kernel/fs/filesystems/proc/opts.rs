@@ -159,7 +159,7 @@ impl ProcOpts {
         if h < min {
             return true;
         }
-        if crate::fs::dac::in_group(&crate::fs::dac::cred(), gid) {
+        if crate::task::with_current_cred(|c| crate::fs::dac::in_group(c, gid)) {
             return true;
         }
         crate::task::ptrace::may_access_task(t, true)

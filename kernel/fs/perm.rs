@@ -55,14 +55,15 @@ fn do_faccessat(dirfd: i32, path_ptr: UserPtr<u8>, mode: i32, flags: i32) -> Ker
     }
     let d = resolve(dirfd, path_ptr, flags, true)?;
     let inode = inode_of(&d.dentry)?;
-    let cur = dac::cred();
-    let c = if flags & AT_EACCESS != 0 {
-        cur
-    } else {
-        dac::access_cred(&cur)
-    };
     // R_OK/W_OK/X_OK are MAY_READ/MAY_WRITE/MAY_EXEC
-    dac::permission_as(&c, &inode, mode as u32 | MAY_ACCESS)?;
+    if flags & AT_EACCESS != 0 {
+        crate::task::with_current_cred(|c| {
+            dac::permission_as(c, &inode, mode as u32 | MAY_ACCESS)
+        })?;
+    } else {
+        let c = crate::task::with_current_cred(dac::access_cred);
+        dac::permission_as(&c, &inode, mode as u32 | MAY_ACCESS)?;
+    }
     // SuS: W_OK of a file on a read-only mount is EROFS (devices,
     // FIFOs and sockets are fine)
     let special = inode.mode().is_device() || inode.mode().is_fifo() || inode.mode().is_socket();

@@ -2,7 +2,6 @@
 
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kalloc::try_arc;
 
 use crate::task::prctl_ops::{
     PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, PR_CAP_AMBIENT_IS_SET, PR_CAP_AMBIENT_LOWER,
@@ -171,61 +170,63 @@ fn prctl_tsc(
 /// `PR_CAPBSET_READ`/`DROP`, `PR_GET`/`SET_SECUREBITS`,
 /// `PR_GET`/`SET_KEEPCAPS`, and `PR_CAP_AMBIENT`.
 fn cap_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> KernelResult<i64> {
+    use crate::task::Cap;
     use crate::task::securebits::{
         SECBIT_KEEP_CAPS, SECBIT_KEEP_CAPS_LOCKED, SECBIT_NO_CAP_AMBIENT_RAISE, SECURE_ALL_BITS,
         SECURE_ALL_LOCKS,
     };
-    let old = super::current_cred();
-    let valid_cap = |c: u64| u32::try_from(c).ok().filter(|&n| super::cap_valid(n));
+    let valid_cap = |c: u64| u32::try_from(c).ok().and_then(Cap::from_u32);
 
     match option {
         PR_CAPBSET_READ => {
             let cap = valid_cap(arg2).ok_or(KernelError::InvalidArgument)?;
-            Ok(i64::from(old.cap_bset.has(cap)))
+            Ok(i64::from(super::with_current_cred(|c| c.cap_bset.has(cap))))
         }
         PR_CAPBSET_DROP => {
             if !super::capable(super::CAP_SETPCAP) {
                 return Err(KernelError::NotPermitted);
             }
             let cap = valid_cap(arg2).ok_or(KernelError::InvalidArgument)?;
-            let mut new = old;
+            let mut new = super::prepare_creds()?;
             new.cap_bset.drop(cap);
-            super::commit_creds(try_arc(new)?);
+            super::commit_creds(new);
             Ok(0)
         }
-        PR_GET_SECUREBITS => Ok(i64::from(old.securebits)),
+        PR_GET_SECUREBITS => Ok(i64::from(super::with_current_cred(|c| c.securebits))),
         PR_SET_SECUREBITS => {
             let allowed = u64::from(SECURE_ALL_LOCKS | SECURE_ALL_BITS);
             if arg2 & !allowed != 0 {
                 return Err(KernelError::NotPermitted);
             }
             let req = arg2 as u32;
-            let locked_changed =
-                (((old.securebits & SECURE_ALL_LOCKS) >> 1) & (old.securebits ^ req)) != 0;
-            let unlock_attempt = (old.securebits & SECURE_ALL_LOCKS & !req) != 0;
+            let old_bits = super::with_current_cred(|c| c.securebits);
+            let locked_changed = (((old_bits & SECURE_ALL_LOCKS) >> 1) & (old_bits ^ req)) != 0;
+            let unlock_attempt = (old_bits & SECURE_ALL_LOCKS & !req) != 0;
             if locked_changed || unlock_attempt || !super::capable(super::CAP_SETPCAP) {
                 return Err(KernelError::NotPermitted);
             }
-            let mut new = old;
+            let mut new = super::prepare_creds()?;
             new.securebits = req;
-            super::commit_creds(try_arc(new)?);
+            super::commit_creds(new);
             Ok(0)
         }
-        PR_GET_KEEPCAPS => Ok(i64::from(old.securebits & SECBIT_KEEP_CAPS != 0)),
+        PR_GET_KEEPCAPS => Ok(i64::from(super::with_current_cred(|c| {
+            c.securebits & SECBIT_KEEP_CAPS != 0
+        }))),
         PR_SET_KEEPCAPS => {
             if arg2 > 1 {
                 return Err(KernelError::InvalidArgument);
             }
-            if old.securebits & SECBIT_KEEP_CAPS_LOCKED != 0 {
+            if super::with_current_cred(|c| c.securebits & SECBIT_KEEP_CAPS_LOCKED != 0) {
                 return Err(KernelError::NotPermitted);
             }
-            let mut new = old;
+            let mut new = super::prepare_creds()?;
             if arg2 != 0 {
                 new.securebits |= SECBIT_KEEP_CAPS;
             } else {
                 new.securebits &= !SECBIT_KEEP_CAPS;
             }
-            super::commit_creds(try_arc(new)?);
+            super::commit_creds(new);
             Ok(0)
         }
         PR_CAP_AMBIENT => {
@@ -233,9 +234,9 @@ fn cap_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> KernelR
                 if arg3 | arg4 | arg5 != 0 {
                     return Err(KernelError::InvalidArgument);
                 }
-                let mut new = old;
+                let mut new = super::prepare_creds()?;
                 new.cap_ambient = super::CAP_EMPTY_SET;
-                super::commit_creds(try_arc(new)?);
+                super::commit_creds(new);
                 return Ok(0);
             }
             let cap = valid_cap(arg3).ok_or(KernelError::InvalidArgument)?;
@@ -243,23 +244,27 @@ fn cap_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> KernelR
                 return Err(KernelError::InvalidArgument);
             }
             match arg2 {
-                PR_CAP_AMBIENT_IS_SET => Ok(i64::from(old.cap_ambient.has(cap))),
+                PR_CAP_AMBIENT_IS_SET => Ok(i64::from(super::with_current_cred(|c| {
+                    c.cap_ambient.has(cap)
+                }))),
                 PR_CAP_AMBIENT_RAISE => {
-                    if !old.cap_permitted.has(cap)
-                        || !old.cap_inheritable.has(cap)
-                        || old.securebits & SECBIT_NO_CAP_AMBIENT_RAISE != 0
-                    {
+                    let allowed = super::with_current_cred(|c| {
+                        c.cap_permitted.has(cap)
+                            && c.cap_inheritable.has(cap)
+                            && c.securebits & SECBIT_NO_CAP_AMBIENT_RAISE == 0
+                    });
+                    if !allowed {
                         return Err(KernelError::NotPermitted);
                     }
-                    let mut new = old;
+                    let mut new = super::prepare_creds()?;
                     new.cap_ambient.raise(cap);
-                    super::commit_creds(try_arc(new)?);
+                    super::commit_creds(new);
                     Ok(0)
                 }
                 PR_CAP_AMBIENT_LOWER => {
-                    let mut new = old;
+                    let mut new = super::prepare_creds()?;
                     new.cap_ambient.drop(cap);
-                    super::commit_creds(try_arc(new)?);
+                    super::commit_creds(new);
                     Ok(0)
                 }
                 _ => Err(KernelError::InvalidArgument),

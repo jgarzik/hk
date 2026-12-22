@@ -314,7 +314,7 @@ impl MqQueue {
     /// A queue charged as `charge` (see [`mq_charge`])
     fn new(mode: u32, maxmsg: i64, msgsize: i64, charge: (UcountsRef, u64)) -> Self {
         // Get current task's effective uid/gid as owner
-        let cred = crate::task::current::current_cred();
+        let (fsuid, fsgid) = crate::task::with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
         Self {
             maxmsg,
             msgsize,
@@ -322,8 +322,8 @@ impl MqQueue {
             cache_empty: core::sync::atomic::AtomicBool::new(true),
             mode,
             // Linux mqueue_get_inode: the creator's fsuid and fsgid
-            uid: cred.fsuid,
-            gid: cred.fsgid,
+            uid: fsuid,
+            gid: fsgid,
             waitq_send: WaitQueue::new(),
             waitq_recv: WaitQueue::new(),
             charge,
@@ -339,15 +339,16 @@ impl MqQueue {
             O_WRONLY => MAY_WRITE,
             _ => MAY_READ | MAY_WRITE,
         };
-        let cred = crate::task::current::current_cred();
-        crate::fs::dac::permission_ids(
-            &cred,
-            self.uid,
-            self.gid,
-            self.mode as u16 & 0o7777,
-            false,
-            mask,
-        )
+        crate::task::with_current_cred(|cred| {
+            crate::fs::dac::permission_ids(
+                cred,
+                self.uid,
+                self.gid,
+                self.mode as u16 & 0o7777,
+                false,
+                mask,
+            )
+        })
         .is_ok()
     }
 
@@ -356,8 +357,8 @@ impl MqQueue {
     /// there are everyone's, so the sticky bit decides (check_sticky):
     /// the queue's owner, the directory's (root) or CAP_FOWNER
     fn may_unlink(&self) -> bool {
-        let cred = crate::task::current::current_cred();
-        cred.fsuid == self.uid || cred.fsuid == 0 || crate::task::capable(crate::task::CAP_FOWNER)
+        let fsuid = crate::task::current_fsuid();
+        fsuid.raw() == self.uid || fsuid.is_root() || crate::task::capable(crate::task::CAP_FOWNER)
     }
 
     fn get_attr(&self, nonblock: bool) -> MqAttr {
@@ -500,7 +501,7 @@ fn mesgq_info(sig: Signal, value: u64, owner: &crate::task::pid::Pid) -> crate::
     let me = crate::task::current::current_pid();
     let fields = SigFields::Rt {
         pid: crate::task::pid::nr_ns(me, owner.ns()) as i32,
-        uid: crate::task::current_cred().uid,
+        uid: crate::task::current_uid().raw(),
         value,
     };
     SendInfo::Info(SigInfo::new(sig, si_code::SI_MESGQ, fields))
@@ -636,7 +637,7 @@ fn mq_bytes(maxmsg: i64, msgsize: i64) -> u64 {
 /// without CAP_SYS_RESOURCE, EMFILE past `limit` (the caller's
 /// RLIMIT_MSGQUEUE); the charge, holding a reference to the counters
 fn mq_charge(bytes: u64, limit: u64) -> Result<(UcountsRef, u64), KernelError> {
-    let ucounts = crate::task::current::current_cred().ucounts;
+    let ucounts = crate::task::current_ucounts();
     let cap = crate::task::capable(crate::task::CAP_SYS_RESOURCE);
     let mut queues = MQ_ACCT.lock();
     if *queues >= QUEUES_MAX && !cap {

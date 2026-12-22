@@ -1075,7 +1075,7 @@ pub fn ptrace_do_notify(signr: u32, exit_code: u32, why: Why) -> Option<Signal> 
         sig,
         exit_code as i32,
         crate::task::pid::vnr(me.tid()) as i32,
-        crate::task::current_cred().uid,
+        crate::task::current_uid().raw(),
     );
     ptrace_stop_why(exit_code, why, Some(info)).0
 }
@@ -1240,7 +1240,7 @@ pub fn ptrace_report_syscall(entry: bool) {
         SIGTRAP,
         code as i32,
         crate::task::pid::vnr(me.tid()) as i32,
-        crate::task::current_cred().uid,
+        crate::task::current_uid().raw(),
     );
     // Linux send_sig(exit_code, current, 1): SEND_SIG_PRIV
     if let (Some(sig), _) = ptrace_stop(code, Some(info)) {
@@ -1430,23 +1430,30 @@ fn may_access_view(t: &Task, fscreds: bool) -> bool {
 
 /// What the access check reads of a target (TASKLIST held): its
 /// credentials and its address space's dumpability, if it has one
-fn access_ids(v: &tasklist::TaskView<'_>) -> (crate::task::Cred, Option<u8>) {
-    (v.cred(), v.task.task_lock().mm().map(|m| m.dumpable()))
+fn access_ids(v: &tasklist::TaskView<'_>) -> (alloc::sync::Arc<crate::task::Cred>, Option<u8>) {
+    (
+        v.task.cred_arc(),
+        v.task.task_lock().mm().map(|m| m.dumpable()),
+    )
 }
 
 /// [`may_access`]'s decision on `target` ([`access_ids`]; None: no task)
-fn access_ok(target: Option<(crate::task::Cred, Option<u8>)>, fscreds: bool) -> bool {
+fn access_ok(
+    target: Option<(alloc::sync::Arc<crate::task::Cred>, Option<u8>)>,
+    fscreds: bool,
+) -> bool {
     use crate::task::dumpable::SUID_DUMP_USER;
-    let me = current::current_cred();
     let Some((c, dumpable)) = target else {
         return false;
     };
+    let (u, g) = crate::task::with_current_cred(|me| {
+        if fscreds {
+            (me.fsuid, me.fsgid)
+        } else {
+            (me.uid, me.gid)
+        }
+    });
     let cap = capable(CAP_SYS_PTRACE);
-    let (u, g) = if fscreds {
-        (me.fsuid, me.fsgid)
-    } else {
-        (me.uid, me.gid)
-    };
     let ids = u == c.uid && u == c.euid && u == c.suid && g == c.gid && g == c.egid && g == c.sgid;
     if !ids && !cap {
         return false;

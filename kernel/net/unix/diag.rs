@@ -115,7 +115,7 @@ impl UnixSock {
             }
             nb.put(UNIX_DIAG_SHUTDOWN, &[self.sk.shutdown()])?;
             if want(SHOW_UID) {
-                nb.put_u32(UNIX_DIAG_UID, self.sk.cred.fsuid)?;
+                nb.put_u32(UNIX_DIAG_UID, self.sk.cred.fsuid.raw())?;
             }
             Ok(())
         })

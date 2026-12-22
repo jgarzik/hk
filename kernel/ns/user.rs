@@ -321,8 +321,8 @@ impl UserNamespace {
             return Err(KernelError::NoSpace);
         }
 
-        // Get creator's credentials
-        let cred = current::current_cred();
+        // Get creator's real UID
+        let owner = current::current_uid().raw();
         let nodes = super::tree::Nodes::new()?;
         let inum = super::inum::Inum::alloc()?;
 
@@ -331,7 +331,7 @@ impl UserNamespace {
             gid_map: UidGidMap::default(),
             level: parent.level + 1,
             parent: Some(parent.clone()),
-            owner: cred.uid,
+            owner,
             ns: super::NsCommon::new(inum),
         })?;
         // Linux create_user_ns: ns_tree_add once made
@@ -448,19 +448,19 @@ impl UserNamespace {
             ext.lower_first = klower;
         }
 
-        let cred = current::current_cred();
+        let (euid, egid) = current::with_current_cred(|c| (c.euid.raw(), c.egid.raw()));
         let cap = if is_gid {
             crate::task::CAP_SETGID
         } else {
             crate::task::CAP_SETUID
         };
         let has_cap = crate::task::capable(cap);
-        let single_self = extents.len() == 1 && extents[0].count == 1 && self.owner == cred.euid;
+        let single_self = extents.len() == 1 && extents[0].count == 1 && self.owner == euid;
         if is_gid {
-            let egid_match = single_self && extents[0].lower_first == cred.egid;
+            let egid_match = single_self && extents[0].lower_first == egid;
             map.set_mapping_if(extents, |denied| has_cap || (egid_match && denied))
         } else {
-            if !(has_cap || (single_self && extents[0].lower_first == cred.euid)) {
+            if !(has_cap || (single_self && extents[0].lower_first == euid)) {
                 return Err(KernelError::NotPermitted);
             }
             map.set_mapping(extents)

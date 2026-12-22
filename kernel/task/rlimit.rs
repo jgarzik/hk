@@ -19,7 +19,7 @@
 
 use crate::signal::get_task_signal_struct;
 use crate::task::Task;
-use crate::task::current::{current, current_cred};
+use crate::task::current::{current, with_current_cred};
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
@@ -301,13 +301,13 @@ fn check_prlimit_permission(target: &Task) -> KernelResult<()> {
     if current().is(target) {
         return Ok(());
     }
-    let me = current_cred();
+    let (my_uid, my_gid) = with_current_cred(|me| (me.uid, me.gid));
     // __task_cred under rcu_read_lock (Linux)
     let id_match = {
         let g = crate::sync::rcu::read_lock();
         let t = target.cred_rcu(&g);
-        [t.uid, t.euid, t.suid].iter().all(|&u| u == me.uid)
-            && [t.gid, t.egid, t.sgid].iter().all(|&g| g == me.gid)
+        [t.uid, t.euid, t.suid].iter().all(|&u| u == my_uid)
+            && [t.gid, t.egid, t.sgid].iter().all(|&g| g == my_gid)
     };
     if !id_match && !crate::task::capable(crate::task::CAP_SYS_RESOURCE) {
         return Err(KernelError::NotPermitted);

@@ -107,15 +107,15 @@ impl FOwner {
     /// Linux __f_setown: `pid` of `kind` with the caller's uids, unless
     /// an owner is set and not `force`; the old pid goes after unlocking
     fn set(&self, pid: Option<Arc<Pid>>, kind: PidType, force: bool) {
-        let cred = crate::task::current_cred();
+        let (uid, euid) = crate::task::with_current_cred(|c| (c.uid, c.euid));
         let mut st = self.st.write();
         if !force && st.pid.is_some() {
             drop(st);
             return;
         }
         if pid.is_some() {
-            st.uid = cred.uid;
-            st.euid = cred.euid;
+            st.uid = uid;
+            st.euid = euid;
         }
         st.kind = kind;
         let old = core::mem::replace(&mut st.pid, pid);
@@ -442,8 +442,9 @@ fn band(reason: i32) -> i64 {
 /// The owner's setter may signal task `t` (Linux sigio_perm: setter
 /// root, or its uid or euid is the target's uid or saved uid)
 fn sigio_perm(o: &Owner, t: &TaskView<'_>) -> bool {
-    let cred = t.cred();
-    o.euid == 0
+    let g = crate::sync::rcu::read_lock();
+    let cred = t.task.cred_rcu(&g);
+    o.euid.is_root()
         || o.euid == cred.suid
         || o.euid == cred.uid
         || o.uid == cred.suid

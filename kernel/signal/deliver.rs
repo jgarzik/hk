@@ -283,7 +283,7 @@ fn tracer_info(t: &Task, sig: Signal) -> SigInfo {
     let (pid, uid) = {
         let g = crate::sync::rcu::read_lock();
         t.tracer(&g).map_or((0, 0), |tr| {
-            (tr.pid_nr_ns(t.pid_ns(), &g), tr.cred_rcu(&g).uid)
+            (tr.pid_nr_ns(t.pid_ns(), &g), tr.cred_rcu(&g).uid.raw())
         })
     };
     SigInfo::kill(sig, si_code::SI_USER, pid as i32, uid)

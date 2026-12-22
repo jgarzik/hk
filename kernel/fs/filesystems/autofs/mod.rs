@@ -30,7 +30,9 @@ use crate::fs::superblock::{
 use crate::sync::Mutex;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::Cred;
-use crate::task::current::{current_cred, current_fs, current_pgid_vnr, current_pid, current_tid};
+use crate::task::current::{
+    current_fs, current_pgid_vnr, current_pid, current_tid, with_current_cred,
+};
 use crate::task::{CAP_SYS_ADMIN, capable};
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user};
 use crate::util::error::KernelError;
@@ -258,9 +260,7 @@ impl AutofsSbInfo {
         if name.len() > 255 {
             return Err(KernelError::NameTooLong);
         }
-        let cred = current_cred();
-        let uid = cred.uid;
-        let gid = cred.gid;
+        let (uid, gid) = with_current_cred(|c| (c.uid.raw(), c.gid.raw()));
         let pid = current_tid() as u32;
         let tgid = current_pid() as u32;
 
@@ -467,14 +467,14 @@ impl AutofsInodeOps {
                 && is_root_inode(sb, dir)
             {
                 let ino = sbi.next_ino.fetch_add(1, Ordering::Relaxed);
-                let cred = current_cred();
+                let (fsuid, fsgid) = with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
                 let now = crate::time::TIMEKEEPER.current_time();
                 let child = Inode::alloc(
                     Inode::new(
                         ino,
                         InodeMode::directory(0o755),
-                        cred.fsuid,
-                        cred.fsgid,
+                        fsuid,
+                        fsgid,
                         0,
                         now,
                         Some(sb),
@@ -540,14 +540,14 @@ impl InodeOps for AutofsInodeOps {
                 return Err(KernelError::AlreadyExists);
             }
             let ino = sbi.next_ino.fetch_add(1, Ordering::Relaxed);
-            let cred = current_cred();
+            let (fsuid, fsgid) = with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
             let now = crate::time::TIMEKEEPER.current_time();
             let child = Inode::alloc(
                 Inode::new(
                     ino,
                     InodeMode::directory(mode.perm() & 0o777),
-                    cred.fsuid,
-                    cred.fsgid,
+                    fsuid,
+                    fsgid,
                     0,
                     now,
                     Some(sb),
@@ -595,7 +595,7 @@ impl InodeOps for AutofsInodeOps {
                 return Err(KernelError::AlreadyExists);
             }
             let ino = sbi.next_ino.fetch_add(1, Ordering::Relaxed);
-            let cred = current_cred();
+            let (fsuid, fsgid) = with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
             let now = crate::time::TIMEKEEPER.current_time();
             let mut t = Vec::new();
             t.try_reserve_exact(target.len())
@@ -604,8 +604,8 @@ impl InodeOps for AutofsInodeOps {
             let child = Inode::alloc(Inode::new(
                 ino,
                 InodeMode::symlink(),
-                cred.fsuid,
-                cred.fsgid,
+                fsuid,
+                fsgid,
                 target.len() as u64,
                 now,
                 Some(sb),
@@ -831,8 +831,8 @@ fn autofs_d_manage(path: &Path, allow_automount: bool, no_xdev: bool) -> Result<
         if !pending || sbi.is_oz_mode() {
             return Err(KernelError::IsDirectory);
         }
-        let cred = current_cred();
-        dir_set_requester(&inode, cred.uid, cred.gid);
+        let (uid, gid) = with_current_cred(|c| (c.uid.raw(), c.gid.raw()));
+        dir_set_requester(&inode, uid, gid);
         // Linux follow_automount(): negative (pending) indirect autofs entries
         // always invoke the daemon even under AT_NO_AUTOMOUNT (e.g. lstat),
         // because the daemon must either instantiate them or FAIL(ENOENT).
@@ -860,8 +860,8 @@ fn autofs_d_manage(path: &Path, allow_automount: bool, no_xdev: bool) -> Result<
         let inode = path.dentry.get_inode();
         let ino = inode.as_ref().map_or(1, |i| i.ino);
         if let Some(ref ri) = inode {
-            let cred = current_cred();
-            dir_set_requester(ri, cred.uid, cred.gid);
+            let (uid, gid) = with_current_cred(|c| (c.uid.raw(), c.gid.raw()));
+            dir_set_requester(ri, uid, gid);
         }
         sbi.wait_for_daemon(b"", AUTOFS_PTYPE_MISSING_DIRECT, ino)?;
         Ok(())
@@ -933,15 +933,15 @@ fn parse_i32_ascii(b: &[u8]) -> Option<i32> {
 }
 
 fn parse_autofs_opts(data: &[u8]) -> Result<AutofsOpts, KernelError> {
-    let cred = current_cred();
+    let (uid, gid) = with_current_cred(|c| (c.uid.raw(), c.gid.raw()));
     let mut opts = AutofsOpts {
         pipefd: None,
         pgrp: current_pgid_vnr(),
         min_proto: AUTOFS_MIN_PROTO_VERSION,
         max_proto: AUTOFS_MAX_PROTO_VERSION,
         autofs_type: AUTOFS_TYPE_INDIRECT,
-        uid: cred.uid,
-        gid: cred.gid,
+        uid,
+        gid,
     };
 
     for kv in data.split(|&b| b == b',').filter(|s| !s.is_empty()) {

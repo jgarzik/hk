@@ -229,9 +229,10 @@ fn can_do_file_pageout(vma: &Vma) -> bool {
     let Some(inode) = file.get_inode() else {
         return false;
     };
-    let cred = crate::task::current::current_cred();
-    crate::fs::dac::owner_or_capable(&cred, &inode)
-        || crate::fs::dac::generic_permission(&cred, &inode, crate::fs::dac::MAY_WRITE).is_ok()
+    crate::task::with_current_cred(|cred| {
+        crate::fs::dac::owner_or_capable(cred, &inode)
+            || crate::fs::dac::generic_permission(cred, &inode, crate::fs::dac::MAY_WRITE).is_ok()
+    })
 }
 
 /// MADV_COLD (deactivate) or MADV_PAGEOUT (reclaim) the anonymous, shmem, or

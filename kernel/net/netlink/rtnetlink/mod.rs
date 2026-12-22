@@ -81,7 +81,7 @@ pub(crate) struct RtnlHandler {
     pub family: u8,
     pub msg_type: u16,
     /// Required capability (`Some(CAP_NET_ADMIN)` for NEW/DEL/SET, `None` for GET).
-    pub cap_needed: Option<u32>,
+    pub cap_needed: Option<crate::task::Cap>,
     pub flags: u32,
     pub doit: Option<RtnlDoFn>,
     pub dumpit: Option<RtnlDumpStartFn>,
@@ -90,7 +90,7 @@ pub(crate) struct RtnlHandler {
 const fn handler(
     family: u8,
     msg_type: u16,
-    cap_needed: Option<u32>,
+    cap_needed: Option<crate::task::Cap>,
     flags: u32,
     doit: Option<RtnlDoFn>,
     dumpit: Option<RtnlDumpStartFn>,

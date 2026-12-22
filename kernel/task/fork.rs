@@ -393,8 +393,8 @@ fn fork_creds(t: &mut Task, me: &Cur, flags: u64) -> KernelResult<crate::task::N
     let keys = crate::keys::keyring::fork_keyrings(
         &parent_keys,
         flags & CLONE_THREAD != 0,
-        parent_cred.fsuid,
-        parent_cred.fsgid,
+        parent_cred.fsuid.raw(),
+        parent_cred.fsgid.raw(),
     );
     *t.keyrings.get_mut() = keys;
     // Every task, threads included, is charged to its real uid until

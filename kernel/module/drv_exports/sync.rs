@@ -148,14 +148,14 @@ export_symbol!(hk_cond_resched);
 /// Current task's filesystem UID (`current_fsuid`).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_current_fsuid() -> u32 {
-    crate::fs::dac::cred().fsuid
+    crate::task::current_fsuid().raw()
 }
 export_symbol!(hk_current_fsuid);
 
 /// Current task's filesystem GID (`current_fsgid`).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_current_fsgid() -> u32 {
-    crate::fs::dac::cred().fsgid
+    crate::task::current_fsgid().raw()
 }
 export_symbol!(hk_current_fsgid);
 
@@ -169,7 +169,7 @@ export_symbol!(hk_current_umask);
 /// Check whether the current task holds capability `cap` (`capable`).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_capable(cap: u32) -> bool {
-    crate::task::capable(cap)
+    crate::task::Cap::from_u32(cap).is_some_and(crate::task::capable)
 }
 export_symbol!(hk_capable);
 

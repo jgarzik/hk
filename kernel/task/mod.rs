@@ -3,6 +3,7 @@
 pub mod acct;
 pub(crate) mod argstr;
 pub(crate) mod binfmt_script;
+pub mod cap;
 pub mod cred;
 pub mod current;
 pub mod exec;
@@ -32,6 +33,20 @@ pub mod tasklist;
 pub mod ucount;
 pub mod umh;
 pub mod workqueue;
+pub use cap::{
+    CAP_AUDIT_CONTROL, CAP_BLOCK_SUSPEND, CAP_BPF, CAP_CHECKPOINT_RESTORE, CAP_CHOWN,
+    CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_EMPTY_SET, CAP_FOWNER, CAP_FSETID, CAP_FULL_SET,
+    CAP_IPC_LOCK, CAP_IPC_OWNER, CAP_KILL, CAP_LAST_CAP, CAP_MKNOD, CAP_NET_ADMIN,
+    CAP_NET_BIND_SERVICE, CAP_NET_BROADCAST, CAP_NET_RAW, CAP_SETFCAP, CAP_SETGID, CAP_SETPCAP,
+    CAP_SETUID, CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_CHROOT, CAP_SYS_MODULE, CAP_SYS_NICE,
+    CAP_SYS_PACCT, CAP_SYS_PTRACE, CAP_SYS_RAWIO, CAP_SYS_RESOURCE, CAP_SYS_TIME,
+    CAP_SYS_TTY_CONFIG, CAP_SYSLOG, CAP_WAKE_ALARM, Cap, KernelCap, capable, securebits,
+};
+pub use cred::{Cred, Gid, GroupInfo, NGROUPS_MAX, Uid, commit_creds, copy_creds, prepare_creds};
+pub use current::{
+    CredRef, current_cred_arc, current_euid, current_fsgid, current_fsuid, current_ucounts,
+    current_uid, with_current_cred,
+};
 #[cfg(test)]
 pub use ucount::alloc_ucounts;
 pub use ucount::{Ucount, Ucounts, UcountsRef, set_cred_ucounts};
@@ -120,7 +135,7 @@ pub mod wait_options {
 }
 
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kalloc::{arc_nofail, try_arc};
+use crate::util::kalloc::arc_nofail;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -138,254 +153,13 @@ pub type Pid = u64;
 /// Thread ID type
 pub type Tid = u64;
 
-/// User ID type (Linux-compatible)
-pub type Uid = u32;
-
-/// Group ID type (Linux-compatible)
-pub type Gid = u32;
-
-/// Task credentials (Linux-compatible model)
-///
-/// Linux has multiple credential sets: real, effective, saved, filesystem.
-/// For permission checking, fsuid/fsgid are used. This tracks all eight IDs
-/// as Linux does, plus the five capability sets.
-///
-/// Mirrors Linux's `struct cred` from include/linux/cred.h
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cred {
-    /// Real user ID
-    pub uid: Uid,
-    /// Real group ID
-    pub gid: Gid,
-    /// Saved set-user-ID (for setuid binaries and privilege switching)
-    pub suid: Uid,
-    /// Saved set-group-ID (for setgid binaries and privilege switching)
-    pub sgid: Gid,
-    /// Effective user ID
-    pub euid: Uid,
-    /// Effective group ID
-    pub egid: Gid,
-    /// Filesystem user ID (used for permission checks)
-    pub fsuid: Uid,
-    /// Filesystem group ID (used for permission checks)
-    pub fsgid: Gid,
-
-    // Capability sets (mirrors Linux's struct cred)
-    /// Capabilities children can inherit
-    pub cap_inheritable: KernelCap,
-    /// Capabilities we're permitted to use
-    pub cap_permitted: KernelCap,
-    /// Capabilities we can actually use (checked by capable())
-    pub cap_effective: KernelCap,
-    /// Capability bounding set (limits caps that can be gained)
-    pub cap_bset: KernelCap,
-    /// Ambient capability set (automatically inherited by children)
-    pub cap_ambient: KernelCap,
-    /// Capability securebits (Linux `cred->securebits`: `securebits::SECBIT_*`)
-    pub securebits: u32,
-    /// Supplementary groups, sorted (Linux group_info)
-    pub groups: GroupInfo,
-    /// The real uid's counters (Linux cred->ucounts): a counted
-    /// reference, pointed at a new uid's by `set_cred_ucounts` before a
-    /// uid change is committed
-    pub ucounts: UcountsRef,
-    /// Its deferred release once a task stops publishing it (Linux
-    /// cred->rcu, put_cred_rcu): [`TaskCred`]'s retired references
-    /// go through `put_rcu`
-    pub rcu: CredRcu,
-}
-
-/// A [`Cred`]'s `RcuPuts`: a copy gets a fresh one, and it takes no
-/// part in comparison or printing
-#[derive(Default)]
-pub struct CredRcu(crate::sync::rcu::RcuPuts);
-
-impl CredRcu {
-    pub const fn new() -> Self {
-        Self(crate::sync::rcu::RcuPuts::new())
-    }
-}
-
-impl Clone for CredRcu {
-    fn clone(&self) -> Self {
-        Self::new()
-    }
-}
-
-impl PartialEq for CredRcu {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for CredRcu {}
-
-impl core::fmt::Debug for CredRcu {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("CredRcu")
-    }
-}
-
-// SAFETY: a field of Cred named for this use only (CredRcu.0)
-unsafe impl crate::sync::rcu::HasRcuPuts for Cred {
-    fn rcu_puts(&self) -> &crate::sync::rcu::RcuPuts {
-        &self.rcu.0
-    }
-}
-
-/// Supplementary group list (Linux struct group_info): sorted and
-/// shared, replaced whole by setgroups; empty without an allocation
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GroupInfo(Option<Arc<[Gid]>>);
-
-/// Linux NGROUPS_MAX
-pub const NGROUPS_MAX: usize = 65536;
-
-impl GroupInfo {
-    pub const EMPTY: Self = Self(None);
-
-    /// A list from any order (Linux groups_sort; duplicates kept, as
-    /// Linux does)
-    pub fn new(mut gids: alloc::vec::Vec<Gid>) -> Self {
-        if gids.is_empty() {
-            return Self::EMPTY;
-        }
-        gids.sort_unstable();
-        Self(Some(gids.into()))
-    }
-
-    pub fn as_slice(&self) -> &[Gid] {
-        self.0.as_deref().unwrap_or(&[])
-    }
-
-    /// Linux groups_search
-    pub fn contains(&self, gid: Gid) -> bool {
-        self.as_slice().binary_search(&gid).is_ok()
-    }
-}
-
-impl Cred {
-    /// Root credentials (uid=0, gid=0, full capabilities)
-    pub const fn root() -> Self {
-        Self {
-            uid: 0,
-            gid: 0,
-            suid: 0,
-            sgid: 0,
-            euid: 0,
-            egid: 0,
-            fsuid: 0,
-            fsgid: 0,
-            cap_inheritable: CAP_EMPTY_SET,
-            cap_permitted: CAP_FULL_SET,
-            cap_effective: CAP_FULL_SET,
-            cap_bset: CAP_FULL_SET,
-            cap_ambient: CAP_EMPTY_SET, // Ambient starts empty even for root
-            securebits: 0,
-            groups: GroupInfo::EMPTY,
-            ucounts: UcountsRef::INIT,
-            rcu: CredRcu::new(),
-        }
-    }
-
-    /// Create credentials for a specific user/group
-    ///
-    /// Sets all credential fields (uid, suid, euid, fsuid) to the same value.
-    /// For root (uid=0), grants full capabilities.
-    /// For non-root, grants empty capabilities. The counters are root's
-    /// until `set_cred_ucounts` points them at `uid`'s.
-    #[cfg(test)]
-    pub const fn new(uid: Uid, gid: Gid) -> Self {
-        // Root gets full caps, non-root gets empty caps
-        let (caps, bset) = if uid == 0 {
-            (CAP_FULL_SET, CAP_FULL_SET)
-        } else {
-            (CAP_EMPTY_SET, CAP_FULL_SET) // Bounding set is full even for non-root
-        };
-
-        Self {
-            uid,
-            gid,
-            suid: uid,
-            sgid: gid,
-            euid: uid,
-            egid: gid,
-            fsuid: uid,
-            fsgid: gid,
-            cap_inheritable: CAP_EMPTY_SET,
-            cap_permitted: caps,
-            cap_effective: caps,
-            cap_bset: bset,
-            cap_ambient: CAP_EMPTY_SET,
-            securebits: 0,
-            groups: GroupInfo::EMPTY,
-            ucounts: UcountsRef::INIT,
-            rcu: CredRcu::new(),
-        }
-    }
-}
-
-impl Default for Cred {
-    fn default() -> Self {
-        Self::root()
-    }
-}
-
-// =============================================================================
-// Credential APIs (Linux kernel/cred.c pattern)
-// =============================================================================
-
-/// The current task's credentials, copied (Linux current_cred: read
-/// lock-free, only the task itself replaces them)
-pub fn current_cred() -> Cred {
-    current::current_cred()
-}
-
-/// Prepare a new credential set by cloning current credentials
-///
-/// Like Linux's `prepare_creds()` - creates a mutable copy that can be
-/// modified before committing. Returns owned Cred (not Arc) for modification.
-///
-/// Usage pattern (like Linux):
-/// ```ignore
-/// let mut new_cred = prepare_creds();
-/// new_cred.uid = new_uid;
-/// new_cred.euid = new_uid;
-/// commit_creds(try_arc(new_cred)?);
-/// ```
-pub fn prepare_creds() -> Cred {
-    current_cred()
-}
-
-/// Commit new credentials to current task
-///
-/// Like Linux's `commit_creds()`: the task's credential pointer is
-/// replaced under TASKLIST (others read it under the lock; the task
-/// itself without). The new credentials take effect immediately.
-pub fn commit_creds(new: Arc<Cred>) {
-    let old = current_cred().ucounts;
-    if old.uid() != new.uid {
-        flag_nproc_exceeded(&new);
-    }
-    // The task's RLIMIT_NPROC charge moves to its new user (Linux
-    // commit_creds: inc_rlimit_ucounts before, dec after the switch)
-    let moved = old != new.ucounts;
-    if moved {
-        new.ucounts.inc(Ucount::Nproc, 1);
-    }
-    cred::commit_creds_impl(new);
-    if moved {
-        old.dec(Ucount::Nproc, 1);
-    }
-}
-
-/// execve's RLIMIT_NPROC check (Linux do_execveat_common): EAGAIN if a
+/// execve's RLIMIT_NPROC check (Linux `do_execveat_common`): EAGAIN if a
 /// real-uid change flagged the task and it is still over; else the flag
 /// is cleared
 pub fn nproc_exec_check() -> KernelResult<()> {
     let me = current::current();
     // rlimit() takes TASKLIST: decide before locking it
-    let over = nproc_overlimit(&current_cred().ucounts);
+    let over = with_current_cred(|c| nproc_overlimit(&c.ucounts));
     let table = tasklist::TASKLIST.read();
     let Some(t) = table.view(&me) else {
         return Ok(());
@@ -395,25 +169,6 @@ pub fn nproc_exec_check() -> KernelResult<()> {
     }
     t.task.clear_flag(crate::task::pf::NPROC_EXCEEDED);
     Ok(())
-}
-
-/// Copy credentials for fork/clone
-///
-/// Like Linux's `copy_creds()` - handles credential inheritance during clone:
-/// - CLONE_THREAD: Share credentials (clone Arc reference)
-/// - Otherwise (fork): Deep copy credentials (new Arc with copied data)
-///
-/// This follows Linux's pattern from kernel/cred.c:copy_creds().
-pub fn copy_creds(clone_flags: u64, parent_cred: &Arc<Cred>) -> Result<Arc<Cred>, KernelError> {
-    use clone_flags::CLONE_THREAD;
-
-    if clone_flags & CLONE_THREAD != 0 {
-        // Threads share credentials - just clone the Arc (bump refcount)
-        Ok(parent_cred.clone())
-    } else {
-        // Fork: deep copy credentials (child gets independent copy)
-        try_arc((**parent_cred).clone())
-    }
 }
 
 /// Scheduling class for kernel threads.
@@ -606,25 +361,6 @@ pub mod prctl_ops {
     pub const PR_TSC_ENABLE: i32 = 1;
     /// TSC mode: SIGSEGV on RDTSC instruction
     pub const PR_TSC_SIGSEGV: i32 = 2;
-}
-
-/// Capability securebits (Linux `include/uapi/linux/securebits.h`)
-pub mod securebits {
-    pub const SECBIT_NOROOT: u32 = 1 << 0;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SECBIT_NOROOT_LOCKED: u32 = 1 << 1;
-    pub const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SECBIT_NO_SETUID_FIXUP_LOCKED: u32 = 1 << 3;
-    pub const SECBIT_KEEP_CAPS: u32 = 1 << 4;
-    pub const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
-    pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: u32 = 1 << 7;
-
-    pub const SECURE_ALL_BITS: u32 =
-        SECBIT_NOROOT | SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS | SECBIT_NO_CAP_AMBIENT_RAISE;
-    pub const SECURE_ALL_LOCKS: u32 = SECURE_ALL_BITS << 1;
 }
 
 /// Dumpable flag values for PR_SET_DUMPABLE
@@ -1011,15 +747,20 @@ pub struct Task {
     /// Next task on the `wake_q::WakeQ` it is queued on (Linux
     /// task->wake_q): null when on none
     pub wake_q: AtomicPtr<Task>,
-    /// Credentials (Linux task->cred): read lock-free by the task, under
-    /// TASKLIST by others; replaced only by the task (commit_creds)
-    /// under TASKLIST
+    /// Credentials (Linux `task->real_cred`): read lock-free by the task,
+    /// under RCU by others; replaced only by the task (`commit_creds`),
+    /// retiring the old `Arc<Cred>` through `put_rcu`.
     cred: TaskCred,
-    /// Subjective credentials in force over `cred` (Linux task->cred
-    /// when it differs from real_cred: override_creds), null for none;
+    /// Subjective credentials in force over `cred` (Linux `task->cred`
+    /// when it differs from `real_cred`: `override_creds`), null for none;
     /// the task's own checks use them, others see `cred`. Only the task
     /// itself reads or writes it.
     cred_override: CredOverride,
+    /// Active [`CredRef`](crate::task::CredRef) borrows held by the running
+    /// task. `Task::set_cred`, `override_creds`, and `CredGuard::drop` assert
+    /// this is `0` before replacing or dropping credentials, making `&Cred`
+    /// borrows sound without disabling preemption or cloning.
+    pub(super) cred_borrows: AtomicU32,
     /// Linux task_lock(p) (p->alloc_lock): guards the cells below. Spin
     /// Spinlock, thread context only; order TASKLIST -> pidmap ->
     /// alloc_lock -> `sig`; only memory is freed under it (rule 4: the
@@ -1572,6 +1313,11 @@ pub struct CredGuard {
 /// credentials.
 pub fn override_creds(c: Arc<Cred>) -> CredGuard {
     let me = current::current();
+    assert_eq!(
+        me.cred_borrows.load(Ordering::Acquire),
+        0,
+        "override_creds while credentials are borrowed"
+    );
     CredGuard {
         old: me.cred_override.swap(Arc::into_raw(c).cast_mut()),
     }
@@ -1580,6 +1326,11 @@ pub fn override_creds(c: Arc<Cred>) -> CredGuard {
 impl Drop for CredGuard {
     fn drop(&mut self) {
         let me = current::current();
+        assert_eq!(
+            me.cred_borrows.load(Ordering::Acquire),
+            0,
+            "CredGuard dropped while credentials are borrowed"
+        );
         let p = me.cred_override.swap(self.old);
         if !p.is_null() {
             // SAFETY: the count `override_creds` installed with it
@@ -1822,6 +1573,7 @@ impl Task {
             wake_q: AtomicPtr::new(core::ptr::null_mut()),
             cred: TaskCred::new(cred),
             cred_override: CredOverride::none(),
+            cred_borrows: AtomicU32::new(0),
             alloc_lock: Spinlock::new(()),
             mm: OwnCell::new(mm),
             files: OwnCell::new(None),
@@ -1909,6 +1661,7 @@ impl Task {
             wake_q: AtomicPtr::new(core::ptr::null_mut()),
             cred: TaskCred::boot(),
             cred_override: CredOverride::none(),
+            cred_borrows: AtomicU32::new(0),
             alloc_lock: Spinlock::new(()),
             mm: OwnCell::new(None),
             files: OwnCell::new(None),
@@ -2235,30 +1988,17 @@ impl Task {
         }
     }
 
-    /// As [`Task::subj_cred_arc`], borrowed (Linux current_cred: no
-    /// reference taken)
+    /// As [`Task::subj_cred_arc`], borrowed (Linux `current_cred`: no
+    /// reference taken).
     ///
     /// # Safety
-    /// The caller is the task itself, and drops the borrow before it
-    /// changes its credentials or their override (commit_creds,
-    /// override_creds, revert_creds).
-    pub unsafe fn subj_cred_ref(&self) -> &Cred {
+    /// The caller is the task itself, and holds a `cred_borrows` count
+    /// preventing `set_cred`, `override_creds`, and `CredGuard::drop`
+    /// until the borrow ends.
+    pub(super) unsafe fn subj_cred_ref(&self) -> &Cred {
         // SAFETY: the task itself, which keeps both as they are while
-        // borrowed (the caller's contract)
+        // borrowed (enforced by `cred_borrows`)
         unsafe { self.cred_override.get().unwrap_or_else(|| self.cred.own()) }
-    }
-
-    /// As [`Task::subj_cred_arc`], copied
-    ///
-    /// # Safety
-    /// As [`Task::subj_cred_arc`].
-    pub unsafe fn subj_cred(&self) -> Cred {
-        // SAFETY: the task itself (see above)
-        match unsafe { self.cred_override.arc() } {
-            Some(c) => (*c).clone(),
-            // SAFETY: the task itself, borrowed only for the copy
-            None => unsafe { self.cred.own() }.clone(),
-        }
     }
 
     /// Take its `alloc_lock` (Linux task_lock(p))
@@ -2275,6 +2015,11 @@ impl Task {
     /// # Safety
     /// The caller is the task itself, or the task has not run yet.
     pub unsafe fn set_cred(&self, new: Arc<Cred>) {
+        assert_eq!(
+            self.cred_borrows.load(Ordering::Acquire),
+            0,
+            "set_cred while credentials are borrowed"
+        );
         // SAFETY: see above
         unsafe { self.cred.replace(new) }
     }
@@ -2438,283 +2183,14 @@ impl Task {
     }
 }
 
-// =============================================================================
-// Linux capability system (full implementation)
-// =============================================================================
-
-/// Kernel capability set (64-bit bitmask)
-///
-/// Mirrors Linux's `kernel_cap_t` - a single 64-bit value that can hold
-/// all 41 Linux capabilities (CAP_CHOWN=0 through CAP_CHECKPOINT_RESTORE=40).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(transparent)]
-pub struct KernelCap(pub u64);
-
-// POSIX-draft capabilities (0-7)
-/// Override chown restrictions
-pub const CAP_CHOWN: u32 = 0;
-/// Override DAC access restrictions
-pub const CAP_DAC_OVERRIDE: u32 = 1;
-/// Override DAC read/search restrictions
-pub const CAP_DAC_READ_SEARCH: u32 = 2;
-/// Override file ownership checks
-pub const CAP_FOWNER: u32 = 3;
-/// Override setuid/setgid bits
-pub const CAP_FSETID: u32 = 4;
-/// Override signal sending restrictions
-pub const CAP_KILL: u32 = 5;
-/// Allow setgid manipulation
-pub const CAP_SETGID: u32 = 6;
-/// Allow setuid manipulation
-pub const CAP_SETUID: u32 = 7;
-
-// Linux-specific capabilities (8-40)
-/// Transfer/remove capabilities
-pub const CAP_SETPCAP: u32 = 8;
-/// Modify S_IMMUTABLE and S_APPEND attributes
-pub const CAP_LINUX_IMMUTABLE: u32 = 9;
-/// Bind to ports below 1024
-pub const CAP_NET_BIND_SERVICE: u32 = 10;
-/// Allow broadcasting/multicasting
-pub const CAP_NET_BROADCAST: u32 = 11;
-/// Allow network administration
-pub const CAP_NET_ADMIN: u32 = 12;
-/// Allow raw sockets
-pub const CAP_NET_RAW: u32 = 13;
-/// Lock memory (mlock, mlockall, etc.)
-pub const CAP_IPC_LOCK: u32 = 14;
-/// Override IPC ownership checks
-pub const CAP_IPC_OWNER: u32 = 15;
-/// Insert/remove kernel modules
-pub const CAP_SYS_MODULE: u32 = 16;
-/// Allow raw I/O access
-pub const CAP_SYS_RAWIO: u32 = 17;
-/// Use chroot()
-pub const CAP_SYS_CHROOT: u32 = 18;
-/// Allow ptrace of any process
-pub const CAP_SYS_PTRACE: u32 = 19;
-/// Configure process accounting
-pub const CAP_SYS_PACCT: u32 = 20;
-/// System administration capabilities
-pub const CAP_SYS_ADMIN: u32 = 21;
-/// Use reboot()
-pub const CAP_SYS_BOOT: u32 = 22;
-/// Raise process nice value, set real-time priorities
-pub const CAP_SYS_NICE: u32 = 23;
-/// Override resource limits
-pub const CAP_SYS_RESOURCE: u32 = 24;
-/// Manipulate system clock
-pub const CAP_SYS_TIME: u32 = 25;
-/// Configure TTY devices
-pub const CAP_SYS_TTY_CONFIG: u32 = 26;
-/// Privileged mknod operations
-pub const CAP_MKNOD: u32 = 27;
-/// Take file leases
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const CAP_LEASE: u32 = 28;
-/// Write to audit log
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const CAP_AUDIT_WRITE: u32 = 29;
-/// Configure audit
-pub const CAP_AUDIT_CONTROL: u32 = 30;
-/// Set file capabilities
-pub const CAP_SETFCAP: u32 = 31;
-/// Override MAC access
-pub const CAP_MAC_OVERRIDE: u32 = 32;
-/// Configure MAC
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const CAP_MAC_ADMIN: u32 = 33;
-/// Configure syslog
-pub const CAP_SYSLOG: u32 = 34;
-/// Trigger wake alarms
-pub const CAP_WAKE_ALARM: u32 = 35;
-/// Prevent system suspend
-pub const CAP_BLOCK_SUSPEND: u32 = 36;
-/// Read audit log
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const CAP_AUDIT_READ: u32 = 37;
-/// Performance monitoring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const CAP_PERFMON: u32 = 38;
-/// BPF operations
-pub const CAP_BPF: u32 = 39;
-/// Checkpoint/restore operations
-pub const CAP_CHECKPOINT_RESTORE: u32 = 40;
-
-/// Last valid capability number
-pub const CAP_LAST_CAP: u32 = CAP_CHECKPOINT_RESTORE;
-
-/// Bitmask of all valid capabilities
-pub const CAP_VALID_MASK: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
-
-/// Full capability set (all capabilities enabled)
-pub const CAP_FULL_SET: KernelCap = KernelCap(CAP_VALID_MASK);
-
-/// Empty capability set (no capabilities enabled)
-pub const CAP_EMPTY_SET: KernelCap = KernelCap(0);
-
-impl KernelCap {
-    /// Create a new full capability set
-    #[cfg(test)]
-    pub const fn full() -> Self {
-        Self(CAP_VALID_MASK)
-    }
-
-    /// Check if a capability is set
-    #[inline]
-    pub const fn has(&self, cap: u32) -> bool {
-        if cap > CAP_LAST_CAP {
-            return false;
-        }
-        (self.0 & (1u64 << cap)) != 0
-    }
-
-    /// Raise (enable) a capability
-    #[inline]
-    pub fn raise(&mut self, cap: u32) {
-        if cap <= CAP_LAST_CAP {
-            self.0 |= 1u64 << cap;
-        }
-    }
-
-    /// Drop (disable) a capability
-    #[inline]
-    pub fn drop(&mut self, cap: u32) {
-        if cap <= CAP_LAST_CAP {
-            self.0 &= !(1u64 << cap);
-        }
-    }
-
-    /// Check if this set is a subset of another
-    #[inline]
-    pub const fn is_subset(&self, superset: &KernelCap) -> bool {
-        (self.0 & !superset.0) == 0
-    }
-
-    /// Intersect two capability sets
-    #[inline]
-    pub const fn intersect(&self, other: &KernelCap) -> KernelCap {
-        KernelCap(self.0 & other.0)
-    }
-
-    /// Union two capability sets
-    #[inline]
-    pub const fn union(&self, other: &KernelCap) -> KernelCap {
-        KernelCap(self.0 | other.0)
-    }
-
-    /// Get lower 32 bits (for syscall ABI)
-    #[inline]
-    pub const fn low(&self) -> u32 {
-        self.0 as u32
-    }
-
-    /// Get upper 32 bits (for syscall ABI)
-    #[inline]
-    pub const fn high(&self) -> u32 {
-        (self.0 >> 32) as u32
-    }
-
-    /// Create from low and high 32-bit values (for syscall ABI)
-    #[inline]
-    pub const fn from_u32s(low: u32, high: u32) -> Self {
-        Self((low as u64) | ((high as u64) << 32))
-    }
-}
-
-/// Check if a capability number is valid
-#[inline]
-pub const fn cap_valid(cap: u32) -> bool {
-    cap <= CAP_LAST_CAP
-}
-
-/// Check if the current task has a specific capability
-///
-/// Checks the effective capability set of the current task.
-/// This is the Linux-compatible capability check function.
-///
-/// # Arguments
-/// * `cap` - The capability constant (CAP_IPC_LOCK, CAP_SYS_RESOURCE, etc.)
-///
-/// # Returns
-/// true if the current task has the capability in its effective set
-/// Linux `cap_task_fix_setuid` (`LSM_SETID_ID`/`RE`/`RES`): skipped when
-/// `SECBIT_NO_SETUID_FIXUP` is set; otherwise leaving uid 0 entirely
-/// (real, effective and saved all non-zero) clears permitted and
-/// effective capabilities (unless `SECBIT_KEEP_CAPS`) and ambient ones;
-/// an effective uid change away from 0 clears effective capabilities,
-/// back to 0 restores them from permitted
-pub fn cap_fix_setuid(old: &Cred, new: &mut Cred) {
-    if old.securebits & securebits::SECBIT_NO_SETUID_FIXUP != 0 {
-        return;
-    }
-    let keep_caps = old.securebits & securebits::SECBIT_KEEP_CAPS != 0;
-    let had_root = old.uid == 0 || old.euid == 0 || old.suid == 0;
-    let has_root = new.uid == 0 || new.euid == 0 || new.suid == 0;
-    if had_root && !has_root {
-        if !keep_caps {
-            new.cap_permitted = CAP_EMPTY_SET;
-            new.cap_effective = CAP_EMPTY_SET;
-        }
-        new.cap_ambient = CAP_EMPTY_SET;
-    }
-    if old.euid == 0 && new.euid != 0 {
-        new.cap_effective = CAP_EMPTY_SET;
-    }
-    if old.euid != 0 && new.euid == 0 {
-        new.cap_effective = new.cap_permitted;
-    }
-}
-
-/// How many times task `t`'s process has exec'd (Linux self_exec_id:
-/// the process's struct pid's count, which an exec bumps), 0 if it is
+/// How many times task `t`'s process has exec'd (Linux `self_exec_id`:
+/// the process's `struct pid`'s count, which an exec bumps), 0 if it is
 /// gone
 pub fn self_exec_id(t: &Task) -> u64 {
     u32::try_from(t.pid)
         .ok()
         .and_then(|n| crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, n))
         .map_or(0, |p| p.exec_gen())
-}
-
-/// Capabilities that fsuid 0 historically implied (Linux CAP_FS_SET)
-pub const CAP_FS_SET: KernelCap = KernelCap(
-    1 << CAP_CHOWN
-        | 1 << CAP_MKNOD
-        | 1 << CAP_DAC_OVERRIDE
-        | 1 << CAP_DAC_READ_SEARCH
-        | 1 << CAP_FOWNER
-        | 1 << CAP_FSETID
-        | 1 << CAP_MAC_OVERRIDE
-        | 1 << CAP_LINUX_IMMUTABLE,
-);
-
-/// Linux cap_task_fix_setuid(LSM_SETID_FS): skipped when
-/// `SECBIT_NO_SETUID_FIXUP` is set; otherwise leaving fsuid 0 drops the
-/// file system capabilities from the effective set, returning to fsuid 0
-/// raises them again from the permitted set
-pub fn cap_fix_setfsuid(old: &Cred, new: &mut Cred) {
-    if old.securebits & securebits::SECBIT_NO_SETUID_FIXUP != 0 {
-        return;
-    }
-    if old.fsuid == 0 && new.fsuid != 0 {
-        new.cap_effective = KernelCap(new.cap_effective.0 & !CAP_FS_SET.0);
-    }
-    if old.fsuid != 0 && new.fsuid == 0 {
-        new.cap_effective = KernelCap(new.cap_effective.0 | (new.cap_permitted.0 & CAP_FS_SET.0));
-    }
-}
-
-/// The current task holds `cap` (Linux capable: ns_capable_common, which
-/// marks the task PF_SUPERPRIV when it does)
-pub fn capable(cap: u32) -> bool {
-    if cap > CAP_LAST_CAP {
-        return false;
-    }
-    let ok = current::current_cred().cap_effective.has(cap);
-    if ok {
-        current::current().set_flag(pf::SUPERPRIV);
-    }
-    ok
 }
 
 // =============================================================================
@@ -2733,7 +2209,10 @@ pub fn nproc_overlimit(u: &Ucounts) -> bool {
 /// clone's check (Linux copy_process): over the limit fails unless the
 /// task's user is root or it has CAP_SYS_RESOURCE/CAP_SYS_ADMIN
 pub fn nproc_over(u: &Ucounts) -> bool {
-    nproc_overlimit(u) && u.uid() != 0 && !capable(CAP_SYS_RESOURCE) && !capable(CAP_SYS_ADMIN)
+    nproc_overlimit(u)
+        && !u.uid().is_root()
+        && !capable(CAP_SYS_RESOURCE)
+        && !capable(CAP_SYS_ADMIN)
 }
 
 /// A pending RLIMIT_NPROC charge for a task being created (Linux
@@ -2767,11 +2246,11 @@ impl Drop for NprocCharge {
     }
 }
 
-/// Linux set_user / flag_nproc_exceeded: a task whose real uid becomes
-/// `new`'s is flagged if that user is already over RLIMIT_NPROC (root's
+/// Linux `set_user` / `flag_nproc_exceeded`: a task whose real uid becomes
+/// `new`'s is flagged if that user is already over `RLIMIT_NPROC` (root's
 /// user never is); the flag is cleared otherwise
-fn flag_nproc_exceeded(new: &Cred) {
-    let over = new.uid != 0 && nproc_overlimit(&new.ucounts);
+pub(super) fn flag_nproc_exceeded(new: &Cred) {
+    let over = !new.uid.is_root() && nproc_overlimit(&new.ucounts);
     let me = current::current();
     let table = tasklist::TASKLIST.read();
     if let Some(t) = table.view(&me) {
@@ -2922,5 +2401,16 @@ mod tests {
         handle.join().expect("remote subreaper reader panicked");
         sig.set_subreaper(false);
         assert!(!sig.subreaper());
+    }
+
+    #[test]
+    #[should_panic(expected = "set_cred while credentials are borrowed")]
+    fn set_cred_panics_while_borrowed() {
+        let task = Task::boot(0);
+        task.cred_borrows.fetch_add(1, Ordering::Acquire);
+        let new = Arc::new(Cred::new(Uid::new(1000), Gid::new(1000)));
+        // SAFETY: host unit test verifying the borrow-count guard panics
+        // before modifying `task.cred`.
+        unsafe { task.set_cred(new) };
     }
 }

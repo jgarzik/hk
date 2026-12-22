@@ -672,7 +672,7 @@ fn getroute_key(
         uid: match a.u32(RTA_UID)? {
             Some(u) => u,
             None if iif != 0 => INVALID_UID,
-            None => crate::task::current::current_cred().uid,
+            None => crate::task::current_uid().raw(),
         },
         proto,
         sport: port(RTA_SPORT)?,

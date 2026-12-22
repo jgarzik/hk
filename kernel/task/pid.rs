@@ -85,7 +85,7 @@ pub static PID_CTLS: &[crate::sysctl::Ctl] = &[
     crate::sysctl::Ctl {
         path: "kernel/cap_last_cap",
         mode: 0o444,
-        show: || alloc::vec![i64::from(crate::task::CAP_LAST_CAP)],
+        show: || alloc::vec![i64::from(crate::task::CAP_LAST_CAP.raw())],
         store: |_| Err(KernelError::PermissionDenied),
         text: None,
     },

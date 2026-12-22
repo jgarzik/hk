@@ -742,7 +742,7 @@ impl TcpSock {
             dev: self.sk.bound_dev_if(),
             reuse: self.sk.flag(sf::REUSEADDR),
             reuseport: self.sk.flag(sf::REUSEPORT),
-            uid: self.sk.cred.euid,
+            uid: self.sk.cred.euid.raw(),
             listen: self.sk.flag(sf::ACCEPTCONN),
             tw: false,
         }

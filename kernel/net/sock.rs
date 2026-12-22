@@ -164,7 +164,7 @@ pub struct Sock {
     /// Namespace (Linux sock_net)
     pub net: NetRef,
     /// Credentials of the creator (the socket file's f_cred)
-    pub cred: Cred,
+    pub cred: Arc<Cred>,
     /// Readers, writers, connect/accept waiters and pollers
     pub wq: WaitQueue,
     /// Pending error (positive errno; SO_ERROR reads and clears)
@@ -240,11 +240,17 @@ impl Sock {
     /// New socket state in `net`, created by the current task; counted
     /// in its namespace while it lives (Linux sk_alloc's sock_inuse_add)
     pub fn new(net: NetRef, family: u16, stype: i32, protocol: i32) -> Self {
-        Self::with_cred(net, family, stype, protocol, crate::task::current_cred())
+        Self::with_cred(
+            net,
+            family,
+            stype,
+            protocol,
+            crate::task::current_cred_arc(),
+        )
     }
 
     /// `new`, created by a task with `cred`
-    pub fn with_cred(net: NetRef, family: u16, stype: i32, protocol: i32, cred: Cred) -> Self {
+    pub fn with_cred(net: NetRef, family: u16, stype: i32, protocol: i32, cred: Arc<Cred>) -> Self {
         let s = Self::uncounted(net, family, stype, protocol, cred);
         s.inuse_start();
         s
@@ -287,7 +293,7 @@ impl Sock {
     }
 
     /// `with_cred`, not yet counted
-    fn uncounted(net: NetRef, family: u16, stype: i32, protocol: i32, cred: Cred) -> Self {
+    fn uncounted(net: NetRef, family: u16, stype: i32, protocol: i32, cred: Arc<Cred>) -> Self {
         Self {
             family,
             stype,
@@ -333,7 +339,7 @@ impl Sock {
         OutKey {
             tos: 0,
             mark: self.mark.load(Ordering::Relaxed),
-            uid: self.cred.fsuid,
+            uid: self.cred.fsuid.raw(),
             proto,
             sport,
             dport,

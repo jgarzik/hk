@@ -69,9 +69,7 @@ pub struct KernIpcPerm {
 impl KernIpcPerm {
     /// Create new permission structure
     pub fn new(key: i32, mode: u16) -> Self {
-        let cred = crate::task::current::current_cred();
-        let uid = cred.euid;
-        let gid = cred.egid;
+        let (uid, gid) = crate::task::with_current_cred(|c| (c.euid.raw(), c.egid.raw()));
         Self {
             lock: Spinlock::new(KernIpcPermMutable {
                 id: -1,
@@ -444,8 +442,9 @@ pub const IPC_PERM_WRITE: u16 = 0o222;
 /// Acquires the lock internally, following Linux's pattern.
 /// Returns Ok(()) on success, Err(-EACCES) on failure
 pub fn ipc_checkperm(perm: &KernIpcPerm, flag: u16) -> KernelResult<()> {
-    let cred = crate::task::current::current_cred();
-    let euid = cred.euid;
+    let me = crate::task::current::current();
+    let cred = me.cred();
+    let euid = cred.euid.raw();
 
     // Extract requested permission bits (collapse to lowest 3 bits like Linux)
     // Linux: requested_mode = (flag >> 6) | (flag >> 3) | flag

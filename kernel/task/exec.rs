@@ -278,10 +278,10 @@ fn write_auxv(
     emit(AT_BASE, info.base)?;
     emit(AT_FLAGS, 0)?;
     emit(AT_ENTRY, info.entry)?;
-    emit(AT_UID, u64::from(c.uid))?;
-    emit(AT_EUID, u64::from(c.euid))?;
-    emit(AT_GID, u64::from(c.gid))?;
-    emit(AT_EGID, u64::from(c.egid))?;
+    emit(AT_UID, u64::from(c.uid.raw()))?;
+    emit(AT_EUID, u64::from(c.euid.raw()))?;
+    emit(AT_GID, u64::from(c.gid.raw()))?;
+    emit(AT_EGID, u64::from(c.egid.raw()))?;
     emit(AT_SECURE, u64::from(info.secure))?;
     emit(AT_RANDOM, random)?;
     emit(AT_HWCAP2, crate::arch::elf_hwcap2())?;
@@ -955,8 +955,8 @@ const PER_CLEAR_ON_SETID: u32 = 0x0040_0000 | 0x0004_0000 | 0x0020_0000 | 0x0010
 /// permitted caps changed (`commit_creds` dumpability / pdeath_signal
 /// trigger), and personality bits to clear (`bprm->per_clear`)
 struct ExecCreds {
-    cred: crate::task::Cred,
-    arc: Option<Arc<crate::task::Cred>>,
+    cred: Arc<crate::task::Cred>,
+    changed: bool,
     secure: bool,
     creds_raised: bool,
     per_clear: u32,
@@ -1036,13 +1036,13 @@ fn read_exec_privs(
         let perm = mode.perm();
         if perm & S_ISUID != 0 {
             *per_clear |= PER_CLEAR_ON_SETID;
-            new.euid = uid;
+            new.euid = crate::task::Uid::new(uid);
         }
         // A setgid bit without group execute is mandatory locking, not a
         // privilege raise (Linux `bprm_fill_uid`)
         if perm & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP {
             *per_clear |= PER_CLEAR_ON_SETID;
-            new.egid = gid;
+            new.egid = crate::task::Gid::new(gid);
         }
     }
     Ok(fcaps)
@@ -1056,102 +1056,102 @@ fn read_exec_privs(
 /// privilege gain under `no_new_privs`, `LSM_UNSAFE_SHARE` (`CLONE_FS`),
 /// or an incapable ptracer (`ptracer_cred`).
 fn exec_creds(file: &File, unsafe_share: bool) -> KernelResult<ExecCreds> {
-    let old = crate::task::current_cred();
     let me = current();
     let no_new_privs = me.no_new_privs();
     let ns = crate::ns::current_user_ns();
 
-    let mut new = old.clone();
+    let mut new = crate::task::prepare_creds()?;
     let mut per_clear = 0u32;
     let fcaps = read_exec_privs(file, no_new_privs, &ns, &mut new, &mut per_clear)?;
 
     // Linux `cap_bprm_creds_from_file` (runs unconditionally on every exec)
-    new.cap_permitted = crate::task::CAP_EMPTY_SET;
-    let mut effective = false;
-    let mut has_fcap = false;
-    if let Some(fc) = fcaps {
-        // Linux `bprm_caps_from_vfs_caps`:
-        // pP' = (X & fP) | (pI & fI); EPERM if forced fP bits are missing
-        // with the legacy effective bit set
-        effective = fc.effective;
-        has_fcap = true;
-        new.cap_permitted = old
-            .cap_bset
-            .intersect(&fc.permitted)
-            .union(&old.cap_inheritable.intersect(&fc.inheritable));
-        if (fc.permitted.0 & !new.cap_permitted.0) != 0 && effective {
-            return Err(KernelError::NotPermitted);
-        }
-    }
+    let (secure, creds_raised, changed) =
+        crate::task::with_current_cred(|old| -> KernelResult<_> {
+            new.cap_permitted = crate::task::CAP_EMPTY_SET;
+            let mut effective = false;
+            let mut has_fcap = false;
+            if let Some(fc) = fcaps {
+                // Linux `bprm_caps_from_vfs_caps`:
+                // pP' = (X & fP) | (pI & fI); EPERM if forced fP bits are missing
+                // with the legacy effective bit set
+                effective = fc.effective;
+                has_fcap = true;
+                new.cap_permitted = old
+                    .cap_bset
+                    .intersect(&fc.permitted)
+                    .union(&old.cap_inheritable.intersect(&fc.inheritable));
+                if (fc.permitted.0 & !new.cap_permitted.0) != 0 && effective {
+                    return Err(KernelError::NotPermitted);
+                }
+            }
 
-    let root_uid = ns.to_kuid(0);
-    // Linux `handle_privileged_root`: skipped when `SECBIT_NOROOT` is
-    // set, or when a setuid-root binary run by non-root also carries
-    // file capabilities (`has_fcap && __is_suid(root_uid, new)`)
-    let suid_root_with_fcap =
-        has_fcap && root_uid.is_some_and(|root| new.uid != root && new.euid == root);
-    if old.securebits & crate::task::securebits::SECBIT_NOROOT == 0 && !suid_root_with_fcap {
-        if root_uid.is_some_and(|root| new.euid == root || new.uid == root) {
-            new.cap_permitted = old.cap_bset.union(&old.cap_inheritable);
-        }
-        if root_uid.is_some_and(|root| new.euid == root) {
-            effective = true;
-        }
-    }
-    let cap_gained = !new.cap_permitted.is_subset(&old.cap_permitted);
-    if cap_gained {
-        per_clear |= PER_CLEAR_ON_SETID;
-    }
+            let root_uid = ns.to_kuid(0).map(crate::task::Uid::new);
+            // Linux `handle_privileged_root`: skipped when `SECBIT_NOROOT` is
+            // set, or when a setuid-root binary run by non-root also carries
+            // file capabilities (`has_fcap && __is_suid(root_uid, new)`)
+            let suid_root_with_fcap =
+                has_fcap && root_uid.is_some_and(|root| new.uid != root && new.euid == root);
+            if old.securebits & crate::task::securebits::SECBIT_NOROOT == 0 && !suid_root_with_fcap
+            {
+                if root_uid.is_some_and(|root| new.euid == root || new.uid == root) {
+                    new.cap_permitted = old.cap_bset.union(&old.cap_inheritable);
+                }
+                if root_uid.is_some_and(|root| new.euid == root) {
+                    effective = true;
+                }
+            }
+            let cap_gained = !new.cap_permitted.is_subset(&old.cap_permitted);
+            if cap_gained {
+                per_clear |= PER_CLEAR_ON_SETID;
+            }
 
-    let id_changed = new.euid != old.euid || !crate::fs::dac::in_group(&old, new.egid);
-    if (id_changed || cap_gained)
-        && (unsafe_share || no_new_privs || !crate::task::ptrace::ptracer_capable(&me))
-    {
-        // Downgrade: no new ids without CAP_SETUID (or under
-        // no_new_privs), and never more permitted caps than the caller
-        // had (Linux `cap_bprm_creds_from_file`)
-        if !crate::task::capable(crate::task::CAP_SETUID) || no_new_privs {
-            new.euid = new.uid;
-            new.egid = new.gid;
-        }
-        new.cap_permitted = new.cap_permitted.intersect(&old.cap_permitted);
-    }
+            let id_changed = new.euid != old.euid || !old.in_group(new.egid);
+            if (id_changed || cap_gained)
+                && (unsafe_share || no_new_privs || !crate::task::ptrace::ptracer_capable(&me))
+            {
+                // Downgrade: no new ids without CAP_SETUID (or under
+                // no_new_privs), and never more permitted caps than the caller
+                // had (Linux `cap_bprm_creds_from_file`)
+                if !crate::task::capable(crate::task::CAP_SETUID) || no_new_privs {
+                    new.euid = new.uid;
+                    new.egid = new.gid;
+                }
+                new.cap_permitted = new.cap_permitted.intersect(&old.cap_permitted);
+            }
 
-    new.suid = new.euid;
-    new.fsuid = new.euid;
-    new.sgid = new.egid;
-    new.fsgid = new.egid;
+            new.suid = new.euid;
+            new.fsuid = new.euid;
+            new.sgid = new.egid;
+            new.fsgid = new.egid;
 
-    if has_fcap || id_changed {
-        new.cap_ambient = crate::task::CAP_EMPTY_SET;
-    }
-    new.cap_permitted = new.cap_permitted.union(&new.cap_ambient);
-    new.cap_effective = if effective {
-        new.cap_permitted
-    } else {
-        new.cap_ambient
-    };
-    // Linux `cap_bprm_creds_from_file`: SECURE_KEEP_CAPS is always cleared on exec
-    new.securebits &= !crate::task::securebits::SECBIT_KEEP_CAPS;
+            if has_fcap || id_changed {
+                new.cap_ambient = crate::task::CAP_EMPTY_SET;
+            }
+            new.cap_permitted = new.cap_permitted.union(&new.cap_ambient);
+            new.cap_effective = if effective {
+                new.cap_permitted
+            } else {
+                new.cap_ambient
+            };
+            // Linux `cap_bprm_creds_from_file`: SECURE_KEEP_CAPS is always cleared on exec
+            new.securebits &= !crate::task::securebits::SECBIT_KEEP_CAPS;
 
-    let secure = id_changed
-        || new.euid != old.uid
-        || new.egid != old.gid
-        || (root_uid.is_some_and(|root| new.uid != root)
-            && (effective || !new.cap_permitted.is_subset(&new.cap_ambient)));
-    let creds_raised = old.euid != new.euid
-        || old.egid != new.egid
-        || old.fsuid != new.fsuid
-        || old.fsgid != new.fsgid
-        || !new.cap_permitted.is_subset(&old.cap_permitted);
-    let arc = if new == old {
-        None
-    } else {
-        Some(crate::util::kalloc::try_arc(new.clone())?)
-    };
+            let secure = id_changed
+                || new.euid != old.uid
+                || new.egid != old.gid
+                || (root_uid.is_some_and(|root| new.uid != root)
+                    && (effective || !new.cap_permitted.is_subset(&new.cap_ambient)));
+            let creds_raised = old.euid != new.euid
+                || old.egid != new.egid
+                || old.fsuid != new.fsuid
+                || old.fsgid != new.fsgid
+                || !new.cap_permitted.is_subset(&old.cap_permitted);
+            let changed = *new != *old;
+            Ok((secure, creds_raised, changed))
+        })?;
     Ok(ExecCreds {
-        cred: new,
-        arc,
+        cred: new.into_arc(),
+        changed,
         secure,
         creds_raised,
         per_clear,
@@ -1191,8 +1191,8 @@ fn exec_identity(path: &[u8], file: &File, staged: ExecCreds) -> ExecIdentity {
     let readable = file
         .get_inode()
         .is_some_and(|i| crate::fs::dac::permission(&i, crate::fs::MAY_READ).is_ok());
-    let old = crate::task::current_cred();
-    let old_ids_match = old.euid == old.uid && old.egid == old.gid;
+    let old_ids_match =
+        crate::task::with_current_cred(|old| old.euid == old.uid && old.egid == old.gid);
     let dumpable = if readable && old_ids_match && !staged.creds_raised {
         SUID_DUMP_USER
     } else {
@@ -1204,7 +1204,7 @@ fn exec_identity(path: &[u8], file: &File, staged: ExecCreds) -> ExecIdentity {
         secure: staged.secure,
         creds_raised: staged.creds_raised,
         per_clear: staged.per_clear,
-        cred: staged.arc,
+        cred: staged.changed.then_some(staged.cred),
     }
 }
 
