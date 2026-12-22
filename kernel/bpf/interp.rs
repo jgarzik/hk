@@ -519,13 +519,13 @@ impl<E: Env> Vm<'_, E> {
             self.read_region_bytes(self.regs[3], &mut vbuf[..vlen])?;
             map.update(&key[..klen], &vbuf[..vlen], flags)
         } else {
-            let mut vbuf =
-                match crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
-                    crate::util::kmem::try_vec(vlen, 0u8)
-                }) {
-                    Ok(v) => v,
-                    Err(e) => return Ok(Reg::scalar(i64::from(-(e as i32)) as u64)),
-                };
+            let mut vbuf = match crate::util::kalloc::with_gfp(
+                crate::mm::alloc::page_alloc::Gfp::ATOMIC,
+                || crate::util::kmem::try_vec(vlen, 0u8),
+            ) {
+                Ok(v) => v,
+                Err(e) => return Ok(Reg::scalar(i64::from(-(e as i32)) as u64)),
+            };
             self.read_region_bytes(self.regs[3], &mut vbuf)?;
             map.update(&key[..klen], &vbuf, flags)
         };

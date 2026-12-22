@@ -1,5 +1,5 @@
 use super::*;
-use crate::mm::page_frag::PageFrag;
+use crate::mm::alloc::page_frag::PageFrag;
 
 const GFP: Gfp = Gfp::KERNEL;
 

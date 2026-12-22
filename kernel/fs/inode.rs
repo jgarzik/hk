@@ -1054,7 +1054,7 @@ pub struct Inode {
 
     /// The file's page cache (Linux i_data), reached through
     /// [`Inode::i_mapping`]
-    i_data: ManuallyDrop<crate::mm::filemap::AddressSpace>,
+    i_data: ManuallyDrop<crate::mm::cache::filemap::AddressSpace>,
 
     /// The inotify watches on it (Linux i_fsnotify_marks)
     pub fsnotify: ManuallyDrop<crate::io::inotify::Marks>,
@@ -1074,7 +1074,7 @@ pub struct Inode {
     pub(crate) i_io_on: core::sync::atomic::AtomicU8,
     /// The writeback state it was queued on (Linux inode->i_wb), set
     /// the first time and never changed
-    pub(crate) i_wb: ManuallyDrop<spin::Once<Arc<crate::mm::writeback::BdiWriteback>>>,
+    pub(crate) i_wb: ManuallyDrop<spin::Once<Arc<crate::mm::cache::writeback::BdiWriteback>>>,
 
     /// Writers (> 0) or executions denying them (< 0) (Linux
     /// i_writecount; `get_write_access`, `deny_write`)
@@ -1339,7 +1339,9 @@ impl Inode {
         let blkbits = init
             .sb
             .as_ref()
-            .map_or(crate::mm::page::PAGE_SHIFT as u8, |s| s.s_blocksize_bits());
+            .map_or(crate::mm::alloc::page::PAGE_SHIFT as u8, |s| {
+                s.s_blocksize_bits()
+            });
         let p = Box::into_raw(try_box_uninit::<Self>()?).cast::<Self>();
         // SAFETY: `p` is the new block, unshared and not yet initialized
         unsafe { Self::init_at(p, init, blkbits) };
@@ -1400,7 +1402,7 @@ impl Inode {
             i_dio_count: AtomicU32::new(0),
             private: ManuallyDrop::new(SpinRwLock::new(None)),
             i_pipe: ManuallyDrop::new(Spinlock::new(None)),
-            i_data: ManuallyDrop::new(crate::mm::filemap::AddressSpace::new()),
+            i_data: ManuallyDrop::new(crate::mm::cache::filemap::AddressSpace::new()),
             fsnotify: ManuallyDrop::new(crate::io::inotify::Marks::default()),
             dirtied_when: AtomicU64::new(0),
             i_io_list: list::Link::new(),
@@ -1698,7 +1700,7 @@ impl Inode {
 
     /// Its page cache (Linux inode->i_mapping, which is its own
     /// i_data). Panics on a poisoned inode
-    pub fn i_mapping(&self) -> &crate::mm::filemap::AddressSpace {
+    pub fn i_mapping(&self) -> &crate::mm::cache::filemap::AddressSpace {
         self.poison_check();
         &self.i_data
     }

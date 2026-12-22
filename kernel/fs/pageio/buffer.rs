@@ -13,7 +13,7 @@
 //! writeback writes only the dirty buffers.
 //!
 //! Lifetime: buffers are made with their page's ring (`folio_alloc_buffers`,
-//! boxes served by their own slab cache, `mm::slab::BH_CACHE`)
+//! boxes served by their own slab cache, `mm::alloc::slab::BH_CACHE`)
 //! and freed with it by `try_to_free_buffers` alone, when none is busy
 //! (referenced, dirty or locked), under the page lock and the mapping's
 //! `i_private_lock`. So whoever holds the page lock, `i_private_lock`,
@@ -58,8 +58,8 @@ use crate::block::blkdev::{Bio, BioOp, BlockDevice, SECTOR_SHIFT, bio_io_error, 
 use crate::fs::inode::Inode;
 use crate::fs::superblock::SuperBlock;
 use crate::mm::PhysAddr;
-use crate::mm::filemap::{self, AddressSpace, PAGE_SIZE};
-use crate::mm::page::{FolioLock, LockedFolio, zero_frame_racy};
+use crate::mm::alloc::page::{FolioLock, LockedFolio, zero_frame_racy};
+use crate::mm::cache::filemap::{self, AddressSpace, PAGE_SIZE};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::{page_wait_queue, var_waitqueue};
 use crate::util::error::KernelError;
@@ -333,7 +333,7 @@ impl BufferHead {
         // SAFETY: the page is held by the ring (type invariant) while
         // the buffer lives; the range lies in the buffer, inside the page
         unsafe {
-            crate::mm::page::copy_from_frame_racy(
+            crate::mm::alloc::page::copy_from_frame_racy(
                 dst,
                 PhysAddr::new(self.b_folio),
                 self.offset() + off,
@@ -346,7 +346,7 @@ impl BufferHead {
         assert!(off.checked_add(src.len()).is_some_and(|e| e <= self.size()));
         // SAFETY: as `read_data`; page-cache data, not kernel memory
         unsafe {
-            crate::mm::page::copy_to_frame_racy(
+            crate::mm::alloc::page::copy_to_frame_racy(
                 PhysAddr::new(self.b_folio),
                 self.offset() + off,
                 src,
@@ -583,7 +583,7 @@ pub(crate) fn folio_end_read(phys: u64, uptodate: bool) {
     if uptodate {
         filemap::set_uptodate(phys);
     }
-    crate::mm::page::unlock_page(PhysAddr::new(phys));
+    crate::mm::alloc::page::unlock_page(PhysAddr::new(phys));
 }
 
 /// The locked page `phys` goes under writeback (Linux
@@ -1059,7 +1059,9 @@ unsafe fn create_empty_buffers<'a>(
 /// # Safety
 /// The caller holds the page lock for `'a`.
 unsafe fn folio_create_buffers<'a>(inode: &Inode, phys: u64, b_state: u32) -> &'a BufferHead {
-    assert!(crate::mm::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked()));
+    assert!(
+        crate::mm::alloc::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
+    );
     // SAFETY: the caller holds the page lock
     if let Some(h) = unsafe { folio_buffers(phys) } {
         return h;
@@ -1536,7 +1538,7 @@ fn drop_buffers(phys: u64, head: &BufferHead) -> bool {
 /// clean too. `m`: its mapping (None: removed from it). Never sleeps.
 pub fn try_to_free_buffers(m: Option<&AddressSpace>, phys: u64) -> bool {
     debug_assert!(
-        crate::mm::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
+        crate::mm::alloc::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
     );
     if filemap::writeback(phys) {
         return false;
@@ -2050,7 +2052,7 @@ fn cont_expand_zero(inode: &Inode, pos: u64, bytes: &AtomicU64) -> Result<(), Ke
         let zerofrom = curpos % ps;
         round_bytes(bytes, blocksize);
         cont_zero(inode, curpos, (ps - zerofrom) as usize)?;
-        crate::mm::writeback::balance_dirty_pages(inode);
+        crate::mm::cache::writeback::balance_dirty_pages(inode);
         if crate::signal::fatal_signal_pending() {
             return Err(KernelError::Interrupted);
         }
@@ -2616,21 +2618,21 @@ mod lru {
 
 pub use lru::{count_bh_lrus, invalidate_bh_lrus};
 
-/// Buffer-head per-CPU LRU shrinker registered with `mm::shrinker`
+/// Buffer-head per-CPU LRU shrinker registered with `mm::reclaim::shrinker`
 pub struct BhLruShrinker;
 
 pub static BH_LRU_SHRINKER: BhLruShrinker = BhLruShrinker;
 
-impl crate::mm::shrinker::Shrinker for BhLruShrinker {
+impl crate::mm::reclaim::shrinker::Shrinker for BhLruShrinker {
     fn name(&self) -> &'static str {
         "bh_lru"
     }
 
-    fn count_objects(&self, _sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+    fn count_objects(&self, _sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         count_bh_lrus()
     }
 
-    fn scan_objects(&self, _sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+    fn scan_objects(&self, _sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         let before = count_bh_lrus();
         if before > 0 {
             invalidate_bh_lrus();

@@ -376,7 +376,7 @@ fn dup_task_struct(me: &Cur, config: &CloneConfig) -> KernelResult<TaskRef> {
     })?;
     // Its kernel stack (zeroed, guard gap below; Linux
     // alloc_thread_stack_node): it goes with the task on failure
-    let stack = crate::mm::vmstack::alloc().ok_or(KernelError::OutOfMemory)?;
+    let stack = crate::mm::alloc::vmstack::alloc().ok_or(KernelError::OutOfMemory)?;
     Arc::get_mut(&mut child)
         .expect("dup_task_struct: a new task is unshared")
         .kstack_top = stack.top();

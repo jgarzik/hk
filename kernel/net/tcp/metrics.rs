@@ -18,7 +18,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::cb::Foc;
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::sync::Spinlock;

@@ -28,7 +28,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::socket::ProtoOps;
 use crate::sync::UniqueOwner;
 use crate::sync::rcu::{HasRcuPuts, RcuLockedArc, RcuPuts, RcuReadGuard};

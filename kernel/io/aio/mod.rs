@@ -213,7 +213,7 @@ fn map_ring(ring: &Arc<AioRing>) -> KernelResult<u64> {
         crate::fs::file::flags::O_RDWR,
     )?;
     use crate::mm::vma::{MAP_SHARED, PROT_READ, PROT_WRITE, VM_DONTCOPY, VM_DONTEXPAND};
-    crate::mm::syscall::do_mmap(
+    crate::mm::vma::syscall::do_mmap(
         0,
         ring.bytes(),
         PROT_READ | PROT_WRITE,
@@ -250,7 +250,7 @@ fn ioctx_alloc(nr_events: u32) -> KernelResult<Arc<Kioctx>> {
     let addr = map_ring(&ring)?;
     ctx.set_user_id(addr);
     let unmap = |e| {
-        let _ = crate::mm::syscall::sys_munmap(addr, ring.bytes());
+        let _ = crate::mm::vma::syscall::sys_munmap(addr, ring.bytes());
         e
     };
     aio_nr_add(max_reqs).map_err(unmap)?;
@@ -271,7 +271,7 @@ fn kill(table: &IoctxTable, ctx: &Kioctx, unmap: bool) -> KernelResult<()> {
     table.remove(ctx);
     aio_nr_sub(ctx.max_reqs());
     if unmap {
-        let _ = crate::mm::syscall::sys_munmap(ctx.user_id(), ctx.ring().bytes());
+        let _ = crate::mm::vma::syscall::sys_munmap(ctx.user_id(), ctx.ring().bytes());
     }
     Ok(())
 }

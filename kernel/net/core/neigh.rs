@@ -62,7 +62,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::Spinlock;
 use crate::sync::rcu::{self, RcuArc, RcuHead, RcuReadGuard};
 use crate::sync::{IrqSpinlock, UniqueOwner};

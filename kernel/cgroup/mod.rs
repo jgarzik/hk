@@ -42,7 +42,6 @@ pub mod cgroupfs;
 pub mod cpu;
 pub mod freezer;
 pub mod io;
-pub mod memory;
 pub mod pids;
 
 pub use subsys::{CgroupSubsysOps, ControllerType, CssPrivate};
@@ -556,7 +555,7 @@ fn controller_ops(c: ControllerType) -> &'static dyn CgroupSubsysOps {
         ControllerType::Pids => &pids::PIDS_CONTROLLER,
         ControllerType::Freezer => &freezer::FREEZER_CONTROLLER,
         ControllerType::Cpu => &cpu::CPU_CONTROLLER,
-        ControllerType::Memory => &memory::MEMORY_CONTROLLER,
+        ControllerType::Memory => &crate::mm::memcontrol::MEMORY_CONTROLLER,
         ControllerType::Io => &io::IO_CONTROLLER,
     }
 }
@@ -607,7 +606,7 @@ pub fn cgroup_init() {
             && let Ok(css) = CgroupSubsysState::new(&root_cg, Some(private))
         {
             if controller == ControllerType::Memory {
-                memory::bind_cgroup(&css, &root_cg);
+                crate::mm::memcontrol::bind_cgroup(&css, &root_cg);
             }
             root_cg.set_css(&mut hier, controller, css);
         }
@@ -788,7 +787,7 @@ pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, Ke
                     Err(e) => return Err(e),
                 };
                 if controller == ControllerType::Memory {
-                    memory::bind_cgroup(&css, &new_cg);
+                    crate::mm::memcontrol::bind_cgroup(&css, &new_cg);
                 }
                 new_cg.set_css(&mut hier, controller, css.clone());
                 created.push((ops, css));

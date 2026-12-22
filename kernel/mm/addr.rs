@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use super::page::PAGE_SHIFT;
+use super::alloc::page::PAGE_SHIFT;
 
 /// Page size in bytes (`1 << PAGE_SHIFT`).
 #[cfg(test)]

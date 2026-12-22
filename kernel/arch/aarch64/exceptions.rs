@@ -7,7 +7,7 @@ use core::arch::asm;
 
 use super::Aarch64TrapFrame;
 use crate::arch::UserFrame;
-use crate::mm::fault::{Access, VmFault};
+use crate::mm::vma::fault::{Access, VmFault};
 use crate::signal::{Signal, Trap, TrapSet, si_code};
 
 // Exception classes (ESR_EL1[31:26])
@@ -161,23 +161,23 @@ fn show_pte(addr: u64) {
         unsafe { asm!("mrs {}, ttbr0_el1", out(reg) ttbr, options(nostack, nomem)) };
         ("user", ttbr)
     } else {
-        ("kernel", crate::mm::swapper::swapper_phys())
+        ("kernel", crate::mm::pgtable::swapper::swapper_phys())
     };
     // TTBR0 holds the ASID in its top bits
     let mut table = ttbr & 0x0000_ffff_ffff_f000;
     printkln!("[{addr:016x}] {name} table {table:#x} (TTBR {ttbr:#x})");
     for (level, shift) in [39, 30, 21, 12].into_iter().enumerate() {
         // A damaged entry must not lead the walk out of RAM
-        if !crate::mm::page::pfn_valid(crate::mm::PhysAddr::new(table).pfn()) {
+        if !crate::mm::alloc::page::pfn_valid(crate::mm::PhysAddr::new(table).pfn()) {
             printkln!("  L{level}: table {table:#x} is not RAM");
             return;
         }
-        let i = crate::mm::swapper::idx(addr, shift);
+        let i = crate::mm::pgtable::swapper::idx(addr, shift);
         let t = super::paging::phys_to_virt_table(table);
         // SAFETY: an aligned entry of a table in RAM, which the linear
         // map covers; it may change or be freed meanwhile, so the value
         // is only shown and followed within RAM
-        let e = unsafe { crate::mm::swapper::ent(t, i).read_volatile() };
+        let e = unsafe { crate::mm::pgtable::swapper::ent(t, i).read_volatile() };
         printkln!("  L{level}[{i}]={e:016x}");
         let e = super::paging::PageTableEntry(e);
         if !e.is_table() {
@@ -417,7 +417,7 @@ fn fault_access(iss: u64, insn: bool) -> Option<Access> {
 /// Resolve a fault on the user address `far` in the current address space
 fn mm_fault(far: u64, access: Access) -> Result<(), VmFault> {
     let mm = crate::mm::current_mm().ok_or(VmFault::Segv)?;
-    crate::mm::fault::handle_mm_fault(&mm, far, access)
+    crate::mm::vma::fault::handle_mm_fault(&mm, far, access)
 }
 
 /// Unresolvable data/instruction abort from EL0 at `far` (Linux
@@ -429,7 +429,7 @@ fn user_abort(frame: &UserFrame, esr: u64, far: u64, fsc: u64, res: Result<(), V
 
     if res == Err(VmFault::Oom) {
         super::cpu::enable_interrupts();
-        crate::mm::fault::pagefault_out_of_memory();
+        crate::mm::vma::fault::pagefault_out_of_memory();
         return;
     }
     let (sig, code) = match fsc {

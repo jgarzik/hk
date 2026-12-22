@@ -21,7 +21,7 @@ fn ooo_coalesces() {
     assert_eq!((o.pieces(), o.bytes()), (1, 3010));
     let shared = piece(3110, 10, 4);
     let held = shared
-        .clone_gfp(crate::mm::page_alloc::Gfp::KERNEL)
+        .clone_gfp(crate::mm::alloc::page_alloc::Gfp::KERNEL)
         .unwrap();
     assert_eq!(o.insert(shared, None).0, Ins::Queued);
     // Before another: not joined

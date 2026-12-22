@@ -4,7 +4,7 @@
 //! Interrupt handlers (device IRQs, the timer, IPIs) run on a stack of
 //! their CPU's own, not on the interrupted task's, so the deepest
 //! syscall and the deepest handler do not share one 16 KiB stack. Each
-//! CPU's is a `mm::vmstack` stack (`THREAD_SIZE`, Linux IRQ_STACK_SIZE),
+//! CPU's is a `mm::alloc::vmstack` stack (`THREAD_SIZE`, Linux IRQ_STACK_SIZE),
 //! kept in [`IRQ_STACK`] (Linux hardirq_stack_ptr / irq_stack_ptr), given
 //! by the arch `smp::init` ([`set`]) before the CPU takes interrupts: a guard
 //! gap lies below it, arm64's entry overflow check holds on it, and an
@@ -24,7 +24,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::{CurrentArch, IrqStackOps};
-use crate::mm::vmstack::{self, THREAD_SIZE, VmStack};
+use crate::mm::alloc::vmstack::{self, THREAD_SIZE, VmStack};
 
 crate::percpu! {
     /// Each CPU's IRQ stack top, 0 until [`set`]: written once, for a CPU

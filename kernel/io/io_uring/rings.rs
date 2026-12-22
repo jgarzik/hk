@@ -15,7 +15,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::abi::{CqRingOffsets, IoUringCqe, IoUringSqe, SqRingOffsets};
-use crate::mm::shared::SharedRegion;
+use crate::mm::vma::shared::SharedRegion;
 use crate::util::error::KernelError;
 
 /// Offsets in the rings region (Linux struct io_rings)

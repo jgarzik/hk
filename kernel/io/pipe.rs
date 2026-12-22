@@ -65,7 +65,7 @@ use crate::fs::file::{File, FileOps, RwFlags, flags};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::fasync::{FasyncList, POLL_IN, POLL_OUT, fasync_helper, kill_fasync};
 use crate::io::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
-use crate::mm::filemap::PAGE_SIZE;
+use crate::mm::cache::filemap::PAGE_SIZE;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::UcountsRef;
 
@@ -186,11 +186,11 @@ pub mod pipe_buf_flags {
 /// A page of pipe data (Linux the page of a pipe_buffer): shared by
 /// the buffers that hold it (tee, splice), freed with the last
 pub struct PipePage {
-    frame: crate::mm::page::OwnedFrame,
+    frame: crate::mm::alloc::page::OwnedFrame,
 }
 
 impl PipePage {
-    pub fn new(frame: crate::mm::page::OwnedFrame) -> Self {
+    pub fn new(frame: crate::mm::alloc::page::OwnedFrame) -> Self {
         Self { frame }
     }
 
@@ -500,9 +500,10 @@ fn allocate_pipe_page() -> Option<Arc<PipePage>> {
 
     // User data (Linux GFP_HIGHUSER | __GFP_ACCOUNT): stops at the low
     // watermark like the user pages it was copied from
-    let frame = FRAME_ALLOCATOR.alloc_gfp(crate::mm::page_alloc::Gfp::HIGHUSER_MOVABLE)?;
+    let frame = FRAME_ALLOCATOR.alloc_gfp(crate::mm::alloc::page_alloc::Gfp::HIGHUSER_MOVABLE)?;
     // SAFETY: freshly allocated, page-aligned, exclusively owned RAM frame.
-    let owned = unsafe { crate::mm::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(frame)) };
+    let owned =
+        unsafe { crate::mm::alloc::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(frame)) };
     try_arc(PipePage::new(owned)).ok()
 }
 

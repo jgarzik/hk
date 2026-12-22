@@ -13,7 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::fs::iov::IoVec;
-use crate::mm::gup::{FOLL_LONGTERM, FOLL_WRITE, PinnedPages, PinnedSlice, pin_user};
+use crate::mm::vma::gup::{FOLL_LONGTERM, FOLL_WRITE, PinnedPages, PinnedSlice, pin_user};
 use crate::task::{Ucount, UcountsRef};
 use crate::util::error::{KernelError, KernelResult};
 

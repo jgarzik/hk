@@ -219,7 +219,7 @@ fn unix_skb(from: &Arc<UnixSock>, data: Vec<u8>) -> Result<Arc<SkBuff>, KernelEr
         embryo: None,
     })?;
     let mut skb =
-        crate::util::kalloc::try_arc_gfp_with(crate::mm::page_alloc::Gfp::KERNEL, || {
+        crate::util::kalloc::try_arc_gfp_with(crate::mm::alloc::page_alloc::Gfp::KERNEL, || {
             SkBuff::from_vec(data)
         })?;
     Arc::get_mut(&mut skb).expect("unix_skb: unshared").cb = SkbCb::Unix(cb);

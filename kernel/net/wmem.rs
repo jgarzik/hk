@@ -146,7 +146,7 @@ impl Sock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::page_alloc::Gfp;
+    use crate::mm::alloc::page_alloc::Gfp;
     use crate::net::socket::{AF_INET, SOCK_DGRAM};
 
     struct S(Sock);

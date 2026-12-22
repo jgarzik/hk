@@ -26,7 +26,7 @@
 //! The per-destination credit is in the destination's
 //! `inet::peer::InetPeer`.
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::net::NetNamespace;

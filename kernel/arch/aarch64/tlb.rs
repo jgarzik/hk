@@ -1,4 +1,4 @@
-//! AArch64 TLB primitives for `mm::tlb` (Linux
+//! AArch64 TLB primitives for `mm::pgtable::tlb` (Linux
 //! arch/arm64/include/asm/tlbflush.h)
 //!
 //! TLB maintenance is broadcast by hardware: a `TLBI ...IS` reaches every

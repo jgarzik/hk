@@ -71,7 +71,7 @@ pub(super) fn run() -> Result<(), (&'static str, u64)> {
 /// Map `f1`, have `cpu` read it, retarget to `f2`, have it read again:
 /// what it saw
 fn canary_run(f1: u64, f2: u64, cpu: u32) -> Result<(u64, u64), (&'static str, u64)> {
-    use crate::mm::ioremap::{ioremap, iounmap, retarget};
+    use crate::mm::pgtable::ioremap::{ioremap, iounmap, retarget};
     // SAFETY: a frame this test owns and does not touch through the
     // direct map while the uncached alias exists (lockdep self-test)
     let va = unsafe { ioremap(f1, 4096) }.map_err(|_| ("tlb_canary_ioremap", 0))? as u64;

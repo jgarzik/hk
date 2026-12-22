@@ -422,7 +422,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         if old != 0 {
             // SHM_REMAP: unmap what was there (dropped after unlocking)
             replaced =
-                crate::mm::syscall::munmap_locked(&mut mm_guard, &mm, aligned, aligned + size);
+                crate::mm::vma::syscall::munmap_locked(&mut mm_guard, &mm, aligned, aligned + size);
         }
         (aligned, att)
     };
@@ -470,7 +470,7 @@ pub fn sys_shmdt(shmaddr: u64) -> KernelResult<()> {
                 _ => break,
             }
         }
-        crate::mm::syscall::munmap_locked(&mut map, &mm, shmaddr, end)
+        crate::mm::vma::syscall::munmap_locked(&mut map, &mm, shmaddr, end)
     };
     // Dropped unlocked: the last detach may destroy the segment
     drop(gone);

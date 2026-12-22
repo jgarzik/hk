@@ -27,7 +27,7 @@ use super::cb::{
     Foc, Out, RTO_MIN, Seg, SegIn, TcpCb, TcpState, Tmr, TxErr, after, before, flags, skb_mstamp_us,
 };
 use super::recovery::{CaState, tag, tso_segs};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::csum::{csum_view, finish, pseudo};
 use crate::net::gso::{Gso, GsoType};
 use crate::net::inet::ipv4::{self, IPPROTO_TCP, Ipv4Addr};
@@ -1766,7 +1766,7 @@ mod tests {
     /// tcp_fragment: the rest takes the end, the FIN and PSH
     #[test]
     fn fragment_moves_the_tail() {
-        let mut pf = crate::mm::page_frag::PageFrag::new();
+        let mut pf = crate::mm::alloc::page_frag::PageFrag::new();
         pf.refill(Gfp::KERNEL).unwrap();
         let f: Result<_, ()> = pf.fill(10, |b| {
             b.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);

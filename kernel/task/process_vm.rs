@@ -8,7 +8,7 @@ extern crate alloc;
 
 use crate::fs::iov::{IoVec, import_iovec, iovec_from_user};
 use crate::mm::MmRef;
-use crate::mm::remote::{access_remote_vm_read, access_remote_vm_write};
+use crate::mm::vma::remote::{access_remote_vm_read, access_remote_vm_write};
 use crate::task::current::current;
 use crate::task::{Pid, Task};
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user};

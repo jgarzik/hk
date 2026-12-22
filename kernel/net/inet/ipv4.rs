@@ -1,6 +1,6 @@
 //! IPv4 packet parsing, building, routing, fragmentation, and delivery.
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -809,7 +809,7 @@ fn ip_fragment(
 /// dev_loopback_xmit). It keeps its output route: routed as received,
 /// its source would be a martian.
 fn bcast_loopback(skb: &SkBuff) {
-    let gfp = crate::mm::page_alloc::Gfp::ATOMIC;
+    let gfp = crate::mm::alloc::page_alloc::Gfp::ATOMIC;
     let copy = skb
         .clone_gfp(gfp)
         .and_then(|c| crate::util::kalloc::try_box_gfp(c, gfp).ok());

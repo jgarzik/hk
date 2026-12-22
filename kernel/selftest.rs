@@ -51,10 +51,10 @@ fn selftest_thread() {
     net::run(&mut check);
 
     for test in [
-        crate::mm::mremap::selftest,
-        crate::mm::pagewalk::selftest,
+        crate::mm::vma::mremap::selftest,
+        crate::mm::pgtable::pagewalk::selftest,
         crate::mm::pgtable::selftest,
-        crate::mm::swap::lru::selftest,
+        crate::mm::reclaim::lru::selftest,
         crate::hw::dma::selftest,
     ] {
         if let Some(what) = test() {

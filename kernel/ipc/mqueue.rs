@@ -189,7 +189,7 @@ impl MsgTree {
             let node = match self.node_cache.take() {
                 Some(n) => n,
                 None => match crate::util::kalloc::with_gfp(
-                    crate::mm::page_alloc::Gfp::ATOMIC,
+                    crate::mm::alloc::page_alloc::Gfp::ATOMIC,
                     MsgNode::new,
                 ) {
                     Ok(n) => n,

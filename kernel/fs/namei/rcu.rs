@@ -495,7 +495,7 @@ impl<'g, 'h> Stack<'g, 'h> {
         if self.frames.has_room() {
             return true;
         }
-        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
             self.frames.reserve_more() && self.held.0.reserve_more()
         })
     }

@@ -635,7 +635,7 @@ fn bpf_prog_load(attr_buf: &[u8]) -> KernelResult<crate::task::Fd> {
 /// kernel's struct, is E2BIG
 fn info_in<T: crate::util::pod::Pod>(ptr: u64, info_len: u32) -> Result<(T, usize), KernelError> {
     let ulen = info_len as usize;
-    if ulen > crate::mm::filemap::PAGE_SIZE {
+    if ulen > crate::mm::cache::filemap::PAGE_SIZE {
         return Err(KernelError::ArgListTooLong);
     }
     let len = ulen.min(size_of::<T>());

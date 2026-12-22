@@ -337,7 +337,7 @@ impl Inet6Dev {
         if let Some(e) = l.iter_mut().find(|(a, _)| *a == mc) {
             e.1 = e.1.saturating_add(1);
         } else {
-            crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
                 if l.try_reserve(1).is_ok() {
                     l.push((mc, 1));
                 }

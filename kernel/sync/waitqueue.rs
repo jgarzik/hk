@@ -739,7 +739,7 @@ pub fn run_locking_tests() {
 /// Verify that a failed `PageGuard::try_lock` leaves an already-held page lock intact.
 fn test_page_guard_try_lock() {
     use crate::mm::PhysAddr;
-    use crate::mm::page::{PageGuard, phys_to_page};
+    use crate::mm::alloc::page::{PageGuard, phys_to_page};
     use crate::printkln;
 
     let frame = crate::FRAME_ALLOCATOR

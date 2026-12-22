@@ -4,7 +4,7 @@ use core::mem::size_of;
 
 /// Direct ops over 4MB of RAM either side of 4GB (leaked)
 fn split_ops() -> DirectDmaOps {
-    use crate::mm::page::Page;
+    use crate::mm::alloc::page::Page;
     const PAGES: u64 = 1024;
     const LOW: u64 = (1 << 32) - PAGES * FRAME_SIZE as u64;
     let map = Vec::leak((0..2 * PAGES).map(|_| Page::new()).collect());

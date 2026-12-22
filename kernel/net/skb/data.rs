@@ -24,7 +24,7 @@
 //!   holder: `Arc::get_mut` proves it. Otherwise the writer first gets
 //!   its own (`cow_head`, `frags_mut`), or the call fails. Moving `data`
 //!   or `tail` writes nothing: each holder has its own.
-//! - A fragment's bytes are never written (`mm::page_frag`).
+//! - A fragment's bytes are never written (`mm::alloc::page_frag`).
 //!
 //! ## Memory for devices
 //!
@@ -49,8 +49,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::mm::page_alloc::Gfp;
-use crate::mm::page_frag::{Block, Frag};
+use crate::mm::alloc::page_alloc::Gfp;
+use crate::mm::alloc::page_frag::{Block, Frag};
 use crate::util::kalloc::{try_arc_gfp, with_gfp};
 use crate::util::kmem::try_to_vec;
 
@@ -931,7 +931,7 @@ impl SkbData {
 /// fragmented, is refused to a head. The size stands in for the
 /// fragmentation, which cannot be had at will.
 pub fn selftest() -> bool {
-    use crate::mm::{page_alloc::MAX_ORDER, vmalloc};
+    use crate::mm::alloc::{page_alloc::MAX_ORDER, vmalloc};
     const BIG: usize = (4096 << MAX_ORDER) + 1;
     let k = Gfp::KERNEL;
     let mapped = |d: &SkbData| vmalloc::contains(d.head.bytes().as_ptr() as u64);

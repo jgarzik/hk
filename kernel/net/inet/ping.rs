@@ -21,7 +21,7 @@
 //! after it leaves (Linux SOCK_RCU_FREE), possibly in `rcuc/N`: its
 //! drop takes no sleeping lock.
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::util::kalloc::try_arc_cyclic;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;

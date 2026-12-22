@@ -138,7 +138,7 @@ pub fn max_threads() -> u64 {
     static N: spin::Once<u64> = spin::Once::new();
     *N.call_once(|| {
         let free = crate::FRAME_ALLOCATOR.stats().free_bytes;
-        let stack = crate::mm::vmstack::THREAD_SIZE as u64;
+        let stack = crate::mm::alloc::vmstack::THREAD_SIZE as u64;
         (free / (stack * 8)).clamp(MIN_THREADS, MAX_THREADS)
     })
 }

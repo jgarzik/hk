@@ -32,7 +32,7 @@ use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLMSG, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM, POLLWRBAND,
     POLLWRNORM,
 };
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::signal::siginfo::{SigFields, SigInfo, si_code};
 use crate::signal::{SIGIO, SIGURG, SendInfo, Signal, send_sig_info_in, valid_signal};
 

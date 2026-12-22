@@ -19,7 +19,7 @@ use super::req::{ReqState, Request, Verdict, max_retries};
 use super::table::{Eh, Ent};
 use super::timer::now_ms;
 use super::{MAX_SYNCNT, SendErr, TcpSock, send, send_reset, xmit};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::device::NetDevice;
 use crate::net::inet::icmp::{IcmpErr, code, icmp_type};
 use crate::net::inet::ipv4::{IpParams, TxOpt};

@@ -3,7 +3,7 @@
 //! A File represents an open file handle. Multiple file descriptors
 //! can point to the same file (e.g., after dup()).
 //!
-//! Page-cache file I/O is `mm::filemap` (read_iter, write_iter).
+//! Page-cache file I/O is `mm::cache::filemap` (read_iter, write_iter).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1077,7 +1077,7 @@ impl File {
         f_op: &'static dyn FileOps,
         init: impl FnOnce(&mut File) -> Result<(), KernelError>,
     ) -> Result<FileRef, KernelError> {
-        let obj = crate::mm::slab::FILP_CACHE.alloc().cast::<FileObj>();
+        let obj = crate::mm::alloc::slab::FILP_CACHE.alloc().cast::<FileObj>();
         if obj.is_null() {
             return Err(KernelError::OutOfMemory);
         }
@@ -1115,7 +1115,7 @@ impl File {
             // SAFETY: drop initialized `File` before returning the slab slot.
             unsafe {
                 core::ptr::drop_in_place(slot);
-                crate::mm::slab::FILP_CACHE.free(obj.cast());
+                crate::mm::alloc::slab::FILP_CACHE.free(obj.cast());
             }
             return Err(e);
         }
@@ -1142,7 +1142,7 @@ impl File {
     /// setting f_ref to one last): the one way to a [`FileRef`]; ENOMEM
     /// (the file dropped: released as never opened)
     pub fn alloc(self) -> Result<FileRef, KernelError> {
-        let obj = crate::mm::slab::FILP_CACHE.alloc().cast::<FileObj>();
+        let obj = crate::mm::alloc::slab::FILP_CACHE.alloc().cast::<FileObj>();
         if obj.is_null() {
             return Err(KernelError::OutOfMemory);
         }
@@ -1481,7 +1481,7 @@ fn release(f: Last) {
 /// count stays 0 there (type-stable), so an RCU reader that loaded its
 /// address finds no file to count until a new one is put there
 fn file_free(p: *mut File) {
-    crate::mm::slab::FILP_CACHE.free(p.cast());
+    crate::mm::alloc::slab::FILP_CACHE.free(p.cast());
 }
 
 /// Queue the release of `f` (Linux __fput_deferred)

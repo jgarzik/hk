@@ -109,7 +109,7 @@ impl Pmtu6Table {
         if l.len() >= PMTU6_MAX {
             l.remove(0);
         }
-        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
             if l.try_reserve(1).is_ok() {
                 l.push(Pmtu6Entry {
                     daddr,

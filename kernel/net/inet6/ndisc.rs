@@ -15,7 +15,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering::Relaxed;
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::neigh::{
     self, HASH_RND, Key, Lladdr, NeighOps, NeighTable, Neighbour, nud, upd,

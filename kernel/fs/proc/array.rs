@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::fs::KernelError;
-use crate::mm::{Mm, MmLayout, MmStruct, PROT_EXEC, PROT_WRITE, VM_GROWSDOWN, VM_SHARED};
+use crate::mm::{Mm, MmLayout, PROT_EXEC, PROT_WRITE, VM_GROWSDOWN, VM_SHARED, VmaMap};
 use crate::ns::PidNamespace;
 use crate::task::tasklist::{TASKLIST, TaskRef};
 use crate::task::{Cred, ExitState, Pid, Task, TaskKind};
@@ -259,7 +259,7 @@ struct VmStat {
 /// private writable, stack_vm = grows-down, exec_vm split into the
 /// image's text, start_code..end_code, and the rest), and the pages
 /// mapped and swapped
-fn vm_stat(mm: &Mm, m: &MmStruct) -> VmStat {
+fn vm_stat(mm: &Mm, m: &VmaMap) -> VmStat {
     const PAGE: u64 = 4096;
     let mut v = VmStat {
         locked: m.locked_vm(),
@@ -271,7 +271,7 @@ fn vm_stat(mm: &Mm, m: &MmStruct) -> VmStat {
     for vma in m.iter() {
         let pages = vma.size() / PAGE;
         let t = crate::mm::pgtable::PgTables::new(mm, m);
-        let (rss, swap) = crate::mm::memory::count_ptes(t, vma.start, vma.end);
+        let (rss, swap) = crate::mm::vma::memory::count_ptes(t, vma.start, vma.end);
         v.total += pages;
         v.rss += rss;
         v.swap += swap;
@@ -515,7 +515,7 @@ fn read_remote(mm: &Mm, start: u64, end: u64) -> Vec<u8> {
     let Ok(mut buf) = crate::util::kmem::try_vec(len, 0u8) else {
         return Vec::new();
     };
-    let n = crate::mm::remote::access_remote_vm_read(mm, start, &mut buf, true).unwrap_or(0);
+    let n = crate::mm::vma::remote::access_remote_vm_read(mm, start, &mut buf, true).unwrap_or(0);
     buf.truncate(n);
     buf
 }

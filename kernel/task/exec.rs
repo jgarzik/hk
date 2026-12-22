@@ -351,7 +351,7 @@ fn map_frame(
         crate::FRAME_ALLOCATOR.free(frame);
         return Err(KernelError::OutOfMemory);
     }
-    crate::mm::rmap::page_add_file_rmap(frame);
+    crate::mm::vma::rmap::page_add_file_rmap(frame);
     Ok(())
 }
 
@@ -582,7 +582,7 @@ pub fn image_vmas(
 }
 
 fn anon_vma(start: u64, end: u64, prot: u32) -> crate::mm::Vma {
-    use crate::mm::{MAP_ANONYMOUS, MAP_PRIVATE, Vma, anon_vma::AnonVma};
+    use crate::mm::{MAP_ANONYMOUS, MAP_PRIVATE, Vma, vma::anon_vma::AnonVma};
     // Past exec's point of no return: failure cannot be reported
     Vma::new_anon(
         start,
@@ -933,9 +933,9 @@ impl crate::util::elf::ElfSource for FileImage<'_> {
 }
 
 /// A frame for the new image's user memory: stops at the kernel's
-/// reserve like any user page (`mm::fault::alloc_user`), ENOMEM then
+/// reserve like any user page (`mm::vma::fault::alloc_user`), ENOMEM then
 fn user_frame() -> KernelResult<u64> {
-    crate::mm::fault::alloc_user().ok_or(KernelError::OutOfMemory)
+    crate::mm::vma::fault::alloc_user().ok_or(KernelError::OutOfMemory)
 }
 
 /// Personality flags cleared on set-id or capability-gaining exec
@@ -1895,7 +1895,7 @@ pub fn exec_replace_image(
 
     // Leave the old tables before releasing them: their frames may be
     // reused at once by another CPU
-    crate::mm::tlb::switch_mm(Some(&new));
+    crate::mm::pgtable::tlb::switch_mm(Some(&new));
     // Refresh this CPU's membarrier cache for the new mm before dropping
     // the old mm (Linux membarrier_exec_mmap).
     crate::task::sched::membarrier_exec_mm(&new);

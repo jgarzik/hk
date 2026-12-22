@@ -11,7 +11,7 @@ use core::sync::atomic::Ordering;
 use super::core::Device;
 use crate::fs::KernelError;
 use crate::ksysfs::UEVENT_SEQNUM;
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::netlink::{self, NETLINK_KOBJECT_UEVENT};
 use crate::net::unix::scm::Creds;
 

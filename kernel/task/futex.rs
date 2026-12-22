@@ -1222,7 +1222,7 @@ fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
     let naddr = uaddr + 4;
     let mut node = get_user::<u32>(naddr)?;
     if node != FUTEX_NO_NODE {
-        return match crate::mm::numa::node_is_online(node) {
+        return match crate::mm::alloc::numa::node_is_online(node) {
             true => Ok(()),
             false => Err(KernelError::InvalidArgument),
         };
@@ -1231,7 +1231,7 @@ fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
         node = futex_mpol(uaddr)?;
     }
     if node == FUTEX_NO_NODE {
-        node = crate::mm::numa::current_cpu_node();
+        node = crate::mm::alloc::numa::current_cpu_node();
     }
     Ok(crate::uaccess::put_user::<u32>(naddr, node)?)
 }
@@ -1240,7 +1240,7 @@ fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
 /// MPOL_PREFERRED's node; MPOL_BIND and MPOL_PREFERRED_MANY name one
 /// only by a home node, which hk does not keep
 fn futex_mpol(uaddr: u64) -> KernelResult<u32> {
-    use crate::mm::mempolicy::MPOL_PREFERRED;
+    use crate::mm::vma::mempolicy::MPOL_PREFERRED;
     let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::BadAddress)?;

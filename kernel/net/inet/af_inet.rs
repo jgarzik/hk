@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use crate::sync::Spinlock;
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::inet::icmp::IcmpErr;
 use crate::net::inet::ipv4::{IP_DEFAULT_TTL, IpParams, Ipv4Addr, pmtu};
 use crate::net::inet::route;

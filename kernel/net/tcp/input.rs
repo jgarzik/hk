@@ -1614,7 +1614,7 @@ pub(super) fn try_coalesce(to: &mut SkBuff, from: Box<SkBuff>) -> Result<usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::page_alloc::Gfp;
+    use crate::mm::alloc::page_alloc::Gfp;
 
     /// A partially acknowledged skb of two segments is trimmed, then
     /// sampled as trimmed (Linux tcp_clean_rtx_queue: tcp_tso_acked,

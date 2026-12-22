@@ -1,8 +1,8 @@
-//! x86-64 TLB primitives for `mm::tlb` (Linux arch/x86/include/asm/tlbflush.h)
+//! x86-64 TLB primitives for `mm::pgtable::tlb` (Linux arch/x86/include/asm/tlbflush.h)
 //!
 //! No PCID and no global pages (CR4.PGE clear): a CR3 write drops every
 //! translation of this CPU, user and kernel, and paging-structure
-//! caches with them. Other CPUs are only reached by IPI (`mm::tlb`
+//! caches with them. Other CPUs are only reached by IPI (`mm::pgtable::tlb`
 //! shootdown): the hardware broadcasts nothing.
 
 /// Per-address-space arch state: none without PCID

@@ -11,7 +11,7 @@
 
 use alloc::boxed::Box;
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::ethernet::PktType;
 use crate::net::gso;

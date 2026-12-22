@@ -264,7 +264,7 @@ impl TaskContext {
 /// - `old_ctx` must point to valid, writable memory for storing the current context
 /// - `new_ctx` must point to a valid, previously saved context
 /// - `new_kstack` must be a valid kernel stack top address
-/// - the next task's address space is loaded (`mm::tlb::switch_mm`)
+/// - the next task's address space is loaded (`mm::pgtable::tlb::switch_mm`)
 /// - Interrupts should be disabled during the switch
 ///
 /// # Arguments

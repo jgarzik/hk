@@ -30,13 +30,13 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::{Spinlock, SpinlockGuard};
 use crate::util::list::{Link, ListPtr, OwnedList, Owner, PtrList};
 use crate::util::rbtree::{RbNode, RbRoot};
 
 use self::data::{MAX_SKB_FRAGS, SkbData, View};
-use crate::mm::page_frag::{Frag, PageFrag};
+use crate::mm::alloc::page_frag::{Frag, PageFrag};
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{EtherType, PktType};
 use crate::net::inet::af_inet::RxInfo;

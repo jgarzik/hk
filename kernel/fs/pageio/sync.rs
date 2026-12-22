@@ -8,13 +8,13 @@
 
 use crate::fs::inode::Inode;
 use crate::fs::io::fget;
-use crate::mm::filemap::{self, PAGE_SIZE};
+use crate::mm::cache::filemap::{self, PAGE_SIZE};
 use crate::util::error::{KernelError, KernelResult};
 
 /// sync(2) (Linux ksys_sync): every filesystem's dirty inodes, then
 /// every block device's cache, written and waited for
 pub fn sys_sync() -> KernelResult<()> {
-    crate::mm::writeback::sync_all();
+    crate::mm::cache::writeback::sync_all();
     Ok(())
 }
 

@@ -43,7 +43,7 @@
 //!   run in the receive path (softnet or an inline backlog flush) and in
 //!   `dev_queue_xmit` callers, with no lock held by this module.
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::util::error::KernelError;
 use crate::util::kalloc::arc_nofail;
 use alloc::boxed::Box;
@@ -653,7 +653,7 @@ pub fn netif_rx_flush_local() {
     // sockets over lo) does not add to the task's stack
     let mut again = false;
     crate::irq_stack::run_softirq(|| {
-        again = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        again = crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
             let mut budget = NETDEV_BUDGET;
             loop {
                 let quota = budget.min(NAPI_POLL_WEIGHT);

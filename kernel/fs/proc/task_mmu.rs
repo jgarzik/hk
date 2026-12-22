@@ -2,7 +2,7 @@
 //!
 //! Locking: the mmap_lock is held for reading over the whole file, each
 //! page table's PTE lock over the count of its entries
-//! (`mm::pagewalk`). The text grows with the number of VMAs, through a
+//! (`mm::pgtable::pagewalk`). The text grows with the number of VMAs, through a
 //! fallible buffer (ENOMEM).
 
 use alloc::vec::Vec;
@@ -11,13 +11,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::paging;
 use crate::fs::KernelError;
-use crate::mm::filemap::AS_SHMEM;
-use crate::mm::huge_page::{HUGE_PAGE_SIZE, can_use_huge_pages};
-use crate::mm::page::{Page, phys_to_page};
-use crate::mm::pagewalk::{PteWalk, walk_pte_range};
+use crate::mm::alloc::page::{Page, phys_to_page};
+use crate::mm::cache::filemap::AS_SHMEM;
+use crate::mm::pgtable::pagewalk::{PteWalk, walk_pte_range};
 use crate::mm::pgtable::{PgTables, Pmd};
-use crate::mm::swap::swapfile::swap_count;
-use crate::mm::{self, Mm, MmStruct, PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE, SwapEntry, Vma};
+use crate::mm::reclaim::swap::swapfile::swap_count;
+use crate::mm::vma::huge_page::{HUGE_PAGE_SIZE, can_use_huge_pages};
+use crate::mm::{self, Mm, PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE, SwapEntry, Vma, VmaMap};
 use crate::util::kmem::KVec;
 
 /// /proc/<pid>/maps: one line per VMA
@@ -121,7 +121,7 @@ impl Header {
 
 /// One VMA's maps line (Linux show_map_vma): bounded, a name is at most
 /// PATH_MAX
-fn show_map_vma(out: &mut KVec<u8>, map: &MmStruct, v: &Vma) -> Result<(), KernelError> {
+fn show_map_vma(out: &mut KVec<u8>, map: &VmaMap, v: &Vma) -> Result<(), KernelError> {
     let (start_brk, brk) = (map.get_start_brk(), map.get_brk());
     let name = match &v.file {
         Some(f) => {
@@ -195,7 +195,7 @@ struct Stats {
 }
 
 /// The counts of `v`'s pages (Linux smap_gather_stats)
-fn gather(m: &Mm, map: &MmStruct, v: &Vma) -> Stats {
+fn gather(m: &Mm, map: &VmaMap, v: &Vma) -> Stats {
     let mut s = Stats {
         locked: v.is_locked(),
         ..Stats::default()

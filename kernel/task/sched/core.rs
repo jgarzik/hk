@@ -26,8 +26,8 @@ use crate::task::{Cred, KthreadClass, Pid, Task, TaskKind, Tid};
 use crate::util::error::{KernelError, KernelResult};
 
 /// Size of kernel stack per thread (16KB, with a guard gap below it:
-/// `mm::vmstack`)
-pub const KERNEL_STACK_SIZE: usize = crate::mm::vmstack::THREAD_SIZE;
+/// `mm::alloc::vmstack`)
+pub const KERNEL_STACK_SIZE: usize = crate::mm::alloc::vmstack::THREAD_SIZE;
 
 /// Configuration for creating a user task
 ///
@@ -140,7 +140,7 @@ unsafe impl Send for CpuRunQueue {}
 /// its page tables: freed by the next task (`DeadTask::drop`)
 pub struct DeadTask {
     /// Its kernel stack, if it owned one
-    stack: Option<crate::mm::vmstack::VmStack>,
+    stack: Option<crate::mm::alloc::vmstack::VmStack>,
     /// mm_count reference on the address space it last ran in (mmdrop)
     mm: Option<alloc::sync::Arc<crate::mm::Mm>>,
     /// The run queue's reference (per-CPU `curr` pointed at it)
@@ -156,10 +156,10 @@ const STACK_MIN_LEFT: usize = 4096;
 /// zeroed, so the untouched bottom shows how deep the task ever went.
 /// An overflow faults in the guard gap below the stack (a "kernel stack
 /// overflow" panic); this reports a path that came close. Reported once.
-fn check_stack_usage(stack: &crate::mm::vmstack::VmStack, task: Option<&Task>) {
+fn check_stack_usage(stack: &crate::mm::alloc::vmstack::VmStack, task: Option<&Task>) {
     /// The least left so far (Linux lowest_to_date)
     static LOWEST: AtomicUsize = AtomicUsize::new(usize::MAX);
-    let size = crate::mm::vmstack::THREAD_SIZE;
+    let size = crate::mm::alloc::vmstack::THREAD_SIZE;
     // SAFETY: the dead task's stack, mapped while `stack` lives and no
     // longer in use
     let words = unsafe { core::slice::from_raw_parts(stack.base() as *const u64, size / 8) };
@@ -664,7 +664,7 @@ fn create_kernel_task(
 
     let cred = try_arc(Cred::root())?;
     let sig = crate::signal::TaskSignalState::new();
-    let stack = crate::mm::vmstack::alloc().ok_or(KernelError::OutOfMemory)?;
+    let stack = crate::mm::alloc::vmstack::alloc().ok_or(KernelError::OutOfMemory)?;
     let stack_top = stack.top();
 
     // In no process group or session (never signalled by group); no
@@ -844,7 +844,7 @@ pub(crate) fn create_umh_task(
     let sighand = try_arc(crate::signal::SigHand::new())?;
     let files = crate::task::fdtable::try_create_empty_fd_table()?;
     let fs = crate::fs::FsStruct::new_init_root().ok_or(KernelError::NotFound)?;
-    let stack = crate::mm::vmstack::alloc().ok_or(KernelError::OutOfMemory)?;
+    let stack = crate::mm::alloc::vmstack::alloc().ok_or(KernelError::OutOfMemory)?;
     let stack_top = stack.top();
 
     let task_inner = crate::task::TaskInner {
@@ -1143,7 +1143,7 @@ fn make_current(rq: &mut CpuRunQueue, t: &Task) -> (u64, *const crate::mm::Mm, (
 /// `mm` is null or an address space kept alive by that task.
 unsafe fn switch_mm(mm: *const crate::mm::Mm) {
     // SAFETY: see above
-    crate::mm::tlb::switch_mm(unsafe { mm.as_ref() });
+    crate::mm::pgtable::tlb::switch_mm(unsafe { mm.as_ref() });
 }
 
 /// Switch from the current task `prev` to `next` with `rq` held (Linux
@@ -1861,7 +1861,7 @@ pub fn scheduler_tick() {
         super::loadavg::tick(t);
     }
     crate::time::timer::run_local();
-    crate::mm::vmstat::tick();
+    crate::mm::alloc::vmstat::tick();
     crate::time::watchdog::tick();
     crate::kmsg::tick();
     crate::console::tick();

@@ -151,8 +151,8 @@ pub const fn finish(init: u32, sum: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::page_alloc::Gfp;
-    use crate::mm::page_frag::PageFrag;
+    use crate::mm::alloc::page_alloc::Gfp;
+    use crate::mm::alloc::page_frag::PageFrag;
     use crate::net::skb::data::SkbData;
     use alloc::vec::Vec;
 

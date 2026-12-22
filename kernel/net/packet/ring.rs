@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 
 use crate::mm::PAGE_SIZE;
-use crate::mm::shared::{PgVec, SharedRegion};
+use crate::mm::vma::shared::{PgVec, SharedRegion};
 use crate::mm::vma::{VmHold, VmOps};
 use crate::net::core::dev::Tap;
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};

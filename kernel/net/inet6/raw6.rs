@@ -13,7 +13,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::dev;
 use crate::net::csum::{csum, finish};
@@ -53,7 +53,7 @@ static RAW6_TABLE: Spinlock<Vec<Weak<Raw6Sock>>> = Spinlock::new(Vec::new());
 fn raw6_register(s: &Arc<Raw6Sock>) {
     let mut t = RAW6_TABLE.lock();
     t.retain(|w| w.strong_count() > 0);
-    crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+    crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
         if t.try_reserve(1).is_ok() {
             t.push(Arc::downgrade(s));
         }
@@ -68,7 +68,7 @@ fn raw6_unregister(ptr: *const Raw6Sock) {
 pub fn snapshot_diag(net: &NetNamespace) -> Vec<Raw6DiagRow> {
     let all: Vec<Arc<Raw6Sock>> = {
         let t = RAW6_TABLE.lock();
-        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
             t.iter().filter_map(Weak::upgrade).collect()
         })
     };
@@ -173,14 +173,15 @@ impl Raw6Sock {
             self.sk.drops.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let pushed = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
-            if q.try_reserve(1).is_ok() {
-                q.push_back(pkt);
-                true
-            } else {
-                false
-            }
-        });
+        let pushed =
+            crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
+                if q.try_reserve(1).is_ok() {
+                    q.push_back(pkt);
+                    true
+                } else {
+                    false
+                }
+            });
         if !pushed {
             self.sk.drops.fetch_add(1, Ordering::Relaxed);
             return;
@@ -508,7 +509,7 @@ pub fn raw6_rcv(
     let tclass = hdr.tclass();
     let socks: Vec<Arc<Raw6Sock>> = {
         let t = RAW6_TABLE.lock();
-        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
             t.iter().filter_map(Weak::upgrade).collect()
         })
     };

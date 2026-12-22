@@ -1,4 +1,4 @@
-//! Kernel page-table primitives behind `mm::ioremap` (Linux
+//! Kernel page-table primitives behind `mm::pgtable::ioremap` (Linux
 //! arch/x86/include/asm/pgtable_types.h): 4-level entries, MMIO
 //! uncached (PCD|PWT)
 

@@ -9,7 +9,7 @@
 //! device; netlink dumps show the reader's namespace, `/proc/net/arp` the
 //! namespace of the `/proc/<pid>/net` it is read through.
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;

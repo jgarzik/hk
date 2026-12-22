@@ -35,7 +35,7 @@ use crate::sync::RwSem;
 use crate::sync::SpinRwLock;
 use core::sync::atomic::Ordering;
 
-use crate::mm::filemap::{self, Aops};
+use crate::mm::cache::filemap::{self, Aops};
 
 use super::KernelError;
 use super::dentry::{Dentry, DentryRef};
@@ -59,7 +59,7 @@ impl Aops for RamfsAops {
     fn read_folio(
         &self,
         _inode: &Inode,
-        page: crate::mm::page::FolioLock<'_>,
+        page: crate::mm::alloc::page::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         page.zero_all();
@@ -108,7 +108,7 @@ impl Aops for TmpfsAops {
     fn read_folio(
         &self,
         inode: &Inode,
-        page: crate::mm::page::FolioLock<'_>,
+        page: crate::mm::alloc::page::FolioLock<'_>,
         index: u64,
     ) -> Result<(), KernelError> {
         RAMFS_AOPS.read_folio(inode, page, index)
@@ -119,8 +119,8 @@ impl Aops for TmpfsAops {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::page::LockedFolio, KernelError> {
-        use crate::mm::memfd::{F_SEAL_FUTURE_WRITE, F_SEAL_GROW, F_SEAL_WRITE};
+    ) -> Result<crate::mm::alloc::page::LockedFolio, KernelError> {
+        use crate::mm::cache::memfd::{F_SEAL_FUTURE_WRITE, F_SEAL_GROW, F_SEAL_WRITE};
         let sl = seals(inode);
         if sl & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
             || (sl & F_SEAL_GROW != 0 && pos + len as u64 > inode.get_size())
@@ -154,7 +154,7 @@ fn file_mapping(sb: &SuperBlock, inode: &InodeRef) {
         inode
             .i_mapping()
             .seals
-            .store(crate::mm::memfd::F_SEAL_SEAL, Ordering::Relaxed);
+            .store(crate::mm::cache::memfd::F_SEAL_SEAL, Ordering::Relaxed);
     } else {
         inode.i_mapping().set_flags(filemap::AS_UNEVICTABLE);
         inode.i_mapping().set_aops(&RAMFS_AOPS, None);
@@ -786,7 +786,7 @@ impl InodeOps for RamfsInodeOps {
 
     /// F_SEAL_EXEC keeps the exec bits (Linux shmem_setattr)
     fn chmod_ok(&self, inode: &Inode, perm: u16) -> Result<(), KernelError> {
-        if seals(inode) & crate::mm::memfd::F_SEAL_EXEC != 0
+        if seals(inode) & crate::mm::cache::memfd::F_SEAL_EXEC != 0
             && (inode.mode().perm() ^ perm) & 0o111 != 0
         {
             return Err(KernelError::NotPermitted);
@@ -862,8 +862,8 @@ impl InodeOps for RamfsInodeOps {
         }
         // Linux shmem_setattr: a sealed size (EPERM)
         let (old, sl) = (inode.get_size(), seals(inode));
-        if (length < old && sl & crate::mm::memfd::F_SEAL_SHRINK != 0)
-            || (length > old && sl & crate::mm::memfd::F_SEAL_GROW != 0)
+        if (length < old && sl & crate::mm::cache::memfd::F_SEAL_SHRINK != 0)
+            || (length > old && sl & crate::mm::cache::memfd::F_SEAL_GROW != 0)
         {
             return Err(KernelError::NotPermitted);
         }
@@ -895,7 +895,7 @@ impl InodeOps for RamfsInodeOps {
         let sl = seals(inode);
         if mode & FALLOC_FL_PUNCH_HOLE != 0 {
             // Linux shmem_fallocate: a write seal keeps the data
-            use crate::mm::memfd::{F_SEAL_FUTURE_WRITE, F_SEAL_WRITE};
+            use crate::mm::cache::memfd::{F_SEAL_FUTURE_WRITE, F_SEAL_WRITE};
             if sl & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
                 return Err(KernelError::NotPermitted);
             }
@@ -904,7 +904,7 @@ impl InodeOps for RamfsInodeOps {
             filemap::punch_range(inode, offset, end);
         } else {
             inode.newsize_ok(end)?;
-            if sl & crate::mm::memfd::F_SEAL_GROW != 0 && end > inode.get_size() {
+            if sl & crate::mm::cache::memfd::F_SEAL_GROW != 0 && end > inode.get_size() {
                 return Err(KernelError::NotPermitted);
             }
             shmem_falloc(inode, offset, end, max)?;

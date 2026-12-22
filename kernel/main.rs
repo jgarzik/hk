@@ -95,11 +95,14 @@ use fs::inode::AsAny; // Trait needed for .as_any() on dyn InodeData
 /// Kernel heap: boot arena, then slab (host unit tests use the std
 /// allocator)
 #[cfg_attr(not(test), global_allocator)]
-static ALLOCATOR: mm::heap::KernelAlloc = mm::heap::KernelAlloc::new();
+static ALLOCATOR: mm::alloc::heap::KernelAlloc = mm::alloc::heap::KernelAlloc::new();
 
 /// Global frame allocator
-static FRAME_ALLOCATOR: mm::frame_alloc::FrameAllocator =
-    mm::frame_alloc::FrameAllocator::new(&mm::frame_alloc::DMA32_PCP, &mm::frame_alloc::NORMAL_PCP);
+static FRAME_ALLOCATOR: mm::alloc::frame_alloc::FrameAllocator =
+    mm::alloc::frame_alloc::FrameAllocator::new(
+        &mm::alloc::frame_alloc::DMA32_PCP,
+        &mm::alloc::frame_alloc::NORMAL_PCP,
+    );
 
 /// Global DMA operations (direct mapping backend)
 static DIRECT_DMA_OPS: DirectDmaOps = DirectDmaOps::new(&FRAME_ALLOCATOR);
@@ -112,8 +115,8 @@ fn init_numa_topology() {
     if CurrentArch::numa_init() {
         return;
     }
-    let total_pages = mm::memblock::MEMBLOCK.lock().memory.total() / 4096;
-    mm::numa::init_single_node_fallback(total_pages);
+    let total_pages = mm::alloc::memblock::MEMBLOCK.lock().memory.total() / 4096;
+    mm::alloc::numa::init_single_node_fallback(total_pages);
 }
 
 /// Discover the boot framebuffer from firmware (multiboot2 tag on
@@ -133,7 +136,7 @@ fn discover_boot_framebuffer() {
         );
 
         // Keep it from the frame allocator (when it is in RAM)
-        mm::memblock::reserve(info.phys_addr, info.size);
+        mm::alloc::memblock::reserve(info.phys_addr, info.size);
 
         // Store for later use by graphics subsystem
         BOOT_FRAMEBUFFER.call_once(|| info);
@@ -169,10 +172,10 @@ fn boot_memory() {
     CurrentArch::memblock_init();
     discover_boot_framebuffer();
     hw::swiotlb::reserve();
-    let (lo, hi) = mm::memblock::MEMBLOCK.lock().span();
-    mm::page::vmemmap_init();
+    let (lo, hi) = mm::alloc::memblock::MEMBLOCK.lock().span();
+    mm::alloc::page::vmemmap_init();
     FRAME_ALLOCATOR.init(lo, hi - lo);
-    mm::memblock::MEMBLOCK
+    mm::alloc::memblock::MEMBLOCK
         .lock()
         .for_each_free(|start, end| FRAME_ALLOCATOR.free_range(start, end));
     FRAME_ALLOCATOR.init_done();
@@ -181,7 +184,7 @@ fn boot_memory() {
     printkln!("MEM: {} MB", FRAME_ALLOCATOR.stats().total_bytes >> 20);
 
     dma_init(&DIRECT_DMA_OPS);
-    crate::mm::ioremap::init();
+    crate::mm::pgtable::ioremap::init();
     // SAFETY: once, at boot, after ioremap is up and the boot framebuffer
     // is reserved
     unsafe { gfx::earlyfb::init() };
@@ -202,20 +205,21 @@ fn boot_platform_smp() {
     }
 
     // SAFETY: the interrupt controller's registers from ACPI/DTB
-    let ic_virt =
-        match unsafe { crate::mm::ioremap::ioremap(platform.interrupt_controller_base, 4096) } {
-            Ok(v) => v,
-            Err(e) => {
-                printkln!("SMP: Failed to ioremap interrupt controller: {:?}", e);
-                return;
-            }
-        };
+    let ic_virt = match unsafe {
+        crate::mm::pgtable::ioremap::ioremap(platform.interrupt_controller_base, 4096)
+    } {
+        Ok(v) => v,
+        Err(e) => {
+            printkln!("SMP: Failed to ioremap interrupt controller: {:?}", e);
+            return;
+        }
+    };
     // SAFETY: the controller just mapped, on the BSP, once
     unsafe { CurrentArch::init_local_interrupt_controller(ic_virt as u64) };
 
     let online = CurrentArch::smp_init(&platform);
     smp::init(online as u32);
-    mm::numa::print_topology();
+    mm::alloc::numa::print_topology();
 
     let ticks_per_ms = CurrentArch::calibrate_and_start_timer(CurrentArch::TIMER_VECTOR, 10);
     printkln!("TIMER: {} ticks/ms, {} CPUs", ticks_per_ms, online);
@@ -240,7 +244,7 @@ fn boot_scheduler() -> task::tasklist::TaskRef {
         CurrentArch::halt_loop();
     };
     user_pt.copy_kernel_mappings();
-    let kernel_stack = mm::vmstack::alloc()
+    let kernel_stack = mm::alloc::vmstack::alloc()
         .expect("Failed to allocate kernel stack for init")
         .leak()
         + task::sched::KERNEL_STACK_SIZE as u64;
@@ -301,7 +305,7 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     input::init();
     tty::vt::keyboard::kbd_init();
 
-    mm::writeback::default_bdi_init();
+    mm::cache::writeback::default_bdi_init();
     block::genhd::genhd_init();
     base::amba::amba_init();
     hw::rtc::rtc_init();
@@ -309,9 +313,9 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     hw::pci::pci_scan();
     trace::register_system(&trace::compat::TRACE_SYSTEM);
 
-    mm::shrinker::init();
-    mm::swap::vmscan::start_kswapd();
-    mm::fault_inject::init_debugfs();
+    mm::reclaim::shrinker::init();
+    mm::reclaim::vmscan::start_kswapd();
+    mm::alloc::fault_inject::init_debugfs();
 
     if let Some(fs) = crate::fs::FsStruct::new_root() {
         crate::fs::init_task_fs(init, fs);

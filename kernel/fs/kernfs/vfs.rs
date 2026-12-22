@@ -32,7 +32,7 @@ use crate::fs::inode::{
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::SuperBlock;
 use crate::io::poll::{DEFAULT_POLLMASK, POLLERR, POLLPRI, PollTable};
-use crate::mm::filemap::PAGE_SIZE;
+use crate::mm::cache::filemap::PAGE_SIZE;
 use crate::sync::Mutex;
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;

@@ -3,15 +3,21 @@
 //! Handles virtual memory areas (VMAs), mmap/munmap syscalls, and
 //! demand paging for user processes.
 
-pub(crate) mod frame_alloc;
-pub(crate) mod heap;
-pub mod numa;
+pub mod addr;
+pub mod alloc;
+pub mod cache;
+#[cfg(feature = "mmcheck")]
+pub mod check;
+pub mod memcontrol;
+pub mod pgtable;
+pub mod reclaim;
+pub mod vma;
 
-extern crate alloc;
+extern crate alloc as alloc_crate;
 
 use crate::util::kalloc::{arc_cyclic_nofail, box_nofail};
-use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
+use alloc_crate::sync::{Arc, Weak};
+use alloc_crate::vec::Vec;
 use core::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
@@ -20,53 +26,14 @@ use crate::sync::Spinlock;
 use crate::sync::{RwSem, RwSemReadGuard, RwSemWriteGuard};
 use crate::util::error::{KernelError, KernelResult};
 
-pub mod addr;
-pub mod anon_vma;
-#[cfg(feature = "mmcheck")]
-pub mod check;
-pub mod fault;
-pub mod fault_inject;
-pub mod filemap;
-pub mod gather;
-pub mod gup;
-pub mod huge_page;
-pub mod ioremap;
-pub mod madvise;
-pub mod memblock;
-pub mod memfd;
-pub mod memory;
-pub mod mempolicy;
-pub mod mprotect;
-pub mod mremap;
-pub mod oom_kill;
-pub mod page;
-pub mod page_alloc;
-pub mod page_frag;
-pub mod pagewalk;
-pub mod pgdat;
-pub mod pgtable;
-pub mod ptl;
-pub mod remote;
-pub mod rmap;
-pub mod shared;
-pub mod shrinker;
-pub mod slab;
-pub mod swap;
-pub mod swapper;
-pub mod syscall;
-pub mod tlb;
-pub mod vma;
-pub mod vmalloc;
-pub mod vmstack;
-pub mod vmstat;
-pub mod writeback;
-pub mod xarray;
-
 pub use addr::{Pfn, PhysAddr};
-pub use swap::swap_entry::SwapEntry;
-pub use swap::swapfile::{sys_swapoff, sys_swapon};
+pub use reclaim::swap::swap_entry::SwapEntry;
+pub use reclaim::swap::swapfile::{sys_swapoff, sys_swapon};
 
-pub use vma::*;
+pub use vma::{
+    MAP_ANONYMOUS, MAP_PRIVATE, PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE, VM_DONTCOPY,
+    VM_GROWSDOWN, VM_LOCKED_MASK, VM_SHARED, VM_SIGPAGE, VM_WIPEONFORK, Vma,
+};
 
 // User address space layout (doc/MEMORY.md): image at its link address
 // (PIE at ELF_ET_DYN_BASE), brk after it, mmap top-down from below the
@@ -140,7 +107,7 @@ fn max_map_count() -> usize {
 pub static MM_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
     path: "vm/max_map_count",
     mode: 0o644,
-    show: || alloc::vec![max_map_count() as i64],
+    show: || alloc_crate::vec![max_map_count() as i64],
     store: |v| {
         crate::sysctl::range(v[0], 0, i64::from(i32::MAX))?;
         MAX_MAP_COUNT.store(v[0] as usize, Ordering::Relaxed);
@@ -157,11 +124,11 @@ pub const STACK_GUARD_GAP: u64 = 256 * 1024;
 ///
 /// Manages the virtual memory areas (VMAs) for a task's address space.
 #[derive(Default)]
-pub struct MmStruct {
+pub struct VmaMap {
     /// List of VMAs, sorted by start address; each its own allocation
     /// (Linux vm_area_cachep: the VMA slab cache)
     #[expect(clippy::vec_box)]
-    vmas: Vec<alloc::boxed::Box<Vma>>,
+    vmas: Vec<alloc_crate::boxed::Box<Vma>>,
     /// Top of the mmap region: allocations grow down from here
     mmap_base: u64,
     /// Initial program break (page-aligned end of loaded segments)
@@ -192,8 +159,8 @@ pub struct MmStruct {
 }
 
 /// A VMA's reverse-map chain entry in the address space `owner`/`pgd`
-fn avc_of(owner: &Weak<Mm>, pgd: u64, v: &Vma) -> anon_vma::Avc {
-    anon_vma::Avc {
+fn avc_of(owner: &Weak<Mm>, pgd: u64, v: &Vma) -> vma::anon_vma::Avc {
+    vma::anon_vma::Avc {
         mm: owner.clone(),
         pgd,
         start: v.start,
@@ -206,8 +173,8 @@ fn avc_of(owner: &Weak<Mm>, pgd: u64, v: &Vma) -> anon_vma::Avc {
 
 /// A file VMA's i_mmap entry: its page offset is the file page of its
 /// start (Linux vm_pgoff of a file VMA)
-fn file_avc_of(owner: &Weak<Mm>, pgd: u64, v: &Vma) -> anon_vma::Avc {
-    anon_vma::Avc {
+fn file_avc_of(owner: &Weak<Mm>, pgd: u64, v: &Vma) -> vma::anon_vma::Avc {
+    vma::anon_vma::Avc {
         pgoff: v.offset / PAGE_SIZE,
         ..avc_of(owner, pgd, v)
     }
@@ -230,7 +197,7 @@ pub struct MmLayout {
     pub start_stack: u64,
 }
 
-impl MmStruct {
+impl VmaMap {
     /// Create a new memory descriptor
     pub fn new(mmap_base: u64) -> Self {
         Self {
@@ -256,7 +223,7 @@ impl MmStruct {
     fn link(&self, v: &Vma) {
         if v.anon_vma.is_some() || !v.anon_vma_ancestors.is_empty() {
             let avc = avc_of(&self.owner, self.pgd, v);
-            anon_vma::AnonVma::link_vma(&v.anon_vma_ancestors, v.anon_vma.as_ref(), &avc);
+            vma::anon_vma::AnonVma::link_vma(&v.anon_vma_ancestors, v.anon_vma.as_ref(), &avc);
         }
         if let Some(i) = v.inode() {
             if v.shared_maywrite() {
@@ -271,7 +238,7 @@ impl MmStruct {
     /// Drop the chain entries of `v`
     fn unlink(&self, v: &Vma) {
         if v.anon_vma.is_some() || !v.anon_vma_ancestors.is_empty() {
-            anon_vma::AnonVma::unlink_vma(
+            vma::anon_vma::AnonVma::unlink_vma(
                 &v.anon_vma_ancestors,
                 v.anon_vma.as_ref(),
                 self.pgd,
@@ -291,7 +258,7 @@ impl MmStruct {
         let v = &self.vmas[idx];
         if v.anon_vma.is_some() || !v.anon_vma_ancestors.is_empty() {
             let new = avc_of(&self.owner, self.pgd, v);
-            anon_vma::AnonVma::update_vma(
+            vma::anon_vma::AnonVma::update_vma(
                 &v.anon_vma_ancestors,
                 v.anon_vma.as_ref(),
                 self.pgd,
@@ -313,7 +280,7 @@ impl MmStruct {
         if v.anon_vma.is_some() || !v.anon_vma_ancestors.is_empty() {
             let updated = avc_of(&self.owner, self.pgd, v);
             let inserted = avc_of(&self.owner, self.pgd, new_vma);
-            anon_vma::AnonVma::split_vma(
+            vma::anon_vma::AnonVma::split_vma(
                 &v.anon_vma_ancestors,
                 v.anon_vma.as_ref(),
                 self.pgd,
@@ -339,7 +306,7 @@ impl MmStruct {
     fn relink_merge(&self, kept: &Vma, removed: &Vma) {
         if kept.anon_vma.is_some() || !kept.anon_vma_ancestors.is_empty() {
             let updated = avc_of(&self.owner, self.pgd, kept);
-            anon_vma::AnonVma::merge_vma(
+            vma::anon_vma::AnonVma::merge_vma(
                 &kept.anon_vma_ancestors,
                 kept.anon_vma.as_ref(),
                 self.pgd,
@@ -565,7 +532,7 @@ impl MmStruct {
             .vmas
             .iter()
             .find(|v| v.start >= end)
-            .map_or_else(memory::pgtables_ceiling, |v| v.start);
+            .map_or_else(vma::memory::pgtables_ceiling, |v| v.start);
         (floor, ceiling)
     }
 
@@ -961,14 +928,14 @@ pub struct Mm {
     pgd: u64,
     /// The VMA tree and accounting under the mmap_lock (Linux
     /// mm->mmap_lock, a sleeping rw_semaphore)
-    map: RwSem<MmStruct>,
+    map: RwSem<VmaMap>,
     /// Page-table structure changes (Linux mm->page_table_lock, `ptl`)
     page_table_lock: Spinlock<()>,
     /// Dumpability (Linux mm->flags MMF_DUMPABLE: `task::dumpable`),
     /// shared by every task of the address space
     dumpable: AtomicU8,
     /// TLB state: where it is loaded, flush generation, ASID
-    ctx: tlb::MmContext,
+    ctx: pgtable::tlb::MmContext,
     /// membarrier registrations (Linux mm->membarrier_state,
     /// MEMBARRIER_STATE_*); a new address space starts with none
     membarrier: AtomicU32,
@@ -1049,34 +1016,34 @@ impl Mm {
     /// The mmap_lock for reading (Linux mmap_read_lock): faults,
     /// mincore, /proc maps, MADV_DONTNEED and other VMA lookups
     #[track_caller]
-    pub fn mmap_read(&self) -> RwSemReadGuard<'_, MmStruct> {
+    pub fn mmap_read(&self) -> RwSemReadGuard<'_, VmaMap> {
         self.map.read()
     }
 
     /// The mmap_lock for writing (Linux mmap_write_lock): VMA changes
     #[track_caller]
-    pub fn mmap_write(&self) -> RwSemWriteGuard<'_, MmStruct> {
+    pub fn mmap_write(&self) -> RwSemWriteGuard<'_, VmaMap> {
         self.map.write()
     }
 
     /// `mmap_read`, or EINTR once SIGKILL is pending (Linux
     /// mmap_read_lock_killable)
     #[track_caller]
-    pub fn mmap_read_killable(&self) -> Result<RwSemReadGuard<'_, MmStruct>, KernelError> {
+    pub fn mmap_read_killable(&self) -> Result<RwSemReadGuard<'_, VmaMap>, KernelError> {
         self.map.read_killable()
     }
 
     /// `mmap_write`, or EINTR once SIGKILL is pending (Linux
     /// mmap_write_lock_killable)
     #[track_caller]
-    pub fn mmap_write_killable(&self) -> Result<RwSemWriteGuard<'_, MmStruct>, KernelError> {
+    pub fn mmap_write_killable(&self) -> Result<RwSemWriteGuard<'_, VmaMap>, KernelError> {
         self.map.write_killable()
     }
 
     /// `map` is this address space's VMA tree (the one under its
     /// mmap_lock), so a borrow of it pins this address space's page
     /// tables (`pgtable::PgTables`)
-    pub fn holds(&self, map: &MmStruct) -> bool {
+    pub fn holds(&self, map: &VmaMap) -> bool {
         core::ptr::eq(map, self.map.data_ptr())
     }
 
@@ -1097,7 +1064,7 @@ impl Mm {
     }
 
     /// TLB state (Linux mm->context)
-    pub fn context(&self) -> &tlb::MmContext {
+    pub fn context(&self) -> &pgtable::tlb::MmContext {
         &self.ctx
     }
 
@@ -1173,7 +1140,7 @@ pub struct MmRef(Arc<Mm>);
 
 impl MmRef {
     /// A new address space rooted at the fresh table `pgd`, with one user
-    pub fn new(pgd: u64, mut map: MmStruct) -> Self {
+    pub fn new(pgd: u64, mut map: VmaMap) -> Self {
         // The failure is not plumbed (fork, exec and boot callers)
         MmRef(arc_cyclic_nofail(|me| {
             // Knowing the address space (for rmap chains)
@@ -1184,7 +1151,7 @@ impl MmRef {
                 map: RwSem::new(map),
                 page_table_lock: Spinlock::new(()),
                 dumpable: AtomicU8::new(crate::task::dumpable::SUID_DUMP_USER),
-                ctx: tlb::MmContext::new(),
+                ctx: pgtable::tlb::MmContext::new(),
                 membarrier: AtomicU32::new(0),
                 sigpage: AtomicU64::new(0),
                 ioctx: crate::io::aio::IoctxTable::new(),
@@ -1226,7 +1193,7 @@ impl Drop for MmRef {
             // Its AIO contexts first: their I/O ends before the memory
             // goes (Linux __mmput: exit_aio, then exit_mmap)
             crate::io::aio::exit_aio(&self.0.ioctx);
-            memory::exit_mmap(&self.0);
+            vma::memory::exit_mmap(&self.0);
             // Off the swapoff list (Linux __mmput); unlocked check as
             // Linux: an add happens under a PTE lock exit_mmap took after
             if self.0.mmlist_owner.is_set() {
@@ -1320,7 +1287,7 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
         crate::FRAME_ALLOCATOR.free(pgd);
         return Err(KernelError::Interrupted);
     };
-    let mut header = MmStruct::new(guard.mmap_base);
+    let mut header = VmaMap::new(guard.mmap_base);
     header.start_brk = guard.start_brk;
     header.brk = guard.brk;
     header.total_vm = guard.total_vm;
@@ -1340,7 +1307,7 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
         let mut v = vma.clone();
         v.flags &= !VM_LOCKED_MASK;
         if v.flags & VM_WIPEONFORK != 0 && v.anon_vma.is_some() {
-            match anon_vma::AnonVma::new() {
+            match vma::anon_vma::AnonVma::new() {
                 Ok(av) => {
                     v.anon_vma = Some(av);
                     v.anon_vma_ancestors.clear();
@@ -1355,7 +1322,7 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
             // Linux anon_vma_fork: give the child VMA its own leaf AnonVma
             // sharing parent's root rwsem, while keeping parent + ancestors
             // in anon_vma_ancestors so shared COW pages stay reachable.
-            match anon_vma::AnonVma::fork_child(&parent_av) {
+            match vma::anon_vma::AnonVma::fork_child(&parent_av) {
                 Ok(child_av) if v.anon_vma_ancestors.try_reserve(1).is_ok() => {
                     v.anon_vma_ancestors.push(parent_av);
                     v.anon_vma = Some(child_av);
@@ -1376,9 +1343,15 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
         if vma_needs_copy(&v) {
             let dst = pgtable::PgTables::new(&child, &map);
             let src = pgtable::PgTables::new(parent, &guard);
-            res = memory::copy_page_range(dst, child.arc(), src, parent, &v).map(|wp| {
+            res = vma::memory::copy_page_range(dst, child.arc(), src, parent, &v).map(|wp| {
                 if wp {
-                    tlb::flush_tlb_mm_range(parent, v.start, v.end, tlb::PAGE_SHIFT, false);
+                    pgtable::tlb::flush_tlb_mm_range(
+                        parent,
+                        v.start,
+                        v.end,
+                        pgtable::tlb::PAGE_SHIFT,
+                        false,
+                    );
                 }
             });
         }
@@ -1406,22 +1379,22 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
 /// A fresh, empty address space for exec / the first task, rooted at
 /// `pgd`
 pub fn mm_alloc(pgd: u64) -> MmRef {
-    MmRef::new(pgd, MmStruct::new(mmap_base()))
+    MmRef::new(pgd, VmaMap::new(mmap_base()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn map(ranges: &[(u64, u64)]) -> MmStruct {
-        let mut m = MmStruct::new(0x7000_0000);
+    fn map(ranges: &[(u64, u64)]) -> VmaMap {
+        let mut m = VmaMap::new(0x7000_0000);
         for &(a, b) in ranges {
             m.insert_vma(Vma::new(a, b, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS));
         }
         m
     }
 
-    fn spans(m: &MmStruct) -> Vec<(u64, u64)> {
+    fn spans(m: &VmaMap) -> Vec<(u64, u64)> {
         m.iter().map(|v| (v.start, v.end)).collect()
     }
 
@@ -1487,7 +1460,7 @@ mod tests {
     }
 
     /// The chain entries (start, end, pgoff, locked) of an AnonVma
-    fn chain(av: &anon_vma::AnonVma) -> Vec<(u64, u64, u64, bool)> {
+    fn chain(av: &vma::anon_vma::AnonVma) -> Vec<(u64, u64, u64, bool)> {
         let mut v: Vec<_> = av
             .read()
             .iter()
@@ -1501,15 +1474,15 @@ mod tests {
     /// lock, merge, partial unmap, exit
     #[test]
     fn chain_follows_vma_changes() {
-        let mut m = MmStruct::new(0x7000_0000);
+        let mut m = VmaMap::new(0x7000_0000);
         m.set_owner(&Weak::new(), 7);
-        let av = anon_vma::AnonVma::new().unwrap();
+        let av = vma::anon_vma::AnonVma::new().unwrap();
         let rw = PROT_READ | PROT_WRITE;
         let flags = MAP_PRIVATE | MAP_ANONYMOUS;
         m.insert_vma(Vma::new_anon(0x10000, 0x20000, rw, flags, av.clone()));
         assert_eq!(chain(&av), [(0x10000, 0x20000, 0x10, false)]);
         let i = m.split_vma(0, 0x18000).unwrap();
-        m.set_flags(i, flags | VM_LOCKED);
+        m.set_flags(i, flags | vma::VM_LOCKED);
         assert_eq!(
             chain(&av),
             [

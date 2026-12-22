@@ -27,7 +27,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::dev;
 use crate::net::csum::{csum_view, finish};
@@ -1782,7 +1782,7 @@ impl ProtoOps for Tcp6Sock {
                     };
                 }
                 let mut at = 0usize;
-                let mut pf = crate::mm::page_frag::PageFrag::new();
+                let mut pf = crate::mm::alloc::page_frag::PageFrag::new();
                 n =
                     g.cb.send_with_gfp(&mut pf, got, Gfp::ATOMIC, |dst| {
                         dst.copy_from_slice(&chunk[at..at + dst.len()]);

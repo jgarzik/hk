@@ -38,7 +38,7 @@ pub fn sys_getcpu(cpu: u32, cpup: UserPtr<u32>, nodep: UserPtr<u32>) -> KernelRe
     }
     // Write NUMA node if pointer provided, lock-free from per-CPU node table.
     if !nodep.is_null() {
-        let node = crate::mm::numa::cpu_node(cpu);
+        let node = crate::mm::alloc::numa::cpu_node(cpu);
         put_user::<u32>(nodep.addr(), node)?;
     }
     Ok(())

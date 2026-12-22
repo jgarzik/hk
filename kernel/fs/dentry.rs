@@ -2095,22 +2095,22 @@ fn shrink_dcache_lru(budget: usize, may_io: bool) -> usize {
     freed
 }
 
-/// Dcache shrinker registered with `mm::shrinker` (Linux `super_cache_count` /
+/// Dcache shrinker registered with `mm::reclaim::shrinker` (Linux `super_cache_count` /
 /// `super_cache_scan` dentry portion)
 pub struct DcacheShrinker;
 
 pub static DCACHE_SHRINKER: DcacheShrinker = DcacheShrinker;
 
-impl crate::mm::shrinker::Shrinker for DcacheShrinker {
+impl crate::mm::reclaim::shrinker::Shrinker for DcacheShrinker {
     fn name(&self) -> &'static str {
         "dcache"
     }
 
-    fn count_objects(&self, _sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+    fn count_objects(&self, _sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         dcache_lru_count()
     }
 
-    fn scan_objects(&self, sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+    fn scan_objects(&self, sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         shrink_dcache_lru(sc.nr_to_scan, sc.may_io)
     }
 }

@@ -26,7 +26,7 @@ use crate::fs::superblock::{
     SuperBlockData, SuperOps, get_tree_bdev, kill_block_super, register_filesystem,
     unregister_filesystem,
 };
-use crate::mm::filemap::{self, AddressSpace, Aops};
+use crate::mm::cache::filemap::{self, AddressSpace, Aops};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
@@ -384,7 +384,7 @@ impl ModuleFs {
             return Err(KernelError::FileTooLarge);
         }
         let n = filemap::write_iter(inode, from, pos)?;
-        crate::mm::writeback::balance_dirty_pages(inode);
+        crate::mm::cache::writeback::balance_dirty_pages(inode);
         Ok(n)
     }
 }
@@ -430,7 +430,7 @@ impl Aops for ModuleFs {
     fn read_folio(
         &self,
         inode: &Inode,
-        page: crate::mm::page::FolioLock<'_>,
+        page: crate::mm::alloc::page::FolioLock<'_>,
         index: u64,
     ) -> Result<(), KernelError> {
         if let Some(f) = self.ops.read_inline_page {
@@ -440,7 +440,7 @@ impl Aops for ModuleFs {
                 core::ptr::from_ref(inode).cast::<HkInode>(),
                 index,
                 page.virt_mut_ptr(),
-                1 << crate::mm::page::PAGE_SHIFT,
+                1 << crate::mm::alloc::page::PAGE_SHIFT,
             );
             if rc > 0 {
                 filemap::set_uptodate(pa.as_u64());
@@ -457,7 +457,7 @@ impl Aops for ModuleFs {
     fn writepage(
         &self,
         inode: &Inode,
-        page: &crate::mm::page::FolioLock<'_>,
+        page: &crate::mm::alloc::page::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         mpage::mpage_write_folio(inode, page, mod_get_block_trampoline)
@@ -468,7 +468,7 @@ impl Aops for ModuleFs {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::page::LockedFolio, KernelError> {
+    ) -> Result<crate::mm::alloc::page::LockedFolio, KernelError> {
         if let Some(pre) = self.ops.pre_write {
             errno_to_result(pre(core::ptr::from_ref(inode).cast::<HkInode>(), pos, len))?;
         }
@@ -491,7 +491,7 @@ impl Aops for ModuleFs {
         pos: u64,
         len: usize,
         copied: usize,
-        page: crate::mm::page::LockedFolio,
+        page: crate::mm::alloc::page::LockedFolio,
     ) -> usize {
         let written = buffer::generic_write_end(inode, pos, len, copied, page);
         if written < len {
@@ -506,7 +506,7 @@ impl Aops for ModuleFs {
     fn invalidate_folio(
         &self,
         m: &AddressSpace,
-        page: &crate::mm::page::FolioLock<'_>,
+        page: &crate::mm::alloc::page::FolioLock<'_>,
         offset: usize,
         length: usize,
     ) {

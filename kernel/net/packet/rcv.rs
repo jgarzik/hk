@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::skb::{SkBuff, SkbCb, SkbQueue};
 use crate::util::kalloc::try_arc_gfp;
 use crate::util::rculist::RcuList;

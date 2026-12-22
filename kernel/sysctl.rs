@@ -216,10 +216,10 @@ pub fn read(e: &Entry) -> Result<Vec<u8>, KernelError> {
 /// per namespace: `net::sysctl::registered`)
 pub fn tables() -> &'static [&'static [Ctl]] {
     static TABLES: &[&[Ctl]] = &[
-        crate::mm::frame_alloc::VM_CTLS,
-        crate::mm::writeback::WB_CTLS,
+        crate::mm::alloc::frame_alloc::VM_CTLS,
+        crate::mm::cache::writeback::WB_CTLS,
         crate::mm::MM_CTLS,
-        crate::mm::memfd::MEMFD_CTLS,
+        crate::mm::cache::memfd::MEMFD_CTLS,
         crate::task::fdbits::FS_CTLS,
         crate::fs::dac::PROTECTED_CTLS,
         crate::io::pipe::PIPE_CTLS,

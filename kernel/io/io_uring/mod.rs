@@ -46,7 +46,7 @@ use crate::fs::KernelError;
 use crate::fs::file::{File, FileOps, flags};
 use crate::io::pipe::FD_CLOEXEC;
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::Mutex;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::current::current;

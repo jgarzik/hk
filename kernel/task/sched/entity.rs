@@ -179,7 +179,7 @@ pub struct SchedEntity {
     ctx: UnsafeCell<TaskContext>,
     /// The kernel stack it owns, freed after its last switch away (none
     /// for the boot stack of the first user task, nor an idle task's)
-    pub stack: crate::mm::vmstack::StackSlot,
+    pub stack: crate::mm::alloc::vmstack::StackSlot,
 }
 
 // SAFETY: `ctx` (the UnsafeCell) is only touched under the rq lock of the
@@ -201,7 +201,7 @@ impl SchedEntity {
             ctx: UnsafeCell::new(
                 <crate::arch::CurrentArch as crate::arch::ContextOps>::ZERO_CONTEXT,
             ),
-            stack: crate::mm::vmstack::StackSlot::empty(),
+            stack: crate::mm::alloc::vmstack::StackSlot::empty(),
         }
     }
 

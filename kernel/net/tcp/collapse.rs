@@ -14,7 +14,7 @@ use alloc::boxed::Box;
 
 use super::buf::win_from_space;
 use super::cb::{TcpCb, before, flags};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::mib::LINUX_MIB_TCPRCVCOLLAPSED;
 use crate::net::skb::{SkBuff, SkbHead};
 

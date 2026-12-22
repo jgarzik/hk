@@ -7,7 +7,7 @@ use core::ffi::c_void;
 use crate::export_symbol;
 use crate::hw::dma::{self, DmaDirection};
 use crate::irq::{self, IrqRegistration};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::util::kalloc::{try_arc, try_box};
 
 use super::super::drv_abi::*;
@@ -25,7 +25,7 @@ use super::{DropCtx, set_err};
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_ioremap(phys: u64, len: usize) -> *mut u8 {
     // SAFETY: caller contract.
-    match unsafe { crate::mm::ioremap::ioremap(phys, len as u64) } {
+    match unsafe { crate::mm::pgtable::ioremap::ioremap(phys, len as u64) } {
         Ok(p) => p,
         Err(_) => core::ptr::null_mut(),
     }
@@ -41,7 +41,7 @@ export_symbol!(hk_ioremap);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_ioremap_wc(phys: u64, len: usize) -> *mut u8 {
     // SAFETY: caller contract.
-    match unsafe { crate::mm::ioremap::ioremap_wc(phys, len as u64) } {
+    match unsafe { crate::mm::pgtable::ioremap::ioremap_wc(phys, len as u64) } {
         Ok(p) => p,
         Err(_) => core::ptr::null_mut(),
     }
@@ -56,7 +56,7 @@ export_symbol!(hk_ioremap_wc);
 pub unsafe extern "C" fn hk_iounmap(virt: *mut u8, len: usize) {
     if !virt.is_null() && len > 0 {
         // SAFETY: caller contract.
-        unsafe { crate::mm::ioremap::iounmap(virt, len as u64) };
+        unsafe { crate::mm::pgtable::ioremap::iounmap(virt, len as u64) };
     }
 }
 export_symbol!(hk_iounmap);

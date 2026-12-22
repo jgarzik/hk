@@ -442,7 +442,7 @@ pub fn extract_simple_framebuffer() -> Option<crate::gfx::FramebufferInfo> {
 /// True if NUMA topology was found, false if no NUMA info (caller should
 /// use single-node fallback).
 pub fn init_numa_topology() -> bool {
-    use crate::mm::numa::{
+    use crate::mm::alloc::numa::{
         LOCAL_DISTANCE, MAX_NUMA_NODES, NUMA_TOPOLOGY, NumaNode, REMOTE_DISTANCE,
     };
 

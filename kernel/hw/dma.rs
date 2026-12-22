@@ -17,8 +17,8 @@
 
 use super::swiotlb;
 use crate::arch::{CurrentArch, DmaSyncOps, phys_to_virt, virt_to_phys};
-use crate::mm::frame_alloc::{FRAME_SIZE, FrameAllocator};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::frame_alloc::{FRAME_SIZE, FrameAllocator};
+use crate::mm::alloc::page_alloc::Gfp;
 
 /// DMA address type - what devices see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -169,16 +169,16 @@ impl DirectDmaOps {
     }
 
     /// Convert a CPU (direct-map or kernel image) address to physical.
-    /// Kernel stacks (`mm::vmstack`) and vmalloc blocks (`mm::vmalloc`) are
+    /// Kernel stacks (`mm::alloc::vmstack`) and vmalloc blocks (`mm::alloc::vmalloc`) are
     /// rejected (Linux: no DMA from VMAP_STACK or vmalloc).
     fn cpu_to_phys(&self, cpu_addr: *const u8) -> u64 {
         assert!(
-            !crate::mm::vmstack::contains(cpu_addr as u64),
+            !crate::mm::alloc::vmstack::contains(cpu_addr as u64),
             "DMA from a kernel stack: {:p}",
             cpu_addr
         );
         assert!(
-            !crate::mm::vmalloc::contains(cpu_addr as u64),
+            !crate::mm::alloc::vmalloc::contains(cpu_addr as u64),
             "DMA from vmalloc memory: {:p}",
             cpu_addr
         );

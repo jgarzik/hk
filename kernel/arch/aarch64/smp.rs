@@ -6,11 +6,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::{cpu, exceptions, gic, percpu, power, timer};
 use crate::arch::HwCpuId;
-use crate::mm::swapper::pa_symbol;
+use crate::mm::pgtable::swapper::pa_symbol;
 use crate::printkln;
 
 /// Stack size per AP (16KB)
-const AP_STACK_SIZE: usize = crate::mm::vmstack::THREAD_SIZE;
+const AP_STACK_SIZE: usize = crate::mm::alloc::vmstack::THREAD_SIZE;
 
 /// Data passed to AP during startup
 ///
@@ -75,7 +75,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
 
     // Initialize BSP per-CPU data
     percpu::init_bsp(boot_hwid, bsp_stack_top);
-    match crate::mm::vmstack::alloc() {
+    match crate::mm::alloc::vmstack::alloc() {
         Some(s) => set_overflow_stack(0, s),
         None => printkln!("SMP: Failed to allocate the overflow stack for CPU 0"),
     }
@@ -110,7 +110,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
 
         // Its stack (aligned like every EL1 stack: vectors.S
         // KERNEL_ENTRY), overflow and IRQ stacks: all or none
-        let alloc = crate::mm::vmstack::alloc;
+        let alloc = crate::mm::alloc::vmstack::alloc;
         let (Some(stack), Some(ovf), Some(irq)) = (alloc(), alloc(), alloc()) else {
             printkln!("SMP: Failed to allocate stacks for CPU {target_mpidr:#x}");
             continue;
@@ -126,7 +126,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
         unsafe {
             let boot_data = &mut (*AP_BOOT_DATA.get())[cpu_id as usize];
             boot_data.stack_top = stack_top;
-            boot_data.ttbr1 = crate::mm::swapper::swapper_phys();
+            boot_data.ttbr1 = crate::mm::pgtable::swapper::swapper_phys();
             boot_data.entry_point = ap_rust_entry as *const () as u64;
             boot_data.mpidr = target_mpidr;
             boot_data.cpu_id = cpu_id;
@@ -176,8 +176,8 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
 /// Give CPU `cpu` (not running yet, or the caller) the stack a kernel
 /// stack overflow continues on (vectors.S `el1_stack_overflow`), `s`
 /// for good
-fn set_overflow_stack(cpu: u32, s: crate::mm::vmstack::VmStack) {
-    let top = s.leak() + crate::mm::vmstack::THREAD_SIZE as u64;
+fn set_overflow_stack(cpu: u32, s: crate::mm::alloc::vmstack::VmStack) {
+    let top = s.leak() + crate::mm::alloc::vmstack::THREAD_SIZE as u64;
     percpu::get_percpu(cpu)
         .overflow_stack
         .store(top, core::sync::atomic::Ordering::Relaxed);

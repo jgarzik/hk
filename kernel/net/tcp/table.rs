@@ -56,7 +56,7 @@ use super::TcpSock;
 use super::output::Tuple;
 use super::reqsk::ReqSock;
 use super::timewait::{Reuse, TimeWait};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::sock_reuseport;
 use crate::net::inet::ipv4::{IPPROTO_TCP, Ipv4Addr};

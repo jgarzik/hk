@@ -18,7 +18,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
 use crate::io::poll::{POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::dev;
 use crate::net::csum::{csum, csum_view, finish};
@@ -66,7 +66,7 @@ fn udp6_register(s: &Arc<Udp6Sock>) {
     let mut t = UDP6_TABLE.lock();
     t.retain(|w| w.strong_count() > 0);
     if !t.iter().any(|w| w.as_ptr() == Arc::as_ptr(s)) {
-        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
             if t.try_reserve(1).is_ok() {
                 t.push(Arc::downgrade(s));
             }
@@ -81,7 +81,7 @@ fn udp6_unregister(ptr: *const Udp6Sock) {
 
 fn udp6_snapshot_all() -> Vec<Arc<Udp6Sock>> {
     let t = UDP6_TABLE.lock();
-    crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+    crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
         t.iter().filter_map(Weak::upgrade).collect()
     })
 }
@@ -260,14 +260,15 @@ impl Udp6Sock {
             self.sk.net.mib.udp6.inc(UDP_MIB_RCVBUFERRORS);
             return;
         }
-        let pushed = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
-            if q.try_reserve(1).is_ok() {
-                q.push_back(pkt);
-                true
-            } else {
-                false
-            }
-        });
+        let pushed =
+            crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
+                if q.try_reserve(1).is_ok() {
+                    q.push_back(pkt);
+                    true
+                } else {
+                    false
+                }
+            });
         if !pushed {
             self.sk.drops.fetch_add(1, Ordering::Relaxed);
             return;
@@ -1065,7 +1066,7 @@ pub fn udp6_err(net: &NetNamespace, err: &Icmp6Err) {
         if s.inet6.flag(ip6f::RECVERR) {
             let mut eq = s.errq.lock();
             if eq.len() < 32 {
-                crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+                crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
                     if eq.try_reserve(1).is_ok() {
                         eq.push_back(Err6Pkt { err: *err });
                     }

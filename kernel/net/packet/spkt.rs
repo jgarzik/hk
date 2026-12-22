@@ -147,7 +147,7 @@ impl PacketSock {
             return Err(KernelError::MessageTooLong);
         }
         let sockc = SockCm::parse(&self.sk, &m.control)?;
-        let mut skb = SkBuff::alloc(NET_SKB_PAD, len, crate::mm::page_alloc::Gfp::KERNEL)
+        let mut skb = SkBuff::alloc(NET_SKB_PAD, len, crate::mm::alloc::page_alloc::Gfp::KERNEL)
             .ok_or(KernelError::NoBufferSpace)?;
         skb.put_slice(&data).ok_or(KernelError::NoBufferSpace)?;
         skb.protocol = crate::net::ethernet::EtherType::from_be(proto);

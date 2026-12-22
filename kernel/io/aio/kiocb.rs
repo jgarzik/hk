@@ -24,7 +24,7 @@ use super::poll::PollIocb;
 use crate::block::dio::AsyncIo;
 use crate::fs::FileRef;
 use crate::io::eventfd::Eventfd;
-use crate::mm::gup::{PageSeg, PinnedPages};
+use crate::mm::vma::gup::{PageSeg, PinnedPages};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_cyclic;
 use crate::util::list::Link;

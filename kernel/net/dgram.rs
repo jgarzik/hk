@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::inet::af_inet::{self, Inet, RxInfo};
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
 use crate::net::skb::{InetCb, SkBuff, SkbCb, SkbQueue};

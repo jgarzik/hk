@@ -24,8 +24,8 @@ use crate::io::pipe::PipePage;
 use crate::io::pipe::{
     Pipe, PipeBuffer, PipeGuard, PipeReadFileOps, PipeWriteFileOps, pipe_buf_flags, sigpipe,
 };
-use crate::mm::filemap::PAGE_SIZE;
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
+use crate::mm::cache::filemap::PAGE_SIZE;
 use crate::uaccess::{UserPtr, copy_from_user};
 use crate::util::error::KernelResult;
 use crate::util::kalloc::try_arc;
@@ -517,7 +517,8 @@ fn bounce_page() -> KernelResult<alloc::vec::Vec<u8>> {
 fn pipe_page(gfp: Gfp) -> Option<Arc<PipePage>> {
     let frame = crate::FRAME_ALLOCATOR.alloc_gfp(gfp)?;
     // SAFETY: freshly allocated, page-aligned, exclusively owned RAM frame.
-    let owned = unsafe { crate::mm::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(frame)) };
+    let owned =
+        unsafe { crate::mm::alloc::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(frame)) };
     try_arc(PipePage::new(owned)).ok()
 }
 

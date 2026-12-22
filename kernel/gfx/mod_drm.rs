@@ -28,7 +28,7 @@ use crate::gfx::mode::{
 use crate::gfx::{
     FramebufferInfo, GfxDriver, GfxError, PixelFormat, register_gfx_device, unregister_gfx_device,
 };
-use crate::mm::shared::SharedRegion;
+use crate::mm::vma::shared::SharedRegion;
 use crate::module::drv_abi::{HkDrmConfig, HkDrmOps, HkDrmSgEntry};
 use crate::sync::Mutex;
 use crate::util::error::KernelError;

@@ -119,7 +119,7 @@ pub fn set_active(cpu: u32) {
     // Before the local flush: a kernel-range flush that missed this
     // CPU changed its page tables before reading the mask
     fence(Ordering::SeqCst);
-    crate::mm::tlb::cpu_active();
+    crate::mm::pgtable::tlb::cpu_active();
     crate::task::sched::sched_cpu_update(cpu);
 }
 

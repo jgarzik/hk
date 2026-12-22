@@ -1076,17 +1076,17 @@ fn gen_meminfo() -> Vec<u8> {
     let fa = &crate::FRAME_ALLOCATOR;
     let total = fa.stats().total_bytes >> 10;
     let free = (fa.free_frames() as u64 * 4096) >> 10;
-    let slab = (crate::mm::slab::slab_bytes() as u64) >> 10;
-    let (swap_total, swap_free) = crate::mm::swap::swapfile::swap_totals();
-    let swap_cached = crate::mm::swap::swap_state::total_cached();
+    let slab = (crate::mm::alloc::slab::slab_bytes() as u64) >> 10;
+    let (swap_total, swap_free) = crate::mm::reclaim::swap::swapfile::swap_totals();
+    let swap_cached = crate::mm::reclaim::swap::swap_state::total_cached();
     let mut out = String::new();
-    use crate::mm::filemap;
+    use crate::mm::cache::filemap;
     let file = filemap::nr_file_pages() * 4;
     let buffers = crate::block::blkdev::nr_blockdev_pages() * 4;
     let dirty = filemap::nr_dirty() * 4;
     let unevict = filemap::nr_unevictable() * 4;
     let shmem = filemap::nr_shmem() * 4;
-    let [inact_anon, act_anon, inact_file, act_file] = crate::mm::swap::lru::LRUVEC
+    let [inact_anon, act_anon, inact_file, act_file] = crate::mm::reclaim::lru::LRUVEC
         .counts()
         .map(|n| (n as u64) * 4);
     let active = act_anon + act_file;
@@ -1495,7 +1495,12 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
     )?;
     root.file(sb, "meminfo", ro, file(gen_meminfo))?;
     root.file(sb, "uptime", ro, file(gen_uptime))?;
-    root.file(sb, "vmstat", ro, file(crate::mm::vmstat::proc_vmstat))?;
+    root.file(
+        sb,
+        "vmstat",
+        ro,
+        file(crate::mm::alloc::vmstat::proc_vmstat),
+    )?;
     root.file(
         sb,
         "loadavg",
@@ -1522,7 +1527,7 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
         sb,
         "slabinfo",
         InodeMode::regular(0o400),
-        file(crate::mm::slab::slabinfo),
+        file(crate::mm::alloc::slab::slabinfo),
     )?;
     root.file(
         sb,
@@ -1542,7 +1547,12 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
     root.file(sb, "interrupts", ro, file(crate::irq::proc_interrupts))?;
     root.file(sb, "consoles", ro, file(crate::console::proc_consoles))?;
     root.file(sb, "modules", ro, file(crate::module::proc_modules))?;
-    root.file(sb, "swaps", ro, file(crate::mm::swap::swapfile::proc_swaps))?;
+    root.file(
+        sb,
+        "swaps",
+        ro,
+        file(crate::mm::reclaim::swap::swapfile::proc_swaps),
+    )?;
 
     build_sys(sb, &mut root)?;
     build_sysvipc(sb, &mut root)?;

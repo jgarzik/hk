@@ -333,7 +333,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             crate::net::syscall::sys_bind(a[0] as i32, UserPtr::new(a[1]), a[2]).ret() as u64
         }
         Sys::Bpf => crate::bpf::sys_bpf(a[0] as i32, UserPtr::new(a[1]), a[2] as u32).ret() as u64,
-        Sys::Brk => crate::mm::syscall::sys_brk(a[0]).ret() as u64,
+        Sys::Brk => crate::mm::vma::syscall::sys_brk(a[0]).ret() as u64,
         Sys::Capget => {
             crate::task::cred::sys_capget(UserPtr::new(a[0]), UserPtr::new(a[1])).ret() as u64
         }
@@ -635,7 +635,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             a[3],
         )
         .ret() as u64,
-        Sys::GetMempolicy => crate::mm::mempolicy::sys_get_mempolicy(
+        Sys::GetMempolicy => crate::mm::vma::mempolicy::sys_get_mempolicy(
             UserPtr::new(a[0]),
             UserPtr::new(a[1]),
             a[2],
@@ -744,19 +744,24 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             a[4] as i32,
         )
         .ret() as u64,
-        Sys::Madvise => crate::mm::madvise::sys_madvise(a[0], a[1], a[2] as i32).ret() as u64,
-        Sys::Mbind => {
-            crate::mm::mempolicy::sys_mbind(a[0], a[1], a[2], UserPtr::new(a[3]), a[4], a[5] as u32)
-                .ret() as u64
-        }
+        Sys::Madvise => crate::mm::vma::madvise::sys_madvise(a[0], a[1], a[2] as i32).ret() as u64,
+        Sys::Mbind => crate::mm::vma::mempolicy::sys_mbind(
+            a[0],
+            a[1],
+            a[2],
+            UserPtr::new(a[3]),
+            a[4],
+            a[5] as u32,
+        )
+        .ret() as u64,
         Sys::Membarrier => {
             crate::task::sched::membarrier::sys_membarrier(a[0] as i32, a[1] as u32, a[2] as i32)
                 .ret() as u64
         }
         Sys::MemfdCreate => {
-            crate::mm::memfd::sys_memfd_create(UserPtr::new(a[0]), a[1] as u32).ret() as u64
+            crate::mm::cache::memfd::sys_memfd_create(UserPtr::new(a[0]), a[1] as u32).ret() as u64
         }
-        Sys::MigratePages => crate::mm::mempolicy::sys_migrate_pages(
+        Sys::MigratePages => crate::mm::vma::mempolicy::sys_migrate_pages(
             i64::from(a[0] as i32),
             a[1],
             UserPtr::new(a[2]),
@@ -764,7 +769,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::Mincore => {
-            crate::mm::syscall::sys_mincore(a[0], a[1], UserPtr::new(a[2])).ret() as u64
+            crate::mm::vma::syscall::sys_mincore(a[0], a[1], UserPtr::new(a[2])).ret() as u64
         }
         Sys::Mkdirat => {
             crate::fs::syscall::sys_mkdirat(a[0] as i32, UserPtr::new(a[1]), a[2] as u32).ret()
@@ -774,13 +779,18 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             crate::fs::syscall::sys_mknodat(a[0] as i32, UserPtr::new(a[1]), a[2] as u32, a[3])
                 .ret() as u64
         }
-        Sys::Mlock => crate::mm::syscall::sys_mlock(a[0], a[1]).ret() as u64,
-        Sys::Mlock2 => crate::mm::syscall::sys_mlock2(a[0], a[1], a[2] as i32).ret() as u64,
-        Sys::Mlockall => crate::mm::syscall::sys_mlockall(a[0] as i32).ret() as u64,
-        Sys::Mmap => {
-            crate::mm::syscall::sys_mmap(a[0], a[1], a[2] as u32, a[3] as u32, a[4] as i32, a[5])
-                .ret() as u64
-        }
+        Sys::Mlock => crate::mm::vma::syscall::sys_mlock(a[0], a[1]).ret() as u64,
+        Sys::Mlock2 => crate::mm::vma::syscall::sys_mlock2(a[0], a[1], a[2] as i32).ret() as u64,
+        Sys::Mlockall => crate::mm::vma::syscall::sys_mlockall(a[0] as i32).ret() as u64,
+        Sys::Mmap => crate::mm::vma::syscall::sys_mmap(
+            a[0],
+            a[1],
+            a[2] as u32,
+            a[3] as u32,
+            a[4] as i32,
+            a[5],
+        )
+        .ret() as u64,
         Sys::Mount => crate::fs::syscall::sys_mount(
             UserPtr::new(a[0]),
             UserPtr::new(a[1]),
@@ -789,7 +799,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             UserPtr::new(a[4]),
         )
         .ret() as u64,
-        Sys::MovePages => crate::mm::mempolicy::sys_move_pages(
+        Sys::MovePages => crate::mm::vma::mempolicy::sys_move_pages(
             i64::from(a[0] as i32),
             a[1],
             UserPtr::new(a[2]),
@@ -798,7 +808,9 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             a[5] as i32,
         )
         .ret() as u64,
-        Sys::Mprotect => crate::mm::syscall::sys_mprotect(a[0], a[1], a[2] as u32).ret() as u64,
+        Sys::Mprotect => {
+            crate::mm::vma::syscall::sys_mprotect(a[0], a[1], a[2] as u32).ret() as u64
+        }
         Sys::MqGetsetattr => {
             crate::ipc::sys_mq_getsetattr(fd(a[0]), UserPtr::new(a[1]), UserPtr::new(a[2])).ret()
                 as u64
@@ -829,7 +841,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         .ret() as u64,
         Sys::MqUnlink => crate::ipc::sys_mq_unlink(UserPtr::new(a[0])).ret() as u64,
         Sys::Mremap => {
-            crate::mm::syscall::sys_mremap(a[0], a[1], a[2], a[3] as u32, a[4]).ret() as u64
+            crate::mm::vma::syscall::sys_mremap(a[0], a[1], a[2], a[3] as u32, a[4]).ret() as u64
         }
         Sys::Msgctl => {
             crate::ipc::sys_msgctl(a[0] as i32, a[1] as i32, UserPtr::new(a[2])).ret() as u64
@@ -847,10 +859,10 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             crate::ipc::sys_msgsnd(a[0] as i32, UserPtr::new(a[1]), a[2] as usize, a[3] as i32)
                 .ret() as u64
         }
-        Sys::Msync => crate::mm::syscall::sys_msync(a[0], a[1], a[2] as i32).ret() as u64,
-        Sys::Munlock => crate::mm::syscall::sys_munlock(a[0], a[1]).ret() as u64,
-        Sys::Munlockall => crate::mm::syscall::sys_munlockall().ret() as u64,
-        Sys::Munmap => crate::mm::syscall::sys_munmap(a[0], a[1]).ret() as u64,
+        Sys::Msync => crate::mm::vma::syscall::sys_msync(a[0], a[1], a[2] as i32).ret() as u64,
+        Sys::Munlock => crate::mm::vma::syscall::sys_munlock(a[0], a[1]).ret() as u64,
+        Sys::Munlockall => crate::mm::vma::syscall::sys_munlockall().ret() as u64,
+        Sys::Munmap => crate::mm::vma::syscall::sys_munmap(a[0], a[1]).ret() as u64,
         Sys::Nanosleep => {
             crate::time::time_syscall::sys_nanosleep(UserPtr::new(a[0]), UserPtr::new(a[1])).ret()
                 as u64
@@ -1319,8 +1331,8 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::SetMempolicy => {
-            crate::mm::mempolicy::sys_set_mempolicy(a[0] as i32, UserPtr::new(a[1]), a[2]).ret()
-                as u64
+            crate::mm::vma::mempolicy::sys_set_mempolicy(a[0] as i32, UserPtr::new(a[1]), a[2])
+                .ret() as u64
         }
         Sys::SetRobustList => {
             crate::task::futex::sys_set_robust_list(UserPtr::new(a[0]), a[1]).ret() as u64

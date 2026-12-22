@@ -12,7 +12,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::inet6::ipv6::{IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_FRAGMENT};
 use crate::net::skb::SkBuff;
 use crate::sync::Spinlock;
@@ -208,25 +208,28 @@ impl Frag6Table {
                     let old = qs.remove(0);
                     self.release_mem(&old);
                 }
-                let ok = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
-                    if qs.try_reserve(1).is_ok() {
-                        qs.push(Frag6Queue {
-                            key,
-                            created_ms: now,
-                            unfrag_hdr: Vec::new(),
-                            nexthdr_off: 0,
-                            upper_nexthdr: 0,
-                            first_in: false,
-                            last_in: false,
-                            total_len: 0,
-                            received: 0,
-                            pieces: Vec::new(),
-                        });
-                        true
-                    } else {
-                        false
-                    }
-                });
+                let ok = crate::util::kalloc::with_gfp(
+                    crate::mm::alloc::page_alloc::Gfp::ATOMIC,
+                    || {
+                        if qs.try_reserve(1).is_ok() {
+                            qs.push(Frag6Queue {
+                                key,
+                                created_ms: now,
+                                unfrag_hdr: Vec::new(),
+                                nexthdr_off: 0,
+                                upper_nexthdr: 0,
+                                first_in: false,
+                                last_in: false,
+                                total_len: 0,
+                                received: 0,
+                                pieces: Vec::new(),
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                );
                 if !ok {
                     return Reasm6::Invalid;
                 }
@@ -273,7 +276,7 @@ impl Frag6Table {
         }
 
         let Ok(mut copy) =
-            crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
                 crate::util::kmem::try_vec(payload.len(), 0u8)
             })
         else {
@@ -282,7 +285,7 @@ impl Frag6Table {
         copy.copy_from_slice(payload);
         if off == 0 {
             let Ok(mut hdr_copy) =
-                crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+                crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
                     crate::util::kmem::try_vec(unfrag_hdr.len(), 0u8)
                 })
             else {
@@ -296,14 +299,15 @@ impl Frag6Table {
         }
 
         let piece_len = copy.len();
-        let pushed = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
-            if q.pieces.try_reserve(1).is_ok() {
-                q.pieces.push(FragPiece { off, data: copy });
-                true
-            } else {
-                false
-            }
-        });
+        let pushed =
+            crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
+                if q.pieces.try_reserve(1).is_ok() {
+                    q.pieces.push(FragPiece { off, data: copy });
+                    true
+                } else {
+                    false
+                }
+            });
         if !pushed {
             return Reasm6::Invalid;
         }

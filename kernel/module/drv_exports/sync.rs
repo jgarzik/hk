@@ -9,7 +9,7 @@ use core::pin::Pin;
 
 use crate::export_symbol;
 use crate::io::poll::PollTable;
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::completion::Completion;
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{IrqSpinlock, RwSem};

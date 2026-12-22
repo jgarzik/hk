@@ -20,7 +20,7 @@ use super::kiocb::{Base, Kiocb, Op};
 use crate::fs::file::{File, RwFlags};
 use crate::fs::iov::IoVec;
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::mm::gup::PinnedPages;
+use crate::mm::vma::gup::PinnedPages;
 use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};

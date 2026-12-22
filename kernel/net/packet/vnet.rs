@@ -254,7 +254,7 @@ mod tests {
     }
 
     fn skb(f: &[u8]) -> alloc::boxed::Box<SkBuff> {
-        let mut s = SkBuff::alloc_tx(f.len(), crate::mm::page_alloc::Gfp::KERNEL).unwrap();
+        let mut s = SkBuff::alloc_tx(f.len(), crate::mm::alloc::page_alloc::Gfp::KERNEL).unwrap();
         s.put_slice(f).unwrap();
         s
     }
@@ -306,7 +306,7 @@ mod tests {
     #[test]
     fn to_skb_paged() {
         let f = udp_frame(5000);
-        let mut pf = crate::mm::page_frag::PageFrag::new();
+        let mut pf = crate::mm::alloc::page_frag::PageFrag::new();
         for flags in [0, F_NEEDS_CSUM] {
             let mut s = skb(&f[..ETH_HLEN]);
             assert!(s.append_frags(&mut pf, &f[ETH_HLEN..]));

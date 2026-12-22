@@ -461,7 +461,7 @@ impl EntryOf<'_> {
     /// (Linux __send_signal_locked: __sigqueue_alloc(.., GFP_ATOMIC, ..));
     /// None past the limit or without memory
     fn make(&self, sig: Signal) -> Option<Box<SigQueue>> {
-        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
             SigQueue::alloc(
                 sig,
                 self.info,

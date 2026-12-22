@@ -528,15 +528,17 @@ impl Inet6 {
                         dev.in6_dev().mc_leave(mc);
                         return Err(KernelError::AddressInUse);
                     }
-                    let ok =
-                        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+                    let ok = crate::util::kalloc::with_gfp(
+                        crate::mm::alloc::page_alloc::Gfp::ATOMIC,
+                        || {
                             if gs.try_reserve(1).is_ok() {
                                 gs.push((mc, ifidx));
                                 true
                             } else {
                                 false
                             }
-                        });
+                        },
+                    );
                     drop(gs);
                     if !ok {
                         dev.in6_dev().mc_leave(mc);

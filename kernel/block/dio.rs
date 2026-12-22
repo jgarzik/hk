@@ -41,7 +41,7 @@ use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use crate::fs::file::RwFlags;
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::mm::gup::{PageSeg, PinnedPages, PinnedWriteSegs};
+use crate::mm::vma::gup::{PageSeg, PinnedPages, PinnedWriteSegs};
 use crate::sync::completion::Completion;
 use crate::util::error::KernelError;
 use crate::util::kmem::KVec;

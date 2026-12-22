@@ -438,8 +438,8 @@ pub fn sys_fcntl(fd: Fd, cmd: i32, arg: u64) -> KernelResult<i64> {
             Ok(0)
         }
 
-        crate::mm::memfd::F_ADD_SEALS | crate::mm::memfd::F_GET_SEALS => {
-            crate::mm::memfd::fcntl(&file, cmd, arg)
+        crate::mm::cache::memfd::F_ADD_SEALS | crate::mm::cache::memfd::F_GET_SEALS => {
+            crate::mm::cache::memfd::fcntl(&file, cmd, arg)
         }
 
         F_SETOWN | F_GETOWN | F_SETOWN_EX | F_GETOWN_EX | F_SETSIG | F_GETSIG => {

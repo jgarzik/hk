@@ -96,7 +96,7 @@ use self::table::Ent;
 use self::timer::now_ms;
 use self::timewait::{TimeWait, TwCb};
 use crate::io::fasync::{POLL_HUP, POLL_IN, POLL_OUT};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::KernelError;
 use crate::net::NetNamespace;
 use crate::net::core::sock_reuseport::ReuseCb;

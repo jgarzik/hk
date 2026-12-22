@@ -211,7 +211,7 @@ pub use x86_64::paging::{self, phys_to_virt, virt_to_phys};
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::paging::{self, phys_to_virt, virt_to_phys};
 
-// TLB primitives behind mm::tlb
+// TLB primitives behind mm::pgtable::tlb
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::tlb;
 
@@ -608,7 +608,7 @@ pub trait UserModeOps {
     ///   its exit stop and tracepoint; u64::MAX for none
     ///
     /// # Safety
-    /// The task's address space must be loaded (`mm::tlb::switch_mm`)
+    /// The task's address space must be loaded (`mm::pgtable::tlb::switch_mm`)
     /// and map the entry point and stack. This function never returns.
     unsafe fn jump_to_user(entry: u64, user_stack: u64, kernel_stack: u64, syscall_nr: u64) -> !;
 }
@@ -658,7 +658,7 @@ pub trait HaltOps {
     fn dump_stack() {}
 }
 
-/// Kernel page-table primitives behind `mm::ioremap` and vmap (the
+/// Kernel page-table primitives behind `mm::pgtable::ioremap` and vmap (the
 /// swapper's kernel half; Linux's per-arch pgtable helpers and the
 /// PAGE_KERNEL / ioremap protections)
 pub trait IoremapOps {
@@ -799,7 +799,7 @@ pub trait ModuleArchOps {
     ) -> Result<(), crate::util::error::KernelError>;
 }
 
-/// Boot page-table primitives behind `mm::swapper`, with which each
+/// Boot page-table primitives behind `mm::pgtable::swapper`, with which each
 /// arch's `kmap::init` (Linux paging_init) builds the kernel half
 pub trait KmapOps: IoremapOps {
     /// Kernel image virtual minus physical address (`pa_symbol`)

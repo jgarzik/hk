@@ -16,7 +16,7 @@ use core::sync::atomic::Ordering;
 use super::abi::*;
 use crate::fs::file::{File, FileOps};
 use crate::mm::PAGE_SIZE;
-use crate::mm::shared::SharedRegion;
+use crate::mm::vma::shared::SharedRegion;
 use crate::util::error::KernelError;
 
 /// The ring's pages and the context they belong to (the "[aio]"

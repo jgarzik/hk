@@ -32,7 +32,7 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
     // SAFETY: `frame` is freshly allocated, cache-cleaned, and exclusively
     // owned by this test; it is not accessed through the direct map while the
     // WC mapping exists.
-    let Ok(ptr) = (unsafe { crate::mm::ioremap::ioremap_wc(frame, 4096) }) else {
+    let Ok(ptr) = (unsafe { crate::mm::pgtable::ioremap::ioremap_wc(frame, 4096) }) else {
         <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
             direct_va,
             4096,
@@ -70,7 +70,7 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
         Ok(())
     })();
     // SAFETY: `ptr` was returned by `ioremap_wc(frame, 4096)` and `io` is gone.
-    unsafe { crate::mm::ioremap::iounmap(ptr, 4096) };
+    unsafe { crate::mm::pgtable::ioremap::iounmap(ptr, 4096) };
     // Invalidate direct-map cache lines before returning `frame` to WB pool.
     <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
         direct_va,

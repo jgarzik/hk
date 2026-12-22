@@ -28,7 +28,7 @@ use core::mem::MaybeUninit;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{box_nofail, try_box, try_box_gfp};
 use crate::util::list::ListPtr;

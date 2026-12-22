@@ -943,7 +943,7 @@ fn notify_rule(net: &NetNamespace, rules: &FibRules, r: &Rule, ty: u16, nl: NlIn
             kernel_skb(v, group),
             nl.portid,
             nl.report,
-            crate::mm::page_alloc::Gfp::KERNEL,
+            crate::mm::alloc::page_alloc::Gfp::KERNEL,
         ),
         Err(_) => set_err(net, NETLINK_ROUTE, group, KernelError::OutOfMemory),
     }

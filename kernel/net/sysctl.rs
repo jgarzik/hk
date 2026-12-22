@@ -19,7 +19,7 @@ use core::sync::atomic::{
 
 use alloc::sync::{Arc, Weak};
 
-use crate::mm::page::PAGE_SHIFT;
+use crate::mm::alloc::page::PAGE_SHIFT;
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::sysctl::range;

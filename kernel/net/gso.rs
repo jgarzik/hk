@@ -32,7 +32,7 @@ use super::core::features;
 use super::csum::{Summed, pseudo};
 use super::inet::ipv4::{IP_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, Ipv4Addr, ip_checksum};
 use super::skb::{SkBuff, SkbHead};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::util::error::KernelError;
 
 /// Smallest payload of a TCP segment (Linux TCP_MIN_GSO_SIZE): with it
@@ -329,7 +329,7 @@ impl SkBuff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::page_frag::PageFrag;
+    use crate::mm::alloc::page_frag::PageFrag;
     use crate::net::csum::{csum_view, finish};
     use crate::net::inet::ipv4::pseudo_header_checksum;
     use alloc::vec::Vec;

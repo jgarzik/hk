@@ -22,7 +22,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc_gfp;

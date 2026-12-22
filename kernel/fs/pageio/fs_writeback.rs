@@ -74,8 +74,8 @@ use crate::fs::inode::istate::{
 };
 use crate::fs::inode::{ILocked, Inode, InodeList, InodeRef};
 use crate::fs::superblock::{SuperBlock, iterate_supers, super_trylock_shared};
-use crate::mm::writeback::{BdiWriteback, WbLists};
-use crate::mm::xarray::{MARK_DIRTY, MARK_WRITEBACK};
+use crate::mm::cache::writeback::{BdiWriteback, WbLists};
+use crate::mm::cache::xarray::{MARK_DIRTY, MARK_WRITEBACK};
 use crate::sync::SpinlockGuard;
 use crate::util::error::KernelError;
 
@@ -143,7 +143,7 @@ fn inode_attach_wb(inode: &Inode) -> Option<&Arc<BdiWriteback>> {
 
 /// Its cache holds a page marked `mark` (Linux mapping_tagged)
 fn mapping_tagged(inode: &Inode, mark: usize) -> bool {
-    crate::mm::filemap::mapping_tagged(inode.i_mapping(), mark)
+    crate::mm::cache::filemap::mapping_tagged(inode.i_mapping(), mark)
 }
 
 /// `inode` has a new dirty page (Linux __folio_mark_dirty ->
@@ -384,7 +384,7 @@ fn inode_sleep_on_writeback(inode: &Inode, l: SpinlockGuard<'_, ILocked>) {
 /// balance_dirty_pages writes pages only). Its dirty state stays: the
 /// next pass finds the pages clean.
 pub fn writeback_inode(inode: &Inode) -> Result<(), KernelError> {
-    crate::mm::filemap::write_and_wait(inode)
+    crate::mm::cache::filemap::write_and_wait(inode)
 }
 
 /// Its pages (Linux do_writepages): none for a metadata-only write. hk's
@@ -393,7 +393,7 @@ fn do_writepages(inode: &Inode, wbc: &WritebackControl) -> Result<(), KernelErro
     if wbc.nr_to_write <= 0 {
         return Ok(());
     }
-    crate::mm::filemap::write_and_wait(inode)
+    crate::mm::cache::filemap::write_and_wait(inode)
 }
 
 /// Its filesystem's ->write_inode (Linux write_inode)

@@ -46,7 +46,7 @@ use crate::sync::completion::Completion;
 use crate::sync::waitqueue::WaitQueue;
 
 pub use crate::fs::chardev::{DevId, DevMajor, DevMinor};
-use crate::mm::writeback::{BdiWriteback, bdi_register, bdi_unregister};
+use crate::mm::cache::writeback::{BdiWriteback, bdi_register, bdi_unregister};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{box_nofail, try_arc};
 use crate::util::smallvec::SmallVec;
@@ -1640,7 +1640,7 @@ pub(super) fn bdev_del(st: &mut OpenState, partno: u16) -> Option<Arc<BlockDevic
     let b = st.part_tbl.get_mut(usize::from(partno))?.take()?;
     crate::fs::icache::remove_inode_hash(&b.bd_inode);
     b.mark_dead();
-    crate::mm::filemap::unmap_mapping_range(b.bd_inode.i_mapping(), 0);
+    crate::mm::cache::filemap::unmap_mapping_range(b.bd_inode.i_mapping(), 0);
     kill_bdev(&b);
     Some(b)
 }
@@ -1697,7 +1697,7 @@ pub(super) fn disk_release(disk: &Disk) {
 /// of the device, remapped to the disk; completes through `end_io`. The
 /// caller keeps `bdev` (so its disk and queue) until then.
 pub fn submit_bio(bdev: &BlockDevice, mut bio: Box<Bio>) {
-    use crate::mm::vmstat::{Event, count};
+    use crate::mm::alloc::vmstat::{Event, count};
     match bio.op {
         BioOp::Read => count(Event::PgPgIn, bio.sectors()),
         BioOp::Write => count(Event::PgPgOut, bio.sectors()),
@@ -1943,7 +1943,7 @@ pub fn kill_bdev(bdev: &BlockDevice) {
         return;
     }
     crate::fs::pageio::buffer::invalidate_bh_lrus();
-    crate::mm::filemap::invalidate(&bdev.bd_inode);
+    crate::mm::cache::filemap::invalidate(&bdev.bd_inode);
 }
 
 /// Drop the device cache's clean, unused pages (Linux invalidate_bdev:
@@ -1953,8 +1953,8 @@ pub fn invalidate_bdev(bdev: &BlockDevice) {
         return;
     }
     crate::fs::pageio::buffer::invalidate_bh_lrus();
-    crate::mm::swap::lru::lru_add_drain_all();
-    crate::mm::filemap::invalidate_clean(&bdev.bd_inode, 0, u64::MAX);
+    crate::mm::reclaim::lru::lru_add_drain_all();
+    crate::mm::cache::filemap::invalidate_clean(&bdev.bd_inode, 0, u64::MAX);
 }
 
 /// A soft block size the device takes (Linux bdev_validate_blocksize:
@@ -2026,7 +2026,7 @@ pub fn sb_min_blocksize(sb: &crate::fs::superblock::SuperBlock, size: u32) -> u3
 
 /// Write the device's dirty cache pages and wait (Linux sync_blockdev)
 pub fn sync_blockdev(bdev: &BlockDevice) -> Result<(), KernelError> {
-    crate::mm::filemap::write_and_wait(&bdev.bd_inode)
+    crate::mm::cache::filemap::write_and_wait(&bdev.bd_inode)
 }
 
 /// Write back every block device's cache (sync(2): Linux sync_bdevs),
@@ -2034,7 +2034,7 @@ pub fn sync_blockdev(bdev: &BlockDevice) -> Result<(), KernelError> {
 pub fn sync_bdevs() {
     for_each_bdev_inode(|i| {
         if i.i_mapping().nrpages() != 0 {
-            let _ = crate::mm::filemap::write_and_wait(i);
+            let _ = crate::mm::cache::filemap::write_and_wait(i);
         }
     });
 }

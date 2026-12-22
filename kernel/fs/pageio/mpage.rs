@@ -27,8 +27,8 @@ use crate::fs::pageio::buffer::{
     self, BufferHead, GetBlock, folio_buffers, folio_end_read, folio_end_writeback,
     folio_start_writeback, folio_wait_writeback, guard_bio_eod_folio, ring,
 };
-use crate::mm::filemap::{self, PAGE_SIZE};
-use crate::mm::page::FolioLock;
+use crate::mm::alloc::page::FolioLock;
+use crate::mm::cache::filemap::{self, PAGE_SIZE};
 use crate::util::error::KernelError;
 
 /// The disk run a page's first blocks map to: its first block, how many

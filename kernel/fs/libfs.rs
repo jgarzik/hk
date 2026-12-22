@@ -44,7 +44,7 @@ pub fn simple_fsync_noflush(
 ) -> Result<(), KernelError> {
     use crate::fs::inode::istate::{I_DIRTY_ALL, I_DIRTY_DATASYNC, I_METADATA_WRITEBACK, I_SYNC};
     let inode = file.mapping_inode().ok_or(KernelError::BadFd)?;
-    crate::mm::filemap::file_write_and_wait_range(file, start, end)?;
+    crate::mm::cache::filemap::file_write_and_wait_range(file, start, end)?;
     let st = inode.state();
     let busy = I_SYNC | I_METADATA_WRITEBACK;
     let r = if st & (I_DIRTY_ALL | busy) == 0 || (datasync && st & (I_DIRTY_DATASYNC | busy) == 0) {

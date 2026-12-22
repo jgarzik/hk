@@ -14,7 +14,7 @@ use alloc::boxed::Box;
 use super::cb::{HDRS, Out, TcpCb, after};
 use super::output::{HEAD_TRUESIZE, stream_alloc};
 use super::recovery::CaState;
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
 

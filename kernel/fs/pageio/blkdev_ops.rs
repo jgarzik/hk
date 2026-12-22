@@ -30,7 +30,7 @@ use crate::block::blkdev::{
 use crate::block::claim::Holder;
 use crate::block::genhd;
 use crate::fs::inode::{Inode, InodeMode, InodeRef, Timespec};
-use crate::mm::filemap::{self, Aops, PAGE_SIZE};
+use crate::mm::cache::filemap::{self, Aops, PAGE_SIZE};
 use crate::uaccess::{UserPtr, ioctl_read, ioctl_write};
 use crate::util::error::KernelError;
 
@@ -430,7 +430,7 @@ impl Aops for BdevAops {
     fn read_folio(
         &self,
         inode: &Inode,
-        page: crate::mm::page::FolioLock<'_>,
+        page: crate::mm::alloc::page::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         let _b = inode_bdev(inode)?;
@@ -443,7 +443,7 @@ impl Aops for BdevAops {
     fn writepage(
         &self,
         inode: &Inode,
-        page: &crate::mm::page::FolioLock<'_>,
+        page: &crate::mm::alloc::page::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         let _b = inode_bdev(inode)?;
@@ -457,7 +457,7 @@ impl Aops for BdevAops {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::page::LockedFolio, KernelError> {
+    ) -> Result<crate::mm::alloc::page::LockedFolio, KernelError> {
         buffer::block_write_begin(inode, pos, len, blkdev_get_block)
     }
 
@@ -470,7 +470,7 @@ impl Aops for BdevAops {
         pos: u64,
         len: usize,
         copied: usize,
-        page: crate::mm::page::LockedFolio,
+        page: crate::mm::alloc::page::LockedFolio,
     ) -> usize {
         buffer::block_write_end(page.as_lock(), pos, len, copied)
     }
@@ -483,7 +483,7 @@ impl Aops for BdevAops {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::page::LockedFolio, KernelError> {
+    ) -> Result<crate::mm::alloc::page::LockedFolio, KernelError> {
         let page = filemap::grab_nowait(inode, pos, len)?;
         buffer::block_write_begin_int(inode, page.as_lock(), pos, len, blkdev_get_block)?;
         Ok(page)
@@ -493,7 +493,7 @@ impl Aops for BdevAops {
     fn invalidate_folio(
         &self,
         m: &filemap::AddressSpace,
-        page: &crate::mm::page::FolioLock<'_>,
+        page: &crate::mm::alloc::page::FolioLock<'_>,
         offset: usize,
         len: usize,
     ) {

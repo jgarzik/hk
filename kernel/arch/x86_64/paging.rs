@@ -49,10 +49,10 @@ pub const MODULES_SIZE: u64 = 64 << 20;
 /// vmalloc/ioremap window (Linux: VMALLOC_START)
 pub const VMALLOC_START: u64 = 0xFFFF_C900_0000_0000;
 
-/// Kernel stacks (`mm::vmstack`): the vmalloc area's second gigabyte
+/// Kernel stacks (`mm::alloc::vmstack`): the vmalloc area's second gigabyte
 pub const VMSTACK_START: u64 = VMALLOC_START + (1 << 30);
 
-/// vmalloc allocations (`mm::vmalloc`): 16 GiB, in the vmalloc window's PML4 entry, so every address space shares its tables
+/// vmalloc allocations (`mm::alloc::vmalloc`): 16 GiB, in the vmalloc window's PML4 entry, so every address space shares its tables
 pub const VMALLOC_AREA: u64 = VMALLOC_START + (4 << 30);
 pub const VMALLOC_AREA_SIZE: u64 = 16 << 30;
 
@@ -237,7 +237,7 @@ pub fn pmd_huge(pmd: u64) -> bool {
 /// the user pages they map: a process touching sparse addresses cannot
 /// drain the kernel's reserve with tables. None if out of memory.
 pub fn table_alloc() -> Option<u64> {
-    let new = crate::FRAME_ALLOCATOR.alloc_gfp(crate::mm::page_alloc::Gfp::USER)?;
+    let new = crate::FRAME_ALLOCATOR.alloc_gfp(crate::mm::alloc::page_alloc::Gfp::USER)?;
     // SAFETY: a fresh frame, reached through the direct map
     unsafe { core::ptr::write_bytes(phys_to_virt(new), 0, PAGE_SIZE as usize) };
     Some(new)
@@ -270,7 +270,7 @@ unsafe fn next_alloc(p: *mut u64, install: &mut dyn FnMut(&AtomicU64) -> bool) -
     // atomically
     let slot = unsafe { AtomicU64::from_ptr(p) };
     loop {
-        let e = crate::mm::huge_page::pmd_settled(slot);
+        let e = crate::mm::vma::huge_page::pmd_settled(slot);
         if e != 0 {
             return table_of(e);
         }
@@ -573,7 +573,7 @@ fn free_level(phys: u64, level: u32, put: &mut dyn FnMut(Leaf)) {
     }
     // A PMD table: the page tables its 2MB pages kept for a split
     if level == 2 {
-        crate::mm::huge_page::free_deposits(phys);
+        crate::mm::vma::huge_page::free_deposits(phys);
     }
     crate::FRAME_ALLOCATOR.free(phys);
 }
@@ -679,7 +679,7 @@ impl X86_64PageTable {
     /// The kernel page table's (swapper's) root: kernel threads run on
     /// it. Only its address: a value of this type could map into it
     pub fn kernel_root() -> u64 {
-        crate::mm::swapper::swapper_phys()
+        crate::mm::pgtable::swapper::swapper_phys()
     }
 
     /// Create a new user page table (allocates PML4)
@@ -805,7 +805,7 @@ impl X86_64PageTable {
         // (type invariant), reached through the direct map; the kernel
         // half is only read from the swapper
         unsafe {
-            let kernel_pml4 = phys_to_virt_table_const(crate::mm::swapper::swapper_phys());
+            let kernel_pml4 = phys_to_virt_table_const(crate::mm::pgtable::swapper::swapper_phys());
             let pml4 = phys_to_virt_table(self.pml4_phys);
             for i in KERNEL_PML4_START..ENTRIES_PER_TABLE {
                 (*pml4).entries[i] = (*kernel_pml4).entries[i];

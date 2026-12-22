@@ -7,9 +7,9 @@
 //! ffff000000000000 - ...               linear map of RAM (PAGE_OFFSET)
 //! ffff800040100000 - ...               kernel image (KIMAGE_OFFSET + phys)
 //! ffff800100000000 - ffff80013fffffff  vmalloc/ioremap window
-//! ffff800140000000 - ffff80015fffffff  kernel stacks (mm::vmstack)
+//! ffff800140000000 - ffff80015fffffff  kernel stacks (mm::alloc::vmstack)
 //! ffff800200000000 - ffff80023fffffff  device window (physical 0-1GB)
-//! ffff800400000000 - ffff8007ffffffff  vmalloc allocations (mm::vmalloc)
+//! ffff800400000000 - ffff8007ffffffff  vmalloc allocations (mm::alloc::vmalloc)
 //! ```
 //!
 //! boot.S enables the MMU on coarse boot tables (1GB blocks: an identity
@@ -22,7 +22,7 @@
 use core::arch::asm;
 
 use crate::arch::KmapOps;
-use crate::mm::swapper::{
+use crate::mm::pgtable::swapper::{
     descend, ent, idx, next, pa_symbol, set_direct_end, swapper, swapper_phys,
 };
 
@@ -96,10 +96,10 @@ fn block_size(p: u64, end: u64) -> u64 {
 /// A zeroed page-table page: from the pool, then from memblock (the
 /// firmware decides how many ranges, and so tables, there are)
 fn table_page() -> u64 {
-    if let Some(pa) = crate::mm::swapper::try_pool_page() {
+    if let Some(pa) = crate::mm::pgtable::swapper::try_pool_page() {
         return pa;
     }
-    let pa = crate::mm::memblock::alloc(PAGE_SIZE, PAGE_SIZE);
+    let pa = crate::mm::alloc::memblock::alloc(PAGE_SIZE, PAGE_SIZE);
     // SAFETY: a fresh memblock frame below `BOOT_MAP_END`, which the boot
     // tables linear-map
     unsafe { core::ptr::write_bytes(crate::arch::phys_to_virt(pa), 0, PAGE_SIZE as usize) };
@@ -143,11 +143,11 @@ unsafe fn map_linear(root: *mut RawPageTable, mut p: u64, end: u64) {
 /// ranges out
 fn memblock_init() {
     use super::dtb;
-    use crate::mm::memblock::{self, MEMBLOCK};
+    use crate::mm::alloc::memblock::{self, MEMBLOCK};
     if !dtb::for_each_memory(memblock::add) {
         memblock::add(DEFAULT_RAM.0, DEFAULT_RAM.1);
     }
-    let (start, end) = crate::mm::swapper::image_range();
+    let (start, end) = crate::mm::pgtable::swapper::image_range();
     let initrd = dtb::extract_initramfs();
     let mut mb = MEMBLOCK.lock();
     mb.set_limit(BOOT_MAP_END);
@@ -225,7 +225,7 @@ unsafe fn map_io(root: *mut RawPageTable) {
 /// # Safety
 /// Once, on the BSP, before SMP and before any user address space.
 pub unsafe fn init() {
-    use crate::mm::memblock::MEMBLOCK;
+    use crate::mm::alloc::memblock::MEMBLOCK;
     memblock_init();
     // The lock is dropped for `map_linear`, which allocates tables
     let next_ram = |from| MEMBLOCK.lock().next_mapped(from);

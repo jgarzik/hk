@@ -417,7 +417,7 @@ impl ArchBusOps for Aarch64Arch {
         };
         PCI_MMIO_WINDOW.call_once(|| mmio);
         // SAFETY: DT-discovered (or QEMU virt fallback) ECAM device memory
-        let ecam_virt = unsafe { crate::mm::ioremap::ioremap(ecam_phys, ecam_size) }
+        let ecam_virt = unsafe { crate::mm::pgtable::ioremap::ioremap(ecam_phys, ecam_size) }
             .expect("PCI: Failed to ioremap ECAM region");
         // SAFETY: ecam_size bytes just mapped, never unmapped
         unsafe {
@@ -441,7 +441,7 @@ impl ArchBusOps for Aarch64Arch {
 impl UserModeOps for Aarch64Arch {
     unsafe fn jump_to_user(entry: u64, user_stack: u64, kernel_stack: u64, syscall_nr: u64) -> ! {
         // Enter user mode at `entry` (the task's TTBR0 is loaded:
-        // mm::tlb::switch_mm): every register zero, EL0t with
+        // mm::pgtable::tlb::switch_mm): every register zero, EL0t with
         // interrupts enabled (Linux start_thread; the FP/SIMD state was
         // zeroed by exec's fpsimd::flush_thread), in the pt_regs at the
         // top of its kernel stack,
@@ -611,9 +611,9 @@ impl MemoryLayoutOps for Aarch64Arch {
     fn memblock_init() {
         // `kmap::init` told it the RAM and the ranges in use; now the
         // whole linear map can be allocated from
-        crate::mm::memblock::MEMBLOCK
+        crate::mm::alloc::memblock::MEMBLOCK
             .lock()
-            .set_limit(crate::mm::swapper::direct_end());
+            .set_limit(crate::mm::pgtable::swapper::direct_end());
     }
 }
 

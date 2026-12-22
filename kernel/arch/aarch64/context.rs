@@ -193,7 +193,7 @@ extern "C" fn ret_from_fork(regs: &crate::arch::UserFrame) {
 /// - `old_ctx` must point to valid, writable memory for storing the current context
 /// - `new_ctx` must point to a valid, previously saved context
 /// - `new_kstack` should be the new kernel stack top (informational on aarch64)
-/// - the next task's TTBR0 is loaded (`mm::tlb::switch_mm`)
+/// - the next task's TTBR0 is loaded (`mm::pgtable::tlb::switch_mm`)
 /// - Interrupts should be disabled during the switch
 /// - `next_tls` is the next task's user TLS register value
 pub unsafe fn context_switch(

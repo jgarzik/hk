@@ -634,7 +634,7 @@ const MINORBITS: u32 = 20;
 /// they are all taken. Called under sb_lock: the bitmap grows atomically
 /// (Linux GFP_ATOMIC).
 fn get_anon_bdev() -> Result<u32, KernelError> {
-    use crate::mm::page_alloc::Gfp;
+    use crate::mm::alloc::page_alloc::Gfp;
     use crate::util::kalloc::with_gfp;
     let dev = with_gfp(Gfp::ATOMIC, || UNNAMED_DEV_IDA.try_alloc_min(1))?;
     if dev >= 1 << MINORBITS {
@@ -1224,7 +1224,9 @@ impl SuperBlock {
             next_ino: crate::util::id_batch::IdBatch::new(),
             s_dev: AtomicU32::new(0),
             s_maxbytes: AtomicU64::new(MAX_LFS_FILESIZE),
-            s_blocksize_bits: core::sync::atomic::AtomicU8::new(crate::mm::page::PAGE_SHIFT as u8),
+            s_blocksize_bits: core::sync::atomic::AtomicU8::new(
+                crate::mm::alloc::page::PAGE_SHIFT as u8,
+            ),
             s_fs_info: RcuOnceArc::none(),
             s_fsnotify_watched: AtomicUsize::new(0),
             s_bdev: spin::Once::new(),

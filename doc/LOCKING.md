@@ -2,7 +2,7 @@
 
 This document describes the locking primitives, lock ordering rules, and
 per-subsystem locking strategies in hk. Unqualified subsystem paths (e.g.,
-`mm/slab.rs`, `base/driver.rs`) are relative to `kernel/`; loadable module
+`mm/alloc/slab.rs`, `base/driver.rs`) are relative to `kernel/`; loadable module
 paths are prefixed with `modules/`.
 
 ---
@@ -1973,9 +1973,9 @@ the killing signal).
 
 #### Frame Allocator (buddy + per-CPU lists)
 
-**Location:** `mm/page_alloc.rs` (a zone's lists), `mm/pgdat.rs` (the
+**Location:** `mm/alloc/page_alloc.rs` (a zone's lists), `mm/alloc/pgdat.rs` (the
 node: zone choice, retries, watermarks; both Linux mm/page_alloc.c),
-API in `mm/frame_alloc.rs`
+API in `mm/alloc/frame_alloc.rs`
 
 ```rust
 pub struct Pgdat {
@@ -2057,7 +2057,7 @@ pub struct Zone {
 
 #### Boot Memory (memblock)
 
-**Location:** `mm/memblock.rs`
+**Location:** `mm/alloc/memblock.rs`
 
 - `MEMBLOCK` (`Spinlock`, leaf): RAM, reserved and no-map ranges, used
   only on the boot CPU before SMP, in thread context (the arch fills it,
@@ -2067,7 +2067,7 @@ pub struct Zone {
 
 #### struct page (vmemmap)
 
-**Location:** `mm/page.rs`
+**Location:** `mm/alloc/page.rs`
 
 - The memory map is built on the boot CPU before SMP and never changes
   afterwards: `pfn_valid` / `phys_to_page` read the section bitmap
@@ -2086,7 +2086,7 @@ pub struct Zone {
 
 #### Address Spaces (Mm: mm_users / mm_count, mmap_lock)
 
-**Location:** `mm/mod.rs` (`Mm`, `MmRef`), `mm/memory.rs`
+**Location:** `mm/mod.rs` (`Mm`, `MmRef`), `mm/vma/memory.rs`
 (`exit_mmap`), `task/exit.rs` (`exit_current`), `task/exec.rs`
 (`exec_replace_image`), `task/fork.rs` (`do_clone`)
 
@@ -2119,7 +2119,7 @@ pub struct Zone {
   `dup_mm` for the child, and by mremap of the page under the mmap_lock
   for writing; loaded with no lock by signal delivery (a word, as Linux
   reads its pointer).
-- The mmap_lock (`Mm.map`, a sleeping `RwSem<MmStruct>`, Linux
+- The mmap_lock (`Mm.map`, a sleeping `RwSem<VmaMap>`, Linux
   mm->mmap_lock; "the mm lock" below) guards the VMA tree and VM
   counters. Taken through `Mm::mmap_read` / `mmap_write` and their
   `_killable` forms (the syscalls that change mappings and the /proc
@@ -2143,7 +2143,7 @@ pub struct Zone {
 - Reverse-map chains (`mm::anon_vma`, Linux `anon_vma->root->rwsem`):
   Every fork hierarchy shares one `AnonVmaRoot` holding a sleeping `RwSem`
   (thread context only, never under a spinlock); each `AnonVma` node's
-  `chain` vector is protected exclusively by its `root.rwsem`. `MmStruct`
+  `chain` vector is protected exclusively by its `root.rwsem`. `VmaMap`
   updates all `AnonVma`s of a VMA (its `anon_vma_ancestors` plus leaf
   `anon_vma`) under a single write lock on `root.rwsem` on every VMA
   change (insert, fork, split, merge, grow, shrink, removal, mlock, exit),
@@ -2174,7 +2174,7 @@ pub struct Zone {
   Linux mmap_lock -> po->pg_vec_lock in packet_mmap) is cloned and
   dropped with the VMA, possibly under the mm lock: open/close only
   count (atomics), taking no lock. Such VMAs never merge.
-- The page-fault path (`mm/fault.rs`, `handle_mm_fault`, shared by
+- The page-fault path (`mm/vma/fault.rs`, `handle_mm_fault`, shared by
   both arches) holds the mm lock for reading from the VMA lookup through
   the PTE update (Linux lock_mm_and_find_vma: a stack that must grow
   first takes it for writing, grows, and the fault starts over), so a
@@ -2205,7 +2205,7 @@ pub struct Zone {
   around each writeback (`fsync` sleeps; it holds a reference on the
   file) and looks the next VMA up again after it (Linux msync); mincore
   copies each chunk of its vector out with the mm lock dropped.
-- Page-table locks (`mm/ptl.rs`; Linux page_table_lock and split
+- Page-table locks (`mm/pgtable/ptl.rs`; Linux page_table_lock and split
   PTE locks): `Mm.page_table_lock` (`Spinlock<()>`, not IRQ-safe;
   held as a `ptl::PtLock`, which the writes of a 2MB-level entry,
   `pgtable::Pmd`, take as proof) covers table-structure changes: a missing table installed
@@ -2241,14 +2241,14 @@ pub struct Zone {
   so no other path holds two and the pair cannot invert. Tables
   are freed only with the mm lock held for writing: munmap and mremap
   (`memory::free_pgtables`, Linux free_pgtables, through a
-  `pgtable::PgPrune` made from the `&mut MmStruct`) after the VMAs of
+  `pgtable::PgPrune` made from the `&mut VmaMap`) after the VMAs of
   their range left the reverse-map chains, and only once empty and
   outside every remaining VMA's span;
   exit (`exit_mmap`) after unlinking every VMA. So an entry stays valid
   under any mm lock hold, or under the chain lock (`AnonVmaRoot.rwsem`, a
   file's i_mmap) of a VMA it lies in (the reverse map), and
   `mm::pgtable` makes that a borrow: a `PgTables` is made from a
-  borrow of the `MmStruct` (an mm lock guard) or of a held chain
+  borrow of the `VmaMap` (an mm lock guard) or of a held chain
   (`ChainRead::entries`, limited to the VMA's range), and the `Pte`,
   `Pmd`, `Dir` and `PteTable` (PTE lock held) handles it gives, and
   the range walker that takes it, cannot outlive it (the arch walkers
@@ -2278,7 +2278,7 @@ pub struct Zone {
   references); mremap's move flushes the old range the same way; a
   copy-on-write break flushes the page it replaces (`flush_tlb_page`)
   before dropping its reference; munmap, MADV_DONTNEED/REMOVE and exit
-  clear entries into a `Gather` (`mm/gather.rs`, Linux mmu_gather) that
+  clear entries into a `Gather` (`mm/pgtable/gather.rs`, Linux mmu_gather) that
   flushes the whole range once per batch chain and only then releases
   the frames (and, at exit, the page tables): no frame is reused while
   a CPU may still reach it through its TLB. The chain is the gather's
@@ -2307,7 +2307,7 @@ pub struct Zone {
   switches away, so the flush reaches it (arm64 broadcast; x86 see TLB
   Flushing).
 
-#### Page pins (mm/gup.rs; Linux mm/gup.c FOLL_PIN)
+#### Page pins (mm/vma/gup.rs; Linux mm/gup.c FOLL_PIN)
 
 - A pin is `GUP_PIN_COUNTING_BIAS` (1024) references on a 4KB page's
   atomic count (Linux's scheme for small folios), taken at once by
@@ -2354,7 +2354,7 @@ pub struct Zone {
   writable_file_mapping_allowed: EFAULT). Block-device direct I/O keeps its pins until the
   submitter's wait returns and drops them there (3.10).
 
-#### Swap (mm/swap/swapfile.rs, swap_state.rs; Linux mm/swapfile.c, swap_state.c)
+#### Swap (mm/reclaim/swap/swapfile.rs, swap_state.rs; Linux mm/swapfile.c, swap_state.c)
 
 - `SwapInfo.map` (`Spinlock`, Linux si->lock): a device's slot
   counts (swap PTEs + SWAP_HAS_CACHE) and allocation hint; swapoff
@@ -2435,7 +2435,7 @@ pub struct Zone {
   Nothing allocates under it and no user reference is dropped under
   it.
 
-#### LRU (mm/swap/lru.rs; Linux mm/swap.c lruvec)
+#### LRU (mm/reclaim/lru.rs; Linux mm/swap.c lruvec)
 
 - `Lruvec.lock` (`IrqSpinlock`, Linux lruvec->lru_lock): the four LRU
   lists (`InactiveAnon`, `ActiveAnon`, `InactiveFile`, `ActiveFile`),
@@ -2459,7 +2459,7 @@ pub struct Zone {
   reached 0 is left for `page_freed`, which takes the lock and unlinks
   it. Reclaim never takes an mmap_lock while holding it.
 
-#### Reclaim (mm/swap/vmscan.rs, mm/filemap.rs; Linux mm/vmscan.c)
+#### Reclaim (mm/reclaim/vmscan.rs, mm/cache/filemap.rs; Linux mm/vmscan.c)
 
 - `shrink_folio_list` works on pages it isolated (each with a
   reference) and holds no lock between pages.
@@ -2513,7 +2513,7 @@ pub struct Zone {
   their list under `Lruvec.lock`, a bounded number per hold
   (`MAX_SKIPPED`, Linux `SWAP_CLUSTER_MAX_SKIPPED`).
 
-#### OOM Killer and Memory Cgroup Charging (`mm/oom_kill.rs`, `cgroup/memory.rs`)
+#### OOM Killer and Memory Cgroup Charging (`mm/reclaim/oom_kill.rs`, `mm/memcontrol.rs`)
 
 - `OOM_LOCK` (`sync::Mutex<()>`, Linux `oom_lock`): serializes system-wide
   and memcg OOM victim selection and killing. Victim scoring
@@ -2540,7 +2540,7 @@ pub struct Zone {
   entering `vmscan::try_to_free_memcg_pages` (never nested inside
   `Lruvec.lock`).
 
-#### TLB Flushing (mm/tlb.rs; arch/{x86_64,aarch64}/tlb.rs)
+#### TLB Flushing (mm/pgtable/tlb.rs; arch/{x86_64,aarch64}/tlb.rs)
 
 No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
 
@@ -2668,8 +2668,8 @@ reschedule (`resched_curr` after queueing a task on its run queue,
 
 #### Kernel Page Tables (kernel half)
 
-**Location:** `mm/swapper.rs` (top-level table, boot helpers),
-`arch/x86_64/kmap.rs`, `arch/aarch64/kmap.rs` (layout), `mm/ioremap.rs`
+**Location:** `mm/pgtable/swapper.rs` (top-level table, boot helpers),
+`arch/x86_64/kmap.rs`, `arch/aarch64/kmap.rs` (layout), `mm/pgtable/ioremap.rs`
 (entry encoding: `arch/*/ioremap.rs`, `arch/*/kmap.rs`);
 layout in `doc/MEMORY.md`
 
@@ -2688,7 +2688,7 @@ layout in `doc/MEMORY.md`
   under `IOREMAP` (ioremap) and `vmstack::SLOTS` (stacks), both
   `Spinlock` leaves, thread context only; a mapping adds missing
   tables under `KTABLES` (`Spinlock` leaf, thread context, in
-  `mm/ioremap.rs`; a table's frame is allocated before it and freed
+  `mm/pgtable/ioremap.rs`; a table's frame is allocated before it and freed
   after it when another mapping added the table first, as Linux
   __pte_alloc_kernel). Linux: `vmap_area_lock` +
   `init_mm.page_table_lock`. Their
@@ -2736,8 +2736,8 @@ layout in `doc/MEMORY.md`
 
 #### Heap Allocator (boot arena, slab)
 
-**Location:** `mm/heap.rs` (global allocator, boot arena),
-`mm/slab.rs` (Linux mm/slab.c array caches, SLUB-style lists)
+**Location:** `mm/alloc/heap.rs` (global allocator, boot arena),
+`mm/alloc/slab.rs` (Linux mm/slab.c array caches, SLUB-style lists)
 
 - Before the page allocator is up, allocations come from a static boot
   arena (first-fit list under an `IrqSpinlock` leaf); afterwards from
@@ -2808,7 +2808,7 @@ layout in `doc/MEMORY.md`
 
 #### Per-inode page cache (Linux i_pages)
 
-**Location:** `mm/filemap.rs` (`AddressSpace`, the inode's
+**Location:** `mm/cache/filemap.rs` (`AddressSpace`, the inode's
 `i_data`), `fs/pageio/buffer.rs` (buffer heads); users: ramfs, tmpfs, vfat
 files, block devices (`BlockDevice.bd_inode`). The device cache holds
 its blocks in buffer heads (Buffer heads, below): vfat reads and
@@ -6544,7 +6544,7 @@ list taken whole under its lock) takes the marks out under `Marks.list`, release
 | `Pid.wait_pidfd` | task/pid.rs, task/pidfd.rs | WaitQueue | pidfd pollers of the task the `Pid` names (Linux wait_pidfd); woken under TASKLIST's write lock (a wait queue head is a leaf under it) when the task becomes a zombie and is reported (`notify_pidfd` from `notify`, Linux do_notify_pidfd) or, an untraced thread, exits, and when it leaves the task list (`remove_task`, Linux __unhash_process). A poll reads the task's state under TASKLIST's read lock (`pidfd_exited`, Linux pidfd_poll under RCU): readable once it is a zombie and, a leader, no other thread of its group is listed; hung up once it is gone. Poll methods run with no spin lock held, so taking TASKLIST there is in order |
 | `SigHand.signalfd_wq` | signal/mod.rs | WaitQueue (its own IrqSpinlock) | signalfd readers and pollers of the tasks sharing a handler table (Linux sighand->signalfd_wqh); woken by send_signal after the target's signal state is unlocked; readers take `Signalfd.inner` and the caller's signal state only in its condition, after the queue's lock is dropped |
 | `Workqueue.inner` | task/workqueue.rs | IrqSpinlock | pending and delayed work lists (`SYSTEM_WQ`, `BDI_WORKQUEUE`, `KBLOCKD`), intrusive (Linux work_struct.entry): each item links to the next through its own `next`/`dnext`, a reference the list owns while queued, so queueing never allocates; a work item's state is plain fields under its own `IrqSpinlock` (pending/running bits, the links; a delayed item's `wake_tick`, nonzero exactly while it is on the delayed list, a `seq` that voids its promoted entry, and whether that entry is on the pending list). `queue_work` takes the item lock and drops it before this lock; linking and the delayed-work calls (queue, mod, cancel, promote) take one item lock at a time under it, so list membership and `wake_tick` change together (order: `Workqueue.inner` → item, a leaf; nobody waits for `inner` holding an item lock). An item is non-reentrant across workqueues (Linux find_worker_executing_work): a worker that pops one running elsewhere (`Work.run_wq`, set as it starts running) marks it to run again (WORK_RERUN, under this lock and the item lock) and the running worker runs it once more; the flush barriers linked behind it (WORK_LINKED) come off this list in the same hold and go first on the running workqueue's list after this lock is released (Linux process_one_work's move_linked_works to the colliding worker's scheduled list): two workqueues' `inner` locks are never held together. Queueing and the delayed-work calls are allowed in any context, hardirq included (Linux queue_work: pool->lock with interrupts off): they allocate nothing, drop no last reference and wake the worker through its wait queue; work functions run in the worker only. `flush_work` (thread context, Linux flush_work / insert_wq_barrier) allocates its barrier item first, links it under the lock of the workqueue the work is on (`Work.wq`) or runs on (`Work.run_wq`), read under the item lock and checked again under this lock then the item lock (retrying if it moved): right after it while pending (marking it WORK_LINKED), first while it runs; then sleeps on the barrier's `Completion` with no lock held; a work function must not flush itself |
-| `BdiWriteback.dwork` | mm/writeback.rs | IrqSpinlock (`DelayedWork`) | a disk's periodic writeback work, reaching its `BdiWriteback` through a `Weak` (no registry); a leaf, writeback runs with it released |
+| `BdiWriteback.dwork` | mm/cache/writeback.rs | IrqSpinlock (`DelayedWork`) | a disk's periodic writeback work, reaching its `BdiWriteback` through a `Weak` (no registry); a leaf, writeback runs with it released |
 | `Task.cgroup`, `Cgroup.tasks`, `Cgroup.{children, subsys}`, `CpuState.bw`, `IoState.devices` | cgroup/ | spin (`Task.cgroup`, `Cgroup.tasks`, `CpuState.bw`, `IoState.devices` Mutexes; `CgroupRoot.root_cgrp` is `spin::Once` and `CgroupSubsysState.private` is immutable at creation); `Cgroup.{children, subsys}`: sleeping `sync::RwSem`, thread context | cgroup hierarchy and membership (`Task.cgroup`: the task's cgroup, taking `Cgroup.tasks` inside it on migration; never under `TASKLIST`); parent before child. `CGROUP_MUTEX` (`Mutex<CgroupHierarchy>`, sleeping, Linux `cgroup_mutex`; section 2) owns `next_cg_id`/`next_ino` and serializes mkdir, rmdir, `cgroup.procs`/`subtree_control`/`freeze` writes, and `CLONE_INTO_CGROUP` fork from admission to `post_fork`. `Cgroup.children` and `Cgroup.subsys` are written only under `CGROUP_MUTEX` and read without spin locks. `CGROUP_THREADGROUP_RWSEM` (sleeping, under `CGROUP_MUTEX`) keeps forks out during `cgroup.procs` thread-group migration. `subtree_control` is published in one Release store. |
 | `IpcIds.inner`, `KernIpcPerm.lock`, `MsgQueue.q`, `ShmidKernel.state`, `SemArray.global`, `SemSlot.lock`, `SemUndoList.list_proc`, `MQ_ACCT`, `MqQueue.messages`; `MQ_REGISTRY` | ipc/ | spin; `MQ_REGISTRY` sleeping (`RwSem`) | SysV and POSIX IPC objects. `MQ_REGISTRY` (POSIX queues by name) is taken in thread context with no other lock; `sys_mq_unlink` drops the removed `Arc<MqQueue>` after releasing `MQ_REGISTRY`. `MQ_ACCT` is a leaf for queue counts and `RLIMIT_MSGQUEUE` ucounts. `MqQueue.messages` (spin leaf, Linux `info->lock`) owns both `MsgTree` and `notify` (`O_NONBLOCK` lives on per-open `File`). `IpcIds.rwsem` -> `IpcIds.inner` -> object lock (`MsgQueue.q`, `ShmidKernel.state`, `SemArray.global`) -> `KernIpcPerm.lock`; `ShmidKernel.state` holds `atim`, `dtim`, `ctim`, `lpid`, `nattch`, and `destroyed` together without tearing. Semaphores use Linux two-level `sem_lock` (`SemArray.global` -> `SemSlot.lock` / `SemUndoList.list_proc`, dropping `Arc<SemUndoList>` after unlocking). |
 | `KEYRING_LINK` (sleeping) → `Key.keyring_keys`; `KEYRING_NAME_LOCK` (sleeping) → `KEY_DATABASE`; `USER_KEYRINGS`, `Key.payload` → `KEY_DATABASE` → `KEY_USERS`; `Task.keyrings` | keys/ | `Key.payload`, `Key.keyring_keys`: sleeping `sync::RwSem` (Linux key->sem); `USER_KEYRINGS`, `KEYRING_NAME_LOCK`: sleeping `sync::Mutex` (Linux key_user_keyring_mutex / keyring_name_lock); `KEY_DATABASE`, `KEY_USERS`: spin RwLock leaves; `Task.keyrings`: spin Mutex leaf | a task's thread/process/session keyrings (`Task.keyrings`, reached through the current task or a fork child: a missing keyring is created with it unlocked and installed if the slot is still empty, Linux keyring_alloc then commit_creds; a replaced or spare key is dropped after it), named session keyring lookup/creation serialized by `KEYRING_NAME_LOCK` (walks `KEY_DATABASE` one key per read hold, installs into `Task.keyrings` after dropping `KEYRING_NAME_LOCK`), the per-user keyrings (created under `USER_KEYRINGS`), `KEY_USERS` (Linux key_user_tree: a `util::rbtree` whose node is allocated before the lock and dropped if another made the entry, Linux key_user_lookup), the key registry and keyrings. Links and keyring slots own keys (`Arc<Key>`); `KEY_DATABASE` (Linux key_serial_tree under key_serial_lock) is a `util::rbtree` of weak entries (lookups upgrade after releasing it); a key's node is allocated with the key before the lock (`alloc_key`), so nothing allocates under it, and only that key removes its entry (invalidate, or its `Drop`); invalidation's keyring walk takes it once per key visited. A key's `Drop` (its last reference) takes `KEY_DATABASE`, then `KEY_USERS` (the per-user quota, a leaf), so no `Arc<Key>` is dropped under either; `Key.keyring_keys` is a leaf: unlinked keys are dropped after it is released, and replaced slots after `Task.keyrings`. `KEYRING_LINK` (Linux keyring_serialise_link_lock) is held by a keyring's link from its cycle check to the link, taken with no spin lock held. `Key.payload` also plays key->sem: instantiate (only from uninstantiated), update, revoke and invalidate change `Key.state` under its write lock, so a revoked key is never revived (the state is read lock-free); and KEYCTL_CHOWN / KEYCTL_SETPERM decide (owner, group, CAP_SYS_ADMIN) and store `Key.uid`/`gid`/`perm` in one write hold, as Linux keyctl_chown_key / keyctl_setperm_key under key->sem; those atomics are read lock-free by the permission checks and describe (Linux reads key->uid unlocked) |
@@ -6580,11 +6580,11 @@ list taken whole under its lock) takes the marks out under `Marks.list`, release
 | `Inode.i_flags` | fs/inode.rs | atomic word (fetch_or / fetch_and: bits of different writers share it, Linux inode_set_flags' cmpxchg) | S_DEAD (set by rmdir or a replacing rename under the directory's `i_rwsem`), S_SWAPFILE (set and cleared by swapon/swapoff), I_LINKABLE (an O_TMPFILE file not opened O_EXCL may get its first name, Linux i_state under i_lock: set before the file is reachable, tested and cleared by linkat under the inode's `i_rwsem`, `link_locked`); read lock-free |
 | `Inode.i_writecount`, `Inode.i_flags` S_SWAPFILE | fs/inode.rs | atomics | writers (> 0) or executions denying them (< 0), Linux i_writecount, changed by CAS (`get_write_access` / `deny_write` through a file's `DenyWrite`, ETXTBSY on the wrong sign); an active swap area (S_SWAPFILE: tested, set and cleared by swapon/swapoff
 under its i_rwsem, i_rwsem -> `SWAP_INFO`, and checked under it by
-writes and truncates). The address space holds the executable's denial (`MmStruct.exe_deny`, cloned at fork) |
-| `BdiWriteback.pass` | mm/writeback.rs, fs/pageio/fs_writeback.rs | sleeping `sync::Mutex` | serializes writeback passes over one disk's lists (`wb_writeback`: sync and syncfs (under the superblock's s_umount read, Linux iterate_supers / syncfs's down_read), a superblock's shutdown and vfat's remount (under its s_umount write), the periodic writeback; Linux runs them one at a time from the wb's work list), held across their I/O: pass -> page lock -> i_mmap -> PTE lock, and `list_lock` taken and released under it per step; an inode's metadata is written under it after its pages (`__writeback_single_inode` -> ->write_inode: pass -> the device's page cache (vfat's entry block, bread) -> vfat `VfatSbData.ipos` (spin); a sync(2)/syncfs pass is for_sync, so no ->sync_inode_metadata under it), a data-integrity pass sleeps under it on an inode another writer has (I_SYNC: that writer takes no `pass`), and an inode's last reference may go under it (eviction, which may write that inode back first). fsync and the write-back before an eviction write an inode without it (`writeback_single_inode`), under I_SYNC |
-| `BdiWriteback.list_lock` | mm/writeback.rs, fs/pageio/fs_writeback.rs | spin Mutex, a leaf but for an inode's `i_lock` (Linux wb->list_lock -> i_lock) | Linux wb->list_lock: the disk's dirty inodes, `b_dirty` (oldest first), `b_io` (the running pass's) and `b_more_io` (left for the next pass), `InodeList`s through `Inode.i_io_list` holding no reference (Linux), `Inode.i_io_on` (which list it is on) and `Inode.dirtied_when` (Linux dirtied_when: written under it and the inode's `i_lock` as it is queued or requeued, read under it by a pass's expiry test). An inode's dirty state is its `i_state` bits (Linux I_DIRTY_SYNC, I_DIRTY_DATASYNC, I_DIRTY_PAGES; I_SYNC, I_SYNC_QUEUED; I_METADATA_WRITEBACK, set by ->write_inode and cleared by a WB_SYNC_ALL write, not for sync, before it calls ->sync_inode_metadata with no lock held), written under `i_lock` only. `__mark_inode_dirty` (every page dirtying through the mapping's `host`, `filemap::dirty_page`, Linux __folio_mark_dirty; the filesystems' metadata) tests the bits lock-free after a full fence (Linux smp_mb, paired with the one `__writeback_single_inode` puts between clearing them and testing the cache's DIRTY mark: either side sees the other), sets them under `i_lock` and, for an inode going from clean to dirty, drops `i_lock`, takes `list_lock` then `i_lock` (Linux locked_inode_to_wb_and_lock_list) and queues it at `b_dirty`'s tail unless a pass has it (I_SYNC_QUEUED) or it is I_FREEING, then arms the periodic work after unlocking if the lists were empty; under a page lock at most. A pass moves the expired inodes (of one superblock for a sync) to `b_io` in one hold, marking each I_SYNC_QUEUED under its `i_lock` (Linux queue_io), then superblock by superblock: a pass for one superblock runs under its caller's s_umount; the periodic pass takes the front inode's superblock's s_umount for reading with trylock under `list_lock` (Linux __writeback_inodes_wb: super_trylock_shared, failing too for one not born or dying) and sends that inode back to `b_dirty` if it fails, else writes that superblock's inodes until another's comes first and releases it; per inode, under `list_lock` and its `i_lock`: one of another superblock (in a pass for one) or being freed back to `b_dirty` (Linux redirty_tail_locked; I_FREEING off the lists), one another writer has (I_SYNC) to `b_more_io` or, for a data-integrity pass, slept on with `i_lock` only (the eviction, which takes the inode off `b_io` under `list_lock` then `i_lock`, waits for it, so the inode stays live); else it sets I_SYNC and takes a reference (`Inode::__iget`: not I_FREEING/I_WILL_FREE under `i_lock`, so the count is above zero), unlocks, writes it, then under both locks requeues it by its state (Linux requeue_inode) and clears I_SYNC, waking its waiters under `i_lock` (Linux inode_sync_complete), and drops it with no lock held (its last reference may evict it). `writeback_single_inode` (fsync, sync_inode_metadata, the write-back before an eviction) sets I_SYNC under `i_lock` (waiting for a writer already at it, for WB_SYNC_ALL), writes, then under both locks takes a clean inode off the lists or puts a dirty one back on `b_dirty` unless a pass has it. An inode's eviction takes it off its list under the lock and its `i_lock` (`inode_io_list_del`, Linux evict), before any field goes, so a linked entry is a live value. The mapping's `host` is the inode whose `i_data` it is (Linux mapping->host, a plain pointer): page dirtying borrows it with no reference under the page's lock (Linux __folio_mark_dirty; eviction truncates every page under its lock before the inode goes, and the I_FREEING test keeps one being freed off the lists); a buffer's dirtying outside the page lock grabs it (`Inode::igrab`, failing once its last reference went) |
+writes and truncates). The address space holds the executable's denial (`VmaMap.exe_deny`, cloned at fork) |
+| `BdiWriteback.pass` | mm/cache/writeback.rs, fs/pageio/fs_writeback.rs | sleeping `sync::Mutex` | serializes writeback passes over one disk's lists (`wb_writeback`: sync and syncfs (under the superblock's s_umount read, Linux iterate_supers / syncfs's down_read), a superblock's shutdown and vfat's remount (under its s_umount write), the periodic writeback; Linux runs them one at a time from the wb's work list), held across their I/O: pass -> page lock -> i_mmap -> PTE lock, and `list_lock` taken and released under it per step; an inode's metadata is written under it after its pages (`__writeback_single_inode` -> ->write_inode: pass -> the device's page cache (vfat's entry block, bread) -> vfat `VfatSbData.ipos` (spin); a sync(2)/syncfs pass is for_sync, so no ->sync_inode_metadata under it), a data-integrity pass sleeps under it on an inode another writer has (I_SYNC: that writer takes no `pass`), and an inode's last reference may go under it (eviction, which may write that inode back first). fsync and the write-back before an eviction write an inode without it (`writeback_single_inode`), under I_SYNC |
+| `BdiWriteback.list_lock` | mm/cache/writeback.rs, fs/pageio/fs_writeback.rs | spin Mutex, a leaf but for an inode's `i_lock` (Linux wb->list_lock -> i_lock) | Linux wb->list_lock: the disk's dirty inodes, `b_dirty` (oldest first), `b_io` (the running pass's) and `b_more_io` (left for the next pass), `InodeList`s through `Inode.i_io_list` holding no reference (Linux), `Inode.i_io_on` (which list it is on) and `Inode.dirtied_when` (Linux dirtied_when: written under it and the inode's `i_lock` as it is queued or requeued, read under it by a pass's expiry test). An inode's dirty state is its `i_state` bits (Linux I_DIRTY_SYNC, I_DIRTY_DATASYNC, I_DIRTY_PAGES; I_SYNC, I_SYNC_QUEUED; I_METADATA_WRITEBACK, set by ->write_inode and cleared by a WB_SYNC_ALL write, not for sync, before it calls ->sync_inode_metadata with no lock held), written under `i_lock` only. `__mark_inode_dirty` (every page dirtying through the mapping's `host`, `filemap::dirty_page`, Linux __folio_mark_dirty; the filesystems' metadata) tests the bits lock-free after a full fence (Linux smp_mb, paired with the one `__writeback_single_inode` puts between clearing them and testing the cache's DIRTY mark: either side sees the other), sets them under `i_lock` and, for an inode going from clean to dirty, drops `i_lock`, takes `list_lock` then `i_lock` (Linux locked_inode_to_wb_and_lock_list) and queues it at `b_dirty`'s tail unless a pass has it (I_SYNC_QUEUED) or it is I_FREEING, then arms the periodic work after unlocking if the lists were empty; under a page lock at most. A pass moves the expired inodes (of one superblock for a sync) to `b_io` in one hold, marking each I_SYNC_QUEUED under its `i_lock` (Linux queue_io), then superblock by superblock: a pass for one superblock runs under its caller's s_umount; the periodic pass takes the front inode's superblock's s_umount for reading with trylock under `list_lock` (Linux __writeback_inodes_wb: super_trylock_shared, failing too for one not born or dying) and sends that inode back to `b_dirty` if it fails, else writes that superblock's inodes until another's comes first and releases it; per inode, under `list_lock` and its `i_lock`: one of another superblock (in a pass for one) or being freed back to `b_dirty` (Linux redirty_tail_locked; I_FREEING off the lists), one another writer has (I_SYNC) to `b_more_io` or, for a data-integrity pass, slept on with `i_lock` only (the eviction, which takes the inode off `b_io` under `list_lock` then `i_lock`, waits for it, so the inode stays live); else it sets I_SYNC and takes a reference (`Inode::__iget`: not I_FREEING/I_WILL_FREE under `i_lock`, so the count is above zero), unlocks, writes it, then under both locks requeues it by its state (Linux requeue_inode) and clears I_SYNC, waking its waiters under `i_lock` (Linux inode_sync_complete), and drops it with no lock held (its last reference may evict it). `writeback_single_inode` (fsync, sync_inode_metadata, the write-back before an eviction) sets I_SYNC under `i_lock` (waiting for a writer already at it, for WB_SYNC_ALL), writes, then under both locks takes a clean inode off the lists or puts a dirty one back on `b_dirty` unless a pass has it. An inode's eviction takes it off its list under the lock and its `i_lock` (`inode_io_list_del`, Linux evict), before any field goes, so a linked entry is a live value. The mapping's `host` is the inode whose `i_data` it is (Linux mapping->host, a plain pointer): page dirtying borrows it with no reference under the page's lock (Linux __folio_mark_dirty; eviction truncates every page under its lock before the inode goes, and the I_FREEING test keeps one being freed off the lists); a buffer's dirtying outside the page lock grabs it (`Inode::igrab`, failing once its last reference went) |
 | `LAST_INO` (per CPU) | fs/anon_inodes.rs | IrqSpinlock leaf | this CPU's batch of pseudo-filesystem inode numbers (Linux get_next_ino, preempt-off per-CPU counter); refilled from the atomic `SHARED_LAST_INO` under it |
-| `NUMA_TOPOLOGY` | mm/numa.rs | IrqSpinlock leaf | NUMA node table: written by the boot parsers and by each CPU at bring-up (`numa::cpu_up`, end of arch per-CPU init), read by getcpu, the mempolicy syscalls (mbind copies the node spans before taking mmap_lock; get_mempolicy's page node with no lock held) and futex_waitv (FUTEX2_NUMA node checks, after `futex_mpol` drops mmap_lock) |
+| `NUMA_TOPOLOGY` | mm/alloc/numa.rs | IrqSpinlock leaf | NUMA node table: written by the boot parsers and by each CPU at bring-up (`numa::cpu_up`, end of arch per-CPU init), read by getcpu, the mempolicy syscalls (mbind copies the node spans before taking mmap_lock; get_mempolicy's page node with no lock held) and futex_waitv (FUTEX2_NUMA node checks, after `futex_mpol` drops mmap_lock) |
 | `BpfHashMap.data`, `BpfArrayMap.data` | bpf/map.rs | IrqSpinlock leaf | BPF map contents; nothing allocates under them and no two map locks nest: hash elements are preallocated at create on a free list (Linux htab prealloc), syscalls and eBPF interpreter map helpers/slot ops (`lookup_slot`/`read_slot`/`write_slot`/`atomic_slot`) copy into caller buffers outside the lock (Linux bpf_map_copy_value) |
 
 ---
@@ -6805,7 +6805,7 @@ Correct uses of atomics in hk:
 | TCP `mem::MAX_ORPHANS`, `mem::ORPHAN_CACHE`, `mem::ORPHAN_TIMER` | tcp_max_orphans; the orphan sum as last taken | Linux sysctl_tcp_max_orphans (initial netns only) and tcp_orphan_cache: the cache is stored only by the static periodic timer (Linux tcp_orphan_timer / tcp_orphan_update every TCP_ORPHAN_TIMER_PERIOD, in `ktimers/N`, re-arming itself: timer base leaf), read lock-free by tcp_too_many_orphans under a socket lock; each word independent. Relaxed |
 | TCP `netns::TcpNet` (per netns `NetNamespace.tcp_net`, an `Arc` in each control block) | tcp_challenge_ack_limit; the challenge-ACK budget's second and count; TIME_WAIT entries and tcp_max_tw_buckets | Linux net->ipv4.sysctl_tcp_challenge_ack_limit, tcp_challenge_timestamp, tcp_challenge_count (READ_ONCE/WRITE_ONCE, no lock): read and written lock-free by tcp_send_challenge_ack under each connection's own socket lock; racing connections may take the same unit, as Linux. The TIME_WAIT count (Linux tcp_death_row.tw_refcount) is checked against the limit and incremented when an entry is allocated (`TimeWait::new`, inet_twsk_alloc, under the closing socket's lock, before the entry is published) and decremented exactly once when it is killed (it leaves the tables, Linux inet_twsk_kill) or, never killed (its hand-over failed), dropped: whichever runs first swaps its `counted` flag (AcqRel), so a kill racing the hand-over cannot unbalance it; racing closes may pass the limit together, as Linux. Relaxed |
 | TCP `mem::SOCKETS` | live TCP control blocks | Linux tcp_sockets_allocated: incremented and decremented at control-block creation and drop, read for the fair-share test under pressure. Relaxed. Global, not per-CPU: socket churn, not per packet |
-| `Page` (`mm/page.rs`) | flags, refcount, mapcount, memcg_id, ptl | Linux `struct page`: `PG_locked`/`PG_dirty`/`PG_writeback`/LRU flags and refcount updated atomically; `memcg_id` set at charge; `ptl` bit-spinlock for PTE pages |
+| `Page` (`mm/alloc/page.rs`) | flags, refcount, mapcount, memcg_id, ptl | Linux `struct page`: `PG_locked`/`PG_dirty`/`PG_writeback`/LRU flags and refcount updated atomically; `memcg_id` set at charge; `ptl` bit-spinlock for PTE pages |
 | `Mm` & `AddressSpace` (`mm/`) | `rss_pages`, `swap_ents`, `oom_skip`, `nrpages`, `wb_err`, `last_read_index`, `BG_LIMIT`/`DIRTY_LIMIT` | Lock-free counters/errseq and packed writeback limits; `last_read_index` stores only on change |
 | `Zone`, `Lruvec`, `SwapInfo`, `NUMA` (`mm/`) | `Lruvec.nr`, `SwapInfo.{inuse, flags}`, `TOTAL_SWAP_PAGES`, `CPU_NODE`, `NODE_ONLINE_MASK` | Single-writer `Sole::sole_add` under lock (`Lruvec.lock`, `SwapInfo.map`, `SWAP_INFO`); boot-immutable per-CPU `CPU_NODE` and `NODE_ONLINE_MASK` read lock-free |
 | `sync/` (`rcu`, `mutex`, `rwsem`, `waitqueue`, `lockdep`) | `GP_SEQ`, `Mutex.owner`, `RwSem.count`, `WaitEntry.wq`, `QSpinLock`/`QRwLock` words | Lock-free fast paths and RCU grace-period publication (Release/Acquire, `SeqCst` fence in `rcu::synchronize`); `GP_SEQ` uses single-writer store |
@@ -6958,7 +6958,7 @@ this is the interrupt-safety invariant:
 | `SigHand.siglock` | signal/mod.rs | `Mutex` | Linux sighand->siglock: `Task.sighand` and thread list changes, sends, thread walks; owns `Task.sig`, `SignalStruct.jobctl`, and `SignalStruct.shared` (after TASKLIST; 3.7) |
 | `Task.alloc_lock` | task/mod.rs | `Mutex` | A task's mm, files, fs, nsproxy, comm, mempolicy, io_context (Linux task_lock; under TASKLIST, over SigHand.siglock) |
 | `FsStruct.seq` | fs/fsstruct.rs | `SeqLock` | Root, cwd, umask (leaf; Linux fs->seq): writers and reference-taking readers lock, RCU walks read root/pwd under its sequence |
-| `MEMBLOCK` | mm/memblock.rs | `Mutex` | Boot memory map (boot CPU, before SMP) |
+| `MEMBLOCK` | mm/alloc/memblock.rs | `Mutex` | Boot memory map (boot CPU, before SMP) |
 | `PidNamespace.bacct` | task/acct.rs | `Mutex` | A pid namespace's process accounting file (Linux pid_namespace->bacct; leaf, thread context: cloned out, the record written and an old file released with no lock held; an exit walks its namespace and each parent, one lock at a time; taken out at the namespace's zap, after its other tasks are gone) |
 | All VFS locks | fs/*.rs | `RwLock` | Inodes, dentries, mounts |
 | Descriptor tables (`Files`) | task/fdtable.rs | `Mutex` | Per-task fd tables |

@@ -26,7 +26,7 @@ use super::gic;
 use super::paging::phys_to_virt;
 use crate::hw::mmio::IoMem;
 use crate::irq::MsiMsg;
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::IrqSpinlock;
 use crate::util::cpumask::NR_CPUS;
 

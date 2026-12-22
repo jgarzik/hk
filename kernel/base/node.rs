@@ -11,7 +11,7 @@ use core::fmt::Write;
 use super::bus::{BusType, system_dir};
 use super::{Device, DeviceInfo, Driver, device_create};
 use crate::fs::kernfs;
-use crate::mm::numa::{MAX_NUMA_NODES, NUMA_TOPOLOGY};
+use crate::mm::alloc::numa::{MAX_NUMA_NODES, NUMA_TOPOLOGY};
 use crate::util::cpumask::CpuSet;
 
 /// The node subsystem (Linux node_subsys; no drivers bind)

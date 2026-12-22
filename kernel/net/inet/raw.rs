@@ -23,7 +23,7 @@
 //! SOCK_RCU_FREE), possibly in `rcuc/N`: its drop takes no sleeping
 //! lock. `RawSock.filter` is an atomic.
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::mib::INUSE_RAW;
 use crate::net::netlink::sock_diag::{FullSock, InetDiagEntry, InetWant, Pos, SkMemInfo};
 use crate::util::kalloc::try_arc_with;

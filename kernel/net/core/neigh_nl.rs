@@ -9,7 +9,7 @@
 
 use alloc::sync::Arc;
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::neigh::{Key, NeighInfo, NeighTable, Neighbour, ntf, nud, upd};
 use crate::net::core::pneigh::PneighEntry;

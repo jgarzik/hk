@@ -766,7 +766,7 @@ pub mod pf {
     /// A cgroup v2 `memory.max` charge failed on this task; prevents
     /// `pagefault_out_of_memory()` from escalating to system-wide OOM
     pub const MEMCG_OOM: u32 = 0x0040_0000;
-    /// Currently inside `mm::fault::handle_mm_fault`: memcg charge breaches
+    /// Currently inside `mm::vma::fault::handle_mm_fault`: memcg charge breaches
     /// defer OOM kill/wait to `pagefault_out_of_memory()` after `mmap_lock`
     /// is released (Linux `mem_cgroup_oom_synchronize`).
     pub const IN_PAGEFAULT: u32 = 0x0080_0000;
@@ -895,7 +895,7 @@ pub struct Task {
     /// by the task itself (`uaccess::pagefault_disable`)
     pub pagefault_disabled: AtomicU32,
     /// Fault-injection countdown (Linux p->fail_nth): the allocation
-    /// that takes it to 0 fails (`mm::fault_inject`); written by the
+    /// that takes it to 0 fails (`mm::alloc::fault_inject`); written by the
     /// task itself through /proc/thread-self/fail-nth
     pub fail_nth: AtomicU32,
     /// Audit login UID (Linux p->loginuid, default AUDIT_UID_UNSET = u32::MAX):
@@ -1000,10 +1000,10 @@ pub struct Task {
     /// remain race-free.
     comm: [AtomicU64; 2],
     /// NUMA memory policy (set_mempolicy; inherited by fork)
-    mempolicy: OwnCell<crate::mm::mempolicy::TaskMempolicy>,
+    mempolicy: OwnCell<crate::mm::vma::mempolicy::TaskMempolicy>,
     /// Where its socket sends copy into page fragments (Linux
     /// task_frag)
-    pub task_frag: crate::mm::page_frag::FragCell,
+    pub task_frag: crate::mm::alloc::page_frag::FragCell,
     /// I/O context (shared when CLONE_IO); also set by others
     /// (ioprio_set), so read only under `alloc_lock`
     io_context: OwnCell<Option<Arc<crate::block::ioprio::IoContext>>>,
@@ -1572,7 +1572,7 @@ impl Drop for CredGuard {
 /// attached after it joins the table, before it first runs)
 pub struct TaskAlloc {
     pub comm: [u8; 16],
-    pub mempolicy: crate::mm::mempolicy::TaskMempolicy,
+    pub mempolicy: crate::mm::vma::mempolicy::TaskMempolicy,
 }
 
 impl TaskAlloc {
@@ -1583,7 +1583,7 @@ impl TaskAlloc {
         comm[..n].copy_from_slice(&name[..n]);
         Self {
             comm,
-            mempolicy: crate::mm::mempolicy::TaskMempolicy::new(),
+            mempolicy: crate::mm::vma::mempolicy::TaskMempolicy::new(),
         }
     }
 }
@@ -1639,7 +1639,7 @@ impl TaskLock<'_> {
     }
 
     /// Its memory policy
-    pub fn mempolicy(&self) -> crate::mm::mempolicy::TaskMempolicy {
+    pub fn mempolicy(&self) -> crate::mm::vma::mempolicy::TaskMempolicy {
         // SAFETY: as above
         unsafe { *self.task.mempolicy.get() }
     }
@@ -1701,7 +1701,7 @@ impl TaskLock<'_> {
     /// Install a memory policy (Linux do_set_mempolicy)
     ///
     /// Panics as [`TaskLock::set_mm`]
-    pub fn set_mempolicy(&mut self, p: crate::mm::mempolicy::TaskMempolicy) {
+    pub fn set_mempolicy(&mut self, p: crate::mm::vma::mempolicy::TaskMempolicy) {
         self.owner_check();
         // SAFETY: as above
         unsafe { self.task.mempolicy.replace(p) };
@@ -1785,7 +1785,7 @@ impl Task {
             nsproxy: OwnCell::new(None),
             comm: Self::comm_words(alloc.comm),
             mempolicy: OwnCell::new(alloc.mempolicy),
-            task_frag: crate::mm::page_frag::FragCell::new(),
+            task_frag: crate::mm::alloc::page_frag::FragCell::new(),
             io_context: OwnCell::new(None),
             utime: AtomicU64::new(0),
             stime: AtomicU64::new(0),
@@ -1863,8 +1863,8 @@ impl Task {
             fs: OwnCell::new(None),
             nsproxy: OwnCell::new(None),
             comm: Self::comm_words(*b"swapper\0\0\0\0\0\0\0\0\0"),
-            mempolicy: OwnCell::new(crate::mm::mempolicy::TaskMempolicy::new()),
-            task_frag: crate::mm::page_frag::FragCell::new(),
+            mempolicy: OwnCell::new(crate::mm::vma::mempolicy::TaskMempolicy::new()),
+            task_frag: crate::mm::alloc::page_frag::FragCell::new(),
             io_context: OwnCell::new(None),
             utime: AtomicU64::new(0),
             stime: AtomicU64::new(0),

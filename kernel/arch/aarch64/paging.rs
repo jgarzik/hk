@@ -49,10 +49,10 @@ pub const MODULES_SIZE: u64 = 64 << 20;
 /// vmalloc/ioremap window (1GB)
 pub const VMALLOC_START: u64 = 0xFFFF_8001_0000_0000;
 
-/// Kernel stacks (`mm::vmstack`): the gigabyte above the ioremap window
+/// Kernel stacks (`mm::alloc::vmstack`): the gigabyte above the ioremap window
 pub const VMSTACK_START: u64 = VMALLOC_START + (1 << 30);
 
-/// vmalloc allocations (`mm::vmalloc`): 16 GiB, in the kernel image's L0 entry (TTBR1 is global)
+/// vmalloc allocations (`mm::alloc::vmalloc`): 16 GiB, in the kernel image's L0 entry (TTBR1 is global)
 pub const VMALLOC_AREA: u64 = 0xFFFF_8004_0000_0000;
 pub const VMALLOC_AREA_SIZE: u64 = 16 << 30;
 
@@ -329,7 +329,7 @@ pub fn pmd_huge(pmd: u64) -> bool {
 /// the user pages they map: a process touching sparse addresses cannot
 /// drain the kernel's reserve with tables. None if out of memory.
 pub fn table_alloc() -> Option<u64> {
-    let new = crate::FRAME_ALLOCATOR.alloc_gfp(crate::mm::page_alloc::Gfp::USER)?;
+    let new = crate::FRAME_ALLOCATOR.alloc_gfp(crate::mm::alloc::page_alloc::Gfp::USER)?;
     // SAFETY: a fresh frame, reached through the linear map
     unsafe { core::ptr::write_bytes(phys_to_virt(new), 0, PAGE_SIZE as usize) };
     Some(new)
@@ -362,7 +362,7 @@ unsafe fn next_alloc(p: *mut u64, install: &mut dyn FnMut(&AtomicU64) -> bool) -
     // atomically
     let slot = unsafe { AtomicU64::from_ptr(p) };
     loop {
-        let e = crate::mm::huge_page::pmd_settled(slot);
+        let e = crate::mm::vma::huge_page::pmd_settled(slot);
         if e != 0 {
             return table_of(e);
         }
@@ -551,7 +551,7 @@ pub fn pte_young(pte: u64) -> bool {
 }
 
 /// Clear the Access Flag for LRU aging (Linux pte_mkold); next access raises
-/// an Access Flag fault resolved by `mm::fault`
+/// an Access Flag fault resolved by `mm::vma::fault`
 pub fn pte_mkold(pte: u64) -> u64 {
     pte & !AF
 }
@@ -674,7 +674,7 @@ fn free_level(phys: u64, level: u32, put: &mut dyn FnMut(Leaf)) {
     }
     // A PMD table: the page tables its 2MB pages kept for a split
     if level == 2 {
-        crate::mm::huge_page::free_deposits(phys);
+        crate::mm::vma::huge_page::free_deposits(phys);
     }
     crate::FRAME_ALLOCATOR.free(phys);
 }

@@ -30,7 +30,7 @@ use crate::fs::inode::{Gid, Uid};
 use crate::fs::superblock::{
     FileSystemType, StatFs, SuperBlock, SuperBlockData, SuperOps, TMPFS_MAGIC, sb_flag_word,
 };
-use crate::mm::filemap::{self, PageAcct};
+use crate::mm::cache::filemap::{self, PageAcct};
 use crate::sync::IrqSpinlock;
 use crate::util::kalloc::try_arc;
 use crate::util::kstrtox::{kstrtouint, memparse};

@@ -8,7 +8,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::dev;
 use crate::net::csum::{csum, finish};
@@ -95,7 +95,7 @@ impl Ping6Sock {
         let mut t = PING6_TABLE.lock();
         t.retain(|w| w.strong_count() > 0);
         if !t.iter().any(|w| w.as_ptr() == Arc::as_ptr(&me)) {
-            crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
                 if t.try_reserve(1).is_ok() {
                     t.push(Arc::downgrade(&me));
                 }
@@ -110,14 +110,15 @@ impl Ping6Sock {
         if self.rxq_bytes.load(Ordering::Relaxed) + len > limit && !q.is_empty() {
             return;
         }
-        let pushed = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
-            if q.try_reserve(1).is_ok() {
-                q.push_back(pkt);
-                true
-            } else {
-                false
-            }
-        });
+        let pushed =
+            crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
+                if q.try_reserve(1).is_ok() {
+                    q.push_back(pkt);
+                    true
+                } else {
+                    false
+                }
+            });
         if !pushed {
             return;
         }
@@ -353,7 +354,7 @@ impl ProtoOps for Ping6Sock {
                 if peek {
                     if let Some(p) = q.front() {
                         let copy = crate::util::kalloc::with_gfp(
-                            crate::mm::page_alloc::Gfp::ATOMIC,
+                            crate::mm::alloc::page_alloc::Gfp::ATOMIC,
                             || {
                                 let mut data = crate::util::kmem::try_vec(p.data.len(), 0u8)?;
                                 data.copy_from_slice(&p.data);
@@ -418,7 +419,7 @@ pub fn ping6_rcv(
     let ident = u16::from_be_bytes([payload[4], payload[5]]);
     let socks: Vec<Arc<Ping6Sock>> = {
         let t = PING6_TABLE.lock();
-        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
             t.iter().filter_map(Weak::upgrade).collect()
         })
     };

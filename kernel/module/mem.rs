@@ -1,7 +1,7 @@
 //! Virtual memory allocator for loadable kernel modules (`MODULES_VADDR`).
 //!
 //! Allocates page-aligned regions inside `arch::paging::MODULES_VADDR..+MODULES_SIZE`
-//! using the shared `mm::vmalloc::Map` bitmap, maps pages initially RW+NX for
+//! using the shared `mm::alloc::vmalloc::Map` bitmap, maps pages initially RW+NX for
 //! section copying and relocation, and seals each region to strict W^X before
 //! module `init()` executes (`TEXT` R+X + icache sync, `RODATA` R, `DATA` RW NX).
 //!
@@ -11,9 +11,9 @@
 
 use crate::arch::paging::{MODULES_SIZE, MODULES_VADDR};
 use crate::arch::{CurrentArch, IoremapOps};
-use crate::mm::ioremap::{vmap_page, vmap_set_prot, vunmap_page};
-use crate::mm::tlb::flush_tlb_kernel_range;
-use crate::mm::vmalloc::Map;
+use crate::mm::alloc::vmalloc::Map;
+use crate::mm::pgtable::ioremap::{vmap_page, vmap_set_prot, vunmap_page};
+use crate::mm::pgtable::tlb::flush_tlb_kernel_range;
 use crate::sync::Mutex as SleepMutex;
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;

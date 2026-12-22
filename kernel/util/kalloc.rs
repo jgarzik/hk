@@ -36,7 +36,7 @@ use alloc::sync::{Arc, Weak};
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};
 
-use crate::mm::page_alloc::Gfp;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::util::error::KernelError;
 
 /// One CPU's reserved block: its address, size and alignment
@@ -121,7 +121,7 @@ pub fn arc_layout<T>() -> Layout {
 
 /// `Box::new(v)`, or ENOMEM
 pub fn try_box<T>(v: T) -> Result<Box<T>, KernelError> {
-    if crate::mm::fault_inject::should_failslab() {
+    if crate::mm::alloc::fault_inject::should_failslab() {
         return Err(KernelError::OutOfMemory);
     }
     let layout = Layout::new::<T>();
@@ -144,7 +144,7 @@ pub fn try_box<T>(v: T) -> Result<Box<T>, KernelError> {
 
 /// `Box::new_uninit()`, or ENOMEM: for a large `T` built in place
 pub fn try_box_uninit<T>() -> Result<Box<core::mem::MaybeUninit<T>>, KernelError> {
-    if crate::mm::fault_inject::should_failslab() {
+    if crate::mm::alloc::fault_inject::should_failslab() {
         return Err(KernelError::OutOfMemory);
     }
     let layout = Layout::new::<T>();
@@ -268,7 +268,7 @@ pub fn arc_cyclic_nofail<T>(f: impl FnOnce(&Weak<T>) -> T) -> Arc<T> {
 /// Run `make`, whose first allocation is of `layout`, with a block of it
 /// reserved: ENOMEM if the block cannot be had
 fn reserved<R>(layout: Layout, make: impl FnOnce() -> R) -> Result<R, KernelError> {
-    if crate::mm::fault_inject::should_failslab() {
+    if crate::mm::alloc::fault_inject::should_failslab() {
         return Err(KernelError::OutOfMemory);
     }
     // Host tests (std's allocator) and CPUs without per-CPU data yet

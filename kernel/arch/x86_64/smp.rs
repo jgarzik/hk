@@ -90,7 +90,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
 
         // Its stack, IST stacks (in its TSS before it loads it) and IRQ
         // stack (Linux irq_init_percpu_irqstack at bringup): all or none
-        let irq = crate::mm::vmstack::alloc();
+        let irq = crate::mm::alloc::vmstack::alloc();
         let stack_base = allocate_ap_stack();
         let ist = stack_base != 0 && cpu::alloc_ist(cpu_id);
         let Some(irq) = irq.filter(|_| ist) else {
@@ -298,7 +298,7 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     // SAFETY: `swapper_phys()` is the permanent kernel PML4 mapping all
     // kernel text, data, stacks, and direct map needed by this AP.
     unsafe {
-        core::arch::asm!("mov cr3, {}", in(reg) crate::mm::swapper::swapper_phys(), options(nostack));
+        core::arch::asm!("mov cr3, {}", in(reg) crate::mm::pgtable::swapper::swapper_phys(), options(nostack));
     }
 
     // Set up per-CPU GS base BEFORE loading GDT/IDT so any early exception,

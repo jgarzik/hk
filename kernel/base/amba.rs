@@ -142,11 +142,11 @@ pub fn amba_device_register(
         (pid, AMBA_CID)
     } else {
         // SAFETY: MMIO region discovered from DTB / platform description
-        let virt = unsafe { crate::mm::ioremap::ioremap(base, map_size) }?;
+        let virt = unsafe { crate::mm::pgtable::ioremap::ioremap(base, map_size) }?;
         // SAFETY: `virt` maps `map_size` (>= 0x1000) bytes of device MMIO
         let ids = unsafe { read_primecell_ids(virt.cast_const(), map_size as usize) };
         // SAFETY: `virt` was just mapped with `map_size` by `ioremap`
-        unsafe { crate::mm::ioremap::iounmap(virt, map_size) };
+        unsafe { crate::mm::pgtable::ioremap::iounmap(virt, map_size) };
         ids
     };
 

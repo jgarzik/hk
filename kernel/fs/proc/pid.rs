@@ -292,7 +292,7 @@ pub(super) fn self_link_rcu(r: &ProcRcu) -> Result<Vec<u8>, KernelError> {
         v /= 10;
     }
     let mut out = Vec::new();
-    let ok = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+    let ok = crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
         out.try_reserve_exact(d.len() - k).is_ok()
     });
     if !ok {
@@ -527,7 +527,7 @@ pub(super) fn ns_file(
 
 /// Generate `/proc/<pid>/oom_score` (`0..=1000`, Linux `proc_oom_score`)
 pub(super) fn gen_oom_score(t: &TaskRef) -> Vec<u8> {
-    let score = crate::mm::oom_kill::proc_oom_score(t);
+    let score = crate::mm::reclaim::oom_kill::proc_oom_score(t);
     alloc::format!("{score}\n").into_bytes()
 }
 

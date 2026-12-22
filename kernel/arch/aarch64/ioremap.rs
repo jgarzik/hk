@@ -1,4 +1,4 @@
-//! Kernel page-table primitives behind `mm::ioremap` (Linux
+//! Kernel page-table primitives behind `mm::pgtable::ioremap` (Linux
 //! arch/arm64/include/asm/pgtable.h): TTBR1 descriptors, and the
 //! permanent device window over physical 0-1GB (`kmap::map_io`)
 

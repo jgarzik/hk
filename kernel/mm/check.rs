@@ -12,7 +12,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::{MmStruct, PROT_EXEC, PROT_READ, PROT_WRITE};
+use super::{PROT_EXEC, PROT_READ, PROT_WRITE, VmaMap};
 use crate::arch::paging;
 
 static REPORTED: AtomicBool = AtomicBool::new(false);
@@ -49,7 +49,7 @@ fn excess(entry: u64, prot: u32) -> Option<&'static str> {
 }
 
 /// Check the address space `mm`, its VMA tree `map`, after `op`
-pub fn verify(mm: &super::Mm, map: &MmStruct, op: &str) {
+pub fn verify(mm: &super::Mm, map: &VmaMap, op: &str) {
     let mut prev_end = 0;
     for v in map.iter() {
         if v.start >= v.end || v.start < prev_end {
@@ -63,7 +63,7 @@ pub fn verify(mm: &super::Mm, map: &MmStruct, op: &str) {
         op,
     };
     let t = super::pgtable::PgTables::new(mm, map);
-    let _ = super::pagewalk::walk_pte_range(t, 0, super::TASK_SIZE, &mut c);
+    let _ = super::pgtable::pagewalk::walk_pte_range(t, 0, super::TASK_SIZE, &mut c);
 }
 
 /// `verify`'s walk over every user leaf that maps a page
@@ -88,7 +88,7 @@ impl<'a, I: Iterator<Item = &'a super::Vma>> Leaves<'a, I> {
     }
 }
 
-impl<'a, I: Iterator<Item = &'a super::Vma>> super::pagewalk::PteWalk for Leaves<'a, I> {
+impl<'a, I: Iterator<Item = &'a super::Vma>> super::pgtable::pagewalk::PteWalk for Leaves<'a, I> {
     type Err = core::convert::Infallible;
 
     fn huge(&mut self, pmd: super::pgtable::Pmd<'_>, addr: u64, _: u64) -> Result<bool, Self::Err> {

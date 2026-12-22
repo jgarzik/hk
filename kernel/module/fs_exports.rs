@@ -14,7 +14,7 @@ use crate::fs::inode::{DevId, FileType, Inode, InodeMode, InodeRef};
 use crate::fs::pageio::buffer::{self, MappingMetadataBhs};
 use crate::fs::pageio::fs_writeback;
 use crate::fs::superblock::{SB_DIRSYNC, SB_SYNCHRONOUS, sb_flag_word};
-use crate::mm::filemap;
+use crate::mm::cache::filemap;
 use crate::util::kalloc::try_arc;
 
 use super::blk_exports::{err_to_i32, inode_ref, sb_ref};
@@ -816,7 +816,7 @@ export_symbol!(hk_inode_truncate_setsize);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_inode_balance_dirty_pages(inode: *const HkInode) {
     // SAFETY: caller contract.
-    crate::mm::writeback::balance_dirty_pages(unsafe { inode_ref(inode) });
+    crate::mm::cache::writeback::balance_dirty_pages(unsafe { inode_ref(inode) });
 }
 export_symbol!(hk_inode_balance_dirty_pages);
 
