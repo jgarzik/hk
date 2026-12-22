@@ -902,7 +902,6 @@ impl TcpSock {
             TimeWait::new(
                 Arc::clone(self.sk.net.passive()),
                 self.sk_family,
-                af_ops,
                 t,
                 bind,
                 self.by_bind.load(Ordering::Relaxed),

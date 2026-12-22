@@ -75,8 +75,8 @@ pub struct TwCb {
     ts_off: u32,
     pub ts_recent: u32,
     ts_stamp: u64,
-    /// Last out-of-window ACK (Linux tw_last_oow_ack_time)
-    last_oow: Option<u64>,
+    /// Last out-of-window ACK (`u64::MAX` = none; Linux tw_last_oow_ack_time)
+    last_oow: u64,
     /// When 2MSL ends (ms; Linux tw_timer's expiry)
     at: u64,
     /// When TIME_WAIT was entered (ms; Linux tw_entry_stamp)
@@ -142,7 +142,7 @@ impl TwCb {
             ts_off: c.ts_off,
             ts_recent: c.ts_recent,
             ts_stamp: c.ts_stamp,
-            last_oow: None,
+            last_oow: u64::MAX,
             at: c.clock + timeo,
             entry: c.clock,
         }
@@ -297,16 +297,14 @@ impl TwCb {
         if s.seq_len() != 0 && !s.has(flags::SYN) {
             return false;
         }
-        if let Some(t) = self.last_oow
-            && now >= t
-            && now - t < OOW_RATELIMIT
+        if self.last_oow != u64::MAX && now >= self.last_oow && now - self.last_oow < OOW_RATELIMIT
         {
             if let Some(m) = mib {
                 m.net.inc(skipped);
             }
             return true;
         }
-        self.last_oow = Some(now);
+        self.last_oow = now;
         false
     }
 
@@ -335,15 +333,14 @@ pub struct TimeWait {
     /// `tw_family`, used to filter `/proc/net/tcp` vs `/proc/net/tcp6` and
     /// `sock_diag`).
     pub sk_family: Family,
-    /// Network-layer operations for stateless ACK/RST replies.
-    af_ops: &'static dyn TcpAfOps,
     /// Port owner record for the bind rules (`tw` set)
     pub bind: BindInfo,
     net: Arc<NetNamespace>,
     params: IpParams,
     oif: u32,
-    /// The connection's fields, armed deadline (ms), and `killed` latch
-    inner: Spinlock<(TwCb, Option<u64>, bool)>,
+    /// The connection's fields, armed deadline in ms (`u64::MAX` = disarmed),
+    /// and `killed` latch
+    inner: Spinlock<(TwCb, u64, bool)>,
     /// 2MSL (Linux tw_timer)
     timer: ArcTimer<TimeWait>,
     /// Its ehash entry while hashed (a leaf: set before the hand-over,
@@ -376,7 +373,6 @@ impl TimeWait {
     pub fn new(
         net: Arc<NetNamespace>,
         sk_family: Family,
-        af_ops: &'static dyn TcpAfOps,
         tuple: Tuple,
         bind: BindInfo,
         by_bind: bool,
@@ -394,12 +390,11 @@ impl TimeWait {
         let r = try_arc_cyclic(|me| Self {
             tuple: tuple.canonical(),
             sk_family,
-            af_ops,
             bind,
             net,
             params,
             oif,
-            inner: Spinlock::new((cb, None, false)),
+            inner: Spinlock::new((cb, u64::MAX, false)),
             timer: ArcTimer::new(TimeWait::tw_timer),
             eh: Spinlock::new(None),
             bind_link: Link::new(),
@@ -498,25 +493,32 @@ impl TimeWait {
 
     /// Arm the timer for the entry's deadline, or stop it once the
     /// entry is `done` (the timer's reference goes)
-    fn sync(&self, g: &mut (TwCb, Option<u64>, bool), done: bool) {
+    fn sync(&self, g: &mut (TwCb, u64, bool), done: bool) {
         let want = if done || g.2 {
-            None
+            u64::MAX
         } else {
-            Some(g.0.expires())
+            g.0.expires().min(u64::MAX - 1)
         };
-        if want == g.1 && (want.is_none() || self.timer.pending()) {
+        if want == g.1 && (want == u64::MAX || self.timer.pending()) {
             return;
         }
-        match want {
-            Some(at) => {
-                let me = self.me.upgrade().expect("timewait entry alive");
-                self.timer.reset(&me, at.saturating_mul(1_000_000));
-            }
-            None => {
-                self.timer.stop();
-            }
+        if want != u64::MAX {
+            let me = self.me.upgrade().expect("timewait entry alive");
+            self.timer.reset(&me, want.saturating_mul(1_000_000));
+        } else {
+            self.timer.stop();
         }
         g.1 = want;
+    }
+
+    /// Derive the network-layer operations from `(sk_family, tuple.laddr)`
+    /// without storing a 16-byte trait-object fat pointer on every entry.
+    fn af_ops(&self) -> &'static dyn TcpAfOps {
+        match (self.sk_family, self.tuple.laddr.is_v4()) {
+            (Family::Inet | Family::Unspec, _) => &super::af_ops::IPV4_SPECIFIC,
+            (Family::Inet6, true) => &super::af_ops::IPV6_MAPPED,
+            (Family::Inet6, false) => &super::af_ops::IPV6_SPECIFIC,
+        }
     }
 
     /// A segment for this tuple (header in `skb.tcp`; Linux tcp_v4_rcv's
@@ -543,7 +545,7 @@ impl TimeWait {
                 // Linux do_time_wait's TCP_TW_RST: tcp_v4_send_reset /
                 // tcp_v6_send_reset, inet_twsk_deschedule_put
                 if let Some(r) = super::output::reset_for(&s) {
-                    self.af_ops.send_reset(&self.net, &self.tuple, &r, &skb);
+                    self.af_ops().send_reset(&self.net, &self.tuple, &r, &skb);
                 }
                 self.kill();
             }
@@ -567,7 +569,7 @@ impl TimeWait {
 
     /// Transmit `h` (Linux tcp_v4_send_ack / tcp_v6_send_ack)
     fn send_ack(&self, h: &Seg) {
-        self.af_ops.send_tw_ack(self, h);
+        self.af_ops().send_tw_ack(self, h);
     }
 }
 
