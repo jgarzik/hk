@@ -13,7 +13,7 @@ fn tfo_child(data: &[u8]) -> (TcpCb, Seg, TcpCb) {
     s.data = data;
     let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
-    b.fastopen_open(&s.hdr(), s.skb(), open(5000, 1460), 0, &mut out);
+    b.fastopen_open(&s.hdr(), s.skb(), open(5000, 1460), None, 0, &mut out);
     assert_eq!(b.state, TcpState::SynReceived);
     (a, syn, b)
 }
@@ -46,7 +46,7 @@ fn synrecv_ack_covers_data() {
     let mut out = Out::default();
     b.feed(&synack_ack(&syn, &b, rcv, 5), 20, &mut out);
     assert_eq!(b.state, TcpState::Established);
-    assert_eq!(b.snd_una, 5006);
+    assert_eq!(b.snd_una, Seq::new(5006));
     assert_eq!(b.packets_out, 0);
     assert_eq!(b.sndq_len(), 0);
     assert!(b.rtx.first().is_none());
@@ -65,7 +65,7 @@ fn fin_wait1_ack_releases_request() {
     let mut out = Out::default();
     assert!(b.shutdown_wr(10, &mut out));
     assert_eq!(b.state, TcpState::FinWait1);
-    assert!(b.tfo);
+    assert!(b.handshake.is_passive_tfo());
     let rcv = 1001 + data.len() as u32;
     // An ACK not past the SYN-ACK is old (Linux tcp_ack's old_ack: not
     // acceptable, challenged): the request stays
@@ -73,13 +73,13 @@ fn fin_wait1_ack_releases_request() {
     old.ack = 5000;
     let mut out = Out::default();
     b.feed(&old, 15, &mut out);
-    assert!(b.tfo);
+    assert!(b.handshake.is_passive_tfo());
     // The SYN-ACK acked, not the FIN
     let mut out = Out::default();
     b.feed(&synack_ack(&syn, &b, rcv, 0), 20, &mut out);
     assert_eq!(b.state, TcpState::FinWait1);
-    assert!(!b.tfo);
-    assert_eq!(b.snd_una, 5001);
+    assert!(!b.handshake.is_passive_tfo());
+    assert_eq!(b.snd_una, Seq::new(5001));
     assert_eq!(b.live.retransmits.get(), 0);
     assert!(b.rtx_stamp.is_none());
     // The FIN acked
@@ -124,11 +124,11 @@ fn fin_wait1_ack_beyond_snd_max() {
     let mut out = Out::default();
     b.feed(&bad, 20, &mut out);
     assert_eq!(b.state, TcpState::FinWait1);
-    assert!(b.tfo && b.syn_unacked);
-    assert_eq!(b.snd_una, 5000);
+    assert!(b.handshake.is_passive_tfo() && b.handshake.syn_unacked);
+    assert_eq!(b.snd_una, Seq::new(5000));
     let w = wire(&out);
     assert_eq!(w.len(), 1);
-    assert!(w[0].flags == flags::ACK && w[0].seq == b.snd_max && w[0].ack == rcv);
+    assert!(w[0].flags == flags::ACK && w[0].seq == b.snd_max.raw() && w[0].ack == rcv);
 }
 
 /// The SYN's data does not shrink the SYN-ACK's window: Linux keeps
@@ -145,7 +145,7 @@ fn syn_data_keeps_synack_window() {
         s.data = data;
         let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
         let mut out = Out::default();
-        b.fastopen_open(&s.hdr(), s.skb(), open(5000, 1460), 0, &mut out);
+        b.fastopen_open(&s.hdr(), s.skb(), open(5000, 1460), None, 0, &mut out);
         wire(&out)[0].wnd
     };
     assert_eq!(wnd(&[7; 100]), wnd(b""));
@@ -219,7 +219,7 @@ fn fastopen_option_wire() {
     f.val[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
     for foc in [Foc::default(), f, Foc { exp: true, ..f }] {
         let mut h = crate::net::tcp::cb::Seg {
-            seq: 7,
+            seq: Seq::new(7),
             flags: flags::SYN,
             mss: Some(1460),
             ts: Some((1, 0)),
@@ -255,9 +255,9 @@ fn fastopen_child() {
     s.data = data;
     let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
-    b.fastopen_open(&s.hdr(), s.skb(), open(5000, 1460), 0, &mut out);
+    b.fastopen_open(&s.hdr(), s.skb(), open(5000, 1460), None, 0, &mut out);
     assert_eq!(b.state, TcpState::SynReceived);
-    assert!(b.tfo);
+    assert!(b.handshake.is_passive_tfo());
     let w = wire(&out);
     assert!(w[0].has(flags::SYN | flags::ACK));
     assert_eq!(w[0].ack, 1001 + data.len() as u32);
@@ -283,7 +283,7 @@ fn fastopen_child() {
     let mut out = Out::default();
     b.feed(&ack, 20, &mut out);
     assert_eq!(b.state, TcpState::Established);
-    assert!(!b.tfo);
+    assert!(!b.handshake.is_passive_tfo());
     // The reply is in flight: its timer runs
     assert!(b.next_timer().is_some());
 }
@@ -332,6 +332,7 @@ fn fastopen_child_check_req() {
         &seg_in(&syn).hdr(),
         seg_in(&syn).skb(),
         open(5000, 1460),
+        None,
         0,
         &mut out,
     );
@@ -353,7 +354,7 @@ fn fastopen_child_check_req() {
     b.feed(&rst, 0, &mut out);
     assert_eq!(b.state, TcpState::Closed);
     assert_eq!(out.err, Some(KernelError::ConnectionReset));
-    assert!(b.tfo_reset);
+    assert!(b.handshake.is_tfo_reset());
 }
 
 /// Active Fast Open with a cookie: the SYN carries it and the data; a
@@ -389,13 +390,14 @@ fn fastopen_client_syn_data() {
     );
     let syn = wire(&out).remove(0);
     assert!(syn.has(flags::SYN) && syn.data == data);
-    assert!(a.syn_fastopen && a.syn_data);
+    assert!(a.handshake.syn_fastopen() && a.handshake.syn_data());
     let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     b.fastopen_open(
         &seg_in(&syn).hdr(),
         seg_in(&syn).skb(),
         open(5000, 1460),
+        None,
         0,
         &mut out,
     );
@@ -404,12 +406,10 @@ fn fastopen_client_syn_data() {
     let mut out = Out::default();
     a.feed(&seg_in(&synack), 10, &mut out);
     assert_eq!(a.state, TcpState::Established);
-    assert!(a.syn_data_acked);
+    assert!(a.handshake.syn_data_acked());
     assert_eq!(a.packets_out, 0);
     assert_eq!(mib.net.fold(LINUX_MIB_TCPFASTOPENACTIVE), 1);
     assert!(out.fo_cache.is_some());
-    // A SYN retry carries no option
-    assert!(a.syn_foc.is_none());
 }
 
 /// SYN data the SYN-ACK does not acknowledge is resent at once

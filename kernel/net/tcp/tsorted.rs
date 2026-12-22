@@ -9,24 +9,24 @@
 //! a step costs a lookup. An skb whose `seq` moves is linked anew
 //! ([`TcpCb::sent_moved`]).
 
-use super::cb::TcpCb;
+use super::cb::{Seq, TcpCb};
 use crate::net::skb::SentLink;
 
 /// The list's ends
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Sent {
-    head: Option<u32>,
-    tail: Option<u32>,
+    head: Option<Seq>,
+    tail: Option<Seq>,
 }
 
 impl TcpCb {
     /// The one sent longest ago
-    pub(super) fn sent_first(&self) -> Option<u32> {
+    pub(super) fn sent_first(&self) -> Option<Seq> {
         self.sent.head
     }
 
     /// The one before a link now comes before `to`
-    fn sent_set_next(&mut self, at: Option<u32>, to: Option<u32>) {
+    fn sent_set_next(&mut self, at: Option<Seq>, to: Option<Seq>) {
         match at {
             Some(p) => {
                 self.rtx_with(p, |s| {
@@ -40,7 +40,7 @@ impl TcpCb {
     }
 
     /// The one after a link now comes after `to`
-    fn sent_set_prev(&mut self, at: Option<u32>, to: Option<u32>) {
+    fn sent_set_prev(&mut self, at: Option<Seq>, to: Option<Seq>) {
         match at {
             Some(n) => {
                 self.rtx_with(n, |s| {
@@ -62,34 +62,34 @@ impl TcpCb {
     }
 
     /// Take the skb at `seq` off (Linux list_del_init)
-    pub(super) fn sent_del(&mut self, seq: u32) {
+    pub(super) fn sent_del(&mut self, seq: Seq) {
         let l = self.rtx_with(seq, |s| s.sent.take()).flatten();
         self.sent_gone(l);
     }
 
     /// The skb at `seq` went out (Linux tcp_update_skb_after_send's
     /// list_move_tail)
-    pub(super) fn sent_move_tail(&mut self, seq: u32) {
+    pub(super) fn sent_move_tail(&mut self, seq: Seq) {
         self.sent_del(seq);
         self.sent_link(seq, self.sent.tail, None);
     }
 
     /// The skb at `seq` was cut off the one at `at`: next to it, if that
     /// is on the list (Linux tcp_fragment's list_add)
-    pub(super) fn sent_add_after(&mut self, at: u32, seq: u32) {
+    pub(super) fn sent_add_after(&mut self, at: Seq, seq: Seq) {
         if let Some(l) = self.rtx_with(at, |s| s.sent).flatten() {
             self.sent_link(seq, Some(at), l.next);
         }
     }
 
-    fn sent_link(&mut self, seq: u32, prev: Option<u32>, next: Option<u32>) {
+    fn sent_link(&mut self, seq: Seq, prev: Option<Seq>, next: Option<Seq>) {
         self.rtx_with(seq, |s| s.sent = Some(SentLink { prev, next }));
         self.sent_set_next(prev, Some(seq));
         self.sent_set_prev(next, Some(seq));
     }
 
     /// The skb now at `seq` began elsewhere: its neighbours follow
-    pub(super) fn sent_moved(&mut self, seq: u32) {
+    pub(super) fn sent_moved(&mut self, seq: Seq) {
         if let Some(l) = self.rtx_with(seq, |s| s.sent).flatten() {
             self.sent_set_next(l.prev, Some(seq));
             self.sent_set_prev(l.next, Some(seq));

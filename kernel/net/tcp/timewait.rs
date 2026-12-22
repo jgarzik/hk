@@ -32,9 +32,7 @@ use alloc::sync::{Arc, Weak};
 
 use crate::sync::Spinlock;
 
-use super::cb::{
-    OOW_RATELIMIT, PAWS_WRAP, Seg, SegIn, TIMEWAIT_LEN, TcpCb, TcpState, after, before, flags,
-};
+use super::cb::{OOW_RATELIMIT, PAWS_WRAP, Seg, SegIn, Seq, TIMEWAIT_LEN, TcpCb, TcpState, flags};
 use super::output::Tuple;
 use super::timer::now_ms;
 use crate::net::NetNamespace;
@@ -62,9 +60,9 @@ pub struct TwCb {
     /// TIME_WAIT, or an orphan's FIN_WAIT_2 (Linux tw_substate)
     substate: TcpState,
     /// Linux tw_rcv_nxt
-    pub rcv_nxt: u32,
+    pub rcv_nxt: Seq,
     /// Linux tw_snd_nxt (hk's SND.MAX)
-    pub(super) snd_nxt: u32,
+    pub(super) snd_nxt: Seq,
     /// Window offered at entry (Linux tw_rcv_wnd), its scale
     /// (tw_rcv_wscale)
     rcv_wnd: u32,
@@ -88,7 +86,7 @@ pub struct TwCb {
 /// old one sent, and TS.Recent with its age for PAWS
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reuse {
-    pub seq: u32,
+    pub seq: Seq,
     pub ts_recent: u32,
     pub ts_stamp: u64,
 }
@@ -103,7 +101,7 @@ pub enum TwStatus {
     /// A new connection's SYN: a listener may take the tuple over with
     /// this ISN (Linux TCP_SKB_CB(skb)->tcp_tw_isn), else ACK it
     /// (TCP_TW_SYN)
-    Syn(u32),
+    Syn(Seq),
     /// The entry ends (an in-window RST: inet_twsk_deschedule_put)
     Kill,
     /// Reset the sender and end the entry (TCP_TW_RST: data or a SYN
@@ -112,8 +110,8 @@ pub enum TwStatus {
 }
 
 /// Linux tcp_in_window: [seq, end) reaches into [s_win, e_win]
-fn in_window(seq: u32, end: u32, s_win: u32, e_win: u32) -> bool {
-    seq == s_win || (after(end, s_win) && before(seq, e_win)) || (seq == e_win && seq == end)
+fn in_window(seq: Seq, end: Seq, s_win: Seq, e_win: Seq) -> bool {
+    seq == s_win || (end.after(s_win) && seq.before(e_win)) || (seq == e_win && seq == end)
 }
 
 impl TwCb {
@@ -163,8 +161,8 @@ impl TwCb {
 
     /// Past anything the old connection sent, 0 meaning none (Linux
     /// tw_snd_nxt + 65535 + 2)
-    fn next_isn(&self) -> u32 {
-        self.snd_nxt.wrapping_add(65535 + 2).max(1)
+    fn next_isn(&self) -> Seq {
+        Seq::new((self.snd_nxt + (65535 + 2)).raw().max(1))
     }
 
     /// Linux tw_substate
@@ -223,7 +221,7 @@ impl TwCb {
         if s.has(flags::SYN)
             && !s.has(flags::RST | flags::ACK)
             && !paws
-            && (after(s.seq, self.rcv_nxt)
+            && (s.seq.after(self.rcv_nxt)
                 || ts.is_some_and(|v| (self.ts_recent.wrapping_sub(v) as i32) < 0))
         {
             return TwStatus::Syn(self.next_isn());
@@ -258,8 +256,8 @@ impl TwCb {
         now: u64,
         mib: Option<&NetMib>,
     ) -> TwStatus {
-        let end = s.seq.wrapping_add(s.seq_len());
-        let edge = self.rcv_nxt.wrapping_add(self.rcv_wnd);
+        let end = s.seq + s.seq_len();
+        let edge = self.rcv_nxt + self.rcv_wnd;
         if paws || !in_window(s.seq, end, self.rcv_nxt, edge) {
             return if self.oow_limited(s, now, mib, LINUX_MIB_TCPACKSKIPPEDFINWAIT2) {
                 TwStatus::Success
@@ -270,13 +268,13 @@ impl TwCb {
         if s.has(flags::RST) {
             return TwStatus::Kill;
         }
-        if s.has(flags::SYN) && !before(s.seq, self.rcv_nxt) {
+        if s.has(flags::SYN) && s.seq.after_eq(self.rcv_nxt) {
             return TwStatus::Rst;
         }
-        if !s.has(flags::ACK) || !after(end, self.rcv_nxt) || s.seq_len() == 0 {
+        if !s.has(flags::ACK) || end.before_eq(self.rcv_nxt) || s.seq_len() == 0 {
             return TwStatus::Success;
         }
-        if !s.has(flags::FIN) || end != self.rcv_nxt.wrapping_add(1) {
+        if !s.has(flags::FIN) || end != self.rcv_nxt + 1 {
             return TwStatus::Rst;
         }
         self.substate = TcpState::TimeWait;

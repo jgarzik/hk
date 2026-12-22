@@ -252,7 +252,7 @@ pub(super) fn wait_connected(
         match g.cb.state {
             TcpState::Established | TcpState::CloseWait => return Ok(()),
             // Linux tcp_sendmsg_locked: tcp_passive_fastopen
-            TcpState::SynReceived if g.cb.tfo => return Ok(()),
+            TcpState::SynReceived if g.cb.handshake.is_passive_tfo() => return Ok(()),
             TcpState::SynSent | TcpState::SynReceived => {
                 let t = *timeo;
                 g.cb.write_pending += 1;
@@ -355,7 +355,7 @@ pub(super) fn send_some(
     }
     // A passive Fast Open child sends in SYN_RECEIVED too (Linux
     // tcp_passive_fastopen)
-    let fastopen = g.cb.state == TcpState::SynReceived && g.cb.tfo;
+    let fastopen = g.cb.state == TcpState::SynReceived && g.cb.handshake.is_passive_tfo();
     if s.sk.shutdown() & SEND_SHUTDOWN != 0
         || !(fastopen || matches!(g.cb.state, TcpState::Established | TcpState::CloseWait))
     {
@@ -395,7 +395,7 @@ pub(super) fn sendmsg_locked(
     flags: i32,
 ) -> Result<usize, KernelError> {
     let mut sent = 0;
-    if flags & MSG_FASTOPEN != 0 || g.cb.defer_connect {
+    if flags & MSG_FASTOPEN != 0 || g.cb.handshake.is_deferred() {
         // Linux tcp_sendmsg_locked: the SYN's bytes count; still
         // connecting (non-blocking) they are the result
         let (n, r) = s.sendmsg_fastopen(g, m, flags);

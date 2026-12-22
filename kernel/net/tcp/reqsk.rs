@@ -13,7 +13,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
-use super::cb::{Foc, SegIn};
+use super::cb::{Foc, SegIn, Seq};
 use super::output::{self, Tuple};
 use super::req::{ReqState, Request, Verdict, max_retries};
 use super::table::{Eh, Ent};
@@ -271,7 +271,7 @@ impl ReqSock {
     /// An ICMP error `e` quoting `seq` (Linux tcp_req_err): one about
     /// our SYN-ACK ends the request silently, as "there is no good way
     /// to pass the error to the newly created socket"
-    pub(super) fn err(&self, e: &IcmpErr<'_>, seq: u32) {
+    pub(super) fn err(&self, e: &IcmpErr<'_>, seq: Seq) {
         let l = &self.listener;
         if seq != self.r.snt_isn {
             l.sk.net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);

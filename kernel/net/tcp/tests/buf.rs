@@ -126,8 +126,8 @@ fn rcvbuf_limit_prunes() {
     let one = |p: &mut Pair, off: u32| {
         let d = [7u8];
         let s = SegIn {
-            seq: base.wrapping_add(off),
-            ack,
+            seq: (base + off).raw(),
+            ack: ack.raw(),
             flags: flags::ACK,
             wnd: 8000,
             data: &d,
@@ -353,7 +353,7 @@ fn challenges(net: &alloc::sync::Arc<crate::net::tcp::netns::TcpNet>, n: usize, 
         let mut p = Pair::new(1460);
         p.b.net = net.clone();
         let syn = SegIn {
-            seq: p.b.rcv_nxt,
+            seq: p.b.rcv_nxt.raw(),
             flags: flags::SYN,
             ..Default::default()
         };
@@ -415,10 +415,10 @@ fn fin_wait2_timewait_entry() {
     let tw0 = TwCb::from_cb(&p.a);
     assert_eq!(tw0.substate(), TcpState::FinWait2);
     let (nxt, una) = (tw0.rcv_nxt, p.a.snd_max);
-    let seg = |seq: u32, fl: u8, data: &[u8]| {
+    let seg = |seq: Seq, fl: u8, data: &[u8]| {
         let mut h = SegIn {
-            seq,
-            ack: una,
+            seq: seq.raw(),
+            ack: una.raw(),
             flags: fl,
             ..Default::default()
         }
@@ -444,7 +444,7 @@ fn fin_wait2_timewait_entry() {
         tw.rcv(&seg(nxt, flags::RST, &[]), now, false, None),
         TwStatus::Kill
     );
-    let far = nxt.wrapping_add(1 << 30);
+    let far = nxt + (1 << 30);
     assert_eq!(
         tw.rcv(&seg(far, flags::ACK, &[]), now, false, None),
         TwStatus::Ack
@@ -452,9 +452,9 @@ fn fin_wait2_timewait_entry() {
     let fin = seg(nxt, flags::ACK | flags::FIN, &[]);
     assert_eq!(tw.rcv(&fin, now, false, None), TwStatus::Ack);
     assert_eq!(tw.substate(), TcpState::TimeWait);
-    assert_eq!(tw.rcv_nxt, nxt.wrapping_add(1));
+    assert_eq!(tw.rcv_nxt, nxt + 1);
     assert_eq!(tw.expires(), now + TIMEWAIT_LEN);
-    assert_eq!(tw.ack(now).ack, nxt.wrapping_add(1));
+    assert_eq!(tw.ack(now).ack, nxt + 1);
 }
 
 /// Linux tcp_space subtracts the socket's backlog (sk_backlog.len): the
@@ -491,7 +491,7 @@ fn small_buffer_keeps_window() {
     let free = p.b.space();
     assert!(free >= full / 2 && free < 1460);
     p.b.rcv_wup = p.b.rcv_nxt;
-    p.b.rcv_adv = p.b.rcv_nxt.wrapping_add(500);
+    p.b.rcv_adv = p.b.rcv_nxt + 500;
     assert_eq!(p.b.window_now(), 500);
 }
 
@@ -679,8 +679,8 @@ fn send_memory_held_as_charged() {
     p.send_a(&[]);
     assert!(p.a.rtx.len() > 1);
     let ack = SegIn {
-        seq: p.a.rcv_nxt,
-        ack: una.wrapping_add(3000 + mss as u32 / 2),
+        seq: p.a.rcv_nxt.raw(),
+        ack: (una + (3000 + mss as u32 / 2)).raw(),
         flags: flags::ACK,
         wnd: u16::MAX,
         ..Default::default()
@@ -769,13 +769,13 @@ fn linger2() {
 #[test]
 fn orphan_fin_acked_with_ooo_fin() {
     let (mut p, m) = mib_pair_buf(1460, 1 << 20, 0);
-    p.a.syn_fastopen = true;
+    p.a.handshake.mark_active_fastopen_opt(false);
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     assert_eq!(p.a.state, TcpState::FinWait1);
     let seg = SegIn {
-        seq: p.a.rcv_nxt.wrapping_add(10),
-        ack: p.a.snd_max,
+        seq: (p.a.rcv_nxt + 10).raw(),
+        ack: p.a.snd_max.raw(),
         flags: flags::ACK | flags::FIN,
         wnd: 1000,
         ts: Some((p.b.tsval(), p.a.tsval())),
@@ -836,7 +836,7 @@ fn full_pushed_segment_acks_after_read() {
         p.b.live.quick.set(0);
         p.b.live.ato.set(40);
         p.b.dack.rcv_mss = 1000;
-        p.b.rcv_nxt = p.b.rcv_nxt.wrapping_add(1000);
+        p.b.rcv_nxt += 1000;
         p.b.data_recv(seg(1000, fl), p.now);
         let mut out = Out::default();
         p.b.cleanup_rbuf(&mut out);
@@ -915,7 +915,7 @@ fn rcvbuf_grows_as_linux() {
     let grown = |rtt_us: u32, hole: bool| {
         let mut p = Pair::with_cap(1460, 4096);
         if hole {
-            let s = super::to_b(&p, p.b.rcv_nxt.wrapping_add(100), flags::ACK, &[1; 50]);
+            let s = super::to_b(&p, (p.b.rcv_nxt + 100).raw(), flags::ACK, &[1; 50]);
             p.b.feed(&s, p.now, &mut Out::default());
         }
         p.b.rcvbuf = 4096;
@@ -980,7 +980,7 @@ fn rcv_space_without_backlog() {
 fn collapse_needs_credit() {
     let (mut p, m) = mib_pair_buf(1460, 8000, crate::net::tcp::buf::RCVBUF_LOCK);
     let mut feed = |p: &mut Pair| {
-        let s = super::to_b(p, p.b.rcv_nxt, flags::ACK, &[7]);
+        let s = super::to_b(p, p.b.rcv_nxt.raw(), flags::ACK, &[7]);
         p.b.feed(&s, p.now, &mut Out::default());
     };
     for _ in 0..1000 {

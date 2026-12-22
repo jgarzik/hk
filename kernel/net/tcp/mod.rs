@@ -72,6 +72,7 @@ pub mod recovery;
 pub mod req;
 pub mod reqsk;
 pub mod sack;
+pub mod seq;
 pub mod syncookies;
 pub mod table;
 #[cfg(test)]
@@ -116,6 +117,7 @@ use crate::util::kalloc::with_gfp;
 use crate::util::list::{Link, OwnedList, Owner};
 
 pub use self::cb::TcpState;
+pub use self::seq::Seq;
 
 /// IPPROTO_TCP options
 pub const TCP_NODELAY: i32 = 1;
@@ -281,10 +283,12 @@ impl Snap {
         self.rmem.store(c.rmem_alloc(), Ordering::Release);
         self.sndq.store(c.sndq_len(), Ordering::Release);
         self.writable.store(c.writable(), Ordering::Release);
-        self.snd_una.store(c.snd_una, Ordering::Release);
-        self.snd_max.store(c.snd_max, Ordering::Release);
-        self.tfo.store(c.tfo, Ordering::Release);
-        self.defer.store(c.defer_connect, Ordering::Release);
+        self.snd_una.store(c.snd_una.raw(), Ordering::Release);
+        self.snd_max.store(c.snd_max.raw(), Ordering::Release);
+        self.tfo
+            .store(c.handshake.is_passive_tfo(), Ordering::Release);
+        self.defer
+            .store(c.handshake.is_deferred(), Ordering::Release);
         self.urg_valid.store(c.has_urg_valid(), Ordering::Release);
         self.at_mark.store(c.at_urg_mark(), Ordering::Release);
         self.urg_in_rcvq
@@ -424,13 +428,13 @@ pub(crate) fn cfg(net: &NetNamespace) -> Cfg {
 
 /// RFC 6528 initial sequence number: keyed hash of the tuple plus a
 /// 64 ns clock (Linux secure_tcp_seq)
-fn isn(t: &Tuple) -> u32 {
+fn isn(t: &Tuple) -> Seq {
     let w = [
         (u64::from(t.laddr.0) << 32) | u64::from(t.raddr.0),
         (u64::from(t.lport) << 16) | u64::from(t.rport),
     ];
     let h = crate::net::inet::port::secure_hash(0x7463_7073_6571, &w) as u32;
-    h.wrapping_add((crate::time::monotonic_ns() >> 6) as u32)
+    Seq::new(h.wrapping_add((crate::time::monotonic_ns() >> 6) as u32))
 }
 
 /// Timestamp offset of a connection (Linux secure_tcp_seq_and_ts_off:
@@ -762,7 +766,9 @@ impl TcpSock {
         if out.done {
             self.fastopen_ofo_check(g);
         }
-        if g.tfo_parent.is_some() && !(g.cb.tfo && g.cb.state != TcpState::Closed) {
+        if g.tfo_parent.is_some()
+            && !(g.cb.handshake.is_passive_tfo() && g.cb.state != TcpState::Closed)
+        {
             // Linux reqsk_fastopen_remove: the SYN-ACK was acknowledged
             // (in SYN_RECEIVED or FIN_WAIT_1) or the child died
             if let Some(p) = g.tfo_parent.take().and_then(|w| w.upgrade()) {
@@ -772,7 +778,7 @@ impl TcpSock {
                     // 60 s (allocated GFP_ATOMIC; without memory it
                     // stops at once)
                     let accepted = !q.ready.contains(self);
-                    if g.cb.tfo_reset
+                    if g.cb.handshake.is_tfo_reset()
                         && accepted
                         && with_gfp(Gfp::ATOMIC, || q.tfo_rst.try_reserve(1)).is_ok()
                     {
@@ -1287,7 +1293,7 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     cb.end_seq = s.end_seq;
     cb.ack_seq = s.ack;
     cb.flags = s.flags;
-    cb.tw_isn = 0;
+    cb.tw_isn = Seq::ZERO;
     let Some(t) = tuple_of(&skb, &s) else {
         return;
     };
@@ -1359,7 +1365,7 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
         raddr: e.inner_daddr(),
         rport: u16::from_be_bytes([l4[2], l4[3]]),
     };
-    let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+    let seq = Seq::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
     let s = match net.tcp.lookup(&t) {
         Some(Ent::Sk(s)) => s,
         Some(Ent::Tw(_)) => return,
@@ -1402,7 +1408,7 @@ impl TcpSock {
     /// A redirect about segment `seq`, no error (Linux tcp_v4_err's
     /// do_redirect): the route learns it once `slock` is dropped, as the
     /// socket caches none. Nothing while a task owns the socket.
-    fn redirected(&self, seq: u32, e: &IcmpErr<'_>) {
+    fn redirected(&self, seq: Seq, e: &IcmpErr<'_>) {
         let mut b = self.lock.bh_lock();
         let ours = match self.bh_get(&mut b) {
             Some(g) => self.err_fits(g, seq),
@@ -1419,12 +1425,12 @@ impl TcpSock {
 
     /// An error quoting `seq` is about a segment in flight; one outside
     /// the window is counted
-    fn err_fits(&self, g: &Inner, seq: u32) -> bool {
+    fn err_fits(&self, g: &Inner, seq: Seq) -> bool {
         // Nothing sent yet: no error is about it
-        if g.cb.state == TcpState::Closed || g.cb.defer_connect {
+        if g.cb.state == TcpState::Closed || g.cb.handshake.is_deferred() {
             return false;
         }
-        let ok = g.cb.state == TcpState::Listen || cb::between(seq, g.cb.snd_una, g.cb.snd_max);
+        let ok = g.cb.state == TcpState::Listen || seq.between(g.cb.snd_una, g.cb.snd_max);
         if !ok {
             self.sk.net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
         }
@@ -1436,7 +1442,7 @@ impl TcpSock {
     fn err_rcv(
         &self,
         g: &mut Inner,
-        seq: u32,
+        seq: Seq,
         e: &IcmpErr<'_>,
         err: KernelError,
         recverr: bool,
@@ -1476,7 +1482,7 @@ impl TcpSock {
     /// other errors become the soft error at the owner's release
     /// (Linux TCP_MTU_REDUCED_DEFERRED, sk_err_soft); true in the
     /// handshake (the IP_RECVERR queue still gets it)
-    fn err_owned(&self, b: &mut BhGuard<'_, Inner>, seq: u32, info: u32, err: KernelError) -> bool {
+    fn err_owned(&self, b: &mut BhGuard<'_, Inner>, seq: Seq, info: u32, err: KernelError) -> bool {
         let mib = &self.sk.net.mib.net;
         if err != KernelError::MessageTooLong {
             mib.inc(LINUX_MIB_LOCKDROPPEDICMPS);
@@ -1485,9 +1491,9 @@ impl TcpSock {
         if state == TcpState::Closed || self.snap.defer.load(Ordering::Acquire) {
             return false;
         }
-        let una = self.snap.snd_una.load(Ordering::Acquire);
-        let nxt = self.snap.snd_max.load(Ordering::Acquire);
-        if state != TcpState::Listen && !cb::between(seq, una, nxt) {
+        let una = Seq::new(self.snap.snd_una.load(Ordering::Acquire));
+        let nxt = Seq::new(self.snap.snd_max.load(Ordering::Acquire));
+        if state != TcpState::Listen && !seq.between(una, nxt) {
             mib.inc(LINUX_MIB_OUTOFWINDOWICMPS);
             return false;
         }

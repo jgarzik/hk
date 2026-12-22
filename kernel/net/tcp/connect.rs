@@ -166,7 +166,7 @@ impl TcpSock {
         if g.cb.opts.tfo_connect && !g.fastopen_req {
             let f = self.fastopen_cookie_check(g);
             if f.ok {
-                g.cb.defer_connect = true;
+                g.cb.handshake.set_deferred();
                 return true;
             }
             fo = Some(f);
@@ -188,7 +188,9 @@ impl TcpSock {
         let a = self.inet.get();
         let (mss, cookie) = metrics::cache_get(metrics::Key::of(net), a.saddr, a.daddr, now);
         let (pause, check) = fastopen::active_should_disable(net, now);
-        g.cb.syn_fastopen_ch |= check;
+        if check {
+            g.cb.handshake.arm_blackhole_check();
+        }
         if pause {
             return cb::FoReq {
                 ok: false,
@@ -234,7 +236,7 @@ impl TcpSock {
     /// loopback ends the pauses
     pub(super) fn fastopen_ofo_check(&self, g: &Inner) {
         let c = &g.cb;
-        if !c.syn_fastopen {
+        if !c.handshake.syn_fastopen() {
             return;
         }
         let net = &self.sk.net;
@@ -242,7 +244,9 @@ impl TcpSock {
             if c.ooo_fin_only() {
                 fastopen::active_disable(net, now_ms());
             }
-        } else if c.syn_fastopen_ch && net.tcp.tfo_disable_times.load(Ordering::Relaxed) != 0 {
+        } else if c.handshake.blackhole_check()
+            && net.tcp.tfo_disable_times.load(Ordering::Relaxed) != 0
+        {
             let a = self.inet.get();
             let lo = route::output(net, a.daddr, a.saddr, self.oif())
                 .is_ok_and(|rt| rt.dev.is_loopback());
@@ -278,7 +282,7 @@ impl TcpSock {
         g.fastopen_req = true;
         let mut out = self.out();
         let mut copied = 0;
-        let r = if g.cb.defer_connect {
+        let r = if g.cb.handshake.is_deferred() {
             copied = self.syn_data(g, &mut out, m);
             Err(KernelError::InProgress)
         } else {
@@ -311,7 +315,7 @@ impl TcpSock {
             r => r,
         };
         g.fastopen_req = false;
-        g.cb.defer_connect = false;
+        g.cb.handshake.clear_deferred();
         (copied, r)
     }
 
@@ -352,7 +356,9 @@ impl TcpSock {
         match g.ss {
             Ss::Disconnecting => Err(Err(KernelError::InvalidArgument)),
             Ss::Connected => Err(Err(KernelError::AlreadyConnected)),
-            Ss::Connecting if g.cb.defer_connect => Err(Err(KernelError::AlreadyConnected)),
+            Ss::Connecting if g.cb.handshake.is_deferred() => {
+                Err(Err(KernelError::AlreadyConnected))
+            }
             Ss::Connecting => Ok(KernelError::AlreadyInProgress),
             Ss::Unconnected if g.cb.state != TcpState::Closed => {
                 Err(Err(KernelError::AlreadyConnected))

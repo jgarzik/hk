@@ -51,7 +51,7 @@ use crate::net::socket::{
     AF_INET6, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_KEEPALIVE, SO_RCVLOWAT,
     SOCK_STREAM, SOL_SOCKET, shut_bits,
 };
-use crate::net::tcp::cb::{self, Live, Open, Out, Seg, SegIn, TcpCb, TcpState, flags, wake};
+use crate::net::tcp::cb::{self, Live, Open, Out, Seg, SegIn, Seq, TcpCb, TcpState, flags, wake};
 use crate::net::tcp::output::{self, HLEN};
 use crate::net::tcp::req::{Limits, ReqState, Request};
 use crate::net::tcp::{
@@ -742,9 +742,9 @@ impl Tcp6Sock {
                         && p.laddr == daddr
                         && p.lport == seg.dport
                     {
-                        let rcv_nxt = p.req.rcv_isn.wrapping_add(1);
-                        let wnd_end = rcv_nxt.wrapping_add(p.req.rcv_wnd.max(1));
-                        if seg.seq == rcv_nxt || cb::between(seg.seq, p.req.rcv_isn, wnd_end) {
+                        let rcv_nxt = p.req.rcv_isn + 1;
+                        let wnd_end = rcv_nxt + p.req.rcv_wnd.max(1);
+                        if seg.seq == rcv_nxt || seg.seq.between(p.req.rcv_isn, wnd_end) {
                             return false;
                         }
                     }
@@ -795,7 +795,7 @@ impl Tcp6Sock {
                 return;
             };
             let adv_mss = rt.mtu.saturating_sub(cb::HDRS6).max(536);
-            let iss = crate::random::get_random_u32();
+            let iss = Seq::new(crate::random::get_random_u32());
             let ts_off = crate::random::get_random_u32();
             let open = Open {
                 iss,
@@ -863,7 +863,7 @@ impl Tcp6Sock {
                         && p.rport == seg.sport
                         && p.laddr == daddr
                         && p.lport == seg.dport
-                        && seg.ack == p.req.snt_isn.wrapping_add(1)
+                        && seg.ack == p.req.snt_isn + 1
                 });
                 let m = pos.map(|i| g.pending.swap_remove(i));
                 let d = m.is_some().then(|| {
@@ -1466,7 +1466,7 @@ impl ProtoOps for Tcp6Sock {
 
         let adv_mss = rt.mtu.saturating_sub(cb::HDRS6).max(536);
         let open = Open {
-            iss: crate::random::get_random_u32(),
+            iss: Seq::new(crate::random::get_random_u32()),
             ts_off: crate::random::get_random_u32(),
             mss: adv_mss,
             gso: cb::GsoMax::default(),
@@ -2165,8 +2165,8 @@ pub fn tcp6_rcv(mut skb: Box<SkBuff>) {
         }
     } else {
         Seg {
-            seq: 0,
-            ack: seg.seq.wrapping_add(seg.seq_len()),
+            seq: Seq::ZERO,
+            ack: seg.seq + seg.seq_len(),
             flags: flags::RST | flags::ACK,
             ..Default::default()
         }
@@ -2208,7 +2208,7 @@ pub fn tcp6_err(net: &NetNamespace, err: &Icmp6Err) {
         }
         // RFC 5927 / Linux tcp_v6_err: reject ICMPv6 errors whose quoted TCP
         // sequence number falls outside [snd_una, snd_max].
-        if !cb::between(err.inner_seq, g.cb.snd_una, g.cb.snd_max) {
+        if !Seq::new(err.inner_seq).between(g.cb.snd_una, g.cb.snd_max) {
             net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
             return;
         }

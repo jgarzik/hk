@@ -40,6 +40,7 @@ use crate::mm::alloc::page_frag::{Frag, PageFrag};
 use crate::net::device::NetDevice;
 use crate::net::dgram::RxInfo;
 use crate::net::ethernet::{EtherType, PktType};
+use crate::net::tcp::Seq;
 use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Per-packet IPv4 network-layer metadata carried on an [`SkBuff`].
@@ -907,14 +908,14 @@ pub struct TcpSkbCb {
     /// `tstamp`, Linux skb_mstamp_ns)
     pub tx_delivered_mstamp: u64,
     pub tx_delivered: u32,
-    pub seq: u32,
+    pub seq: Seq,
     /// `seq` + data length + SYN + FIN
-    pub end_seq: u32,
+    pub end_seq: Seq,
     /// The ACK field of a received segment (Linux ack_seq)
-    pub ack_seq: u32,
+    pub ack_seq: Seq,
     /// A SYN taking over a TIME_WAIT tuple: the new connection's ISN,
     /// else 0 (Linux tcp_tw_isn)
-    pub tw_isn: u32,
+    pub tw_isn: Seq,
     /// A received segment's header length in words (Linux
     /// tcp_hdr(skb)->doff, which header prediction compares)
     pub doff: u8,
@@ -932,8 +933,8 @@ pub struct TcpSkbCb {
 /// The sent skbs before and after one, by their `seq`
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SentLink {
-    pub prev: Option<u32>,
-    pub next: Option<u32>,
+    pub prev: Option<Seq>,
+    pub next: Option<Seq>,
 }
 
 impl TcpSkbCb {
@@ -968,16 +969,16 @@ pub const NUM_SACKS: usize = 4;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sacks {
     pub n: u8,
-    pub b: [(u32, u32); NUM_SACKS],
+    pub b: [(Seq, Seq); NUM_SACKS],
 }
 
 impl Sacks {
-    pub fn blocks(&self) -> &[(u32, u32)] {
+    pub fn blocks(&self) -> &[(Seq, Seq)] {
         &self.b[..usize::from(self.n).min(NUM_SACKS)]
     }
 
     /// Append a block; returns false if full (`NUM_SACKS`).
-    pub fn push(&mut self, blk: (u32, u32)) -> bool {
+    pub fn push(&mut self, blk: (Seq, Seq)) -> bool {
         let i = usize::from(self.n);
         if i >= NUM_SACKS {
             return false;

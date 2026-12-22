@@ -23,7 +23,7 @@ fn iw10_slow_start_growth() {
                 p.step();
             }
         }
-        rounds.push(p.a.snd_max.wrapping_sub(before) as usize / mss);
+        rounds.push(p.a.snd_max.distance(before) as usize / mss);
     }
     assert!(rounds[1] >= 16, "rounds {:?}", rounds);
     // Congestion avoidance: about one segment per window

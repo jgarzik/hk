@@ -20,7 +20,7 @@
 //! (tcp_shift_skb_data), and each skb is tagged (tcp_sacktag_one),
 //! feeding RACK, reordering detection and undo.
 
-use super::cb::{DSACK_SEEN, Out, TcpCb, after, before, flags, skb_mstamp_us};
+use super::cb::{DSACK_SEEN, Out, Seq, TcpCb, flags, skb_mstamp_us};
 use super::output::{SACK_BASE, SACK_PERBLOCK};
 use super::recovery::{CaState, flag, seglen, tag};
 use crate::net::mib::*;
@@ -33,13 +33,13 @@ const MAX_OPTION_SPACE: u32 = 40;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Dsack {
     pub on: bool,
-    pub blk: (u32, u32),
+    pub blk: (Seq, Seq),
 }
 
 impl Dsack {
     /// Linux tcp_dsack_extend's body without its MIB: extend the block
     /// over [`seq`, `end`), or start it if none is set; true if started
-    pub fn extend(&mut self, seq: u32, end: u32) -> bool {
+    pub fn extend(&mut self, seq: Seq, end: Seq) -> bool {
         if !self.on {
             *self = Self {
                 on: true,
@@ -53,12 +53,12 @@ impl Dsack {
 }
 
 /// Linux tcp_sack_extend: grow `sp` over [`seq`, `end`) if they touch
-pub(super) fn sack_extend(sp: &mut (u32, u32), seq: u32, end: u32) -> bool {
-    if !after(seq, sp.1) && !after(sp.0, end) {
-        if before(seq, sp.0) {
+pub(super) fn sack_extend(sp: &mut (Seq, Seq), seq: Seq, end: Seq) -> bool {
+    if seq.before_eq(sp.1) && sp.0.before_eq(end) {
+        if seq.before(sp.0) {
             sp.0 = seq;
         }
-        if after(end, sp.1) {
+        if end.after(sp.1) {
             sp.1 = end;
         }
         return true;
@@ -78,8 +78,8 @@ impl TcpCb {
     }
 
     /// Count a D-SACK started for [`seq`, ..) (Linux tcp_dsack_set's MIB)
-    pub(super) fn dsack_count(&self, seq: u32) {
-        self.net_stat(if before(seq, self.rcv_nxt) {
+    pub(super) fn dsack_count(&self, seq: Seq) {
+        self.net_stat(if seq.before(self.rcv_nxt) {
             LINUX_MIB_TCPDSACKOLDSENT
         } else {
             LINUX_MIB_TCPDSACKOFOSENT
@@ -87,7 +87,7 @@ impl TcpCb {
     }
 
     /// Linux tcp_dsack_set: report [`seq`, `end`) as a duplicate
-    pub(super) fn dsack_set(&mut self, seq: u32, end: u32) {
+    pub(super) fn dsack_set(&mut self, seq: Seq, end: Seq) {
         if self.dsack_on() {
             self.dsack_count(seq);
             self.dsack = Dsack {
@@ -123,7 +123,7 @@ impl TcpCb {
     /// extend the block it touches and move it first, else start a new
     /// first block (forgetting the last when all four are in use). ACKs
     /// held back go first when more blocks changed than one reports
-    pub(super) fn sack_new_ofo_skb(&mut self, seq: u32, end: u32, out: &mut Out) {
+    pub(super) fn sack_new_ofo_skb(&mut self, seq: Seq, end: Seq, out: &mut Out) {
         /// Linux TCP_SACK_BLOCKS_EXPECTED
         const EXPECTED: usize = 2;
         let cur = usize::from(self.selective_acks.n);
@@ -164,7 +164,7 @@ impl TcpCb {
         let sp = &mut self.selective_acks;
         let mut i = 0;
         while i < usize::from(sp.n) {
-            if !before(nxt, sp.b[i].0) {
+            if nxt.after_eq(sp.b[i].0) {
                 sp.n -= 1;
                 sp.b.copy_within(i + 1..=usize::from(sp.n), i);
                 continue;
@@ -238,7 +238,7 @@ pub(super) struct SackState {
     pub first_sackt: Option<u64>,
     pub last_sackt: Option<u64>,
     /// Lowest never retransmitted seq SACKed in a hole (reordering)
-    pub reord: u32,
+    pub reord: Seq,
     /// Packets newly SACKed, or D-SACKed duplicates
     pub sack_delivered: u32,
     pub flag: u32,
@@ -247,7 +247,7 @@ pub(super) struct SackState {
     /// tp->first_tx_mstamp, rs->last_end_seq)
     pub prior_delivered: Option<u32>,
     first_tx_mstamp: u64,
-    last_end_seq: u32,
+    last_end_seq: Seq,
     /// RTTs of this ACK, us, -1 if none (Linux tcp_clean_rtx_queue's
     /// seq_rtt_us, sack_rtt_us, ca_rtt_us)
     pub seq_rtt_us: i64,
@@ -261,13 +261,13 @@ enum Shift {
     /// Not shifted, nothing to tag here (skb)
     Noop,
     /// Shifted into the skb before, at this seq (prev)
-    Moved(u32),
+    Moved(Seq),
 }
 
 /// Linux tcp_skb_sent_after: sent at `t1` (us, ending at `seq1`) after
 /// `t2` (`seq2`), the end deciding a tie
-pub(super) fn sent_after(t1: u64, t2: u64, seq1: u32, seq2: u32) -> bool {
-    t1 > t2 || (t1 == t2 && after(seq1, seq2))
+pub(super) fn sent_after(t1: u64, t2: u64, seq1: Seq, seq2: Seq) -> bool {
+    t1 > t2 || (t1 == t2 && seq1.after(seq2))
 }
 
 impl TcpCb {
@@ -277,18 +277,18 @@ impl TcpCb {
     }
 
     /// Linux tcp_advance_highest_sack: the skb after the one at `seq`
-    fn advance_highest_sack(&mut self, seq: u32) {
+    fn advance_highest_sack(&mut self, seq: Seq) {
         self.highest_sack = self.rtx_next(seq);
     }
 
     /// Linux tcp_dsack_seen: a D-SACK of [`start`, `end`); the
     /// duplicates it reports, 0 if dubious (wider than any window, or
     /// more than were ever retransmitted)
-    fn dsack_seen(&mut self, start: u32, end: u32, st: &mut SackState) -> u32 {
-        if !before(start, end) {
+    fn dsack_seen(&mut self, start: Seq, end: Seq, st: &mut SackState) -> u32 {
+        if start.after_eq(end) {
             return 0;
         }
-        let len = end.wrapping_sub(start);
+        let len = end.distance(start);
         if len > self.max_wnd {
             return 0;
         }
@@ -318,17 +318,17 @@ impl TcpCb {
     /// ACK, or inside the second block)?
     fn check_dsack(
         &mut self,
-        ack: u32,
-        sp: &[(u32, u32)],
-        prior_snd_una: u32,
+        ack: Seq,
+        sp: &[(Seq, Seq)],
+        prior_snd_una: Seq,
         st: &mut SackState,
     ) -> bool {
         let (s0, e0) = sp[0];
-        if before(s0, ack) {
+        if s0.before(ack) {
             self.net_stat(LINUX_MIB_TCPDSACKRECV);
         } else if sp.len() > 1 {
             let (s1, e1) = sp[1];
-            if after(e0, e1) || before(s0, s1) {
+            if e0.after(e1) || s0.before(s1) {
                 return false;
             }
             self.net_stat(LINUX_MIB_TCPDSACKOFORECV);
@@ -344,8 +344,8 @@ impl TcpCb {
         // A D-SACK for data already forgotten: dumb counting
         if let Some(um) = self.undo_marker
             && self.undo_retrans > 0
-            && !after(e0, prior_snd_una)
-            && after(e0, um)
+            && e0.before_eq(prior_snd_una)
+            && e0.after(um)
         {
             self.undo_retrans = (self.undo_retrans - dup as i32).max(0);
         }
@@ -354,47 +354,47 @@ impl TcpCb {
 
     /// Linux tcp_is_sackblock_valid: within SND.UNA..SND.NXT, or a
     /// D-SACK below SND.UNA back to undo_marker (max_window across it)
-    fn is_sackblock_valid(&self, is_dsack: bool, start: u32, end: u32) -> bool {
+    fn is_sackblock_valid(&self, is_dsack: bool, start: Seq, end: Seq) -> bool {
         let nxt = self.snd_max;
-        if after(end, nxt) || !before(start, end) || !before(start, nxt) {
+        if end.after(nxt) || start.after_eq(end) || start.after_eq(nxt) {
             return false;
         }
-        if after(start, self.snd_una) {
+        if start.after(self.snd_una) {
             return true;
         }
         let Some(um) = self.undo_marker.filter(|_| is_dsack) else {
             return false;
         };
-        if after(end, self.snd_una) {
+        if end.after(self.snd_una) {
             return false;
         }
-        if !before(start, um) {
+        if start.after_eq(um) {
             return true;
         }
-        if !after(end, um) {
+        if end.before_eq(um) {
             return false;
         }
-        !before(start, end.wrapping_sub(self.max_wnd))
+        start.after_eq(end - self.max_wnd)
     }
 
     /// Linux tcp_match_skb_to_sack: 1 if the skb at `seq` lies inside
     /// [`start`, `end`), after cutting an skb of several segments at a
     /// segment boundary so that one part does; 0 if not; -1 if the cut
     /// failed
-    fn match_skb_to_sack(&mut self, seq: u32, start: u32, end: u32) -> i32 {
+    fn match_skb_to_sack(&mut self, seq: Seq, start: Seq, end: Seq) -> i32 {
         let Some((sseq, send, pc, len, mss)) = self.rtx_with(seq, |s| {
             let t = s.tcp();
             (t.seq, t.end_seq, t.pcount(), s.len() as u32, t.gso_size())
         }) else {
             return 0;
         };
-        let mut in_sack = !after(start, sseq) && !before(end, send);
-        if pc > 1 && !in_sack && after(send, start) {
-            in_sack = !after(start, sseq);
+        let mut in_sack = start.before_eq(sseq) && end.after_eq(send);
+        if pc > 1 && !in_sack && send.after(start) {
+            in_sack = start.before_eq(sseq);
             let mut pkt_len = if !in_sack {
-                start.wrapping_sub(sseq).max(mss)
+                start.distance(sseq).max(mss)
             } else {
-                let l = end.wrapping_sub(sseq);
+                let l = end.distance(sseq);
                 if l < mss {
                     return -1;
                 }
@@ -425,8 +425,8 @@ impl TcpCb {
         &mut self,
         st: &mut SackState,
         mut sacked: u8,
-        start: u32,
-        end: u32,
+        start: Seq,
+        end: Seq,
         dup_sack: bool,
         pcount: u32,
         xmit: u64,
@@ -435,16 +435,16 @@ impl TcpCb {
         if dup_sack && sacked & tag::RETRANS != 0 {
             if let Some(um) = self.undo_marker
                 && self.undo_retrans > 0
-                && after(end, um)
+                && end.after(um)
             {
                 self.undo_retrans = (self.undo_retrans - pcount as i32).max(0);
             }
-            if sacked & tag::SACKED_ACKED != 0 && before(start, st.reord) {
+            if sacked & tag::SACKED_ACKED != 0 && start.before(st.reord) {
                 st.reord = start;
             }
         }
         // About to be dropped: cumulatively acked
-        if !after(end, self.snd_una) {
+        if end.before_eq(self.snd_una) {
             return sacked;
         }
         if sacked & tag::SACKED_ACKED == 0 {
@@ -459,10 +459,10 @@ impl TcpCb {
             } else {
                 if sacked & tag::RETRANS == 0 {
                     // Never retransmitted, in a hole: reordering
-                    if before(start, self.highest_sack_seq()) && before(start, st.reord) {
+                    if start.before(self.highest_sack_seq()) && start.before(st.reord) {
                         st.reord = start;
                     }
-                    if !after(end, self.high_seq) {
+                    if end.before_eq(self.high_seq) {
                         st.flag |= flag::ORIG_SACK_ACKED;
                     }
                     if st.first_sackt.is_none() {
@@ -490,7 +490,7 @@ impl TcpCb {
 
     /// Linux tcp_rate_skb_delivered (its prior_delivered part): the skb
     /// at `seq` was s/acked; a SACKed one counts once
-    pub(super) fn rate_skb_delivered(&mut self, st: &mut SackState, seq: u32) {
+    pub(super) fn rate_skb_delivered(&mut self, st: &mut SackState, seq: Seq) {
         let Some((t, tx)) = self.rtx_with(seq, |s| (s.tcp(), skb_mstamp_us(s))) else {
             return;
         };
@@ -518,8 +518,8 @@ impl TcpCb {
     #[expect(clippy::too_many_arguments)]
     fn shift(
         &mut self,
-        prev: u32,
-        skb: u32,
+        prev: Seq,
+        skb: Seq,
         st: &mut SackState,
         pcount: u32,
         len: u32,
@@ -539,23 +539,15 @@ impl TcpCb {
         // Linux tcp_shifted_skb: tag the range first (seq advancing
         // moves tcp_highest_sack_seq along when skb is highest_sack)
         let (t, tx) = self.rtx_with(skb, |s| (s.tcp(), skb_mstamp_us(s)))?;
-        self.sacktag_one(
-            st,
-            t.sacked,
-            t.seq,
-            t.seq.wrapping_add(len),
-            dup_sack,
-            pcount,
-            tx,
-        );
+        self.sacktag_one(st, t.sacked, t.seq, t.seq + len, dup_sack, pcount, tx);
         self.rate_skb_delivered(st, skb);
-        let mut c = self.rtx.cursor_floor_mut(|s| !after(s.tcp().seq, skb));
+        let mut c = self.rtx.cursor_floor_mut(|s| s.tcp().seq.before_eq(skb));
         let mut s = c.remove_current()?;
         let fin = s.tcp().has(flags::FIN);
         self.rtx_with(prev, |p| {
             p.set_truesize(p.truesize() + len as usize);
             let pt = p.tcp_mut();
-            pt.end_seq = pt.end_seq.wrapping_add(len);
+            pt.end_seq += len;
             pt.set_pcount(pt.pcount() + pcount);
             if pt.gso_size() == 0 {
                 pt.set_gso_size(mss);
@@ -563,7 +555,7 @@ impl TcpCb {
             pt.sacked |= t.sacked & tag::EVER_RETRANS;
         });
         s.set_truesize(s.truesize().saturating_sub(len as usize));
-        let new_seq = t.seq.wrapping_add(len);
+        let new_seq = t.seq + len;
         if !s.is_empty() {
             let st_ = s.tcp_mut();
             st_.seq = new_seq;
@@ -572,7 +564,7 @@ impl TcpCb {
                 st_.set_gso_size(0);
             }
             self.rtx
-                .insert_by(s, |a, b| before(a.tcp().seq, b.tcp().seq));
+                .insert_by(s, |a, b| a.tcp().seq.before(b.tcp().seq));
             self.sent_moved(new_seq);
             if self.highest_sack == Some(skb) {
                 self.highest_sack = Some(new_seq);
@@ -592,7 +584,7 @@ impl TcpCb {
             let pt = p.tcp_mut();
             pt.flags |= t.flags;
             if fin {
-                pt.end_seq = pt.end_seq.wrapping_add(1);
+                pt.end_seq += 1;
             }
         });
         if self.highest_sack == Some(skb) {
@@ -607,10 +599,10 @@ impl TcpCb {
     /// the SACKed skb before it, so the queue stays short
     fn shift_skb_data(
         &mut self,
-        skb: u32,
+        skb: Seq,
         st: &mut SackState,
-        start: u32,
-        end: u32,
+        start: Seq,
+        end: Seq,
         dup_sack: bool,
     ) -> Shift {
         let fallback = |c: &Self| {
@@ -625,11 +617,11 @@ impl TcpCb {
         if !dup_sack && t.sacked & (tag::LOST | tag::SACKED_RETRANS) == tag::SACKED_RETRANS {
             return fallback(self);
         }
-        if !after(t.end_seq, self.snd_una) {
+        if t.end_seq.before_eq(self.snd_una) {
             return fallback(self);
         }
         let prev = {
-            let mut c = self.rtx.cursor_floor_mut(|s| !after(s.tcp().seq, skb));
+            let mut c = self.rtx.cursor_floor_mut(|s| s.tcp().seq.before_eq(skb));
             c.move_prev();
             c.current().map(|p| {
                 (
@@ -646,7 +638,7 @@ impl TcpCb {
         if psacked & tag::TAGBITS != tag::SACKED_ACKED || pfin {
             return fallback(self);
         }
-        let in_sack = !after(start, t.seq) && !before(end, t.end_seq);
+        let in_sack = start.before_eq(t.seq) && end.after_eq(t.end_seq);
         let (len, pcount, mss);
         if in_sack {
             len = slen;
@@ -656,13 +648,13 @@ impl TcpCb {
                 return fallback(self);
             }
         } else {
-            if !after(t.end_seq, start) || t.pcount() <= 1 {
+            if t.end_seq.before_eq(start) || t.pcount() <= 1 {
                 return Shift::Noop;
             }
-            if after(start, t.seq) {
+            if start.after(t.seq) {
                 return fallback(self);
             }
-            let l = end.wrapping_sub(t.seq);
+            let l = end.distance(t.seq);
             mss = t.gso_size();
             if mss != pseglen {
                 return fallback(self);
@@ -678,7 +670,7 @@ impl TcpCb {
             }
         }
         // tcp_sacktag_one() won't SACK-tag ranges below snd_una
-        if !after(t.seq.wrapping_add(len), self.snd_una) {
+        if (t.seq + len).before_eq(self.snd_una) {
             return fallback(self);
         }
         match self.shift(prev, skb, st, pcount, len, mss, dup_sack) {
@@ -707,22 +699,22 @@ impl TcpCb {
     /// D-SACKed); the skb the walk stopped at
     fn sacktag_walk(
         &mut self,
-        mut skb: Option<u32>,
-        next_dup: Option<(u32, u32)>,
+        mut skb: Option<Seq>,
+        next_dup: Option<(Seq, Seq)>,
         st: &mut SackState,
-        start: u32,
-        end: u32,
+        start: Seq,
+        end: Seq,
         dup_in: bool,
-    ) -> Option<u32> {
+    ) -> Option<Seq> {
         while let Some(cur) = skb {
             let seq = self.rtx_with(cur, |s| s.tcp().seq)?;
-            if !before(seq, end) {
+            if seq.after_eq(end) {
                 break;
             }
             let mut in_sack = 0;
             let mut dup = dup_in;
             if let Some((ds, de)) = next_dup
-                && before(seq, de)
+                && seq.before(de)
             {
                 in_sack = self.match_skb_to_sack(cur, ds, de);
                 if in_sack > 0 {
@@ -752,7 +744,7 @@ impl TcpCb {
                 if sacked & tag::SACKED_ACKED != 0 {
                     self.sent_del(cur);
                 }
-                if !before(t.seq, self.highest_sack_seq()) {
+                if t.seq.after_eq(self.highest_sack_seq()) {
                     self.advance_highest_sack(cur);
                 }
             }
@@ -762,18 +754,18 @@ impl TcpCb {
     }
 
     /// Linux tcp_sacktag_bsearch: the skb holding `seq`
-    fn sacktag_bsearch(&mut self, seq: u32) -> Option<u32> {
-        let c = self.rtx.cursor_floor_mut(|s| !after(s.tcp().seq, seq));
+    fn sacktag_bsearch(&mut self, seq: Seq) -> Option<Seq> {
+        let c = self.rtx.cursor_floor_mut(|s| s.tcp().seq.before_eq(seq));
         c.current()
-            .filter(|s| before(seq, s.tcp().end_seq))
+            .filter(|s| seq.before(s.tcp().end_seq))
             .map(|s| s.tcp().seq)
     }
 
     /// Linux tcp_sacktag_skip: `skb` if it lies beyond `seq`, else the
     /// skb holding `seq`
-    fn sacktag_skip(&mut self, skb: Option<u32>, seq: u32) -> Option<u32> {
+    fn sacktag_skip(&mut self, skb: Option<Seq>, seq: Seq) -> Option<Seq> {
         if let Some(s) = skb
-            && after(s, seq)
+            && s.after(seq)
         {
             return skb;
         }
@@ -783,15 +775,15 @@ impl TcpCb {
     /// Linux tcp_maybe_skipping_dsack
     fn maybe_skipping_dsack(
         &mut self,
-        skb: Option<u32>,
-        next_dup: Option<(u32, u32)>,
+        skb: Option<Seq>,
+        next_dup: Option<(Seq, Seq)>,
         st: &mut SackState,
-        skip_to: u32,
-    ) -> Option<u32> {
+        skip_to: Seq,
+    ) -> Option<Seq> {
         let Some((ds, de)) = next_dup else {
             return skb;
         };
-        if before(ds, skip_to) {
+        if ds.before(skip_to) {
             let skb = self.sacktag_skip(skb, ds);
             return self.sacktag_walk(skb, None, st, ds, de, true);
         }
@@ -802,9 +794,9 @@ impl TcpCb {
     /// SACK blocks of an ACK of `ack`; the FLAG_* bits it sets
     pub(super) fn sacktag_write_queue(
         &mut self,
-        ack: u32,
-        blocks: &[(u32, u32)],
-        prior_snd_una: u32,
+        ack: Seq,
+        blocks: &[(Seq, Seq)],
+        prior_snd_una: Seq,
         st: &mut SackState,
     ) -> u32 {
         st.flag = 0;
@@ -814,13 +806,13 @@ impl TcpCb {
         }
         let found_dup = self.check_dsack(ack, blocks, prior_snd_una, st);
         // Too old an ACK (its SACK info may still be fresh otherwise)
-        if before(ack, prior_snd_una.wrapping_sub(self.max_wnd)) {
+        if ack.before(prior_snd_una - self.max_wnd) {
             return 0;
         }
         if self.packets_out == 0 {
             return st.flag;
         }
-        let mut sp = [(0u32, 0u32); NUM_SACKS];
+        let mut sp = [(Seq::ZERO, Seq::ZERO); NUM_SACKS];
         let mut used = 0;
         let mut first_idx: isize = 0;
         for (i, &(s, e)) in blocks.iter().enumerate() {
@@ -834,7 +826,7 @@ impl TcpCb {
                     }
                 } else {
                     // Old blocks of a reordered ACK are not counted
-                    if ack != self.snd_una && !after(e, self.snd_una) {
+                    if ack != self.snd_una && e.before_eq(self.snd_una) {
                         continue;
                     }
                     LINUX_MIB_TCPSACKDISCARD
@@ -846,7 +838,7 @@ impl TcpCb {
                 continue;
             }
             // Ignore very old stuff early
-            if !after(e, prior_snd_una) {
+            if e.before_eq(prior_snd_una) {
                 if i == 0 {
                     first_idx = -1;
                 }
@@ -858,7 +850,7 @@ impl TcpCb {
         // Order the blocks for an in-order walk of the queue
         for i in (1..used).rev() {
             for j in 0..i {
-                if after(sp[j].0, sp[j + 1].0) {
+                if sp[j].0.after(sp[j + 1].0) {
                     sp.swap(j, j + 1);
                     if j as isize == first_idx {
                         first_idx = j as isize + 1;
@@ -871,31 +863,31 @@ impl TcpCb {
             cache_n
         } else {
             let mut c = 0;
-            while c < cache_n && self.recv_sack_cache[c] == (0, 0) {
+            while c < cache_n && self.recv_sack_cache[c] == (Seq::ZERO, Seq::ZERO) {
                 c += 1;
             }
             c
         };
-        let mut skb: Option<u32> = None;
+        let mut skb: Option<Seq> = None;
         let mut i = 0;
         while i < used {
             let (start, end) = sp[i];
             let dup = found_dup && i as isize == first_idx;
             let next_dup = (found_dup && (i + 1) as isize == first_idx).then(|| sp[i + 1]);
             // Skip too early cached blocks
-            while cache < cache_n && !before(start, self.recv_sack_cache[cache].1) {
+            while cache < cache_n && start.after_eq(self.recv_sack_cache[cache].1) {
                 cache += 1;
             }
             let mut walk_from = None;
-            if cache < cache_n && !dup && after(end, self.recv_sack_cache[cache].0) {
+            if cache < cache_n && !dup && end.after(self.recv_sack_cache[cache].0) {
                 let (cs, ce) = self.recv_sack_cache[cache];
                 // Head to do?
-                if before(start, cs) {
+                if start.before(cs) {
                     skb = self.sacktag_skip(skb, start);
                     skb = self.sacktag_walk(skb, next_dup, st, start, cs, dup);
                 }
                 // Rest of the block already processed?
-                if !after(end, ce) {
+                if end.before_eq(ce) {
                     i += 1;
                     continue;
                 }
@@ -916,7 +908,7 @@ impl TcpCb {
                 }
             }
             if walk_from.is_none() {
-                if !before(start, self.highest_sack_seq()) {
+                if start.after_eq(self.highest_sack_seq()) {
                     skb = self.highest_sack;
                     if skb.is_none() {
                         break;
@@ -930,7 +922,7 @@ impl TcpCb {
         // The cache keeps this ACK's blocks, at its end
         let keep = cache_n - used;
         for c in &mut self.recv_sack_cache[..keep] {
-            *c = (0, 0);
+            *c = (Seq::ZERO, Seq::ZERO);
         }
         self.recv_sack_cache[keep..].copy_from_slice(&sp[..used]);
         if self.ca_state != CaState::Loss || self.undo_marker.is_some() {
@@ -951,42 +943,55 @@ mod tests {
         c
     }
 
+    fn blk(a: u32, b: u32) -> (Seq, Seq) {
+        (Seq::new(a), Seq::new(b))
+    }
+
     /// The newest block first; touching ones merge; at most four kept
     #[test]
     fn ofo_blocks() {
         let mut c = cb();
-        c.sack_new_ofo_skb(100, 200, &mut Out::default());
-        c.sack_new_ofo_skb(300, 400, &mut Out::default());
-        c.sack_new_ofo_skb(500, 600, &mut Out::default());
+        c.sack_new_ofo_skb(Seq::new(100), Seq::new(200), &mut Out::default());
+        c.sack_new_ofo_skb(Seq::new(300), Seq::new(400), &mut Out::default());
+        c.sack_new_ofo_skb(Seq::new(500), Seq::new(600), &mut Out::default());
         assert_eq!(
             c.selective_acks.blocks(),
-            &[(500, 600), (300, 400), (100, 200)]
+            &[blk(500, 600), blk(300, 400), blk(100, 200)]
         );
         // Extending an older block moves it first
-        c.sack_new_ofo_skb(400, 450, &mut Out::default());
+        c.sack_new_ofo_skb(Seq::new(400), Seq::new(450), &mut Out::default());
         assert_eq!(
             c.selective_acks.blocks(),
-            &[(300, 450), (500, 600), (100, 200)]
+            &[blk(300, 450), blk(500, 600), blk(100, 200)]
         );
         // Filling the gap merges two blocks
-        c.sack_new_ofo_skb(450, 500, &mut Out::default());
-        assert_eq!(c.selective_acks.blocks(), &[(300, 600), (100, 200)]);
+        c.sack_new_ofo_skb(Seq::new(450), Seq::new(500), &mut Out::default());
+        assert_eq!(c.selective_acks.blocks(), &[blk(300, 600), blk(100, 200)]);
         for k in 0..4 {
-            c.sack_new_ofo_skb(1000 + k * 100, 1050 + k * 100, &mut Out::default());
+            c.sack_new_ofo_skb(
+                Seq::new(1000 + k * 100),
+                Seq::new(1050 + k * 100),
+                &mut Out::default(),
+            );
         }
         assert_eq!(
             c.selective_acks.blocks(),
-            &[(1300, 1350), (1200, 1250), (1100, 1150), (1000, 1050)]
+            &[
+                blk(1300, 1350),
+                blk(1200, 1250),
+                blk(1100, 1150),
+                blk(1000, 1050)
+            ]
         );
         // With timestamps three fit; a D-SACK goes first
         assert_eq!(c.sack_blocks().blocks(), &c.selective_acks.b[..3]);
         c.dsack = Dsack {
             on: true,
-            blk: (5, 6),
+            blk: blk(5, 6),
         };
         assert_eq!(
             c.sack_blocks().blocks(),
-            &[(5, 6), (1300, 1350), (1200, 1250)]
+            &[blk(5, 6), blk(1300, 1350), blk(1200, 1250)]
         );
         c.ts_ok = false;
         assert_eq!(c.sack_blocks().n, 4);
@@ -995,9 +1000,9 @@ mod tests {
     #[test]
     fn dsack_extend_only_touching() {
         let mut d = Dsack::default();
-        assert!(d.extend(10, 20));
-        assert!(!d.extend(20, 30));
-        assert!(!d.extend(50, 60));
-        assert_eq!(d.blk, (10, 30));
+        assert!(d.extend(Seq::new(10), Seq::new(20)));
+        assert!(!d.extend(Seq::new(20), Seq::new(30)));
+        assert!(!d.extend(Seq::new(50), Seq::new(60)));
+        assert_eq!(d.blk, blk(10, 30));
     }
 }

@@ -15,7 +15,7 @@
 //! segments after a hole, then one ACK stands for many of them (SACK
 //! compression, at most a millisecond of them).
 
-use super::cb::{Out, TcpCb, TcpState};
+use super::cb::{Out, Seq, TcpCb, TcpState};
 use super::flags;
 use crate::net::mib::LINUX_MIB_TCPACKCOMPRESSED;
 
@@ -92,7 +92,7 @@ pub struct Dack {
     /// The duplicate ACKs sent at RCV.NXT `dup_nxt`, up to three (Linux
     /// dup_ack_counter, compressed_ack_rcv_nxt)
     pub dups: u8,
-    pub dup_nxt: u32,
+    pub dup_nxt: Seq,
 }
 
 impl Dack {
@@ -232,9 +232,9 @@ impl TcpCb {
         // would advance by at least what arrived (else the reader's
         // tcp_cleanup_rbuf sends the ACK when it makes room), or the
         // reader waits for more than there is (SO_RCVLOWAT)
-        let unacked = self.rcv_nxt.wrapping_sub(self.rcv_wup);
-        let last = self.rcv_adv.wrapping_sub(self.rcv_wup);
-        let short = (self.rcv_nxt.wrapping_sub(self.copied_seq) as i32) < self.opts.rcvlowat;
+        let unacked = self.rcv_nxt.distance(self.rcv_wup);
+        let last = self.rcv_adv.distance(self.rcv_wup);
+        let short = self.rcv_nxt.diff(self.copied_seq) < self.opts.rcvlowat;
         if (unacked > self.dack.rcv_mss && (short || self.window_now() >= last))
             || self.in_quickack()
         {

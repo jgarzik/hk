@@ -13,7 +13,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::cb::{Cfg, SegIn};
+use super::cb::{Cfg, SegIn, Seq};
 use super::output::Tuple;
 use super::req::ReqOpts;
 
@@ -110,20 +110,20 @@ fn check_syn_cookie(cookie: u32, t: &Tuple, sseq: u32, count: u32) -> u32 {
 
 /// Linux __cookie_v4_init_sequence: the ISN for the SYN `seq` on `t`
 /// (local, remote) and the MSS, rounded down to the table's
-pub fn init_sequence(t: &Tuple, seq: u32, mss: u16, now: u64) -> (u32, u16) {
+pub fn init_sequence(t: &Tuple, seq: Seq, mss: u16, now: u64) -> (Seq, u16) {
     let i = (1..MSSTAB.len())
         .rev()
         .find(|&i| mss >= MSSTAB[i])
         .unwrap_or(0);
-    let isn = secure_syn_cookie(t, seq, i as u32, cookie_time(now));
-    (isn, MSSTAB[i])
+    let isn = secure_syn_cookie(t, seq.raw(), i as u32, cookie_time(now));
+    (Seq::new(isn), MSSTAB[i])
 }
 
 /// Linux __cookie_v4_check: the MSS of a valid cookie in the ACK
 /// (`seq`, `ack`) on `t`, else 0
-pub fn check(t: &Tuple, seq: u32, ack: u32, now: u64) -> u16 {
-    let cookie = ack.wrapping_sub(1);
-    let i = check_syn_cookie(cookie, t, seq.wrapping_sub(1), cookie_time(now));
+pub fn check(t: &Tuple, seq: Seq, ack: Seq, now: u64) -> u16 {
+    let cookie = (ack - 1).raw();
+    let i = check_syn_cookie(cookie, t, (seq - 1).raw(), cookie_time(now));
     MSSTAB.get(i as usize).copied().unwrap_or(0)
 }
 
@@ -235,19 +235,19 @@ mod tests {
             (1000, 536),
             (100, 536),
         ] {
-            let (isn, m) = init_sequence(&t, 5000, mss, now);
+            let (isn, m) = init_sequence(&t, Seq::new(5000), mss, now);
             assert_eq!(m, want);
-            assert_eq!(check(&t, 5001, isn.wrapping_add(1), now), want);
+            assert_eq!(check(&t, Seq::new(5001), isn + 1, now), want);
             // Another tuple's ACK: no
             let mut o = t;
             o.rport += 1;
-            assert_eq!(check(&o, 5001, isn.wrapping_add(1), now), 0);
+            assert_eq!(check(&o, Seq::new(5001), isn + 1, now), 0);
         }
-        let (isn, _) = init_sequence(&t, 5000, 1460, now);
+        let (isn, _) = init_sequence(&t, Seq::new(5000), 1460, now);
         // The next period still accepts it; two periods later not
         let p = SYNCOOKIE_PERIOD;
-        assert_eq!(check(&t, 5001, isn.wrapping_add(1), now + p), 1460);
-        assert_eq!(check(&t, 5001, isn.wrapping_add(1), now + 2 * p + p), 0);
+        assert_eq!(check(&t, Seq::new(5001), isn + 1, now + p), 1460);
+        assert_eq!(check(&t, Seq::new(5001), isn + 1, now + 2 * p + p), 0);
     }
 
     /// The SYN-ACK's TSval carries the options in its low six bits and

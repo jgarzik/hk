@@ -24,7 +24,7 @@ use alloc::boxed::Box;
 
 use super::ack::DELACK_MAX;
 use super::cb::{
-    Foc, Out, RTO_MIN, Seg, SegIn, TcpCb, TcpState, Tmr, TxErr, after, before, flags, skb_mstamp_us,
+    Foc, Out, RTO_MIN, Seg, SegIn, Seq, TcpCb, TcpState, Tmr, TxErr, flags, skb_mstamp_us,
 };
 use super::recovery::{CaState, tag, tso_segs};
 use crate::mm::alloc::page_alloc::Gfp;
@@ -111,7 +111,7 @@ fn fragment(skb: &mut SkBuff, at: usize, gfp: Gfp) -> Option<Box<SkBuff>> {
     skb.set_truesize(skb.truesize().saturating_sub(rest));
     n.set_tcp(skb.tcp());
     n.tstamp = skb.tstamp;
-    n.tcp_mut().seq = skb.tcp().seq.wrapping_add(at as u32);
+    n.tcp_mut().seq = skb.tcp().seq + at as u32;
     skb.tcp_mut().end_seq = n.tcp().seq;
     skb.tcp_mut().flags &= !(flags::FIN | flags::PSH);
     Some(n)
@@ -175,7 +175,7 @@ impl TcpCb {
 
     /// The copy last sent of the queued skb at `seq` has not left this
     /// host: no reason to send it again (Linux skb_still_in_host_queue)
-    pub(super) fn in_host_queue(&mut self, seq: u32, out: &Out) -> bool {
+    pub(super) fn in_host_queue(&mut self, seq: Seq, out: &Out) -> bool {
         let busy = self.rtx_with(seq, |s| out.throttled(|_| s.fclone_busy()));
         let busy = busy.unwrap_or(false);
         if busy {
@@ -264,38 +264,46 @@ impl TcpCb {
     /// Send a SYN (SYN_SENT) or SYN-ACK (the peer's SYN received:
     /// SYN_RECEIVED, or FIN_WAIT_1 after a close there) with our options
     pub(super) fn syn_seg(&mut self, out: &mut Out) -> Result<(), TxErr> {
+        self.syn_seg_foc(None, out)
+    }
+
+    /// Send a SYN or SYN-ACK carrying an optional one-shot Fast Open
+    /// cookie option (first SYN or SYN-ACK only; retries pass `None`).
+    pub(super) fn syn_seg_foc(&mut self, foc: Option<Foc>, out: &mut Out) -> Result<(), TxErr> {
         let synack = self.state != TcpState::SynSent;
-        self.syn_mstamp = self.tcp_mstamp;
+        self.handshake.syn_mstamp = self.tcp_mstamp;
+        let foc = if synack {
+            foc
+        } else {
+            let mut opt = foc;
+            self.take_active_foc(&mut opt)
+        };
         // TS.Recent of a SYN: 0 but for a reused TIME_WAIT entry's
         let ts = self.ts_ok.then(|| (self.tsval(), self.ts_recent));
         let h = Seg {
             seq: self.iss,
-            ack: if synack { self.rcv_nxt } else { 0 },
+            ack: if synack { self.rcv_nxt } else { Seq::ZERO },
             flags: flags::SYN | if synack { flags::ACK } else { 0 },
             wnd: self.syn_window(),
             mss: Some(self.adv_mss.min(u32::from(u16::MAX)) as u16),
             ws: self.wscale_ok.then_some(self.rcv_wscale),
             ts,
             sack_perm: self.sack_ok != 0,
-            foc: self.syn_option(synack),
+            foc,
             ..Default::default()
         };
-        if synack && self.passive {
+        if synack && self.handshake.is_passive() {
             // A request's: Linux tcp_v4_send_synack
             return out.ctl(h);
         }
         self.tx_ctl(h, out)
     }
 
-    /// The Fast Open option of the first SYN or SYN-ACK; a SYN's marks
-    /// the connection a Fast Open one (Linux tcp_syn_options)
-    fn syn_option(&mut self, synack: bool) -> Option<Foc> {
-        if synack {
-            return self.synack_foc.take();
-        }
-        let f = self.syn_foc.take()?;
-        self.syn_fastopen = true;
-        self.syn_fastopen_exp = f.exp;
+    /// Consume the active SYN's Fast Open option and record its format in
+    /// `self.handshake` (Linux tcp_syn_options).
+    fn take_active_foc(&mut self, foc: &mut Option<Foc>) -> Option<Foc> {
+        let f = foc.take()?;
+        self.handshake.mark_active_fastopen_opt(f.exp);
         Some(f)
     }
 
@@ -303,7 +311,7 @@ impl TcpCb {
     /// the write queue and the cookie; the data then sits on the
     /// retransmit queue as sent at ISS + 1 (ACK|PSH), TCPOrigDataSent.
     /// False if it was not sent (the plain SYN follows)
-    pub(super) fn syn_data_send(&mut self, out: &mut Out) -> bool {
+    pub(super) fn syn_data_send(&mut self, syn_foc: &mut Option<Foc>, out: &mut Out) -> bool {
         let Some(mut skb) = self.wq.pop_front() else {
             return false;
         };
@@ -312,7 +320,7 @@ impl TcpCb {
             self.wq.push_front(skb);
             return false;
         };
-        self.syn_mstamp = self.tcp_mstamp;
+        self.handshake.syn_mstamp = self.tcp_mstamp;
         let mut h = Seg {
             seq: self.iss,
             flags: flags::SYN,
@@ -321,7 +329,7 @@ impl TcpCb {
             ws: self.wscale_ok.then_some(self.rcv_wscale),
             ts: self.ts_ok.then(|| (self.tsval(), self.ts_recent)),
             sack_perm: self.sack_ok != 0,
-            foc: self.syn_option(false),
+            foc: self.take_active_foc(syn_foc),
             ..Default::default()
         };
         h.set_len(len);
@@ -339,12 +347,14 @@ impl TcpCb {
         skb.tstamp = self.tcp_clock_cache as i64;
         self.packets_out += 1;
         self.rtx
-            .insert_by(skb, |a, b| before(a.tcp().seq, b.tcp().seq));
+            .insert_by(skb, |a, b| a.tcp().seq.before(b.tcp().seq));
         self.sent_move_tail(self.snd_nxt);
-        let next = self.snd_nxt.wrapping_add(len);
+        let next = self.snd_nxt + len;
         self.snd_nxt = next;
         self.snd_max = next;
-        self.syn_data = len > 0;
+        if len > 0 {
+            self.handshake.mark_active_syn_data();
+        }
         self.stats.bytes_sent += u64::from(len);
         self.stats.segs_out = self.stats.segs_out.wrapping_add(1);
         self.stats.data_segs_out = self.stats.data_segs_out.wrapping_add(1);
@@ -357,11 +367,12 @@ impl TcpCb {
     /// tcp_rtx_synack)
     pub(super) fn syn_rtx(&mut self, out: &mut Out) -> Result<(), TxErr> {
         let r = self.syn_seg(out);
-        if r.is_ok() || !self.passive {
+        let passive = self.handshake.is_passive();
+        if r.is_ok() || !passive {
             self.tcp_stat(TCP_MIB_RETRANSSEGS);
             self.net_stat(LINUX_MIB_TCPSYNRETRANS);
         }
-        if r.is_err() && !self.passive {
+        if r.is_err() && !passive {
             self.net_stat(LINUX_MIB_TCPRETRANSFAIL);
         }
         r
@@ -370,7 +381,7 @@ impl TcpCb {
     /// The header of a segment of this connection at `seq` with flags
     /// `fl` and `len` payload bytes, `segs` packets on the wire: ACK
     /// field, window, timestamp; an ACK going out settles what was owed
-    fn hdr(&mut self, seq: u32, fl: u8, len: u32, segs: u32) -> Seg {
+    fn hdr(&mut self, seq: Seq, fl: u8, len: u32, segs: u32) -> Seg {
         let wnd = if fl & flags::ACK != 0 {
             self.select_window()
         } else {
@@ -391,8 +402,8 @@ impl TcpCb {
         }
         // Linux __tcp_transmit_skb: OutSegs leaves out retransmissions
         // (hk's SND.MAX is Linux's snd_nxt)
-        let end = seq.wrapping_add(len + u32::from(fl & flags::FIN != 0));
-        if after(end, self.snd_max) || end == seq {
+        let end = seq + (len + u32::from(fl & flags::FIN != 0));
+        if end.after(self.snd_max) || end == seq {
             self.tcp_add(TCP_MIB_OUTSEGS, u64::from(segs));
         }
         self.stats.segs_out = self.stats.segs_out.wrapping_add(segs);
@@ -400,10 +411,10 @@ impl TcpCb {
             self.stats.data_segs_out = self.stats.data_segs_out.wrapping_add(segs);
             self.stats.bytes_sent += u64::from(len);
         }
-        let (fl, urg_ptr) = if self.snd_una != self.snd_up && before(seq, self.snd_up) {
-            if before(self.snd_up, seq.wrapping_add(0x10000)) {
-                (fl | flags::URG, self.snd_up.wrapping_sub(seq) as u16)
-            } else if after(seq.wrapping_add(0xFFFF), self.snd_nxt) {
+        let (fl, urg_ptr) = if self.snd_una != self.snd_up && seq.before(self.snd_up) {
+            if self.snd_up.before(seq + 0x10000) {
+                (fl | flags::URG, self.snd_up.distance(seq) as u16)
+            } else if (seq + 0xFFFF).after(self.snd_nxt) {
                 (fl | flags::URG, 0xFFFF)
             } else {
                 (fl, 0)
@@ -416,7 +427,7 @@ impl TcpCb {
             ack: if fl & flags::ACK != 0 {
                 self.rcv_nxt
             } else {
-                0
+                Seq::ZERO
             },
             flags: fl,
             wnd,
@@ -444,7 +455,7 @@ impl TcpCb {
 
     /// Send `skb`'s payload (a queued skb) at `seq` with flags `fl`
     /// (Linux tcp_transmit_skb on a clone)
-    fn transmit(&mut self, skb: &mut SkBuff, seq: u32, fl: u8, out: &mut Out) -> Result<(), TxErr> {
+    fn transmit(&mut self, skb: &mut SkBuff, seq: Seq, fl: u8, out: &mut Out) -> Result<(), TxErr> {
         let c = skb.tx_clone(out.gfp).ok_or(TxErr::Failed)?;
         self.send_clone(c, &skb.tcp(), seq, fl, out)
     }
@@ -453,7 +464,7 @@ impl TcpCb {
     /// tcp_send_ack, tcp_xmit_probe_skb). Without memory an owed ACK
     /// waits for the delayed ACK timer (Linux __tcp_send_ack:
     /// inet_csk_schedule_ack + TCP_DELACK_MAX)
-    fn send_ctl(&mut self, seq: u32, fl: u8, out: &mut Out) -> Result<(), TxErr> {
+    fn send_ctl(&mut self, seq: Seq, fl: u8, out: &mut Out) -> Result<(), TxErr> {
         let Some(mut skb) = SkBuff::alloc_tx(0, out.gfp) else {
             self.dack.pending = true;
             self.dack.at = Some(self.clock + DELACK_MAX);
@@ -465,7 +476,7 @@ impl TcpCb {
 
     /// Our FIN was sent and acknowledged
     pub(super) fn fin_acked(&self) -> bool {
-        self.fin_queued && self.snd_una == self.write_seq.wrapping_add(1)
+        self.fin_queued && self.snd_una == self.write_seq + 1
     }
 
     /// States that may send data or FIN
@@ -477,7 +488,7 @@ impl TcpCb {
                 | TcpState::FinWait1
                 | TcpState::Closing
                 | TcpState::LastAck
-        ) || (self.state == TcpState::SynReceived && self.tfo)
+        ) || (self.state == TcpState::SynReceived && self.handshake.is_passive_tfo())
     }
 
     /// Send the new data the peer's window and the congestion window
@@ -533,7 +544,7 @@ impl TcpCb {
 
     /// Data or a FIN not sent yet (Linux tcp_send_head)
     pub(super) fn send_head(&self) -> bool {
-        self.snd_nxt != self.write_seq.wrapping_add(u32::from(self.fin_queued))
+        self.snd_nxt != self.write_seq + u32::from(self.fin_queued)
     }
 
     pub(super) fn xmit(&mut self, now: u64, push: Push, out: &mut Out) {
@@ -606,9 +617,9 @@ impl TcpCb {
     /// The bytes the peer's window leaves from SND.NXT (Linux
     /// tcp_wnd_end - seq)
     fn window(&self) -> u32 {
-        let end = self.snd_una.wrapping_add(self.snd_wnd);
-        if after(end, self.snd_nxt) {
-            end.wrapping_sub(self.snd_nxt)
+        let end = self.snd_una + self.snd_wnd;
+        if end.after(self.snd_nxt) {
+            end.distance(self.snd_nxt)
         } else {
             0
         }
@@ -625,8 +636,8 @@ impl TcpCb {
         }
         !self.opts.nodelay
             && self.snd_nxt != self.snd_una
-            && after(self.snd_sml, self.snd_una)
-            && !after(self.snd_sml, self.snd_nxt)
+            && self.snd_sml.after(self.snd_una)
+            && self.snd_sml.before_eq(self.snd_nxt)
     }
 
     /// How much of the `len` bytes at the write queue's head go out now:
@@ -703,11 +714,11 @@ impl TcpCb {
         deferred: &mut bool,
         out: &mut Out,
     ) -> Result<Option<bool>, TxErr> {
-        if after(self.snd_nxt, self.write_seq) {
+        if self.snd_nxt.after(self.write_seq) {
             // FIN already sent
             return Ok(None);
         }
-        let avail = self.write_seq.wrapping_sub(self.snd_nxt);
+        let avail = self.write_seq.distance(self.snd_nxt);
         let mss = self.cur_mss();
         let len = self.wq.front().map_or(0, |s| s.len() as u32);
         let tail = len == avail;
@@ -720,7 +731,7 @@ impl TcpCb {
         let cut = push == Push::Force && n + 1 > self.window();
         let fin = last.1 && n == avail && !cut;
         let mut fl = flags::ACK;
-        if n > 0 && seq.wrapping_add(n) == self.write_seq {
+        if n > 0 && seq + n == self.write_seq {
             fl |= flags::PSH;
         }
         if fin {
@@ -731,7 +742,7 @@ impl TcpCb {
         if !self.send_new(n, mss, fl, out)? {
             return Ok(None);
         }
-        let next = seq.wrapping_add(n + u32::from(fin));
+        let next = seq + (n + u32::from(fin));
         let (segs, _) = tso_segs(n as usize, mss);
         // Linux tcp_minshall_update
         if n < segs * mss {
@@ -796,7 +807,7 @@ impl TcpCb {
         let t = skb.tcp_mut();
         t.flags |= fl;
         if fl & flags::FIN != 0 {
-            t.end_seq = t.end_seq.wrapping_add(1);
+            t.end_seq += 1;
         }
         t.sacked = 0;
         // Linux tcp_rate_skb_sent
@@ -810,7 +821,7 @@ impl TcpCb {
             self.wmem_queued += skb.truesize();
         }
         self.rtx
-            .insert_by(skb, |a, b| before(a.tcp().seq, b.tcp().seq));
+            .insert_by(skb, |a, b| a.tcp().seq.before(b.tcp().seq));
         self.sent_move_tail(seq);
         Ok(())
     }
@@ -826,13 +837,13 @@ impl TcpCb {
         skb.tcp_mut().set_pcount(1);
         skb.tcp_mut().set_gso_size(0);
         self.send_queued(skb, false, flags::ACK, out)?;
-        self.new_data_sent(self.snd_nxt.wrapping_add(size), 1);
+        self.new_data_sent(self.snd_nxt + size, 1);
         Ok(())
     }
 
     /// `segs` packets of new data went out, up to `next` (Linux
     /// tcp_event_new_data_sent)
-    fn new_data_sent(&mut self, next: u32, segs: u32) {
+    fn new_data_sent(&mut self, next: Seq, segs: u32) {
         self.net_add(LINUX_MIB_TCPORIGDATASENT, u64::from(segs));
         // Linux tcp_write_xmit: new data sent while reducing counts in PRR
         if self.in_cwnd_reduction() {
@@ -858,7 +869,7 @@ impl TcpCb {
         &mut self,
         mut c: Box<SkBuff>,
         t: &TcpSkbCb,
-        seq: u32,
+        seq: Seq,
         fl: u8,
         out: &mut Out,
     ) -> Result<(), TxErr> {
@@ -882,10 +893,10 @@ impl TcpCb {
     /// tcp_acceptable_seq): SND.NXT, or the window's end when the peer
     /// shrank it below by more than the window scale's rounding, so it
     /// is not dropped as out of window
-    pub(super) fn acceptable_seq(&self) -> u32 {
-        let end = self.snd_una.wrapping_add(self.snd_wnd);
-        let over = self.snd_nxt.wrapping_sub(end);
-        if !before(end, self.snd_nxt) || (self.wscale_ok && over < 1 << self.snd_wscale) {
+    pub(super) fn acceptable_seq(&self) -> Seq {
+        let end = self.snd_una + self.snd_wnd;
+        let over = self.snd_nxt.distance(end);
+        if end.after_eq(self.snd_nxt) || (self.wscale_ok && over < 1 << self.snd_wscale) {
             self.snd_nxt
         } else {
             end
@@ -896,7 +907,7 @@ impl TcpCb {
     /// TCP_FRAG_IN_RTX_QUEUE): the rest keeps its tags and send time,
     /// both are segmented at `mss` and the packet counts follow; false
     /// without memory
-    pub(super) fn rtx_fragment(&mut self, seq: u32, len: usize, mss: u32) -> bool {
+    pub(super) fn rtx_fragment(&mut self, seq: Seq, len: usize, mss: u32) -> bool {
         let gfp = Gfp::ATOMIC;
         let Some(Some((mut rest, old, p1, tags))) = self.rtx_with(seq, |s| {
             let old = s.tcp().pcount();
@@ -912,13 +923,13 @@ impl TcpCb {
         rest.tcp_mut().set_pcount(p2);
         rest.tcp_mut().set_gso_size(g2);
         let diff = old as i32 - p1 as i32 - p2 as i32;
-        if diff != 0 && !before(self.snd_max, rest.tcp().end_seq) {
+        if diff != 0 && self.snd_max.after_eq(rest.tcp().end_seq) {
             self.adjust_pcount(tags, diff);
         }
         self.wmem_queued += HEAD_TRUESIZE;
         let cut = rest.tcp().seq;
         self.rtx
-            .insert_by(rest, |a, b| before(a.tcp().seq, b.tcp().seq));
+            .insert_by(rest, |a, b| a.tcp().seq.before(b.tcp().seq));
         self.sent_add_after(seq, cut);
         true
     }
@@ -929,7 +940,7 @@ impl TcpCb {
     /// segments is segmented again; returns the packets it no longer
     /// counts (its caller accounts for them), None without memory
     /// (skb_unclone: a copy on its way shares the fragments)
-    pub(super) fn rtx_trim_head(&mut self, seq: u32, n: usize) -> Option<u32> {
+    pub(super) fn rtx_trim_head(&mut self, seq: Seq, n: usize) -> Option<u32> {
         let (new, diff, k) = self.rtx_with(seq, |s| {
             let k = n.min(s.len());
             if !s.eat(k) {
@@ -943,7 +954,7 @@ impl TcpCb {
                 s.tcp_mut().set_gso_size(g);
             }
             let t = s.tcp_mut();
-            t.seq = t.seq.wrapping_add(k as u32);
+            t.seq += k as u32;
             Some((t.seq, old - t.pcount(), k))
         })??;
         self.wmem_queued = self.wmem_queued.saturating_sub(k);
@@ -961,8 +972,8 @@ impl TcpCb {
     /// tcp_collapse_retrans): its data with their truesize (skb_shift),
     /// FIN and PSH move over and it goes, one packet less out; false if
     /// it cannot take its fragments
-    fn collapse_retrans(&mut self, seq: u32) -> bool {
-        let mut c = self.rtx.cursor_floor_mut(|s| !after(s.tcp().seq, seq));
+    fn collapse_retrans(&mut self, seq: Seq) -> bool {
+        let mut c = self.rtx.cursor_floor_mut(|s| s.tcp().seq.before_eq(seq));
         c.move_next();
         let Some(mut next) = c.remove_current() else {
             return false;
@@ -973,7 +984,7 @@ impl TcpCb {
         next.set_bytes(d);
         if !moved {
             self.rtx
-                .insert_by(next, |a, b| before(a.tcp().seq, b.tcp().seq));
+                .insert_by(next, |a, b| a.tcp().seq.before(b.tcp().seq));
             return false;
         }
         let nt = next.tcp();
@@ -1001,13 +1012,13 @@ impl TcpCb {
     /// `space` bytes and the peer's window (Linux
     /// tcp_retrans_try_collapse with tcp_can_collapse: one segment, not
     /// SACKed; nothing goes after a FIN)
-    fn retrans_try_collapse(&mut self, seq: u32, space: i64) {
+    fn retrans_try_collapse(&mut self, seq: Seq, space: i64) {
         let can = |s: &SkBuff| s.tcp().pcount() <= 1 && s.tcp().sacked & tag::SACKED_ACKED == 0;
         let Some(len) = self.rtx_with(seq, |s| s.len()) else {
             return;
         };
         let mut space = space - len as i64;
-        let wnd_end = self.snd_una.wrapping_add(self.snd_wnd);
+        let wnd_end = self.snd_una + self.snd_wnd;
         loop {
             if self.rtx_with(seq, |s| can(s) && !s.tcp().has(flags::FIN)) != Some(true) {
                 return;
@@ -1024,7 +1035,7 @@ impl TcpCb {
                 return;
             }
             space -= nlen as i64;
-            if space < 0 || after(nend, wnd_end) || !self.collapse_retrans(seq) {
+            if space < 0 || nend.after(wnd_end) || !self.collapse_retrans(seq) {
                 return;
             }
         }
@@ -1037,10 +1048,10 @@ impl TcpCb {
     /// the seq it went out at
     pub(super) fn retransmit_raw(
         &mut self,
-        seq: u32,
+        seq: Seq,
         segs: u32,
         out: &mut Out,
-    ) -> Result<u32, TxErr> {
+    ) -> Result<Seq, TxErr> {
         const NO: TxErr = TxErr::Failed;
         // "Inconclusive MTU probe"
         self.mtup.probe = None;
@@ -1050,17 +1061,17 @@ impl TcpCb {
         let mut seq = seq;
         let range = self.rtx_with(seq, |s| (s.tcp().seq, s.tcp().end_seq));
         let (start, end) = range.ok_or(NO)?;
-        if before(start, self.snd_una) {
-            if before(end, self.snd_una) {
+        if start.before(self.snd_una) {
+            if end.before(self.snd_una) {
                 return Err(NO);
             }
-            self.rtx_trim_head(seq, self.snd_una.wrapping_sub(start) as usize)
+            self.rtx_trim_head(seq, self.snd_una.distance(start) as usize)
                 .ok_or(NO)?;
             seq = self.snd_una;
         }
         let cur_mss = self.cur_mss();
-        let wnd_end = self.snd_una.wrapping_add(self.snd_wnd);
-        let mut avail = i64::from(wnd_end.wrapping_sub(seq) as i32);
+        let wnd_end = self.snd_una + self.snd_wnd;
+        let mut avail = i64::from(wnd_end.diff(seq));
         if avail <= 0 {
             if seq != self.snd_una {
                 return Err(NO);
@@ -1136,11 +1147,11 @@ impl TcpCb {
     /// counts towards undo. Returns the seq it went out at.
     pub(super) fn retransmit_skb(
         &mut self,
-        seq: u32,
+        seq: Seq,
         segs: u32,
         now: u64,
         out: &mut Out,
-    ) -> Result<u32, TxErr> {
+    ) -> Result<Seq, TxErr> {
         let segs = if self.snd_una != self.snd_up { 1 } else { segs };
         let r = self.retransmit_raw(seq, segs, out);
         let at = r.unwrap_or(seq);
@@ -1171,14 +1182,14 @@ impl TcpCb {
     /// Linux tcp_xmit_retransmit_queue: resend what is marked lost and
     /// not retransmitted yet, oldest first, while the window allows
     pub(super) fn xmit_retransmit_queue(&mut self, out: &mut Out) {
-        if self.packets_out == 0 || self.syn_unacked {
+        if self.packets_out == 0 || self.handshake.syn_unacked {
             return;
         }
         let now = self.clock;
         let head = self.rtx_head();
         let start = match self.rtx_hint {
             Some(h) => {
-                let c = self.rtx.cursor_floor_mut(|s| !after(s.tcp().seq, h));
+                let c = self.rtx.cursor_floor_mut(|s| s.tcp().seq.before_eq(h));
                 c.current().map(|s| s.tcp().seq).or(head)
             }
             None => head,
@@ -1245,7 +1256,7 @@ impl TcpCb {
     /// TCPKeepAlive)
     fn send_probe(&mut self, mib: usize, out: &mut Out) -> Result<(), TxErr> {
         self.net_stat(mib);
-        self.send_ctl(self.snd_una.wrapping_sub(1), flags::ACK, out)
+        self.send_ctl(self.snd_una - 1, flags::ACK, out)
     }
 
     /// Make the peer answer: one segment of what waits if the window
@@ -1292,8 +1303,8 @@ pub fn reset_for(s: &SegIn) -> Option<Seg> {
         }
     } else {
         Seg {
-            seq: 0,
-            ack: s.seq.wrapping_add(s.seq_len()),
+            seq: Seq::ZERO,
+            ack: s.seq + s.seq_len(),
             flags: flags::RST | flags::ACK,
             ..Default::default()
         }
@@ -1522,8 +1533,8 @@ pub fn parse(b: &[u8]) -> Option<(Seg, usize)> {
     let be16 = |i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
     let be32 = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
     let mut s = Seg {
-        seq: be32(4),
-        ack: be32(8),
+        seq: Seq::new(be32(4)),
+        ack: Seq::new(be32(8)),
         flags: b[13] & 0x3f,
         wnd: be16(14),
         urg_ptr: be16(18),
@@ -1582,7 +1593,7 @@ fn parse_opts(mut o: &[u8], s: &mut Seg) {
                         for c in o[2..l].as_chunks::<8>().0 {
                             let be =
                                 |i: usize| u32::from_be_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
-                            if !s.sack.push((be(0), be(4))) {
+                            if !s.sack.push((Seq::new(be(0)), Seq::new(be(4)))) {
                                 break;
                             }
                         }
@@ -1654,7 +1665,7 @@ mod tests {
     #[test]
     fn syn_options_on_wire() {
         let seg = Seg {
-            seq: 1,
+            seq: Seq::new(1),
             flags: flags::SYN,
             wnd: 65535,
             mss: Some(1460),
@@ -1686,7 +1697,7 @@ mod tests {
     fn sack_options_on_wire() {
         let t = Tuple::default();
         let mut seg = Seg {
-            seq: 1,
+            seq: Seq::new(1),
             flags: flags::SYN,
             mss: Some(1460),
             ws: Some(7),
@@ -1710,19 +1721,25 @@ mod tests {
         );
         assert!(parse(skb.data()).unwrap().0.sack_perm);
         let mut a = Seg {
-            seq: 9,
+            seq: Seq::new(9),
             flags: flags::ACK,
             ts: Some((1, 2)),
             ..Default::default()
         };
-        a.sack.push((100, 200));
-        a.sack.push((300, 400));
+        a.sack.push((Seq::new(100), Seq::new(200)));
+        a.sack.push((Seq::new(300), Seq::new(400)));
         let skb = build(&a, &t, Gfp::KERNEL).unwrap();
         let b = skb.data();
         assert_eq!(b.len(), 20 + 12 + 4 + 16);
         assert_eq!(&b[32..36], &[1, 1, 5, 18]);
         let (s, _) = parse(b).unwrap();
-        assert_eq!(s.sack.blocks(), &[(100, 200), (300, 400)]);
+        assert_eq!(
+            s.sack.blocks(),
+            &[
+                (Seq::new(100), Seq::new(200)),
+                (Seq::new(300), Seq::new(400))
+            ]
+        );
         assert!(!s.sack_perm);
     }
 
@@ -1732,7 +1749,7 @@ mod tests {
         let mut o = alloc::vec![1, 1, 5, 10];
         o.extend_from_slice(&blk(7));
         o.extend_from_slice(&blk(9));
-        assert_eq!(opts(&o, false).sack.blocks(), &[(7, 9)]);
+        assert_eq!(opts(&o, false).sack.blocks(), &[(Seq::new(7), Seq::new(9))]);
         // A length that is not a whole number of blocks is ignored
         let mut bad = alloc::vec![5, 9];
         bad.extend_from_slice(&[0; 7]);
@@ -1745,20 +1762,23 @@ mod tests {
     #[test]
     fn reset_rules() {
         let mut s = Seg {
-            seq: 100,
-            ack: 7,
+            seq: Seq::new(100),
+            ack: Seq::new(7),
             flags: flags::SYN,
             ..Default::default()
         };
         s.set_len(3);
         let r = reset_for(&s).unwrap();
-        assert_eq!((r.seq, r.ack, r.flags), (0, 104, flags::RST | flags::ACK));
+        assert_eq!(
+            (r.seq, r.ack, r.flags),
+            (Seq::ZERO, Seq::new(104), flags::RST | flags::ACK)
+        );
         let a = Seg {
             flags: flags::ACK,
             ..s
         };
         let r = reset_for(&a).unwrap();
-        assert_eq!((r.seq, r.flags), (7, flags::RST));
+        assert_eq!((r.seq, r.flags), (Seq::new(7), flags::RST));
         let rst = Seg {
             flags: flags::RST,
             ..s
@@ -1780,18 +1800,18 @@ mod tests {
         skb.set_truesize(HEAD_TRUESIZE + 10);
         // A transmitted copy shares the bytes and keeps its own list
         let sent = skb.share_frags(Gfp::KERNEL).unwrap();
-        skb.tcp_mut().seq = 100;
+        skb.tcp_mut().seq = Seq::new(100);
         skb.tcp_mut().flags = flags::ACK | flags::PSH | flags::FIN;
-        skb.tcp_mut().end_seq = 111;
+        skb.tcp_mut().end_seq = Seq::new(111);
         let rest = fragment(&mut skb, 4, Gfp::KERNEL).unwrap();
         assert_eq!(
             (skb.view().bytes(0), skb.tcp().seq, skb.tcp().end_seq),
-            (Some([1, 2, 3, 4]), 100, 104)
+            (Some([1, 2, 3, 4]), Seq::new(100), Seq::new(104))
         );
         assert_eq!(skb.tcp().flags, flags::ACK);
         assert_eq!(
             (rest.view().bytes(0), rest.tcp().seq, rest.tcp().end_seq),
-            (Some([5, 6, 7, 8, 9, 10]), 104, 111)
+            (Some([5, 6, 7, 8, 9, 10]), Seq::new(104), Seq::new(111))
         );
         assert_eq!((skb.len(), rest.len(), sent.len()), (4, 6, 10));
         assert_eq!(

@@ -32,8 +32,8 @@ fn shrunk_window_retransmits_probe_head() {
     assert_ne!(una, p.a.snd_max, "data in flight");
     // The peer's ACK: nothing new, its window shut
     let shut = |p: &Pair| SegIn {
-        seq: p.a.rcv_nxt,
-        ack: una,
+        seq: p.a.rcv_nxt.raw(),
+        ack: una.raw(),
         flags: flags::ACK,
         wnd: 0,
         ..Default::default()
@@ -57,7 +57,8 @@ fn shrunk_window_retransmits_probe_head() {
         p.a.on_timer(t, &mut out);
         let segs = wire(&out);
         assert!(
-            segs.iter().any(|s| s.seq == una && !s.data.is_empty()),
+            segs.iter()
+                .any(|s| s.seq == una.raw() && !s.data.is_empty()),
             "timeout {i}: head resent as a probe"
         );
         assert_eq!(p.a.state, TcpState::Established, "timeout {i}");
@@ -229,7 +230,7 @@ fn tail_loss_probe_repairs_lost_tail() {
     }
     let (mut p, m) = sack_pair(1000);
     let mss = p.a.live.mss.get();
-    TAIL.store(p.a.snd_nxt + 4 * mss, Relaxed);
+    TAIL.store((p.a.snd_nxt + 4 * mss).raw(), Relaxed);
     p.filter = drop_tail;
     p.send_a(&pattern(5 * mss as usize));
     p.run();
@@ -277,7 +278,7 @@ fn loss_probe_ignores_full_cwnd() {
         .filter(|l| l.1 && !l.2.data.is_empty())
         .map(|l| l.2.seq)
         .collect();
-    assert_eq!(sent, [una + 2 * mss]);
+    assert_eq!(sent, [(una + 2 * mss).raw()]);
     assert_eq!(p.a.packets_out, 3);
     assert!(!p.a.tlp_retrans);
     assert_eq!(p.a.tlp_high_seq, Some(p.a.snd_max));

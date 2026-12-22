@@ -4,8 +4,8 @@
 
 use super::buf::{DEFAULT_SCALING_RATIO, RCVBUF_LOCK, initial_window, win_from_space};
 use super::cb::{
-    Cfg, Foc, MAX_WINDOW, MSS_DEFAULT, OOW_RATELIMIT, Open, RTO_INIT, RTO_MAX, SegIn, TS_LEN,
-    after, before, between, flags,
+    Cfg, Foc, MAX_WINDOW, MSS_DEFAULT, OOW_RATELIMIT, Open, RTO_INIT, RTO_MAX, SegIn, Seq, TS_LEN,
+    flags,
 };
 use crate::net::mib::*;
 
@@ -46,8 +46,8 @@ pub struct Limits {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Request {
     /// The peer's ISN and ours (Linux rcv_isn, snt_isn)
-    pub rcv_isn: u32,
-    pub snt_isn: u32,
+    pub rcv_isn: Seq,
+    pub snt_isn: Seq,
     /// Our timestamps' offset
     pub ts_off: u32,
     pub opts: ReqOpts,
@@ -118,7 +118,7 @@ impl Request {
     pub fn synack(&self, tsval: u32, foc: Option<Foc>) -> SegIn {
         let mut h = SegIn {
             seq: self.snt_isn,
-            ack: self.rcv_isn.wrapping_add(1),
+            ack: self.rcv_isn + 1,
             flags: flags::SYN | flags::ACK,
             wnd: self.rcv_wnd.min(MAX_WINDOW) as u16,
             mss: Some(self.adv_mss.min(u32::from(u16::MAX)) as u16),
@@ -134,9 +134,9 @@ impl Request {
 }
 
 /// Linux tcp_in_window
-fn in_window(s: &SegIn, start: u32, end: u32) -> bool {
+fn in_window(s: &SegIn, start: Seq, end: Seq) -> bool {
     s.seq == start
-        || (after(s.end_seq, start) && before(s.seq, end))
+        || (s.end_seq.after(start) && s.seq.before(end))
         || (s.seq == end && s.seq_len() == 0)
 }
 
@@ -273,7 +273,8 @@ impl Request {
     fn paws_reject(&self, s: &SegIn) -> bool {
         self.ts_recent != 0
             && !s.has(flags::RST)
-            && s.ts.is_some_and(|(v, _)| before(v, self.ts_recent))
+            && s.ts
+                .is_some_and(|(v, _)| (v.wrapping_sub(self.ts_recent) as i32) < 0)
     }
 
     /// `s` at `now` ms, its listener deferring `defer` timeouts for data
@@ -297,15 +298,16 @@ impl Request {
             }
             return Verdict::SynAck;
         }
-        if ack && !rst && s.ack != self.snt_isn.wrapping_add(1) {
+        if ack && !rst && s.ack != self.snt_isn + 1 {
             return Verdict::Listener;
         }
         // An echo of none of our SYN-ACKs
         let tsecr = self.opts.ts
-            && s.ts
-                .is_some_and(|(_, e)| e != 0 && !between(e, st.tsval.0, st.tsval.1));
-        let nxt = self.rcv_isn.wrapping_add(1);
-        let end = nxt.wrapping_add(self.window());
+            && s.ts.is_some_and(|(_, e)| {
+                e != 0 && st.tsval.1.wrapping_sub(st.tsval.0) < e.wrapping_sub(st.tsval.0)
+            });
+        let nxt = self.rcv_isn + 1;
+        let end = nxt + self.window();
         if paws || tsecr || !in_window(s, nxt, end) {
             let mut v = Verdict::Drop;
             if !rst && st.oow_limited(s, now) {
@@ -347,8 +349,8 @@ impl Request {
     /// timestamp only with one to echo
     pub fn ack(&self, now: u64) -> SegIn {
         let mut h = SegIn {
-            seq: self.snt_isn.wrapping_add(1),
-            ack: self.rcv_isn.wrapping_add(1),
+            seq: self.snt_isn + 1,
+            ack: self.rcv_isn + 1,
             flags: flags::ACK,
             wnd: (self.window() >> self.rcv_wscale) as u16,
             ts: (self.ts_recent != 0).then(|| (self.tsval(now), self.ts_recent)),

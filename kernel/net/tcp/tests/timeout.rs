@@ -17,7 +17,7 @@ fn icmp_unreachable_reverts_backoff() {
     let (sent, rto) = (p.now, p.a.live.rto.get());
     assert_eq!(p.a.next_timer(), Some(sent + 8 * rto));
     // Another segment than the head
-    p.a.rto_revert(una.wrapping_add(1), sent + 1, &mut Out::default());
+    p.a.rto_revert(una + 1, sent + 1, &mut Out::default());
     assert_eq!(p.a.live.backoff.get(), 3);
     p.a.rto_revert(una, sent + 1, &mut Out::default());
     // The time passed is rounded up to a tick
@@ -26,7 +26,7 @@ fn icmp_unreachable_reverts_backoff() {
     let mut out = Out::default();
     p.a.rto_revert(una, sent + 3 * rto, &mut out);
     let w = wire(&out);
-    assert_eq!((w.len(), w[0].seq), (1, una));
+    assert_eq!((w.len(), w[0].seq), (1, una.raw()));
     assert_eq!(p.a.live.backoff.get(), 2);
 }
 
@@ -149,7 +149,7 @@ fn keepalive_dead_peer_times_out() {
     let probes = p
         .log
         .iter()
-        .filter(|l| l.1 && l.2.seq == p.a.snd_una.wrapping_sub(1))
+        .filter(|l| l.1 && l.2.seq == (p.a.snd_una - 1).raw())
         .count();
     assert!(probes >= 5);
     // The peer dies: 3 unanswered probes 2 s apart, then a reset
@@ -183,7 +183,7 @@ fn keepalive_waits_for_idle() {
     let probes = p
         .log
         .iter()
-        .filter(|l| l.1 && l.2.seq == p.a.snd_una.wrapping_sub(1))
+        .filter(|l| l.1 && l.2.seq == (p.a.snd_una - 1).raw())
         .count();
     assert_eq!(probes, 1);
     // Off: no timer
@@ -333,8 +333,8 @@ fn min_rtt_windowed() {
 #[test]
 fn rtt_estimator_as_linux() {
     let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
-    a.snd_una = 0;
-    a.snd_nxt = 1000;
+    a.snd_una = Seq::new(0);
+    a.snd_nxt = Seq::new(1000);
     // First: srtt 8m, mdev 2m, rttvar max(mdev, TCP_RTO_MIN)
     a.rtt_estimator(100_000);
     a.set_rto();
@@ -342,7 +342,7 @@ fn rtt_estimator_as_linux() {
         (a.srtt_us, a.mdev_us, a.mdev_max_us, a.rttvar_us),
         (800_000, 200_000, 200_000, 200_000)
     );
-    assert_eq!((a.rtt_seq, a.live.rto.get()), (1000, 300));
+    assert_eq!((a.rtt_seq, a.live.rto.get()), (Seq::new(1000), 300));
     // Falling: the error less mdev / 4 is 0, so mdev holds
     a.rtt_estimator(50_000);
     a.set_rto();
@@ -353,8 +353,8 @@ fn rtt_estimator_as_linux() {
     assert_eq!(a.live.rto.get(), 294);
     // Rising past the round's end: rttvar follows the new maximum, the
     // round restarts at TCP_RTO_MIN
-    a.snd_una = 1001;
-    a.snd_nxt = 2000;
+    a.snd_una = Seq::new(1001);
+    a.snd_nxt = Seq::new(2000);
     a.rtt_estimator(200_000);
     a.set_rto();
     assert_eq!(
@@ -363,7 +363,7 @@ fn rtt_estimator_as_linux() {
     );
     assert_eq!(
         (a.mdev_max_us, a.rtt_seq, a.live.rto.get()),
-        (200_000, 2000, 364)
+        (200_000, Seq::new(2000), 364)
     );
 }
 

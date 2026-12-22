@@ -17,9 +17,8 @@
 
 use super::ack::SegLen;
 use super::cb::{
-    Ins, MemKind, OOW_RATELIMIT, Out, PAWS_WRAP, RCV_SHUTDOWN, Seg, SegIn, TCP_URG_NOTYET,
-    TCP_URG_READ, TCP_URG_VALID, TS_LEN, TcpCb, TcpState, Tmr, after, before, between, flags,
-    skb_mstamp_us, wake,
+    Ins, MemKind, OOW_RATELIMIT, Out, PAWS_WRAP, RCV_SHUTDOWN, Seg, SegIn, Seq, TCP_URG_NOTYET,
+    TCP_URG_READ, TCP_URG_VALID, TS_LEN, TcpCb, TcpState, Tmr, flags, skb_mstamp_us, wake,
 };
 use super::cong::AckSample;
 use super::mem;
@@ -60,16 +59,16 @@ impl TcpCb {
 
     /// RFC 9293 3.10.7.3 (Linux tcp_rcv_synsent_state_process)
     fn rcv_syn_sent(&mut self, s: &SegIn, skb: Box<SkBuff>, now: u64, out: &mut Out) {
-        if self.defer_connect {
+        if self.handshake.is_deferred() {
             // "We sent nothing yet, so no segment belongs to this
             // connection": no reset either
             return;
         }
         let ack_ok = s.has(flags::ACK);
         if ack_ok
-            && (!after(s.ack, self.iss) || after(s.ack, self.snd_max) || !self.synack_ts_ok(s))
+            && (s.ack.before_eq(self.iss) || s.ack.after(self.snd_max) || !self.synack_ts_ok(s))
         {
-            if after(s.ack, self.iss) && !after(s.ack, self.snd_max) {
+            if s.ack.after(self.iss) && s.ack.before_eq(self.snd_max) {
                 // In range, so the echoed timestamp failed
                 self.net_stat(LINUX_MIB_PAWSACTIVEREJECTED);
             } else if self.live.retransmits.get() == 0 {
@@ -119,7 +118,7 @@ impl TcpCb {
         // delivered (FLAG_SYN_ACKED clears retrans_stamp)
         self.count_delivered(1);
         self.net_stat(LINUX_MIB_TCPDELIVERED);
-        self.syn_unacked = false;
+        self.handshake.syn_unacked = false;
         self.rtx_stamp = None;
         if self.packets_out != 0 {
             // The SYN's data, acknowledged with it or not
@@ -141,7 +140,7 @@ impl TcpCb {
         } else {
             self.pred_flags = 0;
         }
-        if self.syn_fastopen || self.syn_data {
+        if self.handshake.active_fastopen_sent() {
             if self.rcv_fastopen_synack(s, skb, out) {
                 // The SYN's data went unacknowledged: resent at once
                 self.output(now, out);
@@ -173,17 +172,21 @@ impl TcpCb {
     /// data counts TCPFastOpenActive and the SYN-ACK's own data is
     /// queued (tcp_fastopen_add_skb)
     fn rcv_fastopen_synack(&mut self, s: &SegIn, mut skb: Box<SkBuff>, out: &mut Out) -> bool {
-        let data = self.syn_data.then(|| self.rtx_head()).flatten();
+        let data = self.handshake.syn_data().then(|| self.rtx_head()).flatten();
         let mss = s.mss.unwrap_or(0);
         let mut cookie = s.foc.filter(|c| c.len > 0);
         let (mut syn_lost, mut try_exp) = (false, 0);
-        if !self.syn_fastopen {
+        if !self.handshake.syn_fastopen() {
             // Ignore an unsolicited cookie
             cookie = None;
         } else if self.stats.total_retrans != 0 {
             syn_lost = cookie.is_none() && data.is_some();
-        } else if cookie.is_none() && !self.syn_data {
-            try_exp = if self.syn_fastopen_exp { 2 } else { 1 };
+        } else if cookie.is_none() && !self.handshake.syn_data() {
+            try_exp = if self.handshake.syn_fastopen_exp() {
+                2
+            } else {
+                1
+            };
         }
         out.fo_cache = Some(super::cb::FoCache {
             mss,
@@ -192,11 +195,11 @@ impl TcpCb {
             try_exp,
         });
         if let Some(head) = data {
-            let seqs: alloc::vec::Vec<u32> = self
+            let seqs: alloc::vec::Vec<Seq> = self
                 .rtx
                 .iter()
                 .map(|x| x.tcp().seq)
-                .filter(|&q| !before(q, head))
+                .filter(|&q| q.after_eq(head))
                 .collect();
             for q in seqs {
                 self.mark_skb_lost(q);
@@ -205,8 +208,8 @@ impl TcpCb {
             self.net_stat(LINUX_MIB_TCPFASTOPENACTIVEFAIL);
             return true;
         }
-        self.syn_data_acked = self.syn_data;
-        if self.syn_data_acked {
+        if self.handshake.syn_data() {
+            self.handshake.mark_active_syn_data_acked();
             self.net_stat(LINUX_MIB_TCPFASTOPENACTIVE);
             // SYN-data is counted as two packets in tcp_ack
             if self.delivered > 1 {
@@ -218,14 +221,14 @@ impl TcpCb {
             skb.dev = None;
             let c = skb.tcp_mut();
             c.seq = self.rcv_nxt;
-            c.end_seq = self.rcv_nxt.wrapping_add(len as u32);
+            c.end_seq = self.rcv_nxt + len as u32;
             c.flags &= !flags::SYN;
             // sk_forced_mem_schedule, skb_set_owner_r
             let ts = skb.truesize();
             self.mem_force(ts);
             self.rcvq_truesize += ts;
             self.stats.bytes_received = len as u64;
-            self.rcv_nxt = self.rcv_nxt.wrapping_add(len as u32);
+            self.rcv_nxt += len as u32;
             self.rcv_bytes += len;
             self.rcvq.push_back(skb);
             out.wake |= wake::DATA;
@@ -239,7 +242,7 @@ impl TcpCb {
         match s.ts {
             Some((_, e)) if self.ts_ok && e != 0 => {
                 let sent = (self.lsndtime as u32).wrapping_add(self.ts_off);
-                between(e, sent, self.tsval())
+                self.tsval().wrapping_sub(sent) >= e.wrapping_sub(sent)
             }
             _ => true,
         }
@@ -247,7 +250,7 @@ impl TcpCb {
 
     /// The handshake completed with `s`
     fn established(&mut self, s: &SegIn, now: u64, out: &mut Out) {
-        if after(self.snd_una, self.snd_up) {
+        if self.snd_una.after(self.snd_up) {
             self.snd_up = self.snd_una;
         }
         self.set_state(TcpState::Established);
@@ -255,7 +258,7 @@ impl TcpCb {
         // tcp_rcv_state_process SYN_RECV: icsk_retransmits = 0)
         self.live.retransmits.set(0);
         self.snd_wnd = self.seg_wnd(s);
-        if self.passive {
+        if self.handshake.is_passive() {
             // Linux tcp_create_openreq_child: max_window from the ACK,
             // then tcp_v4_syn_recv_sock's tcp_sync_mss
             self.max_wnd = self.snd_wnd;
@@ -271,11 +274,11 @@ impl TcpCb {
         // 3 s (tcp_init_metrics). A child measures only without an
         // estimate yet (tcp_rcv_state_process: a Fast Open child's
         // tcp_ack may have sampled the data it sent)
-        if !self.passive || self.srtt_us == 0 {
-            let rtt = if self.syn_rtx {
+        if !self.handshake.is_passive() || self.srtt_us == 0 {
+            let rtt = if self.handshake.syn_rtx {
                 -1
             } else {
-                self.tcp_mstamp.saturating_sub(self.syn_mstamp) as i64
+                self.tcp_mstamp.saturating_sub(self.handshake.syn_mstamp) as i64
             };
             let mut st = SackState::default();
             (st.seq_rtt_us, st.ca_rtt_us) = (rtt, rtt);
@@ -289,7 +292,7 @@ impl TcpCb {
         self.rtx_stamp = None;
         self.live.tmr.set(None);
         self.rcv_tstamp = now;
-        if self.tfo {
+        if self.handshake.is_passive_tfo() {
             // Set up at creation
             self.synrecv_fastopen(now);
         } else {
@@ -311,7 +314,7 @@ impl TcpCb {
         }
         self.rtx_stamp = None;
         self.live.retransmits.set(0);
-        self.tfo = false;
+        self.handshake.ack_passive_fastopen();
         self.rearm_rto(now);
     }
 
@@ -319,13 +322,13 @@ impl TcpCb {
     /// and fits the largest window offered (a FIN may stick out); data
     /// running past it is taken only into an empty receive queue
     fn acceptable(&self, s: &SegIn) -> Result<(), OutOfWindow> {
-        let end = s.seq.wrapping_add(s.seq_len());
-        if before(end, self.rcv_wup) {
+        let end = s.seq + s.seq_len();
+        if end.before(self.rcv_wup) {
             return Err(OutOfWindow::Old);
         }
-        let limit = self.rcv_nxt.wrapping_add(self.max_rcv_wnd());
+        let limit = self.rcv_nxt + self.max_rcv_wnd();
         let fin = u32::from(s.has(flags::FIN));
-        if after(end.wrapping_sub(fin), limit) && (after(s.seq, limit) || !self.rcvq.is_empty()) {
+        if (end - fin).after(limit) && (s.seq.after(limit) || !self.rcvq.is_empty()) {
             return Err(OutOfWindow::Beyond);
         }
         Ok(())
@@ -361,8 +364,8 @@ impl TcpCb {
 
     /// Linux tcp_may_update_window
     fn may_update_window(&self, s: &SegIn) -> bool {
-        after(s.ack, self.snd_una)
-            || after(s.seq, self.snd_wl1)
+        s.ack.after(self.snd_una)
+            || s.seq.after(self.snd_wl1)
             || (s.seq == self.snd_wl1 && (self.seg_wnd(s) > self.snd_wnd || s.wnd == 0))
     }
 
@@ -371,7 +374,7 @@ impl TcpCb {
     fn update_ts_recent(&mut self, s: &SegIn) {
         if let Some((v, _)) = s.ts
             && self.ts_ok
-            && !after(s.seq, self.rcv_wup)
+            && s.seq.before_eq(self.rcv_wup)
             && self.paws_ok(v, 0)
         {
             self.ts_recent = v;
@@ -434,7 +437,7 @@ impl TcpCb {
         if self.pred_flags == 0
             || word != self.pred_flags
             || s.seq != self.rcv_nxt
-            || !between(s.ack, self.snd_una, self.snd_max)
+            || !s.ack.between(self.snd_una, self.snd_max)
         {
             return Some(skb);
         }
@@ -450,8 +453,8 @@ impl TcpCb {
             }
         }
         let len = skb.len();
-        let end = s.seq.wrapping_add(len as u32);
-        if len != 0 && after(end, self.rcv_nxt.wrapping_add(self.rcv_wnd())) {
+        let end = s.seq + len as u32;
+        if len != 0 && end.after(self.rcv_nxt + self.rcv_wnd()) {
             return Some(skb);
         }
         self.rcv_tsecr = s.ts.filter(|_| self.ts_ok).map(|(_, e)| e);
@@ -510,7 +513,7 @@ impl TcpCb {
     /// true for a simultaneous-open SYN-ACK completing `SYN_RECEIVED`.
     fn rcv_validate_incoming(&mut self, s: &SegIn, now: u64, out: &mut Out) -> Option<bool> {
         // Fast Open child retransmitted SYN (SYN-ACK lost; rate limited).
-        if self.tfo
+        if self.handshake.is_passive_tfo()
             && s.has(flags::SYN)
             && !s.has(flags::ACK | flags::RST)
             && s.seq == self.irs
@@ -528,7 +531,7 @@ impl TcpCb {
                 self.syn_challenge(out);
                 return None;
             }
-            if s.has(flags::ACK) && s.seq_len() == 0 && before(s.seq, self.rcv_nxt) {
+            if s.has(flags::ACK) && s.seq_len() == 0 && s.seq.before(self.rcv_nxt) {
                 self.net_stat(LINUX_MIB_PAWS_OLD_ACK);
                 return None;
             }
@@ -557,16 +560,16 @@ impl TcpCb {
         }
         if s.has(flags::RST) {
             if !self.rst_taken(s) {
-                if self.syn_fastopen
+                if self.handshake.syn_fastopen()
                     && self.stats.data_segs_in == 0
                     && self.state == TcpState::Established
                 {
                     out.tfo_disable = true;
                 }
                 self.challenge_ack(out);
-            } else if self.tfo {
+            } else if self.handshake.is_passive_tfo() {
                 self.tcp_stat(TCP_MIB_ATTEMPTFAILS);
-                self.tfo_reset = true;
+                self.handshake.reset_passive_fastopen();
                 self.on_reset(out);
             } else {
                 self.on_reset(out);
@@ -574,13 +577,13 @@ impl TcpCb {
             return None;
         }
         let cross = self.state == TcpState::SynReceived
-            && !self.passive
+            && !self.handshake.is_passive()
             && s.has(flags::ACK)
             && s.seq_len() == 1
-            && s.seq.wrapping_add(1) == self.rcv_nxt
+            && s.seq + 1 == self.rcv_nxt
             && s.ack == self.snd_nxt;
         if s.has(flags::SYN) && !cross {
-            if self.tfo {
+            if self.handshake.is_passive_tfo() {
                 self.tcp_stat(TCP_MIB_ATTEMPTFAILS);
                 if let Some(r) = super::output::reset_for(s) {
                     self.reset_seg(r, out);
@@ -596,7 +599,7 @@ impl TcpCb {
     /// Complete the handshake on an ACK arriving in `SYN_RECEIVED`. Returns
     /// `false` if the segment was rejected.
     fn rcv_syn_received_ack(&mut self, s: &SegIn, cross: bool, now: u64, out: &mut Out) -> bool {
-        if !after(s.ack, self.snd_una) || after(s.ack, self.snd_max) {
+        if s.ack.before_eq(self.snd_una) || s.ack.after(self.snd_max) {
             self.reset_seg(
                 Seg {
                     seq: s.ack,
@@ -607,9 +610,9 @@ impl TcpCb {
             );
             return false;
         }
-        if self.passive {
-            self.snd_una = self.iss.wrapping_add(1);
-            self.syn_unacked = false;
+        if self.handshake.is_passive() {
+            self.snd_una = self.iss + 1;
+            self.handshake.syn_unacked = false;
             if !self.rcv_ack(s, now, flag::SLOWPATH, out) {
                 return false;
             }
@@ -619,7 +622,7 @@ impl TcpCb {
             self.snd_una = s.ack;
             self.count_delivered(1);
             self.net_stat(LINUX_MIB_TCPDELIVERED);
-            self.syn_unacked = false;
+            self.handshake.syn_unacked = false;
         }
         self.count_delivered(1);
         self.established(s, now, out);
@@ -651,21 +654,21 @@ impl TcpCb {
                 return;
             }
         } else {
-            if self.tfo {
-                if !after(s.ack, self.iss) || after(s.ack, self.snd_max) {
+            if self.handshake.is_passive_tfo() {
+                if s.ack.before_eq(self.iss) || s.ack.after(self.snd_max) {
                     self.challenge_ack(out);
                     return;
                 }
-                self.snd_una = self.iss.wrapping_add(1);
-                if after(self.snd_una, self.snd_up) {
+                self.snd_una = self.iss + 1;
+                if self.snd_una.after(self.snd_up) {
                     self.snd_up = self.snd_una;
                 }
-                self.syn_unacked = false;
+                self.handshake.syn_unacked = false;
             }
             if !self.rcv_ack(s, now, flag::SLOWPATH, out) {
                 return;
             }
-            if self.tfo {
+            if self.handshake.is_passive_tfo() {
                 self.synrecv_fastopen(now);
             }
         }
@@ -685,12 +688,12 @@ impl TcpCb {
     fn rcv_urg(&mut self, s: &SegIn, skb: &SkBuff, out: &mut Out) {
         if s.has(flags::URG) {
             // BSD urgent pointer (Linux default tcp_stdurg == 0): points 1 past urgent byte
-            let ptr = u32::from(s.urg_ptr).saturating_sub(1).wrapping_add(s.seq);
+            let ptr = s.seq + u32::from(s.urg_ptr).saturating_sub(1);
             // Linux tcp_check_urg: ignore stale/retransmitted URG pointing before
             // copied_seq or rcv_nxt, or behind an already-known urgent sequence.
-            if !before(ptr, self.copied_seq)
-                && !before(ptr, self.rcv_nxt)
-                && (self.urg_data == 0 || after(ptr, self.urg_seq))
+            if ptr.after_eq(self.copied_seq)
+                && ptr.after_eq(self.rcv_nxt)
+                && (self.urg_data == 0 || ptr.after(self.urg_seq))
             {
                 self.urg_seq = ptr;
                 self.urg_data = TCP_URG_NOTYET;
@@ -699,7 +702,7 @@ impl TcpCb {
             }
         }
         if self.urg_data == TCP_URG_NOTYET && !s.has(flags::SYN) {
-            let off = self.urg_seq.wrapping_sub(s.seq) as usize;
+            let off = self.urg_seq.distance(s.seq) as usize;
             if off < skb.len() {
                 if let Some(&b) = skb
                     .view()
@@ -723,7 +726,7 @@ impl TcpCb {
     /// aborts a connection with a FIN and a RST of the same sequence
     /// number)
     fn rst_after_fin(&self, s: &SegIn) -> bool {
-        s.seq == self.rcv_nxt.wrapping_sub(1)
+        s.seq == self.rcv_nxt - 1
             && matches!(
                 self.state,
                 TcpState::CloseWait | TcpState::LastAck | TcpState::Closing
@@ -737,7 +740,7 @@ impl TcpCb {
         let mut edges = self.selective_acks.blocks().iter().map(|b| b.1);
         let right = edges
             .next()
-            .map(|e| edges.fold(e, |m, e| if after(e, m) { e } else { m }));
+            .map(|e| edges.fold(e, |m, e| if e.after(m) { e } else { m }));
         s.seq == self.rcv_nxt || self.rst_after_fin(s) || (self.is_sack() && right == Some(s.seq))
     }
 
@@ -796,11 +799,11 @@ impl TcpCb {
     /// tcp_send_dupack: duplicated data means our ACK was lost, so stop
     /// delaying ACKs for a while)
     fn dupack(&mut self, s: &SegIn, out: &mut Out) {
-        if s.seq_len() != 0 && before(s.seq, self.rcv_nxt) {
+        if s.seq_len() != 0 && s.seq.before(self.rcv_nxt) {
             self.net_stat(LINUX_MIB_DELAYEDACKLOST);
             self.enter_quickack();
-            let end = s.seq.wrapping_add(s.seq_len());
-            let end = if after(end, self.rcv_nxt) {
+            let end = s.seq + s.seq_len();
+            let end = if end.after(self.rcv_nxt) {
                 self.rcv_nxt
             } else {
                 end
@@ -826,17 +829,18 @@ impl TcpCb {
                 self.live.tmr.set(None);
                 out.wake |= wake::STATE;
                 let fin = s.has(flags::FIN);
-                let end = s.end_seq.wrapping_sub(u32::from(fin));
+                let end = s.end_seq - u32::from(fin);
                 if !self.orphan {
                     return true;
                 }
-                let ooo = s.seq != s.end_seq && after(end, self.rcv_nxt);
+                let ooo = s.seq != s.end_seq && end.after(self.rcv_nxt);
                 if self.opts.linger2 < 0 || ooo {
                     // Linux tcp_done, TCPAbortOnData; the segment is
                     // answered with a reset (tcp_v4_do_rcv). An out of
                     // order FIN after close() on an active Fast Open
                     // connection pauses Fast Open
-                    out.tfo_disable |= self.opts.linger2 >= 0 && self.syn_fastopen && fin;
+                    out.tfo_disable |=
+                        self.opts.linger2 >= 0 && self.handshake.syn_fastopen() && fin;
                     if let Some(r) = super::output::reset_for(s) {
                         self.reset_seg(r, out);
                     }
@@ -883,7 +887,7 @@ impl TcpCb {
         let span = self
             .max_wnd
             .min(self.stats.bytes_acked.min(u64::from(u32::MAX)) as u32);
-        if after(ack, self.snd_max) || before(ack, self.snd_una.wrapping_sub(span)) {
+        if ack.after(self.snd_max) || ack.before(self.snd_una - span) {
             self.challenge_ack(out);
             return false;
         }
@@ -892,7 +896,7 @@ impl TcpCb {
         let blocks = if self.is_sack() { s.sack.blocks() } else { &[] };
         let mut st = SackState::default();
         let mut rexmit = Rexmit::None;
-        if before(ack, prior_snd_una) {
+        if ack.before(prior_snd_una) {
             // Linux old_ack: it may carry new data, so TS.Recent first,
             // before SACK processing can trigger a retransmission; its
             // SACK blocks may still tell something
@@ -907,7 +911,7 @@ impl TcpCb {
             return true;
         }
         let mut flg = fl;
-        if after(ack, prior_snd_una) {
+        if ack.after(prior_snd_una) {
             flg |= flag::SND_UNA_ADVANCED;
             self.live.retransmits.set(0);
         }
@@ -945,20 +949,20 @@ impl TcpCb {
         self.soft_err = None;
         self.live.probes.set(0);
         self.rcv_tstamp = now;
-        let acked = ack.wrapping_sub(prior_snd_una);
+        let acked = ack.distance(prior_snd_una);
         if acked != 0 {
             self.stats.bytes_acked += u64::from(acked);
             self.snd_una = ack;
-            if after(self.snd_una, self.snd_up) {
+            if self.snd_una.after(self.snd_up) {
                 self.snd_up = self.snd_una;
             }
-            if self.syn_unacked {
+            if self.handshake.syn_unacked {
                 // Linux tcp_clean_rtx_queue: the SYN skb, FLAG_SYN_ACKED
-                self.syn_unacked = false;
+                self.handshake.syn_unacked = false;
                 self.rtx_stamp = None;
                 flg |= flag::SYN_ACKED | flag::SET_XMIT_TIMER;
             }
-            if before(self.snd_nxt, ack) {
+            if self.snd_nxt.before(ack) {
                 self.snd_nxt = ack;
             }
             out.wake |= wake::SPACE;
@@ -1080,7 +1084,7 @@ impl TcpCb {
     /// retransmit queue, their tags and packets with them; an skb of
     /// several segments loses the acknowledged ones (tcp_tso_acked).
     /// Returns the ACK's FLAG_* bits.
-    fn clean_rtx_queue(&mut self, prior_snd_una: u32, prior_fack: u32, st: &mut SackState) -> u32 {
+    fn clean_rtx_queue(&mut self, prior_snd_una: Seq, prior_fack: Seq, st: &mut SackState) -> u32 {
         let mut flg = 0;
         let mut reord = self.snd_max;
         let mut pkts_acked = 0;
@@ -1093,13 +1097,13 @@ impl TcpCb {
             let mut fully = true;
             // Where the skb starts once its acked head is trimmed
             let mut at = t.seq;
-            if after(t.end_seq, self.snd_una) {
-                if t.pcount() == 1 || !after(self.snd_una, t.seq) {
+            if t.end_seq.after(self.snd_una) {
+                if t.pcount() == 1 || self.snd_una.before_eq(t.seq) {
                     break;
                 }
                 // Without memory: none, as Linux tcp_tso_acked
                 acked_pcount = self
-                    .rtx_trim_head(t.seq, self.snd_una.wrapping_sub(t.seq) as usize)
+                    .rtx_trim_head(t.seq, self.snd_una.distance(t.seq) as usize)
                     .unwrap_or(0);
                 if acked_pcount == 0 {
                     break;
@@ -1117,10 +1121,10 @@ impl TcpCb {
             } else if t.sacked & tag::SACKED_ACKED == 0 {
                 last_ackt = tx;
                 first_ackt.get_or_insert(tx);
-                if before(t.seq, reord) {
+                if t.seq.before(reord) {
                     reord = t.seq;
                 }
-                if !after(t.end_seq, self.high_seq) {
+                if t.end_seq.before_eq(self.high_seq) {
                     flg |= flag::ORIG_SACK_ACKED;
                 }
             }
@@ -1178,7 +1182,7 @@ impl TcpCb {
             if pkts_acked == 1
                 && fully_acked
                 && prior_sacked == 0
-                && self.snd_una.wrapping_sub(prior_snd_una) < self.live.mss.get()
+                && self.snd_una.distance(prior_snd_una) < self.live.mss.get()
                 && st.prior_delivered.map(|p| p.wrapping_add(1)) == Some(self.delivered)
                 && flg & (flag::CA_ALERT | flag::SYN_ACKED) == 0
             {
@@ -1202,7 +1206,7 @@ impl TcpCb {
                 if flg & flag::RETRANS_DATA_ACKED != 0 {
                     flg &= !flag::ORIG_SACK_ACKED;
                 }
-            } else if before(reord, prior_fack) {
+            } else if reord.before(prior_fack) {
                 // A never retransmitted hole filled: reordering
                 self.check_sack_reordering(reord, false);
             }
@@ -1220,16 +1224,19 @@ impl TcpCb {
     /// predates its (last) transmission at `sent` us
     fn spurious_retrans(&self, sacked: u8, sent: u64) -> bool {
         let ts = ((sent / 1000) as u32).wrapping_add(self.ts_off);
-        sacked & tag::RETRANS != 0 && self.rcv_tsecr.is_some_and(|e| e != 0 && before(e, ts))
+        sacked & tag::RETRANS != 0
+            && self
+                .rcv_tsecr
+                .is_some_and(|e| e != 0 && (e.wrapping_sub(ts) as i32) < 0)
     }
 
     /// Segment text and FIN (Linux tcp_rcv_state_process step 7, then
     /// tcp_data_queue / tcp_fin): `skb`'s data is the payload of `s`
     fn rcv_text(&mut self, s: &SegIn, mut skb: Box<SkBuff>, now: u64, out: &mut Out) {
-        let mut seq = s.seq.wrapping_add(u32::from(s.has(flags::SYN)));
+        let mut seq = s.seq + u32::from(s.has(flags::SYN));
         let fin = s.has(flags::FIN);
-        let data_end = seq.wrapping_add(skb.len() as u32);
-        let end = data_end.wrapping_add(u32::from(fin));
+        let data_end = seq + skb.len() as u32;
+        let end = data_end + u32::from(fin);
         if seq == end {
             return;
         }
@@ -1238,16 +1245,16 @@ impl TcpCb {
             self.state,
             TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
         );
-        if done && !before(seq, self.rcv_nxt) {
+        if done && seq.after_eq(self.rcv_nxt) {
             return;
         }
         if self.state != TcpState::Established
             && (done || self.rcv_shut)
-            && after(data_end, self.rcv_nxt)
+            && data_end.after(self.rcv_nxt)
         {
             // Data for a closed reader (Linux: abort on data; with a FIN
             // on a Fast Open connection, pause Fast Open)
-            out.tfo_disable |= self.syn_fastopen && fin;
+            out.tfo_disable |= self.handshake.syn_fastopen() && fin;
             self.net_stat(LINUX_MIB_TCPABORTONDATA);
             self.abort(out);
             out.err = Some(KernelError::ConnectionReset);
@@ -1256,19 +1263,19 @@ impl TcpCb {
         // Linux tcp_data_queue: a D-SACK is for this segment only
         self.dsack.on = false;
         let wnd = self.rcv_wnd();
-        if !after(end, self.rcv_nxt) {
+        if end.before_eq(self.rcv_nxt) {
             // A retransmit of what we have
             self.net_stat(LINUX_MIB_DELAYEDACKLOST);
             self.dsack_set(seq, end);
             self.ack_out_of_window();
             return;
         }
-        if seq != self.rcv_nxt && !before(seq, self.rcv_nxt.wrapping_add(wnd)) {
+        if seq != self.rcv_nxt && seq.after_eq(self.rcv_nxt + wnd) {
             self.net_stat(LINUX_MIB_BEYOND_WINDOW);
             self.ack_out_of_window();
             return;
         }
-        if before(seq, self.rcv_nxt) {
+        if seq.before(self.rcv_nxt) {
             // Partly old: D-SACK its head
             self.dsack_set(seq, self.rcv_nxt);
         }
@@ -1281,8 +1288,8 @@ impl TcpCb {
             self.ack_out_of_window();
             return;
         }
-        if before(seq, self.rcv_nxt) {
-            if !skb.eat(self.rcv_nxt.wrapping_sub(seq) as usize) {
+        if seq.before(self.rcv_nxt) {
+            if !skb.eat(self.rcv_nxt.distance(seq) as usize) {
                 // No memory: dropped, it comes again
                 return;
             }
@@ -1317,7 +1324,7 @@ impl TcpCb {
     /// progress), else dropped (TCPRcvQDrop), with an immediate
     /// zero-window ACK (ICSK_ACK_NOMEM) either way. The reader is woken
     /// when it fails.
-    fn rmem_ok(&mut self, seq: u32, size: usize, out: &mut Out) -> bool {
+    fn rmem_ok(&mut self, seq: Seq, size: usize, out: &mut Out) -> bool {
         let in_order = seq == self.rcv_nxt;
         if self.try_rmem_schedule(seq, size) {
             if !in_order {
@@ -1343,7 +1350,7 @@ impl TcpCb {
     /// Linux tcp_try_rmem_schedule: past the receive buffer or the
     /// memory limits, prune; still short of memory, drop out-of-order
     /// skbs beyond `seq` until it is granted
-    fn try_rmem_schedule(&mut self, seq: u32, size: usize) -> bool {
+    fn try_rmem_schedule(&mut self, seq: Seq, size: usize) -> bool {
         if self.rmem_alloc() <= self.rcvbuf as usize && self.mem_schedule(size, MemKind::Recv) {
             return true;
         }
@@ -1363,7 +1370,7 @@ impl TcpCb {
     /// beyond `seq` leaves it over, after collapsing the queues into
     /// fewer skbs (tcp_collapse_ofo_queue, tcp_collapse) did not.
     /// Nothing queued: nothing to do.
-    fn prune_queue(&mut self, seq: u32) -> bool {
+    fn prune_queue(&mut self, seq: Seq) -> bool {
         if self.rmem_alloc() == 0 {
             return false;
         }
@@ -1406,7 +1413,7 @@ impl TcpCb {
     /// highest sequence down, stopping at one `seq` would follow, at
     /// least 1/8 of the receive buffer each pass until the socket is
     /// within it and not under memory pressure; true if any went
-    fn prune_ofo_queue(&mut self, seq: u32) -> bool {
+    fn prune_ofo_queue(&mut self, seq: Seq) -> bool {
         if self.ooo.is_empty() {
             return false;
         }
@@ -1466,7 +1473,7 @@ impl TcpCb {
         }
         if self.is_sack() {
             // The skb's block covers its FIN
-            self.sack_new_ofo_skb(seq, end.wrapping_add(u32::from(fin)), out);
+            self.sack_new_ofo_skb(seq, end + u32::from(fin), out);
             if merged {
                 self.grow_window(len as u32, paged, false);
             } else if kept {
@@ -1515,7 +1522,7 @@ impl TcpCb {
         match self.ooo_fin {
             Some(f) if f == self.rcv_nxt => self.rcv_fin(out),
             // Data reached past the FIN: forget it
-            Some(f) if before(f, self.rcv_nxt) => self.ooo_fin = None,
+            Some(f) if f.before(self.rcv_nxt) => self.ooo_fin = None,
             _ => {}
         }
         // RFC 5681 4.2: ACK at once when a gap in the queue is filled
@@ -1547,7 +1554,7 @@ impl TcpCb {
     /// else queued
     fn rcvq_add(&mut self, mut skb: Box<SkBuff>) {
         let n = skb.len();
-        self.rcv_nxt = self.rcv_nxt.wrapping_add(n as u32);
+        self.rcv_nxt += n as u32;
         self.rcv_bytes += n;
         if let Some(mut tail) = self.rcvq.pop_back() {
             let r = try_coalesce(&mut tail, skb);
@@ -1567,7 +1574,7 @@ impl TcpCb {
 
     /// The peer's FIN is in sequence (RFC 9293 eighth check)
     fn rcv_fin(&mut self, out: &mut Out) {
-        self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+        self.rcv_nxt += 1;
         // Linux tcp_fin: nothing beyond the FIN is held
         self.ooo_fin = None;
         self.ooo = Default::default();
@@ -1626,7 +1633,7 @@ mod tests {
             Default::default(),
             Default::default(),
         );
-        let seq = 1000;
+        let seq = Seq::new(1000);
         let mut skb = SkBuff::alloc_tx(2000, Gfp::KERNEL).unwrap();
         skb.put_slice(&[0; 2000]).unwrap();
         let t = skb.tcp_mut();
@@ -1638,7 +1645,7 @@ mod tests {
         t.tx_delivered_mstamp = 1;
         skb.tstamp = 1000;
         cb.rtx
-            .insert_by(skb, |a, b| before(a.tcp().seq, b.tcp().seq));
+            .insert_by(skb, |a, b| a.tcp().seq.before(b.tcp().seq));
         cb.packets_out = 2;
         cb.snd_max = seq + 2000;
         cb.snd_nxt = cb.snd_max;
@@ -1655,8 +1662,8 @@ mod tests {
         let mut skb = SkBuff::alloc_tx(len + room, Gfp::KERNEL).unwrap();
         skb.put_slice(&alloc::vec![seq as u8; len]).unwrap();
         let t = skb.tcp_mut();
-        t.seq = seq;
-        t.end_seq = seq + len as u32;
+        t.seq = Seq::new(seq);
+        t.end_seq = Seq::new(seq) + len as u32;
         skb
     }
 
@@ -1672,8 +1679,8 @@ mod tests {
         );
         let mib = crate::net::mib::NetMib::new().unwrap();
         cb.mib = Some(mib.clone());
-        cb.rcv_nxt = 100;
-        cb.copied_seq = 100;
+        cb.rcv_nxt = Seq::new(100);
+        cb.copied_seq = Seq::new(100);
         cb.rcv_queue(rx_skb(100, 10, 30));
         cb.rcv_queue(rx_skb(110, 20, 0));
         assert_eq!(cb.rcvq.iter().count(), 1);
@@ -1693,7 +1700,7 @@ mod tests {
         let held = s.clone_gfp(Gfp::KERNEL).unwrap();
         cb.rcv_queue(s);
         assert_eq!(cb.rcvq.iter().count(), 2);
-        assert_eq!(cb.rcv_nxt, 155);
+        assert_eq!(cb.rcv_nxt, Seq::new(155));
         drop(held);
         let mut out = Out::default();
         let mut buf = [0u8; 64];

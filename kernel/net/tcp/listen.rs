@@ -74,7 +74,7 @@ impl TcpSock {
     /// `isn`: a TIME_WAIT takeover's ISN (Linux tcp_tw_isn), else 0; such
     /// a request is not limited by the SYN queue (Linux: "TW buckets are
     /// converted to open requests without limitations")
-    pub(super) fn conn_request(&self, s: &SegIn, skb: Box<SkBuff>, t: Tuple, now: u64, isn: u32) {
+    pub(super) fn conn_request(&self, s: &SegIn, skb: Box<SkBuff>, t: Tuple, now: u64, isn: Seq) {
         let skb = if s.has(flags::SYN) {
             skb
         } else {
@@ -108,7 +108,7 @@ impl TcpSock {
             (i64::from(qlen) > i64::from(q.backlog), q.full())
         };
         let mut want_cookie = false;
-        if (syncookies == 2 || reqq_full) && isn == 0 {
+        if (syncookies == 2 || reqq_full) && isn == Seq::ZERO {
             want_cookie = self.syn_flood_action(syncookies);
             if !want_cookie {
                 self.listen_drop();
@@ -129,7 +129,11 @@ impl TcpSock {
             .sysctl
             .tcp_max_syn_backlog
             .load(Ordering::Relaxed);
-        if !want_cookie && isn == 0 && syncookies == 0 && max.wrapping_sub(qlen) < (max >> 2) {
+        if !want_cookie
+            && isn == Seq::ZERO
+            && syncookies == 0
+            && max.wrapping_sub(qlen) < (max >> 2)
+        {
             self.listen_drop();
             return;
         }
@@ -152,7 +156,7 @@ impl TcpSock {
             return;
         };
         // Linux tcp_conn_request: af_ops->init_seq only without tcp_tw_isn
-        if isn != 0 {
+        if isn != Seq::ZERO {
             o.iss = isn;
         }
         let r = Request::new(s, &o, &cfg(&self.sk.net), &limits(&opts, caps));
@@ -287,8 +291,7 @@ impl TcpSock {
         self.init_child_cb(&mut g.cb, opts, caps);
         g.cb.ext_hdr_len = syn_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
         // A backup key's cookie: the SYN-ACK carries the primary's
-        g.cb.synack_foc = foc;
-        g.cb.fastopen_open(s, skb, o, now, &mut out);
+        g.cb.fastopen_open(s, skb, o, foc, now, &mut out);
         if !net.tcp.hash(t, &eh) {
             return fail();
         }
@@ -440,12 +443,12 @@ impl TcpSock {
             return None;
         };
         let o = Open {
-            iss: s.ack.wrapping_sub(1),
+            iss: s.ack - 1,
             ts_off: tsoff,
             ..o
         };
         let syn = SegIn {
-            seq: s.seq.wrapping_sub(1),
+            seq: s.seq - 1,
             ..*s
         };
         let opts = *self.listen_opts.lock();

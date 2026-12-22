@@ -6,7 +6,8 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use super::cb::{
-    Cfg, MSS_DEFAULT, Open, Out, RCV_SHUTDOWN, RTO_MAX, TIMEWAIT_LEN, TcpCb, TcpState, flags, wake,
+    Cfg, MSS_DEFAULT, Open, Out, RCV_SHUTDOWN, RTO_MAX, Seq, TIMEWAIT_LEN, TcpCb, TcpState, flags,
+    wake,
 };
 use super::output::HEAD_TRUESIZE;
 use super::req::ReqState;
@@ -91,8 +92,8 @@ impl SegIn<'_> {
     /// Its header as parsed
     fn hdr(&self) -> super::cb::Seg {
         let mut h = super::cb::Seg {
-            seq: self.seq,
-            ack: self.ack,
+            seq: Seq::new(self.seq),
+            ack: Seq::new(self.ack),
             flags: self.flags,
             wnd: self.wnd,
             mss: self.mss,
@@ -144,8 +145,8 @@ fn wire(out: &Out) -> Vec<Seg> {
                 assert!(segs > 1 && n.div_ceil(size) == segs);
             }
             Seg {
-                seq: h.seq,
-                ack: h.ack,
+                seq: h.seq.raw(),
+                ack: h.ack.raw(),
                 flags: h.flags,
                 wnd: h.wnd,
                 mss: h.mss,
@@ -177,7 +178,7 @@ fn seg_in(s: &Seg) -> SegIn<'_> {
 /// Opening values: ISS `iss`, our MSS `mss`
 fn open(iss: u32, mss: u32) -> Open {
     Open {
-        iss,
+        iss: Seq::new(iss),
         ts_off: iss.wrapping_mul(7919),
         mss,
         ..Open::default()
@@ -542,7 +543,7 @@ fn piece(seq: u32, len: usize, v: u8) -> Box<SkBuff> {
 fn to_b<'a>(p: &Pair, seq: u32, fl: u8, data: &'a [u8]) -> SegIn<'a> {
     SegIn {
         seq,
-        ack: p.b.snd_una,
+        ack: p.b.snd_una.raw(),
         flags: fl,
         wnd: 1000,
         ts: Some((p.a.tsval(), p.b.tsval())),

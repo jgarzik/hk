@@ -11,7 +11,7 @@
 
 use alloc::boxed::Box;
 
-use super::cb::{Out, TcpCb, after};
+use super::cb::{Out, Seq, TcpCb};
 use super::output::{HEAD_TRUESIZE, stream_alloc};
 use super::recovery::CaState;
 use crate::mm::alloc::page_alloc::Gfp;
@@ -33,8 +33,8 @@ pub(super) struct Mtup {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Probe {
     pub mtu: u32,
-    pub start: u32,
-    pub end: u32,
+    pub start: Seq,
+    pub end: Seq,
 }
 
 /// What became of the chance to probe (Linux tcp_mtu_probe's result)
@@ -128,7 +128,7 @@ impl TcpCb {
     /// tcp_mtup_probe_success)
     pub(super) fn mtup_acked(&mut self) {
         let una = self.snd_una;
-        let Some(p) = self.mtup.probe.filter(|p| !after(p.end, una)) else {
+        let Some(p) = self.mtup.probe.filter(|p| p.end.before_eq(una)) else {
             return;
         };
         self.prior_ssthresh = self.current_ssthresh();
@@ -180,12 +180,12 @@ impl TcpCb {
         // The duplicate ACKs that show its loss need this much
         let mss = u64::from(self.live.mss.get());
         let need = u64::from(size) + (u64::from(self.reordering) + 1) * mss;
-        let unsent = self.write_seq.wrapping_sub(self.snd_nxt);
+        let unsent = self.write_seq.distance(self.snd_nxt);
         if u64::from(unsent) < need || u64::from(self.snd_wnd) < need {
             return Probed::No;
         }
-        let end = self.snd_nxt.wrapping_add(need as u32);
-        if after(end, self.snd_una.wrapping_add(self.snd_wnd)) {
+        let end = self.snd_nxt + need as u32;
+        if end.after(self.snd_una + self.snd_wnd) {
             return Probed::Wait;
         }
         // "With none in flight, don't stall"
@@ -208,7 +208,7 @@ impl TcpCb {
         self.mtup.probe = Some(Probe {
             mtu: self.mss_to_mtu(size),
             start,
-            end: start.wrapping_add(size),
+            end: start + size,
         });
         Probed::Sent
     }
@@ -235,9 +235,9 @@ impl TcpCb {
             s.set_bytes(d);
             if ok {
                 n.set_truesize(n.truesize() + k);
-                n.tcp_mut().end_seq = seq.wrapping_add(n.len() as u32);
+                n.tcp_mut().end_seq = seq + n.len() as u32;
                 s.set_truesize(s.truesize().saturating_sub(k));
-                s.tcp_mut().seq = s.tcp().seq.wrapping_add(k as u32);
+                s.tcp_mut().seq += k as u32;
             }
             match s.is_empty() {
                 true => self.wmem_free(s),
