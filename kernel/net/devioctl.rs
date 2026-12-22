@@ -11,14 +11,15 @@ use core::mem::size_of;
 
 use crate::net::NetNamespace;
 use crate::net::device::{NetDevice, TXQLEN_MAX};
-use crate::net::inet::fib::{self, FibConfig, NLM_F_CREATE, RT_TABLE_MAIN, RTPROT_BOOT, RouteType};
-use crate::net::inet::ifaddr::{
-    self, IFNAMSIZ, InIfaddr, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE,
-    inet_make_mask, inet_mask_len,
-};
-use crate::net::ipv4::Ipv4Addr;
+use crate::net::inet::fib::{self, FibConfig};
+use crate::net::inet::ifaddr::{self, InIfaddr, inet_make_mask, inet_mask_len};
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::netlink::NlInfo;
 use crate::net::rtnl;
+use crate::net::uapi::{
+    IFNAMSIZ, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE,
+};
+use crate::net::uapi::{NLM_F_CREATE, RT_TABLE_MAIN, RTPROT_BOOT, RouteType};
 use crate::uaccess::{UaccessError, UserPtr, ioctl_rw, ioctl_write, strndup_user_bytes};
 use crate::util::error::KernelError;
 use crate::util::pod::{FromBytes, IntoBytes};
@@ -442,7 +443,8 @@ impl Ctx<'_> {
                 let mut n = o.dup();
                 n.broadcast = Ipv4Addr(0);
                 n.scope = RT_SCOPE_UNIVERSE;
-                n.set_lifetime(ifaddr::INFINITY_LIFE_TIME, ifaddr::INFINITY_LIFE_TIME);
+                use crate::net::uapi::INFINITY_LIFE_TIME;
+                n.set_lifetime(INFINITY_LIFE_TIME, INFINITY_LIFE_TIME);
                 n
             }
             None => InIfaddr::new(sin, plen, label),

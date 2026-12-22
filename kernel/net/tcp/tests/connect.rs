@@ -243,7 +243,7 @@ fn shutdown_in_syn_received_sends_fin() {
 /// and the child, ESTABLISHED by that ACK, carries data both ways
 #[test]
 fn syncookie_handshake() {
-    use crate::net::ipv4::Ipv4Addr;
+    use crate::net::inet::ipv4::Ipv4Addr;
     use crate::net::tcp::output::Tuple;
     use crate::net::tcp::req::{Limits, ReqState, Request};
     use crate::net::tcp::syncookies::{

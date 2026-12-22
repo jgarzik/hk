@@ -13,7 +13,7 @@ use crate::net::ethtool::{
     stats_count,
 };
 use crate::net::rtnl::{self, RtnlGuard};
-use crate::net::{ethtool, features};
+use crate::net::{core::features, ethtool};
 use crate::uaccess::{UserPtr, ioctl_read};
 use crate::util::error::KernelError;
 use crate::util::pod::FromBytes;

@@ -13,10 +13,10 @@ use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::csum::{csum, csum_view, finish};
 use crate::net::device::NetDevice;
-use crate::net::inet6::route::{Flowi6, ip6_route_output};
-use crate::net::ipv6::{
+use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum,
 };
+use crate::net::inet6::route::{Flowi6, ip6_route_output};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
 
@@ -181,14 +181,14 @@ pub fn icmpv6_rcv(
             }
         }
         ty::ECHO_REPLY => {
-            crate::net::ping6::ping6_rcv(net, dev, saddr, daddr, hop_limit, &skb);
+            crate::net::inet6::ping6::ping6_rcv(net, dev, saddr, daddr, hop_limit, &skb);
         }
         ty::ROUTER_SOLICITATION
         | ty::ROUTER_ADVERTISEMENT
         | ty::NEIGHBOR_SOLICITATION
         | ty::NEIGHBOR_ADVERTISEMENT
         | ty::REDIRECT => {
-            crate::net::ndisc::ndisc_rcv(net, dev, saddr, daddr, hop_limit, hdr, skb);
+            crate::net::inet6::ndisc::ndisc_rcv(net, dev, saddr, daddr, hop_limit, hdr, skb);
         }
         ty::DEST_UNREACH | ty::PKT_TOOBIG | ty::TIME_EXCEED | ty::PARAMPROB => {
             handle_error(net, dev, saddr, hdr, &skb);
@@ -315,8 +315,8 @@ fn handle_error(
         errno,
     };
     match inner_proto {
-        crate::net::ipv6::NEXTHDR_TCP => crate::net::tcp6::tcp6_err(net, &err),
-        crate::net::ipv6::NEXTHDR_UDP => crate::net::udp6::udp6_err(net, &err),
+        crate::net::inet6::ipv6::NEXTHDR_TCP => crate::net::inet6::tcp6::tcp6_err(net, &err),
+        crate::net::inet6::ipv6::NEXTHDR_UDP => crate::net::inet6::udp6::udp6_err(net, &err),
         _ => {}
     }
 }

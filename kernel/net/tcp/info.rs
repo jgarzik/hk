@@ -169,7 +169,7 @@ pub fn tcp_info(cb: &TcpCb, now: u64) -> Vec<u8> {
 }
 
 /// Address as the raw network-order word (Linux prints __be32 with %08X)
-fn raw(a: crate::net::ipv4::Ipv4Addr) -> u32 {
+fn raw(a: crate::net::inet::ipv4::Ipv4Addr) -> u32 {
     u32::from_ne_bytes(a.to_be_bytes())
 }
 

@@ -10,15 +10,15 @@ use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::af_inet6::{
+use crate::net::core::dev;
+use crate::net::csum::{csum, finish};
+use crate::net::inet6::af_inet6::{
     IPPROTO_ICMPV6, Inet6, RxInfo6, SOL_IPV6, emit_rx_cmsg6, encode_sin6, ip6f, parse_sin6,
     parse_sin6_or_unspec, parse_tx_cmsg6,
 };
-use crate::net::csum::{csum, finish};
-use crate::net::dev;
-use crate::net::icmpv6::{ICMPV6_HLEN, ty as icmp6_ty};
+use crate::net::inet6::icmpv6::{ICMPV6_HLEN, ty as icmp6_ty};
+use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_ICMP, pseudo_header_checksum};
 use crate::net::inet6::route::{Flowi6, ip6_route_output};
-use crate::net::ipv6::{self, Ipv6Addr, NEXTHDR_ICMP, pseudo_header_checksum};
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
 use crate::net::skb::SkBuff;
 use crate::net::sock::Sock;

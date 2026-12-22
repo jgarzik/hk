@@ -122,7 +122,7 @@ pub(crate) fn flags_changed(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetD
     }
     if dev.is_up() && changes & flags::IFF_NOARP != 0 {
         // Linux arp_netdev_event's NETDEV_CHANGE: neigh_changeaddr
-        crate::net::arp::arp_tbl().changeaddr(dev);
+        crate::net::inet::arp::arp_tbl().changeaddr(dev);
     }
 }
 
@@ -246,7 +246,7 @@ fn netdev_run_todo(mut list: ArcList<TodoList>) {
     crate::sync::rcu::rcu_barrier();
     // A carrier change still queued holds a reference
     for_each_todo(&mut list, |dev| {
-        crate::net::link_watch::clean_dev(dev);
+        crate::net::core::link_watch::clean_dev(dev);
     });
     while !list.is_empty() {
         drop(netdev_wait_allrefs_any(&mut list));
@@ -330,9 +330,7 @@ fn for_each_todo(list: &mut ArcList<TodoList>, mut f: impl FnMut(&Arc<NetDevice>
     }
 }
 
-fn now_ms() -> u64 {
-    crate::time::monotonic_ns() / 1_000_000
-}
+use crate::net::now_ms;
 
 /// Unregister the devices of a namespace whose last active reference
 /// went (Linux cleanup_net -> default_device_exit_batch, loopback last;
@@ -366,8 +364,8 @@ pub fn netns_exit(net: &Arc<crate::net::NetNamespace>) {
     }
     // Device-less proxy entries go with their namespace (Linux keeps
     // them until the table is cleared: a leak)
-    crate::net::arp::arp_tbl().phash.net_exit(net.id);
-    if let Some(tbl6) = crate::net::ndisc::nd_tbl_get() {
+    crate::net::inet::arp::arp_tbl().phash.net_exit(net.id);
+    if let Some(tbl6) = crate::net::inet6::ndisc::nd_tbl_get() {
         tbl6.phash.net_exit(net.id);
     }
     drop(r);
@@ -394,7 +392,7 @@ pub fn dev_set_mtu(
         // Linux NETDEV_CHANGEMTU: inetdev_event, addrconf_notify, fib_netdev_event,
         // nh_netdev_event
         crate::net::inet::ifaddr::inetdev_changemtu(rtnl, net, dev);
-        if mtu < crate::net::ipv6::IPV6_MIN_MTU {
+        if mtu < crate::net::inet6::ipv6::IPV6_MIN_MTU {
             crate::net::inet6::ifaddr::inet6dev_down(rtnl, net, dev);
         } else {
             dev.in6_dev()
@@ -423,10 +421,10 @@ pub fn dev_set_mac_address(
         _ => {}
     }
     dev.store_mac(mac, crate::net::device::addr_assign::SET);
-    if let Some(tbl) = crate::net::arp::arp_tbl_get() {
+    if let Some(tbl) = crate::net::inet::arp::arp_tbl_get() {
         tbl.changeaddr(dev);
     }
-    if let Some(tbl6) = crate::net::ndisc::nd_tbl_get() {
+    if let Some(tbl6) = crate::net::inet6::ndisc::nd_tbl_get() {
         tbl6.changeaddr(dev);
     }
     rtnetlink::notify_link(net, dev, 0);
@@ -654,7 +652,7 @@ mod tests {
             Ok(())
         }
 
-        fn set_rx_mode(&self, _mode: &crate::net::dev_addr::RxMode<'_>) {
+        fn set_rx_mode(&self, _mode: &crate::net::core::dev_addr::RxMode<'_>) {
             self.modes.fetch_add(1, Relaxed);
         }
     }
@@ -703,7 +701,7 @@ mod tests {
             [0; 6]
         }
 
-        fn set_rx_mode(&self, mode: &crate::net::dev_addr::RxMode<'_>) {
+        fn set_rx_mode(&self, mode: &crate::net::core::dev_addr::RxMode<'_>) {
             let add = if mode.promisc { 1 } else { 0x100 };
             self.0.fetch_add(add, core::sync::atomic::Ordering::Relaxed);
         }

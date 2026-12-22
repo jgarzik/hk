@@ -211,7 +211,7 @@ pub(super) fn run(bc: &[u8], e: &InetDiagEntry<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::ipv4::Ipv4Addr;
+    use crate::net::inet::ipv4::Ipv4Addr;
 
     fn entry() -> InetDiagEntry<'static> {
         InetDiagEntry {

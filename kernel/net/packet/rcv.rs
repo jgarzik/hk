@@ -14,8 +14,8 @@ use crate::util::rculist::RcuList;
 
 use super::{ETH_P_802_2, ETH_P_802_3, ETH_P_ALL, PacketSock, SLL_LEN, Sll, pf};
 use crate::io::poll::{POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
+use crate::net::core::dev::Tap;
 use crate::net::csum::Summed;
-use crate::net::dev::Tap;
 use crate::net::ethernet::{ETH_HLEN, PktType};
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
 use crate::net::skb::data::View;

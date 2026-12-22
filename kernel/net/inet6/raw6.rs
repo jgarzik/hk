@@ -15,15 +15,17 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::af_inet6::{
+use crate::net::core::dev;
+use crate::net::csum::{csum, finish};
+use crate::net::inet6::af_inet6::{
     ICMPV6_FILTER, IPPROTO_ICMPV6, Inet6, RxInfo6, SOL_ICMPV6, SOL_IPV6, emit_rx_cmsg6,
     encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
 };
-use crate::net::csum::{csum, finish};
-use crate::net::dev;
 use crate::net::inet6::ifaddr::ipv6_chk_addr;
+use crate::net::inet6::ipv6::{
+    self, IPV6_HLEN, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum,
+};
 use crate::net::inet6::route::{Flowi6, ip6_route_output};
-use crate::net::ipv6::{self, IPV6_HLEN, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum};
 use crate::net::mib::INUSE_RAW6;
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
 use crate::net::skb::SkBuff;
@@ -377,7 +379,7 @@ impl ProtoOps for Raw6Sock {
                 .copy_from_slice(&payload);
             skb.mark_network_header();
             skb.dev = Some(Arc::clone(&rt.dev));
-            crate::net::ndisc::output(&rt.dev, rt.nexthop(), skb)?;
+            crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb)?;
             dev::netif_rx_flush_local();
             return Ok(len);
         }

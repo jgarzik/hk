@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::page_alloc::Gfp;
-use crate::net::ipv6::{IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_FRAGMENT};
+use crate::net::inet6::ipv6::{IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_FRAGMENT};
 use crate::net::skb::SkBuff;
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
@@ -128,16 +128,7 @@ impl Default for Frag6Table {
     }
 }
 
-fn now_ms() -> u64 {
-    #[cfg(not(test))]
-    {
-        crate::time::monotonic_ns() / 1_000_000
-    }
-    #[cfg(test)]
-    {
-        0
-    }
-}
+use crate::net::now_ms;
 
 impl Frag6Table {
     /// Allocate the next 32-bit fragment identification value.

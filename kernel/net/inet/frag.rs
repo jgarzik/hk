@@ -39,9 +39,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::route::OutKey;
 use crate::net::inet::rt_input::{InKey, Input, input};
-use crate::net::ipv4::Ipv4Addr;
 use crate::net::mib::*;
 use crate::net::skb::{SkBuff, SkbCb, SkbTree};
 use crate::sync::Spinlock;
@@ -161,7 +161,8 @@ impl Frags {
         let fihl = if off == 0 {
             ihl
         } else {
-            self.first_ihl.unwrap_or(crate::net::ipv4::IP_HLEN_MIN)
+            self.first_ihl
+                .unwrap_or(crate::net::inet::ipv4::IP_HLEN_MIN)
         };
         if end <= off || fihl + new_len > IP_MAX {
             return Ins::Kill;
@@ -276,7 +277,7 @@ fn assemble(f: &Frags, last: &Meta) -> Option<Box<SkBuff>> {
     out[7] = 0;
     out[10] = 0;
     out[11] = 0;
-    let c = crate::net::ipv4::ip_checksum(&out[..ihl]);
+    let c = crate::net::inet::ipv4::ip_checksum(&out[..ihl]);
     out[10..12].copy_from_slice(&c.to_be_bytes());
     s.dev = last.dev.clone();
     s.pkt_type = last.pkt_type;
@@ -479,7 +480,7 @@ impl FragTable {
             return None;
         }
         let secs = net.sysctl.frag_time.load(Ordering::Relaxed).max(1) as u64;
-        let at = crate::net::neigh::now_ms().saturating_add(secs * 1000);
+        let at = crate::net::now_ms().saturating_add(secs * 1000);
         q.timer.reset(q, at.saturating_mul(1_000_000));
         self.mem.fetch_sub(st.mem, Ordering::Relaxed);
         let rid = st.rid;
@@ -549,7 +550,7 @@ impl FragTable {
         b.add_head_rcu(q.clone());
         drop(b);
         let secs = net.sysctl.frag_time.load(Ordering::Relaxed).max(1) as u64;
-        let at = crate::net::neigh::now_ms().saturating_add(secs * 1000);
+        let at = crate::net::now_ms().saturating_add(secs * 1000);
         q.timer.reset(&q, at.saturating_mul(1_000_000));
         drop(st);
         Some(q)
@@ -666,7 +667,7 @@ fn ip_expire(q: Arc<FragQueue>) {
         _ => false,
     };
     if ours {
-        crate::net::icmp::frag_expired(&net, first.view().first(ihl + 8));
+        crate::net::inet::icmp::frag_expired(&net, first.view().first(ihl + 8));
     }
 }
 
@@ -709,7 +710,7 @@ mod tests {
         assert_eq!(u16::from_be_bytes([d[2], d[3]]), 44);
         assert_eq!(&d[20..36], &[1; 16]);
         assert_eq!(&d[36..], &[2; 8]);
-        assert_eq!(crate::net::ipv4::ip_checksum(&d[..20]), 0);
+        assert_eq!(crate::net::inet::ipv4::ip_checksum(&d[..20]), 0);
 
         let mut q = Frags::default();
         assert_eq!(ins(&mut q, 16, 4, 2, false), Ins::More);

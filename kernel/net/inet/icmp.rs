@@ -30,15 +30,17 @@ use crate::mm::page_alloc::Gfp;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::net::NetNamespace;
-use crate::net::af_inet::RxInfo;
 use crate::net::csum::csum_view;
 use crate::net::ethernet::PktType;
-use crate::net::inet::fib::RouteType;
+use crate::net::inet::af_inet::RxInfo;
+use crate::net::inet::ipv4::{
+    self, IP_HLEN_MIN, IPPROTO_ICMP, IpParams, Ipv4Addr, ip_checksum, pmtu,
+};
 use crate::net::inet::route;
-use crate::net::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, IpParams, Ipv4Addr, ip_checksum, pmtu};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
 use crate::net::skb::data::View;
+use crate::net::uapi::RouteType;
 use crate::sync::waitqueue::WaitQueue;
 
 /// ICMP header length
@@ -286,7 +288,7 @@ pub fn icmp_rcv(mut skb: SkBuff) {
         icmp_type::ECHO_REPLY => {
             ICMP_IN_ECHO_REPS.fetch_add(1, Ordering::Relaxed);
             ICMP_ECHO_REPLY_WQ.wake_all();
-            crate::net::ping::ping_rcv(&net, &skb);
+            crate::net::inet::ping::ping_rcv(&net, &skb);
         }
         icmp_type::DEST_UNREACH
         | icmp_type::TIME_EXCEEDED
@@ -361,7 +363,7 @@ fn icmp_reply(
     if bad(src) {
         return;
     }
-    let now = crate::net::neigh::now_ms();
+    let now = crate::net::now_ms();
     let code = code.or(head.bytes::<2>(0).map(|b| b[1])).unwrap_or(0);
     let Some(apply) = global_allow(net, ty, code, now) else {
         return;
@@ -556,7 +558,7 @@ pub fn update_route(net: &NetNamespace, e: &IcmpErr<'_>) {
 /// is the kernel's own, the rest a ping socket's
 fn icmp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     if e.l4()[0] != icmp_type::ECHO_REPLY {
-        crate::net::ping::ping_err(net, e);
+        crate::net::inet::ping::ping_err(net, e);
     } else {
         update_route(net, e);
     }
@@ -564,7 +566,7 @@ fn icmp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
 
 /// Hand an error to the raw sockets and the inner protocol
 fn deliver_err(net: &NetNamespace, e: &IcmpErr<'_>) {
-    crate::net::raw::raw_err(net, e);
+    crate::net::inet::raw::raw_err(net, e);
     match e.proto() {
         ipv4::IPPROTO_TCP => crate::net::tcp::tcp_err(net, e),
         ipv4::IPPROTO_UDP => crate::net::udp::udp_err(net, e),
@@ -631,7 +633,7 @@ pub fn icmp_send(net: &NetNamespace, o: &Offender<'_>, ty: u8, code: u8, rest: [
     if !may_send(net, o, ty) {
         return;
     }
-    let now = crate::net::neigh::now_ms();
+    let now = crate::net::now_ms();
     // Rate limits apply to the ratemask types, not to loopback input
     let apply = if o.in_lo {
         false

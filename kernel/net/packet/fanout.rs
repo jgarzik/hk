@@ -24,10 +24,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::mm::page_alloc::Gfp;
+use crate::net::core::dev::Tap;
+use crate::net::core::filter::{Ctx, Filter};
 use crate::net::csum::Summed;
-use crate::net::dev::Tap;
 use crate::net::ethernet::{ETH_HLEN, PktType};
-use crate::net::filter::{Ctx, Filter};
 use crate::net::gso::Gso;
 use crate::net::inet::frag::{self, Defrag};
 use crate::net::skb::SkBuff;
@@ -571,7 +571,7 @@ pub fn set_data(s: &PacketSock, v: OptIn) -> Result<(), KernelError> {
             if locked {
                 return Err(KernelError::NotPermitted);
             }
-            let prog = crate::net::filter::read_fprog(v, locked)?;
+            let prog = crate::net::core::filter::read_fprog(v, locked)?;
             let filter = try_arc(prog)?;
             let old = f.bpf.write().replace(filter);
             drop(old);

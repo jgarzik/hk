@@ -6,8 +6,8 @@ use core::mem::size_of;
 
 use super::{AF_INET, AF_INET6, Attrs, NlBuf, Pos, Reply, SkMemInfo, bc, cookie, cookie_ok};
 use crate::net::NetNamespace;
-use crate::net::af_inet::{Inet, ipf};
-use crate::net::ipv4::Ipv4Addr;
+use crate::net::inet::af_inet::{Inet, ipf};
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::sock::Sock;
 use crate::util::error::KernelError;
 use crate::util::pod::{FromBytes, IntoBytes};
@@ -276,7 +276,7 @@ impl InetReq {
         let walk: Walk = match self.protocol {
             IPPROTO_TCP => crate::net::tcp::diag::walk,
             IPPROTO_UDP => crate::net::udp::walk_diag,
-            IPPROTO_RAW => crate::net::raw::walk_diag,
+            IPPROTO_RAW => crate::net::inet::raw::walk_diag,
             _ => return Err(KernelError::NotFound),
         };
         if self.family == AF_INET {
@@ -294,7 +294,7 @@ impl InetReq {
         let skip = pos.slot;
         match self.protocol {
             IPPROTO_TCP => {
-                let rows = crate::net::tcp6::snapshot_diag(net);
+                let rows = crate::net::inet6::tcp6::snapshot_diag(net);
                 for (i, r) in rows.iter().enumerate().skip(skip) {
                     let e = InetDiagEntry {
                         state: r.state,
@@ -316,7 +316,7 @@ impl InetReq {
                 }
             }
             IPPROTO_UDP => {
-                let rows = crate::net::udp6::snapshot_diag(net);
+                let rows = crate::net::inet6::udp6::snapshot_diag(net);
                 for (i, r) in rows.iter().enumerate().skip(skip) {
                     let e = InetDiagEntry {
                         state: if r.connected { 1 } else { 7 },
@@ -337,7 +337,7 @@ impl InetReq {
                 }
             }
             IPPROTO_RAW => {
-                let rows = crate::net::raw6::snapshot_diag(net);
+                let rows = crate::net::inet6::raw6::snapshot_diag(net);
                 for (i, r) in rows.iter().enumerate().skip(skip) {
                     let e = InetDiagEntry {
                         state: 7,
@@ -408,7 +408,7 @@ impl InetReq {
                     ok(e).and_then(|()| f(e))
                 })
             }
-            _ => crate::net::raw::diag_one(net, self.raw_protocol, dst, src, dif, f),
+            _ => crate::net::inet::raw::diag_one(net, self.raw_protocol, dst, src, dif, f),
         };
         r.unwrap_or(Err(KernelError::NotFound))
     }

@@ -831,7 +831,7 @@ impl ProtoOps for PacketSock {
         skb.mark = sockc.mark;
         skb.priority = sockc.priority;
         skb.set_owner_w(self.arc()?);
-        crate::net::dev::dev_queue_xmit(skb)?;
+        crate::net::core::dev::dev_queue_xmit(skb)?;
         Ok(total)
     }
 

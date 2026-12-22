@@ -362,8 +362,8 @@ type CreateFn = fn(i32, i32) -> Result<Arc<dyn ProtoOps>, KernelError>;
 /// Registered address families
 static FAMILIES: &[(u16, CreateFn)] = &[
     (AF_UNIX, crate::net::unix::create),
-    (AF_INET, crate::net::af_inet::create),
-    (AF_INET6, crate::net::af_inet6::create),
+    (AF_INET, crate::net::inet::af_inet::create),
+    (AF_INET6, crate::net::inet6::af_inet6::create),
     (AF_NETLINK, crate::net::netlink::create),
     (AF_PACKET, crate::net::packet::create),
 ];
@@ -435,7 +435,7 @@ impl FileOps for SockFile {
         };
         let r = sock_sendmsg(&*s, &mut m, if nb { MSG_DONTWAIT } else { 0 });
         m.data.restore(from);
-        crate::net::dev::netif_rx_flush_local();
+        crate::net::core::dev::netif_rx_flush_local();
         r
     }
 
@@ -640,7 +640,7 @@ fn cap(c: u32) -> bool {
 fn sk_is_tcp(sk: &Sock) -> bool {
     matches!(sk.family, AF_INET | AF_INET6)
         && sk.stype == SOCK_STREAM
-        && sk.protocol == crate::net::af_inet::IPPROTO_TCP
+        && sk.protocol == crate::net::inet::af_inet::IPPROTO_TCP
 }
 
 /// SO_PRIORITY `val`: TC_PRIO_BESTEFFORT..=TC_PRIO_INTERACTIVE for
@@ -667,7 +667,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             return Err(KernelError::NotPermitted);
         }
         let locked = sk.filter_locked();
-        let f = try_arc(crate::net::filter::read_fprog(v, locked)?)?;
+        let f = try_arc(crate::net::core::filter::read_fprog(v, locked)?)?;
         let old = {
             let mut slot = sk.filter.write();
             if slot.locked {
@@ -709,7 +709,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
                 return Err(KernelError::InvalidArgument);
             }
-            let f = try_arc(crate::net::filter::Filter::from_ebpf(prog))?;
+            let f = try_arc(crate::net::core::filter::Filter::from_ebpf(prog))?;
             let old = {
                 let mut slot = sk.filter.write();
                 if slot.locked {
@@ -839,7 +839,7 @@ fn timeval_bytes(ns: u64) -> Vec<u8> {
 /// SO_BINDTODEVICE: interface name; empty unbinds; changing an existing
 /// binding needs CAP_NET_RAW (Linux sock_bindtoindex_locked)
 fn bindtodevice(sk: &Sock, v: OptIn) -> Result<(), KernelError> {
-    let b = v.bytes(crate::net::inet::ifaddr::IFNAMSIZ - 1)?;
+    let b = v.bytes(crate::net::uapi::IFNAMSIZ - 1)?;
     let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     let name = core::str::from_utf8(&b[..n]).map_err(|_| KernelError::NoDevice)?;
     let idx = if name.is_empty() {

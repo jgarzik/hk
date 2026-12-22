@@ -186,7 +186,7 @@ mod tests {
     /// the packet is refused
     #[test]
     fn help_finishes_partial() {
-        use crate::net::ipv4::{Ipv4Addr, pseudo_header_checksum};
+        use crate::net::inet::ipv4::{Ipv4Addr, pseudo_header_checksum};
         let (a, b) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
         let mut p = PageFrag::new();
         for n in [0usize, 1, 7, 1000] {

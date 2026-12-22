@@ -17,23 +17,25 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
+use crate::net::core::neigh::{
+    self, HASH_RND, Key, Lladdr, NeighOps, NeighTable, Neighbour, nud, upd,
+};
 use crate::net::csum::{csum, finish};
 use crate::net::device::{NetDevice, flags as dev_flags};
 use crate::net::ethernet::{ETH_ALEN, EtherType, eth_header};
-use crate::net::icmpv6::{Icmp6Hdr, ty as icmp6_ty};
-use crate::net::inet::fib::{NLM_F_CREATE, NLM_F_REPLACE, RT_TABLE_MAIN, RouteType};
 use crate::net::inet6::devconf::{self, ci};
 use crate::net::inet6::fib::{Fib6Config, IP6_RT_PRIO_ADDRCONF, rtf};
+use crate::net::inet6::icmpv6::{Icmp6Hdr, ty as icmp6_ty};
 use crate::net::inet6::ifaddr::{
     IFA_F_DADFAILED, IFA_F_NODAD, IFA_F_TENTATIVE, IFAPROT_KERNEL_RA, Inet6Ifaddr, if_flags,
     inet6_insert_ifa, ipv6_chk_addr, ipv6_dev_get_saddr,
 };
-use crate::net::ipv6::{
+use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, mc_map, pseudo_header_checksum,
 };
 use crate::net::mib::*;
-use crate::net::neigh::{self, HASH_RND, Key, Lladdr, NeighOps, NeighTable, Neighbour, nud, upd};
 use crate::net::skb::SkBuff;
+use crate::net::uapi::{NLM_F_CREATE, NLM_F_REPLACE, RT_TABLE_MAIN, RouteType};
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 use crate::util::error::KernelError;
@@ -193,7 +195,7 @@ fn send_nd_frame(
     net.mib
         .ip6
         .upd_po(IPSTATS_MIB_OUTPKTS, IPSTATS_MIB_OUTOCTETS, total);
-    let _ = crate::net::dev::dev_queue_xmit(skb);
+    let _ = crate::net::core::dev::dev_queue_xmit(skb);
 }
 
 /// Send Neighbor Solicitation (RFC 4861 section 4.3).
@@ -861,7 +863,7 @@ pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr
     let retrans_ms = dev
         .in6_dev()
         .nd_parms
-        .get(crate::net::neigh::var::RETRANS_TIME)
+        .get(crate::net::core::neigh::var::RETRANS_TIME)
         .clamp(50, 5000) as u64;
     let ifa_weak = Arc::downgrade(ifa);
     let dev_weak = Arc::downgrade(dev);

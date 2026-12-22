@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use crate::sync::SpinRwLock;
 
 use crate::net::KernelError;
-use crate::net::dev_addr::{HwAddr, HwAddrs, RxMode};
+use crate::net::core::dev_addr::{HwAddr, HwAddrs, RxMode};
 use crate::net::inet::ifaddr::InDevice;
 use crate::net::inet6::ifaddr::Inet6Dev;
 use crate::net::skb::SkBuff;
@@ -370,7 +370,7 @@ pub struct NetDevice {
     max_mtu: u32,
 
     /// What it can do and may be asked to (`features::*`)
-    pub features: crate::net::features::DevFeatures,
+    pub features: crate::net::core::features::DevFeatures,
 
     /// Device statistics
     pub stats: NetDeviceStats,
@@ -463,10 +463,10 @@ pub struct NetDevice {
     dev_list: crate::util::list::Link,
     /// Its ARP entries (Linux dev->neighbours[NEIGH_ARP_TABLE]), under
     /// the ARP table's lock
-    pub neighbours: crate::net::neigh::DevNeighbours,
+    pub neighbours: crate::net::core::neigh::DevNeighbours,
     /// Its NDP entries (Linux dev->neighbours[NEIGH_ND_TABLE]), under
     /// the ND table's lock
-    pub neighbours6: crate::net::neigh::DevNeighbours,
+    pub neighbours6: crate::net::core::neigh::DevNeighbours,
     /// On the unregistration todo list (Linux todo_list; `net::rtnl`)
     todo_list: crate::util::list::Link,
 }
@@ -480,7 +480,8 @@ impl NetDevice {
     pub fn new(name: String, mac: [u8; 6], link: LinkInfo, ops: Arc<dyn NetDeviceOps>) -> Self {
         let mtu = ops.mtu();
         let max_mtu = ops.max_mtu();
-        let features = crate::net::features::DevFeatures::new(ops.features(), ops.fixed_features());
+        let features =
+            crate::net::core::features::DevFeatures::new(ops.features(), ops.fixed_features());
         let link_kind = ops.link_kind();
         let flags = link.flags;
         let (txqlen, bcast) = (link.txqlen, mac_word(&link.broadcast));
@@ -529,8 +530,8 @@ impl NetDevice {
             parent: spin::Once::new(),
             kdev: spin::Once::new(),
             dev_list: crate::util::list::Link::new(),
-            neighbours: crate::net::neigh::dev_neighbours(),
-            neighbours6: crate::net::neigh::dev_neighbours(),
+            neighbours: crate::net::core::neigh::dev_neighbours(),
+            neighbours6: crate::net::core::neigh::dev_neighbours(),
             todo_list: crate::util::list::Link::new(),
         }
     }
@@ -633,7 +634,7 @@ impl NetDevice {
         };
         self.carrier_changes.fetch_add(1, Ordering::Relaxed);
         if let Some(this) = this.upgrade() {
-            crate::net::link_watch::fire_event(&this);
+            crate::net::core::link_watch::fire_event(&this);
         }
     }
 

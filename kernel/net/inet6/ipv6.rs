@@ -6,14 +6,14 @@ use alloc::sync::Arc;
 use core::fmt;
 
 use crate::net::NetNamespace;
+use crate::net::core::neigh::Lladdr;
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{self, EtherType};
-use crate::net::icmpv6;
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet6::frag::{FRAG6_HLEN, Frag6Hdr, Frag6Params, Reasm6, fragment_ipv6};
+use crate::net::inet6::icmpv6;
 use crate::net::inet6::route::{Input6, Rt6Info, ip6_route_input};
-use crate::net::ipv4::Ipv4Addr;
 use crate::net::mib::*;
-use crate::net::neigh::Lladdr;
 use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
 
@@ -263,7 +263,7 @@ impl Ipv6Addr {
 
     /// RTNL/ifaddr scope (`RT_SCOPE_*`, Linux `ipv6_addr_scope2type` inverse).
     pub fn rt_scope(self) -> u8 {
-        use crate::net::inet::ifaddr::{RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE};
+        use crate::net::uapi::{RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE};
         const RT_SCOPE_SITE: u8 = 200;
         let ty = self.addr_type();
         if ty & addr_type::LOOPBACK != 0 {
@@ -602,7 +602,7 @@ fn ip6_forward(
     h[7] = hdr.hop_limit - 1;
     skb.dev = Some(Arc::clone(&rt.dev));
     net.mib.ip6.inc(IPSTATS_MIB_OUTFORWDATAGRAMS);
-    let _ = crate::net::ndisc::output(&rt.dev, rt.nexthop(), skb);
+    let _ = crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb);
 }
 
 /// Walk IPv6 extension headers and deliver to the upper-layer protocol
@@ -799,12 +799,12 @@ fn ip6_local_deliver(
         return;
     }
     net.mib.ip6.inc(IPSTATS_MIB_INDELIVERS);
-    let raw_delivered = crate::net::raw6::raw6_rcv(net, dev, &hdr, nexthdr, &skb);
+    let raw_delivered = crate::net::inet6::raw6::raw6_rcv(net, dev, &hdr, nexthdr, &skb);
 
     match nexthdr {
         NEXTHDR_ICMP => icmpv6::icmpv6_rcv(net, dev, saddr, daddr, hdr.hop_limit, skb),
-        NEXTHDR_TCP => crate::net::tcp6::tcp6_rcv(net, dev, saddr, daddr, skb),
-        NEXTHDR_UDP => crate::net::udp6::udp6_rcv(
+        NEXTHDR_TCP => crate::net::inet6::tcp6::tcp6_rcv(net, dev, saddr, daddr, skb),
+        NEXTHDR_UDP => crate::net::inet6::udp6::udp6_rcv(
             net,
             dev,
             saddr,
@@ -950,7 +950,7 @@ pub fn ip6_output(
                 .ip6
                 .upd_po(IPSTATS_MIB_OUTPKTS, IPSTATS_MIB_OUTOCTETS, frag.len());
             net.mib.ip6.inc(IPSTATS_MIB_FRAGCREATES);
-            crate::net::ndisc::output(&rt.dev, rt.nexthop(), frag)?;
+            crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), frag)?;
         }
         return Ok(());
     }
@@ -971,7 +971,7 @@ pub fn ip6_output(
     net.mib
         .ip6
         .upd_po(IPSTATS_MIB_OUTPKTS, IPSTATS_MIB_OUTOCTETS, skb.len());
-    crate::net::ndisc::output(&rt.dev, rt.nexthop(), skb)
+    crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb)
 }
 
 /// Neighbour output callback: prepend Ethernet header (`EtherType::Ipv6`) and
@@ -980,7 +980,7 @@ pub fn ip6_finish_output(mut skb: Box<SkBuff>, dst_mac: Lladdr) -> Result<(), Ke
     let dev = skb.dev.clone().ok_or(KernelError::NoDevice)?;
     ethernet::eth_header(&mut skb, &dst_mac, &dev.mac(), EtherType::Ipv6)
         .ok_or(KernelError::OutOfMemory)?;
-    crate::net::dev::dev_queue_xmit(skb)
+    crate::net::core::dev::dev_queue_xmit(skb)
 }
 
 /// Neighbour resolution failure callback: send ICMPv6 Address Unreachable back

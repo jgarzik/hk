@@ -38,8 +38,8 @@ use super::cb::{
 use super::output::Tuple;
 use super::timer::now_ms;
 use crate::net::NetNamespace;
+use crate::net::inet::ipv4::IpParams;
 use crate::net::inet::port::BindInfo;
-use crate::net::ipv4::IpParams;
 use crate::net::mib::{
     LINUX_MIB_PAWS_TW_REJECTED, LINUX_MIB_TCPACKSKIPPEDFINWAIT2, LINUX_MIB_TCPACKSKIPPEDTIMEWAIT,
     NetMib, TCP_MIB_OUTSEGS,

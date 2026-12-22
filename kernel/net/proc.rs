@@ -55,7 +55,7 @@ fn dev_seq_show(m: &mut crate::fs::proc::seq::SeqBuf, dev: &crate::net::device::
 /// network-order u32 in hex, every line padded to 127 columns; the
 /// table walked under RCU into a fixed buffer
 pub fn proc_net_route(net: &crate::net::NetNamespace) -> Vec<u8> {
-    use crate::net::inet::fib::RT_TABLE_MAIN;
+    use crate::net::uapi::RT_TABLE_MAIN;
     crate::fs::proc::seq::generate(|m| {
         let _ = writeln!(
             m,
@@ -73,7 +73,7 @@ pub fn proc_net_route(net: &crate::net::NetNamespace) -> Vec<u8> {
 
 /// One route's line of `/proc/net/route` (Linux fib_route_seq_show)
 fn route_seq_show(m: &mut crate::fs::proc::seq::SeqBuf, e: &crate::net::inet::fib::FibEntry) {
-    use crate::net::inet::fib::RouteType;
+    use crate::net::uapi::RouteType;
     const RTF_UP: u32 = 0x0001;
     const RTF_GATEWAY: u32 = 0x0002;
     const RTF_HOST: u32 = 0x0004;
@@ -118,10 +118,8 @@ fn route_seq_show(m: &mut crate::fs::proc::seq::SeqBuf, e: &crate::net::inet::fi
 /// prints routing tables (`Main:`, `Local:`, or `Id <n>:`) with Linux's
 /// `|-- x.x.x.x` and `/len scope type` format under RCU.
 pub fn proc_net_fib_trie(net: &crate::net::NetNamespace) -> Vec<u8> {
-    use crate::net::inet::fib::{RT_TABLE_LOCAL, RT_TABLE_MAIN, RouteType};
-    use crate::net::inet::ifaddr::{
-        RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE,
-    };
+    use crate::net::uapi::{RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE};
+    use crate::net::uapi::{RT_TABLE_LOCAL, RT_TABLE_MAIN, RouteType};
     const RT_SCOPE_SITE: u8 = 200;
     let type_name = |t: RouteType| match t {
         RouteType::Unspec => "UNSPEC",
@@ -186,7 +184,7 @@ pub fn proc_net_fib_trie(net: &crate::net::NetNamespace) -> Vec<u8> {
 
 /// `/proc/net/fib_triestat` (Linux net/ipv4/fib_trie.c fib_triestat_seq_show)
 pub fn proc_net_fib_triestat(net: &crate::net::NetNamespace) -> Vec<u8> {
-    use crate::net::inet::fib::{RT_TABLE_LOCAL, RT_TABLE_MAIN};
+    use crate::net::uapi::{RT_TABLE_LOCAL, RT_TABLE_MAIN};
     crate::fs::proc::seq::generate(|m| {
         let _ = writeln!(
             m,
@@ -533,7 +531,12 @@ fn ipstats_show(
         .devconf_all
         .get(crate::net::inet::devconf::ci::FORWARDING);
     let fwd = if fwd != 0 { 1 } else { 2 };
-    let _ = write!(m, "\nIp: {} {}", fwd, crate::net::ipv4::IP_DEFAULT_TTL);
+    let _ = write!(
+        m,
+        "\nIp: {} {}",
+        fwd,
+        crate::net::inet::ipv4::IP_DEFAULT_TTL
+    );
     for &(_, f) in SNMP4_IPSTATS_LIST {
         let _ = write!(m, " {}", mib.ip.fold(f));
     }

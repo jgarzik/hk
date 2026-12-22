@@ -24,8 +24,8 @@ use alloc::vec::Vec;
 
 use spin::Once;
 
+use super::core::link_watch;
 use super::device::NetDevice;
-use super::link_watch;
 use super::rtnl::{self, RtnlGuard};
 use crate::base::{Class, Device, DeviceInfo, device_create};
 use crate::fs::kernfs::{self, KNode};

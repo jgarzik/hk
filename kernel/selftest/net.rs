@@ -8,7 +8,7 @@ pub(super) fn run(check: &mut dyn FnMut(&str, bool, u64)) {
     // init namespace belongs to userspace): bring lo up (127.0.0.1/8
     // appears, like Linux), add 192.0.2.1/24 on it, ping both. Request
     // and reply travel xmit -> netif_rx backlog -> softnet -> icmp_rcv.
-    use crate::net::icmp;
+    use crate::net::inet::icmp;
     use crate::net::inet::ifaddr::{InIfaddr, inet_insert_ifa};
     use crate::net::netlink::NlInfo;
     use crate::net::{Ipv4Addr, device::flags::IFF_UP, rtnl};

@@ -8,18 +8,19 @@
 //! looks up table local, 32766 main, 32767 default.
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
-use crate::net::fib_rules::{
+use crate::net::core::fib_rules::{
     FR_ACT_BLACKHOLE, FR_ACT_PROHIBIT, FR_ACT_TO_TBL, FR_ACT_UNREACHABLE, FRA_DSCP, FRA_DSCP_MASK,
     FRA_DST, FRA_FLOW, FRA_FLOWLABEL, FRA_FLOWLABEL_MASK, FRA_SRC, FibRule, FibRules, RuleFlow,
     RuleHdr, RulesOps,
 };
-use crate::net::inet::fib::{FlowKey, RT_TABLE_DEFAULT, RT_TABLE_LOCAL, RT_TABLE_MAIN};
+use crate::net::device::NetDevice;
+use crate::net::inet::fib::FlowKey;
 use crate::net::inet::ifaddr::inet_make_mask;
-use crate::net::ipv4::Ipv4Addr;
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::netlink::ExtAck;
 use crate::net::netlink::attr::{Attrs, NlBuf, attr_size};
 use crate::net::rtnl::RtnlGuard;
+use crate::net::uapi::{RT_TABLE_DEFAULT, RT_TABLE_LOCAL, RT_TABLE_MAIN};
 use crate::util::error::KernelError;
 
 /// Multicast group (Linux RTNLGRP_IPV4_RULE)

@@ -20,18 +20,18 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use crate::io::poll::{POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::af_inet::IPPROTO_UDP;
-use crate::net::af_inet6::{
+use crate::net::core::dev;
+use crate::net::csum::{csum, csum_view, finish};
+use crate::net::inet::af_inet::IPPROTO_UDP;
+use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::inet6::af_inet6::{
     Inet6, RxInfo6, SOL_IPV6, emit_rx_cmsg6, encode_sin4, encode_sin6, ip6f, parse_sin6,
     parse_sin6_or_unspec, parse_tx_cmsg6, sin4_to_sin6,
 };
-use crate::net::csum::{csum, csum_view, finish};
-use crate::net::dev;
-use crate::net::icmpv6::Icmp6Err;
+use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ifaddr::ipv6_chk_addr;
+use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_UDP, pseudo_header_checksum};
 use crate::net::inet6::route::{Flowi6, ip6_route_output};
-use crate::net::ipv4::Ipv4Addr;
-use crate::net::ipv6::{self, Ipv6Addr, NEXTHDR_UDP, pseudo_header_checksum};
 use crate::net::mib::*;
 use crate::net::msg::{MSG_DONTWAIT, MSG_ERRQUEUE, MSG_OOB, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
 use crate::net::skb::SkBuff;
@@ -889,7 +889,7 @@ impl Udp6Sock {
         let off = encode_sin6(e.err.offender, 0, 0, 0);
         data[16..44].copy_from_slice(&off);
         m.cmsg
-            .put(SOL_IPV6, crate::net::af_inet6::IPV6_RECVERR, &data);
+            .put(SOL_IPV6, crate::net::inet6::af_inet6::IPV6_RECVERR, &data);
         if m.want_name {
             m.name = Some(encode_sin6(e.err.inner_dst, e.err.inner_dport, 0, 0));
         }
@@ -1029,16 +1029,16 @@ pub fn udp6_rcv(
                 crate::util::kmem::try_vec(orig_len, 0u8)
             }) && skb.view().copy_bits(0, &mut orig)
             {
-                crate::net::icmpv6::icmpv6_send(
+                crate::net::inet6::icmpv6::icmpv6_send(
                     net,
                     dev,
-                    &crate::net::icmpv6::Icmp6Send {
+                    &crate::net::inet6::icmpv6::Icmp6Send {
                         orig_saddr: saddr,
                         orig_daddr: daddr,
                         orig_nexthdr,
                         orig_pkt: &orig,
-                        err_type: crate::net::icmpv6::ty::DEST_UNREACH,
-                        err_code: crate::net::icmpv6::code::PORT_UNREACH,
+                        err_type: crate::net::inet6::icmpv6::ty::DEST_UNREACH,
+                        err_code: crate::net::inet6::icmpv6::code::PORT_UNREACH,
                         info: 0,
                     },
                 );

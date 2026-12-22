@@ -45,21 +45,20 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
-use crate::net::sock_reuseport::{self, ReuseCb};
+use crate::net::core::sock_reuseport::{self, ReuseCb};
 use crate::sync::rcu::RcuPuts;
 use crate::util::hlist_nulls::NullsLink;
 
-use crate::net::af_inet::{
-    self, IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_UDP, Inet, InetAddr, RxInfo, SOL_IP, rt_tos2priority,
-};
+use crate::net::core::features;
 use crate::net::csum::{csum_view, finish, pseudo};
 use crate::net::dgram;
-use crate::net::features;
 use crate::net::gso::{Gso, GsoType};
-use crate::net::inet::fib::RouteType;
+use crate::net::inet::af_inet::{
+    self, IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_UDP, Inet, InetAddr, RxInfo, SOL_IP, rt_tos2priority,
+};
+use crate::net::inet::ipv4::{self, IpParams, Ipv4Addr, TxOpt};
 use crate::net::inet::port::{BindInfo, Flow};
 use crate::net::inet::route;
-use crate::net::ipv4::{self, IpParams, Ipv4Addr, TxOpt};
 use crate::net::mib::*;
 use crate::net::msg::{
     MSG_CONFIRM, MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_PROBE, RecvMsg, SendMsg, cmsgs,
@@ -72,6 +71,7 @@ use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, SOL_SOCKET,
     shut_bits,
 };
+use crate::net::uapi::RouteType;
 use crate::task::percpu::current;
 use crate::util::error::KernelError;
 
@@ -1176,7 +1176,7 @@ pub fn udp_rcv(mut skb: SkBuff) {
         Some(s) => queue_rcv(&net, &s, skb),
         None => {
             udp.inc(UDP_MIB_NOPORTS);
-            crate::net::icmp::port_unreach(&net, &skb);
+            crate::net::inet::icmp::port_unreach(&net, &skb);
         }
     }
 }
@@ -1245,8 +1245,8 @@ fn queue_rcv_one(net: &crate::net::NetNamespace, s: &UdpSock, mut skb: SkBuff) {
 /// A path MTU or a redirect is remembered before a socket is looked for
 /// (Linux udp_err_update_exception): whether one is learned must not tell
 /// an off-path sender which port is in use.
-pub fn udp_err(net: &crate::net::NetNamespace, e: &crate::net::icmp::IcmpErr<'_>) {
-    crate::net::icmp::update_route(net, e);
+pub fn udp_err(net: &crate::net::NetNamespace, e: &crate::net::inet::icmp::IcmpErr<'_>) {
+    crate::net::inet::icmp::update_route(net, e);
     let l4 = e.l4();
     let (sport, dport) = (
         u16::from_be_bytes([l4[0], l4[1]]),

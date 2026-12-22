@@ -4,14 +4,14 @@
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
-use crate::net::dev;
-use crate::net::inet::fib::RouteType;
+use crate::net::core::dev;
+use crate::net::inet::ipv4::{self, Ipv4Addr};
 use crate::net::inet::route;
-use crate::net::ipv4::{self, Ipv4Addr};
 use crate::net::msg::{MSG_DONTWAIT, SendMsg};
 use crate::net::socket::AF_UNSPEC;
 use crate::net::tcp::cb::{Open, Out, TcpCb};
 use crate::net::tcp::output::Tuple;
+use crate::net::uapi::RouteType;
 use crate::sync::waitqueue::Relock;
 use crate::task::percpu::current;
 use crate::util::error::KernelError;

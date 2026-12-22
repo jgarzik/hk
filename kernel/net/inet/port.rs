@@ -10,7 +10,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::net::ipv4::Ipv4Addr;
+use crate::net::inet::ipv4::Ipv4Addr;
 
 /// Linux net.ipv4.ip_local_port_range default
 pub const PORT_LO: u16 = 32768;

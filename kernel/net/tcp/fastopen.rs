@@ -184,7 +184,7 @@ pub fn key_store(s: &str) -> Result<Ctx, KernelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::ipv4::Ipv4Addr;
+    use crate::net::inet::ipv4::Ipv4Addr;
 
     /// The sysctl's text round-trips, the backup key after a comma
     #[test]

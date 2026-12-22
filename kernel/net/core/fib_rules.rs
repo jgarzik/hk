@@ -32,14 +32,14 @@ use core::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
-use crate::net::inet::fib::NLM_F_EXCL;
-use crate::net::inet::ifaddr::IFNAMSIZ;
 use crate::net::netlink::attr::{Attrs, NlBuf, attr_size, msg_size, nlmsg_new};
 use crate::net::netlink::policy::{Attr, Kind, LIBERAL, Policy, table, with};
 use crate::net::netlink::{
     ExtAck, NETLINK_ROUTE, NlInfo, kernel_skb, notify as nl_notify, set_err,
 };
 use crate::net::rtnl::RtnlGuard;
+use crate::net::uapi::IFNAMSIZ;
+use crate::net::uapi::NLM_F_EXCL;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::util::error::KernelError;
 use crate::util::list::Link;
@@ -271,7 +271,7 @@ impl<A: Default> FibRule<A> {
         r.action = FR_ACT_TO_TBL;
         r.pref = pref;
         r.table = table;
-        r.proto = crate::net::inet::fib::RTPROT_KERNEL;
+        r.proto = crate::net::uapi::RTPROT_KERNEL;
         r
     }
 }

@@ -163,7 +163,7 @@ fn state_change(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
     let Some(net) = dev.net() else { return };
     // Linux arp_netdev_event / ndisc_netdev_event
     if !dev.carrier_ok() && devconf::andconf(&net, &dev.in_dev().cnf, ci::ARP_EVICT_NOCARRIER) {
-        crate::net::arp::arp_tbl().carrier_down(dev);
+        crate::net::inet::arp::arp_tbl().carrier_down(dev);
     }
     if !dev.carrier_ok()
         && dev
@@ -171,7 +171,7 @@ fn state_change(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
             .cnf
             .get(crate::net::inet6::devconf::ci::NDISC_EVICT_NOCARRIER)
             != 0
-        && let Some(tbl6) = crate::net::ndisc::nd_tbl_get()
+        && let Some(tbl6) = crate::net::inet6::ndisc::nd_tbl_get()
     {
         tbl6.carrier_down(dev);
     }

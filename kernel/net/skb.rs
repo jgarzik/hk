@@ -37,10 +37,10 @@ use crate::util::rbtree::{RbNode, RbRoot};
 
 use self::data::{MAX_SKB_FRAGS, SkbData, View};
 use crate::mm::page_frag::{Frag, PageFrag};
-use crate::net::af_inet::RxInfo;
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{EtherType, PktType};
-use crate::net::ipv4::Ipv4Addr;
+use crate::net::inet::af_inet::RxInfo;
+use crate::net::inet::ipv4::Ipv4Addr;
 
 /// Standard headroom to reserve for headers
 pub const NET_SKB_PAD: usize = 64;
@@ -165,7 +165,7 @@ pub enum SkbCb {
     Tcp(TcpSkbCb),
     /// A request waiting on a neighbour table's proxy queue (Linux
     /// NEIGH_CB)
-    Neigh(crate::net::neigh::NeighCb),
+    Neigh(crate::net::core::neigh::NeighCb),
     /// An AF_UNIX message (Linux UNIXCB and the skb's sock_wfree
     /// destructor); boxed, so every skb stays small (skbs are passed by
     /// value down the receive path)
@@ -511,7 +511,7 @@ impl SkBuff {
             return None;
         }
         if self.ip_opt.optlen != 0 {
-            let need = crate::net::ipv4::IP_HLEN_MIN + usize::from(self.ip_opt.optlen);
+            let need = crate::net::inet::ipv4::IP_HLEN_MIN + usize::from(self.ip_opt.optlen);
             if self.d.network_headlen().is_none_or(|n| n < need) {
                 self.ip_opt = Default::default();
             }

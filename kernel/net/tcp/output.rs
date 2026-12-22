@@ -30,7 +30,7 @@ use super::recovery::{CaState, tag, tso_segs};
 use crate::mm::page_alloc::Gfp;
 use crate::net::csum::{csum_view, finish, pseudo};
 use crate::net::gso::{Gso, GsoType};
-use crate::net::ipv4::{self, IPPROTO_TCP, Ipv4Addr};
+use crate::net::inet::ipv4::{self, IPPROTO_TCP, Ipv4Addr};
 use crate::net::mib::*;
 use crate::net::skb::data::View;
 use crate::net::skb::{Sacks, SkBuff, TX_HEADROOM, TcpSkbCb};
@@ -1474,7 +1474,8 @@ pub fn finish_hdr6(
     d[0..2].copy_from_slice(&lport.to_be_bytes());
     d[2..4].copy_from_slice(&rport.to_be_bytes());
     d[16..18].fill(0);
-    let init = crate::net::ipv6::pseudo_header_checksum(laddr, raddr, IPPROTO_TCP, len as u32);
+    let init =
+        crate::net::inet6::ipv6::pseudo_header_checksum(laddr, raddr, IPPROTO_TCP, len as u32);
     let ck = finish(init, csum_view(skb.view()));
     if let Some(h) = skb.head_mut() {
         h[16..18].copy_from_slice(&ck.to_be_bytes());

@@ -38,8 +38,8 @@ use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::net::inet::devconf::{self, ci};
 use crate::net::inet::fib;
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::netconf;
-use crate::net::ipv4::Ipv4Addr;
 use crate::net::netlink::rtnetlink;
 use crate::net::netlink::{ExtAck, NlInfo};
 use crate::net::rtnl::{self, RtnlGuard};
@@ -58,17 +58,10 @@ pub const IFA_F_PERMANENT: u32 = 0x80;
 /// Flags that only make sense for IPv6 (cleared on IPv4 addresses)
 const IPV6ONLY_FLAGS: u32 = 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x100 | 0x800;
 
-/// Route/address scopes (Linux RT_SCOPE_*)
-pub const RT_SCOPE_UNIVERSE: u8 = 0;
-pub const RT_SCOPE_LINK: u8 = 253;
-pub const RT_SCOPE_HOST: u8 = 254;
-pub const RT_SCOPE_NOWHERE: u8 = 255;
-
-/// Infinite address lifetime
-pub const INFINITY_LIFE_TIME: u32 = 0xFFFF_FFFF;
-
-/// Linux IFNAMSIZ (label length limit incl. NUL)
-pub const IFNAMSIZ: usize = 16;
+use crate::net::now_ms;
+use crate::net::uapi::{
+    IFNAMSIZ, INFINITY_LIFE_TIME, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE,
+};
 
 /// An address label (Linux ifa_label[IFNAMSIZ]): at most 15 bytes,
 /// NUL-padded, held inline
@@ -381,7 +374,7 @@ pub struct InDevice {
     /// Configuration (Linux in_dev->cnf): net/ipv4/conf/<dev>
     pub cnf: crate::net::inet::devconf::DevConf,
     /// ARP parameters (Linux in_dev->arp_parms): net/ipv4/neigh/<dev>
-    pub arp_parms: crate::net::neigh::NeighParms,
+    pub arp_parms: crate::net::core::neigh::NeighParms,
     /// The registration of its net/ipv4/{conf,neigh}/<name> directories
     /// (Linux cnf.sysctl, arp_parms->sysctl_table): set and taken
     /// under RTNL, read by /proc lookups (spin leaf)
@@ -408,7 +401,7 @@ impl Default for InDevice {
         Self {
             ifa_list: RcuList::new(),
             cnf: crate::net::inet::devconf::DevConf::dflt(),
-            arp_parms: crate::net::neigh::NeighParms::arp_default(),
+            arp_parms: crate::net::core::neigh::NeighParms::arp_default(),
             sysctl: crate::sync::Spinlock::new(None),
             off: AtomicBool::new(false),
             genid: AtomicU32::new(0),
@@ -425,7 +418,7 @@ impl InDevice {
     /// its sysctl directories (devinet_sysctl_register)
     pub fn init(&self, net: &crate::net::NetNamespace, name: &str) {
         self.cnf.copy_from(&net.devconf_dflt);
-        if let Some(tbl) = crate::net::arp::arp_tbl_get() {
+        if let Some(tbl) = crate::net::inet::arp::arp_tbl_get() {
             self.arp_parms.copy_from(&tbl.parms);
         }
         self.sysctl_register(name);
@@ -945,7 +938,7 @@ fn ip_mc_down(rtnl: &RtnlGuard, dev: &NetDevice) {
 /// NETDEV_CHANGEADDR)
 pub fn arp_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     if devconf::maxconf(net, &dev.in_dev().cnf, ci::ARP_NOTIFY) != 0 {
-        crate::net::arp::send_gratuitous_arp(rtnl, dev);
+        crate::net::inet::arp::send_gratuitous_arp(rtnl, dev);
     }
 }
 
@@ -1023,10 +1016,6 @@ pub fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice)
     netconf::notify_del(net, dev);
     i.sysctl_register(&dev_name);
     netconf::notify_new(net, dev);
-}
-
-fn now_ms() -> u64 {
-    crate::time::monotonic_ns() / 1_000_000
 }
 
 static ADDR_CHK_WORK: spin::Once<Arc<IrqSpinlock<DelayedWork>>> = spin::Once::new();

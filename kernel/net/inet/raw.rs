@@ -37,12 +37,11 @@ use crate::sync::UniqueOwner;
 use crate::sync::rcu::RcuPuts;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
-use crate::net::af_inet::{self, Inet, RxInfo, SOL_IP, ipf};
 use crate::net::dgram::{self, RxQueue};
-use crate::net::icmp::{self, IcmpErr, icmp_type};
-use crate::net::inet::fib::RouteType;
+use crate::net::inet::af_inet::{self, Inet, RxInfo, SOL_IP, ipf};
+use crate::net::inet::icmp::{self, IcmpErr, icmp_type};
+use crate::net::inet::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, Ipv4Addr, ip_checksum, pmtu};
 use crate::net::inet::route;
-use crate::net::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, Ipv4Addr, ip_checksum, pmtu};
 use crate::net::mib::{IPSTATS_MIB_OUTDISCARDS, IPSTATS_MIB_OUTREQUESTS};
 use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PROBE, RecvMsg, SendMsg};
 use crate::net::skb::SkBuff;
@@ -50,6 +49,7 @@ use crate::net::sock::{SHUTDOWN_MASK, Sock, sf};
 use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_RAW, SOL_SOCKET, shut_bits,
 };
+use crate::net::uapi::RouteType;
 use crate::net::{NetNamespace, udp};
 use crate::util::error::KernelError;
 

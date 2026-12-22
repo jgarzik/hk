@@ -15,8 +15,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::net::NetNamespace;
-use crate::net::arp::arp_tbl;
-use crate::net::neigh::{NeighParms, var};
+use crate::net::core::neigh::{NeighParms, var};
+use crate::net::inet::arp::arp_tbl;
 use crate::net::sysctl::{DevCtl, DevDir, Target};
 use crate::sysctl::range;
 use crate::util::error::KernelError;

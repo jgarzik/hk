@@ -121,7 +121,7 @@ pub fn sys_connect(fd: i32, addr: UserPtr<u8>, len: u64) -> KernelResult<()> {
     let a = addr_arg(addr, len)?;
     let nb = file_nb(&file, 0) & MSG_DONTWAIT != 0;
     let r = s.connect(&a, nb);
-    crate::net::dev::netif_rx_flush_local();
+    crate::net::core::dev::netif_rx_flush_local();
     r
 }
 
@@ -177,7 +177,7 @@ fn getname(fd: i32, addr: UserPtr<u8>, lenp: UserPtr<u32>, peer: bool) -> Kernel
 pub fn sys_shutdown(fd: i32, how: i32) -> KernelResult<()> {
     let (_, s) = sockfd(fd)?;
     let r = s.shutdown(how);
-    crate::net::dev::netif_rx_flush_local();
+    crate::net::core::dev::netif_rx_flush_local();
     r
 }
 
@@ -267,7 +267,7 @@ pub fn sys_sendto(
         control: Vec::new(),
     };
     let r = sock_sendmsg(&*s, &mut m, file_nb(&file, flags));
-    crate::net::dev::netif_rx_flush_local();
+    crate::net::core::dev::netif_rx_flush_local();
     r
 }
 
@@ -303,7 +303,7 @@ fn sendmsg_one(
         control: h.control_in()?,
     };
     let r = sock_sendmsg(s, &mut m, file_nb(file, flags));
-    crate::net::dev::netif_rx_flush_local();
+    crate::net::core::dev::netif_rx_flush_local();
     r
 }
 

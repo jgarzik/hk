@@ -45,7 +45,7 @@ const TOLD: [(u16, usize); 6] = [
 const HDRLEN: usize = 4;
 /// Header, ifindex and every attribute of `TOLD`
 const MSG_SIZE: usize = 16 + HDRLEN + 8 * (1 + TOLD.len());
-const AF_INET: u8 = 2;
+use crate::net::uapi::AF_INET;
 
 /// Linux devconf_ipv4_policy
 static POLICY: Policy = {

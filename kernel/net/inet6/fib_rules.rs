@@ -14,8 +14,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
-use crate::net::fib_rules::{
+use crate::net::core::fib_rules::{
     FIB_RULE_IIF_DETACHED, FIB_RULE_INVERT, FIB_RULE_OIF_DETACHED, FR_ACT_BLACKHOLE, FR_ACT_GOTO,
     FR_ACT_NOP, FR_ACT_PROHIBIT, FR_ACT_TO_TBL, FR_ACT_UNREACHABLE, FRA_DPORT_MASK,
     FRA_DPORT_RANGE, FRA_DSCP, FRA_DSCP_MASK, FRA_DST, FRA_FLOWLABEL, FRA_FLOWLABEL_MASK,
@@ -23,12 +22,13 @@ use crate::net::fib_rules::{
     FRA_PROTOCOL, FRA_SPORT_MASK, FRA_SPORT_RANGE, FRA_SRC, FRA_SUPPRESS_IFGROUP,
     FRA_SUPPRESS_PREFIXLEN, FRA_TABLE, FRA_UID_RANGE, PortRange,
 };
-use crate::net::inet::fib::{NLM_F_EXCL, RT_TABLE_LOCAL, RT_TABLE_MAIN, RTPROT_KERNEL};
-use crate::net::inet::ifaddr::IFNAMSIZ;
+use crate::net::device::NetDevice;
+use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::inet6::route::Flowi6;
-use crate::net::ipv6::Ipv6Addr;
 use crate::net::netlink::attr::{Attrs, NlBuf, nlmsg_new};
 use crate::net::rtnl::RtnlGuard;
+use crate::net::uapi::IFNAMSIZ;
+use crate::net::uapi::{NLM_F_EXCL, RT_TABLE_LOCAL, RT_TABLE_MAIN, RTPROT_KERNEL};
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
@@ -38,7 +38,7 @@ use crate::util::rculist::{RcuIter, RcuList};
 /// Multicast group (`RTNLGRP_IPV6_RULE`).
 pub const RTNLGRP_IPV6_RULE: u32 = 19;
 
-const AF_INET6: u8 = 10;
+use crate::net::uapi::AF_INET6;
 const RT_TABLE_COMPAT: u8 = 252;
 const UID_UNSET: (u32, u32) = (0, u32::MAX);
 const INET_DSCP_MASK: u8 = 0xfc;

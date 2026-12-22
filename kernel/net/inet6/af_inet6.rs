@@ -5,9 +5,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
-use crate::net::af_inet::{IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP};
-use crate::net::ipv4::Ipv4Addr;
-use crate::net::ipv6::{IPV6_DEFAULT_HOPLIMIT, IPV6_MIN_MTU, Ipv6Addr};
+use crate::net::inet::af_inet::{IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP};
+use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, IPV6_MIN_MTU, Ipv6Addr};
 use crate::net::msg::{Cmsg, cmsgs};
 use crate::net::sock::Sock;
 use crate::net::socket::{
@@ -603,15 +603,15 @@ impl Inet6 {
 pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
     match stype {
         SOCK_STREAM => match protocol {
-            IPPROTO_IP | IPPROTO_TCP => crate::net::tcp6::create(),
+            IPPROTO_IP | IPPROTO_TCP => crate::net::inet6::tcp6::create(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
         SOCK_DGRAM => match protocol {
-            IPPROTO_IP | IPPROTO_UDP => crate::net::udp6::create(),
-            IPPROTO_ICMPV6 => crate::net::ping6::create(),
+            IPPROTO_IP | IPPROTO_UDP => crate::net::inet6::udp6::create(),
+            IPPROTO_ICMPV6 => crate::net::inet6::ping6::create(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
-        SOCK_RAW => crate::net::raw6::create(protocol),
+        SOCK_RAW => crate::net::inet6::raw6::create(protocol),
         _ => Err(KernelError::SocketTypeNotSupported),
     }
 }

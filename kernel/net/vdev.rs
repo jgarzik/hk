@@ -20,18 +20,18 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 
+use crate::net::core::features;
 use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::ethernet::ETH_HLEN;
 use crate::net::ethtool::set::{EthtoolSet, SetOps};
 use crate::net::ethtool::{DUPLEX_FULL, EthtoolChannels, EthtoolInfo, PORT_TP};
-use crate::net::features;
 use crate::net::skb::SkBuff;
 use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
 /// Linux `IFNAMSIZ`
-pub const IFNAMSIZ: usize = 16;
+pub use crate::net::uapi::IFNAMSIZ;
 /// Linux `ETH_MAX_MTU`
 pub const ETH_MAX_MTU: u32 = 65535;
 
@@ -203,7 +203,7 @@ impl NetDeviceOps for VethOps {
         let len = skb.len();
         let dev = skb.dev.replace(Arc::clone(&peer));
         // Linux veth_forward_skb: NET_RX_DROP is a frame not sent
-        if !crate::net::dev::netif_rx(skb) {
+        if !crate::net::core::dev::netif_rx(skb) {
             return Err(KernelError::NoBufferSpace);
         }
         peer.stats.rx_packet(len);

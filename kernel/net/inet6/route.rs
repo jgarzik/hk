@@ -7,10 +7,10 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use crate::net::NetNamespace;
 use crate::net::device::{NetDevice, flags as dev_flags};
-use crate::net::inet::fib::RouteType;
 use crate::net::inet6::devconf;
 use crate::net::inet6::ifaddr::{ipv6_chk_addr, ipv6_dev_get_saddr};
-use crate::net::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
+use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
+use crate::net::uapi::RouteType;
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
@@ -69,16 +69,7 @@ const PMTU6_MAX: usize = 256;
 /// Default PMTU expiry (Linux `ip6_rt_mtu_expires` = 10 minutes).
 const PMTU6_EXPIRES_MS: u64 = 600_000;
 
-fn now_ms() -> u64 {
-    #[cfg(not(test))]
-    {
-        crate::time::monotonic_ns() / 1_000_000
-    }
-    #[cfg(test)]
-    {
-        0
-    }
-}
+use crate::net::now_ms;
 
 impl Default for Pmtu6Table {
     fn default() -> Self {
@@ -168,9 +159,9 @@ pub fn ip6_route_output(net: &NetNamespace, fl: &Flowi6) -> Result<Rt6Info, Kern
             daddr: fl.daddr,
             rtype,
             table: if rtype == RouteType::Local {
-                crate::net::inet::fib::RT_TABLE_LOCAL
+                crate::net::uapi::RT_TABLE_LOCAL
             } else {
-                crate::net::inet::fib::RT_TABLE_MAIN
+                crate::net::uapi::RT_TABLE_MAIN
             },
             mtu,
             hoplimit,

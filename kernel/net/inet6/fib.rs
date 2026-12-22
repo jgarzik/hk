@@ -17,14 +17,14 @@ use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
 use crate::net::device::{NetDevice, flags as dev_flags};
-use crate::net::inet::fib::{
+use crate::net::inet6::fib_rules::Fib6Rules;
+use crate::net::inet6::ifaddr::Inet6Ifaddr;
+use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
+use crate::net::rtnl::RtnlGuard;
+use crate::net::uapi::{
     NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_LOCAL, RT_TABLE_MAIN, RTPROT_KERNEL,
     RouteType,
 };
-use crate::net::inet6::fib_rules::Fib6Rules;
-use crate::net::inet6::ifaddr::Inet6Ifaddr;
-use crate::net::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
-use crate::net::rtnl::RtnlGuard;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
@@ -115,16 +115,7 @@ pub struct Fib6Entry {
 crate::adapter!(pub Fib6EntryList, Fib6Entry, link);
 crate::rcu_head!(Fib6Entry, rcu);
 
-fn now_ms() -> u64 {
-    #[cfg(not(test))]
-    {
-        crate::time::monotonic_ns() / 1_000_000
-    }
-    #[cfg(test)]
-    {
-        0
-    }
-}
+use crate::net::now_ms;
 
 impl Fib6Entry {
     pub fn from_cfg(cfg: Fib6Config) -> Self {

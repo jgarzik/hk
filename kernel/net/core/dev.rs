@@ -55,10 +55,10 @@ use crate::util::list::{ArcList, Link};
 use crate::util::rculist::RcuList;
 use spin::Once;
 
+use crate::net::core::features;
 use crate::net::csum::Summed;
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{self, PktType};
-use crate::net::features;
 use crate::net::gso::{self, Gso};
 use crate::net::skb::data::View;
 use crate::net::skb::{SkBuff, SkbHead, SkbQueue};
@@ -108,10 +108,14 @@ pub struct Tap<'a> {
 impl Tap<'_> {
     /// What a socket filter sees of the frame, its packet bytes being
     /// `data` (Linux: the skb as the packet hook gets it)
-    pub fn filter_ctx<'a>(&'a self, data: View<'a>, proto: u16) -> crate::net::filter::Ctx<'a> {
+    pub fn filter_ctx<'a>(
+        &'a self,
+        data: View<'a>,
+        proto: u16,
+    ) -> crate::net::core::filter::Ctx<'a> {
         let ifindex = self.dev.ifindex();
         let out = self.pkt_type == crate::net::ethernet::PktType::Outgoing;
-        crate::net::filter::Ctx {
+        crate::net::core::filter::Ctx {
             data,
             frame: self.frame,
             net_off: crate::net::ethernet::ETH_HLEN,
@@ -695,7 +699,7 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
     if skb.pkt_type == PktType::Loopback {
         // It starts at its network header, and no tap takes it (Linux
         // packet_rcv drops PACKET_LOOPBACK)
-        return crate::net::ipv4::ip_rcv(skb);
+        return crate::net::inet::ipv4::ip_rcv(skb);
     }
     let Some(ethertype) = ethernet::eth_type_trans(&mut skb, &dev) else {
         dev.stats.inc_rx_errors();

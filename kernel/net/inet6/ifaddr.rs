@@ -16,14 +16,13 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
+use crate::net::core::neigh::NeighParms;
 use crate::net::device::{NetDevice, flags as dev_flags};
-use crate::net::inet::ifaddr::{
-    IFA_F_DEPRECATED, IFA_F_PERMANENT, IFA_F_SECONDARY, INFINITY_LIFE_TIME,
-};
+use crate::net::inet::ifaddr::{IFA_F_DEPRECATED, IFA_F_PERMANENT, IFA_F_SECONDARY};
 use crate::net::inet6::devconf::{DevConf6, addr_gen, ci};
-use crate::net::ipv6::{IPV6_MIN_MTU, Ipv6Addr, addr_type};
-use crate::net::neigh::NeighParms;
+use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr, addr_type};
 use crate::net::rtnl::{self, RtnlGuard};
+use crate::net::uapi::INFINITY_LIFE_TIME;
 use crate::sync::IrqSpinlock;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
@@ -81,16 +80,7 @@ pub struct Inet6Ifaddr {
 crate::adapter!(pub Ifa6List, Inet6Ifaddr, link);
 crate::rcu_head!(Inet6Ifaddr, rcu);
 
-fn now_ms() -> u64 {
-    #[cfg(not(test))]
-    {
-        crate::time::monotonic_ns() / 1_000_000
-    }
-    #[cfg(test)]
-    {
-        0
-    }
-}
+use crate::net::now_ms;
 
 impl Inet6Ifaddr {
     pub fn new(addr: Ipv6Addr, prefixlen: u8) -> Self {
@@ -501,7 +491,7 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
         ifa.set_flags(IFA_F_PERMANENT);
         ifa.set_proto(IFAPROT_KERNEL_LL);
         if let Ok(added) = inet6_insert_ifa(rtnl, net, dev, ifa) {
-            crate::net::ndisc::start_dad(net, dev, &added);
+            crate::net::inet6::ndisc::start_dad(net, dev, &added);
         }
     }
 }
@@ -513,7 +503,7 @@ pub fn inet6dev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>)
     let idev = dev.in6_dev();
     idev.clear_if_flags();
     net.fib6.sync_down_dev(rtnl, dev);
-    if let Some(tbl) = crate::net::ndisc::nd_tbl_get() {
+    if let Some(tbl) = crate::net::inet6::ndisc::nd_tbl_get() {
         tbl.flush_dev(dev);
     }
     if idev.cnf.get(ci::KEEP_ADDR_ON_DOWN) <= 0 {
@@ -531,7 +521,7 @@ pub fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevic
     let idev = dev.in6_dev();
     idev.clear_if_flags();
     net.fib6.sync_down_dev(rtnl, dev);
-    if let Some(tbl) = crate::net::ndisc::nd_tbl_get() {
+    if let Some(tbl) = crate::net::inet6::ndisc::nd_tbl_get() {
         tbl.flush_dev(dev);
     }
     inet6_flush_addrs(rtnl, net, dev);

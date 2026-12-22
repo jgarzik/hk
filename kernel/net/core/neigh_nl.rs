@@ -11,17 +11,17 @@ use alloc::sync::Arc;
 
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::arp::arp_tbl;
+use crate::net::core::neigh::{Key, NeighInfo, NeighTable, Neighbour, ntf, nud, upd};
+use crate::net::core::pneigh::PneighEntry;
 use crate::net::device::NetDevice;
-use crate::net::inet::fib::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RouteType};
-use crate::net::ndisc::nd_tbl;
-use crate::net::neigh::{Key, NeighInfo, NeighTable, Neighbour, ntf, nud, upd};
+use crate::net::inet::arp::arp_tbl;
+use crate::net::inet6::ndisc::nd_tbl;
 use crate::net::netlink::attr::{Attrs, NlBuf, align, attr_size, msg_size, nlmsg_new};
 use crate::net::netlink::policy::{Attr, DEPRECATED_STRICT, Kind, LIBERAL, Policy, table, with};
 use crate::net::netlink::{
     ExtAck, NETLINK_ROUTE, NLM_F_DUMP_FILTERED, NlSock, kernel_skb, notify as nl_notify,
 };
-use crate::net::pneigh::PneighEntry;
+use crate::net::uapi::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RouteType};
 use crate::util::error::KernelError;
 use crate::util::kalloc::with_gfp;
 
@@ -30,8 +30,7 @@ pub const RTM_DELNEIGH: u16 = 29;
 /// Multicast group (Linux RTNLGRP_NEIGH)
 pub const RTNLGRP_NEIGH: u32 = 3;
 
-const AF_INET: u8 = 2;
-const AF_INET6: u8 = 10;
+use crate::net::uapi::{AF_INET, AF_INET6};
 
 // NDA_*
 const NDA_DST: u16 = 1;

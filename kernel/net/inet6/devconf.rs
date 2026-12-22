@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
-use crate::net::ipv6::{IPV6_DEFAULT_HOPLIMIT, IPV6_MIN_MTU};
+use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, IPV6_MIN_MTU};
 
 /// Address generation modes (Linux `in6_addr_gen_mode` in `include/uapi/linux/if_link.h`).
 pub mod addr_gen {

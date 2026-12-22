@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use super::cb::Foc;
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::ipv4::Ipv4Addr;
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::sync::Spinlock;
 use crate::util::kalloc::with_gfp;
 

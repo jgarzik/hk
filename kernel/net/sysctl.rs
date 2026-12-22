@@ -527,7 +527,7 @@ impl CtlGrab {
 pub static DEV_DIRS: &[&DevDir] = &[
     &crate::net::inet::devconf::CONF_DIR,
     &crate::net::inet6::devconf::CONF6_DIR,
-    &crate::net::neigh_sysctl::NEIGH_DIR,
+    &crate::net::core::neigh_sysctl::NEIGH_DIR,
 ];
 
 /// `net` is the initial namespace (Linux net_eq(net, &init_net))

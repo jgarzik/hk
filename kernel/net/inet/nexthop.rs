@@ -16,28 +16,19 @@ use core::sync::atomic::{
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
-use crate::net::inet::fib::{
-    self, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RTNH_F_ONLINK, RouteType,
-};
-use crate::net::inet::ifaddr::{RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE};
+use crate::net::inet::fib;
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::route::NhExceptions;
-use crate::net::ipv4::Ipv4Addr;
 use crate::net::netlink::{NlInfo, rtnetlink};
 use crate::net::rtnl::RtnlGuard;
+use crate::net::uapi::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RTNH_F_ONLINK, RouteType};
+use crate::net::uapi::{RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE};
 use crate::sync::SpinRwLock;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList};
-
-/// Address families used by nexthop objects.
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const AF_UNSPEC: u8 = 0;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const AF_INET: u8 = 2;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const AF_INET6: u8 = 10;
 
 /// Nexthop group types (Linux `NEXTHOP_GRP_TYPE_*`).
 pub const NEXTHOP_GRP_TYPE_MPATH: u16 = 0;
@@ -117,10 +108,10 @@ impl NhGroup {
 /// The neighbour entry of `gw` on `dev` is usable, or there is none yet
 /// (Linux ipv4_good_nh)
 fn gw_good(dev: &Arc<NetDevice>, gw: Option<Ipv4Addr>) -> bool {
-    let key = crate::net::neigh::key4(gw.unwrap_or_default());
-    crate::net::arp::arp_tbl_get()
+    let key = crate::net::core::neigh::key4(gw.unwrap_or_default());
+    crate::net::inet::arp::arp_tbl_get()
         .and_then(|t| t.lookup(dev, &key))
-        .is_none_or(|n| n.state() & crate::net::neigh::nud::VALID != 0)
+        .is_none_or(|n| n.state() & crate::net::core::neigh::nud::VALID != 0)
 }
 
 /// The 31-bit hashes divided among nexthops by weight (Linux
@@ -468,7 +459,7 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
             }
             RT_SCOPE_LINK
         } else {
-            let main = fib::RT_TABLE_MAIN;
+            let main = crate::net::uapi::RT_TABLE_MAIN;
             fib::fib_check_nh_gw_for_dev(net, oif, gw, main, RT_SCOPE_UNIVERSE, cfg.flags)?.1
         }
     } else {

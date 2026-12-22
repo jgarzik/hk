@@ -9,9 +9,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::net::KernelError;
 use crate::net::NetNamespace;
-use crate::net::arp;
 use crate::net::ethernet::{self, ETH_ALEN, EtherType};
-use crate::net::inet::fib::RouteType;
+use crate::net::inet::arp;
 use crate::net::inet::frag::{self, Defrag};
 use crate::net::inet::route::{self, OutKey};
 use crate::net::inet::rt_input::{self, InKey, Input};
@@ -19,6 +18,7 @@ use crate::net::inet::{devconf, forward, options};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
 use crate::net::tcp;
+use crate::net::uapi::RouteType;
 use crate::net::udp;
 
 pub const IPPROTO_ICMP: u8 = 1;
@@ -435,9 +435,9 @@ pub fn cow_hdr(skb: &mut SkBuff) -> Option<&mut [u8]> {
 /// Tell the sender of `skb` that byte `at` of its header is wrong
 fn param_prob(net: &NetNamespace, skb: &mut SkBuff, at: u8) {
     skb.mark_network_header();
-    if let Some(o) = crate::net::icmp::Offender::of(skb) {
-        let ty = crate::net::icmp::icmp_type::PARAMETERPROB;
-        crate::net::icmp::icmp_send(net, &o, ty, 0, [at, 0, 0, 0]);
+    if let Some(o) = crate::net::inet::icmp::Offender::of(skb) {
+        let ty = crate::net::inet::icmp::icmp_type::PARAMETERPROB;
+        crate::net::inet::icmp::icmp_send(net, &o, ty, 0, [at, 0, 0, 0]);
     }
 }
 
@@ -514,7 +514,7 @@ fn ip_local_deliver(mut skb: Box<SkBuff>) {
     let Some(net) = skb.net() else {
         return;
     };
-    let raw = crate::net::raw::raw_deliver(&net, &skb);
+    let raw = crate::net::inet::raw::raw_deliver(&net, &skb);
     // Linux ip_protocol_deliver_rcu: InDelivers for a protocol handler
     // or raw socket that took it, else InUnknownProtos
     let known = matches!(proto, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_ICMP);
@@ -524,10 +524,10 @@ fn ip_local_deliver(mut skb: Box<SkBuff>) {
     match proto {
         IPPROTO_TCP => tcp::tcp_rcv(skb),
         IPPROTO_UDP => udp::udp_rcv(*skb),
-        IPPROTO_ICMP => crate::net::icmp::icmp_rcv(*skb),
+        IPPROTO_ICMP => crate::net::inet::icmp::icmp_rcv(*skb),
         _ if !raw => {
             net.mib.ip.inc(IPSTATS_MIB_INUNKNOWNPROTOS);
-            crate::net::icmp::prot_unreach(&net, &skb);
+            crate::net::inet::icmp::prot_unreach(&net, &skb);
         }
         _ => {}
     }
@@ -745,7 +745,7 @@ pub fn ip_output(
     // Only an output route of ours has ip_mc_output (Linux
     // __mkroute_output); a broadcast passing through is not for us
     // (__mkroute_input: ip_output)
-    let bcast = rt.rtype == crate::net::inet::fib::RouteType::Broadcast;
+    let bcast = rt.rtype == crate::net::uapi::RouteType::Broadcast;
     if bcast && !rt.dev.is_loopback() && !skb.ip_forwarded {
         bcast_loopback(&skb);
     }
@@ -763,7 +763,7 @@ fn ip_finish_output_gso(
     mut skb: Box<SkBuff>,
     mtu: usize,
 ) -> Result<(), KernelError> {
-    use crate::net::features;
+    use crate::net::core::features;
     if crate::net::gso::validate_network_len(&mut skb, 0, mtu) {
         return ip_finish_output2(net, rt, skb);
     }
@@ -817,7 +817,7 @@ fn bcast_loopback(skb: &SkBuff) {
         c.pkt_type = ethernet::PktType::Loopback;
         c.ip_bcast = true;
         c.owner = 0;
-        crate::net::dev::netif_rx(c);
+        crate::net::core::dev::netif_rx(c);
     }
 }
 
@@ -828,7 +828,7 @@ fn ip_finish_output2(
     rt: &route::Rtable,
     skb: Box<SkBuff>,
 ) -> Result<(), KernelError> {
-    use crate::net::inet::fib::RouteType;
+    use crate::net::uapi::RouteType;
     let ip = &net.mib.ip;
     match rt.rtype {
         RouteType::Multicast => ip.upd_po(
@@ -924,7 +924,7 @@ fn neigh_output(
     skb: Box<SkBuff>,
 ) -> Result<(), KernelError> {
     use crate::net::device::flags::IFF_NOARP;
-    use crate::net::inet::fib::RouteType;
+    use crate::net::uapi::RouteType;
     if dev.is_loopback() || dev.get_flags() & IFF_NOARP != 0 {
         return ip_finish_output(skb, dev.mac());
     }
@@ -944,7 +944,7 @@ pub fn mc_map(a: Ipv4Addr) -> [u8; ETH_ALEN] {
 /// A queued packet's next hop never answered (Linux ipv4_link_failure
 /// via arp_error_report): tell its sender
 pub fn ip_link_failure(skb: Box<SkBuff>) {
-    crate::net::icmp::link_failure(&skb);
+    crate::net::inet::icmp::link_failure(&skb);
 }
 
 /// Prepend Ethernet header and transmit (called by ARP once resolved).
@@ -953,7 +953,7 @@ pub fn ip_finish_output(mut skb: Box<SkBuff>, dest_mac: [u8; ETH_ALEN]) -> Resul
     let source_mac = dev.mac();
     ethernet::eth_header(&mut skb, &dest_mac, &source_mac, EtherType::Ipv4)
         .ok_or(KernelError::NoBufferSpace)?;
-    crate::net::dev::dev_queue_xmit(skb)
+    crate::net::core::dev::dev_queue_xmit(skb)
 }
 
 #[cfg(test)]

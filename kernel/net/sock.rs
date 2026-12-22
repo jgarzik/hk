@@ -79,7 +79,7 @@ pub mod sf {
 /// and `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`/`SO_ATTACH_BPF`.
 #[derive(Clone, Default)]
 pub struct FilterSlot {
-    pub prog: Option<Arc<crate::net::filter::Filter>>,
+    pub prog: Option<Arc<crate::net::core::filter::Filter>>,
     pub locked: bool,
 }
 
@@ -116,12 +116,12 @@ pub struct ExtErr {
     pub code: u8,
     pub info: u32,
     /// msg_name: the offending packet's destination and port
-    pub addr: crate::net::ipv4::Ipv4Addr,
+    pub addr: crate::net::inet::ipv4::Ipv4Addr,
     pub port: u16,
     /// SO_EE_OFFENDER: who reported it (an ICMP error's sender)
-    pub offender: crate::net::ipv4::Ipv4Addr,
+    pub offender: crate::net::inet::ipv4::Ipv4Addr,
     /// Receive metadata of the ICMP message (for IP_PKTINFO etc.)
-    pub rx: Option<crate::net::af_inet::RxInfo>,
+    pub rx: Option<crate::net::inet::af_inet::RxInfo>,
 }
 
 /// The `ExtErr` of an error-queue skb
@@ -392,7 +392,7 @@ impl Sock {
 
     /// Clone the attached socket filter, if any, without holding the lock
     /// across filter execution.
-    pub fn filter_clone(&self) -> Option<Arc<crate::net::filter::Filter>> {
+    pub fn filter_clone(&self) -> Option<Arc<crate::net::core::filter::Filter>> {
         self.filter.read().prog.clone()
     }
 
@@ -441,7 +441,7 @@ impl Sock {
             (None, None) => (data, 0),
         };
         let ifindex = skb.dev.as_ref().map_or(0, |d| d.ifindex());
-        let res = f.run(&crate::net::filter::Ctx {
+        let res = f.run(&crate::net::core::filter::Ctx {
             data,
             frame,
             net_off,

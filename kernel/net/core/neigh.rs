@@ -908,7 +908,7 @@ pub struct NeighTable {
     /// Last forced GC, ms (Linux tbl->last_flush, READ_ONCE)
     last_flush: AtomicU64,
     /// Proxy entries (Linux tbl->phash_buckets)
-    pub phash: crate::net::pneigh::PneighTable,
+    pub phash: crate::net::core::pneigh::PneighTable,
     /// Proxied requests waiting for their delay (Linux tbl->proxy_queue)
     proxy: Spinlock<SkbHead<Box<SkBuff>>>,
     /// Fires at the earliest one's time (Linux tbl->proxy_timer)
@@ -920,9 +920,7 @@ pub struct NeighTable {
     managed_work: spin::Once<Arc<IrqSpinlock<DelayedWork>>>,
 }
 
-pub fn now_ms() -> u64 {
-    crate::time::monotonic_ns() / 1_000_000
-}
+use crate::net::now_ms;
 
 /// Linux neigh_rand_reach_time: uniform in [base/2, 3*base/2)
 fn rand_reach(base: u64) -> u64 {
@@ -964,7 +962,7 @@ impl NeighTable {
             entries: AtomicUsize::new(0),
             gc_entries: AtomicUsize::new(0),
             last_flush: AtomicU64::new(0),
-            phash: crate::net::pneigh::PneighTable::new(ops.key_len),
+            phash: crate::net::core::pneigh::PneighTable::new(ops.key_len),
             proxy: Spinlock::new(SkbHead::new()),
             proxy_timer: Alarm::new(ops.proxy_timer),
             gc_work: spin::Once::new(),
@@ -1329,7 +1327,7 @@ impl NeighTable {
             }
             for slot in &mut notes[..n_notes] {
                 if let Some((dev, info)) = slot.take() {
-                    notify_dev(&dev, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
+                    notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
                 }
             }
             if timed_out {
@@ -1387,7 +1385,7 @@ impl NeighTable {
                 drop(o);
                 for slot in &mut notes[..n_notes] {
                     if let Some((dev, info)) = slot.take() {
-                        notify_dev(&dev, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
+                        notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
                     }
                 }
                 o = TBL_LOCK.lock();
@@ -1515,7 +1513,7 @@ impl NeighTable {
             (act, lists(&i.st) != old, note)
         };
         if let Some((dev, info)) = note {
-            notify_dev(&dev, &info, crate::net::neigh_nl::RTM_NEWNEIGH, pid);
+            notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_NEWNEIGH, pid);
         }
         if changed {
             self.update_lists(n);
@@ -1703,7 +1701,7 @@ impl NeighTable {
             }
             for slot in &mut notes[..n_notes] {
                 if let Some((d, info)) = slot.take() {
-                    notify_dev(&d, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
+                    notify_dev(&d, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
                 }
             }
         }
@@ -1799,7 +1797,7 @@ impl NeighTable {
             (!i.dead && self.unused(&o, n, 1)).then(|| self.unlink(&mut o, nht, n, &mut i))
         };
         if let Some((dev, info)) = note {
-            notify_dev(&dev, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
+            notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
         }
     }
 
@@ -1845,7 +1843,7 @@ fn neigh_timer_handler(n: Arc<Neighbour>) {
         (act, note)
     };
     if let Some((dev, info)) = note {
-        notify_dev(&dev, &info, crate::net::neigh_nl::RTM_NEWNEIGH, 0);
+        notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_NEWNEIGH, 0);
     }
     tbl.after(&n, act);
 }
@@ -1906,7 +1904,7 @@ fn notify_dev(dev: &NetDevice, info: &NeighInfo, ty: u16, pid: u32) {
     let Some(net) = dev.net() else {
         return;
     };
-    crate::net::neigh_nl::notify(&net, info, ty, pid);
+    crate::net::core::neigh_nl::notify(&net, info, ty, pid);
 }
 
 pub fn key4(a: crate::net::Ipv4Addr) -> Key {

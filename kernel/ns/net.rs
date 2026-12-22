@@ -137,13 +137,13 @@ pub struct NetNamespace {
     pub peers: crate::net::inet::peer::InetPeerBase,
 
     /// ICMP rate-limit state
-    pub icmp: crate::net::icmp::IcmpRate,
+    pub icmp: crate::net::inet::icmp::IcmpRate,
 
     /// ICMPv6 rate-limit state
-    pub icmp6: crate::net::icmpv6::Icmpv6Rate,
+    pub icmp6: crate::net::inet6::icmpv6::Icmpv6Rate,
 
     /// Ping sockets by echo identifier
-    pub ping: crate::net::ping::PingNet,
+    pub ping: crate::net::inet::ping::PingNet,
 
     /// AF_UNIX sockets and abstract names
     pub unix: crate::net::unix::UnixTable,
@@ -571,7 +571,7 @@ impl NetDeviceOps for LoopbackOps {
         let len = skb.len().saturating_sub(crate::net::ethernet::ETH_HLEN);
         let dev = skb.dev.clone().ok_or(KernelError::NoDevice)?;
         // Sent and received, or neither (Linux dev_lstats_add)
-        if crate::net::dev::netif_rx(skb) {
+        if crate::net::core::dev::netif_rx(skb) {
             dev.stats.tx_sent(1, len as u64);
             dev.stats.rx_packet(len);
         }
@@ -583,12 +583,12 @@ impl NetDeviceOps for LoopbackOps {
     }
 
     fn features(&self) -> u64 {
-        use crate::net::features;
+        use crate::net::core::features;
         features::SG | features::HW_CSUM | features::RXCSUM | features::GSO_SOFTWARE
     }
 
     fn fixed_features(&self) -> u64 {
-        use crate::net::features;
+        use crate::net::core::features;
         // Linux gen_lo_setup: hw_features is NETIF_F_GSO_SOFTWARE
         features::SG | features::HW_CSUM | features::RXCSUM
     }

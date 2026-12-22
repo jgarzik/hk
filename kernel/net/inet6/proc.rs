@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::net::NetNamespace;
-use crate::net::ipv6::{Ipv6Addr, addr_type};
+use crate::net::inet6::ipv6::{Ipv6Addr, addr_type};
 use crate::net::mib::*;
 
 fn write_hex32(m: &mut crate::fs::proc::seq::SeqBuf, a: Ipv6Addr) {
@@ -88,7 +88,7 @@ pub fn proc_net_ipv6_route(net: &NetNamespace) -> Vec<u8> {
 
 /// `/proc/net/tcp6` (Linux `tcp6_seq_show`).
 pub fn proc_net_tcp6(net: &NetNamespace) -> Vec<u8> {
-    let rows = crate::net::tcp6::snapshot_diag(net);
+    let rows = crate::net::inet6::tcp6::snapshot_diag(net);
     crate::fs::proc::seq::generate(|m| {
         let _ = writeln!(
             m,
@@ -110,7 +110,7 @@ pub fn proc_net_tcp6(net: &NetNamespace) -> Vec<u8> {
 
 /// `/proc/net/udp6` (Linux `udp6_seq_show`).
 pub fn proc_net_udp6(net: &NetNamespace) -> Vec<u8> {
-    let rows = crate::net::udp6::snapshot_diag(net);
+    let rows = crate::net::inet6::udp6::snapshot_diag(net);
     crate::fs::proc::seq::generate(|m| {
         let _ = writeln!(
             m,
@@ -133,7 +133,7 @@ pub fn proc_net_udp6(net: &NetNamespace) -> Vec<u8> {
 
 /// `/proc/net/raw6` (Linux `raw6_seq_show`).
 pub fn proc_net_raw6(net: &NetNamespace) -> Vec<u8> {
-    let rows = crate::net::raw6::snapshot_diag(net);
+    let rows = crate::net::inet6::raw6::snapshot_diag(net);
     crate::fs::proc::seq::generate(|m| {
         let _ = writeln!(
             m,

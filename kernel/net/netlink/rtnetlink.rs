@@ -22,19 +22,20 @@ use super::attr::{
 use super::policy::{DEPRECATED_STRICT, LIBERAL, Policy, STRICT};
 use super::*;
 use crate::net::NetNamespace;
+use crate::net::core::neigh_nl::{self, NeighFilter};
 use crate::net::device::{NetDevice, addr_assign};
 use crate::net::inet::devconf;
-use crate::net::inet::fib::{
-    self, FibConfig, FibEntry, FibNhCfg, FlowKey, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE,
-    RT_TABLE_MAIN, RTNH_F_DEAD, RTNH_F_ONLINK, RouteType,
-};
-use crate::net::inet::ifaddr::{self, IFNAMSIZ, INFINITY_LIFE_TIME, IfaLabel, InIfaddr};
+use crate::net::inet::fib::{self, FibConfig, FibEntry, FibNhCfg, FlowKey};
+use crate::net::inet::ifaddr::{self, IfaLabel, InIfaddr};
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::netconf::{self, RTM_GETNETCONF};
 use crate::net::inet::nexthop::{self, NEXTHOP_GRP_TYPE_MPATH, Nexthop, NhConfig, NhKind};
 use crate::net::inet::route;
-use crate::net::ipv4::Ipv4Addr;
-use crate::net::neigh_nl::{self, NeighFilter};
 use crate::net::rtnl::{self, RtnlGuard};
+use crate::net::uapi::{IFNAMSIZ, INFINITY_LIFE_TIME};
+use crate::net::uapi::{
+    NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_MAIN, RTNH_F_DEAD, RTNH_F_ONLINK, RouteType,
+};
 use crate::ns::NetRef;
 
 // Message types (Linux RTM_*)
@@ -49,9 +50,9 @@ pub const RTM_GETADDR: u16 = 22;
 pub const RTM_NEWROUTE: u16 = 24;
 pub const RTM_DELROUTE: u16 = 25;
 pub const RTM_GETROUTE: u16 = 26;
-pub use crate::net::neigh_nl::{RTM_DELNEIGH, RTM_NEWNEIGH};
+pub use crate::net::core::neigh_nl::{RTM_DELNEIGH, RTM_NEWNEIGH};
 pub const RTM_GETNEIGH: u16 = 30;
-pub use crate::net::fib_rules::{RTM_DELRULE, RTM_NEWRULE};
+pub use crate::net::core::fib_rules::{RTM_DELRULE, RTM_NEWRULE};
 pub const RTM_GETRULE: u16 = 34;
 pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
@@ -66,9 +67,7 @@ pub const RTNLGRP_IPV4_IFADDR: u32 = 5;
 pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
 pub const RTNLGRP_NEXTHOP: u32 = 32;
 
-const AF_UNSPEC: u8 = 0;
-const AF_INET: u8 = 2;
-const AF_INET6: u8 = 10;
+use crate::net::uapi::{AF_INET, AF_INET6, AF_UNSPEC};
 
 // IFLA_*
 const IFLA_ADDRESS: u16 = 1;
@@ -290,9 +289,9 @@ fn rcv_msg(
                     crate::net::inet6::rtnetlink::delrule6(&r, net, p, nl)?;
                 }
                 (_, RTM_NEWRULE) => {
-                    crate::net::fib_rules::newrule(&r, net, h.flags, p, nl, ext)?;
+                    crate::net::core::fib_rules::newrule(&r, net, h.flags, p, nl, ext)?;
                 }
-                _ => crate::net::fib_rules::delrule(&r, net, p, nl, ext)?,
+                _ => crate::net::core::fib_rules::delrule(&r, net, p, nl, ext)?,
             }
             Ok(Done::Ok)
         }
@@ -595,7 +594,7 @@ impl DumpCb for RtDump {
             DumpKind::Neigh(family, nf) => {
                 // Linux neigh_dump_table: the buckets walked under RCU
                 let g = crate::sync::rcu::read_lock();
-                let now = crate::net::neigh::now_ms();
+                let now = crate::net::now_ms();
                 if family == AF_UNSPEC || family == AF_INET {
                     let ns = neigh_nl::dump_neighs(&g, net, nf).map(|(b, n)| ([0, b, 0, 0], n));
                     if !self.take(nb, ns, |nb, n| {
@@ -667,7 +666,16 @@ impl DumpCb for RtDump {
                     let rules = &net.fib.rules;
                     let rs = rules.iter(&g).map(|r| ([0, 0, 0, 0], r));
                     if !self.take(nb, rs, |nb, r| {
-                        crate::net::fib_rules::fill_rule(nb, rules, &g, r, RTM_NEWRULE, f, seq, pid)
+                        crate::net::core::fib_rules::fill_rule(
+                            nb,
+                            rules,
+                            &g,
+                            r,
+                            RTM_NEWRULE,
+                            f,
+                            seq,
+                            pid,
+                        )
                     })? {
                         return Ok(false);
                     }
@@ -719,7 +727,7 @@ fn neigh_dump_kind(family: u8, p: &[u8], strict: bool, flags: &mut u16) -> DumpK
 
 /// Rule dump request (Linux fib_nl_dumprule)
 fn rule_dump_kind(net: &NetNamespace, family: u8, p: &[u8], strict: bool) -> DumpKind {
-    match crate::net::fib_rules::dump_req(net, p, strict) {
+    match crate::net::core::fib_rules::dump_req(net, p, strict) {
         Ok(()) => DumpKind::Rule(family),
         Err((e, m)) => DumpKind::Bad(e, m),
     }
@@ -889,7 +897,7 @@ fn getlink(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, KernelE
     let r = rtnl::lock();
     let dev = link_dev(sk.net(), &ifm, &a)?.ok_or(KernelError::NoDevice)?;
     // A carrier reported is one that frames are sent on
-    crate::net::link_watch::sync_dev(&r, &dev);
+    crate::net::core::link_watch::sync_dev(&r, &dev);
     reply(sk, fill_link(&dev, RTM_NEWLINK, 0, h.seq, sk.portid(), 0));
     Ok(Done::Ok)
 }
@@ -2181,7 +2189,7 @@ fn fib_config(h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<FibConfig, 
         nlflags: h.flags,
         nl,
     };
-    if rtm.rtype > fib::RTN_MAX {
+    if rtm.rtype > crate::net::uapi::RTN_MAX {
         ext.msg("Invalid route type");
         return Err(KernelError::InvalidArgument);
     }

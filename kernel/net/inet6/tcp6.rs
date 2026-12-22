@@ -29,21 +29,22 @@ use crate::io::poll::{
 };
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::af_inet::IPPROTO_TCP;
-use crate::net::af_inet6::{
+use crate::net::core::dev;
+use crate::net::csum::{csum_view, finish};
+use crate::net::inet::af_inet::IPPROTO_TCP;
+use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::inet6::af_inet6::{
     Inet6, SOL_IPV6, encode_sin4, encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec, sin4_to_sin6,
 };
-use crate::net::csum::{csum_view, finish};
-use crate::net::dev;
-use crate::net::icmpv6::Icmp6Err;
+use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ifaddr::ipv6_chk_addr;
+use crate::net::inet6::ipv6::{self, IPV6_HLEN, Ipv6Addr, NEXTHDR_TCP, pseudo_header_checksum};
 use crate::net::inet6::route::{Flowi6, Rt6Info, ip6_route_output};
-use crate::net::ipv4::Ipv4Addr;
-use crate::net::ipv6::{self, IPV6_HLEN, Ipv6Addr, NEXTHDR_TCP, pseudo_header_checksum};
 use crate::net::mib::*;
 use crate::net::msg::{
     MSG_DONTWAIT, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, RecvMsg, SendMsg,
 };
+use crate::net::now_ms;
 use crate::net::skb::SkBuff;
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, sf};
 use crate::net::socket::{
@@ -53,7 +54,6 @@ use crate::net::socket::{
 use crate::net::tcp::cb::{self, Live, Open, Out, Seg, SegIn, TcpCb, TcpState, flags, wake};
 use crate::net::tcp::output::{self, HLEN};
 use crate::net::tcp::req::{Limits, ReqState, Request};
-use crate::net::tcp::timer::now_ms;
 use crate::net::tcp::{
     self, TCP_CORK, TCP_DEFER_ACCEPT, TCP_FASTOPEN, TCP_INFO, TCP_KEEPCNT, TCP_KEEPIDLE,
     TCP_KEEPINTVL, TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY, TCP_QUICKACK, TCP_SYNCNT,
@@ -2218,7 +2218,7 @@ pub fn tcp6_err(net: &NetNamespace, err: &Icmp6Err) {
             net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
             return;
         }
-        if err.ty == crate::net::icmpv6::ty::PKT_TOOBIG {
+        if err.ty == crate::net::inet6::icmpv6::ty::PKT_TOOBIG {
             g.cb.pmtu(err.info.max(ipv6::IPV6_MIN_MTU), now_ms(), &mut out);
             apply = true;
             hard_err = false;

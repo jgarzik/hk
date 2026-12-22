@@ -28,9 +28,9 @@
 
 use alloc::boxed::Box;
 
+use super::core::features;
 use super::csum::{Summed, pseudo};
-use super::features;
-use super::ipv4::{IP_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, Ipv4Addr, ip_checksum};
+use super::inet::ipv4::{IP_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, Ipv4Addr, ip_checksum};
 use super::skb::{SkBuff, SkbHead};
 use crate::mm::page_alloc::Gfp;
 use crate::util::error::KernelError;
@@ -284,7 +284,7 @@ impl Cut {
             t[4..6].copy_from_slice(&len.to_be_bytes());
             IPPROTO_UDP
         };
-        let init = super::ipv4::pseudo_header_checksum(self.saddr, self.daddr, proto, len);
+        let init = super::inet::ipv4::pseudo_header_checksum(self.saddr, self.daddr, proto, len);
         let o = usize::from(self.csum_off);
         t[o..o + 2].copy_from_slice(&pseudo(init).to_be_bytes());
     }
@@ -331,7 +331,7 @@ mod tests {
     use super::*;
     use crate::mm::page_frag::PageFrag;
     use crate::net::csum::{csum_view, finish};
-    use crate::net::ipv4::pseudo_header_checksum;
+    use crate::net::inet::ipv4::pseudo_header_checksum;
     use alloc::vec::Vec;
 
     const A: Ipv4Addr = Ipv4Addr(0x0a00_0001);

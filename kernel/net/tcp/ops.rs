@@ -9,21 +9,21 @@ use core::sync::atomic::Ordering;
 use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
-use crate::net::af_inet::{self, IPPROTO_TCP as PROTO_TCP, SOL_IP};
-use crate::net::dev;
-use crate::net::inet::fib::RouteType;
-use crate::net::ipv4::Ipv4Addr;
+use crate::net::core::dev;
+use crate::net::core::sock_reuseport;
+use crate::net::inet::af_inet::{self, IPPROTO_TCP as PROTO_TCP, SOL_IP};
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::msg::{
     MSG_DONTWAIT, MSG_ERRQUEUE, MSG_FASTOPEN, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
     RecvMsg, SendMsg,
 };
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock};
-use crate::net::sock_reuseport;
 use crate::net::socket::{
     AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_KEEPALIVE, SO_RCVLOWAT,
     SOL_SOCKET, shut_bits,
 };
 use crate::net::tcp::cb::Out;
+use crate::net::uapi::RouteType;
 use crate::sync::waitqueue::Relock;
 use crate::task::percpu::current;
 use crate::util::error::KernelError;

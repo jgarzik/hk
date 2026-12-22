@@ -702,7 +702,4 @@ impl TcpCb {
     }
 }
 
-/// Milliseconds on the monotonic clock
-pub fn now_ms() -> u64 {
-    crate::time::monotonic_ns() / 1_000_000
-}
+pub use crate::net::now_ms;

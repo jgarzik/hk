@@ -33,18 +33,18 @@ use crate::sync::UniqueOwner;
 use crate::sync::rcu::RcuPuts;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
-use crate::net::af_inet::{self, Inet, RxInfo, SOL_IP};
 use crate::net::dgram::{self, RxQueue};
-use crate::net::icmp::{IcmpErr, icmp_type};
-use crate::net::inet::fib::RouteType;
+use crate::net::inet::af_inet::{self, Inet, RxInfo, SOL_IP};
+use crate::net::inet::icmp::{IcmpErr, icmp_type};
+use crate::net::inet::ipv4::{self, IPPROTO_ICMP, Ipv4Addr, ip_checksum};
 use crate::net::inet::route;
-use crate::net::ipv4::{self, IPPROTO_ICMP, Ipv4Addr, ip_checksum};
 use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_OOB, MSG_PROBE, MSG_TRUNC, RecvMsg, SendMsg};
 use crate::net::skb::SkBuff;
 use crate::net::sock::{SHUTDOWN_MASK, Sock, sf};
 use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOL_SOCKET, shut_bits,
 };
+use crate::net::uapi::RouteType;
 use crate::net::{NetNamespace, udp};
 use crate::util::error::KernelError;
 

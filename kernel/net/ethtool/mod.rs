@@ -182,7 +182,7 @@ impl Default for EthtoolInfo {
 }
 
 /// Feature names for `ETH_SS_FEATURES`
-pub use crate::net::features::NAMES as FEATURE_NAMES;
+pub use crate::net::core::features::NAMES as FEATURE_NAMES;
 
 /// Link mode names for indices 0..8 (`ETH_SS_LINK_MODES`, Linux
 /// `link_mode_names`)
@@ -253,7 +253,7 @@ pub fn get_link(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) -> Option<bool> {
     if !dev.is_up() {
         return Some(false);
     }
-    crate::net::link_watch::sync_dev(rtnl, dev);
+    crate::net::core::link_watch::sync_dev(rtnl, dev);
     Some(dev.carrier_ok())
 }
 

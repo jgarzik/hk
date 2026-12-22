@@ -16,23 +16,22 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::net::NetNamespace;
+use crate::net::core::neigh::{
+    self, HASH_RND, Key, Lladdr, NeighCb, NeighOps, NeighTable, Neighbour, nud, upd,
+};
+use crate::net::core::pneigh::PneighEntry;
 use crate::net::device::{NetDevice, flags};
 use crate::net::ethernet::{self, ETH_ALEN, ETH_BROADCAST, ETH_HLEN, EtherType, PktType};
 use crate::net::inet::devconf::{self, ci};
-use crate::net::inet::fib::RouteType;
-use crate::net::inet::ifaddr::{
-    RT_SCOPE_HOST, RT_SCOPE_LINK, inet_addr_onlink, inet_confirm_addr, inet_select_addr,
-};
+use crate::net::inet::ifaddr::{inet_addr_onlink, inet_confirm_addr, inet_select_addr};
+use crate::net::inet::ipv4::{self, Ipv4Addr};
 use crate::net::inet::route::{self, OutKey, Rtable};
 use crate::net::inet::rt_input::{self, InKey, Input};
-use crate::net::ipv4::{self, Ipv4Addr};
 use crate::net::mib::LINUX_MIB_ARPFILTER;
-use crate::net::neigh::{
-    self, HASH_RND, Key, Lladdr, NeighCb, NeighOps, NeighTable, Neighbour, nud, upd,
-};
-use crate::net::pneigh::PneighEntry;
 use crate::net::rtnl::RtnlGuard;
 use crate::net::skb::SkBuff;
+use crate::net::uapi::RouteType;
+use crate::net::uapi::{RT_SCOPE_HOST, RT_SCOPE_LINK};
 
 pub const ARPHRD_ETHER: u16 = 1;
 /// IEEE 802.2 hardware type, treated as Ethernet.
@@ -459,7 +458,7 @@ fn send_arp(
     let dst = eth_dst.unwrap_or(&ETH_BROADCAST);
     ethernet::eth_header(&mut skb, dst, &dev.mac(), EtherType::Arp);
     skb.dev = Some(dev.clone());
-    let _ = crate::net::dev::dev_queue_xmit(skb);
+    let _ = crate::net::core::dev::dev_queue_xmit(skb);
 }
 
 /// Tell the link of every address of `dev` (Linux

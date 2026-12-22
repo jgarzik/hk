@@ -44,97 +44,21 @@ use crate::util::rculist::{RcuIter, RcuList, RcuRef, RcuUnlinked};
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
-use crate::net::inet::ifaddr::{
-    IFA_F_NOPREFIXROUTE, InIfaddr, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE,
-    RT_SCOPE_UNIVERSE, inet_make_mask,
-};
+use crate::net::inet::ifaddr::{IFA_F_NOPREFIXROUTE, InIfaddr, inet_make_mask};
+use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::nexthop::{HashShare, Nexthop, SelectedNh};
 use crate::net::inet::route::NhExceptions;
-use crate::net::ipv4::Ipv4Addr;
 use crate::net::netlink::NlInfo;
 use crate::net::netlink::rtnetlink;
 use crate::net::rtnl::RtnlGuard;
+use crate::net::uapi::{RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE};
 use crate::util::error::KernelError;
 
-/// Routing table ids (Linux RT_TABLE_*)
-pub const RT_TABLE_UNSPEC: u32 = 0;
-pub const RT_TABLE_DEFAULT: u32 = 253;
-pub const RT_TABLE_MAIN: u32 = 254;
-pub const RT_TABLE_LOCAL: u32 = 255;
-
-/// Route origin (Linux RTPROT_*)
-pub const RTPROT_KERNEL: u8 = 2;
-pub const RTPROT_BOOT: u8 = 3;
-
-/// Nexthop flags (Linux RTNH_F_*)
-pub const RTNH_F_DEAD: u32 = 1;
-pub const RTNH_F_ONLINK: u32 = 4;
-pub const RTNH_F_LINKDOWN: u32 = 16;
-
-/// netlink request flags used by table updates
-pub const NLM_F_REPLACE: u16 = 0x100;
-pub const NLM_F_EXCL: u16 = 0x200;
-pub const NLM_F_CREATE: u16 = 0x400;
-pub const NLM_F_APPEND: u16 = 0x800;
-
-/// Route types (Linux RTN_*)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum RouteType {
-    Unspec = 0,
-    Unicast = 1,
-    Local = 2,
-    Broadcast = 3,
-    Anycast = 4,
-    Multicast = 5,
-    Blackhole = 6,
-    Unreachable = 7,
-    Prohibit = 8,
-    Throw = 9,
-}
-
-/// Largest valid RTN_* value (RTN_XRESOLVE)
-pub const RTN_MAX: u8 = 11;
-
-impl RouteType {
-    /// Decode RTN_*; NAT/XRESOLVE are accepted by Linux only to be
-    /// rejected later, so they map to None here (EINVAL)
-    pub fn from_u8(v: u8) -> Option<Self> {
-        Some(match v {
-            0 => Self::Unspec,
-            1 => Self::Unicast,
-            2 => Self::Local,
-            3 => Self::Broadcast,
-            4 => Self::Anycast,
-            5 => Self::Multicast,
-            6 => Self::Blackhole,
-            7 => Self::Unreachable,
-            8 => Self::Prohibit,
-            9 => Self::Throw,
-            _ => return None,
-        })
-    }
-
-    /// Smallest scope a route of this type may have (Linux fib_props)
-    fn min_scope(self) -> u8 {
-        match self {
-            Self::Local => RT_SCOPE_HOST,
-            Self::Broadcast | Self::Anycast => RT_SCOPE_LINK,
-            _ => RT_SCOPE_UNIVERSE,
-        }
-    }
-
-    /// Lookup error of the error types (Linux fib_props[].error)
-    fn error(self) -> Option<KernelError> {
-        match self {
-            Self::Blackhole => Some(KernelError::InvalidArgument),
-            Self::Unreachable => Some(KernelError::HostUnreachable),
-            Self::Prohibit => Some(KernelError::PermissionDenied),
-            Self::Throw => Some(KernelError::WouldBlock),
-            _ => None,
-        }
-    }
-}
+use crate::net::uapi::{
+    NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_LOCAL, RT_TABLE_MAIN,
+    RT_TABLE_UNSPEC, RTN_MAX, RTNH_F_DEAD, RTNH_F_LINKDOWN, RTNH_F_ONLINK, RTPROT_KERNEL,
+    RouteType,
+};
 
 /// One inline nexthop on a [`FibEntry`] (Linux `struct fib_nh`).
 pub struct FibNh {
@@ -683,11 +607,11 @@ impl<'a> DefaultWalk<'a> {
     /// The gateway of `e`, the `order`th default route, may be dead by
     /// its neighbour entry (Linux fib_detect_death)
     fn dead(&mut self, e: RcuRef<'a, FibEntry>, order: i32) -> bool {
-        use crate::net::neigh::{key4, nud};
+        use crate::net::core::neigh::{key4, nud};
         let Some((dev, gw, _)) = e.first_gw() else {
             return false;
         };
-        let Some(n) = crate::net::arp::arp_tbl().lookup(&dev, &key4(gw)) else {
+        let Some(n) = crate::net::inet::arp::arp_tbl().lookup(&dev, &key4(gw)) else {
             return false;
         };
         let state = n.state();
@@ -716,7 +640,7 @@ pub struct Fib {
     /// never removed while the namespace lives
     tables: RcuList<TableLink>,
     /// The routing rules (Linux net->ipv4.rules_ops)
-    pub rules: crate::net::fib_rules::FibRules,
+    pub rules: crate::net::core::fib_rules::FibRules,
     /// A local route was added by hand, to any table: the addresses alone
     /// no longer tell what is ours (Linux fib_has_custom_local_routes)
     custom_local: AtomicBool,
@@ -1703,7 +1627,7 @@ pub fn fib_disable_ip(
     if fib_sync_down_dev(rtnl, net, dev, force, unregister) > 0 {
         fib_flush(rtnl, net, 0);
     }
-    crate::net::arp::arp_tbl().flush_dev(dev);
+    crate::net::inet::arp::arp_tbl().flush_dev(dev);
 }
 
 /// An address left `dev` (Linux fib_inetaddr_event NETDEV_DOWN): its
@@ -1718,6 +1642,7 @@ pub fn fib_inetaddr_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::uapi::RTPROT_BOOT;
 
     fn ip(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
         Ipv4Addr::new(a, b, c, d)

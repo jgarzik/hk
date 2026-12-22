@@ -18,16 +18,16 @@ use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU16, AtomicU32, Ordering};
 use crate::sync::Spinlock;
 
 use crate::mm::page_alloc::Gfp;
-use crate::net::icmp::IcmpErr;
-use crate::net::inet::fib::RouteType;
+use crate::net::inet::icmp::IcmpErr;
+use crate::net::inet::ipv4::{IP_DEFAULT_TTL, IpParams, Ipv4Addr, pmtu};
 use crate::net::inet::route;
-use crate::net::ipv4::{IP_DEFAULT_TTL, IpParams, Ipv4Addr, pmtu};
 use crate::net::msg::Cmsg;
 use crate::net::skb::{SkBuff, SkbCb};
 use crate::net::sock::Sock;
 use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
+use crate::net::uapi::RouteType;
 use crate::util::error::KernelError;
 
 pub const IPPROTO_IP: i32 = 0;
@@ -69,10 +69,10 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
         },
         SOCK_DGRAM => match protocol {
             IPPROTO_IP | IPPROTO_UDP => crate::net::udp::create(),
-            IPPROTO_ICMP => crate::net::ping::create(),
+            IPPROTO_ICMP => crate::net::inet::ping::create(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
-        SOCK_RAW => crate::net::raw::create(protocol),
+        SOCK_RAW => crate::net::inet::raw::create(protocol),
         _ => Err(KernelError::SocketTypeNotSupported),
     }
 }
@@ -425,7 +425,7 @@ impl Inet {
             return;
         };
         let n = usize::from(skb.ip_opt.optlen);
-        let hl = crate::net::ipv4::IP_HLEN_MIN;
+        let hl = crate::net::inet::ipv4::IP_HLEN_MIN;
         if h.len() < hl + n {
             return;
         }
@@ -463,7 +463,8 @@ impl RxInfo {
     /// Metadata of a received IP packet; a broadcast's spec_dst is our
     /// address on the link (Linux ipv4_pktinfo_prepare)
     pub fn of(net: &crate::net::NetNamespace, skb: &crate::net::skb::SkBuff) -> Self {
-        use crate::net::inet::ifaddr::{RT_SCOPE_LINK, inet_select_addr};
+        use crate::net::inet::ifaddr::inet_select_addr;
+        use crate::net::uapi::RT_SCOPE_LINK;
         let daddr = skb.daddr.unwrap_or_default();
         let saddr = skb.saddr.unwrap_or_default();
         let spec_dst = if skb.ip_bcast {
@@ -585,7 +586,7 @@ pub fn bind_check(
 /// msg_name, `payload` (its transport payload as quoted) the data.
 pub fn ip_icmp_error(
     sk: &Sock,
-    e: &crate::net::icmp::IcmpErr<'_>,
+    e: &crate::net::inet::icmp::IcmpErr<'_>,
     errno: KernelError,
     port: u16,
     payload: &[u8],

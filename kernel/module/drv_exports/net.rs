@@ -8,11 +8,11 @@ use core::ffi::c_void;
 use crate::export_symbol;
 use crate::hw::dma::{self, DmaDirection};
 use crate::mm::page_alloc::Gfp;
-use crate::net::csum::Summed;
-use crate::net::dev::{
+use crate::net::core::dev::{
     self as netdev_core, Napi, NapiPoll, napi_complete_done, napi_disable, napi_enable,
     napi_schedule, netif_napi_add, netif_napi_del,
 };
+use crate::net::csum::Summed;
 use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::ethtool::set::{EthtoolSet, SetOps};
 use crate::net::ethtool::{DriverName, EthtoolChannels, EthtoolInfo, EthtoolRing};
@@ -301,7 +301,7 @@ impl NetDeviceOps for ModNetDevOps {
     }
 
     fn features(&self) -> u64 {
-        use crate::net::features as f;
+        use crate::net::core::features as f;
         const MAP: [(u64, u64); 6] = [
             (HK_NETIF_F_SG, f::SG),
             (HK_NETIF_F_HW_CSUM, f::HW_CSUM),
@@ -318,7 +318,7 @@ impl NetDeviceOps for ModNetDevOps {
     fn fixed_features(&self) -> u64 {
         // No driver can be told to leave received checksums alone
         // (Linux ndo_set_features)
-        crate::net::features::RXCSUM
+        crate::net::core::features::RXCSUM
     }
 
     fn mtu(&self) -> u32 {
@@ -363,7 +363,7 @@ impl NetDeviceOps for ModNetDevOps {
         }
     }
 
-    fn set_rx_mode(&self, mode: &crate::net::dev_addr::RxMode<'_>) {
+    fn set_rx_mode(&self, mode: &crate::net::core::dev_addr::RxMode<'_>) {
         let Some(f) = self.ops.set_rx_mode else {
             return;
         };

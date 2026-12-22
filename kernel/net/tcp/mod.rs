@@ -85,7 +85,7 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-use crate::net::sock_lock::{BhGuard, SockGuard, SockHooks, SockLock};
+use crate::net::core::sock_lock::{BhGuard, SockGuard, SockHooks, SockLock};
 use crate::sync::Spinlock;
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
 
@@ -99,15 +99,15 @@ use crate::io::fasync::{POLL_HUP, POLL_IN, POLL_OUT};
 use crate::mm::page_alloc::Gfp;
 use crate::net::KernelError;
 use crate::net::NetNamespace;
-use crate::net::af_inet::{self, IPPROTO_TCP as PROTO_TCP, Inet, ipf};
-use crate::net::icmp::{IcmpErr, code, icmp_type};
+use crate::net::core::sock_reuseport::ReuseCb;
+use crate::net::inet::af_inet::{self, IPPROTO_TCP as PROTO_TCP, Inet, ipf};
+use crate::net::inet::icmp::{IcmpErr, code, icmp_type};
+use crate::net::inet::ipv4::{self, IPPROTO_TCP, IpParams, Ipv4Addr, pmtu};
 use crate::net::inet::port::BindInfo;
 use crate::net::inet::route;
-use crate::net::ipv4::{self, IPPROTO_TCP, IpParams, Ipv4Addr, pmtu};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
-use crate::net::sock_reuseport::ReuseCb;
 use crate::net::socket::{AF_INET, ProtoOps, SOCK_STREAM};
 use crate::sync::rcu::RcuPuts;
 use crate::time::timer::ArcTimer;
@@ -1210,7 +1210,7 @@ impl SockHooks<Inner> for TcpSock {
     /// listen() and TCP_CONGESTION, rely on this one). Wakeups made
     /// while still owned are Linux's too (release_sock runs the backlog
     /// and release_cb before sock_release_ownership).
-    fn release_cb(&self, g: &mut Inner, d: crate::net::sock_lock::Deferred) {
+    fn release_cb(&self, g: &mut Inner, d: crate::net::core::sock_lock::Deferred) {
         // The release emptied the backlog and zeroed its length
         self.live.backlog_len.store(0, Ordering::Relaxed);
         let mut out = self.out();
