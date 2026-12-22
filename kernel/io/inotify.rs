@@ -857,10 +857,6 @@ pub fn get_inotify(file: &File) -> Option<Arc<Inotify>> {
 // =============================================================================
 
 /// sys_inotify_init() - create inotify instance (legacy, no flags)
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_inotify_init() -> KernelResult<crate::task::Fd> {
     sys_inotify_init1(0)
 }

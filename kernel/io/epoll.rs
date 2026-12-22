@@ -822,10 +822,6 @@ pub fn get_eventpoll(file: &File) -> Option<Arc<Eventpoll>> {
 // ============================================================================
 
 /// sys_epoll_create(size): size is ignored but must be positive
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_epoll_create(size: i32) -> KernelResult<Fd> {
     if size <= 0 {
         return Err(KernelError::InvalidArgument);
@@ -912,10 +908,6 @@ pub fn sys_epoll_ctl(
 }
 
 /// sys_epoll_wait(epfd, events, maxevents, timeout)
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_epoll_wait(
     epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,

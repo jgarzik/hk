@@ -758,14 +758,15 @@ well, and the test must allow for that.
 ## No Spectre v1 clamp on user-indexed tables
 
 **Location**: `bpf/interp.rs`, `net/inet/` (fib lookup, ICMP type
-tables), the syscall table, `io/` fd tables, ioctl and netlink type
-tables
+tables), `io/` fd tables, ioctl and netlink type tables
 
-hk has no equivalent of Linux's array_index_nospec: an index from user
-space or the network is bounds-checked, but a mispredicted check can
-read past the table speculatively and leave a trace in the cache. The
-BPF interpreter running unprivileged classic filters is the most
-exposed. Ranked as P15 in `doc/res/hk-linux-cve-patterns.md`.
+The syscall lookup table (`syscall.rs`) now clamps indices with
+`util::array_index_nospec` (backed by `arch::barrier::array_index_mask_nospec`),
+but other user- and network-indexed tables do not yet: an index is
+bounds-checked, yet a mispredicted check can read past the table
+speculatively and leave a trace in the cache. The BPF interpreter running
+unprivileged classic filters is the most exposed. Ranked as P15 in
+`doc/res/hk-linux-cve-patterns.md`.
 
 ## Rare QEMU crash in the arm64 boot test (host CPU suspected)
 

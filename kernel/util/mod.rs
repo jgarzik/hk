@@ -48,3 +48,14 @@ pub unsafe fn container_of<T>(field: *const u8, offset: usize) -> core::ptr::Non
     // pointer.
     unsafe { core::ptr::NonNull::new_unchecked(field.sub(offset).cast::<T>().cast_mut()) }
 }
+
+/// Clamp `index` to `0` under speculative execution when `index >= size`
+/// (Linux `array_index_nospec`, Spectre v1 mitigation).
+///
+/// Callers must still bounds-check `index < size` before indexing; this helper
+/// ensures that even if the CPU mispredicts the bounds branch, any speculative
+/// load uses index `0` instead of an out-of-bounds offset.
+#[inline(always)]
+pub fn array_index_nospec(index: usize, size: usize) -> usize {
+    index & crate::arch::barrier::array_index_mask_nospec(index, size)
+}

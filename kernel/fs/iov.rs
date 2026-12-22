@@ -213,6 +213,7 @@ pub fn sys_preadv2(
     iov: UserPtr<IoVec>,
     iovcnt: i32,
     offset: i64,
+    _pos_h: u64,
     flags: i32,
 ) -> KernelResult<usize> {
     let at = pos2(offset)?;
@@ -235,6 +236,7 @@ pub fn sys_pwritev2(
     iov: UserPtr<IoVec>,
     iovcnt: i32,
     offset: i64,
+    _pos_h: u64,
     flags: i32,
 ) -> KernelResult<usize> {
     let append = rwf_append(flags);

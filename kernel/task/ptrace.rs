@@ -1344,7 +1344,8 @@ fn detach_live(me: &crate::task::Task) -> bool {
 /// # Returns
 /// 0 on success, or negative error code.
 /// For PEEKDATA/PEEKTEXT, the word goes to `data` (the raw syscall ABI).
-pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> KernelResult<i64> {
+pub fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> KernelResult<i64> {
+    let pid = i64::from(pid);
     match request {
         PTRACE_TRACEME => ptrace_traceme(),
         PTRACE_ATTACH => ptrace_attach(pid as Pid),

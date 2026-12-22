@@ -73,10 +73,6 @@ fn do_faccessat(dirfd: i32, path_ptr: UserPtr<u8>, mode: i32, flags: i32) -> Ker
 }
 
 /// sys_access - check file access permissions
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_access(path_ptr: UserPtr<u8>, mode: i32) -> KernelResult<()> {
     do_faccessat(AT_FDCWD, path_ptr, mode, 0)
 }
@@ -123,10 +119,6 @@ pub fn sys_fchmodat2(dirfd: i32, pathname: UserPtr<u8>, mode: u32, flags: i32) -
 }
 
 /// sys_chmod - change file permissions
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_chmod(pathname: UserPtr<u8>, mode: u32) -> KernelResult<()> {
     sys_fchmodat(AT_FDCWD, pathname, mode, 0)
 }
@@ -169,19 +161,11 @@ pub fn sys_fchownat(
 }
 
 /// sys_chown - change file ownership (follows symlinks)
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_chown(pathname: UserPtr<u8>, owner: u32, group: u32) -> KernelResult<()> {
     sys_fchownat(AT_FDCWD, pathname, owner, group, 0)
 }
 
 /// sys_lchown - change ownership of a symbolic link (does NOT follow)
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_lchown(pathname: UserPtr<u8>, owner: u32, group: u32) -> KernelResult<()> {
     sys_fchownat(AT_FDCWD, pathname, owner, group, AT_SYMLINK_NOFOLLOW)
 }
@@ -311,10 +295,6 @@ pub fn sys_utimensat(
 }
 
 /// sys_utimes - change file timestamps (microsecond precision)
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_utimes(pathname: UserPtr<u8>, times: UserPtr<[Timeval; 2]>) -> KernelResult<()> {
     let ts = match read_opt(times)? {
         None => None,
@@ -332,10 +312,6 @@ pub fn sys_utimes(pathname: UserPtr<u8>, times: UserPtr<[Timeval; 2]>) -> Kernel
 }
 
 /// sys_utime - change file timestamps (second precision)
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_utime(pathname: UserPtr<u8>, times: UserPtr<Utimbuf>) -> KernelResult<()> {
     let at = |sec| LinuxTimespec {
         tv_sec: sec,

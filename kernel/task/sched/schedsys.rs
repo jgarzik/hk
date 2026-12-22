@@ -29,8 +29,9 @@ use crate::util::error::{KernelError, KernelResult};
 /// # Locking
 /// None required - reads per-CPU data which is stable during syscall execution.
 /// This matches Linux's implementation which uses raw_smp_processor_id().
-pub fn sys_getcpu(cpu: u32, cpup: UserPtr<u32>, nodep: UserPtr<u32>) -> KernelResult<()> {
+pub fn sys_getcpu(cpup: UserPtr<u32>, nodep: UserPtr<u32>) -> KernelResult<()> {
     use crate::uaccess::put_user;
+    let cpu = crate::cpu::this_id();
 
     // Write CPU number if pointer provided
     if !cpup.is_null() {
@@ -213,7 +214,8 @@ pub fn sys_setpriority(which: i32, who: i32, niceval: i32) -> KernelResult<()> {
 ///
 /// # Locking
 /// Acquires TASKLIST lock briefly to read policy.
-pub fn sys_sched_getscheduler(pid: i64) -> KernelResult<i64> {
+pub fn sys_sched_getscheduler(pid: i32) -> KernelResult<i64> {
+    let pid = i64::from(pid);
     // pid < 0 is invalid
     if pid < 0 {
         return Err(KernelError::InvalidArgument);
@@ -245,11 +247,12 @@ pub fn sys_sched_getscheduler(pid: i64) -> KernelResult<i64> {
 /// # Locking
 /// Acquires TASKLIST lock to modify policy.
 pub fn sys_sched_setscheduler(
-    pid: i64,
+    pid: i32,
     policy: i32,
     param_ptr: UserPtr<SchedParam>,
 ) -> KernelResult<()> {
     use crate::uaccess::get_user;
+    let pid = i64::from(pid);
 
     // pid < 0 is invalid
     if pid < 0 {
@@ -356,8 +359,9 @@ fn check_setscheduler(
 ///
 /// # Locking
 /// Acquires TASKLIST lock briefly to read parameters.
-pub fn sys_sched_getparam(pid: i64, param_ptr: UserPtr<SchedParam>) -> KernelResult<()> {
+pub fn sys_sched_getparam(pid: i32, param_ptr: UserPtr<SchedParam>) -> KernelResult<()> {
     use crate::uaccess::put_user;
+    let pid = i64::from(pid);
 
     // pid < 0 is invalid
     if pid < 0 {
@@ -405,8 +409,9 @@ pub fn sys_sched_getparam(pid: i64, param_ptr: UserPtr<SchedParam>) -> KernelRes
 ///
 /// # Locking
 /// Acquires TASKLIST lock to modify parameters.
-pub fn sys_sched_setparam(pid: i64, param_ptr: UserPtr<SchedParam>) -> KernelResult<()> {
+pub fn sys_sched_setparam(pid: i32, param_ptr: UserPtr<SchedParam>) -> KernelResult<()> {
     use crate::uaccess::get_user;
+    let pid = i64::from(pid);
 
     // pid < 0 is invalid
     if pid < 0 {
@@ -452,11 +457,13 @@ pub fn sys_sched_setparam(pid: i64, param_ptr: UserPtr<SchedParam>) -> KernelRes
 /// # Locking
 /// Acquires TASKLIST lock briefly to read affinity mask.
 pub fn sys_sched_getaffinity(
-    pid: i64,
-    cpusetsize: u64,
+    pid: i32,
+    cpusetsize: u32,
     mask_ptr: UserPtr<u8>,
 ) -> KernelResult<i64> {
     use crate::uaccess::copy_to_user;
+    let pid = i64::from(pid);
+    let cpusetsize = u64::from(cpusetsize);
 
     // Room for nr_cpu_ids bits, in whole longs (Linux)
     if cpusetsize.saturating_mul(8) < u64::from(crate::cpu::nr_cpu_ids())
@@ -513,8 +520,10 @@ fn cpumask_size() -> usize {
 ///
 /// # Locking
 /// Acquires TASKLIST lock to modify affinity mask.
-pub fn sys_sched_setaffinity(pid: i64, cpusetsize: u64, mask_ptr: UserPtr<u8>) -> KernelResult<()> {
+pub fn sys_sched_setaffinity(pid: i32, cpusetsize: u32, mask_ptr: UserPtr<u8>) -> KernelResult<()> {
     use crate::uaccess::copy_from_user;
+    let pid = i64::from(pid);
+    let cpusetsize = u64::from(cpusetsize);
 
     // Up to cpumask_size() bytes; a shorter mask is zero-extended
     // (Linux get_user_cpu_mask, checked before pid lookup)
@@ -595,8 +604,9 @@ pub fn sys_sched_get_priority_min(policy: i32) -> KernelResult<i64> {
 ///
 /// # Locking
 /// Acquires TASKLIST lock briefly to read policy.
-pub fn sys_sched_rr_get_interval(pid: i64, tp_ptr: UserPtr<LinuxTimespec>) -> KernelResult<()> {
+pub fn sys_sched_rr_get_interval(pid: i32, tp_ptr: UserPtr<LinuxTimespec>) -> KernelResult<()> {
     use crate::uaccess::put_user;
+    let pid = i64::from(pid);
 
     // pid < 0 is invalid
     if pid < 0 {

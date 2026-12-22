@@ -760,11 +760,12 @@ fn mm_target(pid: i64) -> Result<(), KernelError> {
 /// outside those with memory (cpuset_mems_allowed) need CAP_SYS_NICE
 /// (EPERM), and none of them is EINVAL
 pub fn sys_migrate_pages(
-    pid: i64,
+    pid: i32,
     maxnode: u64,
     old_nodes: UserPtr<u64>,
     new_nodes: UserPtr<u64>,
 ) -> KernelResult<u64> {
+    let pid = i64::from(pid);
     // The old nodes are only checked: nothing is migrated (BUGS.md)
     get_nodes(old_nodes, maxnode)?;
     let new = get_nodes(new_nodes, maxnode)?;
@@ -804,13 +805,14 @@ pub fn sys_migrate_pages(
 /// - Another process: [`mm_target`] (Linux find_mm_struct), before
 ///   anything else is looked at
 pub fn sys_move_pages(
-    pid: i64,
+    pid: i32,
     nr_pages: u64,
     pages: UserPtr<u64>,
     nodes: UserPtr<i32>,
     status: UserPtr<i32>,
     flags: i32,
 ) -> KernelResult<()> {
+    let pid = i64::from(pid);
     // Validate flags
     let valid_flags = MPOL_MF_MOVE | MPOL_MF_MOVE_ALL;
     if (flags as u32) & !valid_flags != 0 {

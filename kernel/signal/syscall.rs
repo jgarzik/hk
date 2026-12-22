@@ -308,7 +308,8 @@ fn tkill_info(sig: Signal) -> SendInfo {
 /// kill(pid, sig): `pid` > 0 a process, 0 the caller's process group,
 /// -1 every process it may signal but init, < -1 the group -pid; signal
 /// 0 only checks
-pub fn sys_kill(pid: i64, sig: u32) -> KernelResult<()> {
+pub fn sys_kill(pid: i32, sig: u32) -> KernelResult<()> {
+    let pid = i64::from(pid);
     let sig = kill_sig(sig);
     // Numbers are the caller's (Linux find_vpid): none it sees is ESRCH
     let vpid = |nr: u64| crate::task::pid::from_vnr(nr).ok_or(KernelError::NoProcess);
@@ -360,7 +361,9 @@ fn kill_all(sig: KillSig) -> KernelResult<()> {
 }
 
 /// tgkill(tgid, tid, sig): a signal to thread `tid` of process `tgid`
-pub fn sys_tgkill(tgid: i64, tid: i64, sig: u32) -> KernelResult<()> {
+pub fn sys_tgkill(tgid: i32, tid: i32, sig: u32) -> KernelResult<()> {
+    let tgid = i64::from(tgid);
+    let tid = i64::from(tid);
     if tid <= 0 || tgid <= 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -368,7 +371,8 @@ pub fn sys_tgkill(tgid: i64, tid: i64, sig: u32) -> KernelResult<()> {
 }
 
 /// tkill(tid, sig): tgkill without the process check (deprecated)
-pub fn sys_tkill(tid: i64, sig: u32) -> KernelResult<()> {
+pub fn sys_tkill(tid: i32, sig: u32) -> KernelResult<()> {
+    let tid = i64::from(tid);
     if tid <= 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -377,7 +381,8 @@ pub fn sys_tkill(tid: i64, sig: u32) -> KernelResult<()> {
 
 /// rt_sigqueueinfo(pid, sig, uinfo): a signal with caller-made info to
 /// a process; the info is read first, the number checked last (Linux)
-pub fn sys_rt_sigqueueinfo(pid: i64, sig: u32, uinfo: UserPtr<UserSigInfo>) -> KernelResult<()> {
+pub fn sys_rt_sigqueueinfo(pid: i32, sig: u32, uinfo: UserPtr<UserSigInfo>) -> KernelResult<()> {
+    let pid = i64::from(pid);
     let info = read_info(uinfo, sig)?;
 
     // Security check (Linux kernel/signal.c do_rt_sigqueueinfo): si_code
@@ -393,11 +398,13 @@ pub fn sys_rt_sigqueueinfo(pid: i64, sig: u32, uinfo: UserPtr<UserSigInfo>) -> K
 
 /// rt_tgsigqueueinfo(tgid, tid, sig, uinfo): the same to one thread
 pub fn sys_rt_tgsigqueueinfo(
-    tgid: i64,
-    tid: i64,
+    tgid: i32,
+    tid: i32,
     sig: u32,
     uinfo: UserPtr<UserSigInfo>,
 ) -> KernelResult<()> {
+    let tgid = i64::from(tgid);
+    let tid = i64::from(tid);
     let info = read_info(uinfo, sig)?;
     if tid <= 0 || tgid <= 0 {
         return Err(KernelError::InvalidArgument);
@@ -451,7 +458,6 @@ fn wait_for_signal() {
 
 /// pause() - sleep until a signal handler runs (x86-64 only; arm64 libc
 /// uses ppoll). Returns -EINTR after the handler, like Linux.
-#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub fn sys_pause() -> KernelResult<()> {
     wait_for_signal();
     Err(KernelError::RestartNoHand)
@@ -661,7 +667,6 @@ pub fn sys_signalfd4(
 
 /// signalfd(fd, mask, flags): signalfd4 with an 8-byte mask (x86-64
 /// only)
-#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub fn sys_signalfd(fd: i32, mask: UserPtr<u64>, flags: i32) -> KernelResult<crate::task::Fd> {
     sys_signalfd4(fd, mask, 8, flags)
 }

@@ -71,10 +71,6 @@ fn fill_stat(inode: &Inode) -> Result<Stat, KernelError> {
 // =============================================================================
 
 /// sys_stat - get file status by path
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_stat(path_ptr: UserPtr<u8>, statbuf: UserPtr<Stat>) -> KernelResult<()> {
     stat_path(AT_FDCWD, path_ptr, 0, statbuf)
 }
@@ -116,10 +112,6 @@ pub fn sys_fstatat(
 }
 
 /// sys_lstat - get file status without following a final symlink
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_lstat(path_ptr: UserPtr<u8>, statbuf: UserPtr<Stat>) -> KernelResult<()> {
     stat_path(AT_FDCWD, path_ptr, AT_SYMLINK_NOFOLLOW, statbuf)
 }

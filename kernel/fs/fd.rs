@@ -258,10 +258,6 @@ pub fn sys_dup(oldfd: Fd) -> KernelResult<Fd> {
 ///
 /// # Returns
 /// newfd
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_dup2(oldfd: Fd, newfd: Fd) -> KernelResult<Fd> {
     // If oldfd == newfd, just verify oldfd is valid
     if oldfd == newfd {
@@ -330,10 +326,6 @@ fn dup_to(oldfd: Fd, newfd: Fd, fd_flags: u32) -> KernelResult<Fd> {
 /// * 0 on success
 /// * -EFAULT if pipefd is invalid
 /// * -EMFILE if too many file descriptors
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_pipe(pipefd: UserPtr<[i32; 2]>) -> KernelResult<()> {
     sys_pipe2(pipefd, 0)
 }

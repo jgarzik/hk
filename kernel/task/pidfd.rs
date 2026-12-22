@@ -225,8 +225,9 @@ pub fn pidfd_task(file: &File) -> Result<crate::task::tasklist::TaskRef, KernelE
 /// * -ESRCH: No such process
 /// * -ENOENT: `pid` is a thread that does not lead its process, and no
 ///   PIDFD_THREAD
-pub fn sys_pidfd_open(pid: i64, flags: u32) -> crate::util::error::KernelResult<super::Fd> {
+pub fn sys_pidfd_open(pid: i32, flags: u32) -> crate::util::error::KernelResult<super::Fd> {
     use pidfd_flags::{PIDFD_NONBLOCK, PIDFD_THREAD};
+    let pid = i64::from(pid);
     if flags & !(PIDFD_NONBLOCK | PIDFD_THREAD) != 0 || pid <= 0 {
         return Err(KernelError::InvalidArgument);
     }

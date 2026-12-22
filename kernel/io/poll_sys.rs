@@ -43,10 +43,6 @@ fn ts_deadline(sec: i64, nsec: i64) -> KernelResult<Deadline> {
 /// The user's timeout format
 #[derive(Clone, Copy)]
 enum PollTs {
-    #[cfg_attr(
-        target_arch = "aarch64",
-        expect(dead_code, reason = "x86-64 legacy syscall")
-    )]
     Timeval,
     Timespec,
 }
@@ -148,10 +144,6 @@ fn poll_sleep_only(deadline: Deadline) -> KernelResult<usize> {
 /// * EFAULT if fds is invalid
 /// * EINVAL if nfds exceeds limit
 /// * EINTR if interrupted by signal
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_poll(fds: UserPtr<PollFd>, nfds: u32, timeout_ms: i32) -> KernelResult<usize> {
     poll_until(fds, nfds, poll_deadline(timeout_ms))
 }
@@ -354,10 +346,6 @@ pub fn sys_ppoll(
 /// * EINVAL if nfds is negative or exceeds limit
 /// * EFAULT if any pointer is invalid
 /// * EINTR if interrupted by signal
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_select(
     nfds: i32,
     readfds: UserPtr<u64>,

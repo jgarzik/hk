@@ -34,32 +34,32 @@ pub fn sys_getppid() -> i64 {
 ///
 /// Returns the real user ID of the calling process.
 /// No locking needed - credentials are immutable during syscall execution.
-pub fn sys_getuid(uid: u32) -> i64 {
-    i64::from(uid)
+pub fn sys_getuid() -> i64 {
+    i64::from(super::current::current_cred().uid)
 }
 
 /// sys_geteuid - get effective user ID
 ///
 /// Returns the effective user ID of the calling process.
 /// No locking needed - credentials are immutable during syscall execution.
-pub fn sys_geteuid(euid: u32) -> i64 {
-    i64::from(euid)
+pub fn sys_geteuid() -> i64 {
+    i64::from(super::current::current_cred().euid)
 }
 
 /// sys_getgid - get real group ID
 ///
 /// Returns the real group ID of the calling process.
 /// No locking needed - credentials are immutable during syscall execution.
-pub fn sys_getgid(gid: u32) -> i64 {
-    i64::from(gid)
+pub fn sys_getgid() -> i64 {
+    i64::from(super::current::current_cred().gid)
 }
 
 /// sys_getegid - get effective group ID
 ///
 /// Returns the effective group ID of the calling process.
 /// No locking needed - credentials are immutable during syscall execution.
-pub fn sys_getegid(egid: u32) -> i64 {
-    i64::from(egid)
+pub fn sys_getegid() -> i64 {
+    i64::from(super::current::current_cred().egid)
 }
 
 /// sys_setuid - set user identity (Linux-compatible)
@@ -84,7 +84,8 @@ pub fn sys_getegid(egid: u32) -> i64 {
 /// This matches setuid(2) with _POSIX_SAVED_IDS:
 /// - Privileged: sets uid, suid, euid, fsuid (permanently drops privileges)
 /// - Unprivileged: sets only euid, fsuid (can switch between uid and suid)
-pub fn sys_setuid(uid: u32, current_cred: super::Cred) -> KernelResult<()> {
+pub fn sys_setuid(uid: u32) -> KernelResult<()> {
+    let current_cred = super::current::current_cred();
     // Privileged: CAP_SETUID (Linux __sys_setuid: ns_capable_setid)
     if super::capable(super::CAP_SETUID) {
         // Set all UIDs: uid, suid, euid, fsuid - permanently drops root
@@ -121,7 +122,8 @@ pub fn sys_setuid(uid: u32, current_cred: super::Cred) -> KernelResult<()> {
 /// This matches setgid(2) with _POSIX_SAVED_IDS:
 /// - Privileged: sets gid, sgid, egid, fsgid
 /// - Unprivileged: sets only egid, fsgid (can switch between gid and sgid)
-pub fn sys_setgid(gid: u32, current_cred: super::Cred) -> KernelResult<()> {
+pub fn sys_setgid(gid: u32) -> KernelResult<()> {
+    let current_cred = super::current::current_cred();
     // Privileged: CAP_SETGID (Linux __sys_setgid: ns_capable_setid)
     if super::capable(super::CAP_SETGID) {
         // Set all GIDs: gid, sgid, egid, fsgid
@@ -159,9 +161,9 @@ pub fn sys_getresuid(
     ruid_ptr: UserPtr<u32>,
     euid_ptr: UserPtr<u32>,
     suid_ptr: UserPtr<u32>,
-    current_cred: super::Cred,
 ) -> KernelResult<()> {
     use crate::uaccess::put_user;
+    let current_cred = super::current::current_cred();
     put_user::<u32>(ruid_ptr.addr(), current_cred.uid)?;
     put_user::<u32>(euid_ptr.addr(), current_cred.euid)?;
     put_user::<u32>(suid_ptr.addr(), current_cred.suid)?;
@@ -189,9 +191,9 @@ pub fn sys_getresgid(
     rgid_ptr: UserPtr<u32>,
     egid_ptr: UserPtr<u32>,
     sgid_ptr: UserPtr<u32>,
-    current_cred: super::Cred,
 ) -> KernelResult<()> {
     use crate::uaccess::put_user;
+    let current_cred = super::current::current_cred();
     put_user::<u32>(rgid_ptr.addr(), current_cred.gid)?;
     put_user::<u32>(egid_ptr.addr(), current_cred.egid)?;
     put_user::<u32>(sgid_ptr.addr(), current_cred.sgid)?;
@@ -221,13 +223,9 @@ pub fn sys_getresgid(
 /// # Locking
 /// Per-CPU credential update is atomic. Linux uses prepare_creds/commit_creds
 /// for RCU-based credential replacement; we update per-CPU data directly.
-pub fn sys_setresuid(
-    ruid: u32,
-    euid: u32,
-    suid: u32,
-    current_cred: super::Cred,
-) -> KernelResult<()> {
+pub fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> KernelResult<()> {
     const NO_CHANGE: u32 = 0xFFFFFFFF; // -1 as unsigned
+    let current_cred = super::current::current_cred();
 
     // Check permissions for each field that will be changed
     // Unprivileged: can only set to current uid, euid, or suid
@@ -282,13 +280,9 @@ pub fn sys_setresuid(
 ///
 /// # Locking
 /// Per-CPU credential update is atomic.
-pub fn sys_setresgid(
-    rgid: u32,
-    egid: u32,
-    sgid: u32,
-    current_cred: super::Cred,
-) -> KernelResult<()> {
+pub fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> KernelResult<()> {
     const NO_CHANGE: u32 = 0xFFFFFFFF; // -1 as unsigned
+    let current_cred = super::current::current_cred();
 
     // Privileged: CAP_SETGID (Linux __sys_setresgid)
     let is_privileged = || super::capable(super::CAP_SETGID);
@@ -340,8 +334,9 @@ pub fn sys_setresgid(
 ///
 /// # Locking
 /// Per-CPU credential update is atomic.
-pub fn sys_setreuid(ruid: u32, euid: u32, current_cred: super::Cred) -> KernelResult<()> {
+pub fn sys_setreuid(ruid: u32, euid: u32) -> KernelResult<()> {
     const NO_CHANGE: u32 = 0xFFFFFFFF; // -1 as unsigned
+    let current_cred = super::current::current_cred();
 
     // Privileged: CAP_SETUID (Linux __sys_setreuid)
     let is_privileged = || super::capable(super::CAP_SETUID);
@@ -408,8 +403,9 @@ pub fn sys_setreuid(ruid: u32, euid: u32, current_cred: super::Cred) -> KernelRe
 ///
 /// # Locking
 /// Per-CPU credential update is atomic.
-pub fn sys_setregid(rgid: u32, egid: u32, current_cred: super::Cred) -> KernelResult<()> {
+pub fn sys_setregid(rgid: u32, egid: u32) -> KernelResult<()> {
     const NO_CHANGE: u32 = 0xFFFFFFFF; // -1 as unsigned
+    let current_cred = super::current::current_cred();
 
     // Privileged: CAP_SETGID (Linux __sys_setregid)
     let is_privileged = || super::capable(super::CAP_SETGID);
@@ -473,7 +469,8 @@ pub fn sys_setregid(rgid: u32, egid: u32, current_cred: super::Cred) -> KernelRe
 /// # Note
 /// This syscall does NOT auto-update when euid changes elsewhere.
 /// fsuid must be explicitly set via this syscall.
-pub fn sys_setfsuid(uid: u32, current_cred: super::Cred) -> i64 {
+pub fn sys_setfsuid(uid: u32) -> i64 {
+    let current_cred = super::current::current_cred();
     let old_fsuid = current_cred.fsuid;
 
     // Check if uid is valid (treat -1 as "query only")
@@ -522,7 +519,8 @@ pub fn sys_setfsuid(uid: u32, current_cred: super::Cred) -> i64 {
 /// # Note
 /// This syscall does NOT auto-update when egid changes elsewhere.
 /// fsgid must be explicitly set via this syscall.
-pub fn sys_setfsgid(gid: u32, current_cred: super::Cred) -> i64 {
+pub fn sys_setfsgid(gid: u32) -> i64 {
+    let current_cred = super::current::current_cred();
     let old_fsgid = current_cred.fsgid;
 
     // Check if gid is valid (treat -1 as "query only")

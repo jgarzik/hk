@@ -272,6 +272,11 @@ pub fn get_eventfd(file: &File) -> Option<Arc<Eventfd>> {
     file.private_arc::<Eventfd>()
 }
 
+/// eventfd(initval): legacy x86-64 wrapper equivalent to `eventfd2(initval, 0)`
+pub fn sys_eventfd(initval: u32) -> crate::util::error::KernelResult<crate::task::Fd> {
+    sys_eventfd2(initval, 0)
+}
+
 /// eventfd2(initval, flags): the new descriptor
 pub fn sys_eventfd2(initval: u32, flags: i32) -> crate::util::error::KernelResult<crate::task::Fd> {
     let valid_flags = efd_flags::EFD_CLOEXEC | efd_flags::EFD_NONBLOCK | efd_flags::EFD_SEMAPHORE;

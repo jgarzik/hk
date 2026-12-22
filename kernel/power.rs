@@ -258,3 +258,12 @@ fn do_power_transition(cmd: u32) -> KernelResult<()> {
         _ => Err(KernelError::InvalidArgument),
     }
 }
+
+/// kexec_load(entry, nr_segments, segments, flags) - not implemented, but
+/// preserves Linux's `CAP_SYS_BOOT` check before returning `ENOSYS`.
+pub fn sys_kexec_load() -> KernelResult<()> {
+    if !crate::task::capable(crate::task::CAP_SYS_BOOT) {
+        return Err(KernelError::NotPermitted);
+    }
+    Err(KernelError::NotImplemented)
+}

@@ -178,7 +178,7 @@ impl crate::arch::UserRegs for PtRegs {
 
     /// (Linux get_nr_restart_syscall)
     fn restart_block(&mut self) {
-        self.orig_rax = syscall::SYS_RESTART_SYSCALL;
+        self.orig_rax = crate::syscall::x86_nr_of(crate::syscall::Sys::RestartSyscall);
         self.restart_syscall();
     }
 }

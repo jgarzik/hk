@@ -895,6 +895,39 @@ mod clock_tests {
     }
 }
 
+/// time(tloc): seconds since the epoch, also stored at `tloc` if
+/// non-NULL (Linux `__ARCH_WANT_SYS_TIME`; x86-64 legacy syscall,
+/// aarch64 has clock_gettime only)
+pub fn sys_time(tloc: UserPtr<i64>) -> KernelResult<i64> {
+    let seconds = TIMEKEEPER
+        .read(ClockId::Realtime, TIMEKEEPER.get_read_cycles())
+        .sec;
+    if !tloc.is_null() {
+        tloc.write(&seconds)?;
+    }
+    Ok(seconds)
+}
+
+/// alarm(seconds): arm ITIMER_REAL once, returning the seconds left on
+/// the previous alarm, rounded to the nearest second but at least 1 if
+/// one was pending (Linux `alarm_setitimer`, `__ARCH_WANT_SYS_ALARM`)
+pub fn sys_alarm(seconds: u32) -> KernelResult<i64> {
+    use crate::time::posix_timer::{ITIMER_REAL, do_setitimer};
+    let spec = crate::time::timerfd::ITimerSpec {
+        it_interval: LinuxTimespec::default(),
+        it_value: LinuxTimespec {
+            tv_sec: i64::from(seconds),
+            tv_nsec: 0,
+        },
+    };
+    let prev = do_setitimer(ITIMER_REAL, &spec).it_value;
+    let mut secs = prev.tv_sec;
+    if (secs == 0 && prev.tv_usec != 0) || prev.tv_usec >= 500_000 {
+        secs += 1;
+    }
+    Ok(secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

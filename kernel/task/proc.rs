@@ -67,9 +67,14 @@ pub fn sys_clone(
     flags: u64,
     child_stack: u64,
     parent_tidptr: UserPtr<i32>,
-    child_tidptr: UserPtr<i32>,
-    tls: u64,
+    arg3: u64,
+    arg4: u64,
 ) -> KernelResult<i64> {
+    let (child_tidptr, tls): (UserPtr<i32>, u64) = if crate::arch::CLONE_BACKWARDS {
+        (UserPtr::new(arg4), arg3)
+    } else {
+        (UserPtr::new(arg3), arg4)
+    };
     // Legacy clone() only takes the low 32 flag bits (kernel/fork.c:
     // lower_32_bits(clone_flags)); higher flags such as CLONE_CLEAR_SIGHAND
     // are only reachable through clone3().
@@ -122,7 +127,6 @@ fn clone(config: super::fork::CloneConfig) -> KernelResult<i64> {
 /// * > 0: Child PID (to parent)
 /// * 0: Child returns 0
 /// * < 0: Error code
-#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub fn sys_fork() -> KernelResult<i64> {
     // fork() is clone() with no CLONE_* flags and child_stack = 0 (inherit parent stack)
     clone(super::fork::CloneConfig {
@@ -158,7 +162,6 @@ pub fn sys_fork() -> KernelResult<i64> {
 /// * > 0: Child PID (to parent, after child exits/execs)
 /// * 0: Child returns 0
 /// * < 0: Error code
-#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
 pub fn sys_vfork() -> KernelResult<i64> {
     use crate::task::clone_flags::{CLONE_VFORK, CLONE_VM};
 
@@ -195,12 +198,13 @@ pub fn sys_vfork() -> KernelResult<i64> {
 /// * 0: WNOHANG and no child ready
 /// * -ECHILD: No matching children
 pub fn sys_wait4(
-    pid: i64,
+    pid: i32,
     wstatus: UserPtr<i32>,
     options: i32,
     rusage: UserPtr<Rusage>,
 ) -> KernelResult<i64> {
     use super::wait_options::WNOHANG;
+    let pid = i64::from(pid);
 
     // Linux kernel_wait4: WEXITED/WNOWAIT and the like are waitid-only
     const WUNTRACED: i32 = 2;

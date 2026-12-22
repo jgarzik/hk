@@ -22,19 +22,11 @@ use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 
 /// sys_open - open a file: sys_openat with AT_FDCWD
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_open(path: UserPtr<u8>, flags: u32, mode: u32) -> KernelResult<crate::task::Fd> {
     sys_openat(AT_FDCWD, path, flags, mode)
 }
 
 /// sys_creat - create/truncate a file (x86-64 legacy): openat(AT_FDCWD, path, O_CREAT|O_WRONLY|O_TRUNC, mode)
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "x86-64 legacy syscall")
-)]
 pub fn sys_creat(path: UserPtr<u8>, mode: u32) -> KernelResult<crate::task::Fd> {
     sys_openat(AT_FDCWD, path, O_CREAT | O_WRONLY | O_TRUNC, mode)
 }

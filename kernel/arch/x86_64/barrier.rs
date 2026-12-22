@@ -48,6 +48,32 @@ pub fn sync_core() {
     }
 }
 
+/// Spectre v1 branchless array-index mask (Linux `array_index_mask_nospec`,
+/// `arch/x86/include/asm/barrier.h`).
+///
+/// Returns `usize::MAX` (`!0`) if `index < size`, or `0` if `index >= size`,
+/// using `cmp` + `sbb` with no conditional branch so speculative execution
+/// cannot bypass the bounds check.
+#[inline(always)]
+pub fn array_index_mask_nospec(index: usize, size: usize) -> usize {
+    let mask: usize;
+    // SAFETY: `cmp` + `sbb` only reads `index`/`size`, clobbers arithmetic
+    // flags, and writes `mask`; it touches no memory or stack. `nomem` is
+    // intentionally omitted so the compiler cannot hoist the dependent load
+    // ahead of the mask.
+    unsafe {
+        core::arch::asm!(
+            "cmp {index}, {size}",
+            "sbb {mask}, {mask}",
+            index = in(reg) index,
+            size = in(reg) size,
+            mask = lateout(reg) mask,
+            options(nostack),
+        );
+    }
+    mask
+}
+
 /// Caches are coherent with DMA: a full fence orders the CPU's accesses
 /// around a sync
 impl crate::arch::DmaSyncOps for super::X86_64Arch {

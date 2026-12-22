@@ -31,6 +31,11 @@ pub fn sys_getpgid(pid: i32) -> KernelResult<i64> {
     Ok(i64::from(pgid))
 }
 
+/// sys_getpgrp - legacy x86-64 alias for `getpgid(0)`
+pub fn sys_getpgrp() -> KernelResult<i64> {
+    sys_getpgid(0)
+}
+
 /// sys_getsid - get session ID
 ///
 /// Returns the session ID of the process specified by pid.
@@ -68,7 +73,8 @@ pub fn sys_getsid(pid: i32) -> KernelResult<i64> {
 /// * `pid` - Process to modify (0 = calling process)
 /// * `pgid` - New process group ID (0 = use pid)
 /// * `caller_pid` - PID of calling process
-pub fn sys_setpgid(pid: i32, pgid: i32, caller_pid: Pid) -> KernelResult<()> {
+pub fn sys_setpgid(pid: i32, pgid: i32) -> KernelResult<()> {
+    let caller_pid = super::current::current_pid();
     // Linux: a negative pgid is EINVAL, a negative pid names no task
     if pgid < 0 {
         return Err(KernelError::InvalidArgument);
@@ -100,8 +106,8 @@ pub fn sys_setpgid(pid: i32, pgid: i32, caller_pid: Pid) -> KernelResult<()> {
 /// # Returns
 /// - Session ID (== PID) on success
 /// - -EPERM if a session leader, or a process group with its id exists
-pub fn sys_setsid(caller_pid: Pid) -> KernelResult<i64> {
-    let new_sid = create_session(caller_pid)?;
+pub fn sys_setsid() -> KernelResult<i64> {
+    let new_sid = create_session(super::current::current_pid())?;
     Ok(i64::from(super::pid::vnr(new_sid)))
 }
 
