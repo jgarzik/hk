@@ -14,20 +14,20 @@ use crate::util::kalloc::try_arc;
 /// sys_getpid: the caller's process id in its pid namespace (Linux
 /// task_tgid_vnr(current))
 pub fn sys_getpid() -> i64 {
-    i64::from(super::pid::vnr(super::percpu::current_pid()))
+    i64::from(super::pid::vnr(super::current::current_pid()))
 }
 
 /// sys_gettid: the caller's thread id in its pid namespace (Linux
 /// task_pid_vnr(current))
 pub fn sys_gettid() -> i64 {
-    i64::from(super::pid::vnr(super::percpu::current_tid()))
+    i64::from(super::pid::vnr(super::current::current_tid()))
 }
 
 /// sys_getppid: the parent process's id in the caller's pid namespace,
 /// 0 for init or a parent outside it (Linux
 /// task_tgid_vnr(current->real_parent))
 pub fn sys_getppid() -> i64 {
-    i64::from(super::percpu::current_ppid_vnr())
+    i64::from(super::current::current_ppid_vnr())
 }
 
 /// sys_getuid - get real user ID

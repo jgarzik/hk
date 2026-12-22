@@ -990,7 +990,7 @@ impl NeighTable {
     /// neigh_periodic_work's re-queue)
     fn gc_delay(&self) -> u64 {
         let base = self.parms.val(var::BASE_REACHABLE_TIME);
-        crate::task::percpu::ms_to_ticks((base / 2).max(1000))
+        crate::task::sched::ms_to_ticks((base / 2).max(1000))
     }
 
     /// gc_thresh1/2/3 (index 0..3; a negative write counts as 0)
@@ -1256,7 +1256,7 @@ impl NeighTable {
             .filter(|_| !self.lists.access(&o).managed.is_empty())
         {
             let ms = self.parms.val(var::INTERVAL_PROBE_TIME_MS);
-            SYSTEM_WQ.queue_delayed_work(w.clone(), crate::task::percpu::ms_to_ticks(ms));
+            SYSTEM_WQ.queue_delayed_work(w.clone(), crate::task::sched::ms_to_ticks(ms));
         }
     }
 

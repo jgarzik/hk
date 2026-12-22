@@ -185,7 +185,7 @@ fn strong_try_module_get(m: &Arc<Module>) -> Option<ModuleRef> {
 
 /// Return the module currently executing `init()` on the current task, if any.
 pub fn current_loading_module() -> Option<Arc<Module>> {
-    let tid = crate::task::percpu::current_tid();
+    let tid = crate::task::current::current_tid();
     LOADING
         .lock()
         .iter()
@@ -316,7 +316,7 @@ pub fn load_module(elf_bytes: &[u8], uargs: &str, flags: u32) -> Result<(), Kern
     // subsystem locks (`FS_TYPES`, etc.) freely without lock-order inversions.
     drop(lock);
 
-    let tid = crate::task::percpu::current_tid();
+    let tid = crate::task::current::current_tid();
     if let Err(e) = kmem::grow_locked(
         || LOADING.lock(),
         |g| &mut **g,
@@ -362,7 +362,7 @@ pub fn load_module(elf_bytes: &[u8], uargs: &str, flags: u32) -> Result<(), Kern
         // Wait for any transient `ModuleRef` taken during failed `init()` to
         // release, plus an RCU grace period for any RCU-protected readers.
         while m.refcnt.load(Ordering::Acquire) > 0 {
-            crate::task::percpu::yield_now();
+            crate::task::sched::yield_now();
         }
         crate::sync::rcu::synchronize();
         // Dropping `m` releases all `ModuleRef`s in `m.deps` and frees `ModMemory`.
@@ -527,7 +527,7 @@ fn find_param_value<'a>(src: &'a str, prefix: Option<&str>, param: &str) -> Opti
 /// loading module first (`<param>=<val>`), falling back to the kernel command
 /// line (`<modname>.<param>=<val>`). Hyphens and underscores are equivalent.
 pub fn modparam_get(modname: &str, param: &str) -> Option<String> {
-    let tid = crate::task::percpu::current_tid();
+    let tid = crate::task::current::current_tid();
     let loading_args = {
         let l = LOADING.lock();
         l.iter()

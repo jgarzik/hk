@@ -7,7 +7,7 @@
 //! - wait4, waitid (child process waiting)
 //! - set_tid_address (thread exit notification)
 
-use super::misc::Rusage;
+use super::rusage::Rusage;
 use crate::signal::SigInfo;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
@@ -17,7 +17,7 @@ use crate::util::error::{KernelError, KernelResult};
 /// Causes the calling thread to relinquish the CPU. The thread is moved
 /// to the end of the queue for its priority and a new thread gets to run.
 pub fn sys_sched_yield() {
-    super::percpu::yield_now();
+    super::sched::yield_now();
 }
 
 /// sys_exit - terminate the calling process
@@ -166,7 +166,7 @@ pub fn sys_vfork() -> KernelResult<i64> {
     // Child shares address space and parent blocks until child exec()s or _exit()s
     clone(super::fork::CloneConfig {
         flags: CLONE_VM | CLONE_VFORK,
-        child_stack: super::percpu::current_pt_regs().sp(), // the parent's (CLONE_VM needs one)
+        child_stack: super::current::current_pt_regs().sp(), // the parent's (CLONE_VM needs one)
         parent_tidptr: 0,
         child_tidptr: 0,
         tls: 0,
@@ -216,15 +216,15 @@ pub fn sys_wait4(
         return Err(KernelError::InvalidArgument);
     }
 
-    let current_pid = super::percpu::current_pid();
+    let current_pid = super::current::current_pid();
     let pid = wait_target(pid).ok_or(KernelError::NoChild)?;
 
-    use super::percpu::{SleepState, schedule};
+    use super::sched::{SleepState, schedule};
     use crate::sync::waitqueue::{WaitEntry, signal_pending};
 
     // Sleep on the group's wait_chldexit until a matching child is
     // reportable (Linux do_wait)
-    let sig = super::percpu::current()
+    let sig = super::current::current()
         .cpu_group()
         .cloned()
         .ok_or(KernelError::NoChild)?;
@@ -329,7 +329,7 @@ fn put_status(wstatus: UserPtr<i32>, st: i32) -> KernelResult<()> {
 /// Store a reported child's CPU times, if asked for
 fn put_times(rusage: UserPtr<Rusage>, utime: u64, stime: u64) -> KernelResult<()> {
     if !rusage.is_null() {
-        super::misc::put_rusage_times(rusage, utime, stime)?;
+        super::rusage::put_rusage_times(rusage, utime, stime)?;
     }
     Ok(())
 }
@@ -399,7 +399,7 @@ pub fn sys_waitid(
     options: i32,
     rusage: UserPtr<Rusage>,
 ) -> KernelResult<i64> {
-    use super::percpu::{SleepState, schedule};
+    use super::sched::{SleepState, schedule};
     use super::wait_options::{
         __WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED as WSTOPPED,
     };
@@ -415,10 +415,10 @@ pub fn sys_waitid(
         return Err(KernelError::InvalidArgument);
     }
 
-    let current_pid = super::percpu::current_pid();
+    let current_pid = super::current::current_pid();
     let (wait_pid, nohang) = waitid_resolve_target(idtype, id, options & WNOHANG != 0)?;
 
-    let sig = super::percpu::current()
+    let sig = super::current::current()
         .cpu_group()
         .cloned()
         .ok_or(KernelError::NoChild)?;
@@ -567,7 +567,7 @@ fn waitid_try_collect(
 ///
 /// Returns the caller's thread ID.
 pub fn sys_set_tid_address(tidptr: UserPtr<i32>) -> i64 {
-    let me = super::percpu::current();
+    let me = super::current::current();
     crate::task::set_clear_child_tid(&me, tidptr.addr());
     me.tid() as i64
 }

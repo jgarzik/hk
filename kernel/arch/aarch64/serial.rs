@@ -304,7 +304,7 @@ impl UartOps for Pl011 {
     }
 
     fn arm_poll(&self) {
-        core::pin::Pin::static_ref(&POLL).mod_timer(crate::task::percpu::get_ticks() + 1);
+        core::pin::Pin::static_ref(&POLL).mod_timer(crate::task::sched::get_ticks() + 1);
     }
 
     /// Linux pl011_verify_port: an AMBA port at its own address

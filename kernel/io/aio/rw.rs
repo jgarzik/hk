@@ -32,7 +32,7 @@ use crate::util::kalloc::try_arc;
 /// is dropped, as nothing polls for it (Linux aio_prep_rw)
 fn prep_flags(file: &File, iocb: &Iocb) -> KernelResult<RwFlags> {
     if iocb.aio_flags & super::abi::IOCB_FLAG_IOPRIO != 0 {
-        crate::task::ioprio_check_cap(iocb.aio_reqprio as u16)?;
+        crate::block::ioprio::ioprio_check_cap(iocb.aio_reqprio as u16)?;
     }
     let rwf = crate::fs::iov::rwf_check(iocb.aio_rw_flags)?;
     let flags = crate::fs::iov::rwf_set_append(file.iocb_flags() | rwf, iocb.aio_rw_flags);
@@ -145,7 +145,7 @@ pub fn aio_fsync(b: Base, iocb: &Iocb, datasync: bool) -> KernelResult<()> {
     if iocb.aio_buf != 0 || iocb.aio_offset != 0 || iocb.aio_nbytes != 0 || iocb.aio_rw_flags != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let creds = crate::task::percpu::current().cred_arc();
+    let creds = crate::task::current::current().cred_arc();
     let k = Kiocb::new(b, Op::Fsync)?;
     let mut job = Some((k.clone(), creds));
     let work = try_arc(crate::sync::IrqSpinlock::new(Work::new(move || {

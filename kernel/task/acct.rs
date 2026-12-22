@@ -221,7 +221,7 @@ fn set_acct_file(file: Option<FileRef>) {
 /// The record of the calling process into `old`, which is then
 /// released (Linux acct_pin_kill)
 fn close(old: &File, ns: &PidNamespace) {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let info = get_task_info(&me);
     write_record(old, ns, &me, &info, 0);
 }
@@ -314,7 +314,7 @@ fn open_acct_file(path: &[u8]) -> KernelResult<FileRef> {
 /// file of its pid namespace and of each one above it.
 /// It's best-effort - failures are silently ignored to not block the exit path.
 pub fn write_acct_record(exit_status: i32) {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let mut info = None;
     let mut ns = Some(crate::task::pid::current_pid_ns());
     while let Some(n) = ns {

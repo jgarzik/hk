@@ -30,7 +30,7 @@ use crate::io::poll::{POLLERR, POLLHUP, PollTable};
 use crate::sync::IrqSpinlock;
 use crate::sync::Mutex;
 use crate::sync::waitqueue::{WaitEntry, WaitQueue};
-use crate::task::percpu::WakeMode;
+use crate::task::sched::WakeMode;
 use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::{arc_nofail, try_box};

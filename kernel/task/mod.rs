@@ -3,44 +3,35 @@
 pub mod acct;
 pub(crate) mod argstr;
 pub(crate) mod binfmt_script;
-pub mod cputime;
-pub mod futex;
-pub mod kcmp;
-pub mod membarrier;
-pub mod pidfd;
-pub(crate) mod rlimit;
-pub mod task_work;
-pub mod tasklist;
-pub mod wake_q;
-pub mod workqueue;
-
+pub mod cred;
+pub mod current;
 pub mod exec;
-pub mod fair;
+pub mod exit;
 pub mod fdbits;
 pub use fdbits::FdTable;
-pub mod cred;
-pub mod exit;
 pub mod fdtable;
 pub mod fork;
+pub mod futex;
 pub mod id;
+pub mod kcmp;
 pub mod kthread;
-pub mod loadavg;
-pub mod misc;
-pub mod percpu;
 pub mod pgrp;
 pub mod pid;
+pub mod pidfd;
 pub mod pidns;
+pub mod prctl;
 pub mod proc;
 pub mod process_vm;
 pub mod ptrace;
 mod ptrace_regs;
-pub mod rt;
+pub(crate) mod rlimit;
+pub mod rusage;
 pub mod sched;
-pub mod schedsys;
-pub mod stop_machine;
-pub mod syscall;
+pub mod task_work;
+pub mod tasklist;
 pub mod ucount;
 pub mod umh;
+pub mod workqueue;
 #[cfg(test)]
 pub use ucount::alloc_ucounts;
 pub use ucount::{Ucount, Ucounts, UcountsRef, set_cred_ucounts};
@@ -348,7 +339,7 @@ impl Default for Cred {
 /// The current task's credentials, copied (Linux current_cred: read
 /// lock-free, only the task itself replaces them)
 pub fn current_cred() -> Cred {
-    percpu::current_cred()
+    current::current_cred()
 }
 
 /// Prepare a new credential set by cloning current credentials
@@ -393,7 +384,7 @@ pub fn commit_creds(new: Arc<Cred>) {
 /// real-uid change flagged the task and it is still over; else the flag
 /// is cleared
 pub fn nproc_exec_check() -> KernelResult<()> {
-    let me = percpu::current();
+    let me = current::current();
     // rlimit() takes TASKLIST: decide before locking it
     let over = nproc_overlimit(&current_cred().ucounts);
     let table = tasklist::TASKLIST.read();
@@ -1015,7 +1006,7 @@ pub struct Task {
     pub task_frag: crate::mm::page_frag::FragCell,
     /// I/O context (shared when CLONE_IO); also set by others
     /// (ioprio_set), so read only under `alloc_lock`
-    io_context: OwnCell<Option<Arc<IoContext>>>,
+    io_context: OwnCell<Option<Arc<crate::block::ioprio::IoContext>>>,
 
     /// User CPU time, ns: tick samples (Linux p->utime), added only by
     /// the tick of the CPU running the task (a load and a store), read
@@ -1024,7 +1015,7 @@ pub struct Task {
     /// System CPU time, ns: tick samples (Linux p->stime), as `utime`
     pub stime: AtomicU64,
     /// utime/stime last reported, adjusted (Linux p->prev_cputime)
-    pub prev_cputime: cputime::PrevCputime,
+    pub prev_cputime: sched::cputime::PrevCputime,
     /// Earliest expiry (ns of its PROF, VIRT, SCHED time) of a CPU
     /// timer on this thread's clock: a hint for the tick (`cpu_timer`;
     /// Linux posix_cputimers' expiry cache)
@@ -1560,7 +1551,7 @@ pub struct CredGuard {
 /// stay as they are. Guards nest; the boot task keeps its static root
 /// credentials.
 pub fn override_creds(c: Arc<Cred>) -> CredGuard {
-    let me = percpu::current();
+    let me = current::current();
     CredGuard {
         old: me.cred_override.swap(Arc::into_raw(c).cast_mut()),
     }
@@ -1568,7 +1559,7 @@ pub fn override_creds(c: Arc<Cred>) -> CredGuard {
 
 impl Drop for CredGuard {
     fn drop(&mut self) {
-        let me = percpu::current();
+        let me = current::current();
         let p = me.cred_override.swap(self.old);
         if !p.is_null() {
             // SAFETY: the count `override_creds` installed with it
@@ -1609,7 +1600,7 @@ impl TaskLock<'_> {
     /// before it first runs, replaces an owner field (one load and
     /// compare: a violation would free what the task is using)
     fn owner_check(&self) {
-        let me = crate::task::percpu::current();
+        let me = crate::task::current::current();
         assert!(
             me.is(self.task) || !self.task.started.load(Ordering::Acquire),
             "owner field of task {} changed by task {}",
@@ -1654,14 +1645,17 @@ impl TaskLock<'_> {
     }
 
     /// Its I/O context
-    pub fn io_context(&self) -> Option<&Arc<IoContext>> {
+    pub fn io_context(&self) -> Option<&Arc<crate::block::ioprio::IoContext>> {
         // SAFETY: as above
         unsafe { self.task.io_context.get() }.as_ref()
     }
 
     /// Install an I/O context (anyone: ioprio_set), returning the old
     /// one for the caller to drop after unlocking
-    pub fn set_io_context(&mut self, c: Option<Arc<IoContext>>) -> Option<Arc<IoContext>> {
+    pub fn set_io_context(
+        &mut self,
+        c: Option<Arc<crate::block::ioprio::IoContext>>,
+    ) -> Option<Arc<crate::block::ioprio::IoContext>> {
         // SAFETY: alloc_lock is held; `io_context` is never read
         // without it
         unsafe { self.task.io_context.replace(c) }
@@ -1795,7 +1789,7 @@ impl Task {
             io_context: OwnCell::new(None),
             utime: AtomicU64::new(0),
             stime: AtomicU64::new(0),
-            prev_cputime: cputime::PrevCputime::new(),
+            prev_cputime: sched::cputime::PrevCputime::new(),
             cpu_next: [const { AtomicU64::new(crate::time::cpu_timer::NONE) }; 3],
             cpu_group: spin::Once::new(),
             nvcsw: AtomicU64::new(0),
@@ -1874,7 +1868,7 @@ impl Task {
             io_context: OwnCell::new(None),
             utime: AtomicU64::new(0),
             stime: AtomicU64::new(0),
-            prev_cputime: cputime::PrevCputime::new(),
+            prev_cputime: sched::cputime::PrevCputime::new(),
             cpu_next: [const { AtomicU64::new(crate::time::cpu_timer::NONE) }; 3],
             cpu_group: spin::Once::new(),
             nvcsw: AtomicU64::new(0),
@@ -2492,44 +2486,6 @@ impl KernelCap {
     }
 }
 
-// Linux capability version constants (for syscall ABI)
-/// Legacy 32-bit capability version
-pub const _LINUX_CAPABILITY_VERSION_1: u32 = 0x19980330;
-/// Deprecated 64-bit capability version
-pub const _LINUX_CAPABILITY_VERSION_2: u32 = 0x20071026;
-/// Current 64-bit capability version
-pub const _LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
-/// Number of u32s per capability set in version 3
-pub const _LINUX_CAPABILITY_U32S_3: usize = 2;
-
-/// User-space capability header (for syscall ABI)
-///
-/// Matches Linux's `struct __user_cap_header_struct`
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CapUserHeader {
-    pub version: u32,
-    pub pid: i32,
-}
-crate::pod!(CapUserHeader { version, pid });
-
-/// User-space capability data (for syscall ABI)
-///
-/// Matches Linux's `struct __user_cap_data_struct`
-/// Note: For version 3, userspace provides an array of 2 of these
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CapUserData {
-    pub effective: u32,
-    pub permitted: u32,
-    pub inheritable: u32,
-}
-crate::pod!(CapUserData {
-    effective,
-    permitted,
-    inheritable
-});
-
 /// Check if a capability number is valid
 #[inline]
 pub const fn cap_valid(cap: u32) -> bool {
@@ -2618,9 +2574,9 @@ pub fn capable(cap: u32) -> bool {
     if cap > CAP_LAST_CAP {
         return false;
     }
-    let ok = percpu::current_cred().cap_effective.has(cap);
+    let ok = current::current_cred().cap_effective.has(cap);
     if ok {
-        percpu::current().set_flag(pf::SUPERPRIV);
+        current::current().set_flag(pf::SUPERPRIV);
     }
     ok
 }
@@ -2680,7 +2636,7 @@ impl Drop for NprocCharge {
 /// user never is); the flag is cleared otherwise
 fn flag_nproc_exceeded(new: &Cred) {
     let over = new.uid != 0 && nproc_overlimit(&new.ucounts);
-    let me = percpu::current();
+    let me = current::current();
     let table = tasklist::TASKLIST.read();
     if let Some(t) = table.view(&me) {
         if over {
@@ -2690,184 +2646,6 @@ fn flag_nproc_exceeded(new: &Cred) {
         }
     }
 }
-
-// =============================================================================
-// I/O Priority (ioprio) support for CLONE_IO
-// =============================================================================
-
-use core::sync::atomic::AtomicU16;
-
-/// I/O priority type (matches Linux: 3-bit class + 13-bit data)
-pub type IoPrio = u16;
-
-/// No I/O priority class (use default)
-pub const IOPRIO_CLASS_NONE: u16 = 0;
-/// Real-time I/O class (highest priority)
-pub const IOPRIO_CLASS_RT: u16 = 1;
-/// Best-effort I/O class (default for normal processes)
-pub const IOPRIO_CLASS_BE: u16 = 2;
-/// Idle I/O class (only when system is otherwise idle)
-pub const IOPRIO_CLASS_IDLE: u16 = 3;
-
-/// Number of bits for I/O priority class
-pub const IOPRIO_CLASS_SHIFT: u16 = 13;
-/// Mask for I/O priority data
-pub const IOPRIO_PRIO_MASK: u16 = (1 << IOPRIO_CLASS_SHIFT) - 1;
-
-/// The level bits of a priority's data (Linux IOPRIO_LEVEL_MASK); the
-/// bits above them up to the class are hints
-pub const IOPRIO_LEVEL_MASK: u16 = 7;
-
-/// Default I/O priority (best-effort class, level 4)
-pub const IOPRIO_DEFAULT: IoPrio = ioprio_prio_value(IOPRIO_CLASS_BE, 4);
-
-/// Extract priority class from ioprio value
-#[inline]
-pub const fn ioprio_prio_class(ioprio: IoPrio) -> u16 {
-    ioprio >> IOPRIO_CLASS_SHIFT
-}
-
-/// Construct ioprio value from class and data
-#[inline]
-pub const fn ioprio_prio_value(class: u16, data: u16) -> IoPrio {
-    ((class & 0x7) << IOPRIO_CLASS_SHIFT) | (data & IOPRIO_PRIO_MASK)
-}
-
-/// An I/O priority a request may carry (Linux ioprio_check_cap): the
-/// RT class needs CAP_SYS_ADMIN or CAP_SYS_NICE (EPERM); BE and IDLE
-/// anyone; NONE only with level 0; any other class EINVAL
-pub fn ioprio_check_cap(ioprio: IoPrio) -> KernelResult<()> {
-    match ioprio_prio_class(ioprio) {
-        IOPRIO_CLASS_RT if !capable(CAP_SYS_ADMIN) && !capable(CAP_SYS_NICE) => {
-            Err(KernelError::NotPermitted)
-        }
-        IOPRIO_CLASS_RT | IOPRIO_CLASS_BE | IOPRIO_CLASS_IDLE => Ok(()),
-        // Only the level must be 0: hint bits are accepted (Linux
-        // IOPRIO_PRIO_LEVEL)
-        IOPRIO_CLASS_NONE if ioprio & IOPRIO_LEVEL_MASK == 0 => Ok(()),
-        _ => Err(KernelError::InvalidArgument),
-    }
-}
-
-/// I/O context for a task (shareable via CLONE_IO)
-///
-/// Contains I/O scheduling priority and related state.
-/// When CLONE_IO is used, multiple tasks share the same IoContext,
-/// so changes to ioprio affect all sharing tasks.
-pub struct IoContext {
-    /// I/O priority (3-bit class + 13-bit data)
-    pub ioprio: AtomicU16,
-}
-
-impl IoContext {
-    /// Create a new I/O context with default priority
-    pub fn new() -> Self {
-        Self {
-            ioprio: AtomicU16::new(IOPRIO_DEFAULT),
-        }
-    }
-
-    /// Create a new I/O context with specific priority
-    pub fn with_ioprio(ioprio: IoPrio) -> Self {
-        Self {
-            ioprio: AtomicU16::new(ioprio),
-        }
-    }
-
-    /// Get current I/O priority
-    #[inline]
-    pub fn get_ioprio(&self) -> IoPrio {
-        self.ioprio.load(Ordering::Relaxed)
-    }
-
-    /// Set I/O priority
-    #[inline]
-    pub fn set_ioprio(&self, ioprio: IoPrio) {
-        self.ioprio.store(ioprio, Ordering::Relaxed);
-    }
-}
-
-impl Clone for IoContext {
-    fn clone(&self) -> Self {
-        Self {
-            ioprio: AtomicU16::new(self.ioprio.load(Ordering::Relaxed)),
-        }
-    }
-}
-
-// =============================================================================
-// Task I/O context accessors - Task.io_context under its alloc_lock
-// =============================================================================
-
-/// The I/O context of task `t`
-pub fn get_task_io_context(t: &Task) -> Option<Arc<IoContext>> {
-    t.task_lock().io_context().cloned()
-}
-
-/// Set the I/O context of task `t` (its old one dropped after the lock)
-pub fn set_task_io_context(t: &Task, ctx: Arc<IoContext>) {
-    drop(t.task_lock().set_io_context(Some(ctx)));
-}
-
-/// Set task `t`'s I/O priority (Linux set_task_ioprio), making it an
-/// I/O context if it has none, but not once it is exiting (its context
-/// would outlive exit_io_context); ENOMEM if one cannot be made. The
-/// context is allocated only when `t` has none, outside its alloc_lock,
-/// and the lock retaken to recheck; a spare is dropped after unlocking.
-pub fn set_task_ioprio(t: &Task, ioprio: IoPrio) -> Result<(), KernelError> {
-    if let Some(c) = t.task_lock().io_context() {
-        c.set_ioprio(ioprio);
-        return Ok(());
-    }
-    let new = try_arc(IoContext::with_ioprio(ioprio))?;
-    let mut a = t.task_lock();
-    let spare = if let Some(c) = a.io_context() {
-        c.set_ioprio(ioprio);
-        Some(new)
-    } else if t.has_flag(pf::EXITING) {
-        Some(new)
-    } else {
-        a.set_io_context(Some(new));
-        None
-    };
-    drop(a);
-    drop(spare);
-    Ok(())
-}
-
-/// Remove the I/O context of task `t` (on exit)
-pub fn remove_task_io_context(t: &Task) {
-    drop(t.task_lock().set_io_context(None));
-}
-
-/// The I/O context for a new task, built before it exists (installed
-/// with `set_task_io_context`)
-///
-/// If `share` is true (CLONE_IO set), the child shares the caller's
-/// Arc<IoContext>; otherwise it gets a new one inheriting the caller's
-/// ioprio. Read under the caller's alloc_lock: ioprio_set may install
-/// one in it meanwhile.
-pub fn fork_io(share: bool) -> Result<Arc<IoContext>, KernelError> {
-    match get_task_io_context(&percpu::current()) {
-        // CLONE_IO: share the same context
-        Some(parent_ctx) if share => Ok(parent_ctx),
-        // No CLONE_IO: create new context with inherited ioprio
-        Some(parent_ctx) => try_arc(IoContext::with_ioprio(parent_ctx.get_ioprio())),
-        // Parent has no context, create default for child
-        None => try_arc(IoContext::new()),
-    }
-}
-
-// =============================================================================
-// ioprio syscall "which" constants
-// =============================================================================
-
-/// ioprio_get/set for a specific process
-pub const IOPRIO_WHO_PROCESS: i32 = 1;
-/// ioprio_get/set for a process group
-pub const IOPRIO_WHO_PGRP: i32 = 2;
-/// ioprio_get/set for all processes of a user
-pub const IOPRIO_WHO_USER: i32 = 3;
 
 // =============================================================================
 // Per-task Thread-Local Storage (TLS) pointer
@@ -2932,7 +2710,7 @@ pub fn set_set_child_tid(t: &Task, addr: u64) {
 /// (css_tryget_online_from_dir)
 pub fn cgroup_from_fd(fd: i32) -> KernelResult<Arc<crate::cgroup::Cgroup>> {
     use crate::cgroup::cgroupfs::CgroupfsInodeData;
-    let file = percpu::current()
+    let file = current::current()
         .files()
         .and_then(|t| t.lock().get(Fd::from_raw(fd)))
         .ok_or(KernelError::BadFd)?;

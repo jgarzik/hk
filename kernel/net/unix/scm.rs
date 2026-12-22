@@ -81,7 +81,7 @@ impl Creds {
         Self {
             pid: crate::task::pid::find_pid(
                 &crate::ns::INIT_PID_NS,
-                crate::task::percpu::current_pid() as u32,
+                crate::task::current::current_pid() as u32,
             ),
             uid: c.uid,
             gid: c.gid,
@@ -290,7 +290,7 @@ impl Scm {
         if n > SCM_MAX_FD || fpl.files.len() + n > SCM_MAX_FD {
             return Err(KernelError::InvalidArgument);
         }
-        let table = crate::task::percpu::current()
+        let table = crate::task::current::current()
             .files()
             .ok_or(KernelError::BadFd)?;
         for c in data[..n * 4].as_chunks::<4>().0 {
@@ -328,7 +328,7 @@ fn check_creds(data: &[u8]) -> Result<Creds, KernelError> {
     };
     let c = crate::task::current_cred();
     // The caller's numbers (Linux scm_check_creds: task_tgid_vnr)
-    let me = crate::task::pid::vnr(crate::task::percpu::current_pid()) as i32;
+    let me = crate::task::pid::vnr(crate::task::current::current_pid()) as i32;
     let cap = crate::task::capable;
     let pid_ok = pid == me || cap(crate::task::CAP_SYS_ADMIN);
     let uid_ok = [c.uid, c.euid, c.suid].contains(&uid) || cap(crate::task::CAP_SETUID);

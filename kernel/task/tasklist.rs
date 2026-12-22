@@ -3,7 +3,7 @@
 //! locked views of a task's `TaskInner`, and find_task_by_vpid and
 //! friends.
 
-use super::percpu::INIT_TASK;
+use super::current::INIT_TASK;
 use crate::ns::Namespace;
 use crate::sync::SpinRwLock;
 use crate::task::{Cred, Pid, Task, TaskInner, Tid};
@@ -612,7 +612,7 @@ impl GlobalTaskTable {
             let mut g = crate::signal::SigGuard::lock(&h);
             self.unlink_thread(&t, &mut g);
             if let Some(s) = t.cpu_group() {
-                s.add_dead_times(self, crate::task::cputime::task_cputime(&t));
+                s.add_dead_times(self, crate::task::sched::cputime::task_cputime(&t));
             }
             h.leave(&t, None, self, &g);
         }

@@ -24,8 +24,8 @@ use crate::ipc::{
 };
 use crate::sync::Spinlock;
 use crate::task::Task;
-use crate::task::percpu::current_pid;
-use crate::task::wake_q::WakeQ;
+use crate::task::current::current_pid;
+use crate::task::sched::wake_q::WakeQ;
 use crate::time::TIMEKEEPER;
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::{KernelError, KernelResult};
@@ -949,7 +949,7 @@ pub fn sys_semtimedop(
     // The caller's undo structure for this array, made before the lock
     // (Linux find_alloc_undo)
     let un = if has_undo {
-        let ulp = get_or_create_undo_list(&crate::task::percpu::current())?;
+        let ulp = get_or_create_undo_list(&crate::task::current::current())?;
         Some(find_alloc_undo(&ulp, &sem_array_ref, semid)?)
     } else {
         None
@@ -978,7 +978,7 @@ pub fn sys_semtimedop(
     // a waker completes the operation)
     let q = core::pin::pin!(SemQueue {
         link: Link::new(),
-        sleeper: &raw const *crate::task::percpu::current(),
+        sleeper: &raw const *crate::task::current::current(),
         pid,
         sops,
         alter,
@@ -1029,7 +1029,7 @@ enum SemSleep {
 /// CLOCK_MONOTONIC) passes (Linux do_semtimedop's schedule loop; semop
 /// is never restarted: EINTR)
 fn sem_sleep(q: &SemQueue, deadline: Option<u64>) -> SemSleep {
-    use crate::task::percpu::{SleepState, set_current_state};
+    use crate::task::sched::{SleepState, set_current_state};
     use crate::time::hrtimer::{HrClock, schedule_hrtimeout};
     let clock = HrClock::Monotonic;
     let why = loop {
@@ -1132,7 +1132,7 @@ fn semctl_set(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult<i3
         .sem_ids()
         .find_by_id(semid)
         .ok_or(KernelError::InvalidArgument)?;
-    let uid = crate::task::percpu::current_cred().euid;
+    let uid = crate::task::current::current_cred().euid;
     let perm = sem.perm();
     {
         let mut p = perm.lock.lock();
@@ -1155,7 +1155,7 @@ fn semctl_rmid(ns: &super::IpcNamespace, semid: i32) -> KernelResult<i32> {
         .sem_ids()
         .find_by_id(semid)
         .ok_or(KernelError::InvalidArgument)?;
-    let uid = crate::task::percpu::current_cred().euid;
+    let uid = crate::task::current::current_cred().euid;
     let perm = sem.perm();
     if !KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, uid) {
         return Err(KernelError::NotPermitted);
@@ -1471,11 +1471,11 @@ pub fn exit_sem(t: &Task) {
         // Removed (IPC_RMID): avoid hammering `sma.lock_all()` while
         // `destroy()` is acquiring it to unlink `un` from `ulp.list_proc`.
         if sma.perm().is_deleted() {
-            crate::task::percpu::yield_now();
+            crate::task::sched::yield_now();
             continue;
         }
         let Ok(mut l) = sma.lock_valid() else {
-            crate::task::percpu::yield_now();
+            crate::task::sched::yield_now();
             continue;
         };
         let mut lp = ulp.list_proc.lock();

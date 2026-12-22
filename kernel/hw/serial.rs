@@ -492,7 +492,7 @@ impl UartOps for SerialTty {
     }
 
     fn arm_poll(&self) {
-        core::pin::Pin::static_ref(self.poll).mod_timer(crate::task::percpu::get_ticks() + 1);
+        core::pin::Pin::static_ref(self.poll).mod_timer(crate::task::sched::get_ticks() + 1);
     }
 
     /// Linux serial8250_verify_port: a type of uart_config (PORT_BCM7271

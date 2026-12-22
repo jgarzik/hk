@@ -1123,6 +1123,59 @@ fn gen_meminfo() -> Vec<u8> {
     out.into_bytes()
 }
 
+/// /proc/uptime: seconds since boot, and those all CPUs were idle (Linux
+/// uptime_proc_show)
+fn gen_uptime() -> Vec<u8> {
+    use crate::time::{ClockId, TIMEKEEPER};
+    let up = TIMEKEEPER.read(ClockId::Monotonic, TIMEKEEPER.get_read_cycles());
+    let idle = crate::task::sched::core::total_idle_ticks();
+    let (up_cs, idle_cs) = (up.nsec / 10_000_000, idle % 100);
+    alloc::format!("{}.{up_cs:02} {}.{idle_cs:02}\n", up.sec, idle / 100).into_bytes()
+}
+
+/// Format `/proc/stat` (Linux fs/proc/stat.c show_stat)
+fn gen_stat() -> Vec<u8> {
+    use core::fmt::Write;
+    use core::sync::atomic::Ordering;
+    let ncpus = crate::cpu::nr_cpu_ids();
+    let (mut tot_user, mut tot_sys, mut tot_idle, mut tot_ctxt) = (0u64, 0u64, 0u64, 0u64);
+    let mut unint: i64 = 0;
+    let mut per_cpu = String::new();
+    for cpu in 0..ncpus {
+        let Some(s) = crate::task::sched::core::cpu_sched(cpu) else {
+            continue;
+        };
+        let u = s.user_ticks.load(Ordering::Relaxed);
+        let k = s.sys_ticks.load(Ordering::Relaxed);
+        let id = s.idle_ticks.load(Ordering::Relaxed);
+        tot_user += u;
+        tot_sys += k;
+        tot_idle += id;
+        tot_ctxt += s.nr_switches.load(Ordering::Relaxed);
+        unint += s.nr_uninterruptible.load(Ordering::Relaxed);
+        let _ = writeln!(per_cpu, "cpu{cpu} {u} 0 {k} {id} 0 0 0 0 0 0");
+    }
+    let cycles = crate::time::TIMEKEEPER.get_read_cycles();
+    let real = crate::time::TIMEKEEPER.read(crate::time::ClockId::Realtime, cycles);
+    let mono = crate::time::TIMEKEEPER.read(crate::time::ClockId::Monotonic, cycles);
+    let btime = real.sec.saturating_sub(mono.sec).max(0) as u64;
+    let mut out = String::new();
+    let _ = writeln!(out, "cpu  {tot_user} 0 {tot_sys} {tot_idle} 0 0 0 0 0 0");
+    out.push_str(&per_cpu);
+    let _ = writeln!(out, "intr 0");
+    let _ = writeln!(out, "ctxt {tot_ctxt}");
+    let _ = writeln!(out, "btime {btime}");
+    let _ = writeln!(out, "processes {}", crate::task::pid::total_forks());
+    let _ = writeln!(
+        out,
+        "procs_running {}",
+        crate::task::sched::nr_running_all()
+    );
+    let _ = writeln!(out, "procs_blocked {}", unint.max(0));
+    let _ = writeln!(out, "softirq 0 0 0 0 0 0 0 0 0 0 0");
+    out.into_bytes()
+}
+
 /// The sysctl behind a /proc/sys inode
 fn sysctl_of(inode: &Inode) -> Option<crate::sysctl::Entry> {
     with_data(inode, |d| match d {
@@ -1441,9 +1494,14 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
         ProcfsInodeData::FixedLink(b"self/mounts"),
     )?;
     root.file(sb, "meminfo", ro, file(gen_meminfo))?;
-    root.file(sb, "uptime", ro, file(crate::task::percpu::proc_uptime))?;
+    root.file(sb, "uptime", ro, file(gen_uptime))?;
     root.file(sb, "vmstat", ro, file(crate::mm::vmstat::proc_vmstat))?;
-    root.file(sb, "loadavg", ro, file(crate::task::loadavg::proc_loadavg))?;
+    root.file(
+        sb,
+        "loadavg",
+        ro,
+        file(crate::task::sched::loadavg::proc_loadavg),
+    )?;
     // Linux ioresources_init: /proc/ioports
     root.file(
         sb,
@@ -1479,7 +1537,7 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
         ro,
         file(crate::fs::superblock::proc_filesystems),
     )?;
-    root.file(sb, "stat", ro, file(crate::task::percpu::proc_stat))?;
+    root.file(sb, "stat", ro, file(gen_stat))?;
     root.file(sb, "cpuinfo", ro, file(gen_cpuinfo))?;
     root.file(sb, "interrupts", ro, file(crate::irq::proc_interrupts))?;
     root.file(sb, "consoles", ro, file(crate::console::proc_consoles))?;

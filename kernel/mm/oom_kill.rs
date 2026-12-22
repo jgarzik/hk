@@ -319,7 +319,7 @@ pub fn out_of_memory(scope: OomScope) -> OomResult {
     // If current already has a fatal signal pending, grant reserve access so
     // it exits swiftly without killing an innocent bystander.
     if crate::signal::fatal_signal_pending() {
-        crate::task::percpu::current().set_flag(crate::task::pf::MEMALLOC);
+        crate::task::current::current().set_flag(crate::task::pf::MEMALLOC);
         return OomResult::InProgress;
     }
 
@@ -331,7 +331,7 @@ pub fn out_of_memory(scope: OomScope) -> OomResult {
         match select_from_candidates(candidates, totalpages) {
             SelectResult::InProgress => (OomResult::InProgress, true),
             SelectResult::Victim { task, mm, adj } => {
-                let killed_self = task.pid == crate::task::percpu::current().pid;
+                let killed_self = task.pid == crate::task::current::current().pid;
                 oom_kill_process(&task, &mm, adj, &scope);
                 (OomResult::Killed, !killed_self)
             }
@@ -341,7 +341,7 @@ pub fn out_of_memory(scope: OomScope) -> OomResult {
     drop(guard);
     if should_yield {
         // Give the killed/dying victim a scheduling slice to tear down its mm
-        crate::task::percpu::yield_now();
+        crate::task::sched::yield_now();
     }
     res
 }

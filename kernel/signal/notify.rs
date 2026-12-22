@@ -19,7 +19,7 @@ fn chld_info(
     let v = table.view(t)?;
     let uid = v.cred_arc().uid;
     // Raw samples (Linux task_cputime)
-    let c = crate::task::cputime::task_cputime(v.task);
+    let c = crate::task::sched::cputime::task_cputime(v.task);
     let (utime, stime) = (c.utime, c.stime);
     let fields = SigFields::Chld {
         pid: crate::task::pid::nr_ns(t.tid(), ns) as i32,
@@ -319,7 +319,7 @@ fn chld_notice(table: &GlobalTaskTable, tid: Tid, ns: &crate::ns::PidNamespace) 
     };
     // Its raw samples and its group's exited threads' (Linux
     // do_notify_parent: task_cputime + signal->utime/stime)
-    let mut c = crate::task::cputime::task_cputime(t.task);
+    let mut c = crate::task::sched::cputime::task_cputime(t.task);
     if let Some(s) = t.task.cpu_group() {
         c = c + s.dead_times(table);
     }

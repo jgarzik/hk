@@ -32,7 +32,7 @@ use crate::fs::superblock::{
 use crate::sync::Mutex;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::Cred;
-use crate::task::percpu::{current_cred, current_fs, current_pgid_vnr, current_pid, current_tid};
+use crate::task::current::{current_cred, current_fs, current_pgid_vnr, current_pid, current_tid};
 use crate::task::{CAP_SYS_ADMIN, capable};
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user};
 use crate::util::error::KernelError;

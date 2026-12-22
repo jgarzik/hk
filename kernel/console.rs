@@ -502,11 +502,11 @@ fn replay_console(console: &'static dyn ConsoleDriver, replay_gen: u64) {
                 // interrupts and other CPUs a window before the next chunk.
                 core::hint::spin_loop();
                 #[cfg(not(test))]
-                if crate::task::percpu::can_sleep()
+                if crate::task::sched::can_sleep()
                     && !crate::sync::in_atomic()
                     && !crate::sync::irqs_disabled()
                 {
-                    crate::task::percpu::cond_resched();
+                    crate::task::sched::cond_resched();
                 }
             }
             Some(Step::Done) | None => break,

@@ -36,7 +36,7 @@ pub fn sys_madvise(start: u64, len: u64, advice: i32) -> KernelResult<()> {
     let Some(end) = check_range(start, len)? else {
         return Ok(());
     };
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::OutOfMemory)?;
     let mut punch = Vec::new();
@@ -229,7 +229,7 @@ fn can_do_file_pageout(vma: &Vma) -> bool {
     let Some(inode) = file.get_inode() else {
         return false;
     };
-    let cred = crate::task::percpu::current_cred();
+    let cred = crate::task::current::current_cred();
     crate::fs::dac::owner_or_capable(&cred, &inode)
         || crate::fs::dac::generic_permission(&cred, &inode, crate::fs::dac::MAY_WRITE).is_ok()
 }

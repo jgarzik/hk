@@ -186,7 +186,7 @@ pub(crate) fn walk(
             if !more {
                 pos.next_slot();
             }
-            crate::task::percpu::cond_resched();
+            crate::task::sched::cond_resched();
         }
         pos.next_table();
     }

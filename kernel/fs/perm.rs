@@ -199,7 +199,7 @@ pub fn sys_fchown(fd: crate::task::Fd, owner: u32, group: u32) -> KernelResult<(
 pub fn sys_umask(mask: u32) -> KernelResult<u32> {
     let new_mask = (mask & 0o7777) as u16;
 
-    if let Some(fs) = crate::task::percpu::current_fs() {
+    if let Some(fs) = crate::task::current::current_fs() {
         Ok(u32::from(fs.set_umask(new_mask)))
     } else {
         Ok(0o022)

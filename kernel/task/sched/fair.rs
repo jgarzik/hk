@@ -19,7 +19,7 @@
 //! run queue, which reads them out, passes them here and writes them
 //! back; the weight comes from the lock-free `params`.
 
-use super::sched::{SchedEntity, SeRq};
+use super::entity::{SchedEntity, SeRq};
 
 /// The weight of nice 0 (Linux NICE_0_LOAD, without the fixed-point
 /// shift)
@@ -102,7 +102,7 @@ pub fn pick<T: Copy>(ents: impl Iterator<Item = (T, u64, SeRq)> + Clone) -> Opti
 /// `avg` (Linux entity_lag: clamped to the longest slice plus a tick,
 /// the timing granularity; every slice here is the base slice)
 pub fn save_lag(se: &SchedEntity, e: &mut SeRq, avg: u64) {
-    let limit = calc_delta_fair(base_slice() + super::percpu::TICK_NS, se) as i64;
+    let limit = calc_delta_fair(base_slice() + super::core::TICK_NS, se) as i64;
     e.vlag = (i128::from(avg) - i128::from(e.vruntime)).clamp(i128::from(-limit), i128::from(limit))
         as i64;
 }

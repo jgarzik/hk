@@ -97,7 +97,7 @@ pub struct SignalStruct {
     /// CPU time (ns) of the group's threads already gone (Linux
     /// signal->utime, stime, sum_sched_runtime): added when one leaves
     /// the group, under TASKLIST's write lock; read under its read lock
-    dead_times: crate::task::TableCell<crate::task::cputime::TaskCputime>,
+    dead_times: crate::task::TableCell<crate::task::sched::cputime::TaskCputime>,
     /// CPU time (ns) of reaped children and theirs (Linux
     /// signal->cutime/cstime): updated under TASKLIST's write lock and
     /// read under its read lock
@@ -106,7 +106,7 @@ pub struct SignalStruct {
     pub cputimer: crate::time::cpu_timer::GroupCputimer,
     /// The group's utime/stime last reported, adjusted (Linux
     /// signal->prev_cputime)
-    pub prev_cputime: crate::task::cputime::PrevCputime,
+    pub prev_cputime: crate::task::sched::cputime::PrevCputime,
     /// The group's pending signals (Linux signal->shared_pending, and
     /// curr_target, multiprocess): under the siglock of the table its
     /// threads name (the cell's owner, moved with `threads`)
@@ -328,10 +328,10 @@ impl SignalStruct {
             session: crate::sync::rcu::RcuLockedArc::none(),
             wait_chldexit: crate::sync::waitqueue::WaitQueue::new(),
             live: AtomicU32::new(1),
-            dead_times: crate::task::TableCell::new(crate::task::cputime::TaskCputime::default()),
+            dead_times: crate::task::TableCell::new(crate::task::sched::cputime::TaskCputime::default()),
             child_times: crate::task::TableCell::new((0, 0)),
             cputimer: crate::time::cpu_timer::GroupCputimer::new(),
-            prev_cputime: crate::task::cputime::PrevCputime::new(),
+            prev_cputime: crate::task::sched::cputime::PrevCputime::new(),
             shared: crate::sync::InstanceCell::new(GroupPending::new()),
             threads: crate::sync::LockedByBoth::new(crate::util::list::OwnedList::new()),
             jobctl: crate::sync::InstanceCell::new(stop::GroupStop::new()),
@@ -501,7 +501,7 @@ impl SignalStruct {
     pub fn add_dead_times(
         &self,
         table: &mut crate::task::tasklist::GlobalTaskTable,
-        t: crate::task::cputime::TaskCputime,
+        t: crate::task::sched::cputime::TaskCputime,
     ) {
         let d = self.dead_times.access_mut(table);
         *d = *d + t;
@@ -511,7 +511,7 @@ impl SignalStruct {
     pub fn dead_times(
         &self,
         table: &crate::task::tasklist::GlobalTaskTable,
-    ) -> crate::task::cputime::TaskCputime {
+    ) -> crate::task::sched::cputime::TaskCputime {
         *self.dead_times.access(table)
     }
 
@@ -699,13 +699,13 @@ impl Drop for SignalStruct {
 /// The calling process's signal struct (Linux current->signal); None
 /// for a kernel thread without one
 pub fn current_signal() -> Option<Arc<SignalStruct>> {
-    crate::task::percpu::current().cpu_group().cloned()
+    crate::task::current::current().cpu_group().cloned()
 }
 
 /// `f` on the calling process's signal struct, borrowed: no reference
 /// taken (Linux reads current->signal in place)
 pub fn with_current_signal<R>(f: impl FnOnce(&SignalStruct) -> R) -> Option<R> {
-    crate::task::percpu::current().cpu_group().map(|s| f(s))
+    crate::task::current::current().cpu_group().map(|s| f(s))
 }
 
 /// Task `t`'s signal struct (Linux t->signal: fixed for the task's

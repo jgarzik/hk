@@ -770,7 +770,7 @@ fn fsconfig_set_path(
     let key = read_fsconfig_key(key_ptr)?;
     let raw_path = getname(val_ptr, empty_ok)?;
     let resolved = filename_lookup(aux, &raw_path, LookupFlags::open())?;
-    let fs_root = crate::task::percpu::current_fs()
+    let fs_root = crate::task::current::current_fs()
         .ok_or(KernelError::NotFound)?
         .get_root();
     let (full, _) = crate::fs::dentry::d_path(&resolved, &fs_root);

@@ -1137,7 +1137,7 @@ fn rcuc(cpu: u32) {
             )
         });
         do_batch(d);
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
 }
 
@@ -1145,7 +1145,7 @@ fn rcuc(cpu: u32) {
 /// rcu_spawn_core_kthreads); callbacks queued before wait for it
 pub fn spawn_core_kthreads() {
     for cpu in 0..crate::cpu::nr_cpu_ids() {
-        if !crate::task::percpu::cpu_has_scheduler(cpu) {
+        if !crate::task::sched::cpu_has_scheduler(cpu) {
             continue;
         }
         let name = alloc::format!("rcuc/{}", cpu);

@@ -37,8 +37,8 @@ use crate::fs::path_ref::Path;
 use crate::fs::syscall::PATH_MAX;
 use crate::ns::current_mnt_ns;
 use crate::task::Cred;
+use crate::task::current::Cur;
 use crate::task::fdtable::FdRef;
-use crate::task::percpu::Cur;
 use crate::uaccess::UserPtr;
 
 /// Maximum number of symlinks to follow (prevent infinite loops)
@@ -288,7 +288,7 @@ fn fs_of(me: &Cur) -> Option<&FsStruct> {
 fn start_path(start: Start<'_>) -> Result<Path, KernelError> {
     match start {
         Start::Root => nd_root(),
-        Start::Cwd => match fs_of(&crate::task::percpu::current()) {
+        Start::Cwd => match fs_of(&crate::task::current::current()) {
             Some(fs) => Ok(fs.get_pwd()),
             None => nd_root(),
         },
@@ -673,7 +673,7 @@ impl<'a> Nd<'a> {
         let m_seq = MOUNT_LOCK.read_begin();
         let r_seq = super::dentry::rename_seq_begin();
         Ok(Self {
-            me: crate::task::percpu::current(),
+            me: crate::task::current::current(),
             top: start,
             root: OnceCell::new(),
             rcu: Cell::new(rcu),
@@ -1266,7 +1266,7 @@ fn next_comp(p: &[u8]) -> Option<(&[u8], &[u8])> {
 /// the task's fs root (chroot), else, for boot code with no fs yet,
 /// where "/" lands in the namespace (the rootfs, not its nullfs root)
 pub fn nd_root() -> Result<Path, KernelError> {
-    if let Some(fs) = crate::task::percpu::current_fs() {
+    if let Some(fs) = crate::task::current::current_fs() {
         return Ok(fs.get_root());
     }
     current_mnt_ns().root_path().ok_or(KernelError::NotFound)

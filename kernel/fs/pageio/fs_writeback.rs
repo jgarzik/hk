@@ -351,12 +351,12 @@ pub(in crate::fs) fn inode_wait_for_writeback<'a>(
     let q = sync_waitqueue(inode);
     let w = core::pin::pin!(WaitEntry::new());
     loop {
-        q.prepare_to_wait(w.as_ref(), crate::task::percpu::SleepState::Uninterruptible);
+        q.prepare_to_wait(w.as_ref(), crate::task::sched::SleepState::Uninterruptible);
         if inode.state() & I_SYNC == 0 {
             break;
         }
         drop(l);
-        crate::task::percpu::schedule();
+        crate::task::sched::schedule();
         l = inode.i_lock.lock();
     }
     q.finish_wait(w.as_ref());
@@ -371,11 +371,11 @@ fn inode_sleep_on_writeback(inode: &Inode, l: SpinlockGuard<'_, ILocked>) {
     inode.assert_locked(&l);
     let q = sync_waitqueue(inode);
     let w = core::pin::pin!(WaitEntry::new());
-    q.prepare_to_wait(w.as_ref(), crate::task::percpu::SleepState::Uninterruptible);
+    q.prepare_to_wait(w.as_ref(), crate::task::sched::SleepState::Uninterruptible);
     let sleep = inode.state() & I_SYNC != 0;
     drop(l);
     if sleep {
-        crate::task::percpu::schedule();
+        crate::task::sched::schedule();
     }
     q.finish_wait(w.as_ref());
 }

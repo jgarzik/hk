@@ -145,9 +145,9 @@ fn wait_freed(l: crate::sync::SpinlockGuard<'_, InodeHash>, addr: usize) {
     use crate::sync::waitqueue::{WaitEntry, var_waitqueue};
     let q = var_waitqueue(addr);
     let w = core::pin::pin!(WaitEntry::new());
-    q.prepare_to_wait(w.as_ref(), crate::task::percpu::SleepState::Uninterruptible);
+    q.prepare_to_wait(w.as_ref(), crate::task::sched::SleepState::Uninterruptible);
     drop(l);
-    crate::task::percpu::schedule();
+    crate::task::sched::schedule();
     q.finish_wait(w.as_ref());
 }
 

@@ -20,7 +20,7 @@ use crate::net::device::{LinkWatchList, NetDevice, flags};
 use crate::net::inet::devconf::{self, ci};
 use crate::net::rtnl::{self, RtnlGuard};
 use crate::sync::IrqSpinlock;
-use crate::task::percpu::{TICK_MS, get_ticks};
+use crate::task::sched::{TICK_MS, get_ticks};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::util::list::ArcList;
 

@@ -25,7 +25,7 @@ use crate::net::socket::{
 use crate::net::tcp::cb::Out;
 use crate::net::uapi::RouteType;
 use crate::sync::waitqueue::Relock;
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::util::error::KernelError;
 use crate::util::list::OwnedList;
 

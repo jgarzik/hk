@@ -776,6 +776,125 @@ impl crate::fs::chardev::CharDevice for KmsgCharDevice {
     }
 }
 
+// =============================================================================
+// syslog syscall - Kernel logging operations
+// =============================================================================
+
+/// Syslog action codes (from Linux include/linux/syslog.h)
+pub mod syslog_action {
+    /// Close the log (nop for us)
+    pub const SYSLOG_ACTION_CLOSE: i32 = 0;
+    /// Open the log (nop for us)
+    pub const SYSLOG_ACTION_OPEN: i32 = 1;
+    /// Read from the log
+    pub const SYSLOG_ACTION_READ: i32 = 2;
+    /// Read all messages (and mark as read)
+    pub const SYSLOG_ACTION_READ_ALL: i32 = 3;
+    /// Read all messages and clear ring buffer
+    pub const SYSLOG_ACTION_READ_CLEAR: i32 = 4;
+    /// Clear ring buffer
+    pub const SYSLOG_ACTION_CLEAR: i32 = 5;
+    /// Disable printk to console
+    pub const SYSLOG_ACTION_CONSOLE_OFF: i32 = 6;
+    /// Enable printk to console
+    pub const SYSLOG_ACTION_CONSOLE_ON: i32 = 7;
+    /// Set console log level
+    pub const SYSLOG_ACTION_CONSOLE_LEVEL: i32 = 8;
+    /// Return number of unread characters
+    pub const SYSLOG_ACTION_SIZE_UNREAD: i32 = 9;
+    /// Return size of the log buffer
+    pub const SYSLOG_ACTION_SIZE_BUFFER: i32 = 10;
+}
+
+/// sys_syslog - read and/or clear kernel message ring buffer
+///
+/// Provides access to the kernel's message buffer (dmesg).
+///
+/// # Arguments
+/// * `type_` - Operation to perform (SYSLOG_ACTION_*)
+/// * `buf` - User buffer for read operations
+/// * `len` - Length of buffer
+///
+/// # Returns
+/// * >= 0 on success (depends on operation)
+/// * < 0 on error
+///
+/// # Permissions
+/// Most operations require CAP_SYSLOG or CAP_SYS_ADMIN.
+pub fn sys_syslog(
+    type_: i32,
+    buf: crate::uaccess::UserPtr<u8>,
+    len: i32,
+) -> crate::util::error::KernelResult<i64> {
+    use syslog_action::*;
+
+    // Basic validation
+    if len < 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    // Linux check_syslog_permissions with dmesg_restrict = 1
+    // (syslog_action_restricted is then true for every action): all of
+    // them need CAP_SYSLOG
+    if !syslog_read_allowed() {
+        return Err(KernelError::NotPermitted);
+    }
+
+    match type_ {
+        SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => {
+            // No-op, just return success
+            Ok(0)
+        }
+
+        SYSLOG_ACTION_READ | SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_READ_CLEAR => {
+            // Read from kernel log buffer
+            if buf.is_null() || len == 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            if !crate::uaccess::access_ok(buf.addr(), len as usize) {
+                return Err(KernelError::BadAddress);
+            }
+            let data = match type_ {
+                SYSLOG_ACTION_READ => syslog_read(len as usize)?,
+                _ => syslog_read_all(len as usize, type_ == SYSLOG_ACTION_READ_CLEAR),
+            };
+            crate::uaccess::copy_to_user(buf.addr(), &data)?;
+            Ok(data.len() as i64)
+        }
+
+        SYSLOG_ACTION_CLEAR => {
+            syslog_clear();
+            Ok(0)
+        }
+
+        SYSLOG_ACTION_CONSOLE_OFF => {
+            // Disable console logging - no-op for now
+            Ok(0)
+        }
+
+        SYSLOG_ACTION_CONSOLE_ON => {
+            // Enable console logging - no-op for now
+            Ok(0)
+        }
+
+        SYSLOG_ACTION_CONSOLE_LEVEL => {
+            // Set console log level
+            // len parameter is the log level (1-8 typically)
+            if !(1..=8).contains(&len) {
+                return Err(KernelError::InvalidArgument);
+            }
+            // No-op for now
+            Ok(0)
+        }
+
+        SYSLOG_ACTION_SIZE_UNREAD => Ok(syslog_size_unread() as i64),
+
+        SYSLOG_ACTION_SIZE_BUFFER => Ok(syslog_size_buffer() as i64),
+
+        _ => Err(KernelError::InvalidArgument),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

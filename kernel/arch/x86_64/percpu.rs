@@ -55,7 +55,7 @@ pub struct PerCpu {
     pub ticks: AtomicU64,
 
     /// The running task (`*const Task`; 0: the boot task,
-    /// `task::percpu::INIT_TASK`), set by the scheduler at each switch
+    /// `task::current::INIT_TASK`), set by the scheduler at each switch
     pub curr: AtomicUsize,
 
     /// Nesting depth of interrupt handlers (to avoid rescheduling in nested interrupts)
@@ -170,7 +170,7 @@ pub unsafe fn current_cpu() -> &'static PerCpu {
 /// once `init_bsp` ran (an AP sets its GS base first thing, `init_ap`)
 #[inline]
 pub fn try_current_cpu() -> Option<&'static PerCpu> {
-    if !crate::task::percpu::PERCPU_UP.load(Ordering::Relaxed) {
+    if !crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
         return None;
     }
     // SAFETY: GS base is this CPU's PerCpu (see above)
@@ -187,7 +187,7 @@ pub fn init_bsp(apic_id: u8) {
     // Set GS base to point to our per-CPU data; no user GS base yet
     set_gs_base(percpu.as_ptr() as u64);
     write_user_gsbase(0);
-    crate::task::percpu::PERCPU_UP.store(true, Ordering::Release);
+    crate::task::current::PERCPU_UP.store(true, Ordering::Release);
 
     // Mark BSP as online
     percpu.set_online();
@@ -344,7 +344,7 @@ pub const ARCH_SET_CPUID: i32 = 0x1012;
 /// Must be paired with `preempt_enable()`.
 #[inline]
 pub fn preempt_disable() {
-    if crate::task::percpu::PERCPU_UP.load(Ordering::Relaxed) {
+    if crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
         this_cpu_add!(preempt_count, 1u32);
     }
 }
@@ -379,7 +379,7 @@ pub(super) use this_cpu_add;
 /// Must be paired with `preempt_disable()`.
 #[inline]
 pub fn preempt_enable() {
-    if crate::task::percpu::PERCPU_UP.load(Ordering::Relaxed) {
+    if crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
         debug_assert!(
             preempt_count() > 0,
             "preempt_enable called with preempt_count == 0"
@@ -394,7 +394,7 @@ pub fn preempt_enable() {
 /// preempt_count HARDIRQ_OFFSET): `interrupt_depth` + 1
 #[inline]
 pub fn irq_depth_enter() {
-    if crate::task::percpu::PERCPU_UP.load(Ordering::Relaxed) {
+    if crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
         this_cpu_add!(interrupt_depth, 1u32);
     }
 }
@@ -402,7 +402,7 @@ pub fn irq_depth_enter() {
 /// Leave interrupt context on this CPU (`interrupt_depth` - 1)
 #[inline]
 pub fn irq_depth_exit() {
-    if crate::task::percpu::PERCPU_UP.load(Ordering::Relaxed) {
+    if crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
         this_cpu_add!(interrupt_depth, u32::MAX);
     }
 }
@@ -454,7 +454,7 @@ impl PerCpuOps for X86_64Arch {
     fn current_task_ptr() -> usize {
         match try_current_cpu() {
             Some(p) => p.curr.load(Ordering::Relaxed),
-            None => crate::task::percpu::no_percpu_task(),
+            None => crate::task::current::no_percpu_task(),
         }
     }
 

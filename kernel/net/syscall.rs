@@ -438,7 +438,7 @@ fn do_recvmmsg(
         if fl & MSG_OOB != 0 {
             break;
         }
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
     Ok((n, left))
 }

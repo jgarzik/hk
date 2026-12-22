@@ -157,7 +157,7 @@ fn dev_names(net: &NetNamespace, d: &'static DevDir, m: &mut BTreeMap<String, Ch
 /// The current task's network namespace, its id (Linux
 /// current->nsproxy->net_ns), with no reference taken
 fn current_net_id() -> u64 {
-    crate::task::percpu::current()
+    crate::task::current::current()
         .nsproxy()
         .map_or_else(|| crate::net::INIT_NET_NS.id, |p| p.net_ns.id)
 }

@@ -643,10 +643,10 @@ fn try_charge_current_inner(
     kind: ChargeKind,
     allow_oom: bool,
 ) -> Result<(), KernelError> {
-    if pages == 0 || !crate::task::percpu::can_sleep() {
+    if pages == 0 || !crate::task::sched::can_sleep() {
         return Ok(());
     }
-    let cur = crate::task::percpu::current();
+    let cur = crate::task::current::current();
     let Some(cg) = super::get_task_cgroup(&cur) else {
         return Ok(());
     };
@@ -745,7 +745,7 @@ fn try_charge_current_inner(
                 over.events_oom.fetch_add(1, Ordering::Relaxed);
                 over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
                 if !crate::signal::fatal_signal_pending() {
-                    crate::task::percpu::yield_now();
+                    crate::task::sched::yield_now();
                     if try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
                         if let Some(pg) =
                             crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(phys))
@@ -759,7 +759,7 @@ fn try_charge_current_inner(
             }
             crate::mm::oom_kill::OomResult::InProgress => {
                 if !crate::signal::fatal_signal_pending() {
-                    crate::task::percpu::yield_now();
+                    crate::task::sched::yield_now();
                     if try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
                         if let Some(pg) =
                             crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(phys))
@@ -787,7 +787,7 @@ fn try_charge_current_inner(
 /// victim exists and the caller must terminate `current`.
 #[cfg(not(test))]
 pub fn oom_synchronize() -> bool {
-    let cur = crate::task::percpu::current();
+    let cur = crate::task::current::current();
     let Some(cg) = super::get_task_cgroup(&cur) else {
         return true;
     };
@@ -822,14 +822,14 @@ pub fn oom_synchronize() -> bool {
             over.events_oom.fetch_add(1, Ordering::Relaxed);
             over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
             if !crate::signal::fatal_signal_pending() {
-                crate::task::percpu::yield_now();
+                crate::task::sched::yield_now();
             }
             true
         }
         crate::mm::oom_kill::OomResult::InProgress => {
             if !crate::signal::fatal_signal_pending() {
-                let wake = crate::task::percpu::get_ticks().saturating_add(1);
-                crate::task::percpu::sleep_current_until(wake);
+                let wake = crate::task::sched::get_ticks().saturating_add(1);
+                crate::task::sched::sleep_current_until(wake);
             }
             true
         }

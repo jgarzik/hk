@@ -169,7 +169,7 @@ impl<T> SockLock<T> {
                 hooks.backlog_rcv(unsafe { &mut *self.data.get() }, skb);
                 nb = nb.wrapping_add(1);
                 if nb & 15 == 0 {
-                    crate::task::percpu::cond_resched();
+                    crate::task::sched::cond_resched();
                 }
             }
             s = self.slock.lock();

@@ -271,3 +271,18 @@ pub fn create_eventfd(initval: u64, efd_flags: i32) -> Result<FileRef, KernelErr
 pub fn get_eventfd(file: &File) -> Option<Arc<Eventfd>> {
     file.private_arc::<Eventfd>()
 }
+
+/// eventfd2(initval, flags): the new descriptor
+pub fn sys_eventfd2(initval: u32, flags: i32) -> crate::util::error::KernelResult<crate::task::Fd> {
+    let valid_flags = efd_flags::EFD_CLOEXEC | efd_flags::EFD_NONBLOCK | efd_flags::EFD_SEMAPHORE;
+    if flags & !valid_flags != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let file = create_eventfd(u64::from(initval), flags)?;
+    let fd_flags = if flags & efd_flags::EFD_CLOEXEC != 0 {
+        crate::task::FD_CLOEXEC
+    } else {
+        0
+    };
+    crate::fs::io::fd_install(file, fd_flags)
+}

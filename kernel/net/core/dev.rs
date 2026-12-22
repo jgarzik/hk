@@ -65,7 +65,7 @@ use crate::net::skb::{SkBuff, SkbHead, SkbQueue};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::kthread::KThread;
-use crate::task::percpu::cpu_has_scheduler;
+use crate::task::sched::cpu_has_scheduler;
 
 const ETH_P_IP: u16 = 0x0800;
 
@@ -391,7 +391,7 @@ pub fn napi_enable(napi: &Napi) {
 /// Back off while a poll finishes
 fn napi_wait() {
     let ms = crate::time::monotonic_ns() + 1_000_000;
-    let _ = crate::task::percpu::sleep_until_ns(ms, false);
+    let _ = crate::task::sched::sleep_until_ns(ms, false);
 }
 
 /// Per-CPU receive state (Linux struct softnet_data)
@@ -543,7 +543,7 @@ fn softnet_thread(cpu: u32) {
         if sd.has_work() {
             // Work left after the budget: a scheduling point (Linux
             // net_rx_action defers to ksoftirqd, which cond_rescheds)
-            crate::task::percpu::cond_resched();
+            crate::task::sched::cond_resched();
         }
     }
 }
@@ -592,7 +592,7 @@ fn process_backlog(sd: &Softnet, napi: &Napi, quota: usize) -> usize {
 pub fn netif_rx(skb: Box<SkBuff>) -> bool {
     let cpu = crate::cpu::this_id();
     let sd = SOFTNET.get(cpu);
-    crate::task::percpu::current()
+    crate::task::current::current()
         .rx_cpu
         .store(cpu, Ordering::Relaxed);
     let napi = sd.backlog_napi(cpu);
@@ -632,7 +632,7 @@ pub fn netif_rx(skb: Box<SkBuff>) -> bool {
 /// only the local CPU's softirqs). Packets queued before an earlier move
 /// still arrive, through that CPU's softnet thread.
 pub fn netif_rx_flush_local() {
-    let cpu = match crate::task::percpu::current()
+    let cpu = match crate::task::current::current()
         .rx_cpu
         .swap(u32::MAX, Ordering::Relaxed)
     {

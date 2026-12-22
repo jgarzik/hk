@@ -550,7 +550,7 @@ impl PacketSock {
         if dgram {
             eth_hard_header(&mut skb, dev, proto, addr, data.len())?;
         }
-        let frags = &crate::task::percpu::current().task_frag;
+        let frags = &crate::task::current::current().task_frag;
         if !frags.with(|f| skb.append_frags(f, rest)) {
             return Err(nobufs);
         }

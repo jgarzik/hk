@@ -82,7 +82,7 @@ pub use crate::arch::paging::{ELF_ET_DYN_BASE, STACK_TOP};
 /// Run `f` with task flag `flag` (PF_MEMALLOC, PF_MEMALLOC_NOIO) set,
 /// restoring it after (Linux memalloc_noreclaim_save / memalloc_noio_save)
 pub fn memalloc_scope<R>(flag: u32, f: impl FnOnce() -> R) -> R {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let had = me.has_flag(flag);
     me.set_flag(flag);
     let r = f();
@@ -1256,7 +1256,7 @@ pub fn mmget_not_zero(mm: &Arc<Mm>) -> Option<MmRef> {
 /// The current task's address space, lock-free (`None` for kernel threads).
 #[inline]
 pub fn current_mm() -> Option<Arc<Mm>> {
-    crate::task::percpu::current().mm()
+    crate::task::current::current().mm()
 }
 
 /// The address space of task `t` (an mm_count reference; the task

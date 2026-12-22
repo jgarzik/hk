@@ -184,7 +184,7 @@ fn ns_tasks(ns: &PidNamespace, pid: crate::task::Pid) -> Vec<TaskRef> {
 fn reap_ns(me: &TaskRef, ns: &PidNamespace, init_pids: u32) {
     use crate::sync::waitqueue::WaitEntry;
     use crate::task::exit::{has_children, reap_zombie_child_times};
-    use crate::task::percpu::{SleepState, schedule};
+    use crate::task::sched::{SleepState, schedule};
     use crate::task::wait_options::__WALL;
     let Some(sig) = me.cpu_group().cloned() else {
         return;

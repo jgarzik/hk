@@ -556,7 +556,7 @@ impl Key {
 /// bits (Linux `key_task_permission(make_key_ref(key, 0), ...)`), used by
 /// `find_keyring_by_name` where possession is not granted by lookup.
 pub fn check_key_permission_unpossessed(key: &Key, needed: u32) -> bool {
-    let c = crate::task::percpu::current_cred();
+    let c = crate::task::current::current_cred();
     let perm = key.perm();
     let gid = key.gid();
     let k = if key.uid() == c.fsuid {
@@ -576,7 +576,7 @@ pub fn check_key_permission_unpossessed(key: &Key, needed: u32) -> bool {
 /// thread, process or session keyring) adds the possessor bits. No root
 /// bypass: privileged operations check their own capability.
 pub fn check_key_permission(key: &Key, needed: u32) -> bool {
-    let c = crate::task::percpu::current_cred();
+    let c = crate::task::current::current_cred();
     let perm = key.perm();
     let gid = key.gid();
     let mut k = if key.uid() == c.fsuid {
@@ -590,7 +590,7 @@ pub fn check_key_permission(key: &Key, needed: u32) -> bool {
     if k & needed & 0xff == needed {
         return true;
     }
-    if super::keyring::possessed(key, &crate::task::percpu::current()) {
+    if super::keyring::possessed(key, &crate::task::current::current()) {
         k |= perm >> 24;
     }
     k & needed & 0xff == needed

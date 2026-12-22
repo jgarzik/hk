@@ -20,7 +20,7 @@ use crate::ipc::{
 };
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
-use crate::task::percpu::current_pid;
+use crate::task::current::current_pid;
 use crate::time::TIMEKEEPER;
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user};
 use crate::util::error::{KernelError, KernelResult};
@@ -458,7 +458,7 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: UserPtr<Msqid64Ds>) -> KernelResult
                 .find_by_id(msqid)
                 .ok_or(KernelError::InvalidArgument)?;
 
-            let uid = crate::task::percpu::current_cred().euid;
+            let uid = crate::task::current::current_cred().euid;
             let perm = queue.perm();
             if !KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, uid) {
                 return Err(KernelError::NotPermitted);
@@ -493,7 +493,7 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: UserPtr<Msqid64Ds>) -> KernelResult
                 .find_by_id(msqid)
                 .ok_or(KernelError::InvalidArgument)?;
 
-            let uid = crate::task::percpu::current_cred().euid;
+            let uid = crate::task::current::current_cred().euid;
             let perm = queue.perm();
             if !KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, uid) {
                 return Err(KernelError::NotPermitted);

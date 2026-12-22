@@ -133,7 +133,7 @@ fn snap(task: &Task, ns: &PidNamespace) -> Option<Box<Snap>> {
     let (blocked, pending, shared, traced, stopped) = crate::signal::proc_sig(&table, t.task);
     // The whole thread group's CPU time (Linux do_task_stat with whole:
     // thread_group_cputime_adjusted)
-    let (utime, stime) = crate::task::cputime::thread_group_cputime_adjusted(&table, pid);
+    let (utime, stime) = crate::task::sched::cputime::thread_group_cputime_adjusted(&table, pid);
     // One setting of the scheduling parameters (one load)
     let params = t.task.se.params();
     let s = Snap {
@@ -147,7 +147,7 @@ fn snap(task: &Task, ns: &PidNamespace) -> Option<Box<Snap>> {
         state: match t.exit_state() {
             ExitState::Zombie(_) => ProcState::Zombie,
             ExitState::Alive => {
-                if t.task.se.state() != crate::task::percpu::SleepState::Running as u8 {
+                if t.task.se.state() != crate::task::sched::SleepState::Running as u8 {
                     ProcState::Sleeping
                 } else {
                     ProcState::Running

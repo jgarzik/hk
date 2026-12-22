@@ -72,9 +72,9 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::task::Task;
-use crate::task::percpu::{
-    MAX_SCHEDULE_TIMEOUT, SleepState, WakeMode, current, schedule_timeout, set_current_state,
-    try_to_wake_up,
+use crate::task::current::current;
+use crate::task::sched::{
+    MAX_SCHEDULE_TIMEOUT, SleepState, WakeMode, schedule_timeout, set_current_state, try_to_wake_up,
 };
 use crate::time::hrtimer::HrClock;
 use crate::util::error::KernelError;
@@ -222,7 +222,7 @@ pub struct WaitQueue {
 /// restarts after them; Linux signal_pending)
 pub fn signal_pending() -> bool {
     use crate::task::tif;
-    crate::task::percpu::current().has_tif(tif::SIGPENDING | tif::NOTIFY_SIGNAL)
+    crate::task::current::current().has_tif(tif::SIGPENDING | tif::NOTIFY_SIGNAL)
 }
 
 /// A deliverable signal is pending; callbacks queued on the task alone
@@ -233,9 +233,9 @@ pub fn signal_pending() -> bool {
 /// with the same deadline anyway (futex and nanosleep timeouts).
 pub fn signal_pending_run_work() -> bool {
     use crate::task::tif;
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     if me.has_tif(tif::NOTIFY_SIGNAL) && !me.sigpending() {
-        crate::task::percpu::set_current_state(crate::task::percpu::SleepState::Running);
+        crate::task::sched::set_current_state(crate::task::sched::SleepState::Running);
         crate::task::task_work::task_work_run();
     }
     me.sigpending()

@@ -117,7 +117,7 @@ fn die(what: &str, frame: &Aarch64TrapFrame, esr: u64, far: Option<u64>) -> ! {
 
     super::cpu::disable_interrupts();
     crate::printk::set_oops_in_progress();
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let comm = me.comm();
     let comm = comm.split(|b| *b == 0).next().unwrap_or_default();
     let comm = core::str::from_utf8(comm).unwrap_or("?");
@@ -198,7 +198,7 @@ extern "C" fn handle_stack_overflow(sp: u64, elr: u64, far: u64) -> ! {
         sp,
         elr,
         far,
-        crate::task::percpu::current_tid()
+        crate::task::current::current_tid()
     );
 }
 

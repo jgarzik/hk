@@ -313,7 +313,7 @@ impl SchedEntity {
 /// sum_exec_runtime and, while its thread group keeps CPU timer totals,
 /// the group's (account_group_exec_runtime). Under the rq lock of its
 /// CPU. The time charged, 0 for none.
-pub fn update_se(t: &super::Task, e: &mut SeRq, now: u64) -> u64 {
+pub fn update_se(t: &crate::task::Task, e: &mut SeRq, now: u64) -> u64 {
     let start = e.exec_start;
     if now <= start {
         return 0;

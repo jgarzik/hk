@@ -72,7 +72,7 @@ use crate::net::socket::{
     shut_bits,
 };
 use crate::net::uapi::RouteType;
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::util::error::KernelError;
 
 /// The largest IPv4 packet
@@ -1392,7 +1392,7 @@ pub(crate) fn walk_diag(
 ) {
     for slot in table::hash_slots().iter().skip(pos.slot) {
         // A filter of 64 KiB may run for every socket
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
         let g = crate::sync::rcu::read_lock();
         let mine = slot.head.iter_rcu(&g).map(|e| e.get());
         let mine = mine.filter(|s| s.sk.net.id == net.id);

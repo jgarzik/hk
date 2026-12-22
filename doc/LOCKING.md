@@ -234,7 +234,7 @@ owner is running).
   `Inode.i_rwsem` wait locks share one class. A
   leaf: held only to queue, dequeue and grant, never across a sleep, and
   nothing is taken under it. The waker queues the tasks to wake on a
-  `task::wake_q::WakeQ` (Linux wake_q: a task reference each, linked
+  `task::sched::wake_q::WakeQ` (Linux wake_q: a task reference each, linked
   through `Task.wake_q`, no allocation) and wakes them after dropping
   the wait lock (`pi_lock`, run-queue locks). The reference is taken
   while the waiter is still queued under the wait lock, before a reader
@@ -1004,7 +1004,7 @@ Other CPUs cannot cause deadlock because:
 
 ### 3.1 Scheduler
 
-**Location:** `task/percpu.rs`
+**Location:** `task/sched/core.rs`
 
 Each CPU has its own run queue and lock (Linux struct rq); a wakeup
 takes the lock of the run queue it queues on, whichever CPU that is.
@@ -1052,10 +1052,10 @@ a queued task is taken off its list first and put back on its new one)
 and read lock-free. Classes (Linux sched_class), highest first: stop
 (`migration/N`), rt (SCHED_FIFO/RR: 99 levels, FIFO never time-sliced,
 RR every 100 ms, a preempted rt task keeps the head of its level), fair
-(SCHED_NORMAL/BATCH/IDLE: EEVDF, `task/fair.rs`; the tick charges the
+(SCHED_NORMAL/BATCH/IDLE: EEVDF, `task/sched/fair.rs`; the tick charges the
 running one under its rq lock), idle (never queued). A woken task preempts a lower class, a lower rt priority, or
 a fair task EEVDF would not pick at that point (not for SCHED_BATCH/IDLE).
-rt bandwidth (`task/rt.rs`, Linux rt_rq->rt_time): `CpuRunQueue.rt_bw`
+rt bandwidth (`task/sched/rt.rs`, Linux rt_rq->rt_time): `CpuRunQueue.rt_bw`
 holds the rt time run on that CPU in the current 1 s period, under its
 rq lock (charged by the tick and when an rt task switches out). Once
 it reaches 950 ms, fair tasks rank above rt ones there (pick and
@@ -1335,7 +1335,7 @@ per CPU, its RCU callbacks, 1.4.2), the system
 workqueue worker, `softnet/N` (one per CPU, network receive; see 3.10),
 `kselftest` (boot only).
 
-**Stoppers (task/stop_machine.rs, Linux stop_machine.c):**
+**Stoppers (task/sched/stop_machine.rs, Linux stop_machine.c):**
 `migration/N`, one per CPU at the highest priority, runs calls queued
 with `stop_one_cpu_ref` (thread context; the caller sleeps until done). Per
 CPU: `Stopper.lock` (sleeping `sync::Mutex`, one caller at a time, held
@@ -1366,7 +1366,7 @@ Linux rq->nr_running. `nr_uninterruptible` (Linux, per CPU, only the
 sum counts) goes up under the rq lock when a task sleeps uninterruptibly
 or killably (`se.contrib_load` set) and down on the run queue that wakes
 it; CPU 0's tick folds both into the load averages every 5 s
-(`task/loadavg.rs`, atomics only; /proc/loadavg, sysinfo). On x86-64 each CPU has its own TSS (RSP0) and
+(`task/sched/loadavg.rs`, atomics only; /proc/loadavg, sysinfo). On x86-64 each CPU has its own TSS (RSP0) and
 syscall entry stack top, set at each switch to a user task.
 
 ### 3.1.1 Task Struct and Credentials
@@ -1838,7 +1838,7 @@ every entry from user mode; TPIDR_EL1 on aarch64) holds
 scheduler at every switch with the run-queue lock held. The run queue
 holds a reference to the task (then `DeadTask` until the next task
 frees it), so the pointer stays valid while the task runs.
-`task::percpu::current()` returns a `!Send` `Cur` handle; 0 means the
+`task::current::current()` returns a `!Send` `Cur` handle; 0 means the
 boot task `INIT_TASK` (Linux init_task: tid 0, root, never in
 TASKLIST), so current is never missing. Read lock-free through it:
 `tid`, `pid`, the hot atomics (`seccomp_mode`,
@@ -4933,7 +4933,7 @@ Writers (`write_begin`/`write_end`, under `TimeKeeper.lock`): `seq += 1`
 then `fence(Release)` (smp_wmb) before the field stores, and
 `fence(Release)` then `seq += 1` after them (Linux write_seqcount_*).
 
-#### CPU time (task/cputime.rs; Linux kernel/sched/cputime.c)
+#### CPU time (task/sched/cputime.rs; Linux kernel/sched/cputime.c)
 
 Tick-based, as Linux CONFIG_TICK_CPU_ACCOUNTING: nothing is done at
 syscall entry or exit. The arch's interrupt entry records in its
@@ -5514,7 +5514,7 @@ Neither thread can miss the other's update.
 FutexHashBucket.waiters (spin Mutex): leaf (two in address order for a
 requeue). Wakers dequeue FutexQ entries under it into a WakeQ (a
 reference to each task, Linux wake_q_add), drop it, then wake them
-(`task::wake_q::WakeQ::wake` -> try_to_wake_up; no TASKLIST).
+(`task::sched::wake_q::WakeQ::wake` -> try_to_wake_up; no TASKLIST).
 ```
 
 Keys (`make_key`, Linux get_futex_key) are made before any bucket
@@ -6515,7 +6515,7 @@ else is taken under it) unless an order is given. "spin" is the
 | Lock | Location | Class | Protects / order |
 |------|----------|-------|------------------|
 | `Task.vfork_done` | task/mod.rs | atomic pointer | the vforking parent's on-stack `Completion` (Linux vfork_done): set before the child runs, taken once by the child at exec/exit, which completes it; the parent waits uninterruptibly so the completion outlives that use |
-| `Task.wake_q` | task/mod.rs, task/wake_q.rs | atomic pointer | next task on the `WakeQ` it is queued on (Linux task->wake_q): claimed null -> tail by a compare-exchange after a full fence, so a task is on one queue at a time; only that queue's owner links and walks it; the waker clears it before `try_to_wake_up`, which may then queue it again |
+| `Task.wake_q` | task/mod.rs, task/sched/wake_q.rs | atomic pointer | next task on the `WakeQ` it is queued on (Linux task->wake_q): claimed null -> tail by a compare-exchange after a full fence, so a task is on one queue at a time; only that queue's owner links and walks it; the waker clears it before `try_to_wake_up`, which may then queue it again |
 | `SignalStruct.posix_timers` | signal/group.rs, time/posix_timer.rs | spin Mutex | the thread group's timer_create timers (Linux signal->posix_timers and their posix_timers_hashtable entries): an `RbTree` id -> timer whose nodes are reserved before the lock and freed after it, so nothing allocates or frees under it. timer_create (Linux do_timer_create) takes an id with a placeholder (None, skipped by every lookup) in one hold, makes the timer and copies the id out with the lock dropped, then publishes the timer in a second hold or removes the placeholder on an error; clock_nanosleep's hidden CPU timer is made with its node before the lock and inserted in one hold. Thread context, never under TASKLIST; cpu_timer holds it around arming the group's CPU-timer state and its whole expiry pass (`PosixTimer.inner` of the registry's timers and of the CPU itimers, and `SignalStruct.rlim`, inside); deleted at exec and at the group's last exit (`exec_timers`, `exit_itimers`: timers stopped after the lock) or with the SignalStruct (`drop_timers`, from its Drop: exclusive access, no lock or siglock) |
 | `SignalStruct.itimers` | signal/group.rs, time/posix_timer.rs | embedded `PosixTimer`s (their `inner` IrqSpinlocks) | ITIMER_REAL, ITIMER_VIRTUAL and ITIMER_PROF (Linux signal->real_timer, signal->it[]), made with the SignalStruct (fork fails ENOMEM there, setitimer cannot fail); no registry lock: each is reached through the SignalStruct and its state is under its own `inner`. ITIMER_REAL's SOFT hrtimer callback (`it_real_fn`, `ktimers/N`) reaches the SignalStruct by address, so it is cancelled at the group's last exit (`exit_itimers`) and waited out by the SignalStruct's Drop; it takes `inner`, drops it, then takes a reference to `leader_pid` under RCU and sends SIGALRM with nothing held. The CPU itimers are checked by cpu_timer's expiry pass under `posix_timers`, after the registry's timers |
 | `SignalStruct.leader_pid` | signal/group.rs | `RcuLockedArc` owned by TASKLIST | the group leader's struct pid (Linux signal->pids[PIDTYPE_TGID]), ITIMER_REAL's target and a parent's number for getppid and /proc (`Task::tgid_nr_ns`): set under the write lock when the group's first task is attached (`install_fork_signal`, `init_task_signal`), cleared there when its leader is released (`detach_group_pids`, Linux __unhash_process detach_pid(PIDTYPE_TGID)), the old reference dropped a grace period later (`put_rcu`); an exec by another thread keeps it (that thread takes the leader's struct pid, exchange_tids); read under RCU (`it_real_fn` takes a reference in its read section and sends after it) |
@@ -6561,7 +6561,7 @@ list taken whole under its lock) takes the marks out under `Marks.list`, release
 | `RamfsInodeData.xattrs` | fs/ramfs/mod.rs | spin | tmpfs xattrs (under VFS locks); nothing allocates under it: the name and value are copied before it is taken (Linux simple_xattr_alloc), the list grows with it released (`kmem::spare`), and a replaced or removed attribute is freed after. Only tmpfs has them (ramfs: EOPNOTSUPP, as Linux). Their space is the inode space under `tmpfs::Acct.stat` (Linux free_ispace under stat_lock), never nested with this lock: a set takes its space before the lock (ENOSPC) and returns what it did not use after; the inode's share (`RamfsInodeData.xattr_bytes`) goes back when it is freed |
 | tmpfs accounting (`tmpfs::Acct`: `stat`, `max_blocks`, `used_blocks`) | fs/ramfs/tmpfs.rs | `stat` IrqSpinlock leaf; `used_blocks` a `PercpuCounter` | as Linux shmem_sb_info: `stat` (Linux stat_lock) holds the inode limit, the inode space (Linux free_ispace: each inode, extra hard link and xattr takes from it; returned at unlink of an extra link, at `evict_inode` in any context, and when the xattr goes) and the inode64/noswap options; `max_blocks` (an atomic written under `stat`, read without it as Linux does) is the block limit; file pages are charged to `used_blocks` as they enter the cache (`filemap::add`, under the page lock, before `i_pages`) by a limited add that is exact near the limit, and returned as they leave (`remove`, eviction). A remount (under `s_umount` held for writing) checks every new limit against the use and changes them all under `stat`, or nothing. Uncounted while unlimited; an unlimited mount cannot be limited again (Linux "Cannot retroactively limit size") |
 | `PercpuCounter.lock` | util/percpu_counter.rs | IrqSpinlock leaf | a per-CPU counter's folded count (Linux percpu_counter.lock): parts (atomics, one cache line each) fold into it at the batch size; an exact sum or a limited add near its limit takes it; the folded count is read without it for estimates. A caller's choice of its CPU's part, the read, the check and the add run with interrupts off (Linux local_irq_save), so nothing on that CPU slips an add in between and a part never passes the batch (the bound a limited add's fast path relies on) |
-| membarrier `GLOBAL_MUTEX` → `IPI_MUTEX` | task/membarrier.rs | sleeping (`sync::Mutex`; `IPI_MUTEX` is Linux membarrier_ipi_mutex) | `IPI_MUTEX` serializes the membarrier commands that interrupt other CPUs, so callers cannot multiply the IPIs; held only across `smp_call_function_many` (waited); nothing is taken under it. `GLOBAL_MUTEX` (killable) paces MEMBARRIER_CMD_GLOBAL to one call per tick: held across its IPIs and its one-tick sleep, so GLOBAL callers never delay the expedited ones. The targets are chosen from each CPU's `PerCpuScheduler.curr_mm` / `membarrier_state` (atomics written at every switch in `make_current`: `curr_mm` SeqCst, then a full fence, then the registrations read, so a registration either sees the CPU in its mm and refreshes it by IPI or is seen by the switch; Linux rq->curr->mm and rq->membarrier_state), compared, never dereferenced |
+| membarrier `GLOBAL_MUTEX` → `IPI_MUTEX` | task/sched/membarrier.rs | sleeping (`sync::Mutex`; `IPI_MUTEX` is Linux membarrier_ipi_mutex) | `IPI_MUTEX` serializes the membarrier commands that interrupt other CPUs, so callers cannot multiply the IPIs; held only across `smp_call_function_many` (waited); nothing is taken under it. `GLOBAL_MUTEX` (killable) paces MEMBARRIER_CMD_GLOBAL to one call per tick: held across its IPIs and its one-tick sleep, so GLOBAL callers never delay the expedited ones. The targets are chosen from each CPU's `PerCpuScheduler.curr_mm` / `membarrier_state` (atomics written at every switch in `make_current`: `curr_mm` SeqCst, then a full fence, then the registrations read, so a registration either sees the CPU in its mm and refreshes it by IPI or is seen by the switch; Linux rq->curr->mm and rq->membarrier_state), compared, never dereferenced |
 | `Inode.i_pipe` | fs/inode.rs, io/pipe.rs (FIFOs, pipefs) | spin Mutex (Linux inode->i_lock around i_pipe) | a FIFO's or pipefs inode's pipe and its open-file count: attached by the first open (pipe(2): at creation, with both ends counted; a FIFO's pipe is allocated with the lock dropped and installed if the slot is still empty, Linux fifo_open, the losing one freed after the unlock), dropped by the last release (a pipe end's release as a FIFO's); only the slot and its file count (Linux pipe->files) change under it: an open counts its file under it, then changes the pipe's counts under `Pipe.inner` with it dropped; a release changes the counts under `Pipe.inner`, then drops its file under this (Linux fifo_open, pipe_release, put_pipe_info). Never held across a wait or with `Pipe.inner` |
 | `Pipe.inner` | io/pipe.rs | sleeping (`sync::Mutex`, Linux pipe->mutex) | the pipe's buffer ring; held across page allocation and across read/write's copy to or from the caller's memory (may fault: -> mmap_lock, as Linux pipe->mutex), never under a spin lock; two pipes (splice, tee) in address order (Linux pipe_double_lock); -> frame allocator; -> `FASYNC_LOCK` (pipe_fasync changes both lists under it, Linux too); -> the output file's write path (i_rwsem, page cache, socket locks) for a pipe-to-file splice, which consumes only what the write took (Linux iter_file_splice_write under pipe_lock); -> the input file's read path for a file-to-pipe splice, which reads only once the pipe has room (Linux splice_file_to_pipe: wait_for_space, then do_splice_read under pipe_lock). A splice, tee or vmsplice waits for data or room with it dropped (`lock_data`, `lock_room`; Linux pipe_wait_readable/writable) and decides EOF, EPIPE or progress under it. Read and write send SIGIO after dropping it, as Linux pipe_read / pipe_write; a pipe-to-file splice wakes the writers under it (Linux splice_from_pipe_end), publishing the ring indices first (`PipeGuard::publish`). `Pipe.head_tail` (one word, Linux pipe->head_tail) is stored under it as the guard unlocks (and before a wakeup made under it), `max_usage` where F_SETPIPE_SZ changes it, and both are read locklessly by wait conditions and poll (poll runs under `Eventpoll.mtx`, a sleeping mutex, or lock-free from `poll()`/`select()`) with one load each; other wakeups follow the unlock, as Linux's. The reader/writer counts and a FIFO's open counters change under it (a pipe end's dup and release, fifo_open, pipe_release: a FIFO release's SIGIO to both sides when that left readers or writers but not both is sent under it, -> `kill_fasync`), so a blocking FIFO open decides, and samples the counter it waits on, before unlocking, and a write decides EPIPE under it (Linux pipe_write, wait_for_space). A read decides EOF (no writers) under it, after seeing the ring empty (Linux pipe_read under pipe->mutex): a writer's last write unlocks before its release drops the count, so its data is never read as EOF |
 | `ModDrmDev.state` | gfx/mod_drm.rs | sleeping `sync::Mutex` (Linux DRM modeset locks) | DRM modeset/resource state; `ModDrmDev.state` serializes all `.ko` 2D callbacks (`create_resource`/`destroy_resource`/`set_scanout`/`flush_2d`) in thread context and is ordered below `mmap_lock` (via `insert_driver_pages` -> `map_dumb_page`) and never nested inside `FB_CON.state` or spinlocks (`ModDrmHandle::unregister` drains `FBCON_FLUSH_WORK` via `detach_scanout` before locking `ModDrmDev.state`) |
@@ -6813,7 +6813,7 @@ Correct uses of atomics in hk:
 | `arch/` (`x86_64`, `aarch64`) | `MmContext.arch.id`, `asid::ACTIVE`, `tlb_gen`, `cpumask`, `PerCpu.preempt_count` | Release/Acquire ASID generation/publication, `PerCpu<AtomicU64>` active ASID slots, `SeqCst` `tlb_gen`, local unlocked `preempt_count` |
 | `time/` (`timer`, `hrtimer`, `cpu_timer`, `watchdog`, `time`) | `TimerList.pending`, `HrTimer.{base, pending}`, `SOFT_ACTIVATED`, `GroupCputimer.{active, sums, next}`, `Task.cpu_next`, `TimeKeeper` `SeqCount` + `spin::Once<ClockConfig>` | `Acquire`/`Release` on `HrTimer.base` (with `MIGRATION_BASE`) and `GroupCputimer.active`; `fetch_max` on `GroupCputimer.sums`; Relaxed pending/hint reads |
 | `ns/` (`common`, `net`, `user`, `inum`) | `NsCommon.{active, stashed, linked}`, `NetNamespace.{next_ifindex, dev_addr_genid}`, `NS_ID`, `memfd_noexec` | Lock-free active refcount and RCU-stashed dentry CAS; RTNL-serialized `Sole` for `next_ifindex`/`dev_addr_genid`; Release/Acquire sysctl flags |
-| `task/` (`mod`, `pid`, `percpu`, `workqueue`, `futex`) | `Task.{state, thread_flags, vfork_done, wake_q, ptrace, comm, rx_cpu}`, `PerCpuScheduler.{user,sys,idle}_ticks`, `Pid.exec_gen`, `NEXT_CPU`, `Futex` wait/wake flags | `Sole::sole_add` on per-CPU tick counters; Release/Acquire on `vfork_done`, `wake_q`, and task state; Relaxed hint for `NEXT_CPU` |
+| `task/` (`mod`, `pid`, `sched/core`, `workqueue`, `futex`) | `Task.{state, thread_flags, vfork_done, wake_q, ptrace, comm, rx_cpu}`, `PerCpuScheduler.{user,sys,idle}_ticks`, `Pid.exec_gen`, `NEXT_CPU`, `Futex` wait/wake flags | `Sole::sole_add` on per-CPU tick counters; Release/Acquire on `vfork_done`, `wake_q`, and task state; Relaxed hint for `NEXT_CPU` |
 | `signal/` | `SignalStruct.{unkillable, oom_score_adj, live}` | Monotonic flag, independent OOM score, and atomic thread count; `dead_times`/`child_times` are `TableCell` and `DelayNode.signal` is `Cell` under `siglock` |
 | `cgroup/` | `Cgroup.{subtree_control, rev, frozen}`, `PidsState.{current, max}`, `MemoryState.{current, max, high, low, min, events, stat}` + per-CPU `MEMCG_STOCK` | Release/Acquire single-store `subtree_control`; `Sole` for `rev`; add-then-rollback on `pids`/`memory` with 32-page per-CPU `MEMCG_STOCK` batching |
 | `ipc/` | `KernIpcPerm.key`, `IpcNamespace.{shm_tot, used_sems}`, `SemArray.use_global_lock`, `SemQueue.status`, `MqQueue.cache_empty`, `MQ_NEXT_ID` | Release/Acquire on `use_global_lock` and `SemQueue.status`; `ShmidKernel` fields live inside `Mutex<ShmState>` (no torn atomics); Relaxed `MQ_NEXT_ID` and `cache_empty` hint |

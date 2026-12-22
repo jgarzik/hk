@@ -433,7 +433,7 @@ fn do_get_mempolicy(addr: u64, flags: u64, allowed: u64) -> KernelResult<(i32, u
         }
         return Ok((0, allowed));
     }
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let task = me.task_lock().mempolicy();
     let pol = if flags & MPOL_F_ADDR != 0 {
         vma_policy(addr)?
@@ -462,7 +462,7 @@ fn do_get_mempolicy(addr: u64, flags: u64, allowed: u64) -> KernelResult<(i32, u
 /// The policy of the current task's VMA at `addr` (Linux vma_lookup,
 /// __get_vma_policy): EFAULT if no VMA holds it
 fn vma_policy(addr: u64) -> KernelResult<Option<Mempolicy>> {
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::BadAddress)?;
     let map = mm.mmap_read();
@@ -494,7 +494,7 @@ fn do_set_mempolicy(mode: u16, flags: u16, nodes: u64) -> KernelResult<()> {
     let new = mpol_new(mode, flags, nodes)?
         .map(|p| mpol_set_nodemask(p, nodes, allowed))
         .transpose()?;
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let mut t = me.task_lock();
     let mut tp = t.mempolicy();
     tp.pol = new;
@@ -568,7 +568,7 @@ fn do_mbind(
         .try_reserve_exact(crate::mm::numa::MAX_NUMA_NODES)
         .map_err(|_| KernelError::OutOfMemory)?;
     NUMA_TOPOLOGY.lock().spans_into(&mut spans);
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::BadAddress)?;
     let mut map = mm.mmap_write();
@@ -894,7 +894,7 @@ const MOVE_PAGES_CHUNK: u64 = 1024;
 /// work done so far is idempotent)
 fn move_pages_resched(i: u64) -> KernelResult<()> {
     if i > 0 && i.is_multiple_of(MOVE_PAGES_CHUNK) {
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
         if crate::sync::waitqueue::signal_pending() {
             return Err(KernelError::RestartSys);
         }

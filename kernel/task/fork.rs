@@ -2,7 +2,8 @@
 //! steps, io threads, and the child-tid and vfork completion a child
 //! signals when it releases its mm.
 
-use super::percpu::{Cur, current, current_pt_regs, current_tid, policy_class, wake_up_new_task};
+use super::current::{Cur, current, current_pt_regs, current_tid};
+use super::sched::{policy_class, wake_up_new_task};
 use super::tasklist::{TASKLIST, TaskRef, task_ref};
 use crate::arch::{ArchPageTable, ContextOps, CpuOps, CurrentArch, SchedArch};
 use crate::printkln;
@@ -586,7 +587,7 @@ fn copy_process(config: &CloneConfig, trace: u32) -> KernelResult<(TaskRef, Tid)
         inner.user_ns = Some(child_ns.user_ns.clone());
     }
     let child_io = if config.flags & CLONE_IO != 0 {
-        Some(crate::task::fork_io(true)?)
+        Some(crate::block::ioprio::fork_io(true)?)
     } else {
         None
     };
@@ -639,7 +640,7 @@ fn copy_process(config: &CloneConfig, trace: u32) -> KernelResult<(TaskRef, Tid)
         crate::signal::zap_new_thread(&me, &child_task);
     }
     if let Some(io) = child_io {
-        crate::task::set_task_io_context(&child_task, io);
+        crate::block::ioprio::set_task_io_context(&child_task, io);
     }
     if config.flags & CLONE_SYSVSEM != 0 {
         crate::ipc::sem::clone_task_semundo(&me, &child_task, true);

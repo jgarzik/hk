@@ -193,7 +193,7 @@ pub fn do_mmap(
     // Keep any `FileRef` alive past `mm_guard` drop on error return.
     let backing_file = prep.file;
 
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::OutOfMemory)?;
 
@@ -728,7 +728,7 @@ fn do_mlock(start: u64, len: u64, vm_flags: u32) -> KernelResult<()> {
         return Err(KernelError::NotPermitted);
     }
     let (start, len) = lock_range(start, len);
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::OutOfMemory)?;
     let mut map = mm.mmap_write_killable()?;
@@ -884,7 +884,7 @@ pub fn sys_mlockall(flags: i32) -> KernelResult<()> {
         return Err(KernelError::NotPermitted);
     }
 
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::OutOfMemory)?;
 
@@ -1023,7 +1023,7 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> KernelResult<()> {
     if prot & !(PROT_READ | PROT_WRITE | super::PROT_EXEC | super::PROT_SEM) != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::InvalidArgument)?;
     let mut map = mm.mmap_write_killable()?;
@@ -1206,7 +1206,7 @@ pub fn sys_msync(addr: u64, length: u64, flags: i32) -> KernelResult<()> {
     if end == addr {
         return Ok(());
     }
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::OutOfMemory)?;
     msync_vmas(&mm, addr, end, flags)
@@ -1282,7 +1282,7 @@ pub fn sys_mremap(
     new_addr: u64,
 ) -> KernelResult<u64> {
     let p = validate_mremap_args(old_addr, old_len, new_len, flags, new_addr)?;
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::BadAddress)?;
 
@@ -1627,7 +1627,7 @@ pub fn sys_mincore(addr: u64, length: u64, vec: UserPtr<u8>) -> KernelResult<()>
     if !access_ok(vec.addr(), pages as usize) {
         return Err(KernelError::BadAddress);
     }
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::OutOfMemory)?;
     mincore_chunks(&mm, addr, pages, vec.addr())

@@ -36,7 +36,7 @@ use crate::fs::file::{File, RwFlags};
 use crate::fs::iov::IoVec;
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::mm::gup::{PageSeg, PinnedPages, PinnedSlice};
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::task::tasklist::TaskRef;
 use crate::task::{Cred, override_creds};
 use crate::uaccess::UserPtr;

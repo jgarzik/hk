@@ -415,7 +415,7 @@ impl Drop for ForkFs {
 /// otherwise makes an independent copy. A failed fork drops `ForkFs`,
 /// undoing the count.
 pub fn fork_fs(share: bool) -> Result<Option<ForkFs>, KernelError> {
-    match crate::task::percpu::current().fs() {
+    match crate::task::current::current().fs() {
         Some(fs) if share => {
             let inner = fs.seq.read_excl();
             if inner.in_exec {

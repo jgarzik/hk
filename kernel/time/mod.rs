@@ -100,7 +100,7 @@ pub fn ms_to_clock_t(ms: u64) -> u64 {
 
 /// Scheduler ticks to user clock ticks (Linux jiffies_to_clock_t)
 pub fn ticks_to_clock_t(ticks: u64) -> u64 {
-    ms_to_clock_t(ticks * crate::task::percpu::TICK_MS)
+    ms_to_clock_t(ticks * crate::task::sched::TICK_MS)
 }
 
 pub const STA_PLL: i32 = 0x0001;

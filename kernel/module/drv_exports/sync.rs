@@ -13,7 +13,7 @@ use crate::mm::page_alloc::Gfp;
 use crate::sync::completion::Completion;
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{IrqSpinlock, RwSem};
-use crate::task::percpu::ms_to_ticks;
+use crate::task::sched::ms_to_ticks;
 use crate::task::workqueue::{self, DelayedWork, SYSTEM_WQ, Work, Workqueue};
 use crate::time::timer::{TIMER_HARD, TimerList};
 use crate::util::error::KernelError;

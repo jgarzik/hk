@@ -21,7 +21,7 @@ use super::iowq::IoWq;
 use super::rw::{Req, ReqAdapter};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::task::task_work::{TaskWork, WorkHead, task_work_run};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;

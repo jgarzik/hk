@@ -480,7 +480,7 @@ impl NsProxy {
         let cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
             // Rooted at the caller's cgroup (Linux copy_cgroup_ns:
             // current's css_set, the parent's for a clone)
-            let cg = crate::task::percpu::current().cgroup.lock().clone();
+            let cg = crate::task::current::current().cgroup.lock().clone();
             self.cgroup_ns
                 .clone_ns(cg.unwrap_or_else(|| self.cgroup_ns.root()), &user_ns)?
         } else {
@@ -514,7 +514,7 @@ pub static INIT_NSPROXY: Lazy<Arc<NsProxy>> = Lazy::new(|| arc_nofail(NsProxy::n
 // =============================================================================
 
 use crate::task::Task;
-use crate::task::percpu::current;
+use crate::task::current::current;
 
 /// Initialize the nsproxy of task `t`
 ///
@@ -711,7 +711,7 @@ pub fn sys_unshare(unshare_flags: u64) -> KernelResult<()> {
     let mut new = None;
     if ns_flags != 0 {
         let fs = if ns_flags & CLONE_NEWNS != 0 {
-            crate::task::percpu::current_fs()
+            crate::task::current::current_fs()
                 .map(|f| f.copy())
                 .transpose()?
         } else {

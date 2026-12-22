@@ -191,7 +191,7 @@ export_symbol!(hk_current_time);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_cond_resched() {
-    crate::task::percpu::cond_resched();
+    crate::task::sched::cond_resched();
 }
 export_symbol!(hk_cond_resched);
 
@@ -209,7 +209,7 @@ export_symbol!(hk_current_fsgid);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_current_umask() -> u16 {
-    crate::task::percpu::current_fs().map_or(0o022, |f| f.get_umask())
+    crate::task::current::current_fs().map_or(0o022, |f| f.get_umask())
 }
 export_symbol!(hk_current_umask);
 

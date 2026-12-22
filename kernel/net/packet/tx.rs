@@ -269,7 +269,7 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
         if empty > ring.frame_max {
             break;
         }
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
     Ok(len_sum)
 }

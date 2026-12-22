@@ -211,7 +211,7 @@ fn is_caller_ctty(tty: &Tty) -> bool {
 
 /// Current task's `Arc<Pid>` for `VT_PROCESS` signal ownership (Linux `get_pid(task_pid(current))`).
 fn current_task_pid() -> Option<alloc::sync::Arc<crate::task::pid::Pid>> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     crate::task::tasklist::TASKLIST
         .read()
         .view(&me)?

@@ -318,7 +318,7 @@ fn mntput_deferred(m: Arc<Mount>) {
     let p = Arc::into_raw(m);
     // No task before per-CPU data (or in host unit tests): the delayed
     // list, drained once `mnt_init` made its work
-    let me = have_cpu().then(crate::task::percpu::current);
+    let me = have_cpu().then(crate::task::current::current);
     if let Some(me) = me
         && !crate::sync::in_interrupt()
         && !me.is_kthread()

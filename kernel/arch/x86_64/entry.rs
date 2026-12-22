@@ -4,7 +4,7 @@
 //! an entry from user mode builds it at the top of the task's kernel
 //! stack (TSS.RSP0 for the IDT, the per-CPU top_of_stack for `syscall`),
 //! so it is the task's only copy of its user registers while it is in
-//! the kernel (`task::percpu::current_pt_regs`): signal frames, fork,
+//! the kernel (`task::current::current_pt_regs`): signal frames, fork,
 //! exec and ptrace read and write it there.
 //!
 //! - `syscall_entry`: swapgs, the kernel stack, the frame (orig_ax = the
@@ -340,7 +340,7 @@ extern "C" fn fixup_bad_iret(bad: &PtRegs) -> *mut PtRegs {
         ss: user[4],
         ..bad.clone()
     };
-    let dst = crate::task::percpu::task_pt_regs(&crate::task::percpu::current());
+    let dst = crate::task::current::task_pt_regs(&crate::task::current::current());
     // SAFETY: the current task's pt_regs slot, nothing else lives there
     unsafe { dst.write(regs) };
     dst

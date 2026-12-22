@@ -178,12 +178,12 @@ fn nr_irqs() -> i64 {
 
 /// Centiseconds as ticks (Linux msecs_to_jiffies(cs * 10))
 fn cs_to_ticks(cs: u16) -> u32 {
-    crate::task::percpu::ms_to_ticks(u64::from(cs) * 10) as u32
+    crate::task::sched::ms_to_ticks(u64::from(cs) * 10) as u32
 }
 
 /// Ticks as centiseconds (Linux jiffies_to_msecs(j) / 10)
 fn ticks_to_cs(t: u32) -> u16 {
-    (u64::from(t) * crate::task::percpu::TICK_MS / 10).min(u64::from(u16::MAX)) as u16
+    (u64::from(t) * crate::task::sched::TICK_MS / 10).min(u64::from(u16::MAX)) as u16
 }
 
 /// A UART's transmitter (Linux uart_ops, the transmit side), called

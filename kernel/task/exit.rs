@@ -2,11 +2,10 @@
 //! reparenting, notification and release of a dying task, and the
 //! wait family's zombie, stop and continue reports.
 
+use super::current::{current, current_pgid, current_pid, current_pid_ns, current_tid};
 use super::fork::{do_clear_child_tid, signal_vfork_done};
-use super::percpu::{
-    Times, current, current_pgid, current_pid, current_pid_ns, current_tid, do_task_dead,
-    rusage_both,
-};
+use super::rusage::{Times, rusage_both};
+use super::sched::do_task_dead;
 use super::tasklist::{GlobalTaskTable, TASKLIST, TaskRef, TaskView, task_ref};
 use crate::signal::notify::{Told, Zombie, notify};
 use crate::task::{ExitState, Pid, Task, Tid};
@@ -190,9 +189,9 @@ fn zombie_report(table: &GlobalTaskTable, z: &TaskView<'_>) -> WaitReport {
     let own = z.exit_code();
     // Linux wait_task_zombie: thread_group_cputime_adjusted
     let (mut utime, mut stime) = if z.leader {
-        crate::task::cputime::thread_group_cputime_adjusted(table, z.task.pid)
+        crate::task::sched::cputime::thread_group_cputime_adjusted(table, z.task.pid)
     } else {
-        crate::task::cputime::task_cputime_adjusted(z.task)
+        crate::task::sched::cputime::task_cputime_adjusted(z.task)
     };
     if z.leader
         && let Some(s) = z.signal()
@@ -539,7 +538,7 @@ fn wake_exec(sig: &crate::signal::SignalStruct) {
     if let crate::signal::GroupExit::Exec(tid) = sig.group_exit()
         && let Some(t) = TASKLIST.read().task(tid)
     {
-        crate::task::percpu::try_to_wake_up(&t, crate::task::percpu::WakeMode::Any);
+        crate::task::sched::try_to_wake_up(&t, crate::task::sched::WakeMode::Any);
     }
 }
 
@@ -899,7 +898,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
         crate::ipc::sem::exit_sem(&current());
 
         // Clean up I/O context for exiting task
-        crate::task::remove_task_io_context(&current());
+        crate::block::ioprio::remove_task_io_context(&current());
         current().task_frag.release();
 
         // Clean up namespace context for exiting task

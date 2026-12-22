@@ -33,7 +33,7 @@ use crate::io::poll::{POLLIN, POLLRDNORM, PollTable};
 use crate::signal::siginfo::Layout;
 use crate::signal::{SigFields, SigInfo, SigSet, Signal, UNMASKABLE_SIGNALS};
 use crate::sync::IrqSpinlock;
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::util::pod::IntoBytes;
 
 /// Signalfd flags

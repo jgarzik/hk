@@ -59,7 +59,7 @@ pub fn cred() -> Cred {
 pub fn capable(c: &Cred, cap: u32) -> bool {
     let ok = c.cap_effective.has(cap);
     if ok {
-        crate::task::percpu::current().set_flag(crate::task::pf::SUPERPRIV);
+        crate::task::current::current().set_flag(crate::task::pf::SUPERPRIV);
     }
     ok
 }
@@ -277,7 +277,7 @@ pub fn may_delete(c: &Cred, dir: &Inode, victim: &Inode, isdir: bool) -> Result<
 /// mode_strip_sgid (a group-executable SGID file only in a SGID
 /// directory whose group the caller is in, or with CAP_FSETID)
 pub fn create_mode(c: &Cred, dir: &Inode, mode: u16) -> u16 {
-    let umask = crate::task::percpu::current_fs().map_or(0o022, |fs| fs.get_umask());
+    let umask = crate::task::current::current_fs().map_or(0o022, |fs| fs.get_umask());
     let mode = mode & !umask;
     let ty = InodeMode(mode);
     if mode & (S_ISGID | S_IXGRP) != (S_ISGID | S_IXGRP)

@@ -57,7 +57,7 @@ pub fn do_umount(mount: MountRef, flags: i32) -> Result<(), KernelError> {
         return Err(KernelError::InvalidArgument);
     }
     let detach = flags & MNT_DETACH != 0;
-    let is_root = crate::task::percpu::current_fs()
+    let is_root = crate::task::current::current_fs()
         .is_some_and(|fs| MountRef::ptr_eq(&fs.get_root().mnt, &mount));
     if flags & MNT_EXPIRE != 0 {
         if is_root || flags & (MNT_FORCE | MNT_DETACH) != 0 {

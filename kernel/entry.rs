@@ -42,7 +42,7 @@ const SIGNAL_WORK: u32 = tif::SIGPENDING | tif::RESTORE_SIGMASK | tif::NOTIFY_SI
 pub fn exit_to_user_mode(regs: &UserFrame) {
     // An exec's ptrace report, once its new registers are in the frame
     // a tracer reads (rare: one load otherwise)
-    if crate::task::percpu::current()
+    if crate::task::current::current()
         .exec_event
         .load(Ordering::Relaxed)
         != 0
@@ -52,20 +52,20 @@ pub fn exit_to_user_mode(regs: &UserFrame) {
         CurrentArch::disable_interrupts();
     }
     loop {
-        let flags = &crate::task::percpu::current().thread_flags;
+        let flags = &crate::task::current::current().thread_flags;
         let work = flags.load(Ordering::Acquire) & EXIT_WORK;
         if work == 0 {
             break;
         }
         CurrentArch::enable_interrupts();
         if work & tif::NEED_RESCHED != 0 {
-            crate::task::percpu::preempt_schedule_user();
+            crate::task::sched::preempt_schedule_user();
         }
         if work & SIGNAL_WORK != 0 {
             crate::signal::do_signal(regs);
         }
         if work & tif::NOTIFY_RESUME != 0 {
-            crate::task::percpu::current().clear_tif(tif::NOTIFY_RESUME);
+            crate::task::current::current().clear_tif(tif::NOTIFY_RESUME);
             // Callbacks queued for the return (Linux
             // resume_user_mode_work: task_work_run), e.g. a file's release
             crate::task::task_work::task_work_run();
@@ -88,7 +88,7 @@ pub fn exit_to_user_mode(regs: &UserFrame) {
 /// interrupts off. Returns with them off. The common case takes no
 /// lock: only the thread flags and the result register are read.
 pub fn syscall_exit_to_user_mode(regs: &UserFrame) {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     if me.has_tif(tif::SYSCALL_TRACE) {
         // The PTRACE_SYSCALL exit stop (Linux syscall_exit_work)
         crate::task::ptrace::ptrace_report_syscall(false);
@@ -109,7 +109,7 @@ pub fn syscall_exit_to_user_mode(regs: &UserFrame) {
 /// skips the syscall, keeping the return register as the tracer or
 /// seccomp left it.
 pub fn syscall_enter_from_user_mode(regs: &UserFrame) -> u64 {
-    if crate::task::percpu::current().has_tif(tif::SYSCALL_TRACE) {
+    if crate::task::current::current().has_tif(tif::SYSCALL_TRACE) {
         crate::task::ptrace::ptrace_report_syscall(true);
         // The tracer may have changed the arguments: seccomp below and
         // the dispatch after see the same values
@@ -138,7 +138,7 @@ fn check_user_return() {
             crate::printkln!(
                 "ENTRY:FAIL return to user mode with preempt count {} (tid {})",
                 pc,
-                crate::task::percpu::current_tid()
+                crate::task::current::current_tid()
             );
         }
     }

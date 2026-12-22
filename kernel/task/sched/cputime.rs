@@ -15,12 +15,12 @@
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
-use super::Task;
-use super::percpu::{current, task_sched_runtime};
-use super::tasklist::GlobalTaskTable;
+use super::core::task_sched_runtime;
 use crate::signal::SignalStruct;
 use crate::sync::{IrqSpinlock, Sole};
-use crate::task::Pid;
+use crate::task::current::current;
+use crate::task::tasklist::GlobalTaskTable;
+use crate::task::{Pid, Task};
 
 /// A task's or thread group's CPU time, ns (Linux struct task_cputime)
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -59,7 +59,7 @@ pub fn task_cputime(t: &Task) -> TaskCputime {
 /// nothing but it (idle time is nobody's)
 pub fn account_process_tick(p: &Task, user_tick: bool) {
     use crate::arch::{CurrentArch, PerCpuOps};
-    let cputime = super::percpu::TICK_NS;
+    let cputime = super::core::TICK_NS;
     if user_tick {
         account_user_time(p, cputime);
     } else if p.tid() != 0 || CurrentArch::interrupt_depth() != 1 {

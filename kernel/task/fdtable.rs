@@ -38,8 +38,8 @@ use crate::util::rcuslots::{Lookup, RcuSlots};
 use alloc::sync::Arc;
 use core::ptr::NonNull;
 
+use super::current::current;
 use super::fdbits::{Fdt, NR_OPEN_DEFAULT, Slot};
-use super::percpu::current;
 use super::{Fd, FdTable, Task};
 use crate::fs::{File, FileRef};
 use crate::util::error::{KernelError, KernelResult};
@@ -477,7 +477,7 @@ pub fn unshare_task_fd() -> Result<Arc<Files>, KernelError> {
 /// reading current->files lock-free; installed with `init_task_fd`):
 /// the caller's with CLONE_FILES (`share`), else a copy; ENOMEM, EMFILE
 pub fn fork_task_fd(share: bool) -> Result<Arc<Files>, KernelError> {
-    match crate::task::percpu::current().files() {
+    match crate::task::current::current().files() {
         Some(p) if share => Ok(p),
         Some(p) => try_arc(p.dup_fd()?),
         None => try_arc(Files::empty()?),

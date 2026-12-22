@@ -76,7 +76,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::Tid;
-use crate::task::percpu::get_ticks;
+use crate::task::sched::get_ticks;
 
 // ============================================================================
 // Work Flags
@@ -896,7 +896,7 @@ impl Workqueue {
 /// until new work or the next delay expires
 fn worker_thread_fn(wq: &'static Workqueue) {
     use crate::task::kthread::kthread_should_stop;
-    use crate::task::percpu::MAX_SCHEDULE_TIMEOUT;
+    use crate::task::sched::MAX_SCHEDULE_TIMEOUT;
 
     loop {
         let (next, seen_gen) = wq.promote_delayed(get_ticks());
@@ -985,7 +985,7 @@ pub fn flush_work(work: &Arc<IrqSpinlock<Work>>) -> bool {
 ///
 /// Call after the schedulers are up (main.rs, before user space).
 pub fn init() {
-    if !crate::task::percpu::cpu_has_scheduler(crate::cpu::this_id()) {
+    if !crate::task::sched::cpu_has_scheduler(crate::cpu::this_id()) {
         panic!("workqueue::init() called before the scheduler runs");
     }
     match SYSTEM_WQ.start(None) {

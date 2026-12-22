@@ -38,7 +38,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::sync::{IrqSpinlock, IrqSpinlockGuard, LockedCell};
-use crate::task::percpu::TICK_NS;
+use crate::task::sched::TICK_NS;
 use crate::util::list::{Link, List};
 
 /// A timer callback; the owner is reached through `data`
@@ -487,7 +487,7 @@ crate::percpu! {
 /// The tick: scheduler work, then the next tick (catching up from now
 /// if ticks were lost)
 fn tick_fire(t: &HrTimer) {
-    crate::task::percpu::scheduler_tick();
+    crate::task::sched::scheduler_tick();
     let now = crate::time::monotonic_ns();
     let mut next = t.expires().saturating_add(TICK_NS);
     if next <= now {
@@ -511,7 +511,7 @@ pub fn interrupt() {
     crate::sync::lockdep::irq_enter();
     crate::sync::rcu::clock_irq();
     if !crate::time::TIMEKEEPER.is_initialized() {
-        crate::task::percpu::scheduler_tick();
+        crate::task::sched::scheduler_tick();
         crate::arch::clockevent_next(TICK_NS);
         crate::sync::lockdep::irq_exit();
         return;
@@ -555,17 +555,17 @@ pub fn run_soft(cpu: u32) {
 /// deadline passed. `None` sleeps until woken.
 pub fn schedule_hrtimeout(deadline: Option<u64>, clock: HrClock) -> bool {
     let Some(d) = deadline else {
-        crate::task::percpu::schedule();
+        crate::task::sched::schedule();
         return false;
     };
     if clock.now() >= d {
-        crate::task::percpu::set_current_state(crate::task::percpu::SleepState::Running);
+        crate::task::sched::set_current_state(crate::task::sched::SleepState::Running);
         return true;
     }
     let t = core::pin::pin!(HrTimer::new(wakeup_fire, HRTIMER_HARD));
-    t.set_data(&raw const *crate::task::percpu::current() as usize);
+    t.set_data(&raw const *crate::task::current::current() as usize);
     t.as_ref().start(d, clock);
-    crate::task::percpu::schedule();
+    crate::task::sched::schedule();
     t.cancel_sync();
     clock.now() >= d
 }
@@ -574,7 +574,7 @@ pub fn schedule_hrtimeout(deadline: Option<u64>, clock: HrClock) -> bool {
 fn wakeup_fire(t: &HrTimer) {
     // SAFETY: the sleeper, which cancels the timer before it returns
     let task = unsafe { &*(t.data() as *const crate::task::Task) };
-    crate::task::percpu::try_to_wake_up(task, crate::task::percpu::WakeMode::Any);
+    crate::task::sched::try_to_wake_up(task, crate::task::sched::WakeMode::Any);
 }
 
 /// The base `p` names (null: none)

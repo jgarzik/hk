@@ -202,3 +202,235 @@ pub fn pidfd_task(file: &File) -> Result<crate::task::tasklist::TaskRef, KernelE
     let pidfd = get_pidfd(file).ok_or(KernelError::BadFd)?;
     crate::task::tasklist::get_pid_task(&pidfd.pid).ok_or(KernelError::NoProcess)
 }
+
+// ============================================================================
+// pidfd syscalls
+// ============================================================================
+
+/// sys_pidfd_open - obtain a file descriptor for a process
+///
+/// # Arguments
+/// * `pid` - Process ID to obtain pidfd for
+/// * `flags` - PIDFD_NONBLOCK, PIDFD_THREAD (any thread, Linux 6.9)
+///
+/// # Returns
+/// * A file descriptor on success, always close-on-exec (Linux
+///   pidfd_prepare's get_unused_fd_flags(O_CLOEXEC))
+/// * -EINVAL: Invalid flags or pid
+/// * -ESRCH: No such process
+/// * -ENOENT: `pid` is a thread that does not lead its process, and no
+///   PIDFD_THREAD
+pub fn sys_pidfd_open(pid: i64, flags: u32) -> crate::util::error::KernelResult<super::Fd> {
+    use pidfd_flags::{PIDFD_NONBLOCK, PIDFD_THREAD};
+    if flags & !(PIDFD_NONBLOCK | PIDFD_THREAD) != 0 || pid <= 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let pidfd_file = open_pidfd(pid as Pid, flags)?;
+    crate::fs::io::fd_install(pidfd_file, super::FD_CLOEXEC)
+}
+
+/// sys_pidfd_send_signal - send a signal to a process via a pidfd
+///
+/// # Arguments
+/// * `pidfd` - File descriptor referring to the target process
+/// * `sig` - Signal number to send
+/// * `info` - Optional siginfo_t to send (else kill's, or tkill's to
+///   a thread)
+/// * `flags` - At most one scope: PIDFD_SIGNAL_THREAD, _THREAD_GROUP,
+///   _PROCESS_GROUP (the group whose id is the pidfd's pid); none: the
+///   pidfd's own (its thread for a PIDFD_THREAD pidfd, else its process)
+///
+/// # Returns
+/// * 0 on success
+/// * -EBADF: Invalid file descriptor
+/// * -EINVAL: Invalid signal number or flags
+/// * -ESRCH: Process no longer exists
+pub fn sys_pidfd_send_signal(
+    pidfd: super::Fd,
+    sig: i32,
+    info: crate::uaccess::UserPtr<crate::signal::SigInfo>,
+    flags: u32,
+) -> crate::util::error::KernelResult<()> {
+    const SCOPES: u32 =
+        PIDFD_SIGNAL_THREAD | PIDFD_SIGNAL_THREAD_GROUP | PIDFD_SIGNAL_PROCESS_GROUP;
+    if flags & !SCOPES != 0 || flags.count_ones() > 1 {
+        return Err(KernelError::InvalidArgument);
+    }
+    // Resolve target struct pid and default scope (Linux kernel/signal.c:
+    // PIDFD_SELF_THREAD / PIDFD_SELF_THREAD_GROUP, pidfd_open fd, or
+    // /proc/<pid> directory fd via tgid_pidfd_to_pid).
+    let (pid, default_thread) = match pidfd.raw() {
+        PIDFD_SELF_THREAD => {
+            let nr =
+                u32::try_from(super::current::current_tid()).map_err(|_| KernelError::NoProcess)?;
+            let p =
+                super::pid::find_pid(&crate::ns::INIT_PID_NS, nr).ok_or(KernelError::NoProcess)?;
+            (p, true)
+        }
+        PIDFD_SELF_THREAD_GROUP => {
+            let nr =
+                u32::try_from(super::current::current_pid()).map_err(|_| KernelError::NoProcess)?;
+            let p =
+                super::pid::find_pid(&crate::ns::INIT_PID_NS, nr).ok_or(KernelError::NoProcess)?;
+            (p, false)
+        }
+        _ => {
+            let file = crate::fs::io::fget(pidfd)?;
+            let (p, thread) = if let Some(pfd) = get_pidfd(&file) {
+                (pfd.pid_ref().clone(), pfd.thread())
+            } else if let Some(p) = crate::fs::proc::tgid_pidfd_to_pid(&file) {
+                (p, false)
+            } else {
+                return Err(KernelError::BadFd);
+            };
+            // Linux access_pidfd_pidns: target must be visible in caller's pid ns
+            if p.nr_ns(super::current::current_pid_ns()) == 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            (p, thread)
+        }
+    };
+    // The scope (Linux do_pidfd_send_signal's pid_type)
+    let scope = match flags {
+        PIDFD_SIGNAL_THREAD => Scope::Thread,
+        PIDFD_SIGNAL_THREAD_GROUP => Scope::Process,
+        PIDFD_SIGNAL_PROCESS_GROUP => Scope::Pgrp,
+        _ if default_thread => Scope::Thread,
+        _ => Scope::Process,
+    };
+    let info = pidfd_info(info, sig, u64::from(pid.nr()), scope)?;
+    // Permission check and send to the pidfd's struct pid itself (Linux
+    // kill_pid_info_type, kill_pgrp_info), so a released task's reused
+    // number never gets it. Signal 0 (None) is a permission/existence
+    // probe; a bad number (a negative one too) is EINVAL once the
+    // receiver is found, so it is never sent.
+    let sig = crate::signal::syscall::kill_sig(u32::try_from(sig).unwrap_or(u32::MAX));
+    let me = crate::signal::syscall::Sender::current();
+    let check = |t: &super::Task, s| me.may_kill(t, s);
+    match scope {
+        Scope::Thread => {
+            crate::signal::kill_pid_info_type(&pid, sig, info, crate::signal::PidType::Pid, check)
+        }
+        Scope::Process => {
+            crate::signal::kill_pid_info_type(&pid, sig, info, crate::signal::PidType::Tgid, check)
+        }
+        Scope::Pgrp => crate::signal::kill_pgrp_info(&pid, sig, info, check),
+    }
+}
+
+/// pidfd_send_signal's scope flags (include/uapi/linux/pidfd.h)
+const PIDFD_SIGNAL_THREAD: u32 = 1 << 0;
+const PIDFD_SIGNAL_THREAD_GROUP: u32 = 1 << 1;
+const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 1 << 2;
+/// Special pidfd sentinels (include/uapi/linux/fcntl.h)
+const PIDFD_SELF_THREAD: i32 = -10000;
+const PIDFD_SELF_THREAD_GROUP: i32 = -10001;
+
+/// Whom pidfd_send_signal signals (Linux PIDTYPE_PID, _TGID, _PGID)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Thread,
+    Process,
+    Pgrp,
+}
+
+/// The info pidfd_send_signal sends to `pid`'s `scope` (Linux
+/// do_pidfd_send_signal): without `uinfo`, kill's (tkill's, SI_TKILL,
+/// to a thread: prepare_kill_siginfo); else that siginfo, which must be
+/// for `sig`, the number as given (EINVAL), with a code reserved to the
+/// kernel only to the caller's own thread or process (EPERM)
+fn pidfd_info(
+    uinfo: crate::uaccess::UserPtr<crate::signal::SigInfo>,
+    sig: i32,
+    pid: u64,
+    scope: Scope,
+) -> crate::util::error::KernelResult<crate::signal::SendInfo> {
+    use crate::signal::{SendInfo, SigInfo, Signal, si_code};
+    if uinfo.is_null() {
+        // Kill's info, none to make for a probe (0), which sends nothing
+        let sig = Signal::from_int(sig);
+        let Some(sig) = sig.filter(|_| scope == Scope::Thread) else {
+            return Ok(SendInfo::User);
+        };
+        let me = super::pid::vnr(super::current::current_pid()) as i32;
+        let uid = crate::task::current_cred().uid;
+        return Ok(SendInfo::Info(SigInfo::kill(
+            sig,
+            si_code::SI_TKILL,
+            me,
+            uid,
+        )));
+    }
+    let info = SigInfo::copy_from_user(uinfo.addr())?;
+    if info.signo != sig {
+        return Err(KernelError::InvalidArgument);
+    }
+    let me = super::current::current_tid();
+    if (me != pid || scope == Scope::Pgrp) && crate::signal::syscall::reserved_to_kernel(info.code)
+    {
+        return Err(KernelError::NotPermitted);
+    }
+    Ok(SendInfo::Info(info))
+}
+
+/// sys_pidfd_getfd - obtain a duplicate of another process's file descriptor
+///
+/// This syscall duplicates a file descriptor from another process identified
+/// by a pidfd. The new fd is allocated in the caller's fd table with O_CLOEXEC set.
+///
+/// # Arguments
+/// * `pidfd` - File descriptor referring to the target process (from pidfd_open)
+/// * `targetfd` - File descriptor number in the target process to duplicate
+/// * `flags` - Flags (must be 0, reserved for future use)
+///
+/// # Returns
+/// * >= 0: New file descriptor on success
+/// * -EBADF: pidfd is not a valid fd or not a pidfd, or targetfd is invalid in target
+/// * -ESRCH: Target process doesn't exist or has exited
+/// * -EPERM: Permission denied (caller cannot access target's fds)
+/// * -EINVAL: flags is non-zero
+/// * -EMFILE: Too many open files in caller's process
+///
+/// # Permission Model
+/// Simplified PTRACE_MODE_ATTACH: allow if caller has CAP_SYS_PTRACE or same euid.
+pub fn sys_pidfd_getfd(
+    pidfd: super::Fd,
+    targetfd: super::Fd,
+    flags: u32,
+) -> crate::util::error::KernelResult<super::Fd> {
+    // Validate flags (must be 0)
+    if flags != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let pidfd_file = crate::fs::io::fget(pidfd)?;
+    let target_file = pidfd_fget(&pidfd_file, targetfd)?;
+    // A new fd in the caller's table with FD_CLOEXEC, exec_update
+    // dropped (Linux pidfd_getfd: receive_fd after __pidfd_fget)
+    crate::fs::io::fd_install(target_file, super::FD_CLOEXEC)
+}
+
+/// File `targetfd` of the process `pidfd_file` refers to (Linux
+/// __pidfd_fget): looked up under that process's exec_update read lock,
+/// with PTRACE_MODE_ATTACH_REALCREDS access
+fn pidfd_fget(pidfd_file: &File, targetfd: super::Fd) -> crate::util::error::KernelResult<FileRef> {
+    // The pidfd's process itself, while it is still there
+    let target = pidfd_task(pidfd_file)?;
+
+    let _exec = crate::signal::ExecUpdateRead::lock(&target);
+    if !super::ptrace::may_access_task(&target, false) {
+        return Err(KernelError::NotPermitted);
+    }
+
+    // Get target's fd table (none: process exiting)
+    let target_fd_table = super::fdtable::get_task_fd(&target).ok_or(KernelError::NoProcess)?;
+    // Its process still being that task; else its files are gone
+    // (Linux fget_task: EBADF)
+    let same = pidfd_task(pidfd_file).is_ok_and(|t| alloc::sync::Arc::ptr_eq(&t, &target));
+    if !same {
+        return Err(KernelError::BadFd);
+    }
+    target_fd_table
+        .lock()
+        .get(targetfd)
+        .ok_or(KernelError::BadFd)
+}

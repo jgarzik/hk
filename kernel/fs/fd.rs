@@ -35,8 +35,10 @@ fn do_truncate(inode: &super::InodeRef, length: u64, times: bool) -> KernelResul
     if length > current_size {
         let limit = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_FSIZE);
         if limit != crate::task::rlimit::RLIM_INFINITY && length > limit {
-            let _ =
-                crate::signal::send_signal(&crate::task::percpu::current(), crate::signal::SIGXFSZ);
+            let _ = crate::signal::send_signal(
+                &crate::task::current::current(),
+                crate::signal::SIGXFSZ,
+            );
             return Err(KernelError::FileTooLarge);
         }
         if length > inode.maxbytes() {

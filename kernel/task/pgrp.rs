@@ -22,7 +22,7 @@ pub fn sys_getpgid(pid: i32) -> KernelResult<i64> {
     }
     // Its own: read under RCU, no lock (Linux task_pgrp(current))
     if pid == 0 {
-        return Ok(i64::from(super::percpu::current_pgid_vnr()));
+        return Ok(i64::from(super::current::current_pgid_vnr()));
     }
     // The caller's number (Linux find_task_by_vpid, under RCU);
     // reported in the caller's namespace, 0 for a group outside it
@@ -46,7 +46,7 @@ pub fn sys_getsid(pid: i32) -> KernelResult<i64> {
     }
     // Its own: read under RCU, no lock (Linux task_session(current))
     if pid == 0 {
-        return Ok(i64::from(super::percpu::current_sid_vnr()));
+        return Ok(i64::from(super::current::current_sid_vnr()));
     }
     let sid = vpid_pgrp_vnr(pid as u64, true).ok_or(KernelError::NoProcess)?;
     Ok(i64::from(sid))

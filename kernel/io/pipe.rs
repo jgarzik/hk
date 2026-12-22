@@ -880,7 +880,7 @@ pub(crate) fn pipe_read(
 /// EPIPE's SIGPIPE to the writing thread
 pub fn sigpipe() {
     use crate::signal::{SIGPIPE, send_signal};
-    let _ = send_signal(&crate::task::percpu::current(), SIGPIPE);
+    let _ = send_signal(&crate::task::current::current(), SIGPIPE);
 }
 
 /// Linux pipe_write: a blocking writer stays until everything is
@@ -1422,7 +1422,7 @@ fn create_pipe_path() -> Result<crate::fs::Path, KernelError> {
     use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS};
     use crate::fs::pseudo::PIPEFS;
 
-    let cred = crate::task::percpu::current_cred();
+    let cred = crate::task::current::current_cred();
     let inode = Inode::alloc(Inode::new(
         crate::fs::anon_inodes::get_next_ino(),
         InodeMode::fifo(0o600),

@@ -273,7 +273,7 @@ fn netdev_wait_allrefs_any(list: &mut ArcList<TodoList>) -> Arc<NetDevice> {
         if wait == 0 {
             wait = WAIT_REFS_MIN_MS;
         } else {
-            crate::task::percpu::sleep_current_ms(wait);
+            crate::task::sched::sleep_current_ms(wait);
             wait = (wait << 1).min(WAIT_REFS_MAX_MS);
         }
         if let Some(dev) = take_free(list) {

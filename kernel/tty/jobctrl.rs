@@ -24,7 +24,7 @@ use crate::fs::File;
 use crate::fs::flags::{O_ACCMODE, O_WRONLY};
 use crate::signal::{SIGCONT, SIGHUP, SignalStruct, kill_pgrp_pid};
 use crate::sync::Spinlock;
-use crate::task::percpu::{current_pid, current_sid};
+use crate::task::current::{current_pid, current_sid};
 use crate::task::pid::Pid;
 use crate::task::tasklist::{GlobalTaskTable, TASKLIST};
 use crate::util::error::KernelError;
@@ -63,7 +63,7 @@ impl Ctty {
 /// The caller's process group and session (Linux task_pgrp,
 /// task_session); None for a kernel thread
 fn pids(table: &GlobalTaskTable) -> Option<(Arc<Pid>, Arc<Pid>)> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let s = table.view(&me)?.signal()?;
     Some((
         s.pgrp.get_protected(table)?,

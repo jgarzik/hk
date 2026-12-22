@@ -688,13 +688,13 @@ pub fn find_pgrp(ns: &PidNamespace, nr: u64) -> Option<Arc<Pid>> {
 /// The caller's pid namespace (Linux task_active_pid_ns(current)):
 /// lock-free, it cannot change while the task runs
 pub fn current_pid_ns() -> &'static PidNamespace {
-    crate::task::percpu::current_pid_ns()
+    crate::task::current::current_pid_ns()
 }
 
 /// The caller's pid namespace, a counted reference to keep (Linux
 /// get_pid_ns(task_active_pid_ns(current)))
 pub fn get_current_pid_ns() -> Arc<PidNamespace> {
-    crate::task::percpu::current().get_pid_ns()
+    crate::task::current::current().get_pid_ns()
 }
 
 /// The live `Pid` numbered `nr` in the caller's namespace (Linux
@@ -849,7 +849,7 @@ impl Pid {
             if zap & (1 << l) != 0
                 && let Some(r) = crate::task::pidns::child_reaper(table, &u.ns)
             {
-                crate::task::percpu::try_to_wake_up(&r, crate::task::percpu::WakeMode::Any);
+                crate::task::sched::try_to_wake_up(&r, crate::task::sched::WakeMode::Any);
             }
         }
     }

@@ -345,9 +345,9 @@ fn direct_reclaim(highest: ZoneType) -> usize {
 fn may_direct_reclaim() -> bool {
     #[cfg(not(test))]
     {
-        crate::task::percpu::can_sleep()
+        crate::task::sched::can_sleep()
             && !crate::sync::in_atomic()
-            && !crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC)
+            && !crate::task::current::current().has_flag(crate::task::pf::MEMALLOC)
     }
     #[cfg(test)]
     false
@@ -374,10 +374,10 @@ fn in_interrupt() -> bool {
 fn memalloc_bypass() -> bool {
     #[cfg(not(test))]
     {
-        if in_interrupt() || !crate::task::percpu::can_sleep() {
+        if in_interrupt() || !crate::task::sched::can_sleep() {
             return false;
         }
-        crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC)
+        crate::task::current::current().has_flag(crate::task::pf::MEMALLOC)
             || crate::signal::fatal_signal_pending()
     }
     #[cfg(test)]

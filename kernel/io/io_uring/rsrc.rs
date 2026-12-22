@@ -28,7 +28,7 @@ const PAGE: u64 = 4096;
 /// set unless ns_capable(CAP_IPC_LOCK))
 pub fn acct_user() -> Option<UcountsRef> {
     (!crate::task::capable(crate::task::CAP_IPC_LOCK))
-        .then(|| crate::task::percpu::current_cred().ucounts)
+        .then(|| crate::task::current::current_cred().ucounts)
 }
 
 /// Charge `pages` to `user` (Linux __io_account_mem): ENOMEM past its

@@ -44,7 +44,7 @@ pub struct PerCpu {
     pub ticks: AtomicU64,
 
     /// The running task (`*const Task`; 0: the boot task,
-    /// `task::percpu::INIT_TASK`), set by the scheduler at each switch
+    /// `task::current::INIT_TASK`), set by the scheduler at each switch
     pub curr: AtomicUsize,
 
     /// Nesting depth of interrupt handlers
@@ -239,7 +239,7 @@ pub fn init_bsp(mpidr: u64, kernel_stack_top: u64) {
 
     // SAFETY: CPU 0's element, and this is CPU 0
     unsafe { set_tpidr_el1(percpu.as_ptr() as u64) };
-    crate::task::percpu::PERCPU_UP.store(true, Ordering::Release);
+    crate::task::current::PERCPU_UP.store(true, Ordering::Release);
 
     // Mark BSP as online
     percpu.set_online();

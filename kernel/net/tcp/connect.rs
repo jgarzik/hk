@@ -13,7 +13,7 @@ use crate::net::tcp::cb::{Open, Out, TcpCb};
 use crate::net::tcp::output::Tuple;
 use crate::net::uapi::RouteType;
 use crate::sync::waitqueue::Relock;
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::util::error::KernelError;
 
 use super::*;

@@ -594,7 +594,7 @@ pub fn emit(ev: &TraceEvent, args: fmt::Arguments<'_>) {
     let _ = write!(w, "{}: ", ev.name);
     let _ = w.write_fmt(args);
     let tlen = w.len;
-    let cur = crate::task::percpu::current();
+    let cur = crate::task::current::current();
     let mut hdr = [0u8; HDR];
     let len = (HDR + tlen) as u16;
     hdr[0..2].copy_from_slice(&len.to_le_bytes());

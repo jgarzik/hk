@@ -313,7 +313,7 @@ pub fn possessed(key: &Key, t: &Task) -> bool {
     use super::key::KEYRING_SEARCH_MAX_DEPTH;
     let k = get_task_keyrings(t);
     let session = k.session_keyring.clone().or_else(|| {
-        let uid = crate::task::percpu::current_cred().uid;
+        let uid = crate::task::current::current_cred().uid;
         USER_KEYRINGS
             .lock()
             .get(&uid)

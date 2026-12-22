@@ -1035,7 +1035,7 @@ fn schedule_lifetime_check(delay_ms: u64) {
     while target < cur {
         match NEXT_WAKE_MS.compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => {
-                let ticks = crate::task::percpu::ms_to_ticks(delay_ms.max(50)).max(1);
+                let ticks = crate::task::sched::ms_to_ticks(delay_ms.max(50)).max(1);
                 SYSTEM_WQ.mod_delayed_work(lifetime_work(), ticks);
                 return;
             }

@@ -69,7 +69,7 @@ pub fn rmap_walk(phys: u64, f: &mut RmapOne<'_>) -> bool {
     let index = pg.index.load(Ordering::Relaxed);
     // Reclaim (PF_MEMALLOC) only tries: the allocating task may hold
     // this chain for writing (Linux rmap_walk_anon with rwc->try_lock)
-    let reclaiming = crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC);
+    let reclaiming = crate::task::current::current().has_flag(crate::task::pf::MEMALLOC);
     let Some(chain) = av.read_for(reclaiming) else {
         return false;
     };
@@ -221,7 +221,7 @@ pub fn folio_referenced_file(
     let mut referenced = 0usize;
     let mut locked = false;
     let mut exec = false;
-    let reclaiming = crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC);
+    let reclaiming = crate::task::current::current().has_flag(crate::task::pf::MEMALLOC);
     let Some(chain) = m.i_mmap.read_for(reclaiming) else {
         return (1, false, false);
     };
@@ -261,7 +261,7 @@ pub fn folio_referenced_file(
 /// any mapping is `VM_LOCKED`, DMA-pinned, or `i_mmap` could not be trylocked.
 pub fn try_to_unmap_file(m: &crate::mm::filemap::AddressSpace, index: u64, phys: u64) -> bool {
     use crate::arch::paging;
-    let reclaiming = crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC);
+    let reclaiming = crate::task::current::current().has_flag(crate::task::pf::MEMALLOC);
     let Some(chain) = m.i_mmap.read_for(reclaiming) else {
         return false;
     };

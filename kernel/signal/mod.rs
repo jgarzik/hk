@@ -235,7 +235,7 @@ impl TrapSet {
 /// bad_area_access_error): SEGV_ACCERR if a VMA of the current task
 /// covers it, else SEGV_MAPERR
 pub fn segv_code(addr: u64) -> i32 {
-    let mapped = crate::task::percpu::current()
+    let mapped = crate::task::current::current()
         .mm()
         .is_some_and(|mm| mm.mmap_read().find_vma(addr).is_some());
     if mapped {
@@ -771,7 +771,7 @@ impl ForkDelay {
         // Under the forking task's siglock (Linux copy_process, and its
         // failure path: hlist_del_init(&delayed.node) under siglock); its
         // group keeps that table while it lives
-        let me = crate::task::percpu::current();
+        let me = crate::task::current::current();
         let rcu = crate::sync::rcu::read_lock();
         let g = lock_task_sighand(&me, &rcu).expect("a forking task names a table");
         let mut gp = grp.shared(&g);
@@ -1077,7 +1077,7 @@ pub enum Disposition {
 
 /// The current task's disposition of `sig`
 pub fn disposition(sig: Signal) -> Disposition {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     if with_task_signal_state(&me, |st| st.blocked.contains(sig)).unwrap_or(false) {
         return Disposition::Ignored;
     }
@@ -1175,7 +1175,7 @@ fn retarget(g: &SigGuard<'_>, t: &Task, which: SigSet) {
         left = left.intersect(&s.blocked);
         if !u.sigpending() {
             recalc_sigpending_tsk(g, u, &s);
-            signal_wake_task(u, crate::task::percpu::WakeMode::Interruptible);
+            signal_wake_task(u, crate::task::sched::WakeMode::Interruptible);
         }
         drop(s);
         if left.is_empty() {
@@ -1189,7 +1189,7 @@ fn retarget(g: &SigGuard<'_>, t: &Task, which: SigSet) {
 /// have taken go to another thread (Linux exit_signals)
 #[inline(never)]
 pub fn exit_signals() {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     stop::exit_participate();
     if !me.sigpending() {
         return;
@@ -1376,7 +1376,7 @@ pub fn install_fork_signal(
     // A new process: the child leads it, in its parent's process group
     // and session and with its parent's controlling tty (Linux
     // copy_process, under tasklist_lock)
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     if !f.share_signal {
         let pid = table.view(child).and_then(|c| c.thread_pid());
         f.signal.set_leader_pid(table, pid);
@@ -1412,7 +1412,7 @@ pub fn install_fork_signal(
 /// (posixtimer_exec). Blocked and pending signals stay. The caller is
 /// its process's only thread (after de_thread).
 pub fn exec_signals() -> Result<(), KernelError> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let Some(old) = get_task_sighand(&me) else {
         return Ok(());
     };
@@ -1497,7 +1497,7 @@ pub fn do_sigaction(sig: Signal, new: SigAction) -> KernelResult<SigAction> {
     if sig.kernel_only() {
         return Err(KernelError::InvalidArgument);
     }
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let mut gone = SigPending::new();
     let rcu = crate::sync::rcu::read_lock();
     let mut g = lock_task_sighand(&me, &rcu).ok_or(KernelError::NoProcess)?;

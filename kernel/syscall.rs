@@ -335,10 +335,10 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         Sys::Bpf => crate::bpf::sys_bpf(a[0] as i32, UserPtr::new(a[1]), a[2] as u32).ret() as u64,
         Sys::Brk => crate::mm::syscall::sys_brk(a[0]).ret() as u64,
         Sys::Capget => {
-            crate::task::syscall::sys_capget(UserPtr::new(a[0]), UserPtr::new(a[1])).ret() as u64
+            crate::task::cred::sys_capget(UserPtr::new(a[0]), UserPtr::new(a[1])).ret() as u64
         }
         Sys::Capset => {
-            crate::task::syscall::sys_capset(UserPtr::new(a[0]), UserPtr::new(a[1])).ret() as u64
+            crate::task::cred::sys_capset(UserPtr::new(a[0]), UserPtr::new(a[1])).ret() as u64
         }
         Sys::Chdir => crate::fs::syscall::sys_chdir(UserPtr::new(a[0])).ret() as u64,
         Sys::Chroot => crate::fs::syscall::sys_chroot(UserPtr::new(a[0])).ret() as u64,
@@ -367,10 +367,10 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             } else {
                 (a[3], a[4])
             };
-            crate::task::syscall::sys_clone(a[0], a[1], UserPtr::new(a[2]), UserPtr::new(ctid), tls)
+            crate::task::proc::sys_clone(a[0], a[1], UserPtr::new(a[2]), UserPtr::new(ctid), tls)
                 .ret() as u64
         }
-        Sys::Clone3 => crate::task::syscall::sys_clone3(UserPtr::new(a[0]), a[1]).ret() as u64,
+        Sys::Clone3 => crate::task::proc::sys_clone3(UserPtr::new(a[0]), a[1]).ret() as u64,
         Sys::Close => crate::fs::syscall::sys_close(fd(a[0])).ret() as u64,
         Sys::CloseRange => {
             crate::fs::syscall::sys_close_range(a[0] as u32, a[1] as u32, a[2] as u32).ret() as u64
@@ -412,9 +412,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             a[5],
         )
         .ret() as u64,
-        Sys::Eventfd2 => {
-            crate::time::time_syscall::sys_eventfd2(a[0] as u32, a[1] as i32).ret() as u64
-        }
+        Sys::Eventfd2 => crate::io::eventfd::sys_eventfd2(a[0] as u32, a[1] as i32).ret() as u64,
         Sys::Execve => crate::task::exec::sys_execve(
             UserPtr::new(a[0]),
             UserPtr::new(a[1]),
@@ -429,7 +427,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             a[4] as i32,
         )
         .ret() as u64,
-        Sys::Exit => crate::task::syscall::sys_exit(a[0] as i32),
+        Sys::Exit => crate::task::proc::sys_exit(a[0] as i32),
         Sys::ExitGroup => crate::task::proc::sys_exit_group(a[0] as i32),
         Sys::Faccessat => {
             crate::fs::syscall::sys_faccessat(a[0] as i32, UserPtr::new(a[1]), a[2] as i32).ret()
@@ -533,7 +531,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             a[4] as i32,
         )
         .ret() as u64,
-        Sys::Getcpu => crate::task::syscall::sys_getcpu(
+        Sys::Getcpu => crate::task::sched::schedsys::sys_getcpu(
             crate::cpu::this_id(),
             UserPtr::new(a[0]),
             UserPtr::new(a[1]),
@@ -544,16 +542,16 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             crate::fs::syscall::sys_getdents64(fd(a[0]), UserPtr::new(a[1]), a[2]).ret() as u64
         }
         Sys::Getegid => {
-            crate::task::syscall::sys_getegid(crate::task::percpu::current_cred().egid).ret() as u64
+            crate::task::id::sys_getegid(crate::task::current::current_cred().egid).ret() as u64
         }
         Sys::Geteuid => {
-            crate::task::syscall::sys_geteuid(crate::task::percpu::current_cred().euid).ret() as u64
+            crate::task::id::sys_geteuid(crate::task::current::current_cred().euid).ret() as u64
         }
         Sys::Getgid => {
-            crate::task::syscall::sys_getgid(crate::task::percpu::current_cred().gid).ret() as u64
+            crate::task::id::sys_getgid(crate::task::current::current_cred().gid).ret() as u64
         }
         Sys::Getgroups => {
-            crate::task::syscall::sys_getgroups(a[0] as i32, UserPtr::new(a[1])).ret() as u64
+            crate::task::id::sys_getgroups(a[0] as i32, UserPtr::new(a[1])).ret() as u64
         }
         Sys::Getitimer => {
             crate::time::posix_timer::sys_getitimer(a[0] as i32, UserPtr::new(a[1])).ret() as u64
@@ -564,15 +562,15 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             UserPtr::new(a[2]),
         )
         .ret() as u64,
-        Sys::Getpgid => crate::task::syscall::sys_getpgid(a[0] as i32).ret() as u64,
-        Sys::Getpid => crate::task::syscall::sys_getpid().ret() as u64,
-        Sys::Getppid => crate::task::syscall::sys_getppid().ret() as u64,
+        Sys::Getpgid => crate::task::pgrp::sys_getpgid(a[0] as i32).ret() as u64,
+        Sys::Getpid => crate::task::id::sys_getpid().ret() as u64,
+        Sys::Getppid => crate::task::id::sys_getppid().ret() as u64,
         Sys::Getpriority => {
-            crate::task::syscall::sys_getpriority(a[0] as i32, a[1] as i32).ret() as u64
+            crate::task::sched::schedsys::sys_getpriority(a[0] as i32, a[1] as i32).ret() as u64
         }
         Sys::Getrandom => {
-            crate::task::syscall::sys_getrandom(UserPtr::new(a[0]), a[1] as usize, a[2] as u32)
-                .ret() as u64
+            crate::random::sys_getrandom(UserPtr::new(a[0]), a[1] as usize, a[2] as u32).ret()
+                as u64
         }
         Sys::InitModule => crate::module::syscall::sys_init_module(
             UserPtr::new(a[0]),
@@ -587,27 +585,27 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         Sys::DeleteModule => {
             crate::module::syscall::sys_delete_module(UserPtr::new(a[0]), a[1] as u32).ret() as u64
         }
-        Sys::Getresgid => crate::task::syscall::sys_getresgid(
+        Sys::Getresgid => crate::task::id::sys_getresgid(
             UserPtr::new(a[0]),
             UserPtr::new(a[1]),
             UserPtr::new(a[2]),
-            crate::task::percpu::current_cred(),
+            crate::task::current::current_cred(),
         )
         .ret() as u64,
-        Sys::Getresuid => crate::task::syscall::sys_getresuid(
+        Sys::Getresuid => crate::task::id::sys_getresuid(
             UserPtr::new(a[0]),
             UserPtr::new(a[1]),
             UserPtr::new(a[2]),
-            crate::task::percpu::current_cred(),
+            crate::task::current::current_cred(),
         )
         .ret() as u64,
         Sys::Getrlimit => {
             crate::task::rlimit::sys_getrlimit(a[0] as u32, UserPtr::new(a[1])).ret() as u64
         }
         Sys::Getrusage => {
-            crate::task::syscall::sys_getrusage(a[0] as i32, UserPtr::new(a[1])).ret() as u64
+            crate::task::rusage::sys_getrusage(a[0] as i32, UserPtr::new(a[1])).ret() as u64
         }
-        Sys::Getsid => crate::task::syscall::sys_getsid(a[0] as i32).ret() as u64,
+        Sys::Getsid => crate::task::pgrp::sys_getsid(a[0] as i32).ret() as u64,
         Sys::Getsockname => crate::net::syscall::sys_getsockname(
             a[0] as i32,
             UserPtr::new(a[1]),
@@ -622,13 +620,13 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             UserPtr::new(a[4]),
         )
         .ret() as u64,
-        Sys::Gettid => crate::task::syscall::sys_gettid().ret() as u64,
+        Sys::Gettid => crate::task::id::sys_gettid().ret() as u64,
         Sys::Gettimeofday => {
             crate::time::time_syscall::sys_gettimeofday(UserPtr::new(a[0]), UserPtr::new(a[1]))
                 .ret() as u64
         }
         Sys::Getuid => {
-            crate::task::syscall::sys_getuid(crate::task::percpu::current_cred().uid).ret() as u64
+            crate::task::id::sys_getuid(crate::task::current::current_cred().uid).ret() as u64
         }
         Sys::Getxattr => crate::fs::syscall::sys_getxattr(
             UserPtr::new(a[0]),
@@ -661,10 +659,10 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         }
         Sys::Ioctl => crate::fs::syscall::sys_ioctl(fd(a[0]), a[1] as u32, a[2]).ret() as u64,
         Sys::IoprioGet => {
-            crate::task::syscall::sys_ioprio_get(a[0] as i32, a[1] as i32).ret() as u64
+            crate::block::ioprio::sys_ioprio_get(a[0] as i32, a[1] as i32).ret() as u64
         }
         Sys::IoprioSet => {
-            crate::task::syscall::sys_ioprio_set(a[0] as i32, a[1] as i32, a[2] as i32).ret() as u64
+            crate::block::ioprio::sys_ioprio_set(a[0] as i32, a[1] as i32, a[2] as i32).ret() as u64
         }
         Sys::IoUringEnter => crate::io::io_uring::sys_io_uring_enter(
             a[0] as u32,
@@ -752,8 +750,8 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
                 .ret() as u64
         }
         Sys::Membarrier => {
-            crate::task::membarrier::sys_membarrier(a[0] as i32, a[1] as u32, a[2] as i32).ret()
-                as u64
+            crate::task::sched::membarrier::sys_membarrier(a[0] as i32, a[1] as u32, a[2] as i32)
+                .ret() as u64
         }
         Sys::MemfdCreate => {
             crate::mm::memfd::sys_memfd_create(UserPtr::new(a[0]), a[1] as u32).ret() as u64
@@ -887,14 +885,14 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
                 .ret() as u64
         }
         Sys::PerfEventOpen => KernelError::OperationNotSupported.sysret() as u64,
-        Sys::Personality => crate::task::syscall::sys_personality(a[0] as u32).ret() as u64,
+        Sys::Personality => crate::task::prctl::sys_personality(a[0] as u32).ret() as u64,
         Sys::PidfdGetfd => {
-            crate::task::syscall::sys_pidfd_getfd(fd(a[0]), fd(a[1]), a[2] as u32).ret() as u64
+            crate::task::pidfd::sys_pidfd_getfd(fd(a[0]), fd(a[1]), a[2] as u32).ret() as u64
         }
         Sys::PidfdOpen => {
-            crate::task::syscall::sys_pidfd_open(i64::from(a[0] as i32), a[1] as u32).ret() as u64
+            crate::task::pidfd::sys_pidfd_open(i64::from(a[0] as i32), a[1] as u32).ret() as u64
         }
-        Sys::PidfdSendSignal => crate::task::syscall::sys_pidfd_send_signal(
+        Sys::PidfdSendSignal => crate::task::pidfd::sys_pidfd_send_signal(
             fd(a[0]),
             a[1] as i32,
             UserPtr::new(a[2]),
@@ -915,7 +913,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::Prctl => {
-            crate::task::syscall::sys_prctl(a[0] as i32, a[1], a[2], a[3], a[4]).ret() as u64
+            crate::task::prctl::sys_prctl(a[0] as i32, a[1], a[2], a[3], a[4]).ret() as u64
         }
         Sys::Pread64 => {
             crate::fs::syscall::sys_pread64(fd(a[0]), UserPtr::new(a[1]), a[2], a[3] as i64).ret()
@@ -1091,48 +1089,51 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             UserPtr::new(a[3]),
         )
         .ret() as u64,
-        Sys::SchedGetaffinity => crate::task::syscall::sys_sched_getaffinity(
+        Sys::SchedGetaffinity => crate::task::sched::schedsys::sys_sched_getaffinity(
             i64::from(a[0] as i32),
             u64::from(a[1] as u32),
             UserPtr::new(a[2]),
         )
         .ret() as u64,
-        Sys::SchedGetparam => {
-            crate::task::syscall::sys_sched_getparam(i64::from(a[0] as i32), UserPtr::new(a[1]))
-                .ret() as u64
-        }
-        Sys::SchedGetscheduler => {
-            crate::task::syscall::sys_sched_getscheduler(i64::from(a[0] as i32)).ret() as u64
-        }
-        Sys::SchedGetPriorityMax => {
-            crate::task::syscall::sys_sched_get_priority_max(a[0] as i32).ret() as u64
-        }
-        Sys::SchedGetPriorityMin => {
-            crate::task::syscall::sys_sched_get_priority_min(a[0] as i32).ret() as u64
-        }
-        Sys::SchedRrGetInterval => crate::task::syscall::sys_sched_rr_get_interval(
+        Sys::SchedGetparam => crate::task::sched::schedsys::sys_sched_getparam(
             i64::from(a[0] as i32),
             UserPtr::new(a[1]),
         )
         .ret() as u64,
-        Sys::SchedSetaffinity => crate::task::syscall::sys_sched_setaffinity(
+        Sys::SchedGetscheduler => {
+            crate::task::sched::schedsys::sys_sched_getscheduler(i64::from(a[0] as i32)).ret()
+                as u64
+        }
+        Sys::SchedGetPriorityMax => {
+            crate::task::sched::schedsys::sys_sched_get_priority_max(a[0] as i32).ret() as u64
+        }
+        Sys::SchedGetPriorityMin => {
+            crate::task::sched::schedsys::sys_sched_get_priority_min(a[0] as i32).ret() as u64
+        }
+        Sys::SchedRrGetInterval => crate::task::sched::schedsys::sys_sched_rr_get_interval(
+            i64::from(a[0] as i32),
+            UserPtr::new(a[1]),
+        )
+        .ret() as u64,
+        Sys::SchedSetaffinity => crate::task::sched::schedsys::sys_sched_setaffinity(
             i64::from(a[0] as i32),
             u64::from(a[1] as u32),
             UserPtr::new(a[2]),
         )
         .ret() as u64,
-        Sys::SchedSetparam => {
-            crate::task::syscall::sys_sched_setparam(i64::from(a[0] as i32), UserPtr::new(a[1]))
-                .ret() as u64
-        }
-        Sys::SchedSetscheduler => crate::task::syscall::sys_sched_setscheduler(
+        Sys::SchedSetparam => crate::task::sched::schedsys::sys_sched_setparam(
+            i64::from(a[0] as i32),
+            UserPtr::new(a[1]),
+        )
+        .ret() as u64,
+        Sys::SchedSetscheduler => crate::task::sched::schedsys::sys_sched_setscheduler(
             i64::from(a[0] as i32),
             a[1] as i32,
             UserPtr::new(a[2]),
         )
         .ret() as u64,
         Sys::SchedYield => {
-            crate::task::syscall::sys_sched_yield();
+            crate::task::proc::sys_sched_yield();
             0
         }
         Sys::Seccomp => crate::seccomp::sys_seccomp(a[0], a[1], a[2]).ret() as u64,
@@ -1178,19 +1179,17 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             crate::ns::uts::sys_setdomainname(UserPtr::new(a[0]), a[1]).ret() as u64
         }
         Sys::Setfsgid => {
-            crate::task::syscall::sys_setfsgid(a[0] as u32, crate::task::percpu::current_cred())
-                as u64
+            crate::task::id::sys_setfsgid(a[0] as u32, crate::task::current::current_cred()) as u64
         }
         Sys::Setfsuid => {
-            crate::task::syscall::sys_setfsuid(a[0] as u32, crate::task::percpu::current_cred())
-                as u64
+            crate::task::id::sys_setfsuid(a[0] as u32, crate::task::current::current_cred()) as u64
         }
         Sys::Setgid => {
-            crate::task::syscall::sys_setgid(a[0] as u32, crate::task::percpu::current_cred()).ret()
+            crate::task::id::sys_setgid(a[0] as u32, crate::task::current::current_cred()).ret()
                 as u64
         }
         Sys::Setgroups => {
-            crate::task::syscall::sys_setgroups(a[0] as i32, UserPtr::new(a[1])).ret() as u64
+            crate::task::id::sys_setgroups(a[0] as i32, UserPtr::new(a[1])).ret() as u64
         }
         Sys::Sethostname => crate::ns::uts::sys_sethostname(UserPtr::new(a[0]), a[1]).ret() as u64,
         Sys::Setitimer => crate::time::posix_timer::sys_setitimer(
@@ -1253,47 +1252,47 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             a[3] as u32,
         )
         .ret() as u64,
-        Sys::Setpgid => crate::task::syscall::sys_setpgid(
+        Sys::Setpgid => crate::task::pgrp::sys_setpgid(
             a[0] as i32,
             a[1] as i32,
-            crate::task::percpu::current_pid(),
+            crate::task::current::current_pid(),
         )
         .ret() as u64,
         Sys::Setpriority => {
-            crate::task::syscall::sys_setpriority(a[0] as i32, a[1] as i32, a[2] as i32).ret()
-                as u64
+            crate::task::sched::schedsys::sys_setpriority(a[0] as i32, a[1] as i32, a[2] as i32)
+                .ret() as u64
         }
-        Sys::Setregid => crate::task::syscall::sys_setregid(
+        Sys::Setregid => crate::task::id::sys_setregid(
             a[0] as u32,
             a[1] as u32,
-            crate::task::percpu::current_cred(),
+            crate::task::current::current_cred(),
         )
         .ret() as u64,
-        Sys::Setresgid => crate::task::syscall::sys_setresgid(
+        Sys::Setresgid => crate::task::id::sys_setresgid(
             a[0] as u32,
             a[1] as u32,
             a[2] as u32,
-            crate::task::percpu::current_cred(),
+            crate::task::current::current_cred(),
         )
         .ret() as u64,
-        Sys::Setresuid => crate::task::syscall::sys_setresuid(
+        Sys::Setresuid => crate::task::id::sys_setresuid(
             a[0] as u32,
             a[1] as u32,
             a[2] as u32,
-            crate::task::percpu::current_cred(),
+            crate::task::current::current_cred(),
         )
         .ret() as u64,
-        Sys::Setreuid => crate::task::syscall::sys_setreuid(
+        Sys::Setreuid => crate::task::id::sys_setreuid(
             a[0] as u32,
             a[1] as u32,
-            crate::task::percpu::current_cred(),
+            crate::task::current::current_cred(),
         )
         .ret() as u64,
         Sys::Setrlimit => {
             crate::task::rlimit::sys_setrlimit(a[0] as u32, UserPtr::new(a[1])).ret() as u64
         }
         Sys::Setsid => {
-            crate::task::syscall::sys_setsid(crate::task::percpu::current_pid()).ret() as u64
+            crate::task::pgrp::sys_setsid(crate::task::current::current_pid()).ret() as u64
         }
         Sys::Setsockopt => crate::net::syscall::sys_setsockopt(
             a[0] as i32,
@@ -1308,7 +1307,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
                 .ret() as u64
         }
         Sys::Setuid => {
-            crate::task::syscall::sys_setuid(a[0] as u32, crate::task::percpu::current_cred()).ret()
+            crate::task::id::sys_setuid(a[0] as u32, crate::task::current::current_cred()).ret()
                 as u64
         }
         Sys::Setxattr => crate::fs::syscall::sys_setxattr(
@@ -1327,7 +1326,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             crate::task::futex::sys_set_robust_list(UserPtr::new(a[0]), a[1]).ret() as u64
         }
         Sys::SetTidAddress => {
-            crate::task::syscall::sys_set_tid_address(UserPtr::new(a[0])).ret() as u64
+            crate::task::proc::sys_set_tid_address(UserPtr::new(a[0])).ret() as u64
         }
         Sys::Shmat => crate::ipc::sys_shmat(a[0] as i32, a[1], a[2] as i32).ret() as u64,
         Sys::Shmctl => {
@@ -1389,10 +1388,9 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             crate::fs::syscall::sys_sync_file_range(fd(a[0]), a[1] as i64, a[2] as i64, a[3] as u32)
                 .ret() as u64
         }
-        Sys::Sysinfo => crate::task::syscall::sys_sysinfo(UserPtr::new(a[0])).ret() as u64,
+        Sys::Sysinfo => crate::task::rusage::sys_sysinfo(UserPtr::new(a[0])).ret() as u64,
         Sys::Syslog => {
-            crate::task::syscall::sys_syslog(a[0] as i32, UserPtr::new(a[1]), a[2] as i32).ret()
-                as u64
+            crate::kmsg::sys_syslog(a[0] as i32, UserPtr::new(a[1]), a[2] as i32).ret() as u64
         }
         Sys::Tee => {
             crate::fs::splice::sys_tee(fd(a[0]), fd(a[1]), a[2] as usize, a[3] as u32).ret() as u64
@@ -1438,7 +1436,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             UserPtr::new(a[3]),
         )
         .ret() as u64,
-        Sys::Times => crate::task::syscall::sys_times(UserPtr::new(a[0])).ret() as u64,
+        Sys::Times => crate::task::rusage::sys_times(UserPtr::new(a[0])).ret() as u64,
         Sys::Tkill => {
             crate::signal::syscall::sys_tkill(i64::from(a[0] as i32), a[1] as u32).ret() as u64
         }
@@ -1470,14 +1468,14 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             a[3] as u32,
         )
         .ret() as u64,
-        Sys::Wait4 => crate::task::syscall::sys_wait4(
+        Sys::Wait4 => crate::task::proc::sys_wait4(
             i64::from(a[0] as i32),
             UserPtr::new(a[1]),
             a[2] as i32,
             UserPtr::new(a[3]),
         )
         .ret() as u64,
-        Sys::Waitid => crate::task::syscall::sys_waitid(
+        Sys::Waitid => crate::task::proc::sys_waitid(
             a[0] as i32,
             a[1],
             UserPtr::new(a[2]),

@@ -259,7 +259,7 @@ pub fn setup_rt_frame(
     let restorer = if action.flags & sa_flags::SA_RESTORER != 0 {
         action.restorer
     } else {
-        let page = crate::task::percpu::current()
+        let page = crate::task::current::current()
             .mm()
             .map_or(0, |mm| mm.sigpage());
         if page == 0 {
@@ -476,7 +476,7 @@ pub fn sys_rt_sigreturn() -> crate::util::error::KernelResult<i64> {
     // The handler's live FP/SIMD registers are replaced (Linux
     // restore_sigframe: fpsimd_save_and_flush_current_state)
     super::fpsimd::save_and_flush_current_state();
-    let frame = crate::task::percpu::current_pt_regs();
+    let frame = crate::task::current::current_pt_regs();
     // A copy, written back once the whole context is restored
     let mut r = frame.get();
     let tf = &mut r;
@@ -518,7 +518,7 @@ pub fn sys_rt_sigreturn() -> crate::util::error::KernelResult<i64> {
     // "Always make any pending restarted system calls return -EINTR"
     crate::signal::restart::clear();
     // Restore blocked signal mask
-    crate::signal::with_task_signal_state(&crate::task::percpu::current(), |state| {
+    crate::signal::with_task_signal_state(&crate::task::current::current(), |state| {
         // SIGKILL/SIGSTOP can never be blocked, even via a crafted frame
         state.blocked = sigmask.blockable();
     });

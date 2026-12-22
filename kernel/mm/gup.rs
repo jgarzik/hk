@@ -323,7 +323,7 @@ fn needs_dirty_tracking(vma: &Vma) -> bool {
 /// with no readable VMA there
 pub fn user_page_phys(addr: u64) -> Result<u64, KernelError> {
     use super::huge_page::HUGE_PAGE_MASK;
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::BadAddress)?;
     let page = addr & !(PAGE_SIZE - 1);
@@ -532,7 +532,7 @@ pub fn pin_user(
     flags: u32,
     max: usize,
 ) -> Result<usize, KernelError> {
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::BadAddress)?;
     pin_user_range(out, &mm, addr, len, flags, max)

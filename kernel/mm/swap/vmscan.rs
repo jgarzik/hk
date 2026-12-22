@@ -118,7 +118,7 @@ fn shrink_folio_list_opts(pages: Vec<u64>, ignore_references: bool) -> usize {
 fn may_io() -> bool {
     #[cfg(not(test))]
     {
-        !crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC_NOIO)
+        !crate::task::current::current().has_flag(crate::task::pf::MEMALLOC_NOIO)
     }
     #[cfg(test)]
     true
@@ -528,7 +528,7 @@ pub fn start_kswapd() {
 fn kswapd_main() {
     // Mark as PF_MEMALLOC | PF_KSWAPD so kswapd's own allocations never
     // recurse into direct reclaim and can dip into reserves.
-    let cur = crate::task::percpu::current();
+    let cur = crate::task::current::current();
     cur.set_flag(crate::task::pf::MEMALLOC | crate::task::pf::KSWAPD);
 
     let mut highest = ZoneType::Normal;
@@ -566,7 +566,7 @@ fn balance_pgdat(highest: ZoneType) -> bool {
                 return true;
             }
             made_progress |= shrink_at_priority(priority, SWAP_CLUSTER_MAX, &sc) > 0;
-            crate::task::percpu::cond_resched();
+            crate::task::sched::cond_resched();
         }
         // If all inactive pages only had their initial accessed bits cleared
         // on the first pass (second-chance aging), run one more priority-0

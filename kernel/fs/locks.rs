@@ -78,7 +78,7 @@ impl FileLockCtx {
     pub fn wait_change(&self, g: u64) -> Result<(), KernelError> {
         // A pending signal ends the wait even when the locks already
         // changed: every pass of a lock retry loop can be interrupted
-        if crate::task::percpu::current().sigpending() {
+        if crate::task::current::current().sigpending() {
             return Err(KernelError::RestartSys);
         }
         self.wait

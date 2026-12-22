@@ -223,7 +223,7 @@ fn add_anon(phys: u64, area: &Area, addr: u64) {
 /// cannot race fork's copy, munmap or mprotect of the range (Linux:
 /// mmap_lock for read + the page table lock).
 pub fn handle_mm_fault(mm: &Mm, addr: u64, access: Access) -> Result<(), VmFault> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let had_pf = me.has_flag(crate::task::pf::IN_PAGEFAULT);
     if !had_pf {
         me.set_flag(crate::task::pf::IN_PAGEFAULT);
@@ -253,7 +253,7 @@ fn account_fault(ok: bool, major: bool) {
         count(Event::PgMajFault, 1);
     }
     if ok {
-        let me = crate::task::percpu::current();
+        let me = crate::task::current::current();
         let n = if major { &me.maj_flt } else { &me.min_flt };
         crate::sync::Sole::sole_add(n, 1);
     }
@@ -927,7 +927,7 @@ pub fn pagefault_out_of_memory() {
     use crate::mm::oom_kill::{OomResult, OomScope, out_of_memory};
     use crate::signal::SIGKILL;
 
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let memcg_oom = me.has_flag(crate::task::pf::MEMCG_OOM);
     if memcg_oom {
         me.clear_flag(crate::task::pf::MEMCG_OOM);

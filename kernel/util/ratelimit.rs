@@ -12,7 +12,7 @@
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use crate::sync::IrqSpinlock;
-use crate::task::percpu::{TICK_MS, get_ticks};
+use crate::task::sched::{TICK_MS, get_ticks};
 
 /// Ticks per second (Linux HZ)
 const HZ: u64 = 1000 / TICK_MS;

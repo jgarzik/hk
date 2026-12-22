@@ -101,11 +101,11 @@ impl PosixClock {
     /// 1, coarse clocks a tick, CPU clocks 1 for SCHED else a tick)
     pub fn res_ns(self) -> u64 {
         match self {
-            Self::RealtimeCoarse | Self::MonotonicCoarse => crate::task::percpu::TICK_NS,
+            Self::RealtimeCoarse | Self::MonotonicCoarse => crate::task::sched::TICK_NS,
             Self::Cpu {
                 which: CPUCLOCK_PROF | CPUCLOCK_VIRT,
                 ..
-            } => crate::task::percpu::TICK_NS,
+            } => crate::task::sched::TICK_NS,
             _ => 1,
         }
     }
@@ -114,7 +114,7 @@ impl PosixClock {
     /// not exist or may not be read (EINVAL)
     pub fn now_ns(self) -> Result<i128, KernelError> {
         let read = |c| TIMEKEEPER.read(c, TIMEKEEPER.get_read_cycles()).to_nanos();
-        let coarse = |ns: i128| ns - ns.rem_euclid(i128::from(crate::task::percpu::TICK_NS));
+        let coarse = |ns: i128| ns - ns.rem_euclid(i128::from(crate::task::sched::TICK_NS));
         Ok(match self {
             Self::Realtime | Self::RealtimeAlarm => read(ClockId::Realtime),
             Self::Monotonic | Self::MonotonicRaw | Self::Boottime | Self::BoottimeAlarm => {
@@ -159,11 +159,11 @@ pub fn tai_offset_ns() -> i128 {
 /// only for a thread group leader, or (`gettime`: clock_gettime) the
 /// caller's own tid
 fn cpu_clock_ns(pid: u64, thread: bool, which: u8, gettime: bool) -> Result<u64, KernelError> {
-    use crate::task::percpu;
+    use crate::task::current;
     use crate::task::tasklist;
     use crate::time::cpu_timer::{Sample, cpu_clock_sample, group_sample};
     let pid = clock_pid(pid).ok_or(KernelError::InvalidArgument)?;
-    let me = percpu::current_tid();
+    let me = current::current_tid();
     let sample = Sample::of(which);
     if thread {
         let tid = if pid == 0 {
@@ -176,7 +176,7 @@ fn cpu_clock_ns(pid: u64, thread: bool, which: u8, gettime: bool) -> Result<u64,
         let g = crate::sync::rcu::read_lock();
         let t = tasklist::pid_ns_task(tid, &crate::ns::INIT_PID_NS, &g)
             .ok_or(KernelError::InvalidArgument)?;
-        if t.pid != percpu::current_pid() {
+        if t.pid != current::current_pid() {
             return Err(KernelError::InvalidArgument);
         }
         return Ok(cpu_clock_sample(t, sample));
@@ -184,7 +184,7 @@ fn cpu_clock_ns(pid: u64, thread: bool, which: u8, gettime: bool) -> Result<u64,
     // Linux pid_for_clock (gettime): pid 0, or the caller's own tid from
     // any thread, is its process
     let (tgid, sig) = if pid == 0 || (gettime && pid == me) {
-        (percpu::current_pid(), crate::signal::current_signal())
+        (current::current_pid(), crate::signal::current_signal())
     } else {
         // A group leader's, found under RCU (Linux pid_for_clock:
         // find_task_by_vpid, has_group_leader_pid)
@@ -201,7 +201,7 @@ fn cpu_clock_ns(pid: u64, thread: bool, which: u8, gettime: bool) -> Result<u64,
         Some(sig) => group_sample(&sig, tgid),
         None => {
             let table = tasklist::TASKLIST.read();
-            crate::task::cputime::thread_group_cputime(&table, tgid)
+            crate::task::sched::cputime::thread_group_cputime(&table, tgid)
         }
     };
     Ok(sample.pick(&c))
@@ -360,7 +360,7 @@ pub fn sys_clock_nanosleep(
             req_ns
         };
         // Absolute sleeps are restarted unchanged; no remaining time
-        crate::task::percpu::sleep_until(deadline, base, true)
+        crate::task::sched::sleep_until(deadline, base, true)
             .map_err(|_| KernelError::RestartNoHand)
     } else {
         let now = crate::time::monotonic_ns();
@@ -387,7 +387,7 @@ pub fn sys_clock_getres(clockid: i32, res: UserPtr<LinuxTimespec>) -> KernelResu
 /// -ERESTART_RESTARTBLOCK: -EINTR once a handler runs, else the sleep
 /// goes on to the same deadline (Linux hrtimer_nanosleep).
 pub fn do_nanosleep(deadline: u64, rem: UserPtr<LinuxTimespec>) -> KernelResult<()> {
-    let Err(left) = crate::task::percpu::sleep_until_ns(deadline, true) else {
+    let Err(left) = crate::task::sched::sleep_until_ns(deadline, true) else {
         return Ok(());
     };
     if !rem.is_null() {
@@ -458,7 +458,6 @@ pub fn sys_settimeofday(tv: UserPtr<Timeval>, tz: UserPtr<Timezone>) -> KernelRe
 // Timerfd syscalls
 // =============================================================================
 
-use crate::io::eventfd::{create_eventfd, efd_flags};
 use crate::io::pipe::FD_CLOEXEC;
 use crate::time::timerfd::{ITimerSpec, create_timerfd, get_timerfd, tfd_flags, tfd_timer_flags};
 
@@ -523,20 +522,6 @@ pub fn sys_timerfd_gettime(
     let file = crate::fs::io::fget(fd)?;
     let timerfd = get_timerfd(&file).ok_or(KernelError::BadFd)?;
     Ok(curr_value.write(&timerfd.gettime())?)
-}
-
-// ============================================================================
-// eventfd syscalls
-// ============================================================================
-
-/// eventfd2(initval, flags): the new descriptor
-pub fn sys_eventfd2(initval: u32, flags: i32) -> KernelResult<crate::task::Fd> {
-    let valid_flags = efd_flags::EFD_CLOEXEC | efd_flags::EFD_NONBLOCK | efd_flags::EFD_SEMAPHORE;
-    if flags & !valid_flags != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    let file = create_eventfd(u64::from(initval), flags)?;
-    crate::fs::io::fd_install(file, cloexec(flags & efd_flags::EFD_CLOEXEC != 0))
 }
 
 // ============================================================================
@@ -904,7 +889,7 @@ mod clock_tests {
         assert_eq!(PosixClock::MonotonicRaw.timer_base(), None);
         assert_eq!(
             PosixClock::RealtimeCoarse.res_ns(),
-            crate::task::percpu::TICK_NS
+            crate::task::sched::TICK_NS
         );
         assert_eq!(PosixClock::Monotonic.res_ns(), 1);
     }

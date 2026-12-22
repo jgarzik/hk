@@ -61,7 +61,7 @@ fn should_fail_ex() -> bool {
     if cfg!(test) || crate::cpu::try_this_id().is_none() || crate::sync::in_interrupt() {
         return false;
     }
-    let t = crate::task::percpu::current();
+    let t = crate::task::current::current();
     let n = t.fail_nth.load(Relaxed);
     if n == 0 {
         return false;

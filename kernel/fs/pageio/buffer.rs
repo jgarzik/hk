@@ -1194,7 +1194,7 @@ fn getblk_slow(bdev: &Arc<BlockDevice>, block: u64, size: usize) -> Result<BhRef
         }
         // Old buffers of another size not freed yet: let their holder
         // run (hk's kernel is not preemptive)
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
 }
 
@@ -1220,7 +1220,7 @@ fn find_get_block_slow(bdev: &BlockDevice, block: u64, atomic: bool) -> Option<B
 fn ring_find(bdev: &BlockDevice, inode: &Inode, head: &BufferHead, block: u64) -> Option<BhRef> {
     /// Linux last_warned: once a second, no suppressed-count report
     static LAST_WARNED: crate::util::ratelimit::RatelimitState =
-        crate::util::ratelimit::RatelimitState::new(1000 / crate::task::percpu::TICK_MS, 1)
+        crate::util::ratelimit::RatelimitState::new(1000 / crate::task::sched::TICK_MS, 1)
             .msg_on_release();
     let mut all_mapped = true;
     for bh in ring(head) {
@@ -1603,7 +1603,7 @@ pub fn clean_bdev_aliases(bdev: &BlockDevice, block: u64, len: u64) {
         }
         drop(folio);
         index = i + 1;
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
 }
 

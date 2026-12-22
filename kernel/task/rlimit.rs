@@ -19,7 +19,7 @@
 
 use crate::signal::get_task_signal_struct;
 use crate::task::Task;
-use crate::task::percpu::{current, current_cred};
+use crate::task::current::{current, current_cred};
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 

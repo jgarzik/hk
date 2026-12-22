@@ -5,7 +5,7 @@
 //! path and everything below it (syscall return value, signal frames,
 //! restarts), the task's own syscalls (rt_sigreturn, clone reading it),
 //! and a tracer, which writes it while the task sits in a ptrace stop
-//! (`task::percpu::task_pt_regs`). A `&mut PtRegs` held across any call
+//! (`task::current::task_pt_regs`). A `&mut PtRegs` held across any call
 //! that may stop or sleep would let the compiler assume none of those
 //! writes happen, so the frame is never borrowed that way: code holds a
 //! shared `&Frame` (an `UnsafeCell`, so no `noalias`) and reads or writes

@@ -16,7 +16,7 @@ use crate::signal::{
     dequeue_signal, get_task_sighand, kill_pgrp, proc_target, send_group_signal, send_sig_info,
     si_code, ss_flags, with_task_signal_state,
 };
-use crate::task::percpu::{current, current_tid, get_all_pids};
+use crate::task::current::{current, current_tid, get_all_pids};
 use crate::task::tasklist::TaskRef;
 use crate::time::time_syscall::LinuxTimespec;
 use crate::uaccess::UserPtr;
@@ -206,8 +206,8 @@ pub(crate) struct Sender {
 impl Sender {
     pub(crate) fn current() -> Self {
         Self {
-            tgid: crate::task::percpu::current_pid(),
-            sid: crate::task::percpu::current_sid(),
+            tgid: crate::task::current::current_pid(),
+            sid: crate::task::current::current_sid(),
             cred: crate::task::current_cred(),
         }
     }
@@ -300,7 +300,7 @@ fn user_thread_send(
 /// What tkill and tgkill send: SI_TKILL from the caller's process and
 /// real uid (Linux prepare_kill_siginfo, PIDTYPE_PID)
 fn tkill_info(sig: Signal) -> SendInfo {
-    let pid = crate::task::pid::vnr(crate::task::percpu::current_pid()) as i32;
+    let pid = crate::task::pid::vnr(crate::task::current::current_pid()) as i32;
     let uid = crate::task::current_cred().uid;
     SendInfo::Info(SigInfo::kill(sig, si_code::SI_TKILL, pid, uid))
 }
@@ -438,7 +438,7 @@ pub fn sys_rt_sigsuspend(mask: UserPtr<u64>, sigsetsize: u64) -> KernelResult<()
 
 /// Sleep interruptibly until a signal is deliverable
 fn wait_for_signal() {
-    use crate::task::percpu::{SleepState, schedule, set_current_state};
+    use crate::task::sched::{SleepState, schedule, set_current_state};
     loop {
         set_current_state(SleepState::Interruptible);
         if crate::sync::waitqueue::signal_pending() {
@@ -536,7 +536,7 @@ pub fn sys_rt_sigtimedwait(
 /// Sleep interruptibly until a signal is deliverable or the
 /// CLOCK_MONOTONIC `deadline` (ns) passes
 fn sleep_until_signal(deadline: Option<u64>) {
-    use crate::task::percpu::{SleepState, set_current_state};
+    use crate::task::sched::{SleepState, set_current_state};
     use crate::time::hrtimer::{HrClock, schedule_hrtimeout};
     loop {
         set_current_state(SleepState::Interruptible);
@@ -555,7 +555,7 @@ fn sleep_until_signal(deadline: Option<u64>) {
 /// either pointer may be NULL
 pub fn sys_sigaltstack(ss: UserPtr<UserStack>, oss: UserPtr<UserStack>) -> KernelResult<()> {
     // Get current user stack pointer to check if on signal stack
-    let user_sp = crate::task::percpu::current_pt_regs().sp();
+    let user_sp = crate::task::current::current_pt_regs().sp();
     // Read the new stack before locking the signal state (Linux
     // copy_from_user, then do_sigaltstack, then copy_to_user)
     let new = if ss.is_null() { None } else { Some(ss.read()?) };

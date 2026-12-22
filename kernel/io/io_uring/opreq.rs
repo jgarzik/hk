@@ -19,7 +19,7 @@ use super::tctx::Tctx;
 use crate::fs::FileRef;
 use crate::fs::file::RwFlags;
 use crate::fs::iov::IoVec;
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::task::{Cred, override_creds};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kmem::KVec;

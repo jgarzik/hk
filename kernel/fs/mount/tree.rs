@@ -807,7 +807,7 @@ pub fn do_move(old: &Path, mp: &Path) -> Result<(), KernelError> {
 /// `put_old`, reachable from `new`. Every task rooted or standing at
 /// the old root follows (chroot_fs_refs).
 pub fn do_pivot_root(new: &Path, put_old: &Path) -> Result<(), KernelError> {
-    let root = crate::task::percpu::current_fs()
+    let root = crate::task::current::current_fs()
         .ok_or(KernelError::InvalidArgument)?
         .get_root();
     let mut l = lock_mount(put_old)?;

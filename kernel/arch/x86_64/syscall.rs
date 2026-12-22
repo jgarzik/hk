@@ -850,15 +850,15 @@ pub fn x86_64_syscall_dispatch(
         )
         .ret() as u64,
         // eventfd2 without flags
-        SYS_EVENTFD => crate::time::time_syscall::sys_eventfd2(args[0] as u32, 0).ret() as u64,
-        SYS_FORK => crate::task::syscall::sys_fork().ret() as u64,
+        SYS_EVENTFD => crate::io::eventfd::sys_eventfd2(args[0] as u32, 0).ret() as u64,
+        SYS_FORK => crate::task::proc::sys_fork().ret() as u64,
         SYS_GETDENTS => crate::fs::syscall::sys_getdents(
             crate::task::Fd::from_raw(args[0] as i32),
             UserPtr::new(args[1]),
             args[2],
         )
         .ret() as u64,
-        SYS_GETPGRP => crate::task::syscall::sys_getpgid(0).ret() as u64,
+        SYS_GETPGRP => crate::task::pgrp::sys_getpgid(0).ret() as u64,
         SYS_INOTIFY_INIT => crate::io::inotify::sys_inotify_init().ret() as u64,
         SYS_IOPERM => super::process::sys_ioperm(args[0], args[1], args[2] as i32).ret() as u64,
         SYS_IOPL => super::process::sys_iopl(args[0] as u32).ret() as u64,
@@ -923,7 +923,7 @@ pub fn x86_64_syscall_dispatch(
         }
         SYS_UTIMES => crate::fs::syscall::sys_utimes(UserPtr::new(args[0]), UserPtr::new(args[1]))
             .ret() as u64,
-        SYS_VFORK => crate::task::syscall::sys_vfork().ret() as u64,
+        SYS_VFORK => crate::task::proc::sys_vfork().ret() as u64,
         _ => match sys_of(num) {
             Some(s) => crate::syscall::dispatch(s, args),
             None => {

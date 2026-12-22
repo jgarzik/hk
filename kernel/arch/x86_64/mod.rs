@@ -91,7 +91,7 @@ impl CpuOps for X86_64Arch {
 /// The user (or interrupted kernel) registers of an entry (Linux struct
 /// pt_regs, exact layout: `user_regs_struct` starts with it). Every
 /// entry builds one (entry.rs); for an entry from user mode it is at
-/// the top of the task's kernel stack (`task::percpu::current_pt_regs`).
+/// the top of the task's kernel stack (`task::current::current_pt_regs`).
 #[derive(Debug, Clone, Default)]
 #[repr(C)]
 pub struct PtRegs {

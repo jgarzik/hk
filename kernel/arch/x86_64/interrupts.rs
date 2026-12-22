@@ -585,7 +585,7 @@ fn handle_exception(uframe: &UserFrame, vector: u64) {
             rip,
             rsp,
             cr2,
-            crate::task::percpu::current_tid()
+            crate::task::current::current_tid()
         );
     }
 
@@ -605,7 +605,7 @@ fn die(frame: &PtRegs, vector: u8, error_code: u64, cr2: u64) -> ! {
         vector,
         error_code,
         cpu,
-        crate::task::percpu::current_tid()
+        crate::task::current::current_tid()
     );
     printkln!(
         "RIP: {:#018x} CS: {:#x} RFLAGS: {:#x}",
@@ -869,7 +869,7 @@ fn handle_lapic_timer() {
     // Track interrupt nesting depth
     let Some(percpu) = super::percpu::try_current_cpu() else {
         // Per-CPU not set up yet: re-arm the one-shot timer, EOI
-        lapic::set_next_event(crate::task::percpu::TICK_NS);
+        lapic::set_next_event(crate::task::sched::TICK_NS);
         lapic::eoi();
         return;
     };

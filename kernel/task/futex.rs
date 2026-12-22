@@ -43,7 +43,7 @@ use crate::signal::restart::{RestartBlock, set_restart};
 use crate::sync::Spinlock;
 use crate::task::Task;
 use crate::task::Tid;
-use crate::task::wake_q::WakeQ;
+use crate::task::sched::wake_q::WakeQ;
 use crate::time::time_syscall::LinuxTimespec;
 use crate::uaccess::{UserPtr, get_user};
 use crate::util::error::{KernelError, KernelResult};
@@ -195,7 +195,7 @@ impl FutexQ {
         Self {
             link: Link::new(),
             key: UnsafeCell::new(key),
-            task: &raw const *crate::task::percpu::current(),
+            task: &raw const *crate::task::current::current(),
             bitset,
             lock_ptr: AtomicPtr::new(core::ptr::null_mut()),
             _pin: PhantomPinned,
@@ -303,7 +303,7 @@ fn futex_clock_ns(realtime: bool) -> u64 {
 /// Sleep interruptibly until `queued()` turns false (a waker dequeued us),
 /// a signal arrives, or `deadline_ns` (on the given clock) passes
 fn futex_sleep<F: Fn() -> bool>(queued: F, deadline_ns: Option<u64>, realtime: bool) -> FutexSleep {
-    use crate::task::percpu::{SleepState, set_current_state};
+    use crate::task::sched::{SleepState, set_current_state};
     use crate::time::hrtimer::{HrClock, schedule_hrtimeout};
     let clock = if realtime {
         HrClock::Realtime
@@ -831,7 +831,7 @@ pub fn sys_set_robust_list(head: UserPtr<RobustListHead>, len: u64) -> KernelRes
         return Err(KernelError::InvalidArgument);
     }
 
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
 
     let mut table = TASKLIST.write();
     if let Some(mut task) = table.view_mut(&me) {
@@ -854,7 +854,7 @@ pub fn sys_get_robust_list(
     head_ptr: UserPtr<u64>,
     len_ptr: UserPtr<u64>,
 ) -> KernelResult<()> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     // Only the caller itself for now: pid 0 or its own number
     if pid != 0 && pid as Tid != u64::from(crate::task::pid::vnr(me.tid())) {
         return Err(KernelError::NoProcess);
@@ -968,7 +968,7 @@ fn handle_futex_death(entry: u64, futex_offset: i64, tid: Tid, pi: bool, pending
         match crate::uaccess::cmpxchg_user_u32(futex_addr, uval, mval) {
             Ok(nval) if nval == uval => break uval,
             Ok(_) => {}
-            Err(crate::uaccess::UaccessError::Again) => crate::task::percpu::cond_resched(),
+            Err(crate::uaccess::UaccessError::Again) => crate::task::sched::cond_resched(),
             Err(_) => return,
         }
     };
@@ -1241,7 +1241,7 @@ fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
 /// only by a home node, which hk does not keep
 fn futex_mpol(uaddr: u64) -> KernelResult<u32> {
     use crate::mm::mempolicy::MPOL_PREFERRED;
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::BadAddress)?;
     let map = mm.mmap_read();

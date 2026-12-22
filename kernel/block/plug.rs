@@ -33,7 +33,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::Ordering;
 
 use super::blkdev::{Bio, BioFlags, BioList, BioOp, RequestQueue};
-use crate::task::percpu::current;
+use crate::task::current::current;
 
 /// Requests a plug holds before it goes out (Linux BLK_MAX_REQUEST_COUNT,
 /// twice that for bios to several queues)

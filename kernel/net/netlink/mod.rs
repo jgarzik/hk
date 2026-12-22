@@ -721,7 +721,7 @@ impl NlSock {
                 return r;
             }
         };
-        let mut id = crate::task::pid::vnr(crate::task::percpu::current_pid());
+        let mut id = crate::task::pid::vnr(crate::task::current::current_pid());
         if id == 0 {
             id = next_rover();
         }

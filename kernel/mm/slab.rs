@@ -618,7 +618,7 @@ pub(crate) fn heap_gfp() -> Gfp {
     {
         use crate::arch::{CurrentArch, PerCpuOps};
         let irq = CurrentArch::interrupt_depth() > 0;
-        if !irq && crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC) {
+        if !irq && crate::task::current::current().has_flag(crate::task::pf::MEMALLOC) {
             return Gfp::ATOMIC;
         }
         if let Some(g) = crate::util::kalloc::named_gfp() {

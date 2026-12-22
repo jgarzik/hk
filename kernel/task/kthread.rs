@@ -30,9 +30,10 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::sync::waitqueue::WaitQueue;
-use crate::task::percpu::{
-    SleepState, WakeMode, cpu_has_scheduler, create_kthread_task, current_tid, schedule,
-    set_current_state, try_to_wake_up,
+use crate::task::current::current_tid;
+use crate::task::sched::{
+    SleepState, WakeMode, cpu_has_scheduler, create_kthread_task, schedule, set_current_state,
+    try_to_wake_up,
 };
 use crate::task::tasklist::TaskRef;
 use crate::task::{KthreadClass, Tid};
@@ -69,7 +70,7 @@ static NEXT_CPU: AtomicU32 = AtomicU32::new(0);
 
 /// Control block of the current task, if it is a kthread
 pub fn current_kthread() -> Option<Arc<KThread>> {
-    crate::task::percpu::current().kthread.lock().clone()
+    crate::task::current::current().kthread.lock().clone()
 }
 
 /// Create and start a kernel thread running `func`.
@@ -153,7 +154,7 @@ extern "C" fn kthread_entry() -> ! {
 fn kthread_exit() -> ! {
     let tid = current_tid();
     // Its control block goes (others hold their own references)
-    let k = crate::task::percpu::current().kthread.lock().take();
+    let k = crate::task::current::current().kthread.lock().take();
     drop(k);
     // Dropped after TASKLIST (nothing is released under it)
     let me = crate::task::tasklist::TASKLIST.write().remove(tid);

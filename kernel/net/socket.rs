@@ -390,7 +390,8 @@ pub fn sock_sendmsg(
 ) -> Result<usize, KernelError> {
     let r = s.sendmsg(m, flags);
     if r == Err(KernelError::BrokenPipe) && flags & MSG_NOSIGNAL == 0 && s.sigpipe() {
-        let _ = crate::signal::send_signal(&crate::task::percpu::current(), crate::signal::SIGPIPE);
+        let _ =
+            crate::signal::send_signal(&crate::task::current::current(), crate::signal::SIGPIPE);
     }
     r
 }

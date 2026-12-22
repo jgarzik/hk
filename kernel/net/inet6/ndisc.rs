@@ -828,7 +828,7 @@ fn schedule_rs_retry(dev_weak: alloc::sync::Weak<NetDevice>, remaining: u32) {
             }
         }
     }))) {
-        SYSTEM_WQ.queue_delayed_work(w, crate::task::percpu::ms_to_ticks(interval_ms));
+        SYSTEM_WQ.queue_delayed_work(w, crate::task::sched::ms_to_ticks(interval_ms));
     }
 }
 
@@ -883,7 +883,7 @@ pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr
         }
     })));
     if let Ok(w) = work {
-        SYSTEM_WQ.queue_delayed_work(w, crate::task::percpu::ms_to_ticks(retrans_ms));
+        SYSTEM_WQ.queue_delayed_work(w, crate::task::sched::ms_to_ticks(retrans_ms));
     } else {
         ifa.clear_flag(IFA_F_TENTATIVE);
         dad_completed(net, dev, ifa);

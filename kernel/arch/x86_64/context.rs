@@ -153,7 +153,7 @@ extern "C" fn kernel_thread_start() {
 extern "C" fn finish_context_switch() {
     // Release the scheduler lock that was held during context switch
     // The guard is on the old task's stack.
-    crate::task::percpu::finish_context_switch();
+    crate::task::sched::finish_context_switch();
 }
 
 /// Called when a kernel thread returns (should not normally happen)
@@ -197,12 +197,12 @@ pub extern "C" fn clone_child_entry() -> ! {
 /// syscall), the work of a syscall's return; returns the child's
 /// pt_regs, with interrupts off
 extern "C" fn ret_from_fork(fpu: *const FpuArea) -> *mut super::PtRegs {
-    crate::task::percpu::finish_context_switch();
+    crate::task::sched::finish_context_switch();
     // SAFETY: the area the parent saved (fpu::save_for_clone_child)
     unsafe { fpu::restore_raw(fpu) };
     super::interrupts::enable();
-    crate::task::percpu::write_child_tid_if_needed();
-    let regs = crate::task::percpu::current_pt_regs();
+    crate::task::sched::write_child_tid_if_needed();
+    let regs = crate::task::current::current_pt_regs();
     crate::entry::syscall_exit_to_user_mode(regs);
     regs.as_ptr()
 }

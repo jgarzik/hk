@@ -494,7 +494,7 @@ fn check_xstate_in_sigframe(buf: u64) -> Option<(u64, bool)> {
 /// Returns the value that should be in RAX (usually -EINTR for interrupted syscall),
 /// or error code if restore fails.
 pub fn sys_rt_sigreturn() -> crate::util::error::KernelResult<i64> {
-    let frame = crate::task::percpu::current_pt_regs();
+    let frame = crate::task::current::current_pt_regs();
     // A copy, written back once the whole context is restored
     let mut r = frame.get();
     let regs = &mut r;
@@ -529,7 +529,7 @@ pub fn sys_rt_sigreturn() -> crate::util::error::KernelResult<i64> {
     // "Always make any pending restarted system calls return -EINTR"
     crate::signal::restart::clear();
     // Restore blocked signal mask
-    crate::signal::with_task_signal_state(&crate::task::percpu::current(), |state| {
+    crate::signal::with_task_signal_state(&crate::task::current::current(), |state| {
         // SIGKILL/SIGSTOP can never be blocked, even via a crafted frame
         state.blocked = uc.uc_sigmask.blockable();
     });

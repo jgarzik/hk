@@ -2090,7 +2090,7 @@ fn shrink_dcache_lru(budget: usize, may_io: bool) -> usize {
             }
         }
         #[cfg(not(test))]
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
     freed
 }

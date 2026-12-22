@@ -876,7 +876,7 @@ fn generic_swapfile_activate(
     let mut ext = Vec::new();
     let (mut probe_block, mut page_no) = (0, 0);
     'probe: while probe_block + blocks_per_page <= last_block && page_no < max {
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
         let first_block = swap_bmap(inode, probe_block)?;
         // It must be PAGE_SIZE aligned on-disk
         if first_block & (blocks_per_page - 1) != 0 {

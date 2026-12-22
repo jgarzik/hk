@@ -39,7 +39,7 @@ struct NsSet {
 /// The caller's fs context is shared with another task (Linux
 /// current->fs->users != 1)
 fn fs_shared() -> bool {
-    crate::task::percpu::current_fs()
+    crate::task::current::current_fs()
         .is_some_and(|fs| fs.users.load(core::sync::atomic::Ordering::SeqCst) != 1)
 }
 
@@ -71,9 +71,9 @@ impl NsSet {
         let fs = if flags & CLONE_NEWNS == 0 {
             None
         } else if flags == CLONE_NEWNS {
-            crate::task::percpu::current_fs()
+            crate::task::current::current_fs()
         } else {
-            crate::task::percpu::current_fs()
+            crate::task::current::current_fs()
                 .map(|f| f.copy())
                 .transpose()?
         };
@@ -200,7 +200,7 @@ impl NsSet {
         let me = current();
         if self.flags & CLONE_NEWNS != 0
             && self.flags & !CLONE_NEWNS != 0
-            && let (Some(tmp), Some(fs)) = (&self.fs, crate::task::percpu::current_fs())
+            && let (Some(tmp), Some(fs)) = (&self.fs, crate::task::current::current_fs())
         {
             fs.set_root(tmp.get_root());
             fs.set_pwd(tmp.get_pwd());

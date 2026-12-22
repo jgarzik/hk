@@ -31,7 +31,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Lazy;
 
-use crate::task::percpu;
+use crate::task::current;
 
 /// The uid an id with no mapping shows as (Linux overflowuid)
 pub const OVERFLOWUID: u32 = 65534;
@@ -322,7 +322,7 @@ impl UserNamespace {
         }
 
         // Get creator's credentials
-        let cred = percpu::current_cred();
+        let cred = current::current_cred();
         let nodes = super::tree::Nodes::new()?;
         let inum = super::inum::Inum::alloc()?;
 
@@ -448,7 +448,7 @@ impl UserNamespace {
             ext.lower_first = klower;
         }
 
-        let cred = percpu::current_cred();
+        let cred = current::current_cred();
         let cap = if is_gid {
             crate::task::CAP_SETGID
         } else {

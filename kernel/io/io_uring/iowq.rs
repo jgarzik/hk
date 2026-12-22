@@ -43,7 +43,7 @@ use super::opreq::{OpReq, run_chain};
 use super::rw::Req;
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::task::task_work::{TaskWork, WorkHead, task_work_run};
 use crate::task::tasklist::{TaskRef, task_ref};
 use crate::util::error::{KernelError, KernelResult};
@@ -297,7 +297,7 @@ impl IoWq {
                     q.want = true;
                 }
                 let n = self.retries.fetch_add(1, Ordering::Relaxed) + 1;
-                let ticks = crate::task::percpu::ms_to_ticks(u64::from(n) * 5).max(1);
+                let ticks = crate::task::sched::ms_to_ticks(u64::from(n) * 5).max(1);
                 crate::task::workqueue::SYSTEM_WQ.queue_delayed_work(self.retry.clone(), ticks);
                 return;
             }
@@ -346,7 +346,7 @@ impl IoWq {
         }
         // Collect tasks onto a WakeQ under leaf `self.workers` and wake
         // after releasing `self.workers` (preserves leaf discipline).
-        let mut wq = crate::task::wake_q::WakeQ::new();
+        let mut wq = crate::task::sched::wake_q::WakeQ::new();
         {
             let workers = self.workers.lock();
             for w in workers.iter() {
@@ -441,7 +441,7 @@ fn work_loop(wq: &IoWq, i: usize) -> bool {
             continue;
         }
         a.q.lock().idle += 1;
-        let ticks = crate::task::percpu::ms_to_ticks(IDLE_MS);
+        let ticks = crate::task::sched::ms_to_ticks(IDLE_MS);
         let left = a.wait.wait_event_interruptible_timeout(
             || {
                 !a.q.lock().list.is_empty()

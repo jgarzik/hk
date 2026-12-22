@@ -922,10 +922,10 @@ impl Checker<'_> {
                 // Linux do_check: a long check can be interrupted, and
                 // lets other tasks run
                 if steps.is_multiple_of(1024) {
-                    if crate::task::percpu::current().sigpending() {
+                    if crate::task::current::current().sigpending() {
                         return Err(KernelError::WouldBlock);
                     }
-                    crate::task::percpu::cond_resched();
+                    crate::task::sched::cond_resched();
                 }
                 if self.prune(pc, &st)? {
                     break;

@@ -75,7 +75,7 @@ fn get_notif_sizes(to: UserPtr<[u16; 3]>) -> KernelResult<()> {
 
 /// Enable STRICT seccomp mode
 fn set_seccomp_strict() -> KernelResult<()> {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
 
     {
         let mut table = TASKLIST.write();
@@ -100,7 +100,7 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
         return Err(KernelError::InvalidArgument);
     }
 
-    let cur = crate::task::percpu::current();
+    let cur = crate::task::current::current();
     let tid = cur.tid();
 
     // TSYNC holds the group's cred_guard (Linux: killable) so no exec
@@ -215,7 +215,7 @@ fn get_action_avail(uaction: UserPtr<u32>) -> KernelResult<()> {
 /// Returns the current seccomp mode.
 pub fn prctl_get_seccomp() -> i64 {
     let table = TASKLIST.read();
-    match table.view(&crate::task::percpu::current()) {
+    match table.view(&crate::task::current::current()) {
         Some(task) => i64::from(task.task.seccomp_mode()),
         None => i64::from(SECCOMP_MODE_DISABLED),
     }

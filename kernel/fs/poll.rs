@@ -98,7 +98,7 @@ fn read_ts(uptr: UserPtr<[i64; 2]>, kind: PollTs) -> KernelResult<Deadline> {
 /// for a signal (whatever the timeout), `error` if a registration failed,
 /// `Ok(0)` at the deadline (Linux do_poll's order).
 fn poll_sleep(deadline: Deadline, error: Option<KernelError>) -> Option<KernelResult<usize>> {
-    use crate::task::percpu::{SleepState, set_current_state};
+    use crate::task::sched::{SleepState, set_current_state};
     let stop = if crate::sync::waitqueue::signal_pending() {
         Some(KernelError::RestartNoHand)
     } else {
@@ -120,7 +120,7 @@ fn poll_sleep(deadline: Deadline, error: Option<KernelError>) -> Option<KernelRe
 
 /// Sleep with nothing to poll: until the deadline (`Ok`) or a signal
 fn poll_sleep_only(deadline: Deadline) -> KernelResult<usize> {
-    use crate::task::percpu::{SleepState, set_current_state};
+    use crate::task::sched::{SleepState, set_current_state};
     loop {
         set_current_state(SleepState::Interruptible);
         if let Some(r) = poll_sleep(deadline, None) {
@@ -181,7 +181,7 @@ pub fn poll_until(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kernel
 /// wait with -ERESTARTNOHAND.
 fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> KernelResult<usize> {
     use crate::io::poll::{POLLNVAL, PollContext, PollTable};
-    use crate::task::percpu::{SleepState, set_current_state};
+    use crate::task::sched::{SleepState, set_current_state};
     use crate::uaccess::{copy_from_user, put_user};
 
     // As many as the caller may have open (Linux do_sys_poll)
@@ -447,7 +447,7 @@ fn do_select_internal(
     deadline: Deadline,
 ) -> KernelResult<usize> {
     use crate::io::poll::{POLLIN, POLLOUT, POLLPRI, PollContext, PollTable, poll_to_select};
-    use crate::task::percpu::{SleepState, set_current_state};
+    use crate::task::sched::{SleepState, set_current_state};
     use crate::util::kmem::try_vec;
 
     if nfds < 0 {

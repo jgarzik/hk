@@ -374,7 +374,7 @@ pub fn kd_mksound(hz: u32, duration_ms: u32) {
         && let Some(dw) = KBD_NOSOUND_WORK.get()
     {
         KBD_NOSOUND_GEN.store(sound_gen, Ordering::Release);
-        let ticks = crate::task::percpu::ms_to_ticks(u64::from(duration_ms)).max(1);
+        let ticks = crate::task::sched::ms_to_ticks(u64::from(duration_ms)).max(1);
         SYSTEM_WQ.mod_delayed_work(dw, ticks);
     }
 }

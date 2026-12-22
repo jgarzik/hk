@@ -350,7 +350,7 @@ fn read_zero(to: &mut IovDest<'_>) -> Result<usize, KernelError> {
             if crate::sync::waitqueue::signal_pending() {
                 break;
             }
-            crate::task::percpu::cond_resched();
+            crate::task::sched::cond_resched();
         }
         let n = to.len().min(4096);
         match to.zero(n) {

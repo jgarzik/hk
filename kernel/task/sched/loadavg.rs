@@ -18,7 +18,7 @@ const FIXED_1: u64 = 1 << FSHIFT;
 /// 1/exp(5s/1min), 1/exp(5s/5min), 1/exp(5s/15min) (Linux EXP_1/5/15)
 const EXP: [u64; 3] = [1884, 2014, 2037];
 /// Ticks between samples (Linux LOAD_FREQ: 5 * HZ + 1)
-const LOAD_FREQ: u64 = 5 * (1000 / super::percpu::TICK_MS) + 1;
+const LOAD_FREQ: u64 = 5 * (1000 / super::core::TICK_MS) + 1;
 
 static AVENRUN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -36,7 +36,7 @@ pub fn tick(ticks: u64) {
     if !ticks.is_multiple_of(LOAD_FREQ) {
         return;
     }
-    let active = super::percpu::nr_active() * FIXED_1;
+    let active = super::core::nr_active() * FIXED_1;
     for (avg, exp) in AVENRUN.iter().zip(EXP) {
         avg.store(
             calc_load(avg.load(Ordering::Relaxed), exp, active),
@@ -54,9 +54,9 @@ pub fn avenrun() -> [u64; 3] {
 /// idr_get_cursor(&task_active_pid_ns(current)->idr) - 1): a reader in
 /// a child namespace learns nothing of its parent's
 fn last_pid() -> u32 {
-    let table = super::tasklist::TASKLIST.read();
+    let table = crate::task::tasklist::TASKLIST.read();
     table
-        .view(&super::percpu::current())
+        .view(&crate::task::current::current())
         .and_then(|t| t.thread_pid_ref().map(|p| p.ns().map.last()))
         .unwrap_or_else(|| crate::ns::INIT_PID_NS.map.last())
 }
@@ -78,8 +78,8 @@ pub fn proc_loadavg() -> alloc::vec::Vec<u8> {
         b.1,
         c.0,
         c.1,
-        super::percpu::nr_running_all(),
-        super::percpu::task_count(),
+        super::core::nr_running_all(),
+        crate::task::current::task_count(),
         last_pid()
     )
     .into_bytes()

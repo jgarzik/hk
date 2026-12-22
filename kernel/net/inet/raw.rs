@@ -756,7 +756,7 @@ pub(crate) fn walk_diag(
 ) {
     for head in RAW_TABLE.hash.iter().skip(pos.slot) {
         // A filter of 64 KiB may run for every socket
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
         let g = crate::sync::rcu::read_lock();
         let mine = head.iter(&g).filter(|s| s.sk.net.id == net.id);
         for (num, s) in mine.enumerate().skip(pos.num) {

@@ -2176,7 +2176,7 @@ pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
     // filesystem locks and deep stack recursion).
     if page_dirty(phys) {
         #[cfg(not(test))]
-        let is_kswapd = crate::task::percpu::current().has_flag(crate::task::pf::KSWAPD);
+        let is_kswapd = crate::task::current::current().has_flag(crate::task::pf::KSWAPD);
         #[cfg(test)]
         let is_kswapd = true;
         if !io || !is_kswapd || !m.aops().can_dirty() {

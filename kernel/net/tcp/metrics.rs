@@ -135,7 +135,7 @@ pub fn flush(nets: &[alloc::sync::Arc<NetNamespace>]) {
     };
     for b in &t.buckets {
         flush_bucket(b, |id| nets.iter().any(|n| net_id(n) == id));
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
 }
 

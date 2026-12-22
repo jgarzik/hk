@@ -10,9 +10,9 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{Ordering, fence};
 
+use super::core::PerCpuScheduler;
 use crate::mm::Mm;
 use crate::sync::Mutex;
-use crate::task::percpu::PerCpuScheduler;
 use crate::util::cpumask::CpuSet;
 use crate::util::error::{KernelError, KernelResult};
 
@@ -138,7 +138,7 @@ fn ipi_sync_core() {
 /// Refresh this CPU's cached registrations if it runs address space
 /// `mm` (Linux ipi_sync_rq_state)
 fn ipi_sync_state(mm: &Mm) {
-    if let Some(s) = crate::task::percpu::current_percpu_sched()
+    if let Some(s) = super::core::current_percpu_sched()
         && s.curr_mm.load(Ordering::Relaxed) == core::ptr::from_ref(mm).addr()
     {
         let st = mm.membarrier_state().load(Ordering::Relaxed);
@@ -153,7 +153,7 @@ fn barrier_cpus(f: fn(), pick: impl Fn(&PerCpuScheduler) -> bool) {
     fence(Ordering::SeqCst);
     let mut mask = CpuSet::default();
     for cpu in crate::smp::active_cpus().iter() {
-        if crate::task::percpu::cpu_sched(cpu).is_some_and(&pick) {
+        if super::core::cpu_sched(cpu).is_some_and(&pick) {
             mask.set(cpu);
         }
     }
@@ -171,7 +171,7 @@ fn global() -> KernelResult<()> {
         let _g = IPI_MUTEX.lock();
         barrier_cpus(ipi_mb, |s| s.curr_mm.load(Ordering::Relaxed) != 0);
     }
-    crate::task::percpu::sleep_current_until(crate::task::percpu::get_ticks() + 1);
+    super::core::sleep_current_until(super::core::get_ticks() + 1);
     Ok(())
 }
 
@@ -224,8 +224,7 @@ fn register(set: u32, ready: u32) -> KernelResult<()> {
         fence(Ordering::SeqCst);
         let mut mask = CpuSet::default();
         for cpu in crate::smp::active_cpus().iter() {
-            if crate::task::percpu::cpu_sched(cpu)
-                .is_some_and(|s| s.curr_mm.load(Ordering::Relaxed) == me)
+            if super::core::cpu_sched(cpu).is_some_and(|s| s.curr_mm.load(Ordering::Relaxed) == me)
             {
                 mask.set(cpu);
             }
@@ -238,7 +237,7 @@ fn register(set: u32, ready: u32) -> KernelResult<()> {
 
 /// Linux membarrier_get_registrations
 fn registrations() -> i64 {
-    let st = crate::task::percpu::current()
+    let st = crate::task::current::current()
         .mm()
         .map_or(0, |mm| mm.membarrier_state().load(Ordering::Acquire));
     let mut mask = 0;

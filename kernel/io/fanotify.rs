@@ -718,7 +718,7 @@ fn mark_lookup(
         None // Absolute path
     } else if dirfd == -100 {
         // AT_FDCWD
-        crate::task::percpu::current_cwd()
+        crate::task::current::current_cwd()
     } else {
         crate::fs::io::fget_raw(crate::task::Fd::from_raw(dirfd))?.f_path()
     };

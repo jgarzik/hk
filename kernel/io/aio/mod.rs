@@ -180,7 +180,7 @@ impl IoctxTable {
 
 /// The current address space
 fn cur_mm() -> KernelResult<crate::mm::MmRef> {
-    crate::task::percpu::current()
+    crate::task::current::current()
         .mm_ref()
         .ok_or(KernelError::InvalidArgument)
 }

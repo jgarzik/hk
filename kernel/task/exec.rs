@@ -11,7 +11,8 @@ use alloc::vec::Vec;
 
 use crate::arch::{PageFlags, PageTable, phys_to_virt};
 
-use super::percpu::{self, current};
+use super::current::{self, current};
+use super::sched;
 use super::tasklist::{TASKLIST, TaskRef, task_ref};
 use crate::arch::{CurrentArch, UserModeOps};
 use crate::fs::{File, kernel_open_exec};
@@ -68,7 +69,7 @@ fn count(argv: UserPtr<u64>) -> KernelResult<usize> {
         if crate::signal::fatal_signal_pending() {
             return Err(KernelError::RestartNoHand);
         }
-        percpu::cond_resched();
+        sched::cond_resched();
     }
     Ok(i)
 }
@@ -970,7 +971,7 @@ fn mnt_may_suid(file: &File) -> bool {
 /// sets `FsStruct.in_exec` via an RAII guard until `de_thread` completes
 /// so no racing `clone(CLONE_FS)` can attach.
 fn check_unsafe_fs() -> (bool, Option<crate::fs::fsstruct::InExecGuard>) {
-    let me = percpu::current();
+    let me = current();
     let Some(fs) = me.fs() else {
         return (false, None);
     };
@@ -1051,7 +1052,7 @@ fn read_exec_privs(
 /// or an incapable ptracer (`ptracer_cred`).
 fn exec_creds(file: &File, unsafe_share: bool) -> KernelResult<ExecCreds> {
     let old = crate::task::current_cred();
-    let me = percpu::current();
+    let me = current();
     let no_new_privs = TASKLIST.read().view(&me).is_some_and(|t| t.no_new_privs());
     let ns = crate::ns::current_user_ns();
 
@@ -1210,7 +1211,7 @@ fn exec_identity(path: &[u8], file: &File, staged: ExecCreds) -> ExecIdentity {
 /// running user code end at their next syscall or fault (P7: IRQ
 /// return).
 fn de_thread(me: &crate::task::Task) -> KernelResult<()> {
-    use crate::task::percpu::{SleepState, schedule, set_current_state};
+    use crate::task::sched::{SleepState, schedule, set_current_state};
 
     let Some(sig) = crate::signal::get_task_signal_struct(me) else {
         return Ok(());
@@ -1248,7 +1249,7 @@ fn de_thread(me: &crate::task::Task) -> KernelResult<()> {
 /// already pending)
 fn exec_fatal() {
     if !crate::signal::fatal_signal_pending() {
-        crate::signal::force_sigsegv(&percpu::current());
+        crate::signal::force_sigsegv(&current());
     }
 }
 
@@ -1286,14 +1287,14 @@ fn exec_file(
     envp: ArgStrings,
     syscall_nr: u64,
 ) -> KernelResult<Infallible> {
-    let guard = crate::signal::CredGuard::lock(&percpu::current())?;
+    let guard = crate::signal::CredGuard::lock(&current())?;
     let (unsafe_share, in_exec) = check_unsafe_fs();
     crate::task::nproc_exec_check()?;
     let pathname = &path[..];
     let file = open(pathname)?;
     let (file, argv) = resolve_scripts(file, argv, pathname, path_inaccessible)?;
     let exe_file = DenyWrite::new(&file)?;
-    percpu::sched_exec();
+    sched::sched_exec();
 
     let loaded = load_exec_image(&file, pathname, &argv, &envp, unsafe_share)?;
 
@@ -1458,7 +1459,7 @@ fn begin_new_exec_state(
     secure: bool,
 ) -> KernelResult<u64> {
     let exec_event = crate::task::ptrace::exec_event_begin();
-    if let Err(e) = de_thread(&percpu::current()) {
+    if let Err(e) = de_thread(&current()) {
         exec_fatal();
         return Err(e);
     }
@@ -1469,19 +1470,19 @@ fn begin_new_exec_state(
         return Err(e);
     }
     if secure
-        && let Some(sig) = crate::signal::get_task_signal_struct(&percpu::current())
+        && let Some(sig) = crate::signal::get_task_signal_struct(&current())
         && let Some(r) = sig.get_rlimit(crate::task::rlimit::RLIMIT_STACK)
         && r.rlim_cur > STK_LIM
     {
         sig.set_rlimit_cur(crate::task::rlimit::RLIMIT_STACK, STK_LIM);
     }
-    crate::keys::keyring::exec_keyrings(&percpu::current());
-    if let Ok(nr) = u32::try_from(percpu::current_pid())
+    crate::keys::keyring::exec_keyrings(&current());
+    if let Ok(nr) = u32::try_from(current::current_pid())
         && let Some(p) = crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, nr)
     {
         p.exec_done();
     }
-    percpu::current().clear_flag(crate::task::pf::FORKNOEXEC);
+    current().clear_flag(crate::task::pf::FORKNOEXEC);
     crate::arch::flush_thread();
     if let Err(e) = crate::task::fdtable::exec_task_fd() {
         exec_fatal();
@@ -1534,7 +1535,7 @@ pub fn sys_execve(
 ) -> KernelResult<i64> {
     let path = crate::fs::namei::getname(pathname, false)?;
     let (argv, envp) = copy_args(&path, argv, envp)?;
-    let nr = percpu::current_pt_regs().syscall_nr();
+    let nr = current::current_pt_regs().syscall_nr();
     match do_execve(path, argv, envp, nr)? {}
 }
 
@@ -1572,7 +1573,7 @@ pub fn sys_execveat(
             & crate::io::pipe::FD_CLOEXEC
             != 0;
     let mut open = |_: &[u8]| exec_lookup(dirfd, &path, flags).and_then(crate::fs::open_exec);
-    let nr = percpu::current_pt_regs().syscall_nr();
+    let nr = current::current_pt_regs().syscall_nr();
     match exec_file(name, &mut open, inaccessible, argv, envp, nr)? {}
 }
 
@@ -1897,7 +1898,7 @@ pub fn exec_replace_image(
     crate::mm::tlb::switch_mm(Some(&new));
     // Refresh this CPU's membarrier cache for the new mm before dropping
     // the old mm (Linux membarrier_exec_mmap).
-    crate::task::percpu::membarrier_exec_mm(&new);
+    crate::task::sched::membarrier_exec_mm(&new);
     drop(new);
     drop(old);
     // Wake a waiting vfork parent only after switching away from its mm

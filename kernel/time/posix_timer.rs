@@ -276,7 +276,7 @@ impl PosixTimer {
         };
         let nr = match pid_type {
             PidType::Pid => owner_tid,
-            PidType::Tgid | PidType::Pgid => crate::task::percpu::current_pid(),
+            PidType::Tgid | PidType::Pgid => crate::task::current::current_pid(),
         };
         let target = u32::try_from(nr)
             .ok()
@@ -394,7 +394,7 @@ impl PosixTimer {
     /// Get current timer value
     pub fn gettime(&self) -> ITimerSpec {
         if let Some(c) = self.cpu {
-            let now = crate::time::cpu_timer::sample_now(c, crate::task::percpu::current_pid());
+            let now = crate::time::cpu_timer::sample_now(c, crate::task::current::current_pid());
             let mut inner = self.inner.lock();
             return cpu_value(&mut inner, now.unwrap_or(0));
         }
@@ -413,7 +413,7 @@ impl PosixTimer {
     ) -> Result<ITimerSpec, KernelError> {
         // The clock's value, before `inner` (it may take TASKLIST)
         let now =
-            crate::time::cpu_timer::sample_now(c, crate::task::percpu::current_pid()).unwrap_or(0);
+            crate::time::cpu_timer::sample_now(c, crate::task::current::current_pid()).unwrap_or(0);
         let mut inner = self.inner.lock();
         if inner.deleted {
             return Err(KernelError::InvalidArgument);
@@ -528,7 +528,7 @@ impl PosixTimer {
         self.target
             .as_ref()
             .and_then(|p| p.task(&g))
-            .is_some_and(|t| t.pid == crate::task::percpu::current_pid())
+            .is_some_and(|t| t.pid == crate::task::current::current_pid())
     }
 
     /// Its expiry sends a signal
@@ -575,7 +575,7 @@ impl PosixTimer {
         // and a run-queue lock: LOCKING.md, CPU-time timers)
         let cpu_now = self
             .cpu
-            .map(|c| crate::time::cpu_timer::sample_now(c, crate::task::percpu::current_pid()));
+            .map(|c| crate::time::cpu_timer::sample_now(c, crate::task::current::current_pid()));
         let (rearm, value) = {
             let mut i = self.inner.lock();
             if i.signal_seq != i.sigqueue_seq {
@@ -1161,7 +1161,7 @@ fn make_timer(
 /// threads (pid 0, its own pid or tid; a thread clock any thread of its
 /// group)
 fn own_cpu_clock(clockid: i32) -> Option<crate::time::cpu_timer::CpuClock> {
-    use crate::task::percpu::{current_pid, current_tid};
+    use crate::task::current::{current_pid, current_tid};
     let crate::time::time_syscall::PosixClock::Cpu { pid, thread, which } =
         crate::time::time_syscall::PosixClock::decode(clockid)?
     else {
@@ -1194,11 +1194,11 @@ fn own_cpu_clock(clockid: i32) -> Option<crate::time::cpu_timer::CpuClock> {
 /// that clock (TIMER_ABSTIME) or that much more. On a signal, the time
 /// left is returned with the error (a relative sleep reports it).
 pub fn cpu_nanosleep(clockid: i32, abs: bool, value_ns: u64) -> Result<(), (KernelErrorT, u64)> {
-    use crate::task::percpu::current_pid;
+    use crate::task::current::current_pid;
     let Some(c) = own_cpu_clock(clockid).filter(|c| c.thread.is_none()) else {
         return Err((crate::util::error::KernelError::InvalidArgument, 0));
     };
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let tid = me.tid();
     let sev = SigEvent {
         sigev_notify: sigev_notify::SIGEV_NONE,
@@ -1275,7 +1275,7 @@ pub fn exec_timers(sig: &crate::signal::SignalStruct) {
 // Syscall implementations
 // =============================================================================
 
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 

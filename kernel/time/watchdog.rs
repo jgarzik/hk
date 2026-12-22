@@ -60,7 +60,7 @@ pub fn tick() {
     let c = CPUS.get(cpu);
     let now = crate::time::monotonic_ns();
     if now.saturating_sub(c.kicked.load(Ordering::Relaxed)) >= thresh * 2 / 5
-        && crate::task::stop_machine::stop_one_cpu_nowait(cpu, touch)
+        && crate::task::sched::stop_machine::stop_one_cpu_nowait(cpu, touch)
     {
         c.kicked.store(now, Ordering::Relaxed);
         if c.touched.load(Ordering::Relaxed) == 0 {
@@ -70,7 +70,7 @@ pub fn tick() {
     let touched = c.touched.load(Ordering::Relaxed);
     let stuck = now.saturating_sub(touched);
     if touched != 0 && stuck > 2 * thresh && !c.reported.swap(true, Ordering::Relaxed) {
-        let me = crate::task::percpu::current();
+        let me = crate::task::current::current();
         crate::printkln!(
             "BUG: soft lockup - CPU#{} stuck for {}s! [tid {}{}]",
             cpu,

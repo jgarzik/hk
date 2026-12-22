@@ -5,7 +5,7 @@
 //! - request_key: Search for a key, optionally requesting construction
 //! - keyctl: Multiplex control operations on keys
 
-use crate::task::percpu;
+use crate::task::current;
 use crate::uaccess::{UserPtr, UserSlice, strncpy_from_user_str};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -54,10 +54,10 @@ pub fn sys_add_key(
         alloc::vec::Vec::new()
     };
 
-    let cred = percpu::current_cred();
+    let cred = current::current_cred();
     // Resolve destination keyring (create if needed for special IDs)
     let dest_keyring =
-        resolve_special_keyring(keyring, true, &percpu::current(), cred.uid, cred.gid)?;
+        resolve_special_keyring(keyring, true, &current::current(), cred.uid, cred.gid)?;
     if !dest_keyring.is_keyring() {
         return Err(KernelError::NotDirectory);
     }
@@ -106,8 +106,8 @@ pub fn sys_request_key(
 ) -> KernelResult<i32> {
     let type_name = user_str(type_ptr, MAX_TYPE_LEN)?;
     let description = user_str(desc_ptr, MAX_DESC_LEN)?;
-    let cred = percpu::current_cred();
-    let me = percpu::current();
+    let cred = current::current_cred();
+    let me = current::current();
     let key = search_process_keyrings(&type_name, &description, &me).ok_or(KernelError::NoKey)?;
     if key.is_revoked() {
         return Err(KernelError::KeyRevoked);

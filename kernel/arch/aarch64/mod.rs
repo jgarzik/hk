@@ -492,7 +492,7 @@ impl PerCpuOps for Aarch64Arch {
     fn current_task_ptr() -> usize {
         match percpu::try_current_cpu() {
             Some(p) => p.curr.load(core::sync::atomic::Ordering::Relaxed),
-            None => crate::task::percpu::no_percpu_task(),
+            None => crate::task::current::no_percpu_task(),
         }
     }
 

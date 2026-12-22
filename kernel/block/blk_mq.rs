@@ -226,7 +226,7 @@ crate::percpu! {
 /// before any disk
 pub fn kblockd_init() {
     for cpu in 0..crate::cpu::nr_cpu_ids() {
-        if !crate::task::percpu::cpu_has_scheduler(cpu) {
+        if !crate::task::sched::cpu_has_scheduler(cpu) {
             continue;
         }
         if let Err(e) = KBLOCKD.get(cpu).start(Some(cpu)) {
@@ -243,7 +243,7 @@ fn kblockd(cpu: u32) -> Option<&'static Workqueue> {
 
 /// Ticks before a queue that stopped for `Queued::Resource` runs again
 /// (Linux BLK_MQ_RESOURCE_DELAY, 3 ms)
-const RESOURCE_DELAY: u64 = 3_u64.div_ceil(crate::task::percpu::TICK_MS);
+const RESOURCE_DELAY: u64 = 3_u64.div_ceil(crate::task::sched::TICK_MS);
 
 /// A hardware queue's kblockd run: the work item, and a hold on the
 /// queues while it is queued (the work drops it after the run)
@@ -632,7 +632,7 @@ impl BlkMq {
             let wait = if self.can_poll() {
                 1
             } else {
-                crate::task::percpu::MAX_SCHEDULE_TIMEOUT
+                crate::task::sched::MAX_SCHEDULE_TIMEOUT
             };
             self.drained.wait_event_timeout(|| self.idle(), wait);
         }

@@ -14,17 +14,16 @@ use crate::util::kalloc::{arc_nofail, box_nofail, try_arc};
 use ::core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use alloc::sync::Arc;
 
+use super::entity::{self, Class, ClassQueues, SeRq, TaskContext};
 use crate::arch::ArchPageTable;
 use crate::arch::CurrentArch;
 use crate::arch::{ContextOps, CpuOps, PerCpuOps};
 use crate::printkln;
 use crate::sync::IrqSpinlock;
-use crate::task::sched::{self, Class, ClassQueues, SeRq};
+use crate::task::current::{current, current_tid};
+use crate::task::tasklist::{TASKLIST, TaskRef};
 use crate::task::{Cred, KthreadClass, Pid, Task, TaskKind, Tid};
 use crate::util::error::{KernelError, KernelResult};
-
-use super::tasklist::{GlobalTaskTable, TASKLIST, TaskRef};
-use crate::task::sched::TaskContext;
 
 /// Size of kernel stack per thread (16KB, with a guard gap below it:
 /// `mm::vmstack`)
@@ -130,7 +129,7 @@ pub struct CpuRunQueue {
     /// cfs_rq->min_vruntime), the average when none is queued
     min_vruntime: u64,
     /// rt time used in this period (Linux rt_rq rt_time)
-    rt_bw: crate::task::rt::RtBandwidth,
+    rt_bw: super::rt::RtBandwidth,
 }
 
 // SAFETY: the task pointers are owned references (see above), used
@@ -212,7 +211,7 @@ impl CpuRunQueue {
             prev: core::ptr::null(),
             cpu: 0,
             min_vruntime: 0,
-            rt_bw: crate::task::rt::RtBandwidth::new(),
+            rt_bw: super::rt::RtBandwidth::new(),
         }
     }
 
@@ -338,7 +337,7 @@ impl CpuRunQueue {
         }
         self.update_curr(crate::time::monotonic_ns());
         let ents = self.fair_tasks(true).map(|t| self.fair_ent(t));
-        crate::task::fair::pick(ents).is_some_and(|t| core::ptr::eq(t, p))
+        super::fair::pick(ents).is_some_and(|t| core::ptr::eq(t, p))
     }
 
     /// A task joined (+1) or left (-1) this run queue (Linux
@@ -382,7 +381,7 @@ impl CpuRunQueue {
 
     /// EEVDF's pick among the queued fair tasks, taken off their list
     fn pick_fair(&mut self) -> Option<*const Task> {
-        let t = crate::task::fair::pick(self.fair_tasks(false).map(|t| self.fair_ent(t)))?;
+        let t = super::fair::pick(self.fair_tasks(false).map(|t| self.fair_ent(t)))?;
         // SAFETY: on the fair list (just found there)
         unsafe { self.queue().remove(t, Class::Fair, 0) };
         // SAFETY: as above
@@ -417,9 +416,9 @@ impl CpuRunQueue {
             return false;
         }
         let mut e = self.ent(curr);
-        let delta = sched::update_se(curr, &mut e, now);
+        let delta = entity::update_se(curr, &mut e, now);
         let out = match curr.se.class() {
-            Class::Fair if delta != 0 => crate::task::fair::update_curr(&curr.se, &mut e, delta),
+            Class::Fair if delta != 0 => super::fair::update_curr(&curr.se, &mut e, delta),
             Class::Rt if delta != 0 => {
                 self.rt_bw.charge(now, delta);
                 false
@@ -465,7 +464,7 @@ impl CpuRunQueue {
     fn fair_ent(&self, t: &Task) -> (*const Task, u64, SeRq) {
         (
             core::ptr::from_ref(t),
-            crate::task::fair::weight(&t.se),
+            super::fair::weight(&t.se),
             self.ent(t),
         )
     }
@@ -476,13 +475,13 @@ impl CpuRunQueue {
             let (_, w, e) = self.fair_ent(t);
             (w, e.vruntime)
         });
-        crate::task::fair::avg_vruntime(ents).unwrap_or(self.min_vruntime)
+        super::fair::avg_vruntime(ents).unwrap_or(self.min_vruntime)
     }
 
     /// Their total weight (Linux cfs_rq->load.weight)
     fn fair_load(&self, with_curr: bool) -> u64 {
         self.fair_tasks(with_curr)
-            .map(|t| crate::task::fair::weight(&t.se))
+            .map(|t| super::fair::weight(&t.se))
             .sum()
     }
 
@@ -491,9 +490,7 @@ impl CpuRunQueue {
     fn place_fair(&mut self, p: &Task, initial: bool) {
         if p.se.class() == Class::Fair {
             let (avg, load) = (self.fair_avg(true), self.fair_load(true));
-            self.with_ent(p, |e| {
-                crate::task::fair::place(&p.se, e, avg, load, initial)
-            });
+            self.with_ent(p, |e| super::fair::place(&p.se, e, avg, load, initial));
         }
     }
 
@@ -508,7 +505,7 @@ impl CpuRunQueue {
     /// its list
     fn save_lag_at(&mut self, p: &Task, avg: u64) {
         if p.se.class() == Class::Fair {
-            self.with_ent(p, |e| crate::task::fair::save_lag(&p.se, e, avg));
+            self.with_ent(p, |e| super::fair::save_lag(&p.se, e, avg));
         }
     }
 
@@ -584,134 +581,6 @@ crate::percpu! {
     ///
     /// Each CPU accesses its own entry by CPU ID.
     static PERCPU_SCHEDS: PerCpuScheduler = PerCpuScheduler::new();
-}
-
-/// The boot CPU has per-CPU data (`init_bsp`); from then on every CPU
-/// running kernel code has its own
-pub static PERCPU_UP: AtomicBool = AtomicBool::new(false);
-
-/// The current task of a CPU without per-CPU data: early boot (one CPU,
-/// no user code yet) is the boot task, root like Linux init_task;
-/// after `init_bsp` it is a bug or a corrupted per-CPU pointer, so fail
-/// closed instead of guessing credentials
-pub fn no_percpu_task() -> usize {
-    if PERCPU_UP.load(Ordering::Acquire) {
-        panic!("current task: no per-CPU data");
-    }
-    0
-}
-
-/// The boot task (Linux init_task): current on each CPU until it first
-/// switches (per-CPU `curr` 0). Root, tid 0, never in TASKLIST.
-pub static INIT_TASK: Task = Task::boot(0);
-
-/// The running task (Linux `current`): a `!Send` handle valid while
-/// the task runs (the run queue holds its reference)
-pub struct Cur {
-    task: &'static Task,
-    _not_send: core::marker::PhantomData<*const ()>,
-}
-
-impl core::ops::Deref for Cur {
-    type Target = Task;
-    fn deref(&self) -> &Task {
-        self.task
-    }
-}
-
-impl Cur {
-    /// Its credentials, copied (Linux current_cred: an override in
-    /// force, `task::override_creds`, else its own)
-    pub fn cred(&self) -> Cred {
-        // SAFETY: the task itself
-        unsafe { self.task.subj_cred() }
-    }
-
-    /// A reference to its credentials (as `cred`)
-    pub fn cred_arc(&self) -> Arc<Cred> {
-        // SAFETY: the task itself
-        unsafe { self.task.subj_cred_arc() }
-    }
-
-    /// Its address space (an mm_count reference)
-    pub fn mm(&self) -> Option<Arc<crate::mm::Mm>> {
-        // SAFETY: the task itself
-        unsafe { self.task.mm() }.as_ref().map(|m| m.arc().clone())
-    }
-
-    /// Its address space (a user reference)
-    pub fn mm_ref(&self) -> Option<crate::mm::MmRef> {
-        // SAFETY: the task itself
-        unsafe { self.task.mm() }.clone()
-    }
-
-    /// Its descriptor table
-    pub fn files(&self) -> Option<Arc<crate::task::fdtable::Files>> {
-        // SAFETY: the task itself
-        unsafe { self.task.files() }.clone()
-    }
-
-    /// Its filesystem context (Linux current->fs)
-    pub fn fs(&self) -> Option<Arc<crate::fs::FsStruct>> {
-        // SAFETY: the task itself
-        unsafe { self.task.fs() }.clone()
-    }
-
-    /// Its namespaces (Linux current->nsproxy)
-    pub fn nsproxy(&self) -> Option<Arc<crate::ns::NsProxy>> {
-        // SAFETY: the task itself
-        unsafe { self.task.nsproxy() }.clone()
-    }
-
-    /// Its name (Linux current->comm)
-    pub fn comm(&self) -> [u8; 16] {
-        // SAFETY: the task itself
-        unsafe { self.task.comm() }
-    }
-
-    /// `t` is the running task (Linux `p == current`)
-    pub fn is(&self, t: &Task) -> bool {
-        core::ptr::eq(self.task, t)
-    }
-
-    /// The task is a kernel thread or the boot task (no user context)
-    pub fn is_kthread(&self) -> bool {
-        self.task.has_flag(crate::task::pf::KTHREAD)
-    }
-}
-
-/// The running task of this CPU (Linux `current`)
-#[inline]
-pub fn current() -> Cur {
-    let p = CurrentArch::current_task_ptr() as *const Task;
-    let task = if p.is_null() {
-        &INIT_TASK
-    } else {
-        // SAFETY: a nonzero `curr` is the task this CPU switched to,
-        // kept alive by its run queue until it has switched away for good
-        unsafe { &*p }
-    };
-    Cur {
-        task,
-        _not_send: core::marker::PhantomData,
-    }
-}
-
-/// The user registers of task `t` while it is in the kernel (Linux
-/// task_pt_regs): the entry frame at the top of its kernel stack
-pub fn task_pt_regs(t: &Task) -> *mut <CurrentArch as crate::arch::Arch>::TrapFrame {
-    let size = core::mem::size_of::<<CurrentArch as crate::arch::Arch>::TrapFrame>() as u64;
-    (t.kstack_top - size) as *mut _
-}
-
-/// The current task's user registers (Linux current_pt_regs); only for a
-/// task that entered from user mode (not kernel threads). `'static`: the
-/// kernel stack outlives every use by the task itself, and `&UserFrame`
-/// is `!Send`, so it never leaves the task.
-pub fn current_pt_regs() -> &'static crate::arch::UserFrame {
-    // SAFETY: the running task's own frame, on its own kernel stack;
-    // only the task and a tracer (while it is stopped) access it
-    unsafe { crate::arch::UserFrame::from_ptr(task_pt_regs(&current())) }
 }
 
 /// Timer tick counter (global)
@@ -861,7 +730,7 @@ fn attach_asleep(p: &TaskRef) {
 
 /// Start a new task: the scheduler takes its reference and queues it
 /// on the CPU `select_task_rq` picks (Linux wake_up_new_task)
-pub(super) fn wake_up_new_task(p: &TaskRef) {
+pub(in crate::task) fn wake_up_new_task(p: &TaskRef) {
     // Its owner fields are its own from here (TaskLock::owner_check)
     p.started.store(true, Ordering::Release);
     let _pi = p.pi_lock.lock();
@@ -1159,7 +1028,7 @@ pub fn create_user_task(config: UserTaskConfig) -> Result<TaskRef, KernelError> 
 /// The exiting current task's last switch (Linux do_task_dead): Dead
 /// under its pi_lock, off the run queue for good, its stack, `dead_mm`
 /// (mmdrop) and the run queue's reference freed by the next task
-pub(super) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
+pub(in crate::task) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
     // No wakeup touches the task from here on (Linux TASK_DEAD): they
     // see Dead under its pi_lock
     let me = current();
@@ -1503,7 +1372,7 @@ fn set_task_cpu(p: &Task, cpu: u32) {
 }
 
 /// The class of SCHED_* `policy` (Linux __setscheduler_class)
-pub(super) fn policy_class(policy: i32) -> Class {
+pub(in crate::task) fn policy_class(policy: i32) -> Class {
     if crate::task::is_rt_policy(policy) {
         Class::Rt
     } else {
@@ -1512,9 +1381,9 @@ pub(super) fn policy_class(policy: i32) -> Class {
 }
 
 /// Configure a kernel thread's scheduling class from [`KthreadClass`].
-fn set_kthread_class(se: &sched::SchedEntity, class: KthreadClass) {
+fn set_kthread_class(se: &entity::SchedEntity, class: KthreadClass) {
     use crate::task::{SCHED_FIFO, SCHED_NORMAL};
-    let d = sched::DEFAULT_PRIO;
+    let d = entity::DEFAULT_PRIO;
     match class {
         KthreadClass::Idle => se.set_params(Class::Idle, SCHED_NORMAL, d, 0),
         KthreadClass::Stop => se.set_params(Class::Stop, SCHED_FIFO, d, 99),
@@ -1553,7 +1422,7 @@ pub fn sched_cpu_update(cpu: u32) {
 
 /// Linux p->prio: 99 - rt_priority for an rt task, else static_prio
 /// (lower is more important)
-fn prio(se: &sched::SchedEntity) -> i32 {
+fn prio(se: &entity::SchedEntity) -> i32 {
     match se.class() {
         Class::Rt | Class::Stop => 99 - i32::from(se.rt_priority()),
         _ => i32::from(se.static_prio()),
@@ -1754,55 +1623,12 @@ pub fn nr_active() -> u64 {
     u64::from(nr_running_all()) + unint.max(0) as u64
 }
 
-/// /proc/uptime: seconds since boot, and those all CPUs were idle (Linux
-/// uptime_proc_show)
-pub fn proc_uptime() -> alloc::vec::Vec<u8> {
-    use crate::time::{ClockId, TIMEKEEPER};
-    let up = TIMEKEEPER.read(ClockId::Monotonic, TIMEKEEPER.get_read_cycles());
-    let idle: u64 = PERCPU_SCHEDS
+/// Total idle ticks across all possible CPUs (for `/proc/uptime`)
+pub fn total_idle_ticks() -> u64 {
+    PERCPU_SCHEDS
         .for_each_possible()
         .map(|(_, s)| s.idle_ticks.load(Ordering::Relaxed))
-        .sum();
-    let (up_cs, idle_cs) = (up.nsec / 10_000_000, idle % 100);
-    alloc::format!("{}.{up_cs:02} {}.{idle_cs:02}\n", up.sec, idle / 100).into_bytes()
-}
-
-/// Format `/proc/stat` (Linux fs/proc/stat.c show_stat)
-pub fn proc_stat() -> alloc::vec::Vec<u8> {
-    use core::fmt::Write;
-    let ncpus = crate::cpu::nr_cpu_ids();
-    let (mut tot_user, mut tot_sys, mut tot_idle, mut tot_ctxt) = (0u64, 0u64, 0u64, 0u64);
-    let mut unint: i64 = 0;
-    let mut per_cpu = alloc::string::String::new();
-    for cpu in 0..ncpus {
-        let Some(s) = PERCPU_SCHEDS.try_get(cpu) else {
-            continue;
-        };
-        let u = s.user_ticks.load(Ordering::Relaxed);
-        let k = s.sys_ticks.load(Ordering::Relaxed);
-        let id = s.idle_ticks.load(Ordering::Relaxed);
-        tot_user += u;
-        tot_sys += k;
-        tot_idle += id;
-        tot_ctxt += s.nr_switches.load(Ordering::Relaxed);
-        unint += s.nr_uninterruptible.load(Ordering::Relaxed);
-        let _ = writeln!(per_cpu, "cpu{cpu} {u} 0 {k} {id} 0 0 0 0 0 0");
-    }
-    let cycles = crate::time::TIMEKEEPER.get_read_cycles();
-    let real = crate::time::TIMEKEEPER.read(crate::time::ClockId::Realtime, cycles);
-    let mono = crate::time::TIMEKEEPER.read(crate::time::ClockId::Monotonic, cycles);
-    let btime = real.sec.saturating_sub(mono.sec).max(0) as u64;
-    let mut out = alloc::string::String::new();
-    let _ = writeln!(out, "cpu  {tot_user} 0 {tot_sys} {tot_idle} 0 0 0 0 0 0");
-    out.push_str(&per_cpu);
-    let _ = writeln!(out, "intr 0");
-    let _ = writeln!(out, "ctxt {tot_ctxt}");
-    let _ = writeln!(out, "btime {btime}");
-    let _ = writeln!(out, "processes {}", crate::task::pid::total_forks());
-    let _ = writeln!(out, "procs_running {}", nr_running_all());
-    let _ = writeln!(out, "procs_blocked {}", unint.max(0));
-    let _ = writeln!(out, "softirq 0 0 0 0 0 0 0 0 0 0 0");
-    out.into_bytes()
+        .sum()
 }
 
 /// `cpu`'s load for balancing: its task count, one more while an rt or
@@ -1956,7 +1782,7 @@ pub fn set_cpus_allowed_ptr(p: &Task, mask: &crate::util::cpumask::CpuSet) -> Ke
         (cpu, find_idlest_cpu(&allowed, cpu))
     };
     let m = Migration { task: p, dest };
-    crate::task::stop_machine::stop_one_cpu_ref(cpu, migration_cpu_stop, &m);
+    super::stop_machine::stop_one_cpu_ref(cpu, migration_cpu_stop, &m);
     Ok(())
 }
 
@@ -1977,7 +1803,7 @@ pub fn sched_exec() {
         return;
     }
     let m = Migration { task: &me, dest };
-    crate::task::stop_machine::stop_one_cpu_ref(this, migration_cpu_stop, &m);
+    super::stop_machine::stop_one_cpu_ref(this, migration_cpu_stop, &m);
 }
 
 /// Wait until `p`, asleep, is off its CPU (Linux wait_task_inactive):
@@ -2032,7 +1858,7 @@ pub fn scheduler_tick() {
         // CPU)
         let t = TICK_COUNT.load(Ordering::Relaxed).wrapping_add(1);
         TICK_COUNT.store(t, Ordering::Relaxed);
-        crate::task::loadavg::tick(t);
+        super::loadavg::tick(t);
     }
     crate::time::timer::run_local();
     crate::mm::vmstat::tick();
@@ -2053,7 +1879,7 @@ pub fn scheduler_tick() {
     // The tick's sample of the task it interrupted, user or system
     // time (Linux update_process_times -> account_process_tick)
     let from_user = CurrentArch::irq_from_user();
-    crate::task::cputime::account_process_tick(&me, from_user);
+    super::cputime::account_process_tick(&me, from_user);
     if let Some(s) = this_sched() {
         let ctr = if me.se.class() == Class::Idle {
             &s.idle_ticks
@@ -2244,7 +2070,7 @@ fn yield_cpu(preempted: bool) -> bool {
     if !rq.curr_is_idle() {
         rq.update_curr(crate::time::monotonic_ns());
         if me.se.class() == Class::Fair && !preempted {
-            rq.with_ent(&me, |e| crate::task::fair::yield_task(&me.se, e));
+            rq.with_ent(&me, |e| super::fair::yield_task(&me.se, e));
         }
         rq.enqueue_prev(&me, preempted);
     }
@@ -2254,105 +2080,6 @@ fn yield_cpu(preempted: bool) -> bool {
     }
     context_switch_locked(sched, rq, &me, next);
     true
-}
-
-/// Get the current task's process ID
-pub fn current_pid() -> Pid {
-    current().pid
-}
-
-/// The current task's pid namespace (Linux task_active_pid_ns(current)):
-/// a creation-time field, read lock-free; it outlives the task's every
-/// syscall like `current()` itself
-pub fn current_pid_ns() -> &'static crate::ns::PidNamespace {
-    current().task.pid_ns()
-}
-
-/// Get the current task's thread ID
-pub fn current_tid() -> Tid {
-    current().tid()
-}
-
-/// The current task's parent process as its pid namespace numbers it,
-/// 0 for none or one outside it (Linux
-/// task_tgid_vnr(rcu_dereference(current->real_parent))): the parent
-/// link and the parent's group pid read under RCU, no lock, no
-/// reference
-pub fn current_ppid_vnr() -> u32 {
-    let me = current();
-    let g = crate::sync::rcu::read_lock();
-    me.task
-        .parent(&g)
-        .map_or(0, |p| p.tgid_nr_ns(me.task.pid_ns(), &g))
-}
-
-/// The current task's process group (root number), 0 for none (Linux
-/// pid_nr(task_pgrp(current))), read under RCU
-pub fn current_pgid() -> Pid {
-    current().task.pgid(&crate::sync::rcu::read_lock())
-}
-
-/// The current task's process group as its pid namespace numbers it, 0
-/// for none or one outside it (Linux pid_vnr(task_pgrp(current))),
-/// read under RCU
-pub fn current_pgid_vnr() -> u32 {
-    let me = current();
-    let g = crate::sync::rcu::read_lock();
-    me.task
-        .pgrp_rcu(&g)
-        .map_or(0, |p| p.nr_ns(me.task.pid_ns()))
-}
-
-/// The current task's session (root number), 0 for none (Linux
-/// pid_nr(task_session(current))), read under RCU
-pub fn current_sid() -> Pid {
-    current().task.sid(&crate::sync::rcu::read_lock())
-}
-
-/// The current task's session as its pid namespace numbers it, 0 for
-/// none or one outside it (Linux pid_vnr(task_session(current))), read
-/// under RCU
-pub fn current_sid_vnr() -> u32 {
-    let me = current();
-    let g = crate::sync::rcu::read_lock();
-    me.task
-        .session_rcu(&g)
-        .map_or(0, |p| p.nr_ns(me.task.pid_ns()))
-}
-
-/// Get all unique PIDs in the system
-///
-/// Returns a sorted, deduplicated list of all process IDs.
-/// Used by kill(-1, sig) to signal all processes.
-pub fn get_all_pids() -> alloc::vec::Vec<Pid> {
-    let mut pids = GlobalTaskTable::collect_tasks(|_, t| Some(t.task.pid));
-    pids.sort_unstable();
-    pids.dedup();
-    pids
-}
-
-/// Get the current task's FsStruct (filesystem context)
-///
-/// Returns None if there is no current task or no filesystem context.
-pub fn current_fs() -> Option<alloc::sync::Arc<crate::fs::FsStruct>> {
-    let me = current();
-    if me.tid() == 0 {
-        return None;
-    }
-    me.fs().or_else(|| crate::fs::fsstruct::kthread_fs(&me))
-}
-
-/// Get the current task's current working directory
-///
-/// Returns None if there is no current task or no filesystem context.
-pub fn current_cwd() -> Option<crate::fs::Path> {
-    current_fs().map(|fs| fs.get_pwd())
-}
-
-/// The current task's credentials, copied (Linux current_cred; the
-/// boot task's are root)
-pub fn current_cred() -> crate::task::Cred {
-    current().cred()
 }
 
 /// Task `t`'s nice value; None once it is reaped
@@ -2379,44 +2106,6 @@ pub fn lookup_task_policy(t: &Task) -> Option<i32> {
 pub fn lookup_task_rt_priority(t: &Task) -> Option<i32> {
     let table = TASKLIST.read();
     table.view(t).map(|t| i32::from(t.task.se.rt_priority()))
-}
-
-/// Task `t`'s (utime_ns, stime_ns), adjusted (Linux
-/// task_cputime_adjusted); (0, 0) once it is reaped
-pub fn get_task_times(t: &Task) -> (u64, u64) {
-    let table = TASKLIST.read();
-    table.view(t).map_or((0, 0), |t| {
-        crate::task::cputime::task_cputime_adjusted(t.task)
-    })
-}
-
-/// Process `pid`'s (utime_ns, stime_ns), adjusted (Linux
-/// thread_group_cputime_adjusted)
-pub fn get_process_times(pid: Pid) -> (u64, u64) {
-    let table = TASKLIST.read();
-    crate::task::cputime::thread_group_cputime_adjusted(&table, pid)
-}
-
-/// User and system time, ns
-pub type Times = (u64, u64);
-
-/// Process `pid`'s user and system time with its reaped children's,
-/// TASKLIST held (Linux getrusage(p, RUSAGE_BOTH): a wait's rusage for a
-/// stopped, continued or ptrace-stopped child, wait_task_stopped and
-/// wait_task_continued)
-pub fn rusage_both(table: &GlobalTaskTable, pid: Pid) -> Times {
-    let ((u, s), sig) = crate::task::cputime::group_adjusted(table, pid);
-    let (cu, cs) = sig.map_or((0, 0), |g| g.child_times(table));
-    (u.saturating_add(cu), s.saturating_add(cs))
-}
-
-/// The calling process's children's CPU time (cutime, cstime)
-pub fn children_times() -> (u64, u64) {
-    let table = TASKLIST.read();
-    table
-        .view(&current())
-        .and_then(|t| t.signal().cloned())
-        .map_or((0, 0), |s| s.child_times(&table))
 }
 
 /// Task `t`'s CPU affinity mask; None once it is reaped
@@ -2532,22 +2221,13 @@ pub fn set_task_cpus_allowed(t: &Task, mask: crate::util::cpumask::CpuSet) -> Ke
     set_cpus_allowed_ptr(t, &mask)
 }
 
-/// Get the total number of tasks in the system
-///
-/// This counts all tasks including zombies, used by sysinfo syscall.
-/// Acquires TASKLIST lock briefly.
-pub fn task_count() -> usize {
-    let table = TASKLIST.read();
-    table.len()
-}
-
 /// Set task `t`'s nice value (Linux set_user_nice: static_prio,
 /// whatever its policy; it counts for the fair class)
 ///
 /// ESRCH once it is reaped
 pub fn set_task_nice(t: &Task, nice: i32) -> KernelResult<()> {
     esrch_if_reaped(t)?;
-    let static_prio = (i32::from(sched::DEFAULT_PRIO) + nice.clamp(-20, 19)) as u8;
+    let static_prio = (i32::from(entity::DEFAULT_PRIO) + nice.clamp(-20, 19)) as u8;
     change_class(t, |se| {
         se.set_params(se.class(), se.policy(), static_prio, se.rt_priority())
     });
@@ -2559,7 +2239,7 @@ pub fn set_task_nice(t: &Task, nice: i32) -> KernelResult<()> {
 /// its pi_lock and rq lock): a queued task moves to its new list and
 /// may preempt; the running one reschedules, so the next pick sees the
 /// change
-fn change_class(p: &Task, f: impl FnOnce(&sched::SchedEntity)) {
+fn change_class(p: &Task, f: impl FnOnce(&entity::SchedEntity)) {
     let _pi = p.pi_lock.lock();
     if !cpu_has_scheduler(p.cpu()) {
         f(&p.se);
@@ -2633,26 +2313,5 @@ pub fn try_schedule() {
     unsafe {
         switch_mm(next_mm);
         CurrentArch::context_switch_first((*next).se.ctx(), next_kstack, next_tls, next_gs);
-    }
-}
-
-// =============================================================================
-// Personality accessors
-// =============================================================================
-
-/// Get the current task's personality value
-///
-/// Default is 0 (PER_LINUX).
-pub fn get_current_personality() -> u32 {
-    let table = TASKLIST.read();
-    table.view(&current()).map_or(0, |t| t.personality)
-}
-
-/// Set the current task's personality value
-pub fn set_current_personality(personality: u32) {
-    let me = current();
-    let mut table = TASKLIST.write();
-    if let Some(mut task) = table.view_mut(&me) {
-        task.personality = personality;
     }
 }

@@ -225,7 +225,7 @@ unsafe fn load_state(st: *const UserFpsimdState) {
 /// not the running task's (Linux fpsimd_save_user_state: `last->st`);
 /// its CPU's FP context claimed or interrupts off
 fn save_user_state() {
-    if crate::task::percpu::current().has_tif(tif::FOREIGN_FPSTATE) {
+    if crate::task::current::current().has_tif(tif::FOREIGN_FPSTATE) {
         return;
     }
     let last = this_cpu().fpsimd_last_state.load(Ordering::Relaxed);
@@ -279,7 +279,7 @@ pub fn exit_to_user_mode_work(work: u32) {
     if work & tif::FOREIGN_FPSTATE == 0 {
         return;
     }
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let _ctx = CpuFpContext::get();
     if me.test_and_clear_tif(tif::FOREIGN_FPSTATE) {
         // SAFETY: the running task's own state, under the CPU's FP
@@ -308,7 +308,7 @@ fn flush_task_state(t: &Task) {
 pub fn save_and_flush_current_state() {
     let _ctx = CpuFpContext::get();
     save_user_state();
-    flush_task_state(&crate::task::percpu::current());
+    flush_task_state(&crate::task::current::current());
 }
 
 /// Run `f` on the running task's saved FP/SIMD state, flushed by
@@ -318,7 +318,7 @@ pub fn save_and_flush_current_state() {
 /// `f` does not change the running task's FP/SIMD state (it may sleep:
 /// a switch saves nothing into a flushed state).
 pub unsafe fn with_current_state<R>(f: impl FnOnce(&UserFpsimdState) -> R) -> R {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     assert!(
         me.has_tif(tif::FOREIGN_FPSTATE),
         "fpsimd: state not flushed"
@@ -332,7 +332,7 @@ pub unsafe fn with_current_state<R>(f: impl FnOnce(&UserFpsimdState) -> R) -> R 
 /// `save_and_flush_current_state` (checked): its return to user mode
 /// loads it (Linux fpsimd_update_current_state)
 pub fn update_current_state(state: &UserFpsimdState) {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     assert!(
         me.has_tif(tif::FOREIGN_FPSTATE),
         "fpsimd: state not flushed"
@@ -347,7 +347,7 @@ pub fn update_current_state(state: &UserFpsimdState) {
 /// flush_thread -> fpsimd_flush_thread), loaded on the return to user
 /// mode
 pub fn flush_thread() {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let _ctx = CpuFpContext::get();
     flush_task_state(&me);
     // SAFETY: the running task's own state, flushed: only it accesses it
@@ -363,7 +363,7 @@ pub fn flush_thread() {
 /// `child` was made by the running task and has not run.
 pub unsafe fn dup_thread(child: &Task) {
     save_and_flush_current_state();
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     // SAFETY: the parent's state is flushed and its own; the child has
     // not run: only its creator, the running task, accesses its state
     // (type invariant, the caller's contract)

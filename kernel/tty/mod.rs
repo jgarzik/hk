@@ -275,8 +275,8 @@ impl TtyPort {
     const fn new() -> Self {
         Self {
             initialized: false,
-            close_delay: (50 * 1000 / 100 / crate::task::percpu::TICK_MS) as u32,
-            closing_wait: (3000 * 1000 / 100 / crate::task::percpu::TICK_MS) as u32,
+            close_delay: (50 * 1000 / 100 / crate::task::sched::TICK_MS) as u32,
+            closing_wait: (3000 * 1000 / 100 / crate::task::sched::TICK_MS) as u32,
         }
     }
 }
@@ -1098,7 +1098,7 @@ impl Tty {
         let (pid, kind) = match self.pgrp() {
             Some(pg) => (pg, PidType::Pgrp),
             None => {
-                let me = crate::task::percpu::current_tid();
+                let me = crate::task::current::current_tid();
                 let pid = u32::try_from(me)
                     .ok()
                     .and_then(|n| crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, n))
@@ -1120,7 +1120,7 @@ impl Tty {
     /// (0: none) end the wait
     pub fn wait_until_sent(&self, timeout: u64) {
         let t = if timeout == 0 {
-            crate::task::percpu::MAX_SCHEDULE_TIMEOUT
+            crate::task::sched::MAX_SCHEDULE_TIMEOUT
         } else {
             timeout
         };

@@ -25,7 +25,7 @@ use super::termios::*;
 use crate::fs::File;
 use crate::fs::flags::O_NONBLOCK;
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::task::percpu::MAX_SCHEDULE_TIMEOUT;
+use crate::task::sched::MAX_SCHEDULE_TIMEOUT;
 use crate::util::error::KernelError;
 
 /// Read ring size (Linux N_TTY_BUF_SIZE)
@@ -758,7 +758,7 @@ pub fn read(tty: &Tty, file: &File, to: &mut IovDest<'_>) -> Result<usize, Kerne
     }
     let t = tty.get_termios();
     let canon = t.c_lflag & ICANON != 0;
-    let deci = |v: u8| crate::task::percpu::ms_to_ticks(u64::from(v) * 100);
+    let deci = |v: u8| crate::task::sched::ms_to_ticks(u64::from(v) * 100);
     let (mut min, mut time, mut timeout) = (0, 0, MAX_SCHEDULE_TIMEOUT);
     if !canon {
         min = usize::from(t.c_cc[VMIN]);

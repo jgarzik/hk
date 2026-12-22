@@ -33,7 +33,7 @@ use crate::mm::Vma;
 use crate::mm::vma::{
     MAP_SHARED, PROT_READ as VMA_PROT_READ, PROT_WRITE as VMA_PROT_WRITE, VM_SHARED, VM_SHM,
 };
-use crate::task::percpu::current_pid;
+use crate::task::current::current_pid;
 use crate::time::TIMEKEEPER;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
@@ -374,7 +374,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     if shmaddr == 0 && shmflg & SHM_REMAP != 0 {
         return Err(einval);
     }
-    let mm = crate::task::percpu::current()
+    let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::OutOfMemory)?;
     let mut replaced = Vec::new();
@@ -548,7 +548,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
 
             // Must be owner or have CAP_SYS_ADMIN; only uid, gid, mode
             // change
-            let uid = crate::task::percpu::current_cred().euid;
+            let uid = crate::task::current::current_cred().euid;
             let now = current_time_secs();
             let perm = shm.perm();
             {
@@ -575,7 +575,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
                 .find_by_id(shmid)
                 .ok_or(KernelError::InvalidArgument)?;
 
-            let uid = crate::task::percpu::current_cred().euid;
+            let uid = crate::task::current::current_cred().euid;
             let perm = shm.perm();
             if !KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, uid) {
                 return Err(KernelError::NotPermitted);
@@ -613,7 +613,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
                 .shm_ids()
                 .find_by_id(shmid)
                 .ok_or(KernelError::InvalidArgument)?;
-            let uid = crate::task::percpu::current_cred().euid;
+            let uid = crate::task::current::current_cred().euid;
             let perm = shm.perm();
             let owner = perm.lock.lock().uid;
             if !crate::task::capable(crate::task::CAP_IPC_LOCK) && uid != owner && uid != perm.cuid

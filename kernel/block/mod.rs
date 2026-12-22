@@ -9,6 +9,7 @@ pub mod blkdev;
 pub mod claim;
 pub mod dio;
 pub mod genhd;
+pub mod ioprio;
 pub mod part;
 pub mod plug;
 

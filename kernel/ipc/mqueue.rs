@@ -314,7 +314,7 @@ impl MqQueue {
     /// A queue charged as `charge` (see [`mq_charge`])
     fn new(mode: u32, maxmsg: i64, msgsize: i64, charge: (UcountsRef, u64)) -> Self {
         // Get current task's effective uid/gid as owner
-        let cred = crate::task::percpu::current_cred();
+        let cred = crate::task::current::current_cred();
         Self {
             maxmsg,
             msgsize,
@@ -339,7 +339,7 @@ impl MqQueue {
             O_WRONLY => MAY_WRITE,
             _ => MAY_READ | MAY_WRITE,
         };
-        let cred = crate::task::percpu::current_cred();
+        let cred = crate::task::current::current_cred();
         crate::fs::dac::permission_ids(
             &cred,
             self.uid,
@@ -356,7 +356,7 @@ impl MqQueue {
     /// there are everyone's, so the sticky bit decides (check_sticky):
     /// the queue's owner, the directory's (root) or CAP_FOWNER
     fn may_unlink(&self) -> bool {
-        let cred = crate::task::percpu::current_cred();
+        let cred = crate::task::current::current_cred();
         cred.fsuid == self.uid || cred.fsuid == 0 || crate::task::capable(crate::task::CAP_FOWNER)
     }
 
@@ -497,7 +497,7 @@ impl MqQueue {
 /// ns_of_pid(notify_owner)))
 fn mesgq_info(sig: Signal, value: u64, owner: &crate::task::pid::Pid) -> crate::signal::SendInfo {
     use crate::signal::{SendInfo, SigFields, SigInfo, si_code};
-    let me = crate::task::percpu::current_pid();
+    let me = crate::task::current::current_pid();
     let fields = SigFields::Rt {
         pid: crate::task::pid::nr_ns(me, owner.ns()) as i32,
         uid: crate::task::current_cred().uid,
@@ -573,7 +573,7 @@ impl FileOps for MqFileOps {
     /// (Linux mqueue_flush_file)
     fn flush(&self, file: &File) {
         if let Some(mq) = mq_of(file) {
-            let me = crate::task::percpu::current_pid();
+            let me = crate::task::current::current_pid();
             let removed = {
                 let mut msgs = mq.queue.messages.lock();
                 if msgs
@@ -632,7 +632,7 @@ fn mq_bytes(maxmsg: i64, msgsize: i64) -> u64 {
 /// without CAP_SYS_RESOURCE, EMFILE past `limit` (the caller's
 /// RLIMIT_MSGQUEUE); the charge, holding a reference to the counters
 fn mq_charge(bytes: u64, limit: u64) -> Result<(UcountsRef, u64), KernelError> {
-    let ucounts = crate::task::percpu::current_cred().ucounts;
+    let ucounts = crate::task::current::current_cred().ucounts;
     let cap = crate::task::capable(crate::task::CAP_SYS_RESOURCE);
     let mut queues = MQ_ACCT.lock();
     if *queues >= QUEUES_MAX && !cap {
@@ -935,7 +935,7 @@ pub fn sys_mq_notify(mqdes: crate::task::Fd, sevp_ptr: UserPtr<SigEvent>) -> Ker
     let file = fget(mqdes)?;
     let mq_ops = mq_of(&file).ok_or(KernelError::BadFd)?;
 
-    let current_pid = crate::task::percpu::current_pid();
+    let current_pid = crate::task::current::current_pid();
 
     let Some(kind) = kind else {
         // Remove notification (only if we own it)

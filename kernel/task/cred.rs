@@ -1,11 +1,12 @@
 //! Credential switches (Linux kernel/cred.c): commit_creds' publish and
 //! the current task's id setters the set*id syscalls build on.
 
-use super::percpu::{current, current_cred};
+use super::current::{current, current_cred, current_pid};
 use super::tasklist::TASKLIST;
 use crate::ns::Namespace;
-use crate::task::{Cred, Task};
-use crate::util::error::KernelError;
+use crate::task::{Cred, KernelCap, Task};
+use crate::uaccess::UserPtr;
+use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;
 
@@ -282,5 +283,207 @@ pub fn set_current_fsgid(fsgid: crate::task::Gid) -> Result<(), KernelError> {
     let mut new_cred = crate::task::prepare_creds();
     new_cred.fsgid = fsgid;
     crate::task::commit_creds(try_arc(new_cred)?);
+    Ok(())
+}
+
+// =============================================================================
+// Capability syscalls (capget, capset)
+// =============================================================================
+
+// Linux capability version constants (for syscall ABI)
+/// Legacy 32-bit capability version
+pub const _LINUX_CAPABILITY_VERSION_1: u32 = 0x19980330;
+/// Deprecated 64-bit capability version
+pub const _LINUX_CAPABILITY_VERSION_2: u32 = 0x20071026;
+/// Current 64-bit capability version
+pub const _LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
+/// Number of u32s per capability set in version 3
+pub const _LINUX_CAPABILITY_U32S_3: usize = 2;
+
+/// User-space capability header (for syscall ABI)
+///
+/// Matches Linux's `struct __user_cap_header_struct`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CapUserHeader {
+    pub version: u32,
+    pub pid: i32,
+}
+crate::pod!(CapUserHeader { version, pid });
+
+/// User-space capability data (for syscall ABI)
+///
+/// Matches Linux's `struct __user_cap_data_struct`
+/// Note: For version 3, userspace provides an array of 2 of these
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CapUserData {
+    pub effective: u32,
+    pub permitted: u32,
+    pub inheritable: u32,
+}
+crate::pod!(CapUserData {
+    effective,
+    permitted,
+    inheritable
+});
+
+/// Validate capability header version and return number of u32s to copy
+///
+/// If the version is invalid, writes the current version back to the header
+/// and returns EINVAL.
+fn cap_validate_magic(header: UserPtr<CapUserHeader>) -> KernelResult<(usize, i32)> {
+    use crate::uaccess::{get_user, put_user};
+
+    if header.is_null() {
+        return Err(KernelError::BadAddress);
+    }
+    let hdr: CapUserHeader = get_user::<CapUserHeader>(header.addr())?;
+    match hdr.version {
+        // Legacy 32-bit version - only 1 u32 per set
+        _LINUX_CAPABILITY_VERSION_1 => Ok((1, hdr.pid)),
+        // 64-bit versions - 2 u32s per set
+        _LINUX_CAPABILITY_VERSION_2 | _LINUX_CAPABILITY_VERSION_3 => {
+            Ok((_LINUX_CAPABILITY_U32S_3, hdr.pid))
+        }
+        _ => {
+            // Invalid version - write current version back and return EINVAL
+            let current_version = CapUserHeader {
+                version: _LINUX_CAPABILITY_VERSION_3,
+                pid: 0,
+            };
+            let _ = put_user::<CapUserHeader>(header.addr(), current_version);
+            Err(KernelError::InvalidArgument)
+        }
+    }
+}
+
+/// sys_capget - get capabilities of a process
+///
+/// Gets the capabilities of the target process. The target can be:
+/// - 0: current process
+/// - current pid: current process
+/// - other pid: that process (requires appropriate permissions)
+///
+/// If dataptr is NULL and the version is valid, returns 0 (version query).
+/// Otherwise, copies capability data to userspace.
+pub fn sys_capget(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) -> KernelResult<()> {
+    use crate::uaccess::put_user;
+
+    // Validate version and get number of u32s to copy
+    let (tocopy, pid) = match cap_validate_magic(header) {
+        Ok(r) => r,
+        // If dataptr is NULL and we got EINVAL, this is a version query
+        Err(KernelError::InvalidArgument) if data.is_null() => return Ok(()),
+        Err(e) => return Err(e),
+    };
+
+    // If dataptr is NULL, this is just a version query (already validated)
+    if data.is_null() {
+        return Ok(());
+    }
+
+    // Get current pid
+    let current_pid = super::pid::vnr(current_pid()) as i32;
+
+    // Determine which credentials to read
+    let cred = if pid == 0 || pid == current_pid {
+        // Query our own capabilities
+        super::current_cred()
+    } else if pid < 0 {
+        return Err(KernelError::InvalidArgument);
+    } else {
+        // Query another process's capabilities
+        // For now, only support querying current process
+        // Full implementation would use find_task_by_vpid and RCU
+        return Err(KernelError::NoProcess);
+    };
+
+    // Build capability data arrays
+    // Linux uses 2 CapUserData structs for 64-bit capability representation
+    let mut kdata = [CapUserData::default(); 2];
+    kdata[0].effective = cred.cap_effective.low();
+    kdata[1].effective = cred.cap_effective.high();
+    kdata[0].permitted = cred.cap_permitted.low();
+    kdata[1].permitted = cred.cap_permitted.high();
+    kdata[0].inheritable = cred.cap_inheritable.low();
+    kdata[1].inheritable = cred.cap_inheritable.high();
+
+    // Copy to user space
+    for (i, item) in kdata.iter().enumerate().take(tocopy) {
+        let dst = data.offset(i).ok_or(KernelError::BadAddress)?;
+        put_user::<CapUserData>(dst.addr(), *item)?;
+    }
+    Ok(())
+}
+
+/// sys_capset - set capabilities of current process
+///
+/// Sets the capabilities of the current process. The pid in the header
+/// must be 0 or the current process's pid.
+///
+/// Restrictions:
+/// - I (inheritable): raised bits must be subset of old permitted
+/// - P (permitted): raised bits must be subset of old permitted
+/// - E (effective): must be subset of new permitted
+pub fn sys_capset(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) -> KernelResult<()> {
+    use crate::uaccess::get_user;
+
+    // Validate version and get number of u32s to copy
+    let (tocopy, pid) = cap_validate_magic(header)?;
+
+    // Get current pid
+    let current_pid = super::pid::vnr(current_pid()) as i32;
+
+    // May only affect current process (Linux restriction since kernel 2.6.27)
+    if pid != 0 && pid != current_pid {
+        return Err(KernelError::NotPermitted);
+    }
+
+    // Read capability data from user space
+    let mut kdata = [CapUserData::default(); 2];
+    for (i, item) in kdata.iter_mut().enumerate().take(tocopy) {
+        let src = data.offset(i).ok_or(KernelError::BadAddress)?;
+        *item = get_user::<CapUserData>(src.addr())?;
+    }
+
+    // Combine 32-bit values into 64-bit capabilities, masking invalid bits
+    // (Linux `sys_capset` / `CAP_VALID_MASK`)
+    let mask = super::CAP_FULL_SET;
+    let effective = KernelCap::from_u32s(kdata[0].effective, kdata[1].effective).intersect(&mask);
+    let permitted = KernelCap::from_u32s(kdata[0].permitted, kdata[1].permitted).intersect(&mask);
+    let inheritable =
+        KernelCap::from_u32s(kdata[0].inheritable, kdata[1].inheritable).intersect(&mask);
+
+    // Get current credentials
+    let old_cred = super::current_cred();
+
+    // Validate capability changes (Linux `security/commoncap.c` `cap_capset`):
+    // 1. Without CAP_SETPCAP, new pI must be subset of old pI | old pP
+    // 2. Always, new pI must be subset of old pI | old bset
+    // 3. New pP must be subset of old pP
+    // 4. New pE must be subset of new pP
+    if !super::capable(super::CAP_SETPCAP)
+        && !inheritable.is_subset(&old_cred.cap_inheritable.union(&old_cred.cap_permitted))
+    {
+        return Err(KernelError::NotPermitted);
+    }
+    if !inheritable.is_subset(&old_cred.cap_inheritable.union(&old_cred.cap_bset))
+        || !permitted.is_subset(&old_cred.cap_permitted)
+        || !effective.is_subset(&permitted)
+    {
+        return Err(KernelError::NotPermitted);
+    }
+
+    // Create new credentials with updated capabilities and preserve the
+    // ambient invariant: pA' = pA & pP' & pI'
+    let mut new_cred = old_cred;
+    new_cred.cap_effective = effective;
+    new_cred.cap_permitted = permitted;
+    new_cred.cap_inheritable = inheritable;
+    new_cred.cap_ambient = new_cred
+        .cap_ambient
+        .intersect(&permitted.intersect(&inheritable));
+    super::commit_creds(try_arc(new_cred)?);
     Ok(())
 }

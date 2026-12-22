@@ -155,7 +155,7 @@ impl PeerCred {
         Self {
             pid: crate::task::pid::find_pid(
                 &crate::ns::INIT_PID_NS,
-                crate::task::percpu::current_pid() as u32,
+                crate::task::current::current_pid() as u32,
             ),
             uid: c.euid,
             gid: c.egid,

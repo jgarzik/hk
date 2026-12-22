@@ -139,7 +139,7 @@ extern "C" fn kernel_thread_start() {
 
 /// Called after context switch to a new kernel thread to release scheduler lock
 extern "C" fn finish_context_switch() {
-    crate::task::percpu::finish_context_switch();
+    crate::task::sched::finish_context_switch();
 }
 
 /// Called when a kernel thread returns (should not normally happen)
@@ -174,7 +174,7 @@ pub extern "C" fn clone_child_entry() -> ! {
         // Out through the child's pt_regs (ret_to_user masks DAIF)
         "b ret_to_user",
         finish_switch = sym finish_context_switch,
-        write_child_tid = sym crate::task::percpu::write_child_tid_if_needed,
+        write_child_tid = sym crate::task::sched::write_child_tid_if_needed,
         exit_work = sym ret_from_fork,
     );
 }

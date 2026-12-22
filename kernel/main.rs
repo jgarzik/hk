@@ -243,11 +243,11 @@ fn boot_scheduler() -> task::tasklist::TaskRef {
     let kernel_stack = mm::vmstack::alloc()
         .expect("Failed to allocate kernel stack for init")
         .leak()
-        + task::percpu::KERNEL_STACK_SIZE as u64;
+        + task::sched::KERNEL_STACK_SIZE as u64;
 
     cgroup::cgroup_init_early();
-    task::percpu::init();
-    let init = task::percpu::create_user_task(task::percpu::UserTaskConfig {
+    task::sched::init();
+    let init = task::sched::create_user_task(task::sched::UserTaskConfig {
         pgid: 0,
         sid: 0,
         kstack_top: kernel_stack,
@@ -257,10 +257,10 @@ fn boot_scheduler() -> task::tasklist::TaskRef {
     .expect("Failed to create user task");
 
     crate::sync::rcu::start();
-    task::percpu::init_ap_schedulers();
+    task::sched::init_ap_schedulers();
     crate::sync::rcu::spawn_core_kthreads();
     crate::time::timer::start_ktimers();
-    crate::task::stop_machine::start();
+    crate::task::sched::stop_machine::start();
     crate::task::workqueue::init();
     crate::net::start_threads();
     CurrentArch::enable_interrupts();

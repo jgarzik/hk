@@ -269,7 +269,7 @@ pub(super) fn lookup_pid_ns_entry(
 /// proc_self_get_link)
 pub(super) fn self_link(inode: &Inode) -> Result<Vec<u8>, KernelError> {
     let ns = opts::pid_ns(inode);
-    match crate::task::pid::nr_ns(crate::task::percpu::current_pid(), &ns) {
+    match crate::task::pid::nr_ns(crate::task::current::current_pid(), &ns) {
         0 => Err(KernelError::NotFound),
         n => Ok(alloc::format!("{n}").into_bytes()),
     }
@@ -280,7 +280,7 @@ pub(super) fn self_link(inode: &Inode) -> Result<Vec<u8>, KernelError> {
 /// text allocated GFP_ATOMIC, ECHILD if that fails
 pub(super) fn self_link_rcu(r: &ProcRcu) -> Result<Vec<u8>, KernelError> {
     let ns = r.opts().ok_or(KernelError::NoChild)?.pid_ns_ref();
-    let n = crate::task::pid::nr_ns(crate::task::percpu::current_pid(), ns);
+    let n = crate::task::pid::nr_ns(crate::task::current::current_pid(), ns);
     if n == 0 {
         return Err(KernelError::NotFound);
     }
@@ -852,7 +852,7 @@ pub(super) fn write_pid_rw(
     // Linux proc_loginuid_write checks self-only (EPERM) and *ppos != 0
     // (EINVAL) before touching the user buffer.
     if matches!(kind, PidRwKind::LoginUid) {
-        if t.tid() != crate::task::percpu::current_tid() {
+        if t.tid() != crate::task::current::current_tid() {
             return Err(KernelError::NotPermitted);
         }
         if pos != 0 {
@@ -872,7 +872,7 @@ pub(super) fn write_pid_rw(
             return Ok(0);
         }
         // Linux comm_write: any thread in the same thread group may write.
-        if t.pid != crate::task::percpu::current_pid() {
+        if t.pid != crate::task::current::current_pid() {
             return Err(KernelError::InvalidArgument);
         }
         // Linux comm_write copies up to TASK_COMM_LEN - 1 (15) bytes without
@@ -1052,7 +1052,7 @@ pub(super) fn get_task_cgroup_path(t: &TaskRef) -> Vec<u8> {
 
     // Seen from the reader's cgroup namespace (Linux proc_cgroup_show:
     // current->nsproxy->cgroup_ns)
-    let cgroup_ns = crate::task::percpu::current()
+    let cgroup_ns = crate::task::current::current()
         .nsproxy()
         .map_or_else(|| INIT_CGROUP_NS.clone(), |ns| ns.cgroup_ns.clone());
     cgroup_ns.translate_path(&cgroup)

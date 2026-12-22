@@ -105,7 +105,7 @@ fn lock_mount_beneath(p: &Path) -> Result<(LockedMp, MountRef), KernelError> {
         if top_mnt.flags() & MNT_LOCKED != 0 || !check_mnt(&parent) {
             return Err(KernelError::InvalidArgument);
         }
-        if let Some(fs) = crate::task::percpu::current_fs()
+        if let Some(fs) = crate::task::current::current_fs()
             && MountRef::ptr_eq(&top_mnt, &fs.get_root().mnt)
         {
             return Err(KernelError::InvalidArgument);
@@ -351,7 +351,7 @@ pub struct StatMountData {
 
 /// Look up a visible mount by its unique 64-bit `mnt_id_unique` for `statmount(2)`.
 pub fn statmount_lookup(mnt_id_unique: u64) -> Result<StatMountData, KernelError> {
-    let fs = crate::task::percpu::current_fs().ok_or(KernelError::NotFound)?;
+    let fs = crate::task::current::current_fs().ok_or(KernelError::NotFound)?;
     let root = fs.get_root();
     let ns_obj = crate::ns::current_mnt_ns();
     let g = namespace_read();
@@ -408,7 +408,7 @@ pub fn listmount_lookup(
     reverse: bool,
     max: usize,
 ) -> Result<Vec<u64>, KernelError> {
-    let fs = crate::task::percpu::current_fs().ok_or(KernelError::NotFound)?;
+    let fs = crate::task::current::current_fs().ok_or(KernelError::NotFound)?;
     let root = fs.get_root();
     let ns_obj = crate::ns::current_mnt_ns();
     let g = namespace_read();
@@ -462,7 +462,7 @@ pub fn listmount_lookup(
 /// filesystem is currently mounted on top of it. Matches by `devid`
 /// (`new_encode_dev(major, minor)`) and/or mountpoint path.
 pub fn open_autofs_mount(devid: u32, path_hint: &[u8]) -> Result<Path, KernelError> {
-    let fs = crate::task::percpu::current_fs().ok_or(KernelError::NotFound)?;
+    let fs = crate::task::current::current_fs().ok_or(KernelError::NotFound)?;
     let root = fs.get_root();
     let ns_obj = crate::ns::current_mnt_ns();
     let g = namespace_read();
@@ -505,7 +505,7 @@ pub fn is_mountpoint_at(
     if path_bytes.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
-    let fs = crate::task::percpu::current_fs().ok_or(KernelError::NotFound)?;
+    let fs = crate::task::current::current_fs().ok_or(KernelError::NotFound)?;
     let root = fs.get_root();
     let ns_obj = crate::ns::current_mnt_ns();
     let found_sb: Option<(u32, SbActive)> = {

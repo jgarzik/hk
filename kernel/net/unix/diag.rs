@@ -169,7 +169,7 @@ impl UnixTable {
         emit: &mut dyn FnMut(&Arc<UnixSock>) -> bool,
     ) {
         while let Some(bucket) = self.buckets.get(pos.slot) {
-            crate::task::percpu::cond_resched();
+            crate::task::sched::cond_resched();
             let mut b = Batch::<Arc<UnixSock>>::default();
             let mut n = 0;
             let mut passed = pos.num;

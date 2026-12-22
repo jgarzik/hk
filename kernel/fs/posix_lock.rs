@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 use crate::fs::file::seek;
 use crate::fs::{File, InodeRef};
-use crate::task::percpu::current_pid;
+use crate::task::current::current_pid;
 use crate::util::error::KernelError;
 
 // =============================================================================
@@ -499,7 +499,7 @@ pub fn posix_setlkw(file: &File, flock: &Flock) -> Result<(u64, u64), KernelErro
     let range = resolve_range(flock, file)?;
     let me = current_owner();
     let pid = current_pid();
-    let tid = crate::task::percpu::current_tid();
+    let tid = crate::task::current::current_tid();
     loop {
         let g = inode.i_flctx.generation();
         match set(&inode, me, pid, range, flock.l_type) {
@@ -552,7 +552,7 @@ pub fn ofd_owner(file: &File) -> u64 {
 /// fl_owner = current->files), shared by CLONE_FILES; a task without
 /// one (kernel threads) is owned by its pid, kept apart by the top bit
 pub fn current_owner() -> u64 {
-    match crate::task::percpu::current().files() {
+    match crate::task::current::current().files() {
         Some(f) => f.id(),
         None => current_pid() | 1 << 63,
     }

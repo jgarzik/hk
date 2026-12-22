@@ -32,7 +32,7 @@ use super::ring::AioRing;
 use crate::io::eventfd::Eventfd;
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::{WaitEntry, WaitQueue, signal_pending};
-use crate::task::percpu::{SleepState, WakeMode, try_to_wake_up};
+use crate::task::sched::{SleepState, WakeMode, try_to_wake_up};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::time::hrtimer::HrClock;
 use crate::uaccess::copy_to_user;

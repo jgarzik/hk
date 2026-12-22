@@ -2,7 +2,7 @@
 //!
 //! A [`TimerList`] (Linux timer_list) is embedded in its owner, pinned
 //! (a static, a heap object, or the stack of a sleeper), and fires at a
-//! jiffy (`task::percpu::get_ticks`, TICK_MS = 10 ms), optionally not
+//! jiffy (`task::sched::get_ticks`, TICK_MS = 10 ms), optionally not
 //! before a CLOCK_MONOTONIC instant (`mod_timer_ns`). Each CPU has two
 //! bases, each a 64-slot hashed wheel:
 //! - HARD: callbacks run in that CPU's tick interrupt, with interrupts
@@ -41,7 +41,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering
 
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{IrqSpinlock, LockedCell};
-use crate::task::percpu::{TICK_NS, get_ticks};
+use crate::task::sched::{TICK_NS, get_ticks};
 use crate::util::list::{Link, List};
 
 /// A timer callback (Linux timer_list.function); the owner is reached
@@ -208,7 +208,7 @@ impl TimerList {
             if w.detach(self) {
                 detached += 1;
             }
-            if w.running != me || w.runner == crate::task::percpu::current_tid() {
+            if w.running != me || w.runner == crate::task::current::current_tid() {
                 return detached;
             }
             drop(w);
@@ -385,7 +385,7 @@ impl TimerBase {
             // under the lock, the lock dropped for the callback, cleared
             // once it is taken again
             w.running = p.addr();
-            w.runner = crate::task::percpu::current_tid();
+            w.runner = crate::task::current::current_tid();
             drop(w);
             // `t` may be freed by its callback: not touched after it
             (t.func)(t);
@@ -464,7 +464,7 @@ fn ktimers(cpu: u32) {
         crate::time::hrtimer::run_soft(cpu);
         // A scheduling point between passes: callbacks due again at
         // once cannot keep this CPU's tasks off it
-        crate::task::percpu::cond_resched();
+        crate::task::sched::cond_resched();
     }
 }
 
@@ -488,7 +488,7 @@ pub fn wait_soft(cpu: u32, cond: impl FnMut() -> bool) {
 /// Start `ktimers/N` on every CPU with a scheduler
 pub fn start_ktimers() {
     for cpu in 0..crate::cpu::nr_cpu_ids() {
-        if !crate::task::percpu::cpu_has_scheduler(cpu) {
+        if !crate::task::sched::cpu_has_scheduler(cpu) {
             continue;
         }
         let name = alloc::format!("ktimers/{}", cpu);

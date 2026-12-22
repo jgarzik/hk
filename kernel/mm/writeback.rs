@@ -29,7 +29,7 @@ use crate::task::workqueue::{DelayedWork, Workqueue, wq_flags};
 /// (vm.dirty_writeback_centisecs)
 fn interval() -> u64 {
     let cs = WRITEBACK_CS.load(Ordering::Relaxed).max(1);
-    cs * 10 / crate::task::percpu::TICK_MS
+    cs * 10 / crate::task::sched::TICK_MS
 }
 
 /// The writeback workqueue (Linux bdi_wq: WQ_MEM_RECLAIM, so writeback
@@ -196,7 +196,7 @@ const DIRTIED_PAUSE: u64 = 32;
 /// `n` pages were dirtied by the current task on this CPU (Linux
 /// account_page_dirtied: current->nr_dirtied, bdp_ratelimits)
 pub fn dirtied(n: i64) {
-    crate::sync::Sole::sole_add(&crate::task::percpu::current().nr_dirtied, n as u64);
+    crate::sync::Sole::sole_add(&crate::task::current::current().nr_dirtied, n as u64);
     let _irq = crate::sync::local_irq_guard();
     let w = BDP_RATELIMITS.this();
     w.store(w.load(Ordering::Relaxed) + n, Ordering::Relaxed);
@@ -219,7 +219,7 @@ fn ratelimit_due() -> bool {
         0 => set_ratelimit(),
         r => r,
     };
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let task_due = me.nr_dirtied.load(Ordering::Relaxed) >= DIRTIED_PAUSE;
     let due = {
         let _irq = crate::sync::local_irq_guard();

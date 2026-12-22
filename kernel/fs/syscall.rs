@@ -89,7 +89,7 @@ pub fn get_nofile_limit() -> u64 {
 /// Panics if the current task doesn't have an FD table registered,
 /// which would indicate a kernel bug.
 pub fn current_fd_table() -> alloc::sync::Arc<crate::task::fdtable::Files> {
-    crate::task::percpu::current()
+    crate::task::current::current()
         .files()
         .expect("current task has no FD table")
 }

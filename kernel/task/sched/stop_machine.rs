@@ -85,7 +85,7 @@ fn stop_one_cpu_raw(cpu: u32, func: fn(usize), arg: usize) -> bool {
             break;
         }
         drop(w);
-        crate::task::percpu::yield_now();
+        super::core::yield_now();
     }
     st.wq.wake_all();
     done.wait();
@@ -147,14 +147,14 @@ fn stopper_thread(cpu: u32) {
 /// cpu_stop_init)
 pub fn start() {
     for cpu in 0..crate::cpu::nr_cpu_ids() {
-        if !super::percpu::cpu_has_scheduler(cpu) {
+        if !super::core::cpu_has_scheduler(cpu) {
             continue;
         }
         let name = alloc::format!("migration/{}", cpu);
-        match super::kthread::kthread_run_class(
+        match crate::task::kthread::kthread_run_class(
             &name,
             Some(cpu),
-            super::KthreadClass::Stop,
+            crate::task::KthreadClass::Stop,
             move || {
                 stopper_thread(cpu);
             },

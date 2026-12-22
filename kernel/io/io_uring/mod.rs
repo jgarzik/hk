@@ -49,7 +49,7 @@ use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::mm::page_alloc::Gfp;
 use crate::sync::Mutex;
 use crate::sync::waitqueue::WaitQueue;
-use crate::task::percpu::current;
+use crate::task::current::current;
 use crate::uaccess::{UserPtr, copy_from_user, copy_val_from_user};
 use crate::util::error::KernelResult;
 use crate::util::kalloc::try_arc;
@@ -330,7 +330,7 @@ impl IoRing {
             }
             // A batch is up to 32768 SQEs, each of which may walk the
             // pending list (Linux relies on kernel preemption here)
-            crate::task::percpu::cond_resched();
+            crate::task::sched::cond_resched();
         }
         // A chain the batch ended inside is queued as it is (Linux
         // io_submit_state_end: io_queue_sqe_fallback of the link head)
@@ -508,7 +508,7 @@ impl IoRing {
     fn chain_inline(self: &Arc<Self>, sg: &mut SubmitGuard<'_>, sqes: &mut [opreq::Sqe]) {
         let mut failed = false;
         for q in sqes {
-            crate::task::percpu::cond_resched();
+            crate::task::sched::cond_resched();
             let res = if failed {
                 Err(KernelError::Canceled)
             } else if q.opcode == IORING_OP_LINK_TIMEOUT {

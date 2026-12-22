@@ -240,7 +240,7 @@ bitflags! {
 /// its accessors: instruction_pointer, user_stack_pointer,
 /// regs_return_value, syscall_get_nr): every entry from user mode builds
 /// one at the top of the task's kernel stack
-/// (`task::percpu::current_pt_regs`)
+/// (`task::current::current_pt_regs`)
 pub trait UserRegs {
     /// The user PC
     fn ip(&self) -> u64;

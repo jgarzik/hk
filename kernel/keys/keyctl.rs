@@ -5,7 +5,7 @@
 use alloc::sync::Arc;
 use alloc::vec;
 
-use crate::task::percpu;
+use crate::task::current;
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -20,7 +20,7 @@ use super::syscall::{MAX_DESC_LEN, MAX_TYPE_LEN, user_str};
 /// The caller's real uid and gid (the user keyrings belong to the real
 /// uid, Linux cred->user)
 fn current_cred() -> (u32, u32) {
-    let cred = percpu::current_cred();
+    let cred = current::current_cred();
     (cred.uid, cred.gid)
 }
 
@@ -28,7 +28,7 @@ fn current_cred() -> (u32, u32) {
 /// positive key serial; ENOKEY
 fn find_key_create(serial: i32, create: bool) -> KernelResult<Arc<Key>> {
     let (uid, gid) = current_cred();
-    resolve_special_keyring(serial, create, &percpu::current(), uid, gid)
+    resolve_special_keyring(serial, create, &current::current(), uid, gid)
 }
 
 /// The key `serial` names: a special keyring id (not created) or a
@@ -64,7 +64,7 @@ fn need(key: &Key, perm: u32) -> KernelResult<()> {
 /// created first if `create`
 pub fn keyctl_get_keyring_id(special_id: i32, create: bool) -> KernelResult<i32> {
     let (uid, gid) = current_cred();
-    Ok(resolve_special_keyring(special_id, create, &percpu::current(), uid, gid)?.serial)
+    Ok(resolve_special_keyring(special_id, create, &current::current(), uid, gid)?.serial)
 }
 
 /// KEYCTL_JOIN_SESSION_KEYRING: join a named session keyring (creating it if
@@ -76,7 +76,7 @@ pub fn keyctl_join_session_keyring(name_ptr: UserPtr<u8>) -> KernelResult<i32> {
         Some(user_str(name_ptr, MAX_DESC_LEN)?)
     };
     let (uid, gid) = current_cred();
-    join_session_keyring(name.as_deref(), &percpu::current(), uid, gid)
+    join_session_keyring(name.as_deref(), &current::current(), uid, gid)
 }
 
 /// KEYCTL_UPDATE: a new payload of `plen` bytes for key `key_serial`
@@ -122,7 +122,7 @@ pub fn keyctl_chown(key_serial: i32, new_uid: i32, new_gid: i32) -> KernelResult
     need(&key, KEY_NEED_SETATTR)?;
     // Another owner, or a group the caller is not in, takes
     // CAP_SYS_ADMIN (EACCES); decided under the key's lock
-    let cred = percpu::current_cred();
+    let cred = current::current_cred();
     key.chown(uid, gid, |cur_uid, cur_gid| {
         let privileged = uid.is_some_and(|u| u != cur_uid)
             || gid.is_some_and(|g| g != cur_gid && !crate::fs::dac::in_group(&cred, g));
@@ -144,7 +144,7 @@ pub fn keyctl_setperm(key_serial: i32, perm: u32) -> KernelResult<()> {
     need(&key, KEY_NEED_SETATTR)?;
     // The owner (fsuid) or CAP_SYS_ADMIN, else EACCES; decided under
     // the key's lock
-    let fsuid = percpu::current_cred().fsuid;
+    let fsuid = current::current_cred().fsuid;
     key.setperm(perm, |owner| {
         if owner != fsuid && !crate::task::capable(crate::task::CAP_SYS_ADMIN) {
             return Err(KernelError::PermissionDenied);
@@ -227,7 +227,8 @@ pub fn keyctl_search(
     // destination (Linux keyctl_keyring_search)
     if dest_keyring != 0 {
         need(&key, KEY_NEED_LINK)?;
-        if let Ok(dest) = resolve_special_keyring(dest_keyring, false, &percpu::current(), uid, gid)
+        if let Ok(dest) =
+            resolve_special_keyring(dest_keyring, false, &current::current(), uid, gid)
         {
             need(&dest, KEY_NEED_WRITE)?;
             let _ = keyring_link(&dest, &key);

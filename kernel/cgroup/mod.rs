@@ -739,7 +739,7 @@ pub static CGROUP_THREADGROUP_RWSEM: crate::sync::RwSem<()> = crate::sync::RwSem
 /// (Linux cgroup_procs_write_start finds the task by find_task_by_vpid,
 /// then its group leader's whole group; exiting threads are skipped)
 pub fn thread_group(pid: Pid) -> Result<Vec<crate::task::tasklist::TaskRef>, KernelError> {
-    use crate::task::percpu::current;
+    use crate::task::current::current;
     use crate::task::tasklist::{GlobalTaskTable, find_task_by_vpid, task_ref};
     let t = if pid == 0 {
         task_ref(&current())
@@ -868,7 +868,7 @@ pub fn can_fork(into: Option<Arc<Cgroup>>) -> Result<Option<ForkCg>, KernelError
     let cg = match into {
         Some(cg) if cg.is_dead() => return Err(KernelError::NoDevice),
         Some(cg) => cg,
-        None => match get_task_cgroup(&crate::task::percpu::current()) {
+        None => match get_task_cgroup(&crate::task::current::current()) {
             Some(cg) => cg,
             None => return Ok(None),
         },

@@ -293,7 +293,7 @@ fn ap_idle_loop() -> ! {
     loop {
         // Once the BSP gave this CPU a scheduler (idle task), switch into it
         // for good; until then just take interrupts
-        crate::task::percpu::try_schedule();
+        crate::task::sched::try_schedule();
 
         // Wait for next interrupt
         // SAFETY: `wfi` halts this AP until the next interrupt arrives.

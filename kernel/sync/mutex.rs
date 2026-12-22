@@ -41,7 +41,7 @@ use super::sched::{
 };
 use super::{might_sleep, spin};
 use crate::task::Task;
-use crate::task::percpu::SleepState;
+use crate::task::sched::SleepState;
 use crate::util::error::KernelError;
 use crate::util::list::{Link, List};
 

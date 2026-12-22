@@ -56,7 +56,7 @@ use crate::io::poll::{POLLIN, POLLRDNORM, PollTable};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::{WaitEntry, WaitQueue};
 use crate::task::Fd;
-use crate::task::percpu::WakeMode;
+use crate::task::sched::WakeMode;
 use crate::time::Deadline;
 use crate::uaccess::{UserPtr, access_ok};
 use crate::util::error::KernelResult;

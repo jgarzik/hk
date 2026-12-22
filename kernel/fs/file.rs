@@ -1486,7 +1486,7 @@ fn file_free(p: *mut File) {
 
 /// Queue the release of `f` (Linux __fput_deferred)
 fn fput_deferred(f: Last) {
-    let me = crate::task::percpu::current();
+    let me = crate::task::current::current();
     let p = f.as_ptr();
     if !crate::sync::in_interrupt() && !me.is_kthread() {
         // SAFETY: `p` is live; its head is on no list (it is queued once,
