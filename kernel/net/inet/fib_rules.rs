@@ -9,9 +9,8 @@
 
 use crate::net::NetNamespace;
 use crate::net::core::fib_rules::{
-    FR_ACT_BLACKHOLE, FR_ACT_PROHIBIT, FR_ACT_TO_TBL, FR_ACT_UNREACHABLE, FRA_DSCP, FRA_DSCP_MASK,
-    FRA_DST, FRA_FLOW, FRA_FLOWLABEL, FRA_FLOWLABEL_MASK, FRA_SRC, FibRule, FibRules, RuleFlow,
-    RuleHdr, RulesOps,
+    FR_ACT_TO_TBL, FRA_DSCP, FRA_DSCP_MASK, FRA_DST, FRA_FLOW, FRA_FLOWLABEL, FRA_FLOWLABEL_MASK,
+    FRA_SRC, FibRule, FibRules, RuleFlow, RuleHdr, RulesOps,
 };
 use crate::net::device::NetDevice;
 use crate::net::inet::fib::FlowKey;
@@ -63,7 +62,7 @@ pub static FIB4_RULES_OPS: RulesOps<Fib4Rule> = RulesOps {
 };
 
 /// A namespace's rules, Linux's defaults (fib4_rules_init)
-pub fn fib4_rules_init() -> Result<FibRules, KernelError> {
+pub fn fib4_rules_init() -> Result<FibRules<Fib4Rule>, KernelError> {
     FibRules::new(
         &FIB4_RULES_OPS,
         &[
@@ -108,22 +107,13 @@ pub fn fib4_rule_match(r: &Rule, key: &FlowKey) -> bool {
 /// Linux fib4_rule_suppress: a result of too short a prefix, or through
 /// a device of the suppressed group, is passed over
 pub fn fib4_rule_suppress(r: &Rule, prefixlen: u8, dev: Option<&NetDevice>) -> bool {
-    if i32::from(prefixlen) <= r.suppress_prefixlen {
-        return true;
-    }
-    r.suppress_ifgroup != -1 && dev.is_some_and(|d| d.group() as i32 == r.suppress_ifgroup)
+    r.suppresses(prefixlen, dev)
 }
 
 /// Linux fib4_rule_action's verdict before the table lookup: Ok(table)
 /// to look up, or the action's error
 pub fn fib4_rule_action(r: &Rule) -> Result<u32, KernelError> {
-    match r.action {
-        FR_ACT_TO_TBL => Ok(r.table),
-        FR_ACT_UNREACHABLE => Err(KernelError::NetworkUnreachable),
-        FR_ACT_PROHIBIT => Err(KernelError::PermissionDenied),
-        FR_ACT_BLACKHOLE => Err(KernelError::InvalidArgument),
-        _ => Err(KernelError::InvalidArgument),
-    }
+    r.action_table()
 }
 
 /// Linux fib4_nl2rule_dscp, fib4_nl2rule_dscp_mask

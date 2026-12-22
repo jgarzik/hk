@@ -217,8 +217,7 @@ fn netdev_unregister_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetD
     crate::net::inet6::ifaddr::inet6dev_destroy(rtnl, net, dev);
     crate::net::packet::netdev_unregister(rtnl, net, dev);
     // Rules naming it detach (Linux fib_rules_event's detach_rules)
-    net.fib.rules.detach(dev);
-    net.fib6.rules.detach(dev);
+    crate::net::core::fib_rules::detach_dev(net, dev);
 }
 
 /// References an unregistered device keeps once every holder let it
@@ -477,10 +476,8 @@ pub fn dev_change_name(
     }
     ifaddr::inetdev_changename(rtnl, net, dev);
     dev.in6_dev().sysctl_register(&resolved);
-    net.fib.rules.detach(dev);
-    net.fib6.rules.detach(dev);
-    net.fib.rules.attach(dev);
-    net.fib6.rules.attach(dev);
+    crate::net::core::fib_rules::detach_dev(net, dev);
+    crate::net::core::fib_rules::attach_dev(net, dev);
     rtnetlink::notify_link(net, dev, 0);
     Ok(())
 }
@@ -551,8 +548,7 @@ pub fn dev_change_net_namespace(
     dev.in6_dev().init(target, dev.mtu(), &new_name);
     crate::net::inet::netconf::notify_new(target, dev);
     target.list_device(rtnl, Arc::clone(dev));
-    target.fib.rules.attach(dev);
-    target.fib6.rules.attach(dev);
+    crate::net::core::fib_rules::attach_dev(target, dev);
     // Retag sysfs entries and emit "add" uevent in the target namespace.
     let _ = crate::net::sysfs::netdev_rename_kobject(dev, &new_name, target.id);
     rtnetlink::notify_link(target, dev, !0);

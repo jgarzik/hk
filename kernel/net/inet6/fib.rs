@@ -16,8 +16,9 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
+use crate::net::core::fib_rules::FibRules;
 use crate::net::device::{NetDevice, flags as dev_flags};
-use crate::net::inet6::fib_rules::Fib6Rules;
+use crate::net::inet6::fib_rules::{Fib6Rule, fib6_rules_init};
 use crate::net::inet6::ifaddr::Inet6Ifaddr;
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
 use crate::net::rtnl::RtnlGuard;
@@ -344,7 +345,7 @@ impl Fib6Table {
 /// Per-namespace IPv6 FIB + policy routing rules.
 pub struct Fib6 {
     tables: RcuList<Fib6TableList>,
-    pub rules: Fib6Rules,
+    pub rules: FibRules<Fib6Rule>,
 }
 
 impl Fib6 {
@@ -355,7 +356,7 @@ impl Fib6 {
         // RTM_GETROUTE dumps resume monotonically without skipping tables.
         tables.push_back(try_arc(Fib6Table::new(RT_TABLE_MAIN))?);
         tables.push_back(try_arc(Fib6Table::new(RT_TABLE_LOCAL))?);
-        let rules = Fib6Rules::new()?;
+        let rules = fib6_rules_init()?;
         Ok(Self { tables, rules })
     }
 

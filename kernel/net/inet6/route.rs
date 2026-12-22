@@ -168,18 +168,26 @@ pub fn ip6_route_output(net: &NetNamespace, fl: &Flowi6) -> Result<Rt6Info, Kern
         });
     }
 
-    let entry = net.fib6.rules.lookup(fl, |rule, table_id| {
-        let tbl = net.fib6.get_table(table_id)?;
-        let e = tbl.lookup(fl.daddr, fl.saddr, fl.oif)?;
-        if rule.suppresses(e.dst_len, e.dev.as_deref()) {
-            return None;
-        }
-        Some(e)
-    })?;
-
-    let Some(e) = entry else {
-        return Err(KernelError::NetworkUnreachable);
-    };
+    use crate::net::inet6::fib_rules as r6;
+    let e = net
+        .fib6
+        .rules
+        .lookup(
+            &r6::rule_flow(fl),
+            |r| r6::fib6_rule_match(r, fl),
+            |r| {
+                let table = r6::fib6_rule_action(r)?;
+                Ok(net
+                    .fib6
+                    .get_table(table)
+                    .and_then(|tbl| tbl.lookup(fl.daddr, fl.saddr, fl.oif)))
+            },
+            |r, e| r6::fib6_rule_suppress(r, e.dst_len, e.dev.as_deref()),
+        )
+        .map_err(|err| match err {
+            KernelError::NoProcess => KernelError::NetworkUnreachable,
+            err => err,
+        })?;
 
     match e.rtype {
         RouteType::Blackhole => return Err(KernelError::InvalidArgument),

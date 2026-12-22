@@ -281,14 +281,8 @@ fn rcv_msg(
         RTM_NEWRULE | RTM_DELRULE => {
             let r = rtnl::lock();
             let net = sk.net();
-            match (family, h.ty) {
-                (AF_INET6, RTM_NEWRULE) => {
-                    crate::net::inet6::rtnetlink::newrule6(&r, net, h.flags, p, nl)?;
-                }
-                (AF_INET6, _) => {
-                    crate::net::inet6::rtnetlink::delrule6(&r, net, p, nl)?;
-                }
-                (_, RTM_NEWRULE) => {
+            match h.ty {
+                RTM_NEWRULE => {
                     crate::net::core::fib_rules::newrule(&r, net, h.flags, p, nl, ext)?;
                 }
                 _ => crate::net::core::fib_rules::delrule(&r, net, p, nl, ext)?,
@@ -433,7 +427,7 @@ impl RtDump {
             RTM_GETADDR if known_af => addr_dump_kind(sk.net(), family, p, strict, &mut flags),
             RTM_GETROUTE if known_af => route_dump_kind(sk.net(), family, p, strict, &mut flags),
             RTM_GETNEIGH if known_af => neigh_dump_kind(family, p, strict, &mut flags),
-            RTM_GETRULE => rule_dump_kind(sk.net(), family, p, strict),
+            RTM_GETRULE => rule_dump_kind(family, p, strict),
             RTM_GETNEXTHOP => nexthop_dump_kind(p, family, &mut flags),
             RTM_GETNETCONF if known_af => match netconf::dump_req(p) {
                 Err(m) if strict => bad(KernelError::InvalidArgument, m),
@@ -681,8 +675,20 @@ impl DumpCb for RtDump {
                     }
                 }
                 if family == AF_UNSPEC || family == AF_INET6 {
-                    let rs6 = net.fib6.rules.iter(&g).map(|r| ([1, 0, 0, 0], r));
-                    if !self.take(nb, rs6, |nb, r| r.fill_into(nb, RTM_NEWRULE, f, seq, pid))? {
+                    let rules6 = &net.fib6.rules;
+                    let rs6 = rules6.iter(&g).map(|r| ([1, 0, 0, 0], r));
+                    if !self.take(nb, rs6, |nb, r| {
+                        crate::net::core::fib_rules::fill_rule(
+                            nb,
+                            rules6,
+                            &g,
+                            r,
+                            RTM_NEWRULE,
+                            f,
+                            seq,
+                            pid,
+                        )
+                    })? {
                         return Ok(false);
                     }
                 }
@@ -726,8 +732,8 @@ fn neigh_dump_kind(family: u8, p: &[u8], strict: bool, flags: &mut u16) -> DumpK
 }
 
 /// Rule dump request (Linux fib_nl_dumprule)
-fn rule_dump_kind(net: &NetNamespace, family: u8, p: &[u8], strict: bool) -> DumpKind {
-    match crate::net::core::fib_rules::dump_req(net, p, strict) {
+fn rule_dump_kind(family: u8, p: &[u8], strict: bool) -> DumpKind {
+    match crate::net::core::fib_rules::dump_req(p, strict) {
         Ok(()) => DumpKind::Rule(family),
         Err((e, m)) => DumpKind::Bad(e, m),
     }

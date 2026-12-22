@@ -640,7 +640,7 @@ pub struct Fib {
     /// never removed while the namespace lives
     tables: RcuList<TableLink>,
     /// The routing rules (Linux net->ipv4.rules_ops)
-    pub rules: crate::net::core::fib_rules::FibRules,
+    pub rules: crate::net::core::fib_rules::FibRules<crate::net::inet::fib_rules::Fib4Rule>,
     /// A local route was added by hand, to any table: the addresses alone
     /// no longer tell what is ours (Linux fib_has_custom_local_routes)
     custom_local: AtomicBool,

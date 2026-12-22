@@ -475,8 +475,7 @@ impl NetNamespace {
         self.list_device_inner(dev.clone());
         // NETDEV_REGISTER: rules naming it take its index (Linux
         // fib_rules_event's attach_rules)
-        self.fib.rules.attach(&dev);
-        self.fib6.rules.attach(&dev);
+        crate::net::core::fib_rules::attach_dev(self, &dev);
         // Linux linkwatch_init_dev: reconcile pre-registration carrier state
         dev.linkwatch_init();
         // Sleeping sysfs work
