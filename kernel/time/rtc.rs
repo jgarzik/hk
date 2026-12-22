@@ -9,7 +9,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt::Write;
 
-use crate::base::{Class, DevNode, Device, DeviceInfo, device_create};
+use spin::Once;
+
+use crate::base::{Class, ClassOps, ClassReg, DevNode, Device, DeviceInfo, device_create};
 use crate::fs::File;
 use crate::fs::chardev::{
     CharDevice, DevId, major as chr_major, register_chardev, unregister_chardev,
@@ -174,8 +176,20 @@ pub trait RtcOps: Send + Sync {
     }
 }
 
+struct RtcClassOps;
+
+impl ClassOps for RtcClassOps {
+    fn devnode(&self, dev: &Device) -> Option<DevNode> {
+        rtc_devnode(dev)
+    }
+}
+
 /// `/sys/class/rtc` (Linux `rtc_class`).
-pub static RTC_CLASS: Class = Class::new("rtc", Some(rtc_devnode));
+static RTC_CLASS: Once<ClassReg> = Once::new();
+
+fn rtc_class() -> &'static Arc<Class> {
+    RTC_CLASS.get().expect("rtc_init").class()
+}
 
 fn rtc_devnode(dev: &Device) -> Option<DevNode> {
     Some(DevNode {
@@ -186,7 +200,15 @@ fn rtc_devnode(dev: &Device) -> Option<DevNode> {
 
 /// Initialize `/sys/class/rtc` (Linux `rtc_init`).
 pub fn rtc_init() {
-    RTC_CLASS.register();
+    RTC_CLASS.call_once(|| {
+        Class::register(
+            "rtc",
+            crate::util::kalloc::box_nofail(RtcClassOps),
+            false,
+            None,
+        )
+        .expect("rtc class")
+    });
 }
 
 static RTC_INDEX: Ida = Ida::new();
@@ -352,7 +374,7 @@ pub fn rtc_device_register(
     let cls_dev = match device_create(DeviceInfo {
         name: dev_name,
         parent: Some(parent),
-        class: Some(&RTC_CLASS),
+        class: Some(rtc_class().clone()),
         devt: Some(devt),
         data: Some(data),
         attrs: Some(rtc_attrs),

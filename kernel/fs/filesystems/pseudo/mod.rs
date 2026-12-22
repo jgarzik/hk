@@ -79,15 +79,12 @@ const fn with_d_op(
     show_path: Option<ShowPath>,
 ) -> Pseudo {
     Pseudo {
-        ty: FileSystemType {
+        ty: FileSystemType::new_static(
             name,
-            fs_flags: fs_flags::FS_PSEUDO,
-            mount: pseudo_mount,
-            kill_sb: crate::fs::superblock::kill_anon_super,
-            owner: None,
-            next: crate::fs::superblock::FsNext::new(None),
-            fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-        },
+            fs_flags::FS_PSEUDO,
+            pseudo_mount,
+            crate::fs::superblock::kill_anon_super,
+        ),
         ops: PseudoSuperOps { magic, show_path },
         d_op,
         mnt: spin::Once::new(),
@@ -117,14 +114,14 @@ fn of_type(ty: &FileSystemType) -> Option<&'static Pseudo> {
 fn pseudo_mount(
     fc: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<crate::fs::superblock::SbLocked, KernelError> {
-    let p = of_type(fc.fs_type).ok_or(KernelError::InvalidArgument)?;
+    let p = of_type(&fc.fs_type).ok_or(KernelError::InvalidArgument)?;
     crate::fs::superblock::get_tree_nodev(fc, &p.ops, pseudo_fill)
 }
 
 /// A pseudo superblock's root (Linux pseudo_fs_fill_super), with its
 /// dentry operations if it has any (Linux init_pseudo's dops)
 fn pseudo_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
-    if let Some(op) = of_type(sb.fs_type).and_then(|p| p.d_op) {
+    if let Some(op) = of_type(&sb.fs_type).and_then(|p| p.d_op) {
         sb.set_d_op(op);
     }
     let root = Inode::alloc(Inode::new(
@@ -178,7 +175,7 @@ impl Pseudo {
     pub fn owns(&self, inode: &Inode) -> bool {
         inode
             .superblock()
-            .is_some_and(|sb| core::ptr::eq(sb.fs_type, &raw const self.ty))
+            .is_some_and(|sb| core::ptr::eq(&raw const *sb.fs_type, &raw const self.ty))
     }
 
     /// A dentry `name` for `inode` outside any tree (Linux
@@ -195,9 +192,9 @@ impl Pseudo {
 /// ns_dname); None for any other
 pub fn dname(dentry: &Dentry) -> Option<Vec<u8>> {
     let sb = dentry.superblock()?;
-    let p = of_type(sb.fs_type)?;
+    let p = of_type(&sb.fs_type)?;
     let ino = dentry.get_inode().map_or(0, |i| i.ino);
-    Some(match p.ty.name {
+    Some(match p.ty.name.as_ref() {
         "pipefs" => alloc::format!("pipe:[{ino}]").into_bytes(),
         "sockfs" => alloc::format!("socket:[{ino}]").into_bytes(),
         "anon_inodefs" => [b"anon_inode:".as_slice(), &dentry.name()].concat(),

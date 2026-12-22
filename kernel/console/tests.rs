@@ -36,7 +36,7 @@ fn cmdline_preferred_and_consdev_order() {
     let mut reg = ConsoleRegistry::new();
     // Unlisted console is rejected
     let r_vga = reg.register(
-        &VGA,
+        ConsoleRef::Static(&VGA),
         ConsoleFlags::PRINTBUFFER,
         cmd.match_console(VGA.name()),
         100,
@@ -46,7 +46,7 @@ fn cmdline_preferred_and_consdev_order() {
 
     // Non-preferred console registers first (temporarily becomes head CONSDEV)
     let r0 = reg.register(
-        &TTY0,
+        ConsoleRef::Static(&TTY0),
         ConsoleFlags::PRINTBUFFER,
         cmd.match_console(TTY0.name()),
         100,
@@ -59,7 +59,7 @@ fn cmdline_preferred_and_consdev_order() {
     // Preferred console registers second -> takes head (CON_CONSDEV) and
     // demotes ttyS0 behind it (ttyS0 stays enabled without CON_CONSDEV)
     let r1 = reg.register(
-        &TTY1,
+        ConsoleRef::Static(&TTY1),
         ConsoleFlags::PRINTBUFFER,
         cmd.match_console(TTY1.name()),
         150,
@@ -67,14 +67,20 @@ fn cmdline_preferred_and_consdev_order() {
     );
     assert!(r1.registered && r1.became_primary);
     assert_eq!(r1.replay_from, Some(0));
-    assert_eq!(reg.consoles[0].console.map(|c| c.name()), Some("ttyS1"));
+    assert_eq!(
+        reg.consoles[0].console.as_ref().map(|c| c.name()),
+        Some("ttyS1")
+    );
     assert!(reg.consoles[0].flags.contains(ConsoleFlags::CONSDEV));
-    assert_eq!(reg.consoles[1].console.map(|c| c.name()), Some("ttyS0"));
+    assert_eq!(
+        reg.consoles[1].console.as_ref().map(|c| c.name()),
+        Some("ttyS0")
+    );
     assert!(!reg.consoles[1].flags.contains(ConsoleFlags::CONSDEV));
     assert!(reg.consoles[1].flags.contains(ConsoleFlags::ENABLED));
 
     // Unregistering head promotes next console to CON_CONSDEV
-    assert!(reg.unregister("ttyS1"));
+    assert!(reg.unregister("ttyS1").is_some());
     assert_eq!(reg.primary().map(|c| c.name()), Some("ttyS0"));
     assert!(reg.consoles[0].flags.contains(ConsoleFlags::CONSDEV));
 }
@@ -87,7 +93,7 @@ fn bootcon_handoff_suppresses_duplicate_replay_and_unregisters() {
     let mut reg = ConsoleRegistry::new();
     // Register CON_BOOT earlycon0 -> replays 0..50
     let rb = reg.register(
-        &BOOT,
+        ConsoleRef::Static(&BOOT),
         ConsoleFlags::BOOT | ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER,
         cmd.match_console(BOOT.name()),
         50,
@@ -99,7 +105,7 @@ fn bootcon_handoff_suppresses_duplicate_replay_and_unregisters() {
     // Real CON_CONSDEV ttyS0 arrives -> PRINTBUFFER cleared (no duplicate replay!)
     // and earlycon0 scheduled for unregistration
     let r0 = reg.register(
-        &TTY0,
+        ConsoleRef::Static(&TTY0),
         ConsoleFlags::PRINTBUFFER,
         cmd.match_console(TTY0.name()),
         120,
@@ -107,12 +113,15 @@ fn bootcon_handoff_suppresses_duplicate_replay_and_unregisters() {
     );
     assert!(r0.registered && r0.became_primary);
     assert_eq!(r0.replay_from, None);
-    assert_eq!(r0.boot_to_unregister[0], Some("earlycon0"));
+    assert_eq!(
+        r0.boot_to_unregister[0].as_ref().map(|c| c.name()),
+        Some("earlycon0")
+    );
 
     // Late CON_BOOT registration after a real console is rejected
-    assert!(reg.unregister("earlycon0"));
+    assert!(reg.unregister("earlycon0").is_some());
     let rlate = reg.register(
-        &BOOT,
+        ConsoleRef::Static(&BOOT),
         ConsoleFlags::BOOT | ConsoleFlags::ENABLED,
         ConsoleMatch::NoPreference,
         130,
@@ -127,7 +136,7 @@ fn keep_bootcon_and_default_tty_takeover() {
     // Without console=: vga0 (no tty) registers first, then ttyS0 (has tty)
     // takes CON_CONSDEV while vga0 stays enabled behind it
     let rv = reg.register(
-        &VGA,
+        ConsoleRef::Static(&VGA),
         ConsoleFlags::PRINTBUFFER,
         ConsoleMatch::NoPreference,
         10,
@@ -135,27 +144,33 @@ fn keep_bootcon_and_default_tty_takeover() {
     );
     assert!(rv.registered && rv.became_primary);
     let rs = reg.register(
-        &TTY0,
+        ConsoleRef::Static(&TTY0),
         ConsoleFlags::PRINTBUFFER,
         ConsoleMatch::NoPreference,
         20,
         true,
     );
     assert!(rs.registered && rs.became_primary);
-    assert_eq!(reg.consoles[0].console.map(|c| c.name()), Some("ttyS0"));
-    assert_eq!(reg.consoles[1].console.map(|c| c.name()), Some("vga0"));
+    assert_eq!(
+        reg.consoles[0].console.as_ref().map(|c| c.name()),
+        Some("ttyS0")
+    );
+    assert_eq!(
+        reg.consoles[1].console.as_ref().map(|c| c.name()),
+        Some("vga0")
+    );
 
     // With keep_bootcon = true, boot console is not returned for unregistration
     let mut reg2 = ConsoleRegistry::new();
     let _ = reg2.register(
-        &BOOT,
+        ConsoleRef::Static(&BOOT),
         ConsoleFlags::BOOT | ConsoleFlags::ENABLED,
         ConsoleMatch::NoPreference,
         10,
         true,
     );
     let r = reg2.register(
-        &TTY0,
+        ConsoleRef::Static(&TTY0),
         ConsoleFlags::PRINTBUFFER,
         ConsoleMatch::NoPreference,
         20,
@@ -175,7 +190,7 @@ fn earlycon_vga_ttys0_no_duplicate_replay() {
     //    PRINTBUFFER (no duplicate COM1 replay), and unregisters earlycon0
     let mut reg = ConsoleRegistry::new();
     let rb = reg.register(
-        &BOOT,
+        ConsoleRef::Static(&BOOT),
         ConsoleFlags::BOOT | ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER,
         ConsoleMatch::NoPreference,
         40,
@@ -185,7 +200,7 @@ fn earlycon_vga_ttys0_no_duplicate_replay() {
     assert_eq!(rb.replay_from, Some(0));
 
     let rv = reg.register(
-        &VGA,
+        ConsoleRef::Static(&VGA),
         ConsoleFlags::PRINTBUFFER,
         ConsoleMatch::NoPreference,
         80,
@@ -196,7 +211,7 @@ fn earlycon_vga_ttys0_no_duplicate_replay() {
     assert!(rv.boot_to_unregister[0].is_none());
 
     let rs = reg.register(
-        &TTY0,
+        ConsoleRef::Static(&TTY0),
         ConsoleFlags::PRINTBUFFER,
         ConsoleMatch::NoPreference,
         120,
@@ -204,7 +219,10 @@ fn earlycon_vga_ttys0_no_duplicate_replay() {
     );
     assert!(rs.registered && rs.became_primary);
     assert_eq!(rs.replay_from, None);
-    assert_eq!(rs.boot_to_unregister[0], Some("earlycon0"));
+    assert_eq!(
+        rs.boot_to_unregister[0].as_ref().map(|c| c.name()),
+        Some("earlycon0")
+    );
 }
 
 #[test]
@@ -212,7 +230,7 @@ fn replaying_console_skipped_until_caught_up_and_gen_guards_unregister() {
     let mut reg = ConsoleRegistry::new();
     // Register ttyS0 with no replay (already caught up at seq 50)
     let r0 = reg.register(
-        &TTY0,
+        ConsoleRef::Static(&TTY0),
         ConsoleFlags::empty(),
         ConsoleMatch::NoPreference,
         50,
@@ -222,7 +240,7 @@ fn replaying_console_skipped_until_caught_up_and_gen_guards_unregister() {
 
     // Register vga0 with PRINTBUFFER at seq 50 -> starts replaying from 0
     let rv = reg.register(
-        &VGA,
+        ConsoleRef::Static(&VGA),
         ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER,
         ConsoleMatch::NoPreference,
         50,
@@ -234,16 +252,16 @@ fn replaying_console_skipped_until_caught_up_and_gen_guards_unregister() {
     // Normal live snapshot skips vga0 (keeps its replay cursor intact) while
     // still advancing ttyS0; enabled_consoles_snapshot still includes both.
     let live = reg.snapshot_and_advance(60, false);
-    assert_eq!(live[0].map(|c| c.name()), Some("ttyS0"));
+    assert_eq!(live[0].as_ref().map(|c| c.name()), Some("ttyS0"));
     assert!(live[1].is_none());
     assert_eq!(reg.replay_cursor("vga0", gen1), Some(0));
     let all = reg.enabled_consoles_snapshot();
-    assert_eq!(all[0].map(|c| c.name()), Some("ttyS0"));
-    assert_eq!(all[1].map(|c| c.name()), Some("vga0"));
+    assert_eq!(all[0].as_ref().map(|c| c.name()), Some("ttyS0"));
+    assert_eq!(all[1].as_ref().map(|c| c.name()), Some("vga0"));
 
     // Oops snapshot includes replaying consoles so panic messages still emit
     let oops = reg.snapshot_and_advance(65, true);
-    assert_eq!(oops[1].map(|c| c.name()), Some("vga0"));
+    assert_eq!(oops[1].as_ref().map(|c| c.name()), Some("vga0"));
 
     // Advance chunk and complete replay
     assert!(reg.advance_replay("vga0", gen1, 30, false));
@@ -253,13 +271,13 @@ fn replaying_console_skipped_until_caught_up_and_gen_guards_unregister() {
 
     // Once caught up, live snapshot includes vga0 again
     let live2 = reg.snapshot_and_advance(70, false);
-    assert_eq!(live2[0].map(|c| c.name()), Some("ttyS0"));
-    assert_eq!(live2[1].map(|c| c.name()), Some("vga0"));
+    assert_eq!(live2[0].as_ref().map(|c| c.name()), Some("ttyS0"));
+    assert_eq!(live2[1].as_ref().map(|c| c.name()), Some("vga0"));
 
     // Unregister + re-register gets a new generation so stale gen1 cannot touch it
-    assert!(reg.unregister("vga0"));
+    assert!(reg.unregister("vga0").is_some());
     let rv2 = reg.register(
-        &VGA,
+        ConsoleRef::Static(&VGA),
         ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER,
         ConsoleMatch::NoPreference,
         70,
@@ -270,4 +288,26 @@ fn replaying_console_skipped_until_caught_up_and_gen_guards_unregister() {
     assert_eq!(reg.replay_cursor("vga0", gen1), None);
     assert!(!reg.advance_replay("vga0", gen1, 70, true));
     assert_eq!(reg.replay_cursor("vga0", gen2), Some(0));
+}
+
+#[test]
+fn dynamic_console_arc_unregister_returns_ref() {
+    let mut reg = ConsoleRegistry::new();
+    let dyn_con: Arc<dyn ConsoleDriver> =
+        crate::util::kalloc::try_arc(PlainCon("ttyUSB0")).unwrap();
+    let r = reg.register(
+        ConsoleRef::Dynamic(dyn_con.clone()),
+        ConsoleFlags::ENABLED,
+        ConsoleMatch::NoPreference,
+        0,
+        false,
+    );
+    assert!(r.registered);
+    assert_eq!(Arc::strong_count(&dyn_con), 2);
+    assert_eq!(reg.primary().map(|c| c.name()), Some("ttyUSB0"));
+
+    let removed = reg.unregister("ttyUSB0").expect("removed dynamic console");
+    assert_eq!(Arc::strong_count(&dyn_con), 2);
+    drop(removed);
+    assert_eq!(Arc::strong_count(&dyn_con), 1);
 }

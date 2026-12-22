@@ -452,12 +452,5 @@ fn kill_sb(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
     sb.kill_fs_info();
 }
 
-pub static DEVPTS_TYPE: FileSystemType = FileSystemType {
-    name: "devpts",
-    fs_flags: fs_flags::FS_PSEUDO,
-    mount,
-    kill_sb,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+pub static DEVPTS_TYPE: FileSystemType =
+    FileSystemType::new_static("devpts", fs_flags::FS_PSEUDO, mount, kill_sb);

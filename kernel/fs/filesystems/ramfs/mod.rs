@@ -1240,15 +1240,8 @@ fn ramfs_kill_sb(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
 }
 
 /// Ramfs filesystem type
-pub static RAMFS_TYPE: FileSystemType = FileSystemType {
-    name: "ramfs",
-    fs_flags: 0,
-    mount: ramfs_mount,
-    kill_sb: ramfs_kill_sb,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+pub static RAMFS_TYPE: FileSystemType =
+    FileSystemType::new_static("ramfs", 0, ramfs_mount, ramfs_kill_sb);
 
 use crate::fs::inode::{Gid, Uid};
 

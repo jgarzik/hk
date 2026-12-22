@@ -972,11 +972,8 @@ QEMU's xHCI hides all of them.
   modprobes at the same time both succeed there.
 - The callbacks that free a module's data (`DropCtx`: a device's
   `drop_data`, a chardev's or a disk's `drop_ctx`) run when the last
-  reference to the kernel's object goes. `Bus::unregister_dynamic` and
-  `Class::unregister_dynamic` do not wait for that, so a reference that
-  something else still holds after rmmod would call into freed module
-  text. Linux objects pin the module of their release function, or its
-  exit waits for them.
+  reference to the kernel's object goes; Linux objects pin the module of
+  their release function, or its exit waits for them.
 
 ## AHCI has no error recovery
 

@@ -2,8 +2,8 @@
 //! holds a link to each device of the class.
 
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use spin::Once;
 
@@ -11,8 +11,9 @@ use super::core::{DevNode, Device};
 use crate::fs::KernelError;
 use crate::fs::filesystems::kernfs::KNode;
 use crate::fs::filesystems::kernfs::sysfs;
+use crate::module::Module;
 use crate::sync::Spinlock;
-use crate::util::kalloc::try_box;
+use crate::util::kalloc::{try_arc, try_arc_str};
 
 static CLASS_DIR: Once<Arc<KNode>> = Once::new();
 
@@ -21,133 +22,90 @@ pub fn classes_init() {
     CLASS_DIR.call_once(|| sysfs::top_dir(b"class"));
 }
 
+/// Class-specific callbacks (Linux `class->devnode`, `class->dev_uevent`).
+pub trait ClassOps: Send + Sync {
+    /// Device node name and mode (Linux `class->devnode`).
+    fn devnode(&self, _dev: &Device) -> Option<DevNode> {
+        None
+    }
+
+    /// Class variables of a device's uevents (Linux `class->dev_uevent`).
+    fn uevent(&self, _dev: &Device, _env: &mut Vec<Vec<u8>>) {}
+}
+
+/// Default no-op [`ClassOps`] for classes without custom `devnode` or `uevent`.
+pub struct NoopClassOps;
+
+impl ClassOps for NoopClassOps {}
+
 /// A device class (Linux struct class)
 pub struct Class {
-    pub name: &'static str,
-    /// Device node name and mode (Linux class->devnode)
-    pub devnode: Option<fn(&Device) -> Option<DevNode>>,
+    pub name: Arc<str>,
+    ops: Box<dyn ClassOps>,
     /// Devices are block devices (/sys/dev/block)
     pub blk: bool,
-    /// Class variables of a device's uevents (Linux class->dev_uevent
-    /// and device_type->uevent)
-    pub uevent: Option<super::bus::UeventFn>,
-    /// Opaque context for dynamically registered (`.ko`) classes
-    pub priv_ctx: usize,
+    /// Owning `.ko` module (declared after `ops` so `ops` drops before module text unmaps).
+    _owner: Option<Arc<Module>>,
     dir: Spinlock<Option<Arc<KNode>>>,
 }
 
+/// RAII registration guard for a [`Class`]; dropping unregisters `/sys/class/<name>`.
+pub struct ClassReg(Option<Arc<Class>>);
+
+impl ClassReg {
+    /// Borrow the registered class.
+    pub fn class(&self) -> &Arc<Class> {
+        self.0.as_ref().expect("ClassReg active")
+    }
+
+    /// Transfer registration ownership into a raw `*mut Class` for FFI handles.
+    pub fn into_raw(mut self) -> *mut Class {
+        Arc::into_raw(self.0.take().expect("ClassReg active")).cast_mut()
+    }
+
+    /// Reclaim a `ClassReg` previously converted with [`Self::into_raw`].
+    ///
+    /// # Safety
+    /// `ptr` must have been returned by [`Self::into_raw`] and not yet reclaimed.
+    pub unsafe fn from_raw(ptr: *mut Class) -> Self {
+        // SAFETY: caller guarantees `ptr` came from `ClassReg::into_raw`.
+        Self(Some(unsafe { Arc::from_raw(ptr) }))
+    }
+}
+
+impl Drop for ClassReg {
+    fn drop(&mut self) {
+        if let Some(cls) = self.0.take() {
+            cls.unregister();
+        }
+    }
+}
+
 impl Class {
-    pub const fn new(name: &'static str, devnode: Option<fn(&Device) -> Option<DevNode>>) -> Self {
-        Self {
-            name,
-            devnode,
-            blk: false,
-            uevent: None,
-            priv_ctx: 0,
-            dir: Spinlock::new(None),
-        }
-    }
-
-    /// A class whose devices' uevents get `uevent`'s variables
-    pub const fn with_uevent(name: &'static str, uevent: super::bus::UeventFn) -> Self {
-        Self {
-            name,
-            devnode: None,
-            blk: false,
-            uevent: Some(uevent),
-            priv_ctx: 0,
-            dir: Spinlock::new(None),
-        }
-    }
-
-    /// A class with both a devnode callback and a uevent callback
-    pub const fn with_devnode_and_uevent(
-        name: &'static str,
-        devnode: fn(&Device) -> Option<DevNode>,
-        uevent: super::bus::UeventFn,
-    ) -> Self {
-        Self {
-            name,
-            devnode: Some(devnode),
-            blk: false,
-            uevent: Some(uevent),
-            priv_ctx: 0,
-            dir: Spinlock::new(None),
-        }
-    }
-
-    /// A class of block devices
-    pub const fn block(name: &'static str, uevent: Option<super::bus::UeventFn>) -> Self {
-        Self {
-            name,
-            devnode: None,
-            blk: true,
-            uevent,
-            priv_ctx: 0,
-            dir: Spinlock::new(None),
-        }
-    }
-
-    /// Dynamically allocate and register a class (for loadable `.ko` modules).
-    pub fn register_dynamic(
-        name: String,
-        devnode: Option<fn(&Device) -> Option<DevNode>>,
+    /// Allocate and register a class under `/sys/class/<name>` (Linux `class_register`).
+    pub fn register(
+        name: &str,
+        ops: Box<dyn ClassOps>,
         blk: bool,
-        uevent: Option<super::bus::UeventFn>,
-        priv_ctx: usize,
-    ) -> Result<&'static Self, KernelError> {
-        let name_box: Box<str> = name.into_boxed_str();
-        let name_static: &'static str = Box::leak(name_box);
-        let cls_box = match try_box(Self {
-            name: name_static,
-            devnode,
+        owner: Option<Arc<Module>>,
+    ) -> Result<ClassReg, KernelError> {
+        let name = try_arc_str(name)?;
+        let root = CLASS_DIR.get().expect("classes_init");
+        let dir = root.create_dir(name.as_bytes(), 0o755)?;
+        let cls = match try_arc(Self {
+            name,
+            ops,
             blk,
-            uevent,
-            priv_ctx,
-            dir: Spinlock::new(None),
+            _owner: owner,
+            dir: Spinlock::new(Some(dir.clone())),
         }) {
-            Ok(b) => b,
+            Ok(c) => c,
             Err(e) => {
-                // SAFETY: `name_static` was freshly leaked above and never published.
-                unsafe { drop(Box::from_raw(core::ptr::from_ref(name_static).cast_mut())) };
+                dir.remove();
                 return Err(e);
             }
         };
-        let cls: &'static Self = Box::leak(cls_box);
-        let c = CLASS_DIR.get().expect("classes_init");
-        match c.create_dir(cls.name.as_bytes(), 0o755) {
-            Ok(d) => {
-                *cls.dir.lock() = Some(d);
-                Ok(cls)
-            }
-            Err(e) => {
-                // SAFETY: `cls` and `name_static` were just leaked above and never published.
-                unsafe {
-                    drop(Box::from_raw(core::ptr::from_ref(cls).cast_mut()));
-                    drop(Box::from_raw(core::ptr::from_ref(name_static).cast_mut()));
-                }
-                Err(e)
-            }
-        }
-    }
-
-    /// Unregister and free a class previously created with [`Class::register_dynamic`].
-    ///
-    /// # Safety
-    /// Caller must ensure no devices or external references to `cls` remain.
-    pub unsafe fn unregister_dynamic(cls: &'static Self) {
-        cls.unregister();
-        let name_ptr = core::ptr::from_ref(cls.name).cast_mut();
-        // SAFETY: `cls` and `name_ptr` were allocated via `Box::leak` in `register_dynamic`.
-        unsafe {
-            drop(Box::from_raw(core::ptr::from_ref(cls).cast_mut()));
-            drop(Box::from_raw(name_ptr));
-        }
-    }
-
-    /// Linux class_register: /sys/class/<name>
-    pub fn register(&'static self) {
-        let _ = self.dir();
+        Ok(ClassReg(Some(cls)))
     }
 
     /// Linux class_unregister: remove `/sys/class/<name>`
@@ -158,20 +116,18 @@ impl Class {
         }
     }
 
-    pub fn dir(&self) -> Arc<KNode> {
-        if let Some(d) = self.dir.lock().clone() {
-            return d;
-        }
-        let c = CLASS_DIR.get().expect("classes_init");
-        let created = c
-            .create_dir(self.name.as_bytes(), 0o755)
-            .expect("class directory");
-        let mut g = self.dir.lock();
-        if let Some(existing) = g.clone() {
-            drop(g);
-            return existing;
-        }
-        *g = Some(created.clone());
-        created
+    /// `/sys/class/<name>` if still registered.
+    pub fn try_dir(&self) -> Option<Arc<KNode>> {
+        self.dir.lock().clone()
+    }
+
+    /// Compute the devtmpfs node name and mode for `dev` (Linux `class->devnode`).
+    pub fn devnode(&self, dev: &Device) -> Option<DevNode> {
+        self.ops.devnode(dev)
+    }
+
+    /// Append class-specific uevent variables for `dev`.
+    pub fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+        self.ops.uevent(dev, env);
     }
 }

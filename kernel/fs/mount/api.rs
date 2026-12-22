@@ -349,7 +349,7 @@ pub struct StatMountData {
     pub mnt_peer_group: u64,
     pub mnt_master: u64,
     pub propagate_from: u64,
-    pub fs_type: &'static str,
+    pub fs_type: crate::fs::superblock::FsType,
     pub mnt_root: Vec<u8>,
     pub mnt_point: Vec<u8>,
 }
@@ -397,7 +397,7 @@ pub fn statmount_lookup(mnt_id_unique: u64) -> Result<StatMountData, KernelError
         mnt_peer_group,
         mnt_master,
         propagate_from,
-        fs_type: m.sb.fs_type.name,
+        fs_type: m.sb.fs_type.clone(),
         mnt_root,
         mnt_point,
     })

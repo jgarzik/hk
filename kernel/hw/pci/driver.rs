@@ -7,30 +7,56 @@
 //! Drivers match by id table, or only by name once driver_override is
 //! set.
 
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
 use spin::Once;
 
 use super::PciDevice;
-use crate::base::bus::BusType;
+use crate::base::bus::{BusOps, BusReg, BusType};
 use crate::base::{Device, DeviceInfo, Driver, device_create};
-use crate::fs::filesystems::kernfs::{self, Attr, BinAttr, SysBuf};
+use crate::fs::filesystems::kernfs::{self, Attr, BinAttr, KNode, SysBuf};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
-use crate::util::kalloc::{arc_nofail, try_arc, try_box};
+use crate::util::kalloc::{box_nofail, try_arc, try_box};
 
-pub static PCI_BUS: BusType =
-    BusType::with_drv_attrs("pci", pci_match, Some(pci_uevent), Some(pci_drv_attrs));
+struct PciBusOps;
+
+impl BusOps for PciBusOps {
+    fn matches(&self, dev: &Device, drv: &Driver) -> bool {
+        pci_match(dev, drv)
+    }
+
+    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+        pci_uevent(dev, env);
+    }
+
+    fn drv_attrs(&self, drv: &Arc<Driver>, dir: &Arc<KNode>) {
+        pci_drv_attrs(drv, dir);
+    }
+}
+
+static PCI_BUS: Once<BusReg> = Once::new();
+
+/// Borrow the registered `/sys/bus/pci` bus (panics if `pci_bus_init` has not run).
+pub fn pci_bus() -> &'static Arc<BusType> {
+    PCI_BUS.get().expect("pci_bus_init").bus()
+}
+
+/// Borrow `/sys/bus/pci` if initialized.
+pub fn try_pci_bus() -> Option<&'static Arc<BusType>> {
+    PCI_BUS.get().map(BusReg::bus)
+}
 
 /// An id added through a driver's new_id file (Linux struct pci_dynid),
 /// allocated before `DYNIDS` is taken
 struct DynId {
     link: crate::util::list::Link,
-    drv: &'static str,
+    drv: Arc<str>,
     id: PciDeviceId,
 }
 
@@ -43,11 +69,11 @@ static DYNIDS: Spinlock<crate::util::list::BoxList<DynIdLink>> =
     Spinlock::new(crate::util::list::BoxList::new());
 
 /// Remove all dynamic PCI IDs belonging to `drv_name` (called when unloading a
-/// dynamically registered PCI driver so no `DynId` retains its name pointer).
+/// dynamically registered PCI driver).
 pub fn purge_dynids(drv_name: &str) {
     let mut dropped = Vec::new();
     loop {
-        let removed = DYNIDS.lock().remove_first(|e| e.drv == drv_name);
+        let removed = DYNIDS.lock().remove_first(|e| &*e.drv == drv_name);
         match removed {
             Some(e) => dropped.push(e),
             None => break,
@@ -98,7 +124,7 @@ impl PciDeviceId {
 }
 
 /// A PCI driver's id table
-pub struct PciIds(pub &'static [PciDeviceId]);
+pub struct PciIds(pub Cow<'static, [PciDeviceId]>);
 
 /// A function's device data: the function and its driver_override
 pub struct PciDev {
@@ -115,22 +141,22 @@ pub fn pci_dev(dev: &Device) -> Option<&PciDevice> {
 
 /// Linux pci_bus_match -> pci_match_device: driver_override names the
 /// only driver that may bind, else the id table decides
-fn pci_match(dev: &Device, drv: &'static Driver) -> bool {
+fn pci_match(dev: &Device, drv: &Driver) -> bool {
     let Some(d) = dev.data::<PciDev>() else {
         return false;
     };
     if let Some(o) = d.driver_override.lock().as_deref() {
-        return o == drv.name;
+        return o == &*drv.name;
     }
     let dynamic = DYNIDS
         .lock()
         .iter()
-        .any(|e| e.drv == drv.name && e.id.matches(&d.pci));
+        .any(|e| *e.drv == *drv.name && e.id.matches(&d.pci));
     dynamic || static_ids(drv).iter().any(|id| id.matches(&d.pci))
 }
 
-fn static_ids(drv: &'static Driver) -> &'static [PciDeviceId] {
-    drv.ids.downcast_ref::<PciIds>().map_or(&[], |i| i.0)
+fn static_ids(drv: &Driver) -> &[PciDeviceId] {
+    drv.ids.downcast_ref::<PciIds>().map_or(&[], |i| &*i.0)
 }
 
 /// An id from new_id/remove_id fields: vendor device [subvendor
@@ -150,7 +176,7 @@ fn field_id(f: &[u32]) -> PciDeviceId {
 /// new_id (Linux new_id_store): EEXIST if the driver matches such a
 /// device already, EINVAL for a driver_data no table entry has (hk ids
 /// carry none: only 0), then the id is added and unbound devices probed
-struct NewId(&'static Driver);
+struct NewId(Weak<Driver>);
 
 impl Attr for NewId {
     fn show(&self, _out: &mut SysBuf) -> Result<(), KernelError> {
@@ -158,7 +184,7 @@ impl Attr for NewId {
     }
 
     fn store(&self, data: &[u8]) -> Result<usize, KernelError> {
-        let drv = self.0;
+        let drv = self.0.upgrade().ok_or(KernelError::NoDevice)?;
         let f = crate::base::bus::hex_fields(data, 7);
         if f.len() < 2 {
             return Err(KernelError::InvalidArgument);
@@ -169,8 +195,12 @@ impl Attr for NewId {
             let dynamic = DYNIDS
                 .lock()
                 .iter()
-                .any(|e| e.drv == drv.name && e.id.matches_ids(dev, id.class));
-            if dynamic || static_ids(drv).iter().any(|s| s.matches_ids(dev, id.class)) {
+                .any(|e| *e.drv == *drv.name && e.id.matches_ids(dev, id.class));
+            if dynamic
+                || static_ids(&drv)
+                    .iter()
+                    .any(|s| s.matches_ids(dev, id.class))
+            {
                 return Err(KernelError::AlreadyExists);
             }
         } else if f[6] != 0 {
@@ -178,17 +208,17 @@ impl Attr for NewId {
         }
         let e = try_box(DynId {
             link: crate::util::list::Link::new(),
-            drv: drv.name,
+            drv: drv.name.clone(),
             id,
         })?;
         DYNIDS.lock().push_back(e);
-        crate::base::dd::driver_attach(drv);
+        crate::base::dd::driver_attach(&drv);
         Ok(data.len())
     }
 }
 
 /// remove_id (Linux remove_id_store): ENODEV if no such dynamic id
-struct RemoveId(&'static Driver);
+struct RemoveId(Weak<Driver>);
 
 impl Attr for RemoveId {
     fn show(&self, _out: &mut SysBuf) -> Result<(), KernelError> {
@@ -196,6 +226,7 @@ impl Attr for RemoveId {
     }
 
     fn store(&self, data: &[u8]) -> Result<usize, KernelError> {
+        let drv = self.0.upgrade().ok_or(KernelError::NoDevice)?;
         let f = crate::base::bus::hex_fields(data, 6);
         if f.len() < 2 {
             return Err(KernelError::InvalidArgument);
@@ -214,16 +245,21 @@ impl Attr for RemoveId {
         // Freed after the unlock
         let gone = DYNIDS
             .lock()
-            .remove_first(|e| e.drv == self.0.name && key(&e.id) == key(&id));
+            .remove_first(|e| *e.drv == *drv.name && key(&e.id) == key(&id));
         gone.ok_or(KernelError::NoDevice)?;
         Ok(data.len())
     }
 }
 
 /// new_id and remove_id of a PCI driver (Linux pci_drv_groups)
-fn pci_drv_attrs(drv: &'static Driver, dir: &Arc<crate::fs::filesystems::kernfs::KNode>) {
-    let _ = dir.create_file(b"new_id", 0o200, arc_nofail(NewId(drv)));
-    let _ = dir.create_file(b"remove_id", 0o200, arc_nofail(RemoveId(drv)));
+fn pci_drv_attrs(drv: &Arc<Driver>, dir: &Arc<KNode>) {
+    let weak = Arc::downgrade(drv);
+    if let Ok(a) = try_arc(NewId(weak.clone())) {
+        let _ = dir.create_file(b"new_id", 0o200, a);
+    }
+    if let Ok(a) = try_arc(RemoveId(weak)) {
+        let _ = dir.create_file(b"remove_id", 0o200, a);
+    }
 }
 
 fn modalias(p: &PciDevice) -> String {
@@ -392,7 +428,7 @@ static ROOT: Once<Arc<Device>> = Once::new();
 
 /// Linux pci_driver_init: the bus, then the root bus device
 pub fn pci_bus_init() {
-    PCI_BUS.register();
+    PCI_BUS.call_once(|| BusType::register("pci", box_nofail(PciBusOps), None).expect("pci bus"));
     ROOT.call_once(|| device_create(DeviceInfo::named("pci0000:00")).expect("pci0000:00"));
 }
 
@@ -406,7 +442,7 @@ pub fn pci_device_add(pci: PciDevice) -> Result<Arc<Device>, KernelError> {
     })?;
     device_create(DeviceInfo {
         parent: Some(root),
-        bus: Some(&PCI_BUS),
+        bus: Some(pci_bus().clone()),
         data: Some(data),
         attrs: Some(pci_attrs),
         ..DeviceInfo::named(&name)

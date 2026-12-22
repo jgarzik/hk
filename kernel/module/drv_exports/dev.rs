@@ -8,15 +8,15 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::ffi::c_void;
 
-use crate::base::bus::BusType;
-use crate::base::class::Class;
+use crate::base::bus::{BusOps, BusReg, BusType};
+use crate::base::class::{Class, ClassOps, ClassReg};
 use crate::base::core::{DevNode, Device, DeviceInfo, device_create};
 use crate::base::dd;
-use crate::base::driver::{Bound, Driver};
+use crate::base::driver::{Bound, Driver, DriverOps, DriverReg};
 use crate::export_symbol;
 use crate::fs::chardev::DevId;
 use crate::fs::filesystems::kernfs::{Attr, BinAttr, KNode, OwnedActiveBreak, SysBuf};
-use crate::hw::pci::driver::{PciDeviceId, PciIds};
+use crate::module::{Module, current_loading_module};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
@@ -27,11 +27,43 @@ use super::{DropCtx, copy_str_out, device_arc_borrow, errno_to_err, set_err, str
 // 3. Device model & sysfs (`base/`, `fs/kernfs`)
 // ============================================================================
 
-struct ModBusState {
+/// Borrow an `&Arc<BusType>` from a `*const HkBus` without altering its refcount.
+///
+/// # Safety
+/// `bus` must point to a live `BusType` owned by an `Arc<BusType>`.
+unsafe fn bus_arc_borrow(bus: *const HkBus) -> core::mem::ManuallyDrop<Arc<BusType>> {
+    // SAFETY: `BusType` is always allocated inside `Arc<BusType>`.
+    core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(bus.cast::<BusType>()) })
+}
+
+/// Borrow an `&Arc<Class>` from a `*const HkClass` without altering its refcount.
+///
+/// # Safety
+/// `cls` must point to a live `Class` owned by an `Arc<Class>`.
+unsafe fn class_arc_borrow(cls: *const HkClass) -> core::mem::ManuallyDrop<Arc<Class>> {
+    // SAFETY: `Class` is always allocated inside `Arc<Class>`.
+    core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(cls.cast::<Class>()) })
+}
+
+/// Borrow an `&Arc<Driver>` from a `*const HkDriver` without altering its refcount.
+///
+/// # Safety
+/// `drv` must point to a live `Driver` owned by an `Arc<Driver>`.
+unsafe fn driver_arc_borrow(drv: *const HkDriver) -> core::mem::ManuallyDrop<Arc<Driver>> {
+    // SAFETY: `Driver` is always allocated inside `Arc<Driver>`.
+    core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(drv.cast::<Driver>()) })
+}
+
+struct ModBusOps {
     ops: HkBusOps,
 }
 
-impl Drop for ModBusState {
+// SAFETY: module owns the opaque bus context and warrants thread-safety across callbacks.
+unsafe impl Send for ModBusOps {}
+// SAFETY: module owns the opaque bus context and warrants thread-safety across callbacks.
+unsafe impl Sync for ModBusOps {}
+
+impl Drop for ModBusOps {
     fn drop(&mut self) {
         if let Some(f) = self.ops.drop_ctx {
             // SAFETY: module drop callback matches `ops.ctx`.
@@ -40,58 +72,41 @@ impl Drop for ModBusState {
     }
 }
 
-fn mod_bus_match(dev: &Device, drv: &'static Driver) -> bool {
-    let st_ptr = drv.bus.priv_ctx as *const ModBusState;
-    if st_ptr.is_null() {
-        return false;
-    }
-    // SAFETY: `priv_ctx` holds a live `ModBusState` for the bus's lifetime.
-    let st = unsafe { &*st_ptr };
-    // SAFETY: module match callback contract.
-    unsafe {
-        (st.ops.matches)(
-            st.ops.ctx,
-            core::ptr::from_ref(dev).cast::<HkDevice>(),
-            core::ptr::from_ref(drv).cast::<HkDriver>(),
-        )
-    }
-}
-
-fn mod_bus_uevent(dev: &Device, env: &mut Vec<Vec<u8>>) {
-    let Some(bus) = dev.bus else { return };
-    let st_ptr = bus.priv_ctx as *const ModBusState;
-    if st_ptr.is_null() {
-        return;
-    }
-    // SAFETY: `priv_ctx` holds a live `ModBusState`.
-    let st = unsafe { &*st_ptr };
-    if let Some(f) = st.ops.uevent {
-        // SAFETY: module uevent callback contract.
+impl BusOps for ModBusOps {
+    fn matches(&self, dev: &Device, drv: &Driver) -> bool {
+        // SAFETY: module match callback contract.
         unsafe {
-            f(
-                st.ops.ctx,
+            (self.ops.matches)(
+                self.ops.ctx,
                 core::ptr::from_ref(dev).cast::<HkDevice>(),
-                core::ptr::from_mut(env).cast::<HkUeventEnv>(),
-            );
+                core::ptr::from_ref(drv).cast::<HkDriver>(),
+            )
         }
     }
-}
 
-fn mod_bus_drv_attrs(drv: &'static Driver, dir: &Arc<KNode>) {
-    let st_ptr = drv.bus.priv_ctx as *const ModBusState;
-    if st_ptr.is_null() {
-        return;
+    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+        if let Some(f) = self.ops.uevent {
+            // SAFETY: module uevent callback contract.
+            unsafe {
+                f(
+                    self.ops.ctx,
+                    core::ptr::from_ref(dev).cast::<HkDevice>(),
+                    core::ptr::from_mut(env).cast::<HkUeventEnv>(),
+                );
+            }
+        }
     }
-    // SAFETY: `priv_ctx` holds a live `ModBusState`.
-    let st = unsafe { &*st_ptr };
-    if let Some(f) = st.ops.drv_attrs {
-        // SAFETY: module drv_attrs callback contract.
-        unsafe {
-            f(
-                st.ops.ctx,
-                core::ptr::from_ref(drv).cast::<HkDriver>(),
-                Arc::as_ptr(dir).cast::<HkKNode>(),
-            );
+
+    fn drv_attrs(&self, drv: &Arc<Driver>, dir: &Arc<KNode>) {
+        if let Some(f) = self.ops.drv_attrs {
+            // SAFETY: module drv_attrs callback contract.
+            unsafe {
+                f(
+                    self.ops.ctx,
+                    Arc::as_ptr(drv).cast::<HkDriver>(),
+                    Arc::as_ptr(dir).cast::<HkKNode>(),
+                );
+            }
         }
     }
 }
@@ -141,31 +156,19 @@ pub unsafe extern "C" fn hk_bus_register(
     let Ok(n) = (unsafe { str_from_raw(name, name_len) }) else {
         return core::ptr::null_mut();
     };
-    let has_uevent = ops_val.uevent.is_some();
-    let has_drv_attrs = ops_val.drv_attrs.is_some();
     ctx_guard.disarm();
-    let Ok(st) = try_box(ModBusState { ops: ops_val }) else {
+    let Ok(bus_ops) = try_box(ModBusOps { ops: ops_val }) else {
         return core::ptr::null_mut();
     };
-    let st_raw = Box::into_raw(st);
-    match BusType::register_dynamic(
-        String::from(n),
-        mod_bus_match,
-        has_uevent.then_some(mod_bus_uevent),
-        has_drv_attrs.then_some(mod_bus_drv_attrs),
-        st_raw as usize,
-    ) {
-        Ok(bus) => core::ptr::from_ref(bus).cast_mut().cast::<HkBus>(),
-        Err(_) => {
-            // SAFETY: registration failed; reclaim `st_raw`.
-            unsafe { drop(Box::from_raw(st_raw)) };
-            core::ptr::null_mut()
-        }
+    let owner = current_loading_module();
+    match BusType::register(n, bus_ops, owner) {
+        Ok(reg) => reg.into_raw().cast::<HkBus>(),
+        Err(_) => core::ptr::null_mut(),
     }
 }
 export_symbol!(hk_bus_register);
 
-/// Unregister and free a dynamic `BusType`.
+/// Unregister a dynamic `BusType`.
 ///
 /// # Safety
 /// `bus` must be null or a pointer returned by `hk_bus_register` with all drivers
@@ -175,15 +178,8 @@ pub unsafe extern "C" fn hk_bus_unregister(bus: *mut HkBus) {
     if bus.is_null() {
         return;
     }
-    // SAFETY: caller contract.
-    let b = unsafe { &*bus.cast::<BusType>() };
-    let st_raw = b.priv_ctx as *mut ModBusState;
-    // SAFETY: caller contract.
-    unsafe { BusType::unregister_dynamic(b) };
-    if !st_raw.is_null() {
-        // SAFETY: `st_raw` was allocated in `hk_bus_register` and is now unreachable.
-        unsafe { drop(Box::from_raw(st_raw)) };
-    }
+    // SAFETY: `bus` came from `BusReg::into_raw` in `hk_bus_register`.
+    drop(unsafe { BusReg::from_raw(bus.cast::<BusType>()) });
 }
 export_symbol!(hk_bus_unregister);
 
@@ -212,11 +208,16 @@ pub unsafe extern "C" fn hk_bus_for_each_dev(
 }
 export_symbol!(hk_bus_for_each_dev);
 
-struct ModClassState {
+struct ModClassOps {
     ops: HkClassOps,
 }
 
-impl Drop for ModClassState {
+// SAFETY: module owns the opaque class context and warrants thread-safety across callbacks.
+unsafe impl Send for ModClassOps {}
+// SAFETY: module owns the opaque class context and warrants thread-safety across callbacks.
+unsafe impl Sync for ModClassOps {}
+
+impl Drop for ModClassOps {
     fn drop(&mut self) {
         if let Some(f) = self.ops.drop_ctx {
             // SAFETY: module drop callback matches `ops.ctx`.
@@ -251,34 +252,22 @@ fn call_devnode(f: HkDevnodeFn, ctx: *mut c_void, dev: &Device) -> Option<DevNod
     })
 }
 
-fn mod_class_devnode(dev: &Device) -> Option<DevNode> {
-    let cls = dev.class?;
-    let st_ptr = cls.priv_ctx as *const ModClassState;
-    if st_ptr.is_null() {
-        return None;
+impl ClassOps for ModClassOps {
+    fn devnode(&self, dev: &Device) -> Option<DevNode> {
+        let f = self.ops.devnode?;
+        call_devnode(f, self.ops.ctx, dev)
     }
-    // SAFETY: `priv_ctx` holds a live `ModClassState`.
-    let st = unsafe { &*st_ptr };
-    let f = st.ops.devnode?;
-    call_devnode(f, st.ops.ctx, dev)
-}
 
-fn mod_class_uevent(dev: &Device, env: &mut Vec<Vec<u8>>) {
-    let Some(cls) = dev.class else { return };
-    let st_ptr = cls.priv_ctx as *const ModClassState;
-    if st_ptr.is_null() {
-        return;
-    }
-    // SAFETY: `priv_ctx` holds a live `ModClassState`.
-    let st = unsafe { &*st_ptr };
-    if let Some(f) = st.ops.uevent {
-        // SAFETY: module uevent callback contract.
-        unsafe {
-            f(
-                st.ops.ctx,
-                core::ptr::from_ref(dev).cast::<HkDevice>(),
-                core::ptr::from_mut(env).cast::<HkUeventEnv>(),
-            );
+    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+        if let Some(f) = self.ops.uevent {
+            // SAFETY: module uevent callback contract.
+            unsafe {
+                f(
+                    self.ops.ctx,
+                    core::ptr::from_ref(dev).cast::<HkDevice>(),
+                    core::ptr::from_mut(env).cast::<HkUeventEnv>(),
+                );
+            }
         }
     }
 }
@@ -314,32 +303,20 @@ pub unsafe extern "C" fn hk_class_register(
     let Ok(n) = (unsafe { str_from_raw(name, name_len) }) else {
         return core::ptr::null_mut();
     };
-    let has_devnode = ops_val.devnode.is_some();
-    let has_uevent = ops_val.uevent.is_some();
     let is_block = ops_val.is_block;
     ctx_guard.disarm();
-    let Ok(st) = try_box(ModClassState { ops: ops_val }) else {
+    let Ok(cls_ops) = try_box(ModClassOps { ops: ops_val }) else {
         return core::ptr::null_mut();
     };
-    let st_raw = Box::into_raw(st);
-    match Class::register_dynamic(
-        String::from(n),
-        has_devnode.then_some(mod_class_devnode),
-        is_block,
-        has_uevent.then_some(mod_class_uevent),
-        st_raw as usize,
-    ) {
-        Ok(cls) => core::ptr::from_ref(cls).cast_mut().cast::<HkClass>(),
-        Err(_) => {
-            // SAFETY: registration failed; reclaim `st_raw`.
-            unsafe { drop(Box::from_raw(st_raw)) };
-            core::ptr::null_mut()
-        }
+    let owner = current_loading_module();
+    match Class::register(n, cls_ops, is_block, owner) {
+        Ok(reg) => reg.into_raw().cast::<HkClass>(),
+        Err(_) => core::ptr::null_mut(),
     }
 }
 export_symbol!(hk_class_register);
 
-/// Unregister and free a dynamic `Class`.
+/// Unregister a dynamic `Class`.
 ///
 /// # Safety
 /// `cls` must be null or a pointer returned by `hk_class_register` with no
@@ -349,25 +326,23 @@ pub unsafe extern "C" fn hk_class_unregister(cls: *mut HkClass) {
     if cls.is_null() {
         return;
     }
-    // SAFETY: caller contract.
-    let c = unsafe { &*cls.cast::<Class>() };
-    let st_raw = c.priv_ctx as *mut ModClassState;
-    // SAFETY: caller contract.
-    unsafe { Class::unregister_dynamic(c) };
-    if !st_raw.is_null() {
-        // SAFETY: `st_raw` was allocated in `hk_class_register` and is now unreachable.
-        unsafe { drop(Box::from_raw(st_raw)) };
-    }
+    // SAFETY: `cls` came from `ClassReg::into_raw` in `hk_class_register`.
+    drop(unsafe { ClassReg::from_raw(cls.cast::<Class>()) });
 }
 export_symbol!(hk_class_unregister);
 
-pub(super) struct ModDriverState {
+pub(super) struct ModDriverOps {
     pub(super) ops: HkDriverOps,
-    /// Optional leaked PCI IDs slice + `PciIds` wrapper (set by `hk_pci_driver_register`).
-    pub(super) pci_ids: Option<(*mut PciIds, *mut [PciDeviceId])>,
+    /// Keeps owning module text mapped for any `ModBound` created by `probe`.
+    pub(super) owner: Option<Arc<Module>>,
 }
 
-impl Drop for ModDriverState {
+// SAFETY: module owns the opaque driver context and warrants thread-safety across callbacks.
+unsafe impl Send for ModDriverOps {}
+// SAFETY: module owns the opaque driver context and warrants thread-safety across callbacks.
+unsafe impl Sync for ModDriverOps {}
+
+impl Drop for ModDriverOps {
     fn drop(&mut self) {
         if let Some(f) = self.ops.drop_ctx {
             // SAFETY: module drop callback matches `ops.ctx`.
@@ -381,6 +356,8 @@ struct ModBound {
     remove_fn: Option<unsafe extern "C" fn(*mut c_void)>,
     shutdown_fn: Option<unsafe extern "C" fn(*mut c_void)>,
     drop_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+    /// Keeps owning module text mapped until `ModBound::drop` completes.
+    _owner: Option<Arc<Module>>,
 }
 
 // SAFETY: module bound driver state is owned by the bound device and warranted Send + Sync.
@@ -417,40 +394,38 @@ impl Drop for ModBound {
     }
 }
 
-static EMPTY_IDS: () = ();
+impl DriverOps for ModDriverOps {
+    fn probe(&self, dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
+        // Pre-allocate the `ModBound` wrapper before invoking the module's probe so
+        // an OOM here never leaves a live probed device to roll back.
+        let slot = try_box(core::mem::MaybeUninit::<ModBound>::uninit())?;
+        let mut bound_ptr: *mut c_void = core::ptr::null_mut();
+        // SAFETY: module probe callback contract.
+        let rc = unsafe {
+            (self.ops.probe)(
+                self.ops.ctx,
+                Arc::as_ptr(dev).cast::<HkDevice>(),
+                &raw mut bound_ptr,
+            )
+        };
+        if rc != 0 {
+            return Err(errno_to_err(rc));
+        }
+        Ok(Box::write(
+            slot,
+            ModBound {
+                ptr: bound_ptr,
+                remove_fn: self.ops.remove,
+                shutdown_fn: self.ops.shutdown,
+                drop_fn: self.ops.drop_bound,
+                _owner: self.owner.clone(),
+            },
+        ))
+    }
 
-pub(super) fn mod_driver_probe(dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
-    let drv = dev.driver().ok_or(KernelError::NoDevice)?;
-    let st_ptr = drv.priv_ctx as *const ModDriverState;
-    if st_ptr.is_null() {
-        return Err(KernelError::NoDevice);
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
     }
-    // Pre-allocate the `ModBound` wrapper before invoking the module's probe so
-    // an OOM here never leaves a live probed device to roll back.
-    let slot = try_box(core::mem::MaybeUninit::<ModBound>::uninit())?;
-    // SAFETY: `priv_ctx` holds a live `ModDriverState` (protected by `ProbeGuard`).
-    let st = unsafe { &*st_ptr };
-    let mut bound_ptr: *mut c_void = core::ptr::null_mut();
-    // SAFETY: module probe callback contract.
-    let rc = unsafe {
-        (st.ops.probe)(
-            st.ops.ctx,
-            Arc::as_ptr(dev).cast::<HkDevice>(),
-            &raw mut bound_ptr,
-        )
-    };
-    if rc != 0 {
-        return Err(errno_to_err(rc));
-    }
-    Ok(Box::write(
-        slot,
-        ModBound {
-            ptr: bound_ptr,
-            remove_fn: st.ops.remove,
-            shutdown_fn: st.ops.shutdown,
-            drop_fn: st.ops.drop_bound,
-        },
-    ))
 }
 
 /// Register a dynamic `Driver` on `bus`.
@@ -487,39 +462,31 @@ pub unsafe extern "C" fn hk_driver_register(
     } else {
         // SAFETY: caller contract.
         match unsafe { str_from_raw(mod_name, mod_name_len) } {
-            Ok(s) => Some(String::from(s)),
+            Ok(s) => Some(s),
             Err(_) => return core::ptr::null_mut(),
         }
     };
+    let owner = current_loading_module();
+    let Ok(ids) = try_arc(()) else {
+        return core::ptr::null_mut();
+    };
     ctx_guard.disarm();
-    let Ok(st) = try_box(ModDriverState {
+    let Ok(drv_ops) = try_box(ModDriverOps {
         ops: ops_val,
-        pci_ids: None,
+        owner: owner.clone(),
     }) else {
         return core::ptr::null_mut();
     };
-    let st_raw = Box::into_raw(st);
-    // SAFETY: `bus` is a valid `&'static BusType`.
-    let bus_ref = unsafe { &*bus.cast::<BusType>() };
-    match Driver::register_dynamic(
-        String::from(n),
-        bus_ref,
-        mname,
-        &EMPTY_IDS,
-        mod_driver_probe,
-        st_raw as usize,
-    ) {
-        Ok(drv) => core::ptr::from_ref(drv).cast_mut().cast::<HkDriver>(),
-        Err(_) => {
-            // SAFETY: registration failed; reclaim `st_raw`.
-            unsafe { drop(Box::from_raw(st_raw)) };
-            core::ptr::null_mut()
-        }
+    // SAFETY: `bus` is a valid `Arc<BusType>` handle.
+    let bus_arc = Arc::clone(&*unsafe { bus_arc_borrow(bus) });
+    match Driver::register(n, bus_arc, mname, ids, drv_ops, owner) {
+        Ok(reg) => reg.into_raw().cast::<HkDriver>(),
+        Err(_) => core::ptr::null_mut(),
     }
 }
 export_symbol!(hk_driver_register);
 
-/// Unregister, unbind all devices, and free a dynamic `Driver`.
+/// Unregister, unbind all devices, and release a dynamic `Driver`.
 ///
 /// # Safety
 /// `drv` must be null or a pointer returned by `hk_driver_register`.
@@ -528,15 +495,8 @@ pub unsafe extern "C" fn hk_driver_unregister(drv: *mut HkDriver) {
     if drv.is_null() {
         return;
     }
-    // SAFETY: caller contract.
-    let d = unsafe { &*drv.cast::<Driver>() };
-    let st_raw = d.priv_ctx as *mut ModDriverState;
-    // SAFETY: drains probes, unbinds all devices, frees `Driver`.
-    unsafe { Driver::unregister_dynamic(d) };
-    if !st_raw.is_null() {
-        // SAFETY: `st_raw` is unreachable after `unregister_dynamic`.
-        unsafe { drop(Box::from_raw(st_raw)) };
-    }
+    // SAFETY: `drv` came from `DriverReg::into_raw` in `hk_driver_register`.
+    drop(unsafe { DriverReg::from_raw(drv.cast::<Driver>()) });
 }
 export_symbol!(hk_driver_unregister);
 
@@ -551,12 +511,10 @@ pub unsafe extern "C" fn hk_driver_ctx(drv: *const HkDriver) -> *mut c_void {
     }
     // SAFETY: caller contract.
     let d = unsafe { &*drv.cast::<Driver>() };
-    let st_ptr = d.priv_ctx as *const ModDriverState;
-    if st_ptr.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: `priv_ctx` holds a live `ModDriverState`.
-    unsafe { (*st_ptr).ops.ctx }
+    d.ops()
+        .as_any()
+        .and_then(|a| a.downcast_ref::<ModDriverOps>())
+        .map_or(core::ptr::null_mut(), |st| st.ops.ctx)
 }
 export_symbol!(hk_driver_ctx);
 
@@ -572,7 +530,7 @@ pub unsafe extern "C" fn hk_driver_name(drv: *const HkDriver, buf: *mut u8, cap:
     // SAFETY: caller contract.
     let d = unsafe { &*drv.cast::<Driver>() };
     // SAFETY: caller contract.
-    unsafe { copy_str_out(d.name, buf, cap) }
+    unsafe { copy_str_out(&d.name, buf, cap) }
 }
 export_symbol!(hk_driver_name);
 
@@ -585,8 +543,9 @@ pub unsafe extern "C" fn hk_driver_attach(drv: *const HkDriver) {
     if drv.is_null() {
         return;
     }
-    // SAFETY: caller contract.
-    dd::driver_attach(unsafe { &*drv.cast::<Driver>() });
+    // SAFETY: caller contract (`drv` is an `Arc<Driver>` pointer).
+    let d = unsafe { driver_arc_borrow(drv) };
+    dd::driver_attach(&d);
 }
 export_symbol!(hk_driver_attach);
 
@@ -599,11 +558,11 @@ pub unsafe extern "C" fn hk_driver_probe_device(drv: *const HkDriver, dev: *cons
     if drv.is_null() || dev.is_null() {
         return KernelError::InvalidArgument.to_errno_neg();
     }
-    // SAFETY: caller contract.
-    let d_ref = unsafe { &*drv.cast::<Driver>() };
+    // SAFETY: caller contract (`drv` is an `Arc<Driver>` pointer).
+    let d_arc = unsafe { driver_arc_borrow(drv) };
     // SAFETY: caller contract.
     let dev_arc = unsafe { device_arc_borrow(dev) };
-    match dd::driver_probe_device(d_ref, &dev_arc) {
+    match dd::driver_probe_device(&d_arc, &dev_arc) {
         Ok(()) => 0,
         Err(e) => e.to_errno_neg(),
     }
@@ -719,14 +678,14 @@ pub unsafe extern "C" fn hk_device_create(
     let bus = if a.bus.is_null() {
         None
     } else {
-        // SAFETY: `a.bus`, when non-null, is a live `&'static BusType`.
-        Some(unsafe { &*a.bus.cast::<BusType>() })
+        // SAFETY: `a.bus`, when non-null, is a live `Arc<BusType>` pointer.
+        Some(Arc::clone(&*unsafe { bus_arc_borrow(a.bus) }))
     };
     let class = if a.class.is_null() {
         None
     } else {
-        // SAFETY: `a.class`, when non-null, is a live `&'static Class`.
-        Some(unsafe { &*a.class.cast::<Class>() })
+        // SAFETY: `a.class`, when non-null, is a live `Arc<Class>` pointer.
+        Some(Arc::clone(&*unsafe { class_arc_borrow(a.class) }))
     };
     let devt = a.has_devt.then(|| DevId::new(a.major, a.minor));
 
@@ -867,7 +826,7 @@ pub unsafe extern "C" fn hk_device_driver(dev: *const HkDevice) -> *const HkDriv
     // SAFETY: caller contract.
     let d = unsafe { &*dev.cast::<Device>() };
     match d.driver() {
-        Some(drv) => core::ptr::from_ref(drv).cast::<HkDriver>(),
+        Some(drv) => Arc::as_ptr(&drv).cast::<HkDriver>(),
         None => core::ptr::null(),
     }
 }

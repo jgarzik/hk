@@ -313,8 +313,8 @@ mod tests {
     use super::*;
     use crate::fs::inode::{InodeMode, InodeOps, Timespec, istate};
     use crate::fs::superblock::{
-        FileSystemType, FsContext, FsNext, FsSupers, NULL_SUPER_OPS, SbLocked, get_tree_nodev,
-        kill_anon_super, vfs_get_tree,
+        FileSystemType, FsContext, NULL_SUPER_OPS, SbLocked, get_tree_nodev, kill_anon_super,
+        vfs_get_tree,
     };
     use core::sync::atomic::AtomicUsize;
 
@@ -355,15 +355,7 @@ mod tests {
         get_tree_nodev(fc, &NULL_SUPER_OPS, |_| Ok(()))
     }
 
-    static T: FileSystemType = FileSystemType {
-        name: "icachetest",
-        fs_flags: 0,
-        mount,
-        kill_sb: kill_anon_super,
-        owner: None,
-        next: FsNext::new(None),
-        fs_supers: FsSupers::new(crate::util::list::WeakList::new()),
-    };
+    static T: FileSystemType = FileSystemType::new_static("icachetest", 0, mount, kill_anon_super);
 
     /// A hashed inode is found with a new reference while held; once
     /// its last reference went, a lookup during its eviction finds it

@@ -12,8 +12,8 @@ use alloc::sync::Arc;
 use core::any::Any;
 use core::ptr::NonNull;
 
-use crate::base::amba::{AMBA_BUS, AmbaId, AmbaIds, adev};
-use crate::base::{Bound, Device, Driver};
+use crate::base::amba::{AmbaId, AmbaIds, adev, amba_bus};
+use crate::base::{Bound, Device, Driver, DriverReg, FnDriverOps};
 use crate::hw::mmio::{IoMem, IoRemap};
 use crate::time::rtc::{RtcDevice, RtcOps, rtc_device_register};
 use crate::util::error::KernelError;
@@ -55,13 +55,22 @@ static PL031_AMBA_IDS: [AmbaId; 1] = [AmbaId {
 }];
 
 /// The PL031 AMBA driver (Linux `rtc-pl031`)
-pub static PL031_DRIVER: Driver = Driver::new(
-    "rtc-pl031",
-    &AMBA_BUS,
-    None,
-    &AmbaIds(&PL031_AMBA_IDS),
-    pl031_probe,
-);
+static PL031_DRIVER: spin::Once<DriverReg> = spin::Once::new();
+
+/// Register the built-in `rtc-pl031` AMBA driver.
+pub fn register_pl031_driver() {
+    PL031_DRIVER.call_once(|| {
+        Driver::register(
+            "rtc-pl031",
+            amba_bus().clone(),
+            None,
+            crate::util::kalloc::arc_nofail(AmbaIds(&PL031_AMBA_IDS)),
+            crate::util::kalloc::box_nofail(FnDriverOps(pl031_probe)),
+            None,
+        )
+        .expect("rtc-pl031 driver")
+    });
+}
 
 struct Pl031Ops {
     io: IoRemap,

@@ -345,15 +345,8 @@ fn kill_sb(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
     sb.kill_fs_info();
 }
 
-pub static TRACEFS_TYPE: FileSystemType = FileSystemType {
-    name: "tracefs",
-    fs_flags: fs_flags::FS_PSEUDO,
-    mount,
-    kill_sb,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+pub static TRACEFS_TYPE: FileSystemType =
+    FileSystemType::new_static("tracefs", fs_flags::FS_PSEUDO, mount, kill_sb);
 
 /// Linux tracefs_init: /sys/kernel/tracing to mount it on, the type
 pub fn init() {

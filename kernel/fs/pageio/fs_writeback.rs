@@ -121,7 +121,10 @@ impl WritebackControl {
 /// cache inode (sb_is_blkdev_sb)
 fn inode_to_wb(inode: &Inode) -> Option<Arc<BdiWriteback>> {
     let sb = inode.superblock()?;
-    if core::ptr::eq(sb.fs_type, crate::fs::filesystems::pseudo::BDEV.fs_type()) {
+    if core::ptr::eq(
+        &raw const *sb.fs_type,
+        crate::fs::filesystems::pseudo::BDEV.fs_type(),
+    ) {
         return crate::fs::pageio::blkdev_ops::inode_bdev(inode)
             .ok()
             .map(|b| b.disk.bdi.clone());

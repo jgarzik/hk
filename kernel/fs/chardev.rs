@@ -11,15 +11,16 @@
 //! Top:          console framework (kernel log + active console(s)).
 //! ```
 
-use crate::base::{Class, DevNode, Device, DeviceInfo, device_create};
+use crate::base::{Class, ClassOps, ClassReg, DevNode, Device, DeviceInfo, device_create};
 use crate::fs::File;
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::sync::RwSem;
 use crate::util::error::KernelError;
-use crate::util::kalloc::arc_nofail;
+use crate::util::kalloc::{arc_nofail, box_nofail};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use spin::Once;
 
 /// Major device number type
 pub type DevMajor = u16;
@@ -453,8 +454,20 @@ impl CharDevice for RandomCharDevice {
     }
 }
 
+struct MemClassOps;
+
+impl ClassOps for MemClassOps {
+    fn devnode(&self, d: &Device) -> Option<DevNode> {
+        mem_devnode(d)
+    }
+}
+
 /// The mem class (Linux drivers/char/mem.c mem_class)
-pub static MEM_CLASS: Class = Class::new("mem", Some(mem_devnode));
+static MEM_CLASS: Once<ClassReg> = Once::new();
+
+fn mem_class() -> &'static Arc<Class> {
+    MEM_CLASS.get().expect("register_builtin_chardevs").class()
+}
 
 /// Name and minor of each mem device, and its node mode (Linux devlist)
 const MEM_DEVS: [(&str, u16, u16); 6] = [
@@ -475,8 +488,20 @@ fn mem_devnode(d: &Device) -> Option<DevNode> {
     })
 }
 
+struct MiscClassOps;
+
+impl ClassOps for MiscClassOps {
+    fn devnode(&self, d: &Device) -> Option<DevNode> {
+        misc_devnode(d)
+    }
+}
+
 /// The misc class (Linux drivers/char/misc.c misc_class)
-pub static MISC_CLASS: Class = Class::new("misc", Some(misc_devnode));
+static MISC_CLASS: Once<ClassReg> = Once::new();
+
+fn misc_class() -> &'static Arc<Class> {
+    MISC_CLASS.get().expect("register_builtin_chardevs").class()
+}
 
 fn misc_devnode(d: &Device) -> Option<DevNode> {
     let minor = d.devt?.minor;
@@ -501,7 +526,7 @@ pub fn register_misc_device(
     let devt = DevId::new(major::MISC, minor);
     register_chardev(devt, dev)?;
     let _ = device_create(DeviceInfo {
-        class: Some(&MISC_CLASS),
+        class: Some(misc_class().clone()),
         devt: Some(devt),
         ..DeviceInfo::named(name)
     });
@@ -529,14 +554,18 @@ pub fn register_builtin_chardevs() {
     let kmsg = arc_nofail(crate::kmsg::KmsgCharDevice);
     let _ = register_chardev(DevId::new(major::MEM, 11), kmsg);
 
-    MEM_CLASS.register();
+    MEM_CLASS.call_once(|| {
+        Class::register("mem", box_nofail(MemClassOps), false, None).expect("mem class")
+    });
     for (name, minor, _) in MEM_DEVS {
         let _ = device_create(DeviceInfo {
-            class: Some(&MEM_CLASS),
+            class: Some(mem_class().clone()),
             devt: Some(DevId::new(major::MEM, minor)),
             ..DeviceInfo::named(name)
         });
     }
-    MISC_CLASS.register();
+    MISC_CLASS.call_once(|| {
+        Class::register("misc", box_nofail(MiscClassOps), false, None).expect("misc class")
+    });
     crate::fs::filesystems::autofs::init_autofs_dev();
 }

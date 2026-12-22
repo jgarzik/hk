@@ -297,15 +297,8 @@ fn kill_sb(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
     sb.kill_fs_info();
 }
 
-pub static DEBUGFS_TYPE: FileSystemType = FileSystemType {
-    name: "debugfs",
-    fs_flags: fs_flags::FS_PSEUDO,
-    mount,
-    kill_sb,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+pub static DEBUGFS_TYPE: FileSystemType =
+    FileSystemType::new_static("debugfs", fs_flags::FS_PSEUDO, mount, kill_sb);
 
 /// Linux debugfs_init (a core initcall): /sys/kernel/debug to mount it
 /// on, the type

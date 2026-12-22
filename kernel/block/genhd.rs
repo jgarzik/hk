@@ -17,10 +17,10 @@ use core::fmt::Write;
 use spin::Once;
 
 use crate::base::uevent::{Action, uevent_env};
-use crate::base::{Class, Device, DeviceInfo, device_create};
+use crate::base::{Class, ClassOps, ClassReg, Device, DeviceInfo, device_create};
 use crate::fs::filesystems::kernfs::{self, KNode};
 use crate::util::error::KernelError;
-use crate::util::kalloc::try_arc;
+use crate::util::kalloc::{box_nofail, try_arc};
 
 use super::bdev::{BlockDevice, Medium, bdev_add, bdev_del, bdev_rw_bytes, for_each_bdev};
 use super::bio::BioOp;
@@ -56,8 +56,20 @@ pub fn part_name(disk: &str, partno: u16) -> String {
     }
 }
 
+struct BlockClassOps;
+
+impl ClassOps for BlockClassOps {
+    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+        block_uevent(dev, env);
+    }
+}
+
 /// The block class (Linux block_class)
-pub static BLOCK_CLASS: Class = Class::block("block", Some(block_uevent));
+static BLOCK_CLASS: Once<ClassReg> = Once::new();
+
+fn block_class() -> &'static Arc<Class> {
+    BLOCK_CLASS.get().expect("genhd_init").class()
+}
 
 /// /sys/block (Linux block_depr)
 static SYS_BLOCK: Once<Arc<KNode>> = Once::new();
@@ -65,7 +77,9 @@ static SYS_BLOCK: Once<Arc<KNode>> = Once::new();
 /// Linux genhd_device_init: the class and /sys/block
 pub fn genhd_init() {
     super::blk_mq::kblockd_init();
-    BLOCK_CLASS.register();
+    BLOCK_CLASS.call_once(|| {
+        Class::register("block", box_nofail(BlockClassOps), true, None).expect("block class")
+    });
     SYS_BLOCK.call_once(|| crate::fs::filesystems::kernfs::sysfs::top_dir(b"block"));
 }
 
@@ -210,7 +224,7 @@ fn bdev_device_add(b: &Arc<BlockDevice>, parent: Option<&Arc<Device>>) {
     let disk = b.partno == 0;
     let r = device_create(DeviceInfo {
         parent,
-        class: Some(&BLOCK_CLASS),
+        class: Some(block_class().clone()),
         devt: Some(b.dev),
         devtype: Some(if disk { "disk" } else { "partition" }),
         data: Some(b.clone()),

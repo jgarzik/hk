@@ -27,12 +27,25 @@ use spin::Once;
 use super::core::link_watch;
 use super::device::NetDevice;
 use super::rtnl::{self, RtnlGuard};
-use crate::base::{Class, Device, DeviceInfo, device_create};
+use crate::base::{Class, ClassOps, ClassReg, Device, DeviceInfo, device_create};
 use crate::fs::filesystems::kernfs::{self, KNode};
 use crate::util::error::KernelError;
+use crate::util::kalloc::box_nofail;
+
+struct NetClassOps;
+
+impl ClassOps for NetClassOps {
+    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+        net_uevent(dev, env);
+    }
+}
 
 /// The net class (Linux net_class)
-pub static NET_CLASS: Class = Class::with_uevent("net", net_uevent);
+static NET_CLASS: Once<ClassReg> = Once::new();
+
+fn net_class() -> &'static Arc<Class> {
+    NET_CLASS.get().expect("net_sysfs_init").class()
+}
 
 /// The class exists: devices register their sysfs entries
 static NET_SYSFS: Once<()> = Once::new();
@@ -242,7 +255,7 @@ pub fn netdev_register_kobject(n: &Arc<NetDevice>) {
     let r = try_arc(NetDevRef(Arc::downgrade(n))).and_then(|data| {
         device_create(DeviceInfo {
             parent,
-            class: Some(&NET_CLASS),
+            class: Some(net_class().clone()),
             data: Some(data),
             attrs: Some(net_attrs),
             ns: net.id,
@@ -289,7 +302,9 @@ pub fn netdev_rename_kobject(
 /// Linux netdev_kobject_init: the class, then the devices already
 /// registered in every namespace
 pub fn net_sysfs_init() {
-    NET_CLASS.register();
+    NET_CLASS.call_once(|| {
+        Class::register("net", box_nofail(NetClassOps), false, None).expect("net class")
+    });
     NET_SYSFS.call_once(|| ());
     for net in crate::net::netns::all_net_ns() {
         for n in net.devices() {

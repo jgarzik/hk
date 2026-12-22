@@ -3887,8 +3887,9 @@ fill_super, from get_tree_nodev / get_tree_single / get_tree_bdev /
 kernfs_get_tree), `vfs_get_tree` sets SB_BORN, and the mounter
 releases it before making the mount (Linux do_new_mount_fc, fc_mount);
 an error path drops it as deactivate_locked_super. `FILE_SYSTEMS` (spin RwLock leaf, thread context; Linux
-file_systems_lock) guards the registered types, a singly linked list
-through `FileSystemType.next` in registration order.
+file_systems_lock) guards `Vec<FsType>` (static and refcounted dynamic filesystem
+types in registration order), grown via `grow_locked` with removed entries dropped
+outside the lock.
 `dentry::d_drop_tree` (a removed directory's cache, inside the
 victim's i_rwsem: Linux vfs_rmdir's shrink_dcache_parent; an unhashed
 dentry's cached subtree, a dying superblock's tree) takes the same
@@ -3996,15 +3997,19 @@ are leaves read without the device lock. `BusType.devices` is a klist
 takes the klist's spin leaf only to step and holds the device it
 stands on, so a probe sleeps between devices; a device removed while a
 walker stands on it is marked dead, skipped, and unlinked when the walker
-moves on. `BusType.drivers` (Linux klist_drivers) is a sleeping `sync::Mutex<Vec>`
-cloned on walk (`bus.drivers()`) so drivers can safely register and unregister
-concurrently; `BusType.p`, `Class.dir`, and `Driver.dir` are leaf spin Mutexes
-cloned/taken unlocked before `KNode::remove()`. `Driver.probe_gate` (leaf spin
+moves on. `BusType.drivers` (Linux klist_drivers) is a sleeping `sync::Mutex<Vec<Arc<Driver>>>`
+snapshotted with `ProbeGuard`s on walk (`bus.drivers_probing()`) so drivers can safely
+register and unregister concurrently; `BusType.p`, `Class.dir`, and `Driver.dir` are
+leaf spin Mutexes cloned/taken unlocked before `KNode::remove()`. `Device.driver`
+(`SpinRwLock<Option<Arc<Driver>>>`) swaps and drops the previous `Arc<Driver>` outside
+the write lock. `Driver.probe_gate` (leaf spin
 Mutex + `Driver.unreg_wait` WaitQueue) counts active `driver_probe_device` calls
 without holding any lock across `probe()`, allowing recursive same-driver probes
 (e.g. USB hub -> child USB hub) while `Driver::unregister` sets `dying` and
-waits for `active == 0` before unbinding devices and freeing dynamic `.ko`
-driver state. `core::DEVICES_LIST` (Linux devices_kset list) is an intrusive
+waits for `active == 0` before unbinding devices. `BusType`, `Class`, and `Driver`
+are uniformly refcounted via `Arc` with RAII `BusReg`/`ClassReg`/`DriverReg` guards
+and hold `owner: Option<Arc<Module>>` so module `.text` stays mapped until the last
+reference drops. `core::DEVICES_LIST` (Linux devices_kset list) is an intrusive
 list through `Device.kset_link`, a spin leaf. Nothing allocates under
 these locks. `device_shutdown` (reboot(2)) takes the devices off the
 list's end one at a time, as Linux, and runs each bound driver's
@@ -5262,7 +5267,7 @@ serializes system registration/unregistration and event enabling:
 `EVENT_MUTEX`, allocating per-CPU rings (`spin::Once`) before enabling;
 registration creates tracefs directories under `EVENT_MUTEX`
 (`EVENT_MUTEX` -> tracefs directory `i_rwsem`), and dynamic module
-systems unregister via `unregister_dynamic_system` under `EVENT_MUTEX`.
+systems unregister via `TraceSystemReg::drop` -> `unregister_system` under `EVENT_MUTEX`.
 tracefs's `trace` file (`fs::filesystems::tracefs`, `/sys/kernel/tracing`) copies
 each ring out under its lock into a pre-allocated buffer, one CPU at a
 time, and formats unlocked; an `O_TRUNC` write open empties each ring

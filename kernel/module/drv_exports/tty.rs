@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use crate::base::core::Device;
-use crate::console::{self, ConsoleDriver, ConsoleFlags};
+use crate::console::{self, ConsoleFlags, ConsoleReg};
 use crate::export_symbol;
 use crate::fs::chardev::{self, DevId};
 use crate::tty::termios::{KTermios, Termios};
@@ -322,7 +322,7 @@ pub unsafe extern "C" fn hk_tty_destroy(tty: *mut HkTtyHandle) {
 export_symbol!(hk_tty_destroy);
 
 struct ModConsoleHandle {
-    ptr: *const dyn ConsoleDriver,
+    _reg: ConsoleReg,
 }
 
 /// Register a dynamic TTY handle as a kernel console (`register_console`).
@@ -339,23 +339,19 @@ pub unsafe extern "C" fn hk_console_register_tty(
     }
     // SAFETY: caller contract.
     let t = unsafe { &*tty.cast::<ModTtyHandle>() }.tty.clone();
-    let Ok(con_box) = try_box(DynTtyConsole(t)) else {
+    let Ok(con_arc) = try_arc(DynTtyConsole(t)) else {
         return core::ptr::null_mut();
     };
     let cflags = ConsoleFlags::from_bits_truncate(flags);
-    let (ptr, _primary) = console::register_dynamic_console(con_box, cflags);
-    match try_box(ModConsoleHandle { ptr }) {
+    let (reg, _primary) = console::register_dynamic_console(con_arc, cflags);
+    match try_box(ModConsoleHandle { _reg: reg }) {
         Ok(h) => Box::into_raw(h).cast::<HkConsoleHandle>(),
-        Err(_) => {
-            // SAFETY: rollback registration on OOM.
-            unsafe { console::unregister_dynamic_console(ptr) };
-            core::ptr::null_mut()
-        }
+        Err(_) => core::ptr::null_mut(),
     }
 }
 export_symbol!(hk_console_register_tty);
 
-/// Unregister and free a dynamic console returned by `hk_console_register_tty`.
+/// Unregister a dynamic console returned by `hk_console_register_tty`.
 ///
 /// # Safety
 /// `con` must be null or an owned pointer returned by `hk_console_register_tty`.
@@ -365,9 +361,7 @@ pub unsafe extern "C" fn hk_console_unregister(con: *mut HkConsoleHandle) {
         return;
     }
     // SAFETY: caller contract.
-    let h = unsafe { Box::from_raw(con.cast::<ModConsoleHandle>()) };
-    // SAFETY: `h.ptr` came from `register_dynamic_console`.
-    unsafe { console::unregister_dynamic_console(h.ptr) };
+    drop(unsafe { Box::from_raw(con.cast::<ModConsoleHandle>()) });
 }
 export_symbol!(hk_console_unregister);
 

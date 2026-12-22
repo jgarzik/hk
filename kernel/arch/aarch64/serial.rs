@@ -693,13 +693,22 @@ static PL011_AMBA_IDS: [crate::base::amba::AmbaId; 1] = [crate::base::amba::Amba
 
 /// The PL011 driver (Linux amba-pl011 "uart-pl011"): the UART is set up
 /// at boot; probing makes its tty a console and takes input by IRQ
-pub static PL011_DRIVER: crate::base::Driver = crate::base::Driver::new(
-    "uart-pl011",
-    &crate::base::amba::AMBA_BUS,
-    None,
-    &crate::base::amba::AmbaIds(&PL011_AMBA_IDS),
-    pl011_probe,
-);
+static PL011_DRIVER: spin::Once<crate::base::DriverReg> = spin::Once::new();
+
+/// Register the built-in `uart-pl011` AMBA driver.
+pub fn register_pl011_driver() {
+    PL011_DRIVER.call_once(|| {
+        crate::base::Driver::register(
+            "uart-pl011",
+            crate::base::amba::amba_bus().clone(),
+            None,
+            crate::util::kalloc::arc_nofail(crate::base::amba::AmbaIds(&PL011_AMBA_IDS)),
+            crate::util::kalloc::box_nofail(crate::base::FnDriverOps(pl011_probe)),
+            None,
+        )
+        .expect("uart-pl011 driver")
+    });
+}
 
 /// A bound PL011: its IRQ and tty device
 struct Pl011Port {

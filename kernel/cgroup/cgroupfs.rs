@@ -705,15 +705,12 @@ fn cgroupfs_mount(
 }
 
 /// Cgroupfs filesystem type
-pub static CGROUPFS_TYPE: FileSystemType = FileSystemType {
-    name: "cgroup2",
-    fs_flags: crate::fs::superblock::fs_flags::FS_PSEUDO,
-    mount: cgroupfs_mount,
-    kill_sb: kernfs::vfs::kernfs_kill_sb,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+pub static CGROUPFS_TYPE: FileSystemType = FileSystemType::new_static(
+    "cgroup2",
+    crate::fs::superblock::fs_flags::FS_PSEUDO,
+    cgroupfs_mount,
+    kernfs::vfs::kernfs_kill_sb,
+);
 
 #[cfg(test)]
 mod tests {

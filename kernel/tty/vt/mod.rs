@@ -34,7 +34,7 @@ use crate::sync::IrqSpinlock;
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::tty::{
-    Redirect, TTY_CLASS, Termios, Tty, TtyDriver, TtyRef, Via, Winsize, termios::IUTF8,
+    Redirect, Termios, Tty, TtyDriver, TtyRef, Via, Winsize, termios::IUTF8, tty_class,
 };
 use crate::util::error::KernelError;
 use crate::util::kalloc::arc_nofail;
@@ -697,7 +697,7 @@ pub fn tty0_active_changed() {
 pub fn vty_init() {
     let _ = register_chardev(DevId::new(major::TTY, 0), arc_nofail(Vt0CharDevice));
     if let Ok(d) = device_create(DeviceInfo {
-        class: Some(&TTY_CLASS),
+        class: Some(tty_class().clone()),
         devt: Some(DevId::new(major::TTY, 0)),
         ..DeviceInfo::named("tty0")
     }) && let Ok(a) = d.create_file(
@@ -716,7 +716,7 @@ pub fn vty_init() {
         );
         let name = format!("tty{}", minor);
         let _ = device_create(DeviceInfo {
-            class: Some(&TTY_CLASS),
+            class: Some(tty_class().clone()),
             devt: Some(DevId::new(major::TTY, minor)),
             ..DeviceInfo::named(&name)
         });

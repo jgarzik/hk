@@ -24,7 +24,7 @@ use core::ffi::c_void;
 use crate::base::core::Device;
 use crate::export_symbol;
 use crate::module::{self, Module};
-use crate::trace::{self, TraceEvent, TraceSystem};
+use crate::trace::{self, TraceEvent, TraceSystem, TraceSystemReg};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
 
@@ -343,18 +343,22 @@ pub unsafe extern "C" fn hk_trace_register_system(
         };
         names.push(s);
     }
-    let Ok(sys) = trace::register_dynamic_system(String::from(sys_name), &names) else {
+    let Ok(reg) = trace::register_dynamic_system(String::from(sys_name), &names) else {
         return core::ptr::null_mut();
     };
-    for (i, &ev) in sys.events.iter().enumerate() {
-        // SAFETY: `events_out` has space for `event_count == sys.events.len()` pointers.
+    for i in 0..event_count {
+        let Some(ev) = reg.system().event(i) else {
+            return core::ptr::null_mut();
+        };
+        // SAFETY: `events_out` has space for `event_count == sys.len()` pointers, and
+        // `TraceSystem` owns a fixed `Box<[TraceEvent]>` behind `Arc`.
         unsafe { *events_out.add(i) = core::ptr::from_ref(ev).cast::<HkTraceEvent>() };
     }
-    core::ptr::from_ref(sys).cast_mut().cast::<HkTraceSystem>()
+    reg.into_raw().cast::<HkTraceSystem>()
 }
 export_symbol!(hk_trace_register_system);
 
-/// Unregister and free a dynamic trace system returned by `hk_trace_register_system`.
+/// Unregister a dynamic trace system returned by `hk_trace_register_system`.
 ///
 /// # Safety
 /// `sys` must be null or a pointer returned by `hk_trace_register_system` with
@@ -362,8 +366,8 @@ export_symbol!(hk_trace_register_system);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_trace_unregister_system(sys: *mut HkTraceSystem) {
     if !sys.is_null() {
-        // SAFETY: caller contract.
-        unsafe { trace::unregister_dynamic_system(&*sys.cast::<TraceSystem>()) };
+        // SAFETY: `sys` came from `TraceSystemReg::into_raw` in `hk_trace_register_system`.
+        drop(unsafe { TraceSystemReg::from_raw(sys.cast::<TraceSystem>()) });
     }
 }
 export_symbol!(hk_trace_unregister_system);

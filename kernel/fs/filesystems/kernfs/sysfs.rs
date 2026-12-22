@@ -64,15 +64,12 @@ fn mount(
     kernfs::vfs::kernfs_get_tree(fc, &SYSFS_SOPS, kernfs_root(), ns)
 }
 
-pub static SYSFS_TYPE: FileSystemType = FileSystemType {
-    name: "sysfs",
-    fs_flags: fs_flags::FS_PSEUDO | fs_flags::FS_USERNS_MOUNT_RESTRICTED,
+pub static SYSFS_TYPE: FileSystemType = FileSystemType::new_static(
+    "sysfs",
+    fs_flags::FS_PSEUDO | fs_flags::FS_USERNS_MOUNT_RESTRICTED,
     mount,
-    kill_sb: kernfs::vfs::kernfs_kill_sb,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+    kernfs::vfs::kernfs_kill_sb,
+);
 
 /// Linux sysfs_init + mnt_init's fs_kobj: the root, /sys/fs, the type;
 /// /sys/fs/cgroup as cgroup_init makes it

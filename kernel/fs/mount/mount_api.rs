@@ -621,7 +621,7 @@ pub fn sys_fspick(dfd: i32, path_ptr: UserPtr<u8>, flags: u32) -> KernelResult<i
     }
 
     let sb_flags = p.mnt.sb.flags();
-    let fs_type = FsTypeRef::from_pinned(p.mnt.sb.fs_type);
+    let fs_type = FsTypeRef::from_pinned(p.mnt.sb.fs_type.clone());
     let (pick_mnt, _pick_dentry) = p.into_parts();
     let fc = try_arc(FsContextFile {
         state: Mutex::new(FsContextState {
@@ -1131,7 +1131,7 @@ pub fn sys_statmount(
     }
 
     if req_mask & STATMOUNT_FS_TYPE != 0 {
-        out.fs_type = push_str(&mut strings, data.fs_type.as_bytes())?;
+        out.fs_type = push_str(&mut strings, data.fs_type.name.as_bytes())?;
         got_mask |= STATMOUNT_FS_TYPE;
     }
 

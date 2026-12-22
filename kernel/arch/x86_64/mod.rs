@@ -401,8 +401,8 @@ impl ArchBusOps for X86_64Arch {
             base: Some(0x70),
             irq: Some(8),
         });
-        crate::hw::serial::SERIAL8250_DRIVER.register();
-        rtc::RTC_CMOS_DRIVER.register();
+        crate::hw::serial::register_serial8250_driver();
+        rtc::register_rtc_cmos_driver();
     }
 
     // Below the LAPIC/IOAPIC region, before typical BIOS allocations

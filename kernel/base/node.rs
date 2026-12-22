@@ -8,17 +8,28 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt::Write;
 
-use super::bus::{BusType, system_dir};
+use spin::Once;
+
+use super::bus::{BusOps, BusReg, BusType, system_dir};
 use super::{Device, DeviceInfo, Driver, device_create};
 use crate::fs::filesystems::kernfs;
 use crate::mm::alloc::numa::{MAX_NUMA_NODES, NUMA_TOPOLOGY};
 use crate::util::cpumask::CpuSet;
+use crate::util::kalloc::box_nofail;
+
+struct NodeBusOps;
+
+impl BusOps for NodeBusOps {
+    fn matches(&self, _: &Device, _: &Driver) -> bool {
+        false
+    }
+}
 
 /// The node subsystem (Linux node_subsys; no drivers bind)
-pub static NODE_BUS: BusType = BusType::new("node", no_match, None);
+static NODE_BUS: Once<BusReg> = Once::new();
 
-fn no_match(_: &Device, _: &'static Driver) -> bool {
-    false
+fn node_bus() -> &'static Arc<BusType> {
+    NODE_BUS.get().expect("node_dev_init").bus()
 }
 
 /// Nodes as a list ("0-1"), from a mask of node ids
@@ -47,7 +58,8 @@ fn with_cpus() -> u64 {
 /// Linux node_dev_init: the subsystem, its masks, then each online node
 /// and its CPUs' links
 pub fn node_dev_init() {
-    NODE_BUS.register();
+    NODE_BUS
+        .call_once(|| BusType::register("node", box_nofail(NodeBusOps), None).expect("node bus"));
     let Ok(root) = device_create(DeviceInfo {
         dir: Some(system_dir().clone()),
         ..DeviceInfo::named("node")
@@ -82,7 +94,7 @@ fn node_cpus(n: u32) -> CpuSet {
 fn register_node(root: &Arc<Device>, n: u32) {
     let Ok(dev) = device_create(DeviceInfo {
         parent: Some(root),
-        bus: Some(&NODE_BUS),
+        bus: Some(node_bus().clone()),
         ..DeviceInfo::named(&format!("node{}", n))
     }) else {
         return;

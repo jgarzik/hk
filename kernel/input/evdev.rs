@@ -33,8 +33,8 @@ use super::codes::{
     LED_CNT, MSC_CNT, REL_CNT, SND_CNT, SW_CNT, SYN_DROPPED, SYN_REPORT,
 };
 use super::{
-    ABS_WORDS, Bitmap, EV_WORDS, INPUT_CLASS, InputDev, InputHandle, InputHandler, KEY_WORDS,
-    LED_WORDS, MSC_WORDS, REL_WORDS, SND_WORDS, SW_WORDS, input_close_device, input_grab_device,
+    ABS_WORDS, Bitmap, EV_WORDS, InputDev, InputHandle, InputHandler, KEY_WORDS, LED_WORDS,
+    MSC_WORDS, REL_WORDS, SND_WORDS, SW_WORDS, input_class, input_close_device, input_grab_device,
     input_inject_event, input_open_device, input_register_handle, input_register_handler,
     input_release_device, input_unregister_handle,
 };
@@ -893,7 +893,7 @@ impl InputHandler for EvdevHandler {
 
         let parent = dev.sysfs_device();
         let sdev = match device_create(DeviceInfo {
-            class: Some(&INPUT_CLASS),
+            class: Some(input_class().clone()),
             parent: parent.as_ref(),
             devt: Some(devt),
             ..DeviceInfo::named(&name)

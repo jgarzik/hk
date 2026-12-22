@@ -547,15 +547,8 @@ fn rootfs_kill_sb(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
 /// init_mount_tree, with tmpfs's default limits (half of RAM). A tmpfs
 /// under its own name, which mountinfo shows. Not registered, as
 /// Linux: mount(2) cannot name it.
-pub static ROOTFS_TYPE: FileSystemType = FileSystemType {
-    name: "rootfs",
-    fs_flags: 0,
-    mount: tmpfs_mount,
-    kill_sb: rootfs_kill_sb,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+pub static ROOTFS_TYPE: FileSystemType =
+    FileSystemType::new_static("rootfs", 0, tmpfs_mount, rootfs_kill_sb);
 
 /// The kernel's own tmpfs (Linux shm_mnt, kern_mount: no limits, in
 /// no mount namespace): memfd_create's files
@@ -606,15 +599,12 @@ pub fn shmem_kernel_file_setup(name: &[u8], size: u64) -> Result<crate::fs::File
 }
 
 /// The tmpfs filesystem type (Linux shmem_fs_type)
-pub static TMPFS_TYPE: FileSystemType = FileSystemType {
-    name: "tmpfs",
-    fs_flags: 0,
-    mount: tmpfs_mount,
-    kill_sb: crate::fs::superblock::kill_anon_super,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+pub static TMPFS_TYPE: FileSystemType = FileSystemType::new_static(
+    "tmpfs",
+    0,
+    tmpfs_mount,
+    crate::fs::superblock::kill_anon_super,
+);
 
 #[cfg(test)]
 mod tests {

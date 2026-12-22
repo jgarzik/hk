@@ -129,13 +129,22 @@ fn hour12(hour: u8, pm: bool) -> u8 {
 
 /// Platform driver exposing the x86 CMOS RTC via `/sys/class/rtc/rtc0` and
 /// `/dev/rtc0` (Linux `rtc_cmos`).
-pub static RTC_CMOS_DRIVER: crate::base::Driver = crate::base::Driver::new(
-    "rtc_cmos",
-    &crate::base::platform::PLATFORM_BUS,
-    None,
-    &crate::base::platform::Names(&["rtc_cmos"]),
-    rtc_cmos_probe,
-);
+static RTC_CMOS_DRIVER: spin::Once<crate::base::DriverReg> = spin::Once::new();
+
+/// Register the built-in `rtc_cmos` platform driver.
+pub fn register_rtc_cmos_driver() {
+    RTC_CMOS_DRIVER.call_once(|| {
+        crate::base::Driver::register(
+            "rtc_cmos",
+            crate::base::platform::platform_bus().clone(),
+            None,
+            crate::util::kalloc::arc_nofail(crate::base::platform::Names(&["rtc_cmos"])),
+            crate::util::kalloc::box_nofail(crate::base::FnDriverOps(rtc_cmos_probe)),
+            None,
+        )
+        .expect("rtc_cmos driver")
+    });
+}
 
 struct CmosRtcOps;
 

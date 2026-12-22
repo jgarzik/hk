@@ -38,15 +38,12 @@ fn root() -> Option<DentryRef> {
 
 /// The internal type (Linux internal_fs_type: tmpfs's mount under the
 /// name devtmpfs, not registered)
-static INTERNAL_TYPE: FileSystemType = FileSystemType {
-    name: "devtmpfs",
-    fs_flags: 0,
-    mount: crate::fs::filesystems::ramfs::tmpfs::tmpfs_mount,
-    kill_sb: crate::fs::superblock::kill_anon_super,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+static INTERNAL_TYPE: FileSystemType = FileSystemType::new_static(
+    "devtmpfs",
+    0,
+    crate::fs::filesystems::ramfs::tmpfs::tmpfs_mount,
+    crate::fs::superblock::kill_anon_super,
+);
 
 /// A mount: the one internal superblock, another active reference with
 /// s_umount held (Linux devtmpfs_get_tree); the options are parsed (a
@@ -61,15 +58,8 @@ fn mount(
 }
 
 /// The devtmpfs filesystem type
-pub static DEVTMPFS_TYPE: FileSystemType = FileSystemType {
-    name: "devtmpfs",
-    fs_flags: 0,
-    mount,
-    kill_sb: crate::fs::superblock::kill_anon_super,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+pub static DEVTMPFS_TYPE: FileSystemType =
+    FileSystemType::new_static("devtmpfs", 0, mount, crate::fs::superblock::kill_anon_super);
 
 /// Create the node `name` for a device (Linux device_add ->
 /// devtmpfs_create_node; nothing before devtmpfs is initialized)

@@ -771,16 +771,13 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
 }
 
 /// Procfs filesystem type.
-pub static PROCFS_TYPE: FileSystemType = FileSystemType {
-    name: "proc",
-    fs_flags: crate::fs::superblock::fs_flags::FS_PSEUDO
+pub static PROCFS_TYPE: FileSystemType = FileSystemType::new_static(
+    "proc",
+    crate::fs::superblock::fs_flags::FS_PSEUDO
         | crate::fs::superblock::fs_flags::FS_USERNS_MOUNT_RESTRICTED,
-    mount: procfs_mount,
-    kill_sb: proc_kill_sb,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+    procfs_mount,
+    proc_kill_sb,
+);
 
 #[cfg(test)]
 mod tests {

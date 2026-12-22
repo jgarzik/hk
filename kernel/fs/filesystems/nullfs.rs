@@ -223,12 +223,9 @@ fn fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
 }
 
 /// The nullfs filesystem type; mounted only by the kernel
-pub static NULLFS_TYPE: FileSystemType = FileSystemType {
-    name: "nullfs",
-    fs_flags: crate::fs::superblock::fs_flags::FS_PSEUDO,
+pub static NULLFS_TYPE: FileSystemType = FileSystemType::new_static(
+    "nullfs",
+    crate::fs::superblock::fs_flags::FS_PSEUDO,
     mount,
-    kill_sb: crate::fs::superblock::kill_anon_super,
-    owner: None,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
-};
+    crate::fs::superblock::kill_anon_super,
+);

@@ -117,7 +117,7 @@ fn mnt_already_visible(ns: &super::MntNamespace, sb: &SuperBlock, new: &mut u32)
     let g = namespace_read();
     let flags = *new;
     let found = walk(&root, &*g).find_map(|m| {
-        if !core::ptr::eq(m.sb.fs_type, sb.fs_type) {
+        if !m.sb.fs_type.ptr_eq(&sb.fs_type) {
             return None;
         }
         if !m

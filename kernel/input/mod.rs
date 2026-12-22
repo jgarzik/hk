@@ -989,9 +989,25 @@ fn input_class_uevent(d: &Device, env: &mut Vec<Vec<u8>>) {
     push_env_line(env, modalias);
 }
 
+struct InputClassOps;
+
+impl crate::base::ClassOps for InputClassOps {
+    fn devnode(&self, dev: &Device) -> Option<DevNode> {
+        input_devnode(dev)
+    }
+
+    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+        input_class_uevent(dev, env);
+    }
+}
+
 /// `/sys/class/input` class (Linux `input_class`).
-pub static INPUT_CLASS: Class =
-    Class::with_devnode_and_uevent("input", input_devnode, input_class_uevent);
+static INPUT_CLASS: spin::Once<crate::base::ClassReg> = spin::Once::new();
+
+/// Borrow the registered `/sys/class/input` class.
+pub fn input_class() -> &'static Arc<Class> {
+    INPUT_CLASS.get().expect("input::init").class()
+}
 
 struct InputRegistry {
     devices: Vec<Arc<InputDev>>,
@@ -1078,7 +1094,7 @@ pub fn input_register_device(dev: Arc<InputDev>) -> Result<(), KernelError> {
         .try_reserve(1)
         .map_err(|_| KernelError::OutOfMemory)?;
     let sdev = device_create(DeviceInfo {
-        class: Some(&INPUT_CLASS),
+        class: Some(input_class().clone()),
         data: Some(sysfs_ref),
         attrs_dyn: Some(attrs),
         ..DeviceInfo::named(&sysname)
@@ -1153,7 +1169,15 @@ pub fn input_register_handler(handler: &'static dyn InputHandler) -> Result<(), 
 
 /// Initialize the input core, `evdev` handler, and `/dev/uinput` misc device.
 pub fn init() {
-    INPUT_CLASS.register();
+    INPUT_CLASS.call_once(|| {
+        Class::register(
+            "input",
+            crate::util::kalloc::box_nofail(InputClassOps),
+            false,
+            None,
+        )
+        .expect("input class")
+    });
     evdev::init();
     uinput::init();
 }

@@ -845,13 +845,22 @@ pub fn serial_ttys() -> &'static [&'static Tty] {
 
 /// The 8250 platform driver (Linux serial8250_isa_driver): its ports'
 /// ttys go below the device
-pub static SERIAL8250_DRIVER: crate::base::Driver = crate::base::Driver::new(
-    "serial8250",
-    &crate::base::platform::PLATFORM_BUS,
-    None,
-    &crate::base::platform::Names(&["serial8250"]),
-    serial8250_probe,
-);
+static SERIAL8250_DRIVER: spin::Once<crate::base::DriverReg> = spin::Once::new();
+
+/// Register the built-in `serial8250` platform driver.
+pub fn register_serial8250_driver() {
+    SERIAL8250_DRIVER.call_once(|| {
+        crate::base::Driver::register(
+            "serial8250",
+            crate::base::platform::platform_bus().clone(),
+            None,
+            crate::util::kalloc::arc_nofail(crate::base::platform::Names(&["serial8250"])),
+            crate::util::kalloc::box_nofail(crate::base::FnDriverOps(serial8250_probe)),
+            None,
+        )
+        .expect("serial8250 driver")
+    });
+}
 
 /// A bound 8250 device: its ports' tty devices
 struct Serial8250 {

@@ -333,7 +333,7 @@ pub fn proc_ns_file(file: &File) -> bool {
 /// `d` is an nsfs dentry (Linux d_op == &ns_dentry_operations)
 fn is_ns_dentry(d: &Dentry) -> bool {
     d.superblock()
-        .is_some_and(|sb| core::ptr::eq(sb.fs_type, NSFS.fs_type()))
+        .is_some_and(|sb| core::ptr::eq(&raw const *sb.fs_type, NSFS.fs_type()))
 }
 
 /// The namespace an nsfs dentry's file holds, None for any other

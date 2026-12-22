@@ -9,13 +9,30 @@ use alloc::vec::Vec;
 
 use spin::Once;
 
-use super::bus::BusType;
+use super::bus::{BusOps, BusReg, BusType};
 use super::core::{Device, DeviceInfo, device_create};
 use super::driver::Driver;
 use crate::fs::KernelError;
-use crate::util::kalloc::try_arc;
+use crate::util::kalloc::{box_nofail, try_arc};
 
-pub static PLATFORM_BUS: BusType = BusType::new("platform", platform_match, Some(platform_uevent));
+struct PlatformBusOps;
+
+impl BusOps for PlatformBusOps {
+    fn matches(&self, dev: &Device, drv: &Driver) -> bool {
+        platform_match(dev, drv)
+    }
+
+    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+        platform_uevent(dev, env);
+    }
+}
+
+static PLATFORM_BUS: Once<BusReg> = Once::new();
+
+/// `/sys/bus/platform` (Linux `platform_bus_type`).
+pub fn platform_bus() -> &'static Arc<BusType> {
+    PLATFORM_BUS.get().expect("platform_bus_init").bus()
+}
 
 /// /sys/devices/platform (Linux platform_bus)
 static PLATFORM_ROOT: Once<Arc<Device>> = Once::new();
@@ -24,7 +41,9 @@ static PLATFORM_ROOT: Once<Arc<Device>> = Once::new();
 pub fn platform_bus_init() {
     PLATFORM_ROOT
         .call_once(|| device_create(DeviceInfo::named("platform")).expect("/sys/devices/platform"));
-    PLATFORM_BUS.register();
+    PLATFORM_BUS.call_once(|| {
+        BusType::register("platform", box_nofail(PlatformBusOps), None).expect("platform bus")
+    });
 }
 
 /// A platform device's resources (Linux struct platform_device)
@@ -48,7 +67,7 @@ pub fn pdev(dev: &Device) -> Option<&PlatformDevice> {
 }
 
 /// Linux platform_match: a DT compatible string, else the name
-fn platform_match(dev: &Device, drv: &'static Driver) -> bool {
+fn platform_match(dev: &Device, drv: &Driver) -> bool {
     let Some(p) = pdev(dev) else { return false };
     let Some(Names(names)) = drv.ids.downcast_ref::<Names>() else {
         return false;
@@ -85,7 +104,7 @@ pub fn platform_device_register(p: PlatformDevice) -> Result<Arc<Device>, Kernel
     let root = PLATFORM_ROOT.get().ok_or(KernelError::NoDevice)?;
     device_create(DeviceInfo {
         parent: Some(root),
-        bus: Some(&PLATFORM_BUS),
+        bus: Some(platform_bus().clone()),
         data: Some(try_arc(p)?),
         ..DeviceInfo::named(&name)
     })

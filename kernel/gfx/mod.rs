@@ -38,7 +38,7 @@ pub mod ioctl;
 pub mod mod_drm;
 pub mod mode;
 
-use crate::base::{Class, DevNode, Device, DeviceInfo, device_create};
+use crate::base::{Class, ClassOps, ClassReg, DevNode, Device, DeviceInfo, device_create};
 use crate::fs::File;
 use crate::fs::chardev::{CharDevice, DevId};
 use crate::fs::iov_iter::{IovDest, IovSource};
@@ -342,8 +342,20 @@ fn drm_devnode(d: &Device) -> Option<DevNode> {
     })
 }
 
+struct DrmClassOps;
+
+impl ClassOps for DrmClassOps {
+    fn devnode(&self, d: &Device) -> Option<DevNode> {
+        drm_devnode(d)
+    }
+}
+
 /// `/sys/class/drm` class creating `/dev/dri/cardN` nodes.
-pub static DRM_CLASS: Class = Class::new("drm", Some(drm_devnode));
+static DRM_CLASS: spin::Once<ClassReg> = spin::Once::new();
+
+fn drm_class() -> &'static Arc<Class> {
+    DRM_CLASS.get().expect("gfx::init").class()
+}
 
 /// Global DRM device registry (thread-only sleeping lock)
 static GFX_DEVICES: RwSem<Vec<Arc<GfxCharDevice>>> = RwSem::new(Vec::new());
@@ -369,7 +381,7 @@ pub fn register_gfx_device(driver: Arc<dyn GfxDriver>) -> Result<u32, GfxError> 
     // Create `/sys/class/drm/cardN` and devtmpfs `/dev/dri/cardN` node.
     let card_name = format!("card{}", minor);
     let Ok(sys_dev) = device_create(DeviceInfo {
-        class: Some(&DRM_CLASS),
+        class: Some(drm_class().clone()),
         devt: Some(dev_id),
         ..DeviceInfo::named(&card_name)
     }) else {
@@ -439,7 +451,15 @@ fn register_simple_framebuffer_device(fb: &FramebufferInfo) {
 
 /// Initialize the DRM subsystem
 pub fn init() {
-    DRM_CLASS.register();
+    DRM_CLASS.call_once(|| {
+        Class::register(
+            "drm",
+            crate::util::kalloc::box_nofail(DrmClassOps),
+            false,
+            None,
+        )
+        .expect("drm class")
+    });
     if let Some(fb) = get_boot_framebuffer() {
         register_simple_framebuffer_device(fb);
     }

@@ -24,8 +24,8 @@ use crate::fs::mount::{follow_mount, is_mountpoint_at, open_autofs_mount};
 use crate::fs::open::sys_close;
 use crate::fs::path_ref::Path;
 use crate::fs::superblock::{
-    FileSystemType, FsContext, FsInfo, FsNext, FsSupers, SbLocked, SbUmount, StatFs, SuperBlock,
-    SuperBlockData, SuperOps, fs_flags, get_tree_nodev, kill_anon_super,
+    FileSystemType, FsContext, FsInfo, SbLocked, SbUmount, StatFs, SuperBlock, SuperBlockData,
+    SuperOps, fs_flags, get_tree_nodev, kill_anon_super,
 };
 use crate::sync::Mutex;
 use crate::sync::waitqueue::WaitQueue;
@@ -37,7 +37,6 @@ use crate::task::{CAP_SYS_ADMIN, capable};
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
-use crate::util::list::WeakList;
 use crate::util::pod::IntoBytes;
 
 /// `AUTOFS_SUPER_MAGIC` (Linux `include/uapi/linux/magic.h`).
@@ -1077,15 +1076,8 @@ fn autofs_kill_sb(sb: &SuperBlock, g: SbUmount<'_>) {
     sb.kill_fs_info();
 }
 
-pub static AUTOFS_TYPE: FileSystemType = FileSystemType {
-    name: "autofs",
-    fs_flags: fs_flags::FS_PSEUDO,
-    mount: autofs_mount,
-    kill_sb: autofs_kill_sb,
-    owner: None,
-    next: FsNext::new(None),
-    fs_supers: FsSupers::new(WeakList::new()),
-};
+pub static AUTOFS_TYPE: FileSystemType =
+    FileSystemType::new_static("autofs", fs_flags::FS_PSEUDO, autofs_mount, autofs_kill_sb);
 
 // ============================================================================
 // `/dev/autofs` Misc Character Device (`AUTOFS_DEV_IOCTL_*`)

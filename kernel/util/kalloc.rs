@@ -236,6 +236,14 @@ pub fn try_arc_slice<T: Copy>(s: &[T]) -> Result<Arc<[T]>, KernelError> {
     reserved(l.pad_to_align(), || Arc::from(s))
 }
 
+/// `Arc::<str>::from(s)`, or ENOMEM
+pub fn try_arc_str(s: &str) -> Result<Arc<str>, KernelError> {
+    let counts = Layout::new::<[AtomicUsize; 2]>();
+    let data = Layout::array::<u8>(s.len()).map_err(|_| KernelError::OutOfMemory)?;
+    let (l, _) = counts.extend(data).map_err(|_| KernelError::OutOfMemory)?;
+    reserved(l.pad_to_align(), || Arc::from(s))
+}
+
 /// `Arc::new_cyclic(f)`, or ENOMEM (before `f` runs)
 pub fn try_arc_cyclic<T>(f: impl FnOnce(&Weak<T>) -> T) -> Result<Arc<T>, KernelError> {
     #[expect(clippy::disallowed_methods)]

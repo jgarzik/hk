@@ -13,12 +13,14 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::ptr::read_volatile;
 
-use super::bus::BusType;
+use spin::Once;
+
+use super::bus::{BusOps, BusReg, BusType};
 use super::core::{Device, DeviceInfo, device_create};
 use super::driver::Driver;
 use crate::fs::KernelError;
 use crate::fs::filesystems::kernfs;
-use crate::util::kalloc::try_arc;
+use crate::util::kalloc::{box_nofail, try_arc};
 
 /// Standard ARM PrimeCell Component ID (CID0..CID3 = 0x0D, 0xF0, 0x05, 0xB1).
 #[cfg_attr(
@@ -38,8 +40,26 @@ pub struct AmbaId {
 /// AMBA driver match table stored in `Driver.ids`.
 pub struct AmbaIds(pub &'static [AmbaId]);
 
+struct AmbaBusOps;
+
+impl BusOps for AmbaBusOps {
+    fn matches(&self, dev: &Device, drv: &Driver) -> bool {
+        amba_match(dev, drv)
+    }
+
+    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+        amba_uevent(dev, env);
+    }
+}
+
 /// `/sys/bus/amba` (Linux `amba_bustype`).
-pub static AMBA_BUS: BusType = BusType::new("amba", amba_match, Some(amba_uevent));
+static AMBA_BUS: Once<BusReg> = Once::new();
+
+/// Borrow the registered `/sys/bus/amba` bus.
+#[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
+pub fn amba_bus() -> &'static Arc<BusType> {
+    AMBA_BUS.get().expect("amba_init").bus()
+}
 
 /// Data attached to each `AMBA_BUS` `Device` (Linux `struct amba_device`).
 pub struct AmbaDevice {
@@ -59,10 +79,11 @@ pub fn adev(dev: &Device) -> Option<&AmbaDevice> {
 
 /// Register `/sys/bus/amba` (Linux `amba_init`).
 pub fn amba_init() {
-    AMBA_BUS.register();
+    AMBA_BUS
+        .call_once(|| BusType::register("amba", box_nofail(AmbaBusOps), None).expect("amba bus"));
 }
 
-fn amba_match(dev: &Device, drv: &'static Driver) -> bool {
+fn amba_match(dev: &Device, drv: &Driver) -> bool {
     let Some(a) = adev(dev) else {
         return false;
     };
@@ -168,7 +189,7 @@ pub fn amba_device_register(
     })?;
     device_create(DeviceInfo {
         name,
-        bus: Some(&AMBA_BUS),
+        bus: Some(amba_bus().clone()),
         data: Some(data),
         attrs: Some(amba_attrs),
         ..Default::default()

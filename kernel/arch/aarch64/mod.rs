@@ -399,8 +399,8 @@ impl ArchBusOps for Aarch64Arch {
                 );
             }
         }
-        serial::PL011_DRIVER.register();
-        rtc::PL031_DRIVER.register();
+        serial::register_pl011_driver();
+        rtc::register_pl031_driver();
     }
 
     /// Discover PCI ECAM (`reg`/`bus-range`) and 32-bit MMIO window (`ranges`)

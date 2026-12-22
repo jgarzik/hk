@@ -14,20 +14,26 @@ use alloc::format;
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
-use crate::base::{Class, Device, DeviceInfo, device_create};
+use spin::Once;
+
+use crate::base::{Class, ClassReg, Device, DeviceInfo, NoopClassOps, device_create};
 use crate::fs::File;
 use crate::fs::chardev::{CharDevice, DevId, major, register_chardev};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
-use crate::util::kalloc::arc_nofail;
+use crate::util::kalloc::{arc_nofail, box_nofail};
 
 use super::consolemap::{glyph_to_uni, uni_to_glyph};
 use super::{CONSOLE_SEM, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE};
 
 /// `/sys/class/vc` class (Linux `vc_class`).
-pub static VC_CLASS: Class = Class::new("vc", None);
+static VC_CLASS: Once<ClassReg> = Once::new();
+
+fn vc_class() -> &'static Arc<Class> {
+    VC_CLASS.get().expect("vcs_init").class()
+}
 
 /// Live `/sys/class/vc/{vcsN,vcsuN,vcsaN}` class devices for dynamically
 /// allocated VCs (`N >= 2`, i.e., `vc_idx >= 1`).
@@ -303,7 +309,9 @@ impl CharDevice for VcsCharDevice {
 /// Register major 7 chardevs (`vcs`/`vcsu`/`vcsa` + `1..=63`) and create boot
 /// `/dev/{vcs,vcsu,vcsa,vcs1,vcsu1,vcsa1}` nodes (Linux `vcs_init`).
 pub fn vcs_init() {
-    VC_CLASS.register();
+    VC_CLASS.call_once(|| {
+        Class::register("vc", box_nofail(NoopClassOps), false, None).expect("vc class")
+    });
 
     for cons in 0..=MAX_NR_CONSOLES {
         let m = cons as u16;
@@ -339,7 +347,7 @@ pub fn vcs_init() {
         ("vcsa1", 129),
     ] {
         let _ = device_create(DeviceInfo {
-            class: Some(&VC_CLASS),
+            class: Some(vc_class().clone()),
             devt: Some(DevId::new(major::VCS, minor)),
             ..DeviceInfo::named(name)
         });
@@ -357,17 +365,17 @@ pub fn vcs_make_sysfs(vc_idx: usize) {
     }
     let n = vc_idx + 1;
     let d1 = device_create(DeviceInfo {
-        class: Some(&VC_CLASS),
+        class: Some(vc_class().clone()),
         devt: Some(DevId::new(major::VCS, n as u16)),
         ..DeviceInfo::named(&format!("vcs{}", n))
     });
     let d2 = device_create(DeviceInfo {
-        class: Some(&VC_CLASS),
+        class: Some(vc_class().clone()),
         devt: Some(DevId::new(major::VCS, (64 + n) as u16)),
         ..DeviceInfo::named(&format!("vcsu{}", n))
     });
     let d3 = device_create(DeviceInfo {
-        class: Some(&VC_CLASS),
+        class: Some(vc_class().clone()),
         devt: Some(DevId::new(major::VCS, (128 + n) as u16)),
         ..DeviceInfo::named(&format!("vcsa{}", n))
     });

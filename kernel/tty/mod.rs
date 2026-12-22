@@ -1690,10 +1690,18 @@ pub fn init_tty_chardevs() {
     let ptmx_dev = arc_nofail(pty::PtmxCharDevice);
     let _ = register_chardev(DevId::new(major::TTYAUX, 2), ptmx_dev);
 
-    TTY_CLASS.register();
+    TTY_CLASS.call_once(|| {
+        Class::register(
+            "tty",
+            crate::util::kalloc::box_nofail(TtyClassOps),
+            false,
+            None,
+        )
+        .expect("tty class")
+    });
     for (name, minor) in [("tty", 0), ("console", 1), ("ptmx", 2)] {
         let d = device_create(DeviceInfo {
-            class: Some(&TTY_CLASS),
+            class: Some(tty_class().clone()),
             devt: Some(DevId::new(major::TTYAUX, minor)),
             ..DeviceInfo::named(name)
         });
@@ -1811,7 +1819,7 @@ impl ConsoleDriver for DynTtyConsole {
 pub fn tty_register_device_dyn(tty: &Arc<Tty>, parent: &Arc<Device>) -> Option<Arc<Device>> {
     device_create(DeviceInfo {
         parent: Some(parent),
-        class: Some(&TTY_CLASS),
+        class: Some(tty_class().clone()),
         devt: Some(tty.dev),
         ..DeviceInfo::named(tty.name())
     })
@@ -1823,15 +1831,28 @@ pub fn tty_register_device_dyn(tty: &Arc<Tty>, parent: &Arc<Device>) -> Option<A
 pub fn tty_register_device(tty: &'static Tty, parent: &Arc<Device>) -> Option<Arc<Device>> {
     device_create(DeviceInfo {
         parent: Some(parent),
-        class: Some(&TTY_CLASS),
+        class: Some(tty_class().clone()),
         devt: Some(tty.dev),
         ..DeviceInfo::named(tty.name())
     })
     .ok()
 }
 
+struct TtyClassOps;
+
+impl crate::base::ClassOps for TtyClassOps {
+    fn devnode(&self, d: &Device) -> Option<DevNode> {
+        tty_devnode(d)
+    }
+}
+
 /// The tty class (Linux tty_class)
-pub static TTY_CLASS: Class = Class::new("tty", Some(tty_devnode));
+static TTY_CLASS: spin::Once<crate::base::ClassReg> = spin::Once::new();
+
+/// Borrow the registered `/sys/class/tty` class.
+pub fn tty_class() -> &'static Arc<Class> {
+    TTY_CLASS.get().expect("init_tty_chardevs").class()
+}
 
 /// Linux tty_devnode: /dev/tty and /dev/ptmx are 0666
 fn tty_devnode(d: &Device) -> Option<DevNode> {

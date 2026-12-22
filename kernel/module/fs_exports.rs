@@ -22,7 +22,7 @@ use super::fs_abi::{
     HkBdev, HkDentry, HkDirCtx, HkFile, HkFsHandle, HkFsOps, HkInode, HkSb, HkTimespec,
 };
 use super::fs_bridge::{
-    ModuleFs, ModuleInodeData, hk_ts_from, inode_from_raw, inode_into_raw,
+    ModFsReg, ModuleInodeData, hk_ts_from, inode_from_raw, inode_into_raw,
     mod_get_block_trampoline, mod_sb_data, register_mod_fs, unregister_mod_fs,
 };
 
@@ -56,7 +56,7 @@ export_symbol!(hk_register_fs);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_unregister_fs(handle: *mut HkFsHandle) -> i32 {
     // SAFETY: caller contract.
-    err_to_i32(unsafe { unregister_mod_fs(handle.cast::<ModuleFs>()) })
+    err_to_i32(unsafe { unregister_mod_fs(handle.cast::<ModFsReg>()) })
 }
 export_symbol!(hk_unregister_fs);
 
@@ -275,7 +275,7 @@ pub unsafe extern "C" fn hk_inode_new(
     let Some(sb_arc) = msd.sb.upgrade() else {
         return core::ptr::null_mut();
     };
-    let fs = msd.fs;
+    let fs = &msd.fs;
     let inode_mode = InodeMode(mode);
     let mut init = Inode::new(
         ino,
@@ -288,7 +288,7 @@ pub unsafe extern "C" fn hk_inode_new(
         fs.i_ops(),
     );
     if inode_mode.is_file() || inode_mode.is_dir() {
-        init.i_fop = fs;
+        init.i_fop = fs.f_ops();
     }
     init.rdev = DevId::from_user(rdev);
     init.i_generation = generation;
