@@ -13,6 +13,7 @@ use crate::util::error::KernelError;
 use super::bio::{Bio, BioFlags, BioOp, SECTOR_SHIFT, SECTOR_SIZE, bio_endio, bio_io_error};
 use super::blk_mq::BlkMq;
 use super::flush::{FlushQueue, flush_queues};
+use super::request::Request;
 
 const PAGE: usize = 4096;
 
@@ -141,7 +142,7 @@ impl RequestQueue {
             limits,
             kind: QueueKind::Bio(driver),
             cache: AtomicU8::new(cache as u8),
-            fqs: flush_queues(1),
+            fqs: flush_queues(1, false),
             dying: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             drain_wq: WaitQueue::new(),
@@ -150,7 +151,7 @@ impl RequestQueue {
 
     /// Queue of a blk-mq driver sharing an existing `Arc<BlkMq>`
     pub fn new_mq_arc(mq: Arc<BlkMq>, limits: QueueLimits, cache: WriteCache) -> Self {
-        let fqs = flush_queues(mq.nr_hw_queues());
+        let fqs = flush_queues(mq.nr_hw_queues(), true);
         Self {
             limits,
             kind: QueueKind::Mq(mq),
@@ -277,6 +278,15 @@ impl RequestQueue {
                 }
             }
             QueueKind::Mq(m) => m.submit(bio),
+        }
+    }
+
+    /// Dispatch a preallocated blk-mq `Request` (e.g. a `FlushQueue`'s shared
+    /// flush) without allocating.
+    pub(super) fn dispatch_rq(&self, rq: Box<Request>) {
+        match &self.kind {
+            QueueKind::Mq(m) => m.submit_rq(rq),
+            QueueKind::Bio(_) => unreachable!("dispatch_rq on a bio-based queue"),
         }
     }
 

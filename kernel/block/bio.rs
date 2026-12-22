@@ -190,8 +190,12 @@ impl BioEndIo {
     }
 }
 
-/// A block I/O request: one contiguous sector range, scatter/gather
-/// memory (Linux struct bio)
+/// A block I/O unit: one contiguous sector range and scatter/gather memory
+/// (Linux `struct bio`).
+///
+/// Request-level state (merged bio chains, running sector/segment totals,
+/// blk-mq software queue `ctx`, plug queue tag) lives on [`super::request::Request`],
+/// not on `Bio`.
 pub struct Bio {
     pub op: BioOp,
     pub flags: BioFlags,
@@ -203,20 +207,6 @@ pub struct Bio {
     pub status: Result<(), KernelError>,
     /// Typed completion callback and payload (Linux `bi_end_io` + `bi_private`)
     pub end_io: Option<BioEndIo>,
-    /// Bios merged behind this one into one request (Linux rq->bio
-    /// chain): each ends on its own when the request does
-    /// (`bio_endio`); blk-mq only
-    pub merged: BioList,
-    /// Sectors and segments of the `merged` bios (a request's running
-    /// totals beyond its head, Linux __data_len, nr_phys_segments)
-    merged_sectors: u64,
-    merged_segs: usize,
-    /// Address of the queue a bio is held for on a plug (`plug`), or a
-    /// shared flush is out for (`FqState::kick`)
-    pub(super) plug_q: usize,
-    /// Software queue (CPU) of its blk-mq request, set when the request
-    /// is taken (Linux rq->mq_ctx)
-    pub(super) rq_ctx: u16,
     /// Link in a [`BioList`]
     next: Option<Box<Bio>>,
 }
@@ -232,11 +222,6 @@ impl Bio {
             segs: BioSegs::new(),
             status: Ok(()),
             end_io: None,
-            merged: BioList::new(),
-            merged_sectors: 0,
-            merged_segs: 0,
-            plug_q: 0,
-            rq_ctx: 0,
             next: None,
         })
     }
@@ -261,69 +246,11 @@ impl Bio {
     pub fn sectors(&self) -> u64 {
         (self.size() as u64) >> SECTOR_SHIFT
     }
-
-    /// The bios of the request this one heads: itself, then the merged
-    fn rq_bios(&self) -> impl Iterator<Item = &Bio> {
-        core::iter::once(self).chain(self.merged.iter())
-    }
-
-    /// The request's segments, in order (Linux rq_for_each_segment)
-    pub fn rq_segs(&self) -> impl Iterator<Item = &BioSeg> {
-        self.rq_bios().flat_map(|b| b.segs.iter())
-    }
-
-    /// The request's segment count (Linux blk_rq_nr_phys_segments)
-    pub fn rq_nr_segs(&self) -> usize {
-        self.segs.len() + self.merged_segs
-    }
-
-    /// The request's sectors (Linux blk_rq_sectors)
-    pub fn rq_sectors(&self) -> u64 {
-        self.sectors() + self.merged_sectors
-    }
-
-    /// Merge `b` (a lone bio) behind the request this bio heads (Linux
-    /// bio_attempt_back_merge)
-    pub(super) fn rq_append(&mut self, b: Box<Bio>) {
-        self.merged_sectors += b.sectors();
-        self.merged_segs += b.segs.len();
-        self.merged.push(b);
-    }
-
-    /// Merge `b` (a lone bio) in front of the request this bio heads
-    /// (Linux bio_attempt_front_merge): `b`'s data takes the head's
-    /// place, the old head and the bios behind it follow. What the head
-    /// holds for the request stays: its software queue (whose hardware
-    /// queue counted its tag), its queue, its flags (Linux keeps mq_ctx
-    /// and cmd_flags), and the running totals grow by the old head
-    pub(super) fn rq_prepend(&mut self, mut b: Box<Bio>) {
-        core::mem::swap(self, &mut *b);
-        // `b` is the old head now, `self` the new bio's data
-        core::mem::swap(&mut self.rq_ctx, &mut b.rq_ctx);
-        core::mem::swap(&mut self.plug_q, &mut b.plug_q);
-        core::mem::swap(&mut self.flags, &mut b.flags);
-        self.merged_sectors = b.merged_sectors + b.sectors();
-        self.merged_segs = b.merged_segs + b.segs.len();
-        b.merged_sectors = 0;
-        b.merged_segs = 0;
-        let mut rest = core::mem::take(&mut b.merged);
-        self.merged.push(b);
-        self.merged.append(&mut rest);
-    }
 }
 
-/// Finish a bio: hand it to its `end_io` or free it (Linux bio_endio).
-/// A request's head ends the bios merged behind it first, with its
-/// status (Linux blk_mq_end_request: blk_update_request, bio by bio).
+/// Finish a bio: hand it to its `end_io` or free it (Linux `bio_endio`).
 /// Callable in hardirq context (the heap is IRQ-safe).
 pub fn bio_endio(mut bio: Box<Bio>) {
-    while let Some(mut b) = bio.merged.pop() {
-        b.status = bio.status;
-        bio_endio(b);
-    }
-    // The head ends as a lone bio
-    bio.merged_sectors = 0;
-    bio.merged_segs = 0;
     match bio.end_io.take() {
         Some(cb) => {
             // SAFETY: `bio.end_io` is consumed once here; any borrowed
@@ -382,25 +309,13 @@ impl BioList {
         self.tail = p;
     }
 
-    /// Put a bio back at the front (a driver refused it)
+    /// Put a bio at the front (e.g. front-merge into a [`super::request::Request`]).
     pub fn push_front(&mut self, mut bio: Box<Bio>) {
         bio.next = self.head.take();
         if bio.next.is_none() {
             self.tail = &raw mut *bio;
         }
         self.head = Some(bio);
-    }
-
-    /// The software queue of the first bio's request
-    pub(super) fn first_ctx(&self) -> Option<usize> {
-        self.head.as_ref().map(|b| usize::from(b.rq_ctx))
-    }
-
-    /// The last bio
-    pub fn last_mut(&mut self) -> Option<&mut Bio> {
-        // SAFETY: `tail` is null or points into the last box of the
-        // list, which `&mut self` owns
-        unsafe { self.tail.as_mut() }
     }
 
     /// The bios in order
@@ -416,22 +331,6 @@ impl BioList {
         }
         Some(bio)
     }
-
-    /// Move all of `other` to the end of this list, in O(1)
-    pub fn append(&mut self, other: &mut BioList) {
-        let Some(head) = other.head.take() else {
-            return;
-        };
-        if self.tail.is_null() {
-            self.head = Some(head);
-        } else {
-            // SAFETY: `tail` points into this list's last box, which
-            // `&mut self` owns
-            unsafe { (*self.tail).next = Some(head) };
-        }
-        self.tail = other.tail;
-        other.tail = core::ptr::null_mut();
-    }
 }
 
 #[cfg(test)]
@@ -444,6 +343,29 @@ mod tests {
     }
 
     #[test]
+    fn bio_has_no_request_or_plug_fields() {
+        // Exhaustive destructuring verifies `Bio` holds only pure bio fields
+        // (no merged bio list, merged totals, rq_ctx, or plug_q).
+        let b = *Bio::new(BioOp::Read, 0);
+        let Bio {
+            op,
+            flags,
+            sector,
+            segs,
+            status,
+            end_io,
+            next,
+        } = b;
+        assert_eq!(op, BioOp::Read);
+        assert_eq!(flags, BioFlags::empty());
+        assert_eq!(sector, 0);
+        assert!(segs.is_empty());
+        assert!(status.is_ok());
+        assert!(end_io.is_none());
+        assert!(next.is_none());
+    }
+
+    #[test]
     fn bio_list_fifo() {
         let mut l = BioList::new();
         assert!(l.pop().is_none());
@@ -451,12 +373,8 @@ mod tests {
             l.push(bio(s));
         }
         l.push_front(bio(9));
-        let mut o = BioList::new();
-        o.push(bio(5));
-        l.append(&mut o);
-        assert!(o.is_empty());
         let order: Vec<u64> = core::iter::from_fn(|| l.pop()).map(|b| b.sector).collect();
-        assert_eq!(order, [9, 0, 1, 2, 3, 5]);
+        assert_eq!(order, [9, 0, 1, 2, 3]);
         assert!(l.is_empty());
         l.push_front(bio(7));
         l.push(bio(8));

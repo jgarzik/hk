@@ -7,11 +7,12 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use crate::block::bdev::{BdevOpen, BlockDevice, Medium};
-use crate::block::bio::{Bio, BioFlags, BioList, BioOp, bio_endio};
+use crate::block::bio::{Bio, BioFlags, BioOp, bio_endio};
 use crate::block::blk_mq::{BlkMq, MqOps, Queued};
 use crate::block::gendisk::{self, Disk, HdGeometry};
 use crate::block::genhd::{add_disk, del_gendisk, disk_name};
 use crate::block::queue::{BlockDriver, QueueLimits, RequestQueue, WriteCache};
+use crate::block::request::{Request, RequestList};
 use crate::export_symbol;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
@@ -77,10 +78,102 @@ unsafe impl Send for ModBlockDriver {}
 // SAFETY: module warrants block driver context is Send + Sync.
 unsafe impl Sync for ModBlockDriver {}
 
+/// Bit-0 tag distinguishing a blk-mq `Box<Request>` (`addr | RQ_TAG`) from a
+/// bio-based `Box<Bio>` (`addr & !RQ_TAG`) behind the opaque `*mut HkBio` C ABI.
+///
+/// Both `Bio` and `Request` have alignment >= 2 (verified at compile time
+/// below), so genuine heap allocations always have bit 0 clear, and
+/// `ptr::map_addr` preserves strict pointer provenance across tagging/untagging.
+const RQ_TAG: usize = 1;
+
+const _: () = {
+    assert!(core::mem::align_of::<Bio>() >= 2);
+    assert!(core::mem::align_of::<Request>() >= 2);
+};
+
+#[inline]
+fn encode_bio(bio: Box<Bio>) -> *mut HkBio {
+    Box::into_raw(bio).cast::<HkBio>()
+}
+
+#[inline]
+fn encode_rq(rq: Box<Request>) -> *mut HkBio {
+    Box::into_raw(rq).cast::<HkBio>().map_addr(|a| a | RQ_TAG)
+}
+
+enum HkBioRef<'a> {
+    Bio(&'a Bio),
+    Rq(&'a Request),
+}
+
+enum HkBioMut<'a> {
+    Bio(&'a mut Bio),
+    Rq(&'a mut Request),
+}
+
+enum HkBioOwned {
+    Bio(Box<Bio>),
+    Rq(Box<Request>),
+}
+
+/// # Safety
+/// `ptr` must be a non-null live `*const HkBio` created by `encode_bio` or `encode_rq`.
+#[inline]
+unsafe fn decode_ref<'a>(ptr: *const HkBio) -> HkBioRef<'a> {
+    if ptr.addr() & RQ_TAG != 0 {
+        let raw = ptr.map_addr(|a| a & !RQ_TAG).cast::<Request>();
+        // SAFETY: `ptr` was encoded by `encode_rq` from a live `Box<Request>`.
+        HkBioRef::Rq(unsafe { &*raw })
+    } else {
+        // SAFETY: `ptr` was encoded by `encode_bio` from a live `Box<Bio>`.
+        HkBioRef::Bio(unsafe { &*ptr.cast::<Bio>() })
+    }
+}
+
+/// # Safety
+/// `ptr` must be a non-null exclusively owned `*mut HkBio` created by `encode_bio` or `encode_rq`.
+#[inline]
+unsafe fn decode_mut<'a>(ptr: *mut HkBio) -> HkBioMut<'a> {
+    if ptr.addr() & RQ_TAG != 0 {
+        let raw = ptr.map_addr(|a| a & !RQ_TAG).cast::<Request>();
+        // SAFETY: `ptr` was encoded by `encode_rq` from an exclusively owned `Box<Request>`.
+        HkBioMut::Rq(unsafe { &mut *raw })
+    } else {
+        // SAFETY: `ptr` was encoded by `encode_bio` from an exclusively owned `Box<Bio>`.
+        HkBioMut::Bio(unsafe { &mut *ptr.cast::<Bio>() })
+    }
+}
+
+/// # Safety
+/// `ptr` must be a non-null owned `*mut HkBio` created by `encode_bio` or `encode_rq`,
+/// and must not be used again after this call.
+#[inline]
+unsafe fn decode_owned(ptr: *mut HkBio) -> HkBioOwned {
+    if ptr.addr() & RQ_TAG != 0 {
+        let raw = ptr.map_addr(|a| a & !RQ_TAG).cast::<Request>();
+        // SAFETY: `ptr` was encoded by `encode_rq` via `Box::into_raw`.
+        HkBioOwned::Rq(unsafe { Box::from_raw(raw) })
+    } else {
+        // SAFETY: `ptr` was encoded by `encode_bio` via `Box::into_raw`.
+        HkBioOwned::Bio(unsafe { Box::from_raw(ptr.cast::<Bio>()) })
+    }
+}
+
+/// # Safety
+/// `ptr` must be a non-null owned `*mut HkBio` created by `encode_rq`,
+/// and must not be used again after this call.
+#[inline]
+unsafe fn decode_rq_owned(ptr: *mut HkBio) -> Box<Request> {
+    debug_assert_ne!(ptr.addr() & RQ_TAG, 0);
+    let raw = ptr.map_addr(|a| a & !RQ_TAG).cast::<Request>();
+    // SAFETY: caller contract guarantees `ptr` was encoded by `encode_rq`.
+    unsafe { Box::from_raw(raw) }
+}
+
 impl BlockDriver for ModBlockDriver {
     fn submit_bio(&self, mut bio: Box<Bio>) {
         if let Some(f) = self.ops.submit_bio {
-            let raw = Box::into_raw(bio).cast::<HkBio>();
+            let raw = encode_bio(bio);
             // SAFETY: `submit_bio` takes ownership of `raw` and completes it via `hk_bio_endio`.
             unsafe { f(self.ops.ctx, raw) };
         } else {
@@ -390,7 +483,11 @@ export_symbol!(hk_disk_del);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_bio_op(bio: *const HkBio) -> u32 {
     // SAFETY: caller contract.
-    match unsafe { &*bio.cast::<Bio>() }.op {
+    let op = match unsafe { decode_ref(bio) } {
+        HkBioRef::Bio(b) => b.op,
+        HkBioRef::Rq(r) => r.op(),
+    };
+    match op {
         BioOp::Read => HK_BIO_READ,
         BioOp::Write => HK_BIO_WRITE,
         BioOp::Flush => HK_BIO_FLUSH,
@@ -406,8 +503,11 @@ export_symbol!(hk_bio_op);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_bio_fua(bio: *const HkBio) -> bool {
     // SAFETY: caller contract.
-    let b = unsafe { &*bio.cast::<Bio>() };
-    b.flags.contains(BioFlags::FUA)
+    let flags = match unsafe { decode_ref(bio) } {
+        HkBioRef::Bio(b) => b.flags,
+        HkBioRef::Rq(r) => r.flags(),
+    };
+    flags.contains(BioFlags::FUA)
 }
 export_symbol!(hk_bio_fua);
 
@@ -418,12 +518,14 @@ export_symbol!(hk_bio_fua);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_bio_sector(bio: *const HkBio) -> u64 {
     // SAFETY: caller contract.
-    unsafe { &*bio.cast::<Bio>() }.sector
+    match unsafe { decode_ref(bio) } {
+        HkBioRef::Bio(b) => b.sector,
+        HkBioRef::Rq(r) => r.sector(),
+    }
 }
 export_symbol!(hk_bio_sector);
 
-/// Total physical segments across `bio` and any bios merged behind it
-/// (`Bio::rq_nr_segs`, works for both single and merged bios).
+/// Total physical segments across `bio` (or all bios owned by a blk-mq `Request`).
 ///
 /// # Safety
 /// `bio` must be a valid `*const HkBio`.
@@ -433,11 +535,14 @@ pub unsafe extern "C" fn hk_bio_nr_segs(bio: *const HkBio) -> usize {
         return 0;
     }
     // SAFETY: caller contract.
-    unsafe { &*bio.cast::<Bio>() }.rq_nr_segs()
+    match unsafe { decode_ref(bio) } {
+        HkBioRef::Bio(b) => b.segs.len(),
+        HkBioRef::Rq(r) => r.nr_segs(),
+    }
 }
 export_symbol!(hk_bio_nr_segs);
 
-/// Read the `idx`-th physical segment across `bio` and any merged bios (`Bio::rq_segs`).
+/// Read the `idx`-th physical segment across `bio` (or all bios owned by a blk-mq `Request`).
 ///
 /// # Safety
 /// `bio` must be a valid `*const HkBio`; output pointers must be writable when non-null.
@@ -453,8 +558,11 @@ pub unsafe extern "C" fn hk_bio_seg(
         return false;
     }
     // SAFETY: caller contract.
-    let b = unsafe { &*bio.cast::<Bio>() };
-    let Some(s) = b.rq_segs().nth(idx) else {
+    let seg = match unsafe { decode_ref(bio) } {
+        HkBioRef::Bio(b) => b.segs.get(idx),
+        HkBioRef::Rq(r) => r.segs().nth(idx),
+    };
+    let Some(s) = seg else {
         return false;
     };
     if !frame_out.is_null() {
@@ -473,8 +581,9 @@ pub unsafe extern "C" fn hk_bio_seg(
 }
 export_symbol!(hk_bio_seg);
 
-/// Copy up to `cap` physical segments of `bio` (including merged bios) into
-/// `out` in a single O(N) pass, returning the number of segments written.
+/// Copy up to `cap` physical segments of `bio` (or all bios owned by a blk-mq
+/// `Request`) into `out` in a single O(N) pass, returning the number of segments
+/// written.
 ///
 /// # Safety
 /// `bio` must be a live `*const HkBio` and `out` must be writable for `cap`
@@ -488,40 +597,61 @@ pub unsafe extern "C" fn hk_bio_fill_segs(
     if bio.is_null() || out.is_null() || cap == 0 {
         return 0;
     }
-    // SAFETY: caller guarantees `bio` is live and `out` is writable for `cap` entries.
-    let b = unsafe { &*bio.cast::<Bio>() };
     // SAFETY: caller contract.
     let dst = unsafe { core::slice::from_raw_parts_mut(out, cap) };
     let mut n = 0usize;
-    for s in b.rq_segs().take(cap) {
-        dst[n] = HkBioSeg {
-            frame: s.frame,
-            offset: s.offset,
-            len: s.len,
-        };
-        n += 1;
+    // SAFETY: caller guarantees `bio` is live.
+    match unsafe { decode_ref(bio) } {
+        HkBioRef::Bio(b) => {
+            for s in b.segs.iter().take(cap) {
+                dst[n] = HkBioSeg {
+                    frame: s.frame,
+                    offset: s.offset,
+                    len: s.len,
+                };
+                n += 1;
+            }
+        }
+        HkBioRef::Rq(r) => {
+            for s in r.segs().take(cap) {
+                dst[n] = HkBioSeg {
+                    frame: s.frame,
+                    offset: s.offset,
+                    len: s.len,
+                };
+                n += 1;
+            }
+        }
     }
     n
 }
 export_symbol!(hk_bio_fill_segs);
 
-/// Complete a `bio` handed to `HkDiskOps::submit_bio` with `errno` (`0` = Ok, `< 0` = error).
+/// Complete a `bio` (or blk-mq `Request`) with `errno` (`0` = Ok, `< 0` = error).
 ///
 /// # Safety
-/// `bio` must be an owned pointer delivered to `submit_bio` and not yet completed.
+/// `bio` must be an owned pointer delivered to `submit_bio` (or `queue_rq`) and not yet completed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_bio_endio(bio: *mut HkBio, errno: i32) {
     if bio.is_null() {
         return;
     }
-    // SAFETY: `submit_bio` transferred ownership of `Box<Bio>` via `Box::into_raw`.
-    let mut b = unsafe { Box::from_raw(bio.cast::<Bio>()) };
-    b.status = if errno == 0 {
+    let status = if errno == 0 {
         Ok(())
     } else {
         Err(errno_to_err(errno))
     };
-    bio_endio(b);
+    // SAFETY: caller transfers ownership of `bio`.
+    match unsafe { decode_owned(bio) } {
+        HkBioOwned::Bio(mut b) => {
+            b.status = status;
+            bio_endio(b);
+        }
+        HkBioOwned::Rq(mut r) => {
+            r.set_status(status);
+            r.complete();
+        }
+    }
 }
 export_symbol!(hk_bio_endio);
 
@@ -551,17 +681,20 @@ pub unsafe extern "C" fn hk_bio_set_status(bio: *mut HkBio, errno: i32) {
     if bio.is_null() {
         return;
     }
-    // SAFETY: caller contract.
-    let b = unsafe { &mut *bio.cast::<Bio>() };
-    b.status = if errno == 0 {
+    let status = if errno == 0 {
         Ok(())
     } else {
         Err(errno_to_err(errno))
     };
+    // SAFETY: caller contract.
+    match unsafe { decode_mut(bio) } {
+        HkBioMut::Bio(b) => b.status = status,
+        HkBioMut::Rq(r) => r.set_status(status),
+    }
 }
 export_symbol!(hk_bio_set_status);
 
-/// Append a completed `bio` (with status already set via `hk_bio_set_status`)
+/// Append a completed request (with status already set via `hk_bio_set_status`)
 /// onto `list` inside `HkMqOps::complete`.
 ///
 /// # Safety
@@ -572,10 +705,10 @@ pub unsafe extern "C" fn hk_bio_list_push(list: *mut HkBioList, bio: *mut HkBio)
     if list.is_null() || bio.is_null() {
         return;
     }
-    // SAFETY: caller contract transfers ownership of `bio` into `list`.
-    let b = unsafe { Box::from_raw(bio.cast::<Bio>()) };
-    // SAFETY: caller contract.
-    unsafe { &mut *list.cast::<BioList>() }.push(b);
+    // SAFETY: caller contract transfers ownership of blk-mq `Request` into `list`.
+    let rq = unsafe { decode_rq_owned(bio) };
+    // SAFETY: caller contract (`list` is `&mut RequestList`).
+    unsafe { &mut *list.cast::<RequestList>() }.push(rq);
 }
 export_symbol!(hk_bio_list_push);
 
@@ -587,8 +720,8 @@ struct ModMqOps {
 unsafe impl Send for ModMqOps {}
 
 impl MqOps for ModMqOps {
-    fn queue_rq(&mut self, bio: Box<Bio>) -> Queued {
-        let raw = Box::into_raw(bio).cast::<HkBio>();
+    fn queue_rq(&mut self, rq: Box<Request>) -> Queued {
+        let raw = encode_rq(rq);
         let mut err = KernelError::Io.to_errno_neg();
         // SAFETY: `queue_rq` runs under the hctx IrqSpinlock; if it returns
         // STARTED it keeps `raw`, otherwise we reclaim ownership below.
@@ -597,18 +730,15 @@ impl MqOps for ModMqOps {
             HK_MQ_STARTED => Queued::Started,
             HK_MQ_BUSY => {
                 // SAFETY: driver returned BUSY and did not retain `raw`.
-                Queued::Busy(unsafe { Box::from_raw(raw.cast::<Bio>()) })
+                Queued::Busy(unsafe { decode_rq_owned(raw) })
             }
             HK_MQ_RESOURCE => {
                 // SAFETY: driver returned RESOURCE and did not retain `raw`.
-                Queued::Resource(unsafe { Box::from_raw(raw.cast::<Bio>()) })
+                Queued::Resource(unsafe { decode_rq_owned(raw) })
             }
             _ => {
                 // SAFETY: driver returned FAILED and did not retain `raw`.
-                Queued::Failed(
-                    unsafe { Box::from_raw(raw.cast::<Bio>()) },
-                    errno_to_err(err),
-                )
+                Queued::Failed(unsafe { decode_rq_owned(raw) }, errno_to_err(err))
             }
         }
     }
@@ -618,7 +748,7 @@ impl MqOps for ModMqOps {
         unsafe { (self.ops.commit)(self.ops.ctx) };
     }
 
-    fn complete(&mut self, done: &mut BioList) {
+    fn complete(&mut self, done: &mut RequestList) {
         let list = core::ptr::from_mut(done).cast::<HkBioList>();
         // SAFETY: `list` is valid for the duration of this call.
         unsafe { (self.ops.complete)(self.ops.ctx, list) };

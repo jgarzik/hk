@@ -13,6 +13,7 @@ use crate::util::kalloc::box_nofail;
 use super::bio::{Bio, BioBoxCb, BioEndIo, BioList, BioOp, BioRefCb, bio_endio};
 use super::blk_mq::BlkMq;
 use super::queue::RequestQueue;
+use super::request::{Request, RqEndIo, RqRefCb};
 
 /// How long written data may wait for others' data before its flush
 /// goes out anyway (Linux FLUSH_PENDING_TIMEOUT, 5 s)
@@ -21,6 +22,14 @@ const FLUSH_PENDING_TIMEOUT_NS: u64 = 5_000_000_000;
 /// One hardware queue's post-flush state (Linux struct blk_flush_queue,
 /// one per hctx): FUA writes whose data is done share flushes
 pub(super) struct FlushQueue(IrqSpinlock<FqState>);
+
+/// Preallocated shared flush token: a `Box<Bio>` for bio-based queues or a
+/// `Box<Request>` for blk-mq queues (Linux `fq->flush_rq`), recycled across
+/// completions so hardirq post-flushes never allocate.
+enum FlushToken {
+    Bio(Box<Bio>),
+    Rq(Box<Request>),
+}
 
 struct FqState {
     /// Writes whose data is done, waiting for the next flush (Linux
@@ -35,17 +44,26 @@ struct FqState {
     data_in_flight: usize,
     /// The flush, allocated with the queue, while not in flight (Linux
     /// fq->flush_rq)
-    flush: Option<Box<Bio>>,
+    flush: Option<FlushToken>,
+    /// Address of the owning `RequestQueue`, latched when a flush is kicked.
+    q: usize,
 }
 
 impl FlushQueue {
-    fn new() -> Self {
+    fn new(is_mq: bool) -> Self {
+        let bio = Bio::new(BioOp::Flush, 0);
+        let flush = if is_mq {
+            FlushToken::Rq(Request::new(bio))
+        } else {
+            FlushToken::Bio(bio)
+        };
         Self(IrqSpinlock::new(FqState {
             pending: BioList::new(),
             since: 0,
             running: BioList::new(),
             data_in_flight: 0,
-            flush: Some(Bio::new(BioOp::Flush, 0)),
+            flush: Some(flush),
+            q: 0,
         }))
     }
 
@@ -59,17 +77,16 @@ impl FlushQueue {
 }
 
 /// One flush queue per hardware queue (one for a bio-based queue)
-pub(super) fn flush_queues(n: usize) -> Vec<FlushQueue> {
-    (0..n.max(1)).map(|_| FlushQueue::new()).collect()
+pub(super) fn flush_queues(n: usize, is_mq: bool) -> Vec<FlushQueue> {
+    (0..n.max(1)).map(|_| FlushQueue::new(is_mq)).collect()
 }
 
 impl FqState {
     /// The flush to send, if one should go now (Linux blk_kick_flush):
     /// none in flight (C1), writes waiting, and no FUA data in flight
     /// that it could also serve (C2) unless the oldest waited too long
-    /// (C3). Its writes move to `running`; the flush carries its flush
-    /// queue and `q`, the queue that owns it
-    fn kick(&mut self, fq: &FlushQueue, q: usize) -> Option<Box<Bio>> {
+    /// (C3). Its writes move to `running`.
+    fn kick(&mut self, fq: &FlushQueue, q: usize) -> Option<FlushToken> {
         if self.flush.is_none() || self.pending.is_empty() {
             return None;
         }
@@ -78,27 +95,38 @@ impl FqState {
         {
             return None;
         }
+        self.q = q;
         self.running = core::mem::take(&mut self.pending);
-        let mut f = self.flush.take()?;
-        f.status = Ok(());
-        // SAFETY: `fq` lives in `RequestQueue.fqs`, which outlives every
-        // bio submitted to it (including this shared flush).
-        f.end_io = Some(unsafe { BioEndIo::from_ref::<FqFlushDone, FlushQueue>(fq) });
-        f.plug_q = q;
-        Some(f)
+        let mut token = self.flush.take()?;
+        match &mut token {
+            FlushToken::Bio(f) => {
+                f.status = Ok(());
+                // SAFETY: `fq` lives in `RequestQueue.fqs`, which outlives every
+                // bio submitted to it (including this shared flush).
+                f.end_io = Some(unsafe { BioEndIo::from_ref::<FqFlushBioDone, FlushQueue>(fq) });
+            }
+            FlushToken::Rq(rq) => {
+                rq.set_status(Ok(()));
+                // SAFETY: `fq` lives in `RequestQueue.fqs`, which outlives every
+                // request submitted to it (including this shared flush).
+                rq.end_io = Some(unsafe { RqEndIo::from_ref::<FqFlushRqDone, FlushQueue>(fq) });
+            }
+        }
+        Some(token)
     }
 }
 
 /// Send a flush `kick` picked (no flush queue lock held)
-fn send_flush(f: Option<Box<Bio>>) {
-    if let Some(f) = f {
-        // SAFETY: `kick` took `plug_q` from a write's live queue, whose
-        // disk outlives the bios submitted to it, this flush's writes
-        // among them
-        let q = unsafe { &*(f.plug_q as *const RequestQueue) };
-        // A blk-mq dispatch only takes IRQ-safe queue locks: fine in
-        // hardirq
-        q.dispatch(f);
+fn send_flush(q: usize, f: Option<FlushToken>) {
+    let Some(f) = f else { return };
+    // SAFETY: `q` came from a write's live queue, whose disk outlives the bios
+    // submitted to it, this flush's writes among them.
+    let rq_queue = unsafe { &*(q as *const RequestQueue) };
+    // A blk-mq dispatch takes only IRQ-safe queue locks and does not allocate
+    // (the flush `Request` is preallocated): fine in hardirq.
+    match f {
+        FlushToken::Bio(bio) => rq_queue.dispatch(bio),
+        FlushToken::Rq(rq) => rq_queue.dispatch_rq(rq),
     }
 }
 
@@ -177,7 +205,7 @@ impl BioBoxCb<FlushSeq> for FlushDataDone {
                 && st.flush.is_some();
             (f, done_bio, fq_idle)
         };
-        send_flush(f);
+        send_flush(q, f);
         if let Some(bio) = done_bio {
             bio_endio(bio);
         }
@@ -197,37 +225,51 @@ impl BioBoxCb<FlushSeq> for FlushPostDone {
     }
 }
 
-struct FqFlushDone;
+/// Common completion path for a shared flush (bio-based or blk-mq): recycle
+/// the preallocated token, kick the next flush if writes are waiting, and end
+/// every write this flush served.
+fn finish_flush(fq: &FlushQueue, status: Result<(), KernelError>, token: FlushToken) {
+    let (q, mut done, next, fq_idle) = {
+        let mut st = fq.0.lock();
+        let q = st.q;
+        st.flush = Some(token);
+        let done = core::mem::take(&mut st.running);
+        let next = st.kick(fq, q);
+        let fq_idle = st.data_in_flight == 0
+            && st.pending.is_empty()
+            && st.running.is_empty()
+            && st.flush.is_some();
+        (q, done, next, fq_idle)
+    };
+    send_flush(q, next);
+    while let Some(mut bio) = done.pop() {
+        bio.status = status;
+        bio_endio(bio);
+    }
+    if fq_idle {
+        // SAFETY: `q` outlives its flush queues (`FlushSeq.q` / `kick`).
+        let rq = unsafe { &*(q as *const RequestQueue) };
+        if rq.dying.load(Ordering::Acquire) {
+            rq.drain_wq.wake_all();
+        }
+    }
+}
 
-impl BioRefCb<FlushQueue> for FqFlushDone {
-    /// A shared flush is done (any context): the writes it served end, with
-    /// its error if any, and the next goes out if writes wait (Linux
-    /// flush_end_io)
+struct FqFlushBioDone;
+
+impl BioRefCb<FlushQueue> for FqFlushBioDone {
     fn complete(f: Box<Bio>, fq: &FlushQueue) {
-        let (status, q) = (f.status, f.plug_q);
-        let (mut done, next, fq_idle) = {
-            let mut st = fq.0.lock();
-            st.flush = Some(f);
-            let done = core::mem::take(&mut st.running);
-            let next = st.kick(fq, q);
-            let fq_idle = st.data_in_flight == 0
-                && st.pending.is_empty()
-                && st.running.is_empty()
-                && st.flush.is_some();
-            (done, next, fq_idle)
-        };
-        send_flush(next);
-        while let Some(mut bio) = done.pop() {
-            bio.status = status;
-            bio_endio(bio);
-        }
-        if fq_idle {
-            // SAFETY: `q` outlives its flush queues (`FlushSeq.q` / `kick`).
-            let rq = unsafe { &*(q as *const RequestQueue) };
-            if rq.dying.load(Ordering::Acquire) {
-                rq.drain_wq.wake_all();
-            }
-        }
+        let status = f.status;
+        finish_flush(fq, status, FlushToken::Bio(f));
+    }
+}
+
+struct FqFlushRqDone;
+
+impl RqRefCb<FlushQueue> for FqFlushRqDone {
+    fn complete(rq: Box<Request>, fq: &FlushQueue) {
+        let status = rq.status();
+        finish_flush(fq, status, FlushToken::Rq(rq));
     }
 }
 
@@ -379,5 +421,95 @@ mod tests {
         end(0);
         assert_eq!(*OWNED.lock(), [8, 16, 24]);
         assert!(drv.held.lock().is_empty());
+    }
+
+    /// A blk-mq post-flush queue preallocates a `Request` flush token and
+    /// recycles it across consecutive shared flushes without reallocating.
+    #[test]
+    fn mq_postflushes_coalesce_and_recycle_request() {
+        use crate::block::blk_mq::{BlkMq, MqOps, Queued};
+        use crate::block::request::RequestList;
+
+        struct HoldMq {
+            held: Vec<Box<Request>>,
+            done: RequestList,
+            log: Arc<Spinlock<Vec<BioOp>>>,
+            /// Set to the sector of the next request to complete (`Some(s)`).
+            complete_sector: Arc<Spinlock<Option<u64>>>,
+        }
+
+        impl MqOps for HoldMq {
+            fn queue_rq(&mut self, rq: Box<Request>) -> Queued {
+                self.log.lock().push(rq.op());
+                self.held.push(rq);
+                Queued::Started
+            }
+            fn commit(&mut self) {}
+            fn complete(&mut self, done: &mut RequestList) {
+                if let Some(target) = self.complete_sector.lock().take()
+                    && let Some(i) = self.held.iter().position(|r| r.sector() == target)
+                {
+                    let r = self.held.remove(i);
+                    self.done.push(r);
+                }
+                done.append(&mut self.done);
+            }
+            fn depth(&self) -> usize {
+                8
+            }
+            fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
+                self
+            }
+        }
+
+        static MQ_OWNED: Spinlock<Vec<u64>> = Spinlock::new(Vec::new());
+        fn mq_owner_seen(bio: Box<Bio>) {
+            assert!(bio.status.is_ok());
+            MQ_OWNED.lock().push(bio.sector);
+        }
+
+        MQ_OWNED.lock().clear();
+        let log = Arc::new(Spinlock::new(Vec::new()));
+        let complete_sector = Arc::new(Spinlock::new(None));
+        let ops = HoldMq {
+            held: Vec::new(),
+            done: RequestList::new(),
+            log: log.clone(),
+            complete_sector: complete_sector.clone(),
+        };
+        let mq = BlkMq::new(alloc::vec![Box::new(ops) as Box<dyn MqOps>]).unwrap();
+        let q = RequestQueue::new_mq_arc(mq.clone(), QueueLimits::default(), WriteCache::Back);
+
+        let write = |sector| {
+            let mut b = Bio::new(BioOp::Write, sector);
+            b.flags = BioFlags::FUA;
+            b.end_io = Some(BioEndIo::from_fn(mq_owner_seen));
+            q.submit(b);
+        };
+        let end = |sector: u64| {
+            *complete_sector.lock() = Some(sector);
+            mq.complete(0);
+        };
+
+        let (w, f) = (BioOp::Write, BioOp::Flush);
+        write(8);
+        write(16);
+        end(8);
+        // 16 is still in flight: 8 waits to share its flush
+        assert_eq!(*log.lock(), [w, w]);
+        end(16);
+        assert_eq!(*log.lock(), [w, w, f]);
+        // While the first flush is in flight, 24 waits for the recycled flush request
+        write(24);
+        end(24);
+        assert_eq!(*log.lock(), [w, w, f, w]);
+        // Complete first flush (sector 0): ends 8 & 16 and kicks the recycled flush for 24
+        end(0);
+        assert_eq!(*MQ_OWNED.lock(), [8, 16]);
+        assert_eq!(*log.lock(), [w, w, f, w, f]);
+        // Complete recycled second flush: ends 24 and leaves the flush queue idle
+        end(0);
+        assert_eq!(*MQ_OWNED.lock(), [8, 16, 24]);
+        assert!(q.fqs[0].is_idle());
     }
 }

@@ -1,24 +1,25 @@
 //! blk-mq-lite: per-CPU software queues feeding hardware queues
 //!
-//! Linux reference: block/blk-mq.c (plugging lives in `block/plug.rs`;
-//! no I/O scheduler or cross-queue shared tags).
+//! Linux reference: `block/blk-mq.c` (plugging and request merging live in
+//! `block/plug.rs` and `block/request.rs`; no I/O scheduler or cross-queue
+//! shared tags).
 //!
-//! A submitter puts its bio on its CPU's software queue (Linux
-//! blk_mq_ctx), then runs the hardware queue that CPU maps to (Linux
-//! blk_mq_hw_ctx; consecutive CPUs share one, `util::group_cpus`, as
-//! Linux blk_mq_map_queues and a driver's interrupt affinity map them):
-//! the software queues of that hardware
-//! queue with bios pending (its `ctx_map` bitmap, Linux
-//! blk_mq_hctx_mark_pending / flush_busy_ctxs) are spliced onto its
-//! dispatch list and the driver's `queue_rq` takes bios until it is
-//! full. The driver's interrupt handler calls
-//! [`BlkMq::complete`]: finished bios are collected, the dispatch list is
-//! run again (room was freed: Linux restarts the queue from completion)
-//! and the bios are ended after the lock is dropped.
+//! A submitter wraps its bio in a [`Request`] (or merges it into a plugged
+//! request), places the request on its CPU's software queue (Linux
+//! `blk_mq_ctx`), then runs the hardware queue that CPU maps to (Linux
+//! `blk_mq_hw_ctx`; consecutive CPUs share one via `util::group_cpus`, as
+//! Linux `blk_mq_map_queues` and a driver's interrupt affinity map them):
+//! the software queues of that hardware queue with requests pending (its
+//! `ctx_map` bitmap, Linux `blk_mq_hctx_mark_pending` / `flush_busy_ctxs`)
+//! are spliced onto its dispatch list and the driver's `queue_rq` takes
+//! requests until it is full. The driver's interrupt handler calls
+//! [`BlkMq::complete`]: finished requests are collected, the dispatch list is
+//! run again (room was freed: Linux restarts the queue from completion), and
+//! each finished request completes its owned bios after the lock is dropped.
 //!
 //! ## Locking (doc/LOCKING.md 3.10)
 //!
-//! - Software queue (`ctx`): `IrqSpinlock<BioList>`, one per CPU, leaf;
+//! - Software queue (`ctx`): `IrqSpinlock<RequestList>`, one per CPU, leaf;
 //!   taken by submitters, and by a completion that sends a post-flush.
 //!   Its pending bit in the hardware queue's `ctx_map` is set and
 //!   cleared under it; a run that misses a bit being set is followed by
@@ -30,7 +31,8 @@
 //!   never locked under it, and `queue_rq`/`complete` must not allocate,
 //!   sleep or take other locks (MMIO and DMA map/unmap only, which take
 //!   at most a swiotlb area's lock).
-//! - `end_io` runs after the hardware queue lock is released.
+//! - `Request::complete` (`end_io`) runs after the hardware queue lock is
+//!   released.
 //!
 //! A bio the driver has no room for goes back to the dispatch list. A
 //! completion on that hardware queue runs it again, which is enough if
@@ -68,7 +70,8 @@ use crate::util::cpumask::NR_CPUS;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::KVec;
 
-use super::bio::{Bio, BioFlags, BioList, bio_endio, bio_io_error};
+use super::bio::{Bio, BioFlags, bio_io_error};
+use super::request::{Request, RequestList};
 use crate::util::error::KernelError;
 use crate::util::group_cpus::{first_cpu, group_of};
 
@@ -78,12 +81,12 @@ pub enum Queued {
     /// The hardware queue is full: retried when one of its requests
     /// completes, so only if there is one in flight (Linux
     /// BLK_STS_DEV_RESOURCE)
-    Busy(Box<Bio>),
+    Busy(Box<Request>),
     /// Something this queue does not own is used up: retried then, and
     /// after `RESOURCE_DELAY` (Linux BLK_STS_RESOURCE)
-    Resource(Box<Bio>),
+    Resource(Box<Request>),
     /// Cannot be issued: ended with the error
-    Failed(Box<Bio>, KernelError),
+    Failed(Box<Request>, KernelError),
 }
 
 /// Driver side of one hardware queue (Linux blk_mq_ops + hctx->driver_data)
@@ -91,12 +94,12 @@ pub enum Queued {
 /// Called with the hardware queue lock held, possibly in hardirq
 /// context: no allocation, no sleeping, no other locks.
 pub trait MqOps: Send {
-    /// Start `bio`
-    fn queue_rq(&mut self, bio: Box<Bio>) -> Queued;
-    /// Notify the device of the bios just queued (Linux commit_rqs)
+    /// Start `rq`
+    fn queue_rq(&mut self, rq: Box<Request>) -> Queued;
+    /// Notify the device of the requests just queued (Linux commit_rqs)
     fn commit(&mut self);
-    /// Move finished bios, status set, to `done`
-    fn complete(&mut self, done: &mut BioList);
+    /// Move finished requests, status set, to `done`
+    fn complete(&mut self, done: &mut RequestList);
     /// Requests it can have started at once (Linux tag set queue_depth)
     fn depth(&self) -> usize;
     /// The driver's own type, for its remove to take apart (`release`)
@@ -121,40 +124,40 @@ impl<T> core::ops::Deref for CacheAligned<T> {
 }
 
 struct HwState {
-    /// Bios taken from the software queues, not yet started
-    dispatch: BioList,
+    /// Requests taken from the software queues, not yet started
+    dispatch: RequestList,
     /// The driver's queue; None once released
     ops: Option<Box<dyn MqOps>>,
 }
 
 impl HwState {
-    /// Start what fits; failed bios go to `done`. True if it stopped for
+    /// Start what fits; failed requests go to `done`. True if it stopped for
     /// `Queued::Resource`: the queue must run again after a while.
-    fn dispatch(&mut self, dying: bool, done: &mut BioList) -> bool {
+    fn dispatch(&mut self, dying: bool, done: &mut RequestList) -> bool {
         let Some(ops) = self.ops.as_mut().filter(|_| !dying) else {
-            while let Some(mut b) = self.dispatch.pop() {
-                b.status = Err(KernelError::Io);
-                done.push(b);
+            while let Some(mut rq) = self.dispatch.pop() {
+                rq.set_status(Err(KernelError::Io));
+                done.push(rq);
             }
             return false;
         };
         let mut n = 0;
         let mut again = false;
-        while let Some(bio) = self.dispatch.pop() {
-            match ops.queue_rq(bio) {
+        while let Some(rq) = self.dispatch.pop() {
+            match ops.queue_rq(rq) {
                 Queued::Started => n += 1,
-                Queued::Busy(b) => {
-                    self.dispatch.push_front(b);
+                Queued::Busy(r) => {
+                    self.dispatch.push_front(r);
                     break;
                 }
-                Queued::Resource(b) => {
-                    self.dispatch.push_front(b);
+                Queued::Resource(r) => {
+                    self.dispatch.push_front(r);
                     again = true;
                     break;
                 }
-                Queued::Failed(mut b, e) => {
-                    b.status = Err(e);
-                    done.push(b);
+                Queued::Failed(mut r, e) => {
+                    r.set_status(Err(e));
+                    done.push(r);
                 }
             }
         }
@@ -168,16 +171,16 @@ impl HwState {
 /// A hardware queue over the driver queue `ops`
 fn hw_state(ops: Box<dyn MqOps>) -> CacheAligned<IrqSpinlock<HwState>> {
     CacheAligned(IrqSpinlock::new(HwState {
-        dispatch: BioList::new(),
+        dispatch: RequestList::new(),
         ops: Some(ops),
     }))
 }
 
 /// End every request of `l` (no queue lock held): how many
-fn end_all(l: &mut BioList) -> usize {
+fn end_all(l: &mut RequestList) -> usize {
     let mut n = 0;
-    while let Some(bio) = l.pop() {
-        bio_endio(bio);
+    while let Some(rq) = l.pop() {
+        rq.complete();
         n += 1;
     }
     n
@@ -185,7 +188,7 @@ fn end_all(l: &mut BioList) -> usize {
 
 /// The software and hardware queues of one request queue
 pub struct BlkMq {
-    ctxs: Vec<CacheAligned<IrqSpinlock<BioList>>>,
+    ctxs: Vec<CacheAligned<IrqSpinlock<RequestList>>>,
     /// Never empty (`new` refuses that): `map` divides by its length
     hctxs: Vec<CacheAligned<IrqSpinlock<HwState>>>,
     /// Per hardware queue, a bit per software queue mapped to it with
@@ -329,7 +332,7 @@ impl BlkMq {
                 .collect(),
             depth: ops.iter().map(|o| o.depth().max(1)).collect(),
             ctxs: (0..n)
-                .map(|_| CacheAligned(IrqSpinlock::new(BioList::new())))
+                .map(|_| CacheAligned(IrqSpinlock::new(RequestList::new())))
                 .collect(),
             ctx_maps: (0..ops.len())
                 .map(|_| (0..words).map(|_| AtomicU64::new(0)).collect())
@@ -352,12 +355,14 @@ impl BlkMq {
     /// (Linux blk_mq_submit_bio with REQ_POLLED: the HCTX_TYPE_POLL
     /// hctx). Only for a queue that `can_poll`.
     pub fn submit_polled(&self, bio: Box<Bio>) {
+        // Allocate the `Request` before acquiring the poll hctx spinlock.
+        let rq = Request::new(bio);
         let h = crate::cpu::this_id() as usize % self.polls.len();
         self.poll_rqs.fetch_add(1, Ordering::Relaxed);
-        let mut failed = BioList::new();
+        let mut failed = RequestList::new();
         {
             let mut hw = self.polls[h].lock();
-            hw.dispatch.push(bio);
+            hw.dispatch.push(rq);
             // One with no room goes when its poller reaps the queue
             hw.dispatch(self.dying.load(Ordering::Acquire), &mut failed);
         }
@@ -370,7 +375,7 @@ impl BlkMq {
     pub fn poll_queues(&self) -> bool {
         let mut n = 0;
         for q in &self.polls {
-            let mut done = BioList::new();
+            let mut done = RequestList::new();
             {
                 let mut hw = q.lock();
                 let hw = &mut *hw;
@@ -418,28 +423,37 @@ impl BlkMq {
         (i / 64, 1 << (i % 64))
     }
 
-    /// Take a request for `bio` on this CPU's hardware queue (Linux
-    /// blk_mq_get_new_requests, BLK_MQ_REQ_NOWAIT for a NOWAIT bio):
-    /// false if it is NOWAIT and every tag is taken. Others always get
-    /// one and wait in the queue for the driver's room
-    pub fn get_rq(&self, bio: &mut Bio) -> bool {
+    /// Reserve a request slot on this CPU's hardware queue for a bio/request
+    /// with `flags` (Linux `blk_mq_get_new_requests`, `BLK_MQ_REQ_NOWAIT` for
+    /// `BioFlags::NOWAIT`). Returns the software queue CPU index, or `None` if
+    /// `NOWAIT` and every tag is taken.
+    pub fn alloc_ctx(&self, flags: BioFlags) -> Option<u16> {
         let cpu = crate::cpu::this_id() as usize % self.ctxs.len();
         let h = self.map(cpu);
         let n = &self.rqs[h];
-        if bio.flags.contains(BioFlags::NOWAIT) {
+        if flags.contains(BioFlags::NOWAIT) {
             let depth = self.depth[h];
             if n.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 (v < depth).then_some(v + 1)
             })
             .is_err()
             {
-                return false;
+                return None;
             }
         } else {
             n.fetch_add(1, Ordering::Relaxed);
         }
         // cpu < NR_CPUS (256)
-        bio.rq_ctx = cpu as u16;
+        Some(cpu as u16)
+    }
+
+    /// Take a request slot for `rq` on this CPU's hardware queue; false if it
+    /// is NOWAIT and every tag is taken.
+    pub fn get_rq(&self, rq: &mut Request) -> bool {
+        let Some(cpu) = self.alloc_ctx(rq.flags()) else {
+            return false;
+        };
+        rq.ctx = cpu;
         true
     }
 
@@ -458,25 +472,38 @@ impl BlkMq {
         }
     }
 
-    /// Take a request and queue it (from thread context, or from a
-    /// completion with no queue lock held: a FUA write's data and its
-    /// flush); a NOWAIT bio with no free tag ends with EAGAIN
-    pub fn submit(self: &Arc<Self>, mut bio: Box<Bio>) {
-        if !self.get_rq(&mut bio) {
+    /// Wrap `bio` in a `Request` (thread context; allocates outside any lock)
+    /// and queue it; a NOWAIT bio with no free tag ends with EAGAIN without
+    /// allocating a `Request`.
+    pub fn submit(self: &Arc<Self>, bio: Box<Bio>) {
+        let Some(cpu) = self.alloc_ctx(bio.flags) else {
             return bio_io_error(bio, KernelError::WouldBlock);
-        }
-        let mut l = BioList::new();
-        l.push(bio);
+        };
+        let mut rq = Request::new(bio);
+        rq.ctx = cpu;
+        let mut l = RequestList::new();
+        l.push(rq);
         self.submit_list(&mut l, false);
     }
 
-    /// Queue the requests of `l` (taken by `get_rq`; a plug's, Linux
-    /// blk_mq_flush_plug_list), each on its software queue, then run
+    /// Submit a preallocated `Request` (e.g. a `FlushQueue`'s shared flush)
+    /// without allocating — safe in hardirq context when no queue lock is held.
+    pub fn submit_rq(self: &Arc<Self>, mut rq: Box<Request>) {
+        if !self.get_rq(&mut rq) {
+            return rq.complete_with_error(KernelError::WouldBlock);
+        }
+        let mut l = RequestList::new();
+        l.push(rq);
+        self.submit_list(&mut l, false);
+    }
+
+    /// Queue the requests of `l` (taken by `get_rq` / `alloc_ctx`; a plug's,
+    /// Linux `blk_mq_flush_plug_list`), each on its software queue, then run
     /// each hardware queue they reach once: one dispatch, one notify of
-    /// the device for the lot (Linux queue_rqs / commit_rqs). From a
+    /// the device for the lot (Linux `queue_rqs` / `commit_rqs`). From a
     /// task about to sleep (`from_schedule`) kblockd runs them, so
     /// nothing is dispatched or ended inside `schedule()`
-    pub fn submit_list(self: &Arc<Self>, l: &mut BioList, from_schedule: bool) {
+    pub fn submit_list(self: &Arc<Self>, l: &mut RequestList, from_schedule: bool) {
         for h in self.insert(l).iter() {
             if from_schedule {
                 self.run_async(h);
@@ -488,17 +515,17 @@ impl BlkMq {
 
     /// Put the requests of `l` on their software queues: the hardware
     /// queues they reach
-    fn insert(&self, l: &mut BioList) -> HctxSet {
+    fn insert(&self, l: &mut RequestList) -> HctxSet {
         let mut set = HctxSet::default();
         while let Some(first) = l.pop() {
-            let cpu = usize::from(first.rq_ctx) % self.ctxs.len();
+            let cpu = usize::from(first.ctx) % self.ctxs.len();
             let h = self.map(cpu);
             let (w, bit) = self.ctx_bit(cpu);
             let mut ctx = self.ctxs[cpu].lock();
             ctx.push(first);
             while l.first_ctx() == Some(cpu) {
-                if let Some(b) = l.pop() {
-                    ctx.push(b);
+                if let Some(r) = l.pop() {
+                    ctx.push(r);
                 }
             }
             self.ctx_maps[h][w].fetch_or(bit, Ordering::Relaxed);
@@ -542,10 +569,10 @@ impl BlkMq {
         self.map(crate::cpu::this_id() as usize % self.ctxs.len())
     }
 
-    /// Splice the software queues of hardware queue `h` with bios
+    /// Splice the software queues of hardware queue `h` with requests
     /// pending, then dispatch (Linux blk_mq_run_hw_queue)
     fn run(&self, h: usize) {
-        let mut batch = BioList::new();
+        let mut batch = RequestList::new();
         let (n, g) = self.groups();
         let first = first_cpu(h as u32, n, g) as usize;
         for (w, word) in self.ctx_maps[h].iter().enumerate() {
@@ -559,7 +586,7 @@ impl BlkMq {
                 word.fetch_and(!(1 << b), Ordering::Relaxed);
             }
         }
-        let mut failed = BioList::new();
+        let mut failed = RequestList::new();
         let again = {
             let mut hw = self.hctxs[h].lock();
             hw.dispatch.append(&mut batch);
@@ -573,18 +600,18 @@ impl BlkMq {
     }
 
     /// Reap hardware queue `h` (the driver's IRQ handler, or polling):
-    /// end finished bios and restart dispatch into the freed room
+    /// end finished requests and restart dispatch into the freed room
     pub fn complete(&self, h: usize) {
-        let mut done = BioList::new();
+        let mut done = RequestList::new();
         let again = {
             let mut hw = self.hctxs[h].lock();
             let hw = &mut *hw;
             let Some(ops) = hw.ops.as_mut() else { return };
-            let mut got = BioList::new();
+            let mut got = RequestList::new();
             ops.complete(&mut got);
             let mut n = 0;
-            while let Some(b) = got.pop() {
-                done.push(b);
+            while let Some(r) = got.pop() {
+                done.push(r);
                 n += 1;
             }
             n > 0 && hw.dispatch(self.dying.load(Ordering::Acquire), &mut done)
@@ -660,11 +687,11 @@ mod tests {
     struct Full;
 
     impl MqOps for Full {
-        fn queue_rq(&mut self, bio: Box<Bio>) -> Queued {
-            Queued::Busy(bio)
+        fn queue_rq(&mut self, rq: Box<Request>) -> Queued {
+            Queued::Busy(rq)
         }
         fn commit(&mut self) {}
-        fn complete(&mut self, _done: &mut BioList) {}
+        fn complete(&mut self, _done: &mut RequestList) {}
         fn depth(&self) -> usize {
             2
         }
@@ -681,19 +708,23 @@ mod tests {
         b
     }
 
-    /// A NOWAIT bio finds no request once the depth's worth are taken;
+    fn rq(nowait: bool) -> Box<Request> {
+        Request::new(bio(nowait))
+    }
+
+    /// A NOWAIT request finds no slot once the depth's worth are taken;
     /// others still get one; an ended request frees one
     #[test]
     fn nowait_requests_bounded_by_depth() {
         let mq = BlkMq::new(alloc::vec![Box::new(Full) as Box<dyn MqOps>]).unwrap();
-        assert!(mq.get_rq(&mut bio(true)));
-        assert!(mq.get_rq(&mut bio(true)));
-        assert!(!mq.get_rq(&mut bio(true)));
-        assert!(mq.get_rq(&mut bio(false)));
+        assert!(mq.get_rq(&mut rq(true)));
+        assert!(mq.get_rq(&mut rq(true)));
+        assert!(!mq.get_rq(&mut rq(true)));
+        assert!(mq.get_rq(&mut rq(false)));
         mq.put_rqs(0, 1);
-        assert!(!mq.get_rq(&mut bio(true)));
+        assert!(!mq.get_rq(&mut rq(true)));
         mq.put_rqs(0, 1);
-        assert!(mq.get_rq(&mut bio(true)));
+        assert!(mq.get_rq(&mut rq(true)));
     }
 
     /// A request parked on its software queue (as for kblockd) and one
@@ -710,15 +741,16 @@ mod tests {
             }
         }
         let mq = BlkMq::new(alloc::vec![Box::new(Full) as Box<dyn MqOps>]).unwrap();
-        let mut l = BioList::new();
+        let mut l = RequestList::new();
         for _ in 0..2 {
             let mut b = bio(false);
             b.end_io = Some(crate::block::bio::BioEndIo::from_fn(done));
-            assert!(mq.get_rq(&mut b));
-            l.push(b);
+            let mut r = Request::new(b);
+            assert!(mq.get_rq(&mut r));
+            l.push(r);
         }
         // One run reaches the driver (which refuses it), one stays parked
-        let mut first = BioList::new();
+        let mut first = RequestList::new();
         first.push(l.pop().unwrap());
         mq.submit_list(&mut first, false);
         let _ = mq.insert(&mut l);
@@ -732,22 +764,22 @@ mod tests {
     /// A driver queue with room for one request: others are refused
     /// (Busy) until it completes
     struct One {
-        busy: Option<Box<Bio>>,
+        busy: Option<Box<Request>>,
     }
 
     impl MqOps for One {
-        fn queue_rq(&mut self, bio: Box<Bio>) -> Queued {
+        fn queue_rq(&mut self, rq: Box<Request>) -> Queued {
             if self.busy.is_some() {
-                return Queued::Busy(bio);
+                return Queued::Busy(rq);
             }
-            self.busy = Some(bio);
+            self.busy = Some(rq);
             Queued::Started
         }
         fn commit(&mut self) {}
         /// The started request is done
-        fn complete(&mut self, done: &mut BioList) {
-            if let Some(b) = self.busy.take() {
-                done.push(b);
+        fn complete(&mut self, done: &mut RequestList) {
+            if let Some(r) = self.busy.take() {
+                done.push(r);
             }
         }
         fn depth(&self) -> usize {
@@ -796,16 +828,16 @@ mod tests {
     }
 
     impl MqOps for Short {
-        fn queue_rq(&mut self, mut bio: Box<Bio>) -> Queued {
+        fn queue_rq(&mut self, mut rq: Box<Request>) -> Queued {
             if self.short > 0 {
                 self.short -= 1;
-                return Queued::Resource(bio);
+                return Queued::Resource(rq);
             }
-            bio.status = Err(KernelError::NoSpace);
-            Queued::Failed(bio, KernelError::NoSpace)
+            rq.set_status(Err(KernelError::NoSpace));
+            Queued::Failed(rq, KernelError::NoSpace)
         }
         fn commit(&mut self) {}
-        fn complete(&mut self, _done: &mut BioList) {}
+        fn complete(&mut self, _done: &mut RequestList) {}
         fn depth(&self) -> usize {
             4
         }
@@ -821,11 +853,11 @@ mod tests {
     fn resource_shortage_asks_for_a_rerun() {
         let mq = |ops| BlkMq::new(alloc::vec![ops]).unwrap();
         let m = mq(Box::new(Short { short: 2 }) as Box<dyn MqOps>);
-        let mut b = bio(false);
-        assert!(m.get_rq(&mut b));
-        let mut done = BioList::new();
+        let mut r = rq(false);
+        assert!(m.get_rq(&mut r));
+        let mut done = RequestList::new();
         let mut hw = m.hctxs[0].lock();
-        hw.dispatch.push(b);
+        hw.dispatch.push(r);
         assert!(hw.dispatch(false, &mut done) && !hw.dispatch.is_empty());
         assert!(hw.dispatch(false, &mut done) && done.is_empty());
         // There now is: the next run takes it off the list
@@ -836,7 +868,7 @@ mod tests {
         assert!(m.idle());
         let m = mq(Box::new(Full) as Box<dyn MqOps>);
         let mut hw = m.hctxs[0].lock();
-        hw.dispatch.push(bio(false));
+        hw.dispatch.push(rq(false));
         assert!(!hw.dispatch(false, &mut done) && !hw.dispatch.is_empty());
         hw.dispatch.pop();
     }
@@ -852,5 +884,41 @@ mod tests {
         drop(m);
         assert!(me.get().unwrap().upgrade().is_none());
         drop(work);
+    }
+
+    /// A merged `Request` submitted through `BlkMq` preserves all merged bios'
+    /// segments and completes every merged bio's callback on completion.
+    #[test]
+    fn merged_request_completes_all_bios_through_blkmq() {
+        use crate::block::bio::{BioEndIo, BioU64Cb};
+        static SEEN: Spinlock<Vec<u64>> = Spinlock::new(Vec::new());
+        struct Record;
+        impl BioU64Cb for Record {
+            fn complete(bio: Box<Bio>, tag: u64) {
+                assert!(bio.status.is_ok());
+                SEEN.lock().push(tag);
+            }
+        }
+
+        SEEN.lock().clear();
+        let ops = One { busy: None };
+        let mq = BlkMq::new(alloc::vec![Box::new(ops) as Box<dyn MqOps>]).unwrap();
+
+        let make = |sector: u64, tag: u64| {
+            let mut b = Bio::new(BioOp::Read, sector);
+            b.add_seg(0x1000 * sector, 0, 4096);
+            b.end_io = Some(BioEndIo::from_u64::<Record>(tag));
+            b
+        };
+        let mut r = Request::new(make(16, 2));
+        r.push_back(make(24, 3));
+        r.push_front(make(8, 1));
+        assert_eq!(r.nr_sectors(), 24);
+        assert_eq!(r.nr_segs(), 3);
+
+        mq.submit_rq(r);
+        mq.complete(0);
+        assert_eq!(*SEEN.lock(), [1, 2, 3]);
+        assert!(mq.idle());
     }
 }

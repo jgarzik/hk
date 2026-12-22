@@ -182,13 +182,14 @@ pub struct HkIovSource {
     _opaque: [u8; 0],
 }
 
-/// Opaque bio (`Box<Bio>`).
+/// Opaque bio (`Box<Bio>`) for bio-based drivers, or blk-mq `Box<Request>`
+/// for blk-mq drivers.
 #[repr(C)]
 pub struct HkBio {
     _opaque: [u8; 0],
 }
 
-/// One physical segment from `Bio::rq_segs()` (used by `hk_bio_fill_segs`).
+/// One physical segment from a `Bio` or `Request::segs()` (used by `hk_bio_fill_segs`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HkBioSeg {
@@ -197,7 +198,7 @@ pub struct HkBioSeg {
     pub len: usize,
 }
 
-/// Opaque bio list (`&mut BioList`) passed to `HkMqOps::complete`.
+/// Opaque completion list (`&mut RequestList`) passed to `HkMqOps::complete`.
 #[repr(C)]
 pub struct HkBioList {
     _opaque: [u8; 0],

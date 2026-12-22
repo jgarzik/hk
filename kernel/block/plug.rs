@@ -32,8 +32,9 @@
 use alloc::boxed::Box;
 use core::sync::atomic::Ordering;
 
-use super::bio::{Bio, BioFlags, BioList, BioOp};
+use super::bio::{Bio, BioFlags, BioOp, bio_io_error};
 use super::queue::RequestQueue;
+use super::request::{Request, RequestList};
 use crate::task::current::current;
 
 /// Requests a plug holds before it goes out (Linux BLK_MAX_REQUEST_COUNT,
@@ -45,7 +46,7 @@ const BLK_PLUG_FLUSH_SIZE: u64 = 128 * 1024;
 /// A task's plug (Linux struct blk_plug)
 pub struct BlkPlug {
     /// Requests held, oldest first (Linux mq_list)
-    list: BioList,
+    list: RequestList,
     /// Requests in `list`
     count: usize,
     /// They are for more than one queue
@@ -62,7 +63,7 @@ pub fn blk_plug<R>(f: impl FnOnce() -> R) -> R {
         return f();
     }
     let mut plug = BlkPlug {
-        list: BioList::new(),
+        list: RequestList::new(),
         count: 0,
         multiple_queues: false,
     };
@@ -83,26 +84,26 @@ pub fn blk_plug<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Drain the bios from `p` into a local list so `&mut BlkPlug` is not held
+/// Drain the requests from `p` into a local list so `&mut BlkPlug` is not held
 /// across driver submission or synchronous `end_io` callbacks.
-fn take_plug_list(p: &mut BlkPlug) -> BioList {
+fn take_plug_list(p: &mut BlkPlug) -> RequestList {
     p.count = 0;
     p.multiple_queues = false;
     core::mem::take(&mut p.list)
 }
 
 /// Send `l` (extracted from a plug, Linux blk_mq_flush_plug_list): each
-/// queue's consecutive bios as one batch; from a task about to sleep
+/// queue's consecutive requests as one batch; from a task about to sleep
 /// (`from_schedule`) kblockd runs the hardware queues.
-fn send_list(mut l: BioList, from_schedule: bool) {
-    let mut run = BioList::new();
+fn send_list(mut l: RequestList, from_schedule: bool) {
+    let mut run = RequestList::new();
     let mut q = 0;
-    while let Some(b) = l.pop() {
-        if b.plug_q != q && !run.is_empty() {
+    while let Some(r) = l.pop() {
+        if r.plug_q != q && !run.is_empty() {
             send(q, &mut run, from_schedule);
         }
-        q = b.plug_q;
-        run.push(b);
+        q = r.plug_q;
+        run.push(r);
     }
     if !run.is_empty() {
         send(q, &mut run, from_schedule);
@@ -115,15 +116,15 @@ fn flush(p: &mut BlkPlug, from_schedule: bool) {
     send_list(l, from_schedule);
 }
 
-/// Queue `run`, bios for the queue at address `q`
-fn send(q: usize, run: &mut BioList, from_schedule: bool) {
+/// Queue `run`, requests for the queue at address `q`
+fn send(q: usize, run: &mut RequestList, from_schedule: bool) {
     // SAFETY: `hold` took `q` from a live queue; its disk outlives the
-    // bios submitted to it (the submitter keeps its block device until
+    // requests submitted to it (the submitter keeps its block device until
     // they complete), and they are still held
     let q = unsafe { &*(q as *const RequestQueue) };
     match q.mq_arc() {
         Some(mq) => mq.submit_list(run, from_schedule),
-        None => unreachable!("plugged bio for a bio-based queue"),
+        None => unreachable!("plugged request for a bio-based queue"),
     }
 }
 
@@ -154,36 +155,43 @@ pub fn flush_on_sleep() {
 /// Hold `bio` for `q` on the current task's plug, merged into a held
 /// request if it can be; it comes back if there is no plug (Linux
 /// blk_mq_submit_bio: blk_attempt_plug_merge, blk_add_rq_to_plug)
-pub fn hold(q: &RequestQueue, mut bio: Box<Bio>) -> Result<(), Box<Bio>> {
+pub fn hold(q: &RequestQueue, bio: Box<Bio>) -> Result<(), Box<Bio>> {
     let p = current().plug.load(Ordering::Relaxed);
     if p.is_null() {
         return Err(bio);
     }
-    bio.plug_q = core::ptr::from_ref(q) as usize;
-    // Try merging under a short-lived `&mut BlkPlug` borrow.
-    bio = {
+    let plug_q = core::ptr::from_ref(q) as usize;
+    // Try merging into the last held request under a short-lived `&mut BlkPlug`
+    // borrow before allocating a new `Request`.
+    let bio = {
         // SAFETY: as in `flush_on_sleep`; only this task accesses `p`, and
         // no callbacks run while this borrow is live.
         let plug = unsafe { &mut *p };
         match plug.list.last_mut() {
-            Some(last) if last.plug_q == bio.plug_q => match merge(q, last, bio) {
+            Some(last) if last.plug_q == plug_q => match merge(q, last, bio) {
                 Ok(()) => return Ok(()),
                 Err(b) => b,
             },
             _ => bio,
         }
     };
-    // The request is taken before it is held (Linux
+    // Take a request slot before allocating/holding (Linux
     // blk_mq_get_new_requests before blk_add_rq_to_plug), with no `&mut
     // BlkPlug` live so synchronous `bio_io_error` resubmission cannot alias.
-    if let Some(mq) = q.mq()
-        && !mq.get_rq(&mut bio)
-    {
-        crate::block::bio::bio_io_error(bio, crate::util::error::KernelError::WouldBlock);
-        return Ok(());
-    }
+    let ctx = if let Some(mq) = q.mq() {
+        let Some(cpu) = mq.alloc_ctx(bio.flags) else {
+            bio_io_error(bio, crate::util::error::KernelError::WouldBlock);
+            return Ok(());
+        };
+        cpu
+    } else {
+        0
+    };
+    let mut rq = Request::new(bio);
+    rq.ctx = ctx;
+    rq.plug_q = plug_q;
     // Flush an overfull plug outside `&mut BlkPlug`, then re-borrow `p` to
-    // push `bio`.
+    // push `rq`.
     let to_flush = {
         // SAFETY: as above; borrow ends before `send_list`.
         let plug = unsafe { &mut *p };
@@ -195,7 +203,7 @@ pub fn hold(q: &RequestQueue, mut bio: Box<Bio>) -> Result<(), Box<Bio>> {
         let big = plug
             .list
             .last_mut()
-            .is_some_and(|l| l.rq_sectors() << 9 >= BLK_PLUG_FLUSH_SIZE);
+            .is_some_and(|l| l.nr_sectors() << 9 >= BLK_PLUG_FLUSH_SIZE);
         (plug.count >= limit || big).then(|| take_plug_list(plug))
     };
     if let Some(list) = to_flush {
@@ -203,35 +211,35 @@ pub fn hold(q: &RequestQueue, mut bio: Box<Bio>) -> Result<(), Box<Bio>> {
     }
     // SAFETY: `blk_plug` still owns `p` on this task's stack.
     let plug = unsafe { &mut *p };
-    if plug.list.last_mut().is_some_and(|l| l.plug_q != bio.plug_q) {
+    if plug.list.last_mut().is_some_and(|l| l.plug_q != plug_q) {
         plug.multiple_queues = true;
     }
-    plug.list.push(bio);
+    plug.list.push(rq);
     plug.count += 1;
     Ok(())
 }
 
-/// Merge `bio` into the request `rq` heads, behind it or in front,
-/// within `q`'s limits (Linux blk_rq_merge_ok, ll_back_merge_fn,
-/// ll_front_merge_fn); it comes back if it does not fit
-fn merge(q: &RequestQueue, rq: &mut Bio, bio: Box<Bio>) -> Result<(), Box<Bio>> {
+/// Merge `bio` into `rq`, behind it or in front, within `q`'s limits
+/// (Linux blk_rq_merge_ok, ll_back_merge_fn, ll_front_merge_fn); it comes
+/// back if it does not fit
+fn merge(q: &RequestQueue, rq: &mut Request, bio: Box<Bio>) -> Result<(), Box<Bio>> {
     let lim = &q.limits;
-    let ok = rq.op == bio.op
-        && rq.op != BioOp::Flush
-        && (rq.flags ^ bio.flags)
+    let ok = rq.op() == bio.op
+        && rq.op() != BioOp::Flush
+        && (rq.flags() ^ bio.flags)
             .difference(BioFlags::NOWAIT)
             .is_empty()
-        && rq.rq_sectors() + bio.sectors() <= u64::from(lim.max_sectors)
-        && rq.rq_nr_segs() + bio.segs.len() <= lim.max_segments as usize;
+        && rq.nr_sectors() + bio.sectors() <= u64::from(lim.max_sectors)
+        && rq.nr_segs() + bio.segs.len() <= lim.max_segments as usize;
     if !ok {
         return Err(bio);
     }
-    if rq.sector + rq.rq_sectors() == bio.sector {
-        rq.rq_append(bio);
+    if rq.sector() + rq.nr_sectors() == bio.sector {
+        rq.push_back(bio);
         return Ok(());
     }
-    if bio.sector + bio.sectors() == rq.sector {
-        rq.rq_prepend(bio);
+    if bio.sector + bio.sectors() == rq.sector() {
+        rq.push_front(bio);
         return Ok(());
     }
     Err(bio)
@@ -268,21 +276,19 @@ mod tests {
         b
     }
 
-    fn sectors(rq: &Bio) -> Vec<u64> {
-        core::iter::once(rq.sector)
-            .chain(rq.merged.iter().map(|b| b.sector))
-            .collect()
+    fn sectors(rq: &Request) -> Vec<u64> {
+        rq.bios().map(|b| b.sector).collect()
     }
 
     #[test]
     fn back_and_front_merges() {
         let q = queue(1024, 32);
-        let mut rq = bio(16, 2);
+        let mut rq = Request::new(bio(16, 2));
         assert!(merge(&q, &mut rq, bio(32, 1)).is_ok());
         assert!(merge(&q, &mut rq, bio(8, 1)).is_ok());
         assert_eq!(sectors(&rq), [8, 16, 32]);
-        assert_eq!((rq.rq_sectors(), rq.rq_nr_segs()), (32, 4));
-        assert_eq!(rq.rq_segs().count(), 4);
+        assert_eq!((rq.nr_sectors(), rq.nr_segs()), (32, 4));
+        assert_eq!(rq.segs().count(), 4);
         // Not adjacent, another op, another flag: refused
         assert!(merge(&q, &mut rq, bio(48, 1)).is_err());
         let mut w = bio(40, 1);
@@ -297,21 +303,21 @@ mod tests {
         assert!(merge(&q, &mut rq, n).is_ok());
     }
 
-    /// A front merge keeps the request's own state on its head: the
-    /// software queue whose hardware queue counted its tag, its queue
+    /// A front merge keeps the request's own state on the `Request`: the
+    /// software queue whose hardware queue counted its tag, its plug queue
     /// and its flags (NOWAIT may differ between the two bios)
     #[test]
     fn front_merge_keeps_request_state() {
         let q = queue(1024, 32);
-        let mut rq = bio(16, 1);
-        rq.rq_ctx = 3;
+        let mut rq = Request::new(bio(16, 1));
+        rq.ctx = 3;
         rq.plug_q = 0x1234;
         let mut b = bio(8, 1);
         b.flags = BioFlags::NOWAIT;
         assert!(merge(&q, &mut rq, b).is_ok());
         assert_eq!(sectors(&rq), [8, 16]);
         assert_eq!(
-            (rq.rq_ctx, rq.plug_q, rq.flags),
+            (rq.ctx, rq.plug_q, rq.flags()),
             (3, 0x1234, BioFlags::empty())
         );
     }
@@ -320,12 +326,12 @@ mod tests {
     fn merges_within_limits() {
         // 16 sectors (two pages) at most
         let q = queue(16, 32);
-        let mut rq = bio(0, 1);
+        let mut rq = Request::new(bio(0, 1));
         assert!(merge(&q, &mut rq, bio(8, 1)).is_ok());
         assert!(merge(&q, &mut rq, bio(16, 1)).is_err());
         // Two segments at most
         let q = queue(1024, 2);
-        let mut rq = bio(0, 2);
+        let mut rq = Request::new(bio(0, 2));
         assert!(merge(&q, &mut rq, bio(16, 1)).is_err());
     }
 
@@ -335,28 +341,29 @@ mod tests {
         static ENDED: AtomicU32 = AtomicU32::new(0);
         fn done(b: Box<Bio>) {
             assert_eq!(b.status, Err(crate::util::error::KernelError::Io));
-            // Each ends as a lone bio: no request totals left on the head
-            assert_eq!((b.rq_sectors(), b.rq_nr_segs()), (8, 1));
+            assert_eq!((b.sectors(), b.segs.len()), (8, 1));
             ENDED.fetch_add(1, Ordering::Relaxed);
         }
         let q = queue(1024, 32);
-        let mut rq = bio(0, 1);
-        rq.end_io = Some(crate::block::bio::BioEndIo::from_fn(done));
+        let mut head = bio(0, 1);
+        head.end_io = Some(crate::block::bio::BioEndIo::from_fn(done));
+        let mut rq = Request::new(head);
         for s in [8, 16] {
             let mut b = bio(s, 1);
             b.end_io = Some(crate::block::bio::BioEndIo::from_fn(done));
             assert!(merge(&q, &mut rq, b).is_ok());
         }
-        rq.status = Err(crate::util::error::KernelError::Io);
-        crate::block::bio::bio_endio(rq);
+        rq.set_status(Err(crate::util::error::KernelError::Io));
+        rq.complete();
         assert_eq!(ENDED.load(Ordering::Relaxed), 3);
-        // bio_io_error too (Linux blk_mq_end_request with an error)
-        let mut rq = bio(0, 1);
-        rq.end_io = Some(crate::block::bio::BioEndIo::from_fn(done));
+        // complete_with_error too (Linux blk_mq_end_request with an error)
+        let mut head = bio(0, 1);
+        head.end_io = Some(crate::block::bio::BioEndIo::from_fn(done));
+        let mut rq = Request::new(head);
         let mut b = bio(8, 1);
         b.end_io = Some(crate::block::bio::BioEndIo::from_fn(done));
         assert!(merge(&q, &mut rq, b).is_ok());
-        crate::block::bio::bio_io_error(rq, crate::util::error::KernelError::Io);
+        rq.complete_with_error(crate::util::error::KernelError::Io);
         assert_eq!(ENDED.load(Ordering::Relaxed), 5);
     }
 }

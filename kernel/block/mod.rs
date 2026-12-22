@@ -16,6 +16,7 @@ pub mod ioprio;
 pub mod part;
 pub mod plug;
 pub mod queue;
+pub mod request;
 
 pub use crate::fs::chardev::DevId;
 pub use bdev::{BlockDevice, get_blkdev};
