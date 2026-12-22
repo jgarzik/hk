@@ -192,7 +192,10 @@ pub struct Tty {
 }
 
 // Keep `Tty` small so safe heap construction never pressures the kernel stack.
+#[cfg(not(feature = "lockdep"))]
 const _: () = assert!(core::mem::size_of::<Tty>() <= 1024);
+#[cfg(feature = "lockdep")]
+const _: () = assert!(core::mem::size_of::<Tty>() <= 2048);
 
 impl Tty {
     /// Allocate a boot-time or test TTY as an [`Arc<Tty>`] and initialize its
