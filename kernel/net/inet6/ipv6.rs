@@ -803,7 +803,7 @@ fn ip6_local_deliver(
     match nexthdr {
         NEXTHDR_ICMP => icmpv6::icmpv6_rcv(skb),
         NEXTHDR_TCP => crate::net::inet6::tcp6::tcp6_rcv(skb),
-        NEXTHDR_UDP => crate::net::inet6::udp6::udp6_rcv(skb),
+        NEXTHDR_UDP => crate::net::udp::udp6_rcv(skb),
         _ => {
             if !raw_delivered {
                 net.mib.ip6.inc(IPSTATS_MIB_INUNKNOWNPROTOS);

@@ -316,25 +316,7 @@ impl InetReq {
                 }
             }
             IPPROTO_UDP => {
-                let rows = crate::net::inet6::udp6::snapshot_diag(net);
-                for (i, r) in rows.iter().enumerate().skip(skip) {
-                    let e = InetDiagEntry {
-                        state: if r.connected { 1 } else { 7 },
-                        sport: r.lport,
-                        dport: r.rport,
-                        saddr6: Some(r.laddr),
-                        daddr6: Some(r.raddr),
-                        uid6: r.uid,
-                        ino6: r.ino,
-                        rqueue: r.rxq_bytes as u32,
-                        ..Default::default()
-                    };
-                    if self.want.matches(&e) && !emit(&e) {
-                        pos.slot = i;
-                        return Ok(());
-                    }
-                    pos.slot = i + 1;
-                }
+                crate::net::udp::walk_diag6(net, pos, &self.want, emit);
             }
             IPPROTO_RAW => {
                 crate::net::inet::raw::walk_diag6(net, pos, &self.want, emit);

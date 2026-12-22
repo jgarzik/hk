@@ -153,18 +153,6 @@ pub fn sin4_to_sin6(sin4: &[u8]) -> Vec<u8> {
     encode_sin6(v6, port, 0, 0)
 }
 
-/// Per-packet IPv6 receive metadata carried alongside datagrams for cmsgs.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RxInfo6 {
-    pub saddr: Ipv6Addr,
-    pub daddr: Ipv6Addr,
-    pub sport: u16,
-    pub dport: u16,
-    pub ifindex: u32,
-    pub hop_limit: u8,
-    pub tclass: u8,
-}
-
 /// Per-send IPv6 cmsg overrides parsed from `SendMsg.control`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TxCmsg6 {
@@ -232,34 +220,6 @@ pub fn parse_tx_cmsg6(control: &[u8]) -> Result<TxCmsg6, KernelError> {
         }
     }
     Ok(out)
-}
-
-/// Emit requested IPv6 receive cmsgs (`IPV6_PKTINFO`, `IPV6_HOPLIMIT`,
-/// `IPV6_TCLASS`, `IPV6_ORIGDSTADDR`) into `cmsg_out`.
-pub fn emit_rx_cmsg6(inet6: &Inet6, info: &RxInfo6, cmsg_out: &mut Cmsg) {
-    if inet6.flag(ip6f::RECVPKTINFO) {
-        let mut data = [0u8; 20];
-        data[0..16].copy_from_slice(&info.daddr.octets());
-        data[16..20].copy_from_slice(&(info.ifindex as i32).to_ne_bytes());
-        cmsg_out.put(SOL_IPV6, IPV6_PKTINFO, &data);
-    }
-    if inet6.flag(ip6f::RECVHOPLIMIT) {
-        let v = i32::from(info.hop_limit);
-        cmsg_out.put(SOL_IPV6, IPV6_HOPLIMIT, &v.to_ne_bytes());
-    }
-    if inet6.flag(ip6f::RECVTCLASS) {
-        let v = i32::from(info.tclass);
-        cmsg_out.put(SOL_IPV6, IPV6_TCLASS, &v.to_ne_bytes());
-    }
-    if inet6.flag(ip6f::RECVORIGDSTADDR) {
-        let scope = if info.daddr.needs_scope_id() {
-            info.ifindex
-        } else {
-            0
-        };
-        let sa = encode_sin6(info.daddr, info.dport, 0, scope);
-        cmsg_out.put(SOL_IPV6, IPV6_RECVORIGDSTADDR, &sa);
-    }
 }
 
 /// Shared IPv6 socket state (Linux `struct ipv6_pinfo`).
@@ -638,7 +598,7 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
             _ => Err(KernelError::ProtocolNotSupported),
         },
         SOCK_DGRAM => match protocol {
-            IPPROTO_IP | IPPROTO_UDP => crate::net::inet6::udp6::create(),
+            IPPROTO_IP | IPPROTO_UDP => crate::net::udp::create6(),
             IPPROTO_ICMPV6 => crate::net::inet::ping::create6(),
             _ => Err(KernelError::ProtocolNotSupported),
         },

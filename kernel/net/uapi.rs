@@ -58,7 +58,6 @@ impl Default for IpAddr {
 
 impl IpAddr {
     #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "family-neutral IpAddr API"))]
     pub const fn is_v4(self) -> bool {
         matches!(self, Self::V4(_))
     }
@@ -114,7 +113,6 @@ impl IpAddr {
     }
 
     #[inline]
-    #[expect(dead_code, reason = "family-neutral IpAddr API")]
     pub fn is_unspecified(self) -> bool {
         match self {
             Self::V4(a) => a.is_unspecified(),

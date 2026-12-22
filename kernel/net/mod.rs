@@ -14,7 +14,7 @@
 //! Socket layer (socket.rs: sockfs + per-family ops; sock.rs: common state)
 //!         |
 //!         v
-//! Transport Layer (tcp/, udp/, inet/{raw,ping}, inet6/{tcp6,udp6})
+//! Transport Layer (tcp/, udp/, inet/{raw,ping}, inet6/tcp6)
 //!         |
 //!         v
 //! Network Layer (inet/{ipv4,ifaddr,fib,route,icmp}, inet6/{ipv6,ifaddr,fib,route,icmpv6,ndisc})

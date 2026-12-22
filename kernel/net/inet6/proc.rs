@@ -113,25 +113,7 @@ pub fn proc_net_tcp6(net: &NetNamespace) -> Vec<u8> {
 
 /// `/proc/net/udp6` (Linux `udp6_seq_show`).
 pub fn proc_net_udp6(net: &NetNamespace) -> Vec<u8> {
-    let rows = crate::net::inet6::udp6::snapshot_diag(net);
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = writeln!(
-            m,
-            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
-        );
-        for (i, r) in rows.iter().enumerate() {
-            let st: u8 = if r.connected { 1 } else { 7 };
-            let _ = write!(m, "{i:>4}: ");
-            write_proc_sock_addr6(m, r.laddr);
-            let _ = write!(m, ":{:04X} ", r.lport);
-            write_proc_sock_addr6(m, r.raddr);
-            let _ = writeln!(
-                m,
-                ":{:04X} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0000000000000000 0",
-                r.rport, st, 0u32, r.rxq_bytes, r.uid, r.ino
-            );
-        }
-    })
+    crate::net::udp::proc_net_udp6(net)
 }
 
 /// `/proc/net/raw6` (Linux `raw6_seq_show`).

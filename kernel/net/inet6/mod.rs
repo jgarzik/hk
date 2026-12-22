@@ -13,4 +13,3 @@ pub mod proc;
 pub mod route;
 pub mod rtnetlink;
 pub mod tcp6;
-pub mod udp6;

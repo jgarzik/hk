@@ -114,6 +114,7 @@ pub struct Icmp6Err {
     pub ty: u8,
     pub code: u8,
     pub info: u32,
+    pub ifindex: u32,
     pub offender: Ipv6Addr,
     pub inner_src: Ipv6Addr,
     pub inner_dst: Ipv6Addr,
@@ -306,6 +307,7 @@ fn handle_error(
         ty: hdr.icmp6_type,
         code: hdr.icmp6_code,
         info,
+        ifindex: in_dev.ifindex(),
         offender,
         inner_src,
         inner_dst,
@@ -316,7 +318,7 @@ fn handle_error(
     };
     match inner_proto {
         crate::net::inet6::ipv6::NEXTHDR_TCP => crate::net::inet6::tcp6::tcp6_err(net, &err),
-        crate::net::inet6::ipv6::NEXTHDR_UDP => crate::net::inet6::udp6::udp6_err(net, &err),
+        crate::net::inet6::ipv6::NEXTHDR_UDP => crate::net::udp::udp6_err(net, &err),
         _ => {}
     }
 }
