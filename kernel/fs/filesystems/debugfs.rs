@@ -26,7 +26,7 @@ use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
 use crate::fs::filesystems::kernfs::sysfs;
-use crate::fs::inode::{AsAny, Inode, InodeData, InodeMode, InodeOps, InodeRef};
+use crate::fs::inode::{Inode, InodeMode, InodeOps, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::libfs::{self, PinnedFs};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
@@ -56,22 +56,10 @@ struct DebugfsInode {
     fops: Option<Arc<dyn DebugFops>>,
 }
 
-impl AsAny for DebugfsInode {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl InodeData for DebugfsInode {}
-
 /// The operations of an open file's inode; None for a directory
 fn fops(file: &File) -> Option<Arc<dyn DebugFops>> {
     let inode = file.get_inode()?;
-    let d = inode
-        .private_rcu()?
-        .as_any()
-        .downcast_ref::<DebugfsInode>()?;
-    d.fops.clone()
+    inode.data::<DebugfsInode>()?.fops.clone()
 }
 
 /// Linux simple_dir_inode_operations / the files' default inode
@@ -97,7 +85,7 @@ fn new_inode(
 ) -> Result<InodeRef, KernelError> {
     let now = crate::time::TIMEKEEPER.current_time();
     let i = Inode::alloc(Inode::new(ino, mode, 0, 0, 0, now, sb, &DEBUGFS_IOPS))?;
-    i.set_private_rcu(try_arc(DebugfsInode { fops })?);
+    i.set_data(DebugfsInode { fops })?;
     // Directory inodes start with 2 links, for "." (Linux inc_nlink)
     if mode.is_dir() {
         i.inc_nlink();

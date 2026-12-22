@@ -205,7 +205,7 @@ put evicts and tears down through the raw pointer (`iput_final` ->
 `Inode` has no `Drop` and no drop glue; each field with drop glue is
 `ManuallyDrop`, dropped through its raw-pointer place by
 `destroy_inode` (or by `i_callback`, for what an RCU reader may read:
-`i_link`, `i_private_rcu`), so a reader, which reads only atomics,
+`i_link`, `i_private`), so a reader, which reads only atomics,
 `ino`, `i_op` and other fields with no drop glue, never sees a byte it
 reads written before the free. Compile-time checks name every field
 (an exhaustive pattern, no `..`): `no_glue` asserts `needs_drop` false

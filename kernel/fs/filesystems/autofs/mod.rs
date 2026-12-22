@@ -17,9 +17,7 @@ use crate::fs::chardev::{CharDevice, DevId, register_misc_device};
 use crate::fs::dac::{MAY_WRITE, generic_permission};
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef, d_path};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, FileRef, RwFlags, flags as fflags};
-use crate::fs::inode::{
-    AsAny, FileType, Found, Inode, InodeData, InodeMode, InodeOps, InodeRef, Timespec,
-};
+use crate::fs::inode::{FileType, Found, Inode, InodeMode, InodeOps, InodeRef, Timespec};
 use crate::fs::io::{fd_install, fget};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::mount::{follow_mount, is_mountpoint_at, open_autofs_mount};
@@ -386,42 +384,27 @@ enum AutofsInodeData {
     Symlink(Vec<u8>),
 }
 
-impl AsAny for AutofsInodeData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-impl InodeData for AutofsInodeData {}
-
 fn with_dir_children<R>(
     inode: &Inode,
     f: impl FnOnce(&Mutex<BTreeMap<Vec<u8>, InodeRef>>) -> R,
 ) -> Result<R, KernelError> {
-    let p = inode.get_private().ok_or(KernelError::NotDirectory)?;
-    match p.as_any().downcast_ref::<AutofsInodeData>() {
+    match inode.data::<AutofsInodeData>() {
         Some(AutofsInodeData::Dir { children, .. }) => Ok(f(children)),
         _ => Err(KernelError::NotDirectory),
     }
 }
 
 fn dir_set_pending(inode: &Inode, on: bool) {
-    if let Some(p) = inode.get_private()
-        && let Some(AutofsInodeData::Dir { pending, .. }) =
-            p.as_any().downcast_ref::<AutofsInodeData>()
-    {
+    if let Some(AutofsInodeData::Dir { pending, .. }) = inode.data::<AutofsInodeData>() {
         pending.store(on, Ordering::Release);
     }
 }
 
 fn dir_is_pending(inode: &Inode) -> bool {
-    inode
-        .get_private()
-        .and_then(|p| match p.as_any().downcast_ref::<AutofsInodeData>() {
-            Some(AutofsInodeData::Dir { pending, .. }) => Some(pending.load(Ordering::Acquire)),
-            _ => None,
-        })
-        .unwrap_or(false)
+    match inode.data::<AutofsInodeData>() {
+        Some(AutofsInodeData::Dir { pending, .. }) => pending.load(Ordering::Acquire),
+        _ => false,
+    }
 }
 
 fn new_dir_data(pending: bool) -> AutofsInodeData {
@@ -433,18 +416,14 @@ fn new_dir_data(pending: bool) -> AutofsInodeData {
 }
 
 fn dir_set_requester(inode: &Inode, uid: u32, gid: u32) {
-    if let Some(p) = inode.get_private()
-        && let Some(AutofsInodeData::Dir { requester, .. }) =
-            p.as_any().downcast_ref::<AutofsInodeData>()
-    {
+    if let Some(AutofsInodeData::Dir { requester, .. }) = inode.data::<AutofsInodeData>() {
         *requester.lock() = Some((uid, gid));
     }
 }
 
 fn dir_get_requester(inode: &Inode) -> Option<(u32, u32)> {
-    let p = inode.get_private()?;
-    match p.as_any().downcast_ref::<AutofsInodeData>() {
-        Some(AutofsInodeData::Dir { requester, .. }) => *requester.lock(),
+    match inode.data::<AutofsInodeData>()? {
+        AutofsInodeData::Dir { requester, .. } => *requester.lock(),
         _ => None,
     }
 }
@@ -500,7 +479,7 @@ impl AutofsInodeOps {
                     Some(sb),
                     &AUTOFS_INODE_OPS,
                 ))?;
-                child.set_private(try_arc(new_dir_data(true))?);
+                child.set_data(new_dir_data(true))?;
                 child.inc_nlink();
                 dir.inc_nlink();
                 map.insert(name.to_vec(), child.clone());
@@ -572,7 +551,7 @@ impl InodeOps for AutofsInodeOps {
                 Some(sb),
                 &AUTOFS_INODE_OPS,
             ))?;
-            child.set_private(try_arc(new_dir_data(false))?);
+            child.set_data(new_dir_data(false))?;
             child.inc_nlink();
             dir.inc_nlink();
             map.insert(name.to_vec(), child.clone());
@@ -628,7 +607,7 @@ impl InodeOps for AutofsInodeOps {
                 Some(sb),
                 &AUTOFS_INODE_OPS,
             ))?;
-            child.set_private(try_arc(AutofsInodeData::Symlink(t))?);
+            child.set_data(AutofsInodeData::Symlink(t))?;
             map.insert(name.to_vec(), child.clone());
             Ok(child)
         })?
@@ -650,10 +629,16 @@ impl InodeOps for AutofsInodeOps {
     }
 
     fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
-        let p = inode.get_private().ok_or(KernelError::InvalidArgument)?;
-        match p.as_any().downcast_ref::<AutofsInodeData>() {
+        match inode.data::<AutofsInodeData>() {
             Some(AutofsInodeData::Symlink(target)) => Ok(target.clone()),
             _ => Err(KernelError::InvalidArgument),
+        }
+    }
+
+    fn evict_inode(&self, inode: &Inode) {
+        if let Some(AutofsInodeData::Dir { children, .. }) = inode.data::<AutofsInodeData>() {
+            let old = core::mem::take(&mut *children.lock());
+            drop(old);
         }
     }
 }
@@ -1060,7 +1045,7 @@ fn fill_super(
         Some(sb),
         &AUTOFS_INODE_OPS,
     ))?;
-    root_inode.set_private(try_arc(new_dir_data(false))?);
+    root_inode.set_data(new_dir_data(false))?;
     root_inode.inc_nlink();
     let root = DentryRef::new(Dentry::new_root(root_inode, Arc::downgrade(sb)))?;
     if opts.autofs_type == AUTOFS_TYPE_DIRECT || opts.autofs_type == AUTOFS_TYPE_OFFSET {

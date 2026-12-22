@@ -30,13 +30,10 @@ impl FileOps for ProcfsFileOps {
     /// and sysctl files have no mmap (ENODEV)
     fn mmap(&self, file: &File, _shared: bool) -> Result<(), KernelError> {
         let pde = file.get_inode().is_some_and(|i| {
-            with_data(&i, |d| {
-                matches!(
-                    d,
-                    ProcfsInodeData::File { .. } | ProcfsInodeData::NetFile { .. }
-                )
-            })
-            .unwrap_or(false)
+            matches!(
+                i.data::<ProcfsInodeData>(),
+                Some(ProcfsInodeData::File { .. } | ProcfsInodeData::NetFile { .. })
+            )
         });
         Err(if pde {
             KernelError::Io
@@ -211,32 +208,34 @@ impl FileOps for ProcfsFileOps {
                 Option<crate::net::sysctl::Sel>,
             ),
         }
-        let kind = with_data(&inode, |d| -> Result<_, KernelError> {
-            Ok(match d {
-                ProcfsInodeData::Directory { children } => Dir::Static(children.clone()),
-                ProcfsInodeData::PidDirectory { pid, .. } => Dir::Pid(pid.clone()),
-                ProcfsInodeData::PidNsDirectory { pid } => Dir::Ns(pid.clone()),
-                ProcfsInodeData::PidFdDirectory { pid } => Dir::Fd(pid.clone()),
-                ProcfsInodeData::PidTaskDirectory { pid } => Dir::Task(pid.clone()),
-                ProcfsInodeData::PidFdinfoDirectory { pid } => Dir::Fdinfo(pid.clone()),
-                ProcfsInodeData::PidNetDirectory { pid } => Dir::Net(pid.clone()),
-                ProcfsInodeData::SysctlDir { dir, net, sel } => {
-                    Dir::Sysctl(dir, net.clone(), sel.clone())
-                }
-                ProcfsInodeData::File { .. }
-                | ProcfsInodeData::NamespaceFile { .. }
-                | ProcfsInodeData::FdSymlink { .. }
-                | ProcfsInodeData::PidLink { .. }
-                | ProcfsInodeData::SelfLink
-                | ProcfsInodeData::FixedLink(_)
-                | ProcfsInodeData::FdinfoFile { .. }
-                | ProcfsInodeData::PidFile { .. }
-                | ProcfsInodeData::PidRw { .. }
-                | ProcfsInodeData::NetFile { .. }
-                | ProcfsInodeData::Sysctl { .. } => return Err(KernelError::NotDirectory),
-            })
-        })
-        .ok_or(KernelError::Io)??;
+        let kind = match inode.data::<ProcfsInodeData>().ok_or(KernelError::Io)? {
+            ProcfsInodeData::Directory { children } => {
+                let Some(map) = children.lock().clone() else {
+                    return Err(KernelError::Io);
+                };
+                Dir::Static(map)
+            }
+            ProcfsInodeData::PidDirectory { pid, .. } => Dir::Pid(pid.clone()),
+            ProcfsInodeData::PidNsDirectory { pid } => Dir::Ns(pid.clone()),
+            ProcfsInodeData::PidFdDirectory { pid } => Dir::Fd(pid.clone()),
+            ProcfsInodeData::PidTaskDirectory { pid } => Dir::Task(pid.clone()),
+            ProcfsInodeData::PidFdinfoDirectory { pid } => Dir::Fdinfo(pid.clone()),
+            ProcfsInodeData::PidNetDirectory { pid } => Dir::Net(pid.clone()),
+            ProcfsInodeData::SysctlDir { dir, net, sel } => {
+                Dir::Sysctl(dir, net.clone(), sel.clone())
+            }
+            ProcfsInodeData::File { .. }
+            | ProcfsInodeData::NamespaceFile { .. }
+            | ProcfsInodeData::FdSymlink { .. }
+            | ProcfsInodeData::PidLink { .. }
+            | ProcfsInodeData::SelfLink { .. }
+            | ProcfsInodeData::FixedLink(_)
+            | ProcfsInodeData::FdinfoFile { .. }
+            | ProcfsInodeData::PidFile { .. }
+            | ProcfsInodeData::PidRw { .. }
+            | ProcfsInodeData::NetFile { .. }
+            | ProcfsInodeData::Sysctl { .. } => return Err(KernelError::NotDirectory),
+        };
 
         // A reaped task's directory lists nothing, not even "." (Linux
         // proc_pident_readdir: ENOENT)

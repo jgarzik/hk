@@ -8,14 +8,14 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef, LookupBits, d_find_alias_by};
 use crate::fs::exportfs::{Encoded, ExportOps};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
 use crate::fs::inode::{
-    AsAny, DevId, Found, Inode, InodeAttr, InodeData, InodeMode, InodeOps, InodeRef, TimeUpdate,
-    Timespec, generic_fillattr, generic_update_time, setattr_copy_times,
+    DevId, Found, Inode, InodeAttr, InodeMode, InodeOps, InodeRef, TimeUpdate, Timespec,
+    generic_fillattr, generic_update_time, setattr_copy_times,
 };
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::pageio::buffer::{self, BufferHead, MappingMetadataBhs};
@@ -87,12 +87,6 @@ unsafe impl Send for ModuleSbData {}
 // SAFETY: see above.
 unsafe impl Sync for ModuleSbData {}
 
-impl AsAny for ModuleSbData {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
 impl SuperBlockData for ModuleSbData {}
 
 impl ModuleSbData {
@@ -118,69 +112,68 @@ impl Drop for ModuleSbData {
     }
 }
 
-/// Per-inode private data wrapper holding a module's opaque pointer + drop fn.
+/// Per-inode private data wrapper holding a module's opaque pointer + drop fn
+/// and optional `MappingMetadataBhs` for dirty metadata buffer tracking
+/// (`fsync` / `evict_inode`), stored once in `Inode::data`.
+///
+/// The module's opaque pointer is released synchronously in `evict_inode` (via
+/// `drop_ptr`, while the owning `.ko` module is still pinned), while `mmb`
+/// stays alive until `Inode`'s RCU callback (`i_callback`) drops this struct a
+/// grace period after `mmb_invalidate`.
 pub(crate) struct ModuleInodeData {
-    ptr: *mut c_void,
+    ptr: AtomicPtr<c_void>,
     drop_fn: Option<extern "C" fn(*mut c_void)>,
+    mmb: Option<MappingMetadataBhs>,
 }
 
-// SAFETY: module private inode data follows the kernel's `InodeData` thread-safety rules.
+// SAFETY: module private inode data pointer is shared across threads under the
+// module's own synchronization; `mmb` is `Send + Sync`.
 unsafe impl Send for ModuleInodeData {}
 // SAFETY: see above.
 unsafe impl Sync for ModuleInodeData {}
 
-impl AsAny for ModuleInodeData {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl InodeData for ModuleInodeData {}
-
 impl ModuleInodeData {
-    pub(crate) fn new(ptr: *mut c_void, drop_fn: Option<extern "C" fn(*mut c_void)>) -> Self {
-        Self { ptr, drop_fn }
+    pub(crate) fn new(
+        ptr: *mut c_void,
+        drop_fn: Option<extern "C" fn(*mut c_void)>,
+        mmb: Option<MappingMetadataBhs>,
+    ) -> Self {
+        Self {
+            ptr: AtomicPtr::new(ptr),
+            drop_fn,
+            mmb,
+        }
     }
 
-    pub(crate) fn set(&mut self, ptr: *mut c_void, drop_fn: Option<extern "C" fn(*mut c_void)>) {
-        self.ptr = ptr;
-        self.drop_fn = drop_fn;
+    pub(crate) fn set_ptr(&self, ptr: *mut c_void) {
+        self.ptr.store(ptr, Ordering::Release);
     }
 
     pub(crate) fn ptr(&self) -> *mut c_void {
-        self.ptr
+        self.ptr.load(Ordering::Acquire)
+    }
+
+    /// Invoke `drop_fn` once if a non-null module pointer is attached, clearing
+    /// the slot atomically so `Drop` will not double-free it.
+    pub(crate) fn drop_ptr(&self) {
+        let p = self.ptr.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !p.is_null()
+            && let Some(f) = self.drop_fn
+        {
+            f(p);
+        }
     }
 }
 
 impl Drop for ModuleInodeData {
     fn drop(&mut self) {
-        if !self.ptr.is_null()
-            && let Some(f) = self.drop_fn
-        {
-            f(self.ptr);
+        self.drop_ptr();
+        if let Some(ref mmb) = self.mmb {
+            // SAFETY: either dropped from `Inode`'s RCU callback a grace period
+            // after `evict_inode` invalidated `mmb`, or dropped immediately on
+            // `hk_inode_new` OOM before any buffer was ever attached (`used == false`).
+            unsafe { mmb.rcu_passed() };
         }
-    }
-}
-
-/// Per-inode RCU-freed data carrying `MappingMetadataBhs` for dirty metadata
-/// buffer tracking (`fsync` / `evict_inode`), freed a grace period after eviction.
-pub(crate) struct ModuleInodeRcu {
-    pub(crate) mmb: MappingMetadataBhs,
-}
-
-impl AsAny for ModuleInodeRcu {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl InodeData for ModuleInodeRcu {}
-
-impl Drop for ModuleInodeRcu {
-    fn drop(&mut self) {
-        // SAFETY: dropped only from `Inode`'s RCU callback a grace period after
-        // eviction invalidated the metadata buffer list.
-        unsafe { self.mmb.rcu_passed() };
     }
 }
 
@@ -189,11 +182,11 @@ pub(crate) fn with_inode_mmb<R>(
     inode: &Inode,
     f: impl FnOnce(&MappingMetadataBhs) -> R,
 ) -> Result<R, KernelError> {
-    let r = inode
-        .private_rcu()
-        .and_then(|p| p.as_any().downcast_ref::<ModuleInodeRcu>())
+    let mmb = inode
+        .data::<ModuleInodeData>()
+        .and_then(|d| d.mmb.as_ref())
         .ok_or(KernelError::Io)?;
-    Ok(f(&r.mmb))
+    Ok(f(mmb))
 }
 
 /// Extract `&ModuleSbData` from a superblock.
@@ -974,7 +967,12 @@ impl InodeOps for ModuleFs {
         if let Some(f) = self.ops.evict_inode {
             f(core::ptr::from_ref(inode).cast::<HkInode>());
         }
-        let _ = with_inode_mmb(inode, buffer::mmb_invalidate);
+        if let Some(d) = inode.data::<ModuleInodeData>() {
+            if let Some(ref mmb) = d.mmb {
+                buffer::mmb_invalidate(mmb);
+            }
+            d.drop_ptr();
+        }
     }
 
     fn getxattr(&self, inode: &Inode, name: &[u8], value: &mut [u8]) -> Result<usize, KernelError> {

@@ -318,6 +318,8 @@ pub(super) fn compare(c: &Dentry, stored: &[u8], name: &[u8]) -> bool {
     let Some(inode) = c.d_inode_rcu(&g) else {
         return false;
     };
-    let net = super::proc_rcu(inode).and_then(|r| r.net);
+    let net = inode
+        .data::<super::ProcfsInodeData>()
+        .and_then(super::ProcfsInodeData::net_id);
     net.is_none_or(|id| id == current_net_id())
 }

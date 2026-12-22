@@ -388,22 +388,11 @@ pub(crate) fn inode_bdev(inode: &Inode) -> Result<Arc<BlockDevice>, KernelError>
 /// The block device whose inode `inode` is (Linux I_BDEV), removed or
 /// not; None for another inode or one whose device is gone
 pub(crate) fn inode_owner(inode: &Inode) -> Option<Arc<BlockDevice>> {
-    let p = inode.get_private()?;
-    p.as_any()
-        .downcast_ref::<BdevOwner>()
-        .and_then(|o| o.0.upgrade())
+    inode.data::<BdevOwner>().and_then(|o| o.0.upgrade())
 }
 
 /// A bdev inode's back reference to its device (set at registration)
 pub struct BdevOwner(pub alloc::sync::Weak<BlockDevice>);
-
-impl crate::fs::inode::InodeData for BdevOwner {}
-
-impl crate::fs::inode::AsAny for BdevOwner {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
 
 /// Block `iblock` of the device is its own block (Linux
 /// blkdev_get_block)

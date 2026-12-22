@@ -44,12 +44,12 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::sync::SpinRwLock;
+use crate::sync::Spinlock;
 
 use crate::fs::KernelError;
 use crate::fs::dentry::Dentry;
 use crate::fs::file::File;
-use crate::fs::inode::{AsAny, Inode, InodeData, InodeMode, InodeOps, InodeRef, Timespec};
+use crate::fs::inode::{Inode, InodeMode, InodeOps, InodeRef, Timespec};
 use crate::fs::iov_iter::IovDest;
 use crate::fs::superblock::{FileSystemType, PROC_SUPER_MAGIC, StatFs, SuperBlock, SuperOps};
 use crate::task::Cred;
@@ -216,12 +216,15 @@ impl NamespaceType {
     }
 }
 
-/// Procfs inode private data
+/// Procfs inode private data, set once before the inode is visible and
+/// freed in `Inode`'s RCU callback (`i_callback`), so both ref-walks
+/// and RCU walks borrow it lock-free via `inode.data::<ProcfsInodeData>()`.
 pub enum ProcfsInodeData {
     /// Directory with static children (built at mount; shared, so a
-    /// readdir walks them with no lock held)
+    /// readdir walks them without holding the spin lock; cleared in
+    /// `evict_inode` so child `InodeRef`s drop in thread context).
     Directory {
-        children: Arc<BTreeMap<String, InodeRef>>,
+        children: Spinlock<Option<Arc<BTreeMap<String, InodeRef>>>>,
     },
     /// File with content generator
     File { generator: ContentGenerator },
@@ -229,8 +232,13 @@ pub enum ProcfsInodeData {
     ///
     /// Children are generated dynamically based on PID. `tid_dir` is true for
     /// `/proc/<pid>/task/<tid>` (Linux `proc_tid_base_operations`, rejected by
-    /// `pidfd_send_signal` with `-EBADF`).
-    PidDirectory { pid: ProcPid, tid_dir: bool },
+    /// `pidfd_send_signal` with `-EBADF`). `opts` caches the mount's options
+    /// for lock-free RCU `hidepid=` permission checks past `destroy_inode`.
+    PidDirectory {
+        pid: ProcPid,
+        tid_dir: bool,
+        opts: Option<Arc<opts::ProcOpts>>,
+    },
     /// Per-PID namespace directory (/proc/<pid>/ns)
     ///
     /// Contains namespace files for setns(2).
@@ -257,8 +265,9 @@ pub enum ProcfsInodeData {
     ///
     /// Symlink to the open file descriptor.
     FdSymlink { pid: ProcPid, fd: i32 },
-    /// /proc/self: symlink to the reader's process directory
-    SelfLink,
+    /// /proc/self: symlink to the reader's process directory (`opts`
+    /// caches the mount's pid namespace for RCU `get_link`).
+    SelfLink { opts: Option<Arc<opts::ProcOpts>> },
     /// A symlink with a fixed target (/proc/mounts -> self/mounts)
     FixedLink(&'static [u8]),
     /// Fdinfo file (/proc/<pid>/fdinfo/<n>)
@@ -314,12 +323,17 @@ impl ProcfsInodeData {
         Self::PidDirectory {
             pid,
             tid_dir: false,
+            opts: None,
         }
     }
 
     /// Create per-TID directory data (`/proc/<pid>/task/<tid>`)
     pub fn new_tid_dir(pid: ProcPid) -> Self {
-        Self::PidDirectory { pid, tid_dir: true }
+        Self::PidDirectory {
+            pid,
+            tid_dir: true,
+            opts: None,
+        }
     }
 
     /// Create per-PID namespace directory data
@@ -357,8 +371,8 @@ impl ProcfsInodeData {
         Self::PidFile { pid, generator }
     }
 
-    /// Get PID for per-PID entries
-    pub fn pid(&self) -> Option<ProcPid> {
+    /// Borrow the PID for per-PID entries (no `Arc::clone`, RCU-safe)
+    pub fn pid_ref(&self) -> Option<&ProcPid> {
         match self {
             Self::PidDirectory { pid, .. }
             | Self::PidNsDirectory { pid }
@@ -371,30 +385,28 @@ impl ProcfsInodeData {
             | Self::FdinfoFile { pid, .. }
             | Self::PidFile { pid, .. }
             | Self::PidRw { pid, .. }
-            | Self::PidLink { pid, .. } => Some(pid.clone()),
+            | Self::PidLink { pid, .. } => Some(pid),
+            _ => None,
+        }
+    }
+
+    /// Borrow the task under an RCU read guard (Linux pid_task under rcu_read_lock)
+    fn task_rcu<'g>(
+        &'g self,
+        g: &'g crate::sync::rcu::RcuReadGuard,
+    ) -> Option<&'g crate::task::Task> {
+        self.pid_ref()?.0.task(g)
+    }
+
+    /// Network namespace id for a `/proc/sys/net` entry (Linux `proc_sys_compare`)
+    pub(super) fn net_id(&self) -> Option<u64> {
+        match self {
+            Self::Sysctl { ctl } => ctl.net_id(),
+            Self::SysctlDir { net, .. } => net.as_ref().map(|n| n.id),
             _ => None,
         }
     }
 }
-
-impl AsAny for ProcfsInodeData {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl InodeData for ProcfsInodeData {}
-
-/// Wrapper to allow interior mutability for procfs data
-pub struct ProcfsInodeWrapper(pub SpinRwLock<ProcfsInodeData>);
-
-impl AsAny for ProcfsInodeWrapper {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl InodeData for ProcfsInodeWrapper {}
 
 /// Procfs inode operations
 pub struct ProcfsInodeOps;
@@ -403,38 +415,20 @@ impl InodeOps for ProcfsInodeOps {
     /// Targets of /proc/self and /proc/<pid>/fd/<n> (Linux
     /// proc_self_get_link, proc_fd_link + d_path/d_dname)
     fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
-        // What the link is, copied out: a target may sleep (exe takes
-        // exec_update_lock) or allocate, so none is made under the inode
-        // data's spinning read lock
-        enum Link {
-            Pid(ProcPid, PidLinkKind),
-            Me,
-            Fixed(&'static [u8]),
-            Fd(ProcPid, i32),
-            Ns(ProcPid, NamespaceType),
-        }
-        let l = with_data(inode, |d| match d {
-            ProcfsInodeData::PidLink { pid, target } => Ok(Link::Pid(pid.clone(), *target)),
-            ProcfsInodeData::SelfLink => Ok(Link::Me),
-            ProcfsInodeData::FixedLink(t) => Ok(Link::Fixed(t)),
-            ProcfsInodeData::FdSymlink { pid, fd } => Ok(Link::Fd(pid.clone(), *fd)),
-            ProcfsInodeData::NamespaceFile { pid, ns_type } => Ok(Link::Ns(pid.clone(), *ns_type)),
-            _ => Err(KernelError::InvalidArgument),
-        })
-        .ok_or(KernelError::Io)??;
-        match l {
+        match inode.data::<ProcfsInodeData>().ok_or(KernelError::Io)? {
             // EACCES once the task is gone (Linux proc_fd_access_allowed)
-            Link::Pid(pid, target) => {
-                let p = pid_link_path(&pid.task().ok_or(KernelError::PermissionDenied)?, target)?;
+            ProcfsInodeData::PidLink { pid, target } => {
+                let p = pid_link_path(&pid.task().ok_or(KernelError::PermissionDenied)?, *target)?;
                 crate::fs::dentry::d_path_link(&p)
             }
-            Link::Me => self_link(inode),
-            Link::Fixed(t) => Ok(t.to_vec()),
-            Link::Fd(pid, fd) => fd_link(&pid, fd),
-            Link::Ns(pid, ns_type) => {
-                let ns = task_ns(&pid, ns_type)?;
+            ProcfsInodeData::SelfLink { .. } => self_link(inode),
+            ProcfsInodeData::FixedLink(t) => Ok(t.to_vec()),
+            ProcfsInodeData::FdSymlink { pid, fd } => fd_link(pid, *fd),
+            ProcfsInodeData::NamespaceFile { pid, ns_type } => {
+                let ns = task_ns(pid, *ns_type)?;
                 Ok(alloc::format!("{}:[{}]", ns.name(), ns.inum()).into_bytes())
             }
+            _ => Err(KernelError::InvalidArgument),
         }
     }
 
@@ -444,37 +438,29 @@ impl InodeOps for ProcfsInodeOps {
     /// /proc/self and the fixed links are text
     fn get_link(&self, inode: &Inode, rcu: bool) -> Result<crate::fs::inode::Link, KernelError> {
         use crate::fs::inode::Link;
+        let data = inode.data::<ProcfsInodeData>();
         // /proc/self in RCU mode (Linux proc_self_get_link, GFP_ATOMIC);
         // the magic links are ECHILD there (proc_pid_get_link,
         // proc_ns_get_link)
         if rcu {
-            return match proc_rcu(inode) {
-                Some(r) if r.kind == RcuKind::SelfLink => self_link_rcu(r).map(Link::Text),
+            return match data {
+                Some(ProcfsInodeData::SelfLink { opts }) => {
+                    self_link_rcu(opts.as_deref()).map(Link::Text)
+                }
                 _ => Err(KernelError::NoChild),
             };
         }
-        enum J {
-            Fd(ProcPid, i32),
-            Pid(ProcPid, PidLinkKind),
-            Ns(ProcPid, NamespaceType),
-            Text,
-        }
         let symlink = inode.mode().is_symlink();
-        let j = with_data(inode, |d| match d {
-            ProcfsInodeData::FdSymlink { pid, fd } => J::Fd(pid.clone(), *fd),
-            ProcfsInodeData::PidLink { pid, target } => J::Pid(pid.clone(), *target),
-            ProcfsInodeData::NamespaceFile { pid, ns_type } if symlink => {
-                J::Ns(pid.clone(), *ns_type)
+        match data.ok_or(KernelError::Io)? {
+            ProcfsInodeData::FdSymlink { pid, fd } => Ok(Link::Jump(fd_jump(pid, *fd)?)),
+            ProcfsInodeData::PidLink { pid, target } => {
+                Ok(Link::Jump(pid_link_path(&link_task(pid)?, *target)?))
             }
-            _ => J::Text,
-        })
-        .ok_or(KernelError::Io)?;
-        Ok(Link::Jump(match j {
-            J::Fd(pid, fd) => fd_jump(&pid, fd)?,
-            J::Pid(pid, k) => pid_link_path(&link_task(&pid)?, k)?,
-            J::Ns(pid, ns_type) => ns_file(pid, ns_type)?,
-            J::Text => return Ok(Link::Text(self.readlink(inode)?)),
-        }))
+            ProcfsInodeData::NamespaceFile { pid, ns_type } if symlink => {
+                Ok(Link::Jump(ns_file(pid.clone(), *ns_type)?))
+            }
+            _ => Ok(Link::Text(self.readlink(inode)?)),
+        }
     }
 
     /// Linux proc_pid_getattr: a process hidepid=invisible hides is
@@ -496,8 +482,7 @@ impl InodeOps for ProcfsInodeOps {
     /// files (proc_sys_permission: never executable, then sysctl_perm:
     /// no capability override of the mode)
     fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
-        // An RCU walk reads what the inode keeps for it (`private`
-        // goes with the teardown)
+        // An RCU walk reads `Inode::data` directly without touching `Inode.sb`
         if mask & crate::fs::dac::MAY_NOT_BLOCK != 0 {
             return permission_rcu(inode, cred, mask);
         }
@@ -557,121 +542,30 @@ impl InodeOps for ProcfsInodeOps {
         }
         Ok(())
     }
-}
 
-/// What an RCU walk reads of a procfs inode (Linux proc_inode's pid
-/// and sysctl entry, the dentry operations picked at instantiate, and
-/// i_sb's proc_fs_info): fixed at creation, released a grace period
-/// after the inode's teardown (`Inode::private_rcu`; Linux
-/// proc_free_inode's put_pid), so its drop (a `Pid`'s, the options')
-/// is fit for an RCU callback
-pub struct ProcRcu {
-    pid: Option<ProcPid>,
-    kind: RcuKind,
-    /// A /proc/sys entry's permission data
-    ctl: Option<crate::sysctl::Perm>,
-    /// The id of the network namespace a /proc/sys/net entry is of
-    /// (Linux its header's set: proc_sys_compare)
-    net: Option<u64>,
-    /// The superblock's options
-    opts: Option<Arc<opts::ProcOpts>>,
-}
-
-impl AsAny for ProcRcu {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl InodeData for ProcRcu {}
-
-/// How a procfs inode answers an RCU walk (Linux its d_op and i_op)
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RcuKind {
-    /// A static entry (a PDE: proc_misc_d_revalidate, ECHILD), or a
-    /// directory with no special permission
-    Static,
-    /// /proc/self (no d_op; proc_self_get_link works in RCU mode)
-    SelfLink,
-    /// An entry of a process (pid_dentry_operations: pid_revalidate)
-    Pid,
-    /// /proc/<pid> and task/<tid> (proc_pid_permission)
-    PidDir,
-    /// fd/ (proc_fd_permission)
-    FdDir,
-    /// fdinfo/ (proc_fdinfo_permission)
-    FdinfoDir,
-    /// A per-process file, whose owner follows the task
-    PidFile,
-    /// fd/<n> (tid_fd_revalidate: ECHILD)
-    Fd,
-    /// fdinfo/<n> (tid_fd_revalidate: ECHILD; proc_fdinfo_permission)
-    FdinfoFile,
-    /// /proc/sys (proc_sys_revalidate: ECHILD; proc_sys_permission)
-    Sysctl,
-    /// /proc/<pid>/net/* (proc_net_d_revalidate: always stale)
-    Net,
-}
-
-impl ProcRcu {
-    fn of(d: &ProcfsInodeData, opts: Option<Arc<opts::ProcOpts>>) -> Self {
-        use ProcfsInodeData as D;
-        let kind = match d {
-            D::Directory { .. } | D::File { .. } | D::FixedLink(_) => RcuKind::Static,
-            D::SelfLink => RcuKind::SelfLink,
-            D::PidDirectory { .. } => RcuKind::PidDir,
-            D::PidFdDirectory { .. } => RcuKind::FdDir,
-            D::PidFdinfoDirectory { .. } => RcuKind::FdinfoDir,
-            D::PidFile { .. } | D::PidRw { .. } => RcuKind::PidFile,
-            D::FdSymlink { .. } => RcuKind::Fd,
-            D::FdinfoFile { .. } => RcuKind::FdinfoFile,
-            D::Sysctl { .. } | D::SysctlDir { .. } => RcuKind::Sysctl,
-            D::NetFile { .. } => RcuKind::Net,
-            D::PidNsDirectory { .. }
-            | D::NamespaceFile { .. }
-            | D::PidTaskDirectory { .. }
-            | D::PidLink { .. }
-            | D::PidNetDirectory { .. } => RcuKind::Pid,
-        };
-        let net = match d {
-            D::Sysctl { ctl } => ctl.net_id(),
-            D::SysctlDir { net, .. } => net.as_ref().map(|n| n.id),
-            _ => None,
-        };
-        Self {
-            pid: d.pid(),
-            kind,
-            ctl: sysctl_perm(d),
-            net,
-            opts,
+    /// Release static directory children synchronously in thread context so
+    /// child `InodeRef`s never drop inside `Inode`'s RCU callback.
+    fn evict_inode(&self, inode: &Inode) {
+        if let Some(ProcfsInodeData::Directory { children }) = inode.data::<ProcfsInodeData>() {
+            let old = children.lock().take();
+            drop(old);
         }
     }
-
-    /// The superblock's options
-    fn opts(&self) -> Option<&opts::ProcOpts> {
-        self.opts.as_deref()
-    }
-
-    /// The task, borrowed for `g` (Linux pid_task under rcu_read_lock)
-    fn task<'g>(&'g self, g: &'g crate::sync::rcu::RcuReadGuard) -> Option<&'g crate::task::Task> {
-        self.pid.as_ref()?.0.task(g)
-    }
 }
 
-/// A new procfs inode's data, and what an RCU walk reads of it, before
-/// the inode is visible
-fn set_data(inode: &InodeRef, data: ProcfsInodeData) -> Result<(), KernelError> {
-    let opts = inode
-        .superblock()
-        .and_then(|sb| sb.fs_info::<opts::ProcOpts>());
-    inode.set_private_rcu(try_arc(ProcRcu::of(&data, opts))?);
-    inode.set_private(try_arc(ProcfsInodeWrapper(SpinRwLock::new(data)))?);
-    Ok(())
-}
-
-/// The RCU-readable data of a procfs inode
-fn proc_rcu(inode: &Inode) -> Option<&ProcRcu> {
-    inode.private_rcu()?.as_any().downcast_ref::<ProcRcu>()
+/// Attach a new procfs inode's data before the inode is visible, caching the
+/// mount's `ProcOpts` on variants that read it in RCU walks (`SelfLink`,
+/// `PidDirectory`) past `destroy_inode`.
+fn set_data(inode: &InodeRef, mut data: ProcfsInodeData) -> Result<(), KernelError> {
+    match &mut data {
+        ProcfsInodeData::SelfLink { opts } | ProcfsInodeData::PidDirectory { opts, .. } => {
+            *opts = inode
+                .superblock()
+                .and_then(|sb| sb.fs_info::<opts::ProcOpts>());
+        }
+        _ => {}
+    }
+    inode.set_data(data)
 }
 
 /// [`proc_revalidate`] under LOOKUP_RCU (Linux pid_revalidate:
@@ -679,16 +573,30 @@ fn proc_rcu(inode: &Inode) -> Option<&ProcRcu> {
 /// proc_sys_revalidate and proc_misc_d_revalidate are ECHILD;
 /// proc_net_d_revalidate is always stale)
 fn revalidate_rcu(inode: &Inode) -> Result<bool, KernelError> {
-    let r = proc_rcu(inode).ok_or(KernelError::NoChild)?;
-    match r.kind {
-        RcuKind::Static | RcuKind::Fd | RcuKind::FdinfoFile | RcuKind::Sysctl => {
-            Err(KernelError::NoChild)
-        }
-        RcuKind::SelfLink => Ok(true),
-        RcuKind::Net => Ok(false),
-        RcuKind::Pid | RcuKind::PidDir | RcuKind::FdDir | RcuKind::FdinfoDir | RcuKind::PidFile => {
+    use ProcfsInodeData as D;
+    let d = inode.data::<D>().ok_or(KernelError::NoChild)?;
+    match d {
+        D::Directory { .. }
+        | D::File { .. }
+        | D::FixedLink(_)
+        | D::FdSymlink { .. }
+        | D::FdinfoFile { .. }
+        | D::Sysctl { .. }
+        | D::SysctlDir { .. } => Err(KernelError::NoChild),
+        D::SelfLink { .. } => Ok(true),
+        D::NetFile { .. } => Ok(false),
+        D::PidDirectory { .. }
+        | D::PidNsDirectory { .. }
+        | D::NamespaceFile { .. }
+        | D::PidTaskDirectory { .. }
+        | D::PidFdDirectory { .. }
+        | D::PidFdinfoDirectory { .. }
+        | D::PidFile { .. }
+        | D::PidLink { .. }
+        | D::PidRw { .. }
+        | D::PidNetDirectory { .. } => {
             let g = crate::sync::rcu::read_lock();
-            let Some(t) = r.task(&g) else {
+            let Some(t) = d.task_rcu(&g) else {
                 return Ok(false);
             };
             let (uid, gid) = task_dump_owner(t, inode.mode());
@@ -700,37 +608,38 @@ fn revalidate_rcu(inode: &Inode) -> Result<bool, KernelError> {
 }
 
 /// [`InodeOps::permission`] with MAY_NOT_BLOCK: what ref mode checks,
-/// from the RCU-readable data (Linux proc_pid_permission,
+/// directly from `Inode::data::<ProcfsInodeData>()` (Linux proc_pid_permission,
 /// proc_fd_permission and proc_sys_permission run there too)
 fn permission_rcu(inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
-    let r = proc_rcu(inode).ok_or(KernelError::NoChild)?;
+    use ProcfsInodeData as D;
+    let d = inode.data::<D>().ok_or(KernelError::NoChild)?;
     let g = crate::sync::rcu::read_lock();
-    let t = r.task(&g);
-    match (r.kind, t) {
-        (RcuKind::PidDir | RcuKind::FdinfoDir | RcuKind::FdinfoFile, None) => {
+    let t = d.task_rcu(&g);
+    match (d, t) {
+        (D::PidDirectory { .. } | D::PidFdinfoDirectory { .. } | D::FdinfoFile { .. }, None) => {
             return Err(KernelError::NoProcess);
         }
-        (RcuKind::PidDir, Some(t)) => {
-            let o = r.opts().ok_or(KernelError::NoChild)?;
+        (D::PidDirectory { opts, .. }, Some(t)) => {
+            let o = opts.as_deref().ok_or(KernelError::NoChild)?;
             o.pid_permission(t)?;
         }
-        (RcuKind::FdDir, t) => {
+        (D::PidFdDirectory { .. }, t) => {
             let same = t.is_some_and(crate::task::ptrace::same_thread_group);
             drop(g);
             return proc_fd_permission(inode, cred, mask, same);
         }
-        (RcuKind::FdinfoDir | RcuKind::FdinfoFile, Some(t))
+        (D::PidFdinfoDirectory { .. } | D::FdinfoFile { .. }, Some(t))
             if !crate::task::ptrace::may_access_task(t, true) =>
         {
             return Err(KernelError::PermissionDenied);
         }
-        (RcuKind::PidFile, Some(t)) => {
+        (D::PidFile { .. } | D::PidRw { .. }, Some(t)) => {
             let (uid, gid) = task_dump_owner(t, inode.mode());
             inode.set_uid(uid);
             inode.set_gid(gid);
         }
-        (RcuKind::Sysctl, _) => {
-            let p = r.ctl.ok_or(KernelError::NoChild)?;
+        (D::Sysctl { .. } | D::SysctlDir { .. }, _) => {
+            let p = sysctl_perm(d).ok_or(KernelError::NoChild)?;
             drop(g);
             return sysctl_permission(inode, p, cred, mask);
         }
@@ -751,15 +660,15 @@ enum Perm {
 }
 
 /// Which of [`Perm`] `inode` has, and its process
-fn pid_perm(inode: &Inode) -> Option<(Perm, ProcPid)> {
-    with_data(inode, |d| match d {
-        ProcfsInodeData::PidDirectory { pid, .. } => Some((Perm::PidDir, pid.clone())),
-        ProcfsInodeData::PidFdDirectory { pid } => Some((Perm::FdDir, pid.clone())),
+fn pid_perm(inode: &Inode) -> Option<(Perm, &ProcPid)> {
+    match inode.data::<ProcfsInodeData>()? {
+        ProcfsInodeData::PidDirectory { pid, .. } => Some((Perm::PidDir, pid)),
+        ProcfsInodeData::PidFdDirectory { pid } => Some((Perm::FdDir, pid)),
         ProcfsInodeData::PidFdinfoDirectory { pid } | ProcfsInodeData::FdinfoFile { pid, .. } => {
-            Some((Perm::Fdinfo, pid.clone()))
+            Some((Perm::Fdinfo, pid))
         }
         _ => None,
-    })?
+    }
 }
 
 /// fd/ (Linux proc_fd_permission): the generic check, else a thread of
@@ -779,25 +688,28 @@ fn proc_fd_permission(
 
 /// [`proc_revalidate`] of a procfs inode in ref mode
 fn revalidate_ref(inode: &Inode) -> bool {
+    let Some(d) = inode.data::<ProcfsInodeData>() else {
+        return true;
+    };
     // A /proc/<pid>/net file is looked up afresh by every walk, so
     // it follows the task's namespace (Linux proc_net_d_revalidate)
-    if with_data(inode, |d| matches!(d, ProcfsInodeData::NetFile { .. })).unwrap_or(false) {
+    if matches!(d, ProcfsInodeData::NetFile { .. }) {
         return false;
     }
     // A /proc/sys/net entry of a namespace that is going is invalid
     // (Linux proc_sys_revalidate: !unregistering)
-    if with_data(inode, sysctl_unregistering).unwrap_or(false) {
+    if sysctl_unregistering(d) {
         return false;
     }
-    let fd_of = |d: &ProcfsInodeData| match d {
-        ProcfsInodeData::FdSymlink { fd, .. } | ProcfsInodeData::FdinfoFile { fd, .. } => Some(*fd),
-        _ => None,
-    };
-    let Some((Some(p), fd)) = with_data(inode, |d| (d.pid(), fd_of(d))) else {
+    let Some(p) = d.pid_ref() else {
         return true;
     };
     let Some(t) = p.task() else {
         return false;
+    };
+    let fd = match d {
+        ProcfsInodeData::FdSymlink { fd, .. } | ProcfsInodeData::FdinfoFile { fd, .. } => Some(*fd),
+        _ => None,
     };
     if let Some(fd) = fd {
         let Some(file) = task_files(&t).and_then(|f| f.lock().get(crate::task::Fd::from_raw(fd)))
@@ -812,22 +724,14 @@ fn revalidate_ref(inode: &Inode) -> bool {
     true
 }
 
-/// `f` on the inode's procfs data under its read lock (copy out what
-/// the caller acts on: nothing that sleeps or allocates runs under it);
-/// None for an inode without procfs data
-pub(crate) fn with_data<T>(inode: &Inode, f: impl FnOnce(&ProcfsInodeData) -> T) -> Option<T> {
-    let p = inode.get_private()?;
-    let w = p.as_ref().as_any().downcast_ref::<ProcfsInodeWrapper>()?;
-    let d = w.0.read();
-    Some(f(&d))
-}
-
 /// The owner of a per-process inode follows the task's identity and
 /// dumpability (Linux pid_update_inode, task_dump_owner)
 fn pid_update_inode(inode: &Inode) {
-    // Copied out: dump_owner takes TASKLIST, never under the data's lock
-    let p = with_data(inode, ProcfsInodeData::pid).flatten();
-    if let Some(t) = p.and_then(|p| p.task()) {
+    if let Some(t) = inode
+        .data::<ProcfsInodeData>()
+        .and_then(ProcfsInodeData::pid_ref)
+        .and_then(ProcPid::task)
+    {
         let (uid, gid) = task_dump_owner(&t, inode.mode());
         inode.set_uid(uid);
         inode.set_gid(gid);
@@ -839,55 +743,13 @@ fn proc_lookup(dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
     // Every /proc name is text: anything else names nothing
     let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
 
-    // What the directory is, copied out: lookups allocate inodes and
-    // take TASKLIST, so none runs under the inode data's spin lock
-    enum Dir {
-        Static(Option<InodeRef>, bool),
-        Pid(ProcPid),
-        Ns(ProcPid),
-        Fd(ProcPid),
-        Task(ProcPid),
-        Fdinfo(ProcPid),
-        Net(ProcPid),
-        Sysctl(
-            &'static str,
-            Option<proc_sysctl::NetDir>,
-            Option<crate::net::sysctl::Sel>,
-        ),
-    }
-    let kind = with_data(dir, |d| -> Result<_, KernelError> {
-        Ok(match d {
-            // A static child, and whether this is the root (it has
-            // "version")
-            ProcfsInodeData::Directory { children } => Dir::Static(
-                children.get(name).cloned(),
-                children.contains_key("version"),
-            ),
-            ProcfsInodeData::PidDirectory { pid, .. } => Dir::Pid(pid.clone()),
-            ProcfsInodeData::PidNsDirectory { pid } => Dir::Ns(pid.clone()),
-            ProcfsInodeData::PidFdDirectory { pid } => Dir::Fd(pid.clone()),
-            ProcfsInodeData::PidTaskDirectory { pid } => Dir::Task(pid.clone()),
-            ProcfsInodeData::PidFdinfoDirectory { pid } => Dir::Fdinfo(pid.clone()),
-            ProcfsInodeData::PidNetDirectory { pid } => Dir::Net(pid.clone()),
-            ProcfsInodeData::SysctlDir { dir, net, sel } => {
-                Dir::Sysctl(dir, net.clone(), sel.clone())
-            }
-            ProcfsInodeData::File { .. }
-            | ProcfsInodeData::NamespaceFile { .. }
-            | ProcfsInodeData::FdSymlink { .. }
-            | ProcfsInodeData::PidLink { .. }
-            | ProcfsInodeData::SelfLink
-            | ProcfsInodeData::FixedLink(_)
-            | ProcfsInodeData::FdinfoFile { .. }
-            | ProcfsInodeData::PidFile { .. }
-            | ProcfsInodeData::PidRw { .. }
-            | ProcfsInodeData::NetFile { .. }
-            | ProcfsInodeData::Sysctl { .. } => return Err(KernelError::NotDirectory),
-        })
-    })
-    .ok_or(KernelError::Io)??;
-    match kind {
-        Dir::Static(child, root) => {
+    match dir.data::<ProcfsInodeData>().ok_or(KernelError::Io)? {
+        // A static child, and whether this is the root (it has "version")
+        ProcfsInodeData::Directory { children } => {
+            let (child, root) = match children.lock().as_ref() {
+                Some(map) => (map.get(name).cloned(), map.contains_key("version")),
+                None => (None, false),
+            };
             // subset=pid: the root has only "self" and the processes
             let pidonly = root && opts::with(dir, |o| o.pidonly()).unwrap_or(false);
             // First check static children
@@ -916,13 +778,13 @@ fn proc_lookup(dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
 
             Err(KernelError::NotFound)
         }
-        Dir::Pid(p) => lookup_pid_entry(dir, &p, name),
-        Dir::Ns(p) => lookup_pid_ns_entry(dir, &p, name),
-        Dir::Fd(p) => lookup_pid_fd_entry(dir, &p, name),
-        Dir::Task(p) => {
+        ProcfsInodeData::PidDirectory { pid, .. } => lookup_pid_entry(dir, pid, name),
+        ProcfsInodeData::PidNsDirectory { pid } => lookup_pid_ns_entry(dir, pid, name),
+        ProcfsInodeData::PidFdDirectory { pid } => lookup_pid_fd_entry(dir, pid, name),
+        ProcfsInodeData::PidTaskDirectory { pid } => {
             // A thread of the process by its number in the mount's
             // namespace (Linux proc_task_lookup)
-            let t = p.task().ok_or(KernelError::NotFound)?;
+            let t = pid.task().ok_or(KernelError::NotFound)?;
             let nr: u32 = name.parse().map_err(|_| KernelError::NotFound)?;
             let ns = opts::pid_ns(dir);
             // The thread's own struct pid: its directory describes
@@ -941,11 +803,24 @@ fn proc_lookup(dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
                 ProcfsInodeData::new_tid_dir(tp),
             )
         }
-        Dir::Fdinfo(p) => lookup_pid_fdinfo_entry(dir, &p, name),
-        Dir::Net(p) => proc_net::lookup(dir, &p, name),
-        Dir::Sysctl(path, net, sel) => {
-            proc_sysctl::lookup(dir, path, net.as_ref(), sel.as_ref(), name)
-        }
+        ProcfsInodeData::PidFdinfoDirectory { pid } => lookup_pid_fdinfo_entry(dir, pid, name),
+        ProcfsInodeData::PidNetDirectory { pid } => proc_net::lookup(dir, pid, name),
+        ProcfsInodeData::SysctlDir {
+            dir: path,
+            net,
+            sel,
+        } => proc_sysctl::lookup(dir, path, net.as_ref(), sel.as_ref(), name),
+        ProcfsInodeData::File { .. }
+        | ProcfsInodeData::NamespaceFile { .. }
+        | ProcfsInodeData::FdSymlink { .. }
+        | ProcfsInodeData::PidLink { .. }
+        | ProcfsInodeData::SelfLink { .. }
+        | ProcfsInodeData::FixedLink(_)
+        | ProcfsInodeData::FdinfoFile { .. }
+        | ProcfsInodeData::PidFile { .. }
+        | ProcfsInodeData::PidRw { .. }
+        | ProcfsInodeData::NetFile { .. }
+        | ProcfsInodeData::Sysctl { .. } => Err(KernelError::NotDirectory),
     }
 }
 
@@ -976,11 +851,10 @@ impl SuperOps for ProcfsSuperOps {
 
 /// The process of a /proc/<pid> or /proc/<pid>/task/<tid> directory
 fn pid_dir_pid(inode: &Inode) -> Option<TaskRef> {
-    let pid = with_data(inode, |d| match d {
-        ProcfsInodeData::PidDirectory { pid, .. } => Some(pid.clone()),
+    match inode.data::<ProcfsInodeData>()? {
+        ProcfsInodeData::PidDirectory { pid, .. } => pid.task(),
         _ => None,
-    })??;
-    pid.task()
+    }
 }
 
 /// The `struct pid` of a `/proc/<pid>` directory fd (Linux
@@ -989,13 +863,14 @@ fn pid_dir_pid(inode: &Inode) -> Option<TaskRef> {
 /// `file->f_op != &proc_tgid_base_operations` check.
 pub fn tgid_pidfd_to_pid(file: &File) -> Option<Arc<crate::task::pid::Pid>> {
     let inode = file.get_inode()?;
-    with_data(&inode, |d| match d {
+    match inode.data::<ProcfsInodeData>()? {
         ProcfsInodeData::PidDirectory {
             pid,
             tid_dir: false,
+            ..
         } => Some(pid.0.clone()),
         _ => None,
-    })?
+    }
 }
 
 /// `data` from offset `pos` on into `to`
@@ -1178,10 +1053,10 @@ fn gen_stat() -> Vec<u8> {
 
 /// The sysctl behind a /proc/sys inode
 fn sysctl_of(inode: &Inode) -> Option<crate::sysctl::Entry> {
-    with_data(inode, |d| match d {
+    match inode.data::<ProcfsInodeData>()? {
         ProcfsInodeData::Sysctl { ctl } => Some(ctl.clone()),
         _ => None,
-    })?
+    }
 }
 
 /// The permission data of a /proc/sys file or /proc/sys/net directory
@@ -1200,7 +1075,7 @@ fn sysctl_perm(d: &ProcfsInodeData) -> Option<crate::sysctl::Perm> {
 
 /// [`sysctl_perm`] of `inode`
 fn sysctl_perm_of(inode: &Inode) -> Option<crate::sysctl::Perm> {
-    with_data(inode, sysctl_perm)?
+    sysctl_perm(inode.data::<ProcfsInodeData>()?)
 }
 
 /// Linux proc_sys_permission: a /proc/sys file is never executable,
@@ -1315,7 +1190,7 @@ impl DirBuild {
             map.insert(name, d.finish()?);
         }
         let data = ProcfsInodeData::Directory {
-            children: try_arc(map)?,
+            children: Spinlock::new(Some(try_arc(map)?)),
         };
         set_data(&self.inode, data)?;
         Ok(self.inode)
@@ -1453,7 +1328,9 @@ fn proc_d_delete(d: &Dentry) -> bool {
     let Some(inode) = d.get_inode() else {
         return true;
     };
-    with_data(&inode, sysctl_unregistering).unwrap_or(false)
+    inode
+        .data::<ProcfsInodeData>()
+        .is_some_and(sysctl_unregistering)
 }
 
 /// Linux pid_revalidate / tid_fd_revalidate: an entry of a task that

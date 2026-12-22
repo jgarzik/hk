@@ -33,7 +33,6 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use crate::fs::chardev::DevId;
 use crate::sync::completion::Completion;
 use crate::util::error::KernelError;
-use crate::util::kalloc::try_arc;
 
 use super::bio::{Bio, BioEndIo, BioOp, BioRefCb, SECTOR_SHIFT, SECTOR_SIZE, bio_io_error};
 use super::claim::{self, Holder};
@@ -376,9 +375,9 @@ pub(super) fn bdev_add(st: &mut OpenState, bdev: &Arc<BlockDevice>) -> Result<()
     // The device's inode does I/O on this device only (never a later
     // one with the same number)
     bdev.bd_inode
-        .set_private(try_arc(crate::fs::pageio::blkdev_ops::BdevOwner(
-            Arc::downgrade(bdev),
-        ))?);
+        .set_data(crate::fs::pageio::blkdev_ops::BdevOwner(Arc::downgrade(
+            bdev,
+        )))?;
     *slot = Some(bdev.clone());
     crate::fs::icache::insert_inode_hash(&bdev.bd_inode, bdev_hash(bdev.dev));
     Ok(())

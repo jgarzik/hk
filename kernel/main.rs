@@ -89,9 +89,6 @@ use crate::arch::{
 
 use crate::hw::dma::{DirectDmaOps, dma_init};
 
-#[expect(unused_imports)]
-use fs::inode::AsAny; // Trait needed for .as_any() on dyn InodeData
-
 /// Kernel heap: boot arena, then slab (host unit tests use the std
 /// allocator)
 #[cfg_attr(not(test), global_allocator)]

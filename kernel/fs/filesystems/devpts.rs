@@ -28,7 +28,7 @@ use crate::fs::KernelError;
 use crate::fs::chardev::{DevId, major};
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
-use crate::fs::inode::{AsAny, Inode, InodeData, InodeMode, InodeOps, InodeRef};
+use crate::fs::inode::{Inode, InodeMode, InodeOps, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::libfs;
 use crate::fs::mount::MountRef;
@@ -91,20 +91,11 @@ impl SuperBlockData for PtsFsInfo {}
 enum DevptsInode {
     Root,
     Ptmx,
-    Slave {
-        pair: Arc<PtyPair>,
-        /// Strong reference to the slave `Tty` while `/dev/pts/<N>` is live
-        _slave: Arc<crate::tty::Tty>,
-    },
+    /// Slave pty pair and strong reference to the slave `Tty` while
+    /// `/dev/pts/<N>` is live; cleared in `evict_inode` so `PtyPair`
+    /// (which may hold a `Path`) never drops in an RCU callback.
+    Slave(crate::sync::Spinlock<Option<(Arc<PtyPair>, Arc<crate::tty::Tty>)>>),
 }
-
-impl AsAny for DevptsInode {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl InodeData for DevptsInode {}
 
 fn with_fsi<R>(sb: &SuperBlock, f: impl FnOnce(&PtsFsInfo) -> R) -> Option<R> {
     sb.fs_info::<PtsFsInfo>().map(|info| f(&info))
@@ -112,9 +103,8 @@ fn with_fsi<R>(sb: &SuperBlock, f: impl FnOnce(&PtsFsInfo) -> R) -> Option<R> {
 
 /// Return the [`PtyPair`] bound to a devpts slave inode, if this inode is one.
 pub fn inode_pty(inode: &Inode) -> Option<Arc<PtyPair>> {
-    let data = inode.get_private()?;
-    match data.as_any().downcast_ref::<DevptsInode>()? {
-        DevptsInode::Slave { pair, .. } => Some(pair.clone()),
+    match inode.data::<DevptsInode>()? {
+        DevptsInode::Slave(slot) => slot.lock().as_ref().map(|(pair, _)| pair.clone()),
         _ => None,
     }
 }
@@ -226,10 +216,10 @@ pub fn pty_create_node(
             dir.superblock(),
             &DEVPTS_INODE_OPS,
         ))?;
-        inode.set_private(try_arc(DevptsInode::Slave {
-            pair: pair.clone(),
-            _slave: slave.clone(),
-        })?);
+        inode.set_data(DevptsInode::Slave(crate::sync::Spinlock::new(Some((
+            pair.clone(),
+            slave.clone(),
+        )))))?;
         Ok(inode)
     })
 }
@@ -285,6 +275,13 @@ impl InodeOps for DevptsInodeOps {
     /// the dcache, so any lookup miss is `ENOENT`.
     fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
         Err(KernelError::NotFound)
+    }
+
+    fn evict_inode(&self, inode: &Inode) {
+        if let Some(DevptsInode::Slave(slot)) = inode.data::<DevptsInode>() {
+            let refs = slot.lock().take();
+            drop(refs);
+        }
     }
 }
 
@@ -418,7 +415,7 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
         Some(sb),
         &DEVPTS_INODE_OPS,
     ))?;
-    root_inode.set_private(try_arc(DevptsInode::Root)?);
+    root_inode.set_data(DevptsInode::Root)?;
     root_inode.inc_nlink();
     let root = DentryRef::new(Dentry::new_root(root_inode, Arc::downgrade(sb)))?;
     sb.set_root(root.clone());
@@ -434,7 +431,7 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
             dir.superblock(),
             &DEVPTS_INODE_OPS,
         ))?;
-        inode.set_private(try_arc(DevptsInode::Ptmx)?);
+        inode.set_data(DevptsInode::Ptmx)?;
         Ok(inode)
     })?;
 

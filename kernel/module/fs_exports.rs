@@ -15,7 +15,6 @@ use crate::fs::pageio::buffer::{self, MappingMetadataBhs};
 use crate::fs::pageio::fs_writeback;
 use crate::fs::superblock::{SB_DIRSYNC, SB_SYNCHRONOUS, sb_flag_word};
 use crate::mm::cache::filemap;
-use crate::util::kalloc::try_arc;
 
 use super::blk_exports::{inode_ref, sb_ref};
 use super::err_to_i32;
@@ -23,7 +22,7 @@ use super::fs_abi::{
     HkBdev, HkDentry, HkDirCtx, HkFile, HkFsHandle, HkFsOps, HkInode, HkSb, HkTimespec,
 };
 use super::fs_bridge::{
-    ModuleFs, ModuleInodeData, ModuleInodeRcu, hk_ts_from, inode_from_raw, inode_into_raw,
+    ModuleFs, ModuleInodeData, hk_ts_from, inode_from_raw, inode_into_raw,
     mod_get_block_trampoline, mod_sb_data, register_mod_fs, unregister_mod_fs,
 };
 
@@ -292,38 +291,30 @@ pub unsafe extern "C" fn hk_inode_new(
     let Ok(inode) = Inode::alloc(init) else {
         return core::ptr::null_mut();
     };
-    let rcu_arc = if has_mmb {
-        // SAFETY: `ModuleInodeRcu` is stored in `inode`'s RCU private slot and dropped
-        // from `i_callback` a grace period after eviction invalidates the metadata list.
-        let mmb = unsafe { MappingMetadataBhs::new(inode.i_mapping()) };
-        let Ok(r) = try_arc(ModuleInodeRcu { mmb }) else {
+    if !data.is_null() || has_mmb {
+        let mmb = has_mmb.then(|| {
+            // SAFETY: `ModuleInodeData` is stored in `inode`'s single private
+            // slot and dropped from `i_callback` a grace period after eviction
+            // invalidates the metadata list (or immediately below on OOM
+            // before any buffer is ever attached).
+            unsafe { MappingMetadataBhs::new(inode.i_mapping()) }
+        });
+        // Install with a null pointer first so `set_data` OOM never invokes
+        // `drop_fn(data)`: the caller retains ownership whenever `hk_inode_new`
+        // returns null.
+        if inode
+            .set_data(ModuleInodeData::new(core::ptr::null_mut(), drop_fn, mmb))
+            .is_err()
+        {
             return core::ptr::null_mut();
-        };
-        Some(r)
-    } else {
-        None
-    };
-    let mut priv_arc = if !data.is_null() {
-        // Allocate empty first so `try_arc` OOM never invokes `drop_fn(data)`:
-        // the caller retains ownership of `data` whenever `hk_inode_new` returns null.
-        let Ok(p) = try_arc(ModuleInodeData::new(core::ptr::null_mut(), None)) else {
-            return core::ptr::null_mut();
-        };
-        Some(p)
-    } else {
-        None
-    };
-    // Infallible from here on: transfer ownership of `data` into `priv_arc` and attach both.
-    if let Some(rcu) = rcu_arc {
-        inode.set_private_rcu(rcu);
-    }
-    if let Some(ref mut p) = priv_arc {
-        Arc::get_mut(p)
-            .expect("unique freshly allocated ModuleInodeData")
-            .set(data, drop_fn);
-    }
-    if let Some(p) = priv_arc {
-        inode.set_private(p);
+        }
+        // Infallible from here on: transfer ownership of `data` into the slot.
+        if !data.is_null() {
+            inode
+                .data::<ModuleInodeData>()
+                .expect("freshly attached ModuleInodeData")
+                .set_ptr(data);
+        }
     }
     if has_aops {
         inode.i_mapping().set_aops(fs.aops(), Some(&inode));
@@ -367,13 +358,8 @@ export_symbol!(hk_inode_put);
 pub unsafe extern "C" fn hk_inode_data(inode: *const HkInode) -> *mut c_void {
     // SAFETY: caller contract.
     unsafe { inode_ref(inode) }
-        .get_private()
-        .and_then(|p| {
-            p.as_any()
-                .downcast_ref::<ModuleInodeData>()
-                .map(ModuleInodeData::ptr)
-        })
-        .unwrap_or(core::ptr::null_mut())
+        .data::<ModuleInodeData>()
+        .map_or(core::ptr::null_mut(), ModuleInodeData::ptr)
 }
 export_symbol!(hk_inode_data);
 

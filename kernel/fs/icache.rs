@@ -35,8 +35,8 @@
 //! while the first may still write it or free its blocks.
 //!
 //! Locking: one `INODE_HASH_LOCK` (Linux inode_hash_lock), a spin leaf
-//! apart from `test` (which may take `Inode.private` and the
-//! filesystem's inode data lock), `Inode::igrab` (a candidate's
+//! apart from `test` (which reads the lock-free `Inode::data` and may take
+//! the filesystem's inode data lock), `Inode::igrab` (a candidate's
 //! `i_lock`, Linux find_inode) and a hash or unhash (the inode's
 //! `i_lock`, Linux __insert_inode_hash), thread context only: an inode's last
 //! reference never goes in an interrupt handler (pinned pages and files

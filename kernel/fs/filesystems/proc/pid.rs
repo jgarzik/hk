@@ -278,8 +278,8 @@ pub(super) fn self_link(inode: &Inode) -> Result<Vec<u8>, KernelError> {
 /// [`self_link`] for an RCU walk (Linux proc_self_get_link with a NULL
 /// dentry): the mount's pid namespace from the RCU-readable data, the
 /// text allocated GFP_ATOMIC, ECHILD if that fails
-pub(super) fn self_link_rcu(r: &ProcRcu) -> Result<Vec<u8>, KernelError> {
-    let ns = r.opts().ok_or(KernelError::NoChild)?.pid_ns_ref();
+pub(super) fn self_link_rcu(opts: Option<&opts::ProcOpts>) -> Result<Vec<u8>, KernelError> {
+    let ns = opts.ok_or(KernelError::NoChild)?.pid_ns_ref();
     let n = crate::task::pid::nr_ns(crate::task::current::current_pid(), ns);
     if n == 0 {
         return Err(KernelError::NotFound);
@@ -315,7 +315,7 @@ pub(super) fn create_self_link(parent: &Inode) -> Result<InodeRef, KernelError> 
         Some(sb),
         &PROCFS_INODE_OPS,
     ))?;
-    set_data(&inode, ProcfsInodeData::SelfLink)?;
+    set_data(&inode, ProcfsInodeData::SelfLink { opts: None })?;
     Ok(inode)
 }
 
@@ -555,15 +555,13 @@ pub(super) enum OpenCheck {
 
 /// The open-time check of `inode`, if any
 pub(super) fn open_check(inode: &Inode) -> Option<OpenCheck> {
-    // Copied out, the task looked up after the inode data's lock
-    let p = with_data(inode, |d| match d {
+    match inode.data::<ProcfsInodeData>()? {
         ProcfsInodeData::PidFile {
             pid,
             generator: PidGen::Mm(_),
-        } => Some(pid.clone()),
+        } => Some(OpenCheck::Mm(pid.task()?)),
         _ => None,
-    })??;
-    Some(OpenCheck::Mm(p.task()?))
+    }
 }
 
 /// Content generator of a per-process file
@@ -630,21 +628,18 @@ pub(super) fn proc_open(file: &File) -> Option<Arc<ProcOpen>> {
 
 /// The namespace a /proc/<pid>/net inode is bound to
 pub(super) fn net_of(inode: &Inode) -> Option<Arc<crate::net::NetNamespace>> {
-    with_data(inode, |d| match d {
+    match inode.data::<ProcfsInodeData>()? {
         ProcfsInodeData::NetFile { net, .. } => Some(net.clone()),
         _ => None,
-    })?
+    }
 }
 
 /// What a /proc/<pid>/mounts file shows, taken at its open (Linux
 /// mounts_open_common: EINVAL without the task)
 pub(super) fn mnt_view_of(inode: &Inode) -> Result<mounts::MntView, KernelError> {
-    let pid = with_data(inode, |d| match d {
-        ProcfsInodeData::PidFile { pid, .. } => Some(pid.clone()),
-        _ => None,
-    })
-    .flatten()
-    .ok_or(KernelError::InvalidArgument)?;
+    let Some(ProcfsInodeData::PidFile { pid, .. }) = inode.data::<ProcfsInodeData>() else {
+        return Err(KernelError::InvalidArgument);
+    };
     let t = pid.task().ok_or(KernelError::InvalidArgument)?;
     mounts::task_view(&t)
 }
@@ -745,17 +740,18 @@ pub(super) fn proc_poll(file: &File) -> ProcPoll {
     let Some(inode) = file.get_inode() else {
         return ProcPoll::None;
     };
-    with_data(&inode, |d| match d {
-        ProcfsInodeData::File { .. }
-        | ProcfsInodeData::NetFile { .. }
-        | ProcfsInodeData::Sysctl { .. } => ProcPoll::Default,
-        ProcfsInodeData::PidFile {
+    match inode.data::<ProcfsInodeData>() {
+        Some(
+            ProcfsInodeData::File { .. }
+            | ProcfsInodeData::NetFile { .. }
+            | ProcfsInodeData::Sysctl { .. },
+        ) => ProcPoll::Default,
+        Some(ProcfsInodeData::PidFile {
             generator: PidGen::Mnt(_),
             ..
-        } => ProcPoll::Mounts,
+        }) => ProcPoll::Mounts,
         _ => ProcPoll::None,
-    })
-    .unwrap_or(ProcPoll::None)
+    }
 }
 
 /// Kind of writable `/proc/<pid>/*` file
@@ -790,10 +786,10 @@ pub(super) fn pid_rw_file(name: &str) -> Option<(u64, PidRwKind)> {
 
 /// The process and kind of a writable `/proc/<pid>/*` inode
 pub(super) fn pid_rw_of(inode: &Inode) -> Option<(ProcPid, PidRwKind)> {
-    with_data(inode, |d| match d {
+    match inode.data::<ProcfsInodeData>()? {
         ProcfsInodeData::PidRw { pid, kind } => Some((pid.clone(), *kind)),
         _ => None,
-    })?
+    }
 }
 
 /// Read content of a writable `/proc/<pid>/*` file
@@ -999,13 +995,10 @@ pub(super) fn task_dump_owner(t: &crate::task::Task, mode: InodeMode) -> (u32, u
 
 /// The process a per-process file belongs to
 pub(super) fn pid_file_pid(inode: &Inode) -> Option<TaskRef> {
-    let p = with_data(inode, |d| match d {
-        ProcfsInodeData::PidFile { pid, .. } | ProcfsInodeData::PidRw { pid, .. } => {
-            Some(pid.clone())
-        }
+    match inode.data::<ProcfsInodeData>()? {
+        ProcfsInodeData::PidFile { pid, .. } | ProcfsInodeData::PidRw { pid, .. } => pid.task(),
         _ => None,
-    })??;
-    p.task()
+    }
 }
 
 /// What /proc/<pid>/cwd, root or exe names: the task's fs pwd or root
@@ -1059,35 +1052,48 @@ pub(super) fn get_task_cgroup_path(t: &TaskRef) -> Vec<u8> {
 }
 
 /// The content of the procfs file `file` (Linux: its show() / sysctl
-/// handler output). Per-process generators may sleep (exec_update_lock,
-/// mmap_lock): they run after the inode data's spinning read lock is
-/// dropped.
+/// handler output).
 pub(super) fn proc_content(file: &File) -> Result<Vec<u8>, KernelError> {
     let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-    // What to generate, copied out: no generator runs under the
-    // inode's spin lock (they allocate and take TASKLIST, network and
-    // mount locks; Linux seq_file show() runs under no inode lock)
-    enum Gen {
-        Pid(ProcPid, PidGen),
-        File(ContentGenerator),
-        Fdinfo(ProcPid, i32),
-        Sysctl(crate::sysctl::Entry),
-        PidRw(ProcPid, PidRwKind),
-        Net(proc_net::NetGen),
-    }
-    let g = with_data(&inode, |d| -> Result<_, KernelError> {
-        Ok(match d {
-            ProcfsInodeData::PidFile { pid, generator } => Gen::Pid(pid.clone(), *generator),
-            ProcfsInodeData::File { generator } => Gen::File(*generator),
+    // A per-process file of a reaped task reads ESRCH (Linux
+    // proc_single_show: get_pid_task fails)
+    let task = |p: &ProcPid| p.task().ok_or(KernelError::NoProcess);
+    Ok(
+        match inode.data::<ProcfsInodeData>().ok_or(KernelError::Io)? {
+            // A mounts file shows what its open took, the task gone or not
+            // (Linux mounts_open_common pins the namespace and root)
+            ProcfsInodeData::PidFile {
+                generator: PidGen::Mnt(f),
+                ..
+            } if proc_open(file).is_some_and(|p| p.mnt.is_some()) => {
+                let p = proc_open(file).ok_or(KernelError::Io)?;
+                p.mnt.as_ref().map_or_else(Vec::new, |m| f(&m.view))
+            }
+            ProcfsInodeData::PidFile { pid, generator } => {
+                return pid_content(Some(file), &task(pid)?, *generator);
+            }
+            ProcfsInodeData::File {
+                generator: ContentGenerator::Plain(g),
+            } => g(),
+            ProcfsInodeData::File {
+                generator: ContentGenerator::Opener(g),
+            } => g(file),
             // A namespace file has no read (Linux ns_file_operations)
             ProcfsInodeData::NamespaceFile { .. } => return Err(KernelError::InvalidArgument),
-            ProcfsInodeData::FdinfoFile { pid, fd } => Gen::Fdinfo(pid.clone(), *fd),
-            ProcfsInodeData::Sysctl { ctl } => Gen::Sysctl(ctl.clone()),
-            ProcfsInodeData::PidRw { pid, kind } => Gen::PidRw(pid.clone(), *kind),
-            ProcfsInodeData::NetFile { generator, .. } => Gen::Net(*generator),
+            ProcfsInodeData::FdinfoFile { pid, fd } => {
+                gen_fdinfo_content(&task(pid)?, *fd, &opts::pid_ns(&inode))
+            }
+            ProcfsInodeData::Sysctl { ctl } => crate::sysctl::read(ctl)?,
+            ProcfsInodeData::PidRw { pid, kind } => read_pid_rw(&task(pid)?, *kind),
+            // The namespace the open pinned (Linux seq_file_net): every
+            // open of a net file pins one or fails with ENXIO
+            ProcfsInodeData::NetFile { generator, .. } => {
+                let n = open_net(file).ok_or(KernelError::NoDeviceOrAddress)?;
+                generator(&n)
+            }
             ProcfsInodeData::FdSymlink { .. }
             | ProcfsInodeData::PidLink { .. }
-            | ProcfsInodeData::SelfLink
+            | ProcfsInodeData::SelfLink { .. }
             | ProcfsInodeData::FixedLink(_) => return Err(KernelError::Io),
             ProcfsInodeData::Directory { .. }
             | ProcfsInodeData::PidDirectory { .. }
@@ -1097,32 +1103,8 @@ pub(super) fn proc_content(file: &File) -> Result<Vec<u8>, KernelError> {
             | ProcfsInodeData::PidNetDirectory { .. }
             | ProcfsInodeData::PidFdinfoDirectory { .. }
             | ProcfsInodeData::SysctlDir { .. } => return Err(KernelError::IsDirectory),
-        })
-    })
-    .ok_or(KernelError::Io)??;
-    // A per-process file of a reaped task reads ESRCH (Linux
-    // proc_single_show: get_pid_task fails)
-    let task = |p: &ProcPid| p.task().ok_or(KernelError::NoProcess);
-    Ok(match g {
-        // A mounts file shows what its open took, the task gone or not
-        // (Linux mounts_open_common pins the namespace and root)
-        Gen::Pid(_, PidGen::Mnt(f)) if proc_open(file).is_some_and(|p| p.mnt.is_some()) => {
-            let p = proc_open(file).ok_or(KernelError::Io)?;
-            p.mnt.as_ref().map_or_else(Vec::new, |m| f(&m.view))
-        }
-        Gen::Pid(p, g) => return pid_content(Some(file), &task(&p)?, g),
-        Gen::File(ContentGenerator::Plain(g)) => g(),
-        Gen::File(ContentGenerator::Opener(g)) => g(file),
-        Gen::Fdinfo(p, fd) => gen_fdinfo_content(&task(&p)?, fd, &opts::pid_ns(&inode)),
-        Gen::Sysctl(ctl) => crate::sysctl::read(&ctl)?,
-        Gen::PidRw(p, kind) => read_pid_rw(&task(&p)?, kind),
-        // The namespace the open pinned (Linux seq_file_net): every
-        // open of a net file pins one or fails with ENXIO
-        Gen::Net(generator) => {
-            let n = open_net(file).ok_or(KernelError::NoDeviceOrAddress)?;
-            generator(&n)
-        }
-    })
+        },
+    )
 }
 
 /// Static procfs inode ops

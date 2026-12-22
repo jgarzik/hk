@@ -26,11 +26,10 @@ use core::sync::atomic::Ordering;
 use super::NSFS;
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef};
 use crate::fs::file::{File, FileOps};
-use crate::fs::inode::{AsAny, Inode, InodeData, InodeMode, NULL_INODE_OPS};
+use crate::fs::inode::{Inode, InodeMode, InodeOps, InodeRef};
 use crate::fs::path_ref::Path;
 use crate::ns::{MntNamespace, Namespace, NsRef};
 use crate::util::error::KernelError;
-use crate::util::kalloc::try_arc;
 
 use crate::fs::ioctl::{IocDir, IoctlCmd};
 
@@ -282,35 +281,47 @@ pub static NS_DENTRY_OPS: DentryOps = DentryOps {
 /// namespace, held until the inode goes, and an active reference to
 /// it, taken as the inode is made (Linux nsfs_init_inode: one made for
 /// an inactive namespace, as SIOCGSKNS's, brings it and its owners back
-/// to life) and put as it goes (Linux nsfs_evict)
-struct NsInode(NsRef);
+/// to life) and put as it goes (Linux nsfs_evict, synchronously in
+/// `evict_inode` so dropping a `MntNamespace` never runs in an RCU callback).
+struct NsInode(crate::sync::Spinlock<Option<NsRef>>);
 
 impl NsInode {
     fn new(ns: NsRef) -> Self {
         ns.active_get();
-        Self(ns)
+        Self(crate::sync::Spinlock::new(Some(ns)))
     }
 }
 
 impl Drop for NsInode {
     fn drop(&mut self) {
-        self.0.active_put();
+        if let Some(ns) = self.0.get_mut().take() {
+            ns.active_put();
+        }
     }
 }
 
-impl AsAny for NsInode {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
+struct NsInodeOps;
+
+impl InodeOps for NsInodeOps {
+    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+        Err(KernelError::OperationNotSupported)
+    }
+
+    fn evict_inode(&self, inode: &Inode) {
+        let ns = inode.data::<NsInode>().and_then(|n| n.0.lock().take());
+        if let Some(ns) = ns {
+            ns.active_put();
+            drop(ns);
+        }
     }
 }
 
-impl InodeData for NsInode {}
+static NS_INODE_OPS: NsInodeOps = NsInodeOps;
 
 /// The namespace an nsfs inode holds (Linux get_proc_ns), None for
 /// any other inode
 pub fn get_proc_ns(inode: &Inode) -> Option<NsRef> {
-    let p = inode.get_private()?;
-    p.as_any().downcast_ref::<NsInode>().map(|n| n.0.clone())
+    inode.data::<NsInode>()?.0.lock().clone()
 }
 
 /// `file` is a namespace file (Linux proc_ns_file: its f_op)
@@ -406,10 +417,10 @@ pub fn ns_get_path(ns: NsRef) -> Result<Path, KernelError> {
         0,
         crate::time::TIMEKEEPER.current_time(),
         Some(&mnt.sb),
-        &NULL_INODE_OPS,
+        &NS_INODE_OPS,
     ))?;
     let name = alloc::format!("{}:[{inum}]", ns.name());
-    inode.set_private(try_arc(NsInode::new(ns.clone()))?);
+    inode.set_data(NsInode::new(ns.clone()))?;
     let d = DentryRef::new(Dentry::new_pseudo(name.as_bytes(), inode, &mnt.sb)?)?;
     let me = DentryRef::as_ptr(&d).cast_mut();
     loop {

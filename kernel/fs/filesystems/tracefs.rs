@@ -27,7 +27,7 @@ use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
 use crate::fs::filesystems::kernfs::sysfs;
-use crate::fs::inode::{AsAny, Inode, InodeAttr, InodeData, InodeMode, InodeOps, InodeRef};
+use crate::fs::inode::{Inode, InodeAttr, InodeMode, InodeOps, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::libfs::{self, PinnedFs};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
@@ -67,25 +67,16 @@ const GID_PERM_SET: u32 = 1 << 1;
 /// An inode's tracefs data (Linux tracefs_inode): a file's operations
 /// (i_fop, i_private), whether it takes the root's owner (ti->private
 /// set: every inode but the root), the PERM_SET flags. RCU-readable
-/// (`Inode::private_rcu`), so a permission check in an RCU walk reads
-/// it.
+/// (`Inode::data`), so a permission check in an RCU walk reads it.
 struct TracefsInode {
     fops: Option<Arc<dyn TraceFops>>,
     child: bool,
     flags: AtomicU32,
 }
 
-impl AsAny for TracefsInode {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl InodeData for TracefsInode {}
-
 /// The tracefs data of `inode`
 fn ti(inode: &Inode) -> Option<&TracefsInode> {
-    inode.private_rcu()?.as_any().downcast_ref::<TracefsInode>()
+    inode.data::<TracefsInode>()
 }
 
 /// The operations of an open file's inode; None for a directory
@@ -173,7 +164,7 @@ fn new_inode(
     let now = crate::time::TIMEKEEPER.current_time();
     let i = Inode::alloc(Inode::new(ino, mode, uid, gid, 0, now, sb, &TRACEFS_IOPS))?;
     let flags = AtomicU32::new(0);
-    i.set_private_rcu(try_arc(TracefsInode { fops, child, flags })?);
+    i.set_data(TracefsInode { fops, child, flags })?;
     // Directory inodes start with 2 links, for "." (Linux inc_nlink)
     if mode.is_dir() {
         i.inc_nlink();

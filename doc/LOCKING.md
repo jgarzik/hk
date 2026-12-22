@@ -644,15 +644,9 @@ VFS locks (detailed order):
         → dentry hash bucket (util::hlist_bl bit lock: Linux
                    hlist_bl_lock on dentry_hashtable; leaf)
         ↓
-    Inode.private
-        ↓
 Filesystem-internal locks (ramfs children: sleeping RwSem inside the
-    directory's i_rwsem; ramfs data; procfs data, a leaf: held only to
-    copy out what a lookup, readdir, readlink or read acts on, which
-    then runs unlocked; never written after mount: the static tree is
-    built bottom-up before it is reachable, each directory's entries
-    given to its inode with no lock (`DirBuild`, Linux allocating each
-    proc_dir_entry before proc_register links it); kernfs `KNode.children` sleeping RwSem,
+    directory's i_rwsem; ramfs data; procfs static directory children
+    leaf spin lock; kernfs `KNode.children` sleeping RwSem,
     `KNode.{parent,iattr}` spin leaves, 3.3 kernfs)
     ↓
 Leaves taken with no task lock held (their Arc is cloned out of the
@@ -3170,8 +3164,8 @@ unpacking the initramfs (`init_flush_fput`).
 ```rust
 pub struct Inode {
     size: AtomicU64,      // i_size: Release under i_rwsem, Acquire lock-free
-    i_rwsem: RwSem,                                // Dir ops, file write/truncate
-    pub private: RwLock<Option<Arc<dyn InodeData>>>, // FS-specific data
+    i_rwsem: RwSem,       // Dir ops, file write/truncate
+    i_private: ManuallyDrop<spin::Once<Box<dyn Any + Send + Sync>>>, // Set-once lock-free FS data (RCU-freed)
 }
 ```
 
@@ -3190,8 +3184,8 @@ inode's embedded `i_hash_node` (no reference per entry, nothing
 allocated: an inode is unhashed under the lock by its eviction at the
 latest, so a linked one is live memory), all under one `INODE_HASH_LOCK` (spin Mutex, Linux
 inode_hash_lock, thread context): under it only the bucket links and
-the filesystem's `test` (which may take `Inode.private`, a spin
-RwLock, then vfat's `VfatInode.d`, a spin Mutex leaf held only to copy
+the filesystem's `test` (which reads the lock-free `Inode::data` and
+may take vfat's `VfatInode.d`, a spin Mutex leaf held only to copy
 the data in or out), and a candidate's `i_lock` (igrab's slow path,
 Linux find_inode's spin_lock(&inode->i_lock)), as every hash, unhash
 and rehash (one hold for a rename's move) takes the inode's `i_lock`
@@ -3331,12 +3325,15 @@ which never sleeps and takes no lock. So an RCU reader that reached an inode wit
 no reference (a dentry's `d_inode`) may read it until its guard ends,
 a torn-down one included, but only its fields with no drop glue
 (atomics, `ino`, `i_op`; Linux's RCU walk reads i_mode, i_uid, i_op
-the same way), never one a teardown releases (`private`, `i_data`,
-`sb`). A symlink's `i_link` (Linux inode->i_link) and a file
-system's `private_rcu` data are set once before
-the inode is visible (`set_link`, a `spin::Once`) and dropped only by
-`i_callback`, a grace period after the teardown, so an RCU walk reads
-it too. No lock is added.
+the same way), never one a teardown releases (`i_data`, `sb`). A
+symlink's `i_link` (Linux inode->i_link) and the inode's single
+filesystem private data slot (`i_private`, set once before publish via
+`Inode::set_data` and borrowed lock-free via `Inode::data::<T>()`) are
+`spin::Once` slots dropped only by `i_callback`, a grace period after
+the teardown, so both ref-walks and RCU walks read them lock-free;
+any sleeping resource release (such as directory child `InodeRef`s or
+namespace/socket references) runs synchronously in `InodeOps::evict_inode`.
+No lock is added.
 
 **Superblock inode lists** (`fs/inode.rs`; Linux s_inodes,
 inode_sb_list_add/del): every inode made with `Inode::alloc` is on its
@@ -3388,7 +3385,7 @@ it.
 
 **vfat entry location lock** (`modules/fs/vfat/lib.rs`, Linux
 sbi->inode_hash_lock over i_pos): `VfatSbData.ipos` (spin `Mutex<()>`
-leaf but for `Inode.private` and `VfatInode.d` taken to copy an
+leaf but for `VfatInode.d` taken to copy an
 inode's data), one per filesystem, thread context only. Every inode's
 `VfatInodeData.i_pos` (its short entry's disk offset, 0 for none)
 changes under it (`attach`, Linux fat_attach; `fat_detach`, i_pos 0:
@@ -3404,7 +3401,7 @@ name are written, so a removal's deleted mark (`fat_remove_entries`,
 under the directory's `i_rwsem`, no `ipos`, as Linux) is never put
 back; a slot is reused only under that `i_rwsem`, after the detach.
 Order: `i_rwsem` -> page and buffer locks (the bread) -> `ipos` ->
-`Inode.private` -> `VfatInode.d`; nothing sleeps under it; never with
+`VfatInode.d`; nothing sleeps under it; never with
 `VfatSbData.fat`.
 
 **vfat superblock data** (`modules/fs/vfat/lib.rs`, Linux msdos_sb_info in
@@ -3432,7 +3429,7 @@ directories'); a changed block goes on that directory's metadata list
 (`VfatInodeRcu.i_metadata_bhs`, Linux i_metadata_bhs, which its
 ->sync_inode_metadata and eviction write; `MappingMetadataBhs.lock`,
 a spin leaf), a moved directory's ".." block on the moved one's. The
-list is in the inode's RCU data (`Inode::private_rcu`), dropped a
+list is in the inode's single RCU-freed data slot (`Inode::data::<ModuleInodeData>`), dropped a
 grace period after the eviction emptied it (Linux frees the inode by
 RCU), so its drop need not wait one (`rcu_passed`); a completion's
 write error reaches only the directory mapping's `wb_err`, in that
@@ -3721,7 +3718,7 @@ directory and inode are borrowed under the guard with no reference and may be
 torn down already: the answer may read only fields with no drop glue
 and take nothing that sleeps, else it is ECHILD; kernfs, cgroupfs and
 vfat (Linux kernfs_dop_revalidate, vfat_revalidate_ci) always are. procfs
-answers from `ProcRcu` (`Inode::private_rcu`, Linux proc_inode's pid
+answers directly from `ProcfsInodeData` (`Inode::data::<ProcfsInodeData>()`, Linux proc_inode's pid
 put by ->free_inode: set before the inode is visible, dropped by
 `i_callback` a grace period after the teardown): the task through its
 `Pid` under a nested guard (pid_task), its owner taken over with
@@ -6221,7 +6218,7 @@ not rely on either.
 | `PTYPE_ALL` | `SpinRwLock` (fixed array of taps) | thread only | leaf; taps copied out, called after unlock. Taps (AF_PACKET) run from `netif_receive_skb` and from `dev_queue_xmit` (PACKET_OUTGOING), i.e. possibly under a caller's socket or neighbour-free transmit path: they take only the AF_PACKET leaves below |
 | `Softnet.thread` (per CPU) | `spin::Once<Arc<KThread>>` | thread only | set once by `softnet_init` |
 | `Sock` (`net/sock.rs`, in every protocol socket) | atomics + `Sock.wq` (`WaitQueue`) | any (wakeups) | error, shutdown, buffer sizes, timeouts, SOL_SOCKET flags, SO_LINGER (switch and time in one word); TCP reads the buffer sizes and their SO_RCVBUF/SO_SNDBUF locks into its control block when it takes the socket lock and stores the sizes it tuned (Linux WRITE_ONCE(sk_rcvbuf / sk_sndbuf) under lock_sock) by compare-exchange from the value it read, so an SO_RCVBUF/SO_SNDBUF set meanwhile (no TCP lock) wins; one wait queue per socket for readers, writers, connect/accept and pollers (`sk_data_ready`/`sk_write_space`/`sk_error_report` = `wake_poll` keyed with their events, `sk_state_change` = `wake_all`), woken after the socket's own protocol locks are dropped; another path may wake it under its own locks (an AF_PACKET tap queueing to a packet socket under a transmitting TCP socket's `cb`): `Sock.wq` is an IrqSpinlock taking only run-queue locks, so that never inverts |
-| sockfs inode `private` | `SpinRwLock` (VFS, `Inode.private`) | thread only | read per socket file operation (`sock_of`) to reach the protocol socket; leaf |
+| `SockInode` (`net/socket.rs`, in `Inode::data`) | `Spinlock<Option<Arc<dyn ProtoOps>>>` | thread only | leaf: read per socket file operation (`sock_of`) to reach the protocol socket; cleared on `evict_inode` so sockets drop in thread context |
 | `TcpSock.lock` owner (`net/tcp/mod.rs`; `net::sock_lock::SockLock<Inner>`, `net/core/sock_lock.rs`) | sleeping owner (an `owned` bit under `slock`, waiters on `SockLock.wq`, exclusive and uninterruptible) | thread only (socket calls: connect, bind, listen, shutdown, setsockopt/getsockopt incl. TCP_INFO, SIOCINQ, release, disconnect, sendmsg, recvmsg) | Linux `lock_sock`: guards the `tcp_sock` state (`Inner`: the whole I/O-free `TcpCb` with its queues, options, timers and what connect() made of it, `Inner.ss` (Linux sock->state), and `Inner.disconnects` (Linux sk_disconnects); tuple, port ownership, listener link, timer slot) for socket calls across user copies (recvmsg copies from the receive queue, sendmsg into the send queue: owner -> mmap_lock through the faults) and is released only around sleeps (`Relock::unlocked`, Linux sk_wait_event: waits for data, room, memory, the handshake). Above every network spin lock: everything the old socket spin lock was above (tables, `Inet.addr`, `TcpSock.queue`, the timer bases, the transmit path) may be taken under it. A step's `Out` is applied as the owner (segments transmitted, error/shutdown bits and the `Snap` published, so one connection's segments are never reordered across CPUs); wakeups, SIGIO included, run within the step, owned (Linux: before release_sock). Release (Linux release_sock) feeds the backlog to `backlog_rcv` owned with `slock` dropped until it is empty (input still sees the socket owned and backlogs), then under `slock` runs `release_cb` (deferred sending, timers, MTU reduction, soft error; it also publishes the `Snap`; its wakeups, SIGIO included, run there, Linux tcp_release_cb), clears `owned` and wakes one waiter. Never taken under a spin lock or another TCP socket's owner. A closed or disconnected listener's unaccepted children are aborted as the listener's owner (`listen_stop`, after its accept queue is taken: Linux inet_csk_listen_stop under lock_sock), each under its own `slock` (never owned, Linux bh_lock_sock(child)); its requests (`ReqSock`) are left to find it closed, at their next segment or timeout, as in Linux. The listener reference a Fast Open child takes under its `slock` is put a grace period later (`put_listener`, `rcu::put_rcu`), never dropped there |
 | `TcpSock.lock` slock | `Spinlock` (lockdep class: `SockLock::new` in `TcpSock::new`, one for every TCP socket) | thread only (softnet input, the socket's timers on `ktimers/N`, ICMP errors, owners' lock/release) | Linux `bh_lock_sock`: the `owned` bit, the backlog (`SkbHead<Box<SkBuff>>`: skbs linked through their own `list`, queueing allocates nothing; its truesize count, Linux sk_backlog.len, zeroed only when a release found it empty) and the deferred flags (Linux sk_tsq_flags TCP_*_DEFERRED). The connection's queues are skbs linked through their own `list` or `rb` node (receive queue `SkbHead`, out-of-order and retransmit queues `SkbTree`, write queue `SkbHead`; Linux sk_receive_queue, out_of_order_queue, tcp_rtx_queue, sk_write_queue): input queues the received skb itself and allocates nothing; what it and the timers transmit under the slock are copies or header-only skbs allocated GFP_ATOMIC (Linux tcp_write_xmit, tcp_send_ack, tcp_retransmit_skb, tcp_fragment), as are the compact skbs receive collapsing copies the queues into (Linux tcp_collapse), and a queued skb's buffer cut, trimmed or merged into under it is refitted or grown GFP_ATOMIC (Linux tcp_fragment, tcp_trim_head, skb_shift); the sender fills its skbs as the owner, growing their buffers a page at a time (Linux sk_allocation, sk_page_frag_refill). Input (`TcpSock::rcv`, Linux tcp_v4_rcv) runs tcp_v4_do_rcv under it when unowned (state changes, transmit, `Snap`, the error and shutdown bits as above, then the wakeups: wait queues, epoll, SIGIO), else queues to the backlog (Linux tcp_add_backlog: over rcvbuf + sndbuf/2 + 64 KiB with the receive memory, `Snap.rmem`, it drops; its truesize count is published in `Live.backlog_len` for tcp_space); a timer that finds the socket owned sets TIMER (Linux tcp_write_timer), the small queue poll TSQ (Linux tcp_tsq_handler), an ICMP error MTU or ERR (Linux tcp_v4_err: `mtu_info`, `err_soft`); a handshake's ICMP error is queued for IP_RECVERR under it, owned or not (Linux ip_icmp_error). Input re-checks under it (or in `backlog_rcv`) that the socket still has the tuple it was found by. Never nested with another socket's: a listener's segments take no socket lock (Linux tcp_v4_rcv's TCP_LISTEN case: the SYN path reads the listener's published state, options and queue leaf); a SYN makes a `ReqSock`, whose SYN-ACKs, like a SYN cookie's, are sent with no socket lock; the ACK of either makes the child (`TcpSock::open_child`), allocated GFP_ATOMIC before any lock (Linux sk_clone_lock), then set up, put in the request's place in ehash, queued and fed that ACK under its own slock (new, never owned; Linux tcp_v4_syn_recv_sock, tcp_child_process), as a Fast Open child is under its own; a child never takes its listener's, it is queued under the listener's `queue` leaf and the listener is woken under the child's slock (Linux tcp_child_process). A TIME_WAIT entry is allocated GFP_ATOMIC under it (Linux inet_twsk_alloc); tables, `Inet.addr`, `TcpSock.queue`, the timer bases and the transmit path below it. An owner's release runs `release_cb` (the deferred work, its transmit and wakeups) under it, as an unowned timer runs under it (Linux release_sock). The `SockLock.wq` IrqSpinlock is a leaf under it (release wakes a locker there, Linux release_sock) |
 | `TcpSock.snap` (`Snap`: state, receive and send queue bytes, writable, snd_una, snd_max), `TcpSock.live` (`cb::Live`), `TcpSock.mtu_info`, `TcpSock.err_soft` | atomics (`Live`: `sync::SoleCell`s) | written by the one context holding the socket (owner, or slock unowned); read lock-free | Linux's READ_ONCE fields: `Snap` is stored (Release) at the end of every locked step (`apply`, `release_cb`) and read (Acquire) by poll (tcp_poll), `TcpSock::state`, SIOCOUTQ/`inq`, the sleepers' conditions (sk_wait_event: data, room, handshake, close) and tcp_v4_err's sequence check on an owned socket; the owner re-checks under the lock after waking. `Live` holds the control block's own fields that /proc/net/tcp reads (Linux get_tcp4_sock: icsk_pending/icsk_timeout and the keepalive timer as `tmr`, `keep_at`, `wait_at`; icsk_backoff, icsk_probes_out, icsk_rto, icsk_ack ato/quick/pingpong, snd_cwnd, snd_ssthresh, mss_cache, fastopenq.max_qlen), not copies: an `Arc` shared by the socket, its `TcpCb` and the block's `Cong`, apart from the lock's data so a reader never aliases the holder's `&mut`. Each is stored (Relaxed, WRITE_ONCE) where it changes by the same one context and read (Relaxed, READ_ONCE) by TCP's own code under the lock; a new block (connect, a listener's child) resets them all but `fastopen` (the socket's, Linux's accept queue). A timer and its deadline are packed in one word, so a reader sees a matching pair. `Live.nospace` (Linux SOCK_NOSPACE, a socket flag) is the one field with more than one writer: an `AtomicBool` set lock-free by poll (tcp_poll, before its second look at writability) and under the lock by a sender about to wait or fail EAGAIN, cleared under the lock by an ACK that makes the socket writable (sk_stream_write_space), read under the lock by the window validation (tcp_cwnd_application_limited); Release/Acquire, as Linux's atomic bitops. `Live.backlog_len` (Linux sk_backlog.len, a socket field) is stored under `slock` by input queueing to the backlog and by `release_cb` once the release emptied it, read by the block's holder for tcp_space; Relaxed (READ_ONCE). /proc/net/tcp takes no socket lock and never waits for an owner (`info::sock_line`): under RCU it reads `Snap` (state, queue bytes) and `Live` field by field, as Linux reads racily; a listener's accept count is `TcpSock.ack_backlog`. `mtu_info` / `err_soft` (Linux tp->mtu_info, sk_err_soft) are stored under slock by an ICMP error that found the socket owned before its deferred flag is set, and read by the owner's `release_cb` after the flag (both ordered by slock). Relaxed for those two |
@@ -6297,7 +6294,7 @@ not rely on either.
 | `icmp::ICMP_ECHO_REPLY_WQ` | `WaitQueue` | woken by ICMP input (softnet) | kernel self-test waiter only (`selftest.rs`), woken after the reply is recorded |
 | `UnixSock.peer_wait` | `WaitQueue` | thread only | Linux peer_wait: dgram senders blocked on a full peer wait here (no lock held); woken (POLLOUT) by the peer's reads and release; a linked `peer_wake` entry's callback (Linux unix_dgram_peer_wake_relay), under this head, is unlinked by the waker (`add_wait_queue_once`), clears `peer_wake_to` and wakes its socket's `Sock.wq`: `peer_wait` head -> `Sock.wq` head, never the reverse |
 | IPv4 device configuration `DevConf` (`net/inet/devconf.rs`: `NetNamespace.devconf_all` / `devconf_dflt`, `InDevice.cnf`; Linux ipv4_devconf), neighbour parameters `NeighParms` (`net/core/neigh.rs`: `NeighTable.parms`, `InDevice.arp_parms`; Linux neigh_parms) and the table's GC knobs | atomics (values Relaxed; state bitmap fetch_or) | thread only | no lock for a value (Linux plain ints, READ_ONCE/WRITE_ONCE): the neighbour state machine snapshots a device's parameters (`NeighParms::snapshot`) under `Neighbour.inner`, readers of a conf attribute load it. A device's sets are copied from the namespace's / table's defaults as it registers (`register_device`, Linux inetdev_init's memcpy and neigh_parms_alloc), before it is listed. A write of "default" (`net/ipv4/{conf,neigh}/default`) walks the devices under RCU (Linux devinet_copy_dflt_conf, neigh_copy_dflt_parms). A forwarding write (`conf/*/forwarding`, `ip_forward`) takes RTNL from the sysctl write, holding the namespace's active reference and nothing else (deviation: Linux rtnl_net_trylock + restart_syscall, because unregistering a sysctl table under RTNL waits for its users; hk's unregistration only marks the registration and waits for no user) and walks the devices under it (inet_forward_change). A device's per-device directories exist while it holds a registration (`InDevice.sysctl`, a `Spinlock<Option<Arc<DevSysctl>>>` leaf: set and taken under RTNL at registration, NETDEV_UNREGISTER (`inetdev_destroy`) and NETDEV_CHANGENAME (`inetdev_changename`), as Linux devinet_sysctl_register / unregister; read by /proc lookups); a directory or file holds the device weakly and the registration (`net::sysctl::Sel`): ENOENT, and stale for revalidate, once it is taken back (`DevSysctl.unregistering`, Release/Acquire flag) |
-| `NetNamespace.sysctl`, `port_range` (`/proc/sys/net`, `sysctl.rs`) | atomics | thread only | no locks; a multi-value sysctl (ping_group_range, ip_local_port_range) is one packed atomic word, so readers never see half an update; the boot port/ISN secret is a `spin::Once`. A /proc/sys/net inode is bound to the namespace it was looked up in (`sysctl::Entry`, `proc_sysctl::NetDir`: a `Weak`, the id and the namespace's `SysctlSet`, Linux the inode's ctl_table_header of net->sysctls); each open, read and write takes an active reference for its duration (`maybe_get`, Linux sysctl_head_grab / use_table), ENOENT once the set is unregistering or there is none, never under the inode data's lock (the drop may be the last). `SysctlSet.unregistering` (Linux header->unregistering) is set once, Release, by `cleanup_net` before the namespace's devices go (Linux the sysctl pernet exits' start_unregistering); ref-mode revalidate and procfs's d_delete read it Acquire under the inode data's read lock, taking no reference (proc_sys_revalidate, proc_sys_delete), so a dput never drops a namespace's reference; procfs's `d_compare` (`proc_sysctl::compare`, Linux proc_sys_compare) reads the candidate's `ProcRcu.net` id and the caller's own nsproxy, no lock |
+| `NetNamespace.sysctl`, `port_range` (`/proc/sys/net`, `sysctl.rs`) | atomics | thread only | no locks; a multi-value sysctl (ping_group_range, ip_local_port_range) is one packed atomic word, so readers never see half an update; the boot port/ISN secret is a `spin::Once`. A /proc/sys/net inode is bound to the namespace it was looked up in (`sysctl::Entry`, `proc_sysctl::NetDir`: a `Weak`, the id and the namespace's `SysctlSet`, Linux the inode's ctl_table_header of net->sysctls); each open, read and write takes an active reference for its duration (`maybe_get`, Linux sysctl_head_grab / use_table), ENOENT once the set is unregistering or there is none, never under the inode data's lock (the drop may be the last). `SysctlSet.unregistering` (Linux header->unregistering) is set once, Release, by `cleanup_net` before the namespace's devices go (Linux the sysctl pernet exits' start_unregistering); ref-mode revalidate and procfs's d_delete read it Acquire directly from `Inode::data::<ProcfsInodeData>()`, taking no lock or reference (proc_sys_revalidate, proc_sys_delete), so a dput never drops a namespace's reference; procfs's `d_compare` (`proc_sysctl::compare`, Linux proc_sys_compare) reads the candidate's `ProcfsInodeData::net_id()` and the caller's own nsproxy, no lock |
 | `NetDevice.stats`, `flags`, `mtu`, `ifindex`, `carrier`, `promiscuity`, `allmulti`, `gflags`, `group`, `txqlen`, `broadcast`, `gso` | atomics | any (`flags`/`promiscuity`/`allmulti`/`gflags`/`group`/`txqlen`/`broadcast`/`gso` written only under RTNL) | `flags` holds no derived state: IFF_RUNNING/IFF_LOWER_UP/operstate are computed on read; its IFF_PROMISC/IFF_ALLMULTI follow the two counts, the administrator's are in `gflags` (Linux dev->gflags) |
 | `NetDevice.ifalias` | `SpinRwLock<Option<Arc<str>>>` (Linux dev->ifalias, RCU) | thread only | leaf: replaced whole under RTNL (`dev_set_alias`, the new string allocated before), read by link dumps and sysfs; the old string is dropped after the unlock |
 | e1000 `rx` ring | `Spinlock<Option<..>>` | thread only (NAPI poll, open, stop, remove) | leaf; frames are allocated under it with `Gfp::ATOMIC` (Linux napi_alloc_skb; dropped and counted without memory), linked on an `SkbHead` through their own `list` and delivered after it is dropped; also holds `napi_off` (NAPI disabled by `stop`), read by remove after `unregister_netdev` to disable a NAPI that never was; taken out (rings freed) by remove after the chip reset and IRQ free |
@@ -6594,7 +6591,7 @@ list taken whole under its lock) takes the marks out under `Marks.list`, release
 | `cmdline::SAVED` | cmdline.rs | boot-once `UnsafeCell` + `SAVED_LEN` | saved kernel command line (Linux `saved_command_line`): written once during early boot before SMP; read lock-free via `SAVED_LEN` |
 | `FILE_SYSTEMS`, `SB_LOCK` | fs/superblock.rs | spin RwLock, spin Mutex | the registered filesystem types (Linux file_systems_lock) and the superblock lists (Linux sb_lock); 3.3 Superblock lists |
 | `SuperBlock.s_inodes` | fs/inode.rs, fs/superblock.rs | spin Mutex (per superblock) | the superblock's inodes (Linux s_inodes under s_inode_list_lock); 3.3 Superblock inode lists |
-| `INODE_HASH_LOCK` | fs/icache.rs | spin Mutex | the inode cache's buckets (Linux inode_hash_lock); 3.3 Inode cache: under it `Inode.private` -> `VfatInode.d` (vfat's `test`) |
+| `INODE_HASH_LOCK` | fs/icache.rs | spin Mutex | the inode cache's buckets (Linux inode_hash_lock); 3.3 Inode cache: under it `VfatInode.d` (vfat's `test`, reading lock-free `Inode::data`) |
 | `CHARDEV_REGISTRY` | fs/chardev.rs | sleeping `sync::RwSem` (Linux chrdevs_lock, cdev_map->lock: mutexes) | character device registry: registered at probe, looked up at open and mmap (under mmap_lock); never under a spin lock |
 | `MOD_CHARDEVS` | module/drv_exports/chardev.rs | sleeping `sync::RwSem` | typed lookup table for loadable `.ko` character devices (`ModCharDev`); never nested with `CHARDEV_REGISTRY` (acquired sequentially on register/unregister and on `open` after `get_chardev`) |
 | `File.f_lock` | fs/file.rs | spin Mutex | file status flags (Linux f_lock); a leaf but for `FASYNC_LOCK` under it (O_ASYNC is set or cleared only with the file's fasync entry, Linux fasync_insert_entry). `File.f_iocb` (the flags' I/O part, Linux f_iocb_flags: O_APPEND, O_DIRECT, O_DSYNC, __O_SYNC) is an atomic written only under it with the flags (F_SETFL), read lock-free by each read and write: an I/O racing an F_SETFL sees the old or the new word, as Linux's unlocked read of f_iocb_flags. `File.f_wb_err` / `f_sb_err` (Linux f_wb_err, f_sb_err: the writeback errors of the file's mapping and filesystem it has seen) are atomics sampled at open and advanced only under it (`errseq` check-and-advance, Linux file_check_and_advance_wb_err), read lock-free first. `AddressSpace.wb_err`, `SuperBlock.s_wb_err` (`util::errseq::ErrSeq`, Linux errseq_t) are lock-free words set by a failed writeback and a stale page cache after a direct write |

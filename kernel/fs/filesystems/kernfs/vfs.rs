@@ -26,9 +26,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use super::{ATTR_MAX, AttrNode, BinAttr, KNode, Kind, SysBuf};
 use crate::fs::KernelError;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, generic_llseek};
-use crate::fs::inode::{
-    AsAny, FileType, Found, Inode, InodeAttr, InodeData, InodeMode, InodeOps, InodeRef,
-};
+use crate::fs::inode::{FileType, Found, Inode, InodeAttr, InodeMode, InodeOps, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::SuperBlock;
 use crate::io::poll::{DEFAULT_POLLMASK, POLLERR, POLLPRI, PollTable};
@@ -40,14 +38,6 @@ use crate::util::kmem::try_vec;
 
 /// Inode private data: the node
 pub struct KfInode(pub Arc<KNode>);
-
-impl AsAny for KfInode {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl InodeData for KfInode {}
 
 /// A kernfs superblock's namespace: the network namespace whose tagged
 /// nodes its mount shows (Linux kernfs_super_info.ns)
@@ -73,7 +63,7 @@ pub fn knode(inode: &Inode) -> Option<Arc<KNode>> {
 
 /// The node behind `inode`, borrowed (Linux inode->i_private)
 fn knode_rcu(inode: &Inode) -> Option<&KfInode> {
-    inode.private_rcu()?.as_any().downcast_ref::<KfInode>()
+    inode.data::<KfInode>()
 }
 
 /// A new inode for `kn` on `sb` (Linux kernfs_init_inode)
@@ -101,7 +91,7 @@ pub fn inode(sb: &Arc<SuperBlock>, kn: &Arc<KNode>) -> Result<InodeRef, KernelEr
         Some(sb),
         &KERNFS_IOPS,
     ))?;
-    i.set_private_rcu(try_arc(KfInode(kn.clone()))?);
+    i.set_data(KfInode(kn.clone()))?;
     let saved = *kn.iattr.lock();
     if let Some(a) = saved {
         i.set_mode_perm(a.perm);

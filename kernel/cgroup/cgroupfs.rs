@@ -25,9 +25,7 @@ use alloc::vec::Vec;
 use crate::fs::KernelError;
 use crate::fs::dentry::Dentry;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, WRITE_CHUNK};
-use crate::fs::inode::{
-    AsAny, FileType, Inode, InodeData, InodeMode, InodeOps, InodeRef, Timespec,
-};
+use crate::fs::inode::{FileType, Inode, InodeMode, InodeOps, InodeRef, Timespec};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps};
 
@@ -135,21 +133,12 @@ impl CgroupfsInodeData {
     }
 }
 
-impl AsAny for CgroupfsInodeData {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl InodeData for CgroupfsInodeData {}
-
 /// Cgroupfs inode operations
 pub struct CgroupfsInodeOps;
 
 /// The cgroup of an inode
 fn cgroup_of(inode: &Inode) -> Option<Arc<Cgroup>> {
-    let p = inode.get_private()?;
-    p.as_any().downcast_ref::<CgroupfsInodeData>()?.cgroup()
+    inode.data::<CgroupfsInodeData>()?.cgroup()
 }
 
 impl InodeOps for CgroupfsInodeOps {
@@ -172,12 +161,7 @@ impl InodeOps for CgroupfsInodeOps {
     }
 
     fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
-        let private = dir.get_private().ok_or(KernelError::Io)?;
-        let data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<CgroupfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let data = dir.data::<CgroupfsInodeData>().ok_or(KernelError::Io)?;
 
         match data {
             CgroupfsInodeData::Directory { cgroup } => {
@@ -216,12 +200,7 @@ impl InodeOps for CgroupfsInodeOps {
     }
 
     fn mkdir(&self, dir: &Inode, name: &[u8], _mode: InodeMode) -> Result<InodeRef, KernelError> {
-        let private = dir.get_private().ok_or(KernelError::Io)?;
-        let data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<CgroupfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let data = dir.data::<CgroupfsInodeData>().ok_or(KernelError::Io)?;
 
         let parent = match data {
             CgroupfsInodeData::Directory { cgroup } => cgroup.clone(),
@@ -240,12 +219,7 @@ impl InodeOps for CgroupfsInodeOps {
     }
 
     fn rmdir(&self, dir: &Inode, name: &[u8], d: &Dentry) -> Result<(), KernelError> {
-        let private = dir.get_private().ok_or(KernelError::Io)?;
-        let data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<CgroupfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let data = dir.data::<CgroupfsInodeData>().ok_or(KernelError::Io)?;
 
         let parent = match data {
             CgroupfsInodeData::Directory { cgroup } => cgroup.clone(),
@@ -285,9 +259,9 @@ fn create_cgroup_dir_inode(parent: &Inode, cgroup: &Arc<Cgroup>) -> Result<Inode
         Some(sb),
         &CGROUPFS_INODE_OPS,
     ))?;
-    inode.set_private(try_arc(CgroupfsInodeData::Directory {
+    inode.set_data(CgroupfsInodeData::Directory {
         cgroup: Arc::downgrade(cgroup),
-    })?);
+    })?;
     Ok(inode)
 }
 
@@ -313,10 +287,10 @@ fn create_control_file_inode(
         Some(sb),
         &CGROUPFS_INODE_OPS,
     ))?;
-    inode.set_private(try_arc(CgroupfsInodeData::ControlFile {
+    inode.set_data(CgroupfsInodeData::ControlFile {
         cgroup: Arc::downgrade(cgroup),
         file_type,
-    })?);
+    })?;
     Ok(inode)
 }
 
@@ -350,11 +324,11 @@ fn create_subsys_file_inode(
         Some(sb),
         &CGROUPFS_INODE_OPS,
     ))?;
-    inode.set_private(try_arc(CgroupfsInodeData::SubsysFile {
+    inode.set_data(CgroupfsInodeData::SubsysFile {
         cgroup: Arc::downgrade(cgroup),
         controller,
         file_name,
-    })?);
+    })?;
     Ok(inode)
 }
 
@@ -544,12 +518,7 @@ fn handle_subsys_file_write(
 /// The content of the cgroupfs file `file`
 fn cgroupfs_content(file: &File) -> Result<Vec<u8>, KernelError> {
     let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-    let private = inode.get_private().ok_or(KernelError::Io)?;
-    let data = private
-        .as_ref()
-        .as_any()
-        .downcast_ref::<CgroupfsInodeData>()
-        .ok_or(KernelError::Io)?;
+    let data = inode.data::<CgroupfsInodeData>().ok_or(KernelError::Io)?;
     match data {
         CgroupfsInodeData::ControlFile { cgroup, file_type } => {
             let cg = cgroup
@@ -576,12 +545,7 @@ fn cgroupfs_content(file: &File) -> Result<Vec<u8>, KernelError> {
 /// Hand `buf` to the write handler of the cgroupfs file `file`
 fn cgroupfs_write(file: &File, buf: &[u8]) -> Result<usize, KernelError> {
     let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-    let private = inode.get_private().ok_or(KernelError::Io)?;
-    let data = private
-        .as_ref()
-        .as_any()
-        .downcast_ref::<CgroupfsInodeData>()
-        .ok_or(KernelError::Io)?;
+    let data = inode.data::<CgroupfsInodeData>().ok_or(KernelError::Io)?;
 
     // Writes run under CGROUP_MUTEX (Linux cgroup_kn_lock_live for
     // cgroup.procs, subtree_control and freeze); a removed cgroup's
@@ -676,12 +640,7 @@ impl FileOps for CgroupfsFileOps {
 
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let private = inode.get_private().ok_or(KernelError::Io)?;
-        let data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<CgroupfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let data = inode.data::<CgroupfsInodeData>().ok_or(KernelError::Io)?;
 
         match data {
             CgroupfsInodeData::Directory { cgroup } => {
@@ -853,10 +812,7 @@ fn cgroupfs_revalidate(
 /// file its own directory's, a controller's file while the controller
 /// is enabled there (Linux css_clear_dir removes its nodes)
 fn still_there(dir: &Inode, d: &Dentry, inode: &Inode) -> bool {
-    let Some(p) = inode.get_private() else {
-        return false;
-    };
-    let Some(data) = p.as_any().downcast_ref::<CgroupfsInodeData>() else {
+    let Some(data) = inode.data::<CgroupfsInodeData>() else {
         return false;
     };
     let (Some(cg), Some(parent)) = (data.cgroup(), cgroup_of(dir)) else {
@@ -895,9 +851,9 @@ fn cgroupfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
         Some(sb),
         &CGROUPFS_INODE_OPS,
     ))?;
-    root_inode.set_private(try_arc(CgroupfsInodeData::Directory {
+    root_inode.set_data(CgroupfsInodeData::Directory {
         cgroup: Arc::downgrade(&root_cg),
-    })?);
+    })?;
 
     // Create root dentry
     let root_dentry = crate::fs::DentryRef::new(Dentry::new_root(root_inode, Arc::downgrade(sb)))?;

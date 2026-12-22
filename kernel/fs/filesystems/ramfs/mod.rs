@@ -40,12 +40,9 @@ use crate::mm::cache::filemap::{self, Aops};
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{
-    AsAny, DevId, FileType, Inode, InodeData, InodeMode, InodeOps, InodeRef, Timespec,
-};
+use crate::fs::inode::{DevId, FileType, Inode, InodeMode, InodeOps, InodeRef, Timespec};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::{FileSystemType, RAMFS_MAGIC, StatFs, SuperBlock, SuperOps};
-use crate::util::kalloc::try_arc;
 
 // ============================================================================
 // Ramfs Address Space Operations
@@ -413,14 +410,6 @@ impl RamfsInodeData {
     }
 }
 
-impl AsAny for RamfsInodeData {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl InodeData for RamfsInodeData {}
-
 /// The xattr space of `inode`'s file system (None: not counted)
 fn xattr_pool(inode: &Inode) -> Option<Arc<tmpfs::Acct>> {
     let sb = inode.superblock()?;
@@ -502,9 +491,11 @@ fn shmem_falloc(inode: &Inode, start: u64, end: u64, max: u64) -> Result<(), Ker
 /// Ramfs inode operations
 /// The inode of entry `name` of ramfs directory `dir`
 fn child(dir: &Inode, name: &[u8]) -> Option<InodeRef> {
-    let p = dir.get_private()?;
-    let d = p.as_ref().as_any().downcast_ref::<RamfsInodeData>()?;
-    d.children.read().get(name).cloned()
+    dir.data::<RamfsInodeData>()?
+        .children
+        .read()
+        .get(name)
+        .cloned()
 }
 
 pub struct RamfsInodeOps;
@@ -524,20 +515,10 @@ impl RamfsInodeOps {
         let noreplace = flags & RENAME_NOREPLACE != 0;
         let exchange = flags & RENAME_EXCHANGE != 0;
         // Get old directory's data
-        let old_private = old_dir.get_private().ok_or(KernelError::Io)?;
-        let old_dir_data = old_private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<RamfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let old_dir_data = old_dir.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
         // Get new directory's data
-        let new_private = new_dir.get_private().ok_or(KernelError::Io)?;
-        let new_dir_data = new_private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<RamfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let new_dir_data = new_dir.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
         // Check if same directory (optimization for simple renames)
         let same_dir = core::ptr::eq(
@@ -576,12 +557,7 @@ impl RamfsInodeOps {
                 if let Some(old_target) = children.get(new_name)
                     && old_target.mode().is_dir()
                 {
-                    let target_private = old_target.get_private().ok_or(KernelError::Io)?;
-                    let target_data = target_private
-                        .as_ref()
-                        .as_any()
-                        .downcast_ref::<RamfsInodeData>()
-                        .ok_or(KernelError::Io)?;
+                    let target_data = old_target.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
                     if !target_data.children.read().is_empty() {
                         return Err(KernelError::DirectoryNotEmpty);
                     }
@@ -617,12 +593,7 @@ impl RamfsInodeOps {
     }
 
     fn rmdir_entry(&self, dir: &Inode, name: &[u8], _d: &Dentry) -> Result<(), KernelError> {
-        let private = dir.get_private().ok_or(KernelError::Io)?;
-        let dir_data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<RamfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let dir_data = dir.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
         // First, look up the target to check it's a directory and empty
         let target_inode = {
@@ -636,11 +607,8 @@ impl RamfsInodeOps {
         }
 
         // Check if directory is empty
-        let target_private = target_inode.get_private().ok_or(KernelError::Io)?;
-        let target_data = target_private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<RamfsInodeData>()
+        let target_data = target_inode
+            .data::<RamfsInodeData>()
             .ok_or(KernelError::Io)?;
 
         if !target_data.children.read().is_empty() {
@@ -706,12 +674,7 @@ impl RamfsInodeOps {
             if let Some(old_target) = new_children.remove(new_name) {
                 // If replacing a directory, it must be empty
                 if old_target.mode().is_dir() {
-                    let target_private = old_target.get_private().ok_or(KernelError::Io)?;
-                    let target_data = target_private
-                        .as_ref()
-                        .as_any()
-                        .downcast_ref::<RamfsInodeData>()
-                        .ok_or(KernelError::Io)?;
+                    let target_data = old_target.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
                     if !target_data.children.read().is_empty() {
                         // Restore source and target
                         old_children.insert(FileName::from(old_name), source_inode);
@@ -732,12 +695,7 @@ impl RamfsInodeOps {
 
 impl InodeOps for RamfsInodeOps {
     fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
-        let private = dir.get_private().ok_or(KernelError::Io)?;
-        let ramfs_data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<RamfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let ramfs_data = dir.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
         ramfs_data
             .children
@@ -795,8 +753,14 @@ impl InodeOps for RamfsInodeOps {
     }
 
     /// tmpfs gets the inode back (Linux shmem_evict_inode ->
-    /// shmem_free_inode); a superblock already gone counts nothing
+    /// shmem_free_inode); a superblock already gone counts nothing.
+    /// Directory children are drained here so child `InodeRef`s drop
+    /// synchronously in thread context rather than in `i_callback`.
     fn evict_inode(&self, inode: &Inode) {
+        if let Some(d) = inode.data::<RamfsInodeData>() {
+            let old = core::mem::replace(&mut *d.children.write(), Children::new());
+            drop(old);
+        }
         if let Some(sb) = inode.superblock() {
             free_inode(sb);
         }
@@ -825,12 +789,7 @@ impl InodeOps for RamfsInodeOps {
             return Err(KernelError::PermissionDenied); // EPERM
         }
 
-        let private = dir.get_private().ok_or(KernelError::Io)?;
-        let dir_data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<RamfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let dir_data = dir.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
         // Check if name already exists
         if dir_data.children.read().contains_key(name) {
@@ -920,12 +879,7 @@ impl InodeOps for RamfsInodeOps {
     }
 
     fn unlink(&self, dir: &Inode, name: &[u8], _d: &Dentry) -> Result<(), KernelError> {
-        let private = dir.get_private().ok_or(KernelError::Io)?;
-        let dir_data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<RamfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let dir_data = dir.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
         // Remove from directory
         let removed_inode = {
@@ -984,12 +938,7 @@ impl InodeOps for RamfsInodeOps {
             return Err(KernelError::OperationNotSupported);
         }
 
-        let private = inode.get_private().ok_or(KernelError::Io)?;
-        let ramfs_data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<RamfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let ramfs_data = inode.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
         // An empty buffer asks for the size; ERANGE if it is too short
         ramfs_data
@@ -1018,12 +967,7 @@ impl InodeOps for RamfsInodeOps {
             return Err(KernelError::OperationNotSupported);
         }
 
-        let private = inode.get_private().ok_or(KernelError::Io)?;
-        let ramfs_data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<RamfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let ramfs_data = inode.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
         // The value is copied before the lock, fallibly; its space is
         // taken from the file system's first (Linux
@@ -1053,12 +997,7 @@ impl InodeOps for RamfsInodeOps {
         if !has_xattrs(inode) {
             return Ok(0);
         }
-        let private = inode.get_private().ok_or(KernelError::Io)?;
-        let ramfs_data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<RamfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let ramfs_data = inode.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
         let show_trusted = crate::task::capable(crate::task::CAP_SYS_ADMIN);
         ramfs_data.xattrs.list(list, show_trusted)
@@ -1069,12 +1008,7 @@ impl InodeOps for RamfsInodeOps {
             return Err(KernelError::OperationNotSupported);
         }
 
-        let private = inode.get_private().ok_or(KernelError::Io)?;
-        let ramfs_data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<RamfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let ramfs_data = inode.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
         let pool = ramfs_data.xattr_pool.get();
         let old = ramfs_data.xattrs.remove(name, pool.is_some())?;
@@ -1171,12 +1105,7 @@ impl FileOps for RamfsFileOps {
         if !inode.mode().is_dir() {
             return Err(KernelError::NotDirectory);
         }
-        let private = inode.get_private().ok_or(KernelError::Io)?;
-        let ramfs_data = private
-            .as_ref()
-            .as_any()
-            .downcast_ref::<RamfsInodeData>()
-            .ok_or(KernelError::Io)?;
+        let ramfs_data = inode.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
         // Parent directory (use same inode for root)
         let parent_ino = file
@@ -1350,14 +1279,14 @@ fn new_inode(
     // From here the inode's drop gives the reservation back
     match kind {
         Kind::File => {
-            inode.set_private(try_arc(RamfsInodeData::new_file())?);
+            inode.set_data(RamfsInodeData::new_file())?;
             file_mapping(sb, &inode);
         }
-        Kind::Dir => inode.set_private(try_arc(RamfsInodeData::new_dir())?),
+        Kind::Dir => inode.set_data(RamfsInodeData::new_dir())?,
         Kind::Symlink(t) => {
             // Before the inode is visible (Linux inode_set_cached_link)
             inode.set_link(t.into_vec().into_boxed_slice());
-            inode.set_private(try_arc(RamfsInodeData::new_symlink())?);
+            inode.set_data(RamfsInodeData::new_symlink())?;
         }
         // Devices use the block or char layer, no ramfs data
         Kind::Dev(_) => {}
@@ -1387,12 +1316,7 @@ fn add_new(
     time: Timespec,
 ) -> Result<InodeRef, KernelError> {
     let sb = dir.superblock().ok_or(KernelError::Io)?;
-    let private = dir.get_private().ok_or(KernelError::Io)?;
-    let dir_data = private
-        .as_ref()
-        .as_any()
-        .downcast_ref::<RamfsInodeData>()
-        .ok_or(KernelError::Io)?;
+    let dir_data = dir.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
     if dir_data.children.read().contains_key(name) {
         return Err(KernelError::AlreadyExists);
     }
@@ -1460,12 +1384,7 @@ pub fn ramfs_create_file_with_timestamp(
     mtime: Timespec,
 ) -> Result<DentryRef, KernelError> {
     let dir = parent.get_inode().ok_or(KernelError::NotFound)?;
-    let private = dir.get_private().ok_or(KernelError::Io)?;
-    let dir_data = private
-        .as_ref()
-        .as_any()
-        .downcast_ref::<RamfsInodeData>()
-        .ok_or(KernelError::Io)?;
+    let dir_data = dir.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
     if dir_data.children.read().contains_key(name) {
         return Err(KernelError::AlreadyExists);
     }
@@ -1493,8 +1412,7 @@ fn fill_pages(inode: &Inode, content: &[u8]) -> Result<(), KernelError> {
 /// Give an existing (empty) ramfs regular file `content`: the body a
 /// hard-linked initramfs entry brings after its first name was made
 pub fn ramfs_fill_file(inode: &Inode, content: &[u8]) -> Result<(), KernelError> {
-    let private = inode.get_private().ok_or(KernelError::Io)?;
-    if private.as_any().downcast_ref::<RamfsInodeData>().is_none() {
+    if inode.data::<RamfsInodeData>().is_none() {
         return Err(KernelError::Io);
     }
     if inode.mode().is_symlink() || inode.mode().is_dir() {

@@ -9,8 +9,8 @@ use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
 use crate::sync::rcu::RcuHead;
-use crate::sync::{SpinRwLock, Spinlock, SpinlockGuard};
-use crate::util::kalloc::try_box_uninit;
+use crate::sync::{Spinlock, SpinlockGuard};
+use crate::util::kalloc::{try_box, try_box_uninit};
 use crate::util::list;
 use ::core::sync::atomic::{AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
@@ -554,14 +554,6 @@ pub fn generic_fillattr(inode: &Inode) -> InodeAttr {
     }
 }
 
-/// Filesystem-specific data attached to an inode
-pub trait InodeData: Send + Sync + AsAny {}
-
-/// Trait for downcasting to concrete types
-pub trait AsAny: Send + Sync {
-    fn as_any(&self) -> &dyn core::any::Any;
-}
-
 /// One inode timestamp (Linux i_{a,m,c}time_sec / _nsec): two atomics,
 /// read lock-free; a reader racing a writer can see the new seconds with
 /// the old nanoseconds, as on Linux
@@ -1045,9 +1037,6 @@ pub struct Inode {
     /// `inode_dio_end`, waited for by `inode_dio_wait`
     i_dio_count: AtomicU32,
 
-    /// Filesystem-specific private data
-    pub private: ManuallyDrop<SpinRwLock<Option<Arc<dyn InodeData>>>>,
-
     /// A FIFO's pipe while it is open, and how many files have it open
     /// (Linux inode->i_pipe and pipe->files)
     pub i_pipe: ManuallyDrop<Spinlock<PipeSlot>>,
@@ -1099,12 +1088,14 @@ pub struct Inode {
     /// with no reference; freed with the inode's memory, a grace period
     /// after its teardown (Linux ->free_inode: `i_callback`)
     i_link: ManuallyDrop<spin::Once<alloc::boxed::Box<[u8]>>>,
-    /// File system data an RCU walk reads with no reference (Linux: the
-    /// fields of a file system's inode its ->free_inode releases, as
-    /// proc_inode's pid): set once before the inode is visible, dropped
-    /// by `i_callback` a grace period after the teardown, so its drop
-    /// must be fit for an RCU callback (no sleep; spin leaves only)
-    i_private_rcu: ManuallyDrop<spin::Once<Arc<dyn InodeData>>>,
+    /// Filesystem-specific private data (Linux `i_private` / container_of
+    /// filesystem inode freed in `->free_inode`): set once before the inode
+    /// is visible (`Inode::set_data`), borrowed lock-free under both
+    /// ref-walks and RCU walks (`Inode::data`), and dropped by `i_callback`
+    /// a grace period after teardown, so its `Drop` must be fit for an RCU
+    /// callback (no sleeping; any sleeping teardown belongs in
+    /// `InodeOps::evict_inode`).
+    i_private: ManuallyDrop<spin::Once<Box<dyn core::any::Any + Send + Sync>>>,
     /// Linux i_lock: a spin lock over its dentries and the `i_state`
     /// writes, taken before any d_lock (`fs::dentry`)
     pub(super) i_lock: Spinlock<ILocked>,
@@ -1400,7 +1391,6 @@ impl Inode {
             i_op: i.i_op,
             i_rwsem: RwSem::new(()),
             i_dio_count: AtomicU32::new(0),
-            private: ManuallyDrop::new(SpinRwLock::new(None)),
             i_pipe: ManuallyDrop::new(Spinlock::new(None)),
             i_data: ManuallyDrop::new(crate::mm::cache::filemap::AddressSpace::new()),
             fsnotify: ManuallyDrop::new(crate::io::inotify::Marks::default()),
@@ -1415,7 +1405,7 @@ impl Inode {
             i_sequence: crate::task::futex::KeySeq::new(),
             i_sb_list: list::Link::new(),
             i_link: ManuallyDrop::new(spin::Once::new()),
-            i_private_rcu: ManuallyDrop::new(spin::Once::new()),
+            i_private: ManuallyDrop::new(spin::Once::new()),
             i_lock: Spinlock::new(ILocked {
                 i_dentry: list::List::new(),
             }),
@@ -1430,20 +1420,27 @@ impl Inode {
         debug_assert!(t.is_none(), "inode: a symlink's target set twice");
     }
 
-    /// Give a new inode its RCU-readable data ([`Inode::private_rcu`]),
-    /// before it is visible to any lookup; once
-    pub fn set_private_rcu(&self, d: Arc<dyn InodeData>) {
-        let mut d = Some(d);
-        self.i_private_rcu
-            .call_once(|| d.take().expect("inode: set_private_rcu"));
-        debug_assert!(d.is_none(), "inode: RCU data set twice");
+    /// Attach filesystem-specific private data to this inode, once, before
+    /// it is visible to any lookup.
+    ///
+    /// Returns `Err(KernelError::OutOfMemory)` on allocation failure.
+    /// Panics if called more than once on the same inode.
+    pub fn set_data<T: Send + Sync + 'static>(&self, data: T) -> Result<(), KernelError> {
+        let boxed: Box<dyn core::any::Any + Send + Sync> = try_box(data)?;
+        let mut d = Some(boxed);
+        self.i_private
+            .call_once(|| d.take().expect("inode: set_data"));
+        assert!(d.is_none(), "inode: private data set twice");
+        Ok(())
     }
 
-    /// Its RCU-readable file system data: readable by any borrower of
-    /// the inode, an RCU walk's too, since it is fixed and freed only
-    /// with the memory
-    pub fn private_rcu(&self) -> Option<&dyn InodeData> {
-        self.i_private_rcu.get().map(|a| &**a)
+    /// Borrow this inode's filesystem-specific private data as `&T`, if
+    /// present and of type `T`. Lock-free (no lock, no `Arc::clone`) and
+    /// safe under both ref-walks and RCU walks: the data is fixed before
+    /// publish and freed only in `i_callback` after the RCU grace period.
+    #[inline]
+    pub fn data<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.i_private.get()?.downcast_ref::<T>()
     }
 
     /// Its change counter (Linux inode_query_iversion)
@@ -1723,16 +1720,6 @@ impl Inode {
     /// (SB_SYNCHRONOUS; there is no per-inode S_SYNC, chattr +S)
     pub fn is_sync(&self) -> bool {
         self.superblock().is_some_and(|sb| sb.synchronous())
-    }
-
-    /// Set filesystem-specific private data
-    pub fn set_private(&self, data: Arc<dyn InodeData>) {
-        *self.private.write() = Some(data);
-    }
-
-    /// Get filesystem-specific private data
-    pub fn get_private(&self) -> Option<Arc<dyn InodeData>> {
-        self.private.read().clone()
     }
 
     /// Largest size this inode's filesystem allows (s_maxbytes)
@@ -2164,8 +2151,6 @@ unsafe fn destroy_inode(i: *mut Inode) {
     // SAFETY: as above
     unsafe { drop_field(&raw mut (*i).i_wb) };
     // SAFETY: as above
-    unsafe { drop_field(&raw mut (*i).private) };
-    // SAFETY: as above
     unsafe { drop_field(&raw mut (*i).i_pipe) };
     // SAFETY: as above
     unsafe { drop_field(&raw mut (*i).sb) };
@@ -2231,7 +2216,6 @@ const _: () = {
         i_op,
         i_rwsem,
         i_dio_count,
-        private,
         i_pipe,
         i_data,
         fsnotify,
@@ -2246,15 +2230,15 @@ const _: () = {
         i_sequence,
         i_sb_list,
         i_link,
-        i_private_rcu,
+        i_private,
         i_lock,
     );
     assert!(!core::mem::needs_drop::<Inode>());
 };
 
 /// The inode's memory, a grace period after its teardown (Linux
-/// i_callback -> ->free_inode): a symlink's `i_link` and the RCU data
-/// (procfs's pid), then the block
+/// i_callback -> ->free_inode): a symlink's `i_link` and filesystem
+/// private data (`i_private`), then the block
 ///
 /// # Safety
 /// `p` is an inode `destroy_inode` tore down, freed once, a grace period
@@ -2266,7 +2250,7 @@ unsafe fn i_callback(p: *const ()) {
     // dropped once, here
     unsafe { drop_field(&raw mut (*i).i_link) };
     // SAFETY: as above
-    unsafe { drop_field(&raw mut (*i).i_private_rcu) };
+    unsafe { drop_field(&raw mut (*i).i_private) };
     // SAFETY: the block `Inode::alloc` made (`Box::into_raw`), freed
     // once; `Inode` has no drop glue (`no_glue`), so this only frees it
     drop(unsafe { Box::from_raw(i) });
@@ -2363,5 +2347,71 @@ mod tests {
             var_waitqueue(i.dio_key()),
             var_waitqueue(i.dio_key())
         ));
+    }
+
+    #[test]
+    fn private_data_typed_and_rcu_drop() {
+        use core::sync::atomic::AtomicUsize;
+
+        struct Foo {
+            val: u64,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for Foo {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        struct Bar;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let i = Inode::alloc(Inode::new(
+            7,
+            InodeMode::regular(0o644),
+            0,
+            0,
+            0,
+            Timespec::ZERO,
+            None,
+            &TEST_OPS,
+        ))
+        .unwrap();
+
+        // Unset slot returns None
+        assert!(i.data::<Foo>().is_none());
+
+        // Set once and borrow lock-free
+        i.set_data(Foo {
+            val: 42,
+            drops: drops.clone(),
+        })
+        .unwrap();
+        assert_eq!(i.data::<Foo>().map(|f| f.val), Some(42));
+        // Wrong type downcast returns None
+        assert!(i.data::<Bar>().is_none());
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        // Dropping the last InodeRef runs i_callback (synchronously in host tests)
+        // and frees the private data.
+        drop(i);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "private data set twice")]
+    fn set_data_twice_panics() {
+        let i = Inode::alloc(Inode::new(
+            8,
+            InodeMode::regular(0o644),
+            0,
+            0,
+            0,
+            Timespec::ZERO,
+            None,
+            &TEST_OPS,
+        ))
+        .unwrap();
+        i.set_data(1u32).unwrap();
+        let _ = i.set_data(2u32);
     }
 }

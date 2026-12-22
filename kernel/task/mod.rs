@@ -2714,15 +2714,8 @@ pub fn cgroup_from_fd(fd: i32) -> KernelResult<Arc<crate::cgroup::Cgroup>> {
         .files()
         .and_then(|t| t.lock().get(Fd::from_raw(fd)))
         .ok_or(KernelError::BadFd)?;
-    let private = file
-        .get_inode()
-        .and_then(|i| i.get_private())
-        .ok_or(KernelError::BadFd)?;
-    let data = private
-        .as_any()
-        .downcast_ref::<CgroupfsInodeData>()
-        .ok_or(KernelError::BadFd)?;
-    let CgroupfsInodeData::Directory { cgroup } = data else {
+    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+    let Some(CgroupfsInodeData::Directory { cgroup }) = inode.data::<CgroupfsInodeData>() else {
         return Err(KernelError::BadFd);
     };
     cgroup

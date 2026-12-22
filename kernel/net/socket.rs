@@ -22,9 +22,7 @@ use core::any::Any;
 use core::sync::atomic::Ordering;
 
 use crate::fs::file::{File, FileOps, RwFlags, flags as fflags, nowait_rw};
-use crate::fs::inode::{
-    AsAny, Inode, InodeData, InodeMode, InodeOps, InodeRef, setattr_copy_times,
-};
+use crate::fs::inode::{Inode, InodeMode, InodeOps, InodeRef, setattr_copy_times};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::PollTable;
 use crate::net::msg::{Dst, MSG_DONTWAIT, MSG_NOSIGNAL, RecvMsg, SendMsg, Src};
@@ -221,15 +219,10 @@ pub trait ProtoOps: Send + Sync {
 }
 
 /// Inode private data: the protocol socket (Linux SOCKET_I), once it
-/// has one (Linux sock->sk is NULL until sock_graft)
-struct SockInode(spin::Once<Arc<dyn ProtoOps>>);
-
-impl AsAny for SockInode {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-impl InodeData for SockInode {}
+/// has one (Linux sock->sk is NULL until sock_graft); cleared on eviction
+/// so protocol sockets drop synchronously in `evict_inode`, never in an
+/// RCU callback.
+struct SockInode(crate::sync::Spinlock<Option<Arc<dyn ProtoOps>>>);
 
 /// A new socket inode's permissions (Linux sock_alloc: S_IRWXUGO)
 pub const SOCK_MODE: u16 = 0o777;
@@ -257,6 +250,11 @@ impl InodeOps for SockInodeOps {
             s.sk().mode.store(perm, Ordering::Relaxed);
         }
     }
+
+    fn evict_inode(&self, inode: &Inode) {
+        let sock = inode.data::<SockInode>().and_then(|s| s.0.lock().take());
+        drop(sock);
+    }
 }
 
 /// The protocol socket behind a file, if it is a socket
@@ -269,8 +267,7 @@ pub fn sock_of(file: &File) -> Option<Arc<dyn ProtoOps>> {
 }
 
 fn inode_sock(inode: &Inode) -> Option<Arc<dyn ProtoOps>> {
-    let p = inode.get_private()?;
-    p.as_any().downcast_ref::<SockInode>()?.0.get().cloned()
+    inode.data::<SockInode>()?.0.lock().clone()
 }
 
 /// A new sockfs file without a protocol socket yet (Linux sock_alloc,
@@ -297,7 +294,7 @@ impl NewSock {
             &SockInodeOps,
         ))?;
         let fown = try_arc(crate::io::fasync::FOwner::default())?;
-        inode.set_private(try_arc(SockInode(spin::Once::new()))?);
+        inode.set_data(SockInode(crate::sync::Spinlock::new(None)))?;
         // On sockfs (Linux sock_alloc_file: alloc_file_pseudo, dname
         // "socket:[ino]")
         let path = crate::fs::filesystems::pseudo::SOCKFS.path("", inode.clone())?;
@@ -316,10 +313,8 @@ impl NewSock {
     pub fn graft(self, sock: Arc<dyn ProtoOps>) -> FileRef {
         sock.sk().ino.store(self.inode.ino, Ordering::Release);
         sock.sk().fown.call_once(|| self.fown);
-        if let Some(p) = self.inode.get_private()
-            && let Some(i) = p.as_any().downcast_ref::<SockInode>()
-        {
-            i.0.call_once(|| sock);
+        if let Some(i) = self.inode.data::<SockInode>() {
+            *i.0.lock() = Some(sock);
         }
         self.file
     }
