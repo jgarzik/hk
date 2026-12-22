@@ -41,22 +41,22 @@
 //!   (Linux epnested_mutex), with no spin lock held.
 
 use crate::fs::FileRef;
-use crate::util::kalloc::{try_arc, try_arc_cyclic};
+use crate::util::kalloc::try_arc;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::fs::KernelError;
 use crate::fs::file::{File, FileOps, flags};
 use crate::fs::io::fget;
 use crate::io::pipe::FD_CLOEXEC;
-use crate::io::poll::{POLLIN, POLLRDNORM, PollTable};
+use crate::io::poll::{
+    POLLIN, POLLRDNORM, PollConsumer, PollOwner, PollQueue, PollReg, PollTable, PollWakeAction,
+};
 use crate::sync::IrqSpinlock;
-use crate::sync::waitqueue::{WaitEntry, WaitQueue};
+use crate::sync::waitqueue::WaitQueue;
 use crate::task::Fd;
-use crate::task::sched::WakeMode;
 use crate::time::Deadline;
 use crate::uaccess::{UserPtr, access_ok};
 use crate::util::error::KernelResult;
@@ -119,58 +119,75 @@ const EP_MAX_EVENTS: usize = i32::MAX as usize / core::mem::size_of::<EpollEvent
 // Items
 // ============================================================================
 
-/// An item's callback entries on its file's wait queues, and the owners
-/// those queues live in (kept alive while registered)
-pub struct EpRegs {
-    entries: Vec<(*const WaitQueue, Pin<alloc::boxed::Box<WaitEntry>>)>,
-    owners: Vec<Arc<dyn core::any::Any + Send + Sync>>,
-    /// The item the entries call back to
-    item: *const EpItem,
-    /// No memory for an entry: no more are made (Linux ep_pqueue.epi
-    /// cleared)
+/// Local sink used during `EPOLL_CTL_ADD` to collect an item's [`PollReg`]s
+/// while polling its file outside `EpItem.regs` (Linux `ep_ptable_queue_proc`).
+struct EpSink {
+    regs: Vec<PollReg>,
+    consumer: Arc<dyn PollConsumer>,
+    /// No memory for an entry: no more are made (Linux `ep_pqueue.epi` cleared)
     failed: bool,
 }
 
-// SAFETY: the raw pointers are only followed under the owning locks
-// (module docs)
-unsafe impl Send for EpRegs {}
-
-impl EpRegs {
-    /// Register a callback entry on `wq` (Linux ep_ptable_queue_proc)
-    pub(crate) fn add(&mut self, wq: &WaitQueue) {
-        if self.failed || self.entries.iter().any(|(q, _)| core::ptr::eq(*q, wq)) {
+impl PollQueue for EpSink {
+    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner) {
+        if self.failed || self.regs.iter().any(|r| r.is_on(wq)) {
             return;
         }
-        // SAFETY: `self.item` lives in the epoll item map and `unregister()`
-        // removes all `regs` entries before the item is dropped.
-        let func = unsafe { WaitEntry::for_handler::<EpItem>(self.item) };
-        let room = crate::util::kmem::try_reserve(&mut self.entries, 1);
-        let Ok(e) = room.and_then(|()| crate::util::kalloc::try_box(func)) else {
+        if crate::util::kmem::try_reserve(&mut self.regs, 1).is_err() {
             self.failed = true;
             return;
+        }
+        match PollReg::register(wq, self.consumer.clone(), owner) {
+            Ok(reg) => self.regs.push(reg),
+            Err(_) => self.failed = true,
+        }
+    }
+}
+
+/// [`PollConsumer`] adapter for an [`EpItem`] (Linux `ep_poll_callback`).
+///
+/// Holds a `Weak<EpItem>` so `EpItem -> regs -> PollReg -> EpConsumer` never
+/// forms a reference cycle.
+struct EpConsumer(Weak<EpItem>);
+
+impl PollConsumer for EpConsumer {
+    /// A wakeup on one of an item's queues (Linux ep_poll_callback): under
+    /// that queue's lock, possibly in an interrupt; queues the item and
+    /// wakes the epoll's waiters.
+    fn wake(&self, key: u32) -> PollWakeAction {
+        let Some(item) = self.0.upgrade() else {
+            return PollWakeAction::Ignore;
         };
-        let e = alloc::boxed::Box::into_pin(e);
-        wq.add_wait_queue(e.as_ref());
-        self.entries.push((core::ptr::from_ref::<WaitQueue>(wq), e));
-    }
-
-    /// Keep `owner` alive while registered
-    pub(crate) fn hold(&mut self, owner: Arc<dyn core::any::Any + Send + Sync>) {
-        if self.failed || crate::util::kmem::try_reserve(&mut self.owners, 1).is_err() {
-            self.failed = true;
-            return;
+        let events = item.events.load(Ordering::Acquire);
+        // A wakeup that names its events and none this item waits for is
+        // not one (Linux: pollflags && !(pollflags & epi->event.events))
+        if item.dead.load(Ordering::Acquire)
+            || events & !EP_PRIVATE_BITS == 0
+            || (key != 0 && key & events == 0)
+        {
+            return PollWakeAction::Ignore;
         }
-        self.owners.push(owner);
-    }
-
-    /// Remove every entry (the queues' owners are dropped after)
-    fn clear(&mut self) {
-        for (wq, e) in self.entries.drain(..) {
-            // SAFETY: the queue belongs to the file (alive: unregistering
-            // runs before its last close completes) or to `owners`
-            unsafe { (*wq).remove_wait_queue(e.as_ref()) };
+        let Some(ep) = item.ep.upgrade() else {
+            return PollWakeAction::Ignore;
+        };
+        let mut maybe_item = Some(item);
+        let queued = {
+            let mut rdl = ep.lock.lock();
+            if maybe_item.as_ref().is_some_and(|i| i.rdlink.is_linked()) {
+                false
+            } else if let Some(it) = maybe_item.take() {
+                rdl.push_back(it);
+                true
+            } else {
+                false
+            }
+        };
+        drop(maybe_item);
+        if queued {
+            ep.wq.wake_all();
+            ep.poll_wq.wake_poll(u32::from(POLLIN));
         }
-        self.owners.clear();
+        PollWakeAction::Keep
     }
 }
 
@@ -185,20 +202,18 @@ pub struct EpItem {
     /// The file's address: no reference (its last close removes the
     /// item; Linux epi->ffd.file)
     file: *const File,
-    /// The epoll it belongs to; alive while the item's entries are
-    /// registered (the epoll unregisters them before it is freed)
-    ep_raw: *const Eventpoll,
+    /// The epoll it belongs to
     ep: Weak<Eventpoll>,
     /// The user's event mask and data (Linux epi->event)
     events: AtomicU32,
     data: AtomicU64,
     /// Removed: no longer reported or queued
     dead: AtomicBool,
-    regs: crate::sync::Spinlock<EpRegs>,
+    regs: crate::sync::Spinlock<Vec<PollReg>>,
 }
 
-// SAFETY: `ep_raw` is followed only while registered (see above); the
-// rest is atomics and locks
+// SAFETY: `file` is only dereferenced via `FileRef::try_get` under `Eventpoll.mtx`
+// or an RCU read lock while linked; all other fields are `Send + Sync`
 unsafe impl Send for EpItem {}
 // SAFETY: as Send
 unsafe impl Sync for EpItem {}
@@ -226,50 +241,19 @@ impl EpItem {
         unsafe { FileRef::try_get(self.file) }
     }
 
-    /// Stop receiving callbacks
+    /// Stop receiving callbacks: unlink every [`PollReg`] under `self.regs`
+    /// so concurrent unregistrations wait until all entries leave their wait
+    /// queues, then drop the boxes/owners after releasing the spinlock.
     fn unregister(&self) {
         self.dead.store(true, Ordering::Release);
-        self.regs.lock().clear();
-    }
-}
-
-impl crate::sync::waitqueue::WaitHandler for EpItem {
-    /// A wakeup on one of an item's queues (Linux ep_poll_callback): under
-    /// that queue's lock, possibly in an interrupt; queues the item and
-    /// wakes the epoll's waiters
-    fn wake(&self, _e: &WaitEntry, _mode: WakeMode, key: usize) -> bool {
-        let item = self;
-        // SAFETY: the epoll unregisters its items before it goes
-        let ep = unsafe { &*item.ep_raw };
-        let events = item.events.load(Ordering::Acquire);
-        // A wakeup that names its events and none this item waits for is
-        // not one (Linux: pollflags && !(pollflags & epi->event.events))
-        if item.dead.load(Ordering::Acquire)
-            || events & !EP_PRIVATE_BITS == 0
-            || (key != 0 && key as u32 & events == 0)
-        {
-            return false;
-        }
-        let queued = {
-            let mut rdl = ep.lock.lock();
-            if item.rdlink.is_linked() {
-                false
-            } else {
-                // SAFETY: the item is alive while its entries are registered
-                // (the map's Arc goes only after they are removed)
-                let arc = unsafe {
-                    Arc::increment_strong_count(item);
-                    Arc::from_raw(item)
-                };
-                rdl.push_back(arc);
-                true
+        let regs = {
+            let mut guard = self.regs.lock();
+            for reg in guard.iter() {
+                reg.unlink();
             }
+            core::mem::take(&mut *guard)
         };
-        if queued {
-            ep.wq.wake_all();
-            ep.poll_wq.wake_poll(u32::from(POLLIN));
-        }
-        true
+        drop(regs);
     }
 }
 
@@ -362,43 +346,36 @@ impl Eventpoll {
         if items.contains_key(&k) {
             return Err(KernelError::AlreadyExists);
         }
-        let item = try_arc_cyclic(|w: &Weak<EpItem>| EpItem {
+        let item = try_arc(EpItem {
             rdlink: Link::new(),
             fllink: Link::new(),
             fd,
             file: FileRef::as_ptr(file),
-            ep_raw: Arc::as_ptr(self),
             ep: Arc::downgrade(self),
             events: AtomicU32::new(ev.events),
             data: AtomicU64::new(ev.data),
             dead: AtomicBool::new(false),
-            regs: crate::sync::Spinlock::new(EpRegs {
-                entries: Vec::new(),
-                owners: Vec::new(),
-                item: w.as_ptr(),
-                failed: false,
-            }),
+            regs: crate::sync::Spinlock::new(Vec::new()),
         })?;
+        let consumer: Arc<dyn PollConsumer> = try_arc(EpConsumer(Arc::downgrade(&item)))?;
         items.insert(k, item.clone());
         file.f_ep.lock().push_back(item.clone());
         // Register the callbacks (Linux ep_item_poll with the queue
         // proc), under `mtx` as Linux: the file's poll may sleep, so its
         // entries are made in a local list and swapped into the item
         // after (only this add registers: nothing allocates under `regs`)
-        let mut local = EpRegs {
-            entries: Vec::new(),
-            owners: Vec::new(),
-            item: Arc::as_ptr(&item),
+        let mut local = EpSink {
+            regs: Vec::new(),
+            consumer,
             failed: false,
         };
         let revents = {
-            let mut pt = PollTable::for_epoll(&mut local);
+            let mut pt = PollTable::new(&mut local);
             u32::from(file.f_op.poll(file, Some(&mut pt)))
         };
         {
             let mut regs = item.regs.lock();
-            core::mem::swap(&mut regs.entries, &mut local.entries);
-            core::mem::swap(&mut regs.owners, &mut local.owners);
+            *regs = local.regs;
         }
         if local.failed {
             // Linux: ep_remove, whatever the poll said
@@ -625,7 +602,7 @@ impl Eventpoll {
     /// Unregister every watched item and drain the ready list via `&self`
     /// under `self.mtx` / `self.lock` (Linux `ep_clear_and_put`), called from
     /// `EpollFileOps::release()` before `&mut self` in `Drop` so concurrent
-    /// `ep_poll_callback(&*item.ep_raw)` calls never alias `&mut Eventpoll`.
+    /// `EpConsumer::wake` callbacks never alias `&mut Eventpoll`.
     fn clear(&self) {
         let items = {
             let mut m = self.mtx.lock();

@@ -985,7 +985,6 @@ impl File {
 
     /// The open file's mode and capability flags (Linux `file->f_mode`).
     #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "Linux file->f_mode accessor"))]
     pub fn f_mode(&self) -> FMode {
         self.f_mode
     }

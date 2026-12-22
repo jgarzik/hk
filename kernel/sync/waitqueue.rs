@@ -90,9 +90,31 @@ pub const WQ_AUTOREMOVE: u8 = 2;
 /// when the callback clears its state and wakes pollers)
 pub const WQ_ONCE: u8 = 4;
 
+/// Outcome of a wait-queue entry's wake callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeOutcome {
+    /// Wakeup did not apply (e.g. poll key mismatch); keep the entry queued
+    /// and do not count it as woken.
+    Ignore,
+    /// Wakeup delivered; keep the entry queued unless `WQ_AUTOREMOVE` is set.
+    Keep,
+    /// Wakeup delivered; unlink this entry under the queue lock before
+    /// returning (one-shot wakeup).
+    Remove,
+}
+
+impl WakeOutcome {
+    /// Convert a boolean wake result into [`WakeOutcome::Keep`] or
+    /// [`WakeOutcome::Ignore`].
+    #[inline]
+    pub const fn from_woke(woke: bool) -> Self {
+        if woke { Self::Keep } else { Self::Ignore }
+    }
+}
+
 /// An entry's wake function (Linux wait_queue_func_t): called under the
-/// queue lock with the wake mode and key; true if it woke its waiter
-pub type WakeFn = fn(&WaitEntry, WakeMode, usize) -> bool;
+/// queue lock with the wake mode and key.
+pub type WakeFn = fn(&WaitEntry, WakeMode, usize) -> WakeOutcome;
 
 /// Typed wakeup handler borrowing `&Self` from a [`WaitEntry`] created with
 /// [`WaitEntry::for_handler`].
@@ -159,11 +181,11 @@ impl WaitEntry {
     /// `owner` must remain valid and immutable for `&T` for as long as this
     /// `WaitEntry` can be linked on any `WaitQueue`.
     pub unsafe fn for_handler<T: WaitHandler>(owner: *const T) -> Self {
-        fn trampoline<T: WaitHandler>(e: &WaitEntry, mode: WakeMode, key: usize) -> bool {
+        fn trampoline<T: WaitHandler>(e: &WaitEntry, mode: WakeMode, key: usize) -> WakeOutcome {
             // SAFETY: caller of `for_handler` guarantees `e.data` was exposed
             // from a live `*const T` while this entry is linked on a `WaitQueue`.
             let owner = unsafe { &*core::ptr::with_exposed_provenance::<T>(e.data) };
-            owner.wake(e, mode, key)
+            WakeOutcome::from_woke(owner.wake(e, mode, key))
         }
         Self::with_func(Some(trampoline::<T>), owner.expose_provenance())
     }
@@ -188,24 +210,38 @@ impl WaitEntry {
     pub fn is_queued(&self) -> bool {
         !self.wq.load(Ordering::Acquire).is_null()
     }
-}
 
-impl Drop for WaitEntry {
-    fn drop(&mut self) {
+    /// True if currently linked on `wq`.
+    pub fn is_on(&self, wq: &WaitQueue) -> bool {
+        core::ptr::eq(self.wq.load(Ordering::Acquire), wq)
+    }
+
+    /// Unlink this entry from whatever wait queue it is currently on, if any.
+    ///
+    /// # Safety
+    /// If this entry is currently linked on a [`WaitQueue`], that queue must
+    /// still be alive.
+    pub unsafe fn unlink(self: Pin<&Self>) {
         let wq = self.wq.load(Ordering::Acquire);
-        // SAFETY: the queue outlives its entries (module docs)
+        // SAFETY: caller guarantees the queue outlives this entry while linked
         if let Some(wq) = unsafe { wq.as_ref() } {
-            // SAFETY: pinned until now, and this is its last use
-            wq.remove_wait_queue(unsafe { Pin::new_unchecked(&*self) });
+            wq.remove_wait_queue(self);
         }
     }
 }
 
+impl Drop for WaitEntry {
+    fn drop(&mut self) {
+        // SAFETY: pinned until now, and the queue outlives its entries (module docs)
+        unsafe { Pin::new_unchecked(&*self).unlink() };
+    }
+}
+
 /// Wake `e`'s task (Linux default_wake_function)
-fn default_wake(e: &WaitEntry, mode: WakeMode, _key: usize) -> bool {
+fn default_wake(e: &WaitEntry, mode: WakeMode, _key: usize) -> WakeOutcome {
     // SAFETY: `default_wake` is only invoked for entries with `func == None`
     // while linked under `self.head`, so the waiting task is live.
-    try_to_wake_up(unsafe { e.task() }, mode)
+    WakeOutcome::from_woke(try_to_wake_up(unsafe { e.task() }, mode))
 }
 
 /// A wait queue for blocking synchronization
@@ -605,16 +641,16 @@ impl WaitQueue {
                 // entries stay alive across the callback under `self.head`.
                 let e = unsafe { &*p };
                 e.wq.store(core::ptr::null_mut(), Ordering::Release);
-                if !e.func.unwrap_or(default_wake)(e, mode, key) {
+                if e.func.unwrap_or(default_wake)(e, mode, key) == WakeOutcome::Ignore {
                     continue;
                 }
             } else {
-                let woke = e.func.unwrap_or(default_wake)(e, mode, key);
-                if !woke {
+                let outcome = e.func.unwrap_or(default_wake)(e, mode, key);
+                if outcome == WakeOutcome::Ignore {
                     cur.move_next();
                     continue;
                 }
-                if flags & WQ_AUTOREMOVE != 0 {
+                if outcome == WakeOutcome::Remove || flags & WQ_AUTOREMOVE != 0 {
                     let Some(p) = cur.remove_current() else {
                         break;
                     };

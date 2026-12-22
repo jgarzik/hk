@@ -174,12 +174,7 @@ impl OpReq {
             } => super::rw::run_blocking(file, &self.sqe, *write, *flags, mem),
             Body::Failed(e) => Err(*e),
         };
-        r.map_err(|e| match e {
-            KernelError::RestartSys | KernelError::RestartNoIntr | KernelError::RestartNoHand => {
-                KernelError::Interrupted
-            }
-            e => e,
-        })
+        r.map_err(crate::io::kiocb::restart_to_eintr)
     }
 
     /// Post its CQE for `res` (unless IOSQE_CQE_SKIP_SUCCESS and a

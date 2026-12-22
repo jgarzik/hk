@@ -9,6 +9,7 @@ pub mod fasync;
 pub mod fsnotify;
 pub mod inotify;
 pub mod io_uring;
+pub mod kiocb;
 pub mod pipe;
 pub mod poll;
 pub mod poll_sys;

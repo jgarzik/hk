@@ -417,7 +417,9 @@ impl IoRing {
             return true;
         }
         if let Some(res) = self.issue(sg.get(), sqe) {
-            let res = res.unwrap_or_else(KernelError::to_errno_neg);
+            let res = res
+                .map_err(crate::io::kiocb::restart_to_eintr)
+                .unwrap_or_else(KernelError::to_errno_neg);
             if sqe.flags & IOSQE_CQE_SKIP_SUCCESS == 0 || res < 0 {
                 self.post_cqe(sqe.user_data, res, 0);
             }

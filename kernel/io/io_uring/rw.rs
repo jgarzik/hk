@@ -35,11 +35,11 @@ use crate::fs::FileRef;
 use crate::fs::file::{File, RwFlags};
 use crate::fs::iov::IoVec;
 use crate::fs::iov_iter::{IovDest, IovSource};
+use crate::io::kiocb;
 use crate::mm::vma::gup::{PageSeg, PinnedPages, PinnedSlice};
 use crate::task::current::current;
 use crate::task::tasklist::TaskRef;
 use crate::task::{Cred, override_creds};
-use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
 use crate::util::list::Link;
@@ -49,21 +49,14 @@ use crate::util::smallvec::SmallVec;
 /// read(2)/write(2) (EBADF)
 fn rw_file(r: &IoRing, s: &Submit, sqe: &IoUringSqe, write: bool) -> KernelResult<FileRef> {
     let file = r.sqe_file(s, sqe)?;
-    let ok = if write {
-        file.is_writable()
-    } else {
-        file.is_readable()
-    };
-    if !ok {
-        return Err(KernelError::BadFd);
-    }
+    kiocb::check_file_mode(&file, write)?;
     Ok(file)
 }
 
 /// The SQE's RWF_* flags (rw_flags): unknown ones are EOPNOTSUPP (Linux
 /// kiocb_set_rw_flags)
 fn rw_flags(sqe: &IoUringSqe) -> KernelResult<RwFlags> {
-    crate::fs::iov::rwf_check(sqe.op_flags as i32)
+    kiocb::check_rw_flags(sqe.op_flags as i32)
 }
 
 /// How a read or write names its memory
@@ -82,12 +75,7 @@ pub enum Kind {
 /// a READV/WRITEV (`len` iovecs at `addr`, checked and cut like readv's:
 /// Linux io_import_iovec -> __import_iovec)
 fn import(sqe: &IoUringSqe, kind: Kind) -> KernelResult<alloc::vec::Vec<IoVec>> {
-    if kind == Kind::Vec {
-        let n = i32::try_from(sqe.len).map_err(|_| KernelError::InvalidArgument)?;
-        return crate::fs::iov::import_iovec(UserPtr::new(sqe.addr), n);
-    }
-    let seg = crate::fs::io::import_ubuf(UserPtr::new(sqe.addr), u64::from(sqe.len))?;
-    crate::util::kmem::try_to_vec(&seg)
+    kiocb::import(sqe.addr, u64::from(sqe.len), kind == Kind::Vec)
 }
 
 /// IORING_OP_READ/WRITE, READV/WRITEV and READ_FIXED/WRITE_FIXED: the
@@ -110,24 +98,18 @@ pub fn rw(
         };
         Ok((f, flags, import(sqe, kind)?, fixed))
     });
-    let (file, mut flags, segs, fixed) = match prep {
+    let (file, flags, segs, fixed) = match prep {
         Ok(p) => p,
         Err(e) => return Some(Err(e)),
     };
     // IOPOLL: O_DIRECT only, polled (Linux io_rw_init_file: IOCB_HIPRI,
     // EOPNOTSUPP without IOCB_DIRECT or ->iopoll)
-    if r.iopoll {
-        if !async_ok(&file) || !file.can_iopoll() {
-            return Some(Err(KernelError::OperationNotSupported));
-        }
-        flags |= RwFlags::HIPRI;
-    } else if flags.contains(RwFlags::HIPRI) {
-        // Polled I/O only on an IOPOLL ring (Linux io_rw_init_file:
-        // IOCB_HIPRI without IORING_SETUP_IOPOLL is EINVAL)
-        return Some(Err(KernelError::InvalidArgument));
-    }
+    let flags = match kiocb::check_iopoll_flags(&file, flags, r.iopoll) {
+        Ok(f) => f,
+        Err(e) => return Some(Err(e)),
+    };
     let len = crate::fs::io::seg_len(&segs);
-    if len == 0 || !async_ok(&file) {
+    if len == 0 || !kiocb::can_async_dio(&file) {
         let mem = match fixed {
             Some((b, _)) => RwMem::Fixed(b),
             None => RwMem::User(segs),
@@ -139,7 +121,7 @@ pub fn rw(
             segs: f.into_segs(),
             _held: b,
         }),
-        None => pin(&segs, write).map(Mem::Pinned),
+        None => kiocb::pin(&segs, write).map(Mem::Pinned),
     };
     match mem {
         Ok(mem) => rw_async(r, file, mem, sqe, write, flags),
@@ -184,14 +166,6 @@ enum Mem {
         _held: Arc<RegBuf>,
         segs: SmallVec<PageSeg, 4>,
     },
-}
-
-/// The I/O flags of a request: the file's (O_DIRECT, O_DSYNC, __O_SYNC,
-/// O_APPEND) and the SQE's RWF_* ones (`flags`), RWF_APPEND / RWF_NOAPPEND
-/// over O_APPEND (Linux io_rw_init_file: ki_flags = iocb_flags(file), then
-/// kiocb_set_rw_flags)
-fn kiocb_flags(file: RwFlags, flags: RwFlags) -> RwFlags {
-    RwFlags::resolve(file, flags)
 }
 
 /// The nonblocking attempt of a read or write through the read/write
@@ -288,14 +262,7 @@ fn rw_pinned(
 /// A regular file or a block device: its work is bounded (Linux io_wq:
 /// unbound_nonreg_file otherwise)
 pub fn bounded_file(file: &File) -> bool {
-    file.get_inode()
-        .is_some_and(|i| i.mode().is_file() || i.mode().is_blkdev())
-}
-
-/// The file takes asynchronous I/O for this request: O_DIRECT on a file
-/// that starts it without waiting
-fn async_ok(file: &File) -> bool {
-    file.iocb_flags().contains(RwFlags::DIRECT) && file.can_async_dio()
+    kiocb::is_bounded_file(file)
 }
 
 /// Read or write `segs` at `offset`, or at the file position for -1
@@ -324,24 +291,6 @@ fn rw_one(
     r.map(cqe_count)
 }
 
-/// Pin the pages of `segs` for a read from the file (written, dirtied
-/// when unpinned) or a write to it (Linux iov_iter_extract_pages): short
-/// at the first page that cannot be pinned, its error if none could
-fn pin(segs: &[IoVec], write: bool) -> KernelResult<PinnedPages> {
-    let max = crate::fs::syscall::MAX_RW_COUNT;
-    if write {
-        let mut it = IovSource::user(segs, max);
-        let n = it.npages(usize::MAX);
-        it.get_pages(n, 0, 0)
-    } else {
-        let mut it = IovDest::user(segs, max);
-        let n = it.npages(usize::MAX);
-        let mut pp = it.get_pages(n, 0, 0)?;
-        pp.set_dirty();
-        Ok(pp)
-    }
-}
-
 /// Start the request asynchronously (Linux io_read / io_write issued
 /// nonblocking): None when queued; the result when it ended at once
 fn rw_async(
@@ -357,7 +306,7 @@ fn rw_async(
     {
         return Some(Err(e));
     }
-    let flags = kiocb_flags(file.iocb_flags(), flags);
+    let flags = kiocb::resolve_flags(file.iocb_flags(), flags);
     let req = match Req::new(r, file, mem, sqe, write, flags) {
         Ok(req) => req,
         Err(e) => return Some(Err(e)),
@@ -564,7 +513,7 @@ unsafe impl AsyncIo for Req {
         if again {
             self.reissue.store(true, Ordering::Relaxed);
         } else {
-            let v = res.map_or_else(KernelError::to_errno_neg, cqe_count);
+            let v = res.map_or_else(|e| kiocb::restart_to_eintr(e).to_errno_neg(), cqe_count);
             self.res.store(v, Ordering::Relaxed);
         }
         // Dropping this reference is harmless in any context: a context
@@ -590,19 +539,19 @@ mod tests {
 
     #[test]
     fn file_dsync_reaches_the_request() {
-        let f = kiocb_flags(RwFlags::DIRECT | RwFlags::DSYNC, RwFlags::empty());
+        let f = kiocb::resolve_flags(RwFlags::DIRECT | RwFlags::DSYNC, RwFlags::empty());
         assert!(f.contains(RwFlags::DSYNC) && f.contains(RwFlags::DIRECT));
-        let f = kiocb_flags(RwFlags::DIRECT | RwFlags::SYNC, RwFlags::NOWAIT);
+        let f = kiocb::resolve_flags(RwFlags::DIRECT | RwFlags::SYNC, RwFlags::NOWAIT);
         assert!(f.contains(RwFlags::SYNC) && f.contains(RwFlags::NOWAIT));
     }
 
     #[test]
     fn rwf_append_over_o_append() {
-        let f = kiocb_flags(RwFlags::DIRECT, RwFlags::APPEND);
+        let f = kiocb::resolve_flags(RwFlags::DIRECT, RwFlags::APPEND);
         assert!(f.contains(RwFlags::APPEND));
-        let f = kiocb_flags(RwFlags::APPEND, RwFlags::NOAPPEND);
+        let f = kiocb::resolve_flags(RwFlags::APPEND, RwFlags::NOAPPEND);
         assert!(!f.contains(RwFlags::APPEND) && !f.contains(RwFlags::NOAPPEND));
-        let f = kiocb_flags(RwFlags::APPEND, RwFlags::empty());
+        let f = kiocb::resolve_flags(RwFlags::APPEND, RwFlags::empty());
         assert!(f.contains(RwFlags::APPEND));
     }
 }

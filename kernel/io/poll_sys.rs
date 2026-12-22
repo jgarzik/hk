@@ -125,6 +125,58 @@ fn poll_sleep_only(deadline: Deadline) -> KernelResult<usize> {
     }
 }
 
+/// Shared wait loop for `poll`/`ppoll` and `select`/`pselect6`.
+///
+/// Allocates a [`PollContext`](crate::io::poll::PollContext) sized for
+/// `estimated_regs` (when `deadline != Some(0)`), sets `SleepState::Interruptible`
+/// before each scan so no wakeup is lost, enables wait-queue registration on the
+/// first scan only, and sleeps until `scan` finds ready events (`Ok(n > 0)`),
+/// returns an error (e.g. `EBADF` for `select`), the deadline expires (`Ok(0)`),
+/// a registration fails (`ENOMEM`), or a signal arrives (`ERESTARTNOHAND`).
+fn poll_wait_loop(
+    estimated_regs: usize,
+    deadline: Deadline,
+    mut scan: impl FnMut(&mut crate::io::poll::PollTable<'_>) -> KernelResult<usize>,
+) -> KernelResult<usize> {
+    use crate::io::poll::{PollContext, PollTable};
+    use crate::task::sched::{SleepState, set_current_state};
+
+    let regs = if deadline == Some(0) {
+        0
+    } else {
+        estimated_regs
+    };
+    let mut ctx = PollContext::sized(regs);
+    let mut first_pass = true;
+    loop {
+        // State first, then scan: a wakeup during the scan is not lost
+        set_current_state(SleepState::Interruptible);
+
+        // Register on wait queues during the first scan only
+        let mut poll_table = PollTable::new(&mut ctx);
+        if !first_pass || deadline == Some(0) {
+            poll_table.disable();
+        }
+        first_pass = false;
+
+        match scan(&mut poll_table) {
+            Ok(0) => {}
+            Ok(n) => {
+                set_current_state(SleepState::Running);
+                return Ok(n);
+            }
+            Err(e) => {
+                set_current_state(SleepState::Running);
+                return Err(e);
+            }
+        }
+        drop(poll_table);
+        if let Some(r) = poll_sleep(deadline, ctx.error()) {
+            return r;
+        }
+    }
+}
+
 // =============================================================================
 // Poll/Select Syscalls
 // =============================================================================
@@ -172,8 +224,7 @@ pub fn poll_until(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kernel
 /// Sleeps on the polled files' wait queues; a deliverable signal ends the
 /// wait with -ERESTARTNOHAND.
 fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> KernelResult<usize> {
-    use crate::io::poll::{POLLNVAL, PollContext, PollTable};
-    use crate::task::sched::{SleepState, set_current_state};
+    use crate::io::poll::POLLNVAL;
     use crate::uaccess::{copy_from_user, put_user};
 
     // As many as the caller may have open (Linux do_sys_poll)
@@ -193,32 +244,13 @@ fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kern
     let bytes_slice = crate::util::pod::slice_bytes_mut(&mut pollfds);
     copy_from_user(bytes_slice, fds.addr(), total_size)?;
 
-    // Create poll context (wait queue registrations, dropped at return;
-    // only a poll that may sleep registers)
-    let regs = if deadline == Some(0) {
-        0
-    } else {
-        pollfds.iter().filter(|p| p.fd >= 0).count()
-    };
-    let mut ctx = PollContext::sized(regs);
-    let mut first_pass = true;
-    let result = loop {
-        // State first, then scan: a wakeup during the scan is not lost
-        set_current_state(SleepState::Interruptible);
-
-        // Register on wait queues during the first scan only
-        let mut poll_table = PollTable::new(&mut ctx);
-        if !first_pass || deadline == Some(0) {
-            poll_table.disable();
-        }
-        first_pass = false;
+    let estimated_regs = pollfds.iter().filter(|p| p.fd >= 0).count();
+    let fd_table = current_fd_table();
+    let result = poll_wait_loop(estimated_regs, deadline, |poll_table| {
         let mut ready_count = 0;
 
         // Each file is looked up alone and polled with no lock held
         // (Linux fdget per fd): a poll method may sleep
-        let fd_table = current_fd_table();
-
-        // Check each fd
         for pollfd in pollfds.iter_mut() {
             pollfd.revents = 0;
 
@@ -244,7 +276,7 @@ fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kern
             poll_table.hold_file(&file);
 
             // Call file's poll method
-            let mask = file.poll(Some(&mut poll_table));
+            let mask = file.poll(Some(poll_table));
 
             // Check if any requested events are ready
             let revents =
@@ -257,15 +289,8 @@ fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kern
             }
         }
 
-        if ready_count > 0 {
-            set_current_state(SleepState::Running);
-            break Ok(ready_count);
-        }
-        if let Some(r) = poll_sleep(deadline, ctx.error()) {
-            break r;
-        }
-    };
-    drop(ctx);
+        Ok(ready_count)
+    });
 
     // `revents` alone, after a signal too (Linux do_sys_poll)
     let at = core::mem::offset_of!(PollFd, revents);
@@ -434,8 +459,7 @@ fn do_select_internal(
     exceptfds: UserPtr<u64>,
     deadline: Deadline,
 ) -> KernelResult<usize> {
-    use crate::io::poll::{POLLIN, POLLOUT, POLLPRI, PollContext, PollTable, poll_to_select};
-    use crate::task::sched::{SleepState, set_current_state};
+    use crate::io::poll::{POLLIN, POLLOUT, POLLPRI, poll_to_select};
     use crate::util::kmem::try_vec;
 
     if nfds < 0 {
@@ -461,7 +485,9 @@ fn do_select_internal(
     // Sized for the fds asked about (not nfds: select(FD_SETSIZE) with a
     // few bits set is the common case); only a select that may sleep
     // registers
-    let asked = || {
+    let estimated_regs = if deadline == Some(0) {
+        0
+    } else {
         // Bits at or past n in the last word are not polled
         let mask = |i: usize| {
             if (i + 1) * 64 > n {
@@ -474,21 +500,9 @@ fn do_select_internal(
             .map(|i| ((rd[i] | wr[i] | ex[i]) & mask(i)).count_ones() as usize)
             .sum::<usize>()
     };
-    let regs = if deadline == Some(0) { 0 } else { asked() };
-    let mut ctx = PollContext::sized(regs);
-    let mut first_pass = true;
-    let mut ready_count;
     let fd_table = current_fd_table();
-    loop {
-        // State first, then scan: a wakeup during the scan is not lost
-        set_current_state(SleepState::Interruptible);
-        // Register on wait queues during the first scan only
-        let mut poll_table = PollTable::new(&mut ctx);
-        if !first_pass || deadline == Some(0) {
-            poll_table.disable();
-        }
-        first_pass = false;
-        ready_count = 0usize;
+    let ready_count = poll_wait_loop(estimated_regs, deadline, |poll_table| {
+        let mut ready_count = 0usize;
         for o in out.iter_mut() {
             o.fill(0);
         }
@@ -504,7 +518,6 @@ fn do_select_internal(
                 .get(crate::task::Fd::from_raw(fd as i32))
                 .filter(|f| !f.is_path());
             let Some(file) = file else {
-                set_current_state(SleepState::Running);
                 return Err(KernelError::BadFd);
             };
             poll_table.hold_file(&file);
@@ -519,7 +532,7 @@ fn do_select_internal(
                 events |= POLLPRI;
             }
             poll_table.set_key(events);
-            let mask = file.poll(Some(&mut poll_table));
+            let mask = file.poll(Some(poll_table));
             let (rr, wr, xr) = poll_to_select(mask);
             let hits = [r && rr, w && wr, x && xr];
             for (o, hit) in out.iter_mut().zip(hits) {
@@ -534,17 +547,8 @@ fn do_select_internal(
                 poll_table.disable();
             }
         }
-        if ready_count > 0 {
-            set_current_state(SleepState::Running);
-            break;
-        }
-        match poll_sleep(deadline, ctx.error()) {
-            Some(Ok(_)) => break,
-            Some(Err(e)) => return Err(e),
-            None => {}
-        }
-    }
-    drop(ctx);
+        Ok(ready_count)
+    })?;
 
     for (ptr, o) in [readfds, writefds, exceptfds].into_iter().zip(&out) {
         set_fd_set(ptr, o)?;
