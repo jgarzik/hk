@@ -291,29 +291,9 @@ impl InetReq {
         pos: &mut Pos,
         emit: &mut dyn FnMut(&InetDiagEntry<'_>) -> bool,
     ) -> Result<(), KernelError> {
-        let skip = pos.slot;
         match self.protocol {
             IPPROTO_TCP => {
-                let rows = crate::net::inet6::tcp6::snapshot_diag(net);
-                for (i, r) in rows.iter().enumerate().skip(skip) {
-                    let e = InetDiagEntry {
-                        state: r.state,
-                        sport: r.lport,
-                        dport: r.rport,
-                        saddr6: Some(r.laddr),
-                        daddr6: Some(r.raddr),
-                        uid6: r.uid,
-                        ino6: r.ino,
-                        rqueue: r.rxq as u32,
-                        wqueue: r.txq as u32,
-                        ..Default::default()
-                    };
-                    if self.want.matches(&e) && !emit(&e) {
-                        pos.slot = i;
-                        return Ok(());
-                    }
-                    pos.slot = i + 1;
-                }
+                crate::net::tcp::diag::walk6(net, pos, &self.want, emit);
             }
             IPPROTO_UDP => {
                 crate::net::udp::walk_diag6(net, pos, &self.want, emit);
@@ -335,17 +315,10 @@ impl InetReq {
         net: &NetNamespace,
         f: &mut dyn FnMut(&InetDiagEntry<'_>) -> Result<(), KernelError>,
     ) -> Result<(), KernelError> {
-        let (src, dst) = (
-            Ipv4Addr::from_be_bytes(self.id.src[0]),
-            Ipv4Addr::from_be_bytes(self.id.dst[0]),
-        );
         let (sport, dport, dif) = (self.want.sport, self.want.dport, self.id.idiag_if);
         let known = matches!(self.protocol, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_RAW);
-        if !known || self.family == AF_INET6 {
+        if !known {
             return Err(KernelError::NotFound);
-        }
-        if self.family != AF_INET {
-            return Err(KernelError::InvalidArgument);
         }
         let checked = |stale| {
             move |e: &InetDiagEntry<'_>| {
@@ -356,6 +329,32 @@ impl InetReq {
                 }
             }
         };
+        if self.family == AF_INET6 {
+            if self.protocol != IPPROTO_TCP {
+                return Err(KernelError::NotFound);
+            }
+            let mut sb = [0u8; 16];
+            let mut db = [0u8; 16];
+            for i in 0..4 {
+                sb[4 * i..4 * i + 4].copy_from_slice(&self.id.src[i]);
+                db[4 * i..4 * i + 4].copy_from_slice(&self.id.dst[i]);
+            }
+            let src6 = crate::net::Ipv6Addr::from_bytes(sb);
+            let dst6 = crate::net::Ipv6Addr::from_bytes(db);
+            let ok = checked(KernelError::NotFound);
+            let tuple = crate::net::tcp::output::Tuple::v6(src6, sport, dst6, dport);
+            return crate::net::tcp::diag::one6(net, &tuple, dif, &mut |e| {
+                ok(e).and_then(|()| f(e))
+            })
+            .unwrap_or(Err(KernelError::NotFound));
+        }
+        if self.family != AF_INET {
+            return Err(KernelError::InvalidArgument);
+        }
+        let (src, dst) = (
+            Ipv4Addr::from_be_bytes(self.id.src[0]),
+            Ipv4Addr::from_be_bytes(self.id.dst[0]),
+        );
         let r = match self.protocol {
             IPPROTO_TCP => {
                 let ok = checked(KernelError::NotFound);

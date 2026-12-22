@@ -916,6 +916,9 @@ pub struct TcpSkbCb {
     /// A SYN taking over a TIME_WAIT tuple: the new connection's ISN,
     /// else 0 (Linux tcp_tw_isn)
     pub tw_isn: Seq,
+    /// Incoming device ifindex recorded on RX (for IPv6 link-local scope
+    /// propagation without holding `Arc<NetDevice>` across locks)
+    pub iif: u32,
     /// A received segment's header length in words (Linux
     /// tcp_hdr(skb)->doff, which header prediction compares)
     pub doff: u8,

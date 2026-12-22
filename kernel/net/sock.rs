@@ -18,7 +18,7 @@
 //! or not).
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
@@ -220,9 +220,6 @@ pub struct Sock {
     /// clone the `Arc` and drop the guard before executing the filter;
     /// writers drop the replaced `Arc` after unlock.
     pub filter: crate::sync::SpinRwLock<FilterSlot>,
-    /// Optional dual-stack parent socket to forward wakeups to (set once on
-    /// internal IPv4 shadow sockets created by AF_INET6 dual-stack sockets).
-    wake_peer: spin::Once<Weak<dyn crate::net::socket::ProtoOps>>,
 }
 
 /// `Sock.inuse`: not counted yet, counted, counted no more (for good)
@@ -326,14 +323,7 @@ impl Sock {
                 prog: None,
                 locked: false,
             }),
-            wake_peer: spin::Once::new(),
         }
-    }
-
-    /// Register a dual-stack parent socket whose waitqueue mirrors wakeups on
-    /// this shadow IPv4 socket (lockless `spin::Once`).
-    pub fn set_wake_peer(&self, peer: Weak<dyn crate::net::socket::ProtoOps>) {
-        self.wake_peer.call_once(|| peer);
     }
 
     /// The family-neutral flow keys of this socket's output lookups (Linux
@@ -369,6 +359,10 @@ impl Sock {
         s.linger
             .store(p.linger.load(Ordering::Relaxed), Ordering::Relaxed);
         s.bound_dev_if.store(p.bound_dev_if(), Ordering::Relaxed);
+        s.mark
+            .store(p.mark.load(Ordering::Relaxed), Ordering::Relaxed);
+        s.priority
+            .store(p.priority.load(Ordering::Relaxed), Ordering::Relaxed);
         s.peek_off
             .store(p.peek_off.load(Ordering::Relaxed), Ordering::Relaxed);
         s.incoming_cpu_update();
@@ -781,9 +775,6 @@ impl Sock {
         self.wq
             .wake_poll(u32::from(POLLIN | POLLPRI | POLLRDNORM | POLLRDBAND));
         self.wake_async(WakeHow::WaitData, POLL_IN);
-        if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
-            p.sk().data_ready();
-        }
     }
 
     /// Linux sock_def_write_space / unix_write_space (the caller found
@@ -792,9 +783,6 @@ impl Sock {
         self.wq
             .wake_poll(u32::from(POLLOUT | POLLWRNORM | POLLWRBAND));
         self.wake_async(WakeHow::Space, POLL_OUT);
-        if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
-            p.sk().write_space();
-        }
     }
 
     /// Linux sk_stream_write_space: as `write_space`, no SIGIO once
@@ -803,9 +791,6 @@ impl Sock {
         if self.shutdown() & SEND_SHUTDOWN != 0 {
             self.wq
                 .wake_poll(u32::from(POLLOUT | POLLWRNORM | POLLWRBAND));
-            if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
-                p.sk().stream_write_space();
-            }
         } else {
             self.write_space();
         }
@@ -814,18 +799,12 @@ impl Sock {
     /// Linux sock_def_wakeup
     pub fn state_change(&self) {
         self.wq.wake_all();
-        if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
-            p.sk().state_change();
-        }
     }
 
     /// Linux sock_def_error_report
     pub fn error_report(&self) {
         self.wq.wake_poll(u32::from(POLLERR));
         self.wake_async(WakeHow::Io, POLL_ERR);
-        if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
-            p.sk().error_report();
-        }
     }
 
     /// SIGIO to the O_ASYNC files for `band` (a POLL_* code) under rule
@@ -858,9 +837,6 @@ impl Sock {
                 crate::signal::SIGURG,
                 crate::io::fasync::POLL_PRI,
             );
-        }
-        if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
-            p.sk().send_sigurg();
         }
     }
 

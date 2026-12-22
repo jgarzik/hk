@@ -45,7 +45,7 @@
 //! Socket locks (`TcpSock.lock`, owner or slock) are never taken under a
 //! table lock (callers may hold their own).
 
-use crate::net::mib::{INUSE_TCP, INUSE_TW, LINUX_MIB_TIMEWAITRECYCLED};
+use crate::net::mib::{INUSE_TCP, INUSE_TCP6, INUSE_TW, LINUX_MIB_TIMEWAITRECYCLED};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
@@ -429,11 +429,15 @@ pub fn twsk_purge(nets: &[Arc<NetNamespace>]) {
     }
 }
 
-/// Count `s` in or out of its namespace's TCP inuse, once each way
-/// (Linux sock_prot_inuse_add at hash and unhash)
+/// Count `s` in or out of its namespace's TCP / TCP6 inuse counter, once each
+/// way (Linux `sock_prot_inuse_add` at hash and unhash).
 pub fn tcp_inuse(s: &TcpSock, up: bool) {
     if s.inuse.swap(up, Ordering::Relaxed) != up {
-        s.sk.net.mib.inuse_add(INUSE_TCP, up);
+        let idx = match s.sk_family {
+            Family::Inet6 => INUSE_TCP6,
+            Family::Inet | Family::Unspec => INUSE_TCP,
+        };
+        s.sk.net.mib.inuse_add(idx, up);
     }
 }
 

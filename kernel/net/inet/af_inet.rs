@@ -507,7 +507,8 @@ pub fn options_get(
 }
 
 /// Ports below this need CAP_NET_BIND_SERVICE (ip_unprivileged_port_start)
-const PROT_SOCK: u16 = 1024;
+/// Ports below this require `CAP_NET_BIND_SERVICE` (Linux `PROT_SOCK`).
+pub(crate) const PROT_SOCK: u16 = 1024;
 
 /// bind() address/port checks shared by UDP and TCP (Linux `__inet_bind`):
 /// AF_UNSPEC only with INADDR_ANY; EADDRNOTAVAIL for a non-local address

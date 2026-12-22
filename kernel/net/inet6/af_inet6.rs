@@ -6,12 +6,11 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
 use crate::net::inet::af_inet::{IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP};
-use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, IPV6_MIN_MTU, Ipv6Addr};
 use crate::net::msg::{Cmsg, cmsgs};
 use crate::net::sock::Sock;
 use crate::net::socket::{
-    AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
+    AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
@@ -126,31 +125,6 @@ pub fn encode_sin6(addr: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> V
     out[8..24].copy_from_slice(&addr.octets());
     out[24..28].copy_from_slice(&scope_id.to_ne_bytes());
     out
-}
-
-/// Encode a `struct sockaddr_in` (16 bytes) for delegating to an IPv4 socket.
-pub fn encode_sin4(addr: Ipv4Addr, port: u16) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    out[0..2].copy_from_slice(&AF_INET.to_ne_bytes());
-    out[2..4].copy_from_slice(&port.to_be_bytes());
-    out[4..8].copy_from_slice(&addr.to_be_bytes());
-    out
-}
-
-/// Decode a 16-byte `struct sockaddr_in` returned by an inner IPv4 socket into
-/// an IPv4-mapped `sockaddr_in6`.
-pub fn sin4_to_sin6(sin4: &[u8]) -> Vec<u8> {
-    if sin4.len() < 8 {
-        return encode_sin6(Ipv6Addr::UNSPECIFIED, 0, 0, 0);
-    }
-    let port = u16::from_be_bytes([sin4[2], sin4[3]]);
-    let v4 = Ipv4Addr::from_be_bytes([sin4[4], sin4[5], sin4[6], sin4[7]]);
-    let v6 = if v4.is_unspecified() {
-        Ipv6Addr::UNSPECIFIED
-    } else {
-        Ipv6Addr::from_ipv4_mapped(v4)
-    };
-    encode_sin6(v6, port, 0, 0)
 }
 
 /// Per-send IPv6 cmsg overrides parsed from `SendMsg.control`.
@@ -293,6 +267,17 @@ impl Inet6 {
             h if (1..=255).contains(&h) => h as u8,
             _ => route_hops,
         }
+    }
+
+    pub fn explicit_unicast_hops(&self) -> Option<u8> {
+        match self.hop_limit.load(Ordering::Acquire) {
+            h if (1..=255).contains(&h) => Some(h as u8),
+            _ => None,
+        }
+    }
+
+    pub fn pmtudisc(&self) -> u8 {
+        self.pmtudisc.load(Ordering::Acquire)
     }
 
     pub fn mcast_hops(&self) -> u8 {
@@ -594,7 +579,7 @@ impl Inet6 {
 pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
     match stype {
         SOCK_STREAM => match protocol {
-            IPPROTO_IP | IPPROTO_TCP => crate::net::inet6::tcp6::create(),
+            IPPROTO_IP | IPPROTO_TCP => crate::net::tcp::create6(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
         SOCK_DGRAM => match protocol {

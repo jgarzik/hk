@@ -162,15 +162,14 @@ not merged (no GRO); UDP_ENCAP
 takes 0 and L2TP only (UDP_ENCAP_ESPINUDP needs XFRM, which hk lacks).
 `IPPROTO_UDPLITE` (protocol 136) is intentionally omitted (`EPROTONOSUPPORT`);
 upstream Linux 6.13+ removed UDP-Lite (`CONFIG_INET_UDPLITE`) completely.
-IPv6 (`net/inet6/`, `net/tcp6.rs`, `net/udp6.rs`, `net/raw6.rs`,
-`net/ping6.rs`) covers host unicast/multicast/anycast, NDP/DAD/SLAAC,
-ICMPv6, FIB6/policy rules, fragmentation/reassembly, dual-stack
-`AF_INET6` sockets, `rtnetlink`/`neigh_nl`/`sock_diag`, `/proc/net/*6`,
-and `net.ipv6.*` sysctls. Current IPv6 socket layers run beside IPv4
-rather than sharing the IPv4 socket core and lack TIME_WAIT, SYN
-cookies, backlog/Fast Open, socket filters (`SO_ATTACH_FILTER`), and
-hashed tables; IPv6 multicast routing (`ip6mr`), mobile IPv6, segment
-routing (`IPV6_SRCRT`), and IPsec/XFRM6 are not implemented.
+IPv6 (`net/inet6/`, unified dual-stack `net/tcp/`, `net/udp/`, `net/inet/{raw,ping}.rs`)
+covers host unicast/multicast/anycast, NDP/DAD/SLAAC, ICMPv6, FIB6/policy rules,
+fragmentation/reassembly, dual-stack `AF_INET6` sockets (including TCP TIME_WAIT,
+SYN cookies, backlog, Fast Open, `SO_ATTACH_FILTER`, `IPV6_RECVERR`, and hashed
+`ehash`/`lhash`/`bhash` tables via `IPV6_SPECIFIC`/`IPV6_MAPPED`),
+`rtnetlink`/`neigh_nl`/`sock_diag`, `/proc/net/*6`, and `net.ipv6.*` sysctls.
+IPv6 multicast routing (`ip6mr`), mobile IPv6, segment routing (`IPV6_SRCRT`),
+and IPsec/XFRM6 are not implemented.
 
 The wait for an unregistered device (`rtnl.rs take_free`, OWNER_REFS)
 allows one reference more than the todo list's, its owner's; a dummy or
@@ -699,8 +698,10 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   unconnected TCP sockets (TCPF_BOUND_INACTIVE), no cgroup condition or
   INET_DIAG_CGROUP_ID, no TCP-MD5 or ULP information; the delayed ACK
   timer is not told, and the INET_DIAG_SKMEMINFO fields hk does not
-  count are 0. `AF_INET6` dumps support TCP6/UDP6/RAW6 (without bytecode
-  filtering or extended `INET_DIAG_INFO` attributes).
+  count are 0. `AF_INET6` dumps support TCP6 (full RCU walk with
+  `INET_DIAG_INFO`, `INET_DIAG_CONG`, `INET_DIAG_MEMINFO`, `INET_DIAG_SKMEMINFO`,
+  exact `one` lookup, and TIME_WAIT/ReqSock entries), UDP6, and RAW6;
+  bytecode `INET_DIAG_BC_S_COND` / `D_COND` host matching is IPv4-only.
   A dump's filter (INET_DIAG_REQ_BYTECODE, up to 64 KiB) runs on all
   sockets of one hash chain in one RCU section, which nothing
   preempts: many sockets on one UDP port hold a CPU for long (Linux:

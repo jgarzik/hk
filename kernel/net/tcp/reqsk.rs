@@ -25,6 +25,7 @@ use crate::net::device::NetDevice;
 use crate::net::inet::icmp::{IcmpErr, code, icmp_type};
 use crate::net::inet::ipv4::{IpParams, TxOpt};
 use crate::net::inet::options::IpOptions;
+use crate::net::inet6::icmpv6::{self, Icmp6Err};
 use crate::net::mib::*;
 use crate::net::netlink::sock_diag::InetDiagEntry;
 use crate::net::skb::SkBuff;
@@ -41,6 +42,8 @@ pub struct ReqSock {
     pub tuple: Tuple,
     /// Network-layer operations for this request (Linux `rsk_ops` / child `icsk_af_ops`).
     af_ops: &'static dyn TcpAfOps,
+    /// Output interface index (`SO_BINDTODEVICE` or incoming link-local interface).
+    oif: u32,
     r: Request,
     /// The SYN's IP options, echoed (Linux ireq_opt)
     opt: Option<IpOptions>,
@@ -115,7 +118,7 @@ impl ReqSock {
         let us = crate::time::monotonic_ns() / 1000;
         let ts = self.st.lock().s.stamp(&self.r, us);
         let seg = self.r.synack(ts, foc);
-        self.af_ops.send_synack(l, t, &seg, self.opt, l.oif())
+        self.af_ops.send_synack(l, t, &seg, self.opt, self.oif)
     }
 
     /// Our SYN-ACK again (Linux tcp_rtx_synack)
@@ -249,7 +252,7 @@ impl ReqSock {
         };
         match self
             .listener
-            .open_child(&p, self.tuple, self.af_ops, s, doff, skb, now)
+            .open_child(&p, self.tuple, self.af_ops, self.oif, s, doff, skb, now)
         {
             Opened::Yes => {}
             Opened::No => {
@@ -284,6 +287,22 @@ impl ReqSock {
         }
         let unreach = e.ty == icmp_type::DEST_UNREACH && e.code != code::FRAG_NEEDED;
         if unreach || matches!(e.ty, icmp_type::PARAMETERPROB | icmp_type::TIME_EXCEEDED) {
+            self.unlink();
+            l.listen_drop();
+        }
+    }
+
+    /// An ICMPv6 error `e` quoting `seq` (Linux `tcp_v6_err` -> `tcp_req_err`).
+    pub(super) fn err6(&self, e: &Icmp6Err, seq: Seq) {
+        let l = &self.listener;
+        if seq != self.r.snt_isn {
+            l.sk.net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
+            return;
+        }
+        if matches!(
+            e.ty,
+            icmpv6::ty::DEST_UNREACH | icmpv6::ty::TIME_EXCEED | icmpv6::ty::PARAMPROB
+        ) {
             self.unlink();
             l.listen_drop();
         }
@@ -400,11 +419,13 @@ impl TcpSock {
     /// SYN-ACK (Linux tcp_conn_request's end). Nothing happens if a
     /// racing SYN's request has the tuple; out of memory the SYN is
     /// dropped. Allocated GFP_ATOMIC, no lock held
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn add_request(
         &self,
         r: Request,
         t: Tuple,
         af_ops: &'static dyn TcpAfOps,
+        oif: u32,
         opt: Option<IpOptions>,
         foc: Option<Foc>,
         now: u64,
@@ -414,6 +435,7 @@ impl TcpSock {
                 listener: self.arc(),
                 tuple: t.canonical(),
                 af_ops,
+                oif,
                 r,
                 opt,
                 st: Spinlock::new(State::default()),
@@ -441,6 +463,7 @@ impl TcpSock {
         p: &Parent<'_>,
         t: Tuple,
         af_ops: &'static dyn TcpAfOps,
+        oif: u32,
         s: &SegIn,
         doff: usize,
         mut skb: Box<SkBuff>,
@@ -450,11 +473,11 @@ impl TcpSock {
             self.listen_overflow();
             return Opened::No;
         }
-        let Some(o) = af_ops.route_open(&self.sk.net, &t, self.oif()) else {
+        let Some(o) = af_ops.route_open(&self.sk.net, &t, oif) else {
             self.listen_drop();
             return Opened::No;
         };
-        let Some((c, eh)) = self.new_child(&t, af_ops) else {
+        let Some((c, eh)) = self.new_child(&t, af_ops, oif) else {
             return Opened::No;
         };
         c.inet.set_options(p.opt);

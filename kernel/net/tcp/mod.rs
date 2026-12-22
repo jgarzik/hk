@@ -91,7 +91,7 @@ use crate::net::core::sock_lock::{BhGuard, SockGuard, SockHooks, SockLock};
 use crate::sync::Spinlock;
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
 
-use self::af_ops::{IPV4_SPECIFIC, TcpAfOps};
+use self::af_ops::{IPV4_SPECIFIC, IPV6_MAPPED, IPV6_SPECIFIC, TcpAfOps};
 use self::cb::{Cfg, Out, Seg, TcpCb, TxErr};
 use self::output::Tuple;
 use self::req::Limits;
@@ -105,12 +105,13 @@ use crate::net::inet::af_inet::{self, IPPROTO_TCP as PROTO_TCP, Inet, ipf};
 use crate::net::inet::icmp::{IcmpErr, code, icmp_type};
 use crate::net::inet::ipv4::{self, Ipv4Addr, pmtu};
 use crate::net::inet::port::BindInfo;
-use crate::net::inet6::af_inet6::Inet6;
-use crate::net::inet6::ipv6::Ipv6Addr;
+use crate::net::inet6::af_inet6::{Inet6, ip6f};
+use crate::net::inet6::icmpv6::{self, Icmp6Err};
+use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
-use crate::net::socket::{AF_INET, ProtoOps, SOCK_STREAM};
+use crate::net::socket::{AF_INET, AF_INET6, ProtoOps, SOCK_STREAM};
 use crate::net::uapi::Family;
 use crate::net::{IpAddr, KernelError, NetNamespace};
 use crate::sync::rcu::RcuPuts;
@@ -439,6 +440,22 @@ pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
     Ok(TcpSock::new(sk)?)
 }
 
+/// socket(AF_INET6, SOCK_STREAM, 0)
+pub fn create6() -> Result<Arc<dyn ProtoOps>, KernelError> {
+    let net = crate::net::current_net_ns();
+    let sk = Sock::new(net.clone(), AF_INET6, SOCK_STREAM, PROTO_TCP);
+    let rmem = sk.net.sysctl.tcp_rmem[1].load(Ordering::Relaxed).max(1) as u32;
+    let wmem = sk.net.sysctl.tcp_wmem[1].load(Ordering::Relaxed).max(1) as u32;
+    sk.init_bufs(rmem, wmem);
+    let inet6 = Inet6::new(&net);
+    Ok(TcpSock::new_in(
+        sk,
+        Family::Inet6,
+        Some(inet6),
+        &IPV6_SPECIFIC,
+    )?)
+}
+
 /// Connection knobs from the namespace's sysctls
 pub(crate) fn cfg(net: &NetNamespace) -> Cfg {
     let s = &net.sysctl;
@@ -599,12 +616,38 @@ impl TcpSock {
         *self.af_ops.lock()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by dual-stack IPv6 sockets in Commit 3.7b")
-    )]
     pub(crate) fn set_af_ops(&self, ops: &'static dyn TcpAfOps) {
         *self.af_ops.lock() = ops;
+    }
+
+    /// Effective output interface for an IPv6 socket (`rscope`, else `lscope`,
+    /// else `SO_BINDTODEVICE`).
+    pub(crate) fn v6_oif(&self, a: &TcpAddr) -> u32 {
+        if a.rscope != 0 {
+            a.rscope
+        } else if a.lscope != 0 {
+            a.lscope
+        } else {
+            self.oif()
+        }
+    }
+
+    /// Whether this socket accepts PMTU reductions from ICMP / ICMPv6.
+    pub(crate) fn accept_pmtu(&self) -> bool {
+        if self.af_ops().wire_family() == Family::Inet6 {
+            self.inet6
+                .as_ref()
+                .is_none_or(|i6| i6.pmtudisc() != pmtu::DONT)
+        } else {
+            self.inet.accept_pmtu()
+        }
+    }
+
+    /// Current connection path MTU (`IPV6_MTU`), or `None` when not connected.
+    pub(crate) fn current_mtu(&self) -> Option<u32> {
+        let g = self.lock_sock();
+        (!matches!(g.cb.state, TcpState::Closed | TcpState::Listen))
+            .then(|| g.cb.path_mss + g.cb.hdr_len())
     }
 
     pub(crate) fn v6only(&self) -> bool {
@@ -831,17 +874,30 @@ impl TcpSock {
             out.done = true;
             return;
         };
-        let mut bind = self.bind_info(self.addr().rcv_saddr);
+        let a = self.addr();
+        let mut bind = self.bind_info(a.rcv_saddr);
         bind.tw = true;
         bind.listen = false;
         // GFP_ATOMIC under the socket lock (Linux inet_twsk_alloc: none
         // past tcp_max_tw_buckets)
         let twcb = TwCb::from_cb(&g.cb);
-        let mut tw_params = self.inet.params();
-        if let Some((_, r4)) = t.v4_addrs() {
-            tw_params.opt = ipv4::TxOpt::of(self.inet.options(), r4);
-        }
         let af_ops = self.af_ops();
+        let mut tw_params = self.inet.params();
+        let tw_oif = if af_ops.wire_family() == Family::Inet6 {
+            let k = self.sk.out_key(0, 0, 0);
+            tw_params.mark = k.mark;
+            tw_params.uid = k.uid;
+            if let Some(ref i6) = self.inet6 {
+                tw_params.tos = i6.tclass();
+                tw_params.ttl = i6.explicit_unicast_hops().unwrap_or(0);
+            }
+            self.v6_oif(&a)
+        } else {
+            if let Some((_, r4)) = t.v4_addrs() {
+                tw_params.opt = ipv4::TxOpt::of(self.inet.options(), r4);
+            }
+            self.oif()
+        };
         let tw = with_gfp(Gfp::ATOMIC, || {
             TimeWait::new(
                 Arc::clone(self.sk.net.passive()),
@@ -851,7 +907,7 @@ impl TcpSock {
                 bind,
                 self.by_bind.load(Ordering::Relaxed),
                 tw_params,
-                self.oif(),
+                tw_oif,
                 twcb.clone(),
             )
         });
@@ -1050,10 +1106,15 @@ impl TcpSock {
         let doff = (((skb.head()[12] >> 4) as usize) * 4)
             .max(20)
             .min(skb.len());
+        let proto = if skb.v6().is_some() {
+            0x86DD
+        } else if skb.v4().is_some() {
+            0x0800
+        } else {
+            self.af_ops().filter_proto()
+        };
         skb.dev = dev.cloned();
-        let keep = self
-            .sk
-            .filter_trim_cap(skb, doff, self.af_ops().filter_proto());
+        let keep = self.sk.filter_trim_cap(skb, doff, proto);
         skb.dev = None;
         keep
     }
@@ -1114,7 +1175,13 @@ impl TcpSock {
         let s = &s;
         if g.cb.state == TcpState::Listen {
             let isn = skb.tcp().tw_isn;
-            return self.conn_request(s, skb, t, self.af_ops(), now, isn);
+            let ops: &'static dyn TcpAfOps =
+                if self.sk_family == Family::Inet6 && t.family() == Family::Inet {
+                    &IPV6_MAPPED
+                } else {
+                    self.af_ops()
+                };
+            return self.conn_request(s, skb, t, ops, now, isn);
         }
         if g.tuple != Some(t) {
             return;
@@ -1252,7 +1319,64 @@ fn seg_of(skb: &SkBuff) -> Option<Seg> {
     output::parse_skb(skb).map(|(s, _)| s)
 }
 
-/// Receive a TCP segment (softnet or an inline loopback flush; thread
+/// Shared IPv4/IPv6 TCP demux after header parsing and checksum validation.
+fn tcp_demux(
+    net: &NetNamespace,
+    mut skb: Box<SkBuff>,
+    s: Seg,
+    t: Tuple,
+    dev: Option<Arc<crate::net::device::NetDevice>>,
+    dif: u32,
+    wire_ops: &'static dyn TcpAfOps,
+) {
+    let listener_ops = |l: &TcpSock| -> &'static dyn TcpAfOps {
+        if wire_ops.wire_family() == Family::Inet && l.sk_family == Family::Inet6 {
+            &IPV6_MAPPED
+        } else {
+            wire_ops
+        }
+    };
+    let now = now_ms();
+    let skb = loop {
+        match net.tcp.lookup(&t) {
+            Some(Ent::Sk(sk)) => {
+                sk.sk.incoming_cpu_update();
+                return sk.rcv(skb, t, dev.as_ref());
+            }
+            // A request that is over hands it back, gone from ehash
+            Some(Ent::Req(r)) => match r.rcv(skb, dev.as_ref()) {
+                Some(again) => skb = again,
+                None => return,
+            },
+            // A TIME_WAIT entry consumes it unless it is a new SYN: a
+            // listener takes the tuple over, else the entry ACKs it
+            // (Linux do_time_wait TCP_TW_SYN)
+            Some(Ent::Tw(tw)) => match tw.rcv(skb, now) {
+                Some(skb) => match net.tcp.listener(&t, dif) {
+                    Some(l) => {
+                        tw.kill();
+                        return l.listen_rcv(skb, t, listener_ops(&l), dev.as_ref());
+                    }
+                    None => {
+                        tw.syn_ack(now);
+                        return;
+                    }
+                },
+                None => return,
+            },
+            None => break skb,
+        }
+    };
+    if let Some(l) = net.tcp.listener(&t, dif) {
+        return l.listen_rcv(skb, t, listener_ops(&l), dev.as_ref());
+    }
+    // No socket: reset (never answer a RST)
+    if let Some(r) = output::reset_for(&s) {
+        wire_ops.send_reset(net, &t, &r, &skb);
+    }
+}
+
+/// Receive an IPv4 TCP segment (softnet or an inline loopback flush; thread
 /// context). Lookups use the receiving device's namespace.
 pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     let (Some(net), Some(v4)) = (skb.net(), skb.v4()) else {
@@ -1287,6 +1411,10 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     let Some((s, doff)) = output::parse_skb(&skb) else {
         return;
     };
+    // The device reference is not needed past here: it goes after the
+    // socket locks (an skb may be queued or dropped under them)
+    let dev = skb.dev.take();
+    let dif = dev.as_ref().map_or(0, |d| d.ifindex());
     let cb = skb.tcp_mut();
     cb.doff = (doff / 4) as u8;
     cb.seq = s.seq;
@@ -1294,50 +1422,127 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     cb.ack_seq = s.ack;
     cb.flags = s.flags;
     cb.tw_isn = Seq::ZERO;
-    let Some(t) = tuple_of(&skb, &s) else {
+    cb.iif = dif;
+    let t = Tuple::v4(daddr, s.dport, saddr, s.sport);
+    tcp_demux(&net, skb, s, t, dev, dif, &IPV4_SPECIFIC);
+}
+
+/// Receive an IPv6 TCP segment (`skb` starts at the TCP header, with
+/// `NetMeta::V6` and `dev` populated by `ipv6_rcv`; Linux `tcp_v6_rcv`).
+pub fn tcp6_rcv(mut skb: Box<SkBuff>) {
+    let (Some(net), Some(v6)) = (skb.net(), skb.v6().copied()) else {
         return;
     };
-    // The device reference is not needed past here: it goes after the
-    // socket locks (an skb may be queued or dropped under them)
+    let (saddr, daddr) = (v6.saddr, v6.daddr);
+    if daddr.is_multicast() || saddr.is_multicast() {
+        return;
+    }
+    let tcp = &net.mib.tcp;
+    tcp.inc(TCP_MIB_INSEGS);
+    if !skb.may_pull(output::HLEN) {
+        tcp.inc(TCP_MIB_INERRS);
+        return;
+    }
+    let doff = skb.head()[12] >> 4;
+    let hdr_bytes = usize::from(doff) * 4;
+    if doff < 5 || hdr_bytes > skb.len() || !skb.may_pull(hdr_bytes) {
+        tcp.inc(TCP_MIB_INERRS);
+        return;
+    }
+    if !skb.csum_unnecessary() {
+        let init = crate::net::inet6::ipv6::pseudo_header_checksum(
+            saddr,
+            daddr,
+            crate::net::inet6::ipv6::NEXTHDR_TCP,
+            skb.len() as u32,
+        );
+        if crate::net::csum::finish(init, crate::net::csum::csum_view(skb.view())) != 0 {
+            tcp.inc(TCP_MIB_CSUMERRORS);
+            tcp.inc(TCP_MIB_INERRS);
+            return;
+        }
+    }
+    let Some((s, doff)) = output::parse_skb(&skb) else {
+        return;
+    };
     let dev = skb.dev.take();
     let dif = dev.as_ref().map_or(0, |d| d.ifindex());
-    let now = now_ms();
-    let skb = loop {
-        match net.tcp.lookup(&t) {
-            Some(Ent::Sk(sk)) => {
-                sk.sk.incoming_cpu_update();
-                return sk.rcv(skb, t, dev.as_ref());
-            }
-            // A request that is over hands it back, gone from ehash
-            Some(Ent::Req(r)) => match r.rcv(skb, dev.as_ref()) {
-                Some(again) => skb = again,
-                None => return,
-            },
-            // A TIME_WAIT entry consumes it unless it is a new SYN: a
-            // listener takes the tuple over, else the entry ACKs it
-            // (Linux do_time_wait TCP_TW_SYN)
-            Some(Ent::Tw(tw)) => match tw.rcv(skb, now) {
-                Some(skb) => match net.tcp.listener(&t, dif) {
-                    Some(l) => {
-                        tw.kill();
-                        return l.listen_rcv(skb, t, &IPV4_SPECIFIC, dev.as_ref());
-                    }
-                    None => {
-                        tw.syn_ack(now);
-                        return;
-                    }
-                },
-                None => return,
-            },
-            None => break skb,
+    let cb = skb.tcp_mut();
+    cb.doff = (doff / 4) as u8;
+    cb.seq = s.seq;
+    cb.end_seq = s.end_seq;
+    cb.ack_seq = s.ack;
+    cb.flags = s.flags;
+    cb.tw_isn = Seq::ZERO;
+    cb.iif = dif;
+    let t = Tuple::v6(daddr, s.dport, saddr, s.sport);
+    tcp_demux(&net, skb, s, t, dev, dif, &IPV6_SPECIFIC);
+}
+
+/// Queue an ICMPv6 error onto `sk.errq` for `IPV6_RECVERR` (Linux `ipv6_icmp_error`).
+fn ip6_icmp_error(sk: &Sock, e: &Icmp6Err, err: KernelError) {
+    let ee = crate::net::errqueue::ExtErr {
+        errno: err as u32,
+        origin: crate::net::errqueue::EE_ORIGIN_ICMP6,
+        ty: e.ty,
+        code: e.code,
+        info: e.info,
+        addr: IpAddr::V6(e.inner_dst),
+        port: e.inner_dport,
+        offender: IpAddr::V6(e.offender),
+        rx: Some(crate::net::dgram::RxInfo {
+            ifindex: e.ifindex,
+            daddr: IpAddr::V6(e.inner_src),
+            saddr: IpAddr::V6(e.offender),
+            dport: e.inner_dport,
+            ..Default::default()
+        }),
+    };
+    if let Some(skb) = crate::net::errqueue::err_skb(&[], ee) {
+        sk.queue_err(skb);
+    }
+}
+
+/// An ICMPv6 error quoting one of our IPv6 TCP segments (Linux `tcp_v6_err`).
+pub fn tcp6_err(net: &NetNamespace, e: &Icmp6Err) {
+    let t = Tuple::v6(e.inner_src, e.inner_sport, e.inner_dst, e.inner_dport);
+    let seq = Seq::new(e.inner_seq);
+    let s = match net.tcp.lookup(&t) {
+        Some(Ent::Sk(s)) => s,
+        Some(Ent::Tw(_)) => return,
+        Some(Ent::Req(r)) => return r.err6(e, seq),
+        None => {
+            net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
+            return;
         }
     };
-    if let Some(l) = net.tcp.listener(&t, dif) {
-        return l.listen_rcv(skb, t, &IPV4_SPECIFIC, dev.as_ref());
-    }
-    // No socket: reset (never answer a RST)
-    if let Some(r) = output::reset_for(&s) {
-        IPV4_SPECIFIC.send_reset(&net, &t, &r, &skb);
+    let is_ptb = e.ty == icmpv6::ty::PKT_TOOBIG;
+    let err = if is_ptb {
+        KernelError::MessageTooLong
+    } else {
+        KernelError::from_errno(e.errno as i32).unwrap_or(KernelError::HostUnreachable)
+    };
+    let recverr = s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR));
+    let queue = |should_queue: bool| {
+        if should_queue && recverr {
+            ip6_icmp_error(&s.sk, e, err);
+        }
+    };
+    let mut b = s.lock.bh_lock();
+    match s.bh_get(&mut b) {
+        Some(g) => {
+            let mut out = s.out();
+            queue(s.err6_rcv(g, seq, e, err, recverr, &mut out));
+            s.finish(g, &mut out);
+        }
+        None => {
+            let info = if is_ptb {
+                e.info.max(IPV6_MIN_MTU)
+            } else {
+                e.info
+            };
+            queue(s.err_owned(&mut b, seq, info, err));
+        }
     }
 }
 
@@ -1372,7 +1577,8 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     let Some((err, _)) = e.errno(pmtu::WANT) else {
         return;
     };
-    let recverr = s.inet.flag(ipf::RECVERR);
+    let recverr =
+        s.inet.flag(ipf::RECVERR) || s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR));
     // A handshake's error goes to the IP_RECVERR queue before the
     // socket fails with it (Linux tcp_v4_err: ip_icmp_error, then
     // tcp_done_with_error, under bh_lock_sock)
@@ -1440,7 +1646,7 @@ impl TcpSock {
             return false;
         }
         if e.frag_needed() {
-            if self.inet.accept_pmtu() {
+            if self.accept_pmtu() {
                 self.mtu_reduced(g, e.info, now_ms(), out);
             }
             return false;
@@ -1465,11 +1671,59 @@ impl TcpSock {
         false
     }
 
-    /// tcp_v4_err on an owned socket: the sequence check on the
-    /// published window edges, then frag needed reduces the MTU and
-    /// other errors become the soft error at the owner's release
+    /// `tcp_v6_err` on an unowned socket (`slock` held): returns true if the
+    /// error should be queued onto `sk.errq` when `IPV6_RECVERR` is set.
+    fn err6_rcv(
+        &self,
+        g: &mut Inner,
+        seq: Seq,
+        e: &Icmp6Err,
+        err: KernelError,
+        recverr: bool,
+        out: &mut Out,
+    ) -> bool {
+        if !self.err_fits(g, seq) {
+            return false;
+        }
+        if e.ty == icmpv6::ty::PKT_TOOBIG {
+            if self.accept_pmtu() {
+                self.mtu_reduced(g, e.info.max(IPV6_MIN_MTU), now_ms(), out);
+            }
+            return false;
+        }
+        // RFC 6069 (Linux tcp_ld_RTO_revert)
+        let unreach = e.ty == icmpv6::ty::DEST_UNREACH
+            && matches!(
+                e.code,
+                icmpv6::code::NOROUTE | icmpv6::code::NOT_NEIGHBOUR | icmpv6::code::ADDR_UNREACH
+            );
+        if unreach && g.cb.state.synced() {
+            g.cb.rto_revert(seq, now_ms(), out);
+            if g.cb.state == TcpState::Closed {
+                return false;
+            }
+        }
+        match g.cb.state {
+            TcpState::SynSent | TcpState::SynReceived => {
+                g.cb.fail(err, out);
+                true
+            }
+            _ if recverr => {
+                out.err = Some(err);
+                true
+            }
+            _ => {
+                g.cb.soft_err = Some(err);
+                false
+            }
+        }
+    }
+
+    /// tcp_v4_err / tcp_v6_err on an owned socket: the sequence check on the
+    /// published window edges, then frag needed / Packet Too Big reduces the
+    /// MTU and other errors become the soft error at the owner's release
     /// (Linux TCP_MTU_REDUCED_DEFERRED, sk_err_soft); true in the
-    /// handshake (the IP_RECVERR queue still gets it)
+    /// handshake (the IP_RECVERR / IPV6_RECVERR queue still gets it)
     fn err_owned(&self, b: &mut BhGuard<'_, Inner>, seq: Seq, info: u32, err: KernelError) -> bool {
         let mib = &self.sk.net.mib.net;
         if err != KernelError::MessageTooLong {
@@ -1486,7 +1740,7 @@ impl TcpSock {
             return false;
         }
         if err == KernelError::MessageTooLong {
-            if state != TcpState::Listen && self.inet.accept_pmtu() {
+            if state != TcpState::Listen && self.accept_pmtu() {
                 b.defer_mtu(deferred::MTU, info);
             }
             return false;

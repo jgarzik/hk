@@ -165,9 +165,15 @@ fn entry(e: &Ent) -> InetDiagEntry<'_> {
     }
 }
 
-/// Take the next IPv4 (`Family::Inet`) sockets of `pos`'s chain that `want`
-/// wants; whether there may be more on it
-fn collect(net: &NetNamespace, pos: &mut Pos, want: &InetWant, b: &mut Batch<Ent>) -> bool {
+/// Take the next sockets of `family` on `pos`'s chain that `want` wants;
+/// whether there may be more on it.
+fn collect(
+    net: &NetNamespace,
+    family: Family,
+    pos: &mut Pos,
+    want: &InetWant,
+    b: &mut Batch<Ent>,
+) -> bool {
     let (mut num, mut n) = (0, 0);
     let g = crate::sync::rcu::read_lock();
     let mut add = |e: InetDiagEntry<'_>, get: &dyn Fn() -> Ent| {
@@ -180,14 +186,14 @@ fn collect(net: &NetNamespace, pos: &mut Pos, want: &InetWant, b: &mut Batch<Ent
     };
     if pos.table == 0 {
         net.tcp.listeners_on(&g, pos.slot, &mut |s| {
-            if s.sk_family != Family::Inet {
+            if s.sk_family != family {
                 return true;
             }
             add(s.diag_entry(), &|| Ent::Sk(s.arc()))
         });
     } else {
         net.tcp.entries_on(&g, pos.slot, &mut |e| {
-            if ent_family(e) != Family::Inet {
+            if ent_family(e) != family {
                 return true;
             }
             add(entry(e), &|| e.clone())
@@ -197,11 +203,9 @@ fn collect(net: &NetNamespace, pos: &mut Pos, want: &InetWant, b: &mut Batch<Ent
     n == BATCH
 }
 
-/// Walk the listeners, then the connections, requests and TIME_WAIT
-/// entries, of
-/// `net` from `pos` on (Linux tcp_diag_dump)
-pub(crate) fn walk(
+fn walk_family(
     net: &NetNamespace,
+    family: Family,
     pos: &mut Pos,
     want: &InetWant,
     emit: &mut dyn FnMut(&InetDiagEntry<'_>) -> bool,
@@ -215,7 +219,7 @@ pub(crate) fn walk(
         let slots = super::table::slots(pos.table);
         while wanted && pos.slot < slots {
             let mut b = Batch::<Ent>::default();
-            let more = collect(net, pos, want, &mut b);
+            let more = collect(net, family, pos, want, &mut b);
             if let Some(num) = emit_batch(b, &mut |e| emit(&entry(e))) {
                 pos.num = num;
                 return;
@@ -229,10 +233,31 @@ pub(crate) fn walk(
     }
 }
 
-/// Run `f` on the IPv4 (`Family::Inet`) connection `t` names, else on the
-/// listener of its local end (Linux tcp_diag_find_one_icsk: inet_lookup)
-pub(crate) fn one(
+/// Walk the IPv4 (`Family::Inet`) listeners, then connections, requests and
+/// TIME_WAIT entries of `net` from `pos` on (Linux `tcp_diag_dump`).
+pub(crate) fn walk(
     net: &NetNamespace,
+    pos: &mut Pos,
+    want: &InetWant,
+    emit: &mut dyn FnMut(&InetDiagEntry<'_>) -> bool,
+) {
+    walk_family(net, Family::Inet, pos, want, emit);
+}
+
+/// Walk the IPv6 (`Family::Inet6`) listeners, then connections, requests and
+/// TIME_WAIT entries of `net` from `pos` on (Linux `tcp_diag_dump`).
+pub(crate) fn walk6(
+    net: &NetNamespace,
+    pos: &mut Pos,
+    want: &InetWant,
+    emit: &mut dyn FnMut(&InetDiagEntry<'_>) -> bool,
+) {
+    walk_family(net, Family::Inet6, pos, want, emit);
+}
+
+fn one_family(
+    net: &NetNamespace,
+    family: Family,
     t: &Tuple,
     dif: u32,
     f: &mut dyn FnMut(&InetDiagEntry<'_>) -> Result<(), KernelError>,
@@ -241,8 +266,30 @@ pub(crate) fn one(
         .tcp
         .lookup(t)
         .or_else(|| net.tcp.listener(t, dif).map(Ent::Sk))?;
-    if ent_family(&e) != Family::Inet {
+    if ent_family(&e) != family {
         return None;
     }
     Some(f(&entry(&e)))
+}
+
+/// Run `f` on the IPv4 (`Family::Inet`) connection `t` names, else on the
+/// listener of its local end (Linux `tcp_diag_find_one_icsk`).
+pub(crate) fn one(
+    net: &NetNamespace,
+    t: &Tuple,
+    dif: u32,
+    f: &mut dyn FnMut(&InetDiagEntry<'_>) -> Result<(), KernelError>,
+) -> Option<Result<(), KernelError>> {
+    one_family(net, Family::Inet, t, dif, f)
+}
+
+/// Run `f` on the IPv6 (`Family::Inet6`) connection `t` names, else on the
+/// listener of its local end (Linux `tcp_diag_find_one_icsk`).
+pub(crate) fn one6(
+    net: &NetNamespace,
+    t: &Tuple,
+    dif: u32,
+    f: &mut dyn FnMut(&InetDiagEntry<'_>) -> Result<(), KernelError>,
+) -> Option<Result<(), KernelError>> {
+    one_family(net, Family::Inet6, t, dif, f)
 }

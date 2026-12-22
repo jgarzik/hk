@@ -68,6 +68,21 @@ impl TcpSock {
         self.conn_request(&s, skb, t, af_ops, now_ms(), isn);
     }
 
+    /// Effective output interface for a passive-open request/child on `t`
+    /// received on `iif` (`SO_BINDTODEVICE`, else `iif` for link-local IPv6).
+    pub(super) fn listen_oif(&self, t: &Tuple, iif: u32) -> u32 {
+        let bif = self.oif();
+        if bif != 0 {
+            bif
+        } else if matches!(t.raddr, IpAddr::V6(v6) if v6.needs_scope_id())
+            || matches!(t.laddr, IpAddr::V6(v6) if v6.needs_scope_id())
+        {
+            iif
+        } else {
+            0
+        }
+    }
+
     /// A segment in LISTEN (Linux tcp_v4_do_rcv's TCP_LISTEN case,
     /// tcp_rcv_state_process, tcp_conn_request): an ACK may complete a
     /// SYN cookie (`cookie_check`), else is answered with RST; a SYN
@@ -151,19 +166,20 @@ impl TcpSock {
         }
         let opts = *self.listen_opts.lock();
         let caps = self.child_caps();
+        let oif = self.listen_oif(&t, skb.tcp().iif);
         let syn_opt = af_ops.save_ip_opts(&self.sk.net, &skb);
         if want_cookie {
-            return self.cookie_synack(s, t, af_ops, &opts, caps, syn_opt, now);
+            return self.cookie_synack(s, t, af_ops, oif, &opts, caps, syn_opt, now);
         }
         let (tfo, alt, foc) = self.try_fastopen(s, &t, &opts);
         // The child's SYN-ACK carries the primary key's cookie only
         // when a backup key matched; without a child the plain
         // request's carries it whatever key matched
         let child_foc = foc.filter(|_| alt);
-        if tfo && self.fastopen_child(s, skb, t, af_ops, opts, caps, child_foc, syn_opt, now) {
+        if tfo && self.fastopen_child(s, skb, t, af_ops, oif, opts, caps, child_foc, syn_opt, now) {
             return;
         }
-        let Some(mut o) = af_ops.open_params(&self.sk.net, &t, self.oif()) else {
+        let Some(mut o) = af_ops.open_params(&self.sk.net, &t, oif) else {
             self.listen_drop();
             return;
         };
@@ -172,7 +188,10 @@ impl TcpSock {
             o.iss = isn;
         }
         let r = Request::new(s, &o, &cfg(&self.sk.net), &limits(&opts, caps));
-        if self.add_request(r, t, af_ops, syn_opt, foc, now).is_err() {
+        if self
+            .add_request(r, t, af_ops, oif, syn_opt, foc, now)
+            .is_err()
+        {
             self.listen_drop();
         }
     }
@@ -274,6 +293,7 @@ impl TcpSock {
         skb: Box<SkBuff>,
         t: Tuple,
         af_ops: &'static dyn TcpAfOps,
+        oif: u32,
         opts: cb::Opts,
         caps: (u32, u32, u8),
         foc: Option<cb::Foc>,
@@ -285,10 +305,10 @@ impl TcpSock {
             net.mib.net.inc(LINUX_MIB_TCPFASTOPENPASSIVEFAIL);
             false
         };
-        let Some(o) = af_ops.open_params(net, &t, self.oif()) else {
+        let Some(o) = af_ops.open_params(net, &t, oif) else {
             return fail();
         };
-        let Some((c, eh)) = self.new_child(&t, af_ops) else {
+        let Some((c, eh)) = self.new_child(&t, af_ops, oif) else {
             return fail();
         };
         if let Some(ip_opt) = syn_opt {
@@ -380,6 +400,7 @@ impl TcpSock {
         s: &SegIn,
         t: Tuple,
         af_ops: &'static dyn TcpAfOps,
+        oif: u32,
         opts: &cb::Opts,
         caps: (u32, u32, u8),
         syn_opt: Option<crate::net::inet::options::IpOptions>,
@@ -391,7 +412,6 @@ impl TcpSock {
         syncookies::synq_overflow(&self.synq_overflow_ts, now);
         net.mib.net.inc(LINUX_MIB_SYNCOOKIESSENT);
         let (isn, _) = af_ops.cookie_init_seq(&t, s.seq, mss, now);
-        let oif = self.oif();
         let Some(o) = af_ops.open_params(net, &t, oif) else {
             self.listen_drop();
             return;
@@ -453,7 +473,8 @@ impl TcpSock {
         };
         // cookie_tcp_reqsk_alloc, cookie_v4_check: the SYN came a
         // sequence number before the ACK, whose TSval becomes ts_recent
-        let Some(o) = af_ops.route_open(net, &t, self.oif()) else {
+        let oif = self.listen_oif(&t, skb.tcp().iif);
+        let Some(o) = af_ops.route_open(net, &t, oif) else {
             self.listen_drop();
             return None;
         };
@@ -477,7 +498,7 @@ impl TcpSock {
             opt: af_ops.save_ip_opts(net, &skb),
             req: None,
         };
-        let _ = self.open_child(&p, t, af_ops, s, 0, skb, now);
+        let _ = self.open_child(&p, t, af_ops, oif, s, 0, skb, now);
         None
     }
 
@@ -489,6 +510,7 @@ impl TcpSock {
         &self,
         t: &Tuple,
         af_ops: &'static dyn TcpAfOps,
+        oif: u32,
     ) -> Option<(Arc<TcpSock>, Arc<table::Eh>)> {
         let Ok(c) = with_gfp(Gfp::ATOMIC, || {
             let inet6 = self.inet6.as_ref().map(|i6| {
@@ -510,13 +532,25 @@ impl TcpSock {
         } else {
             (t.laddr, t.raddr)
         };
+        let lscope = if matches!(laddr, IpAddr::V6(v6) if v6.needs_scope_id()) {
+            oif
+        } else {
+            0
+        };
+        let rscope = if matches!(raddr, IpAddr::V6(v6) if v6.needs_scope_id()) {
+            oif
+        } else {
+            0
+        };
         let snap = {
             let mut a = c.addr.lock();
             a.rcv_saddr = laddr;
             a.saddr = laddr;
             a.sport = t.lport;
+            a.lscope = lscope;
             a.daddr = raddr;
             a.dport = t.rport;
+            a.rscope = rscope;
             *a
         };
         c.sync_inet_addr(&snap);

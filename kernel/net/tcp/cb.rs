@@ -1685,22 +1685,8 @@ impl TcpCb {
         Ok(Self::write_box(slot, cfg, live, net))
     }
 
-    /// Allocate a closed IPv6 control block directly on the heap via
-    /// `try_box_uninit`, initialized with `hdr_len = HDRS6` (60 bytes:
-    /// 40-byte IPv6 header + 20-byte TCP header).
-    #[inline(never)]
-    pub fn try_new_box_v6(
-        cfg: Cfg,
-        live: Arc<Live>,
-        net: Arc<TcpNet>,
-    ) -> Result<Box<Self>, KernelError> {
-        let mut slot = crate::util::kalloc::try_box_uninit::<Self>()?;
-        slot.write(Self::new_v6(cfg, live, net));
-        // SAFETY: `slot` was just initialized above.
-        Ok(unsafe { slot.assume_init() })
-    }
-
     /// A closed IPv6 control block (`hdr_len = HDRS6`, 40 IPv6 + 20 TCP).
+    #[cfg(test)]
     #[inline(always)]
     pub fn new_v6(cfg: Cfg, live: Arc<Live>, net: Arc<TcpNet>) -> Self {
         let mut cb = Self::new(cfg, live, net);
@@ -1890,6 +1876,7 @@ impl TcpCb {
 
     /// Active open (Linux tcp_connect): send SYN with our MSS, window
     /// scale and timestamp options as the sysctls allow
+    #[cfg(test)]
     pub fn connect(&mut self, o: Open, now: u64, out: &mut Out) {
         self.connect_init(o, now);
         self.connect_send(None, now, out);
@@ -3174,6 +3161,7 @@ impl TcpCb {
     }
 
     /// Earliest deadline the caller must call `on_timer` at
+    #[cfg(test)]
     pub fn next_timer(&self) -> Option<u64> {
         [
             self.live.tmr.get().map(|t| t.1),

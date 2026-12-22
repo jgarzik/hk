@@ -1365,6 +1365,14 @@ impl Tuple {
         }
     }
 
+    #[inline]
+    pub const fn v6_addrs(&self) -> Option<(Ipv6Addr, Ipv6Addr)> {
+        match (self.laddr, self.raddr) {
+            (IpAddr::V6(l), IpAddr::V6(r)) => Some((l, r)),
+            _ => None,
+        }
+    }
+
     /// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to `IpAddr::V4`
     /// so dual-stack `IPV6_MAPPED` connections share the IPv4 `ehash` keyspace
     /// with wire IPv4 packets.
@@ -1563,21 +1571,6 @@ pub fn finish_hdr6(
         h[16..18].copy_from_slice(&ck.to_be_bytes());
     }
     Some(())
-}
-
-/// Build a standalone IPv6 TCP control segment (RST, SYN-ACK) with full checksum.
-pub fn build6(
-    h: &Seg,
-    laddr: crate::net::Ipv6Addr,
-    lport: u16,
-    raddr: crate::net::Ipv6Addr,
-    rport: u16,
-    gfp: Gfp,
-) -> Option<Box<SkBuff>> {
-    let mut skb = SkBuff::alloc_tx(0, gfp)?;
-    put_seg(&mut skb, h)?;
-    finish_hdr6(&mut skb, laddr, lport, raddr, rport)?;
-    Some(skb)
 }
 
 /// Parse a received segment, its whole header in the linear part

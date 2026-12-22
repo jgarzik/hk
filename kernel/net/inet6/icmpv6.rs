@@ -317,7 +317,7 @@ fn handle_error(
         errno,
     };
     match inner_proto {
-        crate::net::inet6::ipv6::NEXTHDR_TCP => crate::net::inet6::tcp6::tcp6_err(net, &err),
+        crate::net::inet6::ipv6::NEXTHDR_TCP => crate::net::tcp::tcp6_err(net, &err),
         crate::net::inet6::ipv6::NEXTHDR_UDP => crate::net::udp::udp6_err(net, &err),
         _ => {}
     }
