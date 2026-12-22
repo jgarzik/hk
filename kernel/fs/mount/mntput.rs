@@ -54,7 +54,7 @@ use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{Ordering, fence};
 
-use super::mount::{MNT_SYNC_UMOUNT, MOUNT_LOCK, Mount};
+use super::{MNT_SYNC_UMOUNT, MOUNT_LOCK, Mount};
 
 /// `Mount.mnt_ns` of a kernel mount, in no namespace of its own (Linux
 /// MNT_NS_INTERNAL): its puts take the fast path, and it is never
@@ -151,7 +151,7 @@ impl MountRef {
 
     /// Like [`MountRef::try_get_mnt`], when the caller already holds
     /// `MOUNT_LOCK` and therefore must not re-acquire it.
-    pub(super) fn try_get_mnt_locked(a: &Mount, _ml: &super::mount::MntHash) -> Option<Self> {
+    pub(super) fn try_get_mnt_locked(a: &Mount, _ml: &super::MntHash) -> Option<Self> {
         if a.doomed.load(Ordering::Acquire) {
             return None;
         }
@@ -165,7 +165,7 @@ impl MountRef {
     /// link to `m` changed since the sample, so the tree still holds its
     /// reference and the add is counted. Moved: see
     /// [`MountRef::legitimize_moved`].
-    pub(super) fn legitimize(m: &Mount, seq: u32) -> Result<Self, Option<Self>> {
+    pub(in crate::fs) fn legitimize(m: &Mount, seq: u32) -> Result<Self, Option<Self>> {
         if MOUNT_LOCK.read_retry(seq) {
             return Err(None);
         }
@@ -457,7 +457,7 @@ mod tests {
     /// put
     #[test]
     fn sync_umount_refuses_legitimize() {
-        let m = super::super::mount::test_mnt();
+        let m = super::super::test_mnt();
         let before = m.mnt_get_count();
         m.pcp_add(1);
         let r = MountRef::legitimize_moved(&m);

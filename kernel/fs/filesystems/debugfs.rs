@@ -25,9 +25,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
+use crate::fs::filesystems::kernfs::sysfs;
 use crate::fs::inode::{AsAny, Inode, InodeData, InodeMode, InodeOps, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::kernfs::sysfs;
 use crate::fs::libfs::{self, PinnedFs};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
 use crate::sync::Spinlock;
@@ -120,7 +120,7 @@ fn create_in(
     let m = libfs::simple_pin_fs(&DEBUGFS_TYPE, &PIN)?;
     let p = parent.cloned().unwrap_or_else(|| m.root.clone());
     libfs::simple_create(&p, name, |dir| {
-        let ino = crate::fs::anon_inodes::get_next_ino();
+        let ino = crate::fs::filesystems::anon_inodes::get_next_ino();
         let i = new_inode(dir.superblock(), ino, mode, f)?;
         if mode.is_dir() {
             dir.inc_nlink();

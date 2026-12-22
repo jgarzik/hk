@@ -800,7 +800,7 @@ pub fn create_epoll_file(eflags: i32) -> Result<FileRef, KernelError> {
     if eflags & EPOLL_CLOEXEC != 0 {
         file_flags |= flags::O_CLOEXEC;
     }
-    let file = crate::fs::anon_inodes::anon_inode_getfile(
+    let file = crate::fs::filesystems::anon_inodes::anon_inode_getfile(
         "[eventpoll]",
         &EPOLL_FOPS,
         ep.clone(),

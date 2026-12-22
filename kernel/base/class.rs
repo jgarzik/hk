@@ -9,8 +9,8 @@ use spin::Once;
 
 use super::core::{DevNode, Device};
 use crate::fs::KernelError;
-use crate::fs::kernfs::KNode;
-use crate::fs::kernfs::sysfs;
+use crate::fs::filesystems::kernfs::KNode;
+use crate::fs::filesystems::kernfs::sysfs;
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_box;
 

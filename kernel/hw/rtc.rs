@@ -14,8 +14,8 @@ use crate::fs::File;
 use crate::fs::chardev::{
     CharDevice, DevId, major as chr_major, register_chardev, unregister_chardev,
 };
+use crate::fs::filesystems::kernfs;
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::kernfs;
 use crate::uaccess::{ioctl_read, ioctl_write};
 use crate::util::error::KernelError;
 use crate::util::ida::Ida;

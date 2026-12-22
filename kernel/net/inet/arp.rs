@@ -496,7 +496,7 @@ const ATF_PUBL: u32 = 0x08;
 /// `net`'s entries, then its proxy entries, walked under RCU into a
 /// fixed buffer (Linux neigh_seq_start's rcu_read_lock)
 pub fn proc_net_arp(net: &crate::net::NetNamespace) -> Vec<u8> {
-    crate::fs::proc::seq::generate(|m| {
+    crate::fs::filesystems::proc::seq::generate(|m| {
         let _ = m.write_str(
             "IP address       HW type     Flags       HW address            Mask     Device\n",
         );
@@ -512,7 +512,7 @@ pub fn proc_net_arp(net: &crate::net::NetNamespace) -> Vec<u8> {
 }
 
 /// A proxy entry's line (Linux arp_format_pneigh_entry)
-fn arp_format_pneigh_entry(m: &mut crate::fs::proc::seq::SeqBuf, n: &PneighEntry) {
+fn arp_format_pneigh_entry(m: &mut crate::fs::filesystems::proc::seq::SeqBuf, n: &PneighEntry) {
     let hatype = n.dev.as_ref().map_or(0, |d| d.link().dev_type);
     let ip = Ipv4Addr::from_be_bytes([n.key[0], n.key[1], n.key[2], n.key[3]]);
     m.setwidth(16);
@@ -529,7 +529,7 @@ fn arp_format_pneigh_entry(m: &mut crate::fs::proc::seq::SeqBuf, n: &PneighEntry
 }
 
 /// One entry's line (Linux arp_format_neigh_entry)
-fn arp_format_neigh_entry(m: &mut crate::fs::proc::seq::SeqBuf, n: &Neighbour) {
+fn arp_format_neigh_entry(m: &mut crate::fs::filesystems::proc::seq::SeqBuf, n: &Neighbour) {
     let e = n.info(0);
     if e.state & nud::NOARP != 0 {
         return;

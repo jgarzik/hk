@@ -68,7 +68,7 @@ use crate::util::cpumask::NR_CPUS;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::KVec;
 
-use super::blkdev::{Bio, BioFlags, BioList, bio_endio, bio_io_error};
+use super::bio::{Bio, BioFlags, BioList, bio_endio, bio_io_error};
 use crate::util::error::KernelError;
 use crate::util::group_cpus::{first_cpu, group_of};
 
@@ -654,7 +654,7 @@ impl BlkMq {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::blkdev::BioOp;
+    use crate::block::bio::BioOp;
 
     /// A driver queue of depth 2 that starts nothing
     struct Full;
@@ -713,7 +713,7 @@ mod tests {
         let mut l = BioList::new();
         for _ in 0..2 {
             let mut b = bio(false);
-            b.end_io = Some(crate::block::blkdev::BioEndIo::from_fn(done));
+            b.end_io = Some(crate::block::bio::BioEndIo::from_fn(done));
             assert!(mq.get_rq(&mut b));
             l.push(b);
         }
@@ -773,7 +773,7 @@ mod tests {
         let mq = BlkMq::new(alloc::vec![Box::new(ops) as Box<dyn MqOps>]).unwrap();
         for _ in 0..2 {
             let mut b = bio(false);
-            b.end_io = Some(crate::block::blkdev::BioEndIo::from_fn(done));
+            b.end_io = Some(crate::block::bio::BioEndIo::from_fn(done));
             mq.submit(b);
         }
         // One started, one refused and waiting

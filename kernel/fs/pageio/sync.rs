@@ -78,7 +78,7 @@ pub fn sys_syncfs(fd: crate::task::Fd) -> KernelResult<()> {
 /// one. hk's filesystems have no ->sync_fs. Under s_umount.
 pub fn sync_filesystem(sb: &crate::fs::superblock::SuperBlock) -> KernelResult<()> {
     use super::fs_writeback::{sync_inodes_sb, writeback_inodes_sb};
-    use crate::block::blkdev::sync_blockdev;
+    use crate::block::bdev::sync_blockdev;
     if sb.rdonly() {
         return Ok(());
     }

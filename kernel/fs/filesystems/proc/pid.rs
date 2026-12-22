@@ -334,7 +334,7 @@ pub(super) fn fd_link(pid: &ProcPid, fd: i32) -> Result<Vec<u8>, KernelError> {
     // A pipe, socket, anonymous or namespace file: its pseudo fs's name
     // for it (Linux d_dname); a file of no filesystem (an mqueue) by
     // its dentry's name
-    if let Some(n) = crate::fs::pseudo::dname(&file.dentry) {
+    if let Some(n) = crate::fs::filesystems::pseudo::dname(&file.dentry) {
         return Ok(n);
     }
     if inode.superblock().is_none() {
@@ -522,7 +522,7 @@ pub(super) fn ns_file(
     pid: ProcPid,
     ns_type: NamespaceType,
 ) -> Result<crate::fs::Path, KernelError> {
-    crate::fs::pseudo::nsfs::ns_get_path(task_ns(&pid, ns_type)?)
+    crate::fs::filesystems::pseudo::nsfs::ns_get_path(task_ns(&pid, ns_type)?)
 }
 
 /// Generate `/proc/<pid>/oom_score` (`0..=1000`, Linux `proc_oom_score`)

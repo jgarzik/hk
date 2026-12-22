@@ -258,7 +258,7 @@ pub fn create_eventfd(initval: u64, efd_flags: i32) -> Result<FileRef, KernelErr
         file_flags |= flags::O_NONBLOCK;
     }
 
-    let file = crate::fs::anon_inodes::anon_inode_getfile(
+    let file = crate::fs::filesystems::anon_inodes::anon_inode_getfile(
         "[eventfd]",
         &EVENTFD_FOPS,
         eventfd,

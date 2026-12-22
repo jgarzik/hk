@@ -178,6 +178,95 @@ pub fn put_fionread(arg: u64, n: i64) -> Result<i64, KernelError> {
     crate::uaccess::ioctl_read(arg, || Ok(n as i32))
 }
 
+/// sys_ioctl - device control
+///
+/// Performs device-specific control operations.
+///
+/// # Arguments
+/// * `fd` - File descriptor
+/// * `cmd` - Ioctl command number
+/// * `arg` - Command-specific argument (often a pointer)
+///
+/// # Returns
+/// The command's value (0 for most)
+pub fn sys_ioctl(fd: crate::task::Fd, cmd: u32, arg: u64) -> crate::util::error::KernelResult<i64> {
+    let cmd = IoctlCmd::from_raw(cmd);
+    let file = super::io::fget(fd)?;
+
+    // Handle generic ioctls first (work on any fd type)
+    match cmd {
+        FIONBIO => {
+            return crate::uaccess::ioctl_write::<i32>(arg, |enable| {
+                let current_flags = file.get_flags();
+                if enable != 0 {
+                    file.set_status_flags(current_flags | crate::fs::flags::O_NONBLOCK);
+                } else {
+                    file.set_status_flags(current_flags & !crate::fs::flags::O_NONBLOCK);
+                }
+                Ok(())
+            });
+        }
+        // Linux ioctl_fioasync: a change of O_ASYNC goes through
+        // ->fasync, ENOTTY without one
+        FIOASYNC => {
+            return crate::uaccess::ioctl_write::<i32>(arg, |enable| {
+                let on = enable != 0;
+                let async_now = file.get_flags() & crate::fs::flags::O_ASYNC != 0;
+                if on == async_now {
+                    return Ok(());
+                }
+                file.fasync(fd.raw(), on).ok_or(KernelError::NotTty)??;
+                Ok(())
+            });
+        }
+        FIOCLEX => {
+            // Set close-on-exec flag
+            super::syscall::current_fd_table()
+                .lock()
+                .set_fd_flags(fd, crate::task::FD_CLOEXEC);
+            return Ok(0);
+        }
+        FIONCLEX => {
+            // Clear close-on-exec flag
+            super::syscall::current_fd_table()
+                .lock()
+                .set_fd_flags(fd, 0);
+            return Ok(0);
+        }
+        // A regular file: size - position (Linux do_vfs_ioctl); the
+        // rest is the file's own (pipes, sockets, ttys, inotify), ENOTTY
+        // without
+        FIONREAD => {
+            if let Some(i) = file.get_inode().filter(|i| i.mode().is_file()) {
+                let n = i.get_size() as i64 - file.get_pos() as i64;
+                return put_fionread(arg, n);
+            }
+        }
+        _ => {} // Fall through to device-specific handling
+    }
+
+    // Everything else is the file's own (Linux vfs_ioctl ->
+    // f_op->unlocked_ioctl): devices, sockets, ...
+    let res = file.ops().ioctl(&file, cmd, arg);
+    if let Err(
+        e
+        @ (KernelError::NotTty | KernelError::OperationNotSupported | KernelError::NotImplemented),
+    ) = res
+    {
+        let kind = match file.get_inode().and_then(|i| i.mode().file_type()) {
+            Some(crate::fs::inode::FileType::CharDev) => "chr",
+            Some(crate::fs::inode::FileType::BlockDev) => "blk",
+            Some(crate::fs::inode::FileType::Socket) => "sock",
+            Some(crate::fs::inode::FileType::Fifo) => "pipe",
+            Some(crate::fs::inode::FileType::Regular) => "reg",
+            Some(crate::fs::inode::FileType::Directory) => "dir",
+            _ => "other",
+        };
+        crate::trace::compat::ioctl(kind, cmd.raw(), e.errno());
+    }
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

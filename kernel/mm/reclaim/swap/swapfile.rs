@@ -41,7 +41,8 @@ use crate::sync::{SpinRwLock, Spinlock};
 
 use super::swap_entry::{MAX_SWAPFILES, SwapEntry};
 use crate::block::BlockDevice;
-use crate::block::blkdev::{BioOp, bdev_rw_frame};
+use crate::block::bdev::bdev_rw_frame;
+use crate::block::bio::BioOp;
 use crate::fs::{Inode, InodeRef, LookupFlags, lookup_path};
 use crate::mm::alloc::page::PAGE_SHIFT;
 use crate::mm::cache::filemap::PAGE_SIZE;
@@ -350,7 +351,7 @@ pub struct SwapInfo {
     /// Backing file (a swap file)
     pub inode: Option<InodeRef>,
     /// Backing block device (a swap partition)
-    pub bdev: Option<crate::block::blkdev::BdevHandle>,
+    pub bdev: Option<crate::block::bdev::BdevHandle>,
     /// A swap file's device, its filesystem's (Linux si->bdev =
     /// i_sb->s_bdev), and its slots' runs there, mapped at swapon and
     /// in slot order (Linux swap_extent_root)
@@ -427,7 +428,7 @@ impl SwapInfo {
     }
 
     fn new(
-        backing: (Option<InodeRef>, Option<crate::block::blkdev::BdevHandle>),
+        backing: (Option<InodeRef>, Option<crate::block::bdev::BdevHandle>),
         file_map: Option<(Arc<BlockDevice>, Vec<SwapExtent>)>,
         swap_type: u8,
         max: u64,

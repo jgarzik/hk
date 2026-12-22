@@ -678,7 +678,7 @@ fn slot(net: &NetNamespace, proto: u16) -> &'static RcuHList<RawNode, RawLocked>
 /// RCU into a buffer that never grows
 pub fn proc_net_raw(net: &NetNamespace) -> Vec<u8> {
     use core::fmt::Write;
-    crate::fs::proc::seq::generate(|m| {
+    crate::fs::filesystems::proc::seq::generate(|m| {
         let _ = writeln!(
             m,
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"

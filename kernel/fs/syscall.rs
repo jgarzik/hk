@@ -10,15 +10,16 @@
 pub use super::dir::*;
 pub use super::fd::*;
 pub use super::io::*;
+pub use super::ioctl::sys_ioctl;
 pub use super::iov::*;
 pub use super::link::*;
-pub use super::misc::*;
+pub use super::mount::syscall::{sys_mount, sys_pivot_root, sys_umount2};
 pub use super::nav::*;
 pub use super::open::*;
 pub use super::pageio::sync::*;
 pub use super::perm::*;
-pub use super::pollsys::*;
 pub use super::stat::*;
+pub use super::xattr::*;
 
 // =============================================================================
 // RWF flags for preadv2/pwritev2

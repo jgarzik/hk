@@ -1,7 +1,7 @@
 //! memfd_create and file sealing (Linux mm/memfd.c)
 //!
 //! A memfd is an unnamed file on the kernel's tmpfs
-//! (`fs::ramfs::tmpfs::shmem_file_setup`). Seals live with every tmpfs file
+//! (`fs::filesystems::ramfs::tmpfs::shmem_file_setup`). Seals live with every tmpfs file
 //! (`AddressSpace.seals`, Linux shmem_inode_info.seals): each starts
 //! with F_SEAL_SEAL, which memfd_create clears for MFD_ALLOW_SEALING.
 //! They are enforced where Linux shmem does: write_begin (WRITE,
@@ -105,12 +105,13 @@ pub fn sys_memfd_create(uname: UserPtr<u8>, flags: u32) -> KernelResult<crate::t
     if flags & MFD_HUGETLB != 0 {
         return Err(KernelError::NotImplemented);
     }
-    let file = crate::fs::ramfs::tmpfs::shmem_file_setup(&name, 0, O_RDWR | O_LARGEFILE)?;
+    let file =
+        crate::fs::filesystems::ramfs::tmpfs::shmem_file_setup(&name, 0, O_RDWR | O_LARGEFILE)?;
     let inode = file.get_inode().ok_or(KernelError::Io)?;
     if flags & MFD_NOEXEC_SEAL != 0 {
         inode.set_mode_perm(inode.mode().perm() & !0o111);
     }
-    crate::fs::ramfs::with_seals(&inode, |s| {
+    crate::fs::filesystems::ramfs::with_seals(&inode, |s| {
         if flags & MFD_NOEXEC_SEAL != 0 {
             s.store(F_SEAL_EXEC, Ordering::Release);
         } else if flags & MFD_ALLOW_SEALING != 0 {
@@ -129,7 +130,7 @@ pub fn sys_memfd_create(uname: UserPtr<u8>, flags: u32) -> KernelResult<crate::t
 pub fn fcntl(file: &FileRef, cmd: i32, arg: u64) -> KernelResult<i64> {
     let inode = file.get_inode().ok_or(KernelError::InvalidArgument)?;
     if cmd == F_GET_SEALS {
-        let s = crate::fs::ramfs::with_seals(&inode, |s| s.load(Ordering::Acquire));
+        let s = crate::fs::filesystems::ramfs::with_seals(&inode, |s| s.load(Ordering::Acquire));
         return s.map(i64::from).ok_or(KernelError::InvalidArgument);
     }
     // Linux memfd_add_seals: write access, known seals, then under the
@@ -143,7 +144,7 @@ pub fn fcntl(file: &FileRef, cmd: i32, arg: u64) -> KernelResult<i64> {
         return Err(KernelError::InvalidArgument);
     }
     let _lock = inode.lock();
-    crate::fs::ramfs::with_seals(&inode, |cur| {
+    crate::fs::filesystems::ramfs::with_seals(&inode, |cur| {
         let now = cur.load(Ordering::Acquire);
         if now & F_SEAL_SEAL != 0 {
             return Err(KernelError::NotPermitted);
@@ -170,7 +171,8 @@ pub fn check_seals_mmap(file: &File, prot: u32, shared: bool) -> Result<u32, Ker
     let Some(inode) = file.get_inode() else {
         return Ok(0);
     };
-    let seals = crate::fs::ramfs::with_seals(&inode, |s| s.load(Ordering::Acquire)).unwrap_or(0);
+    let seals = crate::fs::filesystems::ramfs::with_seals(&inode, |s| s.load(Ordering::Acquire))
+        .unwrap_or(0);
     if !shared || seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) == 0 {
         return Ok(0);
     }

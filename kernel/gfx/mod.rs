@@ -444,7 +444,7 @@ pub fn unregister_gfx_device(minor: u32) {
 /// autoloads `simpledrm.ko` when firmware provided a linear framebuffer.
 fn register_simple_framebuffer_device(fb: &FramebufferInfo) {
     use crate::base::platform::{PlatformDevice, platform_device_register};
-    use crate::fs::kernfs;
+    use crate::fs::filesystems::kernfs;
     use core::fmt::Write as _;
 
     let Ok(dev) = platform_device_register(PlatformDevice {

@@ -166,7 +166,7 @@ fn path_anchor(fd: i32) -> Result<Path, KernelError> {
     match fd {
         AT_FDCWD => crate::task::current::current_cwd().ok_or(KernelError::NotFound),
         FD_NSFS_ROOT => {
-            let m = super::pseudo::NSFS.mnt()?;
+            let m = super::filesystems::pseudo::NSFS.mnt()?;
             let root = m.root.clone();
             Ok(Path::new(m, root))
         }

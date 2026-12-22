@@ -540,7 +540,7 @@ pub fn create_fanotify(init_flags: u32) -> Result<FileRef, KernelError> {
         file_flags |= flags::O_NONBLOCK;
     }
 
-    let file = crate::fs::anon_inodes::anon_inode_getfile(
+    let file = crate::fs::filesystems::anon_inodes::anon_inode_getfile(
         "[fanotify]",
         &FANOTIFY_FOPS,
         fanotify,

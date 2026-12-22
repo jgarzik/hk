@@ -61,7 +61,7 @@ pub fn sys_restart_syscall() -> KernelResult<usize> {
             fds,
             nfds,
             deadline,
-        } => crate::fs::pollsys::poll_until(UserPtr::new(fds), nfds, deadline),
+        } => crate::io::poll_sys::poll_until(UserPtr::new(fds), nfds, deadline),
         RestartBlock::Nanosleep { deadline, rem } => {
             crate::time::time_syscall::do_nanosleep(deadline, UserPtr::new(rem)).map(|()| 0)
         }

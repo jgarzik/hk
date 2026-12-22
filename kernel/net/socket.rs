@@ -287,20 +287,20 @@ impl NewSock {
     pub fn alloc(nonblock: bool) -> Result<Self, KernelError> {
         let cred = crate::task::current_cred();
         let inode = Inode::alloc(Inode::new(
-            crate::fs::anon_inodes::get_next_ino(),
+            crate::fs::filesystems::anon_inodes::get_next_ino(),
             InodeMode::socket(SOCK_MODE),
             cred.fsuid,
             cred.fsgid,
             0,
             crate::time::TIMEKEEPER.current_time(),
-            Some(&crate::fs::pseudo::SOCKFS.sb()?),
+            Some(&crate::fs::filesystems::pseudo::SOCKFS.sb()?),
             &SockInodeOps,
         ))?;
         let fown = try_arc(crate::io::fasync::FOwner::default())?;
         inode.set_private(try_arc(SockInode(spin::Once::new()))?);
         // On sockfs (Linux sock_alloc_file: alloc_file_pseudo, dname
         // "socket:[ino]")
-        let path = crate::fs::pseudo::SOCKFS.path("", inode.clone())?;
+        let path = crate::fs::filesystems::pseudo::SOCKFS.path("", inode.clone())?;
         let (mnt, dentry) = path.into_parts();
         let mut flags = fflags::O_RDWR;
         if nonblock {

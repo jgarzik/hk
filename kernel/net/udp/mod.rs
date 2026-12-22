@@ -1302,7 +1302,7 @@ fn csum(saddr: Ipv4Addr, daddr: Ipv4Addr, pkt: View<'_>) -> u16 {
 /// to 127 columns; generated under RCU into a buffer that never grows
 pub fn proc_net_udp(net: &crate::net::NetNamespace) -> Vec<u8> {
     use core::fmt::Write;
-    crate::fs::proc::seq::generate(|m| {
+    crate::fs::filesystems::proc::seq::generate(|m| {
         m.setwidth(127);
         let _ = write!(
             m,

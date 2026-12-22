@@ -1699,8 +1699,11 @@ pub fn init_tty_chardevs() {
         });
         if minor == 1
             && let Ok(d) = d
-            && let Ok(a) =
-                d.create_file(b"active", 0o444, crate::fs::kernfs::show(show_cons_active))
+            && let Ok(a) = d.create_file(
+                b"active",
+                0o444,
+                crate::fs::filesystems::kernfs::show(show_cons_active),
+            )
         {
             CONS_ACTIVE.call_once(|| a);
         }
@@ -1709,11 +1712,11 @@ pub fn init_tty_chardevs() {
 }
 
 /// /sys/class/tty/console/active (spin::Once, set at boot)
-static CONS_ACTIVE: spin::Once<Arc<crate::fs::kernfs::KNode>> = spin::Once::new();
+static CONS_ACTIVE: spin::Once<Arc<crate::fs::filesystems::kernfs::KNode>> = spin::Once::new();
 
 /// Linux show_cons_active: the enabled consoles' ttys, last registered
 /// first
-fn show_cons_active(out: &mut crate::fs::kernfs::SysBuf) {
+fn show_cons_active(out: &mut crate::fs::filesystems::kernfs::SysBuf) {
     let ttys = crate::console::console_ttys();
     let mut first = true;
     for t in ttys.iter().rev().flatten() {

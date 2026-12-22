@@ -122,7 +122,7 @@ impl ShmidKernel {
     pub fn new(key: i32, size: usize, mode: u16, ns: Arc<IpcNamespace>) -> KernelResult<Arc<Self>> {
         let now = current_time_secs();
         let pid = current_pid() as i32;
-        let file = crate::fs::ramfs::tmpfs::shmem_kernel_file_setup(
+        let file = crate::fs::filesystems::ramfs::tmpfs::shmem_kernel_file_setup(
             alloc::format!("SYSV{:08x}", key as u32).as_bytes(),
             size as u64,
         )?;

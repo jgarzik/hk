@@ -54,7 +54,8 @@ use alloc::sync::{Arc, Weak};
 use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering, fence};
 
-use crate::block::blkdev::{Bio, BioOp, BlockDevice, SECTOR_SHIFT, bio_io_error, submit_bio};
+use crate::block::bdev::{BlockDevice, submit_bio};
+use crate::block::bio::{Bio, BioOp, SECTOR_SHIFT, bio_io_error};
 use crate::fs::inode::Inode;
 use crate::fs::superblock::SuperBlock;
 use crate::mm::PhysAddr;
@@ -611,7 +612,7 @@ pub(crate) fn folio_wait_writeback(phys: u64) {
 // ============================================================================
 
 /// Buffer completion handler type (Linux `bh_end_io_t`).
-pub trait BhEndIo: crate::block::blkdev::BioRefCb<BufferHead> {}
+pub trait BhEndIo: crate::block::bio::BioRefCb<BufferHead> {}
 
 /// Truncate `bio` to `bdev`'s end, returning the bytes kept if it ran past EOD.
 fn bio_eod_keep(bdev: &BlockDevice, bio: &Bio) -> Option<usize> {
@@ -686,7 +687,7 @@ pub fn bh_submit<C: BhEndIo>(bh: &BufferHead, op: BioOp) {
     bio.add_seg(bh.folio(), bh.offset(), bh.size());
     // SAFETY: `bh` is locked (checked above), so it stays alive until `C`
     // unlocks it on completion.
-    bio.end_io = Some(unsafe { crate::block::blkdev::BioEndIo::from_ref::<C, BufferHead>(bh) });
+    bio.end_io = Some(unsafe { crate::block::bio::BioEndIo::from_ref::<C, BufferHead>(bh) });
     // A removed device's buffer fails (Linux: the dead disk's bio ends
     // with an error)
     let Some(bdev) = bh.bdev() else {
@@ -743,7 +744,7 @@ struct BhEndRead;
 
 impl BhEndIo for BhEndRead {}
 
-impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndRead {
+impl crate::block::bio::BioRefCb<BufferHead> for BhEndRead {
     fn complete(bio: Box<Bio>, bh: &BufferHead) {
         let ok = bio.status.is_ok();
         drop(bio);
@@ -756,7 +757,7 @@ struct BhEndWrite;
 
 impl BhEndIo for BhEndWrite {}
 
-impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndWrite {
+impl crate::block::bio::BioRefCb<BufferHead> for BhEndWrite {
     fn complete(bio: Box<Bio>, bh: &BufferHead) {
         let ok = bio.status.is_ok();
         drop(bio);
@@ -822,7 +823,7 @@ struct BhEndAsyncRead;
 
 impl BhEndIo for BhEndAsyncRead {}
 
-impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndAsyncRead {
+impl crate::block::bio::BioRefCb<BufferHead> for BhEndAsyncRead {
     fn complete(bio: Box<Bio>, bh: &BufferHead) {
         let ok = bio.status.is_ok();
         drop(bio);
@@ -836,7 +837,7 @@ struct BhEndAsyncWrite;
 
 impl BhEndIo for BhEndAsyncWrite {}
 
-impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndAsyncWrite {
+impl crate::block::bio::BioRefCb<BufferHead> for BhEndAsyncWrite {
     fn complete(bio: Box<Bio>, bh: &BufferHead) {
         let ok = bio.status.is_ok();
         drop(bio);
@@ -2518,7 +2519,7 @@ pub fn mmb_sync(mmb: &MappingMetadataBhs) -> Result<(), KernelError> {
 
 mod lru {
     use super::{BhRef, BufferHead, get_bh};
-    use crate::block::blkdev::BlockDevice;
+    use crate::block::bdev::BlockDevice;
     use crate::sync::IrqSpinlock;
 
     /// Buffers per CPU (Linux BH_LRU_SIZE)

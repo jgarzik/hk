@@ -1161,7 +1161,7 @@ impl FileOps for ModuleFs {
         if let Some(sb) = inode.superblock()
             && let Some(bdev) = sb.bdev()
         {
-            crate::block::blkdev::blkdev_issue_flush(bdev)?;
+            crate::block::bdev::blkdev_issue_flush(bdev)?;
         }
         Ok(())
     }

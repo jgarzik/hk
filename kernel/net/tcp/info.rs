@@ -13,7 +13,7 @@ use core::sync::atomic::Ordering;
 
 use super::cb::{Live, RTO_INIT, RTO_MAX, TcpCb, TcpState, Tmr};
 use super::timer::now_ms;
-use crate::fs::proc::seq::{self, SeqBuf};
+use crate::fs::filesystems::proc::seq::{self, SeqBuf};
 
 /// tcpi_options bits
 const OPT_TIMESTAMPS: u8 = 1;

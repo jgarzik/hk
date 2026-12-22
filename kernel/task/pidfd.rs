@@ -148,7 +148,12 @@ pub fn pidfd_file(
         f_flags |= flags::O_NONBLOCK;
     }
 
-    let file = crate::fs::anon_inodes::anon_inode_getfile("[pidfd]", &PIDFD_FOPS, pidfd, f_flags)?;
+    let file = crate::fs::filesystems::anon_inodes::anon_inode_getfile(
+        "[pidfd]",
+        &PIDFD_FOPS,
+        pidfd,
+        f_flags,
+    )?;
     Ok(file)
 }
 
@@ -278,7 +283,7 @@ pub fn sys_pidfd_send_signal(
             let file = crate::fs::io::fget(pidfd)?;
             let (p, thread) = if let Some(pfd) = get_pidfd(&file) {
                 (pfd.pid_ref().clone(), pfd.thread())
-            } else if let Some(p) = crate::fs::proc::tgid_pidfd_to_pid(&file) {
+            } else if let Some(p) = crate::fs::filesystems::proc::tgid_pidfd_to_pid(&file) {
                 (p, false)
             } else {
                 return Err(KernelError::BadFd);

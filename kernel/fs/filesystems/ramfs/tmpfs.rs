@@ -1,6 +1,6 @@
 //! tmpfs: ramfs with limits (Linux mm/shmem.c, CONFIG_TMPFS)
 //!
-//! A tmpfs superblock is a ramfs one (`fs::ramfs` makes its inodes,
+//! A tmpfs superblock is a ramfs one (`fs::filesystems::ramfs` makes its inodes,
 //! directories and page-cache files) whose private data is a [`ShmemSb`]:
 //! the block limit its file pages are charged to as they enter the cache
 //! (`filemap::PageAcct`), and the inode space (Linux free_ispace) that

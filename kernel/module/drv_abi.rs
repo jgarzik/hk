@@ -12,7 +12,7 @@
 use core::ffi::c_void;
 
 use super::fs_abi::HkFile;
-use crate::block::blkdev::{BdevOpen, Medium};
+use crate::block::bdev::{BdevOpen, Medium};
 
 // ============================================================================
 // Opaque kernel handles
@@ -303,7 +303,7 @@ pub const HK_DMA_BIDIRECTIONAL: u32 = 2;
 pub const HK_IRQ_NONE: i32 = 0;
 pub const HK_IRQ_HANDLED: i32 = 1;
 
-/// Bio operation codes (match `block::blkdev::BioOp`).
+/// Bio operation codes (match `block::bio::BioOp`).
 pub const HK_BIO_READ: u32 = 0;
 pub const HK_BIO_WRITE: u32 = 1;
 pub const HK_BIO_FLUSH: u32 = 2;
@@ -566,7 +566,7 @@ pub struct HkQueueLimits {
     pub _pad: [u8; 2],
 }
 
-/// Disk geometry for `HDIO_GETGEO` (matches `block::blkdev::HdGeometry`).
+/// Disk geometry for `HDIO_GETGEO` (matches `block::gendisk::HdGeometry`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HkHdGeometry {

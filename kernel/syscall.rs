@@ -445,7 +445,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
                 as u64
         }
         Sys::Fallocate => {
-            crate::fs::misc::sys_fallocate(fd(a[0]), a[1] as i32, a[2] as i64, a[3] as i64).ret()
+            crate::fs::fd::sys_fallocate(fd(a[0]), a[1] as i32, a[2] as i64, a[3] as i64).ret()
                 as u64
         }
         Sys::FanotifyInit => {
@@ -916,7 +916,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             crate::fs::syscall::sys_pivot_root(UserPtr::new(a[0]), UserPtr::new(a[1])).ret() as u64
         }
         Sys::RestartSyscall => crate::signal::restart::sys_restart_syscall().ret() as u64,
-        Sys::Ppoll => crate::fs::syscall::sys_ppoll(
+        Sys::Ppoll => crate::io::poll_sys::sys_ppoll(
             UserPtr::new(a[0]),
             a[1] as u32,
             UserPtr::new(a[2]),
@@ -968,7 +968,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             a[5],
         )
         .ret() as u64,
-        Sys::Pselect6 => crate::fs::syscall::sys_pselect6(
+        Sys::Pselect6 => crate::io::poll_sys::sys_pselect6(
             a[0] as i32,
             UserPtr::new(a[1]),
             UserPtr::new(a[2]),
@@ -1213,10 +1213,10 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         Sys::Setns => crate::ns::sys_setns(fd(a[0]), a[1] as i32).ret() as u64,
         Sys::Listns => crate::ns::listns::sys_listns(a[0], a[1], a[2], a[3] as u32).ret() as u64,
         Sys::OpenTree => {
-            crate::fs::mount_api::sys_open_tree(a[0] as i32, UserPtr::new(a[1]), a[2] as u32).ret()
-                as u64
+            crate::fs::mount::mount_api::sys_open_tree(a[0] as i32, UserPtr::new(a[1]), a[2] as u32)
+                .ret() as u64
         }
-        Sys::MoveMount => crate::fs::mount_api::sys_move_mount(
+        Sys::MoveMount => crate::fs::mount::mount_api::sys_move_mount(
             a[0] as i32,
             UserPtr::new(a[1]),
             a[2] as i32,
@@ -1225,9 +1225,9 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::Fsopen => {
-            crate::fs::mount_api::sys_fsopen(UserPtr::new(a[0]), a[1] as u32).ret() as u64
+            crate::fs::mount::mount_api::sys_fsopen(UserPtr::new(a[0]), a[1] as u32).ret() as u64
         }
-        Sys::Fsconfig => crate::fs::mount_api::sys_fsconfig(
+        Sys::Fsconfig => crate::fs::mount::mount_api::sys_fsconfig(
             fd(a[0]),
             a[1] as u32,
             UserPtr::new(a[2]),
@@ -1236,13 +1236,14 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::Fsmount => {
-            crate::fs::mount_api::sys_fsmount(fd(a[0]), a[1] as u32, a[2] as u32).ret() as u64
-        }
-        Sys::Fspick => {
-            crate::fs::mount_api::sys_fspick(a[0] as i32, UserPtr::new(a[1]), a[2] as u32).ret()
+            crate::fs::mount::mount_api::sys_fsmount(fd(a[0]), a[1] as u32, a[2] as u32).ret()
                 as u64
         }
-        Sys::MountSetattr => crate::fs::mount_api::sys_mount_setattr(
+        Sys::Fspick => {
+            crate::fs::mount::mount_api::sys_fspick(a[0] as i32, UserPtr::new(a[1]), a[2] as u32)
+                .ret() as u64
+        }
+        Sys::MountSetattr => crate::fs::mount::mount_api::sys_mount_setattr(
             a[0] as i32,
             UserPtr::new(a[1]),
             a[2] as u32,
@@ -1250,14 +1251,14 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             a[4] as usize,
         )
         .ret() as u64,
-        Sys::Statmount => crate::fs::mount_api::sys_statmount(
+        Sys::Statmount => crate::fs::mount::mount_api::sys_statmount(
             UserPtr::new(a[0]),
             UserPtr::new(a[1]),
             a[2] as usize,
             a[3] as u32,
         )
         .ret() as u64,
-        Sys::Listmount => crate::fs::mount_api::sys_listmount(
+        Sys::Listmount => crate::fs::mount::mount_api::sys_listmount(
             UserPtr::new(a[0]),
             UserPtr::new(a[1]),
             a[2] as usize,

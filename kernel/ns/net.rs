@@ -749,7 +749,7 @@ pub fn get_net_ns_by_pid(pid: u32) -> Result<NetRef, KernelError> {
 /// The network namespace namespace file `fd` holds (Linux
 /// get_net_ns_by_fd): EBADF for a bad fd, EINVAL for any other file
 pub fn get_net_ns_by_fd(fd: u32) -> Result<NetRef, KernelError> {
-    use crate::fs::pseudo::nsfs;
+    use crate::fs::filesystems::pseudo::nsfs;
     let file = crate::fs::io::fget(crate::task::Fd::from_raw(fd.cast_signed()))?;
     if nsfs::proc_ns_file(&file)
         && let Some(super::NsRef::Net(n)) = file.get_inode().and_then(|i| nsfs::get_proc_ns(&i))

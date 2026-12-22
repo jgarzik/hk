@@ -18,7 +18,7 @@
 
 use alloc::boxed::Box;
 
-use super::blkdev::BlockDevice;
+use super::bdev::BlockDevice;
 use crate::sync::waitqueue::{WaitEntry, var_waitqueue};
 use crate::sync::{LockedBy, UniqueOwner};
 use crate::util::error::KernelError;

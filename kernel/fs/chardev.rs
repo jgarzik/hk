@@ -81,7 +81,10 @@ pub mod major {
     /// TTY devices (ttyS*)
     pub const TTY: DevMajor = 4;
     /// Serial ports (ttyS*)
-    #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
+    #[cfg_attr(
+        all(not(test), target_arch = "aarch64"),
+        expect(dead_code, reason = "x86-64 only")
+    )]
     pub const TTYS: DevMajor = 4;
     /// TTY special devices (/dev/tty, /dev/console, /dev/ptmx)
     pub const TTYAUX: DevMajor = 5;
@@ -574,5 +577,5 @@ pub fn register_builtin_chardevs() {
         });
     }
     MISC_CLASS.register();
-    crate::fs::autofs::init_autofs_dev();
+    crate::fs::filesystems::autofs::init_autofs_dev();
 }

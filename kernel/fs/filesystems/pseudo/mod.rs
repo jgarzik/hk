@@ -18,13 +18,13 @@ pub mod nsfs;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::KernelError;
-use super::dentry::{Dentry, DentryOps};
-use super::file::{File, FileOps};
-use super::inode::{Inode, InodeMode, InodeRef, NULL_INODE_OPS};
-use super::mount::{MNT_NODEV, MNT_NOEXEC, Mount, MountRef};
-use super::path_ref::Path;
-use super::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
+use crate::fs::KernelError;
+use crate::fs::dentry::{Dentry, DentryOps};
+use crate::fs::file::{File, FileOps};
+use crate::fs::inode::{Inode, InodeMode, InodeRef, NULL_INODE_OPS};
+use crate::fs::mount::{MNT_NODEV, MNT_NOEXEC, Mount, MountRef};
+use crate::fs::path_ref::Path;
+use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
 
 /// statfs f_type of each (Linux include/uapi/linux/magic.h)
 const PIPEFS_MAGIC: u64 = 0x5049_5045;
@@ -42,7 +42,7 @@ pub struct Pseudo {
 }
 
 /// A pseudo filesystem's ->show_path (Linux super_operations.show_path)
-type ShowPath = fn(&super::Dentry) -> Option<alloc::vec::Vec<u8>>;
+type ShowPath = fn(&crate::fs::Dentry) -> Option<alloc::vec::Vec<u8>>;
 
 struct PseudoSuperOps {
     magic: u64,
@@ -51,7 +51,7 @@ struct PseudoSuperOps {
 }
 
 impl SuperOps for PseudoSuperOps {
-    fn show_path(&self, root: &super::Dentry) -> Option<alloc::vec::Vec<u8>> {
+    fn show_path(&self, root: &crate::fs::Dentry) -> Option<alloc::vec::Vec<u8>> {
         self.show_path.and_then(|f| f(root))
     }
 

@@ -11,7 +11,7 @@ use spin::Once;
 
 use super::bus::{BusType, system_dir};
 use super::{Device, DeviceInfo, Driver, device_create};
-use crate::fs::kernfs;
+use crate::fs::filesystems::kernfs;
 use crate::util::cpumask::{CpuSet, NR_CPUS};
 
 /// The cpu subsystem (Linux cpu_subsys; no drivers bind)

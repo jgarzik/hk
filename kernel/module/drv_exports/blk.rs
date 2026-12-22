@@ -1,17 +1,17 @@
-//! GenDisk, Bio, and blk-mq (`block/blkdev.rs`, `block/genhd.rs`,
-//! `block/blk_mq.rs`) exports for loadable `.ko` modules.
+//! GenDisk, Bio, and blk-mq (`block/gendisk.rs`, `block/bio.rs`, `block/queue.rs`,
+//! `block/bdev.rs`, `block/genhd.rs`, `block/blk_mq.rs`) exports for loadable `.ko` modules.
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 
+use crate::block::bdev::{BdevOpen, BlockDevice, Medium};
+use crate::block::bio::{Bio, BioFlags, BioList, BioOp, bio_endio};
 use crate::block::blk_mq::{BlkMq, MqOps, Queued};
-use crate::block::blkdev::{
-    self, BdevOpen, Bio, BioFlags, BioList, BioOp, BlockDevice, BlockDriver, Disk, HdGeometry,
-    Medium, QueueLimits, RequestQueue, WriteCache, bio_endio,
-};
+use crate::block::gendisk::{self, Disk, HdGeometry};
 use crate::block::genhd::{add_disk, del_gendisk, disk_name};
+use crate::block::queue::{BlockDriver, QueueLimits, RequestQueue, WriteCache};
 use crate::export_symbol;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
@@ -23,7 +23,7 @@ use super::{
 };
 
 // ============================================================================
-// 7. GenDisk / Bio (`block/blkdev.rs`, `block/genhd.rs`)
+// 7. GenDisk / Bio (`block/gendisk.rs`, `block/bio.rs`, `block/genhd.rs`)
 // ============================================================================
 
 /// Register a block major number (`register_blkdev`). Returns the positive major
@@ -38,7 +38,7 @@ pub unsafe extern "C" fn hk_register_blkdev(major: u16, name: *const u8, name_le
         Ok(s) => String::from(s),
         Err(e) => return e.to_errno_neg(),
     };
-    match blkdev::register_blkdev_dyn(major, Cow::Owned(n)) {
+    match gendisk::register_blkdev_dyn(major, Cow::Owned(n)) {
         Ok(m) => i32::from(m),
         Err(e) => e.to_errno_neg(),
     }
@@ -421,7 +421,7 @@ export_symbol!(hk_bio_endio);
 pub unsafe extern "C" fn hk_unregister_blkdev(major: u16, name: *const u8, name_len: usize) {
     // SAFETY: caller contract.
     if let Ok(n) = unsafe { str_from_raw(name, name_len) } {
-        blkdev::unregister_blkdev(major, n);
+        gendisk::unregister_blkdev(major, n);
     }
 }
 export_symbol!(hk_unregister_blkdev);

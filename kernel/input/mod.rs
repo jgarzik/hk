@@ -1013,11 +1013,11 @@ impl InputRegistry {
 static INPUT_MUTEX: Mutex<InputRegistry> = Mutex::new(InputRegistry::new());
 
 #[inline(never)]
-fn add_sysfs_line(dir: &Arc<crate::fs::kernfs::KNode>, file: &[u8], val: String) {
+fn add_sysfs_line(dir: &Arc<crate::fs::filesystems::kernfs::KNode>, file: &[u8], val: String) {
     let _ = dir.create_file(
         file,
         0o444,
-        crate::fs::kernfs::show(move |out| {
+        crate::fs::filesystems::kernfs::show(move |out| {
             out.bytes(val.as_bytes());
             out.bytes(b"\n");
         }),
@@ -1025,7 +1025,7 @@ fn add_sysfs_line(dir: &Arc<crate::fs::kernfs::KNode>, file: &[u8], val: String)
 }
 
 #[inline(never)]
-fn add_sysfs_hex4(dir: &Arc<crate::fs::kernfs::KNode>, file: &[u8], v: u16) {
+fn add_sysfs_hex4(dir: &Arc<crate::fs::filesystems::kernfs::KNode>, file: &[u8], v: u16) {
     let mut s = String::new();
     push_hex4_lower(&mut s, v);
     add_sysfs_line(dir, file, s);

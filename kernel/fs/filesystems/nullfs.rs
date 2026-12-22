@@ -21,13 +21,13 @@
 
 use alloc::sync::Arc;
 
-use super::KernelError;
-use super::dac::MAY_WRITE;
-use super::dentry::Dentry;
-use super::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use super::inode::{FileType, Inode, InodeMode, InodeOps, InodeRef};
-use super::iov_iter::{IovDest, IovSource};
-use super::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps};
+use crate::fs::KernelError;
+use crate::fs::dac::MAY_WRITE;
+use crate::fs::dentry::Dentry;
+use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
+use crate::fs::inode::{FileType, Inode, InodeMode, InodeOps, InodeRef};
+use crate::fs::iov_iter::{IovDest, IovSource};
+use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps};
 use crate::task::Cred;
 
 /// statfs f_type (Linux NULL_FS_MAGIC, "NULL")
@@ -68,7 +68,7 @@ impl InodeOps for NullfsInodeOps {
         if mask & MAY_WRITE != 0 {
             return Err(KernelError::NotPermitted);
         }
-        super::dac::generic_permission(cred, inode, mask)
+        crate::fs::dac::generic_permission(cred, inode, mask)
     }
 
     /// S_IMMUTABLE: no chmod, chown or utimes, so no atime either
@@ -213,7 +213,7 @@ fn fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
 /// The nullfs filesystem type; mounted only by the kernel
 pub static NULLFS_TYPE: FileSystemType = FileSystemType {
     name: "nullfs",
-    fs_flags: super::superblock::fs_flags::FS_PSEUDO,
+    fs_flags: crate::fs::superblock::fs_flags::FS_PSEUDO,
     mount,
     kill_sb: crate::fs::superblock::kill_anon_super,
     file_ops: &NULLFS_FILE_OPS,

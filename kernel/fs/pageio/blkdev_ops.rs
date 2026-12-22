@@ -23,11 +23,13 @@
 use alloc::sync::Arc;
 
 use crate::block::DevId;
-use crate::block::blkdev::{
-    Access, BdevOpen, BlockDevice, Extent, HdGeometry, SECTOR_SHIFT, blkdev_issue_flush,
-    get_blkdev, invalidate_bdev, set_blocksize, sync_blockdev,
+use crate::block::bdev::{
+    Access, BdevOpen, BlockDevice, Extent, blkdev_issue_flush, get_blkdev, invalidate_bdev,
+    set_blocksize, sync_blockdev,
 };
+use crate::block::bio::SECTOR_SHIFT;
 use crate::block::claim::Holder;
+use crate::block::gendisk::HdGeometry;
 use crate::block::genhd;
 use crate::fs::inode::{Inode, InodeMode, InodeRef, Timespec};
 use crate::mm::cache::filemap::{self, Aops, PAGE_SIZE};
@@ -508,7 +510,7 @@ static BDEV_AOPS: BdevAops = BdevAops;
 /// by the device), on the superblock's `s_inodes`, unhashed until the
 /// device is added; ENOMEM
 pub fn bdev_inode(dev: DevId, size: u64) -> Result<InodeRef, KernelError> {
-    let sb = crate::fs::pseudo::BDEV.sb()?;
+    let sb = crate::fs::filesystems::pseudo::BDEV.sb()?;
     let inode = Inode::alloc(Inode::new_device(
         u64::from(dev.encode()),
         InodeMode::blockdev(0o600),

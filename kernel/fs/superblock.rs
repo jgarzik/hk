@@ -617,7 +617,7 @@ pub fn kill_anon_super(sb: &SuperBlock, g: SbUmount<'_>) {
 pub fn kill_block_super(sb: &SuperBlock, g: SbUmount<'_>) {
     generic_shutdown_super(sb, g);
     if let Some(b) = sb.bdev() {
-        let _ = crate::block::blkdev::sync_blockdev(b);
+        let _ = crate::block::bdev::sync_blockdev(b);
     }
     let file = sb.s_bdev_file.lock().take();
     drop(file);
@@ -1136,7 +1136,7 @@ pub struct SuperBlock {
     s_bdev: spin::Once<Arc<BlockDevice>>,
     /// The device held open until its shutdown's kill_sb releases it
     /// (Linux s_bdev_file): a spin leaf, taken to set and to take it
-    s_bdev_file: Spinlock<Option<crate::block::blkdev::BdevHandle>>,
+    s_bdev_file: Spinlock<Option<crate::block::bdev::BdevHandle>>,
 
     /// Its inodes (Linux s_inodes, under its s_inode_list_lock)
     pub(super) s_inodes: super::inode::SbInodes,
@@ -1452,7 +1452,7 @@ impl SuperBlock {
 
     /// The block device it is mounted from, held open until its
     /// shutdown (Linux s_bdev, s_bdev_file); once, at mount
-    pub fn set_bdev(&self, h: crate::block::blkdev::BdevHandle) {
+    pub fn set_bdev(&self, h: crate::block::bdev::BdevHandle) {
         self.s_bdev.call_once(|| h.bdev().clone());
         let old = self.s_bdev_file.lock().replace(h);
         debug_assert!(old.is_none(), "superblock: device set twice");
@@ -1700,11 +1700,11 @@ pub fn proc_filesystems() -> alloc::vec::Vec<u8> {
 /// Should be called during VFS initialization before any mounts.
 pub fn init_fs_registry() {
     for t in [
-        &super::ramfs::RAMFS_TYPE,
-        &super::ramfs::tmpfs::TMPFS_TYPE,
-        &super::proc::PROCFS_TYPE,
-        &super::devpts::DEVPTS_TYPE,
-        &super::autofs::AUTOFS_TYPE,
+        &super::filesystems::ramfs::RAMFS_TYPE,
+        &super::filesystems::ramfs::tmpfs::TMPFS_TYPE,
+        &super::filesystems::proc::PROCFS_TYPE,
+        &super::filesystems::devpts::DEVPTS_TYPE,
+        &super::filesystems::autofs::AUTOFS_TYPE,
         &crate::cgroup::cgroupfs::CGROUPFS_TYPE,
     ] {
         register_filesystem(t).expect("built-in fs type");

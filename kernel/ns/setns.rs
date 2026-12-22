@@ -1,7 +1,7 @@
 //! setns(2) (Linux kernel/nsproxy.c: setns, prepare_nsset, validate_ns,
 //! commit_nsset; each namespace type's ->install)
 //!
-//! A namespace file names the namespace it holds (`fs::pseudo::nsfs`),
+//! A namespace file names the namespace it holds (`fs::filesystems::pseudo::nsfs`),
 //! not a task: setns joins that namespace, even once every task in it
 //! has exited. A pidfd joins the namespaces its task is in, those the
 //! flags name. The new set is built aside ([`NsSet`]), each namespace
@@ -227,7 +227,7 @@ fn check_setns_flags(flags: u64) -> KernelResult<()> {
 /// names of the task the pidfd `fd` refers to. EBADF for a bad fd,
 /// EINVAL for any other file.
 pub fn sys_setns(fd: crate::task::Fd, flags: i32) -> KernelResult<()> {
-    use crate::fs::pseudo::nsfs;
+    use crate::fs::filesystems::pseudo::nsfs;
     let file = crate::fs::io::fget(fd)?;
     let flags = u64::from(flags as u32);
     if nsfs::proc_ns_file(&file) {

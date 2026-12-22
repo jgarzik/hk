@@ -41,7 +41,7 @@ fn root() -> Option<DentryRef> {
 static INTERNAL_TYPE: FileSystemType = FileSystemType {
     name: "devtmpfs",
     fs_flags: 0,
-    mount: crate::fs::ramfs::tmpfs::tmpfs_mount,
+    mount: crate::fs::filesystems::ramfs::tmpfs::tmpfs_mount,
     kill_sb: crate::fs::superblock::kill_anon_super,
     file_ops: &super::TMPFS_FILE_OPS,
     owner: None,
@@ -56,7 +56,7 @@ static INTERNAL_TYPE: FileSystemType = FileSystemType {
 fn mount(
     fc: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<crate::fs::superblock::SbLocked, KernelError> {
-    crate::fs::ramfs::tmpfs::check_opts(fc.data)?;
+    crate::fs::filesystems::ramfs::tmpfs::check_opts(fc.data)?;
     let m = DEVTMPFS.get().ok_or(KernelError::NoDevice)?;
     Ok((*m.sb).clone().lock())
 }

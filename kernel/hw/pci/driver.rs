@@ -18,7 +18,7 @@ use spin::Once;
 use super::PciDevice;
 use crate::base::bus::BusType;
 use crate::base::{Device, DeviceInfo, Driver, device_create};
-use crate::fs::kernfs::{self, Attr, BinAttr, SysBuf};
+use crate::fs::filesystems::kernfs::{self, Attr, BinAttr, SysBuf};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc, try_box};
@@ -221,7 +221,7 @@ impl Attr for RemoveId {
 }
 
 /// new_id and remove_id of a PCI driver (Linux pci_drv_groups)
-fn pci_drv_attrs(drv: &'static Driver, dir: &Arc<crate::fs::kernfs::KNode>) {
+fn pci_drv_attrs(drv: &'static Driver, dir: &Arc<crate::fs::filesystems::kernfs::KNode>) {
     let _ = dir.create_file(b"new_id", 0o200, arc_nofail(NewId(drv)));
     let _ = dir.create_file(b"remove_id", 0o200, arc_nofail(RemoveId(drv)));
 }

@@ -54,10 +54,10 @@ pub fn sys_madvise(start: u64, len: u64, advice: i32) -> KernelResult<()> {
     // MADV_REMOVE punches the holes with the mm lock dropped (Linux
     // madvise_remove -> vfs_fallocate, VMA by VMA), also for the VMAs
     // done before an error; the first failure ends it
-    use crate::fs::misc::falloc_mode::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE};
+    use crate::fs::fd::falloc_mode::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE};
     for (f, off, len) in punch {
         let mode = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
-        crate::fs::misc::vfs_fallocate(&f, mode, off as i64, len as i64)?;
+        crate::fs::fd::vfs_fallocate(&f, mode, off as i64, len as i64)?;
     }
     r
 }

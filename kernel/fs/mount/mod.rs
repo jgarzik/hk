@@ -17,11 +17,13 @@ use alloc::boxed::Box;
 use super::KernelError;
 use super::dentry::{Dentry, DentryRef};
 mod api;
+pub mod mntput;
+pub mod mount_api;
+pub mod pnode;
+pub mod syscall;
 mod tree;
 mod umount;
 
-pub use super::mntput::MountRef;
-use super::mntput::{__cleanup_mnt, MNT_NS_INTERNAL, MntOwned};
 use super::superblock::SbActive;
 use crate::task::task_work::CallbackHead;
 use crate::util::ida::Ida;
@@ -29,6 +31,8 @@ use crate::util::kalloc::{arc_nofail, try_arc};
 use crate::util::percpu_alloc::PcpSlot;
 pub use api::*;
 use core::sync::atomic::AtomicBool;
+pub use mntput::MountRef;
+use mntput::{__cleanup_mnt, MNT_NS_INTERNAL, MntOwned};
 pub use tree::*;
 use tree::{
     KNULLFS, KNULLFS_FILE, check_for_nsfs_mounts, detach_mnt, graft, has_locked_children,
@@ -366,7 +370,7 @@ static MNT_ID_UNIQUE: AtomicU64 = AtomicU64::new(MNT_UNIQUE_ID_OFFSET + 1);
 ///
 /// Held through [`MountRef`] (a per-CPU count, Linux mnt_pcp, exact
 /// once out of its namespace); the last reference's teardown
-/// (`cleanup`) is deferred (`fs::mntput`), so a reference may be dropped
+/// (`cleanup`) is deferred (`fs::mount::mntput`), so a reference may be dropped
 /// under any lock but MOUNT_LOCK. References beyond its caller's and
 /// the tree's make it busy for umount.
 pub struct Mount {
@@ -419,8 +423,8 @@ pub struct Mount {
 
     /// Propagation: peer group, peer ring, slaves, master (Linux
     /// mnt_group_id, mnt_share, mnt_slave_list, mnt_slave, mnt_master;
-    /// fs/pnode.rs), under NAMESPACE_SEM
-    pub(super) prop: LockedBy<super::pnode::PropLinks, NsTree>,
+    /// fs/mount/pnode.rs), under NAMESPACE_SEM
+    pub(super) prop: LockedBy<pnode::PropLinks, NsTree>,
     /// Topology flags (Linux mnt_t_flags: T_UNBINDABLE), written only
     /// under NAMESPACE_SEM write, read lock-free
     t_flags: AtomicU32,
@@ -558,7 +562,7 @@ impl Mount {
             mnt_flags: AtomicU32::new(flags),
             mnt_writers,
             expiry: core::sync::atomic::AtomicBool::new(false),
-            prop: LockedBy::new(super::pnode::PropLinks::new()),
+            prop: LockedBy::new(pnode::PropLinks::new()),
             t_flags: AtomicU32::new(0),
             mnt_ns: AtomicU64::new(0),
             mnt_id,
@@ -589,7 +593,7 @@ impl Mount {
         );
         c.inherit_t_flags(self);
         c.set_ns(ns);
-        super::pnode::clone_links(g, self, &c, flag);
+        pnode::clone_links(g, self, &c, flag);
         c
     }
 
@@ -1020,12 +1024,12 @@ impl Mount {
         ns: u64,
         slave: bool,
     ) -> Result<(MountRef, MountMap), KernelError> {
-        let flag = if slave { super::pnode::CL_SLAVE } else { 0 };
+        let flag = if slave { pnode::CL_SLAVE } else { 0 };
         let mut g = namespace_lock();
         // A mount namespace file is left out with what is under it
         // (copy_tree without CL_COPY_MNT_NS_FILE), EPERM for a locked
         // one: what it hides would show
-        let ns_file = |m: &Mount| super::pseudo::nsfs::is_mnt_ns_file(&m.root);
+        let ns_file = |m: &Mount| super::filesystems::pseudo::nsfs::is_mnt_ns_file(&m.root);
         if walk(root, &*g).any(|m| ns_file(&m) && m.flags() & MNT_LOCKED != 0) {
             return Err(KernelError::NotPermitted);
         }
@@ -1541,7 +1545,7 @@ impl Mount {
         // as their doomed parent is, so put by the exact path)
         put_unhung(self.unhang_children());
         self.drop_covers();
-        super::pnode::teardown_prop(self);
+        pnode::teardown_prop(self);
         self.put_mountpoint();
         MNT_IDS.free(self.mnt_id);
         // SAFETY: the caller's contract: no reference can reach these

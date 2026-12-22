@@ -301,7 +301,7 @@ fn mmap_prepare_backing(
     }
     let file = file.filter(|f| !(is_shared && crate::fs::chardev::maps_shared_anon(f)));
     let (file, offset) = if file.is_none() && is_shared {
-        let f = crate::fs::ramfs::tmpfs::shmem_kernel_file_setup(b"dev/zero", length)?;
+        let f = crate::fs::filesystems::ramfs::tmpfs::shmem_kernel_file_setup(b"dev/zero", length)?;
         (Some(f), 0)
     } else {
         (file, offset)

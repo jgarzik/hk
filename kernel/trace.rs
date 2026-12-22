@@ -1,6 +1,6 @@
 //! Trace ring buffer and its tracefs files (Linux kernel/trace:
 //! ring_buffer.c, trace.c's `trace` file, trace_events.c's enable
-//! files; the filesystem is `fs::tracefs`)
+//! files; the filesystem is `fs::filesystems::tracefs`)
 //!
 //! Trace events (`emit`) are formatted at the call into a per-CPU ring
 //! of records, overwriting the oldest when full (Linux's default
@@ -42,9 +42,9 @@ use spin::Once;
 
 use crate::fs::KernelError;
 use crate::fs::dentry::DentryRef;
+use crate::fs::filesystems::tracefs::{self, TraceFops};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::libfs;
-use crate::fs::tracefs::{self, TraceFops};
 use crate::sync::{IrqSpinlock, Mutex};
 use crate::util::kalloc::arc_nofail;
 use crate::util::kmem::try_vec;

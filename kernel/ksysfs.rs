@@ -3,8 +3,8 @@
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::fs::kernfs::sysfs;
-use crate::fs::kernfs::{self, Attr, SysBuf};
+use crate::fs::filesystems::kernfs::sysfs;
+use crate::fs::filesystems::kernfs::{self, Attr, SysBuf};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::arc_nofail;

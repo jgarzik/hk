@@ -86,8 +86,8 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
 /// initramfs rootfs loads cleanly with exact payload bytes.
 pub(super) fn firmware() -> Result<(), (&'static str, u64)> {
     use crate::fs::InodeMode;
+    use crate::fs::filesystems::ramfs::{ramfs_create_dir, ramfs_create_file_with_timestamp};
     use crate::fs::inode::Timespec;
-    use crate::fs::ramfs::{ramfs_create_dir, ramfs_create_file_with_timestamp};
     use crate::hw::firmware::{firmware_request_nowarn, release_firmware, request_firmware};
     use crate::util::error::KernelError;
 

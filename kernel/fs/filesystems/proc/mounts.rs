@@ -5,13 +5,13 @@
 
 use alloc::vec::Vec;
 
-use super::super::Path;
-use super::super::dentry::{d_path, dentry_path};
-use super::super::mount::{
+use crate::fs::Path;
+use crate::fs::dentry::{d_path, dentry_path};
+use crate::fs::mount::{
     MNT_NOATIME, MNT_NODEV, MNT_NODIRATIME, MNT_NOEXEC, MNT_NOSUID, MNT_NOSYMFOLLOW, MNT_READONLY,
     MNT_RELATIME, Mount, MountRef, NsTree, namespace_read, walk,
 };
-use super::super::name::mangle;
+use crate::fs::name::mangle;
 use crate::ns::MntNamespace;
 use crate::task::tasklist::TaskRef;
 use crate::util::error::KernelError;
@@ -89,7 +89,7 @@ struct Vis<'a> {
 
 /// The superblock's options after rw/ro (Linux show_sb_opts)
 fn sb_opts(out: &mut Vec<u8>, m: &Mount) {
-    use super::super::superblock::{SB_DIRSYNC, SB_SYNCHRONOUS};
+    use crate::fs::superblock::{SB_DIRSYNC, SB_SYNCHRONOUS};
     let f = m.sb.flags();
     for (bit, name) in [(SB_SYNCHRONOUS, &b",sync"[..]), (SB_DIRSYNC, b",dirsync")] {
         if f & bit != 0 {
@@ -175,7 +175,9 @@ fn show_mountinfo_of(vis: &Vis<'_>) -> Vec<u8> {
             b"rw"
         });
         mnt_opts(&mut out, &m);
-        out.extend_from_slice(&super::super::pnode::optional_fields(vis.ns, &m, vis.root));
+        out.extend_from_slice(&crate::fs::mount::pnode::optional_fields(
+            vis.ns, &m, vis.root,
+        ));
         out.extend_from_slice(b" - ");
         mangle(&mut out, m.sb.fs_type.name.as_bytes(), ESC_HASH);
         out.push(b' ');

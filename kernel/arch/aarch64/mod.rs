@@ -632,7 +632,7 @@ impl ExceptionOps for Aarch64Arch {
 }
 
 impl InitramfsOps for Aarch64Arch {
-    fn get_initramfs() -> crate::fs::ramfs::cpio::Initrd {
+    fn get_initramfs() -> crate::fs::filesystems::ramfs::cpio::Initrd {
         // The boot loader's, from the DTB
         if let Some(info) = dtb::extract_initramfs() {
             crate::printkln!(
@@ -643,7 +643,9 @@ impl InitramfsOps for Aarch64Arch {
             );
             // SAFETY: the DTB's initrd range, reserved since boot
             // (`memblock_init`) and read by nothing else
-            return unsafe { crate::fs::ramfs::cpio::Initrd::loaded(info.start, info.end) };
+            return unsafe {
+                crate::fs::filesystems::ramfs::cpio::Initrd::loaded(info.start, info.end)
+            };
         }
 
         // Fall back to embedded initramfs (built into kernel binary)
@@ -651,7 +653,7 @@ impl InitramfsOps for Aarch64Arch {
             "Using embedded initramfs ({} bytes)",
             EMBEDDED_INITRAMFS.len()
         );
-        crate::fs::ramfs::cpio::Initrd::builtin(EMBEDDED_INITRAMFS)
+        crate::fs::filesystems::ramfs::cpio::Initrd::builtin(EMBEDDED_INITRAMFS)
     }
 }
 

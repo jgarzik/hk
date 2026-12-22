@@ -10,7 +10,7 @@ use crate::time::time_syscall::{LinuxTimespec, Timeval};
 use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 
-use super::syscall::current_fd_table;
+use crate::fs::syscall::current_fd_table;
 
 // =============================================================================
 // Signal Mask Helpers for ppoll/pselect6

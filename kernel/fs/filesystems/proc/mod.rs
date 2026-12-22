@@ -46,12 +46,12 @@ use alloc::vec::Vec;
 
 use crate::sync::SpinRwLock;
 
-use super::KernelError;
-use super::dentry::Dentry;
-use super::file::File;
-use super::inode::{AsAny, Inode, InodeData, InodeMode, InodeOps, InodeRef, Timespec};
-use super::iov_iter::IovDest;
-use super::superblock::{FileSystemType, PROC_SUPER_MAGIC, StatFs, SuperBlock, SuperOps};
+use crate::fs::KernelError;
+use crate::fs::dentry::Dentry;
+use crate::fs::file::File;
+use crate::fs::inode::{AsAny, Inode, InodeData, InodeMode, InodeOps, InodeRef, Timespec};
+use crate::fs::iov_iter::IovDest;
+use crate::fs::superblock::{FileSystemType, PROC_SUPER_MAGIC, StatFs, SuperBlock, SuperOps};
 use crate::task::Cred;
 use crate::task::Pid;
 use crate::task::tasklist::TaskRef;
@@ -426,7 +426,7 @@ impl InodeOps for ProcfsInodeOps {
             // EACCES once the task is gone (Linux proc_fd_access_allowed)
             Link::Pid(pid, target) => {
                 let p = pid_link_path(&pid.task().ok_or(KernelError::PermissionDenied)?, target)?;
-                super::dentry::d_path_link(&p)
+                crate::fs::dentry::d_path_link(&p)
             }
             Link::Me => self_link(inode),
             Link::Fixed(t) => Ok(t.to_vec()),
@@ -1082,7 +1082,7 @@ fn gen_meminfo() -> Vec<u8> {
     let mut out = String::new();
     use crate::mm::cache::filemap;
     let file = filemap::nr_file_pages() * 4;
-    let buffers = crate::block::blkdev::nr_blockdev_pages() * 4;
+    let buffers = crate::block::bdev::nr_blockdev_pages() * 4;
     let dirty = filemap::nr_dirty() * 4;
     let unevict = filemap::nr_unevictable() * 4;
     let shmem = filemap::nr_shmem() * 4;
@@ -1399,9 +1399,9 @@ pub fn proc_flush_pid(
             return;
         };
         // Linux d_invalidate: what is mounted there goes too
-        let flush = |dir: &super::dentry::DentryRef, n: u32| {
+        let flush = |dir: &crate::fs::dentry::DentryRef, n: u32| {
             if let Some(d) = dir.lookup_child(&name(n)) {
-                super::dentry::d_invalidate(&d);
+                crate::fs::dentry::d_invalidate(&d);
             }
         };
         flush(&root, tid);
@@ -1570,8 +1570,8 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
 /// Procfs filesystem type
 pub static PROCFS_TYPE: FileSystemType = FileSystemType {
     name: "proc",
-    fs_flags: super::superblock::fs_flags::FS_PSEUDO
-        | super::superblock::fs_flags::FS_USERNS_MOUNT_RESTRICTED,
+    fs_flags: crate::fs::superblock::fs_flags::FS_PSEUDO
+        | crate::fs::superblock::fs_flags::FS_USERNS_MOUNT_RESTRICTED,
     mount: procfs_mount,
     kill_sb: proc_kill_sb,
     file_ops: &PROCFS_FILE_OPS,

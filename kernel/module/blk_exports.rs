@@ -5,7 +5,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::ffi::c_void;
 
-use crate::block::blkdev::{self, BlockDevice};
+use crate::block::bdev::{self, BlockDevice};
 use crate::export_symbol;
 use crate::fs::inode::Inode;
 use crate::fs::pageio::buffer::{self, BhRef, BufferHead};
@@ -263,7 +263,7 @@ export_symbol!(hk_bdev_is_ro);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_bdev_issue_flush(bdev: *const HkBdev) -> i32 {
     // SAFETY: caller contract.
-    err_to_i32(blkdev::blkdev_issue_flush(unsafe { bdev_ref(bdev) }))
+    err_to_i32(bdev::blkdev_issue_flush(unsafe { bdev_ref(bdev) }))
 }
 export_symbol!(hk_bdev_issue_flush);
 
@@ -274,7 +274,7 @@ export_symbol!(hk_bdev_issue_flush);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_bdev_sync(bdev: *const HkBdev) -> i32 {
     // SAFETY: caller contract.
-    err_to_i32(blkdev::sync_blockdev(unsafe { bdev_ref(bdev) }))
+    err_to_i32(bdev::sync_blockdev(unsafe { bdev_ref(bdev) }))
 }
 export_symbol!(hk_bdev_sync);
 
@@ -285,7 +285,7 @@ export_symbol!(hk_bdev_sync);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_sb_min_blocksize(sb: *const HkSb, size: u32) -> u32 {
     // SAFETY: caller contract.
-    blkdev::sb_min_blocksize(unsafe { sb_ref(sb) }, size)
+    bdev::sb_min_blocksize(unsafe { sb_ref(sb) }, size)
 }
 export_symbol!(hk_sb_min_blocksize);
 
@@ -296,7 +296,7 @@ export_symbol!(hk_sb_min_blocksize);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_sb_set_blocksize(sb: *const HkSb, size: u32) -> u32 {
     // SAFETY: caller contract.
-    blkdev::sb_set_blocksize(unsafe { sb_ref(sb) }, size)
+    bdev::sb_set_blocksize(unsafe { sb_ref(sb) }, size)
 }
 export_symbol!(hk_sb_set_blocksize);
 

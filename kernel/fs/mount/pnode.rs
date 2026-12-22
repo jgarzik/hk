@@ -21,12 +21,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::null;
 
-use super::dentry::{Dentry, DentryRef};
-use super::mount::{
+use super::{
     MNT_LOCKED, MNT_UMOUNT, MOUNT_LOCK, MntHash, Mount, MountRef, MpPtr, NsTree, UmountList,
     copy_plan, copy_tree, for_each_mut, is_path_reachable,
 };
-use super::path_ref::Path;
+use crate::fs::dentry::{Dentry, DentryRef};
+use crate::fs::path_ref::Path;
 use crate::util::ida::Ida;
 
 /// Not a peer of the original: a slave of it (Linux CL_SLAVE)
@@ -172,7 +172,7 @@ fn is_new(ns: &NsTree, m: *const Mount) -> bool {
 }
 
 /// Linux mnt_alloc_group_id, failing with ENOMEM
-fn alloc_group_id(ns: &mut NsTree, m: *const Mount) -> Result<(), super::KernelError> {
+fn alloc_group_id(ns: &mut NsTree, m: *const Mount) -> Result<(), crate::fs::KernelError> {
     links_mut(ns, m).group_id = GROUP_IDA.try_alloc_min(1)?;
     Ok(())
 }
@@ -338,7 +338,7 @@ pub fn invent_group_ids(
     ns: &mut NsTree,
     m: &MountRef,
     recurse: bool,
-) -> Result<(), super::KernelError> {
+) -> Result<(), crate::fs::KernelError> {
     let mut fresh: Vec<*const Mount> = Vec::new();
     let mut err = Ok(());
     let top = MountRef::as_ptr(m);
@@ -348,7 +348,7 @@ pub fn invent_group_ids(
             return;
         }
         if fresh.try_reserve(1).is_err() {
-            err = Err(super::KernelError::OutOfMemory);
+            err = Err(crate::fs::KernelError::OutOfMemory);
             return;
         }
         err = alloc_group_id(ns, t);
@@ -392,7 +392,7 @@ pub fn change_mnt_propagation(ns: &mut NsTree, mnt: &Mount, ty: Prop) {
         set_mnt_shared(ns, mnt);
         return;
     }
-    if is_shared(ns, crate::fs::pnode::mnt(ns, mnt)) {
+    if is_shared(ns, crate::fs::mount::pnode::mnt(ns, mnt)) {
         if links(ns, mnt).share_next.is_null() {
             release_group_id(ns, mnt);
         } else {
@@ -488,7 +488,7 @@ fn next_group(ns: &NsTree, m: *const Mount, origin: *const Mount) -> Option<*con
 /// Linux need_secondary: not one of this propagation's copies, and the
 /// mountpoint is inside what `m` shows
 fn need_secondary(ns: &NsTree, m: *const Mount, d: &DentryRef) -> bool {
-    !is_new(ns, m) && super::is_subdir(d, &mnt(ns, m).root)
+    !is_new(ns, m) && crate::fs::is_subdir(d, &mnt(ns, m).root)
 }
 
 /// Linux find_master: the copy the copies for `m`'s group are slaves
@@ -656,7 +656,7 @@ fn lookup_at(ns: &NsTree, m: *const Mount, d: *const Dentry) -> *const Mount {
     // SAFETY: `d` is a mountpoint of a mount in the tree, pinned by its
     // Mountpoint while NAMESPACE_SEM holds that mount there
     let d = unsafe { &*d };
-    super::mount::__lookup_mnt(mnt(ns, m), d, &g).map_or(null(), core::ptr::from_ref)
+    super::__lookup_mnt(mnt(ns, m), d, &g).map_or(null(), core::ptr::from_ref)
 }
 
 /// Linux will_be_unmounted: MNT_UMOUNT set
@@ -829,7 +829,7 @@ pub(super) fn propagate_mount_unlock(ns: &NsTree, ml: &mut MntHash, m: &Mount) {
 /// Take `e`'s mount out of its parent's list, committed to going
 /// (Linux umount_one), onto `to_umount` with the reference `e` holds
 fn umount_one(ns: &mut NsTree, ml: &mut MntHash, e: Arc<Mount>, to_umount: &mut UmountList) {
-    super::mount::hide_mnt(ns, ml, &e);
+    super::hide_mnt(ns, ml, &e);
     to_umount.push_back(e);
 }
 
@@ -1010,7 +1010,7 @@ fn reparent(ns: &mut NsTree, ml: &mut MntHash, m: *const Mount) {
     };
     // Both stay in the tree, which holds them
     let (to, m) = (get(ns, p), get(ns, m));
-    super::mount::change_mountpoint(ns, ml, &to, mp, &m);
+    super::change_mountpoint(ns, ml, &to, mp, &m);
     to.put_held();
     m.put_held();
 }
@@ -1216,12 +1216,12 @@ pub fn propagation_would_overmount(
     ns: &NsTree,
     from: &Mount,
     to: &Mount,
-    mp: &super::dentry::DentryRef,
+    mp: &crate::fs::dentry::DentryRef,
 ) -> bool {
     if !is_shared(ns, from) {
         return false;
     }
-    if !super::dentry::DentryRef::ptr_eq(&to.root, mp) {
+    if !crate::fs::dentry::DentryRef::ptr_eq(&to.root, mp) {
         return false;
     }
     let from_ptr = core::ptr::from_ref(from);
@@ -1238,24 +1238,24 @@ pub fn propagation_would_overmount(
 /// Copy sharing group from `from` to `to` (`MOVE_MOUNT_SET_GROUP`, Linux
 /// `do_set_group`): `to` must currently be private and bindable, and joins
 /// `from`'s peer group and/or master chain. Under `NAMESPACE_SEM` write.
-pub fn set_group(ns: &mut NsTree, from: &Mount, to: &Mount) -> Result<(), super::KernelError> {
+pub fn set_group(ns: &mut NsTree, from: &Mount, to: &Mount) -> Result<(), crate::fs::KernelError> {
     if core::ptr::eq(from, to) {
         return Ok(());
     }
     if from.is_unbindable() || to.is_unbindable() {
-        return Err(super::KernelError::InvalidArgument);
+        return Err(crate::fs::KernelError::InvalidArgument);
     }
     let from_ptr = core::ptr::from_ref(from);
     let to_ptr = core::ptr::from_ref(to);
     // Linux do_set_group: `to` must not already be shared, slave, or unbindable.
     let to_links = links(ns, to_ptr);
     if to_links.group_id != 0 || !to_links.master.is_null() {
-        return Err(super::KernelError::InvalidArgument);
+        return Err(crate::fs::KernelError::InvalidArgument);
     }
     let from_group = links(ns, from_ptr).group_id;
     let from_master = links(ns, from_ptr).master;
     if from_group == 0 && from_master.is_null() {
-        return Err(super::KernelError::InvalidArgument);
+        return Err(crate::fs::KernelError::InvalidArgument);
     }
     if from_group != 0 {
         links_mut(ns, to_ptr).group_id = from_group;
@@ -1272,9 +1272,9 @@ pub fn set_group(ns: &mut NsTree, from: &Mount, to: &Mount) -> Result<(), super:
 /// it never is (umount and a namespace's end make every mount private
 /// first), but a link left to freed memory would be unsound
 pub fn teardown_prop(m: &Mount) {
-    let linked = m.prop.access(&super::mount::namespace_read()).linked();
+    let linked = m.prop.access(&super::namespace_read()).linked();
     if linked {
-        let mut ns = super::mount::namespace_lock();
+        let mut ns = super::namespace_lock();
         change_mnt_propagation(&mut ns, m, Prop::Private);
     }
 }

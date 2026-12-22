@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
 use spin::Once;
 
-use crate::fs::kernfs::{self, KNode};
+use crate::fs::filesystems::kernfs::{self, KNode};
 use crate::sync::Mutex as SleepMutex;
 use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::error::KernelError;
@@ -43,7 +43,7 @@ static LOADING: SleepMutex<Vec<(u64, Arc<Module>)>> = SleepMutex::new(Vec::new()
 
 /// Initialize `/sys/module` (called from `main.rs` after `ksysfs::init()`).
 pub fn init() {
-    SYS_MODULE.call_once(|| crate::fs::kernfs::sysfs::top_dir(b"module"));
+    SYS_MODULE.call_once(|| crate::fs::filesystems::kernfs::sysfs::top_dir(b"module"));
 }
 
 pub fn modules_disabled() -> bool {

@@ -1111,7 +1111,7 @@ pub fn sys_io_uring_setup(
     p.features = FEATURES;
     (p.sq_off, p.cq_off) = ring.rings.offsets();
     params_ptr.write(&p)?;
-    let file = crate::fs::anon_inodes::anon_inode_getfile(
+    let file = crate::fs::filesystems::anon_inodes::anon_inode_getfile(
         "[io_uring]",
         &IO_URING_FOPS,
         ring,

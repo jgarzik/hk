@@ -676,9 +676,9 @@ pub fn con_init() {
 }
 
 /// `/sys/class/tty/tty0/active` kernfs node (wakes pollers on VT switch).
-static TTY0_ACTIVE: spin::Once<Arc<crate::fs::kernfs::KNode>> = spin::Once::new();
+static TTY0_ACTIVE: spin::Once<Arc<crate::fs::filesystems::kernfs::KNode>> = spin::Once::new();
 
-fn show_tty0_active(out: &mut crate::fs::kernfs::SysBuf) {
+fn show_tty0_active(out: &mut crate::fs::filesystems::kernfs::SysBuf) {
     let fg = FG_CONSOLE.load(Ordering::Acquire) + 1;
     let s = format!("tty{}\n", fg);
     out.bytes(s.as_bytes());
@@ -699,8 +699,11 @@ pub fn vty_init() {
         class: Some(&TTY_CLASS),
         devt: Some(DevId::new(major::TTY, 0)),
         ..DeviceInfo::named("tty0")
-    }) && let Ok(a) = d.create_file(b"active", 0o444, crate::fs::kernfs::show(show_tty0_active))
-    {
+    }) && let Ok(a) = d.create_file(
+        b"active",
+        0o444,
+        crate::fs::filesystems::kernfs::show(show_tty0_active),
+    ) {
         TTY0_ACTIVE.call_once(|| a);
     }
 

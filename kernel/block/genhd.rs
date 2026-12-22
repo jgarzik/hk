@@ -18,15 +18,15 @@ use spin::Once;
 
 use crate::base::uevent::{Action, uevent_env};
 use crate::base::{Class, Device, DeviceInfo, device_create};
-use crate::fs::kernfs::{self, KNode};
+use crate::fs::filesystems::kernfs::{self, KNode};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
-use super::blkdev::{
-    BioOp, BlockDevice, Disk, Medium, OpenState, WriteCache, bdev_add, bdev_del, bdev_rw_bytes,
-    disk_release, for_each_bdev,
-};
+use super::bdev::{BlockDevice, Medium, bdev_add, bdev_del, bdev_rw_bytes, for_each_bdev};
+use super::bio::BioOp;
+use super::gendisk::{Disk, OpenState, disk_release};
 use super::part;
+use super::queue::WriteCache;
 
 /// Name of disk `index` with `prefix`: vda..vdz, vdaa.. (Linux
 /// sd_format_disk_name)
@@ -66,7 +66,7 @@ static SYS_BLOCK: Once<Arc<KNode>> = Once::new();
 pub fn genhd_init() {
     super::blk_mq::kblockd_init();
     BLOCK_CLASS.register();
-    SYS_BLOCK.call_once(|| crate::fs::kernfs::sysfs::top_dir(b"block"));
+    SYS_BLOCK.call_once(|| crate::fs::filesystems::kernfs::sysfs::top_dir(b"block"));
 }
 
 fn bdev_of(dev: &Device) -> Option<&BlockDevice> {
@@ -336,11 +336,9 @@ pub(super) fn check_media(st: &mut OpenState, disk: &Disk) -> Result<(), KernelE
     if disk.minors > 1 {
         drop_bdevs(st, 1);
     }
-    super::blkdev::kill_bdev(&whole);
+    super::bdev::kill_bdev(&whole);
     disk.set_medium(medium);
-    whole
-        .bd_inode
-        .set_size(sectors << super::blkdev::SECTOR_SHIFT);
+    whole.bd_inode.set_size(sectors << super::bio::SECTOR_SHIFT);
     if sectors != 0 && disk.minors > 1 {
         scan_partitions(st, &whole);
     }
@@ -401,7 +399,7 @@ pub fn del_gendisk(disk: &Arc<Disk>) {
         .cloned()
         .collect();
     for b in &bdevs {
-        let _ = crate::block::blkdev::sync_blockdev(b);
+        let _ = crate::block::bdev::sync_blockdev(b);
     }
     drop(bdevs);
     {

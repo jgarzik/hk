@@ -462,7 +462,7 @@ pub fn tap(t: &Tap<'_>) {
 /// `/proc/net/packet` (Linux packet_seq_show; socket addresses
 /// hidden), generated under RCU into a buffer that never grows
 pub fn proc_net_packet(net: &crate::net::NetNamespace) -> Vec<u8> {
-    crate::fs::proc::seq::generate(|m| {
+    crate::fs::filesystems::proc::seq::generate(|m| {
         let _ = m.write_str("sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n");
         let g = crate::sync::rcu::read_lock();
         for s in net.packet.sklist.iter_ref(&g) {

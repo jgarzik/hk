@@ -17,7 +17,7 @@ use super::bus::BusType;
 use super::core::{Device, DeviceInfo, device_create};
 use super::driver::Driver;
 use crate::fs::KernelError;
-use crate::fs::kernfs;
+use crate::fs::filesystems::kernfs;
 use crate::util::kalloc::try_arc;
 
 /// Standard ARM PrimeCell Component ID (CID0..CID3 = 0x0D, 0xF0, 0x05, 0xB1).

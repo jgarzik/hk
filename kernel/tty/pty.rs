@@ -44,7 +44,7 @@ pub struct PtyPair {
     /// Linux TTY_PTY_LOCK: starts locked until TIOCSPTLCK(0) (unlockpt)
     locked: AtomicBool,
     master_closed: AtomicBool,
-    pool: Weak<crate::fs::devpts::PtsIda>,
+    pool: Weak<crate::fs::filesystems::devpts::PtsIda>,
     /// Slave `(mnt, dentry)` path; keeps the devpts mount active while master
     /// is open and is dropped synchronously in master `post_close` (Linux
     /// `pts_mount` / `devpts_mntput`).
@@ -55,7 +55,7 @@ pub struct PtyPair {
 
 impl Drop for PtyPair {
     fn drop(&mut self) {
-        crate::fs::devpts::pty_free_index(&self.pool, self.index);
+        crate::fs::filesystems::devpts::pty_free_index(&self.pool, self.index);
     }
 }
 
@@ -218,7 +218,7 @@ impl TtyDriver for PtyDriver {
             let slave = self.pair.slave();
             let path = self.pair.peer_path.lock().take();
             let dentry = path.as_ref().map(|p| p.dentry.clone());
-            crate::fs::devpts::pty_unlink(dentry);
+            crate::fs::filesystems::devpts::pty_unlink(dentry);
             drop(path);
             if let Some(s) = slave {
                 s.hangup(false);
@@ -301,8 +301,8 @@ impl CharDevice for PtmxCharDevice {
     }
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
-        let (mnt, sb) = crate::fs::devpts::resolve_sb(file)?;
-        let (idx, pool) = crate::fs::devpts::pty_alloc_index(&sb)?;
+        let (mnt, sb) = crate::fs::filesystems::devpts::resolve_sb(file)?;
+        let (idx, pool) = crate::fs::filesystems::devpts::pty_alloc_index(&sb)?;
         // Once `pair` is built, its `Drop` owns freeing `idx`.
         let pair = match try_arc(PtyPair {
             index: idx,
@@ -315,7 +315,7 @@ impl CharDevice for PtmxCharDevice {
         }) {
             Ok(p) => p,
             Err(e) => {
-                crate::fs::devpts::pty_free_index(&pool, idx);
+                crate::fs::filesystems::devpts::pty_free_index(&pool, idx);
                 return Err(e);
             }
         };
@@ -348,7 +348,7 @@ impl CharDevice for PtmxCharDevice {
         )?;
         let slave = Tty::alloc_pty(
             "pts",
-            crate::fs::devpts::slave_dev_id(idx),
+            crate::fs::filesystems::devpts::slave_dev_id(idx),
             s_drv,
             Termios::cooked(),
             s_end,
@@ -359,14 +359,14 @@ impl CharDevice for PtmxCharDevice {
         flip::register_dyn(&master)?;
         flip::register_dyn(&slave)?;
 
-        let dentry = crate::fs::devpts::pty_create_node(&sb, idx, &pair, &slave)?;
+        let dentry = crate::fs::filesystems::devpts::pty_create_node(&sb, idx, &pair, &slave)?;
         *pair.peer_path.lock() = Some(Path::new(mnt, dentry));
 
         if let Err(e) = Redirect::open(file, TtyRef::Dyn(master), Via::Master) {
             pair.master_closed.store(true, Ordering::Release);
             let path = pair.peer_path.lock().take();
             let dentry = path.as_ref().map(|p| p.dentry.clone());
-            crate::fs::devpts::pty_unlink(dentry);
+            crate::fs::filesystems::devpts::pty_unlink(dentry);
             drop(path);
             return Err(e);
         }
@@ -421,7 +421,7 @@ impl CharDevice for PtsCharDevice {
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::Io)?;
-        let pair = crate::fs::devpts::inode_pty(&inode).ok_or(KernelError::Io)?;
+        let pair = crate::fs::filesystems::devpts::inode_pty(&inode).ok_or(KernelError::Io)?;
         if pair.master_closed.load(Ordering::Acquire) || pair.is_locked() {
             return Err(KernelError::Io);
         }

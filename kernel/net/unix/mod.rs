@@ -84,8 +84,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering}
 
 use crate::sync::{SpinRwLock, Spinlock, SpinlockGuard};
 
+use crate::fs::filesystems::proc::seq::SeqBuf;
 use crate::fs::path_ref::Path;
-use crate::fs::proc::seq::SeqBuf;
 use crate::io::fasync::{POLL_HUP, POLL_IN};
 use crate::io::poll::{POLLOUT, POLLWRBAND, POLLWRNORM};
 use crate::net::msg::{RecvMsg, SendMsg};
@@ -1339,7 +1339,7 @@ fn proc_line(m: &mut SeqBuf, s: &UnixSock, refs: usize) {
 
 /// `/proc/net/unix` of `net` (Linux unix_seq_show)
 pub fn proc_net_unix(net: &crate::net::NetNamespace) -> Vec<u8> {
-    crate::fs::proc::seq::generate(|m| {
+    crate::fs::filesystems::proc::seq::generate(|m| {
         let _ = m.write_str("Num       RefCount Protocol Flags    Type St Inode Path\n");
         net.unix.show(m);
     })

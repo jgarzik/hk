@@ -78,7 +78,7 @@ static ANON_INODE: Once<InodeRef> = Once::new();
 /// anon_inodefs and its shared inode (Linux anon_inode_init, an fs
 /// initcall: kern_mount, then alloc_anon_inode)
 pub fn anon_inode_init() -> Result<(), KernelError> {
-    use crate::fs::pseudo::ANON_INODEFS;
+    use crate::fs::filesystems::pseudo::ANON_INODEFS;
     ANON_INODEFS.init()?;
     let sb = ANON_INODEFS.sb()?;
     let inode = Inode::alloc(Inode::new(
@@ -104,7 +104,7 @@ pub fn anon_inode_getfile(
     flags: u32,
 ) -> Result<FileRef, KernelError> {
     let inode = ANON_INODE.get().cloned().ok_or(KernelError::NoDevice)?;
-    let p = crate::fs::pseudo::ANON_INODEFS.path(name, inode)?;
+    let p = crate::fs::filesystems::pseudo::ANON_INODEFS.path(name, inode)?;
     let (mnt, dentry) = p.into_parts();
     File::new_anon(dentry, Some(mnt), flags, f_op, private).alloc()
 }

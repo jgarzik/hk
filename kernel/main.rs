@@ -279,23 +279,23 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     fs::dentry::dcache_init(pages);
     fs::file::files_init();
     fs::mount::mnt_hash_init(pages);
-    fs::mntput::mnt_init();
+    fs::mount::mntput::mnt_init();
     mnt_init();
-    pseudo_init(&fs::pseudo::BDEV);
-    pseudo_init(&fs::pseudo::NSFS);
+    pseudo_init(&fs::filesystems::pseudo::BDEV);
+    pseudo_init(&fs::filesystems::pseudo::NSFS);
     cgroup::cgroup_init();
-    fs::ramfs::devtmpfs::init();
+    fs::filesystems::ramfs::devtmpfs::init();
     base::driver_init();
     ksysfs::init();
     module::init();
-    fs::debugfs::init();
-    fs::tracefs::init();
+    fs::filesystems::debugfs::init();
+    fs::filesystems::tracefs::init();
     trace::init();
-    pseudo_init(&fs::pseudo::SOCKFS);
+    pseudo_init(&fs::filesystems::pseudo::SOCKFS);
     base::topology_init();
     net::sysfs::net_sysfs_init();
-    pseudo_init(&fs::pseudo::PIPEFS);
-    if let Err(e) = fs::anon_inodes::anon_inode_init() {
+    pseudo_init(&fs::filesystems::pseudo::PIPEFS);
+    if let Err(e) = fs::filesystems::anon_inodes::anon_inode_init() {
         printkln!("ERR: anon_inodefs: {:?}", e);
     }
     chr_dev_init();
@@ -330,7 +330,7 @@ fn boot_initramfs() {
         .expect("VFS root not initialized")
         .dentry
         .clone();
-    match fs::ramfs::cpio::unpack_cpio(initrd.data(), &root_dentry) {
+    match fs::filesystems::ramfs::cpio::unpack_cpio(initrd.data(), &root_dentry) {
         Ok(n) => printkln!("initramfs: {} files", n),
         Err(e) => {
             printkln!("ERR: initramfs: {:?}", e);
@@ -418,10 +418,10 @@ fn mnt_init() {
     use fs::{init_fs_registry, ramfs_create_dir};
 
     init_fs_registry();
-    fs::kernfs::sysfs::init();
+    fs::filesystems::kernfs::sysfs::init();
     // The kernel's tmpfs (Linux shmem_init, before init_rootfs and
     // init_mount_tree)
-    if let Err(e) = fs::ramfs::tmpfs::shmem_init() {
+    if let Err(e) = fs::filesystems::ramfs::tmpfs::shmem_init() {
         printkln!("ERR: tmpfs: {:?}", e);
     }
     let root_mount = match fs::mount::init_mount_tree() {
@@ -436,7 +436,7 @@ fn mnt_init() {
 }
 
 /// Mount a pseudo filesystem for the kernel (Linux kern_mount)
-fn pseudo_init(p: &'static fs::pseudo::Pseudo) {
+fn pseudo_init(p: &'static fs::filesystems::pseudo::Pseudo) {
     if let Err(e) = p.init() {
         printkln!("ERR: pseudo fs: {:?}", e);
     }

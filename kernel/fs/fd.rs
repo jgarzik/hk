@@ -3,7 +3,7 @@
 //! This module contains syscalls for file descriptor operations:
 //! - dup, dup2, dup3 (file descriptor duplication)
 //! - fcntl (file control operations)
-//! - truncate, ftruncate (file size modification)
+//! - truncate, ftruncate, fallocate (file size and space allocation)
 //! - pipe, pipe2 (pipe creation)
 
 use crate::fs::{KernelError, LookupFlags};
@@ -129,6 +129,102 @@ pub fn sys_truncate(path_ptr: UserPtr<u8>, length: i64) -> KernelResult<()> {
     let _w = fpath.mnt.want_write()?;
     super::dac::may_truncate(&inode)?;
     do_truncate(&inode, length as u64, false)
+}
+
+// =============================================================================
+// fallocate syscall
+// =============================================================================
+
+/// Mode flags for fallocate (from include/uapi/linux/falloc.h)
+pub mod falloc_mode {
+    /// Don't extend file size even if offset + len > size
+    pub const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+    /// Deallocate range (punch hole) - must be combined with KEEP_SIZE
+    pub const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+    /// Reserved for future use
+    #[expect(dead_code, reason = "Linux uapi constant")]
+    pub const FALLOC_FL_NO_HIDE_STALE: i32 = 0x04;
+    /// Collapse range, removing a hole
+    pub const FALLOC_FL_COLLAPSE_RANGE: i32 = 0x08;
+    /// Zero range without doing I/O
+    pub const FALLOC_FL_ZERO_RANGE: i32 = 0x10;
+    /// Insert range, creating a hole
+    pub const FALLOC_FL_INSERT_RANGE: i32 = 0x20;
+    /// Write zeroes to the range, allocating it (Linux 6.17+)
+    pub const FALLOC_FL_WRITE_ZEROES: i32 = 0x80;
+    /// Unshare shared blocks (for reflinked files)
+    pub const FALLOC_FL_UNSHARE_RANGE: i32 = 0x40;
+}
+
+/// sys_fallocate - manipulate file space
+///
+/// Preallocates or deallocates space in a file without doing I/O.
+///
+/// # Arguments
+/// * `fd` - File descriptor (must be open for writing)
+/// * `mode` - Operation mode (0 = allocate, or FALLOC_FL_* flags)
+/// * `offset` - Starting offset in file
+/// * `len` - Length of region to manipulate
+///
+/// # Errors
+/// * -EBADF: fd is not a valid file descriptor or not open for writing
+/// * -EINVAL: Invalid mode, offset, or len
+/// * -ENODEV: fd does not refer to a regular file
+/// * -ESPIPE: fd refers to a pipe or socket
+/// * -ENOSPC: Not enough space on device
+/// * -EOPNOTSUPP: Filesystem does not support this operation
+///
+/// Linux ksys_fallocate + vfs_fallocate: the argument and file checks in
+/// Linux's order, then the filesystem's op under i_rwsem
+pub fn sys_fallocate(fd: Fd, mode: i32, offset: i64, len: i64) -> KernelResult<()> {
+    let file = fget(fd)?;
+    vfs_fallocate(&file, mode, offset, len)
+}
+
+/// Linux vfs_fallocate on an open file (fallocate(2), MADV_REMOVE)
+pub fn vfs_fallocate(file: &File, mode: i32, offset: i64, len: i64) -> KernelResult<()> {
+    use falloc_mode::*;
+    if offset < 0 || len <= 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    const MODES: i32 = FALLOC_FL_PUNCH_HOLE
+        | FALLOC_FL_COLLAPSE_RANGE
+        | FALLOC_FL_ZERO_RANGE
+        | FALLOC_FL_INSERT_RANGE
+        | FALLOC_FL_UNSHARE_RANGE
+        | FALLOC_FL_WRITE_ZEROES;
+    if mode & !(MODES | FALLOC_FL_KEEP_SIZE) != 0 {
+        return Err(KernelError::OperationNotSupported);
+    }
+    let keep = mode & FALLOC_FL_KEEP_SIZE != 0;
+    match mode & MODES {
+        0 | FALLOC_FL_UNSHARE_RANGE | FALLOC_FL_ZERO_RANGE => {}
+        FALLOC_FL_PUNCH_HOLE if keep => {}
+        FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE | FALLOC_FL_WRITE_ZEROES if !keep => {}
+        _ => return Err(KernelError::OperationNotSupported),
+    }
+    if !file.is_writable() {
+        return Err(KernelError::BadFd);
+    }
+    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+    if inode.is_swapfile() {
+        return Err(KernelError::TextBusy);
+    }
+    let m = inode.mode();
+    if m.is_fifo() {
+        return Err(KernelError::IllegalSeek);
+    }
+    if m.is_dir() {
+        return Err(KernelError::IsDirectory);
+    }
+    if !m.is_file() && !m.is_blkdev() {
+        return Err(KernelError::NoDevice);
+    }
+    offset.checked_add(len).ok_or(KernelError::FileTooLarge)?;
+    let _lock = inode.lock();
+    inode
+        .i_op()
+        .fallocate(&inode, mode, offset as u64, len as u64)
 }
 
 // =============================================================================

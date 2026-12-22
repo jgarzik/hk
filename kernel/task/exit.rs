@@ -607,7 +607,7 @@ impl Unhashed {
     /// not held): an exec (de_thread) waiting for the thread
     fn finish(self) {
         if let Some((t, pid)) = self.thread {
-            crate::fs::proc::proc_flush_pid(&t, pid);
+            crate::fs::filesystems::proc::proc_flush_pid(&t, pid);
             if let Some(s) = t.cpu_group() {
                 wake_exec(s);
             }
@@ -800,7 +800,7 @@ fn release(gone: Option<Reaped>) {
     else {
         return;
     };
-    crate::fs::proc::proc_flush_pid(&t, pid);
+    crate::fs::filesystems::proc::proc_flush_pid(&t, pid);
     ucounts.dec(crate::task::Ucount::Nproc, 1);
     drop(t);
     if let Some(p) = parent {

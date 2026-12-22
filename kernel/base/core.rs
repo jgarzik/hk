@@ -34,8 +34,8 @@ use super::class::Class;
 use super::driver::{Bound, Driver};
 use crate::fs::KernelError;
 use crate::fs::chardev::DevId;
-use crate::fs::kernfs::sysfs;
-use crate::fs::kernfs::{self, Attr, KNode, SysBuf};
+use crate::fs::filesystems::kernfs::sysfs;
+use crate::fs::filesystems::kernfs::{self, Attr, KNode, SysBuf};
 use crate::sync::Mutex;
 use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
@@ -454,7 +454,7 @@ impl Device {
             self.added.lock().sys_dev = true;
             let n = self.devnode();
             let mode = if n.mode != 0 { n.mode } else { 0o600 };
-            crate::fs::ramfs::devtmpfs::device_add(&n.name, dt, self.is_blk(), mode);
+            crate::fs::filesystems::ramfs::devtmpfs::device_add(&n.name, dt, self.is_blk(), mode);
             self.added.lock().devnode = true;
         }
         if let Some(f) = self.attrs {
@@ -520,7 +520,7 @@ impl Device {
         }
         if let Some(dt) = self.devt {
             if a.devnode {
-                crate::fs::ramfs::devtmpfs::device_del(&self.devnode().name);
+                crate::fs::filesystems::ramfs::devtmpfs::device_del(&self.devnode().name);
             }
             if a.sys_dev {
                 let mm = alloc::format!("{}:{}", dt.major, dt.minor);

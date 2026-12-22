@@ -206,7 +206,7 @@ fn lookup(ctx_id: u64) -> KernelResult<CtxRef> {
 /// does not inherit it; VM_DONTEXPAND: mremap cannot grow it): its
 /// address
 fn map_ring(ring: &Arc<AioRing>) -> KernelResult<u64> {
-    let file = crate::fs::anon_inodes::anon_inode_getfile(
+    let file = crate::fs::filesystems::anon_inodes::anon_inode_getfile(
         "[aio]",
         &AIO_RING_FOPS,
         ring.clone(),

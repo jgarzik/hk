@@ -290,7 +290,7 @@ fn open_acct_file(path: &[u8]) -> KernelResult<FileRef> {
     let f_op: &'static dyn crate::fs::FileOps = dentry
         .superblock()
         .map(|sb| sb.fs_type.file_ops)
-        .unwrap_or(&crate::fs::ramfs::RAMFS_FILE_OPS);
+        .unwrap_or(&crate::fs::filesystems::ramfs::RAMFS_FILE_OPS);
     File::try_alloc_with(
         dentry,
         Some(mnt),

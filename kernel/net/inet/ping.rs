@@ -500,7 +500,7 @@ impl Default for PingNet {
 /// under RCU into a buffer that never grows
 pub fn proc_net_icmp(net: &NetNamespace) -> Vec<u8> {
     use core::fmt::Write;
-    crate::fs::proc::seq::generate(|m| {
+    crate::fs::filesystems::proc::seq::generate(|m| {
         m.setwidth(127);
         let _ = write!(
             m,

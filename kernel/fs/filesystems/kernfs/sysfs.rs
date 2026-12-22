@@ -11,7 +11,7 @@ use spin::Once;
 
 use crate::fs::KernelError;
 use crate::fs::dentry::Dentry;
-use crate::fs::kernfs::{self, KNode};
+use crate::fs::filesystems::kernfs::{self, KNode};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
 use crate::util::kalloc::try_arc;
 

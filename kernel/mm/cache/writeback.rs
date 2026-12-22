@@ -19,7 +19,7 @@ use crate::util::kalloc::{arc_cyclic_nofail, arc_nofail};
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::block::blkdev::DevId;
+use crate::block::DevId;
 use crate::fs::inode::InodeList;
 use crate::fs::pageio::fs_writeback::IoListA;
 use crate::sync::Spinlock;
@@ -357,7 +357,7 @@ pub static WB_CTLS: &[crate::sysctl::Ctl] = &[
 /// filesystem's dirty inodes, then the devices' caches
 pub fn sync_all() {
     crate::fs::pageio::fs_writeback::sync_all_sbs();
-    crate::block::blkdev::sync_bdevs();
+    crate::block::bdev::sync_bdevs();
 }
 
 /// Make a disk's writeback state (Linux bdi_alloc + bdi_register): its

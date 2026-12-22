@@ -9,8 +9,8 @@ use alloc::sync::Arc;
 
 use super::map::BpfMap;
 use super::prog::BpfProg;
-use crate::fs::anon_inodes::anon_inode_getfile;
 use crate::fs::file::{File, FileOps, flags};
+use crate::fs::filesystems::anon_inodes::anon_inode_getfile;
 use crate::fs::syscall::current_fd_table;
 use crate::io::poll::{POLLERR, PollTable};
 use crate::task::Fd;

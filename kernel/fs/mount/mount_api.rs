@@ -13,8 +13,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
 
-use crate::fs::anon_inodes::anon_inode_getfile;
+use super::pnode::Prop;
 use crate::fs::file::{EMPTY_FOPS, File, FileOps, RwFlags, flags as fflags};
+use crate::fs::filesystems::anon_inodes::anon_inode_getfile;
 use crate::fs::io::{fd_install, fget};
 use crate::fs::iov_iter::IovDest;
 use crate::fs::mount::{
@@ -24,7 +25,6 @@ use crate::fs::mount::{
     mount_too_revealing, statmount_lookup, touch_mnt_ns,
 };
 use crate::fs::namei::{filename_lookup, getname, getname_maybe_null};
-use crate::fs::pnode::Prop;
 use crate::fs::superblock::{
     FsContext, FsTypeRef, SB_DIRSYNC, SB_RDONLY, SB_SYNCHRONOUS, SbActive, find_filesystem,
     reconfigure_super, vfs_get_tree,

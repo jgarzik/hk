@@ -838,8 +838,12 @@ pub fn create_inotify(in_flags: i32) -> Result<FileRef, KernelError> {
         file_flags |= flags::O_NONBLOCK;
     }
 
-    let file =
-        crate::fs::anon_inodes::anon_inode_getfile("inotify", &INOTIFY_FOPS, inotify, file_flags)?;
+    let file = crate::fs::filesystems::anon_inodes::anon_inode_getfile(
+        "inotify",
+        &INOTIFY_FOPS,
+        inotify,
+        file_flags,
+    )?;
     Ok(file)
 }
 

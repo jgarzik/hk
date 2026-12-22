@@ -2,7 +2,7 @@
 //!
 //! Ramfs stores file contents entirely in memory, with no limit and no
 //! xattrs (Linux fs/ramfs). Its inodes, directories and page-cache files
-//! are also tmpfs's (`fs::ramfs::tmpfs`), which adds the limits and xattrs.
+//! are also tmpfs's (`fs::filesystems::ramfs::tmpfs`), which adds the limits and xattrs.
 //!
 //! ## Locking Model
 //!
@@ -27,7 +27,7 @@ pub mod tmpfs;
 
 use alloc::collections::BTreeMap;
 
-use super::name::FileName;
+use crate::fs::name::FileName;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -37,14 +37,14 @@ use core::sync::atomic::Ordering;
 
 use crate::mm::cache::filemap::{self, Aops};
 
-use super::KernelError;
-use super::dentry::{Dentry, DentryRef};
-use super::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use super::inode::{
+use crate::fs::KernelError;
+use crate::fs::dentry::{Dentry, DentryRef};
+use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
+use crate::fs::inode::{
     AsAny, DevId, FileType, Inode, InodeData, InodeMode, InodeOps, InodeRef, Timespec,
 };
-use super::iov_iter::{IovDest, IovSource};
-use super::superblock::{FileSystemType, RAMFS_MAGIC, StatFs, SuperBlock, SuperOps};
+use crate::fs::iov_iter::{IovDest, IovSource};
+use crate::fs::superblock::{FileSystemType, RAMFS_MAGIC, StatFs, SuperBlock, SuperOps};
 use crate::util::kalloc::try_arc;
 
 // ============================================================================
@@ -654,7 +654,7 @@ impl RamfsInodeOps {
         };
 
         // Linux simple_rmdir -> simple_unlink: the times, the link
-        super::libfs::simple_link_times(dir, &removed_inode);
+        crate::fs::libfs::simple_link_times(dir, &removed_inode);
         removed_inode.dec_nlink();
 
         Ok(())
@@ -749,7 +749,7 @@ impl InodeOps for RamfsInodeOps {
 
     fn create(&self, dir: &Inode, name: &[u8], mode: InodeMode) -> Result<InodeRef, KernelError> {
         // Owner from the caller's fs ids (inode_init_owner)
-        let (uid, gid, mode) = super::dac::init_owner(dir, mode);
+        let (uid, gid, mode) = crate::fs::dac::init_owner(dir, mode);
         add_new(dir, name, Kind::File, mode, uid, gid, current_time()).inspect(|_| dir.touch_mc())
     }
 
@@ -760,7 +760,7 @@ impl InodeOps for RamfsInodeOps {
         mode: InodeMode,
         rdev: DevId,
     ) -> Result<InodeRef, KernelError> {
-        let (uid, gid, mode) = super::dac::init_owner(dir, mode);
+        let (uid, gid, mode) = crate::fs::dac::init_owner(dir, mode);
         add_new(dir, name, Kind::Dev(rdev), mode, uid, gid, current_time())
             .inspect(|_| dir.touch_mc())
     }
@@ -769,14 +769,14 @@ impl InodeOps for RamfsInodeOps {
     /// on tmpfs it takes an inode like any file
     fn tmpfile(&self, dir: &Inode, mode: InodeMode) -> Result<InodeRef, KernelError> {
         let sb = dir.superblock().ok_or(KernelError::Io)?;
-        let (uid, gid, mode) = super::dac::init_owner(dir, mode);
+        let (uid, gid, mode) = crate::fs::dac::init_owner(dir, mode);
         let inode = new_inode(sb, Kind::File, mode, uid, gid, current_time())?;
         inode.dec_nlink();
         Ok(inode)
     }
 
     fn mkdir(&self, dir: &Inode, name: &[u8], mode: InodeMode) -> Result<InodeRef, KernelError> {
-        let (uid, gid, mode) = super::dac::init_owner(dir, mode);
+        let (uid, gid, mode) = crate::fs::dac::init_owner(dir, mode);
         add_new(dir, name, Kind::Dir, mode, uid, gid, current_time()).inspect(|_| dir.touch_mc())
     }
 
@@ -814,7 +814,7 @@ impl InodeOps for RamfsInodeOps {
         // S_IFLNK | 0777, the target in the inode (Linux tmpfs keeps a
         // short one there, i_link, a long one in a page; here all, as
         // nothing in hk pages a symlink out)
-        let (uid, gid, mode) = super::dac::init_owner(dir, InodeMode::symlink());
+        let (uid, gid, mode) = crate::fs::dac::init_owner(dir, InodeMode::symlink());
         let kind = Kind::Symlink(FileName::from(target));
         add_new(dir, name, kind, mode, uid, gid, current_time()).inspect(|_| dir.touch_mc())
     }
@@ -852,7 +852,7 @@ impl InodeOps for RamfsInodeOps {
             .children
             .write()
             .insert(FileName::from(name), target_inode.clone());
-        super::libfs::simple_link_times(dir, target_inode);
+        crate::fs::libfs::simple_link_times(dir, target_inode);
         Ok(())
     }
 
@@ -882,7 +882,7 @@ impl InodeOps for RamfsInodeOps {
         offset: u64,
         len: u64,
     ) -> Result<(), KernelError> {
-        use super::misc::falloc_mode::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE};
+        use crate::fs::fd::falloc_mode::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE};
         // ramfs has no fallocate (Linux ramfs_file_operations)
         let max = inode.superblock().and_then(|sb| tmpfs::max_blocks(sb));
         let Some(max) = max else {
@@ -912,7 +912,7 @@ impl InodeOps for RamfsInodeOps {
                 inode.set_size(end);
             }
         }
-        super::dac::remove_privs(inode);
+        crate::fs::dac::remove_privs(inode);
         let now = current_time();
         inode.set_mtime(now);
         inode.set_ctime(now);
@@ -934,7 +934,7 @@ impl InodeOps for RamfsInodeOps {
         };
 
         // Linux simple_unlink: the times, then the link
-        super::libfs::simple_link_times(dir, &removed_inode);
+        crate::fs::libfs::simple_link_times(dir, &removed_inode);
         // The inode goes with its last reference (Arc drop)
         drop_link(&removed_inode);
 
@@ -966,7 +966,7 @@ impl InodeOps for RamfsInodeOps {
         let tgt = child(new_dir, new_name);
         self.rename_entries(old_dir, old_name, new_dir, new_name, flags)?;
         if let Some(s) = &src {
-            super::libfs::simple_rename_timestamp(old_dir, new_dir, s, tgt.as_deref());
+            crate::fs::libfs::simple_rename_timestamp(old_dir, new_dir, s, tgt.as_deref());
         }
         Ok(())
     }
@@ -1255,9 +1255,9 @@ pub(crate) fn ramfs_mount(
 
 /// ramfs's, tmpfs's and devtmpfs's dentry operations (Linux
 /// simple_dentry_operations, which simple_lookup gives each dentry)
-static SIMPLE_DENTRY_OPS: super::dentry::DentryOps = super::dentry::DentryOps {
+static SIMPLE_DENTRY_OPS: crate::fs::dentry::DentryOps = crate::fs::dentry::DentryOps {
     d_delete: Some(always_delete_dentry),
-    ..super::dentry::DentryOps::NONE
+    ..crate::fs::dentry::DentryOps::NONE
 };
 
 /// Linux always_delete_dentry: a dentry goes at its last put; the
@@ -1311,7 +1311,7 @@ pub static RAMFS_TYPE: FileSystemType = FileSystemType {
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
 };
 
-use super::inode::{Gid, Uid};
+use crate::fs::inode::{Gid, Uid};
 
 /// What a new ramfs inode is
 enum Kind {
@@ -1530,8 +1530,8 @@ pub fn ramfs_mkpath_with_timestamp(
     for component in path.split(|&c| c == b'/').filter(|s| !s.is_empty()) {
         // An existing component, found by the file system (the dcache
         // may hold a negative dentry or none): must be a directory
-        let none = super::dentry::LookupBits::empty();
-        if let Ok(child) = super::namei::lookup_one(&current, component, none) {
+        let none = crate::fs::dentry::LookupBits::empty();
+        if let Ok(child) = crate::fs::namei::lookup_one(&current, component, none) {
             if child.get_inode().is_some_and(|i| !i.mode().is_dir()) {
                 return Err(KernelError::NotDirectory);
             }

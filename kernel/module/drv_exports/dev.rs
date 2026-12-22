@@ -15,7 +15,7 @@ use crate::base::dd;
 use crate::base::driver::{Bound, Driver};
 use crate::export_symbol;
 use crate::fs::chardev::DevId;
-use crate::fs::kernfs::{Attr, BinAttr, KNode, OwnedActiveBreak, SysBuf};
+use crate::fs::filesystems::kernfs::{Attr, BinAttr, KNode, OwnedActiveBreak, SysBuf};
 use crate::hw::pci::driver::{PciDeviceId, PciIds};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};

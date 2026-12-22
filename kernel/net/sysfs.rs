@@ -28,7 +28,7 @@ use super::core::link_watch;
 use super::device::NetDevice;
 use super::rtnl::{self, RtnlGuard};
 use crate::base::{Class, Device, DeviceInfo, device_create};
-use crate::fs::kernfs::{self, KNode};
+use crate::fs::filesystems::kernfs::{self, KNode};
 use crate::util::error::KernelError;
 
 /// The net class (Linux net_class)

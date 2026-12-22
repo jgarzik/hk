@@ -1166,7 +1166,7 @@ impl FileOps for FifoFileOps {
         let nonblock = file.get_flags() & flags::O_NONBLOCK != 0;
         let mode = file.get_flags() & flags::O_ACCMODE;
         // Linux: inode->i_fop == &pipeanon_fops
-        let is_pipe = crate::fs::pseudo::PIPEFS.owns(&inode);
+        let is_pipe = crate::fs::filesystems::pseudo::PIPEFS.owns(&inode);
         // A FIFO with no pipe gets one allocated with the slot unlocked,
         // installed if still none (Linux fifo_open: alloc_pipe_info with
         // i_lock dropped, then recheck); a pipe another open installed
@@ -1420,12 +1420,12 @@ pub fn create_pipe(pipe_flags: u32) -> Result<(FileRef, FileRef), KernelError> {
 /// number, the creator's fsuid/fsgid, the current time; then
 /// alloc_file_pseudo)
 fn create_pipe_path() -> Result<crate::fs::Path, KernelError> {
+    use crate::fs::filesystems::pseudo::PIPEFS;
     use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS};
-    use crate::fs::pseudo::PIPEFS;
 
     let cred = crate::task::current::current_cred();
     let inode = Inode::alloc(Inode::new(
-        crate::fs::anon_inodes::get_next_ino(),
+        crate::fs::filesystems::anon_inodes::get_next_ino(),
         InodeMode::fifo(0o600),
         cred.fsuid,
         cred.fsgid,

@@ -108,7 +108,7 @@ pub fn should_fail_alloc_page(gfp: Gfp, order: u32) -> bool {
 /// fail_page_alloc_debugfs, late initcalls; fault_create_debugfs_attr's
 /// generic files are not made: BUGS.md)
 pub fn init_debugfs() {
-    use crate::fs::debugfs::{create_bool, create_dir, create_u32};
+    use crate::fs::filesystems::debugfs::{create_bool, create_dir, create_u32};
     const MODE: u16 = 0o600;
     if let Ok(d) = create_dir(b"failslab", None) {
         let _ = create_bool(

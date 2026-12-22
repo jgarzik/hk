@@ -350,7 +350,7 @@ pub fn create_signalfd(mask: SigSet, sfd_flags: i32) -> Result<FileRef, KernelEr
         file_flags |= flags::O_NONBLOCK;
     }
 
-    let file = crate::fs::anon_inodes::anon_inode_getfile(
+    let file = crate::fs::filesystems::anon_inodes::anon_inode_getfile(
         "[signalfd]",
         &SIGNALFD_FOPS,
         signalfd,

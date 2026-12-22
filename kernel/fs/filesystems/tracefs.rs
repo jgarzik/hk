@@ -26,9 +26,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
+use crate::fs::filesystems::kernfs::sysfs;
 use crate::fs::inode::{AsAny, Inode, InodeAttr, InodeData, InodeMode, InodeOps, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::kernfs::sysfs;
 use crate::fs::libfs::{self, PinnedFs};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
 use crate::sync::Spinlock;
@@ -192,7 +192,7 @@ fn create(
     f: Option<Arc<dyn TraceFops>>,
 ) -> Result<DentryRef, KernelError> {
     libfs::simple_create(parent, name, |dir| {
-        let ino = crate::fs::anon_inodes::get_next_ino();
+        let ino = crate::fs::filesystems::anon_inodes::get_next_ino();
         let ids = (dir.uid(), dir.gid());
         let i = new_inode(dir.superblock(), ino, mode, ids, (f, true))?;
         if mode.is_dir() {
