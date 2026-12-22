@@ -398,10 +398,8 @@ fn futex_bucket(key: &FutexKey) -> &'static FutexHashBucket {
 }
 
 // =============================================================================
-// Robust Futex Support - uses Task.robust_list field via TASKLIST
+// Robust Futex Support - lock-free atomic Task.robust_list
 // =============================================================================
-
-use crate::task::tasklist::TASKLIST;
 
 /// Robust list head structure (matches Linux ABI)
 #[repr(C)]
@@ -831,12 +829,7 @@ pub fn sys_set_robust_list(head: UserPtr<RobustListHead>, len: u64) -> KernelRes
         return Err(KernelError::InvalidArgument);
     }
 
-    let me = crate::task::current::current();
-
-    let mut table = TASKLIST.write();
-    if let Some(mut task) = table.view_mut(&me) {
-        task.robust_list = head.addr();
-    }
+    crate::task::current::current().set_robust_list(head.addr());
     Ok(())
 }
 
@@ -859,7 +852,7 @@ pub fn sys_get_robust_list(
     if pid != 0 && pid as Tid != u64::from(crate::task::pid::vnr(me.tid())) {
         return Err(KernelError::NoProcess);
     }
-    let head = TASKLIST.read().view(&me).map_or(0, |t| t.robust_list);
+    let head = me.robust_list();
 
     // Write head pointer and length to user memory
     if !head_ptr.is_null() {
@@ -881,19 +874,8 @@ pub fn sys_get_robust_list(
 /// * `me` - The exiting task
 pub fn exit_robust_list(me: &crate::task::Task) {
     let tid = me.tid();
-    // Get and remove robust list for this task
-    let head_addr = {
-        let mut table = TASKLIST.write();
-        if let Some(mut task) = table.view_mut(me) {
-            let addr = task.robust_list;
-            task.robust_list = 0;
-            (addr != 0).then_some(addr)
-        } else {
-            None
-        }
-    };
-
-    let Some(head_addr) = head_addr else {
+    // Atomically get and clear the robust list for this task
+    let Some(head_addr) = me.take_robust_list() else {
         // No robust list registered
         return;
     };

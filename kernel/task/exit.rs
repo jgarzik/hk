@@ -402,7 +402,7 @@ fn forget_original_parent() {
     // moved child's threads get their pdeath_signal, from this task
     for c in &moved {
         let deaths = GlobalTaskTable::collect_threads(c.pid, |_, t| {
-            let sig = t.pdeath_signal?;
+            let sig = t.task.pdeath_signal()?;
             Some((task_ref(t.task), sig))
         });
         for (t, sig) in deaths {
@@ -486,7 +486,7 @@ fn find_reaper(table: &GlobalTaskTable, me: &TaskRef) -> Option<TaskRef> {
         if v.thread_pid_ref().map(|p| p.level) != level {
             break;
         }
-        if v.signal().is_some_and(|s| s.subreaper(table))
+        if v.signal().is_some_and(|s| s.subreaper())
             && let Some(r) = live_thread(table, t.pid)
         {
             return Some(r);

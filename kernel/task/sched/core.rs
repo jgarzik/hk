@@ -675,11 +675,7 @@ fn create_kernel_task(
     let task = crate::util::kalloc::try_arc_with(|| {
         Task::new(
             tid,
-            crate::task::TaskIds {
-                pid,
-                seccomp_mode: crate::seccomp::SECCOMP_MODE_DISABLED,
-                thread_pid,
-            },
+            crate::task::TaskIds { pid, thread_pid },
             TaskKind::KernelThread,
             stack_top,
             cpu_id,
@@ -857,7 +853,6 @@ pub(crate) fn create_umh_task(
             tid,
             crate::task::TaskIds {
                 pid,
-                seccomp_mode: crate::seccomp::SECCOMP_MODE_DISABLED,
                 thread_pid: Some(thread_pid),
             },
             TaskKind::UserProcess,
@@ -956,7 +951,6 @@ pub fn create_user_task(config: UserTaskConfig) -> Result<TaskRef, KernelError> 
             tid,
             crate::task::TaskIds {
                 pid,
-                seccomp_mode: crate::seccomp::SECCOMP_MODE_DISABLED,
                 thread_pid: Some(thread_pid),
             },
             TaskKind::UserProcess,
@@ -1993,7 +1987,11 @@ pub extern "C" fn write_child_tid_if_needed() {
     if me.tid() == 0 {
         return;
     }
-    if let Some(addr) = crate::task::get_set_child_tid(&me) {
+    let addr = me.with_private_mut(|p| {
+        let addr = core::mem::take(&mut p.set_child_tid);
+        (addr != 0).then_some(addr)
+    });
+    if let Some(addr) = addr {
         use crate::uaccess::put_user;
         // Its own number, in its namespace (Linux schedule_tail:
         // task_pid_vnr(current))

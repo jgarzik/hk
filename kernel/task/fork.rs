@@ -20,18 +20,13 @@ use alloc::sync::Arc;
 /// 1. Gets and clears the clear_child_tid address from the Task struct
 /// 2. Writes 0 to that address
 /// 3. Calls futex_wake on that address to wake pthread_join waiters
-pub(super) fn do_clear_child_tid(me: &Task) {
-    // Get and clear the address from the Task struct directly
-    let addr = {
-        let mut table = TASKLIST.write();
-        if let Some(mut task) = table.view_mut(me) {
-            let addr = task.clear_child_tid;
-            task.clear_child_tid = 0;
-            (addr != 0).then_some(addr)
-        } else {
-            None
-        }
-    };
+pub(super) fn do_clear_child_tid(me: &Cur) {
+    // Get and clear the address from the task's private cell (no TASKLIST)
+    let addr = me.with_private_mut(|p| {
+        let addr = p.clear_child_tid;
+        p.clear_child_tid = 0;
+        (addr != 0).then_some(addr)
+    });
 
     if let Some(addr) = addr {
         use crate::uaccess::put_user;
@@ -285,27 +280,18 @@ fn clone_flags_ok(config: &CloneConfig, me: &Cur) -> KernelResult<()> {
 #[inline(never)]
 fn dup_task_struct(me: &Cur, config: &CloneConfig) -> KernelResult<TaskRef> {
     use crate::task::clone_flags::*;
-    // The caller's settings, under TASKLIST
-    let (pid, cpus, pgd, cred, prctl, personality, seccomp, filter, exec_id, leader_exit, iopl) = {
+    // The caller's TASKLIST-owned settings
+    let (pgd, exec_id, leader_exit) = {
         let table = TASKLIST.read();
         let parent = table.view(me).ok_or(KernelError::NoProcess)?;
         let leader_exit = table
             .get(parent.task.pid)
             .map_or(crate::signal::ExitSignal::NONE, |l| l.exit_signal);
-        (
-            parent.task.pid,
-            parent.task.cpus_mask.snapshot(),
-            parent.pgd,
-            parent.cred_arc(),
-            parent.prctl.clone(),
-            parent.personality,
-            parent.task.seccomp_mode(),
-            parent.seccomp_filter.clone(),
-            parent.parent_exec_id,
-            leader_exit,
-            parent.iopl_emul,
-        )
+        (parent.pgd, parent.parent_exec_id, leader_exit)
     };
+    let pid = me.pid;
+    let cpus = me.cpus_mask.snapshot();
+    let cred = me.cred_arc();
     // Its own alloc_lock fields (lock-free but the memory policy)
     let alloc = crate::task::TaskAlloc {
         comm: me.comm(),
@@ -330,19 +316,6 @@ fn dup_task_struct(me: &Cur, config: &CloneConfig) -> KernelResult<TaskRef> {
         } else {
             crate::task::self_exec_id(me)
         },
-        // prctl state: the name is inherited (dumpability lives in the
-        // mm: shared with CLONE_VM, copied by dup_mm)
-        prctl: crate::task::PrctlState {
-            no_new_privs: prctl.no_new_privs,     // Inherited (irreversible)
-            timer_slack_ns: prctl.timer_slack_ns, // Inherited
-            tsc_mode: prctl.tsc_mode,             // Inherited
-            thp_disable: prctl.thp_disable,       // Inherited
-        },
-        personality,
-        // Seccomp filters are reference-counted, so this is cheap
-        seccomp_filter: filter,
-        // I/O port permissions (x86-64 only)
-        iopl_emul: iopl,
         // Copied like the rest of task->flags
         leader: config.flags & CLONE_THREAD == 0,
         ..crate::task::TaskInner::new(pgd)
@@ -359,7 +332,6 @@ fn dup_task_struct(me: &Cur, config: &CloneConfig) -> KernelResult<TaskRef> {
             0,
             crate::task::TaskIds {
                 pid: group_pid,
-                seccomp_mode: seccomp,
                 thread_pid: None,
             },
             TaskKind::UserProcess,
@@ -374,16 +346,25 @@ fn dup_task_struct(me: &Cur, config: &CloneConfig) -> KernelResult<TaskRef> {
             inner,
         )
     })?;
+    // Inherit lock-free atomic and private task settings (pdeath_signal
+    // and robust_list are never inherited; dumpability lives in the mm)
+    child.set_personality(me.personality());
+    if me.no_new_privs() {
+        child.set_no_new_privs();
+    }
+    child.set_timer_slack_ns(me.timer_slack_ns());
+    child.set_thp_disable(me.thp_disable());
+    let tsc_mode = me.with_private(|p| p.tsc_mode);
     // Its kernel stack (zeroed, guard gap below; Linux
     // alloc_thread_stack_node): it goes with the task on failure
     let stack = crate::mm::alloc::vmstack::alloc().ok_or(KernelError::OutOfMemory)?;
-    Arc::get_mut(&mut child)
-        .expect("dup_task_struct: a new task is unshared")
-        .kstack_top = stack.top();
+    let child_mut = Arc::get_mut(&mut child).expect("dup_task_struct: a new task is unshared");
+    child_mut.kstack_top = stack.top();
+    child_mut.private.get_mut().tsc_mode = tsc_mode;
     child.se.stack.set(stack);
-    // The parent's thread state (Linux arch_dup_task_struct): arm64 its
-    // user FP/SIMD state, the child's marked not loaded on any CPU
-    // (copy_thread: fpsimd_flush_task_state)
+    // The parent's thread state (Linux arch_dup_task_struct): x86-64
+    // emulated IOPL, arm64 its user FP/SIMD state, the child's marked
+    // not loaded on any CPU (copy_thread: fpsimd_flush_task_state)
     // SAFETY: our child, not yet on a run queue
     unsafe { crate::arch::dup_thread(&child) };
     // Linux dup_task_struct copies the parent's flags: the I/O flusher
@@ -573,7 +554,7 @@ fn copy_process(config: &CloneConfig, trace: u32) -> KernelResult<(TaskRef, Tid)
     }
     let child_files = crate::task::fdtable::fork_task_fd(config.flags & CLONE_FILES != 0)?;
     let child_fs = crate::fs::fsstruct::fork_fs(config.flags & CLONE_FS != 0)?;
-    let (child_sig, child_signal) = crate::signal::fork_signal(
+    let (child_sig, child_signal, child_seccomp_mode) = crate::signal::fork_signal(
         &me,
         config.flags & CLONE_SIGHAND != 0,
         config.flags & CLONE_THREAD != 0,
@@ -581,6 +562,16 @@ fn copy_process(config: &CloneConfig, trace: u32) -> KernelResult<(TaskRef, Tid)
         config.flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM,
     )?;
     *t.sig.get_mut() = child_sig;
+    t.seccomp_mode.store(child_seccomp_mode, Ordering::Relaxed);
+    if config.child_tidptr != 0 {
+        let priv_state = t.private.get_mut();
+        if config.flags & CLONE_CHILD_SETTID != 0 && config.flags & CLONE_VM == 0 {
+            priv_state.set_child_tid = config.child_tidptr;
+        }
+        if config.flags & CLONE_CHILD_CLEARTID != 0 {
+            priv_state.clear_child_tid = config.child_tidptr;
+        }
+    }
     copy_mm(t, &me, config.flags)?;
     let child_ns = crate::ns::fork_nsproxy(config.flags, child_fs.as_ref().map(|f| f.as_fs()))?;
     if let Some(inner) = t.inner.get_mut() {
@@ -738,24 +729,19 @@ fn list_forked_task(
     Ok(())
 }
 
-/// Apply `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` to `child_task`.
+/// Write the child TID into shared user memory for `CLONE_CHILD_SETTID | CLONE_VM`.
+/// Non-`CLONE_VM` `set_child_tid` and `clear_child_tid` were already stored
+/// into the child's `CurrentCell` before listing.
 fn install_clone_tid_ptrs(child_task: &TaskRef, child_tid: Tid, config: &CloneConfig) {
     use crate::task::clone_flags::*;
     if config.child_tidptr == 0 {
         return;
     }
-    if config.flags & CLONE_CHILD_SETTID != 0 {
-        if config.flags & CLONE_VM != 0 {
-            let own = crate::task::pid::nr_ns(child_tid, child_task.pid_ns()) as i32;
-            if crate::uaccess::put_user::<i32>(config.child_tidptr, own).is_err() {
-                printkln!("CLONE: CLONE_CHILD_SETTID write failed");
-            }
-        } else {
-            crate::task::set_set_child_tid(child_task, config.child_tidptr);
+    if config.flags & (CLONE_CHILD_SETTID | CLONE_VM) == (CLONE_CHILD_SETTID | CLONE_VM) {
+        let own = crate::task::pid::nr_ns(child_tid, child_task.pid_ns()) as i32;
+        if crate::uaccess::put_user::<i32>(config.child_tidptr, own).is_err() {
+            printkln!("CLONE: CLONE_CHILD_SETTID write failed");
         }
-    }
-    if config.flags & CLONE_CHILD_CLEARTID != 0 {
-        crate::task::set_clear_child_tid(child_task, config.child_tidptr);
     }
 }
 

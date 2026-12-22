@@ -128,7 +128,6 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, 
 use crate::fs::FsStruct;
 use crate::ipc::sem::SemUndoList;
 use crate::ns::NsProxy;
-use crate::seccomp::SeccompFilter;
 use crate::signal::{SigHand, TaskSignalState};
 
 use crate::sync::Spinlock;
@@ -639,31 +638,38 @@ pub mod dumpable {
     pub const SUID_DUMP_ROOT: u8 = 2;
 }
 
-/// Per-task prctl state
-///
-/// Stores settings controlled by the prctl() syscall.
-/// These are per-thread (not shared across clone).
-#[derive(Clone)]
-pub struct PrctlState {
-    /// No-new-privileges flag (PR_SET_NO_NEW_PRIVS) - irreversible once set
-    pub no_new_privs: bool,
-    /// Timer slack in nanoseconds (PR_SET_TIMERSLACK)
-    pub timer_slack_ns: u64,
-    /// TSC mode: PR_TSC_ENABLE or PR_TSC_SIGSEGV (set only where the
-    /// arch has PR_SET_TSC, `uapi::TSC_CTL`): whether RDTSC is allowed
+/// Default timer slack in nanoseconds (Linux TASK_TIMER_SLACK: 50 us)
+pub const DEFAULT_TIMER_SLACK_NS: u64 = 50_000;
+
+/// Strictly task-private fields accessed only by the running task through
+/// [`Cur`](crate::task::current::Cur) (or by its creator via `&mut Task`
+/// before it runs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskPrivate {
+    /// Address to clear and futex-wake on thread exit (`set_tid_address`,
+    /// `CLONE_CHILD_CLEARTID`).
+    pub clear_child_tid: u64,
+    /// One-time address to write child TID on first schedule
+    /// (`CLONE_CHILD_SETTID` for non-`CLONE_VM` fork).
+    pub set_child_tid: u64,
+    /// TSC mode: `PR_TSC_ENABLE` or `PR_TSC_SIGSEGV` (set only where the
+    /// arch has `PR_SET_TSC`, `uapi::TSC_CTL`).
     pub tsc_mode: u8,
-    /// Transparent Huge Pages disabled for this process
-    pub thp_disable: bool,
 }
 
-impl Default for PrctlState {
-    fn default() -> Self {
+impl TaskPrivate {
+    pub const fn new() -> Self {
         Self {
-            no_new_privs: false,
-            timer_slack_ns: 50_000, // 50 microseconds default
-            tsc_mode: prctl_ops::PR_TSC_ENABLE as u8, // RDTSC allowed by default
-            thp_disable: false,
+            clear_child_tid: 0,
+            set_child_tid: 0,
+            tsc_mode: prctl_ops::PR_TSC_ENABLE as u8,
         }
+    }
+}
+
+impl Default for TaskPrivate {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -815,19 +821,26 @@ pub mod tif {
 /// A task (thread or process; Linux task_struct), shared as
 /// [`TaskRef`]: the task table, run queues and lookups hold references
 ///
-/// Three kinds of fields:
+/// Seven kinds of fields:
 /// - fixed at creation: `tid`, `pid`, `pid_ns`, `kind`, `kstack_top`;
-/// - hot counters and flags: atomics written by the task itself (or
-///   its creator before it first runs) or under TASKLIST, and read
-///   lock-free by anyone (accounting, `flags`, `thread_flags`, `cpu`,
-///   `seccomp_mode`);
+/// - hot counters, flags, and lock-free task settings: atomics written
+///   by the task itself (or its creator before it first runs, or sibling
+///   TSYNC / under siglock) and read lock-free by anyone (accounting,
+///   `flags`, `thread_flags`, `cpu`, `seccomp_mode`, `robust_list`,
+///   `personality`, `no_new_privs`, `pdeath_signal`, `timer_slack_ns`,
+///   `thp_disable`);
+/// - strictly task-private state (`private: CurrentCell<TaskPrivate>`):
+///   `clear_child_tid`, `set_child_tid`, `tsc_mode`, accessed only by
+///   the running task via `&Cur` (zero locks);
 /// - `cred`: read by the task itself without a lock and by others under
-///   TASKLIST, replaced by the task under TASKLIST (commit_creds);
+///   RCU, replaced by the task under no lock (`commit_creds`);
 /// - the `alloc_lock` fields (Linux task_lock: `mm`, `files`, `fs`,
-///   `nsproxy`, `comm`, `mempolicy`, `io_context`): read by the task
-///   itself without a lock (all but `io_context`) and by others under
-///   its `alloc_lock` ([`Task::task_lock`]), changed under it by the
-///   task (or its creator before it runs; `io_context` by anyone);
+///   `nsproxy`, `comm`, `mempolicy`, `io_context`, `sysvsem`): read by
+///   the task itself without a lock (all but `io_context`) and by others
+///   under its `alloc_lock` ([`Task::task_lock`]), changed under it by
+///   the task (or its creator before it runs; `io_context` by anyone);
+/// - the `siglock` fields (`sig`: blocked/pending/altstack/ptrace stop
+///   and `seccomp_filter`), owned by the `siglock` of `sighand`;
 /// - the relations RCU readers follow (`real_parent`, `ptracer`,
 ///   `pgrp`, `session`; Linux real_parent, parent,
 ///   signal->pids[PIDTYPE_PGID, PIDTYPE_SID]): written under
@@ -926,14 +939,40 @@ pub struct Task {
     /// thread.gsbase; 0 on arm64), saved at switch-out and loaded at
     /// switch-in like `tls`; inherited by a fork child, 0 after exec
     pub gsbase: AtomicU64,
-    /// Arch thread state (Linux thread_struct): arm64 the user FP/SIMD
-    /// state while it is not live in a CPU's registers; its own access
-    /// rules (`arch::ThreadStruct`)
-    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
+    /// Arch thread state (Linux thread_struct): x86-64 emulated IOPL,
+    /// arm64 the user FP/SIMD state while it is not live in a CPU's
+    /// registers; its own access rules (`arch::ThreadStruct`)
     pub thread: crate::arch::ThreadStruct,
-    /// Seccomp mode (0 = DISABLED, 1 = STRICT, 2 = FILTER), set by the
-    /// task itself; read at every syscall entry
+    /// Seccomp mode (0 = DISABLED, 1 = STRICT, 2 = FILTER), written under
+    /// `sighand->siglock` (by the task itself or a sibling's TSYNC); read
+    /// lock-free at every syscall entry and `/proc/<pid>/status`. The
+    /// filter chain head lives beside it in `Task.sig` under `siglock`.
     pub seccomp_mode: AtomicU8,
+    /// Robust futex list head user address (`set_robust_list` /
+    /// `get_robust_list` / `exit_robust_list`): written by the task
+    /// itself, readable lock-free.
+    robust_list: AtomicU64,
+    /// Process personality / execution domain (`personality(2)`,
+    /// default 0 = `PER_LINUX`): written by the task itself (and cleared
+    /// on secure/set-id exec), readable lock-free.
+    personality: AtomicU32,
+    /// No-new-privileges bit (`PR_SET_NO_NEW_PRIVS`, irreversible once
+    /// set): written by the task itself or a sibling's seccomp TSYNC;
+    /// read lock-free by exec, seccomp, and `/proc/<pid>/status`.
+    no_new_privs: AtomicBool,
+    /// Parent death signal (`PR_SET_PDEATHSIG`, 0 = none, 1..=NSIG =
+    /// `Signal`): written by the task itself (cleared on credential
+    /// change / secure exec), read remotely by a dying parent in
+    /// `forget_original_parent`.
+    pdeath_signal: AtomicU8,
+    /// Timer slack in nanoseconds (`PR_SET_TIMERSLACK`, default 50 us).
+    timer_slack_ns: AtomicU64,
+    /// Transparent Huge Pages disabled (`PR_SET_THP_DISABLE`).
+    thp_disable: AtomicBool,
+    /// Strictly task-private fields (`clear_child_tid`, `set_child_tid`,
+    /// `tsc_mode`), writable and readable only through `&Cur` (or via
+    /// `&mut Task` before the task is shared at fork).
+    pub(super) private: CurrentCell<TaskPrivate>,
 
     /// Its signal state (blocked mask, private pending set, altstack,
     /// ptrace stop; Linux task->blocked, ->pending, ->jobctl..., no lock
@@ -1007,6 +1046,10 @@ pub struct Task {
     /// I/O context (shared when CLONE_IO); also set by others
     /// (ioprio_set), so read only under `alloc_lock`
     io_context: OwnCell<Option<Arc<crate::block::ioprio::IoContext>>>,
+    /// SysV semaphore undo list (shared when `CLONE_SYSVSEM`): owner reads
+    /// lock-free via `Cur::sysvsem()`, writes under `alloc_lock`, remote
+    /// readers (`kcmp(KCMP_SYSVSEM)`) read under `alloc_lock`.
+    sysvsem: OwnCell<Option<Arc<SemUndoList>>>,
 
     /// User CPU time, ns: tick samples (Linux p->utime), added only by
     /// the tick of the CPU running the task (a load and a store), read
@@ -1123,67 +1166,12 @@ pub struct TaskInner {
     /// Its parent's exec count when it was made (Linux parent_exec_id):
     /// a non-SIGCHLD exit signal is sent only to the image that set it
     parent_exec_id: u64,
-    /// Signal to send when parent dies (set via prctl PR_SET_PDEATHSIG)
-    pdeath_signal: Option<crate::signal::Signal>,
 
     /// Exit state and wait status (Linux `exit_state` + `exit_code`)
     exit_state: ExitState,
     /// Top-level page table it runs on: its mm's, else the kernel's
     /// (`ArchPageTable::kernel_root`)
     pgd: u64,
-
-    // =========================================================================
-    // TLS and thread-exit fields (Linux: embedded in task_struct/thread_struct)
-    // =========================================================================
-    /// Address to clear and futex-wake on thread exit (set_tid_address syscall)
-    /// Used by pthread library for thread cleanup notification.
-    clear_child_tid: u64,
-
-    /// Address to write child TID on first schedule (CLONE_CHILD_SETTID for fork)
-    /// Consumed after first use (one-time operation).
-    set_child_tid: u64,
-
-    // =========================================================================
-    // Shared resources (Arc for clone-sharing, like Linux pointers)
-    // =========================================================================
-    /// SysV semaphore undo list (shared when CLONE_SYSVSEM)
-    sysvsem: Option<Arc<SemUndoList>>,
-
-    // =========================================================================
-    // Per-task signal state (not shared)
-    // =========================================================================
-    /// Robust futex list head address
-    robust_list: u64,
-
-    // =========================================================================
-    // prctl state (not shared)
-    // =========================================================================
-    /// Per-task prctl state (name, dumpable, no_new_privs, timer_slack)
-    prctl: PrctlState,
-
-    // =========================================================================
-    // Personality (execution domain)
-    // =========================================================================
-    /// Process personality (execution domain, affects syscall behavior)
-    /// See personality(2). Default is 0 (PER_LINUX).
-    personality: u32,
-
-    // =========================================================================
-    // Seccomp state (sandboxing)
-    // =========================================================================
-    /// Seccomp filter chain (head, reference counted)
-    /// Filters are chained: when a new filter is installed, it points to the previous.
-    /// On syscall entry, filters are run in order (newest first), and the most
-    /// restrictive result wins.
-    seccomp_filter: Option<Arc<SeccompFilter>>,
-
-    // =========================================================================
-    // I/O port permissions (x86-64 only)
-    // =========================================================================
-    /// Emulated I/O privilege level (x86-64 iopl(2), Linux
-    /// thread.iopl_emul; 0 elsewhere)
-    /// 0-2 = no direct I/O access, 3 = full I/O port access
-    pub(crate) iopl_emul: u8,
 
     /// Thread-group leader (Linux thread_group_leader): created without
     /// CLONE_THREAD, or the thread whose exec ended the others
@@ -1223,17 +1211,8 @@ impl TaskInner {
             user_ns: None,
             exit_signal: crate::signal::ExitSignal::NONE,
             parent_exec_id: 0,
-            pdeath_signal: None,
             exit_state: ExitState::Alive,
             pgd,
-            clear_child_tid: 0,
-            set_child_tid: 0,
-            sysvsem: None,
-            robust_list: 0,
-            prctl: PrctlState::default(),
-            personality: 0,
-            seccomp_filter: None,
-            iopl_emul: 0,
             leader: true,
             children: crate::util::list::ArcList::new(),
             in_children: false,
@@ -1272,46 +1251,6 @@ impl TaskInner {
     pub fn parent_exec_id(&self) -> u64 {
         self.parent_exec_id
     }
-
-    /// Its no_new_privs bit
-    pub fn no_new_privs(&self) -> bool {
-        self.prctl.no_new_privs
-    }
-
-    /// Set its no_new_privs bit (never cleared)
-    pub fn set_no_new_privs(&mut self) {
-        self.prctl.no_new_privs = true;
-    }
-
-    /// Its seccomp filter chain's head
-    pub fn seccomp_filter(&self) -> Option<&Arc<SeccompFilter>> {
-        self.seccomp_filter.as_ref()
-    }
-
-    /// Install seccomp filter chain head `f`
-    pub fn set_seccomp_filter(&mut self, f: Arc<SeccompFilter>) {
-        self.seccomp_filter = Some(f);
-    }
-
-    /// Detach its seccomp filter chain
-    pub fn take_seccomp_filter(&mut self) -> Option<Arc<SeccompFilter>> {
-        self.seccomp_filter.take()
-    }
-
-    /// Its SysV semaphore undo list
-    pub fn sysvsem(&self) -> Option<&Arc<SemUndoList>> {
-        self.sysvsem.as_ref()
-    }
-
-    /// Install SysV semaphore undo list `u`
-    pub fn set_sysvsem(&mut self, u: Arc<SemUndoList>) {
-        self.sysvsem = Some(u);
-    }
-
-    /// Detach its SysV semaphore undo list
-    pub fn take_sysvsem(&mut self) -> Option<Arc<SemUndoList>> {
-        self.sysvsem.take()
-    }
 }
 
 /// Data owned by the TASKLIST lock: reached through a borrow of the
@@ -1344,9 +1283,90 @@ crate::owned_adapter!(pub ThreadNode, Task, thread_node, thread_owner);
 /// The ids a new task starts with
 pub struct TaskIds {
     pub pid: Pid,
-    pub seccomp_mode: u8,
     /// Its struct pid (None for the idle tasks)
     pub thread_pid: Option<Arc<pid::Pid>>,
+}
+
+/// A task-private cell writable and readable ONLY by the running task
+/// through [`Cur`](crate::task::current::Cur) (or by its creator via
+/// `&mut self` before the task is shared).
+///
+/// # Invariants
+/// Once the owning [`Task`] is shared (after `Task::new` / `fork`),
+/// `data` is accessed solely through [`Cur::with_private`] /
+/// [`Cur::with_private_mut`] on the CPU currently executing that task
+/// (never from another task or interrupt context). `borrowed` prevents
+/// aliased `&mut T` from re-entrant `current()` calls on the same CPU.
+pub struct CurrentCell<T> {
+    borrowed: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: only the running task accesses `data` after sharing (a task
+// executes on at most one CPU at a time, kernel code is non-preemptive,
+// and no interrupt handler touches this cell); re-entrant borrows on the
+// same CPU are prevented by `borrowed`.
+unsafe impl<T: Send> Sync for CurrentCell<T> {}
+
+impl<T> CurrentCell<T> {
+    pub const fn new(v: T) -> Self {
+        Self {
+            borrowed: AtomicBool::new(false),
+            data: UnsafeCell::new(v),
+        }
+    }
+
+    /// Exclusive access before the owning task is shared (fork setup).
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+
+    /// Borrow the cell immutably for the duration of `f`.
+    ///
+    /// # Safety
+    /// The caller must be the task that owns this cell (proven by holding
+    /// `&Cur` for that task), and no interrupt handler may access it.
+    pub(super) unsafe fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        struct Guard<'a>(&'a AtomicBool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        assert!(
+            !self.borrowed.swap(true, Ordering::Acquire),
+            "CurrentCell: re-entrant borrow"
+        );
+        let _guard = Guard(&self.borrowed);
+        // SAFETY: caller is the sole running owner of this task (no
+        // concurrent CPU runs it), and `borrowed` ensures no re-entrant
+        // borrow on this CPU is live.
+        let data = unsafe { &*self.data.get() };
+        f(data)
+    }
+
+    /// Borrow the cell mutably for the duration of `f`.
+    ///
+    /// # Safety
+    /// Same as [`Self::with`].
+    pub(super) unsafe fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        struct Guard<'a>(&'a AtomicBool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        assert!(
+            !self.borrowed.swap(true, Ordering::Acquire),
+            "CurrentCell: re-entrant borrow"
+        );
+        let _guard = Guard(&self.borrowed);
+        // SAFETY: caller is the sole running owner of this task (no
+        // concurrent CPU runs it), and `borrowed` ensures no re-entrant
+        // borrow on this CPU is live.
+        let data = unsafe { &mut *self.data.get() };
+        f(data)
+    }
 }
 
 /// An owner field (Linux current->mm, ->files): the owning task reads it
@@ -1650,6 +1670,23 @@ impl TaskLock<'_> {
         unsafe { self.task.io_context.get() }.as_ref()
     }
 
+    /// Its SysV semaphore undo list
+    pub fn sysvsem(&self) -> Option<&Arc<SemUndoList>> {
+        // SAFETY: as above
+        unsafe { self.task.sysvsem.get() }.as_ref()
+    }
+
+    /// Install or detach its SysV semaphore undo list, returning the old
+    /// one for the caller to drop after unlocking.
+    ///
+    /// Panics unless the caller is the task itself or it has not run yet
+    /// (the owner rule, [`OwnCell`]).
+    pub fn set_sysvsem(&mut self, u: Option<Arc<SemUndoList>>) -> Option<Arc<SemUndoList>> {
+        self.owner_check();
+        // SAFETY: alloc_lock is held (the guard), the owner rule checked
+        unsafe { self.task.sysvsem.replace(u) }
+    }
+
     /// Install an I/O context (anyone: ioprio_set), returning the old
     /// one for the caller to drop after unlocking
     pub fn set_io_context(
@@ -1764,7 +1801,14 @@ impl Task {
             tls: AtomicU64::new(0),
             gsbase: AtomicU64::new(0),
             thread: crate::arch::ThreadStruct::new(),
-            seccomp_mode: AtomicU8::new(ids.seccomp_mode),
+            seccomp_mode: AtomicU8::new(crate::seccomp::SECCOMP_MODE_DISABLED),
+            robust_list: AtomicU64::new(0),
+            personality: AtomicU32::new(0),
+            no_new_privs: AtomicBool::new(false),
+            pdeath_signal: AtomicU8::new(0),
+            timer_slack_ns: AtomicU64::new(DEFAULT_TIMER_SLACK_NS),
+            thp_disable: AtomicBool::new(false),
+            private: CurrentCell::new(TaskPrivate::new()),
             sig: crate::sync::InstanceCell::new(sig),
             keyrings: crate::sync::Spinlock::new(crate::keys::keyring::TaskKeyrings::new()),
             kthread: crate::sync::Spinlock::new(None),
@@ -1787,6 +1831,7 @@ impl Task {
             mempolicy: OwnCell::new(alloc.mempolicy),
             task_frag: crate::mm::alloc::page_frag::FragCell::new(),
             io_context: OwnCell::new(None),
+            sysvsem: OwnCell::new(None),
             utime: AtomicU64::new(0),
             stime: AtomicU64::new(0),
             prev_cputime: sched::cputime::PrevCputime::new(),
@@ -1844,6 +1889,13 @@ impl Task {
             gsbase: AtomicU64::new(0),
             thread: crate::arch::ThreadStruct::new(),
             seccomp_mode: AtomicU8::new(0),
+            robust_list: AtomicU64::new(0),
+            personality: AtomicU32::new(0),
+            no_new_privs: AtomicBool::new(false),
+            pdeath_signal: AtomicU8::new(0),
+            timer_slack_ns: AtomicU64::new(DEFAULT_TIMER_SLACK_NS),
+            thp_disable: AtomicBool::new(false),
+            private: CurrentCell::new(TaskPrivate::new()),
             sig: crate::sync::InstanceCell::new(TaskSignalState::boot()),
             keyrings: crate::sync::Spinlock::new(crate::keys::keyring::TaskKeyrings::new()),
             kthread: crate::sync::Spinlock::new(None),
@@ -1866,6 +1918,7 @@ impl Task {
             mempolicy: OwnCell::new(crate::mm::vma::mempolicy::TaskMempolicy::new()),
             task_frag: crate::mm::alloc::page_frag::FragCell::new(),
             io_context: OwnCell::new(None),
+            sysvsem: OwnCell::new(None),
             utime: AtomicU64::new(0),
             stime: AtomicU64::new(0),
             prev_cputime: sched::cputime::PrevCputime::new(),
@@ -2067,9 +2120,83 @@ impl Task {
         &self.inner
     }
 
-    /// Seccomp mode (syscall entry)
+    /// Seccomp mode (syscall entry, `/proc/<pid>/status`)
     pub fn seccomp_mode(&self) -> u8 {
-        self.seccomp_mode.load(Ordering::Relaxed)
+        self.seccomp_mode.load(Ordering::Acquire)
+    }
+
+    /// Robust futex list head user address (lock-free)
+    pub fn robust_list(&self) -> u64 {
+        self.robust_list.load(Ordering::Acquire)
+    }
+
+    /// Set robust futex list head user address
+    pub fn set_robust_list(&self, addr: u64) {
+        self.robust_list.store(addr, Ordering::Release);
+    }
+
+    /// Take and clear the robust futex list head address on exit
+    pub fn take_robust_list(&self) -> Option<u64> {
+        let addr = self.robust_list.swap(0, Ordering::AcqRel);
+        (addr != 0).then_some(addr)
+    }
+
+    /// Process personality / execution domain (lock-free)
+    pub fn personality(&self) -> u32 {
+        self.personality.load(Ordering::Acquire)
+    }
+
+    /// Set process personality / execution domain
+    pub fn set_personality(&self, personality: u32) {
+        self.personality.store(personality, Ordering::Release);
+    }
+
+    /// Clear `mask` bits from personality (set-id / cap-gaining exec)
+    pub fn clear_personality(&self, mask: u32) {
+        if mask != 0 {
+            self.personality.fetch_and(!mask, Ordering::AcqRel);
+        }
+    }
+
+    /// No-new-privileges flag (`PR_GET_NO_NEW_PRIVS`, exec, seccomp, `/proc`)
+    pub fn no_new_privs(&self) -> bool {
+        self.no_new_privs.load(Ordering::Acquire)
+    }
+
+    /// Set no-new-privileges flag (irreversible once set)
+    pub fn set_no_new_privs(&self) {
+        self.no_new_privs.store(true, Ordering::Release);
+    }
+
+    /// Parent death signal (`PR_GET_PDEATHSIG`, `forget_original_parent`)
+    pub fn pdeath_signal(&self) -> Option<crate::signal::Signal> {
+        crate::signal::Signal::new(u32::from(self.pdeath_signal.load(Ordering::Acquire)))
+    }
+
+    /// Set or clear parent death signal (`PR_SET_PDEATHSIG`, `commit_creds`, exec)
+    pub fn set_pdeath_signal(&self, sig: Option<crate::signal::Signal>) {
+        let raw = sig.map_or(0, |s| s.nr() as u8);
+        self.pdeath_signal.store(raw, Ordering::Release);
+    }
+
+    /// Timer slack in nanoseconds (`PR_GET_TIMERSLACK`)
+    pub fn timer_slack_ns(&self) -> u64 {
+        self.timer_slack_ns.load(Ordering::Acquire)
+    }
+
+    /// Set timer slack in nanoseconds (`PR_SET_TIMERSLACK`)
+    pub fn set_timer_slack_ns(&self, ns: u64) {
+        self.timer_slack_ns.store(ns, Ordering::Release);
+    }
+
+    /// Transparent Huge Pages disabled flag (`PR_GET_THP_DISABLE`)
+    pub fn thp_disable(&self) -> bool {
+        self.thp_disable.load(Ordering::Acquire)
+    }
+
+    /// Set Transparent Huge Pages disabled flag (`PR_SET_THP_DISABLE`)
+    pub fn set_thp_disable(&self, on: bool) {
+        self.thp_disable.store(on, Ordering::Release);
     }
 
     /// The task's credentials, valid while `g` is held (Linux
@@ -2187,6 +2314,15 @@ impl Task {
     pub unsafe fn nsproxy(&self) -> &Option<Arc<NsProxy>> {
         // SAFETY: see above
         unsafe { self.nsproxy.get() }
+    }
+
+    /// The SysV semaphore undo list, lock-free
+    ///
+    /// # Safety
+    /// As [`Task::files`].
+    pub unsafe fn sysvsem(&self) -> &Option<Arc<SemUndoList>> {
+        // SAFETY: see above
+        unsafe { self.sysvsem.get() }
     }
 
     const fn comm_words(c: [u8; 16]) -> [AtomicU64; 2] {
@@ -2656,51 +2792,6 @@ fn flag_nproc_exceeded(new: &Cred) {
 // switch-in.
 
 // =============================================================================
-// Per-task clear_child_tid pointer (for set_tid_address syscall)
-// =============================================================================
-//
-// Stored directly in Task struct (clear_child_tid field), following Linux's
-// task_struct->clear_child_tid pattern.
-
-/// Set task `t`'s clear_child_tid pointer
-pub fn set_clear_child_tid(t: &Task, addr: u64) {
-    let mut table = tasklist::TASKLIST.write();
-    if let Some(mut task) = table.view_mut(t) {
-        task.clear_child_tid = addr;
-    }
-}
-
-// =============================================================================
-// Per-task set_child_tid pointer (for CLONE_CHILD_SETTID on fork)
-// =============================================================================
-//
-// Stored directly in Task struct (set_child_tid field), following Linux's
-// task_struct->set_child_tid pattern.
-
-/// Get and remove task `t`'s set_child_tid pointer (one-time use)
-pub fn get_set_child_tid(t: &Task) -> Option<u64> {
-    let mut table = tasklist::TASKLIST.write();
-    if let Some(mut task) = table.view_mut(t) {
-        let addr = task.set_child_tid;
-        if addr != 0 {
-            task.set_child_tid = 0; // Consume (one-time use)
-            return Some(addr);
-        }
-    }
-    None
-}
-
-/// Set task `t`'s set_child_tid pointer
-pub fn set_set_child_tid(t: &Task, addr: u64) {
-    if addr != 0 {
-        let mut table = tasklist::TASKLIST.write();
-        if let Some(mut task) = table.view_mut(t) {
-            task.set_child_tid = addr;
-        }
-    }
-}
-
-// =============================================================================
 // Cgroup file descriptor lookup (for CLONE_INTO_CGROUP)
 // =============================================================================
 
@@ -2726,5 +2817,110 @@ impl Drop for Task {
         {
             cg.remove_task(self);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_cell_read_write_and_get_mut() {
+        let mut cell = CurrentCell::new(TaskPrivate::new());
+        assert_eq!(cell.get_mut().clear_child_tid, 0);
+        assert_eq!(cell.get_mut().set_child_tid, 0);
+        assert_eq!(cell.get_mut().tsc_mode, prctl_ops::PR_TSC_ENABLE as u8);
+
+        cell.get_mut().set_child_tid = 0x1000;
+        cell.get_mut().clear_child_tid = 0x2000;
+
+        // SAFETY: single-threaded unit test owning `cell` exclusively.
+        let snapshot = unsafe { cell.with(|p| *p) };
+        assert_eq!(snapshot.set_child_tid, 0x1000);
+        assert_eq!(snapshot.clear_child_tid, 0x2000);
+
+        // SAFETY: single-threaded unit test owning `cell` exclusively.
+        let taken = unsafe {
+            cell.with_mut(|p| {
+                let addr = p.set_child_tid;
+                p.set_child_tid = 0;
+                p.tsc_mode = prctl_ops::PR_TSC_SIGSEGV as u8;
+                addr
+            })
+        };
+        assert_eq!(taken, 0x1000);
+        // SAFETY: single-threaded unit test owning `cell` exclusively.
+        unsafe {
+            cell.with(|p| {
+                assert_eq!(p.set_child_tid, 0);
+                assert_eq!(p.clear_child_tid, 0x2000);
+                assert_eq!(p.tsc_mode, prctl_ops::PR_TSC_SIGSEGV as u8);
+            });
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "CurrentCell: re-entrant borrow")]
+    fn current_cell_reentrant_borrow_panics() {
+        let cell = CurrentCell::new(TaskPrivate::new());
+        // SAFETY: intentionally exercising the re-entrancy guard in a
+        // single-threaded host test.
+        unsafe {
+            cell.with_mut(|_| {
+                cell.with_mut(|_| {});
+            });
+        }
+    }
+
+    #[test]
+    fn task_atomic_fields_and_remote_reads() {
+        let task = Arc::new(Task::boot(0));
+        assert_eq!(task.robust_list(), 0);
+        assert_eq!(task.personality(), 0);
+        assert!(!task.no_new_privs());
+        assert_eq!(task.pdeath_signal(), None);
+        assert_eq!(task.timer_slack_ns(), DEFAULT_TIMER_SLACK_NS);
+        assert!(!task.thp_disable());
+
+        task.set_robust_list(0x7fff_1234_0000);
+        task.set_personality(0x0040_0008);
+        task.set_no_new_privs();
+        task.set_pdeath_signal(Some(crate::signal::SIGTERM));
+        task.set_timer_slack_ns(123_456);
+        task.set_thp_disable(true);
+
+        // Simulate a remote reader thread (/proc/<pid>/status,
+        // get_robust_list, forget_original_parent) reading atomically.
+        let remote = Arc::clone(&task);
+        let handle = std::thread::spawn(move || {
+            assert_eq!(remote.robust_list(), 0x7fff_1234_0000);
+            assert_eq!(remote.personality(), 0x0040_0008);
+            assert!(remote.no_new_privs());
+            assert_eq!(remote.pdeath_signal(), Some(crate::signal::SIGTERM));
+            assert_eq!(remote.timer_slack_ns(), 123_456);
+            assert!(remote.thp_disable());
+        });
+        handle.join().expect("remote reader thread panicked");
+
+        task.clear_personality(0x0040_0000);
+        assert_eq!(task.personality(), 0x0000_0008);
+        assert_eq!(task.take_robust_list(), Some(0x7fff_1234_0000));
+        assert_eq!(task.take_robust_list(), None);
+        task.set_pdeath_signal(None);
+        assert_eq!(task.pdeath_signal(), None);
+    }
+
+    #[test]
+    fn signal_struct_subreaper_atomic() {
+        let sig = crate::signal::SignalStruct::alloc().expect("alloc SignalStruct");
+        assert!(!sig.subreaper());
+        sig.set_subreaper(true);
+        let remote = Arc::clone(&sig);
+        let handle = std::thread::spawn(move || {
+            assert!(remote.subreaper());
+        });
+        handle.join().expect("remote subreaper reader panicked");
+        sig.set_subreaper(false);
+        assert!(!sig.subreaper());
     }
 }

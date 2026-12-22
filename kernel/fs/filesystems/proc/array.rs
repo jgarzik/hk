@@ -177,7 +177,7 @@ fn snap(task: &Task, ns: &PidNamespace) -> Option<Box<Snap>> {
         exit_code: t.exit_code(),
         threads,
         tracer,
-        no_new_privs: t.no_new_privs(),
+        no_new_privs: t.task.no_new_privs(),
         seccomp: t.task.seccomp_mode(),
         blocked,
         pending,

@@ -41,11 +41,9 @@ pub fn commit_creds_impl(new: alloc::sync::Arc<Cred>) {
             mm.set_dumpable(crate::task::dumpable::SUID_DUMP_DISABLE);
         }
         // Its parent no longer signals it at death (Linux commit_creds:
-        // pdeath_signal = 0 before the new set is published); a
-        // TaskInner field, written under TASKLIST
-        if let Some(mut t) = TASKLIST.write().view_mut(&me) {
-            t.pdeath_signal = None;
-        }
+        // pdeath_signal = 0 before the new set is published); lock-free
+        // atomic on Task.
+        me.set_pdeath_signal(None);
     }
     // SAFETY: the task itself
     unsafe { me.set_cred(new) };

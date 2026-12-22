@@ -7,9 +7,9 @@ use super::percpu::{
     read_fs_base, write_fs_base,
 };
 use crate::task::current::current;
-use crate::task::tasklist::TASKLIST;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 /// arch_prctl(code, addr): architecture-specific thread state
 ///
@@ -151,30 +151,46 @@ pub fn sys_ioperm(_from: u64, _num: u64, _turn_on: i32) -> KernelResult<()> {
 
 /// The current task's emulated IOPL, 0-3 (3: every I/O port)
 fn iopl_emul() -> u8 {
-    TASKLIST.read().view(&current()).map_or(0, |t| t.iopl_emul)
+    current().thread.iopl_emul()
 }
 
 /// Set the current task's emulated IOPL (0-3; the caller checks the
 /// privilege)
 fn set_iopl_emul(level: u8) {
-    let me = current();
-    let mut table = TASKLIST.write();
-    if let Some(mut task) = table.view_mut(&me) {
-        task.iopl_emul = level;
-    }
+    current().thread.set_iopl_emul(level);
 }
 
-/// A task's arch thread state (Linux struct thread_struct): none here.
+/// A task's arch thread state (Linux struct thread_struct): x86-64
+/// emulated I/O privilege level (`iopl(2)`, Linux `thread.iopl_emul`).
 /// The user FP state stays in the registers while the task is in the
 /// kernel and is saved on its own kernel stack across a switch
 /// (`context::context_switch`, `fpu`).
 #[derive(Default)]
-pub struct ThreadStruct;
+pub struct ThreadStruct {
+    /// Emulated I/O privilege level (0-3; 3 = full I/O port access).
+    /// Written only by the task itself (`sys_iopl`) or its creator
+    /// before it first runs (`dup_thread`).
+    iopl_emul: AtomicU8,
+}
 
 impl ThreadStruct {
     /// A new task's
     pub const fn new() -> Self {
-        Self
+        Self {
+            iopl_emul: AtomicU8::new(0),
+        }
+    }
+
+    /// Emulated I/O privilege level (0-3)
+    #[inline]
+    pub fn iopl_emul(&self) -> u8 {
+        self.iopl_emul.load(Ordering::Relaxed)
+    }
+
+    /// Set emulated I/O privilege level (0-3)
+    #[inline]
+    pub fn set_iopl_emul(&self, level: u8) {
+        self.iopl_emul.store(level, Ordering::Relaxed);
     }
 }
 
@@ -186,12 +202,14 @@ impl ThreadStruct {
 /// switch to `next` follows.
 pub unsafe fn thread_switch(_next: &crate::task::Task) {}
 
-/// A fork child's thread state: the FP state goes below its pt_regs
-/// (`fpu::save_for_clone_child`)
+/// A fork child's thread state: inherit `iopl_emul` from the parent; the
+/// FP state goes below its pt_regs (`fpu::save_for_clone_child`).
 ///
 /// # Safety
 /// As the arm64 one's: `child` made by the running task, not run.
-pub unsafe fn dup_thread(_child: &crate::task::Task) {}
+pub unsafe fn dup_thread(child: &crate::task::Task) {
+    child.thread.set_iopl_emul(current().thread.iopl_emul());
+}
 
 /// A new program image's thread state: `entry::enter_user` loads the
 /// initial FP state

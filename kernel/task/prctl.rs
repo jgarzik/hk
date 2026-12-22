@@ -40,28 +40,27 @@ use crate::task::prctl_ops::{
 /// Returns 0 on success, or the value for GET operations. arg2 is a
 /// number or a user pointer, by option.
 pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> KernelResult<i64> {
-    use crate::task::current::current_tid;
-
-    let tid = current_tid();
+    let me = super::current::current();
     let int_ptr = UserPtr::<i32>::new(arg2);
 
     match option {
         PR_SET_PDEATHSIG => {
             let sig = crate::signal::valid_signal(arg2).ok_or(KernelError::InvalidArgument)?;
-            prctl_task_write(tid, |t| t.pdeath_signal = sig)
+            me.set_pdeath_signal(sig);
+            Ok(0)
         }
         PR_GET_PDEATHSIG => {
-            let sig = prctl_task_read(tid, |t| t.pdeath_signal)?;
+            let sig = me.pdeath_signal();
             int_ptr.write(&sig.map_or(0, i32::from))?;
             Ok(0)
         }
         PR_SET_NAME => {
             let name = read_comm(arg2)?;
-            super::current::current().task_lock().set_comm(name);
+            me.task_lock().set_comm(name);
             Ok(0)
         }
         PR_GET_NAME => {
-            let name = super::current::current().comm();
+            let name = me.comm();
             crate::uaccess::copy_to_user(arg2, &name)?;
             Ok(0)
         }
@@ -70,19 +69,25 @@ pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Ker
             if arg2 != 1 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(KernelError::InvalidArgument);
             }
-            prctl_task_write(tid, |t| t.prctl.no_new_privs = true)
+            me.set_no_new_privs();
+            Ok(0)
         }
         PR_GET_NO_NEW_PRIVS => {
             if arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(KernelError::InvalidArgument);
             }
-            prctl_task_read(tid, |t| i64::from(t.prctl.no_new_privs))
+            Ok(i64::from(me.no_new_privs()))
         }
         PR_SET_TIMERSLACK => {
-            let slack = if arg2 == 0 { 50_000 } else { arg2 };
-            prctl_task_write(tid, |t| t.prctl.timer_slack_ns = slack)
+            let slack = if arg2 == 0 {
+                super::DEFAULT_TIMER_SLACK_NS
+            } else {
+                arg2
+            };
+            me.set_timer_slack_ns(slack);
+            Ok(0)
         }
-        PR_GET_TIMERSLACK => prctl_task_read(tid, |t| t.prctl.timer_slack_ns as i64),
+        PR_GET_TIMERSLACK => Ok(me.timer_slack_ns() as i64),
         PR_GET_SECCOMP => Ok(crate::seccomp::prctl_get_seccomp()),
         PR_SET_SECCOMP => crate::seccomp::prctl_set_seccomp(arg2, UserPtr::new(arg3)),
         PR_CAPBSET_READ | PR_CAPBSET_DROP | PR_GET_SECUREBITS | PR_SET_SECUREBITS
@@ -91,19 +96,20 @@ pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Ker
         }
         PR_SET_CHILD_SUBREAPER | PR_GET_CHILD_SUBREAPER => prctl_subreaper(option, arg2, int_ptr),
         PR_GET_TSC | PR_SET_TSC if crate::arch::uapi::TSC_CTL => {
-            prctl_tsc(tid, option, arg2, int_ptr)
+            prctl_tsc(&me, option, arg2, int_ptr)
         }
         PR_SET_THP_DISABLE => {
             if arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(KernelError::InvalidArgument);
             }
-            prctl_task_write(tid, |t| t.prctl.thp_disable = arg2 != 0)
+            me.set_thp_disable(arg2 != 0);
+            Ok(0)
         }
         PR_GET_THP_DISABLE => {
             if arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(KernelError::InvalidArgument);
             }
-            prctl_task_read(tid, |t| i64::from(t.prctl.thp_disable))
+            Ok(i64::from(me.thp_disable()))
         }
         PR_SET_IO_FLUSHER | PR_GET_IO_FLUSHER => io_flusher(option, arg2, arg3 | arg4 | arg5),
         _ => {
@@ -111,25 +117,6 @@ pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Ker
             Err(KernelError::InvalidArgument)
         }
     }
-}
-
-fn prctl_task_read<R>(
-    tid: super::Tid,
-    f: impl FnOnce(&super::tasklist::TaskView<'_>) -> R,
-) -> KernelResult<R> {
-    let table = crate::task::tasklist::TASKLIST.read();
-    let task = table.get(tid).ok_or(KernelError::NoProcess)?;
-    Ok(f(&task))
-}
-
-fn prctl_task_write(
-    tid: super::Tid,
-    f: impl FnOnce(&mut super::tasklist::TaskViewMut<'_>),
-) -> KernelResult<i64> {
-    let mut table = crate::task::tasklist::TASKLIST.write();
-    let mut task = table.get_mut(tid).ok_or(KernelError::NoProcess)?;
-    f(&mut task);
-    Ok(0)
 }
 
 fn prctl_dumpable(option: i32, arg2: u64) -> KernelResult<i64> {
@@ -148,21 +135,25 @@ fn prctl_dumpable(option: i32, arg2: u64) -> KernelResult<i64> {
 }
 
 fn prctl_subreaper(option: i32, arg2: u64, int_ptr: UserPtr<i32>) -> KernelResult<i64> {
-    use crate::task::tasklist::TASKLIST;
     let sig = crate::signal::get_task_signal_struct(&crate::task::current::current())
         .ok_or(KernelError::NoProcess)?;
     if option == PR_SET_CHILD_SUBREAPER {
-        sig.set_subreaper(&mut TASKLIST.write(), arg2 != 0);
+        sig.set_subreaper(arg2 != 0);
     } else {
-        let is_subreaper = sig.subreaper(&TASKLIST.read());
+        let is_subreaper = sig.subreaper();
         int_ptr.write(&i32::from(is_subreaper))?;
     }
     Ok(0)
 }
 
-fn prctl_tsc(tid: super::Tid, option: i32, arg2: u64, int_ptr: UserPtr<i32>) -> KernelResult<i64> {
+fn prctl_tsc(
+    me: &super::current::Cur,
+    option: i32,
+    arg2: u64,
+    int_ptr: UserPtr<i32>,
+) -> KernelResult<i64> {
     if option == PR_GET_TSC {
-        let mode = prctl_task_read(tid, |t| t.prctl.tsc_mode)?;
+        let mode = me.with_private(|p| p.tsc_mode);
         int_ptr.write(&i32::from(mode))?;
         return Ok(0);
     }
@@ -172,7 +163,8 @@ fn prctl_tsc(tid: super::Tid, option: i32, arg2: u64, int_ptr: UserPtr<i32>) -> 
     }
     // Stored only; CR4.TSD switching on context switch is not yet implemented
     // (see BUGS.md).
-    prctl_task_write(tid, |t| t.prctl.tsc_mode = mode as u8)
+    me.with_private_mut(|p| p.tsc_mode = mode as u8);
+    Ok(0)
 }
 
 /// Capability prctls (Linux `security/commoncap.c` `cap_task_prctl`):

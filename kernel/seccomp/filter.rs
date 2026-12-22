@@ -17,8 +17,8 @@
 //! arguments, found by emulating the classic program with only `nr` and
 //! `arch` known. Those syscalls skip the filters at entry.
 //!
-//! No locks: a filter is immutable and shared by `Arc` (the task's
-//! pointer to its chain is under TASKLIST).
+//! No locks on the filter itself: a filter is immutable and shared by
+//! `Arc` (each task's chain head lives in `Task.sig` under `siglock`).
 
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;

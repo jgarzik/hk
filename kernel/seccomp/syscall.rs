@@ -2,7 +2,6 @@
 //!
 //! This module implements the seccomp(2) syscall and prctl(2) integration.
 
-use crate::task::tasklist::TASKLIST;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
@@ -76,19 +75,15 @@ fn get_notif_sizes(to: UserPtr<[u16; 3]>) -> KernelResult<()> {
 /// Enable STRICT seccomp mode
 fn set_seccomp_strict() -> KernelResult<()> {
     let me = crate::task::current::current();
-
-    {
-        let mut table = TASKLIST.write();
-        let task = table.view_mut(&me).ok_or(KernelError::NoProcess)?;
-        // Can only enable seccomp, not change modes once enabled
-        if task.task.seccomp_mode() != SECCOMP_MODE_DISABLED {
-            return Err(KernelError::InvalidArgument);
-        }
-
-        task.task
-            .seccomp_mode
-            .store(SECCOMP_MODE_STRICT, core::sync::atomic::Ordering::Relaxed);
+    let rcu = crate::sync::rcu::read_lock();
+    let _g = crate::signal::lock_task_sighand(&me, &rcu).ok_or(KernelError::NoProcess)?;
+    // Can only enable seccomp, not change modes once enabled; serialized
+    // with any sibling's TSYNC by the group's siglock.
+    if me.seccomp_mode() != SECCOMP_MODE_DISABLED {
+        return Err(KernelError::InvalidArgument);
     }
+    me.seccomp_mode
+        .store(SECCOMP_MODE_STRICT, core::sync::atomic::Ordering::Release);
     Ok(())
 }
 
@@ -112,20 +107,17 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
     };
 
     // The filter stacks on the thread's current one. It is built from
-    // user memory without TASKLIST, so another thread's TSYNC may
+    // user memory without holding siglock, so another thread's TSYNC may
     // replace the current one meanwhile: then build again on that one,
-    // never dropping it (Linux builds and installs under siglock)
-    let (new_filter, mut table) = loop {
-        // Get current task's existing filter and check no_new_privs
-        let (existing_filter, has_no_new_privs, is_privileged) = {
-            let table = TASKLIST.read();
-            let task = table.view(&cur).ok_or(KernelError::NoProcess)?;
-            (
-                task.seccomp_filter().cloned(),
-                task.no_new_privs(),
-                crate::task::capable(crate::task::CAP_SYS_ADMIN),
-            )
+    // never dropping it (Linux installs under sighand->siglock).
+    loop {
+        let existing_filter = {
+            let rcu = crate::sync::rcu::read_lock();
+            let g = crate::signal::lock_task_sighand(&cur, &rcu).ok_or(KernelError::NoProcess)?;
+            crate::signal::sig_of(&cur, &g).seccomp_filter.clone()
         };
+        let has_no_new_privs = cur.no_new_privs();
+        let is_privileged = crate::task::capable(crate::task::CAP_SYS_ADMIN);
 
         // Must have no_new_privs set or be privileged (CAP_SYS_ADMIN)
         if !has_no_new_privs && !is_privileged {
@@ -133,64 +125,80 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
         }
 
         let new_filter = create_filter_from_user(fprog.addr(), existing_filter.clone())?;
-        let table = TASKLIST.write();
-        let me = table.view(&cur).ok_or(KernelError::NoProcess)?;
-        let same = match (me.seccomp_filter(), &existing_filter) {
+
+        let rcu = crate::sync::rcu::read_lock();
+        let g = crate::signal::lock_task_sighand(&cur, &rcu).ok_or(KernelError::NoProcess)?;
+        let same = match (
+            crate::signal::sig_of(&cur, &g).seccomp_filter.as_ref(),
+            &existing_filter,
+        ) {
             (Some(a), Some(b)) => alloc::sync::Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
         };
-        if same {
-            break (new_filter, table);
+        if !same {
+            drop(g);
+            drop(rcu);
+            drop(new_filter);
+            continue;
         }
-    };
-    let me = table.view(&cur).ok_or(KernelError::NoProcess)?;
-    let (pid, mine, nnp) = (me.task.pid, me.seccomp_filter().cloned(), me.no_new_privs());
-    // The other threads TSYNC covers: exiting and zombie ones are
-    // skipped (Linux: PF_EXITING)
-    let other = |t: &crate::task::tasklist::TaskView<'_>| {
-        t.task.tid() != tid && crate::signal::task_live(t)
-    };
-    if tsync {
-        // Linux seccomp_can_sync_threads: every other thread's filter is
-        // ours or one ours stacks on; else that thread's tid
-        for t in table.threads(pid).filter(other) {
-            let mode = t.task.seccomp_mode();
-            let ok = (mode == SECCOMP_MODE_DISABLED || mode == SECCOMP_MODE_FILTER)
-                && SeccompFilter::is_ancestor_of(t.seccomp_filter(), mine.as_ref());
-            if !ok {
-                return Ok(t.task.tid() as i64);
+
+        let nnp = cur.no_new_privs();
+        if tsync && let Some(group) = cur.cpu_group() {
+            // Linux seccomp_can_sync_threads: every other live thread's
+            // filter is ours or one ours stacks on; else that thread's tid.
+            // Exiting threads have PF_EXITING set under this same siglock.
+            for t in group.threads(&g) {
+                if t.tid() == tid || t.has_flag(crate::task::pf::EXITING) {
+                    continue;
+                }
+                let mode = t.seccomp_mode();
+                let ok = (mode == SECCOMP_MODE_DISABLED || mode == SECCOMP_MODE_FILTER)
+                    && SeccompFilter::is_ancestor_of(
+                        crate::signal::sig_of(t, &g).seccomp_filter.as_ref(),
+                        existing_filter.as_ref(),
+                    );
+                if !ok {
+                    // `return` drops the iterator, `g`, and `rcu` before
+                    // dropping `new_filter` (reverse declaration order).
+                    return Ok(t.tid() as i64);
+                }
             }
         }
-    }
-    let install = |table: &mut crate::task::tasklist::GlobalTaskTable, t: crate::task::Tid| {
-        let Some(mut task) = table.get_mut(t) else {
-            return;
-        };
-        // Filter first: syscall entry reads the mode lock-free, then
-        // the filter under TASKLIST
-        task.set_seccomp_filter(new_filter.clone());
-        if nnp {
-            task.set_no_new_privs();
-        }
-        task.task
-            .seccomp_mode
+
+        // Filter first: syscall entry reads seccomp_mode lock-free, then
+        // reads seccomp_filter under siglock. Every replaced filter is
+        // `existing_filter` or an ancestor of it, which `new_filter`
+        // keeps strongly referenced, so no deallocation happens under
+        // siglock.
+        let _ = crate::signal::sig_of(&cur, &g)
+            .seccomp_filter
+            .replace(new_filter.clone());
+        cur.seccomp_mode
             .store(SECCOMP_MODE_FILTER, core::sync::atomic::Ordering::Release);
-    };
-    install(&mut table, tid);
-    if tsync {
-        // The threads checked above, walked on the group's list in place
-        // (Linux seccomp_sync_threads' for_each_thread under siglock:
-        // nothing is allocated)
-        let mut cur = table.first_thread(pid);
-        while let Some(t) = cur {
-            if table.get(t.tid()).is_some_and(|v| other(&v)) {
-                install(&mut table, t.tid());
+
+        if tsync && let Some(group) = cur.cpu_group() {
+            // Walk the group's thread list in place under siglock
+            // (Linux seccomp_sync_threads: nothing allocated).
+            for t in group.threads(&g) {
+                if t.tid() == tid || t.has_flag(crate::task::pf::EXITING) {
+                    continue;
+                }
+                let _ = crate::signal::sig_of(t, &g)
+                    .seccomp_filter
+                    .replace(new_filter.clone());
+                if nnp {
+                    t.set_no_new_privs();
+                }
+                t.seccomp_mode
+                    .store(SECCOMP_MODE_FILTER, core::sync::atomic::Ordering::Release);
             }
-            cur = table.next_thread(pid, &t);
         }
+
+        drop(g);
+        drop(rcu);
+        return Ok(0);
     }
-    Ok(0)
 }
 
 /// Whether the u32 action at `uaction` is one a filter may return
@@ -214,11 +222,7 @@ fn get_action_avail(uaction: UserPtr<u32>) -> KernelResult<()> {
 ///
 /// Returns the current seccomp mode.
 pub fn prctl_get_seccomp() -> i64 {
-    let table = TASKLIST.read();
-    match table.view(&crate::task::current::current()) {
-        Some(task) => i64::from(task.task.seccomp_mode()),
-        None => i64::from(SECCOMP_MODE_DISABLED),
-    }
+    i64::from(crate::task::current::current().seccomp_mode())
 }
 
 /// prctl(PR_SET_SECCOMP) handler

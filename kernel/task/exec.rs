@@ -1058,7 +1058,7 @@ fn read_exec_privs(
 fn exec_creds(file: &File, unsafe_share: bool) -> KernelResult<ExecCreds> {
     let old = crate::task::current_cred();
     let me = current();
-    let no_new_privs = TASKLIST.read().view(&me).is_some_and(|t| t.no_new_privs());
+    let no_new_privs = me.no_new_privs();
     let ns = crate::ns::current_user_ns();
 
     let mut new = old.clone();
@@ -1870,9 +1870,9 @@ pub fn exec_replace_image(
             // dangerous personality flags on set-id/cap-gaining exec,
             // and clear pdeath_signal on secure exec or cred raise
             task.exit_signal = crate::signal::ExitSignal::SIGCHLD;
-            task.personality &= !ident.per_clear;
+            me.clear_personality(ident.per_clear);
             if ident.secure || ident.creds_raised {
-                task.pdeath_signal = None;
+                me.set_pdeath_signal(None);
             }
             // The mm and name change as one under task_lock (Linux
             // exec_mmap, __set_task_comm): a reader sees both or neither

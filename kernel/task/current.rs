@@ -91,6 +91,28 @@ impl Cur {
         unsafe { self.task.comm() }
     }
 
+    /// Its SysV semaphore undo list (Linux current->sysvsem.undo_list)
+    pub fn sysvsem(&self) -> Option<Arc<crate::ipc::sem::SemUndoList>> {
+        // SAFETY: the task itself
+        unsafe { self.task.sysvsem() }.clone()
+    }
+
+    /// Read this task's private fields (`clear_child_tid`, `set_child_tid`,
+    /// `tsc_mode`) without any lock.
+    pub fn with_private<R>(&self, f: impl FnOnce(&crate::task::TaskPrivate) -> R) -> R {
+        // SAFETY: `self` is `Cur` (`!Send`), proving `self.task` is the
+        // running task on this CPU; no interrupt handler touches `private`.
+        unsafe { self.task.private.with(f) }
+    }
+
+    /// Mutate this task's private fields (`clear_child_tid`, `set_child_tid`,
+    /// `tsc_mode`) without any lock.
+    pub fn with_private_mut<R>(&self, f: impl FnOnce(&mut crate::task::TaskPrivate) -> R) -> R {
+        // SAFETY: `self` is `Cur` (`!Send`), proving `self.task` is the
+        // running task on this CPU; no interrupt handler touches `private`.
+        unsafe { self.task.private.with_mut(f) }
+    }
+
     /// `t` is the running task (Linux `p == current`)
     pub fn is(&self, t: &Task) -> bool {
         core::ptr::eq(self.task, t)
@@ -252,15 +274,10 @@ pub fn task_count() -> usize {
 ///
 /// Default is 0 (PER_LINUX).
 pub fn get_current_personality() -> u32 {
-    let table = TASKLIST.read();
-    table.view(&current()).map_or(0, |t| t.personality)
+    current().personality()
 }
 
 /// Set the current task's personality value
 pub fn set_current_personality(personality: u32) {
-    let me = current();
-    let mut table = TASKLIST.write();
-    if let Some(mut task) = table.view_mut(&me) {
-        task.personality = personality;
-    }
+    current().set_personality(personality);
 }

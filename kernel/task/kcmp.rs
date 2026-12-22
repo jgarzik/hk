@@ -110,6 +110,7 @@ fn lock_key(t: &Task, kcmp_type: i32) -> Option<u64> {
         KCMP_VM => ptr_key(a.mm().map(|m| m.arc())),
         KCMP_FILES => ptr_key(a.files()),
         KCMP_FS => ptr_key(a.fs()),
+        KCMP_SYSVSEM => ptr_key(a.sysvsem()),
         _ => ptr_key(a.io_context()),
     }
 }
@@ -176,17 +177,13 @@ pub fn sys_kcmp(pid1: i32, pid2: i32, kcmp_type: i32, idx1: u64, idx2: u64) -> K
         let b = (first.pid != second.pid).then(|| ExecUpdateRead::lock(second));
         (a, b)
     };
-    // The signal handlers and undo lists, read under TASKLIST with the
-    // locks held
-    let (sigs, sems) = {
+    // Signal handlers (and liveness check) under TASKLIST
+    let sigs = {
         let table = TASKLIST.read();
         let (Some(a), Some(b)) = (table.get(t1.tid()), table.get(t2.tid())) else {
             return Err(KernelError::NoProcess);
         };
-        (
-            (arc_key(&a.sighand()), arc_key(&b.sighand())),
-            (arc_key(&a.sysvsem), arc_key(&b.sysvsem)),
-        )
+        (arc_key(&a.sighand()), arc_key(&b.sighand()))
     };
     // Linux: ptrace_may_access(PTRACE_MODE_READ_REALCREDS) on both
     if !crate::task::ptrace::may_access_task(&t1, false)
@@ -205,9 +202,8 @@ pub fn sys_kcmp(pid1: i32, pid2: i32, kcmp_type: i32, idx1: u64, idx2: u64) -> K
         }
 
         KCMP_SIGHAND => Ok(compare_key(sigs.0, sigs.1, KCMP_SIGHAND)),
-        KCMP_SYSVSEM => Ok(compare_key(sems.0, sems.1, KCMP_SYSVSEM)),
 
-        KCMP_VM | KCMP_FILES | KCMP_FS | KCMP_IO => Ok(compare_key(
+        KCMP_VM | KCMP_FILES | KCMP_FS | KCMP_IO | KCMP_SYSVSEM => Ok(compare_key(
             lock_key(&t1, kcmp_type),
             lock_key(&t2, kcmp_type),
             kcmp_type,

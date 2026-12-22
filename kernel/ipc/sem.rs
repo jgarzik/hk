@@ -1383,33 +1383,22 @@ fn find_alloc_undo(
 }
 
 // =============================================================================
-// Task SemUndo accessors - uses Task.sysvsem field directly via TASKLIST
+// Task SemUndo accessors - Task.sysvsem OwnCell under alloc_lock
 // =============================================================================
 
-use crate::task::tasklist::TASKLIST;
-
-/// Task `t`'s undo list, created if it has none (Linux get_undo_list):
-/// allocated before TASKLIST, which is checked again
-pub fn get_or_create_undo_list(t: &Task) -> Result<Arc<SemUndoList>, KernelError> {
-    if let Some(ul) = get_undo_list(t) {
+/// Current task's undo list, created if it has none (Linux get_undo_list):
+/// fast path reads lock-free through `&Cur`; slow path allocates before
+/// taking `alloc_lock`.
+pub fn get_or_create_undo_list(
+    me: &crate::task::current::Cur,
+) -> Result<Arc<SemUndoList>, KernelError> {
+    if let Some(ul) = me.sysvsem() {
         return Ok(ul);
     }
     let new = try_arc(SemUndoList::new())?;
-    let mut table = TASKLIST.write();
-    let Some(mut task) = table.view_mut(t) else {
-        // Task not found - shouldn't happen but return a new list
-        return Ok(new);
-    };
-    if let Some(ul) = task.sysvsem() {
-        return Ok(ul.clone());
-    }
-    task.set_sysvsem(new.clone());
+    let old = me.task_lock().set_sysvsem(Some(new.clone()));
+    drop(old);
     Ok(new)
-}
-
-/// Task `t`'s undo list, if it has one
-pub fn get_undo_list(t: &Task) -> Option<Arc<SemUndoList>> {
-    TASKLIST.read().view(t)?.sysvsem().cloned()
 }
 
 /// Clone semaphore undo list for a new task
@@ -1417,18 +1406,15 @@ pub fn get_undo_list(t: &Task) -> Option<Arc<SemUndoList>> {
 /// If `share` is true (CLONE_SYSVSEM set), the child shares the parent's
 /// list (Linux copy_semundo: refcount_inc). Otherwise, child starts with
 /// None (lazy allocation on first SEM_UNDO operation).
-pub fn clone_task_semundo(parent: &Task, child: &Task, share: bool) {
+pub fn clone_task_semundo(parent: &crate::task::current::Cur, child: &Task, share: bool) {
     if share {
-        // CLONE_SYSVSEM: share the same undo list
-        let parent_undo = get_undo_list(parent);
-        if let Some(undo) = parent_undo {
-            let mut table = TASKLIST.write();
-            if let Some(mut child) = table.view_mut(child) {
-                undo.refcnt.fetch_add(1, Ordering::Relaxed);
-                child.set_sysvsem(undo);
-            }
+        // CLONE_SYSVSEM: share the same undo list (parent's list was
+        // created before the child in copy_process; child has not started)
+        if let Some(undo) = parent.sysvsem() {
+            undo.refcnt.fetch_add(1, Ordering::Relaxed);
+            let old = child.task_lock().set_sysvsem(Some(undo));
+            drop(old);
         }
-        // The parent's list was made before the child (do_clone)
     }
     // Without CLONE_SYSVSEM: child starts with no undo list
     // It will be created lazily if the child uses SEM_UNDO
@@ -1439,10 +1425,7 @@ pub fn clone_task_semundo(parent: &Task, child: &Task, share: bool) {
 /// lets go: one undo structure at a time, each looked up again under
 /// its array's lock and taken off both lists there
 pub fn exit_sem(t: &Task) {
-    let ulp = {
-        let mut table = TASKLIST.write();
-        table.view_mut(t).and_then(|mut t| t.take_sysvsem())
-    };
+    let ulp = t.task_lock().set_sysvsem(None);
     let Some(ulp) = ulp else {
         return;
     };

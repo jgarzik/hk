@@ -166,22 +166,19 @@ pub const MAX_ERRNO: u32 = 4095;
 // Task Exit Cleanup
 // =============================================================================
 
-use crate::task::tasklist::TASKLIST;
-
 /// Clean up task `t`'s seccomp state when it exits
 ///
-/// This releases the seccomp filter reference early (rather than waiting
-/// for the Task to be reaped). This follows the pattern used by other
-/// subsystems like namespaces and signal handling.
+/// Releases the seccomp filter reference early under `sighand->siglock`
+/// (rather than waiting for the Task to be reaped), dropping the filter
+/// after releasing the lock.
 pub fn exit_seccomp(t: &crate::task::Task) {
-    // The filter is released after TASKLIST
+    // The filter is released after siglock
     let _old = {
-        let mut table = TASKLIST.write();
-        table.view_mut(t).and_then(|mut task| {
-            task.task
-                .seccomp_mode
-                .store(SECCOMP_MODE_DISABLED, core::sync::atomic::Ordering::Relaxed);
-            task.take_seccomp_filter()
+        let rcu = crate::sync::rcu::read_lock();
+        crate::signal::lock_task_sighand(t, &rcu).and_then(|g| {
+            t.seccomp_mode
+                .store(SECCOMP_MODE_DISABLED, core::sync::atomic::Ordering::Release);
+            crate::signal::sig_of(t, &g).seccomp_filter.take()
         })
     };
 }

@@ -572,7 +572,7 @@ fn waitid_try_collect(
 /// Returns the caller's thread ID.
 pub fn sys_set_tid_address(tidptr: UserPtr<i32>) -> i64 {
     let me = super::current::current();
-    crate::task::set_clear_child_tid(&me, tidptr.addr());
+    me.with_private_mut(|p| p.clear_child_tid = tidptr.addr());
     me.tid() as i64
 }
 

@@ -109,9 +109,12 @@ fn secure_computing_in(regs: &crate::arch::UserFrame, nr: u64, recheck: bool) ->
     if mode == SECCOMP_MODE_DISABLED {
         return None;
     }
-    let filter = {
-        let table = crate::task::tasklist::TASKLIST.read();
-        table.view(&me)?.seccomp_filter().cloned()
+    let filter = if mode == SECCOMP_MODE_FILTER {
+        let rcu = crate::sync::rcu::read_lock();
+        let g = crate::signal::lock_task_sighand(&me, &rcu)?;
+        crate::signal::sig_of(&me, &g).seccomp_filter.clone()
+    } else {
+        None
     };
     match check_syscall(mode, filter.as_ref(), nr, regs.ip(), regs.syscall_args()) {
         Verdict::Allow => None,

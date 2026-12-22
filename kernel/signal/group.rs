@@ -135,10 +135,10 @@ pub struct SignalStruct {
         SigHand,
     >,
     /// PR_SET_CHILD_SUBREAPER (Linux signal->is_child_subreaper): the
-    /// process adopts its descendants' orphans; set by any thread,
-    /// under TASKLIST's write lock, read under its read lock by the
-    /// reparenting it decides (find_reaper). Not inherited by fork.
-    subreaper: crate::task::TableCell<bool>,
+    /// process adopts its descendants' orphans; set by any thread via
+    /// atomic store, read lock-free by `PR_GET_CHILD_SUBREAPER` and
+    /// `find_reaper`. Not inherited by fork.
+    subreaper: AtomicBool,
     /// The group is a pid namespace's init and takes no signal whose
     /// action is SIG_DFL from its namespace (Linux SIGNAL_UNKILLABLE):
     /// set before the group is visible, cleared once and for good when
@@ -336,7 +336,7 @@ impl SignalStruct {
             threads: crate::sync::LockedByBoth::new(crate::util::list::OwnedList::new()),
             jobctl: crate::sync::InstanceCell::new(stop::GroupStop::new()),
             ignored_timers: crate::sync::InstanceCell::new(crate::util::list::OwnedList::new()),
-            subreaper: crate::task::TableCell::new(false),
+            subreaper: AtomicBool::new(false),
             unkillable: AtomicBool::new(false),
             ctty: Spinlock::new(crate::tty::jobctrl::Ctty::new()),
             oom_score_adj: core::sync::atomic::AtomicU32::new(0),
@@ -485,15 +485,14 @@ impl SignalStruct {
             .store(GROUP_EXIT | u64::from(code as u32), Ordering::Release);
     }
 
-    /// The process is a child subreaper (TASKLIST held)
-    pub fn subreaper(&self, table: &crate::task::tasklist::GlobalTaskTable) -> bool {
-        *self.subreaper.access(table)
+    /// The process is a child subreaper (lock-free)
+    pub fn subreaper(&self) -> bool {
+        self.subreaper.load(Ordering::Acquire)
     }
 
-    /// Make the process a child subreaper or not (TASKLIST held for
-    /// writing; Linux PR_SET_CHILD_SUBREAPER)
-    pub fn set_subreaper(&self, table: &mut crate::task::tasklist::GlobalTaskTable, on: bool) {
-        *self.subreaper.access_mut(table) = on;
+    /// Make the process a child subreaper or not (Linux PR_SET_CHILD_SUBREAPER)
+    pub fn set_subreaper(&self, on: bool) {
+        self.subreaper.store(on, Ordering::Release);
     }
 
     /// A thread leaving the group takes its CPU time here (Linux

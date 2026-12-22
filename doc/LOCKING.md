@@ -666,15 +666,20 @@ Global subsystem locks (TASKLIST, fd table `Files`)  ← NOT IRQ-safe;
     read before it, as Linux get_unused_fd_flags; kcmp takes a table
     out under the task's alloc_lock and locks it after dropping that);
     no user memory is accessed under any of them. A task's signal
-    handlers and signal state, robust-list head and TLS base are
-    fields of its `Task` read or changed under TASKLIST; its mm, fd
-    table, fs context, namespaces, name, memory policy and I/O context
-    under its alloc_lock (3.1.1); under them only leaves:
+    handlers and signal state live under `SigHand.siglock` (with
+    `seccomp_filter`), its `mm`, fd table, fs context, namespaces,
+    name, memory policy, I/O context and SysV semaphore undo list
+    under its `alloc_lock` (3.1.1), its strictly private `clear_child_tid`,
+    `set_child_tid` and `tsc_mode` in `CurrentCell` (no lock), its
+    robust-list head, personality, `no_new_privs`, `pdeath_signal`,
+    `timer_slack_ns`, `thp_disable`, TLS base and `seccomp_mode` in
+    lock-free atomics, and x86-64 `iopl_emul` in `arch::ThreadStruct`;
+    under TASKLIST and `alloc_lock` only leaves:
     FsStruct.seq (SeqLock leaf, taken under TASKLIST in exec's
     `check_unsafe_fs` with no alloc_lock held, and elsewhere with no
     task lock held);
-    SigHand.siglock (its owned state: Task.sig, SignalStruct.jobctl
-    and shared, and its action table); SignalStruct.rlim (IrqSpinlock leaf;
+    SigHand.siglock (its owned state: Task.sig including seccomp_filter,
+    SignalStruct.jobctl and shared, and its action table); SignalStruct.rlim (IrqSpinlock leaf;
     setrlimit/prlimit64 read the old limit, decide (with the
     lock-free capable()) and store in one hold, as Linux do_prlimit
     under task_lock); UCOUNTS (IrqSpinlock leaf, 3.1.1 Per-user
@@ -1640,32 +1645,43 @@ TASKLIST read hold and send to each process in place (Linux
 __kill_pgrp_info, send_sigio under tasklist_lock), allocating nothing
 but each signal's queue entry.
 
-A `Task` has six kinds of fields: fixed at creation (`tid`, `pid`,
-`pid_ns`, `kind`, `kstack_top`); hot atomics written by the task itself (or its
-creator before it first runs) or under TASKLIST, and read lock-free
-by anyone (`flags` = Linux PF_*, `thread_flags` = TIF_*, `cpu`,
-`start_time`, `seccomp_mode`, `tls`, utime/stime
-and the other counters; utime/stime are tick samples, added (a load
-and a store) only by the tick of the CPU running the task, interrupts
-off (3.5); `prev_cputime`, in the
-task and in its SignalStruct, is an IrqSpinlock leaf (Linux
-prev_cputime.lock) held only by `cputime_adjust` (times, getrusage,
-wait's rusage, /proc/<pid>/stat), under TASKLIST or not); `cred` (below); the
-alloc_lock fields; the RCU-read relations (`real_parent`, `ptracer`,
-`pgrp`, `session`: written under TASKLIST's write lock, read under it or an
-RCU read guard, above); and
-the rest, `TaskInner`, in a `TableCell` (`sync::LockedBy` owned by
-`GlobalTaskTable`): a borrow of the locked table is the key, `&table`
-reads it and `&mut table` writes it, checked by the compiler (the
-table is a `UniqueOwner`: TASKLIST holds the only one). The `Pid`
-process-group and session lists are owned the same way. A `TaskRef` cloned out of the table keeps the task alive but
-reads only its fixed and atomic fields without the lock. A helper
-given a task (`&Task`: the signal, seccomp, rlimit, ptrace, sched,
-SysV undo, robust-list and child-tid helpers) reads
-or writes its `TaskInner` through `GlobalTaskTable::view` /
-`view_mut`, which return None once the task is off the list (reaped:
-its `tasks_link`, changed only under the write lock, is unlinked); a
-tid is looked up only at the syscall boundary.
+A `Task` has eight kinds of fields: fixed at creation (`tid`, `pid`,
+`pid_ns`, `kind`, `kstack_top`); hot atomics and lock-free task
+settings written by the task itself (or its creator before it first
+runs, or a sibling under siglock) and read lock-free by anyone
+(`flags` = Linux PF_*, `thread_flags` = TIF_*, `cpu`, `start_time`,
+`seccomp_mode`, `tls`, `gsbase`, `robust_list`, `personality`,
+`no_new_privs`, `pdeath_signal`, `timer_slack_ns`, `thp_disable`,
+utime/stime and the other counters; utime/stime are tick samples,
+added (a load and a store) only by the tick of the CPU running the
+task, interrupts off (3.5); `prev_cputime`, in the task and in its
+SignalStruct, is an IrqSpinlock leaf (Linux prev_cputime.lock) held
+only by `cputime_adjust` (times, getrusage, wait's rusage,
+/proc/<pid>/stat), under TASKLIST or not); strictly task-private state
+(`Task.private`: `CurrentCell<TaskPrivate>` holding `clear_child_tid`,
+`set_child_tid`, and `tsc_mode`, written/read only through `&Cur` on
+the running task with an atomic re-entrancy guard, or via `&mut Task`
+at fork before sharing, zero locks); arch thread state (`Task.thread`:
+`arch::ThreadStruct` — x86-64 emulated `iopl_emul` atomic, arm64 lazy
+user FP/SIMD state); `cred` (below); the `alloc_lock` fields (`mm`,
+`files`, `fs`, `nsproxy`, `comm`, `mempolicy`, `io_context`,
+`sysvsem`); the `siglock` fields (`Task.sig`: signal state and
+`seccomp_filter` under the `siglock` of `Task.sighand`); the RCU-read
+relations (`real_parent`, `ptracer`, `pgrp`, `session`: written under
+TASKLIST's write lock, read under it or an RCU read guard, above); and
+the rest, `TaskInner` (exit state, `pgd`, parent/child tree, ptrace
+options/message/cred, `user_ns`, `pids_linked`), in a `TableCell`
+(`sync::LockedBy` owned by `GlobalTaskTable`): a borrow of the locked
+table is the key, `&table` reads it and `&mut table` writes it,
+checked by the compiler (the table is a `UniqueOwner`: TASKLIST holds
+the only one). The `Pid` process-group and session lists are owned the
+same way. A `TaskRef` cloned out of the table keeps the task alive and
+reads its fixed and atomic fields without any lock. A helper given a
+task (`&Task`: exit, wait, ptrace, pgrp) reads or writes its
+`TaskInner` through `GlobalTaskTable::view` / `view_mut`, which return
+None once the task is off the list (reaped: its `tasks_link`, changed
+only under the write lock, is unlinked); a tid is looked up only at
+the syscall boundary.
 
 **Task lifetime** (Linux rcu_users, put_task_struct_rcu_user,
 delayed_put_task_struct): the task list's reference (`tasks`, one per
@@ -1685,21 +1701,23 @@ takes only spin leaves (PIDMAP_LOCK, `UCOUNTS`, the key registry,
 `DELAYED_FPUT` through `fput`).
 
 **alloc_lock fields** (Linux task_lock(p), `p->alloc_lock`): `mm`,
-`files`, `fs`, `nsproxy`, `comm`, `mempolicy`, `io_context`.
+`files`, `fs`, `nsproxy`, `comm`, `mempolicy`, `io_context`, `sysvsem`.
 `Task.alloc_lock` is a spin Mutex (thread context only, not IRQ-safe,
 one lockdep class for every task; never two tasks' at once). Owner
 rule (`OwnCell`): only the task itself changes them (or its creator
-before it first runs: fork attaches the child's fs, files, nsproxy
-and I/O context after inserting it), always under its alloc_lock; the
-task reads its own lock-free (`current().mm()`, `files()`, `fs()`,
-`nsproxy()`, `comm()`; Linux current->mm etc.; fork's `fork_fs`,
-`fork_task_fd` and `fork_nsproxy` read the parent's, which is current,
-this way, as Linux copy_fs, copy_files and copy_namespaces read
-current->fs etc.); others read them under the lock
+before it first runs: fork attaches the child's fs, files, nsproxy,
+I/O context and SysV semaphore undo list after inserting it), always
+under its alloc_lock; the task reads its own lock-free
+(`current().mm()`, `files()`, `fs()`, `nsproxy()`, `comm()`,
+`sysvsem()`; Linux current->mm etc.; fork's `fork_fs`, `fork_task_fd`,
+`fork_nsproxy`, and `clone_task_semundo` read the parent's, which is
+current, this way, as Linux copy_fs, copy_files, copy_namespaces and
+copy_semundo read current->fs etc.); others read them under the lock
 (`Task::task_lock()` on a `TaskRef` the caller holds: a pid lookup
-takes TASKLIST only to find the task; procfs, kcmp, acct, ptrace
-access checks, and the `&Task` helpers `get_task_mm`, `get_task_fd`,
-`get_task_fs`, `get_task_ns`, `get_task_io_context`).
+takes TASKLIST only to find the task; procfs, kcmp including
+`KCMP_SYSVSEM`, acct, ptrace access checks, and the `&Task` helpers
+`get_task_mm`, `get_task_fd`, `get_task_fs`, `get_task_ns`,
+`get_task_io_context`).
 `io_context` is the exception: ioprio_set installs one in another
 task, so it is read under the lock only, by its own task too (fork's
 `fork_io`). Exec swaps the mm and comm in
@@ -1716,16 +1734,17 @@ for the task, an RCU read guard for others.
 1. **TASKLIST is NOT IRQ-safe** - Never acquire from interrupt handlers
 2. **IrqSpinlock → TASKLIST is safe** - IRQs disabled prevents ISR from running
 3. **The tick reads no TASKLIST** - wakeups and timers use `Task` fields only
-4. **Nothing is released under TASKLIST or an alloc_lock** - a task's
-   shared resources (`files`, `fs`, `nsproxy`, `io_context`, `mm`
-   under alloc_lock; `sighand`, `seccomp_filter`, a reaped
-   `Task` under TASKLIST) are `take()`n or `replace()`d under the lock
-   and dropped after it: their last reference can close sockets (TCP
-   release may sleep in SO_LINGER: sleeping under a spin lock) or tear
-   down a network namespace (RTNL, a sleeping lock). A reaped task's list
-   reference and a replaced group or session `Pid` reference are
-   queued under the lock (`kfree_rcu`, `put_rcu`: no release there)
-   and dropped in `rcuc/N` a grace period later (task lifetime).
+4. **Nothing is released under TASKLIST, `alloc_lock`, or `siglock`** -
+   a task's shared resources (`files`, `fs`, `nsproxy`, `io_context`,
+   `sysvsem`, `mm` under `alloc_lock`; `seccomp_filter` under `siglock`;
+   `sighand` and a reaped `Task` under `TASKLIST`) are `take()`n or
+   `replace()`d under the lock and dropped after it: their last
+   reference can close sockets (TCP release may sleep in SO_LINGER:
+   sleeping under a spin lock) or tear down a network namespace (RTNL,
+   a sleeping lock). A reaped task's list reference and a replaced
+   group or session `Pid` reference are queued under the lock
+   (`kfree_rcu`, `put_rcu`: no release there) and dropped in `rcuc/N`
+   a grace period later (task lifetime).
 5. **PF_EXITING** - `exit_current` sets `pf::EXITING` in `Task.flags`
    before releasing anything; release paths read
    it lock-free via `current_exiting()` (TCP close skips its SO_LINGER
@@ -1781,9 +1800,8 @@ Following Linux's `kernel/cred.c` pattern (see `include/linux/cred.h`):
 **Credential APIs (like Linux):**
 - `prepare_creds()` - Clone current credentials, return mutable copy
 - `commit_creds(new)` - publish `Task.cred` under no lock (clearing
-  the dumpable bit on the mm and, under TASKLIST's write lock, the
-  `pdeath_signal` first when the ids change); the old `Arc<Cred>` goes
-  through `put_rcu`
+  the dumpable bit on the mm and `Task.pdeath_signal` atomically first
+  when the ids change); the old `Arc<Cred>` goes through `put_rcu`
 - `copy_creds(flags, parent)` - For fork/clone: share Arc (CLONE_THREAD) or deep copy
 
 #### Exec vs. Credential Checks (Linux cred_guard_mutex, exec_update_lock)
@@ -1799,7 +1817,7 @@ taken, except `cred_guard` around `exec_update`):
   place; an error return drops it with nothing changed. PTRACE_ATTACH /
   PTRACE_SEIZE hold the target's around the access decision and the
   attach; seccomp TSYNC holds the caller's group's around syncing the
-  other threads' filters (TASKLIST written inside). These take it
+  other threads' filters (under `SigHand.siglock`, no TASKLIST). These take it
   interruptibly (Linux mutex_lock_interruptible,
   ERESTARTNOINTR): a sibling waiting for it while the holder's exec
   waits in de_thread for that sibling to die is woken by the SIGKILL.
@@ -1866,18 +1884,17 @@ from `Task.se`.
 
 ### 3.1.2 Comparison with Linux task_struct Locking
 
-| Linux Lock | Purpose | hk Equivalent |
-|------------|---------|---------------|
-| `alloc_lock` (task_lock) | mm, files, fs, nsproxy, comm, mempolicy, io_context | `Task.alloc_lock` (spin Mutex, per task) |
-| `pi_lock` | Wakeups, state | `Task.pi_lock` (IrqSpinlock, per task; 3.1) |
-| `sighand->siglock` | Signal state, handlers | `SigHand.siglock` with the per-task state it owns (`Task.sig`), `SignalStruct.jobctl` (group stop state) and `SignalStruct.shared` (owned too), `SignalStruct.ignored_timers`, the action table (the siglock's own data; 3.7) |
-| `tasklist_lock` | Task list, parent/child, ptrace links | `TASKLIST` (global spin RwLock) |
+| Linux Lock / Ownership | Purpose | hk Equivalent |
+|------------------------|---------|---------------|
+| `alloc_lock` (`task_lock`) | `mm`, `files`, `fs`, `nsproxy`, `comm`, `mempolicy`, `io_context`, `sysvsem` | `Task.alloc_lock` (spin Mutex, per task) with `OwnCell` (owner reads lock-free, except `io_context`) |
+| `pi_lock` | Wakeups, scheduling state, policy/priority changes | `Task.pi_lock` (IrqSpinlock, per task; 3.1) |
+| `sighand->siglock` | Signal state, handlers, `seccomp.filter` & TSYNC | `SigHand.siglock` with `Task.sig` (signal state + `seccomp_filter`), `SignalStruct.jobctl`, `SignalStruct.shared`, `SignalStruct.ignored_timers`, and the action table (3.7); `Task.seccomp_mode` is an atomic written under `siglock` and read lock-free at syscall entry and `/proc/<pid>/status` |
+| Task-private (`current`-only, no lock) | `clear_child_tid`, `set_child_tid`, `tsc_mode` | `Task.private` (`CurrentCell<TaskPrivate>`): writable and readable only through `&Cur` (with an atomic re-entrancy guard) or via `&mut Task` at fork before sharing |
+| Per-task lock-free atomics | `robust_list`, `personality`, `no_new_privs`, `pdeath_signal`, `timer_slack_ns`, `thp_disable`, `SignalStruct.subreaper` | Atomic fields on `Task` / `SignalStruct` (`Acquire`/`Release`): lock-free for both local writes and remote reads (`get_robust_list`, `forget_original_parent`, `find_reaper`, exec, `/proc/<pid>/status`) |
+| `thread_struct` (arch-private) | x86-64 `iopl_emul`; arm64 user FP/SIMD state | `Task.thread` (`arch::ThreadStruct`): x86-64 `iopl_emul: AtomicU8` (inherited in `dup_thread`, no TASKLIST); arm64 lazy FP/SIMD state |
+| `tasklist_lock` | Task list, parent/child, ptrace links, `exit_state`, `pgd` | `TASKLIST` (global spin RwLock) |
 | RCU (`real_parent`, `parent` (ptrace_parent), `signal->pids[]`, pid hash, `pid->tasks[PIDTYPE_PID]`, `pid->tasks[PIDTYPE_PGID/SID]`, the task list, task and pid lifetime) | Lockless parent, tracer, group and session reads; task lookup by pid | `Task.real_parent`, `Task.ptracer` (`RcuPtr`), `SignalStruct.pgrp`/`session` (`RcuLockedArc`), the pid hash chains (`find_pid_ns`), `Pid.task` (`RcuPtr`), `Pid.pgrp`/`session` (`RcuHListBare`), the list's task reference through `kfree_rcu`, a dropped `Pid` link and the hash's reference through `put_rcu` |
-| RCU (`cred`, put_cred_rcu) | Credentials | `Task.cred` (`TaskCred`): lock-free for the task, an RCU read guard for others, the old set through `put_rcu` |
-
-Remaining differences: the `task_struct` fields Linux leaves to the
-task itself or to siglock (scheduling policy, prctl state, robust
-list, seccomp filter) are `TaskInner` fields under TASKLIST.
+| RCU (`cred`, `put_cred_rcu`) | Credentials | `Task.cred` (`TaskCred`): lock-free for the task, an RCU read guard for others, the old set through `put_rcu` |
 
 ### 3.1.3 Task State Invariants
 
@@ -5261,7 +5278,7 @@ state patterns.
 | `SigHand.siglock` | `Spinlock<Box<[SigAction]>>` (its data the action table), thread context only (not IRQ-safe), one lockdep class (`new_siglock`); held through a `SigGuard` (`sync::InstanceGuard`), the proof siglock-owned cells check against their owner table | Linux sighand->siglock: held with TASKLIST's write lock while a task stops naming the table (`SigHand::leave`: exec, release) and while a thread list of a group whose threads name it changes (`SignalStruct.threads`); held across a send, from its prepare to its last wakeup (`send_task_in`, `send_timer_sigqueue`; Linux send_signal_locked), across do_signal_stop's thread walk, and around a group kill's (`zap_group`: exit_group, de_thread). Never two at once (one lockdep class): a stop notice to a parent is sent after the stopping thread's is dropped. Not IRQ-safe as in Linux PREEMPT_RT: hk sends no signal from an interrupt handler (rule 1, `check_send_context`); a hardirq sender would make it an IrqSpinlock (Linux irqsave). Owns `Task.sig` (each task's, of the tasks naming the table). Owns `SignalStruct.jobctl` and `shared` of the group whose threads name it. Its data is the action table. Order: TASKLIST → `siglock`. |
 | `SignalStruct.threads` | `sync::LockedByBoth<OwnedList<ThreadNode>, GlobalTaskTable, SigHand>` | The group's threads (Linux signal->thread_head): changed under TASKLIST's write lock and the siglock of the table every thread names (the cell's owner, checked at run time: set when the group gets its first task, moved by exec's unshare under the old siglock), walked under either: `GlobalTaskTable::threads` (TASKLIST), `SignalStruct::threads` (a `SigGuard`: complete_signal's thread choice, `zap_threads`, `stop::prepare`, do_signal_stop). A task joins in the section that gives it its group (`install_fork_signal`, `init_task_signal`) and leaves at release (`unhash`, with its sighand clear, under one siglock hold). CLONE_THREAD requires CLONE_SIGHAND (EINVAL), so a group's threads share one table |
 | `SigHand.users` | `TableCell<u32>` (TASKLIST) | Tasks whose `Task.sighand` it is, changed with that field (Linux sighand->count): exec copies a table with more than one (unshare_sighand) |
-| `Task.sig` | `sync::InstanceCell<TaskSignalState, SigHand>` (per task), owned by the siglock of the table `Task.sighand` names | Blocked mask, private pending set, altstack; a ptrace stop: `jobctl` (TRACED, PTRACE_FROZEN, LISTENING), `ptrace_code`, `last_siginfo` (3.1.3) (Linux task->blocked, ->pending, ->jobctl, ->exit_code, ->last_siginfo: no lock of their own, under the siglock of the table the task names). Borrowed (`signal::sig_of`) under a `SigGuard` of that table, checked at run time: `lock_task_sighand` (RCU, retry) or, under TASKLIST, `lock_sighand_in`. The owner is set where the task first names a table (`install_fork_signal`, `init_task_signal`: the state was built unseen) and moves with `Task.sighand` (exec's unshare, TASKLIST write + the old siglock: Linux unshare_sighand), so a holder of the old table that found the task through it never shares the state with a holder of the new one; after release (no table) it is unreachable, as Linux's (lock_task_sighand fails). A kernel thread has no table: its state is never reached |
+| `Task.sig` | `sync::InstanceCell<TaskSignalState, SigHand>` (per task), owned by the siglock of the table `Task.sighand` names | Blocked mask, private pending set, altstack, `seccomp_filter`; a ptrace stop: `jobctl` (TRACED, PTRACE_FROZEN, LISTENING), `ptrace_code`, `last_siginfo` (3.1.3) (Linux task->blocked, ->pending, ->jobctl, ->exit_code, ->last_siginfo, ->seccomp.filter: no lock of their own, under the siglock of the table the task names). Borrowed (`signal::sig_of`) under a `SigGuard` of that table, checked at run time: `lock_task_sighand` (RCU, retry) or, under TASKLIST, `lock_sighand_in`. Seccomp install, TSYNC (walking `SignalStruct.threads` under the group's siglock), syscall-entry filter lookup, and `exit_seccomp` (dropping the detached filter after unlocking) all use `siglock` with no TASKLIST. The owner is set where the task first names a table (`install_fork_signal`, `init_task_signal`: the state was built unseen) and moves with `Task.sighand` (exec's unshare, TASKLIST write + the old siglock: Linux unshare_sighand), so a holder of the old table that found the task through it never shares the state with a holder of the new one; after release (no table) it is unreachable, as Linux's (lock_task_sighand fails). A kernel thread has no table: its state is never reached |
 | `Task.thread_flags` TIF_SIGPENDING | atomic, recomputed under siglock | Pending-signal flag |
 | `SignalStruct.jobctl` | `sync::InstanceCell<stop::GroupStop, SigHand>`, owned by the siglock of the table the group's threads name (moved with the thread list: `SignalStruct::set_owner`); reached through the group's `SignalStruct` (a task's `cpu_group`, Linux task->signal, fixed for its life) | Job-control state (Linux signal->flags' SIGNAL_STOP_*/SIGNAL_CLD_*, group_stop_count, group_exit_code as the stop's signal: under siglock). A thread's stop bits (`jobctl` STOP_PENDING, STOP_CONSUME, STOPPED, TRAP_STOP, TRAP_NOTIFY, TRAPPING) change in the same hold. Borrowed by: a stop signal's or SIGCONT's send, across its prepare, queue, thread choice and wakeups (Linux prepare_signal/complete_signal); do_signal_stop; a ptrace trap's entry (`ptrace_stop_why`) and do_jobctl_trap; PTRACE_INTERRUPT; `zap_threads`; `exit_participate`; `notify_cld`; the tracer's attach and unlink; a clone's insert (`join_group_stop`); wait (`take_stopped`, `take_continued`, under `lock_sighand_in`); a stop notice's code. A group exit starts under the siglock (`SignalStruct::start_exit`: do_group_exit with its zap, a fatal signal's `group_kill`, the last thread's exit; Linux SIGNAL_GROUP_EXIT under siglock), so a stop signal's or SIGCONT's send, which checks for one before its prepare, is dropped by an exit begun before it and seen by one begun after. The siglock is dropped before any parent is notified (a SIGCHLD send takes the parent's); wakeups under it are allowed. Entries a stop signal or SIGCONT flushes go to the caller's `SigPending`, dropped with no signal lock held (a timer's entry goes back to its timer) |
 | `SignalStruct.shared` | `sync::InstanceCell<GroupPending, SigHand>`, owned as `jobctl` (`SignalStruct::shared`, `signal::group_pending`, Linux t->signal->shared_pending) | Thread-group pending set and curr_target (Linux signal->shared_pending, curr_target), and the forks in progress (`GroupPending.multiprocess`, Linux signal->multiprocess): a fork links its boxed `ForkDelay` node under its siglock at its start (`fork_signals_begin`, with its ERESTARTNOINTR check of the caller's pending signals in the same hold), a send of a `PidType::Pgid` signal records it in every node in the hold that queues it, and the child's attach (`install_fork_signal`, TASKLIST write) unlinks the node under the parent's siglock (Linux copy_process) and, after dropping it, ORs its set into the new group's set under the child's table's siglock; a failed fork unlinks it under its siglock as it returns |
@@ -5269,7 +5286,7 @@ state patterns.
 | `SigPending` list | `Option<Box<SigQueue>>` under the set's lock | Queued siginfo (Linux sigpending.list of struct sigqueue) |
 | `SigHand.siglock` data | `Box<[SigAction]>` (64 entries, `Signal::idx`) inside the siglock (`SigGuard` derefs to it, `signal::action`) | Signal handler table (Linux sighand->action under siglock): read and written under the siglock; a send reads it in its hold (`sig_ignored`, `fatal`); `SigHand::get_action`, `set_action`, `ign_cgt`, `flush_handlers`, `deep_clone` take the siglock themselves (callers hold none); exec's unshare copies it into the new table under the old siglock (Linux unshare_sighand) |
 | `SignalStruct.rlim` | `IrqSpinlock<[RLimit; N]>` | Resource limits (leaf; nothing allocates under it: a fork allocates its SignalStruct, then copies the limits under the parent's, as Linux copy_signal under task_lock) |
-| `SignalStruct.subreaper` | `TableCell<bool>` (TASKLIST) | PR_SET_CHILD_SUBREAPER (Linux signal->is_child_subreaper): set by any thread under the write lock, read under the read lock by prctl and by the reparenting it decides (`find_reaper`, in `forget_original_parent`'s write section) |
+| `SignalStruct.subreaper` | `AtomicBool`, no lock | PR_SET_CHILD_SUBREAPER (Linux signal->is_child_subreaper): set atomically (`Release`) by any thread via prctl, read lock-free (`Acquire`) by `PR_GET_CHILD_SUBREAPER` and by `find_reaper` during reparenting |
 | `SignalStruct.unkillable` | `AtomicBool`, no lock | A pid namespace's init (Linux SIGNAL_UNKILLABLE): set before the group is visible (fork of a process numbered 1 in its namespace, the global init at boot), cleared once when the kernel forces a SIG_DFL signal on it; read by a send (`Target::protects`), CLONE_PARENT and delivery. A monotonic flag no other state is ordered with |
 
 #### Locking Rules
@@ -5544,7 +5561,7 @@ primitives. It uses a hash bucket design similar to Linux's `futex_queues`.
 | `FUTEX_HASH_TABLE` | `[FutexHashBucket; 256]` | Hash buckets for waiters |
 | `FutexHashBucket.waiters` | `sync::Spinlock<List<FutexQ>>` | Per-bucket waiter list (intrusive; entries pinned on the waiters' stacks) |
 | `FutexHashBucket.waiter_count` | `AtomicU32` | Fast-path check for waiters |
-| `Task.robust_list` | `u64` under TASKLIST | Per-task robust list head |
+| `Task.robust_list` | `AtomicU64` (no lock) | Per-task robust list head (`set_robust_list`, `get_robust_list`, atomic swap-to-0 in `exit_robust_list`) |
 
 #### Why a Plain Spin Lock for Bucket Waiters
 
@@ -7027,7 +7044,7 @@ this is the interrupt-safety invariant:
 |------|----------|------|--------|
 | `TASKLIST` | task/tasklist.rs | `RwLock` | every task (Linux tasklist_lock) |
 | `SigHand.siglock` | signal/mod.rs | `Mutex` | Linux sighand->siglock: `Task.sighand` and thread list changes, sends, thread walks; owns `Task.sig`, `SignalStruct.jobctl`, and `SignalStruct.shared` (after TASKLIST; 3.7) |
-| `Task.alloc_lock` | task/mod.rs | `Mutex` | A task's mm, files, fs, nsproxy, comm, mempolicy, io_context (Linux task_lock; under TASKLIST, over SigHand.siglock) |
+| `Task.alloc_lock` | task/mod.rs | `Mutex` | A task's mm, files, fs, nsproxy, comm, mempolicy, io_context, sysvsem (Linux task_lock; under TASKLIST, over SigHand.siglock) |
 | `FsStruct.seq` | fs/fsstruct.rs | `SeqLock` | Root, cwd, umask (leaf; Linux fs->seq): writers and reference-taking readers lock, RCU walks read root/pwd under its sequence |
 | `MEMBLOCK` | mm/alloc/memblock.rs | `Mutex` | Boot memory map (boot CPU, before SMP) |
 | `PidNamespace.bacct` | task/acct.rs | `Mutex` | A pid namespace's process accounting file (Linux pid_namespace->bacct; leaf, thread context: cloned out, the record written and an old file released with no lock held; an exit walks its namespace and each parent, one lock at a time; taken out at the namespace's zap, after its other tasks are gone) |
