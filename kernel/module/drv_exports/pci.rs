@@ -732,9 +732,9 @@ pub unsafe extern "C" fn hk_pci_irq_vectors_mode(vecs: *const HkPciIrqVectors) -
     }
     // SAFETY: caller contract.
     match unsafe { &*vecs.cast::<PciIrqVectors>() }.mode() {
-        PciIrqMode::Legacy => 0,
-        PciIrqMode::Msi => 1,
-        PciIrqMode::Msix => 2,
+        PciIrqMode::Legacy => HK_PCI_IRQ_MODE_LEGACY,
+        PciIrqMode::Msi => HK_PCI_IRQ_MODE_MSI,
+        PciIrqMode::Msix => HK_PCI_IRQ_MODE_MSIX,
     }
 }
 export_symbol!(hk_pci_irq_vectors_mode);

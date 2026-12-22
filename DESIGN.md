@@ -126,11 +126,14 @@ This hard split serves three purposes:
 
 ### Enforcing the boundary in tree
 
-The versioned `#[repr(C)]` kernel/driver ABI (`kernel/module/drv_abi.rs`,
-`kernel/module/drv_exports/`) and `no_std` driver SDK (`modules/hk_mod/`)
-separate `kernel/` and `modules/`
-into independent Cargo workspaces with zero crate dependency from `modules/`
-on `hk-kernel`. All hardware and on-disk filesystem drivers—block (`brd`,
+The shared zero-dependency `no_std` leaf crate `abi/` (`hk-abi`) is the
+single source of truth for `#[repr(C)]` kernel/module ABI types, plain-old-data
+(`pod`) traits, ELF module descriptors, and all exported `hk_*` symbol
+signatures. Both `kernel/` (verified at compile time in
+`kernel/module/abi_check.rs` and implemented in `kernel/module/*_exports*`)
+and the `no_std` driver SDK (`modules/hk_mod/`) depend on `hk-abi`, keeping
+`kernel/` and `modules/` in independent Cargo workspaces with zero crate
+dependency from `modules/` on `hk-kernel`. All hardware and on-disk filesystem drivers—block (`brd`,
 `virtio_blk`, `nvme`), network (`e1000`, `e1000e`, `r8169`,
 `virtio_net`), virtio (`virtio`, `virtio_pci`), SCSI (`scsi`: midlayer, `sd` and `sg`), ATA (`ata`,
 `ahci`), USB (`usbcore`, `xhci_hcd`, `usb_storage`,

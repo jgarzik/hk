@@ -1,0 +1,7 @@
+# Build configuration for hk-abi (`abi/`)
+#
+# Share the repository's top-level `target/` directory (matching
+# `kernel/.cargo/config.toml`) so `abi/` never leaves an untracked target dir.
+
+[build]
+target-dir = "../target"

@@ -1,18 +1,12 @@
-//! `#[repr(C)]` ABI types shared across the kernel / driver `.ko` boundary.
-//!
-//! `tools/genmodcrc.py` hashes exported kernel symbols from kernel DWARF and
-//! stamps `.ko` modules with matching CRCs by symbol name at build time
-//! (catching stale `.ko` builds against a rebuilt kernel, not declaration drift
-//! between separate files). Keep layouts aligned with `modules/hk_mod/drv_abi.rs`
-//! until unified into a shared leaf ABI crate.
+//! `#[repr(C)]` ABI types and constants shared across the kernel / driver
+//! `.ko` boundary.
 //!
 //! Strictly generic kernel-wide primitives only — zero subsystem-specific
 //! (SCSI, USB, etc.) types live here.
 
 use core::ffi::c_void;
 
-use super::fs_abi::HkFile;
-use crate::block::bdev::{BdevOpen, Medium};
+use crate::fs::HkFile;
 
 // ============================================================================
 // Opaque kernel handles
@@ -285,21 +279,16 @@ pub struct HkInputDev {
 // ============================================================================
 
 /// Workqueue flags (match `task::workqueue::wq_flags`).
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_WQ_MEM_RECLAIM: u32 = 1 << 0;
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_WQ_UNBOUND: u32 = 1 << 1;
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_WQ_HIGHPRI: u32 = 1 << 2;
 
 /// DMA transfer direction (match `hw::dma::DmaDirection`).
 pub const HK_DMA_TO_DEVICE: u32 = 0;
 pub const HK_DMA_FROM_DEVICE: u32 = 1;
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_DMA_BIDIRECTIONAL: u32 = 2;
 
 /// IRQ handler return values (match `irq::IrqReturn`).
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_IRQ_NONE: i32 = 0;
 pub const HK_IRQ_HANDLED: i32 = 1;
 
@@ -311,34 +300,37 @@ pub const HK_BIO_FLUSH: u32 = 2;
 /// blk-mq `queue_rq` return codes (match `block::blk_mq::Queued`).
 pub const HK_MQ_STARTED: i32 = 0;
 pub const HK_MQ_BUSY: i32 = 1;
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_MQ_FAILED: i32 = 2;
 pub const HK_MQ_RESOURCE: i32 = 3;
 
 /// Default NAPI poll weight (match `net::dev::NAPI_POLL_WEIGHT`).
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_NAPI_POLL_WEIGHT: usize = 64;
 
 /// Standard RX skb headroom (match `net::skb::NET_SKB_PAD`).
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_NET_SKB_PAD: usize = 64;
 
 /// Ethtool driver string length (match `net::ethtool::ETH_GSTRING_LEN`).
 pub const HK_ETH_GSTRING_LEN: usize = 32;
 
 /// Console flags (match `console::ConsoleFlags`).
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_CON_ENABLED: u16 = 1 << 0;
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_CON_BOOT: u16 = 1 << 1;
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_CON_PRINTBUFFER: u16 = 1 << 2;
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_CON_CONSDEV: u16 = 1 << 3;
 
 /// PCI wildcard ID (match `hw::pci::driver::PCI_ANY_ID`).
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
 pub const HK_PCI_ANY_ID: u32 = !0;
+
+/// Flags for `hk_pci_alloc_irq_vectors` (match Linux `PCI_IRQ_*`).
+pub const HK_PCI_IRQ_LEGACY: u32 = 1 << 0;
+pub const HK_PCI_IRQ_MSI: u32 = 1 << 1;
+pub const HK_PCI_IRQ_MSIX: u32 = 1 << 2;
+pub const HK_PCI_IRQ_ALL_TYPES: u32 = HK_PCI_IRQ_LEGACY | HK_PCI_IRQ_MSI | HK_PCI_IRQ_MSIX;
+
+/// Selected interrupt mode returned by `hk_pci_irq_vectors_mode`.
+pub const HK_PCI_IRQ_MODE_LEGACY: u32 = 0;
+pub const HK_PCI_IRQ_MODE_MSI: u32 = 1;
+pub const HK_PCI_IRQ_MODE_MSIX: u32 = 2;
 
 /// Capability bitmap selector for `hk_input_builder_set_bit`.
 pub const HK_INPUT_BIT_EV: u32 = 0;
@@ -350,6 +342,69 @@ pub const HK_INPUT_BIT_LED: u32 = 5;
 pub const HK_INPUT_BIT_SND: u32 = 6;
 pub const HK_INPUT_BIT_SW: u32 = 7;
 pub const HK_INPUT_BIT_PROP: u32 = 8;
+
+// ============================================================================
+// Block open/medium/write-cache ABI types
+// ============================================================================
+
+/// The volatile write cache of a disk, if any (Linux `BLK_FEAT_WRITE_CACHE`,
+/// `BLK_FEAT_FUA`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteCache {
+    /// None: what is written is on the medium.
+    Through = 0,
+    /// Written data is safe after a flush.
+    Back = 1,
+    /// The same, and the disk takes writes that bypass it (FUA).
+    BackFua = 2,
+}
+
+impl WriteCache {
+    /// Decode a `WriteCache` discriminant stored atomically as `u8`.
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Through,
+            1 => Self::Back,
+            _ => Self::BackFua,
+        }
+    }
+}
+
+/// What a removable disk has in it now.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Medium {
+    /// Its size in 512-byte sectors.
+    pub sectors: u64,
+    pub cache: WriteCache,
+}
+
+/// Whether the file an ioctl came through may write (Linux `BLK_OPEN_WRITE`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read = 0,
+    Write = 1,
+}
+
+/// What of the disk the file has open (Linux `bdev_is_partition`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extent {
+    Disk = 0,
+    Partition = 1,
+}
+
+/// The open block device an ioctl came through, for a driver that must not
+/// let it do more than the file can.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BdevOpen {
+    pub access: Access,
+    pub extent: Extent,
+}
 
 // ============================================================================
 // Device model & sysfs ops tables
@@ -477,7 +532,7 @@ pub struct HkBinAttrOps {
 }
 
 // ============================================================================
-// PCI, CharDev, GenDisk, TTY ops tables
+// PCI, CharDev, GenDisk, NetDev, TTY, Input, DRM ops tables
 // ============================================================================
 
 /// One PCI device ID match entry (matches `hw::pci::driver::PciDeviceId`).
@@ -490,6 +545,44 @@ pub struct HkPciId {
     pub subdevice: u32,
     pub class: u32,
     pub class_mask: u32,
+}
+
+impl HkPciId {
+    /// Match any PCI device whose class code matches `(class, class_mask)`.
+    pub const fn class(class: u32, class_mask: u32) -> Self {
+        Self {
+            vendor: HK_PCI_ANY_ID,
+            device: HK_PCI_ANY_ID,
+            subvendor: HK_PCI_ANY_ID,
+            subdevice: HK_PCI_ANY_ID,
+            class,
+            class_mask,
+        }
+    }
+
+    /// Match a specific `(vendor, device)` PCI ID pair.
+    pub const fn device(vendor: u16, device: u16) -> Self {
+        Self {
+            vendor: vendor as u32,
+            device: device as u32,
+            subvendor: HK_PCI_ANY_ID,
+            subdevice: HK_PCI_ANY_ID,
+            class: 0,
+            class_mask: 0,
+        }
+    }
+
+    /// Match any PCI device from `vendor`.
+    pub const fn vendor(vendor: u16) -> Self {
+        Self {
+            vendor: vendor as u32,
+            device: HK_PCI_ANY_ID,
+            subvendor: HK_PCI_ANY_ID,
+            subdevice: HK_PCI_ANY_ID,
+            class: 0,
+            class_mask: 0,
+        }
+    }
 }
 
 /// Operations table for a dynamically registered character device.
@@ -564,6 +657,26 @@ pub struct HkQueueLimits {
     pub rotational: bool,
     pub nowait: bool,
     pub _pad: [u8; 2],
+}
+
+impl Default for HkQueueLimits {
+    fn default() -> Self {
+        Self {
+            logical_block_size: 0,
+            physical_block_size: 0,
+            max_sectors: 0,
+            max_hw_sectors: 0,
+            max_segments: 0,
+            max_segment_size: 0,
+            dma_alignment: 0,
+            io_min: 0,
+            io_opt: 0,
+            alignment_offset: 0,
+            rotational: true,
+            nowait: false,
+            _pad: [0; 2],
+        }
+    }
 }
 
 /// Disk geometry for `HDIO_GETGEO` (matches `block::gendisk::HdGeometry`).
@@ -649,13 +762,13 @@ pub struct HkEthtoolInfo {
     pub advertising: u32,
     pub ring: HkEthtoolRing,
     pub channels: HkEthtoolChannels,
-    /// The driver keeps a message mask, `msglevel`
+    /// The driver keeps a message mask, `msglevel`.
     pub has_msglevel: bool,
     pub msglevel: u32,
 }
 
 /// Features a driver announces in `HkNetDevOps::features` (Linux
-/// NETIF_F_SG, HW_CSUM, RXCSUM, TSO, TSO_ECN, GSO_UDP_L4)
+/// `NETIF_F_SG`, `HW_CSUM`, `RXCSUM`, `TSO`, `TSO_ECN`, `GSO_UDP_L4`).
 pub const HK_NETIF_F_SG: u64 = 1 << 0;
 pub const HK_NETIF_F_HW_CSUM: u64 = 1 << 1;
 pub const HK_NETIF_F_RXCSUM: u64 = 1 << 2;
@@ -663,40 +776,39 @@ pub const HK_NETIF_F_TSO: u64 = 1 << 3;
 pub const HK_NETIF_F_TSO_ECN: u64 = 1 << 4;
 pub const HK_NETIF_F_GSO_UDP_L4: u64 = 1 << 5;
 
-/// `HkSkbTx::gso_type`
+/// `HkSkbTx::gso_type`.
 pub const HK_GSO_NONE: u8 = 0;
 pub const HK_GSO_TCP4: u8 = 1;
 pub const HK_GSO_UDP_L4: u8 = 2;
 
-/// Most DMA segments of one skb: its head and MAX_SKB_FRAGS fragments
-#[expect(dead_code, reason = "hk_mod driver ABI constant")]
+/// Most DMA segments of one skb: its head and `MAX_SKB_FRAGS` fragments.
 pub const HK_SKB_MAX_SEGS: usize = 18;
 
-/// What a driver needs to know to send an skb (Linux skb->len, ip_summed,
-/// csum_start, csum_offset and skb_shinfo's gso_*). Offsets are from the
-/// start of the frame.
+/// What a driver needs to know to send an skb (Linux `skb->len`, `ip_summed`,
+/// `csum_start`, `csum_offset` and `skb_shinfo`'s `gso_*`). Offsets are from
+/// the start of the frame.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HkSkbTx {
     pub len: u32,
-    /// Bytes in the head; all headers of a GSO skb are there
+    /// Bytes in the head; all headers of a GSO skb are there.
     pub headlen: u32,
-    /// The device sums from here to the end (CHECKSUM_PARTIAL, `csum`)
+    /// The device sums from here to the end (`CHECKSUM_PARTIAL`, `csum`).
     pub csum_start: u16,
-    /// and stores the sum this far after `csum_start`
+    /// and stores the sum this far after `csum_start`.
     pub csum_offset: u16,
-    /// The network header
+    /// The network header.
     pub nh_off: u16,
     pub gso_size: u16,
     pub gso_segs: u16,
     pub gso_type: u8,
     pub csum: bool,
-    /// CWR is set (SKB_GSO_TCP_ECN)
+    /// CWR is set (`SKB_GSO_TCP_ECN`).
     pub gso_ecn: bool,
     pub _pad: [u8; 3],
 }
 
-/// One piece of an skb as the device sees it
+/// One piece of an skb as the device sees it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HkDmaSeg {
@@ -705,8 +817,7 @@ pub struct HkDmaSeg {
     pub _pad: u32,
 }
 
-/// What a device shall receive (`RxMode`); the lists are valid during
-/// the call
+/// What a device shall receive (`RxMode`); the lists are valid during the call.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HkRxMode {
@@ -727,6 +838,11 @@ pub struct HkRxMode {
 #[derive(Clone, Copy)]
 pub struct HkNetDevOps {
     pub ctx: *mut c_void,
+    /// Send `skb`, which is the driver's from now on (Linux
+    /// `ndo_start_xmit`); 0, or an errno if it was dropped. It has
+    /// fragments, a checksum to finish or several segments only as far as
+    /// `features` says so (`hk_skb_tx_info`); fragments are reached by
+    /// `hk_skb_dma_map` alone, as others may write their pages.
     pub xmit: unsafe extern "C" fn(ctx: *mut c_void, skb: *mut HkSkb) -> i32,
     pub open: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
     pub stop: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
@@ -736,18 +852,18 @@ pub struct HkNetDevOps {
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     pub mtu: u32,
     pub max_mtu: u32,
-    /// `HK_NETIF_F_*`
+    /// `HK_NETIF_F_*`.
     pub features: u64,
-    /// The device filters by a list of unicast addresses
+    /// The device filters by a list of unicast addresses.
     pub unicast_filter: bool,
     /// Set the speed and duplex a virtual device tells (Linux
-    /// ->set_link_ksettings)
+    /// `->set_link_ksettings`).
     pub set_link: Option<unsafe extern "C" fn(ctx: *mut c_void, speed: u32, duplex: u8) -> i32>,
     /// Set the ring sizes, which are not above the maxima (Linux
-    /// ->set_ringparam)
+    /// `->set_ringparam`).
     pub set_ring: Option<unsafe extern "C" fn(ctx: *mut c_void, rx: u32, tx: u32) -> i32>,
     /// Set the number of queue pairs, from 1 to the maximum (Linux
-    /// ->set_channels)
+    /// `->set_channels`).
     pub set_channels: Option<unsafe extern "C" fn(ctx: *mut c_void, combined: u32) -> i32>,
 }
 
@@ -769,7 +885,7 @@ pub struct HkDiskOps {
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     /// A removable disk's check for another medium, at the first open: 1
     /// if it changed, what it is in `*medium`; 0 if not; -ENOMEDIUM
-    /// without one
+    /// without one.
     pub check_media: Option<unsafe extern "C" fn(ctx: *mut c_void, medium: *mut Medium) -> i32>,
 }
 
@@ -934,54 +1050,31 @@ pub struct HkDrmOps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::mem::{offset_of, size_of};
 
     #[test]
-    fn drv_abi_layouts() {
-        assert_eq!(size_of::<HkBusOps>(), 40);
-        assert_eq!(size_of::<HkClassOps>(), 40);
-        assert_eq!(offset_of!(HkClassOps, is_block), 32);
-        assert_eq!(size_of::<HkDriverOps>(), 48);
-        assert_eq!(size_of::<HkDeviceCreateArgs>(), 120);
-        assert_eq!(offset_of!(HkDeviceCreateArgs, major), 112);
-        assert_eq!(offset_of!(HkDeviceCreateArgs, has_devt), 116);
-        assert_eq!(size_of::<HkAttrOps>(), 32);
-        assert_eq!(size_of::<HkBinAttrOps>(), 40);
-        assert_eq!(size_of::<HkPciId>(), 24);
-        assert_eq!(size_of::<HkCharDevOps>(), 80);
-        assert_eq!(offset_of!(HkCharDevOps, can_poll), 72);
-        assert_eq!(offset_of!(HkCharDevOps, positional), 73);
-        assert_eq!(size_of::<HkQueueLimits>(), 44);
-        assert_eq!(offset_of!(HkQueueLimits, rotational), 40);
-        assert_eq!(offset_of!(HkQueueLimits, nowait), 41);
-        assert_eq!(size_of::<HkHdGeometry>(), 16);
-        assert_eq!(offset_of!(HkHdGeometry, start), 8);
-        assert_eq!(size_of::<HkMqOps>(), 48);
-        assert_eq!(size_of::<HkMqDiskCallbacks>(), 32);
-        assert_eq!(size_of::<HkEthtoolRing>(), 16);
-        assert_eq!(size_of::<HkEthtoolChannels>(), 32);
-        assert_eq!(size_of::<HkEthtoolInfo>(), 108);
-        assert_eq!(offset_of!(HkEthtoolInfo, speed), 40);
-        assert_eq!(offset_of!(HkEthtoolInfo, ring), 52);
-        assert_eq!(offset_of!(HkEthtoolInfo, channels), 68);
-        assert_eq!(size_of::<HkNetDevOps>(), 112);
-        assert_eq!(size_of::<HkSkbTx>(), 24);
-        assert_eq!(offset_of!(HkSkbTx, gso_type), 18);
-        assert_eq!(size_of::<HkDmaSeg>(), 16);
-        assert_eq!(size_of::<HkRxMode>(), 40);
-        assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
-        assert_eq!(size_of::<HkDiskOps>(), 40);
-        assert_eq!(size_of::<BdevOpen>(), 2);
-        assert_eq!(size_of::<Medium>(), 16);
-        assert_eq!(size_of::<HkTtyOps>(), 104);
-        assert_eq!(size_of::<HkInputId>(), 8);
-        assert_eq!(size_of::<HkInputAbsInfo>(), 24);
-        assert_eq!(size_of::<HkInputDevOps>(), 40);
-        assert_eq!(size_of::<HkBootFbInfo>(), 32);
-        assert_eq!(offset_of!(HkBootFbInfo, format), 28);
-        assert_eq!(size_of::<HkDrmSgEntry>(), 16);
-        assert_eq!(size_of::<HkDrmConfig>(), 56);
-        assert_eq!(offset_of!(HkDrmConfig, attach_fbcon), 48);
-        assert_eq!(size_of::<HkDrmOps>(), 48);
+    fn write_cache_roundtrip() {
+        assert_eq!(
+            WriteCache::from_u8(WriteCache::Through as u8),
+            WriteCache::Through
+        );
+        assert_eq!(
+            WriteCache::from_u8(WriteCache::Back as u8),
+            WriteCache::Back
+        );
+        assert_eq!(
+            WriteCache::from_u8(WriteCache::BackFua as u8),
+            WriteCache::BackFua
+        );
+    }
+
+    #[test]
+    fn pci_irq_flags_disjoint() {
+        assert_eq!(HK_PCI_IRQ_LEGACY & HK_PCI_IRQ_MSI, 0);
+        assert_eq!(HK_PCI_IRQ_LEGACY & HK_PCI_IRQ_MSIX, 0);
+        assert_eq!(HK_PCI_IRQ_MSI & HK_PCI_IRQ_MSIX, 0);
+        assert_eq!(
+            HK_PCI_IRQ_ALL_TYPES,
+            HK_PCI_IRQ_LEGACY | HK_PCI_IRQ_MSI | HK_PCI_IRQ_MSIX
+        );
     }
 }

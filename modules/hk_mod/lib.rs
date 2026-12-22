@@ -1,5 +1,10 @@
 //! Shared `no_std` SDK for hk loadable `.ko` kernel modules.
 //!
+//! Built on the zero-dependency top-level `abi/` (`hk-abi`) leaf crate for
+//! `#[repr(C)]` ABI types, POD traits, module descriptors, and compile-time
+//! checked `hk_*` symbol signatures (maintaining zero dependency on
+//! `hk-kernel`).
+//!
 //! Provides:
 //! - Kernel heap `GlobalAlloc` wired to exported `hk_kmalloc`/`hk_kzalloc`/
 //!   `hk_kfree`/`hk_krealloc`
@@ -11,6 +16,9 @@
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
+
+#[doc(hidden)]
+pub use hk_abi as __hk_abi;
 
 pub mod abi;
 pub mod blk;
@@ -39,7 +47,6 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
-use core::ffi::CStr;
 use core::fmt::{self, Write};
 
 /// Fallible `Box::new` returning `Err(ENOMEM)` instead of aborting on OOM.
@@ -127,80 +134,9 @@ pub fn get_random_bytes(buf: &mut [u8]) {
     }
 }
 
-/// Maximum module name length (must match `hk_kernel::module::MODULE_NAME_LEN`).
-pub const MODULE_NAME_LEN: usize = 56;
+pub use hk_abi::module::{KernelSymbol, MODULE_NAME_LEN, ModVersionInfo, ThisModule};
 
-/// One exported symbol in `__ksymtab` (must match `hk_kernel::module::KernelSymbol`,
-/// verified at load time by the `module_layout` DWARF CRC).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct KernelSymbol {
-    pub addr: *const (),
-    pub name: *const u8,
-    pub namespace: *const u8,
-    pub crc: u32,
-    pub _pad: u32,
-}
-
-// SAFETY: immutable static symbol descriptor.
-unsafe impl Sync for KernelSymbol {}
-// SAFETY: immutable static symbol descriptor.
-unsafe impl Send for KernelSymbol {}
-
-impl KernelSymbol {
-    pub const fn new(addr: *const (), name: &'static CStr, namespace: &'static CStr) -> Self {
-        Self {
-            addr,
-            name: name.as_ptr().cast::<u8>(),
-            namespace: namespace.as_ptr().cast::<u8>(),
-            crc: 0,
-            _pad: 0,
-        }
-    }
-}
-
-/// Module descriptor in `.gnu.linkonce.this_module` (must match
-/// `hk_kernel::module::ThisModule`, verified by `module_layout` DWARF CRC).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ThisModule {
-    pub name: [u8; MODULE_NAME_LEN],
-    pub init: Option<extern "C" fn() -> i32>,
-    pub exit: Option<extern "C" fn()>,
-}
-
-// SAFETY: immutable module descriptor.
-unsafe impl Sync for ThisModule {}
-
-impl ThisModule {
-    pub const fn new(
-        name: &str,
-        init: Option<extern "C" fn() -> i32>,
-        exit: Option<extern "C" fn()>,
-    ) -> Self {
-        let mut buf = [0u8; MODULE_NAME_LEN];
-        let bytes = name.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() && i + 1 < MODULE_NAME_LEN {
-            buf[i] = bytes[i];
-            i += 1;
-        }
-        Self {
-            name: buf,
-            init,
-            exit,
-        }
-    }
-}
-
-unsafe extern "C" {
-    pub fn hk_kmalloc(size: usize, align: usize) -> *mut u8;
-    pub fn hk_kzalloc(size: usize, align: usize) -> *mut u8;
-    pub fn hk_kfree(ptr: *mut u8, size: usize, align: usize);
-    pub fn hk_krealloc(ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8;
-    pub fn hk_printk(msg: *const u8, len: usize);
-    pub fn hk_module_panic(msg: *const u8, len: usize) -> !;
-}
+hk_abi::hk_syms_core!(@extern_imports);
 
 /// Global allocator delegating to the resident kernel heap.
 pub struct KernelAllocator;

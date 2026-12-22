@@ -4,16 +4,16 @@
 //! Strictly generic kernel-wide primitives only — zero driver-specific or
 //! bus-specific symbols live here.
 
-mod blk;
-mod chardev;
-mod dev;
-mod dma;
-mod drm;
-mod input;
-mod net;
-mod pci;
-mod sync;
-mod tty;
+pub(super) mod blk;
+pub(super) mod chardev;
+pub(super) mod dev;
+pub(super) mod dma;
+pub(super) mod drm;
+pub(super) mod input;
+pub(super) mod net;
+pub(super) mod pci;
+pub(super) mod sync;
+pub(super) mod tty;
 
 use alloc::boxed::Box;
 use alloc::string::String;

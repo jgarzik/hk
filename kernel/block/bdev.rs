@@ -38,46 +38,13 @@ use crate::util::kalloc::try_arc;
 use super::bio::{Bio, BioEndIo, BioOp, BioRefCb, SECTOR_SHIFT, SECTOR_SIZE, bio_io_error};
 use super::claim::{self, Holder};
 use super::gendisk::{Disk, OpenState};
-use super::queue::WriteCache;
 
 /// Largest soft block size (Linux BLK_MAX_BLOCK_SIZE: 64K since 6.15
 /// with CONFIG_TRANSPARENT_HUGEPAGE)
 const BLK_MAX_BLOCK_SIZE: i32 = 64 * 1024;
 const PAGE: usize = 4096;
 
-/// What a removable disk has in it now
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Medium {
-    /// Its size in 512-byte sectors
-    pub sectors: u64,
-    pub cache: WriteCache,
-}
-
-/// Whether the file an ioctl came through may write (Linux BLK_OPEN_WRITE)
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access {
-    Read = 0,
-    Write = 1,
-}
-
-/// What of the disk the file has open (Linux bdev_is_partition)
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Extent {
-    Disk = 0,
-    Partition = 1,
-}
-
-/// The open block device an ioctl came through, for a driver that must not
-/// let it do more than the file can: part of the module ABI (`drv_abi`)
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BdevOpen {
-    pub access: Access,
-    pub extent: Extent,
-}
+pub use hk_abi::drv::{Access, BdevOpen, Extent, Medium};
 
 /// The whole disk or one partition (Linux struct block_device)
 pub struct BlockDevice {

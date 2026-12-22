@@ -8,5 +8,8 @@ description = "Shared SDK for hk loadable .ko kernel modules"
 [lib]
 path = "lib.rs"
 
+[dependencies]
+hk-abi = { path = "../../abi" }
+
 [lints]
 workspace = true

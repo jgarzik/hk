@@ -5,9 +5,9 @@ use alloc::string::String;
 use core::ffi::c_void;
 
 use crate::drv_abi::{
-    HK_IRQ_HANDLED, HK_IRQ_NONE, HK_PCI_ANY_ID, HK_PCI_IRQ_ALL_TYPES, HK_PCI_IRQ_LEGACY,
-    HK_PCI_IRQ_MODE_MSI, HK_PCI_IRQ_MODE_MSIX, HK_PCI_IRQ_MSI, HK_PCI_IRQ_MSIX, HkDevice, HkDriver,
-    HkDriverOps, HkMsixHandler, HkMsixVectors, HkPciId, HkPciIrqHandler, HkPciIrqVectors,
+    HK_IRQ_HANDLED, HK_IRQ_NONE, HK_PCI_IRQ_ALL_TYPES, HK_PCI_IRQ_LEGACY, HK_PCI_IRQ_MODE_MSI,
+    HK_PCI_IRQ_MODE_MSIX, HK_PCI_IRQ_MSI, HK_PCI_IRQ_MSIX, HkDevice, HkDriver, HkDriverOps,
+    HkMsixHandler, HkMsixVectors, HkPciId, HkPciIrqHandler, HkPciIrqVectors,
     hk_pci_alloc_irq_vectors, hk_pci_bar_addr, hk_pci_bar_is_mmio, hk_pci_bar_size, hk_pci_bus_id,
     hk_pci_cap_next, hk_pci_cfg_read8, hk_pci_cfg_read16, hk_pci_cfg_read32, hk_pci_cfg_write16,
     hk_pci_cfg_write32, hk_pci_device_id, hk_pci_disable_device, hk_pci_disable_intel_ports,
@@ -37,41 +37,6 @@ pub enum PciIrqMode {
 
 /// PCI device match ID (matches Linux `struct pci_device_id`).
 pub type PciId = HkPciId;
-
-impl HkPciId {
-    pub const fn class(class: u32, class_mask: u32) -> Self {
-        Self {
-            vendor: HK_PCI_ANY_ID,
-            device: HK_PCI_ANY_ID,
-            subvendor: HK_PCI_ANY_ID,
-            subdevice: HK_PCI_ANY_ID,
-            class,
-            class_mask,
-        }
-    }
-
-    pub const fn device(vendor: u16, device: u16) -> Self {
-        Self {
-            vendor: vendor as u32,
-            device: device as u32,
-            subvendor: HK_PCI_ANY_ID,
-            subdevice: HK_PCI_ANY_ID,
-            class: 0,
-            class_mask: 0,
-        }
-    }
-
-    pub const fn vendor(vendor: u16) -> Self {
-        Self {
-            vendor: vendor as u32,
-            device: HK_PCI_ANY_ID,
-            subvendor: HK_PCI_ANY_ID,
-            subdevice: HK_PCI_ANY_ID,
-            class: 0,
-            class_mask: 0,
-        }
-    }
-}
 
 /// Registered dynamic PCI driver; unregisters and unbinds all devices on `Drop`.
 pub struct PciDriver {

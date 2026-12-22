@@ -1,12 +1,8 @@
-//! `#[repr(C)]` ABI types shared across the kernel / filesystem `.ko` boundary.
-//!
-//! `tools/genmodcrc.py` hashes exported kernel symbols from kernel DWARF and
-//! stamps `.ko` modules with matching CRCs by symbol name at build time
-//! (catching stale `.ko` builds, not declaration drift between separate files).
-//! Keep layouts aligned with `modules/hk_mod/abi.rs` until unified into a
-//! shared leaf ABI crate.
+//! `#[repr(C)]` ABI types and constants shared across the kernel / filesystem
+//! `.ko` boundary.
 
 use core::ffi::c_void;
+use core::sync::atomic::AtomicU64;
 
 /// Opaque handle to a kernel `SuperBlock` (`&SuperBlock` borrowed or `Arc` owned per API).
 #[repr(C)]
@@ -68,9 +64,9 @@ pub struct HkSpinLock {
     _opaque: [u8; 0],
 }
 
-/// Timestamp across the module boundary (matches `crate::time::Timespec`).
+/// Timestamp across the module boundary (matches `kernel::time::Timespec`).
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HkTimespec {
     pub sec: i64,
     pub nsec: i64,
@@ -78,7 +74,7 @@ pub struct HkTimespec {
 
 /// Filesystem statistics across the module boundary (matches `fs::superblock::StatFs`).
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct HkStatFs {
     pub f_type: i64,
     pub f_bsize: u64,
@@ -93,7 +89,7 @@ pub struct HkStatFs {
 
 /// Inode attribute override output for `getattr`.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct HkInodeAttr {
     pub valid_mask: u32,
     pub _pad: u32,
@@ -113,9 +109,72 @@ pub struct HkFound {
     pub d_time: u64,
 }
 
+impl HkFound {
+    /// Empty lookup result (negative dentry).
+    pub const fn none() -> Self {
+        Self {
+            inode: core::ptr::null_mut(),
+            d_time: 0,
+        }
+    }
+}
+
+/// `fs_flags` values (match `fs::superblock::fs_flags`).
+pub const FS_REQUIRES_DEV: u32 = 2;
+
 /// Time update kind (matches `fs::inode::TimeUpdate`).
 pub const HK_TIME_ATIME: u32 = 0;
 pub const HK_TIME_MTIME_CTIME: u32 = 1;
+
+/// `LookupBits` values passed to `d_revalidate` (match `fs/dentry.rs`).
+pub const LOOKUP_RCU: u32 = 1 << 8;
+pub const LOOKUP_CREATE: u32 = 1 << 17;
+pub const LOOKUP_RENAME_TARGET: u32 = 1 << 19;
+
+/// `rename2` flags.
+pub const RENAME_NOREPLACE: u32 = 1 << 0;
+pub const RENAME_EXCHANGE: u32 = 1 << 1;
+pub const RENAME_WHITEOUT: u32 = 1 << 2;
+
+/// `fallocate` mode flags.
+pub const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+pub const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+
+/// `setxattr` flags.
+pub const XATTR_CREATE: u32 = 0x1;
+pub const XATTR_REPLACE: u32 = 0x2;
+
+/// `SB_*` superblock flags.
+pub const SB_RDONLY: u32 = 1;
+pub const SB_SYNCHRONOUS: u32 = 16;
+pub const SB_DIRSYNC: u32 = 128;
+
+/// Directory entry `d_type` constants (`DT_*`).
+pub const DT_FIFO: u8 = 1;
+pub const DT_CHR: u8 = 2;
+pub const DT_DIR: u8 = 4;
+pub const DT_BLK: u8 = 6;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+pub const DT_SOCK: u8 = 12;
+
+/// `S_IFMT` and file type mode bits.
+pub const S_IFMT: u16 = 0o170000;
+pub const S_IFSOCK: u16 = 0o140000;
+pub const S_IFLNK: u16 = 0o120000;
+pub const S_IFREG: u16 = 0o100000;
+pub const S_IFBLK: u16 = 0o060000;
+pub const S_IFDIR: u16 = 0o040000;
+pub const S_IFCHR: u16 = 0o020000;
+pub const S_IFIFO: u16 = 0o010000;
+
+/// Capability constants.
+pub const CAP_SYS_RAWIO: u32 = 17;
+pub const CAP_SYS_ADMIN: u32 = 21;
+pub const CAP_SYS_RESOURCE: u32 = 24;
+
+/// Kernel page size (4 KiB on both x86-64 and aarch64).
+pub const PAGE_SIZE: usize = 4096;
 
 /// Dentry operations for filesystems with custom name semantics (e.g. vfat CI).
 #[repr(C)]
@@ -142,6 +201,15 @@ pub struct HkDentryOps {
     >,
 }
 
+impl HkDentryOps {
+    /// Empty dentry operations table.
+    pub const NONE: Self = Self {
+        d_hash: None,
+        d_compare: None,
+        d_revalidate: None,
+    };
+}
+
 /// Exportfs (file handle) operations for a filesystem module.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -159,6 +227,14 @@ pub struct HkExportOps {
             err_out: *mut i32,
         ) -> *mut HkInode,
     >,
+}
+
+impl HkExportOps {
+    /// Empty exportfs operations table.
+    pub const NONE: Self = Self {
+        encode_fh: None,
+        fh_to_inode: None,
+    };
 }
 
 /// Complete filesystem operations descriptor passed to `hk_register_fs`.
@@ -210,8 +286,7 @@ pub struct HkFsOps {
     pub get_block_bmap:
         Option<extern "C" fn(inode: *const HkInode, iblock: u64, bh: *const HkBh) -> i32>,
     /// Return a pointer to this inode's `AtomicU64` `mmu_private` field (for `cont_write_begin` & DIO).
-    pub mmu_private_ptr:
-        Option<extern "C" fn(inode: *const HkInode) -> *const core::sync::atomic::AtomicU64>,
+    pub mmu_private_ptr: Option<extern "C" fn(inode: *const HkInode) -> *const AtomicU64>,
     pub write_failed: Option<extern "C" fn(inode: *const HkInode, to: u64)>,
     /// Called after `generic_write_end` or DIO write advances file size / dirties file.
     pub post_write:
@@ -352,4 +427,69 @@ pub struct HkFsOps {
     // --- Optional dentry and export ops ---
     pub d_ops: HkDentryOps,
     pub export_ops: HkExportOps,
+}
+
+// SAFETY: `HkFsOps` stores immutable static C string & function pointers inside the `.ko`.
+unsafe impl Sync for HkFsOps {}
+// SAFETY: same immutable static pointers.
+unsafe impl Send for HkFsOps {}
+
+impl HkFsOps {
+    /// Construct a `HkFsOps` descriptor with all optional callbacks defaulted to `None`.
+    pub const fn new(
+        name: *const u8,
+        fs_flags: u32,
+        fill_super: extern "C" fn(sb: *const HkSb, opts: *const u8, opts_len: usize) -> i32,
+    ) -> Self {
+        Self {
+            name,
+            fs_flags,
+            maps_cache: 0,
+            use_cont_write: 0,
+            can_odirect: 0,
+            _pad: 0,
+            max_file_size: 0,
+            fill_super,
+            put_super: None,
+            sync_fs: None,
+            statfs: None,
+            remount: None,
+            show_options: None,
+            write_inode: None,
+            sync_inode_metadata: None,
+            evict_inode: None,
+            get_block: None,
+            get_block_bmap: None,
+            mmu_private_ptr: None,
+            write_failed: None,
+            post_write: None,
+            pre_write: None,
+            fsync: None,
+            read_inline_page: None,
+            lookup: None,
+            readdir: None,
+            create: None,
+            mkdir: None,
+            mknod: None,
+            symlink: None,
+            readlink: None,
+            link: None,
+            unlink: None,
+            rmdir: None,
+            rename: None,
+            truncate: None,
+            fallocate: None,
+            update_time: None,
+            setattr: None,
+            chmod_ok: None,
+            chown_ok: None,
+            getattr: None,
+            getxattr: None,
+            setxattr: None,
+            listxattr: None,
+            removexattr: None,
+            d_ops: HkDentryOps::NONE,
+            export_ops: HkExportOps::NONE,
+        }
+    }
 }

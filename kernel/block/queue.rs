@@ -112,28 +112,7 @@ enum QueueKind {
     Mq(Arc<BlkMq>),
 }
 
-/// The volatile write cache of a disk, if any (Linux BLK_FEAT_WRITE_CACHE,
-/// BLK_FEAT_FUA)
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WriteCache {
-    /// None: what is written is on the medium
-    Through = 0,
-    /// Written data is safe after a flush
-    Back = 1,
-    /// The same, and the disk takes writes that bypass it (FUA)
-    BackFua = 2,
-}
-
-impl WriteCache {
-    fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::Through,
-            1 => Self::Back,
-            _ => Self::BackFua,
-        }
-    }
-}
+pub use hk_abi::drv::WriteCache;
 
 /// Request queue of a disk (Linux struct request_queue)
 pub struct RequestQueue {

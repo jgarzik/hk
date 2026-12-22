@@ -40,11 +40,11 @@ const CTRL_MME_MASK: u16 = 0x0070;
 const CTRL_64BIT: u16 = 1 << 7;
 const CTRL_PVM: u16 = 1 << 8;
 
-/// Flags for [`PciIrqVectors::alloc`] (matching Linux `PCI_IRQ_*`).
-pub const PCI_IRQ_LEGACY: u32 = 1 << 0;
-pub const PCI_IRQ_MSI: u32 = 1 << 1;
-pub const PCI_IRQ_MSIX: u32 = 1 << 2;
-pub const PCI_IRQ_ALL_TYPES: u32 = PCI_IRQ_LEGACY | PCI_IRQ_MSI | PCI_IRQ_MSIX;
+/// Flags for [`PciIrqVectors::alloc`] (matching Linux `PCI_IRQ_*` and `hk-abi`).
+pub const PCI_IRQ_LEGACY: u32 = hk_abi::drv::HK_PCI_IRQ_LEGACY;
+pub const PCI_IRQ_MSI: u32 = hk_abi::drv::HK_PCI_IRQ_MSI;
+pub const PCI_IRQ_MSIX: u32 = hk_abi::drv::HK_PCI_IRQ_MSIX;
+pub const PCI_IRQ_ALL_TYPES: u32 = hk_abi::drv::HK_PCI_IRQ_ALL_TYPES;
 
 /// Parsed MSI capability layout decoded from Message Control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
