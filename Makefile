@@ -31,7 +31,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 MACHINE ?=
 
 .PHONY: all build debug user modules modules-debug modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
-.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-uefi check-dell check-gfx check-apps check-apps-arm check-apps-systemd check-apps-systemd-arm
+.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-dup check-bigmem check-uefi check-dell check-gfx check-apps check-apps-arm check-apps-systemd check-apps-systemd-arm
 
 # Default: build everything (kernel, user binaries, ISO)
 all: iso
@@ -75,6 +75,7 @@ help:
 	@echo "  make clippy-arm - Run clippy linter (aarch64)"
 	@echo "  make fmt      - Format code"
 	@echo "  make unsafe-stats - unsafe use and SAFETY coverage per directory"
+	@echo "  make check-dup - Cross-file Rust code duplication report"
 	@echo ""
 	@echo "  make clean    - Remove all build artifacts"
 	@echo "  make info     - Show kernel binary info"
@@ -427,3 +428,7 @@ check-stress:
 # unsafe use per kernel directory (doc/UNSAFE.md)
 unsafe-stats:
 	@tools/unsafe-stats.sh
+
+# cross-file Rust code duplication report (tools/check-dup.py)
+check-dup:
+	@python3 -B tools/check-dup.py $(DUP_FLAGS)
