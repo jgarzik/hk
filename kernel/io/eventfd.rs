@@ -194,6 +194,10 @@ impl FileOps for EventfdFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL | crate::fs::FMode::NOWAIT
+    }
+
     /// One counter read, 8 bytes; a smaller buffer is EINVAL. The
     /// counter is taken under the lock and copied out after it.
     fn read_iter(

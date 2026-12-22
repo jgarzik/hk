@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use crate::fs::chardev::{CharDevice, DevId, register_misc_device};
 use crate::fs::dac::{MAY_WRITE, generic_permission};
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef, d_path};
-use crate::fs::file::{DirContext, DirEntry, File, FileOps, FileRef, RwFlags, flags as fflags};
+use crate::fs::file::{DirContext, DirEntry, File, FileOps, FileRef, flags as fflags};
 use crate::fs::inode::{FileType, Found, Inode, InodeMode, InodeOps, InodeRef, Timespec};
 use crate::fs::io::{fd_install, fget};
 use crate::fs::iov_iter::{IovDest, IovSource};
@@ -244,7 +244,7 @@ impl AutofsSbInfo {
             return Err(KernelError::NotFound);
         };
         let bytes = pkt.as_bytes();
-        match pipe.write_at(bytes, None, RwFlags::empty(), None) {
+        match pipe.write(bytes) {
             Ok(n) if n == bytes.len() => Ok(()),
             Ok(_) | Err(_) => {
                 // Broken pipe: transition mount to catatonic (Linux autofs_catatonic_mode).
@@ -469,16 +469,19 @@ impl AutofsInodeOps {
                 let ino = sbi.next_ino.fetch_add(1, Ordering::Relaxed);
                 let cred = current_cred();
                 let now = crate::time::TIMEKEEPER.current_time();
-                let child = Inode::alloc(Inode::new(
-                    ino,
-                    InodeMode::directory(0o755),
-                    cred.fsuid,
-                    cred.fsgid,
-                    0,
-                    now,
-                    Some(sb),
-                    &AUTOFS_INODE_OPS,
-                ))?;
+                let child = Inode::alloc(
+                    Inode::new(
+                        ino,
+                        InodeMode::directory(0o755),
+                        cred.fsuid,
+                        cred.fsgid,
+                        0,
+                        now,
+                        Some(sb),
+                        &AUTOFS_INODE_OPS,
+                    )
+                    .with_fop(&AUTOFS_FILE_OPS),
+                )?;
                 child.set_data(new_dir_data(true))?;
                 child.inc_nlink();
                 dir.inc_nlink();
@@ -539,16 +542,19 @@ impl InodeOps for AutofsInodeOps {
             let ino = sbi.next_ino.fetch_add(1, Ordering::Relaxed);
             let cred = current_cred();
             let now = crate::time::TIMEKEEPER.current_time();
-            let child = Inode::alloc(Inode::new(
-                ino,
-                InodeMode::directory(mode.perm() & 0o777),
-                cred.fsuid,
-                cred.fsgid,
-                0,
-                now,
-                Some(sb),
-                &AUTOFS_INODE_OPS,
-            ))?;
+            let child = Inode::alloc(
+                Inode::new(
+                    ino,
+                    InodeMode::directory(mode.perm() & 0o777),
+                    cred.fsuid,
+                    cred.fsgid,
+                    0,
+                    now,
+                    Some(sb),
+                    &AUTOFS_INODE_OPS,
+                )
+                .with_fop(&AUTOFS_FILE_OPS),
+            )?;
             child.set_data(new_dir_data(false))?;
             child.inc_nlink();
             dir.inc_nlink();
@@ -1033,16 +1039,19 @@ fn fill_super(
     })?;
 
     let now: Timespec = crate::time::TIMEKEEPER.current_time();
-    let root_inode = Inode::alloc(Inode::new(
-        1,
-        InodeMode::directory(0o755),
-        opts.uid,
-        opts.gid,
-        0,
-        now,
-        Some(sb),
-        &AUTOFS_INODE_OPS,
-    ))?;
+    let root_inode = Inode::alloc(
+        Inode::new(
+            1,
+            InodeMode::directory(0o755),
+            opts.uid,
+            opts.gid,
+            0,
+            now,
+            Some(sb),
+            &AUTOFS_INODE_OPS,
+        )
+        .with_fop(&AUTOFS_FILE_OPS),
+    )?;
     root_inode.set_data(new_dir_data(false))?;
     root_inode.inc_nlink();
     let root = DentryRef::new(Dentry::new_root(root_inode, Arc::downgrade(sb)))?;
@@ -1073,7 +1082,6 @@ pub static AUTOFS_TYPE: FileSystemType = FileSystemType {
     fs_flags: fs_flags::FS_PSEUDO,
     mount: autofs_mount,
     kill_sb: autofs_kill_sb,
-    file_ops: &AUTOFS_FILE_OPS,
     owner: None,
     next: FsNext::new(None),
     fs_supers: FsSupers::new(WeakList::new()),

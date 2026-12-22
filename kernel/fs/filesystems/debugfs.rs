@@ -89,7 +89,9 @@ fn new_inode(
     fops: Option<Arc<dyn DebugFops>>,
 ) -> Result<InodeRef, KernelError> {
     let now = crate::time::TIMEKEEPER.current_time();
-    let i = Inode::alloc(Inode::new(ino, mode, 0, 0, 0, now, sb, &DEBUGFS_IOPS))?;
+    let i = Inode::alloc(
+        Inode::new(ino, mode, 0, 0, 0, now, sb, &DEBUGFS_IOPS).with_fop(&DEBUGFS_FOPS),
+    )?;
     i.set_data(DebugfsInode { fops })?;
     // Directory inodes start with 2 links, for "." (Linux inc_nlink)
     if mode.is_dir() {
@@ -307,10 +309,6 @@ impl FileOps for DebugfsFops {
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         libfs::dcache_readdir(file, ctx)
     }
-
-    fn can_poll(&self, _file: &File) -> bool {
-        false
-    }
 }
 
 static DEBUGFS_FOPS: DebugfsFops = DebugfsFops;
@@ -479,7 +477,6 @@ pub static DEBUGFS_TYPE: FileSystemType = FileSystemType {
     fs_flags: fs_flags::FS_PSEUDO,
     mount,
     kill_sb,
-    file_ops: &DEBUGFS_FOPS,
     owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),

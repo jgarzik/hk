@@ -40,16 +40,19 @@ pub(super) fn create_dir_inode(
     data: ProcfsInodeData,
 ) -> Result<InodeRef, KernelError> {
     let sb = parent.superblock().expect("superblock dropped");
-    let inode = Inode::alloc(Inode::new(
-        ino,
-        InodeMode::directory(0o555),
-        0,
-        0,
-        0,
-        current_time(),
-        Some(sb),
-        &PROCFS_INODE_OPS,
-    ))?;
+    let inode = Inode::alloc(
+        Inode::new(
+            ino,
+            InodeMode::directory(0o555),
+            0,
+            0,
+            0,
+            current_time(),
+            Some(sb),
+            &PROCFS_INODE_OPS,
+        )
+        .with_fop(&PROCFS_FILE_OPS),
+    )?;
     set_data(&inode, data)?;
     Ok(inode)
 }
@@ -62,7 +65,7 @@ pub(super) fn create_file_inode(
     data: ProcfsInodeData,
 ) -> Result<InodeRef, KernelError> {
     let sb = parent.superblock().ok_or(KernelError::Io)?;
-    let inode = Inode::alloc(Inode::new(
+    let mut init = Inode::new(
         ino,
         mode,
         0,
@@ -71,23 +74,30 @@ pub(super) fn create_file_inode(
         current_time(),
         Some(sb),
         &PROCFS_INODE_OPS,
-    ))?;
+    );
+    if !mode.is_symlink() {
+        init = init.with_fop(&PROCFS_FILE_OPS);
+    }
+    let inode = Inode::alloc(init)?;
     set_data(&inode, data)?;
     Ok(inode)
 }
 
 pub(super) fn create_pid_dir_inode(parent: &Inode, pid: ProcPid) -> Result<InodeRef, KernelError> {
     let sb = parent.superblock().expect("superblock dropped");
-    let inode = Inode::alloc(Inode::new(
-        pid_ino(pid.ino(), 0),
-        InodeMode::directory(0o555), // r-xr-xr-x
-        0,                           // uid: root
-        0,                           // gid: root
-        0,
-        current_time(),
-        Some(sb),
-        &PROCFS_INODE_OPS,
-    ))?;
+    let inode = Inode::alloc(
+        Inode::new(
+            pid_ino(pid.ino(), 0),
+            InodeMode::directory(0o555), // r-xr-xr-x
+            0,                           // uid: root
+            0,                           // gid: root
+            0,
+            current_time(),
+            Some(sb),
+            &PROCFS_INODE_OPS,
+        )
+        .with_fop(&PROCFS_FILE_OPS),
+    )?;
     set_data(&inode, ProcfsInodeData::new_pid_dir(pid))?;
     Ok(inode)
 }
@@ -106,32 +116,38 @@ pub(super) fn lookup_pid_entry(
         "ns" => {
             // Create /proc/<pid>/ns directory
             let sb = dir.superblock().ok_or(KernelError::Io)?;
-            let inode = Inode::alloc(Inode::new(
-                pid_ino(pid, 1),
-                InodeMode::directory(0o555), // r-xr-xr-x
-                0,
-                0,
-                0,
-                current_time(),
-                Some(sb),
-                &PROCFS_INODE_OPS,
-            ))?;
+            let inode = Inode::alloc(
+                Inode::new(
+                    pid_ino(pid, 1),
+                    InodeMode::directory(0o555), // r-xr-xr-x
+                    0,
+                    0,
+                    0,
+                    current_time(),
+                    Some(sb),
+                    &PROCFS_INODE_OPS,
+                )
+                .with_fop(&PROCFS_FILE_OPS),
+            )?;
             set_data(&inode, ProcfsInodeData::new_pid_ns_dir(p.clone()))?;
             Ok(inode)
         }
         "fd" => {
             // Create /proc/<pid>/fd directory
             let sb = dir.superblock().ok_or(KernelError::Io)?;
-            let inode = Inode::alloc(Inode::new(
-                pid_ino(pid, 100),           // offset 100 for fd dir
-                InodeMode::directory(0o500), // dr-x------ (only owner can read)
-                0,
-                0,
-                0,
-                current_time(),
-                Some(sb),
-                &PROCFS_INODE_OPS,
-            ))?;
+            let inode = Inode::alloc(
+                Inode::new(
+                    pid_ino(pid, 100),           // offset 100 for fd dir
+                    InodeMode::directory(0o500), // dr-x------ (only owner can read)
+                    0,
+                    0,
+                    0,
+                    current_time(),
+                    Some(sb),
+                    &PROCFS_INODE_OPS,
+                )
+                .with_fop(&PROCFS_FILE_OPS),
+            )?;
             set_data(&inode, ProcfsInodeData::new_pid_fd_dir(p.clone()))?;
             Ok(inode)
         }
@@ -149,16 +165,19 @@ pub(super) fn lookup_pid_entry(
         "fdinfo" => {
             // Create /proc/<pid>/fdinfo directory
             let sb = dir.superblock().ok_or(KernelError::Io)?;
-            let inode = Inode::alloc(Inode::new(
-                pid_ino(pid, 101),           // offset 101 for fdinfo dir
-                InodeMode::directory(0o500), // dr-x------ (only owner can read)
-                0,
-                0,
-                0,
-                current_time(),
-                Some(sb),
-                &PROCFS_INODE_OPS,
-            ))?;
+            let inode = Inode::alloc(
+                Inode::new(
+                    pid_ino(pid, 101),           // offset 101 for fdinfo dir
+                    InodeMode::directory(0o500), // dr-x------ (only owner can read)
+                    0,
+                    0,
+                    0,
+                    current_time(),
+                    Some(sb),
+                    &PROCFS_INODE_OPS,
+                )
+                .with_fop(&PROCFS_FILE_OPS),
+            )?;
             set_data(&inode, ProcfsInodeData::new_pid_fdinfo_dir(p.clone()))?;
             Ok(inode)
         }
@@ -191,16 +210,19 @@ pub(super) fn lookup_pid_entry(
             let (off, kind) = pid_rw_file(name).ok_or(KernelError::NotFound)?;
             let sb = dir.superblock().ok_or(KernelError::Io)?;
             let (uid, gid) = task_dump_owner(&t, InodeMode::regular(0o644));
-            let inode = Inode::alloc(Inode::new(
-                pid_ino(pid, off),
-                InodeMode::regular(0o644),
-                uid,
-                gid,
-                0,
-                current_time(),
-                Some(sb),
-                &PROCFS_INODE_OPS,
-            ))?;
+            let inode = Inode::alloc(
+                Inode::new(
+                    pid_ino(pid, off),
+                    InodeMode::regular(0o644),
+                    uid,
+                    gid,
+                    0,
+                    current_time(),
+                    Some(sb),
+                    &PROCFS_INODE_OPS,
+                )
+                .with_fop(&PROCFS_FILE_OPS),
+            )?;
             set_data(
                 &inode,
                 ProcfsInodeData::PidRw {
@@ -214,16 +236,19 @@ pub(super) fn lookup_pid_entry(
             let (off, mode, generator) = pid_file(name).ok_or(KernelError::NotFound)?;
             let sb = dir.superblock().ok_or(KernelError::Io)?;
             let (uid, gid) = task_dump_owner(&t, InodeMode::regular(mode));
-            let inode = Inode::alloc(Inode::new(
-                pid_ino(pid, off),
-                InodeMode::regular(mode),
-                uid,
-                gid,
-                0,
-                current_time(),
-                Some(sb),
-                &PROCFS_INODE_OPS,
-            ))?;
+            let inode = Inode::alloc(
+                Inode::new(
+                    pid_ino(pid, off),
+                    InodeMode::regular(mode),
+                    uid,
+                    gid,
+                    0,
+                    current_time(),
+                    Some(sb),
+                    &PROCFS_INODE_OPS,
+                )
+                .with_fop(&PROCFS_FILE_OPS),
+            )?;
             set_data(&inode, ProcfsInodeData::new_pid_file(p.clone(), generator))?;
             Ok(inode)
         }
@@ -443,16 +468,19 @@ pub(super) fn lookup_pid_fdinfo_entry(
 
     // Create regular file inode for /proc/<pid>/fdinfo/<n>
     let sb = dir.superblock().ok_or(KernelError::Io)?;
-    let inode = Inode::alloc(Inode::new(
-        pid_ino(pid, FDINFO_INO + fd as u64), // fdinfo files
-        InodeMode::regular(0o444),            // r--r--r--
-        0,
-        0,
-        0,
-        current_time(),
-        Some(sb),
-        &PROCFS_INODE_OPS,
-    ))?;
+    let inode = Inode::alloc(
+        Inode::new(
+            pid_ino(pid, FDINFO_INO + fd as u64), // fdinfo files
+            InodeMode::regular(0o444),            // r--r--r--
+            0,
+            0,
+            0,
+            current_time(),
+            Some(sb),
+            &PROCFS_INODE_OPS,
+        )
+        .with_fop(&PROCFS_FILE_OPS),
+    )?;
     set_data(&inode, ProcfsInodeData::new_fdinfo_file(p.clone(), fd))?;
     Ok(inode)
 }

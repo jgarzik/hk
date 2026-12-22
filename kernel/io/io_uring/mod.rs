@@ -982,9 +982,27 @@ pub struct IoUringFileOps;
 
 static IO_URING_FOPS: IoUringFileOps = IoUringFileOps;
 
+struct IoRingPages {
+    ring: Arc<IoRing>,
+    region_off: u64,
+}
+
+// SAFETY: `IoRing::rings` regions hold only the rings and SQEs shared with
+// user space, and `SharedRegion::map_page` increments each frame's refcount
+// for its PTE.
+unsafe impl crate::fs::DriverPages for IoRingPages {
+    fn page(&self, idx: u64) -> Option<u64> {
+        self.ring.rings.region(self.region_off)?.map_page(idx)
+    }
+}
+
 impl FileOps for IoUringFileOps {
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
     }
 
     /// Readable with CQEs to reap (or overflowed ones), writable while
@@ -1006,35 +1024,23 @@ impl FileOps for IoUringFileOps {
         mask
     }
 
-    /// The rings map, shared or private (Linux io_uring_mmap)
-    fn mmap(&self, _file: &File, _shared: bool) -> Result<(), KernelError> {
-        Ok(())
-    }
-
-    /// At IORING_OFF_SQ_RING, CQ_RING or SQES only (Linux
-    /// io_uring_validate_mmap_request)
-    fn mmap_offset(&self, file: &File, off: u64) -> Result<(), KernelError> {
-        let r = file.private_ref::<IoRing>().ok_or(KernelError::BadFd)?;
-        r.rings
-            .region(off & IORING_OFF_MMAP_MASK)
-            .map(|_| ())
-            .ok_or(KernelError::InvalidArgument)
-    }
-
-    fn maps_driver_pages(&self, _file: &File) -> bool {
-        true
-    }
-
-    /// Page `idx` of the region the mapping's offset selects, whatever
-    /// the offset's low bits (Linux io_region_mmap: vm_insert_pages from
-    /// the region's first page); none past the region
-    // SAFETY: the region's frames hold only the rings and SQEs shared
-    // with user space, and each one handed out carries a reference that
-    // keeps it allocated (`SharedRegion::map_page`)
-    unsafe fn map_page(&self, file: &File, off: u64, idx: u64) -> Option<Result<u64, KernelError>> {
-        let r = file.private_ref::<IoRing>()?;
-        let region = r.rings.region(off & IORING_OFF_MMAP_MASK)?;
-        region.map_page(idx).map(Ok)
+    /// The rings map at IORING_OFF_SQ_RING, CQ_RING or SQES only (Linux
+    /// io_uring_mmap + io_uring_validate_mmap_request)
+    fn mmap(
+        &self,
+        file: &File,
+        req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
+        let r = file.private_arc::<IoRing>().ok_or(KernelError::BadFd)?;
+        let region_off = req.offset & IORING_OFF_MMAP_MASK;
+        if r.rings.region(region_off).is_none() {
+            return Err(KernelError::InvalidArgument);
+        }
+        let pages = try_arc(IoRingPages {
+            ring: r,
+            region_off,
+        })?;
+        Ok(crate::fs::MmapSpec::driver_pages(pages))
     }
 }
 

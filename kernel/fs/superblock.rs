@@ -220,8 +220,6 @@ impl StatFs {
     }
 }
 
-use super::file::FileOps;
-
 use crate::block::BlockDevice;
 
 /// What a mount asks of a filesystem (Linux struct fs_context, the
@@ -278,9 +276,6 @@ pub struct FileSystemType {
     /// with s_umount held for writing (Linux ->kill_sb: kill_anon_super,
     /// kill_block_super, or the filesystem's own around one of them)
     pub kill_sb: KillSbFn,
-
-    /// Default file operations for files on this filesystem
-    pub file_ops: &'static dyn FileOps,
 
     /// Owning loadable module, if registered dynamically (`None` for
     /// built-in filesystems; Linux `file_system_type.owner`).

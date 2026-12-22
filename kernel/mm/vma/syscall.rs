@@ -182,14 +182,11 @@ pub fn do_mmap(
     }
 
     let map_addr = mmap_choose_addr(&mm, &mut mm_guard, addr, length, flags.fixed, &mut replaced)?;
-    let mut base_flags = flags.vm_flags | prep.seal_flags | vm_flags;
+    let mut base_flags = flags.vm_flags | prep.seal_flags | prep.vm_flags | vm_flags;
     if prep.noexec {
         base_flags |= VmFlags::NOMAYEXEC;
     }
-    let driver = backing_file
-        .as_ref()
-        .is_some_and(|f| f.f_op.maps_driver_pages(f));
-    if driver {
+    if prep.driver_pages.is_some() {
         base_flags |= VmFlags::MIXEDMAP;
     }
     let mut vma = if let Some(f) = backing_file.clone() {
@@ -212,17 +209,15 @@ pub fn do_mmap(
     };
 
     let _writable = WritableHold::new(&vma)?;
-    if let Some(f) = vma.file().cloned() {
-        vma.set_vm_ops(f.f_op.mmap_hold(&f, length)?);
-    }
+    vma.set_vm_ops(prep.hold);
 
     let should_populate = mmap_apply_lock_flags(&mut mm_guard, &mut vma, length, flags)?;
     let start = mm_guard.insert_vma(vma);
     mm_guard.add_total_vm(length / PAGE_SIZE);
 
-    if driver {
+    if let Some(pages) = prep.driver_pages {
         if let (Some(mm), Some(v)) = (crate::mm::current_mm(), mm_guard.find_vma_exact(start)) {
-            let _ = super::fault::insert_driver_pages(&mm, &mm_guard, v);
+            let _ = super::fault::insert_driver_pages(&mm, &mm_guard, v, &*pages);
         }
     } else {
         mm_guard.merge_adjacent(start);
@@ -241,6 +236,9 @@ struct MmapBacking {
     file: Option<FileRef>,
     offset: u64,
     seal_flags: VmFlags,
+    vm_flags: VmFlags,
+    hold: Option<super::VmHold>,
+    driver_pages: Option<Arc<dyn crate::fs::DriverPages>>,
     noexec: bool,
 }
 
@@ -253,15 +251,24 @@ fn mmap_prepare_backing(
     prot: Prot,
     is_shared: bool,
 ) -> KernelResult<MmapBacking> {
+    use crate::fs::{MmapKind, MmapReq};
+
     let pgoff = offset / PAGE_SIZE;
-    if let Some(f) = &file {
+    let spec = if let Some(f) = &file {
         if !file_mmap_ok(f, pgoff, length) {
             return Err(KernelError::Overflow);
         }
         mmap_file_ok(f, prot, is_shared)?;
-        f.f_op.mmap(f, is_shared)?;
-        f.f_op.mmap_range(f, pgoff * PAGE_SIZE, length)?;
-    }
+        let req = MmapReq {
+            offset: pgoff * PAGE_SIZE,
+            len: length,
+            shared: is_shared,
+            prot,
+        };
+        Some(f.f_op.mmap(f, &req)?)
+    } else {
+        None
+    };
     let seal_flags = match &file {
         Some(f) => crate::mm::cache::memfd::check_seals_mmap(f, prot, is_shared)?,
         None => VmFlags::empty(),
@@ -275,8 +282,15 @@ fn mmap_prepare_backing(
     {
         f.accessed(&i);
     }
-    let file = file.filter(|f| !(is_shared && crate::fs::chardev::maps_shared_anon(f)));
-    let (file, offset) = if file.is_none() && is_shared {
+    let (shared_anon, driver_pages, vm_flags, hold) = match spec {
+        Some(s) => match s.kind {
+            MmapKind::PageCache => (false, None, s.vm_flags, s.hold),
+            MmapKind::SharedAnon => (true, None, s.vm_flags, s.hold),
+            MmapKind::DriverPages(p) => (false, Some(p), s.vm_flags, s.hold),
+        },
+        None => (is_shared, None, VmFlags::empty(), None),
+    };
+    let (file, offset) = if shared_anon {
         let f = crate::fs::filesystems::ramfs::tmpfs::shmem_kernel_file_setup(b"dev/zero", length)?;
         (Some(f), 0)
     } else {
@@ -286,6 +300,9 @@ fn mmap_prepare_backing(
         file,
         offset,
         seal_flags,
+        vm_flags,
+        hold,
+        driver_pages,
         noexec,
     })
 }

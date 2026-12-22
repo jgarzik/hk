@@ -492,6 +492,10 @@ impl FileOps for FanotifyFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
+    }
+
     /// FIONREAD: the bytes a read would return now (Linux fanotify_ioctl)
     fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let g = file.private_ref::<Fanotify>().ok_or(KernelError::BadFd)?;

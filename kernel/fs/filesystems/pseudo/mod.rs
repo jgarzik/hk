@@ -20,7 +20,6 @@ use alloc::vec::Vec;
 
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryOps};
-use crate::fs::file::{File, FileOps};
 use crate::fs::inode::{Inode, InodeMode, InodeRef, NULL_INODE_OPS};
 use crate::fs::mount::{MNT_NODEV, MNT_NOEXEC, Mount, MountRef};
 use crate::fs::path_ref::Path;
@@ -68,31 +67,14 @@ impl SuperOps for PseudoSuperOps {
     }
 }
 
-/// The file operations an open of a pseudo inode without its own gets
-/// (Linux no_open_fops): ENXIO
-struct NoOpen;
-
-impl FileOps for NoOpen {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn open(&self, _file: &File) -> Result<(), KernelError> {
-        Err(KernelError::NoDeviceOrAddress)
-    }
-}
-
-static NO_OPEN: NoOpen = NoOpen;
-
-const fn pseudo(name: &'static str, magic: u64, file_ops: &'static dyn FileOps) -> Pseudo {
-    with_d_op(name, magic, file_ops, None, None)
+const fn pseudo(name: &'static str, magic: u64) -> Pseudo {
+    with_d_op(name, magic, None, None)
 }
 
 /// One with dentry operations of its own (Linux init_pseudo's dops)
 const fn with_d_op(
     name: &'static str,
     magic: u64,
-    file_ops: &'static dyn FileOps,
     d_op: Option<&'static DentryOps>,
     show_path: Option<ShowPath>,
 ) -> Pseudo {
@@ -102,7 +84,6 @@ const fn with_d_op(
             fs_flags: fs_flags::FS_PSEUDO,
             mount: pseudo_mount,
             kill_sb: crate::fs::superblock::kill_anon_super,
-            file_ops,
             owner: None,
             next: crate::fs::superblock::FsNext::new(None),
             fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
@@ -113,17 +94,16 @@ const fn with_d_op(
     }
 }
 
-pub static PIPEFS: Pseudo = pseudo("pipefs", PIPEFS_MAGIC, &NO_OPEN);
-pub static SOCKFS: Pseudo = pseudo("sockfs", SOCKFS_MAGIC, &NO_OPEN);
-pub static ANON_INODEFS: Pseudo = pseudo("anon_inodefs", ANON_INODE_FS_MAGIC, &NO_OPEN);
+pub static PIPEFS: Pseudo = pseudo("pipefs", PIPEFS_MAGIC);
+pub static SOCKFS: Pseudo = pseudo("sockfs", SOCKFS_MAGIC);
+pub static ANON_INODEFS: Pseudo = pseudo("anon_inodefs", ANON_INODE_FS_MAGIC);
 pub static NSFS: Pseudo = with_d_op(
     "nsfs",
     NSFS_MAGIC,
-    &nsfs::NS_FILE_OPS,
     Some(&nsfs::NS_DENTRY_OPS),
     Some(nsfs::nsfs_show_path),
 );
-pub static BDEV: Pseudo = pseudo("bdev", BDEVFS_MAGIC, &NO_OPEN);
+pub static BDEV: Pseudo = pseudo("bdev", BDEVFS_MAGIC);
 
 const ALL: [&Pseudo; 5] = [&PIPEFS, &SOCKFS, &ANON_INODEFS, &NSFS, &BDEV];
 

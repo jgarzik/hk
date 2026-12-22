@@ -553,7 +553,6 @@ pub static ROOTFS_TYPE: FileSystemType = FileSystemType {
     fs_flags: 0,
     mount: tmpfs_mount,
     kill_sb: rootfs_kill_sb,
-    file_ops: &super::TMPFS_FILE_OPS,
     owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
@@ -590,9 +589,13 @@ pub fn shmem_file_setup(
     let dentry = crate::fs::Dentry::tmpfile_named(&mnt.root, name, inode.clone())?;
     let w = mnt.want_write()?;
     let iw = inode.get_write_access()?;
-    crate::fs::File::try_alloc_with(dentry, Some(mnt), flags, &super::TMPFS_FILE_OPS, |f| {
+    let f_op = inode.i_fop();
+    crate::fs::File::try_alloc_with(dentry, Some(mnt), flags, f_op, |f| {
         f.write_access = Some(w);
         f.i_write = Some(iw);
+        // Linux shmem_file_setup uses alloc_file_pseudo (no shmem_file_open),
+        // so a memfd starts without FMODE_CAN_ODIRECT until reopened via /proc/self/fd.
+        f.clear_f_mode(crate::fs::FMode::CAN_ODIRECT);
         Ok(())
     })
 }
@@ -609,7 +612,6 @@ pub static TMPFS_TYPE: FileSystemType = FileSystemType {
     fs_flags: 0,
     mount: tmpfs_mount,
     kill_sb: crate::fs::superblock::kill_anon_super,
-    file_ops: &super::TMPFS_FILE_OPS,
     owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),

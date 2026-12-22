@@ -108,7 +108,6 @@ pub fn sys_writev(fd: crate::task::Fd, iov: UserPtr<IoVec>, iovcnt: i32) -> Kern
         &import_iovec(iov, iovcnt)?,
         None,
         RwFlags::empty(),
-        None,
         true,
     )
 }
@@ -143,7 +142,6 @@ pub fn sys_pwritev(
         &import_iovec(iov, iovcnt)?,
         Some(at),
         RwFlags::empty(),
-        None,
         true,
     )
 }
@@ -151,7 +149,6 @@ pub fn sys_pwritev(
 /// The RWF_* flags of preadv2/pwritev2 as I/O flags (Linux
 /// kiocb_set_rw_flags): unknown or unsupported ones are EOPNOTSUPP,
 /// RWF_APPEND with RWF_NOAPPEND EINVAL; RWF_SYNC implies RWF_DSYNC.
-/// RWF_APPEND and RWF_NOAPPEND go to `File::write_iter`'s `append`.
 pub fn rwf_check(flags: i32) -> KernelResult<RwFlags> {
     if flags & !RWF_SUPPORTED != 0 {
         return Err(KernelError::OperationNotSupported);
@@ -168,34 +165,14 @@ pub fn rwf_check(flags: i32) -> KernelResult<RwFlags> {
         (RWF_DSYNC, RwFlags::DSYNC),
         (RWF_SYNC, RwFlags::DSYNC | RwFlags::SYNC),
         (RWF_NOWAIT, RwFlags::NOWAIT),
+        (RWF_APPEND, RwFlags::APPEND),
+        (RWF_NOAPPEND, RwFlags::NOAPPEND),
     ] {
         if flags & rwf != 0 {
             f |= iocb;
         }
     }
     Ok(f)
-}
-
-/// What RWF_APPEND / RWF_NOAPPEND say of O_APPEND for one write
-pub fn rwf_append(flags: i32) -> Option<bool> {
-    if flags & RWF_APPEND != 0 {
-        Some(true)
-    } else if flags & RWF_NOAPPEND != 0 {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// `flags` (a file's I/O flags, its O_APPEND as APPEND) with the
-/// RWF_APPEND / RWF_NOAPPEND of `rwf` over APPEND (Linux
-/// kiocb_set_rw_flags: IOCB_APPEND set, or cleared), for an I/O that
-/// carries its flags whole (an asynchronous O_DIRECT one)
-pub fn rwf_set_append(mut flags: RwFlags, rwf: i32) -> RwFlags {
-    if let Some(a) = rwf_append(rwf) {
-        flags.set(RwFlags::APPEND, a);
-    }
-    flags
 }
 
 /// Offset of preadv2/pwritev2: -1 is the file position
@@ -239,7 +216,6 @@ pub fn sys_pwritev2(
     _pos_h: u64,
     flags: i32,
 ) -> KernelResult<usize> {
-    let append = rwf_append(flags);
     let at = pos2(offset)?;
     let segs = import_iovec(iov, iovcnt)?;
     // As in sys_preadv2 (Linux vfs_writev)
@@ -248,5 +224,5 @@ pub fn sys_pwritev2(
     } else {
         rwf_check(flags)?
     };
-    do_writev(fd, &segs, at, f, append, true)
+    do_writev(fd, &segs, at, f, true)
 }

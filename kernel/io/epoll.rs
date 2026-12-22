@@ -771,6 +771,10 @@ impl FileOps for EpollFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
+    }
+
     fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
         let Some(ep) = file.private_ref::<Eventpoll>() else {
             return crate::io::poll::POLLERR;
@@ -859,7 +863,7 @@ pub fn sys_epoll_ctl(
     let ep_file = fget(epfd)?;
     let tf = fget(fd)?;
     // The target must poll, before the epoll checks (Linux do_epoll_ctl)
-    if !tf.f_op.can_poll(&tf) {
+    if !tf.can_poll() {
         return Err(KernelError::NotPermitted);
     }
     let ep = get_eventpoll(&ep_file).ok_or(KernelError::InvalidArgument)?;

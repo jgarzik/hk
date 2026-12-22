@@ -85,16 +85,11 @@ pub fn inode(sb: &Arc<SuperBlock>, kn: &Arc<KNode>) -> Result<InodeRef, KernelEr
         Kind::Link(_) => (InodeMode::symlink(), 0),
     };
     let now = crate::time::TIMEKEEPER.current_time();
-    let i = Inode::alloc(Inode::new(
-        kn.ino,
-        mode,
-        0,
-        0,
-        size,
-        now,
-        Some(sb),
-        &KERNFS_IOPS,
-    ))?;
+    let mut init = Inode::new(kn.ino, mode, 0, 0, size, now, Some(sb), &KERNFS_IOPS);
+    if !mode.is_symlink() {
+        init = init.with_fop(&KERNFS_FOPS);
+    }
+    let i = Inode::alloc(init)?;
     i.set_data(KfInode(kn.clone()))?;
     let saved = *kn.iattr.lock();
     if let Some(a) = saved {
@@ -567,8 +562,12 @@ impl FileOps for KernfsFops {
 
     /// Attributes poll (kernfs_file_fops), directories do not
     /// (kernfs_dir_fops)
-    fn can_poll(&self, file: &File) -> bool {
-        file.get_inode().is_some_and(|i| !i.mode().is_dir())
+    fn f_mode(&self, file: &File) -> crate::fs::FMode {
+        if file.get_inode().is_some_and(|i| !i.mode().is_dir()) {
+            crate::fs::FMode::CAN_POLL
+        } else {
+            crate::fs::FMode::empty()
+        }
     }
 }
 

@@ -706,30 +706,15 @@ impl ProtoOps for PacketSock {
         mask
     }
 
-    /// Linux packet_mmap (SOCK_PACKET: sock_no_mmap)
-    fn mmap(&self) -> Result<(), KernelError> {
+    /// Linux packet_mmap (SOCK_PACKET: sock_no_mmap; from offset 0 only)
+    fn mmap(&self, req: &crate::fs::MmapReq) -> Result<crate::fs::MmapSpec, KernelError> {
         if self.spkt() {
             return Err(KernelError::NoDevice);
         }
-        Ok(())
-    }
-
-    /// Linux packet_mmap: from offset 0 only
-    fn mmap_offset(&self, off: u64) -> Result<(), KernelError> {
-        if off != 0 {
+        if req.offset != 0 {
             return Err(KernelError::InvalidArgument);
         }
-        Ok(())
-    }
-
-    fn mmap_hold(&self, len: u64) -> Result<Option<crate::mm::vma::VmHold>, KernelError> {
-        ring::mmap_hold(self, len)
-    }
-
-    // SAFETY: ring pages, which hold only frames shared with user
-    // space; each handed out with a reference (`PgVec::map_page`)
-    unsafe fn map_page(&self, idx: u64) -> Option<u64> {
-        ring::map_page(self, idx)
+        ring::mmap(self, req.len)
     }
 
     /// SIOCINQ: length of the next frame; SIOCOUTQ: bytes of frames in

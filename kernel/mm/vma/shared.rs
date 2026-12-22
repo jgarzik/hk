@@ -146,7 +146,18 @@ impl SharedRegion {
         debug_assert!(held, "shared region page without a reference");
         Some(phys)
     }
+}
 
+// SAFETY: `SharedRegion` owns RAM frames dedicated to user/kernel shared
+// buffers (rings, DRM dumb buffers), and `map_page` increments each frame's
+// refcount before handing its physical address out for a PTE.
+unsafe impl crate::fs::DriverPages for SharedRegion {
+    fn page(&self, idx: u64) -> Option<u64> {
+        self.map_page(idx)
+    }
+}
+
+impl SharedRegion {
     /// The address of `size` bytes at `off`, aligned for `align`
     fn ptr(&self, off: usize, size: usize, align: usize) -> *mut u8 {
         assert!(

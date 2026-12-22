@@ -51,14 +51,14 @@ use crate::util::error::KernelResult;
 pub use dac::{MAY_EXEC, MAY_READ, MAY_WRITE};
 pub use dentry::{DCACHE, Dentry, DentryRef, is_subdir};
 pub use file::{
-    CHAR_FILE_OPS, DirContext, DirEntry, File, FileOps, FileRef, RwFlags, file_count, flags,
+    DirContext, DirEntry, DriverPages, FMode, File, FileOps, FileRef, MmapKind, MmapReq, MmapSpec,
+    RwFlags, file_count, flags,
 };
-pub use filesystems::ramfs::{RAMFS_FILE_OPS, ramfs_create_chrdev, ramfs_create_dir};
+pub use filesystems::ramfs::{ramfs_create_chrdev, ramfs_create_dir};
 pub use fsstruct::{FsStruct, exit_task_fs, get_task_fs, init_task_fs};
 pub use inode::{DevId, FileType, Inode, InodeMode, InodeRef};
 pub use ioctl::IoctlCmd;
 pub use namei::{LookupFlags, lookup_one, lookup_path, lookup_path_at, lookup_path_flags};
-pub use pageio::blkdev_ops::BLOCK_FILE_OPS;
 pub use path_ref::Path;
 pub use superblock::{LinuxStatFs, SuperBlock, init_fs_registry};
 
@@ -92,10 +92,7 @@ pub fn open_exec(path: Path) -> KernelResult<FileRef> {
     if !inode.mode().is_file() {
         return Err(KernelError::PermissionDenied);
     }
-    let f_op: &'static dyn FileOps = dentry
-        .superblock()
-        .map(|sb| sb.fs_type.file_ops)
-        .unwrap_or(&filesystems::ramfs::RAMFS_FILE_OPS);
+    let f_op = inode.i_fop();
     File::try_alloc(dentry, Some(path.mnt.clone()), flags::O_RDONLY, f_op)
 }
 

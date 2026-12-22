@@ -405,9 +405,8 @@ fn write_async(
     flags: RwFlags,
 ) -> Result<Option<usize>, KernelError> {
     let count = io_len(&*io);
-    let append = Some(flags.contains(RwFlags::APPEND));
     let sync = |io: &dyn AsyncIo| {
-        file.write_iter(&mut IovSource::async_io(io), Some(pos), flags, append)
+        file.write_iter(&mut IovSource::async_io(io), Some(pos), flags)
             .map(Some)
     };
     if count == 0

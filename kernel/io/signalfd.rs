@@ -311,6 +311,10 @@ impl FileOps for SignalfdFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL | crate::fs::FMode::NOWAIT
+    }
+
     fn read_iter(
         &self,
         file: &File,

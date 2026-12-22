@@ -649,33 +649,28 @@ impl GfxDriver for ModDrmDev {
         Ok(())
     }
 
-    fn maps_driver_pages(&self) -> bool {
-        true
-    }
-
-    fn validate_mmap_range(&self, file_id: u64, offset: u64, len: u64) -> Result<(), KernelError> {
-        if len == 0 {
+    fn mmap(
+        &self,
+        file_id: u64,
+        req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
+        if !req.shared || req.len == 0 {
             return Err(KernelError::InvalidArgument);
         }
-        let st = self.state.lock();
-        if st.dumb_buffers.iter().any(|d| {
-            d.owner == file_id && !d.handle_closed && d.mmap_offset == offset && len <= d.size
-        }) {
-            Ok(())
-        } else {
-            Err(KernelError::InvalidArgument)
-        }
-    }
-
-    fn map_dumb_page(&self, file_id: u64, offset: u64, idx: u64) -> Option<u64> {
         let region = {
             let st = self.state.lock();
             st.dumb_buffers
                 .iter()
-                .find(|d| d.owner == file_id && !d.handle_closed && d.mmap_offset == offset)
+                .find(|d| {
+                    d.owner == file_id
+                        && !d.handle_closed
+                        && d.mmap_offset == req.offset
+                        && req.len <= d.size
+                })
                 .map(|d| Arc::clone(&d.region))
-        }?;
-        region.map_page(idx)
+        }
+        .ok_or(KernelError::InvalidArgument)?;
+        Ok(crate::fs::MmapSpec::driver_pages(region))
     }
 
     fn file_close(&self, file_id: u64) {

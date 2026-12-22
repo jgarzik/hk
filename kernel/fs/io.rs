@@ -71,15 +71,15 @@ pub fn file_readv(
     file.read_iter(&mut IovDest::user(segs, MAX_RW_COUNT), at, flags)
 }
 
-/// Write `segs` to `file` as one write (see `File::write_iter`)
+/// Write `segs` to `file` as one write (see `File::write_iter`).
+/// `flags` must already be resolved via [`File::resolve_rw_flags`].
 pub fn file_writev(
     file: &File,
     segs: &[IoVec],
     at: Option<u64>,
     flags: RwFlags,
-    append: Option<bool>,
 ) -> Result<usize, KernelError> {
-    file.write_iter(&mut IovSource::user(segs, MAX_RW_COUNT), at, flags, append)
+    file.write_iter(&mut IovSource::user(segs, MAX_RW_COUNT), at, flags)
 }
 
 /// Files with a position (regular, block device)
@@ -140,18 +140,19 @@ pub fn do_readv(
     }
     let _pos = at.is_none().then(|| file.pos_lock());
     verify_area(&file, at, seg_len(segs))?;
+    let flags = file.resolve_rw_flags(flags);
     file_readv(&file, segs, at, flags).map_err(|e| rw_err(e, at, flags))
 }
 
 /// Write `segs` to `fd` as one write at `at`, or at the file position
-/// (under f_pos_lock) when None (Linux vfs_write, vfs_writev); `append`
-/// as for `File::write_at`; `vectored` as for `do_readv`
+/// (under f_pos_lock) when None (Linux vfs_write, vfs_writev); `flags`
+/// carries per-call `RWF_*` flags (`APPEND`/`NOAPPEND` resolved once against
+/// `O_APPEND`); `vectored` as for `do_readv`
 pub fn do_writev(
     fd: Fd,
     segs: &[IoVec],
     at: Option<u64>,
     flags: RwFlags,
-    append: Option<bool>,
     vectored: bool,
 ) -> KernelResult<usize> {
     let file = fget(fd)?;
@@ -167,7 +168,8 @@ pub fn do_writev(
     }
     let _pos = at.is_none().then(|| file.pos_lock());
     verify_area(&file, at, seg_len(segs))?;
-    file_writev(&file, segs, at, flags, append).map_err(|e| rw_err(e, at, flags))
+    let flags = file.resolve_rw_flags(flags);
+    file_writev(&file, segs, at, flags).map_err(|e| rw_err(e, at, flags))
 }
 
 /// One user buffer as a segment, cut to MAX_RW_COUNT, after the EFAULT
@@ -195,14 +197,7 @@ pub fn sys_read(fd: Fd, buf: UserPtr<u8>, count: u64) -> KernelResult<usize> {
 
 /// sys_write - write to a file descriptor
 pub fn sys_write(fd: Fd, buf: UserPtr<u8>, count: u64) -> KernelResult<usize> {
-    do_writev(
-        fd,
-        &import_ubuf(buf, count)?,
-        None,
-        RwFlags::empty(),
-        None,
-        false,
-    )
+    do_writev(fd, &import_ubuf(buf, count)?, None, RwFlags::empty(), false)
 }
 
 /// sys_pread64 - read at an offset without moving the file position
@@ -226,7 +221,6 @@ pub fn sys_pwrite64(fd: Fd, buf: UserPtr<u8>, count: u64, offset: i64) -> Kernel
         &import_ubuf(buf, count)?,
         Some(at),
         RwFlags::empty(),
-        None,
         false,
     )
 }

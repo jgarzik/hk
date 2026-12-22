@@ -92,6 +92,10 @@ impl FileOps for PidfdFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
+    }
+
     fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
         let Some(pidfd) = file.private_ref::<Pidfd>() else {
             return crate::io::poll::POLLERR;

@@ -251,16 +251,19 @@ pub static CGROUPFS_INODE_OPS: CgroupfsInodeOps = CgroupfsInodeOps;
 /// Create a cgroup directory inode
 fn create_cgroup_dir_inode(parent: &Inode, cgroup: &Arc<Cgroup>) -> Result<InodeRef, KernelError> {
     let sb = parent.superblock().expect("superblock dropped");
-    let inode = Inode::alloc(Inode::new(
-        cgroup.ino,
-        InodeMode::directory(0o755),
-        0,
-        0,
-        0,
-        current_time(),
-        Some(sb),
-        &CGROUPFS_INODE_OPS,
-    ))?;
+    let inode = Inode::alloc(
+        Inode::new(
+            cgroup.ino,
+            InodeMode::directory(0o755),
+            0,
+            0,
+            0,
+            current_time(),
+            Some(sb),
+            &CGROUPFS_INODE_OPS,
+        )
+        .with_fop(&CGROUPFS_FILE_OPS),
+    )?;
     inode.set_data(CgroupfsInodeData::Directory {
         cgroup: Arc::downgrade(cgroup),
     })?;
@@ -279,16 +282,19 @@ fn create_control_file_inode(
     } else {
         0o444
     };
-    let inode = Inode::alloc(Inode::new(
-        sb.alloc_ino(),
-        InodeMode::regular(mode),
-        0,
-        0,
-        0,
-        current_time(),
-        Some(sb),
-        &CGROUPFS_INODE_OPS,
-    ))?;
+    let inode = Inode::alloc(
+        Inode::new(
+            sb.alloc_ino(),
+            InodeMode::regular(mode),
+            0,
+            0,
+            0,
+            current_time(),
+            Some(sb),
+            &CGROUPFS_INODE_OPS,
+        )
+        .with_fop(&CGROUPFS_FILE_OPS),
+    )?;
     inode.set_data(CgroupfsInodeData::ControlFile {
         cgroup: Arc::downgrade(cgroup),
         file_type,
@@ -316,16 +322,19 @@ fn create_subsys_file_inode(
         0o444
     };
 
-    let inode = Inode::alloc(Inode::new(
-        sb.alloc_ino(),
-        InodeMode::regular(mode),
-        0,
-        0,
-        0,
-        current_time(),
-        Some(sb),
-        &CGROUPFS_INODE_OPS,
-    ))?;
+    let inode = Inode::alloc(
+        Inode::new(
+            sb.alloc_ino(),
+            InodeMode::regular(mode),
+            0,
+            0,
+            0,
+            current_time(),
+            Some(sb),
+            &CGROUPFS_INODE_OPS,
+        )
+        .with_fop(&CGROUPFS_FILE_OPS),
+    )?;
     inode.set_data(CgroupfsInodeData::SubsysFile {
         cgroup: Arc::downgrade(cgroup),
         controller,
@@ -588,8 +597,12 @@ impl FileOps for CgroupfsFileOps {
 
     /// Control files are kernfs attributes, which poll; directories do
     /// not (Linux kernfs_dir_fops)
-    fn can_poll(&self, file: &File) -> bool {
-        file.get_inode().is_some_and(|i| !i.mode().is_dir())
+    fn f_mode(&self, file: &File) -> crate::fs::FMode {
+        if file.get_inode().is_some_and(|i| !i.mode().is_dir()) {
+            crate::fs::FMode::CAN_POLL
+        } else {
+            crate::fs::FMode::empty()
+        }
     }
 
     /// Generate the content and copy it from `at` or the file position
@@ -843,16 +856,19 @@ fn cgroupfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
         .ok_or(KernelError::InvalidArgument)?;
 
     // Create root inode
-    let root_inode = Inode::alloc(Inode::new(
-        root_cg.ino,
-        InodeMode::directory(0o755),
-        0,
-        0,
-        0,
-        current_time(),
-        Some(sb),
-        &CGROUPFS_INODE_OPS,
-    ))?;
+    let root_inode = Inode::alloc(
+        Inode::new(
+            root_cg.ino,
+            InodeMode::directory(0o755),
+            0,
+            0,
+            0,
+            current_time(),
+            Some(sb),
+            &CGROUPFS_INODE_OPS,
+        )
+        .with_fop(&CGROUPFS_FILE_OPS),
+    )?;
     root_inode.set_data(CgroupfsInodeData::Directory {
         cgroup: Arc::downgrade(&root_cg),
     })?;
@@ -880,7 +896,6 @@ pub static CGROUPFS_TYPE: FileSystemType = FileSystemType {
     fs_flags: crate::fs::superblock::fs_flags::FS_PSEUDO,
     mount: cgroupfs_mount,
     kill_sb: cgroup_kill_sb,
-    file_ops: &CGROUPFS_FILE_OPS,
     owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),

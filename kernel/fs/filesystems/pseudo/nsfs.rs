@@ -414,16 +414,19 @@ pub fn ns_get_path(ns: NsRef) -> Result<Path, KernelError> {
         Err(ptr) => ptr,
     };
     let inum = ns.inum();
-    let inode = Inode::alloc(Inode::new(
-        u64::from(inum),
-        InodeMode::regular(0o444),
-        0,
-        0,
-        0,
-        crate::time::TIMEKEEPER.current_time(),
-        Some(&mnt.sb),
-        &NS_INODE_OPS,
-    ))?;
+    let inode = Inode::alloc(
+        Inode::new(
+            u64::from(inum),
+            InodeMode::regular(0o444),
+            0,
+            0,
+            0,
+            crate::time::TIMEKEEPER.current_time(),
+            Some(&mnt.sb),
+            &NS_INODE_OPS,
+        )
+        .with_fop(&NS_FILE_OPS),
+    )?;
     let name = alloc::format!("{}:[{inum}]", ns.name());
     inode.set_data(NsInode::new(ns.clone()))?;
     let d = DentryRef::new(Dentry::new_pseudo(name.as_bytes(), inode, &mnt.sb)?)?;

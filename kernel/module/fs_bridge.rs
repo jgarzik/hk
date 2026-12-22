@@ -1106,16 +1106,12 @@ impl FileOps for ModuleFs {
         self
     }
 
-    fn can_poll(&self, _file: &File) -> bool {
-        false
-    }
-
-    fn can_odirect(&self, file: &File) -> bool {
-        self.ops.can_odirect != 0 && file.get_inode().is_some_and(|i| i.mode().is_file())
-    }
-
-    fn can_async_dio(&self, file: &File) -> bool {
-        self.can_odirect(file)
+    fn f_mode(&self, file: &File) -> crate::fs::FMode {
+        if self.ops.can_odirect != 0 && file.get_inode().is_some_and(|i| i.mode().is_file()) {
+            crate::fs::FMode::CAN_ODIRECT | crate::fs::FMode::CAN_ASYNC_DIO
+        } else {
+            crate::fs::FMode::empty()
+        }
     }
 
     fn dio_submit(
@@ -1129,10 +1125,14 @@ impl FileOps for ModuleFs {
         fs_dio::submit(self, file, io, pos, write, flags)
     }
 
-    fn mmap(&self, file: &File, _shared: bool) -> Result<(), KernelError> {
+    fn mmap(
+        &self,
+        file: &File,
+        _req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
         match file.get_inode() {
             Some(i) if i.mode().is_dir() => Err(KernelError::NoDevice),
-            _ => Ok(()),
+            _ => Ok(crate::fs::MmapSpec::page_cache()),
         }
     }
 
@@ -1310,7 +1310,6 @@ pub(crate) fn register_mod_fs(ops: HkFsOps) -> Result<*mut ModuleFs, KernelError
         fs_flags: ops.fs_flags,
         mount: mod_fs_mount,
         kill_sb: kill_block_super,
-        file_ops: mfs_ref,
         owner: mfs_ref.owner.clone(),
         next: FsNext::new(None),
         fs_supers: FsSupers::new(WeakList::new()),

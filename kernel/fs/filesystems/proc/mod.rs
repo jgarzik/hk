@@ -1117,7 +1117,7 @@ fn mk_inode(
     mode: InodeMode,
     data: ProcfsInodeData,
 ) -> Result<InodeRef, KernelError> {
-    let inode = Inode::alloc(Inode::new(
+    let mut init = Inode::new(
         sb.alloc_ino(),
         mode,
         0,
@@ -1126,7 +1126,11 @@ fn mk_inode(
         current_time(),
         Some(sb),
         &PROCFS_INODE_OPS,
-    ))?;
+    );
+    if !mode.is_symlink() {
+        init = init.with_fop(&PROCFS_FILE_OPS);
+    }
+    let inode = Inode::alloc(init)?;
     // A fixed symlink's target in the inode (Linux proc_symlink's
     // de->data as i_link, simple_get_link)
     if let ProcfsInodeData::FixedLink(t) = &data {
@@ -1150,16 +1154,19 @@ struct DirBuild {
 impl DirBuild {
     /// A new empty directory, its inode numbered now
     fn new(sb: &Arc<SuperBlock>) -> Result<Self, KernelError> {
-        let inode = Inode::alloc(Inode::new(
-            sb.alloc_ino(),
-            InodeMode::directory(0o555),
-            0,
-            0,
-            0,
-            current_time(),
-            Some(sb),
-            &PROCFS_INODE_OPS,
-        ))?;
+        let inode = Inode::alloc(
+            Inode::new(
+                sb.alloc_ino(),
+                InodeMode::directory(0o555),
+                0,
+                0,
+                0,
+                current_time(),
+                Some(sb),
+                &PROCFS_INODE_OPS,
+            )
+            .with_fop(&PROCFS_FILE_OPS),
+        )?;
         Ok(Self {
             inode,
             files: BTreeMap::new(),
@@ -1458,7 +1465,6 @@ pub static PROCFS_TYPE: FileSystemType = FileSystemType {
         | crate::fs::superblock::fs_flags::FS_USERNS_MOUNT_RESTRICTED,
     mount: procfs_mount,
     kill_sb: proc_kill_sb,
-    file_ops: &PROCFS_FILE_OPS,
     owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),

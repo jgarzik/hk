@@ -98,7 +98,6 @@ pub static SYSFS_TYPE: FileSystemType = FileSystemType {
     fs_flags: fs_flags::FS_PSEUDO | fs_flags::FS_USERNS_MOUNT_RESTRICTED,
     mount,
     kill_sb: sysfs_kill_sb,
-    file_ops: &kernfs::vfs::KERNFS_FOPS,
     owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),

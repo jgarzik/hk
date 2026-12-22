@@ -1042,24 +1042,27 @@ impl FileOps for RamfsFileOps {
         self
     }
 
-    /// No poll (Linux ramfs/shmem file and dir operations)
-    fn can_poll(&self, _file: &File) -> bool {
-        false
-    }
-
     /// A tmpfs regular file (Linux shmem_file_open sets
     /// FMODE_CAN_ODIRECT; shmem_dir_operations and ramfs have no such
-    /// open, ramfs_aops no ->direct_IO)
-    fn can_odirect(&self, file: &File) -> bool {
-        self.shmem && file.get_inode().is_some_and(|i| i.mode().is_file())
+    /// open, ramfs_aops no ->direct_IO). No poll.
+    fn f_mode(&self, file: &File) -> crate::fs::FMode {
+        if self.shmem && file.get_inode().is_some_and(|i| i.mode().is_file()) {
+            crate::fs::FMode::CAN_ODIRECT
+        } else {
+            crate::fs::FMode::empty()
+        }
     }
 
     /// Regular files map their data (Linux generic_file_mmap);
     /// directories have no mmap
-    fn mmap(&self, file: &File, _shared: bool) -> Result<(), KernelError> {
+    fn mmap(
+        &self,
+        file: &File,
+        _req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
         match file.get_inode() {
             Some(i) if i.mode().is_dir() => Err(KernelError::NoDevice),
-            _ => Ok(()),
+            _ => Ok(crate::fs::MmapSpec::page_cache()),
         }
     }
 
@@ -1242,7 +1245,6 @@ pub static RAMFS_TYPE: FileSystemType = FileSystemType {
     fs_flags: 0,
     mount: ramfs_mount,
     kill_sb: ramfs_kill_sb,
-    file_ops: &RAMFS_FILE_OPS,
     owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
@@ -1275,12 +1277,18 @@ fn new_inode(
     reserve_inode(sb)?;
     let (ino, w) = (sb.alloc_ino(), Some(sb));
     let ops = &RAMFS_INODE_OPS;
+    let is_tmpfs = tmpfs::with(sb, |_| ()).is_some();
+    let f_op: &'static dyn FileOps = if is_tmpfs {
+        &TMPFS_FILE_OPS
+    } else {
+        &RAMFS_FILE_OPS
+    };
     let mut i = match &kind {
         Kind::Dev(rdev) => Inode::new_device(ino, mode, uid, gid, *rdev, time, w, ops),
         Kind::Symlink(t) => Inode::new(ino, mode, uid, gid, t.len() as u64, time, w, ops),
-        _ => Inode::new(ino, mode, uid, gid, 0, time, w, ops),
+        Kind::File | Kind::Dir => Inode::new(ino, mode, uid, gid, 0, time, w, ops).with_fop(f_op),
     };
-    if tmpfs::with(sb, |_| ()).is_some() {
+    if is_tmpfs {
         i.i_generation = crate::random::get_random_u32();
     }
     let inode = Inode::alloc(i).inspect_err(|_| free_inode(sb))?;

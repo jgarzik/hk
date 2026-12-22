@@ -272,25 +272,16 @@ fn open_acct_file(path: &[u8]) -> KernelResult<FileRef> {
             .into_parts();
 
     // file_open_name(O_WRONLY | O_APPEND): may_open, then a regular file
-    if let Some(inode) = dentry.get_inode() {
-        let wflags = flags::O_WRONLY | flags::O_APPEND;
-        dac::may_open(&dac::cred(), &inode, dac::acc_mode(wflags), wflags)?;
-        if !inode.mode().is_file() {
-            return Err(KernelError::PermissionDenied); // not a regular file
-        }
+    let inode = dentry.get_inode().ok_or(KernelError::NotFound)?;
+    let wflags = flags::O_WRONLY | flags::O_APPEND;
+    dac::may_open(&dac::cred(), &inode, dac::acc_mode(wflags), wflags)?;
+    if !inode.mode().is_file() {
+        return Err(KernelError::PermissionDenied); // not a regular file
     }
 
     // Open for writing: hold write access (EROFS on a read-only fs)
-    let w = match dentry.get_inode() {
-        Some(_) => Some(mnt.want_write()?),
-        None => None,
-    };
-    // The filesystem's file operations, as an open(2) of it gets
-    // (NULL_FILE_OPS made every record write fail)
-    let f_op: &'static dyn crate::fs::FileOps = dentry
-        .superblock()
-        .map(|sb| sb.fs_type.file_ops)
-        .unwrap_or(&crate::fs::filesystems::ramfs::RAMFS_FILE_OPS);
+    let w = Some(mnt.want_write()?);
+    let f_op = inode.i_fop();
     File::try_alloc_with(
         dentry,
         Some(mnt),

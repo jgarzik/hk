@@ -30,6 +30,10 @@ impl FileOps for BpfMapFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
+    }
+
     /// No map type here has a map_poll (ring buffers do): EPOLLERR
     /// (Linux bpf_map_poll)
     fn poll(&self, _file: &File, _pt: Option<&mut PollTable<'_>>) -> u16 {
@@ -62,11 +66,6 @@ static BPF_PROG_FOPS: BpfProgFileOps = BpfProgFileOps;
 impl FileOps for BpfProgFileOps {
     fn as_any(&self) -> &dyn core::any::Any {
         self
-    }
-
-    /// No poll (Linux bpf_prog_fops): poll and select see it ready
-    fn can_poll(&self, _file: &File) -> bool {
-        false
     }
 
     fn release(&self, _file: &File) -> Result<(), KernelError> {

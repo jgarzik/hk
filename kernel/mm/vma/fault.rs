@@ -136,20 +136,22 @@ fn area_of(vma: &super::Vma) -> Area {
 }
 
 /// Map the driver's pages of the new mapping `vma` of `mm` (its
-/// `FileOps::map_page`, Linux vm_insert_pages from f_op->mmap), page
+/// [`DriverPages`], Linux `vm_insert_pages` from `f_op->mmap`), page
 /// `i` of it at `vma.start + i` pages, until the driver has no more;
 /// the mmap_lock held for writing (`map`). Read-only and copy-on-write
 /// in a private mapping. ENOMEM if a page table cannot be allocated.
-pub fn insert_driver_pages(mm: &Mm, map: &VmaMap, vma: &super::Vma) -> Result<(), KernelError> {
+pub fn insert_driver_pages(
+    mm: &Mm,
+    map: &VmaMap,
+    vma: &super::Vma,
+    pages: &dyn crate::fs::DriverPages,
+) -> Result<(), KernelError> {
     let area = area_of(vma);
-    let Some(f) = &area.file else { return Ok(()) };
     let t = PgTables::new(mm, map);
     let mut addr = area.start;
     while addr < area.end {
         let idx = (addr - area.start) / PAGE_SIZE;
-        // SAFETY: the page goes into this mapping's PTE with the
-        // reference map_page took, dropped when the entry goes
-        let Some(Ok(page)) = (unsafe { f.f_op.map_page(f, area.offset, idx) }) else {
+        let Some(page) = pages.page(idx) else {
             break;
         };
         let Ok(ptep) = leaf(mm, t, addr) else {

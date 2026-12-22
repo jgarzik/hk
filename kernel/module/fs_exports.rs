@@ -276,9 +276,10 @@ pub unsafe extern "C" fn hk_inode_new(
         return core::ptr::null_mut();
     };
     let fs = msd.fs;
+    let inode_mode = InodeMode(mode);
     let mut init = Inode::new(
         ino,
-        InodeMode(mode),
+        inode_mode,
         uid,
         gid,
         size,
@@ -286,6 +287,9 @@ pub unsafe extern "C" fn hk_inode_new(
         Some(&sb_arc),
         fs.i_ops(),
     );
+    if inode_mode.is_file() || inode_mode.is_dir() {
+        init.i_fop = fs;
+    }
     init.rdev = DevId::from_user(rdev);
     init.i_generation = generation;
     let Ok(inode) = Inode::alloc(init) else {

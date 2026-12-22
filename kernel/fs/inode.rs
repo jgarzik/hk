@@ -1032,6 +1032,10 @@ pub struct Inode {
     /// [`Inode::i_op`]
     i_op: &'static dyn InodeOps,
 
+    /// Default file operations for opens of this inode (Linux `inode->i_fop`),
+    /// read through [`Inode::i_fop`].
+    i_fop: &'static dyn super::file::FileOps,
+
     /// Directory operation semaphore (like Linux i_rwsem)
     ///
     /// This lock serializes directory operations: create, mkdir, unlink,
@@ -1303,6 +1307,7 @@ impl Inode {
             mtime,
             sb: sb.cloned(),
             i_op,
+            i_fop: default_i_fop(mode),
             i_generation: 0,
         }
     }
@@ -1398,6 +1403,7 @@ impl Inode {
             ctime: InodeTime::new(t),
             sb: ManuallyDrop::new(i.sb),
             i_op: i.i_op,
+            i_fop: i.i_fop,
             i_rwsem: RwSem::new(()),
             i_dio_count: AtomicU32::new(0),
             i_pipe: ManuallyDrop::new(Spinlock::new(None)),
@@ -1712,6 +1718,12 @@ impl Inode {
     pub fn i_op(&self) -> &'static dyn InodeOps {
         self.poison_check();
         self.i_op
+    }
+
+    /// Its file operations (Linux `inode->i_fop`). Panics on a poisoned inode.
+    pub fn i_fop(&self) -> &'static dyn super::file::FileOps {
+        self.poison_check();
+        self.i_fop
     }
 
     /// Its page cache (Linux inode->i_mapping, which is its own
@@ -2313,6 +2325,20 @@ impl Drop for InodeWrite {
     }
 }
 
+/// Default `inode->i_fop` based on file type (Linux `init_special_inode` +
+/// `no_open_fops` for non-special inodes until the filesystem sets its own).
+fn default_i_fop(mode: InodeMode) -> &'static dyn super::file::FileOps {
+    if mode.is_chrdev() {
+        &super::file::CHAR_FILE_OPS
+    } else if mode.is_blkdev() {
+        &super::pageio::blkdev_ops::BLOCK_FILE_OPS
+    } else if mode.is_fifo() {
+        &crate::io::pipe::FIFO_FOPS
+    } else {
+        &super::file::NO_OPEN_FOPS
+    }
+}
+
 /// What a new inode starts with ([`Inode::new`], [`Inode::new_device`]):
 /// [`Inode::alloc`] builds the inode from it in place
 pub struct InodeInit {
@@ -2327,9 +2353,22 @@ pub struct InodeInit {
     /// new_inode(sb)); None for one of no filesystem
     pub sb: Option<Arc<SuperBlock>>,
     pub i_op: &'static dyn InodeOps,
+    /// Default file operations (Linux `inode->i_fop`). Special inodes default
+    /// to their subsystem ops (`CHAR_FILE_OPS`, `BLOCK_FILE_OPS`, `FIFO_FOPS`);
+    /// regular/directory inodes default to `NO_OPEN_FOPS` until set via
+    /// [`InodeInit::with_fop`].
+    pub i_fop: &'static dyn super::file::FileOps,
     /// Set by the filesystem before [`Inode::alloc`] (Linux
     /// i_generation)
     pub i_generation: u32,
+}
+
+impl InodeInit {
+    /// Set this inode's file operations (`inode->i_fop`).
+    pub fn with_fop(mut self, f_op: &'static dyn super::file::FileOps) -> Self {
+        self.i_fop = f_op;
+        self
+    }
 }
 
 /// Linux evict: the inode, I_FREEING with no reference left, leaves the
@@ -2471,6 +2510,7 @@ const _: () = {
         ctime,
         sb,
         i_op,
+        i_fop,
         i_rwsem,
         i_dio_count,
         i_pipe,

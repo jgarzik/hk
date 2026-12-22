@@ -185,24 +185,14 @@ pub trait GfxDriver: Send + Sync {
         Ok(())
     }
 
-    /// True if dumb buffers are RAM-backed and mapped via `map_dumb_page` (`VM_MIXEDMAP`).
-    fn maps_driver_pages(&self) -> bool {
-        false
-    }
-
-    /// Validate byte `(offset, len)` passed to `mmap` on `/dev/dri/cardN` by `file_id`.
-    fn validate_mmap_range(
+    /// Validate an `mmap` request on `/dev/dri/cardN` by `file_id` and return
+    /// its [`MmapSpec`](crate::fs::MmapSpec).
+    fn mmap(
         &self,
         _file_id: u64,
-        _offset: u64,
-        _len: u64,
-    ) -> Result<(), KernelError> {
-        Ok(())
-    }
-
-    /// Return the refcounted RAM frame PA for page `idx` of `file_id`'s dumb buffer at `offset`.
-    fn map_dumb_page(&self, _file_id: u64, _offset: u64, _idx: u64) -> Option<u64> {
-        None
+        _req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
+        Ok(crate::fs::MmapSpec::page_cache())
     }
 
     /// Release all per-open resources (FBs, dumb buffers) owned by `file_id` on close.
@@ -313,30 +303,13 @@ impl CharDevice for GfxCharDevice {
         true
     }
 
-    fn mmap_ok(&self) -> bool {
-        true
-    }
-
-    fn mmap_check(&self, file: &File, shared: bool) -> Result<(), KernelError> {
-        let (drv, _) = Self::bound_file(file).ok_or(KernelError::NoDeviceOrAddress)?;
-        if drv.maps_driver_pages() && !shared {
-            return Err(KernelError::InvalidArgument);
-        }
-        Ok(())
-    }
-
-    fn maps_driver_pages(&self, file: &File) -> bool {
-        Self::bound_file(file).is_some_and(|(drv, _)| drv.maps_driver_pages())
-    }
-
-    fn mmap_range(&self, file: &File, offset: u64, len: u64) -> Result<(), KernelError> {
+    fn mmap(
+        &self,
+        file: &File,
+        req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
         let (drv, fid) = Self::bound_file(file).ok_or(KernelError::NoDeviceOrAddress)?;
-        drv.validate_mmap_range(fid, offset, len)
-    }
-
-    unsafe fn map_page(&self, file: &File, off: u64, idx: u64) -> Option<Result<u64, KernelError>> {
-        let (drv, fid) = Self::bound_file(file)?;
-        drv.map_dumb_page(fid, off, idx).map(Ok)
+        drv.mmap(fid, req)
     }
 
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {

@@ -6,7 +6,7 @@ use crate::fs::FileRef;
 use crate::fs::namei::{
     Dfd, Nd, filename_lookup, filename_lookup_from, filename_lookup_start, getname, path_start,
 };
-use crate::fs::{Dentry, File, InodeMode, KernelError, LookupFlags, Path, RAMFS_FILE_OPS, dac};
+use crate::fs::{Dentry, File, InodeMode, KernelError, LookupFlags, Path, dac};
 use core::cell::Cell;
 
 use super::file::flags::AT_FDCWD;
@@ -447,7 +447,7 @@ pub fn dentry_open_chrdev(path: &Path, raw_flags: u32) -> Result<FileRef, Kernel
     let f_op: &'static dyn super::FileOps = cdev
         .as_ref()
         .and_then(|d| d.fops())
-        .unwrap_or(&super::CHAR_FILE_OPS);
+        .unwrap_or_else(|| inode.i_fop());
     File::try_alloc_with(
         path.dentry.clone(),
         Some(path.mnt.clone()),
@@ -486,10 +486,7 @@ fn tmpfile_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, 
     }
     let dentry = Dentry::tmpfile(&dir.dentry, inode.clone())?;
     let iw = inode.get_write_access()?;
-    let f_op = dentry
-        .superblock()
-        .map(|sb| sb.fs_type.file_ops)
-        .unwrap_or(&RAMFS_FILE_OPS);
+    let f_op = inode.i_fop();
     File::try_alloc_with(dentry, Some(dir.mnt.clone()), op.flags, f_op, |file| {
         file.write_access = Some(w);
         file.i_write = Some(iw);
@@ -512,7 +509,7 @@ fn do_o_path(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
 fn dentry_open_in_place(file: &mut File) -> Result<(), KernelError> {
     file.f_op.open(file)?;
     file.sample_wb_err();
-    file.set_can_odirect();
+    file.refresh_f_mode();
     file.clear_flags(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC);
     if file.get_flags() & O_DIRECT != 0 && !file.can_odirect() {
         return Err(KernelError::InvalidArgument);
@@ -597,14 +594,11 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
         }
     }
 
-    // Get the file operations based on inode type
+    // Get the file operations from inode->i_fop (with cdev lookup for chrdev,
+    // matching Linux chrdev_open)
     let mut mod_ref: Option<crate::module::ModuleRef> = None;
     let mut bound_cdev: Option<alloc::sync::Arc<dyn crate::fs::chardev::CharDevice>> = None;
-    let f_op: &'static dyn super::FileOps = if inode.mode().is_blkdev() {
-        &super::BLOCK_FILE_OPS
-    } else if inode.mode().is_fifo() {
-        &crate::io::pipe::FIFO_FOPS
-    } else if inode.mode().is_chrdev() {
+    let f_op: &'static dyn super::FileOps = if inode.mode().is_chrdev() {
         let cdev = crate::fs::chardev::get_chardev(inode.rdev);
         if let Some(m) = cdev.as_ref().and_then(|d| d.owner()) {
             mod_ref =
@@ -613,14 +607,11 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
         let ops = cdev
             .as_ref()
             .and_then(|d| d.fops())
-            .unwrap_or(&super::CHAR_FILE_OPS);
+            .unwrap_or_else(|| inode.i_fop());
         bound_cdev = cdev;
         ops
     } else {
-        dentry
-            .superblock()
-            .map(|sb| sb.fs_type.file_ops)
-            .unwrap_or(&RAMFS_FILE_OPS)
+        inode.i_fop()
     };
 
     File::try_alloc_with(dentry, Some(path.mnt.clone()), flags, f_op, |file| {

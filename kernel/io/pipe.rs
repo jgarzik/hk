@@ -960,6 +960,10 @@ impl FileOps for PipeReadFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
+    }
+
     fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         pipe_ioctl(file, cmd, arg)
     }
@@ -1029,6 +1033,10 @@ impl FileOps for PipeWriteFileOps {
 
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
     }
 
     fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
@@ -1147,6 +1155,10 @@ fn wait_for_partner(pipe: &Pipe, counter: &AtomicU32, seen: u32) -> Result<(), K
 impl FileOps for FifoFileOps {
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
     }
 
     fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {

@@ -670,19 +670,10 @@ impl FileOps for BlockFileOps {
         self
     }
 
-    /// No poll (Linux def_blk_fops)
-    fn can_poll(&self, _file: &File) -> bool {
-        false
-    }
-
-    /// Always (Linux bdev_open sets FMODE_CAN_ODIRECT)
-    fn can_odirect(&self, _file: &File) -> bool {
-        true
-    }
-
-    /// Always (Linux __blkdev_direct_IO_async)
-    fn can_async_dio(&self, _file: &File) -> bool {
-        true
+    /// No poll (Linux def_blk_fops); O_DIRECT, async DIO, and iopoll always supported.
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        use crate::fs::FMode;
+        FMode::CAN_ODIRECT | FMode::CAN_ASYNC_DIO | FMode::CAN_IOPOLL
     }
 
     /// The asynchronous O_DIRECT path (`dio_submit_async`)
@@ -697,11 +688,6 @@ impl FileOps for BlockFileOps {
         dio_submit_async(file, io, pos, write, flags)
     }
 
-    /// Always (Linux def_blk_fops.iopoll)
-    fn can_iopoll(&self, _file: &File) -> bool {
-        true
-    }
-
     /// Its disk's poll queues (Linux iocb_bio_iopoll -> bio_poll)
     fn iopoll(&self, file: &File) -> bool {
         bdev(file).is_ok_and(|b| b.disk.queue.poll())
@@ -710,21 +696,27 @@ impl FileOps for BlockFileOps {
     /// The device's page cache maps (Linux blkdev_mmap); a read-only
     /// device only privately or through a read-only file (Linux
     /// generic_file_readonly_mmap: no shared mapping that may write)
-    fn mmap(&self, file: &File, shared: bool) -> Result<(), KernelError> {
-        if shared && file.is_writable() && bdev(file)?.ro() {
+    fn mmap(
+        &self,
+        file: &File,
+        req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
+        if req.shared && file.is_writable() && bdev(file)?.ro() {
             return Err(KernelError::InvalidArgument);
         }
-        Ok(())
+        Ok(crate::fs::MmapSpec::page_cache())
     }
 
     /// Bind the file to its block device (Linux blkdev_open): O_EXCL
-    /// claims it, the file's state the holder
+    /// claims it, the file's state the holder, and `file->f_mapping` points
+    /// at the device's `bd_inode`.
     fn open(&self, file: &File) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let b = get_blkdev(inode.rdev).ok_or(KernelError::NoDeviceOrAddress)?;
         let excl = file.get_flags() & crate::fs::file::flags::O_EXCL != 0;
         let f = crate::util::kalloc::try_arc(BdevFile { bdev: b, excl })?;
         f.bdev.open(f.holder())?;
+        file.set_mapping(f.bdev.bd_inode.clone());
         file.private.call_once(|| f);
         Ok(())
     }

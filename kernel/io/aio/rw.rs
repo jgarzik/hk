@@ -35,7 +35,7 @@ fn prep_flags(file: &File, iocb: &Iocb) -> KernelResult<RwFlags> {
         crate::block::ioprio::ioprio_check_cap(iocb.aio_reqprio as u16)?;
     }
     let rwf = crate::fs::iov::rwf_check(iocb.aio_rw_flags)?;
-    let flags = crate::fs::iov::rwf_set_append(file.iocb_flags() | rwf, iocb.aio_rw_flags);
+    let flags = file.resolve_rw_flags(rwf);
     Ok(flags - RwFlags::HIPRI)
 }
 
@@ -77,15 +77,14 @@ pub fn aio_rw(b: Base, iocb: &Iocb, write: bool, vectored: bool) -> KernelResult
     // Linux rw_verify_area: a negative position is EINVAL
     let pos = u64::try_from(iocb.aio_offset).map_err(|_| KernelError::InvalidArgument)?;
     crate::fs::io::verify_area(&b.file, Some(pos), len)?;
-    let direct = flags.contains(RwFlags::DIRECT) && b.file.f_op.can_async_dio(&b.file);
+    let direct = flags.contains(RwFlags::DIRECT) && b.file.can_async_dio();
     if direct && len > 0 {
         return start_async(b, &segs, pos, write, flags);
     }
-    let append = Some(flags.contains(RwFlags::APPEND));
     let k = Kiocb::new(b, Op::Rw(None))?;
     let at = positioned(k.file()).then_some(pos);
     let r = if write {
-        crate::fs::io::file_writev(k.file(), &segs, at, flags, append)
+        crate::fs::io::file_writev(k.file(), &segs, at, flags)
     } else {
         crate::fs::io::file_readv(k.file(), &segs, at, flags)
     };

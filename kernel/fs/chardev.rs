@@ -165,48 +165,14 @@ pub trait CharDevice: Send + Sync {
         Err(KernelError::OperationNotSupported)
     }
 
-    /// The device can be mapped (Linux: its fops have mmap)
-    fn mmap_ok(&self) -> bool {
-        false
-    }
-
-    /// Check whether `mmap` (`shared` vs `MAP_PRIVATE`) is allowed on this device.
-    fn mmap_check(&self, _file: &File, _shared: bool) -> Result<(), KernelError> {
-        if self.mmap_ok() {
-            Ok(())
-        } else {
-            Err(KernelError::NoDevice)
-        }
-    }
-
-    /// The device maps driver-owned RAM frames via `map_page` (`VM_MIXEDMAP`).
-    fn maps_driver_pages(&self, _file: &File) -> bool {
-        false
-    }
-
-    /// Validate byte `(offset, len)` for an `mmap` request on this device.
-    fn mmap_range(&self, _file: &File, _offset: u64, _len: u64) -> Result<(), KernelError> {
-        Ok(())
-    }
-
-    /// Return the physical RAM frame (with a refcount taken for the PTE) for
-    /// page `idx` of a mapping at byte `off`, or `None` past the end.
-    ///
-    /// # Safety
-    /// Same contract as [`crate::fs::FileOps::map_page`].
-    unsafe fn map_page(
+    /// Validate an `mmap` request and return its [`MmapSpec`] (Linux
+    /// `f_op->mmap`). Default: no mmap (`ENODEV`).
+    fn mmap(
         &self,
         _file: &File,
-        _off: u64,
-        _idx: u64,
-    ) -> Option<Result<u64, KernelError>> {
-        None
-    }
-
-    /// A shared mapping of it is shared anonymous memory (Linux
-    /// mmap_zero -> shmem_zero_setup)
-    fn shared_anon(&self) -> bool {
-        false
+        _req: &crate::fs::file::MmapReq,
+    ) -> Result<crate::fs::file::MmapSpec, KernelError> {
+        Err(KernelError::NoDevice)
     }
 
     /// SIGIO list membership (Linux f_op->fasync; see
@@ -300,15 +266,6 @@ pub fn unregister_chardev(id: DevId) -> Option<Arc<dyn CharDevice>> {
     CHARDEV_REGISTRY.write().unregister(id)
 }
 
-/// A shared mapping of `file` is shared anonymous memory instead (a
-/// character device such as /dev/zero; Linux shmem_zero_setup)
-pub fn maps_shared_anon(file: &crate::fs::File) -> bool {
-    file.get_inode()
-        .filter(|i| i.mode().is_chrdev())
-        .and_then(|i| get_chardev(i.rdev))
-        .is_some_and(|d| d.shared_anon())
-}
-
 /// Look up a character device by ID
 pub fn get_chardev(id: DevId) -> Option<Arc<dyn CharDevice>> {
     if (major::UNIX98_PTY_SLAVE_MAJOR..major::UNIX98_PTY_SLAVE_MAJOR + 8).contains(&id.major) {
@@ -385,12 +342,16 @@ impl CharDevice for ZeroCharDevice {
     }
 
     /// Linux mmap_zero: private zero pages, or shared anonymous memory
-    fn mmap_ok(&self) -> bool {
-        true
-    }
-
-    fn shared_anon(&self) -> bool {
-        true
+    fn mmap(
+        &self,
+        _file: &File,
+        req: &crate::fs::file::MmapReq,
+    ) -> Result<crate::fs::file::MmapSpec, KernelError> {
+        Ok(if req.shared {
+            crate::fs::file::MmapSpec::shared_anon()
+        } else {
+            crate::fs::file::MmapSpec::page_cache()
+        })
     }
 
     fn read(&self, _file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {

@@ -822,6 +822,10 @@ impl FileOps for InotifyFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
+    }
+
     /// Linux fsnotify_fasync: the group's list; a failure is EIO
     fn fasync(&self, file: &File, fd: i32, on: bool) -> Option<Result<(), KernelError>> {
         let Some(g) = file.private_ref::<Inotify>() else {

@@ -333,10 +333,6 @@ impl FileOps for DevptsFileOps {
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         libfs::dcache_readdir(file, ctx)
     }
-
-    fn can_poll(&self, _file: &File) -> bool {
-        false
-    }
 }
 
 struct DevptsSuperOps;
@@ -410,16 +406,19 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
     parse_opts(data, &mut opts)?;
 
     let now = crate::time::TIMEKEEPER.current_time();
-    let root_inode = Inode::alloc(Inode::new(
-        1,
-        InodeMode::directory(0o755),
-        0,
-        0,
-        0,
-        now,
-        Some(sb),
-        &DEVPTS_INODE_OPS,
-    ))?;
+    let root_inode = Inode::alloc(
+        Inode::new(
+            1,
+            InodeMode::directory(0o755),
+            0,
+            0,
+            0,
+            now,
+            Some(sb),
+            &DEVPTS_INODE_OPS,
+        )
+        .with_fop(&DEVPTS_FILE_OPS),
+    )?;
     root_inode.set_data(DevptsInode::Root)?;
     root_inode.inc_nlink();
     let root = DentryRef::new(Dentry::new_root(root_inode, Arc::downgrade(sb)))?;
@@ -468,7 +467,6 @@ pub static DEVPTS_TYPE: FileSystemType = FileSystemType {
     fs_flags: fs_flags::FS_PSEUDO,
     mount,
     kill_sb,
-    file_ops: &DEVPTS_FILE_OPS,
     owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),

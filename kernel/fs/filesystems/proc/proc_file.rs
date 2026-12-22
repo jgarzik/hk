@@ -28,7 +28,11 @@ impl FileOps for ProcfsFileOps {
     /// No procfs file maps (its readers may take the mmap_lock a fault
     /// holds): proc_dir_entry files fail in pde_mmap (EIO), per-process
     /// and sysctl files have no mmap (ENODEV)
-    fn mmap(&self, file: &File, _shared: bool) -> Result<(), KernelError> {
+    fn mmap(
+        &self,
+        file: &File,
+        _req: &crate::fs::MmapReq,
+    ) -> Result<crate::fs::MmapSpec, KernelError> {
         let pde = file.get_inode().is_some_and(|i| {
             matches!(
                 i.data::<ProcfsInodeData>(),
@@ -68,8 +72,12 @@ impl FileOps for ProcfsFileOps {
         res
     }
 
-    fn can_poll(&self, file: &File) -> bool {
-        proc_poll(file) != ProcPoll::None
+    fn f_mode(&self, file: &File) -> crate::fs::FMode {
+        if proc_poll(file) != ProcPoll::None {
+            crate::fs::FMode::CAN_POLL
+        } else {
+            crate::fs::FMode::empty()
+        }
     }
 
     /// Address-space files check ptrace-read access at open (Linux

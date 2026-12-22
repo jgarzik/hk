@@ -117,7 +117,7 @@ pub fn rw(
     // IOPOLL: O_DIRECT only, polled (Linux io_rw_init_file: IOCB_HIPRI,
     // EOPNOTSUPP without IOCB_DIRECT or ->iopoll)
     if r.iopoll {
-        if !async_ok(&file) || !file.f_op.can_iopoll(&file) {
+        if !async_ok(&file) || !file.can_iopoll() {
             return Some(Err(KernelError::OperationNotSupported));
         }
         flags |= RwFlags::HIPRI;
@@ -187,11 +187,11 @@ enum Mem {
 }
 
 /// The I/O flags of a request: the file's (O_DIRECT, O_DSYNC, __O_SYNC,
-/// O_APPEND) and the SQE's RWF_* ones (`flags`, from the raw `rwf`),
-/// RWF_APPEND / RWF_NOAPPEND over O_APPEND (Linux io_rw_init_file:
-/// ki_flags = iocb_flags(file), then kiocb_set_rw_flags)
-fn kiocb_flags(file: RwFlags, flags: RwFlags, rwf: u32) -> RwFlags {
-    crate::fs::iov::rwf_set_append(file | flags, rwf as i32)
+/// O_APPEND) and the SQE's RWF_* ones (`flags`), RWF_APPEND / RWF_NOAPPEND
+/// over O_APPEND (Linux io_rw_init_file: ki_flags = iocb_flags(file), then
+/// kiocb_set_rw_flags)
+fn kiocb_flags(file: RwFlags, flags: RwFlags) -> RwFlags {
+    RwFlags::resolve(file, flags)
 }
 
 /// The nonblocking attempt of a read or write through the read/write
@@ -252,10 +252,10 @@ pub fn run_blocking(
     mem: &RwMem,
 ) -> KernelResult<i32> {
     match mem {
-        RwMem::User(segs) => rw_one(file, segs, (sqe.off, sqe.op_flags), write, flags),
+        RwMem::User(segs) => rw_one(file, segs, sqe.off, write, flags),
         RwMem::Fixed(b) => {
             let slice = b.slice(sqe.addr, sqe.len as usize)?;
-            rw_pinned(file, &slice, (sqe.off, sqe.op_flags), write, flags)
+            rw_pinned(file, &slice, sqe.off, write, flags)
         }
     }
 }
@@ -265,7 +265,7 @@ pub fn run_blocking(
 fn rw_pinned(
     file: &File,
     p: &PinnedSlice<'_>,
-    (offset, rwf): (u64, u32),
+    offset: u64,
     write: bool,
     flags: RwFlags,
 ) -> KernelResult<i32> {
@@ -276,9 +276,9 @@ fn rw_pinned(
     let len: usize = p.segs().iter().map(|s| s.len as usize).sum();
     let _pos = at.is_none().then(|| file.pos_lock());
     crate::fs::io::verify_area(file, at, len)?;
+    let flags = file.resolve_rw_flags(flags);
     let r = if write {
-        let append = crate::fs::iov::rwf_append(rwf as i32);
-        file.write_iter(&mut IovSource::pinned(p), at, flags, append)
+        file.write_iter(&mut IovSource::pinned(p), at, flags)
     } else {
         file.read_iter(&mut IovDest::pinned(p), at, flags)
     };
@@ -295,16 +295,16 @@ pub fn bounded_file(file: &File) -> bool {
 /// The file takes asynchronous I/O for this request: O_DIRECT on a file
 /// that starts it without waiting
 fn async_ok(file: &File) -> bool {
-    file.iocb_flags().contains(RwFlags::DIRECT) && file.f_op.can_async_dio(file)
+    file.iocb_flags().contains(RwFlags::DIRECT) && file.can_async_dio()
 }
 
 /// Read or write `segs` at `offset`, or at the file position for -1
-/// (Linux io_kiocb_update_pos), through the read/write core; `rwf` the
-/// SQE's RWF_* flags (`flags` their I/O flags)
+/// (Linux io_kiocb_update_pos), through the read/write core; `flags`
+/// carries the SQE's RWF_* flags
 fn rw_one(
     file: &File,
     segs: &[IoVec],
-    (offset, rwf): (u64, u32),
+    offset: u64,
     write: bool,
     flags: RwFlags,
 ) -> KernelResult<i32> {
@@ -315,9 +315,9 @@ fn rw_one(
     }
     let _pos = at.is_none().then(|| file.pos_lock());
     crate::fs::io::verify_area(file, at, crate::fs::io::seg_len(segs))?;
+    let flags = file.resolve_rw_flags(flags);
     let r = if write {
-        let append = crate::fs::iov::rwf_append(rwf as i32);
-        crate::fs::io::file_writev(file, segs, at, flags, append)
+        crate::fs::io::file_writev(file, segs, at, flags)
     } else {
         crate::fs::io::file_readv(file, segs, at, flags)
     };
@@ -357,7 +357,7 @@ fn rw_async(
     {
         return Some(Err(e));
     }
-    let flags = kiocb_flags(file.iocb_flags(), flags, sqe.op_flags);
+    let flags = kiocb_flags(file.iocb_flags(), flags);
     let req = match Req::new(r, file, mem, sqe, write, flags) {
         Ok(req) => req,
         Err(e) => return Some(Err(e)),
@@ -590,20 +590,19 @@ mod tests {
 
     #[test]
     fn file_dsync_reaches_the_request() {
-        let f = kiocb_flags(RwFlags::DIRECT | RwFlags::DSYNC, RwFlags::empty(), 0);
+        let f = kiocb_flags(RwFlags::DIRECT | RwFlags::DSYNC, RwFlags::empty());
         assert!(f.contains(RwFlags::DSYNC) && f.contains(RwFlags::DIRECT));
-        let f = kiocb_flags(RwFlags::DIRECT | RwFlags::SYNC, RwFlags::NOWAIT, 0);
+        let f = kiocb_flags(RwFlags::DIRECT | RwFlags::SYNC, RwFlags::NOWAIT);
         assert!(f.contains(RwFlags::SYNC) && f.contains(RwFlags::NOWAIT));
     }
 
     #[test]
     fn rwf_append_over_o_append() {
-        use crate::fs::syscall::{RWF_APPEND, RWF_NOAPPEND};
-        let f = kiocb_flags(RwFlags::DIRECT, RwFlags::empty(), RWF_APPEND as u32);
+        let f = kiocb_flags(RwFlags::DIRECT, RwFlags::APPEND);
         assert!(f.contains(RwFlags::APPEND));
-        let f = kiocb_flags(RwFlags::APPEND, RwFlags::empty(), RWF_NOAPPEND as u32);
-        assert!(!f.contains(RwFlags::APPEND));
-        let f = kiocb_flags(RwFlags::APPEND, RwFlags::empty(), 0);
+        let f = kiocb_flags(RwFlags::APPEND, RwFlags::NOAPPEND);
+        assert!(!f.contains(RwFlags::APPEND) && !f.contains(RwFlags::NOAPPEND));
+        let f = kiocb_flags(RwFlags::APPEND, RwFlags::empty());
         assert!(f.contains(RwFlags::APPEND));
     }
 }

@@ -92,11 +92,6 @@ impl FileOps for NullfsFileOps {
         self
     }
 
-    /// No poll (Linux nullfs_dir_operations)
-    fn can_poll(&self, _file: &File) -> bool {
-        false
-    }
-
     /// A directory (Linux generic_read_dir); the file is empty (Linux
     /// nullfs_file_read_iter)
     fn read_iter(
@@ -180,16 +175,19 @@ static NULLFS_FILE_INODE_OPS: NullfsFileInodeOps = NullfsFileInodeOps;
 /// An empty regular file on the nullfs `sb` (inode 2, mode 0666), a
 /// dentry of its own that no lookup finds (Linux nullfs_new_file)
 pub fn new_file(sb: &Arc<SuperBlock>) -> Result<crate::fs::DentryRef, KernelError> {
-    let inode = Inode::alloc(Inode::new(
-        2,
-        InodeMode::regular(0o666),
-        0,
-        0,
-        0,
-        crate::time::TIMEKEEPER.current_time(),
-        Some(sb),
-        &NULLFS_FILE_INODE_OPS,
-    ))?;
+    let inode = Inode::alloc(
+        Inode::new(
+            2,
+            InodeMode::regular(0o666),
+            0,
+            0,
+            0,
+            crate::time::TIMEKEEPER.current_time(),
+            Some(sb),
+            &NULLFS_FILE_INODE_OPS,
+        )
+        .with_fop(&NULLFS_FILE_OPS),
+    )?;
     crate::fs::DentryRef::new(Dentry::new_root(inode, Arc::downgrade(sb)))
 }
 
@@ -203,16 +201,19 @@ fn mount(
 
 /// Linux nullfs_fs_fill_super
 fn fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
-    let root = Inode::alloc(Inode::new(
-        1,
-        InodeMode::directory(0o555),
-        0,
-        0,
-        0,
-        crate::time::TIMEKEEPER.current_time(),
-        Some(sb),
-        &NULLFS_INODE_OPS,
-    ))?;
+    let root = Inode::alloc(
+        Inode::new(
+            1,
+            InodeMode::directory(0o555),
+            0,
+            0,
+            0,
+            crate::time::TIMEKEEPER.current_time(),
+            Some(sb),
+            &NULLFS_INODE_OPS,
+        )
+        .with_fop(&NULLFS_FILE_OPS),
+    )?;
     root.set_immutable(true);
     sb.set_root(crate::fs::DentryRef::new(Dentry::new_root(
         root,
@@ -227,7 +228,6 @@ pub static NULLFS_TYPE: FileSystemType = FileSystemType {
     fs_flags: crate::fs::superblock::fs_flags::FS_PSEUDO,
     mount,
     kill_sb: crate::fs::superblock::kill_anon_super,
-    file_ops: &NULLFS_FILE_OPS,
     owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),

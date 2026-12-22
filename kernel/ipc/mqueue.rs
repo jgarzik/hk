@@ -527,6 +527,10 @@ impl FileOps for MqFileOps {
         self
     }
 
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
+    }
+
     /// The queue's status line (Linux mqueue_read_file): bytes queued
     /// and the notification registered; no message is consumed. The
     /// file position moves through the line.
