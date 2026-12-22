@@ -32,10 +32,10 @@ use crate::fs::inode::{
     setattr_prepare,
 };
 use crate::fs::iov_iter::{IovDest, IovSource};
+use crate::fs::seq_file::SeqFile;
 use crate::fs::superblock::SuperBlock;
 use crate::io::poll::{DEFAULT_POLLMASK, POLLERR, POLLPRI, PollTable};
 use crate::mm::cache::filemap::PAGE_SIZE;
-use crate::sync::Mutex;
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::try_vec;
@@ -368,13 +368,6 @@ fn kernfs_revalidate(
     Ok(same_parent && kn.name_eq(&d.name()))
 }
 
-/// show() output of an open file and where the last read ended (Linux
-/// seq_file buf and read_pos)
-struct SeqBuf {
-    data: Vec<u8>,
-    read_pos: u64,
-}
-
 /// An open directory: the last entry readdir returned and its hash
 /// (spin leaf; Linux keeps the node itself, kernfs_get, in
 /// private_data: nothing copied under the lock)
@@ -384,7 +377,7 @@ struct OpenDir {
 
 /// An open attribute (Linux kernfs_open_file)
 struct OpenAttr {
-    buf: Mutex<Option<SeqBuf>>,
+    seq: SeqFile,
     /// Node event count seen by the last show() (poll compares)
     event: AtomicU32,
 }
@@ -480,32 +473,14 @@ fn bin_write(kn: &KNode, from: &mut IovSource<'_>, off: u64) -> Result<usize, Ke
 impl KernfsFops {
     /// Read at `off`: an attribute from its show() buffer, filled again
     /// unless this read continues the last; the copy runs under
-    /// `OpenAttr.buf` (Linux seq_read_iter under m->lock)
+    /// `OpenAttr.seq` (Linux seq_read_iter under m->lock)
     fn read_at(&self, file: &File, to: &mut IovDest<'_>, off: u64) -> Result<usize, KernelError> {
         if let Some(kn) = bin_of(file) {
             return bin_read(&kn, to, off);
         }
         let (kn, of) = attr_of(file)?;
         let a = attr_node(&kn);
-        let mut b = of.buf.lock();
-        let sb = match b.take() {
-            Some(sb) if sb.read_pos == off => sb,
-            _ => SeqBuf {
-                data: of.fill(&kn, a)?,
-                read_pos: off,
-            },
-        };
-        let start = usize::try_from(off).map_or(sb.data.len(), |o| o.min(sb.data.len()));
-        let r = match &sb.data[start..] {
-            [] => Ok(0),
-            rest => to.copy_to(rest),
-        };
-        let n = r.as_ref().map_or(0, |&n| n);
-        *b = Some(SeqBuf {
-            read_pos: off + n as u64,
-            ..sb
-        });
-        r
+        of.seq.read_at(to, off, || of.fill(&kn, a))
     }
 
     /// Write at `off`: one store() of the whole write (E2BIG past
@@ -529,12 +504,13 @@ impl KernfsFops {
         let mut data = try_vec(from.len(), 0u8)?;
         // Whole or EFAULT (Linux kernfs_fop_write_iter)
         from.copy_from_full(&mut data)?;
-        let _b = of.buf.lock();
-        let _act = kn.get_active().ok_or(KernelError::NoDevice)?;
-        attr_node(&kn)
-            .ops()
-            .ok_or(KernelError::NoDevice)?
-            .store_node(&kn, &data)
+        of.seq.serialize(|| {
+            let _act = kn.get_active().ok_or(KernelError::NoDevice)?;
+            attr_node(&kn)
+                .ops()
+                .ok_or(KernelError::NoDevice)?
+                .store_node(&kn, &data)
+        })
     }
 }
 
@@ -576,7 +552,7 @@ impl FileOps for KernfsFops {
         }
         let _act = kn.get_active().ok_or(KernelError::NoDevice)?;
         let of = OpenAttr {
-            buf: Mutex::new(None),
+            seq: SeqFile::new(),
             event: AtomicU32::new(attr_node(&kn).event.load(Ordering::Acquire)),
         };
         let of = try_arc(of)?;

@@ -1,39 +1,80 @@
-//! /proc/sys/net (Linux fs/proc/proc_sysctl.c with net/sysctl_net.c's
-//! net_sysctl_root)
+//! `/proc/sys` and `/proc/sys/net` (Linux `fs/proc/proc_sysctl.c` with
+//! `net/sysctl_net.c`'s `net_sysctl_root`).
 //!
-//! The global sysctls are procfs's static tree (`build_sys`). The
-//! network ones are per namespace: the root /proc/sys/net holds links
-//! (Linux insert_links: an S_IFLNK entry for each directory a namespace
-//! registered, its data net_sysctl_root), and a lookup of one follows
-//! it into the looking-up task's namespace (sysctl_follow_link ->
-//! net_ctl_header_lookup: current->nsproxy->net_ns->sysctls). What is
-//! found there is bound to that namespace (the inode's header): its
-//! files act on it whoever reads them, and a lookup below it stays in
-//! it. A cached dentry of a namespace's tree matches only lookups by a
-//! task of that namespace (proc_sys_compare -> sysctl_is_seen), so each
-//! namespace walking /proc/sys/net finds its own, and an fd keeps the
-//! one it was opened on. The per-device directories
-//! (net/ipv4/conf/<name>, net/ipv4/neigh/<name>: `net::sysctl::DEV_DIRS`)
-//! list the namespace's fixed names and devices when looked up; one
-//! stands for what it was found as (`Sel`), gone once its device is
-//! unregistered or renamed (Linux unregisters a device's tables then).
+//! Global sysctls live in the PDE tree under `/proc/sys` and instantiate with
+//! [`SYSCTL_FILE_IOPS`] / [`SYSCTL_FILE_FOPS`]. Network sysctls are per
+//! namespace: `/proc/sys/net` resolves into the looking-up task's network
+//! namespace, and every entry below it is bound to that namespace. A cached
+//! dentry matches only lookups by a task in that namespace (`compare` ->
+//! `sysctl_is_seen`), and becomes invalid once its namespace starts
+//! unregistering.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use super::{ProcfsInodeData, create_dir_inode, create_file_inode};
+use super::pde::emit_dots;
+use super::{ProcfsInodeData, current_time, proc_setattr, set_data};
 use crate::fs::KernelError;
-use crate::fs::dentry::Dentry;
-use crate::fs::file::{DirContext, DirEntry, File};
-use crate::fs::inode::{FileType, Inode, InodeMode, InodeRef};
+use crate::fs::dentry::{Dentry, LookupBits};
+use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, WRITE_CHUNK};
+use crate::fs::inode::{FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef};
+use crate::fs::iov_iter::{IovDest, IovSource};
+use crate::fs::seq_file::copy_slice_at;
 use crate::net::sysctl::{CtlRef, DEV_DIRS, DevDir, Sel, registered};
 use crate::net::{NetNamespace, NetRef};
 use crate::sysctl::Entry;
+use crate::task::Cred;
 
-/// The network namespace a /proc/sys/net directory is of (Linux its
-/// ctl_dir's set, net->sysctls): weak, as `sysctl::Entry`, and its id
+/// Base offset for dynamically allocated `/proc/sys/net/*` inodes, disjoint
+/// from registered PDEs (`< 1 << 60`) and `pid_ino` (`1 << 62`).
+const SYSCTL_NET_INO_BASE: u64 = 1 << 60;
+
+/// Inode private data for `/proc/sys` files and `/proc/sys/net` directories.
+pub enum SysctlData {
+    /// A `/proc/sys` file (global or bound to a network namespace).
+    File(Entry),
+    /// A `/proc/sys/net` directory (`net: None` for the root `/proc/sys/net`).
+    Dir {
+        dir: &'static str,
+        net: Option<NetDir>,
+        sel: Option<Sel>,
+    },
+}
+
+impl SysctlData {
+    /// Network namespace id for `d_compare` (Linux `proc_sys_compare`).
+    pub(super) fn net_id(&self) -> Option<u64> {
+        match self {
+            Self::File(ctl) => ctl.net_id(),
+            Self::Dir { net, .. } => net.as_ref().map(|n| n.id),
+        }
+    }
+
+    /// True once the entry's network namespace or device is tearing down.
+    pub(super) fn unregistering(&self) -> bool {
+        match self {
+            Self::File(ctl) => ctl.unregistering(),
+            Self::Dir {
+                net: Some(n), sel, ..
+            } => n.unregistering() || sel.as_ref().is_some_and(Sel::gone),
+            Self::Dir { net: None, .. } => false,
+        }
+    }
+
+    fn perm(&self) -> crate::sysctl::Perm {
+        match self {
+            Self::File(ctl) => ctl.perm(),
+            Self::Dir { net, .. } => crate::sysctl::Perm {
+                mode: 0o555,
+                net: net.is_some(),
+            },
+        }
+    }
+}
+
+/// The network namespace a `/proc/sys/net` directory belongs to.
 #[derive(Clone)]
 pub struct NetDir {
     net: Weak<NetNamespace>,
@@ -50,8 +91,7 @@ impl NetDir {
         }
     }
 
-    /// In use, or ENOENT once the namespace is going (Linux
-    /// sysctl_head_grab on an unregistering header)
+    /// Pin the namespace, or `ENOENT` once it is unregistering.
     fn grab(&self) -> Result<NetRef, KernelError> {
         if self.unregistering() {
             return Err(KernelError::NotFound);
@@ -62,30 +102,42 @@ impl NetDir {
             .ok_or(KernelError::NotFound)
     }
 
-    /// The namespace's teardown started (Linux head->unregistering):
-    /// a flag read, no reference taken
+    /// The namespace's teardown started (flag read, no reference taken).
     pub fn unregistering(&self) -> bool {
         self.set.unregistering()
     }
 }
 
-/// An entry of a sysctl directory
+/// Linux `proc_sys_permission`: a `/proc/sys` file is never executable, then
+/// `sysctl_perm` (no capability override of the mode). Lock-free and RCU-safe.
+fn sysctl_permission(inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    let Some(ProcfsInodeData::Sysctl(s)) = inode.data::<ProcfsInodeData>() else {
+        return Err(if mask & crate::fs::dac::MAY_NOT_BLOCK != 0 {
+            KernelError::NoChild
+        } else {
+            KernelError::Io
+        });
+    };
+    if mask & crate::fs::MAY_EXEC != 0 && inode.mode().is_file() {
+        return Err(KernelError::PermissionDenied);
+    }
+    crate::sysctl::permission(s.perm(), cred, mask)
+}
+
+/// An entry of a sysctl directory.
 #[derive(Clone)]
 enum Child {
     File(CtlRef),
-    /// A subdirectory, by its path below /proc/sys
+    /// A subdirectory, by its path below `/proc/sys`.
     Dir(&'static str),
-    /// One name of a per-device directory (Linux the table devinet or
-    /// neigh registered for "all", "default" or a device)
+    /// One name of a per-device directory (`all`, `default`, or a device).
     DevDir(&'static DevDir, Sel),
 }
 
-/// The per-device directory at `path`
 fn dev_dir(path: &str) -> Option<&'static DevDir> {
     DEV_DIRS.iter().copied().find(|d| d.path == path)
 }
 
-/// The files of a per-device directory standing for `sel`
 fn dev_files(dir: &str, sel: &Sel) -> BTreeMap<String, Child> {
     let mut m = BTreeMap::new();
     let Some(d) = dev_dir(dir) else {
@@ -101,10 +153,6 @@ fn dev_files(dir: &str, sel: &Sel) -> BTreeMap<String, Child> {
     m
 }
 
-/// The entries of directory `dir` ("net", "net/ipv4") by name in name
-/// order (Linux a ctl_dir's rb-tree, namecmp): of namespace `net`'s
-/// tables, or of every table for the root set (None); `sel` is what a
-/// per-device directory stands for
 fn children(net: Option<&NetNamespace>, dir: &str, sel: Option<&Sel>) -> BTreeMap<String, Child> {
     if let Some(sel) = sel {
         return dev_files(dir, sel);
@@ -132,10 +180,6 @@ fn children(net: Option<&NetNamespace>, dir: &str, sel: Option<&Sel>) -> BTreeMa
     m
 }
 
-/// The names of the per-device directory `d` in `net`: its fixed ones,
-/// then every device that registered its tables, under the name it
-/// registered them with (a device named like a fixed one is shadowed:
-/// Linux refuses it, sysctl_dev_name_is_allowed)
 fn dev_names(net: &NetNamespace, d: &'static DevDir, m: &mut BTreeMap<String, Child>) {
     for &(name, all) in (d.fixed)(net) {
         let sel = if all { Sel::All } else { Sel::Default };
@@ -154,19 +198,13 @@ fn dev_names(net: &NetNamespace, d: &'static DevDir, m: &mut BTreeMap<String, Ch
     }
 }
 
-/// The current task's network namespace, its id (Linux
-/// current->nsproxy->net_ns), with no reference taken
 fn current_net_id() -> u64 {
     crate::task::current::current()
         .nsproxy()
         .map_or_else(|| crate::net::INIT_NET_NS.id, |p| p.net_ns.id)
 }
 
-/// The child `name` of the sysctl directory `parent` (path `dir`, of
-/// namespace `net`, None for the root set's /proc/sys/net; `sel` what a
-/// per-device directory stands for) (Linux proc_sys_lookup:
-/// lookup_entry, sysctl_follow_link for a link)
-pub(super) fn lookup(
+fn lookup_entry(
     parent: &Inode,
     dir: &'static str,
     net: Option<&NetDir>,
@@ -174,8 +212,6 @@ pub(super) fn lookup(
     name: &str,
 ) -> Result<InodeRef, KernelError> {
     let (net, nd) = match net {
-        // A link: the directory of that name in the current task's
-        // namespace (sysctl_follow_link: ENOENT if it has none)
         None => {
             if !matches!(children(None, dir, None).get(name), Some(Child::Dir(_))) {
                 return Err(KernelError::NotFound);
@@ -195,9 +231,6 @@ pub(super) fn lookup(
     make_inode(parent, &net, nd, child)
 }
 
-/// A new inode of `child` in namespace `net` (Linux
-/// proc_sys_make_inode: a fresh number, owned by root of the
-/// namespace's user namespace, net_ctl_set_ownership)
 fn make_inode(
     parent: &Inode,
     net: &NetRef,
@@ -205,34 +238,76 @@ fn make_inode(
     child: Child,
 ) -> Result<InodeRef, KernelError> {
     let sb = parent.superblock().ok_or(KernelError::Io)?;
-    let ino = sb.alloc_ino();
+    let ino = SYSCTL_NET_INO_BASE + sb.alloc_ino();
     let inode = match child {
-        Child::File(ctl) => create_file_inode(
-            parent,
-            ino,
-            InodeMode::regular(ctl.mode_in(net)),
-            ProcfsInodeData::Sysctl {
-                ctl: Entry::net(ctl, net.passive()),
-            },
-        )?,
-        Child::Dir(path) => create_dir_inode(
-            parent,
-            ino,
-            ProcfsInodeData::SysctlDir {
-                dir: path,
-                net: Some(nd),
-                sel: None,
-            },
-        )?,
-        Child::DevDir(d, sel) => create_dir_inode(
-            parent,
-            ino,
-            ProcfsInodeData::SysctlDir {
-                dir: d.path,
-                net: Some(nd),
-                sel: Some(sel),
-            },
-        )?,
+        Child::File(ctl) => {
+            let i = Inode::alloc(
+                Inode::new(
+                    ino,
+                    InodeMode::regular(ctl.mode_in(net)),
+                    0,
+                    0,
+                    0,
+                    current_time(),
+                    Some(sb),
+                    &SYSCTL_FILE_IOPS,
+                )
+                .with_fop(&SYSCTL_FILE_FOPS),
+            )?;
+            set_data(
+                &i,
+                ProcfsInodeData::Sysctl(SysctlData::File(Entry::net(ctl, net.passive()))),
+            )?;
+            i
+        }
+        Child::Dir(path) => {
+            let i = Inode::alloc(
+                Inode::new(
+                    ino,
+                    InodeMode::directory(0o555),
+                    0,
+                    0,
+                    0,
+                    current_time(),
+                    Some(sb),
+                    &SYSCTL_DIR_IOPS,
+                )
+                .with_fop(&SYSCTL_DIR_FOPS),
+            )?;
+            set_data(
+                &i,
+                ProcfsInodeData::Sysctl(SysctlData::Dir {
+                    dir: path,
+                    net: Some(nd),
+                    sel: None,
+                }),
+            )?;
+            i
+        }
+        Child::DevDir(d, sel) => {
+            let i = Inode::alloc(
+                Inode::new(
+                    ino,
+                    InodeMode::directory(0o555),
+                    0,
+                    0,
+                    0,
+                    current_time(),
+                    Some(sb),
+                    &SYSCTL_DIR_IOPS,
+                )
+                .with_fop(&SYSCTL_DIR_FOPS),
+            )?;
+            set_data(
+                &i,
+                ProcfsInodeData::Sysctl(SysctlData::Dir {
+                    dir: d.path,
+                    net: Some(nd),
+                    sel: Some(sel),
+                }),
+            )?;
+            i
+        }
     };
     if let Some(uid) = net.user_ns.to_kuid(0) {
         inode.set_uid(uid);
@@ -243,43 +318,6 @@ fn make_inode(
     Ok(inode)
 }
 
-/// The entries of the sysctl directory `inode` (path `dir`, namespace
-/// `net` and selection `sel` as for [`lookup`]) after "." and ".."
-/// (Linux proc_sys_readdir: each through the dcache,
-/// proc_sys_fill_cache; a link followed into the reader's namespace,
-/// skipped if it has none there, proc_sys_link_fill_cache)
-pub(super) fn readdir(
-    file: &File,
-    inode: &Inode,
-    dir: &'static str,
-    net: Option<&NetDir>,
-    sel: Option<&Sel>,
-    ctx: &mut DirContext<'_>,
-) -> Result<(), KernelError> {
-    let names: Vec<String> = match net {
-        None => children(None, dir, None).into_keys().collect(),
-        Some(nd) => children(Some(&*nd.grab()?), dir, sel).into_keys().collect(),
-    };
-    for name in names {
-        let Some((ino, file_type)) = fill_cache(file, inode, dir, net, sel, &name)? else {
-            continue;
-        };
-        let e = DirEntry {
-            ino,
-            file_type,
-            name: Vec::from(name.as_bytes()),
-        };
-        if !ctx.emit(e) {
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// The dentry of `name` in the directory `file` reads, made if not
-/// cached (Linux proc_sys_fill_cache: d_lookup, else d_alloc_parallel
-/// and proc_sys_make_inode): its inode number and type; None if it
-/// cannot be found (a link the reader's namespace lacks)
 fn fill_cache(
     file: &File,
     inode: &Inode,
@@ -292,7 +330,7 @@ fn fill_cache(
     let child = match parent.lookup_child(name.as_bytes()) {
         Some(c) if !c.is_negative() => c,
         _ => {
-            let Ok(i) = lookup(inode, dir, net, sel, name) else {
+            let Ok(i) = lookup_entry(inode, dir, net, sel, name) else {
                 return Ok(None);
             };
             let d = Dentry::prealloc(parent, name.as_bytes())?;
@@ -305,11 +343,8 @@ fn fill_cache(
     }))
 }
 
-/// procfs's d_compare: a cached child of a namespace's sysctl tree is
-/// the one a lookup wants only when the looking-up task is in that
-/// namespace (Linux proc_sys_compare: sysctl_is_seen, net's is_seen);
-/// a negative one never (proc_sys_compare: no inode, 1; procfs keeps
-/// none, `delete`); the rest by their bytes
+/// procfs's `d_compare` (Linux `proc_sys_compare`): a cached child of a
+/// namespace's sysctl tree matches only lookups by a task in that namespace.
 pub(super) fn compare(c: &Dentry, stored: &[u8], name: &[u8]) -> bool {
     if stored != name {
         return false;
@@ -319,7 +354,201 @@ pub(super) fn compare(c: &Dentry, stored: &[u8], name: &[u8]) -> bool {
         return false;
     };
     let net = inode
-        .data::<super::ProcfsInodeData>()
-        .and_then(super::ProcfsInodeData::net_id);
+        .data::<ProcfsInodeData>()
+        .and_then(ProcfsInodeData::net_id);
     net.is_none_or(|id| id == current_net_id())
 }
+
+// ============================================================================
+// Sysctl InodeOps and FileOps
+// ============================================================================
+
+/// Inode operations for `/proc/sys/net` directories.
+pub(super) struct SysctlDirIops;
+
+impl InodeOps for SysctlDirIops {
+    fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
+        let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
+        let Some(ProcfsInodeData::Sysctl(SysctlData::Dir {
+            dir: path,
+            net,
+            sel,
+        })) = dir.data::<ProcfsInodeData>()
+        else {
+            return Err(KernelError::Io);
+        };
+        Ok(Found::positive(lookup_entry(
+            dir,
+            path,
+            net.as_ref(),
+            sel.as_ref(),
+            name,
+        )?))
+    }
+
+    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+        sysctl_permission(inode, cred, mask)
+    }
+
+    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+        proc_setattr(inode, attr)
+    }
+}
+
+pub(super) static SYSCTL_DIR_IOPS: SysctlDirIops = SysctlDirIops;
+
+/// File operations for `/proc/sys/net` directories.
+pub(super) struct SysctlDirFops;
+
+impl FileOps for SysctlDirFops {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn read_iter(
+        &self,
+        _file: &File,
+        _to: &mut IovDest<'_>,
+        _at: Option<u64>,
+        _rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        Err(KernelError::IsDirectory)
+    }
+
+    fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
+        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+        let Some(ProcfsInodeData::Sysctl(SysctlData::Dir {
+            dir: path,
+            net,
+            sel,
+        })) = inode.data::<ProcfsInodeData>()
+        else {
+            return Err(KernelError::NotDirectory);
+        };
+        if !emit_dots(file, &inode, ctx) {
+            return Ok(());
+        }
+        let names: Vec<String> = match net {
+            None => children(None, path, None).into_keys().collect(),
+            Some(nd) => children(Some(&*nd.grab()?), path, sel.as_ref())
+                .into_keys()
+                .collect(),
+        };
+        for name in names {
+            let Some((ino, file_type)) =
+                fill_cache(file, &inode, path, net.as_ref(), sel.as_ref(), &name)?
+            else {
+                continue;
+            };
+            let e = DirEntry {
+                ino,
+                file_type,
+                name: Vec::from(name.as_bytes()),
+            };
+            if !ctx.emit(e) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) static SYSCTL_DIR_FOPS: SysctlDirFops = SysctlDirFops;
+
+/// Inode operations for `/proc/sys` files (global and per-netns).
+pub(super) struct SysctlFileIops;
+
+impl InodeOps for SysctlFileIops {
+    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
+        Err(KernelError::NotDirectory)
+    }
+
+    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+        sysctl_permission(inode, cred, mask)
+    }
+
+    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+        proc_setattr(inode, attr)
+    }
+}
+
+pub(super) static SYSCTL_FILE_IOPS: SysctlFileIops = SysctlFileIops;
+
+/// File operations for `/proc/sys` files (global and per-netns).
+pub(super) struct SysctlFileFops;
+
+impl FileOps for SysctlFileFops {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
+        crate::fs::FMode::CAN_POLL
+    }
+
+    fn open(&self, file: &File) -> Result<(), KernelError> {
+        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+        let Some(ProcfsInodeData::Sysctl(SysctlData::File(ctl))) = inode.data::<ProcfsInodeData>()
+        else {
+            return Err(KernelError::Io);
+        };
+        crate::sysctl::open(ctl)
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+        let Some(ProcfsInodeData::Sysctl(SysctlData::File(ctl))) = inode.data::<ProcfsInodeData>()
+        else {
+            return Err(KernelError::Io);
+        };
+        file.with_pos(at, |pos| {
+            crate::sysctl::call_check(ctl, false)?;
+            if *pos != 0 && !ctl.is_text() {
+                return Ok(0);
+            }
+            let content = crate::sysctl::read(ctl)?;
+            let n = copy_slice_at(&content, to, *pos)?;
+            *pos += n as u64;
+            Ok(n)
+        })
+    }
+
+    fn write_iter(
+        &self,
+        file: &File,
+        from: &mut IovSource<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        if from.is_empty() {
+            return Ok(0);
+        }
+        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+        let Some(ProcfsInodeData::Sysctl(SysctlData::File(ctl))) = inode.data::<ProcfsInodeData>()
+        else {
+            return Err(KernelError::Io);
+        };
+        crate::sysctl::call_check(ctl, true)?;
+        let mut buf = crate::util::kmem::try_vec(from.len().min(WRITE_CHUNK), 0u8)?;
+        from.copy_from_full(&mut buf)?;
+        file.with_pos(at, |pos| {
+            let n = crate::sysctl::write(ctl, &buf, *pos)?;
+            *pos += n as u64;
+            Ok(n)
+        })
+    }
+}
+
+pub(super) static SYSCTL_FILE_FOPS: SysctlFileFops = SysctlFileFops;

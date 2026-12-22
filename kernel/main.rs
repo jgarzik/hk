@@ -416,6 +416,7 @@ fn mnt_init() {
 
     init_fs_registry();
     fs::filesystems::kernfs::sysfs::init();
+    fs::filesystems::proc::init();
     // The kernel's tmpfs (Linux shmem_init, before init_rootfs and
     // init_mount_tree)
     if let Err(e) = fs::filesystems::ramfs::tmpfs::shmem_init() {

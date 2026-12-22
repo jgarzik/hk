@@ -15,6 +15,7 @@ pub mod mount;
 pub mod name;
 pub mod namei;
 pub mod path_ref;
+pub mod seq_file;
 pub mod superblock;
 
 // Devices, permissions, file locks, and I/O helpers
