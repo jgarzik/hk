@@ -17,7 +17,7 @@ use crate::mm::alloc::pgdat::{Pgdat, ZoneType};
 pub const FRAME_SIZE: usize = 4096;
 
 /// Order of a 2MB huge page (512 frames)
-const HUGE_ORDER: u32 = 9;
+pub(in crate::mm) const HUGE_ORDER: u32 = 9;
 
 /// The frame allocator: the node that holds all RAM
 pub struct FrameAllocator {
@@ -127,7 +127,6 @@ impl FrameAllocator {
     // =========================================================================
 
     /// Allocate a single uniquely-owned 4 KiB kernel frame (`Gfp::KERNEL`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
     #[track_caller]
     pub fn alloc_frame(&self) -> Option<OwnedFrame> {
         self.alloc_frame_gfp(Gfp::KERNEL)
@@ -144,14 +143,12 @@ impl FrameAllocator {
 
     /// Allocate a single uniquely-owned, zero-filled 4 KiB kernel frame
     /// (`Gfp::KERNEL | Gfp::ZERO`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
     #[track_caller]
     pub fn alloc_zeroed_frame(&self) -> Option<OwnedFrame> {
         self.alloc_frame_gfp(Gfp::KERNEL.with(Gfp::ZERO))
     }
 
     /// Allocate a uniquely-owned contiguous block of `2^order` frames with `gfp`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
     #[track_caller]
     pub fn alloc_order(&self, order: u32, gfp: Gfp) -> Option<OwnedFrame> {
         let phys = self.alloc_pages(order, gfp)?;
@@ -162,7 +159,6 @@ impl FrameAllocator {
 
     /// Allocate a refcounted [`Folio`] of `2^order` frames (`Gfp::COMP` set
     /// automatically when `order > 0` so refcounts live on the head page).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
     #[track_caller]
     pub fn alloc_folio(&self, order: u32, gfp: Gfp) -> Option<Folio> {
         let flags = if order > 0 { gfp.with(Gfp::COMP) } else { gfp };
@@ -174,18 +170,18 @@ impl FrameAllocator {
 
     /// Allocate a frame with `gfp`
     #[track_caller]
-    pub fn alloc_gfp(&self, gfp: Gfp) -> Option<u64> {
+    pub(in crate::mm::alloc) fn alloc_gfp(&self, gfp: Gfp) -> Option<u64> {
         self.node.alloc_pages(0, gfp).map(phys)
     }
 
     /// Allocate 2^order contiguous frames (count 1 on the first)
     #[track_caller]
-    pub fn alloc_pages(&self, order: u32, gfp: Gfp) -> Option<u64> {
+    pub(in crate::mm::alloc) fn alloc_pages(&self, order: u32, gfp: Gfp) -> Option<u64> {
         self.node.alloc_pages(order, gfp).map(phys)
     }
 
     /// Free what `alloc_pages(order)` returned
-    pub fn free_pages(&self, frame: u64, order: u32) {
+    pub(in crate::mm::alloc) fn free_pages(&self, frame: u64, order: u32) {
         if let Some((z, p)) = self.ours(frame) {
             z.free_pages(p, order);
         }
@@ -193,19 +189,19 @@ impl FrameAllocator {
 
     /// Allocate a kernel frame
     #[track_caller]
-    pub fn alloc(&self) -> Option<u64> {
+    pub(in crate::mm::alloc) fn alloc(&self) -> Option<u64> {
         self.alloc_gfp(Gfp::KERNEL)
     }
 
     /// Free a frame whatever its count (its owner is done with it)
-    pub fn free(&self, frame: u64) {
+    pub(in crate::mm::alloc) fn free(&self, frame: u64) {
         if let Some((z, p)) = self.ours(frame) {
             z.free_pages(p, 0);
         }
     }
 
     /// Free a frame its owner froze to count 0 (reclaim)
-    pub fn free_frozen(&self, frame: u64) {
+    pub(in crate::mm) fn free_frozen(&self, frame: u64) {
         if let Some((z, p)) = self.ours(frame) {
             z.free_frozen(p);
         }
@@ -214,30 +210,30 @@ impl FrameAllocator {
     /// Take a reference (sharing the frame) unless it is free (Linux
     /// get_page_unless_zero); true for frames the allocator does not
     /// manage (nothing to count)
-    pub fn incref(&self, frame: u64) -> bool {
+    pub(in crate::mm) fn incref(&self, frame: u64) -> bool {
         self.ours(frame).is_none_or(|(z, p)| z.get(p))
     }
 
     /// Drop a reference; true if that freed the frame
-    pub fn decref(&self, frame: u64) -> bool {
+    pub(in crate::mm) fn decref(&self, frame: u64) -> bool {
         self.ours(frame).is_some_and(|(z, p)| z.put(p))
     }
 
     /// Take `n` references at once (a pin, `mm::vma::gup`) unless the frame
     /// is free or its count near saturation; false for frames the
     /// allocator does not manage
-    pub fn get_refs(&self, frame: u64, n: u32) -> bool {
+    pub(in crate::mm) fn get_refs(&self, frame: u64, n: u32) -> bool {
         self.ours(frame).is_some_and(|(z, p)| z.get_n(p, n))
     }
 
     /// Drop `n` references at once; true if that freed the frame
-    pub fn put_refs(&self, frame: u64, n: u32) -> bool {
+    pub(in crate::mm::alloc) fn put_refs(&self, frame: u64, n: u32) -> bool {
         self.ours(frame).is_some_and(|(z, p)| z.put_n(p, n))
     }
 
     /// References to the frame (0 for frames the allocator does not
     /// manage, such as MMIO)
-    pub fn refcount(&self, frame: u64) -> u32 {
+    pub(in crate::mm) fn refcount(&self, frame: u64) -> u32 {
         self.ours(frame).map_or(0, |(z, p)| z.count(p))
     }
 
@@ -247,8 +243,32 @@ impl FrameAllocator {
 
     /// Drop `n` references at once, by typed [`PhysAddr`](crate::mm::PhysAddr).
     #[inline]
-    pub fn put_refs_phys(&self, frame: crate::mm::PhysAddr, n: u32) -> bool {
+    pub(in crate::mm) fn put_refs_phys(&self, frame: crate::mm::PhysAddr, n: u32) -> bool {
         self.put_refs(frame.as_u64(), n)
+    }
+
+    /// Allocate `n` physically contiguous frames (aligned to `n` rounded up to
+    /// a power of two), each with refcount 1, returning the typed physical
+    /// base address (Linux `alloc_pages_exact`). Must be paired with
+    /// [`Self::free_contig_phys`].
+    #[track_caller]
+    pub fn alloc_contig_phys(&self, n: usize, gfp: Gfp) -> Option<PhysAddr> {
+        self.alloc_contig_gfp(n, gfp).map(PhysAddr::new)
+    }
+
+    /// Free `n` contiguous frames previously allocated by
+    /// [`Self::alloc_contig_phys`].
+    ///
+    /// # Safety
+    /// - `first` must be the base address returned by a matching
+    ///   `alloc_contig_phys(n, ..)` call on this allocator.
+    /// - No CPU, device DMA, or page-table references to any of the `n` frames
+    ///   may remain.
+    pub unsafe fn free_contig_phys(&self, first: PhysAddr, n: usize) {
+        let base = first.as_u64();
+        for i in 0..n {
+            self.free(base + (i * FRAME_SIZE) as u64);
+        }
     }
 
     // =========================================================================
@@ -256,7 +276,8 @@ impl FrameAllocator {
     // =========================================================================
 
     /// Allocate a 2MB-aligned compound huge page with `gfp`
-    pub fn alloc_huge_gfp(&self, gfp: Gfp) -> Option<u64> {
+    #[cfg(test)]
+    pub(in crate::mm::alloc) fn alloc_huge_gfp(&self, gfp: Gfp) -> Option<u64> {
         self.node
             .alloc_pages(HUGE_ORDER, gfp.with(Gfp::COMP))
             .map(phys)
@@ -264,12 +285,14 @@ impl FrameAllocator {
 
     /// Allocate a 2MB huge page for user data, if one is free at once
     /// (no drain: the fault falls back to 4KB pages)
-    pub fn alloc_huge(&self) -> Option<u64> {
+    #[cfg(test)]
+    pub(in crate::mm::alloc) fn alloc_huge(&self) -> Option<u64> {
         self.alloc_huge_gfp(Gfp::TRANSHUGE_LIGHT)
     }
 
     /// Free a 2MB huge page whatever its count
-    pub fn free_huge(&self, frame: u64) {
+    #[cfg(test)]
+    pub(in crate::mm::alloc) fn free_huge(&self, frame: u64) {
         if let Some((z, p)) = self.huge(frame) {
             z.free_pages(p, HUGE_ORDER);
         }
@@ -277,7 +300,7 @@ impl FrameAllocator {
 
     /// A huge page was split into 512 4KB mappings: every frame now
     /// carries the head's count, so each is released by its own PTE
-    pub fn split_huge(&self, frame: u64) {
+    pub(in crate::mm) fn split_huge(&self, frame: u64) {
         if let Some((z, p)) = self.huge(frame) {
             z.split(p);
         }
@@ -285,23 +308,23 @@ impl FrameAllocator {
 
     /// Take a reference on a huge page unless it is free
     #[cfg(test)]
-    pub fn incref_huge(&self, frame: u64) -> bool {
+    pub(in crate::mm::alloc) fn incref_huge(&self, frame: u64) -> bool {
         self.huge(frame).is_some_and(|(z, p)| z.get(p))
     }
 
     /// Drop a reference on a huge page; true if that freed it
-    pub fn decref_huge(&self, frame: u64) -> bool {
+    pub(in crate::mm) fn decref_huge(&self, frame: u64) -> bool {
         self.huge(frame).is_some_and(|(z, p)| z.put(p))
     }
 
     /// References to a huge page (0 if `frame` heads none)
-    pub fn refcount_huge(&self, frame: u64) -> u32 {
+    pub(in crate::mm) fn refcount_huge(&self, frame: u64) -> u32 {
         self.huge(frame).map_or(0, |(z, p)| z.count(p))
     }
 
     /// `frame` heads an allocated 2MB huge page
     #[cfg(test)]
-    pub fn is_huge_page(&self, frame: u64) -> bool {
+    pub(in crate::mm::alloc) fn is_huge_page(&self, frame: u64) -> bool {
         self.refcount_huge(frame) > 0
     }
 
@@ -313,12 +336,12 @@ impl FrameAllocator {
     /// up to a power of two), each with count 1 and freed one by one:
     /// kernel stacks and multi-frame DMA buffers (Linux
     /// alloc_pages_exact)
-    pub fn alloc_contig(&self, n: usize) -> Option<u64> {
+    pub(in crate::mm) fn alloc_contig(&self, n: usize) -> Option<u64> {
         self.alloc_contig_gfp(n, Gfp::KERNEL)
     }
 
     /// `alloc_contig` with `gfp`
-    pub fn alloc_contig_gfp(&self, n: usize, gfp: Gfp) -> Option<u64> {
+    pub(in crate::mm::alloc) fn alloc_contig_gfp(&self, n: usize, gfp: Gfp) -> Option<u64> {
         if n == 0 {
             return None;
         }

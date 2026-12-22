@@ -113,7 +113,9 @@ pub fn free_deposits(table: u64) {
             .expect("page table outside RAM")
             .as_pgtable();
         v = ptp.take_deposit_next();
-        crate::FRAME_ALLOCATOR.free(pt);
+        // SAFETY: `pt` was a deposited page-table frame detached from its
+        // PMD deposit list and is no longer referenced anywhere.
+        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(pt) });
     }
 }
 
@@ -138,27 +140,26 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
     // The table deposited when the 2MB page was mapped: a split never
     // fails for memory (Linux __split_huge_pmd). Without one, one is
     // allocated with no spin lock held (the allocation may reclaim)
-    let mut spare = None;
+    let mut spare: Option<crate::mm::alloc::page::OwnedFrame> = None;
     let (l, pt) = loop {
         let l = crate::mm::pgtable::ptl::pt_lock(mm);
         if !pmd.huge() {
             drop(l);
-            if let Some(p) = spare {
-                crate::FRAME_ALLOCATOR.free(p);
-            }
             return None;
         }
-        if let Some(pt) = withdraw(&pmd, &l).or_else(|| spare.take()) {
+        if let Some(pt) = withdraw(&pmd, &l).or_else(|| {
+            spare
+                .take()
+                .map(crate::mm::alloc::page::OwnedFrame::into_raw_u64)
+        }) {
             break (l, pt);
         }
         drop(l);
-        spare = Some(crate::FRAME_ALLOCATOR.alloc()?);
+        spare = Some(crate::FRAME_ALLOCATOR.alloc_frame()?);
     };
-    if let Some(p) = spare {
-        crate::FRAME_ALLOCATOR.free(p);
-    }
     let Some(old) = clear_huge(&pmd, &l, PMD_SPLITTING) else {
         deposit(&pmd, &l, pt);
+        drop(l);
         return None;
     };
     // All levels (Linux flush_pmd_tlb_range): a table replaces the block
@@ -225,7 +226,10 @@ pub fn take_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
     let old = clear_huge(&pmd, &l, 0)?;
     // Its deposited table goes too (Linux zap_deposited_table)
     if let Some(pt) = withdraw(&pmd, &l) {
-        crate::FRAME_ALLOCATOR.free(pt);
+        drop(l);
+        // SAFETY: `pt` was withdrawn from this cleared huge PMD's deposit list
+        // and was never installed into a page table.
+        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(pt) });
     }
     Some(paging::pte_addr(old) & !HUGE_PAGE_MASK)
 }

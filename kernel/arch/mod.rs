@@ -619,15 +619,16 @@ pub trait UserPteOps: Sized {
     /// Allocate and zero a 4KB frame for a user page table (Linux
     /// `pte_alloc_one` / `pmd_alloc_one`, stopping at the low watermark).
     fn alloc_table_frame() -> Option<u64> {
-        let new = crate::FRAME_ALLOCATOR.alloc_gfp(crate::mm::alloc::page_alloc::Gfp::USER)?;
-        // SAFETY: `new` is a freshly allocated 4KB frame reachable via `table_virt`.
-        unsafe { core::ptr::write_bytes(Self::table_virt(new).cast::<u8>(), 0, 4096) };
-        Some(new)
+        use crate::mm::alloc::page_alloc::Gfp;
+        let frame = crate::FRAME_ALLOCATOR.alloc_frame_gfp(Gfp::USER.with(Gfp::ZERO))?;
+        Some(frame.into_raw_u64())
     }
 
     /// Free a table frame allocated by [`Self::alloc_table_frame`].
     fn free_table_frame(phys: u64) {
-        crate::FRAME_ALLOCATOR.free(phys);
+        // SAFETY: `phys` was allocated by `alloc_table_frame` and is no longer
+        // referenced by any page table or TLB.
+        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(phys) });
     }
 
     /// Free any page tables deposited for 2MB splits on the PMD table `phys`.

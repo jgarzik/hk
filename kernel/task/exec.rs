@@ -342,13 +342,20 @@ impl StackSize {
 }
 
 /// Map the new image's page `frame` at `va`: the address space frees it
-/// from then on. It is freed here if a page table cannot be allocated
-fn map_frame(mm: &Mm, tables: PgTables<'_>, va: u64, frame: u64, prot: Prot) -> KernelResult<()> {
-    if tables.map_user_page(mm, va, frame, prot).is_err() {
-        crate::FRAME_ALLOCATOR.free(frame);
+/// from then on. It is freed automatically on drop if a page table cannot be allocated.
+fn map_frame(
+    mm: &Mm,
+    tables: PgTables<'_>,
+    va: u64,
+    frame: crate::mm::alloc::page::OwnedFrame,
+    prot: Prot,
+) -> KernelResult<()> {
+    let phys = frame.phys_u64();
+    if tables.map_user_page(mm, va, phys, prot).is_err() {
         return Err(KernelError::OutOfMemory);
     }
-    crate::mm::vma::rmap::page_add_file_rmap(frame);
+    let _ = frame.into_raw_u64();
+    crate::mm::vma::rmap::page_add_file_rmap(phys);
     Ok(())
 }
 
@@ -366,12 +373,8 @@ fn setup_user_stack(
     let map_bottom = STACK_TOP - (mapped as u64 * PAGE_SIZE);
     for i in 0..mapped {
         let va = map_bottom + (i as u64 * PAGE_SIZE);
-        let frame = user_frame()?;
-        // SAFETY: `frame` is a newly allocated physical page mapped in the
-        // kernel direct map with no other references yet.
-        unsafe {
-            ::core::ptr::write_bytes(crate::arch::phys_to_virt(frame), 0, PAGE_SIZE as usize);
-        }
+        let mut frame = user_frame()?;
+        frame.clear();
         map_frame(mm, tables, va, frame, Prot::READ | Prot::WRITE)?;
     }
 
@@ -469,17 +472,13 @@ fn map_sigpage(
         return Ok(None);
     };
     let va = free_page(vmas).ok_or(KernelError::OutOfMemory)?;
-    let frame = user_frame()?;
-    let page = crate::arch::phys_to_virt(frame);
-    // SAFETY: a fresh frame of PAGE_SIZE bytes, ours alone, through the
-    // linear map
-    unsafe {
-        ::core::ptr::write_bytes(page, 0, PAGE_SIZE as usize);
-        for (i, w) in code.iter().enumerate() {
-            ::core::ptr::write_unaligned(page.add(i * 4).cast::<u32>(), w.to_le());
-        }
+    let mut frame = user_frame()?;
+    frame.clear();
+    let page = frame.as_bytes_mut();
+    for (i, w) in code.iter().enumerate() {
+        page[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
-    crate::arch::paging::sync_page(frame, true);
+    crate::arch::paging::sync_page(frame.phys_u64(), true);
     map_frame(mm, tables, va, frame, Prot::READ | Prot::EXEC)?;
     let vma = anon_vma(va, va + PAGE_SIZE, Prot::READ | Prot::EXEC).with_flags(VmFlags::SIGPAGE);
     Ok(Some(vma))
@@ -780,7 +779,7 @@ fn load_elf_segments(
                 let frame = fill_page(elf, image, base_addr, va)?;
                 // The kernel wrote it: code reaches the instruction
                 // caches (arm64; Linux __sync_icache_dcache)
-                crate::arch::paging::sync_page(frame, seg.flags.execute);
+                crate::arch::paging::sync_page(frame.phys_u64(), seg.flags.execute);
                 map_frame(mm, tables, va, frame, prot)?;
             }
             va += PAGE_SIZE;
@@ -805,10 +804,14 @@ fn load_elf_segments(
 /// range bounds-checked by elf::ElfSegment::page_fill), read straight
 /// into it. For the congruent offsets linkers produce this is what the
 /// owning segment's file page holds (Linux maps the file instead).
-fn fill_page(elf: &ElfExecutable, image: &FileImage<'_>, base: u64, va: u64) -> KernelResult<u64> {
-    let frame = user_frame()?;
-    // SAFETY: a fresh frame, ours alone, reached through the direct map
-    let page = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(frame), PAGE_SIZE as usize) };
+fn fill_page(
+    elf: &ElfExecutable,
+    image: &FileImage<'_>,
+    base: u64,
+    va: u64,
+) -> KernelResult<crate::mm::alloc::page::OwnedFrame> {
+    let mut frame = user_frame()?;
+    let page = frame.as_bytes_mut();
     page.fill(0);
     let size = usize::try_from(image.size).unwrap_or(usize::MAX);
     for seg in &elf.segments {
@@ -817,11 +820,8 @@ fn fill_page(elf: &ElfExecutable, image: &FileImage<'_>, base: u64, va: u64) -> 
         if !covers {
             continue;
         }
-        if let Some((dst, src, len)) = seg.page_fill(base, va, size)
-            && let Err(e) = image.read_into(&mut page[dst..dst + len], src as u64)
-        {
-            crate::FRAME_ALLOCATOR.free(frame);
-            return Err(e);
+        if let Some((dst, src, len)) = seg.page_fill(base, va, size) {
+            image.read_into(&mut page[dst..dst + len], src as u64)?;
         }
     }
     Ok(frame)
@@ -939,7 +939,7 @@ impl crate::util::elf::ElfSource for FileImage<'_> {
 
 /// A frame for the new image's user memory: stops at the kernel's
 /// reserve like any user page (`mm::vma::fault::alloc_user`), ENOMEM then
-fn user_frame() -> KernelResult<u64> {
+fn user_frame() -> KernelResult<crate::mm::alloc::page::OwnedFrame> {
     crate::mm::vma::fault::alloc_user().ok_or(KernelError::OutOfMemory)
 }
 

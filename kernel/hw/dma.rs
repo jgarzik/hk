@@ -191,15 +191,15 @@ impl DirectDmaOps {
 
     /// `n` contiguous frames (count 1 each) a device that addresses
     /// `mask` reaches (Linux `__dma_direct_alloc_pages`).
-    fn alloc_frames(&self, mask: u64, n: usize, gfp: Gfp) -> Option<u64> {
+    fn alloc_frames(&self, mask: u64, n: usize, gfp: Gfp) -> Option<crate::mm::PhysAddr> {
         let mut gfp = if mask <= dma_mask::DMA_BIT_MASK_32 {
             gfp.with(Gfp::DMA32)
         } else {
             gfp
         };
         loop {
-            let first = self.frame_alloc.alloc_contig_gfp(n, gfp)?;
-            if self.check_mask(first + (n * FRAME_SIZE) as u64 - 1, mask) {
+            let first = self.frame_alloc.alloc_contig_phys(n, gfp)?;
+            if self.check_mask(first.as_u64() + (n * FRAME_SIZE) as u64 - 1, mask) {
                 return Some(first);
             }
             self.free_frames(first, n);
@@ -210,10 +210,10 @@ impl DirectDmaOps {
         }
     }
 
-    fn free_frames(&self, first: u64, n: usize) {
-        for i in 0..n {
-            self.frame_alloc.free(first + (i * FRAME_SIZE) as u64);
-        }
+    fn free_frames(&self, first: crate::mm::PhysAddr, n: usize) {
+        // SAFETY: `first` and `n` match a live `alloc_contig_phys` allocation
+        // owned by this `DirectDmaOps` instance, with no remaining accesses.
+        unsafe { self.frame_alloc.free_contig_phys(first, n) };
     }
 }
 
@@ -228,7 +228,9 @@ impl DmaOps for DirectDmaOps {
         if size == 0 || align > FRAME_SIZE {
             return None;
         }
-        let phys = self.alloc_frames(config.coherent_dma_mask, size.div_ceil(FRAME_SIZE), gfp)?;
+        let phys = self
+            .alloc_frames(config.coherent_dma_mask, size.div_ceil(FRAME_SIZE), gfp)?
+            .as_u64();
         let cpu_addr = phys_to_virt(phys);
         // SAFETY: freshly allocated contiguous frames cover `size` writable bytes.
         unsafe {
@@ -242,7 +244,10 @@ impl DmaOps for DirectDmaOps {
     }
 
     fn free_coherent(&self, alloc: DmaCoherent) {
-        self.free_frames(alloc.dma_addr.0, alloc.size.div_ceil(FRAME_SIZE));
+        self.free_frames(
+            crate::mm::PhysAddr::new(alloc.dma_addr.0),
+            alloc.size.div_ceil(FRAME_SIZE),
+        );
     }
 
     unsafe fn map_single(
@@ -344,10 +349,8 @@ pub fn selftest() -> Option<&'static str> {
             return Some("dma32_coherent_mask");
         }
     }
-    let frame = crate::FRAME_ALLOCATOR.alloc()?;
-    let r = streaming_selftest(frame, MASK);
-    crate::FRAME_ALLOCATOR.free(frame);
-    r.err()
+    let frame = crate::FRAME_ALLOCATOR.alloc_frame()?;
+    streaming_selftest(frame.phys_u64(), MASK).err()
 }
 
 /// Map a part of `frame` (above 4GB if there is RAM there) for a device

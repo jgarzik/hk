@@ -523,7 +523,7 @@ pub fn submit_bio_wait(
 // ============================================================================
 
 /// Frames of a bounce buffer, freed on drop
-struct Bounce(Vec<u64>);
+struct Bounce(Vec<crate::mm::alloc::page::OwnedFrame>);
 
 impl Bounce {
     fn new(len: usize) -> Result<Self, KernelError> {
@@ -532,40 +532,22 @@ impl Bounce {
         for _ in 0..n {
             b.0.push(
                 crate::FRAME_ALLOCATOR
-                    .alloc()
+                    .alloc_frame()
                     .ok_or(KernelError::OutOfMemory)?,
             );
         }
         Ok(b)
     }
 
-    fn ptr(&self, off: usize) -> *mut u8 {
-        // SAFETY: `self.0[off / PAGE]` is an owned physical frame mapped in
-        // the kernel direct map, and `off % PAGE < PAGE` stays in bounds.
-        unsafe { crate::arch::phys_to_virt(self.0[off / PAGE]).add(off % PAGE) }
-    }
-
-    fn copy_in(&self, src: &[u8]) {
+    fn copy_in(&mut self, src: &[u8]) {
         for (i, c) in src.chunks(PAGE).enumerate() {
-            // SAFETY: `c.len() <= PAGE` and `self.0[i]` is a uniquely owned
-            // page frame disjoint from `src`.
-            unsafe { core::ptr::copy_nonoverlapping(c.as_ptr(), self.ptr(i * PAGE), c.len()) };
+            self.0[i].as_bytes_mut()[..c.len()].copy_from_slice(c);
         }
     }
 
     fn copy_out(&self, dst: &mut [u8]) {
         for (i, c) in dst.chunks_mut(PAGE).enumerate() {
-            // SAFETY: `c.len() <= PAGE` and `self.0[i]` is a uniquely owned
-            // page frame disjoint from `dst`.
-            unsafe { core::ptr::copy_nonoverlapping(self.ptr(i * PAGE), c.as_mut_ptr(), c.len()) };
-        }
-    }
-}
-
-impl Drop for Bounce {
-    fn drop(&mut self) {
-        for &f in &self.0 {
-            crate::FRAME_ALLOCATOR.free(f);
+            c.copy_from_slice(&self.0[i].as_bytes()[..c.len()]);
         }
     }
 }
@@ -604,15 +586,15 @@ pub fn bdev_rw(
     let chunk = max_io(bdev);
     let seg_max = bdev.disk.queue.limits.max_segment_size as usize;
     for (i, part) in buf.chunks_mut(chunk).enumerate() {
-        let bounce = Bounce::new(part.len())?;
+        let mut bounce = Bounce::new(part.len())?;
         if op == BioOp::Write {
             bounce.copy_in(part);
         }
         let s = sector + ((i * chunk) as u64 >> SECTOR_SHIFT);
         let mut bio = Bio::new(op, s);
-        for (k, &f) in bounce.0.iter().enumerate() {
+        for (k, f) in bounce.0.iter().enumerate() {
             let len = (part.len() - k * PAGE).min(PAGE);
-            add_frame(&mut bio, f, 0, len, seg_max);
+            add_frame(&mut bio, f.phys_u64(), 0, len, seg_max);
         }
         submit_bio_wait(bdev, bio).1?;
         if op == BioOp::Read {

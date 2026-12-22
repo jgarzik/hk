@@ -4,9 +4,9 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
     <crate::arch::CurrentArch as crate::arch::IoremapOps>::verify_wc_attrs()?;
 
     let frame = crate::FRAME_ALLOCATOR
-        .alloc()
+        .alloc_frame()
         .ok_or(("ioremap_wc_alloc", 0))?;
-    let direct_va = crate::arch::phys_to_virt(frame).cast_const();
+    let direct_va = crate::arch::phys_to_virt(frame.phys_u64()).cast_const();
     // Clean+invalidate any dirty WB cache lines from prior direct-map use
     // before establishing a WC / Normal-NC alias (arm64 cache coherency).
     <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_map(
@@ -17,13 +17,13 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
     // SAFETY: `frame` is freshly allocated, cache-cleaned, and exclusively
     // owned by this test; it is not accessed through the direct map while the
     // WC mapping exists.
-    let Ok(ptr) = (unsafe { crate::mm::pgtable::ioremap::ioremap_wc(frame, 4096) }) else {
+    let Ok(ptr) = (unsafe { crate::mm::pgtable::ioremap::ioremap_wc(frame.phys_u64(), 4096) })
+    else {
         <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
             direct_va,
             4096,
             crate::hw::dma::DmaDirection::Bidirectional,
         );
-        crate::FRAME_ALLOCATOR.free_pages(frame, 0);
         return Err(("ioremap_wc_map", 0));
     };
     let r = (|| {
@@ -62,7 +62,7 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
         4096,
         crate::hw::dma::DmaDirection::Bidirectional,
     );
-    crate::FRAME_ALLOCATOR.free_pages(frame, 0);
+    drop(frame);
     r
 }
 

@@ -28,13 +28,17 @@ use crate::mm::alloc::page::{Folio, LockedFolio, PageFlags, PageGuard, phys_to_p
 use crate::mm::vma::fault::VmFault;
 use crate::util::error::KernelError;
 
-/// The swap-cache page of `e`, with a reference (Linux
+/// The swap-cache folio of `e`, with a reference (Linux
 /// swap_cache_get_folio)
-pub fn lookup(e: SwapEntry) -> Option<u64> {
+pub fn lookup(e: SwapEntry) -> Option<Folio> {
     let si = get_swap_device(e)?;
     let cache = si.cache.lock();
     let page = cache.load(e.offset());
-    (page != 0 && FRAME_ALLOCATOR.incref(page)).then_some(page)
+    (page != 0 && FRAME_ALLOCATOR.incref(page)).then(|| {
+        // SAFETY: `page` came from the swap cache with a fresh owned reference
+        // acquired via `incref`.
+        unsafe { Folio::from_raw(crate::mm::PhysAddr::new(page)) }
+    })
 }
 
 /// The page holds `e` in the swap cache
@@ -152,17 +156,16 @@ pub fn free_swap_cache(phys: u64) {
 /// drop the page if it is unmapped (Linux __try_to_reclaim_swap with
 /// TTRS_UNMAPPED). Never sleeps.
 pub fn try_reclaim_swap(e: SwapEntry) {
-    let Some(phys) = lookup(e) else {
+    let Some(folio) = lookup(e) else {
         return;
     };
-    let pa = crate::mm::PhysAddr::new(phys);
-    if let Some(_guard) = PageGuard::try_lock(pa) {
-        let unmapped = phys_to_page(pa).is_some_and(|pg| pg.mapcount() == 0);
+    let phys = folio.phys_u64();
+    if let Some(_guard) = PageGuard::try_lock(folio.phys()) {
+        let unmapped = phys_to_page(folio.phys()).is_some_and(|pg| pg.mapcount() == 0);
         if unmapped && holds(phys, e) {
             try_free_swap(phys);
         }
     }
-    FRAME_ALLOCATOR.decref(phys);
 }
 
 /// The page of swap entry `e` for a fault (Linux do_swap_page +
@@ -173,10 +176,8 @@ pub fn try_reclaim_swap(e: SwapEntry) {
 /// the page was not in the cache (Linux VM_FAULT_MAJOR).
 pub fn read_swap_page(e: SwapEntry, major: &mut bool) -> Result<LockedFolio, VmFault> {
     loop {
-        if let Some(phys) = lookup(e) {
-            // SAFETY: `lookup` returned a live swap-cache frame with an owned
-            // `FRAME_ALLOCATOR` reference.
-            let folio = unsafe { Folio::from_raw(crate::mm::PhysAddr::new(phys)) };
+        if let Some(folio) = lookup(e) {
+            let phys = folio.phys_u64();
             let locked = folio.lock_owned();
             if holds(phys, e) {
                 return Ok(locked);
@@ -198,8 +199,7 @@ pub fn read_swap_page(e: SwapEntry, major: &mut bool) -> Result<LockedFolio, VmF
 /// A claim on `e` settled: its page is in the swap cache, or nobody
 /// holds SWAP_HAS_CACHE any more
 fn settled(e: SwapEntry) -> bool {
-    if let Some(phys) = lookup(e) {
-        FRAME_ALLOCATOR.decref(phys);
+    if lookup(e).is_some() {
         return true;
     }
     !super::swapfile::swapcache_busy(e)
@@ -208,14 +208,15 @@ fn settled(e: SwapEntry) -> bool {
 /// Read `e`, whose slot this task claimed (SWAP_HAS_CACHE), into a new
 /// locked swap-cache page
 fn read_new(e: SwapEntry) -> Result<LockedFolio, VmFault> {
-    let Some(phys) =
+    let Some(frame) =
         crate::mm::vma::fault::alloc_user_charged(crate::mm::memcontrol::ChargeKind::Anon)
     else {
         swapcache_clear(e);
         return Err(VmFault::Oom);
     };
-    let pa = crate::mm::PhysAddr::new(phys);
-    // SAFETY: `phys` is a freshly allocated user anon frame with our refcount.
+    let pa = frame.into_raw();
+    let phys = pa.as_u64();
+    // SAFETY: `frame` is a freshly allocated user anon frame with our refcount.
     let folio = unsafe { Folio::from_raw(pa) };
     let locked = folio
         .try_lock_owned()
@@ -321,14 +322,12 @@ fn drop_cache(si: &SwapInfo) {
         };
         from = off + 1;
         let e = SwapEntry::new(si.swap_type, off);
-        if let Some(phys) = lookup(e) {
-            {
-                let _guard = PageGuard::lock(crate::mm::PhysAddr::new(phys));
-                if holds(phys, e) {
-                    try_free_swap(phys);
-                }
+        if let Some(folio) = lookup(e) {
+            let phys = folio.phys_u64();
+            let _guard = folio.lock();
+            if holds(phys, e) {
+                try_free_swap(phys);
             }
-            FRAME_ALLOCATOR.decref(phys);
         }
     }
 }

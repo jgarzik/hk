@@ -26,9 +26,13 @@ fn coherent_frames_honour_the_mask() {
     for n in [1, 4, 5] {
         let end = (n * FRAME_SIZE) as u64;
         let p = ops.alloc_frames(DMA_BIT_MASK_32, n, Gfp::KERNEL).unwrap();
-        assert!(p + end <= 1 << 32, "{n} frames at {p:#x}");
+        assert!(
+            p.as_u64() + end <= 1 << 32,
+            "{n} frames at {:#x}",
+            p.as_u64()
+        );
         let q = ops.alloc_frames(DMA_BIT_MASK_64, n, Gfp::KERNEL).unwrap();
-        assert!(q >= 1 << 32, "{n} frames at {q:#x}");
+        assert!(q.as_u64() >= 1 << 32, "{n} frames at {:#x}", q.as_u64());
         ops.free_frames(p, n);
         ops.free_frames(q, n);
     }
@@ -44,7 +48,7 @@ fn coherent_frames_retry_below_4gb() {
     // Reaches the first page above 4GB only
     let mask = (1 << 32) + FRAME_SIZE as u64 - 1;
     let p = ops.alloc_frames(mask, 2, Gfp::KERNEL).unwrap();
-    assert!(p < 1 << 32);
+    assert!(p.as_u64() < 1 << 32);
     ops.free_frames(p, 2);
     assert_eq!(
         ops.alloc_frames(dma_mask::DMA_BIT_MASK_24, 1, Gfp::KERNEL),

@@ -179,13 +179,9 @@ fn walk_pmd<W: PteWalk>(pmd: Pmd<'_>, addr: u64, end: u64, w: &mut W) -> Result<
 /// each table once, empty spans skipped. None if right, else what
 /// failed.
 pub fn selftest() -> Option<&'static str> {
-    use crate::FRAME_ALLOCATOR;
-    use crate::arch::phys_to_virt;
     const A: u64 = 0x4000_0000 - 2 * PAGE_SIZE; // last two pages of a 1GB
     const B: u64 = 0x8000_0000 + 0x20_0000; // 1GB later, second 2MB
-    let root = FRAME_ALLOCATOR.alloc()?;
-    // SAFETY: a fresh frame, reached through the direct map
-    unsafe { core::ptr::write_bytes(phys_to_virt(root), 0, PAGE_SIZE as usize) };
+    let root = crate::FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
     // Owns `root`: dropping it frees the tables
     let mm = crate::mm::mm_alloc(root);
     let map = mm.mmap_read();

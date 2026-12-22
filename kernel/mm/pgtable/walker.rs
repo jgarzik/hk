@@ -304,9 +304,7 @@ pub struct UserPageTable<A: UserPteOps> {
 impl<A: UserPteOps> UserPageTable<A> {
     /// Create a new user-space root page table (zeroed 4KB frame).
     pub fn new_user() -> Option<Self> {
-        let root_phys = crate::FRAME_ALLOCATOR.alloc()?;
-        // SAFETY: a freshly allocated 4KB frame reached via `A::table_virt`.
-        unsafe { core::ptr::write_bytes(A::table_virt(root_phys).cast::<u8>(), 0, 4096) };
+        let root_phys = crate::FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
         Some(Self {
             root_phys,
             _arch: PhantomData,

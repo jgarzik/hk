@@ -1258,7 +1258,9 @@ impl Mm {
 impl Drop for Mm {
     /// __mmdrop: free the top-level table (the user tables are gone)
     fn drop(&mut self) {
-        crate::FRAME_ALLOCATOR.free(self.pgd);
+        // SAFETY: `self.pgd` is the top-level root table exclusively owned by
+        // this `Mm` with all child user tables already torn down.
+        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(self.pgd) });
     }
 }
 
@@ -1407,8 +1409,9 @@ fn vma_needs_copy(v: &Vma) -> bool {
 
 pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
     let Ok(guard) = parent.mmap_write_killable() else {
-        // The child mm was never built: its table is ours to free
-        crate::FRAME_ALLOCATOR.free(pgd);
+        // SAFETY: the child mm was never built so `pgd` is still exclusively
+        // ours to free with no child tables or CPU mappings.
+        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(pgd) });
         return Err(KernelError::Interrupted);
     };
     let mut header = VmaMap::new(guard.mmap_base);

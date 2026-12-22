@@ -381,23 +381,21 @@ static ITS_LOCK: IrqSpinlock<ItsState> = IrqSpinlock::new(ItsState::new());
 
 /// Allocate zeroed physically contiguous memory of `order` pages (`4096 << order`
 /// bytes, aligned to its size) and clean its dcache lines to PoC.
-fn alloc_zeroed_table(order: u32) -> Option<u64> {
-    let phys = crate::FRAME_ALLOCATOR.alloc_pages(order, Gfp::KERNEL)?;
-    let bytes = 4096usize << order;
-    let va = phys_to_virt(phys);
-    // SAFETY: `phys` was freshly allocated by `FRAME_ALLOCATOR` with `bytes`
-    // contiguous bytes mapped through the direct map.
-    unsafe {
-        core::ptr::write_bytes(va, 0, bytes);
-    }
-    cache_clean_range(va, bytes);
-    Some(phys)
+fn alloc_zeroed_table(order: u32) -> Option<crate::mm::alloc::page::OwnedFrame> {
+    let mut frame = crate::FRAME_ALLOCATOR.alloc_order(order, Gfp::KERNEL)?;
+    frame.clear();
+    let va = phys_to_virt(frame.phys_u64());
+    cache_clean_range(va, frame.size());
+    Some(frame)
 }
 
 /// Configure one `GITS_BASERn` table (Devices or Collections) with a flat
 /// 64 KiB allocation, probing hardware-supported page size.
-/// Returns `(type, capacity, phys)` so the caller can roll back on later failure.
-fn setup_baser(regs: &IoMem, idx: usize) -> Option<(u64, usize, u64)> {
+/// Returns `(type, capacity, frame)` so the caller can roll back on later failure.
+fn setup_baser(
+    regs: &IoMem,
+    idx: usize,
+) -> Option<(u64, usize, crate::mm::alloc::page::OwnedFrame)> {
     let off = GITS_BASER + idx * 8;
     let orig = regs.read64(off);
     let ty = (orig >> 56) & 0x7;
@@ -405,7 +403,8 @@ fn setup_baser(regs: &IoMem, idx: usize) -> Option<(u64, usize, u64)> {
         return None;
     }
     let entry_size = (((orig >> 48) & 0x1f) + 1) as usize;
-    let phys = alloc_zeroed_table(BASER_ORDER)?;
+    let frame = alloc_zeroed_table(BASER_ORDER)?;
+    let phys = frame.phys_u64();
 
     // Probe supported page size: prefer 4 KiB (0), else 16 KiB (1), else 64 KiB (2).
     let mut chosen = None;
@@ -426,18 +425,20 @@ fn setup_baser(regs: &IoMem, idx: usize) -> Option<(u64, usize, u64)> {
     }
     let Some(capacity) = chosen else {
         regs.write64(off, 0);
-        crate::FRAME_ALLOCATOR.free_pages(phys, BASER_ORDER);
         return None;
     };
-    Some((ty, capacity, phys))
+    Some((ty, capacity, frame))
 }
 
 /// Clear all programmed `GITS_BASERn` slots and free their allocations.
-fn rollback_basers(regs: &IoMem, basers: &[(usize, u64)]) {
-    for &(idx, phys) in basers {
-        if phys != 0 {
+fn rollback_basers(
+    regs: &IoMem,
+    basers: &mut [Option<(usize, crate::mm::alloc::page::OwnedFrame)>],
+) {
+    for slot in basers {
+        if let Some((idx, frame)) = slot.take() {
             regs.write64(GITS_BASER + idx * 8, 0);
-            crate::FRAME_ALLOCATOR.free_pages(phys, BASER_ORDER);
+            drop(frame);
         }
     }
 }
@@ -474,12 +475,13 @@ pub fn init(nr_cpus: u32) {
     let pta = typer & GITS_TYPER_PTA != 0;
 
     // Allocate and program Device and Collection tables.
-    let mut basers = [(0usize, 0u64); GITS_BASER_COUNT];
+    let mut basers: [Option<(usize, crate::mm::alloc::page::OwnedFrame)>; GITS_BASER_COUNT] =
+        [const { None }; GITS_BASER_COUNT];
     let mut baser_cnt = 0usize;
     let mut max_dev_cap = 0usize;
     for i in 0..GITS_BASER_COUNT {
-        if let Some((ty, cap, phys)) = setup_baser(&regs, i) {
-            basers[baser_cnt] = (i, phys);
+        if let Some((ty, cap, frame)) = setup_baser(&regs, i) {
+            basers[baser_cnt] = Some((i, frame));
             baser_cnt += 1;
             if ty == BASER_TYPE_DEVICES {
                 max_dev_cap = cap;
@@ -487,7 +489,7 @@ pub fn init(nr_cpus: u32) {
         }
     }
     if max_dev_cap == 0 {
-        rollback_basers(&regs, &basers[..baser_cnt]);
+        rollback_basers(&regs, &mut basers[..baser_cnt]);
         crate::printkln!("GIC-ITS: no Device table BASER found");
         return;
     }
@@ -496,41 +498,33 @@ pub fn init(nr_cpus: u32) {
 
     // Allocate command queue, LPI property table, and per-CPU pending tables
     // before enabling either the ITS or any redistributor LPIs.
-    let Some(cmdq_phys) = alloc_zeroed_table(CMDQ_ORDER) else {
-        rollback_basers(&regs, &basers[..baser_cnt]);
+    let Some(cmdq) = alloc_zeroed_table(CMDQ_ORDER) else {
+        rollback_basers(&regs, &mut basers[..baser_cnt]);
         crate::printkln!("GIC-ITS: failed to allocate command queue");
         return;
     };
-    let Some(prop_phys) = alloc_zeroed_table(PROP_ORDER) else {
-        crate::FRAME_ALLOCATOR.free_pages(cmdq_phys, CMDQ_ORDER);
-        rollback_basers(&regs, &basers[..baser_cnt]);
+    let Some(mut prop) = alloc_zeroed_table(PROP_ORDER) else {
+        rollback_basers(&regs, &mut basers[..baser_cnt]);
         crate::printkln!("GIC-ITS: failed to allocate LPI property table");
         return;
     };
-    let prop_va = phys_to_virt(prop_phys);
-    // SAFETY: `prop_phys` is a freshly allocated `PROP_SIZE`-byte table.
-    unsafe {
-        core::ptr::write_bytes(prop_va, LPI_PROP_DISABLED, PROP_SIZE);
-    }
-    cache_clean_range(prop_va, PROP_SIZE);
+    prop.as_bytes_mut()[..PROP_SIZE].fill(LPI_PROP_DISABLED);
+    let prop_phys = prop.phys_u64();
+    cache_clean_range(phys_to_virt(prop_phys), PROP_SIZE);
 
     let cpu_count = (nr_cpus as usize).min(NR_CPUS);
-    let mut pend_tables = [0u64; NR_CPUS];
-    for cpu in 0..cpu_count {
-        let Some(pend_phys) = alloc_zeroed_table(PEND_ORDER) else {
-            for &p in &pend_tables[..cpu] {
-                crate::FRAME_ALLOCATOR.free_pages(p, PEND_ORDER);
-            }
-            crate::FRAME_ALLOCATOR.free_pages(prop_phys, PROP_ORDER);
-            crate::FRAME_ALLOCATOR.free_pages(cmdq_phys, CMDQ_ORDER);
-            rollback_basers(&regs, &basers[..baser_cnt]);
+    let mut pend_tables: [Option<crate::mm::alloc::page::OwnedFrame>; NR_CPUS] =
+        [const { None }; NR_CPUS];
+    for (cpu, slot) in pend_tables[..cpu_count].iter_mut().enumerate() {
+        let Some(pend) = alloc_zeroed_table(PEND_ORDER) else {
+            rollback_basers(&regs, &mut basers[..baser_cnt]);
             crate::printkln!(
                 "GIC-ITS: failed to allocate LPI pending table for CPU {}",
                 cpu
             );
             return;
         };
-        pend_tables[cpu] = pend_phys;
+        *slot = Some(pend);
     }
 
     // Enable LPIs on every online CPU's redistributor and record its RDbase target.
@@ -538,26 +532,30 @@ pub fn init(nr_cpus: u32) {
     let mut rd_targets = [0u64; NR_CPUS];
     let mut cpu_mapped = [false; NR_CPUS];
     for cpu in 0..cpu_count {
-        let pendbaser =
-            GICR_PENDBASER_PTZ | pend_tables[cpu] | GICR_INNER_SHAREABLE | GICR_INNER_WB;
+        let pend_phys = pend_tables[cpu]
+            .as_ref()
+            .expect("pending table allocated")
+            .phys_u64();
+        let pendbaser = GICR_PENDBASER_PTZ | pend_phys | GICR_INNER_SHAREABLE | GICR_INNER_WB;
         if !gic::gicr_enable_lpis(cpu as u32, propbaser, pendbaser) {
             // Leave any already-enabled redistributor's pending/prop tables
-            // allocated (hardware cannot disable LPIs once enabled), free the
-            // unused ones and roll back ITS tables cleanly.
-            for &p in &pend_tables[cpu..cpu_count] {
-                crate::FRAME_ALLOCATOR.free_pages(p, PEND_ORDER);
+            // allocated (hardware cannot disable LPIs once enabled); unused
+            // pending tables, `cmdq`, and BASERs are freed automatically.
+            if cpu > 0 {
+                let _ = prop.into_raw_u64();
             }
-            if cpu == 0 {
-                crate::FRAME_ALLOCATOR.free_pages(prop_phys, PROP_ORDER);
-            }
-            crate::FRAME_ALLOCATOR.free_pages(cmdq_phys, CMDQ_ORDER);
-            rollback_basers(&regs, &basers[..baser_cnt]);
+            rollback_basers(&regs, &mut basers[..baser_cnt]);
             crate::printkln!(
                 "GIC-ITS: redistributor CPU {} already had EnableLPIs set; disabling ITS",
                 cpu
             );
             return;
         }
+        // Hardware now owns this CPU's pending table permanently.
+        let _ = pend_tables[cpu]
+            .take()
+            .expect("pending table allocated")
+            .into_raw_u64();
         let rd_phys = gic::gicr_phys_base(cpu as u32);
         let rd_typer = gic::gicr_typer(cpu as u32);
         rd_targets[cpu] = compute_rd_target(pta, rd_phys, rd_typer);
@@ -565,6 +563,14 @@ pub fn init(nr_cpus: u32) {
     }
 
     // Program command queue and enable the ITS now that all tables are ready.
+    // Hardware takes permanent ownership of BASERs, command queue, and property table.
+    for slot in &mut basers[..baser_cnt] {
+        if let Some((_, frame)) = slot.take() {
+            let _ = frame.into_raw_u64();
+        }
+    }
+    let cmdq_phys = cmdq.into_raw_u64();
+    let prop_phys = prop.into_raw_u64();
     let cbaser = BASER_VALID
         | BASER_INNER_WB
         | BASER_INNER_SHAREABLE
@@ -671,13 +677,14 @@ pub fn alloc_msi(raw_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) 
     };
 
     // Allocate ITT frame outside `ITS_LOCK` (never allocate under a spinlock).
-    let new_itt_phys = if need_itt {
+    // Declared before locking `ITS_LOCK` so any unused `OwnedFrame` drops only
+    // after `st` releases `ITS_LOCK`.
+    let mut new_itt = if need_itt {
         Some(alloc_zeroed_table(0)?)
     } else {
         None
     };
 
-    let mut unused_itt = None;
     let mut added = None;
     let event_base = {
         let mut st = ITS_LOCK.lock();
@@ -685,21 +692,15 @@ pub fn alloc_msi(raw_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) 
 
         // Install new ITT and issue `MAPD` if still absent.
         if !st.has_device(dev_id) {
-            let itt_phys = new_itt_phys?;
             let Some(slot_idx) = st.devices.iter().position(Option::is_none) else {
-                unused_itt = Some(itt_phys);
                 drop(st);
-                if let Some(p) = unused_itt {
-                    crate::FRAME_ALLOCATOR.free_pages(p, 0);
-                }
                 return None;
             };
+            let itt_phys = new_itt.take()?.into_raw_u64();
             let (size_bits, max_events) = itt_size_bits(itt_entry_size);
             st.devices[slot_idx] = Some(ItsDevice::new(dev_id, max_events));
             st.enqueue_cmd(ItsCmd::mapd(dev_id, size_bits, itt_phys));
             added = Some(slot_idx);
-        } else {
-            unused_itt = new_itt_phys;
         }
 
         // Find `count` free LPI slots without mutating until all checks succeed.
@@ -720,9 +721,6 @@ pub fn alloc_msi(raw_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) 
             if !ok {
                 cmd_failed("MAPD");
             }
-            if let Some(p) = unused_itt {
-                crate::FRAME_ALLOCATOR.free_pages(p, 0);
-            }
             return None;
         }
 
@@ -735,9 +733,6 @@ pub fn alloc_msi(raw_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) 
             drop(st);
             if !ok {
                 cmd_failed("MAPD");
-            }
-            if let Some(p) = unused_itt {
-                crate::FRAME_ALLOCATOR.free_pages(p, 0);
             }
             return None;
         };
@@ -774,9 +769,7 @@ pub fn alloc_msi(raw_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) 
         ok.then_some(ev0)
     };
 
-    if let Some(p) = unused_itt {
-        crate::FRAME_ALLOCATOR.free_pages(p, 0);
-    }
+    drop(new_itt);
     let Some(event_base) = event_base else {
         cmd_failed("MAPTI");
         return None;

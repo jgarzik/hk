@@ -7,7 +7,6 @@ use super::filemap::{
 };
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::Inode;
-use crate::mm::PhysAddr;
 use crate::mm::alloc::page::{Folio, LockedFolio, PageFlags};
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::util::error::KernelError;
@@ -51,18 +50,19 @@ pub(super) fn shmem_swapin(
     } else {
         crate::mm::memcontrol::ChargeKind::File
     };
-    let phys = crate::mm::vma::fault::alloc_user_charged(kind).ok_or(KernelError::OutOfMemory)?;
+    let frame = crate::mm::vma::fault::alloc_user_charged(kind).ok_or(KernelError::OutOfMemory)?;
+    let phys = frame.phys_u64();
     let pg = page(phys);
     let acquired = pg.try_lock();
     debug_assert!(acquired, "freshly allocated shmem page already locked");
     pg.set_flag(PageFlags::SWAPBACKED);
     pg.set_index(index);
     pg.set_mapping_key(m.key());
-    FRAME_ALLOCATOR.incref(phys);
 
     let installed = {
         let mut pages = m.i_pages.lock();
         if pages.load(index) == xa_mk_swap(e) {
+            FRAME_ALLOCATOR.incref(phys);
             let old = pages.store(index, phys, &mut || None);
             debug_assert_eq!(old, Some(xa_mk_swap(e)));
             crate::sync::Sole::sole_add(&m.nrpages, 1);
@@ -76,15 +76,13 @@ pub(super) fn shmem_swapin(
         pg.clear_mapping_key();
         pg.clear_flag(PageFlags::SWAPBACKED);
         pg.unlock();
-        // Drop cache ref + our alloc ref
-        put_page(phys);
-        put_page(phys);
+        drop(frame);
         return Ok(None);
     }
 
-    // SAFETY: `phys` is a freshly allocated shmem frame with our refcount and
+    // SAFETY: `frame` is a freshly allocated shmem frame with our refcount and
     // `PageFlags::LOCKED` set above before publication in `i_pages`.
-    let locked = unsafe { LockedFolio::from_locked_raw(PhysAddr::new(phys)) };
+    let locked = unsafe { LockedFolio::from_locked_raw(frame.into_raw()) };
 
     // Read the page from swap with only the page lock held (I/O sleeps).
     if crate::mm::reclaim::swap::swapfile::swap_read_page(e, phys).is_err() {

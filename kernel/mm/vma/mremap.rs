@@ -135,10 +135,7 @@ impl PteWalk for Move<'_> {
 /// every old entry, frame reference and byte is then as it was; with
 /// memory, the entries move whole. None if right, else what failed.
 pub fn selftest() -> Option<&'static str> {
-    use crate::arch::phys_to_virt;
-    let root = FRAME_ALLOCATOR.alloc()?;
-    // SAFETY: a fresh frame, reached through the direct map
-    unsafe { core::ptr::write_bytes(phys_to_virt(root), 0, PAGE_SIZE as usize) };
+    let root = FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
     // Owns `root`: dropping it frees the tables and pages left
     let mm = crate::mm::mm_alloc(root);
     let r = {
@@ -151,7 +148,6 @@ pub fn selftest() -> Option<&'static str> {
 
 /// `selftest` on the tables `t` of `mm`
 fn selftest_in(mm: &Mm, t: PgTables<'_>) -> Option<&'static str> {
-    use crate::arch::phys_to_virt;
     const OLD: u64 = 0x4000_0000;
     // Another top-level entry: three table levels to allocate
     const NEW: u64 = 0x80_0000_1000;
@@ -159,21 +155,20 @@ fn selftest_in(mm: &Mm, t: PgTables<'_>) -> Option<&'static str> {
     let mut ptes = [0u64; N as usize];
     let mut r = None;
     for (i, pte) in ptes.iter_mut().enumerate() {
-        let Some(frame) = FRAME_ALLOCATOR.alloc() else {
+        let Some(mut frame) = FRAME_ALLOCATOR.alloc_frame() else {
             r = Some("mremap_selftest_alloc");
             break;
         };
         let va = OLD + i as u64 * PAGE_SIZE;
         let Some(p) = t.pte_alloc(mm, va) else {
-            FRAME_ALLOCATOR.free(frame);
             r = Some("mremap_selftest_alloc");
             break;
         };
-        // SAFETY: a fresh frame, reached through the direct map
-        unsafe { *phys_to_virt(frame).cast::<u64>() = 0xa5a5_0000 + i as u64 };
-        *pte = paging::mk_pte(frame, super::Prot::READ | super::Prot::WRITE);
+        frame.as_bytes_mut()[..8].copy_from_slice(&(0xa5a5_0000 + i as u64).to_ne_bytes());
+        let phys = frame.into_raw_u64();
+        *pte = paging::mk_pte(phys, super::Prot::READ | super::Prot::WRITE);
         p.lock().store(va, *pte);
-        super::rmap::page_add_file_rmap(frame);
+        super::rmap::page_add_file_rmap(phys);
     }
     let len = N * PAGE_SIZE;
     for fail in 0..N {

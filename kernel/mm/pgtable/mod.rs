@@ -269,7 +269,7 @@ unsafe fn install(mm: &Mm, slot: &AtomicU64) -> bool {
     let put = unsafe { walker::table_install::<CurrentArch>(slot, new) };
     drop(l);
     if !put {
-        crate::FRAME_ALLOCATOR.free(new);
+        CurrentArch::free_table_frame(new);
     }
     true
 }
@@ -733,10 +733,7 @@ impl PteTable<'_> {
 /// range (a chain entry's) reach nothing outside it. None if right,
 /// else what failed.
 pub fn selftest() -> Option<&'static str> {
-    use crate::FRAME_ALLOCATOR;
-    let root = FRAME_ALLOCATOR.alloc()?;
-    // SAFETY: a fresh frame, reached through the direct map
-    unsafe { core::ptr::write_bytes(phys_to_virt(root), 0, super::PAGE_SIZE as usize) };
+    let root = crate::FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
     // Owns `root`: dropping it frees the tables
     let mm = super::mm_alloc(root);
     let r = {
@@ -777,7 +774,7 @@ fn prune_selftest(mm: &Mm) -> Option<&'static str> {
     let taken = prune_pte_table(&mut PgPrune::new(mm, &mut map, A, A + PAGE_SIZE), A);
     if let Some(pt) = taken {
         // Never loaded on a CPU: nothing to flush
-        crate::FRAME_ALLOCATOR.free(pt);
+        CurrentArch::free_table_frame(pt);
     }
     let gone = PgTables::new(mm, &map).pte(A).is_none();
     match (busy, taken.is_some() && gone) {

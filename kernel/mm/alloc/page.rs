@@ -1317,7 +1317,6 @@ impl OwnedFrame {
     ///
     /// # Safety
     /// Same as [`OwnedFrame::from_raw`].
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
     #[inline]
     pub unsafe fn from_raw_u64(phys: u64) -> Self {
         // SAFETY: caller contract.
@@ -1355,21 +1354,19 @@ impl OwnedFrame {
     }
 
     /// Physical address of the first frame in this allocation.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
     #[inline]
     pub fn phys(&self) -> PhysAddr {
         self.phys
     }
 
     /// Physical address as a raw `u64`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
     #[inline]
     pub fn phys_u64(&self) -> u64 {
         self.phys.as_u64()
     }
 
     /// Buddy order of this allocation (`0` = 4 KiB single frame).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "OwnedFrame metadata view API"))]
     #[inline]
     pub fn order(&self) -> u32 {
         self.order
@@ -1392,7 +1389,10 @@ impl OwnedFrame {
     }
 
     /// Alias for [`OwnedFrame::as_bytes`].
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "OwnedFrame byte-slice alias API")
+    )]
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         self.as_bytes()
@@ -1407,7 +1407,10 @@ impl OwnedFrame {
     }
 
     /// Alias for [`OwnedFrame::as_bytes_mut`].
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "OwnedFrame byte-slice alias API")
+    )]
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.as_bytes_mut()
@@ -1420,7 +1423,10 @@ impl OwnedFrame {
     }
 
     /// Zero all bytes and return `self` (fluent constructor helper).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "OwnedFrame fluent zeroing helper")
+    )]
     #[inline]
     pub fn zeroed(mut self) -> Self {
         self.clear();
@@ -1572,7 +1578,7 @@ impl Folio {
     /// Take an additional reference on this folio, returning a new owned
     /// [`Folio`] handle (Linux `folio_get`), or `None` if the reference count
     /// could not be incremented.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "Folio refcount API"))]
     #[inline]
     pub fn try_clone(&self) -> Option<Self> {
         #[cfg(test)]
@@ -1586,7 +1592,7 @@ impl Folio {
     }
 
     /// Alias for [`Folio::try_clone`] (Linux `folio_get`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Commit 4.5b caller migration"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "Folio refcount API"))]
     #[inline]
     pub fn get(&self) -> Option<Self> {
         self.try_clone()

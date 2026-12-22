@@ -16,7 +16,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::paging::{VMALLOC_START, phys_to_virt, phys_to_virt_table};
+use crate::arch::paging::{VMALLOC_START, phys_to_virt_table};
 use crate::arch::{CurrentArch, IoremapOps};
 use crate::mm::pgtable::swapper::{self, idx, swapper_phys};
 use crate::mm::pgtable::tlb::flush_tlb_kernel_range;
@@ -424,16 +424,17 @@ unsafe fn table(e: &AtomicU64) -> Result<u64, KernelError> {
     let v = e.load(Ordering::Acquire);
     if CurrentArch::pte_present(v) {
         drop(tables);
-        crate::FRAME_ALLOCATOR.free_pages(new, 0);
+        drop(new);
         return if CurrentArch::pte_is_table(v) {
             Ok(CurrentArch::pte_addr(v))
         } else {
             Err(KernelError::Busy)
         };
     }
+    let new_phys = new.into_raw_u64();
     // Release: lock-free walkers that see the entry see the zeroed table
-    e.store(CurrentArch::mk_table(new), Ordering::Release);
-    Ok(new)
+    e.store(CurrentArch::mk_table(new_phys), Ordering::Release);
+    Ok(new_phys)
 }
 
 /// Unmap a single page (clear the entry, keep the tables); the page it
@@ -464,13 +465,10 @@ unsafe fn unmap_page(va: u64) -> Option<u64> {
 }
 
 /// A zeroed page-table frame
-fn alloc_table() -> Result<u64, KernelError> {
-    let frame = crate::FRAME_ALLOCATOR
-        .alloc()
-        .ok_or(KernelError::OutOfMemory)?;
-    // SAFETY: a fresh frame, reached through the direct map
-    unsafe { core::ptr::write_bytes(phys_to_virt(frame), 0, PAGE_SIZE as usize) };
-    Ok(frame)
+fn alloc_table() -> Result<crate::mm::alloc::page::OwnedFrame, KernelError> {
+    crate::FRAME_ALLOCATOR
+        .alloc_zeroed_frame()
+        .ok_or(KernelError::OutOfMemory)
 }
 
 #[cfg(test)]

@@ -714,19 +714,20 @@ fn add_new(m: &AddressSpace, index: u64) -> Result<Option<LockedFolio>, KernelEr
     } else {
         crate::mm::memcontrol::ChargeKind::File
     };
-    let phys = crate::mm::vma::fault::alloc_user_charged(kind).ok_or(KernelError::OutOfMemory)?;
+    let frame = crate::mm::vma::fault::alloc_user_charged(kind).ok_or(KernelError::OutOfMemory)?;
+    let phys = frame.phys_u64();
     let pg = page(phys);
     let acquired = pg.try_lock();
     debug_assert!(acquired, "freshly allocated page already locked");
     match add(m, phys, index) {
-        // SAFETY: `phys` is a freshly allocated page-cache frame with our
+        // SAFETY: `frame` is a freshly allocated page-cache frame with our
         // refcount and `PageFlags::LOCKED` set above before publication in `i_pages`.
         Ok(()) => Ok(Some(unsafe {
-            LockedFolio::from_locked_raw(PhysAddr::new(phys))
+            LockedFolio::from_locked_raw(frame.into_raw())
         })),
         Err(e) => {
             pg.unlock();
-            put_page(phys);
+            drop(frame);
             match e {
                 KernelError::AlreadyExists => Ok(None),
                 e => Err(e),

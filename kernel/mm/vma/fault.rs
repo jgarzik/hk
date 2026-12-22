@@ -167,32 +167,21 @@ pub fn insert_driver_pages(mm: &Mm, map: &VmaMap, vma: &super::Vma) -> Result<()
 /// A frame for user data: below the low watermark it wakes kswapd0 and
 /// reclaims on the slowpath down to min (Linux GFP_HIGHUSER_MOVABLE)
 #[track_caller]
-pub(crate) fn alloc_user() -> Option<u64> {
-    FRAME_ALLOCATOR.alloc_gfp(Gfp::HIGHUSER_MOVABLE)
+pub(crate) fn alloc_user() -> Option<crate::mm::alloc::page::OwnedFrame> {
+    FRAME_ALLOCATOR.alloc_frame_gfp(Gfp::HIGHUSER_MOVABLE)
 }
 
 /// Allocate a user page and charge it to the current task's memory cgroup
-/// (`memory.max` enforcement). Frees the frame and returns `None` on OOM.
+/// (`memory.max` enforcement). Drops the frame and returns `None` on OOM.
 #[track_caller]
-pub(crate) fn alloc_user_charged(kind: crate::mm::memcontrol::ChargeKind) -> Option<u64> {
-    let phys = alloc_user()?;
-    if crate::mm::memcontrol::try_charge_current(phys, 1, kind).is_err() {
-        FRAME_ALLOCATOR.free(phys);
-        return None;
-    }
-    Some(phys)
-}
-
-/// Allocate a user page charged to the current task's memory cgroup as an
-/// exclusively owned [`crate::mm::alloc::page::OwnedFrame`].
-#[track_caller]
-fn alloc_user_charged_frame(
+pub(crate) fn alloc_user_charged(
     kind: crate::mm::memcontrol::ChargeKind,
 ) -> Option<crate::mm::alloc::page::OwnedFrame> {
-    let phys = alloc_user_charged(kind)?;
-    // SAFETY: `alloc_user_charged` returned a freshly allocated, page-aligned,
-    // exclusively owned RAM frame with no aliases or mappings.
-    Some(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(phys)) })
+    let frame = alloc_user()?;
+    if crate::mm::memcontrol::try_charge_current(frame.phys_u64(), 1, kind).is_err() {
+        return None;
+    }
+    Some(frame)
 }
 
 /// Replace the present entry `old` for `addr` in the locked table `t`
@@ -416,29 +405,31 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
     if base < area.start || base + HUGE_PAGE_SIZE > area.end {
         return false;
     }
-    let Some(frame) = FRAME_ALLOCATOR.alloc_huge() else {
+    let Some(frame) = FRAME_ALLOCATOR.alloc_folio(
+        crate::mm::alloc::frame_alloc::HUGE_ORDER,
+        Gfp::TRANSHUGE_LIGHT,
+    ) else {
         return false;
     };
+    let phys = frame.phys_u64();
     if crate::mm::memcontrol::try_charge_current_no_oom(
-        frame,
+        phys,
         HUGE_PAGE_SIZE / PAGE_SIZE,
         crate::mm::memcontrol::ChargeKind::Anon,
     )
     .is_err()
     {
-        FRAME_ALLOCATOR.free_huge(frame);
         return false;
     }
     // The table its split will need, kept with it (Linux
     // pte_alloc_one + pgtable_trans_huge_deposit)
-    let Some(pt) = FRAME_ALLOCATOR.alloc() else {
-        FRAME_ALLOCATOR.free_huge(frame);
+    let Some(pt) = FRAME_ALLOCATOR.alloc_frame() else {
         return false;
     };
     // SAFETY: a fresh 2MB frame, reached through the direct map
-    unsafe { core::ptr::write_bytes(phys_to_virt(frame), 0, HUGE_PAGE_SIZE as usize) };
+    unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, HUGE_PAGE_SIZE as usize) };
     if area.prot.contains(Prot::EXEC) {
-        super::mprotect::sync_huge(frame);
+        super::mprotect::sync_huge(phys);
     }
     let mut flags = PageFlags::READ | PageFlags::USER;
     if area.prot.contains(Prot::WRITE) {
@@ -452,14 +443,15 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
     // a table or a page first
     let pmd = t.pmd_alloc(mm, base);
     let l = crate::mm::pgtable::ptl::pt_lock(mm);
-    let entry = crate::arch::paging::mk_pmd(frame, flags);
+    let entry = crate::arch::paging::mk_pmd(phys, flags);
     let Some(pmd) = pmd.filter(|p| p.set_huge(&l, entry)) else {
-        FRAME_ALLOCATOR.free_huge(frame);
-        FRAME_ALLOCATOR.free(pt);
+        // Release `pt_lock` before dropping `pt` and `frame`.
+        drop(l);
         return false;
     };
-    super::huge_page::deposit(&pmd, &l, pt);
-    add_anon(frame, area, base);
+    super::huge_page::deposit(&pmd, &l, pt.into_raw_u64());
+    let _ = frame.into_raw_u64();
+    add_anon(phys, area, base);
     mm.add_rss((HUGE_PAGE_SIZE / PAGE_SIZE) as i64);
     true
 }
@@ -501,7 +493,7 @@ fn fault_page(
         return r;
     }
     let mut frame =
-        alloc_user_charged_frame(crate::mm::memcontrol::ChargeKind::Anon).ok_or(VmFault::Oom)?;
+        alloc_user_charged(crate::mm::memcontrol::ChargeKind::Anon).ok_or(VmFault::Oom)?;
     frame.clear();
     let file = matches!((area.anon, &area.file), (false, Some(_)));
     if let (false, Some(f)) = (area.anon, &area.file) {
@@ -590,16 +582,16 @@ fn file_page(
     // reclaim/OOM never runs while holding a page-cache page lock.
     let folio = locked.unlock();
     let copy = alloc_user_charged(crate::mm::memcontrol::ChargeKind::Anon);
-    if let Some(new) = copy {
+    if let Some(ref new) = copy {
         let _copy_lock = folio.lock();
         // SAFETY: the new frame is ours; the cache folio is locked and referenced
-        unsafe { crate::mm::alloc::page::copy_page(crate::mm::PhysAddr::new(new), folio.phys()) };
-        paging::sync_page(new, exec);
+        unsafe { crate::mm::alloc::page::copy_page(new.phys(), folio.phys()) };
+        paging::sync_page(new.phys_u64(), exec);
     }
     drop(folio);
     Some(
-        copy.map(|phys| FaultPage {
-            phys,
+        copy.map(|frame| FaultPage {
+            phys: frame.into_raw_u64(),
             guard: None,
             wp: false,
         })
@@ -788,15 +780,18 @@ fn do_wp_page(mm: &Mm, ptep: Pte<'_>, pte: u64, addr: u64, area: &Area) -> Resul
         if !FRAME_ALLOCATOR.incref(phys) {
             return Ok(());
         }
-        let pa = crate::mm::PhysAddr::new(phys);
-        let guard = crate::mm::alloc::page::PageGuard::lock(pa);
+        // SAFETY: `phys` is a live page-cache frame from a shared mapping PTE
+        // and we just acquired one reference via `incref`.
+        let folio =
+            unsafe { crate::mm::alloc::page::Folio::from_raw(crate::mm::PhysAddr::new(phys)) };
+        let guard = folio.lock();
         let r = wp_locked(mm, ptep, pte, addr, area, &mut None);
         let updated = matches!(r, Ok(true));
         if updated {
             crate::mm::cache::filemap::dirty_page(inode.i_mapping(), phys);
         }
         drop(guard);
-        FRAME_ALLOCATOR.decref(phys);
+        drop(folio);
         if updated {
             crate::mm::cache::writeback::balance_dirty_pages(&inode);
         }
@@ -814,12 +809,7 @@ fn do_wp_page(mm: &Mm, ptep: Pte<'_>, pte: u64, addr: u64, area: &Area) -> Resul
                         .ok_or(VmFault::Oom)?,
                 )
             }
-            r => {
-                if let Some(p) = spare {
-                    FRAME_ALLOCATOR.free(p);
-                }
-                return r.map(|_| ());
-            }
+            r => return r.map(|_| ()),
         }
     }
 }
@@ -833,7 +823,7 @@ fn wp_locked(
     pte: u64,
     addr: u64,
     area: &Area,
-    spare: &mut Option<u64>,
+    spare: &mut Option<crate::mm::alloc::page::OwnedFrame>,
 ) -> Result<bool, VmFault> {
     let t = ptep.lock();
     if t.get(addr) != pte {
@@ -869,27 +859,24 @@ fn wp_locked(
         return Ok(changed);
     }
     let new = spare.take().ok_or(VmFault::Retry)?;
+    let new_phys = new.phys_u64();
     // `old` stays mapped (and referenced) until the PTE is switched
     // SAFETY: the new frame is ours; `old` stays mapped and referenced
-    unsafe {
-        crate::mm::alloc::page::copy_page(
-            crate::mm::PhysAddr::new(new),
-            crate::mm::PhysAddr::new(old),
-        )
-    };
-    paging::sync_page(new, paging::pte_exec(pte));
-    let entry = own((pte & !paging::PTE_ADDR_MASK) | new);
+    unsafe { crate::mm::alloc::page::copy_page(new.phys(), crate::mm::PhysAddr::new(old)) };
+    paging::sync_page(new_phys, paging::pte_exec(pte));
+    let entry = own((pte & !paging::PTE_ADDR_MASK) | new_phys);
     if !replace_pte(mm, &t, addr, pte, entry) {
-        FRAME_ALLOCATOR.free(new);
+        drop(t);
         return Ok(false);
     }
+    let _ = new.into_raw_u64();
     if area.anon_private() {
-        add_anon(new, area, addr);
+        add_anon(new_phys, area, addr);
     } else {
-        super::rmap::page_add_file_rmap(new);
+        super::rmap::page_add_file_rmap(new_phys);
     }
     if !area.shared {
-        set_exclusive(new);
+        set_exclusive(new_phys);
     }
     super::memory::put_page(old);
     Ok(true)

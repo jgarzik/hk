@@ -225,7 +225,7 @@ impl<'a> Gather<'a> {
         }
         self.active = 0;
         for t in self.table_frames.drain(..) {
-            crate::FRAME_ALLOCATOR.free(t);
+            <crate::arch::CurrentArch as crate::arch::UserPteOps>::free_table_frame(t);
         }
         if let Some(t) = self.tables.take() {
             t.free(&mut crate::mm::vma::memory::zap_leaf);

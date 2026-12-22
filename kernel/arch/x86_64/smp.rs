@@ -91,16 +91,14 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
         // Its stack, IST stacks (in its TSS before it loads it) and IRQ
         // stack (Linux irq_init_percpu_irqstack at bringup): all or none
         let irq = crate::mm::alloc::vmstack::alloc();
-        let stack_base = allocate_ap_stack();
-        let ist = stack_base != 0 && cpu::alloc_ist(cpu_id);
-        let Some(irq) = irq.filter(|_| ist) else {
-            if stack_base != 0 {
-                cpu::free_stack(stack_base, AP_STACK_SIZE);
-            }
+        let stack = allocate_ap_stack();
+        let ist = stack.is_some() && cpu::alloc_ist(cpu_id);
+        let (Some(irq), Some(stack)) = (irq.filter(|_| ist), stack) else {
             printkln!("SMP: Failed to allocate stacks for APIC {}", apic_id);
             continue;
         };
         crate::irq_stack::set(cpu_id, irq);
+        let stack_base = phys_to_virt(stack.into_raw_u64()) as u64;
         let stack_top = stack_base + AP_STACK_SIZE as u64;
 
         // Set up trampoline data for this AP
@@ -145,17 +143,15 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
     total
 }
 
-/// Allocate a stack for an AP (physically contiguous, used through
-/// the direct map); its virtual base, 0 if out of memory
-fn allocate_ap_stack() -> u64 {
-    let Some(phys) = crate::FRAME_ALLOCATOR.alloc_contig(AP_STACK_SIZE / PAGE_SIZE) else {
-        return 0;
-    };
-    let base = phys_to_virt(phys);
-    // SAFETY: `phys` is a freshly allocated contiguous `AP_STACK_SIZE` region
-    // mapped in the direct map with no other aliases.
-    unsafe { core::ptr::write_bytes(base, 0, AP_STACK_SIZE) };
-    base as u64
+/// Allocate a zeroed stack for an AP (physically contiguous, used through
+/// the direct map).
+fn allocate_ap_stack() -> Option<crate::mm::alloc::page::OwnedFrame> {
+    const AP_STACK_ORDER: u32 = (AP_STACK_SIZE / PAGE_SIZE).trailing_zeros();
+    const { assert!(AP_STACK_SIZE == PAGE_SIZE << AP_STACK_ORDER) };
+    let mut frame = crate::FRAME_ALLOCATOR
+        .alloc_order(AP_STACK_ORDER, crate::mm::alloc::page_alloc::Gfp::KERNEL)?;
+    frame.clear();
+    Some(frame)
 }
 
 /// Start an AP using INIT-SIPI-SIPI sequence

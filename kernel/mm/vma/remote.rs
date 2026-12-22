@@ -236,22 +236,25 @@ fn write_tracked(
     addr: u64,
     buf: &[u8],
 ) -> Result<Wrote, KernelError> {
-    let mut page = None;
+    let mut folio = None;
     let r = with_frame(mm, t, addr, |phys| {
         let r = copy_to_frame(phys, buf);
         let p = phys & !(PAGE_SIZE - 1);
         if r.is_ok() && crate::FRAME_ALLOCATOR.incref(p) {
-            page = Some(p);
+            // SAFETY: `p` is a live mapped page-cache frame and we just
+            // acquired one reference via `incref`.
+            folio = Some(unsafe {
+                crate::mm::alloc::page::Folio::from_raw(crate::mm::PhysAddr::new(p))
+            });
         }
         r
     })
     .unwrap_or(Ok(Wrote::Absent));
-    if let Some(p) = page {
-        if let Some(inode) = vma.inode() {
-            let _guard = crate::mm::alloc::page::PageGuard::lock(crate::mm::PhysAddr::new(p));
-            crate::mm::cache::filemap::dirty_page(inode.i_mapping(), p);
-        }
-        crate::mm::cache::filemap::put_page(p);
+    if let Some(folio) = folio
+        && let Some(inode) = vma.inode()
+    {
+        let _guard = folio.lock();
+        crate::mm::cache::filemap::dirty_page(inode.i_mapping(), folio.phys_u64());
     }
     r
 }

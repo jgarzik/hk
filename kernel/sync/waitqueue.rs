@@ -738,14 +738,13 @@ pub fn run_locking_tests() {
 
 /// Verify that a failed `PageGuard::try_lock` leaves an already-held page lock intact.
 fn test_page_guard_try_lock() {
-    use crate::mm::PhysAddr;
     use crate::mm::alloc::page::{PageGuard, phys_to_page};
     use crate::printkln;
 
     let frame = crate::FRAME_ALLOCATOR
-        .alloc()
+        .alloc_frame()
         .expect("page guard selftest frame alloc");
-    let pa = PhysAddr::new(frame);
+    let pa = frame.phys();
     let pg = phys_to_page(pa).expect("page guard selftest struct page");
     assert!(!pg.is_locked(), "fresh frame must be unlocked");
 
@@ -772,7 +771,7 @@ fn test_page_guard_try_lock() {
         "dropping PageGuard from try_lock must unlock the page"
     );
 
-    crate::FRAME_ALLOCATOR.free(frame);
+    drop(frame);
     printkln!("  PageGuard::try_lock: OK");
 }
 

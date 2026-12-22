@@ -399,24 +399,25 @@ impl Lruvec {
 /// Isolation by zone, on lists of its own: None, or what failed. With no
 /// RAM above 4GB every page is taken whatever the zone.
 pub fn selftest() -> Option<&'static str> {
+    use crate::mm::alloc::page::Folio;
     use crate::mm::alloc::page_alloc::Gfp;
     const L: Lru = Lru::InactiveFile;
     let v = Lruvec::new();
     // Tail first: a page of any zone, then one below 4GB, and so on
-    let mut pages = alloc::vec::Vec::new();
+    let mut pages: alloc::vec::Vec<Folio> = alloc::vec::Vec::new();
     for i in 0..8 {
         let gfp = match i % 2 {
             0 => Gfp::KERNEL,
             _ => Gfp::KERNEL.with(Gfp::DMA32),
         };
-        let Some(p) = FRAME_ALLOCATOR.alloc_gfp(gfp) else {
+        let Some(folio) = FRAME_ALLOCATOR.alloc_folio(0, gfp) else {
             break;
         };
-        v.add(&mut v.lock.lock(), p >> 12, L, false);
-        pages.push(p);
+        v.add(&mut v.lock.lock(), folio.phys_u64() >> 12, L, false);
+        pages.push(folio);
     }
-    let dma32 = |p: &&u64| ZoneType::of(**p >> 12) == ZoneType::Dma32;
-    let want: alloc::vec::Vec<u64> = pages.iter().filter(dma32).copied().collect();
+    let dma32 = |p: &&Folio| ZoneType::of(p.phys_u64() >> 12) == ZoneType::Dma32;
+    let want: alloc::vec::Vec<u64> = pages.iter().filter(dma32).map(Folio::phys_u64).collect();
     // Filled under the lists' lock: no growing then
     let mut got = alloc::vec::Vec::with_capacity(8);
     let counted = v.len_to(L, ZoneType::Dma32) == want.len() && v.len(L) == pages.len();
@@ -425,9 +426,9 @@ pub fn selftest() -> Option<&'static str> {
     let low = got == want && v.len_to(L, ZoneType::Dma32) == 0;
     v.isolate_tail(L, ZoneType::Normal, 8, &mut got, |_| true);
     let all = got.len() == pages.len() && v.len(L) == 0;
-    got.iter().chain(&pages).for_each(|&p| {
+    for &p in &got {
         FRAME_ALLOCATOR.decref(p);
-    });
+    }
     match (pages.len() == 8 && counted, low, all) {
         (false, ..) => Some("lru_zone_count"),
         (_, false, _) => Some("lru_isolate_dma32"),

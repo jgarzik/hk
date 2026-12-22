@@ -11,6 +11,7 @@
 
 use crate::arch::paging::{MODULES_SIZE, MODULES_VADDR};
 use crate::arch::{CurrentArch, IoremapOps};
+use crate::mm::alloc::page::OwnedFrame;
 use crate::mm::alloc::vmalloc::Map;
 use crate::mm::pgtable::ioremap::{vmap_page, vmap_set_prot, vunmap_page};
 use crate::mm::pgtable::tlb::flush_tlb_kernel_range;
@@ -75,28 +76,20 @@ impl ModRegion {
         // Reserve `pages + 1` so the trailing guard page stays unmapped.
         let base = take_pages(pages + 1)?;
         for i in 0..pages {
-            let Some(frame) = crate::FRAME_ALLOCATOR.alloc() else {
+            let Some(frame) = crate::FRAME_ALLOCATOR.alloc_zeroed_frame() else {
                 // SAFETY: unwind only the `i` pages mapped so far in this fresh region.
                 unsafe { Self::unmap_and_free(base, i, pages + 1) };
                 return Err(KernelError::OutOfMemory);
             };
-            // SAFETY: freshly allocated RAM frame reached via the direct map.
-            unsafe {
-                core::ptr::write_bytes(
-                    crate::arch::paging::phys_to_virt(frame),
-                    0,
-                    PAGE_SIZE as usize,
-                );
-            }
             let va = base + i as u64 * PAGE_SIZE;
             // SAFETY: `va` is inside our freshly allocated unmapped module range
             // and `frame` is exclusively owned by this `ModRegion`.
-            if let Err(e) = unsafe { vmap_page(va, frame) } {
-                crate::FRAME_ALLOCATOR.free_pages(frame, 0);
-                // SAFETY: unwind the `i` pages mapped before this one.
+            if let Err(e) = unsafe { vmap_page(va, frame.phys_u64()) } {
+                // SAFETY: unwind the `i` pages mapped before this one (`frame` drops here).
                 unsafe { Self::unmap_and_free(base, i, pages + 1) };
                 return Err(e);
             }
+            let _ = frame.into_raw_u64();
         }
         if CurrentArch::FLUSH_NEW {
             flush_tlb_kernel_range(base, base + pages as u64 * PAGE_SIZE);
@@ -173,7 +166,9 @@ impl ModRegion {
             let chunk_end = base + i as u64 * PAGE_SIZE;
             flush_tlb_kernel_range(chunk_start, chunk_end);
             for &pa in &frames[..n] {
-                crate::FRAME_ALLOCATOR.free_pages(pa, 0);
+                // SAFETY: `pa` was allocated by `alloc_zeroed_frame`, just unmapped
+                // by `vunmap_page`, and the kernel TLB range was flushed above.
+                drop(unsafe { OwnedFrame::from_raw_u64(pa) });
             }
         }
         AREA.lock().put(va_page(base), reserved);

@@ -272,7 +272,7 @@ pub fn copy_page_range(
     };
     let (vma_start, vma_end) = vma.range();
     let mut from = vma_start;
-    let r = loop {
+    loop {
         match walk_pte_range(src, from, vma_end, &mut c) {
             Ok(()) => break Ok(c.wp),
             // A pinned page needs a copy: allocate it with no lock but
@@ -287,11 +287,7 @@ pub fn copy_page_range(
             },
             Err(CopyErr::Oom) => break Err(KernelError::OutOfMemory),
         }
-    };
-    if let Some(p) = c.spare {
-        FRAME_ALLOCATOR.free(p);
     }
-    r
 }
 
 /// Why `copy_page_range`'s walk stopped
@@ -310,7 +306,7 @@ struct CopyRange<'a> {
     cow: bool,
     wp: bool,
     /// A page for the next pinned page's copy
-    spare: Option<u64>,
+    spare: Option<crate::mm::alloc::page::OwnedFrame>,
 }
 
 impl PteWalk for CopyRange<'_> {
@@ -344,7 +340,7 @@ impl PteWalk for CopyRange<'_> {
         for (a, se) in r.iter() {
             if self.cow && needs_cow_for_dma(se.load(Ordering::Acquire)) {
                 let new = self.spare.take().ok_or(CopyErr::Page(a))?;
-                copy_pinned(d.entry(a), se, new, a, self.vma);
+                copy_pinned(d.entry(a), se, new.into_raw_u64(), a, self.vma);
                 self.dst_mm.add_rss(1);
                 continue;
             }
