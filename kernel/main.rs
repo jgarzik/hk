@@ -104,8 +104,6 @@ static FRAME_ALLOCATOR: mm::alloc::frame_alloc::FrameAllocator =
 /// Global DMA operations (direct mapping backend)
 static DIRECT_DMA_OPS: DirectDmaOps = DirectDmaOps::new(&FRAME_ALLOCATOR);
 
-use crate::mm::STACK_TOP as USER_STACK_TOP;
-
 /// NUMA topology from firmware (ACPI SRAT/SLIT on x86-64, DT
 /// numa-node-id on aarch64), else one node
 fn init_numa_topology() {
@@ -248,11 +246,10 @@ fn boot_scheduler() -> task::tasklist::TaskRef {
 
     cgroup::cgroup_init_early();
     task::sched::init();
-    let init = task::sched::create_user_task(task::sched::UserTaskConfig {
+    let init = task::fork::spawn_init_user(task::fork::InitUserConfig {
         pgid: 0,
         sid: 0,
         kstack_top: kernel_stack,
-        user_stack_top: USER_STACK_TOP,
         page_table: user_pt,
     })
     .expect("Failed to create user task");

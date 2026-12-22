@@ -387,6 +387,11 @@ pub struct ForkFs {
 }
 
 impl ForkFs {
+    /// Wrap a freshly constructed, unshared `FsStruct` (init / UMH).
+    pub fn owned(fs: Arc<FsStruct>) -> Self {
+        Self { fs, shared: false }
+    }
+
     /// Borrow the underlying `FsStruct` (e.g. for `fork_nsproxy`)
     pub fn as_fs(&self) -> &FsStruct {
         &self.fs

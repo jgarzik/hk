@@ -483,7 +483,7 @@ impl GlobalTaskTable {
 
     /// Add a task (fork, kernel thread creation); it has a pid. It joins
     /// its group's thread list where it gets its group
-    /// (`install_fork_signal`, `init_task_signal`).
+    /// (`install_fork_signal`, `init_fresh_signal_locked`).
     pub fn insert(&mut self, task: TaskRef) {
         let thread_pid = task.inner().access(self).as_ref().and_then(|i| {
             // Its credentials' user namespace is active while it is

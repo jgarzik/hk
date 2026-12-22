@@ -255,11 +255,6 @@ impl SignalStruct {
         Ok(Self::owned(Self::init(a)))
     }
 
-    /// [`alloc`](Self::alloc) at boot, where failure cannot be reported
-    pub(super) fn alloc_nofail() -> Arc<Self> {
-        Self::alloc().expect("boot: SignalStruct allocation")
-    }
-
     /// Fill the new block `a` in place (the struct is large: built on
     /// the stack it cost fork ~3 KB of frame on arm64, as Inode::alloc)
     fn init(mut a: Arc<core::mem::MaybeUninit<Self>>) -> Arc<Self> {

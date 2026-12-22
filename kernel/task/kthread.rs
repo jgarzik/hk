@@ -31,9 +31,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::current::current_tid;
+use crate::task::fork::spawn_kthread;
 use crate::task::sched::{
-    SleepState, WakeMode, cpu_has_scheduler, create_kthread_task, schedule, set_current_state,
-    try_to_wake_up,
+    SleepState, WakeMode, cpu_has_scheduler, schedule, set_current_state, try_to_wake_up,
 };
 use crate::task::tasklist::TaskRef;
 use crate::task::{KthreadClass, Tid};
@@ -108,7 +108,7 @@ pub fn kthread_run_class(
         ack: WaitQueue::new(),
     })?;
     // The task is created asleep: register it before it can look itself up
-    let task = create_kthread_task(cpu, name, kthread_entry as *const () as usize, class)?;
+    let task = spawn_kthread(cpu, name, kthread_entry as *const () as usize, class)?;
     // Found by the thread itself through its task (Linux to_kthread)
     *task.kthread.lock() = Some(k.clone());
     k.task.call_once(|| task);

@@ -921,7 +921,7 @@ impl TaskSignalState {
     }
 
     /// A task's state with nothing pending or blocked (a kernel thread;
-    /// a user task's comes from `fork_signal` or `init_task_signal`)
+    /// a user task's comes from `fork_signal` or `init_fresh_signal_locked`)
     pub fn new() -> Self {
         Self::boot()
     }
@@ -984,62 +984,22 @@ use crate::task::tasklist::TASKLIST;
 // Task Signal APIs
 // =============================================================================
 
-/// Initialize signal state for new task `t`
-///
-/// Called when creating the init process at boot (failure cannot be
-/// reported). Also initializes the SignalStruct (which contains
-/// rlimits), in process group and session `pids` (Linux
-/// init_signals.pids: init_struct_pid).
-pub fn init_task_signal(
-    t: &Task,
-    sighand: Arc<SigHand>,
-    pids: [Option<Arc<crate::task::pid::Pid>>; 2],
-) {
-    // Built before TASKLIST is taken, with init's limits (init_rlimits)
-    let s = SignalStruct::alloc_nofail();
-    // The global init (Linux init_signals: SIGNAL_UNKILLABLE)
-    s.set_unkillable();
-    let state = TaskSignalState::new();
-    let mut table = TASKLIST.write();
-    if table.view(t).is_some() {
-        sighand.get(&mut table);
-        // The group's thread list, under its table's siglock (Linux
-        // init_signals: thread_head holds init_task)
-        let mut g = SigGuard::lock(&sighand);
-        s.set_owner(&mut table, &mut g, &sighand);
-        let me = crate::task::tasklist::task_ref(t);
-        s.threads.access_mut(&mut table, &mut g).push_back(me);
-        // Its own state is the table's from now on
-        t.sig.set_owner(&mut g, &sighand);
-        *sig_of(t, &g) = state;
-        t.set_sigpending(false);
-        drop(g);
-        // Named before anyone can lock it
-        t.sighand.replace(Some(sighand), &mut table).defer_put();
-    }
-    let pid = table.view(t).and_then(|v| v.thread_pid());
-    s.set_leader_pid(&mut table, pid);
-    if table.view(t).is_some() {
-        let [pg, ses] = pids;
-        // The group had none (new: nothing to retire)
-        s.pgrp.replace(pg, &mut table).defer_put();
-        s.session.replace(ses, &mut table).defer_put();
-        t.set_cpu_group(&s);
-        // Its leader joins their lists (Linux attach_pid)
-        table.attach_pids(t);
-    }
-}
-
-/// Initialize signal handlers and `SignalStruct` for a kernel usermode helper
-/// process under an existing `TASKLIST` write hold, so concurrent walkers
-/// never observe a half-initialized `UserProcess` without `sighand`.
-pub fn init_umh_signal_locked(
+/// Initialize signal handlers and `SignalStruct` for a freshly created
+/// process (boot init PID 1 or a kernel usermode helper) under an existing
+/// `TASKLIST` write hold, so concurrent walkers never observe a
+/// half-initialized `UserProcess` without `sighand`.
+pub fn init_fresh_signal_locked(
     table: &mut crate::task::tasklist::GlobalTaskTable,
     t: &Task,
     sighand: Arc<SigHand>,
     s: Arc<SignalStruct>,
     pids: [Option<Arc<crate::task::pid::Pid>>; 2],
+    unkillable: bool,
 ) {
+    if unkillable {
+        // Namespace / global init (Linux init_signals: SIGNAL_UNKILLABLE)
+        s.set_unkillable();
+    }
     let state = TaskSignalState::new();
     if table.view(t).is_some() {
         sighand.get(table);
@@ -1225,7 +1185,7 @@ pub struct ForkSignal {
 }
 
 /// Build a child's signal state for fork/clone, or ENOMEM (Linux
-/// copy_sighand, copy_signal): its per-task state (for `Task::new`) and
+/// copy_sighand, copy_signal): its per-task state (for `Task::alloc`) and
 /// its shared objects
 ///
 /// If `share_sighand` is true (CLONE_SIGHAND), share the Arc<SigHand>.

@@ -720,10 +720,10 @@ pub struct Task {
     /// Keyring references (Linux cred->thread_keyring etc.): spin lock,
     /// thread context; the key database is taken under it
     pub keyrings: crate::sync::Spinlock<crate::keys::keyring::TaskKeyrings>,
-    /// Its cgroup (Linux task->cgroups): spin leaf, thread context
     /// A kernel thread's control block (Linux task->worker_private, read
     /// by to_kthread); taken when the thread exits (spin leaf)
     pub kthread: crate::sync::Spinlock<Option<Arc<crate::task::kthread::KThread>>>,
+    /// Its cgroup (Linux task->cgroups): spin leaf, thread context
     pub cgroup: crate::sync::Spinlock<Option<Arc<crate::cgroup::Cgroup>>>,
     /// On its cgroup's task list (Linux task->cg_list on its css_set),
     /// under that cgroup's `tasks` lock
@@ -761,7 +761,7 @@ pub struct Task {
     /// this is `0` before replacing or dropping credentials, making `&Cred`
     /// borrows sound without disabling preemption or cloning.
     pub(super) cred_borrows: AtomicU32,
-    /// Linux task_lock(p) (p->alloc_lock): guards the cells below. Spin
+    /// Linux task_lock(p) (p->alloc_lock): guards the cells below.
     /// Spinlock, thread context only; order TASKLIST -> pidmap ->
     /// alloc_lock -> `sig`; only memory is freed under it (rule 4: the
     /// old value is taken or replaced under it, dropped after)
@@ -1021,11 +1021,22 @@ unsafe impl crate::util::list::Adapter for Sibling {
 // `thread_owner`
 crate::owned_adapter!(pub ThreadNode, Task, thread_node, thread_owner);
 
-/// The ids a new task starts with
-pub struct TaskIds {
+/// Initialization arguments for allocating a new [`Task`] via [`Task::alloc`].
+pub struct TaskInit {
+    pub tid: Tid,
     pub pid: Pid,
-    /// Its struct pid (None for the idle tasks)
+    /// Its `struct pid` (`None` for idle tasks or before `fork::copy_process`
+    /// allocates one).
     pub thread_pid: Option<Arc<pid::Pid>>,
+    pub kind: TaskKind,
+    pub kstack_top: u64,
+    pub cpu: u32,
+    pub cpus: crate::util::cpumask::CpuSet,
+    pub cred: Arc<Cred>,
+    pub mm: Option<crate::mm::MmRef>,
+    pub alloc: TaskAlloc,
+    pub sig: TaskSignalState,
+    pub inner: TaskInner,
 }
 
 /// A task-private cell writable and readable ONLY by the running task
@@ -1033,7 +1044,7 @@ pub struct TaskIds {
 /// `&mut self` before the task is shared).
 ///
 /// # Invariants
-/// Once the owning [`Task`] is shared (after `Task::new` / `fork`),
+/// Once the owning [`Task`] is shared (after `Task::alloc` / `fork`),
 /// `data` is accessed solely through [`Cur::with_private`] /
 /// [`Cur::with_private_mut`] on the CPU currently executing that task
 /// (never from another task or interrupt context). `borrowed` prevents
@@ -1502,52 +1513,56 @@ impl TaskLock<'_> {
     }
 }
 
-impl Task {
-    /// A task with its locked fields (not yet in the table). Always
-    /// inline, for `kalloc::try_arc_with`: built straight in the task's
-    /// block, never on a stack
-    #[expect(clippy::too_many_arguments)]
-    #[inline(always)]
-    pub fn new(
-        tid: Tid,
-        ids: TaskIds,
-        kind: TaskKind,
-        kstack_top: u64,
-        cpu: u32,
-        cpus: &crate::util::cpumask::CpuSet,
-        cred: Arc<Cred>,
-        mm: Option<crate::mm::MmRef>,
-        alloc: TaskAlloc,
-        sig: TaskSignalState,
-        inner: TaskInner,
-    ) -> Self {
-        let now = crate::time::monotonic_ns();
-        let flags = match kind {
-            TaskKind::KernelThread => pf::KTHREAD | pf::NO_SETAFFINITY,
-            TaskKind::UserProcess => pf::FORKNOEXEC,
-        };
-        Self {
-            tid: AtomicU64::new(tid),
-            pid: ids.pid,
-            pid_ns: ids.thread_pid.as_ref().map(|p| p.ns().clone()),
-            kind,
-            kstack_top,
-            start_time: AtomicU64::new(now),
-            flags: AtomicU32::new(flags),
-            // No CPU's registers hold its user state (Linux copy_thread:
-            // fpsimd_flush_task_state)
+/// Exhaustive single-literal `Task` initializer shared by [`Task::alloc`] and
+/// [`Task::boot`], so adding a field to [`Task`] updates ONE struct literal.
+///
+/// A macro is used instead of a `const fn` taking a struct with `Arc`/`Cred`/
+/// `TaskInner` fields because Rust rejects `const fn` parameters that have
+/// `Drop` glue (E0493), while `Task::boot` must remain `const fn` for
+/// `static INIT_TASK` and `Task::alloc` must expand inline inside
+/// `kalloc::try_arc_with`.
+macro_rules! task_literal {
+    (
+        tid: $tid:expr,
+        pid: $pid:expr,
+        pid_ns: $pid_ns:expr,
+        kind: $kind:expr,
+        kstack_top: $kstack_top:expr,
+        start_time: $start_time:expr,
+        flags: $flags:expr,
+        cpu: $cpu:expr,
+        cpus_mask: $cpus_mask:expr,
+        started: $started:expr,
+        sig: $sig:expr,
+        cred: $cred:expr,
+        mm: $mm:expr,
+        comm: $comm:expr,
+        mempolicy: $mempolicy:expr,
+        thread_pid: $thread_pid:expr,
+        inner: $inner:expr $(,)?
+    ) => {
+        Task {
+            tid: AtomicU64::new($tid),
+            pid: $pid,
+            pid_ns: $pid_ns,
+            kind: $kind,
+            kstack_top: $kstack_top,
+            start_time: AtomicU64::new($start_time),
+            flags: AtomicU32::new($flags),
+            // No CPU's registers hold its user state (Linux copy_thread /
+            // init_task: TIF_FOREIGN_FPSTATE)
             thread_flags: AtomicU32::new(tif::FOREIGN_FPSTATE),
             exec_event: AtomicU64::new(0),
-            cpu: AtomicU32::new(cpu),
-            wake_cpu: AtomicU32::new(cpu),
-            cpus_mask: crate::util::cpumask::CpuMask::from_set(cpus),
+            cpu: AtomicU32::new($cpu),
+            wake_cpu: AtomicU32::new($cpu),
+            cpus_mask: $cpus_mask,
             pagefault_disabled: AtomicU32::new(0),
             fail_nth: AtomicU32::new(0),
             loginuid: AtomicU32::new(u32::MAX),
             plug: AtomicPtr::new(core::ptr::null_mut()),
             rx_cpu: AtomicU32::new(u32::MAX),
             se: sched::SchedEntity::new(0),
-            started: AtomicBool::new(false),
+            started: AtomicBool::new($started),
             pi_lock: crate::sync::IrqSpinlock::new(()),
             tls: AtomicU64::new(0),
             gsbase: AtomicU64::new(0),
@@ -1560,7 +1575,7 @@ impl Task {
             timer_slack_ns: AtomicU64::new(DEFAULT_TIMER_SLACK_NS),
             thp_disable: AtomicBool::new(false),
             private: CurrentCell::new(TaskPrivate::new()),
-            sig: crate::sync::InstanceCell::new(sig),
+            sig: crate::sync::InstanceCell::new($sig),
             keyrings: crate::sync::Spinlock::new(crate::keys::keyring::TaskKeyrings::new()),
             kthread: crate::sync::Spinlock::new(None),
             cgroup: crate::sync::Spinlock::new(None),
@@ -1571,16 +1586,16 @@ impl Task {
             io_uring: spin::Once::new(),
             vfork_done: AtomicPtr::new(core::ptr::null_mut()),
             wake_q: AtomicPtr::new(core::ptr::null_mut()),
-            cred: TaskCred::new(cred),
+            cred: $cred,
             cred_override: CredOverride::none(),
             cred_borrows: AtomicU32::new(0),
             alloc_lock: Spinlock::new(()),
-            mm: OwnCell::new(mm),
+            mm: OwnCell::new($mm),
             files: OwnCell::new(None),
             fs: OwnCell::new(None),
             nsproxy: OwnCell::new(None),
-            comm: Self::comm_words(alloc.comm),
-            mempolicy: OwnCell::new(alloc.mempolicy),
+            comm: Task::comm_words($comm),
+            mempolicy: OwnCell::new($mempolicy),
             task_frag: crate::mm::alloc::page_frag::FragCell::new(),
             io_context: OwnCell::new(None),
             sysvsem: OwnCell::new(None),
@@ -1604,98 +1619,71 @@ impl Task {
             ptracer: crate::sync::rcu::RcuPtr::null(),
             rcu: crate::sync::rcu::RcuHead::new(),
             sighand: crate::sync::rcu::RcuLockedArc::none(),
-            thread_pid: crate::sync::rcu::RcuLockedArc::new(ids.thread_pid),
+            thread_pid: $thread_pid,
             ptrace: AtomicU32::new(0),
-            inner: TableCell::new(Some(inner)),
+            inner: TableCell::new($inner),
             lockdep_sleep: crate::sync::lockdep::SleepStack::new(),
         }
+    };
+}
+
+impl Task {
+    /// Allocate a new task directly inside an `Arc` (never placed on the
+    /// caller's stack; not yet in `TASKLIST`).
+    pub fn alloc(init: TaskInit) -> KernelResult<tasklist::TaskRef> {
+        let now = crate::time::monotonic_ns();
+        let flags = match init.kind {
+            TaskKind::KernelThread => pf::KTHREAD | pf::NO_SETAFFINITY,
+            TaskKind::UserProcess => pf::FORKNOEXEC,
+        };
+        let pid_ns = init.thread_pid.as_ref().map(|p| p.ns().clone());
+        let cpus_mask = crate::util::cpumask::CpuMask::from_set(&init.cpus);
+        let cred = TaskCred::new(init.cred);
+        let thread_pid = crate::sync::rcu::RcuLockedArc::new(init.thread_pid);
+        crate::util::kalloc::try_arc_with(|| {
+            task_literal! {
+                tid: init.tid,
+                pid: init.pid,
+                pid_ns: pid_ns,
+                kind: init.kind,
+                kstack_top: init.kstack_top,
+                start_time: now,
+                flags: flags,
+                cpu: init.cpu,
+                cpus_mask: cpus_mask,
+                started: false,
+                sig: init.sig,
+                cred: cred,
+                mm: init.mm,
+                comm: init.alloc.comm,
+                mempolicy: init.alloc.mempolicy,
+                thread_pid: thread_pid,
+                inner: Some(init.inner),
+            }
+        })
     }
 
     /// The boot task (Linux init_task): current on every CPU until its
     /// first switch, root, never in the task table
     pub const fn boot(kstack_top: u64) -> Self {
-        Self {
-            tid: AtomicU64::new(0),
+        task_literal! {
+            tid: 0,
             pid: 0,
             pid_ns: None,
             kind: TaskKind::KernelThread,
-            kstack_top,
-            start_time: AtomicU64::new(0),
-            flags: AtomicU32::new(pf::KTHREAD | pf::NO_SETAFFINITY),
-            // Its registers hold no user state (Linux init_task:
-            // _TIF_FOREIGN_FPSTATE)
-            thread_flags: AtomicU32::new(tif::FOREIGN_FPSTATE),
-            exec_event: AtomicU64::new(0),
-            cpu: AtomicU32::new(0),
-            wake_cpu: AtomicU32::new(0),
+            kstack_top: kstack_top,
+            start_time: 0,
+            flags: pf::KTHREAD | pf::NO_SETAFFINITY,
+            cpu: 0,
             cpus_mask: crate::util::cpumask::CpuMask::new(),
-            pagefault_disabled: AtomicU32::new(0),
-            fail_nth: AtomicU32::new(0),
-            loginuid: AtomicU32::new(u32::MAX),
-            plug: AtomicPtr::new(core::ptr::null_mut()),
-            rx_cpu: AtomicU32::new(u32::MAX),
-            se: sched::SchedEntity::new(0),
-            started: AtomicBool::new(true),
-            pi_lock: crate::sync::IrqSpinlock::new(()),
-            tls: AtomicU64::new(0),
-            gsbase: AtomicU64::new(0),
-            thread: crate::arch::ThreadStruct::new(),
-            seccomp_mode: AtomicU8::new(0),
-            robust_list: AtomicU64::new(0),
-            personality: AtomicU32::new(0),
-            no_new_privs: AtomicBool::new(false),
-            pdeath_signal: AtomicU8::new(0),
-            timer_slack_ns: AtomicU64::new(DEFAULT_TIMER_SLACK_NS),
-            thp_disable: AtomicBool::new(false),
-            private: CurrentCell::new(TaskPrivate::new()),
-            sig: crate::sync::InstanceCell::new(TaskSignalState::boot()),
-            keyrings: crate::sync::Spinlock::new(crate::keys::keyring::TaskKeyrings::new()),
-            kthread: crate::sync::Spinlock::new(None),
-            cgroup: crate::sync::Spinlock::new(None),
-            cg_node: crate::util::list::Link::new(),
-            task_works: task_work::TaskWorks::new(),
-            io_thread: spin::Once::new(),
-            umh_done: spin::Once::new(),
-            io_uring: spin::Once::new(),
-            vfork_done: AtomicPtr::new(core::ptr::null_mut()),
-            wake_q: AtomicPtr::new(core::ptr::null_mut()),
+            started: true,
+            sig: TaskSignalState::boot(),
             cred: TaskCred::boot(),
-            cred_override: CredOverride::none(),
-            cred_borrows: AtomicU32::new(0),
-            alloc_lock: Spinlock::new(()),
-            mm: OwnCell::new(None),
-            files: OwnCell::new(None),
-            fs: OwnCell::new(None),
-            nsproxy: OwnCell::new(None),
-            comm: Self::comm_words(*b"swapper\0\0\0\0\0\0\0\0\0"),
-            mempolicy: OwnCell::new(crate::mm::vma::mempolicy::TaskMempolicy::new()),
-            task_frag: crate::mm::alloc::page_frag::FragCell::new(),
-            io_context: OwnCell::new(None),
-            sysvsem: OwnCell::new(None),
-            utime: AtomicU64::new(0),
-            stime: AtomicU64::new(0),
-            prev_cputime: sched::cputime::PrevCputime::new(),
-            cpu_next: [const { AtomicU64::new(crate::time::cpu_timer::NONE) }; 3],
-            cpu_group: spin::Once::new(),
-            nvcsw: AtomicU64::new(0),
-            nivcsw: AtomicU64::new(0),
-            min_flt: AtomicU64::new(0),
-            nr_dirtied: AtomicU64::new(0),
-            maj_flt: AtomicU64::new(0),
-            tasks_link: crate::util::list::Link::new(),
-            sibling: crate::util::list::Link::new(),
-            thread_node: crate::util::list::Link::new(),
-            thread_owner: crate::util::list::Owner::new(),
-            pgrp_link: crate::util::rcuhlist::HNode::new(),
-            session_link: crate::util::rcuhlist::HNode::new(),
-            real_parent: crate::sync::rcu::RcuPtr::null(),
-            ptracer: crate::sync::rcu::RcuPtr::null(),
-            rcu: crate::sync::rcu::RcuHead::new(),
-            sighand: crate::sync::rcu::RcuLockedArc::none(),
+            mm: None,
+            comm: *b"swapper\0\0\0\0\0\0\0\0\0",
+            mempolicy: crate::mm::vma::mempolicy::TaskMempolicy::new(),
             thread_pid: crate::sync::rcu::RcuLockedArc::none(),
-            ptrace: AtomicU32::new(0),
-            inner: TableCell::new(None),
-            lockdep_sleep: crate::sync::lockdep::SleepStack::new(),
+            inner: None,
         }
     }
 

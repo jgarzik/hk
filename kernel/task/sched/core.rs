@@ -10,42 +10,23 @@
 //! - Run queue lock must be held with IRQs disabled
 //! - Context switch happens with the run queue lock held
 
-use crate::util::kalloc::{arc_nofail, box_nofail, try_arc};
+use crate::util::kalloc::box_nofail;
 use ::core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use alloc::sync::Arc;
 
-use super::entity::{self, Class, ClassQueues, SeRq, TaskContext};
-use crate::arch::ArchPageTable;
+use super::entity::{self, Class, ClassQueues, SeRq};
 use crate::arch::CurrentArch;
 use crate::arch::{ContextOps, CpuOps, PerCpuOps};
 use crate::printkln;
 use crate::sync::IrqSpinlock;
 use crate::task::current::{current, current_tid};
 use crate::task::tasklist::{TASKLIST, TaskRef};
-use crate::task::{Cred, KthreadClass, Pid, Task, TaskKind, Tid};
+use crate::task::{KthreadClass, Task, TaskKind};
 use crate::util::error::{KernelError, KernelResult};
 
 /// Size of kernel stack per thread (16KB, with a guard gap below it:
 /// `mm::alloc::vmstack`)
 pub const KERNEL_STACK_SIZE: usize = crate::mm::alloc::vmstack::THREAD_SIZE;
-
-/// Configuration for creating a user task
-///
-/// Groups all parameters needed to create a user task, avoiding clippy's
-/// too_many_arguments warning while keeping the API clear.
-pub struct UserTaskConfig {
-    /// Process group ID
-    pub pgid: Pid,
-    /// Session ID
-    pub sid: Pid,
-    /// Kernel stack top address
-    pub kstack_top: u64,
-    /// User stack top address
-    #[expect(dead_code, reason = "populated by main.rs UserTaskConfig")]
-    pub user_stack_top: u64,
-    /// Page table for the process
-    pub page_table: ArchPageTable,
-}
 
 /// Sleep state of a task (Linux TASK_RUNNING / TASK_INTERRUPTIBLE /
 /// TASK_UNINTERRUPTIBLE / TASK_KILLABLE / TASK_DEAD), kept in the task
@@ -577,16 +558,16 @@ impl PerCpuScheduler {
 }
 
 crate::percpu! {
-    /// Global per-CPU scheduler array
+    /// Global per-CPU scheduler array, indexed by CPU ID.
     ///
-    /// Each CPU accesses its own entry by CPU ID.
+    /// Any CPU may lock another CPU's entry for wakeups, load balancing, or
+    /// migration (ordered by CPU ID when locking two queues).
     static PERCPU_SCHEDS: PerCpuScheduler = PerCpuScheduler::new();
 }
 
 /// Timer tick counter (global)
 static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Get the per-CPU scheduler for a given CPU
 /// CPU `cpu`'s scheduler, if it exists (membarrier reads its
 /// `curr_mm` and `membarrier_state`)
 pub fn cpu_sched(cpu: u32) -> Option<&'static PerCpuScheduler> {
@@ -635,78 +616,9 @@ fn idle_task_entry() -> ! {
     }
 }
 
-/// Create a kernel task (pid 0, kernel page table) owned by `cpu_id`
-///
-/// `entry` runs on a fresh kernel stack with the rq lock
-/// released (`finish_context_switch`) but interrupts still disabled; it must
-/// enable them. A kernel thread is its own process (pid == tid, Linux),
-/// created asleep (the creator finishes its setup, then wakes it); an
-/// `idle` task is tid 0, outside TASKLIST (Linux swapper/N), and becomes
-/// its CPU's idle task. Fails with alloc_pid's error (Linux
-/// copy_process's: EAGAIN, ENOMEM), or OutOfMemory for its credentials,
-/// stack or task; the caller reports it.
-fn create_kernel_task(
-    cpu_id: u32,
-    name: &str,
-    entry: usize,
-    class: KthreadClass,
-    idle: bool,
-) -> Result<TaskRef, KernelError> {
-    let thread_pid = if idle {
-        None
-    } else {
-        Some(crate::task::pid::alloc_pid(&crate::ns::INIT_PID_NS)?)
-    };
-    // Its numbers go back if creation fails (Linux bad_fork_free_pid)
-    let new_pid = thread_pid.as_ref().map(crate::task::pid::NewPid::new);
-    let tid = thread_pid.as_ref().map_or(0, |p| Tid::from(p.nr()));
-    let pid = tid;
-
-    let cred = try_arc(Cred::root())?;
-    let sig = crate::signal::TaskSignalState::new();
-    let stack = crate::mm::alloc::vmstack::alloc().ok_or(KernelError::OutOfMemory)?;
-    let stack_top = stack.top();
-
-    // In no process group or session (never signalled by group); no
-    // exit signal, no user-space resources, never traced
-    let task_inner = crate::task::TaskInner::new(ArchPageTable::kernel_root());
-    // Built in its block; on failure the stack goes with the task's
-    // parts
-    let task = crate::util::kalloc::try_arc_with(|| {
-        Task::new(
-            tid,
-            crate::task::TaskIds { pid, thread_pid },
-            TaskKind::KernelThread,
-            stack_top,
-            cpu_id,
-            &crate::util::cpumask::CpuSet::one(cpu_id),
-            cred,
-            None,
-            crate::task::TaskAlloc::named(name.as_bytes()),
-            sig,
-            task_inner,
-        )
-    })?;
-
-    set_kthread_class(&task.se, class);
-    // SAFETY: not on a run queue yet
-    unsafe { *task.se.ctx() = TaskContext::new_kernel_thread(entry, stack_top) };
-    task.se.stack.set(stack);
-    if idle {
-        set_idle(cpu_id, &task);
-    } else {
-        TASKLIST.write().insert(task.clone());
-        attach_asleep(&task);
-    }
-    if let Some(p) = new_pid {
-        p.attached();
-    }
-    Ok(task)
-}
-
 /// Make `idle` the idle task of `cpu`, allocating its priority lists
 /// (bring-up, before the CPU schedules)
-fn set_idle(cpu: u32, idle: &TaskRef) {
+pub(in crate::task) fn set_idle(cpu: u32, idle: &TaskRef) {
     // CPU bring-up: failure cannot be reported
     let q = box_nofail(ClassQueues::new());
     idle.se.set_on_rq(true);
@@ -719,9 +631,31 @@ fn set_idle(cpu: u32, idle: &TaskRef) {
 
 /// Give `p`'s run queue its reference to a task created asleep: it
 /// runs once woken (`try_to_wake_up`)
-fn attach_asleep(p: &TaskRef) {
+pub(in crate::task) fn attach_asleep(p: &TaskRef) {
     p.se.set_state(SleepState::Uninterruptible as u8);
     let _ = Arc::into_raw(p.clone());
+}
+
+/// Install boot-time init (`PID 1`) as `cpu`'s currently running task.
+///
+/// The boot context becomes this task (Linux: `init_task`'s `kernel_init`
+/// execs `/sbin/init`); its boot-allocated stack is never freed, and its
+/// switch frame is saved on its first switch out.
+pub(in crate::task) fn install_boot_init_task(cpu: u32, task: &TaskRef) {
+    task.se.set_state(RUNNING);
+    task.se.set_on_rq(true);
+    task.se.set_on_cpu(true);
+    let sched = get_percpu_sched(cpu);
+    // SAFETY: the task is not running yet; only its creator sees it
+    let mm = unsafe { task.mm() }
+        .as_ref()
+        .map_or(0, |m| Arc::as_ptr(m.arc()) as usize);
+    sched.curr_mm.store(mm, Ordering::SeqCst);
+    let mut rq = sched.lock.lock();
+    rq.add_nr(1);
+    task.started.store(true, Ordering::Release);
+    rq.curr = Arc::into_raw(task.clone());
+    CurrentArch::set_current_task_ptr(rq.curr as usize);
 }
 
 /// Start a new task: the scheduler takes its reference and queues it
@@ -747,13 +681,7 @@ pub(in crate::task) fn wake_up_new_task(p: &TaskRef) {
 /// the scheduler only once this is done, so `initialized` is set last.
 fn create_idle_task(cpu_id: u32) -> Result<(), KernelError> {
     crate::time::timer::init_cpu(cpu_id);
-    create_kernel_task(
-        cpu_id,
-        "swapper",
-        idle_task_entry as *const () as usize,
-        KthreadClass::Idle,
-        true,
-    )?;
+    crate::task::fork::spawn_idle(cpu_id, idle_task_entry as *const () as usize)?;
     // Its ticks report quiescent states from here (Linux
     // rcutree_online_cpu), before anything runs on it
     crate::sync::rcu::cpu_online(cpu_id);
@@ -763,20 +691,6 @@ fn create_idle_task(cpu_id: u32) -> Result<(), KernelError> {
     sched_cpu_update(cpu_id);
     printkln!("IDLE_TASK_CREATED: cpu={} tid=0", cpu_id);
     Ok(())
-}
-
-/// Create a kernel thread on `cpu_id`, asleep (see `task::kthread`; start
-/// it with `try_to_wake_up`)
-pub fn create_kthread_task(
-    cpu_id: u32,
-    name: &str,
-    entry: usize,
-    class: KthreadClass,
-) -> Result<TaskRef, KernelError> {
-    if !get_percpu_sched(cpu_id).initialized.load(Ordering::Acquire) {
-        return Err(KernelError::InvalidArgument);
-    }
-    create_kernel_task(cpu_id, name, entry, class, false)
 }
 
 /// Give every online AP a scheduler (idle task); each AP switches into it
@@ -820,203 +734,6 @@ pub fn init() {
 /// SYSTEM_SCHEDULING, and idle never sleeps)
 pub fn can_sleep() -> bool {
     current_tid() != 0 && this_sched().is_some()
-}
-
-/// Create a usermode helper task asleep (started via `try_to_wake_up`) running
-/// `f(arg)` in kernel mode before calling `do_execve` in the initial namespaces
-/// with root credentials.
-pub(crate) fn create_umh_task(
-    f: fn(Arc<dyn core::any::Any + Send + Sync>),
-    arg: Arc<dyn core::any::Any + Send + Sync>,
-    done: Arc<crate::task::umh::UmhDone>,
-) -> Result<TaskRef, KernelError> {
-    let cpu_id = crate::cpu::this_id();
-    let thread_pid = crate::task::pid::alloc_pid(&crate::ns::INIT_PID_NS)?;
-    let new_pid = crate::task::pid::NewPid::new(&thread_pid);
-    let tid = Tid::from(thread_pid.nr());
-    let pid = tid;
-
-    let cred = try_arc(Cred::root())?;
-    let sighand = try_arc(crate::signal::SigHand::new())?;
-    let files = crate::task::fdtable::try_create_empty_fd_table()?;
-    let fs = crate::fs::FsStruct::new_init_root().ok_or(KernelError::NotFound)?;
-    let stack = crate::mm::alloc::vmstack::alloc().ok_or(KernelError::OutOfMemory)?;
-    let stack_top = stack.top();
-
-    let task_inner = crate::task::TaskInner {
-        user_ns: Some(crate::ns::INIT_USER_NS.clone()),
-        exit_signal: crate::signal::ExitSignal::NONE,
-        ..crate::task::TaskInner::new(ArchPageTable::kernel_root())
-    };
-    let task = crate::util::kalloc::try_arc_with(|| {
-        Task::new(
-            tid,
-            crate::task::TaskIds {
-                pid,
-                thread_pid: Some(thread_pid),
-            },
-            TaskKind::UserProcess,
-            stack_top,
-            cpu_id,
-            &crate::util::cpumask::CpuSet::all(),
-            cred,
-            None,
-            crate::task::TaskAlloc::named(b"kworker/umh"),
-            crate::signal::TaskSignalState::new(),
-            task_inner,
-        )
-    })?;
-
-    task.io_thread.call_once(|| (f, arg));
-    task.umh_done.call_once(|| done);
-    // SAFETY: task is not on any run queue yet.
-    unsafe {
-        *task.se.ctx() =
-            TaskContext::new_kernel_thread(umh_thread_entry as *const () as usize, stack_top);
-    }
-    task.se.stack.set(stack);
-
-    crate::fs::init_task_fs(&task, fs);
-    crate::task::fdtable::init_task_fd(&task, files);
-    crate::ns::init_task_ns(&task, crate::ns::INIT_NSPROXY.clone());
-
-    let pgrp = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, 0);
-    let session = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, 0);
-    // Preallocate SignalStruct before TASKLIST.write() so `task` is inserted
-    // and given its sighand/SignalStruct atomically (never visible half-built).
-    let sig_struct = crate::signal::SignalStruct::alloc()?;
-    {
-        let mut table = TASKLIST.write();
-        table.insert(task.clone());
-        crate::signal::init_umh_signal_locked(
-            &mut table,
-            &task,
-            sighand,
-            sig_struct,
-            [pgrp, session],
-        );
-    }
-    attach_asleep(&task);
-    new_pid.attached();
-    Ok(task)
-}
-
-/// First code a usermode helper task runs before `do_execve`.
-extern "C" fn umh_thread_entry() -> ! {
-    CurrentArch::enable_interrupts();
-    let work = current().io_thread.get().cloned();
-    if let Some((f, arg)) = work {
-        f(arg);
-    }
-    crate::task::proc::do_exit(0)
-}
-
-/// Create a user task entry for the init process
-///
-/// Unlike kernel threads, user tasks use syscall/iret for context switching.
-/// This function registers the task so the scheduler knows about it.
-///
-/// The kernel stack must already be allocated by the caller.
-///
-/// # Arguments
-/// * `config` - User task configuration (pgid, sid, priority, stacks, page table)
-pub fn create_user_task(config: UserTaskConfig) -> Result<TaskRef, KernelError> {
-    let cpu_id = crate::cpu::this_id();
-    // init is pid 1 (Linux: the first pid of the root namespace); the
-    // caller reports any other error
-    let thread_pid =
-        crate::task::pid::alloc_pid_nr(&crate::ns::INIT_PID_NS, &[1]).inspect_err(|e| {
-            if *e == KernelError::AlreadyExists {
-                printkln!("init: pid 1 taken");
-            }
-        })?;
-    let (tid, pid): (Tid, Pid) = (1, 1);
-    // The first address space owns the boot-built tables
-    let mm = crate::mm::mm_alloc(config.page_table.root_table_phys());
-
-    // Create Task entry
-    // The boot group and session, number 0 (Linux init_struct_pid)
-    let pgrp = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, config.pgid);
-    let session = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, config.sid);
-    let task_inner = crate::task::TaskInner {
-        user_ns: Some(crate::ns::INIT_USER_NS.clone()),
-        exit_signal: crate::signal::ExitSignal::SIGCHLD,
-        // Shared resources: set by the caller via init_* functions
-        ..crate::task::TaskInner::new(config.page_table.root_table_phys())
-    };
-    // The boot-time init task, built in its block: failure cannot be
-    // reported
-    let task = crate::util::kalloc::try_arc_with(|| {
-        Task::new(
-            tid,
-            crate::task::TaskIds {
-                pid,
-                thread_pid: Some(thread_pid),
-            },
-            TaskKind::UserProcess,
-            config.kstack_top,
-            cpu_id,
-            &crate::util::cpumask::CpuSet::all(),
-            arc_nofail(Cred::root()),
-            Some(mm),
-            // comm after the init binary, /bin/init (Linux names init after
-            // the file it execs)
-            crate::task::TaskAlloc::named(b"init"),
-            crate::signal::TaskSignalState::new(),
-            task_inner,
-        )
-    })
-    .expect("boot: no memory for the init task");
-
-    // Add to global table, as the root namespace's child reaper
-    {
-        let mut table = TASKLIST.write();
-        table.insert(task.clone());
-        crate::task::pidns::attach_init(&mut table, &task);
-    }
-
-    // The boot-allocated stack of the first task is not its own (never
-    // freed); its switch frame is saved at its first switch out
-    task.se.set_state(RUNNING);
-    task.se.set_on_rq(true);
-    task.se.set_on_cpu(true);
-    {
-        let sched = get_percpu_sched(cpu_id);
-        // SAFETY: the task is not running yet; only its creator sees it
-        let mm = unsafe { task.mm() }
-            .as_ref()
-            .map_or(0, |m| Arc::as_ptr(m.arc()) as usize);
-        sched.curr_mm.store(mm, Ordering::SeqCst);
-        let mut rq = sched.lock.lock();
-        rq.add_nr(1);
-        // The boot context becomes this task (Linux: init_task's
-        // kernel_init thread execs /sbin/init); the run queue takes
-        // its reference
-        task.started.store(true, Ordering::Release);
-        rq.curr = Arc::into_raw(task.clone());
-        CurrentArch::set_current_task_ptr(rq.curr as usize);
-    }
-
-    // Initialize filesystem context for the init task
-    if let Some(fs) = crate::fs::FsStruct::new_root() {
-        crate::fs::init_task_fs(&task, fs);
-    }
-
-    // Initialize FD table for the init task
-    crate::task::fdtable::init_task_fd(&task, crate::task::fdtable::create_empty_fd_table());
-
-    // Initialize namespace context for the init task
-    crate::ns::init_task_ns(&task, crate::ns::INIT_NSPROXY.clone());
-
-    // Initialize signal handlers for the init task
-    crate::signal::init_task_signal(
-        &task,
-        arc_nofail(crate::signal::SigHand::new()),
-        [pgrp, session],
-    );
-
-    printkln!("USER_TASK_CREATED: pid={} tid={}", pid, tid);
-    Ok(task)
 }
 
 /// The exiting current task's last switch (Linux do_task_dead): Dead
@@ -1375,7 +1092,7 @@ pub(in crate::task) fn policy_class(policy: i32) -> Class {
 }
 
 /// Configure a kernel thread's scheduling class from [`KthreadClass`].
-fn set_kthread_class(se: &entity::SchedEntity, class: KthreadClass) {
+pub(in crate::task) fn set_kthread_class(se: &entity::SchedEntity, class: KthreadClass) {
     use crate::task::{SCHED_FIFO, SCHED_NORMAL};
     let d = entity::DEFAULT_PRIO;
     match class {

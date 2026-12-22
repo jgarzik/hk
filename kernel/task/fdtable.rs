@@ -33,7 +33,7 @@
 use crate::sync::rcu;
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{Spinlock, SpinlockGuard};
-use crate::util::kalloc::{arc_nofail, try_arc};
+use crate::util::kalloc::try_arc;
 use crate::util::rcuslots::{Lookup, RcuSlots};
 use alloc::sync::Arc;
 use core::ptr::NonNull;
@@ -484,13 +484,7 @@ pub fn fork_task_fd(share: bool) -> Result<Arc<Files>, KernelError> {
     }
 }
 
-/// A new empty table for the boot-time init task (init opens its
-/// console descriptors itself; failure cannot be reported)
-pub fn create_empty_fd_table() -> Arc<Files> {
-    arc_nofail(Files::empty().expect("no memory for init's descriptor table"))
-}
-
-/// Fallible empty descriptor table for kernel usermode helpers.
+/// Fallible empty descriptor table for fresh user tasks (init and UMH).
 pub(crate) fn try_create_empty_fd_table() -> KernelResult<Arc<Files>> {
-    crate::util::kalloc::try_arc(Files::empty()?)
+    try_arc(Files::empty()?)
 }

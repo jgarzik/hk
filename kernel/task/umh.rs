@@ -14,7 +14,8 @@ use crate::sync::waitqueue::WaitQueue;
 use crate::system_state::{SystemState, system_state};
 use crate::task::argstr::ArgStrings;
 use crate::task::current::current;
-use crate::task::sched::{WakeMode, can_sleep, create_umh_task, try_to_wake_up};
+use crate::task::fork::spawn_umh;
+use crate::task::sched::{WakeMode, can_sleep, try_to_wake_up};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::try_to_vec;
@@ -105,7 +106,7 @@ pub fn call_usermodehelper(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Kerne
         })),
         done: done.clone(),
     })?;
-    let task = create_umh_task(
+    let task = spawn_umh(
         umh_entry,
         work as Arc<dyn core::any::Any + Send + Sync>,
         done.clone(),
