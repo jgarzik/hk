@@ -90,6 +90,13 @@ pub fn ndisc_init() {
     ND_TBL.call_once(|| NeighTable::new(&ND_OPS)).start();
 }
 
+/// Initialize the ND table without starting periodic GC work (for host unit
+/// tests that exercise netdev event notifications).
+#[cfg(test)]
+pub(crate) fn ndisc_init_for_test() -> &'static NeighTable {
+    ND_TBL.call_once(|| NeighTable::new(&ND_OPS))
+}
+
 fn ndisc_constructor(dev: &NetDevice, key: &Key) -> (u8, Option<Lladdr>) {
     let addr = Ipv6Addr::from_bytes(*key);
     let silent = dev_flags::IFF_NOARP | dev_flags::IFF_LOOPBACK;

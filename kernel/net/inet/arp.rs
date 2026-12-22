@@ -243,6 +243,13 @@ pub fn arp_init() {
     ARP_TBL.call_once(|| NeighTable::new(&ARP_OPS)).start();
 }
 
+/// Initialize the ARP table without starting periodic GC work (for host unit
+/// tests that exercise netdev event notifications).
+#[cfg(test)]
+pub(crate) fn arp_init_for_test() -> &'static NeighTable {
+    ARP_TBL.call_once(|| NeighTable::new(&ARP_OPS))
+}
+
 /// Linux arp_hashfn: the address mixed with the device's address
 /// (hash32_ptr) times the table's first random word
 fn arp_hash(key: &Key, dev: &NetDevice, rnd: &[u32; HASH_RND]) -> u32 {

@@ -15,7 +15,7 @@ use crate::util::error::KernelError;
 pub const RTM_NEWNETCONF: u16 = 80;
 pub const RTM_DELNETCONF: u16 = 81;
 pub const RTM_GETNETCONF: u16 = 82;
-const RTNLGRP_IPV4_NETCONF: u32 = 24;
+pub const RTNLGRP_IPV4_NETCONF: u32 = 24;
 
 /// The ifindex standing for "all" and "default" (NETCONFA_IFINDEX_*)
 pub const IFINDEX_ALL: i32 = -1;

@@ -899,6 +899,7 @@ pub fn inetdev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevi
     match (dev.mtu() >= IPV4_MIN_MTU, in_dev.is_on()) {
         (true, false) => {
             in_dev.init(net, &dev.name());
+            netconf::notify_new(net, dev);
             if dev.is_up() {
                 ip_mc_up(rtnl, dev);
             }

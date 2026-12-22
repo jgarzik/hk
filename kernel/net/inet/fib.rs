@@ -1627,7 +1627,9 @@ pub fn fib_disable_ip(
     if fib_sync_down_dev(rtnl, net, dev, force, unregister) > 0 {
         fib_flush(rtnl, net, 0);
     }
-    crate::net::inet::arp::arp_tbl().flush_dev(dev);
+    if let Some(tbl) = crate::net::inet::arp::arp_tbl_get() {
+        tbl.flush_dev(dev);
+    }
 }
 
 /// An address left `dev` (Linux fib_inetaddr_event NETDEV_DOWN): its

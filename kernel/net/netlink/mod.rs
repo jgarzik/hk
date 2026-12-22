@@ -1477,6 +1477,63 @@ fn group_mask(ngroups: u32) -> u64 {
 }
 
 #[cfg(test)]
+impl NlSock {
+    /// Create a netlink socket in `net` subscribed to `groups` (bitmask
+    /// `1 << (grp - 1)`) for host unit tests.
+    pub(crate) fn test_subscribe(net: NetRef, protocol: i32, groups: u64) -> Arc<Self> {
+        let p = proto(protocol).expect("valid netlink protocol");
+        let s = try_arc_cyclic(|me| Self {
+            sk: Sock::with_cred(
+                net,
+                AF_NETLINK as u16,
+                SOCK_RAW,
+                protocol,
+                crate::task::Cred::root(),
+            ),
+            proto: p,
+            portid: AtomicU32::new(1),
+            groups: AtomicU64::new(groups),
+            dst: Spinlock::new(None),
+            rxq: SkbQueue::new(),
+            rmem: AtomicUsize::new(0),
+            flags: AtomicU32::new(0),
+            congested: AtomicBool::new(false),
+            drops: AtomicU32::new(0),
+            max_recvmsg_len: AtomicUsize::new(0),
+            dump: crate::sync::Mutex::new(None),
+            running: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            wait: WaitQueue::new(),
+            node: HNode::new(),
+            rcu: RcuPuts::new(),
+            mc_node: HNode::new(),
+            mc_gen: LockedBy::new((0, 0)),
+            me: me.clone(),
+        })
+        .expect("test NlSock alloc");
+        s.mc_update();
+        s
+    }
+
+    /// Drain all queued netlink message payloads received by this socket.
+    pub(crate) fn test_drain(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut q = self.rxq.lock();
+        while let Some(skb) = q.pop_front() {
+            self.rmem.fetch_sub(skb.truesize(), Ordering::AcqRel);
+            out.push(skb.data().to_vec());
+        }
+        out
+    }
+
+    /// Unsubscribe from all multicast groups so the socket unlinks cleanly.
+    pub(crate) fn test_close(self: &Arc<Self>) {
+        self.groups.store(0, Ordering::Release);
+        self.mc_update();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::group_mask;
 

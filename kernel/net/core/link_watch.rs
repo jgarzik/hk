@@ -16,8 +16,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::net::device::{LinkWatchList, NetDevice, flags};
-use crate::net::inet::devconf::{self, ci};
+use crate::net::device::{LinkWatchList, NetDevice};
 use crate::net::rtnl::{self, RtnlGuard};
 use crate::sync::IrqSpinlock;
 use crate::task::sched::{TICK_MS, get_ticks};
@@ -161,23 +160,5 @@ fn do_dev(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
 /// RTM_NEWLINK (Linux netif_state_change)
 fn state_change(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
     let Some(net) = dev.net() else { return };
-    // Linux arp_netdev_event / ndisc_netdev_event
-    if !dev.carrier_ok() && devconf::andconf(&net, &dev.in_dev().cnf, ci::ARP_EVICT_NOCARRIER) {
-        crate::net::inet::arp::arp_tbl().carrier_down(dev);
-    }
-    if !dev.carrier_ok()
-        && dev
-            .in6_dev()
-            .cnf
-            .get(crate::net::inet6::devconf::ci::NDISC_EVICT_NOCARRIER)
-            != 0
-        && let Some(tbl6) = crate::net::inet6::ndisc::nd_tbl_get()
-    {
-        tbl6.carrier_down(dev);
-    }
-    // Linux nh_netdev_event
-    if dev.get_flags() & (flags::IFF_RUNNING | flags::IFF_LOWER_UP) == 0 {
-        crate::net::inet::nexthop::nexthop_flush_dev(rtnl, &net, dev, false);
-    }
-    crate::net::netlink::rtnetlink::notify_link(&net, dev, 0);
+    rtnl::call_netdevice_notifiers(rtnl, &net, dev, rtnl::NetdevEvent::ChangeCarrier);
 }

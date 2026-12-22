@@ -340,7 +340,7 @@ impl NetNamespace {
     fn attach(ns: Arc<Self>, lo: Arc<NetDevice>, nodes: super::tree::Nodes) -> NetRef {
         // Loopback device: ifindex 1, down and without addresses until
         // brought up (then 127.0.0.1/8, like Linux); namespace not yet visible.
-        let _ = ns.register_device_inner(Arc::clone(&lo), 0);
+        let _ = ns.register_device_inner(None, Arc::clone(&lo), 0);
         *ns.loopback.write() = Some(lo);
 
         let ns = NetRef::first(ns);
@@ -446,6 +446,7 @@ impl NetNamespace {
 
     fn register_device_inner(
         self: &Arc<Self>,
+        rtnl: Option<&crate::net::rtnl::RtnlGuard>,
         dev: Arc<NetDevice>,
         want_idx: u32,
     ) -> Result<(), KernelError> {
@@ -468,14 +469,19 @@ impl NetNamespace {
         };
         dev.set_net(self, idx);
         dev.set_registered(&dev);
-        // Linux inetdev_init / ipv6_add_dev from the NETDEV_REGISTER notifier
-        dev.in_dev().init(self, &dev.name());
-        dev.in6_dev().init(self, dev.mtu(), &dev.name());
-        crate::net::inet::netconf::notify_new(self, &dev);
+        // Dispatch NETDEV_REGISTER through the unified ordered subscriber list
+        // (in_dev/in6_dev init, IPv4+IPv6 netconf, FIB rules attach) before
+        // publishing `dev` to RCU walkers via `list_device_inner`.
+        match rtnl {
+            Some(r) => crate::net::rtnl::call_netdevice_notifiers(
+                r,
+                self,
+                &dev,
+                crate::net::rtnl::NetdevEvent::Register,
+            ),
+            None => crate::net::rtnl::notify_register_unpublished(self, &dev),
+        }
         self.list_device_inner(dev.clone());
-        // NETDEV_REGISTER: rules naming it take its index (Linux
-        // fib_rules_event's attach_rules)
-        crate::net::core::fib_rules::attach_dev(self, &dev);
         // Linux linkwatch_init_dev: reconcile pre-registration carrier state
         dev.linkwatch_init();
         // Sleeping sysfs work
@@ -489,11 +495,11 @@ impl NetNamespace {
     /// if already in use, matching Linux `register_netdevice`).
     pub fn register_device_at(
         self: &Arc<Self>,
-        _rtnl: &crate::net::rtnl::RtnlGuard,
+        rtnl: &crate::net::rtnl::RtnlGuard,
         dev: Arc<NetDevice>,
         want_idx: u32,
     ) -> Result<(), KernelError> {
-        self.register_device_inner(dev, want_idx)
+        self.register_device_inner(Some(rtnl), dev, want_idx)
     }
 
     pub fn register_device(

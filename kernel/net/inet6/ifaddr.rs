@@ -288,6 +288,9 @@ impl Inet6Dev {
     pub fn init(&self, net: &NetNamespace, dev_mtu: u32, name: &str) {
         self.cnf.copy_from(&net.devconf6_dflt);
         self.cnf.set(ci::MTU6, dev_mtu.max(IPV6_MIN_MTU) as i32);
+        if let Some(tbl) = crate::net::inet6::ndisc::nd_tbl_get() {
+            self.nd_parms.copy_from(&tbl.parms);
+        }
         self.sysctl_register(name);
         self.if_flags.store(0, Relaxed);
     }
@@ -529,6 +532,34 @@ pub fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevic
     idev.all_routers.store(false, Ordering::Release);
     idev.mc_clear();
     idev.sysctl_unregister();
+    crate::net::inet6::rtnetlink::notify_netconf6_del(net, dev);
+}
+
+/// Handle `NETDEV_CHANGEMTU` for IPv6 (Linux `addrconf_notify`): below
+/// `IPV6_MIN_MTU` tear down IPv6; at or above `IPV6_MIN_MTU` update `MTU6`
+/// and bring IPv6 back up if the device is up and was not ready.
+pub fn inet6dev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    let mtu = dev.mtu();
+    if mtu < IPV6_MIN_MTU {
+        inet6dev_down(rtnl, net, dev);
+    } else {
+        let idev = dev.in6_dev();
+        idev.cnf.set(ci::MTU6, mtu as i32);
+        if dev.is_up() && idev.if_flags() & if_flags::READY == 0 {
+            inet6dev_up(rtnl, net, dev);
+        }
+    }
+}
+
+/// Handle `NETDEV_CHANGENAME` for IPv6 (Linux `addrconf_notify`): move its
+/// sysctl directories to the new name and re-announce IPv6 netconf.
+pub fn inet6dev_changename(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
+    let dev_name = dev.name();
+    let idev = dev.in6_dev();
+    idev.sysctl_unregister();
+    crate::net::inet6::rtnetlink::notify_netconf6_del(net, dev);
+    idev.sysctl_register(&dev_name);
+    crate::net::inet6::rtnetlink::notify_netconf6_new(net, dev);
 }
 
 #[cfg(not(test))]
