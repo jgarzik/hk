@@ -99,36 +99,39 @@ fn access_ok(prot: Prot, access: Access) -> bool {
 /// Find the VMA of `addr` and check the access; `Retry` if a stack
 /// must first grow down to it (needs the mmap_lock for writing)
 fn find_area(map: &VmaMap, addr: u64, access: Access) -> Result<Area, VmFault> {
-    let Some(idx) = map.find_vma_index(addr) else {
+    let Some(vma) = map.find_vma(addr) else {
         map.find_expandable_vma(addr).ok_or(VmFault::Segv)?;
         return Err(VmFault::Retry);
     };
-    let vma = map.get_vma(idx).ok_or(VmFault::Segv)?;
-    if !access_ok(vma.prot, access) {
+    let area = area_of(vma);
+    if !access_ok(area.prot, access) {
         return Err(VmFault::Segv);
     }
-    Ok(area_of(vma))
+    Ok(area)
 }
 
 /// What a fault needs of `vma`
 fn area_of(vma: &super::Vma) -> Area {
+    let c = vma.core();
+    let shared = c.flags.contains(VmFlags::SHARED);
+    let anon = c.flags.contains(VmFlags::ANONYMOUS);
+    let thp = anon
+        && !shared
+        && !c.flags.contains(VmFlags::NOHUGEPAGE)
+        && c.flags.contains(VmFlags::HUGEPAGE);
     Area {
-        start: vma.start,
-        end: vma.end,
-        prot: vma.prot,
-        shared: vma.is_shared(),
-        anon: vma.is_anonymous(),
-        thp: vma.is_thp_eligible(),
-        offset: vma.offset,
-        pgoff: vma.pgoff,
-        file: vma.file.clone(),
-        anon_vma: vma.anon_vma.clone(),
-        anon_vma_root: vma
-            .anon_vma_ancestors
-            .first()
-            .or(vma.anon_vma.as_ref())
-            .cloned(),
-        mixed: vma.flags.contains(VmFlags::MIXEDMAP),
+        start: c.start,
+        end: c.end,
+        prot: c.prot,
+        shared,
+        anon,
+        thp,
+        offset: c.offset,
+        pgoff: c.pgoff,
+        file: vma.file().cloned(),
+        anon_vma: vma.anon_vma().cloned(),
+        anon_vma_root: vma.anon_vma_ancestors().first().or(vma.anon_vma()).cloned(),
+        mixed: c.flags.contains(VmFlags::MIXEDMAP),
     }
 }
 
@@ -264,11 +267,11 @@ fn account_fault(ok: bool, major: bool) {
 /// with the mmap_lock held for writing
 fn grow_stack(mm: &Mm, addr: u64) -> Result<(), VmFault> {
     let mut map = mm.mmap_write();
-    if map.find_vma_index(addr).is_some() {
+    if map.find_vma(addr).is_some() {
         return Ok(()); // grown meanwhile
     }
-    let i = map.find_expandable_vma(addr).ok_or(VmFault::Segv)?;
-    map.expand_downwards(i, addr).map_err(|_| VmFault::Segv)
+    let start = map.find_expandable_vma(addr).ok_or(VmFault::Segv)?;
+    map.expand_downwards(start, addr).map_err(|_| VmFault::Segv)
 }
 
 /// The fault's VMA, the mmap_lock held for reading (Linux

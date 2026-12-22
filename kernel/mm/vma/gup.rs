@@ -297,7 +297,7 @@ fn pin_vma(map: &VmaMap, addr: u64, flags: u32) -> Result<&Vma, KernelError> {
     let vma = map.find_vma(addr).ok_or(KernelError::BadAddress)?;
     let write = flags & FOLL_WRITE != 0;
     let need = if write { Prot::WRITE } else { Prot::READ };
-    if !vma.prot.contains(need) {
+    if !vma.prot().contains(need) {
         return Err(KernelError::BadAddress);
     }
     if write && flags & FOLL_LONGTERM != 0 && needs_dirty_tracking(vma) {
@@ -470,8 +470,14 @@ fn pin_locked(
             Ok(Follow::Pinned(phys)) => phys,
             Ok(Follow::Fault(acc)) => return Step::Fault(page, acc),
             Ok(Follow::Unshare) => {
-                let r =
-                    unshare_for_write(mm, t, page, v.anon_vma.clone(), v.index_of(page), v.prot);
+                let r = unshare_for_write(
+                    mm,
+                    t,
+                    page,
+                    v.anon_vma().cloned(),
+                    v.index_of(page),
+                    v.prot(),
+                );
                 if r.is_err() {
                     return Step::Done(partial(done, KernelError::OutOfMemory));
                 }

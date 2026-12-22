@@ -433,7 +433,7 @@ fn setup_user_stack(
 /// The highest free page below mmap_base clear of `vmas` (Linux
 /// get_unmapped_area, top-down)
 fn free_page(vmas: &[crate::mm::Vma]) -> Option<u64> {
-    let mut spans: Vec<(u64, u64)> = vmas.iter().map(|v| (v.start, v.end)).collect();
+    let mut spans: Vec<(u64, u64)> = vmas.iter().map(crate::mm::Vma::range).collect();
     highest_gap(&mut spans, crate::mm::mmap_base(), crate::mm::MMAP_MIN_ADDR)
 }
 
@@ -484,8 +484,7 @@ fn map_sigpage(
     crate::arch::paging::sync_page(frame, true);
     let flags = PageFlags::READ | PageFlags::EXECUTE | PageFlags::USER;
     map_frame(page_table, va, frame, flags)?;
-    let mut vma = anon_vma(va, va + PAGE_SIZE, Prot::READ | Prot::EXEC);
-    vma.flags |= VmFlags::SIGPAGE;
+    let vma = anon_vma(va, va + PAGE_SIZE, Prot::READ | Prot::EXEC).with_flags(VmFlags::SIGPAGE);
     Ok(Some(vma))
 }
 
@@ -575,8 +574,8 @@ pub fn image_vmas(
 ) -> Vec<crate::mm::Vma> {
     use crate::mm::{Prot, VmFlags};
     let mut vmas = segment_vmas(elf, base, file);
-    let mut stack = anon_vma(stack_bottom, STACK_TOP, Prot::READ | Prot::WRITE);
-    stack.flags |= VmFlags::GROWSDOWN;
+    let stack =
+        anon_vma(stack_bottom, STACK_TOP, Prot::READ | Prot::WRITE).with_flags(VmFlags::GROWSDOWN);
     vmas.push(stack);
     vmas
 }
@@ -1519,8 +1518,8 @@ fn install_exec_vmas(
         ..args
     });
     for vma in vmas {
-        if vma.flags.contains(crate::mm::VmFlags::SIGPAGE) {
-            mm.set_sigpage(vma.start);
+        if vma.flags().contains(crate::mm::VmFlags::SIGPAGE) {
+            mm.set_sigpage(vma.start());
         }
         m.add_total_vm(vma.size() / crate::mm::PAGE_SIZE);
         m.insert_vma(vma);

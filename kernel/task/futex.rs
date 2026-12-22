@@ -519,11 +519,11 @@ fn object_key(vma: &crate::mm::vma::Vma, uaddr: u64) -> Option<FutexKey> {
     if !vma.is_shared() {
         return None;
     }
-    let id = vma.file.as_ref()?.mapping_inode()?.i_sequence.get();
+    let id = vma.file()?.mapping_inode()?.i_sequence.get();
     Some(FutexKey {
         kind: KeyKind::Object,
         id,
-        off: vma.offset + (uaddr - vma.start),
+        off: vma.offset() + (uaddr - vma.start()),
     })
 }
 
@@ -1245,7 +1245,7 @@ fn futex_mpol(uaddr: u64) -> KernelResult<u32> {
         .mm()
         .ok_or(KernelError::BadAddress)?;
     let map = mm.mmap_read();
-    let pol = map.find_vma(uaddr).and_then(|v| v.mempolicy);
+    let pol = map.find_vma(uaddr).and_then(crate::mm::Vma::mempolicy);
     Ok(match pol {
         Some(p) if p.mode == MPOL_PREFERRED && p.nodes != 0 => p.nodes.trailing_zeros(),
         _ => FUTEX_NO_NODE,

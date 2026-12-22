@@ -18,9 +18,11 @@ pub mod syscall;
 pub mod uapi;
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use self::anon_vma::AnonVma;
 use crate::fs::FileRef;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
 bitflags::bitflags! {
@@ -208,44 +210,82 @@ impl MmapFlags {
 /// Page size (4KB)
 pub const PAGE_SIZE: u64 = 4096;
 
-/// Virtual Memory Area - describes a contiguous region of virtual memory
-#[derive(Clone, Default)]
-pub struct Vma {
+/// Mutable and reverse-map-visible metadata of a [`Vma`], guarded by its leaf
+/// [`Spinlock`].
+///
+/// Lock order: `mmap_lock -> AddressSpace.i_mmap -> AnonVmaRoot.rwsem -> Vma.core`.
+/// Strictly a leaf lock: never allocates, never sleeps, and never acquires any
+/// other lock (including another `Vma.core`) while held.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct VmaCore {
     /// Start address (page-aligned, inclusive)
     pub start: u64,
     /// End address (page-aligned, exclusive)
     pub end: u64,
+    /// Page index of `start` for anonymous pages (Linux `vm_pgoff`):
+    /// `start / PAGE_SIZE` when created, kept by `mremap`, advanced by a split,
+    /// lowered when a stack grows down.
+    pub pgoff: u64,
+    /// Offset within backing file (in bytes, page-aligned)
+    pub offset: u64,
     /// Protection flags (`Prot::READ | Prot::WRITE | Prot::EXEC`)
     pub prot: Prot,
     /// Kernel-internal VMA flags (`VmFlags`)
     pub flags: VmFlags,
-    /// File backing (None for anonymous mappings)
-    pub file: Option<FileRef>,
-    /// Offset within file (in bytes, page-aligned)
-    pub offset: u64,
-    /// Leaf anonymous VMA tracking for reverse mapping (Linux `vma->anon_vma`)
+    /// NUMA memory policy (Linux `vm_policy`, set by `mbind`); `None` = task's
+    pub mempolicy: Option<mempolicy::Mempolicy>,
+}
+
+/// Virtual Memory Area - describes a contiguous region of virtual memory.
+///
+/// All fields are private to `mm/vma`: callers read VMA metadata through
+/// read-only getters, and mutate live VMAs exclusively through
+/// [`crate::mm::VmaMap`] (under `mmap_lock` write), preserving the `BTreeMap`
+/// key invariant and reverse-map consistency.
+pub struct Vma {
+    /// Mutable / rmap-visible state guarded by a leaf `Spinlock` so reverse-map
+    /// walkers reading through `Avc`'s `Weak<Vma>` observe tear-free live state.
+    core: Spinlock<VmaCore>,
+    /// File backing (`None` for anonymous mappings)
+    file: Option<FileRef>,
+    /// Leaf anonymous VMA tracking for reverse mapping (Linux `vma->anon_vma`).
     ///
-    /// Set for private anonymous mappings (MAP_ANONYMOUS | MAP_PRIVATE).
+    /// Set for private anonymous mappings (`MAP_ANONYMOUS | MAP_PRIVATE`).
     /// New pages faulted or COW-copied in this VMA attach to this leaf;
     /// ancestor `AnonVma`s inherited across `fork()` live in
     /// `anon_vma_ancestors`.
-    pub anon_vma: Option<Arc<AnonVma>>,
+    anon_vma: Option<Arc<AnonVma>>,
     /// Ancestor `AnonVma`s inherited from parent(s) across `fork()` (Linux
     /// `vma->anon_vma_chain`, empty for un-forked VMAs). All share the same
     /// `AnonVmaRoot` as `anon_vma`.
-    pub anon_vma_ancestors: alloc::vec::Vec<Arc<AnonVma>>,
-    /// Page index of `start` for anonymous pages (Linux vm_pgoff of an
-    /// anonymous VMA): `start / 4KB` when created, kept by mremap,
-    /// advanced by a split, lowered when a stack grows down
-    pub pgoff: u64,
-    /// NUMA memory policy (Linux vm_policy, set by mbind); None: the
-    /// task's
-    pub mempolicy: Option<crate::mm::vma::mempolicy::Mempolicy>,
-    /// The SysV shm attachment this VMA is (counted in shm_nattch)
-    pub shm: Option<crate::ipc::shm::ShmAttach>,
-    /// The driver's count of its mappings (Linux vm_ops open/close),
+    anon_vma_ancestors: Vec<Arc<AnonVma>>,
+    /// The SysV shm attachment this VMA is (counted in `shm_nattch`)
+    shm: Option<crate::ipc::shm::ShmAttach>,
+    /// The driver's count of its mappings (Linux `vm_ops` open/close),
     /// from `FileOps::mmap_hold`
-    pub vm_ops: Option<VmHold>,
+    vm_ops: Option<VmHold>,
+}
+
+impl Default for Vma {
+    fn default() -> Self {
+        Self::from_parts(VmaCore::default(), None, None, Vec::new(), None, None)
+    }
+}
+
+impl Clone for Vma {
+    fn clone(&self) -> Self {
+        // Copy `VmaCore` and release the leaf spinlock before cloning fields
+        // that may allocate (`anon_vma_ancestors`) or acquire leaf locks (`shm`).
+        let core = self.core();
+        Self::from_parts(
+            core,
+            self.file.clone(),
+            self.anon_vma.clone(),
+            self.anon_vma_ancestors.clone(),
+            self.shm.clone(),
+            self.vm_ops.clone(),
+        )
+    }
 }
 
 /// A driver's accounting of the VMAs mapping its pages (Linux
@@ -286,16 +326,45 @@ impl Drop for VmHold {
 }
 
 impl Vma {
-    /// Create a new VMA
-    pub fn new(start: u64, end: u64, prot: Prot, flags: VmFlags) -> Self {
+    /// Single construction site for `Vma.core` so every `Vma` shares one
+    /// lockdep class.
+    fn from_parts(
+        core: VmaCore,
+        file: Option<FileRef>,
+        anon_vma: Option<Arc<AnonVma>>,
+        anon_vma_ancestors: Vec<Arc<AnonVma>>,
+        shm: Option<crate::ipc::shm::ShmAttach>,
+        vm_ops: Option<VmHold>,
+    ) -> Self {
         Self {
-            start,
-            end,
-            prot,
-            flags,
-            pgoff: start / PAGE_SIZE,
-            ..Default::default()
+            core: Spinlock::new(core),
+            file,
+            anon_vma,
+            anon_vma_ancestors,
+            shm,
+            vm_ops,
         }
+    }
+
+    /// Create a new VMA
+    #[cfg_attr(not(test), expect(dead_code, reason = "VMA constructor for tests"))]
+    pub fn new(start: u64, end: u64, prot: Prot, flags: VmFlags) -> Self {
+        Self::from_parts(
+            VmaCore {
+                start,
+                end,
+                pgoff: start / PAGE_SIZE,
+                offset: 0,
+                prot,
+                flags,
+                mempolicy: None,
+            },
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+        )
     }
 
     /// Create a new file-backed VMA
@@ -307,14 +376,25 @@ impl Vma {
         file: FileRef,
         offset: u64,
     ) -> Self {
-        Self {
-            file: Some(file),
-            offset,
-            ..Self::new(start, end, prot, flags)
-        }
+        Self::from_parts(
+            VmaCore {
+                start,
+                end,
+                pgoff: start / PAGE_SIZE,
+                offset,
+                prot,
+                flags,
+                mempolicy: None,
+            },
+            Some(file),
+            None,
+            Vec::new(),
+            None,
+            None,
+        )
     }
 
-    /// Create a new anonymous VMA with anon_vma tracking
+    /// Create a new anonymous VMA with `anon_vma` tracking.
     ///
     /// Used for private anonymous mappings that need reverse mapping support
     /// for swap-out. Ensures [`VmFlags::ANONYMOUS`] is set.
@@ -325,35 +405,258 @@ impl Vma {
         flags: VmFlags,
         anon_vma: Arc<AnonVma>,
     ) -> Self {
-        Self {
-            anon_vma: Some(anon_vma),
-            ..Self::new(start, end, prot, flags | VmFlags::ANONYMOUS)
+        Self::from_parts(
+            VmaCore {
+                start,
+                end,
+                pgoff: start / PAGE_SIZE,
+                offset: 0,
+                prot,
+                flags: flags | VmFlags::ANONYMOUS,
+                mempolicy: None,
+            },
+            None,
+            Some(anon_vma),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    /// Builder: add extra [`VmFlags`] to an unlinked VMA before insertion.
+    pub fn with_flags(mut self, extra: VmFlags) -> Self {
+        self.core.get_mut().flags |= extra;
+        self
+    }
+
+    /// Builder: attach a SysV shared-memory hold to an unlinked VMA before insertion.
+    pub fn with_shm(mut self, shm: crate::ipc::shm::ShmAttach) -> Self {
+        self.shm = Some(shm);
+        self
+    }
+
+    /// Add [`VmFlags`] to an unlinked VMA before insertion into [`crate::mm::VmaMap`].
+    pub(super) fn add_flags_unlinked(&mut self, extra: VmFlags) {
+        self.core.get_mut().flags |= extra;
+    }
+
+    /// Attach driver `vm_ops` hold to an unlinked VMA before insertion.
+    pub(super) fn set_vm_ops(&mut self, vm_ops: Option<VmHold>) {
+        self.vm_ops = vm_ops;
+    }
+
+    /// Snapshot the leaf-locked mutable core state.
+    #[inline]
+    pub(crate) fn core(&self) -> VmaCore {
+        *self.core.lock()
+    }
+
+    /// Start address (page-aligned, inclusive)
+    #[inline]
+    pub fn start(&self) -> u64 {
+        self.core.lock().start
+    }
+
+    /// End address (page-aligned, exclusive)
+    #[inline]
+    pub fn end(&self) -> u64 {
+        self.core.lock().end
+    }
+
+    /// `(start, end)` address bounds as a single atomic snapshot.
+    #[inline]
+    pub fn range(&self) -> (u64, u64) {
+        let c = self.core();
+        (c.start, c.end)
+    }
+
+    /// Protection flags (`Prot::READ | Prot::WRITE | Prot::EXEC`)
+    #[inline]
+    pub fn prot(&self) -> Prot {
+        self.core.lock().prot
+    }
+
+    /// Kernel-internal VMA flags (`VmFlags`)
+    #[inline]
+    pub fn flags(&self) -> VmFlags {
+        self.core.lock().flags
+    }
+
+    /// Anonymous page index of `start` (Linux `vm_pgoff`)
+    #[cfg_attr(not(test), expect(dead_code, reason = "VMA metadata getter"))]
+    #[inline]
+    pub fn pgoff(&self) -> u64 {
+        self.core.lock().pgoff
+    }
+
+    /// Offset within backing file (in bytes, page-aligned)
+    #[inline]
+    pub fn offset(&self) -> u64 {
+        self.core.lock().offset
+    }
+
+    /// NUMA memory policy (`None` = inherit task's policy)
+    #[inline]
+    pub fn mempolicy(&self) -> Option<mempolicy::Mempolicy> {
+        self.core.lock().mempolicy
+    }
+
+    /// Backing file, if any
+    #[inline]
+    pub fn file(&self) -> Option<&FileRef> {
+        self.file.as_ref()
+    }
+
+    /// Leaf `AnonVma`, if any
+    #[inline]
+    pub fn anon_vma(&self) -> Option<&Arc<AnonVma>> {
+        self.anon_vma.as_ref()
+    }
+
+    /// True if this VMA has an attached leaf `AnonVma`.
+    #[inline]
+    pub fn has_anon_vma(&self) -> bool {
+        self.anon_vma.is_some()
+    }
+
+    /// Ancestor `AnonVma`s inherited across `fork()`.
+    #[inline]
+    pub(crate) fn anon_vma_ancestors(&self) -> &[Arc<AnonVma>] {
+        &self.anon_vma_ancestors
+    }
+
+    /// SysV shm attachment, if any
+    #[inline]
+    pub fn shm(&self) -> Option<&crate::ipc::shm::ShmAttach> {
+        self.shm.as_ref()
+    }
+
+    // ------------------------------------------------------------------------
+    // Mutators restricted to `crate::mm` (`VmaMap` under `mmap_lock` write)
+    // ------------------------------------------------------------------------
+
+    /// Update protection flags in place (`mprotect`).
+    #[inline]
+    pub(in crate::mm) fn set_prot_locked(&self, prot: Prot) {
+        self.core.lock().prot = prot;
+    }
+
+    /// Update VMA flags in place (`mlock`, `madvise`, `mremap` dontunmap).
+    #[inline]
+    pub(in crate::mm) fn set_flags_locked(&self, flags: VmFlags) {
+        self.core.lock().flags = flags;
+    }
+
+    /// Update `end` in place (`brk`, split, merge, `try_expand_vma`).
+    #[inline]
+    pub(in crate::mm) fn set_end_locked(&self, end: u64) {
+        self.core.lock().end = end;
+    }
+
+    /// Atomically update `(start, pgoff)` when `VmaMap` reinserts a grown
+    /// `VM_GROWSDOWN` VMA under its new key.
+    #[inline]
+    pub(in crate::mm) fn set_start_and_pgoff_locked(&self, start: u64, pgoff: u64) {
+        let mut c = self.core.lock();
+        c.start = start;
+        c.pgoff = pgoff;
+    }
+
+    /// Update NUMA memory policy in place (`mbind`).
+    #[inline]
+    pub(in crate::mm) fn set_mempolicy_locked(&self, policy: Option<mempolicy::Mempolicy>) {
+        self.core.lock().mempolicy = policy;
+    }
+
+    /// Clone the upper half `[split_addr, end)` of this VMA for `VmaMap::split_vma`.
+    pub(in crate::mm) fn clone_for_split(&self, split_addr: u64) -> Option<Self> {
+        let mut core = self.core();
+        if split_addr <= core.start || split_addr >= core.end {
+            return None;
         }
+        let delta = split_addr - core.start;
+        core.pgoff = core.pgoff.checked_add(delta / PAGE_SIZE)?;
+        if self.file.is_some() {
+            core.offset = core.offset.checked_add(delta)?;
+        }
+        core.start = split_addr;
+        Some(Self::from_parts(
+            core,
+            self.file.clone(),
+            self.anon_vma.clone(),
+            self.anon_vma_ancestors.clone(),
+            self.shm.clone(),
+            self.vm_ops.clone(),
+        ))
+    }
+
+    /// Clone this VMA relocated to `[new_start, new_end)` for `mremap`,
+    /// preserving `pgoff` and `offset`.
+    pub(in crate::mm) fn clone_for_move(&self, new_start: u64, new_end: u64) -> Self {
+        let mut core = self.core();
+        core.start = new_start;
+        core.end = new_end;
+        Self::from_parts(
+            core,
+            self.file.clone(),
+            self.anon_vma.clone(),
+            self.anon_vma_ancestors.clone(),
+            self.shm.clone(),
+            self.vm_ops.clone(),
+        )
+    }
+
+    /// Clone this VMA for a `fork()` child: clears `LOCKED_MASK` and builds the
+    /// child's `AnonVma` chain (`AnonVma::clone_chain_for_fork`).
+    pub(in crate::mm) fn clone_for_fork(&self) -> Result<Self, KernelError> {
+        let mut core = self.core();
+        core.flags.remove(VmFlags::LOCKED_MASK);
+        let wipe = core.flags.contains(VmFlags::WIPEONFORK);
+        let (anon_vma, anon_vma_ancestors) = match &self.anon_vma {
+            Some(parent_av) => {
+                let (leaf, anc) =
+                    AnonVma::clone_chain_for_fork(parent_av, &self.anon_vma_ancestors, wipe)?;
+                (Some(leaf), anc)
+            }
+            None => (None, Vec::new()),
+        };
+        Ok(Self::from_parts(
+            core,
+            self.file.clone(),
+            anon_vma,
+            anon_vma_ancestors,
+            self.shm.clone(),
+            self.vm_ops.clone(),
+        ))
     }
 
     /// Check if address falls within this VMA
     #[inline]
     pub fn contains(&self, addr: u64) -> bool {
-        addr >= self.start && addr < self.end
+        let c = self.core();
+        addr >= c.start && addr < c.end
     }
 
-    /// The linear page index of `addr` (Linux linear_page_index): what
+    /// The linear page index of `addr` (Linux `linear_page_index`): what
     /// an anonymous page faulted there records in `Page.index`
     #[inline]
     pub fn index_of(&self, addr: u64) -> u64 {
-        self.pgoff + (addr - self.start) / PAGE_SIZE
+        let c = self.core();
+        c.pgoff + (addr - c.start) / PAGE_SIZE
     }
 
     /// Size of mapping in bytes
     #[inline]
     pub fn size(&self) -> u64 {
-        self.end - self.start
+        let c = self.core();
+        c.end - c.start
     }
 
     /// Check if this is an anonymous mapping
+    #[expect(dead_code, reason = "VMA metadata query API")]
     #[inline]
     pub fn is_anonymous(&self) -> bool {
-        self.flags.contains(VmFlags::ANONYMOUS)
+        self.flags().contains(VmFlags::ANONYMOUS)
     }
 
     /// Check if this is a private mapping
@@ -365,25 +668,25 @@ impl Vma {
     /// Check if this is a shared mapping
     #[inline]
     pub fn is_shared(&self) -> bool {
-        self.flags.contains(VmFlags::SHARED)
+        self.flags().contains(VmFlags::SHARED)
     }
 
     /// Check if this VMA is readable
     #[inline]
     pub fn is_readable(&self) -> bool {
-        self.prot.contains(Prot::READ)
+        self.prot().contains(Prot::READ)
     }
 
     /// Check if this VMA is writable
     #[inline]
     pub fn is_writable(&self) -> bool {
-        self.prot.contains(Prot::WRITE)
+        self.prot().contains(Prot::WRITE)
     }
 
     /// Check if this VMA is executable
     #[inline]
     pub fn is_executable(&self) -> bool {
-        self.prot.contains(Prot::EXEC)
+        self.prot().contains(Prot::EXEC)
     }
 
     /// A shared mapping whose pages are dirty-tracked (Linux
@@ -406,21 +709,22 @@ impl Vma {
     /// vma_is_shared_maywrite: VM_SHARED and VM_MAYWRITE, the file open
     /// for writing and not write-sealed at mmap)
     pub fn shared_maywrite(&self) -> bool {
-        self.flags.contains(VmFlags::SHARED)
-            && !self.flags.contains(VmFlags::NOMAYWRITE)
-            && self.file.as_ref().is_some_and(|f| f.is_writable())
+        let f = self.flags();
+        f.contains(VmFlags::SHARED)
+            && !f.contains(VmFlags::NOMAYWRITE)
+            && self.file.as_ref().is_some_and(|file| file.is_writable())
     }
 
     /// Check if this VMA is memory-locked
     #[inline]
     pub fn is_locked(&self) -> bool {
-        self.flags.contains(VmFlags::LOCKED)
+        self.flags().contains(VmFlags::LOCKED)
     }
 
     /// Check if this VMA can grow downward (stack-like)
     #[inline]
     pub fn is_growsdown(&self) -> bool {
-        self.flags.contains(VmFlags::GROWSDOWN)
+        self.flags().contains(VmFlags::GROWSDOWN)
     }
 
     /// Check if this VMA can merge with another adjacent VMA
@@ -432,22 +736,26 @@ impl Vma {
     /// - anon_vma (must be same Arc for anonymous mappings)
     /// - memory policy (Linux vma_merge: mpol_equal)
     pub fn can_merge_with(&self, other: &Vma) -> bool {
+        // Snapshot each core separately so two `Vma.core` spinlocks are never
+        // held simultaneously.
+        let a = self.core();
+        let b = other.core();
         // Must be adjacent (this VMA ends where other begins)
-        if self.end != other.start {
+        if a.end != b.start {
             return false;
         }
         // Must have same protection
-        if self.prot != other.prot {
+        if a.prot != b.prot {
             return false;
         }
         // Must have same flags
-        if self.flags != other.flags {
+        if a.flags != b.flags {
             return false;
         }
-        if !crate::mm::vma::mempolicy::mpol_equal(self.mempolicy.as_ref(), other.mempolicy.as_ref())
-        {
+        if !mempolicy::mpol_equal(a.mempolicy.as_ref(), b.mempolicy.as_ref()) {
             return false;
         }
+        let a_size = a.end - a.start;
         // Must have same anon_vma and identical ancestor chain (or both None)
         match (&self.anon_vma, &other.anon_vma) {
             (None, None) => {}
@@ -459,8 +767,8 @@ impl Vma {
                         .anon_vma_ancestors
                         .iter()
                         .zip(&other.anon_vma_ancestors)
-                        .all(|(a, b)| Arc::ptr_eq(a, b))
-                    || self.pgoff.checked_add(self.size() / PAGE_SIZE) != Some(other.pgoff)
+                        .all(|(x, y)| Arc::ptr_eq(x, y))
+                    || a.pgoff.checked_add(a_size / PAGE_SIZE) != Some(b.pgoff)
                 {
                     return false;
                 }
@@ -481,7 +789,7 @@ impl Vma {
             (None, None) => true, // Both anonymous
             (Some(f1), Some(f2)) => {
                 // Same file and contiguous offset
-                crate::fs::FileRef::ptr_eq(f1, f2) && self.offset + self.size() == other.offset
+                crate::fs::FileRef::ptr_eq(f1, f2) && a.offset + a_size == b.offset
             }
             _ => false, // One has file, other doesn't
         }
@@ -491,9 +799,11 @@ impl Vma {
     ///
     /// These are the mappings that can be swapped out and need
     /// reverse mapping support.
+    #[expect(dead_code, reason = "VMA metadata query API")]
     #[inline]
     pub fn is_anon_private(&self) -> bool {
-        self.is_anonymous() && self.is_private()
+        let f = self.flags();
+        f.contains(VmFlags::ANONYMOUS) && !f.contains(VmFlags::SHARED)
     }
 
     // =========================================================================
@@ -511,23 +821,29 @@ impl Vma {
     /// This is safer than always-on THP and matches typical Linux deployments.
     #[inline]
     pub fn is_thp_eligible(&self) -> bool {
-        self.is_anon_private() && !self.prohibits_hugepage() && self.wants_hugepage()
+        let f = self.flags();
+        f.contains(VmFlags::ANONYMOUS)
+            && !f.contains(VmFlags::SHARED)
+            && !f.contains(VmFlags::NOHUGEPAGE)
+            && f.contains(VmFlags::HUGEPAGE)
     }
 
     /// Check if this VMA explicitly wants transparent huge pages
     ///
     /// Returns true if MADV_HUGEPAGE was called on this VMA.
+    #[expect(dead_code, reason = "VMA metadata query API")]
     #[inline]
     pub fn wants_hugepage(&self) -> bool {
-        self.flags.contains(VmFlags::HUGEPAGE)
+        self.flags().contains(VmFlags::HUGEPAGE)
     }
 
     /// Check if this VMA explicitly prohibits transparent huge pages
     ///
     /// Returns true if MADV_NOHUGEPAGE was called on this VMA.
+    #[expect(dead_code, reason = "VMA metadata query API")]
     #[inline]
     pub fn prohibits_hugepage(&self) -> bool {
-        self.flags.contains(VmFlags::NOHUGEPAGE)
+        self.flags().contains(VmFlags::NOHUGEPAGE)
     }
 }
 

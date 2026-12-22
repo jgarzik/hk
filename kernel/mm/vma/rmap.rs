@@ -18,7 +18,7 @@ use core::sync::atomic::Ordering;
 use crate::mm::PhysAddr;
 use crate::mm::alloc::page::phys_to_page;
 use crate::mm::pgtable::PteTable;
-use crate::mm::vma::anon_vma::{AnonVma, Avc};
+use crate::mm::vma::anon_vma::{AnonVma, AvcSnapshot};
 
 /// A PTE now maps the new anonymous page `phys` of `anon_vma` at the
 /// linear index `index` (Linux folio_add_new_anon_rmap)
@@ -47,12 +47,13 @@ pub fn page_remove_rmap(phys: u64) {
     }
 }
 
-/// `rmap_walk`'s visitor: (mm, chain entry, address, PTE table, PTE
+/// `rmap_walk`'s visitor: (mm, live VMA snapshot, address, PTE table, PTE
 /// value) -> go on
-type RmapOne<'f> = dyn FnMut(&Arc<crate::mm::Mm>, &Avc, u64, &PteTable<'_>, u64) -> bool + 'f;
+type RmapOne<'f> =
+    dyn FnMut(&Arc<crate::mm::Mm>, &AvcSnapshot, u64, &PteTable<'_>, u64) -> bool + 'f;
 
 /// Each PTE mapping the anonymous page `phys` (Linux rmap_walk_anon):
-/// `f(mm, chain entry, address, PTE table, PTE value)` with that
+/// `f(mm, live VMA snapshot, address, PTE table, PTE value)` with that
 /// table's PTE lock held (the `PteTable`), the AnonVma chain held for
 /// reading (so no table of a VMA in the chain is freed meanwhile); `f`
 /// returns false to stop the walk, and so does `rmap_walk`. The caller
@@ -73,8 +74,8 @@ pub fn rmap_walk(phys: u64, f: &mut RmapOne<'_>) -> bool {
     let Some(chain) = av.read_for(reclaiming) else {
         return false;
     };
-    for (avc, tables) in chain.entries() {
-        let Some(addr) = avc.address(index) else {
+    for (avc, snap, tables) in chain.entries() {
+        let Some(addr) = snap.address(index) else {
             continue;
         };
         let Some(mm) = avc.mm.upgrade() else {
@@ -85,7 +86,9 @@ pub fn rmap_walk(phys: u64, f: &mut RmapOne<'_>) -> bool {
         };
         let t = ptep.lock();
         let pte = t.get(addr);
-        if paging::pte_present(pte) && paging::pte_addr(pte) == phys && !f(&mm, avc, addr, &t, pte)
+        if paging::pte_present(pte)
+            && paging::pte_addr(pte) == phys
+            && !f(&mm, &snap, addr, &t, pte)
         {
             return false;
         }
@@ -225,8 +228,8 @@ pub fn folio_referenced_file(
     let Some(chain) = m.i_mmap.read_for(reclaiming) else {
         return (1, false, false);
     };
-    for (avc, tables) in chain.entries() {
-        let Some(addr) = avc.address(index) else {
+    for (avc, snap, tables) in chain.entries() {
+        let Some(addr) = snap.address(index) else {
             continue;
         };
         let Some(mm) = avc.mm.upgrade() else {
@@ -240,14 +243,14 @@ pub fn folio_referenced_file(
         if !paging::pte_present(pte) || paging::pte_addr(pte) != phys {
             continue;
         }
-        if avc.locked {
+        if snap.locked {
             locked = true;
             break;
         }
         if clear_young_one(t.entry(addr), pte, phys) {
             crate::mm::pgtable::tlb::flush_tlb_page(&mm, addr);
             referenced += 1;
-            if avc.exec {
+            if snap.exec {
                 exec = true;
             }
         }
@@ -271,8 +274,8 @@ pub fn try_to_unmap_file(
     };
     let mut dirtied = false;
     let mut ok = true;
-    for (avc, tables) in chain.entries() {
-        let Some(addr) = avc.address(index) else {
+    for (avc, snap, tables) in chain.entries() {
+        let Some(addr) = snap.address(index) else {
             continue;
         };
         let Some(mm) = avc.mm.upgrade() else {
@@ -289,7 +292,7 @@ pub fn try_to_unmap_file(
             if !paging::pte_present(cur) || paging::pte_addr(cur) != phys {
                 break;
             }
-            if avc.locked || crate::mm::vma::gup::maybe_dma_pinned(phys) {
+            if snap.locked || crate::mm::vma::gup::maybe_dma_pinned(phys) {
                 ok = false;
                 break;
             }

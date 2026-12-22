@@ -920,8 +920,8 @@ pub fn host_igrab(m: &AddressSpace) -> Option<InodeRef> {
 fn mkclean(m: &AddressSpace, index: u64, phys: u64) {
     use crate::arch::paging;
     let chain = m.i_mmap.read();
-    for (avc, tables) in chain.entries() {
-        let (Some(addr), Some(mm)) = (avc.address(index), avc.mm.upgrade()) else {
+    for (avc, snap, tables) in chain.entries() {
+        let (Some(addr), Some(mm)) = (snap.address(index), avc.mm.upgrade()) else {
             continue;
         };
         let Some(ptep) = tables.pte(addr) else {

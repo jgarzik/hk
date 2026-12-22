@@ -295,10 +295,10 @@ fn unuse_mms(ty: u8) -> Result<(), KernelError> {
 fn unuse_mm(mm: &crate::mm::Mm, ty: u8) -> Result<(), KernelError> {
     let map = mm.mmap_read_killable()?;
     let t = crate::mm::pgtable::PgTables::new(mm, &map);
-    for vma in map.iter().filter(|v| v.anon_vma.is_some()) {
-        let mut addr = vma.start;
-        while addr < vma.end {
-            match crate::mm::vma::memory::next_swap_pte(t, addr, vma.end, ty) {
+    for vma in map.iter().filter(|v| v.has_anon_vma()) {
+        let (mut addr, vma_end) = vma.range();
+        while addr < vma_end {
+            match crate::mm::vma::memory::next_swap_pte(t, addr, vma_end, ty) {
                 Some(a) => {
                     crate::mm::vma::fault::unuse_pte(mm, t, vma, a)
                         .map_err(|_| KernelError::OutOfMemory)?;

@@ -466,7 +466,10 @@ fn vma_policy(addr: u64) -> KernelResult<Option<Mempolicy>> {
         .mm()
         .ok_or(KernelError::BadAddress)?;
     let map = mm.mmap_read();
-    Ok(map.find_vma(addr).ok_or(KernelError::BadAddress)?.mempolicy)
+    Ok(map
+        .find_vma(addr)
+        .ok_or(KernelError::BadAddress)?
+        .mempolicy())
 }
 
 /// The node of the page at `addr`, faulted in for reading if missing
@@ -626,23 +629,20 @@ impl Queue {
         discontig: bool,
     ) -> KernelResult<()> {
         let t = crate::mm::pgtable::PgTables::new(mm, map);
-        let mut vmas = map
-            .iter()
-            .skip_while(|v| v.end <= start)
-            .take_while(|v| v.start < end)
-            .peekable();
+        let mut vmas = map.vmas_in_range(start, end).peekable();
         let mut first = true;
         while let Some(v) = vmas.next() {
-            if first && !discontig && start < v.start {
+            let (vs, ve) = v.range();
+            if first && !discontig && start < vs {
                 return Err(KernelError::BadAddress);
             }
             first = false;
-            let hole = v.end < end && vmas.peek().is_none_or(|n| v.end < n.start);
+            let hole = ve < end && vmas.peek().is_none_or(|n| ve < n.start());
             if hole && !discontig {
                 return Err(KernelError::BadAddress);
             }
             if self.flags & MPOL_MF_VALID != 0 {
-                let (s, e) = (start.max(v.start), end.min(v.end));
+                let (s, e) = (start.max(vs), end.min(ve));
                 crate::mm::pgtable::pagewalk::walk_pte_range(t, s, e, self)
                     .map_err(|()| KernelError::Io)?;
             }
@@ -700,21 +700,19 @@ fn mbind_vmas(
 ) -> KernelResult<()> {
     let mut addr = start;
     while addr < end {
-        let Some(v) = map.next_vma(addr).and_then(|i| map.get_vma(i)) else {
+        let Some(v) = map.next_vma(addr) else {
             break;
         };
-        if v.start >= end {
+        let (vs, ve) = v.range();
+        if vs >= end {
             break;
         }
-        let (s, e) = (addr.max(v.start), v.end.min(end));
-        if !mpol_equal(v.mempolicy.as_ref(), new.as_ref()) {
+        let (s, e) = (addr.max(vs), ve.min(end));
+        if !mpol_equal(v.mempolicy().as_ref(), new.as_ref()) {
             map.split_at_checked(s)?;
             map.split_at_checked(e)?;
-            if let Some(j) = map.find_vma_exact(s) {
-                if let Some(v) = map.get_vma_mut(j) {
-                    v.mempolicy = new;
-                }
-                map.merge_adjacent(j);
+            if map.set_policy(s, new) {
+                map.merge_adjacent(s);
             }
         }
         addr = e;
@@ -1032,7 +1030,7 @@ mod tests {
         let bind = mpol_set_nodemask(mpol_new(MPOL_BIND, 0, 1).unwrap().unwrap(), 1, 1).unwrap();
         let spans = |m: &VmaMap| -> alloc::vec::Vec<(u64, u64, bool)> {
             m.iter()
-                .map(|v| (v.start, v.end, v.mempolicy.is_some()))
+                .map(|v| (v.start(), v.end(), v.mempolicy().is_some()))
                 .collect()
         };
         mbind_vmas(&mut m, 0x11000, 0x13000, Some(bind)).unwrap();

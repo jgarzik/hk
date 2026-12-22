@@ -729,8 +729,8 @@ macro_rules! named_cache {
     }};
 }
 
-/// VMAs (`Box<Vma>`; Linux vm_area_cachep)
-pub static VMA_CACHE: KmemCache = named_cache!("vm_area_struct", box_of::<crate::mm::Vma>());
+/// VMAs (`Arc<Vma>`; Linux vm_area_cachep)
+pub static VMA_CACHE: KmemCache = named_cache!("vm_area_struct", arc_of::<crate::mm::Vma>());
 /// Dentries (`DentryRef`; Linux dentry_cache)
 pub static DENTRY_CACHE: KmemCache = named_cache!("dentry", box_of::<crate::fs::dentry::Dentry>());
 /// Inodes (`InodeRef`; Linux inode_cache)
@@ -1204,7 +1204,7 @@ pub mod tests {
 
     #[test]
     fn named_caches_take_their_exact_layout() {
-        let (s, a) = box_of::<crate::mm::Vma>();
+        let (s, a) = arc_of::<crate::mm::Vma>();
         assert!(core::ptr::eq(cache_for(s, a).unwrap(), &VMA_CACHE));
         let (s, a) = box_of::<crate::fs::dentry::Dentry>();
         assert!(core::ptr::eq(cache_for(s, a).unwrap(), &DENTRY_CACHE));

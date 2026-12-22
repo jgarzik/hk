@@ -214,9 +214,9 @@ fn write_page(
             mm,
             t,
             addr,
-            vma.anon_vma.clone(),
+            vma.anon_vma().cloned(),
             vma.index_of(addr),
-            vma.prot,
+            vma.prot(),
         )
         .map_err(|_| KernelError::OutOfMemory)?;
     }

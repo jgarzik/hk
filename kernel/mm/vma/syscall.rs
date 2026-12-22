@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::fs::{File, FileRef};
@@ -174,7 +175,7 @@ pub fn do_mmap(
         .ok_or(KernelError::OutOfMemory)?;
 
     // Declared before `mm_guard` so replaced VMAs drop after unlocking.
-    let mut replaced = Vec::new();
+    let mut replaced: Vec<Arc<Vma>> = Vec::new();
     let mut mm_guard = mm.mmap_write_killable()?;
     if !mm_guard.may_map() {
         return Err(KernelError::OutOfMemory);
@@ -211,21 +212,20 @@ pub fn do_mmap(
     };
 
     let _writable = WritableHold::new(&vma)?;
-    if let Some(f) = vma.file.clone() {
-        vma.vm_ops = f.f_op.mmap_hold(&f, length)?;
+    if let Some(f) = vma.file().cloned() {
+        vma.set_vm_ops(f.f_op.mmap_hold(&f, length)?);
     }
 
     let should_populate = mmap_apply_lock_flags(&mut mm_guard, &mut vma, length, flags)?;
-    let idx = mm_guard.insert_vma(vma);
+    let start = mm_guard.insert_vma(vma);
     mm_guard.add_total_vm(length / PAGE_SIZE);
 
     if driver {
-        if let (Some(mm), Some(v)) = (crate::mm::current_mm(), mm_guard.get_vma(idx)) {
-            let v = v.clone();
-            let _ = super::fault::insert_driver_pages(&mm, &mm_guard, &v);
+        if let (Some(mm), Some(v)) = (crate::mm::current_mm(), mm_guard.find_vma_exact(start)) {
+            let _ = super::fault::insert_driver_pages(&mm, &mm_guard, v);
         }
     } else {
-        mm_guard.merge_adjacent(idx);
+        mm_guard.merge_adjacent(start);
     }
 
     drop(mm_guard);
@@ -298,7 +298,7 @@ fn mmap_choose_addr(
     addr: u64,
     length: u64,
     fixed: MapFixed,
-    replaced: &mut Vec<Vma>,
+    replaced: &mut Vec<Arc<Vma>>,
 ) -> KernelResult<u64> {
     let map_addr = match fixed {
         MapFixed::Fixed | MapFixed::NoReplace => {
@@ -327,12 +327,12 @@ fn mmap_choose_addr(
                 aligned
             } else {
                 mm_guard
-                    .find_free_area(length)
+                    .find_free_region(length)
                     .ok_or(KernelError::OutOfMemory)?
             }
         }
         MapFixed::None => mm_guard
-            .find_free_area(length)
+            .find_free_region(length)
             .ok_or(KernelError::OutOfMemory)?,
     };
 
@@ -360,13 +360,13 @@ fn mmap_apply_lock_flags(
         if !memlock_ok(mm_guard, length) {
             return Err(KernelError::WouldBlock);
         }
-        vma.flags |= VmFlags::LOCKED;
+        vma.add_flags_unlinked(VmFlags::LOCKED);
         mm_guard.add_locked_vm(pages);
     } else if !def_flags.is_empty() {
         if !memlock_ok(mm_guard, length) {
             return Err(KernelError::WouldBlock);
         }
-        vma.flags |= def_flags;
+        vma.add_flags_unlinked(def_flags);
         mm_guard.add_locked_vm(pages);
     }
 
@@ -421,7 +421,7 @@ pub(crate) fn munmap_locked(
     owner: &crate::mm::Mm,
     start: u64,
     end: u64,
-) -> Vec<Vma> {
+) -> Vec<Arc<Vma>> {
     let removed = mm.remove_range(start, end);
     for vma in &removed {
         let pages = vma.size() / PAGE_SIZE;
@@ -435,7 +435,8 @@ pub(crate) fn munmap_locked(
     let mut tlb = crate::mm::pgtable::gather::Gather::new(owner);
     let t = crate::mm::pgtable::PgTables::new(owner, mm);
     for vma in &removed {
-        super::memory::zap_range(&mut tlb, t, vma.start.max(start), vma.end.min(end));
+        let (vs, ve) = vma.range();
+        super::memory::zap_range(&mut tlb, t, vs.max(start), ve.min(end));
     }
     super::memory::free_pgtables(mm, &mut tlb, start, end);
     drop(tlb);
@@ -503,11 +504,11 @@ fn brk_fits(mm: &crate::mm::VmaMap, old: u64, new: u64) -> bool {
     if new <= old || crate::mm::check_fixed(old, new - old).is_err() {
         return false;
     }
-    if let Some(next) = mm.next_vma(old).and_then(|i| mm.get_vma(i)) {
+    if let Some(next) = mm.next_vma(old) {
         let gap = if next.is_growsdown() {
-            next.start.saturating_sub(crate::mm::STACK_GUARD_GAP)
+            next.start().saturating_sub(crate::mm::STACK_GUARD_GAP)
         } else {
-            next.start
+            next.start()
         };
         if new + PAGE_SIZE > gap {
             return false;
@@ -522,10 +523,11 @@ fn brk_fits(mm: &crate::mm::VmaMap, old: u64, new: u64) -> bool {
 /// new one is made (merged with its neighbours); pages come on demand.
 /// ENOMEM
 fn brk_grow(mm: &mut crate::mm::VmaMap, old: u64, new: u64) -> Result<(), KernelError> {
-    match mm.find_vma_index(old - 1) {
-        Some(i) if mm.get_vma(i).is_some_and(|v| v.end == old && is_heap(v)) => {
-            mm.set_end(i, new);
-            mm.merge_adjacent(i);
+    match mm.find_vma(old - 1) {
+        Some(v) if v.end() == old && is_heap(v) => {
+            let start = v.start();
+            mm.set_end(start, new);
+            mm.merge_adjacent(start);
         }
         _ => {
             let heap = Vma::new_anon(
@@ -535,8 +537,8 @@ fn brk_grow(mm: &mut crate::mm::VmaMap, old: u64, new: u64) -> Result<(), Kernel
                 VmFlags::ANONYMOUS,
                 AnonVma::new()?,
             );
-            let i = mm.insert_vma(heap);
-            mm.merge_adjacent(i);
+            let start = mm.insert_vma(heap);
+            mm.merge_adjacent(start);
         }
     }
     mm.add_total_vm((new - old) / PAGE_SIZE);
@@ -547,7 +549,7 @@ fn brk_grow(mm: &mut crate::mm::VmaMap, old: u64, new: u64) -> Result<(), Kernel
 /// or shared object behind it, and no memory policy (Linux
 /// do_brk_flags: !vma_policy(vma))
 fn is_heap(v: &Vma) -> bool {
-    v.file.is_none() && v.shm.is_none() && v.is_private() && v.mempolicy.is_none()
+    v.file().is_none() && v.shm().is_none() && v.is_private() && v.mempolicy().is_none()
 }
 
 // ============================================================================
@@ -615,18 +617,19 @@ fn populate_vma(
     end: u64,
 ) -> Option<(u64, u64, Option<super::fault::Access>)> {
     use super::fault::Access;
-    let v = mm.next_vma(addr).and_then(|i| mm.get_vma(i))?;
-    if v.start >= end {
+    let v = mm.next_vma(addr)?;
+    let (vs, ve) = v.range();
+    if vs >= end {
         return None;
     }
-    let access = if v.prot.is_empty() {
+    let access = if v.prot().is_empty() {
         None
     } else if v.is_writable() && !v.is_shared() {
         Some(Access::Write)
     } else {
         Some(Access::Read)
     };
-    Some((v.start, v.end, access))
+    Some((vs, ve, access))
 }
 
 /// Fault in [from, to) of one VMA, stopping at the first page that
@@ -754,9 +757,12 @@ fn memlock_room(mm: &crate::mm::VmaMap, start: u64, len: u64) -> bool {
 /// count_mm_mlocked_page_nr)
 fn locked_in(mm: &crate::mm::VmaMap, start: u64, len: u64) -> u64 {
     let end = start.saturating_add(len);
-    mm.iter()
-        .filter(|v| v.is_locked() && v.end > start && v.start < end)
-        .map(|v| (v.end.min(end) - v.start.max(start)) / PAGE_SIZE)
+    mm.vmas_in_range(start, end)
+        .filter(|v| v.is_locked())
+        .map(|v| {
+            let (vs, ve) = v.range();
+            (ve.min(end) - vs.max(start)) / PAGE_SIZE
+        })
         .sum()
 }
 
@@ -776,26 +782,27 @@ fn mlock_vmas(
     }
     let mut addr = start;
     while addr < end {
-        let i = mm.find_vma_index(addr).ok_or(KernelError::OutOfMemory)?;
-        let e = mm.get_vma(i).map_or(end, |v| v.end.min(end));
-        mlock_fixup(mm, i, addr, e, vm_flags)?;
+        let v = mm.find_vma(addr).ok_or(KernelError::OutOfMemory)?;
+        let (vma_start, vma_end) = v.range();
+        let e = vma_end.min(end);
+        mlock_fixup(mm, vma_start, addr, e, vm_flags)?;
         addr = e;
     }
     Ok(())
 }
 
-/// [start, end) of the VMA at `idx` takes the lock flags `vm_flags`
-/// (Linux mlock_fixup): split off at the range edges, locked_vm
+/// [start, end) of the VMA starting at `vma_start` takes the lock flags
+/// `vm_flags` (Linux mlock_fixup): split off at the range edges, locked_vm
 /// counted, and merged with its neighbours. No change: no split. A
 /// split at vm.max_map_count is ENOMEM (Linux vma_modify_flags).
 fn mlock_fixup(
     mm: &mut crate::mm::VmaMap,
-    idx: usize,
+    vma_start: u64,
     start: u64,
     end: u64,
     vm_flags: VmFlags,
 ) -> Result<(), KernelError> {
-    let Some(old) = mm.get_vma(idx).map(|v| v.flags) else {
+    let Some(old) = mm.find_vma_exact(vma_start).map(Vma::flags) else {
         return Ok(());
     };
     let new = (old - VmFlags::LOCKED_MASK) | vm_flags;
@@ -804,17 +811,16 @@ fn mlock_fixup(
     }
     mm.split_at_checked(start)?;
     mm.split_at_checked(end)?;
-    let Some(i) = mm.find_vma_exact(start) else {
+    if !mm.set_flags(start, new) {
         return Ok(());
-    };
-    mm.set_flags(i, new);
+    }
     let pages = (end - start) / PAGE_SIZE;
     match (old.contains(VmFlags::LOCKED), new.contains(VmFlags::LOCKED)) {
         (false, true) => mm.add_locked_vm(pages),
         (true, false) => mm.sub_locked_vm(pages),
         _ => {}
     }
-    mm.merge_adjacent(i);
+    mm.merge_adjacent(start);
     Ok(())
 }
 
@@ -895,7 +901,7 @@ pub fn sys_mlockall(flags: i32) -> KernelResult<()> {
         let mut pages_to_add: u64 = 0;
         for vma in mm_guard.iter() {
             // Calculate pages
-            let pages = (vma.end - vma.start) / PAGE_SIZE;
+            let pages = vma.size() / PAGE_SIZE;
 
             // Only count if not already locked
             if !vma.is_locked() {
@@ -920,9 +926,10 @@ pub fn sys_mlockall(flags: i32) -> KernelResult<()> {
         mm_guard.update_all_vma_flags(|vma| {
             // Collect range for population if not ONFAULT
             if !vm_flags.contains(VmFlags::LOCKONFAULT) {
-                ranges_to_populate.push((vma.start, vma.end - vma.start));
+                let (vs, ve) = vma.range();
+                ranges_to_populate.push((vs, ve - vs));
             }
-            (vma.flags - VmFlags::LOCKED_MASK) | vm_flags
+            (vma.flags() - VmFlags::LOCKED_MASK) | vm_flags
         });
 
         // Update locked_vm counter after iteration
@@ -957,7 +964,7 @@ pub fn sys_munlockall() -> KernelResult<()> {
     mm_guard.set_def_flags(VmFlags::empty());
 
     // Clear VM_LOCKED on all VMAs
-    mm_guard.update_all_vma_flags(|vma| vma.flags - VmFlags::LOCKED_MASK);
+    mm_guard.update_all_vma_flags(|vma| vma.flags() - VmFlags::LOCKED_MASK);
 
     // Reset locked_vm counter
     mm_guard.reset_locked_vm();
@@ -1048,16 +1055,16 @@ fn mprotect_start(
 ) -> Result<u64, KernelError> {
     let vma = mm
         .next_vma(addr)
-        .and_then(|i| mm.get_vma(i))
-        .filter(|v| v.start < end)
+        .filter(|v| v.start() < end)
         .ok_or(KernelError::OutOfMemory)?;
+    let vs = vma.start();
     if grows == MprotectGrow::Down {
         if !vma.is_growsdown() {
             return Err(KernelError::InvalidArgument);
         }
-        return Ok(vma.start);
+        return Ok(vs);
     }
-    if vma.start > addr {
+    if vs > addr {
         return Err(KernelError::OutOfMemory);
     }
     if grows == MprotectGrow::Up {
@@ -1070,9 +1077,15 @@ fn mprotect_start(
 /// first hole, or `end`. What mprotect may change, so the 2MB pages
 /// split ahead of it lie in VMAs (never past TASK_SIZE).
 fn mapped_end(mm: &crate::mm::VmaMap, start: u64, end: u64) -> u64 {
+    let mut cur = mm.cursor(start);
     let mut at = start;
-    while let Some(v) = mm.find_vma(at).filter(|_| at < end) {
-        at = v.end;
+    while let Some(v) = cur.get() {
+        let (vs, ve) = v.range();
+        if at >= end || vs > at {
+            break;
+        }
+        at = ve;
+        cur.move_next();
     }
     at.min(end)
 }
@@ -1081,16 +1094,17 @@ fn mapped_end(mm: &crate::mm::VmaMap, start: u64, end: u64) -> u64 {
 /// of its file, decided at mmap; no write to a SHM_RDONLY attachment):
 /// EACCES otherwise
 fn prot_allowed(vma: &Vma, prot: Prot) -> Result<(), KernelError> {
-    if let Some(f) = &vma.file {
-        file_prot_ok(f, prot - vma.prot, vma.is_shared())?;
+    if let Some(f) = vma.file() {
+        file_prot_ok(f, prot - vma.prot(), vma.is_shared())?;
     }
-    if prot.contains(Prot::EXEC) && vma.flags.contains(VmFlags::NOMAYEXEC) {
+    let flags = vma.flags();
+    if prot.contains(Prot::EXEC) && flags.contains(VmFlags::NOMAYEXEC) {
         return Err(KernelError::PermissionDenied);
     }
-    if prot.contains(Prot::WRITE) && vma.shm.as_ref().is_some_and(|a| a.rdonly()) {
+    if prot.contains(Prot::WRITE) && vma.shm().is_some_and(|a| a.rdonly()) {
         return Err(KernelError::PermissionDenied);
     }
-    if prot.contains(Prot::WRITE) && vma.flags.contains(VmFlags::NOMAYWRITE) {
+    if prot.contains(Prot::WRITE) && flags.contains(VmFlags::NOMAYWRITE) {
         return Err(KernelError::PermissionDenied);
     }
     Ok(())
@@ -1109,17 +1123,17 @@ fn mprotect_vmas(
     end: u64,
     prot: Prot,
 ) -> Result<(), KernelError> {
-    let mut modified: Vec<usize> = Vec::new();
+    let mut modified: Vec<u64> = Vec::new();
     let mut addr = start;
     let mut r = Ok(());
     while addr < end {
-        let Some(idx) = mm.find_vma_index(addr) else {
+        let Some(vma_start) = mm.find_vma(addr).map(Vma::start) else {
             r = Err(KernelError::OutOfMemory);
             break;
         };
-        match mprotect_fixup(mm, owner, idx, addr, end, prot) {
-            Ok((i, e)) => {
-                modified.push(i);
+        match mprotect_fixup(mm, owner, vma_start, addr, end, prot) {
+            Ok((s, e)) => {
+                modified.push(s);
                 addr = e;
             }
             Err(e) => {
@@ -1129,42 +1143,48 @@ fn mprotect_vmas(
         }
     }
     // Merging keeps each page's protection: VMAs and PTEs still agree
-    for &i in modified.iter().rev() {
-        mm.merge_adjacent(i);
+    for &s in modified.iter().rev() {
+        mm.merge_adjacent(s);
     }
     r
 }
 
-/// The part of VMA `idx` from `addr` (inside it) to `end` takes `prot`:
-/// split off, its PTEs rewritten. Returns its index and end.
+/// The part of the VMA starting at `vma_start` from `addr` (inside it) to
+/// `end` takes `prot`: split off, its protection updated via `VmaMap::set_prot`
+/// (immediately visible to rmap through `Vma.core`), and its PTEs rewritten.
+/// Returns its `(start, end)`.
 fn mprotect_fixup(
     mm: &mut crate::mm::VmaMap,
     owner: &crate::mm::Mm,
-    mut idx: usize,
+    mut vma_start: u64,
     addr: u64,
     end: u64,
     prot: Prot,
-) -> Result<(usize, u64), KernelError> {
-    let vma = mm.get_vma(idx).ok_or(KernelError::OutOfMemory)?;
+) -> Result<(u64, u64), KernelError> {
+    let vma = mm
+        .find_vma_exact(vma_start)
+        .ok_or(KernelError::OutOfMemory)?;
     prot_allowed(vma, prot)?;
-    if addr > vma.start {
-        idx = mm.split_checked(idx, addr)?;
+    if addr > vma_start {
+        vma_start = mm.split_checked(vma_start, addr)?;
     }
-    if mm.get_vma(idx).is_some_and(|v| end < v.end) {
-        mm.split_checked(idx, end)?;
+    if mm.find_vma_exact(vma_start).is_some_and(|v| end < v.end()) {
+        mm.split_checked(vma_start, end)?;
     }
-    let vma = mm.get_vma_mut(idx).ok_or(KernelError::OutOfMemory)?;
-    vma.prot = prot;
+    mm.set_prot(vma_start, prot);
+    let vma = mm
+        .find_vma_exact(vma_start)
+        .ok_or(KernelError::OutOfMemory)?;
     use super::mprotect::WriteUpgrade;
     let up = match (vma.is_shared(), vma.wants_writenotify()) {
         (true, false) => WriteUpgrade::Shared,
         (true, true) => WriteUpgrade::Dirty,
         (false, _) => WriteUpgrade::Private,
     };
-    let (s, e) = (vma.start, vma.end);
+    let (s, e) = vma.range();
     let t = crate::mm::pgtable::PgTables::new(owner, mm);
     super::mprotect::change_protection(owner, t, s, e, prot, up);
-    Ok((idx, e))
+    Ok((s, e))
 }
 
 // ============================================================================
@@ -1209,12 +1229,10 @@ fn msync_vmas(mm: &crate::mm::Mm, mut start: u64, end: u64, flags: i32) -> Resul
     while start < end {
         let file = {
             let map = mm.mmap_read();
-            let vma = map
-                .next_vma(start)
-                .and_then(|i| map.get_vma(i))
-                .ok_or(KernelError::OutOfMemory)?;
-            if start < vma.start {
-                if flags == MS_ASYNC || vma.start >= end {
+            let vma = map.next_vma(start).ok_or(KernelError::OutOfMemory)?;
+            let (vs, ve) = vma.range();
+            if start < vs {
+                if flags == MS_ASYNC || vs >= end {
                     return Err(KernelError::OutOfMemory);
                 }
                 unmapped = true;
@@ -1225,12 +1243,12 @@ fn msync_vmas(mm: &crate::mm::Mm, mut start: u64, end: u64, flags: i32) -> Resul
             // The file bytes [fstart, fend] behind [start, min(end,
             // vm_end)), start past a hole moved to vm_start (Linux
             // linear_page_index)
-            let s = start.max(vma.start);
-            let fstart = vma.offset + (s - vma.start);
-            let fend = fstart + (end.min(vma.end) - s) - 1;
-            start = vma.end;
-            vma.file
-                .clone()
+            let s = start.max(vs);
+            let fstart = vma.offset() + (s - vs);
+            let fend = fstart + (end.min(ve) - s) - 1;
+            start = ve;
+            vma.file()
+                .cloned()
                 .filter(|_| flags & MS_SYNC != 0 && vma.is_shared())
                 .map(|f| (f, fstart, fend))
         };
@@ -1277,20 +1295,16 @@ pub fn sys_mremap(
         .ok_or(KernelError::BadAddress)?;
 
     // Declared before `mm_guard` so unmapped VMAs drop after unlocking.
-    let mut gone: Vec<Vma> = Vec::new();
+    let mut gone: Vec<Arc<Vma>> = Vec::new();
     let mut mm_guard = mm.mmap_write_killable()?;
 
-    let vma_idx = mm_guard
-        .find_vma_index(old_addr)
-        .ok_or(KernelError::BadAddress)?;
+    let vma = mm_guard.find_vma(old_addr).ok_or(KernelError::BadAddress)?;
+    let (vma_start, vma_end) = vma.range();
     let kept = old_addr + p.old_len.min(p.new_len);
-    let vma_end = match mm_guard.get_vma(vma_idx) {
-        Some(v) if v.end >= kept => v.end,
-        _ => return Err(KernelError::BadAddress),
-    };
-    let dontexpand = mm_guard
-        .get_vma(vma_idx)
-        .is_some_and(|v| v.flags.contains(VmFlags::DONTEXPAND));
+    if vma_end < kept {
+        return Err(KernelError::BadAddress);
+    }
+    let dontexpand = vma.flags().contains(VmFlags::DONTEXPAND);
     if dontexpand && p.dontunmap {
         return Err(KernelError::InvalidArgument);
     }
@@ -1315,13 +1329,13 @@ pub fn sys_mremap(
         }
     }
 
-    let populate = mremap_check_limits(&mm_guard, vma_idx, old_len, p.new_len, p.dontunmap)?;
+    let populate = mremap_check_limits(&mm_guard, vma_start, old_len, p.new_len, p.dontunmap)?;
     if p.new_len > old_len {
         let new_end = old_addr.checked_add(p.new_len);
         if !moves
             && vma_end == old_addr + old_len
             && let Some(new_end) = new_end.filter(|&e| e <= crate::mm::TASK_SIZE)
-            && mm_guard.try_expand_vma(vma_idx, new_end)
+            && mm_guard.try_expand_vma(vma_start, new_end)
         {
             #[cfg(feature = "mmcheck")]
             crate::mm::check::verify(&mm, &mm_guard, "mremap expand");
@@ -1420,7 +1434,7 @@ fn validate_mremap_args(
 /// grown pages must be populated after releasing `mmap_lock`.
 fn mremap_check_limits(
     mm_guard: &crate::mm::VmaMap,
-    vma_idx: usize,
+    vma_start: u64,
     old_len: u64,
     new_len: u64,
     dontunmap: bool,
@@ -1435,11 +1449,11 @@ fn mremap_check_limits(
     if charge > 0 && limit != crate::task::rlimit::RLIM_INFINITY && total > limit {
         return Err(KernelError::OutOfMemory);
     }
-    let locked = mm_guard.get_vma(vma_idx).is_some_and(|v| v.is_locked());
-    let populate = locked
-        && mm_guard
-            .get_vma(vma_idx)
-            .is_some_and(|v| !v.flags.contains(VmFlags::LOCKONFAULT));
+    let flags = mm_guard
+        .find_vma_exact(vma_start)
+        .map_or(VmFlags::empty(), Vma::flags);
+    let locked = flags.contains(VmFlags::LOCKED);
+    let populate = locked && !flags.contains(VmFlags::LOCKONFAULT);
     if locked && new_len > old_len && !memlock_ok(mm_guard, new_len - old_len) {
         return Err(KernelError::WouldBlock);
     }
@@ -1453,7 +1467,7 @@ fn mremap_move_range(
     (new_addr, new_len): (u64, u64),
     fixed: bool,
     dontunmap: bool,
-    gone: &mut Vec<Vma>,
+    gone: &mut Vec<Arc<Vma>>,
 ) -> KernelResult<u64> {
     if mm_guard.map_count() + 3
         >= crate::mm::MAX_MAP_COUNT.load(core::sync::atomic::Ordering::Relaxed)
@@ -1465,7 +1479,7 @@ fn mremap_move_range(
         new_addr
     } else {
         mm_guard
-            .find_free_area(new_len)
+            .find_free_region(new_len)
             .ok_or(KernelError::OutOfMemory)?
     };
     move_mapping(mm_guard, mm, from, (target, new_len), dontunmap, gone)?;
@@ -1492,26 +1506,28 @@ fn memlock_ok(mm: &crate::mm::VmaMap, bytes: u64) -> bool {
 
 /// The VMA starting at `old_addr` after mremap moved it: kept (now
 /// empty) with MREMAP_DONTUNMAP, else removed into `gone`
-fn move_vma_out(mm: &mut crate::mm::VmaMap, old_addr: u64, dontunmap: bool, gone: &mut Vec<Vma>) {
-    let Some(idx) = mm.find_vma_exact(old_addr) else {
-        return;
-    };
+fn move_vma_out(
+    mm: &mut crate::mm::VmaMap,
+    old_addr: u64,
+    dontunmap: bool,
+    gone: &mut Vec<Arc<Vma>>,
+) {
     if dontunmap {
         // Kept with its backing (Linux): anonymous memory refaults zero
         // pages, a file or shared object its own pages; no longer locked
         // (dontunmap_complete)
-        let Some(vma) = mm.get_vma(idx) else {
+        let Some(vma) = mm.find_vma_exact(old_addr) else {
             return;
         };
         let locked = vma.is_locked();
         let pages = vma.size() / PAGE_SIZE;
-        let flags = vma.flags - VmFlags::LOCKED_MASK;
-        mm.set_flags(idx, flags);
+        let flags = vma.flags() - VmFlags::LOCKED_MASK;
+        mm.set_flags(old_addr, flags);
         if locked {
             mm.sub_locked_vm(pages);
         }
     } else {
-        gone.extend(mm.remove_vma(idx));
+        gone.extend(mm.remove_vma(old_addr));
     }
 }
 
@@ -1529,7 +1545,7 @@ fn move_mapping(
     from: (u64, u64),
     to: (u64, u64),
     dontunmap: bool,
-    gone: &mut Vec<Vma>,
+    gone: &mut Vec<Arc<Vma>>,
 ) -> Result<(), KernelError> {
     let ((old_addr, old_len), (new_addr, new_len)) = (from, to);
     let t = crate::mm::pgtable::PgTables::new(owner, mm);
@@ -1537,25 +1553,18 @@ fn move_mapping(
     super::mremap::move_prep(owner, t, old_addr, new_addr, old_len, &mut alloc)?;
     // The file's own say on the move (Linux vm_ops->mremap: AIO's ring
     // takes its new address as the context id), before anything moves
-    if let Some(f) = mm
-        .find_vma_index(old_addr)
-        .and_then(|i| mm.get_vma(i))
-        .and_then(|v| v.file.clone())
-    {
+    if let Some(f) = mm.find_vma(old_addr).and_then(|v| v.file().cloned()) {
         f.f_op.mremap(&f, owner, new_addr, new_len)?;
     }
     mm.split_at(old_addr);
     mm.split_at(old_addr + old_len);
-    let mut new_vma = mm
+    let new_vma = mm
         .find_vma_exact(old_addr)
-        .and_then(|i| mm.get_vma(i))
         .ok_or(KernelError::BadAddress)?
-        .clone();
-    new_vma.start = new_addr;
-    new_vma.end = new_addr + new_len;
+        .clone_for_move(new_addr, new_addr + new_len);
     // The signal return page moved (Linux special_mapping_mremap ->
     // vdso_mremap)
-    if new_vma.flags.contains(VmFlags::SIGPAGE) {
+    if new_vma.flags().contains(VmFlags::SIGPAGE) {
         owner.set_sigpage(new_addr);
     }
     // The lock moves with the mapping (Linux: locked_vm charged to the
@@ -1564,7 +1573,7 @@ fn move_mapping(
         mm.add_locked_vm(new_len / PAGE_SIZE);
     }
     let inode = new_vma.inode();
-    let anon_vma = new_vma.anon_vma.clone();
+    let anon_vma = new_vma.anon_vma().cloned();
     // The copy is linked first and the old VMA retired only after the
     // entries moved, with rmap locks held across the move (Linux
     // move_vma: copy_vma, move_page_tables under take_rmap_locks, then
@@ -1579,9 +1588,7 @@ fn move_mapping(
         super::mremap::move_ptes(owner, t, old_addr, new_addr, old_len);
     }
     move_vma_out(mm, old_addr, dontunmap, gone);
-    if let Some(idx) = mm.find_vma_exact(new_addr) {
-        mm.merge_adjacent(idx);
-    }
+    mm.merge_adjacent(new_addr);
     if !dontunmap {
         // The old range's tables, now empty (Linux move_vma unmaps it)
         let mut tlb = crate::mm::pgtable::gather::Gather::new(owner);
@@ -1654,7 +1661,7 @@ fn mincore_chunk(
 ) -> Result<usize, KernelError> {
     let map = mm.mmap_read_killable()?;
     let vma = map.find_vma(addr).ok_or(KernelError::OutOfMemory)?;
-    let end = vma.end.min(addr + pages * PAGE_SIZE);
+    let end = vma.end().min(addr + pages * PAGE_SIZE);
     let n = ((end - addr) / PAGE_SIZE) as usize;
     let t = crate::mm::pgtable::PgTables::new(mm, &map);
     for (i, b) in buf[..n].iter_mut().enumerate() {

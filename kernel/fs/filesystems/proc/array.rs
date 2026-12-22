@@ -269,9 +269,10 @@ fn vm_stat(mm: &Mm, m: &VmaMap) -> VmStat {
     };
     let mut exec = 0;
     for vma in m.iter() {
-        let pages = vma.size() / PAGE;
+        let (vs, ve) = vma.range();
+        let pages = (ve - vs) / PAGE;
         let t = crate::mm::pgtable::PgTables::new(mm, m);
-        let (rss, swap) = crate::mm::vma::memory::count_ptes(t, vma.start, vma.end);
+        let (rss, swap) = crate::mm::vma::memory::count_ptes(t, vs, ve);
         v.total += pages;
         v.rss += rss;
         v.swap += swap;

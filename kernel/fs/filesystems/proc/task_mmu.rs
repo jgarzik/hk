@@ -42,7 +42,8 @@ pub(super) fn gen_smaps(m: &Mm) -> Result<Vec<u8>, KernelError> {
         show_kb(&mut out, "KernelPageSize", PAGE_SIZE)?;
         show_kb(&mut out, "MMUPageSize", PAGE_SIZE)?;
         s.show(&mut out, false)?;
-        let thp = v.is_thp_eligible() && can_use_huge_pages(v.start, v.end);
+        let (vs, ve) = v.range();
+        let thp = v.is_thp_eligible() && can_use_huge_pages(vs, ve);
         line(
             &mut out,
             format_args!("THPeligible:    {:8}\n", u8::from(thp)),
@@ -58,8 +59,9 @@ pub(super) fn gen_smaps_rollup(m: &Mm) -> Result<Vec<u8>, KernelError> {
     let map = m.mmap_read_killable()?;
     let (mut s, mut start, mut end) = (Stats::default(), None, 0);
     for v in map.iter() {
-        start.get_or_insert(v.start);
-        end = v.end;
+        let (vs, ve) = v.range();
+        start.get_or_insert(vs);
+        end = ve;
         s.add(&gather(m, &map, v));
     }
     let mut out = KVec::new();
@@ -123,7 +125,8 @@ impl Header {
 /// PATH_MAX
 fn show_map_vma(out: &mut KVec<u8>, map: &VmaMap, v: &Vma) -> Result<(), KernelError> {
     let (start_brk, brk) = (map.get_start_brk(), map.get_brk());
-    let name = match &v.file {
+    let (vs, ve) = v.range();
+    let name = match v.file() {
         Some(f) => {
             // seq_file_path(m, file, "\n"): a newline in a name cannot
             // start a forged line
@@ -135,30 +138,23 @@ fn show_map_vma(out: &mut KVec<u8>, map: &VmaMap, v: &Vma) -> Result<(), KernelE
             p
         }
         None if v.is_growsdown() => b"[stack]".to_vec(),
-        None if v.flags.contains(VmFlags::SIGPAGE) => b"[sigpage]".to_vec(),
-        None if v.start >= start_brk
-            && v.end <= brk.next_multiple_of(PAGE_SIZE)
-            && brk > start_brk =>
-        {
+        None if v.flags().contains(VmFlags::SIGPAGE) => b"[sigpage]".to_vec(),
+        None if vs >= start_brk && ve <= brk.next_multiple_of(PAGE_SIZE) && brk > start_brk => {
             b"[heap]".to_vec()
         }
         None => Vec::new(),
     };
     let bit = |b: bool, c: u8| if b { c } else { b'-' };
     Header {
-        range: (v.start, v.end),
+        range: (vs, ve),
         flags: [
             bit(v.is_readable(), b'r'),
             bit(v.is_writable(), b'w'),
             bit(v.is_executable(), b'x'),
             if v.is_shared() { b's' } else { b'p' },
         ],
-        offset: if v.file.is_some() { v.offset } else { 0 },
-        ino: v
-            .file
-            .as_ref()
-            .and_then(|f| f.get_inode())
-            .map_or(0, |i| i.ino),
+        offset: if v.file().is_some() { v.offset() } else { 0 },
+        ino: v.file().and_then(|f| f.get_inode()).map_or(0, |i| i.ino),
     }
     .show(out, &name)
 }
@@ -200,7 +196,8 @@ fn gather(m: &Mm, map: &VmaMap, v: &Vma) -> Stats {
         locked: v.is_locked(),
         ..Stats::default()
     };
-    let _ = walk_pte_range(PgTables::new(m, map), v.start, v.end, &mut s);
+    let (vs, ve) = v.range();
+    let _ = walk_pte_range(PgTables::new(m, map), vs, ve, &mut s);
     s
 }
 
@@ -353,18 +350,18 @@ impl PteWalk for Stats {
 /// The VmFlags line (Linux show_smap_vma_flags): two letters for each
 /// flag, in the order of Linux's bits
 fn show_vma_flags(out: &mut KVec<u8>, v: &Vma) -> Result<(), KernelError> {
-    let f = |bit: VmFlags| v.flags.contains(bit);
+    let flags = v.flags();
+    let f = |bit: VmFlags| flags.contains(bit);
     let shared = v.is_shared();
     // A shared mapping of a file not open for writing never becomes
     // writable (mprotect refuses it)
-    let may_write = if shared && v.file.is_some() {
+    let may_write = if shared && v.file().is_some() {
         v.shared_maywrite()
     } else {
         !f(VmFlags::NOMAYWRITE)
     };
     let shmem = v
-        .file
-        .as_ref()
+        .file()
         .and_then(|x| x.get_inode())
         .is_some_and(|i| i.i_mapping().has_flag(AS_SHMEM));
     let account = (!shared && v.is_writable()) || (shared && shmem);

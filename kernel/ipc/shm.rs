@@ -384,7 +384,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
             return Err(KernelError::OutOfMemory);
         }
         let free = mm_guard
-            .find_free_area(size)
+            .find_free_region(size)
             .ok_or(KernelError::OutOfMemory)?;
         let att = ShmAttach::attach_live(shm_obj, shmflg & SHM_RDONLY != 0).ok_or(einval)?;
         (free, att)
@@ -429,8 +429,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         Prot::READ | Prot::WRITE
     };
     // A mapping of the segment's file (Linux shm_mmap)
-    let mut vma = Vma::new_file(addr, addr + size, prot, VmFlags::SHARED, file, 0);
-    vma.shm = Some(attach);
+    let vma = Vma::new_file(addr, addr + size, prot, VmFlags::SHARED, file, 0).with_shm(attach);
     mm_guard.insert_vma(vma);
     mm_guard.add_total_vm(size / PAGE_SIZE as u64);
     drop(mm_guard);
@@ -450,19 +449,18 @@ pub fn sys_shmdt(shmaddr: u64) -> KernelResult<()> {
         let mut map = mm
             .mmap_write_killable()
             .map_err(|_| KernelError::Interrupted)?;
-        let first = map.find_vma(shmaddr).ok_or(einval)?;
-        let att = first
-            .shm
-            .as_ref()
-            .filter(|_| first.start == shmaddr)
-            .ok_or(einval)?;
+        let mut cur = map.cursor_exact(shmaddr);
+        let first = cur.get().ok_or(einval)?;
+        let att = first.shm().ok_or(einval)?;
         let limit =
             shmaddr + (att.shm().segsz as u64).div_ceil(PAGE_SIZE as u64) * PAGE_SIZE as u64;
         // The contiguous VMAs of this attachment
-        let mut end = first.end;
+        let mut end = first.end();
         while end < limit {
-            match map.find_vma(end) {
-                Some(v) if v.shm.as_ref().is_some_and(|b| b.same(att)) => end = v.end,
+            match cur.move_next() {
+                Some(v) if v.start() == end && v.shm().is_some_and(|b| b.same(att)) => {
+                    end = v.end();
+                }
                 _ => break,
             }
         }

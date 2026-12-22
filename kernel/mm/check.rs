@@ -52,10 +52,11 @@ fn excess(entry: u64, prot: Prot) -> Option<&'static str> {
 pub fn verify(mm: &super::Mm, map: &VmaMap, op: &str) {
     let mut prev_end = 0;
     for v in map.iter() {
-        if v.start >= v.end || v.start < prev_end {
-            return fail(op, "empty or overlapping VMA", v.start, v.end);
+        let (vs, ve) = v.range();
+        if vs >= ve || vs < prev_end {
+            return fail(op, "empty or overlapping VMA", vs, ve);
         }
-        prev_end = v.end;
+        prev_end = ve;
     }
     // Leaves come in address order: one pass over the VMAs
     let mut c = Leaves {
@@ -74,12 +75,12 @@ struct Leaves<'a, I: Iterator<Item = &'a super::Vma>> {
 
 impl<'a, I: Iterator<Item = &'a super::Vma>> Leaves<'a, I> {
     fn leaf(&mut self, va: u64, entry: u64) {
-        while self.vmas.peek().is_some_and(|v| v.end <= va) {
+        while self.vmas.peek().is_some_and(|v| v.end() <= va) {
             self.vmas.next();
         }
         match self.vmas.peek() {
-            Some(v) if v.start <= va => {
-                if let Some(what) = excess(entry, v.prot) {
+            Some(v) if v.start() <= va => {
+                if let Some(what) = excess(entry, v.prot()) {
                     fail(self.op, what, va, entry);
                 }
             }

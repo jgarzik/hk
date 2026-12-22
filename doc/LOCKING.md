@@ -689,7 +689,10 @@ Address space: mmap_lock (sleeping RwSem; under i_rwsem: a write's user
     → AddressSpace.i_pages (spin leaf, Linux xa_lock; 3.2)]
     → AddressSpace.i_mmap (sleeping RwSem, Linux i_mmap_rwsem)
     → AnonVmaRoot.rwsem (sleeping RwSem, Linux anon_vma->rwsem)
-    → page_table_lock → PTE lock (spin) [→ MMLIST (spin leaf)]
+    → { Vma.core (spin leaf: mutable/rmap-visible VMA metadata; never
+        allocates, never sleeps, never nests with another Vma.core or
+        any other lock)
+      | page_table_lock → PTE lock (spin) [→ MMLIST (spin leaf)] }
     → SwapInfo.map (spin, Linux si->lock) | swap cache (IrqSpinlock,
       Linux i_pages; never nested with SwapInfo.map) | LRU add batch
       (IrqSpinlock, per CPU) | Lruvec.lock (IrqSpinlock, Linux lru_lock;
@@ -2140,21 +2143,39 @@ pub struct Zone {
   frame references). munmap / MAP_FIXED / brk shrink / shmdt
   zap pages under it (`munmap_locked`). `TASKLIST` is never held
   while taking an mm lock.
-- Reverse-map chains (`mm::anon_vma`, Linux `anon_vma->root->rwsem`):
-  Every fork hierarchy shares one `AnonVmaRoot` holding a sleeping `RwSem`
-  (thread context only, never under a spinlock); each `AnonVma` node's
-  `chain` vector is protected exclusively by its `root.rwsem`. `VmaMap`
-  updates all `AnonVma`s of a VMA (its `anon_vma_ancestors` plus leaf
-  `anon_vma`) under a single write lock on `root.rwsem` on every VMA
-  change (insert, fork, split, merge, grow, shrink, removal, mlock, exit),
-  always with the mm lock held for writing (`mm lock -> AnonVmaRoot.rwsem`).
-  The reverse map holds `root.rwsem` for reading across its page-table
-  accesses (scanning only the page's own `AnonVma` node): exit and munmap
-  unlink a VMA before freeing its tables, so a walk never reaches a freed
-  table. Under it: the page_table_lock and PTE locks, the TLB flush of a
-  changed entry, `FRAME_ALLOCATOR`; nothing under it takes an mm lock (a
-  walk names address spaces by the `Weak<Mm>` and table root in each
-  entry, never through the task table).
+- Reverse-map chains (`mm::anon_vma`, Linux `anon_vma->root->rwsem`) and
+  `Vma.core` (`Spinlock<VmaCore>`):
+  `VmaMap` stores disjoint VMAs in an ordered `BTreeMap<u64, Arc<Vma>>`
+  keyed by `vma.start()`. Each `Vma` keeps its mutable, rmap-visible
+  metadata (`start`, `end`, `pgoff`, `offset`, `prot`, `flags`,
+  `mempolicy`) inside a strict leaf `Spinlock<VmaCore>` (`Vma.core`),
+  which never allocates, never sleeps, and never acquires any other lock
+  (including another `Vma.core` or a PTE lock) while held. Every fork
+  hierarchy shares one `AnonVmaRoot` holding a sleeping `RwSem` (thread
+  context only, never under a spinlock); each `AnonVma` node's `chain`
+  vector is protected exclusively by its `root.rwsem`. Each `Avc` entry
+  holds a `Weak<Vma>` back-reference (preventing reference cycles
+  `Vma -> AnonVma -> Avc -> Vma`) alongside `Weak<Mm>` and `pgd`,
+  reading live `(start, end, pgoff, offset, prot, flags)` directly from
+  `Vma.core` via `Avc::snapshot()` rather than caching copied fields.
+  `VmaMap` links and unlinks a VMA across its `anon_vma_ancestors` plus
+  leaf `anon_vma` under a single write lock on `root.rwsem` on VMA
+  creation, fork, split, merge, removal, and exit (`mmap_lock ->
+  AnonVmaRoot.rwsem`); in-place updates (`mprotect`, `mlock`, `madvise`,
+  `mbind`, `brk`, `expand_downwards`) mutate `Vma.core` directly under
+  `mmap_lock` write without relinking, so rmap walkers always observe
+  live `prot`/`flags`/bounds with no stale `Avc` copies. Order:
+  `mmap_lock -> AddressSpace.i_mmap -> AnonVmaRoot.rwsem -> { Vma.core |
+  page_table_lock -> PTE lock }`. The reverse map holds `root.rwsem` for
+  reading across its page-table accesses (scanning only the page's own
+  `AnonVma` node), briefly locking `Vma.core` to take an `AvcSnapshot`
+  and releasing it before locking any PTE table. `VmaMap` always unlinks
+  a VMA under `root.rwsem` write before dropping its `Arc<Vma>` and
+  before freeing its tables, so a walk never reaches a freed table and
+  upgrading `Weak<Vma>` never drops the last strong reference under the
+  chain lock. Nothing under `root.rwsem` takes an mm lock (a walk names
+  address spaces by the `Weak<Mm>` and table root in each entry, never
+  through the task table).
 - Shared anonymous memory and SysV shm segments are files on the
   kernel's tmpfs (Linux shmem_zero_setup, shmem_kernel_file_setup):
   their pages are page-cache pages (Per-inode page cache), faulted and
@@ -2871,11 +2892,15 @@ buffer lock.)
   own, so truncate or eviction (dropping only the cache's) never frees
   a page a mapping still uses.
 - `AddressSpace.i_mmap` (the anon_vma chain type, a sleeping RwSem;
-  Linux i_mmap_rwsem): every VMA mapping the file, written by the VMA
-  changes (link/unlink/relink) under the mmap_lock held for writing
-  (mmap_lock -> i_mmap), read by truncate (`unmap_mapping_range`,
-  under i_rwsem, with no mmap_lock: the chain keeps each listed VMA's
-  page tables, since an unmap unlinks the VMA first) -> PTE lock.
+  Linux i_mmap_rwsem): every VMA mapping the file, updated on VMA
+  creation, split, merge, and removal (`link`/`unlink`) under the
+  mmap_lock held for writing (`mmap_lock -> i_mmap`), read by truncate
+  (`unmap_mapping_range`, under `i_rwsem`, with no `mmap_lock`: the
+  chain keeps each listed VMA's page tables, since an unmap unlinks the
+  VMA first) -> `{ Vma.core | PTE lock }`. Each `Avc` holds `Weak<Vma>`
+  and reads live `(start, end, offset, locked, exec)` from `Vma.core`,
+  so `mprotect` and `mlock` changes are immediately visible to reclaim
+  (`folio_referenced_file`, `try_to_unmap_file`) without relinking.
   mremap holds it for writing across the entry move (Linux
   take_rmap_locks). A file fault maps its page under the page lock and
   rechecks i_size there; truncate sets i_size, unmaps, removes the

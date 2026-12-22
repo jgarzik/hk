@@ -143,8 +143,8 @@ fn walk(
     let mut unmapped = false;
     loop {
         let mm = map.get();
-        let (vs, ve) = match mm.next_vma(addr).and_then(|i| mm.get_vma(i)) {
-            Some(v) => (v.start, v.end),
+        let (vs, ve) = match mm.next_vma(addr) {
+            Some(v) => v.range(),
             None => return Err(KernelError::OutOfMemory),
         };
         if addr < vs {
@@ -179,8 +179,8 @@ fn vma_advise(
     punch: &mut Vec<Punch>,
 ) -> Result<(), KernelError> {
     let mm = map.get();
-    let idx = mm.find_vma_index(start).ok_or(KernelError::OutOfMemory)?;
-    let vma = mm.get_vma(idx).ok_or(KernelError::OutOfMemory)?;
+    let vma = mm.find_vma(start).ok_or(KernelError::OutOfMemory)?;
+    let vma_start = vma.start();
     match advice {
         MADV_WILLNEED => Ok(()),
         MADV_COLD | MADV_PAGEOUT => {
@@ -196,7 +196,7 @@ fn vma_advise(
         _ => {
             let flags = new_flags(vma, advice)?;
             match map {
-                Map::W(mm) => update_flags(mm, idx, start, end, flags),
+                Map::W(mm) => update_flags(mm, vma_start, start, end, flags),
                 Map::R(_) => unreachable!("VMA change under a read hold"),
             }
         }
@@ -206,7 +206,7 @@ fn vma_advise(
 /// Private anonymous memory: no file, shared object or SysV segment
 /// behind it (Linux vma_is_anonymous)
 fn is_anon(vma: &Vma) -> bool {
-    vma.file.is_none() && vma.shm.is_none()
+    vma.file().is_none() && vma.shm().is_none()
 }
 
 /// MADV_COLD / MADV_PAGEOUT: refused on locked memory (Linux
@@ -223,7 +223,7 @@ fn lru_ok(vma: &Vma) -> Result<(), KernelError> {
 /// (`CAP_FOWNER`) or having write permission on it, preventing an unprivileged
 /// reader from forcing out another user's shared tmpfs/shm pages.
 fn can_do_file_pageout(vma: &Vma) -> bool {
-    let Some(file) = vma.file.as_ref() else {
+    let Some(file) = vma.file() else {
         return false;
     };
     let Some(inode) = file.get_inode() else {
@@ -242,7 +242,7 @@ fn can_do_file_pageout(vma: &Vma) -> bool {
 /// writes sleep), one table's worth at a time like Linux's per-PMD
 /// reclaim_pages. Without swap, PAGEOUT leaves anonymous memory alone.
 fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64, pageout: bool) {
-    let is_shmem = vma.file.as_ref().is_some_and(|f| {
+    let is_shmem = vma.file().is_some_and(|f| {
         f.get_inode()
             .is_some_and(|i| i.i_mapping().has_flag(crate::mm::cache::filemap::AS_SHMEM))
     });
@@ -252,7 +252,7 @@ fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64,
         return;
     }
     let shmem_ok = is_shmem && (!pageout || file_ok);
-    if (vma.anon_vma.is_none() && !shmem_ok)
+    if (!vma.has_anon_vma() && !shmem_ok)
         || (pageout && crate::mm::reclaim::swap::swapfile::swap_totals().0 == 0)
     {
         return;
@@ -377,19 +377,19 @@ fn dontneed(
 /// system after the mm lock is dropped (tmpfs unmaps it everywhere; a
 /// file system without hole punching, like ramfs, is EOPNOTSUPP).
 fn remove(vma: &Vma, start: u64, end: u64, punch: &mut Vec<Punch>) -> Result<(), KernelError> {
-    let Some(f) = vma.file.as_ref().filter(|_| !vma.is_locked()) else {
+    let Some(f) = vma.file().filter(|_| !vma.is_locked()) else {
         return Err(KernelError::InvalidArgument);
     };
-    if !vma.shared_maywrite() || vma.shm.as_ref().is_some_and(|a| a.rdonly()) {
+    if !vma.shared_maywrite() || vma.shm().is_some_and(|a| a.rdonly()) {
         return Err(KernelError::PermissionDenied);
     }
-    punch.push((f.clone(), vma.offset + start - vma.start, end - start));
+    punch.push((f.clone(), vma.offset() + start - vma.start(), end - start));
     Ok(())
 }
 
 /// The VMA flags `advice` asks for (Linux madvise_vma_behavior)
 fn new_flags(vma: &Vma, advice: i32) -> Result<VmFlags, KernelError> {
-    let f = vma.flags;
+    let f = vma.flags();
     Ok(match advice {
         MADV_NORMAL => f - (VmFlags::RAND_READ | VmFlags::SEQ_READ),
         MADV_RANDOM => (f - VmFlags::SEQ_READ) | VmFlags::RAND_READ,
@@ -403,7 +403,7 @@ fn new_flags(vma: &Vma, advice: i32) -> Result<VmFlags, KernelError> {
         MADV_HUGEPAGE => (f - VmFlags::NOHUGEPAGE) | VmFlags::HUGEPAGE,
         MADV_NOHUGEPAGE => (f - VmFlags::HUGEPAGE) | VmFlags::NOHUGEPAGE,
         // Only private anonymous memory can be wiped on fork
-        MADV_WIPEONFORK if vma.file.is_some() || vma.is_shared() => {
+        MADV_WIPEONFORK if vma.file().is_some() || vma.is_shared() => {
             return Err(KernelError::InvalidArgument);
         }
         MADV_WIPEONFORK => f | VmFlags::WIPEONFORK,
@@ -412,24 +412,28 @@ fn new_flags(vma: &Vma, advice: i32) -> Result<VmFlags, KernelError> {
     })
 }
 
-/// Give [start, end) of the VMA at `idx` the flags `flags` (Linux
-/// madvise_update_vma): nothing to do if they are its own, else it is
+/// Give [start, end) of the VMA starting at `vma_start` the flags `flags`
+/// (Linux madvise_update_vma): nothing to do if they are its own, else it is
 /// split at the range edges and the part merged with its neighbours
 fn update_flags(
     mm: &mut VmaMap,
-    idx: usize,
+    vma_start: u64,
     start: u64,
     end: u64,
     flags: VmFlags,
 ) -> Result<(), KernelError> {
-    if mm.get_vma(idx).is_some_and(|v| v.flags == flags) {
+    if mm
+        .find_vma_exact(vma_start)
+        .is_some_and(|v| v.flags() == flags)
+    {
         return Ok(());
     }
     mm.split_at_checked(start)?;
     mm.split_at_checked(end)?;
-    let idx = mm.find_vma_exact(start).ok_or(KernelError::WouldBlock)?;
-    mm.set_flags(idx, flags);
-    mm.merge_adjacent(idx);
+    if !mm.set_flags(start, flags) {
+        return Err(KernelError::WouldBlock);
+    }
+    mm.merge_adjacent(start);
     Ok(())
 }
 
@@ -462,8 +466,7 @@ mod tests {
         );
         let r = new_flags(&v, MADV_RANDOM).unwrap();
         assert!(r.contains(VmFlags::RAND_READ) && !r.contains(VmFlags::SEQ_READ));
-        let mut v2 = v.clone();
-        v2.flags = r;
+        let v2 = v.clone().with_flags(r);
         let s = new_flags(&v2, MADV_SEQUENTIAL).unwrap();
         assert!(s.contains(VmFlags::SEQ_READ) && !s.contains(VmFlags::RAND_READ));
         assert!(

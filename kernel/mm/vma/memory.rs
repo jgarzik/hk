@@ -270,9 +270,10 @@ pub fn copy_page_range(
         wp: false,
         spare: None,
     };
-    let mut from = vma.start;
+    let (vma_start, vma_end) = vma.range();
+    let mut from = vma_start;
     let r = loop {
-        match walk_pte_range(src, from, vma.end, &mut c) {
+        match walk_pte_range(src, from, vma_end, &mut c) {
             Ok(()) => break Ok(c.wp),
             // A pinned page needs a copy: allocate it with no lock but
             // the mm locks held (it may reclaim), and go on from there
@@ -390,8 +391,7 @@ fn copy_pinned(dp: &AtomicU64, sp: &AtomicU64, new: u64, addr: u64, vma: &Vma) {
     };
     paging::sync_page(new, paging::pte_exec(pte));
     if let Some(av) = vma
-        .anon_vma
-        .as_ref()
+        .anon_vma()
         .filter(|_| phys_to_page(crate::mm::PhysAddr::new(old)).is_some_and(|p| p.is_anon()))
     {
         super::rmap::page_add_anon_rmap(new, av, vma.index_of(addr));

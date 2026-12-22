@@ -324,20 +324,22 @@ pub fn unmap_mapping_range(m: &AddressSpace, from: u64) {
 /// `unmap_mapping_range` of the pages with index in [from, last]
 pub fn unmap_pages(m: &AddressSpace, from: u64, last: u64) {
     let chain = m.i_mmap.read();
-    for (avc, t) in chain.entries() {
-        let pages = (avc.end - avc.start) / PAGE_SIZE as u64;
-        if avc.pgoff + pages <= from || avc.pgoff > last {
+    for (avc, snap, t) in chain.entries() {
+        let pages = (snap.end - snap.start) / PAGE_SIZE as u64;
+        if snap.pgoff + pages <= from || snap.pgoff > last {
             continue;
         }
         let Some(mm) = avc.mm.upgrade() else {
             continue;
         };
         let page_addr = |i: u64| {
-            avc.start
-                .saturating_add(i.saturating_sub(avc.pgoff).saturating_mul(PAGE_SIZE as u64))
+            snap.start.saturating_add(
+                i.saturating_sub(snap.pgoff)
+                    .saturating_mul(PAGE_SIZE as u64),
+            )
         };
         let start = page_addr(from);
-        let end = page_addr(last.saturating_add(1)).min(avc.end);
+        let end = page_addr(last.saturating_add(1)).min(snap.end);
         let mut tlb = crate::mm::pgtable::gather::Gather::new(&mm);
         crate::mm::vma::memory::zap_range(&mut tlb, t, start, end);
     }
