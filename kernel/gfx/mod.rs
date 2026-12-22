@@ -29,14 +29,16 @@
 
 extern crate alloc;
 
+pub mod core;
 pub mod dumb;
 pub mod earlyfb;
 pub mod fb;
 pub mod fbcon;
 pub mod font;
 pub mod ioctl;
-pub mod mod_drm;
 pub mod mode;
+
+pub use self::core::{DrmConfig, DrmRegistration, ScanoutOps, SgRun, register_drm_device};
 
 use crate::base::{Class, ClassOps, ClassReg, DevNode, Device, DeviceInfo, device_create};
 use crate::fs::File;
@@ -45,11 +47,11 @@ use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::sync::RwSem;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
+use ::core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// DRM major device number (Linux convention)
 pub const GFX_MAJOR: u16 = 226;
@@ -285,7 +287,7 @@ impl CharDevice for GfxCharDevice {
             self.open_count.fetch_add(1, Ordering::AcqRel);
             handle.armed.store(true, Ordering::Release);
             installed = true;
-            handle as Arc<dyn core::any::Any + Send + Sync>
+            handle as Arc<dyn ::core::any::Any + Send + Sync>
         });
         if !installed {
             return Err(KernelError::Busy);
@@ -430,7 +432,7 @@ pub fn unregister_gfx_device(minor: u32) {
 fn register_simple_framebuffer_device(fb: &FramebufferInfo) {
     use crate::base::platform::{PlatformDevice, platform_device_register};
     use crate::fs::filesystems::kernfs;
-    use core::fmt::Write as _;
+    use ::core::fmt::Write as _;
 
     let Ok(dev) = platform_device_register(PlatformDevice {
         name: "simple-framebuffer",

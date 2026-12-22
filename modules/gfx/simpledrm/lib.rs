@@ -7,7 +7,7 @@
 //! `hk_ioremap_wc`, `hk_drm_register`).
 //!
 //! Userspace dumb buffers are RAM-backed shadow surfaces managed by
-//! `kernel/gfx/mod_drm.rs`; `SETCRTC` and `DIRTYFB` blit damaged rectangles
+//! `kernel/gfx/core.rs`; `SETCRTC` and `DIRTYFB` blit damaged rectangles
 //! into the write-combining firmware framebuffer with aligned volatile stores.
 
 #![cfg_attr(not(test), no_std)]
@@ -18,7 +18,7 @@ use hk_mod::dma::IoMem;
 use hk_mod::drm::format as drm_fmt;
 use hk_mod::drv_abi::HkBootFbInfo;
 
-/// Maximum framebuffer dimension accepted from firmware (matches `mod_drm.rs`).
+/// Maximum framebuffer dimension accepted from firmware (matches `gfx/core.rs`).
 pub const MAX_FB_DIM: u32 = 8192;
 
 /// Active scanout window inside a source dumb buffer.
@@ -41,7 +41,7 @@ pub struct BlitRect {
     pub height: u32,
 }
 
-/// Compute 4-byte-aligned dumb buffer row pitch matching `kernel/gfx/mod_drm.rs`.
+/// Compute 4-byte-aligned dumb buffer row pitch matching `kernel/gfx/core.rs`.
 pub const fn dumb_pitch(width: u32, bpp: u32) -> Option<u32> {
     let Some(raw) = width.checked_mul(bpp) else {
         return None;
@@ -251,7 +251,7 @@ mod ko {
                 let Some(base) = NonNull::new(phys_to_virt(entry.addr)) else {
                     return EINVAL;
                 };
-                // SAFETY: `ModDrmDev` keeps the `SharedRegion` backing frames
+                // SAFETY: `DrmCore` keeps the `SharedRegion` backing frames
                 // pinned until after `destroy_resource(resource_id)` returns.
                 let io = unsafe { IoMem::new(base, entry.len as usize) };
                 total = total.saturating_add(u64::from(entry.len));
