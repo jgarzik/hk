@@ -1506,4 +1506,90 @@ mod tests {
         srv4.release();
         flush_lo();
     }
+
+    /// Regression test: options set on a dual-stack `AF_INET6` socket BEFORE
+    /// `connect(::ffff:127.0.0.1)` (`SO_MARK`, `TCP_NODELAY`, `TCP_CONGESTION`,
+    /// `IP_TTL`, `IPV6_TCLASS`, `SO_ATTACH_FILTER`) are preserved across the
+    /// `IPV6_SPECIFIC -> IPV6_MAPPED` transition (no hidden shadow socket loss).
+    #[test]
+    fn tcp6_dual_stack_options_preserved_across_mapped_connect() {
+        let _lo = lo_test_lock();
+        let net = net_with_lo();
+        let lo4 = Ipv4Addr::new(127, 0, 0, 1);
+
+        let srv4 = make_tcp4(&net);
+        srv4.bind(&af_inet::sin_bytes(lo4, 0)).unwrap();
+        srv4.listen(4).unwrap();
+        let p4 = srv4.addr().sport;
+
+        let cli = make_tcp6(&net, false);
+
+        // Configure options across SOL_SOCKET, SOL_IP, SOL_IPV6, and IPPROTO_TCP
+        // BEFORE connecting to `::ffff:127.0.0.1`.
+        let opt_in = |bytes: &[u8]| {
+            let m = crate::uaccess::UserMem::with(bytes, 0);
+            let o = OptIn {
+                ptr: m.addr(),
+                len: bytes.len(),
+            };
+            (m, o)
+        };
+        cli.sk.mark.store(0x1337, Ordering::Relaxed);
+        let (_m1, o1) = opt_in(&1i32.to_ne_bytes());
+        cli.setsockopt(PROTO_TCP, TCP_NODELAY, o1).unwrap().unwrap();
+        let (_m2, o2) = opt_in(b"reno");
+        cli.setsockopt(PROTO_TCP, TCP_CONGESTION, o2)
+            .unwrap()
+            .unwrap();
+        let (_m3, o3) = opt_in(&42i32.to_ne_bytes());
+        cli.setsockopt(SOL_IP, af_inet::IP_TTL, o3)
+            .unwrap()
+            .unwrap();
+        let (_m4, o4) = opt_in(&0x28i32.to_ne_bytes());
+        cli.setsockopt(SOL_IPV6, af_inet6::IPV6_TCLASS, o4)
+            .unwrap()
+            .unwrap();
+        let pass_prog = alloc::vec![stmt(RET | K, 0x7fff_ffff)];
+        cli.sk.filter.write().prog = Some(Arc::new(Filter::new(pass_prog).unwrap()));
+
+        // Active connect to `::ffff:127.0.0.1:p4`.
+        let mapped_dst = encode_sin6(Ipv6Addr::from_ipv4_mapped(lo4), p4, 0, 0);
+        let _ = cli.connect(&mapped_dst, true);
+        flush_lo();
+
+        assert_eq!(cli.state(), TcpState::Established);
+        assert_eq!(cli.af_ops().wire_family(), Family::Inet);
+        assert_eq!(cli.af_ops().hdr_len(), 40);
+
+        // Every pre-connect option must remain intact on the same `TcpSock`.
+        assert_eq!(cli.sk.mark.load(Ordering::Relaxed), 0x1337);
+        assert!(matches!(
+            cli.getsockopt(PROTO_TCP, TCP_NODELAY).unwrap().unwrap(),
+            OptOut::Int(1)
+        ));
+        if let OptOut::Bytes(ca) = cli.getsockopt(PROTO_TCP, TCP_CONGESTION).unwrap().unwrap() {
+            assert!(ca.starts_with(b"reno\0"), "expected reno, got {ca:?}");
+        } else {
+            panic!("expected TCP_CONGESTION bytes");
+        }
+        assert!(matches!(
+            cli.getsockopt(SOL_IP, af_inet::IP_TTL).unwrap().unwrap(),
+            OptOut::Int(42)
+        ));
+        assert!(matches!(
+            cli.getsockopt(SOL_IPV6, af_inet6::IPV6_TCLASS)
+                .unwrap()
+                .unwrap(),
+            OptOut::Int(0x28)
+        ));
+        assert!(cli.sk.filter.read().prog.is_some());
+
+        let acc4 = srv4
+            .accept(true)
+            .expect("v4 listener accepted mapped client");
+        acc4.release();
+        cli.release();
+        srv4.release();
+        flush_lo();
+    }
 }

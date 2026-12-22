@@ -65,12 +65,15 @@ Remaining, in the Dell order:
 
 ## 11. K — remaining `.ko` driver ABI
 
-Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
+Extend the existing micro-macrokernel boundary (`DESIGN.md`, `abi/`,
+`modules/hk_mod/`):
 
 - Place new real-hardware graphics and peripheral drivers under `modules/`
-  as they are implemented, leaving only arch support, core subsystems,
-  generic class cores (`kernel/gfx/` DRM/fbcon core), early consoles, and
-  essential virtual filesystems in `kernel/`.
+  implementing the safe `hk_mod` SDK traits (`DrmOps`, `PciDriverOps`,
+  `NetDevOps`, `MqOps`/`DiskOps`, `TtyOps`, `InputDevOps`, `FileSystem`),
+  leaving only arch support, core subsystems, generic class cores
+  (`kernel/gfx/core.rs` `DrmCore`/`ScanoutOps` and `fbcon`), early consoles,
+  and essential virtual filesystems in `kernel/`.
 
 ## 13. S2 — docs
 

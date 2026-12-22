@@ -83,18 +83,25 @@ resident kernel image:
 
 - **Architecture support**: boot entry, paging/MMU, traps, SMP bring-up,
   interrupt controller and timer primitives, early boot console.
-- **Core subsystems**: `kernel/mm/`, `kernel/task/`, `kernel/sync/`,
-  `kernel/signal/`, `kernel/ipc/`, `kernel/ns/`, `kernel/cgroup/` (v2),
-  `kernel/seccomp/`, `kernel/bpf/`, `kernel/keys/`, `kernel/time/`,
-  `printk`/`kmsg`.
+- **Core subsystems**: `kernel/mm/` (`alloc/`, `pgtable/`, `vma/` with
+  `BTreeMap` `VmaMap` and `Weak<Vma>` rmap, `cache/`, `reclaim/`),
+  `kernel/task/` (`sched/`), `kernel/syscall.rs` (declarative
+  `define_syscalls!` table with typed dispatch and Spectre v1 clamp),
+  `kernel/sync/`, `kernel/signal/`, `kernel/ipc/`, `kernel/ns/`,
+  `kernel/cgroup/` (v2 over `kernfs`), `kernel/seccomp/`, `kernel/bpf/`,
+  `kernel/keys/`, `kernel/time/`, and `kernel/printk.rs` + `kernel/kmsg.rs`
+  (single structured record ring `kmsg::LOG`).
 - **VFS and essential virtual filesystems**: VFS core plus `ramfs`, `tmpfs`,
   `devtmpfs`, `devpts`, `procfs`, `sysfs`, `cgroup2`, `nsfs`, `debugfs`, and
-  `tracefs`.
-- **Generic subsystem cores**: device model (`kernel/base/`), `kernel/block/`
-  (`blk-mq`, gendisk, and partitions), `kernel/net/` (protocol stack and
-  NAPI), `kernel/tty/` (serial core and VTs), `kernel/input/` (`evdev`,
-  `uinput`), `kernel/io/` (`epoll`, pipes, `io_uring`), and `kernel/gfx/`
-  core.
+  `tracefs` (concrete filesystems under `kernel/fs/filesystems/`).
+- **Generic subsystem cores**: reference-counted device model
+  (`kernel/base/` with `Arc<BusType>`, `Arc<Class>`, and `Arc<Driver>`),
+  `kernel/block/` (`blk-mq` with `Request` owning `BioList`, gendisk, and
+  partitions), `kernel/net/` (unified dual-stack IPv4/IPv6 protocol stack
+  and NAPI), `kernel/tty/` (`Arc<Tty>`, `TtyCharNode`, `UartTty` serial
+  core, and VTs), `kernel/input/` (`evdev`, `uinput`), `kernel/io/`
+  (`epoll`, pipes, unified `IoReq` `io_uring`), and `kernel/gfx/`
+  (`DrmCore` over `ScanoutOps` plus `fbcon`).
 - **Module loader and driver ABI**: `kernel/module/` handles validation,
   relocation, lifecycle management (`init_module`, `finit_module`,
   `delete_module`), and the versioned `#[repr(C)]` kernel/driver C-ABI.
@@ -133,7 +140,11 @@ signatures. Both `kernel/` (verified at compile time in
 `kernel/module/abi_check.rs` and implemented in `kernel/module/*_exports*`)
 and the `no_std` driver SDK (`modules/hk_mod/`) depend on `hk-abi`, keeping
 `kernel/` and `modules/` in independent Cargo workspaces with zero crate
-dependency from `modules/` on `hk-kernel`. All hardware and on-disk filesystem drivers—block (`brd`,
+dependency from `modules/` on `hk-kernel`. Drivers implement safe Rust SDK
+traits in `modules/hk_mod/` (`define_module!`, `PciDriverOps`, `NetDevOps`,
+`TtyOps`, `MqOps`, `DiskOps`, `CharDevOps`, `DrmOps`, `InputDevOps`,
+`FileSystem`, `BusOps`, `ClassOps`, `DriverOps`) rather than raw C
+trampolines. All hardware and on-disk filesystem drivers—block (`brd`,
 `virtio_blk`, `nvme`), network (`e1000`, `e1000e`, `r8169`,
 `virtio_net`), virtio (`virtio`, `virtio_pci`), SCSI (`scsi`: midlayer, `sd` and `sg`), ATA (`ata`,
 `ahci`), USB (`usbcore`, `xhci_hcd`, `usb_storage`,

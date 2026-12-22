@@ -371,3 +371,174 @@ pub extern "C" fn hk_console_defer_kick() {
     console::console_defer_kick();
 }
 export_symbol!(hk_console_defer_kick);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tty::termios::{B115200, CBAUD, CS5, CS8, CSIZE, CSTOPB, PARENB};
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    struct RecordedTermios {
+        calls: AtomicUsize,
+        seen_old_ospeed: AtomicU32,
+        seen_new_ospeed: AtomicU32,
+        seen_new_cflag: AtomicU32,
+    }
+
+    impl RecordedTermios {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                seen_old_ospeed: AtomicU32::new(0),
+                seen_new_ospeed: AtomicU32::new(0),
+                seen_new_cflag: AtomicU32::new(0),
+            }
+        }
+    }
+
+    /// # Safety
+    /// Test callback; ignores inputs and reports all bytes written.
+    unsafe extern "C" fn dummy_write(
+        _ctx: *mut c_void,
+        _data: *const u8,
+        len: usize,
+        written_out: *mut usize,
+    ) -> i32 {
+        // SAFETY: `written_out` is a valid stack pointer from `ModTtyDriver::write`.
+        unsafe { *written_out = len };
+        0
+    }
+
+    /// # Safety
+    /// `ctx` must point to a live `RecordedTermios`; `new` and `old` must be valid.
+    unsafe extern "C" fn fake_usb_set_termios(
+        ctx: *mut c_void,
+        new: *mut HkTtyTermios,
+        old: *const HkTtyTermios,
+    ) {
+        // SAFETY: test passes a `&RecordedTermios` leaked/borrowed for the duration of the test,
+        // and `ModTtyDriver::set_termios` passes valid stack references for `new` and `old`.
+        let rec = unsafe { &*ctx.cast::<RecordedTermios>() };
+        // SAFETY: valid stack pointer from `ModTtyDriver::set_termios`.
+        let new_ref = unsafe { &mut *new };
+        // SAFETY: valid stack pointer from `ModTtyDriver::set_termios`.
+        let old_ref = unsafe { &*old };
+
+        rec.calls.fetch_add(1, Ordering::SeqCst);
+        rec.seen_old_ospeed
+            .store(old_ref.c_ospeed, Ordering::SeqCst);
+        rec.seen_new_ospeed
+            .store(new_ref.c_ospeed, Ordering::SeqCst);
+        rec.seen_new_cflag.store(new_ref.c_cflag, Ordering::SeqCst);
+
+        // Mirror ftdi_sio hardware clamping: promote CS5 to CS8 and clamp baud to 3_000_000.
+        if (new_ref.c_cflag & CSIZE) == CS5 {
+            new_ref.c_cflag = (new_ref.c_cflag & !CSIZE) | CS8;
+        }
+        if new_ref.c_ospeed > 3_000_000 {
+            new_ref.c_ospeed = 3_000_000;
+            new_ref.c_ispeed = 3_000_000;
+        }
+    }
+
+    /// Regression test: `Tty::set_termios` forwards baud and data-format changes
+    /// through `ModTtyDriver` to the module's `HkTtyOps.set_termios` callback
+    /// and propagates hardware-clamped settings back to the TTY; when no callback
+    /// is provided, hardware flags stay unchanged (`copy_hw`).
+    #[test]
+    fn mod_tty_driver_set_termios_forwards_baud_and_format() {
+        let rec = Box::new(RecordedTermios::new());
+        let rec_ptr = core::ptr::from_ref(rec.as_ref())
+            .cast_mut()
+            .cast::<c_void>();
+
+        let drv = Arc::new(ModTtyDriver {
+            ops: HkTtyOps {
+                ctx: rec_ptr,
+                write: dummy_write,
+                stop: None,
+                start: None,
+                send_xchar: None,
+                write_room: None,
+                chars_in_buffer: None,
+                flush_buffer: None,
+                shutdown: None,
+                activate: None,
+                set_termios: Some(fake_usb_set_termios),
+                console_write: None,
+                console_kick: None,
+                drop_ctx: None,
+            },
+            serial_termios: true,
+        });
+        let tty = Tty::alloc_dyn("ttyUSB_test", DevId::new(188, 0), drv, None).unwrap();
+
+        // Change baud to 115200, parity on, 2 stop bits, and CS5 (hardware promotes to CS8).
+        let mut req = tty.get_termios();
+        req.c_cflag = (req.c_cflag & !(CBAUD | CSIZE)) | B115200 | CS5 | PARENB | CSTOPB;
+        req.c_ospeed = 115_200;
+        req.c_ispeed = 115_200;
+        tty.set_termios(req);
+
+        assert_eq!(rec.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rec.seen_new_ospeed.load(Ordering::SeqCst), 115_200);
+        assert_eq!(rec.seen_new_cflag.load(Ordering::SeqCst) & CSIZE, CS5);
+
+        let cur = tty.get_termios();
+        assert_eq!(cur.baud(), 115_200);
+        assert_eq!(cur.c_cflag & CSIZE, CS8);
+        assert_ne!(cur.c_cflag & PARENB, 0);
+        assert_ne!(cur.c_cflag & CSTOPB, 0);
+
+        // Request an out-of-range speed (5_000_000): driver clamps to 3_000_000 and
+        // `ModTtyDriver::set_termios` re-encodes the clamped baud rate on `Tty`.
+        let mut hi = cur;
+        hi.encode_baud_rate(5_000_000, 5_000_000);
+        tty.set_termios(hi);
+
+        assert_eq!(rec.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(rec.seen_old_ospeed.load(Ordering::SeqCst), 115_200);
+        assert_eq!(rec.seen_new_ospeed.load(Ordering::SeqCst), 5_000_000);
+        let cur2 = tty.get_termios();
+        assert_eq!(cur2.baud(), 3_000_000);
+        assert_eq!(cur2.input_baud(), 3_000_000);
+
+        // Without a `set_termios` callback, hardware flags/speed stay at the old values.
+        let drv_none = Arc::new(ModTtyDriver {
+            ops: HkTtyOps {
+                ctx: core::ptr::null_mut(),
+                write: dummy_write,
+                stop: None,
+                start: None,
+                send_xchar: None,
+                write_room: None,
+                chars_in_buffer: None,
+                flush_buffer: None,
+                shutdown: None,
+                activate: None,
+                set_termios: None,
+                console_write: None,
+                console_kick: None,
+                drop_ctx: None,
+            },
+            serial_termios: true,
+        });
+        let tty_none = Tty::alloc_dyn("ttyUSB_noop", DevId::new(188, 1), drv_none, None).unwrap();
+        let orig = tty_none.get_termios();
+        let mut changed = orig;
+        changed.c_cflag = (changed.c_cflag & !CBAUD) | B115200 | PARENB;
+        changed.c_ospeed = 115_200;
+        tty_none.set_termios(changed);
+        let after = tty_none.get_termios();
+        assert_eq!(
+            after.c_cflag & (CBAUD | PARENB),
+            orig.c_cflag & (CBAUD | PARENB)
+        );
+        assert_eq!(after.baud(), orig.baud());
+
+        // Drop `tty` before `rec` so `drv` never outlives `rec_ptr`.
+        drop(tty);
+        drop(rec);
+    }
+}

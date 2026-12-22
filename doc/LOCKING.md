@@ -38,7 +38,7 @@ The kernel uses several synchronization primitives, each suited for different us
 
 ### 1.1 IrqSpinlock<T>
 
-**Location:** `sync/irqspin.rs` (lock and guard), `sync/irqflags.rs`
+**Location:** `sync/spin.rs` (lock and guard), `sync/irqflags.rs`
 (`local_irq_save`/`local_irq_restore`/`irqs_disabled`) over the arch
 primitives `arch::IrqFlagsOps` (`arch/x86_64/irqflags.rs`: RFLAGS,
 `pushfq; cli` / `sti`; `arch/aarch64/irqflags.rs`: DAIF, `mrs daif;
@@ -104,43 +104,47 @@ let mut rq = sched.lock.lock();  // IRQs disabled, preemption disabled
 ### 1.1.1 IrqRwLock<T>
 
 Linux rwlock_t taken with read_lock_irqsave / write_lock_irqsave
-(`sync/irqspin.rs`): readers share it, a writer excludes all; either
+(`sync/spin.rs`): readers share it, a writer excludes all; either
 side masks interrupts and raises the preempt count while held, so it
 is ordered like an `IrqSpinlock` (non-IRQ-safe locks such as TASKLIST
 may be taken inside it, never the reverse in interrupt context). Used
 for SIGIO's `Fasync.fa` and `FOwner.st` (Linux fa_lock, fown->lock).
 
-### 1.2 Mutex<T> (`sync::spin`)
+### 1.2 Spinlock<T> (`sync::Spinlock`)
 
-Linux spinlock_t: the queued spin lock of 1.1 without interrupt masking
+**Location:** `sync/spin.rs`
+
+Linux `spinlock_t`: the queued spin lock of 1.1 without interrupt masking
 (tracked by lockdep-lite in `LOCKDEP=1` builds, 1.5). Used for data
 structures that are **NOT** accessed from interrupt context.
 
 **Properties:**
 - Blocking (spins until lock acquired)
 - Does NOT disable interrupts
-- Raises `preempt_count` while held (Linux spin_lock's
-  preempt_disable): `preempt_count() == 0` with interrupts on means no
-  spin lock of any kind is held, which `might_sleep` checks (6.3)
-- Suitable for longer critical sections in thread context
+- Raises `preempt_count` while held (Linux `spin_lock`'s `preempt_disable`):
+  `preempt_count() == 0` with interrupts on means no spin lock of any kind
+  is held, which `might_sleep` checks (6.3)
+- Suitable for short critical sections in thread context
 
 **Use cases:**
 - Page cache
 - File descriptor tables
 
-**CRITICAL CONSTRAINT:** Never acquire a `Mutex` from interrupt context. If you
-need to access the data from an interrupt handler, use `IrqSpinlock` instead or
-defer the work.
+**CRITICAL CONSTRAINT:** Never acquire a `Spinlock` from interrupt context.
+If you need to access the data from an interrupt handler, use `IrqSpinlock`
+instead or defer the work.
 
-### 1.3 RwLock<T> (`sync::spin`)
+### 1.3 SpinRwLock<T> (`sync::SpinRwLock`)
 
-Linux rwlock_t on qrwlock (`sync/qrwlock.rs`). Allows multiple
+**Location:** `sync/spin.rs`
+
+Linux `rwlock_t` on qrwlock (`sync/qrwlock.rs`). Allows multiple
 concurrent readers or one exclusive writer.
 
 **Properties:**
 - Multiple readers OR single writer
 - Does NOT disable interrupts
-- Raises `preempt_count` while held, like `Mutex` (1.2)
+- Raises `preempt_count` while held, like `Spinlock` (1.2)
 - Fair (Linux qrwlock): one count word (writer byte, a waiting-writer
   bit, readers) plus a queued spin lock that contenders line up on, so
   readers and writers are served in arrival order: a reader finding a
@@ -160,8 +164,8 @@ concurrent readers or one exclusive writer.
 
 **Methods:**
 ```rust
-fn read(&self) -> RwLockReadGuard<'_, T>
-fn write(&self) -> RwLockWriteGuard<'_, T>
+fn read(&self) -> SpinRwReadGuard<'_, T>
+fn write(&self) -> SpinRwWriteGuard<'_, T>
 ```
 
 ### 1.3.1 Bit spin lock (util/hlist_bl.rs)
@@ -435,7 +439,7 @@ online (before the APs get schedulers); with one CPU online
 
 ### 1.5 Lockdep (`sync::lockdep`, feature `lockdep`)
 
-Kernel code uses `crate::sync::spin::{Mutex, RwLock}` (built on hk's own
+Kernel code uses `crate::sync::{Spinlock, SpinRwLock}` (built on hk's own
 `QSpinLock`/`QRwLock`, never the `spin` crate's types directly; `printk`
 and lockdep itself are the exceptions) and the compile-time ownership
 helpers in `sync::locked_by`, `sync::sole`, `sync::racy`, and
@@ -760,7 +764,7 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     PostWrite.{job, work} (IrqSpinlock, async O_DIRECT completion in
     module/fs_dio.rs); MODPROBE_PATH (spin leaf); UmhWork.args (spin
     leaf); exported module locks in module/blk_exports.rs and
-    drv_exports/sync.rs use per-site lockdep keys for sleeping mutexes and
+    module/drv_exports/sync.rs use per-site lockdep keys for sleeping mutexes and
     spinlocks (e.g. i_rwsem → Ext4Inode.meta_lock → Ext4Sb.alloc_lock →
     Jbd2Journal.state → bdev buffer locks)
 
@@ -1103,7 +1107,7 @@ fields READ_ONCE'd where read without it):
   for a task on no run queue, which nothing holding an rq lock touches
   then (a wakeup reads `on_rq` false under the old lock only after the
   sleeper's switch released it, and waits for `on_cpu`, Acquire;
-  priority changes hold the pi_lock too). The fair math (`fair.rs`)
+  priority changes hold the pi_lock too). The fair math (`task/sched/fair.rs`)
   works on copies the run queue reads out and writes back.
 - `state`, `on_rq`, `on_cpu`: atomics (wakers read `state` and spin on
   `on_cpu` with no rq lock; `task_sched_runtime` reads `on_rq` and
@@ -3949,7 +3953,7 @@ read the knobs lock-free.
 
 | Lock | Type | Order / rule |
 |------|------|--------------|
-| `kernfs::KERNFS_RWSEM` | sync::RwSem (Linux kernfs_rwsem) | write: add, remove (deactivation and unlink phases; dropped across active-ref drain), rename a node; read: symlink target paths. Private to `kernfs/mod.rs`; only ever nests `KNode.children`, `KNode.parent`, and `KNode.name`. Taken under subsystem locks (such as `RTNL`, `Device.lock`, `Disk.open_mutex`, or `CGROUP_MUTEX` from cgroup2 `mkdir`/`rmdir`/`subtree_control`), never across `show()`/`store()` |
+| `kernfs::KERNFS_RWSEM` | sync::RwSem (Linux kernfs_rwsem) | write: add, remove (deactivation and unlink phases; dropped across active-ref drain), rename a node; read: symlink target paths. Private to `fs/filesystems/kernfs/mod.rs`; only ever nests `KNode.children`, `KNode.parent`, and `KNode.name`. Taken under subsystem locks (such as `RTNL`, `Device.lock`, `Disk.open_mutex`, or `CGROUP_MUTEX` from cgroup2 `mkdir`/`rmdir`/`subtree_control`), never across `show()`/`store()` |
 | `KNode.children` | sync::RwSem (Linux keeps a directory's rbtree under kernfs_rwsem) | inside `KERNFS_RWSEM`: alone (lookup, readdir under the walk's `i_rwsem`; getattr's link count) or under `KERNFS_RWSEM` for changes; thread context, never under a spin lock |
 | `KNode.parent` | spin RwLock, leaf | set when the node is linked, cleared when unlinked (`KERNFS_RWSEM` write); `KNode.name` is a leaf `SpinRwLock<Arc<[u8]>>` updated only during `rename_ns` under `KERNFS_RWSEM` (write) -> `parent.children` (write); `KNode.ns` is an `AtomicU64`; `KNode.priv_data` is immutable after node creation |
 | `KNode.iattr` | spin Mutex, leaf (Linux kernfs_iattr_rwsem) | written by chmod/chown/utimes under the inode's `i_rwsem`; read (copied out) when lookup builds an inode, under the parent's `i_rwsem` |
@@ -5283,9 +5287,10 @@ under its lock, one CPU at a time.
 
 ### 3.7 Signal Infrastructure
 
-**Location:** `signal/mod.rs`, `signal/send.rs`, `signal/deliver.rs`, `signal/group.rs`, `signal/pending.rs`, `signal/syscall.rs`,
-`signal/stop.rs`, `signal/notify.rs`, `signal/core_dump.rs`,
-`signal/deliver.rs`, `signal/altstack.rs`
+**Location:** `signal/mod.rs`, `signal/send.rs`, `signal/deliver.rs`,
+`signal/group.rs`, `signal/pending.rs`, `signal/syscall.rs`,
+`signal/stop.rs`, `signal/notify.rs`, `signal/restart.rs`, `signal/sig.rs`,
+`signal/siginfo.rs`
 
 The signal subsystem manages signal handlers (SigHand) and per-task signal state
 (blocked masks, pending signals). It follows Linux's `sighand_struct` and signal
@@ -5684,7 +5689,7 @@ Robust futexes are cleaned up during task exit via `exit_robust_list()`:
 
 ### 3.9 TTY and Console Subsystem
 
-**Location:** `tty/`, `hw/gfx/console.rs`, `console.rs`, `printk.rs`
+**Location:** `tty/`, `gfx/fbcon.rs`, `arch/x86_64/vgacon.rs`, `console.rs`, `printk.rs`, `kmsg.rs`
 
 The TTY and console subsystem handles terminal I/O and kernel message output.
 Console framework locks are IRQ-safe (IrqSpinlock) to support printk from interrupt
@@ -5980,12 +5985,12 @@ not race). A full pool fails the mapping, which drivers report as
 
 #### USB Subsystem
 
-**Location:** `modules/usb/` (`core/{lib,urb,hcd,message,hub,devio}.rs`:
-Linux drivers/usb/core; `host/xhci_hcd/{xhci,xhci_ring}.rs`: Linux
-drivers/usb/host/xhci.c, xhci-ring.c; `storage/lib.rs`: Linux
-drivers/usb/storage; `serial/ftdi_sio/lib.rs`: Linux
+**Location:** `modules/usb/core/{lib,urb,hcd,message,hub,devio}.rs`
+(Linux drivers/usb/core), `modules/usb/host/xhci_hcd/{xhci,xhci_ring}.rs`
+(Linux drivers/usb/host/xhci.c, xhci-ring.c), `modules/usb/storage/lib.rs`
+(Linux drivers/usb/storage), `modules/usb/serial/ftdi_sio/lib.rs` (Linux
 drivers/usb/serial/ftdi_sio.c) — built unconditionally as loadable `.ko`
-modules against `kernel/module/drv_abi.rs` and `modules/hk_mod/`.
+modules against `abi/drv.rs` and `modules/hk_mod/`.
 
 Linux model: a driver submits an URB (`usb_submit_urb`), the host
 controller queues its TD on the endpoint ring under its IRQ-safe lock,
@@ -6282,7 +6287,7 @@ not rely on either.
 | `Inet6Dev.addr_list`, `Inet6Dev.mc_list`, `Inet6Dev.sysctl`, `Inet6Ifaddr.meta` (`net/inet6/ifaddr.rs`) | `RcuList<Ifa6List>`, `SpinRwLock<Vec<(Ipv6Addr, u32)>>`, `Spinlock<Option<Arc<DevSysctl>>>`, `SpinRwLock<Ifa6Meta>` | thread only | mirrors `InDevice`/`InIfaddr`: `addr_list` is read locklessly under RCU and mutated under RTNL; `mc_list`, `sysctl`, and `Ifa6Meta` are leaves under RTNL (or leaf reads on RX/dump) |
 | `Fib6.tables`, `Fib6Table.entries`, `Pmtu6Table.entries` (`net/inet6/{fib,route}.rs`) | `RcuList` (tables/entries), `Spinlock` (PMTU6) | thread only | `Fib6` RCU lists are mutated under RTNL and walked locklessly under RCU (order: `RTNL` -> `Inet6Dev.addr_list` -> `Fib6` writer leaf); IPv6 policy rules share `FibRules<A>.list` (`net/core/fib_rules.rs`); `Pmtu6Table.entries` is a standalone spin leaf with no inner locks |
 | `ND_TBL` (`net/inet6/ndisc.rs`) | `NeighTable` (shares `TBL_LOCK: Spinlock<TblLocked>` -> `Neighbour.inner` -> timer base; `PHASH_LOCK: sync::Mutex<PhashLocked>` for proxy entries) | thread only | identical lock class and order as `ARP_TBL` (`net/core/neigh.rs`), operating on `NetDevice.neighbours6`; RA-driven RTNL mutations defer to `SYSTEM_WQ` so softnet never takes RTNL |
-| `Inet6.mc_groups` (`net/inet6/af_inet6.rs`) | `Spinlock<Vec<(Ipv6Addr, u32)>>` | thread only | leaf: IPv6 multicast group memberships joined by an `AF_INET6` socket (`IPV6_ADD_MEMBERSHIP` / `IPV6_DROP_MEMBERSHIP`), drained on socket `release()`; never nested with `Inet6Dev.mc_list` (dev join runs before inserting, dev leave runs after removing). Dual-stack `AF_INET6` TCP sockets run directly on unified `TcpSock` + `TcpAfOps` (`IPV6_SPECIFIC` / `IPV6_MAPPED`) in `tcp/table.rs` with zero shadow IPv4 sockets |
+| `Inet6.mc_groups` (`net/inet6/af_inet6.rs`) | `Spinlock<Vec<(Ipv6Addr, u32)>>` | thread only | leaf: IPv6 multicast group memberships joined by an `AF_INET6` socket (`IPV6_ADD_MEMBERSHIP` / `IPV6_DROP_MEMBERSHIP`), drained on socket `release()`; never nested with `Inet6Dev.mc_list` (dev join runs before inserting, dev leave runs after removing). Dual-stack `AF_INET6` TCP sockets run directly on unified `TcpSock` + `TcpAfOps` (`IPV6_SPECIFIC` / `IPV6_MAPPED`) in `net/tcp/table.rs` with zero shadow IPv4 sockets |
 | `KNode.name` / `Device.name` (`fs/filesystems/kernfs/mod.rs`, `base/core.rs`) | `SpinRwLock<Arc<[u8]>>` / `SpinRwLock<Arc<str>>` | thread only | leaf: `KNode.name` written only under `KERNFS_RWSEM` (write) -> `parent.children` (write) during `rename_ns`; `Device.name` written during `device_rename` after kernfs rename; `KNode.ns` / `Device.ns` are `AtomicU64`; readers clone `Arc` without allocating |
 | `VethOps.peer` (`net/vdev.rs`) | `SpinRwLock<Weak<NetDevice>>` | thread only | leaf: read under `NetDevice.ops` (transmit, open, stop, iflink), written under RTNL (creation, `detach_peer`); dropped before upgrading peer or updating carrier/backlog |
 | `PTYPE_BASE` | `RcuList` of `&'static PacketType` (Linux ptype_base; its `ends` spin leaf) | readers under RCU (receive path); written at boot (`dev_add_pack`) | the handler is copied out of the walk and called after the guard drops (handlers take socket locks and allocate) |
@@ -6322,7 +6327,7 @@ not rely on either.
 | `RTNL` (`net/rtnl.rs`) | `sync::Mutex<()>` (sleeping, Linux rtnl_mutex) | thread only (syscalls, kernel config; never softnet) | OUTERMOST network lock: serializes all configuration changes (link up/down + MTU, addresses, routes, neighbour entries, device naming + registration via `alloc_netdev`/`register_netdev`) from netlink, SIOCS* ioctls and the kernel. Functions needing it take `&RtnlGuard`. All netdev lifecycle events (`NetdevEvent`) fan out synchronously under RTNL through `call_netdevice_notifiers` over one static ordered `SUBSCRIBERS` table (`inet_dev` → `inet6_dev` → `arp` → `ndisc` → `fib4` → `nexthop` → `packet` → `fib_rules` → `rtnetlink`, no heap allocation; `NetNamespace::attach` dispatches `Register` on an unpublished namespace via `notify_register_unpublished` without taking RTNL). Never taken while any spinlock is held (a socket's last close, which may take it for AF_PACKET memberships, runs only after the fd table lock is dropped). Holders may sleep (user copies such as SIOCADDRT's `rt_dev` name, like Linux rtentry_to_fib_config; driver open/stop waiting for NAPI) but never take a socket lock (`sk_lock`) and never wait for packets. Releasing it (`RtnlGuard` drop, Linux rtnl_unlock -> netdev_run_todo) takes the todo list under it, unlocks, then waits for the devices unregistered under that hold (sleeps, RCU barriers; Unregistration below): the guard's drop sleeps when the hold unregistered a device, so it is never dropped under a spinlock |
 | `rtnl::NET_TODO` (`net/rtnl.rs`, Linux net_todo_list) | `Spinlock<ArcList<TodoList>>` | thread only | leaf, taken only under RTNL: `unregister_netdevice` links the device (`NetDevice.todo_list`, a reference held), the RTNL release takes the whole list; nothing is dropped under it |
 | `link_watch::LW_EVENTS` (`net/core/link_watch.rs`, Linux lweventlist_lock) | `IrqSpinlock<ArcList<LinkWatchList>>` | any (a driver's carrier change) | leaf: `netif_carrier_on/off` links the device (`NetDevice.link_watch_list`, a reference held), the linkwatch work takes devices off one by one under RTNL and handles each after the unlock; the work is queued after the unlock too; nothing is dropped under it |
-| `NetNamespace.devices` | `RcuList` (Linux dev_base_head) | readers under RCU, any context; writers thread only | registration and unlisting run under RTNL (or before the namespace is listed) and take the list's leaf writer lock; lookups (`get_device`, `dev_get_by_index`) walk it under RCU and take a reference, no lock, no copy; `/proc/net/dev` formats under the guard into a `SeqBuf` (fs/filesystems/proc/seq.rs, Linux seq_file: a fixed buffer, the walk rerun into a doubled one on overflow), allocating nothing inside; `devices()` references every device for work done per device; unlisting returns after a grace period (Linux synchronize_net), so no reader still walks over the device |
+| `NetNamespace.devices` | `RcuList` (Linux dev_base_head) | readers under RCU, any context; writers thread only | registration and unlisting run under RTNL (or before the namespace is listed) and take the list's leaf writer lock; lookups (`get_device`, `dev_get_by_index`) walk it under RCU and take a reference, no lock, no copy; `/proc/net/dev` formats under the guard into a `SeqBuf` (`fs/seq_file.rs`, Linux seq_file: a fixed buffer, the walk rerun into a doubled one on overflow), allocating nothing inside; `devices()` references every device for work done per device; unlisting returns after a grace period (Linux synchronize_net), so no reader still walks over the device |
 | `NetNamespace.loopback` | `SpinRwLock` | thread only | reached only via methods returning owned values / `Arc` (no guard escapes) |
 | UDP slot locks (`net/udp/table.rs` `UDP_TABLE`: unified dual-stack `AF_INET` + `AF_INET6`, `hash` by port, `hash2` by address and port, `hash4` by a connected socket's four-tuple, one table for every namespace, sized at boot) | `Spinlock<()>` per slot (`util::hlist_nulls` buckets; Linux udp_hslot.lock; one lockdep class per table) | thread only | a `hash` slot -> one `hash2` slot (Linux hslot -> hslot2), never two of a table: both `AF_INET` and `AF_INET6` sockets share the same port slot (`hash`) so dual-stack bind/autobind conflict checks (including `::`, `::ffff:a.b.c.d`, `IPV6_V6ONLY`, `SO_REUSEADDR`, and `SO_REUSEPORT` with UID checks), inserts into `hash` and `hash2`, and setting the local port all happen atomically under one hold of the port slot (the check walks the address's and wildcard's `hash2` slots, each locked in turn, when the port slot holds more than 10, Linux udp_lib_lport_inuse2; `::` and `::ffff:a.b.c.d` share `hash2` buckets with `0.0.0.0` and `a.b.c.d`; ephemeral search locks each candidate's slot in turn), and so does an unhash with its reuseport detach and `hash2` removal; a rehash (connect or disconnect changed the bound address; socket lock held) takes the port slot, detaches from its group, then the old and the new `hash2` slot in turn (Linux udp_lib_rehash). A connect, reconnect, disconnect or unhash takes the port slot, then the `hash4` slots concerned and the `hash2` slot counting them (`hash4_cnt`), each in turn, never two held (Linux udp_lib_hash4, udp_unhash4). `REUSEPORT_LOCK` and `UdpSock.addr` nest under the port slot (order slot -> `REUSEPORT_LOCK` -> `UdpSock.addr`), never with a `hash2` slot held besides `UdpSock.addr`. Slot counts (Linux count) change under their slot's lock and are read unlocked to choose a table. IPv4 and IPv6 receive (`udp_rcv`, `udp6_rcv`), multicast, ICMP/ICMPv6 error lookups, `/proc/net/{udp,udp6}`, and `sock_diag` walk slots under `rcu::read_lock` once each (`__udp4_lib_lookup` matching `AF_INET` and `!v6only` `AF_INET6` sockets; `__udp6_lib_lookup` matching `AF_INET6` sockets; `__udp4_lib_mcast_deliver`, `__udp6_lib_mcast_deliver`), and queue GFP_ATOMIC skbs/clones onto `UdpRxq` under the guard. A removed socket's table references are released a grace period later (`NullsUnlinked::defer`, Linux SOCK_RCU_FREE), possibly in `rcuc/N` |
 | `REUSEPORT_LOCK` (`net/core/sock_reuseport.rs`, one for every group) | `Spinlock<ReuseLocked>` (Linux reuseport_lock; its `UniqueOwner` proves writers of each group's member array and each socket's `ReuseCb`) | thread only | inside a UDP port slot lock or a TCP lhash bucket lock: joins (a full member array replaced by one twice its size, allocated GFP_ATOMIC under it as Linux reuseport_grow), leaves (the last member moved into the slot; no allocation), has_conns on connect. Lookups pick a member under `rcu::read_lock` (Linux reuseport_select_sock, skipping connected members); replaced arrays, member references and left groups are released a grace period later (`put_rcu`) |
@@ -7156,9 +7161,11 @@ uninterrupted by other tasks. What this changes, and why it holds:
 | Lock Type | Acquire | Release |
 |-----------|---------|---------|
 | `IrqSpinlock<T>` | `let guard = lock.lock();` | Automatic on drop |
-| `Mutex<T>` | `let guard = lock.lock();` | Automatic on drop |
-| `RwLock<T>` (read) | `let guard = lock.read();` | Automatic on drop |
-| `RwLock<T>` (write) | `let guard = lock.write();` | Automatic on drop |
+| `IrqRwLock<T>` (read/write) | `lock.read()` / `lock.write()` | Automatic on drop |
+| `Spinlock<T>` | `let guard = lock.lock();` | Automatic on drop |
+| `SpinRwLock<T>` (read/write) | `lock.read()` / `lock.write()` | Automatic on drop |
+| `sync::Mutex<T>` (sleeping) | `let guard = lock.lock();` | Automatic on drop |
+| `sync::RwSem<T>` (sleeping) | `lock.read()` / `lock.write()` | Automatic on drop |
 
 ### Preemption Control
 

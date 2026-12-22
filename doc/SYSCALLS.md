@@ -1,3 +1,9 @@
+# Linux syscall coverage
+
+Syscalls for both `x86-64` and `aarch64` are declared once in `kernel/syscall.rs`
+via `define_syscalls!` (typed argument decoding and Spectre v1
+`array_index_nospec` dispatch clamp).
+
 1. Process / thread / scheduling
 1.1 Process creation & termination
 
@@ -290,7 +296,7 @@ Extended attributes:
 
 8. Networking & sockets
 
-- [x] socket (AF_INET, AF_UNIX, AF_NETLINK, AF_PACKET; no AF_INET6)
+- [x] socket (AF_INET, AF_INET6, AF_UNIX, AF_NETLINK, AF_PACKET)
 - [x] socketpair (AF_UNIX)
 - [x] bind
 - [x] listen
@@ -299,7 +305,7 @@ Extended attributes:
 - [x] connect
 - [x] getsockname
 - [x] getpeername
-- [x] getsockopt / setsockopt (SOL_SOCKET, SOL_IP, IPPROTO_TCP, SOL_NETLINK, SOL_PACKET subsets)
+- [x] getsockopt / setsockopt (SOL_SOCKET, SOL_IP, SOL_IPV6, IPPROTO_TCP, SOL_UDP, SOL_NETLINK, SOL_PACKET subsets)
 - [x] sendto
 - [x] recvfrom
 - [x] sendmsg (MSG_CONFIRM, MSG_PROBE on UDP, raw, ping)
@@ -431,7 +437,7 @@ Extended attributes:
 
 - [x] ptrace (subset: no PEEKUSER/POKEUSER/FPREGS/SET_SYSCALL_INFO; REGSET: NT_PRSTATUS only)
 - [x] perf_event_open (stub: EOPNOTSUPP)
-- [x] bpf (HASH/ARRAY maps, SOCKET_FILTER; not attachable)
+- [x] bpf (HASH/ARRAY maps, SOCKET_FILTER attachable via SO_ATTACH_BPF and PACKET_FANOUT_EBPF)
 - [x] membarrier
 - [x] kcmp
 - [x] process_vm_readv

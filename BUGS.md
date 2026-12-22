@@ -1,6 +1,6 @@
 # Known bugs
 
-Unqualified kernel source paths below (e.g., `mm/frame_alloc.rs`, `hw/dma.rs`)
+Unqualified kernel source paths below (e.g., `mm/alloc/frame_alloc.rs`, `hw/dma.rs`)
 are relative to `kernel/`; loadable module paths start with `modules/`.
 
 ## Seen on both hk and the Linux reference
@@ -31,7 +31,7 @@ infallible, so each one is investigated, not written off.
   TCP_SYNCOOKIE and TCP_TW_ISN's ISN check skip on the host; drop the
   skips once the reference kernels carry the fix.
 - **A send fragment is charged by its bytes, not by the block it keeps**
-  (`mm/page_frag.rs`, `net/tcp/cb.rs` send_with; found by reading, not
+  (`mm/alloc/page_frag.rs`, `net/tcp/cb.rs` send_with; found by reading, not
   reproduced): a task's sockets share its 32 KiB block, so one byte
   queued on a stalled socket keeps the whole block while the rest goes
   to a socket that drains, and far more memory can be pinned than
@@ -71,7 +71,7 @@ when the task exits; Linux keeps a zombie charged until it is reaped
 (pids_release from release_task).
 
 Memory charging and cgroup OOM enforcement are implemented for user
-pages (`cgroup/memory.rs` + `mm/fault.rs` + `mm/oom_kill.rs`). CPU
+pages (`mm/memcontrol.rs` + `mm/vma/fault.rs` + `mm/reclaim/oom_kill.rs`). CPU
 bandwidth, IO limits, and `cgroup.freeze` are stored (and read back)
 without throttling or freezing yet, and `cpu.stat`/`io.stat` report
 zeros. When they are applied, use Linux's shapes: CPU bandwidth under
@@ -136,7 +136,7 @@ Linux's defaults; of net.ipv4.route.* only flush exists (no
 redirect_number / load / silence, error_cost / burst, min_pmtu,
 mtu_expires, min_adv_mss, gc_*).
 A frame received on lo counts as our own, already routed
-(`net/ipv4.rs` loopback): Linux knows those by the route the skb
+(`net/inet/ipv4.rs` loopback): Linux knows those by the route the skb
 keeps, and looks up any other, such as one from a packet socket, so that
 127/8 needs route_localnet and our own source address accept_local there
 too.
@@ -245,7 +245,7 @@ Missing:
   map a private copy.
 - A MAP_PRIVATE file mapping's copy of a page (its write fault) is not
   an anonymous page (no rmap, no LRU; Linux makes it one): a read pin
-  (`mm/gup.rs` `follow_pin`) of such a copy still shared copy-on-write
+  (`mm/vma/gup.rs` `follow_pin`) of such a copy still shared copy-on-write
   after fork pins it shared instead of first giving the mapping its own
   (Linux gup_must_unshare).
 - shmdt needs the address an attachment starts at (Linux also finds a
@@ -254,7 +254,7 @@ Missing:
 
 ## NUMA gaps
 
-**Location**: `mm/numa.rs`, `mm/mempolicy.rs`, `mm/pgdat.rs`
+**Location**: `mm/alloc/numa.rs`, `mm/vma/mempolicy.rs`, `mm/alloc/pgdat.rs`
 
 Topology is discovered (ACPI SRAT/SLIT, DT `numa-node-id`) and
 getcpu reports it; nothing else uses it. Missing (Linux
@@ -263,7 +263,7 @@ getcpu reports it; nothing else uses it. Missing (Linux
 - No shared policy: mbind on a shmem or SysV shm mapping sets only
   that VMA's `mempolicy` (Linux shmem_set_policy keeps it on the
   inode, seen by every mapping of it).
-- One node (`mm/pgdat.rs`) holds all RAM: no per-node zones
+- One node (`mm/alloc/pgdat.rs`) holds all RAM: no per-node zones
   (pg_data_t) or node-aware allocation, so no policy (BIND, PREFERRED, INTERLEAVE,
   local) affects where pages come from.
 - No page migration: migrate_pages, move_pages and mbind's
@@ -327,7 +327,7 @@ without it).
 
 ## getrusage gaps
 
-**Location**: `kernel/task/misc.rs` (`sys_getrusage`, `put_rusage_times`)
+**Location**: `task/rusage.rs` (`sys_getrusage`, `put_rusage_times`)
 
 `getrusage`, `wait4` and `waitid` report CPU times only: `ru_maxrss`,
 `ru_minflt`, `ru_majflt`, `ru_inblock`, `ru_oublock`, `ru_nvcsw` and
@@ -363,7 +363,7 @@ PACKET_VNET_HDR: a send longer than its gso_size is EINVAL for UFO
 
 ## vfat gaps
 
-**Location**: `fs/vfat/mod.rs`, `fs/vfat/fatent.rs`
+**Location**: `modules/fs/vfat/lib.rs`, `modules/fs/vfat/fatent.rs`
 
 - FAT32 only: `vfat_fill_super` refuses FAT12/16 (Linux fat_ent_ops
   fat12_ops / fat16_ops).
@@ -384,8 +384,8 @@ PACKET_VNET_HDR: a send longer than its gso_size is EINVAL for UFO
 
 ## O_DIRECT gaps
 
-**Location**: `fs/pageio/blkdev_ops.rs`, `block/dio.rs`, `block/blkdev.rs`,
-`fs/vfat/`
+**Location**: `fs/pageio/blkdev_ops.rs`, `block/dio.rs`,
+`block/{bdev,bio,queue,gendisk,flush,request}.rs`, `modules/fs/vfat/`
 
 - Block-device and vfat O_DIRECT from kernel virtual memory (a kernel
   `IovDest` or `IovSource`) is not pinned (`get_pages`: EOPNOTSUPP)
@@ -455,7 +455,7 @@ EPERM).
 ## Before user namespaces grant capabilities
 
 **Location**: `task/mod.rs` (`capable`), `fs/dac.rs`, `ns/mod.rs`,
-`fs/mount/`, `fs/pnode.rs`, `fs/fhandle.rs`, `net/netlink/rtnetlink.rs`
+`fs/mount/`, `fs/mount/pnode.rs`, `fs/fhandle.rs`, `net/netlink/rtnetlink/`
 
 Safe today only because a user namespace grants no capabilities. First:
 - each `capable()` becomes Linux's `ns_capable(<owner>->user_ns)` (or
@@ -479,8 +479,8 @@ Safe today only because a user namespace grants no capabilities. First:
 
 ## File handle gaps
 
-**Location**: `fs/exportfs/mod.rs`, `fs/fhandle.rs`, `fs/vfat/`,
-`cgroup/cgroupfs.rs`, `fs/pseudo/nsfs.rs`
+**Location**: `fs/exportfs/mod.rs`, `fs/fhandle.rs`, `modules/fs/vfat/`,
+`cgroup/cgroupfs.rs`, `fs/filesystems/pseudo/nsfs.rs`
 
 Only tmpfs decodes handles; elsewhere name_to_handle_at encodes a file
 id (AT_HANDLE_FID) and is otherwise EOPNOTSUPP. Missing export
@@ -532,8 +532,8 @@ hub6, where Linux moves the port (uart_change_port).
 
 ## sysfs gaps
 
-**Location**: `fs/kernfs/`, `fs/kernfs/sysfs.rs`, `base/`, `block/genhd.rs`,
-`net/sysfs.rs`, `hw/pci/driver.rs`
+**Location**: `fs/filesystems/kernfs/`, `fs/filesystems/kernfs/sysfs.rs`,
+`base/`, `block/genhd.rs`, `net/sysfs.rs`, `hw/pci/driver.rs`
 
 - No power/ directories (Linux dpm_sysfs_add: control, runtime_status,
   wakeup ...), no /sys/power, /sys/firmware/{acpi,dmi,efi} or
@@ -600,7 +600,7 @@ hub6, where Linux moves the port (uart_change_port).
 
 ## Mount flag gaps
 
-**Location**: `fs/misc.rs` sys_mount/sys_umount2, `fs/mount/`
+**Location**: `fs/mount/syscall.rs` sys_mount/sys_umount2, `fs/mount/`
 
 Accepted without effect: MS_SILENT, MS_MANDLOCK, MS_POSIXACL,
 MS_I_VERSION, MS_LAZYTIME. Mount options are
@@ -620,7 +620,7 @@ NS_MNT_GET_INFO's nr_mounts is a walk of its tree under NAMESPACE_SEM
 
 ## nullfs gaps
 
-**Location**: `fs/nullfs.rs`, `fs/mount/tree.rs` init_mount_tree,
+**Location**: `fs/filesystems/nullfs.rs`, `fs/mount/tree.rs` init_mount_tree,
 `fs/fsstruct.rs` KTHREAD_FS
 
 The nullfs root (Linux 7.0), the kernel threads' private nullfs (7.3)
@@ -654,7 +654,7 @@ PTRACE_SET_SYSCALL_INFO is unknown (EIO).
 
 ## NETLINK_ROUTE / SIOC* subset gaps
 
-**Location**: `net/netlink/rtnetlink.rs`, `net/core/neigh_nl.rs`, `net/devioctl.rs`
+**Location**: `net/netlink/rtnetlink/`, `net/core/neigh_nl.rs`, `net/devioctl.rs`
 
 Neighbours: nda_cacheinfo.ndm_refcnt is always 0.
 Routing rules (`net/core/fib_rules.rs`): output lookups and `ip route get`
@@ -766,13 +766,11 @@ well, and the test must allow for that.
 **Location**: `bpf/interp.rs`, `net/inet/` (fib lookup, ICMP type
 tables), `io/` fd tables, ioctl and netlink type tables
 
-The syscall lookup table (`syscall.rs`) now clamps indices with
-`util::array_index_nospec` (backed by `arch::barrier::array_index_mask_nospec`),
-but other user- and network-indexed tables do not yet: an index is
-bounds-checked, yet a mispredicted check can read past the table
-speculatively and leave a trace in the cache. The BPF interpreter running
-unprivileged classic filters is the most exposed. Ranked as P15 in
-`doc/res/hk-linux-cve-patterns.md`.
+User- and network-indexed tables outside `syscall.rs` do not apply
+`util::array_index_nospec`: an index is bounds-checked, yet a mispredicted
+check can read past the table speculatively and leave a trace in the cache.
+The BPF interpreter running unprivileged classic filters is the most exposed.
+Ranked as P15 in `doc/res/hk-linux-cve-patterns.md`.
 
 ## Rare QEMU crash in the arm64 boot test (host CPU suspected)
 
@@ -794,7 +792,7 @@ stress-test CPUs 2 and 5, or keep gate QEMUs off them (taskset).
 **Location**: unknown (CPU 0, right after `FAULT_SEGV_ACCERR`, i.e. while
 `FAULT_SIGILL` runs `udf` in user mode)
 
-One "KERNEL PANIC" from the arm64 `exceptions.rs` kernel instruction
+One "KERNEL PANIC" from the arm64 `arch/aarch64/exceptions.rs` kernel instruction
 abort handler, rare across many `make check-arm` runs (QEMU neoverse-n1
 with PAN, -smp 4); its registers are not known. The panic message has
 ESR, ELR, FAR, SPSR, LR, SP and the task, and the registers and the page
@@ -812,21 +810,19 @@ stack, the stack area's lazy flush, ASID rollover.
 
 ## tmpfs gaps
 
-**Location**: `fs/ramfs/tmpfs.rs`, `fs/ramfs/mod.rs`, `mm/filemap.rs`
+**Location**: `fs/filesystems/ramfs/tmpfs.rs`, `fs/filesystems/ramfs/mod.rs`,
+`mm/cache/filemap.rs`
 
-tmpfs/shmem pages (including SysV shm, memfd, and `MAP_SHARED|MAP_ANONYMOUS`)
-are swap-backed via `reclaim_shmem_page`/`shmem_swapin` (respecting `noswap`
-and `swapoff`). Remaining tmpfs gaps: `huge=` takes only
-`never`, `mpol=` and quota options are refused (`EINVAL`), as on a Linux
-without THP, NUMA or `CONFIG_TMPFS_QUOTA`. `inode32` is recorded and shown
-but inode numbers do not wrap at 2^32 (Linux `shmem_reserve_inode`).
-`F_SEAL_WRITE` (`mm/memfd.rs` fcntl) does not wait for or refuse pages
-pinned by other references (Linux `memfd_wait_for_pins`: `EBUSY` after
-waiting).
+`huge=` takes only `never`; `mpol=` and quota options are refused (`EINVAL`),
+as on a Linux without THP, NUMA, or `CONFIG_TMPFS_QUOTA`. `inode32` is
+recorded and shown, but inode numbers do not wrap at 2^32 (Linux
+`shmem_reserve_inode`). `F_SEAL_WRITE` (`mm/cache/memfd.rs` fcntl) does not
+wait for or refuse pages pinned by other references (Linux
+`memfd_wait_for_pins`: `EBUSY` after waiting).
 
 ## Fault injection and debugfs gaps
 
-**Location**: `mm/fault_inject.rs`, `fs/debugfs.rs`
+**Location**: `mm/alloc/fault_inject.rs`, `fs/filesystems/debugfs.rs`
 
 - Only fail-nth injects: fault_create_debugfs_attr's generic files
   (probability, interval, times, space, verbose, verbose_ratelimit_*,
@@ -848,7 +844,7 @@ waiting).
 
 ## tracefs gaps
 
-**Location**: `fs/tracefs.rs`
+**Location**: `fs/filesystems/tracefs.rs`
 
 - No instances/ directory (tracefs_create_instance_dir: mkdir/rmdir of
   trace instances), so nothing removes a tracefs entry at run time.
@@ -862,12 +858,11 @@ waiting).
 
 ## Buffer head gaps
 
-**Location**: `fs/pageio/buffer.rs`, `mm/filemap.rs`
+**Location**: `fs/pageio/buffer.rs`, `mm/cache/filemap.rs`
 
 - A page truncated while one of its buffers is still referenced (the
   per-CPU LRU of another CPU, a holder) leaves its mapping with its
-  buffers and its frame (Linux frees both later in shrink_folio_list,
-  from the file LRU, which hk lacks: Memory management gaps).
+  buffers and its frame until reclaim strips them.
 - hk's folios are a page: a block device's soft block size above a
   page (BLKBSZSET up to 64K) gives its cache page-sized buffers, and
   bdev_getblk of such a block is EINVAL (Linux makes large folios of
@@ -882,7 +877,7 @@ waiting).
 
 ## renameat2 flag gaps
 
-**Location**: `fs/ramfs/`, `fs/vfat/mod.rs`
+**Location**: `fs/filesystems/ramfs/`, `modules/fs/vfat/lib.rs`
 
 - RENAME_WHITEOUT is EINVAL everywhere; Linux tmpfs makes whiteouts
   (shmem_whiteout).
@@ -890,7 +885,7 @@ waiting).
 
 ## Kernel heap (slab) gaps
 
-**Location**: `mm/slab.rs`, `mm/heap.rs`
+**Location**: `mm/alloc/slab.rs`, `mm/alloc/heap.rs`
 
 The heap is the slab allocator over the page allocator, so it grows
 with RAM (empty slabs are drained under pressure via `SLAB_SHRINKER`);
@@ -925,7 +920,7 @@ last page and bss of each segment (copied).
 
 ## Scheduler gaps (deviations from Linux)
 
-**Location**: `task/fair.rs`, `task/percpu.rs`
+**Location**: `task/sched/fair.rs`, `task/sched/core.rs`
 
 - EEVDF scans a list per pick and computes the average vruntime per use
   (Linux: an rbtree augmented with min_vruntime and incremental sums,
@@ -1042,7 +1037,7 @@ its own down to the URB.
 
 ## /proc/<pid>/smaps gaps
 
-**Location**: `kernel/fs/proc/task_mmu.rs`
+**Location**: `fs/filesystems/proc/task_mmu.rs`
 
 - A tmpfs page swapped out and no longer in the page table is not in
   `Swap` (Linux smaps_pte_hole_lookup, shmem_swap_usage).
@@ -1081,7 +1076,7 @@ its own down to the URB.
 
 ## TLB gaps
 
-**Location**: `arch/x86_64/tlb.rs`, `mm/tlb.rs`, `arch/aarch64/`
+**Location**: `arch/x86_64/tlb.rs`, `mm/pgtable/tlb.rs`, `arch/aarch64/`
 
 - x86 has no PCID and no global pages (CR4.PGE clear): every CR3 write
   drops the whole TLB, kernel entries included (Linux: PCID-tagged
@@ -1187,13 +1182,9 @@ Designs that grew one commit at a time. Tag = roadmap phase
   nothing (the other events have no fsnotify hooks in the VFS
   operations); rename has no
   IN_MOVED_FROM/IN_MOVED_TO cookie pairing (Linux fsnotify_get_cookie).
-- **Copied helpers** (J, or as touched): `current_time` in perm, procfs
-  and ramfs, `current_time_secs` in ipc msg/sem/shm;
-  user-timespec readers each validating (futex `read_user_timeout`,
-  poll `read_ts`, mqueue, posix_timer...; Linux get_timespec64); Timespec
-  types `time::Timespec`, `LinuxTimespec` (time_syscall), `SemTimespec`
-  (ipc/sem); Timeval types in task/misc and time_syscall, plus
-  `TimexTimeval`.
+- **Copied helpers** (J, or as touched): `current_time` in `fs/perm.rs`,
+  `fs/filesystems/proc/mod.rs`, and `fs/filesystems/ramfs/mod.rs`;
+  `current_time_secs` in `ipc/{msg,sem,shm,util}.rs`.
 - **ID allocators** (J): PidMap, fdbits, IPC ids, and plain counters
   (bpf map ids, mqueue ids, which wrap with no collision check) move
   onto `util/ida.rs` (or an IDR), as sd, virtio-blk, virtio and
@@ -1201,24 +1192,23 @@ Designs that grew one commit at a time. Tag = roadmap phase
   word at a time (Linux ida: an xarray of 1 KiB chunks), so a large
   one (UNNAMED_DEV_IDA, up to 2^20 ids) copies itself under its lock
   every 64 ids and needs one large GFP_ATOMIC block.
-- **procfs** (H): a file is generated whole (no seq_file records): an
-  open file's reads continuing one another see one generation, where
-  Linux generates record by record, so a long file's later chunks are
-  as old as its first.
-  `fs/proc/mod.rs` `proc_d_delete` keeps the dentries of a dead task
-  cached at their last put (Linux pid_delete_dentry, the d_delete of
-  pid_dentry_operations: proc_inode_is_dead); they go only when
-  `proc_revalidate` or the shrinker finds them.
+- **procfs** (H): single-show `/proc` files generate their full buffer
+  on open via `SeqFile` (`fs/seq_file.rs`), so continued reads see one
+  generation rather than streaming record by record.
+  `fs/filesystems/proc/mod.rs` `proc_d_delete` keeps the dentries of a
+  dead task cached at their last put (Linux `pid_delete_dentry`, the
+  `d_delete` of `pid_dentry_operations`: `proc_inode_is_dead`); they go
+  only when `proc_revalidate` or the shrinker finds them.
 - **Stale comments** (as touched): "for now"/TODO markers.
 
 ## Review gaps, by phase
 
 Tag = roadmap phase (doc/ROADMAP.md).
 
-1. **pcp_free drains the hot end** (J). `mm/page_alloc.rs` `pcp_free`: a
+1. **pcp_free drains the hot end** (J). `mm/alloc/page_alloc.rs` `pcp_free`: a
    freed page is pushed at the head and a drain pops from the head;
    Linux returns the cold tail.
-3. **memblock does not grow its arrays** (J). `mm/memblock.rs`: 512
+3. **memblock does not grow its arrays** (J). `mm/alloc/memblock.rs`: 512
    ranges per set; RAM ranges past that are dropped with a warning (as
    Linux before memblock_allow_resize), but a reservation past it still
    panics; Linux doubles the arrays then (memblock_double_array).
@@ -1279,7 +1269,7 @@ Tag = roadmap phase (doc/ROADMAP.md).
     about 200 ms spinning in user mode, 96 counted as user time, 100
     wanted (`user/boot_tester/proc/system/cpu_acct.rs` `user`). Cause
     unproven. The split is the exact runtime scaled by the ticks of the
-    process's whole life (`task/cputime.rs` `cputime_adjust`, as
+    process's whole life (`task/sched/cputime.rs` `cputime_adjust`, as
     Linux), so ticks that a busy host delays or merges leave part of
     the new runtime to the old ratio, and boot_tester's life so far is
     mostly system time. To tell: print the raw tick counts, or spin in
@@ -1297,7 +1287,7 @@ Tag = roadmap phase (doc/ROADMAP.md).
 
 ## Namespace file gaps
 
-**Location**: `fs/pseudo/nsfs.rs`, `ns/setns.rs`
+**Location**: `fs/filesystems/pseudo/nsfs.rs`, `ns/setns.rs`
 
 No time namespaces (CLONE_NEWTIME, the time and time_for_children
 links). No nsfs file handles (File handle gaps).
@@ -1313,7 +1303,7 @@ the ACPI PM timer, which hk lacks.
 
 ## `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)` is not enforced
 
-**Location**: `task/misc.rs` (`prctl_tsc`), `arch/x86_64/`
+**Location**: `task/prctl.rs` (`prctl_tsc`), `arch/x86_64/`
 
 `PR_SET_TSC` stores the preference and `PR_GET_TSC` reads it back, but
 `CR4.TSD` is never toggled on context switch (Linux `set_tsc_mode` /
@@ -1332,7 +1322,7 @@ ntp_update_frequency).
 Non-fatal gaps observed during Debian L7 (`DEB_SYSTEMD`) bring-up that
 systemd degrades around cleanly:
 
-- **`MOUNT_ATTR_IDMAP` (`fs/mount_api.rs`)**: `mount_setattr` rejects
+- **`MOUNT_ATTR_IDMAP` (`fs/mount/mount_api.rs`)**: `mount_setattr` rejects
   `MOUNT_ATTR_IDMAP` (`EOPNOTSUPP` in `attr_set`, `EINVAL` in `attr_clr`);
   ID-mapped mounts (`userns_fd` UID/GID translation in VFS) are not
   implemented.
@@ -1345,10 +1335,10 @@ systemd degrades around cleanly:
   helpers (`(sd-umount)`, `(sd-remount)`, `(sd-sync)`).
 - **`NETLINK_AUDIT` (`net/`)**: `NETLINK_AUDIT` returns `EPROTONOSUPPORT`
   (systemd logs to journald directly).
-- **IPv6 deferred features (`net/inet6/`, `net/ipv6.rs`)**: MLDv2
+- **IPv6 deferred features (`net/inet6/`, `net/inet6/ipv6.rs`)**: MLDv2
   multicast routing (`MRT6`), IPsec/XFRM (`AH`/`ESP`), Mobile IPv6
   routing/home-address extension headers, and IPv6 nexthop objects
   (`RTM_NEWNEXTHOP` `AF_INET6`) are not implemented.
-- **`autofs4` idle expiry (`fs/autofs/`)**: `AUTOFS_IOC_EXPIRE_MULTI` and
+- **`autofs4` idle expiry (`fs/filesystems/autofs/`)**: `AUTOFS_IOC_EXPIRE_MULTI` and
   `AUTOFS_DEV_IOCTL_EXPIRE` support `AUTOFS_EXP_IMMEDIATE`, while
   time-based idle-timeout expiry returns `EAGAIN` (nothing expired).
