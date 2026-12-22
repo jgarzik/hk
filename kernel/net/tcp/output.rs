@@ -28,12 +28,15 @@ use super::cb::{
 };
 use super::recovery::{CaState, tag, tso_segs};
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::IpAddr;
 use crate::net::csum::{csum_view, finish, pseudo};
 use crate::net::gso::{Gso, GsoType};
 use crate::net::inet::ipv4::{self, IPPROTO_TCP, Ipv4Addr};
+use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::mib::*;
 use crate::net::skb::data::View;
 use crate::net::skb::{Sacks, SkBuff, TX_HEADROOM, TcpSkbCb};
+use crate::net::uapi::Family;
 
 /// TCP header without options
 pub const HLEN: usize = 20;
@@ -1319,13 +1322,65 @@ pub fn checksum(saddr: Ipv4Addr, daddr: Ipv4Addr, seg: View<'_>) -> u16 {
     finish(init, csum_view(seg))
 }
 
-/// Endpoints of a segment on the wire
+/// Endpoints of a segment on the wire (IPv4 or IPv6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Tuple {
-    pub laddr: Ipv4Addr,
+    pub laddr: IpAddr,
     pub lport: u16,
-    pub raddr: Ipv4Addr,
+    pub raddr: IpAddr,
     pub rport: u16,
+}
+
+impl Tuple {
+    #[inline]
+    pub const fn v4(laddr: Ipv4Addr, lport: u16, raddr: Ipv4Addr, rport: u16) -> Self {
+        Self {
+            laddr: IpAddr::V4(laddr),
+            lport,
+            raddr: IpAddr::V4(raddr),
+            rport,
+        }
+    }
+
+    #[inline]
+    pub const fn v6(laddr: Ipv6Addr, lport: u16, raddr: Ipv6Addr, rport: u16) -> Self {
+        Self {
+            laddr: IpAddr::V6(laddr),
+            lport,
+            raddr: IpAddr::V6(raddr),
+            rport,
+        }
+    }
+
+    #[inline]
+    pub const fn family(&self) -> Family {
+        self.laddr.family()
+    }
+
+    #[inline]
+    pub const fn v4_addrs(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        match (self.laddr, self.raddr) {
+            (IpAddr::V4(l), IpAddr::V4(r)) => Some((l, r)),
+            _ => None,
+        }
+    }
+
+    /// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to `IpAddr::V4`
+    /// so dual-stack `IPV6_MAPPED` connections share the IPv4 `ehash` keyspace
+    /// with wire IPv4 packets.
+    #[inline]
+    pub fn canonical(self) -> Self {
+        let norm = |a: IpAddr| match a {
+            IpAddr::V6(v6) => IpAddr::from_v4_mapped(v6),
+            IpAddr::V4(_) => a,
+        };
+        Self {
+            laddr: norm(self.laddr),
+            lport: self.lport,
+            raddr: norm(self.raddr),
+            rport: self.rport,
+        }
+    }
 }
 
 /// The header of `h` into `b` (options in Linux's order and padding,
@@ -1441,35 +1496,48 @@ pub fn put_seg(skb: &mut SkBuff, h: &Seg) -> Option<()> {
 }
 
 /// A segment's header (at `skb`'s data) from `t.laddr:lport` to
-/// `t.raddr:rport`, the checksum left to the device (Linux
-/// tcp_transmit_skb's th->source / th->dest and __tcp_v4_send_check)
+/// `t.raddr:rport`, the checksum left to the device for IPv4 or computed
+/// inline for IPv6 (Linux tcp_transmit_skb's th->source / th->dest and
+/// __tcp_v4_send_check / __tcp_v6_send_check)
 pub fn finish_hdr(skb: &mut SkBuff, t: &Tuple) -> Option<()> {
-    let len = skb.len();
-    let d = skb.head_mut()?;
-    if d.len() < HLEN {
-        return None;
+    let t = t.canonical();
+    match (t.laddr, t.raddr) {
+        (IpAddr::V4(laddr), IpAddr::V4(raddr)) => {
+            let len = skb.len();
+            let d = skb.head_mut()?;
+            if d.len() < HLEN {
+                return None;
+            }
+            d[0..2].copy_from_slice(&t.lport.to_be_bytes());
+            d[2..4].copy_from_slice(&t.rport.to_be_bytes());
+            let init = ipv4::pseudo_header_checksum(laddr, raddr, IPPROTO_TCP, len as u16);
+            d[16..18].copy_from_slice(&pseudo(init).to_be_bytes());
+            skb.csum_partial(16);
+            {
+                let m = skb.v4_or_init();
+                m.saddr = laddr;
+                m.daddr = raddr;
+            }
+            Some(())
+        }
+        (IpAddr::V6(laddr), IpAddr::V6(raddr)) => finish_hdr6(skb, laddr, t.lport, raddr, t.rport),
+        _ => None,
     }
-    d[0..2].copy_from_slice(&t.lport.to_be_bytes());
-    d[2..4].copy_from_slice(&t.rport.to_be_bytes());
-    let init = ipv4::pseudo_header_checksum(t.laddr, t.raddr, IPPROTO_TCP, len as u16);
-    d[16..18].copy_from_slice(&pseudo(init).to_be_bytes());
-    skb.csum_partial(16);
-    {
-        let m = skb.v4_or_init();
-        m.saddr = t.laddr;
-        m.daddr = t.raddr;
-    }
-    Some(())
 }
 
 /// A header-only segment `h` from `t`, ready for IP (no socket: RSTs
 /// for unknown tuples, a listener's stray-ACK reset), its checksum done
 /// (Linux ip_send_unicast_reply)
 pub fn build(h: &Seg, t: &Tuple, gfp: Gfp) -> Option<Box<SkBuff>> {
+    let t = t.canonical();
     let mut skb = SkBuff::alloc_tx(0, gfp)?;
     put_seg(&mut skb, h)?;
-    finish_hdr(&mut skb, t)?;
-    skb.checksum_help().then_some(skb)
+    finish_hdr(&mut skb, &t)?;
+    if t.family() == Family::Inet {
+        skb.checksum_help().then_some(skb)
+    } else {
+        Some(skb)
+    }
 }
 
 /// Complete an IPv6 TCP segment header (ports and IPv6 pseudo-header checksum).

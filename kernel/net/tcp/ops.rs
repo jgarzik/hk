@@ -9,9 +9,10 @@ use core::sync::atomic::Ordering;
 use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
+use crate::net::IpAddr;
 use crate::net::core::dev;
 use crate::net::core::sock_reuseport;
-use crate::net::inet::af_inet::{self, IPPROTO_TCP as PROTO_TCP, SOL_IP};
+use crate::net::inet::af_inet::{self, IPPROTO_TCP as PROTO_TCP};
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::msg::{
     MSG_DONTWAIT, MSG_ERRQUEUE, MSG_FASTOPEN, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
@@ -38,7 +39,7 @@ pub(super) fn tcp_recvmsg(
     flags: i32,
 ) -> Result<usize, KernelError> {
     if flags & MSG_ERRQUEUE != 0 {
-        return af_inet::ip_recv_error(&s.sk, &s.inet, m);
+        return s.af_ops().recv_error(s, m);
     }
     let mut g = s.lock_sock();
     let r = recvmsg_locked(s, &mut g, m, flags);
@@ -481,10 +482,7 @@ impl ProtoOps for TcpSock {
             if g.cb.state == TcpState::Listen {
                 orphan(g);
                 self.sk.set_flag(sf::ACCEPTCONN, false);
-                self.sk
-                    .net
-                    .tcp
-                    .listen_del(self.inet.get().sport, &self.arc());
+                self.sk.net.tcp.listen_del(self.addr().sport, &self.arc());
                 g.cb.set_closed(out);
                 // Its children stop as the owner (Linux tcp_close ->
                 // inet_csk_listen_stop under lock_sock, after TCP_CLOSE)
@@ -515,37 +513,49 @@ impl ProtoOps for TcpSock {
         }
         let me = self.arc();
         let mut g = self.lock_sock();
-        if g.cb.state != TcpState::Closed || self.inet.get().sport != 0 {
+        if g.cb.state != TcpState::Closed || self.addr().sport != 0 {
             return Err(KernelError::InvalidArgument);
         }
         let no_port = port == 0 && self.inet.flag(ipf::BIND_NO_PORT);
+        let ip = IpAddr::V4(addr);
         // Like Linux inet_bind: the address is set before the bhash entry
         // is published (conflict checks read it under bhash), reset if
         // that fails
-        self.inet.set_saddrs(addr, addr);
+        let snap = {
+            let mut ad = self.addr.lock();
+            ad.rcv_saddr = ip;
+            ad.saddr = ip;
+            *ad
+        };
+        self.sync_inet_addr(&snap);
         let p = if no_port {
             0
         } else {
             let range = self.sk.net.port_range.get();
-            match self
-                .sk
-                .net
-                .tcp
-                .bind(&me, &self.bind_info(addr), port, range)
-            {
+            match self.sk.net.tcp.bind(&me, &self.bind_info(ip), port, range) {
                 Ok(p) => p,
                 Err(e) => {
-                    self.inet
-                        .set_saddrs(Ipv4Addr::default(), Ipv4Addr::default());
+                    let unspec = IpAddr::V4(Ipv4Addr::default());
+                    let snap = {
+                        let mut ad = self.addr.lock();
+                        ad.rcv_saddr = unspec;
+                        ad.saddr = unspec;
+                        *ad
+                    };
+                    self.sync_inet_addr(&snap);
                     return Err(e);
                 }
             }
         };
         g.bound = !no_port;
-        let mut s = self.inet.addr.lock();
-        s.sport = p;
-        s.addr_lock = !addr.is_unspecified();
-        s.port_lock = port != 0;
+        let snap = {
+            let mut s = self.addr.lock();
+            s.sport = p;
+            s.addr_lock = !addr.is_unspecified();
+            s.port_lock = port != 0;
+            *s
+        };
+        self.sync_inet_addr(&snap);
         Ok(())
     }
 
@@ -617,7 +627,7 @@ impl ProtoOps for TcpSock {
         // answered at its release, before `apply` would copy them
         // (Linux tcp_conn_request reads the listener itself)
         *self.listen_opts.lock() = g.cb.opts;
-        let port = self.inet.get().sport;
+        let port = self.addr().sport;
         if let Err(e) = self.sk.net.tcp.listen_add(&me) {
             // Linux inet_csk_listen_start: closed, its port kept
             g.cb.state = TcpState::Closed;
@@ -672,19 +682,7 @@ impl ProtoOps for TcpSock {
     }
 
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
-        let a = self.inet.get();
-        if peer {
-            if a.dport == 0 || matches!(self.state(), TcpState::Closed | TcpState::SynSent) {
-                return Err(KernelError::NotConnected);
-            }
-            return Ok(af_inet::sin_bytes(a.daddr, a.dport));
-        }
-        let addr = if a.rcv_saddr.is_unspecified() {
-            a.saddr
-        } else {
-            a.rcv_saddr
-        };
-        Ok(af_inet::sin_bytes(addr, a.sport))
+        self.af_ops().fill_sockaddr(self, peer)
     }
 
     /// Linux tcp_poll: the lockless view (READ_ONCE fields)
@@ -814,19 +812,25 @@ impl ProtoOps for TcpSock {
             SOL_SOCKET if opt == SO_KEEPALIVE => Some(self.set_keepalive(v)),
             SOL_SOCKET if opt == SO_RCVLOWAT => Some(self.set_rcvlowat(v)),
             SOL_SOCKET => None,
-            SOL_IP => Some(self.set_ip_opt(opt, v)),
             PROTO_TCP => Some(self.set_tcp_opt(opt, v)),
-            _ => Some(Err(KernelError::NoProtocolOption)),
+            _ => Some(
+                self.af_ops()
+                    .setsockopt(self, level, opt, v)
+                    .unwrap_or(Err(KernelError::NoProtocolOption)),
+            ),
         }
     }
 
     fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
         match level {
             SOL_SOCKET => None,
-            SOL_IP => Some(self.inet.getsockopt(opt)),
             PROTO_TCP => Some(self.get_tcp_opt(opt)),
             // Linux do_ip_getsockopt: other levels are EOPNOTSUPP
-            _ => Some(Err(KernelError::OperationNotSupported)),
+            _ => Some(
+                self.af_ops()
+                    .getsockopt(self, level, opt)
+                    .unwrap_or(Err(KernelError::OperationNotSupported)),
+            ),
         }
     }
 
@@ -862,7 +866,7 @@ impl ProtoOps for TcpSock {
 impl TcpSock {
     /// SOL_IP setsockopt (Linux `do_ip_setsockopt` + `icsk_sync_mss` on
     /// `IP_OPTIONS`)
-    pub(super) fn set_ip_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
+    pub(crate) fn set_ip_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
         if opt == af_inet::IP_OPTIONS {
             // Parse outside the socket lock (usercopy), then install
             // `inet.opt` and `cb.ext_hdr_len` atomically inside `step`.

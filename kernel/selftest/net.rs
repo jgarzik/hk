@@ -44,10 +44,12 @@ pub(super) fn run(check: &mut dyn FnMut(&str, bool, u64)) {
             if let Some(lo) = net.loopback().map(|l| alloc::sync::Arc::downgrade(&l)) {
                 // A Fast Open cookie under its key, which a later
                 // namespace at its address would have too
+                use crate::net::IpAddr;
                 use crate::net::tcp::metrics;
                 let key = metrics::Key::of(&net);
-                metrics::cache_set(key, extra, extra, 1460, None, false, 0, 0);
-                let cached = || metrics::cache_get(key, extra, extra, 0).0;
+                let extra_ip = IpAddr::V4(extra);
+                metrics::cache_set(key, extra_ip, extra_ip, 1460, None, false, 0, 0);
+                let cached = || metrics::cache_get(key, extra_ip, extra_ip, 0).0;
                 check("netns_tfo_cached", cached() == 1460, u64::from(cached()));
                 drop(net);
                 // Unregistered and freed: its neighbour entries, addresses

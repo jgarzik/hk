@@ -32,6 +32,7 @@ use alloc::sync::{Arc, Weak};
 
 use crate::sync::Spinlock;
 
+use super::af_ops::TcpAfOps;
 use super::cb::{OOW_RATELIMIT, PAWS_WRAP, Seg, SegIn, Seq, TIMEWAIT_LEN, TcpCb, TcpState, flags};
 use super::output::Tuple;
 use super::timer::now_ms;
@@ -40,9 +41,10 @@ use crate::net::inet::ipv4::IpParams;
 use crate::net::inet::port::BindInfo;
 use crate::net::mib::{
     LINUX_MIB_PAWS_TW_REJECTED, LINUX_MIB_TCPACKSKIPPEDFINWAIT2, LINUX_MIB_TCPACKSKIPPEDTIMEWAIT,
-    NetMib, TCP_MIB_OUTSEGS,
+    NetMib,
 };
 use crate::net::skb::SkBuff;
+use crate::net::uapi::Family;
 use crate::sync::rcu::RcuPuts;
 use crate::time::timer::ArcTimer;
 use crate::util::list::Link;
@@ -329,6 +331,12 @@ impl TwCb {
 
 pub struct TimeWait {
     pub tuple: Tuple,
+    /// Socket address family (`Family::Inet` or `Family::Inet6`; Linux
+    /// `tw_family`, used to filter `/proc/net/tcp` vs `/proc/net/tcp6` and
+    /// `sock_diag`).
+    pub sk_family: Family,
+    /// Network-layer operations for stateless ACK/RST replies.
+    af_ops: &'static dyn TcpAfOps,
     /// Port owner record for the bind rules (`tw` set)
     pub bind: BindInfo,
     net: Arc<NetNamespace>,
@@ -364,8 +372,11 @@ impl Drop for TimeWait {
 
 impl TimeWait {
     /// Entry for `cb` (already in TIME_WAIT); register with [`start`]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         net: Arc<NetNamespace>,
+        sk_family: Family,
+        af_ops: &'static dyn TcpAfOps,
         tuple: Tuple,
         bind: BindInfo,
         by_bind: bool,
@@ -381,7 +392,9 @@ impl TimeWait {
         }
         tn.tw_add();
         let r = try_arc_cyclic(|me| Self {
-            tuple,
+            tuple: tuple.canonical(),
+            sk_family,
+            af_ops,
             bind,
             net,
             params,
@@ -435,6 +448,16 @@ impl TimeWait {
     /// Its connection's SO_MARK (Linux tw_mark)
     pub(super) fn mark(&self) -> u32 {
         self.params.mark
+    }
+
+    /// Its IPv4 transmit parameters (used by `IPV4_SPECIFIC::send_tw_ack`).
+    pub(super) fn params(&self) -> IpParams {
+        self.params
+    }
+
+    /// Bound output interface index (0 = any).
+    pub(super) fn oif(&self) -> u32 {
+        self.oif
     }
 
     /// TIME_WAIT or FIN_WAIT2 (/proc/net/tcp: Linux tw_substate)
@@ -517,10 +540,10 @@ impl TimeWait {
             }
             TwStatus::Rst => {
                 drop(g);
-                // Linux do_time_wait's TCP_TW_RST: tcp_v4_send_reset,
-                // inet_twsk_deschedule_put
+                // Linux do_time_wait's TCP_TW_RST: tcp_v4_send_reset /
+                // tcp_v6_send_reset, inet_twsk_deschedule_put
                 if let Some(r) = super::output::reset_for(&s) {
-                    super::send_reset(&self.net, &self.tuple, &r, &skb);
+                    self.af_ops.send_reset(&self.net, &self.tuple, &r, &skb);
                 }
                 self.kill();
             }
@@ -542,10 +565,9 @@ impl TimeWait {
         self.send_ack(&h);
     }
 
-    /// Transmit `h` (Linux tcp_v4_send_ack: an skb of its own, GFP_ATOMIC)
+    /// Transmit `h` (Linux tcp_v4_send_ack / tcp_v6_send_ack)
     fn send_ack(&self, h: &Seg) {
-        super::xmit(&self.net, &self.tuple, h, self.params, self.oif);
-        self.net.mib.tcp.inc(TCP_MIB_OUTSEGS);
+        self.af_ops.send_tw_ack(self, h);
     }
 }
 

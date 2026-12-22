@@ -85,7 +85,6 @@ impl IpAddr {
     }
 
     #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "family-neutral IpAddr API"))]
     pub const fn family(self) -> Family {
         match self {
             Self::V4(_) => Family::Inet,
@@ -95,7 +94,6 @@ impl IpAddr {
 
     /// Convert an IPv6 address, unwrapping IPv4-mapped `::ffff:a.b.c.d` into `V4`.
     #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "family-neutral IpAddr API"))]
     pub fn from_v4_mapped(addr: Ipv6Addr) -> Self {
         match addr.to_ipv4_mapped() {
             Some(v4) => Self::V4(v4),
@@ -121,7 +119,6 @@ impl IpAddr {
     }
 
     #[inline]
-    #[expect(dead_code, reason = "family-neutral IpAddr API")]
     pub fn is_loopback(self) -> bool {
         match self {
             Self::V4(a) => a.is_loopback(),

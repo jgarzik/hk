@@ -13,6 +13,7 @@ use core::fmt::Write;
 
 use super::cb::Foc;
 use super::output::Tuple;
+use crate::net::IpAddr;
 use crate::util::error::KernelError;
 
 /// Bytes of one key (Linux TCP_FASTOPEN_KEY_LENGTH) and of a primary
@@ -78,16 +79,29 @@ impl Ctx {
 
 /// Linux __tcp_fastopen_cookie_gen_cipher: siphash of the SYN's source
 /// and destination addresses as they lie in its IP header (from
-/// `t.raddr` to `t.laddr`), 8 bytes little-endian
+/// `t.raddr` to `t.laddr`), 8 bytes little-endian (both IPv4 and IPv6)
 pub fn cookie(key: &[u64; 2], t: &Tuple) -> Foc {
-    let mut b = [0u8; 8];
-    b[..4].copy_from_slice(&t.raddr.0.to_be_bytes());
-    b[4..].copy_from_slice(&t.laddr.0.to_be_bytes());
+    let t = t.canonical();
+    let h = match (t.raddr, t.laddr) {
+        (IpAddr::V4(r), IpAddr::V4(l)) => {
+            let mut b = [0u8; 8];
+            b[..4].copy_from_slice(&r.0.to_be_bytes());
+            b[4..].copy_from_slice(&l.0.to_be_bytes());
+            crate::util::siphash::siphash_bytes(*key, &b)
+        }
+        (IpAddr::V6(r), IpAddr::V6(l)) => {
+            let mut b = [0u8; 32];
+            b[..16].copy_from_slice(&r.octets());
+            b[16..].copy_from_slice(&l.octets());
+            crate::util::siphash::siphash_bytes(*key, &b)
+        }
+        _ => 0,
+    };
     let mut f = Foc {
         len: 8,
         ..Foc::default()
     };
-    f.val[..8].copy_from_slice(&crate::util::siphash::siphash_bytes(*key, &b).to_le_bytes());
+    f.val[..8].copy_from_slice(&h.to_le_bytes());
     f
 }
 
@@ -203,12 +217,7 @@ mod tests {
     /// A backup key's cookie still checks, as key 2
     #[test]
     fn backup_key_checks() {
-        let t = Tuple {
-            laddr: Ipv4Addr(0x7f00_0001),
-            lport: 80,
-            raddr: Ipv4Addr(0x7f00_0002),
-            rport: 9,
-        };
+        let t = Tuple::v4(Ipv4Addr(0x7f00_0001), 80, Ipv4Addr(0x7f00_0002), 9);
         let a = [7u8; KEY_LEN];
         let b = [9u8; KEY_LEN];
         let old = Ctx::new(&a, None);

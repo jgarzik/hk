@@ -14,6 +14,7 @@ use core::sync::atomic::Ordering;
 use super::cb::{Live, RTO_INIT, RTO_MAX, TcpCb, TcpState, Tmr};
 use super::timer::now_ms;
 use crate::fs::filesystems::proc::seq::{self, SeqBuf};
+use crate::net::uapi::Family;
 
 /// tcpi_options bits
 const OPT_TIMESTAMPS: u8 = 1;
@@ -262,7 +263,7 @@ impl ProcView {
 /// get_tcp4_sock): the state and queue sizes from `Snap`, the rest from
 /// the control block's `Live` fields; never waiting for an owner
 fn sock_line(m: &mut SeqBuf, i: usize, s: &super::TcpSock, now: u64) {
-    let a = s.inet.get();
+    let a = s.addr();
     let ino = s.sk.ino.load(Ordering::Relaxed);
     let uid = s.sk.cred.euid;
     let state = s.state();
@@ -283,9 +284,9 @@ fn sock_line(m: &mut SeqBuf, i: usize, s: &super::TcpSock, now: u64) {
         l,
         "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {} {} {} {} {}",
         i,
-        raw(a.rcv_saddr),
+        raw(a.rcv_saddr.as_v4().unwrap_or_default()),
         a.sport,
-        raw(a.daddr),
+        raw(a.daddr.as_v4().unwrap_or_default()),
         a.dport,
         state.linux(),
         sndq,
@@ -310,14 +311,15 @@ fn sock_line(m: &mut SeqBuf, i: usize, s: &super::TcpSock, now: u64) {
 /// A TIME_WAIT line (Linux get_timewait4_sock)
 fn tw_line(i: usize, tw: &super::timewait::TimeWait, now: u64) -> Line {
     let t = &tw.tuple;
+    let (laddr, raddr) = t.v4_addrs().unwrap_or_default();
     let mut l = Line::new();
     let _ = write!(
         l,
         "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x}",
         i,
-        raw(t.laddr),
+        raw(laddr),
         t.lport,
-        raw(t.raddr),
+        raw(raddr),
         t.rport,
         tw.substate().linux(),
         0,
@@ -337,14 +339,15 @@ fn tw_line(i: usize, tw: &super::timewait::TimeWait, now: u64) -> Line {
 /// A request's line (Linux get_openreq4)
 fn req_line(i: usize, r: &super::reqsk::ReqSock) -> Line {
     let (t, p) = (&r.tuple, r.pending());
+    let (laddr, raddr) = t.v4_addrs().unwrap_or_default();
     let mut l = Line::new();
     let _ = write!(
         l,
         "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:x}",
         i,
-        raw(t.laddr),
+        raw(laddr),
         t.lport,
-        raw(t.raddr),
+        raw(raddr),
         t.rport,
         TcpState::SynReceived.linux(),
         0,
@@ -361,9 +364,9 @@ fn req_line(i: usize, r: &super::reqsk::ReqSock) -> Line {
     l
 }
 
-/// `/proc/net/tcp` of `net`: listeners, then connections, requests and
-/// TIME_WAIT entries (the hash walk); a line takes no socket lock
-/// (`sock_line`), a request's its leaf
+/// `/proc/net/tcp` of `net`: IPv4 (`Family::Inet`) listeners, then
+/// connections, requests and TIME_WAIT entries (the hash walk); a line
+/// takes no socket lock (`sock_line`), a request's its leaf
 pub fn proc_net_tcp(net: &crate::net::NetNamespace) -> Vec<u8> {
     seq::generate(|m| {
         let mut l = Line::new();
@@ -382,10 +385,26 @@ pub fn proc_net_tcp(net: &crate::net::NetNamespace) -> Vec<u8> {
         let m = core::cell::RefCell::new(m);
         net.tcp.walk_rcu(
             &g,
-            |s| sock_line(&mut m.borrow_mut(), next(), s, now),
-            |s| sock_line(&mut m.borrow_mut(), next(), s, now),
-            |t| tw_line(next(), t, now).put(&mut m.borrow_mut()),
-            |r| req_line(next(), r).put(&mut m.borrow_mut()),
+            |s| {
+                if s.sk_family == Family::Inet {
+                    sock_line(&mut m.borrow_mut(), next(), s, now);
+                }
+            },
+            |s| {
+                if s.sk_family == Family::Inet {
+                    sock_line(&mut m.borrow_mut(), next(), s, now);
+                }
+            },
+            |t| {
+                if t.sk_family == Family::Inet {
+                    tw_line(next(), t, now).put(&mut m.borrow_mut());
+                }
+            },
+            |r| {
+                if r.sk_family() == Family::Inet {
+                    req_line(next(), r).put(&mut m.borrow_mut());
+                }
+            },
         );
     })
 }

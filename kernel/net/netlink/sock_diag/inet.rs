@@ -359,12 +359,7 @@ impl InetReq {
         let r = match self.protocol {
             IPPROTO_TCP => {
                 let ok = checked(KernelError::NotFound);
-                let tuple = crate::net::tcp::output::Tuple {
-                    laddr: src,
-                    lport: sport,
-                    raddr: dst,
-                    rport: dport,
-                };
+                let tuple = crate::net::tcp::output::Tuple::v4(src, sport, dst, dport);
                 crate::net::tcp::diag::one(net, &tuple, dif, &mut |e| ok(e).and_then(|()| f(e)))
             }
             IPPROTO_UDP => {

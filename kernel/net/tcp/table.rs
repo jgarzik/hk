@@ -57,11 +57,13 @@ use super::output::Tuple;
 use super::reqsk::ReqSock;
 use super::timewait::{Reuse, TimeWait};
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::NetNamespace;
 use crate::net::core::sock_reuseport;
 use crate::net::inet::ipv4::{IPPROTO_TCP, Ipv4Addr};
 use crate::net::inet::port::{self, BindInfo, Flow, Parity};
+use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::sock::sf;
+use crate::net::uapi::{AF_INET, AF_INET6, Family};
+use crate::net::{IpAddr, NetNamespace};
 use crate::sync::rcu::RcuPuts;
 use crate::util::error::KernelError;
 use crate::util::hlist_nulls::{NullsGuard, NullsHead, NullsLink};
@@ -157,7 +159,7 @@ impl Owners {
             .sk
             .iter()
             .filter(|o| !core::ptr::eq(*o, me))
-            .all(|o| !port::conflict(info, &o.bind_info(o.inet.get().rcv_saddr), true));
+            .all(|o| !port::conflict(info, &o.bind_info(o.addr().rcv_saddr), true));
         sk && self.tw.iter().all(|o| !port::conflict(info, &o.bind, true))
     }
 
@@ -230,14 +232,44 @@ pub(super) fn slots(table: usize) -> usize {
     }
 }
 
-/// Linux inet_ehashfn: a keyed hash of the namespace and four-tuple
+/// Fold an `IpAddr` to a 32-bit address word for `port::Flow` ephemeral-port
+/// hashing (IPv4 and `::ffff:a.b.c.d` use their IPv4 address; native IPv6
+/// XOR-folds its four 32-bit words).
+fn flow_addr(a: IpAddr) -> Ipv4Addr {
+    match a {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_else(|| {
+            let [w0, w1, w2, w3] = v6.words_be();
+            Ipv4Addr(w0 ^ w1 ^ w2 ^ w3)
+        }),
+    }
+}
+
+/// Linux inet_ehashfn / inet6_ehashfn: a keyed hash of the namespace and
+/// canonical four-tuple (IPv4-mapped tuples canonicalize to IPv4).
 fn ehashfn(net: usize, t: &Tuple) -> u64 {
-    let w = [
-        net as u64,
-        (u64::from(t.laddr.0) << 32) | u64::from(t.raddr.0),
-        (u64::from(t.lport) << 16) | u64::from(t.rport),
-    ];
-    port::secure_hash(0x7463_7065_6861, &w)
+    let t = t.canonical();
+    let ports = (u64::from(t.lport) << 16) | u64::from(t.rport);
+    match (t.laddr, t.raddr) {
+        (IpAddr::V4(l), IpAddr::V4(r)) => {
+            let w = [net as u64, (u64::from(l.0) << 32) | u64::from(r.0), ports];
+            port::secure_hash(0x7463_7065_6861, &w)
+        }
+        (IpAddr::V6(l), IpAddr::V6(r)) => {
+            let lb = l.octets();
+            let rb = r.octets();
+            let w = [
+                net as u64,
+                u64::from_be_bytes([lb[0], lb[1], lb[2], lb[3], lb[4], lb[5], lb[6], lb[7]]),
+                u64::from_be_bytes([lb[8], lb[9], lb[10], lb[11], lb[12], lb[13], lb[14], lb[15]]),
+                u64::from_be_bytes([rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rb[6], rb[7]]),
+                u64::from_be_bytes([rb[8], rb[9], rb[10], rb[11], rb[12], rb[13], rb[14], rb[15]]),
+                ports,
+            ];
+            port::secure_hash(0x7463_7036_6568, &w)
+        }
+        _ => port::secure_hash(0x7463_7065_6861, &[net as u64, ports]),
+    }
 }
 
 /// Linux inet_bhashfn / ipv4_portaddr_hash: namespace and port
@@ -245,48 +277,96 @@ fn porthash(net: usize, port: u16) -> u64 {
     port::secure_hash(0x7463_7062_6861, &[net as u64, u64::from(port)])
 }
 
-/// An entry's ehash key (Linux sk_portpair / sk_addrpair): written
+/// An entry's ehash key (Linux sk_portpair / sk_addrpair / sk_v6_*): written
 /// before it is hashed, read by lockless lookups
 pub(super) struct EhKey {
-    addrs: core::sync::atomic::AtomicU64,
+    family: core::sync::atomic::AtomicU8,
     ports: core::sync::atomic::AtomicU32,
+    addrs: [core::sync::atomic::AtomicU64; 4],
 }
 
 impl EhKey {
     pub(super) const fn new() -> Self {
         Self {
-            addrs: core::sync::atomic::AtomicU64::new(0),
+            family: core::sync::atomic::AtomicU8::new(0),
             ports: core::sync::atomic::AtomicU32::new(0),
+            addrs: [
+                core::sync::atomic::AtomicU64::new(0),
+                core::sync::atomic::AtomicU64::new(0),
+                core::sync::atomic::AtomicU64::new(0),
+                core::sync::atomic::AtomicU64::new(0),
+            ],
         }
     }
 
     fn set(&self, t: &Tuple) {
-        let (a, p) = Self::words(t);
-        self.addrs.store(a, Ordering::Relaxed);
-        self.ports.store(p, Ordering::Relaxed);
+        let (fam, addrs, ports) = Self::encode(t);
+        self.family.store(fam, Ordering::Relaxed);
+        for (slot, val) in self.addrs.iter().zip(addrs) {
+            slot.store(val, Ordering::Relaxed);
+        }
+        self.ports.store(ports, Ordering::Release);
     }
 
     fn is(&self, t: &Tuple) -> bool {
-        let (a, p) = Self::words(t);
-        self.addrs.load(Ordering::Relaxed) == a && self.ports.load(Ordering::Relaxed) == p
+        let (fam, addrs, ports) = Self::encode(t);
+        if self.ports.load(Ordering::Acquire) != ports || self.family.load(Ordering::Relaxed) != fam
+        {
+            return false;
+        }
+        let n = if fam == AF_INET6 { 4 } else { 1 };
+        (0..n).all(|i| self.addrs[i].load(Ordering::Relaxed) == addrs[i])
     }
 
     fn get(&self) -> Tuple {
-        let a = self.addrs.load(Ordering::Relaxed);
-        let p = self.ports.load(Ordering::Relaxed);
-        Tuple {
-            laddr: Ipv4Addr((a >> 32) as u32),
-            raddr: Ipv4Addr(a as u32),
-            lport: (p >> 16) as u16,
-            rport: p as u16,
+        let p = self.ports.load(Ordering::Acquire);
+        let fam = self.family.load(Ordering::Relaxed);
+        let lport = (p >> 16) as u16;
+        let rport = p as u16;
+        if fam == AF_INET6 {
+            let mut lb = [0u8; 16];
+            let mut rb = [0u8; 16];
+            lb[0..8].copy_from_slice(&self.addrs[0].load(Ordering::Relaxed).to_be_bytes());
+            lb[8..16].copy_from_slice(&self.addrs[1].load(Ordering::Relaxed).to_be_bytes());
+            rb[0..8].copy_from_slice(&self.addrs[2].load(Ordering::Relaxed).to_be_bytes());
+            rb[8..16].copy_from_slice(&self.addrs[3].load(Ordering::Relaxed).to_be_bytes());
+            Tuple::v6(
+                Ipv6Addr::from_bytes(lb),
+                lport,
+                Ipv6Addr::from_bytes(rb),
+                rport,
+            )
+        } else {
+            let a = self.addrs[0].load(Ordering::Relaxed);
+            Tuple::v4(Ipv4Addr((a >> 32) as u32), lport, Ipv4Addr(a as u32), rport)
         }
     }
 
-    fn words(t: &Tuple) -> (u64, u32) {
-        (
-            (u64::from(t.laddr.0) << 32) | u64::from(t.raddr.0),
-            (u32::from(t.lport) << 16) | u32::from(t.rport),
-        )
+    fn encode(t: &Tuple) -> (u8, [u64; 4], u32) {
+        let t = t.canonical();
+        let ports = (u32::from(t.lport) << 16) | u32::from(t.rport);
+        match (t.laddr, t.raddr) {
+            (IpAddr::V6(l), IpAddr::V6(r)) => {
+                let lb = l.octets();
+                let rb = r.octets();
+                let a = [
+                    u64::from_be_bytes([lb[0], lb[1], lb[2], lb[3], lb[4], lb[5], lb[6], lb[7]]),
+                    u64::from_be_bytes([
+                        lb[8], lb[9], lb[10], lb[11], lb[12], lb[13], lb[14], lb[15],
+                    ]),
+                    u64::from_be_bytes([rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rb[6], rb[7]]),
+                    u64::from_be_bytes([
+                        rb[8], rb[9], rb[10], rb[11], rb[12], rb[13], rb[14], rb[15],
+                    ]),
+                ];
+                (AF_INET6, a, ports)
+            }
+            (IpAddr::V4(l), IpAddr::V4(r)) => {
+                let a = [(u64::from(l.0) << 32) | u64::from(r.0), 0, 0, 0];
+                (AF_INET, a, ports)
+            }
+            _ => (0, [0; 4], ports),
+        }
     }
 }
 
@@ -471,7 +551,7 @@ impl TcpTables {
         }
         let flow = Flow {
             proto: IPPROTO_TCP,
-            saddr: info.addr,
+            saddr: flow_addr(info.addr),
             ..Default::default()
         };
         // Each candidate checked and claimed under its own chain lock
@@ -601,6 +681,7 @@ impl TcpTables {
                 u
             })
         };
+        t = t.canonical();
         if t.lport != 0 {
             let r = self
                 .check_established(&t, eh, s, true)
@@ -610,8 +691,8 @@ impl TcpTables {
         let mut reuse = None;
         let flow = Flow {
             proto: IPPROTO_TCP,
-            saddr: t.laddr,
-            daddr: t.raddr,
+            saddr: flow_addr(t.laddr),
+            daddr: flow_addr(t.raddr),
             dport: t.rport,
         };
         let claim = |p: u16| {
@@ -781,7 +862,7 @@ impl TcpTables {
     /// SO_REUSEPORT (Linux inet_hash into lhash2); fails if the group
     /// has no memory
     pub fn listen_add(&self, s: &Arc<TcpSock>) -> Result<(), KernelError> {
-        let mut g = self.lhead(s.inet.get().sport).lock();
+        let mut g = self.lhead(s.addr().sport).lock();
         if s.sk.flag(sf::REUSEPORT) {
             self.reuseport_add(&g, s)?;
         }
@@ -790,18 +871,22 @@ impl TcpTables {
         Ok(())
     }
 
-    /// Join the group of a listener with the same owner, device, address
-    /// and port, or start one (Linux inet_reuseport_add_sock)
+    /// Join the group of a listener with the same family, `v6only`, owner,
+    /// device, address, scope, and port, or start one (Linux
+    /// inet_reuseport_add_sock)
     fn reuseport_add(
         &self,
         g: &NullsGuard<'_, SkLhash>,
         s: &Arc<TcpSock>,
     ) -> Result<(), KernelError> {
-        let a = s.inet.get();
+        let a = s.addr();
+        let v6only = s.v6only();
         let peer = g.find(|o| {
-            let b = o.inet.get();
+            let b = o.addr();
             self.mine_sk(o)
-                && (b.sport, b.rcv_saddr) == (a.sport, a.rcv_saddr)
+                && o.sk_family == s.sk_family
+                && o.v6only() == v6only
+                && (b.sport, b.rcv_saddr, b.lscope) == (a.sport, a.rcv_saddr, a.lscope)
                 && o.sk.flag(sf::REUSEPORT)
                 && o.sk.cred.euid == s.sk.cred.euid
                 && o.sk.bound_dev_if() == s.sk.bound_dev_if()
@@ -826,35 +911,87 @@ impl TcpTables {
     }
 
     /// Listener for a segment of `t`, received on `dif` (Linux
-    /// __inet_lookup_listener under RCU): one bound to the address wins
-    /// over any wildcard one
+    /// `__inet_lookup_listener` / `__inet6_lookup_listener` under RCU):
+    /// supports IPv4 packets matching both `AF_INET` and `!v6only` `AF_INET6`
+    /// wildcard/`::ffff:` listeners, and IPv6 packets matching `AF_INET6`
+    /// listeners; specific address wins over wildcard, device-bound beats
+    /// unbound, and `AF_INET` breaks ties over dual-stack `AF_INET6`.
     pub fn listener(&self, t: &Tuple, dif: u32) -> Option<Arc<TcpSock>> {
-        self.listener_at(t, t.laddr, dif)
-            .or_else(|| self.listener_at(t, Ipv4Addr::default(), dif))
-    }
-
-    /// The best listener bound to `addr`, or the member of its
-    /// SO_REUSEPORT group that the flow hash picks (Linux
-    /// inet_lhash2_lookup, inet_lookup_reuseport)
-    fn listener_at(&self, t: &Tuple, addr: Ipv4Addr, dif: u32) -> Option<Arc<TcpSock>> {
-        // Linux compute_score
+        let t = t.canonical();
+        // Linux compute_score for IPv4 and IPv6 listeners.
         let score = |s: &TcpSock| -> i32 {
-            let a = s.inet.get();
-            let dev = s.sk.bound_dev_if();
-            if !self.mine_sk(s)
-                || (a.sport, a.rcv_saddr) != (t.lport, addr)
-                || (dev != 0 && dev != dif)
-            {
+            if !self.mine_sk(s) {
                 return 0;
             }
-            1 + i32::from(dev != 0) + i32::from(s.sk.on_incoming_cpu())
+            let a = s.addr();
+            if a.sport != t.lport {
+                return 0;
+            }
+            let dev = s.sk.bound_dev_if();
+            if dev != 0 && dev != dif {
+                return 0;
+            }
+            match t.laddr {
+                IpAddr::V4(daddr4) => {
+                    if s.sk_family == Family::Inet6 && s.v6only() {
+                        return 0;
+                    }
+                    let l4 = match a.rcv_saddr {
+                        IpAddr::V4(v4) => v4,
+                        IpAddr::V6(v6) if v6.is_unspecified() => Ipv4Addr(0),
+                        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                            Some(v4) => v4,
+                            None => return 0,
+                        },
+                    };
+                    let mut sc = if !l4.is_unspecified() {
+                        if l4 != daddr4 {
+                            return 0;
+                        }
+                        17
+                    } else {
+                        1
+                    };
+                    if dev != 0 {
+                        sc += 4;
+                    }
+                    if s.sk_family == Family::Inet {
+                        sc += 2;
+                    }
+                    sc + i32::from(s.sk.on_incoming_cpu())
+                }
+                IpAddr::V6(daddr6) => {
+                    if s.sk_family != Family::Inet6 {
+                        return 0;
+                    }
+                    let IpAddr::V6(l6) = a.rcv_saddr else {
+                        return 0;
+                    };
+                    let mut sc = if !l6.is_unspecified() {
+                        if l6 != daddr6 {
+                            return 0;
+                        }
+                        if l6.needs_scope_id() && a.lscope != 0 && a.lscope != dif {
+                            return 0;
+                        }
+                        17
+                    } else {
+                        1
+                    };
+                    if dev != 0 || a.lscope != 0 {
+                        sc += 4;
+                    }
+                    sc + i32::from(s.sk.on_incoming_cpu())
+                }
+            }
         };
         let head = self.lhead(t.lport);
         let g = crate::sync::rcu::read_lock();
         loop {
             // One pass, each listener scored once: a bind or
             // SO_BINDTODEVICE racing this lookup cannot make a second
-            // look miss the winner
+            // look miss the winner; a higher-score specific listener later
+            // in the chain beats an earlier wildcard SO_REUSEPORT group.
             let mut best: Option<(i32, Arc<TcpSock>)> = None;
             let mut it = head.iter_rcu(&g);
             for e in it.by_ref() {
@@ -864,13 +1001,15 @@ impl TcpTables {
                     continue;
                 }
                 // A listener leaves its group before it can connect
-                let hash = || ehashfn(self.id(), t) as u32;
-                if s.sk.flag(sf::REUSEPORT)
+                let hash = || ehashfn(self.id(), &t) as u32;
+                let chosen = if s.sk.flag(sf::REUSEPORT)
                     && let Some((r, _)) = s.reuse.select(hash(), &g, |_| false)
                 {
-                    return Some(r.arc());
-                }
-                best = Some((sc, e.arc()));
+                    r.arc()
+                } else {
+                    e.arc()
+                };
+                best = Some((sc, chosen));
             }
             if it.ended_at() == Some(head.nulls()) {
                 return best.map(|b| b.1);
@@ -939,5 +1078,296 @@ impl TcpTables {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::inet::af_inet::IPPROTO_TCP as PROTO_TCP;
+    use crate::net::inet6::af_inet6::{Inet6, ip6f};
+    use crate::net::sock::Sock;
+    use crate::net::socket::{AF_INET, AF_INET6, SOCK_STREAM};
+    use crate::net::tcp::af_ops::IPV4_SPECIFIC;
+
+    fn make_sk(net: &crate::net::NetRef, family: Family, v6only: bool) -> Arc<TcpSock> {
+        let af = match family {
+            Family::Inet6 => AF_INET6,
+            Family::Inet | Family::Unspec => AF_INET,
+        };
+        let sk = Sock::new(net.clone(), af, SOCK_STREAM, PROTO_TCP);
+        let inet6 = if family == Family::Inet6 {
+            let i6 = Inet6::new(net);
+            i6.set_flag(ip6f::V6ONLY, v6only);
+            Some(i6)
+        } else {
+            None
+        };
+        TcpSock::new_in(sk, family, inet6, &IPV4_SPECIFIC).unwrap()
+    }
+
+    fn set_bound_addr(s: &TcpSock, addr: IpAddr, port: u16, scope: u32) {
+        let snap = {
+            let mut a = s.addr.lock();
+            a.rcv_saddr = addr;
+            a.saddr = addr;
+            a.sport = port;
+            a.lscope = scope;
+            *a
+        };
+        s.sync_inet_addr(&snap);
+    }
+
+    /// Dual-stack `bhash` bind conflicts across `V4`, `V6`, `::`, `::ffff:`,
+    /// `v6only`, `SO_REUSEADDR`, and `SO_REUSEPORT`.
+    #[test]
+    fn bhash_dual_stack_conflicts() {
+        init();
+        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let range = (40000, 40999);
+        let lo4 = Ipv4Addr::new(127, 0, 0, 1);
+        let other4 = Ipv4Addr::new(10, 0, 0, 1);
+        let port = 18080;
+
+        // Bind AF_INET6 dual-stack wildcard `[::]:18080`.
+        let s6_dual = make_sk(&net, Family::Inet6, false);
+        set_bound_addr(&s6_dual, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0, 0);
+        assert_eq!(
+            net.tcp
+                .bind(
+                    &s6_dual,
+                    &s6_dual.bind_info(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+                    port,
+                    range
+                )
+                .unwrap(),
+            port
+        );
+        set_bound_addr(&s6_dual, IpAddr::V6(Ipv6Addr::UNSPECIFIED), port, 0);
+
+        // IPv4 wildcard and specific IPv4 both conflict with dual-stack `[::]`.
+        let s4_any = make_sk(&net, Family::Inet, false);
+        assert_eq!(
+            net.tcp.bind(
+                &s4_any,
+                &s4_any.bind_info(IpAddr::V4(Ipv4Addr::default())),
+                port,
+                range
+            ),
+            Err(KernelError::AddressInUse)
+        );
+        let s4_lo = make_sk(&net, Family::Inet, false);
+        assert_eq!(
+            net.tcp
+                .bind(&s4_lo, &s4_lo.bind_info(IpAddr::V4(lo4)), port, range),
+            Err(KernelError::AddressInUse)
+        );
+
+        // `::ffff:127.0.0.1` also conflicts with dual-stack `[::]`.
+        let s6_mapped = make_sk(&net, Family::Inet6, false);
+        assert_eq!(
+            net.tcp.bind(
+                &s6_mapped,
+                &s6_mapped.bind_info(IpAddr::V6(Ipv6Addr::from_ipv4_mapped(lo4))),
+                port,
+                range
+            ),
+            Err(KernelError::AddressInUse)
+        );
+        net.tcp.unbind(&s6_dual, port);
+
+        // Bind AF_INET6 `IPV6_V6ONLY` `[::]:18080`: IPv4 wildcard and
+        // `::ffff:127.0.0.1` do NOT conflict, while pure `::1` DOES conflict.
+        let s6_only = make_sk(&net, Family::Inet6, true);
+        set_bound_addr(&s6_only, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0, 0);
+        assert_eq!(
+            net.tcp
+                .bind(
+                    &s6_only,
+                    &s6_only.bind_info(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+                    port,
+                    range
+                )
+                .unwrap(),
+            port
+        );
+        set_bound_addr(&s6_only, IpAddr::V6(Ipv6Addr::UNSPECIFIED), port, 0);
+
+        // Pure IPv6 `::1` conflicts with `IPV6_V6ONLY` `[::]`.
+        let s6_lo = make_sk(&net, Family::Inet6, true);
+        assert_eq!(
+            net.tcp.bind(
+                &s6_lo,
+                &s6_lo.bind_info(IpAddr::V6(Ipv6Addr::LOOPBACK)),
+                port,
+                range
+            ),
+            Err(KernelError::AddressInUse)
+        );
+
+        // Specific IPv4 `127.0.0.1` succeeds alongside `IPV6_V6ONLY` `[::]`.
+        set_bound_addr(&s4_lo, IpAddr::V4(lo4), 0, 0);
+        assert_eq!(
+            net.tcp
+                .bind(&s4_lo, &s4_lo.bind_info(IpAddr::V4(lo4)), port, range)
+                .unwrap(),
+            port
+        );
+        set_bound_addr(&s4_lo, IpAddr::V4(lo4), port, 0);
+
+        // `::ffff:127.0.0.1` conflicts with `127.0.0.1`, while `::ffff:10.0.0.1`
+        // does not conflict with either `127.0.0.1` or `IPV6_V6ONLY` `[::]`.
+        assert_eq!(
+            net.tcp.bind(
+                &s6_mapped,
+                &s6_mapped.bind_info(IpAddr::V6(Ipv6Addr::from_ipv4_mapped(lo4))),
+                port,
+                range
+            ),
+            Err(KernelError::AddressInUse)
+        );
+        let mapped_other = IpAddr::V6(Ipv6Addr::from_ipv4_mapped(other4));
+        set_bound_addr(&s6_mapped, mapped_other, 0, 0);
+        assert_eq!(
+            net.tcp
+                .bind(&s6_mapped, &s6_mapped.bind_info(mapped_other), port, range)
+                .unwrap(),
+            port
+        );
+        set_bound_addr(&s6_mapped, mapped_other, port, 0);
+
+        // `SO_REUSEADDR` shares non-listening binds, but `can_listen` rejects
+        // sharing with an existing listener unless `SO_REUSEPORT` is set.
+        s4_lo.sk.set_flag(sf::REUSEADDR, true);
+        s4_lo.sk.set_flag(sf::ACCEPTCONN, true);
+        let s4_lo2 = make_sk(&net, Family::Inet, false);
+        s4_lo2.sk.set_flag(sf::REUSEADDR, true);
+        assert_eq!(
+            net.tcp
+                .bind(&s4_lo2, &s4_lo2.bind_info(IpAddr::V4(lo4)), port, range),
+            Err(KernelError::AddressInUse)
+        );
+        s4_lo.sk.set_flag(sf::REUSEPORT, true);
+        s4_lo2.sk.set_flag(sf::REUSEPORT, true);
+        assert_eq!(
+            net.tcp
+                .bind(&s4_lo2, &s4_lo2.bind_info(IpAddr::V4(lo4)), port, range)
+                .unwrap(),
+            port
+        );
+        assert!(
+            net.tcp
+                .can_listen(&s4_lo2, &s4_lo2.bind_info(IpAddr::V4(lo4)), port)
+        );
+
+        net.tcp.unbind(&s4_lo2, port);
+        net.tcp.unbind(&s6_mapped, port);
+        net.tcp.unbind(&s4_lo, port);
+        net.tcp.unbind(&s6_only, port);
+    }
+
+    /// Dual-stack `lhash` listener lookup: IPv4 packets match `AF_INET` and
+    /// `!v6only` `AF_INET6` (`::` and `::ffff:`) listeners, never `v6only`
+    /// listeners; specific beats wildcard; `AF_INET` breaks ties over dual-stack
+    /// `AF_INET6`; IPv6 packets match `AF_INET6` only.
+    #[test]
+    fn lhash_dual_stack_lookup() {
+        init();
+        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let port = 18081;
+        let lo4 = Ipv4Addr::new(127, 0, 0, 1);
+        let peer4 = Ipv4Addr::new(127, 0, 0, 2);
+        let t_v4 = Tuple::v4(lo4, port, peer4, 50000);
+        let t_v6 = Tuple::v6(Ipv6Addr::LOOPBACK, port, Ipv6Addr::LOOPBACK, 50001);
+
+        // `IPV6_V6ONLY` `[::]` matches IPv6 packets, never IPv4 packets.
+        let l6_only = make_sk(&net, Family::Inet6, true);
+        set_bound_addr(&l6_only, IpAddr::V6(Ipv6Addr::UNSPECIFIED), port, 0);
+        net.tcp.listen_add(&l6_only).unwrap();
+        assert!(net.tcp.listener(&t_v4, 1).is_none());
+        let hit = net.tcp.listener(&t_v6, 1).unwrap();
+        assert!(Arc::ptr_eq(&hit, &l6_only));
+        net.tcp.listen_del(port, &l6_only);
+
+        // Dual-stack `[::]` (`!v6only`) matches BOTH IPv4 and IPv6 packets.
+        let l6_dual = make_sk(&net, Family::Inet6, false);
+        set_bound_addr(&l6_dual, IpAddr::V6(Ipv6Addr::UNSPECIFIED), port, 0);
+        net.tcp.listen_add(&l6_dual).unwrap();
+        assert!(Arc::ptr_eq(&net.tcp.listener(&t_v4, 1).unwrap(), &l6_dual));
+        assert!(Arc::ptr_eq(&net.tcp.listener(&t_v6, 1).unwrap(), &l6_dual));
+
+        // Adding a specific `::ffff:127.0.0.1` listener wins over wildcard `[::]`
+        // for IPv4 `127.0.0.1`, while `[::]` still serves IPv6 `::1`.
+        let l6_mapped = make_sk(&net, Family::Inet6, false);
+        set_bound_addr(
+            &l6_mapped,
+            IpAddr::V6(Ipv6Addr::from_ipv4_mapped(lo4)),
+            port,
+            0,
+        );
+        net.tcp.listen_add(&l6_mapped).unwrap();
+        assert!(Arc::ptr_eq(
+            &net.tcp.listener(&t_v4, 1).unwrap(),
+            &l6_mapped
+        ));
+        assert!(Arc::ptr_eq(&net.tcp.listener(&t_v6, 1).unwrap(), &l6_dual));
+
+        // Adding a specific `AF_INET` `127.0.0.1` listener beats `::ffff:127.0.0.1`
+        // on tie (Linux `compute_score` PF_INET bonus).
+        let l4_spec = make_sk(&net, Family::Inet, false);
+        set_bound_addr(&l4_spec, IpAddr::V4(lo4), port, 0);
+        net.tcp.listen_add(&l4_spec).unwrap();
+        assert!(Arc::ptr_eq(&net.tcp.listener(&t_v4, 1).unwrap(), &l4_spec));
+
+        // IPv6 packets still never match the `AF_INET` listener.
+        assert!(Arc::ptr_eq(&net.tcp.listener(&t_v6, 1).unwrap(), &l6_dual));
+
+        net.tcp.listen_del(port, &l4_spec);
+        net.tcp.listen_del(port, &l6_mapped);
+        net.tcp.listen_del(port, &l6_dual);
+    }
+
+    /// Dual-stack `ehash` lookup: IPv4, IPv6, and IPv4-mapped `::ffff:` tuples
+    /// canonicalize cleanly and never collide across families.
+    #[test]
+    fn ehash_dual_stack_lookup() {
+        init();
+        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let lo4 = Ipv4Addr::new(127, 0, 0, 1);
+        let peer4 = Ipv4Addr::new(127, 0, 0, 2);
+        let t_v4 = Tuple::v4(lo4, 18082, peer4, 51000);
+        let t_mapped = Tuple::v6(
+            Ipv6Addr::from_ipv4_mapped(lo4),
+            18082,
+            Ipv6Addr::from_ipv4_mapped(peer4),
+            51000,
+        );
+        let t_v6 = Tuple::v6(Ipv6Addr::LOOPBACK, 18082, Ipv6Addr::LOOPBACK, 51000);
+
+        let s4 = make_sk(&net, Family::Inet, false);
+        let eh4 = Eh::new(&net, Ent::Sk(Arc::clone(&s4)), Gfp::KERNEL).unwrap();
+        assert!(net.tcp.hash(t_v4, &eh4));
+
+        // Duplicate insert via `::ffff:` mapped tuple is rejected because it
+        // canonicalizes to the same IPv4 4-tuple.
+        let s_dup = make_sk(&net, Family::Inet6, false);
+        let eh_dup = Eh::new(&net, Ent::Sk(Arc::clone(&s_dup)), Gfp::KERNEL).unwrap();
+        assert!(!net.tcp.hash(t_mapped, &eh_dup));
+
+        // Lookup via both `V4` and `::ffff:` finds `s4`.
+        assert!(matches!(net.tcp.lookup(&t_v4), Some(Ent::Sk(ref sk)) if Arc::ptr_eq(sk, &s4)));
+        assert!(matches!(net.tcp.lookup(&t_mapped), Some(Ent::Sk(ref sk)) if Arc::ptr_eq(sk, &s4)));
+
+        // Native IPv6 4-tuple on the same ports hashes independently.
+        let s6 = make_sk(&net, Family::Inet6, false);
+        let eh6 = Eh::new(&net, Ent::Sk(Arc::clone(&s6)), Gfp::KERNEL).unwrap();
+        assert!(net.tcp.hash(t_v6, &eh6));
+        assert!(matches!(net.tcp.lookup(&t_v6), Some(Ent::Sk(ref sk)) if Arc::ptr_eq(sk, &s6)));
+        assert!(matches!(net.tcp.lookup(&t_v4), Some(Ent::Sk(ref sk)) if Arc::ptr_eq(sk, &s4)));
+
+        net.tcp.unhash(&eh4, &s4);
+        net.tcp.unhash(&eh6, &s6);
+        assert!(net.tcp.lookup(&t_v4).is_none());
+        assert!(net.tcp.lookup(&t_v6).is_none());
     }
 }

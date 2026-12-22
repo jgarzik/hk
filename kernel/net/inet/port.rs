@@ -10,7 +10,9 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use crate::net::IpAddr;
 use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::inet6::ipv6::Ipv6Addr;
 
 /// Linux net.ipv4.ip_local_port_range default
 pub const PORT_LO: u16 = 32768;
@@ -43,11 +45,13 @@ impl PortRange {
     }
 }
 
-/// What a bound socket looks like to the conflict rules
+/// What a bound socket looks like to the dual-stack conflict rules
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BindInfo {
-    /// Bound (receive) address; 0.0.0.0 = wildcard
-    pub addr: Ipv4Addr,
+    /// Bound (receive) address; `0.0.0.0`, `::`, or `::ffff:0.0.0.0` = wildcard
+    pub addr: IpAddr,
+    /// `IPV6_V6ONLY` (only meaningful for `IpAddr::V6`; false for IPv4)
+    pub v6only: bool,
     /// SO_BINDTODEVICE ifindex (0 = any)
     pub dev: u32,
     pub reuse: bool,
@@ -59,9 +63,44 @@ pub struct BindInfo {
     pub tw: bool,
 }
 
-/// Linux inet_rcv_saddr_equal(match_wildcard = true)
-fn addr_overlap(a: Ipv4Addr, b: Ipv4Addr) -> bool {
-    a == b || a.is_unspecified() || b.is_unspecified()
+/// Overlap between an `AF_INET` socket bound to `v4` and an `AF_INET6` socket
+/// bound to `v6` with `v6only`.
+fn v4_v6_overlap(v4: Ipv4Addr, v6: Ipv6Addr, v6only: bool) -> bool {
+    if v6only {
+        return false;
+    }
+    if v6.is_unspecified() {
+        return true;
+    }
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return mapped == v4 || mapped.is_unspecified() || v4.is_unspecified();
+    }
+    false
+}
+
+/// Linux dual-stack address overlap (`ipv6_rcv_saddr_equal` /
+/// `inet_rcv_saddr_equal` with `match_wildcard = true`).
+fn addr_overlap(a: &BindInfo, b: &BindInfo) -> bool {
+    match (a.addr, b.addr) {
+        (IpAddr::V4(a4), IpAddr::V4(b4)) => a4 == b4 || a4.is_unspecified() || b4.is_unspecified(),
+        (IpAddr::V6(a6), IpAddr::V6(b6)) => {
+            if a6 == b6 {
+                return true;
+            }
+            if let (Some(a4), Some(b4)) = (a6.to_ipv4_mapped(), b6.to_ipv4_mapped()) {
+                return a4 == b4 || a4.is_unspecified() || b4.is_unspecified();
+            }
+            if a6.is_unspecified() {
+                return if b6.is_ipv4_mapped() { !a.v6only } else { true };
+            }
+            if b6.is_unspecified() {
+                return if a6.is_ipv4_mapped() { !b.v6only } else { true };
+            }
+            false
+        }
+        (IpAddr::V4(v4), IpAddr::V6(v6)) => v4_v6_overlap(v4, v6, b.v6only),
+        (IpAddr::V6(v6), IpAddr::V4(v4)) => v4_v6_overlap(v4, v6, a.v6only),
+    }
 }
 
 fn dev_overlap(a: u32, b: u32) -> bool {
@@ -75,7 +114,7 @@ fn dev_overlap(a: u32, b: u32) -> bool {
 /// listening, or both SO_REUSEPORT with the same owner (any owner for a
 /// TIME_WAIT entry: Linux inet_bind_conflict).
 pub fn conflict(new: &BindInfo, old: &BindInfo, tcp: bool) -> bool {
-    if !dev_overlap(new.dev, old.dev) || !addr_overlap(new.addr, old.addr) {
+    if !dev_overlap(new.dev, old.dev) || !addr_overlap(new, old) {
         return false;
     }
     let reuse = new.reuse && old.reuse && !(tcp && old.listen);
@@ -214,7 +253,18 @@ mod tests {
 
     fn b(addr: u32, reuse: bool, reuseport: bool, uid: u32) -> BindInfo {
         BindInfo {
-            addr: Ipv4Addr(addr),
+            addr: IpAddr::V4(Ipv4Addr(addr)),
+            reuse,
+            reuseport,
+            uid,
+            ..Default::default()
+        }
+    }
+
+    fn b6(addr: Ipv6Addr, v6only: bool, reuse: bool, reuseport: bool, uid: u32) -> BindInfo {
+        BindInfo {
+            addr: IpAddr::V6(addr),
+            v6only,
             reuse,
             reuseport,
             uid,
@@ -278,6 +328,41 @@ mod tests {
         let mut lp = b(lo, false, true, 0);
         lp.listen = true;
         assert!(!conflict(&b(lo, false, true, 0), &lp, true));
+    }
+
+    #[test]
+    fn dual_stack_conflict_rules() {
+        let lo4 = Ipv4Addr(0x7f00_0001);
+        let other4 = Ipv4Addr(0x0a00_0001);
+        let v4_any = b(0, false, false, 0);
+        let v4_lo = b(lo4.0, false, false, 0);
+        let v6_any_dual = b6(Ipv6Addr::UNSPECIFIED, false, false, false, 0);
+        let v6_any_only = b6(Ipv6Addr::UNSPECIFIED, true, false, false, 0);
+        let v6_lo = b6(Ipv6Addr::LOOPBACK, false, false, false, 0);
+        let v6_mapped_lo = b6(Ipv6Addr::from_ipv4_mapped(lo4), false, false, false, 0);
+        let v6_mapped_other = b6(Ipv6Addr::from_ipv4_mapped(other4), false, false, false, 0);
+
+        // Dual-stack `::` conflicts with IPv4 wildcard and specific IPv4,
+        // while `IPV6_V6ONLY` `::` does not.
+        assert!(conflict(&v4_any, &v6_any_dual, true));
+        assert!(conflict(&v4_lo, &v6_any_dual, true));
+        assert!(!conflict(&v4_any, &v6_any_only, true));
+        assert!(!conflict(&v4_lo, &v6_any_only, true));
+
+        // Pure IPv6 `::1` never conflicts with IPv4, but conflicts with `::`.
+        assert!(!conflict(&v4_any, &v6_lo, true));
+        assert!(!conflict(&v4_lo, &v6_lo, true));
+        assert!(conflict(&v6_lo, &v6_any_only, true));
+        assert!(conflict(&v6_lo, &v6_any_dual, true));
+
+        // `::ffff:127.0.0.1` conflicts with IPv4 127.0.0.1, 0.0.0.0, and dual `::`,
+        // but not with IPv4 10.0.0.1, pure `::1`, or `IPV6_V6ONLY` `::`.
+        assert!(conflict(&v4_lo, &v6_mapped_lo, true));
+        assert!(conflict(&v4_any, &v6_mapped_lo, true));
+        assert!(conflict(&v6_any_dual, &v6_mapped_lo, true));
+        assert!(!conflict(&v4_lo, &v6_mapped_other, true));
+        assert!(!conflict(&v6_lo, &v6_mapped_lo, true));
+        assert!(!conflict(&v6_any_only, &v6_mapped_lo, true));
     }
 
     #[test]

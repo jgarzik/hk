@@ -20,6 +20,7 @@ use crate::net::NetNamespace;
 use crate::net::netlink::sock_diag::{
     BATCH, Batch, FullSock, InetDiagEntry, InetWant, Pos, SkMemInfo, emit_batch,
 };
+use crate::net::uapi::Family;
 use crate::util::error::KernelError;
 
 /// Offsets in struct tcp_info a listener uses for its accept queue
@@ -64,7 +65,7 @@ impl TcpSock {
     /// As inet_diag shows it (Linux inet_sk_diag_fill,
     /// tcp_diag_get_info), read without the socket's lock
     fn diag_entry(&self) -> InetDiagEntry<'_> {
-        let a = self.inet.get();
+        let a = self.addr();
         let state = self.state();
         let v = ProcView::of(&self.live, state);
         let sndq = self.snap.sndq.load(Ordering::Acquire);
@@ -79,14 +80,24 @@ impl TcpSock {
             v.probes
         };
         let rmem = self.snap.rmem.load(Ordering::Acquire);
+        let (saddr6, daddr6) = if self.sk_family == Family::Inet6 {
+            (
+                Some(a.rcv_saddr.to_v6_mapped()),
+                Some(a.daddr.to_v6_mapped()),
+            )
+        } else {
+            (None, None)
+        };
         InetDiagEntry {
             state: state.linux(),
             timer: v.tr,
             retrans: if v.tr == 0 { 0 } else { retrans.min(255) as u8 },
             sport: a.sport,
             dport: a.dport,
-            saddr: a.rcv_saddr,
-            daddr: a.daddr,
+            saddr: a.rcv_saddr.as_v4().unwrap_or_default(),
+            daddr: a.daddr.as_v4().unwrap_or_default(),
+            saddr6,
+            daddr6,
             bound_if: self.sk.bound_dev_if(),
             mark: self.sk.mark.load(Ordering::Relaxed),
             expires: if v.tr == 0 {
@@ -113,17 +124,36 @@ impl TcpSock {
 
 /// Linux tcp_twsk_diag_fill
 fn tw_entry(t: &TimeWait) -> InetDiagEntry<'static> {
+    let (saddr, daddr) = t.tuple.v4_addrs().unwrap_or_default();
+    let (saddr6, daddr6) = if t.sk_family == Family::Inet6 {
+        (
+            Some(t.tuple.laddr.to_v6_mapped()),
+            Some(t.tuple.raddr.to_v6_mapped()),
+        )
+    } else {
+        (None, None)
+    };
     InetDiagEntry {
         state: t.substate().linux(),
         timer: TIMER_TIMEWAIT,
         sport: t.tuple.lport,
         dport: t.tuple.rport,
-        saddr: t.tuple.laddr,
-        daddr: t.tuple.raddr,
+        saddr,
+        daddr,
+        saddr6,
+        daddr6,
         bound_if: t.bind.dev,
         mark: t.mark(),
         expires: t.left(now_ms()).min(u64::from(u32::MAX)) as u32,
         ..InetDiagEntry::default()
+    }
+}
+
+fn ent_family(e: &Ent) -> Family {
+    match e {
+        Ent::Sk(s) => s.sk_family,
+        Ent::Tw(t) => t.sk_family,
+        Ent::Req(r) => r.sk_family(),
     }
 }
 
@@ -135,8 +165,8 @@ fn entry(e: &Ent) -> InetDiagEntry<'_> {
     }
 }
 
-/// Take the next sockets of `pos`'s chain that `want` wants; whether
-/// there may be more on it
+/// Take the next IPv4 (`Family::Inet`) sockets of `pos`'s chain that `want`
+/// wants; whether there may be more on it
 fn collect(net: &NetNamespace, pos: &mut Pos, want: &InetWant, b: &mut Batch<Ent>) -> bool {
     let (mut num, mut n) = (0, 0);
     let g = crate::sync::rcu::read_lock();
@@ -150,11 +180,18 @@ fn collect(net: &NetNamespace, pos: &mut Pos, want: &InetWant, b: &mut Batch<Ent
     };
     if pos.table == 0 {
         net.tcp.listeners_on(&g, pos.slot, &mut |s| {
+            if s.sk_family != Family::Inet {
+                return true;
+            }
             add(s.diag_entry(), &|| Ent::Sk(s.arc()))
         });
     } else {
-        net.tcp
-            .entries_on(&g, pos.slot, &mut |e| add(entry(e), &|| e.clone()));
+        net.tcp.entries_on(&g, pos.slot, &mut |e| {
+            if ent_family(e) != Family::Inet {
+                return true;
+            }
+            add(entry(e), &|| e.clone())
+        });
     }
     pos.num = num;
     n == BATCH
@@ -192,8 +229,8 @@ pub(crate) fn walk(
     }
 }
 
-/// Run `f` on the connection `t` names, else on the listener of its
-/// local end (Linux tcp_diag_find_one_icsk: inet_lookup)
+/// Run `f` on the IPv4 (`Family::Inet`) connection `t` names, else on the
+/// listener of its local end (Linux tcp_diag_find_one_icsk: inet_lookup)
 pub(crate) fn one(
     net: &NetNamespace,
     t: &Tuple,
@@ -204,5 +241,8 @@ pub(crate) fn one(
         .tcp
         .lookup(t)
         .or_else(|| net.tcp.listener(t, dif).map(Ent::Sk))?;
+    if ent_family(&e) != Family::Inet {
+        return None;
+    }
     Some(f(&entry(&e)))
 }

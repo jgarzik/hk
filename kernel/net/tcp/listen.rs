@@ -5,13 +5,16 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
+use crate::net::IpAddr;
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
 use crate::net::sock::Sock;
-use crate::net::tcp::cb::{SegIn, TcpCb, flags};
+use crate::net::tcp::af_ops::TcpAfOps;
+use crate::net::tcp::cb::{Open, SegIn, TcpCb, flags};
 use crate::net::tcp::output::Tuple;
 use crate::net::tcp::req::{ReqState, Request};
 use crate::net::tcp::reqsk::Parent;
+use crate::net::uapi::Family;
 
 use super::*;
 
@@ -39,13 +42,14 @@ impl TcpSock {
         self.listen_drop();
     }
 
-    /// A segment for this listener (Linux tcp_v4_rcv's TCP_LISTEN
-    /// case): handled with no socket lock, as Linux; a socket that left
-    /// LISTEN meanwhile takes the locked path
+    /// A segment for this listener (Linux tcp_v4_rcv's / tcp_v6_rcv's
+    /// TCP_LISTEN case): handled with no socket lock, as Linux; a socket that
+    /// left LISTEN meanwhile takes the locked path
     pub(super) fn listen_rcv(
         &self,
         mut skb: Box<SkBuff>,
         t: Tuple,
+        af_ops: &'static dyn TcpAfOps,
         dev: Option<&Arc<crate::net::device::NetDevice>>,
     ) {
         if self.state() != TcpState::Listen {
@@ -61,7 +65,7 @@ impl TcpSock {
         };
         let _ = skb.pull(doff);
         let isn = skb.tcp().tw_isn;
-        self.conn_request(&s, skb, t, now_ms(), isn);
+        self.conn_request(&s, skb, t, af_ops, now_ms(), isn);
     }
 
     /// A segment in LISTEN (Linux tcp_v4_do_rcv's TCP_LISTEN case,
@@ -74,11 +78,19 @@ impl TcpSock {
     /// `isn`: a TIME_WAIT takeover's ISN (Linux tcp_tw_isn), else 0; such
     /// a request is not limited by the SYN queue (Linux: "TW buckets are
     /// converted to open requests without limitations")
-    pub(super) fn conn_request(&self, s: &SegIn, skb: Box<SkBuff>, t: Tuple, now: u64, isn: Seq) {
+    pub(super) fn conn_request(
+        &self,
+        s: &SegIn,
+        skb: Box<SkBuff>,
+        t: Tuple,
+        af_ops: &'static dyn TcpAfOps,
+        now: u64,
+        isn: Seq,
+    ) {
         let skb = if s.has(flags::SYN) {
             skb
         } else {
-            match self.cookie_check(s, skb, t, now) {
+            match self.cookie_check(s, skb, t, af_ops, now) {
                 Some(skb) => skb,
                 None => return,
             }
@@ -89,7 +101,7 @@ impl TcpSock {
         if s.has(flags::ACK) {
             // A stray ACK (no request): RST (Linux tcp_rcv_state_process)
             if let Some(r) = output::reset_for(s) {
-                send_reset(&self.sk.net, &t, &r, &skb);
+                af_ops.send_reset(&self.sk.net, &t, &r, &skb);
             }
             return;
         }
@@ -139,19 +151,19 @@ impl TcpSock {
         }
         let opts = *self.listen_opts.lock();
         let caps = self.child_caps();
-        let syn_opt = save_ip_opts(&self.sk.net, &skb);
+        let syn_opt = af_ops.save_ip_opts(&self.sk.net, &skb);
         if want_cookie {
-            return self.cookie_synack(s, t, &opts, caps, syn_opt, now);
+            return self.cookie_synack(s, t, af_ops, &opts, caps, syn_opt, now);
         }
         let (tfo, alt, foc) = self.try_fastopen(s, &t, &opts);
         // The child's SYN-ACK carries the primary key's cookie only
         // when a backup key matched; without a child the plain
         // request's carries it whatever key matched
         let child_foc = foc.filter(|_| alt);
-        if tfo && self.fastopen_child(s, skb, t, opts, caps, child_foc, syn_opt, now) {
+        if tfo && self.fastopen_child(s, skb, t, af_ops, opts, caps, child_foc, syn_opt, now) {
             return;
         }
-        let Some(mut o) = open(&self.sk.net, &t, self.oif()) else {
+        let Some(mut o) = af_ops.open_params(&self.sk.net, &t, self.oif()) else {
             self.listen_drop();
             return;
         };
@@ -160,7 +172,7 @@ impl TcpSock {
             o.iss = isn;
         }
         let r = Request::new(s, &o, &cfg(&self.sk.net), &limits(&opts, caps));
-        if self.add_request(r, t, syn_opt, foc, now).is_err() {
+        if self.add_request(r, t, af_ops, syn_opt, foc, now).is_err() {
             self.listen_drop();
         }
     }
@@ -261,6 +273,7 @@ impl TcpSock {
         s: &SegIn,
         skb: Box<SkBuff>,
         t: Tuple,
+        af_ops: &'static dyn TcpAfOps,
         opts: cb::Opts,
         caps: (u32, u32, u8),
         foc: Option<cb::Foc>,
@@ -272,10 +285,10 @@ impl TcpSock {
             net.mib.net.inc(LINUX_MIB_TCPFASTOPENPASSIVEFAIL);
             false
         };
-        let Some(o) = open(net, &t, self.oif()) else {
+        let Some(o) = af_ops.open_params(net, &t, self.oif()) else {
             return fail();
         };
-        let Some((c, eh)) = self.new_child(&t) else {
+        let Some((c, eh)) = self.new_child(&t, af_ops) else {
             return fail();
         };
         if let Some(ip_opt) = syn_opt {
@@ -346,7 +359,7 @@ impl TcpSock {
             && !self.synflood_warned.swap(true, Ordering::Relaxed)
             && crate::net::net_ratelimit()
         {
-            let a = self.inet.get();
+            let a = self.addr();
             crate::printkln!(
                 "TCP: Possible SYN flooding on port {}:{}. {}.",
                 a.rcv_saddr,
@@ -361,10 +374,12 @@ impl TcpSock {
     /// tcp_conn_request with want_cookie: cookie_init_sequence, counting
     /// SyncookiesSent and noting the overflow, then tcp_v4_send_synack
     /// with TCP_SYNACK_COOKIE; `opts` and `caps` the listener's)
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn cookie_synack(
         &self,
         s: &SegIn,
         t: Tuple,
+        af_ops: &'static dyn TcpAfOps,
         opts: &cb::Opts,
         caps: (u32, u32, u8),
         syn_opt: Option<crate::net::inet::options::IpOptions>,
@@ -375,9 +390,9 @@ impl TcpSock {
         let (r, mss) = syncookies::request(s, &c, opts.user_mss);
         syncookies::synq_overflow(&self.synq_overflow_ts, now);
         net.mib.net.inc(LINUX_MIB_SYNCOOKIESSENT);
-        let (isn, _) = syncookies::init_sequence(&t, s.seq, mss, now);
+        let (isn, _) = af_ops.cookie_init_seq(&t, s.seq, mss, now);
         let oif = self.oif();
-        let Some(o) = open(net, &t, oif) else {
+        let Some(o) = af_ops.open_params(net, &t, oif) else {
             self.listen_drop();
             return;
         };
@@ -385,8 +400,7 @@ impl TcpSock {
         let req = Request::with(s, r, mss, &o, &c, &limits(opts, caps), None);
         let ts = syncookies::init_timestamp(&r, now).wrapping_add(req.ts_off);
         let h = req.synack(ts, None);
-        xmit(net, &t, &h, self.req_params(syn_opt, &t), oif);
-        net.mib.tcp.inc(TCP_MIB_OUTSEGS);
+        let _ = af_ops.send_synack(self, &t, &h, syn_opt, oif);
     }
 
     /// An ACK to the listener may complete a SYN cookie (Linux
@@ -402,6 +416,7 @@ impl TcpSock {
         s: &SegIn,
         skb: Box<SkBuff>,
         t: Tuple,
+        af_ops: &'static dyn TcpAfOps,
         now: u64,
     ) -> Option<Box<SkBuff>> {
         let net = &self.sk.net;
@@ -412,7 +427,7 @@ impl TcpSock {
         if syncookies::synq_no_recent_overflow(&self.synq_overflow_ts, now) {
             return Some(skb);
         }
-        let mss = syncookies::check(&t, s.seq, s.ack, now);
+        let mss = af_ops.cookie_check(&t, s.seq, s.ack, now);
         if mss == 0 {
             net.mib.net.inc(LINUX_MIB_SYNCOOKIESFAILED);
             return Some(skb);
@@ -427,7 +442,7 @@ impl TcpSock {
         if let Some((v, e)) = ts
             && e != 0
         {
-            tsoff = if c.ts == 1 { ts_off(&t) } else { 0 };
+            tsoff = if c.ts == 1 { af_ops.init_ts_off(&t) } else { 0 };
             ts = Some((v, e.wrapping_sub(tsoff)));
         }
         // Options turned off since: the listener answers (Linux
@@ -438,7 +453,7 @@ impl TcpSock {
         };
         // cookie_tcp_reqsk_alloc, cookie_v4_check: the SYN came a
         // sequence number before the ACK, whose TSval becomes ts_recent
-        let Some(o) = route_open(net, t.raddr, t.laddr, self.oif()) else {
+        let Some(o) = af_ops.route_open(net, &t, self.oif()) else {
             self.listen_drop();
             return None;
         };
@@ -459,10 +474,10 @@ impl TcpSock {
         let p = Parent {
             r: &req,
             st: &ReqState::default(),
-            opt: save_ip_opts(net, &skb),
+            opt: af_ops.save_ip_opts(net, &skb),
             req: None,
         };
-        let _ = self.open_child(&p, t, s, 0, skb, now);
+        let _ = self.open_child(&p, t, af_ops, s, 0, skb, now);
         None
     }
 
@@ -470,20 +485,41 @@ impl TcpSock {
     /// any lock is taken (Linux inet_reqsk_alloc, sk_clone_lock), the
     /// listener's IP options and the tuple's addresses set; out of
     /// memory the segment is dropped (tcp_listendrop)
-    pub(super) fn new_child(&self, t: &Tuple) -> Option<(Arc<TcpSock>, Arc<table::Eh>)> {
-        let Ok(c) = with_gfp(Gfp::ATOMIC, || TcpSock::new(Sock::clone_from(&self.sk))) else {
+    pub(super) fn new_child(
+        &self,
+        t: &Tuple,
+        af_ops: &'static dyn TcpAfOps,
+    ) -> Option<(Arc<TcpSock>, Arc<table::Eh>)> {
+        let Ok(c) = with_gfp(Gfp::ATOMIC, || {
+            let inet6 = self.inet6.as_ref().map(|i6| {
+                let n = crate::net::inet6::af_inet6::Inet6::new(&self.sk.net);
+                n.clone_opts(i6);
+                n
+            });
+            TcpSock::new_in(Sock::clone_from(&self.sk), self.sk_family, inet6, af_ops)
+        }) else {
             self.listen_drop();
             return None;
         };
         c.inet.clone_opts(&self.inet);
-        {
-            let mut a = c.inet.addr.lock();
-            a.rcv_saddr = t.laddr;
-            a.saddr = t.laddr;
+        let (laddr, raddr) = if self.sk_family == Family::Inet6 {
+            (
+                IpAddr::V6(t.laddr.to_v6_mapped()),
+                IpAddr::V6(t.raddr.to_v6_mapped()),
+            )
+        } else {
+            (t.laddr, t.raddr)
+        };
+        let snap = {
+            let mut a = c.addr.lock();
+            a.rcv_saddr = laddr;
+            a.saddr = laddr;
             a.sport = t.lport;
-            a.daddr = t.raddr;
+            a.daddr = raddr;
             a.dport = t.rport;
-        }
+            *a
+        };
+        c.sync_inet_addr(&snap);
         let Ok(eh) = table::Eh::new(&self.sk.net, Ent::Sk(c.clone()), Gfp::ATOMIC) else {
             self.listen_drop();
             return None;

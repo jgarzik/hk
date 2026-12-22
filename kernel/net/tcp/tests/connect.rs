@@ -249,12 +249,7 @@ fn syncookie_handshake() {
     use crate::net::tcp::syncookies::{
         check, init_sequence, init_timestamp, request, timestamp_decode,
     };
-    let t = Tuple {
-        laddr: Ipv4Addr(0x0a00_0001),
-        lport: 80,
-        raddr: Ipv4Addr(0x0a00_0002),
-        rport: 40000,
-    };
+    let t = Tuple::v4(Ipv4Addr(0x0a00_0001), 80, Ipv4Addr(0x0a00_0002), 40000);
     let mut p = Pair::bare();
     p.now = 100_000;
     let mut out = Out::default();

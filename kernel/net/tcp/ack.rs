@@ -15,8 +15,7 @@
 //! segments after a hole, then one ACK stands for many of them (SACK
 //! compression, at most a millisecond of them).
 
-use super::cb::{Out, Seq, TcpCb, TcpState};
-use super::flags;
+use super::cb::{Out, Seq, TcpCb, TcpState, flags};
 use crate::net::mib::LINUX_MIB_TCPACKCOMPRESSED;
 
 /// Linux TCP_ATO_MIN / TCP_DELACK_MIN / TCP_DELACK_MAX (ms)
