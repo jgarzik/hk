@@ -356,10 +356,6 @@ impl UartPort {
 
     /// The port's device goes (true) or comes (false) (Linux
     /// serial_core_remove_one_port, serial_core_add_one_port)
-    #[cfg_attr(
-        all(target_arch = "aarch64", not(test)),
-        expect(dead_code, reason = "x86-64 only")
-    )]
     pub fn detach(&self, gone: bool) {
         self.detached.store(gone, Ordering::Release);
     }
@@ -458,7 +454,6 @@ impl UartPort {
     }
 
     /// True if carrier (DCD) is raised (Linux `uart_carrier_raised`)
-    #[expect(dead_code, reason = "called by TtyDriver::carrier_raised")]
     pub fn carrier_raised(&self, ops: &dyn UartOps) -> bool {
         let _x = self.xmit.lock();
         ops.get_mctrl() & TIOCM_CAR != 0
@@ -1063,6 +1058,148 @@ impl UartPort {
         }
         ops.tx_drain();
         ops.console_end(saved);
+    }
+}
+
+/// Hardware UART device pairing [`UartOps`] with its [`UartPort`].
+///
+/// Wrapping any dereferenceable handle to a `UartDevice` (such as
+/// `&'static SerialTty`, `&'static Pl011`, or `Arc<TestUart>`) in [`UartTty`]
+/// yields a full [`super::TtyDriver`] backed by `serial_core`.
+pub trait UartDevice: UartOps + Sync {
+    /// Return this UART's [`UartPort`].
+    fn uart_port(&self) -> &UartPort;
+}
+
+/// Generic [`super::TtyDriver`] adapter for any [`UartDevice`] (Linux
+/// `serial_core` `uart_ops` glue for 16550A, PL011, etc.).
+pub struct UartTty<T>(pub T);
+
+impl<T> super::TtyDriver for UartTty<T>
+where
+    T: core::ops::Deref + Send + Sync,
+    T::Target: UartDevice + Sized,
+{
+    fn write(&self, tty: &super::Tty, data: &[u8]) -> Result<usize, KernelError> {
+        let dev = &*self.0;
+        let (n, wake) = dev.uart_port().write(dev, data);
+        if wake {
+            tty.write_wakeup();
+        }
+        Ok(n)
+    }
+
+    fn stop(&self) {
+        let dev = &*self.0;
+        dev.uart_port().stop(dev);
+    }
+
+    fn start(&self) {
+        let dev = &*self.0;
+        dev.uart_port().start(dev);
+    }
+
+    fn send_xchar(&self, tty: &super::Tty, ch: u8) {
+        let dev = &*self.0;
+        if dev.uart_port().send_xchar(dev, ch) {
+            tty.write_wakeup();
+        }
+    }
+
+    fn throttle(&self, tty: &super::Tty) {
+        if let Some(ch) = ixoff_char(tty, true) {
+            self.send_xchar(tty, ch);
+        }
+    }
+
+    fn unthrottle(&self, tty: &super::Tty) {
+        if let Some(ch) = ixoff_char(tty, false) {
+            self.send_xchar(tty, ch);
+        }
+    }
+
+    fn flush(&self) {
+        self.0.tx_drain();
+    }
+
+    fn write_room(&self) -> usize {
+        self.0.uart_port().write_room()
+    }
+
+    fn chars_in_buffer(&self) -> usize {
+        self.0.uart_port().chars_in_buffer()
+    }
+
+    fn flush_buffer(&self) {
+        self.0.uart_port().flush_buffer();
+    }
+
+    fn activate(&self, tty: &super::Tty, admin: bool) -> Result<bool, KernelError> {
+        let dev = &*self.0;
+        dev.uart_port().activate(dev, tty, admin)
+    }
+
+    fn init_termios(&self) -> super::termios::Termios {
+        super::termios::Termios::serial()
+    }
+
+    fn set_termios(&self, tty: &super::Tty, new: &mut KTermios, old: &KTermios) {
+        let dev = &*self.0;
+        dev.uart_port().set_termios(dev, tty, new, old);
+    }
+
+    fn has_modem(&self) -> bool {
+        true
+    }
+
+    fn tiocmget(&self, tty: &super::Tty) -> Result<i32, KernelError> {
+        let dev = &*self.0;
+        dev.uart_port().tiocmget(dev, tty)
+    }
+
+    fn tiocmset(&self, tty: &super::Tty, set: u32, clear: u32) -> Result<(), KernelError> {
+        let dev = &*self.0;
+        dev.uart_port().tiocmset(dev, tty, set, clear)
+    }
+
+    fn carrier_raised(&self) -> bool {
+        let dev = &*self.0;
+        dev.uart_port().carrier_raised(dev)
+    }
+
+    fn detach(&self, gone: bool) {
+        self.0.uart_port().detach(gone);
+    }
+
+    fn hangup(&self, up: bool, drop_dtr: bool) {
+        let dev = &*self.0;
+        dev.uart_port().down(dev, up, drop_dtr);
+    }
+
+    fn shutdown(&self, down: bool, drop_dtr: bool) {
+        let dev = &*self.0;
+        dev.uart_port().shutdown(dev, down, drop_dtr);
+    }
+
+    fn console_write(&self, data: &[u8]) {
+        let dev = &*self.0;
+        dev.uart_port().console_write(dev, data);
+    }
+
+    fn get_serial(&self, port: &TtyPort) -> Result<SerialStruct, KernelError> {
+        self.0.uart_port().get_info(port)
+    }
+
+    fn set_serial(
+        &self,
+        tty: &super::Tty,
+        port: &mut TtyPort,
+        ss: &SerialStruct,
+        users: usize,
+    ) -> Result<(), KernelError> {
+        let dev = &*self.0;
+        let admin = crate::task::capable(crate::task::CAP_SYS_ADMIN);
+        dev.uart_port().set_info(dev, tty, port, ss, users, admin)
     }
 }
 

@@ -5706,7 +5706,7 @@ Each `Tty` struct contains:
 | `avail` | atomics (`n_tty::Avail`) | `ldata`'s commit, line and read heads and ICANON, stored (Release) under `ldata` as each holder releases it, loaded (Acquire) with no lock by poll and a reader's wait condition (Linux `input_available_p` on `commit_head`/`canon_head`/`read_tail`): a poll may run under a spin lock (an epoll's), a wait condition with the task state set. A hint only: the input itself is copied under `ldata` |
 | `ctrl` | `Mutex<TtyCtrl>` | Session, foreground group, window size (Linux `ctrl.lock` + `winsize_mutex`) |
 | `flip` | `IrqSpinlock<Flip>` | Bytes from the UART interrupt handler (Linux `tty_bufhead`) |
-| `buf_lock` | `sync::Mutex<()>` (sleeping) | Feeding `flip` to N_TTY vs input flushes (Linux `tty_bufhead.lock`); outside `ldata` |
+| `buf_lock` | `sync::Mutex<DrainBuf>` (sleeping) | Feeding `flip` to N_TTY vs input flushes (Linux `tty_bufhead.lock`) and heap-boxed `FLIP_SIZE` drain buffer; outside `ldata` |
 | `read_lock` | `sync::Mutex<()>` (sleeping) | One N_TTY reader at a time, held across the whole read and its sleeps (Linux `atomic_read_lock`): a canonical line copied out in pieces goes to one reader; outermost tty lock, taken before `ldata` |
 | `write_lock` | `sync::Mutex<()>` (sleeping) | One writer at a time, held across the whole write(2) (Linux `atomic_write_lock`, tty_write_lock): another writer's bytes never land inside it; outermost on the write side, taken before the TOSTOP check (`termios`, TASKLIST → `ctrl`, SIGTTOU) and the driver writes; O_NONBLOCK try-locks (EAGAIN), else interruptible. Thread context only: printk's console write and N_TTY echo do not take it (as Linux). Not nested with `read_lock` or `buf_lock` |
 | `port` | `sync::Mutex<TtyPort>` (sleeping) | The port's close_delay, closing_wait and initialized flag (Linux `tty_port` under `port->mutex`). TIOCSSERIAL sets them under `files` → `ldata` → `port` → `UartPort.cfg`, and moves the port under it (shutdown, `IOPORT`, startup); an open brings a port that is down up under `files` → `port` (applying `set_termios` and initial DTR/RTS), a hangup or the last close takes it down there; `uart_set_termios` takes `port` → `UartPort.xmit` under `ldata` (reading `throttle` before taking `port`, so `throttle` and `port` never nest); `TIOCMGET`/`TIOCMSET`/`TIOCMBIS`/`TIOCMBIC` take `port` → `UartPort.xmit`; TIOCGSERIAL reads it |
@@ -5759,9 +5759,9 @@ Order: `IrqDesc.lock` → `Tty.flip` (released) → `Work` lock (released) →
 held across `SYSTEM_WQ.queue_work`.
 
 Unix98 ptys and `devpts` (`tty/pty.rs`, `fs/filesystems/devpts.rs`):
-- Each pty master and slave initializes its own `Tty.flip_work` on creation
-  (`flip::register_dyn`) with a `Weak<Tty>` callback (no global dynamic tty
-  list and no reference cycle on teardown).
+- Each tty (serial, VT, module, and pty master/slave) initializes its own
+  `Tty.flip_work` on creation (`flip::register`) with a `Weak<Tty>` callback
+  (no global dynamic tty list and no reference cycle on teardown).
 - `fs::filesystems::devpts::PtsFsInfo.opts` (`sync::Mutex<PtsOpts>`, sleeping leaf):
   protects each devpts mount's mount options; released before
   `libfs::simple_create` / `simple_recursive_removal` (`i_rwsem`) and never

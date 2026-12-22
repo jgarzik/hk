@@ -9,7 +9,7 @@ use crate::console::{self, ConsoleFlags, ConsoleReg};
 use crate::export_symbol;
 use crate::fs::chardev::{self, DevId};
 use crate::tty::termios::{KTermios, Termios};
-use crate::tty::{self, DynTtyConsole, Tty, TtyCharDyn, TtyDriver};
+use crate::tty::{self, Tty, TtyConsole, TtyDriver, tty_chardev};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
@@ -228,7 +228,7 @@ pub unsafe extern "C" fn hk_tty_create(
             return core::ptr::null_mut();
         }
     };
-    let cdev = match try_arc(TtyCharDyn(tty.clone())) {
+    let cdev = match try_arc(tty_chardev(tty.clone())) {
         Ok(c) => c,
         Err(e) => {
             set_err(err_out, e);
@@ -244,7 +244,7 @@ pub unsafe extern "C" fn hk_tty_create(
     } else {
         // SAFETY: caller contract.
         let p = unsafe { device_arc_borrow(parent) };
-        tty::tty_register_device_dyn(&tty, &p)
+        tty::tty_register_device(&tty, &p)
     };
     let cls_dev_rollback = cls_dev.clone();
     match try_box(ModTtyHandle { tty, devt, cls_dev }) {
@@ -339,7 +339,7 @@ pub unsafe extern "C" fn hk_console_register_tty(
     }
     // SAFETY: caller contract.
     let t = unsafe { &*tty.cast::<ModTtyHandle>() }.tty.clone();
-    let Ok(con_arc) = try_arc(DynTtyConsole(t)) else {
+    let Ok(con_arc) = try_arc(TtyConsole(t)) else {
         return core::ptr::null_mut();
     };
     let cflags = ConsoleFlags::from_bits_truncate(flags);

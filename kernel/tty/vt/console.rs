@@ -6,11 +6,12 @@
 //! When `CONSOLE_SEM` is contended (e.g., IRQ-context `printk`), bytes queue
 //! into a 4 KiB lock-protected ring and drain on `CONSOLE_SEM` release.
 
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::console::ConsoleDriver;
 use crate::sync::IrqSpinlock;
-use crate::tty::TtyRef;
+use crate::tty::Tty;
 
 use super::{CONSOLE_SEM, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, VtGlobal, vt_tty_get_or_alloc};
 
@@ -202,13 +203,17 @@ impl ConsoleDriver for VtConsole {
         }
     }
 
-    fn tty_ref(&self) -> Option<TtyRef> {
+    fn has_tty(&self) -> bool {
+        true
+    }
+
+    fn tty(&self) -> Option<Arc<Tty>> {
         let idx = VT_CONSOLE_INDEX.load(Ordering::Acquire);
         let vc_idx = if idx == 0 {
             FG_CONSOLE.load(Ordering::Acquire)
         } else {
             (idx - 1).min(MAX_NR_CONSOLES - 1)
         };
-        vt_tty_get_or_alloc(vc_idx).ok().map(TtyRef::Dyn)
+        vt_tty_get_or_alloc(vc_idx).ok()
     }
 }

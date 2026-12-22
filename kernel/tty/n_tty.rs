@@ -18,6 +18,7 @@
 //! a reader's wait condition test for input without it (Linux
 //! input_available_p): a poll may run under a spin lock.
 
+use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::Tty;
@@ -49,9 +50,9 @@ const ECHO_COMMIT_WATERMARK: usize = 256;
 /// Per-tty N_TTY state (Linux struct n_tty_data)
 pub struct NTtyData {
     /// Input ready for readers; `head`/`tail` run free, index mod size
-    buf: [u8; READ_BUF_SIZE],
+    buf: Box<[u8; READ_BUF_SIZE]>,
     /// Line-end flags, one bit per `buf` slot (Linux read_flags)
-    eol: [u64; READ_BUF_SIZE / 64],
+    eol: Box<[u64; READ_BUF_SIZE / 64]>,
     head: usize,
     tail: usize,
     /// Past the last line end in canonical mode (Linux canon_head): a
@@ -59,11 +60,11 @@ pub struct NTtyData {
     canon_head: usize,
     /// Echo not yet written to the driver (Linux echo_buf); `echo_head`
     /// and `echo_tail` run free, index mod size
-    echo: [u8; ECHO_BUF_SIZE],
+    echo: Box<[u8; ECHO_BUF_SIZE]>,
     echo_head: usize,
     echo_tail: usize,
     /// The line being edited in canonical mode
-    line: [u8; LINE_MAX],
+    line: Box<[u8; LINE_MAX]>,
     line_len: usize,
     /// ICANON as last set (Linux ldata->icanon): input, reads and
     /// polls use this, so a termios change is seen by all at once
@@ -75,52 +76,23 @@ pub struct NTtyData {
 }
 
 impl NTtyData {
-    pub const fn new() -> Self {
-        Self {
-            buf: [0; READ_BUF_SIZE],
-            eol: [0; READ_BUF_SIZE / 64],
+    /// Allocate N_TTY buffers directly on the heap without placing ~12 KiB on the stack.
+    pub fn try_new(icanon: bool) -> Result<Self, KernelError> {
+        use crate::util::kalloc::try_box_array;
+        Ok(Self {
+            buf: try_box_array(|| 0u8)?,
+            eol: try_box_array(|| 0u64)?,
             head: 0,
             tail: 0,
             canon_head: 0,
-            echo: [0; ECHO_BUF_SIZE],
+            echo: try_box_array(|| 0u8)?,
             echo_head: 0,
             echo_tail: 0,
-            line: [0; LINE_MAX],
+            line: try_box_array(|| 0u8)?,
             line_len: 0,
-            icanon: true,
+            icanon,
             lookahead_count: 0,
-        }
-    }
-
-    /// Initialize an `NTtyData` in place at `p` without putting ~12 KiB on the
-    /// kernel stack.
-    ///
-    /// # Safety
-    /// `p` must be valid for writes and unshared.
-    pub unsafe fn init_at(p: *mut Self, icanon: bool) {
-        // Compile-time check that all fields remain zero-initializable (except `icanon`).
-        let _ = |d: &Self| {
-            let Self {
-                buf: _,
-                eol: _,
-                head: _,
-                tail: _,
-                canon_head: _,
-                echo: _,
-                echo_head: _,
-                echo_tail: _,
-                line: _,
-                line_len: _,
-                icanon: _,
-                lookahead_count: _,
-            } = d;
-        };
-        // SAFETY: all fields of `NTtyData` are integer/bool/byte arrays where
-        // all-zero is a valid initial state (`icanon` written explicitly below).
-        unsafe {
-            core::ptr::write_bytes(p, 0, 1);
-            (&raw mut (*p).icanon).write(icanon);
-        }
+        })
     }
 
     /// Drop all input (Linux n_tty_flush_buffer)
@@ -228,7 +200,7 @@ impl NTtyData {
         for i in 0..len {
             self.push(self.line[i], false);
         }
-        self.eol = [0; READ_BUF_SIZE / 64];
+        self.eol.fill(0);
         self.canon_head = self.tail;
         if now && self.cnt() > 0 {
             let i = self.head.wrapping_sub(1) % READ_BUF_SIZE;
@@ -325,10 +297,6 @@ pub struct Avail {
 }
 
 impl Avail {
-    pub const fn new() -> Self {
-        Self::with_icanon(true)
-    }
-
     pub const fn with_icanon(icanon: bool) -> Self {
         Self {
             head: AtomicUsize::new(0),
@@ -1013,7 +981,9 @@ mod tests {
     use super::*;
     use crate::fs::chardev::DevId;
     use crate::tty::TtyDriver;
+    use alloc::sync::{Arc, Weak};
     use alloc::vec::Vec;
+    use spin::Once;
     use std::sync::Mutex;
 
     /// A driver taking 2 bytes; its first room check (`steal`) lets
@@ -1023,6 +993,7 @@ mod tests {
         out: Mutex<Vec<u8>>,
         steal: AtomicBool,
         late: AtomicBool,
+        tty: Once<Weak<Tty>>,
     }
 
     const CAP: usize = 2;
@@ -1037,8 +1008,10 @@ mod tests {
         fn send_xchar(&self, _tty: &Tty, _ch: u8) {}
         fn write_room(&self) -> usize {
             let room = CAP - self.out.lock().unwrap().len();
-            if self.steal.swap(false, Ordering::Relaxed) {
-                if TTY.output_lock.try_lock().is_some() {
+            if self.steal.swap(false, Ordering::Relaxed)
+                && let Some(tty) = self.tty.get().and_then(Weak::upgrade)
+            {
+                if tty.output_lock.try_lock().is_some() {
                     self.out.lock().unwrap().push(b'E');
                 } else {
                     self.late.store(true, Ordering::Relaxed);
@@ -1049,31 +1022,32 @@ mod tests {
         fn console_write(&self, _data: &[u8]) {}
     }
 
-    static FAKE: Fake = Fake {
-        out: Mutex::new(Vec::new()),
-        steal: AtomicBool::new(false),
-        late: AtomicBool::new(false),
-    };
-    static TTY: Tty = Tty::new("fake", DevId::new(0, 0), &FAKE);
-
     /// An ONLCR newline goes out as CR NL whole or not at all: echo
     /// arriving between the room check and the write cannot leave a
     /// lone CR that a retry repeats (Linux do_output_char under
     /// output_lock)
     #[test]
     fn onlcr_pair_whole() {
+        let fake = Arc::new(Fake {
+            out: Mutex::new(Vec::new()),
+            steal: AtomicBool::new(true),
+            late: AtomicBool::new(false),
+            tty: Once::new(),
+        });
+        let tty = Tty::new_arc("fake", DevId::new(0, 0), fake.clone());
+        fake.tty.call_once(|| Arc::downgrade(&tty));
+
         let mut log = Vec::new();
-        FAKE.steal.store(true, Ordering::Relaxed);
-        let mut r = write(&TTY, &mut IovSource::kernel(b"\n"), true, &|| false);
+        let mut r = write(&tty, &mut IovSource::kernel(b"\n"), true, &|| false);
         for _ in 0..2 {
-            log.append(&mut FAKE.out.lock().unwrap());
-            if FAKE.late.swap(false, Ordering::Relaxed) {
+            log.append(&mut fake.out.lock().unwrap());
+            if fake.late.swap(false, Ordering::Relaxed) {
                 log.push(b'E');
             }
             if r != Err(KernelError::WouldBlock) {
                 break;
             }
-            r = write(&TTY, &mut IovSource::kernel(b"\n"), true, &|| false);
+            r = write(&tty, &mut IovSource::kernel(b"\n"), true, &|| false);
         }
         assert_eq!(r, Ok(1));
         assert!(
@@ -1119,23 +1093,8 @@ mod tests {
         fn console_write(&self, _data: &[u8]) {}
     }
 
-    static FLOW: Flow = Flow {
-        stopped: AtomicBool::new(false),
-        xchars: Mutex::new(Vec::new()),
-        flushed: AtomicBool::new(false),
-    };
-    static FTTY: Tty = Tty::new("flow", DevId::new(0, 1), &FLOW);
-
     const XON: u8 = 0x11;
     const XOFF: u8 = 0x13;
-
-    fn stopped() -> bool {
-        FLOW.stopped.load(Ordering::Relaxed)
-    }
-
-    fn queued() -> usize {
-        ldata(&FTTY).cnt()
-    }
 
     /// IXON: STOP stops output, START restarts it, neither is input;
     /// IXANY restarts on any byte; TCOOFF holds against both; clearing
@@ -1145,66 +1104,75 @@ mod tests {
     /// n_tty_check_throttle, n_tty_check_unthrottle)
     #[test]
     fn flow_control() {
-        FTTY.update_termios(|t| t.c_lflag &= !(ICANON | ECHO | ISIG));
-        assert_eq!(receive_buf(&FTTY, &[XOFF]), 1);
+        let flow = Arc::new(Flow {
+            stopped: AtomicBool::new(false),
+            xchars: Mutex::new(Vec::new()),
+            flushed: AtomicBool::new(false),
+        });
+        let ftty = Tty::new_arc("flow", DevId::new(0, 1), flow.clone());
+        let stopped = || flow.stopped.load(Ordering::Relaxed);
+        let queued = || ldata(&ftty).cnt();
+
+        ftty.update_termios(|t| t.c_lflag &= !(ICANON | ECHO | ISIG));
+        assert_eq!(receive_buf(&ftty, &[XOFF]), 1);
         assert!(stopped());
         assert_eq!(queued(), 0);
-        receive_buf(&FTTY, b"a");
+        receive_buf(&ftty, b"a");
         assert!(stopped(), "restarted without IXANY");
-        receive_buf(&FTTY, &[XON]);
+        receive_buf(&ftty, &[XON]);
         assert!(!stopped());
         assert_eq!(queued(), 1);
         // IXANY
-        FTTY.update_termios(|t| t.c_iflag |= IXANY);
-        receive_buf(&FTTY, &[XOFF]);
+        ftty.update_termios(|t| t.c_iflag |= IXANY);
+        receive_buf(&ftty, &[XOFF]);
         assert!(stopped());
-        receive_buf(&FTTY, b"b");
+        receive_buf(&ftty, b"b");
         assert!(!stopped());
         assert_eq!(queued(), 2);
         // TCOOFF holds output whatever comes in
-        FTTY.tcooff();
-        receive_buf(&FTTY, &[XON]);
-        receive_buf(&FTTY, b"c");
+        ftty.tcooff();
+        receive_buf(&ftty, &[XON]);
+        receive_buf(&ftty, b"c");
         assert!(stopped());
-        FTTY.tcoon();
+        ftty.tcoon();
         assert!(!stopped());
         // IXON cleared while stopped: output restarts
-        receive_buf(&FTTY, &[XOFF]);
+        receive_buf(&ftty, &[XOFF]);
         assert!(stopped());
-        FTTY.update_termios(|t| t.c_iflag &= !(IXON | IXANY));
+        ftty.update_termios(|t| t.c_iflag &= !(IXON | IXANY));
         assert!(!stopped());
-        receive_buf(&FTTY, &[XOFF]);
+        receive_buf(&ftty, &[XOFF]);
         assert!(!stopped(), "STOP acted on without IXON");
-        FTTY.update_termios(|t| t.c_iflag |= IXON);
+        ftty.update_termios(|t| t.c_iflag |= IXON);
         // Done ahead: not again when it comes in
-        lookahead_flow_ctrl(&FTTY, &[XOFF]);
+        lookahead_flow_ctrl(&ftty, &[XOFF]);
         assert!(stopped());
-        FTTY.start_tty();
+        ftty.start_tty();
         let n = queued();
-        receive_buf(&FTTY, &[XOFF]);
+        receive_buf(&ftty, &[XOFF]);
         assert!(!stopped(), "a lookahead STOP acted on twice");
         assert_eq!(queued(), n);
         // IXOFF
-        FTTY.flush_input();
-        FTTY.update_termios(|t| t.c_iflag |= IXOFF);
+        ftty.flush_input();
+        ftty.update_termios(|t| t.c_iflag |= IXOFF);
         let fill = [b'x'; READ_BUF_SIZE - TTY_THRESHOLD_THROTTLE];
-        receive_buf(&FTTY, &fill);
-        assert!(FLOW.xchars.lock().unwrap().is_empty());
-        receive_buf(&FTTY, b"y");
-        receive_buf(&FTTY, b"z");
-        assert_eq!(&*FLOW.xchars.lock().unwrap(), &[XOFF]);
-        let mut ld = ldata(&FTTY);
+        receive_buf(&ftty, &fill);
+        assert!(flow.xchars.lock().unwrap().is_empty());
+        receive_buf(&ftty, b"y");
+        receive_buf(&ftty, b"z");
+        assert_eq!(&*flow.xchars.lock().unwrap(), &[XOFF]);
+        let mut ld = ldata(&ftty);
         ld.reset();
-        check_unthrottle(&FTTY, &ld);
+        check_unthrottle(&ftty, &ld);
         drop(ld);
-        assert_eq!(&*FLOW.xchars.lock().unwrap(), &[XOFF, XON]);
+        assert_eq!(&*flow.xchars.lock().unwrap(), &[XOFF, XON]);
         // ISIG without NOFLSH flushes queued output (Linux isig:
         // tty_driver_flush_buffer); with NOFLSH it does not
-        FTTY.update_termios(|t| t.c_lflag |= ISIG | NOFLSH);
-        receive_buf(&FTTY, &[0x03]);
-        assert!(!FLOW.flushed.load(Ordering::Relaxed));
-        FTTY.update_termios(|t| t.c_lflag &= !NOFLSH);
-        receive_buf(&FTTY, &[0x03]);
-        assert!(FLOW.flushed.load(Ordering::Relaxed), "ISIG kept output");
+        ftty.update_termios(|t| t.c_lflag |= ISIG | NOFLSH);
+        receive_buf(&ftty, &[0x03]);
+        assert!(!flow.flushed.load(Ordering::Relaxed));
+        ftty.update_termios(|t| t.c_lflag &= !NOFLSH);
+        receive_buf(&ftty, &[0x03]);
+        assert!(flow.flushed.load(Ordering::Relaxed), "ISIG kept output");
     }
 }

@@ -4,11 +4,12 @@
 //!
 //! This provides the hardware interface for serial ports like /dev/ttyS0.
 
-use crate::console::register_console;
+use crate::console::{ConsoleDriver, register_console};
 use crate::irq::{IrqRegistration, IrqReturn};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
-use crate::util::kalloc::{try_arc, try_box};
+use crate::util::kalloc::{arc_nofail, try_arc, try_box};
+use alloc::sync::Arc;
 
 use crate::fs::chardev::{DevId, major};
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -16,11 +17,11 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use crate::time::timer::{TIMER_HARD, TimerList};
 use crate::tty::serial_core::{
     PORT_16550A, PORT_CIRRUS, PORT_STARTECH, PORT_UNKNOWN, UPF_BOOT_AUTOCONF, UPF_SKIP_TEST,
-    UPIO_PORT, UartCfg, UartDesc, UartOps, UartPort,
+    UPIO_PORT, UartCfg, UartDesc, UartDevice, UartOps, UartPort, UartTty,
 };
 use crate::tty::termios::{
     CLOCAL, CMSPAR, CS5, CS6, CS7, CSIZE, CSTOPB, KTermios, PARENB, PARODD, TIOCM_CAR, TIOCM_CTS,
-    TIOCM_DSR, TIOCM_DTR, TIOCM_LOOP, TIOCM_OUT1, TIOCM_OUT2, TIOCM_RNG, TIOCM_RTS, Termios,
+    TIOCM_DSR, TIOCM_DTR, TIOCM_LOOP, TIOCM_OUT1, TIOCM_OUT2, TIOCM_RNG, TIOCM_RTS,
 };
 use crate::tty::{Tty, TtyDriver};
 
@@ -432,12 +433,12 @@ impl UartOps for SerialTty {
         }
         let irq = self.uart.irq_nr();
         if irq > 0 {
-            // This port as the static it is, with its tty
-            let &(drv, tty) = PORTS
+            let &con = CONSOLES
                 .iter()
-                .find(|(d, _)| core::ptr::eq(*d, self))
+                .find(|c| core::ptr::eq(c.driver, self))
                 .ok_or(KernelError::NoDevice)?;
-            let h = try_arc(PortIrq(drv, tty))?;
+            let tty = con.tty.get().cloned().ok_or(KernelError::NoDevice)?;
+            let h = try_arc(PortIrq(con.driver, tty))?;
             let reg = crate::irq::request_irq(irq as u32, "ttyS", h)?;
             *self.irq.lock() = Some(reg);
             self.uart.set_irq(self, true);
@@ -610,135 +611,42 @@ impl UartOps for SerialTty {
     }
 }
 
-impl TtyDriver for SerialTty {
-    /// Linux uart_write: into the transmit buffer, the transmitter
-    /// started
-    fn write(&self, tty: &Tty, data: &[u8]) -> Result<usize, KernelError> {
-        let (n, wake) = self.uart.write(self, data);
-        if wake {
-            tty.write_wakeup();
-        }
-        Ok(n)
+impl UartDevice for SerialTty {
+    fn uart_port(&self) -> &UartPort {
+        &self.uart
+    }
+}
+
+/// Early-boot and runtime kernel console backed by an 8250 UART.
+///
+/// Registered before heap initialization so `write`/`flush` talk directly to
+/// hardware; once [`serial_ttys`] allocates the port's `Arc<Tty>` post-heap,
+/// [`ConsoleDriver::tty`] returns it for `/dev/console` and `/proc/consoles`.
+struct SerialConsole {
+    name: &'static str,
+    driver: &'static SerialTty,
+    tty: spin::Once<Arc<Tty>>,
+}
+
+impl ConsoleDriver for SerialConsole {
+    fn name(&self) -> &str {
+        self.name
     }
 
-    /// Linux uart_stop
-    fn stop(&self) {
-        self.uart.stop(self);
-    }
-
-    /// Linux uart_start (the tty layer wakes writers after)
-    fn start(&self) {
-        self.uart.start(self);
-    }
-
-    /// Linux uart_send_xchar
-    fn send_xchar(&self, tty: &Tty, ch: u8) {
-        if self.uart.send_xchar(self, ch) {
-            tty.write_wakeup();
-        }
-    }
-
-    /// Linux uart_throttle
-    fn throttle(&self, tty: &Tty) {
-        if let Some(ch) = crate::tty::serial_core::ixoff_char(tty, true) {
-            self.send_xchar(tty, ch);
-        }
-    }
-
-    /// Linux uart_unthrottle
-    fn unthrottle(&self, tty: &Tty) {
-        if let Some(ch) = crate::tty::serial_core::ixoff_char(tty, false) {
-            self.send_xchar(tty, ch);
-        }
+    fn write(&self, data: &[u8]) {
+        self.driver.uart.console_write(self.driver, data);
     }
 
     fn flush(&self) {
-        SerialTty::flush(self);
+        self.driver.flush();
     }
 
-    fn write_room(&self) -> usize {
-        self.uart.write_room()
-    }
-
-    fn chars_in_buffer(&self) -> usize {
-        self.uart.chars_in_buffer()
-    }
-
-    fn flush_buffer(&self) {
-        self.uart.flush_buffer();
-    }
-
-    /// Linux uart_port_activate
-    fn activate(&self, tty: &Tty, admin: bool) -> Result<bool, KernelError> {
-        self.uart.activate(self, tty, admin)
-    }
-
-    fn init_termios(&self) -> Termios {
-        Termios::serial()
-    }
-
-    /// Linux uart_set_termios
-    fn set_termios(&self, tty: &Tty, new: &mut KTermios, old: &KTermios) {
-        self.uart.set_termios(self, tty, new, old);
-    }
-
-    fn has_modem(&self) -> bool {
+    fn has_tty(&self) -> bool {
         true
     }
 
-    /// Linux uart_tiocmget
-    fn tiocmget(&self, tty: &Tty) -> Result<i32, KernelError> {
-        self.uart.tiocmget(self, tty)
-    }
-
-    /// Linux uart_tiocmset
-    fn tiocmset(&self, tty: &Tty, set: u32, clear: u32) -> Result<(), KernelError> {
-        self.uart.tiocmset(self, tty, set, clear)
-    }
-
-    /// Linux uart_carrier_raised
-    fn carrier_raised(&self) -> bool {
-        self.uart.carrier_raised(self)
-    }
-
-    /// Linux uart_state.uart_port, set and cleared
-    fn detach(&self, gone: bool) {
-        self.uart.detach(gone);
-    }
-
-    /// Linux uart_hangup
-    fn hangup(&self, up: bool, drop_dtr: bool) {
-        self.uart.down(self, up, drop_dtr);
-    }
-
-    /// Linux uart_tty_port_shutdown
-    fn shutdown(&self, down: bool, drop_dtr: bool) {
-        self.uart.shutdown(self, down, drop_dtr);
-    }
-
-    /// Linux serial8250_console_write: under the port lock
-    fn console_write(&self, data: &[u8]) {
-        self.uart.console_write(self, data);
-    }
-
-    /// Linux uart_get_info
-    fn get_serial(
-        &self,
-        port: &crate::tty::TtyPort,
-    ) -> Result<crate::tty::SerialStruct, KernelError> {
-        self.uart.get_info(port)
-    }
-
-    /// Linux uart_set_info
-    fn set_serial(
-        &self,
-        tty: &Tty,
-        port: &mut crate::tty::TtyPort,
-        ss: &crate::tty::SerialStruct,
-        users: usize,
-    ) -> Result<(), KernelError> {
-        let admin = crate::task::capable(crate::task::CAP_SYS_ADMIN);
-        self.uart.set_info(self, tty, port, ss, users, admin)
+    fn tty(&self) -> Option<Arc<Tty>> {
+        self.tty.get().cloned()
     }
 }
 
@@ -754,33 +662,40 @@ pub mod ports {
 static SERIAL_DRIVER_S0: SerialTty = SerialTty::new(0, ports::COM1, 4, &POLL_S0);
 static SERIAL_DRIVER_S1: SerialTty = SerialTty::new(1, ports::COM2, 3, &POLL_S1);
 
+/// Lightweight pre-heap consoles for COM1 and COM2.
+static SERIAL_CONSOLE_S0: SerialConsole = SerialConsole {
+    name: "ttyS0",
+    driver: &SERIAL_DRIVER_S0,
+    tty: spin::Once::new(),
+};
+static SERIAL_CONSOLE_S1: SerialConsole = SerialConsole {
+    name: "ttyS1",
+    driver: &SERIAL_DRIVER_S1,
+    tty: spin::Once::new(),
+};
+
+static CONSOLES: [&SerialConsole; 2] = [&SERIAL_CONSOLE_S0, &SERIAL_CONSOLE_S1];
+
 /// The ports' transmitter poll timers (Linux up->timer), for a port
 /// without an interrupt
 static POLL_S0: TimerList = TimerList::new(serial8250_timeout, TIMER_HARD);
 static POLL_S1: TimerList = TimerList::new(serial8250_timeout, TIMER_HARD);
 
-/// The 8250 ports, each driver with its tty (Linux serial8250_ports)
-static PORTS: [(&SerialTty, &Tty); 2] = [
-    (&SERIAL_DRIVER_S0, &SERIAL_TTY_S0),
-    (&SERIAL_DRIVER_S1, &SERIAL_TTY_S1),
-];
-
 /// A port's poll timer (Linux serial8250_timeout): the port is the one
 /// whose timer fired (Linux from_timer(up, t, timer))
 fn serial8250_timeout(t: &TimerList) {
-    let Some(&(drv, tty)) = PORTS.iter().find(|(d, _)| core::ptr::eq(d.poll, t)) else {
+    let Some(&con) = CONSOLES.iter().find(|c| core::ptr::eq(c.driver.poll, t)) else {
         return;
     };
-    if drv.uart.poll_tx(drv) {
+    if con.driver.uart.poll_tx(con.driver)
+        && let Some(tty) = con.tty.get()
+    {
         tty.write_wakeup();
     }
 }
 
-/// Static TTY instances wrapping the serial drivers
-///
-/// These provide the proper layer separation: Console → TTY → Driver
-pub static SERIAL_TTY_S0: Tty = Tty::new("ttyS0", ttys_dev(0), &SERIAL_DRIVER_S0);
-pub static SERIAL_TTY_S1: Tty = Tty::new("ttyS1", ttys_dev(1), &SERIAL_DRIVER_S1);
+/// Post-heap `Arc<Tty>` instances for COM1 and COM2.
+static SERIAL_TTYS: spin::Once<[Arc<Tty>; 2]> = spin::Once::new();
 
 /// ttyS<n> is (4, 64 + n) (Linux devices.txt)
 const fn ttys_dev(n: u16) -> DevId {
@@ -799,7 +714,7 @@ pub fn init_serial_hardware() {
 pub fn init_serial_console() {
     use crate::console::ConsoleFlags;
 
-    register_console(&SERIAL_TTY_S0, ConsoleFlags::PRINTBUFFER);
+    register_console(&SERIAL_CONSOLE_S0, ConsoleFlags::PRINTBUFFER);
 }
 
 /// Write a byte directly to COM1 for panic output
@@ -815,11 +730,11 @@ pub fn write_byte_com1(byte: u8) {
 /// serial8250_handle_irq): with an interrupt pending, its input is fed
 /// to its tty, then its transmitter refilled under the port lock, its
 /// writers woken after
-struct PortIrq(&'static SerialTty, &'static Tty);
+struct PortIrq(&'static SerialTty, Arc<Tty>);
 
 impl crate::irq::IrqHandler for PortIrq {
     fn handle(&self, _irq: u32) -> IrqReturn {
-        let PortIrq(drv, tty) = *self;
+        let PortIrq(drv, ref tty) = *self;
         if !drv.rx_chars(tty) {
             return IrqReturn::None;
         }
@@ -837,10 +752,17 @@ impl crate::irq::IrqHandler for PortIrq {
     }
 }
 
-/// The serial ports' ttys (Linux serial8250 ports)
-pub fn serial_ttys() -> &'static [&'static Tty] {
-    static TTYS: [&Tty; 2] = [&SERIAL_TTY_S0, &SERIAL_TTY_S1];
-    &TTYS
+/// The serial ports' ttys (Linux serial8250 ports), allocated post-heap.
+pub fn serial_ttys() -> &'static [Arc<Tty>] {
+    SERIAL_TTYS.call_once(|| {
+        let make = |con: &'static SerialConsole, n: u16| {
+            let drv: Arc<dyn TtyDriver> = arc_nofail(UartTty(con.driver));
+            let tty = Tty::new_arc(con.name, ttys_dev(n), drv);
+            con.tty.call_once(|| tty.clone());
+            tty
+        };
+        [make(&SERIAL_CONSOLE_S0, 0), make(&SERIAL_CONSOLE_S1, 1)]
+    })
 }
 
 /// The 8250 platform driver (Linux serial8250_isa_driver): its ports'
@@ -924,10 +846,16 @@ fn serial8250_probe(
     }
     // Registered at boot already, or again after an unbind (Linux
     // uart_add_one_port's uart_configure_port -> register_console)
-    register_console(&SERIAL_TTY_S0, crate::console::ConsoleFlags::PRINTBUFFER);
+    register_console(
+        &SERIAL_CONSOLE_S0,
+        crate::console::ConsoleFlags::PRINTBUFFER,
+    );
     // COM2 is set up as COM1 was at boot (Linux serial8250_config_port)
     SERIAL_DRIVER_S1.init_hardware(115200);
-    register_console(&SERIAL_TTY_S1, crate::console::ConsoleFlags::PRINTBUFFER);
+    register_console(
+        &SERIAL_CONSOLE_S1,
+        crate::console::ConsoleFlags::PRINTBUFFER,
+    );
     // COM1's interrupt as the device names it (Linux 8250_pnp)
     if let Some(irq) = crate::base::platform::pdev(dev).and_then(|p| p.irq) {
         SERIAL_DRIVER_S0.uart.set_irq_nr(irq as i32);

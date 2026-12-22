@@ -467,7 +467,7 @@ pub use aarch64::ipi;
 // Compile-time contract checks for paired arch exports so any signature drift
 // between x86-64 and aarch64 fails to compile immediately.
 const _: () = {
-    let _: fn() -> &'static [&'static crate::tty::Tty] = serial_ttys;
+    let _: fn() -> &'static [alloc::sync::Arc<crate::tty::Tty>] = serial_ttys;
     let _: fn(u16, u8, bool, &mut [u8; 4]) -> usize = emulate_raw_scancode;
     let _: fn(u16) -> u8 = ioport_inb;
     let _: fn(u16, u8) = ioport_outb;

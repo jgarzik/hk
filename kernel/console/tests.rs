@@ -1,7 +1,7 @@
 use super::*;
 use crate::cmdline::ConsoleCmdline;
 use crate::fs::chardev::DevId;
-use crate::tty::{Tty, TtyDriver};
+use crate::tty::{Tty, TtyConsole, TtyDriver};
 use crate::util::error::KernelError;
 
 struct DummyDrv;
@@ -21,9 +21,11 @@ impl ConsoleDriver for PlainCon {
     fn write(&self, _data: &[u8]) {}
 }
 
-static DRV: DummyDrv = DummyDrv;
-static TTY0: Tty = Tty::new("ttyS0", DevId::new(4, 64), &DRV);
-static TTY1: Tty = Tty::new("ttyS1", DevId::new(4, 65), &DRV);
+fn tty_con(name: &'static str, minor: u16) -> ConsoleRef {
+    let tty = Tty::new_arc(name, DevId::new(4, minor), Arc::new(DummyDrv));
+    ConsoleRef::Dynamic(Arc::new(TtyConsole(tty)))
+}
+
 static VGA: PlainCon = PlainCon("vga0");
 static BOOT: PlainCon = PlainCon("earlycon0");
 
@@ -45,10 +47,11 @@ fn cmdline_preferred_and_consdev_order() {
     assert!(!r_vga.registered);
 
     // Non-preferred console registers first (temporarily becomes head CONSDEV)
+    let tty0 = tty_con("ttyS0", 64);
     let r0 = reg.register(
-        ConsoleRef::Static(&TTY0),
+        tty0.clone(),
         ConsoleFlags::PRINTBUFFER,
-        cmd.match_console(TTY0.name()),
+        cmd.match_console(tty0.name()),
         100,
         false,
     );
@@ -58,10 +61,11 @@ fn cmdline_preferred_and_consdev_order() {
 
     // Preferred console registers second -> takes head (CON_CONSDEV) and
     // demotes ttyS0 behind it (ttyS0 stays enabled without CON_CONSDEV)
+    let tty1 = tty_con("ttyS1", 65);
     let r1 = reg.register(
-        ConsoleRef::Static(&TTY1),
+        tty1.clone(),
         ConsoleFlags::PRINTBUFFER,
-        cmd.match_console(TTY1.name()),
+        cmd.match_console(tty1.name()),
         150,
         false,
     );
@@ -104,10 +108,11 @@ fn bootcon_handoff_suppresses_duplicate_replay_and_unregisters() {
 
     // Real CON_CONSDEV ttyS0 arrives -> PRINTBUFFER cleared (no duplicate replay!)
     // and earlycon0 scheduled for unregistration
+    let tty0 = tty_con("ttyS0", 64);
     let r0 = reg.register(
-        ConsoleRef::Static(&TTY0),
+        tty0.clone(),
         ConsoleFlags::PRINTBUFFER,
-        cmd.match_console(TTY0.name()),
+        cmd.match_console(tty0.name()),
         120,
         false,
     );
@@ -144,7 +149,7 @@ fn keep_bootcon_and_default_tty_takeover() {
     );
     assert!(rv.registered && rv.became_primary);
     let rs = reg.register(
-        ConsoleRef::Static(&TTY0),
+        tty_con("ttyS0", 64),
         ConsoleFlags::PRINTBUFFER,
         ConsoleMatch::NoPreference,
         20,
@@ -170,7 +175,7 @@ fn keep_bootcon_and_default_tty_takeover() {
         true,
     );
     let r = reg2.register(
-        ConsoleRef::Static(&TTY0),
+        tty_con("ttyS0", 64),
         ConsoleFlags::PRINTBUFFER,
         ConsoleMatch::NoPreference,
         20,
@@ -211,7 +216,7 @@ fn earlycon_vga_ttys0_no_duplicate_replay() {
     assert!(rv.boot_to_unregister[0].is_none());
 
     let rs = reg.register(
-        ConsoleRef::Static(&TTY0),
+        tty_con("ttyS0", 64),
         ConsoleFlags::PRINTBUFFER,
         ConsoleMatch::NoPreference,
         120,
@@ -230,7 +235,7 @@ fn replaying_console_skipped_until_caught_up_and_gen_guards_unregister() {
     let mut reg = ConsoleRegistry::new();
     // Register ttyS0 with no replay (already caught up at seq 50)
     let r0 = reg.register(
-        ConsoleRef::Static(&TTY0),
+        tty_con("ttyS0", 64),
         ConsoleFlags::empty(),
         ConsoleMatch::NoPreference,
         50,

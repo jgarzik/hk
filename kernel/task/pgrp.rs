@@ -260,7 +260,7 @@ pub fn create_session(caller_pid: Pid) -> KernelResult<Pid> {
         pid
     };
     // The whole process: pid becomes sid and pgid, with no controlling
-    // tty (Linux ksys_setsid: proc_clear_tty); drop displaced TtyRef outside TASKLIST
+    // tty (Linux ksys_setsid: proc_clear_tty); drop displaced Arc<Tty> outside TASKLIST
     let old = table.change_pids(caller_pid, &pid, Some(&pid));
     let old_tty = table
         .get(caller_pid)

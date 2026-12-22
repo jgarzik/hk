@@ -1,4 +1,5 @@
 use super::*;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
@@ -38,7 +39,13 @@ impl super::super::TtyDriver for NullTty {
     fn console_write(&self, _data: &[u8]) {}
 }
 
-static NULL_TTY: NullTty = NullTty;
+fn null_tty(name: &'static str, minor: u16) -> Arc<super::super::Tty> {
+    super::super::Tty::new_arc(
+        name,
+        crate::fs::chardev::DevId::new(crate::fs::chardev::major::TTYS, minor),
+        Arc::new(NullTty),
+    )
+}
 
 /// A driver counting its hangups' `up` (taken down) calls
 struct DownTty(AtomicUsize);
@@ -56,30 +63,24 @@ impl super::super::TtyDriver for DownTty {
     }
 }
 
-static DOWN_TTY: DownTty = DownTty(AtomicUsize::new(0));
-static REMOVED: super::super::Tty = super::super::Tty::new(
-    "r",
-    crate::fs::chardev::DevId::new(crate::fs::chardev::major::TTYS, 98),
-    &DOWN_TTY,
-);
-
 /// A removed port still up (Linux serial_core_remove_one_port:
 /// uart_shutdown(NULL)) goes down once, the tty's I/O error unset
 #[test]
 fn port_remove_takes_down() {
-    REMOVED.port.lock().initialized = true;
-    REMOVED.port_remove();
-    assert!(!REMOVED.port.lock().initialized);
-    assert_eq!(DOWN_TTY.0.load(Ordering::Relaxed), 1);
-    assert!(!REMOVED.io_error());
-    REMOVED.port_remove();
-    assert_eq!(DOWN_TTY.0.load(Ordering::Relaxed), 1);
+    let down = Arc::new(DownTty(AtomicUsize::new(0)));
+    let removed = super::super::Tty::new_arc(
+        "r",
+        crate::fs::chardev::DevId::new(crate::fs::chardev::major::TTYS, 98),
+        down.clone(),
+    );
+    removed.port.lock().initialized = true;
+    removed.port_remove();
+    assert!(!removed.port.lock().initialized);
+    assert_eq!(down.0.load(Ordering::Relaxed), 1);
+    assert!(!removed.io_error());
+    removed.port_remove();
+    assert_eq!(down.0.load(Ordering::Relaxed), 1);
 }
-static TTY: super::super::Tty = super::super::Tty::new(
-    "t",
-    crate::fs::chardev::DevId::new(crate::fs::chardev::major::TTYS, 99),
-    &NULL_TTY,
-);
 
 impl UartOps for Fake {
     fn tx_burst(&self, _from_irq: bool) -> usize {
@@ -150,11 +151,12 @@ static PORT: UartPort = port();
 #[test]
 fn xmit_drains_by_interrupt() {
     let f = fake();
+    let tty = null_tty("t", 99);
     PORT.irq.store(true, Ordering::Relaxed);
     // Down: no transmit buffer, nothing taken (Linux uart_write)
     assert_eq!(PORT.write(&f, b"abcdefghij"), (0, false));
     assert_eq!(PORT.write_room(), 0);
-    assert_eq!(PORT.activate(&f, &TTY, false), Ok(true));
+    assert_eq!(PORT.activate(&f, &tty, false), Ok(true));
     assert_eq!(PORT.write(&f, b"abcdefghij"), (10, true));
     assert_eq!(&*f.out.lock().unwrap(), b"abcd");
     assert!(f.irq_on.load(Ordering::Relaxed));
@@ -180,8 +182,9 @@ static STOP_PORT: UartPort = port();
 #[test]
 fn xmit_stop_start() {
     let f = fake();
+    let tty = null_tty("t", 99);
     STOP_PORT.irq.store(true, Ordering::Relaxed);
-    assert_eq!(STOP_PORT.activate(&f, &TTY, false), Ok(true));
+    assert_eq!(STOP_PORT.activate(&f, &tty, false), Ok(true));
     STOP_PORT.stop(&f);
     assert_eq!(STOP_PORT.write(&f, b"abcdef"), (6, false));
     assert!(f.out.lock().unwrap().is_empty());
@@ -206,6 +209,7 @@ fn xmit_stop_start() {
 fn serial_info_rules() {
     let f = fake();
     let p = port();
+    let tty = null_tty("t", 99);
     let mut tp = TtyPort {
         initialized: true,
         close_delay: 50,
@@ -217,7 +221,7 @@ fn serial_info_rules() {
         (PORT_16550A, 0x2f8, 4, 115_200, 16)
     );
     assert_eq!((ss.close_delay, ss.closing_wait), (50, 3000));
-    let set = |tp: &mut TtyPort, s: &SerialStruct, admin| p.set_info(&f, &TTY, tp, s, 1, admin);
+    let set = |tp: &mut TtyPort, s: &SerialStruct, admin| p.set_info(&f, &tty, tp, s, 1, admin);
     let mut s2 = ss;
     s2.closing_wait = 100;
     assert_eq!(set(&mut tp, &s2, false), Err(KernelError::NotPermitted));
@@ -248,11 +252,11 @@ fn serial_info_rules() {
     let mut s7 = got;
     s7.irq = 3;
     assert_eq!(
-        p.set_info(&f, &TTY, &mut tp, &s7, 2, true),
+        p.set_info(&f, &tty, &mut tp, &s7, 2, true),
         Err(KernelError::Busy)
     );
     assert_eq!(
-        p.set_info(&f, &TTY, &mut tp, &got, 0, true),
+        p.set_info(&f, &tty, &mut tp, &got, 0, true),
         Err(KernelError::Io)
     );
 }
@@ -266,34 +270,35 @@ fn serial_info_rules() {
 fn port_move() {
     let f = fake();
     let p = port();
+    let tty = null_tty("t", 99);
     let mut tp = TtyPort::new();
-    assert_eq!(p.activate(&f, &TTY, true), Ok(true));
+    assert_eq!(p.activate(&f, &tty, true), Ok(true));
     tp.initialized = true;
-    TTY.set_io_error(false);
+    tty.set_io_error(false);
     let home = p.get_info(&tp).unwrap();
     let mut ss = home;
     ss.port = ABSENT as u32;
-    assert_eq!(p.set_info(&f, &TTY, &mut tp, &ss, 1, true), Ok(()));
-    assert!(!tp.initialized && TTY.io_error());
+    assert_eq!(p.set_info(&f, &tty, &mut tp, &ss, 1, true), Ok(()));
+    assert!(!tp.initialized && tty.io_error());
     assert_eq!(p.port(), (ABSENT, PORT_16550A));
     assert_eq!(&*f.claimed.lock().unwrap(), &[ABSENT]);
     ss.port = TAKEN as u32;
     assert_eq!(
-        p.set_info(&f, &TTY, &mut tp, &ss, 1, true),
+        p.set_info(&f, &tty, &mut tp, &ss, 1, true),
         Err(KernelError::Busy)
     );
     assert_eq!(p.port(), (ABSENT, PORT_16550A));
     assert_eq!(&*f.claimed.lock().unwrap(), &[ABSENT]);
-    assert_eq!(p.set_info(&f, &TTY, &mut tp, &home, 1, true), Ok(()));
-    assert!(tp.initialized && TTY.io_error());
+    assert_eq!(p.set_info(&f, &tty, &mut tp, &home, 1, true), Ok(()));
+    assert!(tp.initialized && tty.io_error());
     assert_eq!(&*f.claimed.lock().unwrap(), &[0x2f8]);
     assert_eq!(p.write(&f, b"x"), (1, true));
     // Without CAP_SYS_ADMIN a port that does not start fails the
     // open (Linux uart_port_startup's capable check)
     f.at.store(ABSENT, Ordering::Relaxed);
     p.down(&f, true, true);
-    assert_eq!(p.activate(&f, &TTY, false), Err(KernelError::NoDevice));
-    assert_eq!(p.activate(&f, &TTY, true), Ok(false));
+    assert_eq!(p.activate(&f, &tty, false), Err(KernelError::NoDevice));
+    assert_eq!(p.activate(&f, &tty, true), Ok(false));
 }
 
 /// TIOCSSERIAL's port_high is the iobase's high half (Linux
@@ -304,20 +309,21 @@ fn port_move() {
 fn port_high_and_irq() {
     let f = fake();
     let p = port();
+    let tty = null_tty("t", 99);
     let mut tp = TtyPort::new();
-    assert_eq!(p.activate(&f, &TTY, true), Ok(true));
+    assert_eq!(p.activate(&f, &tty, true), Ok(true));
     tp.initialized = true;
     let home = p.get_info(&tp).unwrap();
     let mut ss = home;
     ss.port_high = 1;
     assert_eq!(
-        p.set_info(&f, &TTY, &mut tp, &ss, 1, true),
+        p.set_info(&f, &tty, &mut tp, &ss, 1, true),
         Err(KernelError::Busy)
     );
     assert_eq!(p.port(), (0x2f8, PORT_16550A));
     let mut ss = home;
     ss.irq = 2;
-    assert_eq!(p.set_info(&f, &TTY, &mut tp, &ss, 1, true), Ok(()));
+    assert_eq!(p.set_info(&f, &tty, &mut tp, &ss, 1, true), Ok(()));
     let want = if cfg!(target_arch = "x86_64") { 9 } else { 2 };
     assert_eq!(p.get_info(&tp).unwrap().irq, want);
 }
@@ -329,20 +335,21 @@ fn port_high_and_irq() {
 fn detached_port() {
     let f = fake();
     let p = port();
+    let tty = null_tty("t", 99);
     let mut tp = TtyPort::new();
     let ss = p.get_info(&tp).unwrap();
     p.detach(true);
     assert_eq!(
-        p.activate(&f, &TTY, true),
+        p.activate(&f, &tty, true),
         Err(KernelError::NoDeviceOrAddress)
     );
     assert_eq!(
-        p.set_info(&f, &TTY, &mut tp, &ss, 1, true),
+        p.set_info(&f, &tty, &mut tp, &ss, 1, true),
         Err(KernelError::Io)
     );
     assert_eq!(p.get_info(&tp), Err(KernelError::NoDevice));
     p.detach(false);
-    assert_eq!(p.activate(&f, &TTY, true), Ok(true));
+    assert_eq!(p.activate(&f, &tty, true), Ok(true));
 }
 
 #[test]
@@ -404,7 +411,7 @@ fn dcd_carrier_loss_hangup() {
         dcd_lost: AtomicBool::new(false),
     };
     let p = port();
-    let tty = super::super::Tty::new("ttyS9", crate::fs::chardev::DevId::new(4, 73), &NULL_TTY);
+    let tty = null_tty("ttyS9", 73);
     tty.store_termios_raw(KTermios::from_termios(Termios::serial())); // CLOCAL set
     assert_eq!(p.activate(&ops, &tty, true), Ok(true));
 
@@ -469,7 +476,7 @@ fn hupcl_controls_dtr_rts_on_shutdown_and_hangup() {
         shutdowns: AtomicUsize::new(0),
     };
     let p = port();
-    let tty = super::super::Tty::new("ttyS8", crate::fs::chardev::DevId::new(4, 72), &NULL_TTY);
+    let tty = null_tty("ttyS8", 72);
     tty.store_termios_raw(KTermios::from_termios(Termios::serial()));
 
     // Startup raises DTR | RTS; simulate OUT2 set by 8250 startup
@@ -507,4 +514,64 @@ fn hupcl_controls_dtr_rts_on_shutdown_and_hangup() {
     assert_eq!(p.mctrl() & (TIOCM_DTR | TIOCM_RTS), TIOCM_DTR | TIOCM_RTS);
     assert!(ops.writes.lock().unwrap().is_empty());
     assert_eq!(ops.shutdowns.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn uart_tty_adapter_forwards_to_uart_device() {
+    use super::super::TtyDriver;
+
+    struct MockUart {
+        uart: UartPort,
+        out: Mutex<Vec<u8>>,
+        drained: AtomicUsize,
+    }
+
+    impl UartOps for MockUart {
+        fn tx_burst(&self, _from_irq: bool) -> usize {
+            8
+        }
+        fn tx_put(&self, b: u8) {
+            self.out.lock().unwrap().push(b);
+        }
+        fn tx_irq(&self, _on: bool) {}
+        fn console_putc(&self, b: u8) {
+            self.out.lock().unwrap().push(b);
+        }
+        fn tx_drain(&self) {
+            self.drained.fetch_add(1, Ordering::Relaxed);
+        }
+        fn arm_poll(&self) {}
+        fn get_mctrl(&self) -> u32 {
+            TIOCM_CAR
+        }
+    }
+
+    impl UartDevice for MockUart {
+        fn uart_port(&self) -> &UartPort {
+            &self.uart
+        }
+    }
+
+    let dev = Arc::new(MockUart {
+        uart: port(),
+        out: Mutex::new(Vec::new()),
+        drained: AtomicUsize::new(0),
+    });
+    let drv = Arc::new(UartTty(dev.clone()));
+    let tty = super::super::Tty::new_arc(
+        "ttyUart0",
+        crate::fs::chardev::DevId::new(crate::fs::chardev::major::TTYS, 97),
+        drv.clone(),
+    );
+
+    assert!(drv.has_modem());
+    assert!(drv.carrier_raised());
+    assert_eq!(drv.activate(&tty, true), Ok(true));
+    assert_eq!(drv.write(&tty, b"hi"), Ok(2));
+    assert_eq!(&*dev.out.lock().unwrap(), b"hi");
+    drv.flush();
+    assert_eq!(dev.drained.load(Ordering::Relaxed), 1);
+    drv.console_write(b"ok\n");
+    assert_eq!(&*dev.out.lock().unwrap(), b"hiok\r\n");
+    assert_eq!(dev.drained.load(Ordering::Relaxed), 2);
 }

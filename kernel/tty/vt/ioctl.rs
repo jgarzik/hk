@@ -206,7 +206,8 @@ crate::pod!(
 
 /// True if `tty` is the calling process's controlling terminal.
 fn is_caller_ctty(tty: &Tty) -> bool {
-    crate::tty::jobctrl::current_tty().is_some_and(|t| core::ptr::eq(t.as_ptr(), tty))
+    crate::tty::jobctrl::current_tty()
+        .is_some_and(|t| core::ptr::eq(alloc::sync::Arc::as_ptr(&t), tty))
 }
 
 /// Current task's `Arc<Pid>` for `VT_PROCESS` signal ownership (Linux `get_pid(task_pid(current))`).

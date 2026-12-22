@@ -42,14 +42,14 @@ pub trait ConsoleDriver: Send + Sync {
     /// lock held), so it may queue work
     fn kick(&self) {}
 
-    /// The tty behind the console, if it is one (Linux console->device)
-    fn tty(&'static self) -> Option<&'static crate::tty::Tty> {
-        None
+    /// Whether this console is backed by a TTY device (may return `true`
+    /// during early boot before the heap-allocated `Arc<Tty>` is initialized).
+    fn has_tty(&self) -> bool {
+        self.tty().is_some()
     }
 
-    /// Dynamic or static tty reference behind the console (used for loadable
-    /// module ttys such as `ttyUSB0`).
-    fn tty_ref(&self) -> Option<crate::tty::TtyRef> {
+    /// The tty behind the console, if initialized (Linux `console->device`).
+    fn tty(&self) -> Option<Arc<crate::tty::Tty>> {
         None
     }
 }
@@ -76,13 +76,13 @@ impl ConsoleRef {
         self.as_driver().name()
     }
 
-    fn tty_ref(&self) -> Option<crate::tty::TtyRef> {
-        match self {
-            Self::Static(c) => c
-                .tty_ref()
-                .or_else(|| c.tty().map(crate::tty::TtyRef::Static)),
-            Self::Dynamic(c) => c.tty_ref(),
-        }
+    #[inline]
+    fn has_tty(&self) -> bool {
+        self.as_driver().has_tty()
+    }
+
+    fn tty(&self) -> Option<Arc<crate::tty::Tty>> {
+        self.as_driver().tty()
     }
 }
 
@@ -226,13 +226,12 @@ impl ConsoleRegistry {
                     && self.consoles[0]
                         .console
                         .as_ref()
-                        .and_then(ConsoleRef::tty_ref)
-                        .is_some();
+                        .is_some_and(ConsoleRef::has_tty);
                 let head_is_boot =
                     self.count > 0 && self.consoles[0].flags.contains(ConsoleFlags::BOOT);
                 if self.count == 0 || !head_has_tty || head_is_boot {
                     flags |= ConsoleFlags::ENABLED;
-                    if console.tty_ref().is_some() {
+                    if console.has_tty() {
                         flags |= ConsoleFlags::CONSDEV;
                     }
                 }
@@ -743,14 +742,14 @@ pub fn tick() {
 
 /// The ttys of the enabled consoles, in `CON_CONSDEV`-first list order
 /// (Linux `show_cons_active` reverses this so the preferred console is last).
-pub fn console_ttys() -> [Option<crate::tty::TtyRef>; MAX_CONSOLES] {
+pub fn console_ttys() -> [Option<Arc<crate::tty::Tty>>; MAX_CONSOLES] {
     let reg = CONSOLE_REGISTRY.lock();
     let mut out = [const { None }; MAX_CONSOLES];
     let mut idx = 0;
     for entry in reg.consoles.iter().take(reg.count) {
         if entry.flags.contains(ConsoleFlags::ENABLED)
             && let Some(ref c) = entry.console
-            && let Some(tty) = c.tty_ref()
+            && let Some(tty) = c.tty()
         {
             out[idx] = Some(tty);
             idx += 1;
@@ -761,12 +760,12 @@ pub fn console_ttys() -> [Option<crate::tty::TtyRef>; MAX_CONSOLES] {
 
 /// The tty of the first enabled console with a tty binding: `/dev/console`'s
 /// target (Linux `console_device`).
-pub fn console_device() -> Option<crate::tty::TtyRef> {
+pub fn console_device() -> Option<Arc<crate::tty::Tty>> {
     let reg = CONSOLE_REGISTRY.lock();
     for entry in reg.consoles.iter().take(reg.count) {
         if entry.flags.contains(ConsoleFlags::ENABLED)
             && let Some(ref c) = entry.console
-            && let Some(tty) = c.tty_ref()
+            && let Some(tty) = c.tty()
         {
             return Some(tty);
         }
@@ -837,7 +836,7 @@ pub fn proc_consoles() -> alloc::vec::Vec<u8> {
                     name,
                     name_len,
                     flags: entry.flags,
-                    dev: con.tty_ref().map(|t| t.dev()),
+                    dev: con.tty().map(|t| t.dev()),
                 });
                 n += 1;
             }
