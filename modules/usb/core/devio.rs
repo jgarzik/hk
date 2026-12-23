@@ -169,7 +169,7 @@ pub mod imp {
 
     use super::*;
     use crate::ko::{UsbDevNode, globals, usb_devnode_of};
-    use crate::message::{clear_halt, usb_bulk_msg_len, usb_control_msg};
+    use crate::message::{BulkBuf, clear_halt, usb_bulk_msg_len, usb_control_msg};
     use crate::urb::{Urb, usb_kill_urb, usb_poison_urb, usb_submit_urb, usb_unlink_urb};
 
     const USBFS_MAX_XFER_LEN: usize = 256 * 1024;
@@ -648,7 +648,12 @@ pub mod imp {
         } else {
             u64::from(bulk.timeout)
         };
-        let (res, n) = usb_bulk_msg_len(&ps.node.dev, pipe, &mut kbuf, timeout_ms);
+        let buf = if is_in {
+            BulkBuf::In(&mut kbuf)
+        } else {
+            BulkBuf::Out(&kbuf)
+        };
+        let (res, n) = usb_bulk_msg_len(&ps.node.dev, pipe, buf, timeout_ms);
         if is_in && n > 0 {
             copy_to_user(bulk.data, &kbuf[..n.min(len)])?;
         }

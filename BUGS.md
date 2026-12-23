@@ -996,17 +996,6 @@ link drop, revalidates by IDENTIFY, and then lets the commands be sent
 again or, when it gives up, removes the disk. It takes `AtaPort.state`, as
 commands do.
 
-## usb-storage writes through a shared buffer
-
-**Location**: `modules/usb/storage/lib.rs` (`msc_execute`),
-`modules/usb/core/lib.rs` (`hk_usb_bulk_msg`)
-
-`scsi` passes the data of a write as a `*mut` made from a `&[u8]`
-(`ScsiCmd::write`); both functions make a `&mut [u8]` of it, also for
-the OUT direction. Nothing is written through it, but the two references
-alias, which is undefined behaviour. An OUT transfer needs a `&[u8]` of
-its own down to the URB.
-
 ## USB core gaps
 
 **Location**: `modules/usb/core/lib.rs`,

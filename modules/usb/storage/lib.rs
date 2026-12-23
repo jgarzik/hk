@@ -113,17 +113,37 @@ enum Transport {
     Error(UsbError),
 }
 
+enum BotBuf<'a> {
+    In(&'a mut [u8]),
+    Out(&'a [u8]),
+}
+
+impl BotBuf<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::In(b) => b.len(),
+            Self::Out(b) => b.len(),
+        }
+    }
+}
+
 trait BotIo {
-    fn bulk(&self, is_in: bool, buf: &mut [u8]) -> (Result<(), UsbError>, usize);
+    fn bulk_in(&self, buf: &mut [u8]) -> (Result<(), UsbError>, usize);
+    fn bulk_out(&self, buf: &[u8]) -> (Result<(), UsbError>, usize);
     fn clear_halt(&self, is_in: bool) -> Result<(), UsbError>;
     fn reset_request(&self) -> Result<(), UsbError>;
     fn reset_wait(&self) -> bool;
 }
 
-fn xfer(io: &impl BotIo, is_in: bool, buf: &mut [u8]) -> (Xfer, usize) {
-    let (r, n) = io.bulk(is_in, buf);
+fn finish_xfer(
+    io: &impl BotIo,
+    is_in: bool,
+    expected: usize,
+    r: Result<(), UsbError>,
+    n: usize,
+) -> (Xfer, usize) {
     let x = match r {
-        Ok(()) if n == buf.len() => Xfer::Good,
+        Ok(()) if n == expected => Xfer::Good,
         Ok(()) => Xfer::Short,
         Err(UsbError::Stall) => match io.clear_halt(is_in) {
             Ok(()) => Xfer::Stalled,
@@ -133,6 +153,16 @@ fn xfer(io: &impl BotIo, is_in: bool, buf: &mut [u8]) -> (Xfer, usize) {
         Err(e) => Xfer::Error(e),
     };
     (x, n)
+}
+
+fn xfer_in(io: &impl BotIo, buf: &mut [u8]) -> (Xfer, usize) {
+    let (r, n) = io.bulk_in(buf);
+    finish_xfer(io, true, buf.len(), r, n)
+}
+
+fn xfer_out(io: &impl BotIo, buf: &[u8]) -> (Xfer, usize) {
+    let (r, n) = io.bulk_out(buf);
+    finish_xfer(io, false, buf.len(), r, n)
 }
 
 fn xfer_err(x: Xfer) -> UsbError {
@@ -149,11 +179,11 @@ fn bulk_transport(
     lun: u8,
     cdb: &[u8],
     dir: u8,
-    data: Option<&mut [u8]>,
+    data: Option<BotBuf<'_>>,
 ) -> Transport {
-    let len = data.as_ref().map_or(0, |d| d.len());
-    let mut cbw = Cbw::new(tag, len as u32, dir, lun, cdb).as_bytes();
-    let (x, _) = xfer(io, false, &mut cbw);
+    let len = data.as_ref().map_or(0, BotBuf::len);
+    let cbw = Cbw::new(tag, len as u32, dir, lun, cdb).as_bytes();
+    let (x, _) = xfer_out(io, &cbw);
     if x != Xfer::Good {
         return Transport::Error(xfer_err(x));
     }
@@ -162,27 +192,39 @@ fn bulk_transport(
     let mut fake_sense = false;
     let mut have_csw = false;
     if let Some(buf) = data.filter(|_| len > 0 && dir != SCSI_DIR_NONE) {
-        let is_in = dir == SCSI_DIR_FROM_DEV;
-        let (x, n) = xfer(io, is_in, buf);
-        got = n;
-        match x {
-            Xfer::Error(e) => return Transport::Error(e),
-            Xfer::Long => fake_sense = true,
-            Xfer::Short if is_in && n == Csw::SIZE && buf[..4] == CSW_SIGNATURE.to_le_bytes() => {
-                csw.copy_from_slice(&buf[..Csw::SIZE]);
-                buf[..Csw::SIZE].fill(0);
-                (got, have_csw) = (0, true);
+        match buf {
+            BotBuf::In(b) => {
+                let (x, n) = xfer_in(io, b);
+                got = n;
+                match x {
+                    Xfer::Error(e) => return Transport::Error(e),
+                    Xfer::Long => fake_sense = true,
+                    Xfer::Short if n == Csw::SIZE && b[..4] == CSW_SIGNATURE.to_le_bytes() => {
+                        csw.copy_from_slice(&b[..Csw::SIZE]);
+                        b[..Csw::SIZE].fill(0);
+                        (got, have_csw) = (0, true);
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
+            BotBuf::Out(b) => {
+                let (x, n) = xfer_out(io, b);
+                got = n;
+                match x {
+                    Xfer::Error(e) => return Transport::Error(e),
+                    Xfer::Long => fake_sense = true,
+                    _ => {}
+                }
+            }
         }
     }
     if !have_csw {
-        let (mut x, mut n) = xfer(io, true, &mut csw);
+        let (mut x, mut n) = xfer_in(io, &mut csw);
         if x == Xfer::Short && n == 0 {
-            (x, n) = xfer(io, true, &mut csw);
+            (x, n) = xfer_in(io, &mut csw);
         }
         if x == Xfer::Stalled {
-            (x, n) = xfer(io, true, &mut csw);
+            (x, n) = xfer_in(io, &mut csw);
         }
         if x != Xfer::Good || n != Csw::SIZE {
             return Transport::Error(xfer_err(x));
@@ -294,7 +336,7 @@ fn invoke_transport_cmd(
                     lun,
                     &rs_cdb.bytes[..usize::from(rs_cdb.len)],
                     SCSI_DIR_FROM_DEV,
-                    Some(&mut sbuf),
+                    Some(BotBuf::In(&mut sbuf)),
                 ) {
                     let copy_len = sn.min(18);
                     sense[..copy_len].copy_from_slice(&sbuf[..copy_len]);
@@ -348,7 +390,7 @@ mod ko {
         hk_usb_intf_info, hk_usb_intf_put,
     };
 
-    use super::{BotIo, UsbMscState, bulk_transport, invoke_transport_cmd};
+    use super::{BotBuf, BotIo, UsbMscState, bulk_transport, invoke_transport_cmd};
 
     const US_BULK_TIMEOUT_MS: u64 = 5000;
     const USB_SC_SCSI: u8 = 0x06;
@@ -382,20 +424,33 @@ mod ko {
     }
 
     impl BotIo for UsbMscDevice {
-        fn bulk(&self, is_in: bool, buf: &mut [u8]) -> (Result<(), UsbError>, usize) {
-            let ep = if is_in {
-                self.bulk_in_ep
-            } else {
-                self.bulk_out_ep
-            };
+        fn bulk_in(&self, buf: &mut [u8]) -> (Result<(), UsbError>, usize) {
             let mut actual = 0usize;
-            // SAFETY: `self.intf.raw` is live; `buf` is valid for `buf.len()` bytes.
+            // SAFETY: `self.intf.raw` is live; `buf` is writable for `buf.len()` bytes.
             let rc = unsafe {
                 hk_usb_bulk_msg(
                     self.intf.raw,
-                    ep,
-                    is_in,
+                    self.bulk_in_ep,
+                    true,
                     buf.as_mut_ptr(),
+                    buf.len(),
+                    US_BULK_TIMEOUT_MS,
+                    &raw mut actual,
+                )
+            };
+            (UsbError::from_code(rc), actual)
+        }
+
+        fn bulk_out(&self, buf: &[u8]) -> (Result<(), UsbError>, usize) {
+            let mut actual = 0usize;
+            // SAFETY: `self.intf.raw` is live; `hk_usb_bulk_msg` with `is_in == false`
+            // only reads `buf[..buf.len()]` via `slice::from_raw_parts` and never writes.
+            let rc = unsafe {
+                hk_usb_bulk_msg(
+                    self.intf.raw,
+                    self.bulk_out_ep,
+                    false,
+                    buf.as_ptr().cast_mut(),
                     buf.len(),
                     US_BULK_TIMEOUT_MS,
                     &raw mut actual,
@@ -476,7 +531,7 @@ mod ko {
             lun: u8,
             cdb: &[u8],
             direction: u8,
-            data: Option<&mut [u8]>,
+            data: Option<BotBuf<'_>>,
         ) -> ModResult<HkScsiCompletion> {
             with_memalloc_noio(|| {
                 let mut st = self.state.lock();
@@ -510,9 +565,18 @@ mod ko {
         let cdb_len = usize::from(c.cdb_len).min(16);
         let data_buf = match c.direction {
             SCSI_DIR_NONE => None,
-            SCSI_DIR_FROM_DEV | SCSI_DIR_TO_DEV if !c.data.is_null() && c.data_len > 0 => {
-                // SAFETY: caller ensures `c.data` is valid for `c.data_len` bytes.
-                Some(unsafe { core::slice::from_raw_parts_mut(c.data, c.data_len) })
+            SCSI_DIR_FROM_DEV if !c.data.is_null() && c.data_len > 0 => {
+                // SAFETY: caller ensures `c.data` is writable for `c.data_len` bytes.
+                Some(BotBuf::In(unsafe {
+                    core::slice::from_raw_parts_mut(c.data, c.data_len)
+                }))
+            }
+            SCSI_DIR_TO_DEV if !c.data.is_null() && c.data_len > 0 => {
+                // SAFETY: caller ensures `c.data` is readable for `c.data_len` bytes;
+                // OUT transfers never fabricate `&mut [u8]`.
+                Some(BotBuf::Out(unsafe {
+                    core::slice::from_raw_parts(c.data.cast_const(), c.data_len)
+                }))
             }
             _ => None,
         };
@@ -779,6 +843,7 @@ mod tests {
     struct Dev {
         steps: RefCell<VecDeque<Step>>,
         calls: RefCell<Vec<Call>>,
+        out_payloads: RefCell<Vec<Vec<u8>>>,
     }
 
     impl Dev {
@@ -786,21 +851,30 @@ mod tests {
             Self {
                 steps: RefCell::new(steps.into()),
                 calls: RefCell::new(Vec::new()),
+                out_payloads: RefCell::new(Vec::new()),
             }
         }
     }
 
     impl BotIo for Dev {
-        fn bulk(&self, is_in: bool, buf: &mut [u8]) -> (Result<(), UsbError>, usize) {
-            self.calls.borrow_mut().push(Call::Bulk(is_in));
+        fn bulk_in(&self, buf: &mut [u8]) -> (Result<(), UsbError>, usize) {
+            self.calls.borrow_mut().push(Call::Bulk(true));
             let (r, d) = match self.steps.borrow_mut().pop_front().expect("unscripted") {
                 Ok(d) => (Ok(()), d),
                 Err((e, d)) => (Err(e), d),
             };
             let n = d.len().min(buf.len());
-            if is_in {
-                buf[..n].copy_from_slice(&d[..n]);
-            }
+            buf[..n].copy_from_slice(&d[..n]);
+            (r, n)
+        }
+        fn bulk_out(&self, buf: &[u8]) -> (Result<(), UsbError>, usize) {
+            self.calls.borrow_mut().push(Call::Bulk(false));
+            self.out_payloads.borrow_mut().push(buf.to_vec());
+            let (r, d) = match self.steps.borrow_mut().pop_front().expect("unscripted") {
+                Ok(d) => (Ok(()), d),
+                Err((e, d)) => (Err(e), d),
+            };
+            let n = d.len().min(buf.len());
             (r, n)
         }
         fn clear_halt(&self, is_in: bool) -> Result<(), UsbError> {
@@ -840,7 +914,43 @@ mod tests {
 
     fn read(dev: &Dev, st: &mut UsbMscState, cdb0: u8, len: usize) -> Transport {
         let mut buf = alloc::vec![0u8; len];
-        bulk_transport(dev, st, 7, 0, &[cdb0], SCSI_DIR_FROM_DEV, Some(&mut buf))
+        bulk_transport(
+            dev,
+            st,
+            7,
+            0,
+            &[cdb0],
+            SCSI_DIR_FROM_DEV,
+            Some(BotBuf::In(&mut buf)),
+        )
+    }
+
+    #[test]
+    fn bot_write_uses_shared_slice_without_mut_aliasing() {
+        let payload: &[u8] = &[0xde, 0xad, 0xbe, 0xef, 0x42];
+        let d = Dev::new(alloc::vec![
+            cbw(),
+            Ok(alloc::vec![0; payload.len()]),
+            csw(9, 0, 0)
+        ]);
+        let r = bulk_transport(
+            &d,
+            &mut state(),
+            9,
+            0,
+            &[0x2a],
+            hk_scsi_abi::SCSI_DIR_TO_DEV,
+            Some(BotBuf::Out(payload)),
+        );
+        assert_eq!(r, Transport::Good(payload.len()));
+        assert_eq!(
+            *d.calls.borrow(),
+            [Call::Bulk(false), Call::Bulk(false), Call::Bulk(true)]
+        );
+        let outs = d.out_payloads.borrow();
+        assert_eq!(outs.len(), 2);
+        assert_eq!(outs[0].len(), Cbw::SIZE);
+        assert_eq!(outs[1].as_slice(), payload);
     }
 
     #[test]
