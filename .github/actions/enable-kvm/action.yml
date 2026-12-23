@@ -1,0 +1,15 @@
+name: Enable KVM if present
+description: Make /dev/kvm accessible to the runner user when available (falls back to TCG otherwise).
+
+runs:
+  using: composite
+  steps:
+    - name: Enable KVM if present
+      shell: bash
+      run: |
+        if [ -e /dev/kvm ]; then
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+        fi
+        ls -l /dev/kvm || echo "no /dev/kvm: QEMU uses TCG"
