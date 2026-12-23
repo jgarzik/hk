@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -24,9 +25,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio binutils debian-archive-keyring
 
-      # Installs toolchain, components and targets from rust-toolchain.toml
-      - name: Install Rust toolchain
-        run: rustup toolchain install
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-fetch: "true"
 
       - name: Format
         run: make fmt-check
@@ -39,6 +40,16 @@ jobs:
 
       - name: Clippy aarch64
         run: make clippy-arm CLIPPY_FLAGS="-D warnings"
+
+      - name: Clippy aarch64 (lockdep)
+        run: make clippy-arm CLIPPY_FEATURES="--features lockdep" CLIPPY_FLAGS="-D warnings"
+
+      - name: Unsafe safety coverage
+        run: |
+          out=$(./tools/unsafe-stats.sh)
+          echo "$out"
+          echo "$out" | grep -Eq '^TOTAL[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+100%$'
+          echo "$out" | grep -Eq '^static mut: 0$'
 
       - name: Unit tests (host x86-64)
         run: make test
@@ -59,15 +70,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils cpio
 
-      - name: Install rustup (if missing)
-        run: |
-          if ! command -v rustup >/dev/null; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-
-      - name: Install Rust toolchain
-        run: rustup toolchain install
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-fetch: "true"
 
       # The aarch64 kernel include_bytes!()s target/user/initramfs-aarch64.cpio
       - name: Build aarch64 userspace initramfs
@@ -76,34 +81,83 @@ jobs:
       - name: Unit tests (host arm64)
         run: make test
 
+  build-x86:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dosfstools fdisk cpio binutils
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-fetch: "true"
+
+      - name: Build x86-64 ISO, modules, userspace, and test disks
+        run: make iso vfat-image disk-image
+
+      - name: Upload x86-64 boot artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: x86-boot-artifacts
+          path: |
+            target/hk-x86_64.iso
+            target/vfat.img
+            target/disk.img
+          retention-days: 1
+          if-no-files-found: error
+
   boot-x86:
+    needs: build-x86
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        nic: [virtio, e1000, e1000e]
+        include:
+          - name: virtio
+            cmd: make check NIC=virtio NOBUILD=1
+            log: target/qemu/serial.log
+            packages: qemu-system-x86
+          - name: e1000
+            cmd: make check NIC=e1000 NOBUILD=1
+            log: target/qemu/serial.log
+            packages: qemu-system-x86
+          - name: e1000e
+            cmd: make check NIC=e1000e NOBUILD=1
+            log: target/qemu/serial.log
+            packages: qemu-system-x86
+          - name: uefi
+            cmd: make check-uefi NOBUILD=1
+            log: target/qemu/uefi/serial.log
+            packages: qemu-system-x86 ovmf
     steps:
       - uses: actions/checkout@v7
 
       # /dev/kvm is not writable by the runner user, so QEMU uses TCG
-      - name: Install packages
+      - name: Install QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 grub-pc-bin grub-common xorriso mtools dosfstools fdisk cpio binutils
+          sudo apt-get install -y --no-install-recommends ${{ matrix.packages }}
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install
+      - name: Download x86-64 boot artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: x86-boot-artifacts
+          path: target
 
-      - name: Boot test x86-64 (${{ matrix.nic }})
-        run: make check NIC=${{ matrix.nic }}
+      - name: Boot test x86-64 (${{ matrix.name }})
+        run: ${{ matrix.cmd }}
 
       - name: Upload serial log
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: qemu-serial-x86-${{ matrix.nic }}
-          path: target/qemu/serial.log
+          name: qemu-serial-x86-${{ matrix.name }}
+          path: ${{ matrix.log }}
           if-no-files-found: ignore
 
   linux-x86:
@@ -117,8 +171,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 mtools dosfstools fdisk cpio binutils zstd
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-fetch: "true"
 
       # Differential run of boot_tester on Ubuntu's Linux kernel (TCG here,
       # hence the long timeout). CI is set, so the PASS cache is off.
@@ -133,7 +188,40 @@ jobs:
           path: target/qemu/serial_linux_x86_64.log
           if-no-files-found: ignore
 
+  build-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # Native arm64: host gcc/binutils provide the aarch64-linux-gnu-*
+      # names used by kernel/build.rs and user/.cargo/config.toml
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils mtools dosfstools fdisk cpio
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-fetch: "true"
+
+      - name: Build aarch64 kernel, modules, initramfs, and test disks
+        run: make build-arm modules-arm vfat-image disk-image
+
+      - name: Upload aarch64 boot artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: arm-boot-artifacts
+          path: |
+            target/aarch64-unknown-none-softfloat/release/Image
+            target/modules/aarch64/initramfs.cpio
+            target/vfat.img
+            target/disk.img
+          retention-days: 1
+          if-no-files-found: error
+
   boot-arm:
+    needs: build-arm
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     strategy:
@@ -143,37 +231,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Native arm64: host gcc/binutils provide the aarch64-linux-gnu-*
-      # names used by kernel/build.rs and user/.cargo/config.toml
-      - name: Install packages
+      - name: Install QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils qemu-system-arm ipxe-qemu mtools dosfstools fdisk cpio
+          sudo apt-get install -y --no-install-recommends qemu-system-arm ipxe-qemu
 
-      - name: Install rustup (if missing)
-        run: |
-          if ! command -v rustup >/dev/null; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
+      - uses: ./.github/actions/enable-kvm
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install
-
-      # Native arm64: KVM if the runner has /dev/kvm (made usable for the
-      # runner user; run-qemu.sh and linux-boot-tester.sh pick it up),
-      # else TCG, which needs ~5-7 min per hk boot here, hence 900 s
-      - name: Enable KVM if present
-        run: |
-          if [ -e /dev/kvm ]; then
-            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-            sudo udevadm control --reload-rules
-            sudo udevadm trigger --name-match=kvm
-          fi
-          ls -l /dev/kvm || echo "no /dev/kvm: QEMU uses TCG"
+      - name: Download aarch64 boot artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: arm-boot-artifacts
+          path: target
 
       - name: Boot test aarch64 (${{ matrix.nic }})
-        run: make check-arm NIC=${{ matrix.nic }} BOOT_TEST_TIMEOUT=900
+        run: make check-arm NIC=${{ matrix.nic }} NOBUILD=1 BOOT_TEST_TIMEOUT=900
 
       - name: Upload serial log
         if: failure()
@@ -194,24 +266,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils qemu-system-arm ipxe-qemu mtools dosfstools fdisk cpio zstd
 
-      - name: Install rustup (if missing)
-        run: |
-          if ! command -v rustup >/dev/null; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-fetch: "true"
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install
-
-      - name: Enable KVM if present
-        run: |
-          if [ -e /dev/kvm ]; then
-            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-            sudo udevadm control --reload-rules
-            sudo udevadm trigger --name-match=kvm
-          fi
-          ls -l /dev/kvm || echo "no /dev/kvm: QEMU uses TCG"
+      - uses: ./.github/actions/enable-kvm
 
       # Differential run on Ubuntu's arm64 Linux kernel (kernel .deb comes
       # from apt-get download; apt lists were updated above).

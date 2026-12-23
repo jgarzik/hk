@@ -3,6 +3,7 @@ name = "hk-usb-abi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Shared C-ABI types and extern declarations for loadable USB kernel modules"
 
 [lib]

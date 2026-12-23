@@ -66,27 +66,40 @@ pub fn usb_control_msg(
     }
 }
 
+/// Direction-typed buffer for synchronous bulk transfers so OUT paths never
+/// fabricate `&mut [u8]` over caller-owned immutable slices.
+pub enum BulkBuf<'a> {
+    In(&'a mut [u8]),
+    Out(&'a [u8]),
+}
+
 pub fn usb_bulk_msg_len(
     dev: &UsbDevice,
     pipe: Pipe,
-    data: &mut [u8],
+    data: BulkBuf<'_>,
     timeout_ms: u64,
 ) -> (Result<(), UsbError>, usize) {
-    let (urb, done) = match blocking_urb(dev, pipe, None, data.len()) {
+    let len = match &data {
+        BulkBuf::In(b) => b.len(),
+        BulkBuf::Out(b) => b.len(),
+    };
+    let (urb, done) = match blocking_urb(dev, pipe, None, len) {
         Ok(u) => u,
         Err(e) => return (Err(e), 0),
     };
-    let filled = if pipe.is_in() {
-        urb.fill(None, data.len())
-    } else {
-        urb.fill(Some(data), data.len())
+    let filled = match &data {
+        BulkBuf::In(_) => urb.fill(None, len),
+        BulkBuf::Out(b) => urb.fill(Some(b), len),
     };
     if let Err(e) = filled {
         return (Err(e), 0);
     }
     let r = usb_start_wait_urb(&urb, &done, timeout_ms);
-    let n = urb.actual_length().min(data.len());
-    if pipe.is_in() && n > 0 && urb.copy_out(&mut data[..n]).is_err() {
+    let n = urb.actual_length().min(len);
+    if let BulkBuf::In(b) = data
+        && n > 0
+        && urb.copy_out(&mut b[..n]).is_err()
+    {
         return (Err(UsbError::BufferError), 0);
     }
     (r, n)

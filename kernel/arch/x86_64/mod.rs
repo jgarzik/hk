@@ -490,7 +490,10 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
     vgacon::init_early_vgacon();
 
     // Messages before real console attach are buffered (or sent to earlycon)
-    crate::printkln!("hk kernel starting...");
+    crate::printkln!(
+        "hk {} kernel starting... (x86-64)",
+        env!("CARGO_PKG_VERSION")
+    );
     if !cmdline.is_empty() {
         crate::printkln!("Cmdline: {}", cmdline);
     }

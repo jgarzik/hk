@@ -30,7 +30,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use spin::Lazy;
+use spin::LazyLock;
 
 use crate::task::{Pid, Task};
 use crate::util::error::KernelError;
@@ -686,7 +686,7 @@ fn controller_ops(c: ControllerType) -> &'static dyn CgroupSubsysOps {
 }
 
 /// Global unified cgroup hierarchy root
-pub static CGROUP_ROOT: Lazy<Arc<CgroupRoot>> = Lazy::new(|| arc_nofail(CgroupRoot::new()));
+pub static CGROUP_ROOT: LazyLock<Arc<CgroupRoot>> = LazyLock::new(|| arc_nofail(CgroupRoot::new()));
 
 /// The cgroup of task `t` (`Task.cgroup`, Linux task->cgroups)
 pub fn get_task_cgroup(t: &Task) -> Option<Arc<Cgroup>> {

@@ -653,7 +653,7 @@ fn uncount(ns: &PidNamespace, g: &mut PidMapTable) -> bool {
 
 /// The process group and session of the boot task, number 0 (Linux
 /// init_struct_pid): never hashed, never freed; init starts in it
-pub static INIT_STRUCT_PID: spin::Lazy<Arc<Pid>> = spin::Lazy::new(|| {
+pub static INIT_STRUCT_PID: spin::LazyLock<Arc<Pid>> = spin::LazyLock::new(|| {
     // Boot-time static: failure cannot be reported
     arc_nofail(Pid {
         level: 0,

@@ -416,7 +416,12 @@ pub fn proc_flush_pid(
 
 /// `/proc/version`
 fn show_version(m: &mut SeqBuf) -> Result<(), KernelError> {
-    let _ = writeln!(m, "hk version {} (#1 SMP)", crate::ns::uts::UTS_RELEASE);
+    let _ = writeln!(
+        m,
+        "hk version {} (hk {}, #1 SMP)",
+        crate::ns::uts::UTS_RELEASE,
+        env!("CARGO_PKG_VERSION"),
+    );
     Ok(())
 }
 

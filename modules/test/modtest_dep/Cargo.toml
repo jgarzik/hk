@@ -3,6 +3,7 @@ name = "hk-modtest-dep"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Test dependency .ko exporting symbols to hk_modtest"
 
 [lib]

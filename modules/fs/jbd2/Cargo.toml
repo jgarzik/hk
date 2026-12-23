@@ -3,6 +3,7 @@ name = "hk-mod-jbd2"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Loadable Journaling Block Device v2 module (jbd2.ko)"
 
 [lib]

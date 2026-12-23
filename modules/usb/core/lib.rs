@@ -63,7 +63,7 @@ pub mod ko {
     };
     use crate::hcd::UsbHcd;
     use crate::hub::imp::{BoundHub, HUB_IDS, PendingHubScan, hub_probe, hub_remove};
-    use crate::message::{clear_halt, usb_bulk_msg_len, usb_control_msg};
+    use crate::message::{BulkBuf, clear_halt, usb_bulk_msg_len, usb_control_msg};
     use crate::urb::{
         Urb, UrbComplete, usb_hcd_giveback_urb, usb_kill_urb, usb_poison_urb, usb_submit_urb,
         usb_unlink_urb,
@@ -1437,7 +1437,9 @@ pub mod ko {
     /// Synchronous USB bulk transfer (writes bytes moved to `actual_out` even on error).
     ///
     /// # Safety
-    /// `intf` and `data[..data_len]` (when `data_len > 0`) must be valid.
+    /// `intf` must be valid. When `data_len > 0`, `data[..data_len]` must be
+    /// valid for writes if `is_in` is true, or valid for reads if `is_in` is
+    /// false.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn hk_usb_bulk_msg(
         intf: *const HkUsbIntf,
@@ -1453,16 +1455,22 @@ pub mod ko {
         }
         // SAFETY: caller contract.
         let h = unsafe { &*intf.cast::<UsbIntfHandle>() };
-        let pipe = if is_in {
-            Pipe::bulk_in(ep)
+        let (pipe, buf) = if is_in {
+            let slice = if data_len == 0 {
+                &mut [][..]
+            } else {
+                // SAFETY: caller guarantees `data[..data_len]` is writable for IN transfers.
+                unsafe { core::slice::from_raw_parts_mut(data, data_len) }
+            };
+            (Pipe::bulk_in(ep), BulkBuf::In(slice))
         } else {
-            Pipe::bulk_out(ep)
-        };
-        let buf = if data_len == 0 {
-            &mut [][..]
-        } else {
-            // SAFETY: caller contract.
-            unsafe { core::slice::from_raw_parts_mut(data, data_len) }
+            let slice = if data_len == 0 {
+                &[][..]
+            } else {
+                // SAFETY: caller guarantees `data[..data_len]` is readable for OUT transfers.
+                unsafe { core::slice::from_raw_parts(data.cast_const(), data_len) }
+            };
+            (Pipe::bulk_out(ep), BulkBuf::Out(slice))
         };
         let (res, n) = usb_bulk_msg_len(&h.node.dev, pipe, buf, timeout_ms);
         if !actual_out.is_null() {

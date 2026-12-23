@@ -1,8 +1,9 @@
 [package]
 name = "hk-boot-tester"
-version = "0.3.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "boot_tester"

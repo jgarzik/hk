@@ -9,16 +9,19 @@
 //!   else holds it (a disk filesystem's buffer heads, a pipe it was
 //!   spliced into), and shared while a forked child maps it too
 //! - PROC_SMAPS_ROLLUP: one entry whose Rss is at least the pages just
-//!   written
+//!   written; opening a kernel thread's smaps_rollup returns ESRCH while
+//!   its maps reads empty
 
 use crate::harness::{T, verdict_detail};
 use crate::helpers::*;
+use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::Anon;
 use hk_syscall::Space;
 use hk_syscall::*;
 
 const PAGE: u64 = 4096;
+const ESRCH: i64 = 3;
 
 /// kB on the line "`key`:  <n> kB" of `text`
 fn kb(text: &[u8], key: &[u8]) -> i64 {
@@ -221,6 +224,28 @@ fn test_file(buf: &mut [u8]) {
     t.done();
 }
 
+fn proc_path(pid: u32, what: &[u8]) -> Path {
+    Path::new().with(b"/proc/").with(pid).with(b"/").with(what)
+}
+
+fn find_kthread() -> Option<u32> {
+    const PF_KTHREAD: u64 = 0x0020_0000;
+    let mut buf = [0u8; 512];
+    (2..1000).find(|&pid| {
+        let p = proc_path(pid, b"stat");
+        let len = read_file(&p, &mut buf).max(0) as usize;
+        let Some(end) = buf[..len].iter().rposition(|&c| c == b')') else {
+            return false;
+        };
+        buf[end + 1..len]
+            .split(|&c| c == b' ')
+            .filter(|f| !f.is_empty())
+            .nth(6)
+            .and_then(|s| core::str::from_utf8(s).ok()?.parse::<u64>().ok())
+            .is_some_and(|f| f & PF_KTHREAD != 0)
+    })
+}
+
 fn test_rollup(buf: &mut [u8]) {
     let mut vm = Space::new();
     let p = map(&mut vm, MAP_PRIVATE);
@@ -229,13 +254,37 @@ fn test_rollup(buf: &mut [u8]) {
     let e = &buf[..n];
     let first = e.split(|&c| c == b'\n').next().unwrap_or(b"");
     let rss = kb(e, b"Rss");
-    let ok = first.ends_with(b" [rollup]")
+    let mut ok = first.ends_with(b" [rollup]")
         && rss >= 16
         && kb(e, b"Private_Dirty") >= 16
         && kb(e, b"Pss") <= rss
         && kb(e, b"Pss_Anon") >= 16;
     vm.munmap(p, 4 * PAGE);
-    verdict_detail(b"PROC_SMAPS_ROLLUP", ok, rss);
+    let mut detail = rss;
+    if ok {
+        if let Some(kpid) = find_kthread() {
+            let rp = proc_path(kpid, b"smaps_rollup");
+            let fd = sys_open(&rp, O_RDONLY, 0);
+            if fd != -ESRCH {
+                if fd >= 0 {
+                    sys_close(fd as u64);
+                }
+                ok = false;
+                detail = fd;
+            } else {
+                let mp = proc_path(kpid, b"maps");
+                let m = read_file(&mp, buf);
+                if m != 0 {
+                    ok = false;
+                    detail = m;
+                }
+            }
+        } else {
+            ok = false;
+            detail = -1;
+        }
+    }
+    verdict_detail(b"PROC_SMAPS_ROLLUP", ok, detail);
 }
 
 pub fn run_tests() {

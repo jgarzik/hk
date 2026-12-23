@@ -3,6 +3,7 @@ name = "hk-mod-xhci-hcd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Loadable xHCI USB 3.0 Host Controller driver module (xhci_hcd.ko)"
 
 [lib]

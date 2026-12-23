@@ -17,7 +17,7 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use spin::Lazy;
+use spin::LazyLock;
 
 use crate::cgroup::{CGROUP_ROOT, Cgroup};
 
@@ -91,4 +91,5 @@ impl CgroupNamespace {
 }
 
 /// Initial (root) cgroup namespace
-pub static INIT_CGROUP_NS: Lazy<Arc<CgroupNamespace>> = Lazy::new(CgroupNamespace::new_init);
+pub static INIT_CGROUP_NS: LazyLock<Arc<CgroupNamespace>> =
+    LazyLock::new(CgroupNamespace::new_init);

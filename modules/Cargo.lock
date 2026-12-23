@@ -4,32 +4,32 @@ version = 4
 
 [[package]]
 name = "hk-abi"
-version = "0.3.0"
+version = "0.7.0"
 
 [[package]]
 name = "hk-ata-abi"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-intel-tx"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-mod"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-abi",
 ]
 
 [[package]]
 name = "hk-mod-ahci"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-ata-abi",
  "hk-mod",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-ata"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-ata-abi",
  "hk-mod",
@@ -46,21 +46,21 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-atkbd"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-mod-brd"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-mod-e1000"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-intel-tx",
  "hk-mod",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-e1000e"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-intel-tx",
  "hk-mod",
@@ -76,14 +76,14 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-ext4"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-mod-ftdi-sio"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-usb-abi",
@@ -91,35 +91,35 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-jbd2"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-mod-nvme"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-mod-pcspkr"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-mod-r8169"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-mod-scsi"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-scsi-abi",
@@ -127,14 +127,14 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-simpledrm"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-mod-usb-storage"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-scsi-abi",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-usbcore"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-usb-abi",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-usbhid"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-usb-abi",
@@ -159,14 +159,14 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-vfat"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-mod-virtio"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-virtio-abi",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-virtio-blk"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-virtio-abi",
@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-virtio-gpu"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-virtio-abi",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-virtio-input"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-virtio-abi",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-virtio-net"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-virtio-abi",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-virtio-pci"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-virtio-abi",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-xhci-hcd"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-usb-abi",
@@ -222,35 +222,35 @@ dependencies = [
 
 [[package]]
 name = "hk-modtest"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-modtest-dep"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-scsi-abi"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-usb-abi"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]
 
 [[package]]
 name = "hk-virtio-abi"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "hk-mod",
 ]

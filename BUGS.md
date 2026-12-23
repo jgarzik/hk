@@ -159,14 +159,8 @@ not merged (no GRO); UDP_ENCAP
 takes 0 and L2TP only (UDP_ENCAP_ESPINUDP needs XFRM, which hk lacks).
 `IPPROTO_UDPLITE` (protocol 136) is intentionally omitted (`EPROTONOSUPPORT`);
 upstream Linux 6.13+ removed UDP-Lite (`CONFIG_INET_UDPLITE`) completely.
-IPv6 (`net/inet6/`, unified dual-stack `net/tcp/`, `net/udp/`, `net/inet/{raw,ping}.rs`)
-covers host unicast/multicast/anycast, NDP/DAD/SLAAC, ICMPv6, FIB6/policy rules,
-fragmentation/reassembly, dual-stack `AF_INET6` sockets (including TCP TIME_WAIT,
-SYN cookies, backlog, Fast Open, `SO_ATTACH_FILTER`, `IPV6_RECVERR`, and hashed
-`ehash`/`lhash`/`bhash` tables via `IPV6_SPECIFIC`/`IPV6_MAPPED`),
-`rtnetlink`/`neigh_nl`/`sock_diag`, `/proc/net/*6`, and `net.ipv6.*` sysctls.
-IPv6 multicast routing (`ip6mr`), mobile IPv6, segment routing (`IPV6_SRCRT`),
-and IPsec/XFRM6 are not implemented.
+IPv6 lacks multicast routing (`ip6mr`/`MRT6`), mobile IPv6, segment routing
+(`IPV6_SRCRT`), IPsec/XFRM6 (`AH`/`ESP`), and `RTM_NEWNEXTHOP` for `AF_INET6`.
 
 The wait for an unregistered device (`rtnl.rs take_free`, OWNER_REFS)
 allows one reference more than the todo list's, its owner's; a dummy or
@@ -495,18 +489,18 @@ operations, as Linux has them:
   decodes.
 - pidfs (FD_PIDFS_ROOT is EBADF: pidfds are anonymous inodes).
 
-## Credentials have no identity
+## `linkat(AT_EMPTY_PATH)` compares credentials by value
 
-**Location**: `task/mod.rs` (`Cred`), `fs/namei/mod.rs` (`may_linkat_empty`)
+**Location**: `task/cred.rs` (`Cred`), `fs/namei/mod.rs` (`may_linkat_empty`)
 
-`Cred` is a value, not Linux's shared, refcounted `struct cred`. linkat
-AT_EMPTY_PATH compares `f_cred` with the caller's creds by value, where
-Linux compares pointers. Any commit_creds since the open, and fork's
-copy_creds, gives Linux a new pointer. So an fd inherited across fork
-by a same-uid child, or passed between same-cred processes, can be
-linked on hk without CAP_DAC_READ_SEARCH; Linux gives ENOENT. The
-capability is checked in the caller's namespace (Linux: the opener's
-`user_ns`); hk has one user namespace.
+Although `Cred` is refcounted (`Arc<Cred>`) with `prepare_creds`/
+`commit_creds`, `may_linkat_empty` compares `f_cred` with the caller's creds
+by value (`*file.f_cred == *c`) rather than by pointer identity, and fork's
+`copy_creds` shares the `Arc<Cred>` rather than allocating a distinct object.
+So an fd inherited across fork by a same-uid child, or passed between
+same-cred processes, can be linked on hk without `CAP_DAC_READ_SEARCH`; Linux
+gives `ENOENT`. The capability is checked in the caller's namespace (Linux:
+the opener's `user_ns`); hk has one user namespace.
 
 ## POSIX mqueue gaps
 
@@ -538,7 +532,7 @@ hub6, where Linux moves the port (uart_change_port).
 - No power/ directories (Linux dpm_sysfs_add: control, runtime_status,
   wakeup ...), no /sys/power, /sys/firmware/{acpi,dmi,efi} or
   /sys/class/dmi/id: the directories exist empty.
-- Missing classes: misc, graphics/drm, pci_bus; no
+- Missing classes: `graphics` (legacy fbdev) and `pci_bus`; no
   `/sys/kernel/{security,config}` mount points (hk has none of those
   filesystems).
 - Topology: places differ from Linux on QEMU: COM1's ttyS0 sits below
@@ -713,14 +707,6 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 **Location**: `io/io_uring/`
 
-- Core uses a single unified `IoReq` (with uniform `IOSQE_FIXED_FILE`
-  resolution across all file-taking opcodes including `FSYNC`,
-  `FTRUNCATE`, and socket ops), a single static `OP_DEFS` opcode table,
-  real `PollReg`-backed `POLL_ADD`/`POLL_REMOVE`/`ASYNC_CANCEL`
-  (single-shot and `IORING_POLL_ADD_MULTI`), and real `HrTimer`-backed
-  `TIMEOUT`/`TIMEOUT_REMOVE`/`ASYNC_CANCEL` (including `count` early
-  completion, `IORING_TIMEOUT_ABS`, `BOOTTIME`/`REALTIME`, and
-  `ETIME_SUCCESS`). Remaining gaps:
 - GETEVENTS ignores io_uring_getevents_arg's min_wait_usec (Linux
   IORING_FEAT_MIN_TIMEOUT) and IORING_ENTER_ABS_TIMER (EINVAL)
 - What would block goes to io-wq workers that block where Linux arms
@@ -996,17 +982,6 @@ link drop, revalidates by IDENTIFY, and then lets the commands be sent
 again or, when it gives up, removes the disk. It takes `AtaPort.state`, as
 commands do.
 
-## usb-storage writes through a shared buffer
-
-**Location**: `modules/usb/storage/lib.rs` (`msc_execute`),
-`modules/usb/core/lib.rs` (`hk_usb_bulk_msg`)
-
-`scsi` passes the data of a write as a `*mut` made from a `&[u8]`
-(`ScsiCmd::write`); both functions make a `&mut [u8]` of it, also for
-the OUT direction. Nothing is written through it, but the two references
-alias, which is undefined behaviour. An OUT transfer needs a `&[u8]` of
-its own down to the URB.
-
 ## USB core gaps
 
 **Location**: `modules/usb/core/lib.rs`,
@@ -1042,8 +1017,7 @@ its own down to the URB.
 - A tmpfs page swapped out and no longer in the page table is not in
   `Swap` (Linux smaps_pte_hole_lookup, shmem_swap_usage).
 - `LazyFree` is 0: MADV_FREE frees at once.
-- `smaps_rollup` of a task without an address space reads as empty, not
-  ESRCH. There is no `numa_maps` or `pagemap`.
+- There is no `numa_maps` or `pagemap`.
 - `/proc/vmstat` has the counters hk keeps, not all of Linux's: no
   nr_writeback, nr_mapped, nr_anon_pages, pgalloc, pgfree, pgscan,
   pgsteal, workingset or compaction lines.
@@ -1205,85 +1179,80 @@ Designs that grew one commit at a time. Tag = roadmap phase
 
 Tag = roadmap phase (doc/ROADMAP.md).
 
-1. **pcp_free drains the hot end** (J). `mm/alloc/page_alloc.rs` `pcp_free`: a
-   freed page is pushed at the head and a drain pops from the head;
-   Linux returns the cold tail.
-3. **memblock does not grow its arrays** (J). `mm/alloc/memblock.rs`: 512
-   ranges per set; RAM ranges past that are dropped with a warning (as
-   Linux before memblock_allow_resize), but a reservation past it still
-   panics; Linux doubles the arrays then (memblock_double_array).
-7. **reboot(2) in a pid namespace checks `capable`** (B4). It checks
-   CAP_SYS_BOOT with `capable`, not in the namespace's user namespace
-   (Linux ns_capable(pid_ns->user_ns)): a pid namespace has no owning
-   user namespace yet.
-8. **MM_LIFE_EXEC_CHAIN flake** (arm64 CI, TCG, NIC=e1000):
-   `MM_LIFE_EXEC_CHAIN:FAIL -2`, a measured chain's child (busybox
-   `env` x40 then `true`: 41 execs in one process) exited nonzero: a
-   failed exec, not a leak. MM_LIFE prints the child's wait status;
-   investigate when it repeats.
-9. **SOCKCORE_CONNECT_REFUSED flake** (cause unknown):
-   `SOCKCORE_CONNECT_REFUSED:FAIL SO_ERROR got 0` (hk arm64,
-   `check-stress`): poll reported POLLOUT for a nonblocking connect to
-   a just-closed loopback port, but no ECONNREFUSED was pending. The
-   error is set under the socket lock with the move to CLOSED, so the
-   connect left SYN_SENT by a SYN-ACK or a SYN: something answered on
-   the dead port. Not a self-connect: bind(0) gives the dead port an
-   odd offset, connect takes even ones while any is free. Not
-   reproduced in long looped runs (with SOCKCORE_PORT_PARITY before
-   each; x86 and arm64 LOCKDEP e1000, 8 CPUs, CPU spinners, TIME_WAIT
-   churn); debug and LOCKDEP builds assert that a new listener owns
-   its port in bhash (`TcpSock::listen`). On failure the test
-   prints the poll events, TCP state, local and peer ports, the port
-   range and the /proc/net/tcp lines of the dead port.
-
-10. **TCP_ETH0_REFUSED flake** (cause unproven): `TCP_ETH0_REFUSED:FAIL
-    refused got 0` (hk x86, with and without LOCKDEP): a connect
-    through slirp to 10.0.2.2 port 1, refused on the host, read SO_ERROR
-    0 after poll returned. Not reproduced by a thousand refused
-    connects in one boot. On failure the test prints the poll events:
-    without POLLERR the shutdown bits were seen before the error, with
-    POLLOUT alone something answered.
-
-12. **FORK_PGRP_SIGNAL flake** (hk x86, once in three local `check`
-    runs): `FORK_PGRP_SIGNAL:FAIL got 11`: in round 1 a child forked
-    before the group's SIGUSR1 showed pending in its parent did not
-    get it (`user/boot_tester/signal/delivery/fork_delay.rs` `round`). The
-    paths match Linux: a fork's multiprocess delay is linked under the
-    parent's siglock (`signal::fork_signals_begin`), a group kill
-    walks the group under TASKLIST read (`pgrp_send`), and the child
-    joins the group and takes the delayed set in one TASKLIST write
-    hold (`copy_process`, `install_fork_signal`). A failing round now
-    prints the children that missed it and their wait statuses (0:
-    SIGUSR2 came first, 2: the wait failed).
-
-14. **FD_ALLOC_SCALE flake on Linux** (`check-linux`, under host load):
-    `FD_ALLOC_SCALE:FAIL 5`: the batch of dup()s at ~33000 descriptors
-    took 4x or more the batch at ~2000 on the reference Linux; uncached
-    reruns pass. The ratio of two wall-clock timings
-    (`user/boot_tester/io/fd/scale.rs` `batch_ns`, best of three) is
-    taken minutes apart in time and absorbs host contention; interleave
-    the low and high batches, or compare more tries.
-
-15. **CPU_ACCT_USER flake** (hk arm64 under TCG, seen once, in a gate
-    with another run on the host): `CPU_ACCT_USER:FAIL got 96`: of
-    about 200 ms spinning in user mode, 96 counted as user time, 100
-    wanted (`user/boot_tester/proc/system/cpu_acct.rs` `user`). Cause
-    unproven. The split is the exact runtime scaled by the ticks of the
-    process's whole life (`task/sched/cputime.rs` `cputime_adjust`, as
-    Linux), so ticks that a busy host delays or merges leave part of
-    the new runtime to the old ratio, and boot_tester's life so far is
-    mostly system time. To tell: print the raw tick counts, or spin in
-    a fresh child.
-
-16. **DEB_DISK apt flake on Linux** (`check-debian-arm`, L6 disk-rw,
-    seen once, on the reference Linux 6.8 under TCG, with other VMs on
-    the host): `apt-get update` in `tools/debian/guest-test.sh` failed
-    with "Could not resolve '10.0.2.100'", the proxy's literal address,
-    seconds after dhclient had bound 10.0.2.15. No name is looked up for
-    a literal, so neither DNS nor the mirror is to blame; one guess is
-    getaddrinfo's AI_ADDRCONFIG check finding no IPv4 address. Cause
-    unknown. The test prints the addresses, the routes and getent's
-    answer to the serial log when it happens.
+- **pcp_free drains the hot end** (J). `mm/alloc/page_alloc.rs` `pcp_free`: a
+  freed page is pushed at the head and a drain pops from the head;
+  Linux returns the cold tail.
+- **memblock does not grow its arrays** (J). `mm/alloc/memblock.rs`: 512
+  ranges per set; RAM ranges past that are dropped with a warning (as
+  Linux before memblock_allow_resize), but a reservation past it still
+  panics; Linux doubles the arrays then (memblock_double_array).
+- **reboot(2) in a pid namespace checks `capable`** (B4). It checks
+  CAP_SYS_BOOT with `capable`, not in the namespace's user namespace
+  (Linux ns_capable(pid_ns->user_ns)): a pid namespace has no owning
+  user namespace yet.
+- **MM_LIFE_EXEC_CHAIN flake** (arm64 CI, TCG, NIC=e1000):
+  `MM_LIFE_EXEC_CHAIN:FAIL -2`, a measured chain's child (busybox
+  `env` x40 then `true`: 41 execs in one process) exited nonzero: a
+  failed exec, not a leak. MM_LIFE prints the child's wait status;
+  investigate when it repeats.
+- **SOCKCORE_CONNECT_REFUSED flake** (cause unknown):
+  `SOCKCORE_CONNECT_REFUSED:FAIL SO_ERROR got 0` (hk arm64,
+  `check-stress`): poll reported POLLOUT for a nonblocking connect to
+  a just-closed loopback port, but no ECONNREFUSED was pending. The
+  error is set under the socket lock with the move to CLOSED, so the
+  connect left SYN_SENT by a SYN-ACK or a SYN: something answered on
+  the dead port. Not a self-connect: bind(0) gives the dead port an
+  odd offset, connect takes even ones while any is free. Not
+  reproduced in long looped runs (with SOCKCORE_PORT_PARITY before
+  each; x86 and arm64 LOCKDEP e1000, 8 CPUs, CPU spinners, TIME_WAIT
+  churn); debug and LOCKDEP builds assert that a new listener owns
+  its port in bhash (`TcpSock::listen`). On failure the test
+  prints the poll events, TCP state, local and peer ports, the port
+  range and the /proc/net/tcp lines of the dead port.
+- **TCP_ETH0_REFUSED flake** (cause unproven): `TCP_ETH0_REFUSED:FAIL
+  refused got 0` (hk x86, with and without LOCKDEP): a connect
+  through slirp to 10.0.2.2 port 1, refused on the host, read SO_ERROR
+  0 after poll returned. Not reproduced by a thousand refused
+  connects in one boot. On failure the test prints the poll events:
+  without POLLERR the shutdown bits were seen before the error, with
+  POLLOUT alone something answered.
+- **FORK_PGRP_SIGNAL flake** (hk x86, once in three local `check`
+  runs): `FORK_PGRP_SIGNAL:FAIL got 11`: in round 1 a child forked
+  before the group's SIGUSR1 showed pending in its parent did not
+  get it (`user/boot_tester/signal/delivery/fork_delay.rs` `round`). The
+  paths match Linux: a fork's multiprocess delay is linked under the
+  parent's siglock (`signal::fork_signals_begin`), a group kill
+  walks the group under TASKLIST read (`pgrp_send`), and the child
+  joins the group and takes the delayed set in one TASKLIST write
+  hold (`copy_process`, `install_fork_signal`). A failing round now
+  prints the children that missed it and their wait statuses (0:
+  SIGUSR2 came first, 2: the wait failed).
+- **FD_ALLOC_SCALE flake on Linux** (`check-linux`, under host load):
+  `FD_ALLOC_SCALE:FAIL 5`: the batch of dup()s at ~33000 descriptors
+  took 4x or more the batch at ~2000 on the reference Linux; uncached
+  reruns pass. The ratio of two wall-clock timings
+  (`user/boot_tester/io/fd/scale.rs` `batch_ns`, best of three) is
+  taken minutes apart in time and absorbs host contention; interleave
+  the low and high batches, or compare more tries.
+- **CPU_ACCT_USER flake** (hk arm64 under TCG, seen once, in a gate
+  with another run on the host): `CPU_ACCT_USER:FAIL got 96`: of
+  about 200 ms spinning in user mode, 96 counted as user time, 100
+  wanted (`user/boot_tester/proc/system/cpu_acct.rs` `user`). Cause
+  unproven. The split is the exact runtime scaled by the ticks of the
+  process's whole life (`task/sched/cputime.rs` `cputime_adjust`, as
+  Linux), so ticks that a busy host delays or merges leave part of
+  the new runtime to the old ratio, and boot_tester's life so far is
+  mostly system time. To tell: print the raw tick counts, or spin in
+  a fresh child.
+- **DEB_DISK apt flake on Linux** (`check-debian-arm`, L6 disk-rw,
+  seen once, on the reference Linux 6.8 under TCG, with other VMs on
+  the host): `apt-get update` in `tools/debian/guest-test.sh` failed
+  with "Could not resolve '10.0.2.100'", the proxy's literal address,
+  seconds after dhclient had bound 10.0.2.15. No name is looked up for
+  a literal, so neither DNS nor the mirror is to blame; one guess is
+  getaddrinfo's AI_ADDRCONFIG check finding no IPv4 address. Cause
+  unknown. The test prints the addresses, the routes and getent's
+  answer to the serial log when it happens.
 
 ## Namespace file gaps
 
@@ -1335,10 +1304,6 @@ systemd degrades around cleanly:
   helpers (`(sd-umount)`, `(sd-remount)`, `(sd-sync)`).
 - **`NETLINK_AUDIT` (`net/`)**: `NETLINK_AUDIT` returns `EPROTONOSUPPORT`
   (systemd logs to journald directly).
-- **IPv6 deferred features (`net/inet6/`, `net/inet6/ipv6.rs`)**: MLDv2
-  multicast routing (`MRT6`), IPsec/XFRM (`AH`/`ESP`), Mobile IPv6
-  routing/home-address extension headers, and IPv6 nexthop objects
-  (`RTM_NEWNEXTHOP` `AF_INET6`) are not implemented.
 - **`autofs4` idle expiry (`fs/filesystems/autofs/`)**: `AUTOFS_IOC_EXPIRE_MULTI` and
   `AUTOFS_DEV_IOCTL_EXPIRE` support `AUTOFS_EXP_IMMEDIATE`, while
   time-based idle-timeout expiry returns `EAGAIN` (nothing expired).

@@ -7,7 +7,7 @@ use crate::util::kalloc::arc_nofail;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use spin::Lazy;
+use spin::LazyLock;
 
 use crate::util::error::KernelError;
 
@@ -88,7 +88,7 @@ impl KeyType for UserKeyType {
 /// Get a reference to the "user" key type
 pub fn user_key_type() -> Arc<dyn KeyType> {
     // Registered once (Linux register_key_type)
-    static T: Lazy<Arc<dyn KeyType>> = Lazy::new(|| arc_nofail(UserKeyType));
+    static T: LazyLock<Arc<dyn KeyType>> = LazyLock::new(|| arc_nofail(UserKeyType));
     T.clone()
 }
 
@@ -149,7 +149,7 @@ impl KeyType for KeyringKeyType {
 
 /// Get a reference to the "keyring" key type
 pub fn keyring_key_type() -> Arc<dyn KeyType> {
-    static T: Lazy<Arc<dyn KeyType>> = Lazy::new(|| arc_nofail(KeyringKeyType));
+    static T: LazyLock<Arc<dyn KeyType>> = LazyLock::new(|| arc_nofail(KeyringKeyType));
     T.clone()
 }
 

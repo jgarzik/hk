@@ -5,7 +5,7 @@
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::Lazy;
+use spin::LazyLock;
 
 use super::{Mount, MountRef};
 use crate::ns::{CLONE_NEWNS, INIT_USER_NS, Namespace, NsCommon, NsRef, UserNamespace, inum, tree};
@@ -229,7 +229,7 @@ pub fn mnt_ns_adjoined(id: u64, previous: bool) -> Result<Arc<MntNamespace>, Ker
 }
 
 /// Initial mount namespace.
-pub static INIT_MNT_NS: Lazy<Arc<MntNamespace>> = Lazy::new(MntNamespace::new_init);
+pub static INIT_MNT_NS: LazyLock<Arc<MntNamespace>> = LazyLock::new(MntNamespace::new_init);
 
 /// Get the init mount namespace.
 pub fn init_mnt_ns() -> Arc<MntNamespace> {

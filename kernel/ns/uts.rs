@@ -18,7 +18,7 @@ use crate::sync::SpinRwLock;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::string::String;
 use alloc::sync::Arc;
-use spin::Lazy;
+use spin::LazyLock;
 
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::{KernelError, KernelResult};
@@ -170,7 +170,7 @@ impl UtsNamespace {
 ///
 /// The root UTS namespace used by all tasks unless they create
 /// a new one via clone(CLONE_NEWUTS) or unshare(CLONE_NEWUTS).
-pub static INIT_UTS_NS: Lazy<Arc<UtsNamespace>> = Lazy::new(|| {
+pub static INIT_UTS_NS: LazyLock<Arc<UtsNamespace>> = LazyLock::new(|| {
     let ns = arc_nofail(UtsNamespace::new_init());
     // Linux uts_ns_init: ns_tree_add(&init_uts_ns)
     super::tree::add(&super::NsRef::Uts(ns.clone()), super::tree::Nodes::nofail());
