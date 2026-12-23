@@ -11,7 +11,7 @@ use crate::task::TableCell;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::{Arc, Weak};
-use spin::Lazy;
+use spin::LazyLock;
 
 /// Maximum PID namespace nesting level (same as Linux)
 pub const MAX_PID_NS_LEVEL: u32 = 32;
@@ -135,4 +135,4 @@ impl PidNamespace {
 /// Initial (root) PID namespace
 ///
 /// All processes belong to this namespace unless they create child namespaces.
-pub static INIT_PID_NS: Lazy<Arc<PidNamespace>> = Lazy::new(PidNamespace::new_init);
+pub static INIT_PID_NS: LazyLock<Arc<PidNamespace>> = LazyLock::new(PidNamespace::new_init);

@@ -3,6 +3,7 @@ name = "hk-mod-usb-storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Loadable USB Mass Storage (BOT) driver module (usb_storage.ko)"
 
 [lib]

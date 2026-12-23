@@ -29,7 +29,7 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use spin::Lazy;
+use spin::LazyLock;
 
 use crate::task::current;
 
@@ -497,7 +497,7 @@ impl UserNamespace {
 ///
 /// All processes belong to this namespace unless they create child namespaces.
 /// This namespace has an identity UID/GID mapping.
-pub static INIT_USER_NS: Lazy<Arc<UserNamespace>> = Lazy::new(UserNamespace::new_init);
+pub static INIT_USER_NS: LazyLock<Arc<UserNamespace>> = LazyLock::new(UserNamespace::new_init);
 
 /// A child of a namespace at `level` may be made: past level 32 only
 /// is ENOSPC (Linux create_user_ns), so 33 levels nest

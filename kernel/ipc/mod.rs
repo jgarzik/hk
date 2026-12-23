@@ -36,7 +36,7 @@ use crate::util::error::KernelResult;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64};
-use spin::Lazy;
+use spin::LazyLock;
 
 pub use mqueue::{
     sys_mq_getsetattr, sys_mq_notify, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend,
@@ -192,7 +192,7 @@ impl IpcNamespace {
 }
 
 /// Initial (root) IPC namespace
-pub static INIT_IPC_NS: Lazy<Arc<IpcNamespace>> = Lazy::new(|| {
+pub static INIT_IPC_NS: LazyLock<Arc<IpcNamespace>> = LazyLock::new(|| {
     let ns = arc_nofail(IpcNamespace::new_init());
     // Linux ipc_init: ns_tree_add(&init_ipc_ns)
     crate::ns::tree::add(

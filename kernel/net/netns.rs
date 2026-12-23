@@ -24,7 +24,7 @@ use crate::ns::{INIT_USER_NS, Namespace, NsActive, NsCommon, NsRef, UserNamespac
 use crate::sync::IrqSpinlock;
 use crate::sync::SpinRwLock;
 use crate::task::workqueue::{Work, Workqueue};
-use spin::Lazy;
+use spin::LazyLock;
 
 use crate::net::device::{DevList, LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::inet::fib::Fib;
@@ -684,7 +684,7 @@ fn loopback_device(ops: Arc<LoopbackOps>) -> NetDevice {
 /// Initial (root) network namespace
 ///
 /// Physical network devices are registered here. Created lazily on first access.
-pub static INIT_NET_NS: Lazy<NetRef> = Lazy::new(NetNamespace::new_init);
+pub static INIT_NET_NS: LazyLock<NetRef> = LazyLock::new(NetNamespace::new_init);
 
 /// Every network namespace (Linux net_namespace_list under net_rwsem,
 /// a sleeping lock): written at creation, read by the walkers; thread

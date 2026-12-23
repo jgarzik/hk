@@ -623,7 +623,11 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
     unsafe { dtb::set_boot(dtb_ptr) };
 
     // Direct serial output for early boot debugging (bypasses console subsystem)
-    serial::write_str("hk kernel starting... (aarch64)\r\n");
+    serial::write_str(concat!(
+        "hk ",
+        env!("CARGO_PKG_VERSION"),
+        " kernel starting... (aarch64)\r\n"
+    ));
 
     // ELF boot (QEMU -kernel ELF) passes x0=0 and places the DTB at RAM
     // start; Linux Image boot passes the DTB physical address in x0.

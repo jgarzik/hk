@@ -35,7 +35,7 @@ pub mod uts;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
-use spin::Lazy;
+use spin::LazyLock;
 
 pub use crate::fs::mount::ns::{INIT_MNT_NS, MntEvents, MntNamespace, init_mnt_ns};
 pub use crate::net::netns::{ActiveNetRef, INIT_NET_NS, NetNamespace, NetRef};
@@ -235,7 +235,7 @@ impl NsProxy {
 /// Initial (root) namespace proxy
 ///
 /// All tasks inherit from this unless they create new namespaces.
-pub static INIT_NSPROXY: Lazy<Arc<NsProxy>> = Lazy::new(|| arc_nofail(NsProxy::new_init()));
+pub static INIT_NSPROXY: LazyLock<Arc<NsProxy>> = LazyLock::new(|| arc_nofail(NsProxy::new_init()));
 
 // ============================================================================
 // Task-NsProxy Mapping (following FsStruct pattern)

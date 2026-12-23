@@ -3,6 +3,7 @@ name = "hk-scsi-abi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Shared #[repr(C)] SCSI midlayer C-ABI types and constants for hk .ko modules"
 
 [lib]
