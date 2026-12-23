@@ -91,7 +91,7 @@ via `define_syscalls!` (typed argument decoding and Spectre v1
 - [x] tee
 - [x] vmsplice
 - [x] copy_file_range
-- [x] ioctl (FIO*, tty, block, socket SIOC*, NS_*, xHCI USB)
+- [x] ioctl (FIO*, tty, VT/KD*, input EVIOC*/UI_*, DRM/FBIO*, block, socket SIOC*, NS_*, AUTOFS_*, USB)
 - [x] sync
 - [x] fsync
 - [x] fdatasync

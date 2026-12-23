@@ -308,25 +308,28 @@ Split broad suites by behavior and keep helpers local until shared.
 An hk boot needs `BOOT_COMPLETE` followed by shutdown. The shared validator
 also rejects any failure, panic or busy-inode warning in the log.
 
-### Kernel and module unit tests
+### Kernel, ABI, and module unit tests
 
-Run host unit tests for both `kernel/` and `modules/`:
+Run host unit tests for `abi/`, `kernel/`, and `modules/`:
 
 ```bash
-make test           # Host unit tests (kernel/ + modules/)
-make test-arm       # aarch64 kernel host unit tests via qemu-user
+make test           # Host unit tests (abi/ + kernel/ + modules/)
+make test-arm       # aarch64 abi/ and kernel/ host unit tests via qemu-user
+make test-debian    # Host tooling and Debian harness unit tests
 ```
 
 ## Code quality
 
 ```bash
 # Linting (must specify target for no_std crates)
-make clippy         # Run clippy for x86-64 (kernel/, modules/, user/)
-make clippy-arm     # Run clippy for aarch64 (kernel/, modules/, user/)
+make clippy         # Run clippy for x86-64 (abi/, kernel/, modules/, user/)
+make clippy-arm     # Run clippy for aarch64 (abi/, kernel/, modules/, user/)
 
-# Formatting
-make fmt            # Format kernel/, modules/, and user/
-make fmt-check      # Check formatting across kernel/, modules/, and user/
+# Formatting and audits
+make fmt            # Format abi/, kernel/, modules/, and user/
+make fmt-check      # Check formatting across abi/, kernel/, modules/, and user/
+make unsafe-stats   # unsafe count and // SAFETY: coverage per directory
+make check-dup      # Cross-file Rust duplication report
 ```
 
 Do not run bare `cargo clippy` without `--target`; always use the Makefile
@@ -334,12 +337,13 @@ targets.
 
 ## Project structure
 
-All three Cargo areas (`kernel/`, `modules/`, `user/`) are pure source trees
-with flat crate roots (no `src/` directories) and isolated build directories
+All four Cargo areas (`abi/`, `kernel/`, `modules/`, `user/`) are pure source
+trees with flat crate roots (no `src/` directories) and unified build output
 under repo-root `target/`:
 
 ```text
 hk/
+├── abi/                 # Shared zero-dep no_std C-ABI leaf crate (hk-abi)
 ├── kernel/              # Core resident kernel image (hk-kernel, no_std)
 │   ├── Cargo.toml       # Standalone manifest (.cargo/config.toml -> ../target)
 │   ├── main.rs          # Entry point and kernel init
@@ -350,14 +354,16 @@ hk/
 │       net/ ns/ seccomp/ signal/ sync/ task/ time/ tty/ util/ *.rs
 ├── modules/             # Unconditional loadable .ko workspace
 │   ├── Cargo.toml       # .cargo/config.toml -> ../target/modules-build
-│   ├── hk_mod/          # no_std driver/fs SDK against kernel C-ABI
+│   ├── hk_mod/          # Safe no_std driver/fs SDK over hk-abi
 │   ├── block/           # brd, virtio_blk
-│   ├── net/             # e1000, e1000e, r8169, virtio_net
+│   ├── net/             # intel_tx, e1000, e1000e, r8169, virtio_net
 │   ├── nvme/            # PCIe NVMe host driver
 │   ├── virtio/          # virtio_abi, virtio, virtio_pci
 │   ├── scsi/            # scsi_abi, scsi (midlayer, sd, sg)
 │   ├── ata/             # ata_abi, ata, ahci
-│   ├── usb/             # usbcore, xhci_hcd, usb_storage, ftdi_sio
+│   ├── usb/             # usb_abi, usbcore, xhci_hcd, usb_storage, ftdi_sio
+│   ├── input/           # atkbd, pcspkr, usbhid, virtio_input
+│   ├── gfx/             # simpledrm, virtio_gpu
 │   ├── fs/              # vfat, jbd2, ext4
 │   └── test/            # hk_modtest, hk_modtest_dep
 ├── user/                # Userspace test binaries (.cargo -> ../target/user)
@@ -476,6 +482,16 @@ Redis, nginx, OpenSSH (`tools/debian/apps-test.sh`). `APPS="git redis"` runs
 only those. Each step prints `APP <name>: OK` or `FAIL` with the failing
 line; the serial logs are `target/debian/serial-{linux,hk}-<arch>-apps.log`.
 It is not in the gate. The image needs 3GB of guest RAM (`DEBIAN_MEM`).
+
+`nice make check-apps-systemd` (arm64: `check-apps-systemd-arm`) boots a GPT
+ext4 Debian rootfs under unmodified `systemd` on both kernels, running
+`nginx`, `redis-server`, `ssh`, and `postgresql` 17 with their shipped unit
+files, building and testing GNU `gzip` via autotools, running a 32-module
+CPython 3.13 stdlib suite, and checking the root filesystem with `e2fsck -fn`.
+`APPS="systemd nginx redis"` filters the steps. Additional manual hardware
+checks include `make check-gfx` (fbcon, vgacon, sendkey, virtio-gpu),
+`make check-bigmem` (RAM above 4GB), and `make check-dell` (UEFI diagnostic
+image).
 
 Run `nice tools/debian/boot.sh --kernel linux --arch x86_64 --mode full`
 and repeat with `--kernel hk` after building the kernel. Compare the logs with

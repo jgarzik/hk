@@ -22,30 +22,43 @@ modern multi-core 64-bit machines (`x86-64` and `aarch64`).
 
 ## Current status
 
-hk boots SMP on `x86-64` (Multiboot2/GRUB, ACPI) and `aarch64` (device tree)
-under QEMU. A shared test harness (`user/boot_tester`) and a Debian trixie
-image validate behavior directly against a real Linux kernel.
+hk boots SMP on `x86-64` (Multiboot2/GRUB, BIOS and UEFI, ACPI) and `aarch64`
+(Linux arm64 boot protocol, device tree) under QEMU. A shared differential
+harness (`user/boot_tester`) and a Debian trixie image (L0–L7 through
+`systemd`) validate behavior directly against a reference Linux kernel on
+both architectures.
 
-Working subsystems include an SMP scheduler (stop, RT, EEVDF fair, idle),
-buddy/slab/vmalloc memory management (CoW, shared memory, swap, reclaim,
-OOM, TLB shootdown), VFS (`ramfs`, `tmpfs`, `devtmpfs`, `devpts`, `procfs`,
-`sysfs`, `cgroup2`, `tracefs`, `debugfs`, `autofs4`), virtual terminals
-(`tty0..tty63`, `vgacon`, `fbcon`, `/dev/vcs*`), input (`evdev`, `uinput`,
-VT keyboard), `blk-mq`, IPv4 networking (TCP, UDP, ICMP, `AF_UNIX`,
-`AF_PACKET`, netlink), dynamic ELF execution, `io_uring`, `seccomp`, and a
-verified BPF interpreter.
+Working subsystems include:
 
-The repository separates three independent build areas with unified output
+- **Scheduler & tasks**: SMP scheduler (stop, RT, EEVDF fair, idle),
+  namespaces, `cgroup2` with memory charging and OOM, `seccomp`, and a
+  verified BPF interpreter with maps and socket filters.
+- **Memory management**: buddy, slab, and vmalloc allocators, CoW, shared
+  memory, swap, 4-list LRU reclaim (`kswapd0`), shrinkers, OOM killer, and
+  TLB shootdown.
+- **Filesystems & I/O**: VFS (`ramfs`, `tmpfs`, `devtmpfs`, `devpts`,
+  `procfs`, `sysfs`, `cgroup2`, `tracefs`, `debugfs`, `autofs4`, `nullfs`),
+  Linux new mount API, `blk-mq`, native AIO, and `io_uring`.
+- **Networking**: dual-stack IPv4/IPv6 (TCP, UDP, ICMP/ICMPv6, NDP/DAD/SLAAC,
+  raw, ping, `AF_UNIX`, `AF_PACKET`, netlink, `ethtool`, `sock_diag`).
+- **Consoles, graphics & input**: virtual terminals (`tty0..tty63`),
+  `vgacon`, `fbcon`, `/dev/vcs*`, DRM core, `evdev`, and `uinput`.
+- **Userspace workloads**: dynamic ELF execution and unmodified Debian trixie
+  services (`systemd`, `nginx`, `redis-server`, OpenSSH, PostgreSQL 17, Git,
+  SQLite, GNU autotools builds, and CPython 3.13 stdlib tests).
+
+The repository separates four independent Cargo areas with unified output
 under `target/`:
-- `kernel/` — core resident kernel image and versioned driver C-ABI.
-- `modules/` — unconditional loadable `.ko` modules (block `brd`/`virtio_blk`/`nvme`,
-  network `e1000`/`e1000e`/`r8169`/`virtio_net`,
-  virtio `virtio`/`virtio_pci`, SCSI
-  `scsi`, ATA `ata`/`ahci`, USB
-  `usbcore`/`xhci_hcd`/`usb_storage`/`ftdi_sio`, input
-  `atkbd`/`pcspkr`/`usbhid`/`virtio_input`, graphics
-  `simpledrm`/`virtio_gpu`, and filesystems `vfat`/`jbd2`/`ext4`) built on
-  `modules/hk_mod/`.
+
+- `abi/` — zero-dependency `no_std` leaf crate (`hk-abi`) defining the shared
+  `#[repr(C)]` kernel/driver C-ABI types, POD traits, and symbol signatures.
+- `kernel/` — core resident kernel image and module loader.
+- `modules/` — unconditional loadable `.ko` modules (block `brd`/`virtio_blk`/
+  `nvme`, network `e1000`/`e1000e`/`r8169`/`virtio_net`, virtio `virtio`/
+  `virtio_pci`, SCSI `scsi`, ATA `ata`/`ahci`, USB `usbcore`/`xhci_hcd`/
+  `usb_storage`/`ftdi_sio`, input `atkbd`/`pcspkr`/`usbhid`/`virtio_input`,
+  graphics `simpledrm`/`virtio_gpu`, and filesystems `vfat`/`jbd2`/`ext4`)
+  built on the safe `modules/hk_mod/` SDK.
 - `user/` — `no_std` differential boot test harness (`boot_tester`).
 
 ## Quick start
@@ -55,7 +68,7 @@ Run the `x86-64` or `aarch64` boot tests under QEMU:
 ```bash
 make check       # Build x86-64 kernel and run boot tests
 make check-arm   # Build aarch64 kernel and run boot tests
-make gate        # Run lint, unit tests, hk/Linux boot tests and Debian workloads
+make gate        # Run lint, unit tests, hk/Linux boot tests, and Debian L7
 make help        # List all build and test targets
 ```
 
@@ -74,3 +87,4 @@ debugging workflows.
 - `doc/UNSAFE.md` — `unsafe` placement, wrapper policy, and soundness rules.
 - `doc/MEMORY.md` — virtual address space layouts for `x86-64` and `aarch64`.
 - `doc/SYSCALLS.md` — Linux syscall coverage by subsystem.
+- `BUGS.md` — known bugs and remaining Linux compatibility gaps.
