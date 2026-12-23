@@ -39,6 +39,6 @@ runs:
       uses: actions/cache@v6
       with:
         path: ~/.cache/hk-fetch
-        key: hk-fetch-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/busybox-root.sh', 'tools/dyn-root.sh', 'tools/fetch-deb.sh', 'tools/linux-boot-tester.sh') }}
+        key: hk-fetch-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('tools/busybox-root.sh', 'tools/dyn-root.sh', 'tools/fetch-deb.sh', 'tools/linux-boot-tester.sh') }}
         restore-keys: |
-          hk-fetch-${{ runner.os }}-${{ runner.arch }}-
+          hk-fetch-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
