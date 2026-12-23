@@ -1031,8 +1031,7 @@ commands do.
 - A tmpfs page swapped out and no longer in the page table is not in
   `Swap` (Linux smaps_pte_hole_lookup, shmem_swap_usage).
 - `LazyFree` is 0: MADV_FREE frees at once.
-- `smaps_rollup` of a task without an address space reads as empty, not
-  ESRCH. There is no `numa_maps` or `pagemap`.
+- There is no `numa_maps` or `pagemap`.
 - `/proc/vmstat` has the counters hk keeps, not all of Linux's: no
   nr_writeback, nr_mapped, nr_anon_pages, pgalloc, pgfree, pgscan,
   pgsteal, workingset or compaction lines.

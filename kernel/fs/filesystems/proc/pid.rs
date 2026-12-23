@@ -193,7 +193,12 @@ struct MmOpen {
 
 /// Address-space per-process file: checks `mm_access` at open and pins the `Mm`
 /// so a subsequent setuid exec cannot leak a newer address space.
-struct PidMmOps(fn(&crate::mm::Mm) -> Result<Vec<u8>, KernelError>);
+struct PidMmOps {
+    show: fn(&crate::mm::Mm) -> Result<Vec<u8>, KernelError>,
+    /// Return `ESRCH` when the target task has no `mm` (Linux `smaps_rollup_open`
+    /// and `show_smaps_rollup` return `-ESRCH`, whereas `maps`/`smaps` read empty).
+    no_mm_esrch: bool,
+}
 
 impl PidFileOps for PidMmOps {
     fn open(&self, file: &File, pid: &ProcPid) -> Result<(), KernelError> {
@@ -201,6 +206,9 @@ impl PidFileOps for PidMmOps {
             Some(t) => mm_access(&t)?,
             None => None,
         };
+        if self.no_mm_esrch && mm.is_none() {
+            return Err(KernelError::NoProcess);
+        }
         let open = try_arc(MmOpen {
             mm,
             seq: SeqFile::new(),
@@ -221,14 +229,19 @@ impl PidFileOps for PidMmOps {
         open.seq.read_iter(file, to, at, rw, || {
             let t = pid.task().ok_or(KernelError::NoProcess)?;
             // Pin only `mm_count` at open; read uses the mm while it still has
-            // users, else reads empty; once reaped it is `ESRCH` (Linux `m_start`).
+            // users, else reads empty (or `ESRCH` for `smaps_rollup`); once
+            // reaped it is `ESRCH` (Linux `m_start` / `show_smaps_rollup`).
             if !alive(&t) {
                 return Err(KernelError::NoProcess);
             }
             let Some(m) = open.mm.as_ref().and_then(crate::mm::mmget_not_zero) else {
-                return Ok(Vec::new());
+                return if self.no_mm_esrch {
+                    Err(KernelError::NoProcess)
+                } else {
+                    Ok(Vec::new())
+                };
             };
-            (self.0)(&m)
+            (self.show)(&m)
         })
     }
 }
@@ -382,13 +395,25 @@ impl PidLinkOps for RootLinkOps {
 
 // Static PidFileOps / PidLinkOps instances referenced by TGID/TID_BASE_STUFF.
 static CGROUP_OPS: PidPubOps = PidPubOps(gen_cgroup_content);
-static MAPS_OPS: PidMmOps = PidMmOps(task_mmu::gen_maps);
-static SMAPS_OPS: PidMmOps = PidMmOps(task_mmu::gen_smaps);
-static SMAPS_ROLLUP_OPS: PidMmOps = PidMmOps(task_mmu::gen_smaps_rollup);
+static MAPS_OPS: PidMmOps = PidMmOps {
+    show: task_mmu::gen_maps,
+    no_mm_esrch: false,
+};
+static SMAPS_OPS: PidMmOps = PidMmOps {
+    show: task_mmu::gen_smaps,
+    no_mm_esrch: false,
+};
+static SMAPS_ROLLUP_OPS: PidMmOps = PidMmOps {
+    show: task_mmu::gen_smaps_rollup,
+    no_mm_esrch: true,
+};
 static STATUS_OPS: PidNsOps = PidNsOps(array::gen_status);
 static STAT_OPS: PidNsOps = PidNsOps(array::gen_stat);
 static CMDLINE_OPS: PidPubOps = PidPubOps(array::gen_cmdline);
-static ENVIRON_OPS: PidMmOps = PidMmOps(array::gen_environ);
+static ENVIRON_OPS: PidMmOps = PidMmOps {
+    show: array::gen_environ,
+    no_mm_esrch: false,
+};
 static MOUNTS_OPS: PidMntOps = PidMntOps(mounts::show_mounts);
 static MOUNTINFO_OPS: PidMntOps = PidMntOps(mounts::show_mountinfo);
 static OOM_SCORE_OPS: PidPubOps = PidPubOps(gen_oom_score);
