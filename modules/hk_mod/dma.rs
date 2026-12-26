@@ -148,10 +148,14 @@ pub fn dma_max_mapping_size(dma_mask: u64) -> usize {
 }
 
 /// Unmap a streaming DMA mapping created by [`dma_map_single`].
-pub fn dma_unmap_single(dma_addr: DmaAddr, size: usize, dir: DmaDirection) {
+///
+/// # Safety
+/// `dma_addr` is what [`dma_map_single`] returned for `size` and `dir`,
+/// not unmapped since, and the device is done with it.
+pub unsafe fn dma_unmap_single(dma_addr: DmaAddr, size: usize, dir: DmaDirection) {
     #[cfg(not(test))]
     {
-        // SAFETY: kernel unmap takes raw address/size/dir.
+        // SAFETY: the caller's contract, which is the export's
         unsafe { hk_dma_unmap_single(dma_addr.0, size, dir.to_raw()) };
     }
     #[cfg(test)]
@@ -214,15 +218,27 @@ impl DmaMapping {
     }
 
     /// Sync buffer for CPU reads after device DMA.
+    ///
+    /// # Safety
+    /// The device is not writing the buffer.
     #[inline]
-    pub fn sync_for_cpu(&self) {
-        dma_sync_for_cpu(self.dma_addr, self.size, self.dir);
+    pub unsafe fn sync_for_cpu(&self) {
+        // SAFETY: a live mapping of `size` bytes made with `dir` (type
+        // invariant); the device is idle on it (the caller's contract)
+        unsafe { dma_sync_for_cpu(self.dma_addr, self.size, self.dir) };
     }
 
     /// Sync buffer for device reads after CPU writes.
+    ///
+    /// # Safety
+    /// The CPU leaves the buffer alone until the next `sync_for_cpu`
+    /// or the unmap.
     #[inline]
-    pub fn sync_for_device(&self) {
-        dma_sync_for_device(self.dma_addr, self.size, self.dir);
+    pub unsafe fn sync_for_device(&self) {
+        // SAFETY: a live mapping of `size` bytes made with `dir` (type
+        // invariant); the buffer is the device's from here (the
+        // caller's contract)
+        unsafe { dma_sync_for_device(self.dma_addr, self.size, self.dir) };
     }
 
     /// Explicitly unmap this streaming DMA mapping.
@@ -234,7 +250,10 @@ impl DmaMapping {
 
 impl Drop for DmaMapping {
     fn drop(&mut self) {
-        dma_unmap_single(self.dma_addr, self.size, self.dir);
+        // SAFETY: mapped by `dma_map_single` for `size` and `dir` and
+        // unmapped only here (type invariant); `map`'s caller keeps the
+        // device off the buffer once the mapping is dropped
+        unsafe { dma_unmap_single(self.dma_addr, self.size, self.dir) };
     }
 }
 
@@ -894,10 +913,14 @@ pub unsafe fn virt_to_phys(virt: *const u8) -> u64 {
 }
 
 /// Sync DMA buffer for CPU reads after device DMA.
+///
+/// # Safety
+/// `[dma_addr, dma_addr + size)` lies within a live [`dma_map_single`]
+/// mapping made with `dir`, and the device is not writing it.
 #[inline]
-pub fn dma_sync_for_cpu(dma_addr: DmaAddr, size: usize, dir: DmaDirection) {
+pub unsafe fn dma_sync_for_cpu(dma_addr: DmaAddr, size: usize, dir: DmaDirection) {
     #[cfg(not(test))]
-    // SAFETY: kernel export with no preconditions.
+    // SAFETY: the caller's contract, which is the export's
     unsafe {
         hk_dma_sync_for_cpu(dma_addr.0, size, dir.to_raw());
     }
@@ -908,10 +931,15 @@ pub fn dma_sync_for_cpu(dma_addr: DmaAddr, size: usize, dir: DmaDirection) {
 }
 
 /// Sync DMA buffer for device reads after CPU writes.
+///
+/// # Safety
+/// `[dma_addr, dma_addr + size)` lies within a live [`dma_map_single`]
+/// mapping made with `dir`, and the CPU leaves the buffer alone until
+/// the next [`dma_sync_for_cpu`] or the unmap.
 #[inline]
-pub fn dma_sync_for_device(dma_addr: DmaAddr, size: usize, dir: DmaDirection) {
+pub unsafe fn dma_sync_for_device(dma_addr: DmaAddr, size: usize, dir: DmaDirection) {
     #[cfg(not(test))]
-    // SAFETY: kernel export with no preconditions.
+    // SAFETY: the caller's contract, which is the export's
     unsafe {
         hk_dma_sync_for_device(dma_addr.0, size, dir.to_raw());
     }
@@ -1475,8 +1503,11 @@ mod tests {
         assert!(m.dma_addr().is_valid());
         assert_eq!(m.size(), 16);
         assert_eq!(m.direction(), DmaDirection::ToDevice);
-        m.sync_for_device();
-        m.sync_for_cpu();
+        // SAFETY: `m` is an active mapping of `stack_buf`, which is still live.
+        unsafe {
+            m.sync_for_device();
+            m.sync_for_cpu();
+        }
         m.unmap();
     }
 

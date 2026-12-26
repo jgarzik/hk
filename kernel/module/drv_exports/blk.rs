@@ -316,6 +316,7 @@ pub(super) fn queue_limits_from_abi(lim: HkQueueLimits) -> QueueLimits {
 /// # Safety
 /// `name[..name_len]` and `limits` must be valid; `parent`, `owner`, `mq`, and
 /// `ops` (when `mq` is non-null) may be null.
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_disk_add(
     major: u16,
@@ -785,6 +786,7 @@ impl Drop for ModMqOps {
 ///
 /// # Safety
 /// `hw_ops[..nr_hw]` and (if `nr_poll > 0`) `poll_ops[..nr_poll]` must be readable.
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_blkmq_create(
     hw_ops: *const HkMqOps,

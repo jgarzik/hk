@@ -332,6 +332,7 @@ impl IrqHandler for ModIrqHandler {
 ///
 /// # Safety
 /// `dev` must be a valid PCI `*const HkDevice`; `handler` must be IRQ-safe.
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_pci_request_irq(
     dev: *const HkDevice,
@@ -590,6 +591,7 @@ export_symbol!(hk_pci_irq_vector);
 /// # Safety
 /// `vecs` must be a valid pointer from `hk_pci_alloc_irq_vectors`; `handler`
 /// must be IRQ-safe.
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_pci_irq_vectors_request(
     vecs: *const HkPciIrqVectors,

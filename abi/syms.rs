@@ -438,15 +438,15 @@ macro_rules! hk_syms_drv_dma {
             unsafe fn hk_dma_free_frame(phys: u64);
             safe fn hk_phys_to_virt(phys: u64) -> *mut u8;
             safe fn hk_virt_to_phys(virt: *const u8) -> u64;
-            safe fn hk_dma_sync_for_cpu(dma_addr: u64, size: usize, dir: u32);
-            safe fn hk_dma_sync_for_device(dma_addr: u64, size: usize, dir: u32);
+            unsafe fn hk_dma_sync_for_cpu(dma_addr: u64, size: usize, dir: u32);
+            unsafe fn hk_dma_sync_for_device(dma_addr: u64, size: usize, dir: u32);
             unsafe fn hk_request_irq(irq_num: u32, handler: unsafe extern "C" fn(u32, *mut core::ffi::c_void) -> i32, ctx: *mut core::ffi::c_void, drop_ctx: Option<unsafe extern "C" fn(*mut core::ffi::c_void)>, err_out: *mut i32, ) -> *mut $crate::drv::HkIrqHandle;
             unsafe fn hk_free_irq(handle: *mut $crate::drv::HkIrqHandle);
             unsafe fn hk_dma_map_single(dma_mask: u64, cpu_addr: *const u8, size: usize, dir: u32) -> u64;
-            safe fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32);
+            unsafe fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32);
             safe fn hk_dma_max_mapping_size(dma_mask: u64) -> usize;
-            safe fn hk_ioport_inb(port: u16) -> u8;
-            safe fn hk_ioport_outb(port: u16, val: u8);
+            unsafe fn hk_ioport_inb(port: u16) -> u8;
+            unsafe fn hk_ioport_outb(port: u16, val: u8);
         }
     };
 }

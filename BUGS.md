@@ -1280,13 +1280,6 @@ QEMU's xHCI hides all of them.
   `module/drv_exports/` converts with `DevId::try_new`, so a module
   cannot name a minor past 65535 (Linux: any of the 20 bits). Pass
   dev_t (major and minor as `u32`) at the next ABI revision.
-- `hk_dma_unmap_single`, `hk_dma_sync_for_cpu` and
-  `hk_dma_sync_for_device` are declared `safe fn` in the module ABI
-  (`abi/syms.rs`), though each has a memory-safety precondition (the
-  range is a live `hk_dma_map_single` mapping): the kernel's exports
-  (`module/drv_exports/dma.rs`) call the `unsafe` `hw::dma` functions on
-  the driver's word. Declare them `unsafe fn`, as `hk_dma_map_single`
-  is, at the next ABI revision.
 - `KernelSymbol` (`abi/module.rs`) has pub raw fields and a safe
   `name_str` that runs `CStr::from_ptr` on `name` (`doc/UNSAFE.md`: a
   safe fn that can cause UB). The loader no longer calls it on a
@@ -1302,13 +1295,6 @@ QEMU's xHCI hides all of them.
   device unplugged) leaves poll registrations on freed memory; Linux
   drivers send POLLFREE or keep the queue with the file. Give the
   module wrapper the same lifetime, or a queue owner to hold.
-- `hk_ioport_inb` and `hk_ioport_outb` are declared `safe fn` in the
-  module ABI (`abi/syms.rs`) and reach any port: the kernel's exports
-  (`module/drv_exports/dma.rs`, `ioport_inb`/`ioport_outb` in
-  `arch/x86_64/mod.rs`) do the access on the driver's word. Declare them
-  `unsafe fn`, or hand a module a port range it claimed (Linux
-  request_region), at the next ABI revision; `modules/hk_mod/ioport.rs`
-  wraps them.
 - The `SpinLock` doc of `modules/hk_mod/sync.rs` calls the kernel's
   `sync::Spinlock` a "spin Mutex"; `Mutex` is the sleeping lock.
 - `hk_register_chardev` takes a device name (`name`, `name_len`) that
@@ -1642,10 +1628,6 @@ layout (file splits and moves), C6 redesign.
   a pointer with `as`, which `doc/UNSAFE.md` rule 7 says happens
   nowhere outside its named functions. Use pointer arithmetic or the
   rule's chokepoints.
-- **module: `err_out` is missing from eleven exports' contracts** (C1).
-  The exports that report failure through `set_err(err_out, ..)`
-  (`module/drv_exports/` `blk.rs`, `dev.rs`, `dma.rs`, `input.rs`,
-  `net.rs`, `pci.rs`, `tty.rs`) do not name `err_out` in `# Safety`.
 - **mm: a memcg OOM does not look again under the OOM lock** (C1).
   `memcontrol::mem_cgroup_out_of_memory` sleeps for `OOM_LOCK`
   uninterruptibly and runs the killer as soon as it has it. Linux

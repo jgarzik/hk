@@ -29,15 +29,24 @@ mod ko {
     use hk_mod::err::{EINVAL, ModResult};
     use hk_mod::input::codes::{BUS_ISA, EV_SND, SND_BELL, SND_TONE};
     use hk_mod::input::{InputDev, InputDevBuilder, InputDevOps};
-    use hk_mod::ioport::{inb, outb};
+    use hk_mod::ioport::PortRange;
     use hk_mod::sync::IrqSpinlock;
     use hk_mod::{printkln, try_arc};
 
     use super::pit_divisor_for_hz;
 
-    const PIT_CH2_DATA: u16 = 0x42;
-    const PIT_CMD: u16 = 0x43;
-    const SPEAKER_PORT: u16 = 0x61;
+    /// The 8254's channel 2 data port and its command port
+    // SAFETY: the timer's channel 2 is the speaker's tone generator,
+    // this driver's once the kernel has calibrated its clocks at boot
+    // (Linux drives it the same way, under i8253_lock); the command
+    // byte written selects channel 2 only
+    const PIT: PortRange = unsafe { PortRange::new(0x42, 2) };
+    const PIT_CH2_DATA: u16 = 0;
+    const PIT_CMD: u16 = 1;
+    /// Port B: the speaker's gate and data bits
+    // SAFETY: the speaker bits (0 and 1) of port B are this driver's;
+    // it writes the other bits back as it read them
+    const SPEAKER: PortRange = unsafe { PortRange::new(0x61, 1) };
 
     struct PitSpeaker {
         lock: IrqSpinlock<()>,
@@ -49,12 +58,12 @@ mod ko {
             let _g = self.lock.lock();
             if count != 0 {
                 // Counter 2, lobyte/hibyte, mode 3 (square wave), binary.
-                outb(PIT_CMD, 0xB6);
-                outb(PIT_CH2_DATA, (count & 0xff) as u8);
-                outb(PIT_CH2_DATA, (count >> 8) as u8);
-                outb(SPEAKER_PORT, inb(SPEAKER_PORT) | 0x03);
+                PIT.outb(PIT_CMD, 0xB6);
+                PIT.outb(PIT_CH2_DATA, (count & 0xff) as u8);
+                PIT.outb(PIT_CH2_DATA, (count >> 8) as u8);
+                SPEAKER.outb(0, SPEAKER.inb(0) | 0x03);
             } else {
-                outb(SPEAKER_PORT, inb(SPEAKER_PORT) & 0xFC);
+                SPEAKER.outb(0, SPEAKER.inb(0) & 0xFC);
             }
         }
     }

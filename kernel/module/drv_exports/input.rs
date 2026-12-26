@@ -124,6 +124,7 @@ struct ModInputHandle {
 /// # Safety
 /// `name[..name_len]`, `phys[..phys_len]`, and `uniq[..uniq_len]` must be valid UTF-8
 /// when non-empty; `id` must be valid or null.
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_input_builder_new(
     name: *const u8,
@@ -395,6 +396,7 @@ fn build_input_handle(
 /// # Safety
 /// `builder` must be an owned pointer returned by `hk_input_builder_new`;
 /// must be called in sleepable thread context.
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_input_register(
     builder: *mut HkInputBuilder,

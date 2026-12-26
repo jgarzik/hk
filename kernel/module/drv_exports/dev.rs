@@ -582,6 +582,7 @@ struct ModDevData(DropCtx);
 ///
 /// # Safety
 /// `args` must be valid; all non-null pointers inside `args` must be valid.
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_device_create(
     args: *const HkDeviceCreateArgs,

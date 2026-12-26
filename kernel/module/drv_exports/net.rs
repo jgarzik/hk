@@ -489,6 +489,7 @@ impl NetDeviceOps for ModNetDevOps {
 ///
 /// # Safety
 /// `template[..template_len]`, `mac` (6 bytes), and `ops` must be valid; `parent` may be null.
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_netdev_register(
     template: *const u8,
@@ -830,6 +831,7 @@ struct ModNapiHandle {
 ///
 /// # Safety
 /// `poll_fn` must be sound while the NAPI handle is enabled.
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_napi_create(
     weight: usize,

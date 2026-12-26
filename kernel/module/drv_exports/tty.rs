@@ -175,6 +175,7 @@ struct ModTtyHandle {
 ///
 /// # Safety
 /// `name[..name_len]` and `ops` must be valid; `parent` and `owner` may be null.
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_tty_create(
     name: *const u8,
