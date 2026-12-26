@@ -1471,12 +1471,6 @@ layout (file splits and moves), C6 redesign.
   working freezer) and `Cgroup.tasks`; `ipc/mod.rs` (Mutex/RwLock for
   the spinlock `KernIpcPerm.lock`); `sys_unshare` (promises EINVAL) and
   a "Future namespaces" note in `ns/mod.rs`; `ns/uts.rs`. Rewrite.
-- **tree-wide: `cfg(target_arch)` outside `arch/mod.rs`** (C2).
-  `PENDING_LOOPS` in `sync/qspinlock.rs` is chosen by
-  `#[cfg(target_arch)]` (Linux _Q_PENDING_LOOPS is per arch), and
-  `hw/mod.rs` gates `hw::serial` on x86-64. Export `PENDING_LOOPS`
-  through `arch::qspin`; the `hw/mod.rs` gate goes when the 8250 driver
-  moves under `arch/x86_64/`.
 - **tree-wide: `allow` with no reason where STYLE requires `expect`**
   (C2). `#[allow(clippy::too_many_arguments)]` in `fs/namei/rcu.rs`,
   `gfx` and `mm/reclaim/vmscan.rs`; `allow(clippy::mut_from_ref)` on
@@ -2148,9 +2142,10 @@ layout (file splits and moves), C6 redesign.
   `fatal_signal_pending` in `signal/send.rs` (Linux sched/signal.h).
   Move both out.
 - **arch: single-arch device code is split between `hw/`, `dt/` and
-  `arch/`** (C5). The x86 8250 UART is `hw/serial.rs`, with private
-  `asm!` port access, while PL011 and vgacon sit under arch; ACPI is
-  split between `hw/acpi/` and `arch/x86_64/acpi.rs`, device tree
+  `arch/`** (C5). The x86 8250 UART is `hw/serial.rs` (a module of
+  `arch/x86_64/` by `#[path]`), with private `asm!` port access, while
+  PL011 and vgacon sit under arch; ACPI is split between `hw/acpi/`
+  and `arch/x86_64/acpi.rs`, device tree
   between a near-empty `dt/` and `arch/aarch64/dtb.rs`, each compiled
   dead on the other arch under a whole-module `expect(dead_code)`. Put
   each under its arch, splitting `arch/x86_64/` (past the spill size)

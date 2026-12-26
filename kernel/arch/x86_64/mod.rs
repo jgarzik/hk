@@ -38,6 +38,9 @@ pub mod process;
 pub mod ptrace;
 pub mod qspin;
 pub mod rtc;
+/// The PC's 8250/16550 UARTs: port I/O, so compiled on x86-64 only
+#[path = "../../hw/serial.rs"]
+pub mod serial;
 pub mod signal;
 pub mod smp;
 pub mod syscall;
@@ -261,9 +264,9 @@ impl EarlyConOps for X86_64Arch {
     fn early_write(bytes: &[u8]) {
         for &b in bytes {
             if b == b'\n' {
-                crate::hw::serial::write_byte_com1(b'\r');
+                serial::write_byte_com1(b'\r');
             }
-            crate::hw::serial::write_byte_com1(b);
+            serial::write_byte_com1(b);
         }
     }
 }
@@ -394,7 +397,7 @@ impl ArchBusOps for X86_64Arch {
             base: Some(0x70),
             irq: Some(8),
         });
-        crate::hw::serial::register_serial8250_driver();
+        serial::register_serial8250_driver();
         rtc::register_rtc_cmos_driver();
     }
 
@@ -476,7 +479,7 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
     crate::cmdline::parse_cmdline(cmdline);
 
     // Initialize COM1 hardware so earlycon (if requested) and panic fallback work.
-    crate::hw::serial::init_serial_hardware();
+    serial::init_serial_hardware();
     crate::console::init_earlycon();
     vgacon::init_early_vgacon();
 
@@ -490,7 +493,7 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
     }
 
     // Register serial console (VT console with vgacon/fbcon attaches in kmain)
-    crate::hw::serial::init_serial_console();
+    serial::init_serial_console();
 
     // Initialize architecture-specific code (GDT, IDT, PIC, PIT)
     early_init();

@@ -4,6 +4,7 @@
 //! Locking: `PCI_LOCK` (Linux pci_lock), an `IrqSpinlock` leaf around
 //! each address/data pair.
 
+use super::io::{inb, inl, inw, outb, outl, outw};
 use crate::hw::pci::PciConfigAccess;
 
 /// PCI configuration address port
@@ -39,7 +40,7 @@ impl PortIoConfigAccess {
     /// Select the register; the data port then reads/writes it, at
     /// CFC + the offset's low bits for a byte or word
     fn select(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
-        crate::arch::outl(PCI_CONFIG_ADDR, Self::encode_addr(bus, dev, func, offset));
+        outl(PCI_CONFIG_ADDR, Self::encode_addr(bus, dev, func, offset));
         PCI_CONFIG_DATA + u16::from(offset & 3)
     }
 }
@@ -47,31 +48,31 @@ impl PortIoConfigAccess {
 impl PciConfigAccess for PortIoConfigAccess {
     fn read32(&self, bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
         let _g = PCI_LOCK.lock();
-        crate::arch::inl(Self::select(bus, dev, func, offset & 0xFC))
+        inl(Self::select(bus, dev, func, offset & 0xFC))
     }
 
     fn write32(&self, bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
         let _g = PCI_LOCK.lock();
-        crate::arch::outl(Self::select(bus, dev, func, offset & 0xFC), val);
+        outl(Self::select(bus, dev, func, offset & 0xFC), val);
     }
 
     fn read16(&self, bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
         let _g = PCI_LOCK.lock();
-        crate::arch::inw(Self::select(bus, dev, func, offset & 0xFE))
+        inw(Self::select(bus, dev, func, offset & 0xFE))
     }
 
     fn read8(&self, bus: u8, dev: u8, func: u8, offset: u8) -> u8 {
         let _g = PCI_LOCK.lock();
-        crate::arch::inb(Self::select(bus, dev, func, offset))
+        inb(Self::select(bus, dev, func, offset))
     }
 
     fn write16(&self, bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
         let _g = PCI_LOCK.lock();
-        crate::arch::outw(Self::select(bus, dev, func, offset & 0xFE), val);
+        outw(Self::select(bus, dev, func, offset & 0xFE), val);
     }
 
     fn write8(&self, bus: u8, dev: u8, func: u8, offset: u8, val: u8) {
         let _g = PCI_LOCK.lock();
-        crate::arch::outb(Self::select(bus, dev, func, offset), val);
+        outb(Self::select(bus, dev, func, offset), val);
     }
 }

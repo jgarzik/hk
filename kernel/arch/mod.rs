@@ -56,15 +56,9 @@ pub const CLONE_BACKWARDS: bool = cfg!(target_arch = "aarch64");
 /// The current architecture's page table
 pub type ArchPageTable = <CurrentArch as SchedArch>::SchedPageTable;
 
-// I/O port access - x86-64 specific
-// Re-exported for platform drivers (PIC, PIT, serial, PCI)
-#[cfg(target_arch = "x86_64")]
-#[expect(unused_imports)]
-pub use x86_64::io::{inb, inl, inw, io_wait, outb, outl, outw};
-
 // The serial ports' ttys (16550 on x86, PL011 on arm64)
 #[cfg(target_arch = "x86_64")]
-pub use crate::hw::serial::serial_ttys;
+pub use x86_64::serial::serial_ttys;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::serial::serial_ttys;
 #[cfg(target_arch = "aarch64")]
@@ -485,6 +479,7 @@ const _: () = {
     let _: fn() = barrier::wmb;
     let _: fn() = barrier::sync_core;
     let _: fn(usize, usize) -> usize = barrier::array_index_mask_nospec;
+    let _: u32 = qspin::PENDING_LOOPS;
     let _: unsafe fn(*mut u8, u8) = qspin::store_release_u8;
     let _: unsafe fn(*mut u8, u8) = qspin::store_u8;
     let _: unsafe fn(*mut u16, u16) = qspin::store_u16;
