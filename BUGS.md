@@ -251,6 +251,13 @@ Routing:
   notifies, deletes the local route and makes the address tentative,
   and duplicate detection runs again when the device comes up
   (fixup_permanent_addr).
+- The lifetime work never looks at an IFA_F_PERMANENT address
+  (`check_lifetimes6`, `Inet6Ifaddr::next_event_ms`, `cacheinfo`).
+  Linux addrconf_verify_rtnl skips one only while its preferred
+  lifetime is infinite: a permanent address given a finite preferred
+  lifetime is deprecated when that ends, and one whose valid lifetime
+  an advertisement set (addrconf_prefix_rcv_add_addr, for an address
+  set by hand that equals the autoconfigured one) expires.
 - Removing an address looks at its on-link route only for a permanent
   address (`Fib6::del_ifaddr`), as Linux 6.8, the reference kernel,
   does. Linux 6.19 and later do it for every address without

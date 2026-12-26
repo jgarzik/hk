@@ -27,6 +27,10 @@
 //!   prefix is not permanent, so the route stays when the address goes
 //!   (ipv6_del_addr on the reference kernel; Linux 6.19 and later
 //!   remove the route with the prefix's last address)
+//! - NDISC_RA_TWO_HOURS: an advertisement does not cut the valid
+//!   lifetime of an address that is there below two hours (RFC 4862
+//!   5.5.3 e, addrconf_prefix_rcv_add_addr); its preferred lifetime
+//!   it sets, and a longer valid lifetime too
 
 use hk_syscall::{SOCK_RAW, sys_send};
 
@@ -57,6 +61,7 @@ pub fn run_tests() {
     in_netns(b"NDISC_RA_STATIC_PREFIX", static_prefix);
     in_netns(b"NDISC_RA_AUTO_PREFIX", auto_prefix);
     in_netns(b"NDISC_RA_AUTO_ROUTE", auto_route);
+    in_netns(b"NDISC_RA_TWO_HOURS", two_hours);
 }
 
 /// A prefix information option: the prefix, its length, flags and
@@ -324,6 +329,80 @@ fn auto_prefix(name: &'static [u8]) -> bool {
     !t.failed()
 }
 
+/// The address a device with `mac` makes in `prefix`: the prefix and
+/// the modified EUI-64
+fn slaac(prefix: [u8; 16], m: [u8; 6]) -> [u8; 16] {
+    let mut addr = prefix;
+    addr[8..].copy_from_slice(&[m[0] ^ 2, m[1], m[2], 0xff, 0xfe, m[3], m[4], m[5]]);
+    addr
+}
+
+/// Address `addr` of `dev` as RTM_GETADDR shows it: its flags, and
+/// the preferred and valid lifetimes it has left, seconds
+/// (IFA_CACHEINFO)
+fn ifa_of(nl: &mut Nl, dev: u32, addr: [u8; 16]) -> Option<(u32, u32, u32)> {
+    const IFA_CACHEINFO: u16 = 6;
+    const IFA_FLAGS: u16 = 8;
+    let mut found = None;
+    let mut r = Req::new(RTM_GETADDR, 0, &ifaddr(AF_INET6, 0, 0));
+    nl.dump(&mut r, &mut |m| {
+        let it = m.ty == RTM_NEWADDR
+            && m.body.len() >= 8
+            && m.u32_at(4) == dev
+            && m.attr(8, IFA_ADDRESS) == Some(&addr[..]);
+        if let (true, Some(ci)) = (it, m.attr(8, IFA_CACHEINFO))
+            && ci.len() >= 8
+        {
+            let word = |i: usize| u32::from_ne_bytes([ci[i], ci[i + 1], ci[i + 2], ci[i + 3]]);
+            let flags = m.attr_u32(8, IFA_FLAGS).unwrap_or(m.body[2].into());
+            found = Some((flags, word(0), word(4)));
+        }
+    });
+    found
+}
+
+fn two_hours(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some(h) = Host::new(&mut t, &mut nl, b"th0\0", b"th1\0") else {
+        return false;
+    };
+    let d = h.dev;
+    let mut pio = Pio {
+        prefix: PREFIX,
+        len: 64,
+        flags: PIO_ONLINK | PIO_AUTO,
+        valid: 86_400,
+    };
+    pio.prefix[5] = 0xd5;
+    let addr = slaac(pio.prefix, h.mac);
+    let valid = |nl: &mut Nl| ifa_of(nl, d, addr).map_or(-1, |(_, _, v)| i64::from(v));
+    t.eq(b"link-local", settle(&mut nl, 1, &|nl| addrs(nl, d)), 1);
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"address", settle(&mut nl, 2, &|nl| addrs(nl, d)), 2);
+    let v = valid(&mut nl);
+    t.ok(b"a day", v > 86_300 && v <= 86_400, v);
+    // Five seconds: each advertisement is followed by a router's,
+    // whose route shows that the one before it was dealt with
+    pio.valid = 5;
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"send", h.advertise(2, 600, None), 0);
+    t.eq(b"dealt with", settle(&mut nl, 1, &|nl| via(nl, 2, d)), 1);
+    let (_, p, v) = ifa_of(&mut nl, d, addr).unwrap_or((0, 0, 0));
+    t.ok(b"two hours", v > 7100 && v <= 7200, v.into());
+    t.ok(b"preferred", p <= 5, p.into());
+    pio.valid = 100_000;
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"send", h.advertise(3, 600, None), 0);
+    t.eq(b"dealt with", settle(&mut nl, 1, &|nl| via(nl, 3, d)), 1);
+    let v = valid(&mut nl);
+    t.ok(b"longer", v > 99_900 && v <= 100_000, v);
+    close(h.tap);
+    !t.failed()
+}
+
 fn auto_route(name: &'static [u8]) -> bool {
     const RTPROT_KERNEL: u8 = 2;
     let mut t = T::new(name);
@@ -358,10 +437,7 @@ fn auto_route(name: &'static [u8]) -> bool {
     t.eq(b"one route", n, 1);
     t.eq(b"the kernel's", proto.into(), RTPROT_KERNEL.into());
     t.ok(b"expires", expires > 0 && expires <= 60_000, expires.into());
-    // The address the device made: the prefix and its modified EUI-64
-    let m = h.mac;
-    let mut addr = prefix;
-    addr[8..].copy_from_slice(&[m[0] ^ 2, m[1], m[2], 0xff, 0xfe, m[3], m[4], m[5]]);
+    let addr = slaac(prefix, h.mac);
     t.eq(b"delete", del_addr6(&mut nl, d, addr, 64).into(), 0);
     t.eq(b"address gone", addrs(&mut nl, d), 1);
     t.eq(b"route stays", on(&mut nl), 1);

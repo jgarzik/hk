@@ -839,26 +839,30 @@ fn apply_pio(rtnl: &RtnlGuard, net: &Arc<NetNamespace>, dev: &Arc<NetDevice>, pi
         ra_route_set(rtnl, net, cfg, pio.valid_lft != 0);
     }
     let mac = dev.mac();
-    if !pio.autoconf
-        || pio.prefix_len != 64
-        || !devconf::autoconf(dev)
-        || pio.valid_lft == 0
-        || mac == [0; 6]
-    {
+    if !pio.autoconf || pio.prefix_len != 64 || !devconf::autoconf(dev) || mac == [0; 6] {
         return;
     }
     let addr = Ipv6Addr::slaac_from_prefix(pio.prefix, mac);
     if let Some(existing) = dev.in6_dev().find_addr(addr) {
-        existing.ra_lifetime(pio.prefered_lft, pio.valid_lft);
+        // Also for a lifetime of 0: it shortens the address's to two
+        // hours at most (Linux addrconf_prefix_rcv_add_addr)
+        if existing.ra_lifetime(pio.prefered_lft, pio.valid_lft) && !existing.is_tentative() {
+            crate::net::inet6::rtnetlink::notify_addr6(
+                net,
+                dev,
+                &existing,
+                crate::net::netlink::rtnetlink::RTM_NEWADDR,
+                crate::net::netlink::NlInfo::default(),
+            );
+        }
         return;
     }
     // "Do not allow to create too much of autoconfigured addresses;
     // this would be too easy way to crash kernel" (Linux)
-    if !slaac_room(dev) {
+    if pio.valid_lft == 0 || !slaac_room(dev) {
         return;
     }
-    let ifa = Inet6Ifaddr::autoconf(addr, 64);
-    ifa.ra_lifetime(pio.prefered_lft, pio.valid_lft);
+    let ifa = Inet6Ifaddr::autoconf(addr, 64, pio.prefered_lft, pio.valid_lft);
     if let Ok(added) = inet6_insert_ifa(rtnl, net, dev, ifa) {
         start_dad(net, dev, &added);
     }

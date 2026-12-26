@@ -41,6 +41,10 @@ pub const IFAPROT_KERNEL_LO: u8 = 1;
 pub const IFAPROT_KERNEL_RA: u8 = 2;
 pub const IFAPROT_KERNEL_LL: u8 = 3;
 
+/// The least an advertisement leaves of an address's valid lifetime,
+/// seconds (Linux MIN_VALID_LIFETIME: two hours)
+const MIN_VALID_LIFETIME: u32 = 2 * 3600;
+
 /// Mutable non-hot-path metadata of an [`Inet6Ifaddr`] (leaf `SpinRwLock`).
 #[derive(Clone, Copy)]
 struct Ifa6Meta {
@@ -101,12 +105,14 @@ impl Inet6Ifaddr {
     /// brings no on-link route (Linux ipv6_add_addr adds none,
     /// inet6_addr_add does): whether the prefix is on-link is the
     /// router's to say, with a route of its own. It is not permanent,
-    /// whatever lifetime the router gives it.
-    pub fn autoconf(addr: Ipv6Addr, prefixlen: u8) -> Self {
+    /// whatever lifetimes the router gives it; its first ones,
+    /// `prefered` and `valid`, are the advertisement's as they are.
+    pub fn autoconf(addr: Ipv6Addr, prefixlen: u8, prefered: u32, valid: u32) -> Self {
         let mut ifa = Self::new(addr, prefixlen);
         ifa.autoconf = true;
         ifa.set_flags(0);
         ifa.set_proto(IFAPROT_KERNEL_RA);
+        ifa.lifetime(prefered, valid, 0, 0);
         ifa
     }
 
@@ -175,11 +181,26 @@ impl Inet6Ifaddr {
         self.lifetime(prefered, valid, IFA_F_PERMANENT, perm);
     }
 
-    /// The lifetimes a router advertisement gives it (Linux
-    /// addrconf_prefix_rcv_add_addr): whether it is permanent stays as
-    /// it is
-    pub fn ra_lifetime(&self, prefered: u32, valid: u32) {
-        self.lifetime(prefered, valid, 0, 0);
+    /// The lifetimes a later advertisement of its prefix gives an
+    /// address that is there (Linux addrconf_prefix_rcv_add_addr, RFC
+    /// 4862 5.5.3 e): none once its valid lifetime has run out. Else
+    /// the preferred lifetime is the advertised one, and the valid
+    /// lifetime too unless that would cut it below two hours, or below
+    /// what it has left if that is less: an advertisement, which any
+    /// node on the link can send, does not expire an address. Whether
+    /// the address is permanent stays as it is. True if they were set.
+    pub fn ra_lifetime(&self, prefered: u32, valid: u32) -> bool {
+        let left = {
+            let m = self.meta.read();
+            let age = now_ms().saturating_sub(m.tstamp_ms) / 1000;
+            u64::from(m.valid_lft).saturating_sub(age)
+        };
+        if left == 0 {
+            return false;
+        }
+        let floor = u32::try_from(left).map_or(MIN_VALID_LIFETIME, |l| l.min(MIN_VALID_LIFETIME));
+        self.lifetime(prefered, valid.max(floor), 0, 0);
+        true
     }
 
     /// Set the lifetimes from now; of the flags, IFA_F_DEPRECATED
