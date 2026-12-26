@@ -1500,6 +1500,23 @@ fn ip6_icmp_error(sk: &Sock, e: &Icmp6Err, err: KernelError) {
     }
 }
 
+/// An ICMP or ICMPv6 error as TCP acts on it, whatever its family
+/// (Linux tcp_v4_err and tcp_v6_err past their reading of type and
+/// code)
+struct TcpErr {
+    /// Sequence number of the quoted segment
+    seq: Seq,
+    /// The errno it converts to
+    err: KernelError,
+    /// Frag needed or packet too big: what the path takes
+    mtu: Option<u32>,
+    /// RFC 6069: it lets a backed-off retransmit timer step back
+    /// (Linux tcp_ld_RTO_revert)
+    revert: bool,
+    /// IP_RECVERR (IPV6_RECVERR): a connected socket fails with it
+    recverr: bool,
+}
+
 /// RFC 6069 for IPv6 (Linux tcp_v6_err before tcp_ld_RTO_revert): only
 /// "no route to destination" lets a backed-off retransmit timer step
 /// back
@@ -1509,42 +1526,29 @@ fn revert6(e: &Icmp6Err) -> bool {
 
 /// An ICMPv6 error quoting one of our IPv6 TCP segments (Linux `tcp_v6_err`).
 pub fn tcp6_err(net: &NetNamespace, e: &Icmp6Err) {
+    use icmpv6::ty;
     let t = Tuple::v6(e.inner_src, e.inner_sport, e.inner_dst, e.inner_dport);
     let seq = Seq::new(e.inner_seq);
     let s = match net.tcp.lookup(&t) {
         Some(Ent::Sk(s)) => s,
         Some(Ent::Tw(_)) => return,
-        Some(Ent::Req(r)) => return r.err6(e, seq),
+        Some(Ent::Req(r)) => {
+            let abort = matches!(e.ty, ty::DEST_UNREACH | ty::TIME_EXCEED | ty::PARAMPROB);
+            return r.err(seq, abort);
+        }
         None => {
             net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
             return;
         }
     };
-    let is_ptb = e.toobig();
-    let err = e.err;
-    let recverr = s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR));
-    // As tcp_err: only a handshake's error is queued
-    let queue = |syn_err: bool| {
-        if syn_err && recverr {
-            ip6_icmp_error(&s.sk, e, err);
-        }
+    let te = TcpErr {
+        seq,
+        err: e.err,
+        mtu: e.toobig().then(|| e.info.max(IPV6_MIN_MTU)),
+        revert: revert6(e),
+        recverr: s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR)),
     };
-    let mut b = s.lock.bh_lock();
-    match s.bh_get(&mut b) {
-        Some(g) => {
-            let mut out = s.out();
-            queue(s.err6_rcv(g, seq, e, err, recverr, &mut out));
-            s.finish(g, &mut out);
-        }
-        None => {
-            let info = if is_ptb {
-                e.info.max(IPV6_MIN_MTU)
-            } else {
-                e.info
-            };
-            queue(s.err_owned(&mut b, seq, info, err));
-        }
-    }
+    s.icmp_err(&te, || ip6_icmp_error(&s.sk, e, e.err));
 }
 
 /// An ICMP error quoting one of our segments (Linux tcp_v4_err)
@@ -1560,10 +1564,15 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
         u16::from_be_bytes([l4[2], l4[3]]),
     );
     let seq = Seq::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+    let unreach = e.ty == icmp_type::DEST_UNREACH;
     let s = match net.tcp.lookup(&t) {
         Some(Ent::Sk(s)) => s,
         Some(Ent::Tw(_)) => return,
-        Some(Ent::Req(r)) => return r.err(e, seq),
+        Some(Ent::Req(r)) => {
+            let abort = unreach && !e.frag_needed()
+                || matches!(e.ty, icmp_type::PARAMETERPROB | icmp_type::TIME_EXCEEDED);
+            return r.err(seq, abort);
+        }
         None => {
             // Linux tcp_v4_err: no socket for it
             net.mib.icmp.inc(ICMP_MIB_INERRORS);
@@ -1578,28 +1587,42 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     let Some((err, _)) = e.errno(pmtu::WANT) else {
         return;
     };
-    let recverr =
-        s.inet.flag(ipf::RECVERR) || s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR));
-    // A handshake's error goes to the IP_RECVERR queue before the
-    // socket fails with it (Linux tcp_v4_err: ip_icmp_error, then
-    // tcp_done_with_error, under bh_lock_sock)
-    let queue = |syn_err: bool| {
-        if syn_err && recverr {
-            af_inet::ip_icmp_error(&s.sk, e, err, t.rport, &l4[..8]);
-        }
+    let te = TcpErr {
+        seq,
+        err,
+        mtu: e.frag_needed().then_some(e.info),
+        revert: unreach && e.code <= code::HOST_UNREACH,
+        recverr: s.inet.flag(ipf::RECVERR)
+            || s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR)),
     };
-    let mut b = s.lock.bh_lock();
-    match s.bh_get(&mut b) {
-        Some(g) => {
-            let mut out = s.out();
-            queue(s.err_rcv(g, seq, e, err, recverr, &mut out));
-            s.finish(g, &mut out);
-        }
-        None => queue(s.err_owned(&mut b, seq, e.info, err)),
-    }
+    s.icmp_err(&te, || {
+        af_inet::ip_icmp_error(&s.sk, e, err, t.rport, &l4[..8]);
+    });
 }
 
 impl TcpSock {
+    /// tcp_v4_err / tcp_v6_err under bh_lock_sock. A handshake's error
+    /// goes to the IP_RECVERR / IPV6_RECVERR queue (`queue`) before the
+    /// socket fails with it (Linux: ip_icmp_error or ipv6_icmp_error,
+    /// then tcp_done_with_error); no other error is queued.
+    fn icmp_err(&self, e: &TcpErr, queue: impl FnOnce()) {
+        let mut b = self.lock.bh_lock();
+        match self.bh_get(&mut b) {
+            Some(g) => {
+                let mut out = self.out();
+                if self.err_rcv(g, e, &mut out) && e.recverr {
+                    queue();
+                }
+                self.finish(g, &mut out);
+            }
+            None => {
+                if self.err_owned(&mut b, e) && e.recverr {
+                    queue();
+                }
+            }
+        }
+    }
+
     /// A redirect about segment `seq`, no error (Linux tcp_v4_err's
     /// do_redirect): the route learns it once `slock` is dropped, as the
     /// socket caches none. Nothing while a task owns the socket.
@@ -1632,80 +1655,32 @@ impl TcpSock {
         ok
     }
 
-    /// tcp_v4_err on an unowned socket (`slock` held): true if the
-    /// handshake failed with `err`, what `e` means here
-    fn err_rcv(
-        &self,
-        g: &mut Inner,
-        seq: Seq,
-        e: &IcmpErr<'_>,
-        err: KernelError,
-        recverr: bool,
-        out: &mut Out,
-    ) -> bool {
-        if !self.err_fits(g, seq) {
+    /// tcp_v4_err / tcp_v6_err on an unowned socket (`slock` held): true
+    /// if the handshake failed with the error
+    fn err_rcv(&self, g: &mut Inner, e: &TcpErr, out: &mut Out) -> bool {
+        if !self.err_fits(g, e.seq) {
             return false;
         }
-        if e.frag_needed() {
+        if let Some(mtu) = e.mtu {
             if self.accept_pmtu() {
-                self.mtu_reduced(g, e.info, now_ms(), out);
+                self.mtu_reduced(g, mtu, now_ms(), out);
             }
             return false;
         }
-        // RFC 6069 (Linux tcp_ld_RTO_revert)
-        let unreach = e.ty == icmp_type::DEST_UNREACH && e.code <= code::HOST_UNREACH;
-        if unreach && g.cb.state.synced() {
+        if e.revert && g.cb.state.synced() {
             // In the handshake the error ends the connection just below
-            g.cb.rto_revert(seq, now_ms(), out);
+            g.cb.rto_revert(e.seq, now_ms(), out);
             if g.cb.state == TcpState::Closed {
                 return false;
             }
         }
         match g.cb.state {
             TcpState::SynSent | TcpState::SynReceived => {
-                g.cb.fail(err, out);
+                g.cb.fail(e.err, out);
                 return true;
             }
-            _ if recverr => out.err = Some(err),
-            _ => g.cb.soft_err = Some(err),
-        }
-        false
-    }
-
-    /// `tcp_v6_err` on an unowned socket (`slock` held): true if the
-    /// handshake failed with `err` (only then is the error queued for
-    /// `IPV6_RECVERR`; a connected socket's is its error or soft error)
-    fn err6_rcv(
-        &self,
-        g: &mut Inner,
-        seq: Seq,
-        e: &Icmp6Err,
-        err: KernelError,
-        recverr: bool,
-        out: &mut Out,
-    ) -> bool {
-        if !self.err_fits(g, seq) {
-            return false;
-        }
-        if e.ty == icmpv6::ty::PKT_TOOBIG {
-            if self.accept_pmtu() {
-                self.mtu_reduced(g, e.info.max(IPV6_MIN_MTU), now_ms(), out);
-            }
-            return false;
-        }
-        if revert6(e) && g.cb.state.synced() {
-            g.cb.rto_revert(seq, now_ms(), out);
-            if g.cb.state == TcpState::Closed {
-                return false;
-            }
-        }
-        match g.cb.state {
-            TcpState::SynSent | TcpState::SynReceived => {
-                g.cb.fail(err, out);
-                return true;
-            }
-            _ if recverr => out.err = Some(err),
-            _ => g.cb.soft_err = Some(err),
+            _ if e.recverr => out.err = Some(e.err),
+            _ => g.cb.soft_err = Some(e.err),
         }
         false
     }
@@ -1715,9 +1690,9 @@ impl TcpSock {
     /// MTU and other errors become the soft error at the owner's release
     /// (Linux TCP_MTU_REDUCED_DEFERRED, sk_err_soft); true in the
     /// handshake (the IP_RECVERR / IPV6_RECVERR queue still gets it)
-    fn err_owned(&self, b: &mut BhGuard<'_, Inner>, seq: Seq, info: u32, err: KernelError) -> bool {
+    fn err_owned(&self, b: &mut BhGuard<'_, Inner>, e: &TcpErr) -> bool {
         let mib = &self.sk.net.mib.net;
-        if err != KernelError::MessageTooLong {
+        if e.mtu.is_none() {
             mib.inc(LINUX_MIB_LOCKDROPPEDICMPS);
         }
         let state = self.state();
@@ -1726,17 +1701,17 @@ impl TcpSock {
         }
         let una = Seq::new(self.snap.snd_una.load(Ordering::Acquire));
         let nxt = Seq::new(self.snap.snd_max.load(Ordering::Acquire));
-        if state != TcpState::Listen && !seq.between(una, nxt) {
+        if state != TcpState::Listen && !e.seq.between(una, nxt) {
             mib.inc(LINUX_MIB_OUTOFWINDOWICMPS);
             return false;
         }
-        if err == KernelError::MessageTooLong {
+        if let Some(mtu) = e.mtu {
             if state != TcpState::Listen && self.accept_pmtu() {
-                b.defer_mtu(deferred::MTU, info);
+                b.defer_mtu(deferred::MTU, mtu);
             }
             return false;
         }
-        b.defer_err(deferred::ERR, err as i32);
+        b.defer_err(deferred::ERR, e.err as i32);
         matches!(state, TcpState::SynSent | TcpState::SynReceived)
     }
 }

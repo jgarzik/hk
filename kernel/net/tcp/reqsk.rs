@@ -22,10 +22,8 @@ use super::timer::now_ms;
 use super::{MAX_SYNCNT, TcpSock};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::device::NetDevice;
-use crate::net::inet::icmp::{IcmpErr, code, icmp_type};
 use crate::net::inet::ipv4::{IpParams, TxOpt};
 use crate::net::inet::options::IpOptions;
-use crate::net::inet6::icmpv6::{self, Icmp6Err};
 use crate::net::mib::*;
 use crate::net::netlink::sock_diag::InetDiagEntry;
 use crate::net::skb::SkBuff;
@@ -276,33 +274,15 @@ impl ReqSock {
             .send_req_ack(&self.listener, &self.tuple, &self.r.ack(now), skb);
     }
 
-    /// An ICMP error `e` quoting `seq` (Linux tcp_req_err): one about
-    /// our SYN-ACK ends the request silently, as "there is no good way
-    /// to pass the error to the newly created socket"
-    pub(super) fn err(&self, e: &IcmpErr<'_>, seq: Seq) {
+    /// An ICMP or ICMPv6 error quoting `seq` (Linux tcp_req_err): one
+    /// about our SYN-ACK that is no path MTU message (`abort`) ends the
+    /// request silently, as "there is no good way to pass the error to
+    /// the newly created socket"
+    pub(super) fn err(&self, seq: Seq, abort: bool) {
         let l = &self.listener;
         if seq != self.r.snt_isn {
             l.sk.net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
-            return;
-        }
-        let unreach = e.ty == icmp_type::DEST_UNREACH && e.code != code::FRAG_NEEDED;
-        if unreach || matches!(e.ty, icmp_type::PARAMETERPROB | icmp_type::TIME_EXCEEDED) {
-            self.unlink();
-            l.listen_drop();
-        }
-    }
-
-    /// An ICMPv6 error `e` quoting `seq` (Linux `tcp_v6_err` -> `tcp_req_err`).
-    pub(super) fn err6(&self, e: &Icmp6Err, seq: Seq) {
-        let l = &self.listener;
-        if seq != self.r.snt_isn {
-            l.sk.net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
-            return;
-        }
-        if matches!(
-            e.ty,
-            icmpv6::ty::DEST_UNREACH | icmpv6::ty::TIME_EXCEED | icmpv6::ty::PARAMPROB
-        ) {
+        } else if abort {
             self.unlink();
             l.listen_drop();
         }
