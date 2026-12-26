@@ -1101,6 +1101,22 @@ impl FileOps for IoUringFileOps {
         self
     }
 
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_read(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_write(&self, _file: &File) -> bool {
+        false
+    }
+
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL
     }

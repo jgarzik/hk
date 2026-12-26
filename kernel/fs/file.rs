@@ -386,6 +386,11 @@ impl<'a> DirContext<'a> {
     }
 }
 
+/// Linux `noop_llseek`: return the current file position unchanged.
+pub fn noop_llseek(file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
+    Ok(file.get_pos())
+}
+
 /// Seek in a file of `size` bytes (Linux generic_file_llseek_size with
 /// the filesystem's s_maxbytes): the whole file is data, its end the
 /// only hole; a position below 0 or past s_maxbytes is EINVAL, SEEK_DATA
@@ -516,6 +521,18 @@ pub trait FileOps: Send + Sync {
     /// FMODE_PWRITE, which stream_open and nonseekable_open take). No
     /// for a stream.
     fn positional(&self, _file: &File) -> bool {
+        true
+    }
+
+    /// The open file supports splicing out (`sendfile`/`splice` input,
+    /// Linux `f_op->splice_read`). False for `anon_inode`, `mqueue`, `nsfs`.
+    fn can_splice_read(&self, _file: &File) -> bool {
+        true
+    }
+
+    /// The open file supports splicing in (`splice` output, Linux
+    /// `f_op->splice_write`). False for `anon_inode`, `mqueue`, `nsfs`.
+    fn can_splice_write(&self, _file: &File) -> bool {
         true
     }
 
@@ -1303,7 +1320,7 @@ impl File {
         // SAFETY: `slot` is now initialized and exclusively owned.
         let f_mut = unsafe { &mut *slot };
         if !base_mode.contains(FMode::PATH) {
-            f_mut.f_mode |= f_op.f_mode(f_mut);
+            f_mut.f_mode |= f_mut.ops_mode();
         }
         f_mut.sample_wb_err();
         if let Err(e) = init(f_mut) {

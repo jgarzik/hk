@@ -504,6 +504,14 @@ impl FileOps for MqFileOps {
         self
     }
 
+    fn can_splice_read(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_write(&self, _file: &File) -> bool {
+        false
+    }
+
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL
     }

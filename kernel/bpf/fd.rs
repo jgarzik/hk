@@ -28,6 +28,22 @@ impl FileOps for BpfMapFileOps {
         self
     }
 
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_read(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_write(&self, _file: &File) -> bool {
+        false
+    }
+
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL
     }
@@ -62,6 +78,22 @@ static BPF_PROG_FOPS: BpfProgFileOps = BpfProgFileOps;
 impl FileOps for BpfProgFileOps {
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_read(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_write(&self, _file: &File) -> bool {
+        false
     }
 
     fn release(&self, _file: &File) -> Result<(), KernelError> {

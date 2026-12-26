@@ -50,11 +50,12 @@ use crate::harness::T;
 use core::ffi::CStr;
 use hk_syscall::SigAction;
 use hk_syscall::{
-    F_SETFL, IoIn, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIGPIPE, SYS_VMSPLICE, Span,
-    Timespec, sys_close, sys_copy_file_range, sys_exit, sys_fcntl, sys_fork, sys_lseek,
-    sys_nanosleep, sys_open, sys_pipe2, sys_pread64, sys_pwrite64, sys_read, sys_rt_sigaction,
-    sys_sendfile, sys_socketpair, sys_splice, sys_tee, sys_unlink, sys_vmsplice, sys_write,
-    syscall6,
+    CLOCK_MONOTONIC, EFD_NONBLOCK, F_SETFL, IoIn, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC,
+    SEEK_SET, SIGPIPE, SYS_VMSPLICE, Span, Timespec, sys_close, sys_copy_file_range, sys_eventfd2,
+    sys_exit, sys_fcntl, sys_fork, sys_getpid, sys_inotify_init1, sys_lseek, sys_memfd_create,
+    sys_mq_open, sys_mq_unlink, sys_nanosleep, sys_open, sys_pidfd_open, sys_pipe2, sys_pread64,
+    sys_pwrite64, sys_read, sys_rt_sigaction, sys_sendfile, sys_signalfd4, sys_socketpair,
+    sys_splice, sys_tee, sys_timerfd_create, sys_unlink, sys_vmsplice, sys_write, syscall6,
 };
 
 const SRC: &CStr = c"/splice_src";
@@ -80,6 +81,8 @@ pub fn run_tests() {
     sendfile_append();
     sendfile_stream_in();
     sendfile_pipe_room();
+    sendfile_memfd();
+    sendfile_anon_inode();
     vmsplice_empty();
     sys_unlink(SRC);
     sys_unlink(DST);
@@ -597,5 +600,145 @@ fn splice_merge() {
     t.eq(b"whole move", pages_after_write(q), 15);
     close(p[0]);
     close(p[1]);
+    t.done();
+}
+
+fn sendfile_memfd() {
+    let mut t = T::new(b"SENDFILE_MEMFD");
+    let mfd = sys_memfd_create(c"sf_memfd", 0) as i32;
+    t.ok(b"memfd_create", mfd >= 0, mfd.into());
+    if mfd < 0 {
+        t.done();
+        return;
+    }
+    t.eq(b"write", sys_write(mfd as u64, b"hello memfd"), 11);
+    t.eq(b"lseek", sys_lseek(mfd, 0, SEEK_SET), 0);
+    let out = file(DST, b"", 0);
+    t.eq(b"null off", sys_sendfile(out, mfd, None, 5), 5);
+    let mut off = 5i64;
+    t.eq(
+        b"explicit off",
+        sys_sendfile(out, mfd, Some(&mut off), 6),
+        6,
+    );
+    t.eq(b"off advanced", off, 11);
+    let mut buf = [0u8; 16];
+    t.eq(b"read back", sys_pread64(out, &mut buf[..11], 0), 11);
+    t.ok(b"contents", &buf[..11] == b"hello memfd", 0);
+    close(out);
+    close(mfd);
+    t.done();
+}
+
+fn sendfile_anon_inode() {
+    let mut t = T::new(b"SENDFILE_ANON_INODE");
+    let out = file(DST, b"", 0);
+    let p = pipe();
+
+    // eventfd: noop_llseek (LSEEK set), no PREAD/PWRITE, no splice_read
+    let efd = sys_eventfd2(1, EFD_NONBLOCK) as i32;
+    t.ok(b"eventfd", efd >= 0, efd.into());
+    if efd >= 0 {
+        let mut off = 0i64;
+        t.eq(
+            b"efd sendfile file",
+            sys_sendfile(out, efd, None, 8),
+            EINVAL,
+        );
+        t.eq(
+            b"efd sendfile pipe",
+            sys_sendfile(p[1], efd, None, 8),
+            EINVAL,
+        );
+        t.eq(
+            b"efd sendfile off",
+            sys_sendfile(out, efd, Some(&mut off), 8),
+            ESPIPE,
+        );
+        t.eq(b"efd sendfile zero", sys_sendfile(out, efd, None, 0), 0);
+        t.eq(b"efd lseek noop", sys_lseek(efd, 10, SEEK_SET), 0);
+        let mut b = [0u8; 8];
+        t.eq(b"efd pread", sys_pread64(efd, &mut b, 0), ESPIPE);
+        // Counter must not have been consumed by failed sendfile
+        t.eq(b"efd read", sys_read(efd as u64, &mut b), 8);
+        t.eq(b"efd counter", i64::from_ne_bytes(b), 1);
+        close(efd);
+    }
+
+    // timerfd, signalfd, inotify: same anon_inode contract
+    let tfd = sys_timerfd_create(CLOCK_MONOTONIC, 0) as i32;
+    if tfd >= 0 {
+        let mut off = 0i64;
+        let mut b = [0u8; 8];
+        t.eq(b"tfd sendfile", sys_sendfile(out, tfd, None, 8), EINVAL);
+        t.eq(
+            b"tfd sendfile off",
+            sys_sendfile(out, tfd, Some(&mut off), 8),
+            ESPIPE,
+        );
+        t.eq(b"tfd pread", sys_pread64(tfd, &mut b, 0), ESPIPE);
+        close(tfd);
+    }
+
+    let mask = 0u64;
+    let sfd = sys_signalfd4(-1, &mask, 8, 0) as i32;
+    if sfd >= 0 {
+        let mut off = 0i64;
+        let mut b = [0u8; 8];
+        t.eq(b"sfd sendfile", sys_sendfile(out, sfd, None, 8), EINVAL);
+        t.eq(
+            b"sfd sendfile off",
+            sys_sendfile(out, sfd, Some(&mut off), 8),
+            ESPIPE,
+        );
+        t.eq(b"sfd pread", sys_pread64(sfd, &mut b, 0), ESPIPE);
+        close(sfd);
+    }
+
+    let ifd = sys_inotify_init1(0) as i32;
+    if ifd >= 0 {
+        let mut off = 0i64;
+        let mut b = [0u8; 8];
+        t.eq(b"ifd sendfile", sys_sendfile(out, ifd, None, 8), EINVAL);
+        t.eq(
+            b"ifd sendfile off",
+            sys_sendfile(out, ifd, Some(&mut off), 8),
+            ESPIPE,
+        );
+        t.eq(b"ifd pread", sys_pread64(ifd, &mut b, 0), ESPIPE);
+        close(ifd);
+    }
+
+    // pidfd: non-seekable (no LSEEK)
+    let pidfd = sys_pidfd_open(sys_getpid() as i32, 0) as i32;
+    if pidfd >= 0 {
+        t.eq(b"pidfd lseek", sys_lseek(pidfd, 0, SEEK_SET), ESPIPE);
+        t.eq(
+            b"pidfd sendfile zero",
+            sys_sendfile(out, pidfd, None, 0),
+            EINVAL,
+        );
+        close(pidfd);
+    }
+
+    // mqueue: seekable + positional (pread works), but no splice_read
+    let mq = sys_mq_open(c"/sf_mq_test", (O_RDWR | O_CREAT) as i32, 0o600, None) as i32;
+    if mq >= 0 {
+        let mut off = 0i64;
+        let mut b = [0u8; 64];
+        t.eq(b"mq sendfile", sys_sendfile(out, mq, None, 8), EINVAL);
+        t.eq(
+            b"mq sendfile off",
+            sys_sendfile(out, mq, Some(&mut off), 8),
+            EINVAL,
+        );
+        t.ok(b"mq pread", sys_pread64(mq, &mut b, 0) > 0, 0);
+        close(mq);
+        let _ = sys_mq_unlink(c"/sf_mq_test");
+    }
+
+    close(p[0]);
+    close(p[1]);
+    close(out);
     t.done();
 }

@@ -194,6 +194,22 @@ impl FileOps for EventfdFileOps {
         self
     }
 
+    fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
+        crate::fs::file::noop_llseek(file, offset, whence)
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_read(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_write(&self, _file: &File) -> bool {
+        false
+    }
+
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL | crate::fs::FMode::NOWAIT
     }

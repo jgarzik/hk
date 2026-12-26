@@ -151,6 +151,18 @@ impl FileOps for NsFileOps {
         self
     }
 
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_read(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_write(&self, _file: &File) -> bool {
+        false
+    }
+
     /// Linux ns_ioctl: NS_GET_USERNS and NS_GET_PARENT give a new
     /// O_CLOEXEC descriptor of the owning user namespace or the parent
     /// (pid and user namespaces only, else EINVAL); NS_GET_NSTYPE its

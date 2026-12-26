@@ -212,6 +212,9 @@ pub fn sys_splice(
         }
 
         let pos = read_user_offset(off_in)?;
+        if pos.is_some() && !in_file.f_mode().contains(crate::fs::FMode::PREAD) {
+            return Err(KernelError::InvalidArgument);
+        }
         verify_area(&in_file, pos, len)?;
         let flags = flags | if nb(&out_file) { SPLICE_F_NONBLOCK } else { 0 };
         let ret = do_splice_file_to_pipe(&in_file, pos, &out_pipe, len, flags);
@@ -226,6 +229,9 @@ pub fn sys_splice(
         }
 
         let pos = read_user_offset(off_out)?;
+        if pos.is_some() && !out_file.f_mode().contains(crate::fs::FMode::PWRITE) {
+            return Err(KernelError::InvalidArgument);
+        }
         // Linux do_splice: an O_APPEND output is EINVAL
         if out_file.get_flags() & crate::fs::file::flags::O_APPEND != 0 {
             return Err(KernelError::InvalidArgument);
@@ -377,6 +383,9 @@ fn do_splice_file_to_pipe(
     if len == 0 {
         return Ok(0);
     }
+    if !file.ops().can_splice_read(file) {
+        return Err(KernelError::InvalidArgument);
+    }
 
     // Read into the new page, not page cache pages: works for every
     // file (Linux copy_splice_read)
@@ -412,6 +421,9 @@ fn do_splice_pipe_to_file(
     len: usize,
     flags: u32,
 ) -> KernelResult<usize> {
+    if !file.ops().can_splice_write(file) {
+        return Err(KernelError::InvalidArgument);
+    }
     let nonblock = flags & SPLICE_F_NONBLOCK != 0;
 
     // Data, or EOF, decided under the lock the writes keep. The pipe
@@ -721,6 +733,9 @@ fn do_sendfile_to_file(
     out_file: &FileRef,
     count: usize,
 ) -> KernelResult<usize> {
+    if !in_file.ops().can_splice_read(in_file) {
+        return Err(KernelError::InvalidArgument);
+    }
     let mut buf = bounce_page()?;
     let mut transferred = 0;
 
