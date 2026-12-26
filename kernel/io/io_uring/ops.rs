@@ -605,23 +605,12 @@ pub fn issue_shutdown(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>
 
 // ASYNC_CANCEL (cancels real armed PollArms and TimeoutArms)
 
-/// The cancel flags (Linux io_async_cancel_prep). Requests are matched
-/// by user_data alone here: a match by file, opcode or any request is
-/// refused (BUGS.md, io_uring gaps).
+/// The cancel flags (Linux `io_async_cancel_prep`). Requests are matched
+/// by `user_data` alone here: `IORING_ASYNC_CANCEL_{FD,ANY,FD_FIXED,OP}`
+/// and unknown bits are refused with `EINVAL` (BUGS.md, io_uring gaps).
 fn cancel_flags(sqe: &IoUringSqe) -> KernelResult<()> {
-    const BY_KEY: u32 = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_USERDATA;
-    const VALID: u32 = BY_KEY
-        | IORING_ASYNC_CANCEL_FD
-        | IORING_ASYNC_CANCEL_ANY
-        | IORING_ASYNC_CANCEL_FD_FIXED
-        | IORING_ASYNC_CANCEL_OP;
-    let f = sqe.op_flags;
-    let any = f & IORING_ASYNC_CANCEL_ANY != 0;
-    if f & !VALID != 0
-        || (any && f & (IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_OP) != 0)
-        || (f & IORING_ASYNC_CANCEL_OP != 0 && sqe.len >= u32::from(IORING_OP_LAST))
-        || f & !BY_KEY != 0
-    {
+    const SUPPORTED: u32 = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_USERDATA;
+    if sqe.op_flags & !SUPPORTED != 0 {
         return Err(KernelError::InvalidArgument);
     }
     Ok(())

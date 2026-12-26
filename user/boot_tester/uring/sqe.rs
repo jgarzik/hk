@@ -210,12 +210,16 @@ fn select(t: &mut T, r: &mut Ring, fd: i32) {
     s.user_data = 51;
     r.push(s);
     r.push(IoUringSqe::new(IORING_OP_NOP, -1, 52));
-    t.eq(b"bufsel batch submit", r.enter(2, 2, IORING_ENTER_GETEVENTS), 2);
+    t.eq(
+        b"bufsel batch submit",
+        r.enter(2, 2, hk_syscall::IORING_ENTER_GETEVENTS),
+        2,
+    );
     let c1 = r.pop();
     let c2 = r.pop();
     t.ok(
         b"bufsel batch cqes",
-        c1.is_some_and(|c| c.user_data == 51 && c.res == ENOBUFS)
+        c1.is_some_and(|c| c.user_data == 51 && i64::from(c.res) == ENOBUFS)
             && c2.is_some_and(|c| c.user_data == 52 && c.res == 0),
         0,
     );
@@ -230,14 +234,18 @@ fn select(t: &mut T, r: &mut Ring, fd: i32) {
     r.push(n1);
     r.push(s);
     r.push(n2);
-    t.eq(b"bufsel link submit", r.enter(3, 3, IORING_ENTER_GETEVENTS), 3);
+    t.eq(
+        b"bufsel link submit",
+        r.enter(3, 3, hk_syscall::IORING_ENTER_GETEVENTS),
+        3,
+    );
     let c1 = r.pop();
     let c2 = r.pop();
     let c3 = r.pop();
     t.ok(
         b"bufsel link cqes",
         c1.is_some_and(|c| c.user_data == 61 && c.res == 0)
-            && c2.is_some_and(|c| c.user_data == 62 && c.res == ENOBUFS)
+            && c2.is_some_and(|c| c.user_data == 62 && i64::from(c.res) == ENOBUFS)
             && c3.is_some_and(|c| c.user_data == 63 && c.res == ECANCELED),
         0,
     );
@@ -251,14 +259,14 @@ fn select(t: &mut T, r: &mut Ring, fd: i32) {
     r.push(n2);
     t.eq(
         b"bufsel hardlink submit",
-        r.enter(2, 2, IORING_ENTER_GETEVENTS),
+        r.enter(2, 2, hk_syscall::IORING_ENTER_GETEVENTS),
         2,
     );
     let c1 = r.pop();
     let c2 = r.pop();
     t.ok(
         b"bufsel hardlink cqes",
-        c1.is_some_and(|c| c.user_data == 71 && c.res == ENOBUFS)
+        c1.is_some_and(|c| c.user_data == 71 && i64::from(c.res) == ENOBUFS)
             && c2.is_some_and(|c| c.user_data == 72 && c.res == 0),
         0,
     );

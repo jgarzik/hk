@@ -30,6 +30,7 @@ use hk_syscall::{
 pub fn run_tests() {
     test_poll_pipe_readable();
     test_poll_hup_data();
+    test_poll_events_zero_hup_err();
     test_poll_timeout_zero();
     test_poll_bad_fd();
     test_poll_write_ready();
@@ -268,6 +269,44 @@ fn test_poll_write_ready() {
 
     sys_close(pipefd[0] as u64);
     sys_close(pipefd[1] as u64);
+}
+
+/// poll(events = 0) ignores POLLIN/POLLOUT but still reports POLLHUP/POLLERR
+/// (Linux do_pollfd: filter = events | POLLERR | POLLHUP).
+fn test_poll_events_zero_hup_err() {
+    let mut t = crate::harness::T::new(b"POLL_EVENTS_ZERO_HUP_ERR");
+    let mut p = [0i32; 2];
+    t.eq(b"pipe1", sys_pipe2(&mut p, 0), 0);
+    // Write data: events=0 must not trigger POLLIN
+    t.eq(b"write", sys_write(p[1] as u64, b"x"), 1);
+    let mut fds = [PollFd::new(p[0], 0)];
+    t.eq(b"read open no event", sys_poll(&mut fds, 0), 0);
+    t.eq(b"read open revents", i64::from(fds[0].revents), 0);
+    // Close write end: events=0 must report POLLHUP (without POLLIN)
+    sys_close(p[1] as u64);
+    t.eq(b"read hup", sys_poll(&mut fds, 0), 1);
+    t.eq(
+        b"read hup revents",
+        i64::from(fds[0].revents),
+        i64::from(hk_syscall::POLLHUP),
+    );
+    sys_close(p[0] as u64);
+
+    // Write end: events=0 ignores POLLOUT while reader is open, reports POLLERR when reader closes
+    let mut p2 = [0i32; 2];
+    t.eq(b"pipe2", sys_pipe2(&mut p2, 0), 0);
+    let mut wfds = [PollFd::new(p2[1], 0)];
+    t.eq(b"write open no event", sys_poll(&mut wfds, 0), 0);
+    t.eq(b"write open revents", i64::from(wfds[0].revents), 0);
+    sys_close(p2[0] as u64);
+    t.eq(b"write err", sys_poll(&mut wfds, 0), 1);
+    t.eq(
+        b"write err revents",
+        i64::from(wfds[0].revents),
+        i64::from(hk_syscall::POLLERR),
+    );
+    sys_close(p2[1] as u64);
+    t.done();
 }
 
 /// Test select() with a readable pipe
