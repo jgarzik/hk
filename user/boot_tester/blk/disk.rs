@@ -92,6 +92,7 @@ pub fn run_tests() {
     rrpart(&d);
     vfat(&d);
     swap(&d.p2);
+    swap_badpages(&d.p2);
     cache(&d.p3);
     mmap_clean(&d.p3);
 }
@@ -784,6 +785,23 @@ fn vfat_swapfile() {
             got[i] = sys_swapoff(path) * 100;
         }
     }
+    // A regular file whose header lists a bad page is no swap area
+    // (Linux read_swap_header)
+    let fd = sys_open(path, O_RDWR, 0) as i32;
+    let mut hdr = [0u8; 4096];
+    hdr[1024..1028].copy_from_slice(&1u32.to_ne_bytes());
+    hdr[1028..1032].copy_from_slice(&255u32.to_ne_bytes());
+    hdr[1032..1036].copy_from_slice(&1u32.to_ne_bytes());
+    hdr[BADPAGES..BADPAGES + 4].copy_from_slice(&7u32.to_ne_bytes());
+    hdr[4086..].copy_from_slice(b"SWAPSPACE2");
+    let w = sys_pwrite64(fd, &hdr, 0);
+    sys_fsync(fd);
+    sys_close(fd as u64);
+    let bad = sys_swapon(path, 0);
+    if bad == 0 {
+        sys_swapoff(path);
+    }
+    verdict(b"VFAT_SWAPFILE_BADPAGES", w == 4096 && bad == EINVAL, bad);
     sys_unlink(path);
     verdict(
         b"VFAT_SWAPFILE",
@@ -989,6 +1007,56 @@ fn vfat_unlink_open() {
         b"VFAT_UNLINK_OPEN",
         w == 16384 && un == 0 && wv == 16384 && n == 16384 && kept && st.st_nlink == 0,
         n,
+    );
+}
+
+/// Offset of info.badpages[] in a swap header page (union swap_header)
+const BADPAGES: usize = 1536;
+
+/// SwapTotal of /proc/meminfo in kB while vda2, its header's bad-page
+/// list set to `bad`, is a swap area; else swapon's error. The header
+/// is put back.
+fn swap_with_bad(path: &CStr, nr: u32, bad: &[u32]) -> i64 {
+    let fd = sys_open(path, O_RDWR, 0) as i32;
+    let mut hdr = [0u8; 4096];
+    if sys_pread64(fd, &mut hdr, 0) != 4096 {
+        sys_close(fd as u64);
+        return -1000;
+    }
+    let mut new = hdr;
+    new[1032..1036].copy_from_slice(&nr.to_ne_bytes());
+    for (i, b) in bad.iter().enumerate() {
+        new[BADPAGES + 4 * i..BADPAGES + 4 * i + 4].copy_from_slice(&b.to_ne_bytes());
+    }
+    sys_pwrite64(fd, &new, 0);
+    sys_fsync(fd);
+    let on = sys_swapon(path, 0);
+    let total = crate::helpers::proc_kb(c"/proc/meminfo", b"SwapTotal:");
+    if on == 0 {
+        sys_swapoff(path);
+    }
+    sys_pwrite64(fd, &hdr, 0);
+    sys_fsync(fd);
+    sys_close(fd as u64);
+    if on == 0 { total } else { on }
+}
+
+/// A swap device's bad pages are not swap space (Linux setup_swap_map:
+/// each listed slot is unusable and not counted); a list longer than
+/// the header page holds, or naming the header page or a page past the
+/// area, is EINVAL
+fn swap_badpages(p2: &BlkDev) {
+    let path = p2.path();
+    let base = crate::helpers::proc_kb(c"/proc/meminfo", b"SwapTotal:");
+    let whole = swap_with_bad(&path, 0, &[]);
+    let two = swap_with_bad(&path, 2, &[3, 9]);
+    let many = swap_with_bad(&path, 638, &[]);
+    let zero = swap_with_bad(&path, 1, &[0]);
+    let past = swap_with_bad(&path, 1, &[0x7fff_ffff]);
+    verdict(
+        b"SWAP_BADPAGES",
+        whole > base && two == whole - 8 && many == EINVAL && zero == EINVAL && past == EINVAL,
+        whole - two,
     );
 }
 

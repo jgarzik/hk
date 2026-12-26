@@ -1579,12 +1579,6 @@ layout (file splits and moves), C6 redesign.
   until the area is unused, rescheduling between passes; the bound also
   hides any leaked swap count, which would then be an interruptible
   hang.
-- **mm: swapon ignores the header's bad-page list** (C1). `parse_header`
-  (`mm/reclaim/swap/swapfile.rs`) checks magic, version and last page;
-  nothing reads `nr_badpages`. Linux read_swap_header returns EINVAL for
-  a regular file that lists bad pages and for a count above
-  MAX_SWAP_BADPAGES, and setup_swap_map marks each listed slot of a
-  device unusable. Do both, in `parse_header` and `SwapMap::new`.
 - **mm: vm.dirty_writeback_centisecs 0 runs the flusher every tick**
   (C1). `interval` (`mm/cache/writeback.rs`) clamps 0 to one centisecond
   and `wb_workfn` re-arms while younger dirty data remains. Linux takes
