@@ -711,8 +711,8 @@ pub fn backtrace(sp: u64, mut fp: u64) {
             }
         }
         let rec = crate::util::addr::kstack::<[u64; 2]>(fp);
-        // SAFETY: a frame record within a kernel stack (checked above),
-        // mapped memory; the panic path's best effort
+        // SAFETY: a frame record within a kernel stack and aligned
+        // (checked above), mapped memory; the panic path's best effort
         let [prev, ret] = unsafe { rec.read() };
         if ret == 0 {
             break;
@@ -726,9 +726,15 @@ pub fn backtrace(sp: u64, mut fp: u64) {
     }
 }
 
-/// The 16-byte frame record at `fp` lies on `stack`
+/// `fp` can be read as a frame record: its 16 bytes lie on `stack`,
+/// at an address aligned for them. RBP is a frame pointer only if the
+/// code that set it kept one: any other value ends the walk (arm64's
+/// unwinder refuses an unaligned one the same way).
 fn frame_in(stack: &core::ops::Range<u64>, fp: u64) -> bool {
-    fp != 0 && stack.start <= fp && fp.saturating_add(16) <= stack.end
+    fp != 0
+        && fp.is_multiple_of(core::mem::align_of::<u64>() as u64)
+        && stack.start <= fp
+        && fp.saturating_add(16) <= stack.end
 }
 
 /// The kernel stack `sp` is on: a `vmstack` stack's bounds, else (a
@@ -904,4 +910,23 @@ fn handle_irq(irq: u64) {
 
     // Send End of Interrupt
     pic::send_eoi(irq);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame_in;
+
+    #[test]
+    fn unaligned_frame_pointer_ends_the_walk() {
+        let stack = 0x1000..0x2000;
+        assert!(frame_in(&stack, 0x1000));
+        assert!(frame_in(&stack, 0x1ff0));
+        // Not a frame pointer: a register the code used for data
+        for fp in [0x1001, 0x1004, 0x1ff7] {
+            assert!(!frame_in(&stack, fp), "{fp:#x}");
+        }
+        assert!(!frame_in(&stack, 0));
+        assert!(!frame_in(&stack, 0x1ff8));
+        assert!(!frame_in(&stack, 0x2000));
+    }
 }

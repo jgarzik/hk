@@ -1645,11 +1645,6 @@ layout (file splits and moves), C6 redesign.
   counts its polls of the gate and rejects a run with too few, and the
   caller tries again. `tsc::after_ms` multiplies unchecked and its
   users compare without wrap.
-- **x86: the backtrace reads a frame record at an unaligned address**
-  (C1). `frame_in` (`arch/x86_64/interrupts.rs`) checks the stack's
-  bounds only; with a corrupt or non-frame `rbp` the aligned read of
-  two words is undefined. Linux's frame-pointer unwinders stop at a
-  misaligned frame pointer.
 - **task: a process whose leader is a zombie stops anchoring its
   group** (C1). `orphaned_in` (`task/pgrp.rs`) skips every zombie
   member; Linux will_become_orphaned_pgrp skips one only if its thread
