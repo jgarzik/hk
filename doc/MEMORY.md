@@ -335,13 +335,18 @@ and the reference rules are in `doc/LOCKING.md` (Address Spaces).
   10; arm64: VALID clear, software bit 58), so every access faults
   (SIGSEGV with SEGV_ACCERR, from the VMA), but it keeps its frame and
   frame reference: fork shares it copy-on-write, munmap/exit free it,
-  the rmap finds it, remote access (ptrace, process_vm_*) is refused
-  (by the VMA, and the entry does not translate), mincore reports it
-  resident, and a later mprotect restores
-  access with the data intact. A 2MB page partly inside the range, or
-  made PROT_NONE, is split first, before anything changes (ENOMEM
-  leaves the mapping as it was). A private page becomes writable only
-  if no one else maps it (else at its write fault, copied).
+  the rmap finds it, remote access without force (process_vm_*) is
+  refused (by the VMA, and the entry does not translate), mincore
+  reports it resident, and a later mprotect restores access with the
+  data intact. A forced remote access (ptrace PEEK/POKE; Linux
+  FOLL_FORCE) reads and writes the frame of a protnone entry, and
+  faults a page that is not there yet in with the VMA's protection: a
+  4KB protnone entry, never a 2MB page (a VMA with no access is not
+  THP-eligible for a fault), so the task's own access still faults.
+  A 2MB page partly inside the range, or made PROT_NONE, is split
+  first, before anything changes (ENOMEM leaves the mapping as it
+  was). A private page becomes writable only if no one else maps it
+  (else at its write fault, copied).
 - **Range arguments (Linux semantics, errno for errno).** madvise,
   mlock/munlock, mprotect and msync walk the VMAs of their range in
   turn: a VMA that refuses the operation stops it with its error, the
