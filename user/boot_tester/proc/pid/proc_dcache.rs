@@ -6,6 +6,8 @@
 //! - PROC_OPEN_REAPED: files opened before a process is reaped stay its
 //!   own (Linux proc_inode->pid): its status and stat then read ESRCH,
 //!   its directory lists ENOENT
+//! - PROC_NUM_NAMES: a pid, tid or fd is named by its plain decimal
+//!   number only (Linux name_to_int): a sign or a leading zero is ENOENT
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, print, print_num, println};
@@ -30,6 +32,44 @@ pub fn run_tests() {
     report_r(b"DCACHE_UMOUNT_FREED", umount_freed());
     report_r(b"PROC_FLUSH_DETACH", flush_detach());
     report_r(b"PROC_RCU_CACHED", rcu_cached());
+    report_r(b"PROC_NUM_NAMES", num_names());
+}
+
+/// lstat of `dir` + `pre` + `n` + `rest`
+fn lstat_num(dir: &[u8], pre: &[u8], n: i64, rest: &[u8]) -> i64 {
+    let p = Path::<128>::new().with(dir).with(pre).with(n).with(rest);
+    let mut st = Stat::default();
+    hk_syscall::sys_lstat(&p, &mut st)
+}
+
+/// What is checked, the directory, the number and what follows it
+type NumName = (&'static [u8], &'static [u8], i64, &'static [u8]);
+
+/// The numeric names of /proc: the task directories, a task's threads
+/// and its descriptors
+fn num_names() -> R {
+    let pid = hk_syscall::sys_getpid();
+    let tid = hk_syscall::sys_gettid();
+    let dirs: [NumName; 5] = [
+        (b"pid", b"/proc/", pid, b""),
+        (b"pid file", b"/proc/", pid, b"/status"),
+        (b"tid", b"/proc/self/task/", tid, b""),
+        (b"fd", b"/proc/self/fd/", 0, b""),
+        (b"fdinfo", b"/proc/self/fdinfo/", 0, b""),
+    ];
+    for (what, dir, n, rest) in dirs {
+        check(what, lstat_num(dir, b"", n, rest) == 0, n)?;
+        for pre in [&b"+"[..], b"0", b"00", b"-", b" "] {
+            let r = lstat_num(dir, pre, n, rest);
+            check(what, r == ENOENT, r)?;
+        }
+    }
+    // Past 32 bits: no number wraps into a live one
+    let wrap = (1i64 << 32) + pid;
+    let r = lstat_num(b"/proc/", b"", wrap, b"");
+    check(b"pid wraps", r == ENOENT, r)?;
+    let r = lstat_num(b"/proc/self/fd/", b"", 1i64 << 32, b"");
+    check(b"fd wraps", r == ENOENT, r)
 }
 
 /// openat2 from `dfd` with `flags` and `resolve`

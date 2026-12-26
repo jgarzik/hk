@@ -1147,6 +1147,14 @@ fn proc_fd_permission(
     }
 }
 
+/// The descriptor an entry of /proc/<pid>/fd or fdinfo names (Linux
+/// proc_lookupfd_common: name_to_int)
+fn fd_of(name: &[u8]) -> Result<i32, KernelError> {
+    crate::fs::name::name_to_int(name)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or(KernelError::NotFound)
+}
+
 struct PidFdDirIops;
 
 impl InodeOps for PidFdDirIops {
@@ -1167,16 +1175,12 @@ impl InodeOps for PidFdDirIops {
     }
 
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let p = dir
             .data::<ProcfsInodeData>()
             .and_then(ProcfsInodeData::pid_ref)
             .ok_or(KernelError::Io)?;
         let t = p.task().ok_or(KernelError::NotFound)?;
-        let fd: i32 = name.parse().map_err(|_| KernelError::NotFound)?;
-        if fd < 0 {
-            return Err(KernelError::NotFound);
-        }
+        let fd = fd_of(name)?;
         let file = task_files(&t)
             .and_then(|f| f.lock().get(crate::task::Fd::from_raw(fd)))
             .ok_or(KernelError::NotFound)?;
@@ -1304,16 +1308,12 @@ impl InodeOps for PidFdinfoDirIops {
     }
 
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let p = dir
             .data::<ProcfsInodeData>()
             .and_then(ProcfsInodeData::pid_ref)
             .ok_or(KernelError::Io)?;
         let t = p.task().ok_or(KernelError::NotFound)?;
-        let fd: i32 = name.parse().map_err(|_| KernelError::NotFound)?;
-        if fd < 0 {
-            return Err(KernelError::NotFound);
-        }
+        let fd = fd_of(name)?;
         let fd_exists =
             task_files(&t).is_some_and(|f| f.lock().get(crate::task::Fd::from_raw(fd)).is_some());
         if !fd_exists {
@@ -1496,13 +1496,12 @@ struct PidTaskDirIops;
 
 impl InodeOps for PidTaskDirIops {
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let p = dir
             .data::<ProcfsInodeData>()
             .and_then(ProcfsInodeData::pid_ref)
             .ok_or(KernelError::Io)?;
         let t = p.task().ok_or(KernelError::NotFound)?;
-        let nr: u32 = name.parse().map_err(|_| KernelError::NotFound)?;
+        let nr = crate::fs::name::name_to_int(name).ok_or(KernelError::NotFound)?;
         let ns = opts::pid_ns(dir);
         let tp = ProcPid(crate::task::pid::find_pid(&ns, nr).ok_or(KernelError::NotFound)?);
         let thread = tp.task().ok_or(KernelError::NotFound)?;

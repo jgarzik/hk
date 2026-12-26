@@ -557,9 +557,7 @@ impl InodeOps for PdeDirIops {
             }
             // Look up a live task by its number in the mount's PID namespace
             // (Linux `proc_pid_lookup`); `hidepid=invisible` hides other users' tasks.
-            if let Some(p) = name
-                .parse::<u32>()
-                .ok()
+            if let Some(p) = crate::fs::name::name_to_int(name.as_bytes())
                 .and_then(|nr| crate::task::pid::find_pid(&opts::pid_ns(dir), nr))
                 .map(ProcPid)
                 && let Some(t) = p.task()

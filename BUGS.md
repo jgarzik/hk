@@ -1238,12 +1238,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: /proc numeric names accept "+1" and "01"** (C1). The /proc/<pid>
-  lookup (`PdeDirIops::lookup`, `fs/filesystems/proc/pde.rs`) and the
-  task, fd and fdinfo lookups (`fs/filesystems/proc/pid.rs`) use
-  `str::parse`, which takes a leading sign and leading zeros; Linux
-  name_to_int rejects them (ENOENT). `name_to_int` in `fs/name.rs` is
-  `#[cfg(test)]`: use it in production; add a boot_tester case.
 - **fs: utimensat with a NULL path differs from Linux** (C1).
   `do_utimes` (`fs/perm.rs`): a NULL pathname with AT_FDCWD is EINVAL
   (Linux reaches getname: EFAULT), and with a real fd it accepts
