@@ -717,16 +717,13 @@ fn user(file: &crate::fs::File) -> Result<&KmsgUser, KernelError> {
         .ok_or(KernelError::BadFd)
 }
 
-/// The record of a /dev/kmsg write: an optional "<N>" prefix gives the
-/// facility and level; one trailing newline goes
-fn devkmsg_emit(buf: &[u8]) {
+/// The facility, the level and the text of a /dev/kmsg write: a "<N>"
+/// prefix gives the first two (Linux devkmsg_write: simple_strtoul,
+/// base 10, then '>'; no digit reads as 0)
+fn devkmsg_prefix(buf: &[u8]) -> (u16, u16, &[u8]) {
     let (mut fac, mut level, mut text) = (u16::from(LOG_USER), u16::from(DEFAULT_LEVEL), buf);
     if let [b'<', rest @ ..] = buf
-        && let Some(end) = rest.iter().position(|&c| c == b'>')
-        && end > 0
-        && let Some(n) = core::str::from_utf8(&rest[..end])
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
+        && let (n, [b'>', after @ ..]) = crate::util::kstrtox::simple_strtoull(rest, 10)
     {
         // Linux LOG_LEVEL / LOG_FACILITY (LOG_FACMASK 0x3f8): the
         // facility is 0..127, and 0 (the kernel) becomes LOG_USER
@@ -735,8 +732,14 @@ fn devkmsg_emit(buf: &[u8]) {
         if fac == 0 {
             fac = u16::from(LOG_USER);
         }
-        text = &rest[end + 1..];
+        text = after;
     }
+    (fac, level, text)
+}
+
+/// The record of a /dev/kmsg write; one trailing newline goes
+fn devkmsg_emit(buf: &[u8]) {
+    let (fac, level, text) = devkmsg_prefix(buf);
     let text = text.strip_suffix(b"\n").unwrap_or(text);
     emit(fac << 3 | level, text);
 }
@@ -1037,6 +1040,21 @@ fn syslog_read_len(
 mod tests {
     use super::*;
     use alloc::boxed::Box;
+
+    /// A /dev/kmsg prefix as Linux's simple_strtoul reads it
+    #[test]
+    fn devkmsg_prefixes() {
+        let (user, dfl) = (u16::from(LOG_USER), u16::from(DEFAULT_LEVEL));
+        assert_eq!(devkmsg_prefix(b"hi"), (user, dfl, &b"hi"[..]));
+        assert_eq!(devkmsg_prefix(b"<3>hi"), (user, 3, &b"hi"[..]));
+        assert_eq!(devkmsg_prefix(b"<30>hi"), (3, 6, &b"hi"[..]));
+        // No digit is 0: the kernel facility becomes LOG_USER, level 0
+        assert_eq!(devkmsg_prefix(b"<>hi"), (user, 0, &b"hi"[..]));
+        // A sign, a space or anything else before '>' is no prefix
+        for s in [&b"<+3>hi"[..], b"<3 >hi", b"<3", b"<x>hi", b"< 3>hi"] {
+            assert_eq!(devkmsg_prefix(s), (user, dfl, s));
+        }
+    }
 
     fn texts(b: &LogBuf) -> Vec<Vec<u8>> {
         let (mut s, mut i) = (b.first_seq(), b.first_idx());

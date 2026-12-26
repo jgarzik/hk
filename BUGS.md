@@ -1529,6 +1529,24 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
+- **cgroup: `io.max` takes writes Linux refuses** (C1). `io_max_write`
+  (`cgroup/io.rs`) ignores a key it does not know and a word with no
+  `=`, takes a limit of 0 as "max", and reads every line of a write as
+  a device. Linux tg_set_limit (block/blk-throttle.c) reads one device
+  per write and fails EINVAL for an unknown key or a word with no `=`,
+  ERANGE for a limit of 0. Parse as tg_set_limit does.
+- **ns: `uid_map` and `gid_map` skip blank lines** (C1). `parse_id_map`
+  (`ns/user.rs`) passes over an empty line. Linux map_write fails
+  EINVAL for one (map_parse_u32 of nothing); only the newline that ends
+  the last line is free. Split at `\n` as map_write does and parse
+  every line.
+- **proc: a number write longer than its buffer is refused** (C1).
+  `copy_text_write` (`fs/filesystems/proc/pid.rs`) fails EINVAL for a
+  write of no bytes or of more than its limit, before `write_fail_nth`,
+  `write_loginuid` and `write_oom_score_adj` parse. Linux
+  kstrtouint_from_user and oom_score_adj_write copy at most the
+  buffer's size less one and parse that, so a long write is judged by
+  its first bytes. Copy as kstrto*_from_user does.
 - **keys: a new key gives its owner every right** (C1).
   `KEY_DEFAULT_PERM` and `KEYRING_DEFAULT_PERM` (`keys/key.rs`) hold
   KEY_USR_ALL, for the keys `sys_add_key` makes and for the thread,
@@ -1602,12 +1620,15 @@ layout (file splits and moves), C6 redesign.
   the scan. One definition for both sides must live in `hk-abi`
   (re-exported by `hk_mod` as `pod` is): move the four functions there
   and convert the drivers.
-- **tree-wide: user-written numbers are parsed with `str::parse`** (C3).
-  `util/kstrtox.rs` implements kstrto*, but `cgroup/cgroupfs.rs`,
-  `cgroup/cpu.rs`, `cgroup/io.rs`, autofs,
-  `fs/filesystems/proc/opts.rs`, `ns/user.rs` and `base/bus.rs` use
-  `str::parse`, which differs on prefixes and signs; `kstrtobool` lives
-  in `fs/filesystems/debugfs.rs`. Use the call Linux uses at each site.
+- **modules: user-written numbers are parsed with `str::parse`** (C3).
+  The kernel parses them with `util/kstrtox.rs`, which a module cannot
+  reach: `modules/fs/vfat/lib.rs` (mount options), `modules/hk_mod/lib.rs`
+  (`modparam_get`), `modules/scsi/scsi/lib.rs` and
+  `modules/scsi/scsi/sysfs.rs` (sysfs stores) and
+  `modules/usb/core/lib.rs` use `str::parse` and `from_str_radix`,
+  which differ from Linux on prefixes and signs. One definition for
+  both sides must live in `hk-abi` (re-exported by `hk_mod` as `pod`
+  is): move kstrtox there and use the call Linux uses at each site.
 - **tree-wide: monotonic millisecond getters are copied** (C3).
   `time::current_ticks` returns milliseconds and `net::now_ms` is the
   same value; `net/inet6/icmpv6.rs` and `net/inet6/ndisc.rs` open-code

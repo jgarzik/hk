@@ -29,6 +29,7 @@
 use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
+use crate::util::kstrtox::kstrtouint;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::LazyLock;
@@ -215,15 +216,15 @@ fn parse_id_map(text: &str) -> Result<Vec<UidGidExtent>, KernelError> {
         let mut parts = line.split_ascii_whitespace();
         let first: u32 = parts
             .next()
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| kstrtouint(s.as_bytes(), 10).ok())
             .ok_or(KernelError::InvalidArgument)?;
         let lower_first: u32 = parts
             .next()
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| kstrtouint(s.as_bytes(), 10).ok())
             .ok_or(KernelError::InvalidArgument)?;
         let count: u32 = parts
             .next()
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| kstrtouint(s.as_bytes(), 10).ok())
             .ok_or(KernelError::InvalidArgument)?;
         if parts.next().is_some() || count == 0 {
             return Err(KernelError::InvalidArgument);

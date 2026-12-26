@@ -39,6 +39,7 @@ use crate::mm::alloc::memblock::MEMBLOCK;
 use crate::sync::IrqSpinlock;
 use crate::util::error::KernelError;
 use crate::util::kmem::KVec;
+use crate::util::kstrtox::simple_strtoull;
 use crate::util::ratelimit::{DEFAULT_RATELIMIT_BURST, DEFAULT_RATELIMIT_INTERVAL, RatelimitState};
 use alloc::vec::Vec;
 
@@ -345,17 +346,21 @@ impl Params {
     /// `[<slabs>][,<areas>][,force|noforce]`
     fn parse(arg: &str) -> Self {
         let mut p = Self::default();
-        let mut words = arg.split(',').peekable();
+        let mut s = arg.as_bytes();
+        // Each number as Linux reads it: simple_strtoul, base 0, where
+        // a digit starts it; then a comma is passed
         for n in [&mut p.slots, &mut p.areas] {
-            if let Some(v) = words.peek().and_then(|w| w.parse().ok()) {
-                *n = v;
-                words.next();
+            if s.first().is_some_and(u8::is_ascii_digit) {
+                let (v, rest) = simple_strtoull(s, 0);
+                *n = v as usize;
+                s = rest;
             }
+            s = s.strip_prefix(b",").unwrap_or(s);
         }
-        match words.next() {
-            Some("force") => p.force = true,
-            Some("noforce") => p.noforce = true,
-            _ => {}
+        if s.starts_with(b"force") {
+            p.force = true;
+        } else if s.starts_with(b"noforce") {
+            p.noforce = true;
         }
         p
     }
@@ -796,6 +801,10 @@ mod tests {
         assert_eq!(Params::parse("1024,2,force"), p(1024, 2, true, false));
         assert_eq!(Params::parse("1024,force"), p(1024, 0, true, false));
         assert_eq!(Params::parse(""), p(0, 0, false, false));
+        // Base 0, and a number ends at its last digit
+        assert_eq!(Params::parse("0x400,010"), p(1024, 8, false, false));
+        assert_eq!(Params::parse(",4,noforce"), p(0, 4, false, true));
+        assert_eq!(Params::parse("1024x,force"), p(1024, 0, false, false));
         assert_eq!(p(0, 0, false, false).nr_slots() * SLOT, 64 << 20);
         assert_eq!(p(1, 0, false, false).nr_slots(), MIN_SLOTS);
         assert_eq!(p(1000, 0, false, false).nr_slots(), 1024);

@@ -21,6 +21,8 @@ use crate::sync::Mutex as SleepMutex;
 use crate::sync::Spinlock;
 use crate::util::kalloc::{try_arc, try_arc_str};
 use crate::util::klist::{Klist, KlistIter};
+use crate::util::kstrtox::sscanf_uint;
+use crate::util::string::until_nul;
 
 static BUS_DIR: Once<Arc<KNode>> = Once::new();
 static SYSTEM_DIR: Once<Arc<KNode>> = Once::new();
@@ -52,28 +54,17 @@ pub trait BusOps: Send + Sync {
     fn drv_attrs(&self, _drv: &Arc<Driver>, _dir: &Arc<KNode>) {}
 }
 
-/// Hex numbers of a sysfs write, as sscanf("%x %x ...") reads them:
-/// at most `max`, stopping at the first that does not parse
+/// Hex numbers of a sysfs write, as Linux sscanf("%x %x ...") reads
+/// them: at most `max`, stopping at the first field that starts with
+/// no hex digit; each is narrowed to 32 bits
 pub fn hex_fields(data: &[u8], max: usize) -> Vec<u32> {
     let mut out = Vec::new();
-    for w in data
-        .split(|c| c.is_ascii_whitespace())
-        .filter(|w| !w.is_empty())
+    let mut s = until_nul(data);
+    while out.len() < max
+        && let Some((v, rest)) = sscanf_uint(s, 16)
     {
-        if out.len() == max {
-            break;
-        }
-        let w = w
-            .strip_prefix(b"0x")
-            .or_else(|| w.strip_prefix(b"0X"))
-            .unwrap_or(w);
-        let Ok(t) = core::str::from_utf8(w) else {
-            break;
-        };
-        let Ok(v) = u32::from_str_radix(t, 16) else {
-            break;
-        };
-        out.push(v);
+        out.push(v as u32);
+        s = rest;
     }
     out
 }
@@ -359,5 +350,24 @@ impl BusType {
     /// Linux bus_find_device_by_name
     pub fn find_device(&self, name: &[u8]) -> Option<Arc<Device>> {
         self.devices.find(|d| d.name().as_bytes() == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hex_fields;
+
+    /// As Linux sscanf("%x %x ..."): a 0x prefix, a number ends at the
+    /// first byte that is no hex digit and the scan at the first field
+    /// with none, no sign, wrapping to 32 bits
+    #[test]
+    fn hex_fields_as_sscanf() {
+        assert_eq!(hex_fields(b"1af4 0x1000\n", 7), [0x1af4, 0x1000]);
+        assert_eq!(hex_fields(b"  1 2 3", 2), [1, 2]);
+        assert_eq!(hex_fields(b"12zz 5", 7), [0x12]);
+        assert_eq!(hex_fields(b"1ffffffff 2", 7), [0xffff_ffff, 2]);
+        assert_eq!(hex_fields(b"+10", 7), []);
+        assert_eq!(hex_fields(b"1 -2", 7), [1]);
+        assert_eq!(hex_fields(b"", 7), []);
     }
 }
