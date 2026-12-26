@@ -1469,13 +1469,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: O_TRUNC truncates before the open can fail** (C1). `filp_open`
-  (`fs/open.rs`) runs `notify_change` to size 0 before the `File` is
-  allocated and before `dentry_open_in_place` calls ->open and checks
-  O_DIRECT, so an open that then fails has emptied the file. Linux
-  do_open calls vfs_open, then handle_truncate. Truncate after
-  `dentry_open_in_place` succeeds, still under write access; release the
-  file if the truncate fails.
 - **fs: a filesystem mounted again on its own root stacks** (C1).
   `attach` (`fs/mount/tree.rs`) checks `check_mnt` only before `graft`.
   Linux do_add_mount returns EBUSY when the new mount's superblock is

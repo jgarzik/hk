@@ -510,7 +510,8 @@ fn dentry_open_in_place(file: &mut File) -> Result<(), KernelError> {
 }
 
 /// Open `path` (relative to `start`) as a new file (Linux do_filp_open):
-/// resolve or create the target, may_open, O_TRUNC, then the file object
+/// resolve or create the target, may_open, the file object and its
+/// ->open, then O_TRUNC
 fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, KernelError> {
     let flags = op.flags;
     if flags & O_PATH != 0 {
@@ -562,30 +563,6 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
         None
     };
 
-    // O_TRUNC of an existing regular file (Linux handle_truncate -> do_truncate -> notify_change)
-    if flags & O_TRUNC != 0 && !created && inode.mode().is_file() {
-        let _lock = inode.lock();
-        let now = crate::time::TIMEKEEPER.current_time();
-        let kill = crate::task::with_current_cred(|c| dac::kill_bits(c, &inode));
-        // ATTR_MTIME | ATTR_CTIME, also for a file already empty; a
-        // refusal (a sealed memfd: EPERM, active swapfile: ETXTBSY) fails the open
-        let attr = super::inode::Iattr {
-            size: Some(0),
-            mtime: Some(now),
-            ctime: Some(now),
-            kill_suid: kill & dac::S_ISUID != 0,
-            kill_sgid: kill & dac::S_ISGID != 0,
-            kill_priv: true,
-            force: kill != 0,
-            open: true,
-            ..Default::default()
-        };
-        match super::inode::notify_change(&inode, &attr) {
-            Ok(()) | Err(KernelError::OperationNotSupported) => {}
-            Err(e) => return Err(e),
-        }
-    }
-
     // Get the file operations from inode->i_fop (with cdev lookup for chrdev,
     // matching Linux chrdev_open)
     let mut mod_ref: Option<crate::module::ModuleRef> = None;
@@ -606,17 +583,57 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
         inode.i_fop()
     };
 
-    File::try_alloc_with(dentry, Some(path.mnt.clone()), flags, f_op, |file| {
+    // The file keeps the write access of an open for writing; an
+    // O_RDONLY | O_TRUNC open holds it here until the truncate is done
+    // (Linux do_open's own mnt_want_write, handle_truncate's
+    // get_write_access)
+    let (mut w, mut iw) = (w, iw);
+    let (fw, fiw) = if flags & O_ACCMODE != O_RDONLY {
+        (w.take(), iw.take())
+    } else {
+        (None, None)
+    };
+    let file = File::try_alloc_with(dentry, Some(path.mnt.clone()), flags, f_op, |file| {
         file.mod_ref = mod_ref;
         if let Some(cdev) = bound_cdev {
             cdev.prepare_file(file)?;
         }
-        if flags & O_ACCMODE != O_RDONLY {
-            file.write_access = w;
-            file.i_write = iw;
-        }
+        file.write_access = fw;
+        file.i_write = fiw;
         dentry_open_in_place(file)
-    })
+    })?;
+    // O_TRUNC of an existing regular file, once the open has succeeded
+    // (Linux do_open: vfs_open, then handle_truncate): an open that
+    // fails leaves the data; a truncate that fails releases the file
+    if flags & O_TRUNC != 0 && !created && inode.mode().is_file() {
+        handle_truncate(&inode)?;
+    }
+    Ok(file)
+}
+
+/// Linux handle_truncate -> do_truncate -> notify_change: an O_TRUNC
+/// open empties `inode` under its i_rwsem, with ATTR_MTIME | ATTR_CTIME
+/// also for a file already empty and ATTR_OPEN; a refusal (a sealed
+/// memfd: EPERM, an active swapfile: ETXTBSY) fails the open
+fn handle_truncate(inode: &super::inode::InodeRef) -> Result<(), KernelError> {
+    let _lock = inode.lock();
+    let now = crate::time::TIMEKEEPER.current_time();
+    let kill = crate::task::with_current_cred(|c| dac::kill_bits(c, inode));
+    let attr = super::inode::Iattr {
+        size: Some(0),
+        mtime: Some(now),
+        ctime: Some(now),
+        kill_suid: kill & dac::S_ISUID != 0,
+        kill_sgid: kill & dac::S_ISGID != 0,
+        kill_priv: true,
+        force: kill != 0,
+        open: true,
+        ..Default::default()
+    };
+    match super::inode::notify_change(inode, &attr) {
+        Ok(()) | Err(KernelError::OperationNotSupported) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Give init /dev/console as stdin, stdout and stderr (Linux
