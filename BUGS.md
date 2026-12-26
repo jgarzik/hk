@@ -1529,17 +1529,6 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
-- **task: the group's exit status is set after the io_uring cancel**
-  (C1). `exit_current` (`task/exit.rs`) calls
-  `io_uring::task_cancel` before `SignalStruct::thread_exiting`, which
-  is where the last thread makes its status the group's; Linux do_exit
-  runs synchronize_group_exit (quick_threads, under siglock) before
-  io_uring_files_cancel. `group_exiting` (`io/io_uring/tctx.rs`)
-  therefore tells the last thread by `SignalStruct::live`, and two
-  threads that exit at the same time as a group's last two can both
-  read 2: neither cancels its polls as a group exit does, and they stay
-  armed until the ring goes. Split `thread_exiting` as Linux does and
-  read the group state only.
 - **keys: possession is worked out per permission check, not by the
   lookup** (C1). `check_key_permission` (`keys/key.rs`) asks
   `keyring::possessed` about every key it checks. Linux carries

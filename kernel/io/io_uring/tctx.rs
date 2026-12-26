@@ -95,14 +95,12 @@ impl Scope {
 }
 
 /// Whether the current task's whole thread group exits (Linux
-/// SIGNAL_GROUP_EXIT, which do_exit's synchronize_group_exit sets for
-/// the last thread too, before io_uring_files_cancel). The group's
-/// status is set later here (`SignalStruct::thread_exiting`), so the
-/// last thread is told by the live count: itself only.
+/// io_task_group_exiting: SIGNAL_GROUP_EXIT, which the last thread's
+/// exit sets too before its requests are cancelled,
+/// `SignalStruct::sync_exit`)
 fn group_exiting() -> bool {
     use crate::signal::{GroupExit, get_task_signal_struct};
-    get_task_signal_struct(&current())
-        .is_none_or(|s| matches!(s.group_exit(), GroupExit::Exit(_)) || s.live() == 1)
+    get_task_signal_struct(&current()).is_none_or(|s| matches!(s.group_exit(), GroupExit::Exit(_)))
 }
 
 /// A task's io-wq and whether a cancel began (Linux tctx->io_wq,

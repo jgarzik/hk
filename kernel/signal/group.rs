@@ -89,9 +89,16 @@ pub struct SignalStruct {
     /// __wake_up_parent), under TASKLIST as Linux holds tasklist_lock
     pub wait_chldexit: crate::sync::waitqueue::WaitQueue,
     /// Threads not yet exiting (Linux signal->live): +1 at each
-    /// CLONE_THREAD, -1 when a thread starts its exit; the thread that
-    /// takes it to 0 is the group's last (group_dead)
+    /// CLONE_THREAD, -1 in a thread's exit once its signals are dealt
+    /// with (`thread_exiting`); the thread that takes it to 0 is the
+    /// group's last (group_dead)
     live: AtomicU32,
+    /// Threads that have not entered their exit (Linux
+    /// signal->quick_threads): +1 at each CLONE_THREAD, -1 first thing
+    /// in a thread's exit, under siglock as `shared`; the thread that
+    /// takes it to 0 with no group exit under way makes its status the
+    /// group's (`sync_exit`)
+    quick: crate::sync::InstanceCell<u32, SigHand>,
     /// CPU time (ns) of the group's threads already gone (Linux
     /// signal->utime, stime, sum_sched_runtime): added when one leaves
     /// the group, under TASKLIST's write lock; read under its read lock
@@ -322,6 +329,7 @@ impl SignalStruct {
             session: crate::sync::rcu::RcuLockedArc::none(),
             wait_chldexit: crate::sync::waitqueue::WaitQueue::new(),
             live: AtomicU32::new(1),
+            quick: crate::sync::InstanceCell::new(1),
             dead_times: crate::task::TableCell::new(crate::task::sched::cputime::TaskCputime::default()),
             child_times: crate::task::TableCell::new((0, 0)),
             cputimer: crate::time::cpu_timer::GroupCputimer::new(),
@@ -453,6 +461,7 @@ impl SignalStruct {
         self.threads.set_owner(table, g, new);
         self.shared.set_owner(g, new);
         self.jobctl.set_owner(g, new);
+        self.quick.set_owner(g, new);
         self.ignored_timers.set_owner(g, new);
     }
 
@@ -533,27 +542,40 @@ impl SignalStruct {
         self.live.load(Ordering::Acquire)
     }
 
-    /// A thread joins the group (CLONE_THREAD)
-    pub fn thread_added(&self) {
+    /// A thread joins the group (CLONE_THREAD), under its table's
+    /// siglock `g` (Linux copy_process: quick_threads++ and
+    /// atomic_inc(&signal->live) under siglock)
+    pub fn thread_added(&self, g: &SigGuard<'_>) {
+        *self.quick.borrow_mut(g) += 1;
         self.live.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// A thread starts its exit with wait status `code`; true if it was
-    /// the group's last live one (Linux do_exit: group_dead =
-    /// atomic_dec_and_test(&live)). The last one with no group exit
-    /// under way makes its status the group's (Linux
-    /// synchronize_group_exit, quick_threads): a fatal signal after
-    /// that starts nothing.
-    pub fn thread_exiting(&self, me: &Task, code: Option<i32>) -> bool {
-        let dead = self.live.fetch_sub(1, Ordering::AcqRel) == 1;
-        // Linux synchronize_group_exit: under siglock
-        if dead && let Some(c) = code {
-            let rcu = crate::sync::rcu::read_lock();
-            if let Some(g) = lock_task_sighand(me, &rcu) {
-                self.start_exit(&g, c, true);
-            }
+    /// Thread `me` enters its exit with wait status `code` (Linux
+    /// synchronize_group_exit, the first step of do_exit): under
+    /// siglock, the last one in with no group exit under way makes its
+    /// status the group's and ends a group stop, so everything after in
+    /// its exit sees the group exiting and a fatal signal starts
+    /// nothing.
+    pub fn sync_exit(&self, me: &Task, code: Option<i32>) {
+        let rcu = crate::sync::rcu::read_lock();
+        let Some(g) = lock_task_sighand(me, &rcu) else {
+            return;
+        };
+        let mut q = self.quick.borrow_mut(&g);
+        *q -= 1;
+        if *q == 0
+            && let Some(c) = code
+            && self.start_exit(&g, c, true)
+        {
+            stop::end_for_kill(&mut self.jobctl(&g));
         }
-        dead
+    }
+
+    /// A thread is past its exit's signal work; true if it was the
+    /// group's last live one (Linux do_exit: group_dead =
+    /// atomic_dec_and_test(&signal->live))
+    pub fn thread_exiting(&self) -> bool {
+        self.live.fetch_sub(1, Ordering::AcqRel) == 1
     }
 
     /// The group's exit state

@@ -1358,10 +1358,6 @@ pub fn install_fork_signal(
     f: ForkSignal,
     mut delay: ForkDelay,
 ) {
-    if f.joined {
-        // CLONE_THREAD: one more live thread
-        f.signal.thread_added();
-    }
     // The parent's siglock taken and dropped before the child's (one
     // table for a thread)
     let delayed = delay.take();
@@ -1373,6 +1369,10 @@ pub fn install_fork_signal(
         // thread shares its group's table (CLONE_THREAD needs
         // CLONE_SIGHAND), the list's owner
         let mut g = SigGuard::lock(&f.sighand);
+        if f.joined {
+            // CLONE_THREAD: one more live thread
+            f.signal.thread_added(&g);
+        }
         if !f.share_signal {
             f.signal.set_owner(table, &mut g, &f.sighand);
             // The multiprocess signals the fork recorded

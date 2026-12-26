@@ -832,6 +832,13 @@ pub fn exit_current(status: Option<i32>) -> ! {
     // take sleeping-context locks and may wake other tasks (futex CLEARTID,
     // robust futexes), which needs this CPU's rq lock.
     if tid != 0 {
+        // One fewer thread not exiting; the group's last makes its
+        // status the group's before anything else, so the steps below
+        // see a group that is exiting (Linux do_exit:
+        // synchronize_group_exit)
+        if let Some(s) = crate::signal::get_task_signal_struct(&current()) {
+            s.sync_exit(&current(), status);
+        }
         // A tracer that asked sees the exit first, the exit code its
         // message (Linux do_exit: ptrace_event(PTRACE_EVENT_EXIT))
         crate::task::ptrace::ptrace_event(
@@ -851,8 +858,8 @@ pub fn exit_current(status: Option<i32>) -> ! {
         // Exactly one thread, the one taking the group's live count to
         // zero, does the group-level exit work (Linux do_exit:
         // group_dead = atomic_dec_and_test(&signal->live))
-        group_dead = crate::signal::get_task_signal_struct(&current())
-            .is_none_or(|s| s.thread_exiting(&current(), status));
+        group_dead =
+            crate::signal::get_task_signal_struct(&current()).is_none_or(|s| s.thread_exiting());
 
         // Nothing reaps orphans or keeps userspace going without the
         // global init: its death is fatal, and loud (Linux do_exit:

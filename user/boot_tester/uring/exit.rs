@@ -31,15 +31,23 @@
 //!   the exit, and everything held back before it with it, ECANCELED
 //!   (Linux io_cancel_defer_files: list_cut_position). A Linux that
 //!   looks a file up only when the request runs has nothing to end
+//! - IO_URING_LAST_TWO_EXIT: a process's last two threads each arm a
+//!   poll of a pipe and exit at the same time. The one that enters its
+//!   exit last is the group's last and ends its poll as a group's exit
+//!   does (Linux do_exit: synchronize_group_exit before
+//!   io_uring_files_cancel), whichever it is; Linux up to 6.x has no
+//!   group case and leaves both
 
 use super::Ring;
 use super::wait::now_ms;
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, sleep_ms};
 use crate::thread::Thread;
+use core::sync::atomic::{AtomicU32, Ordering};
 use hk_syscall::{
     IORING_OP_NOP, IORING_OP_POLL_ADD, IORING_OP_TIMEOUT, IOSQE_IO_DRAIN, IOSQE_IO_LINK,
-    IoUringSqe, Timespec, sys_close, sys_exit, sys_fork, sys_pipe2, sys_wait4, sys_write,
+    IoUringSqe, Timespec, sys_close, sys_exit, sys_exit_group, sys_fork, sys_pipe2, sys_wait4,
+    sys_write,
 };
 
 const ECANCELED: i32 = -125;
@@ -57,6 +65,11 @@ const LINK: u64 = 6;
 const T_MS: i64 = 500;
 
 static TH: Thread = Thread::new();
+/// How far the last two threads of a process are: 1 once the second
+/// has armed, 2 when both are to exit
+static STEP: AtomicU32 = AtomicU32::new(0);
+/// Processes whose last two threads exit together
+const PAIRS: u32 = 200;
 
 pub fn run_tests() {
     report_r(b"IO_URING_THREAD_EXIT", run(true));
@@ -65,6 +78,7 @@ pub fn run_tests() {
     report_r(b"IO_URING_EXIT_HELD_POLL", held(false));
     report_r(b"IO_URING_EXIT_DRAIN", drain(false));
     report_r(b"IO_URING_EXIT_DRAIN_CUT", drain(true));
+    report_r(b"IO_URING_LAST_TWO_EXIT", last_two());
 }
 
 /// What a task arms before it exits
@@ -315,4 +329,68 @@ fn drain(cut: bool) -> R {
     }
     sleep_ms(20);
     check(b"nothing else", a.reap(), 0)
+}
+
+/// The second of a process's last two threads: arms its poll, waits
+/// for the first, exits
+extern "C" fn second(arg: u64) -> ! {
+    // SAFETY: the starter's `Arm`, which it leaves alone from the start
+    // of this thread on
+    let a = unsafe { &mut *(arg as *mut Arm) };
+    a.poll(a.p[0], TIMEOUT, 0);
+    let ok = a.r.enter(1, 0, 0) == 1;
+    STEP.store(if ok { 1 } else { 3 }, Ordering::Release);
+    while STEP.load(Ordering::Acquire) != 2 {
+        core::hint::spin_loop();
+    }
+    sys_exit(0)
+}
+
+/// In a forked child: arm a poll, have a second thread arm one, and
+/// exit as it does, `spin` loops after letting it go
+fn exit_pair(a: &mut Arm, spin: u32) -> ! {
+    a.poll(a.p[0], PIPE, 0);
+    if a.r.enter(1, 0, 0) != 1 {
+        sys_exit(1);
+    }
+    if TH.start(second, (&raw mut *a) as u64) <= 0 {
+        sys_exit(2);
+    }
+    while STEP.load(Ordering::Acquire) == 0 {
+        core::hint::spin_loop();
+    }
+    if STEP.load(Ordering::Acquire) != 1 {
+        sys_exit_group(3);
+    }
+    STEP.store(2, Ordering::Release);
+    for _ in 0..spin {
+        core::hint::spin_loop();
+    }
+    sys_exit(0)
+}
+
+/// `PAIRS` processes whose last two threads exit together: in each, at
+/// least one poll ends at the exit (a host kernel without the group
+/// case: none in any)
+fn last_two() -> R {
+    let v = |g: Option<i32>| i64::from(g.unwrap_or(0));
+    let mut none = 0u32;
+    for i in 0..PAIRS {
+        let mut a = Arm::new(What::Three)?;
+        let pid = sys_fork();
+        if pid == 0 {
+            exit_pair(&mut a, i % 16 * 32);
+        }
+        check(b"fork", pid > 0, pid)?;
+        let mut st = 0i32;
+        let w = sys_wait4(pid, Some(&mut st), 0, None);
+        check(b"child", w == pid && st == 0, i64::from(st))?;
+        check(b"cqes", a.reap(), 0)?;
+        let (one, two) = (a.got[PIPE as usize], a.got[TIMEOUT as usize]);
+        check(b"first poll", one.is_none_or(|r| r == ECANCELED), v(one))?;
+        check(b"second poll", two.is_none_or(|r| r == ECANCELED), v(two))?;
+        none += u32::from(one.is_none() && two.is_none());
+    }
+    let ok = none == 0 || (host_mode() && none == PAIRS);
+    check(b"pairs that ended no poll", ok, i64::from(none))
 }

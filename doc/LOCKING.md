@@ -5637,6 +5637,18 @@ ending the others (group_exec_task). The first exit_group or fatal
 signal wins the swap; a fatal signal also overrides an exec's
 de_thread, exit_group does not.
 
+`SignalStruct.quick` (an `InstanceCell<u32, SigHand>`, under the
+group's siglock as `shared`; Linux signal->quick_threads) counts the
+threads that have not entered their exit: a clone adds one in the
+siglock hold that lists the thread (`thread_added`), and a thread's
+exit takes one first thing (`sync_exit`, Linux synchronize_group_exit).
+The thread that takes it to zero with no exit under way makes its
+status the group's in that hold, before its io_uring requests are
+cancelled, the tracer's exit event and `exit_signals`: what follows in
+its exit reads a group that is exiting. `SignalStruct.live` (an atomic,
+Linux signal->live) is taken down after `exit_signals`; the thread that
+takes it to zero does the group's exit work (group_dead).
+
 - `zap_threads` walks the group's thread list under its siglock (a
   send's, or exit_group's and de_thread's own, `group_exit_code` and
   `start_exec_and_zap`; nothing
