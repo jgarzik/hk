@@ -112,7 +112,7 @@ fn compound_counts_on_head() {
     t.n.free_range(0, 2048);
     let h = t.n.alloc_pages(9, Gfp::KERNEL.with(Gfp::COMP)).unwrap();
     assert!(t.z().page(h).is_head());
-    assert_eq!(t.z().page(h + 7).as_buddy().compound_head_pfn(), h);
+    assert_eq!(t.z().page(h + 7).flags_relaxed(), PageFlags::TAIL);
     t.z().get(h);
     assert!(!t.z().put(h));
     assert!(t.z().put(h));
