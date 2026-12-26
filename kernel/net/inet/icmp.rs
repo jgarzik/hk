@@ -364,7 +364,7 @@ fn icmp_reply(
     if bad(src) {
         return;
     }
-    let now = crate::net::now_ms();
+    let now = crate::time::monotonic_ms();
     let code = code.or(head.bytes::<2>(0).map(|b| b[1])).unwrap_or(0);
     let Some(apply) = global_allow(net, ty, code, now) else {
         return;
@@ -640,7 +640,7 @@ pub fn icmp_send(net: &NetNamespace, o: &Offender<'_>, ty: u8, code: u8, rest: [
     if !may_send(net, o, ty) {
         return;
     }
-    let now = crate::net::now_ms();
+    let now = crate::time::monotonic_ms();
     // Rate limits apply to the ratemask types, not to loopback input
     let apply = if o.in_lo {
         false

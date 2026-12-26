@@ -60,10 +60,10 @@ pub const IFA_F_PERMANENT: u32 = 0x80;
 /// Flags that only make sense for IPv6 (cleared on IPv4 addresses)
 const IPV6ONLY_FLAGS: u32 = 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x100 | 0x800;
 
-use crate::net::now_ms;
 use crate::net::uapi::{
     IFNAMSIZ, INFINITY_LIFE_TIME, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE,
 };
+use crate::time::monotonic_ms;
 
 /// An address label (Linux ifa_label[IFNAMSIZ]): at most 15 bytes,
 /// NUL-padded, held inline
@@ -145,7 +145,7 @@ crate::rcu_head!(InIfaddr, rcu);
 impl InIfaddr {
     /// A permanent address `local/prefixlen` labelled `label`
     pub fn new(local: Ipv4Addr, prefixlen: u8, label: &str) -> Self {
-        let now = now_ms();
+        let now = monotonic_ms();
         Self {
             local,
             address: local,
@@ -251,7 +251,7 @@ impl InIfaddr {
             f |= IFA_F_DEPRECATED;
         }
         self.set_flags(f);
-        let now = now_ms();
+        let now = monotonic_ms();
         m.tstamp_ms = now;
         if m.cstamp_ms == 0 {
             m.cstamp_ms = now;
@@ -276,7 +276,7 @@ impl InIfaddr {
                 (tstamp / 10) as u32,
             );
         }
-        let now = now_ms();
+        let now = monotonic_ms();
         let elapsed_s = (now.saturating_sub(tstamp) / 1000).min(u64::from(u32::MAX)) as u32;
         let pref = m.prefered_lft;
         let valid = m.valid_lft;
@@ -673,7 +673,7 @@ pub fn inet_insert_ifa(
         fib::fib_sync_up(rtnl, net, dev);
     }
     addr_genid_bump(net);
-    if let Some(delay) = ifa.next_event_ms(now_ms()) {
+    if let Some(delay) = ifa.next_event_ms(monotonic_ms()) {
         schedule_lifetime_check(delay);
     }
     Ok(())
@@ -851,7 +851,7 @@ pub fn inet_replace_ifa(
     }
     x.set_proto(new.proto());
     rtnetlink::notify_addr(net, dev, &x, rtnetlink::RTM_NEWADDR, nl);
-    if let Some(delay) = x.next_event_ms(now_ms()) {
+    if let Some(delay) = x.next_event_ms(monotonic_ms()) {
         schedule_lifetime_check(delay);
     }
 }
@@ -1031,7 +1031,7 @@ fn lifetime_work() -> &'static Arc<IrqSpinlock<DelayedWork>> {
 
 /// Schedule `check_lifetimes` to run after at most `delay_ms` milliseconds.
 fn schedule_lifetime_check(delay_ms: u64) {
-    let now = now_ms();
+    let now = monotonic_ms();
     let target = now.saturating_add(delay_ms);
     let mut cur = NEXT_WAKE_MS.load(Ordering::Acquire);
     while target < cur {
@@ -1055,7 +1055,7 @@ fn check_lifetimes() {
     // Reset and re-arm under RTNL so concurrent inet_insert_ifa /
     // inet_replace_ifa calls cannot race NEXT_WAKE_MS against mod_delayed_work.
     NEXT_WAKE_MS.store(u64::MAX, Ordering::Release);
-    let now = now_ms();
+    let now = monotonic_ms();
     let mut next_delay: Option<u64> = None;
 
     for net in crate::net::netns::all_net_ns() {

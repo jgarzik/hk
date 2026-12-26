@@ -377,7 +377,7 @@ pub(super) fn send_some(
             g.cb.mark_urg();
         }
         let more = !oob && sent + n == total && flags & MSG_MORE != 0;
-        g.cb.push(now_ms(), more, &mut out);
+        g.cb.push(monotonic_ms(), more, &mut out);
     }
     let no_mem = n == 0 && g.cb.memory_free();
     s.finish(g, &mut out);
@@ -471,7 +471,7 @@ impl ProtoOps for TcpSock {
         // The linger time over (Linux adjudge_to_death)
         let adjudge = |g: &mut Inner, out: &mut Out| {
             orphan(g);
-            g.cb.adjudge(now_ms(), out);
+            g.cb.adjudge(monotonic_ms(), out);
             if g.cb.state == TcpState::Closed {
                 out.done = true;
             }
@@ -493,7 +493,7 @@ impl ProtoOps for TcpSock {
                 }
                 return;
             }
-            g.cb.close_start(linger0, now_ms(), out);
+            g.cb.close_start(linger0, monotonic_ms(), out);
             if linger.is_none() {
                 adjudge(g, out);
             }
@@ -796,7 +796,7 @@ impl ProtoOps for TcpSock {
                         g.cb.rcv_shut = true;
                     }
                     if bits & SEND_SHUTDOWN != 0 {
-                        g.cb.shutdown_wr(now_ms(), out);
+                        g.cb.shutdown_wr(monotonic_ms(), out);
                     }
                     (Ok(()), false)
                 }
@@ -1033,7 +1033,7 @@ impl TcpSock {
         }
         let val = v.int()?;
         let bad = || Err(KernelError::InvalidArgument);
-        let now = now_ms();
+        let now = monotonic_ms();
         self.step(|g, out| {
             match opt {
                 TCP_NODELAY => {
@@ -1224,7 +1224,7 @@ impl TcpSock {
         let on = v.int()? != 0;
         self.step(|g, _| {
             self.sk.set_flag(sf::KEEPALIVE, on);
-            g.cb.set_keepalive(on, now_ms());
+            g.cb.set_keepalive(on, monotonic_ms());
         });
         Ok(())
     }

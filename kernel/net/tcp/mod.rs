@@ -99,7 +99,6 @@ use self::cb::{Cfg, Out, Seg, TcpCb, TxErr};
 use self::output::Tuple;
 use self::req::Limits;
 use self::table::Ent;
-use self::timer::now_ms;
 use self::timewait::{TimeWait, TwCb, TwInit};
 use crate::io::fasync::{POLL_HUP, POLL_IN, POLL_OUT};
 use crate::mm::alloc::page_alloc::Gfp;
@@ -119,6 +118,7 @@ use crate::net::socket::{AF_INET, AF_INET6, ProtoOps, SOCK_STREAM};
 use crate::net::uapi::Family;
 use crate::net::{IpAddr, KernelError, NetNamespace};
 use crate::sync::rcu::RcuPuts;
+use crate::time::monotonic_ms;
 use crate::time::timer::ArcTimer;
 use crate::util::hlist_nulls::NullsLink;
 use crate::util::kalloc::with_gfp;
@@ -813,7 +813,7 @@ impl TcpSock {
             self.fastopen_cache_set(&f);
         }
         if core::mem::take(&mut out.tfo_disable) {
-            fastopen::active_disable(&self.sk.net, now_ms());
+            fastopen::active_disable(&self.sk.net, monotonic_ms());
         }
         if out.done {
             self.fastopen_ofo_check(g);
@@ -834,7 +834,7 @@ impl TcpSock {
                         && accepted
                         && with_gfp(Gfp::ATOMIC, || q.tfo_rst.try_reserve(1)).is_ok()
                     {
-                        q.tfo_rst.push_back(now_ms() + 60_000);
+                        q.tfo_rst.push_back(monotonic_ms() + 60_000);
                         q.tfo_qlen += 1;
                     }
                 }
@@ -1167,7 +1167,7 @@ impl TcpSock {
         match self.bh_get(&mut b) {
             Some(g) => {
                 let mut out = self.out();
-                self.do_rcv(g, skb, t, now_ms(), &mut out);
+                self.do_rcv(g, skb, t, monotonic_ms(), &mut out);
                 self.finish(g, &mut out);
             }
             None => self.add_backlog(b, skb),
@@ -1268,7 +1268,7 @@ impl TcpSock {
         match self.bh_get(&mut b) {
             Some(g) => {
                 let mut out = self.out();
-                self.run_timers(g, now_ms(), &mut out);
+                self.run_timers(g, monotonic_ms(), &mut out);
                 self.finish(g, &mut out);
                 true
             }
@@ -1298,7 +1298,7 @@ impl SockHooks<Inner> for TcpSock {
         let mut out = self.owner_out();
         // Linux sock_owned_by_user, as tcp_rcv_state_process sees it
         g.cb.owned = true;
-        self.do_rcv(g, skb, t, now_ms(), &mut out);
+        self.do_rcv(g, skb, t, monotonic_ms(), &mut out);
         g.cb.owned = false;
         self.finish(g, &mut out);
     }
@@ -1317,7 +1317,7 @@ impl SockHooks<Inner> for TcpSock {
         // The release emptied the backlog and zeroed its length
         self.live.backlog_len.store(0, Ordering::Relaxed);
         let mut out = self.out();
-        let now = now_ms();
+        let now = monotonic_ms();
         if d.flags & deferred::TSQ != 0 {
             g.cb.tsq_write(now, &mut out);
         }
@@ -1368,7 +1368,7 @@ fn tcp_demux(
             wire_ops
         }
     };
-    let now = now_ms();
+    let now = monotonic_ms();
     let skb = loop {
         match net.tcp.lookup(&t) {
             Some(Ent::Sk(sk)) => {
@@ -1672,13 +1672,13 @@ impl TcpSock {
         }
         if let Some(mtu) = e.mtu {
             if self.accept_pmtu(mtu) {
-                self.mtu_reduced(g, mtu, now_ms(), out);
+                self.mtu_reduced(g, mtu, monotonic_ms(), out);
             }
             return false;
         }
         if e.revert && g.cb.state.synced() {
             // In the handshake the error ends the connection just below
-            g.cb.rto_revert(e.seq, now_ms(), out);
+            g.cb.rto_revert(e.seq, monotonic_ms(), out);
             if g.cb.state == TcpState::Closed {
                 return false;
             }

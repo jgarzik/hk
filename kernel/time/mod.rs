@@ -503,9 +503,10 @@ pub fn real_offset() -> i64 {
 /// Global timekeeper instance
 pub static TIMEKEEPER: TimeKeeper = TimeKeeper::new();
 
-/// CLOCK_MONOTONIC now in milliseconds, for coarse timeouts and
-/// timestamps (0 before the timekeeper runs)
-pub fn current_ticks() -> u64 {
+/// CLOCK_MONOTONIC now in milliseconds (Linux ktime_to_ms(ktime_get());
+/// also what a site whose Linux counterpart stamps with jiffies reads),
+/// for coarse timeouts and timestamps; 0 before the timekeeper runs
+pub fn monotonic_ms() -> u64 {
     monotonic_ns() / 1_000_000
 }
 

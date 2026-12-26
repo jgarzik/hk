@@ -703,5 +703,3 @@ impl TcpCb {
         ]
     }
 }
-
-pub use crate::net::now_ms;

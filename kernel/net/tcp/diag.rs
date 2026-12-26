@@ -13,7 +13,6 @@ use super::cb::TcpState;
 use super::info::{ProcView, tcp_info};
 use super::output::Tuple;
 use super::table::Ent;
-use super::timer::now_ms;
 use super::timewait::TimeWait;
 use super::{Inner, TcpSock};
 use crate::net::NetNamespace;
@@ -21,6 +20,7 @@ use crate::net::netlink::sock_diag::{
     BATCH, Batch, FullSock, InetDiagEntry, InetWant, Pos, SkMemInfo, emit_batch,
 };
 use crate::net::uapi::{Family, IpAddr};
+use crate::time::monotonic_ms;
 use crate::util::error::KernelError;
 
 /// Offsets in struct tcp_info a listener uses for its accept queue
@@ -47,7 +47,7 @@ impl TcpSock {
     /// `struct tcp_info`; a listener's unacked and sacked are its
     /// accept queue's length and limit (Linux tcp_get_info)
     pub(super) fn info(&self, g: &Inner) -> Vec<u8> {
-        let mut b = tcp_info(&g.cb, now_ms());
+        let mut b = tcp_info(&g.cb, monotonic_ms());
         if g.cb.state == TcpState::Listen {
             let n = self.ack_backlog.load(Ordering::Relaxed);
             b[TCPI_UNACKED..TCPI_UNACKED + 4].copy_from_slice(&n.to_ne_bytes());
@@ -103,7 +103,9 @@ impl TcpSock {
             expires: if v.tr == 0 {
                 0
             } else {
-                v.when.saturating_sub(now_ms()).min(u64::from(u32::MAX)) as u32
+                v.when
+                    .saturating_sub(monotonic_ms())
+                    .min(u64::from(u32::MAX)) as u32
             },
             rqueue,
             wqueue,
@@ -143,7 +145,7 @@ fn tw_entry(t: &TimeWait) -> InetDiagEntry<'static> {
         daddr,
         bound_if: t.bind.dev,
         mark: t.mark(),
-        expires: t.left(now_ms()).min(u64::from(u32::MAX)) as u32,
+        expires: t.left(monotonic_ms()).min(u64::from(u32::MAX)) as u32,
         ..InetDiagEntry::default()
     }
 }

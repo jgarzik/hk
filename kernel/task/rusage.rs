@@ -246,10 +246,6 @@ crate::pod!(Tms {
     tms_cstime
 });
 
-fn ns_to_clock_t(ns: u64) -> i64 {
-    crate::time::ns_to_clock_t(ns) as i64
-}
-
 /// times(2) (Linux kernel/sys.c sys_times): the process's and its
 /// reaped children's user and system time into `buf` (if not NULL),
 /// and the clock ticks since boot (Linux jiffies in USER_HZ units,
@@ -258,11 +254,13 @@ pub fn sys_times(buf: UserPtr<Tms>) -> KernelResult<i64> {
     if !buf.is_null() {
         let (utime, stime) = get_process_times(current_pid());
         let (cutime, cstime) = children_times();
+        // clock_t is signed; a u64 of ns in ticks always fits
+        let ticks = crate::time::ns_to_clock_t;
         let t = Tms {
-            tms_utime: ns_to_clock_t(utime),
-            tms_stime: ns_to_clock_t(stime),
-            tms_cutime: ns_to_clock_t(cutime),
-            tms_cstime: ns_to_clock_t(cstime),
+            tms_utime: ticks(utime) as i64,
+            tms_stime: ticks(stime) as i64,
+            tms_cutime: ticks(cutime) as i64,
+            tms_cstime: ticks(cstime) as i64,
         };
         crate::uaccess::put_user::<Tms>(buf.addr(), t)?;
     }

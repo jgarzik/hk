@@ -12,9 +12,9 @@ use core::fmt::Write;
 use core::sync::atomic::Ordering;
 
 use super::cb::{Live, RTO_INIT, RTO_MAX, TcpCb, TcpState, Tmr};
-use super::timer::now_ms;
 use crate::fs::filesystems::proc::seq::{self, SeqBuf};
 use crate::net::uapi::Family;
+use crate::time::monotonic_ms;
 
 /// tcpi_options bits
 const OPT_TIMESTAMPS: u8 = 1;
@@ -374,7 +374,7 @@ pub fn proc_net_tcp(net: &crate::net::NetNamespace) -> Vec<u8> {
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
         );
         l.put(m);
-        let now = now_ms();
+        let now = monotonic_ms();
         let i = core::cell::Cell::new(0);
         let next = || {
             let n = i.get();
@@ -558,7 +558,7 @@ pub fn proc_net_tcp6(net: &crate::net::NetNamespace) -> Vec<u8> {
             "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
         );
         l.put(m);
-        let now = now_ms();
+        let now = monotonic_ms();
         let i = core::cell::Cell::new(0);
         let next = || {
             let n = i.get();

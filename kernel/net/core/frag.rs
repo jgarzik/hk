@@ -640,7 +640,7 @@ where
         }
         b.add_head_rcu(q.clone());
         drop(b);
-        let at = crate::net::now_ms().saturating_add(timeout_ms.max(1));
+        let at = crate::time::monotonic_ms().saturating_add(timeout_ms.max(1));
         q.timer.reset(&q, at.saturating_mul(1_000_000));
         drop(st);
         Some(q)
@@ -661,7 +661,7 @@ where
         if !q.timer.pending() {
             return None;
         }
-        let at = crate::net::now_ms().saturating_add(timeout_ms.max(1));
+        let at = crate::time::monotonic_ms().saturating_add(timeout_ms.max(1));
         q.timer.reset(q, at.saturating_mul(1_000_000));
         dir.sub_mem(st.mem);
         let meta = keep_meta(&mut st.meta);

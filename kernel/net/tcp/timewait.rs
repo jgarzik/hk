@@ -35,7 +35,6 @@ use crate::sync::Spinlock;
 use super::af_ops::TcpAfOps;
 use super::cb::{OOW_RATELIMIT, PAWS_WRAP, Seg, SegIn, Seq, TIMEWAIT_LEN, TcpCb, TcpState, flags};
 use super::output::Tuple;
-use super::timer::now_ms;
 use crate::net::NetNamespace;
 use crate::net::inet::ipv4::IpParams;
 use crate::net::inet::port::BindInfo;
@@ -46,6 +45,7 @@ use crate::net::mib::{
 use crate::net::skb::SkBuff;
 use crate::net::uapi::Family;
 use crate::sync::rcu::RcuPuts;
+use crate::time::monotonic_ms;
 use crate::time::timer::ArcTimer;
 use crate::util::list::Link;
 use alloc::boxed::Box;
@@ -604,7 +604,7 @@ impl TimeWait {
         let mut g = tw.inner.lock();
         // Rescheduled as this run started (Linux's mod_timer moves a
         // pending timer instead): wait for the new deadline
-        if g.0.expires() > now_ms() {
+        if g.0.expires() > monotonic_ms() {
             tw.sync(&mut g, false);
             return;
         }

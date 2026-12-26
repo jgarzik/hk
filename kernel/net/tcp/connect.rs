@@ -158,7 +158,7 @@ impl TcpSock {
             mss: rt.mtu.saturating_sub(u32::from(target_ops.hdr_len())),
             gso: rt.gso,
         };
-        g.cb.connect_init(o, now_ms());
+        g.cb.connect_init(o, monotonic_ms());
         if let Some(r) = reuse {
             g.cb.tw_reuse(&r);
         }
@@ -181,7 +181,7 @@ impl TcpSock {
         }
         // The SYN is allocated with sk_allocation (Linux tcp_connect)
         out.gfp = Gfp::KERNEL;
-        g.cb.connect_send(fo, now_ms(), out);
+        g.cb.connect_send(fo, monotonic_ms(), out);
         out.gfp = Gfp::ATOMIC;
         false
     }
@@ -192,7 +192,7 @@ impl TcpSock {
     /// TCP_FASTOPEN_NO_COOKIE), else only with one
     pub(super) fn fastopen_cookie_check(&self, g: &mut Inner) -> cb::FoReq {
         let net = &self.sk.net;
-        let now = now_ms();
+        let now = monotonic_ms();
         let a = self.addr();
         let (mss, cookie) = metrics::cache_get(metrics::Key::of(net), a.saddr, a.daddr, now);
         let (pause, check) = fastopen::active_should_disable(net, now);
@@ -226,7 +226,7 @@ impl TcpSock {
         let a = self.addr();
         let net = &self.sk.net;
         let k = metrics::Key::of(net);
-        metrics::cache_set(k, a.saddr, a.daddr, f, now_ms());
+        metrics::cache_set(k, a.saddr, a.daddr, f, monotonic_ms());
     }
 
     /// Linux tcp_fastopen_active_disable_ofo_check, as the connection
@@ -241,7 +241,7 @@ impl TcpSock {
         let net = &self.sk.net;
         if c.stats.data_segs_in == 0 {
             if c.ooo_fin_only() {
-                fastopen::active_disable(net, now_ms());
+                fastopen::active_disable(net, monotonic_ms());
             }
         } else if c.handshake.blackhole_check()
             && net.tcp.tfo_disable_times.load(Ordering::Relaxed) != 0
@@ -334,7 +334,7 @@ impl TcpSock {
                 .unwrap_or(0);
         }
         out.gfp = Gfp::KERNEL;
-        g.cb.connect_send(Some(f), now_ms(), out);
+        g.cb.connect_send(Some(f), monotonic_ms(), out);
         out.gfp = Gfp::ATOMIC;
         copied
     }

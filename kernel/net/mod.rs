@@ -87,12 +87,6 @@ pub use uapi::IpAddr;
 
 use crate::util::error::KernelError;
 
-/// Milliseconds on the monotonic clock (single shared network clock helper).
-#[inline]
-pub fn now_ms() -> u64 {
-    crate::time::monotonic_ns() / 1_000_000
-}
-
 /// May the network log another line (Linux net_ratelimit: one limit
 /// for all it says about packets)?
 pub fn net_ratelimit() -> bool {

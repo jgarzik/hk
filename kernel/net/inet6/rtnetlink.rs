@@ -258,7 +258,7 @@ fn cacheinfo6(e: &Fib6Entry) -> [u8; 32] {
     let mut ci = [0u8; 32];
     let at = e.expires();
     if at != 0 {
-        let now = crate::net::now_ms();
+        let now = crate::time::monotonic_ms();
         let ticks = i32::try_from(at.abs_diff(now) / 10).unwrap_or(i32::MAX);
         let left = if at >= now { ticks } else { -ticks };
         ci[8..12].copy_from_slice(&left.to_ne_bytes());

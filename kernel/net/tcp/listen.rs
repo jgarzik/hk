@@ -72,7 +72,7 @@ impl TcpSock {
         };
         let _ = skb.pull(doff);
         let isn = skb.tcp().tw_isn;
-        self.conn_request(&s, skb, t, af_ops, now_ms(), isn);
+        self.conn_request(&s, skb, t, af_ops, monotonic_ms(), isn);
     }
 
     /// Effective output interface for a passive-open request/child on `t`
@@ -270,7 +270,7 @@ impl TcpSock {
         if max == 0 {
             return false;
         }
-        let now = now_ms();
+        let now = monotonic_ms();
         let full = self.queue.lock().as_mut().is_none_or(|q| {
             if q.tfo_qlen < max {
                 return false;

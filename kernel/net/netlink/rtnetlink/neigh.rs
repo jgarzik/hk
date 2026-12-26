@@ -65,7 +65,7 @@ impl DumpCursor for NeighCursor {
                 neigh_nl::fill_pneigh(nb, family, n, RTM_NEWNEIGH, f, seq, pid)
             })
         } else {
-            let now = crate::net::now_ms();
+            let now = crate::time::monotonic_ms();
             let Some(ns) = neigh_nl::dump_neighs(family, &g, net, nf) else {
                 return Ok(true);
             };

@@ -713,7 +713,7 @@ impl TcpTables {
             {
                 let w = w.clone();
                 drop(g);
-                let r = w.unique(bound, super::timer::now_ms())?;
+                let r = w.unique(bound, crate::time::monotonic_ms())?;
                 reuse = Some((w, r));
                 continue;
             }

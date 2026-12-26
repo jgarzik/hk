@@ -172,7 +172,7 @@ pub fn enter_pressure() -> bool {
     if PRESSURE.load(Ordering::Relaxed) != 0 {
         return false;
     }
-    let now = super::timer::now_ms().max(1);
+    let now = crate::time::monotonic_ms().max(1);
     PRESSURE
         .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed)
         .is_ok()
@@ -186,7 +186,7 @@ pub fn leave_pressure() -> Option<u64> {
     }
     match PRESSURE.swap(0, Ordering::Relaxed) {
         0 => None,
-        t => Some(super::timer::now_ms().saturating_sub(t)),
+        t => Some(crate::time::monotonic_ms().saturating_sub(t)),
     }
 }
 

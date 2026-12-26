@@ -127,7 +127,7 @@ pub struct Fib6Entry {
 crate::adapter!(pub Fib6EntryList, Fib6Entry, link);
 crate::rcu_head!(Fib6Entry, rcu);
 
-use crate::net::now_ms;
+use crate::time::monotonic_ms;
 
 impl Fib6Entry {
     pub fn from_cfg(cfg: Fib6Config) -> Self {
@@ -178,7 +178,7 @@ impl Fib6Entry {
             return true;
         }
         let at = self.expires();
-        at != 0 && now_ms() >= at
+        at != 0 && monotonic_ms() >= at
     }
 
     /// When it expires, monotonic ms; 0: never
@@ -727,7 +727,7 @@ impl Fib6 {
         };
         match left {
             None => self.del_route(rtnl, &rt),
-            Some(at) if rt.expires() == 0 => rt.set_expires(rtnl, at.max(now_ms())),
+            Some(at) if rt.expires() == 0 => rt.set_expires(rtnl, at.max(monotonic_ms())),
             Some(_) => {}
         }
     }

@@ -191,7 +191,7 @@ fn send_redirect(net: &NetNamespace, skb: &mut SkBuff, rt: &Rtable) {
     let Some(peer) = net.peers.get(src) else {
         return;
     };
-    let n = match peer.redirect_allow(crate::net::now_ms()) {
+    let n = match peer.redirect_allow(crate::time::monotonic_ms()) {
         RedirectLimit::Send(n) => n,
         RedirectLimit::Wait => return,
     };
@@ -241,7 +241,7 @@ pub fn ip_error(net: &NetNamespace, mut skb: Box<SkBuff>, err: KernelError) {
     // Without memory for the peer there is no limit (Linux); icmp_send
     // has its own
     let peer = net.peers.get(source(&skb));
-    if peer.is_none_or(|p| p.error_allow(crate::net::now_ms())) {
+    if peer.is_none_or(|p| p.error_allow(crate::time::monotonic_ms())) {
         answer(net, &mut skb, icmp_type::DEST_UNREACH, code, [0; 4]);
     }
 }

@@ -791,7 +791,7 @@ fn apply_ra(rtnl: &RtnlGuard, net: &Arc<NetNamespace>, dev: &Arc<NetDevice>, ra:
         return;
     }
     let (router, rt_lifetime) = (ra.router, ra.rt_lifetime);
-    let now = crate::time::monotonic_ns() / 1_000_000;
+    let now = crate::time::monotonic_ms();
 
     if dev.in6_dev().cnf.get(ci::ACCEPT_RA_DEFRTR) != 0 {
         let cfg = Fib6Config {

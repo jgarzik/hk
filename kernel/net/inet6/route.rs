@@ -87,7 +87,7 @@ const PMTU6_MAX: usize = 256;
 /// Default PMTU expiry (Linux `ip6_rt_mtu_expires` = 10 minutes).
 const PMTU6_EXPIRES_MS: u64 = 600_000;
 
-use crate::net::now_ms;
+use crate::time::monotonic_ms;
 
 impl Default for Pmtu6Table {
     fn default() -> Self {
@@ -99,7 +99,7 @@ impl Default for Pmtu6Table {
 
 impl Pmtu6Table {
     pub fn lookup(&self, net: &NetNamespace, daddr: Ipv6Addr, oif: u32) -> Option<u32> {
-        let now = now_ms();
+        let now = monotonic_ms();
         let genid = net.fnhe_genid.load(Relaxed);
         let l = self.entries.lock();
         l.iter()
@@ -115,7 +115,7 @@ impl Pmtu6Table {
     /// Keep `mtu` for packets to `daddr` out of `oif`, the smallest it
     /// was told (the caller is [`ip6_update_pmtu`], which sifts them)
     fn update(&self, net: &NetNamespace, daddr: Ipv6Addr, oif: u32, mtu: u32) {
-        let now = now_ms();
+        let now = monotonic_ms();
         let expires_ms = now.saturating_add(PMTU6_EXPIRES_MS);
         let genid = net.fnhe_genid.load(Relaxed);
         let mut l = self.entries.lock();

@@ -116,7 +116,7 @@ static IP_TSTAMPS: [AtomicU32; IDENTS] = [const { AtomicU32::new(0) }; IDENTS];
 /// not leak traffic counts (Linux ip_idents_reserve)
 fn idents_reserve(hash: u32, segs: u32) -> u32 {
     let b = hash as usize & (IDENTS - 1);
-    let now = crate::time::current_ticks() as u32;
+    let now = crate::time::monotonic_ms() as u32;
     let old = IP_TSTAMPS[b].load(Ordering::Relaxed);
     let mut delta = 0;
     if old != now

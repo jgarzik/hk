@@ -1674,12 +1674,6 @@ layout (file splits and moves), C6 redesign.
   which differ from Linux on prefixes and signs. One definition for
   both sides must live in `hk-abi` (re-exported by `hk_mod` as `pod`
   is): move kstrtox there and use the call Linux uses at each site.
-- **tree-wide: monotonic millisecond getters are copied** (C3).
-  `time::current_ticks` returns milliseconds and `net::now_ms` is the
-  same value; `net/inet6/icmpv6.rs` and `net/inet6/ndisc.rs` open-code
-  it; `net/core/frag.rs` mixes `now_ms` with the scheduler's
-  `get_ticks`; `task/rusage.rs` wraps `time::ns_to_clock_t`. Keep one
-  `time::monotonic_ms`; delete the copies.
 - **tree-wide: wall-clock getters are copied** (C3). `current_time` is
   private to `fs/perm.rs`, `fs/filesystems/proc/mod.rs` and
   `fs/filesystems/ramfs/mod.rs`, while much of `fs/` spells

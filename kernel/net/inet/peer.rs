@@ -210,7 +210,7 @@ impl InetPeerBase {
     /// The peer of `addr`, made if there is none (Linux inet_getpeer
     /// with a reference); None without memory
     pub fn get(&self, addr: Ipv4Addr) -> Option<Arc<InetPeer>> {
-        self.get_at(addr, crate::net::now_ms(), threshold())
+        self.get_at(addr, crate::time::monotonic_ms(), threshold())
     }
 
     /// [`get`](Self::get) at `now` (ms) with collector threshold

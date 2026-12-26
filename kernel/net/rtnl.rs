@@ -563,13 +563,13 @@ fn netdev_wait_allrefs_any(list: &mut ArcList<TodoList>) -> Arc<NetDevice> {
     if let Some(dev) = take_free(list) {
         return dev;
     }
-    let mut rebroadcast = now_ms();
+    let mut rebroadcast = monotonic_ms();
     let mut warning = rebroadcast;
     let mut wait = 0;
     loop {
-        if now_ms().saturating_sub(rebroadcast) > REBROADCAST_MS {
+        if monotonic_ms().saturating_sub(rebroadcast) > REBROADCAST_MS {
             rebroadcast_unregister(list);
-            rebroadcast = now_ms();
+            rebroadcast = monotonic_ms();
         }
         crate::sync::rcu::rcu_barrier();
         if wait == 0 {
@@ -583,7 +583,7 @@ fn netdev_wait_allrefs_any(list: &mut ArcList<TodoList>) -> Arc<NetDevice> {
         }
         let timeout =
             u64::from(UNREGISTER_TIMEOUT_SECS.load(core::sync::atomic::Ordering::Relaxed)) * 1000;
-        if now_ms().saturating_sub(warning) > timeout {
+        if monotonic_ms().saturating_sub(warning) > timeout {
             for_each_todo(list, |dev| {
                 crate::printkln!(
                     "unregister_netdevice: waiting for {} to become free. Usage count = {}",
@@ -591,7 +591,7 @@ fn netdev_wait_allrefs_any(list: &mut ArcList<TodoList>) -> Arc<NetDevice> {
                     Arc::strong_count(dev) - 1
                 );
             });
-            warning = now_ms();
+            warning = monotonic_ms();
         }
     }
 }
@@ -632,7 +632,7 @@ fn for_each_todo(list: &mut ArcList<TodoList>, mut f: impl FnMut(&Arc<NetDevice>
     }
 }
 
-use crate::net::now_ms;
+use crate::time::monotonic_ms;
 
 /// Unregister the devices of a namespace whose last active reference
 /// went (Linux cleanup_net -> default_device_exit_batch, loopback last;

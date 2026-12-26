@@ -101,7 +101,7 @@ impl Default for Icmpv6Rate {
 
 impl Icmpv6Rate {
     fn allow(&self) -> bool {
-        let now = crate::time::monotonic_ns() / 1_000_000;
+        let now = crate::time::monotonic_ms();
         let prev = self.last_ms.swap(now, Relaxed);
         let refill = now.saturating_sub(prev) as i64; // 1000/s burst 100
         let cur = (self.tokens.load(Relaxed) + refill).min(100);

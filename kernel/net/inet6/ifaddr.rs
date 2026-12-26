@@ -94,11 +94,11 @@ pub struct Inet6Ifaddr {
 crate::adapter!(pub Ifa6List, Inet6Ifaddr, link);
 crate::rcu_head!(Inet6Ifaddr, rcu);
 
-use crate::net::now_ms;
+use crate::time::monotonic_ms;
 
 impl Inet6Ifaddr {
     pub fn new(addr: Ipv6Addr, prefixlen: u8) -> Self {
-        let now = now_ms();
+        let now = monotonic_ms();
         Self {
             addr,
             prefixlen,
@@ -269,7 +269,7 @@ impl Inet6Ifaddr {
     pub fn ra_lifetime(&self, prefered: u32, valid: u32) -> bool {
         let left = {
             let m = self.meta.read();
-            let age = now_ms().saturating_sub(m.tstamp_ms) / 1000;
+            let age = monotonic_ms().saturating_sub(m.tstamp_ms) / 1000;
             u64::from(m.valid_lft).saturating_sub(age)
         };
         if left == 0 {
@@ -283,7 +283,7 @@ impl Inet6Ifaddr {
     /// Set the lifetimes from now; of the flags, IFA_F_DEPRECATED
     /// follows `prefered` and those in `clear` become `set`
     fn lifetime(&self, prefered: u32, valid: u32, clear: u32, set: u32) {
-        let now = now_ms();
+        let now = monotonic_ms();
         {
             let mut m = self.meta.write();
             m.valid_lft = valid;
@@ -372,7 +372,7 @@ impl Inet6Ifaddr {
             );
         }
         let elapsed_s =
-            (now_ms().saturating_sub(m.tstamp_ms) / 1000).min(u64::from(u32::MAX)) as u32;
+            (monotonic_ms().saturating_sub(m.tstamp_ms) / 1000).min(u64::from(u32::MAX)) as u32;
         let pref = if m.prefered_lft == INFINITY_LIFE_TIME {
             INFINITY_LIFE_TIME
         } else {
@@ -580,7 +580,7 @@ pub fn inet6_insert_ifa(
     net.fib6
         .add_ifaddr(_rtnl, net, dev, &arc, !arc.is_autoconf());
     net.dev6_addr_genid.fetch_add(1, Relaxed);
-    if let Some(delay) = arc.next_event_ms(now_ms()) {
+    if let Some(delay) = arc.next_event_ms(monotonic_ms()) {
         schedule_lifetime_check6(delay);
     }
     Ok(arc)
@@ -799,7 +799,7 @@ fn lifetime_work6() -> &'static Arc<IrqSpinlock<DelayedWork>> {
 /// Schedule `check_lifetimes6` to run after at most `delay_ms` milliseconds.
 #[cfg(not(test))]
 pub(crate) fn schedule_lifetime_check6(delay_ms: u64) {
-    let now = now_ms();
+    let now = monotonic_ms();
     let target = now.saturating_add(delay_ms);
     let mut cur = NEXT_WAKE6_MS.load(Ordering::Acquire);
     while target < cur {
@@ -826,7 +826,7 @@ pub(crate) fn schedule_lifetime_check6(_delay_ms: u64) {}
 fn check_lifetimes6() {
     let r = rtnl::lock();
     NEXT_WAKE6_MS.store(u64::MAX, Ordering::Release);
-    let now = now_ms();
+    let now = monotonic_ms();
     let mut next_delay: Option<u64> = None;
 
     for net in crate::net::netns::all_net_ns() {

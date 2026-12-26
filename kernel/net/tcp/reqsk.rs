@@ -18,7 +18,6 @@ use super::cb::{Foc, SegIn, Seq};
 use super::output::{self, Tuple};
 use super::req::{ReqState, Request, Verdict, max_retries};
 use super::table::{Eh, Ent};
-use super::timer::now_ms;
 use super::{MAX_SYNCNT, TcpSock};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::device::NetDevice;
@@ -29,6 +28,7 @@ use crate::net::netlink::sock_diag::InetDiagEntry;
 use crate::net::skb::SkBuff;
 use crate::net::uapi::Family;
 use crate::sync::Spinlock;
+use crate::time::monotonic_ms;
 use crate::time::timer::ArcTimer;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_gfp;
@@ -144,7 +144,7 @@ impl ReqSock {
 
     /// Linux reqsk_timer_handler
     fn on_timer(self: Arc<Self>) {
-        if !self.timeout(now_ms()) {
+        if !self.timeout(monotonic_ms()) {
             self.unlink();
         }
     }
@@ -198,7 +198,7 @@ impl ReqSock {
             return None;
         }
         let (s, doff) = output::parse_skb(&skb)?;
-        let now = now_ms();
+        let now = monotonic_ms();
         let defer = u32::from(l.listen_opts.lock().defer_accept);
         let mib = &l.sk.net.mib;
         let v = {
@@ -327,7 +327,7 @@ impl ReqSock {
         Waiting {
             num_timeout: st.s.num_timeout,
             num_retrans: st.s.num_retrans,
-            left: st.expires.saturating_sub(now_ms()),
+            left: st.expires.saturating_sub(monotonic_ms()),
         }
     }
 

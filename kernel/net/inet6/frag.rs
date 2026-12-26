@@ -155,7 +155,7 @@ pub fn ipv6_select_ident(net: &NetNamespace, daddr: Ipv6Addr, saddr: Ipv6Addr) -
         ],
     );
     let b = (h as usize) & (IDENTS6 - 1);
-    let now = crate::time::current_ticks() as u32;
+    let now = crate::time::monotonic_ms() as u32;
     let old = IP6_TSTAMPS[b].load(Relaxed);
     let delta = if old != now
         && IP6_TSTAMPS[b]
