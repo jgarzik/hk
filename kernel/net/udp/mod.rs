@@ -47,7 +47,7 @@ use crate::net::core::features;
 use crate::net::core::sock_reuseport::{self, ReuseCb};
 use crate::net::csum::{csum as raw_csum, csum_view, finish, pseudo};
 use crate::net::dgram;
-use crate::net::errqueue::{EE_ORIGIN_ICMP6, EE_ORIGIN_LOCAL, ExtErr};
+use crate::net::errqueue::{EE_ORIGIN_LOCAL, ExtErr};
 use crate::net::gso::{Gso, GsoType};
 use crate::net::inet::af_inet::{
     self, IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_UDP, Inet, RxInfo, SOL_IP, rt_tos2priority,
@@ -2347,7 +2347,7 @@ pub fn udp_err(net: &NetNamespace, e: &crate::net::inet::icmp::IcmpErr<'_>) {
 /// `__udp6_lib_err`), looked up locklessly under RCU in `UDP_TABLE`: a
 /// packet too big is hard unless the socket does IPV6_PMTUDISC_DONT,
 /// and nothing to one that takes no path MTU from the network.
-pub fn udp6_err(net: &NetNamespace, e: &Icmp6Err) {
+pub fn udp6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
     let k = Key6 {
         saddr: e.inner_dst,
         sport: e.inner_dport,
@@ -2368,20 +2368,8 @@ pub fn udp6_err(net: &NetNamespace, e: &Icmp6Err) {
         hard = i6.pmtudisc() != pmtu::DONT;
     }
     if i6.flag(ip6f::RECVERR) {
-        let ee = ExtErr {
-            errno: e.err as u32,
-            origin: EE_ORIGIN_ICMP6,
-            ty: e.ty,
-            code: e.code,
-            info: e.info,
-            addr: IpAddr::V6(e.inner_dst),
-            port: e.inner_dport,
-            offender: IpAddr::V6(e.offender),
-            rx: None,
-        };
-        if let Some(skb) = crate::net::errqueue::err_skb(&[], ee) {
-            s.sk.queue_err(skb);
-        }
+        // What the datagram carried, as far as quoted
+        af_inet6::ipv6_icmp_error(&s.sk, i6, e, e.inner_dport, &e.l4()[UDP_HLEN..]);
     } else if !hard || !s.connected.load(Ordering::Acquire) {
         return;
     }

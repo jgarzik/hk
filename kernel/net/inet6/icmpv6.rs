@@ -111,14 +111,20 @@ impl Icmpv6Rate {
     }
 }
 
-/// Decoded ICMPv6 error passed to upper-layer error handlers.
+/// An ICMPv6 error as the protocols' error handlers get it (Linux
+/// icmpv6_notify and the skb it hands them)
 #[derive(Clone, Copy, Debug)]
-pub struct Icmp6Err {
+pub struct Icmp6Err<'a> {
     pub ty: u8,
     pub code: u8,
     pub info: u32,
     pub ifindex: u32,
     pub offender: Ipv6Addr,
+    /// The quoted offending packet, IPv6 header first
+    pub inner: &'a [u8],
+    /// Where in `inner` its transport header starts; at least 8 bytes
+    /// follow
+    pub l4_off: usize,
     pub inner_src: Ipv6Addr,
     pub inner_dst: Ipv6Addr,
     pub inner_sport: u16,
@@ -130,10 +136,16 @@ pub struct Icmp6Err {
     pub fatal: bool,
 }
 
-impl Icmp6Err {
+impl Icmp6Err<'_> {
     /// Path MTU discovery's message
     pub fn toobig(&self) -> bool {
         self.ty == ty::PKT_TOOBIG
+    }
+
+    /// The offending packet's transport header and data, as far as
+    /// quoted
+    pub fn l4(&self) -> &[u8] {
+        &self.inner[self.l4_off..]
     }
 }
 
@@ -206,7 +218,12 @@ pub fn icmpv6_rcv(mut skb: Box<SkBuff>) {
             crate::net::inet6::ndisc::ndisc_rcv(&net, &dev, saddr, daddr, hop_limit, hdr, skb);
         }
         ty::DEST_UNREACH | ty::PKT_TOOBIG | ty::TIME_EXCEED | ty::PARAMPROB => {
-            handle_error(&net, &dev, saddr, hdr, &skb);
+            // The quoted packet is read in one piece
+            if skb.linearize() {
+                handle_error(&net, &dev, saddr, hdr, &skb.data()[ICMPV6_HLEN..]);
+            } else {
+                net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
+            }
         }
         _ => {}
     }
@@ -266,56 +283,36 @@ fn send_echo_reply(
     let _ = ipv6::ip6_output(net, &rt, reply, NEXTHDR_ICMP, rt.hoplimit, 0, 0);
 }
 
+/// Hand an ICMPv6 error to the protocol of the packet it quotes
+/// (Linux icmpv6_notify). `quote` starts at that packet's IPv6 header.
 fn handle_error(
     net: &NetNamespace,
     in_dev: &Arc<NetDevice>,
     offender: Ipv6Addr,
     hdr: Icmp6Hdr,
-    skb: &SkBuff,
+    quote: &[u8],
 ) {
-    // Quoted IPv6 packet starts immediately after the 8-byte ICMPv6 header.
-    let quoted_len = skb.len().saturating_sub(ICMPV6_HLEN);
-    if quoted_len < IPV6_HLEN {
-        return;
-    }
-    let mut inner_buf = [0u8; IPV6_HLEN + 8];
-    let take = quoted_len.min(inner_buf.len());
-    if !skb.view().copy_bits(ICMPV6_HLEN, &mut inner_buf[..take]) {
-        return;
-    }
-    let Some(ih) = <Ipv6Hdr as crate::util::pod::FromBytes>::ref_from(&inner_buf[..IPV6_HLEN])
+    let Some(ih) = quote
+        .get(..IPV6_HLEN)
+        .and_then(<Ipv6Hdr as crate::util::pod::FromBytes>::ref_from)
     else {
+        net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
         return;
     };
-    let inner_dst = ih.dst();
-    let inner_src = ih.src();
-    let inner_proto = ih.nexthdr;
+    let l4_off = IPV6_HLEN;
+    // The transport header's first 8 bytes: ports and sequence number
+    let Some(l4) = quote.get(l4_off..).and_then(|l| l.first_chunk::<8>()) else {
+        net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
+        return;
+    };
     let info = hdr.data_u32();
 
     // RFC 8201: learn reduced PMTU on Packet Too Big.
     if hdr.icmp6_type == ty::PKT_TOOBIG {
         let mtu = info.max(IPV6_MIN_MTU);
-        net.pmtu6.update(net, inner_dst, in_dev.ifindex(), mtu);
+        net.pmtu6.update(net, ih.dst(), in_dev.ifindex(), mtu);
     }
 
-    let (sport, dport) = if take >= IPV6_HLEN + 4 {
-        (
-            u16::from_be_bytes([inner_buf[IPV6_HLEN], inner_buf[IPV6_HLEN + 1]]),
-            u16::from_be_bytes([inner_buf[IPV6_HLEN + 2], inner_buf[IPV6_HLEN + 3]]),
-        )
-    } else {
-        (0, 0)
-    };
-    let inner_seq = if take >= IPV6_HLEN + 8 {
-        u32::from_be_bytes([
-            inner_buf[IPV6_HLEN + 4],
-            inner_buf[IPV6_HLEN + 5],
-            inner_buf[IPV6_HLEN + 6],
-            inner_buf[IPV6_HLEN + 7],
-        ])
-    } else {
-        0
-    };
     let (err, fatal) = err_convert(hdr.icmp6_type, hdr.icmp6_code);
     let e = Icmp6Err {
         ty: hdr.icmp6_type,
@@ -323,15 +320,17 @@ fn handle_error(
         info,
         ifindex: in_dev.ifindex(),
         offender,
-        inner_src,
-        inner_dst,
-        inner_sport: sport,
-        inner_dport: dport,
-        inner_seq,
+        inner: quote,
+        l4_off,
+        inner_src: ih.src(),
+        inner_dst: ih.dst(),
+        inner_sport: u16::from_be_bytes([l4[0], l4[1]]),
+        inner_dport: u16::from_be_bytes([l4[2], l4[3]]),
+        inner_seq: u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]),
         err,
         fatal,
     };
-    match inner_proto {
+    match ih.nexthdr {
         crate::net::inet6::ipv6::NEXTHDR_TCP => crate::net::tcp::tcp6_err(net, &e),
         crate::net::inet6::ipv6::NEXTHDR_UDP => crate::net::udp::udp6_err(net, &e),
         _ => {}

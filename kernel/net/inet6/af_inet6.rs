@@ -5,15 +5,18 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
-use crate::net::NetNamespace;
+use crate::net::dgram::RxInfo;
+use crate::net::errqueue::{EE_ORIGIN_ICMP6, ExtErr, err_skb};
 use crate::net::inet::af_inet::{IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, Inet, ipf};
 use crate::net::inet::ipv4::pmtu;
+use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, Ipv6Addr};
 use crate::net::msg::{Cmsg, cmsgs};
 use crate::net::sock::Sock;
 use crate::net::socket::{
     AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
+use crate::net::{IpAddr, NetNamespace};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
@@ -269,6 +272,37 @@ pub fn addrform(established: bool) -> Result<OptOut, KernelError> {
         return Err(KernelError::NotConnected);
     }
     Ok(OptOut::Int(i32::from(AF_INET6)))
+}
+
+/// Queue an ICMPv6 error for a socket with IPV6_RECVERR, and for no
+/// other (Linux ipv6_icmp_error): the offending packet's destination
+/// and `port` become msg_name, `payload` (the packet from there on, as
+/// far as quoted) the data.
+pub fn ipv6_icmp_error(sk: &Sock, inet6: &Inet6, e: &Icmp6Err<'_>, port: u16, payload: &[u8]) {
+    if !inet6.flag(ip6f::RECVERR) {
+        return;
+    }
+    let ee = ExtErr {
+        errno: e.err as u32,
+        origin: EE_ORIGIN_ICMP6,
+        ty: e.ty,
+        code: e.code,
+        info: e.info,
+        addr: IpAddr::V6(e.inner_dst),
+        port,
+        offender: IpAddr::V6(e.offender),
+        rx: Some(RxInfo {
+            ifindex: e.ifindex,
+            daddr: IpAddr::V6(e.inner_src),
+            saddr: IpAddr::V6(e.offender),
+            dport: port,
+            ..Default::default()
+        }),
+    };
+    // Linux: skb_clone(GFP_ATOMIC); no clone, no queued error
+    if let Some(skb) = err_skb(payload, ee) {
+        sk.queue_err(skb);
+    }
 }
 
 /// Shared IPv6 socket state (Linux `struct ipv6_pinfo`).

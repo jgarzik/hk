@@ -105,7 +105,7 @@ use crate::net::inet::af_inet::{self, IPPROTO_TCP as PROTO_TCP, Inet, ipf};
 use crate::net::inet::icmp::{IcmpErr, code, icmp_type};
 use crate::net::inet::ipv4::{self, Ipv4Addr, pmtu};
 use crate::net::inet::port::BindInfo;
-use crate::net::inet6::af_inet6::{Inet6, ip6f};
+use crate::net::inet6::af_inet6::{self, Inet6, ip6f};
 use crate::net::inet6::icmpv6::{self, Icmp6Err};
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
 use crate::net::mib::*;
@@ -1476,30 +1476,6 @@ fn rcv(
     tcp_demux(net, skb, s, t, dev, dif, ops);
 }
 
-/// Queue an ICMPv6 error onto `sk.errq` for `IPV6_RECVERR` (Linux `ipv6_icmp_error`).
-fn ip6_icmp_error(sk: &Sock, e: &Icmp6Err, err: KernelError) {
-    let ee = crate::net::errqueue::ExtErr {
-        errno: err as u32,
-        origin: crate::net::errqueue::EE_ORIGIN_ICMP6,
-        ty: e.ty,
-        code: e.code,
-        info: e.info,
-        addr: IpAddr::V6(e.inner_dst),
-        port: e.inner_dport,
-        offender: IpAddr::V6(e.offender),
-        rx: Some(crate::net::dgram::RxInfo {
-            ifindex: e.ifindex,
-            daddr: IpAddr::V6(e.inner_src),
-            saddr: IpAddr::V6(e.offender),
-            dport: e.inner_dport,
-            ..Default::default()
-        }),
-    };
-    if let Some(skb) = crate::net::errqueue::err_skb(&[], ee) {
-        sk.queue_err(skb);
-    }
-}
-
 /// An ICMP or ICMPv6 error as TCP acts on it, whatever its family
 /// (Linux tcp_v4_err and tcp_v6_err past their reading of type and
 /// code)
@@ -1520,12 +1496,12 @@ struct TcpErr {
 /// RFC 6069 for IPv6 (Linux tcp_v6_err before tcp_ld_RTO_revert): only
 /// "no route to destination" lets a backed-off retransmit timer step
 /// back
-fn revert6(e: &Icmp6Err) -> bool {
+fn revert6(e: &Icmp6Err<'_>) -> bool {
     e.ty == icmpv6::ty::DEST_UNREACH && e.code == icmpv6::code::NOROUTE
 }
 
 /// An ICMPv6 error quoting one of our IPv6 TCP segments (Linux `tcp_v6_err`).
-pub fn tcp6_err(net: &NetNamespace, e: &Icmp6Err) {
+pub fn tcp6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
     use icmpv6::ty;
     let t = Tuple::v6(e.inner_src, e.inner_sport, e.inner_dst, e.inner_dport);
     let seq = Seq::new(e.inner_seq);
@@ -1541,18 +1517,18 @@ pub fn tcp6_err(net: &NetNamespace, e: &Icmp6Err) {
             return;
         }
     };
-    let recverr = s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR));
     let te = TcpErr {
         seq,
         err: e.err,
         mtu: e.toobig().then_some(e.info),
         revert: revert6(e),
-        recverr,
+        recverr: s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR)),
     };
-    // Linux ipv6_icmp_error: nothing without IPV6_RECVERR
+    // Linux tcp_v6_err: the segment from its TCP header on; nothing
+    // without IPV6_RECVERR
     s.icmp_err(&te, || {
-        if recverr {
-            ip6_icmp_error(&s.sk, e, e.err);
+        if let Some(i6) = &s.inet6 {
+            af_inet6::ipv6_icmp_error(&s.sk, i6, e, e.inner_dport, e.l4());
         }
     });
 }

@@ -9,6 +9,8 @@
 //! - ICMP6_ERR_TOOBIG: packet too big fails the socket with EMSGSIZE
 //!   unless it does no path MTU discovery (IPV6_PMTUDISC_DONT) or takes
 //!   no path MTUs (IPV6_PMTUDISC_INTERFACE)
+//! - ICMP6_ERR_PAYLOAD: the queued error's data is what the offending
+//!   datagram carried, as far as the error quotes it (ipv6_icmp_error)
 
 use hk_syscall::{
     AF_INET6, IPPROTO_ICMPV6, IPV6_MTU_DISCOVER, IPV6_RECVERR, SOCK_RAW, SOL_IPV6, sys_bind,
@@ -27,19 +29,20 @@ use crate::net::sk::{
 const EPROTO: i64 = 71;
 const EMSGSIZE: i64 = 90;
 const EACCES: i64 = 13;
-const ENETUNREACH: i64 = 101;
-const ECONNREFUSED: i64 = 111;
+pub const ENETUNREACH: i64 = 101;
+pub const ECONNREFUSED: i64 = 111;
 const EHOSTUNREACH: i64 = 113;
 
 pub const DEST_UNREACH: u8 = 1;
-const PKT_TOOBIG: u8 = 2;
+pub const PKT_TOOBIG: u8 = 2;
 const TIME_EXCEED: u8 = 3;
 const PARAMPROB: u8 = 4;
 
-const NEXTHDR_UDP: u8 = 17;
-const SO_EE_ORIGIN_ICMP6: u8 = 3;
+pub const NEXTHDR_UDP: u8 = 17;
+const NEXTHDR_DEST: u8 = 60;
+pub const SO_EE_ORIGIN_ICMP6: u8 = 3;
 /// The discard port: nobody listens
-const PEER: u16 = 9;
+pub const PEER: u16 = 9;
 const PMTUDISC_DONT: i32 = 0;
 const PMTUDISC_INTERFACE: i32 = 4;
 
@@ -47,6 +50,7 @@ pub fn run_tests() {
     crate::helpers::println(b"=== ICMPv6 Error Tests ===");
     in_netns(b"ICMP6_ERR_UDP", udp_errs);
     in_netns(b"ICMP6_ERR_TOOBIG", toobig);
+    in_netns(b"ICMP6_ERR_PAYLOAD", payload);
 }
 
 /// A raw ICMPv6 socket with lo up
@@ -86,8 +90,48 @@ pub fn send_err(
     sys_sendto(icmp, &p, 0, &sin6(LO6, 0, 0)) - p.len() as i64
 }
 
+/// Send over lo the ICMPv6 error (`ty`, `code`, `info`) about the
+/// packet `quote`
+pub fn send_quote(icmp: i32, ty: u8, code: u8, info: u32, quote: &[u8]) -> i64 {
+    let mut p = [0u8; 8 + 96];
+    let n = 8 + quote.len();
+    (p[0], p[1]) = (ty, code);
+    p[4..8].copy_from_slice(&info.to_be_bytes());
+    p[8..n].copy_from_slice(quote);
+    sys_sendto(icmp, &p[..n], 0, &sin6(LO6, 0, 0)) - n as i64
+}
+
+/// A packet from ::1 to ::1 as an error quotes it: the IPv6 header, a
+/// destination options header if `opts`, then `l4` of protocol
+/// `proto`; its length
+pub fn quote6(out: &mut [u8; 96], proto: u8, opts: bool, l4: &[u8]) -> usize {
+    let ext = if opts { 8 } else { 0 };
+    out.fill(0);
+    out[0] = 0x60;
+    out[4..6].copy_from_slice(&((ext + l4.len()) as u16).to_be_bytes());
+    (out[6], out[7]) = (if opts { NEXTHDR_DEST } else { proto }, 64);
+    out[8..24].copy_from_slice(&LO6);
+    out[24..40].copy_from_slice(&LO6);
+    if opts {
+        // Its next header, 8 bytes in all, a PadN option of six
+        out[40..44].copy_from_slice(&[proto, 0, 1, 4]);
+    }
+    out[40 + ext..40 + ext + l4.len()].copy_from_slice(l4);
+    40 + ext + l4.len()
+}
+
+/// The header of a UDP datagram from `sport` to the discard port that
+/// carries `data`
+pub fn udp_hdr(sport: u16, data: usize) -> [u8; 8] {
+    let mut h = [0u8; 8];
+    h[0..2].copy_from_slice(&sport.to_be_bytes());
+    h[2..4].copy_from_slice(&PEER.to_be_bytes());
+    h[4..6].copy_from_slice(&((8 + data) as u16).to_be_bytes());
+    h
+}
+
 /// A UDP socket on ::1 connected to the discard port, and its port
-fn connected(recverr: bool) -> (i32, u16) {
+pub fn connected(recverr: bool) -> (i32, u16) {
     let u = udp6();
     sys_bind(u, &sin6(LO6, 0, 0));
     sys_connect(u, &sin6(LO6, PEER, 0));
@@ -99,7 +143,7 @@ fn connected(recverr: bool) -> (i32, u16) {
 
 /// The socket's error once an ICMPv6 error had time to arrive: at once
 /// when one is reported, after a short wait when none is
-fn so_error(u: i32, want: i64) -> i64 {
+pub fn so_error(u: i32, want: i64) -> i64 {
     if want != 0 {
         poll1(u, 0, 500);
     } else {
@@ -108,10 +152,14 @@ fn so_error(u: i32, want: i64) -> i64 {
     i64::from(getint(u, SO_ERROR).1)
 }
 
-/// The queued error's (errno, origin, type, code), or the failure
-fn queued(u: i32) -> Result<(i64, u8, u8, u8), i64> {
-    let (mut buf, mut ctl) = ([0u8; 64], [0u8; 128]);
-    let (r, _, clen) = recv_msg(u, &mut buf, &mut ctl, MSG_ERRQUEUE);
+/// A queued error's (errno, origin, type, code)
+pub type Ee = (i64, u8, u8, u8);
+
+/// The queued error's data, read into `buf`, and what it says; or the
+/// failure
+pub fn queued_data(u: i32, buf: &mut [u8]) -> Result<(usize, Ee), i64> {
+    let mut ctl = [0u8; 128];
+    let (r, _, clen) = recv_msg(u, buf, &mut ctl, MSG_ERRQUEUE);
     if r < 0 {
         return Err(r);
     }
@@ -120,7 +168,12 @@ fn queued(u: i32) -> Result<(i64, u8, u8, u8), i64> {
         return Err(-2);
     }
     let errno = u32::from_ne_bytes([ee[0], ee[1], ee[2], ee[3]]);
-    Ok((errno.into(), ee[4], ee[5], ee[6]))
+    Ok((r as usize, (errno.into(), ee[4], ee[5], ee[6])))
+}
+
+/// What the queued error says, or the failure
+fn queued(u: i32) -> Result<Ee, i64> {
+    queued_data(u, &mut [0u8; 64]).map(|(_, ee)| ee)
 }
 
 fn udp_errs(name: &'static [u8]) -> bool {
@@ -189,6 +242,37 @@ fn toobig(name: &'static [u8]) -> bool {
         t.eq(why, so_error(u, want), want);
         close(u);
     }
+    close(icmp);
+    !t.failed()
+}
+
+/// Linux ipv6_icmp_error: the error is queued with the offending
+/// packet, read from its payload on
+fn payload(name: &'static [u8]) -> bool {
+    const PORT_UNREACH: u8 = 4;
+    let mut t = T::new(name);
+    let Some(icmp) = icmp_socket(&mut t) else {
+        return false;
+    };
+    let (u, port) = connected(true);
+    let mut l4 = [0u8; 16];
+    l4[..8].copy_from_slice(&udp_hdr(port, 8));
+    l4[8..].copy_from_slice(b"payload!");
+    let mut q = [0u8; 96];
+    let n = quote6(&mut q, NEXTHDR_UDP, false, &l4);
+    let sent = send_quote(icmp, DEST_UNREACH, PORT_UNREACH, 0, &q[..n]);
+    t.eq(b"sent", sent, 0);
+    poll1(u, 0, 500);
+    let mut buf = [0u8; 64];
+    let got = queued_data(u, &mut buf);
+    let want = (ECONNREFUSED, SO_EE_ORIGIN_ICMP6, DEST_UNREACH, PORT_UNREACH);
+    t.ok(
+        b"queued",
+        got == Ok((8, want)),
+        got.map_or_else(|e| e, |g| g.0 as i64),
+    );
+    t.ok(b"data", &buf[..8] == b"payload!", buf[0].into());
+    close(u);
     close(icmp);
     !t.failed()
 }

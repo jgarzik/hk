@@ -1233,12 +1233,6 @@ layout (file splits and moves), C6 redesign.
   skipped to reach its transport header. Linux icmpv6_notify:
   ipv6_skip_exthdr, the protocol's err_handler (icmpv6_err to ping_err
   for an echo), then raw6_icmp_error for every protocol.
-- **net: ICMPv6 errors queue no payload** (C1). `Icmp6Err` carries the
-  quoted ports and sequence number only, so `udp6_err` and
-  `tcp::ip6_icmp_error` queue an IPV6_RECVERR message with no data.
-  Linux ipv6_icmp_error queues the offending packet from its payload
-  on. Hand the handlers the quoted packet, as `IcmpErr.inner` does for
-  IPv4.
 - **net: packet too big is learned before the socket is asked** (C1).
   `icmpv6::handle_error` updates `pmtu6` for every PKT_TOOBIG and
   raises an MTU below 1280 to 1280. Linux leaves the update to the

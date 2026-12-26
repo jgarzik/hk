@@ -44,6 +44,8 @@ fn icmp6_noroute_alone_reverts() {
             info: 0,
             ifindex: 1,
             offender: Ipv6Addr::LOOPBACK,
+            inner: &[],
+            l4_off: 0,
             inner_src: Ipv6Addr::LOOPBACK,
             inner_dst: Ipv6Addr::LOOPBACK,
             inner_sport: 1,
