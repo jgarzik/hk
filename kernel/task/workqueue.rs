@@ -303,8 +303,21 @@ pub struct DelayedWork {
 impl DelayedWork {
     /// Create a new delayed work item
     pub fn new<F: FnMut() + Send + 'static>(func: F) -> Self {
+        Self::of(Work::new(func))
+    }
+
+    /// Fallible variant of [`DelayedWork::new`] for objects made on a
+    /// path that can report ENOMEM (a syscall)
+    pub fn try_new<F: FnMut() + Send + 'static>(
+        func: F,
+    ) -> Result<Self, crate::util::error::KernelError> {
+        Work::try_new(func).map(Self::of)
+    }
+
+    /// `work`, on no list
+    fn of(work: Work) -> Self {
         Self {
-            work: Work::new(func),
+            work,
             wake_tick: 0,
             seq: 0,
             queued_seq: 0,

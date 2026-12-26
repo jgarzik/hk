@@ -37,7 +37,7 @@ use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::time::hrtimer::HrClock;
 use crate::uaccess::copy_to_user;
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kalloc::try_arc_cyclic;
+use crate::util::kalloc::try_arc;
 use crate::util::list::ArcList;
 
 /// The completion side, under `Kioctx.comp`
@@ -127,38 +127,39 @@ fn aio_wake(e: &WaitEntry, mode: WakeMode, key: usize) -> crate::sync::waitqueue
 
 impl Kioctx {
     /// A context over `ring`, for `max_reqs` requests asked (Linux
-    /// ioctx_alloc); not yet in a table
+    /// ioctx_alloc); not yet in a table. ENOMEM.
     pub fn new(ring: Arc<AioRing>, max_reqs: u32) -> KernelResult<Arc<Self>> {
         let nr = ring.nr();
-        let ctx = try_arc_cyclic(|me: &Weak<Self>| {
-            let w = me.clone();
-            Self {
-                id: AtomicU32::new(0),
-                user_id: AtomicU64::new(0),
-                max_reqs,
-                ring: ring.clone(),
-                dead: AtomicBool::new(false),
-                avail: AtomicU32::new(nr - 1),
-                comp: IrqSpinlock::new(Comp {
-                    tail: 0,
-                    completed: 0,
-                }),
-                ring_lock: crate::sync::Mutex::new(()),
-                wait: WaitQueue::new(),
-                active: IrqSpinlock::new(ArcList::new()),
-                reqs: AtomicUsize::new(0),
-                users: AtomicUsize::new(0),
-                idle: WaitQueue::new(),
-                reap: IrqSpinlock::new(ArcList::new()),
-                reap_work: crate::util::kalloc::arc_nofail(IrqSpinlock::new(DelayedWork::new(
-                    move || {
-                        if let Some(c) = w.upgrade() {
-                            c.reap_all();
-                        }
-                    },
-                ))),
+        // The reap work is made first, so each allocation can fail; it
+        // is told of the context once that exists (`me`, set once)
+        let me: Arc<spin::Once<Weak<Self>>> = try_arc(spin::Once::new())?;
+        let w = me.clone();
+        let reap_work = try_arc(IrqSpinlock::new(DelayedWork::try_new(move || {
+            if let Some(c) = w.get().and_then(Weak::upgrade) {
+                c.reap_all();
             }
+        })?))?;
+        let ctx = try_arc(Self {
+            id: AtomicU32::new(0),
+            user_id: AtomicU64::new(0),
+            max_reqs,
+            ring,
+            dead: AtomicBool::new(false),
+            avail: AtomicU32::new(nr - 1),
+            comp: IrqSpinlock::new(Comp {
+                tail: 0,
+                completed: 0,
+            }),
+            ring_lock: crate::sync::Mutex::new(()),
+            wait: WaitQueue::new(),
+            active: IrqSpinlock::new(ArcList::new()),
+            reqs: AtomicUsize::new(0),
+            users: AtomicUsize::new(0),
+            idle: WaitQueue::new(),
+            reap: IrqSpinlock::new(ArcList::new()),
+            reap_work,
         })?;
+        me.call_once(|| Arc::downgrade(&ctx));
         Ok(ctx)
     }
 

@@ -19,6 +19,10 @@
 //!   reports the file's events
 //! - FAULT_INJECT_XATTR: setxattr/getxattr value buffers fail with
 //!   ENOMEM (Linux kvmalloc), no panic
+//! - FAULT_INJECT_AIO_POLL: an IOCB_CMD_POLL io_submit without memory
+//!   for the request, its work or its wait entry is EAGAIN (Linux
+//!   aio_get_req), at several failure points; the context goes on
+//!   working and io_destroy does not wait for a request never made
 //! - FAULT_INJECT_CGROUP_MKDIR: after each failed mkdir of a cgroup the
 //!   name is still free (nothing half made)
 //! - FAULT_INJECT_KNOBS: the debugfs knobs (failslab/ignore-gfp-wait,
@@ -51,7 +55,7 @@ pub fn run_tests() {
     }
     let fd = fd as i32;
     let reach = Reach::new(false);
-    let calls: [Case; 12] = [
+    let calls: [Case; 13] = [
         (b"SOCKETPAIR", socketpair, close_pair),
         (b"SOCKET_INET", || sys_socket(2, 1, 0), close_one),
         (b"PIPE2", pipe2, close_pair),
@@ -64,6 +68,7 @@ pub fn run_tests() {
         (b"XATTR", xattr, |_| {}),
         (b"PROC_READDIR", || getdents(c"/proc"), |_| {}),
         (b"TASK_READDIR", || getdents(c"/proc/self/task"), |_| {}),
+        (b"IO_SETUP", io_setup, io_destroy),
     ];
     for (name, call, undo) in calls {
         run(fd, name, call, undo);
@@ -72,6 +77,7 @@ pub fn run_tests() {
     run(fd, b"FORK", fork, |_| {});
     cgroup_procs(fd);
     epoll_add(fd);
+    aio_poll(fd);
     cgroup_mkdir(fd);
     set(fd, 0);
     drop(reach);
@@ -386,6 +392,81 @@ fn creat() -> i64 {
     let fd = sys_open(p, O_CREAT | O_RDWR, 0o600);
     sys_unlink(p);
     fd
+}
+
+/// io_setup of a small context: its id (a user address), or the error
+fn io_setup() -> i64 {
+    let mut id = 0u64;
+    match hk_syscall::sys_io_setup(8, &mut id) {
+        0 => id as i64,
+        e => e,
+    }
+}
+
+fn io_destroy(id: i64) {
+    // SAFETY: the context `io_setup` just made; nothing uses its ring
+    unsafe { hk_syscall::sys_io_destroy(id as u64) };
+}
+
+/// IOCB_CMD_POLL submitted with the 1st, 2nd, ... allocation failing:
+/// the request, its work and its wait entry (one allocation in Linux,
+/// aio_get_req) fail with EAGAIN, anything else with ENOMEM; a request
+/// taken completes when the pipe is written, and so does one submitted
+/// after all the failures
+fn aio_poll(fd: i32) {
+    const EAGAIN: i64 = -11;
+    const ENOMEM: i64 = -12;
+    const POLLIN: u64 = 1;
+    let mut t = crate::harness::T::new(b"FAULT_INJECT_AIO_POLL");
+    let id = io_setup();
+    let mut p = [0i32; 2];
+    if !t.ok(b"setup", id > 0 && sys_pipe2(&mut p, 0) == 0, id) {
+        return t.done();
+    }
+    let ctx = id as u64;
+    // The ring's header mapped before a fault can fail: a submit that
+    // cannot read the context's id there is EINVAL (Linux lookup_ioctx)
+    // SAFETY: the ring's first page is mapped at the context id
+    let nr = unsafe { (ctx as *const u32).add(1).read_volatile() };
+    t.ok(b"ring mapped", nr != 0, i64::from(nr));
+    let cb = hk_syscall::Iocb::poll(p[0], POLLIN, 7);
+    // Written, the pipe completes the poll taken; then it is drained
+    let complete = |t: &mut crate::harness::T, why: &'static [u8]| {
+        let mut ev = [hk_syscall::IoEvent::default(); 1];
+        let mut b = [0u8; 1];
+        sys_write(p[1] as u64, b"x");
+        let n = hk_syscall::sys_io_getevents(ctx, 1, &mut ev, None);
+        t.ok(why, n == 1 && ev[0].data == 7 && ev[0].res == 1, n);
+        sys_read(p[0] as u64, &mut b);
+    };
+    let (mut again, mut done) = (0, false);
+    for nth in 1..=MAX_NTH {
+        set(fd, nth);
+        let r = hk_syscall::sys_io_submit(ctx, &[&cb]);
+        let left = get(fd);
+        set(fd, 0);
+        match r {
+            1 => complete(&mut t, b"event of a taken request"),
+            EAGAIN => again += 1,
+            ENOMEM => {}
+            _ => {
+                t.eq(b"submit", r, EAGAIN);
+            }
+        }
+        if left != 0 {
+            done = true;
+            break;
+        }
+    }
+    t.ok(b"got through", done, 0);
+    // At least the request, its work and its wait entry
+    t.ok(b"EAGAIN failure points", again >= 4, again);
+    t.eq(b"submit after", hk_syscall::sys_io_submit(ctx, &[&cb]), 1);
+    complete(&mut t, b"event after");
+    sys_close(p[0] as u64);
+    sys_close(p[1] as u64);
+    io_destroy(id);
+    t.done();
 }
 
 /// fork; the child exits at once

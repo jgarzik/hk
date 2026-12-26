@@ -1255,11 +1255,6 @@ layout (file splits and moves), C6 redesign.
   pushes to a `Vec`, where Linux returns ENOMEM (__split_vma, dup_mmap);
   `remove_range` and `split_at` ignore a failed split. Allocate fallibly
   and return ENOMEM; merge `split_at` into `split_at_checked`.
-- **io: aio panics on allocation failure** (C1). `PollIocb::new`
-  (`io/aio/poll.rs`, io_submit) and `Kioctx::new` (`io/aio/ctx.rs`,
-  io_setup) use `arc_nofail`. Make both fallible (`DelayedWork` has no
-  `try_new`) and return ENOMEM, as `PollArm::new` in io_uring does
-  (Linux aio_poll, ioctx_alloc).
 
 ### C2 hygiene
 
