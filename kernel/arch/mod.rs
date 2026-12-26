@@ -841,22 +841,23 @@ pub struct PerCpuCommon {
     /// Preemption count — tracks nested critical sections (spinlocks,
     /// explicit `preempt_disable`)
     pub preempt_count: core::sync::atomic::AtomicU32,
-    /// The running task (`*const Task`; 0: the boot task,
+    /// The running task (null: the boot task,
     /// `task::current::INIT_TASK`), set by the scheduler at each switch
-    pub curr: core::sync::atomic::AtomicUsize,
+    /// ([`Self::set_curr`]); `current()` dereferences it
+    curr: core::sync::atomic::AtomicPtr<crate::task::Task>,
 }
 
 impl PerCpuCommon {
     /// Create an uninitialized shared per-CPU block.
     pub const fn uninit() -> Self {
-        use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+        use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32};
         Self {
             cpu_id: AtomicU32::new(0),
             is_online: AtomicBool::new(false),
             irq_user: AtomicBool::new(false),
             interrupt_depth: AtomicU32::new(0),
             preempt_count: AtomicU32::new(0),
-            curr: AtomicUsize::new(0),
+            curr: AtomicPtr::new(core::ptr::null_mut()),
         }
     }
 
@@ -868,7 +869,7 @@ impl PerCpuCommon {
         self.irq_user.store(false, Relaxed);
         self.interrupt_depth.store(0, Relaxed);
         self.preempt_count.store(0, Relaxed);
-        self.curr.store(0, Relaxed);
+        self.curr.store(core::ptr::null_mut(), Relaxed);
     }
 
     /// Logical CPU id.
@@ -890,16 +891,21 @@ impl PerCpuCommon {
         self.is_online.load(core::sync::atomic::Ordering::Acquire)
     }
 
-    /// Current task pointer (`*const Task`, 0 for boot task).
+    /// The running task (null for the boot task)
     #[inline]
-    pub fn curr(&self) -> usize {
+    pub fn curr(&self) -> *const crate::task::Task {
         self.curr.load(core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Record the running task pointer.
+    /// Record the running task.
+    ///
+    /// # Safety
+    /// `p` is null or a task that stays allocated until this CPU's
+    /// `curr` is next set: `current()` on that CPU dereferences it.
     #[inline]
-    pub fn set_curr(&self, p: usize) {
-        self.curr.store(p, core::sync::atomic::Ordering::Relaxed);
+    pub unsafe fn set_curr(&self, p: *const crate::task::Task) {
+        self.curr
+            .store(p.cast_mut(), core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Current interrupt nesting depth.
@@ -960,10 +966,10 @@ pub trait PerCpuOps {
         Self::try_current_common().map(PerCpuCommon::id)
     }
 
-    /// The running task (`*const Task`), 0 for the boot task
-    /// (before the first switch, or before per-CPU data exists)
+    /// The running task, null for the boot task (before the first
+    /// switch, or before per-CPU data exists)
     #[inline]
-    fn current_task_ptr() -> usize {
+    fn current_task_ptr() -> *const crate::task::Task {
         match Self::try_current_common() {
             Some(c) => c.curr(),
             None => crate::task::current::no_percpu_task(),
@@ -971,17 +977,23 @@ pub trait PerCpuOps {
     }
 
     /// Record the task this CPU switches to (the scheduler, with the
-    /// run-queue lock held; the run queue keeps it alive)
+    /// run-queue lock held)
+    ///
+    /// # Safety
+    /// `p` is a task that stays allocated until this CPU next switches
+    /// (the run queue's reference to its running task): `current()`
+    /// dereferences it.
     #[inline]
-    fn set_current_task_ptr(p: usize) {
+    unsafe fn set_current_task_ptr(p: *const crate::task::Task) {
         if let Some(c) = Self::try_current_common() {
-            c.set_curr(p);
+            // SAFETY: the caller's
+            unsafe { c.set_curr(p) };
         }
     }
 
-    /// The task running on CPU `cpu` (`*const Task`, 0 for its
-    /// boot task): a racy snapshot (Linux task_curr)
-    fn current_task_ptr_of(cpu: u32) -> usize {
+    /// The task running on CPU `cpu` (null for its boot task): a racy
+    /// snapshot (Linux task_curr), to compare, not to dereference
+    fn current_task_ptr_of(cpu: u32) -> *const crate::task::Task {
         Self::common_of(cpu)
             .expect("PerCpuOps::current_task_ptr_of: cpu out of range")
             .curr()
@@ -1625,7 +1637,7 @@ mod tests {
         let pc = PerCpuCommon::uninit();
         assert_eq!(pc.id(), 0);
         assert!(!pc.is_online());
-        assert_eq!(pc.curr(), 0);
+        assert!(pc.curr().is_null());
         assert_eq!(pc.interrupt_depth(), 0);
         assert!(!pc.irq_from_user());
         assert_eq!(pc.preempt_count(), 0);
@@ -1637,8 +1649,10 @@ mod tests {
         pc.set_online();
         assert!(pc.is_online());
 
-        pc.set_curr(0xdead_beef);
-        assert_eq!(pc.curr(), 0xdead_beef);
+        let t = &raw const crate::task::current::INIT_TASK;
+        // SAFETY: a static task
+        unsafe { pc.set_curr(t) };
+        assert!(core::ptr::eq(pc.curr(), t));
 
         // Nested IRQ user/kernel tracking
         assert!(!pc.irq_from_user());
@@ -1662,7 +1676,7 @@ mod tests {
         // Re-init resets mutable counters
         pc.init(0);
         assert_eq!(pc.id(), 0);
-        assert_eq!(pc.curr(), 0);
+        assert!(pc.curr().is_null());
         assert_eq!(pc.preempt_count(), 0);
         assert_eq!(pc.interrupt_depth(), 0);
         assert!(!pc.irq_from_user());

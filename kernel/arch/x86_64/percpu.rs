@@ -149,7 +149,8 @@ pub fn init_bsp(apic_id: u32) {
     percpu.init(0, apic_id);
 
     // Set GS base to point to our per-CPU data; no user GS base yet
-    set_gs_base(percpu.as_ptr() as u64);
+    // SAFETY: CPU 0's block in the static per-CPU array
+    unsafe { set_gs_base(percpu.as_ptr() as u64) };
     write_user_gsbase(0);
     crate::task::current::PERCPU_UP.store(true, Ordering::Release);
 
@@ -172,7 +173,9 @@ pub fn init_ap(apic_id: u32) -> u32 {
     percpu.init(cpu_id, apic_id);
 
     // Set GS base to point to our per-CPU data; no user GS base yet
-    set_gs_base(percpu.as_ptr() as u64);
+    // SAFETY: this CPU's block (the id claimed above) in the static
+    // per-CPU array
+    unsafe { set_gs_base(percpu.as_ptr() as u64) };
     write_user_gsbase(0);
 
     // Mark as online
@@ -215,7 +218,11 @@ fn wrmsr(msr: u32, v: u64) {
 use super::msr::rdmsr;
 
 /// Set the GS base register (this CPU's per-CPU pointer)
-pub fn set_gs_base(addr: u64) {
+///
+/// # Safety
+/// `addr` is this CPU's `ArchPerCpu`, which is never freed: every
+/// per-CPU access of the kernel goes through it from here on.
+unsafe fn set_gs_base(addr: u64) {
     wrmsr(MSR_GS_BASE, addr);
 }
 

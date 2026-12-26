@@ -1740,16 +1740,14 @@ layout (file splits and moves), C6 redesign.
   __arm_smccc_hvc takes its arguments in x0-x3. Bind the PSCI arguments
   to fixed registers (`inout("x0")`), make `tmp` an `out`, declare x0-x3
   clobbered and drop `nomem`.
-- **arch: safe setters install pointers the kernel later dereferences**
-  (C1). `set_gs_base` (`arch/x86_64/percpu.rs`), `set_kernel_stack`
-  (`arch/x86_64/cpu.rs`), `PerCpuOps::set_current_task_ptr` and
-  `PerCpuCommon::set_curr` (the word `current()` turns into `&Task`,
-  `task/current.rs`) and `UserPteOps::free_table_frame` (`arch/mod.rs`)
-  are safe fns of an integer that is later dereferenced or freed; their
-  SAFETY comments state the caller's duties (`doc/UNSAFE.md` rules 3 and
-  4). aarch64's `set_tpidr_el1` is an `unsafe fn`. Make each an
-  `unsafe fn` with `# Safety`, or private to its caller; keep `curr` as
-  an `AtomicPtr<Task>`.
+- **arch: `UserPteOps::free_table_frame` is a safe fn that frees by
+  physical address** (C1). `free_table_frame` (`arch/mod.rs`) turns any
+  `u64` into an `OwnedFrame` and drops it; its SAFETY comment states the
+  caller's duty (a frame from `alloc_table_frame` that no table or TLB
+  still names; `doc/UNSAFE.md` rules 3 and 4). Make it an `unsafe fn`
+  with `# Safety`; its callers are the page-table code (`mm/pgtable`:
+  `walker.rs` and its two test arches, `gather.rs`, `mod.rs`), each of
+  which has to say why its frame is unreachable.
 - **arch: port I/O is a safe fn to any port, also in the module ABI**
   (C1). `outb`, `outw`, `outl` and the reads (`arch/x86_64/io.rs`) are
   safe pub fns, and `abi/syms.rs` declares `hk_ioport_inb` and

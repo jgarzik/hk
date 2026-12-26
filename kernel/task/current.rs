@@ -16,11 +16,11 @@ pub static PERCPU_UP: AtomicBool = AtomicBool::new(false);
 /// no user code yet) is the boot task, root like Linux init_task;
 /// after `init_bsp` it is a bug or a corrupted per-CPU pointer, so fail
 /// closed instead of guessing credentials
-pub fn no_percpu_task() -> usize {
+pub fn no_percpu_task() -> *const Task {
     if PERCPU_UP.load(Ordering::Acquire) {
         panic!("current task: no per-CPU data");
     }
-    0
+    core::ptr::null()
 }
 
 /// The boot task (Linux init_task): current on each CPU until it first
@@ -214,12 +214,13 @@ pub fn current() -> Cur {
             };
         }
     }
-    let p = CurrentArch::current_task_ptr() as *const Task;
+    let p = CurrentArch::current_task_ptr();
     let task = if p.is_null() {
         &INIT_TASK
     } else {
-        // SAFETY: a nonzero `curr` is the task this CPU switched to,
-        // kept alive by its run queue until it has switched away for good
+        // SAFETY: a non-null `curr` is the task this CPU switched to
+        // (`set_current_task_ptr`'s contract), kept alive by its run
+        // queue until it has switched away for good
         unsafe { &*p }
     };
     Cur {

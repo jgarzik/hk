@@ -526,7 +526,7 @@ mod imp {
         {
             use crate::arch::{CurrentArch, PerCpuOps};
             crate::cpu::try_this_id()?;
-            let p = CurrentArch::current_task_ptr() as *const crate::task::Task;
+            let p = CurrentArch::current_task_ptr();
             if p.is_null() {
                 return None;
             }

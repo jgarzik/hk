@@ -655,7 +655,9 @@ pub(in crate::task) fn install_boot_init_task(cpu: u32, task: &TaskRef) {
     rq.add_nr(1);
     task.started.store(true, Ordering::Release);
     rq.curr = Arc::into_raw(task.clone());
-    CurrentArch::set_current_task_ptr(rq.curr as usize);
+    // SAFETY: the reference the run queue took just above, kept while
+    // the task is its `curr`
+    unsafe { CurrentArch::set_current_task_ptr(rq.curr) };
 }
 
 /// Start a new task: the scheduler takes its reference and queues it
@@ -835,7 +837,10 @@ fn make_current(rq: &mut CpuRunQueue, t: &Task) -> (u64, *const crate::mm::Mm, (
         s.membarrier_state.store(st, Ordering::Relaxed);
         s.curr_rank.store(rank(t), Ordering::Relaxed);
     }
-    CurrentArch::set_current_task_ptr(core::ptr::from_ref::<Task>(t) as usize);
+    // SAFETY: the task this CPU switches to: its run queue's `curr`,
+    // whose reference is dropped only after the switch away from it
+    // (`finish_task_switch`)
+    unsafe { CurrentArch::set_current_task_ptr(core::ptr::from_ref::<Task>(t)) };
     // Linux prepare_task
     t.se.set_on_cpu(true);
     // Its runtime counts from now (Linux set_next_entity, set_next_task_*)
@@ -1548,7 +1553,7 @@ pub fn wait_task_inactive(p: &Task) -> bool {
 /// CPU (it is the caller, or not running) or not running at all.
 pub fn kick_process(t: &Task) {
     let cpu = t.cpu();
-    let running = CurrentArch::current_task_ptr_of(cpu) == core::ptr::from_ref::<Task>(t) as usize;
+    let running = core::ptr::eq(CurrentArch::current_task_ptr_of(cpu), t);
     if running && crate::cpu::try_this_id() != Some(cpu) {
         crate::smp::smp_send_reschedule(cpu);
     }

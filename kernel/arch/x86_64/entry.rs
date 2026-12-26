@@ -493,7 +493,8 @@ pub unsafe fn enter_user(entry: u64, sp: u64, kstack_top: u64, syscall_nr: u64) 
             ..Default::default()
         });
     }
-    super::cpu::set_kernel_stack(kstack_top);
+    // SAFETY: the current task's kernel stack (the caller's contract)
+    unsafe { super::cpu::set_kernel_stack(kstack_top) };
     // A new program image starts with the initial FP/SIMD state
     super::fpu::load_init_state();
     // Its return to user mode (a signal may be pending, the slice used up)

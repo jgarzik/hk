@@ -331,8 +331,13 @@ pub fn init_gdt() {
 /// top_of_stack (`syscall_entry`); called from switch_to.S at every
 /// context switch. A kernel thread (`stack_top == 0`) never runs in
 /// user mode and leaves both alone.
+///
+/// # Safety
+/// `stack_top` is 0 or the top of the kernel stack of the task this
+/// CPU runs (or switches to): the CPU and `syscall_entry` build the
+/// next entry frame below it.
 #[unsafe(no_mangle)]
-pub extern "C" fn set_kernel_stack(stack_top: u64) {
+pub unsafe extern "C" fn set_kernel_stack(stack_top: u64) {
     if stack_top == 0 {
         return;
     }
