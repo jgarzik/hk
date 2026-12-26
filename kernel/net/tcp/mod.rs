@@ -1592,8 +1592,8 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
         err,
         mtu: e.frag_needed().then_some(e.info),
         revert: unreach && e.code <= code::HOST_UNREACH,
-        recverr: s.inet.flag(ipf::RECVERR)
-            || s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR)),
+        // IP_RECVERR, for an AF_INET6 socket too
+        recverr: s.inet.flag(ipf::RECVERR),
     };
     s.icmp_err(&te, || {
         af_inet::ip_icmp_error(&s.sk, e, err, t.rport, &l4[..8]);

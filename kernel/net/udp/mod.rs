@@ -47,7 +47,7 @@ use crate::net::core::features;
 use crate::net::core::sock_reuseport::{self, ReuseCb};
 use crate::net::csum::{csum as raw_csum, csum_view, finish, pseudo};
 use crate::net::dgram;
-use crate::net::errqueue::{EE_ORIGIN_ICMP, EE_ORIGIN_ICMP6, EE_ORIGIN_LOCAL, ExtErr};
+use crate::net::errqueue::{EE_ORIGIN_ICMP6, EE_ORIGIN_LOCAL, ExtErr};
 use crate::net::gso::{Gso, GsoType};
 use crate::net::inet::af_inet::{
     self, IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_UDP, Inet, RxInfo, SOL_IP, rt_tos2priority,
@@ -563,22 +563,11 @@ impl UdpSock {
             .map(|rt| rt.mtu.max(IPV6_MIN_MTU))
     }
 
-    /// Queue a local `EMSGSIZE` error on `Sock::errq` for IPv4 or dual-stack IPv6.
+    /// Queue a local `EMSGSIZE` error of an IPv4 send, an `AF_INET6`
+    /// socket's to a v4-mapped peer too: `IP_RECVERR` asks for it
+    /// (Linux ip_local_error; udpv6_sendmsg hands such a send to
+    /// udp_sendmsg)
     fn local_error4(&self, errno: KernelError, daddr: Ipv4Addr, dport: u16, mtu: u32) {
-        if self.family == Family::Inet6 && self.inet6().flag(ip6f::RECVERR) {
-            let ee = ExtErr {
-                errno: errno as u32,
-                origin: EE_ORIGIN_LOCAL,
-                info: mtu,
-                addr: IpAddr::V6(Ipv6Addr::from_ipv4_mapped(daddr)),
-                port: dport,
-                ..Default::default()
-            };
-            if let Some(skb) = crate::net::errqueue::err_skb(&[], ee) {
-                self.sk.queue_err(skb);
-            }
-            return;
-        }
         af_inet::ip_local_error(&self.sk, &self.inet, errno, daddr, dport, mtu);
     }
 
@@ -1107,8 +1096,8 @@ impl UdpSock {
             m.daddr = rt.daddr;
         }
         (skb.mark, skb.priority) = (d.mark, d.priority);
-        let recverr = self.inet.flag(af_inet::ipf::RECVERR)
-            || self.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR));
+        // Linux udp_send_skb: IP_RECVERR, whatever the socket's family
+        let recverr = self.inet.flag(af_inet::ipf::RECVERR);
         match ipv4::ip_send_rt(&self.sk.net, rt, skb, IPPROTO_UDP as u8, p) {
             Ok(()) => Ok(true),
             Err(KernelError::MessageTooLong) => Err(KernelError::MessageTooLong),
@@ -2346,24 +2335,9 @@ pub fn udp_err(net: &NetNamespace, e: &crate::net::inet::icmp::IcmpErr<'_>) {
     let Some((err, hard)) = e.errno(s.inet.pmtudisc()) else {
         return;
     };
-    let recverr6 = s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR));
-    let recverr4 = s.inet.flag(af_inet::ipf::RECVERR);
-    if recverr6 {
-        let ee = ExtErr {
-            errno: err as u32,
-            origin: EE_ORIGIN_ICMP,
-            ty: e.ty,
-            code: e.code,
-            info: e.info,
-            addr: IpAddr::V6(Ipv6Addr::from_ipv4_mapped(e.inner_daddr())),
-            port: dport,
-            offender: IpAddr::V6(Ipv6Addr::from_ipv4_mapped(e.from)),
-            rx: Some(e.rx),
-        };
-        if let Some(skb) = crate::net::errqueue::err_skb(&l4[UDP_HLEN..], ee) {
-            s.sk.queue_err(skb);
-        }
-    } else if recverr4 {
+    // Linux __udp4_lib_err: IP_RECVERR, for an AF_INET6 socket too
+    // (IPV6_RECVERR is __udp6_lib_err's)
+    if s.inet.flag(af_inet::ipf::RECVERR) {
         af_inet::ip_icmp_error(&s.sk, e, err, dport, &l4[UDP_HLEN..]);
     } else if !hard || !s.connected.load(Ordering::Acquire) {
         return;

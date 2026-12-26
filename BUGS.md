@@ -184,11 +184,7 @@ Routing:
   or inner headers too with fib_multipath_hash_policy (hk has neither
   sysctl).
 
-Sockets' ICMP errors (`net/tcp/mod.rs`, `net/udp/mod.rs`):
-- IPV6_RECVERR stands in for IP_RECVERR when an AF_INET6 socket gets an
-  ICMPv4 error or sends to a v4-mapped address (`tcp_err`, `udp_err`,
-  `UdpSock::xmit`). Linux tests the IP_RECVERR bit alone there
-  (tcp_v4_err, __udp4_lib_err, udp_send_skb).
+Sockets' ICMP errors (`net/tcp/mod.rs`):
 - A TCP handshake's ICMPv4 error is queued for MSG_ERRQUEUE only with
   IP_RECVERR (`tcp_err`). Linux tcp_v4_err calls ip_icmp_error for
   every socket in SYN_SENT or SYN_RECV; only ipv6_icmp_error asks for
