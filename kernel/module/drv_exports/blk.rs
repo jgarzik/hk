@@ -754,10 +754,6 @@ impl MqOps for ModMqOps {
     fn depth(&self) -> usize {
         self.ops.depth
     }
-
-    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
-        self
-    }
 }
 
 impl Drop for ModMqOps {
