@@ -2216,33 +2216,6 @@ pub fn d_exchange(a: &DentryRef, b: &DentryRef) {
     __d_move(a, b, true);
 }
 
-/// Global root dentry anchor (keeps the namespace root dentry pinned for
-/// liveness via `set_root`).
-///
-/// The dentry cache itself consists of the global hash table
-/// (`DENTRY_HASHTABLE`) and the unused-dentry LRU list (`DENTRY_LRU`).
-pub struct DentryCache {
-    /// Root dentry of the namespace (pinned for liveness via `set_root`)
-    _root: SpinRwLock<Option<DentryRef>>,
-}
-
-impl DentryCache {
-    /// Create a new empty dentry cache
-    pub const fn new() -> Self {
-        Self {
-            _root: SpinRwLock::new(None),
-        }
-    }
-
-    /// Set the root dentry
-    pub fn set_root(&self, root: DentryRef) {
-        *self._root.write() = Some(root);
-    }
-}
-
-/// Global dentry cache instance
-pub static DCACHE: DentryCache = DentryCache::new();
-
 // Rename locking helpers (Linux lock_rename pattern)
 
 /// Check if `ancestor` is an ancestor of `child` in the directory tree

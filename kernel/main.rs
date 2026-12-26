@@ -422,7 +422,6 @@ fn mnt_init() {
             return;
         }
     };
-    fs::DCACHE.set_root(root_mount.root.clone());
     let _ = ramfs_create_dir(&root_mount.root, b"dev");
 }
 

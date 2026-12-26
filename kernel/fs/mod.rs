@@ -51,7 +51,7 @@ pub mod filesystems;
 pub use crate::util::error::KernelError;
 use crate::util::error::KernelResult;
 pub use dac::{MAY_EXEC, MAY_READ, MAY_WRITE};
-pub use dentry::{DCACHE, Dentry, DentryRef, is_subdir};
+pub use dentry::{Dentry, DentryRef, is_subdir};
 pub use file::{
     DirContext, DirEntry, DriverPages, FMode, File, FileOps, FileRef, MmapKind, MmapReq, MmapSpec,
     RwFlags, file_count, flags,
