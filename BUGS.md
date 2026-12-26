@@ -1600,12 +1600,51 @@ layout (file splits and moves), C6 redesign.
   CPU. Linux queues an irq_work (wake_up_klogd) and splits
   update_process_times from sched_tick. Add a per-CPU irq_work list
   (`doc/LOCKING.md`), convert the flags, add `update_process_times`.
-- **tree-wide: ID allocators** (C3). PidMap, fdbits, IPC ids and
-  wrapping counters (bpf map ids, mqueue ids) move onto `util/ida.rs` or
-  an IDR. `PidMap::alloc` probes one number per atomic `fetch_or` (Linux
-  idr_alloc_cyclic). `util/ida.rs` is one contiguous bitmap (Linux: an
-  xarray of chunks), so a large one (`UNNAMED_DEV_IDA`) copies itself
-  under its lock as it grows and needs a large GFP_ATOMIC block.
+- **tree-wide: ID allocators** (C3). Linux has two, both on the
+  xarray (lib/idr.c): the ida (a number) and the idr (a number that
+  names a pointer). hk has `util/ida.rs`, one contiguous bitmap that
+  copies itself under its lock as it grows and needs one block for the
+  whole map (`UNNAMED_DEV_IDA` is the large one), and no idr: each
+  user that needs one wrote its own. In order:
+  - `mm/cache/xarray.rs` is Linux lib/xarray.c and depends on nothing
+    in mm: move it to `util/xarray.rs`. It has no free-slot tracking
+    (Linux XA_FLAGS_TRACK_FREE: XA_FREE_MARK is carried by empty slots
+    too and kept up the tree), so the lowest free index cannot be found
+    in a walk of the tree's height. Add it (`find_free`). Without it a
+    chunked ida walks every full chunk below the first free one, which
+    is slower than the bitmap scan it would replace.
+  - `util/ida.rs` as Linux ida_alloc_range: the tree holds
+    IDA_BITMAP_BITS chunks (a bitmap that fits an entry is stored as
+    the entry itself), XA_FREE_MARK on those with room; `min` and `max`
+    (ENOSPC past `max`, where `try_alloc_min` has no bound); nodes and
+    a chunk are allocated with the lock dropped (xas_nomem), so nothing
+    is copied and no block is larger than a chunk. `free` is called in
+    any context (`devpts::pty_free_index`): an emptied chunk can go
+    there only if the heap may be freed there, else it stays.
+  - `util/idr.rs`: Linux struct idr over the same tree: `idr_alloc`,
+    `idr_alloc_cyclic` (the cursor of idr_get_cursor), `idr_find`
+    (RCU), `idr_remove`, `idr_replace`, `idr_get_next`.
+  - Pids (`task/pid.rs`): `PidMap` is the bitmap of Linux before the
+    idr, and `PidMap::alloc` probes one number per atomic `fetch_or`
+    for up to pid_max turns; lookup is a separate hash (`HASH`,
+    `find_pid_ns`). Linux alloc_pid: idr_alloc_cyclic(RESERVED_PIDS,
+    pid_max) per namespace under pidmap_lock (idr_preload before it),
+    find_pid_ns is idr_find under RCU, free_pid is idr_remove. One idr
+    per `PidNamespace` replaces both the map and the hash; the lock
+    stays `PIDMAP_LOCK`, the read side changes from hash chains to the
+    tree (`doc/LOCKING.md`).
+  - bpf ids (`NEXT_MAP_ID` in `bpf/map.rs`, `NEXT_PROG_ID` in
+    `bpf/prog.rs`): wrapping `fetch_add` counters, so an id can repeat
+    and nothing finds an object by its id. Linux bpf_map_alloc_id and
+    bpf_prog_alloc_id: idr_alloc_cyclic(1, INT_MAX) under map_idr_lock
+    and prog_idr_lock, removed when the object is freed.
+  - IPC ids (`ipc/util.rs`): `IpcIdsInner::entries` is a red-black tree
+    with its own cyclic index search (`last_idx`); Linux ipc_idr_alloc
+    is idr_alloc or idr_alloc_cyclic on `ipcs_idr`.
+  - Stay as they are, as in Linux: fd numbers on the fd table's own
+    bitmap (`task/fdbits.rs`; fs/file.c open_fds), and `MQ_NEXT_ID`
+    (`ipc/mqueue.rs`), which numbers inodes (get_next_ino) and names
+    nothing.
 - **modules: NUL scans are written per driver** (C3). The kernel reads
   and fills NUL-terminated fields through `util/string.rs` (`strnlen`,
   `until_nul`, `cstr`, `strscpy_pad`), which a module cannot reach:
