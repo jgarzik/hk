@@ -139,9 +139,9 @@ fn file_mapping(sb: &SuperBlock, inode: &InodeRef) {
     // tmpfs charges its pages (Linux shmem_inode_acct_blocks)
     if let Some((a, noswap)) = tmpfs::with(sb, |t| (t.page_acct(), t.is_noswap())) {
         if noswap {
-            inode.i_mapping().set_flags(filemap::AS_UNEVICTABLE);
+            inode.i_mapping().set_flags(filemap::AsFlags::UNEVICTABLE);
         } else {
-            inode.i_mapping().set_flags(filemap::AS_SHMEM);
+            inode.i_mapping().set_flags(filemap::AsFlags::SHMEM);
         }
         inode.i_mapping().set_aops(&TMPFS_AOPS, Some(inode));
         inode.i_mapping().set_acct(a);
@@ -152,7 +152,7 @@ fn file_mapping(sb: &SuperBlock, inode: &InodeRef) {
             .seals
             .store(crate::mm::cache::memfd::F_SEAL_SEAL, Ordering::Relaxed);
     } else {
-        inode.i_mapping().set_flags(filemap::AS_UNEVICTABLE);
+        inode.i_mapping().set_flags(filemap::AsFlags::UNEVICTABLE);
         inode.i_mapping().set_aops(&RAMFS_AOPS, None);
     }
 }

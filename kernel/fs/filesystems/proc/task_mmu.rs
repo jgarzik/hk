@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::paging;
 use crate::fs::KernelError;
 use crate::mm::alloc::page::{Page, phys_to_page};
-use crate::mm::cache::filemap::AS_SHMEM;
+use crate::mm::cache::filemap::AsFlags;
 use crate::mm::pgtable::pagewalk::{PteWalk, walk_pte_range};
 use crate::mm::pgtable::{PgTables, Pmd};
 use crate::mm::reclaim::swap::swapfile::swap_count;
@@ -359,7 +359,7 @@ fn show_vma_flags(out: &mut KVec<u8>, v: &Vma) -> Result<(), KernelError> {
     let shmem = v
         .file()
         .and_then(|x| x.get_inode())
-        .is_some_and(|i| i.i_mapping().has_flag(AS_SHMEM));
+        .is_some_and(|i| i.i_mapping().has_flag(AsFlags::SHMEM));
     let account = (!shared && v.is_writable()) || (shared && shmem);
     out.try_extend_from_slice(b"VmFlags: ")?;
     for (on, name) in [

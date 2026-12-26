@@ -246,8 +246,10 @@ fn can_do_file_pageout(vma: &Vma) -> bool {
 fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64, pageout: bool) {
     let has_file = vma.file().is_some();
     let is_shmem = vma.file().is_some_and(|f| {
-        f.get_inode()
-            .is_some_and(|i| i.i_mapping().has_flag(crate::mm::cache::filemap::AS_SHMEM))
+        f.get_inode().is_some_and(|i| {
+            i.i_mapping()
+                .has_flag(crate::mm::cache::filemap::AsFlags::SHMEM)
+        })
     });
     let file_ok = can_do_file_pageout(vma);
     // Linux madvise_pageout: skip shared non-anonymous VMAs without write/owner access

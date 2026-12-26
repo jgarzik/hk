@@ -2,7 +2,7 @@
 //! (Linux `mm/shmem.c`)
 
 use super::filemap::{
-    AS_SHMEM, AddressSpace, Lookup, PAGE_SIZE, count_file, find_get, grab, lookup_entry, page,
+    AddressSpace, AsFlags, Lookup, PAGE_SIZE, count_file, find_get, grab, lookup_entry, page,
     put_page, remove, set_uptodate, uptodate,
 };
 use crate::FRAME_ALLOCATOR;
@@ -45,7 +45,7 @@ pub(super) fn shmem_swapin(
     index: u64,
     e: SwapEntry,
 ) -> Result<Option<LockedFolio>, KernelError> {
-    let kind = if m.has_flag(AS_SHMEM) {
+    let kind = if m.has_flag(AsFlags::SHMEM) {
         crate::mm::memcontrol::ChargeKind::Shmem
     } else {
         crate::mm::memcontrol::ChargeKind::File

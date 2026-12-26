@@ -2546,7 +2546,8 @@ pub struct Zone {
     (`maybe_dma_pinned`), and `PG_WRITEBACK` check.
   - Classification & pinning: anon pages classify via `PG_ANON`; non-anon
     page-cache pages call `filemap::classify_reclaim_folio` (checks
-    `PG_UPTODATE`, `locked_mapping`, `AS_UNEVICTABLE`, `AS_SHMEM`, and
+    `PG_UPTODATE`, `locked_mapping`, `AsFlags::UNEVICTABLE`,
+    `AsFlags::SHMEM`, and
     `host_igrab`). Regular file pages additionally take
     `super_trylock_shared` (`s_umount` read trylock so unmount never
     deadlocks). Drop order is strictly `PG_locked` -> `s_umount` -> `iput`
@@ -2567,7 +2568,8 @@ pub struct Zone {
       `PG_locked` + `s_umount` read held; permitted ONLY for `kswapd0` via
       `ScanControl.may_writepage`).
     - Shmem/tmpfs (`PG_SWAPBACKED` on `InactiveAnon`/`ActiveAnon` for
-      `AS_SHMEM` mappings; `noswap` tmpfs keeps `AS_UNEVICTABLE`):
+      `AsFlags::SHMEM` mappings; `noswap` tmpfs keeps
+      `AsFlags::UNEVICTABLE`):
       `shmem::shmem_pageout` allocates a swap slot, writes via
       `swap_write_page` (only `PG_locked` held during I/O), and takes the
       XArray slot ref (`swap_duplicate`).

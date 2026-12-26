@@ -2071,11 +2071,6 @@ layout (file splits and moves), C6 redesign.
   or bound the item by an `unsafe trait` with that contract.
 
 ### C2 hygiene
-- **mm: `Gfp` and the `AS_*` flags are raw `u32`** (C2). `Gfp(pub u32)`
-  (`mm/alloc/page_alloc.rs`; `util/kalloc.rs` reads and builds the raw
-  word) and the `AS_*` flags of `AddressSpace` (`mm/cache/filemap.rs`;
-  set by ramfs, tested by `/proc/<pid>/smaps`), where STYLE asks for
-  bitflags. Convert; make the `Gfp` field private.
 - **fs: the `fs/posix_lock.rs` module doc says POSIX locks go on exec**
   (C2). The header says locks "ARE released on exec()" and belong to
   (inode, PID) pairs; the owner is the descriptor table
