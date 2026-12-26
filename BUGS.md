@@ -184,6 +184,16 @@ Routing:
   or inner headers too with fib_multipath_hash_policy (hk has neither
   sysctl).
 
+Sockets' ICMP errors (`net/tcp/mod.rs`, `net/udp/mod.rs`):
+- IPV6_RECVERR stands in for IP_RECVERR when an AF_INET6 socket gets an
+  ICMPv4 error or sends to a v4-mapped address (`tcp_err`, `udp_err`,
+  `UdpSock::xmit`). Linux tests the IP_RECVERR bit alone there
+  (tcp_v4_err, __udp4_lib_err, udp_send_skb).
+- A TCP handshake's ICMPv4 error is queued for MSG_ERRQUEUE only with
+  IP_RECVERR (`tcp_err`). Linux tcp_v4_err calls ip_icmp_error for
+  every socket in SYN_SENT or SYN_RECV; only ipv6_icmp_error asks for
+  the socket's RECVERR bit.
+
 Netlink (`net/netlink/`):
 - A new link is announced before and after its flags. A veth whose peer
   is asked to be up is created (Linux: ENOTCONN, the peer being opened
@@ -1169,6 +1179,26 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
+- **net: no net.ipv4.ip_nonlocal_bind** (C1). `Inet::nonlocal_bind`
+  (`net/inet/af_inet.rs`) knows the socket's FREEBIND and TRANSPARENT
+  bits only; Linux inet_can_nonlocal_bind also takes the namespace's
+  sysctl, which `NetSysctl` lacks. The AF_INET bind of TCP, UDP, raw
+  and ping sockets and the v4-mapped bind of AF_INET6 ones go by it.
+- **net: a v4-mapped any address does not lock the bound address**
+  (C1). `UdpSock`'s mapped bind (`net/udp/mod.rs`) sets `addr_lock`
+  only for an IPv4 address that is not 0.0.0.0, and TCP's `bind6`
+  likewise. Linux __inet6_bind sets SOCK_BINDADDR_LOCK for every
+  address but `::`, `::ffff:0.0.0.0` included, so a later disconnect
+  keeps the source address there and resets it here.
+- **net: IPv6 options take a one-byte value** (C1). `Inet6::setsockopt`
+  (`net/inet6/af_inet6.rs`) reads its boolean and integer options with
+  `OptIn::int_or_byte`, which is do_ip_setsockopt's rule. Linux
+  do_ipv6_setsockopt fails every option shorter than an int with
+  EINVAL.
+- **net: IPV6_CHECKSUM is every IPv6 socket's** (C1). `Inet6::setsockopt`
+  and `getsockopt` handle it for TCP, UDP and ping sockets too. Linux
+  has it in do_rawv6_setsockopt alone (ENOPROTOOPT elsewhere), and
+  refuses it on an ICMPv6 raw socket (EINVAL). Move it to `RawSock`.
 - **net: ICMPv6 errors reach TCP and UDP sockets only** (C1).
   `icmpv6::handle_error` (`net/inet6/icmpv6.rs`) dispatches on the
   quoted next header to `tcp6_err` and `udp6_err`: raw IPv6 and ping
