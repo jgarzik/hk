@@ -1547,12 +1547,6 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
-- **net: tests the Packet Too Big and advertisement fixes lack** (C1).
-  `user/boot_tester/net/tcp/err6.rs` has no case for an MTU below 1280
-  nor for SO_ERROR staying 0 with IPV6_PMTUDISC_DONT;
-  `net/ndisc_na.rs` none for a target link-layer option of the wrong
-  length; `net/ndisc_ra.rs` none for an address with less than two
-  hours left nor for a valid lifetime of 0.
 - **cgroup: control files are cut at a page** (C1). `OpenAttr::fill`
   (`fs/filesystems/kernfs/vfs.rs`) cuts every attribute's text at
   `ATTR_MAX - 1`, cgroup files included, so `cgroup.procs` and

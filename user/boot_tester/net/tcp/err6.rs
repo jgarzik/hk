@@ -10,7 +10,8 @@
 //! - TCP6_TOOBIG_WANT, _DONT, _INTERFACE, _OMIT: a packet too big
 //!   lowers the connection's MSS unless the socket takes no path MTU
 //!   from the network (IPV6_PMTUDISC_INTERFACE, IPV6_PMTUDISC_OMIT);
-//!   IPV6_PMTUDISC_DONT still takes it
+//!   IPV6_PMTUDISC_DONT still takes it. One that names an MTU below
+//!   1280 lowers nothing, and none is an error of the socket's
 //! - TCP_BAD_HDR: a segment too short for its header, or for the header
 //!   length it states, is discarded and counted in InSegs alone; a
 //!   header length below 20 bytes is counted in InErrs; IPv4 and IPv6
@@ -157,19 +158,21 @@ fn soft_err(name: &'static [u8]) -> bool {
     !t.failed()
 }
 
-/// The MSS of `c` after a packet too big for `mtu` about its next
-/// segment
-fn mss_after_toobig(t: &mut T, icmp: i32, tap: i32, disc: Option<i32>) -> (i64, i64) {
+/// The MSS of `c` before and after a packet too big for `mtu` about
+/// its next segment, which is no error of the socket's whatever
+/// becomes of it
+fn mss_after_toobig(t: &mut T, icmp: i32, tap: i32, disc: Option<i32>, mtu: u32) -> (i64, i64) {
     let (c, s, cport, sport) = pair6(t);
     if let Some(d) = disc {
         t.eq(b"IPV6_MTU_DISCOVER", setint(c, IPV6_MTU_DISCOVER, d), 0);
     }
     let seq = next_seq(t, tap, c, s, cport);
     let before = i64::from(getint(c, TCP_MAXSEG).1);
-    let sent = send_err(icmp, PKT_TOOBIG, 0, 1280, NEXTHDR_TCP, (cport, sport), seq);
+    let sent = send_err(icmp, PKT_TOOBIG, 0, mtu, NEXTHDR_TCP, (cport, sport), seq);
     t.eq(b"sent", sent, 0);
     sleep_ms(20);
     let after = i64::from(getint(c, TCP_MAXSEG).1);
+    t.eq(b"no error", getint(c, SO_ERROR).1.into(), 0);
     close(c);
     close(s);
     (before, after)
@@ -190,8 +193,11 @@ fn toobig(name: &'static [u8]) -> bool {
         return false;
     };
     let tap = bound(SOCK_DGRAM, ETH_P_IPV6, 1);
-    let (before, after) = mss_after_toobig(&mut t, icmp, tap, disc);
+    // An MTU below IPv6's least is not believed (tcp_v6_err)
+    let (before, after) = mss_after_toobig(&mut t, icmp, tap, disc, 1000);
     t.ok(b"mss before", before > 1280, before);
+    t.eq(b"below 1280: kept", after, before);
+    let (before, after) = mss_after_toobig(&mut t, icmp, tap, disc, 1280);
     if lowers {
         t.ok(b"lowered", after <= 1280 - 40 - 20, after);
     } else {

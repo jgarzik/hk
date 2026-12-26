@@ -41,6 +41,16 @@
 //!   under duplicate detection ends that run; the address is
 //!   tentative until a run begun after the device came up is over
 //!   (addrconf_ifdown, addrconf_del_dad_work, fixup_permanent_addr)
+//! - NDISC_RA_FLOOR: an address with less than two hours left keeps
+//!   what it has left, whether an advertisement says five seconds or
+//!   none; none deprecates it
+//! - NDISC_RA_FOREVER: the on-link route of a prefix advertised for
+//!   ever does not expire when an address set by hand in the prefix
+//!   goes and the advertised one stays
+//! - NDISC_RA_SLLA_LEN: an advertisement whose source link-layer
+//!   address option is not as long as the device's addresses makes
+//!   its router a default router and nothing else: no address of its
+//!   prefix (ndisc_router_discovery: ndisc_opt_addr_data)
 
 use hk_syscall::{SOCK_RAW, sys_send};
 
@@ -75,6 +85,9 @@ pub fn run_tests() {
     in_netns(b"NDISC_RA_TWO_HOURS", two_hours);
     in_netns(b"NDISC_RA_KEEP_DOWN", keep_down);
     in_netns(b"NDISC_DAD_RESTART", dad_restart);
+    in_netns(b"NDISC_RA_FLOOR", floor);
+    in_netns(b"NDISC_RA_FOREVER", forever);
+    in_netns(b"NDISC_RA_SLLA_LEN", slla_len);
 }
 
 /// A prefix information option: the prefix, its length, flags and
@@ -412,6 +425,120 @@ fn two_hours(name: &'static [u8]) -> bool {
     t.eq(b"dealt with", settle(&mut nl, 1, &|nl| via(nl, 3, d)), 1);
     let v = valid(&mut nl);
     t.ok(b"longer", v > 99_900 && v <= 100_000, v);
+    close(h.tap);
+    !t.failed()
+}
+
+fn floor(name: &'static [u8]) -> bool {
+    const IFA_F_DEPRECATED: u32 = 0x20;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some(h) = Host::new(&mut t, &mut nl, b"fl0\0", b"fl1\0") else {
+        return false;
+    };
+    let d = h.dev;
+    let mut pio = Pio {
+        prefix: PREFIX,
+        len: 64,
+        flags: PIO_AUTO,
+        valid: 600,
+    };
+    pio.prefix[5] = 0xd6;
+    let addr = slaac(pio.prefix, h.mac);
+    t.eq(b"link-local", settle(&mut nl, 1, &|nl| addrs(nl, d)), 1);
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"address", settle(&mut nl, 2, &|nl| addrs(nl, d)), 2);
+    // Less than two hours left: an advertisement cuts nothing off
+    // it, whether it says five seconds or none
+    for (n, valid) in [(2, 5), (3, 0)] {
+        pio.valid = valid;
+        t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+        t.eq(b"send", h.advertise(n, 600, None), 0);
+        t.eq(b"dealt with", settle(&mut nl, 1, &|nl| via(nl, n, d)), 1);
+        let (f, p, v) = ifa_of(&mut nl, d, addr).unwrap_or((0, 0, 0));
+        t.ok(b"what was left", v > 580 && v <= 600, v.into());
+        t.ok(b"preferred", p <= valid, p.into());
+        if valid == 0 {
+            t.ok(b"deprecated", f & IFA_F_DEPRECATED != 0, f.into());
+        }
+    }
+    close(h.tap);
+    !t.failed()
+}
+
+fn forever(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some(h) = Host::new(&mut t, &mut nl, b"fe0\0", b"fe1\0") else {
+        return false;
+    };
+    let d = h.dev;
+    let mut pio = Pio {
+        prefix: PREFIX,
+        len: 64,
+        flags: PIO_ONLINK | PIO_AUTO,
+        valid: u32::MAX,
+    };
+    pio.prefix[5] = 0xd7;
+    let prefix = pio.prefix;
+    t.eq(b"link-local", settle(&mut nl, 1, &|nl| addrs(nl, d)), 1);
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"address", settle(&mut nl, 2, &|nl| addrs(nl, d)), 2);
+    let mut by_hand = prefix;
+    by_hand[15] = 9;
+    t.eq(b"by hand", add_addr6(&mut nl, d, by_hand, 64).into(), 0);
+    t.eq(b"gone again", del_addr6(&mut nl, d, by_hand, 64).into(), 0);
+    // The advertised address is there for ever, and so is its route
+    let left = core::cell::Cell::new(0);
+    let n = count6(&mut nl, &|r| {
+        let it = r.dst == prefix && r.dst_len == 64 && r.oif == d;
+        if it {
+            left.set(r.expires);
+        }
+        it
+    });
+    t.eq(b"route stays", n, 1);
+    t.eq(b"for ever", left.get().into(), 0);
+    close(h.tap);
+    !t.failed()
+}
+
+fn slla_len(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some(h) = Host::new(&mut t, &mut nl, b"fs0\0", b"fs1\0") else {
+        return false;
+    };
+    let d = h.dev;
+    let (src, mac) = node(4);
+    let mut prefix = PREFIX;
+    prefix[5] = 0xd8;
+    // The option two units long, then the prefix for 600 seconds
+    let mut m = [0u8; 64];
+    m[0] = RA;
+    m[6..8].copy_from_slice(&600u16.to_be_bytes());
+    m[16..24].copy_from_slice(&slla(mac));
+    m[17] = 2;
+    let o = &mut m[32..64];
+    (o[0], o[1], o[2], o[3]) = (OPT_PREFIX, 4, 64, PIO_ONLINK | PIO_AUTO);
+    o[4..8].copy_from_slice(&600u32.to_be_bytes());
+    o[8..12].copy_from_slice(&600u32.to_be_bytes());
+    o[16..32].copy_from_slice(&prefix);
+    t.eq(b"link-local", settle(&mut nl, 1, &|nl| addrs(nl, d)), 1);
+    t.eq(b"send", h.send(&src, &ALL_NODES, &m), 0);
+    t.eq(b"its router", settle(&mut nl, 1, &|nl| via(nl, 4, d)), 1);
+    // One in order after it, dealt with: so was the first
+    t.eq(b"send", h.advertise(5, 600, None), 0);
+    t.eq(b"dealt with", settle(&mut nl, 1, &|nl| via(nl, 5, d)), 1);
+    t.eq(b"no address", addrs(&mut nl, d), 1);
+    let routes = count6(&mut nl, &|r| r.dst == prefix && r.dst_len == 64);
+    t.eq(b"no route", routes, 0);
     close(h.tap);
     !t.failed()
 }

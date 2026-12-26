@@ -13,6 +13,9 @@
 //!   solicited; in mode 2 the sender must be in the prefix of an address
 //!   of the device; an advertisement for the host's own address is
 //!   never learned from
+//! - NDISC_NA_TLLA_LEN: an advertisement whose target link-layer
+//!   address option is not as long as the device's address takes is
+//!   dropped whole (ndisc_opt_addr_data)
 
 use crate::harness::T;
 use crate::net::ipv6::add_addr6;
@@ -42,6 +45,55 @@ pub fn run_tests() {
     crate::net::device::vdev::ensure_vdev_modules();
     in_netns(b"NDISC_NA_UPDATE", update);
     in_netns(b"NDISC_NA_UNTRACKED", untracked);
+    in_netns(b"NDISC_NA_TLLA_LEN", tlla_len);
+}
+
+/// A reachable entry for neighbour `node(n)`
+fn track(nl: &mut Nl, dev: u32, n: u8) -> i64 {
+    let (addr, mac) = node(n);
+    let mut hdr = [0u8; 12];
+    hdr[0] = AF_INET6;
+    hdr[4..8].copy_from_slice(&dev.to_ne_bytes());
+    hdr[8..10].copy_from_slice(&NUD_REACHABLE.to_ne_bytes());
+    let mut r = Req::new(RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_EXCL, &hdr);
+    r.attr(NDA_DST, &addr).attr(NDA_LLADDR, &mac);
+    nl.ack(&mut r).into()
+}
+
+fn tlla_len(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some(h) = host(&mut t, &mut nl) else {
+        return false;
+    };
+    t.eq(b"second neighbour", track(&mut nl, h.dev, 2), 0);
+    let (addr, mac) = node(1);
+    // Two units long: an address and eight bytes more
+    let mut m = [0u8; 40];
+    (m[0], m[4]) = (NA, OVERRIDE);
+    m[8..24].copy_from_slice(&addr);
+    (m[24], m[25]) = (OPT_TLLA, 2);
+    m[26..32].copy_from_slice(&[2, 0, 0, 0, 0xee, 1]);
+    t.eq(b"send", h.send(&addr, &OWN, &m), 0);
+    // The second neighbour's follows it: once that is in, the first
+    // was dealt with
+    let (addr2, _) = node(2);
+    let mac2 = [2, 0, 0, 0, 0xee, 2];
+    t.ok(b"send", advertise(&h, &addr2, &addr2, OVERRIDE, mac2), 0);
+    let seen = settle(&mut nl, 1, &|nl| {
+        i64::from(neigh(nl, h.dev, &addr2).is_some_and(|(_, l)| l == mac2))
+    });
+    t.eq(b"dealt with", seen, 1);
+    let got = neigh(&mut nl, h.dev, &addr);
+    t.ok(
+        b"dropped",
+        got == Some((NUD_REACHABLE, mac)),
+        got.map_or(-1, |(s, l)| i64::from(s) << 8 | i64::from(l[4])),
+    );
+    close(h.tap);
+    !t.failed()
 }
 
 /// The host with its address, and a reachable neighbour `node(1)`
@@ -49,14 +101,7 @@ fn host(t: &mut T, nl: &mut Nl) -> Option<Host> {
     let h = Host::new(t, nl, b"na0\0", b"na1\0")?;
     t.eq(b"address", add_addr6(nl, h.dev, OWN, 64).into(), 0);
     t.ok(b"local route", local_route(nl, OWN), 0);
-    let (addr, mac) = node(1);
-    let mut hdr = [0u8; 12];
-    hdr[0] = AF_INET6;
-    hdr[4..8].copy_from_slice(&h.dev.to_ne_bytes());
-    hdr[8..10].copy_from_slice(&NUD_REACHABLE.to_ne_bytes());
-    let mut r = Req::new(RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_EXCL, &hdr);
-    r.attr(NDA_DST, &addr).attr(NDA_LLADDR, &mac);
-    t.eq(b"neighbour", nl.ack(&mut r).into(), 0);
+    t.eq(b"neighbour", track(nl, h.dev, 1), 0);
     Some(h)
 }
 

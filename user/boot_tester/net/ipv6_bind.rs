@@ -16,14 +16,15 @@
 //!   EINVAL, but takes a v4-mapped one as an AF_INET socket does
 //! - IPV6_BIND_MAPPED_ANY: ::ffff:0.0.0.0 fixes the socket's address
 //!   as any address but :: does: the source a connect chose stays over
-//!   a disconnect, and a socket bound to a v4-mapped address has no
-//!   way to a native peer (EAFNOSUPPORT)
+//!   a disconnect, and a socket bound to a v4-mapped address, a
+//!   group's too, has no way to a native peer, connecting or sending
+//!   (EAFNOSUPPORT)
 
 use core::ffi::CStr;
 use hk_syscall::{
     AF_INET6, IP_FREEBIND, IP_TRANSPARENT, IPPROTO_ICMPV6, IPV6_FREEBIND, IPV6_HDRINCL,
     IPV6_TRANSPARENT, Opt, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, SOL_IP, SockAddrIn, sys_bind,
-    sys_connect, sys_listen, sys_socket,
+    sys_connect, sys_listen, sys_sendto, sys_socket,
 };
 
 use crate::harness::T;
@@ -31,7 +32,8 @@ use crate::net::ipv6::{LO6, sin6, sockname6};
 use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
 use crate::net::sk::{
-    EADDRNOTAVAIL, EINVAL, ENOPROTOOPT, LO, bind, close, getint, port, setint, tcp,
+    EADDRNOTAVAIL, EFAULT, EINVAL, ENOPROTOOPT, LO, bind, close, getint, port, raw_setsockopt,
+    setint, tcp,
 };
 use crate::proc::sysctl::{reads, write_file};
 
@@ -213,6 +215,24 @@ fn shared(name: &'static [u8]) -> bool {
             t.eq(b"raw HDRINCL off", i64::from(getint(s, IPV6_HDRINCL).1), 0);
             t.eq(b"raw HDRINCL set", setint(s, IPV6_HDRINCL, 1), 0);
             t.eq(b"raw HDRINCL on", i64::from(getint(s, IPV6_HDRINCL).1), 1);
+            // Linux do_rawv6_setsockopt: the raw level has it too,
+            // and the value is read before the option is looked at
+            let zero = 0i32;
+            let (name, at) = (IPV6_HDRINCL.name(), &raw const zero as u64);
+            // SAFETY: an int of ours, then an address the kernel refuses
+            let (raw, null) = unsafe {
+                (
+                    raw_setsockopt(s, IPPROTO_RAW, name, at, 4),
+                    raw_setsockopt(s, IPV6_HDRINCL.level(), name, 0, 4),
+                )
+            };
+            t.eq(b"raw HDRINCL at SOL_RAW", raw, 0);
+            t.eq(
+                b"raw HDRINCL off again",
+                i64::from(getint(s, IPV6_HDRINCL).1),
+                0,
+            );
+            t.eq(b"raw HDRINCL null", null, EFAULT);
             close(s);
             continue;
         }
@@ -266,6 +286,27 @@ fn mcast(name: &'static [u8]) -> bool {
     t.eq(b"tcp mapped multicast", r, 0);
     let (_, r) = bind_with(Kind::Udp, None, MAPPED_MCAST);
     t.eq(b"udp mapped multicast", r, 0);
+    // The AF_INET socket it is likened to (Linux __inet_bind): the
+    // address is the socket's name and no source address, so a connect
+    // takes the route's for both (tcp_v4_connect)
+    let l = tcp();
+    bind(l, LO, 0);
+    sys_listen(l, 2);
+    for (a, an) in [
+        ([224, 0, 0, 1], &b"multicast"[..]),
+        ([127, 255, 255, 255], b"broadcast"),
+    ] {
+        let s = tcp();
+        t.eq(Label::of([b"tcp", b"inet", an]).get(), bind(s, a, 0), 0);
+        let named = crate::net::sk::name(s).0 == a;
+        t.ok(Label::of([b"tcp", an, b"name"]).get(), named, 0);
+        let r = crate::net::sk::connect(s, LO, port(l));
+        t.eq(Label::of([b"tcp", an, b"connect"]).get(), r, 0);
+        let named = crate::net::sk::name(s).0 == LO;
+        t.ok(Label::of([b"tcp", an, b"source"]).get(), named, 0);
+        close(s);
+    }
+    close(l);
     write_file(PING_RANGE, b"1 0");
     !t.failed()
 }
@@ -304,12 +345,26 @@ fn mapped_any(name: &'static [u8]) -> bool {
             close(s);
         }
     }
-    for (addr, an) in [(ANY4, &b"mapped any"[..]), (LO4, b"mapped")] {
+    // ::ffff:224.0.0.1: a group's address is no source, but it is
+    // still the v4-mapped address the socket is bound to
+    let mut group = ANY4;
+    group[12..].copy_from_slice(&[224, 0, 0, 1]);
+    for (addr, an) in [
+        (ANY4, &b"mapped any"[..]),
+        (LO4, b"mapped"),
+        (group, b"mapped group"),
+    ] {
         let s = open(Kind::Udp);
         t.eq(
             Label::of([b"udp", an, b"bind"]).get(),
             sys_bind(s, &sin6(addr, 0, 0)),
             0,
+        );
+        let r = sys_sendto(s, b"x", 0, &sin6(LO6, lp, 0));
+        t.eq(
+            Label::of([b"udp", an, b"send to native"]).get(),
+            r,
+            EAFNOSUPPORT,
         );
         let r = sys_connect(s, &sin6(LO6, lp, 0));
         t.eq(
