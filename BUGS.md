@@ -1555,6 +1555,11 @@ layout (file splits and moves), C6 redesign.
   (look_up_user_keyrings makes both at any lookup and links them).
   `search_process_keyrings` also answers ENOKEY where every keyring it
   searched refused (Linux EACCES).
+- **keys: an id that names no special keyring is ENOKEY** (C1).
+  `keyring::special_keyring` answers ENOKEY for 0, for
+  KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
+  know; Linux lookup_user_key answers EINVAL for those (only
+  keyctl_read_key turns every lookup error into ENOKEY).
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).
