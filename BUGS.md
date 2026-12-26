@@ -1475,9 +1475,20 @@ layout (file splits and moves), C6 redesign.
   safe `read_data` and `write_data` then copy through frame 0, `ring`
   dereferences null and `get_bh` returns a `BhRef` with no lifetime to a
   stack value (`doc/UNSAFE.md` rule 4). No caller does. Linux map_bh
-  fills a buffer read for its state and block number only. Give
-  get_block a `MapBh` type of its own (state, block, size, bdev); that
-  changes `GetBlock` for page-buffer callers and modules.
+  fills a buffer read for its state and block number only. Design: a
+  kernel `MapBh` holds the mapping (`b_state`, `b_blocknr`, `b_size`,
+  the `b_bdev` Weak) and `BufferHead` embeds one as its mapping part;
+  `GetBlock` takes `&MapBh`, so the page-buffer callers in `buffer.rs`
+  pass the page buffer's own (the answer lands in it, as Linux), and
+  mpage, `generic_block_bmap` and `module/fs_dio.rs` a `MapBh` of
+  theirs. The folio, ring, count, data methods and `get_bh` stay on
+  `BufferHead`, which only `folio_alloc_buffers` makes; `new_map` goes.
+  The module ABI splits the same way: get_block's handle (`hk_mod`'s
+  `MapBh`) names a kernel `MapBh` and reaches only `hk_bh_map`, the
+  size, block and state-bit exports; `hk_bh_get`, `hk_bh_read`,
+  `hk_bh_write`, `hk_bh_zero` and the lock, dirty and wait exports
+  (`module/blk_exports.rs`) take a page buffer's handle alone, and
+  `mod_get_block_trampoline` (`module/fs_bridge.rs`) passes the first.
 - **fs: RCU readers get a whole `&Inode` after teardown dropped its
   fields** (C1). `destroy_inode` (`fs/inode.rs`) drops `i_data`, `sb`,
   `i_pipe`, `fsnotify`, `i_flctx` and `i_wb` at once and leaves only the
