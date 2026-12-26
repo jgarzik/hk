@@ -16,6 +16,10 @@
 //! pending set until reaped (Linux exit_signals flushes only its own
 //! queue; the group's goes at release_task), so its status SigBlk and
 //! ShdPnd still show a blocked signal sent to the process
+//!
+//! PROC_CMDLINE_LONG, PROC_ENVIRON_LONG: argument and environment
+//! strings longer than 128 KiB in all read back whole (Linux
+//! get_mm_cmdline and environ_read copy the range a page at a time)
 
 use crate::exec::exec_identity::proc_path;
 use crate::harness::verdict;
@@ -40,6 +44,7 @@ pub fn run_tests() {
     stat_self();
     status_self();
     exec_child();
+    long_strings();
     environ_perm();
     comm_raw();
     zombie_sigign();
@@ -350,6 +355,57 @@ fn exec_child() {
         hk_syscall::sys_nanosleep(&ts, None);
     }
     verdict(b"PROC_PID_STAT_CHILD", ok, n);
+    reap(pid);
+}
+
+/// Bytes of `path` read to its end, and how many of them are `byte`
+fn count(path: &CStr, byte: u8) -> (i64, i64) {
+    let fd = sys_open(path, O_RDONLY, 0);
+    if fd < 0 {
+        return (fd, 0);
+    }
+    let mut buf = [0u8; 4096];
+    let (mut len, mut hits) = (0i64, 0i64);
+    loop {
+        let n = sys_read(fd as u64, &mut buf);
+        if n <= 0 {
+            sys_close(fd as u64);
+            return (if n < 0 { n } else { len }, hits);
+        }
+        len += n;
+        hits += buf[..n as usize].iter().filter(|&&b| b == byte).count() as i64;
+    }
+}
+
+/// A child exec'd with two 100000-byte arguments and two such
+/// environment strings: cmdline and environ hold every byte
+fn long_strings() {
+    const LEN: usize = 100_000;
+    let a = [b'a'; LEN];
+    let e = [b'e'; LEN];
+    let arg: crate::path::Path<{ LEN + 1 }> = crate::path::Path::new().with(&a[..]);
+    let env: crate::path::Path<{ LEN + 1 }> = crate::path::Path::new().with(&e[..]);
+    let mut p = [0i32; 2];
+    sys_pipe2(&mut p, 0);
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_dup3(p[1], 3, 0);
+        let argv = [c"boot_tester2", c"sleep", &*arg, &*arg];
+        let envp = [&*env, &*env];
+        sys_execve(c"/bin/boot_tester2", &argv, &envp);
+        sys_exit(99);
+    }
+    sys_close(p[1] as u64);
+    let mut b = [0u8; 1];
+    let ready = sys_read(p[0] as u64, &mut b);
+    sys_close(p[0] as u64);
+    let all = 2 * (LEN as i64 + 1);
+    let (n, hits) = count(&proc_path(pid, b"cmdline"), b'a');
+    let ok = ready == 1 && n == all + 19 && hits == 2 * LEN as i64;
+    verdict(b"PROC_CMDLINE_LONG", ok, n);
+    let (n, hits) = count(&proc_path(pid, b"environ"), b'e');
+    let ok = ready == 1 && n == all && hits == 2 * LEN as i64;
+    verdict(b"PROC_ENVIRON_LONG", ok, n);
     reap(pid);
 }
 

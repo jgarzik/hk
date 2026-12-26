@@ -181,7 +181,82 @@ impl PidFileOps for PidNsOps {
     }
 }
 
-/// Per-open state for address-space files (`maps`, `smaps`, `smaps_rollup`, `environ`).
+/// `/proc/<pid>/cmdline` (Linux proc_pid_cmdline_ops): no seq_file,
+/// each read copies its window of the task's argument area
+struct CmdlineOps;
+
+impl PidFileOps for CmdlineOps {
+    fn open(&self, _file: &File, _pid: &ProcPid) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        pid: &ProcPid,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        file.with_pos(at, |pos| {
+            let t = pid.task().ok_or(KernelError::NoProcess)?;
+            let n = array::read_cmdline(&t, to, *pos)?;
+            *pos += n as u64;
+            Ok(n)
+        })
+    }
+}
+
+/// `/proc/<pid>/environ` (Linux proc_environ_operations): `mm_access`
+/// at open pins the `Mm` (so a later setuid exec's is not shown); each
+/// read copies its window of that address space's environment, nothing
+/// once it has no users
+struct EnvironOps;
+
+/// What an open `environ` pinned (Linux file->private_data)
+struct EnvironOpen(Option<Arc<crate::mm::Mm>>);
+
+impl PidFileOps for EnvironOps {
+    fn open(&self, file: &File, pid: &ProcPid) -> Result<(), KernelError> {
+        let mm = match pid.task() {
+            Some(t) => mm_access(&t)?,
+            None => None,
+        };
+        let open = try_arc(EnvironOpen(mm))?;
+        file.private.call_once(|| open);
+        Ok(())
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        _pid: &ProcPid,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        let open = file.private_arc::<EnvironOpen>().ok_or(KernelError::Io)?;
+        let Some(mm) = open.0.as_ref().and_then(crate::mm::mmget_not_zero) else {
+            return Ok(0);
+        };
+        // The position moves by what was copied, also when the read
+        // then fails
+        let mut pos = at.unwrap_or_else(|| file.get_pos());
+        let r = array::read_environ(&mm, to, &mut pos);
+        if at.is_none() {
+            file.set_pos(pos);
+        }
+        r
+    }
+}
+
+/// Per-open state for address-space files (`maps`, `smaps`, `smaps_rollup`).
 struct MmOpen {
     mm: Option<Arc<crate::mm::Mm>>,
     seq: SeqFile,
@@ -405,11 +480,8 @@ static SMAPS_ROLLUP_OPS: PidMmOps = PidMmOps {
 };
 static STATUS_OPS: PidNsOps = PidNsOps(array::gen_status);
 static STAT_OPS: PidNsOps = PidNsOps(array::gen_stat);
-static CMDLINE_OPS: PidPubOps = PidPubOps(array::gen_cmdline);
-static ENVIRON_OPS: PidMmOps = PidMmOps {
-    show: array::gen_environ,
-    no_mm_esrch: false,
-};
+static CMDLINE_OPS: CmdlineOps = CmdlineOps;
+static ENVIRON_OPS: EnvironOps = EnvironOps;
 static MOUNTS_OPS: PidMntOps = PidMntOps(mounts::show_mounts);
 static MOUNTINFO_OPS: PidMntOps = PidMntOps(mounts::show_mountinfo);
 static OOM_SCORE_OPS: PidPubOps = PidPubOps(gen_oom_score);

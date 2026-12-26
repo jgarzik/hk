@@ -1469,13 +1469,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: `/proc/<pid>/cmdline` and `environ` stop at 128 KiB** (C1).
-  `read_remote` (`fs/filesystems/proc/array.rs`) clamps both to
-  `ARGS_MAX`, and its comment says exec caps the strings there; exec
-  (`task/exec.rs`) allows `MAX_ARG_STRLEN` per string and a quarter of
-  the stack limit in all. Linux get_mm_cmdline and environ_read have no
-  total cap. Read the range a page at a time into the reader's window;
-  correct the comment.
 - **fs: getdents on a removed directory lists entries** (C1).
   `File::readdir` (`fs/file.rs`) calls `f_op.readdir` whatever the
   inode's state (`is_dead` only skips the atime update), so ramfs emits
