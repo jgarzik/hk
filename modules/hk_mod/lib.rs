@@ -31,6 +31,7 @@ pub mod err;
 pub mod firmware;
 pub mod fs;
 pub mod gendisk;
+pub mod hash;
 pub mod input;
 pub mod ioport;
 pub mod irq;

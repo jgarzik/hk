@@ -9,6 +9,7 @@ pub mod elf;
 pub mod error;
 pub mod errseq;
 pub mod group_cpus;
+pub mod hash;
 pub mod hlist_bl;
 pub mod hlist_nulls;
 pub mod id_batch;
