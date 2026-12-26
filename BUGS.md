@@ -1429,11 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: a negative msg_namelen is refused with a NULL msg_name** (C1).
-  `MsgHdr::read` (`net/msg.rs`) tests `namelen < 0` before it zeroes the
-  length of a NULL name; Linux __copy_msghdr zeroes first, so sendmsg
-  and recvmsg with a NULL name and a negative length succeed there and
-  are EINVAL here. Swap the two.
 - **net: a non-blocking unix accept after SHUT_RD is EINVAL** (C1).
   `accept` (`net/unix/stream.rs`) tests `rcv_shut` before the wait;
   Linux __skb_recv_datagram returns EAGAIN for an empty queue with no

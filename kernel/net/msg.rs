@@ -211,17 +211,16 @@ impl MsgHdr {
     /// sockaddr_storage, negative is EINVAL, no name means length 0)
     pub fn read(p: UserPtr<UserMsgHdr>) -> Result<Self, KernelError> {
         let u = p.read()?;
-        if u.namelen < 0 {
+        let name = UserPtr::new(u.name);
+        // Linux __copy_msghdr: without a name its length is 0, whatever
+        // the field holds; only then is the sign looked at
+        let namelen = if name.is_null() { 0 } else { u.namelen };
+        if namelen < 0 {
             return Err(KernelError::InvalidArgument);
         }
-        let name = UserPtr::new(u.name);
         Ok(Self {
             name,
-            namelen: if name.is_null() {
-                0
-            } else {
-                (u.namelen as u32).min(SOCKADDR_MAX as u32)
-            },
+            namelen: (namelen as u32).min(SOCKADDR_MAX as u32),
             iov: u.iov,
             iovlen: u.iovlen as usize,
             control: UserPtr::new(u.control),
