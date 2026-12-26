@@ -664,20 +664,30 @@ fn recv_ra(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
     }
 
     // Routes and addresses change under RTNL, which softnet never
-    // takes: a worker applies them
-    let Some(net) = dev.net() else {
-        return;
-    };
+    // takes: a worker applies what the device's queue holds
     let ra = Ra {
         router: saddr,
         rt_lifetime,
         prefixes: opts.prefixes,
     };
+    let Some(kick) = dev.in6_dev().ra_queue.lock().push(ra) else {
+        return;
+    };
+    if !kick {
+        return;
+    }
+    let Some(net) = dev.net() else {
+        dev.in6_dev().ra_queue.lock().clear();
+        return;
+    };
     let (net, dev_weak) = (Arc::downgrade(&net), Arc::downgrade(dev));
-    if let Ok(w) = try_arc(IrqSpinlock::new(Work::new(move || {
-        ra_work(&net, &dev_weak, &ra)
+    match try_arc(IrqSpinlock::new(Work::new(move || {
+        ra_work(&net, &dev_weak)
     }))) {
-        SYSTEM_WQ.queue_work(w);
+        Ok(w) => {
+            SYSTEM_WQ.queue_work(w);
+        }
+        Err(_) => dev.in6_dev().ra_queue.lock().clear(),
     }
 }
 
@@ -688,13 +698,70 @@ struct Ra {
     prefixes: Vec<Pio>,
 }
 
-/// Apply an advertisement to `dev`
-fn ra_work(net: &Weak<NetNamespace>, dev: &Weak<NetDevice>, ra: &Ra) {
+/// The most advertisements a device holds unapplied
+const RA_PENDING_MAX: usize = 16;
+
+/// The router advertisements a device has received and not yet
+/// applied (`Inet6Dev.ra_queue`). One worker per device applies them
+/// in order; a link that sends them faster than that loses the rest,
+/// so neither the queue nor the work items grow with what a neighbour
+/// sends.
+#[derive(Default)]
+pub struct RaQueue {
+    pending: Vec<Ra>,
+    /// A worker is queued or running
+    busy: bool,
+}
+
+impl RaQueue {
+    /// Take `ra` in: None if there is no room for it, else whether a
+    /// worker has to be started
+    fn push(&mut self, ra: Ra) -> Option<bool> {
+        if self.pending.len() >= RA_PENDING_MAX || self.pending.try_reserve(1).is_err() {
+            return None;
+        }
+        self.pending.push(ra);
+        Some(!core::mem::replace(&mut self.busy, true))
+    }
+
+    /// What is pending, for the worker: with nothing it is done
+    fn take(&mut self) -> Vec<Ra> {
+        let ras = core::mem::take(&mut self.pending);
+        self.busy = !ras.is_empty();
+        ras
+    }
+
+    /// No worker could be started: forget what is pending
+    fn clear(&mut self) {
+        self.pending = Vec::new();
+        self.busy = false;
+    }
+}
+
+/// Apply the advertisements `dev` holds, until it holds none
+fn ra_work(net: &Weak<NetNamespace>, dev: &Weak<NetDevice>) {
     let (Some(net), Some(dev)) = (net.upgrade(), dev.upgrade()) else {
         return;
     };
-    let rtnl = crate::net::rtnl::lock();
-    apply_ra(&rtnl, &net, &dev, ra);
+    loop {
+        let ras = dev.in6_dev().ra_queue.lock().take();
+        if ras.is_empty() {
+            return;
+        }
+        let rtnl = crate::net::rtnl::lock();
+        for ra in &ras {
+            apply_ra(&rtnl, &net, &dev, ra);
+        }
+    }
+}
+
+/// May an advertised prefix give `dev` one more address (Linux
+/// addrconf_prefix_rcv_add_addr: fewer than max_addresses, 0 for no
+/// limit)?
+fn slaac_room(dev: &NetDevice) -> bool {
+    let max = dev.in6_dev().cnf.get(ci::MAX_ADDRESSES);
+    let g = crate::sync::rcu::read_lock();
+    max == 0 || dev.in6_dev().addrs_rcu(&g).count() < max.max(0) as usize
 }
 
 /// The routes and addresses of one router advertisement (Linux
@@ -767,6 +834,11 @@ fn apply_pio(rtnl: &RtnlGuard, net: &Arc<NetNamespace>, dev: &Arc<NetDevice>, pi
     let addr = Ipv6Addr::slaac_from_prefix(pio.prefix, mac);
     if let Some(existing) = dev.in6_dev().find_addr(addr) {
         existing.set_lifetime(pio.prefered_lft, pio.valid_lft);
+        return;
+    }
+    // "Do not allow to create too much of autoconfigured addresses;
+    // this would be too easy way to crash kernel" (Linux)
+    if !slaac_room(dev) {
         return;
     }
     let ifa = Inet6Ifaddr::new(addr, 64);
@@ -932,5 +1004,40 @@ pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr
     } else {
         ifa.clear_flag(IFA_F_TENTATIVE);
         dad_completed(net, dev, ifa);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ra(lifetime: u16) -> Ra {
+        Ra {
+            router: Ipv6Addr::UNSPECIFIED,
+            rt_lifetime: lifetime,
+            prefixes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_device_holds_a_bounded_number_of_advertisements() {
+        let mut q = RaQueue::default();
+        // The first starts the worker, the rest wait for it
+        assert_eq!(q.push(ra(0)), Some(true));
+        for n in 1..RA_PENDING_MAX {
+            assert_eq!(q.push(ra(n as u16)), Some(false));
+        }
+        assert_eq!(q.push(ra(99)), None);
+        // The worker takes them in order, and is done once none is left
+        let taken = q.take();
+        let lifetimes = taken.iter().map(|r| usize::from(r.rt_lifetime));
+        assert!(lifetimes.eq(0..RA_PENDING_MAX));
+        assert_eq!(q.push(ra(1)), Some(false));
+        assert_eq!(q.take().len(), 1);
+        assert!(q.take().is_empty());
+        assert_eq!(q.push(ra(2)), Some(true));
+        // A worker that could not be started leaves nothing behind
+        q.clear();
+        assert_eq!(q.push(ra(3)), Some(true));
     }
 }

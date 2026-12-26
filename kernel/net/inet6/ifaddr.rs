@@ -249,6 +249,8 @@ pub struct Inet6Dev {
     if_flags: AtomicU32,
     /// Sysctl registration handle for `net/ipv6/{conf,neigh}/<dev>`.
     sysctl: crate::sync::Spinlock<Option<Arc<crate::net::sysctl::DevSysctl>>>,
+    /// Router advertisements received and not yet applied
+    pub(crate) ra_queue: crate::sync::Spinlock<crate::net::inet6::ndisc::RaQueue>,
 }
 
 /// `Inet6Dev.if_flags` bits (Linux `include/net/if_inet6.h`).
@@ -269,6 +271,7 @@ impl Default for Inet6Dev {
             all_routers: AtomicBool::new(false),
             if_flags: AtomicU32::new(0),
             sysctl: crate::sync::Spinlock::new(None),
+            ra_queue: crate::sync::Spinlock::new(Default::default()),
         }
     }
 }

@@ -8,6 +8,8 @@
 //!   leaves its one route, a lifetime of zero deletes that router's
 //!   only; the same holds for a prefix's on-link route, and for the
 //!   routes of two devices that hear the same router
+//! - NDISC_RA_MAX_ADDRS: prefixes make addresses only while the device
+//!   has fewer than max_addresses (addrconf_prefix_rcv_add_addr)
 
 use hk_syscall::{SOCK_RAW, sys_send};
 
@@ -19,11 +21,13 @@ use crate::net::nl::*;
 use crate::net::packet::raw::{ETH_P_ALL, bound};
 use crate::net::routing::fib6::{count_dev, count6, settle};
 use crate::net::sk::close;
+use crate::proc::sysctl::write_file;
 
 const RA: u8 = 134;
 const OPT_PREFIX: u8 = 3;
-/// A prefix information option's on-link flag
+/// A prefix information option's on-link and autonomous flags
 const PIO_ONLINK: u8 = 0x80;
+const PIO_AUTO: u8 = 0x40;
 const DEFAULT: [u8; 16] = [0; 16];
 const PREFIX: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0, 0xa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -31,6 +35,7 @@ pub fn run_tests() {
     crate::helpers::println(b"=== Router Advertisement Tests ===");
     ensure_vdev_modules();
     in_netns(b"NDISC_RA_ROUTERS", routers);
+    in_netns(b"NDISC_RA_MAX_ADDRS", max_addrs);
 }
 
 /// A prefix information option: the prefix, its length, flags and
@@ -171,5 +176,46 @@ fn routers(name: &'static [u8]) -> bool {
 
     close(h.tap);
     close(h2.tap);
+    !t.failed()
+}
+
+/// How many IPv6 addresses device `dev` has
+pub(super) fn addrs(nl: &mut Nl, dev: u32) -> i64 {
+    let mut n = 0;
+    let mut r = Req::new(RTM_GETADDR, 0, &ifaddr(AF_INET6, 0, 0));
+    nl.dump(&mut r, &mut |m| {
+        n += i64::from(m.ty == RTM_NEWADDR && m.body.len() >= 8 && m.u32_at(4) == dev);
+    });
+    n
+}
+
+fn max_addrs(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some(h) = Host::new(&mut t, &mut nl, b"ma0\0", b"ma1\0") else {
+        return false;
+    };
+    let d = h.dev;
+    let limit = c"/proc/sys/net/ipv6/conf/ma1/max_addresses";
+    t.ok(b"limit", write_file(limit, b"3") > 0, 0);
+    t.eq(b"link-local", settle(&mut nl, 1, &|nl| addrs(nl, d)), 1);
+    // Four prefixes: room for two addresses beside the link-local one
+    for k in 1..=4 {
+        let mut pio = Pio {
+            prefix: PREFIX,
+            len: 64,
+            flags: PIO_ONLINK | PIO_AUTO,
+            valid: 600,
+        };
+        pio.prefix[5] = 0xc0 + k;
+        t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    }
+    // A router's route, last: all before it is dealt with
+    t.eq(b"send", h.advertise(2, 600, None), 0);
+    t.eq(b"dealt with", settle(&mut nl, 1, &|nl| via(nl, 2, d)), 1);
+    t.eq(b"addresses", addrs(&mut nl, d), 3);
+    close(h.tap);
     !t.failed()
 }

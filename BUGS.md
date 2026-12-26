@@ -1437,14 +1437,6 @@ layout (file splits and moves), C6 redesign.
   `ndisc_send_na_routed` take the source from `ipv6_dev_get_saddr`;
   Linux ndisc_send_na uses the solicited address when it is ours. Do
   both as Linux.
-- **net: SLAAC does not enforce max_addresses** (C1). `apply_ra_rtnl`
-  (`net/inet6/ndisc.rs`) adds an address, its routes and a DAD work for
-  every new prefix option; nothing reads `ci::MAX_ADDRESSES`
-  (`net/inet6/devconf.rs`), and `recv_ra` queues a work item per
-  advertisement, so a host on the link grows the address list, the FIB
-  and the work queue without bound. Linux addrconf_prefix_rcv_add_addr
-  creates only while ipv6_count_addresses is below max_addresses (0: no
-  limit). Count and skip; coalesce the pending RA work per device.
 - **net: IPv6 forwarding takes an unspecified or link-local source**
   (C1). `ip6_route_input` (`net/inet6/route.rs`) and `ip6_forward`
   (`net/inet6/ipv6.rs`) forward a packet whose source is `::` and drop
