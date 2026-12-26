@@ -1469,16 +1469,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: a cross-directory rename does not lock the moved directory**
-  (C1). `rename_locked` (`fs/link.rs`) holds the parents, the
-  non-directories (`lock_two_nondirs`) and a replaced directory. Linux
-  vfs_rename also takes the moved directory's i_rwsem when the parents
-  differ, and the target directory's on RENAME_EXCHANGE, as ".." changes
-  (lock_old_subdir, lock_new_subdir): `vfat_update_dotdot_de`
-  (`modules/fs/vfat/namei.rs`) rewrites the moved directory's ".."
-  without the lock every other change to that directory holds. Take them
-  after `lock_rename`, directories before non-directories; record the
-  order in `doc/LOCKING.md` 3.3.
 - **fs: a map `BufferHead` has the safe methods of a page buffer** (C1).
   `BufferHead::new_map` (`fs/pageio/buffer.rs`) builds the by-value
   buffer of a get_block call with no folio and a null ring pointer; the

@@ -10,7 +10,7 @@ use crate::fs::namei::{
 };
 use crate::fs::{
     InodeRef, KernelError, LookupFlags, MAY_WRITE, Path, dac, is_subdir, lock_rename,
-    lock_two_nondirs, lookup_excl, lookup_one,
+    lock_rename_children, lookup_excl, lookup_one,
 };
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::KernelResult;
@@ -403,13 +403,15 @@ fn rename_locked(old: Side<'_>, new: Side<'_>, flags: u32) -> Result<(), KernelE
         }
     }
 
-    // The link counts that change, under their inodes' locks (Linux
-    // lock_two_nondirectories); a directory being replaced is locked
-    // too (Linux vfs_rename), so a mount on it is either seen here or
-    // refused for the dead directory
+    // The children's locks (Linux vfs_rename): a directory whose ".."
+    // the file system rewrites (the source moving to another parent,
+    // the target of a cross-directory exchange), a directory being
+    // replaced (so a mount on it is either seen here or refused for the
+    // dead directory), and the non-directories, whose link counts
+    // change
     let dead = dinode.as_ref().filter(|d| !exchange && d.mode().is_dir());
-    let nondirs = lock_two_nondirs(Some(&sinode), dinode.as_ref());
-    let dead_lock = dead.map(|d| d.lock());
+    let cross = !InodeRef::ptr_eq(odir, ndir);
+    let children = lock_rename_children(&sinode, dinode.as_ref(), cross, exchange);
     // Linux vfs_rename: neither side may be a mountpoint here
     let r = if super::mount::is_local_mountpoint(&src)
         || dst.as_ref().is_some_and(super::mount::is_local_mountpoint)
@@ -432,8 +434,7 @@ fn rename_locked(old: Side<'_>, new: Side<'_>, flags: u32) -> Result<(), KernelE
     }
     // The times are the filesystem's (Linux simple_rename_timestamp
     // in ->rename)
-    drop(dead_lock);
-    drop(nondirs);
+    drop(children);
     r?;
     // The dentries follow the rename: whoever holds one (a cwd, an fd,
     // a mountpoint) sees the new place

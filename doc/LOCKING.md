@@ -3575,7 +3575,8 @@ its metadata list.
 directory is walked block by block in the device's buffers
 (`dir_walk`, Linux fat_get_entry: bread, each cluster read ahead) and
 its slots changed in them, under its `i_rwsem` (a rename's: both
-directories'); a changed block goes on that directory's metadata list
+parents', and the moved directory's own for its ".."); a changed block
+goes on that directory's metadata list
 (`ModuleInodeData.mmb`, Linux i_metadata_bhs, which its
 ->sync_inode_metadata and eviction write; `MappingMetadataBhs.lock`,
 a spin leaf), a moved directory's ".." block on the moved one's. The
@@ -4589,9 +4590,17 @@ lookups and checks (`link.rs::rename_locked`) inside `lock_rename()`.
 vfs_rmdir / vfs_rename):** inside the parent's lock, link takes the
 source inode's `i_rwsem` exclusive around its `i_nlink == 0` check
 (ENOENT) and the file system's `link`; unlink and rmdir take the
-victim's around `unlink`/`rmdir`; rename takes the non-directory source
-and target (`fs::lock_two_nondirs`, lower address first, one lock if
-they are the same inode) around the file system's `rename`. So a link
+victim's around `unlink`/`rmdir`; rename takes its children's
+(`fs::lock_rename_children`, Linux vfs_rename "Lock children") around
+the file system's `rename`: first a directory that changes parent, so
+its ".." is rewritten under its own `i_rwsem` like every other change
+to it (the source of a cross-directory rename; the target too on a
+cross-directory exchange) and a directory that is replaced, then the
+non-directories (two of them by `fs::lock_two_nondirs`: lower address
+first, one lock if they are the same inode). Two directories that are
+not parent and child are locked only on a cross-directory rename,
+under `s_vfs_rename_mutex`, source before target; neither is an
+ancestor of a locked parent (the trap check comes first). So a link
 never brings back an inode whose last link an unlink in another
 directory is dropping. Order: parent directory `i_rwsem`(s) -> that
 inode's `i_rwsem` -> dentry `d_lock` -> fs-internal locks. Once the
@@ -4649,6 +4658,11 @@ pub fn lock_rename(p1: &Arc<Dentry>, p2: &Arc<Dentry>) -> RenameLock;
 
 /// The non-directory source/target of a rename, by address; a guard
 pub fn lock_two_nondirs(a: Option<&InodeRef>, b: Option<&InodeRef>) -> NondirsLock;
+
+/// A rename's source and target: the directories that change parent or
+/// are replaced first, then the non-directories; a guard
+pub fn lock_rename_children(source: &InodeRef, target: Option<&InodeRef>,
+                            cross: bool, exchange: bool) -> NondirsLock;
 
 /// Check if child is a subdirectory of ancestor
 pub fn is_subdir(child: &Arc<Dentry>, ancestor: &Arc<Dentry>) -> bool;
@@ -4709,12 +4723,17 @@ Without a per-superblock lock, this race is possible:
    ↓
 2. Parent directories via lock_rename() (ancestor-first or address order)
    ↓
-3. Source/target inodes if needed
+3. The moved source directory, then the target directory if it is
+   replaced or exchanged (lock_rename_children)
+   ↓
+4. Source/target non-directories
 ```
 
 **Same-Directory Rename:**
 
-Does not acquire `s_vfs_rename_mutex` - only the directory's `i_rwsem`.
+Does not acquire `s_vfs_rename_mutex` - only the directory's `i_rwsem`,
+then a replaced directory's and the non-directories' (no directory
+changes parent).
 
 #### Directory Iteration (getdents64)
 
