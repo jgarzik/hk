@@ -1339,15 +1339,6 @@ pub fn exit_task_mm(t: &crate::task::Task) -> Option<Arc<Mm>> {
     Some(keep)
 }
 
-/// The address space of a fork child, copied from `parent` (Linux
-/// dup_mm / dup_mmap) into the fresh table `pgd` (kernel half linked).
-///
-/// Under the parent's mmap_lock, each VMA is copied with its page tables
-/// (`memory::copy_page_range`: shared mappings stay shared, private ones
-/// become copy-on-write), except that a VM_DONTCOPY (MADV_DONTFORK) VMA
-/// is left out and a VM_WIPEONFORK one starts empty. Memory locks are not
-/// inherited (VM_LOCKED cleared, locked_vm and MCL_FUTURE reset). On
-/// error the partial copy is torn down with the child mm.
 /// Fork copies the parent's entries of `v` (Linux vma_needs_copy): not
 /// for a wipe-on-fork range, nor for a shared mapping whose pages the
 /// child faults back in from a shared object or the page cache.
@@ -1365,6 +1356,15 @@ fn vma_needs_copy(v: &Vma) -> bool {
     !(v.is_shared() && refaults)
 }
 
+/// The address space of a fork child, copied from `parent` (Linux
+/// dup_mm / dup_mmap) into the fresh table `pgd` (kernel half linked).
+///
+/// Under the parent's mmap_lock, each VMA is copied with its page tables
+/// (`memory::copy_page_range`: shared mappings stay shared, private ones
+/// become copy-on-write), except that a VM_DONTCOPY (MADV_DONTFORK) VMA
+/// is left out and a VM_WIPEONFORK one starts empty. Memory locks are not
+/// inherited (VM_LOCKED cleared, locked_vm and MCL_FUTURE reset). On
+/// error the partial copy is torn down with the child mm.
 pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
     let Ok(guard) = parent.mmap_write_killable() else {
         // SAFETY: the child mm was never built so `pgd` is still exclusively

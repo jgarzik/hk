@@ -724,15 +724,8 @@ fn mm_target(pid: i64) -> Result<(), KernelError> {
 }
 
 /// sys_migrate_pages - Migrate process pages between NUMA nodes
-///
-/// # Arguments
-/// * `pid` - Target process ID (0 = current process)
-/// * `maxnode` - Maximum node number in masks + 1
-/// * `old_nodes_ptr` - User pointer to old nodes bitmask
-/// * `new_nodes_ptr` - User pointer to new nodes bitmask
-///
-/// # Returns
-/// Number of pages that could not be moved, or negative errno
+/// (`pid` 0: the caller's). Returns the number of pages that could not
+/// be moved.
 ///
 /// No page is migrated yet (BUGS.md).
 ///
@@ -766,25 +759,15 @@ pub fn sys_migrate_pages(
 }
 
 /// sys_move_pages - Move individual pages to specific NUMA nodes
-///
-/// # Arguments
-/// * `pid` - Target process ID (0 = current process)
-/// * `nr_pages` - Number of pages to move
-/// * `pages_ptr` - User pointer to array of page addresses
-/// * `nodes_ptr` - User pointer to array of target node IDs (or NULL for status query)
-/// * `status_ptr` - User pointer to array for status results
-/// * `flags` - MPOL_MF_MOVE or MPOL_MF_MOVE_ALL
-///
-/// # Returns
-/// 0 on success, negative errno on error
+/// (`pid` 0: the caller's); a null `nodes` only queries where each page
+/// is, into `status`.
 ///
 /// Validates nodes against real online NUMA nodes; no page is moved
 /// yet (BUGS.md).
 ///
-/// # Permission Requirements
-/// - MPOL_MF_MOVE_ALL requires CAP_SYS_NICE
-/// - Another process: [`mm_target`] (Linux find_mm_struct), before
-///   anything else is looked at
+/// MPOL_MF_MOVE_ALL requires CAP_SYS_NICE. Another process:
+/// [`mm_target`] (Linux find_mm_struct), before anything else is looked
+/// at
 pub fn sys_move_pages(
     pid: i32,
     nr_pages: u64,

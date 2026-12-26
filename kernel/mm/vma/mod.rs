@@ -795,15 +795,10 @@ impl Vma {
 
     // Transparent Huge Page (THP) support
 
-    /// Check if this VMA is eligible for transparent huge pages
-    ///
-    /// A VMA is THP-eligible if:
-    /// - It is anonymous and private (not file-backed, not shared)
-    /// - VM_NOHUGEPAGE is not set
-    /// - VM_HUGEPAGE is set (we currently require explicit opt-in)
-    ///
-    /// For now we require MADV_HUGEPAGE to enable THP (madvise mode).
-    /// This is safer than always-on THP and matches typical Linux deployments.
+    /// The VMA may be backed by transparent huge pages: anonymous and
+    /// private, with VM_HUGEPAGE and without VM_NOHUGEPAGE. hk's policy
+    /// is Linux's `madvise` mode of transparent_hugepage/enabled: only
+    /// ranges that asked with MADV_HUGEPAGE.
     #[inline]
     pub fn is_thp_eligible(&self) -> bool {
         let f = self.flags();
@@ -860,11 +855,10 @@ mod tests {
 
     #[test]
     fn mmap_flags_isolated_from_legacy_map_bit_collisions() {
-        // Formerly MAP_NONBLOCK (0x10000) == VM_LOCKONFAULT,
-        // MAP_STACK (0x20000) == VM_SHM, MAP_HUGETLB (0x40000) == VM_SHARED,
-        // MAP_SYNC (0x80000) == VM_GROWSDOWN, MAP_FIXED_NOREPLACE (0x100000) == VM_RAND_READ,
-        // and high bit 0x4000_0000 == VM_NOMAYWRITE.
-        // Passing these through MmapFlags::from_user must never toggle unrelated VmFlags.
+        // The MAP_* values MAP_NONBLOCK, MAP_STACK, MAP_HUGETLB, MAP_SYNC
+        // and MAP_FIXED_NOREPLACE, and bit 0x4000_0000, are also the bits
+        // of unrelated VmFlags: passing them through MmapFlags::from_user
+        // must never set those.
         let raw = uapi::MAP_PRIVATE
             | uapi::MAP_ANONYMOUS
             | uapi::MAP_NONBLOCK

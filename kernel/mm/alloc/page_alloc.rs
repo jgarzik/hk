@@ -92,8 +92,6 @@ impl Gfp {
     pub const USER: Gfp = Gfp(Gfp::KERNEL.0 | Gfp::HARDWALL.0);
     /// User page data (anonymous memory, page cache)
     pub const HIGHUSER_MOVABLE: Gfp = Gfp(Gfp::USER.0 | Gfp::HIGHMEM.0 | Gfp::MOVABLE.0);
-    /// User page data for a caller that may reclaim (a page fault with
-    /// only the mmap_lock held)
     /// An opportunistic huge page for user data (Linux
     /// GFP_TRANSHUGE_LIGHT): never drains or reclaims, the fault falls
     /// back to 4KB pages
@@ -136,7 +134,7 @@ pub fn min_free_kbytes(managed: usize) -> usize {
 /// - User data (`gfp.user()`) stops at `Wmark::Low` (fastpath and slowpath),
 ///   leaving `Low - Min` exclusively for `GFP_KERNEL` allocations (such as
 ///   `/proc/meminfo` reads or OOM unwind) whose Rust heap cannot trigger OOM
-///   inside `kmalloc` (matching `OOM_PIPE_RESERVE`).
+///   inside `kmalloc`.
 /// - `GFP_KERNEL` stops at `Wmark::Min` (`min_free_kbytes`).
 /// - `__GFP_HIGH` stops at half of `Min`, atomic (`__GFP_HIGH` without
 ///   `RECLAIM`) a quarter lower still.
@@ -836,9 +834,9 @@ impl Zone {
 
     /// Taking 2^order pages leaves more than `mark` free (Linux
     /// zone_watermark_ok): the buddy lists' free pages and this CPU's
-    /// list (an order-0 refill moves `batch` pages there at once; not
-    /// counting them failed the next 30 allocations, each then
-    /// reclaiming); other CPUs' lists are not counted, as in Linux
+    /// list (an order-0 refill moves `batch` pages there at once, and
+    /// they are still free to this CPU); other CPUs' lists are not
+    /// counted, as in Linux
     pub(super) fn watermark_ok(&self, order: u32, mark: usize) -> bool {
         let local = self
             .pcp()

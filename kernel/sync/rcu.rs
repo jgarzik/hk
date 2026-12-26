@@ -660,7 +660,7 @@ impl<T> RcuPtr<T> {
 /// back to `IDLE` (Release; a claim is an Acquire); `arg` likewise.
 /// Every field is a plain word with no padding and no niche left
 /// uninitialized, so a head may lie over integer fields a user reads
-/// again after its callback (a slab's struct page, `Page::slab_rcu_head`).
+/// again after its callback (a slab's struct page, `SlabPage::rcu_head`).
 pub struct RcuHead {
     next: AtomicPtr<RcuHead>,
     /// The `GP_SEQ` value it waits for (rcu_seq_snap when queued)

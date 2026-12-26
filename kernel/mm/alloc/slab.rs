@@ -16,7 +16,7 @@
 //! each empty slab to the page allocator only a grace period after it
 //! left the cache's lists (Linux free_slab's call_rcu, on an `RcuHead`
 //! in the slab's head struct page over its list links, free list and
-//! counts: `Page::slab_rcu_head`): a freed object is reused at
+//! counts: `SlabPage::rcu_head`): a freed object is reused at
 //! once, but its memory stays an object of the cache while an RCU
 //! reader may still hold its address. Its constructor (Linux ctor) sets
 //! the type-stable part of each object when its slab is made; the cache
@@ -829,8 +829,6 @@ pub fn fits(old: usize, new: usize, align: usize) -> bool {
     }
 }
 
-/// Bytes of slab pages (meminfo Slab; large kmallocs are page
-/// allocations, as in Linux)
 /// /proc/slabinfo (Linux slabinfo 2.1 format; active objects include
 /// those cached in per-CPU arrays, as Linux SLAB counted them)
 pub fn slabinfo() -> alloc::vec::Vec<u8> {
@@ -871,6 +869,8 @@ pub fn slabinfo() -> alloc::vec::Vec<u8> {
     out.into_bytes()
 }
 
+/// Bytes of slab pages (meminfo Slab; large kmallocs are page
+/// allocations, as in Linux)
 pub fn slab_bytes() -> usize {
     KMALLOC.iter().map(KmemCache::bytes).sum::<usize>()
         + OWN

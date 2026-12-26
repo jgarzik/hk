@@ -16,20 +16,6 @@ use super::{MapFixed, MmapFlags, PAGE_SIZE, Prot, VmFlags, Vma, anon_vma::AnonVm
 use crate::mm::TASK_SIZE;
 use crate::util::error::{KernelError, KernelResult};
 
-/// mmap syscall
-///
-/// Maps files or anonymous memory into the process's address space.
-///
-/// # Arguments
-/// * `addr` - Requested address (hint or exact if MAP_FIXED)
-/// * `length` - Length of mapping in bytes
-/// * `prot` - Protection flags (PROT_READ, PROT_WRITE, PROT_EXEC)
-/// * `flags` - Map flags (MAP_SHARED, MAP_PRIVATE, MAP_ANONYMOUS, MAP_FIXED)
-/// * `fd` - File descriptor (ignored if MAP_ANONYMOUS)
-/// * `offset` - Offset in file (must be page-aligned)
-///
-/// # Returns
-/// Address of mapping on success, negative errno on failure
 /// mprotect's file checks (Linux VM_MAYWRITE, decided at mmap): the
 /// file must be readable, and a shared writable mapping needs it open
 /// for writing (EACCES); O_APPEND does not matter (Linux refuses only
@@ -101,6 +87,10 @@ fn file_mmap_ok(f: &File, pgoff: u64, len: u64) -> bool {
     len <= max && pgoff <= (max - len) / PAGE_SIZE
 }
 
+/// mmap syscall: map a file or anonymous memory into the caller's
+/// address space. `addr` is a hint, or exact with MAP_FIXED; `fd` is
+/// ignored with MAP_ANONYMOUS; `offset` is in bytes and must be
+/// page-aligned. Returns the mapping's address.
 pub fn sys_mmap(
     addr: u64,
     length: u64,
@@ -399,11 +389,8 @@ fn mmap_apply_lock_flags(
 }
 
 /// munmap syscall (Linux do_vmi_munmap): EINVAL for an unaligned start,
-/// a range not inside user space, or length 0
-///
-/// # Returns
-/// 0 on success (also for a range with nothing mapped), negative errno
-/// on failure
+/// a range not inside user space, or length 0. A range with nothing
+/// mapped is a success.
 pub fn sys_munmap(addr: u64, length: u64) -> KernelResult<()> {
     if addr & (PAGE_SIZE - 1) != 0 || addr > TASK_SIZE || length > TASK_SIZE - addr {
         return Err(KernelError::InvalidArgument);
@@ -582,21 +569,12 @@ fn is_heap(v: &Vma) -> bool {
 
 // mlock syscalls
 
-/// Check if the current task can perform mlock operations.
-///
-/// Check if the current task is permitted to lock memory.
-///
-/// A task can lock memory if:
-/// - It has CAP_IPC_LOCK capability (euid == 0)
-/// - Its RLIMIT_MEMLOCK is non-zero
-///
-/// This follows Linux's can_do_mlock() in mm/mlock.c
+/// The current task may lock memory (Linux can_do_mlock): it has
+/// CAP_IPC_LOCK, or its RLIMIT_MEMLOCK is not 0
 fn can_do_mlock() -> bool {
-    // CAP_IPC_LOCK bypasses all mlock restrictions
     if crate::task::capable(crate::task::CAP_IPC_LOCK) {
         return true;
     }
-    // Non-privileged users can mlock if RLIMIT_MEMLOCK > 0
     crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_MEMLOCK) > 0
 }
 
@@ -680,35 +658,14 @@ fn populate_pages(
     Ok(())
 }
 
-/// mlock syscall - Lock pages in memory
-///
-/// Locks the pages in the specified address range into RAM, preventing
-/// them from being swapped out. Since hk currently has no swap, this
-/// primarily sets the VM_LOCKED flag for ABI compatibility and prefaults
-/// the pages into memory.
-///
-/// # Arguments
-/// * `addr` - Start address of the memory range
-/// * `len` - Length of the memory range in bytes
-///
-/// # Returns
-/// 0 on success, negative errno on failure
+/// mlock syscall: lock the pages of [addr, addr + len) in memory. Sets
+/// VM_LOCKED on the range's VMAs and faults their pages in.
 pub fn sys_mlock(addr: u64, len: u64) -> KernelResult<()> {
     do_mlock(addr, len, VmFlags::LOCKED)
 }
 
-/// mlock2 syscall - Lock pages in memory with flags
-///
-/// Extended version of mlock that supports the MLOCK_ONFAULT flag
-/// for deferred locking (pages are locked when faulted in, not prefaulted).
-///
-/// # Arguments
-/// * `addr` - Start address of the memory range
-/// * `len` - Length of the memory range in bytes
-/// * `flags` - Flags (MLOCK_ONFAULT)
-///
-/// # Returns
-/// 0 on success, negative errno on failure
+/// mlock2 syscall: mlock with flags. MLOCK_ONFAULT locks each page when
+/// it is faulted in instead of faulting the range in now.
 pub fn sys_mlock2(addr: u64, len: u64, flags: i32) -> KernelResult<()> {
     // Validate flags - only MLOCK_ONFAULT is allowed
     if flags & !MLOCK_ONFAULT != 0 {
@@ -853,9 +810,6 @@ fn mlock_fixup(
 /// munlock syscall - Unlock pages (Linux munlock): the range as mlock
 /// computes it, unlocked VMA part by VMA part (EINVAL if it wraps,
 /// ENOMEM at a hole)
-///
-/// # Returns
-/// 0 on success, negative errno on failure
 pub fn sys_munlock(addr: u64, len: u64) -> KernelResult<()> {
     let (start, len) = lock_range(addr, len);
     let Some(mm) = crate::mm::current_mm() else {
@@ -865,15 +819,8 @@ pub fn sys_munlock(addr: u64, len: u64) -> KernelResult<()> {
     mlock_vmas(&mut map, start, len, VmFlags::empty())
 }
 
-/// mlockall syscall - Lock all current and/or future mappings
-///
-/// Locks all pages in the calling process's virtual address space.
-///
-/// # Arguments
-/// * `flags` - Combination of MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT
-///
-/// # Returns
-/// 0 on success, negative errno on failure
+/// mlockall syscall: lock every current mapping (MCL_CURRENT), every
+/// future one (MCL_FUTURE), or both; MCL_ONFAULT as MLOCK_ONFAULT.
 pub fn sys_mlockall(flags: i32) -> KernelResult<()> {
     // Validate flags
     if flags == 0 {
@@ -972,12 +919,8 @@ pub fn sys_mlockall(flags: i32) -> KernelResult<()> {
     Ok(())
 }
 
-/// munlockall syscall - Unlock all mappings
-///
-/// Unlocks all pages in the calling process's virtual address space.
-///
-/// # Returns
-/// 0 on success, negative errno on failure
+/// munlockall syscall: unlock every mapping of the caller's address
+/// space and clear MCL_FUTURE.
 pub fn sys_munlockall() -> KernelResult<()> {
     let Some(mm) = crate::mm::current_mm() else {
         // No mm, nothing to unlock
@@ -1000,6 +943,14 @@ pub fn sys_munlockall() -> KernelResult<()> {
 
 // mprotect syscall
 
+/// mprotect's PROT_GROWSDOWN / PROT_GROWSUP request
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MprotectGrow {
+    None,
+    Down,
+    Up,
+}
+
 /// mprotect syscall - Change protection of memory region (Linux
 /// do_mprotect_pkey)
 ///
@@ -1010,16 +961,6 @@ pub fn sys_munlockall() -> KernelResult<()> {
 /// VMAs before it keeping their new protection. PROT_GROWSDOWN extends
 /// the range down to the start of its stack VMA; PROT_GROWSUP never
 /// applies (no VM_GROWSUP on these architectures: EINVAL).
-///
-/// # Returns
-/// 0 on success, negative errno on failure
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MprotectGrow {
-    None,
-    Down,
-    Up,
-}
-
 pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> KernelResult<()> {
     let grows = match prot & (PROT_GROWSDOWN | PROT_GROWSUP) {
         0 => MprotectGrow::None,
@@ -1221,9 +1162,6 @@ fn mprotect_fixup(
 /// turn: MS_INVALIDATE on a locked one is EBUSY, MS_SYNC writes back a
 /// shared file mapping (with the mm lock dropped: fsync sleeps); a hole
 /// is ENOMEM at the end, except that MS_ASYNC alone stops there.
-///
-/// # Returns
-/// 0 on success, negative errno on failure
 pub fn sys_msync(addr: u64, length: u64, flags: i32) -> KernelResult<()> {
     if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
         || addr & (PAGE_SIZE - 1) != 0
@@ -1288,20 +1226,10 @@ fn msync_vmas(mm: &crate::mm::Mm, mut start: u64, end: u64, flags: i32) -> Resul
 
 // mremap syscall
 
-/// mremap syscall - Remap a virtual memory region
-///
-/// Resizes and/or moves an existing memory mapping. This is used by realloc()
-/// for large allocations.
-///
-/// # Arguments
-/// * `old_addr` - Start address of existing mapping (must be page-aligned)
-/// * `old_len` - Old length of mapping in bytes
-/// * `new_len` - New length of mapping in bytes
-/// * `flags` - MREMAP_* flags
-/// * `new_addr` - New address (only used with MREMAP_FIXED)
-///
-/// # Returns
-/// New address on success, negative errno on failure
+/// mremap syscall: resize or move an existing mapping (realloc() uses it
+/// for large allocations). `old_addr` must be page-aligned; `new_addr`
+/// is read only with MREMAP_FIXED. Returns the mapping's address, which
+/// may be new.
 pub fn sys_mremap(
     old_addr: u64,
     old_len: u64,
@@ -1652,9 +1580,6 @@ fn move_mapping(
 /// chunks of at most one VMA and PAGE_SIZE pages, each copied out with
 /// the mm lock dropped: a hole stops it with ENOMEM, the chunks before
 /// it already copied.
-///
-/// # Returns
-/// 0 on success, negative errno on failure
 pub fn sys_mincore(addr: u64, length: u64, vec: UserPtr<u8>) -> KernelResult<()> {
     if addr & (PAGE_SIZE - 1) != 0 {
         return Err(KernelError::InvalidArgument);

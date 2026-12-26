@@ -1351,19 +1351,6 @@ layout (file splits and moves), C6 redesign.
   word) and the `AS_*` flags of `AddressSpace` (`mm/cache/filemap.rs`;
   set by ramfs, tested by `/proc/<pid>/smaps`), where STYLE asks for
   bitflags. Convert; make the `Gfp` field private.
-- **mm: doc comments attached to the wrong item** (C2). The doc of
-  `dup_mm` sits on `vma_needs_copy` (`mm/mod.rs`), that of `sys_mmap` on
-  `file_prot_ok` (`mm/vma/syscall.rs`), that of `slab_bytes` on
-  `slabinfo` (`mm/alloc/slab.rs`); `Gfp::TRANSHUGE_LIGHT` has an orphan
-  line, `memcontrol::try_charge_current` a doubled summary, `fault_page`
-  a dangling paragraph.
-- **mm: comments name missing symbols or narrate history** (C2).
-  `Page::slab_rcu_head` (code: `SlabPage::rcu_head`) in slab and
-  `sync/rcu.rs`; `OOM_PIPE_RESERVE` on `alloc_mark`;
-  `register_memcg_slot` in `mm/memcontrol.rs`; `mm/fault.rs` in
-  `arch/x86_64/interrupts.rs`; `Pgdat::zone`. `sys_mlock` says hk has no
-  swap; `can_do_mlock`, `Vma::is_thp_eligible`, `KernelAlloc.init` and
-  `Zone::watermark_ok` narrate provisional or earlier states. Rewrite.
 - **sync: `add_wait_queue_once` doc contradicts `wake_common`** (C2).
   `sync/waitqueue.rs`: the doc keeps the entry registered until a wakeup
   its function accepts; `wake_common` unlinks a `WQ_ONCE` entry before

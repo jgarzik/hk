@@ -458,11 +458,10 @@ struct FaultPage {
 /// cache (tmpfs files of shared anonymous memory and SysV shm included,
 /// Linux shmem_fault), else a new page, zeroed for anonymous memory or
 /// holding a private copy of the file data (Linux do_anonymous_page,
-/// do_read_fault)
-/// Also whether the page comes locked (a page-cache page: unlocked
-/// once mapped) and whether it must be mapped read-only (a private
-/// mapping's page-cache page: a write copies it, Linux do_read_fault).
-/// `major` as in `fault`.
+/// do_read_fault). The result also says whether the page comes locked
+/// (a page-cache page: unlocked once mapped) and whether it must be
+/// mapped read-only (a private mapping's page-cache page: a write
+/// copies it, Linux do_read_fault). `major` as in `fault`.
 fn fault_page(
     addr: u64,
     area: &Area,

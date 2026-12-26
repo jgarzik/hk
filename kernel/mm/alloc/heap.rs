@@ -235,8 +235,8 @@ pub struct KernelAlloc {
     /// Set once the page allocator is up (Release; read Acquire)
     slab: core::sync::atomic::AtomicBool,
     /// The arena is set up: by the first allocation, and every other
-    /// caller waits until it is (a flag set before the setup let a
-    /// second early caller use it half made)
+    /// caller waits until it is done (a `Once`, so that no early
+    /// caller sees the arena half made)
     init: spin::Once<()>,
 }
 

@@ -1277,7 +1277,7 @@ mod tests {
         p
     }
 
-    /// Regression test for the `MADV_PAGEOUT` file-page bug:
+    /// `MADV_PAGEOUT` and a referenced clean file page:
     /// - With `ignore_references = false`, a recently-referenced clean file page
     ///   is kept (`InactiveFile` on first access) or activated (`ActiveFile`
     ///   when `PG_REFERENCED` is already set).

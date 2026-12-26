@@ -100,8 +100,8 @@ impl Pgdat {
         self.zones[1].init(map, split, end, sections);
     }
 
-    /// The zone `pfn` is in, if it is in one (`Zone::valid` still has
-    /// to tell whether it has a struct page)
+    /// The zone whose pfn range holds `pfn` (`Zone::valid` tells whether
+    /// the pfn is in its span and has a struct page)
     #[inline]
     pub fn zone(&self, pfn: u64) -> &Zone {
         &self.zones[ZoneType::of(pfn) as usize]
