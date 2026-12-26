@@ -58,6 +58,7 @@ pub fn run_tests() {
     test_mlock2_invalid_flags();
     test_mlockall_current();
     test_mlockall_invalid_flags();
+    test_mlockall_limit();
     test_munlockall();
     // MAP_POPULATE, MAP_NONBLOCK, MAP_STACK tests
     test_mmap_populate();
@@ -462,6 +463,57 @@ fn test_mlockall_invalid_flags() {
     }
 
     pass(b"MLOCKALL_EINVAL");
+}
+
+/// Test: mlockall(MCL_CURRENT) of more than RLIMIT_MEMLOCK is ENOMEM
+/// and changes nothing, MCL_FUTURE with it included (Linux mlockall
+/// tests total_vm before apply_mlockall_flags)
+fn test_mlockall_limit() {
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_exit(mlockall_limit_child());
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    crate::harness::verdict_detail(b"MLOCKALL_LIMIT", st == 0, i64::from(st >> 8));
+}
+
+/// In a child: no capabilities, RLIMIT_MEMLOCK one page
+fn mlockall_limit_child() -> u64 {
+    let mut vm = Space::new();
+    let lim = hk_syscall::RLimit {
+        rlim_cur: 4096,
+        rlim_max: 4096,
+    };
+    if !crate::net::netlink::messages::drop_caps()
+        || hk_syscall::sys_setrlimit(hk_syscall::RLIMIT_MEMLOCK, &lim) != 0
+    {
+        return 1;
+    }
+    if sys_mlockall(MCL_CURRENT | hk_syscall::MCL_FUTURE) != -12 {
+        return 2;
+    }
+    // MCL_FUTURE did not take: a new page is not locked (MADV_COLD
+    // refuses locked memory)
+    let p = vm.mmap(
+        0,
+        4096,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if p < 0 {
+        return 3;
+    }
+    if vm.madvise(p as u64, 4096, MADV_COLD) != 0 {
+        return 4;
+    }
+    // MCL_FUTURE alone is not measured against the limit
+    if sys_mlockall(hk_syscall::MCL_FUTURE) != 0 {
+        return 5;
+    }
+    0
 }
 
 /// Test: munlockall unlocks all mappings

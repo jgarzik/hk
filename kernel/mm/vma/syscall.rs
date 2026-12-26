@@ -636,7 +636,7 @@ fn populate_range(start: u64, len: u64, ignore_errors: bool) -> Result<(), Kerne
 }
 
 /// The next VMA meeting [addr, end): its bounds and the fault that
-/// populates it (None: inaccessible, skipped)
+/// populates it (None: inaccessible or lock-on-fault, skipped)
 fn populate_vma(
     mm: &crate::mm::VmaMap,
     addr: u64,
@@ -648,7 +648,9 @@ fn populate_vma(
     if vs >= end {
         return None;
     }
-    let access = if v.prot().is_empty() {
+    // A lock-on-fault VMA is not populated (Linux
+    // populate_vma_page_range)
+    let access = if v.prot().is_empty() || v.flags().contains(VmFlags::LOCKONFAULT) {
         None
     } else if v.is_writable() && !v.is_shared() {
         Some(Access::Write)
@@ -844,104 +846,57 @@ pub fn sys_munlock(addr: u64, len: u64) -> KernelResult<()> {
     mlock_vmas(&mut map, start, len, VmFlags::empty())
 }
 
-/// mlockall syscall: lock every current mapping (MCL_CURRENT), every
-/// future one (MCL_FUTURE), or both; MCL_ONFAULT as MLOCK_ONFAULT.
+/// mlockall syscall (Linux mlockall): lock every current mapping
+/// (MCL_CURRENT), every future one (MCL_FUTURE), or both; MCL_ONFAULT as
+/// MLOCK_ONFAULT. EINVAL for no flag, an unknown one or MCL_ONFAULT
+/// alone, EPERM without the right to lock. With MCL_CURRENT the whole
+/// address space is measured against RLIMIT_MEMLOCK before anything
+/// changes: past it, without CAP_IPC_LOCK, ENOMEM.
 pub fn sys_mlockall(flags: i32) -> KernelResult<()> {
-    // Validate flags
-    if flags == 0 {
+    if flags == 0 || flags & !(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0 || flags == MCL_ONFAULT
+    {
         return Err(KernelError::InvalidArgument);
     }
-    if flags & !(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    // MCL_ONFAULT alone is invalid
-    if flags == MCL_ONFAULT {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    // Permission check
     if !can_do_mlock() {
         return Err(KernelError::NotPermitted);
     }
-
+    let limit = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_MEMLOCK) / PAGE_SIZE;
     let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::OutOfMemory)?;
-
-    let mut mm_guard = mm.mmap_write_killable()?;
-
-    // Clear old def_flags
-    mm_guard.set_def_flags(VmFlags::empty());
-
-    // Handle MCL_FUTURE
-    if flags & MCL_FUTURE != 0 {
-        let mut def = VmFlags::LOCKED;
-        if flags & MCL_ONFAULT != 0 {
-            def |= VmFlags::LOCKONFAULT;
-        }
-        mm_guard.set_def_flags(def);
-
-        // If only MCL_FUTURE (without MCL_CURRENT), we're done
-        if flags & MCL_CURRENT == 0 {
-            return Ok(());
-        }
+    let mut map = mm.mmap_write_killable()?;
+    if flags & MCL_CURRENT != 0
+        && map.total_vm() > limit
+        && !crate::task::capable(crate::task::CAP_IPC_LOCK)
+    {
+        return Err(KernelError::OutOfMemory);
     }
-
-    // Handle MCL_CURRENT - lock all existing VMAs
+    apply_mlockall_flags(&mut map, flags);
+    drop(map);
     if flags & MCL_CURRENT != 0 {
-        let vm_flags = if flags & MCL_ONFAULT != 0 {
-            VmFlags::LOCKED | VmFlags::LOCKONFAULT
-        } else {
-            VmFlags::LOCKED
-        };
-
-        // First pass: calculate total pages to add
-        let mut pages_to_add: u64 = 0;
-        for vma in mm_guard.iter() {
-            // Calculate pages
-            let pages = vma.size() / PAGE_SIZE;
-
-            // Only count if not already locked
-            if !vma.is_locked() {
-                pages_to_add += pages;
-            }
-        }
-
-        // Check RLIMIT_MEMLOCK before committing (CAP_IPC_LOCK bypasses limit)
-        if !crate::task::capable(crate::task::CAP_IPC_LOCK) {
-            let limit = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_MEMLOCK);
-            if limit != crate::task::rlimit::RLIM_INFINITY {
-                let current_bytes = mm_guard.locked_vm() * PAGE_SIZE;
-                let requested_bytes = pages_to_add * PAGE_SIZE;
-                if current_bytes.saturating_add(requested_bytes) > limit {
-                    return Err(KernelError::WouldBlock);
-                }
-            }
-        }
-
-        // Second pass: update VMA flags and collect ranges to populate
-        let mut ranges_to_populate: Vec<(u64, u64)> = Vec::new();
-        mm_guard.update_all_vma_flags(|vma| {
-            // Collect range for population if not ONFAULT
-            if !vm_flags.contains(VmFlags::LOCKONFAULT) {
-                let (vs, ve) = vma.range();
-                ranges_to_populate.push((vs, ve - vs));
-            }
-            (vma.flags() - VmFlags::LOCKED_MASK) | vm_flags
-        });
-
-        // Update locked_vm counter after iteration
-        mm_guard.add_locked_vm(pages_to_add);
-
-        drop(mm_guard);
-
-        // Populate pages if not ONFAULT
-        for (start, len) in ranges_to_populate {
-            let _ = populate_range(start, len, true);
-        }
+        let _ = populate_range(0, TASK_SIZE, true);
     }
-
     Ok(())
+}
+
+/// Linux apply_mlockall_flags: `def_flags` for the mappings to come,
+/// then with MCL_CURRENT each VMA whole through `mlock_fixup`, whose
+/// errors are ignored
+fn apply_mlockall_flags(map: &mut crate::mm::VmaMap, flags: i32) {
+    let mut lock = VmFlags::LOCKED;
+    if flags & MCL_ONFAULT != 0 {
+        lock |= VmFlags::LOCKONFAULT;
+    }
+    let future = flags & MCL_FUTURE != 0;
+    map.set_def_flags(if future { lock } else { VmFlags::empty() });
+    if flags & MCL_CURRENT == 0 {
+        return;
+    }
+    let mut at = 0;
+    while let Some((start, end)) = map.next_vma(at).map(Vma::range) {
+        let _ = mlock_fixup(map, start, start, end, lock);
+        at = end;
+    }
 }
 
 /// munlockall syscall: unlock every mapping of the caller's address

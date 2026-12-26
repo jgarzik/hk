@@ -1581,12 +1581,6 @@ layout (file splits and moves), C6 redesign.
   "all resident" to a caller who neither owns nor may write the file
   (can_do_mincore). Look both caches up for absent entries; add
   can_do_mincore.
-- **mm: mlockall changes def_flags before the limit check and returns
-  EAGAIN** (C1). `sys_mlockall` (`mm/vma/syscall.rs`) clears and sets
-  `def_flags` before it tests RLIMIT_MEMLOCK, against locked_vm plus the
-  pages to lock, and fails with EAGAIN having changed the mm. Linux
-  tests total_vm against the limit first (MCL_CURRENT, no CAP_IPC_LOCK)
-  and returns ENOMEM with nothing changed. Do the same.
 - **mm: madvise returns ENOMEM for a failed split** (C1). `update_flags`
   (`mm/vma/madvise.rs`) passes the ENOMEM of `split_at_checked` (map
   count, allocation) on through `vma_advise`. Linux madvise_vma_behavior
