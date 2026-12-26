@@ -655,7 +655,7 @@ VFS locks (detailed order):
         ↓
 Filesystem-internal locks (ramfs children: sleeping RwSem inside the
     directory's i_rwsem; ramfs data; procfs static directory children
-    leaf spin lock; kernfs `KNode.children` sleeping RwSem,
+    sleeping RwSem; kernfs `KNode.children` sleeping RwSem,
     `KNode.{parent,iattr}` spin leaves, 3.3 kernfs)
     ↓
 Leaves taken with no task lock held (their Arc is cloned out of the
@@ -1040,7 +1040,7 @@ takes the lock of the run queue it queues on, whichever CPU that is.
 |----------|------|---------|
 | `PERCPU_SCHEDS` | `PerCpu<PerCpuScheduler>` | Per-CPU scheduler array |
 | `SCHED_CPUS` | `CpuMask` | CPUs that are active and run a scheduler (Linux cpu_active_mask): set once per CPU at bring-up (`sched_cpu_update`, Release fence), read lock-free by every wakeup placement and balancing pass (Acquire fence) |
-| `TASKLIST` | `RwLock<GlobalTaskTable>` | Every task (Linux tasklist_lock + task list) |
+| `TASKLIST` | `SpinRwLock<GlobalTaskTable>` | Every task (Linux tasklist_lock + task list) |
 | `TICK_COUNT` | `AtomicU64` | Global tick counter (jiffies, TICK_MS = 10 ms); advanced only by CPU 0's tick; every CPU's tick runs its own timers (`timer::run_local`; Timers, 3.3) |
 
 #### Per-CPU State
@@ -1050,7 +1050,7 @@ Each `PerCpuScheduler` contains:
 pub struct PerCpuScheduler {
     pub lock: IrqSpinlock<CpuRunQueue>,  // curr, idle, prev, class queues, dead
     pub initialized: AtomicBool,          // Init flag
-    pub nr_switches: AtomicU64,           // context switches (QSBR hook)
+    pub nr_switches: AtomicU64,           // context switches (/proc/stat ctxt)
     pub curr_mm: AtomicUsize,             // running task's Mm address (membarrier)
     pub membarrier_state: AtomicU32,      // its membarrier registrations
     pub curr_rank: AtomicU32,             // running task's importance (rt placement)
@@ -1130,7 +1130,8 @@ fields READ_ONCE'd where read without it):
   (above).
 - `link`, `ctx`: the rq lock (the run list; the switch frame).
 
-Each `PerCpu` (per-CPU data) contains:
+Each CPU's `ArchPerCpu` block (per-CPU data; the shared fields are its
+`arch::PerCpuCommon`) contains:
 ```rust
 pub interrupt_depth: AtomicU32,   // Nesting depth of interrupts
 pub irq_user: AtomicBool,         // The interrupt came from user mode (3.5)
@@ -1320,7 +1321,7 @@ checked as ENTRY:FAIL) and interrupts on, a task flagged
 TIF_NEED_RESCHED yields (`preempt_schedule_user`; round robin within a
 priority, one-tick slices) and a pending signal is delivered, so a task
 spinning in user mode is preempted and killable. Therefore a
-`Spinlock`/`RwLock` holder is never involuntarily preempted, and the only
+`Spinlock`/`SpinRwLock` holder is never involuntarily preempted, and the only
 same-CPU hazard is an IRQ handler taking a lock the interrupted code holds
 (hence the IRQ rules). Every spin lock raises `preempt_count` (6.3), so a
 preemption point added later can honor it. `preempt_disable` and
@@ -1334,9 +1335,9 @@ Linux arm64's `thread_info.preempt_count`). A signal for a task running
 on another CPU kicks it (`kick_process`: the reschedule IPI), so its
 return to user mode delivers the signal.
 
-**RCU hook:** `PerCpuScheduler.nr_switches` counts context switches per CPU;
-since kernel code cannot be preempted, a change in a CPU's counter (or the
-CPU being idle) is a quiescent state for a future QSBR RCU.
+**RCU hook:** a context switch calls `rcu::note_context_switch` under the
+rq lock: a quiescent state (1.4.2). `PerCpuScheduler.nr_switches` counts
+context switches per CPU (Linux rq->nr_switches, /proc/stat `ctxt`).
 
 #### Kernel Threads (task/kthread.rs)
 
@@ -1398,7 +1399,7 @@ syscall entry stack top, set at each switch to a user task.
 
 **Location:** `task/mod.rs`, `task/tasklist.rs`, `task/cred.rs`
 
-A global `TASKLIST: RwLock<GlobalTaskTable>` (Linux tasklist_lock: read
+A global `TASKLIST: SpinRwLock<GlobalTaskTable>` (Linux tasklist_lock: read
 for lookups and walks, write for any change) protects the task list and
 the relations, ptrace, exit and other `TaskInner` fields. Per task, as in
 Linux: `Task.alloc_lock` (Linux task_lock) guards the resource pointers
@@ -1410,7 +1411,7 @@ serializes wakers (3.1), the siglock of its handler table owns its signal state
 
 | Variable | Type | Purpose |
 |----------|------|---------|
-| `TASKLIST` | `RwLock<GlobalTaskTable>` | Every task: the intrusive `RcuList` `TASKS` (Linux init_task.tasks) holding a `TaskRef` (`Arc<Task>`) each, changed only under the write lock (list_add_tail_rcu, list_del_rcu: the reference goes a grace period after the unlink, `RcuUnlinked::defer`), walked under TASKLIST (`GlobalTaskTable::iter`) or an RCU read guard (`tasklist::for_each_task_rcu`, Linux for_each_process_thread under rcu_read_lock: PRIO_USER's set/getpriority, whose per-task work takes only spin locks); found by tid through the pid hash (`Pid.task`, an `RcuPtr` set and cleared under the write lock, read under it or an RCU read guard) |
+| `TASKLIST` | `SpinRwLock<GlobalTaskTable>` | Every task: the intrusive `RcuList` `TASKS` (Linux init_task.tasks) holding a `TaskRef` (`Arc<Task>`) each, changed only under the write lock (list_add_tail_rcu, list_del_rcu: the reference goes a grace period after the unlink, `RcuUnlinked::defer`), walked under TASKLIST (`GlobalTaskTable::iter`) or an RCU read guard (`tasklist::for_each_task_rcu`, Linux for_each_process_thread under rcu_read_lock: PRIO_USER's set/getpriority, whose per-task work takes only spin locks); found by tid through the pid hash (`Pid.task`, an `RcuPtr` set and cleared under the write lock, read under it or an RCU read guard) |
 | Per-CPU `curr` | `*const Task` in PerCpu | The running task (no lock) |
 | `Task.cred` | `Arc<Cred>` (raw, `TaskCred`) | Credentials (Linux real_cred/cred, `__rcu`): replaced only by the task, published with Release, the old reference dropped a grace period later (`put_rcu`); borrowed zero-clone by the task via `CredRef` (`Cur::cred()` / `with_current_cred`), read by others under an RCU read guard (Credential Handling) |
 | `Task.cred_override` | `Arc<Cred>` (raw) or null | Override credentials, the task's own (no lock) |
@@ -1728,7 +1729,7 @@ takes only spin leaves (PIDMAP_LOCK, `UCOUNTS`, the key registry,
 
 **alloc_lock fields** (Linux task_lock(p), `p->alloc_lock`): `mm`,
 `files`, `fs`, `nsproxy`, `comm`, `mempolicy`, `io_context`, `sysvsem`.
-`Task.alloc_lock` is a spin Mutex (thread context only, not IRQ-safe,
+`Task.alloc_lock` is a `Spinlock` (thread context only, not IRQ-safe,
 one lockdep class for every task; never two tasks' at once). Owner
 rule (`OwnCell`): only the task itself changes them (or its creator
 before it first runs: fork attaches the child's fs, files, nsproxy,
@@ -1904,7 +1905,7 @@ under RCU) and the alloc_lock fields but `io_context` (Linux
 current->mm/files/fs/nsproxy/comm: only the task itself changes them,
 or its creator before it first runs, under its alloc_lock; other tasks
 read them under it). The current task's users call `current().mm()`,
-`files()`, `fs()` (`percpu::current_fs`), `nsproxy()` (fget, path
+`files()`, `fs()` (`current::current_fs`), `nsproxy()` (fget, path
 walks, the page-fault lookup, mm syscalls, `current_*_ns`), and
 `signal_pending` reads `current().sigpending()`; the
 `&Task` helpers (`get_task_mm`, `get_task_fd`, `get_task_fs`,
@@ -1919,13 +1920,13 @@ from `Task.se`.
 
 | Linux Lock / Ownership | Purpose | hk Equivalent |
 |------------------------|---------|---------------|
-| `alloc_lock` (`task_lock`) | `mm`, `files`, `fs`, `nsproxy`, `comm`, `mempolicy`, `io_context`, `sysvsem` | `Task.alloc_lock` (spin Mutex, per task) with `OwnCell` (owner reads lock-free, except `io_context`) |
+| `alloc_lock` (`task_lock`) | `mm`, `files`, `fs`, `nsproxy`, `comm`, `mempolicy`, `io_context`, `sysvsem` | `Task.alloc_lock` (`Spinlock`, per task) with `OwnCell` (owner reads lock-free, except `io_context`) |
 | `pi_lock` | Wakeups, scheduling state, policy/priority changes | `Task.pi_lock` (IrqSpinlock, per task; 3.1) |
 | `sighand->siglock` | Signal state, handlers, `seccomp.filter` & TSYNC | `SigHand.siglock` with `Task.sig` (signal state + `seccomp_filter`), `SignalStruct.jobctl`, `SignalStruct.shared`, `SignalStruct.ignored_timers`, and the action table (3.7); `Task.seccomp_mode` is an atomic written under `siglock` and read lock-free at syscall entry and `/proc/<pid>/status` |
 | Task-private (`current`-only, no lock) | `clear_child_tid`, `set_child_tid`, `tsc_mode` | `Task.private` (`CurrentCell<TaskPrivate>`): writable and readable only through `&Cur` (with an atomic re-entrancy guard) or via `&mut Task` at fork before sharing |
 | Per-task lock-free atomics | `robust_list`, `personality`, `no_new_privs`, `pdeath_signal`, `timer_slack_ns`, `thp_disable`, `SignalStruct.subreaper` | Atomic fields on `Task` / `SignalStruct` (`Acquire`/`Release`): lock-free for both local writes and remote reads (`get_robust_list`, `forget_original_parent`, `find_reaper`, exec, `/proc/<pid>/status`) |
 | `thread_struct` (arch-private) | x86-64 `iopl_emul`; arm64 user FP/SIMD state | `Task.thread` (`arch::ThreadStruct`): x86-64 `iopl_emul: AtomicU8` (inherited in `dup_thread`, no TASKLIST); arm64 lazy FP/SIMD state |
-| `tasklist_lock` | Task list, parent/child, ptrace links, `exit_state`, `pgd` | `TASKLIST` (global spin RwLock) |
+| `tasklist_lock` | Task list, parent/child, ptrace links, `exit_state`, `pgd` | `TASKLIST` (global `SpinRwLock`) |
 | RCU (`real_parent`, `parent` (ptrace_parent), `signal->pids[]`, pid hash, `pid->tasks[PIDTYPE_PID]`, `pid->tasks[PIDTYPE_PGID/SID]`, the task list, task and pid lifetime) | Lockless parent, tracer, group and session reads; task lookup by pid | `Task.real_parent`, `Task.ptracer` (`RcuPtr`), `SignalStruct.pgrp`/`session` (`RcuLockedArc`), the pid hash chains (`find_pid_ns`), `Pid.task` (`RcuPtr`), `Pid.pgrp`/`session` (`RcuHListBare`), the list's task reference through `kfree_rcu`, a dropped `Pid` link and the hash's reference through `put_rcu` |
 | RCU (`cred`, `put_cred_rcu`) | Credentials | `Task.cred` (`TaskCred`): lock-free for the task, an RCU read guard for others, the old set through `put_rcu` |
 
@@ -2015,7 +2016,7 @@ TASKLIST's read lock after the siglock is dropped.
 
 **Source of Truth for Scheduling** (owner CPU's rq, IrqSpinlock):
 1. **Runnable**: entry `queued` (in `CpuRunQueue.queue`)
-2. **Current**: `CpuRunQueue.current`
+2. **Current**: `CpuRunQueue.curr`
 3. **Sleeping**: entry `state != Running`, not queued, not current; reachable
    from a wait queue, futex bucket, a timer, or a signal
 4. **Zombie**: `ExitState::Zombie(status)` set AND the entry removed from the
@@ -2246,7 +2247,7 @@ pub struct Zone {
   either then takes it out of the table (`IpcIds.inner`, after the
   perm lock is released) and destroys it, exactly once.
 - A driver mapping's hold (`mm::vma::VmHold`, Linux vm_ops open/close,
-  from `FileOps::mmap_hold`, which do_mmap calls with the mm lock held
+  from the `MmapSpec.hold` of `FileOps::mmap`, which do_mmap calls with the mm lock held
   for writing before linking the VMA: mm lock -> the driver's lock, as
   Linux mmap_lock -> po->pg_vec_lock in packet_mmap) is cloned and
   dropped with the VMA, possibly under the mm lock: open/close only
@@ -2455,7 +2456,7 @@ pub struct Zone {
   Order: mmap_lock -> page lock -> AnonVmaRoot.rwsem -> PTE lock; under a
   spinlock only `trylock_page` (zap, a write fault's swap-cache reuse).
   I/O happens under the page lock, never under a spinlock.
-- `SWAP_INFO` (spin `RwLock`, read mostly, thread context; Linux
+- `SWAP_INFO` (`SpinRwLock`, read mostly, thread context; Linux
   swap_lock and swap_info[]): the enabled devices and the types in use
   (`SwapTable.used`, Linux SWP_USED). swapon reserves the lowest free
   type under it before it opens anything (EPERM if none; Linux
@@ -2860,7 +2861,7 @@ layout in `doc/MEMORY.md`
   a grace period after it left the lists (Linux free_slab's call_rcu):
   once `list_lock` is dropped, any context, the slab's own `RcuHead`,
   made over its head struct page's list links, free list and counts
-  (`Page::slab_rcu_head`, Linux struct slab's rcu_head union: no one
+  (`SlabPage::rcu_head`, Linux struct slab's rcu_head union: no one
   else's once the slab is off its lists), is queued; its callback
   (`rcu_free_slab`, `rcuc/N`, preemption off, no lock) gives the slab to
   the page allocator.
@@ -2892,7 +2893,7 @@ layout in `doc/MEMORY.md`
   OOM killer (P6), even after reclaim; then Linux's min.
 - Direct reclaim runs for a `Gfp::RECLAIM` allocation (GFP_KERNEL,
   GFP_USER, GFP_HIGHUSER_MOVABLE) only when the caller really may sleep
-  (`page_alloc::may_direct_reclaim`): no spin lock held, interrupts on,
+  (`pgdat::may_direct_reclaim`): no spin lock held, interrupts on,
   a task (not tid 0) and not reclaim itself (PF_MEMALLOC). Otherwise it
   drains the per-CPU lists and retries once. Under PF_MEMALLOC_NOIO
   (Linux current_gfp_context: no __GFP_IO/__GFP_FS) reclaim frees clean
@@ -3000,7 +3001,7 @@ buffer lock.)
   sees it writable but clean; then it may throttle (balance_dirty_pages
   writes the inode back: mmap_lock -> page lock -> i_mmap).
 - Dirty, cached, unevictable and tmpfs pages are vmstat counters
-  (`mm::vmstat::VmStat`, Linux vm_node_stat): each CPU's difference is
+  (`mm::alloc::vmstat`, Linux vm_node_stat): each CPU's difference is
   a word only it writes, interrupts off, folded into the global atomic
   past the threshold (Linux calculate_normal_threshold); the dirty
   limits and /proc/meminfo read the global with one load. A CPU's
@@ -3043,7 +3044,7 @@ buffer lock.)
   `i_private_lock` or a reference on any buffer of the ring keeps the
   whole ring; `__find_get_block` looks up under `i_private_lock`
   alone (it may not sleep), the rest under the page lock.
-- `AddressSpace.i_private_lock` (spin `Mutex`, thread context; Linux
+- `AddressSpace.i_private_lock` (`Spinlock`, thread context; Linux
   i_private_lock): page lock -> it -> `i_pages` (block_dirty_folio
   dirties every buffer and the page under it, so a ring attached
   meanwhile comes dirty and try_to_free_buffers never frees a dirty
@@ -3115,14 +3116,14 @@ buffer lock.)
 
 **Location:** `fs/`
 
-The VFS uses fine-grained locking with `RwLock` for concurrent read access.
+The VFS uses fine-grained locking with `SpinRwLock` for concurrent read access.
 **All VFS locks are NOT IRQ-safe** and must only be accessed from thread context.
 
 #### Global Structures
 
 | Variable | Type | Purpose |
 |----------|------|---------|
-| `DCACHE` | `DentryCache` (contains `RwLock`) | Dentry cache root |
+| `DCACHE` | `DentryCache` (contains `SpinRwLock`) | Dentry cache root |
 
 #### Descriptor Tables (Linux files_struct)
 
@@ -3200,7 +3201,7 @@ memory stays a file object, its count readable, until a grace period
 after it is freed, while it may be reused at once (below).
 
 **File references and release** (`fs/file.rs`; Linux
-fs/file_table.c): a `FileRef` counts one reference in `File.f_count`
+fs/file_table.c): a `FileRef` counts one reference in `FileObj.f_count`
 (Linux f_ref, an atomic: taken and dropped lock-free from any
 context; `FileRef::try_get` takes one from a file's address unless the
 count is zero, Linux file_ref_get, for a caller that keeps the memory a
@@ -3257,10 +3258,10 @@ shmem_encode_fh's own spin lock), so open_by_handle_at finds it
 (`ilookup5`, then its dentry under `Inode.i_lock`). A RAM-sized table of buckets, each an `InodeList` through the
 inode's embedded `i_hash_node` (no reference per entry, nothing
 allocated: an inode is unhashed under the lock by its eviction at the
-latest, so a linked one is live memory), all under one `INODE_HASH_LOCK` (spin Mutex, Linux
+latest, so a linked one is live memory), all under one `INODE_HASH_LOCK` (`Spinlock`, Linux
 inode_hash_lock, thread context): under it only the bucket links and
 the filesystem's `test` (which reads the lock-free `Inode::data` and
-may take vfat's `VfatInode.d`, a spin Mutex leaf held only to copy
+may take vfat's `VfatInode.d`, a module `SpinLock` leaf held only to copy
 the data in or out), and a candidate's `i_lock` (igrab's slow path,
 Linux find_inode's spin_lock(&inode->i_lock)), as every hash, unhash
 and rehash (one hold for a rename's move) takes the inode's `i_lock`
@@ -3414,7 +3415,7 @@ No lock is added.
 inode_sb_list_add/del): every inode made with `Inode::alloc` is on its
 superblock's `s_inodes` (an `InodeList` through `Inode.i_sb_list`,
 holding no reference) until
-its eviction (`evict`) unlinks it, under the list's own lock (`SuperBlock.s_inodes`, a spin Mutex leaf, thread
+its eviction (`evict`) unlinks it, under the list's own lock (`SuperBlock.s_inodes`, a `Spinlock` leaf, thread
 context; Linux s_inode_list_lock): the inode's superblock reference
 keeps the lock's memory, and the shutdown evicts every inode while the
 superblock runs (Inode cache, above). Unlinked as Linux evict's
@@ -3431,7 +3432,7 @@ take each inode's reference under it (`Inode::igrab`) and work with it
 released, dropping the previous reference unlocked.
 
 **vfat FAT lock** (`modules/fs/vfat/fatent.rs`, Linux fs/fat/fatent.c):
-`VfatSbData.fat` (sleeping `sync::Mutex`, Linux sbi->fat_lock /
+`VfatSbData.fat` (sleeping module `SleepMutex`, Linux sbi->fat_lock /
 lock_fat), one per filesystem, thread context only, serializes a
 free cluster's search and claim (`fat_alloc_clusters`), freeing a
 chain (`fat_free_clusters`, an unlinked file's from its eviction
@@ -3459,7 +3460,7 @@ pinned buffer, so writers of other entries of the block never clobber
 it.
 
 **vfat entry location lock** (`modules/fs/vfat/lib.rs`, Linux
-sbi->inode_hash_lock over i_pos): `VfatSbData.ipos` (spin `Mutex<()>`
+sbi->inode_hash_lock over i_pos): `VfatSbData.ipos` (module `SpinLock<()>`
 leaf but for `VfatInode.d` taken to copy an
 inode's data), one per filesystem, thread context only. Every inode's
 `VfatInodeData.i_pos` (its short entry's disk offset, 0 for none)
@@ -3501,7 +3502,7 @@ directory is walked block by block in the device's buffers
 (`dir_walk`, Linux fat_get_entry: bread, each cluster read ahead) and
 its slots changed in them, under its `i_rwsem` (a rename's: both
 directories'); a changed block goes on that directory's metadata list
-(`VfatInodeRcu.i_metadata_bhs`, Linux i_metadata_bhs, which its
+(`ModuleInodeData.mmb`, Linux i_metadata_bhs, which its
 ->sync_inode_metadata and eviction write; `MappingMetadataBhs.lock`,
 a spin leaf), a moved directory's ".." block on the moved one's. The
 list is in the inode's single RCU-freed data slot (`Inode::data::<ModuleInodeData>`), dropped a
@@ -3514,7 +3515,7 @@ dirsync change writes and waits for exactly the buffers it changed
 where Linux does.
 
 **vfat chain cache** (`modules/fs/vfat/cache.rs`, Linux fs/fat/cache.c):
-`VfatInode.cache` (spin Mutex, Linux cache_lru_lock), a leaf in
+`VfatInode.cache` (module `SpinLock`, Linux cache_lru_lock), a leaf in
 thread context only, never held with `VfatInode.d` and never across
 the FAT reads. It holds the cached runs, their id (Linux
 cache_valid_id) and the chain's first cluster, a copy of
@@ -3548,7 +3549,7 @@ can hold it; `i_rwsem` orders every access.
 
 **Dentry** (`fs/dentry.rs`):
 
-Following Linux's `d_lock` pattern, each dentry has a single RwLock protecting
+Following Linux's `d_lock` pattern, each dentry has a single `SpinRwLock` protecting
 all mutable state; the parent pointer is written under it and read
 lock-free, and the name has its own leaf lock:
 
@@ -3567,7 +3568,7 @@ pub struct Dentry {
     d_time: AtomicU64,          // Linux d_time: set by its lookup before hashing, read lock-free
     d_name: DNameSlot,          // Linux d_name; d_lock (write) + d_seq, read lock-free
     d_alias: Link,              // Its inode's i_dentry (that lock)
-    d_lock: RwLock<DentryInner>, // Single lock (like Linux d_lock)
+    d_lock: SpinRwLock<DentryInner>, // Single lock (like Linux d_lock)
 }
 
 struct DentryInner {
@@ -3610,7 +3611,7 @@ stores to the dentry's lock word.
 A dentry is held through `DentryRef` (Linux dget/dput on d_lockref):
 the tree's two references, each child's `d_parent`, and every
 holder's. The last holder's put of a hashed dentry its filesystem
-keeps no unused copy of (`DentryOps::d_delete`, Linux retain_dentry:
+keeps no unused copy of (`DentryOps.d_delete`, Linux retain_dentry:
 a negative one of ramfs, tmpfs, devtmpfs, tracefs, procfs; a procfs
 /proc/sys/net entry of a namespace that is going, proc_sys_delete,
 its `SysctlSet` unregistering flag, read with no reference) first takes
@@ -3767,12 +3768,12 @@ queued. No reference is dropped under the list lock (a last put would
 take it again), and nothing else is taken under it.
 
 A cached child, positive or negative, is revalidated by its
-filesystem's dentry operation (`DentryOps::d_revalidate` through
+filesystem's dentry operation (`DentryOps.d_revalidate` through
 `Dentry::revalidate`, Linux d_revalidate(dir, name, dentry, flags):
 the directory's inode and the lookup's `LookupBits`) after its d_lock is
 released, inside whatever i_rwsem the walk holds: procfs's takes the
 task's task_lock and its fd table lock. A negative dentry a filesystem
-keeps (`InodeOps::lookup_neg`, Linux ->lookup's d_splice_alias(NULL))
+keeps (`InodeOps::lookup` returning `Found::negative`, Linux ->lookup's d_splice_alias(NULL))
 is stamped (`Dentry.d_time`, a plain atomic) before it is hashed with
 what its d_revalidate compares, read under the lock the lookup holds:
 vfat's directory version (`Inode.i_version`, Linux i_version: bumped
@@ -3846,26 +3847,26 @@ and the task link under RCU
 with no lock held, ENOMEM if there is none, filled under another); status and stat number every pid
 under that read lock from the `Pid`s it keeps listed (lock-free).
 
-An open procfs file's `ProcOpen.seq` (sync::Mutex, Linux seq_file
+An open procfs file's `SeqFile.lock` (sync::Mutex, Linux seq_file
 m->lock) is held across generating its content (which takes
 TASKLIST, mmap_lock, network and mount locks) and the copy to the
 caller (may fault: -> mmap_lock); under f_pos_lock for read().
 
 The dcache shrinker (`dentry::shrink_dcache`, registered via `DCACHE_SHRINKER`
-in `mm::shrinker::SHRINKERS`) pops unused dentries from the global unused-dentry
-LRU `DENTRY_LRU` (spin `Mutex`, leaf: never takes `d_lock` or drops a
+in `mm::reclaim::shrinker::SHRINKERS`) pops unused dentries from the global unused-dentry
+LRU `DENTRY_LRU` (`Spinlock`, leaf: never takes `d_lock` or drops a
 `DentryRef` while held; `dentry_kill` unlinks from `DENTRY_LRU` before
 `call_rcu`, and `shrink_dcache_lru` takes `DentryRef::try_get` under
 `DENTRY_LRU` before releasing it). For each popped candidate it trylocks
 `sb.s_umount` (`super_trylock_shared`, rotating back if busy) and prunes under
-parent-then-child `d_lock` (`prune_one`). `mm::shrinker::SHRINKERS` is a spin
-`RwLock` guarding the shrinker registry; `shrink_slab()` snapshots shrinker
+parent-then-child `d_lock` (`prune_one`). `mm::reclaim::shrinker::SHRINKERS` is a
+`SpinRwLock` guarding the shrinker registry; `shrink_slab()` snapshots shrinker
 entries under the read lock and releases it before invoking `count_objects()`
 or `scan_objects()`. Direct reclaim never runs in atomic context
 (`may_direct_reclaim`), so an allocation under a d_lock cannot re-enter it.
 
 **Superblock lists** (`fs/superblock.rs`; Linux fs/super.c,
-fs/filesystems.c): `SB_LOCK` (spin Mutex, thread context; Linux
+fs/filesystems.c): `SB_LOCK` (`Spinlock`, thread context; Linux
 sb_lock; under it only what `sget`'s test and set take, below, and
 the SB_DEAD wakeup's `var_waitqueue` lock) guards `super_blocks`
 (`SuperBlock.s_list`) and each type's `FileSystemType.fs_supers`
@@ -3928,7 +3929,7 @@ and lists it. Either way the superblock comes back with s_umount held
 fill_super, from get_tree_nodev / get_tree_single / get_tree_bdev /
 kernfs_get_tree), `vfs_get_tree` sets SB_BORN, and the mounter
 releases it before making the mount (Linux do_new_mount_fc, fc_mount);
-an error path drops it as deactivate_locked_super. `FILE_SYSTEMS` (spin RwLock leaf, thread context; Linux
+an error path drops it as deactivate_locked_super. `FILE_SYSTEMS` (`SpinRwLock` leaf, thread context; Linux
 file_systems_lock) guards `Vec<FsType>` (static and refcounted dynamic filesystem
 types in registration order), grown via `grow_locked` with removed entries dropped
 outside the lock.
@@ -3974,7 +3975,7 @@ owner an inode takes from the root (Linux set_tracefs_inode_owner) is
 written with no lock, by permission (an RCU walk's too) and getattr,
 from the root's ids and the inode's PERM_SET flags (atomics, as Linux
 writes i_uid there), the root's inode borrowed with no reference under
-`SuperBlock.root` (a spin RwLock leaf: written only by the fill's
+`SuperBlock.root` (a `SpinRwLock` leaf: written only by the fill's
 `set_root` and the shutdown's take) and an RCU guard (Linux
 ti->private, a plain pointer: no inode holds another, so none is put
 from an inode's RCU-freed data); a uid=/gid= remount walks the superblock's inodes
@@ -3993,15 +3994,15 @@ read the knobs lock-free.
 |------|------|--------------|
 | `kernfs::KERNFS_RWSEM` | sync::RwSem (Linux kernfs_rwsem) | write: add, remove (deactivation and unlink phases; dropped across active-ref drain), rename a node; read: symlink target paths. Private to `fs/filesystems/kernfs/mod.rs`; only ever nests `KNode.children`, `KNode.parent`, and `KNode.name`. Taken under subsystem locks (such as `RTNL`, `Device.lock`, `Disk.open_mutex`, or `CGROUP_MUTEX` from cgroup2 `mkdir`/`rmdir`/`subtree_control`), never across `show()`/`store()` |
 | `KNode.children` | sync::RwSem (Linux keeps a directory's rbtree under kernfs_rwsem) | inside `KERNFS_RWSEM`: alone (lookup, readdir under the walk's `i_rwsem`; getattr's link count) or under `KERNFS_RWSEM` for changes; thread context, never under a spin lock |
-| `KNode.parent` | spin RwLock, leaf | set when the node is linked, cleared when unlinked (`KERNFS_RWSEM` write); `KNode.name` is a leaf `SpinRwLock<Arc<[u8]>>` updated only during `rename_ns` under `KERNFS_RWSEM` (write) -> `parent.children` (write); `KNode.ns` is an `AtomicU64`; `KNode.priv_data` is immutable after node creation |
-| `KNode.iattr` | spin Mutex, leaf (Linux kernfs_iattr_rwsem) | written by chmod/chown/utimes under the inode's `i_rwsem`; read (copied out) when lookup builds an inode, under the parent's `i_rwsem` |
-| `AttrNode.ops`, `BinNode.ops` | spin RwLock, leaf | read (clone) under an active reference by `show()`/`store()`; cleared by `KNode::remove` after the drain, with no lock held, the operations dropped after it is released (a removed node kept by a dentry or open file pins nothing) |
-| `OpenAttr.buf` | sync::Mutex (Linux kernfs_open_file.mutex), per open file | held across `show()`/`store_node()`, which take subsystem locks (e.g. `CGROUP_MUTEX`), and across a read's copy to the caller (may fault: -> `mmap_lock`; no active reference held then, Linux `seq_read_iter` under `m->lock`); a write copies its data in before taking it; under `f_pos_lock` for read/write |
-| `SB_LOCK` (sget) | spin Mutex (under it only `SuperBlock.s_fs_info` read by a test (RCU guard) or set by a set (an atomic exchange), `UNNAMED_DEV_IDA` (IrqSpinlock leaf, its bitmap grown GFP_ATOMIC), and the SB_DEAD wakeup's `var_waitqueue` lock) | a network namespace's sysfs superblock and the unified cgroup2 superblock are both found in their type's `fs_supers` by `kernfs_get_tree` (`sget` keyed on `KfSuper { root: Arc<KernfsRoot>, ns }`), its test reading `SuperBlock.s_fs_info` under the lock; `kernfs_node_dentry` (for `CgroupNamespace` sub-node `Mount.root`) runs in `SuperOps::mount_root` *after* `s_umount` is released so `i_rwsem` never nests under `s_umount` |
+| `KNode.parent` | `SpinRwLock`, leaf | set when the node is linked, cleared when unlinked (`KERNFS_RWSEM` write); `KNode.name` is a leaf `SpinRwLock<Arc<[u8]>>` updated only during `rename_ns` under `KERNFS_RWSEM` (write) -> `parent.children` (write); `KNode.ns` is an `AtomicU64`; `KNode.priv_data` is immutable after node creation |
+| `KNode.iattr` | `Spinlock`, leaf (Linux kernfs_iattr_rwsem) | written by chmod/chown/utimes under the inode's `i_rwsem`; read (copied out) when lookup builds an inode, under the parent's `i_rwsem` |
+| `AttrNode.ops`, `BinNode.ops` | `SpinRwLock`, leaf | read (clone) under an active reference by `show()`/`store()`; cleared by `KNode::remove` after the drain, with no lock held, the operations dropped after it is released (a removed node kept by a dentry or open file pins nothing) |
+| `OpenAttr.seq` | a `SeqFile`: its `lock`, a sync::Mutex (Linux kernfs_open_file.mutex), per open file | held across `show()`/`store_node()`, which take subsystem locks (e.g. `CGROUP_MUTEX`), and across a read's copy to the caller (may fault: -> `mmap_lock`; no active reference held then, Linux `seq_read_iter` under `m->lock`); a write copies its data in before taking it; under `f_pos_lock` for read/write |
+| `SB_LOCK` (sget) | `Spinlock` (under it only `SuperBlock.s_fs_info` read by a test (RCU guard) or set by a set (an atomic exchange), `UNNAMED_DEV_IDA` (IrqSpinlock leaf, its bitmap grown GFP_ATOMIC), and the SB_DEAD wakeup's `var_waitqueue` lock) | a network namespace's sysfs superblock and the unified cgroup2 superblock are both found in their type's `fs_supers` by `kernfs_get_tree` (`sget` keyed on `KfSuper { root: Arc<KernfsRoot>, ns }`), its test reading `SuperBlock.s_fs_info` under the lock; `kernfs_node_dentry` (for `CgroupNamespace` sub-node `Mount.root`) runs in `SuperOps::mount_root` *after* `s_umount` is released so `i_rwsem` never nests under `s_umount` |
 
 **cgroup2 ↔ kernfs locking and active-protection protocol** (`cgroup/mod.rs`,
 `cgroup/cgroupfs.rs`):
-- Lock order: `File.f_pos_lock` → `OpenAttr.buf` / `Inode.i_rwsem` →
+- Lock order: `File.f_pos_lock` → `OpenAttr.seq` / `Inode.i_rwsem` →
   `CGROUP_MUTEX` → { `CGROUP_THREADGROUP_RWSEM`, `Cgroup.{children, subsys}`,
   `KERNFS_RWSEM` → `KNode.children` }.
 - `show()` callbacks on cgroup2 files run under `KNode::get_active()` and
@@ -4029,10 +4030,10 @@ before unbinding it, so no new probe finds it. `core::GLUE`
 (sync::Mutex, Linux gdp_mutex) serializes finding or making a class
 glue directory with making the device's directory in it, and the
 emptied-glue removal: Device.lock -> GLUE -> KERNFS_RWSEM. `Device.added`
-(spin Mutex, leaf) records what registration completed. A
+(`Spinlock`, leaf) records what registration completed. A
 probe may register child devices (their sysfs entries, uevents and
 probes), so a parent's lock is taken before its children's, never the
-reverse. `Device.driver` (spin RwLock) and `Device.bound` (spin Mutex)
+reverse. `Device.driver` (`SpinRwLock`) and `Device.bound` (`Spinlock`)
 are leaves read without the device lock. `BusType.devices` is a klist
 (`util::klist`, Linux klist_devices): the device embeds its node
 (`Device.knode_bus`), a walk (`bus.devices()`, Linux bus_for_each_dev)
@@ -4042,10 +4043,10 @@ walker stands on it is marked dead, skipped, and unlinked when the walker
 moves on. `BusType.drivers` (Linux klist_drivers) is a sleeping `sync::Mutex<Vec<Arc<Driver>>>`
 snapshotted with `ProbeGuard`s on walk (`bus.drivers_probing()`) so drivers can safely
 register and unregister concurrently; `BusType.p`, `Class.dir`, and `Driver.dir` are
-leaf spin Mutexes cloned/taken unlocked before `KNode::remove()`. `Device.driver`
+leaf `Spinlock`s cloned/taken unlocked before `KNode::remove()`. `Device.driver`
 (`SpinRwLock<Option<Arc<Driver>>>`) swaps and drops the previous `Arc<Driver>` outside
-the write lock. `Driver.probe_gate` (leaf spin
-Mutex + `Driver.unreg_wait` WaitQueue) counts active `driver_probe_device` calls
+the write lock. `Driver.probe_gate` (leaf
+`Spinlock` + `Driver.unreg_wait` WaitQueue) counts active `driver_probe_device` calls
 without holding any lock across `probe()`, allowing recursive same-driver probes
 (e.g. USB hub -> child USB hub) while `Driver::unregister` sets `dying` and
 waits for `active == 0` before unbinding devices. `BusType`, `Class`, and `Driver`
@@ -4059,7 +4060,7 @@ shutdown callback with the lock dropped, so callbacks (which may poll
 hardware or wait on driver commands, such as an xHCI's) never run under
 it. `PciDev.driver_override` is a sleeping
 `sync::Mutex` leaf (Linux device_lock).
-I/O port resources (base/resource.rs): `IOPORT` (spin RwLock, Linux
+I/O port resources (base/resource.rs): `IOPORT` (`SpinRwLock`, Linux
 resource_lock), the /proc/ioports tree: thread context only, a leaf;
 a claimed range is allocated before it is taken and a released one
 freed after, so the tree is only relinked under it; /proc/ioports
@@ -4156,7 +4157,7 @@ moved (MS_MOVE, pivot_root) keeps its namespace and its parent's
 reference moves with it. A put of a mount out of its namespace is
 exact: under MOUNT_LOCK write it takes from its part and sums them;
 the one reaching zero sets `Mount.doomed` (Linux MNT_DOOMED). Links
-that must not keep a mount are `Weak` (`Mount.mnt_parent`, `s_mounts`) and take a reference with `MountRef::try_get` (Linux
+that must not keep a mount are `Weak` (`Mount.mnt_parent`, `s_mounts`) and take a reference with `MountRef::try_get_mnt` (Linux
 legitimize_mnt: an add while in a namespace, else under MOUNT_LOCK's
 locking read, refused once doomed). A mount an RCU walk reached
 borrowed (`lookup_mnt`, `choose_mountpoint`) gets its reference from
@@ -4165,7 +4166,7 @@ of its namespace under MOUNT_LOCK.
 
 | Field | Type | Purpose |
 |-------|------|---------|
-| `MntNamespace.root` (`fs/mount/ns.rs`) | `RwLock<Option<MountRef>>` | Root of the namespace's mount tree (one per mount namespace) |
+| `MntNamespace.root` (`fs/mount/ns.rs`) | `SpinRwLock<Option<MountRef>>` | Root of the namespace's mount tree (one per mount namespace) |
 | `Mount.mnt_parent` | `AtomicPtr<Mount>` (a `Weak::into_raw`) | Parent mount (Linux mnt_parent; no reference: `get_parent` takes one with `try_get_mnt`): no lock of its own, written under NAMESPACE_SEM write and `MOUNT_LOCK` write (`attach_mnt`'s mnt_set_mountpoint, `detach_mnt`, `put_mnt_ns`, a teardown's `unhang_children`), read under either (`parent_in`, `get_parent`, `up`), or under an RCU read guard checked by MOUNT_LOCK's sequence (`up_rcu`, `__lookup_mnt`) |
 | `Mount.mnt_mountpoint` | `AtomicPtr<Dentry>` | Where it is mounted (Linux mnt_mountpoint): no reference, the dentry pinned by its `Mountpoint` (m_dentry) while set; set and cleared with `mnt_parent` in one MOUNT_LOCK write section (a teardown's `unhang_children` too, its last mountpoints to `NsTree.ex_mountpoints`), or for a mount torn down off its parent cleared under MOUNT_LOCK's locking read just before its mountpoint is put (`put_mountpoint`); `get_mountpoint` takes a reference under an RCU read guard (`DentryRef::try_get`) |
 | `Mount.mnt_mp` | `AtomicPtr<Mountpoint>` | Its mountpoint (Linux mnt_mp), which counts it: set and cleared with `mnt_mountpoint` (`set_mountpoint`, `take_mountpoint`), read under NAMESPACE_SEM or MOUNT_LOCK while the mount has a parent (`mp_in`: copy_tree attaches a copy on its source's, pivot_root pins the old root's) |
@@ -4176,18 +4177,18 @@ of its namespace under MOUNT_LOCK.
 | `Mount.doomed` | `AtomicBool` | Last reference gone (Linux MNT_DOOMED), set under `MOUNT_LOCK` write by that put |
 | `Mount.mnt_flags` | `AtomicU32` | MNT_NOSUID/NODEV/NOEXEC/READONLY/LOCK_*/LOCKED/SYNC_UMOUNT/UMOUNT; every write under `MOUNT_LOCK` (remount, reconfigure, pivot_root's MNT_LOCKED, lock_mnt_tree's locks, umount_tree's MNT_UMOUNT and MNT_SYNC_UMOUNT), read lock-free (open, exec, statfs, can_change_locked_flags: a lock is never cleared), and by `legitimize`'s locking read |
 | `Mount.mnt_list` | `util::list::Link` (no lock) | On an umount's list (Linux mnt_list: `umount_tree`'s set, `propagate_umount`'s candidates and committed mounts, `NsTree.unmounted`), each entry a reference: the first three local to `umount_tree` under NAMESPACE_SEM write and MOUNT_LOCK write, the unmounted owned by NAMESPACE_SEM and put by namespace_unlock a grace period after it lets go |
-| `MntHash.event`, `NsTree.touched`, `MntEvents` | MOUNT_LOCK write (the numbers); NAMESPACE_SEM (`touched`); `WaitQueue` | A mount namespace's change number and pollers (Linux mnt_ns->event, ->poll, touch_mnt_namespace), an `Arc<MntEvents>` the namespace and its `ns::tree` entry share. The last change's number of any namespace is a plain field of MOUNT_LOCK's data (`MntHash.event`, Linux `event` under mount_lock held for writing); a change (`commit_tree`, `change_type`, pivot_root, a remount) takes a new one and stores it in the namespace's `MntEvents` under MOUNT_LOCK write (`tree::mnt_set_event`: under `NS_TREE`, no reference taken, inactive namespaces too); `do_umount` takes one before `umount_tree`, which stores the current number in each namespace it takes mounts from (Linux __touch_mnt_namespace). Pollers load the number lock-free (Linux READ_ONCE). Under NAMESPACE_SEM the id is also recorded in `NsTree.touched` (a fixed array: umount_tree runs under MOUNT_LOCK; past four, every mount namespace's pollers are woken); `namespace_unlock` wakes them with NAMESPACE_SEM dropped, holding only cloned `MntEvents` (a last put is a free). A remount (no NAMESPACE_SEM) wakes the caller's namespace after MOUNT_LOCK (`mount::touch_mnt_ns`, check_mnt). A mounts file keeps the namespace and root of its open and the number it last reported (`ProcOpen.mnt`, swapped by poll: POLLERR|POLLPRI when they differ) |
+| `MntHash.event`, `NsTree.touched`, `MntEvents` | MOUNT_LOCK write (the numbers); NAMESPACE_SEM (`touched`); `WaitQueue` | A mount namespace's change number and pollers (Linux mnt_ns->event, ->poll, touch_mnt_namespace), an `Arc<MntEvents>` the namespace and its `ns::tree` entry share. The last change's number of any namespace is a plain field of MOUNT_LOCK's data (`MntHash.event`, Linux `event` under mount_lock held for writing); a change (`commit_tree`, `change_type`, pivot_root, a remount) takes a new one and stores it in the namespace's `MntEvents` under MOUNT_LOCK write (`tree::mnt_set_event`: under `NS_TREE`, no reference taken, inactive namespaces too); `do_umount` takes one before `umount_tree`, which stores the current number in each namespace it takes mounts from (Linux __touch_mnt_namespace). Pollers load the number lock-free (Linux READ_ONCE). Under NAMESPACE_SEM the id is also recorded in `NsTree.touched` (a fixed array: umount_tree runs under MOUNT_LOCK; past four, every mount namespace's pollers are woken); `namespace_unlock` wakes them with NAMESPACE_SEM dropped, holding only cloned `MntEvents` (a last put is a free). A remount (no NAMESPACE_SEM) wakes the caller's namespace after MOUNT_LOCK (`mount::touch_mnt_ns`, check_mnt). A mounts file keeps the namespace and root of its open and the number it last reported (`MntOpen.seen`, swapped by poll: POLLERR|POLLPRI when they differ) |
 | `Mount.mnt_cover`, `Mount.mnt_covers`, `Mountpoint.m_covers` | `LockedBy<Option<Arc<MntCover>>, MntHash>`, `RcuHList<CoverA, MntHash>`, `LockedBy<List<CoverPinA>, MntHash>` | A mount's preallocated cover and the covers its unmounted submounts left (Linux mnt_cover, mnt_covers, mp->m_covers): umount_tree's `leave_cover` takes the cover of a mount unmounted with its parent (a locked one; any with UMOUNT_COVER, `detach_mounts`) and links it on its unmounted parent's list and its mountpoint's `m_covers` (no reference; Linux the pin) under `MOUNT_LOCK` write, the cover counting the mountpoint (`m_count`) and naming its parent (`MntCover.parent`, live while the cover is linked); `detach_mounts` takes the covers on its dentry off both lists (`drop_cover`, Linux the same) under MOUNT_LOCK write; `__lookup_mnt` walks the list under an RCU read guard (the caller checks MOUNT_LOCK's sequence, or holds its locking read) and reads the dentry's inode (`d_lock`, under MOUNT_LOCK as attach's DCACHE_MOUNTED) to pick the stand-in; the parent's teardown takes them all off in one `MOUNT_LOCK` write section, off their mountpoints' `m_covers` too (Linux mntput_no_expire's drop_cover), frees each a grace period later (`kfree_rcu`) and drops a last mountpoint after the unlock |
-| `MOUNT_LOCK` | `SeqLock` (spin writer + sequence) | Linux mount_lock (lock_mount_hash): serializes `mnt_flags` writers and `s_mounts` changes, and is held around every change of the tree's links (`attach_mnt`, `detach_mnt`, and `umount_tree` whole, its caller holding it across, as Linux do_umount, put_mnt_ns; with NAMESPACE_SEM write it owns `mnt_mounts`); under NAMESPACE_SEM and s_umount; under it only `SuperBlock.s_mounts`, `pnode::GROUP_IDA` (bulk_make_private), `ns::tree` `NS_TREE` (umount_tree's `tree::mnt_bump`), RENAME_LOCK (a raced d_path pass, path_is_under's is_subdir) and in attach/detach/umount the mountpoint dentry's `d_lock` (DCACHE_MOUNTED, a cover's inode), in `detach_mounts` its parent's then its own and its hash bucket (`d_drop`); with NAMESPACE_SEM write it owns each mount's `mnt_parent`/`mnt_mountpoint`; it owns the mount and mountpoint hashes (below); `MountRef::legitimize`'s locking read takes nothing under it. Helpers that need it take its `&mut MntHash` (`umount_tree`, `propagate_umount`, `propagate_mount_busy`, `propagate_mount_unlock`, `hide_mnt`, `change_mountpoint`, `umount_mnt`, `Mount::mark_in`), so a caller that does not hold it does not compile. No mount, mountpoint or dentry is dropped under it, and no reference put that could be the last (`MountRef::put_held`, `DentryRef::put_held` only) (`prepare_remount_ro` releases its references, `detach_mnt` the parent's reference to the mount, its parent link's `Weak`, the mountpoint and its dentry after the unlock; `umount_tree` leaves its references and mountpoints to namespace_unlock, `NsTree.unmounted` and `NsTree.ex_mountpoints`, and drops parent links' `Weak`s, at most a free; the mount hash's reference goes through `put_rcu`). The sequence is read lock-free by `lookup_mnt`, `choose_mountpoint`, `d_path` and scoped walks (3.3 Path Traversal) |
+| `MOUNT_LOCK` | `SeqLock` (spin writer + sequence) | Linux mount_lock (lock_mount_hash): serializes `mnt_flags` writers and `s_mounts` changes, and is held around every change of the tree's links (`attach_mnt`, `detach_mnt`, and `umount_tree` whole, its caller holding it across, as Linux do_umount, put_mnt_ns; with NAMESPACE_SEM write it owns `mnt_mounts`); under NAMESPACE_SEM and s_umount; under it only `SuperBlock.s_mounts`, `pnode::GROUP_IDA` (bulk_make_private), `ns::tree` `NS_TREE` (umount_tree's `tree::mnt_set_event`), RENAME_LOCK (a raced d_path pass, path_is_under's is_subdir) and in attach/detach/umount the mountpoint dentry's `d_lock` (DCACHE_MOUNTED, a cover's inode), in `detach_mounts` its parent's then its own and its hash bucket (`d_drop`); with NAMESPACE_SEM write it owns each mount's `mnt_parent`/`mnt_mountpoint`; it owns the mount and mountpoint hashes (below); `MountRef::legitimize`'s locking read takes nothing under it. Helpers that need it take its `&mut MntHash` (`umount_tree`, `propagate_umount`, `propagate_mount_busy`, `propagate_mount_unlock`, `hide_mnt`, `change_mountpoint`, `umount_mnt`, `Mount::mark_in`), so a caller that does not hold it does not compile. No mount, mountpoint or dentry is dropped under it, and no reference put that could be the last (`MountRef::put_held`, `DentryRef::put_held` only) (`prepare_remount_ro` releases its references, `detach_mnt` the parent's reference to the mount, its parent link's `Weak`, the mountpoint and its dentry after the unlock; `umount_tree` leaves its references and mountpoints to namespace_unlock, `NsTree.unmounted` and `NsTree.ex_mountpoints`, and drops parent links' `Weak`s, at most a free; the mount hash's reference goes through `put_rcu`). The sequence is read lock-free by `lookup_mnt`, `choose_mountpoint`, `d_path` and scoped walks (3.3 Path Traversal) |
 | `ns::tree` `NS_TREE` (3.4) | `IrqSpinlock` leaf | Mount namespaces by id are its mount tree (Linux mnt_ns_tree): a mount namespace leaves it first thing in its drop; `mnt_ns_same_owner` compares two namespaces' owner ids under it with no reference taken, from graft under NAMESPACE_SEM write, before MOUNT_LOCK; `mnt_ns_adjoined` (NS_MNT_GET_NEXT/PREV) is `tree::adjoined_any` (inactive ones too, Linux ns_ref_get); a mount change stores the entry's `MntEvents` number under it (`mnt_set_event`, under MOUNT_LOCK write) and `mnt_events` clones the `MntEvents` out |
 | `Mount.t_flags` | `AtomicU32` | T_UNBINDABLE (Linux mnt_t_flags): written only under NAMESPACE_SEM write (change_propagation), read lock-free |
 | `Mount.mnt_ns` | `AtomicU64` | Id of the mount's namespace (`MntNamespace.id`, never reused), 0 for none, `MNT_NS_INTERNAL` for a kernel mount (Linux mnt_ns, MNT_NS_INTERNAL): written only under NAMESPACE_SEM write (commit_tree when a tree is grafted or propagated, the namespace root, a namespace copy; umount and `put_mnt_ns` clear it, a grace period before the tree's references are put), or once before a kernel mount is shared; read lock-free by a put's fast path under an RCU read guard, read by `check_mnt` under NAMESPACE_SEM; can_umount and remount read it first without, as Linux (umount repeats it under the lock) |
 | `SuperBlock.s_flags` | `AtomicU32` | SB_RDONLY; set by mount/remount, read lock-free by permission checks. SB_BORN, SB_DYING (under s_umount write), SB_DEAD (under `SB_LOCK`): set once each, release, read acquire (Linux super_wake / super_flags) |
 | `SuperBlock.s_active` | `AtomicU32` | active references (`SbActive`, Linux s_active): a clone adds; a put that leaves others subtracts lock-free (atomic_add_unless); the last one is taken under s_umount write (deactivate_locked_super); `grab_super` adds only if nonzero, under s_umount write |
-| `SuperBlock.s_bdev_file` | spin Mutex leaf | the block device held open (Linux s_bdev_file): set at mount, taken by the shutdown's kill_sb after s_umount is released; the handle is released (Disk.open_mutex) with the lock dropped |
+| `SuperBlock.s_bdev_file` | `Spinlock` leaf | the block device held open (Linux s_bdev_file): set at mount, taken by the shutdown's kill_sb after s_umount is released; the handle is released (Disk.open_mutex) with the lock dropped |
 | `Mount.mnt_writers` + `MNT_WRITE_HOLD` in `Mount.mnt_flags` | `util::percpu_alloc::PcpSlot` (a word per CPU) and a flag bit | Write-access holders through the mount (Linux mnt_pcp's mnt_writers, MNT_WRITE_HOLD): a writer (`want_write`, Linux mnt_get_write_access) adds to any CPU's part, then (SeqCst fence, Linux smp_mb) spins while MNT_WRITE_HOLD is set, then (Acquire, smp_rmb) checks read-only state (EROFS, taking its add back); a put takes from any CPU's part, the sum adds up. A holder (`hold_writers`, Linux mnt_hold_writers) sets the flag under `MOUNT_LOCK`, fences (smp_mb), sums the parts: nonzero is EBUSY with nothing changed; else the read-only state is set before `unhold_writers` clears the flag (Release, smp_wmb). Making a mount read-only (`set_flags`, Linux mnt_make_readonly) or the file system (`prepare_remount_ro`, Linux sb_prepare_remount_readonly: every writable mount in `s_mounts`, and `s_writers`) holds this way, setting `SuperBlock.s_readonly_remount` (Linux s_readonly_remount, SeqCst) rather than SB_RDONLY: writers check it with the read-only state (Linux mnt_is_readonly) until `reconfigure_super` has run ->reconfigure (vfat's writeback, under s_umount write) and set SB_RDONLY, then clears it. `Mount::flags` never shows the flag. The writer's spin is invisible to lockdep; holders never wait for writers |
 | `SuperBlock.s_writers` | `AtomicU64` (count + WRITE_HOLD bit 63) | Write-access holders for mountless internal objects, the same protocol on one word (`superblock::get_write`, `hold_writers`), held by `prepare_remount_ro` under `MOUNT_LOCK` |
-| `SuperBlock.s_mounts` | spin Mutex leaf | the superblock's mounts (Linux s_mounts: a `WeakList` through `Mount.mnt_instance`): a new mount is added under `MOUNT_LOCK` (`Mount::alloc`, Linux clone_mnt under lock_mount_hash), so a read-only remount's walk (`prepare_remount_ro`, under `MOUNT_LOCK` and this lock across both passes, taking no reference) misses no mount a writer could use; a mount leaves it first thing in its teardown, under this lock alone, before its superblock is released |
+| `SuperBlock.s_mounts` | `Spinlock` leaf | the superblock's mounts (Linux s_mounts: a `WeakList` through `Mount.mnt_instance`): a new mount is added under `MOUNT_LOCK` (`Mount::alloc`, Linux clone_mnt under lock_mount_hash), so a read-only remount's walk (`prepare_remount_ro`, under `MOUNT_LOCK` and this lock across both passes, taking no reference) misses no mount a writer could use; a mount leaves it first thing in its teardown, under this lock alone, before its superblock is released |
 
 **Last reference:** as for files (`fput`), the last `MountRef`'s drop
 never tears the mount down itself (Linux mntput_no_expire): it marks
@@ -4268,7 +4269,7 @@ the covers alone, and `m_list`, the mounts alone, linked through `Mount.mnt_mp_l
 MOUNT_LOCK) in a bucket under MOUNT_LOCK (`LockedBy` its `MntHash`, a locking read or
 the write side); each mount on it points at it (`Mount.mnt_mp`), a
 pin (`MpPin`, Linux pinned_mountpoint) keeps it across an attach;
-while it exists the dentry is marked mounted (`DentryFlags.mounted`,
+while it exists the dentry is marked mounted (`DcacheFlags::MOUNTED`,
 Linux DCACHE_MOUNTED, written under its d_lock inside MOUNT_LOCK).
 `get_mountpoint` allocates a new one outside MOUNT_LOCK and repeats
 its lookup (Linux get_mountpoint: one may come, or go with an unhung
@@ -4447,7 +4448,7 @@ i_rwsem -> NAMESPACE_SEM -> MntNamespace.root.
 #### VFS Locking Notes
 
 **Single Dentry Lock:** Following Linux's `d_lock` pattern, each dentry uses a
-single RwLock (`d_lock`) protecting all mutable state. This matches the proven
+single `SpinRwLock` (`d_lock`) protecting all mutable state. This matches the proven
 Linux design and simplifies lock ordering.
 
 #### Directory Operation Locking (Linux i_rwsem Pattern)
@@ -4497,8 +4498,8 @@ fn sys_mkdir(...) {
 filename_create):** `namei::Nd::lookup_open` (O_CREAT, when the walk's
 lookup_fast found no positive entry or O_EXCL skipped it; an existing name
 found by lookup_fast, in RCU mode or not, takes no i_rwsem),
-`namei.rs::create_entry` (mkdir, mknod, symlink, link) and
-`namei.rs::delete_entry` (unlink, rmdir) take the parent's `Inode::lock()`
+`namei::create_entry` (mkdir, mknod, symlink, link) and
+`namei::delete_entry` (unlink, rmdir) take the parent's `Inode::lock()`
 first and, while holding it, look the name up (`lookup_one`,
 `lookup_dcache`: dentry `d_lock`, then the file system's `lookup`), decide
 EEXIST / "created by this call", run the DAC checks (`dac::may_create`,
@@ -4557,7 +4558,7 @@ This ordering prevents deadlocks because:
 - No two concurrent renames can acquire locks in opposite order
 
 **Directory locks:** `lock_rename()` locks each directory's inode
-`i_rwsem` (`Inode::lock_arc()` of each parent dentry's inode), the same
+`i_rwsem` (`InodeRef::lock_arc()` of each parent dentry's inode), the same
 lock create/mkdir/unlink/rmdir/link/symlink/mknod take on the parent, so a
 rename excludes every other operation on both directories, as in Linux
 (lock_rename -> inode_lock_nested). Order: `SuperBlock.s_vfs_rename_mutex`
@@ -4719,7 +4720,7 @@ to stay locked between calls. The call holds the file's `f_pos_lock`
 - Both are sleeping locks (`sync`): the vfat write path may wait
   for page locks and block I/O while holding `i_rwsem`, which a spinlock
   would forbid.
-- Path walk (`namei.rs::lookup_slow`) takes a directory's `i_rwsem`
+- Path walk (`namei::lookup_slow`) takes a directory's `i_rwsem`
   shared on a dcache miss (Linux lookup_slow), as an open's last name
   without O_CREAT does (`Nd::lookup_open`, Linux lookup_open's
   inode_lock_shared, after mnt_want_write for O_TRUNC or a write
@@ -4915,7 +4916,7 @@ wq.wake_poll(POLLIN | POLLRDNORM);                       // Linux wake_up_poll
 
 **Page Locking (Linux folio_wait_table Pattern):**
 
-`PAGE_WAIT_TABLE: [WaitQueue; 256]` is hashed by page frame. `Page::lock`
+`PAGE_WAIT_TABLE: [WaitQueue; 256]` is hashed by page frame. `lock_page`
 sleeps with `wait_event(|| !locked)` and retries its CAS; `unlock` and end of
 writeback use `wake_all` (the bucket is shared by unrelated pages, so a
 single wakeup could be consumed by the wrong waiter). **Early Boot
@@ -4937,10 +4938,10 @@ tasks can share the same `NsProxy` (e.g., threads created without CLONE_NEW* fla
 | Variable | Type | Purpose |
 |----------|------|---------|
 | `Task.nsproxy` | `Option<Arc<NsProxy>>` under `Task.alloc_lock` | The task's namespaces |
-| `UtsNamespace.name` | `RwLock<NewUtsname>` | Per-namespace UTS data |
-| `MntNamespace.root` (`fs/mount/ns.rs`) | `RwLock<Option<MountRef>>` | Mount tree root (3.3) |
-| `UserNamespace.uid_map.extents` | `RwLock<Vec<UidGidExtent>>` | UID mapping extents |
-| `UserNamespace.gid_map` | `RwLock<GidMapState>` | GID mapping extents and `setgroups_denied` (updated atomically together) |
+| `UtsNamespace.name` | `SpinRwLock<NewUtsname>` | Per-namespace UTS data |
+| `MntNamespace.root` (`fs/mount/ns.rs`) | `SpinRwLock<Option<MountRef>>` | Mount tree root (3.3) |
+| `UserNamespace.uid_map` (`UidGidMap.inner`) | `SpinRwLock<UidGidMapInner>` | UID mapping extents |
+| `UserNamespace.gid_map` (`UidGidMap.inner`) | `SpinRwLock<UidGidMapInner>` | GID mapping extents and `setgroups_denied` (updated atomically together) |
 | `PidNamespace.alloc` | `LockedBy<u32, PidMapTable>` under `PIDMAP_LOCK` | Pid count, `NS_ADDING`, `NS_INIT` (3.1.1) |
 | `PidNamespace.reaper`, `reboot` | `TableCell` (TASKLIST) | Child reaper, reboot(2) status (3.1.1) |
 | `NET_NAMESPACE_LIST` (`net/netns.rs`) | `RwSem<Vec<Weak<NetNamespace>>>` | All live network namespaces; written under RTNL (`NetNamespace::attach` publishes only after loopback registration; `cleanup_net` unlists under write lock before dropping) |
@@ -4962,7 +4963,7 @@ bitmap, are immutable after creation (no lock).
    (`MntNamespace::drop` sleeps on `NAMESPACE_SEM`, while `NetRef::drop`
    defers teardown onto `NETNS_WQ`).
 
-2. **Per-namespace data uses RwLock** - UTS name data is read-heavy (uname is
+2. **Per-namespace data uses `SpinRwLock`** - UTS name data is read-heavy (uname is
    called frequently) but rarely written (sethostname/setdomainname are rare).
    It is taken with no task lock held (after the clone out).
 
@@ -4992,7 +4993,7 @@ bitmap, are immutable after creation (no lock).
 ```
 Task.alloc_lock (clone the Arc<NsProxy> out, release; none for the
     task itself) then, with nothing held: UtsNamespace.name / MntNamespace.root /
-    UidGidMap.extents (leaves)
+    UidGidMap.inner (leaves)
 Any lock (a namespace's last put, RTNL → NET_NAMESPACE_LIST write in
     cleanup_net, NAMESPACE_SEM → MOUNT_LOCK in graft/umount) → ns::tree
     NS_TREE (IrqSpinlock, innermost leaf)
@@ -5003,7 +5004,7 @@ Any lock (a namespace's last put, RTNL → NET_NAMESPACE_LIST write in
 **uname(2):** Read path - acquires `UtsNamespace.name` read lock briefly:
 ```rust
 let uts_ns = current_uts_ns();  // cloned out lock-free (current)
-let tmp: NewUtsname = *uts_ns.name.read();  // RwLock read
+let tmp: NewUtsname = *uts_ns.name.read();  // SpinRwLock read
 // Copy to userspace
 ```
 
@@ -5011,7 +5012,7 @@ let tmp: NewUtsname = *uts_ns.name.read();  // RwLock read
 ```rust
 let uts_ns = current_uts_ns();  // cloned out lock-free (current)
 {
-    let mut guard = uts_ns.name.write();  // RwLock write
+    let mut guard = uts_ns.name.write();  // SpinRwLock write
     guard.nodename = new_name;
 }
 ```
