@@ -287,9 +287,3 @@ pub fn key_user_uncharge(uid: u32, bytes: usize) {
         u.nbytes = u.nbytes.saturating_sub(bytes);
     }
 }
-
-/// The serial tree has an entry at `serial` (host tests)
-#[cfg(test)]
-pub fn has_entry(serial: KeySerial) -> bool {
-    KEY_DATABASE.read().get(&serial).is_some()
-}

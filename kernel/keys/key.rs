@@ -628,7 +628,8 @@ mod tests {
         parent.keyring_keys.write().push(child);
         drop(parent);
         for s in serials {
-            assert!(!super::super::has_entry(s), "serial {} left in the tree", s);
+            let listed = super::super::KEY_DATABASE.read().get(&s).is_some();
+            assert!(!listed, "serial {} left in the tree", s);
         }
     }
 }
