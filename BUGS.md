@@ -1727,12 +1727,6 @@ layout (file splits and moves), C6 redesign.
   or is throttled. Linux __schedule clears it after pick_next_task,
   under the rq lock. Clear it under the lock on the switching path only;
   on the early return leave it set, or pick (`yield_cpu`).
-- **task: waitid reports si_uid 0 for exited and trapped children**
-  (C1). `chld_info` (`task/proc.rs`) hard-codes uid 0 for the zombie and
-  CLD_TRAPPED reports of `waitid_try_collect`; only the job-control
-  report passes the uid. Linux wait_task_zombie and wait_task_stopped
-  give the child's real uid as the caller's user namespace sees it. Pass
-  it in.
 - **task: wait4 of INT_MIN is ECHILD** (C1). `sys_wait4`
   (`task/proc.rs`) hands `i32::MIN` to `wait_target`; Linux kernel_wait4
   returns ESRCH first. Add the test.

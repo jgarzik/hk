@@ -220,7 +220,8 @@ pub fn sys_wait4(
 
         // A tracee's ptrace stop: (code << 8) | 0x7f (Linux
         // wait_task_stopped)
-        if let Some((tid, code, (utime, stime))) = super::exit::wait_traced(current_pid, pid, false)
+        if let Some((tid, code, _, (utime, stime))) =
+            super::exit::wait_traced(current_pid, pid, false)
         {
             break Ok(Wait4Hit::Report {
                 pid: tid as i64,
@@ -229,7 +230,7 @@ pub fn sys_wait4(
                 stime,
             });
         }
-        if let Some((child_pid, wait_status, utime, stime)) =
+        if let Some((child_pid, wait_status, utime, stime, _)) =
             super::exit::reap_zombie_child_times(current_pid, pid, options)
         {
             // The zombie holds the Linux wait status word; the child's
@@ -339,11 +340,14 @@ fn put_waitid_info(infop: UserPtr<SigInfo>, info: &SigInfo) -> KernelResult<()> 
     Ok(())
 }
 
-/// SIGCHLD info for waitid: `code` (CLD_*), the child and its status
-fn chld_info(code: i32, pid: i32, status: i32) -> crate::signal::SigInfo {
+/// SIGCHLD info for waitid: `code` (CLD_*), the child, its real uid
+/// `kuid` as the caller's user namespace numbers it (Linux
+/// wait_task_zombie, wait_task_stopped: from_kuid_munged of task_uid)
+/// and its status
+fn chld_info(code: i32, pid: i32, kuid: u32, status: i32) -> crate::signal::SigInfo {
     let fields = crate::signal::SigFields::Chld {
         pid,
-        uid: 0,
+        uid: crate::ns::current_user_ns().from_kuid_munged(kuid),
         status,
         utime: 0,
         stime: 0,
@@ -473,18 +477,18 @@ fn waitid_try_collect(
     use super::wait_options::{WEXITED, WNOWAIT};
     use crate::signal::si_code;
 
-    if let Some((tid, code, (utime, stime))) =
+    if let Some((tid, code, uid, (utime, stime))) =
         super::exit::wait_traced(current_pid, wait_pid, options & WNOWAIT != 0)
     {
         return Some((
-            chld_info(si_code::CLD_TRAPPED, tid as i32, code as i32),
+            chld_info(si_code::CLD_TRAPPED, tid as i32, uid, code as i32),
             utime,
             stime,
         ));
     }
 
     if options & WEXITED != 0
-        && let Some((child_pid, wait_status, utime, stime)) =
+        && let Some((child_pid, wait_status, utime, stime, uid)) =
             super::exit::reap_zombie_child_times(current_pid, wait_pid, options)
     {
         let termsig = wait_status & 0x7f;
@@ -495,7 +499,7 @@ fn waitid_try_collect(
         } else {
             (si_code::CLD_KILLED, termsig)
         };
-        return Some((chld_info(code, child_pid as i32, status), utime, stime));
+        return Some((chld_info(code, child_pid as i32, uid, status), utime, stime));
     }
 
     if let Some((tid, r, uid, (utime, stime))) =
@@ -507,18 +511,7 @@ fn waitid_try_collect(
                 (si_code::CLD_CONTINUED, crate::signal::SIGCONT.nr() as i32)
             }
         };
-        let fields = crate::signal::SigFields::Chld {
-            pid: tid as i32,
-            uid,
-            status,
-            utime: 0,
-            stime: 0,
-        };
-        return Some((
-            crate::signal::SigInfo::new(crate::signal::SIGCHLD, code, fields),
-            utime,
-            stime,
-        ));
+        return Some((chld_info(code, tid as i32, uid, status), utime, stime));
     }
     None
 }

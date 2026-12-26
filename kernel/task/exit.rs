@@ -32,13 +32,13 @@ fn wait_eligible(exit_signal: crate::signal::ExitSignal, wflags: i32) -> bool {
     is_clone == (wflags & __WCLONE != 0)
 }
 
-/// Like [`reap_zombie_child`], but also returns the reaped child's CPU times
-/// as `(pid, exit_status, utime_ns, stime_ns)` (for wait rusage reporting).
+/// Reap a zombie child `target_pid` names: its report, with its CPU
+/// times (for wait's rusage) and real uid (waitid's si_uid)
 pub fn reap_zombie_child_times(
     parent_pid: Pid,
     target_pid: i64,
     wflags: i32,
-) -> Option<(Pid, i32, u64, u64)> {
+) -> Option<WaitReport> {
     let (report, done) = {
         let mut table = TASKLIST.write();
         let w = Wait {
@@ -55,8 +55,9 @@ pub fn reap_zombie_child_times(
 }
 
 /// A reaped zombie's tid (a leader's: its pid; reported in the
-/// waiter's namespace), wait status, user and system time
-type WaitReport = (Pid, i32, u64, u64);
+/// waiter's namespace), wait status, user and system time, and real
+/// uid (the kernel's)
+type WaitReport = (Pid, i32, u64, u64, u32);
 
 /// What a wait4/waitid asks for: the waiting process, wait4's pid,
 /// the flags, the caller's process group
@@ -137,6 +138,7 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
         report.1,
         report.2,
         report.3,
+        report.4,
     );
     // WNOWAIT (waitid): report the zombie, leave it waitable
     if w.wflags & super::wait_options::WNOWAIT != 0 {
@@ -181,7 +183,7 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
     ))
 }
 
-/// Zombie `z`'s wait report `(tid, status, utime, stime)`: a leader's
+/// Zombie `z`'s wait report `(tid, status, utime, stime, uid)`: a leader's
 /// time is its group's (every thread gone) and its children's (wait's
 /// rusage, Linux RUSAGE_BOTH); a thread's its own
 fn zombie_report(table: &GlobalTaskTable, z: &TaskView<'_>) -> WaitReport {
@@ -199,7 +201,9 @@ fn zombie_report(table: &GlobalTaskTable, z: &TaskView<'_>) -> WaitReport {
         utime = utime.saturating_add(cu);
         stime = stime.saturating_add(cs);
     }
-    (z.task.tid(), group_status(z, own), utime, stime)
+    // Linux wait_task_zombie: task_uid(p)
+    let uid = z.task.cred_rcu(&crate::sync::rcu::read_lock()).uid.raw();
+    (z.task.tid(), group_status(z, own), utime, stime, uid)
 }
 
 /// The wait status a zombie leader reports (Linux wait_task_zombie):
@@ -214,15 +218,19 @@ fn group_status(t: &TaskView<'_>, own: i32) -> i32 {
 /// A ptrace stop of a task traced by the group `tracer_pid`, matching
 /// `target_pid` (wait4's pid: > 0 that tid, -1 any, 0 the caller's
 /// process group, < -1 that group), not yet reported: its tid (as the
-/// caller numbers it) and the stop's code. Reported once unless
+/// caller numbers it), the stop's code and its real uid. Reported once unless
 /// `wnowait` (Linux wait_task_stopped with ptrace: exit_code cleared
 /// under siglock), with its process's CPU time ([`rusage_both`]). The
 /// tracees are walked under the read lock, each stop read and its code
 /// taken under the tracee's siglock.
-pub fn wait_traced(tracer_pid: Pid, target_pid: i64, wnowait: bool) -> Option<(Tid, u32, Times)> {
+pub fn wait_traced(
+    tracer_pid: Pid,
+    target_pid: i64,
+    wnowait: bool,
+) -> Option<(Tid, u32, u32, Times)> {
     let table = TASKLIST.read();
     let pgid = current_pgid();
-    let (tid, pid, code) = table.iter().find_map(|t| {
+    let (tid, pid, code, uid) = table.iter().find_map(|t| {
         if !(tracee_of(&t, tracer_pid) && wait_match(&t, target_pid, pgid)) {
             return None;
         }
@@ -237,7 +245,9 @@ pub fn wait_traced(tracer_pid: Pid, target_pid: i64, wnowait: bool) -> Option<(T
         if !wnowait {
             s.ptrace_code = 0;
         }
-        Some((t.task.tid(), t.task.pid, code))
+        // Linux wait_task_stopped: task_uid(p)
+        let uid = t.task.cred_rcu(&crate::sync::rcu::read_lock()).uid.raw();
+        Some((t.task.tid(), t.task.pid, code, uid))
     })?;
     let times = rusage_both(&table, pid);
     // The tracee as the tracer numbers it (Linux wait_task_stopped:
@@ -245,6 +255,7 @@ pub fn wait_traced(tracer_pid: Pid, target_pid: i64, wnowait: bool) -> Option<(T
     Some((
         Tid::from(crate::task::pid::nr_ns(tid, current_pid_ns())),
         code,
+        uid,
         times,
     ))
 }
@@ -815,6 +826,7 @@ fn release(gone: Option<Reaped>) {
 /// runs on its resources.
 pub fn exit_current(status: Option<i32>) -> ! {
     let tid = current_tid();
+    let mut group_dead = false;
 
     // Release the task's resources first, without the rq lock: these paths
     // take sleeping-context locks and may wake other tasks (futex CLEARTID,
@@ -826,7 +838,6 @@ pub fn exit_current(status: Option<i32>) -> ! {
             crate::task::ptrace::PTRACE_EVENT_EXIT,
             u64::from(status.unwrap_or(0) as u32),
         );
-    let mut group_dead = false;
         // Its io_uring requests end first, so none outlives the task
         // (Linux do_exit: io_uring_files_cancel, which runs the task's
         // callbacks as it waits)
