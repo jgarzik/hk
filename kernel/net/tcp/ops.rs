@@ -938,6 +938,11 @@ impl TcpSock {
         if g.cb.state != TcpState::Closed || self.addr().sport != 0 {
             return Err(KernelError::InvalidArgument);
         }
+        // Again as the owner, which a change of IPV6_V6ONLY is too
+        // (Linux __inet6_bind looks under lock_sock)
+        if sa.addr.is_ipv4_mapped() && i6.v6only() {
+            return Err(KernelError::InvalidArgument);
+        }
         let no_port = sa.port == 0 && self.inet.flag(ipf::BIND_NO_PORT);
         let ip = IpAddr::V6(sa.addr);
         let snap = {

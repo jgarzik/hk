@@ -1192,6 +1192,11 @@ impl UdpSock {
             if self.addr().sport != 0 {
                 return Err(KernelError::InvalidArgument);
             }
+            // Again under `op`, which a change of IPV6_V6ONLY takes
+            // too (Linux __inet6_bind looks under lock_sock)
+            if inet6.v6only() {
+                return Err(KernelError::InvalidArgument);
+            }
             let no_port = sa.port == 0 && self.inet.flag(af_inet::ipf::BIND_NO_PORT);
             {
                 // Linux __inet6_bind: np->saddr is the address for all

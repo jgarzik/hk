@@ -1550,13 +1550,6 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
-- **net: IPV6_V6ONLY races with bind** (C1). `PingSock::setsockopt`
-  (`net/inet/ping.rs`) sets IPV6_V6ONLY without `op`, and
-  `TcpSock::bind6` (`net/tcp/ops.rs`) and `UdpSock::bind6` test
-  `v6only()` before they take the socket lock: a socket can end up
-  bound to a v4-mapped address with IPV6_V6ONLY set. Linux
-  do_ipv6_setsockopt and __inet6_bind both run under lock_sock. Set and
-  test it under the socket's lock.
 - **net: ipv6: an address on a device that is down counts as having a
   local route** (C1). `park_addr` (`net/inet6/ifaddr.rs`) and
   `Fib6::del_ifaddr` (`net/inet6/fib.rs`) keep the shared local route

@@ -758,6 +758,11 @@ impl ProtoOps for PingSock {
             Some(Ping6 { inet6, addr }) => match level {
                 SOL_IP => Some(inet.setsockopt(&self.sk, opt, v)),
                 SOL_IPV6 => {
+                    // IPV6_V6ONLY is fixed once the socket has its
+                    // port, which `op` keeps it from getting meanwhile
+                    // (Linux ipv6_setsockopt looks at inet_num under
+                    // lock_sock)
+                    let _g = (opt == af_inet6::IPV6_V6ONLY).then(|| self.op.lock());
                     let num = addr.lock().sport != 0;
                     Some(inet6.setsockopt(&self.sk, inet, opt, v, num))
                 }
