@@ -1415,10 +1415,8 @@ pub fn delete_entry(p: &Parent, isdir: bool) -> Result<(), KernelError> {
     })()
 }
 
-// ---------------------------------------------------------------------------
 // User path names (Linux getname, path_init, filename_lookup,
 // filename_parentat, filename_create)
-// ---------------------------------------------------------------------------
 
 /// Copy a path name in (Linux getname_flags): EFAULT for a bad pointer,
 /// ENAMETOOLONG without a NUL in PATH_MAX bytes, ENOENT for an empty name

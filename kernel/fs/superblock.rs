@@ -145,9 +145,7 @@ pub struct StatFs {
     pub f_namelen: u64,
 }
 
-// ============================================================================
 // Filesystem Magic Numbers (from Linux include/uapi/linux/magic.h)
-// ============================================================================
 
 /// Ramfs filesystem magic number
 pub const RAMFS_MAGIC: u64 = 0x858458f6;
@@ -156,9 +154,7 @@ pub const TMPFS_MAGIC: u64 = 0x01021994;
 /// Procfs filesystem magic number
 pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
-// ============================================================================
 // Linux ABI statfs Structure
-// ============================================================================
 
 /// Linux statfs structure (64-bit ABI)
 ///
@@ -1593,9 +1589,7 @@ impl SuperOps for NullSuperOps {}
 #[cfg(test)]
 pub static NULL_SUPER_OPS: NullSuperOps = NullSuperOps;
 
-// ============================================================================
 // Filesystem Type Registry
-// ============================================================================
 
 /// Linux file_systems_lock: a spin rwlock leaf, thread context only.
 /// Always grown via `grow_locked` and removed entries dropped outside the lock.

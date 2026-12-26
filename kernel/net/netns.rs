@@ -441,9 +441,7 @@ impl NetNamespace {
         }
     }
 
-    // ========================================================================
     // Device management
-    // ========================================================================
 
     /// Get a network device by name in this namespace
     pub fn get_device(&self, name: &str) -> Option<Arc<NetDevice>> {
@@ -618,9 +616,7 @@ impl NetNamespace {
     }
 }
 
-// ============================================================================
 // Loopback Device Implementation
-// ============================================================================
 
 /// Loopback device operations
 struct LoopbackOps;
@@ -677,9 +673,7 @@ fn loopback_device(ops: Arc<LoopbackOps>) -> NetDevice {
     NetDevice::new(String::from("lo"), [0; 6], LinkInfo::LOOPBACK, ops)
 }
 
-// ============================================================================
 // Global Init Network Namespace
-// ============================================================================
 
 /// Initial (root) network namespace
 ///

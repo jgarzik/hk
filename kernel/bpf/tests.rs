@@ -349,9 +349,7 @@ fn calls_and_control() {
     assert_eq!(run(&[lddw(0, 1)[0]]), Err(Fault::BadInsn));
 }
 
-// ============================================================================
 // Verifier
-// ============================================================================
 
 use super::verifier::{
     ArgType, CtxAccess, HelperProto, Kind, MapMeta, RetType, Verified, verify, verify_with_maps,
@@ -533,9 +531,7 @@ fn verifier_explosion() {
     assert_eq!(check(&p), Err(KernelError::ArgListTooLong));
 }
 
-// ============================================================================
 // Classic BPF: convert-then-eBPF against the classic interpreter
-// ============================================================================
 
 use super::classic::{self as cl, Insn as CInsn};
 use super::convert;
@@ -902,9 +898,7 @@ fn verifier_ptr_overflow_and_cross_slot_atomic() {
     assert!(super::verifier::verify(&cross_atomic, &kind, 64).is_err());
 }
 
-// ============================================================================
 // Maps in programs: verifier & interpreter
-// ============================================================================
 
 const MAP_HELPERS: &[HelperProto] = &[
     HelperProto {

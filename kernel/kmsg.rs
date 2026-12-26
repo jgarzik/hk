@@ -701,9 +701,7 @@ fn syslog_take(
     (out, (seq, idx), skip)
 }
 
-// ============================================================================
 // /dev/kmsg
-// ============================================================================
 
 /// One open of /dev/kmsg
 struct KmsgUser {
@@ -936,9 +934,7 @@ impl crate::fs::chardev::CharDevice for KmsgCharDevice {
     }
 }
 
-// =============================================================================
 // syslog syscall - Kernel logging operations
-// =============================================================================
 
 /// Syslog action codes (from Linux include/linux/syslog.h)
 pub mod syslog_action {

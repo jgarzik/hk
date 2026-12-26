@@ -26,9 +26,7 @@ use crate::mm::addr::{Pfn, PhysAddr};
 use crate::mm::vma::anon_vma::AnonVma;
 use crate::sync::rcu::RcuHead;
 
-// ============================================================================
 // Page flags (typed bitflags stored atomically for lock-free access)
-// ============================================================================
 
 bitflags::bitflags! {
     /// Descriptor flags for a physical page frame (stored atomically in [`Page`]).
@@ -90,9 +88,7 @@ bitflags::bitflags! {
 /// Page frame size shift (`1 << 12 == 4096`)
 pub const PAGE_SHIFT: u32 = 12;
 
-// ============================================================================
 // struct page
-// ============================================================================
 
 /// Descriptor of one physical page frame (Linux struct page, 64 bytes).
 ///
@@ -172,9 +168,7 @@ impl Page {
         }
     }
 
-    // ========================================================================
     // Typed atomic flag operations
-    // ========================================================================
 
     /// Snapshot the page's flags with `Acquire` ordering.
     #[inline]
@@ -226,9 +220,7 @@ impl Page {
         self.flags.fetch_and(!flag.bits(), Ordering::AcqRel) & flag.bits() != 0
     }
 
-    // ========================================================================
     // Flag predicates
-    // ========================================================================
 
     #[inline]
     fn has_relaxed(&self, flag: PageFlags) -> bool {
@@ -389,9 +381,7 @@ impl Page {
             .fetch_and(!PageFlags::LOCKED.bits(), Ordering::Release);
     }
 
-    // ========================================================================
     // Compound order, refcount, mapcount, memcg
-    // ========================================================================
 
     /// Compound page order (`0` for order-0 / non-head pages).
     #[inline]
@@ -467,9 +457,7 @@ impl Page {
         self.memcg_id.store(tag, Ordering::Release);
     }
 
-    // ========================================================================
     // Page-cache / anonymous / swap metadata accessors
-    // ========================================================================
 
     /// Linear index within the mapping (page offset for page-cache pages,
     /// linear VMA page index for anonymous pages).
@@ -593,9 +581,7 @@ impl Page {
         self.private.store(0, Ordering::Relaxed);
     }
 
-    // ========================================================================
     // Anonymous page mapping
-    // ========================================================================
 
     /// Set this page as anonymous with the given `anon_vma`; the page holds a
     /// reference on it until `clear_mapping` / `free_prepare`. Uses CAS from 0
@@ -656,9 +642,7 @@ impl Page {
         old
     }
 
-    // ========================================================================
     // Owner-typed views over overloaded union-like fields
-    // ========================================================================
 
     /// Buddy / page-allocator view of this page descriptor.
     #[inline]
@@ -722,9 +706,7 @@ impl Page {
         PgtablePage(self)
     }
 
-    // ========================================================================
     // Host-test helpers
-    // ========================================================================
 
     #[cfg(test)]
     #[inline]
@@ -745,9 +727,7 @@ impl Page {
     }
 }
 
-// ============================================================================
 // Typed views over union-like Page metadata
-// ============================================================================
 
 /// Buddy / page-allocator view of a [`Page`]: owns `order`, buddy/PCP `next` &
 /// `prev` links, compound head/tail metadata, and allocator refcount/memcg
@@ -1125,9 +1105,7 @@ impl<'a> PgtablePage<'a> {
     }
 }
 
-// ============================================================================
 // Page lock (Linux folio_lock: PageFlags::LOCKED, hashed wait queues)
-// ============================================================================
 
 /// Lock the page at `phys` (Linux `folio_lock`), sleeping while another
 /// task holds it. A sleeping lock: thread context, no spinlock held;
@@ -1260,9 +1238,7 @@ impl Drop for PageGuard {
     }
 }
 
-// ============================================================================
 // OwnedFrame & Folio RAII handles
-// ============================================================================
 
 /// Direct-map virtual pointer for a physical frame address.
 ///
@@ -1891,9 +1867,7 @@ impl LockedFolio {
     }
 }
 
-// ============================================================================
 // Page contents (Linux clear_page, copy_page, kmap_local_page)
-// ============================================================================
 
 /// The bytes of the 4KB page frame at `phys`, through the direct map
 ///
@@ -2014,9 +1988,7 @@ pub fn put_mapping(word: u64) {
     }
 }
 
-// ============================================================================
 // vmemmap
-// ============================================================================
 
 /// Pfns per memory section (128MB, Linux `SECTION_SIZE_BITS` 27)
 pub const SECTION_PFNS: u64 = 1 << (27 - PAGE_SHIFT);
@@ -2140,9 +2112,7 @@ pub fn vmemmap_init() {
     }
 }
 
-// ============================================================================
 // Host-test RAM / vmemmap / FrameAllocator harness
-// ============================================================================
 
 #[cfg(test)]
 pub(in crate::mm::alloc) mod test_mem {
@@ -2292,10 +2262,6 @@ pub(in crate::mm::alloc) mod test_mem {
         })
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

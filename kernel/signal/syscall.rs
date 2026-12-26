@@ -177,9 +177,7 @@ pub fn sys_rt_sigpending(set: UserPtr<u64>, sigsetsize: u64) -> KernelResult<()>
     Ok(set.write(&pending)?)
 }
 
-// =============================================================================
 // Kill Permission Check
-// =============================================================================
 
 /// `sig` as a [`KillSig`]
 pub(crate) fn kill_sig(sig: u32) -> KillSig {

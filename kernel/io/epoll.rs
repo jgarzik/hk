@@ -101,9 +101,7 @@ pub use crate::arch::uapi::EpollEvent;
 /// Most events one epoll_wait returns (Linux EP_MAX_EVENTS)
 const EP_MAX_EVENTS: usize = i32::MAX as usize / core::mem::size_of::<EpollEvent>();
 
-// ============================================================================
 // Items
-// ============================================================================
 
 /// Local sink used during `EPOLL_CTL_ADD` to collect an item's [`PollReg`]s
 /// while polling its file outside `EpItem.regs` (Linux `ep_ptable_queue_proc`).
@@ -243,9 +241,7 @@ impl EpItem {
     }
 }
 
-// ============================================================================
 // The epoll instance
-// ============================================================================
 
 /// Every item by (file address, fd) (Linux ep->rbr)
 type EpItems = BTreeMap<(usize, Fd), Arc<EpItem>>;
@@ -720,9 +716,7 @@ fn ep_loop_check(ep: &Arc<Eventpoll>, target: &Arc<Eventpoll>) -> Result<bool, K
     })
 }
 
-// ============================================================================
 // The epoll file
-// ============================================================================
 
 /// File operations for epoll fd
 pub struct EpollFileOps;
@@ -784,9 +778,7 @@ pub fn get_eventpoll(file: &File) -> Option<Arc<Eventpoll>> {
     file.private_arc::<Eventpoll>()
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
 /// sys_epoll_create(size): size is ignored but must be positive
 pub fn sys_epoll_create(size: i32) -> KernelResult<Fd> {

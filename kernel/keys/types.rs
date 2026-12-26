@@ -37,9 +37,7 @@ pub trait KeyType: Send + Sync {
     fn describe(&self, key: &Key) -> String;
 }
 
-// =============================================================================
 // Built-in "user" key type
-// =============================================================================
 
 /// The "user" key type stores arbitrary binary data
 ///
@@ -92,9 +90,7 @@ pub fn user_key_type() -> Arc<dyn KeyType> {
     T.clone()
 }
 
-// =============================================================================
 // Built-in "keyring" key type
-// =============================================================================
 
 /// The "keyring" key type is a container for other keys
 ///
@@ -153,9 +149,7 @@ pub fn keyring_key_type() -> Arc<dyn KeyType> {
     T.clone()
 }
 
-// =============================================================================
 // Key type registry
-// =============================================================================
 
 /// Look up a key type by name
 pub fn get_key_type(name: &str) -> Option<Arc<dyn KeyType>> {

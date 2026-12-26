@@ -23,9 +23,7 @@ use crate::task::current::{current, with_current_cred};
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
-// =============================================================================
 // Resource Limit Constants (Linux ABI)
-// =============================================================================
 
 /// CPU time limit (seconds)
 pub const RLIMIT_CPU: u32 = 0;
@@ -60,9 +58,7 @@ pub const RLIM_NLIMITS: usize = 16;
 /// Unlimited resource value
 pub const RLIM_INFINITY: u64 = !0u64;
 
-// =============================================================================
 // RLimit Structure
-// =============================================================================
 
 /// Single resource limit (matches Linux struct rlimit64)
 ///
@@ -101,9 +97,7 @@ impl Default for RLimit {
     }
 }
 
-// =============================================================================
 // Default Limits
-// =============================================================================
 
 /// Linux INIT_RLIMITS, before fork_init sizes RLIMIT_NPROC and
 /// RLIMIT_SIGPENDING (`init_rlimits`)
@@ -155,9 +149,7 @@ pub fn init_rlimits() -> [RLimit; RLIM_NLIMITS] {
     r
 }
 
-// =============================================================================
 // Task Accessor Functions
-// =============================================================================
 
 /// Task `t`'s resource limit
 ///
@@ -190,9 +182,7 @@ pub fn rlimit(resource: u32) -> u64 {
         .unwrap_or(RLIM_INFINITY)
 }
 
-// =============================================================================
 // Syscall Implementations
-// =============================================================================
 
 /// sys_getrlimit - get resource limits
 ///

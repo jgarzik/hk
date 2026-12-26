@@ -94,9 +94,7 @@ fn null_read_tsc() -> u64 {
     0
 }
 
-// ============================================================================
 // NTP state for adjtimex syscall
-// ============================================================================
 
 /// NTP-related status flags (from Linux)
 /// Clock ticks per second of the user ABI (Linux USER_HZ): times(),

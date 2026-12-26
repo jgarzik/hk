@@ -389,9 +389,7 @@ pub fn proc_remove(parent: Option<&Arc<ProcDirEntry>>, name: &str) -> Option<Arc
     Some(removed)
 }
 
-// ============================================================================
 // PDE VFS Instantiation and Operations
-// ============================================================================
 
 /// Instantiate a VFS inode for `pde` on superblock `sb` (Linux `proc_get_inode`).
 pub(super) fn instantiate_pde(

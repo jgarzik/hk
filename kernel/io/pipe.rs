@@ -1089,9 +1089,7 @@ impl FileOps for PipeWriteFileOps {
     }
 }
 
-// =============================================================================
 // Pipe Creation
-// =============================================================================
 
 /// FIONREAD: the bytes buffered, under the pipe's lock (Linux
 /// pipe_ioctl); anything else ENOTTY
@@ -1110,9 +1108,7 @@ pub fn pipe_of(file: &File) -> Result<&Pipe, KernelError> {
         .ok_or(KernelError::BadFd)
 }
 
-// =============================================================================
 // FIFOs (Linux fs/pipe.c fifo_open)
-// =============================================================================
 
 /// An open FIFO: its inode's pipe, and the write-open count when it was
 /// opened (POLLHUP needs a writer to have come and gone since)
@@ -1439,9 +1435,7 @@ fn create_pipe_path() -> Result<crate::fs::Path, KernelError> {
     PIPEFS.path("", inode)
 }
 
-// =============================================================================
 // FD flags
-// =============================================================================
 
 /// File descriptor flag: close on exec
 pub const FD_CLOEXEC: u32 = 1;

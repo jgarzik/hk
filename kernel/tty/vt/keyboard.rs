@@ -39,9 +39,7 @@ use super::keymap::{
 };
 use super::{FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, switch, vt_tty_ptr};
 
-// =============================================================================
 // Linux uapi keyboard constants (`include/uapi/linux/kd.h`)
-// =============================================================================
 
 pub const K_RAW: i32 = 0x00;
 pub const K_XLATE: i32 = 0x01;
@@ -75,9 +73,7 @@ const KEY_BRL_DOT1: u16 = 0x1f1;
 const KEY_BRL_DOT8: u16 = 0x1f8;
 const KEY_BRL_DOT10: u16 = 0x1fa;
 
-// =============================================================================
 // UAPI structs for `KD*` ioctls
-// =============================================================================
 
 /// Linux `struct kbentry` (include/uapi/linux/kd.h).
 #[repr(C)]
@@ -110,9 +106,7 @@ crate::pod!(
     KbdRepeat { delay, period };
 );
 
-// =============================================================================
 // Per-VC keyboard state & lock-free mode flags
-// =============================================================================
 
 /// Per-VC keyboard translation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,9 +215,7 @@ pub fn clr_kbd_mode_bit(vc_idx: usize, bit: u8) {
     }
 }
 
-// =============================================================================
 // Global Keyboard State (`KBD: IrqSpinlock<KbdState>`)
-// =============================================================================
 
 struct KbdState {
     table: [KbdStruct; MAX_NR_CONSOLES],
@@ -455,9 +447,7 @@ fn spawn_con_work() {
     }
 }
 
-// =============================================================================
 // Stack output buffer & deferred actions (zero alloc under `KBD.lock()`)
-// =============================================================================
 
 const OUT_BUF_CAP: usize = 512;
 
@@ -532,9 +522,7 @@ impl KbdActions {
     }
 }
 
-// =============================================================================
 // UTF-8, diacritics, and raw-mode emulation
-// =============================================================================
 
 fn to_utf8(out: &mut OutBuf, c: u32) {
     if c < 0x80 {
@@ -593,9 +581,7 @@ fn kbd_is_hw_raw(dev: &InputDev) -> bool {
     dev.id.bustype == BUS_I8042 && dev.id.vendor == 0x0001 && dev.id.product == 0x0001
 }
 
-// =============================================================================
 // Keysym handlers (matching Linux `drivers/tty/vt/keyboard.c`)
-// =============================================================================
 
 fn handle_diacr(st: &mut KbdState, actions: &mut KbdActions, ch: u32) -> u32 {
     let d = st.diacr;
@@ -1056,9 +1042,7 @@ fn kbd_keycode_locked(
     }
 }
 
-// =============================================================================
 // InputHandler implementation (`KBD_HANDLER`)
-// =============================================================================
 
 struct KbdInputHandler;
 
@@ -1207,9 +1191,7 @@ impl InputHandler for KbdInputHandler {
 
 static KBD_HANDLER: KbdInputHandler = KbdInputHandler;
 
-// =============================================================================
 // Public VT hooks & initialization
-// =============================================================================
 
 /// Initialize the VT keyboard handler and register it with the input core
 /// (Linux `kbd_init`). Must be called after both `vt::con_init()` and `input::init()`.
@@ -1268,9 +1250,7 @@ pub fn vt_reset_keyboard(vc_idx: usize) {
     kb.ledflagstate = kb.default_ledflagstate;
 }
 
-// =============================================================================
 // KD* ioctl implementations (called from `vt/ioctl.rs`)
-// =============================================================================
 
 pub fn vt_do_kdgkbmode(vc_idx: usize) -> i32 {
     KBD.lock().table[vc_idx.min(MAX_NR_CONSOLES - 1)]

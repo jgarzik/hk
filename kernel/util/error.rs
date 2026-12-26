@@ -12,9 +12,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum KernelError {
-    // =========================================================================
     // Base errno values (1-34) from errno-base.h
-    // =========================================================================
     /// Operation not permitted (EPERM)
     NotPermitted = 1,
     /// No such file or directory (ENOENT)
@@ -84,9 +82,7 @@ pub enum KernelError {
     /// Numerical result out of range (ERANGE)
     Range = 34,
 
-    // =========================================================================
     // Extended errno values (35-90)
-    // =========================================================================
     /// Resource deadlock avoided (EDEADLK)
     Deadlock = 35,
     /// File name too long (ENAMETOOLONG)
@@ -121,9 +117,7 @@ pub enum KernelError {
     /// Accessing a corrupted shared library (ELIBBAD)
     LibBad = 80,
 
-    // =========================================================================
     // Network errno values (88-115)
-    // =========================================================================
     /// Socket operation on non-socket (ENOTSOCK)
     NotSocket = 88,
     /// Destination address required (EDESTADDRREQ)
@@ -183,9 +177,7 @@ pub enum KernelError {
     /// Stale file handle (ESTALE)
     StaleHandle = 116,
 
-    // =========================================================================
     // Additional errno values
-    // =========================================================================
     /// Remote I/O error (EREMOTEIO)
     RemoteIo = 121,
     /// Disk quota exceeded (EDQUOT)
@@ -205,10 +197,8 @@ pub enum KernelError {
     /// Wrong file type for the intended operation (EFTYPE, asm-generic)
     WrongFileType = 134,
 
-    // =========================================================================
     // Kernel-internal restart codes (include/linux/errno.h); never reach
     // user space: the syscall exit path turns them into a restart or EINTR
-    // =========================================================================
     /// Interrupted by a signal; restart if the handler has SA_RESTART (or
     /// no handler ran), else EINTR (ERESTARTSYS)
     RestartSys = 512,

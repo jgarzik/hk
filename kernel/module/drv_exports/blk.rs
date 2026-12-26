@@ -23,9 +23,7 @@ use super::{
     DropCtx, copy_str_out, device_arc_borrow, errno_to_err, owner_upgrade, set_err, str_from_raw,
 };
 
-// ============================================================================
 // 7. GenDisk / Bio (`block/gendisk.rs`, `block/bio.rs`, `block/genhd.rs`)
-// ============================================================================
 
 /// Register a block major number (`register_blkdev`). Returns the positive major
 /// on success or negative errno.
@@ -656,9 +654,7 @@ pub unsafe extern "C" fn hk_bio_endio(bio: *mut HkBio, errno: i32) {
 }
 export_symbol!(hk_bio_endio);
 
-// ============================================================================
 // 3. Block major unregister & blk-mq C-ABI
-// ============================================================================
 
 /// Unregister a block major number previously registered under `name`.
 ///

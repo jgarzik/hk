@@ -1852,9 +1852,7 @@ pub fn generic_file_write_iter(
     generic_write_sync(file, pos, n, flags)
 }
 
-// ============================================================================
 // Character Device File Operations
-// ============================================================================
 
 use crate::fs::chardev::{CharDevice, get_chardev};
 
@@ -1958,9 +1956,7 @@ impl FileOps for CharDevFileOps {
 /// Static character device file ops
 pub static CHAR_FILE_OPS: CharDevFileOps = CharDevFileOps;
 
-// ============================================================================
 // Generic Page-Cache File Operations
-// ============================================================================
 
 /// A descriptor of `file` in the table whose lock-owner identity is
 /// `owner` was closed (Linux filp_flush): that owner's POSIX locks on

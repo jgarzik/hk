@@ -19,9 +19,7 @@ use crate::mm::vma::gup::PinnedPages;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
-// =============================================================================
 // User Buffer / IoVec Import
-// =============================================================================
 
 /// Import a single user buffer `[addr, addr + len)` as a 1-element `Vec<IoVec>`
 /// (Linux `import_ubuf`).
@@ -47,9 +45,7 @@ pub fn import(addr: u64, len_or_nr: u64, vectored: bool) -> KernelResult<Vec<IoV
     }
 }
 
-// =============================================================================
 // Page Pinning for Async / Direct I/O
-// =============================================================================
 
 /// Pin the user pages backing `segs` for a read from the file (`write == false`,
 /// pages marked dirty on unpin) or a write to the file (`write == true`)
@@ -70,9 +66,7 @@ pub fn pin(segs: &[IoVec], write: bool) -> KernelResult<PinnedPages> {
     }
 }
 
-// =============================================================================
 // RWF_* Flag Preparation
-// =============================================================================
 
 /// Validate raw user `RWF_*` flags (`EOPNOTSUPP` for unknown or unsupported
 /// bits, `EINVAL` for `RWF_APPEND | RWF_NOAPPEND`, `RWF_SYNC` implies
@@ -112,9 +106,7 @@ pub fn check_iopoll_flags(file: &File, mut flags: RwFlags, iopoll: bool) -> Kern
     Ok(flags)
 }
 
-// =============================================================================
 // Mode & File-Kind Checks
-// =============================================================================
 
 /// Verify `fmode` permits reading (`write == false`) or writing (`write == true`),
 /// returning `EBADF` otherwise.
@@ -185,9 +177,7 @@ pub fn can_iopoll(file: &File) -> bool {
     can_async_dio(file) && file.can_iopoll()
 }
 
-// =============================================================================
 // Error Mapping
-// =============================================================================
 
 /// Map kernel-internal signal restart codes (`ERESTARTSYS`, `ERESTARTNOINTR`,
 /// `ERESTARTNOHAND`, `ERESTART_RESTARTBLOCK`) to `EINTR`
@@ -205,10 +195,6 @@ pub const fn restart_to_eintr(err: KernelError) -> KernelError {
         other => other,
     }
 }
-
-// =============================================================================
-// Host Unit Tests
-// =============================================================================
 
 #[cfg(test)]
 mod tests {

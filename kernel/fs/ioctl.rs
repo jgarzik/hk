@@ -157,9 +157,7 @@ impl fmt::LowerHex for IoctlCmd {
     }
 }
 
-// =============================================================================
 // Generic VFS ioctl constants (include/uapi/asm-generic/ioctls.h)
-// =============================================================================
 
 /// Bytes ready to read (Linux `FIONREAD` / `TIOCINQ` / `SIOCINQ`).
 pub const FIONREAD: IoctlCmd = IoctlCmd::from_raw(0x541B);

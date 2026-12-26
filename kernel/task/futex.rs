@@ -52,11 +52,7 @@ use crate::uaccess::{UserPtr, get_user};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::list::{CursorMut, Link, List};
 
-// Architecture-specific uaccess implementation
-
-// =============================================================================
 // Futex Operation Constants (Linux ABI compatible)
-// =============================================================================
 
 /// Futex operation codes and flags (matches Linux uapi/linux/futex.h)
 pub mod futex_op {
@@ -95,9 +91,7 @@ pub mod futex_op {
 /// Limit on robust list entries to prevent DoS
 const ROBUST_LIST_LIMIT: usize = 2048;
 
-// =============================================================================
 // Futex Key
-// =============================================================================
 
 /// What a futex key names (Linux futex_key's union and offset flags)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -155,9 +149,7 @@ impl KeySeq {
     }
 }
 
-// =============================================================================
 // Futex Queue Entry
-// =============================================================================
 
 /// A task waiting on a futex (Linux futex_q), pinned on the waiter's
 /// stack and linked into its key's hash bucket
@@ -279,9 +271,7 @@ fn wake_mark_current(b: &FutexHashBucket, cur: &mut CursorMut<'_, QAdapter>, wq:
     wq.add_safe(t);
 }
 
-// =============================================================================
 // Futex Hash Bucket
-// =============================================================================
 
 /// Hash bucket containing futex waiters (Linux futex_hash_bucket)
 ///
@@ -321,9 +311,7 @@ impl FutexHashBucket {
     }
 }
 
-// =============================================================================
 // Futex Hash Table
-// =============================================================================
 
 /// Number of buckets in the futex hash table
 const FUTEX_HASH_SIZE: usize = 256;
@@ -349,9 +337,7 @@ fn futex_bucket(key: &FutexKey) -> &'static FutexHashBucket {
     &FUTEX_HASH_TABLE[futex_hash(key)]
 }
 
-// =============================================================================
 // Robust Futex Support - lock-free atomic Task.robust_list
-// =============================================================================
 
 /// Robust list head structure (matches Linux ABI)
 #[repr(C)]
@@ -376,9 +362,7 @@ impl RobustListHead {
     pub const SIZE: usize = core::mem::size_of::<Self>();
 }
 
-// =============================================================================
 // User Memory Access Helpers
-// =============================================================================
 
 /// Read a u32 from user memory
 ///
@@ -443,9 +427,7 @@ fn read_user_timeout(
         .transpose()
 }
 
-// =============================================================================
 // Core Futex Operations
-// =============================================================================
 
 /// The futex key of `uaddr` in the current address space (Linux
 /// get_futex_key): a private futex is (mm, address); a shared one is
@@ -780,9 +762,7 @@ impl Requeue {
     }
 }
 
-// =============================================================================
 // Robust Futex Syscalls
-// =============================================================================
 
 /// Set the robust list head for the current task
 ///
@@ -927,9 +907,7 @@ fn handle_futex_death(entry: u64, futex_offset: i64, tid: Tid, pi: bool, pending
     }
 }
 
-// =============================================================================
 // Syscall Entry Point
-// =============================================================================
 
 /// Linux futex syscall entry point
 ///
@@ -1018,9 +996,7 @@ pub fn sys_futex(
     }
 }
 
-// =============================================================================
 // Futex Waitv (Linux 5.16+)
-// =============================================================================
 
 /// Maximum number of futexes in a single futex_waitv call
 const FUTEX_WAITV_MAX: usize = 128;

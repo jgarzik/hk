@@ -171,9 +171,7 @@ impl Lruvec {
     }
 }
 
-// ============================================================================
 // Per-CPU add batches (Linux folio_batch, cpu_fbatches)
-// ============================================================================
 
 /// Pages a batch holds (Linux PAGEVEC_SIZE)
 const BATCH: usize = 15;
@@ -303,9 +301,7 @@ pub fn lru_add_drain_all() {
     }
 }
 
-// ============================================================================
 // Isolation and putback (reclaim)
-// ============================================================================
 
 /// The page at `pfn` is being freed (its count reached 0): off its
 /// list (Linux __page_cache_release), before the allocator reuses its

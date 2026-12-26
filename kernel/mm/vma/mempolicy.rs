@@ -14,9 +14,7 @@ use crate::mm::alloc::numa::{MAX_NUMA_NODES, NUMA_TOPOLOGY};
 use crate::uaccess::{UserPtr, access_ok, copy_to_user};
 use crate::util::error::{KernelError, KernelResult};
 
-// ============================================================================
 // Policy modes (MPOL_*)
-// ============================================================================
 
 /// Default policy: the task's, else allocate on the local node
 pub const MPOL_DEFAULT: u16 = 0;
@@ -35,9 +33,7 @@ pub const MPOL_WEIGHTED_INTERLEAVE: u16 = 6;
 /// Maximum policy value (for validation)
 pub const MPOL_MAX: u16 = 7;
 
-// ============================================================================
 // Mode flags (combined with policy mode)
-// ============================================================================
 
 /// Use static node set (don't remap on cpuset changes)
 pub const MPOL_F_STATIC_NODES: u16 = 1 << 15;
@@ -58,9 +54,7 @@ const MPOL_F_MOF: u16 = 1 << 3;
 /// Internal: migrate on protnone reference on node (Linux MPOL_F_MORON)
 const MPOL_F_MORON: u16 = 1 << 4;
 
-// ============================================================================
 // get_mempolicy flags
-// ============================================================================
 
 /// Return next interleave node, not mask
 pub const MPOL_F_NODE: u64 = 1 << 0;
@@ -69,9 +63,7 @@ pub const MPOL_F_ADDR: u64 = 1 << 1;
 /// Return allowed memories
 pub const MPOL_F_MEMS_ALLOWED: u64 = 1 << 2;
 
-// ============================================================================
 // mbind flags (MPOL_MF_*)
-// ============================================================================
 
 /// Verify existing pages conform to policy
 pub const MPOL_MF_STRICT: u32 = 1 << 0;
@@ -89,9 +81,7 @@ pub const MPOL_MF_VALID: u32 = MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL;
 /// Nodes a nodemask holds (Linux MAX_NUMNODES)
 pub const MAX_NUMNODES: u64 = MAX_NUMA_NODES as u64;
 
-// ============================================================================
 // Policies
-// ============================================================================
 
 /// A memory policy (Linux struct mempolicy); MPOL_DEFAULT is the absence
 /// of one (`None`)
@@ -162,9 +152,7 @@ impl TaskMempolicy {
     }
 }
 
-// ============================================================================
 // Nodemask helpers (pure: unit-tested)
-// ============================================================================
 
 /// Bits of `orig` folded modulo `sz` (Linux bitmap_fold)
 fn nodes_fold(orig: u64, sz: u32) -> u64 {
@@ -387,9 +375,7 @@ fn nr_node_ids(allowed: u64) -> u64 {
     (64 - u64::from(allowed.leading_zeros())).max(1)
 }
 
-// ============================================================================
 // Syscall implementations
-// ============================================================================
 
 /// sys_get_mempolicy - Get memory policy for process or VMA (Linux
 /// kernel_get_mempolicy): a `nmask` of fewer than nr_node_ids bits is

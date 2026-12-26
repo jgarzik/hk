@@ -19,9 +19,7 @@ use super::syscall::{current_fd_table, get_nofile_limit};
 use crate::task::Fd;
 use crate::task::fdtable::UnusedFd;
 
-// =============================================================================
 // truncate, ftruncate syscalls
-// =============================================================================
 
 /// Helper to perform truncate on an inode with RLIMIT and error handling.
 /// `times` (ftruncate: Linux ATTR_MTIME | ATTR_CTIME): mtime and ctime
@@ -123,9 +121,7 @@ pub fn sys_truncate(path_ptr: UserPtr<u8>, length: i64) -> KernelResult<()> {
     do_truncate(&inode, length as u64, false)
 }
 
-// =============================================================================
 // fallocate syscall
-// =============================================================================
 
 /// Mode flags for fallocate (from include/uapi/linux/falloc.h)
 pub mod falloc_mode {
@@ -216,9 +212,7 @@ pub fn vfs_fallocate(file: &File, mode: i32, offset: i64, len: i64) -> KernelRes
         .fallocate(&inode, mode, offset as u64, len as u64)
 }
 
-// =============================================================================
 // dup, dup2, dup3 syscalls
-// =============================================================================
 
 /// sys_dup - duplicate a file descriptor
 ///
@@ -298,9 +292,7 @@ fn dup_to(oldfd: Fd, newfd: Fd, fd_flags: u32) -> KernelResult<Fd> {
     Ok(newfd)
 }
 
-// =============================================================================
 // pipe, pipe2 syscalls
-// =============================================================================
 
 /// pipe - create a pipe
 ///
@@ -365,9 +357,7 @@ pub fn sys_pipe2(pipefd: UserPtr<[i32; 2]>, flags: u32) -> KernelResult<()> {
     Ok(())
 }
 
-// =============================================================================
 // fcntl syscall
-// =============================================================================
 
 /// fcntl command constants
 mod fcntl_cmd {

@@ -455,9 +455,7 @@ pub trait InodeOps: Send + Sync {
         generic_fillattr(inode)
     }
 
-    // =========================================================================
     // Extended attribute operations
-    // =========================================================================
 
     /// Get an extended attribute value
     ///
@@ -1864,9 +1862,7 @@ impl Inode {
         }
     }
 
-    // ========================================================================
     // Directory locking (Linux i_rwsem pattern)
-    // ========================================================================
 
     /// Take i_rwsem for writing (Linux inode_lock): directory changes,
     /// truncate, attribute changes; held until the guard drops. For two

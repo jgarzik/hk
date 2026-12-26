@@ -410,9 +410,7 @@ pub fn proc_flush_pid(
     });
 }
 
-// ============================================================================
 // Built-in `/proc/*` Generators and Boot Registration
-// ============================================================================
 
 /// `/proc/version`
 fn show_version(m: &mut SeqBuf) -> Result<(), KernelError> {
@@ -689,9 +687,7 @@ pub fn init() {
     });
 }
 
-// ============================================================================
 // SuperBlock, DentryOps, and Mount
-// ============================================================================
 
 /// Procfs superblock operations.
 pub struct ProcfsSuperOps;

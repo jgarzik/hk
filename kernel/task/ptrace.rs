@@ -22,9 +22,7 @@ use crate::uaccess::{UserPtr, copy_to_user};
 use crate::util::error::{KernelError, KernelResult};
 use core::sync::atomic::Ordering;
 
-// =============================================================================
 // Ptrace request codes (from Linux include/uapi/linux/ptrace.h)
-// =============================================================================
 
 /// Indicate that this process is to be traced by its parent
 pub const PTRACE_TRACEME: i64 = 0;
@@ -83,9 +81,7 @@ pub const PTRACE_PEEKSIGINFO: i64 = 0x4209;
 /// Get syscall info
 pub const PTRACE_GET_SYSCALL_INFO: i64 = 0x420e;
 
-// =============================================================================
 // Ptrace flags (stored in task->ptrace)
-// =============================================================================
 
 /// Task is being ptraced
 pub const PT_PTRACED: u32 = 1 << 0;
@@ -96,9 +92,7 @@ pub const PT_SYSCALL_TRACE: u32 = 1 << 2;
 /// Single-step mode active
 pub const PT_SINGLESTEP: u32 = 1 << 3;
 
-// =============================================================================
 // Ptrace options (set via PTRACE_SETOPTIONS)
-// =============================================================================
 
 /// Add 0x80 to signal number on syscall stop
 pub const PTRACE_O_TRACESYSGOOD: u32 = 1 << 0;
@@ -133,9 +127,7 @@ pub const PTRACE_O_MASK: u32 = PTRACE_O_TRACESYSGOOD
     | PTRACE_O_EXITKILL
     | PTRACE_O_SUSPEND_SECCOMP;
 
-// =============================================================================
 // Ptrace events (reported via wait status)
-// =============================================================================
 
 /// Fork event
 pub const PTRACE_EVENT_FORK: u32 = 1;
@@ -158,9 +150,7 @@ pub const EVENTMSG_SYSCALL_EXIT: u64 = 2;
 /// Stop event (for PTRACE_INTERRUPT)
 pub const PTRACE_EVENT_STOP: u32 = 128;
 
-// =============================================================================
 // Helper functions
-// =============================================================================
 
 /// May the caller attach to the target (Linux ptrace_attach ->
 /// __ptrace_may_access, PTRACE_MODE_ATTACH_REALCREDS): [`may_access`]
@@ -307,9 +297,7 @@ pub fn ptracer_capable(t: &Task) -> bool {
     cred.cap_effective.has(CAP_SYS_PTRACE)
 }
 
-// =============================================================================
 // PTRACE_TRACEME implementation
-// =============================================================================
 
 /// PTRACE_TRACEME - indicate that this process is to be traced by its parent.
 ///
@@ -349,9 +337,7 @@ fn ptrace_traceme() -> KernelResult<i64> {
     Ok(0)
 }
 
-// =============================================================================
 // PTRACE_ATTACH implementation
-// =============================================================================
 
 /// PTRACE_ATTACH - attach to a process for tracing.
 ///
@@ -430,9 +416,7 @@ fn wait_trapping(t: &Task) {
     wq.finish_wait(w.as_ref());
 }
 
-// =============================================================================
 // PTRACE_SEIZE implementation
-// =============================================================================
 
 /// PTRACE_SEIZE - attach to a process without stopping it.
 ///
@@ -484,9 +468,7 @@ fn ptrace_seize(target_pid: Pid, options: u32) -> KernelResult<i64> {
     Ok(0)
 }
 
-// =============================================================================
 // PTRACE_DETACH implementation
-// =============================================================================
 
 /// PTRACE_DETACH - detach from a traced process.
 ///
@@ -546,9 +528,7 @@ fn ptrace_wake(task: &Task, sig: Option<Signal>) {
     sched::try_to_wake_up(task, sched::WakeMode::Any);
 }
 
-// =============================================================================
 // PTRACE_CONT / PTRACE_SYSCALL / PTRACE_SINGLESTEP implementation
-// =============================================================================
 
 /// Resume execution of a traced process.
 ///
@@ -603,9 +583,7 @@ fn ptrace_resume(target_pid: Pid, request: i64, signal: u64) -> KernelResult<i64
     Ok(0)
 }
 
-// =============================================================================
 // PTRACE_KILL implementation
-// =============================================================================
 
 /// PTRACE_KILL - kill a traced process (deprecated, use PTRACE_CONT with SIGKILL).
 fn ptrace_kill(target_pid: Pid) -> KernelResult<i64> {
@@ -627,9 +605,7 @@ fn ptrace_kill(target_pid: Pid) -> KernelResult<i64> {
     Ok(0)
 }
 
-// =============================================================================
 // PTRACE_INTERRUPT / PTRACE_LISTEN implementation
-// =============================================================================
 
 /// PTRACE_INTERRUPT: trap a seized tracee (Linux ptrace_request) with
 /// no effect on its signals or job control. A trap it is in stays, the
@@ -695,9 +671,7 @@ fn ptrace_listen(target_pid: Pid) -> KernelResult<i64> {
     Ok(0)
 }
 
-// =============================================================================
 // PTRACE_PEEKDATA / PTRACE_POKEDATA implementation
-// =============================================================================
 
 /// The tracer may read and write the tracee's memory (Linux
 /// `ptracer_access_allowed` in `ptrace_access_vm`): its mm is dumpable,
@@ -763,9 +737,7 @@ fn ptrace_poke_data(target_pid: Pid, addr: u64, data: u64) -> KernelResult<i64> 
     }
 }
 
-// =============================================================================
 // PTRACE_SETOPTIONS implementation
-// =============================================================================
 
 /// Set ptrace options for a tracee.
 fn ptrace_setoptions(target_pid: Pid, options: u32) -> KernelResult<i64> {
@@ -789,9 +761,7 @@ fn ptrace_setoptions(target_pid: Pid, options: u32) -> KernelResult<i64> {
     Ok(0)
 }
 
-// =============================================================================
 // PTRACE_GETEVENTMSG implementation
-// =============================================================================
 
 /// Get the event message for the last ptrace event.
 /// Stopped tracee `t`'s stop siginfo, if it has one, under its siglock
@@ -902,9 +872,7 @@ fn ptrace_geteventmsg(target_pid: Pid, data: u64) -> KernelResult<i64> {
     Ok(0)
 }
 
-// =============================================================================
 // PTRACE_GETREGS / PTRACE_SETREGS implementation
-// =============================================================================
 
 /// Get all general-purpose registers from tracee.
 #[inline(never)]
@@ -933,9 +901,7 @@ fn ptrace_setregs(target_pid: Pid, data: u64) -> KernelResult<i64> {
     Ok(0)
 }
 
-// =============================================================================
 // Ptrace stop handling
-// =============================================================================
 
 /// Stop for the tracer (Linux ptrace_stop): the stop is reported to its
 /// wait with `code`, and the task sleeps until the tracer resumes it,
@@ -1314,9 +1280,7 @@ fn detach_live(me: &crate::task::Task) -> bool {
     true
 }
 
-// =============================================================================
 // Main ptrace syscall dispatcher
-// =============================================================================
 
 /// Main ptrace syscall entry point.
 ///

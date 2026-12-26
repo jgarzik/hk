@@ -18,9 +18,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi;
 use super::set_err;
 
-// ============================================================================
 // Pixel format C-ABI conversion
-// ============================================================================
 
 /// Convert C-ABI pixel format tag (`0..=3`) to [`PixelFormat`].
 fn pixel_format_from_abi(tag: u32) -> Option<PixelFormat> {
@@ -43,9 +41,7 @@ const fn pixel_format_to_abi(fmt: PixelFormat) -> u32 {
     }
 }
 
-// ============================================================================
 // `ScanoutOps` FFI adapter for `HkDrmOps`
-// ============================================================================
 
 /// Safe [`ScanoutOps`] adapter wrapping raw `.ko` [`drv_abi::HkDrmOps`] callbacks.
 ///
@@ -177,9 +173,7 @@ unsafe fn parse_cfg_str(ptr: *const u8, len: usize, fallback: &str) -> String {
     String::from(core::str::from_utf8(slice).unwrap_or("mod-drm"))
 }
 
-// ============================================================================
 // Exported C-ABI symbols
-// ============================================================================
 
 /// Query the firmware boot framebuffer descriptor (`BOOT_FRAMEBUFFER`), if any.
 ///

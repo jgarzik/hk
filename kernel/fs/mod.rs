@@ -98,9 +98,7 @@ pub fn open_exec(path: Path) -> KernelResult<FileRef> {
     File::try_alloc(dentry, Some(path.mnt.clone()), flags::O_RDONLY, f_op)
 }
 
-// ============================================================================
 // Rename locking helpers (Linux lock_rename pattern from fs/namei.c)
-// ============================================================================
 
 /// Lock two directories for rename operation
 ///

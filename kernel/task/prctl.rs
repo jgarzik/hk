@@ -312,9 +312,7 @@ fn read_comm(addr: u64) -> KernelResult<[u8; 16]> {
     Ok(name)
 }
 
-// =============================================================================
 // personality syscall - Process execution domain
-// =============================================================================
 
 /// sys_personality - set process execution domain
 ///

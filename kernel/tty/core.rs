@@ -571,9 +571,7 @@ impl Tty {
         self.hupping.load(Ordering::Acquire)
     }
 
-    // =========================================================================
     // Methods for ioctl support
-    // =========================================================================
 
     /// Get a copy of the termios structure.
     pub fn get_termios(&self) -> KTermios {

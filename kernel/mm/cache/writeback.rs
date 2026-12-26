@@ -131,9 +131,7 @@ fn wb_workfn(wb: &BdiWriteback) {
     }
 }
 
-// ============================================================================
 // Dirty limits (Linux mm/page-writeback.c)
-// ============================================================================
 
 /// Bit 63 selects bytes mode (`val = raw & !LIMIT_BYTES_BIT`); clear selects
 /// ratio percent (`val = raw`). Packing both into one `AtomicU64` prevents

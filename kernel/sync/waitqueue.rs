@@ -706,9 +706,7 @@ impl Drop for WaitQueue {
     }
 }
 
-// ============================================================================
 // Page Wait Table (Linux folio_wait_table pattern)
-// ============================================================================
 
 /// Number of buckets in the page wait hash table
 const PAGE_WAIT_TABLE_SIZE: usize = 256;
@@ -748,9 +746,7 @@ pub fn var_waitqueue(addr: usize) -> &'static WaitQueue {
     &VAR_WAIT_TABLE[h as usize % VAR_WAIT_TABLE_SIZE]
 }
 
-// ============================================================================
 // Locking Self-Tests
-// ============================================================================
 
 /// Run all locking infrastructure self-tests
 ///

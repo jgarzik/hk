@@ -25,9 +25,7 @@ use crate::util::kalloc::try_arc;
 use super::bdev::{BdevOpen, BlockDevice, Medium};
 use super::queue::RequestQueue;
 
-// ============================================================================
 // Major numbers (Linux register_blkdev)
-// ============================================================================
 
 /// Highest major handed out dynamically (Linux searches 254 down to 1)
 const DYN_MAJOR_MAX: DevMajor = 254;
@@ -66,9 +64,7 @@ pub fn unregister_blkdev(major: DevMajor, name: &str) {
     }
 }
 
-// ============================================================================
 // Disks
-// ============================================================================
 
 /// What a disk's `open_mutex` guards beyond serializing opens,
 /// releases and rescans

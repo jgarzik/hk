@@ -44,9 +44,7 @@ const USER_TABLE: u64 = PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
 /// Number of entries per page table (512)
 const ENTRIES_PER_TABLE: usize = 512;
 
-// ============================================================================
 // Address space layout (see kmap.rs)
-// ============================================================================
 
 /// Direct map of all RAM: physical 0 is at PAGE_OFFSET (Linux x86-64)
 pub const PAGE_OFFSET: u64 = 0xFFFF_8880_0000_0000;
@@ -117,9 +115,7 @@ fn phys_to_virt_table_const(phys: u64) -> *const RawPageTable {
     phys_to_virt(phys) as *const RawPageTable
 }
 
-// ============================================================================
 // UserPteOps trait implementation
-// ============================================================================
 
 impl UserPteOps for X86_64Arch {
     const TASK_SIZE: u64 = TASK_SIZE;
@@ -316,9 +312,7 @@ impl UserPteOps for X86_64Arch {
     }
 }
 
-// ============================================================================
 // Raw Page Table & Entry Types (used by kmap / swapper)
-// ============================================================================
 
 /// Page table entry
 #[derive(Clone, Copy)]

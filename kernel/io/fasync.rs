@@ -264,9 +264,7 @@ pub fn f_getsig(file: &File) -> u32 {
     sig.map_or(0, Signal::nr)
 }
 
-// =============================================================================
 // fasync lists
-// =============================================================================
 
 /// What an armed entry signals: the file's owner and the descriptor it
 /// was armed through (si_fd); None once the entry is taken off (Linux
@@ -420,9 +418,7 @@ pub fn kill_fasync(list: &FasyncList, sig: Signal, band: i32) {
     });
 }
 
-// =============================================================================
 // send_sigio
-// =============================================================================
 
 /// si_band per POLL_* code (Linux band_table; POLL and EPOLL bits are
 /// the same values on x86-64 and arm64, so no mangle_poll)

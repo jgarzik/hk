@@ -531,9 +531,7 @@ impl Vma {
         self.shm.as_ref()
     }
 
-    // ------------------------------------------------------------------------
     // Mutators restricted to `crate::mm` (`VmaMap` under `mmap_lock` write)
-    // ------------------------------------------------------------------------
 
     /// Update protection flags in place (`mprotect`).
     #[inline]
@@ -820,9 +818,7 @@ impl Vma {
         f.contains(VmFlags::ANONYMOUS) && !f.contains(VmFlags::SHARED)
     }
 
-    // =========================================================================
     // Transparent Huge Page (THP) support
-    // =========================================================================
 
     /// Check if this VMA is eligible for transparent huge pages
     ///

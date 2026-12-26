@@ -16,9 +16,7 @@ use crate::sync::Mutex;
 use crate::util::cpumask::CpuSet;
 use crate::util::error::{KernelError, KernelResult};
 
-// =============================================================================
 // membarrier commands (Linux ABI)
-// =============================================================================
 
 /// Query supported commands
 pub const MEMBARRIER_CMD_QUERY: i32 = 0;

@@ -52,9 +52,7 @@ use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 use crate::util::pod::IntoBytes;
 
-// =============================================================================
 // Inotify Constants (Linux ABI)
-// =============================================================================
 
 /// Inotify event flags - file was accessed
 pub const IN_ACCESS: u32 = 0x00000001;
@@ -124,9 +122,7 @@ pub mod in_flags {
 /// Maximum queued events per instance
 const INOTIFY_MAX_QUEUED_EVENTS: usize = 16384;
 
-// =============================================================================
 // Inotify Event Structure (Linux ABI)
-// =============================================================================
 
 /// inotify_event header - Linux ABI
 ///
@@ -153,9 +149,7 @@ crate::pod!(InotifyEventHeader {
 
 const INOTIFY_EVENT_HEADER_SIZE: usize = core::mem::size_of::<InotifyEventHeader>();
 
-// =============================================================================
 // Inotify Watch
-// =============================================================================
 
 /// An inotify watch on a specific path
 struct InotifyWatch {
@@ -207,9 +201,7 @@ impl Drop for WatchedInode {
     }
 }
 
-// =============================================================================
 // Queued Event
-// =============================================================================
 
 /// A queued inotify event
 struct QueuedEvent {
@@ -276,9 +268,7 @@ impl QueuedEvent {
     }
 }
 
-// =============================================================================
 // Inotify Instance
-// =============================================================================
 
 /// Internal inotify state
 struct InotifyInner {
@@ -355,9 +345,7 @@ impl Drop for Inotify {
     }
 }
 
-// =============================================================================
 // Marks: the watches on an inode (Linux fsnotify connector)
-// =============================================================================
 
 /// One watch, as its inode knows it (Linux fsnotify_mark on the inode's
 /// connector)
@@ -795,9 +783,7 @@ impl Inotify {
     }
 }
 
-// =============================================================================
 // File Operations
-// =============================================================================
 
 /// File operations for inotify
 pub struct InotifyFileOps;
@@ -857,9 +843,7 @@ impl FileOps for InotifyFileOps {
     }
 }
 
-// =============================================================================
 // Syscall Interface
-// =============================================================================
 
 /// Create a new inotify instance
 ///
@@ -893,9 +877,7 @@ pub fn get_inotify(file: &File) -> Option<Arc<Inotify>> {
     file.private_arc::<Inotify>()
 }
 
-// =============================================================================
 // Syscall Handlers
-// =============================================================================
 
 /// sys_inotify_init() - create inotify instance (legacy, no flags)
 pub fn sys_inotify_init() -> KernelResult<crate::task::Fd> {

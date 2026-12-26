@@ -585,9 +585,7 @@ impl Consw for VgaCon {
     }
 }
 
-// ============================================================================
 // Early Boot VGA Console (`earlyprintk=vga`, CON_BOOT only)
-// ============================================================================
 
 struct EarlyVgaState {
     io: Option<IoMem>,

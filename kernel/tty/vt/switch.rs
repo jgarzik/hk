@@ -19,9 +19,7 @@ use super::{
     vc_allocate_locked, vcs, vt_busy, vt_tty_ptr,
 };
 
-// =============================================================================
 // Linux uapi constants (include/uapi/linux/vt.h, kd.h)
-// =============================================================================
 
 pub const VT_ACKACQ: u64 = 0x02;
 
@@ -51,9 +49,7 @@ crate::pod!(VtEvent {
     pad,
 });
 
-// =============================================================================
 // Allocation-free VT event ring (`VT_WAITEVENT` / `VT_WAITACTIVE`)
-// =============================================================================
 
 const EVENT_RING_CAP: usize = 32;
 
@@ -158,9 +154,7 @@ pub fn vt_waitactive(n: usize) -> Result<(), KernelError> {
     })
 }
 
-// =============================================================================
 // Blanking state
-// =============================================================================
 
 static CONSOLE_BLANKED: AtomicBool = AtomicBool::new(false);
 static VESA_BLANK_MODE: AtomicU8 = AtomicU8::new(0);
@@ -226,9 +220,7 @@ pub fn do_unblank_screen_locked(g: &VtGlobal) {
     vt_event_post(VT_EVENT_UNBLANK, fg, fg);
 }
 
-// =============================================================================
 // Deferred console switch (`set_console` -> `CONSOLE_WORK` on `SYSTEM_WQ`)
-// =============================================================================
 
 /// Pending switch target (`-1` = none, `0..63` = VC index).
 static WANT_CONSOLE: AtomicIsize = AtomicIsize::new(-1);

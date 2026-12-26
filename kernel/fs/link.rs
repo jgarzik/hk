@@ -18,9 +18,7 @@ use crate::util::error::KernelResult;
 use super::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW};
 use super::mount::MountRef;
 
-// =============================================================================
 // symlink, symlinkat syscalls
-// =============================================================================
 
 /// sys_symlink - create a symbolic link
 ///
@@ -65,9 +63,7 @@ pub(super) fn no_op_eperm(e: KernelError) -> KernelError {
     }
 }
 
-// =============================================================================
 // readlink, readlinkat syscalls
-// =============================================================================
 
 /// sys_readlink - read value of a symbolic link
 ///
@@ -144,9 +140,7 @@ pub fn sys_readlinkat(
     Ok(n)
 }
 
-// =============================================================================
 // link, linkat syscalls
-// =============================================================================
 
 /// sys_link - create a hard link
 ///
@@ -233,9 +227,7 @@ pub fn sys_linkat(
     Ok(())
 }
 
-// =============================================================================
 // unlink, unlinkat syscalls
-// =============================================================================
 
 /// sys_unlink - delete a name from the filesystem
 ///
@@ -276,9 +268,7 @@ pub fn sys_unlinkat(dirfd: i32, pathname_ptr: UserPtr<u8>, flags: i32) -> Kernel
     delete_entry(&p, false)
 }
 
-// =============================================================================
 // rename, renameat, renameat2 syscalls
-// =============================================================================
 
 /// renameat2 flags (Linux include/uapi/linux/fs.h)
 pub const RENAME_NOREPLACE: u32 = 1 << 0;

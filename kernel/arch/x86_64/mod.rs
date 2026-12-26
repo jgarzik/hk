@@ -53,9 +53,7 @@ use crate::arch::{Arch, CpuOps, SchedArch, UserModeOps};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct X86_64Arch;
 
-// ============================================================================
 // CpuOps trait implementation
-// ============================================================================
 
 impl CpuOps for X86_64Arch {
     #[inline]
@@ -187,9 +185,7 @@ impl Arch for X86_64Arch {
     type TrapFrame = PtRegs;
 }
 
-// ============================================================================
 // UserModeOps trait implementation
-// ============================================================================
 
 impl UserModeOps for X86_64Arch {
     unsafe fn jump_to_user(entry: u64, user_stack: u64, kernel_stack: u64, syscall_nr: u64) -> ! {
@@ -198,9 +194,7 @@ impl UserModeOps for X86_64Arch {
     }
 }
 
-// ============================================================================
 // SchedArch trait implementation
-// ============================================================================
 
 impl SchedArch for X86_64Arch {
     type SchedPageTable = paging::X86_64PageTable;
@@ -211,9 +205,7 @@ impl SchedArch for X86_64Arch {
     }
 }
 
-// ============================================================================
 // Kernel Initialization Trait Implementations
-// ============================================================================
 
 use crate::arch::{
     ArchBusOps, EarlyConOps, ExceptionOps, HaltOps, HwCpuId, InitramfsOps, LocalTimerOps,
@@ -420,9 +412,7 @@ impl ArchBusOps for X86_64Arch {
     }
 }
 
-// ============================================================================
 // Kernel Init Unification Trait Implementations
-// ============================================================================
 
 impl MemoryLayoutOps for X86_64Arch {
     fn memblock_init() {

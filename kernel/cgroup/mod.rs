@@ -1036,9 +1036,7 @@ pub fn cgroup_rmdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<(), KernelError
     cgroup_destroy_kn(&child_kn, false)
 }
 
-// ============================================================================
 // Helper functions for task integration (clone/exit)
-// ============================================================================
 
 /// A child admitted into its cgroup before it exists (Linux
 /// cgroup_can_fork .. cgroup_post_fork / cgroup_cancel_fork): the

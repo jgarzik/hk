@@ -350,9 +350,7 @@ impl Drop for BdevHandle {
     }
 }
 
-// ============================================================================
 // Lookup (Linux block/bdev.c: blockdev_superblock, bdev_add)
-// ============================================================================
 
 /// The inode-cache key of a block device's inode: its device number
 /// (Linux bdev_add: i_ino = dev)
@@ -436,9 +434,7 @@ pub fn nr_blockdev_pages() -> u64 {
     n
 }
 
-// ============================================================================
 // Submission
-// ============================================================================
 
 /// Submit `bio` for `bdev` (Linux submit_bio): checked against the end
 /// of the device, remapped to the disk; completes through `end_io`. The
@@ -517,9 +513,7 @@ pub fn submit_bio_wait(
     (bio, st)
 }
 
-// ============================================================================
 // Synchronous I/O helpers (bounce through frames)
-// ============================================================================
 
 /// Frames of a bounce buffer, freed on drop
 struct Bounce(Vec<crate::mm::alloc::page::OwnedFrame>);

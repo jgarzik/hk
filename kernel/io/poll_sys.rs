@@ -12,9 +12,7 @@ use crate::util::error::KernelResult;
 
 use crate::fs::syscall::current_fd_table;
 
-// =============================================================================
 // Signal Mask Helpers for ppoll/pselect6
-// =============================================================================
 
 /// Install ppoll/pselect6's temporary mask (TIF_RESTORE_SIGMASK);
 /// returns the old one
@@ -29,9 +27,7 @@ fn restore_poll_sigmask(result: &KernelResult<usize>) {
     crate::signal::restore_saved_sigmask_unless(*result == Err(KernelError::RestartNoHand));
 }
 
-// =============================================================================
 // Poll sleep helpers
-// =============================================================================
 
 use crate::time::{Deadline, deadline_ms as poll_deadline};
 
@@ -160,9 +156,7 @@ fn poll_wait_loop(
     }
 }
 
-// =============================================================================
 // Poll/Select Syscalls
-// =============================================================================
 
 /// poll - wait for events on file descriptors
 ///
@@ -332,9 +326,7 @@ pub fn sys_ppoll(
     poll_finish_ts(deadline, tmo_p, result)
 }
 
-// =============================================================================
 // Select Syscalls
-// =============================================================================
 
 /// select - synchronous I/O multiplexing
 ///

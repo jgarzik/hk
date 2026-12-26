@@ -65,9 +65,7 @@ use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::{page_wait_queue, var_waitqueue};
 use crate::util::error::KernelError;
 
-// ============================================================================
 // State bits (Linux enum bh_state_bits)
-// ============================================================================
 
 /// Contains valid data
 pub const BH_UPTODATE: u32 = 1 << 0;
@@ -99,9 +97,7 @@ const MAX_BUF_PER_PAGE: usize = PAGE_SIZE / 512;
 pub type GetBlock =
     fn(inode: &Inode, iblock: u64, bh: &BufferHead, create: bool) -> Result<(), KernelError>;
 
-// ============================================================================
 // struct buffer_head
-// ============================================================================
 
 /// One block of a page-cache page (Linux struct buffer_head)
 ///
@@ -390,9 +386,7 @@ pub(crate) fn ring(head: &BufferHead) -> impl Iterator<Item = &BufferHead> {
     })
 }
 
-// ============================================================================
 // References (Linux get_bh, brelse)
-// ============================================================================
 
 /// A counted reference on a buffer (Linux get_bh ... brelse): the
 /// buffer, its ring and its page's data stay while it is held
@@ -479,9 +473,7 @@ fn buffer_busy(bh: &BufferHead) -> bool {
         || bh.b_state.load(Ordering::Acquire) & (BH_DIRTY | BH_LOCK) != 0
 }
 
-// ============================================================================
 // Buffer lock (Linux lock_buffer, unlock_buffer, wait_on_buffer)
-// ============================================================================
 
 /// The wait queue of a buffer's lock bit (Linux bit_waitqueue)
 fn bh_waitqueue(bh: &BufferHead) -> &'static crate::sync::waitqueue::WaitQueue {
@@ -573,9 +565,7 @@ impl Drop for BufferGuard<'_> {
     }
 }
 
-// ============================================================================
 // Page flags of a buffered folio (Linux folio_end_read, writeback)
-// ============================================================================
 
 /// The read of the locked page `phys` ended (Linux folio_end_read):
 /// uptodate if it worked, then unlocked. Any context; the page is not
@@ -607,9 +597,7 @@ pub(crate) fn folio_wait_writeback(phys: u64) {
     page_wait_queue(phys).wait_event(|| !filemap::writeback(phys));
 }
 
-// ============================================================================
 // Bio submission and completion (Linux bh_submit, bh_end_*)
-// ============================================================================
 
 /// Buffer completion handler type (Linux `bh_end_io_t`).
 pub trait BhEndIo: crate::block::bio::BioRefCb<BufferHead> {}
@@ -927,9 +915,7 @@ fn mmb_set_error(bh: &BufferHead) {
     }
 }
 
-// ============================================================================
 // Ring allocation (Linux folio_alloc_buffers, create_empty_buffers)
-// ============================================================================
 
 /// Free a buffer (Linux free_buffer_head)
 ///
@@ -1084,9 +1070,7 @@ fn buffer_bits(inode: &Inode) -> u32 {
     buffer_size(inode).trailing_zeros()
 }
 
-// ============================================================================
 // Block device buffers (Linux grow_buffers, __getblk_slow, bdev_getblk)
-// ============================================================================
 
 /// Blocks of `size` on the device (Linux blkdev_max_block)
 fn blkdev_max_block(bdev: &BlockDevice, size: usize) -> u64 {
@@ -1379,9 +1363,7 @@ pub fn map_bh(bh: &BufferHead, sb: &SuperBlock, block: u64) -> Result<(), Kernel
     Ok(())
 }
 
-// ============================================================================
 // Dirtying (Linux mark_buffer_dirty, block_dirty_folio)
-// ============================================================================
 
 /// Mark the uptodate buffer dirty, and its page and the page's inode
 /// (Linux mark_buffer_dirty): never sleeps
@@ -1433,9 +1415,7 @@ pub fn block_dirty_folio(m: &AddressSpace, phys: u64) {
     }
 }
 
-// ============================================================================
 // Writing single buffers (Linux write_dirty_buffer, __sync_dirty_buffer)
-// ============================================================================
 
 /// Start writing the buffer if dirty (Linux write_dirty_buffer)
 pub fn write_dirty_buffer(bh: &BufferHead) {
@@ -1467,10 +1447,8 @@ pub fn sync_dirty_buffer(bh: &BhRef) -> Result<(), KernelError> {
     Ok(())
 }
 
-// ============================================================================
 // Invalidation and freeing (Linux block_invalidate_folio,
 // try_to_free_buffers, clean_bdev_aliases)
-// ============================================================================
 
 /// Bits cleared when a buffer is truncated (Linux BUFFER_FLAGS_DISCARD)
 const BUFFER_FLAGS_DISCARD: u32 = BH_MAPPED | BH_NEW | BH_REQ;
@@ -1610,10 +1588,8 @@ pub fn clean_bdev_aliases(bdev: &BlockDevice, block: u64, len: u64) {
     }
 }
 
-// ============================================================================
 // Generic address-space operations (Linux block_read_full_folio,
 // __block_write_full_folio, __block_write_begin_int, block_write_end)
-// ============================================================================
 
 /// Read the locked page `phys` of `inode` block by block (Linux
 /// block_read_full_folio): unmapped blocks are mapped by `get_block`
@@ -2157,9 +2133,7 @@ pub fn generic_cont_expand_simple(inode: &Inode, size: u64) -> Result<(), Kernel
     Ok(())
 }
 
-// ============================================================================
 // Metadata buffers of a mapping (Linux struct mapping_metadata_bhs)
-// ============================================================================
 
 /// A buffer's link on a metadata list (Linux b_assoc_buffers): a buffer
 /// moves between a mapping's list and a sync's private one, and leaves
@@ -2513,9 +2487,7 @@ pub fn mmb_sync(mmb: &MappingMetadataBhs) -> Result<(), KernelError> {
     err
 }
 
-// ============================================================================
 // Per-CPU LRU of looked-up buffers (Linux bh_lrus)
-// ============================================================================
 
 mod lru {
     use super::{BhRef, BufferHead, get_bh};
@@ -2645,10 +2617,6 @@ impl crate::mm::reclaim::shrinker::Shrinker for BhLruShrinker {
         16
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

@@ -122,9 +122,7 @@ impl FrameAllocator {
         (pg.is_head() && pg.compound_order() == HUGE_ORDER).then_some((z, p))
     }
 
-    // =========================================================================
     // First-class OwnedFrame / Folio allocation API
-    // =========================================================================
 
     /// Allocate a single uniquely-owned 4 KiB kernel frame (`Gfp::KERNEL`).
     #[track_caller]
@@ -237,9 +235,7 @@ impl FrameAllocator {
         self.ours(frame).map_or(0, |(z, p)| z.count(p))
     }
 
-    // =========================================================================
     // Typed PhysAddr wrappers
-    // =========================================================================
 
     /// Drop `n` references at once, by typed [`PhysAddr`](crate::mm::PhysAddr).
     #[inline]
@@ -271,9 +267,7 @@ impl FrameAllocator {
         }
     }
 
-    // =========================================================================
     // Huge Page Support (2MB = 512 frames)
-    // =========================================================================
 
     /// Allocate a 2MB-aligned compound huge page with `gfp`
     #[cfg(test)]
@@ -328,9 +322,7 @@ impl FrameAllocator {
         self.refcount_huge(frame) > 0
     }
 
-    // =========================================================================
     // Contiguous runs and statistics
-    // =========================================================================
 
     /// Allocate `n` physically contiguous frames (aligned to n rounded
     /// up to a power of two), each with count 1 and freed one by one:

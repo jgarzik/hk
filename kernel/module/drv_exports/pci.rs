@@ -21,9 +21,7 @@ use super::super::drv_abi::*;
 use super::dev::ModDriverOps;
 use super::{DropCtx, copy_str_out, set_err, str_from_raw};
 
-// ============================================================================
 // 4. PCI driver registration and device accessors
-// ============================================================================
 
 /// Register a dynamic PCI driver on `PCI_BUS` with `ids[..id_count]`.
 ///
@@ -385,9 +383,7 @@ pub unsafe extern "C" fn hk_pci_request_irq(
 }
 export_symbol!(hk_pci_request_irq);
 
-// ============================================================================
 // 2. PCI config space, capabilities, MSI-X, IRQ number, and streaming DMA
-// ============================================================================
 
 /// Read an 8-bit PCI config register of `dev`.
 ///

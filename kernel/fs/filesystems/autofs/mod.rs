@@ -363,9 +363,7 @@ pub fn sb_autofs_type(sb: &SuperBlock) -> Option<u32> {
     sb_info(sb).map(|s| s.autofs_type())
 }
 
-// ============================================================================
 // Autofs Inode / Directory / File Operations
-// ============================================================================
 
 enum AutofsInodeData {
     Dir {
@@ -907,9 +905,7 @@ static AUTOFS_DOPS: DentryOps = DentryOps {
     ..DentryOps::NONE
 };
 
-// ============================================================================
 // Mount Option Parsing & Superblock Lifecycle
-// ============================================================================
 
 struct AutofsOpts {
     pipefd: Option<i32>,
@@ -1076,9 +1072,7 @@ fn autofs_kill_sb(sb: &SuperBlock, g: SbUmount<'_>) {
 pub static AUTOFS_TYPE: FileSystemType =
     FileSystemType::new_static("autofs", fs_flags::FS_PSEUDO, autofs_mount, autofs_kill_sb);
 
-// ============================================================================
 // `/dev/autofs` Misc Character Device (`AUTOFS_DEV_IOCTL_*`)
-// ============================================================================
 
 struct AutofsDevCharDevice;
 

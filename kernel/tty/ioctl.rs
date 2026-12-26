@@ -11,9 +11,7 @@ use crate::fs::File;
 use crate::uaccess::{UserPtr, ioctl_read, ioctl_write};
 use crate::util::error::KernelError;
 
-// =============================================================================
 // TTY ioctl numbers (from include/uapi/asm-generic/ioctls.h)
-// =============================================================================
 
 /// Get termios structure
 pub const TCGETS: u32 = 0x5401;

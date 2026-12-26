@@ -238,9 +238,7 @@ pub fn online_cpu_count() -> u32 {
     CPU_COUNT.load(Ordering::Acquire)
 }
 
-// ============================================================================
 // Preemption & IRQ depth control
-// ============================================================================
 
 /// Add `v` (wrapping) to this CPU's counter `c` with a plain load and
 /// store (Linux arm64 `__preempt_count_add`: READ_ONCE, WRITE_ONCE): only
@@ -289,9 +287,7 @@ pub fn irq_regs_exit(old: bool) {
     }
 }
 
-// ============================================================================
 // PerCpuOps trait implementation
-// ============================================================================
 
 impl PerCpuOps for Aarch64Arch {
     #[inline]

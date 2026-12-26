@@ -46,9 +46,7 @@ const ORDERS: usize = MAX_ORDER as usize + 1;
 // The largest block never crosses a memory section (pfn_valid unit)
 const _: () = assert!(crate::mm::alloc::page::SECTION_PFNS >= 1 << MAX_ORDER);
 
-// ============================================================================
 // GFP flags
-// ============================================================================
 
 /// Allocation flags (Linux gfp_t subset)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,9 +114,7 @@ impl Gfp {
     }
 }
 
-// ============================================================================
 // Watermarks
-// ============================================================================
 
 /// Zone watermarks (Linux enum zone_watermarks)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,9 +154,7 @@ pub(super) fn alloc_mark(wmark: &[AtomicUsize; 3], gfp: Gfp) -> usize {
     min
 }
 
-// ============================================================================
 // Per-CPU page lists
-// ============================================================================
 
 /// One CPU's order-0 page list (Linux per_cpu_pages): a zone's are a
 /// per-CPU variable (Linux zone->per_cpu_pageset, alloc_percpu)
@@ -201,9 +195,7 @@ pub fn this_cpu() -> Option<usize> {
     Some(TEST_CPU.with(|c| c.get()))
 }
 
-// ============================================================================
 // Zone
-// ============================================================================
 
 /// Buddy free lists (under `Zone.lock`)
 struct FreeArea {
@@ -348,9 +340,7 @@ impl Zone {
         self.bad.load(Ordering::Relaxed)
     }
 
-    // ------------------------------------------------------------------
     // Buddy lists (under `lock`)
-    // ------------------------------------------------------------------
 
     fn list_add(&self, fa: &mut FreeArea, pfn: u64, order: u32) {
         let pg = self.page(pfn).as_buddy();
@@ -421,9 +411,7 @@ impl Zone {
         Some(pfn)
     }
 
-    // ------------------------------------------------------------------
     // Per-CPU lists (this CPU, interrupts off)
-    // ------------------------------------------------------------------
 
     /// This CPU's list and the lists' sizes (None: no per-CPU data
     /// yet, or the lists not sized yet)
@@ -504,9 +492,7 @@ impl Zone {
         }
     }
 
-    // ------------------------------------------------------------------
     // Allocation
-    // ------------------------------------------------------------------
 
     /// Take a block from the per-CPU (order 0) or buddy lists, refcount 1
     /// on the first page (every page with `__GFP_COMP`: tails point at
@@ -631,9 +617,7 @@ impl Zone {
         self.page(pfn).compound_order()
     }
 
-    // ------------------------------------------------------------------
     // Reference counts
-    // ------------------------------------------------------------------
 
     /// Take a reference unless the page is free (Linux
     /// get_page_unless_zero): false, and no reference, if its count is
@@ -756,9 +740,7 @@ impl Zone {
         }
     }
 
-    // ------------------------------------------------------------------
     // Boot and statistics
-    // ------------------------------------------------------------------
 
     /// Hand the free pfns [start, end) to the buddy lists (boot, Linux
     /// memblock_free_all; or reserved boot memory given up later, Linux

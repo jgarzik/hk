@@ -24,9 +24,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi::*;
 use super::{DropCtx, copy_str_out, device_arc_borrow, errno_to_err, set_err, str_from_raw};
 
-// ============================================================================
 // 4. Opaque SkBuff, Network Device, and NAPI C-ABI
-// ============================================================================
 
 /// Allocate an `SkBuff` with `headroom` and `data_len` bytes of tailroom.
 /// Returns null on OOM.

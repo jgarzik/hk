@@ -32,9 +32,7 @@ fn current_time_secs() -> i64 {
     TIMEKEEPER.current_time().sec
 }
 
-// ============================================================================
 // Message Queue Constants
-// ============================================================================
 
 /// Don't truncate message if too big
 pub const MSG_NOERROR: i32 = 0o10000;
@@ -80,9 +78,7 @@ crate::pod!(MsgInfo {
 });
 const _: () = assert!(core::mem::size_of::<MsgInfo>() == 32);
 
-// ============================================================================
 // Message Structures
-// ============================================================================
 
 /// A single message (Linux struct msg_msg), on its queue's list
 pub struct MsgMsg {
@@ -293,9 +289,7 @@ impl IpcObject for MsgQueue {
     }
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
 /// msgget - get message queue
 ///

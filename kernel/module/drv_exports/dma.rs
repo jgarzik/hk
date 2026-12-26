@@ -14,9 +14,7 @@ use super::super::drv_abi::*;
 use super::pci::ModIrqHandler;
 use super::{DropCtx, set_err};
 
-// ============================================================================
 // 5. MMIO, DMA, and raw IRQ
-// ============================================================================
 
 /// Map `len` bytes of MMIO at physical address `phys` (`ioremap`).
 ///
@@ -257,9 +255,7 @@ pub extern "C" fn hk_dma_max_mapping_size(dma_mask: u64) -> usize {
 }
 export_symbol!(hk_dma_max_mapping_size);
 
-// ============================================================================
 // 5. x86 I/O ports (`atkbd.ko`, `pcspkr.ko`)
-// ============================================================================
 
 /// Read one byte from x86 I/O port `port` (returns `0xff` on non-x86).
 #[unsafe(no_mangle)]

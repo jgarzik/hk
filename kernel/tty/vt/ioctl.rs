@@ -30,9 +30,7 @@ use super::switch::{
 use super::vc::{VT_AUTO, VT_PROCESS, VtMode};
 use super::{CONSOLE_SEM, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, vc_allocate_locked, vt_in_use};
 
-// =============================================================================
 // Linux uapi ioctl numbers (include/uapi/linux/kd.h, vt.h, ioctls.h, tiocl.h)
-// =============================================================================
 
 /// Start sound generation (`0` = off, else `PIT_TICK_RATE / arg` Hz).
 pub const KIOCSOUND: u32 = 0x4B2F;

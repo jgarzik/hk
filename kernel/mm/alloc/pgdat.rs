@@ -118,9 +118,7 @@ impl Pgdat {
         self.zones.iter().map(f).sum()
     }
 
-    // ------------------------------------------------------------------
     // Allocation
-    // ------------------------------------------------------------------
 
     /// Allocate 2^order pages; refcount 1 on the first (every page with
     /// `__GFP_COMP`: tails point at the head). The first attempt stops
@@ -223,9 +221,7 @@ impl Pgdat {
         true
     }
 
-    // ------------------------------------------------------------------
     // Watermarks
-    // ------------------------------------------------------------------
 
     /// Hand the free pfns [start, end) to their zones (`Zone::free_range`):
     /// the pages handed over

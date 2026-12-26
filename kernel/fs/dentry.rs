@@ -2247,9 +2247,7 @@ impl DentryCache {
 /// Global dentry cache instance
 pub static DCACHE: DentryCache = DentryCache::new();
 
-// ============================================================================
 // Rename locking helpers (Linux lock_rename pattern)
-// ============================================================================
 
 /// Check if `ancestor` is an ancestor of `child` in the directory tree
 ///

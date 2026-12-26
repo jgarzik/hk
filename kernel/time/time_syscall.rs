@@ -417,9 +417,7 @@ pub fn sys_settimeofday(tv: UserPtr<LinuxTimeval>, tz: UserPtr<Timezone>) -> Ker
     new_time.map_or(Ok(()), set_realtime)
 }
 
-// =============================================================================
 // Timerfd syscalls
-// =============================================================================
 
 use crate::io::pipe::FD_CLOEXEC;
 use crate::time::timerfd::{create_timerfd, get_timerfd, tfd_flags, tfd_timer_flags};
@@ -485,9 +483,7 @@ pub fn sys_timerfd_gettime(
     Ok(curr_value.write(&timerfd.gettime())?)
 }
 
-// ============================================================================
 // adjtimex syscall
-// ============================================================================
 
 /// Linux __kernel_timex structure for adjtimex syscall
 #[repr(C)]

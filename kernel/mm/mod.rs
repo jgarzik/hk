@@ -331,12 +331,10 @@ impl VmaMap {
         self.pgd = pgd;
     }
 
-    // ------------------------------------------------------------------
     // Reverse-map chains: link on VMA creation/split, unlink on
     // removal/merge/exit. In-place metadata updates (`prot`, `flags`,
     // `start`, `end`, `pgoff`) mutate `Vma.core` directly and are
     // immediately visible to rmap walkers via `Avc`'s `Weak<Vma>`.
-    // ------------------------------------------------------------------
 
     /// Add the chain entries of `v`: its `anon_vma` hierarchy, and its file's
     /// `i_mmap` (Linux `vma_link -> vma_link_file`). ENOMEM with
@@ -376,9 +374,7 @@ impl VmaMap {
         }
     }
 
-    // ------------------------------------------------------------------
     // O(log n) lookups and borrowed cursor / range iteration
-    // ------------------------------------------------------------------
 
     /// Internal helper: `(start, &Vma)` for the first VMA with `end > addr`.
     fn next_vma_entry(&self, addr: u64) -> Option<(u64, &Vma)> {
@@ -487,9 +483,7 @@ impl VmaMap {
         }
     }
 
-    // ------------------------------------------------------------------
     // In-place VMA metadata mutations (VmaMap is the sole writer)
-    // ------------------------------------------------------------------
 
     /// Set the protection of the VMA starting at `start` (`mprotect`).
     ///
@@ -809,9 +803,7 @@ impl VmaMap {
             .collect()
     }
 
-    // ========================================================================
     // Memory locking (mlock/mlockall) support
-    // ========================================================================
 
     /// Get the count of locked pages
     pub fn locked_vm(&self) -> u64 {
@@ -833,9 +825,7 @@ impl VmaMap {
         self.locked_vm = 0;
     }
 
-    // ========================================================================
     // Total VM tracking (for RLIMIT_AS)
-    // ========================================================================
 
     /// Get the total virtual memory in pages
     pub fn total_vm(&self) -> u64 {
@@ -862,9 +852,7 @@ impl VmaMap {
         self.def_flags = flags;
     }
 
-    // ========================================================================
     // Stack expansion (MAP_GROWSDOWN) support
-    // ========================================================================
 
     /// Find the start address of a growsdown VMA that could expand to cover
     /// `addr` (`O(log n)`).
@@ -945,9 +933,7 @@ impl VmaMap {
         Ok(())
     }
 
-    // ========================================================================
     // Splitting, expanding, removing, and merging (address-keyed, O(log n))
-    // ========================================================================
 
     /// Try to expand the end address of the VMA starting at `start` in-place (`O(log n)`).
     ///
@@ -1071,9 +1057,7 @@ impl VmaMap {
     }
 }
 
-// =============================================================================
 // Address-space lifetime (Linux mm_struct: mm_users / mm_count)
-// =============================================================================
 
 /// An address space: its page tables and its VMAs (Linux mm_struct)
 ///

@@ -429,10 +429,8 @@ impl Winsize {
     }
 }
 
-// =============================================================================
 // c_cc indices (control characters)
 // From: include/uapi/asm-generic/termbits.h
-// =============================================================================
 
 /// Interrupt character (Ctrl-C -> SIGINT)
 pub const VINTR: usize = 0;
@@ -468,10 +466,8 @@ pub const VLNEXT: usize = 15;
 /// Second end-of-line character
 pub const VEOL2: usize = 16;
 
-// =============================================================================
 // c_iflag bits (input modes)
 // From: include/uapi/asm-generic/termbits-common.h and termbits.h
-// =============================================================================
 
 /// Ignore break condition
 pub const IGNBRK: u32 = 0x001;
@@ -500,20 +496,16 @@ pub const IXOFF: u32 = 0x1000;
 /// Input is UTF-8
 pub const IUTF8: u32 = 0x4000;
 
-// =============================================================================
 // c_oflag bits (output modes)
 // From: include/uapi/asm-generic/termbits-common.h and termbits.h
-// =============================================================================
 
 /// Perform output processing
 pub const OPOST: u32 = 0x01;
 /// Map NL to CR-NL on output
 pub const ONLCR: u32 = 0x04;
 
-// =============================================================================
 // c_cflag bits (control modes)
 // From: include/uapi/asm-generic/termbits-common.h and termbits.h
-// =============================================================================
 
 /// Baud rate mask
 pub const CBAUD: u32 = 0x100f;
@@ -623,9 +615,7 @@ pub const CMSPAR: u32 = 0x40000000;
 /// Enable RTS/CTS flow control
 pub const CRTSCTS: u32 = 0x80000000;
 
-// =============================================================================
 // Modem control/status lines (include/uapi/asm-generic/termios.h)
-// =============================================================================
 
 /// Data Terminal Ready
 pub const TIOCM_DTR: u32 = 0x002;
@@ -648,10 +638,8 @@ pub const TIOCM_LOOP: u32 = 0x8000;
 /// Modem lines writable via TIOCMBIS/TIOCMBIC/TIOCMSET (Linux tty_tiocmset)
 pub const TIOCM_WRITABLE: u32 = TIOCM_DTR | TIOCM_RTS | TIOCM_OUT1 | TIOCM_OUT2 | TIOCM_LOOP;
 
-// =============================================================================
 // c_lflag bits (local modes)
 // From: include/uapi/asm-generic/termbits.h
-// =============================================================================
 
 /// Enable signal generation (INTR, QUIT, SUSP)
 pub const ISIG: u32 = 0x001;
@@ -679,24 +667,10 @@ pub const IEXTEN: u32 = 0x8000;
 #[cfg(test)]
 pub const EXTPROC: u32 = 0x10000;
 
-// =============================================================================
 // Line disciplines
-// =============================================================================
 
 /// N_TTY - standard terminal line discipline
 pub const N_TTY: u8 = 0;
-
-// =============================================================================
-// tcsetattr actions
-// =============================================================================
-
-// =============================================================================
-// tcflow actions
-// =============================================================================
-
-// =============================================================================
-// tcflush queue selectors
-// =============================================================================
 
 // The user's struct termios, termios2 and termio (asm-generic)
 const _: () = assert!(core::mem::size_of::<Termios>() == 36);

@@ -26,9 +26,7 @@ use super::fs_bridge::{
     mod_get_block_trampoline, mod_sb_data, register_mod_fs, unregister_mod_fs,
 };
 
-// ============================================================================
 // Filesystem registration
-// ============================================================================
 
 /// Register a loadable filesystem module (Linux `register_filesystem`).
 ///
@@ -60,9 +58,7 @@ pub unsafe extern "C" fn hk_unregister_fs(handle: *mut HkFsHandle) -> i32 {
 }
 export_symbol!(hk_unregister_fs);
 
-// ============================================================================
 // Superblock accessors
-// ============================================================================
 
 /// Attach private filesystem data (and its destructor) to `sb`.
 ///
@@ -243,9 +239,7 @@ pub unsafe extern "C" fn hk_sb_flag_word(word: *const u8, len: usize) -> bool {
 }
 export_symbol!(hk_sb_flag_word);
 
-// ============================================================================
 // Inode creation, lifecycle, metadata, and page cache
-// ============================================================================
 
 /// Allocate a new VFS inode on `sb`, returning an owned `*mut HkInode` (null
 /// on ENOMEM, or for an `rdev` that is no user dev_t).
@@ -841,9 +835,7 @@ pub unsafe extern "C" fn hk_inode_block_truncate_page(inode: *const HkInode, fro
 }
 export_symbol!(hk_inode_block_truncate_page);
 
-// ============================================================================
 // Inode cache (icache)
-// ============================================================================
 
 /// Lookup an inode in `sb`'s icache by `(hashval, test_cb)`, returning an owned `*mut HkInode` or null.
 ///
@@ -956,9 +948,7 @@ pub unsafe extern "C" fn hk_icache_rehash(inode: *const HkInode, hashval: u64) {
 }
 export_symbol!(hk_icache_rehash);
 
-// ============================================================================
 // Dentry, directory emit, file & fsync helpers
-// ============================================================================
 
 /// Return `dentry`'s filesystem-private `d_time` stamp.
 ///

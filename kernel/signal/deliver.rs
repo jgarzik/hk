@@ -7,9 +7,7 @@ use crate::task::Task;
 
 use super::*;
 
-// =============================================================================
 // Signal Delivery
-// =============================================================================
 
 /// Dequeue the next deliverable signal of task `t` with its action and
 /// info (Linux get_signal's dequeue): a queued fault first, then the
@@ -239,9 +237,7 @@ pub fn cleanup_ignored(t: &crate::time::posix_timer::PosixTimer) {
     }
 }
 
-// =============================================================================
 // Signal Delivery Entry Point
-// =============================================================================
 
 /// Let the tracer of a traced task see `sig` with `info` before it is
 /// delivered: None if the tracer cancelled it, or if it changed it to

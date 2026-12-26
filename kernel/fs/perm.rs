@@ -17,9 +17,7 @@ use super::file::flags::{AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLO
 use super::io::fget;
 use super::namei::user_path_at;
 
-// =============================================================================
 // access, faccessat, faccessat2 syscalls
-// =============================================================================
 
 // access() mode flags - what permissions to check
 /// Check if file exists
@@ -94,9 +92,7 @@ pub fn sys_faccessat2(
     do_faccessat(dirfd, path_ptr, mode, flags)
 }
 
-// =============================================================================
 // chmod, fchmod, fchmodat, fchmodat2 syscalls
-// =============================================================================
 
 /// Internal helper for fchmodat/fchmodat2
 fn do_fchmodat(dirfd: i32, pathname: UserPtr<u8>, mode: u32, flags: i32) -> KernelResult<()> {
@@ -134,9 +130,7 @@ pub fn sys_fchmod(fd: crate::task::Fd, mode: u32) -> KernelResult<()> {
     dac::chmod(&fd_path(fd)?, (mode & 0o7777) as u16)
 }
 
-// =============================================================================
 // chown, lchown, fchown, fchownat syscalls
-// =============================================================================
 
 /// -1 leaves an id unchanged
 fn id(v: u32) -> Option<u32> {
@@ -176,9 +170,7 @@ pub fn sys_fchown(fd: crate::task::Fd, owner: u32, group: u32) -> KernelResult<(
     dac::chown(&fd_path(fd)?, id(owner), id(group))
 }
 
-// =============================================================================
 // umask syscall
-// =============================================================================
 
 /// sys_umask - set file creation mask; the old one
 pub fn sys_umask(mask: u32) -> KernelResult<u32> {
@@ -191,9 +183,7 @@ pub fn sys_umask(mask: u32) -> KernelResult<u32> {
     }
 }
 
-// =============================================================================
 // Timestamp modification syscalls
-// =============================================================================
 
 /// Special nsec value: set time to current time
 const UTIME_NOW: i64 = 0x3fffffff;

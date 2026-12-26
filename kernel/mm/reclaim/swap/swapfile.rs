@@ -57,9 +57,7 @@ use core::ptr::NonNull;
 /// 512-byte sectors per page
 const SECTORS_PER_PAGE: u64 = (PAGE_SIZE / 512) as u64;
 
-// ============================================================================
 // Swap flags (for swapon syscall)
-// ============================================================================
 
 /// Prefer this swap device (priority set to 32767)
 pub const SWAP_FLAG_PREFER: i32 = 0x8000;
@@ -86,9 +84,7 @@ const SWAP_FLAGS_VALID: i32 = SWAP_FLAG_PRIO_MASK
 /// The device takes new slots (Linux SWP_WRITEOK)
 const SWP_WRITEOK: u32 = 1 << 1;
 
-// ============================================================================
 // Slot counts (Linux swap_map)
-// ============================================================================
 
 /// A swap-cache page stands for the slot (Linux SWAP_HAS_CACHE)
 pub const SWAP_HAS_CACHE: u16 = 0x8000;
@@ -97,9 +93,7 @@ pub const SWAP_HAS_CACHE: u16 = 0x8000;
 /// pages past SWAP_MAP_MAX; hk refuses, see `swap_duplicate`)
 const SWAP_MAP_MAX: u16 = 0x7ffe;
 
-// ============================================================================
 // Swap header (mkswap format)
-// ============================================================================
 
 /// Magic string for swap signature (at offset 4086)
 const SWAP_MAGIC: &[u8; 10] = b"SWAPSPACE2";
@@ -122,9 +116,7 @@ struct SwapHeaderInfo {
     _padding: [u32; 117],
 }
 
-// ============================================================================
 // Global swap state
-// ============================================================================
 
 /// The swap types (Linux swap_info[] under swap_lock)
 pub struct SwapTable {
@@ -225,9 +217,7 @@ fn free_type(t: u8) {
     SWAP_INFO.write().used &= !(1 << t);
 }
 
-// ============================================================================
 // SwapInfo - per-device state
-// ============================================================================
 
 /// Slot counts of a device (under `SwapInfo.map`)
 struct SwapMap {
@@ -540,9 +530,7 @@ impl SwapInfo {
     }
 }
 
-// ============================================================================
 // Swap device lookup
-// ============================================================================
 
 /// Format `/proc/swaps` (Linux mm/swapfile.c swap_show)
 pub fn proc_swaps() -> alloc::vec::Vec<u8> {
@@ -628,9 +616,7 @@ fn mapping_host(inode: InodeRef) -> KernelResult<InodeRef> {
     Ok(b.bd_inode.clone())
 }
 
-// ============================================================================
 // Slot references (Linux swap_duplicate, swap_free, ...)
-// ============================================================================
 
 /// A free slot for a page entering the swap cache, its count
 /// SWAP_HAS_CACHE (Linux folio_alloc_swap): the writable device of
@@ -730,9 +716,7 @@ pub fn free_swap_and_cache(e: SwapEntry) {
     }
 }
 
-// ============================================================================
 // Swap I/O
-// ============================================================================
 
 use crate::mm::alloc::vmstat::{Event, count};
 
@@ -781,9 +765,7 @@ pub fn swap_write_page(entry: SwapEntry, frame_phys: u64) -> KernelResult<()> {
     })
 }
 
-// ============================================================================
 // swapon/swapoff syscalls
-// ============================================================================
 
 /// The path argument of swapon/swapoff
 fn user_path(p: UserPtr<u8>) -> KernelResult<alloc::vec::Vec<u8>> {

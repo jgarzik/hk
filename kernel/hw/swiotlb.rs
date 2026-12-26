@@ -65,9 +65,7 @@ pub const MAX_MAPPING_SIZE: usize = SEGMENT * SLOT - (ALIGN_MASK as usize + 1);
 /// First address a 32-bit device cannot reach
 const DMA32_END: u64 = 1 << 32;
 
-// ============================================================================
 // Pool
-// ============================================================================
 
 /// One slot (Linux struct io_tlb_slot)
 #[derive(Clone, Copy)]
@@ -314,9 +312,7 @@ impl Pool {
     }
 }
 
-// ============================================================================
 // The machine's pool
-// ============================================================================
 
 /// `swiotlb=` (Linux setup_io_tlb_npages)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

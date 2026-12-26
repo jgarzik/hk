@@ -302,9 +302,7 @@ pub fn init_owner(dir: &Inode, mode: InodeMode) -> (Uid, Gid, InodeMode) {
     (fsuid, dir.gid(), mode)
 }
 
-// =============================================================================
 // Attribute changes (setattr_prepare and friends)
-// =============================================================================
 
 /// setattr_should_drop_suidgid: set-id bits a write or truncate by `c`
 /// must clear (SUID always, SGID if group-executable or the caller is

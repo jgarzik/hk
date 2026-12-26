@@ -199,9 +199,7 @@ pub const PRIO_MIN: i32 = -20;
 /// Maximum nice value (lowest priority)
 pub const PRIO_MAX: i32 = 19;
 
-// =============================================================================
 // Linux scheduling policy constants (from include/uapi/linux/sched.h)
-// =============================================================================
 
 /// SCHED_NORMAL: Default CFS (Completely Fair Scheduler) policy
 pub const SCHED_NORMAL: i32 = 0;
@@ -284,9 +282,7 @@ impl ExitState {
     }
 }
 
-// =============================================================================
 // prctl state (PR_SET_NAME, PR_SET_DUMPABLE, etc.)
-// =============================================================================
 
 /// prctl operation codes
 pub mod prctl_ops {
@@ -891,9 +887,7 @@ pub struct TaskInner {
     /// `cred::switch_cred_namespaces`. `None` for kernel threads (the
     /// initial one, always active).
     user_ns: Option<crate::ns::NsActive<crate::ns::UserNamespace>>,
-    // =========================================================================
     // Exit handling (like Linux task_struct exit fields)
-    // =========================================================================
     /// Signal to send to parent on exit (default SIGCHLD, from clone3
     /// exit_signal; -1 for a thread, Linux)
     exit_signal: crate::signal::ExitSignal,
@@ -2197,9 +2191,7 @@ pub fn self_exec_id(t: &Task) -> u64 {
         .map_or(0, |p| p.exec_gen())
 }
 
-// =============================================================================
 // RLIMIT_NPROC (Linux UCOUNT_RLIMIT_NPROC on the real cred's ucounts)
-// =============================================================================
 
 /// `u`'s tasks exceed the caller's RLIMIT_NPROC (Linux
 /// is_rlimit_overlimit)
@@ -2266,17 +2258,13 @@ pub(super) fn flag_nproc_exceeded(new: &Cred) {
     }
 }
 
-// =============================================================================
 // Per-task Thread-Local Storage (TLS) pointer
-// =============================================================================
 //
 // `Task.tls` (Linux thread.fsbase / thread.uw.tp_value): written by the
 // task itself (arch_prctl, the switch-out save) or its creator, read at
 // switch-in.
 
-// =============================================================================
 // Cgroup file descriptor lookup (for CLONE_INTO_CGROUP)
-// =============================================================================
 
 /// The cgroup the caller's CLONE_INTO_CGROUP fd names (Linux
 /// cgroup_get_from_file): EBADF for no file or a file that is not a

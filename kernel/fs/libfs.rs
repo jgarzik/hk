@@ -364,9 +364,7 @@ pub fn simple_release_fs(p: &PinnedFs) {
     drop(last);
 }
 
-// ============================================================================
 // Shared simple pseudo-filesystem file/inode/dentry helpers (tracefs, debugfs)
-// ============================================================================
 
 /// Operations of a kernel-created pseudo-file (shared by `tracefs` and
 /// `debugfs`); `read` and `write` move `*pos` as Linux `->read` / `->write`

@@ -177,9 +177,7 @@ pub static INIT_UTS_NS: LazyLock<Arc<UtsNamespace>> = LazyLock::new(|| {
     ns
 });
 
-// ============================================================================
 // Helper Functions
-// ============================================================================
 
 /// Copy a byte slice into a fixed-size buffer
 ///
@@ -190,9 +188,7 @@ fn copy_str(dest: &mut [u8], src: &[u8]) {
     dest[len..].fill(0);
 }
 
-// ============================================================================
 // Syscall Handlers (Phase 2)
-// ============================================================================
 
 /// uname(buf)
 pub fn sys_uname(buf: UserPtr<NewUtsname>) -> KernelResult<()> {

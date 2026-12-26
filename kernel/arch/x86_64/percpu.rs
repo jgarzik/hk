@@ -249,9 +249,7 @@ pub fn load_user_gs_null() {
     }
 }
 
-// ============================================================================
 // User Thread-Local Storage (FS base register)
-// ============================================================================
 
 /// MSR address for FS base register (user TLS on x86_64)
 pub const MSR_FS_BASE: u32 = 0xC0000100;
@@ -272,9 +270,7 @@ pub fn read_fs_base() -> u64 {
     rdmsr(MSR_FS_BASE)
 }
 
-// ============================================================================
 // arch_prctl operation codes
-// ============================================================================
 
 /// arch_prctl: Set GS base address
 pub const ARCH_SET_GS: i32 = 0x1001;
@@ -289,9 +285,7 @@ pub const ARCH_GET_CPUID: i32 = 0x1011;
 /// arch_prctl: Enable (1) or disable/fault (0) the CPUID instruction
 pub const ARCH_SET_CPUID: i32 = 0x1012;
 
-// ============================================================================
 // Preemption & IRQ depth control
-// ============================================================================
 
 /// Add `$v` (wrapping) to this CPU's u32 field `common.$f` of its `ArchPerCpu`
 /// in one unlocked instruction on the GS base (Linux `raw_cpu_add_4`:
@@ -364,9 +358,7 @@ pub fn irq_regs_exit(old: bool) {
     }
 }
 
-// ============================================================================
 // PerCpuOps trait implementation
-// ============================================================================
 
 impl PerCpuOps for X86_64Arch {
     #[inline]

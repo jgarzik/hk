@@ -166,9 +166,7 @@ impl Arch for Aarch64Arch {
     type TrapFrame = Aarch64TrapFrame;
 }
 
-// ============================================================================
 // CpuOps trait implementation
-// ============================================================================
 
 impl CpuOps for Aarch64Arch {
     #[inline]
@@ -200,9 +198,7 @@ impl CpuOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // HaltOps trait implementation
-// ============================================================================
 
 impl HaltOps for Aarch64Arch {
     fn halt_loop() -> ! {
@@ -232,9 +228,7 @@ fn early_init() {
     // Exception vectors and GIC are initialized later in kmain_aarch64.
 }
 
-// ============================================================================
 // PlatformOps trait implementation (device tree)
-// ============================================================================
 
 impl PlatformOps for Aarch64Arch {
     fn numa_init() -> bool {
@@ -256,9 +250,7 @@ impl PlatformOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // SmpOps trait implementation
-// ============================================================================
 
 impl SmpOps for Aarch64Arch {
     fn smp_init(platform: &PlatformInfo) -> usize {
@@ -270,9 +262,7 @@ impl SmpOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // LocalTimerOps trait implementation
-// ============================================================================
 
 impl LocalTimerOps for Aarch64Arch {
     const TIMER_VECTOR: u8 = 30; // GIC PPI 30 for physical timer
@@ -295,9 +285,7 @@ impl LocalTimerOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // TimekeeperOps trait implementation
-// ============================================================================
 
 /// ARM Generic Timer clock source
 pub struct GenericTimerClockSource {
@@ -337,9 +325,7 @@ impl TimekeeperOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // PowerOps trait implementation
-// ============================================================================
 
 impl PowerOps for Aarch64Arch {
     fn power_init(_info: &PowerInfo) {
@@ -347,9 +333,7 @@ impl PowerOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // ArchBusOps trait implementation
-// ============================================================================
 
 /// DT-discovered PCI MMIO window `[start, end)`, set by `pci_config_init`
 static PCI_MMIO_WINDOW: spin::Once<(u64, u64)> = spin::Once::new();
@@ -434,9 +418,7 @@ impl ArchBusOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // UserModeOps trait implementation
-// ============================================================================
 
 impl UserModeOps for Aarch64Arch {
     unsafe fn jump_to_user(entry: u64, user_stack: u64, kernel_stack: u64, syscall_nr: u64) -> ! {
@@ -478,9 +460,7 @@ impl UserModeOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // ContextOps trait implementation
-// ============================================================================
 
 impl ContextOps for Aarch64Arch {
     type TaskContext = Aarch64TaskContext;
@@ -529,15 +509,11 @@ impl ContextOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // Page table re-export from paging module
-// ============================================================================
 
 pub use paging::Aarch64PageTable;
 
-// ============================================================================
 // SchedArch trait implementation
-// ============================================================================
 
 impl SchedArch for Aarch64Arch {
     type SchedPageTable = Aarch64PageTable;
@@ -548,9 +524,7 @@ impl SchedArch for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // Kernel Init Unification Trait Implementations
-// ============================================================================
 
 impl MemoryLayoutOps for Aarch64Arch {
     fn memblock_init() {

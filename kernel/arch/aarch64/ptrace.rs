@@ -7,9 +7,7 @@ use crate::task::Task;
 use crate::task::ptrace::with_stopped_regs;
 use crate::util::error::KernelResult;
 
-// =============================================================================
 // User register structure (matches Linux struct user_pt_regs)
-// =============================================================================
 
 /// aarch64 user_pt_regs (matches Linux layout)
 ///
@@ -38,9 +36,7 @@ crate::pod!(UserPtRegs {
 /// The register block PTRACE_GETREGS / PTRACE_SETREGS copy
 pub type UserRegs = UserPtRegs;
 
-// =============================================================================
 // Register access functions
-// =============================================================================
 
 /// All general-purpose registers of tracee `t`, from its pt_regs, held
 /// in its ptrace stop ([`with_stopped_regs`]; ESRCH otherwise)
@@ -77,9 +73,7 @@ fn sanitize_pstate(pstate: u64) -> u64 {
     (pstate & NZCV_MASK) | EL0_MODE
 }
 
-// =============================================================================
 // Single-step support (Linux arch/arm64/kernel/debug-monitors.c)
-// =============================================================================
 
 /// SPSR/PSTATE Software Step bit (Linux DBG_SPSR_SS): with MDSCR_EL1.SS
 /// set, an ERET with it set runs one instruction (active-not-pending),

@@ -23,9 +23,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 
-// =============================================================================
 // Uid / Gid newtypes
-// =============================================================================
 
 /// User ID newtype (Linux `kuid_t`).
 ///
@@ -137,9 +135,7 @@ impl fmt::Display for Gid {
     }
 }
 
-// =============================================================================
 // Cred, CredRcu, GroupInfo
-// =============================================================================
 
 /// Task credentials (Linux-compatible model)
 ///
@@ -339,9 +335,7 @@ impl Default for Cred {
     }
 }
 
-// =============================================================================
 // Linux-style prepare_creds / edit / commit_creds builder
-// =============================================================================
 
 /// Uniquely-owned mutable credential draft returned by [`prepare_creds`].
 ///
@@ -480,9 +474,7 @@ pub fn switch_cred_namespaces(t: &Task, new: &Arc<crate::ns::UserNamespace>) {
     drop(old);
 }
 
-// =============================================================================
 // Deduplicated UID/GID transition helpers (pure, unit-testable)
-// =============================================================================
 
 /// Apply selective `(ruid, euid, suid)` updates to `new` (with `fsuid`
 /// following `euid`) and run the Linux `cap_fix_setuid` transition.
@@ -740,9 +732,7 @@ pub fn transition_setfsgid(
     true
 }
 
-// =============================================================================
 // Capability syscalls (capget, capset)
-// =============================================================================
 
 /// Legacy 32-bit capability version
 pub const _LINUX_CAPABILITY_VERSION_1: u32 = 0x19980330;

@@ -25,9 +25,7 @@ mod syscall;
 pub use filter::SeccompFilter;
 pub use syscall::{prctl_get_seccomp, prctl_set_seccomp, sys_seccomp};
 
-// =============================================================================
 // Seccomp Modes (matches Linux uapi/linux/seccomp.h)
-// =============================================================================
 
 /// Seccomp is disabled
 pub const SECCOMP_MODE_DISABLED: u8 = 0;
@@ -36,9 +34,7 @@ pub const SECCOMP_MODE_STRICT: u8 = 1;
 /// Filter mode: BPF program decides
 pub const SECCOMP_MODE_FILTER: u8 = 2;
 
-// =============================================================================
 // Seccomp Operations (for seccomp syscall)
-// =============================================================================
 
 /// Set STRICT mode
 pub const SECCOMP_SET_MODE_STRICT: u32 = 0;
@@ -49,9 +45,7 @@ pub const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
 /// Get notification sizes
 pub const SECCOMP_GET_NOTIF_SIZES: u32 = 3;
 
-// =============================================================================
 // Seccomp Filter Flags
-// =============================================================================
 
 /// Sync new filter across all threads
 pub const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1 << 0;
@@ -62,12 +56,9 @@ pub const SECCOMP_FILTER_FLAG_SPEC_ALLOW: u32 = 1 << 2;
 /// TSYNC returns error count
 pub const SECCOMP_FILTER_FLAG_TSYNC_ESRCH: u32 = 1 << 4;
 
-// =============================================================================
 // Seccomp Return Actions
-//
 // The upper 16 bits are the action, lower 16 bits are data.
 // Actions are ordered from most to least restrictive.
-// =============================================================================
 
 /// Kill the entire process immediately
 pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
@@ -91,9 +82,7 @@ pub const SECCOMP_RET_ACTION_FULL: u32 = 0xffff_0000;
 /// Mask for data field (lower 16 bits)
 pub const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
 
-// =============================================================================
 // seccomp_data - The context passed to BPF filters
-// =============================================================================
 
 /// Data passed to seccomp BPF filters
 ///
@@ -123,9 +112,7 @@ impl SeccompData {
     pub const SIZE: usize = core::mem::size_of::<Self>();
 }
 
-// =============================================================================
 // Architecture identifiers (AUDIT_ARCH_*)
-// =============================================================================
 
 /// x86_64 architecture
 #[cfg_attr(
@@ -143,16 +130,12 @@ pub fn current_audit_arch() -> u32 {
     crate::arch::uapi::AUDIT_ARCH
 }
 
-// =============================================================================
 // Maximum errno value that can be returned via SECCOMP_RET_ERRNO
-// =============================================================================
 
 /// Maximum errno value (Linux uses 4095)
 pub const MAX_ERRNO: u32 = 4095;
 
-// =============================================================================
 // Task Exit Cleanup
-// =============================================================================
 
 /// Clean up task `t`'s seccomp state when it exits
 ///

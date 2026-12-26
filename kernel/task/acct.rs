@@ -33,9 +33,7 @@ use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 use crate::util::pod::IntoBytes;
 
-// =============================================================================
 // Accounting Flags
-// =============================================================================
 
 /// Process forked but didn't exec
 pub const AFORK: u8 = 0x01;
@@ -49,9 +47,7 @@ pub const AXSIG: u8 = 0x10;
 /// Accounting version
 pub const ACCT_VERSION: u8 = 3;
 
-// =============================================================================
 // Accounting Record Structure (Linux ABI - acct_v3)
-// =============================================================================
 
 /// Linux acct_v3 structure (64 bytes, every field naturally aligned)
 #[repr(C)]
@@ -125,9 +121,7 @@ crate::pod!(AcctV3 {
     ac_comm,
 });
 
-// =============================================================================
 // comp_t Encoding
-// =============================================================================
 
 /// AHZ: the accounting clock (Linux acct v3: USER_HZ)
 const AHZ: u64 = 100;
@@ -176,9 +170,7 @@ fn encode_float(mut value: u64) -> u32 {
     ((value >> 40) as u32 & 0x7f_ffff) | (exp << 23)
 }
 
-// =============================================================================
 // Accounting State
-// =============================================================================
 
 /// A pid namespace's accounting file (Linux pid_namespace->bacct,
 /// acct->file). A leaf spin lock, thread context only: users clone the
@@ -231,9 +223,7 @@ pub fn exit_ns(ns: &PidNamespace) {
     }
 }
 
-// =============================================================================
 // Syscall Implementation
-// =============================================================================
 
 /// sys_acct(filename) - enable/disable process accounting
 ///
@@ -291,9 +281,7 @@ fn open_acct_file(path: &[u8]) -> KernelResult<FileRef> {
     )
 }
 
-// =============================================================================
 // Process Exit Hook
-// =============================================================================
 
 /// Write the accounting record of the calling, exiting process
 ///

@@ -35,9 +35,7 @@ use crate::task::tasklist::{TaskRef, task_ref};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
-// =============================================================================
 // Poll Event Masks (from include/uapi/asm-generic/poll.h)
-// =============================================================================
 
 /// Data available for reading
 pub const POLLIN: u16 = 0x0001;
@@ -64,9 +62,7 @@ pub const POLLMSG: u16 = 0x0400;
 /// Linux extension: peer closed connection
 pub const POLLRDHUP: u16 = 0x2000;
 
-// =============================================================================
 // User-Space Structures (Linux ABI)
-// =============================================================================
 
 /// User-space pollfd structure (exact Linux layout)
 #[repr(C)]
@@ -85,9 +81,7 @@ crate::pod!(PollFd {
     revents
 });
 
-// =============================================================================
 // Consumer-Agnostic Poll Registration (PollConsumer + PollReg + PollQueue)
-// =============================================================================
 
 /// Action returned by [`PollConsumer::wake`] under the wait queue lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,9 +266,7 @@ pub trait PollQueue {
     fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner);
 }
 
-// =============================================================================
 // Poll Context (Per-Syscall State for poll/select)
-// =============================================================================
 
 /// [`PollConsumer`] that wakes a polling task (used by [`PollContext`]).
 struct TaskWaker(Option<TaskRef>);
@@ -366,9 +358,7 @@ impl PollQueue for PollContext {
     }
 }
 
-// =============================================================================
 // Poll Table (Passed to file->poll())
-// =============================================================================
 
 /// Poll table passed to `FileOps::poll`.
 ///
@@ -448,9 +438,7 @@ impl<'a> PollTable<'a> {
     }
 }
 
-// =============================================================================
 // Helper Functions
-// =============================================================================
 
 /// Convert poll events to select category
 ///
@@ -464,18 +452,12 @@ pub fn poll_to_select(events: u16) -> (bool, bool, bool) {
     (readable, writable, exceptional)
 }
 
-// =============================================================================
 // Default Poll Mask
-// =============================================================================
 
 /// Default poll mask for regular files
 ///
 /// Regular files are always readable and writable.
 pub const DEFAULT_POLLMASK: u16 = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
-
-// =============================================================================
-// Host Unit Tests
-// =============================================================================
 
 #[cfg(test)]
 mod tests {

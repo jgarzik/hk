@@ -43,9 +43,7 @@ use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 use crate::util::pod::IntoBytes;
 
-// =============================================================================
 // Fanotify Init Flags (Linux ABI)
-// =============================================================================
 
 /// Close-on-exec for fanotify fd
 pub const FAN_CLOEXEC: u32 = 0x00000001;
@@ -95,9 +93,7 @@ const FAN_INIT_VALID: u32 = FAN_CLOEXEC
     | FAN_REPORT_TARGET_FID
     | FAN_REPORT_PIDFD;
 
-// =============================================================================
 // Fanotify Mark Flags (Linux ABI)
-// =============================================================================
 
 /// Add mask to mark
 pub const FAN_MARK_ADD: u32 = 0x00000001;
@@ -122,16 +118,12 @@ pub const FAN_MARK_EVICTABLE: u32 = 0x00000200;
 /// Ignore mark (newer form)
 pub const FAN_MARK_IGNORE: u32 = 0x00000400;
 
-// =============================================================================
 // Fanotify Event Masks (Linux ABI)
-// =============================================================================
 
 /// Event queue overflowed
 pub const FAN_Q_OVERFLOW: u64 = 0x00004000;
 
-// =============================================================================
 // Fanotify Event Metadata (Linux ABI)
-// =============================================================================
 
 /// fanotify_event_metadata - Linux ABI
 #[repr(C)]
@@ -169,16 +161,12 @@ pub const FANOTIFY_METADATA_VERSION: u8 = 3;
 /// Size of metadata structure
 pub const FANOTIFY_METADATA_SIZE: usize = core::mem::size_of::<FanotifyEventMetadata>();
 
-// =============================================================================
 // Maximum queued events
-// =============================================================================
 
 /// Maximum queued events per instance (default)
 const FANOTIFY_MAX_QUEUED_EVENTS: usize = 16384;
 
-// =============================================================================
 // Fanotify Mark
-// =============================================================================
 
 /// A fanotify mark on an inode, mount, or filesystem
 struct FanotifyMark {
@@ -197,9 +185,7 @@ impl FanotifyMark {
     }
 }
 
-// =============================================================================
 // Fanotify Event
-// =============================================================================
 
 /// A queued fanotify event
 #[derive(Clone, Copy)]
@@ -223,9 +209,7 @@ static OVERFLOW_EVENT: FanotifyEvent = FanotifyEvent {
     pid: 0,
 };
 
-// =============================================================================
 // Fanotify Instance
-// =============================================================================
 
 /// A group's marks (Linux: the marks a group holds, under
 /// group->mark_mutex)
@@ -383,9 +367,7 @@ impl Fanotify {
     }
 }
 
-// =============================================================================
 // File Operations
-// =============================================================================
 
 /// File operations for fanotify
 pub struct FanotifyFileOps;
@@ -433,9 +415,7 @@ impl FileOps for FanotifyFileOps {
     }
 }
 
-// =============================================================================
 // Syscall Interface
-// =============================================================================
 
 /// Create a new fanotify instance
 pub fn create_fanotify(init_flags: u32) -> Result<FileRef, KernelError> {
@@ -463,9 +443,7 @@ pub fn get_fanotify(file: &File) -> Option<Arc<Fanotify>> {
     file.private_arc::<Fanotify>()
 }
 
-// =============================================================================
 // Syscall Handlers
-// =============================================================================
 
 /// sys_fanotify_init(flags, event_f_flags) - create fanotify instance
 pub fn sys_fanotify_init(init_flags: u32, event_f_flags: u32) -> KernelResult<crate::task::Fd> {

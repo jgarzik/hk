@@ -19,9 +19,7 @@ fn current_time_secs() -> i64 {
     crate::time::TIMEKEEPER.current_time().sec
 }
 
-// ============================================================================
 // ID Allocation Constants
-// ============================================================================
 
 /// Maximum index value (15 bits for 32k entries)
 const IPCMNI: u32 = 32768;
@@ -32,9 +30,7 @@ const IPCMNI_SEQ_SHIFT: u32 = 16;
 /// Maximum sequence value
 const IPCMNI_SEQ_MAX: u32 = 0x8000;
 
-// ============================================================================
 // IPC Permission Structure (kernel-internal)
-// ============================================================================
 
 /// Mutable fields of KernIpcPerm, inside its lock (Linux: ipcperms() is
 /// called with the object lock held)
@@ -173,9 +169,7 @@ pub enum StatKind {
     IndexAny,
 }
 
-// ============================================================================
 // IPC Object Trait
-// ============================================================================
 
 /// Trait for all IPC objects (shm segments, sem arrays, msg queues)
 pub trait IpcObject: Send + Sync {
@@ -186,9 +180,7 @@ pub trait IpcObject: Send + Sync {
     fn destroy(&self);
 }
 
-// ============================================================================
 // IPC IDs Table
-// ============================================================================
 
 /// Inner state of IPC IDs table (protected by SpinRwLock)
 pub struct IpcIdsInner<T> {
@@ -553,9 +545,7 @@ impl<T: IpcObject> IpcIds<T> {
     }
 }
 
-// ============================================================================
 // Permission Checking
-// ============================================================================
 
 /// Permission flags for ipc_checkperm
 pub const IPC_PERM_READ: u16 = 0o444;

@@ -84,9 +84,7 @@ fn line(out: &mut KVec<u8>, args: core::fmt::Arguments<'_>) -> Result<(), Kernel
     Ok(())
 }
 
-// ============================================================================
 // The line of /proc/<pid>/maps
-// ============================================================================
 
 /// What a maps line says before the name (Linux show_vma_header_prefix)
 struct Header {
@@ -159,9 +157,7 @@ fn show_map_vma(out: &mut KVec<u8>, map: &VmaMap, v: &Vma) -> Result<(), KernelE
     .show(out, &name)
 }
 
-// ============================================================================
 // Page counts
-// ============================================================================
 
 /// Fractional bits of the proportional sizes (Linux PSS_SHIFT)
 const PSS_SHIFT: u32 = 12;

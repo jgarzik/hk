@@ -46,9 +46,7 @@ use alloc::sync::Arc;
 
 use crate::task::{Pid, Tid};
 
-// =============================================================================
 // Signal Set
-// =============================================================================
 
 /// 64-bit signal set (signals 1-64, bit 0 is signal 1)
 ///
@@ -149,9 +147,7 @@ impl SigSet {
 /// Signals that cannot be caught, blocked, or ignored
 pub const UNMASKABLE_SIGNALS: SigSet = SigSet(SIGKILL.bit() | SIGSTOP.bit());
 
-// =============================================================================
 // Signal Action Flags (SA_*)
-// =============================================================================
 
 /// Signal action flags
 pub mod sa_flags {
@@ -169,9 +165,7 @@ pub mod sa_flags {
     pub const SA_RESTORER: u64 = 0x04000000;
 }
 
-// =============================================================================
 // Signal information (siginfo)
-// =============================================================================
 
 pub use siginfo::{SigFields, SigInfo, UserSigInfo, si_code};
 
@@ -239,9 +233,7 @@ pub fn segv_code(addr: u64) -> i32 {
     }
 }
 
-// =============================================================================
 // Signal Handler
-// =============================================================================
 
 /// Special handler value: default action
 pub const SIG_DFL: u64 = 0;
@@ -280,9 +272,7 @@ impl From<SigHandler> for u64 {
     }
 }
 
-// =============================================================================
 // Signal Action
-// =============================================================================
 
 /// Signal action (kernel-internal representation)
 ///
@@ -338,9 +328,7 @@ impl Default for SigAction {
     }
 }
 
-// =============================================================================
 // Shared Signal Handlers (SigHand)
-// =============================================================================
 
 /// Shared signal handlers (for CLONE_SIGHAND)
 ///
@@ -506,13 +494,7 @@ impl SigHand {
     }
 }
 
-// =============================================================================
-// Per-Task Signal State
-// =============================================================================
-
-// =============================================================================
 // Signal Alternate Stack (sigaltstack)
-// =============================================================================
 
 /// Signal stack flags
 pub mod ss_flags {
@@ -969,16 +951,12 @@ impl TaskSignalState {
     }
 }
 
-// =============================================================================
 // Task signal accessors - uses Task struct fields directly via TASKLIST
-// =============================================================================
 
 use crate::task::Task;
 use crate::task::tasklist::TASKLIST;
 
-// =============================================================================
 // Task Signal APIs
-// =============================================================================
 
 /// Initialize signal handlers and `SignalStruct` for a freshly created
 /// process (boot init PID 1 or a kernel usermode helper) under an existing
@@ -1431,9 +1409,7 @@ pub fn install_fork_signal(
     }
 }
 
-// =============================================================================
 // Signal Sending
-// =============================================================================
 
 /// What an exec does to the caller's signals (Linux begin_new_exec):
 /// a handler table shared with another process (CLONE_SIGHAND) is

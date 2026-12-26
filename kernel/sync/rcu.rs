@@ -645,9 +645,7 @@ impl<T> RcuPtr<T> {
     }
 }
 
-// ============================================================================
 // Callbacks (Linux call_rcu, kfree_rcu, rcu_do_batch, rcu_barrier)
-// ============================================================================
 
 /// A callback's place on a CPU's callback list (Linux struct rcu_head),
 /// embedded in the object it releases ([`HasRcuHead`]). Queued at most

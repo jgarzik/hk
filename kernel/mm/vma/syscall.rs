@@ -580,9 +580,7 @@ fn is_heap(v: &Vma) -> bool {
     v.file().is_none() && v.shm().is_none() && v.is_private() && v.mempolicy().is_none()
 }
 
-// ============================================================================
 // mlock syscalls
-// ============================================================================
 
 /// Check if the current task can perform mlock operations.
 ///
@@ -1000,9 +998,7 @@ pub fn sys_munlockall() -> KernelResult<()> {
     Ok(())
 }
 
-// ============================================================================
 // mprotect syscall
-// ============================================================================
 
 /// mprotect syscall - Change protection of memory region (Linux
 /// do_mprotect_pkey)
@@ -1215,9 +1211,7 @@ fn mprotect_fixup(
     Ok((s, e))
 }
 
-// ============================================================================
 // msync syscall
-// ============================================================================
 
 /// msync syscall - Synchronize a file with a memory map (Linux
 /// mm/msync.c)
@@ -1292,9 +1286,7 @@ fn msync_vmas(mm: &crate::mm::Mm, mut start: u64, end: u64, flags: i32) -> Resul
     }
 }
 
-// ============================================================================
 // mremap syscall
-// ============================================================================
 
 /// mremap syscall - Remap a virtual memory region
 ///
@@ -1649,9 +1641,7 @@ fn move_mapping(
     Ok(())
 }
 
-// ============================================================================
 // mincore syscall
-// ============================================================================
 
 /// mincore syscall - Determine whether pages are resident in memory
 /// (Linux mm/mincore.c)

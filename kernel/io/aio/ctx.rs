@@ -227,10 +227,8 @@ impl Kioctx {
         }
     }
 
-    // ------------------------------------------------------------------
     // Event slots (Linux get_reqs_available, put_reqs_available,
     // refill_reqs_available)
-    // ------------------------------------------------------------------
 
     fn try_take(&self) -> bool {
         self.avail
@@ -277,9 +275,7 @@ impl Kioctx {
         self.avail.fetch_add(n, Ordering::AcqRel);
     }
 
-    // ------------------------------------------------------------------
     // Completion (Linux aio_complete): any context
-    // ------------------------------------------------------------------
 
     /// Post `ev` to the ring, signal `eventfd`, wake the io_getevents
     /// sleepers waiting for no more events than the ring now holds. Any
@@ -340,9 +336,7 @@ impl Kioctx {
         }
     }
 
-    // ------------------------------------------------------------------
     // Requests alive and cancellable
-    // ------------------------------------------------------------------
 
     /// A request is made (by a syscall holding a use: never after the
     /// end's wait for the users, so never past its count of `reqs`)
@@ -393,9 +387,7 @@ impl Kioctx {
         }
     }
 
-    // ------------------------------------------------------------------
     // The end (Linux kill_ioctx and the waits of io_destroy/exit_aio)
-    // ------------------------------------------------------------------
 
     /// Mark it dead (EINVAL if it was) and wake its sleepers; true if
     /// this call did
@@ -433,9 +425,7 @@ impl Kioctx {
         }
     }
 
-    // ------------------------------------------------------------------
     // Reading events (Linux aio_read_events_ring, read_events)
-    // ------------------------------------------------------------------
 
     /// Events in the ring now, as far as user space's head says
     fn ready(&self) -> u32 {

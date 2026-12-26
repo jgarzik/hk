@@ -28,9 +28,7 @@ use crate::printkln;
 use crate::util::error::KernelError;
 use crate::util::kalloc::box_nofail;
 
-// ============================================================================
 // PCI BAR Allocator (for platforms without firmware BAR assignment)
-// ============================================================================
 
 /// Cross-platform BAR address allocator
 ///
@@ -200,9 +198,7 @@ pub mod command {
     pub const INTERRUPT_DISABLE: u16 = 1 << 10;
 }
 
-// ============================================================================
 // PCI Configuration Space Access Abstraction
-// ============================================================================
 
 /// Trait for PCI configuration space access
 ///
@@ -324,9 +320,7 @@ impl PciConfigAccess for EcamConfigAccess {
     }
 }
 
-// ============================================================================
 // Global PCI Config Accessor
-// ============================================================================
 
 /// Global PCI config access mechanism
 static PCI_CONFIG: Once<&'static dyn PciConfigAccess> = Once::new();
@@ -369,9 +363,7 @@ fn config() -> &'static dyn PciConfigAccess {
         .expect("PCI config access not initialized - call init_config() or init_ecam() first")
 }
 
-// ============================================================================
 // Legacy PCI Config Functions (now use trait)
-// ============================================================================
 
 /// Read 32-bit value from PCI configuration space
 pub fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {

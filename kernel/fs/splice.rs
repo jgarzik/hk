@@ -30,9 +30,7 @@ use crate::uaccess::{UserPtr, copy_from_user};
 use crate::util::error::KernelResult;
 use crate::util::kalloc::try_arc;
 
-// =============================================================================
 // Splice flags (from include/linux/splice.h)
-// =============================================================================
 
 /// Move pages instead of copying (hint, may not always be honored)
 pub const SPLICE_F_MOVE: u32 = 0x01;
@@ -49,9 +47,7 @@ pub const SPLICE_F_GIFT: u32 = 0x08;
 /// Every splice flag (Linux SPLICE_F_ALL)
 const SPLICE_F_ALL: u32 = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT;
 
-// =============================================================================
 // Splice operations on pipe
-// =============================================================================
 
 /// Link pipe buffers for tee() operation
 ///
@@ -118,9 +114,7 @@ pub fn link_pipe(src: &Pipe, dst: &Pipe, len: usize, _flags: u32) -> Result<usiz
     Ok(copied)
 }
 
-// =============================================================================
 // Helper: Extract pipe from file if it's a pipe
-// =============================================================================
 
 /// The pipe behind `file`, a pipe end or a FIFO (Linux get_pipe_info);
 /// callers check the file's direction on the same `File` they looked up
@@ -166,9 +160,7 @@ fn write_back_offset(
     Ok(n)
 }
 
-// =============================================================================
 // Splice syscall implementations
-// =============================================================================
 
 /// sys_splice - move data between file and pipe
 ///
@@ -780,9 +772,7 @@ fn do_sendfile_to_file(
     Ok(transferred)
 }
 
-// =============================================================================
 // copy_file_range syscall
-// =============================================================================
 
 /// sys_copy_file_range - copy a range between two regular files in the
 /// kernel (Linux fs/read_write.c copy_file_range, vfs_copy_file_range)

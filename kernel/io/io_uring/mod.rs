@@ -1030,9 +1030,7 @@ impl Drop for IoRing {
     }
 }
 
-// ============================================================================
 // The io_uring file
-// ============================================================================
 
 /// File operations of an io_uring fd (Linux io_uring_fops)
 pub struct IoUringFileOps;
@@ -1131,9 +1129,7 @@ pub fn is_uring(f: &File) -> bool {
     f.f_op.as_any().is::<IoUringFileOps>()
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
 /// The SQ and CQ sizes for `entries` and `p` (Linux io_uring_fill_params)
 fn ring_sizes(entries: u32, p: &IoUringParams) -> KernelResult<(u32, u32)> {
@@ -1267,10 +1263,6 @@ pub fn sys_io_uring_register(fd: u32, opcode: u32, arg: u64, nr_args: u32) -> Ke
         _ => Err(KernelError::InvalidArgument),
     }
 }
-
-// ============================================================================
-// Host Unit Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

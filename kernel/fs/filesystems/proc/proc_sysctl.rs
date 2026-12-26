@@ -357,9 +357,7 @@ pub(super) fn compare(c: &Dentry, stored: &[u8], name: &[u8]) -> bool {
     net.is_none_or(|id| id == current_net_id())
 }
 
-// ============================================================================
 // Sysctl InodeOps and FileOps
-// ============================================================================
 
 /// Inode operations for `/proc/sys/net` directories.
 pub(super) struct SysctlDirIops;

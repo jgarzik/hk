@@ -34,9 +34,7 @@ use self::codes::{
     KEY_MAX, LED_CNT, MSC_CNT, REL_CNT, REP_DELAY, REP_PERIOD, SND_CNT, SW_CNT, SYN_REPORT,
 };
 
-// =============================================================================
 // Fixed-size u64-word bitset (Linux `unsigned long[]` bitmaps, zero alloc)
-// =============================================================================
 
 /// Fixed-size bitmap matching Linux `BITS_TO_LONGS` 64-bit little-endian layout.
 #[derive(Clone, Copy)]
@@ -632,9 +630,7 @@ pub fn input_inject_event(handle: &InputHandle, type_: u16, code: u16, value: i3
     apply_repeat_timer(dev, arm_delay_ms, stop_timer);
 }
 
-// =============================================================================
 // Handle registration, open/close, and grab
-// =============================================================================
 
 /// Attach `handle` to its `InputDev` (Linux `input_register_handle`).
 pub fn input_register_handle(handle: &Arc<InputHandle>) -> Result<(), KernelError> {
@@ -748,9 +744,7 @@ pub fn input_release_device(handle: &Arc<InputHandle>) {
     drop(old);
 }
 
-// =============================================================================
 // Global registry & `/sys/class/input`
-// =============================================================================
 
 /// Write a `u16` as 4 uppercase hex digits without `core::fmt::Arguments` stack overhead.
 fn push_hex4_upper(s: &mut String, v: u16) {

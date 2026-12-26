@@ -18,9 +18,7 @@ use super::switch::{VT_EVENT_RESIZE, vt_event_post};
 use super::vc::VcState;
 use super::{CONSOLE_SEM, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, vt_tty_ptr};
 
-// =============================================================================
 // Linux uapi constants & structs (include/uapi/linux/kd.h)
-// =============================================================================
 
 pub const KD_FONT_OP_SET: u32 = 0;
 pub const KD_FONT_OP_GET: u32 = 1;
@@ -89,9 +87,7 @@ pub struct FontSetResult {
     pub new_size: Option<(usize, usize)>,
 }
 
-// =============================================================================
 // Colormap (`GIO_CMAP` / `PIO_CMAP`)
-// =============================================================================
 
 /// Read the global 16-color VGA palette (48 RGB bytes, Linux `con_get_cmap`).
 pub fn con_get_cmap(arg: u64) -> Result<(), KernelError> {
@@ -135,9 +131,7 @@ pub fn con_set_cmap(arg: u64, perm: bool) -> Result<(), KernelError> {
     Ok(())
 }
 
-// =============================================================================
 // Screen maps (`GIO_SCRNMAP` / `PIO_SCRNMAP` / `GIO_UNISCRNMAP` / `PIO_UNISCRNMAP`)
-// =============================================================================
 
 pub fn con_get_scrnmap(arg: u64) -> Result<(), KernelError> {
     let fg = FG_CONSOLE.load(Ordering::Acquire);
@@ -204,9 +198,7 @@ pub fn con_set_uniscrnmap(arg: u64, perm: bool) -> Result<(), KernelError> {
     Ok(())
 }
 
-// =============================================================================
 // Unicode-to-font maps (`GIO_UNIMAP` / `PIO_UNIMAP` / `PIO_UNIMAPCLR`)
-// =============================================================================
 
 type SharedUnimap = alloc::sync::Arc<Vec<(u16, u16)>>;
 
@@ -392,9 +384,7 @@ pub fn con_get_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
     Ok(())
 }
 
-// =============================================================================
 // Font operations (`KDFONTOP`)
-// =============================================================================
 
 pub fn con_font_op(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelError> {
     let mut op: ConsoleFontOp = get_user(arg)?;

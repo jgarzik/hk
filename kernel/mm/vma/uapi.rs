@@ -6,12 +6,10 @@
 //! (or [`super::MmapFlags`]) at entry points. Never store raw `MAP_*` or
 //! `PROT_*` values directly on [`super::Vma`].
 
-// ============================================================================
 // Protection flags (Linux PROT_*)
 /// No access (`PROT_NONE`)
 #[cfg(test)]
 pub const PROT_NONE: u32 = 0;
-// ============================================================================
 
 /// Pages may be read
 pub const PROT_READ: u32 = 1;
@@ -26,9 +24,7 @@ pub const PROT_GROWSDOWN: u32 = 0x0100_0000;
 /// `mprotect`: extend change to end of a `GROWSUP` VMA (always `EINVAL` on x86-64/aarch64)
 pub const PROT_GROWSUP: u32 = 0x0200_0000;
 
-// ============================================================================
 // Map flags (Linux MAP_*)
-// ============================================================================
 
 pub const MAP_SHARED: u32 = 0x01;
 pub const MAP_PRIVATE: u32 = 0x02;
@@ -76,9 +72,7 @@ pub const LEGACY_MAP_MASK: u32 = MAP_SHARED_VALIDATE
     | MAP_HUGETLB
     | MAP_FIXED_NOREPLACE;
 
-// ============================================================================
 // msync flags (Linux MS_*)
-// ============================================================================
 
 /// Schedule write without waiting (no-op in modern Linux)
 pub const MS_ASYNC: i32 = 1;
@@ -87,9 +81,7 @@ pub const MS_INVALIDATE: i32 = 2;
 /// Synchronously write dirty pages to disk
 pub const MS_SYNC: i32 = 4;
 
-// ============================================================================
 // madvise flags (Linux MADV_*)
-// ============================================================================
 
 /// No special treatment (default)
 pub const MADV_NORMAL: i32 = 0;
@@ -126,9 +118,7 @@ pub const MADV_COLD: i32 = 20;
 /// Reclaim pages (proactive memory reclaim hint)
 pub const MADV_PAGEOUT: i32 = 21;
 
-// ============================================================================
 // mremap flags (Linux MREMAP_*)
-// ============================================================================
 
 /// Allow kernel to move mapping if it cannot resize in place
 pub const MREMAP_MAYMOVE: u32 = 1;
@@ -137,9 +127,7 @@ pub const MREMAP_FIXED: u32 = 2;
 /// Keep original mapping after move (requires `old_len == new_len` and `MREMAP_MAYMOVE`)
 pub const MREMAP_DONTUNMAP: u32 = 4;
 
-// ============================================================================
 // mlock / mlockall flags (Linux MLOCK_* / MCL_*)
-// ============================================================================
 
 /// `mlock2`: lock pages in range after they are faulted in (deferred locking)
 pub const MLOCK_ONFAULT: i32 = 0x01;

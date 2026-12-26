@@ -31,9 +31,7 @@ use super::{
     task_nsproxy,
 };
 
-// ============================================================================
 // PidEntry Table Model (Linux `fs/proc/base.c`: `struct pid_entry`)
-// ============================================================================
 
 /// Operations for a regular file in `/proc/<pid>/` or `/proc/<pid>/task/<tid>/`.
 pub trait PidFileOps: Send + Sync {
@@ -126,9 +124,7 @@ impl PidEntry {
     }
 }
 
-// ============================================================================
 // Concrete PidFileOps and PidLinkOps Implementations
-// ============================================================================
 
 /// World-readable generated per-process file (`fn(&TaskRef) -> Vec<u8>`).
 struct PidPubOps(fn(&TaskRef) -> Vec<u8>);
@@ -451,9 +447,7 @@ static EXE_LINK_OPS: ExeLinkOps = ExeLinkOps;
 static CWD_LINK_OPS: CwdLinkOps = CwdLinkOps;
 static ROOT_LINK_OPS: RootLinkOps = RootLinkOps;
 
-// ============================================================================
 // Static `TGID_BASE_STUFF` and `TID_BASE_STUFF` Tables
-// ============================================================================
 
 /// Helper macro defining the entries shared by both `/proc/<pid>` and
 /// `/proc/<pid>/task/<tid>`, with optional TGID-only entries spliced in.
@@ -672,9 +666,7 @@ pub fn emit_table_entries(table: &'static [PidEntry], tid: Pid, ctx: &mut DirCon
     true
 }
 
-// ============================================================================
 // `/proc/<pid>` and `/proc/<pid>/task/<tid>` Directory Ops
-// ============================================================================
 
 /// Create a `/proc/<pid>` directory inode backed by [`TGID_BASE_STUFF`].
 pub(super) fn create_pid_dir_inode(
@@ -866,9 +858,7 @@ impl FileOps for PidBaseFops {
 
 static PID_BASE_FOPS: PidBaseFops = PidBaseFops;
 
-// ============================================================================
 // Per-PID Regular File and Symlink Ops (Dispatched via `&'static PidEntry`)
-// ============================================================================
 
 fn pid_file_entry(inode: &Inode) -> Result<(&ProcPid, &'static dyn PidFileOps), KernelError> {
     match inode.data::<ProcfsInodeData>() {
@@ -1006,9 +996,7 @@ impl InodeOps for PidLinkIops {
 
 static PID_LINK_IOPS: PidLinkIops = PidLinkIops;
 
-// ============================================================================
 // `/proc/<pid>/ns` and `/proc/<pid>/ns/<type>`
-// ============================================================================
 
 struct PidNsDirIops;
 
@@ -1129,9 +1117,7 @@ impl InodeOps for PidNsLinkIops {
 
 static PID_NS_LINK_IOPS: PidNsLinkIops = PidNsLinkIops;
 
-// ============================================================================
 // `/proc/<pid>/fd` and `/proc/<pid>/fd/<n>`
-// ============================================================================
 
 /// Linux `proc_fd_permission`: generic DAC check, else a thread of the same
 /// thread group may still search `fd/` even when non-dumpable (owned by root).
@@ -1273,9 +1259,7 @@ impl InodeOps for PidFdLinkIops {
 
 static PID_FD_LINK_IOPS: PidFdLinkIops = PidFdLinkIops;
 
-// ============================================================================
 // `/proc/<pid>/fdinfo` and `/proc/<pid>/fdinfo/<n>`
-// ============================================================================
 
 /// Linux `proc_fdinfo_permission`: `ESRCH` if gone, `EACCES` without
 /// ptrace-read access, then generic DAC. Supports RCU (`MAY_NOT_BLOCK`).
@@ -1474,9 +1458,7 @@ fn readdir_emit_fds(t: &TaskRef, ino_base: u64, file_type: FileType, ctx: &mut D
     }
 }
 
-// ============================================================================
 // `/proc/<pid>/task` Directory Ops
-// ============================================================================
 
 /// Live threads of task `t`'s thread group visible in `ns`; ENOMEM
 fn group_threads(
@@ -1563,9 +1545,7 @@ impl FileOps for PidTaskDirFops {
 
 static PID_TASK_DIR_FOPS: PidTaskDirFops = PidTaskDirFops;
 
-// ============================================================================
 // Shared Per-PID Helpers (Self Link, FD Links, Ownership, Generators, RW)
-// ============================================================================
 
 /// The target of `/proc/self`: reader's PID in the mount's PID namespace.
 pub(super) fn self_link(inode: &Inode) -> Result<Vec<u8>, KernelError> {

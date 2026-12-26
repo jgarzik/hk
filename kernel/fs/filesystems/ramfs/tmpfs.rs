@@ -309,9 +309,7 @@ impl ShmemSb {
     }
 }
 
-// ============================================================================
 // Options (Linux shmem_fs_parameters, shmem_parse_one)
-// ============================================================================
 
 /// What one options string sets (None: not given)
 #[derive(Default)]
@@ -423,9 +421,7 @@ pub fn check_opts(data: &[u8]) -> Result<(), KernelError> {
     parse(data).map(|_| ())
 }
 
-// ============================================================================
 // The file system type
-// ============================================================================
 
 /// tmpfs superblock operations (Linux shmem_ops)
 pub struct TmpfsSuperOps;
@@ -462,9 +458,7 @@ impl SuperOps for TmpfsSuperOps {
 
 pub static TMPFS_SUPER_OPS: TmpfsSuperOps = TmpfsSuperOps;
 
-// ============================================================================
 // File handles (Linux shmem_export_ops)
-// ============================================================================
 
 /// tmpfs file handles (Linux shmem_export_ops): the generation, then
 /// the inode number's low and high halves. An inode is found by them

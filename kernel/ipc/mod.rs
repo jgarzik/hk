@@ -47,9 +47,7 @@ pub use sem::{sys_semctl, sys_semget, sys_semop, sys_semtimedop};
 pub use shm::{sys_shmat, sys_shmctl, sys_shmdt, sys_shmget};
 pub use util::IpcIds;
 
-// ============================================================================
 // IPC Constants (Linux ABI compatible)
-// ============================================================================
 
 /// Create if key is nonexistent
 pub const IPC_CREAT: i32 = 0o1000;
@@ -73,9 +71,7 @@ pub const IPC_PRIVATE: i32 = 0;
 /// New version flag for *ctl commands
 pub const IPC_64: i32 = 0x0100;
 
-// ============================================================================
 // IPC Namespace
-// ============================================================================
 
 /// IPC Namespace - isolates SysV IPC objects
 ///
@@ -202,9 +198,7 @@ pub static INIT_IPC_NS: LazyLock<Arc<IpcNamespace>> = LazyLock::new(|| {
     ns
 });
 
-// ============================================================================
 // User-space ABI structures (must match Linux exactly)
-// ============================================================================
 
 /// IPC permission structure (64-bit version)
 ///
@@ -318,9 +312,7 @@ crate::pod!(Sembuf {
     sem_flg
 });
 
-// ============================================================================
 // Helper to get current IPC namespace
-// ============================================================================
 
 /// Get the current task's IPC namespace
 pub fn current_ipc_ns() -> Arc<IpcNamespace> {

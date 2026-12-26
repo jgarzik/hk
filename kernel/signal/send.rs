@@ -889,9 +889,7 @@ pub fn kill_pgrp(
     kill_pgrp_info(&pg, sig, info, check)
 }
 
-// =============================================================================
 // Thread-group exit
-// =============================================================================
 
 /// `sig` kills the receiver's whole group on arrival (Linux sig_fatal
 /// and !sig_kernel_coredump in complete_signal): SIGKILL, or a SIG_DFL

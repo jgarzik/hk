@@ -86,9 +86,7 @@ pub fn cgroup_from_inode(inode: &Inode) -> Result<Arc<Cgroup>, KernelError> {
         .ok_or(KernelError::NotFound)
 }
 
-// ============================================================================
 // Core Control Files & Controller Files (kernfs Attrs)
-// ============================================================================
 
 /// Built-in cgroup2 control file types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,9 +292,7 @@ pub(crate) fn clear_subsys_files(cg: &Cgroup, controller: ControllerType) {
     }
 }
 
-// ============================================================================
 // Content Generation & Write Handlers
-// ============================================================================
 
 /// `nrs` in decimal, one per line (cgroup.procs); ENOMEM
 fn nr_lines<T: core::fmt::Display>(
@@ -588,9 +584,7 @@ fn handle_subsys_file_write(
     Err(KernelError::OperationNotSupported)
 }
 
-// ============================================================================
 // kernfs SyscallOps (mkdir / rmdir / options)
-// ============================================================================
 
 /// Cgroup2 `kernfs_syscall_ops` (Linux `cgroup_kf_syscall_ops`)
 pub(crate) struct CgroupSyscallOps;
@@ -620,9 +614,7 @@ impl SyscallOps for CgroupSyscallOps {
 /// Static cgroup2 `kernfs_syscall_ops`
 pub(crate) static CGROUP_SYSCALL_OPS: CgroupSyscallOps = CgroupSyscallOps;
 
-// ============================================================================
 // Mount Options & Superblock Operations
-// ============================================================================
 
 /// Parse comma-separated cgroup2 mount options (Linux `cgroup2_parse_param`).
 /// Returns `(set_bits, clear_bits)`.

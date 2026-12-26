@@ -854,9 +854,7 @@ pub fn try_to_free_memcg_pages(
     do_try_to_free_pages(&mut sc)
 }
 
-// ============================================================================
 // kswapd0 background reclaim daemon (Linux mm/vmscan.c kswapd)
-// ============================================================================
 
 /// Wait queue `kswapd0` sleeps on between watermarks (`IrqSpinlock` inside,
 /// so `wake_one()` is IRQ- and atomic-context safe).

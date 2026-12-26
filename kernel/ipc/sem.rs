@@ -38,9 +38,7 @@ fn current_time_secs() -> i64 {
     TIMEKEEPER.current_time().sec
 }
 
-// ============================================================================
 // Semaphore Constants
-// ============================================================================
 
 /// Undo operation on exit
 pub const SEM_UNDO: i16 = 0x1000;
@@ -92,9 +90,7 @@ crate::pod!(SemInfo {
 });
 const _: () = assert!(core::mem::size_of::<SemInfo>() == 40);
 
-// ============================================================================
 // Semaphore Structures and locking (Linux ipc/sem.c sem_lock)
-// ============================================================================
 //
 // Two lock levels, as Linux:
 // - each semaphore's `SemSlot.lock` (Linux sem->lock) covers its value,
@@ -852,9 +848,7 @@ impl IpcObject for SemArray {
     }
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
 /// semget - get semaphore set
 ///
@@ -1244,9 +1238,7 @@ fn semctl_setall(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult
     Ok(0)
 }
 
-// ============================================================================
 // SEM_UNDO Support - Automatic semaphore adjustment on process exit
-// ============================================================================
 
 /// One process's adjustments of one array (Linux struct sem_undo), on
 /// its undo list (`list_proc`, under `SemUndoList.list_proc`'s lock) and
@@ -1378,9 +1370,7 @@ fn find_alloc_undo(
     Ok(new)
 }
 
-// =============================================================================
 // Task SemUndo accessors - Task.sysvsem OwnCell under alloc_lock
-// =============================================================================
 
 /// Current task's undo list, created if it has none (Linux get_undo_list):
 /// fast path reads lock-free through `&Cur`; slow path allocates before

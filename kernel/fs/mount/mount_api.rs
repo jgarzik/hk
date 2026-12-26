@@ -40,9 +40,7 @@ use crate::util::error::KernelResult;
 use crate::util::kalloc::try_arc;
 use crate::util::pod::IntoBytes;
 
-// ============================================================================
 // Linux UAPI constants & structures (include/uapi/linux/mount.h)
-// ============================================================================
 
 const FSOPEN_CLOEXEC: u32 = 0x0000_0001;
 
@@ -242,9 +240,7 @@ impl Default for UserStatMount {
     }
 }
 
-// ============================================================================
 // FsContext anonymous file (Linux fs/fsopen.c `fscontext_fops`)
-// ============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FcPhase {
@@ -555,9 +551,7 @@ fn install_opath_fd(path: Path, cloexec: bool) -> KernelResult<i64> {
     Ok(i64::from(fd))
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
 /// `fsopen(const char *fs_name, unsigned int flags)` (syscall 430).
 pub fn sys_fsopen(fs_name_ptr: UserPtr<u8>, flags: u32) -> KernelResult<i64> {

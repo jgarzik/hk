@@ -44,9 +44,7 @@ use crate::fs::inode::{DevId, FileType, Inode, InodeMode, InodeOps, InodeRef, Ti
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::{FileSystemType, RAMFS_MAGIC, StatFs, SuperBlock, SuperOps};
 
-// ============================================================================
 // Ramfs Address Space Operations
-// ============================================================================
 
 /// Ramfs page I/O: there is no backing store, so a page not in the
 /// cache is a hole and reads as zeros (Linux ramfs simple_read_folio)
@@ -979,9 +977,7 @@ impl InodeOps for RamfsInodeOps {
         self.rmdir_entry(dir, name, d)
     }
 
-    // =========================================================================
     // Extended attribute operations
-    // =========================================================================
 
     fn getxattr(&self, inode: &Inode, name: &[u8], value: &mut [u8]) -> Result<usize, KernelError> {
         if !has_xattrs(inode) || !tmpfs_xattr_ok(inode, name) {

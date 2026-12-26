@@ -327,9 +327,7 @@ fn acces<T>() -> Result<T, KernelError> {
     Err(KernelError::PermissionDenied)
 }
 
-// ============================================================================
 // Pass 1: shape
-// ============================================================================
 
 /// A well-formed ALU instruction
 fn alu_ok(insn: &BpfInsn) -> bool {
@@ -511,9 +509,7 @@ fn check_cfg(insns: &[BpfInsn], kind: &Kind, maps: &[MapMeta]) -> Result<Vec<boo
     Ok(target)
 }
 
-// ============================================================================
 // Pass 2: values
-// ============================================================================
 
 struct Checker<'a> {
     insns: &'a [BpfInsn],

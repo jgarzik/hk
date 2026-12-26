@@ -10,9 +10,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-// =============================================================================
 // Modifier bit indices (`KG_*`, include/uapi/linux/keyboard.h)
-// =============================================================================
 
 pub const KG_SHIFT: usize = 0;
 pub const KG_CTRL: usize = 2;
@@ -26,9 +24,7 @@ pub const MAX_NR_OF_USER_KEYMAPS: usize = 256;
 pub const MAX_NR_FUNC: usize = 256;
 pub const MAX_DIACR: usize = 256;
 
-// =============================================================================
 // Keysym types (`KT_*`)
-// =============================================================================
 
 pub const KT_LATIN: u8 = 0;
 pub const KT_FN: u8 = 1;
@@ -72,9 +68,7 @@ pub const fn u_xor(x: u16) -> u16 {
     x ^ 0xf000
 }
 
-// =============================================================================
 // Keysym constants (`K_*`)
-// =============================================================================
 
 pub const K_FIND: u8 = 20;
 pub const K_INSERT: u8 = 21;
@@ -117,9 +111,7 @@ pub const MAX_VALS: [u8; NR_TYPES as usize] = [
     99,                      // KT_CSI
 ];
 
-// =============================================================================
 // Diacritic ABI structs (`struct kbdiacr`, `struct kbdiacruc`)
-// =============================================================================
 
 /// Linux `struct kbdiacr` (include/uapi/linux/kd.h).
 #[repr(C)]
@@ -144,9 +136,7 @@ crate::pod!(
     KbDiacrUc { diacr, base, result };
 );
 
-// =============================================================================
 // Default Linux US keymaps (`drivers/tty/vt/defkeymap.c_shipped`)
-// =============================================================================
 
 const fn pad_keymap(prefix: &[u16]) -> [u16; NR_KEYS] {
     let mut out = [0xf200u16; NR_KEYS];
@@ -363,9 +353,7 @@ const DEFAULT_ACCENTS: [KbDiacrUc; 68] = [
     diacr(b'i', b'j', 0x00ff),
 ];
 
-// =============================================================================
 // Runtime Keymap / Func / Accent Table State (zero-alloc lookups)
-// =============================================================================
 
 /// Return the built-in static default keymap for modifier index `idx`, if any.
 #[inline]

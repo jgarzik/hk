@@ -23,9 +23,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi::*;
 use super::{DropCtx, str_from_raw};
 
-// ============================================================================
 // 2. Sync, wait queues, completions, workqueues, timers, time, creds, alloc, IDA
-// ============================================================================
 
 /// Allocate a sleeping kernel mutex (`sync::Mutex<()>`).
 /// `class_key` is a per-site lockdep class key hashed by the calling module.

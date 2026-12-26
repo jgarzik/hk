@@ -883,9 +883,7 @@ pub trait PageTable: Sized {
     fn kernel_root() -> u64;
 }
 
-// ============================================================================
 // Scheduler Architecture Traits
-// ============================================================================
 
 /// Shared architecture-independent per-CPU state embedded inside each
 /// architecture's `ArchPerCpu` block (after any assembly-pinned prefix fields).
@@ -1370,9 +1368,7 @@ pub trait SchedArch: Arch + PerCpuOps + CpuOps + ContextOps + UserModeOps {
     unsafe fn clone_child_fpu(regs: u64) -> u64;
 }
 
-// ============================================================================
 // Kernel Initialization Traits
-// ============================================================================
 
 /// CPU halt operations
 ///
@@ -1548,9 +1544,7 @@ pub trait KmapOps: IoremapOps {
     fn kmap_sync() {}
 }
 
-// ============================================================================
 // Platform Discovery Traits and Structs
-// ============================================================================
 
 /// A CPU's hardware id, as firmware names it and the interrupt
 /// controller routes to it (Linux cpu_physical_id, phys_cpuid_t): the
@@ -1710,9 +1704,7 @@ pub trait ArchBusOps {
     fn pci_mmio() -> (u64, u64);
 }
 
-// ============================================================================
 // Kernel Init Unification Traits
-// ============================================================================
 
 /// Memory layout and region discovery operations
 ///

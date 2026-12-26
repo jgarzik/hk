@@ -837,9 +837,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: IoctlCmd, arg: u64) -> Result<i64
     }
 }
 
-// =============================================================================
 // `evdev` InputHandler registration
-// =============================================================================
 
 /// Allocated `event0..event31` minor slots (guarded by `INPUT_MUTEX`).
 static EVDEV_TABLE: Mutex<[Option<Arc<Evdev>>; EVDEV_MINORS]> =

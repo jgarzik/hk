@@ -10,9 +10,7 @@ use crate::util::pod::FromBytes;
 use super::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW};
 use super::io::fget_raw;
 
-// =============================================================================
 // Stat structure and helpers
-// =============================================================================
 
 /// The block device a device node names, if it exists (Linux
 /// blkdev_get_no_open by i_rdev in bdev_statx)
@@ -66,9 +64,7 @@ fn fill_stat(inode: &Inode) -> Result<Stat, KernelError> {
     })
 }
 
-// =============================================================================
 // stat, fstat, fstatat, lstat syscalls
-// =============================================================================
 
 /// sys_stat - get file status by path
 pub fn sys_stat(path_ptr: UserPtr<u8>, statbuf: UserPtr<Stat>) -> KernelResult<()> {
@@ -116,9 +112,7 @@ pub fn sys_lstat(path_ptr: UserPtr<u8>, statbuf: UserPtr<Stat>) -> KernelResult<
     stat_path(AT_FDCWD, path_ptr, AT_SYMLINK_NOFOLLOW, statbuf)
 }
 
-// =============================================================================
 // statx structures and constants
-// =============================================================================
 
 /// Timestamp for statx (16 bytes)
 #[repr(C)]
@@ -271,9 +265,7 @@ pub const AT_STATX_DONT_SYNC: i32 = 0x4000;
 /// The sync type bits
 const AT_STATX_SYNC_TYPE: i32 = AT_STATX_FORCE_SYNC | AT_STATX_DONT_SYNC;
 
-// =============================================================================
 // statfs/fstatfs syscalls
-// =============================================================================
 
 /// sys_statfs - get filesystem statistics by path
 pub fn sys_statfs(path_ptr: UserPtr<u8>, buf: UserPtr<LinuxStatFs>) -> KernelResult<()> {
@@ -330,9 +322,7 @@ pub fn sys_fstatfs(fd: crate::task::Fd, buf: UserPtr<LinuxStatFs>) -> KernelResu
     Ok(buf.write(&linux_statfs)?)
 }
 
-// =============================================================================
 // statx syscall
-// =============================================================================
 
 /// Fill a Statx structure from an inode
 fn fill_statx(

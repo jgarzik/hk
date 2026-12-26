@@ -11,9 +11,7 @@ use crate::util::error::KernelError;
 
 use super::*;
 
-// =============================================================================
 // SignalStruct - Per-Process Structure (mirrors Linux signal_struct)
-// =============================================================================
 
 use crate::task::rlimit::{RLIM_NLIMITS, RLimit};
 
@@ -685,10 +683,6 @@ impl Drop for SignalStruct {
         crate::time::posix_timer::drop_timers(self);
     }
 }
-
-// =============================================================================
-// TASK_SIGNAL Global Table
-// =============================================================================
 
 // Task.signal field accessors (SignalStruct - shared by thread group)
 

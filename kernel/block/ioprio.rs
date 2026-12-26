@@ -107,9 +107,7 @@ impl Clone for IoContext {
     }
 }
 
-// =============================================================================
 // Task I/O context accessors - Task.io_context under its alloc_lock
-// =============================================================================
 
 /// The I/O context of task `t`
 pub fn get_task_io_context(t: &Task) -> Option<Arc<IoContext>> {
@@ -194,9 +192,7 @@ pub fn fork_io(share: bool) -> Result<Arc<IoContext>, KernelError> {
     }
 }
 
-// =============================================================================
 // ioprio syscall "which" constants
-// =============================================================================
 
 /// ioprio_get/set for a specific process
 pub const IOPRIO_WHO_PROCESS: i32 = 1;
@@ -205,9 +201,7 @@ pub const IOPRIO_WHO_PGRP: i32 = 2;
 /// ioprio_get/set for all processes of a user
 pub const IOPRIO_WHO_USER: i32 = 3;
 
-// =============================================================================
 // I/O Priority Syscalls
-// =============================================================================
 
 /// sys_ioprio_set - set I/O scheduling class and priority
 ///

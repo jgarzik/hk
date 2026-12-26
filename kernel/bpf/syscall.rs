@@ -50,9 +50,7 @@ use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, put_user};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::pod::FromBytes;
 
-// =============================================================================
 // Privilege (Linux kernel.unprivileged_bpf_disabled)
-// =============================================================================
 
 /// 0: allowed; 1: disabled for good; 2: disabled, an admin may re-enable
 static UNPRIV_DISABLED: AtomicU32 = AtomicU32::new(2);
@@ -96,9 +94,7 @@ pub static BPF_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
     text: None,
 }];
 
-// =============================================================================
 // BPF Commands (Linux ABI)
-// =============================================================================
 
 /// Create a BPF map
 pub const BPF_MAP_CREATE: i32 = 0;
@@ -128,16 +124,12 @@ fn copy_insns(ptr: u64, n: usize) -> Result<Vec<BpfInsn>, KernelError> {
 /// Get object info by fd
 pub const BPF_OBJ_GET_INFO_BY_FD: i32 = 15;
 
-// =============================================================================
 // BPF Program Types (Linux ABI)
-// =============================================================================
 
 /// Socket filter
 pub const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
 
-// =============================================================================
 // BPF Attribute Structures (Linux ABI)
-// =============================================================================
 
 /// Size of bpf_attr union (must match Linux)
 pub const BPF_ATTR_SIZE: usize = 152;
@@ -323,9 +315,7 @@ crate::pod!(
     }
 );
 
-// =============================================================================
 // Syscall Implementation
-// =============================================================================
 
 /// bpf(cmd, attr, size): a new descriptor (BPF_MAP_CREATE,
 /// BPF_PROG_LOAD) or 0

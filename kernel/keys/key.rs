@@ -19,9 +19,7 @@ pub type KeySerial = i32;
 /// Key permission mask (Linux ABI compatible)
 pub type KeyPerm = u32;
 
-// =============================================================================
 // Key permission bits (Linux ABI compatible)
-// =============================================================================
 
 // Possessor permissions (bits 24-29)
 /// All possessor permissions
@@ -47,9 +45,7 @@ pub const KEY_GRP_ALL: u32 = 0x00003f00;
 /// All other permissions
 pub const KEY_OTH_ALL: u32 = 0x0000003f;
 
-// =============================================================================
 // Permission checking constants
-// =============================================================================
 
 /// Need VIEW permission
 pub const KEY_NEED_VIEW: u32 = 0x01;
@@ -360,9 +356,7 @@ impl Key {
         &self.key_type
     }
 
-    // ==========================================================================
     // Keyring-specific operations
-    // ==========================================================================
 
     /// Link `key` into this keyring (if this is a keyring)
     pub fn keyring_add(&self, key: &Arc<Key>) -> Result<(), KernelError> {

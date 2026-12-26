@@ -26,9 +26,7 @@ pub fn cqe_count(n: usize) -> i32 {
 /// `MSG_DONTWAIT` flag added during nonblocking socket issue attempts.
 const MSG_DONTWAIT: u32 = 0x40;
 
-// =============================================================================
 // NOP & LINK_TIMEOUT
-// =============================================================================
 
 pub fn prep_nop(
     _ring: &Arc<IoRing>,
@@ -64,9 +62,7 @@ pub fn issue_link_timeout(
     IssueResult::Done(0)
 }
 
-// =============================================================================
 // FSYNC & FTRUNCATE (uniformly use `req.file`, supporting IOSQE_FIXED_FILE)
-// =============================================================================
 
 pub fn prep_fsync(
     _ring: &Arc<IoRing>,
@@ -135,9 +131,7 @@ pub fn issue_ftruncate(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit
     done(crate::fs::fd::ftruncate_file(file, length).map(|()| 0))
 }
 
-// =============================================================================
 // OPENAT / OPENAT2 / CLOSE / STATX
-// =============================================================================
 
 fn prep_open_common(sqe: &IoUringSqe, is_openat2: bool) -> KernelResult<OpData> {
     use crate::fs::open::build_open_how;
@@ -273,9 +267,7 @@ pub fn issue_statx(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -
     )
 }
 
-// =============================================================================
 // Socket operations (uniformly use `req.file`, supporting IOSQE_FIXED_FILE)
-// =============================================================================
 
 pub fn prep_accept(
     _ring: &Arc<IoRing>,
@@ -517,9 +509,7 @@ pub fn issue_shutdown(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>
     done(crate::net::syscall::shutdown_file(file, how).map(|()| 0))
 }
 
-// =============================================================================
 // ASYNC_CANCEL (cancels real armed PollArms and TimeoutArms)
-// =============================================================================
 
 pub fn prep_async_cancel(
     _ring: &Arc<IoRing>,

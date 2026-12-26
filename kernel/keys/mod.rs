@@ -34,9 +34,7 @@ use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
 
 use alloc::sync::{Arc, Weak};
 
-// =============================================================================
 // Special keyring IDs (negative values, Linux ABI compatible)
-// =============================================================================
 
 /// Thread-specific keyring
 pub const KEY_SPEC_THREAD_KEYRING: i32 = -1;
@@ -49,9 +47,7 @@ pub const KEY_SPEC_USER_KEYRING: i32 = -4;
 /// Default session keyring for user
 pub const KEY_SPEC_USER_SESSION_KEYRING: i32 = -5;
 
-// =============================================================================
 // Keyctl commands (Linux ABI compatible)
-// =============================================================================
 
 /// Get the ID of a special keyring
 pub const KEYCTL_GET_KEYRING_ID: i32 = 0;
@@ -80,9 +76,7 @@ pub const KEYCTL_READ: i32 = 11;
 /// Invalidate a key
 pub const KEYCTL_INVALIDATE: i32 = 21;
 
-// =============================================================================
 // Global key database
-// =============================================================================
 
 /// A key's entry in the serial tree (Linux key->serial_node): it holds
 /// the key's serial from the key's creation, and makes the key findable

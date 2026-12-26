@@ -212,9 +212,7 @@ pub fn pidfd_task(file: &File) -> Result<crate::task::tasklist::TaskRef, KernelE
     crate::task::tasklist::get_pid_task(&pidfd.pid).ok_or(KernelError::NoProcess)
 }
 
-// ============================================================================
 // pidfd syscalls
-// ============================================================================
 
 /// sys_pidfd_open - obtain a file descriptor for a process
 ///

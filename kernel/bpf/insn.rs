@@ -60,9 +60,7 @@ impl BpfInsn {
     }
 }
 
-// =============================================================================
 // Instruction Classes (bits 0-2)
-// =============================================================================
 
 /// Load to register (LD)
 pub const BPF_LD: u8 = 0x00;
@@ -81,9 +79,7 @@ pub const BPF_JMP32: u8 = 0x06;
 /// 64-bit ALU operations (eBPF extension)
 pub const BPF_ALU64: u8 = 0x07;
 
-// =============================================================================
 // Size Modifiers (bits 3-4, for LD/LDX/ST/STX)
-// =============================================================================
 
 /// 32-bit word
 pub const BPF_W: u8 = 0x00;
@@ -94,9 +90,7 @@ pub const BPF_B: u8 = 0x10;
 /// 64-bit doubleword (eBPF extension)
 pub const BPF_DW: u8 = 0x18;
 
-// =============================================================================
 // Mode Modifiers (bits 5-7, for LD/LDX)
-// =============================================================================
 
 /// Immediate value
 pub const BPF_IMM: u8 = 0x00;
@@ -105,9 +99,7 @@ pub const BPF_MEM: u8 = 0x60;
 /// Atomic memory operations (eBPF extension)
 pub const BPF_ATOMIC: u8 = 0xc0;
 
-// =============================================================================
 // ALU/JMP Operation Codes (bits 4-7)
-// =============================================================================
 
 /// Add: dst += src
 pub const BPF_ADD: u8 = 0x00;
@@ -138,9 +130,7 @@ pub const BPF_ARSH: u8 = 0xc0;
 /// Endianness conversion (eBPF extension)
 pub const BPF_END: u8 = 0xd0;
 
-// =============================================================================
 // Jump Operation Codes (bits 4-7, for BPF_JMP/BPF_JMP32)
-// =============================================================================
 
 /// Jump always (unconditional)
 pub const BPF_JA: u8 = 0x00;
@@ -171,18 +161,14 @@ pub const BPF_JSLT: u8 = 0xc0;
 /// Jump if signed less or equal: if (s64)dst <= (s64)src (eBPF extension)
 pub const BPF_JSLE: u8 = 0xd0;
 
-// =============================================================================
 // Source Modifiers (bit 3, for ALU/JMP)
-// =============================================================================
 
 /// Use immediate value as source
 pub const BPF_K: u8 = 0x00;
 /// Use source register as source
 pub const BPF_X: u8 = 0x08;
 
-// =============================================================================
 // Register Numbers
-// =============================================================================
 
 /// Return value register
 pub const BPF_REG_0: u8 = 0;
@@ -201,9 +187,7 @@ pub const BPF_REG_10: u8 = 10;
 /// Number of registers
 pub const MAX_BPF_REG: usize = 11;
 
-// =============================================================================
 // Misc Constants
-// =============================================================================
 
 /// Maximum number of instructions in a BPF program
 pub const BPF_MAXINSNS: usize = 4096;
@@ -211,18 +195,14 @@ pub const BPF_MAXINSNS: usize = 4096;
 /// Size of BPF stack in bytes
 pub const BPF_STACK_SIZE: usize = 512;
 
-// =============================================================================
 // Pseudo LD_IMM64 source registers (Linux include/uapi/linux/bpf.h)
-// =============================================================================
 
 /// `BPF_LD | BPF_IMM | BPF_DW` loading a map pointer (`CONST_PTR_TO_MAP`)
 pub const BPF_PSEUDO_MAP_FD: u8 = 1;
 /// `BPF_LD | BPF_IMM | BPF_DW` loading a direct map value pointer (`PTR_TO_MAP_VALUE`)
 pub const BPF_PSEUDO_MAP_VALUE: u8 = 2;
 
-// =============================================================================
 // BPF Helper Function IDs (Linux include/uapi/linux/bpf.h)
-// =============================================================================
 
 /// `void *bpf_map_lookup_elem(map, key)`
 pub const BPF_FUNC_MAP_LOOKUP_ELEM: i32 = 1;
@@ -239,9 +219,7 @@ pub const BPF_FUNC_GET_SMP_PROCESSOR_ID: i32 = 8;
 /// `long bpf_skb_load_bytes(skb, offset, to, len)`
 pub const BPF_FUNC_SKB_LOAD_BYTES: i32 = 26;
 
-// =============================================================================
 // Helper macros for instruction construction
-// =============================================================================
 
 /// Extract instruction class (bits 0-2)
 #[inline]
@@ -272,7 +250,3 @@ pub const fn bpf_op(code: u8) -> u8 {
 pub const fn bpf_src(code: u8) -> u8 {
     code & 0x08
 }
-
-// =============================================================================
-// Classic BPF compatibility (for cBPF-to-eBPF conversion)
-// =============================================================================

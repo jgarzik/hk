@@ -1,9 +1,7 @@
 //! Linux input subsystem event codes and uapi ABI structures
 //! (`include/uapi/linux/input-event-codes.h`, `include/uapi/linux/input.h`).
 
-// =============================================================================
 // Event types (`EV_*`)
-// =============================================================================
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
@@ -17,16 +15,12 @@ pub const EV_REP: u16 = 0x14;
 pub const EV_MAX: usize = 0x1f;
 pub const EV_CNT: usize = EV_MAX + 1;
 
-// =============================================================================
 // Synchronization events (`SYN_*`)
-// =============================================================================
 
 pub const SYN_REPORT: u16 = 0;
 pub const SYN_DROPPED: u16 = 3;
 
-// =============================================================================
 // Code limits (`*_MAX`, `*_CNT`)
-// =============================================================================
 
 pub const KEY_MAX: usize = 0x2ff;
 pub const KEY_CNT: usize = KEY_MAX + 1;
@@ -45,9 +39,7 @@ pub const SND_CNT: usize = SND_MAX + 1;
 pub const INPUT_PROP_MAX: usize = 0x1f;
 pub const INPUT_PROP_CNT: usize = INPUT_PROP_MAX + 1;
 
-// =============================================================================
 // Repeat, LED, Misc, Sound, and Bus constants
-// =============================================================================
 
 pub const REP_DELAY: usize = 0;
 pub const REP_PERIOD: usize = 1;
@@ -64,9 +56,7 @@ pub const BUS_I8042: u16 = 0x11;
 /// Input protocol version (`EV_VERSION`).
 pub const EV_VERSION: i32 = 0x010001;
 
-// =============================================================================
 // Common keycodes (`KEY_*`, `BTN_*`)
-// =============================================================================
 
 #[cfg(test)]
 pub const KEY_ENTER: u16 = 28;
@@ -98,9 +88,7 @@ pub const KEY_DELETE: u16 = 111;
 pub const KEY_PAUSE: u16 = 119;
 pub const BTN_MISC: u16 = 0x100;
 
-// =============================================================================
 // Linux uapi ABI structs
-// =============================================================================
 
 /// Linux `struct input_id`.
 #[repr(C)]

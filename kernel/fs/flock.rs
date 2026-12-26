@@ -23,9 +23,7 @@ use alloc::vec::Vec;
 use crate::fs::File;
 use crate::util::error::{KernelError, KernelResult};
 
-// =============================================================================
 // flock operation constants (Linux ABI)
-// =============================================================================
 
 /// Shared lock (read lock)
 pub const LOCK_SH: i32 = 1;
@@ -36,9 +34,7 @@ pub const LOCK_NB: i32 = 4;
 /// Unlock
 pub const LOCK_UN: i32 = 8;
 
-// =============================================================================
 // Lock state tracking
-// =============================================================================
 
 /// Type of lock held
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,9 +200,7 @@ impl Default for FileLock {
     }
 }
 
-// =============================================================================
 // Global file lock registry
-// =============================================================================
 
 /// Run `f` on the flock state of `file`'s inode (Linux i_flctx
 /// flc_flock), so every name and every open of a file share it; `f`
@@ -233,9 +227,7 @@ impl Clone for FileLock {
     }
 }
 
-// =============================================================================
 // sys_flock implementation
-// =============================================================================
 
 /// sys_flock - apply or remove an advisory lock on an open file
 ///

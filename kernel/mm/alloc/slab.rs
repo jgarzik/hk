@@ -235,9 +235,7 @@ impl KmemCache {
         (obj + self.freeptr) as *mut usize
     }
 
-    // ------------------------------------------------------------------
     // Slab lists (under list_lock)
-    // ------------------------------------------------------------------
 
     fn push(&self, list: &mut usize, base: usize) {
         let s = self.slab(base);
@@ -368,9 +366,7 @@ impl KmemCache {
         freed_slabs << self.order
     }
 
-    // ------------------------------------------------------------------
     // Slabs from the page allocator
-    // ------------------------------------------------------------------
 
     /// A new slab, all objects free, on the empty list
     fn grow(&self) -> bool {
@@ -453,9 +449,7 @@ impl KmemCache {
         self.src.free(base, self.order);
     }
 
-    // ------------------------------------------------------------------
     // Allocation and free
-    // ------------------------------------------------------------------
 
     /// This CPU's array (None: no per-CPU data yet)
     ///
@@ -590,9 +584,7 @@ unsafe fn rcu_free_slab(p: *const ()) {
     c.release(c.src.base(pg));
 }
 
-// ============================================================================
 // Slabs from the page allocator
-// ============================================================================
 
 /// Slab pages from `FRAME_ALLOCATOR`, used through the direct map
 pub struct KernelPages;
@@ -654,9 +646,7 @@ impl SlabPages for KernelPages {
 
 pub static KERNEL_PAGES: KernelPages = KernelPages;
 
-// ============================================================================
 // kmalloc
-// ============================================================================
 
 /// kmalloc size classes (Linux kmalloc caches: powers of two plus 96
 /// and 192, up to 8KB; larger allocations take pages directly)
@@ -697,9 +687,7 @@ fn large_order(size: usize, align: usize) -> u32 {
     pages.next_power_of_two().trailing_zeros()
 }
 
-// ============================================================================
 // Named caches
-// ============================================================================
 
 const fn box_of<T>() -> (usize, usize) {
     (core::mem::size_of::<T>(), core::mem::align_of::<T>())

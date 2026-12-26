@@ -62,9 +62,7 @@ fn bh_into_raw(bh: BhRef) -> *mut HkBh {
     ptr.cast_mut().cast::<HkBh>()
 }
 
-// ============================================================================
 // Block device & buffer head exports
-// ============================================================================
 
 /// Size of the block device in bytes.
 ///

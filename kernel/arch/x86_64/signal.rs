@@ -20,9 +20,7 @@ use crate::uaccess::{access_ok, copy_from_user, copy_to_user, get_user, put_user
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::pod::{FromBytes, IntoBytes};
 
-// =============================================================================
 // Signal Context (sigcontext)
-// =============================================================================
 
 /// x86_64 signal context (matches Linux struct sigcontext)
 ///
@@ -92,9 +90,7 @@ crate::pod!(SigContext {
     reserved
 });
 
-// =============================================================================
 // User Context (ucontext_t)
-// =============================================================================
 
 /// x86_64 ucontext structure (matches Linux struct ucontext)
 ///
@@ -122,9 +118,7 @@ crate::pod!(UContext {
     uc_sigmask
 });
 
-// =============================================================================
 // RT Signal Frame
-// =============================================================================
 
 /// x86_64 RT signal frame (pushed on user stack)
 ///
@@ -176,9 +170,7 @@ const HANDLER_CLEAR_EFLAGS: u64 = 0x400 | 0x100 | 0x1_0000;
 /// to a non-canonical RIP faults in kernel mode)
 const USER_ADDR_LIMIT: u64 = 0x0000_8000_0000_0000;
 
-// =============================================================================
 // Signal Frame Setup
-// =============================================================================
 
 /// No exec-time signal return page: x86-64 handlers need SA_RESTORER
 /// (Linux x86-64 too; glibc always sets it)

@@ -576,9 +576,7 @@ pub fn sys_set_tid_address(tidptr: UserPtr<i32>) -> i64 {
     me.tid() as i64
 }
 
-// =============================================================================
 // clone3 syscall - Modern extensible process/thread creation
-// =============================================================================
 
 /// clone_args structure for clone3 syscall (matches Linux struct clone_args)
 ///

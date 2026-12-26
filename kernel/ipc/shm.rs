@@ -45,9 +45,7 @@ fn current_time_secs() -> i64 {
     TIMEKEEPER.current_time().sec
 }
 
-// ============================================================================
 // Shared Memory Constants
-// ============================================================================
 
 /// Read-only attach
 pub const SHM_RDONLY: i32 = 0o10000;
@@ -72,9 +70,7 @@ pub const SHM_DEST: u16 = 0o1000;
 /// Minimum segment size
 pub const SHMMIN: usize = 1;
 
-// ============================================================================
 // Shared Memory Segment
-// ============================================================================
 
 /// Mutable accounting state of a shared memory segment, protected by
 /// `ShmidKernel.state` (ordered above `KernIpcPerm.lock`, matching `MsgQueue.q`).
@@ -180,9 +176,7 @@ impl IpcObject for ShmidKernel {
     }
 }
 
-// ============================================================================
 // Attachments
-// ============================================================================
 
 /// One attachment of a segment, held by its VMA (Linux shm_open /
 /// shm_close through the VMA's vm_ops): counted in shm_nattch for as long
@@ -306,9 +300,7 @@ impl Drop for ShmAttach {
     }
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
 /// shmget - get shared memory segment
 ///

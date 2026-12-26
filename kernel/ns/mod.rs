@@ -50,9 +50,7 @@ pub use uts::{INIT_UTS_NS, UtsNamespace};
 
 use crate::ipc::{INIT_IPC_NS, IpcNamespace};
 
-// ============================================================================
 // Namespace Clone Flags (Linux compatible)
-// ============================================================================
 
 /// Create new mount namespace (CLONE_NEWNS)
 pub const CLONE_NEWNS: u64 = 0x0002_0000;
@@ -84,9 +82,7 @@ pub const CLONE_NS_FLAGS: u64 = CLONE_NEWNS
     | CLONE_NEWUSER
     | CLONE_NEWCGROUP;
 
-// ============================================================================
 // NsProxy - Namespace Proxy
-// ============================================================================
 
 /// Namespace proxy - holds active references to all non-user namespaces for a
 /// task (and a passive reference to its user namespace, whose active reference
@@ -237,13 +233,7 @@ impl NsProxy {
 /// All tasks inherit from this unless they create new namespaces.
 pub static INIT_NSPROXY: LazyLock<Arc<NsProxy>> = LazyLock::new(|| arc_nofail(NsProxy::new_init()));
 
-// ============================================================================
-// Task-NsProxy Mapping (following FsStruct pattern)
-// ============================================================================
-
-// =============================================================================
 // Task NS accessors - Task.nsproxy under its alloc_lock (Linux task_lock)
-// =============================================================================
 
 use crate::task::Task;
 use crate::task::current::current;
@@ -317,9 +307,7 @@ pub fn fork_nsproxy(
     parent_ns.copy(ns_flags, child_fs)
 }
 
-// ============================================================================
 // Accessor Functions (for syscall handlers)
-// ============================================================================
 
 /// Get current task's UTS namespace
 ///
@@ -400,9 +388,7 @@ pub fn current_net_ns() -> NetRef {
         .unwrap_or_else(|| INIT_NET_NS.clone())
 }
 
-// ============================================================================
 // Unshare Syscall
-// ============================================================================
 
 /// The namespaces unshare(2) moves the caller to for the CLONE_NEW*
 /// flags in `flags`, None for none (Linux unshare_userns and
