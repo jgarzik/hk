@@ -17,7 +17,8 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::vec::Vec;
 
-use hk_mod::dma::{FRAME_SIZE, alloc_dma_frame, free_dma_frame, phys_to_virt};
+use hk_mod::abi::PAGE_SIZE;
+use hk_mod::dma::{alloc_dma_frame, free_dma_frame, phys_to_virt};
 use hk_mod::drv_abi::{HkQueueLimits, WriteCache};
 use hk_mod::err::{EINVAL, ENOMEM, ModResult};
 use hk_mod::gendisk::{
@@ -27,7 +28,6 @@ use hk_mod::gendisk::{
 use hk_mod::sync::{ModuleOwner, SleepMutex};
 use hk_mod::{modparam_u32, printkln};
 
-const PAGE: u64 = FRAME_SIZE as u64;
 const DEFAULT_RD_NR: u32 = 1;
 const MAX_RD_NR: u32 = 16;
 const DEFAULT_RD_SIZE_KB: u32 = 8192;
@@ -56,7 +56,7 @@ impl BrdDevice {
         // Allocate and zero the frame outside the spinlock (Linux brd_insert_page).
         let frame = alloc_dma_frame(false).ok_or(ENOMEM)?;
         // SAFETY: `frame` is a freshly allocated 4 KiB frame mapped in the direct map.
-        unsafe { core::ptr::write_bytes(phys_to_virt(frame), 0, FRAME_SIZE) };
+        unsafe { core::ptr::write_bytes(phys_to_virt(frame), 0, PAGE_SIZE) };
 
         // Fallible insertion: if a concurrent writer inserted first, free our frame.
         let mut map = self.pages.lock();
@@ -78,13 +78,13 @@ impl BrdDevice {
         let mut done = 0usize;
         while done < len {
             let at = pos + done as u64;
-            let off = (at % PAGE) as usize;
-            let n = (len - done).min(FRAME_SIZE - off);
+            let off = (at % PAGE_SIZE as u64) as usize;
+            let n = (len - done).min(PAGE_SIZE - off);
             // SAFETY: `done + n <= len` within caller's `mem` buffer.
             let m = unsafe { mem.add(done) };
-            match self.page(at / PAGE, write)? {
+            match self.page(at / PAGE_SIZE as u64, write)? {
                 Some(f) => {
-                    // SAFETY: `f` is a valid direct-mapped 4 KiB frame; `off + n <= FRAME_SIZE`.
+                    // SAFETY: `f` is a valid direct-mapped 4 KiB frame; `off + n <= PAGE_SIZE`.
                     let d = unsafe { phys_to_virt(f).add(off) };
                     if write {
                         // SAFETY: disjoint kernel bio buffer and ramdisk frame.
@@ -117,7 +117,7 @@ impl BrdDevice {
                 break;
             };
             // SAFETY: `seg.frame` is a kernel-owned bio physical frame and
-            // `seg.offset + seg.len <= FRAME_SIZE`.
+            // `seg.offset + seg.len <= PAGE_SIZE`.
             let mem = unsafe { phys_to_virt(seg.frame).add(seg.offset) };
             // SAFETY: `mem` covers `seg.len` valid bytes of the bio segment.
             unsafe { self.copy(write, pos, mem, seg.len)? };

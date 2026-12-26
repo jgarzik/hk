@@ -13,7 +13,8 @@ use crate::regs::{
 };
 use hk_ata_abi::fis::{AtaDevClass, AtaTaskfile, PioSetup, RegD2H, RegH2D, status as ata_sts};
 use hk_ata_abi::{HkAtaCmd, HkAtaCmdResult, HkAtaPortProbe, ata_cmd_flags, ata_err_flags};
-use hk_mod::dma::{DmaBox, FRAME_SIZE, IoMem, dma_rmb, dma_wmb, wmb};
+use hk_mod::abi::PAGE_SIZE;
+use hk_mod::dma::{DmaBox, IoMem, dma_rmb, dma_wmb, wmb};
 use hk_mod::err::{EBUSY, EINVAL, EIO, ENODEV, ENOMEM, ModResult};
 use hk_mod::sync::{IrqSpinlock, WaitQueue, mdelay, poll_timeout};
 
@@ -120,7 +121,7 @@ impl AhciPort {
     }
 
     fn rx_fis_cpu(&self) -> *mut u8 {
-        // SAFETY: `RX_FIS_OFFSET + 256 <= FRAME_SIZE` inside `self.cl_fis`.
+        // SAFETY: `RX_FIS_OFFSET + 256 <= PAGE_SIZE` inside `self.cl_fis`.
         unsafe { self.cl_fis.cpu_addr().add(RX_FIS_OFFSET) }
     }
 
@@ -444,11 +445,11 @@ pub(crate) fn port_exec_cmd(
     } else {
         cmd.data_len
     };
-    if data_len > AHCI_MAX_SG * FRAME_SIZE {
+    if data_len > AHCI_MAX_SG * PAGE_SIZE {
         return Err(EINVAL);
     }
     let dma_len = prdt_even_len(data_len).ok_or(EINVAL)?;
-    let n_pages = dma_len.div_ceil(FRAME_SIZE);
+    let n_pages = dma_len.div_ceil(PAGE_SIZE);
     if n_pages > AHCI_MAX_SG {
         return Err(EINVAL);
     }
@@ -461,7 +462,7 @@ pub(crate) fn port_exec_cmd(
             .try_reserve(n_pages - pool.pages.len())
             .map_err(|_| ENOMEM)?;
         while pool.pages.len() < n_pages {
-            let page = DmaBox::alloc(ctrl.dma_mask, FRAME_SIZE, false).ok_or(ENOMEM)?;
+            let page = DmaBox::alloc(ctrl.dma_mask, PAGE_SIZE, false).ok_or(ENOMEM)?;
             pool.pages.push(page);
         }
     }
@@ -469,8 +470,8 @@ pub(crate) fn port_exec_cmd(
     // The pages hold an earlier command's data
     if proto.is_read() && cmd.flags & ata_cmd_flags::CLEAR_IN != 0 {
         for page in pool.pages.iter().take(n_pages) {
-            // SAFETY: a live `FRAME_SIZE` coherent DMA page.
-            unsafe { dma_zero_bytes(page.cpu_addr(), FRAME_SIZE) };
+            // SAFETY: a live `PAGE_SIZE` coherent DMA page.
+            unsafe { dma_zero_bytes(page.cpu_addr(), PAGE_SIZE) };
         }
     }
 
@@ -481,11 +482,11 @@ pub(crate) fn port_exec_cmd(
         let mut off = 0usize;
         for page in pool.pages.iter().take(n_pages) {
             let cpu = page.cpu_addr();
-            let take = (data_len - off).min(FRAME_SIZE);
-            // SAFETY: `cpu` is a live `FRAME_SIZE` coherent DMA page.
+            let take = (data_len - off).min(PAGE_SIZE);
+            // SAFETY: `cpu` is a live `PAGE_SIZE` coherent DMA page.
             unsafe { dma_write_bytes(cpu, &src[off..off + take]) };
-            if (take & 1) != 0 && take < FRAME_SIZE {
-                // SAFETY: trailing even-length pad byte within `FRAME_SIZE`.
+            if (take & 1) != 0 && take < PAGE_SIZE {
+                // SAFETY: trailing even-length pad byte within `PAGE_SIZE`.
                 unsafe { write_volatile(cpu.add(take), 0u8) };
             }
             off += take;
@@ -510,7 +511,7 @@ pub(crate) fn port_exec_cmd(
 
     let mut rem = dma_len;
     for (i, page) in pool.pages.iter().take(n_pages).enumerate() {
-        let seg_len = rem.min(FRAME_SIZE);
+        let seg_len = rem.min(PAGE_SIZE);
         let prd = AhciPrdtEntry::new(page.dma_addr().as_u64(), seg_len, false).ok_or(EINVAL)?;
         port.write_prdt_entry(i, prd);
         rem -= seg_len;
@@ -626,12 +627,12 @@ pub(crate) fn port_exec_cmd(
         // SAFETY: caller (`ata`) warrants `cmd.data[..data_len]` is writable
         // and `transferred <= data_len`.
         let dst = unsafe { core::slice::from_raw_parts_mut(cmd.data, transferred) };
-        let copy_pages = transferred.div_ceil(FRAME_SIZE).min(n_pages);
+        let copy_pages = transferred.div_ceil(PAGE_SIZE).min(n_pages);
         let mut off = 0usize;
         for page in pool.pages.iter().take(copy_pages) {
             let cpu = page.cpu_addr();
-            let take = (transferred - off).min(FRAME_SIZE);
-            // SAFETY: `cpu` is a live `FRAME_SIZE` coherent DMA page.
+            let take = (transferred - off).min(PAGE_SIZE);
+            // SAFETY: `cpu` is a live `PAGE_SIZE` coherent DMA page.
             unsafe { dma_read_bytes(cpu.cast_const(), &mut dst[off..off + take]) };
             off += take;
         }

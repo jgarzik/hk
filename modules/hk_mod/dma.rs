@@ -18,9 +18,7 @@ use crate::drv_abi::{
 #[cfg(target_os = "none")]
 use crate::drv_abi::{hk_dma_rmb, hk_dma_wmb, hk_wmb};
 pub use crate::pod::Pod;
-
-/// Standard page size (4 KiB).
-pub const FRAME_SIZE: usize = 4096;
+use hk_abi::fs::PAGE_SIZE;
 
 /// DMA address seen by devices.
 ///
@@ -503,7 +501,7 @@ pub struct DmaBox {
 
 impl DmaBox {
     pub fn alloc(dma_mask: u64, size: usize, atomic: bool) -> Option<Self> {
-        DmaCoherent::alloc(dma_mask, size, FRAME_SIZE, atomic).map(|mem| Self {
+        DmaCoherent::alloc(dma_mask, size, PAGE_SIZE, atomic).map(|mem| Self {
             mem: core::mem::ManuallyDrop::new(mem),
         })
     }
@@ -529,7 +527,7 @@ impl DmaBox {
     ///
     /// # Safety
     /// `(cpu_addr, dma_addr, size)` must come from a live [`Self::into_raw`]
-    /// (allocated with `FRAME_SIZE` alignment under host tests), no other owner
+    /// (allocated with `PAGE_SIZE` alignment under host tests), no other owner
     /// may free it, and no device or CPU pointer into it may remain in use after
     /// drop.
     #[inline]
@@ -540,7 +538,7 @@ impl DmaBox {
                 dma_addr: DmaAddr(dma_addr),
                 size,
                 #[cfg(test)]
-                align: FRAME_SIZE,
+                align: PAGE_SIZE,
             }),
         }
     }
@@ -719,7 +717,7 @@ pub struct DmaRing<T: Pod> {
 impl<T: Pod> DmaRing<T> {
     /// Allocate a zeroed coherent DMA ring of `len` descriptors respecting `dma_mask`.
     pub fn alloc(dma_mask: u64, len: usize, atomic: bool) -> Option<Self> {
-        Self::alloc_aligned(dma_mask, len, FRAME_SIZE, atomic)
+        Self::alloc_aligned(dma_mask, len, PAGE_SIZE, atomic)
     }
 
     /// Allocate a zeroed coherent DMA ring of `len` descriptors with explicit alignment.
