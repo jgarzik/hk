@@ -120,7 +120,7 @@ pub(super) fn add_addr6(nl: &mut Nl, ifindex: u32, addr: [u8; 16], prefix: u8) -
     nl.ack(&mut r)
 }
 
-fn del_addr6(nl: &mut Nl, ifindex: u32, addr: [u8; 16], prefix: u8) -> i32 {
+pub(super) fn del_addr6(nl: &mut Nl, ifindex: u32, addr: [u8; 16], prefix: u8) -> i32 {
     let mut r = Req::new(RTM_DELADDR, 0, &ifaddr(AF_INET6, prefix, ifindex));
     r.attr(IFA_LOCAL, &addr).attr(IFA_ADDRESS, &addr);
     nl.ack(&mut r)

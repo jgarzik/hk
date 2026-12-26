@@ -6,6 +6,7 @@ pub(crate) mod device;
 mod icmp6_err;
 mod icmp6_pmtu;
 mod icmp6_raw;
+mod ip6_fwd;
 pub(crate) mod ipv4;
 mod ipv6;
 mod ipv6_bind;
@@ -43,6 +44,7 @@ pub fn run_tests() {
     ndisc_ns::run_tests();
     ndisc_ra::run_tests();
     ndisc_na::run_tests();
+    ip6_fwd::run_tests();
     packet::run_tests();
     tcp::run_tests();
     net_stress::run_tests();

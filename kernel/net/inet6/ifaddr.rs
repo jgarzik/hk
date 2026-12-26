@@ -375,6 +375,15 @@ impl Inet6Dev {
         }
     }
 
+    /// The device's link-local address that is in use (Linux
+    /// ipv6_get_lladdr, tentative ones banned)
+    pub fn lladdr(&self) -> Option<Ipv6Addr> {
+        let g = crate::sync::rcu::read_lock();
+        self.addrs_rcu(&g)
+            .find(|ifa| ifa.addr.is_link_local() && ifa.is_usable())
+            .map(|ifa| ifa.addr)
+    }
+
     /// Is `addr` in the prefix of an address of this device (Linux
     /// ipv6_chk_prefix)?
     pub fn chk_prefix(&self, addr: Ipv6Addr) -> bool {

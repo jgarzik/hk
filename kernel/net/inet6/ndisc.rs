@@ -35,7 +35,7 @@ use crate::net::inet6::ipv6::{
 };
 use crate::net::mib::*;
 use crate::net::rtnl::RtnlGuard;
-use crate::net::skb::SkBuff;
+use crate::net::skb::{Ip6Meta, SkBuff};
 use crate::net::uapi::{NLM_F_CREATE, RT_TABLE_MAIN, RouteType};
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
@@ -128,11 +128,18 @@ fn ndisc_solicit(n: &Neighbour, dst_mac: Option<Lladdr>, hint: Option<Key>) {
     let Some(net) = n.dev.net() else {
         return;
     };
-    let saddr = hint
+    // The source of the packet that waits, if it is an address of the
+    // device in use; else the device's link-local address; with
+    // neither nothing is sent: a solicitation from the unspecified
+    // address is a duplicate address probe (Linux ndisc_solicit,
+    // ndisc_send_ns)
+    let Some(saddr) = hint
         .map(Ipv6Addr::from_bytes)
-        .filter(|a| !a.is_unspecified() && ipv6_chk_addr(&net, *a, Some(&n.dev), true))
-        .or_else(|| ipv6_dev_get_saddr(&net, Some(&n.dev), target))
-        .unwrap_or(Ipv6Addr::UNSPECIFIED);
+        .filter(|a| ipv6_chk_addr(&net, *a, Some(&n.dev), true))
+        .or_else(|| n.dev.in6_dev().lladdr())
+    else {
+        return;
+    };
 
     let (daddr, mac) = match dst_mac {
         Some(m) => (target, m),
@@ -282,6 +289,15 @@ fn ndisc_send_na(
     let ck = finish(init, csum(&buf[IPV6_HLEN..]));
     buf[IPV6_HLEN + 2..IPV6_HLEN + 4].copy_from_slice(&ck.to_be_bytes());
 
+    // Its source, for the solicitation that asks where `daddr` is
+    // while this waits (Linux ndisc_solicit reads the queued packet)
+    skb.set_v6(Ip6Meta {
+        saddr: target,
+        daddr,
+        hop_limit: 255,
+        tclass: 0,
+        orig_nexthdr: NEXTHDR_ICMP,
+    });
     skb.dev = Some(Arc::clone(dev));
     net.mib.icmp6_out_count(icmp6_ty::NEIGHBOR_ADVERTISEMENT);
     net.mib

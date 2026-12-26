@@ -1429,14 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: ndisc picks its source addresses differently** (C1). With no
-  usable source `ndisc_solicit` (`net/inet6/ndisc.rs`) sends the
-  solicitation from `::`, which its target takes for a DAD probe and
-  answers by defending the address to all nodes; Linux ndisc_send_ns
-  sends nothing when ipv6_get_lladdr fails. `ndisc_send_na` and
-  `ndisc_send_na_routed` take the source from `ipv6_dev_get_saddr`;
-  Linux ndisc_send_na uses the solicited address when it is ours. Do
-  both as Linux.
 - **net: IPv6 forwarding takes an unspecified or link-local source**
   (C1). `ip6_route_input` (`net/inet6/route.rs`) and `ip6_forward`
   (`net/inet6/ipv6.rs`) forward a packet whose source is `::` and drop
