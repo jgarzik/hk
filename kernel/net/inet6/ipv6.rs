@@ -198,6 +198,12 @@ impl Ipv6Addr {
         ])
     }
 
+    /// One of the solicited-node multicast addresses, ff02::1:ffXX:XXXX
+    /// (Linux `ipv6_addr_is_solict_mult`).
+    pub fn is_solicited_node_multicast(self) -> bool {
+        self.0[..13] == Self::UNSPECIFIED.solicited_node_multicast().0[..13]
+    }
+
     /// Multicast scope nibble (RFC 4291 section 2.7; Linux `IPV6_ADDR_MC_SCOPE`).
     pub const fn mc_scope(self) -> u8 {
         self.0[1] & 0x0f

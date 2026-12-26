@@ -224,6 +224,18 @@ ICMPv6 (`net/inet6/icmpv6.rs`):
   (ip6_sk_redirect in tcp_v6_err, __udp6_lib_err and rawv6_err,
   ip6_redirect in icmpv6_err).
 
+Neighbour discovery (`net/inet6/ndisc.rs`):
+- A neighbour advertisement, a router advertisement and a redirect
+  take a link-layer address option of any length (`LlOpt.mac` in
+  `recv_na`, `recv_ra`, `recv_redirect`). Linux ndisc_opt_addr_data
+  takes one of the device's address length only: ndisc_recv_na and
+  rt6_do_redirect drop the message, ndisc_router_discovery stops there,
+  before the prefixes and the MTU.
+- A solicitation for duplicate address detection carries no nonce
+  (`ndisc_send_ns`), and `recv_ns` reads none: one of our own that a
+  device loops back fails the address. Linux sends one (RFC 7527) and
+  ignores a solicitation with the nonce of its own (ndisc_recv_ns).
+
 Raw IPv6 sockets (`net/inet/raw.rs`):
 - A socket with IPV6_CHECKSUM set, an ICMPv6 one always, is given
   packets whose checksum is wrong (`raw6_rcv`); Linux rawv6_rcv and
@@ -1388,15 +1400,6 @@ layout (file splits and moves), C6 redesign.
   empty. Linux detaches the old VMAs and puts them back when the new
   mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
   the new VMA with `insert_prepare` before the unmap.
-- **net: a DAD Neighbor Solicitation's destination is not checked**
-  (C1). `recv_ns` (`net/inet6/ndisc.rs`) takes the packet's destination
-  and ignores it. Linux ndisc_recv_ns drops a solicitation from the
-  unspecified address whose destination is not a solicited-node
-  multicast address ("bad DAD packet (wrong destination)", RFC 4861
-  7.1.1); here one sent to a unicast or all-nodes address fails the
-  tentative address or draws the defending advertisement. Drop it when
-  the source is unspecified and the destination is not solicited-node
-  multicast.
 - **net: `recv_ns` learns the sender before the target is known to be
   ours** (C1). `recv_ns` (`net/inet6/ndisc.rs`) creates or updates the
   sender's neighbour entry from the source link-layer option before

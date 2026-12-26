@@ -46,6 +46,8 @@ const ND_OPT_SOURCE_LL_ADDR: u8 = 1;
 const ND_OPT_TARGET_LL_ADDR: u8 = 2;
 const ND_OPT_PREFIX_INFO: u8 = 3;
 const ND_OPT_MTU: u8 = 5;
+/// Options are this many bytes long, or a multiple
+const ND_OPT_UNIT: usize = 8;
 
 /// RA protocol identifier (`RTPROT_RA`, Linux `include/uapi/linux/rtnetlink.h`).
 const RTPROT_RA: u8 = 9;
@@ -334,11 +336,40 @@ pub fn ndisc_send_rs(net: &NetNamespace, dev: &Arc<NetDevice>) {
     dev.in6_dev().set_if_flag(if_flags::RS_SENT);
 }
 
-/// Parsed ND options relevant to NS/NA/RA/Redirect.
+/// A source or target link-layer address option as it came (Linux
+/// nd_opt_hdr)
+#[derive(Clone, Copy)]
+struct LlOpt {
+    /// What follows its type and length
+    mac: Lladdr,
+    /// Its length, bytes
+    len: usize,
+}
+
+impl LlOpt {
+    /// Of an option at least `ND_OPT_UNIT` long
+    fn new(opt: &[u8]) -> Self {
+        let mut mac = [0u8; ETH_ALEN];
+        mac.copy_from_slice(&opt[2..2 + ETH_ALEN]);
+        Self {
+            mac,
+            len: opt.len(),
+        }
+    }
+
+    /// The address, if the option is as long as one for an Ethernet
+    /// address is (Linux ndisc_opt_addr_data)
+    fn addr(self) -> Option<Lladdr> {
+        (self.len == ND_OPT_UNIT).then_some(self.mac)
+    }
+}
+
+/// Parsed ND options relevant to NS/NA/RA/Redirect; of the link-layer
+/// address options the first of its type (Linux ndisc_parse_options)
 #[derive(Default)]
 struct NdOpts {
-    sllao: Option<Lladdr>,
-    tllao: Option<Lladdr>,
+    sllao: Option<LlOpt>,
+    tllao: Option<LlOpt>,
     mtu: Option<u32>,
     prefixes: Vec<Pio>,
 }
@@ -360,21 +391,17 @@ fn parse_nd_opts(mut b: &[u8]) -> Option<NdOpts> {
             return None;
         }
         let opt_type = b[0];
-        let opt_len = usize::from(b[1]) * 8;
+        let opt_len = usize::from(b[1]) * ND_OPT_UNIT;
         if opt_len == 0 || opt_len > b.len() {
             return None;
         }
         let body = &b[..opt_len];
         match opt_type {
-            ND_OPT_SOURCE_LL_ADDR if opt_len >= 8 => {
-                let mut m = [0u8; ETH_ALEN];
-                m.copy_from_slice(&body[2..8]);
-                out.sllao = Some(m);
+            ND_OPT_SOURCE_LL_ADDR => {
+                out.sllao.get_or_insert(LlOpt::new(body));
             }
-            ND_OPT_TARGET_LL_ADDR if opt_len >= 8 => {
-                let mut m = [0u8; ETH_ALEN];
-                m.copy_from_slice(&body[2..8]);
-                out.tllao = Some(m);
+            ND_OPT_TARGET_LL_ADDR => {
+                out.tllao.get_or_insert(LlOpt::new(body));
             }
             ND_OPT_MTU if opt_len >= 8 => {
                 out.mtu = Some(u32::from_be_bytes([body[4], body[5], body[6], body[7]]));
@@ -434,13 +461,9 @@ pub fn ndisc_rcv(
     }
 }
 
-fn recv_ns(
-    net: &NetNamespace,
-    dev: &Arc<NetDevice>,
-    saddr: Ipv6Addr,
-    _daddr: Ipv6Addr,
-    raw: &[u8],
-) {
+/// A neighbour solicitation (Linux ndisc_recv_ns; RFC 4861 7.1.1 for
+/// what makes one valid)
+fn recv_ns(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv6Addr, raw: &[u8]) {
     if raw.len() < 24 {
         return;
     }
@@ -450,17 +473,25 @@ fn recv_ns(
     if target.is_multicast() {
         return;
     }
+    // Duplicate address detection asks the target's solicited-node
+    // group
+    let is_dad = saddr.is_unspecified();
+    if is_dad && !daddr.is_solicited_node_multicast() {
+        return;
+    }
     let Some(opts) = parse_nd_opts(&raw[24..]) else {
         return;
     };
-    let is_dad = saddr.is_unspecified();
-    if is_dad && opts.sllao.is_some() {
-        return; // RFC 4861 7.1.1: SLLAO must not appear with :: source.
-    }
+    // The sender's link-layer address is one of the device's kind, and
+    // the unspecified address has none
+    let lladdr = match opts.sllao.map(LlOpt::addr) {
+        None => None,
+        Some(Some(ll)) if !is_dad => Some(ll),
+        Some(_) => return,
+    };
 
     // Update neighbor cache for sender when SLLAO is present.
-    if let Some(ll) = opts.sllao
-        && !is_dad
+    if let Some(ll) = lladdr
         && let Ok(n) = nd_tbl().create(dev, &neigh::key6(saddr), false)
     {
         let _ = nd_tbl().update(
@@ -496,7 +527,7 @@ fn recv_ns(
         // Defend our non-tentative address with an unsolicited NA to ff02::1.
         let dst = Ipv6Addr::ALL_NODES_LINK_LOCAL;
         ndisc_send_na(net, dev, dst, mc_map(dst), target, rflag | NA_FLAG_OVERRIDE);
-    } else if let Some(ll) = opts.sllao {
+    } else if let Some(ll) = lladdr {
         ndisc_send_na(
             net,
             dev,
@@ -539,6 +570,7 @@ fn recv_na(dev: &Arc<NetDevice>, daddr: Ipv6Addr, raw: &[u8]) {
     let Some(opts) = parse_nd_opts(&raw[24..]) else {
         return;
     };
+    let tllao = opts.tllao.map(|o| o.mac);
 
     // If we hold this address in tentative state, receiving an NA means DAD failed.
     if let Some(ifa) = dev.in6_dev().find_addr(target)
@@ -569,13 +601,13 @@ fn recv_na(dev: &Arc<NetDevice>, daddr: Ipv6Addr, raw: &[u8]) {
     let key = neigh::key6(target);
     let n = if let Some(existing) = nd_tbl().lookup(dev, &key) {
         Some(existing)
-    } else if dev.in6_dev().cnf.get(ci::ACCEPT_UNTRACKED_NA) > 0 && opts.tllao.is_some() {
+    } else if dev.in6_dev().cnf.get(ci::ACCEPT_UNTRACKED_NA) > 0 && tllao.is_some() {
         nd_tbl().create(dev, &key, false).ok()
     } else {
         None
     };
     if let Some(n) = n {
-        let _ = nd_tbl().update(&n, opts.tllao, new_state, uflags, 0);
+        let _ = nd_tbl().update(&n, tllao, new_state, uflags, 0);
     }
 }
 
@@ -610,7 +642,7 @@ fn recv_ra(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
     {
         let _ = nd_tbl().update(
             &n,
-            Some(ll),
+            Some(ll.mac),
             nud::STALE,
             upd::WEAK_OVERRIDE | upd::OVERRIDE | upd::OVERRIDE_ISROUTER | upd::ISROUTER,
             0,
@@ -764,7 +796,7 @@ fn recv_redirect(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
     {
         let _ = nd_tbl().update(
             &n,
-            Some(ll),
+            Some(ll.mac),
             nud::STALE,
             upd::WEAK_OVERRIDE | upd::OVERRIDE,
             0,
