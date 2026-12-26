@@ -38,10 +38,10 @@ use crate::net::inet::icmp::{IcmpErr, icmp_type};
 use crate::net::inet::ipv4::{self, IPPROTO_ICMP, Ipv4Addr, ip_checksum};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
-    IPPROTO_ICMPV6, IPV6_MTU, Inet6, SOL_IPV6, can_nonlocal_bind, encode_sin6, parse_sin6,
-    parse_sin6_or_unspec, parse_tx_cmsg6,
+    self, IPPROTO_ICMPV6, IPV6_MTU, Inet6, SOL_IPV6, can_nonlocal_bind, encode_sin6, ip6f,
+    parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
 };
-use crate::net::inet6::icmpv6::{ICMPV6_HLEN, ty as icmp6_ty};
+use crate::net::inet6::icmpv6::{ICMPV6_HLEN, Icmp6Err, ty as icmp6_ty};
 use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_ICMP, pseudo_header_checksum};
 use crate::net::inet6::route::ip6_route_output;
 use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_OOB, MSG_PROBE, MSG_TRUNC, RecvMsg, SendMsg};
@@ -1121,6 +1121,30 @@ pub fn ping_err(net: &NetNamespace, e: &IcmpErr<'_>) {
         return;
     }
     s.sk.set_err(err);
+}
+
+/// An ICMPv6 error about one of our echo requests (Linux `ping_err`
+/// from icmpv6_err): its socket is found by the request's identifier
+/// and the addresses of the error itself.
+pub fn ping6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
+    let l4 = e.l4();
+    if l4[0] != icmp6_ty::ECHO_REQUEST || l4[1] != 0 {
+        return;
+    }
+    let ident = u16::from_be_bytes([l4[4], l4[5]]);
+    let (from, to) = (IpAddr::V6(e.offender), IpAddr::V6(e.to));
+    let Some(s) = ping_lookup(net, Family::Inet6, ident, from, to, e.ifindex) else {
+        return;
+    };
+    let Some(Ping6 { inet6, .. }) = &s.v6 else {
+        return;
+    };
+    if inet6.flag(ip6f::RECVERR) {
+        af_inet6::ipv6_icmp_error(&s.sk, inet6, e, 0, l4);
+    } else if !e.fatal || !s.connected.load(Ordering::Acquire) {
+        return;
+    }
+    s.sk.set_err(e.err);
 }
 
 #[cfg(test)]

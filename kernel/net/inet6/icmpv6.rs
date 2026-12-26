@@ -13,6 +13,7 @@ use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::csum::{csum, csum_view, finish};
 use crate::net::device::NetDevice;
+use crate::net::inet::raw;
 use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum,
 };
@@ -120,11 +121,15 @@ pub struct Icmp6Err<'a> {
     pub info: u32,
     pub ifindex: u32,
     pub offender: Ipv6Addr,
+    /// Whom the error was sent to: an address of ours
+    pub to: Ipv6Addr,
     /// The quoted offending packet, IPv6 header first
     pub inner: &'a [u8],
-    /// Where in `inner` its transport header starts; at least 8 bytes
-    /// follow
+    /// Where in `inner` its transport header starts, past the
+    /// extension headers; at least 8 bytes follow
     pub l4_off: usize,
+    /// That header's protocol
+    pub proto: u8,
     pub inner_src: Ipv6Addr,
     pub inner_dst: Ipv6Addr,
     pub inner_sport: u16,
@@ -220,7 +225,7 @@ pub fn icmpv6_rcv(mut skb: Box<SkBuff>) {
         ty::DEST_UNREACH | ty::PKT_TOOBIG | ty::TIME_EXCEED | ty::PARAMPROB => {
             // The quoted packet is read in one piece
             if skb.linearize() {
-                handle_error(&net, &dev, saddr, hdr, &skb.data()[ICMPV6_HLEN..]);
+                handle_error(&net, &dev, (saddr, daddr), hdr, &skb.data()[ICMPV6_HLEN..]);
             } else {
                 net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
             }
@@ -288,23 +293,15 @@ fn send_echo_reply(
 fn handle_error(
     net: &NetNamespace,
     in_dev: &Arc<NetDevice>,
-    offender: Ipv6Addr,
+    (offender, to): (Ipv6Addr, Ipv6Addr),
     hdr: Icmp6Hdr,
     quote: &[u8],
 ) {
-    let Some(ih) = quote
-        .get(..IPV6_HLEN)
-        .and_then(<Ipv6Hdr as crate::util::pod::FromBytes>::ref_from)
-    else {
+    let Some((ih, l4_off, proto)) = quoted(quote) else {
         net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
         return;
     };
-    let l4_off = IPV6_HLEN;
-    // The transport header's first 8 bytes: ports and sequence number
-    let Some(l4) = quote.get(l4_off..).and_then(|l| l.first_chunk::<8>()) else {
-        net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
-        return;
-    };
+    let l4 = &quote[l4_off..];
     let info = hdr.data_u32();
 
     // RFC 8201: learn reduced PMTU on Packet Too Big.
@@ -320,8 +317,10 @@ fn handle_error(
         info,
         ifindex: in_dev.ifindex(),
         offender,
+        to,
         inner: quote,
         l4_off,
+        proto,
         inner_src: ih.src(),
         inner_dst: ih.dst(),
         inner_sport: u16::from_be_bytes([l4[0], l4[1]]),
@@ -330,11 +329,32 @@ fn handle_error(
         err,
         fatal,
     };
-    match ih.nexthdr {
-        crate::net::inet6::ipv6::NEXTHDR_TCP => crate::net::tcp::tcp6_err(net, &e),
-        crate::net::inet6::ipv6::NEXTHDR_UDP => crate::net::udp::udp6_err(net, &e),
+    match proto {
+        ipv6::NEXTHDR_TCP => crate::net::tcp::tcp6_err(net, &e),
+        ipv6::NEXTHDR_UDP => crate::net::udp::udp6_err(net, &e),
+        NEXTHDR_ICMP => icmpv6_err(net, &e),
         _ => {}
     }
+    // Whatever the protocol, its raw sockets hear of it too
+    raw::raw6_err(net, &e);
+}
+
+/// The packet an error quotes: its IPv6 header, where its transport
+/// header starts and that header's protocol (Linux icmpv6_notify).
+/// None if the transport header has not its first 8 bytes, which hold
+/// the ports and sequence number or an ICMPv6 header, or if the packet
+/// is of no protocol (IPPROTO_RAW).
+fn quoted(quote: &[u8]) -> Option<(&Ipv6Hdr, usize, u8)> {
+    let ih = <Ipv6Hdr as crate::util::pod::FromBytes>::ref_from(quote.get(..IPV6_HLEN)?)?;
+    let (l4_off, proto) = ipv6::skip_exthdr(quote, IPV6_HLEN, ih.nexthdr)?;
+    quote.get(l4_off..)?.first_chunk::<8>()?;
+    (i32::from(proto) != raw::IPPROTO_RAW).then_some((ih, l4_off, proto))
+}
+
+/// An ICMPv6 error about an ICMPv6 message of ours (Linux icmpv6_err):
+/// one about an echo request is its ping socket's
+fn icmpv6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
+    crate::net::inet::ping::ping6_err(net, e);
 }
 
 /// Arguments for [`icmpv6_send`].

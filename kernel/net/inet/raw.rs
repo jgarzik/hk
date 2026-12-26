@@ -44,9 +44,11 @@ use crate::net::inet::icmp::{self, IcmpErr, icmp_type};
 use crate::net::inet::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, Ipv4Addr, ip_checksum, pmtu};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
-    ICMPV6_FILTER, IPPROTO_ICMPV6, IPV6_CHECKSUM, IPV6_HDRINCL, IPV6_MTU, Inet6, SOL_ICMPV6,
-    SOL_IPV6, can_nonlocal_bind, encode_sin6, parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
+    self, ICMPV6_FILTER, IPPROTO_ICMPV6, IPV6_CHECKSUM, IPV6_HDRINCL, IPV6_MTU, Inet6, SOL_ICMPV6,
+    SOL_IPV6, can_nonlocal_bind, encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec,
+    parse_tx_cmsg6,
 };
+use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ifaddr::ipv6_chk_addr;
 use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum,
@@ -72,7 +74,7 @@ use crate::util::rcuhlist::{HNode, RcuHList};
 /// Socket level of raw options and `ICMP_FILTER`
 pub const SOL_RAW: i32 = 255;
 const ICMP_FILTER: i32 = 1;
-const IPPROTO_RAW: i32 = 255;
+pub const IPPROTO_RAW: i32 = 255;
 /// Mobility header (RFC 6275)
 const IPPROTO_MH: i32 = 135;
 /// Linux `IPPROTO_MAX`
@@ -1498,6 +1500,47 @@ pub fn raw_err(net: &NetNamespace, e: &IcmpErr<'_>) {
         e.rx.ifindex,
         |s| err_one(s, e),
     );
+}
+
+/// An ICMPv6 error about a packet of an IPv6 raw socket's protocol
+/// (Linux `raw6_icmp_error`).
+pub fn raw6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
+    for_each_match(
+        net,
+        Family::Inet6,
+        e.proto,
+        IpAddr::V6(e.inner_dst),
+        IpAddr::V6(e.inner_src),
+        e.ifindex,
+        |s| err6_one(s, e),
+    );
+}
+
+/// Linux `rawv6_err`: a socket hears of an error if it asked for them
+/// or is connected, and then of the hard ones only
+fn err6_one(s: &RawSock, e: &Icmp6Err<'_>) {
+    let Some(Raw6 { inet6, .. }) = &s.v6 else {
+        return;
+    };
+    let recverr = inet6.flag(ip6f::RECVERR);
+    if !recverr && !s.connected.load(Ordering::Acquire) {
+        return;
+    }
+    let hard = if e.toobig() {
+        inet6.pmtudisc() == pmtu::DO
+    } else {
+        e.fatal
+    };
+    // The packet as the socket sent it: with its IPv6 header or without
+    let payload = if s.inet.flag(ipf::HDRINCL) {
+        e.inner
+    } else {
+        e.l4()
+    };
+    af_inet6::ipv6_icmp_error(&s.sk, inet6, e, 0, payload);
+    if recverr || hard {
+        s.sk.set_err(e.err);
+    }
 }
 
 fn err_one(s: &RawSock, e: &IcmpErr<'_>) {

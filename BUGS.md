@@ -201,6 +201,18 @@ IPv6 socket options (`net/inet6/af_inet6.rs`):
 - IPV6_MTU cannot be set (Linux frag_size, which caps what a send
   fragments to).
 
+ICMPv6 (`net/inet6/icmpv6.rs`):
+- An error of a type hk does not know (below 128, not 1 to 4) is
+  dropped (`icmpv6_rcv`); Linux hands it to the quoted packet's
+  protocol like the others (icmpv6_notify, "error of unknown type"),
+  where icmpv6_err_convert makes it EPROTO.
+- A redirect updates the target's neighbour entry and nothing else
+  (`ndisc::recv_redirect`): no route to the destination changes and
+  no socket hears of it. Linux ndisc_redirect_rcv hands it to
+  icmpv6_notify, where the protocols' handlers redirect the route
+  (ip6_sk_redirect in tcp_v6_err, __udp6_lib_err and rawv6_err,
+  ip6_redirect in icmpv6_err).
+
 Raw IPv6 sockets (`net/inet/raw.rs`):
 - A socket with IPV6_CHECKSUM set, an ICMPv6 one always, is given
   packets whose checksum is wrong (`raw6_rcv`); Linux rawv6_rcv and
@@ -1226,13 +1238,6 @@ layout (file splits and moves), C6 redesign.
   bits only; Linux inet_can_nonlocal_bind also takes the namespace's
   sysctl, which `NetSysctl` lacks. The AF_INET bind of TCP, UDP, raw
   and ping sockets and the v4-mapped bind of AF_INET6 ones go by it.
-- **net: ICMPv6 errors reach TCP and UDP sockets only** (C1).
-  `icmpv6::handle_error` (`net/inet6/icmpv6.rs`) dispatches on the
-  quoted next header to `tcp6_err` and `udp6_err`: raw IPv6 and ping
-  sockets get no error, and a quoted packet's extension headers are not
-  skipped to reach its transport header. Linux icmpv6_notify:
-  ipv6_skip_exthdr, the protocol's err_handler (icmpv6_err to ping_err
-  for an echo), then raw6_icmp_error for every protocol.
 - **net: packet too big is learned before the socket is asked** (C1).
   `icmpv6::handle_error` updates `pmtu6` for every PKT_TOOBIG and
   raises an MTU below 1280 to 1280. Linux leaves the update to the

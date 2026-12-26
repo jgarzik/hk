@@ -37,13 +37,43 @@ pub const NEXTHDR_ROUTING: u8 = 43;
 pub const NEXTHDR_FRAGMENT: u8 = 44;
 #[expect(dead_code, reason = "Linux uapi constant")]
 pub const NEXTHDR_ESP: u8 = 50;
-#[expect(dead_code, reason = "Linux uapi constant")]
 pub const NEXTHDR_AUTH: u8 = 51;
 pub const NEXTHDR_ICMP: u8 = 58;
 pub const NEXTHDR_NONE: u8 = 59;
 pub const NEXTHDR_DEST: u8 = 60;
 #[expect(dead_code, reason = "Linux uapi constant")]
 pub const NEXTHDR_MAX: u8 = 255;
+
+/// Skip the extension headers of the packet `pkt`, where a header of
+/// type `nexthdr` starts at `start`: where its transport header starts
+/// and of which protocol it is (Linux ipv6_skip_exthdr). The fragment
+/// header of a later fragment ends the walk: what follows it is no
+/// header. None if a header is cut short or names no next header.
+pub fn skip_exthdr(pkt: &[u8], mut start: usize, mut nexthdr: u8) -> Option<(usize, u8)> {
+    while matches!(
+        nexthdr,
+        NEXTHDR_HOP
+            | NEXTHDR_ROUTING
+            | NEXTHDR_FRAGMENT
+            | NEXTHDR_AUTH
+            | NEXTHDR_NONE
+            | NEXTHDR_DEST
+    ) {
+        if nexthdr == NEXTHDR_NONE {
+            return None;
+        }
+        let &[next, len, off_hi, off_lo] = pkt.get(start..)?.first_chunk()?;
+        let hdrlen = match nexthdr {
+            NEXTHDR_FRAGMENT if u16::from_be_bytes([off_hi, off_lo]) & !7 != 0 => break,
+            NEXTHDR_FRAGMENT => 8,
+            NEXTHDR_AUTH => (usize::from(len) + 2) << 2,
+            _ => (usize::from(len) + 1) << 3,
+        };
+        nexthdr = next;
+        start += hdrlen;
+    }
+    Some((start, nexthdr))
+}
 
 /// Hard limit on traversed IPv6 extension headers (Linux `IP6_MAX_EXT_HDRS_CNT`).
 pub const IP6_MAX_EXT_HDRS_CNT: usize = 12;
@@ -1076,6 +1106,32 @@ pub fn ip6_link_failure(skb: Box<SkBuff>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The walk over a quoted packet's extension headers (Linux
+    /// ipv6_skip_exthdr)
+    #[test]
+    fn skip_exthdr_walks() {
+        // Hop-by-hop (8 bytes), routing (16), first fragment, then UDP
+        let mut p = [0u8; 40];
+        (p[0], p[1]) = (NEXTHDR_ROUTING, 0);
+        (p[8], p[9]) = (NEXTHDR_FRAGMENT, 1);
+        p[24] = NEXTHDR_UDP;
+        assert_eq!(skip_exthdr(&p, 0, NEXTHDR_HOP), Some((32, NEXTHDR_UDP)));
+        // A later fragment's data is no header
+        p[27] = 8;
+        assert_eq!(
+            skip_exthdr(&p, 0, NEXTHDR_HOP),
+            Some((24, NEXTHDR_FRAGMENT))
+        );
+        // An authentication header counts in 4-byte words, less two
+        let mut a = [0u8; 16];
+        (a[0], a[1]) = (NEXTHDR_TCP, 1);
+        assert_eq!(skip_exthdr(&a, 0, NEXTHDR_AUTH), Some((12, NEXTHDR_TCP)));
+        // No next header, a header cut short, and no header at all
+        assert_eq!(skip_exthdr(&p, 0, NEXTHDR_NONE), None);
+        assert_eq!(skip_exthdr(&p[..10], 0, NEXTHDR_HOP), None);
+        assert_eq!(skip_exthdr(&p, 7, NEXTHDR_UDP), Some((7, NEXTHDR_UDP)));
+    }
     use crate::net::csum;
     use alloc::format;
 
