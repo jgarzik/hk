@@ -20,6 +20,17 @@
 //!   (Linux io_match_linked). Later Linux looks a link's file up when
 //!   its turn comes: nothing holds the ring and the chain stays, the
 //!   timeout runs out and fails the link (the pipe poll ends as above)
+//! - IO_URING_EXIT_DRAIN: a thread arms a poll of a pipe, submits a
+//!   NOP with IOSQE_IO_DRAIN, which the poll holds back, and exits.
+//!   The NOP holds no io_uring file: it stays held back (Linux
+//!   io_cancel_defer_files, io_match_task_safe) and ends EFAULT when
+//!   the poll's end lets it go, with no task left to submit it (Linux
+//!   io_req_task_submit)
+//! - IO_URING_EXIT_DRAIN_CUT: the same with a poll of another ring held
+//!   back behind the NOP. That one holds an io_uring file and ends at
+//!   the exit, and everything held back before it with it, ECANCELED
+//!   (Linux io_cancel_defer_files: list_cut_position). A Linux that
+//!   looks a file up only when the request runs has nothing to end
 
 use super::Ring;
 use super::wait::now_ms;
@@ -27,8 +38,8 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, sleep_ms};
 use crate::thread::Thread;
 use hk_syscall::{
-    IORING_OP_POLL_ADD, IORING_OP_TIMEOUT, IOSQE_IO_LINK, IoUringSqe, Timespec, sys_close,
-    sys_exit, sys_fork, sys_pipe2, sys_wait4, sys_write,
+    IORING_OP_NOP, IORING_OP_POLL_ADD, IORING_OP_TIMEOUT, IOSQE_IO_DRAIN, IOSQE_IO_LINK,
+    IoUringSqe, Timespec, sys_close, sys_exit, sys_fork, sys_pipe2, sys_wait4, sys_write,
 };
 
 const ECANCELED: i32 = -125;
@@ -52,6 +63,8 @@ pub fn run_tests() {
     report_r(b"IO_URING_GROUP_EXIT", run(false));
     report_r(b"IO_URING_EXIT_HELD_TIMEOUT", held(true));
     report_r(b"IO_URING_EXIT_HELD_POLL", held(false));
+    report_r(b"IO_URING_EXIT_DRAIN", drain(false));
+    report_r(b"IO_URING_EXIT_DRAIN_CUT", drain(true));
 }
 
 /// What a task arms before it exits
@@ -63,6 +76,10 @@ enum What {
     TimeoutLink,
     /// A pipe poll, a poll of the ring itself linked to it
     PollLink,
+    /// A pipe poll, a NOP that waits for it (IOSQE_IO_DRAIN)
+    Drain,
+    /// The same, and a poll of another ring behind the NOP
+    DrainCut,
 }
 
 /// What the exiting task works on
@@ -131,8 +148,20 @@ impl Arm {
                 self.poll(rd, HEAD, IOSQE_IO_LINK);
                 self.poll(me, LINK, 0);
             }
+            What::Drain | What::DrainCut => {
+                self.poll(rd, PIPE, 0);
+                let mut nop = IoUringSqe::new(IORING_OP_NOP, -1, HEAD);
+                nop.flags = IOSQE_IO_DRAIN;
+                self.r.push(nop);
+                if self.what == What::DrainCut {
+                    self.poll(other, RING, 0);
+                }
+            }
         }
-        let n = if self.what == What::Three { 3 } else { 2 };
+        let n = match self.what {
+            What::Three | What::DrainCut => 3,
+            _ => 2,
+        };
         self.n = i64::from(self.r.enter(n, 0, 0) == i64::from(n));
     }
 
@@ -247,4 +276,43 @@ fn held(timeout: bool) -> R {
     };
     check(b"head without its task", want, v(head))?;
     check(b"link failed", link == Some(ECANCELED), v(link))
+}
+
+/// A thread's exit and what a drain holds back for it; `cut`: with a
+/// request that holds an io_uring file last
+fn drain(cut: bool) -> R {
+    let mut a = Arm::new(if cut { What::DrainCut } else { What::Drain })?;
+    arm_exit(&mut a, true)?;
+    sleep_ms(50);
+    check(b"cqes at exit", a.reap(), 0)?;
+    let v = |g: Option<i32>| i64::from(g.unwrap_or(0));
+    let (pipe, nop, ring) = (a.got[PIPE as usize], a.got[HEAD as usize], a.got[3]);
+    check(b"pipe poll outlives the exit", pipe.is_none(), v(pipe))?;
+    // A Linux that has not looked the ring poll's file up has nothing
+    // to end at the exit
+    let ends = cut && (ring.is_some() || !host_mode());
+    if ends {
+        check(b"ring poll ended at exit", ring == Some(ECANCELED), v(ring))?;
+        check(b"nop before it ended too", nop == Some(ECANCELED), v(nop))?;
+    } else {
+        check(b"nop outlives the exit", nop.is_none(), v(nop))?;
+    }
+    let n = sys_write(a.p[1] as u64, b"x");
+    check(b"write", n == 1, n)?;
+    check(b"pipe poll cqe", a.wait(PIPE), 0)?;
+    let res = a.got[PIPE as usize];
+    let ended = res == Some(ECANCELED) || res == Some(EFAULT);
+    check(b"pipe poll without its task", ended, v(res))?;
+    if !ends {
+        check(b"nop cqe", a.wait(HEAD), 0)?;
+        let nop = a.got[HEAD as usize];
+        check(b"nop let go without its task", nop == Some(EFAULT), v(nop))?;
+    }
+    if cut && !ends {
+        check(b"ring poll cqe", a.wait(RING), 0)?;
+        let ring = a.got[RING as usize];
+        check(b"ring poll let go", ring == Some(EFAULT), v(ring))?;
+    }
+    sleep_ms(20);
+    check(b"nothing else", a.reap(), 0)
 }

@@ -1529,16 +1529,6 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
-- **io: a thread's exit cancels the requests a drain holds back for
-  it** (C1). `Tctx::cancel` (`io/io_uring/tctx.rs`) runs
-  `cancel_deferred` for every scope, since a deferred request counts in
-  flight on its task (`IoRing::cancel_tctx_deferred`): at the exit of
-  one thread of a group they end ECANCELED at once. Linux
-  io_cancel_defer_files ends only the tracked ones there
-  (io_match_task_safe); the others stay on the defer list and end
-  EFAULT when the drain lets them go (io_req_task_submit in the
-  fallback work). Needs deferred requests that do not hold their task,
-  as the chain parked behind an armed poll (`ArmedTail`).
 - **task: the group's exit status is set after the io_uring cancel**
   (C1). `exit_current` (`task/exit.rs`) calls
   `io_uring::task_cancel` before `SignalStruct::thread_exiting`, which

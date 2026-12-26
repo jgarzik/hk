@@ -702,11 +702,13 @@ impl IoRing {
                 return None;
             }
         };
+        // Held back, it does not hold its task (Linux: only a tracked
+        // request counts for a thread's exit, and that one the exit
+        // ends, `cancel_tctx_deferred`)
         if let Err(e) = tctx.note_deferred(self) {
             self.post_cqe(user_data, e.to_errno_neg(), 0);
             return None;
         }
-        req.count_tctx();
         match crate::util::kalloc::try_box(Deferred {
             link: crate::util::list::Link::new(),
             req,
@@ -723,24 +725,26 @@ impl IoRing {
         None
     }
 
-    /// Cancel all deferred entries owned by `tctx` (called during exit/exec).
-    pub(super) fn cancel_tctx_deferred(&self, tctx: &tctx::Tctx) {
+    /// End the held-back requests of `tctx`'s task that its exit or
+    /// exec ends: all of them (`all`: its group exits, or an exec), else
+    /// those that hold an io_uring file. Everything held back before
+    /// the last of them ends with it, whoever's it is (Linux
+    /// io_cancel_defer_files: list_cut_position at the last match of
+    /// io_match_task_safe); the rest stays for the drain to let go.
+    pub(super) fn cancel_tctx_deferred(&self, tctx: &tctx::Tctx, all: bool) {
+        let ends = |d: &Deferred| {
+            let t = d.req.tctx();
+            t.is_some_and(|t| core::ptr::eq(Arc::as_ptr(t), tctx)) && (all || d.req.holds_ring())
+        };
         let mut canceled = crate::util::list::BoxList::<DeferredLink>::new();
         {
             let mut d = self.defer.lock();
-            let mut keep = crate::util::list::BoxList::<DeferredLink>::new();
-            while let Some(item) = d.pop_front() {
-                if item
-                    .req
-                    .tctx()
-                    .is_some_and(|t| core::ptr::eq(Arc::as_ptr(t), tctx))
-                {
+            let last = d.iter().zip(1usize..).filter(|(f, _)| ends(f)).last();
+            for _ in 0..last.map_or(0, |(_, n)| n) {
+                if let Some(item) = d.pop_front() {
                     canceled.push_back(item);
-                } else {
-                    keep.push_back(item);
                 }
             }
-            *d = keep;
         }
         let had = !canceled.is_empty();
         while let Some(item) = canceled.pop_front() {
@@ -751,41 +755,53 @@ impl IoRing {
         }
     }
 
-    /// With nothing in flight, queue what the defer list holds up to the
-    /// next drain: a drain alone, else every request before the next one
-    /// (Linux io_queue_deferred). Increments `self.inflight` under
-    /// `self.defer.lock()` so concurrent submissions cannot bypass an
-    /// active drain.
+    /// Queue what the defer list lets go (Linux io_queue_deferred): its
+    /// first request and a drain only with nothing in flight, a drain
+    /// alone, else every request up to the next drain. A request is
+    /// counted in flight under `self.defer.lock()` as it leaves the
+    /// list, so concurrent submissions cannot bypass an active drain.
+    /// One whose task has gone meanwhile ends here (`fail_deferred`),
+    /// and the loop goes on to what it held back.
     fn flush_defer(&self) {
-        let first = {
-            let mut d = self.defer.lock();
-            if self.inflight.load(Ordering::Acquire) != 0 {
-                return;
-            }
-            let Some(f) = d.pop_front() else {
-                return;
-            };
-            f.req.count_ring();
-            f
-        };
-        let drain = first.drain;
-        self.queue_iowq(first.req, &first.wq);
-        if drain {
-            return;
-        }
+        let mut first = true;
         loop {
             let next = {
                 let mut d = self.defer.lock();
-                if d.iter().next().is_none_or(|f| f.drain) {
+                let waits = match d.iter().next() {
+                    None => return,
+                    Some(f) => first || f.drain,
+                };
+                if waits && self.inflight.load(Ordering::Acquire) != 0 {
                     return;
                 }
-                d.pop_front().inspect(|n| {
-                    n.req.count_ring();
-                })
+                d.pop_front().inspect(|n| n.req.count_ring())
             };
-            if let Some(n) = next {
-                self.queue_iowq(n.req, &n.wq);
+            let Some(n) = next else {
+                return;
+            };
+            if n.req.tctx().is_some_and(|t| t.in_cancel()) {
+                self.fail_deferred(n.req);
+                first = n.drain;
+                continue;
             }
+            self.queue_iowq(n.req, &n.wq);
+            if n.drain {
+                return;
+            }
+            first = false;
+        }
+    }
+
+    /// End `req`, let go by a drain after its task began its exit: no
+    /// task is left to submit it (Linux io_req_task_submit in the
+    /// fallback work: -EFAULT). The ring stays counted in flight across
+    /// its end, so its count's drop does not flush the defer list from
+    /// inside `flush_defer`, whose loop goes on.
+    fn fail_deferred(&self, req: IoReq) {
+        self.inflight_get();
+        req.fail(KernelError::BadAddress);
+        if self.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.idle.wake_all();
         }
     }
 

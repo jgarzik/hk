@@ -281,13 +281,16 @@ impl Tctx {
         note_live(&mut self.armed.lock(), r)
     }
 
-    /// Cancel any deferred requests owned by this task across rings it
-    /// submitted to (prevents pre-exec deferred requests surviving exec)
-    fn cancel_deferred(&self) {
+    /// End the requests of this task a drain holds back that `scope`
+    /// ends, across the rings it submitted to (Linux
+    /// io_cancel_defer_files): all at its group's exit or an exec, so
+    /// none survives the exec; at a lone thread's exit those that hold
+    /// an io_uring file
+    fn cancel_deferred(&self, scope: Scope) {
         let mut l = self.deferred.lock();
         prune(&mut l);
         for r in l.iter().filter_map(Weak::upgrade) {
-            r.cancel_tctx_deferred(self);
+            r.cancel_tctx_deferred(self, scope != Scope::Thread);
         }
     }
 
@@ -343,7 +346,7 @@ impl Tctx {
         if let Some(wq) = self.io_wq.cancel_start() {
             wq.cancel();
         }
-        self.cancel_deferred();
+        self.cancel_deferred(scope);
         self.cancel_armed(scope);
         loop {
             task_work_run();
