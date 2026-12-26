@@ -601,6 +601,12 @@ fn test_proc_pid_userns_comm() {
         if write_file(c"/proc/self/setgroups", b"allow\n") != EPERM {
             return 17;
         }
+        // Blank lines in uid_map must fail EINVAL (Linux map_write)
+        if write_file(c"/proc/self/uid_map", b"\n0 0 1\n") != EINVAL
+            || write_file(c"/proc/self/uid_map", b"0 0 1\n\n") != EINVAL
+        {
+            return 25;
+        }
         if write_file(c"/proc/self/uid_map", b"0 0 1\n") <= 0 {
             return 18;
         }

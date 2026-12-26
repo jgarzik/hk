@@ -1554,11 +1554,6 @@ layout (file splits and moves), C6 redesign.
   a cgroup file is a seq_file of any length (cgroup_seqfile_show).
   Apply the cut to sysfs attributes alone; test with a cgroup whose
   `cgroup.procs` passes a page.
-- **ns: `uid_map` and `gid_map` skip blank lines** (C1). `parse_id_map`
-  (`ns/user.rs`) passes over an empty line. Linux map_write fails
-  EINVAL for one (map_parse_u32 of nothing); only the newline that ends
-  the last line is free. Split at `\n` as map_write does and parse
-  every line.
 - **proc: a number write longer than its buffer is refused** (C1).
   `copy_text_write` (`fs/filesystems/proc/pid.rs`) fails EINVAL for a
   write of no bytes or of more than its limit, before `write_fail_nth`,

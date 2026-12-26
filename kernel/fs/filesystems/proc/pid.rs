@@ -1939,11 +1939,10 @@ fn write_uid_map(t: &TaskRef, from: &mut IovSource<'_>, pos: u64) -> Result<usiz
     if pos != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let kbuf = copy_text_write(from, crate::mm::PAGE_SIZE as usize)?;
+    // Linux map_write: count >= PAGE_SIZE is EINVAL; stop at first NUL.
+    let kbuf = copy_text_write(from, crate::mm::PAGE_SIZE as usize - 1)?;
     let len = kbuf.len();
-    let text = core::str::from_utf8(&kbuf)
-        .map_err(|_| KernelError::InvalidArgument)?
-        .trim_end_matches('\0');
+    let text = core::str::from_utf8(until_nul(&kbuf)).map_err(|_| KernelError::InvalidArgument)?;
     task_user_ns(t).write_id_map(text, false)?;
     Ok(len)
 }
@@ -1956,11 +1955,10 @@ fn write_gid_map(t: &TaskRef, from: &mut IovSource<'_>, pos: u64) -> Result<usiz
     if pos != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let kbuf = copy_text_write(from, crate::mm::PAGE_SIZE as usize)?;
+    // Linux map_write: count >= PAGE_SIZE is EINVAL; stop at first NUL.
+    let kbuf = copy_text_write(from, crate::mm::PAGE_SIZE as usize - 1)?;
     let len = kbuf.len();
-    let text = core::str::from_utf8(&kbuf)
-        .map_err(|_| KernelError::InvalidArgument)?
-        .trim_end_matches('\0');
+    let text = core::str::from_utf8(until_nul(&kbuf)).map_err(|_| KernelError::InvalidArgument)?;
     task_user_ns(t).write_id_map(text, true)?;
     Ok(len)
 }

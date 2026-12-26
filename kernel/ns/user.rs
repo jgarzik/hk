@@ -203,13 +203,15 @@ impl UidGidMap {
 const UID_GID_MAP_MAX_EXTENTS: usize = 340;
 
 /// Parse `/proc/<pid>/{uid,gid}_map` lines (`<first> <lower_first> <count>`)
+///
+/// Matches Linux `map_write` (`kernel/user_namespace.c`): splits on `\n`
+/// and rejects empty or blank lines; only a single trailing `\n` at the
+/// end of the write is stripped.
 fn parse_id_map(text: &str) -> Result<Vec<UidGidExtent>, KernelError> {
     let mut extents: Vec<UidGidExtent> = Vec::new();
-    for line in text.lines() {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for line in body.split('\n') {
         let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
         if extents.len() >= UID_GID_MAP_MAX_EXTENTS {
             return Err(KernelError::InvalidArgument);
         }
@@ -520,5 +522,23 @@ mod tests {
         assert_eq!(p.map_id_range_down(2, 5), Some(1002));
         assert_eq!(p.map_id_range_down(9, 2), None);
         assert_eq!(p.map_id_range_down(50, 1), None);
+    }
+
+    #[test]
+    fn parse_id_map_rejects_blank_lines() {
+        let inval = KernelError::InvalidArgument;
+        for bad in [
+            "",
+            "\n",
+            "\n0 0 1\n",
+            "0 0 1\n\n",
+            "0 0 1\n\n1 1 1\n",
+            "   \n0 0 1\n",
+        ] {
+            assert_eq!(parse_id_map(bad).err(), Some(inval), "{bad:?}");
+        }
+        assert_eq!(parse_id_map("0 0 1").unwrap().len(), 1);
+        assert_eq!(parse_id_map("0 0 1\n").unwrap().len(), 1);
+        assert_eq!(parse_id_map("0 0 1\n1 1 1\n").unwrap().len(), 2);
     }
 }
