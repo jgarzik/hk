@@ -1727,9 +1727,6 @@ layout (file splits and moves), C6 redesign.
   or is throttled. Linux __schedule clears it after pick_next_task,
   under the rq lock. Clear it under the lock on the switching path only;
   on the early return leave it set, or pick (`yield_cpu`).
-- **task: wait4 of INT_MIN is ECHILD** (C1). `sys_wait4`
-  (`task/proc.rs`) hands `i32::MIN` to `wait_target`; Linux kernel_wait4
-  returns ESRCH first. Add the test.
 - **task: futex argument checks differ** (C1). In `task/futex.rs`:
   `futex_wake` returns 0 for a count of zero or less before it validates
   the key (Linux futex_wake validates, then wakes one waiter);

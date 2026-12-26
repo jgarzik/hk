@@ -192,6 +192,10 @@ pub fn sys_wait4(
         return Err(KernelError::InvalidArgument);
     }
 
+    // Its negation names no group (Linux kernel_wait4)
+    if pid == i64::from(i32::MIN) {
+        return Err(KernelError::NoProcess);
+    }
     let current_pid = super::current::current_pid();
     let pid = wait_target(pid).ok_or(KernelError::NoChild)?;
 
