@@ -139,7 +139,8 @@ fn area_of(vma: &super::Vma) -> Area {
 /// [`DriverPages`], Linux `vm_insert_pages` from `f_op->mmap`), page
 /// `i` of it at `vma.start + i` pages, until the driver has no more;
 /// the mmap_lock held for writing (`map`). Read-only and copy-on-write
-/// in a private mapping. ENOMEM if a page table cannot be allocated.
+/// in a private mapping. ENOMEM if a page table cannot be allocated, or
+/// in an address space the OOM reaper has been through.
 pub fn insert_driver_pages(
     mm: &Mm,
     map: &VmaMap,
@@ -158,7 +159,10 @@ pub fn insert_driver_pages(
             FRAME_ALLOCATOR.decref(page);
             return Err(KernelError::OutOfMemory);
         };
-        do_fault(mm, ptep, ptep.get(), page, addr, &area, !area.shared);
+        // Refused only in an address space the OOM reaper is taking
+        // apart, whose tasks are dying
+        do_fault(mm, ptep, ptep.get(), page, addr, &area, !area.shared)
+            .map_err(|_| KernelError::OutOfMemory)?;
         addr += PAGE_SIZE;
     }
     Ok(())
@@ -331,7 +335,7 @@ fn fault(mm: &Mm, addr: u64, access: Access, major: &mut bool) -> Result<(), VmF
         return do_swap_page(mm, ptep, pte, addr, &area, access, major);
     }
     let fp = fault_page(addr, &area, access, major)?;
-    do_fault(mm, ptep, pte, fp.phys, addr, &area, fp.wp);
+    do_fault(mm, ptep, pte, fp.phys, addr, &area, fp.wp)?;
     // Mapped under the page lock (Linux finish_fault): see filemap::fault
     drop(fp.guard);
     drop(map);
@@ -431,6 +435,13 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
     // a table or a page first
     let pmd = t.pmd_alloc(mm, base).ok();
     let l = crate::mm::pgtable::ptl::pt_lock(mm);
+    if mm.unstable() {
+        // The OOM reaper has been through (Linux
+        // __do_huge_pmd_anonymous_page: check_stable_address_space):
+        // the small-page path reports it
+        drop(l);
+        return false;
+    }
     let entry = crate::arch::paging::mk_pmd(phys, flags);
     let Some(pmd) = pmd.filter(|p| p.set_huge(&l, entry)) else {
         // Release `pt_lock` before dropping `pt` and `frame`.
@@ -588,8 +599,19 @@ fn file_page(
 
 /// Map `page` (with its reference for the PTE) at `addr`, where the
 /// entry held `old` (none); read-only with `wp` (a private mapping's
-/// page-cache page: the first write copies it)
-fn do_fault(mm: &Mm, ptep: Pte<'_>, old: u64, page: u64, addr: u64, area: &Area, wp: bool) {
+/// page-cache page: the first write copies it). SIGBUS in a private
+/// mapping of an address space the OOM reaper has been through (Linux
+/// check_stable_address_space in do_anonymous_page and finish_fault,
+/// under the PTL): the entry may be empty because its page was taken.
+fn do_fault(
+    mm: &Mm,
+    ptep: Pte<'_>,
+    old: u64,
+    page: u64,
+    addr: u64,
+    area: &Area,
+    wp: bool,
+) -> Result<(), VmFault> {
     let prot = if wp {
         area.prot - Prot::WRITE
     } else {
@@ -599,11 +621,16 @@ fn do_fault(mm: &Mm, ptep: Pte<'_>, old: u64, page: u64, addr: u64, area: &Area,
     // / finish_fault under the PTL): a reverse-map walk never sees the
     // entry without its page's rmap
     let l = ptep.lock();
+    if !area.shared && mm.unstable() {
+        drop(l);
+        FRAME_ALLOCATOR.decref(page);
+        return Err(VmFault::Bus);
+    }
     if !l.set(addr, old, paging::mk_pte(page, prot)) {
         drop(l);
         // A racing fault mapped the page first: this one never was
         FRAME_ALLOCATOR.decref(page);
-        return;
+        return Ok(());
     }
     if area.anon_private() {
         add_anon(page, area, addr);
@@ -617,6 +644,7 @@ fn do_fault(mm: &Mm, ptep: Pte<'_>, old: u64, page: u64, addr: u64, area: &Area,
     flush_tlb_page(mm, addr);
     drop(l);
     mm.add_rss(1);
+    Ok(())
 }
 
 /// The private mapping that just mapped `phys` owns it alone (Linux

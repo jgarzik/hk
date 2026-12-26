@@ -305,6 +305,7 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
 
     mm::reclaim::shrinker::init();
     mm::reclaim::vmscan::start_kswapd();
+    mm::reclaim::oom_kill::start_oom_reaper();
     mm::alloc::fault_inject::init_debugfs();
 
     if let Some(fs) = crate::fs::FsStruct::new_root() {

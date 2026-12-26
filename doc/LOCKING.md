@@ -712,9 +712,11 @@ Address space: mmap_lock (sleeping RwSem; under i_rwsem: a write's user
     trylock only, a memcg OOM sleeps for it; no sleeping lock is taken
     under it) → an RCU read section over
     the task list, in which Task.cgroup, SignalStruct.oom_mm,
-    alloc_lock and TASKLIST read → alloc_lock are each taken
-    and dropped (OOM victim selection never takes mmap_lock, allocates
-    nothing and drops no reference there; never reverse);
+    alloc_lock, TASKLIST read and TASKLIST read → alloc_lock are each
+    taken and dropped (OOM victim selection never takes mmap_lock, allocates
+    nothing and drops no reference there; never reverse), then
+    REAP_LIST (spin leaf; the OOM reaper thread takes it alone, and a
+    victim's mmap_lock for reading by trylock only);
     SWAP_INFO (SpinRwLock, swapon/swapoff); SHRINKERS (SpinRwLock,
     shrinker registration/reclaim); BdiWriteback.{pass, list_lock}
     (sleeping pass → list_lock → Inode.i_lock); MEMCG_TABLE (IrqRwLock);
@@ -2625,9 +2627,10 @@ pub struct Zone {
   `OOM_LOCK`, so the lock is last among sleeping locks. A memcg OOM
   (`oom_lock`, from a charge or from `pagefault_out_of_memory` after
   the fault released `mmap_lock`) sleeps for it. The page fault itself
-  runs no system OOM killer. An allocation waits for victims to die
-  for a bounded time (`OOM_WAIT_TICKS`), then fails: there is no
-  oom_reaper to free a victim that cannot run. Victim scoring
+  runs no system OOM killer. An allocation goes round (a tick of
+  sleep each time) while a victim is on its way out; a victim that
+  cannot run does not hold it for ever, because of the reaper below.
+  Victim scoring
   (`oom_badness`) reads only lock-free atomic counters on `Mm`
   (`rss_pages`, `swap_ents`, `oom_skip`) and
   `SignalStruct.oom_score_adj`, NEVER taking any task's `mmap_lock`.
@@ -2655,8 +2658,32 @@ pub struct Zone {
   `SignalStruct.oom_mm` (leaf) |
   `alloc_lock` | `TASKLIST.read()` -> `alloc_lock` }, each dropped
   before the next -> `alloc_lock` of the chosen task, then an RCU walk
-  taking each leader's `alloc_lock` in turn (`task_will_free_mem`) ->
-  `SignalStruct.oom_mm` (leaf) -> `send_group_sig_info`.
+  asking of each process whether it shares the address space
+  (`process_shares_mm`: `alloc_lock`, `TASKLIST.read()` ->
+  `alloc_lock`) and is exiting (`task_exiting`: `TASKLIST.read()` for
+  the thread list) -> `SignalStruct.oom_mm` (leaf) ->
+  `send_group_sig_info` to the victim and, one at a time outside the
+  walk, to each process sharing its memory (`kill_sharers`) ->
+  `REAP_LIST` (leaf).
+- The OOM reaper (`oom_reaper`, a kernel thread; Linux oom_reaper):
+  `REAP_LIST` (`Spinlock`, a leaf, thread context) holds the victims'
+  address spaces, a count reference each, linked through the `Mm`
+  (nothing is allocated to queue one); `queue_oom_reaper` adds one
+  under `OOM_LOCK`, once per address space, and the thread takes them
+  off with no other lock held. After `OOM_REAPER_DELAY` it takes the
+  victim's `mmap_lock` for reading, by trylock only (a few tries: the
+  holder for writing may be the very task the victim waits for), sets
+  `Mm.unstable` and zaps the private mappings as an unmap does (PTE
+  locks, a gather per VMA); then, reaped or not, it sets `oom_skip`.
+  It takes neither `OOM_LOCK` nor any lock of the victim's tasks, and
+  allocates nothing that can wait (the gather's batch pages are
+  `Gfp::NOWAIT`). `exit_mmap` holds `mmap_lock` for writing across its
+  teardown and sets `oom_skip` under it, so the reaper either works
+  before it or finds the flag. A fault reads `Mm.unstable` under the
+  PTE lock (the page_table_lock for a huge page) before it maps a
+  fresh page in a private mapping (`fault::do_fault`, Linux
+  check_stable_address_space): SIGBUS, so that nothing reads zeroes
+  where the reaper took a page.
 - `MEMCG_TABLE` (`IrqRwLock<MemcgTable>`): fixed 2048-slot BSS table
   with `live_mask` and `free_mask` bitmaps mapping non-root memory
   cgroup slot IDs (`Page.memcg_id`, immutable after creation) to

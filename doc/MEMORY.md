@@ -198,7 +198,13 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   task that is already exiting is only marked the victim. Every thread
   of the victim allocates from half of the minimum reserve (Linux
   ALLOC_OOM) and fails rather than wait for a kill; `Gfp::NOFAIL`
-  never fails. A page read back from
+  never fails. Other processes
+  sharing the victim's address space are killed with it. A victim
+  that has not exited two seconds later is reaped (`oom_reaper`,
+  Linux's): its private mappings are zapped under its `mmap_lock`
+  (read, trylock), later faults on them are SIGBUS (MMF_UNSTABLE),
+  and the address space is hidden from the OOM killer, so the next
+  round finds memory or another victim. A page read back from
   swap keeps its slot as a clean copy, unless swap is over half full
   (Linux `vm_swap_full`). A page fault that still comes back without
   memory is taken again (Linux pagefault_out_of_memory). `mlock` that

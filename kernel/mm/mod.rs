@@ -1037,11 +1037,27 @@ pub struct Mm {
     /// Swap PTEs in user page tables (Linux MM_SWAPENTS)
     swap_ents: AtomicI64,
     /// Skip this mm in OOM selection (Linux MMF_OOM_SKIP): set once `exit_mmap`
-    /// has freed and uncharged all user pages
+    /// has freed and uncharged all user pages, or the OOM reaper is done
+    /// with it
     oom_skip: AtomicBool,
+    /// The OOM reaper took its private pages away (Linux MMF_UNSTABLE):
+    /// a fault that would map a fresh page where one was is SIGBUS, so
+    /// nothing reads zeroes for the data it had. Set before the first
+    /// page goes, read under the PTE lock.
+    unstable: AtomicBool,
+    /// Its place on the OOM reaper's list (`oom_kill::REAP_LIST`), on
+    /// which it goes once (Linux MMF_OOM_REAP_QUEUED), the tick from
+    /// which the reaper may take it (Linux oom_reaper_timer) and the
+    /// victim's pid for its log line; the last two written once, by
+    /// whoever queued it, before it is on the list
+    oom_reap: crate::util::list::Link,
+    oom_reap_queued: AtomicBool,
+    oom_reap_at: AtomicU64,
+    oom_reap_pid: AtomicU64,
 }
 
 crate::owned_adapter!(pub MmlistLink, Mm, mmlist, mmlist_owner);
+crate::adapter!(pub(in crate::mm) OomReapLink, Mm, oom_reap);
 
 /// Every address space that may hold swap entries, a reference each
 /// (Linux init_mm.mmlist under mmlist_lock): linked when it first gets
@@ -1205,6 +1221,47 @@ impl Mm {
     pub fn set_oom_skip(&self) {
         self.oom_skip.store(true, Ordering::Release);
     }
+
+    /// The OOM reaper has taken pages of it away (Linux
+    /// `check_stable_address_space`): read under the PTE lock by a fault
+    /// about to map a fresh private page
+    #[inline]
+    pub fn unstable(&self) -> bool {
+        self.unstable.load(Ordering::Acquire)
+    }
+
+    /// Mark `MMF_UNSTABLE`, before the reaper's first zap
+    pub(in crate::mm) fn set_unstable(&self) {
+        self.unstable.store(true, Ordering::Release);
+    }
+
+    /// Claim the address space of victim `pid` for the OOM reaper's
+    /// list, to be reaped from tick `at` on: false if it was queued
+    /// before (Linux MMF_OOM_REAP_QUEUED)
+    pub(in crate::mm) fn queue_oom_reap(&self, at: u64, pid: crate::task::Pid) -> bool {
+        if self.oom_reap_queued.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.oom_reap_at.store(at, Ordering::Release);
+        self.oom_reap_pid.store(pid, Ordering::Release);
+        true
+    }
+
+    /// The tick from which the OOM reaper may take it
+    pub(in crate::mm) fn oom_reap_at(&self) -> u64 {
+        self.oom_reap_at.load(Ordering::Acquire)
+    }
+
+    /// The victim it was queued for
+    pub(in crate::mm) fn oom_reap_pid(&self) -> crate::task::Pid {
+        self.oom_reap_pid.load(Ordering::Acquire)
+    }
+
+    /// The mmap_lock for reading if it is free (the OOM reaper, which
+    /// must not wait behind a victim's own lock holder)
+    pub(in crate::mm) fn mmap_read_try(&self) -> Option<RwSemReadGuard<'_, VmaMap>> {
+        self.map.try_read()
+    }
 }
 
 impl Drop for Mm {
@@ -1243,6 +1300,11 @@ impl MmRef {
                 rss_pages: AtomicI64::new(0),
                 swap_ents: AtomicI64::new(0),
                 oom_skip: AtomicBool::new(false),
+                unstable: AtomicBool::new(false),
+                oom_reap: crate::util::list::Link::new(),
+                oom_reap_queued: AtomicBool::new(false),
+                oom_reap_at: AtomicU64::new(0),
+                oom_reap_pid: AtomicU64::new(0),
             }
         });
         mm.map(MmRef).inspect_err(|_| {

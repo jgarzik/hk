@@ -1375,18 +1375,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **mm: no OOM reaper** (C1). An OOM victim's memory comes back only
-  when the victim itself runs `exit_mmap`. One that cannot run (it
-  waits, not killable, for a lock the allocating task holds) frees
-  nothing: `Pgdat::may_oom` (`mm/alloc/pgdat.rs`) waits `OOM_WAIT_TICKS`
-  for it and then fails the allocation, and no other victim is chosen
-  meanwhile (`oom_evaluate`: `Eval::Abort`). Linux's oom_reaper kthread
-  unmaps the victim's private memory under its mmap_lock (trylock,
-  retried), marks the mm MMF_UNSTABLE so a fault on it gets SIGBUS, and
-  sets MMF_OOM_SKIP whether it could or not, so the next round picks
-  another victim (`oom_reap_task`, `__oom_reap_task_mm`). Add the
-  kthread and `check_stable_address_space` in the fault; then drop the
-  bounded wait.
 - **mm: the VMA map's nodes allocate infallibly** (C1).
   `VmaMap.vmas` (`mm/mod.rs`) is a `BTreeMap`: `insert_commit`,
   `split_vma` and `dup_mm` insert after their fallible steps, and a node

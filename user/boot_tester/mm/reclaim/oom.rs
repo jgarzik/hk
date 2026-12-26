@@ -32,6 +32,11 @@
 //!   back
 //! - OOM_MLOCK_KILL (hk only): mlock of more memory than there is does
 //!   not return: the process is killed, and the memory comes back
+//! - OOM_REAP_STUCK (hk only): the victim cannot die, because it
+//!   sleeps for the inode lock of a file that the allocating process
+//!   holds across its write; the write neither fails nor hangs: the
+//!   OOM reaper (Linux oom_reaper) takes the victim's memory away,
+//!   the write goes on, and the victim dies once the lock is free
 //!
 //! The OOM_*_KILL tests fill all of RAM, sized from MemTotal; above 4GB
 //! they are skipped (mm_life::exhaust_ok)
@@ -46,14 +51,15 @@ use hk_syscall::{IPC_CREAT, IPC_PRIVATE, MAP_FIXED, shm, sys_shmctl, sys_shmget}
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_DONTUNMAP, MREMAP_MAYMOVE, O_NONBLOCK, O_RDONLY,
     O_WRONLY, PROT_READ, PROT_WRITE, RLIMIT_AS, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLimit, Timespec,
-    sys_close, sys_exit, sys_fork, sys_mlock, sys_nanosleep, sys_open, sys_pipe2, sys_read,
-    sys_setresuid, sys_setrlimit, sys_wait4, sys_write,
+    sys_close, sys_exit, sys_fork, sys_kill, sys_memfd_create, sys_mlock, sys_nanosleep, sys_open,
+    sys_pipe2, sys_pwrite64, sys_read, sys_setresuid, sys_setrlimit, sys_wait4, sys_write,
 };
 
 const MAP_NORESERVE: u32 = 0x4000;
 const ENOMEM: i64 = -12;
 const EAGAIN: i64 = -11;
 const SIGKILL: i32 = 9;
+const WNOHANG: i32 = 1;
 const PAGE: u64 = 4096;
 const MB: u64 = 1 << 20;
 
@@ -69,6 +75,108 @@ pub fn run_tests() {
     fault_kill(b"OOM_SPARSE_KILL", hog_sparse);
     fault_kill(b"OOM_PIPE_KILL", pipe_hog);
     fault_kill(b"OOM_MLOCK_KILL", mlock_hog);
+    reap_stuck();
+}
+
+fn reap_stuck() {
+    let name = b"OOM_REAP_STUCK";
+    if host_mode() {
+        skip(name, b"Linux OOM killer victim choice depends on the host");
+        return;
+    }
+    if !exhaust_ok(name) {
+        return;
+    }
+    settle();
+    let r = in_child(reap_stuck_child);
+    verdict_detail(name, r == 0, r);
+}
+
+/// Write `v` to this process's oom_score_adj
+fn set_oom_adj(v: &[u8]) -> bool {
+    let adj = sys_open(c"/proc/self/oom_score_adj", O_WRONLY, 0);
+    let ok = adj >= 0 && sys_write(adj as u64, v) == v.len() as i64;
+    sys_close(adj as u64);
+    ok
+}
+
+/// The victim of OOM_REAP_STUCK: the first choice (oom_score_adj 1000),
+/// holding `len` bytes of anonymous memory, it says so on `ready` and
+/// then writes a byte of `fd` over and over, each write taking the
+/// file's inode lock, for which it sleeps while the writer has it
+fn reap_victim(fd: i32, ready: i32, len: u64) -> ! {
+    if !set_oom_adj(b"1000") {
+        sys_exit(7);
+    }
+    let mut vm = Space::new();
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+    let p = vm.mmap(0, len, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if p < 0 {
+        sys_exit(2);
+    }
+    let mut a = p as u64;
+    while a < p as u64 + len {
+        vm.put::<u8>(a, 1);
+        a += PAGE;
+    }
+    sys_write(ready as u64, b"r");
+    loop {
+        sys_pwrite64(fd, &PIPE_DATA[..1], 0);
+    }
+}
+
+/// Child: the writer of OOM_REAP_STUCK, which cannot be killed
+/// (oom_score_adj -1000). With the victim holding 60% of free memory
+/// it writes another 60% into a memory file, 64KB a write. The write
+/// that finds no memory has the inode lock, the victim waits for it:
+/// every write must still be whole, and the victim dead by SIGKILL at
+/// the end.
+fn reap_stuck_child() -> u64 {
+    let len = (meminfo(b"MemFree:").max(0) as u64 * 1024 * 6 / 10) & !(PAGE - 1);
+    let fd = sys_memfd_create(c"oom_reap", 0);
+    let mut ready = [0i32; 2];
+    if len == 0 || fd < 0 || sys_pipe2(&mut ready, 0) < 0 {
+        return 2;
+    }
+    let victim = sys_fork();
+    if victim == 0 {
+        reap_victim(fd as i32, ready[1], len);
+    }
+    let mut b = [0u8; 1];
+    if victim < 0 || sys_read(ready[0] as u64, &mut b[..]) != 1 || !set_oom_adj(b"-1000") {
+        sys_kill(victim, SIGKILL as u32);
+        return 3;
+    }
+    let mut short = false;
+    let mut done = 0;
+    while done < len && !short {
+        short = sys_write(fd as u64, &PIPE_DATA[..]) != PIPE_DATA.len() as i64;
+        done += PIPE_DATA.len() as u64;
+    }
+    sys_close(fd as u64);
+    // Dying takes the victim a moment once the lock is free; alive
+    // after that, memory never ran out and the test met nothing
+    let mut st = 0i32;
+    let mut gone = false;
+    for _ in 0..100 {
+        gone = sys_wait4(victim, Some(&mut st), WNOHANG, None) == victim;
+        if gone {
+            break;
+        }
+        settle();
+    }
+    if !gone {
+        sys_kill(victim, SIGKILL as u32);
+        sys_wait4(victim, Some(&mut st), 0, None);
+        return 5;
+    }
+    if short {
+        return 6;
+    }
+    if st & 0x7f != SIGKILL {
+        return 4;
+    }
+    0
 }
 
 /// Child: mlock more than the machine has; it must not return
