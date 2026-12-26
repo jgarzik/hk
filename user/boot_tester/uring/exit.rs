@@ -12,15 +12,23 @@
 //!   inherited. Its parent sees the timeout end ETIME; the pipe poll
 //!   ends ECANCELED at the exit (a whole group goes: nobody is left to
 //!   act on the event), or as above up to Linux 6.x
+//! - IO_URING_EXIT_HELD_TIMEOUT, IO_URING_EXIT_HELD_POLL: a thread arms
+//!   a timeout (a poll of a pipe) with a poll of the ring's own fd
+//!   linked behind it, and exits. The parked link has its file, the
+//!   ring, from the submit (hk; Linux up to 6.x, io_req_prep_async), so
+//!   the chain holds an io_uring file and ends at the exit, ECANCELED
+//!   (Linux io_match_linked). Later Linux looks a link's file up when
+//!   its turn comes: nothing holds the ring and the chain stays, the
+//!   timeout runs out and fails the link (the pipe poll ends as above)
 
 use super::Ring;
 use super::wait::now_ms;
 use crate::harness::{R, check, report_r};
-use crate::helpers::sleep_ms;
+use crate::helpers::{host_mode, sleep_ms};
 use crate::thread::Thread;
 use hk_syscall::{
-    IORING_OP_POLL_ADD, IORING_OP_TIMEOUT, IoUringSqe, Timespec, sys_close, sys_exit, sys_fork,
-    sys_pipe2, sys_wait4, sys_write,
+    IORING_OP_POLL_ADD, IORING_OP_TIMEOUT, IOSQE_IO_LINK, IoUringSqe, Timespec, sys_close,
+    sys_exit, sys_fork, sys_pipe2, sys_wait4, sys_write,
 };
 
 const ECANCELED: i32 = -125;
@@ -31,6 +39,9 @@ const POLLIN: u32 = 1;
 const PIPE: u64 = 1;
 const TIMEOUT: u64 = 2;
 const RING: u64 = 3;
+/// user_data of a chain's head and of the poll of the ring linked to it
+const HEAD: u64 = 5;
+const LINK: u64 = 6;
 /// The timeout, ms
 const T_MS: i64 = 500;
 
@@ -39,6 +50,19 @@ static TH: Thread = Thread::new();
 pub fn run_tests() {
     report_r(b"IO_URING_THREAD_EXIT", run(true));
     report_r(b"IO_URING_GROUP_EXIT", run(false));
+    report_r(b"IO_URING_EXIT_HELD_TIMEOUT", held(true));
+    report_r(b"IO_URING_EXIT_HELD_POLL", held(false));
+}
+
+/// What a task arms before it exits
+#[derive(Clone, Copy, PartialEq)]
+enum What {
+    /// A pipe poll, a timeout and a poll of another ring
+    Three,
+    /// A timeout, a poll of the ring itself linked to it
+    TimeoutLink,
+    /// A pipe poll, a poll of the ring itself linked to it
+    PollLink,
 }
 
 /// What the exiting task works on
@@ -48,14 +72,15 @@ struct Arm {
     other: Ring,
     p: [i32; 2],
     ts: Timespec,
+    what: What,
     /// The submit's result
     n: i64,
     /// The results by user_data
-    got: [Option<i32>; 4],
+    got: [Option<i32>; 8],
 }
 
 impl Arm {
-    fn new() -> Result<Self, (&'static [u8], i64)> {
+    fn new(what: What) -> Result<Self, (&'static [u8], i64)> {
         let mut p = [0i32; 2];
         let n = sys_pipe2(&mut p, 0);
         check(b"pipe", n == 0, n)?;
@@ -68,24 +93,47 @@ impl Arm {
                 tv_sec: 0,
                 tv_nsec: T_MS * 1_000_000,
             },
+            what,
             n: 0,
-            got: [None; 4],
+            got: [None; 8],
         })
     }
 
-    /// Submit the three requests
-    fn arm(&mut self) {
-        let mut p = IoUringSqe::new(IORING_OP_POLL_ADD, self.p[0], PIPE);
+    fn poll(&mut self, fd: i32, ud: u64, flags: u8) {
+        let mut p = IoUringSqe::new(IORING_OP_POLL_ADD, fd, ud);
         p.op_flags = POLLIN;
+        p.flags = flags;
         self.r.push(p);
+    }
+
+    fn timeout(&mut self, ud: u64, flags: u8) {
         let ts = (&raw const self.ts) as u64;
-        // SAFETY: `ts` is read at the submit below
-        self.r
-            .push(unsafe { IoUringSqe::mem(IORING_OP_TIMEOUT, -1, ts, 1, 0, TIMEOUT) });
-        let mut q = IoUringSqe::new(IORING_OP_POLL_ADD, self.other.fd, RING);
-        q.op_flags = POLLIN;
-        self.r.push(q);
-        self.n = self.r.enter(3, 0, 0);
+        // SAFETY: `ts` is read at the submit that follows
+        let mut t = unsafe { IoUringSqe::mem(IORING_OP_TIMEOUT, -1, ts, 1, 0, ud) };
+        t.flags = flags;
+        self.r.push(t);
+    }
+
+    /// Submit the requests of `what`
+    fn arm(&mut self) {
+        let (rd, me, other) = (self.p[0], self.r.fd, self.other.fd);
+        match self.what {
+            What::Three => {
+                self.poll(rd, PIPE, 0);
+                self.timeout(TIMEOUT, 0);
+                self.poll(other, RING, 0);
+            }
+            What::TimeoutLink => {
+                self.timeout(HEAD, IOSQE_IO_LINK);
+                self.poll(me, LINK, 0);
+            }
+            What::PollLink => {
+                self.poll(rd, HEAD, IOSQE_IO_LINK);
+                self.poll(me, LINK, 0);
+            }
+        }
+        let n = if self.what == What::Three { 3 } else { 2 };
+        self.n = i64::from(self.r.enter(n, 0, 0) == i64::from(n));
     }
 
     /// Take the CQEs there are; false for one that is not expected
@@ -130,12 +178,12 @@ fn arm_exit(a: &mut Arm, thread: bool) -> R {
         let tid = TH.start(thread_arm, (&raw mut *a) as u64);
         check(b"clone", tid > 0, tid)?;
         check(b"join", TH.join(), 0)?;
-        return check(b"submitted", a.n == 3, a.n);
+        return check(b"submitted", a.n == 1, a.n);
     }
     let pid = sys_fork();
     if pid == 0 {
         a.arm();
-        sys_exit(u64::from(a.n != 3));
+        sys_exit(u64::from(a.n != 1));
     }
     check(b"fork", pid > 0, pid)?;
     let mut st = 0i32;
@@ -144,11 +192,11 @@ fn arm_exit(a: &mut Arm, thread: bool) -> R {
 }
 
 fn run(thread: bool) -> R {
-    let mut a = Arm::new()?;
+    let mut a = Arm::new(What::Three)?;
     arm_exit(&mut a, thread)?;
     sleep_ms(50);
     check(b"cqes at exit", a.reap(), 0)?;
-    let [_, pipe, timeout, ring] = a.got;
+    let [_, pipe, timeout, ring, ..] = a.got;
     let v = |g: Option<i32>| i64::from(g.unwrap_or(0));
     check(b"ring poll ended at exit", ring == Some(ECANCELED), v(ring))?;
     check(b"timeout outlives the exit", timeout.is_none(), v(timeout))?;
@@ -165,4 +213,38 @@ fn run(thread: bool) -> R {
     check(b"pipe poll without its task", ended, v(res))?;
     sleep_ms(20);
     check(b"nothing else", a.reap(), 0)
+}
+
+fn held(timeout: bool) -> R {
+    let what = if timeout {
+        What::TimeoutLink
+    } else {
+        What::PollLink
+    };
+    let mut a = Arm::new(what)?;
+    arm_exit(&mut a, true)?;
+    sleep_ms(50);
+    check(b"cqes at exit", a.reap(), 0)?;
+    let v = |g: Option<i32>| i64::from(g.unwrap_or(0));
+    let (head, link) = (a.got[HEAD as usize], a.got[LINK as usize]);
+    if head.is_some() || !host_mode() {
+        check(b"head ended at exit", head == Some(ECANCELED), v(head))?;
+        return check(b"link ended at exit", link == Some(ECANCELED), v(link));
+    }
+    // A Linux that has not looked the link's file up yet
+    check(b"chain stays", link.is_none(), v(link))?;
+    if !timeout {
+        let n = sys_write(a.p[1] as u64, b"x");
+        check(b"write", n == 1, n)?;
+    }
+    check(b"head cqe", a.wait(HEAD), 0)?;
+    check(b"link cqe", a.wait(LINK), 0)?;
+    let (head, link) = (a.got[HEAD as usize], a.got[LINK as usize]);
+    let want = if timeout {
+        head == Some(ETIME)
+    } else {
+        head == Some(ECANCELED) || head == Some(EFAULT)
+    };
+    check(b"head without its task", want, v(head))?;
+    check(b"link failed", link == Some(ECANCELED), v(link))
 }

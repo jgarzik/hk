@@ -122,6 +122,14 @@ impl ArmedTail {
     }
 }
 
+/// Whether a member of the chain `c` holds an io_uring file (Linux
+/// io_match_linked). The members have their files from the submit
+/// here, so the chain parked behind an armed poll or timeout counts
+/// for it.
+pub(super) fn chain_holds_ring(c: &[IoReq]) -> bool {
+    c.iter().any(IoReq::holds_ring)
+}
+
 /// Outcome of running one member of a link chain (`IoReq::run_linked`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LinkedOutcome {
@@ -475,6 +483,16 @@ impl IoReq {
                 .is_some_and(|f| !kiocb::is_bounded_file(f));
         }
         opdef::op_def(self.opcode).is_some_and(|d| d.flags.contains(OpFlags::UNBOUND_WQ))
+    }
+
+    /// Whether its file is an io_uring file (Linux REQ_F_INFLIGHT,
+    /// io_req_track_inflight): a request that holds one ends at its
+    /// task's exit, or a ring could keep itself (or two each other)
+    /// alive for good
+    pub fn holds_ring(&self) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|f| super::get_io_uring(f).is_some())
     }
 
     /// Whether it waits, in its worker, where Linux parks the request

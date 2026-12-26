@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::abi::*;
-use super::req::{ArmedTail, IoReq, IssueFlags, IssueResult, OpData, done};
+use super::req::{ArmedTail, IoReq, IssueFlags, IssueResult, OpData, chain_holds_ring, done};
 use super::tctx::{Tctx, tctx};
 use super::{IoRing, Submit};
 use crate::fs::FileRef;
@@ -84,6 +84,10 @@ pub struct PollArm {
     events: u32,
     multishot: bool,
     sqe_flags: u8,
+    /// It, or a request of the chain parked behind it, holds an
+    /// io_uring file (Linux io_match_linked: REQ_F_INFLIGHT), set when
+    /// armed: its task's exit ends it, whoever stays
+    tracked: bool,
     /// Counted against `IoRing.inflight` while armed so `IOSQE_IO_DRAIN` waits
     /// until final completion, cancellation, or teardown.
     counted_ring: AtomicBool,
@@ -142,14 +146,14 @@ impl PollQueue for UringPollSink<'_> {
 }
 
 impl PollArm {
+    /// The armed form of the poll request `req`
     fn new(
-        ring: &Arc<IoRing>,
+        req: &IoReq,
         owner_tctx: Weak<Tctx>,
-        user_data: u64,
         target: PollTarget,
         events: u32,
         multishot: bool,
-        sqe_flags: u8,
+        tracked: bool,
     ) -> KernelResult<Arc<Self>> {
         // Preallocate an empty slot for the work item and bind its `Weak<Self>`
         // once `Arc<Self>` exists (avoids `arc_nofail` panic on OOM).
@@ -162,13 +166,14 @@ impl PollArm {
             }
         })?))?;
         let arm = try_arc(Self {
-            ring: Arc::downgrade(ring),
+            ring: Arc::downgrade(&req.ring),
             owner_tctx,
-            user_data,
+            user_data: req.user_data,
             target,
             events,
             multishot,
-            sqe_flags,
+            sqe_flags: req.sqe_flags,
+            tracked,
             counted_ring: AtomicBool::new(false),
             tail: Mutex::new(None),
             regs: Mutex::new(Vec::new()),
@@ -271,12 +276,6 @@ impl PollArm {
         drop(regs_guard);
         drop(dropped);
         won
-    }
-
-    /// Whether it holds an io_uring file (Linux REQ_F_INFLIGHT, the
-    /// tracked requests): its task's exit ends it, whoever stays
-    fn tracked(&self) -> bool {
-        matches!(self.target, PollTarget::Ring { .. })
     }
 
     /// Whether its task exits or is gone: nobody is left to take the
@@ -468,6 +467,7 @@ pub(super) fn issue_poll_add_with_tail(
     // `FileRef` on `PollArm` or `PollReg`) to prevent self-poll / mutual-poll
     // reference cycles.
     let target_ring = super::get_io_uring(&file);
+    let tracked = target_ring.is_some() || chain_holds_ring(tail_rev);
     let target = match &target_ring {
         Some(tr) => PollTarget::Ring {
             target: Arc::downgrade(tr),
@@ -477,13 +477,12 @@ pub(super) fn issue_poll_add_with_tail(
     };
 
     let arm = match PollArm::new(
-        &req.ring,
+        &req,
         Arc::downgrade(&owner_tctx),
-        req.user_data,
         target,
         events,
         multishot,
-        req.sqe_flags,
+        tracked,
     ) {
         Ok(a) => a,
         Err(e) => return done(Err(e)),
@@ -691,7 +690,7 @@ pub fn cancel_tctx_polls(ring: &IoRing, owner: &Tctx, all: bool) {
             let pos = polls.iter().position(|a| {
                 a.owner_tctx.strong_count() > 0
                     && core::ptr::eq(a.owner_tctx.as_ptr(), owner)
-                    && (all || a.tracked())
+                    && (all || a.tracked)
             });
             pos.map(|i| polls.remove(i))
         };

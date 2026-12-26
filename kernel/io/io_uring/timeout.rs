@@ -33,7 +33,9 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::abi::*;
-use super::req::{ArmedTail, IoReq, IssueFlags, IssueResult, OpData, TimeoutPrep, done};
+use super::req::{
+    ArmedTail, IoReq, IssueFlags, IssueResult, OpData, TimeoutPrep, chain_holds_ring, done,
+};
 use super::tctx::{Tctx, tctx};
 use super::{Cq, IoRing, Submit};
 use crate::fs::FileRef;
@@ -75,6 +77,10 @@ pub struct TimeoutArm {
     sqe_flags: u8,
     /// True if a linked chain tail was attached when armed (immutable).
     has_tail: bool,
+    /// A request of that tail holds an io_uring file (Linux
+    /// io_match_linked: REQ_F_INFLIGHT; immutable): its task's exit
+    /// ends the timeout, whoever stays
+    tracked: bool,
     /// Whether the linked tail should continue (`true`) or cancel (`false`),
     /// stored under `IoRing.cq` before moving to `cq.reap_timeouts`.
     tail_continue: AtomicBool,
@@ -108,6 +114,7 @@ impl TimeoutArm {
         prep: TimeoutPrep,
         sqe_flags: u8,
         has_tail: bool,
+        tracked: bool,
     ) -> KernelResult<Arc<Self>> {
         let arm = try_arc(Self {
             link: Link::new(),
@@ -119,6 +126,7 @@ impl TimeoutArm {
             etime_success: prep.etime_success,
             sqe_flags,
             has_tail,
+            tracked,
             tail_continue: AtomicBool::new(false),
             tail: Mutex::new(None),
             done: AtomicBool::new(false),
@@ -319,6 +327,7 @@ pub(super) fn issue_timeout_with_tail(
         prep,
         req.sqe_flags,
         has_tail,
+        chain_holds_ring(tail_rev),
     ) {
         Ok(a) => a,
         Err(e) => return done(Err(e)),
@@ -483,7 +492,7 @@ pub fn cancel_timeouts(ring: &IoRing, target: u64, all: bool) -> i32 {
 
 /// Cancel every armed [`TimeoutArm`] on `ring` submitted by `owner` (called on
 /// task exit/exec via `Tctx::cancel`).
-pub fn cancel_tctx_timeouts(ring: &IoRing, owner: &Tctx) {
+pub fn cancel_tctx_timeouts(ring: &IoRing, owner: &Tctx, all: bool) {
     reap_done_timeouts(ring);
     let mut cancelled = 0u32;
     let mut removed = ArcList::<TimeoutAdapter>::new();
@@ -491,7 +500,10 @@ pub fn cancel_tctx_timeouts(ring: &IoRing, owner: &Tctx) {
         let mut cq = ring.cq.lock();
         let mut keep = ArcList::<TimeoutAdapter>::new();
         while let Some(arm) = cq.timeouts.pop_front() {
-            if arm.owner_tctx.strong_count() > 0 && core::ptr::eq(arm.owner_tctx.as_ptr(), owner) {
+            let mine = arm.owner_tctx.strong_count() > 0
+                && core::ptr::eq(arm.owner_tctx.as_ptr(), owner)
+                && (all || arm.tracked);
+            if mine {
                 if !arm.done.swap(true, Ordering::AcqRel) {
                     let _ = arm.timer.try_cancel();
                     if arm.has_tail {

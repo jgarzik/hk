@@ -64,14 +64,18 @@ pub struct Tctx {
 /// io_uring_cancel_generic)
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
-    /// A thread exits and its group goes on: the polls that hold an
-    /// io_uring file (Linux's tracked requests, REQ_F_INFLIGHT). The
-    /// rest stays armed: a timeout runs out as ever, a poll's event
-    /// finds no task and ends it ECANCELED (`poll::end_orphan`)
+    /// A thread exits and its group goes on: the polls and timeouts
+    /// that hold an io_uring file, themselves or in the chain parked
+    /// behind them (Linux's tracked requests: io_match_task_safe,
+    /// io_match_linked, REQ_F_INFLIGHT). The rest stays armed: a
+    /// timeout runs out as ever, a poll's event finds no task and ends
+    /// it ECANCELED (`poll::end_orphan`)
     Thread,
     /// The whole group exits, nobody is left to act on a completion:
-    /// every poll, no timeout (Linux io_task_group_exiting:
-    /// IO_CANCEL_ALL | IO_CANCEL_KEEP_TIMEOUTS)
+    /// every poll, and of the timeouts those that hold an io_uring
+    /// file (Linux io_task_group_exiting: IO_CANCEL_ALL |
+    /// IO_CANCEL_KEEP_TIMEOUTS, which leaves io_kill_timeouts the
+    /// tracked ones)
     Group,
     /// exec: all of them (Linux io_uring_task_cancel)
     Exec,
@@ -297,9 +301,7 @@ impl Tctx {
         let rings = core::mem::replace(&mut *self.armed.lock(), KVec::new());
         for r in rings.into_vec().into_iter().filter_map(|w| w.upgrade()) {
             super::poll::cancel_tctx_polls(&r, self, scope != Scope::Thread);
-            if scope == Scope::Exec {
-                super::timeout::cancel_tctx_timeouts(&r, self);
-            }
+            super::timeout::cancel_tctx_timeouts(&r, self, scope == Scope::Exec);
         }
     }
 

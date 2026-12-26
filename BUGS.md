@@ -942,6 +942,14 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   waits for every request still allocated, nr_req_allocated).
 - A queued request with offset -1 does not move the file position (as
   Linux), an inline one does
+- Every member of a link chain gets its file at the submit
+  (`IoReq::prep`), not when its turn comes (Linux io_assign_file at
+  issue; up to 6.x io_req_prep_async took a link's normal file early
+  too, a fixed one never): a member cannot use a descriptor an earlier
+  member opens, and a chain parked behind an armed poll or timeout
+  holds its files, so one that holds an io_uring file ends ECANCELED at
+  its thread's exit (`chain_holds_ring`) where current Linux, with no
+  file yet, leaves it armed
 - IORING_OP_ASYNC_CANCEL looks at the io-wq of the request's submitter
   only (`Tctx::cancel_work`): work another thread queued on the same
   ring is not found there (Linux __io_async_cancel walks

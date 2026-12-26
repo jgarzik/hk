@@ -2266,6 +2266,79 @@ mod tests {
         assert!(timeout::front_timeout_for_test(&shared).is_some());
     }
 
+    /// The chain parked behind an armed timeout or poll holds its
+    /// members' files. One that holds an io_uring file ends at its
+    /// task's exit, like any request that does (Linux REQ_F_INFLIGHT,
+    /// io_match_linked): left armed, the ring it is parked on would
+    /// keep itself alive for good.
+    #[test]
+    fn exit_ends_parked_chain_that_holds_a_ring() {
+        let canceled = KernelError::Canceled.to_errno_neg();
+        for timeout in [true, false] {
+            let ring = IoRing::new_for_test(8, 16);
+            let weak = Arc::downgrade(&ring);
+            let ring_file = make_mock_file(
+                InodeMode::regular(0o600),
+                flags::O_RDWR,
+                &IO_URING_FOPS,
+                ring.clone(),
+            );
+            let mock = Arc::new(MockPollFile {
+                wq: WaitQueue::new(),
+                ready: AtomicU16::new(0),
+                fsync_calls: AtomicUsize::new(0),
+            });
+            let pipe = make_mock_file(InodeMode::fifo(0o600), flags::O_RDWR, &MOCK_POLL_FOPS, mock);
+            let poll = |ud, file| {
+                IoReq::from_data_for_test(
+                    &ring,
+                    ud,
+                    IORING_OP_POLL_ADD,
+                    0,
+                    Some(file),
+                    req::OpData::PollAdd {
+                        events: u32::from(POLLIN | POLLERR | POLLHUP),
+                        multishot: false,
+                    },
+                )
+            };
+            {
+                let _exiting = crate::task::current::set_test_current(make_test_task());
+                let mut tail = alloc::vec![poll(0xD002, ring_file.clone())];
+                let res = if timeout {
+                    let head = IoReq::from_data_for_test(
+                        &ring,
+                        0xD001,
+                        IORING_OP_TIMEOUT,
+                        0,
+                        None,
+                        req::OpData::Timeout(req::TimeoutPrep {
+                            clock: HrClock::Monotonic,
+                            deadline: u64::MAX / 2,
+                            count: 0,
+                            etime_success: false,
+                        }),
+                    );
+                    timeout::issue_timeout_with_tail(head, IssueFlags::NONBLOCK, None, &mut tail)
+                } else {
+                    let head = poll(0xD001, pipe);
+                    poll::issue_poll_add_with_tail(head, IssueFlags::NONBLOCK, None, &mut tail)
+                };
+                assert!(matches!(res, IssueResult::Queued));
+                assert!(tail.is_empty(), "the link is parked");
+                task_cancel(false);
+            }
+            let mut cqes = alloc::vec![];
+            while let Some(c) = ring.rings.test_pop_cqe() {
+                cqes.push((c.user_data, c.res));
+            }
+            assert_eq!(cqes, alloc::vec![(0xD001, canceled), (0xD002, canceled)]);
+            drop(ring);
+            crate::fs::file::fput_close_sync(ring_file);
+            assert!(weak.upgrade().is_none(), "ring leaked (timeout: {timeout})");
+        }
+    }
+
     /// IORING_OP_ASYNC_CANCEL finds work queued on the submitter's io-wq
     /// (Linux io_wq_cancel_cb, IO_WQ_CANCEL_OK): it ends unrun,
     /// ECANCELED, the cancel returns 0, and with
