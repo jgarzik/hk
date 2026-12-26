@@ -125,7 +125,7 @@ impl Sock {
     /// the pending error first; EPIPE once sending is shut down; EAGAIN
     /// without waiting or at the end of SO_SNDTIMEO. A sender that
     /// leaves without room has armed the write-space SIGIO
-    /// (`send_nospace`)
+    /// (`wait_room`)
     pub fn wmem_wait(&self, nonblock: bool) -> Result<(), KernelError> {
         use crate::net::sock::SEND_SHUTDOWN;
         let mut timeo = self.snd_timeo(nonblock);
@@ -140,8 +140,7 @@ impl Sock {
             if self.wmem_room() {
                 return Ok(());
             }
-            self.send_nospace(timeo);
-            timeo = self.wait(timeo, || self.wmem_room() || shut() || self.has_err())?;
+            timeo = self.wait_room(timeo, || self.wmem_room() || shut() || self.has_err())?;
         }
     }
 }

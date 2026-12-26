@@ -11,6 +11,9 @@ use hk_syscall::{
     sys_socket, sys_stat, sys_unlink,
 };
 use hk_syscall::{
+    F_SETFL, F_SETOWN, SigInfo, Timespec, Zeroable, sys_rt_sigprocmask, sys_rt_sigtimedwait,
+};
+use hk_syscall::{
     O_RDONLY, SOCK_DGRAM, SOCK_STREAM, sys_exit, sys_fcntl, sys_fork, sys_getpid, sys_open,
     sys_pidfd_send_signal, sys_pipe, sys_read, sys_setsockopt, sys_wait4, sys_write,
 };
@@ -42,6 +45,7 @@ pub fn run_tests() {
     test_unixfile();
     test_creds_long();
     test_sndtimeo();
+    test_sndtimeo_sigio();
     test_bind_mode();
 }
 
@@ -332,6 +336,57 @@ fn test_creds_long() {
     t.eq(b"one read", r, n as i64);
     let c = cmsg_find(&ctl, clen, SOL_SOCKET, SCM_CREDENTIALS);
     t.ok(b"creds", c.is_some_and(|d| d == cred), clen as i64);
+    close(a);
+    close(b);
+    t.done();
+}
+
+/// A send that gives up at SO_SNDTIMEO leaves the socket marked as
+/// short of room, so the room that comes later raises SIGIO (Linux
+/// sock_alloc_send_pskb sets SOCKWQ_ASYNC_NOSPACE again before it
+/// fails; sock_wake_async sends nothing without it)
+fn test_sndtimeo_sigio() {
+    const SIGIO: u32 = 29;
+    const O_ASYNC: u64 = 0o20000;
+    const SIG_BLOCK: i32 = 0;
+    const SIG_SETMASK: i32 = 2;
+    let mut t = T::new(b"UNIX_SNDTIMEO_SIGIO");
+    let mask = 1u64 << (SIGIO - 1);
+    let mut old = 0u64;
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), Some(&mut old));
+    // SIGIO pending, or arriving within `ms`: the signal or -errno
+    let take = |ms: i64| {
+        let mut info = SigInfo::zeroed();
+        let ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: ms * 1_000_000,
+        };
+        sys_rt_sigtimedwait(&mask, Some(&mut info), Some(&ts))
+    };
+    let (a, b) = pair(SOCK_DGRAM);
+    setint(a, SO_SNDBUF, 4096);
+    let tv: [i64; 2] = [0, 50_000];
+    sys_setsockopt(a, SO_SNDTIMEO, &tv);
+    sys_fcntl(a, F_SETOWN, sys_getpid() as u64);
+    let fl = sys_fcntl(a, F_GETFL, 0);
+    t.eq(b"O_ASYNC", sys_fcntl(a, F_SETFL, fl as u64 | O_ASYNC), 0);
+    // Datagrams nobody reads, until one waits for room in vain
+    let (mut fit, mut last) = (0, 0);
+    while fit < 64 {
+        last = send(a, &[0u8; 1000], 0);
+        if last < 0 {
+            break;
+        }
+        fit += 1;
+    }
+    t.ok(b"some fit", fit > 0 && fit < 64, fit);
+    t.eq(b"timed out", last, EAGAIN);
+    t.eq(b"nothing yet", take(0), EAGAIN);
+    let mut buf = [0u8; 1024];
+    while recv(b, &mut buf, MSG_DONTWAIT) > 0 {}
+    t.eq(b"SIGIO", take(500), i64::from(SIGIO));
+    while take(0) > 0 {}
+    sys_rt_sigprocmask(SIG_SETMASK, Some(&old), None);
     close(a);
     close(b);
     t.done();

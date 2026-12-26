@@ -295,10 +295,16 @@ pub(super) fn wait_memory(
     let left = match r {
         Ok(left) => left,
         Err(KernelError::WouldBlock) => 0,
-        Err(KernelError::Interrupted) if *timeo == TIMEO_FOREVER => {
-            return Err(KernelError::RestartSys);
+        Err(e) => {
+            // Interrupted, it leaves short of room as one that did
+            // not wait (Linux sets SOCKWQ_ASYNC_NOSPACE before it
+            // looks for a signal)
+            s.sk.set_nospace();
+            return Err(match e {
+                KernelError::Interrupted if *timeo == TIMEO_FOREVER => KernelError::RestartSys,
+                e => e,
+            });
         }
-        Err(e) => return Err(e),
     };
     if *timeo != TIMEO_FOREVER {
         *timeo -= step - left;
@@ -316,10 +322,18 @@ pub(super) fn wait_space(
     s.sk.send_nospace(*timeo);
     s.live.nospace.store(true, Ordering::Release);
     let t = *timeo;
-    *timeo = g.unlocked(|| {
+    let r = g.unlocked(|| {
         dev::netif_rx_flush_local();
         s.sk.wait(t, || s.tx_ready())
-    })?;
+    });
+    if r.is_err() {
+        // Out of time or interrupted, it leaves short of room as one
+        // that did not wait: the room that comes later raises SIGIO
+        // (Linux sk_stream_wait_memory: SOCKWQ_ASYNC_NOSPACE is set
+        // again at the top of its loop, before do_eagain)
+        s.sk.set_nospace();
+    }
+    *timeo = r?;
     Ok(())
 }
 

@@ -869,6 +869,22 @@ impl Sock {
         }
     }
 
+    /// A sender's wait for room, `timeo` left, until `cond()` (Linux
+    /// sock_wait_for_wmem and the loop of sock_alloc_send_pskb around
+    /// it, sk_stream_wait_memory): asleep it wants no SIGIO for the
+    /// room that wakes it, but one that gives up, out of time or
+    /// interrupted, leaves as one that never waited does, with NOSPACE
+    /// set for the room that comes later
+    #[track_caller]
+    pub fn wait_room<F: FnMut() -> bool>(&self, timeo: u64, cond: F) -> Result<u64, KernelError> {
+        self.send_nospace(timeo);
+        let r = self.wait(timeo, cond);
+        if r.is_err() {
+            self.set_nospace();
+        }
+        r
+    }
+
     /// Wait for data until `cond()` with WAITDATA set (Linux sk_wait_data
     /// / unix_stream_data_wait): no SIGIO for data a sleeping reader
     /// takes

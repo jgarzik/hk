@@ -1576,11 +1576,6 @@ layout (file splits and moves), C6 redesign.
   takes `valid_until()` of an advertised address with an infinite
   valid lifetime as an expiry, so the route is RTF_EXPIRES for good.
   Keep the route as it is for such an address.
-- **net: a send that times out waiting for room arms no SIGIO** (C1).
-  `Sock::wmem_wait` (`net/wmem.rs`) returns EAGAIN at the end of
-  SO_SNDTIMEO with `wqf::NOSPACE` cleared by the wait. Linux
-  sock_alloc_send_pskb sets SOCKWQ_ASYNC_NOSPACE and SOCK_NOSPACE again
-  before it fails. Go round the loop once more as Linux does.
 - **net: udp: a corked IPv6 datagram that cannot grow is not counted**
   (C1). `UdpSock::append` (`net/udp/mod.rs`) returns ENOBUFS for
   `Cork::V6` without IPSTATS_MIB_OUTDISCARDS (Linux ip6_append_data)

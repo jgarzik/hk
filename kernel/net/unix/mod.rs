@@ -713,8 +713,7 @@ impl UnixSock {
             if self.wmem.load(Ordering::Acquire) < self.sk.sndbuf() as usize {
                 return Ok(());
             }
-            self.sk.send_nospace(timeo);
-            timeo = self.sk.wait(timeo, || {
+            timeo = self.sk.wait_room(timeo, || {
                 self.wmem.load(Ordering::Acquire) < self.sk.sndbuf() as usize
                     || self.sk.has_err()
                     || self.sk.shutdown() & SEND_SHUTDOWN != 0
