@@ -128,31 +128,14 @@ pub trait GfxDriver: Send + Sync {
     /// Get CRTC info by ID (a snapshot)
     fn get_crtc(&self, id: u32) -> Result<mode::GfxCrtc, GfxError>;
 
-    /// Set CRTC mode and framebuffer
-    #[allow(clippy::too_many_arguments)]
-    fn set_crtc(
-        &self,
-        file_id: u64,
-        crtc_id: u32,
-        fb_id: u32,
-        x: u32,
-        y: u32,
-        connectors: &[u32],
-        mode: Option<&mode::GfxModeInfo>,
-    ) -> Result<(), GfxError>;
+    /// Set CRTC mode and framebuffer, the framebuffer one of `file_id`'s
+    /// (Linux drm_mode_setcrtc -> drm_mode_set_config_internal)
+    fn set_crtc(&self, file_id: u64, set: &mode::GfxModeSet<'_>) -> Result<(), GfxError>;
 
-    /// Add a framebuffer owned by `file_id`
-    #[allow(clippy::too_many_arguments)]
-    fn add_fb(
-        &self,
-        file_id: u64,
-        width: u32,
-        height: u32,
-        pitch: u32,
-        bpp: u32,
-        depth: u32,
-        handle: u32,
-    ) -> Result<u32, GfxError>;
+    /// Add a framebuffer owned by `file_id` over the dumb buffer
+    /// `cmd.handle` (Linux drm_mode_addfb); `cmd.fb_id` is not read: the
+    /// new id is returned
+    fn add_fb(&self, file_id: u64, cmd: &ioctl::GfxModeFbCmd) -> Result<u32, GfxError>;
 
     /// Remove a framebuffer owned by `file_id`
     fn rm_fb(&self, file_id: u64, fb_id: u32) -> Result<(), GfxError>;

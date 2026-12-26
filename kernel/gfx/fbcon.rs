@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::gfx::fb::FbSurface;
+use crate::gfx::fb::{FbSurface, GlyphImage};
 use crate::gfx::font::{DEFAULT_FONT, Font};
 use crate::gfx::{BOOT_FRAMEBUFFER, Color, FramebufferInfo};
 use crate::hw::mmio::IoMem;
@@ -312,8 +312,17 @@ impl FbConState {
 
     fn blit_cell_glyph(&self, x: u32, y: u32, glyph: u16, fg: Color, bg: Color) {
         if let Some(ref f) = self.custom_font {
-            self.surface
-                .blit_glyph_dims(x, y, f.width, f.height, f.glyph(glyph), fg, bg);
+            self.surface.blit_glyph_dims(
+                x,
+                y,
+                &GlyphImage {
+                    width: f.width,
+                    height: f.height,
+                    data: f.glyph(glyph),
+                    fg,
+                    bg,
+                },
+            );
         } else {
             self.surface.blit_glyph(
                 x,

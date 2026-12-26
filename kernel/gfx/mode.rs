@@ -190,6 +190,20 @@ impl GfxCrtc {
     }
 }
 
+/// One mode-set request (Linux `struct drm_mode_set`): framebuffer
+/// `fb_id` shown on CRTC `crtc_id` from its pixel (`x`, `y`), through
+/// `connectors`; `fb_id` 0 turns the CRTC off. `mode`, when given,
+/// becomes the CRTC's mode.
+#[derive(Debug, Clone, Copy)]
+pub struct GfxModeSet<'a> {
+    pub crtc_id: u32,
+    pub fb_id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub connectors: &'a [u32],
+    pub mode: Option<&'a GfxModeInfo>,
+}
+
 /// DRM Framebuffer - pixel buffer for display
 #[derive(Debug, Clone)]
 pub struct GfxFramebuffer {

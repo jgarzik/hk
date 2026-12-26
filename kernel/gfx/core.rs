@@ -26,10 +26,10 @@ use crate::gfx::fbcon::{
 };
 use crate::gfx::ioctl::{
     GFX_CAP_DUMB_BUFFER, GFX_CAP_PRIME, GFX_CAP_TIMESTAMP_MONOTONIC, GFX_MODE_CONNECTOR_VIRTUAL,
-    GFX_MODE_ENCODER_VIRTUAL,
+    GFX_MODE_ENCODER_VIRTUAL, GfxModeFbCmd,
 };
 use crate::gfx::mode::{
-    GfxConnector, GfxCrtc, GfxEncoder, GfxFramebuffer, GfxModeInfo, GfxModeResources,
+    GfxConnector, GfxCrtc, GfxEncoder, GfxFramebuffer, GfxModeInfo, GfxModeResources, GfxModeSet,
 };
 use crate::gfx::{
     FramebufferInfo, GfxDriver, GfxError, PixelFormat, register_gfx_device, unregister_gfx_device,
@@ -142,7 +142,6 @@ pub struct DrmConfig {
 
 impl DrmConfig {
     /// Convenience constructor for a single-head virtual DRM/KMS device.
-    #[allow(clippy::too_many_arguments)]
     pub fn single_head(
         name: String,
         desc: String,
@@ -687,16 +686,15 @@ impl GfxDriver for DrmCore {
             .ok_or(GfxError::NoSuchObject)
     }
 
-    fn set_crtc(
-        &self,
-        file_id: u64,
-        crtc_id: u32,
-        fb_id: u32,
-        x: u32,
-        y: u32,
-        connectors: &[u32],
-        mode: Option<&GfxModeInfo>,
-    ) -> Result<(), GfxError> {
+    fn set_crtc(&self, file_id: u64, set: &GfxModeSet<'_>) -> Result<(), GfxError> {
+        let GfxModeSet {
+            crtc_id,
+            fb_id,
+            x,
+            y,
+            connectors,
+            mode,
+        } = *set;
         let mut st = self.state.lock();
         if st.ops.is_none() {
             return Err(GfxError::NotFound);
@@ -753,16 +751,15 @@ impl GfxDriver for DrmCore {
         Ok(())
     }
 
-    fn add_fb(
-        &self,
-        file_id: u64,
-        width: u32,
-        height: u32,
-        pitch: u32,
-        bpp: u32,
-        _depth: u32,
-        handle: u32,
-    ) -> Result<u32, GfxError> {
+    fn add_fb(&self, file_id: u64, cmd: &GfxModeFbCmd) -> Result<u32, GfxError> {
+        let GfxModeFbCmd {
+            width,
+            height,
+            pitch,
+            bpp,
+            handle,
+            ..
+        } = *cmd;
         if width == 0 || height == 0 || bpp == 0 {
             return Err(GfxError::InvalidArg);
         }
@@ -1249,6 +1246,36 @@ mod tests {
     use alloc::vec;
     use core::sync::atomic::AtomicUsize;
 
+    /// An ADDFB request for a 32 bpp, depth 24 framebuffer
+    fn fb_cmd(width: u32, height: u32, pitch: u32, handle: u32) -> GfxModeFbCmd {
+        GfxModeFbCmd {
+            fb_id: 0,
+            width,
+            height,
+            pitch,
+            bpp: 32,
+            depth: 24,
+            handle,
+        }
+    }
+
+    fn mode_set<'a>(
+        crtc_id: u32,
+        fb_id: u32,
+        (x, y): (u32, u32),
+        connectors: &'a [u32],
+        mode: Option<&'a GfxModeInfo>,
+    ) -> GfxModeSet<'a> {
+        GfxModeSet {
+            crtc_id,
+            fb_id,
+            x,
+            y,
+            connectors,
+            mode,
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum OpEvent {
         Create {
@@ -1490,10 +1517,10 @@ mod tests {
 
         // ADDFB for both buffers
         let fb0 = dev
-            .add_fb(1, 640, 480, d0.pitch, 32, 24, d0.handle)
+            .add_fb(1, &fb_cmd(640, 480, d0.pitch, d0.handle))
             .unwrap();
         let fb1 = dev
-            .add_fb(1, 320, 200, d1.pitch, 32, 24, d1.handle)
+            .add_fb(1, &fb_cmd(320, 200, d1.pitch, d1.handle))
             .unwrap();
         assert_eq!(dev.get_resources(1).fb_ids, vec![fb0, fb1]);
         assert!(dev.get_resources(2).fb_ids.is_empty());
@@ -1502,21 +1529,27 @@ mod tests {
 
         // Cross-wired connector/CRTC rejected with InvalidArg
         assert_eq!(
-            dev.set_crtc(1, crtc1_id, fb1, 0, 0, &[conn0_id], None),
+            dev.set_crtc(1, &mode_set(crtc1_id, fb1, (0, 0), &[conn0_id], None)),
             Err(GfxError::InvalidArg)
         );
         assert_eq!(
-            dev.set_crtc(1, crtc0_id, fb0, 0, 0, &[conn1_id], None),
+            dev.set_crtc(1, &mode_set(crtc0_id, fb0, (0, 0), &[conn1_id], None)),
             Err(GfxError::InvalidArg)
         );
 
         let _ = fake.take_events();
 
         // SETCRTC independently on head 0 (scanout 0) and head 1 (scanout 1)
-        dev.set_crtc(1, crtc0_id, fb0, 0, 0, &[conn0_id], Some(&conn0.modes[0]))
-            .unwrap();
-        dev.set_crtc(1, crtc1_id, fb1, 10, 20, &[conn1_id], Some(&conn1.modes[0]))
-            .unwrap();
+        dev.set_crtc(
+            1,
+            &mode_set(crtc0_id, fb0, (0, 0), &[conn0_id], Some(&conn0.modes[0])),
+        )
+        .unwrap();
+        dev.set_crtc(
+            1,
+            &mode_set(crtc1_id, fb1, (10, 20), &[conn1_id], Some(&conn1.modes[0])),
+        )
+        .unwrap();
 
         assert_eq!(dev.get_crtc(crtc0_id).unwrap().fb_id, fb0);
         assert_eq!(dev.get_crtc(crtc1_id).unwrap().fb_id, fb1);
@@ -1620,7 +1653,7 @@ mod tests {
             GfxError::NotFound
         );
         assert_eq!(
-            dev.set_crtc(1, crtc0_id, fb0, 0, 0, &[conn0_id], None),
+            dev.set_crtc(1, &mode_set(crtc0_id, fb0, (0, 0), &[conn0_id], None)),
             Err(GfxError::NotFound)
         );
         assert!(!dev.has_fb(1, fb0));
@@ -1635,17 +1668,23 @@ mod tests {
 
         let d0 = dev.create_dumb(1, 128, 128, 32).unwrap();
         let fb0 = dev
-            .add_fb(1, 128, 128, d0.pitch, 32, 24, d0.handle)
+            .add_fb(1, &fb_cmd(128, 128, d0.pitch, d0.handle))
             .unwrap();
-        dev.set_crtc(1, res.crtc_ids[0], fb0, 0, 0, &[res.connector_ids[0]], None)
-            .unwrap();
+        dev.set_crtc(
+            1,
+            &mode_set(res.crtc_ids[0], fb0, (0, 0), &[res.connector_ids[0]], None),
+        )
+        .unwrap();
 
         let d1 = dev.create_dumb(1, 128, 128, 32).unwrap();
         let fb1 = dev
-            .add_fb(1, 128, 128, d1.pitch, 32, 24, d1.handle)
+            .add_fb(1, &fb_cmd(128, 128, d1.pitch, d1.handle))
             .unwrap();
-        dev.set_crtc(1, res.crtc_ids[1], fb1, 0, 0, &[res.connector_ids[1]], None)
-            .unwrap();
+        dev.set_crtc(
+            1,
+            &mode_set(res.crtc_ids[1], fb1, (0, 0), &[res.connector_ids[1]], None),
+        )
+        .unwrap();
         let _ = fake.take_events();
 
         dev.file_close(1);
