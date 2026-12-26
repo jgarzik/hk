@@ -1727,14 +1727,6 @@ layout (file splits and moves), C6 redesign.
   or is throttled. Linux __schedule clears it after pick_next_task,
   under the rq lock. Clear it under the lock on the switching path only;
   on the early return leave it set, or pick (`yield_cpu`).
-- **task: a vfork parent waits unkillably** (C1). `do_clone`
-  (`task/fork.rs`) waits for the child with an uninterruptible
-  `Completion::wait`, as the completion is on its stack
-  (`signal_vfork_done` relies on that): the parent ignores SIGKILL until
-  the child execs or exits. Linux wait_for_vfork_done waits killably,
-  then clears child->vfork_done under task_lock, which
-  complete_vfork_done takes too. Do the same, with a lock both sides
-  take.
 - **task: setreuid and setresuid leave fsuid alone unless an effective
   id is given** (C1). `apply_resuid` and `apply_resgid` (`task/cred.rs`)
   set fsuid or fsgid only with an effective id, so after setfsuid a

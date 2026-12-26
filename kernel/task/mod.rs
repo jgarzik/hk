@@ -734,7 +734,8 @@ pub struct Task {
     pub io_uring: spin::Once<Arc<crate::io::io_uring::Tctx>>,
     /// The vforking parent's completion until this task execs or exits
     /// (Linux vfork_done): set by the parent before the task runs, taken
-    /// once by the task
+    /// once by the task, or cleared by a parent whose wait was killed,
+    /// under the task's `alloc_lock`
     pub vfork_done: AtomicPtr<crate::sync::completion::Completion>,
     /// Next task on the `wake_q::WakeQ` it is queued on (Linux
     /// task->wake_q): null when on none
@@ -753,7 +754,8 @@ pub struct Task {
     /// this is `0` before replacing or dropping credentials, making `&Cred`
     /// borrows sound without disabling preemption or cloning.
     pub(super) cred_borrows: AtomicU32,
-    /// Linux task_lock(p) (p->alloc_lock): guards the cells below.
+    /// Linux task_lock(p) (p->alloc_lock): guards the cells below and
+    /// the taking of `vfork_done`.
     /// Spinlock, thread context only; order TASKLIST -> pidmap ->
     /// alloc_lock -> `sig`; only memory is freed under it (rule 4: the
     /// old value is taken or replaced under it, dropped after)

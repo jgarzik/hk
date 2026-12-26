@@ -53,18 +53,35 @@ pub(super) fn do_clear_child_tid(me: &Cur) {
 
 /// Signal vfork completion (Linux complete_vfork_done; the child, on
 /// exec or exit): wakes the parent sleeping in `do_clone` on the
-/// completion on its stack. The pointer is taken once, so the parent's
-/// completion is touched at most once and only while it waits.
+/// completion on its stack, under the child's alloc_lock, which a
+/// killed parent takes to withdraw it ([`wait_for_vfork_done`]).
 pub fn signal_vfork_done() {
-    let p = current()
-        .vfork_done
-        .swap(core::ptr::null_mut(), Ordering::AcqRel);
-    // SAFETY: set by the vforking parent, which waits (uninterruptibly)
-    // until this completes it; `Completion` does not touch itself once
-    // the waiter can return
+    let me = current();
+    let _g = me.task_lock();
+    let p = me.vfork_done.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    // SAFETY: set by the vforking parent, which leaves the frame that
+    // holds it only once this has completed it, or once it has cleared
+    // the pointer under this alloc_lock; `Completion` does not touch
+    // itself once the waiter can return
     if let Some(c) = unsafe { p.as_ref() } {
         c.complete();
     }
+}
+
+/// The vforking parent waits for `child` to exec or exit (Linux
+/// wait_for_vfork_done): true if it did. A SIGKILL ends the wait; the
+/// completion is then withdrawn under the child's alloc_lock, so the
+/// child, which completes it under that lock, does not touch the
+/// caller's frame after this returns.
+fn wait_for_vfork_done(child: &Task, vfork: &crate::sync::completion::Completion) -> bool {
+    if vfork.wait_killable().is_ok() {
+        return true;
+    }
+    let _g = child.task_lock();
+    child
+        .vfork_done
+        .store(core::ptr::null_mut(), Ordering::Release);
+    false
 }
 
 /// Configuration for creating the boot-time init user task (`PID 1`).
@@ -1334,15 +1351,14 @@ pub fn do_clone(config: CloneConfig) -> KernelResult<Tid> {
         ptrace::ptrace_event_pid(trace, p);
     }
 
-    // CLONE_VFORK: parent sleeps until the child exec()s or _exit()s
-    // (Linux wait_for_vfork_done; uninterruptible here, so the
-    // completion on this stack outlives the child's use of it), then
-    // the tracer hears it is done
-    if config.flags & CLONE_VFORK != 0 {
-        vfork.wait();
-        if let Some(p) = &pid {
-            ptrace::ptrace_event_pid(ptrace::PTRACE_EVENT_VFORK_DONE, p);
-        }
+    // CLONE_VFORK: parent sleeps until the child exec()s or _exit()s,
+    // then the tracer hears it is done; a parent killed meanwhile goes
+    // on to die (Linux kernel_clone: wait_for_vfork_done)
+    if config.flags & CLONE_VFORK != 0
+        && wait_for_vfork_done(&child_task, &vfork)
+        && let Some(p) = &pid
+    {
+        ptrace::ptrace_event_pid(ptrace::PTRACE_EVENT_VFORK_DONE, p);
     }
 
     // The child's pid (a new process's pid is its tid), as the caller

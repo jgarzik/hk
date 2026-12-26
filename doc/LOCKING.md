@@ -868,7 +868,8 @@ Tasks (3.1.1, 3.7; Linux tasklist_lock → pidmap_lock → task_lock →
     `Pid.pgrp`/`session` lists, 3.1.1) → PIDMAP_LOCK
     (`Spinlock<PidMapTable>`, thread context; hash chains; leaf) →
     Task.alloc_lock (Spinlock, per task, thread context, not
-    IRQ-safe; Linux task_lock; one task's at a time) →
+    IRQ-safe; Linux task_lock; one task's at a time; also → the vfork
+    Completion.done and its wakeup, 3.1.1) →
     SigHand.siglock (Spinlock, per handler table, thread context;
     Linux sighand->siglock, 3.7; owns each naming task's Task.sig and
     its group's SignalStruct.jobctl and shared, no locks of their own;
@@ -1758,7 +1759,13 @@ holds for the page table), so a reader sees the old name with the old
 mm or the new with the new (Linux exec_mmap, __set_task_comm). Order:
 TASKLIST (and PIDMAP_LOCK) before alloc_lock, alloc_lock before
 siglock; nothing else is taken under it (no TASKLIST, no `Files`,
-no sleeping lock). `cred` keeps its own scheme (Linux RCU): lock-free
+no sleeping lock) but the vfork completion's wakeup: a child completes
+its parent's `Task.vfork_done` under its own alloc_lock
+(`signal_vfork_done`: alloc_lock → Completion.done → wait queue head →
+pi_lock → rq lock, all IrqSpinlock leaves; Linux complete_vfork_done
+under task_lock), and a parent whose wait a SIGKILL ended clears the
+pointer under the child's alloc_lock (`wait_for_vfork_done`), so the
+child never completes a completion whose frame is gone. `cred` keeps its own scheme (Linux RCU): lock-free
 for the task, an RCU read guard for others.
 
 #### Locking Rules
@@ -6739,7 +6746,7 @@ else is taken under it) unless an order is given. "spin" is a
 
 | Lock | Location | Class | Protects / order |
 |------|----------|-------|------------------|
-| `Task.vfork_done` | task/mod.rs | atomic pointer | the vforking parent's on-stack `Completion` (Linux vfork_done): set before the child runs, taken once by the child at exec/exit, which completes it; the parent waits uninterruptibly so the completion outlives that use |
+| `Task.vfork_done` | task/mod.rs | atomic pointer, taken and cleared under the child's `Task.alloc_lock` | the vforking parent's on-stack `Completion` (Linux vfork_done): set before the child runs; taken once by the child at exec/exit, which completes it under its alloc_lock (Linux complete_vfork_done); the parent's wait is killable (Linux wait_for_vfork_done), and a parent a SIGKILL woke clears the pointer under the child's alloc_lock before it leaves the frame, so the child finds either the completion with its waiter still there or nothing |
 | `Task.wake_q` | task/mod.rs, task/sched/wake_q.rs | atomic pointer | next task on the `WakeQ` it is queued on (Linux task->wake_q): claimed null -> tail by a compare-exchange after a full fence, so a task is on one queue at a time; only that queue's owner links and walks it; the waker clears it before `try_to_wake_up`, which may then queue it again |
 | `SignalStruct.posix_timers` | signal/group.rs, time/posix_timer.rs | `Spinlock` | the thread group's timer_create timers (Linux signal->posix_timers and their posix_timers_hashtable entries): an `RbTree` id -> timer whose nodes are reserved before the lock and freed after it, so nothing allocates or frees under it. timer_create (Linux do_timer_create) takes an id with a placeholder (None, skipped by every lookup) in one hold, makes the timer and copies the id out with the lock dropped, then publishes the timer in a second hold or removes the placeholder on an error; clock_nanosleep's hidden CPU timer is made with its node before the lock and inserted in one hold. Thread context, never under TASKLIST; cpu_timer holds it around arming the group's CPU-timer state and its whole expiry pass (`PosixTimer.inner` of the registry's timers and of the CPU itimers, and `SignalStruct.rlim`, inside); deleted at exec and at the group's last exit (`exec_timers`, `exit_itimers`: timers stopped after the lock) or with the SignalStruct (`drop_timers`, from its Drop: exclusive access, no lock or siglock) |
 | `SignalStruct.itimers` | signal/group.rs, time/posix_timer.rs | embedded `PosixTimer`s (their `inner` IrqSpinlocks) | ITIMER_REAL, ITIMER_VIRTUAL and ITIMER_PROF (Linux signal->real_timer, signal->it[]), made with the SignalStruct (fork fails ENOMEM there, setitimer cannot fail); no registry lock: each is reached through the SignalStruct and its state is under its own `inner`. ITIMER_REAL's SOFT hrtimer callback (`it_real_fn`, `ktimers/N`) reaches the SignalStruct by address, so it is cancelled at the group's last exit (`exit_itimers`) and waited out by the SignalStruct's Drop; it takes `inner`, drops it, then takes a reference to `leader_pid` under RCU and sends SIGALRM with nothing held. The CPU itimers are checked by cpu_timer's expiry pass under `posix_timers`, after the registry's timers |
