@@ -22,8 +22,8 @@ use crate::net::msg::{
 };
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock};
 use crate::net::socket::{
-    AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_KEEPALIVE, SO_RCVLOWAT,
-    SOL_SOCKET, shut_bits,
+    AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_ERROR, SO_KEEPALIVE,
+    SO_RCVLOWAT, SOL_SOCKET, shut_bits,
 };
 use crate::net::tcp::af_ops::is_any_addr;
 use crate::net::tcp::cb::Out;
@@ -832,6 +832,7 @@ impl ProtoOps for TcpSock {
 
     fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
         match level {
+            SOL_SOCKET if opt == SO_ERROR => Some(Ok(OptOut::Int(self.so_error()))),
             SOL_SOCKET => None,
             PROTO_TCP => Some(self.get_tcp_opt(opt)),
             // Linux do_ip_getsockopt: other levels are EOPNOTSUPP
@@ -1208,6 +1209,18 @@ impl TcpSock {
             _ => return Err(KernelError::NoProtocolOption),
         };
         Ok(OptOut::Int(v as i32))
+    }
+
+    /// SO_ERROR (Linux sk_getsockopt): the pending error, or with none
+    /// the soft error (sk_err_soft); the read clears what it returns
+    fn so_error(&self) -> i32 {
+        match self.sk.take_errno() {
+            0 => {
+                let e = self.lock_sock().cb.soft_err.take();
+                e.map_or(0, |e| e as i32)
+            }
+            e => e,
+        }
     }
 
     /// SO_KEEPALIVE: the generic flag plus the keepalive timer (Linux

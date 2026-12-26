@@ -6,6 +6,7 @@
 //!   queued (only a handshake's is); without the option it is a soft
 //!   error, which poll does not report; the connection goes on either
 //!   way
+//! - TCP6_SOFT_ERR: SO_ERROR reads that soft error, once
 //! - TCP6_TOOBIG_WANT, _DONT, _INTERFACE, _OMIT: a packet too big
 //!   lowers the connection's MSS unless the socket takes no path MTU
 //!   from the network (IPV6_PMTUDISC_INTERFACE, IPV6_PMTUDISC_OMIT);
@@ -44,6 +45,7 @@ const PMTUDISC_OMIT: i32 = 5;
 pub fn run_tests() {
     crate::helpers::println(b"=== TCP IPv6 Error Tests ===");
     in_netns(b"TCP6_ERR_EST", err_established);
+    in_netns(b"TCP6_SOFT_ERR", soft_err);
     in_netns(b"TCP6_TOOBIG_WANT", toobig);
     in_netns(b"TCP6_TOOBIG_DONT", toobig);
     in_netns(b"TCP6_TOOBIG_INTERFACE", toobig);
@@ -126,6 +128,32 @@ fn err_established(name: &'static [u8]) -> bool {
     }
     close(tap);
     close(icmp);
+    !t.failed()
+}
+
+/// Linux sk_getsockopt: SO_ERROR with no error pending takes the soft
+/// error (sk_err_soft)
+fn soft_err(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(icmp) = icmp_socket(&mut t) else {
+        return false;
+    };
+    let tap = bound(SOCK_DGRAM, ETH_P_IPV6, 1);
+    let (c, s, cport, sport) = pair6(&mut t);
+    let seq = next_seq(&mut t, tap, c, s, cport);
+    let ports = (cport, sport);
+    let sent = send_err(icmp, DEST_UNREACH, ADDR_UNREACH, 0, NEXTHDR_TCP, ports, seq);
+    t.eq(b"sent", sent, 0);
+    sleep_ms(20);
+    t.eq(b"SO_ERROR", i64::from(getint(c, SO_ERROR).1), EHOSTUNREACH);
+    t.eq(b"SO_ERROR once", i64::from(getint(c, SO_ERROR).1), 0);
+    let mut buf = [0u8; 16];
+    t.eq(b"send after", send(c, b"y", 0), 1);
+    poll1(s, 1, 1000);
+    t.eq(b"arrives", recv(s, &mut buf, MSG_DONTWAIT), 1);
+    for fd in [c, s, tap, icmp] {
+        close(fd);
+    }
     !t.failed()
 }
 
