@@ -25,7 +25,6 @@ pub mod syscall;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use crate::arch::{CurrentArch, ModuleArchOps};
 use crate::sysctl::Ctl;
@@ -37,8 +36,8 @@ pub use hk_abi::module::{KernelSymbol, MODULE_NAME_LEN, ModVersionInfo, ThisModu
 
 pub use kmod::request_module;
 pub use loader::{
-    Module, ModuleRef, delete_module, init, load_module, modparam_get, modules_disabled,
-    proc_modules, set_modules_disabled, try_module_get,
+    Module, ModuleRef, current_loading_module, delete_module, init, load_module, modparam_get,
+    modules_disabled, proc_modules, set_modules_disabled, try_module_get,
 };
 
 /// `finit_module(2)` flags (Linux `include/uapi/linux/module.h`).
@@ -176,10 +175,4 @@ pub(in crate::module) fn set_err(err_out: *mut i32, e: KernelError) {
         // SAFETY: caller provided a valid writable `err_out`.
         unsafe { *err_out = e.to_errno_neg() };
     }
-}
-
-/// Lookup an active module by name for callers holding a module reference
-/// (e.g. filesystem registration).
-pub fn current_loading_module() -> Option<Arc<Module>> {
-    loader::current_loading_module()
 }

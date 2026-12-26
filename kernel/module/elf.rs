@@ -131,8 +131,6 @@ fn section_bytes<'a>(data: &'a [u8], sh: &Elf64Shdr) -> Result<&'a [u8], KernelE
 pub struct ModInfo {
     pub name: Option<String>,
     pub vermagic: Option<String>,
-    pub license: Option<String>,
-    pub depends: Vec<String>,
 }
 
 /// Parse NUL-separated `key=value` entries from `.modinfo` (Linux `get_modinfo`).
@@ -140,8 +138,6 @@ pub fn parse_modinfo(sec: &[u8]) -> Result<ModInfo, KernelError> {
     let mut info = ModInfo {
         name: None,
         vermagic: None,
-        license: None,
-        depends: Vec::new(),
     };
     let mut i = 0;
     while i < sec.len() {
@@ -160,13 +156,6 @@ pub fn parse_modinfo(sec: &[u8]) -> Result<ModInfo, KernelError> {
             match k {
                 "name" => info.name = Some(v.to_string()),
                 "vermagic" => info.vermagic = Some(v.to_string()),
-                "license" => info.license = Some(v.to_string()),
-                "depends" => {
-                    for dep in v.split(',').filter(|s| !s.is_empty()) {
-                        kmem::try_reserve(&mut info.depends, 1)?;
-                        info.depends.push(dep.to_string());
-                    }
-                }
                 _ => {}
             }
         }
@@ -433,8 +422,6 @@ fn parse_elf_sections(data: &[u8]) -> Result<ParsedElf<'_>, KernelError> {
         None => ModInfo {
             name: None,
             vermagic: None,
-            license: None,
-            depends: Vec::new(),
         },
     };
     let versions = VersionTable::parse(vers_sec, vers_ext_crc, vers_ext_name)?;
@@ -846,9 +833,7 @@ mod tests {
         let raw = b"name=ext4\0license=MIT\0vermagic=6.12.0-hk SMP x86_64\0depends=jbd2,mbcache\0";
         let mi = parse_modinfo(raw).unwrap();
         assert_eq!(mi.name.as_deref(), Some("ext4"));
-        assert_eq!(mi.license.as_deref(), Some("MIT"));
         assert_eq!(mi.vermagic.as_deref(), Some("6.12.0-hk SMP x86_64"));
-        assert_eq!(mi.depends, ["jbd2", "mbcache"]);
 
         assert!(vermagic_matches(
             "6.12.0-hk SMP x86_64",

@@ -1400,9 +1400,6 @@ layout (file splits and moves), C6 redesign.
   this reorders early boot.
 - **gfx: history banner in a comment** (C2). `gfx/mod.rs` has a "from
   graphics module" banner. Delete it.
-- **module: forwarders and unread fields** (C2). `hk_ts_from` and
-  `current_loading_module` only forward; `ModInfo.license`/`depends`
-  are never read. Delete.
 - **util: `ElfExecutable.end` is read by a unit test only** (C2).
   `util/elf.rs` computes it under `cfg_attr(not(test),
   expect(dead_code))`; a test fixture in `task/exec.rs` (`mod tests`)

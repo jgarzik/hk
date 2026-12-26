@@ -50,7 +50,7 @@ fn ts_to_hk(ts: Timespec) -> HkTimespec {
     }
 }
 
-fn hk_to_ts(ts: HkTimespec) -> Timespec {
+pub(crate) fn hk_ts_from(ts: HkTimespec) -> Timespec {
     Timespec {
         sec: ts.sec,
         nsec: ts.nsec.clamp(0, 999_999_999) as u32,
@@ -1449,8 +1449,4 @@ pub(crate) unsafe fn unregister_mod_fs(handle: *mut ModFsReg) -> Result<(), Kern
     drop(removed);
     drop(reg);
     res
-}
-
-pub(crate) fn hk_ts_from(ts: HkTimespec) -> Timespec {
-    hk_to_ts(ts)
 }
