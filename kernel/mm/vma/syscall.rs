@@ -378,7 +378,10 @@ fn mmap_choose_addr(
 }
 
 /// Apply `MAP_LOCKED` / `MCL_FUTURE` (`def_flags`) and return whether the new
-/// range should be pre-populated after releasing `mmap_lock`.
+/// range should be pre-populated after releasing `mmap_lock`. The limit
+/// is checked for any mapping (Linux do_mmap: mlock_future_ok), but a
+/// special one is then neither locked nor counted (Linux
+/// __mmap_complete: vma_supports_mlock).
 fn mmap_apply_lock_flags(
     mm_guard: &mut crate::mm::VmaMap,
     vma: &mut Vma,
@@ -387,22 +390,22 @@ fn mmap_apply_lock_flags(
 ) -> KernelResult<bool> {
     let def_flags = mm_guard.def_flags();
     let pages = length / PAGE_SIZE;
-
-    if flags.locked {
+    let lock = if flags.locked {
         if !can_do_mlock() {
             return Err(KernelError::NotPermitted);
         }
+        VmFlags::LOCKED
+    } else {
+        def_flags
+    };
+    if !lock.is_empty() {
         if !memlock_ok(mm_guard, length) {
             return Err(KernelError::WouldBlock);
         }
-        vma.add_flags_unlinked(VmFlags::LOCKED);
-        mm_guard.add_locked_vm(pages);
-    } else if !def_flags.is_empty() {
-        if !memlock_ok(mm_guard, length) {
-            return Err(KernelError::WouldBlock);
+        if !vma.flags().intersects(VmFlags::SPECIAL) {
+            vma.add_flags_unlinked(lock);
+            mm_guard.add_locked_vm(pages);
         }
-        vma.add_flags_unlinked(def_flags);
-        mm_guard.add_locked_vm(pages);
     }
 
     Ok(flags.locked
@@ -518,11 +521,23 @@ pub fn sys_brk(brk: u64) -> KernelResult<u64> {
     if !brk_fits(&map, old, new) || !map.may_map() {
         return Ok(cur);
     }
+    // Under mlockall(MCL_FUTURE) the heap grows locked: not past
+    // RLIMIT_MEMLOCK (Linux check_brk_limits: mlock_future_ok)
+    let def = map.def_flags();
+    if def.contains(VmFlags::LOCKED) && !memlock_ok(&map, new - old) {
+        return Ok(cur);
+    }
     // Without memory the break stays (Linux brk: the old one returned)
     if brk_grow(&mut map, old, new).is_err() {
         return Ok(cur);
     }
     map.update_brk(brk);
+    drop(map);
+    // Linux brk: mm_populate if def_flags has VM_LOCKED, which leaves a
+    // lock-on-fault VMA alone
+    if def.contains(VmFlags::LOCKED) {
+        let _ = populate_range(old, new - old, true);
+    }
     Ok(brk)
 }
 
@@ -556,37 +571,43 @@ fn brk_fits(mm: &crate::mm::VmaMap, old: u64, new: u64) -> bool {
         || (mm.total_vm() * PAGE_SIZE).saturating_add(new - old) <= as_limit
 }
 
-/// Map [old, new) for the heap: the heap VMA ending at `old` grows, or a
-/// new one is made (merged with its neighbours); pages come on demand.
-/// ENOMEM
+/// Map [old, new) for the heap (Linux do_brk_flags), read-write with
+/// the address space's `def_flags` (mlockall MCL_FUTURE): the heap VMA
+/// ending at `old` grows if it has just those, else a new one is made
+/// (merged with its neighbours); the pages are counted, as locked too
+/// if they are. ENOMEM
 fn brk_grow(mm: &mut crate::mm::VmaMap, old: u64, new: u64) -> Result<(), KernelError> {
+    let flags = VmFlags::ANONYMOUS | mm.def_flags();
     match mm.find_vma(old - 1) {
-        Some(v) if v.end() == old && is_heap(v) => {
+        Some(v) if v.end() == old && is_heap(v, flags) => {
             let start = v.start();
             mm.set_end(start, new);
             mm.merge_adjacent(start);
         }
         _ => {
-            let heap = Vma::new_anon(
-                old,
-                new,
-                Prot::READ | Prot::WRITE,
-                VmFlags::ANONYMOUS,
-                AnonVma::new()?,
-            );
+            let heap = Vma::new_anon(old, new, Prot::READ | Prot::WRITE, flags, AnonVma::new()?);
             let start = mm.insert_vma(heap)?;
             mm.merge_adjacent(start);
         }
     }
-    mm.add_total_vm((new - old) / PAGE_SIZE);
+    let pages = (new - old) / PAGE_SIZE;
+    mm.add_total_vm(pages);
+    if flags.contains(VmFlags::LOCKED) {
+        mm.add_locked_vm(pages);
+    }
     Ok(())
 }
 
-/// A VMA the heap can grow into: private anonymous memory, no file
-/// or shared object behind it, and no memory policy (Linux
-/// do_brk_flags: !vma_policy(vma))
-fn is_heap(v: &Vma) -> bool {
-    v.file().is_none() && v.shm().is_none() && v.is_private() && v.mempolicy().is_none()
+/// A VMA the heap can grow into (Linux do_brk_flags: vma_merge_new_range
+/// with the new range's flags): private anonymous read-write memory
+/// with exactly `flags`, no file or shared object behind it, and no
+/// memory policy
+fn is_heap(v: &Vma, flags: VmFlags) -> bool {
+    v.file().is_none()
+        && v.shm().is_none()
+        && v.mempolicy().is_none()
+        && v.flags() == flags
+        && v.prot() == Prot::READ | Prot::WRITE
 }
 
 // mlock syscalls
@@ -803,8 +824,9 @@ fn mlock_vmas(
 
 /// [start, end) of the VMA starting at `vma_start` takes the lock flags
 /// `vm_flags` (Linux mlock_fixup): split off at the range edges, locked_vm
-/// counted, and merged with its neighbours. No change: no split. A
-/// split at vm.max_map_count is ENOMEM (Linux vma_modify_flags).
+/// counted, and merged with its neighbours. No change, or a special
+/// mapping (driver pages, an AIO ring): nothing is done. A split at
+/// vm.max_map_count is ENOMEM (Linux vma_modify_flags).
 fn mlock_fixup(
     mm: &mut crate::mm::VmaMap,
     vma_start: u64,
@@ -816,7 +838,9 @@ fn mlock_fixup(
         return Ok(());
     };
     let new = (old - VmFlags::LOCKED_MASK) | vm_flags;
-    if new == old {
+    // A special mapping is neither locked nor counted (Linux
+    // mlock_fixup: vma_supports_mlock)
+    if new == old || old.intersects(VmFlags::SPECIAL) {
         return Ok(());
     }
     mm.split_at_checked(start)?;

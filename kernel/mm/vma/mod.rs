@@ -657,12 +657,6 @@ impl Vma {
         c.end - c.start
     }
 
-    /// Check if this is a private mapping
-    #[inline]
-    pub fn is_private(&self) -> bool {
-        !self.is_shared()
-    }
-
     /// Check if this is a shared mapping
     #[inline]
     pub fn is_shared(&self) -> bool {

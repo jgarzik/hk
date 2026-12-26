@@ -1563,16 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm::vma::remote::access_remote_vm_read` and `_write` are the pieces.
   `test_remote_cow_race` (`user/boot_tester/mm/accounting/mmlock.rs`)
   skips its `/proc/self/mem` writes when the open fails.
-- **mm: brk ignores mlockall; mlock locks special mappings** (C1).
-  `brk_grow` (`mm/vma/syscall.rs`) extends the heap by `set_end` or a
-  new VMA without `def_flags`, counting `add_total_vm` only: MCL_FUTURE
-  does not cover the heap, a locked heap grows with no locked_vm, no
-  RLIMIT_MEMLOCK check and no populate, and a later shrink subtracts
-  pages never added (`munmap_locked`). Linux: check_brk_limits,
-  do_brk_flags. `mlock_fixup`, `mmap_apply_lock_flags` and
-  `sys_mlockall` lock and count `VmFlags::SPECIAL` mappings, which Linux
-  skips (vma_supports_mlock). In brk check `memlock_ok` (EAGAIN keeps
-  the break), add `def_flags`, count and populate; skip special VMAs.
 - **mm: exec's pages and fork's copies of pinned pages are not charged**
   (C1). `copy_page_range` (`mm/vma/memory.rs`) and exec's `user_frame`
   (`task/exec.rs`: image pages, the stack, the sigpage) call
