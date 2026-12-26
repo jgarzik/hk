@@ -1730,14 +1730,6 @@ layout (file splits and moves), C6 redesign.
   call tty_buffer_flush_work first, so a write then a non-blocking read
   on a pty pair always sees the data. Flush in `read`, no lock held,
   before the checks; give poll a sleepable flush step.
-- **tty: `VtTtyDriver::resize` holds the leaf `VC_TABLE` across
-  `default_size`** (C1). The `VC_TABLE.lock()` guard in the `if let`
-  scrutinee of `VtTtyDriver::resize` (`tty/vt/mod.rs`) lives through the
-  block, where `default_size` takes `FB_CON.state` (`gfx/fbcon.rs`) or
-  `VGA_CON.state` (`arch/x86_64/vgacon.rs`), though `doc/LOCKING.md` 3.9
-  lists `VC_TABLE` as a leaf. No path takes them the other way round.
-  Clone the `Arc<Vc>` into a `let` first, as the function's second
-  section does.
 - **tty: VT ioctls hand-roll byte-slice casts** (C1).
   `con_get_uniscrnmap` and `con_set_uniscrnmap` (`tty/vt/font.rs`) and
   the diacritic-table copies of `tty/vt/keyboard.rs` build byte slices

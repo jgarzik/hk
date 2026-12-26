@@ -383,7 +383,10 @@ impl TtyDriver for VtTtyDriver {
         if cols > 0 && rows > 0 {
             let (max_cols, max_rows) = {
                 let g = CONSOLE_SEM.lock();
-                if let Some(vc) = VC_TABLE.lock()[self.vc_idx].clone() {
+                // The leaf `VC_TABLE` is released before the renderer's
+                // lock is taken in `default_size`
+                let vc = VC_TABLE.lock()[self.vc_idx].clone();
+                if let Some(vc) = vc {
                     vc.ctl(&g).sw.default_size()
                 } else {
                     g.con_driver_map[self.vc_idx].default_size()
