@@ -549,8 +549,9 @@ pub fn force_sigsegv(t: &Task) {
 /// instruction must not run again first):
 /// - a handler that is not blocked: its frame is set up now, on `regs`
 ///   (the fault's user registers, the task's pt_regs), which the return
-///   to user mode then enters. If the frame cannot be written the task
-///   dies by SIGSEGV (force_sigsegv).
+///   to user mode then enters; one installed with SA_RESETHAND goes back
+///   to SIG_DFL first, as for any delivery (get_signal). If the frame
+///   cannot be written the task dies by SIGSEGV (force_sigsegv).
 /// - blocked or ignored: the action is reset to SIG_DFL and the signal
 ///   unblocked (force_sig_info_to_task); the default action of every
 ///   synchronous fault signal (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP) kills
@@ -591,6 +592,11 @@ pub fn force_sig_fault(sig: Signal, code: i32, addr: u64, trap: TrapSet, regs: &
                 }
             };
             if take_handler {
+                // One-shot: back to SIG_DFL under the hold that read it
+                // (Linux get_signal, SA_ONESHOT)
+                if act.flags & sa_flags::SA_RESETHAND != 0 {
+                    g[sig.idx()].handler = SigHandler::Default;
+                }
                 Some(act)
             } else {
                 if reset {

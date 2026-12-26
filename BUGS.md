@@ -1635,13 +1635,6 @@ layout (file splits and moves), C6 redesign.
   adapter the raw projection `util::list::Adapter::link_ptr` has, have
   each unlink return the stored pointer, and queue the pointer the run
   queue's reference came from.
-- **signal: a synchronous fault does not reset an SA_RESETHAND
-  handler** (C1). `force_sig_fault` (`signal/deliver.rs`) sets up the
-  handler's frame itself for an untraced task and leaves the action in
-  place; `SigHand::take_action` resets it only on the `do_signal`
-  path. A SIGSEGV handler installed with SA_RESETHAND is entered again
-  at the next fault instead of the task dying. Linux force_sig_fault
-  delivers through get_signal, which resets SA_ONESHOT handlers.
 - **x86: PIT calibration trusts an interval it did not watch** (C1).
   `pit::wait_ms` (`arch/x86_64/pit.rs`) starts the one-shot, then runs
   the caller's clock read; a stall between the two (an SMI, a
