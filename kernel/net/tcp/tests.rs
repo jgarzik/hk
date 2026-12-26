@@ -1,4 +1,4 @@
-//! Deterministic tests of the I/O-free control block: two control
+//! Deterministic tests of the control block: two control
 //! blocks over a simulated network with a virtual clock, where a filter
 //! may drop, duplicate or reorder segments.
 

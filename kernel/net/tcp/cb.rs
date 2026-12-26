@@ -1,4 +1,4 @@
-//! The TCP control block (RFC 9293 TCB): an I/O-free state machine
+//! The TCP control block (RFC 9293 TCB): the protocol state machine
 //!
 //! `TcpCb` holds the whole protocol state of one connection: the 11
 //! RFC 9293 states, the send and receive sequence spaces, the queues as
@@ -6,16 +6,19 @@
 //! the write queue of unsent data, the retransmit queue of sent and
 //! unacknowledged segments, the receive queue and the out-of-order
 //! queue), RTT/RTO estimation, congestion state and the timer
-//! deadlines. It never transmits, sleeps or locks: user calls
-//! (`connect`, `send`, `recv`, `close`, ...), segments (`input`, which
-//! takes the received skb) and timer expiry (`on_timer`) only change
-//! state and append what must happen to an [`Out`]: segments to send
-//! (skbs, their TCP header on, but for ports and checksum), wakeups,
-//! errors, shutdown bits, "done" (leave the tables) and timer changes
-//! (`next_timer`). The socket glue (`tcp/mod.rs`) transmits them under
-//! the socket lock and wakes after it; host unit tests (`tcp/tests.rs`)
-//! drive two control blocks over a simulated lossy network with a
-//! virtual clock.
+//! deadlines. It never sleeps or takes a lock: user calls (`connect`,
+//! `send`, `recv`, `close`, ...), segments (`input`, which takes the
+//! received skb) and timer expiry (`on_timer`) change state, send
+//! segments through the caller's [`Out`] (`Out::xmit`: skbs, their TCP
+//! header on, but for ports and checksum, each handed to the `Link` as
+//! it is made, Linux icsk_af_ops->queue_xmit, so the block learns its
+//! fate at once; with no link they collect in `Out::segs`), and leave in
+//! the `Out` what else must happen: wakeups, errors, shutdown bits,
+//! "done" (leave the tables). Its timer deadlines are read after each
+//! step (`deadlines`). The socket glue (`tcp/mod.rs`) runs every step
+//! under the socket lock and applies its `Out` before the step ends;
+//! host unit tests (`tcp/tests.rs`) drive two control blocks over a
+//! simulated lossy network with a virtual clock.
 //!
 //! Time is in milliseconds on any monotonic clock chosen by the caller.
 //! Sequence numbers compare modulo 2^32 (`before`/`after`).

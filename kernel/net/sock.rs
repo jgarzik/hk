@@ -9,7 +9,7 @@
 //! ## Locking
 //!
 //! `Sock` holds atomics, its `WaitQueue` (IrqSpinlock leaf) and the
-//! error queue `errq` (`spin::Mutex<ErrQueue>`, spin leaf, thread only: the
+//! error queue `errq` (`sync::Spinlock<ErrQueue>`, a leaf, thread only: the
 //! skbs are built before it and freed after it). Wakeups
 //! (`data_ready`, `write_space`, `state_change`, `error_report`) run
 //! in thread context, where Linux makes them (TCP's under its socket
@@ -216,7 +216,7 @@ pub struct Sock {
     /// (Linux sk_peek_off; READ_ONCE/WRITE_ONCE, no lock)
     pub peek_off: AtomicI32,
     /// Classic/eBPF socket filter and `SO_LOCK_FILTER` state (Linux
-    /// `sk->sk_filter` + `SOCK_FILTER_LOCKED`). Spin RwLock leaf: readers
+    /// `sk->sk_filter` + `SOCK_FILTER_LOCKED`). `SpinRwLock` leaf: readers
     /// clone the `Arc` and drop the guard before executing the filter;
     /// writers drop the replaced `Arc` after unlock.
     pub filter: crate::sync::SpinRwLock<FilterSlot>,

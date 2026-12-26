@@ -326,7 +326,7 @@ pub(crate) fn route_v4(
 }
 
 /// Transmit an IPv4 TCP segment on `sk` (shared by `IPV4_SPECIFIC` and
-/// `IPV6_MAPPED` in Commit 3.7b).
+/// `IPV6_MAPPED`).
 pub(crate) fn queue_xmit_v4(
     sk: &TcpSock,
     mut skb: Box<SkBuff>,
@@ -1339,8 +1339,7 @@ mod tests {
 
     /// Dual-stack `AF_INET6` listener (`::`, `!v6only`) accepts an IPv4
     /// connection directly onto a child `TcpSock` with `IPV6_MAPPED` (inheriting
-    /// listener options with zero shadow sockets), while `IPV6_V6ONLY = 1`
-    /// rejects IPv4 SYNs.
+    /// the listener's options), while `IPV6_V6ONLY = 1` rejects IPv4 SYNs.
     #[test]
     fn tcp6_dual_stack_accepts_ipv4_and_v6only_rejects() {
         let _lo = lo_test_lock();
@@ -1385,7 +1384,7 @@ mod tests {
         assert_eq!(peer.addr, Ipv6Addr::from_ipv4_mapped(lo4));
         assert_eq!(peer.port, cli4.addr().sport);
 
-        // Listener options were inherited directly onto the child (no shadow socket loss!).
+        // The child inherited the listener's options
         assert_eq!(child.sk.mark.load(Ordering::Relaxed), 0x42);
         assert!(matches!(
             child.getsockopt(PROTO_TCP, TCP_NODELAY).unwrap().unwrap(),
@@ -1507,10 +1506,10 @@ mod tests {
         flush_lo();
     }
 
-    /// Regression test: options set on a dual-stack `AF_INET6` socket BEFORE
+    /// Options set on a dual-stack `AF_INET6` socket before
     /// `connect(::ffff:127.0.0.1)` (`SO_MARK`, `TCP_NODELAY`, `TCP_CONGESTION`,
     /// `IP_TTL`, `IPV6_TCLASS`, `SO_ATTACH_FILTER`) are preserved across the
-    /// `IPV6_SPECIFIC -> IPV6_MAPPED` transition (no hidden shadow socket loss).
+    /// `IPV6_SPECIFIC -> IPV6_MAPPED` transition.
     #[test]
     fn tcp6_dual_stack_options_preserved_across_mapped_connect() {
         let _lo = lo_test_lock();

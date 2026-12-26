@@ -78,7 +78,7 @@ struct Pmtu6Entry {
     expires_ms: u64,
 }
 
-/// Per-namespace IPv6 PMTU exception table (leaf spin `Spinlock`).
+/// Per-namespace IPv6 PMTU exception table (leaf `Spinlock`).
 pub struct Pmtu6Table {
     entries: Spinlock<Vec<Pmtu6Entry>>,
 }

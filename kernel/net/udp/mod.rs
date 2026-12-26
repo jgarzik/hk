@@ -5,8 +5,8 @@
 //! `UDP_TABLE` (`table`: hash by local port, `hash2` by `(addr, port)`, and
 //! `hash4` by 4-tuple for connected sockets), from bind/autobind until close
 //! (or disconnect of an autobound port). Dual-stack `AF_INET6` sockets with
-//! `IPV6_V6ONLY == 0` handle `::ffff:a.b.c.d` traffic natively on the same
-//! socket and receive queue (`UdpRxq`) with zero shadow sockets.
+//! `IPV6_V6ONLY == 0` handle `::ffff:a.b.c.d` traffic on the same socket
+//! and receive queue (`UdpRxq`).
 //!
 //! Binding follows Linux dual-stack `SO_REUSEADDR`/`SO_REUSEPORT` rules
 //! atomically under one port slot lock; ephemeral ports come from
@@ -240,7 +240,7 @@ pub(super) struct UdpOp {
     pub(super) lrpa_hash: u32,
 }
 
-/// A unified dual-stack UDP socket (`AF_INET` or `AF_INET6`).
+/// A UDP socket of either family (`AF_INET` or `AF_INET6`).
 pub struct UdpSock {
     sk: Sock,
     family: Family,
@@ -1625,7 +1625,7 @@ impl UdpSock {
             return Err(KernelError::InvalidArgument);
         }
 
-        // Dual-stack IPv4-mapped transmit directly on this socket (zero shadow).
+        // A dual-stack socket sends to an IPv4-mapped address over IPv4
         if let Some(daddr4) = daddr.to_ipv4_mapped() {
             if self.v6only() {
                 return Err(KernelError::NetworkUnreachable);
@@ -2082,7 +2082,7 @@ impl ProtoOps for UdpSock {
 
 /// Receive an IPv4 UDP packet (from `ip_rcv`; thread context; the device's
 /// namespace). Delivers to matching `AF_INET` or dual-stack `AF_INET6`
-/// (`!IPV6_V6ONLY`) sockets via the unified `UDP_TABLE`.
+/// (`!IPV6_V6ONLY`) sockets via `UDP_TABLE`.
 pub fn udp_rcv(skb: SkBuff) {
     let Some(net) = skb.net() else {
         return;
@@ -2144,7 +2144,7 @@ fn udp_rcv_in(net: &NetNamespace, mut skb: SkBuff) {
 
 /// Receive an IPv6 UDP packet (from `ipv6_rcv`; `skb` starts at the 8-byte
 /// UDP header with `NetMeta::V6` and `dev` populated). Delivers zero-copy
-/// through the unified `UDP_TABLE` and `UdpRxq`.
+/// through `UDP_TABLE` and `UdpRxq`.
 pub fn udp6_rcv(skb: Box<SkBuff>) {
     let Some(net) = skb.dev.as_ref().and_then(|d| d.net()) else {
         return;

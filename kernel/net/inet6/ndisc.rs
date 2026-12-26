@@ -1,6 +1,6 @@
 //! IPv6 Neighbor Discovery Protocol (RFC 4861, RFC 4862; Linux `net/ipv6/ndisc.c`).
 //!
-//! Plugs into `net::neigh` as `ND_TBL` (`AF_INET6`, 16-byte keys) with
+//! Plugs into `net::core::neigh` as `ND_TBL` (`AF_INET6`, 16-byte keys) with
 //! `ND_OPS`, reusing the generic NUD state machine, per-entry timers,
 //! bounded unresolved queues, and GC.
 //!

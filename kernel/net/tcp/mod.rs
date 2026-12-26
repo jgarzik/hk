@@ -1,7 +1,7 @@
 //! TCP (RFC 9293; Linux net/ipv4/tcp*.c)
 //!
-//! - `cb`, `input`, `output`, `ack`, `timer`, `cong`: the I/O-free
-//!   control block (state machine, queues, options, delayed ACK, RTO,
+//! - `cb`, `input`, `output`, `ack`, `timer`, `cong`: the control
+//!   block (state machine, queues, options, delayed ACK, RTO,
 //!   keepalive, congestion) and the wire format.
 //! - this file: `TcpSock`, segment demux (`tcp_rcv`), ICMP errors
 //!   (`tcp_err`), and timer dispatch; `ops` (ProtoOps, sendmsg/recvmsg,
@@ -14,9 +14,9 @@
 //!
 //! ## Locking (thread context only; see doc/LOCKING.md, Network)
 //!
-//! `TcpSock.lock` (`net::sock_lock::SockLock<Inner>`, Linux
-//! socket_lock_t) guards the tcp_sock state (`Inner`: the I/O-free
-//! `TcpCb`, tuple, port ownership, listener link, timer slot). Socket
+//! `TcpSock.lock` (`net::core::sock_lock::SockLock<Inner>`, Linux
+//! socket_lock_t) guards the tcp_sock state (`Inner`: the `TcpCb`,
+//! tuple, port ownership, listener link, timer slot). Socket
 //! calls own it (Linux lock_sock) across user copies and sleeps:
 //! recvmsg copies straight from the receive queue to user memory and
 //! sendmsg straight into the send queue, releasing it only while
@@ -165,11 +165,11 @@ mod deferred {
     /// A timer fired (Linux TCP_WRITE_TIMER_DEFERRED,
     /// TCP_DELACK_TIMER_DEFERRED)
     pub const TIMER: u32 = 1;
-    /// ICMP frag needed: `TcpSock.mtu_info` (Linux
-    /// TCP_MTU_REDUCED_DEFERRED)
+    /// ICMP frag needed: the MTU is `sock_lock::Deferred.mtu_info`
+    /// (Linux TCP_MTU_REDUCED_DEFERRED, tp->mtu_info)
     pub const MTU: u32 = 2;
-    /// Another ICMP error: `TcpSock.err_soft` becomes the soft error
-    /// (Linux sk_err_soft, written while owned)
+    /// Another ICMP error: `sock_lock::Deferred.err_soft` becomes the
+    /// soft error (Linux sk_err_soft, written while owned)
     pub const ERR: u32 = 4;
     /// Skbs of it were freed while it was throttled (Linux
     /// TCP_TSQ_DEFERRED)
@@ -353,7 +353,7 @@ pub struct TcpSock {
     /// `af_ops().wire_family()`, which is `Family::Inet` for `IPV6_MAPPED`.
     pub(crate) sk_family: Family,
     pub inet: Inet,
-    /// IPv6 socket state (`Some` for `Family::Inet6` sockets in Commit 3.7b).
+    /// IPv6 socket state (`Some` for `Family::Inet6` sockets).
     pub(crate) inet6: Option<Inet6>,
     /// Authoritative family-neutral addresses/ports (Spinlock leaf; never
     /// nested with `inet.addr`).

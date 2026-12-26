@@ -319,7 +319,7 @@ impl LinkInfo {
 /// serialized by RTNL (`net::rtnl`); the fields are atomics or leaf
 /// `SpinRwLock`s so the receive path reads them without RTNL.
 pub struct NetDevice {
-    /// Interface name (e.g., "eth0"); leaf spin SpinRwLock, written only under RTNL
+    /// Interface name (e.g., "eth0"); leaf `SpinRwLock`, written only under RTNL
     /// (`dev_change_name` / `dev_change_net_namespace`).
     name: SpinRwLock<Arc<str>>,
 
@@ -388,7 +388,7 @@ pub struct NetDevice {
     /// __LINK_STATE_LINKWATCH_PENDING)
     pub linkwatch_pending: AtomicBool,
     /// On the queue of carrier changes (Linux link_watch_list;
-    /// `net::link_watch`)
+    /// `net::core::link_watch`)
     pub link_watch_list: crate::util::list::Link,
     /// Transmit was activated with the carrier on (Linux: the queue's
     /// qdisc is not noop); written under RTNL
@@ -468,7 +468,7 @@ crate::adapter!(pub TodoList, NetDevice, todo_list);
 crate::adapter!(pub LinkWatchList, NetDevice, link_watch_list);
 
 impl NetDevice {
-    /// Create a device named `name` (see `net::dev_alloc_name`)
+    /// Create a device named `name` (see `NetNamespace::dev_alloc_name`)
     pub fn new(name: String, mac: [u8; 6], link: LinkInfo, ops: Arc<dyn NetDeviceOps>) -> Self {
         let mtu = ops.mtu();
         let max_mtu = ops.max_mtu();
@@ -1013,7 +1013,7 @@ impl NetDevice {
         self.ops.read().is_none()
     }
 
-    /// Detach the driver (RTNL held; `net::unregister_netdevice`): waits
+    /// Detach the driver (RTNL held; `rtnl::unregister_netdevice`): waits
     /// for a transmit in flight; no driver callback runs after it
     pub(crate) fn detach_ops(&self, _rtnl: &crate::net::rtnl::RtnlGuard) {
         let ops = self.ops.write().take();

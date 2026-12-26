@@ -1,9 +1,10 @@
 //! AF_INET sockets (Linux net/ipv4/af_inet.c, ip_sockglue.c)
 //!
 //! `create` dispatches (type, protocol) to the transport (Linux inetsw:
-//! TCP, UDP, ping, and raw sockets). `Inet` is the IPv4 part of a transport
-//! socket (Linux inet_sock): addresses, ports, IP-level options. IPv6 will
-//! add a sibling family reusing the TCP/UDP cores with its own address part.
+//! TCP, UDP, ping, and raw sockets). `Inet` is the part every such socket
+//! of either family has (Linux inet_sock): addresses, ports, IP-level
+//! options; an AF_INET6 socket carries an `Inet6` (`inet6::af_inet6`)
+//! beside it.
 //!
 //! ## Locking
 //!
@@ -521,7 +522,6 @@ pub fn options_get(
     crate::net::inet::options::get(user, &cap, &at)
 }
 
-/// Ports below this need CAP_NET_BIND_SERVICE (ip_unprivileged_port_start)
 /// Ports below this require `CAP_NET_BIND_SERVICE` (Linux `PROT_SOCK`).
 pub(crate) const PROT_SOCK: u16 = 1024;
 

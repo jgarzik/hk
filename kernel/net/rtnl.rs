@@ -1009,7 +1009,7 @@ mod tests {
     }
 
     /// Toggling `IFF_NOARP` on an up device must flush BOTH the IPv4 ARP table
-    /// and the IPv6 Neighbour Discovery table (audit #8 / net #7).
+    /// and the IPv6 Neighbour Discovery table.
     #[test]
     fn noarp_toggle_flushes_both_arp_and_nd() {
         use crate::net::core::neigh::{key4, key6, nud, upd};
@@ -1079,7 +1079,7 @@ mod tests {
 
     /// Moving a device between network namespaces must emit BOTH IPv4 and IPv6
     /// netconf notifications (`RTM_DELNETCONF` in old_net, `RTM_NEWNETCONF` in
-    /// target; audit #8 / net #7).
+    /// target).
     #[test]
     fn netns_move_emits_ipv4_and_ipv6_netconf() {
         use crate::net::inet::netconf::{RTM_DELNETCONF, RTM_NEWNETCONF, RTNLGRP_IPV4_NETCONF};

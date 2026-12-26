@@ -1,6 +1,6 @@
 //! Address Resolution Protocol (Linux net/ipv4/arp.c)
 //!
-//! ARP is the IPv4 user of the generic neighbour table (`net::neigh`) with
+//! ARP is the IPv4 user of the generic neighbour table (`net::core::neigh`) with
 //! `ARP_OPS` (solicit = ARP request, output = Ethernet transmit of an IPv4
 //! packet, error report = ICMP host unreachable to the sender). This module
 //! parses and answers ARP packets and feeds the table.

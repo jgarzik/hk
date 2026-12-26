@@ -103,7 +103,7 @@ pub fn tcp_info(cb: &TcpCb, now: u64) -> Vec<u8> {
     b.u32((cb.live.ato.get() * 1000) as u32);
     b.u32(mss);
     b.u32(cb.dack.rcv_mss);
-    // tcpi_unacked, sacked, lost, retrans, fackets (no longer kept)
+    // tcpi_unacked, sacked, lost, retrans, fackets (0, as Linux reports it)
     b.u32(cb.packets_out);
     b.u32(cb.sacked_out);
     b.u32(cb.lost_out);

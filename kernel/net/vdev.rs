@@ -11,7 +11,7 @@
 //!
 //! ## Locking
 //!
-//! `VethOps.peer` is a leaf `spin::RwLock<Weak<NetDevice>>`, thread context
+//! `VethOps.peer` is a leaf `sync::SpinRwLock<Weak<NetDevice>>`, thread context
 //! only: read under `NetDevice.ops` (transmit, open, stop, iflink) and written
 //! under RTNL (pair creation and `detach_peer`). Peer upgrades and carrier
 //! updates always run after dropping the lock.

@@ -616,6 +616,14 @@ pub fn netif_rx(skb: Box<SkBuff>) -> bool {
     true
 }
 
+/// Serialize host unit tests that share CPU 0's `SOFTNET.backlog` under
+/// parallel `cargo test` threads.
+#[cfg(test)]
+pub(crate) fn test_backlog_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Process the backlog the calling task last queued to (Linux: softirqs
 /// run at `local_bh_enable()` right after `dev_queue_xmit`, so loopback
 /// traffic is delivered before `sendto()` returns).
@@ -629,16 +637,6 @@ pub fn netif_rx(skb: Box<SkBuff>) -> bool {
 /// (`Task.rx_cpu`), possibly another CPU's (deviation: Linux processes
 /// only the local CPU's softirqs). Packets queued before an earlier move
 /// still arrive, through that CPU's softnet thread.
-/// Serialize host unit tests that share CPU 0's `SOFTNET.backlog` under
-/// parallel `cargo test` threads.
-#[cfg(test)]
-pub(crate) fn test_backlog_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Flush the calling CPU's backlog queue immediately (Linux `local_bh_enable` ->
-/// `net_rx_action` for loopback frames).
 pub fn netif_rx_flush_local() {
     let cpu = match crate::task::current::current()
         .rx_cpu

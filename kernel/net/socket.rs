@@ -7,8 +7,9 @@
 //! `ProtoOps::release` (last close) unregisters it from every table.
 //!
 //! Families register a create function (`FAMILIES`, Linux
-//! net_families[]); AF_INET dispatches on (type, protocol) itself (Linux
-//! inetsw), so AF_INET6 can reuse the TCP/UDP cores later.
+//! net_families[]); AF_INET and AF_INET6 each dispatch on (type,
+//! protocol) themselves (Linux inetsw, inetsw6) to the TCP, UDP, raw and
+//! ping sockets the two families share.
 //!
 //! Blocking follows the file's O_NONBLOCK at every call (fcntl/FIONBIO
 //! take effect immediately) plus MSG_DONTWAIT; timeouts and signal

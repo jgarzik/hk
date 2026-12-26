@@ -106,6 +106,9 @@ listener that closes takes its requests and unaccepted connections
 along. SO_REUSEPORT groups, UDP's and TCP's, pick by flow hash or
 SO_INCOMING_CPU only: there is no SO_ATTACH_REUSEPORT_CBPF or _EBPF
 (Linux reuseport_attach_prog).
+There is no net.ipv4.ip_unprivileged_port_start sysctl: ports below the
+constant `PROT_SOCK` need CAP_NET_BIND_SERVICE (`net/inet/af_inet.rs`,
+with copies of the constant in `net/udp/mod.rs` and `net/sysctl.rs`).
 
 r8169 takes linear skbs only, each checksummed by the stack (Linux
 rtl8169_tso_csum_v2 and rtl8169_xmit_frags, with their per-chip quirks).
@@ -400,6 +403,10 @@ flow dissector.
 PACKET_VNET_HDR: a send longer than its gso_size is EINVAL for UFO
 (VIRTIO_NET_HDR_GSO_UDP) and TCPV6, which Linux segments
 (`packet::vnet::to_skb`).
+TP_STATUS_CSUM_VALID is never set (`csum_status`, `net/packet/rcv.rs`):
+`Summed` (`net/csum.rs`) has no state for a checksum the device
+verified (Linux CHECKSUM_UNNECESSARY, skb_csum_unnecessary in
+tpacket_rcv and packet_recvmsg's PACKET_AUXDATA).
 
 ## fanotify gaps
 
@@ -1295,22 +1302,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C2 hygiene
 
-- **net: stale docs in tcp, udp and inet** (C2). The `net/tcp/cb.rs` and
-  `net/tcp/mod.rs` module docs say the control block never transmits
-  (`Out::xmit` does) and reports timers through the test-only
-  `next_timer`. Commit labels and migration wording in
-  `net/tcp/info.rs`, `net/udp/mod.rs`, `net/udp/table.rs`,
-  `net/inet/raw.rs`, on `TcpSock.inet6` and `queue_xmit_v4`;
-  `net/inet/mod.rs` calls itself family-specific; `PROT_SOCK` has a
-  doubled doc line; `net/inet/peer.rs` cites an invented CVE id.
-- **net: misplaced and stale docs in core, netns and packet** (C2).
-  `net/core/dev.rs` (the doc of `netif_rx_flush_local` sits on
-  `test_backlog_lock`; `PTYPE_ALL`); `net/netns.rs` (`next_ifindex_raw`,
-  module doc); `net/socket.rs` calls AF_INET6 later work; `csum_status`
-  (`net/packet/rcv.rs`) promises TP_STATUS_CSUM_VALID, which nothing
-  sets; `net/tcp/mod.rs`, `net/device.rs` and `net/core/neigh.rs` name
-  `net::` modules that live under `net::core`; `net/sock.rs` gives
-  `Sock.errq` the wrong lock type; `VethOps.peer`.
 - **fs: procfs API kept alive by lint expectations** (C2).
   `fs/filesystems/proc/`: `proc_remove` has test callers only; the
   `*_in` registration variants are called by their root wrappers only;

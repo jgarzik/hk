@@ -126,9 +126,10 @@ pub struct EthtoolInfo {
     pub port: u8,
     /// `AUTONEG_*`
     pub autoneg: u8,
-    /// Low 32 bits of supported link modes (`link_mode::BIT_*`)
+    /// Low 32 bits of supported link modes (bits of Linux
+    /// `enum ethtool_link_mode_bit_indices`)
     pub supported: u32,
-    /// Low 32 bits of advertised link modes (`link_mode::BIT_*`)
+    /// Low 32 bits of advertised link modes (the same bits)
     pub advertising: u32,
     /// Ring parameters (None -> `EOPNOTSUPP`)
     pub ring: Option<EthtoolRing>,

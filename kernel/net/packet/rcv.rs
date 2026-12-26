@@ -118,8 +118,7 @@ impl PktCb {
 
 /// tp_status checksum bits of a tapped frame (Linux tpacket_rcv and
 /// packet_recvmsg from skb->ip_summed): CHECKSUM_PARTIAL is
-/// TP_STATUS_CSUMNOTREADY, in both directions; a received frame whose
-/// checksum the device verified is TP_STATUS_CSUM_VALID
+/// TP_STATUS_CSUMNOTREADY, in both directions
 pub(super) fn csum_status(t: &Tap<'_>) -> u32 {
     match t.ip_summed {
         Summed::Partial(_) => TP_STATUS_CSUMNOTREADY,

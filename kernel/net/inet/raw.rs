@@ -1186,8 +1186,8 @@ pub fn proc_net_raw(net: &NetNamespace) -> Vec<u8> {
     })
 }
 
-/// `/proc/net/raw6` of `net` (Linux `raw6_seq_show`), generated directly under
-/// RCU from the unified `RAW_TABLE`.
+/// `/proc/net/raw6` of `net` (Linux `raw6_seq_show`), generated under
+/// RCU from `RAW_TABLE`.
 pub fn proc_net_raw6(net: &NetNamespace) -> Vec<u8> {
     use core::fmt::Write;
     crate::fs::filesystems::proc::seq::generate(|m| {
