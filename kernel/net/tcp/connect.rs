@@ -226,16 +226,7 @@ impl TcpSock {
         let a = self.addr();
         let net = &self.sk.net;
         let k = metrics::Key::of(net);
-        metrics::cache_set(
-            k,
-            a.saddr,
-            a.daddr,
-            f.mss,
-            f.cookie,
-            f.syn_lost,
-            f.try_exp,
-            now_ms(),
-        );
+        metrics::cache_set(k, a.saddr, a.daddr, f, now_ms());
     }
 
     /// Linux tcp_fastopen_active_disable_ofo_check, as the connection

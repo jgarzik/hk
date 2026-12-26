@@ -245,13 +245,15 @@ impl ReqSock {
         let p = Parent {
             r: &self.r,
             st: &st,
-            opt: self.opt,
+            rq: Ireq {
+                t: self.tuple,
+                af_ops: self.af_ops,
+                oif: self.oif,
+                opt: self.opt,
+            },
             req: Some(self),
         };
-        match self
-            .listener
-            .open_child(&p, self.tuple, self.af_ops, self.oif, s, doff, skb, now)
-        {
+        match self.listener.open_child(&p, s, doff, skb, now) {
             Opened::Yes => {}
             Opened::No => {
                 // Linux listen_overflow: the request stays, its SYN-ACK
@@ -343,12 +345,25 @@ pub(super) struct Waiting {
     pub left: u64,
 }
 
+/// Where a connection request came from and how its answers leave
+/// (Linux struct inet_request_sock: ir_loc_addr and ir_rmt_addr with
+/// their ports, ir_iif, ireq_opt; struct request_sock's rsk_ops)
+#[derive(Clone, Copy)]
+pub(super) struct Ireq {
+    pub t: Tuple,
+    pub af_ops: &'static dyn TcpAfOps,
+    /// Output interface (`TcpSock::listen_oif`)
+    pub oif: u32,
+    /// The SYN's IP options, echoed (Linux ireq_opt)
+    pub opt: Option<IpOptions>,
+}
+
 /// What a child is made from: a request, hashed (`req`) or rebuilt from
 /// a SYN cookie
 pub(super) struct Parent<'a> {
     pub r: &'a Request,
     pub st: &'a ReqState,
-    pub opt: Option<IpOptions>,
+    pub rq: Ireq,
     pub req: Option<&'a ReqSock>,
 }
 
@@ -404,25 +419,21 @@ impl TcpSock {
     /// SYN-ACK (Linux tcp_conn_request's end). Nothing happens if a
     /// racing SYN's request has the tuple; out of memory the SYN is
     /// dropped. Allocated GFP_ATOMIC, no lock held
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn add_request(
         &self,
         r: Request,
-        t: Tuple,
-        af_ops: &'static dyn TcpAfOps,
-        oif: u32,
-        opt: Option<IpOptions>,
+        rq: Ireq,
         foc: Option<Foc>,
         now: u64,
     ) -> Result<(), KernelError> {
         let req = try_arc_gfp(
             ReqSock {
                 listener: self.arc(),
-                tuple: t.canonical(),
-                af_ops,
-                oif,
+                tuple: rq.t.canonical(),
+                af_ops: rq.af_ops,
+                oif: rq.oif,
                 r,
-                opt,
+                opt: rq.opt,
                 st: Spinlock::new(State::default()),
                 timer: ArcTimer::new(ReqSock::on_timer),
             },
@@ -436,24 +447,26 @@ impl TcpSock {
         Ok(())
     }
 
-    /// Make the child of `p` for its ACK `s` on `t`, the payload at
+    /// Make the child of `p` for its ACK `s`, the payload at
     /// `doff` of `skb`, and have it process that (Linux
     /// tcp_v4_syn_recv_sock, inet_csk_reqsk_queue_add,
     /// tcp_child_process): under the child's `slock`, new and never
     /// owned, it inherits the port, takes the request's place in ehash
     /// and is queued to be accepted
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_child(
         &self,
         p: &Parent<'_>,
-        t: Tuple,
-        af_ops: &'static dyn TcpAfOps,
-        oif: u32,
         s: &SegIn,
         doff: usize,
         mut skb: Box<SkBuff>,
         now: u64,
     ) -> Opened {
+        let Ireq {
+            t,
+            af_ops,
+            oif,
+            opt,
+        } = p.rq;
         if self.acceptq_full() {
             self.listen_overflow();
             return Opened::No;
@@ -465,7 +478,7 @@ impl TcpSock {
         let Some((c, eh)) = self.new_child(&t, af_ops, oif) else {
             return Opened::No;
         };
-        c.inet.set_options(p.opt);
+        c.inet.set_options(opt);
         let mut b = c.lock.bh_lock();
         // The child's buffers read as its own (sync_caps): what its
         // creation tunes is stored from them (put_caps)
@@ -473,7 +486,7 @@ impl TcpSock {
             return Opened::No;
         };
         self.init_child_cb(&mut g.cb, *self.listen_opts.lock(), self.child_caps());
-        g.cb.ext_hdr_len = p.opt.map_or(0, |o| u32::from(o.m.optlen));
+        g.cb.ext_hdr_len = opt.map_or(0, |o| u32::from(o.m.optlen));
         g.cb.child_open(p.r, p.st, o, s, now);
         if !self.sk.net.tcp.inherit(&c, t.lport) {
             self.listen_drop();

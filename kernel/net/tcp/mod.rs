@@ -97,7 +97,7 @@ use self::output::Tuple;
 use self::req::Limits;
 use self::table::Ent;
 use self::timer::now_ms;
-use self::timewait::{TimeWait, TwCb};
+use self::timewait::{TimeWait, TwCb, TwInit};
 use crate::io::fasync::{POLL_HUP, POLL_IN, POLL_OUT};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::core::sock_reuseport::ReuseCb;
@@ -908,12 +908,14 @@ impl TcpSock {
         let tw = with_gfp(Gfp::ATOMIC, || {
             TimeWait::new(
                 Arc::clone(self.sk.net.passive()),
-                self.sk_family,
-                t,
-                bind,
-                self.by_bind.load(Ordering::Relaxed),
-                tw_params,
-                tw_oif,
+                TwInit {
+                    sk_family: self.sk_family,
+                    tuple: t,
+                    bind,
+                    by_bind: self.by_bind.load(Ordering::Relaxed),
+                    params: tw_params,
+                    oif: tw_oif,
+                },
                 twcb.clone(),
             )
         });

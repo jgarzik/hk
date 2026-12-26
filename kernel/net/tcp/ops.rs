@@ -67,24 +67,19 @@ pub(super) fn recv_some(
     let oobinline = s.sk.flag(sf::OOBINLINE);
     let want = m.data.len() - copied;
     let mut out = s.out();
+    let rd = cb::Read {
+        skip,
+        max: want,
+        take: !peek,
+        oobinline,
+        copied,
+    };
     let r = if flags & MSG_TRUNC != 0 {
-        g.cb.recv_with_urg(
-            skip,
-            want,
-            !peek,
-            oobinline,
-            copied,
-            |d| Ok(d.len()),
-            &mut out,
-        )
+        g.cb.recv_with_urg(rd, |d| Ok(d.len()), &mut out)
     } else {
         let mut at = copied;
         g.cb.recv_with_urg(
-            skip,
-            want,
-            !peek,
-            oobinline,
-            copied,
+            rd,
             |d| {
                 let n = m.data.put(at, d)?;
                 at += n;

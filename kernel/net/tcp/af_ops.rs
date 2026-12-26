@@ -554,18 +554,26 @@ impl TcpAfOps for Ipv4Specific {
     }
 }
 
+/// What an IPv6 segment's route and header take from its sender beside
+/// the tuple (Linux: the flowi6 fields `inet6_csk_xmit` and
+/// `tcp_v6_send_response` fill, with `ip6_xmit`'s tclass and hop limit)
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Tx6 {
+    pub oif: u32,
+    /// None: the route's hop limit
+    pub hops: Option<u8>,
+    pub tclass: u8,
+    pub mark: u32,
+    pub uid: u32,
+}
+
 /// Route and transmit an IPv6 TCP `skb` (its TCP header and checksum already
 /// written) to `t`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn send_v6(
     net: &NetNamespace,
     t: &Tuple,
     skb: Box<SkBuff>,
-    oif: u32,
-    hops: Option<u8>,
-    tclass: u8,
-    mark: u32,
-    uid: u32,
+    x: &Tx6,
 ) -> Result<(), SendErr> {
     let t = t.canonical();
     let Some((laddr, raddr)) = t.v6_addrs() else {
@@ -574,37 +582,27 @@ pub(crate) fn send_v6(
     let fl = Flowi6 {
         saddr: laddr,
         daddr: raddr,
-        oif,
+        oif: x.oif,
         proto: NEXTHDR_TCP,
         sport: t.lport,
         dport: t.rport,
-        tclass,
-        mark,
-        uid,
+        tclass: x.tclass,
+        mark: x.mark,
+        uid: x.uid,
         ..Flowi6::default()
     };
     let rt = ip6_route_output(net, &fl).map_err(|_| SendErr::NoRoute)?;
-    let hl = hops.unwrap_or(rt.hoplimit);
-    ipv6::ip6_output(net, &rt, skb, NEXTHDR_TCP, hl, tclass, 0).map_err(|e| match e {
+    let hl = x.hops.unwrap_or(rt.hoplimit);
+    ipv6::ip6_output(net, &rt, skb, NEXTHDR_TCP, hl, x.tclass, 0).map_err(|e| match e {
         KernelError::NoBufferSpace => SendErr::Tx(TxErr::Dropped),
         _ => SendErr::Tx(TxErr::Failed),
     })
 }
 
 /// Transmit a header-only IPv6 segment `seg` on `t`, allocated `GFP_ATOMIC`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn xmit_v6(
-    net: &NetNamespace,
-    t: &Tuple,
-    seg: &Seg,
-    oif: u32,
-    hops: Option<u8>,
-    tclass: u8,
-    mark: u32,
-    uid: u32,
-) {
+pub(crate) fn xmit_v6(net: &NetNamespace, t: &Tuple, seg: &Seg, x: &Tx6) {
     if let Some(skb) = output::build(seg, t, Gfp::ATOMIC) {
-        let _ = send_v6(net, t, skb, oif, hops, tclass, mark, uid);
+        let _ = send_v6(net, t, skb, x);
     }
 }
 
@@ -698,14 +696,18 @@ impl TcpAfOps for Ipv6Specific {
     ) -> Result<(), TxErr> {
         let a = sk.addr();
         let t = sk.cur_tuple().ok_or(TxErr::Failed)?;
-        let oif = sk.v6_oif(&a);
-        let tclass = sk.inet6.as_ref().map_or(0, Inet6::tclass);
-        let hops = sk.inet6.as_ref().and_then(Inet6::explicit_unicast_hops);
         let k = sk.sk.out_key(NEXTHDR_TCP, t.lport, t.rport);
+        let x = Tx6 {
+            oif: sk.v6_oif(&a),
+            hops: sk.inet6.as_ref().and_then(Inet6::explicit_unicast_hops),
+            tclass: sk.inet6.as_ref().map_or(0, Inet6::tclass),
+            mark: k.mark,
+            uid: k.uid,
+        };
         skb.set_owner_w(sk.arc());
         output::finish_hdr(&mut skb, &t).ok_or(TxErr::Failed)?;
         let net = &sk.sk.net;
-        match send_v6(net, &t, skb, oif, hops, tclass, k.mark, k.uid) {
+        match send_v6(net, &t, skb, &x) {
             Ok(()) => {
                 *confirm = false;
                 Ok(())
@@ -731,7 +733,11 @@ impl TcpAfOps for Ipv6Specific {
         } else {
             0
         };
-        xmit_v6(net, &t, seg, oif, None, 0, 0, 0);
+        let x = Tx6 {
+            oif,
+            ..Tx6::default()
+        };
+        xmit_v6(net, &t, seg, &x);
         net.mib.tcp.inc(TCP_MIB_OUTSEGS);
         net.mib.tcp.inc(TCP_MIB_OUTRSTS);
     }
@@ -748,13 +754,18 @@ impl TcpAfOps for Ipv6Specific {
         let net = &listener.sk.net;
         let skb = output::build(seg, &t, Gfp::ATOMIC).ok_or(SendErr::NoRoute)?;
         net.mib.tcp.inc(TCP_MIB_OUTSEGS);
-        let tclass = listener.inet6.as_ref().map_or(0, Inet6::tclass);
-        let hops = listener
-            .inet6
-            .as_ref()
-            .and_then(Inet6::explicit_unicast_hops);
         let k = listener.sk.out_key(NEXTHDR_TCP, t.lport, t.rport);
-        send_v6(net, &t, skb, oif, hops, tclass, k.mark, k.uid)
+        let x = Tx6 {
+            oif,
+            hops: listener
+                .inet6
+                .as_ref()
+                .and_then(Inet6::explicit_unicast_hops),
+            tclass: listener.inet6.as_ref().map_or(0, Inet6::tclass),
+            mark: k.mark,
+            uid: k.uid,
+        };
+        send_v6(net, &t, skb, &x)
     }
 
     fn send_req_ack(&self, listener: &TcpSock, t: &Tuple, seg: &Seg, skb: &SkBuff) {
@@ -770,29 +781,31 @@ impl TcpAfOps for Ipv6Specific {
             0
         };
         let net = &listener.sk.net;
-        let tclass = listener.inet6.as_ref().map_or(0, Inet6::tclass);
-        let hops = listener
-            .inet6
-            .as_ref()
-            .and_then(Inet6::explicit_unicast_hops);
         let k = listener.sk.out_key(NEXTHDR_TCP, t.lport, t.rport);
-        xmit_v6(net, &t, seg, oif, hops, tclass, k.mark, k.uid);
+        let x = Tx6 {
+            oif,
+            hops: listener
+                .inet6
+                .as_ref()
+                .and_then(Inet6::explicit_unicast_hops),
+            tclass: listener.inet6.as_ref().map_or(0, Inet6::tclass),
+            mark: k.mark,
+            uid: k.uid,
+        };
+        xmit_v6(net, &t, seg, &x);
         net.mib.tcp.inc(TCP_MIB_OUTSEGS);
     }
 
     fn send_tw_ack(&self, tw: &TimeWait, seg: &Seg) {
         let p = tw.params();
-        let hops = (p.ttl != 0).then_some(p.ttl);
-        xmit_v6(
-            tw.net(),
-            &tw.tuple,
-            seg,
-            tw.oif(),
-            hops,
-            p.tos,
-            p.mark,
-            p.uid,
-        );
+        let x = Tx6 {
+            oif: tw.oif(),
+            hops: (p.ttl != 0).then_some(p.ttl),
+            tclass: p.tos,
+            mark: p.mark,
+            uid: p.uid,
+        };
+        xmit_v6(tw.net(), &tw.tuple, seg, &x);
         tw.net().mib.tcp.inc(TCP_MIB_OUTSEGS);
     }
 

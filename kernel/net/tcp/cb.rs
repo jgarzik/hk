@@ -529,6 +529,22 @@ pub enum TxErr {
     Failed,
 }
 
+/// One pass of a read (Linux tcp_recvmsg_locked's flags, len, copied and
+/// the peek offset)
+#[derive(Clone, Copy, Debug)]
+pub struct Read {
+    /// Readable bytes to pass over first (MSG_PEEK)
+    pub skip: usize,
+    /// The most bytes to hand over
+    pub max: usize,
+    /// Consume them (not MSG_PEEK)
+    pub take: bool,
+    /// SO_OOBINLINE
+    pub oobinline: bool,
+    /// Bytes this recvmsg copied before
+    pub copied: usize,
+}
+
 /// What tcp_rcv_fastopen_synack teaches the cookie cache
 #[derive(Clone, Copy, Debug)]
 pub struct FoCache {
@@ -2448,17 +2464,19 @@ impl TcpCb {
 
     /// Like `recv_with`, honoring TCP urgent marks and `SO_OOBINLINE`
     /// (Linux tcp_recvmsg_locked). Returns `(bytes_copied, stopped_at_urg, skipped_oob)`.
-    #[allow(clippy::too_many_arguments)]
     pub fn recv_with_urg(
         &mut self,
-        mut skip: usize,
-        max: usize,
-        take: bool,
-        oobinline: bool,
-        already_copied: usize,
+        r: Read,
         sink: impl FnMut(&[u8]) -> Result<usize, KernelError>,
         out: &mut Out,
     ) -> Result<(usize, bool, usize), KernelError> {
+        let Read {
+            mut skip,
+            max,
+            take,
+            oobinline,
+            copied: already_copied,
+        } = r;
         if max == 0 {
             return Ok((0, false, 0));
         }
