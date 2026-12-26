@@ -249,10 +249,14 @@ Routing:
   (`inet6dev_destroy`); Linux addrconf_ifdown does. An address kept
   over link down stays in its solicited-node group (`park_addr`),
   which Linux leaves (addrconf_leave_solict) and joins again for
-  duplicate detection. An address added while its device is down runs
-  no duplicate detection when the device comes up (`newaddr6`,
-  `inet6dev_up`; Linux ipv6_add_addr makes it tentative and
-  addrconf_dad_run starts it).
+  duplicate detection. An address added while its device is down is
+  not tentative until the device comes up and detection starts
+  (`newaddr6`; Linux ipv6_add_addr sets IFA_F_TENTATIVE at once).
+- Duplicate detection sends one probe at once and waits one
+  retransmit time (`ndisc::start_dad`), and an address whose timer
+  cannot be allocated is taken as good. Linux addrconf_dad_kick waits
+  a random part of rtr_solicit_delay first, sends dad_transmits
+  probes, and has the work in the address.
 - The lifetime work never looks at an IFA_F_PERMANENT address
   (`check_lifetimes6`, `Inet6Ifaddr::next_event_ms`, `cacheinfo`).
   Linux addrconf_verify_rtnl skips one only while its preferred

@@ -37,10 +37,15 @@
 //!   detection and without its local route (addrconf_ifdown); up
 //!   again, that address has its routes back and the advertised
 //!   prefix has none (fixup_permanent_addr)
+//! - NDISC_DAD_RESTART: a device that goes down while an address is
+//!   under duplicate detection ends that run; the address is
+//!   tentative until a run begun after the device came up is over
+//!   (addrconf_ifdown, addrconf_del_dad_work, fixup_permanent_addr)
 
 use hk_syscall::{SOCK_RAW, sys_send};
 
 use crate::harness::T;
+use crate::helpers::sleep_ms;
 use crate::net::device::vdev::{create_veth_req, ensure_vdev_modules, get_link_by_name};
 use crate::net::ipv6::{add_addr6, del_addr6};
 use crate::net::ndisc_ns::{ALL_NODES, FRAME, frame, node, slla};
@@ -69,6 +74,7 @@ pub fn run_tests() {
     in_netns(b"NDISC_RA_AUTO_ROUTE", auto_route);
     in_netns(b"NDISC_RA_TWO_HOURS", two_hours);
     in_netns(b"NDISC_RA_KEEP_DOWN", keep_down);
+    in_netns(b"NDISC_DAD_RESTART", dad_restart);
 }
 
 /// A prefix information option: the prefix, its length, flags and
@@ -492,6 +498,43 @@ fn keep_down(name: &'static [u8]) -> bool {
         count_dev(&mut nl, advertised, 64, d),
         0,
     );
+    close(h.tap);
+    !t.failed()
+}
+
+fn dad_restart(name: &'static [u8]) -> bool {
+    const IFA_F_TENTATIVE: u32 = 0x40;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some(h) = Host::new(&mut t, &mut nl, b"dr0\0", b"dr1\0") else {
+        return false;
+    };
+    let d = h.dev;
+    let keep = c"/proc/sys/net/ipv6/conf/dr1/keep_addr_on_down";
+    t.ok(b"keep", write_file(keep, b"1") > 0, 0);
+    let mut addr = PREFIX;
+    (addr[5], addr[15]) = (0xd8, 1);
+    let tentative = |nl: &mut Nl| {
+        ifa_of(nl, d, addr).map_or(-1, |(f, _, _)| i64::from(f & IFA_F_TENTATIVE != 0))
+    };
+    t.eq(b"link-local", settle(&mut nl, 1, &|nl| addrs(nl, d)), 1);
+    let mut r = Req::new(RTM_NEWADDR, NLM_F_CREATE, &ifaddr(AF_INET6, 64, d));
+    r.attr(IFA_LOCAL, &addr).attr(IFA_ADDRESS, &addr);
+    t.eq(b"address", nl.ack(&mut r).into(), 0);
+    t.eq(b"tentative", tentative(&mut nl), 1);
+    // Detection takes a second at least. Down and up after 0.6 s: at
+    // 1.1 s the first run's second is over, the second run's is not
+    sleep_ms(600);
+    t.eq(b"down", set_link_up(&mut nl, d, false).into(), 0);
+    t.eq(b"up", set_link_up(&mut nl, d, true).into(), 0);
+    sleep_ms(500);
+    t.eq(b"still tentative", tentative(&mut nl), 1);
+    for _ in 0..2 {
+        settle(&mut nl, 0, &|nl| tentative(nl));
+    }
+    t.eq(b"detected", tentative(&mut nl), 0);
     close(h.tap);
     !t.failed()
 }

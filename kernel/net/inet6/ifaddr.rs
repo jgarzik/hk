@@ -45,9 +45,27 @@ pub const IFAPROT_KERNEL_LL: u8 = 3;
 /// seconds (Linux MIN_VALID_LIFETIME: two hours)
 const MIN_VALID_LIFETIME: u32 = 2 * 3600;
 
+/// Where an address is in duplicate address detection (Linux
+/// INET6_IFADDR_STATE_PREDAD, _DAD, _POSTDAD; an address taken off its
+/// device is _DEAD). It changes with `Inet6Ifaddr.meta` held.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dad {
+    /// To run when the device is up: not begun, or the device went
+    /// down under it
+    Pre,
+    /// This run is under way: only its own timer ends it
+    Run(u32),
+    /// Over: no duplicate, one found, or none to run
+    Post,
+}
+
 /// Mutable non-hot-path metadata of an [`Inet6Ifaddr`] (leaf `SpinRwLock`).
 #[derive(Clone, Copy)]
 struct Ifa6Meta {
+    dad: Dad,
+    /// How many runs of duplicate detection were begun: the number of
+    /// the last one
+    dad_runs: u32,
     rt_priority: u32,
     proto: u8,
     valid_lft: u32,
@@ -87,6 +105,8 @@ impl Inet6Ifaddr {
             scope: addr.rt_scope(),
             flags: AtomicU32::new(IFA_F_PERMANENT),
             meta: crate::sync::SpinRwLock::new(Ifa6Meta {
+                dad: Dad::Pre,
+                dad_runs: 0,
                 rt_priority: 0,
                 proto: IFAPROT_UNSPEC,
                 valid_lft: INFINITY_LIFE_TIME,
@@ -141,8 +161,65 @@ impl Inet6Ifaddr {
         self.flags() & IFA_F_TENTATIVE != 0
     }
 
-    pub fn is_dadfailed(&self) -> bool {
-        self.flags() & IFA_F_DADFAILED != 0
+    /// Where it is in duplicate address detection
+    pub fn dad(&self) -> Dad {
+        self.meta.read().dad
+    }
+
+    /// Begin a run of duplicate detection (Linux addrconf_dad_work:
+    /// PREDAD to DAD): the address is tentative until [`Self::dad_end`]
+    /// is given the run's number, which is returned
+    pub fn dad_begin(&self) -> u32 {
+        let mut m = self.meta.write();
+        m.dad_runs = m.dad_runs.wrapping_add(1);
+        m.dad = Dad::Run(m.dad_runs);
+        self.set_flag(IFA_F_TENTATIVE);
+        m.dad_runs
+    }
+
+    /// The time of run `run` is up (Linux addrconf_dad_work with no
+    /// probe left): if it is still the run under way the address has
+    /// no duplicate and is no longer tentative; true then. A run that a
+    /// duplicate, the device going down or a later run ended ends
+    /// nothing: the address stays as that left it (Linux cancels the
+    /// run's work: addrconf_del_dad_work).
+    pub fn dad_end(&self, run: u32) -> bool {
+        let mut m = self.meta.write();
+        if m.dad != Dad::Run(run) {
+            return false;
+        }
+        m.dad = Dad::Post;
+        self.clear_flag(IFA_F_TENTATIVE | IFA_F_DADFAILED);
+        true
+    }
+
+    /// It runs no duplicate detection: usable at once (Linux
+    /// addrconf_dad_begin for IFA_F_NODAD, a loopback or NOARP device)
+    pub fn dad_skip(&self) {
+        let mut m = self.meta.write();
+        m.dad = Dad::Post;
+        self.clear_flag(IFA_F_TENTATIVE | IFA_F_DADFAILED);
+    }
+
+    /// Another node has the address (Linux addrconf_dad_failure,
+    /// addrconf_dad_stop): the run is over, and the address stays
+    /// tentative and says why
+    pub fn dad_fail(&self) {
+        let mut m = self.meta.write();
+        m.dad = Dad::Post;
+        self.set_flag(IFA_F_DADFAILED);
+    }
+
+    /// The device went down under an address that stays on it (Linux
+    /// addrconf_ifdown: addrconf_del_dad_work, PREDAD): a run under way
+    /// is off, and the address is tentative, unless it runs no
+    /// detection, until a run begun after the device is up ends
+    pub fn dad_park(&self) {
+        let mut m = self.meta.write();
+        m.dad = Dad::Pre;
+        if self.flags() & IFA_F_NODAD == 0 {
+            self.set_flag(IFA_F_TENTATIVE);
+        }
     }
 
     pub fn is_deprecated(&self) -> bool {
@@ -556,14 +633,14 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     // The addresses the device has from before (Linux
     // addrconf_permanent_addr, fixup_permanent_addr): each gets its
     // local route back, a permanent one its on-link route too, and one
-    // that waited tentative runs duplicate detection again. Their
+    // that waits for the device runs duplicate detection. Their
     // solicited-node multicast memberships were retained in mc_list
     // across down/up.
     idev.set_if_flag(if_flags::READY);
     for kept in idev.addrs() {
         let perm = kept.flags() & IFA_F_PERMANENT != 0;
         net.fib6.add_ifaddr(rtnl, net, dev, &kept, perm);
-        if kept.is_tentative() {
+        if kept.dad() == Dad::Pre {
             crate::net::inet6::ndisc::start_dad(net, dev, &kept);
         }
     }
@@ -650,12 +727,10 @@ fn kept_on_down(ifa: &Inet6Ifaddr) -> bool {
 
 /// An address stays on a device that goes down (Linux addrconf_ifdown,
 /// INET6_IFADDR_STATE_PREDAD): its local route goes, unless another
-/// device has the address, and it is tentative until the device is up
-/// and duplicate detection has run again, if it runs any
+/// device has the address, and duplicate detection is to run again
+/// when the device is up ([`Inet6Ifaddr::dad_park`])
 fn park_addr(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, ifa: &Inet6Ifaddr) {
-    if ifa.flags() & IFA_F_NODAD == 0 {
-        ifa.set_flag(IFA_F_TENTATIVE);
-    }
+    ifa.dad_park();
     let elsewhere = net
         .devices()
         .iter()
@@ -921,6 +996,69 @@ fn score_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn addr(nodad: bool) -> Inet6Ifaddr {
+        let ifa = Inet6Ifaddr::new(
+            Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]),
+            64,
+        );
+        if nodad {
+            ifa.set_flag(IFA_F_NODAD);
+        }
+        ifa
+    }
+
+    fn failed(ifa: &Inet6Ifaddr) -> bool {
+        ifa.flags() & IFA_F_DADFAILED != 0
+    }
+
+    #[test]
+    fn only_the_run_under_way_ends_duplicate_detection() {
+        let ifa = addr(false);
+        assert_eq!(ifa.dad(), Dad::Pre);
+        let old = ifa.dad_begin();
+        assert!(ifa.is_tentative());
+        // The device goes down: the run's timer, when it fires, ends
+        // nothing, down or up again with a new run under way
+        ifa.dad_park();
+        assert_eq!(ifa.dad(), Dad::Pre);
+        assert!(!ifa.dad_end(old));
+        assert!(ifa.is_tentative());
+        let new = ifa.dad_begin();
+        assert_ne!(new, old);
+        assert!(!ifa.dad_end(old));
+        assert!(ifa.is_tentative());
+        assert!(ifa.dad_end(new));
+        assert!(!ifa.is_tentative());
+        assert_eq!(ifa.dad(), Dad::Post);
+        // A run ends once
+        assert!(!ifa.dad_end(new));
+    }
+
+    #[test]
+    fn a_duplicate_ends_the_run_and_a_later_run_clears_it() {
+        let ifa = addr(false);
+        let run = ifa.dad_begin();
+        ifa.dad_fail();
+        assert!(!ifa.dad_end(run));
+        assert!(ifa.is_tentative() && failed(&ifa));
+        // Down and up: detection runs again, and may pass
+        ifa.dad_park();
+        let run = ifa.dad_begin();
+        assert!(failed(&ifa));
+        assert!(ifa.dad_end(run));
+        assert!(!ifa.is_tentative() && !failed(&ifa));
+    }
+
+    #[test]
+    fn an_address_without_detection_is_not_tentative_when_parked() {
+        let ifa = addr(true);
+        ifa.dad_skip();
+        assert_eq!(ifa.dad(), Dad::Post);
+        ifa.dad_park();
+        assert_eq!(ifa.dad(), Dad::Pre);
+        assert!(!ifa.is_tentative());
+    }
 
     #[test]
     fn rfc6724_prefers_matching_scope_and_prefix() {

@@ -27,8 +27,7 @@ use crate::net::inet6::devconf::{self, ci};
 use crate::net::inet6::fib::{Fib6Config, IP6_RT_PRIO_ADDRCONF, rtf};
 use crate::net::inet6::icmpv6::{Icmp6Hdr, ty as icmp6_ty};
 use crate::net::inet6::ifaddr::{
-    IFA_F_DADFAILED, IFA_F_NODAD, IFA_F_TENTATIVE, Inet6Ifaddr, if_flags, inet6_insert_ifa,
-    ipv6_chk_addr, ipv6_dev_get_saddr,
+    IFA_F_NODAD, Inet6Ifaddr, if_flags, inet6_insert_ifa, ipv6_chk_addr, ipv6_dev_get_saddr,
 };
 use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, mc_map, pseudo_header_checksum,
@@ -459,10 +458,10 @@ pub fn ndisc_rcv(
 }
 
 /// Another node has the tentative address `ifa`: it stays tentative,
-/// never to be used, and says why (Linux addrconf_dad_failure,
+/// not to be used, and says why (Linux addrconf_dad_failure,
 /// addrconf_dad_stop for a permanent address)
 fn dad_failure(ifa: &Inet6Ifaddr) {
-    ifa.set_flag(IFA_F_DADFAILED);
+    ifa.dad_fail();
 }
 
 /// A neighbour solicitation (Linux ndisc_recv_ns; RFC 4861 7.1.1 for
@@ -974,12 +973,36 @@ fn dad_completed(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Inet6Ifaddr) {
     }
 }
 
+/// The time of run `run` of duplicate detection on `ifa` is up (Linux
+/// addrconf_dad_work with no probe left, under RTNL as there): the
+/// address is good only if the device is still up and ready and still
+/// has it, and the run is the one under way ([`Inet6Ifaddr::dad_end`]).
+/// Going down, which parks or removes the address under RTNL, so ends
+/// every run begun before it.
+fn dad_timeout(dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr>, run: u32) {
+    let Some(net) = dev.net() else {
+        return;
+    };
+    let rtnl = crate::net::rtnl::lock();
+    let idev = dev.in6_dev();
+    let ready = dev.is_up() && idev.if_flags() & if_flags::READY != 0;
+    let listed = idev
+        .find_addr(ifa.addr)
+        .is_some_and(|a| Arc::ptr_eq(&a, ifa));
+    let good = ready && listed && ifa.dad_end(run);
+    drop(rtnl);
+    if good {
+        net.dev6_addr_genid.fetch_add(1, Relaxed);
+        dad_completed(&net, dev, ifa);
+    }
+}
+
 /// Start Duplicate Address Detection (RFC 4862 section 5.4) on `ifa`.
 /// Immediately promotes the address if loopback, `IFF_NOARP`, `IFA_F_NODAD`,
-/// `dad_transmits == 0`, or `accept_dad <= 0`. Otherwise marks `IFA_F_TENTATIVE`,
-/// transmits a DAD NS to the solicited-node multicast group, and schedules a
-/// `DelayedWork` to clear `IFA_F_TENTATIVE` after `retrans_timer` if no
-/// conflict arrived.
+/// `dad_transmits == 0`, or `accept_dad <= 0`. Otherwise begins a run
+/// ([`Inet6Ifaddr::dad_begin`]: `IFA_F_TENTATIVE`), transmits a DAD NS to the
+/// solicited-node multicast group, and schedules a `DelayedWork` that ends
+/// the run after `retrans_timer` ([`dad_timeout`]) if nothing ended it before.
 pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr>) {
     let skip_dad = (dev.admin_flags() & (dev_flags::IFF_LOOPBACK | dev_flags::IFF_NOARP) != 0)
         || (ifa.flags() & IFA_F_NODAD != 0)
@@ -987,12 +1010,12 @@ pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr
         || dev.in6_dev().cnf.get(ci::ACCEPT_DAD) <= 0;
 
     if skip_dad {
-        ifa.clear_flag(IFA_F_TENTATIVE);
+        ifa.dad_skip();
         dad_completed(net, dev, ifa);
         return;
     }
 
-    ifa.set_flag(IFA_F_TENTATIVE);
+    let run = ifa.dad_begin();
     let sol = ifa.addr.solicited_node_multicast();
     ndisc_send_ns(net, dev, ifa.addr, sol, Ipv6Addr::UNSPECIFIED, mc_map(sol));
 
@@ -1004,24 +1027,13 @@ pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr
     let ifa_weak = Arc::downgrade(ifa);
     let dev_weak = Arc::downgrade(dev);
     let work = try_arc(IrqSpinlock::new(DelayedWork::new(move || {
-        let Some(ifa) = ifa_weak.upgrade() else {
-            return;
-        };
-        if ifa.is_dadfailed() {
-            return;
-        }
-        ifa.clear_flag(IFA_F_TENTATIVE);
-        if let Some(d) = dev_weak.upgrade()
-            && let Some(n) = d.net()
-        {
-            n.dev6_addr_genid.fetch_add(1, Relaxed);
-            dad_completed(&n, &d, &ifa);
+        if let (Some(ifa), Some(dev)) = (ifa_weak.upgrade(), dev_weak.upgrade()) {
+            dad_timeout(&dev, &ifa, run);
         }
     })));
     if let Ok(w) = work {
         SYSTEM_WQ.queue_delayed_work(w, crate::task::sched::ms_to_ticks(retrans_ms));
-    } else {
-        ifa.clear_flag(IFA_F_TENTATIVE);
+    } else if ifa.dad_end(run) {
         dad_completed(net, dev, ifa);
     }
 }
