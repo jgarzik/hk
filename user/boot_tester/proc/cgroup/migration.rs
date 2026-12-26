@@ -36,6 +36,9 @@
 //!   of a new pid namespace writing "1" moves itself, not the global
 //!   init. Afterwards the boot tester is put back in the root cgroup in
 //!   case the wrong process was moved.
+//! - CGROUP_PROCS_PIDNS_READ: the numbers read from cgroup.procs are
+//!   the reader's too (Linux cgroup_procs_show: task_pid_vnr): a member
+//!   its pid namespace does not number reads as 0.
 //! - CGROUP_SUBTREE_CONTROL: a cgroup may enable for its children only a
 //!   controller it has itself (ENOENT otherwise); an unknown token is
 //!   EINVAL (Linux cgroup_subtree_control_write).
@@ -92,6 +95,7 @@ pub fn run_tests() {
     report_step(b"CGROUP_PROCS_TGID", in_child(cgroup_procs_tgid));
     report_step(b"CGROUP_PROCS_EXITED_LEADER", procs_exited_leader());
     report_step(b"CGROUP_PROCS_PIDNS", procs_pidns());
+    report_step(b"CGROUP_PROCS_PIDNS_READ", procs_pidns_read());
     report_step(b"CGROUP_SUBTREE_CONTROL", subtree_control());
     // Hierarchical pids.events and pids.events.local: Linux 6.11
     // (3f26a885a068); CI's reference kernel may be older
@@ -222,6 +226,49 @@ fn procs_pidns() -> i64 {
     join(b"");
     remove_cgroup(C);
     step
+}
+
+/// A process joins a cgroup and makes a pid namespace for its child,
+/// which inherits the cgroup: the child reads cgroup.procs as "1" for
+/// itself and "0" for its parent, which its namespace does not number
+fn procs_pidns_read() -> i64 {
+    const C: &[u8] = b"pl_nsr";
+    sys_mkdir(&path(C, b""), 0o755);
+    let step = in_child(|| {
+        if !join(C) {
+            return 1;
+        }
+        if sys_unshare(CLONE_NEWPID) != 0 {
+            return 2;
+        }
+        let pid = sys_fork();
+        if pid == 0 {
+            let step = if sys_getpid() != 1 {
+                3
+            } else if !zero_and_one() {
+                4
+            } else {
+                0
+            };
+            sys_exit(step);
+        }
+        let mut ws = 0;
+        sys_wait4(pid, Some(&mut ws), 0, None);
+        if ws & 0x7f != 0 {
+            6
+        } else {
+            i64::from(ws >> 8) & 0xff
+        }
+    });
+    remove_cgroup(C);
+    step
+}
+
+/// cgroup.procs of cgroup pl_nsr lists exactly "0" and "1", in any order
+fn zero_and_one() -> bool {
+    let mut d = [0u8; 32];
+    let n = read_raw(b"pl_nsr", b"cgroup.procs", &mut d);
+    n > 0 && matches!(&d[..n as usize], b"0\n1\n" | b"1\n0\n")
 }
 
 /// /proc/self/cgroup ends with `tail`

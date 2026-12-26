@@ -321,11 +321,18 @@ fn generate_control_file_content(
 ) -> Result<Vec<u8>, KernelError> {
     match file_type {
         CgroupControlFileType::Procs => {
-            // Each member process once, by its tgid (Linux cgroup.procs)
-            let mut tgids = cgroup.collect_tasks(|t| Some(t.pid))?;
-            tgids.sort_unstable();
-            tgids.dedup();
-            nr_lines(tgids.iter())
+            // Each member process once (its threads share a tgid), as
+            // the reader's pid namespace numbers it: 0 for one it does
+            // not number, which is still listed (Linux
+            // cgroup_procs_show: task_pid_vnr)
+            let ns = crate::task::pid::current_pid_ns();
+            let mut procs = cgroup.collect_tasks(|t| {
+                let g = crate::sync::rcu::read_lock();
+                Some((t.pid, t.tgid_nr_ns(ns, &g)))
+            })?;
+            procs.sort_unstable();
+            procs.dedup_by_key(|p| p.0);
+            nr_lines(procs.iter().map(|p| p.1))
         }
         CgroupControlFileType::Controllers => {
             let mut content = String::new();

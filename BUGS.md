@@ -1294,12 +1294,6 @@ layout (file splits and moves), C6 redesign.
   io_setup) use `arc_nofail`. Make both fallible (`DelayedWork` has no
   `try_new`) and return ENOMEM, as `PollArm::new` in io_uring does
   (Linux aio_poll, ioctx_alloc).
-- **cgroup: cgroup.procs prints init-namespace pids** (C1).
-  `generate_control_file_content` (`cgroup/cgroupfs.rs`) prints the raw
-  `Cgroup::task_tgids`, while writes resolve in the caller's pid
-  namespace. Linux cgroup_procs_show prints task_pid_vnr, so a task
-  outside the reader's namespace shows as 0. Print `pid::vnr`, keeping
-  the zeros; add a boot_tester case.
 
 ### C2 hygiene
 
