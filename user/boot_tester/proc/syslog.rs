@@ -1,17 +1,76 @@
 //! Kernel log control
 
-use crate::harness::pass;
+use crate::harness::{R, check, pass, report_r};
 use crate::helpers::{print, print_num};
 use hk_syscall::{
-    SYSLOG_ACTION_CLOSE, SYSLOG_ACTION_CONSOLE_LEVEL, SYSLOG_ACTION_OPEN,
-    SYSLOG_ACTION_SIZE_BUFFER, Span, sys_syslog,
+    SYSLOG_ACTION_CLOSE, SYSLOG_ACTION_CONSOLE_LEVEL, SYSLOG_ACTION_OPEN, SYSLOG_ACTION_READ,
+    SYSLOG_ACTION_READ_ALL, SYSLOG_ACTION_READ_CLEAR, SYSLOG_ACTION_SIZE_BUFFER, Span, sys_syslog,
 };
+
+const EFAULT: i64 = -14;
+const EINVAL: i64 = -22;
 
 pub fn run_tests() {
     test_syslog_open_close();
     test_syslog_size_buffer();
     test_syslog_console_level();
     test_syslog_invalid_type();
+    report_r(b"SYSLOG_READ_LEN", syslog_read_len());
+    report_r(b"SYSLOG_LEN_IGNORED", syslog_len_ignored());
+}
+
+/// syslog(type, buf, len) with a buffer the kernel must refuse or not
+/// touch
+fn raw(type_: i32, buf: *mut u8, len: i32) -> i64 {
+    // SAFETY: an address the kernel refuses (NULL, its own), or
+    // `scratch`'s bytes with a length the kernel reads nothing into
+    // (0) or rejects (negative)
+    sys_syslog(type_, unsafe { Span::new(buf, len as usize) })
+}
+
+/// The three read actions (Linux do_syslog): a NULL buffer or a
+/// negative length is EINVAL, then a zero length reads nothing (0)
+/// whatever the address, then a range outside user space is EFAULT
+/// (access_ok, before any record is read)
+fn syslog_read_len() -> R {
+    let mut scratch = [0u8; 16];
+    let buf = scratch.as_mut_ptr();
+    let null = core::ptr::null_mut();
+    // A kernel address on both architectures
+    let kernel = core::ptr::without_provenance_mut::<u8>(usize::MAX - 0xffff);
+    for t in [
+        SYSLOG_ACTION_READ,
+        SYSLOG_ACTION_READ_ALL,
+        SYSLOG_ACTION_READ_CLEAR,
+    ] {
+        let r = raw(t, buf, 0);
+        check(b"zero length", r == 0, r)?;
+        let r = raw(t, null, 0);
+        check(b"NULL, zero length", r == EINVAL, r)?;
+        let r = raw(t, null, 16);
+        check(b"NULL", r == EINVAL, r)?;
+        let r = raw(t, buf, -1);
+        check(b"negative length", r == EINVAL, r)?;
+        let r = raw(t, kernel, 0);
+        check(b"kernel address, zero length", r == 0, r)?;
+        let r = raw(t, kernel, 16);
+        check(b"kernel address", r == EFAULT, r)?;
+    }
+    Ok(())
+}
+
+/// Actions that take no buffer ignore the length, a negative one too
+/// (Linux do_syslog checks it in the read and level actions only)
+fn syslog_len_ignored() -> R {
+    let null = core::ptr::null_mut();
+    let r = raw(SYSLOG_ACTION_CLOSE, null, -1);
+    check(b"close", r == 0, r)?;
+    let r = raw(SYSLOG_ACTION_OPEN, null, -1);
+    check(b"open", r == 0, r)?;
+    let r = raw(SYSLOG_ACTION_SIZE_BUFFER, null, -1);
+    check(b"size", r > 0, r)?;
+    let r = raw(SYSLOG_ACTION_CONSOLE_LEVEL, null, -1);
+    check(b"level", r == EINVAL, r)
 }
 
 /// Test: syslog() - open and close (no-ops, but should succeed)

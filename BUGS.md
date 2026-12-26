@@ -1276,11 +1276,6 @@ layout (file splits and moves), C6 redesign.
   full-width PIT wrap although `pit::init` reloads lower; the channel-2
   gate sequence is copied in `tsc.rs` and `lapic.rs`. One
   `pit::wait_ms`; calibrate the TSC before AP bring-up and time from it.
-- **printk: syslog READ actions return EINVAL for a zero length** (C1).
-  `sys_syslog` (`kmsg.rs`): Linux do_syslog returns 0 for a zero length,
-  rejects a negative one only in the read and level actions, and checks
-  permission first; hk rejects for every action, before the permission
-  check. Mirror do_syslog; add a boot_tester case.
 - **io: anonymous pipe read end hides POLLHUP while data is buffered**
   (C1). `PipeReadFileOps::poll` (`io/pipe.rs`) sets POLLHUP only when
   the mask is empty; Linux pipe_poll sets it whenever there are no
@@ -2394,6 +2389,15 @@ Tag = roadmap phase (doc/ROADMAP.md).
   getaddrinfo's AI_ADDRCONFIG check finding no IPv4 address. Cause
   unknown. The test prints the addresses, the routes and getent's
   answer to the serial log when it happens.
+
+## No console log level
+
+**Location**: `kmsg.rs` (`sys_syslog`), `console.rs`
+
+Every record goes to the console whatever its level. syslog(2)'s
+SYSLOG_ACTION_CONSOLE_OFF, CONSOLE_ON and CONSOLE_LEVEL check their
+arguments and return 0 with no effect, and the `loglevel=` and `quiet`
+boot parameters change nothing (Linux console_loglevel).
 
 ## Namespace file gaps
 

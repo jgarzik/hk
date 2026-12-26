@@ -966,21 +966,10 @@ pub mod syslog_action {
     pub const SYSLOG_ACTION_SIZE_BUFFER: i32 = 10;
 }
 
-/// sys_syslog - read and/or clear kernel message ring buffer
-///
-/// Provides access to the kernel's message buffer (dmesg).
-///
-/// # Arguments
-/// * `type_` - Operation to perform (SYSLOG_ACTION_*)
-/// * `buf` - User buffer for read operations
-/// * `len` - Length of buffer
-///
-/// # Returns
-/// * >= 0 on success (depends on operation)
-/// * < 0 on error
-///
-/// # Permissions
-/// Most operations require CAP_SYSLOG or CAP_SYS_ADMIN.
+/// syslog(2): read or clear the kernel log, or query it (Linux
+/// do_syslog). Every action needs CAP_SYSLOG, checked first (Linux
+/// check_syslog_permissions with dmesg_restrict = 1); `len` counts only
+/// in the read actions and as the level of CONSOLE_LEVEL.
 pub fn sys_syslog(
     type_: i32,
     buf: crate::uaccess::UserPtr<u8>,
@@ -988,35 +977,20 @@ pub fn sys_syslog(
 ) -> crate::util::error::KernelResult<i64> {
     use syslog_action::*;
 
-    // Basic validation
-    if len < 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    // Linux check_syslog_permissions with dmesg_restrict = 1
-    // (syslog_action_restricted is then true for every action): all of
-    // them need CAP_SYSLOG
     if !syslog_read_allowed() {
         return Err(KernelError::NotPermitted);
     }
 
     match type_ {
-        SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => {
-            // No-op, just return success
-            Ok(0)
-        }
+        SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => Ok(0),
 
         SYSLOG_ACTION_READ | SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_READ_CLEAR => {
-            // Read from kernel log buffer
-            if buf.is_null() || len == 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            if !crate::uaccess::access_ok(buf.addr(), len as usize) {
-                return Err(KernelError::BadAddress);
-            }
+            let Some(len) = syslog_read_len(buf, len)? else {
+                return Ok(0);
+            };
             let data = match type_ {
-                SYSLOG_ACTION_READ => syslog_read(len as usize)?,
-                _ => syslog_read_all(len as usize, type_ == SYSLOG_ACTION_READ_CLEAR),
+                SYSLOG_ACTION_READ => syslog_read(len)?,
+                _ => syslog_read_all(len, type_ == SYSLOG_ACTION_READ_CLEAR),
             };
             crate::uaccess::copy_to_user(buf.addr(), &data)?;
             Ok(data.len() as i64)
@@ -1027,23 +1001,14 @@ pub fn sys_syslog(
             Ok(0)
         }
 
-        SYSLOG_ACTION_CONSOLE_OFF => {
-            // Disable console logging - no-op for now
-            Ok(0)
-        }
-
-        SYSLOG_ACTION_CONSOLE_ON => {
-            // Enable console logging - no-op for now
-            Ok(0)
-        }
+        // hk has one console and no console log level: accepted, no
+        // effect
+        SYSLOG_ACTION_CONSOLE_OFF | SYSLOG_ACTION_CONSOLE_ON => Ok(0),
 
         SYSLOG_ACTION_CONSOLE_LEVEL => {
-            // Set console log level
-            // len parameter is the log level (1-8 typically)
             if !(1..=8).contains(&len) {
                 return Err(KernelError::InvalidArgument);
             }
-            // No-op for now
             Ok(0)
         }
 
@@ -1053,6 +1018,27 @@ pub fn sys_syslog(
 
         _ => Err(KernelError::InvalidArgument),
     }
+}
+
+/// The length a syslog read action may copy to `buf`, in Linux
+/// do_syslog's order: EINVAL for a NULL buffer or a negative length,
+/// None for a zero length (nothing to read: the action returns 0), then
+/// EFAULT for a range outside user space
+fn syslog_read_len(
+    buf: crate::uaccess::UserPtr<u8>,
+    len: i32,
+) -> crate::util::error::KernelResult<Option<usize>> {
+    let len = usize::try_from(len).map_err(|_| KernelError::InvalidArgument)?;
+    if buf.is_null() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if len == 0 {
+        return Ok(None);
+    }
+    if !crate::uaccess::access_ok(buf.addr(), len) {
+        return Err(KernelError::BadAddress);
+    }
+    Ok(Some(len))
 }
 
 #[cfg(test)]
