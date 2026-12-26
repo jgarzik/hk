@@ -12,6 +12,8 @@
 //! - CREATE_IN_DEAD_DIR: in a removed working directory mkdir, mknod,
 //!   symlink, link, an AF_UNIX bind and a rename target are ENOENT
 //!   (lookup_one_qstr_excl: no child of a dead directory)
+//! - TMPFILE_IN_DEAD_DIR: O_TMPFILE names nothing, so it still works in
+//!   a removed tmpfs directory (vfs_tmpfile checks permission only)
 
 use crate::harness::verdict_detail;
 use crate::harness::{R, report_r};
@@ -61,6 +63,31 @@ pub fn run_tests() {
     crate::harness::isolated(b"CREATE_IN_DEAD_DIR", || {
         report_r(b"CREATE_IN_DEAD_DIR", create_dead());
     });
+    report_r(b"TMPFILE_IN_DEAD_DIR", tmpfile_dead());
+}
+
+fn tmpfile_dead() -> R {
+    const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
+    const O_RDWR: u32 = 2;
+    let (m, d) = (c"/tmp/tdd", c"/tmp/tdd/d");
+    sys_mkdir(m, 0o755);
+    let r = sys_mount(Some(c"none"), m, Some(c"tmpfs"), 0, None);
+    let res = (|| {
+        want(b"mount", r, 0)?;
+        want(b"mkdir", sys_mkdir(d, 0o755), 0)?;
+        let dfd = sys_open(d, O_RDONLY | O_DIRECTORY, 0);
+        let rm = sys_rmdir(d);
+        let fd = sys_openat(dfd as i32, c".", O_TMPFILE | O_RDWR, 0o600);
+        if fd >= 0 {
+            sys_close(fd as u64);
+        }
+        sys_close(dfd as u64);
+        want(b"rmdir", rm, 0)?;
+        want(b"O_TMPFILE", fd.min(0), 0)
+    })();
+    sys_umount2(m, 0);
+    sys_rmdir(m);
+    res
 }
 
 /// Entries of the open directory `fd` besides "." and ".."

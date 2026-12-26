@@ -468,7 +468,9 @@ fn tmpfile_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, 
     let w = dir.mnt.want_write()?;
     let me = crate::task::current::current();
     let c = me.cred();
-    dac::may_create(&c, &dir_inode)?;
+    // Not may_create: the file gets no name, so a removed directory
+    // takes one too
+    dac::permission_as(&c, &dir_inode, dac::MAY_WRITE | dac::MAY_EXEC)?;
     let perm = dac::create_mode(&c, &dir_inode, (op.mode & 0o7777) as u16);
     let inode = dir_inode
         .i_op()
