@@ -34,7 +34,7 @@ mod seqlock;
 mod sole;
 pub mod spin;
 
-pub use irqflags::{irqs_disabled, local_irq_guard};
+pub use irqflags::{ParkedIrq, irqs_disabled, local_irq_guard};
 pub use locked_by::{
     InstanceCell, InstanceGuard, InstanceLock, InstanceRefMut, LockedBy, LockedByBoth,
     LockedByEither, LockedCell, UniqueOwner,

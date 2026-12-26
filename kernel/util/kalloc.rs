@@ -22,10 +22,15 @@
 //!   block is left over and debug builds panic ([`selftest`] checks
 //!   several layouts at boot).
 //!
-//! Interrupt handlers never take the reserve, and preemption is off
-//! while it is set, so the next allocation of that layout on this CPU
-//! is `Arc::new`'s. Taking it turns preemption back on: `new_cyclic`
-//! allocates before calling its closure, which may then sleep.
+//! The reserve is set with this CPU's interrupts off and taken by the
+//! allocation `Arc::new` starts with, which turns them back to what
+//! they were (`new_cyclic` allocates before calling its closure, which
+//! may then sleep). Nothing else runs on the CPU meanwhile, so the
+//! block is its caller's in any context: a thread, or an interrupt
+//! handler making an `Arc` with GFP_ATOMIC, whose own reserve the
+//! thread it interrupted never sees. An allocation that runs with
+//! interrupts on has no reserve to take, whatever a slot holds: it may
+//! have been moved to another CPU since it looked the slot up.
 //!
 //! The heap takes no flags: an allocation is GFP_KERNEL unless the call
 //! names another GFP ([`with_gfp`], [`try_box_gfp`], [`try_arc_gfp`];
@@ -42,11 +47,14 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::util::error::KernelError;
 
-/// One CPU's reserved block: its address, size and alignment
+/// One CPU's reserved block: its address, size and alignment, and the
+/// interrupt state to go back to once it is taken. Set (`ptr` not
+/// null) only while the CPU's interrupts are off.
 struct Reserve {
     ptr: AtomicPtr<u8>,
     size: AtomicUsize,
     align: AtomicUsize,
+    irq: crate::sync::ParkedIrq,
 }
 
 crate::percpu! {
@@ -54,6 +62,7 @@ crate::percpu! {
     ptr: AtomicPtr::new(core::ptr::null_mut()),
     size: AtomicUsize::new(0),
     align: AtomicUsize::new(0),
+    irq: crate::sync::ParkedIrq::new(),
 };
 }
 
@@ -62,6 +71,10 @@ crate::percpu! {
     /// `NAMED | interrupt depth << 32 | gfp`
     static GFP_CX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 }
+
+/// Reserved blocks the allocation they were made for did not take:
+/// none ever, or [`selftest`] fails the boot
+static UNTAKEN: AtomicUsize = AtomicUsize::new(0);
 
 /// A [`GFP_CX`] value is set
 const NAMED: u64 = 1 << 63;
@@ -328,43 +341,56 @@ fn reserved<R>(layout: Layout, make: impl FnOnce() -> R) -> Result<R, KernelErro
     if p.is_null() {
         return Err(KernelError::OutOfMemory);
     }
-    crate::arch::preempt_disable();
+    // Interrupts off until `make`'s allocation takes the block
+    // (`take_reserved`): no handler and no other task runs on this CPU
+    // while its slot is set
+    let irq = crate::sync::local_irq_guard();
     let r = RESERVE.this();
     r.size.store(layout.size(), Relaxed);
     r.align.store(layout.align(), Relaxed);
+    irq.park(&r.irq);
     r.ptr.store(p, Relaxed);
     let out = make();
-    // Still there only if not taken, and then preemption is still off
-    // and this is the same CPU. Once taken (preemption on again, maybe
-    // another CPU now) `r` may hold another task's block, never ours:
-    // ours lives on in the Arc.
+    // Still there only if not taken, and then interrupts are still off
+    // and this is the same CPU. Once taken (interrupts as they were,
+    // maybe another CPU now) `r` may hold another task's block, never
+    // ours: ours lives on in the Arc.
     if r.ptr
         .compare_exchange(p, core::ptr::null_mut(), Relaxed, Relaxed)
         .is_ok()
     {
-        crate::arch::preempt_enable();
+        // SAFETY: parked above on this CPU and not restored, the block
+        // being untaken: interrupts have been off since
+        unsafe { r.irq.restore() };
         // SAFETY: our block, untaken
         unsafe { alloc::alloc::dealloc(p, layout) };
+        UNTAKEN.fetch_add(1, Relaxed);
         debug_assert!(false, "kalloc: Arc did not allocate ArcInner's layout");
     }
     Ok(out)
 }
 
-/// The heap's hook: this CPU's reserved block, if one of `layout` is
-/// set and the caller is not an interrupt handler
+/// The heap's hook: the block of `layout` reserved for this
+/// allocation, if there is one. A slot is set only with its CPU's
+/// interrupts off, by the code that CPU runs: with them off here, the
+/// slot looked up is this CPU's (they were off before the lookup: no
+/// migration since) and what it holds is the caller's; with them on,
+/// the caller set none.
 #[inline]
 pub fn take_reserved(layout: Layout) -> Option<*mut u8> {
     let r = RESERVE.get(crate::cpu::try_this_id()?);
     if r.ptr.load(Relaxed).is_null()
-        || crate::sync::in_interrupt()
+        || !crate::sync::irqs_disabled()
         || r.size.load(Relaxed) != layout.size()
         || r.align.load(Relaxed) != layout.align()
     {
         return None;
     }
     let p = r.ptr.swap(core::ptr::null_mut(), Relaxed);
-    // `reserved` turned preemption off when it set the block
-    crate::arch::preempt_enable();
+    // SAFETY: `reserved` parked the state here when it set the block,
+    // on this CPU, whose interrupts have been off since (the block was
+    // still set); restored once, the slot being empty now
+    unsafe { r.irq.restore() };
     Some(p)
 }
 
@@ -385,7 +411,36 @@ pub fn selftest() -> bool {
         })
         .is_ok();
     // Nothing left over (a leftover panics in debug builds already)
-    ok && Big([1; 200]).0[0] == 1 && RESERVE.this().ptr.load(Relaxed).is_null() && gfp_selftest()
+    ok && Big([1; 200]).0[0] == 1
+        && RESERVE.this().ptr.load(Relaxed).is_null()
+        && UNTAKEN.load(Relaxed) == 0
+        && gfp_selftest()
+}
+
+/// Boot check that an interrupt handler's `Arc` is served from the
+/// block reserved for it, as a thread's: made on another CPU, in its
+/// call-function interrupt (none to ask on a single CPU)
+pub fn irq_selftest() -> bool {
+    /// 0: not run, 1: an Arc was made in an interrupt handler, 2: not
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    fn make() {
+        let ok = crate::sync::in_interrupt()
+            && try_arc_gfp(7u64, Gfp::ATOMIC).is_ok_and(|a| *a == 7)
+            && try_arc(8u64).is_ok_and(|a| *a == 8);
+        MADE.store(if ok { 1 } else { 2 }, Relaxed);
+    }
+    // Here to stay until the other CPU has run it
+    crate::arch::preempt_disable();
+    let mut others = crate::smp::active_cpus();
+    others.clear(crate::cpu::this_id());
+    let cpu = others.iter().next();
+    if let Some(cpu) = cpu {
+        let mut one = crate::util::cpumask::CpuSet::new();
+        one.set(cpu);
+        crate::smp::smp_call_function_many(&one, make, true);
+    }
+    crate::arch::preempt_enable();
+    cpu.is_none() || (MADE.load(Relaxed) == 1 && UNTAKEN.load(Relaxed) == 0)
 }
 
 /// Boot check of named GFPs: nesting, the default, and a named

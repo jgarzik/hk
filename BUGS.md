@@ -1608,18 +1608,6 @@ layout (file splits and moves), C6 redesign.
   KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
   know; Linux lookup_user_key answers EINVAL for those (only
   keyctl_read_key turns every lookup error into ENOKEY).
-- **mm: `kalloc`'s reserved block is not interrupt-safe** (C1).
-  `reserved` (`util/kalloc.rs`) parks the `ArcInner` block in this
-  CPU's `RESERVE` with preemption off and interrupts on, and
-  `take_reserved` refuses it in an interrupt handler: a
-  `try_arc_gfp(.., Gfp::ATOMIC)` there (a safe call) overwrites the
-  slot of the thread it interrupted, whose block and preempt count
-  leak, and its own block goes unused. `take_reserved` also reads the
-  slot preemptible: a thread that migrates between reading the CPU and
-  the slot can take another task's block. Rust-for-Linux
-  `Arc::new(x, GFP_ATOMIC)` is valid in any context. Keep the slot set
-  only with this CPU's interrupts off, from `reserved` to the take,
-  and take it only then.
 - **mm: reclaim's heap allocations miss the reserves, and vmalloc has
   its own GFP** (C1). `slab::heap_gfp` turns a PF_MEMALLOC task's
   allocation into GFP_ATOMIC, `Pgdat::get_page_from_freelist` asks

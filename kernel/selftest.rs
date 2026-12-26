@@ -66,6 +66,8 @@ fn selftest_thread() {
     check("skb_head_contiguous", crate::net::skb::data::selftest(), 0);
     // Fallible Arc: std's Arc takes the block kalloc reserved
     check("kalloc_arc_reserve", crate::util::kalloc::selftest(), 0);
+    // ... in an interrupt handler too
+    check("kalloc_arc_irq", crate::util::kalloc::irq_selftest(), 0);
     // RCU: a replaced version is released after a grace period
     check("rcu_grace_period", crate::sync::rcu::selftest(), 0);
     // An ArcTimer owner released in rcuc/N while its callback runs

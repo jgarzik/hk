@@ -2966,7 +2966,12 @@ layout in `doc/MEMORY.md`
   arriving does not see it, being at another interrupt depth); only a
   site where Linux allocates GFP_ATOMIC/GFP_NOWAIT in atomic context
   names one, and only around fallible allocations. An unnamed
-  allocation in atomic context is listed by lockdep (1.5). A cache grows with interrupts as the caller had
+  allocation in atomic context is listed by lockdep (1.5). The block
+  `util::kalloc` reserves for an `Arc` (`RESERVE`, per CPU) is set and
+  taken with that CPU's interrupts off (`reserved` masks them,
+  `take_reserved`, the allocation `Arc::new` starts with, restores
+  them): no handler or other task runs on the CPU while its slot is
+  set, so it needs no lock, in any context. A cache grows with interrupts as the caller had
   them (the per-CPU array is used with them off, the new slab is made
   after restoring them, Linux cache_grow_begin). User data stops at
   low, leaving low - min to kernel objects (a failed heap
