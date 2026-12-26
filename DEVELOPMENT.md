@@ -314,7 +314,7 @@ Run host unit tests for `abi/`, `kernel/`, and `modules/`:
 
 ```bash
 make test           # Host unit tests (abi/ + kernel/ + modules/)
-make test-arm       # aarch64 abi/ and kernel/ host unit tests via qemu-user
+make test-arm       # aarch64 abi/, kernel/ and modules/ host unit tests via qemu-user
 make test-debian    # Host tooling and Debian harness unit tests
 ```
 
