@@ -794,11 +794,6 @@ impl GlobalTaskTable {
     pub fn len(&self) -> usize {
         TASKS.count()
     }
-
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        TASKS.is_empty()
-    }
 }
 
 /// Every task (Linux tasklist_lock and the task list): spin SpinRwLock,

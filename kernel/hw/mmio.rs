@@ -76,13 +76,6 @@ impl IoMem {
         self.len
     }
 
-    /// The window is empty
-    #[inline]
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// The window's address (for messages and DMA-free identity checks)
     #[inline]
     #[cfg_attr(
@@ -494,13 +487,6 @@ impl IoRemap {
     #[inline]
     pub fn len(&self) -> usize {
         self.io.len()
-    }
-
-    /// Whether the mapped window is empty
-    #[inline]
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.io.is_empty()
     }
 
     /// Ordered volatile read of the 32-bit register at `off` (panics outside)

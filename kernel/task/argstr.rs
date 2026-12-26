@@ -28,11 +28,6 @@ impl ArgStrings {
         self.n
     }
 
-    #[expect(dead_code, reason = "paired with len()")]
-    pub const fn is_empty(&self) -> bool {
-        self.n == 0
-    }
-
     /// Every string with its NUL, back to back (the block the new stack
     /// holds)
     pub fn bytes(&self) -> &[u8] {

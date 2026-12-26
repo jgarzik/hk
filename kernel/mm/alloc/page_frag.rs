@@ -73,11 +73,6 @@ impl Block {
         self.len
     }
 
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// All of it. A fragment writer's block is never handed out as a
     /// `Block`, so whoever can call this shares it with readers only
     pub fn bytes(&self) -> &[u8] {

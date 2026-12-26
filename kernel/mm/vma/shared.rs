@@ -87,12 +87,6 @@ impl SharedRegion {
         self.pages * PAGE_SIZE as usize
     }
 
-    /// True if zero bytes (always false for constructed regions)
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.pages == 0
-    }
-
     /// Base kernel virtual address of the contiguous mapping
     pub fn as_ptr(&self) -> *mut u8 {
         match &self.vm {
@@ -275,12 +269,6 @@ impl PgVec {
     /// Number of blocks (Linux pg_vec_len)
     pub fn len(&self) -> usize {
         self.blocks.len()
-    }
-
-    /// No blocks
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
     }
 
     /// Size in pages, all blocks

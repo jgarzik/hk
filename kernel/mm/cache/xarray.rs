@@ -32,11 +32,10 @@ const SLOTS: usize = 1 << SHIFT;
 /// Marks an entry can carry
 pub const MARKS: usize = 3;
 
-/// Page cache marks (Linux PAGECACHE_TAG_*)
+/// Page cache marks (Linux PAGECACHE_TAG_DIRTY, PAGECACHE_TAG_WRITEBACK;
+/// nothing here uses the third, TOWRITE)
 pub const MARK_DIRTY: usize = 0;
 pub const MARK_WRITEBACK: usize = 1;
-#[expect(dead_code, reason = "Linux PAGECACHE_TAG_TOWRITE constant")]
-pub const MARK_TOWRITE: usize = 2;
 
 /// Most levels a 64-bit index needs
 const MAX_LEVELS: usize = 64usize.div_ceil(SHIFT as usize);

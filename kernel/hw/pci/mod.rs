@@ -81,33 +81,6 @@ mod bar_alloc {
     }
 }
 
-/// PCI class codes
-#[expect(dead_code, reason = "PCI spec constant")]
-pub mod class {
-    pub const MASS_STORAGE: u8 = 0x01;
-    pub const NETWORK: u8 = 0x02;
-    pub const DISPLAY: u8 = 0x03;
-    pub const MULTIMEDIA: u8 = 0x04;
-    pub const MEMORY: u8 = 0x05;
-    pub const BRIDGE: u8 = 0x06;
-    pub const SERIAL_BUS: u8 = 0x0C;
-}
-
-/// PCI serial bus subclass codes
-#[expect(dead_code, reason = "PCI spec constant")]
-pub mod subclass {
-    pub const USB: u8 = 0x03;
-}
-
-/// USB programming interface codes
-#[expect(dead_code, reason = "PCI spec constant")]
-pub mod prog_if {
-    pub const UHCI: u8 = 0x00;
-    pub const OHCI: u8 = 0x10;
-    pub const EHCI: u8 = 0x20;
-    pub const XHCI: u8 = 0x30;
-}
-
 /// PCI configuration space offsets
 mod offset {
     pub const VENDOR_ID: u8 = 0x00;
@@ -142,7 +115,7 @@ mod status {
 pub mod cap_id {
     pub const PM: u8 = 0x01;
     pub const MSI: u8 = 0x05;
-    #[cfg_attr(not(test), expect(dead_code, reason = "PCI spec constant"))]
+    #[cfg(test)]
     pub const VNDR: u8 = 0x09;
     pub const MSIX: u8 = 0x11;
 }
