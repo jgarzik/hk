@@ -1727,14 +1727,6 @@ layout (file splits and moves), C6 redesign.
   or is throttled. Linux __schedule clears it after pick_next_task,
   under the rq lock. Clear it under the lock on the switching path only;
   on the early return leave it set, or pick (`yield_cpu`).
-- **task: ptrace attach and seize accept what Linux refuses** (C1).
-  `ptrace_attach` and `ptrace_seize` (`task/ptrace.rs`) attach to a
-  zombie (Linux ptrace_attach: EPERM for a task with exit_state).
-  `ptrace_seize` returns EINVAL for unknown options before it looks the
-  task up (Linux: ESRCH first, then EIO) and ignores a non-zero addr
-  (EIO); `sys_ptrace` cuts the options to 32 bits. Look the task up
-  first; EIO for addr or unknown bits of the whole word; EPERM for a
-  zombie, tested under TASKLIST's write lock.
 - **task: a vfork parent waits unkillably** (C1). `do_clone`
   (`task/fork.rs`) waits for the child with an uninterruptible
   `Completion::wait`, as the completion is on its stack

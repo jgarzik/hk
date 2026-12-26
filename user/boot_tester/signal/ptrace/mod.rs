@@ -1,6 +1,7 @@
 //! signal ptrace tests
 
 mod access;
+mod attach_errno;
 mod event;
 pub(crate) mod exit;
 mod listen;
@@ -12,4 +13,5 @@ pub(super) fn tracing() {
     exit::run_tests();
     event::run_tests();
     listen::run_tests();
+    attach_errno::run_tests();
 }
