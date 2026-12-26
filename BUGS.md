@@ -1727,12 +1727,6 @@ layout (file splits and moves), C6 redesign.
   or is throttled. Linux __schedule clears it after pick_next_task,
   under the rq lock. Clear it under the lock on the switching path only;
   on the early return leave it set, or pick (`yield_cpu`).
-- **task: getgroups builds its reply with an infallible allocation**
-  (C1). `sys_getgroups` (`task/id.rs`) collects the group list into a
-  `Vec` inside `with_current_cred`; its size follows an earlier
-  setgroups, up to NGROUPS_MAX entries, and a failed allocation panics
-  where `sys_setgroups` uses `try_vec`. Linux groups_to_user copies from
-  the list. Copy from the slice, or from a `try_vec` buffer.
 - **task: `OwnCell::replace`'s contract is not established** (C1).
   `OwnCell::replace` (`task/mod.rs`) needs no reference from `get` to be
   live, but the safe `TaskLock::set_mm`, `set_files`, `set_fs`,
