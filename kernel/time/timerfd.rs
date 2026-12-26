@@ -456,7 +456,8 @@ impl FileOps for TimerfdFileOps {
 pub fn create_timerfd(clockid: i32, tfd_flags: i32) -> Result<FileRef, KernelError> {
     let timerfd = Timerfd::new(clockid)?;
 
-    let mut file_flags = flags::O_RDONLY;
+    // O_RDWR (Linux timerfd_create), as F_GETFL and fdinfo show
+    let mut file_flags = flags::O_RDWR;
     if tfd_flags & tfd_flags::TFD_NONBLOCK != 0 {
         file_flags |= flags::O_NONBLOCK;
     }

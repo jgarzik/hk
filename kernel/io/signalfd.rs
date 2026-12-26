@@ -342,8 +342,8 @@ pub fn create_signalfd(mask: SigSet, sfd_flags: i32) -> Result<FileRef, KernelEr
 
     // Create dummy dentry for signalfd
 
-    // Determine file flags - signalfd is read-only
-    let mut file_flags = flags::O_RDONLY;
+    // O_RDWR (Linux do_signalfd4), as F_GETFL and fdinfo show
+    let mut file_flags = flags::O_RDWR;
     if sfd_flags & sfd_flags::SFD_NONBLOCK != 0 {
         file_flags |= flags::O_NONBLOCK;
     }

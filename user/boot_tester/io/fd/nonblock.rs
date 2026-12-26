@@ -4,6 +4,11 @@
 //! timeout is set), FIONREAD/SIOCOUTQ, EPIPE with and without SIGPIPE,
 //! TCP accept/poll/WAITALL/PEEK/RDHUP and non-blocking connect, and
 //! data written ahead of a close read before EOF.
+//!
+//! - ANONFD_RDWR: timerfd, signalfd, pidfd and fanotify files are
+//!   O_RDWR (Linux timerfd_create, do_signalfd4, pidfs_alloc_file,
+//!   fanotify_init), as F_GETFL shows, and a write to one is EINVAL (no
+//!   write operation, or too short a fanotify response), not EBADF
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use hk_syscall::SigAction;
@@ -27,6 +32,7 @@ const POLLRDHUP: i16 = 0x2000;
 pub fn run_tests() {
     crate::helpers::println(b"=== Non-blocking / Timeout Tests ===");
     test_fcntl_nonblock();
+    anon_rdwr();
     test_fionbio();
     test_sock_nonblock();
     test_rcvtimeo();
@@ -38,6 +44,35 @@ pub fn run_tests() {
     test_tcp_rdhup();
     test_tcp_nb_connect();
     test_eof_after_data();
+}
+
+fn anon_rdwr() {
+    const O_ACCMODE: i64 = 3;
+    const O_RDWR: i64 = 2;
+    const EINVAL: i64 = -22;
+    let mut t = T::new(b"ANONFD_RDWR");
+    let mask = 1u64 << (SIGUSR1 - 1);
+    let fds: [(&[u8], i64); 4] = [
+        (
+            b"timerfd",
+            hk_syscall::sys_timerfd_create(hk_syscall::CLOCK_MONOTONIC, 0),
+        ),
+        (b"signalfd", hk_syscall::sys_signalfd4(-1, &mask, 8, 0)),
+        (
+            b"pidfd",
+            hk_syscall::sys_pidfd_open(hk_syscall::sys_getpid() as i32, 0),
+        ),
+        (b"fanotify", hk_syscall::sys_fanotify_init(0, 0)),
+    ];
+    for (name, fd) in fds {
+        if !t.ok(name, fd >= 0, fd) {
+            continue;
+        }
+        t.eq(name, sys_fcntl(fd as i32, F_GETFL, 0) & O_ACCMODE, O_RDWR);
+        t.eq(name, sys_write(fd as u64, &[0u8; 1]), EINVAL);
+        hk_syscall::sys_close(fd as u64);
+    }
+    t.done();
 }
 
 /// fcntl(O_NONBLOCK) on and off takes effect on the next call

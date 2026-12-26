@@ -147,7 +147,8 @@ pub fn pidfd_file(
 ) -> Result<FileRef, KernelError> {
     let thread = file_flags & pidfd_flags::PIDFD_THREAD != 0;
     let pidfd = try_arc(Pidfd { pid, thread })?;
-    let mut f_flags = flags::O_RDONLY;
+    // O_RDWR (Linux pidfs_alloc_file), as F_GETFL and fdinfo show
+    let mut f_flags = flags::O_RDWR;
     if file_flags & pidfd_flags::PIDFD_NONBLOCK != 0 {
         f_flags |= flags::O_NONBLOCK;
     }

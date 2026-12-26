@@ -1699,13 +1699,6 @@ layout (file splits and moves), C6 redesign.
   `IORING_MAX_FIXED_FILES`, 1 << 15, with no rlimit test. Linux
   io_sqe_files_register allows 1 << 20 and returns EMFILE past
   RLIMIT_NOFILE. Raise the constant; add the test.
-- **io: timerfd, pidfd, signalfd and fanotify files are opened
-  O_RDONLY** (C1). `create_timerfd` (`time/timerfd.rs`), `pidfd_file`
-  (`task/pidfd.rs`), `io/signalfd.rs` and `io/fanotify.rs` start their
-  file flags from O_RDONLY; Linux opens them O_RDWR (timerfd_create,
-  pidfs_alloc_file, do_signalfd4, fanotify_init), which F_GETFL and
-  fdinfo show. Use O_RDWR; a write to one with no write op must stay
-  EINVAL, not EBADF.
 - **tty: a session leader's exit hangs up a pty** (C1).
   `disassociate_ctty` (`tty/jobctrl.rs`) calls `Tty::hangup` for any tty
   on exit. Linux does that for non-pty drivers only

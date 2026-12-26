@@ -423,8 +423,8 @@ pub fn create_fanotify(init_flags: u32) -> Result<FileRef, KernelError> {
 
     // Create dummy dentry for fanotify
 
-    // Determine file flags
-    let mut file_flags = flags::O_RDONLY;
+    // O_RDWR (Linux fanotify_init), as F_GETFL and fdinfo show
+    let mut file_flags = flags::O_RDWR;
     if init_flags & FAN_NONBLOCK != 0 {
         file_flags |= flags::O_NONBLOCK;
     }
