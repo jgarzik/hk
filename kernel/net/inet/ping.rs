@@ -38,8 +38,8 @@ use crate::net::inet::icmp::{IcmpErr, icmp_type};
 use crate::net::inet::ipv4::{self, IPPROTO_ICMP, Ipv4Addr, ip_checksum};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
-    IPPROTO_ICMPV6, Inet6, SOL_IPV6, encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec,
-    parse_tx_cmsg6,
+    IPPROTO_ICMPV6, Inet6, SOL_IPV6, can_nonlocal_bind, encode_sin6, parse_sin6,
+    parse_sin6_or_unspec, parse_tx_cmsg6,
 };
 use crate::net::inet6::icmpv6::{ICMPV6_HLEN, ty as icmp6_ty};
 use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_ICMP, pseudo_header_checksum};
@@ -85,6 +85,9 @@ enum PingProto {
         inet: Inet,
     },
     V6 {
+        /// The bits both families' options share (Linux inet_sock
+        /// under ipv6_pinfo) and what `SOL_IP` sets
+        inet: Inet,
         inet6: Inet6,
         addr: Spinlock<Ping6Addr>,
     },
@@ -165,6 +168,7 @@ fn create_v6_in(net: crate::net::NetRef) -> Result<Arc<PingSock>, KernelError> {
         sk,
         family: Family::Inet6,
         proto: PingProto::V6 {
+            inet: Inet::default(),
             inet6,
             addr: Spinlock::new(Ping6Addr::default()),
         },
@@ -178,6 +182,12 @@ fn create_v6_in(net: crate::net::NetRef) -> Result<Arc<PingSock>, KernelError> {
 }
 
 impl PingSock {
+    fn inet(&self) -> &Inet {
+        match &self.proto {
+            PingProto::V4 { inet } | PingProto::V6 { inet, .. } => inet,
+        }
+    }
+
     fn arc(&self) -> Arc<PingSock> {
         self.me.upgrade().expect("ping socket alive")
     }
@@ -442,8 +452,7 @@ impl PingSock {
             .unwrap_or_else(|| self.sk.bound_dev_if());
         if let Some(src_req) = tx_cmsg.pktinfo_addr
             && !src_req.is_unspecified()
-            && !inet6.flag(ip6f::FREEBIND)
-            && !inet6.flag(ip6f::TRANSPARENT)
+            && !can_nonlocal_bind(&self.sk.net, self.inet())
         {
             let dev = (oif != 0)
                 .then(|| self.sk.net.dev_get_by_index(oif))
@@ -558,7 +567,7 @@ impl ProtoOps for PingSock {
                 self.connected.store(false, Ordering::Release);
                 Ok(())
             }
-            PingProto::V6 { inet6, addr } => {
+            PingProto::V6 { inet, addr, .. } => {
                 let sa = parse_sin6(a)?;
                 let scope = if sa.addr.needs_scope_id() {
                     if sa.scope_id == 0 {
@@ -571,10 +580,7 @@ impl ProtoOps for PingSock {
                 } else {
                     0
                 };
-                if !sa.addr.is_unspecified()
-                    && !inet6.flag(ip6f::FREEBIND)
-                    && !inet6.flag(ip6f::TRANSPARENT)
-                {
+                if !sa.addr.is_unspecified() && !can_nonlocal_bind(&self.sk.net, inet) {
                     let dev = (scope != 0)
                         .then(|| self.sk.net.dev_get_by_index(scope))
                         .flatten();
@@ -733,10 +739,12 @@ impl ProtoOps for PingSock {
                 SOL_IP => Some(inet.setsockopt(&self.sk, opt, v)),
                 _ => Some(Err(KernelError::NoProtocolOption)),
             },
-            PingProto::V6 { inet6, addr } => match level {
+            // Linux ipv6_setsockopt: SOL_IP is ip_setsockopt's
+            PingProto::V6 { inet, inet6, addr } => match level {
+                SOL_IP => Some(inet.setsockopt(&self.sk, opt, v)),
                 SOL_IPV6 => {
                     let bound = addr.lock().bound;
-                    Some(inet6.setsockopt(&self.sk, opt, v, bound))
+                    Some(inet6.setsockopt(&self.sk, inet, opt, v, bound))
                 }
                 _ => Some(Err(KernelError::NoProtocolOption)),
             },
@@ -752,8 +760,9 @@ impl ProtoOps for PingSock {
                 SOL_IP => Some(inet.getsockopt(opt)),
                 _ => Some(Err(KernelError::OperationNotSupported)),
             },
-            PingProto::V6 { inet6, .. } => match level {
-                SOL_IPV6 => Some(inet6.getsockopt(opt, None)),
+            PingProto::V6 { inet, inet6, .. } => match level {
+                SOL_IP => Some(inet.getsockopt(opt)),
+                SOL_IPV6 => Some(inet6.getsockopt(inet, opt, None)),
                 _ => Some(Err(KernelError::NoProtocolOption)),
             },
         }
@@ -763,7 +772,7 @@ impl ProtoOps for PingSock {
     fn sendmsg(&self, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, KernelError> {
         match &self.proto {
             PingProto::V4 { inet } => self.sendmsg4(inet, m, flags),
-            PingProto::V6 { inet6, addr } => self.sendmsg6(inet6, addr, m, flags),
+            PingProto::V6 { inet6, addr, .. } => self.sendmsg6(inet6, addr, m, flags),
         }
     }
 

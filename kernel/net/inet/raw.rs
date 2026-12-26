@@ -44,8 +44,8 @@ use crate::net::inet::icmp::{self, IcmpErr, icmp_type};
 use crate::net::inet::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, Ipv4Addr, ip_checksum, pmtu};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
-    ICMPV6_FILTER, IPPROTO_ICMPV6, Inet6, SOL_ICMPV6, SOL_IPV6, encode_sin6, ip6f, parse_sin6,
-    parse_sin6_or_unspec, parse_tx_cmsg6,
+    ICMPV6_FILTER, IPPROTO_ICMPV6, IPV6_HDRINCL, Inet6, SOL_ICMPV6, SOL_IPV6, can_nonlocal_bind,
+    encode_sin6, parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
 };
 use crate::net::inet6::ifaddr::ipv6_chk_addr;
 use crate::net::inet6::ipv6::{
@@ -110,6 +110,9 @@ enum RawProto {
         filter: AtomicU32,
     },
     V6 {
+        /// The bits both families' options share (Linux inet_sock
+        /// under ipv6_pinfo): FREEBIND, TRANSPARENT, HDRINCL
+        inet: Inet,
         inet6: Inet6,
         state: Spinlock<Raw6State>,
     },
@@ -192,9 +195,10 @@ pub fn create6(protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
 }
 
 fn create_v6_in(net: crate::net::NetRef, protocol: i32) -> Result<Arc<RawSock>, KernelError> {
-    let inet6 = Inet6::new(&net);
+    let (inet, inet6) = (Inet::default(), Inet6::new(&net));
     if protocol == IPPROTO_RAW {
-        inet6.set_flag(ip6f::HDRINCL, true);
+        // Linux inet6_create
+        inet.set_hdrincl(true);
     } else if protocol == IPPROTO_ICMPV6 {
         inet6.set_checksum_off(2);
     }
@@ -205,6 +209,7 @@ fn create_v6_in(net: crate::net::NetRef, protocol: i32) -> Result<Arc<RawSock>, 
         sk,
         family: Family::Inet6,
         proto: RawProto::V6 {
+            inet,
             inet6,
             state: Spinlock::new(Raw6State {
                 laddr: Ipv6Addr::UNSPECIFIED,
@@ -227,6 +232,12 @@ fn create_v6_in(net: crate::net::NetRef, protocol: i32) -> Result<Arc<RawSock>, 
 }
 
 impl RawSock {
+    fn inet(&self) -> &Inet {
+        match &self.proto {
+            RawProto::V4 { inet, .. } | RawProto::V6 { inet, .. } => inet,
+        }
+    }
+
     fn deliver_proto(&self) -> DeliverProto<'_> {
         match &self.proto {
             RawProto::V4 { inet, .. } => DeliverProto::V4(inet),
@@ -631,7 +642,7 @@ impl RawSock {
         };
 
         let proto = self.num as u8;
-        let hdrincl = inet6.flag(ip6f::HDRINCL) || proto == IPPROTO_RAW as u8;
+        let hdrincl = self.inet().flag(ipf::HDRINCL);
         if hdrincl {
             if len < IPV6_HLEN {
                 return Err(KernelError::InvalidArgument);
@@ -763,7 +774,7 @@ impl ProtoOps for RawSock {
                 };
                 Ok(())
             }
-            RawProto::V6 { inet6, state } => {
+            RawProto::V6 { inet, state, .. } => {
                 let sa = parse_sin6(a)?;
                 let scope = if sa.addr.needs_scope_id() {
                     if sa.scope_id == 0 {
@@ -778,7 +789,7 @@ impl ProtoOps for RawSock {
                 };
                 if !sa.addr.is_unspecified()
                     && !sa.addr.is_multicast()
-                    && !inet6.flag(ip6f::FREEBIND)
+                    && !can_nonlocal_bind(&self.sk.net, inet)
                 {
                     let dev = (scope != 0)
                         .then(|| self.sk.net.dev_get_by_index(scope))
@@ -925,10 +936,14 @@ impl ProtoOps for RawSock {
                 SOL_IP => Some(inet.setsockopt(&self.sk, opt, v)),
                 _ => Some(Err(KernelError::NoProtocolOption)),
             },
-            RawProto::V6 { inet6, state } => match level {
+            RawProto::V6 { inet, inet6, state } => match level {
+                // Linux do_rawv6_setsockopt, before ipv6_setsockopt
+                SOL_IPV6 if opt == IPV6_HDRINCL => {
+                    Some(v.int().map(|val| inet.set_hdrincl(val != 0)))
+                }
                 SOL_IPV6 => {
                     let bound = state.lock().bound;
-                    Some(inet6.setsockopt(&self.sk, opt, v, bound))
+                    Some(inet6.setsockopt(&self.sk, inet, opt, v, bound))
                 }
                 SOL_ICMPV6 if opt == ICMPV6_FILTER => Some((|| {
                     if self.num != u16::from(NEXTHDR_ICMP) {
@@ -965,8 +980,11 @@ impl ProtoOps for RawSock {
                 SOL_IP => Some(inet.getsockopt(opt)),
                 _ => Some(Err(KernelError::OperationNotSupported)),
             },
-            RawProto::V6 { inet6, state } => match level {
-                SOL_IPV6 => Some(inet6.getsockopt(opt, None)),
+            RawProto::V6 { inet, inet6, state } => match level {
+                SOL_IPV6 if opt == IPV6_HDRINCL => {
+                    Some(Ok(OptOut::Int(i32::from(inet.flag(ipf::HDRINCL)))))
+                }
+                SOL_IPV6 => Some(inet6.getsockopt(inet, opt, None)),
                 SOL_ICMPV6 if opt == ICMPV6_FILTER => {
                     let f = state.lock().icmp6_filter;
                     let mut b = alloc::vec![0u8; 32];
@@ -984,7 +1002,7 @@ impl ProtoOps for RawSock {
     fn sendmsg(&self, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, KernelError> {
         match &self.proto {
             RawProto::V4 { inet, .. } => self.sendmsg4(inet, m, flags),
-            RawProto::V6 { inet6, state } => self.sendmsg6(inet6, state, m, flags),
+            RawProto::V6 { inet6, state, .. } => self.sendmsg6(inet6, state, m, flags),
         }
     }
 

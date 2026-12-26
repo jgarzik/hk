@@ -153,6 +153,9 @@ pub struct NetSysctl {
     pub udp_wmem_min: AtomicI32,
     /// net.ipv6.bindv6only: default IPV6_V6ONLY for new AF_INET6 sockets (0 or 1)
     pub ipv6_bindv6only: AtomicU8,
+    /// net.ipv6.ip_nonlocal_bind: any socket may bind an IPv6 address
+    /// that is not local (Linux ipv6_can_nonlocal_bind)
+    pub ipv6_nonlocal_bind: AtomicU8,
 }
 
 impl Default for NetSysctl {
@@ -234,6 +237,7 @@ impl Default for NetSysctl {
             udp_rmem_min: AtomicI32::new(4096),
             udp_wmem_min: AtomicI32::new(4096),
             ipv6_bindv6only: AtomicU8::new(0),
+            ipv6_nonlocal_bind: AtomicU8::new(0),
         }
     }
 }
@@ -1441,6 +1445,14 @@ pub static CTLS: &[NetCtl] = &[
         global: false,
         show: |n| get_u8(n, |s| &s.ipv6_bindv6only),
         store: |n, v| set_bool(n, |s| &s.ipv6_bindv6only, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv6/ip_nonlocal_bind",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.ipv6_nonlocal_bind),
+        store: |n, v| set_u8(n, |s| &s.ipv6_nonlocal_bind, v),
         text: None,
     },
     NetCtl {

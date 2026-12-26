@@ -1195,9 +1195,7 @@ impl UdpSock {
                     ty,
                     RouteType::Local | RouteType::Multicast | RouteType::Broadcast
                 )
-                || self.inet.nonlocal_bind()
-                || inet6.flag(ip6f::FREEBIND)
-                || inet6.flag(ip6f::TRANSPARENT);
+                || self.inet.nonlocal_bind();
             if !ok {
                 return Err(KernelError::AddressNotAvailable);
             }
@@ -1255,8 +1253,7 @@ impl UdpSock {
         };
         if !sa.addr.is_unspecified()
             && !sa.addr.is_multicast()
-            && !inet6.flag(ip6f::FREEBIND)
-            && !inet6.flag(ip6f::TRANSPARENT)
+            && !af_inet6::can_nonlocal_bind(&self.sk.net, &self.inet)
         {
             let dev = (scope != 0)
                 .then(|| self.sk.net.dev_get_by_index(scope))
@@ -1672,8 +1669,7 @@ impl UdpSock {
         }
         if let Some(src_req) = tx_cmsg.pktinfo_addr
             && !src_req.is_unspecified()
-            && !inet6.flag(ip6f::FREEBIND)
-            && !inet6.flag(ip6f::TRANSPARENT)
+            && !af_inet6::can_nonlocal_bind(&self.sk.net, &self.inet)
         {
             let dev = (oif != 0)
                 .then(|| self.sk.net.dev_get_by_index(oif))
@@ -1971,7 +1967,7 @@ impl ProtoOps for UdpSock {
                     return Some(r);
                 }
                 let bound = self.addr().sport != 0;
-                Some(inet6.setsockopt(&self.sk, opt, v, bound))
+                Some(inet6.setsockopt(&self.sk, &self.inet, opt, v, bound))
             }
             _ => Some(Err(KernelError::NoProtocolOption)),
         }
@@ -1985,7 +1981,7 @@ impl ProtoOps for UdpSock {
             SOL_IP => Some(self.inet.getsockopt(opt)),
             SOL_IPV6 if self.family == Family::Inet6 => {
                 let mtu = (opt == af_inet6::IPV6_MTU).then(|| self.mtu6()).flatten();
-                Some(self.inet6().getsockopt(opt, mtu))
+                Some(self.inet6().getsockopt(&self.inet, opt, mtu))
             }
             // Linux do_ip_getsockopt: other levels are EOPNOTSUPP
             _ => Some(Err(KernelError::OperationNotSupported)),

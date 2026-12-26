@@ -14,7 +14,7 @@ use crate::net::core::dev;
 use crate::net::core::sock_reuseport;
 use crate::net::inet::af_inet::{self, IPPROTO_TCP as PROTO_TCP};
 use crate::net::inet::ipv4::Ipv4Addr;
-use crate::net::inet6::af_inet6::{self, IPV6_MTU, IPV6_V6ONLY, ip6f};
+use crate::net::inet6::af_inet6::{self, IPV6_MTU, IPV6_V6ONLY};
 use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::msg::{
     MSG_DONTWAIT, MSG_ERRQUEUE, MSG_FASTOPEN, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
@@ -888,8 +888,6 @@ impl TcpSock {
             return Err(KernelError::PermissionDenied);
         }
         let i6 = self.inet6.as_ref().ok_or(KernelError::InvalidArgument)?;
-        let nonlocal =
-            i6.flag(ip6f::FREEBIND) || i6.flag(ip6f::TRANSPARENT) || self.inet.nonlocal_bind();
         let scope_id = if let Some(v4) = sa.addr.to_ipv4_mapped() {
             if i6.v6only() {
                 return Err(KernelError::InvalidArgument);
@@ -899,7 +897,8 @@ impl TcpSock {
                 if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
                     return Err(KernelError::AddressNotAvailable);
                 }
-                if ty != RouteType::Local && !nonlocal {
+                // The AF_INET rule (Linux inet_addr_valid_or_nonlocal)
+                if ty != RouteType::Local && !self.inet.nonlocal_bind() {
                     return Err(KernelError::AddressNotAvailable);
                 }
             }
@@ -920,6 +919,7 @@ impl TcpSock {
             } else {
                 0
             };
+            let nonlocal = af_inet6::can_nonlocal_bind(&self.sk.net, &self.inet);
             if !sa.addr.is_unspecified() && !nonlocal {
                 let dev = (scope != 0)
                     .then(|| self.sk.net.dev_get_by_index(scope))
@@ -996,18 +996,18 @@ impl TcpSock {
             let g = self.lock_sock();
             let a = self.addr();
             let bound = g.cb.state != TcpState::Closed || a.sport != 0 || a.addr_lock;
-            return i6.setsockopt(&self.sk, opt, v, bound);
+            return i6.setsockopt(&self.sk, &self.inet, opt, v, bound);
         }
         let a = self.addr();
         let bound = self.state() != TcpState::Closed || a.sport != 0 || a.addr_lock;
-        i6.setsockopt(&self.sk, opt, v, bound)
+        i6.setsockopt(&self.sk, &self.inet, opt, v, bound)
     }
 
     /// SOL_IPV6 getsockopt (Linux `do_ipv6_getsockopt`).
     pub(crate) fn get_ipv6_opt(&self, opt: i32) -> Result<OptOut, KernelError> {
         let i6 = self.inet6.as_ref().ok_or(KernelError::NoProtocolOption)?;
         let mtu = (opt == IPV6_MTU).then(|| self.current_mtu()).flatten();
-        i6.getsockopt(opt, mtu)
+        i6.getsockopt(&self.inet, opt, mtu)
     }
 
     /// SOL_IP setsockopt (Linux `do_ip_setsockopt` + `icsk_sync_mss` on

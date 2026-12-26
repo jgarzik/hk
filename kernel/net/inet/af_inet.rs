@@ -172,8 +172,27 @@ impl Inet {
         }
     }
 
+    /// IP_HDRINCL and a raw socket's IPV6_HDRINCL: one bit (Linux
+    /// INET_FLAGS_HDRINCL)
     pub fn set_hdrincl(&self, on: bool) {
         self.set_flag(ipf::HDRINCL, on);
+    }
+
+    /// IP_FREEBIND and IPV6_FREEBIND: one bit (Linux INET_FLAGS_FREEBIND)
+    pub fn set_freebind(&self, on: bool) {
+        self.set_flag(ipf::FREEBIND, on);
+    }
+
+    /// IP_TRANSPARENT and IPV6_TRANSPARENT: one bit (Linux
+    /// INET_FLAGS_TRANSPARENT); turning it on needs CAP_NET_RAW or
+    /// CAP_NET_ADMIN
+    pub fn set_transparent(&self, on: bool) -> Result<(), KernelError> {
+        use crate::task::{CAP_NET_ADMIN, CAP_NET_RAW, capable};
+        if on && !capable(CAP_NET_RAW) && !capable(CAP_NET_ADMIN) {
+            return Err(KernelError::NotPermitted);
+        }
+        self.set_flag(ipf::TRANSPARENT, on);
+        Ok(())
     }
 
     /// TTL for output
@@ -217,7 +236,8 @@ impl Inet {
     }
 
     /// It may bind an address that is not local (Linux
-    /// inet_can_nonlocal_bind: IP_FREEBIND or IP_TRANSPARENT)
+    /// inet_can_nonlocal_bind: IP_FREEBIND or IP_TRANSPARENT, which
+    /// IPV6_FREEBIND and IPV6_TRANSPARENT set too)
     pub fn nonlocal_bind(&self) -> bool {
         self.flag(ipf::FREEBIND) || self.flag(ipf::TRANSPARENT)
     }
@@ -284,7 +304,6 @@ impl Inet {
             IP_RECVTTL => Some(ipf::RECVTTL),
             IP_RECVTOS => Some(ipf::RECVTOS),
             IP_RECVERR => Some(ipf::RECVERR),
-            IP_FREEBIND => Some(ipf::FREEBIND),
             IP_BIND_ADDRESS_NO_PORT => Some(ipf::BIND_NO_PORT),
             IP_MULTICAST_LOOP => Some(ipf::MC_LOOP),
             IP_RECVOPTS => Some(ipf::RECVOPTS),
@@ -301,18 +320,8 @@ impl Inet {
                 let o = parse_ip_options(&sk.net, v)?;
                 self.set_options(Some(o));
             }
-            // Linux do_ip_setsockopt: turning it on needs CAP_NET_RAW or
-            // CAP_NET_ADMIN
-            IP_TRANSPARENT => {
-                let on = v.int_or_byte()? != 0;
-                if on
-                    && !crate::task::capable(crate::task::CAP_NET_RAW)
-                    && !crate::task::capable(crate::task::CAP_NET_ADMIN)
-                {
-                    return Err(KernelError::NotPermitted);
-                }
-                self.set_flag(ipf::TRANSPARENT, on);
-            }
+            IP_FREEBIND => self.set_freebind(v.int_or_byte()? != 0),
+            IP_TRANSPARENT => self.set_transparent(v.int_or_byte()? != 0)?,
             // Linux do_ip_setsockopt: raw sockets only
             IP_HDRINCL if sk.stype != SOCK_RAW => return Err(KernelError::NoProtocolOption),
             IP_HDRINCL => self.set_hdrincl(v.int_or_byte()? != 0),

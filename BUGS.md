@@ -1169,12 +1169,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: FREEBIND, TRANSPARENT and HDRINCL are kept per family** (C1).
-  `ipf` and `ip6f` hold separate bits and each site tests another mix:
-  `TcpSock::bind6` and UDP's mapped bind both, UDP's native `bind6` and
-  ping6 only `ip6f`, raw6 bind only `ip6f::FREEBIND`. Linux has one
-  inet_flags bit per option (ipv6_can_nonlocal_bind). Drop the `ip6f`
-  bits; test through one `af_inet6` helper.
 - **net: ICMPv6 errors reach TCP and UDP sockets only** (C1).
   `icmpv6::handle_error` (`net/inet6/icmpv6.rs`) dispatches on the
   quoted next header to `tcp6_err` and `udp6_err`: raw IPv6 and ping
@@ -2245,7 +2239,9 @@ layout (file splits and moves), C6 redesign.
   family; the IPv6 send paths lack MSG_PROBE/MSG_CONFIRM, `take_err`,
   the SO_MARK cmsg and local error; `PingSock::sendmsg6` returns
   EPROTONOSUPPORT for a non-echo type (Linux ping_common_sendmsg:
-  EINVAL). Write them once over the single address tuple.
+  EINVAL); `RawSock::sendmsg6` takes an IPV6_PKTINFO source address
+  without the local-address check (Linux ip6_datagram_send_ctl). Write
+  them once over the single address tuple.
 - **net: receive queue plus rmem accounting is implemented per
   protocol** (C6). `Sock` has no receive queue or rmem, so
   `dgram::RxQueue`, `udp::rxq::UdpRxq`, `packet::rcv::PktQueue` (a near

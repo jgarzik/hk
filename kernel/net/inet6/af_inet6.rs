@@ -5,7 +5,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
-use crate::net::inet::af_inet::{IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP};
+use crate::net::NetNamespace;
+use crate::net::inet::af_inet::{IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, Inet, ipf};
 use crate::net::inet::ipv4::pmtu;
 use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, IPV6_MIN_MTU, Ipv6Addr};
 use crate::net::msg::{Cmsg, cmsgs};
@@ -63,11 +64,16 @@ pub mod ip6f {
     pub const RECVTCLASS: u32 = 1 << 3;
     pub const RECVERR: u32 = 1 << 4;
     pub const MC_LOOP: u32 = 1 << 5;
-    pub const FREEBIND: u32 = 1 << 6;
-    pub const TRANSPARENT: u32 = 1 << 7;
-    pub const HDRINCL: u32 = 1 << 8;
-    pub const DONTFRAG: u32 = 1 << 9;
-    pub const RECVORIGDSTADDR: u32 = 1 << 10;
+    pub const DONTFRAG: u32 = 1 << 6;
+    pub const RECVORIGDSTADDR: u32 = 1 << 7;
+}
+
+/// May a socket bind, or send from, an IPv6 address that is not local
+/// (Linux ipv6_can_nonlocal_bind): net.ipv6.ip_nonlocal_bind, or the
+/// socket's FREEBIND or TRANSPARENT bit, whichever family's option set
+/// it
+pub fn can_nonlocal_bind(net: &NetNamespace, inet: &Inet) -> bool {
+    net.sysctl.ipv6_nonlocal_bind.load(Ordering::Relaxed) != 0 || inet.nonlocal_bind()
 }
 
 /// Decoded `struct sockaddr_in6`.
@@ -351,10 +357,13 @@ impl Inet6 {
         }
     }
 
-    /// Handle common `SOL_IPV6` `setsockopt` options.
+    /// Handle common `SOL_IPV6` `setsockopt` options. IPV6_FREEBIND and
+    /// IPV6_TRANSPARENT are `inet`'s bits, shared with IP_FREEBIND and
+    /// IP_TRANSPARENT (Linux do_ipv6_setsockopt).
     pub fn setsockopt(
         &self,
         sk: &Sock,
+        inet: &Inet,
         opt: i32,
         v: OptIn,
         bound: bool,
@@ -427,23 +436,8 @@ impl Inet6 {
                 self.set_flag(ip6f::RECVORIGDSTADDR, v.int_or_byte()? != 0);
                 Ok(())
             }
-            IPV6_FREEBIND => {
-                self.set_flag(ip6f::FREEBIND, v.int_or_byte()? != 0);
-                Ok(())
-            }
-            IPV6_TRANSPARENT => {
-                if !crate::task::capable(crate::task::CAP_NET_ADMIN)
-                    && !crate::task::capable(crate::task::CAP_NET_RAW)
-                {
-                    return Err(KernelError::NotPermitted);
-                }
-                self.set_flag(ip6f::TRANSPARENT, v.int_or_byte()? != 0);
-                Ok(())
-            }
-            IPV6_HDRINCL => {
-                self.set_flag(ip6f::HDRINCL, v.int_or_byte()? != 0);
-                Ok(())
-            }
+            IPV6_FREEBIND => v.int().map(|val| inet.set_freebind(val != 0)),
+            IPV6_TRANSPARENT => inet.set_transparent(v.int()? != 0),
             IPV6_DONTFRAG => {
                 self.set_flag(ip6f::DONTFRAG, v.int_or_byte()? != 0);
                 Ok(())
@@ -544,8 +538,14 @@ impl Inet6 {
     }
 
     /// Handle common `SOL_IPV6` `getsockopt` options.
-    pub fn getsockopt(&self, opt: i32, mtu: Option<u32>) -> Result<OptOut, KernelError> {
+    pub fn getsockopt(
+        &self,
+        inet: &Inet,
+        opt: i32,
+        mtu: Option<u32>,
+    ) -> Result<OptOut, KernelError> {
         let b = |f: u32| Ok(OptOut::Int(i32::from(self.flag(f))));
+        let b4 = |f: u32| Ok(OptOut::Int(i32::from(inet.flag(f))));
         match opt {
             IPV6_V6ONLY => b(ip6f::V6ONLY),
             IPV6_UNICAST_HOPS => {
@@ -565,9 +565,8 @@ impl Inet6 {
             IPV6_RECVTCLASS => b(ip6f::RECVTCLASS),
             IPV6_RECVERR => b(ip6f::RECVERR),
             IPV6_RECVORIGDSTADDR => b(ip6f::RECVORIGDSTADDR),
-            IPV6_FREEBIND => b(ip6f::FREEBIND),
-            IPV6_TRANSPARENT => b(ip6f::TRANSPARENT),
-            IPV6_HDRINCL => b(ip6f::HDRINCL),
+            IPV6_FREEBIND => b4(ipf::FREEBIND),
+            IPV6_TRANSPARENT => b4(ipf::TRANSPARENT),
             IPV6_DONTFRAG => b(ip6f::DONTFRAG),
             IPV6_MTU_DISCOVER => Ok(OptOut::Int(i32::from(
                 self.pmtudisc.load(Ordering::Acquire),
