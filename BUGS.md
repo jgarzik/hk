@@ -1597,10 +1597,6 @@ layout (file splits and moves), C6 redesign.
   takes `valid_until()` of an advertised address with an infinite
   valid lifetime as an expiry, so the route is RTF_EXPIRES for good.
   Keep the route as it is for such an address.
-- **net: ipv6: IPV6_ADDRFORM and group lists reserve outside
-  `kalloc::may_fail`** (C1). `Inet6::setsockopt`
-  (`net/inet6/af_inet6.rs`) calls `Vec::try_reserve` directly. Use
-  `kmem::try_reserve`.
 - **net: tcp: bind refuses a multicast or broadcast address** (C1).
   `TcpSock::bind` (`net/tcp/ops.rs`) fails EADDRNOTAVAIL for
   `RouteType::Multicast` and `Broadcast`. Linux __inet_bind takes them
