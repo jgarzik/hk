@@ -1166,6 +1166,13 @@ QEMU's xHCI hides all of them.
   (`module/drv_exports/dma.rs`) call the `unsafe` `hw::dma` functions on
   the driver's word. Declare them `unsafe fn`, as `hk_dma_map_single`
   is, at the next ABI revision.
+- `hk_ioport_inb` and `hk_ioport_outb` are declared `safe fn` in the
+  module ABI (`abi/syms.rs`) and reach any port: the kernel's exports
+  (`module/drv_exports/dma.rs`, `ioport_inb`/`ioport_outb` in
+  `arch/x86_64/mod.rs`) do the access on the driver's word. Declare them
+  `unsafe fn`, or hand a module a port range it claimed (Linux
+  request_region), at the next ABI revision; `modules/hk_mod/ioport.rs`
+  wraps them.
 - The `SpinLock` doc of `modules/hk_mod/sync.rs` calls the kernel's
   `sync::Spinlock` a "spin Mutex"; `Mutex` is the sleeping lock.
 - `hk_register_chardev` takes a device name (`name`, `name_len`) that
@@ -1719,17 +1726,27 @@ layout (file splits and moves), C6 redesign.
   4; `heap::kfree` above them is an `unsafe fn`). Make the fns
   `unsafe fn` with `# Safety` and the trait an `unsafe trait`.
 - **sync: the safe `WaitQueue` link API has unchecked preconditions**
-  (C1). `add_wait_queue` and `prepare_to_wait` (`sync/waitqueue.rs`)
-  keep a raw queue pointer in the entry, which `WaitEntry::drop`
-  dereferences, while `WaitQueue::drop` only debug-asserts that it is
-  empty. `WaitQueue::link` tests `is_queued` under its own lock, then
+  (C1). Three holes in `sync/waitqueue.rs` (`doc/UNSAFE.md` rules 4 and
+  5), two of which change the entry's type at every caller:
+  (1) An entry keeps a raw pointer to its queue (`wq`), which
+  `WaitEntry::drop` locks; `WaitQueue::drop` only debug-asserts that it
+  is empty, and a woken entry keeps the pointer after the wakeup
+  unlinked it, so safe code can free the queue first. Clearing `wq` at
+  the unlink and asserting in release do not close it: the entry's
+  owner can load `wq` just before another CPU's wakeup unlinks the
+  entry and frees the queue. The queue has to outlive the entry by
+  construction: `WaitEntry<'q>` borrowing its queue for stack waiters
+  (the heap users, `io/poll.rs` `PollRegInner` and `net/unix`
+  `peer_wake`, hold the queue's owner and would link through an
+  `unsafe fn`), or queues freed a grace period after their last unlink
+  (Linux: __wake_up_pollfree and RCU).
+  (2) `WaitQueue::link` tests `is_queued` under its own lock, then
   writes the `flags` cell and pushes with no `Link::claim`, and
-  `WaitEntry` is `Sync`: two queues can link one entry at once. A
-  func-less entry holds a raw `current()` pointer and is `Send`
-  (`doc/UNSAFE.md` rules 4 and 5). Linux has __wake_up_pollfree for a
-  queue that dies first. Claim the entry (a compare-and-swap of `wq`)
-  before linking; detach or assert in `WaitQueue::drop`; hold a task
-  reference, or keep func-less entries to stack pins.
+  `WaitEntry` is `Sync`: two queues can link one entry at once. Claim
+  the entry by a compare-and-swap of `wq` (null to this queue) first.
+  (3) A func-less entry holds a raw pointer to the task that made it
+  and is `Send`: moved, it outlives its task. Hold a task reference, or
+  make the task's entry a `!Send` type.
 - **arch: asm blocks clobber inputs through `lateout` and undeclared
   registers** (C1). `psci_cpu_on` (`arch/aarch64/power.rs`) declares
   `lateout("x0")`, which may share its register with an input, and
@@ -1750,14 +1767,21 @@ layout (file splits and moves), C6 redesign.
   which has to say why its frame is unreachable.
 - **arch: port I/O is a safe fn to any port, also in the module ABI**
   (C1). `outb`, `outw`, `outl` and the reads (`arch/x86_64/io.rs`) are
-  safe pub fns, and `abi/syms.rs` declares `hk_ioport_inb` and
-  `hk_ioport_outb` (`module/drv_exports/dma.rs`) `safe fn`, though a
-  write to the PCI conf1 ports reaches BARs and bus mastering
-  (`doc/UNSAFE.md` rule 4); MMIO needs the `unsafe` `IoMem::new`. Linux
-  claims a port range first (__request_region). Add a port-range type
-  with an `unsafe` constructor and safe methods; make the raw fns and
-  the ABI symbols `unsafe`. The callers are spread over pic, serial,
-  vgacon and acpi.
+  safe pub fns, though a write to the PCI conf1 ports reaches BARs and
+  bus mastering (`doc/UNSAFE.md` rule 4); MMIO needs the `unsafe`
+  `IoMem::new`. Linux claims a port range first (__request_region).
+  The callers hold their ports three ways: fixed ranges (`pic.rs`,
+  `pit.rs`, `rtc.rs`, `vgacon.rs`, conf1 in `pci_conf.rs`, the reset
+  and keyboard ports of `power.rs`), a probed base (`serial.rs`), and
+  ports the firmware names (`hw/acpi/hw.rs` through its port trait,
+  implemented in `power.rs`: the FADT's PM1, GPE and SMI command
+  blocks, the reset register). Add a port-range type to `io.rs` (base
+  and length; an `unsafe` constructor by which the caller owns the
+  range; safe reads and writes checked against it), make the raw fns
+  `unsafe`, give each driver its ranges once, build the ACPI ranges
+  where the FADT is parsed and have the port trait take a range. The
+  module exports stay as they are until the ABI changes (Module
+  loading and unloading gaps).
 - **io: io_uring CLOSE ignores file_index** (C1). `prep_close`
   (`io/io_uring/ops.rs`) keeps `sqe.fd` only and refuses
   IOSQE_FIXED_FILE, so liburing's close_direct (fd 0, file_index the
