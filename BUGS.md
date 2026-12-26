@@ -1595,13 +1595,6 @@ layout (file splits and moves), C6 redesign.
   a regular file that lists bad pages and for a count above
   MAX_SWAP_BADPAGES, and setup_swap_map marks each listed slot of a
   device unusable. Do both, in `parse_header` and `SwapMap::new`.
-- **mm: a forced remote access cannot fault in a PROT_NONE page** (C1).
-  `remote_vma` (`mm/vma/remote.rs`) admits a forced access (ptrace,
-  /proc/pid/mem) to any VMA, but `fault_in` brings an absent page in by
-  `handle_mm_fault`, whose `find_area` (`mm/vma/fault.rs`) applies the
-  VMA's protection: EFAULT. Linux faults it in under FOLL_FORCE
-  (check_vma_flags, given VM_MAYREAD). Give the fault path a forced mode
-  for `remote.rs` alone.
 - **mm: vm.dirty_writeback_centisecs 0 runs the flusher every tick**
   (C1). `interval` (`mm/cache/writeback.rs`) clamps 0 to one centisecond
   and `wb_workfn` re-arms while younger dirty data remains. Linux takes

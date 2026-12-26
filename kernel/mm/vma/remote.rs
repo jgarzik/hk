@@ -42,14 +42,21 @@ fn remote_vma(mm: &VmaMap, addr: u64, write: bool, force: bool) -> Result<&Vma, 
 }
 
 /// Fault page `addr` of `target` in, the mmap_lock not held (it takes
-/// it); EFAULT if it cannot be, EINTR on a fatal signal
-fn fault_in(target: &Mm, addr: u64, write: bool) -> Result<(), KernelError> {
-    use crate::mm::vma::fault::{Access, handle_mm_fault};
+/// it); EFAULT if it cannot be, EINTR on a fatal signal. With `force`
+/// the VMA's protection does not refuse it (Linux faultin_page under
+/// FOLL_FORCE): `remote_vma` admitted the access.
+fn fault_in(target: &Mm, addr: u64, write: bool, force: bool) -> Result<(), KernelError> {
+    use crate::mm::vma::fault::{Access, handle_mm_fault, handle_mm_fault_forced};
     if crate::signal::fatal_signal_pending() {
         return Err(KernelError::Interrupted);
     }
     let access = if write { Access::Write } else { Access::Read };
-    handle_mm_fault(target, addr, access).map_err(|_| KernelError::BadAddress)
+    let r = if force {
+        handle_mm_fault_forced(target, addr, access)
+    } else {
+        handle_mm_fault(target, addr, access)
+    };
+    r.map_err(|_| KernelError::BadAddress)
 }
 
 /// `phys` is in a frame of the allocator (a 4KB page, or a 2MB page by
@@ -96,7 +103,7 @@ pub fn access_remote_vm_read(
         };
         if n == 0 {
             // Not present: fault it in and retry
-            if let Err(e) = fault_in(target, addr, false) {
+            if let Err(e) = fault_in(target, addr, false, force) {
                 return short(done, e);
             }
             continue;
@@ -137,7 +144,7 @@ pub fn access_remote_vm_write(
             // Not present: a read fault brings in the page a forced
             // write then copies
             Ok(Wrote::Absent) => {
-                if let Err(e) = fault_in(target, addr, writable) {
+                if let Err(e) = fault_in(target, addr, writable, force) {
                     return short(done, e);
                 }
             }

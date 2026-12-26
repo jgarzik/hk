@@ -96,15 +96,16 @@ fn access_ok(prot: Prot, access: Access) -> bool {
     }
 }
 
-/// Find the VMA of `addr` and check the access; `Retry` if a stack
-/// must first grow down to it (needs the mmap_lock for writing)
-fn find_area(map: &VmaMap, addr: u64, access: Access) -> Result<Area, VmFault> {
+/// Find the VMA of `addr` and check the access, unless it is `forced`;
+/// `Retry` if a stack must first grow down to it (needs the mmap_lock
+/// for writing)
+fn find_area(map: &VmaMap, addr: u64, access: Access, forced: bool) -> Result<Area, VmFault> {
     let Some(vma) = map.find_vma(addr) else {
         map.find_expandable_vma(addr).ok_or(VmFault::Segv)?;
         return Err(VmFault::Retry);
     };
     let area = area_of(vma);
-    if !access_ok(area.prot, access) {
+    if !forced && !access_ok(area.prot, access) {
         return Err(VmFault::Segv);
     }
     Ok(area)
@@ -220,6 +221,20 @@ fn add_anon(phys: u64, area: &Area, addr: u64) {
 /// cannot race fork's copy, munmap or mprotect of the range (Linux:
 /// mmap_lock for read + the page table lock).
 pub fn handle_mm_fault(mm: &Mm, addr: u64, access: Access) -> Result<(), VmFault> {
+    handle(mm, addr, access, false)
+}
+
+/// [`handle_mm_fault`] for a forced remote access (ptrace,
+/// /proc/pid/mem; Linux FOLL_FORCE, which check_vma_flags lets through
+/// whatever the VMA allows): the VMA's protection is not checked, and
+/// the page comes in with it, so in a PROT_NONE mapping as a protnone
+/// entry the remote access reads through. The caller has checked that
+/// the access may be forced (`remote::remote_vma`).
+pub(super) fn handle_mm_fault_forced(mm: &Mm, addr: u64, access: Access) -> Result<(), VmFault> {
+    handle(mm, addr, access, true)
+}
+
+fn handle(mm: &Mm, addr: u64, access: Access, forced: bool) -> Result<(), VmFault> {
     let me = crate::task::current::current();
     let had_pf = me.has_flag(crate::task::pf::IN_PAGEFAULT);
     if !had_pf {
@@ -231,7 +246,7 @@ pub fn handle_mm_fault(mm: &Mm, addr: u64, access: Access) -> Result<(), VmFault
         }
     });
     let mut major = false;
-    match fault(mm, addr, access, &mut major) {
+    match fault(mm, addr, access, forced, &mut major) {
         Err(VmFault::Retry) => Ok(()),
         r => {
             account_fault(r.is_ok(), major);
@@ -269,10 +284,15 @@ fn grow_stack(mm: &Mm, addr: u64) -> Result<(), VmFault> {
 
 /// The fault's VMA, the mmap_lock held for reading (Linux
 /// lock_mm_and_find_vma: a stack to grow takes it for writing first)
-fn lock_area(mm: &Mm, addr: u64, access: Access) -> Result<(MmRead<'_>, Area), VmFault> {
+fn lock_area(
+    mm: &Mm,
+    addr: u64,
+    access: Access,
+    forced: bool,
+) -> Result<(MmRead<'_>, Area), VmFault> {
     loop {
         let map = mm.mmap_read();
-        match find_area(&map, addr, access) {
+        match find_area(&map, addr, access, forced) {
             Ok(area) => return Ok((map, area)),
             Err(VmFault::Retry) => {
                 drop(map);
@@ -285,9 +305,16 @@ fn lock_area(mm: &Mm, addr: u64, access: Access) -> Result<(MmRead<'_>, Area), V
 
 type MmRead<'a> = crate::sync::RwSemReadGuard<'a, VmaMap>;
 
-/// `major` is set once the page has to be read in
-fn fault(mm: &Mm, addr: u64, access: Access, major: &mut bool) -> Result<(), VmFault> {
-    let (map, area) = lock_area(mm, addr, access)?;
+/// `major` is set once the page has to be read in. A `forced` fault
+/// skips the VMA's protection check.
+fn fault(
+    mm: &Mm,
+    addr: u64,
+    access: Access,
+    forced: bool,
+    major: &mut bool,
+) -> Result<(), VmFault> {
+    let (map, area) = lock_area(mm, addr, access, forced)?;
     let t = PgTables::new(mm, &map);
     if let Some(r) = huge_fault(mm, t, addr, &area, access) {
         return r;
@@ -295,9 +322,13 @@ fn fault(mm: &Mm, addr: u64, access: Access, major: &mut bool) -> Result<(), VmF
     let ptep = leaf(mm, t, addr)?;
     let pte = ptep.get();
     if paging::pte_protnone(pte) {
-        // Only mprotect makes protnone entries, with the VMA (which
-        // allows this access): restore it, read-only, and retry (a
-        // write then goes through do_wp_page; write implies read)
+        // The page of a PROT_NONE mapping is there for a forced access
+        if area.prot.is_empty() {
+            return Ok(());
+        }
+        // Else only mprotect makes protnone entries, with the VMA
+        // (which allows this access): restore it, read-only, and retry
+        // (a write then goes through do_wp_page; write implies read)
         let prot = (area.prot - Prot::WRITE) | Prot::READ;
         let l = ptep.lock();
         if l.set(addr, pte, paging::pte_modify(pte, prot)) {

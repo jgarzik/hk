@@ -3,7 +3,8 @@
 //! while another changes protections, a shootdown while a thread
 //! blocks in read(), timer ticks counted through a long syscall, SIGKILL
 //! of threads hammering the mmap_lock, remote writes racing
-//! MADV_DONTNEED on a private file mapping, and user registers kept
+//! MADV_DONTNEED on a private file mapping, forced remote access to a
+//! PROT_NONE mapping, and user registers kept
 //! across syscalls, signals and context switches. Each passes on Linux
 //! too.
 
@@ -39,8 +40,31 @@ pub fn run_tests() {
     test_shootdown_blocked_reader();
     test_kill_mmap_storm();
     test_remote_cow_race();
+    test_remote_protnone();
     test_regs_survive();
     test_thp_zap_split();
+}
+
+/// A forced remote access (/proc/self/mem: Linux FOLL_FORCE) reaches a
+/// private PROT_NONE mapping nobody has touched: the read faults a
+/// zero page in, the write its own page (check_vma_flags, faultin_page)
+fn test_remote_protnone() {
+    let mut vm = Space::new();
+    let a = map(&mut vm, 2 * PAGE, 0);
+    let mem = sys_open(c"/proc/self/mem", O_RDWR, 0);
+    let mut b = [0xffu8; 8];
+    let r = sys_pread64(mem as i32, &mut b, a as i64);
+    let w = sys_pwrite64(mem as i32, b"forced!!", (a + PAGE) as i64);
+    sys_close(mem as u64);
+    let seen = a != 0
+        && vm.mprotect(a, 2 * PAGE, PROT_READ) == 0
+        && get(&vm, a + PAGE) == u64::from_ne_bytes(*b"forced!!");
+    vm.munmap(a, 2 * PAGE);
+    verdict(
+        b"MEM_FORCE_PROTNONE",
+        r == 8 && b == [0; 8] && w == 8 && seen,
+        r * 100 + w,
+    );
 }
 
 fn map(vm: &mut Space, len: u64, prot: u32) -> u64 {
