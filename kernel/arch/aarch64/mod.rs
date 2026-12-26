@@ -209,23 +209,14 @@ impl HaltOps for Aarch64Arch {
     }
 }
 
-/// Early architecture initialization: UART, CPU features, RTC
+/// Early architecture initialization: CPU features, RTC (`_start_rust`
+/// set the PL011 up before anything else)
 fn early_init() {
-    // Initialize PL011 serial for console output
-    // Note: On aarch64, serial is initialized separately in _start_rust
-    // before early_init() is called, so we can print debug messages.
-    // This is a no-op if already initialized.
-    serial::init();
-
     // Initialize CPU features (FPU, etc.)
     cpu::init();
 
     // Initialize PL031 RTC (ensure it's enabled)
     rtc::init();
-
-    // Note: MMU is initialized explicitly via init_mmu() from _start_rust
-    // because it needs to happen before heap allocation but after serial init.
-    // Exception vectors and GIC are initialized later in kmain_aarch64.
 }
 
 // PlatformOps trait implementation (device tree)
@@ -624,7 +615,9 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
         }
     }
 
-    // Initialize architecture (CPU features, RTC, etc.)
+    // CPU features and the RTC. The final page tables come next
+    // (`kmap::init`); exception vectors and the GIC are set up from
+    // `kmain` (`ExceptionOps::init_exceptions`)
     early_init();
 
     // Final kernel page tables (linear map of all RAM, which goes to

@@ -1,9 +1,10 @@
 //! 8254 Programmable Interval Timer (PIT) driver
 //!
-//! The 8254 PIT provides periodic timer interrupts for the scheduler.
-//! It has a base frequency of 1.193182 MHz. Its channel 2 is the
-//! boot's reference clock: the TSC and the LAPIC timer are calibrated
-//! against one-shots of it ([`wait_ms`]).
+//! The 8254 PIT has a base frequency of 1.193182 MHz. Its channel 2 is
+//! the boot's reference clock: the TSC and the LAPIC timer are
+//! calibrated against one-shots of it ([`wait_ms`]). Channel 0 runs as
+//! a rate generator on IRQ 0 ([`init`]); the scheduler's tick is the
+//! LAPIC timer, not this.
 
 use super::io::{inb, outb};
 

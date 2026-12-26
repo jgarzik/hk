@@ -573,10 +573,6 @@ pub enum MapError {
 pub struct Pte(pub u64);
 
 impl Pte {
-    /// An empty (not-present / invalid) descriptor.
-    #[cfg_attr(not(test), expect(dead_code, reason = "typed PTE constructor"))]
-    pub const EMPTY: Self = Self(0);
-
     /// Wrap a raw 64-bit descriptor.
     #[inline]
     pub const fn new(raw: u64) -> Self {
@@ -823,61 +819,6 @@ pub enum Leaf {
     Swap(u64),
 }
 
-/// Page table abstraction trait
-///
-/// This trait provides architecture-independent page table operations.
-/// Each architecture implements this for its specific page table format:
-/// - x86-64: 4-level paging (PML4 → PDPT → PD → PT)
-/// - aarch64: 4-level translation tables (TTBR → L0 → L1 → L2 → L3)
-pub trait PageTable: Sized {
-    /// Translate a virtual address to a physical address
-    #[expect(
-        dead_code,
-        reason = "arch contract; runtime callers use PgTables::translate"
-    )]
-    fn translate(&self, va: u64) -> Option<u64>;
-
-    /// Create a new user-space page table
-    ///
-    /// Allocates the root page table (PML4 on x86-64, L0 on aarch64).
-    /// Returns None if frame allocation fails.
-    #[expect(
-        dead_code,
-        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
-    )]
-    fn new_user() -> Option<Self>;
-
-    /// Copy kernel mappings from the current page table to this one
-    ///
-    /// This ensures kernel code/data remains accessible when this page
-    /// table is loaded (e.g., during syscalls in user processes).
-    #[expect(
-        dead_code,
-        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
-    )]
-    fn copy_kernel_mappings(&mut self);
-
-    /// Get the physical address of the root page table
-    ///
-    /// Returns the address to load into the hardware page table register:
-    /// - x86-64: CR3 (PML4 physical address)
-    /// - aarch64: TTBR0/TTBR1 (translation table base)
-    #[expect(
-        dead_code,
-        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
-    )]
-    fn root_table_phys(&self) -> u64;
-
-    /// The root of the table kernel threads run on (x86 swapper, arm64
-    /// empty TTBR0), to load only: the shared kernel table is never a
-    /// page-table value, so nothing can map into it through one
-    #[expect(
-        dead_code,
-        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
-    )]
-    fn kernel_root() -> u64;
-}
-
 // Scheduler Architecture Traits
 
 /// Shared architecture-independent per-CPU state embedded inside each
@@ -889,8 +830,6 @@ pub trait PageTable: Sized {
 pub struct PerCpuCommon {
     /// Logical CPU ID (0 = BSP, 1+ = APs)
     pub cpu_id: core::sync::atomic::AtomicU32,
-    /// Is this the bootstrap processor?
-    pub is_bsp: core::sync::atomic::AtomicBool,
     /// Has this CPU completed initialization?
     pub is_online: core::sync::atomic::AtomicBool,
     /// The interrupt being handled came from user mode (Linux `__irq_regs`,
@@ -902,8 +841,6 @@ pub struct PerCpuCommon {
     /// Preemption count — tracks nested critical sections (spinlocks,
     /// explicit `preempt_disable`)
     pub preempt_count: core::sync::atomic::AtomicU32,
-    /// Timer tick count for this CPU
-    pub ticks: core::sync::atomic::AtomicU64,
     /// The running task (`*const Task`; 0: the boot task,
     /// `task::current::INIT_TASK`), set by the scheduler at each switch
     pub curr: core::sync::atomic::AtomicUsize,
@@ -912,29 +849,25 @@ pub struct PerCpuCommon {
 impl PerCpuCommon {
     /// Create an uninitialized shared per-CPU block.
     pub const fn uninit() -> Self {
-        use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
+        use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
         Self {
             cpu_id: AtomicU32::new(0),
-            is_bsp: AtomicBool::new(false),
             is_online: AtomicBool::new(false),
             irq_user: AtomicBool::new(false),
             interrupt_depth: AtomicU32::new(0),
             preempt_count: AtomicU32::new(0),
-            ticks: AtomicU64::new(0),
             curr: AtomicUsize::new(0),
         }
     }
 
     /// Initialize shared per-CPU fields during CPU bring-up (leaves `is_online`
     /// false until [`Self::set_online`]).
-    pub fn init(&self, cpu_id: u32, is_bsp: bool) {
+    pub fn init(&self, cpu_id: u32) {
         use core::sync::atomic::Ordering::Relaxed;
         self.cpu_id.store(cpu_id, Relaxed);
-        self.is_bsp.store(is_bsp, Relaxed);
         self.irq_user.store(false, Relaxed);
         self.interrupt_depth.store(0, Relaxed);
         self.preempt_count.store(0, Relaxed);
-        self.ticks.store(0, Relaxed);
         self.curr.store(0, Relaxed);
     }
 
@@ -1004,26 +937,6 @@ impl PerCpuCommon {
     pub fn preempt_count(&self) -> u32 {
         self.preempt_count
             .load(core::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Increment this CPU's timer tick counter (single writer on this CPU).
-    #[inline]
-    #[cfg_attr(
-        all(not(test), not(target_arch = "x86_64")),
-        expect(dead_code, reason = "called on x86-64 LAPIC timer tick and unit tests")
-    )]
-    pub fn inc_ticks(&self) -> u64 {
-        use core::sync::atomic::Ordering::Relaxed;
-        let next = self.ticks.load(Relaxed).wrapping_add(1);
-        self.ticks.store(next, Relaxed);
-        next
-    }
-
-    /// Read this CPU's timer tick counter.
-    #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "PerCpuCommon accessor"))]
-    pub fn ticks(&self) -> u64 {
-        self.ticks.load(core::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -1231,11 +1144,6 @@ pub trait IrqChipOps {
     /// The IRQ of a PCI function's INTx `pin` (1 = INTA, 0 = none);
     /// `line` is its config-space Interrupt Line
     fn pci_intx_irq(bus: u8, device: u8, function: u8, pin: u8, line: u8) -> Option<u32>;
-    /// A free MSI line aimed at `cpu`, and the message that raises it
-    /// (Linux irq_domain_alloc_irqs on the MSI parent domain, then
-    /// irq_chip_compose_msi_msg); None when there is no room, or the
-    /// controller takes no MSI. Thread context
-    fn msi_alloc(cpu: u32) -> Option<(u32, crate::irq::MsiMsg)>;
     /// Allocate `count` (power of 2, 1..=32) contiguous, aligned MSI lines
     /// aimed at `cpu` for requester `dev_id` (PCI `(bus << 8) | (dev << 3) |
     /// func`). Returns the base `MsiMsg` (devices add `0..count` to `data`)
@@ -1245,16 +1153,8 @@ pub trait IrqChipOps {
         cpu: u32,
         count: usize,
         irqs_out: &mut [u32],
-    ) -> Option<crate::irq::MsiMsg> {
-        let _ = dev_id;
-        if count != 1 || irqs_out.is_empty() {
-            return None;
-        }
-        let (irq, msg) = Self::msi_alloc(cpu)?;
-        irqs_out[0] = irq;
-        Some(msg)
-    }
-    /// Free an MSI line of `msi_alloc` / `msi_alloc_dev` (its handlers are gone)
+    ) -> Option<crate::irq::MsiMsg>;
+    /// Free an MSI line of `msi_alloc_dev` (its handlers are gone)
     fn msi_free(irq: u32);
     /// Line `irq` as `/proc/interrupts` shows it. Any context
     fn irq_chip(irq: u32) -> crate::irq::ChipInfo;
@@ -1351,7 +1251,7 @@ pub trait UserModeOps {
 /// ```
 pub trait SchedArch: Arch + PerCpuOps + CpuOps + ContextOps + UserModeOps {
     /// The page table type for this architecture
-    type SchedPageTable: PageTable;
+    type SchedPageTable;
 
     /// Save the calling task's user FP/SIMD state for a clone child whose
     /// TrapFrame (at the top of its kernel stack) is at `regs`; returns
@@ -1430,10 +1330,6 @@ pub trait IoremapOps {
 /// Architecture-specific PLT veneer allocator for out-of-range module branches
 /// (unused on x86-64; emits 16-byte `ldr x16, #8; br x16; .quad target` stubs
 /// on aarch64 when a `CALL26`/`JUMP26` target exceeds ±128 MiB).
-#[allow(
-    dead_code,
-    reason = "fields and get_or_emit are used on aarch64 for PLT veneers"
-)]
 pub struct ModulePlt {
     base: *mut u8,
     used: usize,
@@ -1459,10 +1355,6 @@ impl ModulePlt {
 
     /// Look up an already-emitted veneer for `target`, or allocate a new slot
     /// of `entry_size` bytes and call `emit` to write it.
-    #[allow(
-        dead_code,
-        reason = "called on aarch64 for out-of-range branch veneers"
-    )]
     pub fn get_or_emit(
         &mut self,
         target: u64,
@@ -1550,7 +1442,10 @@ pub type HwCpuId = u64;
 /// Power management information from ACPI/device tree
 /// Fields are x86-specific (ACPI); ARM uses PSCI instead
 #[derive(Debug, Clone, Copy, Default)]
-#[allow(dead_code, reason = "some fields are read on x86-64 only")]
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "ACPI power state: read on x86-64 only")
+)]
 pub struct PowerInfo {
     /// The FADT's power management register blocks
     pub pm: crate::hw::acpi::hw::PmRegs,
@@ -1751,11 +1646,9 @@ mod tests {
         assert_eq!(pc.interrupt_depth(), 0);
         assert!(!pc.irq_from_user());
         assert_eq!(pc.preempt_count(), 0);
-        assert_eq!(pc.ticks(), 0);
 
-        pc.init(3, false);
+        pc.init(3);
         assert_eq!(pc.id(), 3);
-        assert!(!pc.is_bsp.load(Ordering::Relaxed));
         assert!(!pc.is_online());
 
         pc.set_online();
@@ -1777,11 +1670,6 @@ mod tests {
         pc.irq_regs_exit(outer);
         assert!(!pc.irq_from_user());
 
-        // Tick increment
-        assert_eq!(pc.inc_ticks(), 1);
-        assert_eq!(pc.inc_ticks(), 2);
-        assert_eq!(pc.ticks(), 2);
-
         // Preempt & interrupt depth counters
         pc.preempt_count.store(2, Ordering::Relaxed);
         pc.interrupt_depth.store(1, Ordering::Relaxed);
@@ -1789,11 +1677,9 @@ mod tests {
         assert_eq!(pc.interrupt_depth(), 1);
 
         // Re-init resets mutable counters
-        pc.init(0, true);
+        pc.init(0);
         assert_eq!(pc.id(), 0);
-        assert!(pc.is_bsp.load(Ordering::Relaxed));
         assert_eq!(pc.curr(), 0);
-        assert_eq!(pc.ticks(), 0);
         assert_eq!(pc.preempt_count(), 0);
         assert_eq!(pc.interrupt_depth(), 0);
         assert!(!pc.irq_from_user());

@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::{CurrentArch, Leaf, PageTable, Pte, UserPteOps};
+use crate::arch::{CurrentArch, Leaf, Pte, UserPteOps};
 
 /// Entries in one 4KB page-table level (512 x 8 bytes).
 const ENTRIES_PER_TABLE: usize = 512;
@@ -343,30 +343,6 @@ impl<A: UserPteOps> UserPageTable<A> {
     #[inline]
     pub fn kernel_root() -> u64 {
         A::kernel_root()
-    }
-}
-
-impl<A: UserPteOps> PageTable for UserPageTable<A> {
-    fn translate(&self, va: u64) -> Option<u64> {
-        // SAFETY: `self.root_phys` is a live top-level table owned by `self`
-        // (type invariant).
-        unsafe { translate::<A>(self.root_phys, va) }
-    }
-
-    fn new_user() -> Option<Self> {
-        Self::new_user()
-    }
-
-    fn copy_kernel_mappings(&mut self) {
-        Self::copy_kernel_mappings(self);
-    }
-
-    fn root_table_phys(&self) -> u64 {
-        self.root_phys
-    }
-
-    fn kernel_root() -> u64 {
-        Self::kernel_root()
     }
 }
 

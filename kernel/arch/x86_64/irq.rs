@@ -192,13 +192,6 @@ impl IrqChipOps for X86_64Arch {
         Some(u32::from(line))
     }
 
-    /// Linux x86_vector_alloc_irqs + __irq_msi_compose_msg
-    fn msi_alloc(cpu: u32) -> Option<(u32, MsiMsg)> {
-        let mut irq = [0u32; 1];
-        let msg = Self::msi_alloc_dev(0, cpu, 1, &mut irq)?;
-        Some((irq[0], msg))
-    }
-
     /// Contiguous aligned vector allocation on `cpu` (supports 1..=32 vectors
     /// for classic PCI MSI as well as single-vector MSI-X).
     fn msi_alloc_dev(_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) -> Option<MsiMsg> {

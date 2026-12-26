@@ -544,7 +544,7 @@ mod tests {
         fn pci_intx_irq(_: u8, _: u8, _: u8, _: u8, _: u8) -> Option<u32> {
             None
         }
-        fn msi_alloc(_: u32) -> Option<(u32, MsiMsg)> {
+        fn msi_alloc_dev(_: u32, _: u32, _: usize, _: &mut [u32]) -> Option<MsiMsg> {
             None
         }
         fn msi_free(_: u32) {}

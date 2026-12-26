@@ -64,17 +64,8 @@ unsafe extern "C" {
 pub fn init(cpus: &[HwCpuId]) -> usize {
     let boot_hwid = cpu::hw_id();
 
-    // Get BSP kernel stack (from current SP, rounded to stack top)
-    let bsp_stack: u64;
-    // SAFETY: reading `sp` has no side effects.
-    unsafe {
-        core::arch::asm!("mov {}, sp", out(reg) bsp_stack);
-    }
-    // Round up to nearest 16KB boundary (stack grows down, so find top)
-    let bsp_stack_top = (bsp_stack + AP_STACK_SIZE as u64 - 1) & !(AP_STACK_SIZE as u64 - 1);
-
     // Initialize BSP per-CPU data
-    percpu::init_bsp(boot_hwid, bsp_stack_top);
+    percpu::init_bsp(boot_hwid);
     match crate::mm::alloc::vmstack::alloc() {
         Some(s) => set_overflow_stack(0, s),
         None => printkln!("SMP: Failed to allocate the overflow stack for CPU 0"),
@@ -166,10 +157,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
     // Initialize GICv3 ITS and per-CPU redistributor LPI tables now that every
     // online CPU's redistributor is awake.
     super::gic_its::init(total as u32);
-    // Use direct serial for boot-critical message (printkln may be buffered)
-    use core::fmt::Write;
-    let mut writer = super::serial::BootWriter;
-    let _ = write!(writer, "SMP: {} CPUs online\r\n", total);
+    printkln!("SMP: {} CPUs online", total);
     total
 }
 
@@ -246,7 +234,7 @@ extern "C" fn ap_rust_entry(boot_data_phys: u64) -> ! {
     let boot_data = unsafe { &*(super::kmap::kimage_va(boot_data_phys) as *const ApBootData) };
 
     // Initialize per-CPU data
-    let cpu_id = percpu::init_ap(boot_data.mpidr, boot_data.stack_top);
+    let cpu_id = percpu::init_ap(boot_data.mpidr);
 
     // Initialize exception vectors for this CPU
     exceptions::init();

@@ -1299,6 +1299,16 @@ layout (file splits and moves), C6 redesign.
   empty. Linux detaches the old VMAs and puts them back when the new
   mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
   the new VMA with `insert_prepare` before the unmap.
+- **arch: PIT IRQ 0 is unmasked with no consumer** (C1).
+  `arch/x86_64/mod.rs` (`early_init`) programs PIT channel 0 as a 100 Hz
+  rate generator (`pit::init`) and unmasks IRQ 0 at the PIC; the arm for
+  it in `handle_irq` (`arch/x86_64/interrupts.rs`) is empty (the LAPIC
+  timer drives the tick), and without an I/O APIC the interrupts never
+  stop, each one waking the boot CPU. Linux stops the PIT once the LAPIC
+  timer runs (clockevents handover, pit_timer_init / clockevent_i8253
+  shutdown). Drop `pit::init`'s channel 0 setup, `pic::enable_irq(0)`
+  and the arm; first check that no early `hlt` wait depends on the
+  100 Hz wakeups.
 - **net: a DAD Neighbor Solicitation's destination is not checked**
   (C1). `recv_ns` (`net/inet6/ndisc.rs`) takes the packet's destination
   and ignores it. Linux ndisc_recv_ns drops a solicitation from the
@@ -1388,24 +1398,13 @@ layout (file splits and moves), C6 redesign.
   (`USER_HZ` documented as NTP status flags; `ClockConfig`); the
   `sync/mod.rs` module doc; `instance_lock!` (`sync/locked_by.rs`) names
   `spin::Mutex`. Rewrite to current behaviour.
-- **arch: dead trait items and never-read per-CPU fields** (C2).
-  `arch/mod.rs`: every method of the `PageTable` trait is under
-  `expect(dead_code)` (its only use is a `SchedPageTable` bound);
-  `Pte::EMPTY`, `PerCpuCommon::is_bsp`, `ticks` with `inc_ticks`, and
-  aarch64 `ArchPerCpu::kernel_stack_top` are never read;
-  `IrqChipOps::msi_alloc` has no generic caller. Delete them.
-- **arch: PIT IRQ 0 is unmasked with no consumer** (C2).
-  `arch/x86_64/mod.rs` programs the PIT as a periodic rate generator and
-  unmasks IRQ 0; the arm for it in `handle_irq` is empty (the LAPIC
-  timer drives the tick), and without an I/O APIC the interrupts never
-  stop. Drop `pic::enable_irq(0)` and the arm; correct the
-  `arch/x86_64/pit.rs` module doc.
-- **arch: arm64 serial keeps unused early-print code** (C2).
-  `arch/aarch64/serial.rs`: `early_print!` and `early_println!` have no
-  users, `BootWriter` a single one that `printkln!` covers; `PL011_PHYS`
-  is hard-coded although the device tree gives the base; `early_init`
-  repeats the `serial::init` call. Delete, call `init` once, take the
-  base from the DT stdout node.
+- **arch: arm64 PL011 base is hard-coded** (C2).
+  `arch/aarch64/serial.rs`: `PL011_PHYS` is QEMU virt's address, used
+  for the boot console and to recognize the port in TIOCSSERIAL,
+  although the device tree gives the base (Linux earlycon from
+  /chosen/stdout-path, of_setup_earlycon). Take the base from the DT
+  stdout node; the console is set up before the device tree is read, so
+  this reorders early boot.
 - **hw: safe DMA `*_raw` functions dereference caller-supplied
   addresses** (C2). `dma_unmap_single_raw`, `dma_sync_for_cpu_raw` and
   `dma_sync_for_device_raw` (`hw/dma.rs`) run `phys_to_virt` and arch

@@ -66,11 +66,11 @@ impl ArchPerCpu {
     }
 
     /// Initialize the `ArchPerCpu` structure
-    pub fn init(&self, cpu_id: u32, apic_id: u32, is_bsp: bool) {
+    pub fn init(&self, cpu_id: u32, apic_id: u32) {
         set_tsc_aux(cpu_id);
         self.self_ptr.store(self.as_ptr(), Ordering::Relaxed);
         self.apic_id.store(apic_id, Ordering::Relaxed);
-        self.common.init(cpu_id, is_bsp);
+        self.common.init(cpu_id);
         // Don't set is_online yet - that happens after full init
     }
 
@@ -146,7 +146,7 @@ pub fn try_current_cpu() -> Option<&'static ArchPerCpu> {
 /// This must be called early in boot, before any per-CPU access.
 pub fn init_bsp(apic_id: u32) {
     let percpu = get_percpu(0);
-    percpu.init(0, apic_id, true);
+    percpu.init(0, apic_id);
 
     // Set GS base to point to our per-CPU data; no user GS base yet
     set_gs_base(percpu.as_ptr() as u64);
@@ -169,7 +169,7 @@ pub fn init_ap(apic_id: u32) -> u32 {
     assert!((cpu_id as usize) < MAX_CPUS, "Too many CPUs");
 
     let percpu = get_percpu(cpu_id);
-    percpu.init(cpu_id, apic_id, false);
+    percpu.init(cpu_id, apic_id);
 
     // Set GS base to point to our per-CPU data; no user GS base yet
     set_gs_base(percpu.as_ptr() as u64);

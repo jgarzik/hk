@@ -876,9 +876,6 @@ fn handle_lapic_timer() {
 
     super::percpu::irq_depth_enter();
 
-    // This CPU's tick count: its only writer (a plain add; others read)
-    percpu.common.inc_ticks();
-
     // Update global timekeeper (only on CPU 0 to avoid contention)
     if percpu.id() == 0 {
         crate::time::TIMEKEEPER.update(super::tsc::read_tsc);
