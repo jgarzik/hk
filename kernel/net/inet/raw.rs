@@ -37,7 +37,6 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::core::dev;
 use crate::net::csum::{csum, finish};
 use crate::net::dgram::{self, DeliverProto, RxQueue};
 use crate::net::inet::af_inet::{self, Inet, RxInfo, SOL_IP, ipf};
@@ -671,7 +670,6 @@ impl RawSock {
                 orig_nexthdr: hdr.nexthdr,
             });
             crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb)?;
-            dev::netif_rx_flush_local();
             return Ok(len);
         }
 
@@ -712,7 +710,6 @@ impl RawSock {
         });
         let tclass = tx_cmsg.tclass.unwrap_or_else(|| inet6.tclass());
         ipv6::ip6_output(&self.sk.net, &rt, skb, proto, hops, tclass, 0)?;
-        dev::netif_rx_flush_local();
         Ok(len)
     }
 }

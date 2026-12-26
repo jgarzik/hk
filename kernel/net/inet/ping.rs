@@ -31,7 +31,6 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::core::dev;
 use crate::net::csum::{csum, finish};
 use crate::net::dgram::{self, DeliverProto, RxQueue};
 use crate::net::inet::af_inet::{self, Inet, RxInfo, SOL_IP};
@@ -480,7 +479,6 @@ impl PingSock {
         let tclass = tx_cmsg.tclass.unwrap_or_else(|| inet6.tclass());
         self.sk.net.mib.icmp6_out_count(icmp6_ty::ECHO_REQUEST);
         ipv6::ip6_output(&self.sk.net, &rt, skb, NEXTHDR_ICMP, hops, tclass, 0)?;
-        dev::netif_rx_flush_local();
         Ok(len)
     }
 }

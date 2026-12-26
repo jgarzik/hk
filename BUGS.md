@@ -1180,12 +1180,6 @@ layout (file splits and moves), C6 redesign.
   Linux udp_v6_send_skb returns 0 for ENOBUFS unless IPV6_RECVERR is
   set, as IPv4 does here through `udp::send_err`. Route its errors
   through `send_err`; add a test.
-- **net: `netif_rx_flush_local` runs under `UdpSock.op`** (C1). A corked
-  IPv6 send reaches `UdpSock::send_out6` holding the sleeping `op`
-  mutex, and `send_out6` flushes the backlog; `doc/LOCKING.md` allows no
-  lock there. The syscall layer flushes after every send. Delete the
-  inner calls in `send_out6`, `RawSock::sendmsg6` and
-  `PingSock::sendmsg6`.
 - **net: ICMPv6 error table has wrong values** (C1).
   `icmpv6::err_to_errno` (`net/inet6/icmpv6.rs`) returns raw errno
   literals: NOROUTE gives EHOSTUNREACH (Linux tab_unreach: ENETUNREACH),
@@ -1652,7 +1646,8 @@ layout (file splits and moves), C6 redesign.
   `port::conflict` from UDP; delete the copies.
 - **net: IPv6 multicast loopback lives in UDP's send path** (C4).
   `UdpSock::send_out6` copies each datagram to `udp6_rcv` for
-  IPV6_MULTICAST_LOOP; `ip6_output` has no loop, so raw6 and ping6
+  IPV6_MULTICAST_LOOP, delivering inside the send (under `UdpSock.op`
+  for a corked one); `ip6_output` has no loop, so raw6 and ping6
   senders get none. Linux loops back in ip6_finish_output2
   (ip6_dev_loopback_xmit) for every protocol. Move the loop into
   `ip6_output`; delete the UDP copy.

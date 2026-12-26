@@ -237,6 +237,9 @@ pub fn sys_setsockopt(
     ) {
         crate::trace::compat::sockopt(true, level, opt);
     }
+    // An option may send what was held back (UDP_CORK, TCP_CORK,
+    // TCP_NODELAY): Linux delivers it over lo as release_sock ends
+    crate::net::core::dev::netif_rx_flush_local();
     r
 }
 

@@ -43,7 +43,6 @@ pub fn init() {
 }
 
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::core::dev;
 use crate::net::core::features;
 use crate::net::core::sock_reuseport::{self, ReuseCb};
 use crate::net::csum::{csum as raw_csum, csum_view, finish, pseudo};
@@ -859,7 +858,6 @@ impl UdpSock {
         match ipv6::ip6_output(&self.sk.net, rt, skb, NEXTHDR_UDP, hops, tclass, 0) {
             Ok(()) => {
                 self.sk.net.mib.udp6.inc(UDP_MIB_OUTDATAGRAMS);
-                dev::netif_rx_flush_local();
                 Ok(())
             }
             Err(KernelError::MessageTooLong) => {
@@ -2622,6 +2620,7 @@ mod tests {
     use super::*;
     use crate::bpf::classic::*;
     use crate::fs::iov_iter::IovDest;
+    use crate::net::core::dev;
     use crate::net::core::filter::{Filter, Insn};
     use crate::net::msg::{Cmsg, Dst};
     use crate::net::skb::Ip4Meta;
@@ -3309,5 +3308,40 @@ mod tests {
         tx.release();
         rx.release();
         other.release();
+    }
+
+    /// A native IPv6 send only queues to lo's backlog, pushed by
+    /// `UDP_CORK` off under `op` or not: delivering it is the socket
+    /// call's last step (`netif_rx_flush_local` runs with no lock held)
+    #[test]
+    fn ipv6_send_leaves_backlog() {
+        let _lo_guard = dev::test_backlog_lock();
+        let net = net_with_lo();
+        let tx = create_in(net.clone(), Family::Inet6).unwrap();
+        let rx = create_in(net, Family::Inet6).unwrap();
+        let rx_addr = encode_sin6(Ipv6Addr::LOOPBACK, 42004, 0, 0);
+        rx.bind(&rx_addr).unwrap();
+        let mut buf = [0u8; 16];
+        let send = |d: &[u8]| send_to_with(&tx, d, Some(rx_addr.clone()), Vec::new(), 0);
+
+        assert_eq!(send(b"one"), Ok(3));
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+        dev::netif_rx_flush_local();
+        assert_eq!(recv_into(&rx, &mut buf).map(|r| r.0), Ok(3));
+
+        let m = crate::uaccess::UserMem::with(&0i32.to_ne_bytes(), 0);
+        let off = OptIn {
+            ptr: m.addr(),
+            len: 4,
+        };
+        tx.set_uflag(uf::CORK, true);
+        assert_eq!(send(b"two"), Ok(3));
+        assert_eq!(tx.udp_setsockopt(UDP_CORK, off), Ok(()));
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+        dev::netif_rx_flush_local();
+        assert_eq!(recv_into(&rx, &mut buf).map(|r| r.0), Ok(3));
+
+        tx.release();
+        rx.release();
     }
 }
