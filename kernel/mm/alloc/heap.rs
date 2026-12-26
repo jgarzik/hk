@@ -7,13 +7,18 @@
 //! what the slab cannot serve: a block larger than its biggest page
 //! order, or a multi-page one it found no contiguous pages for. The
 //! fallback needs a context that may sleep; an atomic caller gets the
-//! slab's failure. Memory is freed to whichever gave it (by address).
+//! slab's failure. An allocation with no error path (all but those of
+//! a `util::kalloc::may_fail` scope) is `Gfp::NOFAIL`: where it may
+//! sleep it waits for memory, the OOM killer included, instead of
+//! returning the null block that panics. Memory is freed to whichever
+//! gave it (by address).
 //! The arena's lock is an `IrqSpinlock` leaf, like the slab locks, so
 //! the heap is IRQ-safe; vmalloc frees from interrupts are deferred.
 //! A vmalloc block is not physically contiguous: heap memory handed to
 //! a device must come from the DMA API (`hw::dma` asserts), or from
 //! [`kzalloc`], which has no fallback (skb heads and fragments).
 
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::IrqSpinlock;
 use ::core::alloc::{GlobalAlloc, Layout};
 
@@ -272,19 +277,20 @@ impl KernelAlloc {
 const SLAB_MAX: usize = 4096 << crate::mm::alloc::page_alloc::MAX_ORDER;
 
 /// kvmalloc: the slab, else vmalloc for a block it cannot serve (Linux
-/// kvmalloc_node). Where vmalloc can step in (more than a page, of no
-/// more than page alignment), the contiguous attempt does not insist:
-/// one round of reclaim, no OOM kill, no warning (Linux
-/// kmalloc_gfp_adjust: __GFP_NORETRY | __GFP_NOWARN).
-fn kvmalloc(layout: Layout) -> *mut u8 {
-    use crate::mm::alloc::page_alloc::Gfp;
+/// kvmalloc_node). `gfp` is `Gfp::NOFAIL` for an allocation with no
+/// error path, else empty. Where vmalloc can step in (more than a
+/// page, of no more than page alignment), the contiguous attempt does
+/// not insist, whatever `gfp` says: one round of reclaim, no OOM kill,
+/// no warning (Linux kmalloc_gfp_adjust: __GFP_NORETRY | __GFP_NOWARN,
+/// and no __GFP_NOFAIL); vmalloc's single pages then get `gfp`.
+fn kvmalloc(layout: Layout, gfp: Gfp) -> *mut u8 {
     let (size, align) = (layout.size(), layout.align());
     let fallback = size > 4096 && align <= 4096;
     if size <= SLAB_MAX {
         let gfp = if fallback {
             Gfp::NORETRY | Gfp::NOWARN
         } else {
-            Gfp::empty()
+            gfp
         };
         let p = crate::mm::alloc::slab::kmalloc(size, align, gfp);
         if !p.is_null() || !fallback {
@@ -294,7 +300,22 @@ fn kvmalloc(layout: Layout) -> *mut u8 {
     if !fallback {
         return core::ptr::null_mut();
     }
-    crate::mm::alloc::vmalloc::alloc(size)
+    crate::mm::alloc::vmalloc::alloc(size, gfp)
+}
+
+/// What the global allocator adds to the heap's GFP: `Gfp::NOFAIL`,
+/// unless the allocation has an error path (`util::kalloc::may_fail`:
+/// the `try_*` forms and `util::kmem`). `Box::new`, a `Vec` or a map
+/// growing and all else that reaches the allocator panics on a null
+/// block, so in a context that may sleep it does not get one (Linux
+/// __GFP_NOFAIL). The block is small (a slab of a few pages at most,
+/// or single pages through vmalloc), as Linux asks of NOFAIL.
+fn alloc_gfp() -> Gfp {
+    if crate::util::kalloc::in_may_fail() {
+        Gfp::empty()
+    } else {
+        Gfp::NOFAIL
+    }
 }
 
 /// `size` zeroed bytes of physically contiguous memory (Linux kzalloc),
@@ -312,7 +333,7 @@ pub fn kzalloc(size: usize) -> Option<core::ptr::NonNull<u8>> {
         unsafe { alloc::alloc::alloc(Layout::array::<u8>(size).ok()?) }
     } else {
         crate::sync::lockdep::might_alloc(size, 1);
-        crate::mm::alloc::slab::kmalloc(size, 1, crate::mm::alloc::page_alloc::Gfp::empty())
+        crate::mm::alloc::slab::kmalloc(size, 1, Gfp::empty())
     };
     let p = core::ptr::NonNull::new(p)?;
     // SAFETY: `size` bytes, just allocated for us
@@ -348,7 +369,7 @@ unsafe impl GlobalAlloc for KernelAlloc {
         }
         crate::sync::lockdep::might_alloc(layout.size(), layout.align());
         if self.slab.load(core::sync::atomic::Ordering::Acquire) {
-            kvmalloc(layout)
+            kvmalloc(layout, alloc_gfp())
         } else {
             // SAFETY: `self.arena()` initializes the boot arena once before
             // delegating to `HeapAllocator::alloc`.

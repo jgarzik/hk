@@ -203,9 +203,15 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   Linux's): its private mappings are zapped under its `mmap_lock`
   (read, trylock), later faults on them are SIGBUS (MMF_UNSTABLE),
   and the address space is hidden from the OOM killer, so the next
-  round finds memory or another victim. The heap's
-  contiguous attempt for a block that vmalloc can serve too does not
-  get that far (`Gfp::NORETRY`, Linux kvmalloc). A page read back from
+  round finds memory or another victim. `Gfp::NOFAIL` never comes
+  back without pages from a caller that may sleep (Linux
+  __GFP_NOFAIL): it goes round, with half of the minimum reserve
+  each time and all of it once the OOM killer has run. The heap
+  passes it for every allocation that has no error path, which is
+  all of them but the `try_*` and `kmem` forms
+  (`util::kalloc::may_fail`); its contiguous attempt for a block
+  that vmalloc can serve too is `Gfp::NORETRY` instead (Linux
+  kvmalloc), and the single pages vmalloc then takes are NOFAIL. A page read back from
   swap keeps its slot as a clean copy, unless swap is over half full
   (Linux `vm_swap_full`). A page fault that still comes back without
   memory is taken again (Linux pagefault_out_of_memory). `mlock` that

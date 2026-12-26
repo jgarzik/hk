@@ -308,39 +308,68 @@ fn drain_deferred() {
 }
 
 /// `size` bytes, page-aligned, from a context that may sleep; null if
-/// the area or memory is exhausted or the context is atomic
-pub fn alloc(size: usize) -> *mut u8 {
+/// the area or memory is exhausted or the context is atomic. With
+/// `Gfp::NOFAIL` in `gfp` (the heap's allocations that have no error
+/// path) only an atomic context gets null: the pages are NOFAIL, and
+/// the area and the page tables are tried again a tick later until
+/// they are had (Linux __vmalloc_node_range, __vmalloc_area_node).
+pub fn alloc(size: usize, gfp: crate::mm::alloc::page_alloc::Gfp) -> *mut u8 {
+    use crate::mm::alloc::page_alloc::Gfp;
     if crate::sync::in_atomic() || size == 0 {
         return core::ptr::null_mut();
     }
-    drain_deferred();
+    let nofail = gfp.contains(Gfp::NOFAIL);
     let pages = size.div_ceil(PAGE_SIZE as usize);
-    // One more for the guard page
-    let Some(p) = take_range(pages + 1) else {
+    // More than the machine has, or than the area holds: no wait makes
+    // it fit (Linux __vmalloc_node_range: "exceeds total pages")
+    let ram = crate::FRAME_ALLOCATOR.stats().total_bytes / PAGE_SIZE;
+    if pages as u64 > ram || pages >= PAGES {
         return core::ptr::null_mut();
+    }
+    drain_deferred();
+    // One more for the guard page
+    let p = loop {
+        match take_range(pages + 1) {
+            Some(p) => break p,
+            None if nofail => wait_tick(),
+            None => return core::ptr::null_mut(),
+        }
     };
     // SAFETY: the pages (and guard page) just taken from AREA, ours
     // alone until put back
     let mut area = unsafe { VmArea::new(va_of(p), pages) };
     // The heap's large blocks (its only user), as its slab pages
     // (`mm::alloc::slab`)
-    let gfp = crate::mm::alloc::page_alloc::Gfp::KERNEL | crate::mm::alloc::page_alloc::Gfp::HEAP;
+    let gfp = Gfp::KERNEL | Gfp::HEAP | gfp;
     for i in 0..pages {
-        let ok = crate::FRAME_ALLOCATOR.alloc_gfp(gfp).is_some_and(|pa| {
-            // SAFETY: a fresh frame, ours, handed to the area
-            let mapped = unsafe { area.map(i, pa) };
-            if !mapped {
-                crate::FRAME_ALLOCATOR.free(pa);
+        loop {
+            let ok = crate::FRAME_ALLOCATOR.alloc_gfp(gfp).is_some_and(|pa| {
+                // SAFETY: a fresh frame, ours, handed to the area
+                let mapped = unsafe { area.map(i, pa) };
+                if !mapped {
+                    crate::FRAME_ALLOCATOR.free(pa);
+                }
+                mapped
+            });
+            if ok {
+                break;
             }
-            mapped
-        });
-        if !ok {
-            unmap(&mut area, i);
-            AREA.lock().put(p, pages + 1);
-            return core::ptr::null_mut();
+            if !nofail {
+                unmap(&mut area, i);
+                AREA.lock().put(p, pages + 1);
+                return core::ptr::null_mut();
+            }
+            wait_tick();
         }
     }
     area.base() as *mut u8
+}
+
+/// Sleep a tick before a `Gfp::NOFAIL` step is tried again (Linux
+/// schedule_timeout_uninterruptible(1))
+fn wait_tick() {
+    use crate::task::sched::{get_ticks, sleep_current_until};
+    sleep_current_until(get_ticks() + 1);
 }
 
 /// Zeroed pages, virtually contiguous in the vmalloc area, that user

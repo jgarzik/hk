@@ -500,6 +500,10 @@ pub mod pf {
     /// defer OOM kill/wait to `pagefault_out_of_memory()` after `mmap_lock`
     /// is released (Linux `mem_cgroup_oom_synchronize`).
     pub const IN_PAGEFAULT: u32 = 0x0080_0000;
+    /// Inside `util::kalloc::may_fail`: the heap allocations made now
+    /// have an error path, so they are not `Gfp::NOFAIL` (Linux says it
+    /// in the GFP of each call; hk's heap takes none)
+    pub const KMALLOC_MAYFAIL: u32 = 0x0100_0000;
 }
 
 /// An io thread's function and its argument (`fork::create_io_thread`)

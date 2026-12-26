@@ -983,9 +983,8 @@ wait for or refuse pages pinned by other references (Linux
   fail_function).
 - The heap's page refills (`mm::slab` `KernelPages`, `mm::vmalloc`
   `alloc`) pass `Gfp::HEAP`, so fail_page_alloc never fails a
-  kmalloc's slab refill as in Linux: the heap also serves infallible
-  allocations, whose failure panics (failslab covers its fallible
-  ones).
+  kmalloc's slab refill, where Linux fails one that is not
+  __GFP_NOFAIL (failslab covers the heap's fallible allocations).
 - debugfs has no removal (debugfs_remove), no debugfs= boot option
   (debugfs_allow) or lockdown check, no automount points and only the
   bool and u32 file helpers; a u32 file formats its value on every read
@@ -1016,11 +1015,11 @@ wait for or refuse pages pinned by other references (Linux
   page (BLKBSZSET up to 64K) gives its cache page-sized buffers, and
   bdev_getblk of such a block is EINVAL (Linux makes large folios of
   one block each, mapping_set_folio_min_order).
-- No __GFP_NOFAIL (the page allocator has no such flag, the heap no
-  per-call flags): bread and bdev_getblk fail ENOMEM when the
-  device-cache page or its buffers cannot be allocated
-  (`getblk_slow`), where Linux's (__bread_gfp, __getblk) retry until
-  they can; their callers return it.
+- bread and bdev_getblk fail ENOMEM when the device-cache page or
+  its buffers cannot be allocated (`getblk_slow`: neither allocation
+  is `Gfp::NOFAIL`), where Linux's (grow_dev_folio: __GFP_NOFAIL for
+  the folio and its buffers) retry until they can; their callers
+  return it.
 - No buffer-head count limit (Linux buffer_heads_over_limit, which
   makes reclaim strip buffers), no page migration of buffered pages,
   no BH_Delay / BH_Unwritten / BH_Boundary users.
@@ -1042,13 +1041,45 @@ with RAM (empty slabs are drained under pressure via `SLAB_SHRINKER`);
 what is missing: no slab merging, poisoning or red zones.
 
 Objects are built fallibly (`util/kalloc.rs` try_box/try_arc, ENOMEM) and
-buffers sized from outside through `kmem`; the `*_nofail` calls (boot
-setup, NOFAIL paths) and plain `Vec`, `String` and `BTreeMap` growth
-bounded by a sysctl or a constant still panic when the heap cannot meet them. User
-allocations stop at `Wmark::Low` on the fastpath (waking `kswapd0`) and
-`Wmark::Min` on the slowpath, matching Linux; a large allocation in
-atomic context, or of memory for a device (`heap::kzalloc`: skb heads),
-has no vmalloc fallback and can still fail under heavy pressure.
+buffers sized from outside through `kmem`. Every other heap allocation
+(the `*_nofail` calls, plain `Vec`, `String` and `BTreeMap` growth) has
+no error path and is `Gfp::NOFAIL`: where it may sleep it waits for
+memory. User allocations stop at `Wmark::Low` on the fastpath (waking
+`kswapd0`) and `Wmark::Min` on the slowpath, matching Linux; a large
+allocation in atomic context, or of memory for a device
+(`heap::kzalloc`: skb heads), has no vmalloc fallback and can still
+fail under heavy pressure.
+
+- An allocation with no error path still gets a null block, a panic,
+  where it cannot wait: in atomic context, and in reclaim
+  (`slab::heap_gfp` gives a PF_MEMALLOC task GFP_ATOMIC, so its
+  `Gfp::NOFAIL` is not honored; Linux gives it the whole reserve and
+  retries).
+- `try_reserve` called on a `Vec`, `VecDeque`, `String` or hash map
+  directly, not through `util::kmem`, is not in a `kalloc::may_fail`
+  scope: the heap takes it for an allocation with no error path and
+  waits (`Gfp::NOFAIL`) where the caller could have returned ENOMEM.
+  Route them through `kmem`.
+- Allocations with no error path that a syscall reaches, where Linux
+  returns ENOMEM (they wait for memory instead):
+  `fs/mount/mod.rs` `Mount::alloc_nofail` and `get_mountpoint`;
+  `fs/fsstruct.rs` `FsStruct::new`;
+  `fs/filesystems/kernfs/mod.rs` `new`, `new_with_priv`, `show`;
+  `mm/cache/writeback.rs` `new`, `bdi_register`;
+  `mm/vma/anon_vma.rs` `AnonVma::default` (an inode's `i_mmap`);
+  `task/exec.rs` `anon_vma`;
+  `task/workqueue.rs` `new`, `start_flush`, `flush_workqueue_sync`;
+  `keys/mod.rs` `alloc_key_nofail`;
+  `net/mod.rs` `alloc_netdev`; `net/core/dev.rs` `with_state`;
+  `net/core/neigh.rs` `start`; `net/core/fib_rules.rs` `push_rule`;
+  `net/inet/ifaddr.rs` `lifetime_work`; `net/inet6/ifaddr.rs`
+  `lifetime_work6`; `trace.rs` `register_system`;
+  `util/rbtree.rs` `RbTreeNodeReservation::new_nofail`'s callers;
+  and collections that grow with `push`, `insert` or `format!` on
+  such a path. (`block/bio.rs` `Bio::new`, `block/request.rs` `new`,
+  `block/flush.rs` `postflush` and `fs/pageio/buffer.rs`
+  `folio_alloc_buffers` are where Linux does not fail either: a
+  mempool, a preallocated request, __GFP_NOFAIL.)
 
 exec maps PT_LOAD segments from the page cache, except a static PIE
 with no interpreter (hk relocates it in the kernel, so its pages are
