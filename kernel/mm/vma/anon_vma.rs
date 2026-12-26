@@ -207,13 +207,6 @@ impl Avc {
             exec: core.prot.contains(Prot::EXEC),
         })
     }
-
-    /// The virtual address of page `index` in the referenced VMA, if live
-    /// and within range.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Avc convenience helper"))]
-    pub fn address(&self, index: u64) -> Option<u64> {
-        self.snapshot()?.address(index)
-    }
 }
 
 /// Reverse map node for anonymous VMAs (Linux `struct anon_vma`) or a
@@ -452,11 +445,12 @@ mod tests {
         );
         let moved = arc_nofail(orig.clone_for_move(0x50000, 0x52000).unwrap());
         let c = Avc::new_anon(&moved, &Weak::new(), 1);
-        assert_eq!(c.address(0x10), Some(0x50000));
-        assert_eq!(c.address(0x11), Some(0x51000));
-        assert_eq!(c.address(0x12), None);
-        assert_eq!(c.address(0xf), None);
-        assert_eq!(c.address(u64::MAX), None);
+        let snap = c.snapshot().unwrap();
+        assert_eq!(snap.address(0x10), Some(0x50000));
+        assert_eq!(snap.address(0x11), Some(0x51000));
+        assert_eq!(snap.address(0x12), None);
+        assert_eq!(snap.address(0xf), None);
+        assert_eq!(snap.address(u64::MAX), None);
     }
 
     #[test]

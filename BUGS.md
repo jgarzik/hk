@@ -1339,13 +1339,6 @@ layout (file splits and moves), C6 redesign.
   `fs/seq_file.rs` module doc narrates a merge and a deleted file;
   `fs/chardev.rs` cites a nonexistent tty.txt; the `fs/mount/api.rs`
   module doc.
-- **mm: test-only VMA API** (C2). No production caller: `VmaCursor`
-  `start`, `prev`, `next_vma`, `move_prev`, `seek`;
-  `VmaMap::cursor_first`/`cursor_last`; the `Vma` predicates
-  `is_anonymous`, `is_anon_private`, `wants_hugepage`,
-  `prohibits_hugepage`, `pgoff`; `Avc::address`; helpers in
-  `mm/addr.rs`. `do_fault` (`mm/vma/fault.rs`) never returns `Err`.
-  Delete; make `do_fault` infallible.
 - **mm: safe `Zone::page` dereferences `struct page` for any pfn** (C2).
   `Zone::page` (`mm/alloc/page_alloc.rs`) indexes the page map unchecked
   and the pub `Zone` refcount and split methods trust their pfn; only

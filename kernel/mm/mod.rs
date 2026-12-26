@@ -236,35 +236,6 @@ impl<'a> VmaCursor<'a> {
         self.cur.map(|(_, v)| v)
     }
 
-    /// Start address of the current VMA, if any (`O(1)`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "VMA cursor API"))]
-    #[inline]
-    pub fn start(&self) -> Option<u64> {
-        self.cur.map(|(k, _)| k)
-    }
-
-    /// Peek at the VMA immediately preceding the current position (`O(log n)`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "VMA cursor API"))]
-    pub fn prev(&self) -> Option<&'a Vma> {
-        let (k, _) = self.cur?;
-        self.map
-            .vmas
-            .range(..k)
-            .next_back()
-            .map(|(_, v)| v.as_ref())
-    }
-
-    /// Peek at the VMA immediately following the current position (`O(log n)`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "VMA cursor API"))]
-    pub fn next_vma(&self) -> Option<&'a Vma> {
-        let (k, _) = self.cur?;
-        self.map
-            .vmas
-            .range((Bound::Excluded(k), Bound::Unbounded))
-            .next()
-            .map(|(_, v)| v.as_ref())
-    }
-
     /// Advance the cursor to the next VMA in ascending address order (`O(log n)`).
     pub fn move_next(&mut self) -> Option<&'a Vma> {
         let (k, _) = self.cur?;
@@ -274,26 +245,6 @@ impl<'a> VmaCursor<'a> {
             .range((Bound::Excluded(k), Bound::Unbounded))
             .next()
             .map(|(&nk, v)| (nk, v.as_ref()));
-        self.get()
-    }
-
-    /// Step the cursor back to the previous VMA in descending address order (`O(log n)`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "VMA cursor API"))]
-    pub fn move_prev(&mut self) -> Option<&'a Vma> {
-        let (k, _) = self.cur?;
-        self.cur = self
-            .map
-            .vmas
-            .range(..k)
-            .next_back()
-            .map(|(&pk, v)| (pk, v.as_ref()));
-        self.get()
-    }
-
-    /// Reposition the cursor to the first VMA ending above `addr` (`O(log n)`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "VMA cursor API"))]
-    pub fn seek(&mut self, addr: u64) -> Option<&'a Vma> {
-        self.cur = self.map.next_vma_entry(addr);
         self.get()
     }
 }
@@ -440,24 +391,6 @@ impl VmaMap {
         VmaCursor {
             map: self,
             cur: self.vmas.get(&start).map(|v| (start, v.as_ref())),
-        }
-    }
-
-    /// Borrowed cursor positioned at the lowest-address VMA (`O(log n)`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "VMA cursor API"))]
-    pub fn cursor_first(&self) -> VmaCursor<'_> {
-        VmaCursor {
-            map: self,
-            cur: self.vmas.iter().next().map(|(&k, v)| (k, v.as_ref())),
-        }
-    }
-
-    /// Borrowed cursor positioned at the highest-address VMA (`O(log n)`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "VMA cursor API"))]
-    pub fn cursor_last(&self) -> VmaCursor<'_> {
-        VmaCursor {
-            map: self,
-            cur: self.vmas.iter().next_back().map(|(&k, v)| (k, v.as_ref())),
         }
     }
 
@@ -1766,8 +1699,8 @@ mod tests {
             [mid, mid + 0x2000, mid + 2 * 0x2000, mid + 3 * 0x2000]
         );
 
-        // VmaCursor forward and backward traversal across all 4096 VMAs
-        let mut cur = m.cursor_first();
+        // VmaCursor forward traversal across all 4096 VMAs
+        let mut cur = m.cursor(0);
         let mut visited = 0u64;
         while let Some(v) = cur.get() {
             assert_eq!(v.start(), 0x10_0000 + visited * 0x2000);
@@ -1776,21 +1709,12 @@ mod tests {
         }
         assert_eq!(visited, COUNT);
 
-        let mut rev = m.cursor_last();
-        let mut rev_visited = 0u64;
-        while let Some(v) = rev.get() {
-            assert_eq!(v.start(), 0x10_0000 + (COUNT - 1 - rev_visited) * 0x2000);
-            rev_visited += 1;
-            rev.move_prev();
-        }
-        assert_eq!(rev_visited, COUNT);
-
-        // Cursor seek + peek prev/next
+        // A cursor starts at the first VMA ending above the address
         let mut c = m.cursor(mid + 0x500);
-        assert_eq!(c.start(), Some(mid));
-        assert_eq!(c.prev().unwrap().start(), mid - 0x2000);
-        assert_eq!(c.next_vma().unwrap().start(), mid + 0x2000);
-        assert_eq!(c.seek(mid + 0x1500).unwrap().start(), mid + 0x2000);
+        assert_eq!(c.get().unwrap().start(), mid);
+        assert_eq!(c.move_next().unwrap().start(), mid + 0x2000);
+        assert!(m.cursor_exact(mid + 0x1000).get().is_none());
+        assert_eq!(m.cursor_exact(mid).get().unwrap().start(), mid);
 
         // remove_range removes only intersecting middle band
         let removed = m.remove_range(mid, mid + 10 * 0x2000).unwrap();
@@ -1839,7 +1763,6 @@ mod tests {
         assert!(m.find_vma_exact(stack_start).is_none());
         let grown = m.find_vma_exact(grow_target).unwrap();
         assert_eq!(grown.range(), (grow_target, stack_end));
-        assert_eq!(grown.pgoff(), grow_target / PAGE_SIZE);
         // Live Avc reflects the grown start and lowered pgoff immediately
         assert_eq!(
             chain(&av),

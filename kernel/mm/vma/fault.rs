@@ -158,9 +158,7 @@ pub fn insert_driver_pages(
             FRAME_ALLOCATOR.decref(page);
             return Err(KernelError::OutOfMemory);
         };
-        if do_fault(mm, ptep, ptep.get(), page, addr, &area, !area.shared).is_err() {
-            return Err(KernelError::OutOfMemory);
-        }
+        do_fault(mm, ptep, ptep.get(), page, addr, &area, !area.shared);
         addr += PAGE_SIZE;
     }
     Ok(())
@@ -333,11 +331,11 @@ fn fault(mm: &Mm, addr: u64, access: Access, major: &mut bool) -> Result<(), VmF
         return do_swap_page(mm, ptep, pte, addr, &area, access, major);
     }
     let fp = fault_page(addr, &area, access, major)?;
-    let r = do_fault(mm, ptep, pte, fp.phys, addr, &area, fp.wp);
+    do_fault(mm, ptep, pte, fp.phys, addr, &area, fp.wp);
     // Mapped under the page lock (Linux finish_fault): see filemap::fault
     drop(fp.guard);
     drop(map);
-    r
+    Ok(())
 }
 
 /// The leaf entry for `addr`, allocating missing tables. Out of memory
@@ -600,7 +598,7 @@ fn do_fault(
     addr: u64,
     area: &Area,
     wp: bool,
-) -> Result<(), VmFault> {
+) {
     let prot = if wp {
         area.prot - Prot::WRITE
     } else {
@@ -614,7 +612,7 @@ fn do_fault(
         drop(l);
         // A racing fault mapped the page first: this one never was
         FRAME_ALLOCATOR.decref(page);
-        return Ok(());
+        return;
     }
     if area.anon_private() {
         add_anon(page, area, addr);
@@ -628,7 +626,6 @@ fn do_fault(
     flush_tlb_page(mm, addr);
     drop(l);
     mm.add_rss(1);
-    Ok(())
 }
 
 /// The private mapping that just mapped `phys` owns it alone (Linux

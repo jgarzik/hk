@@ -346,8 +346,8 @@ impl Vma {
         }
     }
 
-    /// Create a new VMA
-    #[cfg_attr(not(test), expect(dead_code, reason = "VMA constructor for tests"))]
+    /// An anonymous VMA with no `AnonVma`, for unit tests
+    #[cfg(test)]
     pub fn new(start: u64, end: u64, prot: Prot, flags: VmFlags) -> Self {
         Self::from_parts(
             VmaCore {
@@ -480,13 +480,6 @@ impl Vma {
     #[inline]
     pub fn flags(&self) -> VmFlags {
         self.core.lock().flags
-    }
-
-    /// Anonymous page index of `start` (Linux `vm_pgoff`)
-    #[cfg_attr(not(test), expect(dead_code, reason = "VMA metadata getter"))]
-    #[inline]
-    pub fn pgoff(&self) -> u64 {
-        self.core.lock().pgoff
     }
 
     /// Offset within backing file (in bytes, page-aligned)
@@ -664,13 +657,6 @@ impl Vma {
         c.end - c.start
     }
 
-    /// Check if this is an anonymous mapping
-    #[expect(dead_code, reason = "VMA metadata query API")]
-    #[inline]
-    pub fn is_anonymous(&self) -> bool {
-        self.flags().contains(VmFlags::ANONYMOUS)
-    }
-
     /// Check if this is a private mapping
     #[inline]
     pub fn is_private(&self) -> bool {
@@ -807,17 +793,6 @@ impl Vma {
         }
     }
 
-    /// Check if this VMA is a private anonymous mapping
-    ///
-    /// These are the mappings that can be swapped out and need
-    /// reverse mapping support.
-    #[expect(dead_code, reason = "VMA metadata query API")]
-    #[inline]
-    pub fn is_anon_private(&self) -> bool {
-        let f = self.flags();
-        f.contains(VmFlags::ANONYMOUS) && !f.contains(VmFlags::SHARED)
-    }
-
     // Transparent Huge Page (THP) support
 
     /// Check if this VMA is eligible for transparent huge pages
@@ -836,24 +811,6 @@ impl Vma {
             && !f.contains(VmFlags::SHARED)
             && !f.contains(VmFlags::NOHUGEPAGE)
             && f.contains(VmFlags::HUGEPAGE)
-    }
-
-    /// Check if this VMA explicitly wants transparent huge pages
-    ///
-    /// Returns true if MADV_HUGEPAGE was called on this VMA.
-    #[expect(dead_code, reason = "VMA metadata query API")]
-    #[inline]
-    pub fn wants_hugepage(&self) -> bool {
-        self.flags().contains(VmFlags::HUGEPAGE)
-    }
-
-    /// Check if this VMA explicitly prohibits transparent huge pages
-    ///
-    /// Returns true if MADV_NOHUGEPAGE was called on this VMA.
-    #[expect(dead_code, reason = "VMA metadata query API")]
-    #[inline]
-    pub fn prohibits_hugepage(&self) -> bool {
-        self.flags().contains(VmFlags::NOHUGEPAGE)
     }
 }
 
