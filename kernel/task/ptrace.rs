@@ -236,14 +236,21 @@ impl Drop for Frozen {
         let Some(g) = signal::lock_task_sighand(task, &rcu) else {
             return;
         };
-        let mut s = signal::sig_of(task, &g);
-        s.jobctl &= !PTRACE_FROZEN;
-        if s.fatal_pending() {
-            s.end_trace_stop();
-            // Also ends a sleep a SIGKILL could not (ptrace_stop sleeps
-            // uninterruptibly while frozen with one pending)
-            sched::try_to_wake_up(task, sched::WakeMode::Any);
-        }
+        unfreeze(task, &mut signal::sig_of(task, &g));
+    }
+}
+
+/// A request lets go of tracee `task`'s stop (Linux
+/// ptrace_unfreeze_traced), under its Task.sig `s`: a SIGKILL that came
+/// while it was held, which could not end the stop then
+/// (`signal_wake_up`), ends it now
+fn unfreeze(task: &Task, s: &mut signal::TaskSignalState) {
+    s.jobctl &= !PTRACE_FROZEN;
+    if s.fatal_pending() {
+        s.end_trace_stop();
+        // Also ends a sleep a SIGKILL could not (ptrace_stop sleeps
+        // uninterruptibly while frozen with one pending)
+        sched::try_to_wake_up(task, sched::WakeMode::Any);
     }
 }
 
@@ -655,7 +662,6 @@ fn ptrace_listen(target_pid: Pid) -> KernelResult<i64> {
     if !event_stop {
         return Err(KernelError::Io);
     }
-    s.jobctl &= !PTRACE_FROZEN;
     s.jobctl |= LISTENING;
     if s.jobctl & TRAP_NOTIFY != 0 {
         signal::stop::ptrace_signal_wake_up(&task, &mut s, true);
@@ -663,6 +669,10 @@ fn ptrace_listen(target_pid: Pid) -> KernelResult<i64> {
     drop(s);
     drop(g);
     drop(table);
+    // The request ends here, in the section that made it listen: a
+    // SIGKILL that came meanwhile ends the stop (Linux sys_ptrace:
+    // ptrace_unfreeze_traced after the request)
+    unfreeze(&task, &mut s);
     frozen.disarm();
     Ok(0)
 }

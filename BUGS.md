@@ -1727,15 +1727,6 @@ layout (file splits and moves), C6 redesign.
   or is throttled. Linux __schedule clears it after pick_next_task,
   under the rq lock. Clear it under the lock on the switching path only;
   on the early return leave it set, or pick (`yield_cpu`).
-- **task: PTRACE_LISTEN unfreezes the tracee without the SIGKILL
-  wakeup** (C1). A SIGKILL sent while `ptrace_check_attach` holds the
-  tracee frozen is left to the unfreeze (`signal_wake_up` ends the stop
-  only of a task not frozen); `ptrace_listen` (`task/ptrace.rs`) clears
-  PTRACE_FROZEN itself and disarms the `Frozen` guard, whose drop makes
-  that check, so the tracee sleeps on with SIGKILL pending. Linux runs
-  ptrace_unfreeze_traced after every request. Repeat the guard's
-  `fatal_pending` check (end the stop, wake) inside `ptrace_listen`'s
-  siglock section.
 - **task: ptrace attach and seize accept what Linux refuses** (C1).
   `ptrace_attach` and `ptrace_seize` (`task/ptrace.rs`) attach to a
   zombie (Linux ptrace_attach: EPERM for a task with exit_state).
