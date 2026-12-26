@@ -1,8 +1,7 @@
-//! Unified `io_uring` request (`IoReq`, Linux `struct io_kiocb`).
+//! The `io_uring` request (`IoReq`, Linux `struct io_kiocb`).
 //!
-//! Replaces the previous split between `rw::Req` (async `O_DIRECT`) and
-//! `opreq::OpReq` / `opreq::Sqe` (io-wq workers and link chains) with ONE
-//! request type owning:
+//! One request type for every opcode and every way a request completes
+//! (inline, async `O_DIRECT`, io-wq workers, link chains), owning:
 //! - its `Arc<IoRing>` context, `user_data`, `opcode`, and `sqe_flags`;
 //! - its resolved `file: Option<FileRef>` (uniformly resolved during `prep` via
 //!   `Submit::resolve_file` for EVERY opcode declaring `OpFlags::NEEDS_FILE`,

@@ -572,7 +572,8 @@ pub fn sys_fanotify_mark(
     }
 
     // Target ID by mark type: the superblock's dev_id for a filesystem
-    // or (simplified) a mount mark, else the inode number
+    // mark and for a mount mark (not the mount: BUGS.md), else the inode
+    // number
     let inode = dentry.get_inode();
     let target_id = if (mark_flags & (FAN_MARK_FILESYSTEM | FAN_MARK_MOUNT)) != 0 {
         inode

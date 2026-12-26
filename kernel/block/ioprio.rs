@@ -241,8 +241,7 @@ pub fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> KernelResult<()> {
             ret
         }
         IOPRIO_WHO_USER => {
-            // Set ioprio for all processes of a user - not fully implemented
-            // Just return success for simplicity
+            // The user's tasks are not walked: nothing is set (BUGS.md)
             Ok(())
         }
         _ => Err(KernelError::InvalidArgument),
@@ -297,8 +296,7 @@ pub fn sys_ioprio_get(which: i32, who: i32) -> KernelResult<i64> {
             best.map(i64::from).ok_or(KernelError::NoProcess)
         }
         IOPRIO_WHO_USER => {
-            // Get highest ioprio for all processes of a user - not fully implemented
-            // Return default for simplicity
+            // The user's tasks are not walked (BUGS.md)
             Ok(i64::from(IOPRIO_DEFAULT))
         }
         _ => Err(KernelError::InvalidArgument),

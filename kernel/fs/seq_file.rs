@@ -1,7 +1,4 @@
-//! Unified sequence-file abstraction (Linux `fs/seq_file.c`).
-//!
-//! Combines the three previously separate sequence buffers (`proc/seq.rs`,
-//! `proc/pid.rs`, and `kernfs/vfs.rs`) onto one abstraction:
+//! Sequence files (Linux `fs/seq_file.c`), shared by procfs and kernfs:
 //! - [`SeqBuf`]: fixed-capacity, non-allocating `fmt::Write` buffer for
 //!   generators that may run under a spin lock or an RCU read guard. On
 //!   overflow the buffer is dropped and regenerated at twice the capacity.

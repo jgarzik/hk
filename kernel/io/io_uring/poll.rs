@@ -612,8 +612,8 @@ pub fn cancel_polls(ring: &IoRing, target: u64, all: bool) -> i32 {
             let _ = removed.try_reserve(matching);
         }
         let mut found = false;
-        // Single O(n) pass (CVE-2026-99796); `removed` holds a clone before
-        // `retain` drops the slot, so no `PollArm` drops under `ring.polls`.
+        // One pass over the list; `removed` holds a clone before `retain`
+        // drops the slot, so no `PollArm` drops under `ring.polls`.
         polls.retain(|arm| {
             if arm.user_data == target && (all || !found) && removed.try_push(arm.clone()).is_ok() {
                 found = true;

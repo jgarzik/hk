@@ -1,5 +1,7 @@
-//! Modern mount API (`fsmount`, `open_tree`, `move_mount`, `mount_setattr`,
-//! `statmount`, `listmount`, autofs mount open) and mount unit tests.
+//! The operations behind the mount API syscalls (`fsmount`, `open_tree`,
+//! `move_mount` with its beneath and set-group forms, `mount_setattr`,
+//! `statmount`, `listmount`), autofs's mount open and mountpoint test,
+//! and the mount unit tests with their helpers.
 
 use alloc::vec::Vec;
 

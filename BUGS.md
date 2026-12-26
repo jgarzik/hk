@@ -440,6 +440,9 @@ tpacket_rcv and packet_recvmsg's PACKET_AUXDATA).
 - fanotify_mark keeps only the mask: FAN_MARK_IGNORED_MASK,
   FAN_MARK_IGNORE, FAN_MARK_IGNORED_SURV_MODIFY and FAN_MARK_EVICTABLE
   are accepted but have no effect (Linux fanotify_add_mark).
+- A FAN_MARK_MOUNT mark is keyed by the mount's superblock, as a
+  FAN_MARK_FILESYSTEM mark is (`fanotify_mark`); Linux marks the mount
+  (do_fanotify_mark: FSNOTIFY_OBJ_TYPE_VFSMOUNT).
 
 ## vfat gaps
 
@@ -1276,6 +1279,10 @@ its no-writeback skip, before it relies on sync.
   mark_dead, sync, freeze, thaw of a mounted filesystem when its device
   goes away or is frozen), no BLK_OPEN_RESTRICT_WRITES and no
   disk-event blocking for write holders.
+- ioprio_set(IOPRIO_WHO_USER) sets nothing and reports success, and
+  ioprio_get(IOPRIO_WHO_USER) reports the default (`block/ioprio.rs`);
+  Linux walks every thread of the user (for_each_process_thread with
+  uid_eq), ESRCH if there is none.
 
 fallocate on a block device is EOPNOTSUPP (Linux blkdev_fallocate zeroes
 or discards the range).
@@ -1370,12 +1377,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C2 hygiene
 
-- **fs: stale comments** (C2). `fs/path_ref.rs` says `Path` refcounting
-  goes through `Arc`; the `fs/filesystems/ramfs/mod.rs` module doc names
-  a `RamfsInodeData.data` field that does not exist; the
-  `fs/seq_file.rs` module doc narrates a merge and a deleted file;
-  `fs/chardev.rs` cites a nonexistent tty.txt; the `fs/mount/api.rs`
-  module doc.
 - **mm: `Gfp` and the `AS_*` flags are raw `u32`** (C2). `Gfp(pub u32)`
   (`mm/alloc/page_alloc.rs`; `util/kalloc.rs` reads and builds the raw
   word) and the `AS_*` flags of `AddressSpace` (`mm/cache/filemap.rs`;
@@ -1388,11 +1389,8 @@ layout (file splits and moves), C6 redesign.
   /chosen/stdout-path, of_setup_earlycon). Take the base from the DT
   stdout node; the console is set up before the device tree is read, so
   this reorders early boot.
-- **io: invented CVE id and history in comments** (C2). `cancel_polls`
-  (`io/io_uring/poll.rs`) cites a CVE id that matches nothing real; the
-  `io/io_uring/req.rs` module doc narrates what it replaces;
-  `gfx/mod.rs` has a "from graphics module" banner; the `io/pipe.rs`
-  module doc cites a nonexistent select-poll.md.
+- **gfx: history banner in a comment** (C2). `gfx/mod.rs` has a "from
+  graphics module" banner. Delete it.
 - **ns, bpf, module, cgroup: dead branches and forwarders** (C2).
   `SUPPORTED_NS_FLAGS` equals `CLONE_NS_FLAGS`, so its check is dead;
   `BpfHashMap::update` masks BPF_F_LOCK after `update_flags_ok` rejects

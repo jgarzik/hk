@@ -7,9 +7,9 @@
 //! ## Locking Model
 //!
 //! Directory operations (create, mkdir, unlink, rmdir, symlink, link, rename)
-//! are serialized by the VFS layer via `inode_lock()`/`inode_unlock()` on the
-//! parent directory's inode. For rename operations involving two directories,
-//! VFS uses `lock_rename()`/`unlock_rename()` with proper ancestor-first ordering.
+//! are serialized by the VFS layer under the parent directory's i_rwsem
+//! (`Inode::lock`). For a rename between two directories the VFS takes
+//! both with `lock_rename()`, the ancestor first.
 //!
 //! `RamfsInodeData.children` is a sleeping `RwSem` (Linux ramfs keeps a
 //! directory's entries in the dcache under the directory's i_rwsem,
@@ -18,8 +18,9 @@
 //! Complex lock ordering is unnecessary since VFS guarantees no
 //! concurrent directory modifications.
 //!
-//! File data (`RamfsInodeData.data`) uses SpinRwLock independently for concurrent
-//! read access and exclusive write access during file I/O.
+//! File data is in the page cache (`RamfsAops`), under the page
+//! cache's own locks. tmpfs's extended attributes
+//! (`RamfsInodeData.xattrs`) are under a `SpinRwLock` leaf.
 
 pub mod cpio;
 pub mod devtmpfs;
@@ -936,7 +937,7 @@ impl InodeOps for RamfsInodeOps {
 
         // Linux simple_unlink: the times, then the link
         crate::fs::libfs::simple_link_times(dir, &removed_inode);
-        // The inode goes with its last reference (Arc drop)
+        // The inode goes with its last reference
         drop_link(&removed_inode);
 
         Ok(())

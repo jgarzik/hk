@@ -7,8 +7,8 @@
 //! - **vmsplice**: Copy user memory into pipe pages
 //!
 //! Pipe-to-pipe (`tee`) shares `PipePage` references zero-copy; file-to-pipe,
-//! pipe-to-file, `sendfile`, and `vmsplice` currently copy a page at a time
-//! through kernel buffers.
+//! pipe-to-file, `sendfile`, and `vmsplice` copy a page at a time through
+//! kernel buffers.
 
 use alloc::sync::Arc;
 

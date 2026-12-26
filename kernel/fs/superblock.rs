@@ -216,7 +216,9 @@ impl StatFs {
             f_ffree: self.f_ffree as i64,
             f_fsid: [(dev_id & 0xFFFFFFFF) as i32, (dev_id >> 32) as i32],
             f_namelen: self.f_namelen as i64,
-            f_frsize: self.f_bsize as i64, // Same as bsize for simplicity
+            // No filesystem here has a fragment size of its own (Linux
+            // vfs_statfs: f_bsize where ->statfs leaves f_frsize 0)
+            f_frsize: self.f_bsize as i64,
             f_flags: st_flags as i64,
             f_spare: [0; 4],
         }

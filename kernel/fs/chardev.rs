@@ -3,7 +3,7 @@
 //! This module provides the character device abstraction layer following
 //! Linux conventions with major/minor device numbers.
 //!
-//! ## Architecture (per tty.txt)
+//! ## Architecture
 //!
 //! ```text
 //! Lowest layer: chrdev framework (VFS integration, read/write/ioctl).

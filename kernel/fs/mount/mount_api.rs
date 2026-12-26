@@ -459,7 +459,8 @@ fn parse_mount_setattr_bits(attr_set: u64, attr_clr: u64) -> Result<(u32, u32), 
     if (attr_set | attr_clr) & !MOUNT_ATTR_KNOWN != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    // MOUNT_ATTR_IDMAP cannot be cleared and requires idmapped mounts (not yet implemented).
+    // MOUNT_ATTR_IDMAP is not cleared alone (Linux build_mount_idmapped),
+    // and setting it needs idmapped mounts, which hk has none of (BUGS.md)
     if attr_clr & MOUNT_ATTR_IDMAP != 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -750,7 +751,7 @@ fn fsconfig_set_binary(
     if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
         return Err(KernelError::Busy);
     }
-    // No filesystem currently accepts binary mount params.
+    // No filesystem takes a binary mount parameter
     Err(KernelError::InvalidArgument)
 }
 

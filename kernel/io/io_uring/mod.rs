@@ -1849,9 +1849,9 @@ mod tests {
         .expect("Task::alloc")
     }
 
-    /// Reproduces Finding #2: link chains must wait for armed `POLL_ADD` and
-    /// `TIMEOUT` requests instead of running the linked tail immediately, and
-    /// must respect normal-link vs hardlink vs `IORING_TIMEOUT_ETIME_SUCCESS`.
+    /// Link chains wait for armed `POLL_ADD` and `TIMEOUT` requests (the
+    /// linked tail does not run at once), and respect normal-link vs
+    /// hardlink vs `IORING_TIMEOUT_ETIME_SUCCESS`.
     #[test]
     fn link_chain_waits_for_armed_poll_and_timeout() {
         let _cur = crate::task::current::set_test_current(make_test_task());
@@ -2067,9 +2067,9 @@ mod tests {
         assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
     }
 
-    /// Reproduces Finding #3: `POLL_ADD` on a ring's own fd (or mutual ring
-    /// polls) must not create a strong reference cycle that leaks the ring on
-    /// close, and task exit must cancel any armed polls/timeouts on open rings.
+    /// `POLL_ADD` on a ring's own fd (or mutual ring polls) must not create
+    /// a strong reference cycle that leaks the ring on close, and task exit
+    /// must cancel any armed polls/timeouts on open rings.
     #[test]
     fn poll_add_on_ring_fd_does_not_leak_ring() {
         let _cur = crate::task::current::set_test_current(make_test_task());
@@ -2233,9 +2233,8 @@ mod tests {
         assert_eq!(cqes, alloc::vec![(0xC201, canceled), (0xC202, canceled)]);
     }
 
-    /// Reproduces Finding #4: `IOSQE_IO_DRAIN` must wait for armed `POLL_ADD`
-    /// requests (both single-shot and multishot) until final completion or
-    /// cancellation.
+    /// `IOSQE_IO_DRAIN` must wait for armed `POLL_ADD` requests (both
+    /// single-shot and multishot) until final completion or cancellation.
     #[test]
     fn drain_waits_for_armed_poll() {
         let _cur = crate::task::current::set_test_current(make_test_task());
@@ -2418,10 +2417,9 @@ mod tests {
         assert!(failed > 0, "no allocation of the flush failed");
     }
 
-    /// Reproduces Finding #5: `IORING_TIMEOUT_ETIME_SUCCESS` must still post
-    /// `-ETIME` (not `0`) on expiry, in both the timer-callback and
-    /// already-expired paths, while allowing `IOSQE_CQE_SKIP_SUCCESS` to skip
-    /// the expiry CQE.
+    /// `IORING_TIMEOUT_ETIME_SUCCESS` must still post `-ETIME` (not `0`) on
+    /// expiry, in both the timer-callback and already-expired paths, while
+    /// allowing `IOSQE_CQE_SKIP_SUCCESS` to skip the expiry CQE.
     #[test]
     fn timeout_etime_success_posts_etime_not_zero() {
         let ring = IoRing::new_for_test(8, 16);
@@ -2580,8 +2578,8 @@ mod tests {
         assert_eq!((cqe.user_data, cqe.res), (0xE022, etime));
     }
 
-    /// Regression test: post-`teardown()` `io-wq` chain issuance must refuse to
-    /// arm `POLL_ADD` or `TIMEOUT` so no `IoRing <-> ArmedTail` cycle can form.
+    /// Post-`teardown()` `io-wq` chain issuance must refuse to arm `POLL_ADD`
+    /// or `TIMEOUT` so no `IoRing <-> ArmedTail` cycle can form.
     #[test]
     fn post_teardown_chain_does_not_arm_or_leak_ring() {
         let _cur = crate::task::current::set_test_current(make_test_task());
