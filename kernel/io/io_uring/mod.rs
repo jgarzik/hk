@@ -553,14 +553,18 @@ impl IoRing {
     /// Queue `req` onto the submitter's `io-wq` for blocking execution.
     fn punt_req(&self, mut req: IoReq) {
         let ud = req.user_data;
-        let wq = match req.prepare_async().and_then(|t| t.io_wq()) {
-            Ok(wq) => wq,
-            Err(e) => {
-                self.post_cqe(ud, e.to_errno_neg(), 0);
-                return;
-            }
-        };
-        let unbound = req.unbound();
+        match req.prepare_async().and_then(|t| t.io_wq()) {
+            Ok(wq) => self.queue_iowq(req, &wq),
+            Err(e) => self.post_cqe(ud, e.to_errno_neg(), 0),
+        }
+    }
+
+    /// Hand `req`, counted in flight, to a worker of `wq` (Linux
+    /// io_queue_iowq). Its work item is allocated here (Linux embeds it
+    /// in the request): without memory the request ends with ENOMEM,
+    /// never without a completion.
+    fn queue_iowq(&self, req: IoReq, wq: &iowq::IoWq) {
+        let (ud, unbound) = (req.user_data, req.unbound());
         req.count();
         match iowq::Work::new(iowq::WorkKind::Req(req)) {
             Ok(w) => wq.queue(w, unbound),
@@ -752,7 +756,7 @@ impl IoRing {
             f
         };
         let drain = first.drain;
-        self.queue_deferred(first.req, first.wq);
+        self.queue_iowq(first.req, &first.wq);
         if drain {
             return;
         }
@@ -767,17 +771,8 @@ impl IoRing {
                 })
             };
             if let Some(n) = next {
-                self.queue_deferred(n.req, n.wq);
+                self.queue_iowq(n.req, &n.wq);
             }
-        }
-    }
-
-    /// Queue a held-back request on its captured io-wq
-    fn queue_deferred(&self, req: IoReq, wq: Arc<iowq::IoWq>) {
-        let unbound = req.unbound();
-        req.count();
-        if let Ok(w) = iowq::Work::new(iowq::WorkKind::Req(req)) {
-            wq.queue(w, unbound);
         }
     }
 
@@ -2351,6 +2346,72 @@ mod tests {
         );
         assert_eq!((cd.user_data, cd.res), (0xD012, 0));
         assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+    }
+
+    /// A request a drain held back still completes when its io-wq work
+    /// item cannot be allocated: with each allocation of the flush failing
+    /// in turn, the NOP posts 0 or `-ENOMEM`, never nothing.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn deferred_request_without_work_posts_enomem() {
+        use crate::mm::alloc::fault_inject::{fail_nth, set_fail_nth};
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let ring = IoRing::new_for_test(8, 16);
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(
+            InodeMode::fifo(0o600),
+            flags::O_RDWR,
+            &MOCK_POLL_FOPS,
+            mock.clone(),
+        );
+        ring.set_fixed_files_for_test(alloc::vec![Some(file)]);
+        let enomem = KernelError::OutOfMemory.to_errno_neg();
+        let mut failed = 0;
+        for nth in 1.. {
+            mock.ready.store(0, Ordering::Release);
+            ring.rings.test_push_sqe(IoUringSqe {
+                opcode: IORING_OP_POLL_ADD,
+                flags: IOSQE_FIXED_FILE,
+                fd: 0,
+                op_flags: u32::from(POLLIN),
+                user_data: 0xE001,
+                ..Default::default()
+            });
+            ring.rings.test_push_sqe(IoUringSqe {
+                opcode: IORING_OP_NOP,
+                flags: IOSQE_IO_DRAIN,
+                user_data: 0xE002,
+                ..Default::default()
+            });
+            assert_eq!(ring.submit(2), 2);
+            assert!(ring.rings.test_pop_cqe().is_none());
+            // The poll's completion lets the NOP go: its work is made here
+            mock.ready.store(POLLIN, Ordering::Release);
+            assert_eq!(mock.wq.wake_poll(u32::from(POLLIN)), 1);
+            set_fail_nth(nth);
+            ring.drain_poll_work();
+            let left = fail_nth();
+            set_fail_nth(0);
+            if let Some(t) = crate::task::current::current().io_uring.get() {
+                t.drain_iowq_for_test();
+            }
+            let c1 = ring.rings.test_pop_cqe().expect("poll CQE");
+            assert_eq!((c1.user_data, c1.res), (0xE001, i32::from(POLLIN)));
+            let c2 = ring.rings.test_pop_cqe().expect("the held-back NOP's CQE");
+            assert_eq!(c2.user_data, 0xE002);
+            assert!(c2.res == 0 || c2.res == enomem, "res {}", c2.res);
+            failed += usize::from(c2.res == enomem);
+            assert!(ring.rings.test_pop_cqe().is_none());
+            assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+            if left != 0 {
+                break;
+            }
+        }
+        assert!(failed > 0, "no allocation of the flush failed");
     }
 
     /// Reproduces Finding #5: `IORING_TIMEOUT_ETIME_SUCCESS` must still post

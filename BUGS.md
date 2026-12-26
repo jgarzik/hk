@@ -1254,11 +1254,6 @@ layout (file splits and moves), C6 redesign.
   pushes to a `Vec`, where Linux returns ENOMEM (__split_vma, dup_mmap);
   `remove_range` and `split_at` ignore a failed split. Allocate fallibly
   and return ENOMEM; merge `split_at` into `split_at_checked`.
-- **io: io_uring drops a deferred request without a CQE** (C1).
-  `IoRing::queue_deferred` (`io/io_uring/mod.rs`) queues only if
-  `iowq::Work::new` succeeds; on failure the request is dropped unposted
-  and userspace waits forever. Post -ENOMEM as `punt_req` does, or embed
-  the work node in `IoReq` (Linux io_kiocb).
 - **io: aio panics on allocation failure** (C1). `PollIocb::new`
   (`io/aio/poll.rs`, io_submit) and `Kioctx::new` (`io/aio/ctx.rs`,
   io_setup) use `arc_nofail`. Make both fallible (`DelayedWork` has no
