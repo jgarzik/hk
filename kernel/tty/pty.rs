@@ -7,7 +7,7 @@
 //!
 //! Data written to either side is pushed into the peer's flip buffer
 //! (`tty::flip::receive_partial`), avoiding any cross-tty mutex nesting under
-//! `output_lock`. The port's flip work on `SYSTEM_WQ` feeds the peer's `N_TTY`
+//! `output_lock`. The port's flip work on `SYSTEM_UNBOUND_WQ` feeds the peer's `N_TTY`
 //! line discipline and
 //! wakes writers via `unthrottle` -> `peer.write_wakeup()`.
 //!

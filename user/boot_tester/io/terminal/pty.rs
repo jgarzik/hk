@@ -25,17 +25,24 @@
 //! - PTY_NB_READ: input written to the master is there for the slave's
 //!   next poll and non-blocking read (Linux n_tty_poll and n_tty_read
 //!   flush the port's buffer work first)
+//! - PTY_URING_POLL: an io_uring poll of the slave completes while input
+//!   keeps arriving, and the input still reaches the slave: the poll's
+//!   completion work and the port's buffer work do not wait for each
+//!   other (Linux runs the buffer work on its own unbound workqueue)
 
 use crate::path::Path;
 use core::sync::atomic::{AtomicU32, Ordering};
 use hk_syscall::SigAction;
 
 use crate::harness::{R, check, report_r};
+use crate::helpers::sleep_ms;
 use crate::io::fd::nonblock::sigaction;
+use crate::uring::Ring;
 use hk_syscall::{
-    In, Int, LinuxStatFs, O_RDONLY, O_RDWR, Out, POLLHUP, POLLIN, PollFd, cmds, sys_close,
-    sys_exit, sys_fork, sys_getdents64, sys_ioctl, sys_mkdir, sys_mount, sys_open, sys_pipe,
-    sys_poll, sys_read, sys_rmdir, sys_setsid, sys_statfs, sys_umount2, sys_wait4, sys_write,
+    IORING_OP_POLL_ADD, In, Int, IoUringSqe, LinuxStatFs, O_RDONLY, O_RDWR, Out, POLLHUP, POLLIN,
+    PollFd, cmds, sys_close, sys_exit, sys_fork, sys_getdents64, sys_ioctl, sys_mkdir, sys_mount,
+    sys_open, sys_pipe, sys_poll, sys_read, sys_rmdir, sys_setsid, sys_statfs, sys_umount2,
+    sys_wait4, sys_write,
 };
 
 const O_NOCTTY: u32 = 0o400;
@@ -219,6 +226,7 @@ pub fn run_tests() {
     report_r(b"PTY_LEADER_EXIT", test_leader_exit());
     report_r(b"PTY_NTTY_VDISABLE", test_ntty_vdisable());
     report_r(b"PTY_NB_READ", test_nb_read());
+    report_r(b"PTY_URING_POLL", test_uring_poll());
 }
 
 static HUPS: AtomicU32 = AtomicU32::new(0);
@@ -430,6 +438,75 @@ fn test_nb_read() -> R {
         Ok(())
     })();
 
+    sys_close(s);
+    sys_close(m);
+    res
+}
+
+/// Raw mode on `s` with `VMIN` = `vmin` and no `VTIME`
+fn set_raw(s: u64, vmin: u8) -> i64 {
+    let mut t = [0u8; T_SIZE];
+    let r = sys_ioctl(s as i32, TCGETS, &mut t);
+    if r != 0 {
+        return r;
+    }
+    let iflag = u32_at(&t, C_IFLAG) & !ICRNL;
+    let oflag = u32_at(&t, C_OFLAG) & !OPOST;
+    let lflag = u32_at(&t, C_LFLAG) & !(ICANON | ECHO | ISIG);
+    set_u32(&mut t, C_IFLAG, iflag);
+    set_u32(&mut t, C_OFLAG, oflag);
+    set_u32(&mut t, C_LFLAG, lflag);
+    t[C_CC + VMIN] = vmin;
+    t[C_CC + VTIME] = 0;
+    sys_ioctl(s as i32, TCSETS, &t)
+}
+
+/// The CQE of the one request on `r`, waited for up to `ms`
+fn cqe_within(r: &Ring, ms: u64) -> Option<i32> {
+    for _ in 0..ms / 10 {
+        if let Some(c) = r.pop() {
+            return Some(c.res);
+        }
+        sleep_ms(10);
+    }
+    r.pop().map(|c| c.res)
+}
+
+/// Each byte wakes the poll's wait entry while the master's next write
+/// queues the port's buffer work again, so the poll's completion work
+/// polls a tty whose buffer work is pending
+fn test_uring_poll() -> R {
+    const MIN: u8 = 255;
+    ensure_devpts().map_err(|e| (b"mount /dev/pts" as &[u8], e))?;
+    let (m, s, _) = open_pty_pair().map_err(|e| (b"open pty" as &[u8], e))?;
+    let res = (|| -> R {
+        let r = set_raw(s, MIN);
+        check(b"raw vmin=255", r == 0, r)?;
+        let mut ring = Ring::simple(4).map_err(|e| (b"ring" as &[u8], e))?;
+        let mut p = IoUringSqe::new(IORING_OP_POLL_ADD, s as i32, 1);
+        p.op_flags = POLLIN as u32;
+        ring.push(p);
+        let n = ring.enter(1, 0, 0);
+        check(b"submit", n == 1, n)?;
+        for _ in 0..usize::from(MIN) {
+            let w = sys_write(m, b"x");
+            check(b"write", w == 1, w)?;
+        }
+        let got = cqe_within(&ring, 2000).map_or(-1, i64::from);
+        check(
+            b"poll ends readable",
+            got > 0 && got & i64::from(POLLIN) != 0,
+            got,
+        )?;
+        // The buffer work still runs: every byte reaches the slave
+        // (VMIN 1 for the reads: Linux hands out 64 bytes a read, and a
+        // poll does not see the rest while it is below VMIN)
+        let r = set_raw(s, 1);
+        check(b"raw vmin=1", r == 0, r)?;
+        let mut buf = [0u8; MIN as usize];
+        let n = read_exact_timed(s, &mut buf, 2000);
+        check(b"read all", n == i64::from(MIN), n)
+    })();
     sys_close(s);
     sys_close(m);
     res

@@ -3,18 +3,20 @@
 //! A UART interrupt handler queues received bytes in its tty's flip
 //! buffer (`Tty.flip`, an IrqSpinlock ring) and pushes them
 //! (`tty_flip_buffer_push`): the port's work item (`Tty.flip_work`,
-//! Linux `tty_bufhead.work`) runs on `SYSTEM_WQ` in thread context and
-//! feeds them to the line discipline, where echo may write the UART and
-//! signals may be sent (neither is possible in the handler). The same
+//! Linux `tty_bufhead.work`) runs on `SYSTEM_UNBOUND_WQ` in thread context
+//! and feeds them to the line discipline, where echo may write the UART
+//! and signals may be sent (neither is possible in the handler). The same
 //! work item sends the SIGIO of a write wakeup that came from a TX
-//! interrupt (`Tty::write_wakeup`).
+//! interrupt (`Tty::write_wakeup`). It has that workqueue and not
+//! `SYSTEM_WQ` because a poll of the tty waits for it (`flush_work`), and
+//! io_uring and aio poll from `SYSTEM_WQ` items (Linux: system_unbound_wq).
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
 use super::{Tty, n_tty};
 use crate::sync::IrqSpinlock;
-use crate::task::workqueue::{self, SYSTEM_WQ, Work};
+use crate::task::workqueue::{self, SYSTEM_UNBOUND_WQ, Work};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box_array};
 
@@ -113,11 +115,11 @@ impl Flip {
     }
 }
 
-/// Queue `tty`'s flip work item on `SYSTEM_WQ` (IRQ-safe, no allocation).
+/// Queue `tty`'s flip work item on `SYSTEM_UNBOUND_WQ` (IRQ-safe, no allocation).
 #[inline]
 fn schedule(tty: &Tty) {
     if let Some(work) = tty.flip_work.get() {
-        SYSTEM_WQ.queue_work(Arc::clone(work));
+        SYSTEM_UNBOUND_WQ.queue_work(Arc::clone(work));
     }
 }
 
@@ -160,7 +162,7 @@ pub fn receive(tty: &Tty, bytes: &[u8]) {
     schedule(tty);
 }
 
-/// Insert up to available flip space and push to `SYSTEM_WQ` (for ptys):
+/// Insert up to available flip space and push to `SYSTEM_UNBOUND_WQ` (for ptys):
 /// returns the count inserted.
 pub fn receive_partial(tty: &Tty, bytes: &[u8]) -> usize {
     if bytes.is_empty() {

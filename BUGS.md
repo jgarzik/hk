@@ -795,6 +795,11 @@ hub6, where Linux moves the port (uart_change_port).
   Linux's built-in font_vga_8x16 (lib/fonts/font_8x16.c) has all of
   CP437. Fill in the upper half; hk is MIT-licensed and that file is
   GPL-2.0, so the glyph data needs a source whose licence allows it.
+- A raw read hands out all the input there is in one call
+  (`n_tty::read`). Linux tty_read copies through a 64-byte buffer
+  (iterate_tty_read) and n_tty_read goes on to the next 64 only once
+  VMIN bytes are copied, so with VMIN above 64 a read returns 64 bytes
+  at most, and a poll does not see the rest while it is below VMIN.
 
 ## DRM gaps
 
@@ -1215,6 +1220,13 @@ last page and bss of each segment (copied).
 - `select_idle_sibling` has no wake_affine and no recent_used_cpu: a
   woken task moves between CPUs from one wakeup to the next, and with
   it the blk-mq hardware queue its I/O goes to.
+- A workqueue has one worker (`task/workqueue.rs`): the items of a
+  queue run one at a time, and a work function that waits for work of
+  its own queue cannot finish (`flush_work` panics on it). Linux runs
+  every workqueue on shared worker pools that add a worker when one
+  blocks (kernel/workqueue.c, concurrency management), so such a wait
+  only costs a worker. Work that other work waits for has a queue of
+  its own meanwhile (`SYSTEM_UNBOUND_WQ`: the tty ports' buffer work).
 
 ## xHCI driver gaps on real hardware
 

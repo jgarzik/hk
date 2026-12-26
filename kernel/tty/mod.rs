@@ -27,7 +27,7 @@
 //! - `redirect`: per-file `Redirect` binding (`tty_file_private`) and hangup checks
 //! - `console`: `TtyConsole` adapter and `/sys/class/tty/console/active`
 //! - `n_tty`: N_TTY line discipline (cooked/raw input, echo, flow control)
-//! - `flip`: IRQ-safe flip ring buffers and `SYSTEM_WQ` drain work
+//! - `flip`: IRQ-safe flip ring buffers and `SYSTEM_UNBOUND_WQ` drain work
 //! - `jobctrl`: controlling terminals and job control
 //! - `ioctl`: TTY ioctl dispatch
 //! - `serial_core`: UART core (`UartPort`, `UartOps`, `UartDevice`, `UartTty`)

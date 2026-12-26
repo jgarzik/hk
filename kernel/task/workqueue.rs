@@ -64,6 +64,15 @@
 //! move_linked_works to the colliding worker's scheduled list), so a
 //! flush returns only after that run. Moving them takes the other
 //! workqueue's `inner` after this one's is released: never two at once.
+//!
+//! A work function must not flush work of the workqueue it runs on: the
+//! one worker would wait for a barrier queued behind itself (Linux has
+//! several workers per pool and reports the dependency through lockdep
+//! for an ordered workqueue). `flush_work` panics on it. Work that other
+//! work waits for therefore has a workqueue of its own:
+//! `SYSTEM_UNBOUND_WQ` holds the tty ports' buffer work, which a poll
+//! from a `SYSTEM_WQ` item flushes (Linux queues it on
+//! system_unbound_wq and polls from system_wq in aio_poll_complete_work).
 
 extern crate alloc;
 
@@ -818,9 +827,18 @@ impl Workqueue {
 /// System workqueue for general deferred work
 pub static SYSTEM_WQ: Workqueue = Workqueue::new("system", 0);
 
+/// Workqueue of the work that items on `SYSTEM_WQ` may wait for (Linux
+/// system_unbound_wq, later system_dfl_wq)
+pub static SYSTEM_UNBOUND_WQ: Workqueue = Workqueue::new("unbound", wq_flags::WQ_UNBOUND);
+
 // Worker threads
 
 impl Workqueue {
+    /// Whether the caller is this workqueue's worker
+    fn worker_is_current(&self) -> bool {
+        self.inner.lock().worker_tid == crate::task::current::current_tid()
+    }
+
     /// Start this workqueue's worker kernel thread
     ///
     /// `cpu`: bind the worker to a CPU, or `None` for any (WQ_UNBOUND-like).
@@ -973,6 +991,12 @@ pub fn flush_work(work: &Arc<IrqSpinlock<Work>>) -> bool {
         return false;
     };
     if wq.is_initialized() {
+        // The one worker cannot run the barrier while it waits for it
+        assert!(
+            !wq.worker_is_current(),
+            "flush_work: the {} worker waits for work on its own queue",
+            wq.name
+        );
         done.wait();
     } else {
         while !done.is_done() && wq.process_one() {}
@@ -980,14 +1004,17 @@ pub fn flush_work(work: &Arc<IrqSpinlock<Work>>) -> bool {
     true
 }
 
-/// Initialize the workqueue subsystem: start the system workqueue's worker
+/// Initialize the workqueue subsystem: start the system workqueues' workers
 ///
 /// Call after the schedulers are up (main.rs, before user space).
 pub fn init() {
     if !crate::task::sched::cpu_has_scheduler(crate::cpu::this_id()) {
         panic!("workqueue::init() called before the scheduler runs");
     }
-    match SYSTEM_WQ.start(None) {
+    match SYSTEM_WQ
+        .start(None)
+        .and_then(|()| SYSTEM_UNBOUND_WQ.start(None))
+    {
         Ok(()) => crate::printkln!("Workqueue subsystem initialized"),
         Err(e) => crate::printkln!("workqueue: no system worker: {:?}", e),
     }

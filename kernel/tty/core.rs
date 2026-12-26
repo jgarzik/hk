@@ -122,7 +122,7 @@ pub struct Tty {
     pub(super) avail: n_tty::Avail,
     /// Bytes from the driver's interrupt handler.
     pub(super) flip: IrqSpinlock<flip::Flip>,
-    /// Per-port flip work item on `SYSTEM_WQ` (Linux `tty_bufhead.work`).
+    /// Per-port flip work item on `SYSTEM_UNBOUND_WQ` (Linux `tty_bufhead.work`).
     pub(super) flip_work: spin::Once<Arc<IrqSpinlock<crate::task::workqueue::Work>>>,
     /// Serializes feeding the flip buffer to the line discipline with
     /// input flushes (Linux `tty_bufhead.lock`, a mutex) and owns the
@@ -521,7 +521,7 @@ impl Tty {
     }
 
     /// Carrier (DCD) dropped while `!CLOCAL`: defer `hangup(false)` to
-    /// `SYSTEM_WQ` via this port's flip work (Linux `uart_handle_dcd_change`
+    /// thread context via this port's flip work (Linux `uart_handle_dcd_change`
     /// -> `tty_hangup`). Safe from IRQ context; caller must hold no tty/port lock.
     pub fn carrier_lost(&self) {
         self.hangup_due.store(true, Ordering::Release);
