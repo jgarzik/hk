@@ -162,6 +162,17 @@ impl FileOps for ModCharFileOps {
         }
     }
 
+    /// With the module's llseek, once `open` has bound the device
+    fn seekable(&self, file: &File) -> bool {
+        file.private_ref::<ModCharFile>()
+            .is_some_and(|st| st.cdev.ops.llseek.is_some())
+    }
+
+    fn positional(&self, file: &File) -> bool {
+        file.private_ref::<ModCharFile>()
+            .is_some_and(|st| st.cdev.ops.positional)
+    }
+
     fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
         let st = file
             .private_ref::<ModCharFile>()

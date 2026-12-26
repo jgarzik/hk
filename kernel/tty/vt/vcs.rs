@@ -71,6 +71,10 @@ impl CharDevice for VcsCharDevice {
         true
     }
 
+    fn seekable(&self) -> bool {
+        true
+    }
+
     fn open(&self, _file: &File) -> Result<(), KernelError> {
         let vc_idx = self.resolve_vc_idx();
         let _g = CONSOLE_SEM.lock();

@@ -32,6 +32,13 @@
 //!   length and bad descriptors (the flags come first)
 //! - SENDFILE_APPEND: sendfile to an O_APPEND file is EINVAL, whatever
 //!   the count, and appends nothing (do_splice_direct)
+//! - SENDFILE_STREAM_IN: sendfile from an input that cannot seek (a
+//!   socket) to a file is EINVAL, whatever the count, and takes nothing
+//!   from it; with an offset it is ESPIPE; to a pipe it goes
+//!   (splice_direct_to_actor, splice_file_to_pipe)
+//! - SENDFILE_PIPE_ROOM: sendfile to a pipe waits for room before it
+//!   looks at the count: no reader is EPIPE and a full nonblocking pipe
+//!   EAGAIN for a count of 0 too (splice_file_to_pipe's wait_for_space)
 //! - VMSPLICE_EMPTY: vmsplice of no bytes is 0 without looking at the
 //!   pipe: one with no reader is no EPIPE, a file is no EBADF
 //! - SPLICE_MERGE: only write() makes a mergeable buffer (Linux
@@ -71,6 +78,8 @@ pub fn run_tests() {
     splice_merge();
     tee_flags();
     sendfile_append();
+    sendfile_stream_in();
+    sendfile_pipe_room();
     vmsplice_empty();
     sys_unlink(SRC);
     sys_unlink(DST);
@@ -180,6 +189,58 @@ fn sendfile_append() {
     t.eq(b"input position", sys_lseek(src, 0, 1), 0);
     close(src);
     close(out);
+    t.done();
+}
+
+fn sendfile_stream_in() {
+    const AF_UNIX: i32 = 1;
+    // Nonblocking: a read too many is an error, not a wait
+    const STREAM: i32 = 1 | O_NONBLOCK as i32;
+    let mut t = T::new(b"SENDFILE_STREAM_IN");
+    let mut sv = [-1i32; 2];
+    t.eq(b"pair", sys_socketpair(AF_UNIX, STREAM, 0, &mut sv), 0);
+    t.eq(b"queued", sys_write(sv[0] as u64, b"ab"), 2);
+    let out = file(DST, b"", 0);
+    t.eq(b"to a file", sys_sendfile(out, sv[1], None, 1), EINVAL);
+    t.eq(b"no count", sys_sendfile(out, sv[1], None, 0), EINVAL);
+    let mut off: i64 = 0;
+    let r = sys_sendfile(out, sv[1], Some(&mut off), 1);
+    t.eq(b"at an offset", r, ESPIPE);
+    t.eq(b"nothing written", sys_lseek(out, 0, 2), 0);
+    // To a pipe the socket is read
+    let p = pipe();
+    t.eq(b"to a pipe", sys_sendfile(p[1], sv[1], None, 1), 1);
+    let mut b = [0u8; 4];
+    t.eq(b"piped", sys_read(p[0] as u64, &mut b), 1);
+    t.eq(b"left", sys_read(sv[1] as u64, &mut b), 1);
+    t.ok(b"in order", b[0] == b'b', b[0].into());
+    for fd in [sv[0], sv[1], out, p[0], p[1]] {
+        close(fd);
+    }
+    t.done();
+}
+
+fn sendfile_pipe_room() {
+    let mut t = T::new(b"SENDFILE_PIPE_ROOM");
+    let src = file(SRC, b"data", 0);
+    // Room: nothing to send is 0
+    let p = pipe();
+    t.eq(b"room", sys_sendfile(p[1], src, None, 0), 0);
+    close(p[0]);
+    close(p[1]);
+    // Full, and the output does not block
+    let p = full_pipe();
+    sys_fcntl(p[1], F_SETFL, u64::from(O_NONBLOCK));
+    t.eq(b"full", sys_sendfile(p[1], src, None, 0), EAGAIN);
+    t.eq(b"full, a byte", sys_sendfile(p[1], src, None, 1), EAGAIN);
+    // No reader
+    close(p[0]);
+    sigpipe(SigAction::IGN);
+    t.eq(b"no reader", sys_sendfile(p[1], src, None, 0), EPIPE);
+    sigpipe(SigAction::DFL);
+    t.eq(b"input position", sys_lseek(src, 0, 1), 0);
+    close(p[1]);
+    close(src);
     t.done();
 }
 

@@ -373,6 +373,10 @@ fn do_splice_file_to_pipe(
     // OOM never drops bytes already consumed from `file`.
     let mut page = pipe_page(Gfp::HIGHUSER_MOVABLE | Gfp::ZERO).ok_or(KernelError::OutOfMemory)?;
     let mut g = pipe.lock_room(flags & SPLICE_F_NONBLOCK != 0)?;
+    // Linux do_splice_read: nothing to read, once there is room
+    if len == 0 {
+        return Ok(0);
+    }
 
     // Read into the new page, not page cache pages: works for every
     // file (Linux copy_splice_read)
@@ -659,13 +663,15 @@ fn do_sendfile(
     if !in_file.is_readable() {
         return Err(KernelError::BadFd);
     }
-    // A pipe has no position (ESPIPE) and no read to splice from
+    // A stream has no position to read at (Linux FMODE_PREAD); a pipe
+    // has no read to splice from either
+    let mode = in_file.f_mode();
+    if pos.is_some() && !mode.contains(crate::fs::FMode::PREAD) {
+        return Err(KernelError::IllegalSeek);
+    }
+    let seeks = mode.contains(crate::fs::FMode::LSEEK);
     if pipe_of_file(&in_file).is_some() {
-        return Err(if pos.is_some() {
-            KernelError::IllegalSeek
-        } else {
-            KernelError::InvalidArgument
-        });
+        return Err(KernelError::InvalidArgument);
     }
     verify_area(&in_file, pos, count)?;
     let mut count = count.min(MAX_RW_COUNT);
@@ -683,9 +689,8 @@ fn do_sendfile(
         count = (max - start) as usize;
     }
     if let Some(out_pipe) = pipe_of_file(&out_file) {
-        if count == 0 {
-            return Ok(0);
-        }
+        // Also for no bytes: the wait for room comes first (Linux
+        // splice_file_to_pipe)
         let nb = out_file.get_flags() & crate::fs::file::flags::O_NONBLOCK != 0;
         let flags = if nb { SPLICE_F_NONBLOCK } else { 0 };
         do_splice_file_to_pipe(&in_file, pos, &out_pipe, count, flags)
@@ -694,6 +699,12 @@ fn do_sendfile(
         // Linux do_splice_direct: no splice to an O_APPEND file, also
         // of no bytes
         if out_file.get_flags() & crate::fs::file::flags::O_APPEND != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        // "We require the input to be seekable, as we don't want to
+        // randomly drop data for eg socket -> socket splicing" (Linux
+        // splice_direct_to_actor), before the count is looked at
+        if !seeks {
             return Err(KernelError::InvalidArgument);
         }
         if count == 0 {

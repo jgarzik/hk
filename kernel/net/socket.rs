@@ -434,6 +434,14 @@ impl FileOps for SockFile {
         Err(KernelError::IllegalSeek)
     }
 
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL | crate::fs::FMode::NOWAIT
     }

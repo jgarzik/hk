@@ -503,6 +503,21 @@ pub trait FileOps: Send + Sync {
         generic_llseek(file, inode.get_size(), offset, whence)
     }
 
+    /// The open file has a position to seek: [`FMode::LSEEK`] (Linux
+    /// FMODE_LSEEK, which a file without f_op->llseek, nonseekable_open
+    /// and stream_open lose). No for one whose `llseek` is ESPIPE.
+    fn seekable(&self, _file: &File) -> bool {
+        true
+    }
+
+    /// The open file reads and writes at a position given with the
+    /// call: [`FMode::PREAD`] and [`FMode::PWRITE`] (Linux FMODE_PREAD,
+    /// FMODE_PWRITE, which stream_open and nonseekable_open take). No
+    /// for a stream.
+    fn positional(&self, _file: &File) -> bool {
+        true
+    }
+
     /// Read directory entries from `ctx.pos` on (Linux iterate_shared)
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let _ = (file, ctx);
@@ -777,7 +792,7 @@ impl File {
             mod_ref: None,
         };
         if !base_mode.contains(FMode::PATH) {
-            f.f_mode |= f_op.f_mode(&f);
+            f.f_mode |= f.ops_mode();
         }
         f.sampled()
     }
@@ -987,8 +1002,18 @@ impl File {
         self.f_mode = if base.contains(FMode::PATH) {
             base
         } else {
-            base | self.f_op.f_mode(self)
+            base | self.ops_mode()
         };
+    }
+
+    /// What its operations add to the mode: their capabilities,
+    /// [`FMode::LSEEK`] if they seek, [`FMode::PREAD`] and
+    /// [`FMode::PWRITE`] unless they are a stream's
+    fn ops_mode(&self) -> FMode {
+        let mut m = self.f_op.f_mode(self);
+        m.set(FMode::LSEEK, self.f_op.seekable(self));
+        m.set(FMode::PREAD | FMode::PWRITE, self.f_op.positional(self));
+        m
     }
 
     /// Clear specific `FMode` capability bits before the file is shared
@@ -1929,6 +1954,14 @@ impl FileOps for CharDevFileOps {
     /// The device's (Linux: ESPIPE without f_op->llseek)
     fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
         Self::dev(file)?.llseek(file, offset, whence)
+    }
+
+    fn seekable(&self, file: &File) -> bool {
+        Self::dev(file).is_ok_and(|d| d.seekable())
+    }
+
+    fn positional(&self, file: &File) -> bool {
+        Self::dev(file).is_ok_and(|d| d.positional())
     }
 
     fn ioctl(&self, file: &File, cmd: super::IoctlCmd, arg: u64) -> Result<i64, KernelError> {

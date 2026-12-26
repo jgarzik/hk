@@ -184,6 +184,11 @@ pub trait CharDevice: Send + Sync {
         Err(KernelError::OperationNotSupported)
     }
 
+    /// The device has an `llseek` (Linux FMODE_LSEEK). Default no.
+    fn seekable(&self) -> bool {
+        false
+    }
+
     /// Validate an `mmap` request and return its [`MmapSpec`] (Linux
     /// `f_op->mmap`). Default: no mmap (`ENODEV`).
     fn mmap(
@@ -312,6 +317,10 @@ impl CharDevice for NullCharDevice {
         Ok(0)
     }
 
+    fn seekable(&self) -> bool {
+        true
+    }
+
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
         Ok(0) // EOF
     }
@@ -357,6 +366,10 @@ impl CharDevice for ZeroCharDevice {
         Ok(0)
     }
 
+    fn seekable(&self) -> bool {
+        true
+    }
+
     /// Linux mmap_zero: private zero pages, or shared anonymous memory
     fn mmap(
         &self,
@@ -394,6 +407,10 @@ impl CharDevice for FullCharDevice {
         Ok(0)
     }
 
+    fn seekable(&self) -> bool {
+        true
+    }
+
     fn read(&self, _file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
         read_zero(to)
     }
@@ -421,6 +438,10 @@ impl CharDevice for RandomCharDevice {
     /// Linux noop_llseek: the position stays
     fn llseek(&self, file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
         Ok(file.get_pos())
+    }
+
+    fn seekable(&self) -> bool {
+        true
     }
 
     /// Straight from the CRNG stream (no lock held) to `to`

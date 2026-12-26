@@ -937,6 +937,14 @@ impl FileOps for PipeReadFileOps {
         Err(KernelError::IllegalSeek)
     }
 
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
@@ -1012,6 +1020,14 @@ static PIPE_WRITE_FOPS: PipeWriteFileOps = PipeWriteFileOps;
 impl FileOps for PipeWriteFileOps {
     fn llseek(&self, _file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
         Err(KernelError::IllegalSeek)
+    }
+
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
@@ -1290,6 +1306,14 @@ impl FileOps for FifoFileOps {
 
     fn llseek(&self, _file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
         Err(KernelError::IllegalSeek)
+    }
+
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
     }
 
     /// Linux pipe_poll for a FIFO: POLLHUP only once a writer has come
