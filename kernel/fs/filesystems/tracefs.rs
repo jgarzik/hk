@@ -25,10 +25,9 @@ use core::sync::atomic::Ordering;
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::filesystems::kernfs::sysfs;
+use crate::fs::fs_parse::{OptSpec, OptVal, UnknownOptPolicy, fs_parse_bytes};
 use crate::fs::inode::{Inode, InodeAttr, InodeMode, InodeOps, InodeRef};
-use crate::fs::libfs::{
-    self, OptSpec, OptVal, PinnedFs, SimpleFileData, SimpleFs, UnknownOptPolicy,
-};
+use crate::fs::libfs::{self, PinnedFs, SimpleFileData, SimpleFs};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
 use crate::sync::Spinlock;
 use crate::task::Cred;
@@ -294,7 +293,7 @@ const OPT_SPECS: &[OptSpec] = &[
 /// Linux tracefs_param_specs (fsparam_uid, fsparam_gid, fsparam_u32oct)
 fn parse_opts(data: &[u8]) -> Result<TraceOpts, KernelError> {
     let mut o = TraceOpts::default();
-    libfs::fs_parse_bytes(data, OPT_SPECS, UnknownOptPolicy::Reject, |k, v| {
+    fs_parse_bytes(data, OPT_SPECS, UnknownOptPolicy::Reject, |k, v| {
         match (k, v) {
             ("uid", OptVal::U32(u)) => o.uid = Some(u),
             ("gid", OptVal::U32(g)) => o.gid = Some(g),

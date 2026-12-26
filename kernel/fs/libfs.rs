@@ -35,10 +35,6 @@ use crate::fs::superblock::{FileSystemType, FsContext, SuperBlock, vfs_get_tree}
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 
-#[cfg_attr(not(test), expect(unused_imports, reason = "re-exported fs_parse API"))]
-pub use crate::fs::fs_parse::{OptKind, fs_parse};
-pub use crate::fs::fs_parse::{OptSpec, OptVal, UnknownOptPolicy, fs_parse_bytes};
-
 /// The generic fsync of a simple filesystem, with no disk flush (Linux
 /// simple_fsync_noflush): bytes [start, end] of the file written and
 /// waited for, then its inode's metadata if dirty
@@ -695,97 +691,6 @@ mod tests {
         assert_eq!(again, [&b"."[..], b"..", b"b"].map(<[u8]>::to_vec));
         root.cursor_move(&cur, None);
         drop(kids);
-    }
-
-    #[test]
-    fn fs_parse_flags_numbers_octal_str_and_policies() {
-        const SPECS: &[OptSpec] = &[
-            OptSpec::flag("newinstance"),
-            OptSpec::u32("uid"),
-            OptSpec::u32("gid"),
-            OptSpec::octal_mode("mode"),
-            OptSpec::str("tag"),
-        ];
-        assert_eq!(SPECS[0].kind, OptKind::Flag);
-        assert_eq!(SPECS[1].kind, OptKind::U32);
-        assert_eq!(SPECS[3].kind, OptKind::OctalMode);
-        assert_eq!(SPECS[4].kind, OptKind::Str);
-
-        let mut flag = false;
-        let mut uid = None;
-        let mut gid = None;
-        let mut mode = None;
-        let mut tag = alloc::string::String::new();
-
-        fs_parse(
-            "rw,newinstance,uid=1000,gid=42,mode=0750,tag=alpha,,sync",
-            SPECS,
-            UnknownOptPolicy::Reject,
-            |k, v| {
-                match (k, v) {
-                    ("newinstance", OptVal::Flag) => flag = true,
-                    ("uid", OptVal::U32(u)) => uid = Some(u),
-                    ("gid", OptVal::U32(g)) => gid = Some(g),
-                    ("mode", OptVal::OctalMode(m)) => mode = Some(m),
-                    ("tag", OptVal::Str(s)) => tag.push_str(s),
-                    _ => return Err(KernelError::InvalidArgument),
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(flag);
-        assert_eq!((uid, gid, mode), (Some(1000), Some(42), Some(0o750)));
-        assert_eq!(tag, "alpha");
-
-        // Invalid values and missing/unexpected '=' are rejected under both policies
-        for bad in [
-            "uid=abc",
-            "uid=",
-            "uid",
-            "mode=888",
-            "mode",
-            "newinstance=1",
-            "tag",
-        ] {
-            assert_eq!(
-                fs_parse(bad, SPECS, UnknownOptPolicy::Reject, |_, _| Ok(())),
-                Err(KernelError::InvalidArgument),
-                "expected EINVAL for {bad:?}"
-            );
-            assert_eq!(
-                fs_parse(bad, SPECS, UnknownOptPolicy::Ignore, |_, _| Ok(())),
-                Err(KernelError::InvalidArgument),
-                "expected EINVAL under Ignore for known key {bad:?}"
-            );
-        }
-
-        // Unknown options: rejected under Reject, ignored under Ignore
-        assert_eq!(
-            fs_parse(
-                "uid=1,bogus,x=y",
-                SPECS,
-                UnknownOptPolicy::Reject,
-                |_, _| { Ok(()) }
-            ),
-            Err(KernelError::InvalidArgument)
-        );
-        let mut seen_uid = None;
-        fs_parse_bytes(
-            b"uid=7,bogus,x=y,mode=17777\0trailing=garbage",
-            SPECS,
-            UnknownOptPolicy::Ignore,
-            |k, v| {
-                match (k, v) {
-                    ("uid", OptVal::U32(u)) => seen_uid = Some(u),
-                    ("mode", OptVal::OctalMode(m)) => assert_eq!(m, 0o7777),
-                    _ => {}
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(seen_uid, Some(7));
     }
 
     /// `File::with_pos` uses and updates `f_pos` when `at` is `None`, leaves

@@ -25,11 +25,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::filesystems::kernfs::sysfs;
+use crate::fs::fs_parse::{OptSpec, OptVal, UnknownOptPolicy, fs_parse_bytes};
 use crate::fs::inode::InodeMode;
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::libfs::{
-    self, OptSpec, OptVal, PinnedFs, SimpleFileData, SimpleFs, UnknownOptPolicy,
-};
+use crate::fs::libfs::{self, PinnedFs, SimpleFileData, SimpleFs};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
@@ -188,7 +187,7 @@ const OPT_SPECS: &[OptSpec] = &[
 /// options"), a bad value EINVAL
 fn parse_opts(data: &[u8]) -> Result<DebugOpts, KernelError> {
     let mut o = DebugOpts::default();
-    libfs::fs_parse_bytes(data, OPT_SPECS, UnknownOptPolicy::Ignore, |k, v| {
+    fs_parse_bytes(data, OPT_SPECS, UnknownOptPolicy::Ignore, |k, v| {
         match (k, v) {
             ("uid", OptVal::U32(u)) => o.uid = Some(u),
             ("gid", OptVal::U32(g)) => o.gid = Some(g),

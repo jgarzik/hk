@@ -30,9 +30,10 @@ use crate::fs::KernelError;
 use crate::fs::chardev::{DevId, major};
 use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
+use crate::fs::fs_parse::{OptSpec, OptVal, UnknownOptPolicy, fs_parse_bytes};
 use crate::fs::inode::{Inode, InodeMode, InodeOps};
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::libfs::{self, OptSpec, OptVal, UnknownOptPolicy};
+use crate::fs::libfs;
 use crate::fs::mount::MountRef;
 use crate::fs::namei::{LookupFlags, Start, path_lookup};
 use crate::fs::superblock::{
@@ -285,7 +286,7 @@ const OPT_SPECS: &[OptSpec] = &[
 
 /// Parse devpts mount options (Linux devpts_parse_param)
 fn parse_opts(data: &[u8], opts: &mut PtsOpts) -> Result<(), KernelError> {
-    libfs::fs_parse_bytes(data, OPT_SPECS, UnknownOptPolicy::Reject, |k, v| {
+    fs_parse_bytes(data, OPT_SPECS, UnknownOptPolicy::Reject, |k, v| {
         match (k, v) {
             ("newinstance", OptVal::Flag) => {}
             ("uid", OptVal::U32(u)) => opts.uid = Some(u),
