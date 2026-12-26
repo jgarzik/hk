@@ -243,22 +243,24 @@ fn read_new(e: SwapEntry) -> Result<LockedFolio, VmFault> {
 }
 
 /// swapoff: bring every page of `si` back into memory (Linux
-/// try_to_unuse): every swap PTE of the device in every address space
-/// is faulted in, then the cache pages left are dropped. ENOMEM if a
-/// page cannot be read, EINTR on SIGKILL.
+/// try_to_unuse): every tmpfs page and every swap PTE of the device in
+/// every address space is brought in, then the cache pages left are
+/// dropped, pass after pass until no slot is in use. There is no bound
+/// on the passes: an address space that could not be taken as a user
+/// is freeing its swap in its teardown, at its own pace, and reclaim
+/// may put a page back behind a pass. ENOMEM if a page cannot be read,
+/// EINTR if a signal is pending while slots are still in use.
 pub fn try_to_unuse(si: &Arc<SwapInfo>) -> Result<(), KernelError> {
-    for _ in 0..16 {
-        unuse_mms(si.swap_type)?;
-        crate::mm::cache::filemap::unuse_shmem(si.swap_type)?;
-        drop_cache(si);
-        if si.inuse.load(Ordering::Acquire) == 0 {
-            return Ok(());
-        }
-        if crate::signal::fatal_signal_pending() {
+    while si.inuse.load(Ordering::Acquire) != 0 {
+        if crate::sync::waitqueue::signal_pending() {
             return Err(KernelError::Interrupted);
         }
+        crate::mm::cache::filemap::unuse_shmem(si.swap_type)?;
+        unuse_mms(si.swap_type)?;
+        drop_cache(si);
+        crate::task::sched::cond_resched();
     }
-    Err(KernelError::OutOfMemory)
+    Ok(())
 }
 
 /// Fault in the swap PTEs of type `ty` in every address space that may
@@ -266,12 +268,16 @@ pub fn try_to_unuse(si: &Arc<SwapInfo>) -> Result<(), KernelError> {
 /// still in use is taken as a user under the list's lock, which is
 /// dropped for the faults; a user keeps it listed, so the walk goes on
 /// from it. The previous one's user goes with the lock released (its
-/// last drop takes the lock to unlink it).
+/// last drop takes the lock to unlink it). A pending signal ends the
+/// walk early (the caller returns EINTR).
 fn unuse_mms(ty: u8) -> Result<(), KernelError> {
     let mut l = crate::mm::mmlist().lock();
     let mut cur = l.front();
     let mut prev = None;
     while let Some(mm) = cur {
+        if crate::sync::waitqueue::signal_pending() {
+            break;
+        }
         let Some(user) = crate::mm::mmget_not_zero(&mm) else {
             cur = l.next(&mm);
             continue;

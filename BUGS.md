@@ -1563,14 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm::vma::remote::access_remote_vm_read` and `_write` are the pieces.
   `test_remote_cow_race` (`user/boot_tester/mm/accounting/mmlock.rs`)
   skips its `/proc/self/mem` writes when the open fails.
-- **mm: swapoff gives up with ENOMEM after a fixed number of passes**
-  (C1). `try_to_unuse` (`mm/reclaim/swap/swap_state.rs`) runs a bounded
-  loop, then returns ENOMEM, and stops early for a fatal signal only.
-  Linux try_to_unuse retries without bound (an mm it could not pin frees
-  its swap in exit_mmap) and returns EINTR for any pending signal. Loop
-  until the area is unused, rescheduling between passes; the bound also
-  hides any leaked swap count, which would then be an interruptible
-  hang.
 - **mm: `XArray::store` trusts node pointers from a safe closure** (C1).
   `XArray::store` (`mm/cache/xarray.rs`) is a safe pub fn that links,
   and later frees, whatever `NonNull<Node>` its `alloc` closure returns;
