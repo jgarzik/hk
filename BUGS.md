@@ -1699,14 +1699,6 @@ layout (file splits and moves), C6 redesign.
   `IORING_MAX_FIXED_FILES`, 1 << 15, with no rlimit test. Linux
   io_sqe_files_register allows 1 << 20 and returns EMFILE past
   RLIMIT_NOFILE. Raise the constant; add the test.
-- **tty: N_TTY takes NUL for a disabled START or STOP; EOL2 and ECHONL
-  differ** (C1). `flow_ctrl` (`tty/n_tty.rs`) compares each byte under
-  IXON with `c_cc[VSTART]` and `c_cc[VSTOP]` with no test for 0, the
-  disabled value, so with stop undefined an input NUL stops output and
-  is swallowed (Linux n_tty_set_termios clears __DISABLED_CHAR from
-  char_map). `canon_char` ends a line on VEOL2 without IEXTEN and echoes
-  the EOL characters under ECHONL alone (Linux n_tty_receive_char_canon:
-  IEXTEN; ECHO). Fix each test.
 - **tty: a non-blocking N_TTY read and poll miss input still in the flip
   buffer** (C1). `read` (`tty/n_tty.rs`) returns EAGAIN and `poll_in`
   reports nothing while bytes the peer wrote wait for the flip work;

@@ -470,15 +470,18 @@ pub fn lookahead_flow_ctrl(tty: &Tty, bytes: &[u8]) {
 
 /// A START or STOP character under IXON (Linux
 /// n_tty_receive_char_flow_ctrl): output restarts (pending echo goes
-/// out) or stops; true if `c` was one (consumed, done ahead if `la`)
+/// out) or stops; true if `c` was one (consumed, done ahead if `la`).
+/// A START or STOP set to 0 is disabled (_POSIX_VDISABLE; Linux clears
+/// __DISABLED_CHAR from the char_map), so NUL is never one.
 fn flow_ctrl(tty: &Tty, ld: &mut NTtyData, t: &KTermios, c: u8, la: bool) -> bool {
-    if c != t.c_cc[VSTART] && c != t.c_cc[VSTOP] {
+    let is = |i: usize| t.c_cc[i] != 0 && t.c_cc[i] == c;
+    if !is(VSTART) && !is(VSTOP) {
         return false;
     }
     if la {
         return true;
     }
-    if c == t.c_cc[VSTART] {
+    if is(VSTART) {
         tty.start_tty();
         process_echoes(tty, ld);
     } else {
@@ -659,10 +662,16 @@ fn canon_char(ld: &mut NTtyData, t: &KTermios, c: u8) {
         } else {
             while erase(ld, t) {}
         }
+    } else if c == b'\n' {
+        if t.c_lflag & (ECHO | ECHONL) != 0 {
+            echo_char(ld, c, t);
+        }
+        ld.commit_line(c);
     } else if is(VEOF) {
         ld.commit_line(EOF_MARK);
-    } else if c == b'\n' || is(VEOL) || is(VEOL2) {
-        if t.c_lflag & (ECHO | ECHONL) != 0 {
+    } else if is(VEOL) || (is(VEOL2) && t.c_lflag & IEXTEN != 0) {
+        // ECHONL is for the newline alone
+        if t.c_lflag & ECHO != 0 {
             echo_char(ld, c, t);
         }
         ld.commit_line(c);

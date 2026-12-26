@@ -18,6 +18,10 @@
 //!   (Linux disassociate_ctty: only other drivers' ttys): the
 //!   foreground group gets SIGHUP and no SIGCONT, and the slave's open
 //!   descriptors keep working
+//! - PTY_NTTY_VDISABLE: a control character set to 0 is disabled (Linux
+//!   __DISABLED_CHAR): with IXON and no START/STOP an input NUL is data;
+//!   VEOL2 ends a line only under IEXTEN; ECHONL echoes the newline
+//!   only, not VEOL
 
 use crate::path::Path;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -210,6 +214,7 @@ pub fn run_tests() {
     report_r(b"PTY_NTTY_ISIG", test_ntty_isig());
     report_r(b"PTY_WINSZ_CLOSE", test_winsz_close());
     report_r(b"PTY_LEADER_EXIT", test_leader_exit());
+    report_r(b"PTY_NTTY_VDISABLE", test_ntty_vdisable());
 }
 
 static HUPS: AtomicU32 = AtomicU32::new(0);
@@ -299,6 +304,84 @@ fn test_leader_exit() -> R {
     check(b"child", cst == 0, i64::from(cst >> 8))?;
     check(b"write after the leader's exit", kw == 1, kw)?;
     Ok(())
+}
+
+fn test_ntty_vdisable() -> R {
+    const IXON: u32 = 0o2000;
+    const ECHONL: u32 = 0o100;
+    const IEXTEN: u32 = 0o100000;
+    const VSTART: usize = 8;
+    const VSTOP: usize = 9;
+    const VEOL: usize = 11;
+    const VEOL2: usize = 16;
+    ensure_devpts().map_err(|e| (b"mount /dev/pts" as &[u8], e))?;
+    let (m, s, _) = open_pty_pair().map_err(|e| (b"open pty" as &[u8], e))?;
+
+    let res = (|| -> R {
+        let mut t = [0u8; T_SIZE];
+        let r = sys_ioctl(s as i32, TCGETS, &mut t);
+        check(b"TCGETS", r == 0, r)?;
+
+        // Raw, IXON with START and STOP disabled: NUL is input
+        let iflag = (u32_at(&t, C_IFLAG) & !ICRNL) | IXON;
+        let oflag = u32_at(&t, C_OFLAG) & !OPOST;
+        let lflag = u32_at(&t, C_LFLAG) & !(ICANON | ECHO | ISIG | IEXTEN);
+        set_u32(&mut t, C_IFLAG, iflag);
+        set_u32(&mut t, C_OFLAG, oflag);
+        set_u32(&mut t, C_LFLAG, lflag);
+        t[C_CC + VMIN] = 1;
+        t[C_CC + VTIME] = 0;
+        t[C_CC + VSTART] = 0;
+        t[C_CC + VSTOP] = 0;
+        let r = sys_ioctl(s as i32, TCSETS, &t);
+        check(b"TCSETS ixon", r == 0, r)?;
+        let w = sys_write(m, b"\0a");
+        check(b"write NUL", w == 2, w)?;
+        let mut buf = [0xffu8; 2];
+        let n = read_exact_timed(s, &mut buf, 500);
+        check(b"NUL read", n == 2 && buf == [0, b'a'], n)?;
+        // Output was not stopped by it
+        let w = sys_write(s, b"o");
+        check(b"slave write", w == 1, w)?;
+        let mut o = [0u8; 1];
+        let n = read_exact_timed(m, &mut o, 500);
+        check(b"output flows", n == 1 && o[0] == b'o', n)?;
+
+        // Canonical, ECHONL without ECHO, no IEXTEN: VEOL ends a line
+        // and is not echoed, VEOL2 is an ordinary character
+        set_u32(&mut t, C_LFLAG, (lflag | ICANON | ECHONL) & !ECHO);
+        t[C_CC + VEOL] = b'!';
+        t[C_CC + VEOL2] = b'#';
+        let r = sys_ioctl(s as i32, TCSETS, &t);
+        check(b"TCSETS canon", r == 0, r)?;
+        let w = sys_write(m, b"a#b!");
+        check(b"write line", w == 4, w)?;
+        // One read: one line
+        let mut pfd = PollFd {
+            fd: s as i32,
+            events: POLLIN,
+            revents: 0,
+        };
+        let pr = sys_poll(core::slice::from_mut(&mut pfd), 500);
+        check(b"line ready", pr == 1, pr)?;
+        let mut line = [0u8; 8];
+        let n = sys_read(s, &mut line);
+        check(b"VEOL2 without IEXTEN", n == 4 && &line[..4] == b"a#b!", n)?;
+        let w = sys_write(m, b"\n");
+        check(b"write newline", w == 1, w)?;
+        let mut echo = [0u8; 4];
+        let n = read_exact_timed(m, &mut echo, 200);
+        check(
+            b"ECHONL echoes the newline only",
+            n == 1 && echo[0] == b'\n',
+            n,
+        )?;
+        Ok(())
+    })();
+
+    sys_close(s);
+    sys_close(m);
+    res
 }
 
 fn test_devpts() -> R {
