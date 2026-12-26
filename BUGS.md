@@ -1248,12 +1248,6 @@ layout (file splits and moves), C6 redesign.
   `sys_mknodat` with a larger minor aliases a low one. Linux dev_t has
   20 minor and 12 major bits (new_decode_dev). Store the Linux layout;
   no narrowing casts.
-- **mm: `fault::leaf` runs direct reclaim outside PF_MEMALLOC** (C1).
-  When `pte_alloc` fails, `leaf` (`mm/vma/fault.rs`) loops on
-  `vmscan::try_to_free_pages` with mmap_lock read-held and no
-  `memalloc_scope`, so reclaim can recurse and `rmap_walk` blocks
-  instead of trylocking. Linux returns VM_FAULT_OOM (__handle_mm_fault):
-  return `VmFault::Oom`; reclaim stays in `pgdat::direct_reclaim`.
 - **mm: VMA and mm allocation panics on mmap, munmap and fork** (C1).
   `VmaMap::insert_vma`, `split_vma`, `dup_mm` and `MmRef::new`
   (`mm/mod.rs`) use the `*_nofail` constructors and `AnonVma::link`

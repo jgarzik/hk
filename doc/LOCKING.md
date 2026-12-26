@@ -2905,7 +2905,8 @@ layout in `doc/MEMORY.md`
   a partition's. A page table
   is allocated before the page_table_lock is taken (Linux
   pte_alloc_one), so it may reclaim; a fault whose table still cannot
-  be allocated reclaims again and retries.
+  be allocated is out of memory (`VmFault::Oom`, Linux VM_FAULT_OOM):
+  the allocator's slowpath is the only caller of direct reclaim.
 
 #### Per-inode page cache (Linux i_pages)
 

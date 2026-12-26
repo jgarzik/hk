@@ -340,25 +340,18 @@ fn fault(mm: &Mm, addr: u64, access: Access, major: &mut bool) -> Result<(), VmF
     r
 }
 
-/// The leaf entry for `addr`, allocating missing tables; out of memory,
-/// pages are reclaimed and the allocation tried again while that frees
-/// some, a bounded number of times
+/// The leaf entry for `addr`, allocating missing tables. Out of memory
+/// is `VmFault::Oom` (Linux __handle_mm_fault: VM_FAULT_OOM from
+/// pmd_alloc and pte_alloc): the table's frame came from the page
+/// allocator, whose slowpath already ran direct reclaim under
+/// PF_MEMALLOC (`pgdat::direct_reclaim`), so nothing reclaims here.
 fn leaf<'a>(mm: &Mm, t: PgTables<'a>, addr: u64) -> Result<Pte<'a>, VmFault> {
-    for _ in 0..16 {
-        if let Some(p) = t.pte_alloc(mm, addr) {
-            return Ok(p);
-        }
-        // A huge page mapped there: the access is retried
-        if still_huge(t, addr) {
-            return Err(VmFault::Retry);
-        }
-        if crate::mm::reclaim::vmscan::try_to_free_pages(
-            crate::mm::reclaim::vmscan::SWAP_CLUSTER_MAX,
-            crate::mm::alloc::pgdat::ZoneType::Normal,
-        ) == 0
-        {
-            return Err(VmFault::Oom);
-        }
+    if let Some(p) = t.pte_alloc(mm, addr) {
+        return Ok(p);
+    }
+    // A huge page mapped there: the access is retried
+    if still_huge(t, addr) {
+        return Err(VmFault::Retry);
     }
     Err(VmFault::Oom)
 }
