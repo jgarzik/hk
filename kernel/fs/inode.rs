@@ -12,6 +12,7 @@ use crate::sync::rcu::RcuHead;
 use crate::sync::{Spinlock, SpinlockGuard};
 use crate::util::kalloc::{try_box, try_box_uninit};
 use crate::util::list;
+use crate::util::refcount;
 use ::core::sync::atomic::{AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::RwSem;
@@ -680,8 +681,7 @@ impl InodeRef {
 impl Clone for InodeRef {
     /// ihold: the caller's reference keeps the count above zero
     fn clone(&self) -> Self {
-        let n = self.i_count.fetch_add(1, Ordering::Relaxed);
-        debug_assert!(n >= 1, "inode: ihold of a dead inode");
+        refcount::inc(&self.i_count);
         Self(self.0)
     }
 }
@@ -702,36 +702,6 @@ impl Drop for InodeRef {
     }
 }
 
-/// Put one unless it is the last (Linux atomic_add_unless(c, -1, 1)):
-/// false if the count is one
-fn put_unless_last(c: &AtomicU32) -> bool {
-    let mut n = c.load(Ordering::Relaxed);
-    loop {
-        debug_assert!(n >= 1, "inode: iput of a dead inode");
-        if n == 1 {
-            return false;
-        }
-        // Release: every access through this reference before it goes
-        match c.compare_exchange_weak(n, n - 1, Ordering::Release, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(v) => n = v,
-        }
-    }
-}
-
-/// Take one unless none is left (Linux atomic_add_unless(c, 1, 0))
-fn get_unless_zero(c: &AtomicU32) -> bool {
-    let mut n = c.load(Ordering::Relaxed);
-    while n != 0 {
-        // Acquire: what the holders did before (Linux: a full fence)
-        match c.compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(v) => n = v,
-        }
-    }
-    false
-}
-
 /// Put a reference to the inode at `p` (Linux iput): one that is not
 /// the last only counts down; the last is dropped under `i_lock`, where
 /// a racing [`Inode::igrab`] takes its own, and evicts the inode
@@ -748,12 +718,13 @@ unsafe fn iput(p: NonNull<Inode>) {
         i.state() & (I_FREEING | I_WILL_FREE) == 0,
         "inode: iput of a freed inode"
     );
-    if put_unless_last(&i.i_count) {
+    // Linux atomic_add_unless(&i_count, -1, 1)
+    if refcount::dec_not_one(&i.i_count) {
         return;
     }
     let l = i.i_lock.lock();
-    // AcqRel: every other holder's accesses before the teardown
-    if i.i_count.fetch_sub(1, Ordering::AcqRel) != 1 {
+    // Every other holder's accesses come before the teardown
+    if !refcount::dec_and_test(&i.i_count) {
         return;
     }
     // SAFETY: the count reached zero under `i_lock`, held: the last put
@@ -1190,7 +1161,8 @@ impl Inode {
     /// count above zero is taken lock-free: those bits are set only
     /// once it reached zero, under `i_lock`, which the slow path takes.
     pub fn igrab(&self) -> Option<InodeRef> {
-        if !get_unless_zero(&self.i_count) {
+        // Linux atomic_add_unless(&i_count, 1, 0)
+        if !refcount::inc_not_zero(&self.i_count) {
             let _l = self.i_lock.lock();
             if self.state() & (I_FREEING | I_WILL_FREE) != 0 {
                 return None;

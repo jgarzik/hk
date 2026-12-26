@@ -17,6 +17,7 @@ extern crate alloc as alloc_crate;
 
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
 use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
+use crate::util::refcount;
 use alloc_crate::sync::{Arc, Weak};
 use alloc_crate::vec::Vec;
 use core::sync::atomic::{
@@ -1386,7 +1387,7 @@ impl core::ops::Deref for MmRef {
 impl Clone for MmRef {
     /// mmget: another user of a live address space
     fn clone(&self) -> Self {
-        self.0.users.fetch_add(1, Ordering::Relaxed);
+        refcount::inc(&self.0.users);
         MmRef(self.0.clone())
     }
 }
@@ -1395,7 +1396,7 @@ impl Drop for MmRef {
     /// mmput: the last user tears the address space down. Never drop a
     /// user reference under a spinlock: teardown drops file references.
     fn drop(&mut self) {
-        if self.0.users.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if refcount::dec_and_test(&self.0.users) {
             // Its AIO contexts first: their I/O ends before the memory
             // goes (Linux __mmput: exit_aio, then exit_mmap)
             crate::io::aio::exit_aio(&self.0.ioctx);
@@ -1413,17 +1414,7 @@ impl Drop for MmRef {
 /// mmget_not_zero: a user reference, unless the address space is
 /// already being torn down
 pub fn mmget_not_zero(mm: &Arc<Mm>) -> Option<MmRef> {
-    let mut n = mm.users.load(Ordering::Relaxed);
-    while n != 0 {
-        match mm
-            .users
-            .compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed)
-        {
-            Ok(_) => return Some(MmRef(mm.clone())),
-            Err(v) => n = v,
-        }
-    }
-    None
+    refcount::inc_not_zero(&mm.users).then(|| MmRef(mm.clone()))
 }
 
 /// The current task's address space, lock-free (`None` for kernel threads).

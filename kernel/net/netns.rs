@@ -29,6 +29,7 @@ use crate::net::inet::port::PortRange;
 use crate::net::netlink::NlNet;
 use crate::util::error::KernelError;
 use crate::util::rculist::RcuList;
+use crate::util::refcount;
 
 /// A network namespace (Linux struct net)
 ///
@@ -202,7 +203,7 @@ impl core::ops::Deref for NetRef {
 impl Clone for NetRef {
     /// Linux `get_net`: the holder keeps one already
     fn clone(&self) -> Self {
-        self.count.fetch_add(1, Ordering::Relaxed);
+        refcount::inc(&self.count);
         Self(Some(Arc::clone(self.passive())))
     }
 }
@@ -211,7 +212,7 @@ impl Drop for NetRef {
     /// Linux `put_net`: the last one queues teardown
     fn drop(&mut self) {
         let Some(a) = self.0.take() else { return };
-        if a.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if refcount::dec_and_test(&a.count) {
             put_net_last(a);
         }
     }
@@ -414,19 +415,7 @@ impl NetNamespace {
     /// `maybe_get_net`: `refcount_inc_not_zero` on `net->ns.count`), for a
     /// walker that reached it through a passive one
     pub fn maybe_get(self: &Arc<Self>) -> Option<NetRef> {
-        let mut n = self.count.load(Ordering::Relaxed);
-        loop {
-            if n == 0 {
-                return None;
-            }
-            match self
-                .count
-                .compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed)
-            {
-                Ok(_) => return Some(NetRef(Some(Arc::clone(self)))),
-                Err(cur) => n = cur,
-            }
-        }
+        refcount::inc_not_zero(&self.count).then(|| NetRef(Some(Arc::clone(self))))
     }
 
     // Device management

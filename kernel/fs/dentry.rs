@@ -21,13 +21,14 @@ use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{
-    AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed, fence,
+    AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed,
 };
 
 use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::hash::GOLDEN_RATIO_64;
 use crate::util::hlist_bl::BlHead;
 use crate::util::list::{Link, List, OwnedList, Owner};
+use crate::util::refcount;
 
 use super::inode::{Inode, InodeRef};
 use super::mount::{MOUNT_LOCK, Mount, MountRef};
@@ -1526,26 +1527,14 @@ impl DentryRef {
     /// lockref_get_not_dead): for a dentry found with no reference held,
     /// under an RCU read guard that keeps its memory
     pub fn try_get(d: &Dentry) -> Option<Self> {
-        let mut n = d.d_count.load(Ordering::Relaxed);
-        loop {
-            if n == 0 {
-                return None;
-            }
-            match d
-                .d_count
-                .compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed)
-            {
-                Ok(_) => return Some(Self(NonNull::from(d))),
-                Err(v) => n = v,
-            }
-        }
+        refcount::inc_not_zero(&d.d_count).then(|| Self(NonNull::from(d)))
     }
 }
 
 impl Clone for DentryRef {
     /// dget: the caller's reference keeps the count above zero
     fn clone(&self) -> Self {
-        self.d_count.fetch_add(1, Ordering::Relaxed);
+        refcount::inc(&self.d_count);
         Self(self.0)
     }
 }
@@ -1579,11 +1568,10 @@ impl Drop for DentryRef {
             // SAFETY: a reference held (the caller's, or the parent's
             // that the kill below handed over) keeps it live
             let r = unsafe { d.as_ref() };
-            if r.d_count.fetch_sub(1, Ordering::Release) != 1 {
+            // Every access through other references comes before the kill
+            if !refcount::dec_and_test(&r.d_count) {
                 return;
             }
-            // Every access through other references before the kill
-            fence(Ordering::Acquire);
             // SAFETY: the count reached zero: no reference is left and
             // none can be taken (`try_get` refuses), so this is its one
             // kill
@@ -1638,7 +1626,7 @@ unsafe impl RefPtr for DentryRef {
     #[inline]
     unsafe fn clone_raw(p: *const Dentry) -> Self {
         // SAFETY: the caller's reference keeps it live and counted
-        unsafe { &*p }.d_count.fetch_add(1, Ordering::Relaxed);
+        refcount::inc(&unsafe { &*p }.d_count);
         // SAFETY: the reference just taken, never null
         Self(unsafe { NonNull::new_unchecked(p.cast_mut()) })
     }

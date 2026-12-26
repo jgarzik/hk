@@ -21,6 +21,7 @@ use super::chardev::{DevId, major};
 use super::dentry::DentryRef;
 use super::inode::{Inode, InodeId};
 use crate::util::kalloc::try_arc;
+use crate::util::refcount;
 
 /// Superblock operations trait - filesystem-specific behavior
 pub trait SuperOps: Send + Sync {
@@ -556,12 +557,7 @@ impl SbActive {
     /// Another active reference to `sb` unless its last one went (Linux
     /// atomic_inc_not_zero(&sb->s_active))
     pub fn try_get(sb: &Arc<SuperBlock>) -> Option<Self> {
-        sb.s_active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                (v != 0).then(|| v + 1)
-            })
-            .ok()
-            .map(|_| Self(sb.clone()))
+        refcount::inc_not_zero(&sb.s_active).then(|| Self(sb.clone()))
     }
 
     /// Take s_umount for writing, this active reference kept (Linux
@@ -599,7 +595,7 @@ impl Clone for SbActive {
     /// Another active reference, one being held (Linux
     /// atomic_inc(&sb->s_active): clone_mnt, a get_tree_single reuse)
     fn clone(&self) -> Self {
-        self.0.s_active.fetch_add(1, Ordering::Relaxed);
+        refcount::inc(&self.0.s_active);
         Self(self.0.clone())
     }
 }
@@ -618,13 +614,7 @@ impl Drop for SbActive {
     fn drop(&mut self) {
         let sb = &self.0;
         // atomic_add_unless(&s_active, -1, 1)
-        let more = sb
-            .s_active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                (v > 1).then(|| v - 1)
-            })
-            .is_ok();
-        if more {
+        if refcount::dec_not_one(&sb.s_active) {
             return;
         }
         // The shutdown sleeps (s_umount, writeback, the device's
@@ -639,7 +629,7 @@ impl Drop for SbActive {
 /// deactivate_locked_super): the last one shuts the filesystem down;
 /// the lock is released either way
 fn deactivate_locked_super(sb: &SuperBlock, g: sync::RwSemWriteGuard<'_, ()>) {
-    if sb.s_active.fetch_sub(1, Ordering::AcqRel) != 1 {
+    if !refcount::dec_and_test(&sb.s_active) {
         return;
     }
     (sb.fs_type.kill_sb)(sb, g);
@@ -897,12 +887,7 @@ pub(crate) fn super_trylock_shared(sb: &SuperBlock) -> Option<sync::RwSemReadGua
 /// (the device it releases), and None returned
 fn grab_super(sb: Arc<SuperBlock>) -> Option<SbLocked> {
     let got = super_lock_excl(&sb).is_some_and(|g| {
-        let got = sb
-            .s_active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                (v != 0).then(|| v + 1)
-            })
-            .is_ok();
+        let got = refcount::inc_not_zero(&sb.s_active);
         if got {
             g.leak();
         }

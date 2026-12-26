@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use crate::sync::Spinlock;
 use ::core::mem::ManuallyDrop;
-use ::core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use ::core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync;
 
@@ -24,6 +24,7 @@ use crate::sync::IrqSpinlock;
 use crate::task::task_work::{CallbackHead, CbAdapter, Twa, task_work_add};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::util::list::List;
+use crate::util::refcount;
 
 /// Largest kernel buffer a pseudo-file write (sysctl, cgroup attribute)
 /// copies in for one store
@@ -1462,23 +1463,8 @@ impl FileRef {
         let c = unsafe { f_count(p) };
         // INVARIANT: a count taken from a nonzero one: a file lives there
         // SAFETY: a file's address, not null
-        Self::inc_not_zero(c)
+        refcount::inc_not_zero(c)
             .then(|| FileRef(unsafe { core::ptr::NonNull::new_unchecked(p.cast_mut()) }))
-    }
-
-    /// One more count on `f`, unless it is 0: the last reference went,
-    /// or no file is there (Linux file_ref_get)
-    fn inc_not_zero(f: &AtomicUsize) -> bool {
-        let mut n = f.load(Ordering::Relaxed);
-        loop {
-            if n == 0 {
-                return false;
-            }
-            match f.compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) => return true,
-                Err(v) => n = v,
-            }
-        }
     }
 
     /// Its count
@@ -1502,11 +1488,10 @@ impl FileRef {
     /// it was the last
     fn put(self) -> Option<Last> {
         let me = ManuallyDrop::new(self);
-        if me.count().fetch_sub(1, Ordering::Release) != 1 {
+        // Every other holder's use comes before the release
+        if !refcount::dec_and_test(me.count()) {
             return None;
         }
-        // Every other holder's use comes before the release
-        fence(Ordering::Acquire);
         // INVARIANT: the last count went: no reference is left, and a
         // reader's `try_get` fails from now on
         Some(Last(me.0))
@@ -1570,7 +1555,7 @@ unsafe impl crate::util::rcuslots::RcuRef for FileRef {
 impl Clone for FileRef {
     /// Another reference (Linux get_file)
     fn clone(&self) -> Self {
-        self.count().fetch_add(1, Ordering::Relaxed);
+        refcount::inc(self.count());
         // INVARIANT: one more count of a live file
         FileRef(self.0)
     }

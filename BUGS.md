@@ -1600,12 +1600,6 @@ layout (file splits and moves), C6 redesign.
   (`input/uinput.rs`) and `VtEventRing` (`tty/vt/switch.rs`) are
   hand-rolled. Make `Kfifo` generic over `T: Copy`, as Linux kfifo, and
   replace them; `ClientRing` (`input/evdev.rs`) mirrors Linux and stays.
-- **tree-wide: increment-unless-zero loop is written per refcount**
-  (C3). `FileRef::inc_not_zero` (`fs/file.rs`), `get_unless_zero`
-  (`fs/inode.rs`) and `mmget_not_zero` (`mm/mod.rs`) are the same
-  `compare_exchange_weak` loop; none checks overflow. Linux:
-  refcount_inc_not_zero. Add `util/refcount.rs` (`inc_not_zero`,
-  `dec_and_test`, overflow debug-asserted).
 - **tree-wide: NUL-terminated buffer helpers are written per file**
   (C3). `copy_cstr` (`net/ethtool/ioctl.rs`), `copy_str` (`ns/uts.rs`),
   `copy_str_out` (`module/drv_exports/mod.rs`), `cstr_from_array`
