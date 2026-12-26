@@ -1772,15 +1772,6 @@ layout (file splits and moves), C6 redesign.
   `kstack_top` is 0 (`doc/UNSAFE.md` rule 4). Keep `Task::boot` to the
   static and an `Arc`-returning test helper; assert in `current_pt_regs`
   (`PF_KTHREAD` or `kstack_top`).
-- **signal: init's signal protection ignores ptrace** (C1). `drops`
-  (`signal/send.rs`) applies `init_ignores` to a traced task too, so a
-  traced init's SIG_DFL signals never reach the tracer and
-  PTRACE_ATTACH's SIGSTOP to init is dropped: the attach never stops.
-  Linux sig_ignored returns false for a traced task (SIGKILL apart)
-  before sig_task_ignored. `send_task_in` clears SIGNAL_UNKILLABLE for a
-  forced signal with no ptrace test (Linux force_sig_info_to_task:
-  `!t->ptrace` or the exit variant). Skip `init_ignores` for a traced
-  target; test ptrace before `clear_unkillable`.
 - **sync: the safe `WaitQueue` link API has unchecked preconditions**
   (C1). `add_wait_queue` and `prepare_to_wait` (`sync/waitqueue.rs`)
   keep a raw queue pointer in the entry, which `WaitEntry::drop`

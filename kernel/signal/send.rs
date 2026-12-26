@@ -354,9 +354,11 @@ pub(super) fn send_task_in(
     // A forced signal whose action is SIG_DFL (a blocked or ignored one
     // was reset by the caller) lifts a namespace init's protection
     // (Linux force_sig_info_to_task: SIGNAL_UNKILLABLE cleared); one
-    // init handles leaves it protected
+    // init handles leaves it protected, and so does any to a traced
+    // init (debugging does not leave init killable)
     let dfl = || action(&g, sig).is_default();
     if force
+        && !tg.traced
         && let Some(s) = tg.signal.as_ref()
         && s.unkillable()
         && dfl()
@@ -528,7 +530,10 @@ fn drops(g: &SigGuard<'_>, t: &crate::task::Task, state: &TaskSignalState, to: &
     if to.ty == PidType::Pid && t.has_flag(crate::task::pf::EXITING) {
         return true;
     }
-    if sig_ignored(state, g, sig, to.traced) || (to.init && init_ignores(state, g, sig)) {
+    // A tracer sees every signal but SIGKILL, an init's too (Linux
+    // sig_ignored: t->ptrace before sig_task_ignored)
+    let shown = to.traced && sig != SIGKILL;
+    if sig_ignored(state, g, sig, to.traced) || (to.init && !shown && init_ignores(state, g, sig)) {
         return true;
     }
     match to.ty {
@@ -799,11 +804,6 @@ pub fn kill_own_pgrp(
     pgrp_send(&table, pg, sig, info, &check, &mut gone)
 }
 
-/// [`kill_pgrp_info`]'s walk of group `pg`, under the caller's TASKLIST
-/// read hold; flushed entries go to `gone`
-fn pgrp_send(
-    table: &crate::task::tasklist::GlobalTaskTable,
-    pg: &crate::task::pid::Pid,
 /// `sig` from the kernel to each process of group `pg`, by a caller
 /// that holds TASKLIST (`table`; Linux __kill_pgrp_info(sig,
 /// SEND_SIG_PRIV, pgrp) under tasklist_lock); flushed entries go to
@@ -824,6 +824,11 @@ pub fn kill_pgrp_in(
     );
 }
 
+/// [`kill_pgrp_info`]'s walk of group `pg`, under the caller's TASKLIST
+/// read hold; flushed entries go to `gone`
+fn pgrp_send(
+    table: &crate::task::tasklist::GlobalTaskTable,
+    pg: &crate::task::pid::Pid,
     sig: KillSig,
     info: SendInfo,
     check: &impl Fn(&Task, Option<Signal>) -> KernelResult<()>,
