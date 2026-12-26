@@ -278,20 +278,22 @@ impl Pgdat {
     /// progress): one more attempt above the high watermark, which a
     /// kill that ran meanwhile satisfies; then the OOM killer, unless
     /// it would not help (an order above [`COSTLY_ORDER`], a
-    /// ZONE_DMA32-only allocation: no progress). A kill, or one under
-    /// way, is progress: the caller goes round again after a tick, in
-    /// which the victim gets the CPU (Linux sleeps that tick in
-    /// should_reclaim_retry). `Gfp::NOFAIL` always makes progress, and
-    /// once the killer has had its say gets one attempt at the whole
-    /// reserve ("Help non-failing allocations by giving them access to
-    /// memory reserves"). A victim that cannot die (it waits for a
-    /// lock this caller holds, say) does not hold the caller for ever:
+    /// ZONE_DMA32-only allocation: no progress). It kills, finds a kill
+    /// under way, or ends the system (nothing to kill): progress. For
+    /// `Gfp::NOFAIL` one attempt at the whole reserve follows, still
+    /// under the lock ("Help non-failing allocations by giving them
+    /// access to memory reserves"), so that no other allocator kills
+    /// again for what this one is about to take. Only with the lock
+    /// released does the caller sleep its tick, in which the victim
+    /// gets the CPU (Linux sleeps it in should_reclaim_retry), and go
+    /// round again. A victim that cannot die (it waits for a lock this
+    /// caller holds, say) does not hold the caller for ever:
     /// `oom_reaper` takes its memory, or gives up on it, and the next
     /// round finds memory or the next victim.
     fn may_oom(&self, order: u32, gfp: Gfp) -> MayOom {
-        use crate::mm::reclaim::oom_kill::{OomResult, OomScope, oom_trylock, out_of_memory};
+        use crate::mm::reclaim::oom_kill::{OomScope, oom_trylock, out_of_memory};
         use crate::task::sched::{get_ticks, sleep_current_until};
-        let Some(lock) = oom_trylock() else {
+        let Some(held) = oom_trylock() else {
             sleep_current_until(get_ticks() + 1);
             return MayOom::Progress;
         };
@@ -303,13 +305,14 @@ impl Pgdat {
         if order > COSTLY_ORDER || gfp.zone_type() != ZoneType::Normal {
             return MayOom::NoProgress;
         }
-        let nofail = gfp.contains(Gfp::NOFAIL);
-        if out_of_memory(lock, OomScope::System) == OomResult::NoVictim && !nofail {
-            return MayOom::NoProgress;
-        }
-        if nofail && let Some(p) = self.rmqueue_above(order, gfp, |_| None) {
+        // "Exhausted what can be done so it's blame time"
+        out_of_memory(&held, OomScope::System);
+        if gfp.contains(Gfp::NOFAIL)
+            && let Some(p) = self.rmqueue_above(order, gfp, |_| None)
+        {
             return MayOom::Page(p);
         }
+        drop(held);
         sleep_current_until(get_ticks() + 1);
         MayOom::Progress
     }

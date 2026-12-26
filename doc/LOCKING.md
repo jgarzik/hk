@@ -2648,7 +2648,11 @@ pub struct Zone {
   sleeping locks the allocating caller holds: it takes `OOM_LOCK` with
   `oom_trylock` only (a holder is making progress for it: it sleeps a
   tick and goes round again), and no sleeping lock is taken under
-  `OOM_LOCK`, so the lock is last among sleeping locks. A memcg OOM
+  `OOM_LOCK`, so the lock is last among sleeping locks. It is held
+  over the attempt above the high watermark, the kill
+  (`out_of_memory` borrows it) and a `Gfp::NOFAIL` allocation's
+  attempt at the whole reserve, and released before its holder sleeps
+  or yields for the victim's sake: nobody waits holding it. A memcg OOM
   (`oom_lock`, from a charge or from `pagefault_out_of_memory` after
   the fault released `mmap_lock`) sleeps for it. The page fault itself
   runs no system OOM killer. An allocation goes round (a tick of

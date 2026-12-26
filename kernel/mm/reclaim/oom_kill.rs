@@ -25,7 +25,9 @@
 //! - `OOM_LOCK` (`sync::Mutex<()>`) serializes OOM selection and kill across
 //!   system and memcg OOMs. The page allocator takes it with a trylock
 //!   (`oom_trylock`, Linux `__alloc_pages_may_oom`), whatever sleeping
-//!   locks its caller holds; a memcg OOM sleeps for it (`oom_lock`).
+//!   locks its caller holds, and keeps it over the kill and the
+//!   attempts on either side of it; a memcg OOM sleeps for it
+//!   (`oom_lock`). Nobody sleeps or yields holding it.
 //! - Victim scoring reads only lock-free atomic counters on `Mm` and
 //!   `SignalStruct.oom_score_adj`, NEVER taking any task's `mmap_lock` (so
 //!   calling `out_of_memory` from a memcg charge under the caller's
@@ -57,7 +59,8 @@ pub const OOM_SCORE_ADJ_MAX: i16 = 1000;
 /// Global OOM serialization mutex (Linux `oom_lock`)
 static OOM_LOCK: Mutex<()> = Mutex::new(());
 
-/// The OOM lock, held: what [`out_of_memory`] runs under
+/// The OOM lock, held: what [`out_of_memory`] runs under. Dropped
+/// before its holder sleeps or yields for the victim's sake.
 pub struct OomLock {
     _held: crate::sync::MutexGuard<'static, ()>,
 }
@@ -667,8 +670,8 @@ pub enum OomResult {
 }
 
 /// Invoke the OOM killer for `scope` (Linux `out_of_memory`, in its
-/// order), under the OOM lock, which is released before the victim is
-/// given the CPU:
+/// order), under the OOM lock, which the caller holds, and gives up
+/// before it lets the victim have the CPU:
 /// - a caller that is itself exiting is the victim: marked, so that it
 ///   gets the reserves and exits, and nobody is killed;
 /// - a system-wide OOM for an allocation that may not do I/O
@@ -678,7 +681,7 @@ pub enum OomResult {
 /// - only then, system-wide with nothing to kill, is it the end (Linux:
 ///   "System is deadlocked on memory").
 #[cfg(not(test))]
-pub fn out_of_memory(guard: OomLock, scope: OomScope) -> OomResult {
+pub fn out_of_memory(_held: &OomLock, scope: OomScope) -> OomResult {
     let me = crate::task::current::current();
     if let Some(mm) = task_will_free_mem(&me) {
         queue_oom_reaper(&me, &mm);
@@ -690,35 +693,24 @@ pub fn out_of_memory(guard: OomLock, scope: OomScope) -> OomResult {
     }
 
     // Under PF_MEMALLOC, so the kill's signal queue entry and log
-    // record use the emergency reserves and never re-enter direct
-    // reclaim while holding OOM_LOCK (choosing allocates nothing)
-    let (res, should_yield) = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
+    // record have the reserves and never re-enter direct reclaim while
+    // holding OOM_LOCK (choosing allocates nothing)
+    let res = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
         match select_bad_process(&scope) {
-            SelectResult::InProgress => (OomResult::InProgress, true),
-            SelectResult::Victim(task) => {
-                let killed_self = task.pid == crate::task::current::current().pid;
-                if oom_kill_process(&task, &scope) {
-                    (OomResult::Killed, !killed_self)
-                } else {
-                    (OomResult::InProgress, true)
-                }
-            }
-            SelectResult::None => (OomResult::NoVictim, false),
+            SelectResult::InProgress => OomResult::InProgress,
+            SelectResult::Victim(task) if oom_kill_process(&task, &scope) => OomResult::Killed,
+            SelectResult::Victim(_) => OomResult::InProgress,
+            SelectResult::None => OomResult::NoVictim,
         }
     });
-    drop(guard);
     if res == OomResult::NoVictim && matches!(scope, OomScope::System) {
         panic!("Out of memory and no killable processes: system is deadlocked on memory");
-    }
-    if should_yield {
-        // Give the killed/dying victim a scheduling slice to tear down its mm
-        crate::task::sched::yield_now();
     }
     res
 }
 
 #[cfg(test)]
-pub fn out_of_memory(_guard: OomLock, _scope: OomScope) -> OomResult {
+pub fn out_of_memory(_held: &OomLock, _scope: OomScope) -> OomResult {
     OomResult::NoVictim
 }
 

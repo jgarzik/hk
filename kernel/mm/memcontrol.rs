@@ -743,13 +743,7 @@ fn try_charge_current_inner(
         && let Some(oom_cg) = over.cgroup.get().and_then(Weak::upgrade)
     {
         let limit_pages = (over.max() / PAGE_SIZE).max(1);
-        match crate::mm::reclaim::oom_kill::out_of_memory(
-            crate::mm::reclaim::oom_kill::oom_lock(),
-            crate::mm::reclaim::oom_kill::OomScope::Memcg {
-                cgroup: oom_cg,
-                limit_pages,
-            },
-        ) {
+        match mem_cgroup_out_of_memory(oom_cg, limit_pages) {
             crate::mm::reclaim::oom_kill::OomResult::Killed => {
                 over.events_oom.fetch_add(1, Ordering::Relaxed);
                 over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
@@ -787,6 +781,25 @@ fn try_charge_current_inner(
     Err(KernelError::OutOfMemory)
 }
 
+/// The OOM killer for `cgroup`'s subtree, limited to `limit_pages`
+/// (Linux mem_cgroup_out_of_memory): under the OOM lock, slept for
+/// and released before the caller waits for the victim
+#[cfg(not(test))]
+fn mem_cgroup_out_of_memory(
+    cgroup: Arc<Cgroup>,
+    limit_pages: u64,
+) -> crate::mm::reclaim::oom_kill::OomResult {
+    use crate::mm::reclaim::oom_kill::{OomScope, oom_lock, out_of_memory};
+    let held = oom_lock();
+    out_of_memory(
+        &held,
+        OomScope::Memcg {
+            cgroup,
+            limit_pages,
+        },
+    )
+}
+
 /// Complete a deferred page-fault memcg OOM after `mmap_lock` has been
 /// dropped (Linux `mem_cgroup_oom_synchronize`). Returns `true` if the
 /// fault should retry (a victim was killed, an OOM is in progress, or
@@ -821,13 +834,7 @@ pub fn oom_synchronize() -> bool {
         return false;
     };
     let limit_pages = (over.max() / PAGE_SIZE).max(1);
-    match crate::mm::reclaim::oom_kill::out_of_memory(
-        crate::mm::reclaim::oom_kill::oom_lock(),
-        crate::mm::reclaim::oom_kill::OomScope::Memcg {
-            cgroup: oom_cg,
-            limit_pages,
-        },
-    ) {
+    match mem_cgroup_out_of_memory(oom_cg, limit_pages) {
         crate::mm::reclaim::oom_kill::OomResult::Killed => {
             over.events_oom.fetch_add(1, Ordering::Relaxed);
             over.events_oom_kill.fetch_add(1, Ordering::Relaxed);

@@ -1615,13 +1615,6 @@ layout (file splits and moves), C6 redesign.
   KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
   know; Linux lookup_user_key answers EINVAL for those (only
   keyctl_read_key turns every lookup error into ENOKEY).
-- **mm: the OOM killer's NOFAIL attempt runs unlocked** (C1).
-  `Pgdat::may_oom` hands the OOM lock to `oom_kill::out_of_memory`,
-  which releases it and yields before it returns; the `Gfp::NOFAIL`
-  attempt at the whole reserve comes after, beside other allocators'
-  kills. Linux __alloc_pages_may_oom makes that attempt under
-  oom_lock. `out_of_memory` borrows the lock; the caller releases it
-  and only then gives up the CPU.
 - **mm: vmalloc drains interrupt-freed areas once** (C1).
   `vmalloc::alloc` calls `drain_deferred` before its `Gfp::NOFAIL`
   loop, not in it: areas an interrupt handler frees meanwhile (`free`,
