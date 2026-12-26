@@ -1699,8 +1699,11 @@ impl Task {
     }
 
     /// The boot task (Linux init_task): current on every CPU until its
-    /// first switch, root, never in the task table
-    pub const fn boot(kstack_top: u64) -> Self {
+    /// first switch, root, never in the task table. Private to the task
+    /// code: the one `Task` outside an `Arc` is the static
+    /// `INIT_TASK`, which [`tasklist::task_ref`] relies on (a host test
+    /// that wants another puts it in an `Arc`).
+    const fn boot(kstack_top: u64) -> Self {
         task_literal! {
             tid: 0,
             pid: 0,
@@ -2417,7 +2420,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "set_cred while credentials are borrowed")]
     fn set_cred_panics_while_borrowed() {
-        let task = Task::boot(0);
+        let task = Arc::new(Task::boot(0));
         task.cred_borrows.fetch_add(1, Ordering::Acquire);
         let new = Arc::new(Cred::new(Uid::new(1000), Gid::new(1000)));
         // SAFETY: host unit test verifying the borrow-count guard panics

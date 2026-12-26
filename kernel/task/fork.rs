@@ -1668,7 +1668,7 @@ mod tests {
 
     #[test]
     fn task_boot_and_alloc_share_single_initializer_defaults() {
-        let boot = Task::boot(0xdead_0000);
+        let boot = Arc::new(Task::boot(0xdead_0000));
         let alloc = make_test_task(Arc::new(Cred::root()), b"worker");
 
         assert_eq!(boot.kstack_top, 0xdead_0000);

@@ -55,11 +55,13 @@ crate::adapter!(TasksAdapter, Task, tasks_link);
 crate::hadapter!(pub PgrpLink, Task, pgrp_link);
 crate::hadapter!(pub SessionLink, Task, session_link);
 
-/// A new reference to a task that lives in an `Arc` (every task but the
-/// boot task does: the table and run queues hold `TaskRef`s); one
-/// reached under RCU through a pid or a parent link still has the
-/// list's reference, dropped a grace period after it is unlisted
-/// (Linux get_task_struct under rcu_read_lock)
+/// A new reference to a task that lives in an `Arc`: every task but the
+/// boot task does. A `Task` is made only by `Task::alloc`, which
+/// returns it in its `Arc`, and by `Task::boot`, private to the task
+/// code, for the static `INIT_TASK`; it is neither `Clone` nor moved
+/// out of its `Arc`. One reached under RCU through a pid or a parent
+/// link still has the list's reference, dropped a grace period after
+/// it is unlisted (Linux get_task_struct under rcu_read_lock)
 pub fn task_ref(t: &Task) -> TaskRef {
     let p = core::ptr::from_ref::<Task>(t);
     // The static boot task is in no Arc: one pointer compare keeps this
@@ -68,7 +70,8 @@ pub fn task_ref(t: &Task) -> TaskRef {
         !core::ptr::eq(p, &raw const INIT_TASK),
         "task_ref of the boot task"
     );
-    // SAFETY: `t` is the data of a live `Arc<Task>` (see above)
+    // SAFETY: `t` is the data of a live `Arc<Task>` (how a `Task` is
+    // made: see above)
     unsafe {
         Arc::increment_strong_count(p);
         Arc::from_raw(p)

@@ -296,14 +296,22 @@ pub fn task_pt_regs(t: &Task) -> *mut <CurrentArch as crate::arch::Arch>::TrapFr
     (t.kstack_top - size) as *mut _
 }
 
-/// The current task's user registers (Linux current_pt_regs); only for a
-/// task that entered from user mode (not kernel threads). `'static`: the
-/// kernel stack outlives every use by the task itself, and `&UserFrame`
-/// is `!Send`, so it never leaves the task.
+/// The current task's user registers (Linux current_pt_regs). `'static`:
+/// the kernel stack outlives every use by the task itself, and
+/// `&UserFrame` is `!Send`, so it never leaves the task.
+///
+/// Panics for a kernel thread: it has no entry frame (the top of its
+/// stack is live stack, and the boot task has no stack top at all).
 pub fn current_pt_regs() -> &'static crate::arch::UserFrame {
-    // SAFETY: the running task's own frame, on its own kernel stack;
-    // only the task and a tracer (while it is stopped) access it
-    unsafe { crate::arch::UserFrame::from_ptr(task_pt_regs(&current())) }
+    let me = current();
+    assert!(
+        matches!(me.kind, super::TaskKind::UserProcess) && me.kstack_top != 0,
+        "current_pt_regs of a kernel thread"
+    );
+    // SAFETY: the running task's own frame, on its own kernel stack: a
+    // user task's stack is entered at that frame (checked above); only
+    // the task and a tracer (while it is stopped) access it
+    unsafe { crate::arch::UserFrame::from_ptr(task_pt_regs(&me)) }
 }
 
 /// Get the current task's process ID

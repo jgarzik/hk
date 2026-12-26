@@ -1718,15 +1718,6 @@ layout (file splits and moves), C6 redesign.
   is a safe trait whose results unsafe code trusts (`doc/UNSAFE.md` rule
   4; `heap::kfree` above them is an `unsafe fn`). Make the fns
   `unsafe fn` with `# Safety` and the trait an `unsafe trait`.
-- **task: `task_ref` and `current_pt_regs` assume how the `Task` was
-  made** (C1). `task_ref` (`task/tasklist.rs`) takes an `Arc` count on
-  any `&Task` but `INIT_TASK`, yet `Task::boot` (`task/mod.rs`) is a pub
-  const fn and tests build tasks on the stack. `current_pt_regs`
-  (`task/current.rs`) is safe and returns a `&'static UserFrame` below
-  `kstack_top`: live stack for a kernel thread, and `INIT_TASK`'s
-  `kstack_top` is 0 (`doc/UNSAFE.md` rule 4). Keep `Task::boot` to the
-  static and an `Arc`-returning test helper; assert in `current_pt_regs`
-  (`PF_KTHREAD` or `kstack_top`).
 - **sync: the safe `WaitQueue` link API has unchecked preconditions**
   (C1). `add_wait_queue` and `prepare_to_wait` (`sync/waitqueue.rs`)
   keep a raw queue pointer in the entry, which `WaitEntry::drop`
