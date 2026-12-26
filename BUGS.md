@@ -1622,17 +1622,6 @@ layout (file splits and moves), C6 redesign.
   adapter the raw projection `util::list::Adapter::link_ptr` has, have
   each unlink return the stored pointer, and queue the pointer the run
   queue's reference came from.
-- **mm: a memcg OOM does not look again under the OOM lock** (C1).
-  `memcontrol::mem_cgroup_out_of_memory` sleeps for `OOM_LOCK`
-  uninterruptibly and runs the killer as soon as it has it. Linux
-  mem_cgroup_out_of_memory takes oom_lock killable (a caller with a
-  fatal signal goes back) and, holding it, kills nobody when
-  mem_cgroup_margin shows room again ("check again after holding
-  oom_lock"): of two tasks charging one cgroup at its limit, the
-  second finds the first one's victim gone and its memory free. Here
-  it kills another process. Take the lock killable and recheck the
-  margin under it.
-
 ### C3 shared helpers
 - **boot_tester: page size is redefined per suite** (C3). The
   `user/boot_tester` suites each define `PAGE`; give `helpers` one.

@@ -2653,8 +2653,10 @@ pub struct Zone {
   (`out_of_memory` borrows it) and a `Gfp::NOFAIL` allocation's
   attempt at the whole reserve, and released before its holder sleeps
   or yields for the victim's sake: nobody waits holding it. A memcg OOM
-  (`oom_lock`, from a charge or from `pagefault_out_of_memory` after
-  the fault released `mmap_lock`) sleeps for it. The page fault itself
+  (`oom_lock_killable`, from a charge or from `pagefault_out_of_memory`
+  after the fault released `mmap_lock`) sleeps killably for it and
+  rechecks `MemoryState::margin` under it before invoking
+  `out_of_memory`. The page fault itself
   runs no system OOM killer. An allocation goes round (a tick of
   sleep each time) while a victim is on its way out; a victim that
   cannot run does not hold it for ever, because of the reaper below.

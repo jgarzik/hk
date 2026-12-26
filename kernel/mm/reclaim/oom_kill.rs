@@ -29,8 +29,8 @@
 //!   system and memcg OOMs. The page allocator takes it with a trylock
 //!   (`oom_trylock`, Linux `__alloc_pages_may_oom`), whatever sleeping
 //!   locks its caller holds, and keeps it over the kill and the
-//!   attempts on either side of it; a memcg OOM sleeps for it
-//!   (`oom_lock`). Nobody sleeps or yields holding it.
+//!   attempts on either side of it; a memcg OOM sleeps killably for it
+//!   (`oom_lock_killable`). Nobody sleeps or yields holding it.
 //! - Victim scoring reads only lock-free atomic counters on `Mm` and
 //!   `SignalStruct.oom_score_adj`, NEVER taking any task's `mmap_lock` (so
 //!   calling `out_of_memory` from a memcg charge under the caller's
@@ -68,12 +68,10 @@ pub struct OomLock {
     _held: crate::sync::MutexGuard<'static, ()>,
 }
 
-/// Take the OOM lock, sleeping for it (a memcg OOM; Linux
-/// mem_cgroup_out_of_memory)
-pub fn oom_lock() -> OomLock {
-    OomLock {
-        _held: OOM_LOCK.lock(),
-    }
+/// Take the OOM lock, sleeping killably for it (a memcg OOM; Linux
+/// mem_cgroup_out_of_memory's mutex_lock_killable)
+pub fn oom_lock_killable() -> Result<OomLock, crate::util::error::KernelError> {
+    OOM_LOCK.lock_killable().map(|g| OomLock { _held: g })
 }
 
 /// Take the OOM lock if it is free (the page allocator; Linux

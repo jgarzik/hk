@@ -367,6 +367,11 @@ impl MemoryState {
         self.current.load(Ordering::Relaxed).max(0) as u64
     }
 
+    /// Headroom below `memory.max` in bytes (Linux `mem_cgroup_margin`)
+    pub fn margin(&self) -> u64 {
+        self.max().saturating_sub(self.current())
+    }
+
     fn kind_counter(&self, kind: ChargeKind) -> &AtomicI64 {
         &self.kinds[kind as usize]
     }
@@ -743,8 +748,8 @@ fn try_charge_current_inner(
         && let Some(oom_cg) = over.cgroup.get().and_then(Weak::upgrade)
     {
         let limit_pages = (over.max() / PAGE_SIZE).max(1);
-        match mem_cgroup_out_of_memory(oom_cg, limit_pages) {
-            crate::mm::reclaim::oom_kill::OomResult::Killed => {
+        match mem_cgroup_out_of_memory(&over, oom_cg, bytes as u64, limit_pages) {
+            MemcgOom::Killed => {
                 over.events_oom.fetch_add(1, Ordering::Relaxed);
                 over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
                 if !crate::signal::fatal_signal_pending() {
@@ -759,7 +764,19 @@ fn try_charge_current_inner(
                     }
                 }
             }
-            crate::mm::reclaim::oom_kill::OomResult::InProgress => {
+            MemcgOom::Retry => {
+                if !crate::signal::fatal_signal_pending()
+                    && try_charge_hierarchy(&state, bytes, kind, false).is_ok()
+                {
+                    if let Some(pg) =
+                        crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
+                    {
+                        pg.set_memcg_id(make_tag(kind, slot_id));
+                    }
+                    return Ok(());
+                }
+            }
+            MemcgOom::InProgress => {
                 if !crate::signal::fatal_signal_pending() {
                     crate::task::sched::yield_now();
                     if try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
@@ -772,7 +789,7 @@ fn try_charge_current_inner(
                     }
                 }
             }
-            crate::mm::reclaim::oom_kill::OomResult::NoVictim => {
+            MemcgOom::NoVictim => {
                 over.events_oom.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -781,23 +798,43 @@ fn try_charge_current_inner(
     Err(KernelError::OutOfMemory)
 }
 
+#[cfg(not(test))]
+enum MemcgOom {
+    Killed,
+    Retry,
+    InProgress,
+    NoVictim,
+}
+
 /// The OOM killer for `cgroup`'s subtree, limited to `limit_pages`
-/// (Linux mem_cgroup_out_of_memory): under the OOM lock, slept for
-/// and released before the caller waits for the victim
+/// (Linux mem_cgroup_out_of_memory): sleeps killably for the OOM lock
+/// and rechecks headroom under it so a second charger whose peer's
+/// victim already freed memory does not kill another process.
 #[cfg(not(test))]
 fn mem_cgroup_out_of_memory(
+    over: &MemoryState,
     cgroup: Arc<Cgroup>,
+    need_bytes: u64,
     limit_pages: u64,
-) -> crate::mm::reclaim::oom_kill::OomResult {
-    use crate::mm::reclaim::oom_kill::{OomScope, oom_lock, out_of_memory};
-    let held = oom_lock();
-    out_of_memory(
+) -> MemcgOom {
+    use crate::mm::reclaim::oom_kill::{OomResult, OomScope, oom_lock_killable, out_of_memory};
+    let Ok(held) = oom_lock_killable() else {
+        return MemcgOom::Retry;
+    };
+    if over.margin() >= need_bytes {
+        return MemcgOom::Retry;
+    }
+    match out_of_memory(
         &held,
         OomScope::Memcg {
             cgroup,
             limit_pages,
         },
-    )
+    ) {
+        OomResult::Killed => MemcgOom::Killed,
+        OomResult::InProgress => MemcgOom::InProgress,
+        OomResult::NoVictim => MemcgOom::NoVictim,
+    }
 }
 
 /// Complete a deferred page-fault memcg OOM after `mmap_lock` has been
@@ -834,8 +871,8 @@ pub fn oom_synchronize() -> bool {
         return false;
     };
     let limit_pages = (over.max() / PAGE_SIZE).max(1);
-    match mem_cgroup_out_of_memory(oom_cg, limit_pages) {
-        crate::mm::reclaim::oom_kill::OomResult::Killed => {
+    match mem_cgroup_out_of_memory(&over, oom_cg, PAGE_SIZE, limit_pages) {
+        MemcgOom::Killed => {
             over.events_oom.fetch_add(1, Ordering::Relaxed);
             over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
             if !crate::signal::fatal_signal_pending() {
@@ -843,14 +880,15 @@ pub fn oom_synchronize() -> bool {
             }
             true
         }
-        crate::mm::reclaim::oom_kill::OomResult::InProgress => {
+        MemcgOom::Retry => true,
+        MemcgOom::InProgress => {
             if !crate::signal::fatal_signal_pending() {
                 let wake = crate::task::sched::get_ticks().saturating_add(1);
                 crate::task::sched::sleep_current_until(wake);
             }
             true
         }
-        crate::mm::reclaim::oom_kill::OomResult::NoVictim => {
+        MemcgOom::NoVictim => {
             over.events_oom.fetch_add(1, Ordering::Relaxed);
             false
         }
@@ -1112,5 +1150,20 @@ mod tests {
                 .load(Ordering::Relaxed),
             0
         );
+    }
+
+    #[test]
+    fn memory_state_margin() {
+        let st = MemoryState::with_slot(0, None);
+        assert_eq!(st.margin(), MEMORY_MAX_UNLIMITED);
+        st.set_max(8192);
+        assert_eq!(st.margin(), 8192);
+        assert!(st.try_charge_one(4096, false));
+        assert_eq!(st.margin(), 4096);
+        assert!(st.try_charge_one(4096, false));
+        assert_eq!(st.margin(), 0);
+        // Force-charge past max still saturates margin at 0
+        assert!(st.try_charge_one(4096, true));
+        assert_eq!(st.margin(), 0);
     }
 }
