@@ -684,6 +684,16 @@ hub6, where Linux moves the port (uart_change_port).
   (`tty/vt/parse.rs`; Linux setterm_command: underline and half-bright
   colours, bell pitch and duration, blank interval, VESA power-down,
   bring a console to the front) are accepted and ignored.
+- **Console font:** `FONT_8X16_DATA` (`gfx/font.rs`), fbcon's font until
+  user space loads one, has the PC glyphs for 0x00-0x7F only: above that
+  it has a horizontal line at 0x80, block elements at 0xB0-0xB4 and
+  0xDB-0xDF, and blank glyphs. The VT maps Unicode to font positions
+  through the CP437 table (`default_unimap_pairs`,
+  `tty/vt/consolemap.rs`), so accented letters and box-drawing
+  characters draw blank or as the wrong block on a framebuffer console.
+  Linux's built-in font_vga_8x16 (lib/fonts/font_8x16.c) has all of
+  CP437. Fill in the upper half; hk is MIT-licensed and that file is
+  GPL-2.0, so the glyph data needs a source whose licence allows it.
 
 ## DRM gaps
 
@@ -756,6 +766,17 @@ No vDSO is mapped (no AT_SYSINFO_EHDR): libc makes real syscalls for
 clock_gettime and friends. On arm64 a page holding only the signal
 return trampoline stands in for the vDSO's sigtramp, shown as
 [sigpage] in /proc/<pid>/maps (Linux: [vdso], [vvar]).
+
+## `iopl(3)` grants no port access
+
+`sys_iopl` (`arch/x86_64/process.rs`) records the level in
+`ThreadStruct` (`iopl_emul`), which only `sys_iopl` reads back: the TSS
+has no I/O bitmap (`iomap_base` past its end, `arch/x86_64/cpu.rs`), so
+a user `in` or `out` still faults after a successful `iopl(3)`, and
+`sys_ioperm`'s ENOSYS points callers at it. Linux emulates the level
+through the TSS I/O bitmap (tss_update_io_bitmap: every port allowed for
+a level 3 task). Give a level 3 task an all-ports bitmap at context
+switch.
 
 ## ptrace request gaps
 
@@ -1367,15 +1388,6 @@ layout (file splits and moves), C6 redesign.
   empty. Linux detaches the old VMAs and puts them back when the new
   mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
   the new VMA with `insert_prepare` before the unmap.
-- **arch: `iopl(3)` grants no port access** (C1). `sys_iopl`
-  (`arch/x86_64/process.rs`) records the level in `ThreadStruct`
-  (`iopl_emul`), which only `sys_iopl` reads back: the TSS has no I/O
-  bitmap (`iomap_base` past its end, `arch/x86_64/cpu.rs`), so a user
-  `in` or `out` still faults after a successful `iopl(3)`, and
-  `sys_ioperm`'s ENOSYS points callers at it. Linux emulates the level
-  through the TSS I/O bitmap (tss_update_io_bitmap: every port allowed
-  for a level 3 task). Give a level 3 task an all-ports bitmap at
-  context switch.
 - **net: a DAD Neighbor Solicitation's destination is not checked**
   (C1). `recv_ns` (`net/inet6/ndisc.rs`) takes the packet's destination
   and ignores it. Linux ndisc_recv_ns drops a solicitation from the
@@ -1385,16 +1397,6 @@ layout (file splits and moves), C6 redesign.
   tentative address or draws the defending advertisement. Drop it when
   the source is unspecified and the destination is not solicited-node
   multicast.
-- **gfx: the built-in console font is not CP437 above 0x7F** (C1).
-  `FONT_8X16_DATA` (`gfx/font.rs`), fbcon's font until user space loads
-  one, has the PC glyphs for 0x00-0x7F only: above that it has a
-  horizontal line at 0x80, block elements at 0xB0-0xB4 and 0xDB-0xDF,
-  and blank glyphs. The VT maps Unicode to font positions through the
-  CP437 table (`default_unimap_pairs`, `tty/vt/consolemap.rs`), so
-  accented letters and box-drawing characters draw blank or as the wrong
-  block on a framebuffer console. Linux's built-in font_vga_8x16
-  (lib/fonts/font_8x16.c) has all of CP437. Fill in the upper half from
-  it.
 
 ### C2 hygiene
 - **mm: `Gfp` and the `AS_*` flags are raw `u32`** (C2). `Gfp(pub u32)`
