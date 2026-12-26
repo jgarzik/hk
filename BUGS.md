@@ -1524,14 +1524,20 @@ layout (file splits and moves), C6 redesign.
   read 2: neither cancels its polls as a group exit does, and they stay
   armed until the ring goes. Split `thread_exiting` as Linux does and
   read the group state only.
-- **keys: possession does not need SEARCH permission** (C1).
-  `keyring::possessed` (`keys/keyring.rs`) grants possession of any key
-  reachable from the caller's thread, process or session keyring
-  (`Key::keyring_reaches`). Linux lookup_user_key reaches it through
-  search_process_keyrings, whose keyring_search_iterator needs SEARCH
-  on the key and on each keyring it descends into: a key without
-  SEARCH for the caller is not possessed there, so its possessor
-  permissions do not apply. Test the permission in the reach walk.
+- **keys: possession is worked out per permission check, not by the
+  lookup** (C1). `check_key_permission` (`keys/key.rs`) asks
+  `keyring::possessed` about every key it checks. Linux carries
+  possession in the reference a lookup returns (key_ref_t).
+  lookup_user_key has a keyring named by its KEY_SPEC_* id possessed
+  whatever its permissions, the user and user-session keyrings too,
+  which `possessed` finds only when the search reaches them; one named
+  by its serial is possessed only if the search finds it, with SEARCH
+  on it, where `Key::keyring_finds` has a thread, process or session
+  keyring possessed without. keyring_search and find_key_to_update give
+  what they find the possession of the keyring reference they were
+  handed, where `Key::search_depth` and `sys_add_key` search the
+  caller's keyrings again for each key. Return the possession from the
+  lookup (`resolve_special_keyring`) and pass it on.
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).

@@ -20,6 +20,10 @@
 //! - KEY_INVALIDATE_SEARCH: KEYCTL_INVALIDATE needs SEARCH
 //! - KEY_SEARCH_DEST_ERR: KEYCTL_SEARCH and request_key return the
 //!   error of a destination that is no key or no keyring
+//! - KEY_POSSESS_SEARCH: a key is possessed only if the search of the
+//!   caller's keyrings finds it (Linux lookup_user_key): through a
+//!   keyring the caller may not search, or without SEARCH on the key
+//!   itself, its possessor bits do not count
 //! - KEY_SERIAL_RANDOM: serials are random (Linux key_alloc_serial), not
 //!   a counter a caller could predict or wrap: two keys made in a row
 //!   are not neighbours, and both are at least 3
@@ -68,6 +72,7 @@ pub fn run_tests() {
     test_revoke_perm();
     test_invalidate_perm();
     test_search_dest_err();
+    test_possess_search();
 }
 
 /// Whether keyring `id` links the key `serial` (KEYCTL_READ of a
@@ -161,6 +166,42 @@ fn test_invalidate_perm() {
     let (s, r) = mk(c"inv_search", KEY_POS_VIEW | KEY_POS_SEARCH);
     t.eq(b"setperm search", r, 0);
     t.eq(b"search only", inval(s), 0);
+    t.done();
+}
+
+/// Possession comes from the search of the caller's keyrings, which
+/// needs SEARCH on each keyring it enters and on the key (Linux
+/// search_process_keyrings_rcu, keyring_search_iterator)
+fn test_possess_search() {
+    const KEY_POS_READ: u64 = 0x0200_0000;
+    const KEY_USR_VIEW: u64 = 0x0001_0000;
+    const KEY_USR_SETATTR: u64 = 0x0020_0000;
+    const POS_USE: u64 = KEY_POS_VIEW | KEY_POS_READ | KEY_POS_SEARCH;
+    let mut t = crate::harness::T::new(b"KEY_POSSESS_SEARCH");
+    let setperm = |k: i64, perm: u64| sys_keyctl(KEYCTL_SETPERM, k as u64, perm, 0, 0);
+    let view = |k: i64| sys_keyctl_get(KEYCTL_DESCRIBE, k as u64, &mut [0u8; 64]);
+    let read = |k: i64| sys_keyctl_get(KEYCTL_READ, k as u64, &mut [0u8; 8]);
+    let empty: [u8; 0] = [];
+    let ring = sys_add_key(c"keyring", c"poss_ring", &empty, KEY_SPEC_PROCESS_KEYRING);
+    t.ok(b"keyring", ring > 0, ring);
+    let key = sys_add_key(c"user", c"poss_key", b"x", ring as i32);
+    t.ok(b"key", key > 0, key);
+    // The key's rights are its possessor's alone
+    t.eq(b"possessor only", setperm(key, POS_USE), 0);
+    t.ok(b"possessed: view", view(key) > 0, view(key));
+    t.eq(b"possessed: read", read(key), 1);
+    // The only keyring that links it may not be searched: the owner
+    // keeps VIEW and SETATTR on it, nobody has SEARCH
+    let shut = KEY_USR_VIEW | KEY_USR_SETATTR | KEY_POS_VIEW;
+    t.eq(b"keyring shut", setperm(ring, shut), 0);
+    t.eq(b"behind it: view", view(key), EACCES);
+    t.eq(b"behind it: read", read(key), EACCES);
+    t.eq(b"keyring open", setperm(ring, shut | KEY_POS_SEARCH), 0);
+    t.eq(b"again: read", read(key), 1);
+    // Without SEARCH on the key itself the search skips it
+    let own = sys_add_key(c"user", c"poss_own", b"x", KEY_SPEC_PROCESS_KEYRING);
+    t.eq(b"no search", setperm(own, KEY_POS_VIEW | KEY_POS_READ), 0);
+    t.eq(b"not found: view", view(own), EACCES);
     t.done();
 }
 

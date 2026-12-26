@@ -306,11 +306,11 @@ pub fn keyring_unlink(keyring: &Key, key: &Key) -> Result<(), KernelError> {
 }
 
 /// Whether task `t` possesses `key` (Linux: lookup_user_key finds it
-/// through search_process_keyrings): it is, or is reachable from, the
-/// thread, process or session keyring, or the user-session keyring when
-/// there is no session keyring
+/// through search_process_keyrings): it is the thread, process or
+/// session keyring (the user-session keyring when there is no session
+/// keyring), or the search of one of them finds it, which needs SEARCH
+/// on the key and on every keyring on the way
 pub fn possessed(key: &Key, t: &Task) -> bool {
-    use super::key::KEYRING_SEARCH_MAX_DEPTH;
     let k = get_task_keyrings(t);
     let session = k.session_keyring.clone().or_else(|| {
         let uid = crate::task::current_uid().raw();
@@ -322,7 +322,7 @@ pub fn possessed(key: &Key, t: &Task) -> bool {
     [k.thread_keyring, k.process_keyring, session]
         .into_iter()
         .flatten()
-        .any(|r| r.keyring_reaches(key.serial, KEYRING_SEARCH_MAX_DEPTH))
+        .any(|r| r.keyring_finds(key))
 }
 
 /// Search all of task `t`'s process keyrings for a key

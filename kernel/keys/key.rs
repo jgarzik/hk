@@ -303,17 +303,44 @@ impl Key {
         Ok(())
     }
 
-    /// Whether `serial` is this keyring or reachable from it through
-    /// nested keyrings, at most `depth` levels down; deeper keyrings are
-    /// not searched (possession, Linux search_process_keyrings)
-    pub(crate) fn keyring_reaches(&self, serial: KeySerial, depth: u32) -> bool {
-        self.reaches(serial, depth, false).unwrap_or(false)
+    /// Whether the search of this keyring, one the caller possesses,
+    /// finds `key` (Linux keyring_search_rcu as lookup_user_key runs it):
+    /// the keyring itself, or a key linked in it or in a nested keyring
+    /// at most KEYRING_SEARCH_MAX_DEPTH levels down. The search needs
+    /// SEARCH on this keyring, on each nested keyring it enters and on
+    /// `key`; all are possessed as it goes, so the possessor bits count.
+    pub(crate) fn keyring_finds(&self, key: &Key) -> bool {
+        if self.serial == key.serial {
+            return true;
+        }
+        self.is_keyring()
+            && possessor_may(self, KEY_NEED_SEARCH)
+            && possessor_may(key, KEY_NEED_SEARCH)
+            && self.finds(key.serial, KEYRING_SEARCH_MAX_DEPTH)
     }
 
-    /// As `keyring_reaches`, but a keyring past `depth` is ELOOP when
-    /// `too_deep` (Linux KEYRING_SEARCH_DETECT_TOO_DEEP). Each keyring's
-    /// own links are matched before any nested keyring is entered, as
-    /// Linux search_nested_keyrings does.
+    /// `serial` is linked in this keyring, or in a nested one the caller
+    /// may search, at most `depth` levels down; a keyring's own links
+    /// before its nested keyrings (Linux search_nested_keyrings)
+    fn finds(&self, serial: KeySerial, depth: u32) -> bool {
+        let links = self.links();
+        if links.iter().any(|k| k.serial == serial) {
+            return true;
+        }
+        depth != 0
+            && links
+                .iter()
+                .filter(|k| k.is_keyring() && possessor_may(k, KEY_NEED_SEARCH))
+                .any(|k| k.finds(serial, depth - 1))
+    }
+
+    /// Whether `serial` is this keyring or reachable from it through
+    /// nested keyrings, at most `depth` levels down, whatever their
+    /// permissions (Linux keyring_detect_cycle:
+    /// KEYRING_SEARCH_NO_CHECK_PERM); a keyring past `depth` is ELOOP
+    /// when `too_deep` (KEYRING_SEARCH_DETECT_TOO_DEEP), else not
+    /// searched. Each keyring's own links are matched before any nested
+    /// keyring is entered, as Linux search_nested_keyrings does.
     fn reaches(&self, serial: KeySerial, depth: u32, too_deep: bool) -> Result<bool, KernelError> {
         if self.serial == serial {
             return Ok(true);
@@ -536,46 +563,44 @@ impl Key {
 /// bits (Linux `key_task_permission(make_key_ref(key, 0), ...)`), used by
 /// `find_keyring_by_name` where possession is not granted by lookup.
 pub fn check_key_permission_unpossessed(key: &Key, needed: u32) -> bool {
+    class_perm(key) & needed & 0xff == needed
+}
+
+/// The bits of `key`'s mask for the current task's class (Linux
+/// key_task_permission): the owner's by the fsuid, the group's by the
+/// fsgid or a supplementary group (only if the key grants any group
+/// bits), else other's
+fn class_perm(key: &Key) -> KeyPerm {
     let me = crate::task::current::current();
     let c = me.cred();
     let perm = key.perm();
     let gid = key.gid();
-    let k = if key.uid() == c.fsuid.raw() {
+    if key.uid() == c.fsuid.raw() {
         perm >> 16
     } else if gid != u32::MAX && perm & KEY_GRP_ALL != 0 && crate::fs::dac::in_group(&c, gid) {
         perm >> 8
     } else {
         perm
-    };
-    k & needed & 0xff == needed
+    }
+}
+
+/// Whether the current task may do `needed` to `key` as one who
+/// possesses it: the possessor bits add to its class's (Linux
+/// key_task_permission on a possessed key reference)
+fn possessor_may(key: &Key, needed: u32) -> bool {
+    (class_perm(key) | key.perm() >> 24) & needed & 0xff == needed
 }
 
 /// Whether the current task may do `needed` (KEY_NEED_* bits) to `key`
-/// (Linux key_task_permission): one class of bits by the fsuid, the
-/// fsgid or a supplementary group (only if the key grants any group
-/// bits), else other's; a key the caller possesses (reachable from its
-/// thread, process or session keyring) adds the possessor bits. No root
-/// bypass: privileged operations check their own capability.
+/// (Linux key_task_permission): its class's bits; a key the caller
+/// possesses (the search of its thread, process or session keyring
+/// finds it) adds the possessor bits. No root bypass: privileged
+/// operations check their own capability.
 pub fn check_key_permission(key: &Key, needed: u32) -> bool {
-    let me = crate::task::current::current();
-    let c = me.cred();
-    let perm = key.perm();
-    let gid = key.gid();
-    let mut k = if key.uid() == c.fsuid.raw() {
-        perm >> 16
-    } else if gid != u32::MAX && perm & KEY_GRP_ALL != 0 && crate::fs::dac::in_group(&c, gid) {
-        perm >> 8
-    } else {
-        perm
-    };
-    // The keyring walk only when the class bits are not enough
-    if k & needed & 0xff == needed {
-        return true;
-    }
-    if super::keyring::possessed(key, &crate::task::current::current()) {
-        k |= perm >> 24;
-    }
-    k & needed & 0xff == needed
+    // The keyring search only when the class bits are not enough
+    check_key_permission_unpossessed(key, needed)
+        || (possessor_may(key, needed)
+            && super::keyring::possessed(key, &crate::task::current::current()))
 }
 
 /// Default permissions for new keys
