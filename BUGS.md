@@ -1588,12 +1588,6 @@ layout (file splits and moves), C6 redesign.
   Elf64 structs; `util/elf.rs` has private byte readers beside
   `util/bytes.rs` and is the exec loader, used by `task/exec.rs` alone.
   One shared ELF uapi file; the loader moves beside `task/exec.rs`.
-- **tree-wide: no shared hash helpers** (C3). Golden-ratio multiply is
-  open-coded in `net/inet/ifaddr.rs`, `net/inet/raw.rs`,
-  `net/inet/route.rs`, `net/tcp/metrics.rs`, `fs/icache.rs`,
-  `fs/dentry.rs`, `sync/waitqueue.rs` and lockdep; FNV-1a in
-  `base/core.rs`, kernfs and `bpf/map.rs`; fmix32 in `bpf/map.rs` and
-  `net/inet/fib.rs`. Add `util/hash.rs` (Linux hash_32).
 - **tree-wide: no util bitmap** (C3). Word-array bit scans are private
   to `task/fdbits.rs` (`next_zero`, `next_set`, `last_set`),
   `arch/aarch64/asid.rs` (`find_zero`), `mm/pgtable/ioremap.rs`

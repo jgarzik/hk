@@ -9,6 +9,7 @@ use hk_mod::abi::{
 };
 use hk_mod::err::{EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOMEM, ENOTDIR, ENOTEMPTY, ModResult};
 use hk_mod::fs::{Inode, OwnedInode, Sb};
+use hk_mod::hash::{FNV1A_64_INIT, fnv1a_64};
 
 use crate::*;
 
@@ -800,11 +801,7 @@ pub(crate) fn vfat_update_dir_metadata(dir: Inode, sb: Sb, ts: Timespec) {
 /// Inode cache key of the entry `short` in the directory at `parent`
 /// (Linux fat i_pos: the entry's place on disk)
 pub(crate) fn ikey(parent: u32, short: &[u8; 11]) -> u64 {
-    short
-        .iter()
-        .fold(u64::from(parent) ^ 0xcbf2_9ce4_8422_2325, |h, &b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-        })
+    fnv1a_64(u64::from(parent) ^ FNV1A_64_INIT, short)
 }
 
 /// `inode` is the object at (parent, short) and still has that entry

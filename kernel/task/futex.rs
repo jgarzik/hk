@@ -50,6 +50,7 @@ use crate::time::hrtimer::{HrClock, WakeReason, sleep_until_woken};
 use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::{UserPtr, get_user};
 use crate::util::error::{KernelError, KernelResult};
+use crate::util::jhash::jhash2;
 use crate::util::list::{CursorMut, Link, List};
 
 // Futex Operation Constants (Linux ABI compatible)
@@ -320,16 +321,18 @@ const FUTEX_HASH_SIZE: usize = 256;
 static FUTEX_HASH_TABLE: [FutexHashBucket; FUTEX_HASH_SIZE] =
     [const { FutexHashBucket::new() }; FUTEX_HASH_SIZE];
 
-/// Hash a futex key to a bucket index
-///
-/// Uses FNV-1a style hash for good distribution across buckets.
+/// A futex key's bucket index (Linux futex_hash: jhash2 of the key's
+/// words)
 fn futex_hash(key: &FutexKey) -> usize {
-    let mut hash: u64 = 0xcbf29ce484222325; // FNV offset basis
-    for w in [key.kind as u64, key.id, key.off] {
-        hash ^= w;
-        hash = hash.wrapping_mul(0x100000001b3); // FNV prime
-    }
-    (hash as usize) % FUTEX_HASH_SIZE
+    // Truncations intended: each u64 as its two words
+    let w = [
+        key.kind as u32,
+        key.id as u32,
+        (key.id >> 32) as u32,
+        key.off as u32,
+        (key.off >> 32) as u32,
+    ];
+    jhash2(&w, 0) as usize & (FUTEX_HASH_SIZE - 1)
 }
 
 /// Get the hash bucket for a futex key

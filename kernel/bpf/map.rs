@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::util::error::KernelError;
+use crate::util::jhash::jhash;
 
 // Map Type Constants (Linux ABI)
 
@@ -287,19 +288,10 @@ struct Htab {
 }
 
 impl Htab {
-    /// A key's hash: FNV-1a from the map's seed, then a full avalanche
-    /// (murmur3 fmix32), so the seed reaches every bit of the bucket
-    /// index (Linux jhash(key, key_size, hashrnd))
+    /// A key's hash, from the map's seed (Linux htab_map_hash:
+    /// jhash(key, key_size, hashrnd))
     fn key_hash(&self, key: &[u8]) -> u32 {
-        let mut h = key.iter().fold(0x811c_9dc5u32 ^ self.seed, |h, &b| {
-            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
-        });
-        h ^= self.seed;
-        h ^= h >> 16;
-        h = h.wrapping_mul(0x85eb_ca6b);
-        h ^= h >> 13;
-        h = h.wrapping_mul(0xc2b2_ae35);
-        h ^ (h >> 16)
+        jhash(key, self.seed)
     }
 }
 

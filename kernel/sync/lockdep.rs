@@ -206,6 +206,8 @@ mod imp {
     use super::{Class, Loc};
     use crate::sync::irqflags::{self, Raw};
     use crate::sync::qspinlock::QSpinLock;
+    use crate::util::hash::{GOLDEN_RATIO_64, hash_64};
+    use hk_abi::hash::{FNV1A_64_INIT, fnv1a_64};
 
     /// Held atomic locks per CPU
     const DEPTH: usize = 32;
@@ -213,10 +215,12 @@ mod imp {
     const SLEEP_DEPTH: usize = 24;
     /// Distinct lock classes tracked in the global graph
     const MAX_CLASSES: usize = 2048;
-    const CLASS_HT: usize = 4096;
+    const CLASS_HT_BITS: u32 = 12;
+    const CLASS_HT: usize = 1 << CLASS_HT_BITS;
     /// Distinct directed order edges tracked in the global graph
     const MAX_EDGES: usize = 8192;
-    const EDGE_HT: usize = 16384;
+    const EDGE_HT_BITS: u32 = 14;
+    const EDGE_HT: usize = 1 << EDGE_HT_BITS;
     /// Distinct deduped reports
     const REPORTS: usize = 256;
     /// Max hops printed for a transitive cycle
@@ -232,14 +236,11 @@ mod imp {
     const TAG_ORDER: u64 = 6;
 
     fn mix_tag(k: u64, tag: u64) -> u64 {
-        k.rotate_left(7) ^ tag.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        k.rotate_left(7) ^ tag.wrapping_mul(GOLDEN_RATIO_64)
     }
 
     fn loc_key(l: Loc) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for b in l.file().bytes() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-        }
+        let h = fnv1a_64(FNV1A_64_INIT, l.file().as_bytes());
         h ^ (u64::from(l.line()) << 20) ^ u64::from(l.column())
     }
 
@@ -248,17 +249,14 @@ mod imp {
             Class::Kernel(l) => loc_key(l),
             Class::Module(k) => k ^ 0x4d4f_4455_4c45_0001u64,
             Class::Named(n, k) => {
-                let mut h = 0xcbf2_9ce4_8422_2325u64 ^ 0x4e41_4d45_4400_0002u64;
-                for b in n.bytes() {
-                    h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-                }
+                let h = fnv1a_64(FNV1A_64_INIT ^ 0x4e41_4d45_4400_0002u64, n.as_bytes());
                 h.rotate_left(17) ^ k
             }
         };
         if subclass == 0 {
             base
         } else {
-            base.rotate_left(13) ^ u64::from(subclass).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            base.rotate_left(13) ^ u64::from(subclass).wrapping_mul(GOLDEN_RATIO_64)
         }
     }
 
@@ -695,11 +693,11 @@ mod imp {
 
     fn edge_hash(u: u16, v: u16) -> usize {
         let w = (u64::from(u) << 16) | u64::from(v);
-        (w.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50) as usize & (EDGE_HT - 1)
+        hash_64(w, EDGE_HT_BITS) as usize
     }
 
     fn class_hash(k: u64) -> usize {
-        (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize & (CLASS_HT - 1)
+        hash_64(k, CLASS_HT_BITS) as usize
     }
 
     impl Graph {

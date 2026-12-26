@@ -39,6 +39,7 @@ use crate::fs::filesystems::kernfs::{self, Attr, KNode, SysBuf};
 use crate::sync::Mutex;
 use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::kalloc::try_arc;
+use hk_abi::hash::{FNV1A_64_INIT, fnv1a_64};
 
 static DEVICES: Once<Arc<KNode>> = Once::new();
 static DEV_CHAR: Once<Arc<KNode>> = Once::new();
@@ -560,27 +561,17 @@ impl Device {
 pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
     let attrs_dyn = info.attrs_dyn;
     let depth = info.parent.map_or(0, |p| p.depth.saturating_add(1));
+    // The device lock's class: one per (depth, bus, class, type), the
+    // names separated by bytes no name holds
     let lock_key = {
-        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(depth);
-        if let Some(ref b) = info.bus {
-            for &byte in b.name.as_bytes() {
-                h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-            }
+        let bus = info.bus.as_ref().map_or("", |b| &b.name);
+        let class = info.class.as_ref().map_or("", |c| &c.name);
+        let dt = info.devtype.or(info.devtype_owned.as_deref()).unwrap_or("");
+        let mut h = FNV1A_64_INIT ^ u64::from(depth);
+        for part in [bus.as_bytes(), &[0xff], class.as_bytes(), &[0xfe]] {
+            h = fnv1a_64(h, part);
         }
-        h = (h ^ 0xff).wrapping_mul(0x100_0000_01b3);
-        if let Some(ref c) = info.class {
-            for &byte in c.name.as_bytes() {
-                h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-            }
-        }
-        h = (h ^ 0xfe).wrapping_mul(0x100_0000_01b3);
-        let dt = info.devtype.or(info.devtype_owned.as_deref());
-        if let Some(dt) = dt {
-            for &byte in dt.as_bytes() {
-                h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-            }
-        }
-        h
+        fnv1a_64(h, dt.as_bytes())
     };
     let d = try_arc(Device {
         name: SpinRwLock::new(Arc::from(info.name.as_str())),

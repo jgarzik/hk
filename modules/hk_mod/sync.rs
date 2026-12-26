@@ -12,6 +12,7 @@ use crate::drv_abi::{
     hk_spin_lock_new, hk_spin_lock_release,
 };
 use crate::err::{ENOMEM, ModResult};
+use crate::hash::{FNV1A_64_INIT, fnv1a_64};
 
 /// Kernel sleeping mutex (`sync::Mutex<T>`), safe to hold across block I/O.
 pub struct SleepMutex<T> {
@@ -30,12 +31,9 @@ unsafe impl<T: Send> Sync for SleepMutex<T> {}
 #[track_caller]
 fn mod_class_key(class_id: u32) -> u64 {
     let loc = core::panic::Location::caller();
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in loc.file().bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-    }
-    h = (h ^ u64::from(loc.line())).wrapping_mul(0x100_0000_01b3);
-    h = (h ^ u64::from(loc.column())).wrapping_mul(0x100_0000_01b3);
+    let h = fnv1a_64(FNV1A_64_INIT, loc.file().as_bytes());
+    let h = fnv1a_64(h, &loc.line().to_le_bytes());
+    let h = fnv1a_64(h, &loc.column().to_le_bytes());
     h ^ u64::from(class_id)
 }
 

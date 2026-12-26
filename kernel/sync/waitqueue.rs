@@ -90,6 +90,7 @@ use crate::task::sched::{
 use crate::task::tasklist::Wakee;
 use crate::time::hrtimer::HrClock;
 use crate::util::error::KernelError;
+use crate::util::hash::{hash_64, hash_long};
 use crate::util::list::{Link, List};
 
 /// Woken one at a time (Linux WQ_FLAG_EXCLUSIVE): appended, and a
@@ -779,7 +780,8 @@ impl Drop for WaitQueue {
 // Page Wait Table (Linux folio_wait_table pattern)
 
 /// Number of buckets in the page wait hash table
-const PAGE_WAIT_TABLE_SIZE: usize = 256;
+const PAGE_WAIT_TABLE_BITS: u32 = 8;
+const PAGE_WAIT_TABLE_SIZE: usize = 1 << PAGE_WAIT_TABLE_BITS;
 
 /// Global page wait hash table
 ///
@@ -791,11 +793,10 @@ static PAGE_WAIT_TABLE: [WaitQueue; PAGE_WAIT_TABLE_SIZE] =
 
 /// Get the wait queue for a page address
 ///
-/// Uses a simple hash of the page address to select a bucket.
+/// The bucket is the address's hash (Linux folio_waitqueue: hash_ptr of
+/// the folio).
 pub fn page_wait_queue(page_addr: u64) -> &'static WaitQueue {
-    let hash = (page_addr >> 12) as usize; // Shift by page size bits
-    let index = hash % PAGE_WAIT_TABLE_SIZE;
-    &PAGE_WAIT_TABLE[index]
+    &PAGE_WAIT_TABLE[hash_64(page_addr, PAGE_WAIT_TABLE_BITS) as usize]
 }
 
 /// Shared wait queues for waiting on a variable's value (Linux
@@ -806,14 +807,14 @@ pub fn page_wait_queue(page_addr: u64) -> &'static WaitQueue {
 static VAR_WAIT_TABLE: [WaitQueue; VAR_WAIT_TABLE_SIZE] =
     [const { WaitQueue::new() }; VAR_WAIT_TABLE_SIZE];
 
-const VAR_WAIT_TABLE_SIZE: usize = 256;
+const VAR_WAIT_TABLE_BITS: u32 = 8;
+const VAR_WAIT_TABLE_SIZE: usize = 1 << VAR_WAIT_TABLE_BITS;
 
 /// The wait queue of the variable at address `addr` (Linux
 /// __var_waitqueue)
 pub fn var_waitqueue(addr: usize) -> &'static WaitQueue {
-    // Mix the bits above the alignment (Linux hash_ptr)
-    let h = (addr as u64 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56;
-    &VAR_WAIT_TABLE[h as usize % VAR_WAIT_TABLE_SIZE]
+    // Linux hash_ptr
+    &VAR_WAIT_TABLE[hash_long(addr, VAR_WAIT_TABLE_BITS) as usize]
 }
 
 // Locking Self-Tests
