@@ -194,11 +194,12 @@ fn cpu_max_parse(data: &[u8]) -> Result<(u64, Option<u64>), KernelError> {
 }
 
 /// The weight of a cpu.weight write (Linux cgroup_file_write for a
-/// write_u64 file: kstrtoull, base 0), within the weight's range
+/// write_u64 file: kstrtoull, base 0); ERANGE out of the weight's
+/// range (cpu_weight_write_u64)
 fn cpu_weight_parse(data: &[u8]) -> Result<u64, KernelError> {
     let weight = kstrtoull(until_nul(data), 0)?;
     if !(CPU_WEIGHT_MIN..=CPU_WEIGHT_MAX).contains(&weight) {
-        return Err(KernelError::InvalidArgument);
+        return Err(KernelError::Range);
     }
     Ok(weight)
 }
@@ -293,5 +294,15 @@ mod tests {
             cpu_weight_parse(b"18446744073709551616"),
             Err(KernelError::Range)
         );
+    }
+
+    /// A weight out of 1..=10000 is ERANGE (Linux
+    /// cpu_weight_write_u64)
+    #[test]
+    fn weight_out_of_range() {
+        assert_eq!(cpu_weight_parse(b"1"), Ok(CPU_WEIGHT_MIN));
+        assert_eq!(cpu_weight_parse(b"10000"), Ok(CPU_WEIGHT_MAX));
+        assert_eq!(cpu_weight_parse(b"0"), Err(KernelError::Range));
+        assert_eq!(cpu_weight_parse(b"10001"), Err(KernelError::Range));
     }
 }
