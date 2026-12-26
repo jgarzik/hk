@@ -510,7 +510,7 @@ tpacket_rcv and packet_recvmsg's PACKET_AUXDATA).
 
 **Location**: `fs/locks.rs`, `fs/posix_lock.rs`
 
-No leases (F_SETLEASE) and no OFD locks (F_OFD_*).
+No leases (F_SETLEASE).
 
 ## seccomp gaps
 
@@ -1397,6 +1397,683 @@ layout (file splits and moves), C6 redesign.
   tentative address or draws the defending advertisement. Drop it when
   the source is unspecified and the destination is not solicited-node
   multicast.
+- **net: `recv_ns` learns the sender before the target is known to be
+  ours** (C1). `recv_ns` (`net/inet6/ndisc.rs`) creates or updates the
+  sender's neighbour entry from the source link-layer option before
+  `find_addr(target)`, so solicitations for addresses we do not own fill
+  the cache; Linux ndisc_recv_ns touches it only once the target matched
+  a local, proxied or anycast address. The solicited advertisement
+  always sets Override; Linux only for a solicitation sent to a
+  multicast address (`inc`). Move the update after the target and DAD
+  checks, beside the reply; set Override as Linux. Same function as the
+  DAD destination entry: fix them together.
+- **net: `recv_na` differs from ndisc_recv_na** (C1). `recv_na`
+  (`net/inet6/ndisc.rs`) updates without `upd::WEAK_OVERRIDE`, so an
+  advertisement with Override clear and another link-layer address
+  leaves a REACHABLE entry as it is (RFC 4861 7.2.5: STALE). It creates
+  an entry for an untracked advertisement whenever accept_untracked_na
+  is set and a target option is present, REACHABLE if solicited; Linux
+  requires forwarding, for mode 2 a sender in a configured prefix, and
+  forces STALE. An advertisement for a non-tentative address of ours
+  still updates the cache; Linux returns. Follow ndisc_recv_na in each.
+- **net: ndisc picks its source addresses differently** (C1). With no
+  usable source `ndisc_solicit` (`net/inet6/ndisc.rs`) sends the
+  solicitation from `::`, which its target takes for a DAD probe and
+  answers by defending the address to all nodes; Linux ndisc_send_ns
+  sends nothing when ipv6_get_lladdr fails. `ndisc_send_na` and
+  `ndisc_send_na_routed` take the source from `ipv6_dev_get_saddr`;
+  Linux ndisc_send_na uses the solicited address when it is ours. Do
+  both as Linux.
+- **net: SLAAC does not enforce max_addresses** (C1). `apply_ra_rtnl`
+  (`net/inet6/ndisc.rs`) adds an address, its routes and a DAD work for
+  every new prefix option; nothing reads `ci::MAX_ADDRESSES`
+  (`net/inet6/devconf.rs`), and `recv_ra` queues a work item per
+  advertisement, so a host on the link grows the address list, the FIB
+  and the work queue without bound. Linux addrconf_prefix_rcv_add_addr
+  creates only while ipv6_count_addresses is below max_addresses (0: no
+  limit). Count and skip; coalesce the pending RA work per device.
+- **net: IPv6 kernel routes on different devices replace each other**
+  (C1). `Fib6Entry::same_key` (`net/inet6/fib.rs`) compares prefix,
+  source prefix and metric, not device or gateway, and
+  `Fib6::add_ifaddr`, `add_multicast_route` and `apply_ra_rtnl`
+  (`net/inet6/ndisc.rs`) insert with NLM_F_REPLACE: the fe80::/64 and
+  ff00::/8 routes of two devices, a prefix on two links and two default
+  routers on a link displace each other, and the survivor's device going
+  down removes the route for all. Linux keeps siblings unless device and
+  gateway both match (rt6_duplicate_nexthop), and its internal adds
+  never replace. Match on device and gateway too; make the internal adds
+  create-only; the RA paths find the entry of their device and gateway
+  and refresh its lifetime (rt6_get_dflt_router,
+  addrconf_get_prefix_route), which `expires_ms` does not allow yet.
+- **net: fib6 insert defaults the metric, unlinks before it allocates,
+  keeps expired routes** (C1). `Fib6::insert` (`net/inet6/fib.rs`) turns
+  metric 0 into 1024, so the local /128 routes of `add_ifaddr` show 1024
+  (Linux 0: only inet6_rtm_newroute defaults it, as `newroute6` does).
+  `Fib6Table::insert` unlinks the replaced entry before the fallible
+  allocation of the new one: ENOMEM loses the route. Expired entries
+  (`Fib6Entry::is_dead`) leave only by `flush_where` when the device
+  goes down (Linux fib6_run_gc). Drop the default from `Fib6::insert`;
+  allocate first; reap expired entries from periodic work under RTNL.
+- **net: IPv6 forwarding takes an unspecified or link-local source**
+  (C1). `ip6_route_input` (`net/inet6/route.rs`) and `ip6_forward`
+  (`net/inet6/ipv6.rs`) forward a packet whose source is `::` and drop
+  one with a link-local source silently. Linux ip6_forward, where the
+  packet leaves by another device than it came in on, drops the first
+  ("security critical") and answers the second with destination
+  unreachable, ICMPV6_NOT_NEIGHBOUR. Do the same on the forward path.
+- **net: RTM_NEWADDR takes an IPv6 valid lifetime of zero** (C1).
+  `newaddr6` (`net/inet6/rtnetlink.rs`) rejects only a preferred
+  lifetime above the valid one, so IFA_CACHEINFO with valid 0 makes an
+  address that expires at once, or with NLM_F_REPLACE expires an
+  existing one (`set_lifetime`). Linux inet6_rtm_newaddr returns EINVAL.
+  Reject it before RTNL is taken.
+- **net: TCP_MAXSEG accepts values above MAX_TCP_WINDOW** (C1).
+  `set_tcp_opt` (`net/tcp/ops.rs`) takes 88 to 65535; Linux
+  tcp_sock_set_maxseg returns EINVAL above MAX_TCP_WINDOW (32767). Bound
+  it by a named constant.
+- **net: a negative msg_namelen is refused with a NULL msg_name** (C1).
+  `MsgHdr::read` (`net/msg.rs`) tests `namelen < 0` before it zeroes the
+  length of a NULL name; Linux __copy_msghdr zeroes first, so sendmsg
+  and recvmsg with a NULL name and a negative length succeed there and
+  are EINVAL here. Swap the two.
+- **net: a non-blocking unix accept after SHUT_RD is EINVAL** (C1).
+  `accept` (`net/unix/stream.rs`) tests `rcv_shut` before the wait;
+  Linux __skb_recv_datagram returns EAGAIN for an empty queue with no
+  timeout, and only the blocking wait sees RCV_SHUTDOWN (unix_accept:
+  EINVAL). Return EAGAIN for a zero timeout first.
+- **net: a SOCK_DGRAM packet send may be a link header longer than Linux
+  allows** (C1). `PacketSock::sendmsg` (`net/packet/mod.rs`) caps every
+  socket type at mtu + ETH_HLEN + VLAN_HLEN and computes `reserve`
+  later, so a DGRAM send with protocol 0x8100 (`extra_vlan_allowed`)
+  goes out though it is past the MTU by more than a VLAN tag. Linux
+  packet_snd caps at mtu + reserve + VLAN_HLEN, reserve 0 for
+  SOCK_DGRAM: EMSGSIZE. Compute `reserve` first and use it in the cap.
+- **net: a SOCK_PACKET send returns the transmit error** (C1).
+  `PacketSock::sendmsg_spkt` (`net/packet/spkt.rs`) propagates the
+  result of `dev_queue_xmit`; Linux packet_sendmsg_spkt ignores it and
+  returns the length. Discard it.
+- **net: fanout delivery walks the group list by index with the lock
+  dropped** (C1). `fanout::deliver` (`net/packet/fanout.rs`) takes
+  `PacketTable.fanouts` for read once per index; a group removed
+  meanwhile (`retain`) shifts the later ones down, so one is skipped and
+  misses the frame, uncounted. Linux walks the ptype list under RCU
+  (dev_add_pack, __dev_remove_pack), where a removal hides no other
+  hook. Keep the groups on an `RcuList`, as `PacketTable.sklist`
+  (`net/packet/rcv.rs`); update `doc/LOCKING.md`.
+- **net: a netlink bind drops the generic netlink groups it may not
+  join** (C1). `NlSock::bind` (`net/netlink/mod.rs`) binds, then joins
+  only the groups `NlProto::owns` accepts. Linux netlink_bind calls the
+  protocol's bind for each group first (genl_bind: ENOENT) and fails
+  with nothing joined and the socket unbound, as NETLINK_ADD_MEMBERSHIP
+  does here (`membership`). Check every requested group before the
+  socket is inserted.
+- **net: RTM_DELLINK follows IFLA_NET_NS_PID/FD and has other errnos**
+  (C1). `dellink` (`net/netlink/rtnetlink/link.rs`) resolves a namespace
+  from the attributes (`link_get_net`) and deletes the device there;
+  Linux rtnl_dellink refuses them (rtnl_ensure_unique_netns,
+  netns_id_only: EOPNOTSUPP). No index, name or group is ENODEV (Linux
+  EINVAL); a negative index is EINVAL (Linux goes on to the name).
+  Follow rtnl_dellink's selector order and errnos.
+- **net: FIB rule add and delete check differently** (C1).
+  `FibRules::newrule_req` (`net/core/fib_rules.rs`) refuses an unknown
+  action with EINVAL; Linux fib_newrule stores the rule and the lookup
+  fails with EINVAL (fib4_rule_action). `delrule_req` skips the
+  backward-goto check of `nl2rule_locked` (Linux fib_nl2rule_locked:
+  EINVAL), and `rule_matches` compares the goto target, which Linux
+  rule_find does not. Drop the action check and the target comparison,
+  return EINVAL from the lookup for an unknown action, run the goto
+  check in delete too.
+- **net: a fragment is a duplicate only within one stored piece** (C1).
+  `FragState::place` (`net/core/frag.rs`) calls a fragment a duplicate
+  when it lies in one piece (`OverlapPolicy::SubsetDup`, IPv4) or equals
+  one (`ExactDupOnly`, IPv6); any other overlap kills the queue, so a
+  datagram retransmitted with other fragment sizes is lost. Linux
+  inet_frag_queue_insert returns IPFRAG_DUP for a fragment inside a run,
+  in both families, and keeps the queue. Keep run lengths as Linux
+  (frag_run_len: a run grows by tail appends only); one policy.
+- **net: socket paths allocate infallibly by user-given sizes** (C1).
+  `NlSock::send` (`net/netlink/mod.rs`) copies the message with
+  `to_vec`, and again for a group (`mc_snapshot`); `MsgHdr::control_in`
+  and `addr_in` (`net/msg.rs`), `read_fprog` (`net/core/filter.rs`),
+  `FpList::all_files` and `dup` (`net/unix/scm.rs`), `bind_abstract` and
+  `bsd_name` (`net/unix/mod.rs`) use `vec!`, `to_vec` or `collect`,
+  which panic where `doc/STYLE.md` asks for a fallible path. Linux
+  returns ENOBUFS (netlink_sendmsg) or ENOMEM (scm_fp_copy,
+  sk_attach_filter). Use `kmem::try_vec` and `try_to_vec`: netlink,
+  control messages and filters first, the address copies are bounded by
+  the kernel.
+- **fs: create and rename take any lookup error for an absent name**
+  (C1). `create_entry` (`fs/namei/mod.rs`) tests
+  `lookup_one(..).is_ok()` and `rename_locked` (`fs/link.rs`) uses
+  `.ok()`, dropping ENAMETOOLONG and the ENOENT of a dead directory:
+  mkdir, mknod, symlink, link, an AF_UNIX bind and a rename target
+  succeed on ramfs with a name past NAME_MAX (never found again, so its
+  parent never empties) and inside a removed directory. Linux
+  lookup_one_qstr_excl returns the error (filename_create,
+  __start_renaming). Check `name_ok` and `is_dead` first, as
+  `simple_create` (`fs/libfs.rs`) does; treat only a negative answer as
+  absent.
+- **fs: O_TRUNC truncates before the open can fail** (C1). `filp_open`
+  (`fs/open.rs`) runs `notify_change` to size 0 before the `File` is
+  allocated and before `dentry_open_in_place` calls ->open and checks
+  O_DIRECT, so an open that then fails has emptied the file. Linux
+  do_open calls vfs_open, then handle_truncate. Truncate after
+  `dentry_open_in_place` succeeds, still under write access; release the
+  file if the truncate fails.
+- **fs: a filesystem mounted again on its own root stacks** (C1).
+  `attach` (`fs/mount/tree.rs`) checks `check_mnt` only before `graft`.
+  Linux do_add_mount returns EBUSY when the new mount's superblock is
+  the one mounted there and the mountpoint is that mount's root, so a
+  second mount of sysfs, debugfs or tracefs (one superblock each) or of
+  the same block device on the same point fails there. Add the check.
+- **fs: `/proc/<pid>/cmdline` and `environ` stop at 128 KiB** (C1).
+  `read_remote` (`fs/filesystems/proc/array.rs`) clamps both to
+  `ARGS_MAX`, and its comment says exec caps the strings there; exec
+  (`task/exec.rs`) allows `MAX_ARG_STRLEN` per string and a quarter of
+  the stack limit in all. Linux get_mm_cmdline and environ_read have no
+  total cap. Read the range a page at a time into the reader's window;
+  correct the comment.
+- **fs: getdents on a removed directory lists entries** (C1).
+  `File::readdir` (`fs/file.rs`) calls `f_op.readdir` whatever the
+  inode's state (`is_dead` only skips the atime update), so ramfs emits
+  "." and ".." for a removed directory. Linux iterate_dir returns ENOENT
+  for IS_DEADDIR without calling the filesystem. Return ENOENT there,
+  under the shared lock.
+- **fs: tee, sendfile and vmsplice miss argument checks** (C1). In
+  `fs/splice.rs`: `sys_tee` takes unknown flags (Linux EINVAL, before
+  the zero-length return); `do_sendfile` and `do_sendfile_to_file`
+  append to an O_APPEND file (Linux do_splice_direct: EINVAL);
+  `sys_vmsplice` calls `lock_room` before it knows the iovec is empty,
+  so a zero-byte call blocks on a full pipe or gets EPIPE (Linux returns
+  0). Add the checks.
+- **fs: FIONBIO rewrites all status flags from an unlocked read** (C1).
+  `sys_ioctl` (`fs/ioctl.rs`) reads `get_flags`, then
+  `File::set_status_flags` replaces every F_SETFL bit from that value: a
+  concurrent F_SETFL on the open file is lost. Linux ioctl_fionbio flips
+  O_NONBLOCK alone under f_lock, as `File::swap_nonblock` does. Call it.
+- **fs: a kernfs attribute write over a page is E2BIG** (C1).
+  `KernfsFops::write_any` (`fs/filesystems/kernfs/vfs.rs`) returns E2BIG
+  past `ATTR_MAX` for every attribute. Linux kernfs_fop_write_iter does
+  that only for files with atomic_write_len (cgroup); a sysfs write is
+  clipped to PAGE_SIZE and reported short. Clip unless the attribute
+  declares an atomic length.
+- **fs: a cross-directory rename does not lock the moved directory**
+  (C1). `rename_locked` (`fs/link.rs`) holds the parents, the
+  non-directories (`lock_two_nondirs`) and a replaced directory. Linux
+  vfs_rename also takes the moved directory's i_rwsem when the parents
+  differ, and the target directory's on RENAME_EXCHANGE, as ".." changes
+  (lock_old_subdir, lock_new_subdir): `vfat_update_dotdot_de`
+  (`modules/fs/vfat/namei.rs`) rewrites the moved directory's ".."
+  without the lock every other change to that directory holds. Take them
+  after `lock_rename`, directories before non-directories; record the
+  order in `doc/LOCKING.md` 3.3.
+- **fs: a map `BufferHead` has the safe methods of a page buffer** (C1).
+  `BufferHead::new_map` (`fs/pageio/buffer.rs`) builds the by-value
+  buffer of a get_block call with no folio and a null ring pointer; the
+  safe `read_data` and `write_data` then copy through frame 0, `ring`
+  dereferences null and `get_bh` returns a `BhRef` with no lifetime to a
+  stack value (`doc/UNSAFE.md` rule 4). No caller does. Linux map_bh
+  fills a buffer read for its state and block number only. Give
+  get_block a `MapBh` type of its own (state, block, size, bdev); that
+  changes `GetBlock` for page-buffer callers and modules.
+- **fs: RCU readers get a whole `&Inode` after teardown dropped its
+  fields** (C1). `destroy_inode` (`fs/inode.rs`) drops `i_data`, `sb`,
+  `i_pipe`, `fsnotify`, `i_flctx` and `i_wb` at once and leaves only the
+  memory to the grace period (Linux i_callback), yet
+  `Dentry::d_inode_rcu` (`fs/dentry.rs`) and `filemap::folio_mapping`
+  (`mm/cache/filemap.rs`) are safe and return `&Inode` and
+  `&AddressSpace`, on which the safe `superblock()` and `i_mapping()`
+  read dropped fields (`doc/UNSAFE.md` rule 4); a doc comment alone
+  restricts the callers, which comply. Return views limited to the
+  fields with no drop glue; RCU-mode `permission` and `get_link` take
+  the view.
+- **mm: brk ignores mlockall; mlock locks special mappings** (C1).
+  `brk_grow` (`mm/vma/syscall.rs`) extends the heap by `set_end` or a
+  new VMA without `def_flags`, counting `add_total_vm` only: MCL_FUTURE
+  does not cover the heap, a locked heap grows with no locked_vm, no
+  RLIMIT_MEMLOCK check and no populate, and a later shrink subtracts
+  pages never added (`munmap_locked`). Linux: check_brk_limits,
+  do_brk_flags. `mlock_fixup`, `mmap_apply_lock_flags` and
+  `sys_mlockall` lock and count `VmFlags::SPECIAL` mappings, which Linux
+  skips (vma_supports_mlock). In brk check `memlock_ok` (EAGAIN keeps
+  the break), add `def_flags`, count and populate; skip special VMAs.
+- **mm: exec's pages and fork's copies of pinned pages are not charged**
+  (C1). `copy_page_range` (`mm/vma/memory.rs`) and exec's `user_frame`
+  (`task/exec.rs`: image pages, the stack, the sigpage) call
+  `alloc_user` where every other user page comes from
+  `alloc_user_charged` (`mm/vma/fault.rs`): such pages carry no memcg,
+  so memory.current and memory.max miss them and memcg reclaim cannot
+  take them. Linux charges both (folio_prealloc; exec's pages come by
+  the fault path). Use `alloc_user_charged(ChargeKind::Anon)`; a failed
+  charge is ENOMEM.
+- **mm: mincore reports mapped pages only** (C1). `mincore_chunk`
+  (`mm/vma/syscall.rs`) takes residency from `memory::resident`: present
+  PTEs and huge PMDs. Linux also reports a file page that is in the page
+  cache though unmapped (__mincore_unmapped_range, mincore_page) and a
+  swap entry whose page is in the swap cache (mincore_swap), and answers
+  "all resident" to a caller who neither owns nor may write the file
+  (can_do_mincore). Look both caches up for absent entries; add
+  can_do_mincore.
+- **mm: mlockall changes def_flags before the limit check and returns
+  EAGAIN** (C1). `sys_mlockall` (`mm/vma/syscall.rs`) clears and sets
+  `def_flags` before it tests RLIMIT_MEMLOCK, against locked_vm plus the
+  pages to lock, and fails with EAGAIN having changed the mm. Linux
+  tests total_vm against the limit first (MCL_CURRENT, no CAP_IPC_LOCK)
+  and returns ENOMEM with nothing changed. Do the same.
+- **mm: madvise returns ENOMEM for a failed split** (C1). `update_flags`
+  (`mm/vma/madvise.rs`) passes the ENOMEM of `split_at_checked` (map
+  count, allocation) on through `vma_advise`. Linux madvise_vma_behavior
+  turns it into EAGAIN: ENOMEM from madvise means addresses that are not
+  mapped. Map it on the flag-update path.
+- **mm: swapoff gives up with ENOMEM after a fixed number of passes**
+  (C1). `try_to_unuse` (`mm/reclaim/swap/swap_state.rs`) runs a bounded
+  loop, then returns ENOMEM, and stops early for a fatal signal only.
+  Linux try_to_unuse retries without bound (an mm it could not pin frees
+  its swap in exit_mmap) and returns EINTR for any pending signal. Loop
+  until the area is unused, rescheduling between passes; the bound also
+  hides any leaked swap count, which would then be an interruptible
+  hang.
+- **mm: swapon ignores the header's bad-page list** (C1). `parse_header`
+  (`mm/reclaim/swap/swapfile.rs`) checks magic, version and last page;
+  nothing reads `nr_badpages`. Linux read_swap_header returns EINVAL for
+  a regular file that lists bad pages and for a count above
+  MAX_SWAP_BADPAGES, and setup_swap_map marks each listed slot of a
+  device unusable. Do both, in `parse_header` and `SwapMap::new`.
+- **mm: swapon turns every lookup error into ENOENT** (C1). `sys_swapon`
+  (`mm/reclaim/swap/swapfile.rs`) maps the error of `path_lookup` to
+  ENOENT, hiding ENOTDIR, EACCES, ELOOP and ENAMETOOLONG; Linux returns
+  file_open_name's error. Propagate it.
+- **mm: a forced remote access cannot fault in a PROT_NONE page** (C1).
+  `remote_vma` (`mm/vma/remote.rs`) admits a forced access (ptrace,
+  /proc/pid/mem) to any VMA, but `fault_in` brings an absent page in by
+  `handle_mm_fault`, whose `find_area` (`mm/vma/fault.rs`) applies the
+  VMA's protection: EFAULT. Linux faults it in under FOLL_FORCE
+  (check_vma_flags, given VM_MAYREAD). Give the fault path a forced mode
+  for `remote.rs` alone.
+- **mm: vm.dirty_writeback_centisecs 0 runs the flusher every tick**
+  (C1). `interval` (`mm/cache/writeback.rs`) clamps 0 to one centisecond
+  and `wb_workfn` re-arms while younger dirty data remains. Linux takes
+  0 as periodic writeback off (wb_workfn, wb_check_old_data_flush). At 0
+  do not re-arm and skip the old-data pass.
+- **mm: `XArray::store` trusts node pointers from a safe closure** (C1).
+  `XArray::store` (`mm/cache/xarray.rs`) is a safe pub fn that links,
+  and later frees, whatever `NonNull<Node>` its `alloc` closure returns;
+  `Preload::take` is pub too, so safe code can hand one node in twice
+  (`doc/UNSAFE.md` rule 4). Linux nodes come from the xa_state's own
+  preallocation (xas_nomem). Take `Option<&mut Preload>`, or a node
+  handle only `xarray.rs` can make.
+- **mm: a page's mapping word becomes a reference with no page reference
+  proven** (C1). `Page::get_anon_vma` (`mm/alloc/page.rs`) is safe and
+  takes an `Arc` count from the mapping word; with no reference on the
+  page a racing free drops that count first (`put_mapping`) and slab
+  reuses the word. `rmap_walk` (`mm/vma/rmap.rs`) and
+  `filemap::folio_mapping` (`mm/cache/filemap.rs`) are safe, take a
+  physical address and say "the caller holds a reference" in prose
+  (`doc/UNSAFE.md` rule 4). Linux folio_get_anon_vma takes rcu_read_lock
+  and atomic_inc_not_zero. Take `&Folio` or `&FolioLock` as the proof,
+  or make them `unsafe fn`.
+- **mm: safe functions free or unref through a raw pointer or integer**
+  (C1). `slab::kfree` and `KmemCache::free` (`mm/alloc/slab.rs`) are
+  safe pub fns that free any `*mut u8`; `put_mapping`
+  (`mm/alloc/page.rs`) drops an `Arc` count at any odd word; `SlabPages`
+  is a safe trait whose results unsafe code trusts (`doc/UNSAFE.md` rule
+  4; `heap::kfree` above them is an `unsafe fn`). Make the fns
+  `unsafe fn` with `# Safety` and the trait an `unsafe trait`.
+- **task: `schedule` loses a pending NEED_RESCHED when it does not
+  switch** (C1). `schedule` (`task/sched/core.rs`) clears
+  TIF_NEED_RESCHED before it takes the run-queue lock and returns early
+  when a wakeup already made the task RUNNING, so a `resched_curr`
+  request made before that (a higher-class wakee, stopper work, a
+  used-up slice) is lost and a SCHED_FIFO task runs on until it blocks
+  or is throttled. Linux __schedule clears it after pick_next_task,
+  under the rq lock. Clear it under the lock on the switching path only;
+  on the early return leave it set, or pick (`yield_cpu`).
+- **task: exit does not signal a newly orphaned, stopped process group**
+  (C1). `exit_notify` and `reparent_children` (`task/exit.rs`) have no
+  kill_orphaned_pgrp step; `pgrp_orphaned` (`task/pgrp.rs`) serves
+  `stop::stop_applies` alone, so jobs stopped under an exiting shell
+  stay stopped. Linux exit_notify and reparent_leader send SIGHUP, then
+  SIGCONT, to a group the exit orphans that has a stopped member. Port
+  kill_orphaned_pgrp, under TASKLIST.
+- **task: waitid reports si_uid 0 for exited and trapped children**
+  (C1). `chld_info` (`task/proc.rs`) hard-codes uid 0 for the zombie and
+  CLD_TRAPPED reports of `waitid_try_collect`; only the job-control
+  report passes the uid. Linux wait_task_zombie and wait_task_stopped
+  give the child's real uid as the caller's user namespace sees it. Pass
+  it in.
+- **task: wait4 of INT_MIN is ECHILD** (C1). `sys_wait4`
+  (`task/proc.rs`) hands `i32::MIN` to `wait_target`; Linux kernel_wait4
+  returns ESRCH first. Add the test.
+- **task: futex argument checks differ** (C1). In `task/futex.rs`:
+  `futex_wake` returns 0 for a count of zero or less before it validates
+  the key (Linux futex_wake validates, then wakes one waiter);
+  `sys_futex` honours FUTEX_CLOCK_REALTIME on every command (Linux
+  do_futex: ENOSYS but for WAIT_BITSET, WAIT_REQUEUE_PI and LOCK_PI2);
+  `sys_futex_waitv` rejects a bad clockid with a NULL timeout (Linux
+  checks it only with one). Follow Linux in each.
+- **task: PTRACE_LISTEN unfreezes the tracee without the SIGKILL
+  wakeup** (C1). A SIGKILL sent while `ptrace_check_attach` holds the
+  tracee frozen is left to the unfreeze (`signal_wake_up` ends the stop
+  only of a task not frozen); `ptrace_listen` (`task/ptrace.rs`) clears
+  PTRACE_FROZEN itself and disarms the `Frozen` guard, whose drop makes
+  that check, so the tracee sleeps on with SIGKILL pending. Linux runs
+  ptrace_unfreeze_traced after every request. Repeat the guard's
+  `fatal_pending` check (end the stop, wake) inside `ptrace_listen`'s
+  siglock section.
+- **task: ptrace attach and seize accept what Linux refuses** (C1).
+  `ptrace_attach` and `ptrace_seize` (`task/ptrace.rs`) attach to a
+  zombie (Linux ptrace_attach: EPERM for a task with exit_state).
+  `ptrace_seize` returns EINVAL for unknown options before it looks the
+  task up (Linux: ESRCH first, then EIO) and ignores a non-zero addr
+  (EIO); `sys_ptrace` cuts the options to 32 bits. Look the task up
+  first; EIO for addr or unknown bits of the whole word; EPERM for a
+  zombie, tested under TASKLIST's write lock.
+- **task: a vfork parent waits unkillably** (C1). `do_clone`
+  (`task/fork.rs`) waits for the child with an uninterruptible
+  `Completion::wait`, as the completion is on its stack
+  (`signal_vfork_done` relies on that): the parent ignores SIGKILL until
+  the child execs or exits. Linux wait_for_vfork_done waits killably,
+  then clears child->vfork_done under task_lock, which
+  complete_vfork_done takes too. Do the same, with a lock both sides
+  take.
+- **task: setreuid and setresuid leave fsuid alone unless an effective
+  id is given** (C1). `apply_resuid` and `apply_resgid` (`task/cred.rs`)
+  set fsuid or fsgid only with an effective id, so after setfsuid a
+  `setresuid(r, -1, -1)` keeps the old fsuid. Linux __sys_setreuid,
+  __sys_setresuid and the gid twins set fsuid = euid whenever they pass
+  the no-change return. Set it unconditionally there.
+- **task: a failed clone TID write prints to the kernel log** (C1).
+  `do_clone` and `install_clone_tid_ptrs` (`task/fork.rs`) and
+  `write_child_tid_if_needed` (`task/sched/core.rs`) call `printkln!`,
+  with no rate limit, when the user's parent_tid or child_tid pointer
+  cannot be written: any user can flood the log. Linux kernel_clone and
+  schedule_tail ignore put_user's result. Delete the prints.
+- **task: getgroups builds its reply with an infallible allocation**
+  (C1). `sys_getgroups` (`task/id.rs`) collects the group list into a
+  `Vec` inside `with_current_cred`; its size follows an earlier
+  setgroups, up to NGROUPS_MAX entries, and a failed allocation panics
+  where `sys_setgroups` uses `try_vec`. Linux groups_to_user copies from
+  the list. Copy from the slice, or from a `try_vec` buffer.
+- **task: `OwnCell::replace`'s contract is not established** (C1).
+  `OwnCell::replace` (`task/mod.rs`) needs no reference from `get` to be
+  live, but the safe `TaskLock::set_mm`, `set_files`, `set_fs`,
+  `set_nsproxy`, `set_sysvsem` and `set_mempolicy` vouch only for the
+  lock and the owner rule, and the `# Safety` of `Task::mm`, `files` and
+  `fs` never tells the owner to end its borrow first (`doc/UNSAFE.md`
+  rules 3 and 4). `OwnCell<T>` is `Sync` for `T: Send` though owner and
+  lock holders share `&T` (rule 5). Add the borrow clause to the
+  accessors, or return clones only; cite it at the setters; bound the
+  impl by `T: Send + Sync`.
+- **task: `task_ref` and `current_pt_regs` assume how the `Task` was
+  made** (C1). `task_ref` (`task/tasklist.rs`) takes an `Arc` count on
+  any `&Task` but `INIT_TASK`, yet `Task::boot` (`task/mod.rs`) is a pub
+  const fn and tests build tasks on the stack. `current_pt_regs`
+  (`task/current.rs`) is safe and returns a `&'static UserFrame` below
+  `kstack_top`: live stack for a kernel thread, and `INIT_TASK`'s
+  `kstack_top` is 0 (`doc/UNSAFE.md` rule 4). Keep `Task::boot` to the
+  static and an `Arc`-returning test helper; assert in `current_pt_regs`
+  (`PF_KTHREAD` or `kstack_top`).
+- **signal: SA_RESETHAND is accepted and never honoured** (C1).
+  sigaction stores `sa_flags` as given and `signal/` has no SA_RESETHAND
+  (SA_ONESHOT) constant: the handler stays installed after a delivery.
+  Linux get_signal resets it to SIG_DFL under siglock. Add the constant;
+  reset the action in `get_signal_to_deliver` (`signal/deliver.rs`),
+  before the frame is built.
+- **signal: init's signal protection ignores ptrace** (C1). `drops`
+  (`signal/send.rs`) applies `init_ignores` to a traced task too, so a
+  traced init's SIG_DFL signals never reach the tracer and
+  PTRACE_ATTACH's SIGSTOP to init is dropped: the attach never stops.
+  Linux sig_ignored returns false for a traced task (SIGKILL apart)
+  before sig_task_ignored. `send_task_in` clears SIGNAL_UNKILLABLE for a
+  forced signal with no ptrace test (Linux force_sig_info_to_task:
+  `!t->ptrace` or the exit variant). Skip `init_ignores` for a traced
+  target; test ptrace before `clear_unkillable`.
+- **sync: the safe `WaitQueue` link API has unchecked preconditions**
+  (C1). `add_wait_queue` and `prepare_to_wait` (`sync/waitqueue.rs`)
+  keep a raw queue pointer in the entry, which `WaitEntry::drop`
+  dereferences, while `WaitQueue::drop` only debug-asserts that it is
+  empty. `WaitQueue::link` tests `is_queued` under its own lock, then
+  writes the `flags` cell and pushes with no `Link::claim`, and
+  `WaitEntry` is `Sync`: two queues can link one entry at once. A
+  func-less entry holds a raw `current()` pointer and is `Send`
+  (`doc/UNSAFE.md` rules 4 and 5). Linux has __wake_up_pollfree for a
+  queue that dies first. Claim the entry (a compare-and-swap of `wq`)
+  before linking; detach or assert in `WaitQueue::drop`; hold a task
+  reference, or keep func-less entries to stack pins.
+- **time: timerfd and clock_gettime errnos for a wrong fd and a bad
+  pointer** (C1). In `time/time_syscall.rs`: `sys_timerfd_settime` and
+  `sys_timerfd_gettime` return EBADF for a file that is not a timerfd
+  (Linux do_timerfd_settime, do_timerfd_gettime: EINVAL);
+  `sys_timerfd_gettime` and `sys_clock_gettime` test the user pointer
+  (`user_ok`) before they resolve the fd or the clock, so with both bad
+  they return EFAULT (Linux: EBADF or EINVAL). Return EINVAL; resolve
+  first.
+- **time: a HARD timer's self-delete check compares task ids** (C1).
+  `TimerBase::run` (`time/timer.rs`) records `current_tid()` as the
+  runner and `TimerList::del_timer_sync_count` skips its wait for a
+  caller with that id. On a HARD base the runner is the task the tick
+  interrupted, and every idle task has tid 0: a delete from interrupt
+  context on one idle CPU does not wait for a callback running on
+  another. No kernel caller does that; `hk_timer_new`
+  (`module/drv_exports/sync.rs`) opens it to modules. Linux
+  __timer_delete_sync has no self exemption. For a HARD base compare its
+  CPU with this one; keep the tid test for the SOFT base.
+- **arch: asm blocks clobber inputs through `lateout` and undeclared
+  registers** (C1). `psci_cpu_on` (`arch/aarch64/power.rs`) declares
+  `lateout("x0")`, which may share its register with an input, and
+  writes x0 before it reads the inputs; `load_gdt_raw`
+  (`arch/x86_64/cpu.rs`) writes its `lateout` `tmp` before it reads
+  `ds`; `shutdown` and `reboot` write x0 and issue `hvc` with no
+  register declared, under `nomem` (`doc/UNSAFE.md` rule 10). Linux
+  __arm_smccc_hvc takes its arguments in x0-x3. Bind the PSCI arguments
+  to fixed registers (`inout("x0")`), make `tmp` an `out`, declare x0-x3
+  clobbered and drop `nomem`.
+- **arch: safe setters install pointers the kernel later dereferences**
+  (C1). `set_gs_base` (`arch/x86_64/percpu.rs`), `set_kernel_stack`
+  (`arch/x86_64/cpu.rs`), `PerCpuOps::set_current_task_ptr` and
+  `PerCpuCommon::set_curr` (the word `current()` turns into `&Task`,
+  `task/current.rs`) and `UserPteOps::free_table_frame` (`arch/mod.rs`)
+  are safe fns of an integer that is later dereferenced or freed; their
+  SAFETY comments state the caller's duties (`doc/UNSAFE.md` rules 3 and
+  4). aarch64's `set_tpidr_el1` is an `unsafe fn`. Make each an
+  `unsafe fn` with `# Safety`, or private to its caller; keep `curr` as
+  an `AtomicPtr<Task>`.
+- **arch: port I/O is a safe fn to any port, also in the module ABI**
+  (C1). `outb`, `outw`, `outl` and the reads (`arch/x86_64/io.rs`) are
+  safe pub fns, and `abi/syms.rs` declares `hk_ioport_inb` and
+  `hk_ioport_outb` (`module/drv_exports/dma.rs`) `safe fn`, though a
+  write to the PCI conf1 ports reaches BARs and bus mastering
+  (`doc/UNSAFE.md` rule 4); MMIO needs the `unsafe` `IoMem::new`. Linux
+  claims a port range first (__request_region). Add a port-range type
+  with an `unsafe` constructor and safe methods; make the raw fns and
+  the ABI symbols `unsafe`. The callers are spread over pic, serial,
+  vgacon and acpi.
+- **arch: integers are cast to pointers with `as` outside rule 7's
+  chokepoints** (C1). `doc/UNSAFE.md` rule 7 keeps integer-to-pointer
+  conversion to `phys_to_virt`, `ioremap` and `cpu::PerCpu::at`.
+  `current` (`task/current.rs`), `sync/lockdep.rs`,
+  `arch/aarch64/percpu.rs` (TPIDR_EL1) and x86's `fpu.rs`, `context.rs`
+  and `interrupts.rs` cast the current-task word, kernel stack tops,
+  frame pointers and save areas with `as` and dereference them. `as`
+  exposes provenance, so this is conformance, not UB. Keep typed
+  pointers where the value is one (`AtomicPtr<Task>`, `*mut u64` stack
+  tops) and add the true register and stack boundaries to rule 7. The
+  timer-data cast has its own entry (C4).
+- **hw: swiotlb `unmap` and the syncs are safe but copy on the caller's
+  word** (C1). `swiotlb::map` (`hw/swiotlb.rs`) is `unsafe`, but
+  `unmap`, `sync_for_cpu` and `sync_for_device` are safe pub fns: for
+  any address they look up the slot's recorded buffer (`orig_of` proves
+  only that the slot is mapped) and copy to or from it, so a stale
+  address after the slot's reuse writes another mapper's buffer
+  (`doc/UNSAFE.md` rule 4). Their only callers are the `unsafe`
+  `DirectDmaOps` methods (`hw/dma.rs`). Make them and the `Pool` methods
+  `unsafe fn` under the `DmaOps` contract.
+- **io: io_uring CLOSE ignores file_index** (C1). `prep_close`
+  (`io/io_uring/ops.rs`) keeps `sqe.fd` only and refuses
+  IOSQE_FIXED_FILE, so liburing's close_direct (fd 0, file_index the
+  slot plus one) closes the task's fd 0 and leaves the slot that
+  `Submit::fixed_install` filled. Linux io_close_prep rejects the unused
+  fields and an fd given with a file_slot, and io_close removes the
+  fixed slot. Do the same.
+- **io: io_uring preps accept SQE fields and flags nothing implements**
+  (C1). `SQE_VALID_FLAGS` (`io/io_uring/req.rs`) includes
+  IOSQE_BUFFER_SELECT with no provided buffers (Linux io_init_req:
+  EOPNOTSUPP for an opcode without buffer_select); `prep_accept` ignores
+  file_index, the ioprio flags, len and buf_index, `prep_send` and
+  `prep_recv` the ioprio flags (Linux io_accept_prep: EINVAL);
+  `prep_async_cancel` reads the ALL flag alone, so FD, ANY and OP act as
+  a user_data match (Linux io_async_cancel_prep: EINVAL for unknown
+  flags). Validate per opcode until each feature exists; compare the
+  field checks of `prep_poll_add` and `prep_timeout` with Linux's too.
+- **io: IORING_FEAT_SUBMIT_STABLE is set but user memory is read after
+  submit returns** (C1). `FEATURES` (`io/io_uring/mod.rs`) has the bit,
+  yet `issue_statx` (path), `issue_connect` (sockaddr), `issue_sendmsg`
+  and `issue_recvmsg` (msghdr, iovecs) in `io/io_uring/ops.rs` read user
+  memory at issue: in a worker, for an IOSQE_ASYNC or linked request,
+  after io_uring_enter returned. Linux copies at prep (io_statx_prep,
+  io_connect_prep, io_sendmsg_prep; accept's addrlen is read at issue
+  there too). Copy at prep, or drop the bit.
+- **io: any thread's exit cancels its armed io_uring polls and
+  timeouts** (C1). `Tctx::cancel` (`io/io_uring/tctx.rs`) runs
+  `cancel_deferred` and `cancel_armed` whatever its argument, and
+  `task/exit.rs` calls `task_cancel(false)` for every thread: a thread
+  that arms a poll and exits gets ECANCELED. Linux
+  io_uring_cancel_generic cancels only tracked (inflight) requests at a
+  plain thread exit, all of them at exec and group exit. Honour the
+  argument; that needs a completion path for requests whose submitter
+  has exited (Linux fallback work).
+- **io: ASYNC_CANCEL does not find requests on io-wq** (C1).
+  `issue_async_cancel` (`io/io_uring/ops.rs`) searches armed polls and
+  timeouts (`cancel_polls`, `cancel_timeouts`); what would block waits
+  in an io-wq worker (io_uring gaps), so a pending recv, read or accept
+  is ENOENT and keeps running. Linux io_try_cancel dequeues pending work
+  with ECANCELED and signals a running worker (io_wq_cancel_cb). Add a
+  match-and-cancel to `io/io_uring/iowq.rs`; call it from
+  `issue_async_cancel` and `Tctx::cancel`.
+- **io: io_uring file registration stops at 32768 and skips
+  RLIMIT_NOFILE** (C1). `read_user_fds` (`io/io_uring/mod.rs`) caps at
+  `IORING_MAX_FIXED_FILES`, 1 << 15, with no rlimit test. Linux
+  io_sqe_files_register allows 1 << 20 and returns EMFILE past
+  RLIMIT_NOFILE. Raise the constant; add the test.
+- **io: timerfd, pidfd, signalfd and fanotify files are opened
+  O_RDONLY** (C1). `create_timerfd` (`time/timerfd.rs`), `pidfd_file`
+  (`task/pidfd.rs`), `io/signalfd.rs` and `io/fanotify.rs` start their
+  file flags from O_RDONLY; Linux opens them O_RDWR (timerfd_create,
+  pidfs_alloc_file, do_signalfd4, fanotify_init), which F_GETFL and
+  fdinfo show. Use O_RDWR; a write to one with no write op must stay
+  EINVAL, not EBADF.
+- **tty: a session leader's exit hangs up a pty** (C1).
+  `disassociate_ctty` (`tty/jobctrl.rs`) calls `Tty::hangup` for any tty
+  on exit. Linux does that for non-pty drivers only
+  (tty_vhangup_session); for a pty it sends SIGHUP to the foreground
+  group, with SIGCONT only when not exiting, and the tty stays usable.
+  Here the processes that outlive the leader on a pty slave get EIO, and
+  the session the hangup's SIGHUP and SIGCONT. Branch on the driver type
+  as Linux.
+- **tty: N_TTY takes NUL for a disabled START or STOP; EOL2 and ECHONL
+  differ** (C1). `flow_ctrl` (`tty/n_tty.rs`) compares each byte under
+  IXON with `c_cc[VSTART]` and `c_cc[VSTOP]` with no test for 0, the
+  disabled value, so with stop undefined an input NUL stops output and
+  is swallowed (Linux n_tty_set_termios clears __DISABLED_CHAR from
+  char_map). `canon_char` ends a line on VEOL2 without IEXTEN and echoes
+  the EOL characters under ECHONL alone (Linux n_tty_receive_char_canon:
+  IEXTEN; ECHO). Fix each test.
+- **tty: a non-blocking N_TTY read and poll miss input still in the flip
+  buffer** (C1). `read` (`tty/n_tty.rs`) returns EAGAIN and `poll_in`
+  reports nothing while bytes the peer wrote wait for the flip work;
+  only the `other_closed` path flushes, and nothing in N_TTY calls
+  `flip::flush_work` (`tty/flip.rs`). Linux n_tty_read and n_tty_poll
+  call tty_buffer_flush_work first, so a write then a non-blocking read
+  on a pty pair always sees the data. Flush in `read`, no lock held,
+  before the checks; give poll a sleepable flush step.
+- **tty: `VtTtyDriver::resize` holds the leaf `VC_TABLE` across
+  `default_size`** (C1). The `VC_TABLE.lock()` guard in the `if let`
+  scrutinee of `VtTtyDriver::resize` (`tty/vt/mod.rs`) lives through the
+  block, where `default_size` takes `FB_CON.state` (`gfx/fbcon.rs`) or
+  `VGA_CON.state` (`arch/x86_64/vgacon.rs`), though `doc/LOCKING.md` 3.9
+  lists `VC_TABLE` as a leaf. No path takes them the other way round.
+  Clone the `Arc<Vc>` into a `let` first, as the function's second
+  section does.
+- **tty: VT ioctls hand-roll byte-slice casts** (C1).
+  `con_get_uniscrnmap` and `con_set_uniscrnmap` (`tty/vt/font.rs`) and
+  the diacritic-table copies of `tty/vt/keyboard.rs` build byte slices
+  with `from_raw_parts` over `[u16; 256]`, `KbDiacr` and `KbDiacrUc`
+  (both `pod!`, `tty/vt/keymap.rs`), where `pod::slice_bytes` and
+  `slice_bytes_mut` do it safely (`doc/UNSAFE.md` rule 2). Use them.
+- **block: a GPT is rejected when the protective MBR's size differs from
+  the disk's** (C1). `pmbr_valid` (`block/part/efi.rs`) wants the 0xEE
+  record's size to be 0xFFFFFFFF or the disk size less one, and
+  `msdos_partition` (`block/part/msdos.rs`) declines 0xEE tables, so an
+  image copied to or grown on a larger disk shows no partitions. Linux
+  is_pmbr_valid only logs the mismatch. Accept any size; update the unit
+  test.
+- **seccomp: a NULL filter program is EINVAL** (C1).
+  `set_seccomp_filter` (`seccomp/syscall.rs`) returns EINVAL for a NULL
+  sock_fprog and checks no_new_privs and CAP_SYS_ADMIN (EACCES) before
+  it copies. Linux seccomp_prepare_user_filter copies first (EFAULT),
+  then seccomp_prepare_filter checks the length (EINVAL), then the
+  privilege; a probe with a NULL program expects EFAULT. Follow that
+  order.
+- **keys: add_key never updates or replaces an existing key** (C1).
+  `sys_add_key` (`keys/syscall.rs`) always allocates a key and links it;
+  `Key::keyring_add` (`keys/key.rs`) dedups by serial only, so a
+  repeated add_key of one name returns new serials, leaves the old keys
+  linked and uses up the user's quota (EDQUOT). Linux
+  __key_create_or_update updates the key of that type and description in
+  the keyring (find_key_to_update), or __key_link displaces it. Do so
+  under the keyring's write lock.
+- **keys: keyctl revoke, invalidate, search and chown differ** (C1).
+  `keyctl_revoke` and `keyctl_invalidate` (`keys/keyctl.rs`) need
+  SETATTR; Linux keyctl_revoke_key needs WRITE, else SETATTR, and
+  keyctl_invalidate_key SEARCH. `keyctl_search` and `sys_request_key`
+  (`keys/syscall.rs`) succeed though the destination keyring did not
+  resolve or link (Linux returns the error). `Key::chown`
+  (`keys/key.rs`) leaves the quota charged to the old owner
+  (`quota_uid`; Linux keyctl_chown_key moves it). Follow Linux in each.
+- **ipc: the first SysV IPC id is index 1** (C1). `IpcIdsInner::new`
+  (`ipc/util.rs`) starts `last_idx` at 0 and `IpcIds::alloc_id` searches
+  from `last_idx + 1`, so index 0 is used only after a wrap. Linux
+  ipc_init_ids starts last_idx at -1: the first shmget, semget or msgget
+  returns id 0. Represent "none given yet"; keep the seq-on-wrap rule;
+  fix the unit test.
+- **module: loader helpers dereference raw pointers from safe fns**
+  (C1). `set_err` (`module/mod.rs`) is a safe fn that writes through its
+  `*mut i32`; `KernelSymbol` (`abi/module.rs`) has pub raw fields and a
+  safe `name_str` that runs `CStr::from_ptr` on `name` (`doc/UNSAFE.md`
+  rule 4), and `extract_module_exports` (`module/elf.rs`) calls it on
+  `__ksymtab` entries unchecked. Make `set_err` `unsafe`; make the
+  fields private or `name_str` `unsafe`. Bounding `name` to the module's
+  regions is hardening past Linux (verify_exported_symbols trusts it).
+- **module: ABI output buffers become `&mut` slices over uninitialized
+  memory** (C1). `hk_copy_from_user` (`module/drv_exports/sync.rs`),
+  `hk_get_random_bytes` (`module/drv_exports/mod.rs`),
+  `hk_iov_src_copy_from` (`module/drv_exports/chardev.rs`), `hk_bh_read`
+  (`module/blk_exports.rs`) and `hk_bio_fill_segs`
+  (`module/drv_exports/blk.rs`) ask for a "writable" pointer and build a
+  `&mut` slice over it; `copy_val_from_user`
+  (`modules/hk_mod/uaccess.rs`) passes `MaybeUninit::uninit()`, so a
+  reference to uninitialized bytes is formed (`doc/UNSAFE.md` rule 3:
+  the `# Safety` text lacks the precondition). Require initialized
+  memory and zero it in the wrapper, or write through raw pointers.
+- **module: handles made from `&T` are turned back into `Arc`** (C1).
+  `ModBusOps::matches` and `uevent`, `call_devnode`
+  (`module/drv_exports/dev.rs`) and `ModNetDevOps::open`
+  (`module/drv_exports/net.rs`) hand modules `ptr::from_ref` of a
+  `&Device`, `&Driver` or `&NetDevice`; `hk_device_get`,
+  `device_arc_borrow`, `driver_arc_borrow` and `hk_netif_receive_skb`
+  then run `Arc::increment_strong_count` or `Arc::from_raw` on such a
+  handle (`tramp_matches`, `modules/hk_mod/dev.rs`), reaching the counts
+  outside the reference's provenance (`doc/UNSAFE.md` rule 7). Linux:
+  ArcBorrow. Give the `BusOps`, `ClassOps` and `NetDeviceOps` methods
+  `&Arc<T>` and pass `Arc::as_ptr`, as `probe` does.
+- **util: `WeakList` pushes are safe but rely on the item's `Drop`**
+  (C1). `WeakEntry::get` (`util/list.rs`) returns `&Item` from a list
+  that holds only a `Weak`; that is sound only if every item unlinks
+  itself under the list's lock first thing in its `Drop`, a contract
+  `push_back` and `push_front` (safe, for any `Adapter`) keep in prose
+  (`doc/UNSAFE.md` rule 4). Users: `fs/superblock.rs`,
+  `net/unix/mod.rs`, `module/fs_bridge.rs`. Make the pushes `unsafe fn`,
+  or bound the item by an `unsafe trait` with that contract.
 
 ### C2 hygiene
 - **mm: `Gfp` and the `AS_*` flags are raw `u32`** (C2). `Gfp(pub u32)`
@@ -1404,6 +2081,20 @@ layout (file splits and moves), C6 redesign.
   word) and the `AS_*` flags of `AddressSpace` (`mm/cache/filemap.rs`;
   set by ramfs, tested by `/proc/<pid>/smaps`), where STYLE asks for
   bitflags. Convert; make the `Gfp` field private.
+- **fs: the `fs/posix_lock.rs` module doc says POSIX locks go on exec**
+  (C2). The header says locks "ARE released on exec()" and belong to
+  (inode, PID) pairs; the owner is the descriptor table
+  (`current_owner`), so they survive exec and go when that table closes
+  the file, as Linux (locks_remove_posix). Correct the doc.
+- **doc: `doc/LOCKING.md` section 2 misstates the IrqSpinlock rules**
+  (C2). Key Rule 1 calls IrqSpinlock innermost, then says to acquire it
+  first, while the order list nests IrqSpinlocks under Spinlocks. "Why
+  IrqSpinlock → TASKLIST is Safe" argues from the local CPU alone; it
+  holds only for an IrqSpinlock never taken in hardirq (`FOwner.st`,
+  `io/fasync.rs`). Cross-CPU Calls says TASKLIST is taken under
+  run-queue locks, which 3.1 denies. The code is right. State lockdep's
+  rule (no IRQ-unsafe lock under a lock taken in hardirq), name the
+  hardirq-never condition, delete the run-queue claim.
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).
@@ -1941,6 +2632,30 @@ layout (file splits and moves), C6 redesign.
   /chosen/stdout-path, of_setup_earlycon). Take the base from the DT
   stdout node; the console is set up before the device tree is read, so
   this reorders early boot.
+- **task: every exit scans the task table for tracees** (C4).
+  `exit_ptrace` (`task/ptrace.rs`) walks every task under TASKLIST's
+  read lock to learn whether the exiting one traces any, and
+  `detach_live` rescans under the write lock per tracee. Linux keeps a
+  per-tracer list (ptrace_link) and exit_ptrace tests list_empty. Keep a
+  per-tracer list or count, maintained by `set_tracer` under TASKLIST's
+  write lock.
+- **ipc: sempid is stored translated; msg and shm translate at read**
+  (C4). `sys_semtimedop`, `semctl_setval`, `semctl_setall` and
+  `exit_sem` (`ipc/sem.rs`) store `pid::vnr` of the caller in
+  `PerSem.pid`, and GETPID (`semctl_get_single`) returns it as is, so a
+  reader in another pid namespace sees the writer's number;
+  `fill_msqid64_ds` and `fill_shmid64_ds` keep the global pid and
+  translate when read, as Linux does with struct pid (ipc_update_pid;
+  GETPID: pid_vnr). Store the global tgid in `PerSem.pid` and
+  `SemQueue.pid`; translate in `semctl_get_single`.
+- **util: `RcuList::replace` leaves the replaced entry looking listed**
+  (C4). `RcuList::unlink` (`util/rculist.rs`) poisons the removed link's
+  `prev` (`unhash`) so writers see it gone at once; `replace` relinks
+  the neighbours only, and the old entry's `Link::is_listed` stays true
+  until its grace-period reset, which would mislead a caller that gates
+  the unsafe `remove` on it. Linux list_replace_rcu ends with
+  `old->prev = LIST_POISON2`. Unhash in `replace`; add a host test.
+  `net/inet/fib.rs` is the caller.
 
 ### C5 layout
 
