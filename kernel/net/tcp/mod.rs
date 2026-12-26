@@ -1541,14 +1541,20 @@ pub fn tcp6_err(net: &NetNamespace, e: &Icmp6Err) {
             return;
         }
     };
+    let recverr = s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR));
     let te = TcpErr {
         seq,
         err: e.err,
         mtu: e.toobig().then_some(e.info),
         revert: revert6(e),
-        recverr: s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR)),
+        recverr,
     };
-    s.icmp_err(&te, || ip6_icmp_error(&s.sk, e, e.err));
+    // Linux ipv6_icmp_error: nothing without IPV6_RECVERR
+    s.icmp_err(&te, || {
+        if recverr {
+            ip6_icmp_error(&s.sk, e, e.err);
+        }
+    });
 }
 
 /// An ICMP error quoting one of our segments (Linux tcp_v4_err)
@@ -1602,21 +1608,22 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
 
 impl TcpSock {
     /// tcp_v4_err / tcp_v6_err under bh_lock_sock. A handshake's error
-    /// goes to the IP_RECVERR / IPV6_RECVERR queue (`queue`) before the
-    /// socket fails with it (Linux: ip_icmp_error or ipv6_icmp_error,
-    /// then tcp_done_with_error); no other error is queued.
+    /// goes to the error queue (`queue`) before the socket fails with
+    /// it (Linux: ip_icmp_error, which asks for no IP_RECVERR, or
+    /// ipv6_icmp_error, which asks for IPV6_RECVERR; then
+    /// tcp_done_with_error); no other error is queued.
     fn icmp_err(&self, e: &TcpErr, queue: impl FnOnce()) {
         let mut b = self.lock.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {
                 let mut out = self.out();
-                if self.err_rcv(g, e, &mut out) && e.recverr {
+                if self.err_rcv(g, e, &mut out) {
                     queue();
                 }
                 self.finish(g, &mut out);
             }
             None => {
-                if self.err_owned(&mut b, e) && e.recverr {
+                if self.err_owned(&mut b, e) {
                     queue();
                 }
             }
@@ -1689,7 +1696,7 @@ impl TcpSock {
     /// published window edges, then frag needed / Packet Too Big reduces the
     /// MTU and other errors become the soft error at the owner's release
     /// (Linux TCP_MTU_REDUCED_DEFERRED, sk_err_soft); true in the
-    /// handshake (the IP_RECVERR / IPV6_RECVERR queue still gets it)
+    /// handshake (the error queue still gets it)
     fn err_owned(&self, b: &mut BhGuard<'_, Inner>, e: &TcpErr) -> bool {
         let mib = &self.sk.net.mib.net;
         if e.mtu.is_none() {

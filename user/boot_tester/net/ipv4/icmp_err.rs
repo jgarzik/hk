@@ -9,20 +9,24 @@
 //!   IPV6_RECVERR message with v4-mapped addresses
 //! - ICMP_DUAL_TCP: the same for an established TCP connection: the
 //!   error is the socket's with IP_RECVERR and a soft one without
+//! - ICMP_SYN_QUEUED: the error that ends a TCP handshake is queued for
+//!   MSG_ERRQUEUE whether or not the socket set IP_RECVERR
 
 use hk_syscall::{
-    AF_INET, AF_INET6, IP_RECVERR, IPV6_RECVERR, IoOut, MsgIn, POLLERR, SOCK_DGRAM, SOCK_RAW,
-    SOCK_STREAM, SOL_IPV6, SockAddrIn6, sys_accept, sys_bind, sys_connect, sys_listen, sys_recvmsg,
-    sys_sendto, sys_socket,
+    AF_INET, AF_INET6, IP_RECVERR, IPV6_RECVERR, IoOut, MsgIn, POLLERR, SOCK_DGRAM, SOCK_NONBLOCK,
+    SOCK_RAW, SOCK_STREAM, SOL_IPV6, SockAddrIn6, sys_accept, sys_bind, sys_connect, sys_listen,
+    sys_recvmsg, sys_sendto, sys_socket,
 };
 
 use crate::harness::T;
 use crate::helpers::sleep_ms;
-use crate::net::ipv4::icmp::SO_EE_ORIGIN_ICMP;
+use crate::net::device::dev_gone::configure;
+use crate::net::device::vdev::create_dummy_req;
+use crate::net::ipv4::icmp::{EHOSTUNREACH, SO_EE_ORIGIN_ICMP, recv_err};
 use crate::net::ipv4::raw::csum;
 use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
-use crate::net::packet::raw::{ETH_P_IP, Sll, bound, find};
+use crate::net::packet::raw::{ETH_P_ALL, ETH_P_IP, Sll, bound, find};
 use crate::net::sk::*;
 
 const DEST_UNREACH: u8 = 3;
@@ -38,6 +42,7 @@ const PEER: u16 = 9;
 const ENETUNREACH_N: i64 = 101;
 const ECONNREFUSED_N: i64 = 111;
 const EHOSTUNREACH_N: i64 = 113;
+const EINPROGRESS_N: i64 = -115;
 /// ::ffff:127.0.0.1
 const LO_MAPPED: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
 
@@ -45,6 +50,8 @@ pub fn run_tests() {
     crate::helpers::println(b"=== ICMP Socket Error Tests ===");
     in_netns(b"ICMP_DUAL_UDP", dual_udp);
     in_netns(b"ICMP_DUAL_TCP", dual_tcp);
+    crate::net::device::vdev::ensure_vdev_modules();
+    in_netns(b"ICMP_SYN_QUEUED", syn_queued);
 }
 
 /// A raw ICMP socket with lo up
@@ -247,5 +254,74 @@ fn dual_tcp(name: &'static [u8]) -> bool {
     }
     close(tap);
     close(icmp);
+    !t.failed()
+}
+
+fn syn_queued(name: &'static [u8]) -> bool {
+    const HERE: [u8; 4] = [10, 9, 8, 1];
+    const THERE: [u8; 4] = [10, 9, 8, 2];
+    let mut t = T::new(name);
+    let Some(icmp) = icmp_socket(&mut t) else {
+        return false;
+    };
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    // A device that takes every packet and answers none
+    t.eq(b"dummy", create_dummy_req(&mut nl, b"ie0\0"), 0);
+    let Some(idx) = configure(&mut t, &mut nl, b"ie0\0", HERE) else {
+        return false;
+    };
+    // Only a socket for every protocol sees what a device sends
+    let tap = bound(SOCK_DGRAM, ETH_P_ALL, idx as i32);
+    let c = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) as i32;
+    t.eq(b"connect", connect(c, THERE, PEER), EINPROGRESS_N);
+    let mut buf = [0u8; 128];
+    let syn = |f: &[u8], _: &Sll| {
+        f.len() >= IP_HLEN + 20
+            && f[0] == 0x45
+            && f[9] == IPPROTO_TCP
+            && f[IP_HLEN + 2..IP_HLEN + 4] == [0, 9]
+    };
+    let seen = find(tap, &mut buf, 2000, &syn).is_some();
+    t.ok(b"SYN seen", seen, 0);
+    let h = &buf[IP_HLEN..];
+    let sport = u16::from_be_bytes([h[0], h[1]]);
+    let isn = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
+    let sent = send_err(
+        icmp,
+        HOST_UNREACH,
+        IPPROTO_TCP,
+        (HERE, THERE),
+        (sport, PEER),
+        isn,
+    );
+    t.eq(b"sent", sent, 0);
+    let (_, rev) = poll1(c, 0, 1000);
+    t.ok(b"POLLERR", rev & POLLERR != 0, rev.into());
+    t.eq(
+        b"SO_ERROR",
+        i64::from(getint(c, SO_ERROR).1),
+        EHOSTUNREACH_N,
+    );
+    // Queued without IP_RECVERR: the quoted TCP header is the data
+    let (r, _, ee, addr, to_port) = recv_err(c, &mut buf);
+    t.eq(b"queued", r, 8);
+    t.ok(b"name", (addr, to_port) == (THERE, PEER), to_port.into());
+    match ee {
+        Some(e) => {
+            let got = (i64::from(e.errno), e.origin, e.ty, e.code);
+            let want = (-EHOSTUNREACH, SO_EE_ORIGIN_ICMP, DEST_UNREACH, HOST_UNREACH);
+            t.ok(b"ee", got == want, e.errno.into());
+            t.ok(b"offender", e.offender == HERE, e.off_family.into());
+        }
+        None => {
+            t.ok(b"ee", false, 0);
+        }
+    }
+    t.eq(b"queue empty", recv(c, &mut buf, MSG_ERRQUEUE), EAGAIN);
+    for fd in [c, tap, icmp] {
+        close(fd);
+    }
     !t.failed()
 }

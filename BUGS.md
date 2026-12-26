@@ -184,12 +184,6 @@ Routing:
   or inner headers too with fib_multipath_hash_policy (hk has neither
   sysctl).
 
-Sockets' ICMP errors (`net/tcp/mod.rs`):
-- A TCP handshake's ICMPv4 error is queued for MSG_ERRQUEUE only with
-  IP_RECVERR (`tcp_err`). Linux tcp_v4_err calls ip_icmp_error for
-  every socket in SYN_SENT or SYN_RECV; only ipv6_icmp_error asks for
-  the socket's RECVERR bit.
-
 Netlink (`net/netlink/`):
 - A new link is announced before and after its flags. A veth whose peer
   is asked to be up is created (Linux: ENOTCONN, the peer being opened
