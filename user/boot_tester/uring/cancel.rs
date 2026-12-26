@@ -25,8 +25,8 @@ use crate::helpers::sleep_ms;
 use hk_syscall::IoUringSqe;
 use hk_syscall::{
     AT_FDCWD, IORING_ENTER_GETEVENTS, IORING_OP_POLL_ADD, IORING_OP_READ, IORING_OP_READV,
-    IOSQE_ASYNC, O_RDONLY, RLIMIT_NPROC, RLimit, sys_close, sys_eventfd2, sys_openat, sys_pipe2,
-    sys_sched_yield, sys_setrlimit, sys_write,
+    IOSQE_ASYNC, IOSQE_IO_HARDLINK, IOSQE_IO_LINK, O_RDONLY, RLIMIT_NPROC, RLimit, sys_close,
+    sys_eventfd2, sys_openat, sys_pipe2, sys_sched_yield, sys_setrlimit, sys_write,
 };
 
 const ENOENT: i32 = -2;
@@ -137,7 +137,7 @@ fn wq() -> R {
     check(b"setrlimit", n == 0, n)?;
     let zero = sys_openat(AT_FDCWD, c"/dev/zero", O_RDONLY, 0);
     check(b"/dev/zero", zero >= 0, zero)?;
-    let mut r = Ring::simple(8).map_err(|e| (&b"setup"[..], e))?;
+    let mut r = Ring::simple(16).map_err(|e| (&b"setup"[..], e))?;
     let mut big = Buf::new(MB)?;
     big.bytes_mut(0, MB).fill(0xff);
     let mut iov = Buf::new(IOVS * 16)?;
@@ -145,9 +145,15 @@ fn wq() -> R {
         *v = [big.addr(0), MB as u64];
     }
     let mut small = [0xffu8; 8];
-    // SAFETY: the iovecs and buffers outlive both requests, awaited
+    let mut hard_buf = [0xffu8; 8];
+    let mut link_buf = [0xffu8; 8];
+    const H1: u64 = 0x101;
+    const H2: u64 = 0x102;
+    const L1: u64 = 0x103;
+    const L2: u64 = 0x104;
+    // SAFETY: the iovecs and buffers outlive all requests, awaited
     // below (the process exits otherwise)
-    let (mut long, mut short) = unsafe {
+    let (mut long, mut short, mut h1, mut h2, mut l1, mut l2) = unsafe {
         (
             IoUringSqe::mem(IORING_OP_READV, zero as i32, iov.addr(0), IOVS as u32, 0, A),
             IoUringSqe::mem(
@@ -158,14 +164,54 @@ fn wq() -> R {
                 0,
                 B,
             ),
+            IoUringSqe::mem(
+                IORING_OP_READ,
+                zero as i32,
+                small.as_mut_ptr() as u64,
+                8,
+                0,
+                H1,
+            ),
+            IoUringSqe::mem(
+                IORING_OP_READ,
+                zero as i32,
+                hard_buf.as_mut_ptr() as u64,
+                8,
+                0,
+                H2,
+            ),
+            IoUringSqe::mem(
+                IORING_OP_READ,
+                zero as i32,
+                small.as_mut_ptr() as u64,
+                8,
+                0,
+                L1,
+            ),
+            IoUringSqe::mem(
+                IORING_OP_READ,
+                zero as i32,
+                link_buf.as_mut_ptr() as u64,
+                8,
+                0,
+                L2,
+            ),
         )
     };
     long.flags = IOSQE_ASYNC;
     short.flags = IOSQE_ASYNC;
+    h1.flags = IOSQE_ASYNC | IOSQE_IO_HARDLINK;
+    h2.flags = IOSQE_ASYNC;
+    l1.flags = IOSQE_ASYNC | IOSQE_IO_LINK;
+    l2.flags = IOSQE_ASYNC;
     r.push(long);
     r.push(short);
-    let n = r.enter(2, 0, 0);
-    check(b"submit", n == 2, n)?;
+    r.push(h1);
+    r.push(h2);
+    r.push(l1);
+    r.push(l2);
+    let n = r.enter(6, 0, 0);
+    check(b"submit", n == 6, n)?;
     // The long read runs once it has zeroed the buffer's first byte
     let t0 = now_ms();
     while big.bytes(0, 1)[0] != 0 && now_ms() - t0 < 5000 {
@@ -176,13 +222,72 @@ fn wq() -> R {
     let [short, cancel] = cancel_one(&mut r, B, C, 2000)?;
     check(b"cancel of queued work", cancel == 0, cancel)?;
     check(b"queued read", short == i64::from(ECANCELED), short)?;
-    let [long, cancel] = cancel_one(&mut r, A, D, 60_000)?;
+    let [h1_res, h1_cancel] = cancel_one(&mut r, H1, 0x201, 2000)?;
+    check(b"cancel queued hardlink", h1_cancel == 0, h1_cancel)?;
+    check(b"hardlink head", h1_res == i64::from(ECANCELED), h1_res)?;
+    // Cancelling a soft-linked chain ends both L1 and L2 immediately, so
+    // collect all three CQEs (L1, L2, cancel) in one pass.
+    r.push(IoUringSqe::cancel(L1, 0x202));
+    let cn = r.enter(1, 0, 0);
+    check(b"cancel link submit", cn == 1, cn)?;
+    let (mut l1_res, mut l2_res, mut l1_cancel) = (None, None, None);
+    let t0 = now_ms();
+    while (l1_res.is_none() || l2_res.is_none() || l1_cancel.is_none()) && now_ms() - t0 < 2000 {
+        while let Some(c) = r.pop() {
+            match c.user_data {
+                L1 => l1_res = Some(c.res),
+                L2 => l2_res = Some(c.res),
+                0x202 => l1_cancel = Some(c.res),
+                _ => {}
+            }
+        }
+        sleep_ms(5);
+    }
+    check(
+        b"cancel queued link",
+        l1_cancel == Some(0),
+        i64::from(l1_cancel.unwrap_or(-1)),
+    )?;
+    check(
+        b"link head",
+        l1_res == Some(ECANCELED),
+        i64::from(l1_res.unwrap_or(-1)),
+    )?;
+    check(
+        b"link tail canceled",
+        l2_res == Some(ECANCELED),
+        i64::from(l2_res.unwrap_or(-1)),
+    )?;
+    // Collect running A, its cancel D, and the hardlink tail H2 (which runs
+    // as soon as A finishes on the lone unbound worker).
+    r.push(IoUringSqe::cancel(A, D));
+    let cn = r.enter(1, 0, 0);
+    check(b"cancel running submit", cn == 1, cn)?;
+    let (mut long, mut long_cancel, mut h2_res) = (None, None, None);
+    let t0 = now_ms();
+    while (long.is_none() || long_cancel.is_none() || h2_res.is_none()) && now_ms() - t0 < 60_000 {
+        while let Some(c) = r.pop() {
+            match c.user_data {
+                A => long = Some(c.res),
+                D => long_cancel = Some(c.res),
+                H2 => h2_res = Some(c.res),
+                _ => {}
+            }
+        }
+        sleep_ms(5);
+    }
     check(
         b"cancel of running work",
-        cancel == i64::from(EALREADY),
-        cancel,
+        long_cancel == Some(EALREADY),
+        i64::from(long_cancel.unwrap_or(-1)),
     )?;
-    check(b"running read", long > 0, long)
+    check(b"running read", long.is_some_and(|v| v > 0), i64::from(long.unwrap_or(-1)))?;
+    check(
+        b"hardlink tail ran",
+        h2_res == Some(8),
+        i64::from(h2_res.unwrap_or(-1)),
+    )?;
+    Ok(())
 }
 
 /// Cancel `target` with `flags`: the cancel's result, and the number

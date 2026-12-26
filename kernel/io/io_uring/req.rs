@@ -782,9 +782,16 @@ pub fn run_chain(mut c: Vec<IoReq>, w: &iowq::Running<'_>) {
         if !core::mem::take(&mut first) {
             w.begin(&req);
         }
-        if failed || w.canceled() {
+        if failed {
             req.cancel();
-            failed = true;
+            continue;
+        }
+        if w.canceled() {
+            let hard = req.sqe_flags & IOSQE_IO_HARDLINK != 0;
+            req.cancel();
+            if !hard {
+                failed = true;
+            }
             continue;
         }
         match req.run_linked(None, Some(w), &mut c) {

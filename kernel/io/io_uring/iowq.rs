@@ -114,16 +114,35 @@ impl Work {
         }
     }
 
+    /// Whether this work item belongs to the unbound io-wq pool.
+    fn unbound(&self) -> bool {
+        match &self.kind {
+            WorkKind::Dio(_) => false,
+            WorkKind::Req(o) => o.unbound(),
+            WorkKind::Chain(c) => c.iter().any(IoReq::unbound),
+        }
+    }
+
     /// Run it to its end in the worker `w`; unrun (ECANCELED) if a
     /// cancel found it there first (Linux io_wq_submit_work:
-    /// IO_WQ_WORK_CANCEL)
+    /// IO_WQ_WORK_CANCEL). Chains handle cancellation per link in
+    /// `run_chain` so `IOSQE_IO_HARDLINK` tails still execute.
     fn run(self, w: &Running<'_>) {
-        if w.canceled() {
-            return self.cancel();
-        }
         match self.kind {
-            WorkKind::Dio(r) => r.dio_issue_blocking(),
-            WorkKind::Req(o) => o.run(w),
+            WorkKind::Dio(r) => {
+                if w.canceled() {
+                    r.dio_cancel();
+                } else {
+                    r.dio_issue_blocking();
+                }
+            }
+            WorkKind::Req(o) => {
+                if w.canceled() {
+                    o.cancel();
+                } else {
+                    o.run(w);
+                }
+            }
             WorkKind::Chain(c) => run_chain(c, w),
         }
     }
@@ -464,12 +483,26 @@ impl IoWq {
                 gone.push_back(w);
             }
         }
-        while let Some(w) = gone.pop_front() {
+        let mut requeue = BoxList::new();
+        while let Some(mut w) = gone.pop_front() {
             found.ended += 1;
-            (*w).cancel();
+            match &mut w.kind {
+                WorkKind::Chain(c)
+                    if c.len() > 1 && c[0].sqe_flags & super::abi::IOSQE_IO_HARDLINK != 0 =>
+                {
+                    let head = c.remove(0);
+                    head.cancel();
+                    requeue.push_back(w);
+                }
+                _ => (*w).cancel(),
+            }
         }
         if found.ended == 0 || all {
             self.cancel_running(t, all, &mut found);
+        }
+        while let Some(w) = requeue.pop_front() {
+            let unbound = w.unbound();
+            self.queue(w, unbound);
         }
         found
     }
