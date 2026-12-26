@@ -94,6 +94,17 @@ enum FolioKind {
     Shmem { index: u64 },
 }
 
+/// A classified, locked folio: what the steps of `shrink_folio_list`
+/// after the classification are told about it (Linux passes the folio,
+/// which carries its mapping and index)
+struct Victim<'a, 'p, I> {
+    phys: u64,
+    pg: &'a Page,
+    kind: FolioKind,
+    /// The host inode (None for an anonymous folio)
+    inode: Option<&'p I>,
+}
+
 /// Operations backing the unified `shrink_folio_list` state machine.
 /// Monomorphized over zero-sized `KernelReclaimOps` in production (zero
 /// runtime overhead) and over an in-memory harness in host unit tests.
@@ -132,13 +143,7 @@ trait ReclaimOps<'a> {
     ) -> Result<Option<Self::UmountPin<'u>>, ReclaimFate>;
 
     /// Test and clear PTE accessed bits; returns `(referenced_ptes, vm_locked)`.
-    fn folio_referenced(
-        &mut self,
-        phys: u64,
-        pg: &'a Page,
-        kind: &FolioKind,
-        inode_pin: Option<&Self::InodePin>,
-    ) -> (usize, bool);
+    fn folio_referenced(&mut self, f: &Victim<'a, '_, Self::InodePin>) -> (usize, bool);
 
     /// Allocate a swap slot and insert an anonymous folio into the swap cache
     /// if not already cached (Linux `add_to_swap`).
@@ -147,10 +152,7 @@ trait ReclaimOps<'a> {
     /// Unmap all PTEs referencing this folio (Linux `try_to_unmap`).
     fn try_to_unmap(
         &mut self,
-        phys: u64,
-        pg: &'a Page,
-        kind: &FolioKind,
-        inode_pin: Option<&Self::InodePin>,
+        f: &Victim<'a, '_, Self::InodePin>,
         anon_swap: Option<SwapEntry>,
     ) -> UnmapResult;
 
@@ -158,13 +160,9 @@ trait ReclaimOps<'a> {
     /// - Anon: write dirty swap-cache folio to `anon_swap`
     /// - File: write dirty file folio via `Aops::writepage` (`kswapd0` only)
     /// - Shmem: allocate swap slot, write folio, duplicate slot ref
-    #[allow(clippy::too_many_arguments)]
     fn pageout(
         &mut self,
-        phys: u64,
-        pg: &'a Page,
-        kind: &FolioKind,
-        inode_pin: Option<&Self::InodePin>,
+        f: &Victim<'a, '_, Self::InodePin>,
         lock: &Self::Lock,
         anon_swap: Option<SwapEntry>,
         opts: ReclaimOpts,
@@ -174,9 +172,7 @@ trait ReclaimOps<'a> {
     /// `__remove_mapping`).
     fn remove_mapping(
         &mut self,
-        phys: u64,
-        kind: &FolioKind,
-        inode_pin: Option<&Self::InodePin>,
+        f: &Victim<'a, '_, Self::InodePin>,
         swap: Option<SwapEntry>,
     ) -> bool;
 
@@ -252,20 +248,15 @@ impl ReclaimOps<'static> for KernelReclaimOps {
         }
     }
 
-    fn folio_referenced(
-        &mut self,
-        phys: u64,
-        pg: &'static Page,
-        kind: &FolioKind,
-        inode_pin: Option<&Self::InodePin>,
-    ) -> (usize, bool) {
-        if pg.mapcount() == 0 {
+    fn folio_referenced(&mut self, f: &Victim<'static, '_, InodeRef>) -> (usize, bool) {
+        let phys = f.phys;
+        if f.pg.mapcount() == 0 {
             return (0, false);
         }
-        match *kind {
+        match f.kind {
             FolioKind::Anon => crate::mm::vma::rmap::folio_referenced_anon(phys),
             FolioKind::File { index } | FolioKind::Shmem { index } => {
-                let Some(inode) = inode_pin else {
+                let Some(inode) = f.inode else {
                     return (0, false);
                 };
                 let (refs, locked, _exec) =
@@ -299,16 +290,14 @@ impl ReclaimOps<'static> for KernelReclaimOps {
 
     fn try_to_unmap(
         &mut self,
-        phys: u64,
-        pg: &'static Page,
-        kind: &FolioKind,
-        inode_pin: Option<&Self::InodePin>,
+        f: &Victim<'static, '_, InodeRef>,
         anon_swap: Option<SwapEntry>,
     ) -> UnmapResult {
-        if pg.mapcount() == 0 {
+        let phys = f.phys;
+        if f.pg.mapcount() == 0 {
             return UnmapResult::Unmapped;
         }
-        match *kind {
+        match f.kind {
             FolioKind::Anon => {
                 let Some(e) = anon_swap else {
                     return UnmapResult::Busy;
@@ -316,7 +305,7 @@ impl ReclaimOps<'static> for KernelReclaimOps {
                 crate::mm::vma::rmap::try_to_unmap(phys, e)
             }
             FolioKind::File { index } | FolioKind::Shmem { index } => {
-                let Some(inode) = inode_pin else {
+                let Some(inode) = f.inode else {
                     return UnmapResult::Busy;
                 };
                 crate::mm::vma::rmap::try_to_unmap_file(inode.i_mapping(), index, phys)
@@ -326,15 +315,13 @@ impl ReclaimOps<'static> for KernelReclaimOps {
 
     fn pageout(
         &mut self,
-        phys: u64,
-        pg: &'static Page,
-        kind: &FolioKind,
-        inode_pin: Option<&Self::InodePin>,
+        f: &Victim<'static, '_, InodeRef>,
         lock: &Self::Lock,
         anon_swap: Option<SwapEntry>,
         opts: ReclaimOpts,
     ) -> Result<Option<SwapEntry>, ReclaimFate> {
-        match *kind {
+        let (phys, pg) = (f.phys, f.pg);
+        match f.kind {
             FolioKind::Anon => {
                 let Some(e) = anon_swap else {
                     return Err(ReclaimFate::Activate);
@@ -354,7 +341,7 @@ impl ReclaimOps<'static> for KernelReclaimOps {
                 Ok(Some(e))
             }
             FolioKind::File { index } => {
-                let Some(inode) = inode_pin else {
+                let Some(inode) = f.inode else {
                     return Err(ReclaimFate::Keep);
                 };
                 // Dirty file writeback from reclaim (Linux shrink_folio_list):
@@ -382,16 +369,16 @@ impl ReclaimOps<'static> for KernelReclaimOps {
 
     fn remove_mapping(
         &mut self,
-        phys: u64,
-        kind: &FolioKind,
-        inode_pin: Option<&Self::InodePin>,
+        f: &Victim<'static, '_, InodeRef>,
         swap: Option<SwapEntry>,
     ) -> bool {
-        match *kind {
+        let phys = f.phys;
+        match f.kind {
             FolioKind::Anon => swap.is_some_and(|e| swap_state::delete_frozen(e, phys, 2)),
-            FolioKind::File { index } => inode_pin
+            FolioKind::File { index } => f
+                .inode
                 .is_some_and(|inode| filemap::remove_mapping(inode.i_mapping(), phys, index, None)),
-            FolioKind::Shmem { index } => inode_pin.is_some_and(|inode| {
+            FolioKind::Shmem { index } => f.inode.is_some_and(|inode| {
                 swap.is_some_and(|e| {
                     filemap::remove_mapping(inode.i_mapping(), phys, index, Some(e))
                 })
@@ -468,8 +455,14 @@ fn shrink_one_folio_with<'a, O: ReclaimOps<'a>>(
 
     // Step 3: Reference/accessed check — honors `opts.ignore_references`
     // uniformly for anon, shmem, AND file pages (Linux `folio_check_references`)
+    let f = Victim {
+        phys,
+        pg,
+        kind,
+        inode: inode_pin.as_ref(),
+    };
     if !opts.ignore_references {
-        let (refs, vm_locked) = ops.folio_referenced(phys, pg, &kind, inode_pin.as_ref());
+        let (refs, vm_locked) = ops.folio_referenced(&f);
         match crate::mm::vma::rmap::check_references(pg, refs, vm_locked) {
             FolioRef::Unevictable => return ReclaimFate::Unevictable,
             FolioRef::Activate => return ReclaimFate::Activate,
@@ -489,21 +482,20 @@ fn shrink_one_folio_with<'a, O: ReclaimOps<'a>>(
     };
 
     // Step 4b: Unmap from all page tables via reverse map (`try_to_unmap`)
-    match ops.try_to_unmap(phys, pg, &kind, inode_pin.as_ref(), anon_swap) {
+    match ops.try_to_unmap(&f, anon_swap) {
         UnmapResult::Unmapped => {}
         UnmapResult::Unevictable => return ReclaimFate::Unevictable,
         UnmapResult::Busy => return ReclaimFate::Activate,
     }
 
     // Step 5: Kind-specific writeout/swapout
-    let remove_swap = match ops.pageout(phys, pg, &kind, inode_pin.as_ref(), &lock, anon_swap, opts)
-    {
+    let remove_swap = match ops.pageout(&f, &lock, anon_swap, opts) {
         Ok(s) => s,
         Err(fate) => return fate,
     };
 
     // Step 6: Shared `remove_mapping` (refcount freeze 2 -> 0) + free
-    if !ops.remove_mapping(phys, &kind, inode_pin.as_ref(), remove_swap) {
+    if !ops.remove_mapping(&f, remove_swap) {
         return ReclaimFate::Keep;
     }
     ops.unlock_and_free_frozen(phys, lock);
@@ -1152,14 +1144,8 @@ mod tests {
             Ok(Some(()))
         }
 
-        fn folio_referenced(
-            &mut self,
-            phys: u64,
-            _pg: &'a Page,
-            _kind: &FolioKind,
-            _inode_pin: Option<&Self::InodePin>,
-        ) -> (usize, bool) {
-            let m = &mut self.meta[Self::idx(phys)];
+        fn folio_referenced(&mut self, f: &Victim<'a, '_, Self::InodePin>) -> (usize, bool) {
+            let m = &mut self.meta[Self::idx(f.phys)];
             let refs = core::mem::take(&mut m.referenced_ptes);
             (refs, m.vm_locked)
         }
@@ -1185,13 +1171,11 @@ mod tests {
 
         fn try_to_unmap(
             &mut self,
-            phys: u64,
-            pg: &'a Page,
-            _kind: &FolioKind,
-            _inode_pin: Option<&Self::InodePin>,
+            f: &Victim<'a, '_, Self::InodePin>,
             _anon_swap: Option<SwapEntry>,
         ) -> UnmapResult {
-            let m = &mut self.meta[Self::idx(phys)];
+            let pg = f.pg;
+            let m = &mut self.meta[Self::idx(f.phys)];
             if m.vm_locked || m.dma_pinned {
                 return UnmapResult::Unevictable;
             }
@@ -1204,16 +1188,14 @@ mod tests {
 
         fn pageout(
             &mut self,
-            phys: u64,
-            pg: &'a Page,
-            kind: &FolioKind,
-            _inode_pin: Option<&Self::InodePin>,
+            f: &Victim<'a, '_, Self::InodePin>,
             _lock: &Self::Lock,
             anon_swap: Option<SwapEntry>,
             opts: ReclaimOpts,
         ) -> Result<Option<SwapEntry>, ReclaimFate> {
-            let m = &mut self.meta[Self::idx(phys)];
-            match *kind {
+            let pg = f.pg;
+            let m = &mut self.meta[Self::idx(f.phys)];
+            match f.kind {
                 FolioKind::Anon => {
                     let e = anon_swap.ok_or(ReclaimFate::Activate)?;
                     if pg.is_dirty() {
@@ -1249,13 +1231,12 @@ mod tests {
 
         fn remove_mapping(
             &mut self,
-            phys: u64,
-            kind: &FolioKind,
-            _inode_pin: Option<&Self::InodePin>,
+            f: &Victim<'a, '_, Self::InodePin>,
             swap: Option<SwapEntry>,
         ) -> bool {
+            let phys = f.phys;
             let pg = &self.pages[Self::idx(phys)];
-            let state_ok = match *kind {
+            let state_ok = match f.kind {
                 FolioKind::Anon => swap.is_some(),
                 FolioKind::File { .. } => !pg.is_dirty() && swap.is_none(),
                 FolioKind::Shmem { .. } => swap.is_some(),
