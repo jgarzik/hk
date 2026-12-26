@@ -1558,6 +1558,122 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
+- **net: tcp: an error for a segment the owner just sent is judged by
+  stale window edges** (C1). `Out::xmit` (`net/tcp/cb.rs`) has the
+  socket's owner receive what it sent to this host (`Link::rx_flush`)
+  before the step ends and `TcpSock::apply` publishes `Snap`, and
+  `TcpSock::err_owned` (`net/tcp/mod.rs`) checks the error against
+  `Snap`: an ICMP error that comes back at once for a connect's SYN
+  (state still CLOSED there), for a later segment of a burst (beyond
+  the old `snd_max`: counted as LINUX_MIB_OUTOFWINDOWICMPS) or for a
+  deferred Fast Open SYN is dropped. Linux tcp_v4_err and tcp_v6_err
+  read sk_state, snd_una and snd_nxt as the owner has them at that
+  moment. Publish what the error check reads before the owner receives
+  what it sent.
+- **net: softnet receive allocates as a sleeping task** (C1).
+  `softnet_thread` (`net/core/dev.rs`) polls with no GFP named, where
+  `netif_rx_flush_local` names `Gfp::ATOMIC`: an allocation under a spin
+  lock there fails the boot (`MIGHT_ALLOC:FAIL`), as `RaQueue::push`
+  (`net/inet6/ndisc.rs`) does on a router advertisement, which also
+  allocates on every push after a drain; any other waits for memory.
+  Linux net_rx_action is a softirq: every allocation is GFP_ATOMIC and
+  fails. Poll under `Gfp::ATOMIC`, and make every allocation of the
+  receive path fallible or preallocated.
+- **net: ipv6: a router advertisement's work is allocated without a
+  way to fail** (C1). `ndisc::recv_ra` builds its `Work` with
+  `Work::new` (`box_nofail`) in atomic context, where no memory panics,
+  and `parse_nd_opts` reserves its prefix list outside
+  `kalloc::may_fail`. Preallocate the device's advertisement work and
+  reserve through `util::kmem`.
+- **net: ipv6: a duplicate found late ends a detection run that is
+  over** (C1). `Inet6Ifaddr::dad_fail` (`net/inet6/ifaddr.rs`) sets
+  `Dad::Post` and IFA_F_DADFAILED whatever the state, after `recv_ns`
+  and `recv_na` read IFA_F_TENTATIVE with no lock: an address whose run
+  just ended is marked failed and not tentative, and one parked by link
+  down (`Dad::Pre`) never runs detection again. Linux
+  addrconf_dad_failure acts only if addrconf_dad_end finds
+  INET6_IFADDR_STATE_DAD under ifp->lock. Test the state under `meta`
+  and set both flags there.
+- **net: `OptIn::bytes` cannot fail** (C1). `OptIn::bytes`
+  (`net/socket.rs`) makes its buffer with `vec!`, of a size the caller
+  gives: `read_fprog` (`net/core/filter.rs`) asks for a whole classic
+  program. Linux copy_bpf_fprog_from_user and memdup_sockptr return
+  ENOMEM. Use `kmem::try_vec`.
+- **net: ipv6: a queued ICMPv6 error forgets the error packet's hop
+  limit, class and destination** (C1). `af_inet6::ipv6_icmp_error`
+  fills `RxInfo` with ttl and tos 0 and the quoted packet's source as
+  destination, so IPV6_HOPLIMIT and IPV6_TCLASS on MSG_ERRQUEUE are 0.
+  Linux ipv6_recv_error reads them from the ICMPv6 packet's own IPv6
+  header (ip6_datagram_recv_common_ctl, _specific_ctl). Carry the
+  error packet's `RxInfo` in `Icmp6Err`, as `IcmpErr` does.
+- **net: udp: a socket bound to a v4-mapped address may send to a
+  native IPv6 one** (C1). `UdpSock::sendmsg6` (`net/udp/mod.rs`) fails
+  EINVAL from a v4-mapped source address where Linux ip6_dst_lookup_tail
+  fails EAFNOSUPPORT, and `bind6` to a v4-mapped multicast or broadcast
+  address clears `saddr`, after which `connect6` and `sendmsg6` see no
+  v4-mapped source at all. Linux __inet6_bind keeps np->saddr for every
+  v4-mapped address. Test the bound address (`rcv_saddr`) too.
+- **net: IPV6_V6ONLY races with bind** (C1). `PingSock::setsockopt`
+  (`net/inet/ping.rs`) sets IPV6_V6ONLY without `op`, and
+  `TcpSock::bind6` (`net/tcp/ops.rs`) and `UdpSock::bind6` test
+  `v6only()` before they take the socket lock: a socket can end up
+  bound to a v4-mapped address with IPV6_V6ONLY set. Linux
+  do_ipv6_setsockopt and __inet6_bind both run under lock_sock. Set and
+  test it under the socket's lock.
+- **net: ipv6: an address on a device that is down counts as having a
+  local route** (C1). `park_addr` (`net/inet6/ifaddr.rs`) and
+  `Fib6::del_ifaddr` (`net/inet6/fib.rs`) keep the shared local route
+  of an address while any other device lists it, parked or not: two
+  devices that keep one address over link down leave its local route
+  behind. Linux has one local route per address (ifp->rt), deleted with
+  it or in addrconf_ifdown. Count only devices that are up.
+- **net: ipv6: an address added to a device that is down gets routes**
+  (C1). `Fib6::add_ifaddr` and `mod_ifaddr` (`net/inet6/fib.rs`) install
+  the local and on-link routes whatever the device's state, and
+  `ip6_route_output` then picks a route through a down device. Linux
+  fib6_nh_init refuses a device that is not IFF_UP (ENETDOWN, which
+  addrconf_prefix_route ignores) and inserts ifp->rt only when
+  detection completes. Install none until `inet6dev_up`.
+- **net: ipv6: a duplicate route add replaces the route it refuses**
+  (C1). `Fib6Table::insert` (`net/inet6/fib.rs`), finding an expiring
+  route of the same device and no gateway, puts the new route in its
+  place (type, protocol, source and MTU with it) and returns EEXIST.
+  Linux fib6_add_rt2node changes the route that is there: its expiry,
+  RTF_ADDRCONF and RTF_PREFIX_RT cleared, and its MTU. Change it in
+  place.
+- **net: ipv6: an address that never expires makes its prefix route
+  expire** (C1). `Fib6::cleanup_prefix_route` (`net/inet6/fib.rs`)
+  takes `valid_until()` of an advertised address with an infinite
+  valid lifetime as an expiry, so the route is RTF_EXPIRES for good.
+  Keep the route as it is for such an address.
+- **net: ipv6: IPV6_ADDRFORM and group lists reserve outside
+  `kalloc::may_fail`** (C1). `Inet6::setsockopt`
+  (`net/inet6/af_inet6.rs`) calls `Vec::try_reserve` directly. Use
+  `kmem::try_reserve`.
+- **net: tcp: bind refuses a multicast or broadcast address** (C1).
+  `TcpSock::bind` (`net/tcp/ops.rs`) fails EADDRNOTAVAIL for
+  `RouteType::Multicast` and `Broadcast`. Linux __inet_bind takes them
+  (inet_addr_valid_or_nonlocal) and clears inet_saddr.
+- **net: a send that times out waiting for room arms no SIGIO** (C1).
+  `Sock::wmem_wait` (`net/wmem.rs`) returns EAGAIN at the end of
+  SO_SNDTIMEO with `wqf::NOSPACE` cleared by the wait. Linux
+  sock_alloc_send_pskb sets SOCKWQ_ASYNC_NOSPACE and SOCK_NOSPACE again
+  before it fails. Go round the loop once more as Linux does.
+- **net: udp: a corked IPv6 datagram that cannot grow is not counted**
+  (C1). `UdpSock::append` (`net/udp/mod.rs`) returns ENOBUFS for
+  `Cork::V6` without IPSTATS_MIB_OUTDISCARDS (Linux ip6_append_data)
+  or UDP_MIB_SNDBUFERRORS (udpv6_sendmsg), and both corks reserve
+  outside `kalloc::may_fail`.
+- **net: ipv6: `skip_exthdr` passes the end of a cut packet** (C1).
+  `ipv6::skip_exthdr` (`net/inet6/ipv6.rs`) adds an extension header's
+  length without looking whether the packet holds it, and can return a
+  start beyond the packet, against its own contract. Return None.
+- **net: tests the Packet Too Big and advertisement fixes lack** (C1).
+  `user/boot_tester/net/tcp/err6.rs` has no case for an MTU below 1280
+  nor for SO_ERROR staying 0 with IPV6_PMTUDISC_DONT;
+  `net/ndisc_na.rs` none for a target link-layer option of the wrong
+  length; `net/ndisc_ra.rs` none for an address with less than two
+  hours left nor for a valid lifetime of 0.
 - **cgroup: control files are cut at a page** (C1). `OpenAttr::fill`
   (`fs/filesystems/kernfs/vfs.rs`) cuts every attribute's text at
   `ATTR_MAX - 1`, cgroup files included, so `cgroup.procs` and
