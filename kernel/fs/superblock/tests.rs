@@ -8,8 +8,8 @@ static EVICTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Checks the context its inodes are evicted in: the shutdown of a
 /// last active reference, s_umount held for writing, with its
-/// superblock's memory intact (a passive reference can be taken,
-/// and dropped, harmlessly)
+/// superblock's memory intact (a reference to it can be taken, and
+/// dropped, harmlessly)
 struct EvictOps;
 
 impl InodeOps for EvictOps {
@@ -39,7 +39,7 @@ static EVICT_OPS: EvictOps = EvictOps;
 
 /// A buffer write error reaches s_wb_err through a `Weak`
 /// with no reference taken (syncfs reports it), and harmlessly once
-/// the superblock's last passive reference went
+/// the superblock's last reference went
 #[test]
 fn wb_err_through_weak() {
     let sb = alloc_super(FsType::Static(&T1), &NULL_SUPER_OPS, 0).unwrap();
@@ -262,13 +262,13 @@ fn get(t: &'static FileSystemType) -> Result<SbActive, KernelError> {
     vfs_get_tree(&FsContext::new(t, b"")).map(SbLocked::unlock)
 }
 
-/// A temporary passive reference (a walker's) that outlives the last active one (the umount): the
-/// shutdown runs in the active put, under s_umount, and the
-/// passive put afterwards only frees the memory
+/// A reference to its memory that outlives the last active one (the
+/// umount): the shutdown runs in the active put, under s_umount, and
+/// the drop afterwards only frees the memory
 #[test]
-fn passive_ref_outliving_umount_runs_no_shutdown() {
+fn memory_ref_outliving_umount_runs_no_shutdown() {
     let active = get(&T1).unwrap();
-    let passive = Arc::clone(&active);
+    let mem = Arc::clone(&active);
     let other = active.clone();
     drop(active);
     assert!(
@@ -277,25 +277,25 @@ fn passive_ref_outliving_umount_runs_no_shutdown() {
     );
     assert_eq!(EVICTS.load(Ordering::Relaxed), 0);
     drop(other);
-    // The last active put shut it down, though `passive` lives on
-    assert!(passive.get_root().is_none());
-    assert!(passive.super_flags(SB_DYING) && passive.super_flags(SB_DEAD));
+    // The last active put shut it down, though `mem` lives on
+    assert!(mem.get_root().is_none());
+    assert!(mem.super_flags(SB_DYING) && mem.super_flags(SB_DEAD));
     assert_eq!(EVICTS.load(Ordering::Relaxed), 1);
     // Walkers no longer reach it
     let mut seen = false;
     walk(
-        |sb| seen |= Arc::ptr_eq(sb, &passive),
+        |sb| seen |= Arc::ptr_eq(sb, &mem),
         |l| T1.fs_supers.access(l),
         super_lock_shared,
     );
     assert!(!seen);
-    let gone = Arc::downgrade(&passive);
-    drop(passive);
+    let gone = Arc::downgrade(&mem);
+    drop(mem);
     assert!(gone.upgrade().is_none());
     assert_eq!(EVICTS.load(Ordering::Relaxed), 1);
 }
 
-/// An inode keeps its superblock (a passive reference): one held
+/// An inode keeps its superblock's memory: one held
 /// past the shutdown (a bug) still finds it, with its list, and its
 /// eviction unlinks it there before the memory goes
 #[test]
@@ -318,11 +318,11 @@ fn inode_keeps_its_superblock() {
 #[test]
 fn busy_inode_poisoned() {
     let sb = get(&T5).unwrap();
-    let passive = Arc::clone(&sb);
+    let mem = Arc::clone(&sb);
     drop(sb);
-    assert!(passive.s_fs_info.is_none());
+    assert!(mem.s_fs_info.is_none());
     assert_eq!(T5_DROPS.load(Ordering::Relaxed), 1);
-    drop(passive);
+    drop(mem);
     T5_KEEP.store(true, Ordering::Relaxed);
     let sb = get(&T5).unwrap();
     T5_KEEP.store(false, Ordering::Relaxed);
@@ -330,7 +330,7 @@ fn busy_inode_poisoned() {
     drop(sb);
     let s = w.upgrade().unwrap();
     assert!(s.super_flags(SB_DEAD));
-    // SAFETY: a passive reference is held, and the busy inode keeps
+    // SAFETY: the superblock is held, and the busy inode keeps
     // the data T5's put_super left (`kill_fs_info_rcu`)
     assert!(unsafe { s.fs_info_ref::<T5Data>() }.is_some());
     drop(s);
@@ -374,9 +374,10 @@ fn evict_overlapping_shutdown_panics() {
 }
 
 /// `sget` shares a live superblock (Linux grab_super: one more
-/// active reference) and never a dead one, even while a passive
-/// reference keeps it listed; a new one is filled once, listed and
-/// locked, born only after; a failed fill shuts the new one down
+/// active reference) and never a dead one, even while a walker's
+/// passive reference keeps it listed (the walk goes on from it, and
+/// its put unlists it); a new one is filled once, listed and locked,
+/// born only after; a failed fill shuts the new one down
 /// (deactivate_locked_super)
 #[test]
 fn sget_shares_live_not_dead() {
@@ -389,31 +390,66 @@ fn sget_shares_live_not_dead() {
     assert!(Arc::ptr_eq(&a, &b));
     assert_eq!(T2_FILLS.load(Ordering::Relaxed), 1);
     assert_eq!(a.s_active.load(Ordering::Relaxed), 2);
-    let passive = Arc::clone(&a);
+    let hold = next_live(None, |l| T2.fs_supers.access(l)).unwrap();
+    assert!(Arc::ptr_eq(&hold, &a));
+    let mem = Arc::clone(&a);
     drop((a, b));
-    assert!(passive.super_flags(SB_DEAD));
+    assert!(mem.super_flags(SB_DEAD));
+    assert!(mem.s_list.is_linked() && mem.s_instances.is_linked());
     let c = get(&T2).unwrap();
-    assert!(!Arc::ptr_eq(&c, &passive));
+    assert!(!Arc::ptr_eq(&c, &mem));
     assert_eq!(c.s_active.load(Ordering::Relaxed), 1);
     assert_eq!(T2_FILLS.load(Ordering::Relaxed), 2);
+    // The walk goes on from the dead one it holds to the one listed
+    // after it
+    let mut cur = hold;
+    let mut seen = false;
+    while let Some(next) = next_live(Some(&cur), |l| &l.supers) {
+        seen |= Arc::ptr_eq(&next, &c);
+        cur = next;
+    }
+    assert!(seen);
+    drop(cur);
+    assert!(!mem.s_list.is_linked() && !mem.s_instances.is_linked());
 }
 
 /// s_fs_info goes at the filesystem's kill_sb (Linux: in thread
 /// context, the shutdown's), not with the superblock's memory: a
-/// passive reference outliving the umount finds none; a reference
-/// taken before keeps the data until it drops
+/// reference to the superblock outliving the umount finds none; a
+/// reference to the data taken before keeps it until it drops
 #[test]
 fn fs_info_goes_at_kill_sb() {
     let active = get(&T4).unwrap();
-    let passive = Arc::clone(&active);
+    let mem = Arc::clone(&active);
     let held = active.fs_info::<T4Data>().unwrap();
     assert!(active.fs_info::<NullData>().is_none());
     drop(active);
-    assert!(passive.fs_info::<T4Data>().is_none());
-    assert!(passive.s_fs_info.is_none());
+    assert!(mem.fs_info::<T4Data>().is_none());
+    assert!(mem.s_fs_info.is_none());
     assert_eq!(T4_DROPS.load(Ordering::Relaxed), 0);
     drop(held);
     assert_eq!(T4_DROPS.load(Ordering::Relaxed), 1);
-    drop(passive);
+    drop(mem);
     assert_eq!(T4_DROPS.load(Ordering::Relaxed), 1);
+}
+
+fn t7_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
+    get_tree_nodev(fc, &NULL_SUPER_OPS, |sb| {
+        t_fill(sb, &crate::fs::inode::NULL_INODE_OPS)
+    })
+}
+
+static T7: FileSystemType = FileSystemType::new_static("sbtest7", 0, t7_mount, kill_anon_super);
+
+/// The shutdown takes a superblock off both lists (Linux put_super: the
+/// last passive reference), whatever still holds its memory: a list
+/// never reaches one whose memory is being released
+#[test]
+fn shutdown_unlists_with_memory_held() {
+    let active = get(&T7).unwrap();
+    let mem = Arc::clone(&active);
+    assert!(mem.s_list.is_linked() && mem.s_instances.is_linked());
+    drop(active);
+    assert!(mem.super_flags(SB_DEAD));
+    assert!(!mem.s_list.is_linked() && !mem.s_instances.is_linked());
 }

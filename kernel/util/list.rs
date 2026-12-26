@@ -17,9 +17,15 @@
 //!   by default) whose items carry an [`Owner`] mark,
 //!   so removing or stepping from any given item is safe in O(1): a
 //!   dentry's children.
-//! - [`WeakList`]: the list holds a `Weak` per entry, which leaves it in
-//!   its own teardown: superblocks, a superblock's mounts (inodes are on
-//!   `fs::inode::InodeList`s, which hold no reference).
+//!
+//! No list here holds an entry weakly: a walk forms `&Item`, and the
+//! links are read and written through the neighbours, so an item must
+//! be off every list before its last reference is dropped (its `Drop`
+//! holds `&mut Item`). A list of objects that leave it in their
+//! teardown holds a reference to their memory instead, given back by
+//! the unlink: superblocks (`fs::superblock::put_super`), a
+//! superblock's mounts, the AF_UNIX tables. (Inodes are on
+//! `fs::inode::InodeList`s, which hold no reference.)
 //!
 //! A list and the links of its entries are only touched under the lock
 //! that owns the list (the caller's: `&mut List` is that proof); the
@@ -28,7 +34,7 @@
 //! a list, the ends hold null), which [`PtrList`] checks on insert.
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
@@ -771,13 +777,40 @@ impl<A: Adapter> PtrList<A, Arc<A::Item>> {
 
     /// A new reference to the first entry `f` accepts, left on the list
     /// (Linux skb_queue_walk + a get under the list's lock)
-    pub fn find_arc(&self, mut f: impl FnMut(&A::Item) -> bool) -> Option<Arc<A::Item>> {
-        let p = core::ptr::from_ref(self.iter().find(|x| f(x))?);
-        // SAFETY: an entry of the list, which owns a strong reference to
-        // it from Arc::into_raw (type invariant)
-        unsafe { Arc::increment_strong_count(p) };
-        // SAFETY: the reference just taken, of an Arc allocation
-        Some(unsafe { Arc::from_raw(p) })
+    pub fn find_arc(&self, f: impl FnMut(&A::Item) -> bool) -> Option<Arc<A::Item>> {
+        // SAFETY: from the front: no entry is named
+        unsafe { self.find_arc_after(None, f) }
+    }
+
+    /// A new reference to the first entry after `after` (None: from the
+    /// front) that `f` accepts, left on the list (Linux
+    /// list_for_each_entry_continue + a get under the list's lock)
+    ///
+    /// # Safety
+    /// `after` is on this list.
+    pub unsafe fn find_arc_after(
+        &self,
+        after: Option<&A::Item>,
+        mut f: impl FnMut(&A::Item) -> bool,
+    ) -> Option<Arc<A::Item>> {
+        let mut cur = match after {
+            // SAFETY: on this list (the caller)
+            Some(a) => unsafe { self.list.next(core::ptr::from_ref(a)) },
+            None => self.list.front(),
+        };
+        while let Some(p) = cur {
+            // SAFETY: an entry of the list, which owns a strong
+            // reference to it from Arc::into_raw (type invariant)
+            if f(unsafe { &*p }) {
+                // SAFETY: as above: a live Arc allocation
+                unsafe { Arc::increment_strong_count(p) };
+                // SAFETY: the reference just taken
+                return Some(unsafe { Arc::from_raw(p) });
+            }
+            // SAFETY: `p` is on this list
+            cur = unsafe { self.list.next(p) };
+        }
+        None
     }
 }
 
@@ -1014,183 +1047,6 @@ impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> OwnedList<A, P> {
 impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> Default for OwnedList<A, P> {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// An [`Adapter`] whose items may be on a [`WeakList`]
-///
-/// # Safety
-/// `Item`'s `Drop` unlinks the item from every [`WeakList`] it is on
-/// through this link, under that list's lock, before any of its fields
-/// is dropped; and nothing else drops a linked item's fields. A
-/// [`WeakEntry`] hands out `&Item` on the strength of this alone.
-pub unsafe trait WeakAdapter: Adapter {}
-
-/// A [`List`] that holds a `Weak` reference to each entry: for objects
-/// that stay listed for their whole life and leave the list in their
-/// teardown (Linux super_blocks and fs_supers, whose entries
-/// __put_super and generic_shutdown_super unlink; an sb's s_mounts and
-/// s_inodes). A walker under the list's lock may meet an entry whose
-/// last strong reference is gone and whose teardown waits for that lock
-/// (Linux SB_DYING, I_FREEING): [`WeakEntry::upgrade`] fails for it
-/// (refcount_inc_not_zero).
-///
-/// The item's type keeps the contract the walkers rely on, and says
-/// so by implementing [`WeakAdapter`]: every entry leaves the list
-/// (`remove`) under its lock as the first step of its `Drop`, before
-/// any field is dropped, so a linked entry is never a dropped value.
-/// The list's `Weak` keeps the allocation, which is what lets an entry
-/// be upgraded from its link.
-///
-/// # Invariants
-/// Every item on `list` was inserted with `Weak::into_raw`: the list
-/// holds that weak reference until the item leaves it through
-/// `from_raw`.
-pub struct WeakList<A: WeakAdapter> {
-    list: List<A>,
-    /// It drops `Weak<Item>`s wherever it goes: Send/Sync as Weak's
-    _owns: PhantomData<Weak<A::Item>>,
-}
-
-impl<A: WeakAdapter> WeakList<A> {
-    pub const fn new() -> Self {
-        Self {
-            list: List::new(),
-            _owns: PhantomData,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.list.is_empty()
-    }
-
-    /// Append `item` (Linux list_add_tail); panics if it is on a list
-    /// through this link
-    pub fn push_back(&mut self, item: &Arc<A::Item>) {
-        assert!(A::link(item).claim(), "WeakList: item already linked");
-        // SAFETY: unlinked and claimed for this insert (the CAS); the
-        // weak reference keeps the allocation, and the item unlinks
-        // itself before it is dropped (`WeakAdapter`)
-        unsafe { self.list.push_back(Weak::into_raw(Arc::downgrade(item))) };
-    }
-
-    /// Prepend `item` (Linux list_add / hlist_add_head)
-    pub fn push_front(&mut self, item: &Arc<A::Item>) {
-        assert!(A::link(item).claim(), "WeakList: item already linked");
-        // SAFETY: as in push_back
-        unsafe { self.list.push_front(Weak::into_raw(Arc::downgrade(item))) };
-    }
-
-    /// Unlink `item` and hand back the list's weak reference (dropping
-    /// it never runs the item's `Drop`)
-    ///
-    /// # Safety
-    /// `item` is on this list.
-    pub unsafe fn remove(&mut self, item: &A::Item) -> Weak<A::Item> {
-        let p = core::ptr::from_ref::<A::Item>(item);
-        // SAFETY: on this list, which holds the weak reference from
-        // into_raw
-        unsafe {
-            self.list.remove(p);
-            Weak::from_raw(p)
-        }
-    }
-
-    /// Remove the first entry, handing back the list's weak reference
-    pub fn pop_front(&mut self) -> Option<Weak<A::Item>> {
-        // SAFETY: entries were inserted with into_raw
-        self.list.pop_front().map(|p| unsafe { Weak::from_raw(p) })
-    }
-
-    /// The entries, front to back (the list must not change meanwhile:
-    /// its lock is held for the walk)
-    pub fn iter(&self) -> WeakIter<'_, A> {
-        WeakIter {
-            list: self,
-            cur: self.list.front(),
-        }
-    }
-
-    /// The entries after `item`, which the walker holds (an `Arc`), so
-    /// it is still listed (Linux list_for_each_entry_continue)
-    ///
-    /// # Safety
-    /// `item` is on this list.
-    pub unsafe fn iter_after(&self, item: &A::Item) -> WeakIter<'_, A> {
-        WeakIter {
-            list: self,
-            // SAFETY: on this list (the caller)
-            cur: unsafe { self.list.next(item) },
-        }
-    }
-}
-
-impl<A: WeakAdapter> Drop for WeakList<A> {
-    fn drop(&mut self) {
-        while self.pop_front().is_some() {}
-    }
-}
-
-/// Iterator over a [`WeakList`]'s entries
-pub struct WeakIter<'a, A: WeakAdapter> {
-    list: &'a WeakList<A>,
-    cur: Option<*const A::Item>,
-}
-
-impl<'a, A: WeakAdapter> Iterator for WeakIter<'a, A> {
-    type Item = WeakEntry<'a, A>;
-    fn next(&mut self) -> Option<WeakEntry<'a, A>> {
-        let p = self.cur?;
-        // SAFETY: an entry of the borrowed list
-        self.cur = unsafe { self.list.list.next(p) };
-        Some(WeakEntry { p, _l: PhantomData })
-    }
-}
-
-/// One entry of a [`WeakList`], under the list's lock
-///
-/// # Invariants
-/// `p` is on the list borrowed for 'a, which holds a weak reference to
-/// it from `Weak::into_raw`.
-pub struct WeakEntry<'a, A: WeakAdapter> {
-    p: *const A::Item,
-    _l: PhantomData<&'a WeakList<A>>,
-}
-
-impl<'a, A: WeakAdapter> WeakEntry<'a, A> {
-    /// The item, possibly in its teardown (its last strong reference
-    /// gone, its `Drop` waiting for the list's lock): only what stays
-    /// valid until that `Drop` unlinks it may be used (no field has
-    /// been dropped yet; Linux reads a dying sb under sb_lock likewise)
-    pub fn get(&self) -> &'a A::Item {
-        // SAFETY: listed, so not dropped (`WeakAdapter`: an entry leaves
-        // the list before any of it is dropped, under the lock the
-        // borrowed list stands for)
-        unsafe { &*self.p }
-    }
-
-    /// The list's weak reference, borrowed
-    fn weak(&self) -> core::mem::ManuallyDrop<Weak<A::Item>> {
-        // SAFETY: the list holds this weak reference (type invariant);
-        // ManuallyDrop leaves it the list's
-        core::mem::ManuallyDrop::new(unsafe { Weak::from_raw(self.p) })
-    }
-
-    /// A strong reference, unless the item is in its teardown (Linux
-    /// refcount_inc_not_zero). It must not be dropped under the list's
-    /// lock: the last one's `Drop` takes that lock.
-    pub fn upgrade(&self) -> Option<Arc<A::Item>> {
-        self.weak().upgrade()
-    }
-
-    /// Some strong reference is alive
-    pub fn is_live(&self) -> bool {
-        self.weak().strong_count() != 0
-    }
-
-    /// Its strong references (a /proc refcount column)
-    pub fn strong_count(&self) -> usize {
-        self.weak().strong_count()
     }
 }
 

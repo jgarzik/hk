@@ -1616,32 +1616,16 @@ layout (file splits and moves), C6 redesign.
   KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
   know; Linux lookup_user_key answers EINVAL for those (only
   keyctl_read_key turns every lookup error into ENOKEY).
-- **util: a `WeakList` walker reads an item its last reference is
-  dropping** (C1). `WeakAdapter`'s contract (`util/list.rs`) is that the
-  item's `Drop` unlinks it under the list's lock, and
-  `WeakEntry::get` hands walkers `&Item` on that strength. The last
-  `Arc`'s drop forms `&mut Item` for `Drop::drop` before that lock is
-  taken, so a walker's `&Item` (and the list's own link reads) alias
-  it: `SuperBlock` on `SbLists.supers` and its type's `fs_supers`
-  (`fs/superblock.rs` `next_live`, `sget`), `UnixSock` on the
-  `UnixTable` buckets (`net/unix/mod.rs` `find_in`, the proc and diag
-  walks; a socket whose creation fails is dropped while linked), and
-  `Mount` on `SuperBlock.s_mounts`. Linux unlinks outside the free: a
-  superblock leaves `fs_supers` in generic_shutdown_super and
-  `super_blocks` at the put that takes `s_count` to zero under sb_lock
-  (walkers take `s_count` under it); unix_release_sock takes a socket
-  off its table, and lookups sock_hold under the table lock. Give each
-  list a counted reference to its entries and unlink at those points;
-  no entry is unlinked from its own `Drop`.
 - **util: list link pointers are narrowed through `&Item` and `&Link`**
   (C1). `List::lk` (`util/list.rs`) makes the stored link pointer from
   `A::link(&*item)`, a `&Link`, and `Adapter::item` steps back from it
-  to the item; `WeakList::remove` makes its `Weak::from_raw` pointer
-  from a `&Item`. Both reach memory outside the reference they came
-  from (the rest of the item; an `Arc`'s counts), against
-  `doc/UNSAFE.md` rule 7. Project the link with a raw-pointer adapter
-  function (`&raw const (*item).field`) and take the item pointer from
-  the owning pointer the list was given.
+  to the item; `PtrList::remove`, `remove_first`, `find_arc` and the
+  `OwnedList` steps make the pointer they hand to `P::from_raw` or
+  `Arc::increment_strong_count` from a `&Item`. Both reach memory
+  outside the reference they came from (the rest of the item; an
+  `Arc`'s counts), against `doc/UNSAFE.md` rule 7. Project the link
+  with a raw-pointer adapter function (`&raw const (*item).field`) and
+  take the item pointer from the one the list was given.
 - **x86: `TIOCSSERIAL` moves ttyS0 to a port nobody claimed** (C1).
   `UartPort::change_port` (`tty/serial_core.rs`) stores the new base
   in the driver (`SerialTty::set_port`, `arch/x86_64/serial.rs`)

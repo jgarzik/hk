@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use crate::sync::rcu::{RcuOnceArc, RcuReadGuard};
 use crate::sync::{LockedBy, UniqueOwner};
 use crate::sync::{SpinRwLock, Spinlock};
-use crate::util::list::{Link, WeakAdapter, WeakList};
+use crate::util::list::{Adapter, ArcList, Link};
 use ::core::mem::ManuallyDrop;
 use ::core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -314,7 +314,7 @@ pub struct FileSystemType {
     pub owner: Option<Arc<crate::module::Module>>,
 
     /// Its superblocks (Linux fs_supers, the sbs' s_instances, under
-    /// sb_lock): `FsSupers::new(WeakList::new())`
+    /// sb_lock): `FsSupers::new(ArcList::new())`
     pub fs_supers: FsSupers,
 }
 
@@ -332,13 +332,13 @@ impl FileSystemType {
             mount,
             kill_sb,
             owner: None,
-            fs_supers: FsSupers::new(WeakList::new()),
+            fs_supers: FsSupers::new(ArcList::new()),
         }
     }
 }
 
 /// [`FileSystemType::fs_supers`]
-pub type FsSupers = LockedBy<WeakList<SInstanceA>, SbLists>;
+pub type FsSupers = LockedBy<ArcList<SInstanceA>, SbLists>;
 
 /// Filesystem type flags
 pub mod fs_flags {
@@ -437,22 +437,14 @@ impl Drop for WriteAccess {
 crate::adapter!(pub SListA, SuperBlock, s_list);
 crate::adapter!(pub SInstanceA, SuperBlock, s_instances);
 crate::adapter!(pub MntInstanceA, super::mount::Mount, mnt_instance);
-// SAFETY: `SuperBlock`'s Drop takes itself off super_blocks and its
-// type's fs_supers under `SB_LOCK` before any field goes
-unsafe impl WeakAdapter for SListA {}
-// SAFETY: as `SListA`
-unsafe impl WeakAdapter for SInstanceA {}
-// SAFETY: a mount's one teardown (`Mount::cleanup`, from its Drop or
-// from the mntput that doomed it) takes it off its superblock's
-// `s_mounts` under that lock first
-unsafe impl WeakAdapter for MntInstanceA {}
 
 /// What sb_lock guards (Linux sb_lock): the list of every superblock
 /// (Linux super_blocks) and, through [`FsSupers`], each type's
-/// instances. Entries hold a `Weak` and leave at the superblock's last
-/// passive put (Linux put_super).
+/// instances. Each entry holds a reference to its superblock's memory,
+/// so a listed superblock is never one being dropped; it leaves both
+/// lists at its last passive put ([`put_super`]).
 pub struct SbLists {
-    supers: WeakList<SListA>,
+    supers: ArcList<SListA>,
 }
 
 // SAFETY: one instance, `SB_LOCK`'s, made here (the field is private)
@@ -463,7 +455,7 @@ unsafe impl UniqueOwner for SbLists {}
 /// flags' wait queue lock). Walkers drop it per superblock; no
 /// reference to a superblock is dropped under it.
 static SB_LOCK: Spinlock<SbLists> = Spinlock::new(SbLists {
-    supers: WeakList::new(),
+    supers: ArcList::new(),
 });
 
 /// Its shutdown has begun: no new active reference, walkers skip it
@@ -479,42 +471,63 @@ const SB_BORN: u32 = 1 << 29;
 /// shutdown
 const SB_ACTIVE: u32 = 1 << 30;
 
-/// The last passive reference is gone (Linux put_super's final part):
-/// off super_blocks and its type's fs_supers (the lists' contract,
-/// `WeakList`: no walker reaches it once its fields start to go), then
-/// its memory. The filesystem was shut down already, by its last
-/// active reference ([`SbActive`]), its ->put_super or ->kill_sb
-/// releasing `s_fs_info` (Linux), so nothing here sleeps; it takes
-/// sb_lock, so a passive reference is never dropped under it. Only a
-/// superblock never listed (`destroy_unused_super`: sget's set failed)
-/// still holds its data, dropped here in sget's thread context, or one
-/// whose shutdown left an inode busy, poisoned, that may still borrow
-/// the data ->put_super then kept ([`SuperBlock::kill_fs_info_rcu`]):
-/// dropped here, after that inode's teardown (each keeps this memory),
-/// with no RCU reader left (one borrows it through a borrow of `self`).
+/// Drop a passive reference (Linux put_super): the last one takes the
+/// superblock off super_blocks and its type's fs_supers under sb_lock,
+/// and the lists' references to its memory go with the lock released.
+/// Never called under sb_lock; the caller keeps the memory across it.
+fn put_super(sb: &SuperBlock) {
+    if !refcount::dec_and_test(&sb.s_passive) {
+        return;
+    }
+    let listed = {
+        let mut l = SB_LOCK.lock();
+        // SAFETY: `sget` listed it on both lists before its first
+        // passive reference could be put, and only this last put
+        // unlists it
+        let inst = unsafe { sb.fs_type.fs_supers.access_mut(&mut l).remove(sb) };
+        // SAFETY: as above
+        (inst, unsafe { l.supers.remove(sb) })
+    };
+    drop(listed);
+}
+
+/// A walker's passive reference (Linux s_passive, taken under sb_lock
+/// by __iterate_supers): the superblock stays listed, so the walk goes
+/// on from it, until this is dropped, with sb_lock released (Linux
+/// put_super)
+struct SbHold(Arc<SuperBlock>);
+
+impl core::ops::Deref for SbHold {
+    type Target = Arc<SuperBlock>;
+    fn deref(&self) -> &Arc<SuperBlock> {
+        &self.0
+    }
+}
+
+impl Drop for SbHold {
+    fn drop(&mut self) {
+        put_super(&self.0);
+    }
+}
+
+/// The superblock's memory goes, with its last `Arc`: it left the lists
+/// before (they hold an `Arc` each, given back by the last passive
+/// put), so no walker reads it. The filesystem was shut down already,
+/// by its last active reference ([`SbActive`]), its ->put_super or
+/// ->kill_sb releasing `s_fs_info` (Linux), so nothing here sleeps.
+/// Only a superblock never listed (`destroy_unused_super`: sget's set
+/// failed) still holds its data, dropped here in sget's thread context,
+/// or one whose shutdown left an inode busy, poisoned, that may still
+/// borrow the data ->put_super then kept
+/// ([`SuperBlock::kill_fs_info_rcu`]): dropped here, after that inode's
+/// teardown (each keeps this memory), with no RCU reader left (one
+/// borrows it through a borrow of `self`).
 impl Drop for SuperBlock {
     fn drop(&mut self) {
         debug_assert!(
             self.super_flags(SB_DEAD),
             "superblock: freed without its shutdown"
         );
-        let weaks = {
-            let mut l = SB_LOCK.lock();
-            let me: &Self = self;
-            let inst = me.fs_type.fs_supers.access_mut(&mut l);
-            // SAFETY: a linked s_instances link is on its type's list
-            let a = me
-                .s_instances
-                .is_linked()
-                .then(|| unsafe { inst.remove(me) });
-            // SAFETY: a linked s_list link is on super_blocks
-            let b = me
-                .s_list
-                .is_linked()
-                .then(|| unsafe { l.supers.remove(me) });
-            (a, b)
-        };
-        drop(weaks);
     }
 }
 
@@ -522,9 +535,9 @@ impl Drop for SuperBlock {
 /// filesystem running. Each mount holds one (Linux mnt_sb), as does a
 /// kernel instance kept without a mount (devtmpfs); the last one's drop
 /// shuts the filesystem down (Linux deactivate_super), in thread
-/// context with nothing atomic held. It derefs to the passive reference
-/// (`Arc`, Linux s_passive), which keeps only the memory: an `Arc` taken
-/// from an inode's or dentry's `Weak` never runs the shutdown.
+/// context with nothing atomic held. It derefs to the `Arc`, which
+/// keeps only the memory: an `Arc` taken from an inode's or dentry's
+/// `Weak` never runs the shutdown.
 pub struct SbActive(Arc<SuperBlock>);
 
 /// A superblock with an active reference and s_umount held for
@@ -611,7 +624,8 @@ impl core::ops::Deref for SbActive {
 impl Drop for SbActive {
     /// Linux deactivate_super: a put that leaves others is a decrement;
     /// the last one takes s_umount for writing and shuts the filesystem
-    /// down (deactivate_locked_super), then the passive reference goes
+    /// down (deactivate_locked_super), then this reference to the memory
+    /// goes
     fn drop(&mut self) {
         let sb = &self.0;
         // atomic_add_unless(&s_active, -1, 1)
@@ -627,14 +641,17 @@ impl Drop for SbActive {
 }
 
 /// Drop an active reference with s_umount held for writing (Linux
-/// deactivate_locked_super): the last one shuts the filesystem down;
-/// the lock is released either way
+/// deactivate_locked_super): the last one shuts the filesystem down,
+/// then puts the passive reference the superblock was made with (the
+/// last, unless a walker holds one: off the lists); the lock is
+/// released either way
 fn deactivate_locked_super(sb: &SuperBlock, g: sync::RwSemWriteGuard<'_, ()>) {
     if !refcount::dec_and_test(&sb.s_active) {
         return;
     }
     (sb.fs_type.kill_sb)(sb, g);
     kill_super_notify(sb);
+    put_super(sb);
 }
 
 /// The kill_sb of a filesystem with an anonymous device number (Linux
@@ -775,29 +792,24 @@ fn kill_super_notify(sb: &SuperBlock) {
 /// List a new superblock (Linux sget_fc's insert: super_blocks tail,
 /// fs_supers head)
 fn sb_add(l: &mut SbLists, sb: &Arc<SuperBlock>) {
-    sb.fs_type.fs_supers.access_mut(l).push_front(sb);
-    l.supers.push_back(sb);
+    sb.fs_type.fs_supers.access_mut(l).push_front(sb.clone());
+    l.supers.push_back(sb.clone());
 }
 
 /// The next superblock after `cur` (the first if None) on the list `on`
 /// picks that is not dying, taken (passive) under sb_lock (Linux
 /// __iterate_supers' step: skip SB_DYING, refcount_inc_not_zero); `cur`
-/// is held, so still listed. A dying one is skipped before any
-/// reference is taken: none is dropped under the lock.
-fn next_live<A: WeakAdapter<Item = SuperBlock>>(
-    cur: Option<&Arc<SuperBlock>>,
-    on: impl Fn(&SbLists) -> &WeakList<A>,
-) -> Option<Arc<SuperBlock>> {
+/// is held, so still listed. One whose last passive put is under way
+/// (waiting for sb_lock to unlist it) is skipped.
+fn next_live<A: Adapter<Item = SuperBlock>>(
+    cur: Option<&SbHold>,
+    on: impl Fn(&SbLists) -> &ArcList<A>,
+) -> Option<SbHold> {
     let l = SB_LOCK.lock();
-    let list = on(&l);
-    let it = match cur {
-        // SAFETY: `c` is alive (held), so its last put has not unlinked
-        // it, and only that put does
-        Some(c) => unsafe { list.iter_after(c) },
-        None => list.iter(),
-    };
-    it.filter(|e| !e.get().super_flags(SB_DYING))
-        .find_map(|e| e.upgrade())
+    let take = |s: &SuperBlock| !s.super_flags(SB_DYING) && refcount::inc_not_zero(&s.s_passive);
+    // SAFETY: `cur` holds a passive reference, and only the last put
+    // unlists: it is on both lists
+    unsafe { on(&l).find_arc_after(cur.map(|c| &***c), take) }.map(SbHold)
 }
 
 /// `f` on every superblock that is set up and not shutting down (Linux
@@ -816,7 +828,7 @@ pub fn iterate_supers(f: impl FnMut(&Arc<SuperBlock>)) {
 /// for a superblock being filled, remounted or shut down; `f` may sleep,
 /// and so may the put of a last active reference after it
 pub fn iterate_supers_type_active(fs_type: &'static FileSystemType, mut f: impl FnMut(&SbActive)) {
-    let mut cur: Option<Arc<SuperBlock>> = None;
+    let mut cur: Option<SbHold> = None;
     while let Some(sb) = next_live(cur.as_ref(), |l| fs_type.fs_supers.access(l)) {
         if let Some(a) = SbActive::try_get(&sb) {
             f(&a);
@@ -832,12 +844,12 @@ pub fn iterate_supers_trylock(f: impl FnMut(&Arc<SuperBlock>)) {
     walk(f, |l| &l.supers, super_trylock_shared);
 }
 
-fn walk<A: WeakAdapter<Item = SuperBlock>>(
+fn walk<A: Adapter<Item = SuperBlock>>(
     mut f: impl FnMut(&Arc<SuperBlock>),
-    on: impl Fn(&SbLists) -> &WeakList<A>,
+    on: impl Fn(&SbLists) -> &ArcList<A>,
     lock: for<'a> fn(&'a SuperBlock) -> Option<sync::RwSemReadGuard<'a, ()>>,
 ) {
-    let mut cur: Option<Arc<SuperBlock>> = None;
+    let mut cur: Option<SbHold> = None;
     while let Some(sb) = next_live(cur.as_ref(), &on) {
         if let Some(g) = lock(&sb) {
             f(&sb);
@@ -850,8 +862,8 @@ fn walk<A: WeakAdapter<Item = SuperBlock>>(
 }
 
 /// Wait until `sb` is born or dying, then take s_umount for reading
-/// unless it is dying (Linux super_lock_shared); the caller holds a
-/// passive reference
+/// unless it is dying (Linux super_lock_shared); the caller holds
+/// the superblock
 fn super_lock_shared(sb: &SuperBlock) -> Option<sync::RwSemReadGuard<'_, ()>> {
     sb.wait_flags(SB_BORN | SB_DYING);
     if sb.super_flags(SB_DYING) {
@@ -881,7 +893,7 @@ pub(crate) fn super_trylock_shared(sb: &SuperBlock) -> Option<sync::RwSemReadGua
     (sb.super_flags(SB_BORN) && !sb.super_flags(SB_DYING)).then_some(g)
 }
 
-/// Trade a passive reference to a listed superblock for an active one
+/// Trade a reference to a listed superblock's memory for an active one
 /// with s_umount held for writing (Linux grab_super): once it is born,
 /// unless it is dying; a dying one is waited for until its kill_sb is
 /// done (SB_DEAD), so a new mount never overlaps the old one's shutdown
@@ -949,12 +961,7 @@ pub fn sget(
                 .fs_type
                 .fs_supers
                 .access(&l)
-                .iter()
-                .filter(|e| {
-                    let x = e.get();
-                    !x.super_flags(SB_DEAD) && test(x)
-                })
-                .find_map(|e| e.upgrade());
+                .find_arc(|x| !x.super_flags(SB_DEAD) && test(x));
             if let Some(old) = old {
                 drop(l);
                 let Some(a) = grab_super(old) else {
@@ -1096,10 +1103,14 @@ pub struct SuperBlock {
     /// and its life's SB_BORN, SB_DYING, SB_DEAD (set once each, waited
     /// for through `var_waitqueue`)
     s_flags: AtomicU32,
-    /// Its active references (Linux s_active, [`SbActive`]); its
-    /// passive ones are the `Arc`'s count (Linux s_passive). Zero once
-    /// the last active one went: never raised again.
+    /// Its active references (Linux s_active, [`SbActive`]). Zero once
+    /// the last one went: never raised again.
     s_active: AtomicU32,
+    /// Its passive references (Linux s_passive): the one it is made
+    /// with, put when its shutdown is done, and one per walker stopped
+    /// on it (`SbHold`). The last put takes it off the lists; its
+    /// memory is the `Arc`'s.
+    s_passive: AtomicU32,
 
     /// Holders of write access to objects without a mount (internal
     /// files), and the WRITE_HOLD bit (see get_write); writes through a
@@ -1112,7 +1123,7 @@ pub struct SuperBlock {
     /// Its mounts (Linux s_mounts, through `Mount.mnt_instance`), for a
     /// read-only remount to hold their writers: a spin leaf, added to
     /// under MOUNT_LOCK; a mount leaves it in its teardown
-    pub(super) s_mounts: Spinlock<WeakList<MntInstanceA>>,
+    pub(super) s_mounts: Spinlock<ArcList<MntInstanceA>>,
 
     /// Inode numbers, handed out in per-CPU batches (Linux shmem's
     /// ino_batch, get_next_ino)
@@ -1185,7 +1196,7 @@ pub struct SuperBlock {
 }
 
 /// A superblock's `s_wb_err` stays a valid atomic after the value is
-/// dropped (its last passive reference), while a `Weak` keeps the
+/// dropped (its last `Arc`), while a `Weak` keeps the
 /// memory: `sb_wb_err_set`
 const _: () = assert!(!core::mem::needs_drop::<crate::util::errseq::ErrSeq>());
 
@@ -1239,10 +1250,11 @@ impl SuperBlock {
             s_op,
             s_flags: AtomicU32::new(flags),
             s_active: AtomicU32::new(1),
+            s_passive: AtomicU32::new(1),
             s_d_op: spin::Once::new(),
             s_writers: AtomicU64::new(0),
             s_readonly_remount: AtomicBool::new(false),
-            s_mounts: Spinlock::new(WeakList::new()),
+            s_mounts: Spinlock::new(ArcList::new()),
             next_ino: crate::util::id_batch::IdBatch::new(),
             s_dev: AtomicU32::new(0),
             s_maxbytes: AtomicU64::new(MAX_LFS_FILESIZE),
@@ -1397,7 +1409,7 @@ impl SuperBlock {
     /// before it existed (its writers then see SB_RDONLY)
     pub(super) fn add_mount(&self, m: &Arc<super::mount::Mount>) {
         let _ml = super::mount::MOUNT_LOCK.write();
-        self.s_mounts.lock().push_back(m);
+        self.s_mounts.lock().push_back(m.clone());
     }
 
     /// Read-only, or a read-only state change in progress (Linux
@@ -1422,7 +1434,6 @@ impl SuperBlock {
         let rw = || {
             mounts
                 .iter()
-                .map(|e| e.get())
                 .filter(|m| m.flags() & super::mount::MNT_READONLY == 0)
         };
         let mut free = hold_writers(&self.s_writers);

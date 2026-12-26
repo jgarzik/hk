@@ -30,7 +30,7 @@ use crate::mm::cache::filemap::{self, AddressSpace, Aops};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
-use crate::util::list::WeakList;
+use crate::util::list::ArcList;
 
 use super::fs_abi::{
     HK_ATTR_ATIME, HK_ATTR_ATIME_SET, HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_ATTR_CTIME,
@@ -1383,7 +1383,7 @@ pub(crate) fn register_mod_fs(ops: HkFsOps) -> Result<*mut ModFsReg, KernelError
         mount: mod_fs_mount,
         kill_sb: kill_block_super,
         owner: owner.clone(),
-        fs_supers: FsSupers::new(WeakList::new()),
+        fs_supers: FsSupers::new(ArcList::new()),
     })?;
     let mfs = try_arc(ModuleFs {
         ops,

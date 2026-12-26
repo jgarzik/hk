@@ -972,8 +972,8 @@ pub struct Inode {
     ctime: InodeTime,
 
     /// Its superblock (Linux i_sb), None for an inode of none: a
-    /// passive reference (`Arc`, which keeps only the memory; the
-    /// filesystem runs on its active references), valid for the
+    /// reference to its memory (`Arc`; the filesystem runs on its
+    /// active references), valid for the
     /// inode's whole life with the superblock's fields and its
     /// filesystem's data, as Linux's plain pointer: the shutdown evicts
     /// every inode before ->put_super and poisons any left

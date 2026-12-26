@@ -680,7 +680,7 @@ fn __writeback_inodes_wb(wb: &BdiWriteback, wbc: &WritebackControl) {
         // SAFETY: linked, so live while `list_lock` is held (the lists'
         // contract); detached from the list's borrow so it can change
         let w: &Inode = unsafe { &*core::ptr::from_ref(w) };
-        // A passive reference, dropped with `list_lock` released
+        // Its superblock's memory, dropped with `list_lock` released
         let sb = w.superblock().cloned();
         let g = sb.as_deref().and_then(super_trylock_shared);
         let Some(g) = g else {

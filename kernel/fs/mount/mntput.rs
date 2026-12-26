@@ -6,8 +6,10 @@
 //! a parent's list of its submounts. The count is per CPU (Linux
 //! mnt_pcp): a clone adds one to the calling CPU's part, lock-free. A
 //! link that must not keep its mount (a submount's parent, a peer
-//! group's members, the superblock's s_mounts) is a `Weak` (it keeps
-//! the memory only) and takes a reference with [`MountRef::try_get`].
+//! group's members) is a `Weak` (it keeps the memory only) and takes a
+//! reference with [`MountRef::try_get`]; the superblock's s_mounts
+//! holds the memory too (an `Arc` per entry, given back by the
+//! teardown), and no reference.
 //!
 //! While the mount is in a namespace (`Mount.mnt_ns` set; a kernel
 //! mount carries `MNT_NS_INTERNAL`), the tree holds a reference to it

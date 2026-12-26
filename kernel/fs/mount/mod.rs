@@ -1530,16 +1530,18 @@ impl Mount {
     /// Once per mount, with no counted reference left or to come: it is
     /// doomed, or it never had a reference.
     pub(super) unsafe fn cleanup(&self) {
-        // Off s_mounts first, so no walk of it borrows the mount after
-        // this (the list's contract, `WeakList`)
-        let weak = {
+        // Off s_mounts first (Linux mntput_no_expire's list_del of
+        // mnt_instance). The list's reference to this memory goes with
+        // the lock released; it is not the last (the caller's is: a
+        // mount that never had a reference was never listed)
+        let listed = {
             let mut l = self.sb.s_mounts.lock();
             // SAFETY: a linked mnt_instance is on its superblock's list
             self.mnt_instance
                 .is_linked()
                 .then(|| unsafe { l.remove(self) })
         };
-        drop(weak);
+        drop(listed);
         // A tree torn down whole (a namespace's last reference) still
         // has its submounts hung on it: each loses its parent and
         // mountpoint, and the reference this one held

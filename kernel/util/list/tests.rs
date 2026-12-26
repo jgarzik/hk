@@ -186,66 +186,32 @@ fn drop_releases_entries() {
     assert_eq!(Arc::strong_count(&a), 1);
 }
 
-struct WNode {
-    v: u32,
-    link: Link,
-    list: *const crate::sync::Spinlock<WeakList<WNodeA>>,
-}
-crate::adapter!(WNodeA, WNode, link);
-// SAFETY: `WNode`'s Drop unlinks it under the list's lock before
-// anything else
-unsafe impl WeakAdapter for WNodeA {}
-// SAFETY: the tests use the list pointer only under its lock
-unsafe impl Send for WNode {}
-// SAFETY: as above
-unsafe impl Sync for WNode {}
-
-impl Drop for WNode {
-    /// The owner's side of the contract: unlink first, under the lock
-    fn drop(&mut self) {
-        // SAFETY: the list outlives its nodes in the test
-        let mut l = unsafe { &*self.list }.lock();
-        if self.link.is_linked() {
-            // SAFETY: linked only on this list
-            drop(unsafe { l.remove(self) });
-        }
-    }
-}
-
+/// A walk under the list's lock takes a reference to the first entry
+/// it accepts, from the front or after an entry the caller holds
 #[test]
-fn weak_list_entries_leave_in_teardown() {
-    let l = crate::sync::Spinlock::new(WeakList::<WNodeA>::new());
-    let mk = |v| {
-        Arc::new(WNode {
-            v,
-            link: Link::new(),
-            list: &raw const l,
-        })
-    };
-    let (a, b, c) = (mk(1), mk(2), mk(3));
+fn find_arc_after_continues_a_walk() {
+    let mut l: ArcList<NodeA> = ArcList::new();
+    let (a, b, c) = (node(1), node(2), node(3));
     for n in [&a, &b, &c] {
-        l.lock().push_back(n);
+        l.push_back(n.clone());
     }
-    // The list holds no strong reference
-    assert_eq!((Arc::strong_count(&a), Arc::weak_count(&a)), (1, 1));
-    let vals = |l: &WeakList<WNodeA>| l.iter().map(|e| e.get().v).collect::<Vec<_>>();
-    assert_eq!(vals(&l.lock()), [1, 2, 3]);
-    // A walk continues after an entry it holds
-    let after: Vec<u32> = {
-        let g = l.lock();
-        // SAFETY: `a` is linked on `l` under guard `g`.
-        unsafe { g.iter_after(&a) }
-            .filter_map(|e| e.upgrade())
-            .map(|n| n.v)
-            .collect()
-    };
-    assert_eq!(after, [2, 3]);
-    drop(b);
-    assert_eq!(vals(&l.lock()), [1, 3]);
-    assert!(l.lock().iter().all(|e| e.is_live()));
-    drop(a);
-    drop(c);
-    assert!(l.lock().is_empty());
+    let first = l.find_arc(|n| n.v > 1).unwrap();
+    assert!(Arc::ptr_eq(&first, &b));
+    assert_eq!(Arc::strong_count(&b), 3);
+    // SAFETY: `a`, `b` and `c` are on `l`
+    unsafe {
+        assert!(Arc::ptr_eq(
+            &l.find_arc_after(Some(&a), |_| true).unwrap(),
+            &b
+        ));
+        assert!(Arc::ptr_eq(
+            &l.find_arc_after(Some(&b), |_| true).unwrap(),
+            &c
+        ));
+        assert!(l.find_arc_after(Some(&c), |_| true).is_none());
+        assert!(l.find_arc_after(Some(&a), |n| n.v > 3).is_none());
+    }
+    assert!(l.find_arc(|n| n.v > 3).is_none());
 }
 
 #[test]

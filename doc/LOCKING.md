@@ -3392,12 +3392,10 @@ writer holds a reference, so there is none) and its superblock list,
 vfat frees an unlinked file's clusters at once, Linux
 fat_evict_inode), and `INODE_HASH_LOCK` is taken to unhash it, the
 waiters woken after (Linux evict's remove_inode_hash, wake_up_bit). An
-inode's superblock (`Inode.sb`, Linux i_sb) is a passive reference
-(`Arc`, Linux s_passive: Linux takes none per inode, its plain pointer
-staying valid by the order below), which keeps only the memory, so
-its drop, the teardown's last, never shuts the filesystem down (it
-takes `SB_LOCK` if it is the last, so none is dropped under that
-lock). The superblock is there for the inode's whole life, and so is
+inode's superblock (`Inode.sb`, Linux i_sb) is a reference to its
+memory (`Arc`: Linux takes none per inode, its plain pointer
+staying valid by the order below), so
+its drop, the teardown's last, never shuts the filesystem down. The superblock is there for the inode's whole life, and so is
 the data of a filesystem whose inodes borrow it (vfat): the shutdown
 evicts every inode before ->put_super, which releases the data
 (`SuperBlock::kill_fs_info_rcu`, Linux call_rcu) unless an inode is
@@ -3483,7 +3481,7 @@ whole teardown runs synchronously where the last reference goes, as
 above: the eviction, then every field with drop glue
 (`destroy_inode`: the page cache, Linux truncate_inode_pages_final;
 inotify marks, file locks, the writeback state, the filesystem data, a
-FIFO's pipe, and the superblock's passive reference last), each a
+FIFO's pipe, and the superblock's `Arc` last), each a
 `ManuallyDrop` dropped through a raw pointer. Only the memory waits:
 `i_callback`, queued on `i_rcu` after the teardown (no field is
 touched after it), frees the block in `rcuc/N` a grace period later,
@@ -3962,9 +3960,12 @@ sb_lock; under it only what `sget`'s test and set take, below, and
 the SB_DEAD wakeup's `var_waitqueue` lock) guards `super_blocks`
 (`SuperBlock.s_list`) and each type's `FileSystemType.fs_supers`
 (`SuperBlock.s_instances`, a `LockedBy` cell of the lock's data). Both
-are `util::list::WeakList`s: a `Weak` per superblock, linked by `sget`
-and unlinked by its last passive put (`Drop for SuperBlock`, Linux
-put_super), so the lists allocate nothing under the lock (only a new
+are `util::list::ArcList`s: each entry holds a reference to its
+superblock's memory, so a listed superblock is never one being
+dropped (a walker under the lock borrows it); `sget` links it and its
+last passive put unlinks it (`put_super`, Linux put_super), the
+lists' references dropped with the lock released. The lists allocate
+nothing under the lock (only a new
 superblock's anonymous device number may, GFP_ATOMIC, below). A
 filesystem's data (`SuperBlock.s_fs_info`, Linux s_fs_info, an
 `RcuOnceArc`) is set once by its fill or sget's set and released, as
@@ -3985,19 +3986,26 @@ sleep). Readers borrow it under an RCU guard (`fs_info_rcu`:
 sget's tests, short reads) or take a reference (`fs_info`), dropped
 in thread context; once released it reads as None. A superblock has two counts, as in
 Linux: active references (`SbActive`, `SuperBlock.s_active`, Linux
-s_active; never raised from zero) and passive ones (the `Arc`, Linux
-s_passive; every inode holds one, `Inode.sb`, dropped at its teardown
+s_active; never raised from zero) and passive ones
+(`SuperBlock.s_passive`, Linux s_passive, a lock-free count as there:
+the one it is made with, put by `deactivate_locked_super` once the
+shutdown is done, and one per walker stopped on it, taken under
+`SB_LOCK` unless zero; the last put takes `SB_LOCK` and unlinks it
+from both lists, so a held one keeps its place in a walk). Its memory
+is the `Arc`'s (Linux frees it by call_rcu after the last passive
+put): the lists, every active reference and every inode hold one
+(`Inode.sb`, dropped at its teardown
 in thread context). What is freed by an RCU callback (`rcuc/N`,
-preemption off) names its superblock by a `Weak` instead, memory only
+preemption off) names its superblock by a `Weak` instead
 (`Dentry.sb`, d_free; a vfat metadata list's, i_callback): a last
-passive put there would run `Drop for SuperBlock`, whose block
+`Arc` dropped there would run `Drop for SuperBlock`, whose block
 device's last put puts its inode (sleeps). Its life's flags in `s_flags` (Linux SB_BORN: set when its
 mount returns, `vfs_get_tree`; SB_DYING: set by the shutdown under
 s_umount; SB_DEAD: set under `SB_LOCK` after kill_sb) are waited for on
 `sync::waitqueue::var_waitqueue` (Linux wait_var_event); SB_DEAD's
 wakeup is taken under `SB_LOCK`. A walker (`iterate_supers`; Linux
 __iterate_supers) skips a dying
-superblock and takes the next one's passive reference under the lock,
+superblock (and one whose last passive put is under way) and takes the next one's passive reference under the lock,
 releases it, waits for SB_BORN or SB_DYING and takes s_umount for
 reading unless it is dying (Linux super_lock_shared), runs its
 callback (which may sleep), and drops the previous reference with the
@@ -4010,7 +4018,7 @@ an anonymous device number taken
 from `UNNAMED_DEV_IDA` (Linux get_anon_bdev under sb_lock: the
 `util::ida::Ida` IrqSpinlock leaf, its bitmap grown GFP_ATOMIC; freed
 by kill_anon_super after SB_DEAD, any context) — the only other locks
-taken under `SB_LOCK`), takes a match's passive reference and, unlocked, trades it
+taken under `SB_LOCK`), takes a reference to a match's memory and, unlocked, trades it
 for an active one with s_umount held for writing (Linux grab_super:
 once born; a dying match is waited for until SB_DEAD and the search
 repeated); else it allocates a superblock unlocked with its s_umount
@@ -4248,7 +4256,7 @@ moved (MS_MOVE, pivot_root) keeps its namespace and its parent's
 reference moves with it. A put of a mount out of its namespace is
 exact: under MOUNT_LOCK write it takes from its part and sums them;
 the one reaching zero sets `Mount.doomed` (Linux MNT_DOOMED). Links
-that must not keep a mount are `Weak` (`Mount.mnt_parent`, `s_mounts`) and take a reference with `MountRef::try_get_mnt` (Linux
+that must not keep a mount are `Weak` (`Mount.mnt_parent`) and take a reference with `MountRef::try_get_mnt` (Linux
 legitimize_mnt: an add while in a namespace, else under MOUNT_LOCK's
 locking read, refused once doomed). A mount an RCU walk reached
 borrowed (`lookup_mnt`, `choose_mountpoint`) gets its reference from
@@ -4279,7 +4287,7 @@ of its namespace under MOUNT_LOCK.
 | `SuperBlock.s_bdev_file` | `Spinlock` leaf | the block device held open (Linux s_bdev_file): set at mount, taken by the shutdown's kill_sb after s_umount is released; the handle is released (Disk.open_mutex) with the lock dropped |
 | `Mount.mnt_writers` + `MNT_WRITE_HOLD` in `Mount.mnt_flags` | `util::percpu_alloc::PcpSlot` (a word per CPU) and a flag bit | Write-access holders through the mount (Linux mnt_pcp's mnt_writers, MNT_WRITE_HOLD): a writer (`want_write`, Linux mnt_get_write_access) adds to any CPU's part, then (SeqCst fence, Linux smp_mb) spins while MNT_WRITE_HOLD is set, then (Acquire, smp_rmb) checks read-only state (EROFS, taking its add back); a put takes from any CPU's part, the sum adds up. A holder (`hold_writers`, Linux mnt_hold_writers) sets the flag under `MOUNT_LOCK`, fences (smp_mb), sums the parts: nonzero is EBUSY with nothing changed; else the read-only state is set before `unhold_writers` clears the flag (Release, smp_wmb). Making a mount read-only (`set_flags`, Linux mnt_make_readonly) or the file system (`prepare_remount_ro`, Linux sb_prepare_remount_readonly: every writable mount in `s_mounts`, and `s_writers`) holds this way, setting `SuperBlock.s_readonly_remount` (Linux s_readonly_remount, SeqCst) rather than SB_RDONLY: writers check it with the read-only state (Linux mnt_is_readonly) until `reconfigure_super` has run ->reconfigure (vfat's writeback, under s_umount write) and set SB_RDONLY, then clears it. `Mount::flags` never shows the flag. The writer's spin is invisible to lockdep; holders never wait for writers |
 | `SuperBlock.s_writers` | `AtomicU64` (count + WRITE_HOLD bit 63) | Write-access holders for mountless internal objects, the same protocol on one word (`superblock::get_write`, `hold_writers`), held by `prepare_remount_ro` under `MOUNT_LOCK` |
-| `SuperBlock.s_mounts` | `Spinlock` leaf | the superblock's mounts (Linux s_mounts: a `WeakList` through `Mount.mnt_instance`): a new mount is added under `MOUNT_LOCK` (`Mount::alloc`, Linux clone_mnt under lock_mount_hash), so a read-only remount's walk (`prepare_remount_ro`, under `MOUNT_LOCK` and this lock across both passes, taking no reference) misses no mount a writer could use; a mount leaves it first thing in its teardown, under this lock alone, before its superblock is released |
+| `SuperBlock.s_mounts` | `Spinlock` leaf | the superblock's mounts (Linux s_mounts: an `ArcList` through `Mount.mnt_instance`, each entry holding the mount's memory and no reference to it, so a listed mount is never one being dropped): a new mount is added under `MOUNT_LOCK` (`Mount::alloc`, Linux clone_mnt under lock_mount_hash), so a read-only remount's walk (`prepare_remount_ro`, under `MOUNT_LOCK` and this lock across both passes, taking no reference) misses no mount a writer could use; a mount leaves it first thing in its teardown (`Mount::cleanup`, which the teardown's own `Arc` outlives), under this lock alone, before its superblock is released; the list's `Arc` is dropped with the lock released |
 
 **Last reference:** as for files (`fput`), the last `MountRef`'s drop
 never tears the mount down itself (Linux mntput_no_expire): it marks
@@ -6552,7 +6560,7 @@ not rely on either.
 | `UnixSock.oob` | `Spinlock<Option<Arc<SkBuff>>>` | thread only | Linux u->oob_skb: the stream's pending out-of-band skb; a leaf under `rq`'s lock, changed only under `st` and `rq` (queue_oob, manage_oob, recv_urg, and its release's clearing, where Linux unix_release_sock clears it just after unix_state_unlock), read under it alone by poll (POLLPRI), SIOCATMARK (under `iolock`) and the read path; the reference it replaces or clears is dropped after the locks. SIGURG (`Sock::send_sigurg`, Linux sk_send_sigurg) is sent under the receiver's `st`, as Linux queue_oob: `st` -> `FOwner.st` (read) -> TASKLIST (read) -> signal locks, then `Fasync.fa` -> `FOwner.st` (kill_fasync), none of which is ever held while taking a socket lock; the signal entry is allocated GFP_ATOMIC |
 | `unix::gc::UNIX_GC` (global, `net/unix/gc.rs`) | `Spinlock<Graph>` | thread only | Linux unix_gc_lock: the in-flight graph; every vertex and edge field and each socket's `vertex`, `listener`, `nr_unix_fds` are `LockedBy` cells it owns. Taken under the receiver's `st` and the message's `UnixCb.fp` (`add_edges`, from `queue`: Linux scm_stat_add under unix_state_lock), under the connecting sockets' `st` (`set_listener`; deviation: Linux unix_stream_connect writes newu->listener with no unix_gc_lock, the embryo being unreachable from the graph until it is queued on the listener; here `listener` is a `LockedBy` cell of the graph, so the write takes `UNIX_GC`, in the order `st` -> `UNIX_GC` that `add_edges` already uses, adding no edge to the lock graph), with no lock (`del_edges` at a receive or a drop, `update_edges` at accept); the collector (`unix_gc`, a SYSTEM_WQ work item) takes `UnixSock.rq` (then `UnixSock.oob`) of a dead component's sockets under it to take their queues, which it frees after it, then marks their messages dead under each `UnixCb.fp` alone. Nothing is allocated under it (a message's vertices and edges are made by its sender, Linux unix_prepare_fpl) and no reference dropped under it is the last. `STATE`, `CYCLIC_SCCS`, `IN_PROGRESS` are atomics read without it (Linux READ_ONCE); `PEEK_SEQ` (`SeqLock<()>`, Linux unix_peek_seq and unix_peek_lock in one; its `Spinlock` a leaf) is invalidated by MSG_PEEK (`SeqLock::invalidate`). A sender over UNIX_INFLIGHT_SANE_USER waits for the queued or running run with `workqueue::flush_work` (no lock held, Linux flush_work). Deviation, a fix of a Linux race: Linux unix_schedule_gc queues a run only `if (!gc_in_progress)`, so a socket release landing while a run walks a component a user fd still pinned is skipped and its garbage waits for the next trigger (seen under TCG); here a release (`schedule(None)`) queues the work item even while a run is in progress (the workqueue's re-run of a running item runs it once more after it, at most one extra), while a sender still skips as Linux |
 | `UnixCb.fp` (a queued message's files) | `Spinlock` | thread only | `queue` puts the message's edges in the graph under the receiver's `st` and `fp` (-> `UNIX_GC`; the sender's ucounts' Linux user->unix_inflight changes there too); changed only by the `iolock` holder: the reader takes the files, a peek takes them out, copies them unlocked (Linux unix_peek_fds) and puts them back |
-| `UnixTable.buckets` (per netns, 2 x 256), `unix::BSD` (global, 256, by inode number) | `Spinlock` per bucket (Linux unx.table.locks, bsd_socket_locks; one lockdep class each) | thread only | sockets linked through `UnixSock.node` / `bind_node` and held weakly (WeakList: a socket leaves at release, or first thing in its drop): unbound and path-bound ones in the lower half, abstract names (hashed with the type) in the upper; after `bindlock`; a bind makes its address before any lock, then takes the old and new buckets in index order (Linux unix_table_double_lock) and publishes `UnixSock.addr` under them (bucket -> `addr`), then the `BSD` bucket alone; lookups upgrade under the bucket and drop the `Arc` after it; /proc/net/unix formats each bucket under its lock into a `SeqBuf`. Nothing is allocated under them, no socket lock is taken under them |
+| `UnixTable.buckets` (per netns, 2 x 256), `unix::BSD` (global, 256, by inode number) | `Spinlock` per bucket (Linux unx.table.locks, bsd_socket_locks; one lockdep class each) | thread only | sockets linked through `UnixSock.node` / `bind_node`, each entry holding a reference (`ArcList`; Linux sk_add_node's sock_hold) from the socket's creation (or bind) to its release (`release_sock`, Linux unix_release_sock, which every socket made gets: a failed `sock_alloc_file`, socketpair or connect releases what it made), so a listed socket is never one being dropped and a walker under the bucket borrows it: unbound and path-bound ones in the lower half, abstract names (hashed with the type) in the upper; after `bindlock`; a bind makes its address before any lock, then takes the old and new buckets in index order (Linux unix_table_double_lock) and publishes `UnixSock.addr` under them (bucket -> `addr`), then the `BSD` bucket alone; lookups take a reference under the bucket (Linux sock_hold) and drop it after it, as a release drops the table's; /proc/net/unix formats each bucket under its lock into a `SeqBuf`. Nothing is allocated under them, no socket lock is taken under them |
 | `UnixSock.addr`, `UnixSock.peercred` | `SpinRwLock` / `Spinlock` | thread only | leaves (Linux u->addr, sk_peer_lock) |
 | `UnixSock.path` | `Spinlock` | thread only | leaf (Linux u->path: the bound socket inode's dentry with its mount, so umount of a filesystem with a bound socket is EBUSY, as Linux): set by a path bind after `bindlock`'s check, before the `BSD` insert; read under a `BSD` bucket (`find_bsd` compares its inode); copied to an accepted socket under `UnixSock.st` (the listener's copied out first: never two `path` locks nested); taken by the release under `UnixSock.st` after `unhash_bsd` (Linux unix_release_sock: under unix_state_lock, with sock_orphan) and put with nothing held, last (path_put) |
 | `UnixSock.relay` | `Spinlock<()>` | thread only | Linux peer_wait.lock's part in peer_wake: a datagram sender (poll, or a non-blocking send) whose peer's queue is full links its own embedded `peer_wake` entry on the peer's `peer_wait` under it, holding its own `st` so the peer stays its peer while linked (Linux unix_dgram_poll under unix_state_lock); order `st` -> `relay` -> `peer_wait` head; the sender's `peer_wake_to` atomic is set under it. Nothing is allocated |

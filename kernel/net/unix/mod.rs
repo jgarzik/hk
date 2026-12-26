@@ -101,7 +101,7 @@ use crate::net::{NetNamespace, NetRef};
 use crate::sync::Mutex as SMutex;
 use crate::sync::waitqueue::{WaitEntry, WaitQueue};
 use crate::util::error::KernelError;
-use crate::util::list::{Link, OwnedList, WeakAdapter, WeakList};
+use crate::util::list::{ArcList, Link, OwnedList};
 use core::pin::Pin;
 
 use scm::{Creds, FpList};
@@ -343,17 +343,6 @@ pub struct UnixSock {
     bind_node: Link,
 }
 
-impl Drop for UnixSock {
-    /// A socket never released (its creation failed before it had a
-    /// file) leaves the tables first: they hold it weakly and walkers
-    /// read linked sockets (WeakList's contract)
-    fn drop(&mut self) {
-        let hash = *self.bindlock.get_mut();
-        self.sk.net.unix.remove(self, hash);
-        self.unhash_bsd(hash);
-    }
-}
-
 /// A held unix_state_lock
 type StGuard<'a> = SpinlockGuard<'a, Option<Arc<UnixSock>>>;
 
@@ -363,17 +352,13 @@ const UNIX_HASH_MOD: u32 = UNIX_HASH_SIZE as u32 - 1;
 
 crate::adapter!(UnixNode, UnixSock, node);
 crate::adapter!(UnixBindNode, UnixSock, bind_node);
-// SAFETY: `UnixSock`'s Drop takes it out of its namespace's table under
-// the bucket lock before any field goes (a released socket left it at
-// release)
-unsafe impl WeakAdapter for UnixNode {}
-// SAFETY: as `UnixNode`, for the bound-socket table (`unhash_bsd`)
-unsafe impl WeakAdapter for UnixBindNode {}
 
-/// A hash bucket: sockets linked through `node` (or `bind_node`), held
-/// weakly (Linux __sk_add_node takes no reference); a socket leaves it
-/// at release or, if never released, first thing in its drop
-type Bucket<A> = Spinlock<WeakList<A>>;
+/// A hash bucket: sockets linked through `node` (or `bind_node`), each
+/// held by a reference (Linux sk_add_node's sock_hold) from its
+/// creation to its release (`release_sock`, Linux unix_release_sock),
+/// which every socket made gets: a listed socket is never one being
+/// dropped
+type Bucket<A> = Spinlock<ArcList<A>>;
 
 /// All sockets of a network namespace (Linux net->unx.table): unbound
 /// and filesystem-bound ones in the lower half, by address or inode
@@ -388,7 +373,7 @@ impl Default for UnixTable {
     fn default() -> Self {
         Self {
             buckets: (0..2 * UNIX_HASH_SIZE)
-                .map(|_| Spinlock::new(WeakList::new()))
+                .map(|_| Spinlock::new(ArcList::new()))
                 .collect(),
         }
     }
@@ -398,7 +383,7 @@ impl Default for UnixTable {
 /// bsd_socket_buckets and bsd_socket_locks; global: a path reaches
 /// across namespaces), linked through `bind_node`
 static BSD: [Bucket<UnixBindNode>; UNIX_HASH_SIZE] =
-    [const { Spinlock::new(WeakList::new()) }; UNIX_HASH_SIZE];
+    [const { Spinlock::new(ArcList::new()) }; UNIX_HASH_SIZE];
 
 /// Linux unix_unbound_hash
 fn unbound_hash(s: &UnixSock) -> u32 {
@@ -441,19 +426,21 @@ impl UnixTable {
         let h = unbound_hash(s);
         let mut hash = s.bindlock.lock();
         *hash = h;
-        self.bucket(h).lock().push_front(s);
+        self.bucket(h).lock().push_front(s.clone());
     }
 
-    /// Linux unix_remove_socket (release, or the drop of a socket never
-    /// released): off its bucket if still on it
+    /// Linux unix_remove_socket (release): off its bucket if still on
+    /// it; the table's reference goes with the bucket unlocked (never
+    /// the last: the caller's)
     fn remove(&self, s: &UnixSock, hash: u32) {
-        let mut b = self.bucket(hash).lock();
-        if s.node.is_linked() {
+        let listed = {
+            let mut b = self.bucket(hash).lock();
             // SAFETY: a linked `node` is on the bucket `hash` names,
-            // which changes only under `bindlock` and that bucket's
-            // lock (held here or exclusive in `Drop`).
-            drop(unsafe { b.remove(s) });
-        }
+            // which changes only under `bindlock` (the caller's) and
+            // that bucket's lock
+            s.node.is_linked().then(|| unsafe { b.remove(s) })
+        };
+        drop(listed);
     }
 
     /// Linux unix_table_double_lock: both buckets in index order
@@ -462,8 +449,8 @@ impl UnixTable {
         h1: u32,
         h2: u32,
     ) -> (
-        SpinlockGuard<'_, WeakList<UnixNode>>,
-        Option<SpinlockGuard<'_, WeakList<UnixNode>>>,
+        SpinlockGuard<'_, ArcList<UnixNode>>,
+        Option<SpinlockGuard<'_, ArcList<UnixNode>>>,
     ) {
         if h1 == h2 {
             return (self.bucket(h1).lock(), None);
@@ -474,12 +461,10 @@ impl UnixTable {
         (a, Some(b))
     }
 
-    /// Linux __unix_find_socket_byname: a live socket in bucket `b`
-    /// whose address is `name`
-    fn find_in(b: &WeakList<UnixNode>, name: &[u8]) -> Option<Arc<UnixSock>> {
-        b.iter()
-            .find(|e| e.get().addr.read().as_ref().is_some_and(|a| a.name == name) && e.is_live())
-            .and_then(|e| e.upgrade())
+    /// Linux __unix_find_socket_byname: the socket in bucket `b` whose
+    /// address is `name`, held (sock_hold under the bucket's lock)
+    fn find_in(b: &ArcList<UnixNode>, name: &[u8]) -> Option<Arc<UnixSock>> {
+        b.find_arc(|s| s.addr.read().as_ref().is_some_and(|a| a.name == name))
     }
 
     /// Linux __unix_set_addr_hash under unix_table_double_lock: publish
@@ -507,13 +492,17 @@ impl UnixTable {
             return Err((KernelError::AddressInUse, addr));
         }
         let gold = go.unwrap_or(&mut *gn);
-        if s.node.is_linked() {
+        // The table's reference moves with the socket (listed since its
+        // creation: a bind comes before the release)
+        let me = if s.node.is_linked() {
             // SAFETY: linked on bucket `old` (see `remove`), locked here
-            drop(unsafe { gold.remove(s) });
-        }
+            unsafe { gold.remove(s) }
+        } else {
+            s.clone()
+        };
         *s.addr.write() = Some(addr);
         *cur_hash = new;
-        gn.push_front(s);
+        gn.push_front(me);
         Ok(())
     }
 
@@ -531,8 +520,10 @@ impl UnixTable {
     fn show(&self, m: &mut SeqBuf) {
         for b in self.buckets.iter() {
             let b = b.lock();
-            for e in b.iter().filter(|e| e.is_live()) {
-                proc_line(m, e.get(), e.strong_count());
+            for s in b.iter() {
+                // Linux sk_refcnt: the bound-name list takes none
+                let bound = usize::from(s.bind_node.is_linked());
+                proc_line(m, s, s.me.strong_count() - bound);
             }
         }
     }
@@ -540,25 +531,21 @@ impl UnixTable {
 
 /// Linux unix_insert_bsd_socket
 fn insert_bsd(s: &Arc<UnixSock>, ino: u64) {
-    BSD[bsd_hash(ino) as usize].lock().push_front(s);
+    BSD[bsd_hash(ino) as usize].lock().push_front(s.clone());
 }
 
 /// Linux unix_find_socket_byinode: the live socket bound to `inode`
 fn find_bsd(inode: &crate::fs::Inode) -> Option<Arc<UnixSock>> {
     let b = BSD[bsd_hash(inode.ino) as usize].lock();
-    let s = b
-        .iter()
-        .find(|e| {
-            e.is_live()
-                && e.get().path.lock().as_ref().is_some_and(|p| {
-                    // Its inode compared, no reference taken under the
-                    // bucket's spin lock (Linux d_backing_inode == i)
-                    p.dentry
-                        .d_inode_rcu(&crate::sync::rcu::read_lock())
-                        .is_some_and(|i| core::ptr::eq(i, inode))
-                })
+    let s = b.find_arc(|s| {
+        s.path.lock().as_ref().is_some_and(|p| {
+            // Its inode compared, no reference taken under the
+            // bucket's spin lock (Linux d_backing_inode == i)
+            p.dentry
+                .d_inode_rcu(&crate::sync::rcu::read_lock())
+                .is_some_and(|i| core::ptr::eq(i, inode))
         })
-        .and_then(|e| e.upgrade());
+    });
     drop(b);
     s
 }
@@ -568,8 +555,9 @@ impl UnixSock {
     fn new(net: NetRef, stype: i32) -> Result<Arc<Self>, KernelError> {
         let qlen = net.sysctl.unix_max_dgram_qlen.load(Ordering::Relaxed) as u32;
         let s = try_arc_cyclic(|me| Self {
-            // SAFETY: `peer_wake` is embedded inside `UnixSock`, whose `Drop`
-            // unlinks it under the peer's queue lock before deallocation.
+            // SAFETY: `peer_wake` is our first field: its drop unlinks
+            // it under the peer's queue lock before the rest of the
+            // socket goes (the type's invariant)
             peer_wake: unsafe { WaitEntry::for_handler::<Self>(me.as_ptr()) },
             sk: Sock::new(net, AF_UNIX, stype, 0),
             me: me.clone(),
@@ -923,13 +911,18 @@ impl UnixSock {
         if !self.bind_node.is_linked() {
             return;
         }
-        let mut b = BSD[hash as usize].lock();
-        if self.bind_node.is_linked() {
+        let listed = {
+            let mut b = BSD[hash as usize].lock();
             // SAFETY: a linked `bind_node` is on the `BSD` bucket of its
             // inode number, which is our `hash` (set before the insert,
             // never changed after: a bound socket does not rebind)
-            drop(unsafe { b.remove(self) });
-        }
+            self.bind_node
+                .is_linked()
+                .then(|| unsafe { b.remove(self) })
+        };
+        // The list's reference, with the bucket unlocked (never the
+        // last: the caller's)
+        drop(listed);
     }
 
     /// Room was made in our queue: wake blocked writers and, through
@@ -1436,5 +1429,21 @@ mod tests {
         let (path, name) = bsd_name(&a).unwrap();
         assert_eq!(path, b"/tmp/x");
         assert_eq!(name.len(), SUN_PATH + 7);
+    }
+
+    /// Its table holds a socket (Linux sk_add_node's sock_hold) until
+    /// the release takes it off (unix_remove_socket): a listed socket is
+    /// never one whose memory is going
+    #[test]
+    fn the_table_holds_a_socket_until_its_release() {
+        let s = UnixSock::new(crate::net::netns::INIT_NET_NS.clone(), SOCK_DGRAM).unwrap();
+        let w = Arc::downgrade(&s);
+        assert!(s.node.is_linked());
+        drop(s);
+        let s = w.upgrade().expect("a listed socket was freed");
+        s.release_sock(false);
+        assert!(!s.node.is_linked());
+        drop(s);
+        assert!(w.upgrade().is_none());
     }
 }
