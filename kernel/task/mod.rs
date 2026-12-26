@@ -1119,11 +1119,16 @@ impl<T> CurrentCell<T> {
 /// An owner field (Linux current->mm, ->files): the owning task reads it
 /// without a lock; others read it under the task's `alloc_lock`; it
 /// changes only under `alloc_lock`, by the owner or before the task
-/// first runs (`io_context`: by anyone, so read under the lock only)
+/// first runs (`io_context`: by anyone, so read under the lock only).
+/// The owner's lock-free reference ends before the owner next replaces
+/// the field: a replacement frees what the reference points into.
 pub struct OwnCell<T>(UnsafeCell<T>);
 
-// SAFETY: see the access rules above (enforced by `Task`'s unsafe API)
-unsafe impl<T: Send> Sync for OwnCell<T> {}
+// SAFETY: the access rules above (enforced by `Task`'s unsafe API) keep
+// writes exclusive. The owner and a lock holder read the value at the
+// same time through `&T` (`T: Sync`), and a replaced value leaves on
+// whichever thread replaced it (`T: Send`).
+unsafe impl<T: Send + Sync> Sync for OwnCell<T> {}
 
 impl<T> OwnCell<T> {
     pub const fn new(v: T) -> Self {
@@ -1137,18 +1142,26 @@ impl<T> OwnCell<T> {
     }
 
     /// # Safety
-    /// The caller owns the task, or holds its `alloc_lock`.
+    /// The caller holds the task's `alloc_lock` for as long as it uses
+    /// the reference, or owns the task (or runs in its stead: the
+    /// context switch, the creator of a task not yet started) and lets
+    /// go of the reference before the field is next replaced.
     unsafe fn get(&self) -> &T {
-        // SAFETY: no writer runs meanwhile: writers are the owner (not
-        // reading now, or this is it) under `alloc_lock`
+        // SAFETY: no writer runs meanwhile: a writer holds `alloc_lock`
+        // and is the owner, whose own references are gone by then (the
+        // contract above)
         unsafe { &*self.0.get() }
     }
 
     /// # Safety
     /// The task's `alloc_lock` is held, and the caller owns the task or
-    /// it has not run yet; no reference from `get` is live.
+    /// it has not run yet (`io_context`: or the field is never read
+    /// without the lock).
     unsafe fn replace(&self, v: T) -> T {
-        // SAFETY: see above
+        // SAFETY: no reference from `get` is live: a lock holder's ends
+        // with the lock, held here; the owner's ends before the owner
+        // replaces the field (`get`'s contract), and the owner is the
+        // caller
         unsafe { core::mem::replace(&mut *self.0.get(), v) }
     }
 }
@@ -1440,7 +1453,9 @@ impl TaskLock<'_> {
     /// (the owner rule, [`OwnCell`]).
     pub fn set_sysvsem(&mut self, u: Option<Arc<SemUndoList>>) -> Option<Arc<SemUndoList>> {
         self.owner_check();
-        // SAFETY: alloc_lock is held (the guard), the owner rule checked
+        // SAFETY: alloc_lock is held (the guard), the owner rule
+        // checked; the owner's lock-free references are gone
+        // (`Task::sysvsem`'s contract)
         unsafe { self.task.sysvsem.replace(u) }
     }
 
@@ -1461,7 +1476,9 @@ impl TaskLock<'_> {
     /// yet (the owner rule, [`OwnCell`])
     pub fn set_mm(&mut self, mm: Option<crate::mm::MmRef>) -> Option<crate::mm::MmRef> {
         self.owner_check();
-        // SAFETY: alloc_lock is held (the guard), the owner rule checked
+        // SAFETY: alloc_lock is held (the guard), the owner rule
+        // checked; the owner's lock-free references are gone
+        // (`Task::mm`'s contract)
         unsafe { self.task.mm.replace(mm) }
     }
 
@@ -2034,7 +2051,9 @@ impl Task {
     ///
     /// # Safety
     /// The caller is the task itself, or it is not running (the
-    /// context switch): only the task itself changes it.
+    /// context switch, its creator): only the task itself changes it.
+    /// The reference is let go before the address space is next
+    /// replaced ([`TaskLock::set_mm`]).
     pub unsafe fn mm(&self) -> &Option<crate::mm::MmRef> {
         // SAFETY: see above
         unsafe { self.mm.get() }
@@ -2043,7 +2062,9 @@ impl Task {
     /// The descriptor table, lock-free
     ///
     /// # Safety
-    /// The caller is the task itself.
+    /// The caller is the task itself, and lets go of the reference
+    /// before it next replaces the field (the `TaskLock` setter of the
+    /// same name).
     pub unsafe fn files(&self) -> &Option<Arc<fdtable::Files>> {
         // SAFETY: see above
         unsafe { self.files.get() }

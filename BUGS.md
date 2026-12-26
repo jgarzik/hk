@@ -1718,16 +1718,6 @@ layout (file splits and moves), C6 redesign.
   is a safe trait whose results unsafe code trusts (`doc/UNSAFE.md` rule
   4; `heap::kfree` above them is an `unsafe fn`). Make the fns
   `unsafe fn` with `# Safety` and the trait an `unsafe trait`.
-- **task: `OwnCell::replace`'s contract is not established** (C1).
-  `OwnCell::replace` (`task/mod.rs`) needs no reference from `get` to be
-  live, but the safe `TaskLock::set_mm`, `set_files`, `set_fs`,
-  `set_nsproxy`, `set_sysvsem` and `set_mempolicy` vouch only for the
-  lock and the owner rule, and the `# Safety` of `Task::mm`, `files` and
-  `fs` never tells the owner to end its borrow first (`doc/UNSAFE.md`
-  rules 3 and 4). `OwnCell<T>` is `Sync` for `T: Send` though owner and
-  lock holders share `&T` (rule 5). Add the borrow clause to the
-  accessors, or return clones only; cite it at the setters; bound the
-  impl by `T: Send + Sync`.
 - **task: `task_ref` and `current_pt_regs` assume how the `Task` was
   made** (C1). `task_ref` (`task/tasklist.rs`) takes an `Arc` count on
   any `&Task` but `INIT_TASK`, yet `Task::boot` (`task/mod.rs`) is a pub
