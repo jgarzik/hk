@@ -7,6 +7,7 @@ mod icmp6_err;
 pub(crate) mod ipv4;
 mod ipv6;
 mod ipv6_bind;
+mod ipv6_opt;
 pub(crate) mod net_stress;
 pub(crate) mod netlink;
 pub(crate) mod nl;
@@ -30,6 +31,7 @@ pub fn run_tests() {
     ipv4::run_tests();
     ipv6::run_tests();
     ipv6_bind::run_tests();
+    ipv6_opt::run_tests();
     icmp6_err::run_tests();
     packet::run_tests();
     tcp::run_tests();

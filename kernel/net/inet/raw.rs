@@ -44,8 +44,8 @@ use crate::net::inet::icmp::{self, IcmpErr, icmp_type};
 use crate::net::inet::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, Ipv4Addr, ip_checksum, pmtu};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
-    ICMPV6_FILTER, IPPROTO_ICMPV6, IPV6_HDRINCL, Inet6, SOL_ICMPV6, SOL_IPV6, can_nonlocal_bind,
-    encode_sin6, parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
+    ICMPV6_FILTER, IPPROTO_ICMPV6, IPV6_HDRINCL, IPV6_MTU, Inet6, SOL_ICMPV6, SOL_IPV6,
+    can_nonlocal_bind, encode_sin6, parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
 };
 use crate::net::inet6::ifaddr::ipv6_chk_addr;
 use crate::net::inet6::ipv6::{
@@ -302,6 +302,26 @@ impl RawSock {
             return Err(KernelError::AddressFamilyNotSupported);
         }
         Ok(Ipv4Addr::from_be_bytes([a[4], a[5], a[6], a[7]]))
+    }
+
+    /// `IPV6_MTU`: the MTU of the way to the peer, none without one
+    fn mtu6(&self, state: &Spinlock<Raw6State>) -> Option<u32> {
+        if !self.connected.load(Ordering::Acquire) {
+            return None;
+        }
+        let (laddr, raddr, rscope) = {
+            let st = state.lock();
+            (st.laddr, st.raddr, st.rscope)
+        };
+        let oif = if rscope != 0 {
+            rscope
+        } else {
+            self.sk.bound_dev_if()
+        };
+        let k = self.sk.out_key(self.proto_byte(), 0, 0);
+        ip6_route_output(&self.sk.net, &k.flow6(raddr, laddr, oif))
+            .ok()
+            .map(|rt| rt.mtu)
     }
 
     /// The protocol its packets are routed as (Linux `sk_protocol`).
@@ -932,10 +952,8 @@ impl ProtoOps for RawSock {
                 SOL_IPV6 if opt == IPV6_HDRINCL => {
                     Some(v.int().map(|val| inet.set_hdrincl(val != 0)))
                 }
-                SOL_IPV6 => {
-                    let bound = state.lock().bound;
-                    Some(inet6.setsockopt(&self.sk, inet, opt, v, bound))
-                }
+                // Its port is its protocol (Linux inet_num), from the start
+                SOL_IPV6 => Some(inet6.setsockopt(&self.sk, inet, opt, v, true)),
                 SOL_ICMPV6 if opt == ICMPV6_FILTER => Some((|| {
                     if self.num != u16::from(NEXTHDR_ICMP) {
                         return Err(KernelError::OperationNotSupported);
@@ -976,7 +994,10 @@ impl ProtoOps for RawSock {
                 SOL_IPV6 if opt == IPV6_HDRINCL => {
                     Some(Ok(OptOut::Int(i32::from(inet.flag(ipf::HDRINCL)))))
                 }
-                SOL_IPV6 => Some(inet6.getsockopt(inet, opt, None)),
+                SOL_IPV6 => {
+                    let mtu = (opt == IPV6_MTU).then(|| self.mtu6(state)).flatten();
+                    Some(inet6.getsockopt(inet, opt, mtu))
+                }
                 SOL_ICMPV6 if opt == ICMPV6_FILTER => {
                     let f = state.lock().icmp6_filter;
                     let mut b = alloc::vec![0u8; 32];

@@ -75,6 +75,16 @@ impl OptIn {
         get_user::<i32>(self.ptr).map_err(|_| KernelError::BadAddress)
     }
 
+    /// The int a value of an int's size or more starts with; nothing
+    /// is read of a shorter one or of none, which are zero (Linux
+    /// do_ipv6_setsockopt's `val`)
+    pub fn int_or_zero(&self) -> Result<i32, KernelError> {
+        if self.ptr == 0 || self.len < size_of::<i32>() {
+            return Ok(0);
+        }
+        get_user::<i32>(self.ptr).map_err(|_| KernelError::BadAddress)
+    }
+
     /// int or (shorter) single byte option (Linux do_ip_setsockopt)
     pub fn int_or_byte(&self) -> Result<i32, KernelError> {
         match self.len {

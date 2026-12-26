@@ -14,7 +14,7 @@ use crate::net::core::dev;
 use crate::net::core::sock_reuseport;
 use crate::net::inet::af_inet::{self, IPPROTO_TCP as PROTO_TCP};
 use crate::net::inet::ipv4::Ipv4Addr;
-use crate::net::inet6::af_inet6::{self, IPV6_MTU, IPV6_V6ONLY};
+use crate::net::inet6::af_inet6::{self, IPV6_ADDRFORM, IPV6_MTU, IPV6_V6ONLY};
 use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::msg::{
     MSG_DONTWAIT, MSG_ERRQUEUE, MSG_FASTOPEN, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
@@ -995,20 +995,17 @@ impl TcpSock {
     /// lock for `IPV6_V6ONLY` so it cannot race with `bind()` / `listen()`.
     pub(crate) fn set_ipv6_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
         let i6 = self.inet6.as_ref().ok_or(KernelError::NoProtocolOption)?;
-        if opt == IPV6_V6ONLY {
-            let g = self.lock_sock();
-            let a = self.addr();
-            let bound = g.cb.state != TcpState::Closed || a.sport != 0 || a.addr_lock;
-            return i6.setsockopt(&self.sk, &self.inet, opt, v, bound);
-        }
-        let a = self.addr();
-        let bound = self.state() != TcpState::Closed || a.sport != 0 || a.addr_lock;
-        i6.setsockopt(&self.sk, &self.inet, opt, v, bound)
+        let _g = (opt == IPV6_V6ONLY).then(|| self.lock_sock());
+        let num = self.addr().sport != 0;
+        i6.setsockopt(&self.sk, &self.inet, opt, v, num)
     }
 
     /// SOL_IPV6 getsockopt (Linux `do_ipv6_getsockopt`).
     pub(crate) fn get_ipv6_opt(&self, opt: i32) -> Result<OptOut, KernelError> {
         let i6 = self.inet6.as_ref().ok_or(KernelError::NoProtocolOption)?;
+        if opt == IPV6_ADDRFORM {
+            return af_inet6::addrform(self.state() == TcpState::Established);
+        }
         let mtu = (opt == IPV6_MTU).then(|| self.current_mtu()).flatten();
         i6.getsockopt(&self.inet, opt, mtu)
     }

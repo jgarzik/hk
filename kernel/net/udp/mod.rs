@@ -1947,21 +1947,11 @@ impl ProtoOps for UdpSock {
             SOL_UDP => Some(self.udp_setsockopt(opt, v)),
             SOL_IP => Some(self.inet.setsockopt(&self.sk, opt, v)),
             SOL_IPV6 if self.family == Family::Inet6 => {
-                let inet6 = self.inet6();
-                if opt == IPV6_V6ONLY {
-                    let r = (|| {
-                        let val = v.int_or_byte()?;
-                        let _g = self.op.lock();
-                        if self.addr().sport != 0 || self.connected.load(Ordering::Acquire) {
-                            return Err(KernelError::InvalidArgument);
-                        }
-                        inet6.set_flag(ip6f::V6ONLY, val != 0);
-                        Ok(())
-                    })();
-                    return Some(r);
-                }
-                let bound = self.addr().sport != 0;
-                Some(inet6.setsockopt(&self.sk, &self.inet, opt, v, bound))
+                // IPV6_V6ONLY is fixed once the socket has its port,
+                // which `op` keeps it from getting meanwhile
+                let _g = (opt == IPV6_V6ONLY).then(|| self.op.lock());
+                let num = self.addr().sport != 0;
+                Some(self.inet6().setsockopt(&self.sk, &self.inet, opt, v, num))
             }
             _ => Some(Err(KernelError::NoProtocolOption)),
         }
@@ -1973,6 +1963,9 @@ impl ProtoOps for UdpSock {
             SOL_UDP => Some(self.udp_getsockopt(opt)),
             SOL_IP if opt == af_inet::IP_MTU => Some(self.mtu4().map(OptOut::Int)),
             SOL_IP => Some(self.inet.getsockopt(opt)),
+            SOL_IPV6 if self.family == Family::Inet6 && opt == af_inet6::IPV6_ADDRFORM => {
+                Some(af_inet6::addrform(self.connected.load(Ordering::Acquire)))
+            }
             SOL_IPV6 if self.family == Family::Inet6 => {
                 let mtu = (opt == af_inet6::IPV6_MTU).then(|| self.mtu6()).flatten();
                 Some(self.inet6().getsockopt(&self.inet, opt, mtu))

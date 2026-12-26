@@ -38,7 +38,7 @@ use crate::net::inet::icmp::{IcmpErr, icmp_type};
 use crate::net::inet::ipv4::{self, IPPROTO_ICMP, Ipv4Addr, ip_checksum};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
-    IPPROTO_ICMPV6, Inet6, SOL_IPV6, can_nonlocal_bind, encode_sin6, parse_sin6,
+    IPPROTO_ICMPV6, IPV6_MTU, Inet6, SOL_IPV6, can_nonlocal_bind, encode_sin6, parse_sin6,
     parse_sin6_or_unspec, parse_tx_cmsg6,
 };
 use crate::net::inet6::icmpv6::{ICMPV6_HLEN, ty as icmp6_ty};
@@ -180,6 +180,23 @@ fn create_v6_in(net: crate::net::NetRef) -> Result<Arc<PingSock>, KernelError> {
 }
 
 impl PingSock {
+    /// `IPV6_MTU`: the MTU of the way to the peer, none without one
+    fn mtu6(&self, addr: &Spinlock<Ping6Addr>) -> Option<u32> {
+        if !self.connected.load(Ordering::Acquire) {
+            return None;
+        }
+        let a = *addr.lock();
+        let oif = if a.rscope != 0 {
+            a.rscope
+        } else {
+            self.sk.bound_dev_if()
+        };
+        let k = self.sk.out_key(NEXTHDR_ICMP, 0, 0);
+        ip6_route_output(&self.sk.net, &k.flow6(a.raddr, a.laddr, oif))
+            .ok()
+            .map(|rt| rt.mtu)
+    }
+
     fn arc(&self) -> Arc<PingSock> {
         self.me.upgrade().expect("ping socket alive")
     }
@@ -741,8 +758,8 @@ impl ProtoOps for PingSock {
             Some(Ping6 { inet6, addr }) => match level {
                 SOL_IP => Some(inet.setsockopt(&self.sk, opt, v)),
                 SOL_IPV6 => {
-                    let bound = addr.lock().bound;
-                    Some(inet6.setsockopt(&self.sk, inet, opt, v, bound))
+                    let num = addr.lock().sport != 0;
+                    Some(inet6.setsockopt(&self.sk, inet, opt, v, num))
                 }
                 _ => Some(Err(KernelError::NoProtocolOption)),
             },
@@ -759,9 +776,12 @@ impl ProtoOps for PingSock {
                 SOL_IP => Some(inet.getsockopt(opt)),
                 _ => Some(Err(KernelError::OperationNotSupported)),
             },
-            Some(Ping6 { inet6, .. }) => match level {
+            Some(Ping6 { inet6, addr }) => match level {
                 SOL_IP => Some(inet.getsockopt(opt)),
-                SOL_IPV6 => Some(inet6.getsockopt(inet, opt, None)),
+                SOL_IPV6 => {
+                    let mtu = (opt == IPV6_MTU).then(|| self.mtu6(addr)).flatten();
+                    Some(inet6.getsockopt(inet, opt, mtu))
+                }
                 _ => Some(Err(KernelError::NoProtocolOption)),
             },
         }

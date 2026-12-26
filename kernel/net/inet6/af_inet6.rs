@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 use crate::net::NetNamespace;
 use crate::net::inet::af_inet::{IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, Inet, ipf};
 use crate::net::inet::ipv4::pmtu;
-use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, IPV6_MIN_MTU, Ipv6Addr};
+use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, Ipv6Addr};
 use crate::net::msg::{Cmsg, cmsgs};
 use crate::net::sock::Sock;
 use crate::net::socket::{
@@ -203,6 +203,74 @@ pub fn parse_tx_cmsg6(control: &[u8]) -> Result<TxCmsg6, KernelError> {
     Ok(out)
 }
 
+/// The two ECN bits of a traffic class (Linux INET_ECN_MASK)
+const ECN_MASK: i32 = 3;
+
+/// The receive flag an option switches (Linux ipv6_pinfo.rxopt)
+fn rx_flag(opt: i32) -> Option<u32> {
+    Some(match opt {
+        IPV6_RECVPKTINFO | IPV6_2292PKTINFO => ip6f::RECVPKTINFO,
+        IPV6_RECVHOPLIMIT | IPV6_2292HOPLIMIT => ip6f::RECVHOPLIMIT,
+        IPV6_RECVTCLASS => ip6f::RECVTCLASS,
+        IPV6_RECVORIGDSTADDR => ip6f::RECVORIGDSTADDR,
+        _ => return None,
+    })
+}
+
+/// `val` if it is within `lo..=hi`
+fn ranged(val: i32, lo: i32, hi: i32) -> Result<i32, KernelError> {
+    if (lo..=hi).contains(&val) {
+        Ok(val)
+    } else {
+        Err(KernelError::InvalidArgument)
+    }
+}
+
+/// IPV6_MULTICAST_IF's device: none, or one that exists and is the one
+/// the socket is bound to, if it is bound to any
+fn mcast_dev(sk: &Sock, idx: i32) -> Result<u32, KernelError> {
+    if idx == 0 {
+        return Ok(0);
+    }
+    let idx = u32::try_from(idx).map_err(|_| KernelError::NoDevice)?;
+    if sk.net.dev_get_by_index(idx).is_none() {
+        return Err(KernelError::NoDevice);
+    }
+    let bound = sk.bound_dev_if();
+    if bound != 0 && bound != idx {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(idx)
+}
+
+/// IPV6_UNICAST_IF's value: an int exactly, an interface index in
+/// network order, of a device that exists, on a socket bound to none
+fn unicast_dev(sk: &Sock, v: OptIn, val: i32) -> Result<(), KernelError> {
+    if v.len != size_of::<i32>() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let idx = u32::from_be(val.cast_unsigned());
+    if idx == 0 {
+        return Ok(());
+    }
+    if sk.net.dev_get_by_index(idx).is_none() {
+        return Err(KernelError::AddressNotAvailable);
+    }
+    if sk.bound_dev_if() != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(())
+}
+
+/// IPV6_ADDRFORM of a UDP or TCP socket (Linux do_ipv6_getsockopt): the
+/// family of one that has its peer
+pub fn addrform(established: bool) -> Result<OptOut, KernelError> {
+    if !established {
+        return Err(KernelError::NotConnected);
+    }
+    Ok(OptOut::Int(i32::from(AF_INET6)))
+}
+
 /// Shared IPv6 socket state (Linux `struct ipv6_pinfo`).
 pub struct Inet6 {
     flags: AtomicU32,
@@ -357,226 +425,202 @@ impl Inet6 {
         }
     }
 
-    /// Handle common `SOL_IPV6` `setsockopt` options. IPV6_FREEBIND and
-    /// IPV6_TRANSPARENT are `inet`'s bits, shared with IP_FREEBIND and
-    /// IP_TRANSPARENT (Linux do_ipv6_setsockopt).
+    /// Handle common `SOL_IPV6` `setsockopt` options (Linux
+    /// do_ipv6_setsockopt). `num` is whether the socket has its port
+    /// (Linux inet_num). IPV6_FREEBIND and IPV6_TRANSPARENT are `inet`'s
+    /// bits, shared with IP_FREEBIND and IP_TRANSPARENT.
     pub fn setsockopt(
         &self,
         sk: &Sock,
         inet: &Inet,
         opt: i32,
         v: OptIn,
-        bound: bool,
+        num: bool,
     ) -> Result<(), KernelError> {
+        // Every option's value is read as an int, a shorter one as zero:
+        // all but IPV6_DONTFRAG and IPV6_AUTOFLOWLABEL then refuse it
+        let val = v.int_or_zero()?;
+        let int = || {
+            if v.len < size_of::<i32>() {
+                return Err(KernelError::InvalidArgument);
+            }
+            Ok(val)
+        };
+        if let Some(f) = rx_flag(opt) {
+            self.set_flag(f, int()? != 0);
+            return Ok(());
+        }
+        let stream = sk.stype == SOCK_STREAM;
         match opt {
             IPV6_V6ONLY => {
-                if bound {
+                let on = int()? != 0;
+                if num {
                     return Err(KernelError::InvalidArgument);
                 }
-                let val = v.int_or_byte()?;
-                self.set_flag(ip6f::V6ONLY, val != 0);
-                Ok(())
+                self.set_flag(ip6f::V6ONLY, on);
+            }
+            IPV6_RECVERR => self.set_flag(ip6f::RECVERR, int()? != 0),
+            IPV6_DONTFRAG => self.set_flag(ip6f::DONTFRAG, val != 0),
+            IPV6_MULTICAST_LOOP => {
+                let on = ranged(int()?, 0, 1)? != 0;
+                self.set_flag(ip6f::MC_LOOP, on);
             }
             IPV6_UNICAST_HOPS => {
-                let h = v.int()?;
-                if !(-1..=255).contains(&h) {
-                    return Err(KernelError::InvalidArgument);
-                }
+                let h = ranged(int()?, -1, 255)?;
                 self.hop_limit.store(h, Ordering::Release);
-                Ok(())
+            }
+            IPV6_MULTICAST_HOPS | IPV6_MULTICAST_IF if stream => {
+                return Err(KernelError::NoProtocolOption);
             }
             IPV6_MULTICAST_HOPS => {
-                let h = v.int()?;
-                if !(-1..=255).contains(&h) {
-                    return Err(KernelError::InvalidArgument);
-                }
+                let h = ranged(int()?, -1, 255)?;
                 self.mcast_hops.store(h, Ordering::Release);
-                Ok(())
             }
             IPV6_MULTICAST_IF => {
-                let ifidx = v.int()?;
-                if ifidx < 0 {
-                    return Err(KernelError::InvalidArgument);
-                }
-                if ifidx > 0 && sk.net.dev_get_by_index(ifidx as u32).is_none() {
-                    return Err(KernelError::NoDevice);
-                }
-                self.mcast_if.store(ifidx as u32, Ordering::Release);
-                Ok(())
-            }
-            IPV6_MULTICAST_LOOP => {
-                self.set_flag(ip6f::MC_LOOP, v.int_or_byte()? != 0);
-                Ok(())
+                let idx = mcast_dev(sk, int()?)?;
+                self.mcast_if.store(idx, Ordering::Release);
             }
             IPV6_TCLASS => {
-                let t = v.int()?;
-                if !(-1..=255).contains(&t) {
-                    return Err(KernelError::InvalidArgument);
-                }
+                // RFC 3542, 6.5: -1 is the default, 0. A connection's
+                // ECN bits are not the option's to set
+                let t = ranged(int()?, -1, 255)?.max(0);
+                let ecn = i32::from(self.tclass()) & ECN_MASK;
+                let t = if stream { t & !ECN_MASK | ecn } else { t };
                 self.tclass.store(t, Ordering::Release);
-                Ok(())
             }
-            IPV6_RECVPKTINFO | IPV6_2292PKTINFO => {
-                self.set_flag(ip6f::RECVPKTINFO, v.int_or_byte()? != 0);
-                Ok(())
-            }
-            IPV6_RECVHOPLIMIT | IPV6_2292HOPLIMIT => {
-                self.set_flag(ip6f::RECVHOPLIMIT, v.int_or_byte()? != 0);
-                Ok(())
-            }
-            IPV6_RECVTCLASS => {
-                self.set_flag(ip6f::RECVTCLASS, v.int_or_byte()? != 0);
-                Ok(())
-            }
-            IPV6_RECVERR => {
-                self.set_flag(ip6f::RECVERR, v.int_or_byte()? != 0);
-                Ok(())
-            }
-            IPV6_RECVORIGDSTADDR => {
-                self.set_flag(ip6f::RECVORIGDSTADDR, v.int_or_byte()? != 0);
-                Ok(())
-            }
-            IPV6_FREEBIND => v.int().map(|val| inet.set_freebind(val != 0)),
-            IPV6_TRANSPARENT => inet.set_transparent(v.int()? != 0),
-            IPV6_DONTFRAG => {
-                self.set_flag(ip6f::DONTFRAG, v.int_or_byte()? != 0);
-                Ok(())
-            }
+            IPV6_FREEBIND => inet.set_freebind(int()? != 0),
+            IPV6_TRANSPARENT => inet.set_transparent(int()? != 0)?,
             IPV6_MTU_DISCOVER => {
-                let d = v.int()?;
-                if !(0..=5).contains(&d) {
-                    return Err(KernelError::InvalidArgument);
-                }
+                let d = ranged(int()?, 0, i32::from(pmtu::OMIT))?;
                 self.pmtudisc.store(d as u8, Ordering::Release);
-                Ok(())
             }
             IPV6_CHECKSUM => {
-                let off = v.int()?;
+                let off = int()?;
                 if off >= 0 && (off & 1 != 0) {
                     return Err(KernelError::InvalidArgument);
                 }
                 self.checksum_off.store(off, Ordering::Release);
-                Ok(())
             }
-            IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP => {
-                if v.len < 20 {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let raw = v.bytes(20)?;
-                let mut a = [0u8; 16];
-                a.copy_from_slice(&raw[0..16]);
-                let mc = Ipv6Addr::from_bytes(a);
-                if !mc.is_multicast() {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let req_if = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
-                if req_if < 0 {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let dev = if req_if > 0 {
-                    sk.net
-                        .dev_get_by_index(req_if as u32)
-                        .ok_or(KernelError::NoDevice)?
-                } else {
-                    crate::net::inet6::route::ip6_route_output(
-                        &sk.net,
-                        &crate::net::inet6::route::Flowi6 {
-                            daddr: mc,
-                            ..crate::net::inet6::route::Flowi6::default()
-                        },
-                    )
-                    .map(|rt| rt.dev)
-                    .ok()
-                    .or_else(|| sk.net.loopback())
-                    .ok_or(KernelError::NoDevice)?
-                };
-                let ifidx = dev.ifindex();
-                if opt == IPV6_ADD_MEMBERSHIP {
-                    // Join on Inet6Dev BEFORE inserting into mc_groups so a
-                    // concurrent DROP_MEMBERSHIP / release_mc can never call
-                    // mc_leave before mc_join.
-                    dev.in6_dev().mc_join(mc);
-                    let mut gs = self.mc_groups.lock();
-                    if gs.contains(&(mc, ifidx)) {
-                        drop(gs);
-                        dev.in6_dev().mc_leave(mc);
-                        return Err(KernelError::AddressInUse);
-                    }
-                    let ok = crate::util::kalloc::with_gfp(
-                        crate::mm::alloc::page_alloc::Gfp::ATOMIC,
-                        || {
-                            if gs.try_reserve(1).is_ok() {
-                                gs.push((mc, ifidx));
-                                true
-                            } else {
-                                false
-                            }
-                        },
-                    );
-                    drop(gs);
-                    if !ok {
-                        dev.in6_dev().mc_leave(mc);
-                        return Err(KernelError::OutOfMemory);
-                    }
-                } else {
-                    let mut gs = self.mc_groups.lock();
-                    let Some(pos) = gs.iter().position(|x| *x == (mc, ifidx)) else {
-                        return Err(KernelError::AddressNotAvailable);
-                    };
-                    gs.swap_remove(pos);
-                    drop(gs);
-                    dev.in6_dev().mc_leave(mc);
-                }
-                Ok(())
-            }
-            IPV6_MULTICAST_ALL | IPV6_AUTOFLOWLABEL | IPV6_MINHOPCOUNT | IPV6_UNICAST_IF => {
-                let _ = v.int()?;
-                Ok(())
-            }
-            _ => Err(KernelError::NoProtocolOption),
+            IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP => return self.set_member(sk, opt, v),
+            // Checked as Linux does, and not kept
+            IPV6_MINHOPCOUNT => drop(ranged(int()?, 0, 255)?),
+            IPV6_UNICAST_IF => unicast_dev(sk, v, val)?,
+            IPV6_MULTICAST_ALL => drop(int()?),
+            IPV6_AUTOFLOWLABEL => {}
+            _ => return Err(KernelError::NoProtocolOption),
         }
+        Ok(())
     }
 
-    /// Handle common `SOL_IPV6` `getsockopt` options.
+    /// IPV6_ADD_MEMBERSHIP and IPV6_DROP_MEMBERSHIP (Linux
+    /// ipv6_sock_mc_join, ipv6_sock_mc_drop): not a connection's
+    fn set_member(&self, sk: &Sock, opt: i32, v: OptIn) -> Result<(), KernelError> {
+        if v.len < 20 {
+            return Err(KernelError::InvalidArgument);
+        }
+        if sk.stype == SOCK_STREAM {
+            return Err(KernelError::ProtocolError);
+        }
+        let raw = v.bytes(20)?;
+        let mut a = [0u8; 16];
+        a.copy_from_slice(&raw[0..16]);
+        let mc = Ipv6Addr::from_bytes(a);
+        if !mc.is_multicast() {
+            return Err(KernelError::InvalidArgument);
+        }
+        let req_if = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        if req_if < 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let dev = if req_if > 0 {
+            sk.net
+                .dev_get_by_index(req_if as u32)
+                .ok_or(KernelError::NoDevice)?
+        } else {
+            crate::net::inet6::route::ip6_route_output(
+                &sk.net,
+                &crate::net::inet6::route::Flowi6 {
+                    daddr: mc,
+                    ..crate::net::inet6::route::Flowi6::default()
+                },
+            )
+            .map(|rt| rt.dev)
+            .ok()
+            .or_else(|| sk.net.loopback())
+            .ok_or(KernelError::NoDevice)?
+        };
+        let ifidx = dev.ifindex();
+        if opt == IPV6_ADD_MEMBERSHIP {
+            // Join on Inet6Dev BEFORE inserting into mc_groups so a
+            // concurrent DROP_MEMBERSHIP / release_mc can never call
+            // mc_leave before mc_join.
+            dev.in6_dev().mc_join(mc);
+            let mut gs = self.mc_groups.lock();
+            if gs.contains(&(mc, ifidx)) {
+                drop(gs);
+                dev.in6_dev().mc_leave(mc);
+                return Err(KernelError::AddressInUse);
+            }
+            let ok =
+                crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
+                    if gs.try_reserve(1).is_ok() {
+                        gs.push((mc, ifidx));
+                        true
+                    } else {
+                        false
+                    }
+                });
+            drop(gs);
+            if !ok {
+                dev.in6_dev().mc_leave(mc);
+                return Err(KernelError::OutOfMemory);
+            }
+        } else {
+            let mut gs = self.mc_groups.lock();
+            let Some(pos) = gs.iter().position(|x| *x == (mc, ifidx)) else {
+                return Err(KernelError::AddressNotAvailable);
+            };
+            gs.swap_remove(pos);
+            drop(gs);
+            dev.in6_dev().mc_leave(mc);
+        }
+        Ok(())
+    }
+
+    /// Handle common `SOL_IPV6` `getsockopt` options (Linux
+    /// do_ipv6_getsockopt). `mtu` is the MTU of the way to the peer,
+    /// none without one.
     pub fn getsockopt(
         &self,
         inet: &Inet,
         opt: i32,
         mtu: Option<u32>,
     ) -> Result<OptOut, KernelError> {
-        let b = |f: u32| Ok(OptOut::Int(i32::from(self.flag(f))));
-        let b4 = |f: u32| Ok(OptOut::Int(i32::from(inet.flag(f))));
-        match opt {
+        let b = |f: u32| i32::from(self.flag(f));
+        let b4 = |f: u32| i32::from(inet.flag(f));
+        if let Some(f) = rx_flag(opt) {
+            return Ok(OptOut::Int(b(f)));
+        }
+        Ok(OptOut::Int(match opt {
             IPV6_V6ONLY => b(ip6f::V6ONLY),
-            IPV6_UNICAST_HOPS => {
-                let h = self.hop_limit.load(Ordering::Acquire);
-                Ok(OptOut::Int(if h < 0 {
-                    i32::from(IPV6_DEFAULT_HOPLIMIT)
-                } else {
-                    h
-                }))
-            }
-            IPV6_MULTICAST_HOPS => Ok(OptOut::Int(i32::from(self.mcast_hops()))),
-            IPV6_MULTICAST_IF => Ok(OptOut::Int(self.mcast_if() as i32)),
+            IPV6_UNICAST_HOPS => match self.hop_limit.load(Ordering::Acquire) {
+                h if h < 0 => i32::from(IPV6_DEFAULT_HOPLIMIT),
+                h => h,
+            },
+            IPV6_MULTICAST_HOPS => i32::from(self.mcast_hops()),
+            IPV6_MULTICAST_IF => self.mcast_if() as i32,
             IPV6_MULTICAST_LOOP => b(ip6f::MC_LOOP),
-            IPV6_TCLASS => Ok(OptOut::Int(i32::from(self.tclass()))),
-            IPV6_RECVPKTINFO | IPV6_2292PKTINFO => b(ip6f::RECVPKTINFO),
-            IPV6_RECVHOPLIMIT | IPV6_2292HOPLIMIT => b(ip6f::RECVHOPLIMIT),
-            IPV6_RECVTCLASS => b(ip6f::RECVTCLASS),
+            IPV6_TCLASS => i32::from(self.tclass()),
             IPV6_RECVERR => b(ip6f::RECVERR),
-            IPV6_RECVORIGDSTADDR => b(ip6f::RECVORIGDSTADDR),
             IPV6_FREEBIND => b4(ipf::FREEBIND),
             IPV6_TRANSPARENT => b4(ipf::TRANSPARENT),
             IPV6_DONTFRAG => b(ip6f::DONTFRAG),
-            IPV6_MTU_DISCOVER => Ok(OptOut::Int(i32::from(
-                self.pmtudisc.load(Ordering::Acquire),
-            ))),
-            IPV6_MTU => Ok(OptOut::Int(mtu.unwrap_or(IPV6_MIN_MTU) as i32)),
-            IPV6_CHECKSUM => Ok(OptOut::Int(self.checksum_off())),
-            IPV6_ADDRFORM => Ok(OptOut::Int(i32::from(AF_INET6))),
-            IPV6_MULTICAST_ALL => Ok(OptOut::Int(1)),
-            _ => Err(KernelError::NoProtocolOption),
-        }
+            IPV6_MTU_DISCOVER => i32::from(self.pmtudisc.load(Ordering::Acquire)),
+            IPV6_MTU => mtu.ok_or(KernelError::NotConnected)? as i32,
+            IPV6_CHECKSUM => self.checksum_off(),
+            IPV6_MULTICAST_ALL => 1,
+            _ => return Err(KernelError::NoProtocolOption),
+        }))
     }
 }
 

@@ -184,6 +184,23 @@ Routing:
   or inner headers too with fib_multipath_hash_policy (hk has neither
   sysctl).
 
+IPv6 socket options (`net/inet6/af_inet6.rs`):
+- IPV6_MINHOPCOUNT, IPV6_UNICAST_IF, IPV6_MULTICAST_ALL and
+  IPV6_AUTOFLOWLABEL are checked and not kept (`Inet6::setsockopt`):
+  no packet is dropped for its hop count (Linux min_hopcount in
+  tcp_v6_rcv and tcp_v6_err), no route goes by the interface (Linux
+  ucast_oif), and IPV6_MULTICAST_ALL always reads 1, turned off or
+  not; the others cannot be read.
+- IPV6_RECVPKTINFO and IPV6_2292PKTINFO are one flag, and so are
+  IPV6_RECVHOPLIMIT and IPV6_2292HOPLIMIT (`rx_flag`). Linux keeps
+  them apart (rxopt.bits.rxinfo and rxoinfo) and each asks for the
+  control message of its own number.
+- IPV6_UNICAST_HOPS that was never set reads 64 (`Inet6::getsockopt`);
+  Linux reads the connected route's hop limit, then the namespace's
+  conf/all/hop_limit.
+- IPV6_MTU cannot be set (Linux frag_size, which caps what a send
+  fragments to).
+
 Netlink (`net/netlink/`):
 - A new link is announced before and after its flags. A veth whose peer
   is asked to be up is created (Linux: ENOTCONN, the peer being opened
@@ -1202,11 +1219,6 @@ layout (file splits and moves), C6 redesign.
   bits only; Linux inet_can_nonlocal_bind also takes the namespace's
   sysctl, which `NetSysctl` lacks. The AF_INET bind of TCP, UDP, raw
   and ping sockets and the v4-mapped bind of AF_INET6 ones go by it.
-- **net: IPv6 options take a one-byte value** (C1). `Inet6::setsockopt`
-  (`net/inet6/af_inet6.rs`) reads its boolean and integer options with
-  `OptIn::int_or_byte`, which is do_ip_setsockopt's rule. Linux
-  do_ipv6_setsockopt fails every option shorter than an int with
-  EINVAL.
 - **net: IPV6_CHECKSUM is every IPv6 socket's** (C1). `Inet6::setsockopt`
   and `getsockopt` handle it for TCP, UDP and ping sockets too. Linux
   has it in do_rawv6_setsockopt alone (ENOPROTOOPT elsewhere), and
