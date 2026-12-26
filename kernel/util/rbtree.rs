@@ -653,11 +653,6 @@ impl<K, V> RbTree<K, V> {
         self.len
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "paired with len()"))]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// The entries in order (Linux rb_first + rb_next)
     pub fn iter(&self) -> Iter<'_, K, V> {
         Iter {
@@ -988,13 +983,6 @@ impl RbNode {
         }
     }
 
-    /// On a tree (Linux !RB_EMPTY_NODE): exact under the lock of the
-    /// tree it may be on, a hint without it
-    #[cfg(test)]
-    pub fn is_linked(&self) -> bool {
-        self.linked.load(Relaxed)
-    }
-
     /// Claim the node for an insert: false if it is on a tree or being
     /// inserted (two trees under different locks cannot both win).
     /// Acquire pairs with `release`: the last tree's accesses to `link`
@@ -1229,20 +1217,6 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> RbRoot<A, P> {
         (!l.is_null()).then(|| unsafe { self.unlink(l) })
     }
 
-    /// Unlink `item` and hand back the tree's pointer (Linux rb_erase).
-    /// Unsafe because a node does not record which tree it is on: an
-    /// owner id per item would cost a word and a global counter, for
-    /// users that remove through a cursor anyway.
-    ///
-    /// # Safety
-    /// `item` is on this tree.
-    #[cfg(test)]
-    pub unsafe fn remove(&mut self, item: &A::Item) -> P {
-        let l = A::node(item).raw();
-        // SAFETY: the caller: a link of this tree
-        unsafe { self.unlink(l) }
-    }
-
     fn cursor(&mut self, cur: *mut RbLink) -> RbCursorMut<'_, A, P> {
         RbCursorMut { tree: self, cur }
     }
@@ -1382,14 +1356,6 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> RbCursorMut<'_, A, P> {
     /// The item after the cursor (Linux rb_next), without moving
     pub fn peek_next(&self) -> Option<&A::Item> {
         let l = self.next_link();
-        // SAFETY: null or a link of the tree
-        unsafe { self.tree.get(l) }
-    }
-
-    /// The item before the cursor (Linux rb_prev), without moving
-    #[cfg(test)]
-    pub fn peek_prev(&self) -> Option<&A::Item> {
-        let l = self.prev_link();
         // SAFETY: null or a link of the tree
         unsafe { self.tree.get(l) }
     }

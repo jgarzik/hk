@@ -498,12 +498,6 @@ impl<'a, A: NullsAdapter> Iterator for NullsIter<'a, A> {
 pub struct NullsUnlinked<A: NullsAdapter>(Option<Arc<A::Item>>, PhantomData<fn() -> A>);
 
 impl<A: NullsAdapter> NullsUnlinked<A> {
-    /// The entry
-    #[cfg(test)]
-    pub fn item(&self) -> &A::Item {
-        self.0.as_deref().expect("NullsUnlinked: taken")
-    }
-
     /// Hash it again at once, in `g`'s bucket (Linux
     /// hlist_nulls_add_head_rcu right after the del): the reference
     /// stays held, so no grace period is needed; panics if the entry
@@ -586,7 +580,7 @@ mod tests {
         assert_eq!(g.find(|i| i.v < 3).unwrap().v, 2);
         assert!(t[1].lock().del_rcu(&b).is_none());
         let gone = g.del_rcu(&b).unwrap();
-        assert_eq!(gone.item().v, 2);
+        assert_eq!(gone.0.as_deref().map(|i| i.v), Some(2));
         assert!(!b.link.is_hashed());
         assert!(g.del_rcu(&b).is_none());
         drop(g);

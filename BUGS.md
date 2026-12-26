@@ -1403,9 +1403,10 @@ layout (file splits and moves), C6 redesign.
 - **module: forwarders and unread fields** (C2). `hk_ts_from` and
   `current_loading_module` only forward; `ModInfo.license`/`depends`
   are never read. Delete.
-- **util: production API that only unit tests use** (C2). `kstrtoint`,
-  `Minmax::running_max`, the unsafe `RbTree::remove`, `bytes::be16`,
-  `ElfExecutable.end`. Delete.
+- **util: `ElfExecutable.end` is read by a unit test only** (C2).
+  `util/elf.rs` computes it under `cfg_attr(not(test),
+  expect(dead_code))`; a test fixture in `task/exec.rs` (`mod tests`)
+  sets it. Delete the field, its computation and both test uses.
 - **module: ELF `read_struct` is safe and generic over any `Copy` type**
   (C2). `read_struct<T: Copy>` (`module/elf.rs`) does `read_unaligned`
   with only a length check; `doc/UNSAFE.md` bounds byte views by the Pod
