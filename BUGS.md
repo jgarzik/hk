@@ -1931,15 +1931,6 @@ layout (file splits and moves), C6 redesign.
   (inode, PID) pairs; the owner is the descriptor table
   (`current_owner`), so they survive exec and go when that table closes
   the file, as Linux (locks_remove_posix). Correct the doc.
-- **doc: `doc/LOCKING.md` section 2 misstates the IrqSpinlock rules**
-  (C2). Key Rule 1 calls IrqSpinlock innermost, then says to acquire it
-  first, while the order list nests IrqSpinlocks under Spinlocks. "Why
-  IrqSpinlock → TASKLIST is Safe" argues from the local CPU alone; it
-  holds only for an IrqSpinlock never taken in hardirq (`FOwner.st`,
-  `io/fasync.rs`). Cross-CPU Calls says TASKLIST is taken under
-  run-queue locks, which 3.1 denies. The code is right. State lockdep's
-  rule (no IRQ-unsafe lock under a lock taken in hardirq), name the
-  hardirq-never condition, delete the run-queue claim.
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).

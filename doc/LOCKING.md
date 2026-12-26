@@ -106,9 +106,9 @@ let mut rq = sched.lock.lock();  // IRQs disabled, preemption disabled
 Linux rwlock_t taken with read_lock_irqsave / write_lock_irqsave
 (`sync/spin.rs`): readers share it, a writer excludes all; either
 side masks interrupts and raises the preempt count while held, so it
-is ordered like an `IrqSpinlock` (non-IRQ-safe locks such as TASKLIST
-may be taken inside it, never the reverse in interrupt context). Used
-for SIGIO's `Fasync.fa` and `FOwner.st` (Linux fa_lock, fown->lock).
+is ordered like an `IrqSpinlock` (section 2, Key Rule 1). Used for
+SIGIO's `Fasync.fa` and `FOwner.st` (Linux fa_lock, fown->lock),
+neither taken in hardirq, so TASKLIST may be taken inside them.
 
 ### 1.2 Spinlock<T> (`sync::Spinlock`)
 
@@ -972,8 +972,17 @@ TTYs (3.9): jobctrl CTTY_LOCK (spin) → TASKLIST (read) → Tty.ctrl
 
 ### Key Rules
 
-1. **IrqSpinlock is innermost for IRQ-safe locks** - When you need to hold both
-   an IRQ-safe lock and a non-IRQ-safe lock, acquire the IrqSpinlock first.
+1. **No IRQ-unsafe lock under a lock an interrupt handler takes** - Linux
+   lockdep's rule (no hardirq-safe → hardirq-unsafe dependency). A lock
+   some interrupt handler takes is always an `IrqSpinlock`/`IrqRwLock`,
+   and nothing taken with interrupts on (`Spinlock`, `SpinRwLock`; never
+   a sleeping lock) is taken under it: its holder spinning for that lock
+   stops the handler of the CPU that holds that lock from getting it.
+   The order list is otherwise free: `Irq*` locks nest under `Spinlock`s
+   (siglock → a wait queue head; `SignalStruct.posix_timers` →
+   `PosixTimer.inner`), and an `Irq*` lock that no interrupt handler
+   takes may hold a `Spinlock` or `SpinRwLock` (`FOwner.st` → TASKLIST,
+   below).
 
 2. **Never acquire non-IRQ-safe locks from interrupt context** - This is the
    fundamental rule. TASKLIST, fd tables, and allocator locks must
@@ -992,40 +1001,37 @@ TTYs (3.9): jobctrl CTTY_LOCK (spin) → TASKLIST (read) → Tty.ctrl
 
 ### Why IrqSpinlock → TASKLIST is Safe
 
-Some IrqSpinlock holders may take `TASKLIST` (the scheduler does not:
-the run queue keeps everything a switch or wakeup needs in the `Task`,
-3.1):
+TASKLIST is taken with interrupts on and never from an interrupt
+handler (7.4). By Key Rule 1 it is taken only under an `Irq*` lock that
+no interrupt handler takes either: SIGIO's `Fasync.fa` and `FOwner.st`
+(`kill_fasync`, `send_sigurg`: any context but hardirq, 3.11; Linux
+send_sigio takes tasklist_lock under fown->lock the same way). The
+scheduler takes no TASKLIST: the run queue keeps everything a switch or
+wakeup needs in the `Task` (3.1).
 
-1. `IrqSpinlock` disables interrupts on the local CPU
-2. While interrupts are disabled, no ISR can run on this CPU
-3. Therefore, no deadlock can occur from the timer ISR trying to acquire TASKLIST
-4. This ordering is safe because TASKLIST is NEVER acquired from interrupt context
+Masking interrupts on the holder's own CPU is not the argument: it
+keeps that CPU's handlers out, not the other CPUs'. Were `FOwner.st`
+taken in hardirq, this would deadlock:
 
-**This is the Linux-style pattern:** protect the innermost critical section with
-an IRQ-safe lock, then acquire non-IRQ-safe locks while protected.
-
-**Detailed Safety Analysis:**
-
-```rust
-// On IrqSpinlock::lock():
-cli              // Step 1: Disable interrupts (no ISR can preempt)
-preempt_count++  // Step 2: Disable preemption (no context switch)
-acquire lock     // Step 3: Spin until acquired
+```
+CPU A: FOwner.st held (interrupts off), spins on TASKLIST
+CPU B: TASKLIST held (interrupts on), interrupted;
+       its handler spins on FOwner.st
 ```
 
-With interrupts disabled after Step 1:
-- Timer ISR cannot fire on this CPU
-- No nested interrupt can try to acquire TASKLIST
-- Deadlock is impossible from the local CPU
+It cannot happen while both are hardirq-never: CPU B's holder is not
+interrupted by anything that takes `FOwner.st`, runs on, and releases
+TASKLIST. A holder of `Fasync.fa` / `FOwner.st` does spin for TASKLIST
+with interrupts off, which is why no cross-CPU call is made under
+TASKLIST (3.2 Cross-CPU Calls).
 
-Other CPUs cannot cause deadlock because:
+Under TASKLIST itself:
 - Run-queue and pi locks are innermost (nothing but the ASID leaf is
   taken under them), so holding TASKLIST across a wakeup is allowed,
   though wakers drop it first where they can
 - Leaves may be taken under TASKLIST (a wait queue head,
   `SigHand.siglock`,
   `SignalStruct.rlim`): they take nothing that leads back to it
-- TASKLIST is NEVER acquired from interrupt context (see Section 7.4)
 - Nothing is released under TASKLIST (3.1.1 rule 4): a release could
   sleep, and no task sleeps holding a spin lock
 
@@ -2828,7 +2834,7 @@ reschedule (`resched_curr` after queueing a task on its run queue,
   shootdown under the page_table_lock, as Linux under the pmd lock):
   its waiters spin with interrupts on. Never with a lock held
   that another CPU may spin on with interrupts off (TASKLIST: taken
-  under run-queue locks), as that CPU cannot answer. Syscalls and faults
+  under `Fasync.fa` and `FOwner.st`, 3.11), as that CPU cannot answer. Syscalls and faults
   run with interrupts on (7.5), so a target answers at once; a call may
   still be made with interrupts off: every wait polls this CPU's own
   queue with interrupts off (`poll`), so two CPUs calling each other,
