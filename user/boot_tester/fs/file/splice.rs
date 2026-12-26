@@ -28,6 +28,12 @@
 //!   longer than a page whole, and one buffer per page touched: a short
 //!   segment across a page boundary into one free slot is partial,
 //!   and a later write does not merge into its buffer (iter_to_pipe)
+//! - TEE_FLAGS: tee with an unknown flag is EINVAL, also for a zero
+//!   length and bad descriptors (the flags come first)
+//! - SENDFILE_APPEND: sendfile to an O_APPEND file is EINVAL, whatever
+//!   the count, and appends nothing (do_splice_direct)
+//! - VMSPLICE_EMPTY: vmsplice of no bytes is 0 without looking at the
+//!   pipe: one with no reader is no EPIPE, a file is no EBADF
 //! - SPLICE_MERGE: only write() makes a mergeable buffer (Linux
 //!   pipe_write): a write after a file-to-pipe splice, a tee or a
 //!   partial pipe-to-pipe move takes its own buffer, one after a whole
@@ -63,6 +69,9 @@ pub fn run_tests() {
     splice_wait();
     vmsplice_wait();
     splice_merge();
+    tee_flags();
+    sendfile_append();
+    vmsplice_empty();
     sys_unlink(SRC);
     sys_unlink(DST);
 }
@@ -142,6 +151,61 @@ fn splice_args() {
     for fd in [a[0], a[1], b[0], b[1]] {
         close(fd);
     }
+    t.done();
+}
+
+fn tee_flags() {
+    let mut t = T::new(b"TEE_FLAGS");
+    let a = pipe();
+    let b = pipe();
+    sys_write(a[1] as u64, b"xyz");
+    t.eq(b"flags", sys_tee(a[0], b[1], 1, 0x10), EINVAL);
+    t.eq(b"flags, no length", sys_tee(a[0], b[1], 0, 0x10), EINVAL);
+    t.eq(b"flags, bad fds", sys_tee(-1, -1, 1, 0x10), EINVAL);
+    t.eq(b"no length, bad fds", sys_tee(-1, -1, 0, 0), 0);
+    t.eq(b"tee", sys_tee(a[0], b[1], 1, 0), 1);
+    for fd in [a[0], a[1], b[0], b[1]] {
+        close(fd);
+    }
+    t.done();
+}
+
+fn sendfile_append() {
+    let mut t = T::new(b"SENDFILE_APPEND");
+    let src = file(SRC, b"data", 0);
+    let out = file(DST, b"12", O_APPEND);
+    t.eq(b"append", sys_sendfile(out, src, None, 4), EINVAL);
+    t.eq(b"append, no count", sys_sendfile(out, src, None, 0), EINVAL);
+    t.eq(b"size", sys_lseek(out, 0, 2), 2);
+    t.eq(b"input position", sys_lseek(src, 0, 1), 0);
+    close(src);
+    close(out);
+    t.done();
+}
+
+fn vmsplice_empty() {
+    let mut t = T::new(b"VMSPLICE_EMPTY");
+    let p = pipe();
+    close(p[0]);
+    // No reader: a write would be EPIPE
+    sigpipe(SigAction::IGN);
+    let empty: [u8; 0] = [];
+    t.eq(b"no segments", sys_vmsplice(p[1], &[], 0), 0);
+    t.eq(
+        b"empty segment",
+        sys_vmsplice(p[1], &[IoIn::new(&empty)], 0),
+        0,
+    );
+    let out = file(DST, b"", 0);
+    t.eq(b"file", sys_vmsplice(out, &[IoIn::new(&empty)], 0), 0);
+    t.eq(
+        b"byte, no reader",
+        sys_vmsplice(p[1], &[IoIn::new(b"x")], 0),
+        -32,
+    );
+    sigpipe(SigAction::DFL);
+    close(out);
+    close(p[1]);
     t.done();
 }
 

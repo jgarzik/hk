@@ -503,6 +503,10 @@ pub fn sys_tee(
     len: usize,
     flags: u32,
 ) -> KernelResult<usize> {
+    // The flags before the length, the length before the descriptors
+    if flags & !SPLICE_F_ALL != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     if len == 0 {
         return Ok(0);
     }
@@ -552,17 +556,22 @@ pub fn sys_vmsplice(
     }
 
     let file = fget(fd)?;
+    // Neither readable nor writable: EBADF before the segments are read
+    if !file.is_writable() && !file.is_readable() {
+        return Err(KernelError::BadFd);
+    }
     // The segments as readv takes them (Linux import_iovec): EINVAL
     // past UIO_MAXIOV or for a negative length, cut to MAX_RW_COUNT
     let n = i32::try_from(nr_segs).map_err(|_| KernelError::InvalidArgument)?;
     let segs = crate::fs::iov::import_iovec(iov, n)?;
+    // No bytes: 0, whatever the file is and the pipe's state
+    if segs.iter().all(|s| s.iov_len == 0) {
+        return Ok(0);
+    }
     // Not a pipe: EBADF (Linux get_pipe_info failing in both directions)
     let pipe = pipe_of_file(&file).ok_or(KernelError::BadFd)?;
     let nonblock = flags & SPLICE_F_NONBLOCK != 0;
     if !file.is_writable() {
-        if !file.is_readable() {
-            return Err(KernelError::BadFd);
-        }
         // Open only for reading (Linux vmsplice_to_user): the pipe's
         // data copied into the segments as a read, waiting unless
         // SPLICE_F_NONBLOCK (the file's O_NONBLOCK does not count)
@@ -673,15 +682,23 @@ fn do_sendfile(
         }
         count = (max - start) as usize;
     }
-    if count == 0 {
-        return Ok(0);
-    }
     if let Some(out_pipe) = pipe_of_file(&out_file) {
+        if count == 0 {
+            return Ok(0);
+        }
         let nb = out_file.get_flags() & crate::fs::file::flags::O_NONBLOCK != 0;
         let flags = if nb { SPLICE_F_NONBLOCK } else { 0 };
         do_splice_file_to_pipe(&in_file, pos, &out_pipe, count, flags)
     } else {
         verify_area(&out_file, None, count)?;
+        // Linux do_splice_direct: no splice to an O_APPEND file, also
+        // of no bytes
+        if out_file.get_flags() & crate::fs::file::flags::O_APPEND != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        if count == 0 {
+            return Ok(0);
+        }
         do_sendfile_to_file(&in_file, pos, &out_file, count)
     }
 }

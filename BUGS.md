@@ -1469,13 +1469,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: tee, sendfile and vmsplice miss argument checks** (C1). In
-  `fs/splice.rs`: `sys_tee` takes unknown flags (Linux EINVAL, before
-  the zero-length return); `do_sendfile` and `do_sendfile_to_file`
-  append to an O_APPEND file (Linux do_splice_direct: EINVAL);
-  `sys_vmsplice` calls `lock_room` before it knows the iovec is empty,
-  so a zero-byte call blocks on a full pipe or gets EPIPE (Linux returns
-  0). Add the checks.
 - **fs: FIONBIO rewrites all status flags from an unlocked read** (C1).
   `sys_ioctl` (`fs/ioctl.rs`) reads `get_flags`, then
   `File::set_status_flags` replaces every F_SETFL bit from that value: a
