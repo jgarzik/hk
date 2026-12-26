@@ -274,10 +274,6 @@ impl VgaCon {
 pub static VGA_CON: VgaCon = VgaCon::new();
 
 impl Consw for VgaCon {
-    fn name(&self) -> &'static str {
-        "VGA+"
-    }
-
     fn default_size(&self) -> (usize, usize) {
         (VGA_WIDTH, self.state.lock().rows)
     }
@@ -315,23 +311,6 @@ impl Consw for VgaCon {
             vc.rows = rows;
         }
         vc.set_hi_font_mask(if ch512 { 0x0800 } else { 0 });
-    }
-
-    fn con_clear(&self, vc: &VcState, sy: usize, sx: usize, height: usize, width: usize) {
-        let Some(st) = self.state.try_lock() else {
-            return;
-        };
-        let Some(io) = st.io else { return };
-        let rows = st.rows;
-        if st.blanked || sx >= VGA_WIDTH || sy >= rows || width == 0 || height == 0 {
-            return;
-        }
-        let w = width.min(VGA_WIDTH - sx);
-        let y_end = sy.saturating_add(height).min(rows);
-        for row in sy..y_end {
-            let off = (row * VGA_WIDTH + sx) * 2;
-            io.fill16(off, vc.erase_char, w);
-        }
     }
 
     fn con_putcs(&self, _vc: &VcState, cells: &[u16], ypos: usize, xpos: usize) {

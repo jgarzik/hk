@@ -1093,6 +1093,13 @@ mod tests {
         fn console_write(&self, _data: &[u8]) {}
     }
 
+    /// Change termios through `Tty::set_termios`
+    fn update_termios(tty: &Tty, f: impl FnOnce(&mut crate::tty::termios::KTermios)) {
+        let mut t = tty.get_termios();
+        f(&mut t);
+        tty.set_termios(t);
+    }
+
     const XON: u8 = 0x11;
     const XOFF: u8 = 0x13;
 
@@ -1113,7 +1120,7 @@ mod tests {
         let stopped = || flow.stopped.load(Ordering::Relaxed);
         let queued = || ldata(&ftty).cnt();
 
-        ftty.update_termios(|t| t.c_lflag &= !(ICANON | ECHO | ISIG));
+        update_termios(&ftty, |t| t.c_lflag &= !(ICANON | ECHO | ISIG));
         assert_eq!(receive_buf(&ftty, &[XOFF]), 1);
         assert!(stopped());
         assert_eq!(queued(), 0);
@@ -1123,7 +1130,7 @@ mod tests {
         assert!(!stopped());
         assert_eq!(queued(), 1);
         // IXANY
-        ftty.update_termios(|t| t.c_iflag |= IXANY);
+        update_termios(&ftty, |t| t.c_iflag |= IXANY);
         receive_buf(&ftty, &[XOFF]);
         assert!(stopped());
         receive_buf(&ftty, b"b");
@@ -1139,11 +1146,11 @@ mod tests {
         // IXON cleared while stopped: output restarts
         receive_buf(&ftty, &[XOFF]);
         assert!(stopped());
-        ftty.update_termios(|t| t.c_iflag &= !(IXON | IXANY));
+        update_termios(&ftty, |t| t.c_iflag &= !(IXON | IXANY));
         assert!(!stopped());
         receive_buf(&ftty, &[XOFF]);
         assert!(!stopped(), "STOP acted on without IXON");
-        ftty.update_termios(|t| t.c_iflag |= IXON);
+        update_termios(&ftty, |t| t.c_iflag |= IXON);
         // Done ahead: not again when it comes in
         lookahead_flow_ctrl(&ftty, &[XOFF]);
         assert!(stopped());
@@ -1154,7 +1161,7 @@ mod tests {
         assert_eq!(queued(), n);
         // IXOFF
         ftty.flush_input();
-        ftty.update_termios(|t| t.c_iflag |= IXOFF);
+        update_termios(&ftty, |t| t.c_iflag |= IXOFF);
         let fill = [b'x'; READ_BUF_SIZE - TTY_THRESHOLD_THROTTLE];
         receive_buf(&ftty, &fill);
         assert!(flow.xchars.lock().unwrap().is_empty());
@@ -1168,10 +1175,10 @@ mod tests {
         assert_eq!(&*flow.xchars.lock().unwrap(), &[XOFF, XON]);
         // ISIG without NOFLSH flushes queued output (Linux isig:
         // tty_driver_flush_buffer); with NOFLSH it does not
-        ftty.update_termios(|t| t.c_lflag |= ISIG | NOFLSH);
+        update_termios(&ftty, |t| t.c_lflag |= ISIG | NOFLSH);
         receive_buf(&ftty, &[0x03]);
         assert!(!flow.flushed.load(Ordering::Relaxed));
-        ftty.update_termios(|t| t.c_lflag &= !NOFLSH);
+        update_termios(&ftty, |t| t.c_lflag &= !NOFLSH);
         receive_buf(&ftty, &[0x03]);
         assert!(flow.flushed.load(Ordering::Relaxed), "ISIG kept output");
     }

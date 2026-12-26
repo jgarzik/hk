@@ -636,32 +636,6 @@ impl Tty {
         Ok(())
     }
 
-    /// Change termios in place (used by unit tests). Under `ldata`, so
-    /// input, reads and polls see the old settings or the new ones with
-    /// the `ICANON` change applied, never half; readers and pollers are woken.
-    #[cfg(test)]
-    pub fn update_termios(&self, f: impl FnOnce(&mut KTermios)) {
-        let mut ld = n_tty::ldata(self);
-        let (canon, ixon_off) = {
-            let mut t = self.termios.lock();
-            let old = t.c_iflag;
-            f(&mut t);
-            (
-                t.c_lflag & super::termios::ICANON != 0,
-                old & IXON != 0 && t.c_iflag & IXON == 0,
-            )
-        };
-        ld.set_icanon(canon);
-        // Linux n_tty_set_termios: output stopped by STOP restarts once
-        // IXON is cleared (not output stopped by TCOOFF)
-        if ixon_off && !self.flow.lock().tco_stopped {
-            self.start_tty();
-            n_tty::process_echoes(self, &mut ld);
-        }
-        drop(ld);
-        self.read_wait.wake_all();
-    }
-
     /// Get the window size.
     pub fn get_winsize(&self) -> Winsize {
         self.ctrl.lock().winsize

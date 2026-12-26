@@ -26,8 +26,8 @@ use crate::sync::Spinlock;
 
 use super::TtyPort;
 use super::termios::{
-    B0, BRKINT, CBAUD, CLOCAL, CRTSCTS, HUPCL, IGNBRK, IGNPAR, INPCK, KTermios, PARMRK, TIOCM_CAR,
-    TIOCM_DTR, TIOCM_RTS,
+    B0, BRKINT, CBAUD, CLOCAL, CRTSCTS, HUPCL, IGNBRK, IGNPAR, INPCK, KTermios, PARMRK, TIOCM_DTR,
+    TIOCM_RTS,
 };
 use crate::util::error::KernelError;
 use crate::util::kfifo::Kfifo;
@@ -447,12 +447,6 @@ impl UartPort {
         }
         self.update_mctrl(ops, set, clear);
         Ok(())
-    }
-
-    /// True if carrier (DCD) is raised (Linux `uart_carrier_raised`)
-    pub fn carrier_raised(&self, ops: &dyn UartOps) -> bool {
-        let _x = self.xmit.lock();
-        ops.get_mctrl() & TIOCM_CAR != 0
     }
 
     /// Compute and clamp the requested baud rate to `[min, max]` (Linux
@@ -1156,11 +1150,6 @@ where
     fn tiocmset(&self, tty: &super::Tty, set: u32, clear: u32) -> Result<(), KernelError> {
         let dev = &*self.0;
         dev.uart_port().tiocmset(dev, tty, set, clear)
-    }
-
-    fn carrier_raised(&self) -> bool {
-        let dev = &*self.0;
-        dev.uart_port().carrier_raised(dev)
     }
 
     fn detach(&self, gone: bool) {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::tty::termios::TIOCM_CAR;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicUsize;
@@ -565,7 +566,6 @@ fn uart_tty_adapter_forwards_to_uart_device() {
     );
 
     assert!(drv.has_modem());
-    assert!(drv.carrier_raised());
     assert_eq!(drv.activate(&tty, true), Ok(true));
     assert_eq!(drv.write(&tty, b"hi"), Ok(2));
     assert_eq!(&*dev.out.lock().unwrap(), b"hi");

@@ -39,10 +39,6 @@ pub struct CellAttrSpec {
 
 /// Virtual console screen renderer backend (Linux `struct consw`).
 pub trait Consw: Send + Sync {
-    /// Short backend name (e.g. `"dummy device"`, `"VGA+"`, `"frame buffer device"`).
-    #[expect(dead_code, reason = "Consw trait method implemented by vgacon")]
-    fn name(&self) -> &'static str;
-
     /// Native character grid geometry `(cols, rows)` for this renderer.
     fn default_size(&self) -> (usize, usize) {
         (super::dummycon::DUMMY_COLS, super::dummycon::DUMMY_ROWS)
@@ -62,12 +58,6 @@ pub trait Consw: Send + Sync {
     /// Tear down per-VC renderer state.
     fn con_deinit(&self, vc: &mut VcState) {
         let _ = vc;
-    }
-
-    /// Clear a rectangle `(sy, sx)` of size `(height, width)` with `vc.erase_char`.
-    #[expect(dead_code, reason = "Consw trait method implemented by vgacon")]
-    fn con_clear(&self, vc: &VcState, sy: usize, sx: usize, height: usize, width: usize) {
-        let _ = (vc, sy, sx, height, width);
     }
 
     /// Draw `cells` starting at row `ypos`, column `xpos`.
