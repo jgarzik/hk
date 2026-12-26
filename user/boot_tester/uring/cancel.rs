@@ -281,7 +281,11 @@ fn wq() -> R {
         long_cancel == Some(EALREADY),
         i64::from(long_cancel.unwrap_or(-1)),
     )?;
-    check(b"running read", long.is_some_and(|v| v > 0), i64::from(long.unwrap_or(-1)))?;
+    check(
+        b"running read",
+        long.is_some_and(|v| v > 0),
+        i64::from(long.unwrap_or(-1)),
+    )?;
     check(
         b"hardlink tail ran",
         h2_res == Some(8),

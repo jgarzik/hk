@@ -2890,27 +2890,9 @@ mod tests {
                 canceled,
                 IORING_OP_POLL_ADD,
             ),
-            (
-                0xF103,
-                0xF104,
-                IOSQE_IO_HARDLINK,
-                0,
-                IORING_OP_POLL_ADD,
-            ),
-            (
-                0xF105,
-                0xF106,
-                IOSQE_IO_LINK,
-                canceled,
-                IORING_OP_TIMEOUT,
-            ),
-            (
-                0xF107,
-                0xF108,
-                IOSQE_IO_HARDLINK,
-                0,
-                IORING_OP_TIMEOUT,
-            ),
+            (0xF103, 0xF104, IOSQE_IO_HARDLINK, 0, IORING_OP_POLL_ADD),
+            (0xF105, 0xF106, IOSQE_IO_LINK, canceled, IORING_OP_TIMEOUT),
+            (0xF107, 0xF108, IOSQE_IO_HARDLINK, 0, IORING_OP_TIMEOUT),
         ];
         for (h_ud, t_ud, h_flags, t_res, op) in cases {
             let head = if op == IORING_OP_POLL_ADD {
