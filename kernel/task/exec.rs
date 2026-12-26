@@ -1649,7 +1649,6 @@ mod tests {
             phnum: segs.len() as u64,
             align: P,
             interp: None,
-            end: 0,
         }
     }
 

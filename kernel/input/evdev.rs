@@ -294,16 +294,7 @@ impl Evdev {
 /// `POLLHUP | POLLERR` on stale descriptors (matching Linux `evdev.c`).
 struct EvdevSlotCharDevice {
     minor: usize,
-    #[expect(dead_code, reason = "returned by CharDevice::name")]
-    name: &'static str,
 }
-
-const EVDEV_NAMES: [&str; EVDEV_MINORS] = [
-    "event0", "event1", "event2", "event3", "event4", "event5", "event6", "event7", "event8",
-    "event9", "event10", "event11", "event12", "event13", "event14", "event15", "event16",
-    "event17", "event18", "event19", "event20", "event21", "event22", "event23", "event24",
-    "event25", "event26", "event27", "event28", "event29", "event30", "event31",
-];
 
 impl CharDevice for EvdevSlotCharDevice {
     fn can_poll(&self) -> bool {
@@ -933,11 +924,11 @@ impl InputHandler for EvdevHandler {
 
 /// Register `/dev/input/event0..event31` chardev slots and the `evdev` handler.
 pub fn init() {
-    for (minor, &name) in EVDEV_NAMES.iter().enumerate() {
+    for minor in 0..EVDEV_MINORS {
         let devt = DevId::new(major::INPUT, EVDEV_MINOR_BASE + minor as u32);
         let _ = register_chardev(
             devt,
-            crate::util::kalloc::arc_nofail(EvdevSlotCharDevice { minor, name }),
+            crate::util::kalloc::arc_nofail(EvdevSlotCharDevice { minor }),
         );
     }
     let _ = input_register_handler(&EVDEV_HANDLER);

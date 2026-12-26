@@ -1,6 +1,5 @@
 //! Character device (`fs/chardev.rs`) exports for loadable `.ko` modules.
 
-use alloc::string::String;
 use alloc::sync::Arc;
 use core::any::Any;
 use core::ffi::c_void;
@@ -24,8 +23,6 @@ use super::{DropCtx, errno_to_err, owner_upgrade, str_from_raw};
 // Character devices (`fs/chardev.rs`)
 
 struct ModCharDev {
-    #[expect(dead_code, reason = "returned by CharDevice::name")]
-    name: String,
     ops: HkCharDevOps,
     /// Placed last so `ops.drop_ctx` runs before `Arc<Module>` drops (keeping `.ko` mapped
     /// even if a concurrent `open()` holds the last `Arc<ModCharDev>` past `delete_module`).
@@ -314,16 +311,16 @@ pub unsafe extern "C" fn hk_register_chardev(
         ptr: ops_val.ctx,
         drop_fn: ops_val.drop_ctx,
     };
+    // The name has no reader in the kernel; it is still checked, so a
+    // module that passes a bad one fails as before
     // SAFETY: caller contract.
-    let n = match unsafe { str_from_raw(name, name_len) } {
-        Ok(s) => String::from(s),
-        Err(e) => return e.to_errno_neg(),
-    };
+    if let Err(e) = unsafe { str_from_raw(name, name_len) } {
+        return e.to_errno_neg();
+    }
     // SAFETY: caller contract.
     let owner_arc = unsafe { owner_upgrade(owner) };
     ctx_guard.disarm();
     let cdev = match try_arc(ModCharDev {
-        name: n,
         ops: ops_val,
         owner: owner_arc,
     }) {

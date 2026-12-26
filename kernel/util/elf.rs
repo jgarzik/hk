@@ -229,9 +229,6 @@ pub struct ElfExecutable {
     pub align: u64,
     /// Requested program interpreter (PT_INTERP), without the NUL
     pub interp: Option<Vec<u8>>,
-    /// Highest end of a loaded segment (before the PIE base)
-    #[cfg_attr(not(test), expect(dead_code, reason = "verified by unit tests"))]
-    pub end: u64,
 }
 
 /// ELF parsing error, by the errno Linux returns
@@ -408,7 +405,7 @@ impl ElfExecutable {
             .collect();
 
         let mut segments = Vec::new();
-        let (mut phdr, mut align, mut end) = (0u64, PAGE, 0u64);
+        let (mut phdr, mut align) = (0u64, PAGE);
         let mut interp_path = None;
         let mut dynamic = None;
         for p in &phdrs {
@@ -422,7 +419,6 @@ impl ElfExecutable {
                     if (p.offset..p.offset + p.filesz).contains(&phoff) {
                         phdr = p.vaddr + (phoff - p.offset);
                     }
-                    end = end.max(p.vaddr + p.memsz);
                     if seg.mem_size > 0 {
                         segments.push(seg);
                     }
@@ -451,7 +447,6 @@ impl ElfExecutable {
             phnum: phnum as u64,
             align,
             interp: interp_path,
-            end,
         })
     }
 
@@ -531,7 +526,6 @@ mod tests {
         let e = ElfExecutable::parse(&exe()[..]).unwrap();
         assert_eq!(e.segments.len(), 1);
         assert_eq!(e.phdr, 0x400040);
-        assert_eq!(e.end, 0x403000);
         assert!(!e.is_pie);
     }
 

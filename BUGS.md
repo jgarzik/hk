@@ -1102,6 +1102,16 @@ QEMU's xHCI hides all of them.
   is, at the next ABI revision.
 - The `SpinLock` doc of `modules/hk_mod/sync.rs` calls the kernel's
   `sync::Spinlock` a "spin Mutex"; `Mutex` is the sleeping lock.
+- `hk_register_chardev` takes a device name (`name`, `name_len`) that
+  the kernel checks for UTF-8 and then drops: nothing reads a
+  character device's name. Remove the two arguments from the ABI
+  (`abi/`, `kernel/module/drv_exports/chardev.rs`, the callers in
+  `modules/`).
+- `make test` builds each module's host tests with dead-code,
+  unused-import and unused-extern-crate warnings (`modules/net/e1000`,
+  `modules/virtio`, `modules/fs/ext4`, `modules/input` and others):
+  items only the module build uses are compiled into the test build
+  without their users.
 
 ## AHCI has no error recovery
 
@@ -1417,36 +1427,6 @@ layout (file splits and moves), C6 redesign.
   word) and the `AS_*` flags of `AddressSpace` (`mm/cache/filemap.rs`;
   set by ramfs, tested by `/proc/<pid>/smaps`), where STYLE asks for
   bitflags. Convert; make the `Gfp` field private.
-- **arch: arm64 PL011 base is hard-coded** (C2).
-  `arch/aarch64/serial.rs`: `PL011_PHYS` is QEMU virt's address, used
-  for the boot console and to recognize the port in TIOCSSERIAL,
-  although the device tree gives the base (Linux earlycon from
-  /chosen/stdout-path, of_setup_earlycon). Take the base from the DT
-  stdout node; the console is set up before the device tree is read, so
-  this reorders early boot.
-- **gfx: history banner in a comment** (C2). `gfx/mod.rs` has a "from
-  graphics module" banner. Delete it.
-- **util: `ElfExecutable.end` is read by a unit test only** (C2).
-  `util/elf.rs` computes it under `cfg_attr(not(test),
-  expect(dead_code))`; a test fixture in `task/exec.rs` (`mod tests`)
-  sets it. Delete the field, its computation and both test uses.
-- **gfx: `allow` with no reason where STYLE requires `expect`** (C2).
-  `#[allow(clippy::too_many_arguments)]` in `gfx/core.rs`, `gfx/fb.rs`
-  and `gfx/mod.rs`. Replace the long argument lists with parameter
-  structs.
-- **tree-wide: trait methods nothing calls** (C2). `Consw::name` and
-  `Consw::con_clear` sit under `expect(dead_code)`;
-  `TtyDriver::carrier_raised` has test callers only. `ModCharDev.name`,
-  `GfxCharDevice.name`, `EvdevSlotCharDevice.name` and `EVDEV_NAMES`
-  fed the deleted `CharDevice::name` and have no reader. Delete the
-  methods, impls and fields; record the then-unused `name` arguments
-  of `hk_register_chardev` with the module ABI.
-- **tree-wide: provisional and history comments** (C2). "for now"/TODO
-  markers, review-finding and commit references, and sentences that
-  narrate earlier states, beyond the per-subsystem lists above; STYLE
-  wants current behaviour only. Left: `tty/`, `input/`, `gfx/`,
-  `module/`, `bpf/`, `seccomp/`, `cgroup/`, `ns/`, `keys/`, `ipc/`,
-  `util/`.
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).
@@ -1977,6 +1957,13 @@ layout (file splits and moves), C6 redesign.
   rule 11 of `doc/LOCKING.md` 5.4 (per-CPU data lives in the per-CPU
   areas). Linux: `DEFINE_PER_CPU(atomic64_t, active_asids)` and
   `reserved_asids`. Move them to `percpu!` variables.
+- **arch: arm64 PL011 base is hard-coded** (C4).
+  `arch/aarch64/serial.rs`: `PL011_PHYS` is QEMU virt's address, used
+  for the boot console and to recognize the port in TIOCSSERIAL,
+  although the device tree gives the base (Linux earlycon from
+  /chosen/stdout-path, of_setup_earlycon). Take the base from the DT
+  stdout node; the console is set up before the device tree is read, so
+  this reorders early boot.
 
 ### C5 layout
 

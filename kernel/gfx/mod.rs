@@ -49,7 +49,6 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 use ::core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use alloc::format;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -221,9 +220,6 @@ pub struct GfxCharDevice {
     driver: Arc<dyn GfxDriver>,
     /// Device minor number
     minor: u32,
-    /// Device name (e.g., "card0")
-    #[expect(dead_code, reason = "returned by CharDevice::name")]
-    name: String,
     /// Active open file count shared with [`GfxOpenFile`] so `lastclose()` fires
     /// only when the last fd opened on THIS card instance closes.
     open_count: Arc<AtomicUsize>,
@@ -238,7 +234,6 @@ impl GfxCharDevice {
         Ok(Self {
             driver,
             minor,
-            name: format!("card{}", minor),
             open_count,
             sysfs_dev: crate::sync::Mutex::new(None),
         })
