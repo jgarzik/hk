@@ -9,15 +9,15 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use super::Vma;
 use super::huge_page::{HUGE_PAGE_SIZE, split_huge_pmd, take_huge_pmd};
-use super::{PAGE_SIZE, Vma};
 use crate::FRAME_ALLOCATOR;
 use crate::arch::{Leaf, paging};
 use crate::mm::alloc::page::phys_to_page;
 use crate::mm::pgtable::gather::Gather;
 use crate::mm::pgtable::pagewalk::{PteRange, PteWalk, walk_pte_range};
 use crate::mm::pgtable::{PgPrune, PgTables, Pmd, PruneDir};
-use crate::mm::{Mm, SwapEntry, VmaMap};
+use crate::mm::{Mm, PAGE_SIZE, SwapEntry, VmaMap};
 use crate::util::error::{KernelError, KernelResult};
 
 /// Drop one mapping's reference to the 4KB user page `phys` (Linux

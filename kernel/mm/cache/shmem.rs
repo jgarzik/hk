@@ -2,11 +2,12 @@
 //! (Linux `mm/shmem.c`)
 
 use super::filemap::{
-    AddressSpace, AsFlags, Lookup, PAGE_SIZE, count_file, find_get, grab, lookup_entry, page,
-    put_page, remove, set_uptodate, uptodate,
+    AddressSpace, AsFlags, Lookup, count_file, find_get, grab, lookup_entry, page, put_page,
+    remove, set_uptodate, uptodate,
 };
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::Inode;
+use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page::{Folio, LockedFolio, PageFlags};
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::util::error::KernelError;
@@ -146,7 +147,7 @@ pub(super) fn find_get_or_swapin(
 /// it (EINTR). The caller holds i_rwsem.
 pub fn falloc_range(inode: &Inode, start: u64, end: u64) -> Result<(), KernelError> {
     let m = inode.i_mapping();
-    let ps = PAGE_SIZE as u64;
+    let ps = PAGE_SIZE;
     let (first, past) = (start / ps, end.div_ceil(ps));
     for index in first..past {
         let r = if crate::signal::fatal_signal_pending() {

@@ -22,6 +22,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::block::DevId;
 use crate::fs::inode::InodeList;
 use crate::fs::pageio::fs_writeback::IoListA;
+use crate::mm::PAGE_SIZE;
 use crate::sync::Spinlock;
 use crate::task::workqueue::{DelayedWork, Workqueue, wq_flags};
 
@@ -164,9 +165,9 @@ static WRITEBACK_CS: AtomicU64 = AtomicU64::new(500);
 fn limit(packed: &AtomicU64) -> u64 {
     let raw = packed.load(Ordering::Relaxed);
     if raw & LIMIT_BYTES_BIT != 0 {
-        return (raw & !LIMIT_BYTES_BIT) / 4096;
+        return (raw & !LIMIT_BYTES_BIT) / PAGE_SIZE;
     }
-    let total = crate::FRAME_ALLOCATOR.stats().total_bytes / 4096;
+    let total = crate::FRAME_ALLOCATOR.stats().total_bytes / PAGE_SIZE;
     total * raw / 100
 }
 
@@ -336,7 +337,7 @@ pub static WB_CTLS: &[crate::sysctl::Ctl] = &[
         path: "vm/dirty_bytes",
         mode: 0o644,
         show: || alloc::vec![show_bytes(&DIRTY_LIMIT)],
-        store: |v| set_packed_limit(&DIRTY_LIMIT, true, v[0], 2 * 4096, i64::MAX),
+        store: |v| set_packed_limit(&DIRTY_LIMIT, true, v[0], 2 * PAGE_SIZE as i64, i64::MAX),
         text: None,
     },
     crate::sysctl::Ctl {

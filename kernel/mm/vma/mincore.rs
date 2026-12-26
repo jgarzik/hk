@@ -8,11 +8,12 @@
 
 extern crate alloc;
 
-use super::{PAGE_SIZE, Vma};
+use super::Vma;
 use crate::mm::cache::filemap;
 use crate::mm::pgtable::PgTables;
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::mm::reclaim::swap::swap_state;
+use crate::mm::{PAGE_SIZE, offset_in_page};
 use crate::uaccess::{UserPtr, access_ok};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -22,7 +23,7 @@ use crate::util::error::{KernelError, KernelResult};
 /// EFAULT. A hole stops it with ENOMEM, the chunks before it already
 /// copied.
 pub fn sys_mincore(addr: u64, length: u64, vec: UserPtr<u8>) -> KernelResult<()> {
-    if addr & (PAGE_SIZE - 1) != 0 {
+    if offset_in_page(addr) != 0 {
         return Err(KernelError::InvalidArgument);
     }
     if !access_ok(addr, length as usize) {

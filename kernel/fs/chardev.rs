@@ -341,7 +341,7 @@ fn read_zero(to: &mut IovDest<'_>) -> Result<usize, KernelError> {
             }
             crate::task::sched::cond_resched();
         }
-        let n = to.len().min(4096);
+        let n = to.len().min(crate::mm::PAGE_SIZE as usize);
         match to.zero(n) {
             Ok(c) if c == n => done += c,
             Ok(c) => return Ok(done + c),

@@ -30,7 +30,7 @@ use crate::fs::inode::{Gid, Uid};
 use crate::fs::superblock::{
     FileSystemType, StatFs, SuperBlock, SuperBlockData, SuperOps, TMPFS_MAGIC, sb_flag_word,
 };
-use crate::mm::cache::filemap::{self, PageAcct};
+use crate::mm::cache::filemap::PageAcct;
 use crate::sync::IrqSpinlock;
 use crate::util::kalloc::try_arc;
 use crate::util::kstrtox::{kstrtouint, memparse};
@@ -42,7 +42,7 @@ const BOGO_INODE_SIZE: u64 = 1024;
 /// RAM's pages (Linux totalram_pages)
 fn totalram_pages() -> u64 {
     #[cfg(not(test))]
-    return crate::FRAME_ALLOCATOR.stats().total_bytes / filemap::PAGE_SIZE as u64;
+    return crate::FRAME_ALLOCATOR.stats().total_bytes / crate::mm::PAGE_SIZE;
     #[cfg(test)]
     return 1 << 20;
 }
@@ -219,7 +219,7 @@ impl ShmemSb {
     fn statfs(&self) -> StatFs {
         let mut st = StatFs {
             f_type: TMPFS_MAGIC,
-            f_bsize: filemap::PAGE_SIZE as u64,
+            f_bsize: crate::mm::PAGE_SIZE,
             f_namelen: 255,
             ..StatFs::default()
         };
@@ -286,7 +286,7 @@ impl ShmemSb {
             (st.max_inodes, st.inode64, st.noswap)
         };
         if blocks != default_blocks() {
-            let _ = write!(s, ",size={}k", blocks * (filemap::PAGE_SIZE as u64 / 1024));
+            let _ = write!(s, ",size={}k", blocks * (crate::mm::PAGE_SIZE / 1024));
         }
         if inodes != default_inodes() {
             let _ = write!(s, ",nr_inodes={inodes}");
@@ -378,13 +378,13 @@ fn parse(data: &[u8]) -> Result<Opts, KernelError> {
             b"size" => {
                 let (mut size, mut rest) = memparse(val()?);
                 if let Some(r) = rest.strip_prefix(b"%") {
-                    size = (size << 12).wrapping_mul(totalram_pages()) / 100;
+                    size = (size << crate::mm::PAGE_SHIFT).wrapping_mul(totalram_pages()) / 100;
                     rest = r;
                 }
                 if !rest.is_empty() {
                     return Err(bad);
                 }
-                o.blocks = Some(size.div_ceil(filemap::PAGE_SIZE as u64));
+                o.blocks = Some(size.div_ceil(crate::mm::PAGE_SIZE));
             }
             b"nr_blocks" => {
                 let (n, rest) = memparse(val()?);

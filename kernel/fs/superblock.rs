@@ -1245,9 +1245,7 @@ impl SuperBlock {
             next_ino: crate::util::id_batch::IdBatch::new(),
             s_dev: AtomicU32::new(0),
             s_maxbytes: AtomicU64::new(MAX_LFS_FILESIZE),
-            s_blocksize_bits: core::sync::atomic::AtomicU8::new(
-                crate::mm::alloc::page::PAGE_SHIFT as u8,
-            ),
+            s_blocksize_bits: core::sync::atomic::AtomicU8::new(crate::mm::PAGE_SHIFT as u8),
             s_fs_info: RcuOnceArc::none(),
             s_fsnotify_watched: AtomicUsize::new(0),
             s_bdev: spin::Once::new(),

@@ -22,7 +22,7 @@ use crate::util::error::KernelError;
 use crate::util::ida::Ida;
 
 /// Slots per chunk: one page of words per CPU
-const SLOTS: usize = 4096 / core::mem::size_of::<AtomicIsize>();
+const SLOTS: usize = crate::mm::PAGE_SIZE as usize / core::mem::size_of::<AtomicIsize>();
 /// Chunks per CPU, so at most `SLOTS * CHUNKS` slots
 const CHUNKS: usize = 1024;
 

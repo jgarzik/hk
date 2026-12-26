@@ -24,10 +24,11 @@ use crate::util::bitmap;
 
 use super::X86_64Arch;
 use super::paging::{
-    KERNEL_MAP, PAGE_HUGE, PAGE_NO_EXECUTE, PAGE_OFFSET, PAGE_PRESENT, PAGE_SIZE, PAGE_WRITABLE,
-    RawPageTable, VMALLOC_START, VMEMMAP_START, phys_to_virt_table,
+    KERNEL_MAP, PAGE_HUGE, PAGE_NO_EXECUTE, PAGE_OFFSET, PAGE_PRESENT, PAGE_WRITABLE, RawPageTable,
+    VMALLOC_START, VMEMMAP_START, phys_to_virt_table,
 };
 use crate::arch::x86_64::multiboot2;
+use crate::mm::PAGE_SIZE;
 
 /// Page-table pages for the boot-built kernel half
 const POOL_PAGES: usize = 64;

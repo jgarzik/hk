@@ -42,9 +42,9 @@ use core::cell::UnsafeCell;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use super::{PAGE_SIZE, Prot, VmFlags, Vma};
-use crate::mm::Mm;
+use super::{Prot, VmFlags, Vma};
 use crate::mm::pgtable::PgTables;
+use crate::mm::{Mm, PAGE_SIZE};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
 

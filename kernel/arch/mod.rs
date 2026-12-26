@@ -244,7 +244,7 @@ pub mod paging {
 
     pub use arch_imp::RawPageTable;
 
-    pub const PAGE_SIZE: u64 = arch_imp::PAGE_SIZE;
+    pub const PAGE_SHIFT: u32 = arch_imp::PAGE_SHIFT;
     pub const TASK_SIZE: u64 = <CurrentArch as UserPteOps>::TASK_SIZE;
     pub const PTE_ADDR_MASK: u64 = <CurrentArch as UserPteOps>::PTE_ADDR_MASK;
     pub const STACK_TOP: u64 = arch_imp::STACK_TOP;

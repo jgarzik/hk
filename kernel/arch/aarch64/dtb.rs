@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::cpu::MPIDR_HWID_BITMASK;
 use crate::arch::{HwCpuId, phys_to_virt};
 use crate::dt::{DeviceTree, Node};
+use crate::mm::PAGE_SHIFT;
 use crate::util::cpumask::NR_CPUS;
 
 /// Physical address of the boot DTB (0: none); set once by `set_boot`
@@ -475,9 +476,9 @@ pub fn init_numa_topology() -> bool {
 
                 // Get memory region from reg property
                 if let Some((Some(base), Some(size))) = child.reg() {
-                    let start_pfn = base / 4096;
-                    let end_pfn = (base + size) / 4096;
-                    let pages = size / 4096;
+                    let start_pfn = base >> PAGE_SHIFT;
+                    let end_pfn = (base + size) >> PAGE_SHIFT;
+                    let pages = size >> PAGE_SHIFT;
 
                     // Get or create node
                     if topology.nodes[node_id].is_none() {

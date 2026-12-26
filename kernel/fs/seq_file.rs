@@ -18,7 +18,7 @@ use crate::fs::iov_iter::IovDest;
 use crate::sync::Mutex;
 
 /// Initial buffer capacity (Linux `seq_buf_alloc`'s `PAGE_SIZE`).
-const FIRST: usize = 4096;
+const FIRST: usize = crate::mm::PAGE_SIZE as usize;
 
 /// A fixed-capacity text buffer (Linux `struct seq_file`'s `buf`/`size`/`count`).
 ///

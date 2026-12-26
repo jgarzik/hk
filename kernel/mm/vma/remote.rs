@@ -13,13 +13,11 @@
 use crate::arch::paging;
 use crate::mm::pgtable::PgTables;
 use crate::mm::pgtable::ptl::pt_lock;
-use crate::mm::{Mm, Vma, VmaMap};
+use crate::mm::{Mm, PAGE_MASK, Vma, VmaMap, offset_in_page, page_align_down};
 use crate::util::error::KernelError;
 
 use crate::arch::phys_to_virt;
-
-/// Page size constant
-const PAGE_SIZE: u64 = 4096;
+use crate::mm::PAGE_SIZE;
 
 /// The VMA of `addr` in the target, if it may be accessed (Linux
 /// check_vma_flags): a user address with a VMA; without `force` the VMA
@@ -63,12 +61,12 @@ fn fault_in(target: &Mm, addr: u64, write: bool, force: bool) -> Result<(), Kern
 /// its head), not MMIO or other memory outside it
 pub(super) fn ordinary(phys: u64) -> bool {
     let fa = &crate::FRAME_ALLOCATOR;
-    fa.refcount(phys & !(PAGE_SIZE - 1)) > 0 || fa.refcount_huge(phys & !((2 << 20) - 1)) > 0
+    fa.refcount(page_align_down(phys)) > 0 || fa.refcount_huge(phys & !((2 << 20) - 1)) > 0
 }
 
 /// Bytes from `addr` to the end of its page, at most `n`
 fn page_chunk(addr: u64, n: usize) -> usize {
-    n.min((PAGE_SIZE - (addr & (PAGE_SIZE - 1))) as usize)
+    n.min(PAGE_SIZE as usize - offset_in_page(addr))
 }
 
 /// What a remote access returns after `done` bytes when page `e` fails:
@@ -246,7 +244,7 @@ fn write_tracked(
     let mut folio = None;
     let r = with_frame(mm, t, addr, |phys| {
         let r = copy_to_frame(phys, buf);
-        let p = phys & !(PAGE_SIZE - 1);
+        let p = page_align_down(phys);
         if r.is_ok() && crate::FRAME_ALLOCATOR.incref(p) {
             // SAFETY: `p` is a live mapped page-cache frame and we just
             // acquired one reference via `incref`.
@@ -270,7 +268,7 @@ fn write_tracked(
 /// (it keeps its frame; a forced access reaches it, Linux FOLL_FORCE)
 fn frame_of(pte: u64, addr: u64) -> Option<u64> {
     let mapped = paging::pte_present(pte) || paging::pte_protnone(pte);
-    mapped.then(|| paging::pte_addr(pte) | (addr & (PAGE_SIZE - 1)))
+    mapped.then(|| paging::pte_addr(pte) | (addr & !PAGE_MASK))
 }
 
 /// A private 4KB entry `pte` maps a page this mapping alone owns:

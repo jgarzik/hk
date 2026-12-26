@@ -31,14 +31,13 @@ use crate::ipc::util::{
 use crate::ipc::{
     IPC_64, IPC_INFO, IPC_RMID, IPC_SET, IPC_STAT, IpcNamespace, Shmid64Ds, current_ipc_ns,
 };
+use crate::mm::{PAGE_SIZE, offset_in_page, page_align_down};
 use crate::mm::{Prot, VmFlags, Vma};
 use crate::task::current::current_pid;
 use crate::task::{Gid, Uid};
 use crate::time::realtime_secs;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
-
-const PAGE_SIZE: usize = 4096;
 
 // Shared Memory Constants
 
@@ -164,7 +163,7 @@ impl IpcObject for ShmidKernel {
             }
             st.destroyed = true;
         }
-        let pages = self.segsz.div_ceil(PAGE_SIZE) as u64;
+        let pages = (self.segsz as u64).div_ceil(PAGE_SIZE);
         if let Some(ns) = self.ns.upgrade() {
             ns.shm_tot.fetch_sub(pages, Ordering::Relaxed);
         }
@@ -308,13 +307,13 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: i32) -> KernelResult<i32> {
 
     let ns_clone = ns.clone();
     let ns_added = ns.clone();
-    let pages = size.div_ceil(PAGE_SIZE) as u64;
+    let pages = (size as u64).div_ceil(PAGE_SIZE);
     let ops = IpcOps {
         // Linux newseg: ENOSPC past SHMALL
         new: move |k, mode| {
             // Linux newseg: whole pages that cannot hold `size` (the
             // page-rounded size wraps), or past SHMALL, are ENOSPC
-            if pages.checked_mul(PAGE_SIZE as u64).is_none() {
+            if pages.checked_mul(PAGE_SIZE).is_none() {
                 return Err(KernelError::NoSpace);
             }
             let tot = ns_clone.shm_tot.load(Ordering::Relaxed);
@@ -360,7 +359,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         .shm_ids()
         .obtain_check(shmid, |p| ipc_checkperm(p, access))?;
     let shm_kernel: &ShmidKernel = &shm_obj;
-    let size = (shm_kernel.segsz as u64).div_ceil(PAGE_SIZE as u64) * PAGE_SIZE as u64;
+    let size = (shm_kernel.segsz as u64).div_ceil(PAGE_SIZE) * PAGE_SIZE;
     let file = shm_kernel.file.clone();
 
     // SHM_REMAP needs an address (Linux do_shmat)
@@ -388,8 +387,8 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         (free, att)
     } else {
         let aligned = if shmflg & SHM_RND != 0 {
-            shmaddr & !(PAGE_SIZE as u64 - 1)
-        } else if shmaddr & (PAGE_SIZE as u64 - 1) != 0 {
+            page_align_down(shmaddr)
+        } else if offset_in_page(shmaddr) != 0 {
             return Err(einval);
         } else {
             shmaddr
@@ -435,7 +434,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         a.open();
     }
     mm_guard.insert_commit(vma);
-    mm_guard.add_total_vm(size / PAGE_SIZE as u64);
+    mm_guard.add_total_vm(size / PAGE_SIZE);
     drop(mm_guard);
     drop(replaced);
     Ok(addr)
@@ -456,8 +455,7 @@ pub fn sys_shmdt(shmaddr: u64) -> KernelResult<()> {
         let mut cur = map.cursor_exact(shmaddr);
         let first = cur.get().ok_or(einval)?;
         let att = first.shm().ok_or(einval)?;
-        let limit =
-            shmaddr + (att.shm().segsz as u64).div_ceil(PAGE_SIZE as u64) * PAGE_SIZE as u64;
+        let limit = shmaddr + (att.shm().segsz as u64).div_ceil(PAGE_SIZE) * PAGE_SIZE;
         // The contiguous VMAs of this attachment
         let mut end = first.end();
         while end < limit {
@@ -703,8 +701,8 @@ pub fn proc_sysvipc_shm() -> Vec<u8> {
             atim,
             dtim,
             ctim,
-            rss(&s) * PAGE_SIZE as u64,
-            swp(&s) * PAGE_SIZE as u64
+            rss(&s) * PAGE_SIZE,
+            swp(&s) * PAGE_SIZE
         );
     }
     out.into_bytes()

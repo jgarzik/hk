@@ -58,6 +58,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::mm::PAGE_SIZE;
 use crate::net::device::{ARPHRD_ETHER, NetDevice};
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
 use crate::net::msg::{MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC};
@@ -564,11 +565,10 @@ impl PacketSock {
 /// (hdr_len), and what fragments of a page each could not hold, the first
 /// of them perhaps the rest of one begun
 fn linear(len: usize, hint: usize) -> usize {
-    const PAGE: usize = 4096;
-    if NET_SKB_PAD + ETH_HLEN + len < PAGE {
+    if NET_SKB_PAD + ETH_HLEN + len < PAGE_SIZE as usize {
         return len;
     }
-    let over = len.saturating_sub((MAX_SKB_FRAGS - 1) * PAGE);
+    let over = len.saturating_sub((MAX_SKB_FRAGS - 1) * PAGE_SIZE as usize);
     hint.max(ETH_HLEN).max(over).min(len)
 }
 

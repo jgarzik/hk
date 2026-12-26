@@ -269,8 +269,8 @@ unsafe fn prepare_cpu(cpu: u32) {
 pub fn setup_areas(n: u32) {
     let n = n.clamp(1, NR_CPUS as u32);
     let (start, len) = template();
-    let layout =
-        core::alloc::Layout::from_size_align(len.max(64), 4096).expect("percpu: area layout");
+    let layout = core::alloc::Layout::from_size_align(len.max(64), crate::mm::PAGE_SIZE as usize)
+        .expect("percpu: area layout");
     for cpu in 1..n {
         // SAFETY: a nonzero size
         let p = unsafe { alloc::alloc::alloc(layout) };

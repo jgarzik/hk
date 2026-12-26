@@ -15,10 +15,9 @@
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use crate::FRAME_ALLOCATOR;
+use crate::mm::PAGE_SIZE;
 use crate::util::error::KernelError;
 use crate::util::pod::{FromBytes, IntoBytes};
-
-use super::PAGE_SIZE;
 
 /// Zeroed frames shared with user space: physically contiguous, or
 /// (a ring block too large for that, `new_pg_vec`) virtually

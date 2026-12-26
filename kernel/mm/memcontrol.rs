@@ -37,12 +37,10 @@ use crate::util::kalloc::try_arc;
 
 use crate::cgroup::subsys::{CgroupSubsysOps, ControlFile, ControllerType, CssPrivate};
 use crate::cgroup::{Cgroup, CgroupSubsysState};
+use crate::mm::PAGE_SIZE;
 
 /// Unlimited memory
 pub const MEMORY_MAX_UNLIMITED: u64 = u64::MAX;
-
-/// Page size in bytes
-const PAGE_BYTES: u64 = 4096;
 
 /// Maximum concurrent non-root memory cgroup slots (fits in low 14 bits of u16;
 /// fixed-size table in BSS so `reserve_memcg_slot` and `publish_memcg_slot`
@@ -177,7 +175,7 @@ fn flush_stock_batch(slot: u16, nr_pages: u64, kind_delta: [i64; 4]) {
     if slot == 0 || (nr_pages == 0 && kind_delta == [0; 4]) {
         return;
     }
-    let uncharge_bytes = (nr_pages.saturating_mul(PAGE_BYTES)).min(i64::MAX as u64) as i64;
+    let uncharge_bytes = (nr_pages.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
     let tbl = MEMCG_TABLE.read();
     if let Some(st) = tbl.get_live(usize::from(slot)) {
         flush_stock_into(st, uncharge_bytes, kind_delta);
@@ -331,13 +329,13 @@ impl MemoryState {
         pages: u64,
         kind: ChargeKind,
     ) -> Result<(), Arc<MemoryState>> {
-        try_charge_hierarchy(self, (pages * PAGE_BYTES) as i64, kind, false)
+        try_charge_hierarchy(self, (pages * PAGE_SIZE) as i64, kind, false)
     }
 
     /// Host-test hierarchical uncharge helper
     #[cfg(test)]
     pub(crate) fn uncharge_for_test(&self, pages: u64, kind: ChargeKind) {
-        uncharge_hierarchy(self, (pages * PAGE_BYTES) as i64, kind);
+        uncharge_hierarchy(self, (pages * PAGE_SIZE) as i64, kind);
     }
 
     fn with_slot(slot_id: u16, parent: Option<Arc<MemoryState>>) -> Self {
@@ -469,7 +467,7 @@ fn try_charge_with_stock(
     force: bool,
 ) -> Result<(), Arc<MemoryState>> {
     let slot_id = leaf.slot_id;
-    let bytes = (pages.saturating_mul(PAGE_BYTES)).min(i64::MAX as u64) as i64;
+    let bytes = (pages.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
 
     // 1. Local per-CPU stock hit: zero global atomics.
     {
@@ -485,7 +483,7 @@ fn try_charge_with_stock(
     // local; fall back to the exact request if a batch would exceed `memory.max`.
     let batch = pages.max(CHARGE_BATCH);
     if batch > pages {
-        let batch_bytes = (batch.saturating_mul(PAGE_BYTES)).min(i64::MAX as u64) as i64;
+        let batch_bytes = (batch.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
         if try_charge_hierarchy_inner(leaf, batch_bytes, None, force).is_ok() {
             let extra = batch - pages;
             let displaced = {
@@ -536,7 +534,7 @@ pub fn uncharge_page_tag(tag: u16, pages: u64) {
         return;
     }
     let kind = ChargeKind::from_tag(tag);
-    let bytes = (pages.saturating_mul(PAGE_BYTES)).min(i64::MAX as u64) as i64;
+    let bytes = (pages.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
 
     // Buffer small uncharges in the local CPU stock to avoid bouncing ancestor
     // cache lines on every freed 4 KiB page.
@@ -667,7 +665,7 @@ fn try_charge_current_inner(
         return Ok(());
     }
 
-    let bytes = (pages.saturating_mul(PAGE_BYTES)).min(i64::MAX as u64) as i64;
+    let bytes = (pages.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
     let force = cur.has_flag(crate::task::pf::MEMALLOC);
 
     // Fast path (per-CPU stock + batching)
@@ -744,7 +742,7 @@ fn try_charge_current_inner(
     if let Some(over) = last_over
         && let Some(oom_cg) = over.cgroup.get().and_then(Weak::upgrade)
     {
-        let limit_pages = (over.max() / PAGE_BYTES).max(1);
+        let limit_pages = (over.max() / PAGE_SIZE).max(1);
         match crate::mm::reclaim::oom_kill::out_of_memory(
             crate::mm::reclaim::oom_kill::oom_lock(),
             crate::mm::reclaim::oom_kill::OomScope::Memcg {
@@ -808,7 +806,7 @@ pub fn oom_synchronize() -> bool {
     let mut walk: Option<Arc<MemoryState>> = Some(state);
     while let Some(st) = walk {
         let max = st.max();
-        if max != u64::MAX && st.current() + PAGE_BYTES > max {
+        if max != u64::MAX && st.current() + PAGE_SIZE > max {
             over = Some(st);
             break;
         }
@@ -822,7 +820,7 @@ pub fn oom_synchronize() -> bool {
         over.events_oom.fetch_add(1, Ordering::Relaxed);
         return false;
     };
-    let limit_pages = (over.max() / PAGE_BYTES).max(1);
+    let limit_pages = (over.max() / PAGE_SIZE).max(1);
     match crate::mm::reclaim::oom_kill::out_of_memory(
         crate::mm::reclaim::oom_kill::oom_lock(),
         crate::mm::reclaim::oom_kill::OomScope::Memcg {
@@ -989,7 +987,7 @@ fn memory_max_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelEr
 }
 
 /// Most pages a limit holds (Linux PAGE_COUNTER_MAX on 64-bit)
-const PAGE_COUNTER_MAX: u64 = i64::MAX as u64 / 4096;
+const PAGE_COUNTER_MAX: u64 = i64::MAX as u64 / PAGE_SIZE;
 
 /// memory.max's limit in bytes (Linux page_counter_memparse: memparse,
 /// nothing after it): whole pages, and the page counter's maximum is
@@ -999,11 +997,11 @@ fn parse_memory_size(s: &str) -> Result<u64, KernelError> {
     if !rest.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
-    let pages = (bytes / 4096).min(PAGE_COUNTER_MAX);
+    let pages = (bytes / PAGE_SIZE).min(PAGE_COUNTER_MAX);
     Ok(if pages == PAGE_COUNTER_MAX {
         MEMORY_MAX_UNLIMITED
     } else {
-        pages * 4096
+        pages * PAGE_SIZE
     })
 }
 

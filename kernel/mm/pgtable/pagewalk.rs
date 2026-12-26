@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Dir, PgTables, Pmd};
 use crate::arch::paging;
-use crate::mm::PAGE_SIZE;
+use crate::mm::{PAGE_SHIFT, PAGE_SIZE};
 
 /// The part of one PTE table a walk visits: the 4KB entries of
 /// [start, end), all in the table frame `table`, its PTE lock held
@@ -53,7 +53,7 @@ impl PteRange<'_> {
     /// walk is on this table
     pub fn entry(&self, addr: u64) -> &AtomicU64 {
         debug_assert!(addr >> 21 == self.start >> 21, "entry outside the table");
-        let i = ((addr >> 12) & 511) as usize;
+        let i = ((addr >> PAGE_SHIFT) & 511) as usize;
         let p = crate::arch::phys_to_virt(self.table)
             .cast::<u64>()
             .wrapping_add(i);

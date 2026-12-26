@@ -13,8 +13,8 @@ use crate::arch::{PageFlags, Pte, UserPteOps};
 
 use super::X86_64Arch;
 
-/// Page size (4KB)
-pub const PAGE_SIZE: u64 = 4096;
+/// The base page's size is 1 << this: 4 KiB (Linux PAGE_SHIFT)
+pub const PAGE_SHIFT: u32 = 12;
 
 /// Page table entry flags
 pub const PAGE_PRESENT: u64 = 1 << 0;

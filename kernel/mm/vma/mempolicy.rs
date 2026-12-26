@@ -9,8 +9,8 @@
 //! that is online has memory and is allowed (no cpusets: Linux
 //! cpuset_current_mems_allowed = node_states[N_MEMORY]).
 
-use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::numa::{MAX_NUMA_NODES, NUMA_TOPOLOGY};
+use crate::mm::{PAGE_SIZE, offset_in_page, page_align};
 use crate::uaccess::{UserPtr, access_ok, copy_to_user};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -533,13 +533,13 @@ fn do_mbind(
     if flags & MPOL_MF_MOVE_ALL != 0 && !crate::task::capable(crate::task::CAP_SYS_NICE) {
         return Err(KernelError::NotPermitted);
     }
-    if start & (PAGE_SIZE - 1) != 0 {
+    if offset_in_page(start) != 0 {
         return Err(KernelError::InvalidArgument);
     }
     if mode == MPOL_DEFAULT {
         flags &= !MPOL_MF_STRICT;
     }
-    let len = len.wrapping_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let len = page_align(len);
     let end = start.wrapping_add(len);
     if end < start {
         return Err(KernelError::InvalidArgument);

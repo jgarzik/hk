@@ -65,7 +65,7 @@ use crate::fs::file::{File, FileOps, RwFlags, flags};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::fasync::{FasyncList, POLL_IN, POLL_OUT, fasync_helper, kill_fasync};
 use crate::io::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
-use crate::mm::cache::filemap::PAGE_SIZE;
+use crate::mm::PAGE_SIZE;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::UcountsRef;
 
@@ -115,7 +115,7 @@ fn round_pipe_size(size: u64) -> usize {
     if size > 1 << 31 {
         return 0;
     }
-    (size as usize).max(PAGE_SIZE).next_power_of_two()
+    (size as usize).max(PAGE_SIZE as usize).next_power_of_two()
 }
 
 /// /proc/sys/fs/pipe-* (Linux fs/pipe.c fs_pipe_sysctls)
@@ -380,7 +380,7 @@ impl PipeInner {
             let Some(mut page) = allocate_pipe_page() else {
                 return (written, Some(KernelError::OutOfMemory));
             };
-            let n = from.len().min(PAGE_SIZE);
+            let n = from.len().min(PAGE_SIZE as usize);
             let Some(inner) = Arc::get_mut(&mut page) else {
                 return (written, Some(KernelError::OutOfMemory));
             };
@@ -405,7 +405,7 @@ impl PipeInner {
     /// has room for all of it; the bytes copied, EFAULT if the copy came
     /// up short (nothing is kept)
     fn merge_from(&mut self, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
-        let chars = from.len() & (PAGE_SIZE - 1);
+        let chars = from.len() & (PAGE_SIZE as usize - 1);
         if chars == 0 {
             return Ok(0);
         }
@@ -413,7 +413,7 @@ impl PipeInner {
             return Ok(0);
         };
         let off = (buf.offset + buf.len) as usize;
-        if buf.flags & pipe_buf_flags::CAN_MERGE == 0 || off + chars > PAGE_SIZE {
+        if buf.flags & pipe_buf_flags::CAN_MERGE == 0 || off + chars > PAGE_SIZE as usize {
             return Ok(0);
         }
         // Only merge into an unshared buffer (`Arc::get_mut` proves exclusivity).
@@ -527,8 +527,10 @@ impl Pipe {
         let user = crate::task::current_ucounts();
         let max_size = PIPE_MAX_SIZE.load(Ordering::Relaxed);
         let mut slots = PIPE_DEF_BUFFERS;
-        if slots * PAGE_SIZE > max_size && !crate::task::capable(crate::task::CAP_SYS_RESOURCE) {
-            slots = max_size / PAGE_SIZE;
+        if slots * PAGE_SIZE as usize > max_size
+            && !crate::task::capable(crate::task::CAP_SYS_RESOURCE)
+        {
+            slots = max_size / PAGE_SIZE as usize;
         }
         let mut user_bufs = account_pipe_buffers(&user, 0, slots);
         if over(&PIPE_USER_PAGES_SOFT, user_bufs) && unprivileged() {
@@ -566,7 +568,7 @@ impl Pipe {
     /// F_GETPIPE_SZ: the pipe's size in bytes (Linux pipe_fcntl:
     /// max_usage pages)
     pub fn size(&self) -> usize {
-        self.lock().max_usage() * PAGE_SIZE
+        self.lock().max_usage() * PAGE_SIZE as usize
     }
 
     /// F_SETPIPE_SZ (Linux pipe_set_size): `arg` rounded up to a power
@@ -577,7 +579,7 @@ impl Pipe {
     /// are woken
     pub fn set_size(&self, arg: u64) -> Result<usize, KernelError> {
         let size = round_pipe_size(arg);
-        let slots = size / PAGE_SIZE;
+        let slots = size / PAGE_SIZE as usize;
         if slots == 0 {
             return Err(KernelError::InvalidArgument);
         }
@@ -603,7 +605,7 @@ impl Pipe {
             return Err(e);
         }
         self.max_usage.store(g.max_usage(), Ordering::Relaxed);
-        let n = g.max_usage() * PAGE_SIZE;
+        let n = g.max_usage() * PAGE_SIZE as usize;
         drop(g);
         self.wait_queue.wake_all();
         Ok(n)

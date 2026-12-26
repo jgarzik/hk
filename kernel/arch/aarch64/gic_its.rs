@@ -26,6 +26,7 @@ use super::gic;
 use super::paging::phys_to_virt;
 use crate::hw::mmio::IoMem;
 use crate::irq::MsiMsg;
+use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::IrqSpinlock;
 use crate::util::bitmap;
@@ -83,13 +84,13 @@ const LPI_PROP_ENABLED: u8 = LPI_PROP_DISABLED | 0x01;
 
 /// Command queue geometry: 64 KiB (16 x 4 KiB pages, buddy order 4) = 2048 commands.
 const CMDQ_ORDER: u32 = 4;
-const CMDQ_SIZE: usize = 4096 << CMDQ_ORDER;
+const CMDQ_SIZE: usize = (PAGE_SIZE as usize) << CMDQ_ORDER;
 const CMD_SIZE: usize = 32;
 
 /// LPI property table geometry: 8 KiB (order 1) covers 8192 LPIs (`IDbits = 13`).
 const PROP_IDBITS: u32 = 13;
 const PROP_ORDER: u32 = 1;
-const PROP_SIZE: usize = 4096 << PROP_ORDER;
+const PROP_SIZE: usize = (PAGE_SIZE as usize) << PROP_ORDER;
 
 /// Per-CPU LPI pending table geometry: 64 KiB (order 4, 64 KiB aligned).
 const PEND_ORDER: u32 = 4;
@@ -97,7 +98,7 @@ const PEND_ORDER: u32 = 4;
 /// BASER flat table allocation: 64 KiB (order 4, 64 KiB aligned; covers 8192
 /// 8-byte DeviceID entries and satisfies 4K/16K/64K BASER page sizes).
 const BASER_ORDER: u32 = 4;
-const BASER_BYTES: usize = 4096 << BASER_ORDER;
+const BASER_BYTES: usize = (PAGE_SIZE as usize) << BASER_ORDER;
 
 /// ITS command opcodes (ARM IHI 0069H Section 5.3).
 const CMD_SYNC: u64 = 0x05;
@@ -190,7 +191,7 @@ pub const fn itt_size_bits(itt_entry_size: usize) -> (u8, usize) {
     } else {
         itt_entry_size
     };
-    let cap = 4096 / esz;
+    let cap = PAGE_SIZE as usize / esz;
     let clamped = if cap > MAX_EVENTS_PER_DEV {
         MAX_EVENTS_PER_DEV
     } else {

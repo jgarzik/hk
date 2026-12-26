@@ -33,7 +33,7 @@ use crate::util::error::KernelError;
 use crate::util::kfifo::Kfifo;
 
 /// The transmit buffer's size (Linux UART_XMIT_SIZE, PAGE_SIZE)
-pub const UART_XMIT_SIZE: usize = 4096;
+pub const UART_XMIT_SIZE: usize = crate::mm::PAGE_SIZE as usize;
 /// Writers are woken when fewer bytes than this are queued (Linux
 /// WAKEUP_CHARS)
 pub const WAKEUP_CHARS: usize = 256;

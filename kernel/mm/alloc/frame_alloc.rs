@@ -8,13 +8,10 @@
 //! Everything here is IRQ-safe (per-CPU lists with interrupts off, the
 //! zone lock an `IrqSpinlock` leaf).
 
-use crate::mm::PhysAddr;
 use crate::mm::alloc::page::{Folio, OwnedFrame};
 use crate::mm::alloc::page_alloc::{Gfp, Pcp, Wmark, Zone};
 use crate::mm::alloc::pgdat::{Pgdat, ZoneType};
-
-/// Page/frame size (4KB)
-pub const FRAME_SIZE: usize = 4096;
+use crate::mm::{PAGE_SHIFT, PAGE_SIZE, PhysAddr};
 
 /// Order of a 2MB huge page (512 frames)
 pub(in crate::mm) const HUGE_ORDER: u32 = 9;
@@ -22,14 +19,6 @@ pub(in crate::mm) const HUGE_ORDER: u32 = 9;
 /// The frame allocator: the node that holds all RAM
 pub struct FrameAllocator {
     node: Pgdat,
-}
-
-fn pfn(frame: u64) -> u64 {
-    frame / FRAME_SIZE as u64
-}
-
-fn phys(pfn: u64) -> u64 {
-    pfn * FRAME_SIZE as u64
 }
 
 crate::percpu! {
@@ -66,7 +55,8 @@ impl FrameAllocator {
     /// `map` + pfn * 64 (the vmemmap); every frame starts in use
     #[cfg(test)]
     pub fn init_at(&self, map: usize, base: u64, size: u64) {
-        self.node.init(map, pfn(base), pfn(base + size), false);
+        self.node
+            .init(map, base >> PAGE_SHIFT, (base + size) >> PAGE_SHIFT, false);
     }
 
     /// Clear zone watermarks for host unit tests
@@ -79,7 +69,8 @@ impl FrameAllocator {
     /// RAM sections have struct pages
     pub fn init(&self, base: u64, size: u64) {
         let map = crate::arch::paging::VMEMMAP_START as usize;
-        self.node.init(map, pfn(base), pfn(base + size), true);
+        self.node
+            .init(map, base >> PAGE_SHIFT, (base + size) >> PAGE_SHIFT, true);
     }
 
     /// Hand the free RAM [start, end) to the allocator (boot, from
@@ -93,7 +84,7 @@ impl FrameAllocator {
     /// the total from then on. Nothing may use them any more. The
     /// number of pages freed.
     pub fn free_reserved(&self, start: u64, end: u64) -> usize {
-        let (first, past) = (start.div_ceil(FRAME_SIZE as u64), pfn(end));
+        let (first, past) = (start.div_ceil(PAGE_SIZE), end >> PAGE_SHIFT);
         if first >= past {
             return 0;
         }
@@ -109,9 +100,9 @@ impl FrameAllocator {
     /// A frame that the allocator handed out (not reserved): its zone
     /// and pfn
     fn ours(&self, frame: u64) -> Option<(&Zone, u64)> {
-        let p = pfn(frame);
+        let p = frame >> PAGE_SHIFT;
         let z = self.node.zone(p);
-        let ok = frame.is_multiple_of(FRAME_SIZE as u64) && z.valid(p) && !z.page(p).is_reserved();
+        let ok = frame.is_multiple_of(PAGE_SIZE) && z.valid(p) && !z.page(p).is_reserved();
         ok.then_some((z, p))
     }
 
@@ -169,13 +160,15 @@ impl FrameAllocator {
     /// Allocate a frame with `gfp`
     #[track_caller]
     pub(in crate::mm::alloc) fn alloc_gfp(&self, gfp: Gfp) -> Option<u64> {
-        self.node.alloc_pages(0, gfp).map(phys)
+        self.node.alloc_pages(0, gfp).map(|pfn| pfn << PAGE_SHIFT)
     }
 
     /// Allocate 2^order contiguous frames (count 1 on the first)
     #[track_caller]
     pub(in crate::mm::alloc) fn alloc_pages(&self, order: u32, gfp: Gfp) -> Option<u64> {
-        self.node.alloc_pages(order, gfp).map(phys)
+        self.node
+            .alloc_pages(order, gfp)
+            .map(|pfn| pfn << PAGE_SHIFT)
     }
 
     /// Free what `alloc_pages(order)` returned
@@ -263,7 +256,7 @@ impl FrameAllocator {
     pub unsafe fn free_contig_phys(&self, first: PhysAddr, n: usize) {
         let base = first.as_u64();
         for i in 0..n {
-            self.free(base + (i * FRAME_SIZE) as u64);
+            self.free(base + i as u64 * PAGE_SIZE);
         }
     }
 
@@ -309,7 +302,7 @@ impl FrameAllocator {
         for i in n as u64..1 << order {
             z.free_pages(p + i, 0);
         }
-        Some(phys(p))
+        Some(p << PAGE_SHIFT)
     }
 
     /// Free frames now (per-CPU lists included)
@@ -352,8 +345,8 @@ impl FrameAllocator {
     /// Total (managed) and free memory
     pub fn stats(&self) -> MemoryStats {
         MemoryStats {
-            total_bytes: (self.node.managed() * FRAME_SIZE) as u64,
-            free_bytes: (self.free_frames() * FRAME_SIZE) as u64,
+            total_bytes: self.node.managed() as u64 * PAGE_SIZE,
+            free_bytes: self.free_frames() as u64 * PAGE_SIZE,
         }
     }
 }
@@ -405,8 +398,8 @@ mod tests {
     fn fa(n: usize) -> (FrameAllocator, Vec<Page>) {
         let map: Vec<Page> = (0..n).map(|_| Page::new()).collect();
         let a = FrameAllocator::new_test();
-        let base = (map.as_ptr() as usize).wrapping_sub(pfn(BASE) as usize * 64);
-        a.init_at(base, BASE, (n * FRAME_SIZE) as u64);
+        let base = (map.as_ptr() as usize).wrapping_sub((BASE >> PAGE_SHIFT) as usize * 64);
+        a.init_at(base, BASE, n as u64 * PAGE_SIZE);
         a.free_range(pa(1), pa(n));
         a.init_done();
         a.node.clear_wmarks();
@@ -414,7 +407,7 @@ mod tests {
     }
 
     fn pa(i: usize) -> u64 {
-        BASE + (i * FRAME_SIZE) as u64
+        BASE + i as u64 * PAGE_SIZE
     }
 
     /// A 2MB compound page, if one is free at once (as the huge fault
@@ -422,7 +415,7 @@ mod tests {
     fn alloc_huge(a: &FrameAllocator) -> Option<u64> {
         a.node
             .alloc_pages(HUGE_ORDER, Gfp::TRANSHUGE_LIGHT | Gfp::COMP)
-            .map(phys)
+            .map(|pfn| pfn << PAGE_SHIFT)
     }
 
     #[test]
@@ -446,7 +439,7 @@ mod tests {
         let free = a.free_frames();
         let bad = [
             0,
-            BASE - FRAME_SIZE as u64,
+            BASE - PAGE_SIZE,
             pa(0),
             pa(128),
             pa(1 << 30),
@@ -480,11 +473,11 @@ mod tests {
     fn contig_runs_free_one_by_one() {
         let (a, _m) = fa(64);
         let f = a.alloc_contig(3).unwrap();
-        assert!(f.is_multiple_of(4 * FRAME_SIZE as u64));
+        assert!(f.is_multiple_of(4 * PAGE_SIZE));
         assert_eq!(a.free_frames(), 60);
         for i in 0..3 {
-            assert_eq!(a.refcount(f + i * FRAME_SIZE as u64), 1);
-            a.free(f + i * FRAME_SIZE as u64);
+            assert_eq!(a.refcount(f + i * PAGE_SIZE), 1);
+            a.free(f + i * PAGE_SIZE);
         }
         assert_eq!(a.free_frames(), 63);
         assert_eq!(a.alloc_contig(1000), None);

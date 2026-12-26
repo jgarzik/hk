@@ -30,17 +30,15 @@
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
-use crate::arch::{CurrentArch, paging};
+use crate::arch::CurrentArch;
 use crate::cpu::this_id;
-use crate::mm::Mm;
+use crate::mm::{Mm, PAGE_SHIFT, page_align_down};
 use crate::sync::local_irq_guard;
 use crate::util::cpumask::CpuMask;
 
 use crate::arch::tlb as arch;
 pub use crate::arch::tlb::ArchCtx;
 
-/// Stride of a 4KB-page range
-pub const PAGE_SHIFT: u32 = 12;
 /// Stride of a 2MB-page range
 pub const PMD_SHIFT: u32 = 21;
 /// `end` of a flush of the whole address space
@@ -148,8 +146,8 @@ pub fn flush_tlb_mm_range(mm: &Mm, start: u64, end: u64, stride_shift: u32, free
 
 /// Flush the page at `va` of `mm`
 pub fn flush_tlb_page(mm: &Mm, va: u64) {
-    let va = va & !(paging::PAGE_SIZE - 1);
-    flush_tlb_mm_range(mm, va, va + paging::PAGE_SIZE, PAGE_SHIFT, false);
+    let va = page_align_down(va);
+    flush_tlb_mm_range(mm, va, va + crate::mm::PAGE_SIZE, PAGE_SHIFT, false);
 }
 
 /// Flush all of `mm`, paging-structure caches included

@@ -419,7 +419,7 @@ fn show_cpuinfo(m: &mut SeqBuf) -> Result<(), KernelError> {
 fn show_meminfo(m: &mut SeqBuf) -> Result<(), KernelError> {
     let fa = &crate::FRAME_ALLOCATOR;
     let total = fa.stats().total_bytes >> 10;
-    let free = (fa.free_frames() as u64 * 4096) >> 10;
+    let free = (fa.free_frames() as u64 * crate::mm::PAGE_SIZE) >> 10;
     let slab = (crate::mm::alloc::slab::slab_bytes() as u64) >> 10;
     let (swap_total, swap_free) = crate::mm::reclaim::swap::swapfile::swap_totals();
     let swap_cached = crate::mm::reclaim::swap::swap_state::total_cached();
@@ -681,7 +681,7 @@ impl SuperOps for ProcfsSuperOps {
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
         Ok(StatFs {
             f_type: PROC_SUPER_MAGIC,
-            f_bsize: 4096,
+            f_bsize: crate::mm::PAGE_SIZE,
             f_namelen: 255,
             ..StatFs::default()
         })

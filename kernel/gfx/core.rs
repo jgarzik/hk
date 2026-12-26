@@ -35,6 +35,7 @@ use crate::gfx::{
     FramebufferInfo, GfxDriver, GfxError, PixelFormat, register_gfx_device, unregister_gfx_device,
 };
 use crate::mm::vma::shared::SharedRegion;
+use crate::mm::{PAGE_MASK, PAGE_SIZE};
 use crate::sync::Mutex;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_arc_with};
@@ -45,7 +46,6 @@ pub const MAX_DUMB_DIM: u32 = 8192;
 pub const MAX_HEADS: usize = 32;
 const MAX_DUMB_BUFFERS: usize = 256;
 const MAX_FRAMEBUFFERS: usize = 256;
-const PAGE_SIZE: u64 = 4096;
 
 /// One physical scatter-gather run (`phys_addr`, `len` bytes) for backing memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -868,7 +868,7 @@ impl GfxDriver for DrmCore {
         let size = (raw_size
             .checked_add(PAGE_SIZE - 1)
             .ok_or(GfxError::NoMemory)?)
-            & !(PAGE_SIZE - 1);
+            & PAGE_MASK;
         let size_usize = usize::try_from(size).map_err(|_| GfxError::NoMemory)?;
 
         // Allocate backing pages outside `DrmCore.state`.

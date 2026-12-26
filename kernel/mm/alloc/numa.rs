@@ -8,6 +8,7 @@
 //! Single-socket systems (or systems without NUMA tables) are represented
 //! as having a single NUMA node (node 0) containing all CPUs and memory.
 
+use crate::mm::PAGE_SIZE;
 use crate::sync::IrqSpinlock;
 use crate::util::cpumask::{CpuSet, NR_CPUS};
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -66,7 +67,7 @@ impl NumaNode {
 
     /// Get the size of memory on this node in bytes
     pub fn memory_size(&self) -> u64 {
-        self.present_pages * 4096 // PAGE_SIZE
+        self.present_pages * PAGE_SIZE
     }
 }
 
@@ -406,7 +407,10 @@ pub fn init_single_node_fallback(total_pages: u64) {
         }
     };
     if did_init {
-        crate::printkln!("NUMA: 1 node (fallback), {} MB", total_pages * 4 / 1024);
+        crate::printkln!(
+            "NUMA: 1 node (fallback), {} MB",
+            total_pages >> (20 - crate::mm::PAGE_SHIFT)
+        );
     }
 }
 

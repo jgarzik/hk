@@ -1600,12 +1600,10 @@ layout (file splits and moves), C6 redesign.
   `fs::chardev::DevId` (`try_new`: EINVAL, as Linux's lookup of the
   disk fails).
 
-- **mm: page size is redefined per file** (C3). arch exports
-  `PAGE_SIZE`, yet `kernel/mm` redefines it (`PAGE`, `PAGE_BYTES`,
-  `FRAME_SIZE`, `PAGE_SIZE_U64`), repeats `PAGE_SHIFT`, and writes
-  literal sizes and private rounding helpers. Export one
-  `PAGE_SIZE`/`PAGE_SHIFT`/`PAGE_MASK` from mm with `Pfn`/`PhysAddr`
-  conversions (Linux PFN_PHYS, PHYS_PFN) and align helpers.
+- **mm: page size is redefined per file** (C3). The exec ELF loader
+  (`util/elf.rs`) keeps a private `PAGE`; use `mm::PAGE_SIZE` and the
+  `mm::page_align` helpers there. The `user/boot_tester` suites each
+  define `PAGE`; give `helpers` one.
 - **time: no irq_work; `scheduler_tick` polls other subsystems' flags**
   (C3). `scheduler_tick` (`task/sched/core.rs`) calls `kmsg::tick`,
   `console::tick` and `fbcon::tick`, which poll pending flags on every

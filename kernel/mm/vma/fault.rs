@@ -19,14 +19,14 @@ use alloc::sync::Arc;
 
 use super::anon_vma::AnonVma;
 use super::huge_page::{HUGE_PAGE_SIZE, split_huge_pmd};
-use super::{PAGE_SIZE, Prot, VmFlags};
+use super::{Prot, VmFlags};
 use crate::FRAME_ALLOCATOR;
 use crate::arch::{PageFlags, paging, phys_to_virt};
 use crate::fs::{File, FileRef};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::mm::pgtable::tlb::flush_tlb_page;
 use crate::mm::pgtable::{NoEntry, PgTables, Pte, PteTable};
-use crate::mm::{Mm, SwapEntry, VmaMap};
+use crate::mm::{Mm, PAGE_SIZE, SwapEntry, VmaMap, page_align_down};
 use crate::util::error::KernelError;
 
 /// The access that faulted
@@ -79,7 +79,7 @@ impl Area {
 
     /// Byte offset of the page at `addr` in the mapped object
     fn pgoff(&self, addr: u64) -> u64 {
-        self.offset + (addr & !(PAGE_SIZE - 1)) - self.start
+        self.offset + page_align_down(addr) - self.start
     }
 
     /// Private anonymous: its pages go on the rmap and LRU
@@ -1020,7 +1020,7 @@ pub fn unshare_for_write(
     if !mapped || paging::pte_write(pte) {
         return Ok(());
     }
-    let page = addr & !(PAGE_SIZE - 1);
+    let page = page_align_down(addr);
     // The copy keeps the mapping's protection: a forced write into a
     // read-only mapping leaves it read-only to the task (Linux
     // maybe_mkwrite: writable only with VM_WRITE)

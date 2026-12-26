@@ -32,6 +32,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page::{Page, SlabPage};
 use crate::mm::alloc::page_alloc::{Gfp, this_cpu};
 use crate::sync::{IrqSpinlock, local_irq_guard};
@@ -144,7 +145,7 @@ pub struct KmemCache {
 /// most 8 pages (Linux calculate_order, simplified)
 const fn slab_order(size: usize) -> u32 {
     let mut order = 0;
-    while order < 3 && (4096 << order) / size < 8 {
+    while order < 3 && ((PAGE_SIZE as usize) << order) / size < 8 {
         order += 1;
     }
     order
@@ -152,7 +153,7 @@ const fn slab_order(size: usize) -> u32 {
 
 /// Per-CPU array size for objects of `size` (Linux enable_cpucache)
 const fn cpu_limit(size: usize) -> usize {
-    if size > 4096 {
+    if size > PAGE_SIZE as usize {
         8
     } else if size > 1024 {
         16
@@ -186,7 +187,7 @@ impl KmemCache {
             ctor: None,
             obj,
             order,
-            objs: (4096 << order) / size,
+            objs: ((PAGE_SIZE as usize) << order) / size,
             limit,
             batch: limit.div_ceil(2),
             src,
@@ -232,11 +233,11 @@ impl KmemCache {
 
     /// Bytes of slab pages this cache holds
     pub fn bytes(&self) -> usize {
-        self.nr_slabs.load(Ordering::Relaxed) * (4096 << self.order)
+        self.nr_slabs.load(Ordering::Relaxed) * self.slab_bytes()
     }
 
     fn slab_bytes(&self) -> usize {
-        4096 << self.order
+        (PAGE_SIZE as usize) << self.order
     }
 
     /// Base of the slab holding `obj` (slabs are naturally aligned)
@@ -721,7 +722,7 @@ fn kmalloc_index(size: usize, align: usize) -> Option<usize> {
 
 /// Page order for an allocation too big for kmalloc caches
 fn large_order(size: usize, align: usize) -> u32 {
-    let pages = size.max(align).div_ceil(4096);
+    let pages = size.max(align).div_ceil(PAGE_SIZE as usize);
     pages.next_power_of_two().trailing_zeros()
 }
 

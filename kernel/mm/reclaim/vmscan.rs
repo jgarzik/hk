@@ -1090,11 +1090,11 @@ mod tests {
         }
 
         fn idx(phys: u64) -> usize {
-            (phys >> 12) as usize
+            (phys >> crate::mm::PAGE_SHIFT) as usize
         }
 
         fn phys(idx: usize) -> u64 {
-            (idx as u64) << 12
+            (idx as u64) << crate::mm::PAGE_SHIFT
         }
     }
 

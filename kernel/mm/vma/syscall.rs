@@ -11,8 +11,8 @@ use super::uapi::{
     MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT, MLOCK_ONFAULT, MREMAP_DONTUNMAP, MREMAP_FIXED,
     MREMAP_MAYMOVE, MS_ASYNC, MS_INVALIDATE, MS_SYNC, PROT_GROWSDOWN, PROT_GROWSUP,
 };
-use super::{MapFixed, MmapFlags, PAGE_SIZE, Prot, VmFlags, Vma, anon_vma::AnonVma};
-use crate::mm::TASK_SIZE;
+use super::{MapFixed, MmapFlags, Prot, VmFlags, Vma, anon_vma::AnonVma};
+use crate::mm::{PAGE_MASK, PAGE_SIZE, TASK_SIZE, offset_in_page, page_align, page_align_down};
 use crate::util::error::{KernelError, KernelResult};
 
 /// mprotect's file checks (Linux VM_MAYWRITE, decided at mmap): the
@@ -110,7 +110,7 @@ pub fn sys_mmap(
     let length = page_align(length);
 
     // Validate offset alignment
-    if offset & (PAGE_SIZE - 1) != 0 {
+    if offset_in_page(offset) != 0 {
         return Err(KernelError::InvalidArgument);
     }
     // The pages may not wrap past the end of the offset space (Linux
@@ -337,7 +337,7 @@ fn mmap_choose_addr(
 ) -> KernelResult<u64> {
     let map_addr = match fixed {
         MapFixed::Fixed | MapFixed::NoReplace => {
-            if addr & (PAGE_SIZE - 1) != 0 {
+            if offset_in_page(addr) != 0 {
                 return Err(KernelError::InvalidArgument);
             }
             crate::mm::check_fixed(addr, length)?;
@@ -355,8 +355,8 @@ fn mmap_choose_addr(
             }
             addr
         }
-        MapFixed::None if addr != 0 && crate::mm::hint_ok(addr & !(PAGE_SIZE - 1), length) => {
-            let aligned = addr & !(PAGE_SIZE - 1);
+        MapFixed::None if addr != 0 && crate::mm::hint_ok(page_align_down(addr), length) => {
+            let aligned = page_align_down(addr);
             if !mm_guard.overlaps(aligned, aligned + length) {
                 aligned
             } else {
@@ -416,7 +416,7 @@ fn mmap_apply_lock_flags(
 /// a range not inside user space, or length 0. A range with nothing
 /// mapped is a success.
 pub fn sys_munmap(addr: u64, length: u64) -> KernelResult<()> {
-    if addr & (PAGE_SIZE - 1) != 0 || addr > TASK_SIZE || length > TASK_SIZE - addr {
+    if offset_in_page(addr) != 0 || addr > TASK_SIZE || length > TASK_SIZE - addr {
         return Err(KernelError::InvalidArgument);
     }
     let end = addr + page_align(length);
@@ -438,11 +438,6 @@ pub fn sys_munmap(addr: u64, length: u64) -> KernelResult<()> {
     // The VMAs may hold the last reference to a mapped file
     drop(removed);
     Ok(())
-}
-
-/// `x` rounded up to a page, wrapping like Linux PAGE_ALIGN
-fn page_align(x: u64) -> u64 {
-    x.wrapping_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
 
 /// Unmap [start, end) of the current address space, mmap lock held
@@ -637,7 +632,7 @@ fn populate_range(start: u64, len: u64, ignore_errors: bool) -> Result<(), Kerne
         return Ok(());
     };
     let end = start.saturating_add(len).min(TASK_SIZE);
-    let mut addr = start & !(PAGE_SIZE - 1);
+    let mut addr = page_align_down(start);
     while addr < end {
         let Some((vs, ve, access)) = populate_vma(&mm.mmap_read(), addr, end) else {
             break;
@@ -766,9 +761,9 @@ fn do_mlock(start: u64, len: u64, vm_flags: VmFlags) -> KernelResult<()> {
 /// the length rounded up after adding the start's offset in its page,
 /// both wrapping
 fn lock_range(start: u64, len: u64) -> (u64, u64) {
-    let len = len.wrapping_add(start & (PAGE_SIZE - 1));
-    let len = len.wrapping_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-    (start & !(PAGE_SIZE - 1), len)
+    let len = len.wrapping_add(start & !PAGE_MASK);
+    let len = page_align(len);
+    (page_align_down(start), len)
 }
 
 /// Locking `len` more bytes at `start` fits RLIMIT_MEMLOCK (Linux
@@ -971,7 +966,7 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> KernelResult<()> {
         PROT_GROWSUP => MprotectGrow::Up,
         _ => return Err(KernelError::InvalidArgument),
     };
-    if addr & (PAGE_SIZE - 1) != 0 {
+    if offset_in_page(addr) != 0 {
         return Err(KernelError::InvalidArgument);
     }
     if len == 0 {
@@ -999,13 +994,7 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> KernelResult<()> {
     // fork never sees a VMA and its entries disagree). The TLB of the
     // range is flushed before the lock is dropped, also on an error.
     let r = mprotect_vmas(&mut map, &mm, start, end, prot);
-    crate::mm::pgtable::tlb::flush_tlb_mm_range(
-        &mm,
-        start,
-        end,
-        crate::mm::pgtable::tlb::PAGE_SHIFT,
-        false,
-    );
+    crate::mm::pgtable::tlb::flush_tlb_mm_range(&mm, start, end, crate::mm::PAGE_SHIFT, false);
     #[cfg(feature = "mmcheck")]
     crate::mm::check::verify(&mm, &map, "mprotect");
     drop(map);
@@ -1167,7 +1156,7 @@ fn mprotect_fixup(
 /// is ENOMEM at the end, except that MS_ASYNC alone stops there.
 pub fn sys_msync(addr: u64, length: u64, flags: i32) -> KernelResult<()> {
     if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
-        || addr & (PAGE_SIZE - 1) != 0
+        || offset_in_page(addr) != 0
         || (flags & MS_ASYNC != 0 && flags & MS_SYNC != 0)
     {
         return Err(KernelError::InvalidArgument);
@@ -1345,7 +1334,7 @@ fn validate_mremap_args(
     if flags & !valid_flags != 0 || ((fixed || dontunmap) && !may_move) {
         return Err(KernelError::InvalidArgument);
     }
-    if old_addr & (PAGE_SIZE - 1) != 0
+    if offset_in_page(old_addr) != 0
         || new_len == 0
         || new_len > crate::mm::TASK_SIZE
         || old_len > crate::mm::TASK_SIZE
@@ -1358,7 +1347,7 @@ fn validate_mremap_args(
         return Err(KernelError::InvalidArgument);
     }
     if fixed {
-        if new_addr & (PAGE_SIZE - 1) != 0 {
+        if offset_in_page(new_addr) != 0 {
             return Err(KernelError::InvalidArgument);
         }
         let new_end = new_addr

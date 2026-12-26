@@ -1299,9 +1299,7 @@ impl Inode {
         let blkbits = init
             .sb
             .as_ref()
-            .map_or(crate::mm::alloc::page::PAGE_SHIFT as u8, |s| {
-                s.s_blocksize_bits()
-            });
+            .map_or(crate::mm::PAGE_SHIFT as u8, |s| s.s_blocksize_bits());
         let p = Box::into_raw(try_box_uninit::<Self>()?).cast::<Self>();
         // SAFETY: `p` is the new block, unshared and not yet initialized
         unsafe { Self::init_at(p, init, blkbits) };

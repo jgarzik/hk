@@ -475,7 +475,7 @@ fn drop_link(inode: &Inode) {
 /// system's block limit `max` (0: none): the pages of [start, end),
 /// ENOSPC at once if more than the whole limit
 fn shmem_falloc(inode: &Inode, start: u64, end: u64, max: u64) -> Result<(), KernelError> {
-    let ps = filemap::PAGE_SIZE as u64;
+    let ps = crate::mm::PAGE_SIZE;
     let aligned = end.checked_add(ps - 1).ok_or(KernelError::FileTooLarge)?;
     if max != 0 && aligned / ps - start / ps > max {
         return Err(KernelError::NoSpace);
@@ -1209,7 +1209,7 @@ impl SuperOps for RamfsSuperOps {
         Ok({
             StatFs {
                 f_type: RAMFS_MAGIC,
-                f_bsize: 4096,
+                f_bsize: crate::mm::PAGE_SIZE,
                 f_namelen: 255,
                 ..StatFs::default()
             }

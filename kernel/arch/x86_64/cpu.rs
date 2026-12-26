@@ -9,6 +9,7 @@
 //! interrupt from user mode switches to) and its IST stacks, and a
 //! TSS is marked busy by `ltr` in the GDT that names it.
 
+use crate::mm::PAGE_SIZE;
 use ::core::cell::UnsafeCell;
 use ::core::mem::size_of;
 use ::core::sync::atomic::Ordering;
@@ -257,8 +258,8 @@ fn set_ist(cpu: u32, tops: [u64; IST_COUNT]) {
 /// cpu_entry_area exception stacks); false if out of memory, with
 /// nothing kept
 pub fn alloc_ist(cpu: u32) -> bool {
-    const IST_STACK_ORDER: u32 = (IST_STACK_SIZE / 4096).trailing_zeros();
-    const { assert!(IST_STACK_SIZE == 4096 << IST_STACK_ORDER) };
+    const IST_STACK_ORDER: u32 = (IST_STACK_SIZE / PAGE_SIZE as usize).trailing_zeros();
+    const { assert!(IST_STACK_SIZE == (PAGE_SIZE as usize) << IST_STACK_ORDER) };
     let mut stacks: [Option<crate::mm::alloc::page::OwnedFrame>; IST_COUNT] =
         [const { None }; IST_COUNT];
     for slot in &mut stacks {

@@ -33,13 +33,13 @@ use super::xarray::{MARK_DIRTY, MARK_WRITEBACK, XArray};
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::{Inode, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::mm::PhysAddr;
 use crate::mm::alloc::page::{
     Folio, FolioLock, LockedFolio, Page, PageFlags, PageGuard, phys_to_page,
 };
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::mm::vma::anon_vma::AnonVma;
 use crate::mm::vma::fault::VmFault;
+use crate::mm::{PAGE_SIZE, PhysAddr, offset_in_page};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
@@ -48,9 +48,6 @@ pub use super::truncate::{
     invalidate, invalidate_clean, invalidate_pages2, punch_range, truncate_pagecache,
     truncate_setsize, unmap_mapping_range,
 };
-
-/// Page size
-pub const PAGE_SIZE: usize = 4096;
 
 bitflags::bitflags! {
     /// A mapping's flags (Linux enum mapping_flags, AS_*)
@@ -532,7 +529,7 @@ pub fn set_writeback(phys: u64, on: bool) {
 
 /// Byte offset of the page in its file (Linux folio_pos)
 pub fn folio_pos(phys: u64) -> u64 {
-    page(phys).index() * PAGE_SIZE as u64
+    page(phys).index() * PAGE_SIZE
 }
 
 /// The page-cache mapping the page is in, if any (Linux
@@ -1090,7 +1087,7 @@ pub fn write_and_wait_range(inode: &Inode, start: u64, end: u64) -> Result<(), K
     if end < start || inode.i_mapping().nrpages() == 0 {
         return Ok(());
     }
-    let p = PAGE_SIZE as u64;
+    let p = PAGE_SIZE;
     write_range(inode, start / p, end / p)
 }
 
@@ -1121,7 +1118,7 @@ pub fn mapping_tagged(m: &AddressSpace, mark: usize) -> bool {
 /// A page is cached for bytes [start, end] (Linux
 /// filemap_range_has_page)
 pub fn range_has_page(m: &AddressSpace, start: u64, end: u64) -> bool {
-    let p = PAGE_SIZE as u64;
+    let p = PAGE_SIZE;
     end >= start && m.i_pages.lock().find(start / p, end / p, None).is_some()
 }
 
@@ -1133,7 +1130,7 @@ pub fn range_needs_writeback(m: &AddressSpace, start: u64, end: u64) -> bool {
     if end < start || m.nrpages() == 0 {
         return false;
     }
-    let (first, last) = (start / PAGE_SIZE as u64, end / PAGE_SIZE as u64);
+    let (first, last) = (start / PAGE_SIZE, end / PAGE_SIZE);
     {
         let pages = m.i_pages.lock();
         if !pages.marked(MARK_DIRTY) && !pages.marked(MARK_WRITEBACK) {
@@ -1194,9 +1191,9 @@ fn wait_writeback(m: &AddressSpace, first: u64, last: u64) {
 /// bytes outside the write zeroed, and simple_write_end marks it
 /// uptodate
 pub fn simple_write_begin(inode: &Inode, pos: u64, len: usize) -> Result<LockedFolio, KernelError> {
-    let page = grab(inode.i_mapping(), pos / PAGE_SIZE as u64)?;
-    if !uptodate(page.phys_u64()) && len != PAGE_SIZE {
-        let from = (pos % PAGE_SIZE as u64) as usize;
+    let page = grab(inode.i_mapping(), pos / PAGE_SIZE)?;
+    if !uptodate(page.phys_u64()) && len != PAGE_SIZE as usize {
+        let from = offset_in_page(pos);
         page.zero_range(0, from);
         page.zero_from(from + len);
     }
@@ -1216,7 +1213,7 @@ pub fn simple_write_end(
     let phys = page.phys_u64();
     if !uptodate(phys) {
         if copied < len {
-            let from = (pos % PAGE_SIZE as u64) as usize;
+            let from = offset_in_page(pos);
             page.zero_range(from + copied, len - copied);
         }
         set_uptodate(phys);
@@ -1290,7 +1287,7 @@ fn read_with(
         if at >= inode.get_size() {
             break;
         }
-        let index = at / PAGE_SIZE as u64;
+        let index = at / PAGE_SIZE;
         let page = match get(index) {
             Ok(p) => p,
             Err(e) => return short(done, e),
@@ -1298,8 +1295,8 @@ fn read_with(
         // i_size again after the page was read (a truncate may have
         // raced the read)
         let size = inode.get_size();
-        let off = (at % PAGE_SIZE as u64) as usize;
-        let n = (PAGE_SIZE - off)
+        let off = offset_in_page(at);
+        let n = (PAGE_SIZE as usize - off)
             .min(to.len())
             .min(size.saturating_sub(at) as usize);
         let r = match page {
@@ -1367,8 +1364,8 @@ pub fn write_iter_nowait(
 /// waiting: EAGAIN where that would wait for a page lock or a read
 pub fn grab_nowait(inode: &Inode, at: u64, n: usize) -> Result<LockedFolio, KernelError> {
     let m = inode.i_mapping();
-    let index = at / PAGE_SIZE as u64;
-    let whole = n == PAGE_SIZE || index * PAGE_SIZE as u64 >= inode.get_size();
+    let index = at / PAGE_SIZE;
+    let whole = n == PAGE_SIZE as usize || index * PAGE_SIZE >= inode.get_size();
     let Some(folio) = find_get(m, index) else {
         if !whole {
             return Err(KernelError::WouldBlock);
@@ -1382,7 +1379,7 @@ pub fn grab_nowait(inode: &Inode, at: u64, n: usize) -> Result<LockedFolio, Kern
     if page(phys).mapping_key() != m.key() || !(whole || uptodate(phys)) {
         return Err(KernelError::WouldBlock);
     }
-    if !uptodate(phys) && index * PAGE_SIZE as u64 >= inode.get_size() {
+    if !uptodate(phys) && index * PAGE_SIZE >= inode.get_size() {
         locked.zero_all();
         set_uptodate(phys);
     }
@@ -1399,11 +1396,11 @@ fn write_with(
 ) -> Result<usize, KernelError> {
     let a = inode.i_mapping().aops();
     let mut done = 0;
-    let mut limit = PAGE_SIZE;
+    let mut limit = PAGE_SIZE as usize;
     while !from.is_empty() {
         let at = pos + done as u64;
-        let off = (at % PAGE_SIZE as u64) as usize;
-        let n = (PAGE_SIZE - off).min(from.len()).min(limit);
+        let off = offset_in_page(at);
+        let n = (PAGE_SIZE as usize - off).min(from.len()).min(limit);
         if from.fault_in(n) == n {
             return short(done, KernelError::BadAddress);
         }
@@ -1414,7 +1411,7 @@ fn write_with(
         match copy_page(inode, a, from, page, at, n) {
             Ok(w) => {
                 done += w;
-                limit = PAGE_SIZE;
+                limit = PAGE_SIZE as usize;
             }
             Err(0) => {}
             Err(c) => limit = c,
@@ -1444,7 +1441,7 @@ fn copy_page(
     at: u64,
     n: usize,
 ) -> Result<usize, usize> {
-    let off = (at % PAGE_SIZE as u64) as usize;
+    let off = offset_in_page(at);
     let c = from.copy_to_folio_nofault(&page, off, n);
     let status = a.write_end(inode, at, n, c, page);
     from.revert(c - status);
@@ -1463,7 +1460,7 @@ fn copy_page(
 /// `major` is set if the page has to be read: from the file, or a
 /// tmpfs page from swap (Linux VM_FAULT_MAJOR).
 pub fn fault(inode: &Inode, index: u64, major: &mut bool) -> Result<LockedFolio, VmFault> {
-    let past = |i: &Inode| index >= i.get_size().div_ceil(PAGE_SIZE as u64);
+    let past = |i: &Inode| index >= i.get_size().div_ceil(PAGE_SIZE);
     if past(inode) {
         return Err(VmFault::Bus);
     }

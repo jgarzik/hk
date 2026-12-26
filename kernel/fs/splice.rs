@@ -24,8 +24,8 @@ use crate::io::pipe::PipePage;
 use crate::io::pipe::{
     Pipe, PipeBuffer, PipeGuard, PipeReadFileOps, PipeWriteFileOps, pipe_buf_flags, sigpipe,
 };
+use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::mm::cache::filemap::PAGE_SIZE;
 use crate::uaccess::{UserPtr, copy_from_user};
 use crate::util::error::KernelResult;
 use crate::util::kalloc::try_arc;
@@ -382,7 +382,7 @@ fn do_splice_file_to_pipe(
     // file (Linux copy_splice_read)
     let buf = &mut Arc::get_mut(&mut page)
         .ok_or(KernelError::OutOfMemory)?
-        .as_bytes_mut()[..len.min(PAGE_SIZE)];
+        .as_bytes_mut()[..len.min(PAGE_SIZE as usize)];
     // pread at the offset, else read (advances the file position)
     let n = match off_in {
         Some(off_in) => file.pread(buf, off_in),
@@ -488,7 +488,7 @@ fn do_splice_pipe_to_file(
 /// goes through the task's internal pipe, whose pages copy_splice_read
 /// allocates)
 fn bounce_page() -> KernelResult<alloc::vec::Vec<u8>> {
-    crate::util::kmem::try_vec(PAGE_SIZE, 0u8)
+    crate::util::kmem::try_vec(PAGE_SIZE as usize, 0u8)
 }
 
 /// Allocate an `Arc<PipePage>` backed by a fresh `OwnedFrame` with `gfp`.
@@ -627,7 +627,7 @@ fn iter_to_pipe(g: &mut PipeGuard<'_>, segs: &[IoVec]) -> KernelResult<usize> {
 /// EFAULT, ENOMEM
 fn page_from_user(addr: u64, len: u64) -> KernelResult<PipeBuffer> {
     let mut page = pipe_page(Gfp::HIGHUSER_MOVABLE).ok_or(KernelError::OutOfMemory)?;
-    let n = len.min(PAGE_SIZE as u64 - addr % PAGE_SIZE as u64) as usize;
+    let n = len.min(PAGE_SIZE - addr % PAGE_SIZE) as usize;
     let dst = &mut Arc::get_mut(&mut page)
         .ok_or(KernelError::OutOfMemory)?
         .as_bytes_mut()[..n];
@@ -725,7 +725,7 @@ fn do_sendfile_to_file(
     let mut transferred = 0;
 
     while transferred < count {
-        let to_read = (count - transferred).min(PAGE_SIZE);
+        let to_read = (count - transferred).min(PAGE_SIZE as usize);
 
         // Read from input file
         let at = in_file.get_pos();
@@ -909,7 +909,7 @@ fn copy_range(
     let mut buf = bounce_page()?;
     let mut copied: u64 = 0;
     while copied < len {
-        let want = ((len - copied) as usize).min(PAGE_SIZE);
+        let want = ((len - copied) as usize).min(PAGE_SIZE as usize);
         let step = fin.pread(&mut buf[..want], pos_in + copied).and_then(|n| {
             if n == 0 {
                 return Ok((0, 0));

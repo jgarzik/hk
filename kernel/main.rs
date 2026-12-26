@@ -109,7 +109,7 @@ fn init_numa_topology() {
     if CurrentArch::numa_init() {
         return;
     }
-    let total_pages = mm::alloc::memblock::MEMBLOCK.lock().memory.total() / 4096;
+    let total_pages = mm::alloc::memblock::MEMBLOCK.lock().memory.total() / mm::PAGE_SIZE;
     mm::alloc::numa::init_single_node_fallback(total_pages);
 }
 
@@ -202,9 +202,10 @@ fn boot_platform_smp() {
     // without its interrupt controller the kernel has no timer, clock
     // or other CPU
     // SAFETY: the interrupt controller's registers from ACPI/DTB
-    let ic_virt =
-        unsafe { crate::mm::pgtable::ioremap::ioremap(platform.interrupt_controller_base, 4096) }
-            .unwrap_or_else(|e| panic!("cannot map the interrupt controller: {e:?}"));
+    let ic_virt = unsafe {
+        crate::mm::pgtable::ioremap::ioremap(platform.interrupt_controller_base, mm::PAGE_SIZE)
+    }
+    .unwrap_or_else(|e| panic!("cannot map the interrupt controller: {e:?}"));
     // SAFETY: the controller just mapped, on the BSP, once
     unsafe { CurrentArch::init_local_interrupt_controller(ic_virt as u64) };
 
@@ -265,7 +266,7 @@ fn boot_scheduler() -> task::tasklist::TaskRef {
 /// VFS and drivers: VFS caches, mount tree, pseudo-filesystems, sysfs/module/chrdev
 /// core initcalls, bus probes, shrinkers/kswapd, and PID 1's root fs.
 fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
-    let pages = FRAME_ALLOCATOR.stats().total_bytes / 4096;
+    let pages = FRAME_ALLOCATOR.stats().total_bytes / mm::PAGE_SIZE;
     fs::dentry::dcache_init(pages);
     fs::file::files_init();
     fs::mount::mnt_hash_init(pages);

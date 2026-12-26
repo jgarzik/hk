@@ -60,7 +60,8 @@ use crate::fs::inode::Inode;
 use crate::fs::superblock::SuperBlock;
 use crate::mm::PhysAddr;
 use crate::mm::alloc::page::{FolioLock, LockedFolio, zero_frame_racy};
-use crate::mm::cache::filemap::{self, AddressSpace, PAGE_SIZE};
+use crate::mm::cache::filemap::{self, AddressSpace};
+use crate::mm::{PAGE_SIZE, offset_in_page};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::{page_wait_queue, var_waitqueue};
 use crate::util::error::KernelError;
@@ -87,7 +88,7 @@ const BH_ASYNC_WRITE: u32 = 1 << 7;
 pub const BH_WRITE_EIO: u32 = 1 << 8;
 
 /// Buffers a page holds at most (Linux MAX_BUF_PER_PAGE)
-const MAX_BUF_PER_PAGE: usize = PAGE_SIZE / 512;
+const MAX_BUF_PER_PAGE: usize = PAGE_SIZE as usize / 512;
 
 /// The block mapping of a filesystem (Linux get_block_t): map block
 /// `iblock` of `inode` into `bh` (b_bdev, b_blocknr, BH_Mapped), with
@@ -645,7 +646,7 @@ fn guard_bio_eod_bh(bdev: &BlockDevice, bio: &mut Bio, bh: &BufferHead) {
     assert!(bh.locked(), "guard_bio_eod_bh: unlocked buffer");
     assert_eq!(seg.frame, bh.folio(), "guard_bio_eod_bh: wrong folio");
     assert!(
-        seg.offset + seg.len <= PAGE_SIZE,
+        seg.offset + seg.len <= PAGE_SIZE as usize,
         "guard_bio_eod_bh: segment exceeds page"
     );
     if bio.op == BioOp::Read {
@@ -959,9 +960,9 @@ unsafe fn free_chain(head: *const BufferHead) {
 /// `b_this_page` from offset 0 and ending in null (Linux
 /// folio_alloc_buffers); None if out of memory, unless `nofail`
 fn folio_alloc_buffers(phys: u64, size: usize, nofail: bool) -> Option<*const BufferHead> {
-    debug_assert!(size.is_power_of_two() && (512..=PAGE_SIZE).contains(&size));
+    debug_assert!(size.is_power_of_two() && (512..=PAGE_SIZE as usize).contains(&size));
     let mut head: *const BufferHead = null_mut();
-    let mut offset = PAGE_SIZE;
+    let mut offset = PAGE_SIZE as usize;
     while offset >= size {
         offset -= size;
         let bh = BufferHead::new(phys, offset, size);
@@ -1066,7 +1067,7 @@ unsafe fn folio_create_buffers<'a>(inode: &Inode, phys: u64, b_state: u32) -> &'
 /// (BLKBSZSET to 64K) gives its cache page-sized buffers, where Linux
 /// makes large folios of one block each.
 fn buffer_size(inode: &Inode) -> usize {
-    (inode.blocksize() as usize).min(PAGE_SIZE)
+    (inode.blocksize() as usize).min(PAGE_SIZE as usize)
 }
 
 /// log2 of `buffer_size` (Linux i_blkbits of a block device's mapping)
@@ -1157,14 +1158,14 @@ fn grow_buffers(bdev: &Arc<BlockDevice>, block: u64, size: usize) -> Result<bool
         );
         return Ok(false);
     };
-    grow_dev_folio(bdev, block, pos / PAGE_SIZE as u64, size)
+    grow_dev_folio(bdev, block, pos / PAGE_SIZE, size)
 }
 
 /// Linux __getblk_slow: grow the cache until the buffer is found. hk's
 /// folios are a page: a block larger than a page is EINVAL. EIO for a
 /// block past the device; ENOMEM where Linux's __GFP_NOFAIL retries.
 fn getblk_slow(bdev: &Arc<BlockDevice>, block: u64, size: usize) -> Result<BhRef, KernelError> {
-    if size > PAGE_SIZE || !size.is_power_of_two() {
+    if size > PAGE_SIZE as usize || !size.is_power_of_two() {
         return Err(KernelError::InvalidArgument);
     }
     let lbs = bdev.logical_block_size() as usize;
@@ -1197,7 +1198,7 @@ fn getblk_slow(bdev: &Arc<BlockDevice>, block: u64, size: usize) -> Result<BhRef
 fn find_get_block_slow(bdev: &BlockDevice, block: u64, atomic: bool) -> Option<BhRef> {
     let inode = &bdev.bd_inode;
     let m = inode.i_mapping();
-    let index = (block << buffer_bits(inode)) / PAGE_SIZE as u64;
+    let index = (block << buffer_bits(inode)) / PAGE_SIZE;
     let folio = filemap::find_get(m, index)?;
     let _g = atomic.then(|| m.i_private_lock.lock());
     let _pg = (!atomic).then(|| folio.lock());
@@ -1480,7 +1481,10 @@ pub fn block_invalidate_folio(
 ) {
     let phys = page.phys_u64();
     let stop = offset + length;
-    assert!(stop <= PAGE_SIZE, "block_invalidate_folio: past the page");
+    assert!(
+        stop <= PAGE_SIZE as usize,
+        "block_invalidate_folio: past the page"
+    );
     // SAFETY: `page` holds the page lock
     let Some(head) = (unsafe { folio_buffers(phys) }) else {
         return;
@@ -1499,7 +1503,7 @@ pub fn block_invalidate_folio(
         curr_off = next_off;
     }
     // Released only if the whole page goes: no real I/O can follow
-    if length == PAGE_SIZE {
+    if length == PAGE_SIZE as usize {
         filemap::filemap_release_folio(m, phys);
     }
 }
@@ -1563,8 +1567,8 @@ pub fn clean_bdev_aliases(bdev: &BlockDevice, block: u64, len: u64) {
     let inode = &bdev.bd_inode;
     let m = inode.i_mapping();
     let bits = buffer_bits(inode);
-    let mut index = (block << bits) / PAGE_SIZE as u64;
-    let end = ((block + len - 1) << bits) / PAGE_SIZE as u64;
+    let mut index = (block << bits) / PAGE_SIZE;
+    let end = ((block + len - 1) << bits) / PAGE_SIZE;
     while index <= end {
         let Some((i, folio)) = filemap::find_get_range(m, index, end) else {
             return;
@@ -1781,7 +1785,7 @@ pub fn block_write_full_folio(
     let phys = page.phys_u64();
     let size = inode.get_size();
     let pos = filemap::folio_pos(phys);
-    if pos + PAGE_SIZE as u64 <= size {
+    if pos + PAGE_SIZE <= size {
         return block_write_full_folio_locked(inode, page, get_block);
     }
     if pos >= size {
@@ -1846,9 +1850,9 @@ pub fn block_write_begin_int(
     get_block: GetBlock,
 ) -> Result<(), KernelError> {
     let phys = page.phys_u64();
-    let from = (pos % PAGE_SIZE as u64) as usize;
+    let from = offset_in_page(pos);
     let to = from + len;
-    assert!(to <= PAGE_SIZE);
+    assert!(to <= PAGE_SIZE as usize);
     // SAFETY: `page` holds the page lock
     let head = unsafe { folio_create_buffers(inode, phys, 0) };
     let blocksize = head.size();
@@ -1954,7 +1958,7 @@ pub fn block_write_begin(
     len: usize,
     get_block: GetBlock,
 ) -> Result<LockedFolio, KernelError> {
-    let index = pos / PAGE_SIZE as u64;
+    let index = pos / PAGE_SIZE;
     let page = filemap::grab(inode.i_mapping(), index)?;
     block_write_begin_int(inode, page.as_lock(), pos, len, get_block)?;
     Ok(page)
@@ -1966,7 +1970,7 @@ pub fn block_write_begin(
 /// by read_folio). The bytes committed.
 pub fn block_write_end(page: &FolioLock<'_>, pos: u64, len: usize, copied: usize) -> usize {
     let phys = page.phys_u64();
-    let start = (pos % PAGE_SIZE as u64) as usize;
+    let start = offset_in_page(pos);
     let mut copied = copied;
     if copied < len {
         if !filemap::uptodate(phys) {
@@ -2016,7 +2020,7 @@ fn round_bytes(bytes: &AtomicU64, blocksize: u64) {
 fn cont_zero(inode: &Inode, pos: u64, len: usize) -> Result<(), KernelError> {
     let a = inode.i_mapping().aops();
     let page = a.write_begin(inode, pos, len)?;
-    page.zero_range((pos % PAGE_SIZE as u64) as usize, len);
+    page.zero_range(offset_in_page(pos), len);
     let n = a.write_end(inode, pos, len, len, page);
     // Linux BUG_ON(err != len): a whole copy is always committed
     debug_assert_eq!(n, len);
@@ -2028,7 +2032,7 @@ fn cont_zero(inode: &Inode, pos: u64, len: usize) -> Result<(), KernelError> {
 /// is raised by the get_block of each block it allocates
 fn cont_expand_zero(inode: &Inode, pos: u64, bytes: &AtomicU64) -> Result<(), KernelError> {
     let blocksize = buffer_size(inode) as u64;
-    let ps = PAGE_SIZE as u64;
+    let ps = PAGE_SIZE;
     let (index, offset) = (pos / ps, pos % ps);
     let mut curpos = bytes.load(Ordering::Relaxed);
     while index > curpos / ps {
@@ -2083,9 +2087,9 @@ pub fn block_truncate_page(
     if length == 0 {
         return Ok(());
     }
-    let index = from / PAGE_SIZE as u64;
-    let offset = (from % PAGE_SIZE as u64) as usize;
-    let iblock = index * (PAGE_SIZE / blocksize) as u64 + (offset / blocksize) as u64;
+    let index = from / PAGE_SIZE;
+    let offset = offset_in_page(from);
+    let iblock = index * (PAGE_SIZE as usize / blocksize) as u64 + (offset / blocksize) as u64;
     let page = filemap::grab(inode.i_mapping(), index)?;
     let phys = page.phys_u64();
     // SAFETY: `grab` returned it locked, held until `drop(page)` below
@@ -2644,7 +2648,7 @@ mod tests {
             // SAFETY: the test's ring
             let h = unsafe { &*head };
             let bhs: alloc::vec::Vec<&BufferHead> = ring(h).collect();
-            assert_eq!(bhs.len(), PAGE_SIZE / size);
+            assert_eq!(bhs.len(), PAGE_SIZE as usize / size);
             for (i, bh) in bhs.iter().enumerate() {
                 assert_eq!(bh.offset(), i * size);
                 assert_eq!(bh.size(), size);
@@ -2660,7 +2664,7 @@ mod tests {
     fn blocks_of_a_page() {
         // Page 3 of a device with 1 KiB blocks holds blocks 12..16
         let size = 1024u64;
-        let pos = 3 * PAGE_SIZE as u64;
+        let pos = 3 * PAGE_SIZE;
         let first = pos / size;
         assert_eq!(first, 12);
         let head = ring_of(0x2000, size as usize);

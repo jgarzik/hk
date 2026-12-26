@@ -23,6 +23,7 @@ use alloc::vec::Vec;
 
 use self::anon_vma::AnonVma;
 use crate::fs::FileRef;
+use crate::mm::PAGE_SIZE;
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
@@ -207,9 +208,6 @@ impl MmapFlags {
         self.vm_flags.contains(VmFlags::SHARED)
     }
 }
-
-/// Page size (4KB)
-pub const PAGE_SIZE: u64 = 4096;
 
 /// Mutable and reverse-map-visible metadata of a [`Vma`], guarded by its leaf
 /// [`Spinlock`].

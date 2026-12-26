@@ -43,7 +43,7 @@ impl SuperOps for NullfsSuperOps {
         Ok({
             StatFs {
                 f_type: NULL_FS_MAGIC,
-                f_bsize: 4096,
+                f_bsize: crate::mm::PAGE_SIZE,
                 f_namelen: 255,
                 ..StatFs::default()
             }

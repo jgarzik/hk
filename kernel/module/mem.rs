@@ -11,6 +11,7 @@
 
 use crate::arch::paging::{MODULES_SIZE, MODULES_VADDR};
 use crate::arch::{CurrentArch, IoremapOps};
+use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page::OwnedFrame;
 use crate::mm::alloc::vmalloc::Map;
 use crate::mm::pgtable::ioremap::{vmap_page, vmap_set_prot, vunmap_page};
@@ -19,7 +20,6 @@ use crate::sync::Mutex as SleepMutex;
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
-const PAGE_SIZE: u64 = 4096;
 const PAGES: usize = (MODULES_SIZE / PAGE_SIZE) as usize;
 const WORDS: usize = PAGES / 64;
 const AREA_END: u64 = MODULES_VADDR + MODULES_SIZE;

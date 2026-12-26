@@ -37,11 +37,11 @@ use crate::util::error::KernelError;
 use super::bio::{Bio, BioEndIo, BioOp, BioRefCb, SECTOR_SHIFT, SECTOR_SIZE, bio_io_error};
 use super::claim::{self, Holder};
 use super::gendisk::{Disk, OpenState};
+use crate::mm::PAGE_SIZE;
 
 /// Largest soft block size (Linux BLK_MAX_BLOCK_SIZE: 64K since 6.15
 /// with CONFIG_TRANSPARENT_HUGEPAGE)
 const BLK_MAX_BLOCK_SIZE: i32 = 64 * 1024;
-const PAGE: usize = 4096;
 
 pub use hk_abi::drv::{Access, BdevOpen, Extent, Medium};
 
@@ -198,7 +198,7 @@ impl BlockDevice {
     fn init_block_size(&self) {
         let size = self.capacity();
         let mut bs = u64::from(self.logical_block_size());
-        while bs < PAGE as u64 && size & bs == 0 {
+        while bs < PAGE_SIZE && size & bs == 0 {
             bs <<= 1;
         }
         self.bd_inode.set_blkbits(bs.trailing_zeros());
@@ -525,7 +525,7 @@ struct Bounce(Vec<crate::mm::alloc::page::OwnedFrame>);
 
 impl Bounce {
     fn new(len: usize) -> Result<Self, KernelError> {
-        let n = len.div_ceil(PAGE);
+        let n = len.div_ceil(PAGE_SIZE as usize);
         let mut b = Self(Vec::with_capacity(n));
         for _ in 0..n {
             b.0.push(
@@ -538,13 +538,13 @@ impl Bounce {
     }
 
     fn copy_in(&mut self, src: &[u8]) {
-        for (i, c) in src.chunks(PAGE).enumerate() {
+        for (i, c) in src.chunks(PAGE_SIZE as usize).enumerate() {
             self.0[i].as_bytes_mut()[..c.len()].copy_from_slice(c);
         }
     }
 
     fn copy_out(&self, dst: &mut [u8]) {
-        for (i, c) in dst.chunks_mut(PAGE).enumerate() {
+        for (i, c) in dst.chunks_mut(PAGE_SIZE as usize).enumerate() {
             c.copy_from_slice(&self.0[i].as_bytes()[..c.len()]);
         }
     }
@@ -553,7 +553,7 @@ impl Bounce {
 /// Largest synchronous request in bytes (within the queue limits)
 fn max_io(bdev: &BlockDevice) -> usize {
     let l = &bdev.disk.queue.limits;
-    let by_segs = l.max_segments as usize * (l.max_segment_size as usize).min(PAGE);
+    let by_segs = l.max_segments as usize * (l.max_segment_size as usize).min(PAGE_SIZE as usize);
     ((l.max_sectors as usize) << SECTOR_SHIFT)
         .min(by_segs)
         .min(64 * 1024)
@@ -591,7 +591,7 @@ pub fn bdev_rw(
         let s = sector + ((i * chunk) as u64 >> SECTOR_SHIFT);
         let mut bio = Bio::new(op, s);
         for (k, f) in bounce.0.iter().enumerate() {
-            let len = (part.len() - k * PAGE).min(PAGE);
+            let len = (part.len() - k * PAGE_SIZE as usize).min(PAGE_SIZE as usize);
             add_frame(&mut bio, f.phys_u64(), 0, len, seg_max);
         }
         submit_bio_wait(bdev, bio).1?;
@@ -611,21 +611,27 @@ pub fn bdev_rw_frame(
     frame: u64,
 ) -> Result<(), KernelError> {
     let left = bdev.nr_sects().saturating_sub(sector) << SECTOR_SHIFT;
-    let len = (PAGE as u64).min(left) as usize;
+    let len = (PAGE_SIZE).min(left) as usize;
     if len == 0 {
         return Err(KernelError::Io);
     }
-    if len < PAGE && op == BioOp::Read {
+    if len < PAGE_SIZE as usize && op == BioOp::Read {
         // SAFETY: `frame` is a whole direct-mapped page frame the caller
         // holds for this I/O (a locked page-cache or swap-cache page), the
         // same frame the bios below hand the device to fill by DMA; the
-        // CPU zeroes the part past the device's end, `len..PAGE`, inside it
-        unsafe { core::ptr::write_bytes(crate::arch::phys_to_virt(frame).add(len), 0, PAGE - len) };
+        // CPU zeroes the part past the device's end, `len..PAGE_SIZE as usize`, inside it
+        unsafe {
+            core::ptr::write_bytes(
+                crate::arch::phys_to_virt(frame).add(len),
+                0,
+                PAGE_SIZE as usize - len,
+            )
+        };
     }
     // One bio per piece the queue limits allow (segments of at most
     // max_segment_size, at most max_segments of them)
     let seg_max = bdev.disk.queue.limits.max_segment_size as usize;
-    let chunk = max_io(bdev).min(PAGE);
+    let chunk = max_io(bdev).min(PAGE_SIZE as usize);
     let mut off = 0;
     while off < len {
         let n = chunk.min(len - off);

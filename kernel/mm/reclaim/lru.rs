@@ -24,6 +24,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::FRAME_ALLOCATOR;
+use crate::mm::PAGE_SHIFT;
 use crate::mm::alloc::page::{Page, pfn_to_page, phys_to_page};
 use crate::mm::alloc::pgdat::{NR_ZONES, ZoneType};
 use crate::sync::IrqSpinlock;
@@ -208,7 +209,7 @@ fn add_all(pfns: &[u64]) {
         }
     }
     for &pfn in pfns {
-        FRAME_ALLOCATOR.decref(pfn << 12);
+        FRAME_ALLOCATOR.decref(pfn << PAGE_SHIFT);
     }
 }
 
@@ -225,7 +226,7 @@ pub fn lru_add(phys: u64) {
     if !FRAME_ALLOCATOR.incref(phys) {
         return;
     }
-    let pfn = phys >> 12;
+    let pfn = phys >> PAGE_SHIFT;
     let Some(cpu) = crate::mm::alloc::page_alloc::this_cpu() else {
         add_all(&[pfn]);
         return;
@@ -319,7 +320,7 @@ pub fn page_freed(pfn: u64) {
 /// Take the page at `phys` off the LRU for reclaim, with a reference
 /// (Linux folio_isolate_lru); false if not on a list (or being freed)
 pub fn isolate(phys: u64) -> bool {
-    let pfn = phys >> 12;
+    let pfn = phys >> PAGE_SHIFT;
     if !phys_to_page(crate::mm::PhysAddr::new(phys)).is_some_and(|p| p.is_on_lru()) {
         return false;
     }
@@ -383,7 +384,7 @@ impl Lruvec {
                 continue;
             }
             scanned += 1;
-            let phys = pfn << 12;
+            let phys = pfn << PAGE_SHIFT;
             if pred(phys) && FRAME_ALLOCATOR.incref(phys) {
                 self.del(&mut ls, pfn);
                 out.push(phys);
@@ -409,10 +410,10 @@ pub fn selftest() -> Option<&'static str> {
         let Some(folio) = FRAME_ALLOCATOR.alloc_folio(0, gfp) else {
             break;
         };
-        v.add(&mut v.lock.lock(), folio.phys_u64() >> 12, L, false);
+        v.add(&mut v.lock.lock(), folio.phys_u64() >> PAGE_SHIFT, L, false);
         pages.push(folio);
     }
-    let dma32 = |p: &&Folio| ZoneType::of(p.phys_u64() >> 12) == ZoneType::Dma32;
+    let dma32 = |p: &&Folio| ZoneType::of(p.phys_u64() >> PAGE_SHIFT) == ZoneType::Dma32;
     let want: alloc::vec::Vec<u64> = pages.iter().filter(dma32).map(Folio::phys_u64).collect();
     // Filled under the lists' lock: no growing then
     let mut got = alloc::vec::Vec::with_capacity(8);
@@ -438,7 +439,7 @@ pub fn selftest() -> Option<&'static str> {
 pub fn putback(phys: u64, l: Lru, tail: bool) {
     {
         let mut ls = LRUVEC.lock.lock();
-        let pfn = phys >> 12;
+        let pfn = phys >> PAGE_SHIFT;
         if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys)) {
             debug_assert!(!pg.is_on_lru(), "lru::putback on page already on LRU");
             if !pg.is_on_lru() {

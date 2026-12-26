@@ -44,8 +44,8 @@ use crate::block::BlockDevice;
 use crate::block::bdev::bdev_rw_frame;
 use crate::block::bio::BioOp;
 use crate::fs::{Inode, InodeRef, LookupFlags, lookup_path};
-use crate::mm::alloc::page::PAGE_SHIFT;
-use crate::mm::cache::filemap::PAGE_SIZE;
+use crate::mm::PAGE_SHIFT;
+use crate::mm::PAGE_SIZE;
 use crate::mm::cache::xarray::XArray;
 use crate::sync::IrqSpinlock;
 use crate::task::{CAP_SYS_ADMIN, capable};
@@ -55,7 +55,7 @@ use crate::util::percpu_ref::PercpuRef;
 use core::ptr::NonNull;
 
 /// 512-byte sectors per page
-const SECTORS_PER_PAGE: u64 = (PAGE_SIZE / 512) as u64;
+const SECTORS_PER_PAGE: u64 = PAGE_SIZE / 512;
 
 // Swap flags (for swapon syscall)
 
@@ -585,7 +585,7 @@ impl SwapInfo {
 /// Format `/proc/swaps` (Linux mm/swapfile.c swap_show)
 pub fn proc_swaps() -> alloc::vec::Vec<u8> {
     use core::fmt::Write;
-    const KB_PER_PAGE: u64 = (PAGE_SIZE / 1024) as u64;
+    const KB_PER_PAGE: u64 = PAGE_SIZE / 1024;
     let root = crate::fs::namei::nd_root().ok();
     let mut out = Vec::from(b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n".as_slice());
     for t in 0..MAX_SWAPFILES as u8 {
@@ -744,7 +744,7 @@ pub fn swapcache_clear(e: SwapEntry) {
 /// has not put its page there yet: `read_swap_page` waits on this
 pub fn swap_wait(e: SwapEntry) -> &'static crate::sync::waitqueue::WaitQueue {
     // Hashed like the page wait table (Linux folio_waitqueue)
-    crate::sync::waitqueue::page_wait_queue(e.raw() << 12)
+    crate::sync::waitqueue::page_wait_queue(e.raw() << PAGE_SHIFT)
 }
 
 /// SWAP_HAS_CACHE is set on `e`
@@ -829,7 +829,7 @@ fn user_path(p: UserPtr<u8>) -> KernelResult<alloc::vec::Vec<u8>> {
 /// file or device, is EINVAL, not clamped; so are bad pages on a
 /// regular file and more of them than the header holds)
 fn parse_header(
-    hdr: &[u8; PAGE_SIZE],
+    hdr: &[u8; PAGE_SIZE as usize],
     size: u64,
     regular: bool,
 ) -> Result<(u64, usize), KernelError> {
@@ -856,7 +856,7 @@ fn parse_header(
 }
 
 /// The first `nr` slots of the bad-page list of header page `hdr`
-fn badpages(hdr: &[u8; PAGE_SIZE], nr: usize) -> impl Iterator<Item = u64> + '_ {
+fn badpages(hdr: &[u8; PAGE_SIZE as usize], nr: usize) -> impl Iterator<Item = u64> + '_ {
     let (list, _) =
         hdr[SWAP_BADPAGES_OFFSET..SWAP_MAGIC_OFFSET].as_chunks::<{ size_of::<u32>() }>();
     list.iter()
@@ -868,7 +868,7 @@ fn badpages(hdr: &[u8; PAGE_SIZE], nr: usize) -> impl Iterator<Item = u64> + '_ 
 /// or device inode (Linux read_mapping_folio); `hdr` is a page long
 fn read_header(inode: &Inode, hdr: &mut [u8]) -> Result<(), KernelError> {
     let folio = crate::mm::cache::filemap::read_page(inode, 0)?;
-    assert!(hdr.len() <= PAGE_SIZE);
+    assert!(hdr.len() <= PAGE_SIZE as usize);
     // SAFETY: a page-cache folio our reference keeps allocated; `hdr`
     // is at most a page
     unsafe { crate::mm::alloc::page::copy_from_frame_racy(hdr, folio.phys(), 0) };
@@ -923,7 +923,7 @@ fn generic_swapfile_activate(
     max: u64,
 ) -> Result<(Vec<SwapExtent>, u64), KernelError> {
     let blkbits = inode.blkbits();
-    let blocks_per_page = (PAGE_SIZE >> blkbits) as u64;
+    let blocks_per_page = PAGE_SIZE >> blkbits;
     let last_block = inode.get_size() >> blkbits;
     let mut ext = Vec::new();
     let (mut probe_block, mut page_no) = (0, 0);
@@ -997,17 +997,15 @@ pub fn sys_swapon(path: UserPtr<u8>, swap_flags: i32) -> KernelResult<()> {
         return Err(KernelError::Busy);
     }
     // Read the swap header (Linux read_mapping_folio), off the stack
-    let mut hdr = crate::util::kmem::try_vec(PAGE_SIZE, 0u8)?;
+    let mut hdr = crate::util::kmem::try_vec(PAGE_SIZE as usize, 0u8)?;
     read_header(&inode, &mut hdr)?;
     // No slots past the end of the file or device (Linux
     // read_swap_header: i_size of either)
-    let size = bdev
-        .as_ref()
-        .map_or(inode.get_size() / PAGE_SIZE as u64, |b| {
-            b.nr_sects() / SECTORS_PER_PAGE
-        });
-    let hdr =
-        <&[u8; PAGE_SIZE]>::try_from(hdr.as_slice()).map_err(|_| KernelError::InvalidArgument)?;
+    let size = bdev.as_ref().map_or(inode.get_size() / PAGE_SIZE, |b| {
+        b.nr_sects() / SECTORS_PER_PAGE
+    });
+    let hdr = <&[u8; PAGE_SIZE as usize]>::try_from(hdr.as_slice())
+        .map_err(|_| KernelError::InvalidArgument)?;
     let (mut max, nr_bad) = parse_header(hdr, size, bdev.is_none())?;
     // setup_swap_extents: a file's pages mapped to its disk
     let file_map = match &bdev {
@@ -1188,8 +1186,8 @@ pub fn swap_totals() -> (u64, u64) {
 mod tests {
     use super::*;
 
-    fn hdr(last_page: u32, version: u32) -> [u8; PAGE_SIZE] {
-        let mut h = [0u8; PAGE_SIZE];
+    fn hdr(last_page: u32, version: u32) -> [u8; PAGE_SIZE as usize] {
+        let mut h = [0u8; PAGE_SIZE as usize];
         h[SWAP_MAGIC_OFFSET..SWAP_MAGIC_OFFSET + 10].copy_from_slice(SWAP_MAGIC);
         h[1024..1028].copy_from_slice(&version.to_le_bytes());
         h[1028..1032].copy_from_slice(&last_page.to_le_bytes());
@@ -1213,7 +1211,7 @@ mod tests {
     }
 
     /// `hdr` with the bad-page list `bad`
-    fn with_bad(mut hdr: [u8; PAGE_SIZE], bad: &[u32]) -> [u8; PAGE_SIZE] {
+    fn with_bad(mut hdr: [u8; PAGE_SIZE as usize], bad: &[u32]) -> [u8; PAGE_SIZE as usize] {
         let nr = SWAP_HEADER_INFO_OFFSET + 8;
         hdr[nr..nr + 4].copy_from_slice(&(bad.len() as u32).to_ne_bytes());
         for (i, b) in bad.iter().enumerate() {

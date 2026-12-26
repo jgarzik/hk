@@ -10,6 +10,7 @@
 //! Events (Linux vm_event_states) only count up: a word per CPU, summed
 //! by the reader. /proc/vmstat shows both.
 
+use crate::mm::PAGE_SHIFT;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 /// A counter (Linux enum node_stat_item)
@@ -120,7 +121,10 @@ pub fn proc_vmstat() -> alloc::vec::Vec<u8> {
         ("nr_inactive_file", inact_file),
         ("nr_active_file", act_file),
         ("nr_unevictable", read(Item::Unevictable)),
-        ("nr_slab_unreclaimable", slab::slab_bytes() as u64 / 4096),
+        (
+            "nr_slab_unreclaimable",
+            slab::slab_bytes() as u64 >> PAGE_SHIFT,
+        ),
         ("nr_file_pages", read(Item::FilePages)),
         ("nr_dirty", read(Item::FileDirty)),
         ("nr_shmem", read(Item::Shmem)),

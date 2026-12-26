@@ -55,6 +55,7 @@ use super::{Mm, PAGE_SIZE, VmaMap};
 use crate::arch::{
     CurrentArch, MapError, Pte as ArchPte, UserPteOps, paging, phys_to_virt, virt_to_phys,
 };
+use crate::mm::{PAGE_SHIFT, page_align_down};
 
 /// The page tables of one address space, pinned for `'a`
 ///
@@ -300,7 +301,7 @@ impl<'a> Pte<'a> {
     /// The frame of its PTE table
     #[inline]
     pub fn table(&self) -> u64 {
-        virt_to_phys(core::ptr::from_ref(self.slot).addr() as u64 & !0xfff)
+        virt_to_phys(page_align_down(core::ptr::from_ref(self.slot).addr() as u64))
     }
 
     /// Its PTE table, locked (Linux pte_offset_map_lock). Bind the
@@ -378,9 +379,9 @@ impl Pmd<'_> {
 
     /// The page of the table holding it (deposits: `huge_page`)
     pub(super) fn table_page(&self) -> &'static Page {
-        let table = crate::mm::PhysAddr::new(virt_to_phys(
-            core::ptr::from_ref(self.slot).addr() as u64 & !0xfff,
-        ));
+        let table = crate::mm::PhysAddr::new(virt_to_phys(page_align_down(
+            core::ptr::from_ref(self.slot).addr() as u64,
+        )));
         phys_to_page(table).expect("page table outside RAM")
     }
 
@@ -701,7 +702,7 @@ impl PteTable<'_> {
     /// The entry for `addr`, whose 2MB region this table maps
     #[inline]
     pub fn entry(&self, addr: u64) -> &AtomicU64 {
-        let i = ((addr >> 12) & 511) as usize;
+        let i = ((addr >> PAGE_SHIFT) & 511) as usize;
         // SAFETY: a live table frame (type invariant) through the direct
         // map, `i` < 512 entries; borrowed no longer than `self`
         unsafe { AtomicU64::from_ptr(phys_to_virt(self.table).cast::<u64>().add(i)) }

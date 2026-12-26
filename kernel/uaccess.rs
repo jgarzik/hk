@@ -24,6 +24,7 @@ use crate::util::string::cstr;
 use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
 
+use crate::mm::{PAGE_SIZE, offset_in_page, page_align_down};
 use crate::util::error::KernelError;
 use crate::util::pod::{FromBytes, IntoBytes};
 
@@ -297,7 +298,7 @@ pub fn fault_in_readable(addr: u64, len: usize) -> usize {
         if get_user::<u8>(a).is_err() {
             return (end - a) as usize;
         }
-        a = (a & !0xfff) + 0x1000;
+        a = page_align_down(a) + PAGE_SIZE;
     }
     0
 }
@@ -318,7 +319,7 @@ pub fn fault_in_writeable(addr: u64, len: usize) -> usize {
         if put_user::<u8>(a, 0).is_err() {
             return (end - a) as usize;
         }
-        a = (a & !0xfff) + 0x1000;
+        a = page_align_down(a) + PAGE_SIZE;
     }
     0
 }
@@ -457,12 +458,11 @@ pub fn strncpy_from_user_str(from: u64, max_len: usize) -> UaccessResult<alloc::
 /// `BadAddress` or `Fault` for an invalid or unmapped address, `TooLong`
 /// if no NUL is found within `max_len` bytes.
 pub fn strndup_user_bytes(from: u64, max_len: usize) -> UaccessResult<alloc::vec::Vec<u8>> {
-    const PAGE: u64 = 4096;
     let mut out = alloc::vec::Vec::new();
     let mut ptr = from;
     let mut chunk = [0u8; 256];
     while out.len() < max_len {
-        let to_page_end = (PAGE - (ptr % PAGE)) as usize;
+        let to_page_end = PAGE_SIZE as usize - offset_in_page(ptr);
         let n = chunk.len().min(to_page_end).min(max_len - out.len());
         copy_from_user(&mut chunk[..n], ptr, n)?;
         if let Some(s) = cstr(&chunk[..n]) {

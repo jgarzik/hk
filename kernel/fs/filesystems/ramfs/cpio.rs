@@ -78,7 +78,10 @@ impl Initrd {
     pub fn free(self) {
         if let Image::Loaded { start, end } = self.0 {
             let pages = crate::FRAME_ALLOCATOR.free_reserved(start, end);
-            crate::printkln!("Freeing initrd memory: {}K", pages * 4);
+            crate::printkln!(
+                "Freeing initrd memory: {}K",
+                pages << (crate::mm::PAGE_SHIFT - 10)
+            );
         }
     }
 }

@@ -17,7 +17,8 @@
 
 use super::swiotlb;
 use crate::arch::{CurrentArch, DmaSyncOps, phys_to_virt, virt_to_phys};
-use crate::mm::alloc::frame_alloc::{FRAME_SIZE, FrameAllocator};
+use crate::mm::PAGE_SIZE;
+use crate::mm::alloc::frame_alloc::FrameAllocator;
 use crate::mm::alloc::page_alloc::Gfp;
 
 /// DMA address type - what devices see.
@@ -212,7 +213,7 @@ impl DirectDmaOps {
         };
         loop {
             let first = self.frame_alloc.alloc_contig_phys(n, gfp)?;
-            if self.check_mask(first.as_u64() + (n * FRAME_SIZE) as u64 - 1, mask) {
+            if self.check_mask(first.as_u64() + n as u64 * PAGE_SIZE - 1, mask) {
                 return Some(first);
             }
             self.free_frames(first, n);
@@ -238,11 +239,15 @@ impl DmaOps for DirectDmaOps {
         align: usize,
         gfp: Gfp,
     ) -> Option<DmaCoherent> {
-        if size == 0 || align > FRAME_SIZE {
+        if size == 0 || align > PAGE_SIZE as usize {
             return None;
         }
         let phys = self
-            .alloc_frames(config.coherent_dma_mask, size.div_ceil(FRAME_SIZE), gfp)?
+            .alloc_frames(
+                config.coherent_dma_mask,
+                size.div_ceil(PAGE_SIZE as usize),
+                gfp,
+            )?
             .as_u64();
         let cpu_addr = phys_to_virt(phys);
         // SAFETY: freshly allocated contiguous frames cover `size` writable bytes.
@@ -259,7 +264,7 @@ impl DmaOps for DirectDmaOps {
     fn free_coherent(&self, alloc: DmaCoherent) {
         self.free_frames(
             crate::mm::PhysAddr::new(alloc.dma_addr.0),
-            alloc.size.div_ceil(FRAME_SIZE),
+            alloc.size.div_ceil(PAGE_SIZE as usize),
         );
     }
 
@@ -354,8 +359,9 @@ pub fn dma_init(ops: &'static dyn DmaOps) {
 /// what failed.
 pub fn selftest() -> Option<&'static str> {
     const MASK: u64 = dma_mask::DMA_BIT_MASK_32;
-    for size in [FRAME_SIZE, 5 * FRAME_SIZE] {
-        let Some((va, addr)) = dma_alloc_coherent_raw(MASK, size, FRAME_SIZE, Gfp::KERNEL) else {
+    for size in [PAGE_SIZE as usize, 5 * PAGE_SIZE as usize] {
+        let Some((va, addr)) = dma_alloc_coherent_raw(MASK, size, PAGE_SIZE as usize, Gfp::KERNEL)
+        else {
             return Some("dma32_coherent_alloc");
         };
         // SAFETY: just allocated with this size, and nobody else has it
@@ -372,7 +378,7 @@ pub fn selftest() -> Option<&'static str> {
 /// that addresses `mask`, play the device, and find what it wrote.
 fn streaming_selftest(frame: u64, mask: u64) -> Result<(), &'static str> {
     const LEN: usize = 3000;
-    let reachable = frame + FRAME_SIZE as u64 - 1 <= mask;
+    let reachable = frame + PAGE_SIZE - 1 <= mask;
     if !reachable && !swiotlb::active() {
         return Ok(());
     }
@@ -380,7 +386,7 @@ fn streaming_selftest(frame: u64, mask: u64) -> Result<(), &'static str> {
     let dir = DmaDirection::Bidirectional;
     // SAFETY: the frame is the caller's, and so ours until it is unmapped
     let addr = unsafe {
-        buf.write_bytes(0x5a, FRAME_SIZE);
+        buf.write_bytes(0x5a, PAGE_SIZE as usize);
         dma_map_single_raw(mask, buf.add(100), LEN, dir)
     }
     .ok_or("dma32_map")?;

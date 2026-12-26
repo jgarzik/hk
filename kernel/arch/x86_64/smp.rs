@@ -11,6 +11,7 @@ use super::lapic::LocalApic;
 use super::paging::phys_to_virt;
 use super::percpu;
 use crate::arch::HwCpuId;
+use crate::mm::PAGE_SIZE;
 use crate::printkln;
 use crate::util::cpumask::NR_CPUS;
 
@@ -23,9 +24,6 @@ const SIPI_VECTOR: u8 = (TRAMPOLINE_ADDR / 0x1000) as u8;
 
 /// Stack size for each AP (16KB)
 const AP_STACK_SIZE: usize = 16 * 1024;
-
-/// Page size
-const PAGE_SIZE: usize = 4096;
 
 // External symbols from trampoline.S (linked via linker script)
 unsafe extern "C" {
@@ -150,8 +148,8 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
 /// Allocate a zeroed stack for an AP (physically contiguous, used through
 /// the direct map).
 fn allocate_ap_stack() -> Option<crate::mm::alloc::page::OwnedFrame> {
-    const AP_STACK_ORDER: u32 = (AP_STACK_SIZE / PAGE_SIZE).trailing_zeros();
-    const { assert!(AP_STACK_SIZE == PAGE_SIZE << AP_STACK_ORDER) };
+    const AP_STACK_ORDER: u32 = (AP_STACK_SIZE / PAGE_SIZE as usize).trailing_zeros();
+    const { assert!(AP_STACK_SIZE == (PAGE_SIZE as usize) << AP_STACK_ORDER) };
     let mut frame = crate::FRAME_ALLOCATOR
         .alloc_order(AP_STACK_ORDER, crate::mm::alloc::page_alloc::Gfp::KERNEL)?;
     frame.clear();

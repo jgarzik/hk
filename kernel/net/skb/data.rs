@@ -927,7 +927,7 @@ impl SkbData {
 /// fragmentation, which cannot be had at will.
 pub fn selftest() -> bool {
     use crate::mm::alloc::{page_alloc::MAX_ORDER, vmalloc};
-    const BIG: usize = (4096 << MAX_ORDER) + 1;
+    const BIG: usize = ((crate::mm::PAGE_SIZE as usize) << MAX_ORDER) + 1;
     let k = Gfp::KERNEL;
     let mapped = |d: &SkbData| vmalloc::contains(d.head.bytes().as_ptr() as u64);
     let fallback = crate::util::kmem::try_vec(BIG, 0u8).is_ok_and(|v| {

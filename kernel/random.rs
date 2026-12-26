@@ -249,7 +249,7 @@ pub fn stream(len: usize, mut out: impl FnMut(usize, &[u8]) -> bool) -> usize {
     let mut done = 0;
     let mut ctr = 1u32;
     while done < len {
-        if done > 0 && done % 4096 == 0 {
+        if done > 0 && done % crate::mm::PAGE_SIZE as usize == 0 {
             if crate::sync::waitqueue::signal_pending() {
                 break;
             }

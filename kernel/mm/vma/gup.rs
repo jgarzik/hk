@@ -24,11 +24,11 @@
 //! stays allocated until its last unpin.
 
 use super::fault::{Access, handle_mm_fault, unshare_for_write};
-use super::{PAGE_SIZE, Prot, Vma};
+use super::{Prot, Vma};
 use crate::FRAME_ALLOCATOR;
 use crate::arch::paging;
 use crate::mm::pgtable::PgTables;
-use crate::mm::{Mm, VmaMap};
+use crate::mm::{Mm, PAGE_SIZE, VmaMap, offset_in_page, page_align_down};
 use crate::util::error::KernelError;
 use crate::util::seg::trim_tail;
 use crate::util::smallvec::SmallVec;
@@ -47,7 +47,7 @@ pub const FOLL_LONGTERM: u32 = 1 << 1;
 /// folio_maybe_dma_pinned): it holds at least one pin's references; a
 /// page with that many ordinary ones is a false positive
 pub fn maybe_dma_pinned(phys: u64) -> bool {
-    FRAME_ALLOCATOR.refcount(phys & !(PAGE_SIZE - 1)) >= GUP_PIN_COUNTING_BIAS
+    FRAME_ALLOCATOR.refcount(page_align_down(phys)) >= GUP_PIN_COUNTING_BIAS
 }
 
 /// Drop one pin of the page at `phys` (Linux unpin_user_page); the last
@@ -327,7 +327,7 @@ pub fn user_page_phys(addr: u64) -> Result<u64, KernelError> {
     let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::BadAddress)?;
-    let page = addr & !(PAGE_SIZE - 1);
+    let page = page_align_down(addr);
     loop {
         {
             let map = mm.mmap_read();
@@ -455,7 +455,7 @@ fn pin_locked(
         let Some(a) = addr.checked_add(done as u64) else {
             return Step::Done(partial(done, KernelError::BadAddress));
         };
-        let page = a & !(PAGE_SIZE - 1);
+        let page = page_align_down(a);
         let v = match vma.filter(|v| v.contains(page)) {
             Some(v) => v,
             None => match pin_vma(map, page, flags) {
@@ -482,7 +482,7 @@ fn pin_locked(
             }
             Err(e) => return Step::Done(partial(done, e)),
         };
-        let off = (a & (PAGE_SIZE - 1)) as usize;
+        let off = offset_in_page(a);
         let n = (len - done).min(PAGE_SIZE as usize - off);
         let seg = PageSeg {
             phys,

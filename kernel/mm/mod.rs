@@ -28,11 +28,13 @@ use crate::sync::Spinlock;
 use crate::sync::{RwSem, RwSemReadGuard, RwSemWriteGuard};
 use crate::util::error::{KernelError, KernelResult};
 
-pub use addr::{Pfn, PhysAddr};
+pub use addr::{
+    PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, Pfn, PhysAddr, offset_in_page, page_align, page_align_down,
+};
 pub use reclaim::swap::swap_entry::SwapEntry;
 pub use reclaim::swap::swapfile::{sys_swapoff, sys_swapon};
 
-pub use vma::{PAGE_SIZE, Prot, VmFlags, Vma};
+pub use vma::{Prot, VmFlags, Vma};
 
 // User address space layout (doc/MEMORY.md): image at its link address
 // (PIE at ELF_ET_DYN_BASE), brk after it, mmap top-down from below the
@@ -91,7 +93,7 @@ pub fn mmap_base() -> u64 {
         rlim
     };
     let gap = rlim.saturating_add(STACK_GUARD_GAP).clamp(MIN_GAP, MAX_GAP);
-    (STACK_TOP - gap) & !0xFFF
+    page_align_down(STACK_TOP - gap)
 }
 
 /// vm.max_map_count: most VMAs an address space may have (Linux
@@ -870,7 +872,7 @@ impl VmaMap {
     /// pgoff)` on `Vma.core`, and puts the same node back under the new
     /// key, so the key invariant is preserved and nothing is allocated.
     pub fn expand_downwards(&mut self, vma_start: u64, address: u64) -> KernelResult<()> {
-        let address = address & !0xFFF; // Page align down
+        let address = page_align_down(address);
 
         let vma = self.vmas.get(&vma_start).ok_or(KernelError::BadAddress)?;
         let core = vma.core();
@@ -895,7 +897,7 @@ impl VmaMap {
             return Err(KernelError::BadAddress);
         }
 
-        let grow_pages = (core.start - address) >> 12;
+        let grow_pages = (core.start - address) >> PAGE_SHIFT;
 
         // Its pages keep their index (Linux expand_downwards lowers
         // vm_pgoff): a VMA moved up by mremap keeps a small pgoff and
@@ -947,7 +949,7 @@ impl VmaMap {
         let locked = vma.is_locked();
         vma.set_end_locked(new_end);
 
-        let grow_pages = (new_end - old_end) >> 12;
+        let grow_pages = (new_end - old_end) >> PAGE_SHIFT;
         self.total_vm = self.total_vm.saturating_add(grow_pages);
         if locked {
             self.locked_vm = self.locked_vm.saturating_add(grow_pages);
@@ -961,7 +963,7 @@ impl VmaMap {
     pub fn remove_vma(&mut self, start: u64) -> Option<Arc<Vma>> {
         let (_, vma) = self.vmas.remove_node(&start)?.into_key_value();
         self.unlink(&vma);
-        let pages = vma.size() >> 12;
+        let pages = vma.size() >> PAGE_SHIFT;
         self.total_vm = self.total_vm.saturating_sub(pages);
         if vma.is_locked() {
             self.locked_vm = self.locked_vm.saturating_sub(pages);
@@ -1519,7 +1521,7 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
                         parent,
                         v_start,
                         v_end,
-                        pgtable::tlb::PAGE_SHIFT,
+                        crate::mm::PAGE_SHIFT,
                         false,
                     );
                 }

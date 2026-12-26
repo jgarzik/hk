@@ -34,8 +34,8 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::pgdat::{NR_ZONES, ZoneType};
-use crate::mm::PhysAddr;
 use crate::mm::alloc::page::{Page, PageFlags, frame_virt_ptr};
+use crate::mm::{PAGE_SHIFT, PhysAddr};
 use crate::sync::IrqSpinlock;
 
 /// Largest block order (2^10 pages = 4MB, Linux MAX_PAGE_ORDER)
@@ -548,7 +548,9 @@ impl Zone {
         if gfp.contains(Gfp::ZERO) {
             let len = 4096usize << order;
             // SAFETY: the block is ours, reached through the direct map
-            unsafe { core::ptr::write_bytes(frame_virt_ptr(PhysAddr::new(pfn << 12)), 0, len) };
+            unsafe {
+                core::ptr::write_bytes(frame_virt_ptr(PhysAddr::new(pfn << PAGE_SHIFT)), 0, len)
+            };
         }
     }
 

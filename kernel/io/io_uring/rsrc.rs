@@ -13,6 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::fs::iov::IoVec;
+use crate::mm::PAGE_SIZE;
 use crate::mm::vma::gup::{FOLL_LONGTERM, FOLL_WRITE, PinnedPages, PinnedSlice, pin_user};
 use crate::task::{Ucount, UcountsRef};
 use crate::util::error::{KernelError, KernelResult};
@@ -21,7 +22,6 @@ use crate::util::error::{KernelError, KernelResult};
 pub const IORING_MAX_REG_BUFFERS: usize = 1 << 14;
 /// Largest registered buffer (Linux SZ_1G)
 const MAX_BUF: u64 = 1 << 30;
-const PAGE: u64 = 4096;
 
 /// The user a ring charges its locked memory to, a counted reference:
 /// none with CAP_IPC_LOCK (Linux ctx->user = get_uid(current_user()),
@@ -34,7 +34,7 @@ pub fn acct_user() -> Option<UcountsRef> {
 /// RLIMIT_MEMLOCK
 pub fn account(user: Option<&UcountsRef>, pages: u64) -> KernelResult<()> {
     let Some(u) = user else { return Ok(()) };
-    let lim = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_MEMLOCK) / PAGE;
+    let lim = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_MEMLOCK) / PAGE_SIZE;
     if u.inc_max(Ucount::LockedVm, pages, lim) {
         Ok(())
     } else {
@@ -85,7 +85,7 @@ impl RegBuf {
         // Pinned writable and long-term, as Linux io_pin_pages
         // (FOLL_WRITE | FOLL_LONGTERM): reads land in it, and a mapping
         // that tracks dirtying is refused
-        let n = (base % PAGE + len).div_ceil(PAGE) as usize;
+        let n = (base % PAGE_SIZE + len).div_ceil(PAGE_SIZE) as usize;
         let mut pins = PinnedPages::new(n)?;
         // At most 1 GiB: lossless
         let got = pin_user(&mut pins, base, len as usize, FOLL_WRITE | FOLL_LONGTERM, n)

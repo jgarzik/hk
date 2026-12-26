@@ -22,7 +22,7 @@ use crate::util::error::KernelError;
 
 /// Accounting quantum (Linux PAGE_SIZE: sk_forward_alloc is charged in
 /// whole pages)
-pub const QUANTUM: usize = 4096;
+pub const QUANTUM: usize = crate::mm::PAGE_SIZE as usize;
 
 /// Quanta held by all connections, less what the CPUs' reserves hold
 /// (Linux tcp_memory_allocated)

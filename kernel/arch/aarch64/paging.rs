@@ -17,9 +17,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::{PageFlags, Pte, UserPteOps};
 
 use super::Aarch64Arch;
+use crate::mm::PAGE_SIZE;
 
-/// Page size (4KB)
-pub const PAGE_SIZE: u64 = 4096;
+/// The base page's size is 1 << this: 4 KiB (Linux PAGE_SHIFT, 4K
+/// granule)
+pub const PAGE_SHIFT: u32 = 12;
 
 /// Number of entries per page table (512)
 const ENTRIES_PER_TABLE: usize = 512;

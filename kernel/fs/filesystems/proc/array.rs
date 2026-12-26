@@ -22,8 +22,8 @@ use core::fmt::Write;
 
 use crate::fs::KernelError;
 use crate::fs::iov_iter::IovDest;
-use crate::mm::cache::filemap::PAGE_SIZE;
 use crate::mm::{Mm, MmLayout, VmaMap};
+use crate::mm::{PAGE_SHIFT, PAGE_SIZE, page_align_down};
 use crate::ns::PidNamespace;
 use crate::task::tasklist::{TASKLIST, TaskRef};
 use crate::task::{Cred, ExitState, Pid, Task, TaskKind};
@@ -259,7 +259,6 @@ struct VmStat {
 /// image's text, start_code..end_code, and the rest), and the pages
 /// mapped and swapped
 fn vm_stat(mm: &Mm, m: &VmaMap) -> VmStat {
-    const PAGE: u64 = 4096;
     let mut v = VmStat {
         locked: m.locked_vm(),
         start_brk: m.get_start_brk(),
@@ -269,7 +268,7 @@ fn vm_stat(mm: &Mm, m: &VmaMap) -> VmStat {
     let mut exec = 0;
     for vma in m.iter() {
         let (vs, ve) = vma.range();
-        let pages = (ve - vs) / PAGE;
+        let pages = (ve - vs) / PAGE_SIZE;
         let t = crate::mm::pgtable::PgTables::new(mm, m);
         let (rss, swap) = crate::mm::vma::memory::count_ptes(t, vs, ve);
         v.total += pages;
@@ -284,8 +283,8 @@ fn vm_stat(mm: &Mm, m: &VmaMap) -> VmStat {
             exec += pages;
         }
     }
-    let code = v.lay.end_code.next_multiple_of(PAGE) - (v.lay.start_code & !(PAGE - 1));
-    v.text = (code / PAGE).min(exec);
+    let code = v.lay.end_code.next_multiple_of(PAGE_SIZE) - page_align_down(v.lay.start_code);
+    v.text = (code / PAGE_SIZE).min(exec);
     v.lib = exec - v.text;
     v
 }
@@ -408,7 +407,7 @@ fn status_sig(o: &mut TextBuf, s: &Snap) {
 
 /// A `key:\t` line of `pages` in kB (Linux task_mem's SEQ_PUT_DEC)
 fn kb_line(o: &mut TextBuf, key: &str, pages: u64) {
-    let _ = writeln!(o, "{key}:\t{:>8} kB", pages * 4);
+    let _ = writeln!(o, "{key}:\t{:>8} kB", pages << (PAGE_SHIFT - 10));
 }
 
 /// A `key:\t` line of a 64-bit set in hex (Linux render_sigset_t,
@@ -464,7 +463,7 @@ fn fmt_stat(
         ticks(s.cstime)
     );
     let _ = write!(o, "{} {} {} 0 {} ", prio, s.nice, s.threads, ticks(s.start));
-    let (vsize, rss) = v.map_or((0, 0), |v| (v.total * 4096, v.rss));
+    let (vsize, rss) = v.map_or((0, 0), |v| (v.total * PAGE_SIZE, v.rss));
     let _ = write!(o, "{vsize} {rss} {rlim} ");
     let code = |x: u64| if permitted { x } else { 1 };
     let (sc, ec, ss) = match v {
@@ -551,10 +550,10 @@ pub fn read_cmdline(t: &TaskRef, to: &mut IovDest<'_>, pos: u64) -> Result<usize
         return read_proctitle(&mm, a.arg_start, to, pos);
     }
     let n = window(a.arg_start, a.arg_end, pos, to);
-    let mut page = crate::util::kmem::try_vec(n.min(PAGE_SIZE), 0u8)?;
+    let mut page = crate::util::kmem::try_vec(n.min(PAGE_SIZE as usize), 0u8)?;
     let mut done = 0;
     while done < n {
-        let want = (n - done).min(PAGE_SIZE);
+        let want = (n - done).min(PAGE_SIZE as usize);
         let got = read_remote(&mm, a.arg_start + pos + done as u64, &mut page[..want]);
         if got == 0 {
             break;
@@ -577,10 +576,10 @@ fn read_proctitle(
     to: &mut IovDest<'_>,
     pos: u64,
 ) -> Result<usize, KernelError> {
-    if pos >= PAGE_SIZE as u64 {
+    if pos >= PAGE_SIZE {
         return Ok(0);
     }
-    let mut page = crate::util::kmem::try_vec(PAGE_SIZE, 0u8)?;
+    let mut page = crate::util::kmem::try_vec(PAGE_SIZE as usize, 0u8)?;
     let got = read_remote(mm, arg_start, &mut page);
     let len = cstr(&page[..got]).map_or(got, |s| s.len() + 1);
     let pos = pos as usize;
@@ -601,10 +600,10 @@ pub fn read_environ(mm: &Mm, to: &mut IovDest<'_>, pos: &mut u64) -> Result<usiz
     if a.env_end == 0 {
         return Ok(0);
     }
-    let mut page = crate::util::kmem::try_vec(PAGE_SIZE.min(to.len()), 0u8)?;
+    let mut page = crate::util::kmem::try_vec((PAGE_SIZE as usize).min(to.len()), 0u8)?;
     let mut done = 0;
     loop {
-        let want = window(a.env_start, a.env_end, *pos, to).min(PAGE_SIZE);
+        let want = window(a.env_start, a.env_end, *pos, to).min(PAGE_SIZE as usize);
         if want == 0 {
             return Ok(done);
         }

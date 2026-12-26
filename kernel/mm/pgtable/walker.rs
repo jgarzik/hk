@@ -12,12 +12,10 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::{CurrentArch, Leaf, Pte, UserPteOps};
+use crate::mm::{PAGE_MASK, PAGE_SHIFT, PAGE_SIZE};
 
 /// Entries in one 4KB page-table level (512 x 8 bytes).
 const ENTRIES_PER_TABLE: usize = 512;
-
-/// 4KB page size.
-const PAGE_SIZE: u64 = 4096;
 
 /// 2MB huge-page offset mask.
 const HUGE_PAGE_MASK: u64 = (2 << 20) - 1;
@@ -100,7 +98,7 @@ pub(crate) unsafe fn pte_ptr<A: UserPteOps>(root: u64, va: u64) -> Option<*mut u
     let pmd = unsafe { pmd_ptr::<A>(root, va) }?;
     // SAFETY: an entry of a table under `root` mapping `va`, kept.
     let pt = A::table_of(unsafe { load(pmd) })?;
-    Some(slot::<A>(pt, va >> 12))
+    Some(slot::<A>(pt, va >> PAGE_SHIFT))
 }
 
 /// Why [`pmd_alloc`] or [`pte_alloc`] has no entry for an address. The
@@ -182,7 +180,7 @@ pub(crate) unsafe fn pte_alloc<A: UserPteOps>(
     let pmd = unsafe { pmd_alloc::<A>(root, va, install) }?;
     // SAFETY: the 2MB-level entry of `va` under `root`, kept; `install` as required.
     let pt = unsafe { next_alloc::<A>(pmd, install) }?;
-    Ok(slot::<A>(pt, va >> 12))
+    Ok(slot::<A>(pt, va >> PAGE_SHIFT))
 }
 
 /// Physical address `va` maps to in the user tables rooted at `root` (a 4KB
@@ -201,8 +199,8 @@ pub(crate) unsafe fn translate<A: UserPteOps>(root: u64, va: u64) -> Option<u64>
     }
     let pt = A::table_of(e)?;
     // SAFETY: the 4KB entry of `va`, in a table kept like the others.
-    let leaf = unsafe { load(slot::<A>(pt, va >> 12)) };
-    A::is_hw_present(leaf).then(|| A::pte_addr(leaf) | (va & (PAGE_SIZE - 1)))
+    let leaf = unsafe { load(slot::<A>(pt, va >> PAGE_SHIFT)) };
+    A::is_hw_present(leaf).then(|| A::pte_addr(leaf) | (va & !PAGE_MASK))
 }
 
 /// Fill the PTE table `pt` with the 512 4KB entries equivalent to the 2MB

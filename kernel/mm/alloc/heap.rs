@@ -18,6 +18,7 @@
 //! a device must come from the DMA API (`hw::dma` asserts), or from
 //! [`kzalloc`], which has no fallback (skb heads and fragments).
 
+use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::IrqSpinlock;
 use ::core::alloc::{GlobalAlloc, Layout};
@@ -274,7 +275,7 @@ impl KernelAlloc {
 }
 
 /// Largest block the slab serves (its biggest page order)
-const SLAB_MAX: usize = 4096 << crate::mm::alloc::page_alloc::MAX_ORDER;
+const SLAB_MAX: usize = (PAGE_SIZE as usize) << crate::mm::alloc::page_alloc::MAX_ORDER;
 
 /// kvmalloc: the slab, else vmalloc for a block it cannot serve (Linux
 /// kvmalloc_node). `gfp` is `Gfp::NOFAIL` for an allocation with no
@@ -285,7 +286,7 @@ const SLAB_MAX: usize = 4096 << crate::mm::alloc::page_alloc::MAX_ORDER;
 /// and no __GFP_NOFAIL); vmalloc's single pages then get `gfp`.
 fn kvmalloc(layout: Layout, gfp: Gfp) -> *mut u8 {
     let (size, align) = (layout.size(), layout.align());
-    let fallback = size > 4096 && align <= 4096;
+    let fallback = size > PAGE_SIZE as usize && align <= PAGE_SIZE as usize;
     if size <= SLAB_MAX {
         let gfp = if fallback {
             Gfp::NORETRY | Gfp::NOWARN
@@ -398,7 +399,7 @@ unsafe impl GlobalAlloc for KernelAlloc {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
         if crate::mm::alloc::vmalloc::contains(ptr as u64) {
             // Same pages: in place
-            if layout.size().div_ceil(4096) == new.div_ceil(4096) {
+            if layout.size().div_ceil(PAGE_SIZE as usize) == new.div_ceil(PAGE_SIZE as usize) {
                 return ptr;
             }
         } else if !in_arena(ptr) && crate::mm::alloc::slab::fits(layout.size(), new, layout.align())

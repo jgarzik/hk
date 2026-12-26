@@ -196,7 +196,7 @@ impl SuperOps for TracefsSops {
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
         Ok(StatFs {
             f_type: TRACEFS_MAGIC,
-            f_bsize: 4096,
+            f_bsize: crate::mm::PAGE_SIZE,
             f_namelen: 255,
             ..StatFs::default()
         })

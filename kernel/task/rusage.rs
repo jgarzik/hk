@@ -206,8 +206,8 @@ pub fn sys_sysinfo(info_ptr: UserPtr<SysInfo>) -> KernelResult<()> {
             .map(|a| a << (16 - crate::task::sched::loadavg::FSHIFT)),
         totalram: mem_stats.total_bytes,
         freeram: mem_stats.free_bytes,
-        totalswap: swap_total * 4096,
-        freeswap: swap_free * 4096,
+        totalswap: swap_total * crate::mm::PAGE_SIZE,
+        freeswap: swap_free * crate::mm::PAGE_SIZE,
         procs,
         mem_unit: 1, // All sizes in bytes
         ..FromBytes::zeroed()

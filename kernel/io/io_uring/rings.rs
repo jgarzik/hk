@@ -63,7 +63,7 @@ impl RingMem {
         match self {
             Self::Shared(r) => r.pages(),
             #[cfg(test)]
-            Self::Host(b) => (b.len() * 4).div_ceil(4096),
+            Self::Host(b) => (b.len() * 4).div_ceil(crate::mm::PAGE_SIZE as usize),
         }
     }
 

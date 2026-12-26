@@ -604,7 +604,7 @@ pub fn sys_clone3(uargs: UserPtr<CloneArgs>, size: u64) -> KernelResult<i64> {
     use crate::uaccess::copy_struct_from_user;
 
     // Linux clone3: more than a page is E2BIG, less than VER0 EINVAL
-    if size > 4096 {
+    if size > crate::mm::PAGE_SIZE {
         return Err(KernelError::ArgListTooLong);
     }
     if size < CLONE_ARGS_SIZE_VER0 as u64 {

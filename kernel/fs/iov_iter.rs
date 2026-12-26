@@ -498,7 +498,7 @@ impl<'a> IovDest<'a> {
     /// stopped it before the first byte
     pub fn zero(&mut self, n: usize) -> Result<usize, KernelError> {
         // One user copy per page (Linux iov_iter_zero uses clear_user)
-        static Z: [u8; 4096] = [0; 4096];
+        static Z: [u8; crate::mm::PAGE_SIZE as usize] = [0; crate::mm::PAGE_SIZE as usize];
         let mut done = 0;
         while done < n {
             let k = (n - done).min(Z.len());

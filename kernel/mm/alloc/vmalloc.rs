@@ -34,10 +34,10 @@
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::arch::paging::{VMALLOC_AREA, VMALLOC_AREA_SIZE};
+use crate::mm::PAGE_SIZE;
 use crate::sync::Spinlock;
 use crate::util::bitmap;
 
-const PAGE_SIZE: u64 = 4096;
 /// Pages in the area
 const PAGES: usize = (VMALLOC_AREA_SIZE / PAGE_SIZE) as usize;
 const WORDS: usize = PAGES / 64;

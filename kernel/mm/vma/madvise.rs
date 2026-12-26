@@ -17,9 +17,9 @@ use super::uapi::{
     MADV_HUGEPAGE, MADV_KEEPONFORK, MADV_NOHUGEPAGE, MADV_NORMAL, MADV_PAGEOUT, MADV_RANDOM,
     MADV_REMOVE, MADV_SEQUENTIAL, MADV_WILLNEED, MADV_WIPEONFORK,
 };
-use super::{PAGE_SIZE, VmFlags, Vma};
+use super::{VmFlags, Vma};
 use crate::mm::pgtable::PgTables;
-use crate::mm::{Mm, VmaMap};
+use crate::mm::{Mm, VmaMap, offset_in_page, page_align};
 use crate::sync::{RwSemReadGuard, RwSemWriteGuard};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -115,10 +115,10 @@ fn valid(advice: i32) -> bool {
 /// unaligned start or a length that wraps when rounded up to pages;
 /// None for an empty range
 fn check_range(start: u64, len: u64) -> Result<Option<u64>, KernelError> {
-    if start & (PAGE_SIZE - 1) != 0 {
+    if offset_in_page(start) != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let len_pages = len.wrapping_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let len_pages = page_align(len);
     if len != 0 && len_pages == 0 {
         return Err(KernelError::InvalidArgument);
     }

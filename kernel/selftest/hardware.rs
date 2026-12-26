@@ -1,3 +1,5 @@
+use crate::mm::PAGE_SIZE;
+
 /// Verify write-combining attribute tables (x86 IA32_PAT / arm64 MAIR_EL1),
 /// `ioremap_wc` mapping/unmapping, and bulk `IoMem` copies on real hardware.
 pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
@@ -11,25 +13,25 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
     // before establishing a WC / Normal-NC alias (arm64 cache coherency).
     <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_map(
         direct_va,
-        4096,
+        PAGE_SIZE as usize,
         crate::hw::dma::DmaDirection::Bidirectional,
     );
     // SAFETY: `frame` is freshly allocated, cache-cleaned, and exclusively
     // owned by this test; it is not accessed through the direct map while the
     // WC mapping exists.
-    let Ok(ptr) = (unsafe { crate::mm::pgtable::ioremap::ioremap_wc(frame.phys_u64(), 4096) })
+    let Ok(ptr) = (unsafe { crate::mm::pgtable::ioremap::ioremap_wc(frame.phys_u64(), PAGE_SIZE) })
     else {
         <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
             direct_va,
-            4096,
+            PAGE_SIZE as usize,
             crate::hw::dma::DmaDirection::Bidirectional,
         );
         return Err(("ioremap_wc_map", 0));
     };
     let r = (|| {
         let base = core::ptr::NonNull::new(ptr).ok_or(("ioremap_wc_null", 0))?;
-        // SAFETY: `ptr` maps 4096 bytes of `frame`, unmapped below after `io` drops.
-        let io = unsafe { crate::hw::mmio::IoMem::new(base, 4096) };
+        // SAFETY: `ptr` maps the page `frame`, unmapped below after `io` drops.
+        let io = unsafe { crate::hw::mmio::IoMem::new(base, PAGE_SIZE as usize) };
         let src: [u8; 31] = core::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(5));
         io.copy_to(5, &src);
         let mut got = [0u8; 31];
@@ -54,12 +56,12 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
         }
         Ok(())
     })();
-    // SAFETY: `ptr` was returned by `ioremap_wc(frame, 4096)` and `io` is gone.
-    unsafe { crate::mm::pgtable::ioremap::iounmap(ptr, 4096) };
+    // SAFETY: `ptr` was returned by `ioremap_wc(frame, PAGE_SIZE)` and `io` is gone.
+    unsafe { crate::mm::pgtable::ioremap::iounmap(ptr, PAGE_SIZE) };
     // Invalidate direct-map cache lines before returning `frame` to WB pool.
     <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
         direct_va,
-        4096,
+        PAGE_SIZE as usize,
         crate::hw::dma::DmaDirection::Bidirectional,
     );
     drop(frame);

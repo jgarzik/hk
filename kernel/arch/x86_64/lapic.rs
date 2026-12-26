@@ -23,6 +23,7 @@
 //! CPU's id does not fit xAPIC (a panic, as in Linux) or firmware
 //! locked the mode (it then stays).
 
+use crate::mm::PAGE_SIZE;
 use ::core::sync::atomic::{AtomicU32, Ordering};
 
 // LAPIC register offsets (from base address)
@@ -109,7 +110,7 @@ impl LocalApic {
                 Regs::Msr
             } else {
                 // SAFETY: the caller's mapped LAPIC page (4KB of registers)
-                Regs::Mmio(unsafe { IoMem::new(p, 4096) })
+                Regs::Mmio(unsafe { IoMem::new(p, PAGE_SIZE as usize) })
             }
         });
         Self { regs }

@@ -538,7 +538,7 @@ impl Aops for ModAops {
                 core::ptr::from_ref(inode).cast::<HkInode>(),
                 index,
                 page.virt_mut_ptr(),
-                1 << crate::mm::alloc::page::PAGE_SHIFT,
+                1 << crate::mm::PAGE_SHIFT,
             );
             if rc > 0 {
                 filemap::set_uptodate(pa.as_u64());

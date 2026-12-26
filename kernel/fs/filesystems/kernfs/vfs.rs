@@ -36,7 +36,7 @@ use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::SeqFile;
 use crate::fs::superblock::SuperBlock;
 use crate::io::poll::{DEFAULT_POLLMASK, POLLERR, POLLPRI, PollTable};
-use crate::mm::cache::filemap::PAGE_SIZE;
+use crate::mm::PAGE_SIZE;
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::try_vec;
@@ -460,7 +460,7 @@ fn bin_io(
 /// read into a kernel buffer under an active reference, copied out
 /// after it
 fn bin_read(kn: &KNode, to: &mut IovDest<'_>, off: u64) -> Result<usize, KernelError> {
-    let mut buf = try_vec(to.len().min(PAGE_SIZE), 0u8)?;
+    let mut buf = try_vec(to.len().min(PAGE_SIZE as usize), 0u8)?;
     let n = bin_io(kn, off, buf.len(), |b, n| b.read(off, &mut buf[..n]))?;
     to.copy_to(&buf[..n])
 }
@@ -468,7 +468,7 @@ fn bin_read(kn: &KNode, to: &mut IovDest<'_>, off: u64) -> Result<usize, KernelE
 /// Linux kernfs_fop_write_iter of a binary attribute: at most a page,
 /// copied in before the active reference is taken, clipped inside `_act`
 fn bin_write(kn: &KNode, from: &mut IovSource<'_>, off: u64) -> Result<usize, KernelError> {
-    let mut buf = try_vec(from.len().min(PAGE_SIZE), 0u8)?;
+    let mut buf = try_vec(from.len().min(PAGE_SIZE as usize), 0u8)?;
     // Whole or EFAULT (Linux kernfs_fop_write_iter)
     from.copy_from_full(&mut buf)?;
     bin_io(kn, off, buf.len(), |b, n| b.write(off, &buf[..n]))

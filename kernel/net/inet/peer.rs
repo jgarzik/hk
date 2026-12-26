@@ -178,7 +178,7 @@ impl Default for InetPeerBase {
 fn threshold() -> usize {
     let pages = crate::FRAME_ALLOCATOR.buffer_pages();
     // 64-byte cache-aligned entries in 1% of the memory
-    (pages * 4096 / (100 * 64)).clamp(4096, 65536 + 128)
+    (pages * crate::mm::PAGE_SIZE as usize / (100 * 64)).clamp(4096, 65536 + 128)
 }
 
 /// Linux inet_peer_gc's time to live with `total` entries, in its

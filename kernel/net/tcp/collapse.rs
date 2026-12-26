@@ -20,11 +20,11 @@ use crate::net::skb::{SkBuff, SkbHead};
 
 /// Bytes of one collapsed skb (Linux SKB_MAX_ORDER(0, 0): a page less
 /// the shared info)
-const COLLAPSE_MAX: usize = 4096 - 320;
+const COLLAPSE_MAX: usize = crate::mm::PAGE_SIZE as usize - 320;
 
 /// Linux SKB_WITH_OVERHEAD(PAGE_SIZE): a range at least this long is
 /// collapsed even when it is one skb
-const PAGE_WITH_OVERHEAD: u32 = 4096 - 320;
+const PAGE_WITH_OVERHEAD: u32 = crate::mm::PAGE_SIZE as u32 - 320;
 
 type Queue = SkbHead<Box<SkBuff>>;
 

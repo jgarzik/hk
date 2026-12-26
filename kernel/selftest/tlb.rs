@@ -72,7 +72,8 @@ fn canary_run(f1: u64, f2: u64, cpu: u32) -> Result<(u64, u64), (&'static str, u
     use crate::mm::pgtable::ioremap::{ioremap, iounmap, retarget};
     // SAFETY: a frame this test owns and does not touch through the
     // direct map while the uncached alias exists (lockdep self-test)
-    let va = unsafe { ioremap(f1, 4096) }.map_err(|_| ("tlb_canary_ioremap", 0))? as u64;
+    let va =
+        unsafe { ioremap(f1, crate::mm::PAGE_SIZE) }.map_err(|_| ("tlb_canary_ioremap", 0))? as u64;
     CANARY_VA.store(va, Ordering::Release);
     CANARY_PHASE.store(0, Ordering::Release);
     let r = (|| {
@@ -95,6 +96,6 @@ fn canary_run(f1: u64, f2: u64, cpu: u32) -> Result<(u64, u64), (&'static str, u
     })();
     // SAFETY: this test's mapping, no longer used (the remote reader
     // is done or gave up)
-    unsafe { iounmap(va as *mut u8, 4096) };
+    unsafe { iounmap(va as *mut u8, crate::mm::PAGE_SIZE) };
     r
 }

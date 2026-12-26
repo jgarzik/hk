@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::mm::addr::{Pfn, PhysAddr};
 use crate::mm::vma::anon_vma::AnonVma;
+use crate::mm::{PAGE_MASK, PAGE_SHIFT, PAGE_SIZE};
 use crate::sync::rcu::RcuHead;
 
 // Page flags (typed bitflags stored atomically for lock-free access)
@@ -84,9 +85,6 @@ bitflags::bitflags! {
         const LRU_ANON = 1 << 18;
     }
 }
-
-/// Page frame size shift (`1 << 12 == 4096`)
-pub const PAGE_SHIFT: u32 = 12;
 
 // struct page
 
@@ -1403,7 +1401,7 @@ impl Folio {
     #[inline]
     pub unsafe fn from_raw(phys: PhysAddr) -> Self {
         debug_assert_eq!(
-            phys.as_u64() & (crate::mm::PAGE_SIZE - 1),
+            phys.as_u64() & !PAGE_MASK,
             0,
             "Folio::from_raw: unaligned phys"
         );
@@ -1527,7 +1525,7 @@ impl<'a> FolioLock<'a> {
     #[inline]
     pub unsafe fn from_locked_guard(guard: PageGuard) -> Self {
         debug_assert_eq!(
-            guard.phys_u64() & (crate::mm::PAGE_SIZE - 1),
+            guard.phys_u64() & !PAGE_MASK,
             0,
             "FolioLock::from_locked_guard: unaligned phys"
         );
@@ -1914,9 +1912,9 @@ fn init_pages(pa: u64, len: u64) {
 
 /// A zeroed boot frame for the memory map's page tables
 fn zeroed_frame() -> u64 {
-    let pa = crate::mm::alloc::memblock::alloc(4096, 4096);
+    let pa = crate::mm::alloc::memblock::alloc(PAGE_SIZE, PAGE_SIZE);
     // SAFETY: a fresh memblock frame, reached through the direct map
-    unsafe { core::ptr::write_bytes(crate::arch::phys_to_virt(pa), 0, 4096) };
+    unsafe { core::ptr::write_bytes(crate::arch::phys_to_virt(pa), 0, PAGE_SIZE as usize) };
     pa
 }
 
@@ -1961,9 +1959,9 @@ pub fn vmemmap_init() {
             // SAFETY: boot CPU, before SMP; the vmemmap range is unused
             unsafe { crate::mm::pgtable::swapper::map_pmd(va, pa, &mut zeroed_frame) };
         } else {
-            for off in (0..SECTION_MAP).step_by(4096) {
-                let pa = crate::mm::alloc::memblock::alloc(4096, 4096);
-                init_pages(pa, 4096);
+            for off in (0..SECTION_MAP).step_by(PAGE_SIZE as usize) {
+                let pa = crate::mm::alloc::memblock::alloc(PAGE_SIZE, PAGE_SIZE);
+                init_pages(pa, PAGE_SIZE);
                 // SAFETY: as above
                 unsafe { crate::mm::pgtable::swapper::map_page(va + off, pa, &mut zeroed_frame) };
             }

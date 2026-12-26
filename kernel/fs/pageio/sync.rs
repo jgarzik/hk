@@ -8,7 +8,8 @@
 
 use crate::fs::inode::Inode;
 use crate::fs::io::fget;
-use crate::mm::cache::filemap::{self, PAGE_SIZE};
+use crate::mm::PAGE_SIZE;
+use crate::mm::cache::filemap;
 use crate::util::error::{KernelError, KernelResult};
 
 /// sync(2) (Linux ksys_sync): every filesystem's dirty inodes, then
@@ -103,10 +104,10 @@ pub const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
 /// The page indexes [first, last] of bytes [offset, offset + nbytes)
 /// (nbytes 0: to the end of the file)
 fn page_range(offset: u64, nbytes: u64) -> (u64, u64) {
-    let first = offset / PAGE_SIZE as u64;
+    let first = offset / PAGE_SIZE;
     let last = match nbytes {
         0 => u64::MAX,
-        n => offset.saturating_add(n - 1) / PAGE_SIZE as u64,
+        n => offset.saturating_add(n - 1) / PAGE_SIZE,
     };
     (first, last)
 }
@@ -159,7 +160,7 @@ pub const POSIX_FADV_NOREUSE: i32 = 5;
 /// Read the pages [first, last] of `inode` into its cache, up to EOF
 /// (Linux force_page_cache_readahead); errors are dropped, as advice
 fn willneed(inode: &Inode, first: u64, last: u64) {
-    let end = inode.get_size().div_ceil(PAGE_SIZE as u64);
+    let end = inode.get_size().div_ceil(PAGE_SIZE);
     for index in first..end.min(last.saturating_add(1)) {
         if filemap::read_page(inode, index).is_err() {
             return;
@@ -191,10 +192,10 @@ pub fn sys_fadvise64(fd: crate::task::Fd, offset: i64, len: i64, advice: i32) ->
             let _ = filemap::write_range(&host, first, last);
             // Only pages wholly inside the range (Linux rounds the
             // start up and the end down)
-            let start = off.div_ceil(PAGE_SIZE as u64);
+            let start = off.div_ceil(PAGE_SIZE);
             let end = match len {
                 0 => u64::MAX,
-                _ => off.saturating_add(len as u64) / PAGE_SIZE as u64,
+                _ => off.saturating_add(len as u64) / PAGE_SIZE,
             };
             if start < end {
                 filemap::invalidate_clean(&host, start, end - 1);

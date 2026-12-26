@@ -6,6 +6,7 @@
 
 use crate::mm::pgtable::Pmd;
 use crate::mm::pgtable::ptl::PtLock;
+use crate::mm::{PAGE_SHIFT, PAGE_SIZE};
 use crate::util::error::KernelError;
 
 /// 2MB huge page size
@@ -16,9 +17,6 @@ pub const HUGE_PAGE_MASK: u64 = HUGE_PAGE_SIZE - 1;
 
 /// Number of 4KB pages in a 2MB huge page
 pub const PAGES_PER_HUGE_PAGE: usize = 512;
-
-/// 4KB page size
-pub const PAGE_SIZE: u64 = 4096;
 
 /// Round down to 2MB boundary
 #[inline]
@@ -80,7 +78,7 @@ pub fn deposit(pmd: &Pmd<'_>, l: &PtLock<'_>, pt: u64) {
         .expect("page table outside RAM")
         .as_pgtable();
     ptp.set_deposit_next(head.deposit_head());
-    head.set_deposit_head((pt >> 12) + 1);
+    head.set_deposit_head((pt >> PAGE_SHIFT) + 1);
 }
 
 /// Take back a table deposited for a 2MB entry of the PMD table holding
@@ -93,7 +91,7 @@ pub fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
     if v == 0 {
         return None;
     }
-    let pt = (v - 1) << 12;
+    let pt = (v - 1) << PAGE_SHIFT;
     let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
         .expect("page table outside RAM")
         .as_pgtable();
@@ -109,7 +107,7 @@ pub fn free_deposits(table: u64) {
     };
     let mut v = tp.as_pgtable().take_deposit_head();
     while v != 0 {
-        let pt = (v - 1) << 12;
+        let pt = (v - 1) << PAGE_SHIFT;
         let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
             .expect("page table outside RAM")
             .as_pgtable();

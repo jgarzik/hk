@@ -16,7 +16,7 @@ use crate::sync::RacyCell;
 
 const POOL_PAGES: usize = <CurrentArch as KmapOps>::POOL_PAGES;
 
-const _: () = assert!(size_of::<RawPageTable>() == 4096);
+const _: () = assert!(size_of::<RawPageTable>() == crate::mm::PAGE_SIZE as usize);
 
 #[repr(C, align(4096))]
 struct Pool([RawPageTable; POOL_PAGES]);

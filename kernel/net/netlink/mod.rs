@@ -402,7 +402,7 @@ pub struct NlSock {
 
 /// Smallest dump part (Linux NLMSG_GOODSIZE: a page less an skb's
 /// shared info), which a reader's buffer of a page holds
-const PART_MIN: usize = 4096 - SKB_OVERHEAD;
+const PART_MIN: usize = crate::mm::PAGE_SIZE as usize - SKB_OVERHEAD;
 /// Largest dump part (Linux SKB_WITH_OVERHEAD(32768))
 const PART_MAX: usize = 32768 - SKB_OVERHEAD;
 /// Linux sizeof(struct skb_shared_info), aligned

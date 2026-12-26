@@ -14,9 +14,9 @@
 //! that missed several flushes everything once.
 
 use super::UserTables;
-use super::tlb::{self, PAGE_SHIFT, PMD_SHIFT};
+use super::tlb::{self, PMD_SHIFT};
 use crate::arch::Leaf;
-use crate::mm::{Mm, PAGE_SIZE};
+use crate::mm::{Mm, PAGE_SHIFT, PAGE_SIZE};
 use crate::util::kmem::KVec;
 
 /// Frames the gather itself holds (Linux MMU_GATHER_BUNDLE, the local

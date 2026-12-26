@@ -129,7 +129,7 @@ const STATMOUNT_FS_TYPE: u64 = 0x0000_0020;
 
 const LISTMOUNT_REVERSE: u32 = 0x0000_0001;
 
-const MAX_MOUNT_DATA: usize = 4096;
+const MAX_MOUNT_DATA: usize = crate::mm::PAGE_SIZE as usize;
 const MAX_KEY_LEN: usize = 256;
 
 #[repr(C)]

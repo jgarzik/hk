@@ -12,13 +12,14 @@ use alloc::vec::Vec;
 
 use crate::arch::phys_to_virt;
 use crate::mm::pgtable::PgTables;
-use crate::mm::{Mm, Prot};
+use crate::mm::{Mm, PAGE_MASK, Prot, offset_in_page, page_align_down};
 
 use super::current::{self, current};
 use super::sched;
 use super::tasklist::{TASKLIST, TaskRef, task_ref};
 use crate::arch::{CurrentArch, UserModeOps};
 use crate::fs::{File, kernel_open_exec};
+use crate::mm::PAGE_SIZE;
 use crate::mm::{ELF_ET_DYN_BASE, MmLayout, STACK_TOP};
 use crate::task::Task;
 use crate::task::binfmt_elf::ElfExecutable;
@@ -28,9 +29,6 @@ use core::convert::Infallible;
 use core::sync::atomic::Ordering;
 
 pub use super::argstr::ArgStrings;
-
-/// Page size constant
-const PAGE_SIZE: u64 = 4096;
 
 /// Room for argument and environment strings whatever RLIMIT_STACK
 /// (Linux ARG_MAX: 32 pages)
@@ -172,7 +170,7 @@ impl StackWriter<'_> {
         let mut done = 0;
         while done < data.len() {
             let at = va + done as u64;
-            let n = ((PAGE_SIZE - at % PAGE_SIZE) as usize).min(data.len() - done);
+            let n = (PAGE_SIZE as usize - offset_in_page(at)).min(data.len() - done);
             let phys = self.tables.translate(at).ok_or(KernelError::BadAddress)?;
             // SAFETY: `phys` is a stack frame of the new address space,
             // mapped above, and `n` bytes stay within its page
@@ -412,10 +410,10 @@ fn setup_user_stack(
 
     // The kernel wrote through the linear map (arm64: clean the data
     // cache for the user mapping)
-    let mut va = sp & !(PAGE_SIZE - 1);
+    let mut va = page_align_down(sp);
     while va < STACK_TOP {
         if let Some(phys) = tables.translate(va) {
-            crate::arch::paging::sync_page(phys & !(PAGE_SIZE - 1), false);
+            crate::arch::paging::sync_page(page_align_down(phys), false);
         }
         va += PAGE_SIZE;
     }
@@ -503,7 +501,7 @@ fn check_segments(elf: &ElfExecutable, base: u64, stack_bottom: u64) -> KernelRe
         if end > crate::mm::TASK_SIZE {
             return Err(KernelError::InvalidArgument);
         }
-        let start = va & !(PAGE_SIZE - 1);
+        let start = page_align_down(va);
         crate::mm::check_fixed(start, end - start)?;
         if seg.mem_size > 0 && end > stack_bottom {
             return Err(KernelError::AlreadyExists);
@@ -605,7 +603,7 @@ fn seg_pages(seg: &crate::task::binfmt_elf::ElfSegment, base: u64) -> Option<(u6
     let end = start
         .checked_add(seg.mem_size as u64)?
         .checked_next_multiple_of(PAGE_SIZE)?;
-    Some((start & !(PAGE_SIZE - 1), end))
+    Some((page_align_down(start), end))
 }
 
 /// The pages of `elf` loaded at `base`, sorted and disjoint, each owned
@@ -705,7 +703,7 @@ fn segment_vmas(elf: &ElfExecutable, base: u64, file: Option<&FileRef>) -> Vec<c
 /// load bias); None for an image without one or a span past u64
 fn image_span(elf: &ElfExecutable) -> Option<(u64, u64)> {
     let segs = elf.segments.iter().filter(|s| s.mem_size > 0);
-    let lo = segs.clone().map(|s| s.vaddr).min()? & !(PAGE_SIZE - 1);
+    let lo = segs.clone().map(|s| s.vaddr).min()? & PAGE_MASK;
     let hi = segs
         .map(|s| s.vaddr.checked_add(s.mem_size as u64))
         .try_fold(0u64, |m, e| e.map(|e| m.max(e)))?

@@ -10,16 +10,14 @@
 //! its frame reference, under both tables' PTE locks, and the old
 //! range's TLB flushed. All under the mm lock.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
-use super::PAGE_SIZE;
 use super::huge_page::split_huge_pmd;
 use crate::FRAME_ALLOCATOR;
 use crate::arch::paging;
 use crate::mm::pgtable::pagewalk::{PteRange, PteWalk, walk_pte_range};
 use crate::mm::pgtable::{PgTables, Pmd, PteTable};
-use crate::mm::{Mm, pgtable::tlb};
+use crate::mm::{Mm, PAGE_SIZE, pgtable::tlb};
 use crate::util::error::KernelError;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The 4KB entry for `addr` holds something (a page or a swap entry)
 fn mapped(t: PgTables<'_>, addr: u64) -> bool {
@@ -83,7 +81,7 @@ pub fn move_ptes(mm: &Mm, t: PgTables<'_>, old: u64, new: u64, len: u64) {
         delta: new.wrapping_sub(old),
     };
     let _ = walk_pte_range(t, old, old + len, &mut m);
-    tlb::flush_tlb_mm_range(mm, old, old + len, tlb::PAGE_SHIFT, false);
+    tlb::flush_tlb_mm_range(mm, old, old + len, crate::mm::PAGE_SHIFT, false);
 }
 
 /// `move_ptes`'s walk

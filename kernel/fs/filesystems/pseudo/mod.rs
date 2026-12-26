@@ -59,7 +59,7 @@ impl SuperOps for PseudoSuperOps {
         Ok({
             StatFs {
                 f_type: self.magic,
-                f_bsize: 4096,
+                f_bsize: crate::mm::PAGE_SIZE,
                 f_namelen: 255,
                 ..StatFs::default()
             }

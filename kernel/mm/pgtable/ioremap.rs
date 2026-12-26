@@ -20,12 +20,11 @@ use crate::arch::paging::{VMALLOC_START, phys_to_virt_table};
 use crate::arch::{CurrentArch, IoremapOps};
 use crate::mm::pgtable::swapper::{self, idx, swapper_phys};
 use crate::mm::pgtable::tlb::flush_tlb_kernel_range;
+use crate::mm::{PAGE_MASK, PAGE_SIZE, page_align_down};
 use crate::sync::Spinlock;
 use crate::util::bitmap;
 use crate::util::error::KernelError;
 use crate::util::scope::ScopeGuard;
-
-const PAGE_SIZE: u64 = 4096;
 
 /// ioremap window: the first 1GB of the vmalloc area, whose top-level
 /// entry exists from boot (so every address space sees the tables added
@@ -176,8 +175,8 @@ unsafe fn ioremap_prot(phys_addr: u64, size: u64, prot: u64) -> Result<*mut u8, 
     phys_addr
         .checked_add(size)
         .ok_or(KernelError::InvalidArgument)?;
-    let offset = phys_addr & (PAGE_SIZE - 1);
-    let aligned_phys = phys_addr & !(PAGE_SIZE - 1);
+    let offset = phys_addr & !PAGE_MASK;
+    let aligned_phys = page_align_down(phys_addr);
     let aligned_size = size
         .checked_add(offset)
         .and_then(|n| n.checked_next_multiple_of(PAGE_SIZE))
@@ -261,8 +260,8 @@ pub unsafe fn iounmap(virt_addr: *mut u8, size: u64) {
     if CurrentArch::in_io_window(virt) || !(IOREMAP_BASE..IOREMAP_END).contains(&virt) {
         return;
     }
-    let offset = virt & (PAGE_SIZE - 1);
-    let aligned_virt = virt & !(PAGE_SIZE - 1);
+    let offset = virt & !PAGE_MASK;
+    let aligned_virt = page_align_down(virt);
     let aligned_size = (size + offset).next_multiple_of(PAGE_SIZE);
     let num_pages = (aligned_size / PAGE_SIZE) as usize;
     // Unmap, then flush every CPU before the range can be reused

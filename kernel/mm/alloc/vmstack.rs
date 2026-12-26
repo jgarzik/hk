@@ -33,6 +33,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::vmalloc::VmArea;
 use crate::arch::paging::VMSTACK_START;
+use crate::mm::PAGE_SIZE;
 use crate::sync::Spinlock;
 use crate::util::bitmap;
 
@@ -50,7 +51,6 @@ const NR_SLOTS: usize = 8192;
 /// lazy_max_pages)
 const DIRTY_MAX: usize = 64;
 
-const PAGE_SIZE: u64 = 4096;
 const WORDS: usize = NR_SLOTS / 64;
 
 /// Pages of one stack

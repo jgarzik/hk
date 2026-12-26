@@ -58,7 +58,7 @@ use crate::util::kalloc::{arc_nofail, try_arc};
 static KERNFS_RWSEM: RwSem<()> = RwSem::new(());
 
 /// Largest show() output and store() input (Linux PAGE_SIZE)
-pub const ATTR_MAX: usize = 4096;
+pub const ATTR_MAX: usize = crate::mm::PAGE_SIZE as usize;
 
 /// Active count bias of a deactivated node (Linux KN_DEACTIVATED_BIAS)
 const DEACTIVATED: i32 = i32::MIN / 2;

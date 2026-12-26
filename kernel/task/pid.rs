@@ -42,7 +42,7 @@ pub struct PidMapTable(());
 unsafe impl crate::sync::UniqueOwner for PidMapTable {}
 
 /// Ids per bitmap page (Linux BITS_PER_PAGE)
-const PER_PAGE: u32 = 4096 * 8;
+const PER_PAGE: u32 = crate::mm::PAGE_SIZE as u32 * 8;
 /// Linux PID_MAX_LIMIT (64-bit): numbers are handed out up to it before
 /// they wrap, so a freed number is not reused soon (raw tids still name
 /// tasks in places: ptrace and parent links until the tasklist
