@@ -245,12 +245,14 @@ Routing:
   metric, protocol and IFA_F_NOPREFIXROUTE only (`newaddr6`,
   `net/inet6/rtnetlink.rs`). Linux inet6_addr_modify takes IFA_F_NODAD,
   IFA_F_HOMEADDRESS and IFA_F_MANAGETEMPADDR from the request too.
-- A device that goes down sends no RTM_DELADDR for the addresses it
-  loses, and with keep_addr_on_down leaves a kept address its local
-  route and its state (`inet6dev_down`). Linux addrconf_ifdown
-  notifies, deletes the local route and makes the address tentative,
-  and duplicate detection runs again when the device comes up
-  (fixup_permanent_addr).
+- A device that is unregistered sends no RTM_DELADDR for its addresses
+  (`inet6dev_destroy`); Linux addrconf_ifdown does. An address kept
+  over link down stays in its solicited-node group (`park_addr`),
+  which Linux leaves (addrconf_leave_solict) and joins again for
+  duplicate detection. An address added while its device is down runs
+  no duplicate detection when the device comes up (`newaddr6`,
+  `inet6dev_up`; Linux ipv6_add_addr makes it tentative and
+  addrconf_dad_run starts it).
 - The lifetime work never looks at an IFA_F_PERMANENT address
   (`check_lifetimes6`, `Inet6Ifaddr::next_event_ms`, `cacheinfo`).
   Linux addrconf_verify_rtnl skips one only while its preferred

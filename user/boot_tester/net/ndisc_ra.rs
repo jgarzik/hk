@@ -31,6 +31,12 @@
 //!   lifetime of an address that is there below two hours (RFC 4862
 //!   5.5.3 e, addrconf_prefix_rcv_add_addr); its preferred lifetime
 //!   it sets, and a longer valid lifetime too
+//! - NDISC_RA_KEEP_DOWN: a device that goes down with
+//!   keep_addr_on_down loses the address it made from an advertised
+//!   prefix and keeps a permanent one, tentative if it runs duplicate
+//!   detection and without its local route (addrconf_ifdown); up
+//!   again, that address has its routes back and the advertised
+//!   prefix has none (fixup_permanent_addr)
 
 use hk_syscall::{SOCK_RAW, sys_send};
 
@@ -62,6 +68,7 @@ pub fn run_tests() {
     in_netns(b"NDISC_RA_AUTO_PREFIX", auto_prefix);
     in_netns(b"NDISC_RA_AUTO_ROUTE", auto_route);
     in_netns(b"NDISC_RA_TWO_HOURS", two_hours);
+    in_netns(b"NDISC_RA_KEEP_DOWN", keep_down);
 }
 
 /// A prefix information option: the prefix, its length, flags and
@@ -399,6 +406,92 @@ fn two_hours(name: &'static [u8]) -> bool {
     t.eq(b"dealt with", settle(&mut nl, 1, &|nl| via(nl, 3, d)), 1);
     let v = valid(&mut nl);
     t.ok(b"longer", v > 99_900 && v <= 100_000, v);
+    close(h.tap);
+    !t.failed()
+}
+
+fn keep_down(name: &'static [u8]) -> bool {
+    const IFA_F_TENTATIVE: u32 = 0x40;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some(h) = Host::new(&mut t, &mut nl, b"kd0\0", b"kd1\0") else {
+        return false;
+    };
+    let d = h.dev;
+    let keep = c"/proc/sys/net/ipv6/conf/kd1/keep_addr_on_down";
+    t.ok(b"keep", write_file(keep, b"1") > 0, 0);
+    let mut pio = Pio {
+        prefix: PREFIX,
+        len: 64,
+        flags: PIO_ONLINK | PIO_AUTO,
+        valid: 600,
+    };
+    pio.prefix[5] = 0xd6;
+    let advertised = pio.prefix;
+    // Two addresses set by hand, in a prefix of their own: the second
+    // runs duplicate detection
+    let mut own = PREFIX;
+    own[5] = 0xd7;
+    let (mut quick, mut slow) = (own, own);
+    (quick[15], slow[15]) = (1, 2);
+    let local = |nl: &mut Nl, a: [u8; 16]| count6(nl, &|r| r.dst == a && r.dst_len == 128);
+    let tentative = |nl: &mut Nl| {
+        ifa_of(nl, d, slow).map_or(-1, |(f, _, _)| i64::from(f & IFA_F_TENTATIVE != 0))
+    };
+    t.eq(b"link-local", settle(&mut nl, 1, &|nl| addrs(nl, d)), 1);
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"made one", settle(&mut nl, 2, &|nl| addrs(nl, d)), 2);
+    t.eq(b"by hand", add_addr6(&mut nl, d, quick, 64).into(), 0);
+    let mut r = Req::new(RTM_NEWADDR, NLM_F_CREATE, &ifaddr(AF_INET6, 64, d));
+    r.attr(IFA_LOCAL, &slow).attr(IFA_ADDRESS, &slow);
+    t.eq(b"by hand, detected", nl.ack(&mut r).into(), 0);
+    for _ in 0..2 {
+        settle(&mut nl, 0, &|nl| tentative(nl));
+    }
+    t.eq(b"detection done", tentative(&mut nl), 0);
+    t.eq(
+        b"local route",
+        settle(&mut nl, 1, &|nl| local(nl, quick)),
+        1,
+    );
+
+    t.eq(b"down", set_link_up(&mut nl, d, false).into(), 0);
+    t.eq(b"two kept", addrs(&mut nl, d), 2);
+    t.eq(b"no local route", local(&mut nl, quick), 0);
+    t.eq(b"tentative", tentative(&mut nl), 1);
+
+    t.eq(b"up", set_link_up(&mut nl, d, true).into(), 0);
+    t.eq(
+        b"on-link route",
+        settle(&mut nl, 1, &|nl| count_dev(nl, own, 64, d)),
+        1,
+    );
+    t.eq(
+        b"local route back",
+        settle(&mut nl, 1, &|nl| local(nl, quick)),
+        1,
+    );
+    for _ in 0..2 {
+        settle(&mut nl, 0, &|nl| tentative(nl));
+    }
+    t.eq(b"detected again", tentative(&mut nl), 0);
+    t.eq(
+        b"link-local back",
+        settle(&mut nl, 3, &|nl| addrs(nl, d)),
+        3,
+    );
+    t.ok(
+        b"made one gone",
+        ifa_of(&mut nl, d, slaac(advertised, h.mac)).is_none(),
+        0,
+    );
+    t.eq(
+        b"its prefix: no route",
+        count_dev(&mut nl, advertised, 64, d),
+        0,
+    );
     close(h.tap);
     !t.failed()
 }

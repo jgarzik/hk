@@ -748,6 +748,21 @@ impl Fib6 {
         let _ = self.insert(rtnl, cfg, NLM_F_CREATE);
     }
 
+    /// Delete the local `/128` route of `addr`
+    pub fn del_local(&self, rtnl: &RtnlGuard, addr: Ipv6Addr) {
+        let _ = self.delete(
+            rtnl,
+            Fib6Config {
+                table: RT_TABLE_LOCAL,
+                dst: addr,
+                dst_len: 128,
+                metric: 0,
+                proto: 0,
+                ..Fib6Config::default()
+            },
+        );
+    }
+
     /// The routes of an address taken off `dev` (Linux ipv6_del_addr):
     /// its local `/128` route goes unless another interface in `net`
     /// still owns the address; its on-link prefix route is looked at
@@ -761,19 +776,8 @@ impl Fib6 {
         dev: &Arc<NetDevice>,
         ifa: &Inet6Ifaddr,
     ) {
-        let addr = ifa.addr;
-        if !crate::net::inet6::ifaddr::ipv6_chk_addr(net, addr, None, false) {
-            let _ = self.delete(
-                rtnl,
-                Fib6Config {
-                    table: RT_TABLE_LOCAL,
-                    dst: addr,
-                    dst_len: 128,
-                    metric: 0,
-                    proto: 0,
-                    ..Fib6Config::default()
-                },
-            );
+        if !crate::net::inet6::ifaddr::ipv6_chk_addr(net, ifa.addr, None, false) {
+            self.del_local(rtnl, ifa.addr);
         }
         let f = ifa.flags();
         if f & IFA_F_PERMANENT != 0 && f & IFA_F_NOPREFIXROUTE == 0 {

@@ -553,14 +553,20 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     }
     idev.sync_all_routers(crate::net::inet6::devconf::forwarding(dev));
     net.fib6.add_multicast_route(rtnl, dev);
-    // Restore local/prefix routes for the permanent addresses kept
-    // across link-down (Linux addrconf_permanent_addr,
-    // fixup_permanent_addr); their solicited-node multicast memberships
-    // were retained in mc_list across down/up.
-    for kept in idev.addrs() {
-        net.fib6.add_ifaddr(rtnl, net, dev, &kept, true);
-    }
+    // The addresses the device has from before (Linux
+    // addrconf_permanent_addr, fixup_permanent_addr): each gets its
+    // local route back, a permanent one its on-link route too, and one
+    // that waited tentative runs duplicate detection again. Their
+    // solicited-node multicast memberships were retained in mc_list
+    // across down/up.
     idev.set_if_flag(if_flags::READY);
+    for kept in idev.addrs() {
+        let perm = kept.flags() & IFA_F_PERMANENT != 0;
+        net.fib6.add_ifaddr(rtnl, net, dev, &kept, perm);
+        if kept.is_tentative() {
+            crate::net::inet6::ndisc::start_dad(net, dev, &kept);
+        }
+    }
 
     let flags = dev.admin_flags();
     if flags & dev_flags::IFF_LOOPBACK != 0 {
@@ -603,8 +609,16 @@ pub fn inet6dev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>)
     }
     let keep = keep_on_down(net, idev);
     for ifa in idev.addrs() {
-        if !(keep && kept_on_down(&ifa)) {
-            let _ = inet6_del_ifa(rtnl, net, dev, ifa.addr);
+        if keep && kept_on_down(&ifa) {
+            park_addr(rtnl, net, dev, &ifa);
+        } else if let Ok(gone) = inet6_del_ifa(rtnl, net, dev, ifa.addr) {
+            crate::net::inet6::rtnetlink::notify_addr6(
+                net,
+                dev,
+                &gone,
+                crate::net::netlink::rtnetlink::RTM_DELADDR,
+                crate::net::netlink::NlInfo::default(),
+            );
         }
     }
     if idev.all_nodes.swap(false, Ordering::AcqRel) {
@@ -632,6 +646,24 @@ fn keep_on_down(net: &NetNamespace, idev: &Inet6Dev) -> bool {
 /// permanent ones that are not link-local or loopback
 fn kept_on_down(ifa: &Inet6Ifaddr) -> bool {
     ifa.flags() & IFA_F_PERMANENT != 0 && !ifa.addr.is_link_local() && !ifa.addr.is_loopback()
+}
+
+/// An address stays on a device that goes down (Linux addrconf_ifdown,
+/// INET6_IFADDR_STATE_PREDAD): its local route goes, unless another
+/// device has the address, and it is tentative until the device is up
+/// and duplicate detection has run again, if it runs any
+fn park_addr(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, ifa: &Inet6Ifaddr) {
+    if ifa.flags() & IFA_F_NODAD == 0 {
+        ifa.set_flag(IFA_F_TENTATIVE);
+    }
+    let elsewhere = net
+        .devices()
+        .iter()
+        .any(|d| d.ifindex() != dev.ifindex() && d.in6_dev().find_addr(ifa.addr).is_some());
+    if !elsewhere {
+        net.fib6.del_local(rtnl, ifa.addr);
+    }
+    net.dev6_addr_genid.fetch_add(1, Relaxed);
 }
 
 /// Permanently tear down IPv6 state on `NETDEV_UNREGISTER`.
