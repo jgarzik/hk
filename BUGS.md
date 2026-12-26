@@ -1579,11 +1579,6 @@ layout (file splits and moves), C6 redesign.
   until the area is unused, rescheduling between passes; the bound also
   hides any leaked swap count, which would then be an interruptible
   hang.
-- **mm: vm.dirty_writeback_centisecs 0 runs the flusher every tick**
-  (C1). `interval` (`mm/cache/writeback.rs`) clamps 0 to one centisecond
-  and `wb_workfn` re-arms while younger dirty data remains. Linux takes
-  0 as periodic writeback off (wb_workfn, wb_check_old_data_flush). At 0
-  do not re-arm and skip the old-data pass.
 - **mm: `XArray::store` trusts node pointers from a safe closure** (C1).
   `XArray::store` (`mm/cache/xarray.rs`) is a safe pub fn that links,
   and later frees, whatever `NonNull<Node>` its `alloc` closure returns;

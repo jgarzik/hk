@@ -426,6 +426,11 @@ pub(super) fn for_each_bdev(mut f: impl FnMut(&Arc<BlockDevice>)) {
     });
 }
 
+/// Start writeback on every disk now (Linux wakeup_flusher_threads)
+pub fn wakeup_flusher_threads() {
+    for_each_bdev(|b| b.disk.bdi.wakeup());
+}
+
 /// Pages in every block device's cache (Linux nr_blockdev_pages:
 /// meminfo's Buffers)
 pub fn nr_blockdev_pages() -> u64 {

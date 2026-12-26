@@ -5,6 +5,8 @@
 //! the test and put back after. Seen
 //! through the whole disk vda with O_DIRECT: its page cache is not the
 //! partition's, and a direct read there writes nothing of vda3's back.
+//! With vm.dirty_writeback_centisecs 0 periodic writeback is off: the
+//! write stays in memory (Linux wb_check_old_data_flush, wb_workfn).
 
 use crate::blk::dsync::{p3_start, pat};
 use crate::harness::{R, check, report_r};
@@ -25,12 +27,20 @@ const WB: &CStr = c"/proc/sys/vm/dirty_writeback_centisecs";
 const EXP: &CStr = c"/proc/sys/vm/dirty_expire_centisecs";
 /// How long the write may take to land (the interval is 0.5 s)
 const WAIT_MS: u64 = 15000;
+/// How long a write is watched for with periodic writeback off: longer
+/// than the default interval, after which a pass armed before the test
+/// has run
+const OFF_MS: u64 = 6500;
 
 pub fn run_tests() {
-    report_r(b"BLK_WRITEBACK_PERIODIC", periodic());
+    report_r(b"BLK_WRITEBACK_PERIODIC", periodic(b"50", OFF, true));
+    report_r(b"BLK_WRITEBACK_OFF", periodic(b"0", OFF + 4096, false));
 }
 
-fn periodic() -> R {
+/// With the interval `centisecs` and everything expired at once, a
+/// buffered write at `off` of vda3 lands by itself, or with `lands`
+/// false does not
+fn periodic(centisecs: &[u8], off: i64, lands: bool) -> R {
     let (Some(vda), Some(p3), Some(start)) = (
         find_blkdev(b"vd", 131072),
         find_blkdev(b"vd", 16384),
@@ -42,29 +52,39 @@ fn periodic() -> R {
     let nwb = read_file(WB, &mut wb);
     let nexp = read_file(EXP, &mut exp);
     check(b"read sysctls", nwb > 0 && nexp > 0, nwb.min(nexp))?;
-    set(WB, b"50");
+    set(WB, centisecs);
     set(EXP, b"0");
-    let r = landed(&vda, &p3, start * 512 + OFF);
+    let r = landed(&vda, &p3, off, start * 512 + off, lands);
     set(WB, &wb[..nwb as usize]);
     set(EXP, &exp[..nexp as usize]);
     // Put the pattern back, on the disk before return
     let fd = open_dev(&p3, O_RDWR | O_DSYNC);
-    let w = sys_pwrite64(fd as i32, &pat(OFF), OFF);
+    let w = sys_pwrite64(fd as i32, &pat(off), off);
     sys_close(fd as u64);
     r?;
     check(b"restore", w == 8, w)
 }
 
-/// Write `MSG` buffered at `OFF` of vda3 and wait for it at byte
-/// `disk_off` of vda (O_DIRECT); vda3 stays open meanwhile
-fn landed(vda: &BlkDev, p3: &BlkDev, disk_off: i64) -> R {
+/// Write `MSG` buffered at `off` of vda3 and wait for it at byte
+/// `disk_off` of vda (O_DIRECT): there within `WAIT_MS` if `lands`,
+/// else not there after `OFF_MS`; vda3 stays open meanwhile
+fn landed(vda: &BlkDev, p3: &BlkDev, off: i64, disk_off: i64, lands: bool) -> R {
     let mut vm = Space::new();
     let fd = open_dev(p3, O_RDWR);
     check(b"open vda3", fd >= 0, fd)?;
-    let w = sys_pwrite64(fd as i32, &MSG[..8], OFF);
+    let w = sys_pwrite64(fd as i32, &MSG[..8], off);
     let r = check(b"write", w == 8, w).and_then(|()| {
-        let waited = wait(&mut vm, vda, disk_off, WAIT_MS)?;
-        check(b"on disk without sync", waited <= WAIT_MS, waited as i64)
+        if lands {
+            let waited = wait(&mut vm, vda, disk_off, WAIT_MS)?;
+            check(b"on disk without sync", waited <= WAIT_MS, waited as i64)
+        } else {
+            let waited = wait(&mut vm, vda, disk_off, OFF_MS)?;
+            check(
+                b"written with writeback off",
+                waited > OFF_MS,
+                waited as i64,
+            )
+        }
     });
     sys_close(fd as u64);
     r
