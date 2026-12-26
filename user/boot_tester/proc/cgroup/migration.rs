@@ -58,6 +58,12 @@
 //!   whole, never one's quota with the other's period (Linux
 //!   cpu_max_show reads the two unlocked and may tear, so not there).
 //!
+//! - IO_MAX_DEV: io.max names a device as MAJ:MIN, a dev_t of 12 major
+//!   and 20 minor bits; numbers past those widths name no disk: ENODEV
+//!   (Linux blkg_conf_open_bdev: MKDEV cuts them off and no such disk is
+//!   found), nothing is stored. A device that is not two numbers is
+//!   EINVAL.
+//!
 //! - PIDS_MAX_BOUNDS: pids.max takes kstrtoll numbers (hex too) in
 //!   0..PIDS_MAX (PID_MAX_LIMIT + 1): PID_MAX_LIMIT is the largest, one
 //!   more or a negative number is EINVAL (Linux pids_max_write).
@@ -88,6 +94,7 @@ use hk_syscall::{
 
 const EAGAIN: i64 = -11;
 const EINVAL: i64 = -22;
+const ENODEV: i64 = -19;
 
 pub fn run_tests() {
     report_step(b"PIDS_MAX_FORK", pids_max_fork());
@@ -110,6 +117,7 @@ pub fn run_tests() {
         crate::helpers::skip(b"PIDS_EVENTS", b"Linux 6.11 pids events");
     }
     report_step(b"CPU_MAX_RW", cpu_max_rw());
+    report_step(b"IO_MAX_DEV", io_max_dev());
     report_step(b"PIDS_MAX_BOUNDS", pids_max_bounds());
     report_step(b"CGROUP_NAME_BYTES", name_bytes());
     report_step(b"CGROUP_NS_PATH", ns_path());
@@ -454,6 +462,37 @@ fn cpu_max_rw() -> i64 {
         bad
     })();
     write_file(CG, b"cpu.max", b"max 100000");
+    sys_rmdir(&path(CG, b""));
+    step
+}
+
+fn io_max_dev() -> i64 {
+    const CG: &[u8] = b"iomax";
+    if write_file(b"", b"cgroup.subtree_control", b"+io") < 0 {
+        return 1;
+    }
+    sys_mkdir(&path(CG, b""), 0o755);
+    let mut d = [0u8; 64];
+    let step = (|| {
+        // A major past 12 bits, a minor past 20, both
+        for bad in [
+            &b"4096:0 rbps=1048576"[..],
+            b"4095:1048576 rbps=1048576",
+            b"4294967295:4294967295 wiops=5",
+        ] {
+            if write_file(CG, b"io.max", bad) != ENODEV {
+                return 2;
+            }
+        }
+        if write_file(CG, b"io.max", b"sda rbps=1048576") != EINVAL {
+            return 3;
+        }
+        // Nothing was stored
+        if read_raw(CG, b"io.max", &mut d) != 0 {
+            return 4;
+        }
+        0
+    })();
     sys_rmdir(&path(CG, b""));
     step
 }

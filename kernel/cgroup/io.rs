@@ -22,25 +22,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 
+use crate::fs::chardev::DevId;
 use crate::util::error::KernelError;
 use crate::util::kstrtox::sscanf_uint;
 use crate::util::string::isspace;
 
 use super::CgroupSubsysState;
 use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
-
-/// Device ID (major:minor encoded as u64)
-pub type DevId = u64;
-
-/// Encode major:minor into DevId
-pub fn make_dev(major: u32, minor: u32) -> DevId {
-    (u64::from(major) << 32) | u64::from(minor)
-}
-
-/// Decode DevId into major:minor
-pub fn dev_major_minor(dev: DevId) -> (u32, u32) {
-    ((dev >> 32) as u32, dev as u32)
-}
 
 /// One device's io.max limits (0 = unlimited)
 #[derive(Clone, Copy, Default)]
@@ -203,8 +191,7 @@ fn io_max_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
         let mut content = String::new();
 
         for (dev, m) in state.limits()? {
-            let (major, minor) = dev_major_minor(dev);
-            content.push_str(&format!("{}:{}", major, minor));
+            content.push_str(&format!("{}:{}", dev.major(), dev.minor()));
             if m.rbps > 0 {
                 content.push_str(&format!(" rbps={}", m.rbps));
             }
@@ -239,7 +226,12 @@ fn io_max_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelError>
             }
 
             let (major, minor, body) = parse_dev(line)?;
-            let dev = make_dev(major, minor);
+            // Numbers a dev_t has no room for name no disk (Linux
+            // blkg_conf_open_bdev: ENODEV)
+            let dev = u16::try_from(major)
+                .ok()
+                .and_then(|major| DevId::try_new(major, minor))
+                .ok_or(KernelError::NoDevice)?;
             let parts = body.split_whitespace();
 
             let mut set = IoMaxSet::default();
@@ -343,19 +335,19 @@ mod tests {
     #[test]
     fn limits_merge_and_clear() {
         let st = IoState::default();
-        st.set_limits(make_dev(8, 16), set(Some(100), None))
+        st.set_limits(DevId::new(8, 16), set(Some(100), None))
             .unwrap();
-        st.set_limits(make_dev(8, 0), set(None, Some(5))).unwrap();
-        st.set_limits(make_dev(8, 0), set(Some(7), None)).unwrap();
+        st.set_limits(DevId::new(8, 0), set(None, Some(5))).unwrap();
+        st.set_limits(DevId::new(8, 0), set(Some(7), None)).unwrap();
         let l = st.limits().unwrap();
         assert_eq!(l.len(), 2);
-        assert_eq!(l[0].0, make_dev(8, 0));
+        assert_eq!(l[0].0, DevId::new(8, 0));
         assert_eq!((l[0].1.rbps, l[0].1.wiops), (7, 5));
-        st.set_limits(make_dev(8, 0), set(Some(0), Some(0)))
+        st.set_limits(DevId::new(8, 0), set(Some(0), Some(0)))
             .unwrap();
-        st.set_limits(make_dev(9, 0), set(Some(0), None)).unwrap();
+        st.set_limits(DevId::new(9, 0), set(Some(0), None)).unwrap();
         let l = st.limits().unwrap();
         assert_eq!(l.len(), 1);
-        assert_eq!((l[0].0, l[0].1.rbps), (make_dev(8, 16), 100));
+        assert_eq!((l[0].0, l[0].1.rbps), (DevId::new(8, 16), 100));
     }
 }

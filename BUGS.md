@@ -102,9 +102,9 @@ without throttling or freezing yet, and `cpu.stat`/`io.stat` report
 zeros. When they are applied, use Linux's shapes: CPU bandwidth under
 the bandwidth lock (`cfs_b->lock`, an `IrqSpinlock`: the period timer),
 the IO token bucket under the queue's lock (`blk-throttle`), and
-freezing under `cgroup_mutex`. `io.max` takes any `MAJ:MIN`
-(`cgroup/io.rs` `io_max_write`); Linux resolves it to a live whole disk
-first (`blkg_conf_open_bdev`: `ENODEV` otherwise).
+freezing under `cgroup_mutex`. `io.max` takes any `MAJ:MIN` a dev_t
+holds (`cgroup/io.rs` `io_max_write`); Linux resolves it to a live whole
+disk first (`blkg_conf_open_bdev`: `ENODEV` otherwise).
 
 ## Network stack gaps
 
@@ -1592,14 +1592,6 @@ layout (file splits and moves), C6 redesign.
   keyctl_read_key turns every lookup error into ENOKEY).
 
 ### C3 shared helpers
-- **cgroup: `io.max` has a device-number type of its own** (C3).
-  `cgroup/io.rs` defines `DevId = u64` with `make_dev` and
-  `dev_major_minor` (major in the high half) beside
-  `fs::chardev::DevId`, Linux's dev_t, so `MAJ:MIN` values past the
-  dev_t widths are stored as given. Key the limits by
-  `fs::chardev::DevId` (`try_new`: EINVAL, as Linux's lookup of the
-  disk fails).
-
 - **mm: page size is redefined per file** (C3). The exec ELF loader
   (`util/elf.rs`) keeps a private `PAGE`; use `mm::PAGE_SIZE` and the
   `mm::page_align` helpers there. The `user/boot_tester` suites each
