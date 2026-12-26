@@ -75,10 +75,10 @@ impl<P: TtyOpenPolicy> CharDevice for TtyCharNode<P> {
         }
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
-        match Redirect::tty(file) {
-            Ok(t) => CharDevice::poll(&*t, file, pt),
-            Err(_) => POLLERR,
+    fn poll<'f>(&self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
+        match Redirect::tty_ref(file) {
+            Some(t) => t.poll(file, pt),
+            None => POLLERR,
         }
     }
 }

@@ -51,6 +51,12 @@ impl Redirect {
             .ok_or(KernelError::Io)
     }
 
+    /// The tty `file` was pointed at, borrowed from the file (which
+    /// holds it for as long as it lives).
+    pub(crate) fn tty_ref(file: &File) -> Option<&Tty> {
+        file.private_ref::<Redirect>().map(|r| &*r.tty)
+    }
+
     /// Open `tty` through `file`: list the file on the tty and point
     /// it there (Linux `tty->count`, `tty_add_file`), reached `via` its
     /// node, `/dev/console`, `/dev/tty`, or `/dev/ptmx`. The release of a

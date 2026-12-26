@@ -1091,7 +1091,7 @@ impl FileOps for IoUringFileOps {
 
     /// Readable with CQEs to reap (or overflowed ones), writable while
     /// the SQ has room (Linux io_uring_poll)
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(r) = file.private_ref::<IoRing>() else {
             return crate::io::poll::POLLERR;
         };
@@ -1352,7 +1352,7 @@ mod tests {
             crate::fs::FMode::CAN_POLL
         }
 
-        fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+        fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
             let Some(m) = file.private_ref::<MockPollFile>() else {
                 return POLLERR;
             };
@@ -2718,13 +2718,10 @@ mod tests {
             cqes: AtomicUsize::new(0),
             held: AtomicUsize::new(0),
         });
-        let held = crate::io::poll::PollOwner::Object {
-            _obj: ring.wq.clone(),
-        };
-        let reg = crate::io::poll::PollReg::register(
+        let reg = crate::io::poll::PollReg::register_owned(
             &ring.wq,
+            |q| q,
             probe.clone(),
-            held,
             crate::io::poll::POLL_ALL,
         )
         .expect("probe");

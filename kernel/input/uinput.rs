@@ -357,8 +357,8 @@ impl CharDevice for UinputCharDevice {
         Ok(legacy_sz)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
-        let Some(uf) = file.private_arc::<UinputFile>() else {
+    fn poll<'f>(&self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
+        let Some(uf) = file.private_ref::<UinputFile>() else {
             return 0;
         };
         if let Some(pt) = pt {

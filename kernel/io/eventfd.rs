@@ -157,7 +157,7 @@ impl Eventfd {
     }
 
     /// Poll for readiness
-    pub fn poll(&self, pt: Option<&mut PollTable<'_>>) -> u16 {
+    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         if let Some(poll_table) = pt {
             poll_table.poll_wait(&self.wait_queue);
         }
@@ -235,7 +235,7 @@ impl FileOps for EventfdFileOps {
         eventfd.write(u64::from_le_bytes(v), nb)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(eventfd) = file.private_ref::<Eventfd>() else {
             return POLLERR;
         };

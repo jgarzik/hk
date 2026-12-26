@@ -24,7 +24,7 @@ use alloc::sync::{Arc, Weak};
 
 use super::kiocb::{Base, Kiocb, Op};
 use crate::io::poll::{
-    POLLERR, POLLHUP, PollConsumer, PollOwner, PollQueue, PollReg, PollTable, PollWakeAction,
+    POLLERR, POLLHUP, PollCaller, PollConsumer, PollOwner, PollQueue, PollReg, PollWakeAction,
 };
 use crate::sync::IrqSpinlock;
 use crate::sync::Mutex;
@@ -67,12 +67,13 @@ struct AioPollSink<'a> {
 }
 
 impl PollQueue for AioPollSink<'_> {
-    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
+    unsafe fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
         if self.reg.is_some() {
             self.error = Some(KernelError::InvalidArgument);
             return;
         }
-        match PollReg::register(wq, self.consumer.clone(), owner, key) {
+        // SAFETY: this fn's contract
+        match unsafe { PollReg::register(wq, self.consumer.clone(), owner, key) } {
             Ok(reg) => *self.reg = Some(reg),
             Err(_) => self.error = Some(KernelError::WouldBlock),
         }
@@ -248,8 +249,7 @@ pub fn aio_poll(b: Base, buf: u64, offset: i64, nbytes: u64, rw_flags: i32) -> K
             consumer,
             error: None,
         };
-        let mut pt = PollTable::new(&mut sink);
-        let mask = u32::from(k.file().poll(Some(&mut pt))) & events;
+        let mask = u32::from(PollCaller::new(&mut sink).poll(k.file())) & events;
         (mask, sink.reg.is_some(), sink.error)
     };
     // Linux: EINVAL for a file that registers on no queue and is not

@@ -349,7 +349,7 @@ impl Fanotify {
     }
 
     /// Poll for readiness
-    pub fn poll(&self, pt: Option<&mut PollTable<'_>>) -> u16 {
+    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         if let Some(poll_table) = pt {
             poll_table.poll_wait(&self.wait_queue);
         }
@@ -407,7 +407,7 @@ impl FileOps for FanotifyFileOps {
         fanotify.read(to, nonblock)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(fanotify) = file.private_ref::<Fanotify>() else {
             return crate::io::poll::POLLERR;
         };

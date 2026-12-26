@@ -475,7 +475,7 @@ impl crate::sync::waitqueue::WaitHandler for UnixSock {
     /// A wakeup on the peer's `peer_wait` reached our `peer_wake` entry
     /// (Linux unix_dgram_peer_wake_relay): under that queue's lock, which
     /// unlinks the entry (it returns true); wake our pollers
-    fn wake(&self, _e: &WaitEntry, _mode: WakeMode, key: usize) -> bool {
+    fn wake(&self, _e: &WaitEntry<'_>, _mode: WakeMode, key: usize) -> bool {
         self.peer_wake_to.store(0, Ordering::Release);
         self.sk.wq.wake_poll(key as u32);
         true
@@ -492,7 +492,11 @@ fn peer_wake_connect(s: &UnixSock, other: &UnixSock) -> bool {
     }
     s.peer_wake_to.store(other.id(), Ordering::Release);
     // INVARIANT: linked on our peer's queue
-    other.peer_wait.add_wait_queue_once(s.peer_wake());
+    // SAFETY: `other` is our peer (the caller holds our `st`), and we
+    // hold it until the entry is off its queue: every path that gives
+    // the peer up calls `peer_wake_disconnect` first, which returns
+    // with the entry off and no wakeup still calling it
+    unsafe { other.peer_wait.add_wait_queue_once_unbound(s.peer_wake()) };
     true
 }
 

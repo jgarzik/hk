@@ -390,7 +390,8 @@ export_symbol!(hk_wq_wait_event_timeout_ms);
 ///
 /// # Safety
 /// `pt` may be null (no-op); when non-null must be a live `*mut HkPollTable`
-/// from the current `poll` callback, and `wq` must be a live `HkWaitQueue`.
+/// from the current `poll` callback, and `wq` must be a live `HkWaitQueue`
+/// that stays alive as long as the file being polled does.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_poll_wait(pt: *mut HkPollTable, wq: *const HkWaitQueue) {
     if pt.is_null() || wq.is_null() {
@@ -400,7 +401,8 @@ pub unsafe extern "C" fn hk_poll_wait(pt: *mut HkPollTable, wq: *const HkWaitQue
     let table = unsafe { &mut *pt.cast::<PollTable<'_>>() };
     // SAFETY: caller contract.
     let q = unsafe { &*wq.cast::<WaitQueue>() };
-    table.poll_wait(q);
+    // SAFETY: caller contract: the queue lives while the file does
+    unsafe { table.poll_wait_raw(q) };
 }
 export_symbol!(hk_poll_wait);
 

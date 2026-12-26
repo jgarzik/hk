@@ -685,13 +685,14 @@ impl FileOps for KernfsFops {
     }
 
     /// Linux kernfs_generic_poll
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Ok((kn, of)) = attr_of(file) else {
             return DEFAULT_POLLMASK;
         };
         let a = attr_node(&kn);
         if let Some(pt) = pt {
-            pt.poll_wait(&a.poll);
+            // The queue is the node's, which the registration holds
+            pt.poll_wait_owned(&kn, |kn| &attr_node(kn).poll);
         }
         if of.event.load(Ordering::Acquire) != a.event.load(Ordering::Acquire) {
             DEFAULT_POLLMASK | POLLERR | POLLPRI

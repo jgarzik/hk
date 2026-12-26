@@ -282,15 +282,14 @@ impl Signalfd {
     }
 
     /// Poll for readiness
-    pub fn poll(&self, pt: Option<&mut PollTable<'_>>) -> u16 {
+    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         // The caller's handler table, held by the poll for as long as it
         // stays registered on its queue (Linux instead detaches pollers
         // when it is freed, signalfd_cleanup)
         if let Some(poll_table) = pt
             && let Some(sighand) = crate::signal::get_task_sighand(&current())
         {
-            poll_table.hold(sighand.clone());
-            poll_table.poll_wait(&sighand.signalfd_wq);
+            poll_table.poll_wait_owned(&sighand, |s| &s.signalfd_wq);
         }
 
         if self.has_pending_signals() {
@@ -327,7 +326,7 @@ impl FileOps for SignalfdFileOps {
         signalfd.read(to, nb)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(signalfd) = file.private_ref::<Signalfd>() else {
             return crate::io::poll::POLLERR;
         };

@@ -67,7 +67,7 @@ pub trait PidFileOps: Send + Sync {
     }
 
     /// Poll readiness (overridden by `mounts`/`mountinfo`).
-    fn poll(&self, _file: &File, _pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, _file: &'f File, _pt: Option<&mut PollTable<'f>>) -> u16 {
         DEFAULT_POLLMASK
     }
 
@@ -360,8 +360,8 @@ impl PidFileOps for PidMntOps {
             .read_iter(file, to, at, rw, || Ok((self.0)(&open.view)))
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
-        let Some(open) = file.private_arc::<MntOpen>() else {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
+        let Some(open) = file.private_ref::<MntOpen>() else {
             return POLLIN | POLLRDNORM;
         };
         let ev = &open.view.ns.events;
@@ -988,7 +988,7 @@ impl FileOps for PidFileFops {
             .map_or(crate::fs::FMode::empty(), PidFileOps::f_mode)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         file.get_inode()
             .and_then(|i| pid_file_entry(&i).ok().map(|(_, ops)| ops))
             .map_or(DEFAULT_POLLMASK, |ops| ops.poll(file, pt))

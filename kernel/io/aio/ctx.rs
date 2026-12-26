@@ -115,7 +115,7 @@ impl Drop for CtxRef {
 /// Wake an io_getevents sleeper (`private`: the events it waits for)
 /// once the ring holds that many (`key`), or at any wakeup without a
 /// count (key 0: the context's end)
-fn aio_wake(e: &WaitEntry, mode: WakeMode, key: usize) -> crate::sync::waitqueue::WakeOutcome {
+fn aio_wake(e: &WaitEntry<'_>, mode: WakeMode, key: usize) -> crate::sync::waitqueue::WakeOutcome {
     use crate::sync::waitqueue::WakeOutcome;
     if key != 0 && key < e.data() {
         return WakeOutcome::Ignore;

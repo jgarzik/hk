@@ -574,8 +574,14 @@ pub trait FileOps: Send + Sync {
     /// 1. Call pt.poll_wait() to register on wait queues
     /// 2. Return current ready events mask
     ///
+    /// `'f` is the borrow of the file: `poll_wait` takes a queue
+    /// borrowed for it, which is one that lives while the file does (a
+    /// queue elsewhere goes through `poll_wait_owned`). An
+    /// implementation that registers names `'f` as here; one that does
+    /// not may leave every lifetime out.
+    ///
     /// Default: regular files are always readable and writable.
-    fn poll(&self, _file: &File, _pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, _file: &'f File, _pt: Option<&mut PollTable<'f>>) -> u16 {
         // Default for regular files - always ready
         DEFAULT_POLLMASK
     }
@@ -1168,8 +1174,10 @@ impl File {
 
     /// Poll for events
     ///
-    /// Returns mask of ready events (POLLIN, POLLOUT, etc.)
-    pub fn poll(&self, pt: Option<&mut PollTable<'_>>) -> u16 {
+    /// Returns mask of ready events (POLLIN, POLLOUT, etc.). A consumer
+    /// that registers polls through `io::poll::PollCaller`, which makes
+    /// the table; `None` reads the events alone
+    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         self.f_op.poll(self, pt)
     }
 }
@@ -1934,7 +1942,7 @@ impl FileOps for CharDevFileOps {
         }
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         match Self::dev(file) {
             Ok(d) => d.poll(file, pt),
             Err(_) => POLLHUP | POLLERR,

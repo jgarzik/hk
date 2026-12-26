@@ -78,7 +78,7 @@ pub trait ProcFileOps: Send + Sync {
     }
 
     /// Poll readiness (default: `DEFAULT_POLLMASK`).
-    fn poll(&self, _file: &File, _pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, _file: &'f File, _pt: Option<&mut PollTable<'f>>) -> u16 {
         DEFAULT_POLLMASK
     }
 }
@@ -656,7 +656,7 @@ impl FileOps for PdeFileFops {
         crate::fs::FMode::CAN_POLL
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(inode) = file.get_inode() else {
             return DEFAULT_POLLMASK;
         };

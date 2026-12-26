@@ -52,7 +52,8 @@ use crate::fs::file::{File, FileOps, flags};
 use crate::fs::io::fget;
 use crate::io::pipe::FD_CLOEXEC;
 use crate::io::poll::{
-    POLLIN, POLLRDNORM, PollConsumer, PollOwner, PollQueue, PollReg, PollTable, PollWakeAction,
+    POLLIN, POLLRDNORM, PollCaller, PollConsumer, PollOwner, PollQueue, PollReg, PollTable,
+    PollWakeAction,
 };
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
@@ -113,7 +114,7 @@ struct EpSink {
 }
 
 impl PollQueue for EpSink {
-    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
+    unsafe fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
         if self.failed || self.regs.iter().any(|r| r.is_on(wq)) {
             return;
         }
@@ -121,7 +122,8 @@ impl PollQueue for EpSink {
             self.failed = true;
             return;
         }
-        match PollReg::register(wq, self.consumer.clone(), owner, key) {
+        // SAFETY: this fn's contract
+        match unsafe { PollReg::register(wq, self.consumer.clone(), owner, key) } {
             Ok(reg) => self.regs.push(reg),
             Err(_) => self.failed = true,
         }
@@ -351,10 +353,11 @@ impl Eventpoll {
             consumer,
             failed: false,
         };
-        let revents = {
-            let mut pt = PollTable::new(&mut local);
-            u32::from(file.f_op.poll(file, Some(&mut pt)))
-        };
+        // SAFETY: the registrations go into the item, which is on the
+        // file's `f_ep` (above) and is removed, its registrations
+        // dropped, by `eventpoll_release` before the file is freed;
+        // until they are in the item this fn's caller holds the file
+        let revents = u32::from(unsafe { PollCaller::new(&mut local).poll_unheld(file) });
         {
             let mut regs = item.regs.lock();
             *regs = local.regs;
@@ -514,7 +517,7 @@ impl Eventpoll {
     /// another's scan or insert nests its `mtx` in that one's (Linux
     /// mutex_lock_nested by depth): the loop check keeps the nesting
     /// acyclic and at most EP_MAX_NESTS deep.
-    pub fn poll(&self, pt: Option<&mut PollTable<'_>>) -> u16 {
+    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         if let Some(pt) = pt {
             pt.poll_wait(&self.poll_wq);
         }
@@ -732,7 +735,7 @@ impl FileOps for EpollFileOps {
         crate::fs::FMode::CAN_POLL
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(ep) = file.private_ref::<Eventpoll>() else {
             return crate::io::poll::POLLERR;
         };

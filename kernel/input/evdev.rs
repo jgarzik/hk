@@ -454,8 +454,8 @@ impl CharDevice for EvdevSlotCharDevice {
         Ok(written)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
-        let Some(client) = file.private_arc::<EvdevClient>() else {
+    fn poll<'f>(&self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
+        let Some(client) = file.private_ref::<EvdevClient>() else {
             return POLLHUP | POLLERR;
         };
         if let Some(pt) = pt {

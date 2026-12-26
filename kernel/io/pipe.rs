@@ -963,7 +963,7 @@ impl FileOps for PipeReadFileOps {
         pipe_read(pipe_of(file)?, to, nonblock)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(pipe) = file.private_ref::<Pipe>() else {
             return POLLERR;
         };
@@ -1043,7 +1043,7 @@ impl FileOps for PipeWriteFileOps {
         pipe_write(pipe_of(file)?, from, nonblock, packet)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(pipe) = file.private_ref::<Pipe>() else {
             return POLLERR;
         };
@@ -1294,7 +1294,7 @@ impl FileOps for FifoFileOps {
 
     /// Linux pipe_poll for a FIFO: POLLHUP only once a writer has come
     /// and gone since this reader opened
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Ok(f) = fifo_of(file) else {
             return POLLERR;
         };

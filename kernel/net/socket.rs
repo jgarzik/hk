@@ -443,7 +443,11 @@ impl FileOps for SockFile {
             return crate::io::poll::POLLNVAL;
         };
         if let Some(pt) = pt {
-            pt.poll_wait(&s.sk().wq);
+            // SAFETY: the socket leaves its inode only when the inode
+            // is evicted (`evict_inode`), which is after the file that
+            // holds the inode is gone: its queue lives while the file
+            // does
+            unsafe { pt.poll_wait_raw(&s.sk().wq) };
         }
         s.poll()
     }

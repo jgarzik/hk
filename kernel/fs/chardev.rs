@@ -216,9 +216,14 @@ pub trait CharDevice: Send + Sync {
         None
     }
 
-    /// Ready events (Linux f_op->poll): register on the device's wait
-    /// queues through `pt`, then return the mask. Default: always ready
-    fn poll(&self, _file: &File, _pt: Option<&mut PollTable<'_>>) -> u16 {
+    /// Ready events (Linux f_op->poll): register on wait queues through
+    /// `pt`, then return the mask. The file does not hold the device
+    /// (it is looked up at each call, and can be unregistered), so a
+    /// queue registered here is one reached from the file (`'f`: its
+    /// private data), a static, or one whose owner the registration
+    /// holds (`poll_wait_owned`), never one borrowed from `self`.
+    /// Default: always ready
+    fn poll<'f>(&self, _file: &'f File, _pt: Option<&mut PollTable<'f>>) -> u16 {
         POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM
     }
 

@@ -280,7 +280,7 @@ fn peek_fds(skb: &SkBuff) -> Option<FpList> {
 pub struct UnixSock {
     /// Our entry on the peer's `peer_wait` while a poller waits for
     /// room in its queue (Linux unix_sock.peer_wake)
-    peer_wake: WaitEntry,
+    peer_wake: WaitEntry<'static>,
     pub sk: Sock,
     me: Weak<UnixSock>,
     /// unix_state_lock: the peer (Linux unix_peer)
@@ -941,7 +941,7 @@ impl UnixSock {
             .wake_poll(u32::from(POLLOUT | POLLWRNORM | POLLWRBAND));
     }
 
-    fn peer_wake(&self) -> Pin<&WaitEntry> {
+    fn peer_wake(&self) -> Pin<&WaitEntry<'static>> {
         // SAFETY: never moved out of its Arc (type invariant)
         unsafe { Pin::new_unchecked(&self.peer_wake) }
     }

@@ -1054,11 +1054,16 @@ impl CharDevice for Tty {
         }
         Some(self.tty_fasync(file, fd, on))
     }
+}
 
+impl Tty {
     /// Writable while the driver has room and little queued (Linux
     /// `n_tty_poll`); a hung up file is everything (Linux
     /// `hung_up_tty_poll`).
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    ///
+    /// `self` is borrowed for `'f` from the file's `Redirect`, which holds
+    /// the tty: its queues live while the file does.
+    pub(super) fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         if tty_hung_up_p(file) {
             return POLLIN | POLLOUT | POLLERR | POLLHUP | POLLRDNORM | POLLWRNORM;
         }

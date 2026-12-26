@@ -71,7 +71,7 @@ impl Pidfd {
 
     /// Readable once its task exited, its whole group if it leads one;
     /// hung up too once it is released (Linux pidfd_poll)
-    pub fn poll(&self, pt: Option<&mut PollTable<'_>>) -> u16 {
+    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         if let Some(poll_table) = pt {
             poll_table.poll_wait(&self.pid.wait_pidfd);
         }
@@ -96,7 +96,7 @@ impl FileOps for PidfdFileOps {
         crate::fs::FMode::CAN_POLL
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(pidfd) = file.private_ref::<Pidfd>() else {
             return crate::io::poll::POLLERR;
         };

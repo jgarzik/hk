@@ -35,7 +35,7 @@ use super::tctx::{Tctx, tctx};
 use super::{IoRing, Submit};
 use crate::fs::FileRef;
 use crate::io::poll::{
-    POLLERR, POLLHUP, PollConsumer, PollOwner, PollQueue, PollReg, PollTable, PollWakeAction,
+    POLLERR, POLLHUP, PollCaller, PollConsumer, PollOwner, PollQueue, PollReg, PollWakeAction,
 };
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{IrqSpinlock, Mutex};
@@ -125,7 +125,7 @@ struct UringPollSink<'a> {
 }
 
 impl PollQueue for UringPollSink<'_> {
-    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
+    unsafe fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
         if self.error.is_some() || self.regs.iter().any(|r| r.is_on(wq)) {
             return;
         }
@@ -133,7 +133,8 @@ impl PollQueue for UringPollSink<'_> {
             self.error = Some(KernelError::OutOfMemory);
             return;
         }
-        match PollReg::register(wq, self.consumer.clone(), owner, key) {
+        // SAFETY: this fn's contract
+        match unsafe { PollReg::register(wq, self.consumer.clone(), owner, key) } {
             Ok(reg) => self.regs.push(reg),
             Err(e) => self.error = Some(e),
         }
@@ -454,8 +455,7 @@ pub(super) fn issue_poll_add_with_tail(
             if regs_guard.try_reserve(1).is_err() {
                 err = Some(KernelError::OutOfMemory);
             } else {
-                let owner = PollOwner::Object { _obj: wq.clone() };
-                match PollReg::register(wq, consumer, owner, crate::io::poll::POLL_ALL) {
+                match PollReg::register_owned(wq, |q| q, consumer, crate::io::poll::POLL_ALL) {
                     Ok(reg) => regs_guard.push(reg),
                     Err(e) => err = Some(e),
                 }
@@ -472,9 +472,7 @@ pub(super) fn issue_poll_add_with_tail(
                 consumer,
                 error: None,
             };
-            let mut pt = PollTable::new(&mut sink);
-            pt.hold_file(f);
-            let ready = u32::from(f.poll(Some(&mut pt))) & events;
+            let ready = u32::from(PollCaller::new(&mut sink).poll(f)) & events;
             (ready, sink.error)
         }
     };

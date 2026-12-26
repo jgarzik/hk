@@ -528,7 +528,7 @@ impl FileOps for MqFileOps {
         Ok(n)
     }
 
-    fn poll(&self, file: &File, table: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, table: Option<&mut PollTable<'f>>) -> u16 {
         let Some(mq) = mq_of(file) else {
             return crate::io::poll::POLLERR;
         };

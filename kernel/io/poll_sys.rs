@@ -115,9 +115,9 @@ fn poll_sleep_only(deadline: Deadline) -> KernelResult<usize> {
 fn poll_wait_loop(
     estimated_regs: usize,
     deadline: Deadline,
-    mut scan: impl FnMut(&mut crate::io::poll::PollTable<'_>) -> KernelResult<usize>,
+    mut scan: impl FnMut(&mut crate::io::poll::PollCaller<'_>) -> KernelResult<usize>,
 ) -> KernelResult<usize> {
-    use crate::io::poll::{PollContext, PollTable};
+    use crate::io::poll::{PollCaller, PollContext};
     use crate::task::sched::{SleepState, set_current_state};
 
     let regs = if deadline == Some(0) {
@@ -132,7 +132,7 @@ fn poll_wait_loop(
         set_current_state(SleepState::Interruptible);
 
         // Register on wait queues during the first scan only
-        let mut poll_table = PollTable::new(&mut ctx);
+        let mut poll_table = PollCaller::new(&mut ctx);
         if !first_pass || deadline == Some(0) {
             poll_table.disable();
         }
@@ -149,7 +149,6 @@ fn poll_wait_loop(
                 return Err(e);
             }
         }
-        drop(poll_table);
         if let Some(r) = poll_sleep(deadline, ctx.error()) {
             return r;
         }
@@ -235,13 +234,11 @@ fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kern
                 continue;
             };
 
-            poll_table.hold_file(&file);
-
             // What it waits for, and is woken for (Linux do_pollfd:
             // the events asked for, an error and a hangup always)
             let filter = pollfd.events as u16 | crate::io::poll::POLLERR | crate::io::poll::POLLHUP;
             poll_table.set_key(u32::from(filter));
-            let mask = file.poll(Some(poll_table));
+            let mask = poll_table.poll(&file);
 
             // Check if any requested events are ready
             let revents = mask & filter;
@@ -448,9 +445,8 @@ fn do_select_internal(
             let Some(file) = file else {
                 return Err(KernelError::BadFd);
             };
-            poll_table.hold_file(&file);
             poll_table.set_key(crate::io::poll::select_key(r, w));
-            let mask = file.poll(Some(poll_table));
+            let mask = poll_table.poll(&file);
             let (rr, wr, xr) = poll_to_select(mask);
             let hits = [r && rr, w && wr, x && xr];
             for (o, hit) in out.iter_mut().zip(hits) {

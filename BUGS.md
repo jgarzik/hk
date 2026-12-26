@@ -1222,6 +1222,15 @@ QEMU's xHCI hides all of them.
   module's entries (`export_name`, `module/elf.rs`); `find_symbol`
   (`module/loader.rs`) calls it on the kernel's own table. Make the
   fields private or `name_str` `unsafe` at the next ABI revision.
+- `hk_mod`'s `PollTable::poll_wait` (`modules/hk_mod/chardev.rs`) is a
+  safe wrapper of `hk_poll_wait`, whose contract is that the queue
+  lives as long as the file being polled (the kernel's own
+  `PollTable<'f>::poll_wait` takes the queue for the file's borrow, and
+  `kernel/module/drv_exports/sync.rs` takes a module's on its word). A
+  driver that frees a device's queue while a file of it is open (the
+  device unplugged) leaves poll registrations on freed memory; Linux
+  drivers send POLLFREE or keep the queue with the file. Give the
+  module wrapper the same lifetime, or a queue owner to hold.
 - `hk_ioport_inb` and `hk_ioport_outb` are declared `safe fn` in the
   module ABI (`abi/syms.rs`) and reach any port: the kernel's exports
   (`module/drv_exports/dma.rs`, `ioport_inb`/`ioport_outb` in
@@ -1488,19 +1497,6 @@ layout (file splits and moves), C6 redesign.
   reader, EAGAIN nonblocking, else it blocks on a full pipe), also for
   a count of 0, where `do_sendfile` returns 0 at once.
 
-- **sync: a `WaitEntry` can outlive its queue** (C1). A hole in
-  `sync/waitqueue.rs` (`doc/UNSAFE.md` rules 4 and 5) whose fix changes
-  the entry's type at every caller. An entry keeps a raw pointer to its
-  queue (`wq`), which `WaitEntry::drop` locks; `WaitQueue::drop` only
-  debug-asserts that it is empty, so safe code can free a queue an
-  entry is still on. Detaching the entries in `WaitQueue::drop` does
-  not close it: the entry's owner can load `wq` just before another CPU
-  drops the queue. The queue has to outlive the entry by construction:
-  `WaitEntry<'q>` borrowing its queue for stack waiters (the heap
-  users, `io/poll.rs` `PollRegInner` and `net/unix` `peer_wake`, hold
-  the queue's owner and would link through an `unsafe fn`), or queues
-  freed a grace period after their last unlink (Linux:
-  __wake_up_pollfree and RCU).
 - **io: IORING_FEAT_SUBMIT_STABLE is set but user memory is read after
   submit returns** (C1). `FEATURES` (`io/io_uring/mod.rs`) has the bit,
   yet `issue_statx` (path), `issue_connect` (sockaddr), `issue_sendmsg`

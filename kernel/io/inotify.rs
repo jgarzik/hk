@@ -760,7 +760,7 @@ impl Inotify {
     }
 
     /// Poll for readiness
-    pub fn poll(&self, pt: Option<&mut PollTable<'_>>) -> u16 {
+    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         if let Some(poll_table) = pt {
             poll_table.poll_wait(&self.wait_queue);
         }
@@ -835,7 +835,7 @@ impl FileOps for InotifyFileOps {
         inotify.read(to, nonblock)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(inotify) = file.private_ref::<Inotify>() else {
             return crate::io::poll::POLLERR;
         };
