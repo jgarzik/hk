@@ -316,7 +316,17 @@ mod tests {
         assert_eq!(parse_dev("8:16 rbps=1"), Ok((8, 16, " rbps=1")));
         assert_eq!(parse_dev("8: 16"), Ok((8, 16, "")));
         assert_eq!(parse_dev("08:016\twbps=max"), Ok((8, 16, "\twbps=max")));
-        for bad in ["8", "8:", ":0", "+8:0", "8:-1", "8 :0", "8:0rbps=1", "a:b", ""] {
+        for bad in [
+            "8",
+            "8:",
+            ":0",
+            "+8:0",
+            "8:-1",
+            "8 :0",
+            "8:0rbps=1",
+            "a:b",
+            "",
+        ] {
             assert_eq!(parse_dev(bad), Err(inval), "{bad:?}");
         }
         assert_eq!(parse_io_value("1048576"), Ok(1_048_576));

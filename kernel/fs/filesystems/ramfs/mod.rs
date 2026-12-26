@@ -39,12 +39,12 @@ use core::sync::atomic::Ordering;
 use crate::mm::cache::filemap::{self, Aops};
 
 use crate::fs::KernelError;
-use crate::util::kstrtox::kstrtouint;
 use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
 use crate::fs::inode::{DevId, FileType, Inode, InodeMode, InodeOps, InodeRef, Timespec};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::{FileSystemType, RAMFS_MAGIC, StatFs, SuperBlock, SuperOps};
+use crate::util::kstrtox::kstrtouint;
 
 // Ramfs Address Space Operations
 
@@ -1574,6 +1574,9 @@ mod tests {
         for bad in [&b"mode="[..], b"mode=8", b"mode=0x1ff", b"mode=-1"] {
             assert_eq!(root_mode(bad), Err(KernelError::InvalidArgument));
         }
-        assert_eq!(root_mode(b"mode=40000000000"), Err(KernelError::InvalidArgument));
+        assert_eq!(
+            root_mode(b"mode=40000000000"),
+            Err(KernelError::InvalidArgument)
+        );
     }
 }

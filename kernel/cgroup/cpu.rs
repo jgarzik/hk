@@ -259,11 +259,17 @@ mod tests {
         let inval = Err(KernelError::InvalidArgument);
         assert_eq!(cpu_max_parse(b"50000 100000\n"), Ok((50000, Some(100_000))));
         assert_eq!(cpu_max_parse(b"max\n"), Ok((CPU_QUOTA_UNLIMITED, None)));
-        assert_eq!(cpu_max_parse(b"  max\t20000"), Ok((CPU_QUOTA_UNLIMITED, Some(20000))));
+        assert_eq!(
+            cpu_max_parse(b"  max\t20000"),
+            Ok((CPU_QUOTA_UNLIMITED, Some(20000)))
+        );
         assert_eq!(cpu_max_parse(b"50000"), Ok((50000, None)));
         // A number ends at its last digit; a period that is no number
         // is no period
-        assert_eq!(cpu_max_parse(b"50000us 100000us"), Ok((50000, Some(100_000))));
+        assert_eq!(
+            cpu_max_parse(b"50000us 100000us"),
+            Ok((50000, Some(100_000)))
+        );
         assert_eq!(cpu_max_parse(b"max soon"), Ok((CPU_QUOTA_UNLIMITED, None)));
         assert_eq!(cpu_max_parse(b"0x10 5"), Ok((0, Some(5))));
         // No sign, no other word
