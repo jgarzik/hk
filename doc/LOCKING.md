@@ -2961,7 +2961,11 @@ layout in `doc/MEMORY.md`
   `KDeque::try_push_back_gfp`; Rust-for-Linux's per-call flags), else
   GFP_KERNEL (to the min watermark; reclaiming only where the caller may
   sleep, else a drain), GFP_ATOMIC in an interrupt handler that named
-  none and within reclaim (PF_MEMALLOC, over a named one). A named GFP
+  none. vmalloc'ed heap blocks take the same one. Reclaim (PF_MEMALLOC)
+  has no GFP of its own: the page allocator gives that task the whole
+  reserve whatever the GFP (`pgdat::reserves`, Linux
+  __gfp_pfmemalloc_flags; not to a `Gfp::NOMEMALLOC` allocation, nor
+  in an interrupt handler). A named GFP
   is a per-CPU value set with preemption off for the call (an interrupt
   arriving does not see it, being at another interrupt depth); only a
   site where Linux allocates GFP_ATOMIC/GFP_NOWAIT in atomic context
@@ -2986,7 +2990,9 @@ layout in `doc/MEMORY.md`
   pages only: page cache and clean swap cache, no swap writeback and no
   dcache shrink. Reclaim runs with PF_MEMALLOC set
   (`mm::memalloc_scope`, Linux memalloc_noreclaim_save), so its own
-  allocations take GFP_ATOMIC and never reclaim again; swap writeback
+  allocations have the reserves and never reclaim again (one with no
+  error path that finds the reserves empty waits, yielding, for
+  kswapd0 and exiting tasks, as Linux's __GFP_NOFAIL there); swap writeback
   runs with PF_MEMALLOC_NOIO (Linux memalloc_noio_save). The reverse map
   only tries the AnonVma chain lock under PF_MEMALLOC (Linux rmap_walk
   with try_lock): an allocating task may hold it for writing. Swap

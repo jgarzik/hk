@@ -458,6 +458,18 @@ fn gfp_selftest() -> bool {
     outside && nested && arc && named_gfp().is_none() && crate::arch::preempt_count() == 0
 }
 
+/// Boot check of the heap's GFP in reclaim: the context's, as any
+/// other task's (the page allocator knows a PF_MEMALLOC task and
+/// gives it the reserves; Linux passes GFP_KERNEL there too)
+pub fn reclaim_gfp_selftest() -> bool {
+    use crate::mm::alloc::slab::heap_gfp;
+    let reclaim = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, heap_gfp);
+    let named = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
+        with_gfp(Gfp::NOWAIT, heap_gfp)
+    });
+    reclaim == Gfp::KERNEL && named == Gfp::NOWAIT && heap_gfp() == Gfp::KERNEL
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

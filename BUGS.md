@@ -1157,10 +1157,9 @@ allocation in atomic context, or of memory for a device
 fail under heavy pressure.
 
 - An allocation with no error path still gets a null block, a panic,
-  where it cannot wait: in atomic context, and in reclaim
-  (`slab::heap_gfp` gives a PF_MEMALLOC task GFP_ATOMIC, so its
-  `Gfp::NOFAIL` is not honored; Linux gives it the whole reserve and
-  retries).
+  where it cannot wait: in atomic context (a spin lock held,
+  interrupts off, an interrupt handler), reclaim under a spin lock
+  included.
 - `try_reserve` called on a `Vec`, `VecDeque`, `String` or hash map
   directly, not through `util::kmem`, is not in a `kalloc::may_fail`
   scope: the heap takes it for an allocation with no error path and
@@ -1608,20 +1607,6 @@ layout (file splits and moves), C6 redesign.
   KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
   know; Linux lookup_user_key answers EINVAL for those (only
   keyctl_read_key turns every lookup error into ENOKEY).
-- **mm: reclaim's heap allocations miss the reserves, and vmalloc has
-  its own GFP** (C1). `slab::heap_gfp` turns a PF_MEMALLOC task's
-  allocation into GFP_ATOMIC, `Pgdat::get_page_from_freelist` asks
-  `reserves` only for a `Gfp::RECLAIM` one, and `vmalloc::alloc`
-  builds `Gfp::KERNEL` itself: a slab page for reclaim stops above
-  part of the minimum watermark and its `Gfp::NOFAIL` is dropped,
-  while a vmalloc'ed block under PF_MEMALLOC goes round
-  `Pgdat::slowpath` with no kswapd wakeup and no report. Linux
-  __gfp_pfmemalloc_flags gives PF_MEMALLOC ALLOC_NO_WATERMARKS
-  whatever the GFP (bar __GFP_NOMEMALLOC), and __alloc_pages_slowpath
-  warns once of a __GFP_NOFAIL request under PF_MEMALLOC and retries
-  it (kswapd woken, no watermarks, then ALLOC_MIN_RESERVE,
-  cond_resched). One GFP rule for the heap (`heap_gfp`, vmalloc
-  included), the reserves by task, and the loop as Linux's.
 - **mm: an XArray node is an allocation with no error path** (C1).
   `xarray::node_alloc` calls the allocator outside `kalloc::may_fail`
   and failslab: `Preload::new` (the `filemap` and `swap_state` stores)

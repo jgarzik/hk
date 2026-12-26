@@ -183,6 +183,11 @@ impl Pgdat {
             if !nofail || !can_wait() {
                 return None;
             }
+            // Reclaim, with no error path: "PF_MEMALLOC request from
+            // this context is rather bizarre because we cannot reclaim
+            // anything and only can loop waiting for somebody to do a
+            // work for us"
+            warn_memalloc_wait(order);
         }
         // "Do not loop if specifically requested": the caller has a
         // fallback, which beats waiting and killing
@@ -212,8 +217,15 @@ impl Pgdat {
             if let Some(p) = self.rmqueue_above(order, gfp, |z| Some(z.wmark(Wmark::Min) / 2)) {
                 return Some(p);
             }
+            // cond_resched, then Linux "retry:": "Ensure kswapd doesn't
+            // accidentally go to sleep as long as we loop". For reclaim
+            // itself kswapd and tasks that exit are the somebody: the
+            // round's attempt (`reclaim_oom`) is at the whole reserve
             #[cfg(not(test))]
-            crate::task::sched::yield_now();
+            {
+                crate::task::sched::yield_now();
+                crate::mm::reclaim::vmscan::wakeup_kswapd(gfp.zone_type());
+            }
         }
     }
 
@@ -331,14 +343,18 @@ impl Pgdat {
         if !slow {
             return self.rmqueue_above(order, gfp, |z| Some(z.wmark(Wmark::Low)));
         }
-        let reserves = if gfp.contains(Gfp::RECLAIM) {
-            reserves()
-        } else {
+        // Whatever the GFP says of sleeping: "if (unlikely(gfp_mask &
+        // __GFP_NOMEMALLOC)) return 0", else by the task
+        let reserves = if gfp.contains(Gfp::NOMEMALLOC) {
             Reserves::None
+        } else {
+            reserves()
         };
         self.rmqueue_above(order, gfp, |z| match reserves {
             Reserves::NoMarks => None,
-            Reserves::Oom => Some(z.wmark(Wmark::Min) / 2),
+            // Or the GFP's own mark where that is lower (atomic): Linux
+            // tries "the adjusted alloc_flags" before the reserves'
+            Reserves::Oom => Some((z.wmark(Wmark::Min) / 2).min(z.alloc_mark(gfp))),
             Reserves::None => Some(z.alloc_mark(gfp)),
         })
     }
@@ -514,6 +530,29 @@ fn may_direct_reclaim() -> bool {
     false
 }
 
+/// Say once that an allocation with no error path, made by reclaim
+/// (PF_MEMALLOC), found nothing even in the reserves and now waits for
+/// others to free memory (Linux __alloc_pages_slowpath:
+/// WARN_ON_ONCE(current->flags & PF_MEMALLOC) of a __GFP_NOFAIL
+/// request, which warns of any such request; every heap allocation
+/// without an error path is one here, so this reports the one that
+/// has to wait)
+fn warn_memalloc_wait(order: u32) {
+    #[cfg(not(test))]
+    {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            crate::printkln!(
+                "page_alloc: order-{} allocation with no error path in reclaim (PF_MEMALLOC) waits for memory",
+                order
+            );
+        }
+    }
+    #[cfg(test)]
+    let _ = order;
+}
+
 /// The caller can give up the CPU: what a `Gfp::NOFAIL` allocation
 /// needs to go round again (Linux gfpflags_allow_blocking; hk's heap
 /// has no flags, so an allocation under a spin lock or before the
@@ -534,6 +573,8 @@ fn can_wait() -> bool {
 fn reserves() -> Reserves {
     #[cfg(not(test))]
     {
+        // "if (!in_interrupt())": a handler is not the task it
+        // interrupted
         if crate::sync::in_interrupt() || !crate::task::sched::can_sleep() {
             return Reserves::None;
         }
@@ -546,7 +587,7 @@ fn reserves() -> Reserves {
         }
     }
     #[cfg(test)]
-    Reserves::None
+    tests::TASK.with(core::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -556,6 +597,13 @@ mod tests {
     use ZoneType::{Dma32, Normal};
 
     const DMA32: Gfp = Gfp::KERNEL.union(Gfp::DMA32);
+
+    std::thread_local! {
+        /// What `reserves` answers on this test thread: the task it
+        /// plays (reclaim, an OOM victim, any other)
+        pub static TASK: core::cell::Cell<Reserves> =
+            const { core::cell::Cell::new(Reserves::None) };
+    }
 
     /// `low` free pages below 4GB, `high` above
     fn split_node(low: u64, high: u64) -> TestNode {
@@ -630,6 +678,45 @@ mod tests {
         assert_eq!(fail_nth(), 0);
         while t.n.alloc_pages(0, Gfp::KERNEL).is_some() {}
         assert!(t.n.alloc_pages(0, Gfp::KERNEL | Gfp::NOFAIL).is_none());
+    }
+
+    /// A task that frees memory has the whole reserve whatever its GFP
+    /// (Linux __gfp_pfmemalloc_flags: PF_MEMALLOC outside interrupts
+    /// is ALLOC_NO_WATERMARKS), an atomic allocation's included; one
+    /// that says `Gfp::NOMEMALLOC` (an opportunistic huge page) has
+    /// none of it
+    #[test]
+    fn memalloc_has_the_reserve_for_any_gfp() {
+        let t = split_node(0, 4096);
+        t.n.set_min_free_kb(Some(1024));
+        while t.n.alloc_pages(0, Gfp::ATOMIC).is_some() {}
+        let left = t.n.free_pages_all();
+        assert!(left > 0, "an atomic allocation emptied the node");
+        TASK.set(Reserves::NoMarks);
+        let light = t.n.alloc_pages(0, Gfp::TRANSHUGE_LIGHT);
+        let got = take_all(&t.n, Gfp::ATOMIC).1;
+        TASK.set(Reserves::None);
+        assert_eq!(light, None);
+        assert_eq!(got, left);
+    }
+
+    /// An OOM victim's reserves never leave it with less than its GFP
+    /// alone would (Linux tries "the adjusted alloc_flags" first): an
+    /// atomic allocation of a victim still goes as far down as anyone's
+    #[test]
+    fn victim_keeps_what_its_gfp_gives() {
+        let t = split_node(0, 4096);
+        t.n.set_min_free_kb(Some(1024));
+        while t.n.alloc_pages(0, Gfp::KERNEL).is_some() {}
+        let plain = take_all(&t.n, Gfp::ATOMIC).1;
+        assert!(plain > 0);
+        let u = split_node(0, 4096);
+        u.n.set_min_free_kb(Some(1024));
+        while u.n.alloc_pages(0, Gfp::KERNEL).is_some() {}
+        TASK.set(Reserves::Oom);
+        let victim = take_all(&u.n, Gfp::ATOMIC).1;
+        TASK.set(Reserves::None);
+        assert_eq!(victim, plain);
     }
 
     /// The reserves below the minimum watermark go in the steps Linux

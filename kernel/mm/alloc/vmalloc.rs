@@ -334,9 +334,10 @@ pub fn alloc(size: usize, gfp: crate::mm::alloc::page_alloc::Gfp) -> *mut u8 {
     // SAFETY: the pages (and guard page) just taken from AREA, ours
     // alone until put back
     let mut area = unsafe { VmArea::new(va_of(p), pages) };
-    // The heap's large blocks (its only user), as its slab pages
-    // (`mm::alloc::slab`)
-    let gfp = Gfp::KERNEL | Gfp::HEAP | gfp;
+    // The heap's large blocks (its only user), as its slab pages:
+    // one GFP rule for both (GFP_KERNEL here, where the caller may
+    // sleep; reclaim's reserves are the page allocator's to give)
+    let gfp = crate::mm::alloc::slab::heap_gfp() | Gfp::HEAP | gfp;
     for i in 0..pages {
         loop {
             let ok = crate::FRAME_ALLOCATOR.alloc_gfp(gfp).is_some_and(|pa| {

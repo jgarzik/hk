@@ -633,23 +633,21 @@ pub struct KernelPages;
 /// to the min watermark; the page allocator reclaims for it only where
 /// the caller may sleep, else it drains the per-CPU lists and fails (an
 /// unnamed allocation in atomic context, which `might_alloc` reports as
-/// `MIGHT_ALLOC:FAIL`). GFP_ATOMIC (Linux's partial allowance below min) in an
-/// interrupt handler unless it named one, and within reclaim
-/// (PF_MEMALLOC, which overrides a named one as in Linux
-/// __gfp_pfmemalloc_flags). User data, kernel buffers of it included
-/// (pipe pages), stops at low, so heap objects get low - min to
-/// themselves.
+/// `MIGHT_ALLOC:FAIL`). GFP_ATOMIC (Linux's partial allowance below
+/// min) in an interrupt handler unless it named one. Reclaim
+/// (PF_MEMALLOC) has no GFP of its own, as in Linux: the page
+/// allocator knows the task, gives it the reserves whatever the GFP
+/// and does not reclaim for it again (`pgdat::reserves`,
+/// `may_direct_reclaim`). The slab and vmalloc both take theirs here.
+/// User data, kernel buffers of it included (pipe pages), stops at
+/// low, so heap objects get low - min to themselves.
 pub(crate) fn heap_gfp() -> Gfp {
     #[cfg(not(test))]
     {
-        let irq = crate::sync::in_interrupt();
-        if !irq && crate::task::current::current().has_flag(crate::task::pf::MEMALLOC) {
-            return Gfp::ATOMIC;
-        }
         if let Some(g) = crate::util::kalloc::named_gfp() {
             return g;
         }
-        if irq {
+        if crate::sync::in_interrupt() {
             return Gfp::ATOMIC;
         }
     }

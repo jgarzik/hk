@@ -94,6 +94,10 @@ bitflags::bitflags! {
         /// Only memory a 32-bit device reaches: ZONE_DMA32 (Linux
         /// __GFP_DMA32); without it any zone will do
         const DMA32 = 1 << 9;
+        /// Never from the reserves, whoever asks (Linux
+        /// __GFP_NOMEMALLOC): reclaim and an OOM victim get no more
+        /// than anyone for it
+        const NOMEMALLOC = 1 << 12;
     }
 }
 
@@ -109,11 +113,12 @@ impl Gfp {
     /// User page data (anonymous memory, page cache)
     pub const HIGHUSER_MOVABLE: Gfp = Gfp::USER.union(Gfp::HIGHMEM).union(Gfp::MOVABLE);
     /// An opportunistic huge page for user data (Linux
-    /// GFP_TRANSHUGE_LIGHT): never drains or reclaims, the fault falls
-    /// back to 4KB pages
+    /// GFP_TRANSHUGE_LIGHT): never drains or reclaims and leaves the
+    /// reserves alone, the fault falls back to 4KB pages
     pub const TRANSHUGE_LIGHT: Gfp = Gfp::HARDWALL
         .union(Gfp::HIGHMEM)
         .union(Gfp::MOVABLE)
+        .union(Gfp::NOMEMALLOC)
         .union(Gfp::NOWARN);
 
     /// User data: kept above the kernel's reserve
