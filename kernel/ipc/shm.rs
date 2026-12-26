@@ -302,12 +302,7 @@ impl Drop for ShmAttach {
 
 // Syscalls
 
-/// shmget - get shared memory segment
-///
-/// # Arguments
-/// * `key` - Key to identify segment (IPC_PRIVATE for new private segment)
-/// * `size` - Size of segment in bytes
-/// * `shmflg` - Flags (IPC_CREAT, IPC_EXCL, permission bits)
+/// shmget - get shared memory segment of `size` bytes
 pub fn sys_shmget(key: i32, size: usize, shmflg: i32) -> KernelResult<i32> {
     let ns = current_ipc_ns();
 
@@ -355,15 +350,8 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: i32) -> KernelResult<i32> {
     ipcget(ns.shm_ids(), key, shmflg, ns.shm_ctlmni, ops)
 }
 
-/// shmat - attach shared memory segment
-///
-/// # Arguments
-/// * `shmid` - Segment ID from shmget
-/// * `shmaddr` - Desired attach address (0 = kernel chooses)
-/// * `shmflg` - Flags (SHM_RDONLY, SHM_RND, etc.)
-///
-/// # Returns
-/// * Address where segment was attached
+/// shmat - attach shared memory segment at `shmaddr` (0: the kernel
+/// chooses); returns the address it was attached at
 pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     let ns = current_ipc_ns();
     let einval = KernelError::InvalidArgument;
@@ -494,11 +482,6 @@ pub fn sys_shmdt(shmaddr: u64) -> KernelResult<()> {
 }
 
 /// shmctl - shared memory control
-///
-/// # Arguments
-/// * `shmid` - Segment ID
-/// * `cmd` - Command (IPC_STAT, IPC_SET, IPC_RMID, etc.)
-/// * `buf` - User buffer for data
 pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult<i32> {
     let ns = current_ipc_ns();
     let cmd_only = cmd & !IPC_64;

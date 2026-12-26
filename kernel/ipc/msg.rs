@@ -292,10 +292,6 @@ impl IpcObject for MsgQueue {
 // Syscalls
 
 /// msgget - get message queue
-///
-/// # Arguments
-/// * `key` - Key to identify queue
-/// * `msgflg` - Flags (IPC_CREAT, IPC_EXCL, permission bits)
 pub fn sys_msgget(key: i32, msgflg: i32) -> KernelResult<i32> {
     let ns = current_ipc_ns();
     let ns_clone = ns.clone();
@@ -308,13 +304,8 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> KernelResult<i32> {
     ipcget(ns.msg_ids(), key, msgflg, ns.msg_ctlmni, ops)
 }
 
-/// msgsnd - send message
-///
-/// # Arguments
-/// * `msqid` - Queue ID
-/// * `msgp` - Pointer to msgbuf (mtype + mtext)
-/// * `msgsz` - Size of mtext
-/// * `msgflg` - Flags (IPC_NOWAIT)
+/// msgsnd - send message: `msgp` points to a msgbuf (mtype, then
+/// `msgsz` bytes of mtext)
 pub fn sys_msgsnd(msqid: i32, msgp: UserPtr<i64>, msgsz: usize, msgflg: i32) -> KernelResult<()> {
     let ns = current_ipc_ns();
 
@@ -373,14 +364,8 @@ pub fn sys_msgsnd(msqid: i32, msgp: UserPtr<i64>, msgsz: usize, msgflg: i32) -> 
     Ok(())
 }
 
-/// msgrcv - receive message
-///
-/// # Arguments
-/// * `msqid` - Queue ID
-/// * `msgp` - Pointer to msgbuf (mtype + mtext)
-/// * `msgsz` - Maximum size of mtext
-/// * `msgtyp` - Message type to receive
-/// * `msgflg` - Flags (IPC_NOWAIT, MSG_NOERROR, MSG_EXCEPT)
+/// msgrcv - receive message: `msgp` points to a msgbuf (mtype, then
+/// room for `msgsz` bytes of mtext)
 pub fn sys_msgrcv(
     msqid: i32,
     msgp: UserPtr<i64>,

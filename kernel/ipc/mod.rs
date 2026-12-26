@@ -9,7 +9,8 @@
 //!
 //! Following Linux kernel patterns:
 //! - Per-namespace IPC isolation via `IpcNamespace`
-//! - Three-tier locking: namespace RwLock, per-object spinlock, refcounting
+//! - Three-tier locking: the id table's spin rwlock, per-object spinlock,
+//!   refcounting
 //! - Composite IDs with sequence numbers to prevent ABA problems
 //!
 //! ## Locking
@@ -17,9 +18,9 @@
 //! Lock ordering (outermost to innermost):
 //! ```text
 //! IpcIds.rwsem (RwSem) - serializes ipcget, IPC_RMID, IPC_SET
-//!   └─ IpcIds.inner (RwLock) - protects ID and key tables
+//!   └─ IpcIds.inner (SpinRwLock) - protects ID and key tables
 //!       └─ Per-object locks (MsgQueue.q, ShmidKernel.state, SemArray.global)
-//!           └─ KernIpcPerm.lock (Mutex leaf) - protects permissions/ownership
+//!           └─ KernIpcPerm.lock (Spinlock leaf) - protects permissions/ownership
 //! ```
 //!
 //! ## References

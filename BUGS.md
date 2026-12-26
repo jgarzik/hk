@@ -1415,8 +1415,6 @@ layout (file splits and moves), C6 redesign.
   `module::current_loading_module`; stray section numbers in
   `module/drv_exports/`; `util/textbuf.rs`, `util/kalloc.rs`. Rewrite to
   current behaviour.
-- **ipc: comments describe other code** (C2). `ipc/mod.rs` names
-  Mutex/RwLock for the spinlock `KernIpcPerm.lock`. Rewrite.
 - **gfx: `allow` with no reason where STYLE requires `expect`** (C2).
   `#[allow(clippy::too_many_arguments)]` in `gfx/core.rs`, `gfx/fb.rs`
   and `gfx/mod.rs`. Replace the long argument lists with parameter

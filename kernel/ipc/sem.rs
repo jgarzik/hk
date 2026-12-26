@@ -851,11 +851,6 @@ impl IpcObject for SemArray {
 // Syscalls
 
 /// semget - get semaphore set
-///
-/// # Arguments
-/// * `key` - Key to identify semaphore set
-/// * `nsems` - Number of semaphores in set (for creation)
-/// * `semflg` - Flags (IPC_CREAT, IPC_EXCL, permission bits)
 pub fn sys_semget(key: i32, nsems: i32, semflg: i32) -> KernelResult<i32> {
     let ns = current_ipc_ns();
 
@@ -899,13 +894,8 @@ pub fn sys_semop(semid: i32, sops_ptr: UserPtr<Sembuf>, nsops: usize) -> KernelR
     sys_semtimedop(semid, sops_ptr, nsops, UserPtr::new(0))
 }
 
-/// semtimedop - semaphore operations with timeout
-///
-/// # Arguments
-/// * `semid` - Semaphore set ID
-/// * `sops_ptr` - Pointer to array of sembuf operations
-/// * `nsops` - Number of operations
-/// * `timeout_ptr` - Timeout (NULL = infinite)
+/// semtimedop - semaphore operations with timeout (a null
+/// `timeout_ptr` waits without limit)
 pub fn sys_semtimedop(
     semid: i32,
     sops_ptr: UserPtr<Sembuf>,
@@ -1402,8 +1392,8 @@ pub fn clone_task_semundo(parent: &crate::task::current::Cur, child: &Task, shar
             drop(old);
         }
     }
-    // Without CLONE_SYSVSEM: child starts with no undo list
-    // It will be created lazily if the child uses SEM_UNDO
+    // Without CLONE_SYSVSEM: the child starts with no undo list; its
+    // first SEM_UNDO operation creates one
 }
 
 /// Apply all of task `t`'s semaphore undo operations on its exit
