@@ -46,8 +46,7 @@ impl SeqBuf {
     /// [`Self::with_size`] for a size the caller's data sets: ENOMEM
     pub fn try_with_size(size: usize) -> Result<Self, KernelError> {
         let mut buf = Vec::new();
-        buf.try_reserve_exact(size)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        crate::util::kmem::try_reserve(&mut buf, size)?;
         Ok(Self {
             buf,
             overflow: false,
@@ -429,5 +428,13 @@ mod tests {
         assert!(out.starts_with(b"item-0000\n"));
         assert!(out.ends_with(b"item-0599\n"));
         assert_eq!(ops.stops.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn try_with_size_uses_kmem_bounds() {
+        assert_eq!(
+            SeqBuf::try_with_size(crate::util::kmem::MAX_KMALLOC + 1).err(),
+            Some(KernelError::OutOfMemory)
+        );
     }
 }
