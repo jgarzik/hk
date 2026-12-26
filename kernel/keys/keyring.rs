@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use crate::task::Task;
 use crate::util::error::KernelError;
 
-use super::key::{KEYRING_DEFAULT_PERM, Key, KeyPerm, KeySerial, SESSION_KEYRING_PERM};
+use super::key::{KEYRING_DEFAULT_PERM, Key, KeyPerm, KeyRef, KeySerial, SESSION_KEYRING_PERM};
 use super::types::keyring_key_type;
 use super::{
     KEY_SPEC_PROCESS_KEYRING, KEY_SPEC_SESSION_KEYRING, KEY_SPEC_THREAD_KEYRING,
@@ -246,9 +246,33 @@ fn find_keyring_by_name(desc: &str) -> Option<Arc<Key>> {
     None
 }
 
-/// Resolve a special keyring ID of task `t` to an actual keyring,
-/// optionally creating it
+/// The key `id` names for task `t`, with whether `t` possesses it
+/// (Linux lookup_user_key): a special keyring, made if `create` and it
+/// is not there, is possessed whatever its permissions; a key named by
+/// its serial only if the search of `t`'s keyrings finds it
+/// (`possessed`)
 pub fn resolve_special_keyring(
+    id: i32,
+    create: bool,
+    t: &Task,
+    uid: u32,
+    gid: u32,
+) -> Result<KeyRef, KernelError> {
+    if id > 0 {
+        let key = lookup_key(id).ok_or(KernelError::NoKey)?;
+        let possessed = possessed(&key, t);
+        return Ok(KeyRef { key, possessed });
+    }
+    let key = special_keyring(id, create, t, uid, gid)?;
+    Ok(KeyRef {
+        key,
+        possessed: true,
+    })
+}
+
+/// Task `t`'s keyring with the KEY_SPEC_* id `special_id`, optionally
+/// creating it
+fn special_keyring(
     special_id: i32,
     create: bool,
     t: &Task,
@@ -288,8 +312,6 @@ pub fn resolve_special_keyring(
         KEY_SPEC_SESSION_KEYRING => task_slot(|k| &mut k.session_keyring, "_ses"),
         KEY_SPEC_USER_KEYRING => user_slot(|k| &mut k.user_keyring, "_uid"),
         KEY_SPEC_USER_SESSION_KEYRING => user_slot(|k| &mut k.user_session_keyring, "_uid_ses"),
-        // Positive serial: look up directly
-        serial if serial > 0 => lookup_key(serial).ok_or(KernelError::NoKey),
         // Invalid special ID
         _ => Err(KernelError::NoKey),
     }
@@ -305,12 +327,12 @@ pub fn keyring_unlink(keyring: &Key, key: &Key) -> Result<(), KernelError> {
     keyring.keyring_remove(key.serial)
 }
 
-/// Whether task `t` possesses `key` (Linux: lookup_user_key finds it
-/// through search_process_keyrings): it is the thread, process or
-/// session keyring (the user-session keyring when there is no session
-/// keyring), or the search of one of them finds it, which needs SEARCH
-/// on the key and on every keyring on the way
-pub fn possessed(key: &Key, t: &Task) -> bool {
+/// Whether task `t` possesses `key`, named by its serial (Linux
+/// lookup_user_key: search_process_keyrings_rcu finds it): the search
+/// of its thread, process or session keyring (the user-session keyring
+/// when there is no session keyring) finds it, which needs SEARCH on
+/// that keyring, on the key and on every keyring on the way
+fn possessed(key: &Key, t: &Task) -> bool {
     let k = get_task_keyrings(t);
     let session = k.session_keyring.clone().or_else(|| {
         let uid = crate::task::current_uid().raw();
@@ -325,11 +347,16 @@ pub fn possessed(key: &Key, t: &Task) -> bool {
         .any(|r| r.keyring_finds(key))
 }
 
-/// Search all of task `t`'s process keyrings for a key
-pub fn search_process_keyrings(type_name: &str, description: &str, t: &Task) -> Option<Arc<Key>> {
+/// Search task `t`'s thread, process and session keyrings, each one
+/// possessed, for a key (Linux search_cred_keyrings_rcu): what is
+/// found is possessed
+pub fn search_process_keyrings(type_name: &str, description: &str, t: &Task) -> Option<KeyRef> {
     let k = get_task_keyrings(t);
     [k.thread_keyring, k.process_keyring, k.session_keyring]
         .into_iter()
         .flatten()
-        .find_map(|r| r.keyring_search_recursive(type_name, description).ok())
+        .find_map(|r| {
+            r.keyring_search_recursive(true, type_name, description)
+                .ok()
+        })
 }

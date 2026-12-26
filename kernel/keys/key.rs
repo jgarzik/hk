@@ -310,13 +310,11 @@ impl Key {
     /// SEARCH on this keyring, on each nested keyring it enters and on
     /// `key`; all are possessed as it goes, so the possessor bits count.
     pub(crate) fn keyring_finds(&self, key: &Key) -> bool {
-        if self.serial == key.serial {
-            return true;
-        }
         self.is_keyring()
-            && possessor_may(self, KEY_NEED_SEARCH)
-            && possessor_may(key, KEY_NEED_SEARCH)
-            && self.finds(key.serial, KEYRING_SEARCH_MAX_DEPTH)
+            && may(self, true, KEY_NEED_SEARCH)
+            && (self.serial == key.serial
+                || (may(key, true, KEY_NEED_SEARCH)
+                    && self.finds(key.serial, KEYRING_SEARCH_MAX_DEPTH)))
     }
 
     /// `serial` is linked in this keyring, or in a nested one the caller
@@ -330,7 +328,7 @@ impl Key {
         depth != 0
             && links
                 .iter()
-                .filter(|k| k.is_keyring() && possessor_may(k, KEY_NEED_SEARCH))
+                .filter(|k| k.is_keyring() && may(k, true, KEY_NEED_SEARCH))
                 .any(|k| k.finds(serial, depth - 1))
     }
 
@@ -507,44 +505,47 @@ impl Key {
             && !self.is_revoked()
     }
 
-    /// Recursively search this keyring and the nested keyrings the
-    /// caller may search (Linux search_nested_keyrings): a nested keyring
-    /// or a match without SEARCH permission is skipped; ENOKEY if nothing
-    /// is found, EACCES if only skipped keys matched
+    /// Search this keyring, held by a reference that is `possessed` or
+    /// not, and the nested keyrings the caller may search (Linux
+    /// keyring_search_rcu, search_nested_keyrings). What the search
+    /// meets has the possession of that reference, the key it returns
+    /// too (Linux ctx->possessed). EACCES without SEARCH on this
+    /// keyring; a nested keyring or a match without SEARCH is skipped;
+    /// ENOKEY if nothing is found, EACCES if only skipped keys matched.
     pub fn keyring_search_recursive(
         &self,
+        possessed: bool,
         type_name: &str,
         description: &str,
-    ) -> Result<Arc<Key>, KernelError> {
+    ) -> Result<KeyRef, KernelError> {
+        if !may(self, possessed, KEY_NEED_SEARCH) {
+            return Err(KernelError::PermissionDenied);
+        }
         let mut denied = false;
-        self.search_depth(
+        let s = Search {
+            possessed,
             type_name,
             description,
-            KEYRING_SEARCH_MAX_DEPTH,
-            &mut denied,
-        )
-        .ok_or(if denied {
-            KernelError::PermissionDenied
-        } else {
-            KernelError::NoKey
-        })
+        };
+        match self.search_depth(&s, KEYRING_SEARCH_MAX_DEPTH, &mut denied) {
+            Some(key) => Ok(KeyRef { key, possessed }),
+            None if denied => Err(KernelError::PermissionDenied),
+            None => Err(KernelError::NoKey),
+        }
     }
 
     /// At most `depth` nested keyrings deep (Linux KEYRING_SEARCH_MAX_DEPTH);
     /// a keyring's own keys before its nested keyrings
-    fn search_depth(
-        &self,
-        type_name: &str,
-        description: &str,
-        depth: u32,
-        denied: &mut bool,
-    ) -> Option<Arc<Key>> {
+    fn search_depth(&self, s: &Search<'_>, depth: u32, denied: &mut bool) -> Option<Arc<Key>> {
         if !self.is_keyring() {
             return None;
         }
         let links = self.links();
-        for key in links.iter().filter(|k| k.matches(type_name, description)) {
-            if check_key_permission(key, KEY_NEED_SEARCH) {
+        for key in links
+            .iter()
+            .filter(|k| k.matches(s.type_name, s.description))
+        {
+            if may(key, s.possessed, KEY_NEED_SEARCH) {
                 return Some(key.clone());
             }
             *denied = true;
@@ -554,8 +555,35 @@ impl Key {
         }
         links
             .iter()
-            .filter(|k| k.is_keyring() && check_key_permission(k, KEY_NEED_SEARCH))
-            .find_map(|k| k.search_depth(type_name, description, depth - 1, denied))
+            .filter(|k| k.is_keyring() && may(k, s.possessed, KEY_NEED_SEARCH))
+            .find_map(|k| k.search_depth(s, depth - 1, denied))
+    }
+}
+
+/// What a keyring search looks for, and whether the reference it began
+/// with is possessed (Linux keyring_search_context)
+struct Search<'a> {
+    possessed: bool,
+    type_name: &'a str,
+    description: &'a str,
+}
+
+/// A key as a lookup returned it: with whether the caller possesses it
+/// (Linux key_ref_t). A keyring named by its KEY_SPEC_* id is
+/// possessed; a key named by its serial if the search of the caller's
+/// keyrings finds it (lookup_user_key); what a keyring search or
+/// add_key's update finds has the possession of the keyring's reference
+/// (keyring_search_rcu, find_key_to_update).
+pub struct KeyRef {
+    pub key: Arc<Key>,
+    pub possessed: bool,
+}
+
+impl core::ops::Deref for KeyRef {
+    type Target = Key;
+
+    fn deref(&self) -> &Key {
+        &self.key
     }
 }
 
@@ -563,7 +591,7 @@ impl Key {
 /// bits (Linux `key_task_permission(make_key_ref(key, 0), ...)`), used by
 /// `find_keyring_by_name` where possession is not granted by lookup.
 pub fn check_key_permission_unpossessed(key: &Key, needed: u32) -> bool {
-    class_perm(key) & needed & 0xff == needed
+    may(key, false, needed)
 }
 
 /// The bits of `key`'s mask for the current task's class (Linux
@@ -584,23 +612,23 @@ fn class_perm(key: &Key) -> KeyPerm {
     }
 }
 
-/// Whether the current task may do `needed` to `key` as one who
-/// possesses it: the possessor bits add to its class's (Linux
-/// key_task_permission on a possessed key reference)
-fn possessor_may(key: &Key, needed: u32) -> bool {
-    (class_perm(key) | key.perm() >> 24) & needed & 0xff == needed
+/// Whether the current task may do `needed` (KEY_NEED_* bits) to `key`
+/// (Linux key_task_permission): its class's bits, and if it holds the
+/// key `possessed` the possessor's too. No root bypass: privileged
+/// operations check their own capability.
+fn may(key: &Key, possessed: bool, needed: u32) -> bool {
+    let mut perm = class_perm(key);
+    if possessed {
+        perm |= key.perm() >> 24;
+    }
+    perm & needed & 0xff == needed
 }
 
-/// Whether the current task may do `needed` (KEY_NEED_* bits) to `key`
-/// (Linux key_task_permission): its class's bits; a key the caller
-/// possesses (the search of its thread, process or session keyring
-/// finds it) adds the possessor bits. No root bypass: privileged
-/// operations check their own capability.
-pub fn check_key_permission(key: &Key, needed: u32) -> bool {
-    // The keyring search only when the class bits are not enough
-    check_key_permission_unpossessed(key, needed)
-        || (possessor_may(key, needed)
-            && super::keyring::possessed(key, &crate::task::current::current()))
+/// Whether the current task may do `needed` to the key `k` refers to,
+/// possessed or not as the lookup that returned `k` found (Linux
+/// key_task_permission on a key_ref_t)
+pub fn check_key_permission(k: &KeyRef, needed: u32) -> bool {
+    may(k, k.possessed, needed)
 }
 
 /// Default permissions for new keys

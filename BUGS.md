@@ -1529,20 +1529,32 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
-- **keys: possession is worked out per permission check, not by the
-  lookup** (C1). `check_key_permission` (`keys/key.rs`) asks
-  `keyring::possessed` about every key it checks. Linux carries
-  possession in the reference a lookup returns (key_ref_t).
-  lookup_user_key has a keyring named by its KEY_SPEC_* id possessed
-  whatever its permissions, the user and user-session keyrings too,
-  which `possessed` finds only when the search reaches them; one named
-  by its serial is possessed only if the search finds it, with SEARCH
-  on it, where `Key::keyring_finds` has a thread, process or session
-  keyring possessed without. keyring_search and find_key_to_update give
-  what they find the possession of the keyring reference they were
-  handed, where `Key::search_depth` and `sys_add_key` search the
-  caller's keyrings again for each key. Return the possession from the
-  lookup (`resolve_special_keyring`) and pass it on.
+- **keys: a new key gives its owner every right** (C1).
+  `KEY_DEFAULT_PERM` and `KEYRING_DEFAULT_PERM` (`keys/key.rs`) hold
+  KEY_USR_ALL, for the keys `sys_add_key` makes and for the thread,
+  process and user keyrings (`keyring::create_keyring`), and an
+  anonymous session keyring gets the named one's KEY_USR_LINK
+  (`SESSION_KEYRING_PERM`). Linux gives the owner VIEW only on a key
+  add_key makes (READ too on a keyring) and the possessor the rest
+  bar what the type cannot do (key_create_or_update); KEY_POS_ALL |
+  KEY_USR_VIEW on a thread or process keyring; VIEW and READ on an
+  anonymous session keyring (install_session_keyring); all but the
+  possessor's SETATTR on the user keyrings (look_up_user_keyrings). An
+  owner who does not possess a key may do with it here what Linux
+  refuses.
+- **keys: a task without a session keyring does not fall back on the
+  user session keyring** (C1). `keyring::special_keyring` answers
+  KEY_SPEC_SESSION_KEYRING with ENOKEY, or with a plain keyring it
+  makes; Linux lookup_user_key gives the user-session keyring, or
+  joins a new anonymous session (join_session_keyring).
+  `search_process_keyrings`, request_key's search, stops at the
+  session keyring where `possessed` and Linux
+  search_cred_keyrings_rcu go on to the user-session keyring. The
+  user keyrings are made only by a lookup that creates, and the user
+  keyring is not linked into the user-session keyring
+  (look_up_user_keyrings makes both at any lookup and links them).
+  `search_process_keyrings` also answers ENOKEY where every keyring it
+  searched refused (Linux EACCES).
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).

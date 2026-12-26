@@ -11,7 +11,7 @@ use crate::util::error::{KernelError, KernelResult};
 
 use super::key::{
     KEY_NEED_LINK, KEY_NEED_READ, KEY_NEED_SEARCH, KEY_NEED_SETATTR, KEY_NEED_VIEW, KEY_NEED_WRITE,
-    Key, check_key_permission,
+    Key, KeyRef, check_key_permission,
 };
 use super::keyring::{join_session_keyring, keyring_link, keyring_unlink, resolve_special_keyring};
 use super::remove_key;
@@ -23,21 +23,22 @@ fn current_cred() -> (u32, u32) {
     current::with_current_cred(|cred| (cred.uid.raw(), cred.gid.raw()))
 }
 
-/// The key `serial` names: a special keyring id (optionally created) or a
-/// positive key serial; ENOKEY
-fn find_key_create(serial: i32, create: bool) -> KernelResult<Arc<Key>> {
+/// The key `serial` names, possessed or not (Linux lookup_user_key): a
+/// special keyring id (optionally created) or a positive key serial;
+/// ENOKEY
+fn find_key_create(serial: i32, create: bool) -> KernelResult<KeyRef> {
     let (uid, gid) = current_cred();
     resolve_special_keyring(serial, create, &current::current(), uid, gid)
 }
 
 /// The key `serial` names: a special keyring id (not created) or a
 /// key serial; ENOKEY
-fn find_key(serial: i32) -> KernelResult<Arc<Key>> {
+fn find_key(serial: i32) -> KernelResult<KeyRef> {
     find_key_create(serial, false)
 }
 
 /// [`find_key_create`] for a keyring: ENOTDIR for another key
-fn find_keyring_create(serial: i32, create: bool) -> KernelResult<Arc<Key>> {
+fn find_keyring_create(serial: i32, create: bool) -> KernelResult<KeyRef> {
     let keyring = find_key_create(serial, create)?;
     if !keyring.is_keyring() {
         return Err(KernelError::NotDirectory);
@@ -46,12 +47,13 @@ fn find_keyring_create(serial: i32, create: bool) -> KernelResult<Arc<Key>> {
 }
 
 /// [`find_key`] for a keyring: ENOTDIR for another key
-fn find_keyring(serial: i32) -> KernelResult<Arc<Key>> {
+fn find_keyring(serial: i32) -> KernelResult<KeyRef> {
     find_keyring_create(serial, false)
 }
 
-/// `key` grants `perm` to the caller, else EACCES
-fn need(key: &Key, perm: u32) -> KernelResult<()> {
+/// `key` grants `perm` to the caller, who holds it possessed or not as
+/// its lookup found, else EACCES
+fn need(key: &KeyRef, perm: u32) -> KernelResult<()> {
     if check_key_permission(key, perm) {
         Ok(())
     } else {
@@ -60,10 +62,12 @@ fn need(key: &Key, perm: u32) -> KernelResult<()> {
 }
 
 /// KEYCTL_GET_KEYRING_ID: the serial of special keyring `special_id`,
-/// created first if `create`
+/// created first if `create`; SEARCH on it (Linux
+/// keyctl_get_keyring_ID: lookup_user_key KEY_NEED_SEARCH)
 pub fn keyctl_get_keyring_id(special_id: i32, create: bool) -> KernelResult<i32> {
-    let (uid, gid) = current_cred();
-    Ok(resolve_special_keyring(special_id, create, &current::current(), uid, gid)?.serial)
+    let key = find_key_create(special_id, create)?;
+    need(&key, KEY_NEED_SEARCH)?;
+    Ok(key.serial)
 }
 
 /// KEYCTL_JOIN_SESSION_KEYRING: join a named session keyring (creating it if
@@ -193,7 +197,7 @@ pub fn keyctl_link(key_serial: i32, keyring_serial: i32) -> KernelResult<()> {
     // user's key into its own keyring and then possess it
     need(&keyring, KEY_NEED_WRITE)?;
     need(&key, KEY_NEED_LINK)?;
-    keyring_link(&keyring, &key)
+    keyring_link(&keyring, &key.key)
 }
 
 /// KEYCTL_UNLINK: unlink key `key_serial` from keyring `keyring_serial`
@@ -221,7 +225,7 @@ pub fn keyctl_search(
     // KEY_NEED_SEARCH)
     need(&keyring, KEY_NEED_SEARCH)?;
     let dest = self::dest_keyring(dest_keyring, &current::current(), uid, gid)?;
-    let key = keyring.keyring_search_recursive(&type_name, &description)?;
+    let key = keyring.keyring_search_recursive(keyring.possessed, &type_name, &description)?;
     if key.is_revoked() {
         return Err(KernelError::KeyRevoked);
     }
@@ -244,26 +248,30 @@ pub(super) fn dest_keyring(
     }
     let dest = resolve_special_keyring(id, true, t, uid, gid)?;
     need(&dest, KEY_NEED_WRITE)?;
-    Ok(Some(dest))
+    Ok(Some(dest.key))
 }
 
-/// Link the key a search found into its destination: LINK on the key
-/// (EACCES), and the link's own error (ENOTDIR for a destination that
-/// is no keyring) is the search's (Linux keyctl_keyring_search,
-/// request_key_and_link)
-pub(super) fn link_found(dest: Option<&Key>, key: &Arc<Key>) -> KernelResult<()> {
+/// Link the key a search found into its destination: LINK on the key,
+/// possessed as the search found it (EACCES), and the link's own error
+/// (ENOTDIR for a destination that is no keyring) is the search's
+/// (Linux keyctl_keyring_search, request_key_and_link)
+pub(super) fn link_found(dest: Option<&Key>, key: &KeyRef) -> KernelResult<()> {
     let Some(dest) = dest else {
         return Ok(());
     };
     need(key, KEY_NEED_LINK)?;
-    keyring_link(dest, key)
+    keyring_link(dest, &key.key)
 }
 
 /// KEYCTL_READ: key `key_serial`'s payload into `buffer`, truncated;
 /// the payload's full size
 pub fn keyctl_read(key_serial: i32, buffer: UserPtr<u8>, buflen: usize) -> KernelResult<usize> {
     let key = find_key(key_serial)?;
-    need(&key, KEY_NEED_READ)?;
+    // READ on it, or it is possessed: the search of the caller's
+    // keyrings finds it (Linux keyctl_read_key: is_key_possessed)
+    if !key.possessed {
+        need(&key, KEY_NEED_READ)?;
+    }
     if key.is_revoked() {
         return Err(KernelError::KeyRevoked);
     }

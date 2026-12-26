@@ -24,6 +24,16 @@
 //!   caller's keyrings finds it (Linux lookup_user_key): through a
 //!   keyring the caller may not search, or without SEARCH on the key
 //!   itself, its possessor bits do not count
+//! - KEY_REF_SPEC, KEY_REF_SEARCH, KEY_REF_UPDATE, KEY_REF_READ,
+//!   KEY_REF_ID:
+//!   possession belongs to the reference a lookup returns (Linux
+//!   key_ref_t). A keyring named by its KEY_SPEC_* id is possessed
+//!   whatever its permissions; one named by its serial only if the
+//!   search of the caller's keyrings finds it, with SEARCH on it.
+//!   KEYCTL_SEARCH and add_key's update give the key they find the
+//!   possession of the keyring they were handed, whatever else links
+//!   it. A possessed key is read without READ. KEYCTL_GET_KEYRING_ID
+//!   needs SEARCH
 //! - KEY_SERIAL_RANDOM: serials are random (Linux key_alloc_serial), not
 //!   a counter a caller could predict or wrap: two keys made in a row
 //!   are not neighbours, and both are at least 3
@@ -36,7 +46,7 @@ use hk_syscall::{
     KEY_SPEC_USER_KEYRING, KEYCTL_CLEAR, KEYCTL_DESCRIBE, KEYCTL_GET_KEYRING_ID, KEYCTL_INVALIDATE,
     KEYCTL_LINK, KEYCTL_READ, KEYCTL_REVOKE, KEYCTL_SETPERM, KEYCTL_UNLINK, sys_add_key,
     sys_keyctl, sys_keyctl_get, sys_keyctl_join, sys_keyctl_search, sys_keyctl_update,
-    sys_request_key,
+    sys_request_key, sys_setresuid,
 };
 
 // Error codes
@@ -73,6 +83,174 @@ pub fn run_tests() {
     test_invalidate_perm();
     test_search_dest_err();
     test_possess_search();
+    crate::harness::isolated(b"KEY_REF", key_ref);
+}
+
+const KEY_POS_READ: u64 = 0x0200_0000;
+const KEY_POS_LINK: u64 = 0x1000_0000;
+const KEY_POS_ALL: u64 = 0x3f00_0000;
+const KEY_USR_ALL: u64 = 0x003f_0000;
+/// All a possessor does with a key but change its permissions
+const POS_USE: u64 = KEY_POS_VIEW | KEY_POS_READ | KEY_POS_WRITE | KEY_POS_SEARCH | KEY_POS_LINK;
+/// A special keyring id as a keyctl argument
+const fn spec(id: i32) -> u64 {
+    id as i64 as u64
+}
+const PROCESS: u64 = spec(KEY_SPEC_PROCESS_KEYRING);
+const USER: u64 = spec(KEY_SPEC_USER_KEYRING);
+
+fn setperm(k: u64, perm: u64) -> i64 {
+    sys_keyctl(KEYCTL_SETPERM, k, perm, 0, 0)
+}
+
+/// KEYCTL_DESCRIBE, which needs VIEW
+fn view(k: u64) -> i64 {
+    sys_keyctl_get(KEYCTL_DESCRIBE, k, &mut [0u8; 64])
+}
+
+fn link(k: i64, ring: u64) -> i64 {
+    sys_keyctl(KEYCTL_LINK, k as u64, ring, 0, 0)
+}
+
+fn unlink(k: i64, ring: u64) -> i64 {
+    sys_keyctl(KEYCTL_UNLINK, k as u64, ring, 0, 0)
+}
+
+/// The possession tests, as a user of its own in a process of its
+/// own: the user keyring is this test's, the process keyring is new,
+/// and with a new session keyring no search of the caller's keyrings
+/// reaches the user keyring
+fn key_ref() {
+    let uid = sys_setresuid(4242, 4242, 4242);
+    let ses = sys_keyctl_join(None);
+    if uid != 0 || ses <= 0 {
+        return crate::harness::fail_why(b"KEY_REF", b"setup", ses);
+    }
+    let ring = key_ref_ring();
+    key_ref_search(ring);
+    key_ref_update(ring);
+    key_ref_read();
+    key_ref_id();
+    // Last: it leaves the user keyring its possessor's alone
+    key_ref_spec();
+}
+
+/// KEYCTL_GET_KEYRING_ID needs SEARCH on the keyring it names, by id
+/// or by serial (Linux keyctl_get_keyring_ID: lookup_user_key
+/// KEY_NEED_SEARCH)
+fn key_ref_id() {
+    let mut t = crate::harness::T::new(b"KEY_REF_ID");
+    let id = |k: u64| sys_keyctl(KEYCTL_GET_KEYRING_ID, k, 1, 0, 0);
+    let ps = id(PROCESS);
+    t.ok(b"keyring", ps > 0, ps);
+    t.eq(
+        b"no search",
+        setperm(PROCESS, KEY_POS_ALL & !KEY_POS_SEARCH),
+        0,
+    );
+    t.eq(b"by id", id(PROCESS), EACCES);
+    t.eq(b"by serial", id(ps as u64), EACCES);
+    t.eq(b"search", setperm(PROCESS, KEY_POS_ALL), 0);
+    t.eq(b"by id again", id(PROCESS), ps);
+    t.done();
+}
+
+/// A keyring by its id and by its serial
+fn key_ref_spec() {
+    let mut t = crate::harness::T::new(b"KEY_REF_SPEC");
+    let id = |k: u64| sys_keyctl(KEYCTL_GET_KEYRING_ID, k, 1, 0, 0);
+    let (ps, us) = (id(PROCESS), id(USER));
+    t.ok(b"keyrings", ps > 0 && us > 0 && ps != us, us);
+    // Without SEARCH on it the search does not find the process
+    // keyring: by its serial it is not possessed
+    let shut = KEY_POS_ALL & !KEY_POS_SEARCH;
+    t.eq(b"process: no search", setperm(PROCESS, shut), 0);
+    t.ok(b"process by id: view", view(PROCESS) > 0, view(PROCESS));
+    t.eq(b"process by serial: view", view(ps as u64), EACCES);
+    t.eq(b"process: search", setperm(PROCESS, KEY_POS_ALL), 0);
+    t.ok(b"found: view", view(ps as u64) > 0, view(ps as u64));
+    // No search reaches the user keyring
+    t.eq(b"user: possessor only", setperm(USER, KEY_POS_ALL), 0);
+    t.ok(b"user by id: view", view(USER) > 0, view(USER));
+    t.eq(b"user by serial: view", view(us as u64), EACCES);
+    t.done();
+}
+
+/// A keyring only the user keyring links, with every right its owner's:
+/// usable by its serial, not possessed. 0 if it could not be made.
+fn key_ref_ring() -> i64 {
+    let empty: [u8; 0] = [];
+    let ring = sys_add_key(c"keyring", c"ref_ring", &empty, KEY_SPEC_PROCESS_KEYRING);
+    let ok = ring > 0
+        && setperm(ring as u64, KEY_POS_ALL | KEY_USR_ALL) == 0
+        && link(ring, USER) == 0
+        && unlink(ring, PROCESS) == 0;
+    if ok { ring } else { 0 }
+}
+
+/// A key with possessor rights only, made in the process keyring and
+/// linked into keyring `into` too
+fn pos_key(desc: &CStr, into: u64) -> i64 {
+    let k = sys_add_key(c"user", desc, b"x", KEY_SPEC_PROCESS_KEYRING);
+    let ok = k > 0 && setperm(k as u64, POS_USE) == 0 && link(k, into) == 0;
+    if ok { k } else { 0 }
+}
+
+/// KEYCTL_SEARCH: what it finds has the possession of the keyring
+/// searched (Linux keyring_search_rcu: ctx->possessed)
+fn key_ref_search(ring: i64) {
+    let mut t = crate::harness::T::new(b"KEY_REF_SEARCH");
+    let k = pos_key(c"ref_key", ring as u64);
+    t.ok(b"key", ring > 0 && k > 0, k);
+    let search = |r: u64, dest: u64| sys_keyctl_search(r, c"user", c"ref_key", dest);
+    // The process keyring links the key too, but the keyring searched
+    // is not possessed
+    t.eq(b"by serial", search(ring as u64, 0), EACCES);
+    t.eq(b"process keyring", search(PROCESS, 0), k);
+    // No search of the caller's keyrings finds the key now; the user
+    // keyring named by its id is possessed, and so is what it reaches
+    t.eq(b"unlink", unlink(k, PROCESS), 0);
+    t.eq(b"not possessed: view", view(k as u64), EACCES);
+    t.eq(b"user keyring", search(USER, 0), k);
+    // LINK on what was found, by the same reference
+    t.eq(b"user keyring, linked", search(USER, PROCESS), k);
+    t.ok(b"in process keyring", links(KEY_SPEC_PROCESS_KEYRING, k), k);
+    t.done();
+}
+
+/// add_key: the key it updates has the possession of the keyring it
+/// was given (Linux find_key_to_update, __key_update)
+fn key_ref_update(ring: i64) {
+    let mut t = crate::harness::T::new(b"KEY_REF_UPDATE");
+    let k = pos_key(c"ref_upd", ring as u64);
+    t.ok(b"key", ring > 0 && k > 0, k);
+    let add = |r: i32| sys_add_key(c"user", c"ref_upd", b"more", r);
+    // Possessed through the process keyring, but not by this reference
+    t.eq(b"by serial", add(ring as i32), EACCES);
+    // In the user keyring and out of the process keyring: possessed by
+    // this reference alone
+    t.eq(b"link", link(k, USER), 0);
+    t.eq(b"unlink", unlink(k, PROCESS), 0);
+    t.eq(b"not possessed: view", view(k as u64), EACCES);
+    t.eq(b"user keyring", add(KEY_SPEC_USER_KEYRING), k);
+    t.done();
+}
+
+/// KEYCTL_READ: a key the caller possesses is read without READ (Linux
+/// keyctl_read_key: is_key_possessed)
+fn key_ref_read() {
+    let mut t = crate::harness::T::new(b"KEY_REF_READ");
+    let k = sys_add_key(c"user", c"ref_read", b"x", KEY_SPEC_PROCESS_KEYRING);
+    t.ok(b"key", k > 0, k);
+    let read = |k: i64| sys_keyctl_get(KEYCTL_READ, k as u64, &mut [0u8; 8]);
+    let perm = KEY_POS_VIEW | KEY_POS_SEARCH | KEY_POS_LINK;
+    t.eq(b"no read", setperm(k as u64, perm), 0);
+    t.eq(b"possessed", read(k), 1);
+    // Held by the user keyring alone, it is not
+    t.eq(b"link", link(k, USER), 0);
+    t.eq(b"unlink", unlink(k, PROCESS), 0);
+    t.eq(b"not possessed", read(k), EACCES);
+    t.done();
 }
 
 /// Whether keyring `id` links the key `serial` (KEYCTL_READ of a

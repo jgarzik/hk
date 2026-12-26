@@ -76,10 +76,15 @@ pub fn sys_add_key(
     // A key of this type and description already in the keyring is
     // updated when the type can be, and is the key returned (Linux
     // __key_create_or_update -> find_key_to_update, __key_update: WRITE
-    // on that key). Otherwise the new key's link displaces it.
+    // on that key, possessed if the keyring's reference is). Otherwise
+    // the new key's link displaces it.
     if key_type.can_update()
-        && let Some(old) = dest_keyring.find_to_update(&type_name, &description)
+        && let Some(key) = dest_keyring.find_to_update(&type_name, &description)
     {
+        let old = super::key::KeyRef {
+            key,
+            possessed: dest_keyring.possessed,
+        };
         if !super::key::check_key_permission(&old, super::key::KEY_NEED_WRITE) {
             return Err(KernelError::PermissionDenied);
         }
@@ -111,7 +116,7 @@ pub fn sys_add_key(
     key_type.instantiate(&key, &payload)?;
     register_key(&key);
     // Link to destination keyring; on failure the key is freed here
-    keyring_link(&dest_keyring, &key)?;
+    keyring_link(&dest_keyring.key, &key)?;
     Ok(serial)
 }
 
