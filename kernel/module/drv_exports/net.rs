@@ -190,7 +190,8 @@ pub unsafe extern "C" fn hk_skb_dma_map(
         };
         let (Some(addr), true) = (a, n < max) else {
             if let Some(a) = a {
-                dma::dma_unmap_single_raw(a, p.len(), DmaDirection::ToDevice);
+                // SAFETY: the mapping just made, which no device was given
+                unsafe { dma::dma_unmap_single_raw(a, p.len(), DmaDirection::ToDevice) };
             }
             // SAFETY: the first `n` entries were written below
             unsafe { hk_skb_dma_unmap(out, n) };
@@ -219,7 +220,9 @@ pub unsafe extern "C" fn hk_skb_dma_unmap(segs: *const HkDmaSeg, n: usize) {
     for i in 0..n {
         // SAFETY: caller contract.
         let s = unsafe { segs.add(i).read() };
-        dma::dma_unmap_single_raw(s.addr, s.len as usize, DmaDirection::ToDevice);
+        // SAFETY: a mapping `hk_skb_dma_map` made, the device done with
+        // it (caller contract)
+        unsafe { dma::dma_unmap_single_raw(s.addr, s.len as usize, DmaDirection::ToDevice) };
     }
 }
 export_symbol!(hk_skb_dma_unmap);

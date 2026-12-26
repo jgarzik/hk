@@ -1048,6 +1048,13 @@ QEMU's xHCI hides all of them.
   `module/drv_exports/` converts with `DevId::try_new`, so a module
   cannot name a minor past 65535 (Linux: any of the 20 bits). Pass
   dev_t (major and minor as `u32`) at the next ABI revision.
+- `hk_dma_unmap_single`, `hk_dma_sync_for_cpu` and
+  `hk_dma_sync_for_device` are declared `safe fn` in the module ABI
+  (`abi/syms.rs`), though each has a memory-safety precondition (the
+  range is a live `hk_dma_map_single` mapping): the kernel's exports
+  (`module/drv_exports/dma.rs`) call the `unsafe` `hw::dma` functions on
+  the driver's word. Declare them `unsafe fn`, as `hk_dma_map_single`
+  is, at the next ABI revision.
 
 ## AHCI has no error recovery
 
@@ -1388,12 +1395,6 @@ layout (file splits and moves), C6 redesign.
   /chosen/stdout-path, of_setup_earlycon). Take the base from the DT
   stdout node; the console is set up before the device tree is read, so
   this reorders early boot.
-- **hw: safe DMA `*_raw` functions dereference caller-supplied
-  addresses** (C2). `dma_unmap_single_raw`, `dma_sync_for_cpu_raw` and
-  `dma_sync_for_device_raw` (`hw/dma.rs`) run `phys_to_virt` and arch
-  cache maintenance over any address and length. Make them and the unmap
-  and sync methods of `DmaOps` `unsafe fn` with `# Safety`; add `//
-  SAFETY:` in `module/drv_exports/dma.rs` and `net.rs`.
 - **arch: stale comments in arch, boot and printk** (C2). `main.rs` (a
   relocation note, phase numbers, `boot_platform_smp`);
   `arch/aarch64/mod.rs` (`early_init`, a nonexistent `kmain_aarch64`);

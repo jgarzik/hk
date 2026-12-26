@@ -149,14 +149,18 @@ fn decode_dma_dir(dir: u32) -> DmaDirection {
 /// Sync a DMA buffer for CPU access after device writes.
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_dma_sync_for_cpu(dma_addr: u64, size: usize, dir: u32) {
-    dma::dma_sync_for_cpu_raw(dma_addr, size, decode_dma_dir(dir));
+    // SAFETY: the driver's side of the module ABI (declared `safe` in
+    // `hk_abi`, so not checkable here): the range lies within a live
+    // `hk_dma_map_single` mapping made with `dir`
+    unsafe { dma::dma_sync_for_cpu_raw(dma_addr, size, decode_dma_dir(dir)) };
 }
 export_symbol!(hk_dma_sync_for_cpu);
 
 /// Sync a DMA buffer for device access after CPU writes.
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_dma_sync_for_device(dma_addr: u64, size: usize, dir: u32) {
-    dma::dma_sync_for_device_raw(dma_addr, size, decode_dma_dir(dir));
+    // SAFETY: as `hk_dma_sync_for_cpu`
+    unsafe { dma::dma_sync_for_device_raw(dma_addr, size, decode_dma_dir(dir)) };
 }
 export_symbol!(hk_dma_sync_for_device);
 
@@ -242,7 +246,10 @@ export_symbol!(hk_dma_map_single);
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32) {
     if dma_addr != 0 && size > 0 {
-        dma::dma_unmap_single_raw(dma_addr, size, decode_dma_dir(dir));
+        // SAFETY: the driver's side of the module ABI (declared `safe`
+        // in `hk_abi`, so not checkable here): what `hk_dma_map_single`
+        // returned for `size` and `dir`, the device done with it
+        unsafe { dma::dma_unmap_single_raw(dma_addr, size, decode_dma_dir(dir)) };
     }
 }
 export_symbol!(hk_dma_unmap_single);
