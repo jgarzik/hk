@@ -16,6 +16,14 @@
 //!   elsewhere than its solicited-node address
 //! - NDISC_DAD_STOP: an address that failed stays tentative
 //!   (addrconf_dad_stop), with IFA_F_DADFAILED beside
+//! - NDISC_NS_REPLY: who is answered and remembered. The answer comes
+//!   from the address asked for. A solicitation sent to the address
+//!   itself is answered without the override flag and the target's
+//!   link-layer address; one sent to a group without its sender's
+//!   link-layer address is not answered, the sender being unknown,
+//!   while one sent to the address itself has its sender solicited; a
+//!   solicitation for another node's address leaves no neighbour entry
+//!   for its sender
 
 use core::cell::Cell;
 
@@ -43,6 +51,7 @@ const NA_SOLICITED: u8 = 0x40;
 const NA_OVERRIDE: u8 = 0x20;
 const IFA_F_DADFAILED: u32 = 0x08;
 const IFA_F_TENTATIVE: u32 = 0x40;
+const NDA_DST: u16 = 1;
 const IFA_FLAGS: u16 = 8;
 
 const ANY: [u8; 16] = [0; 16];
@@ -60,6 +69,7 @@ pub fn run_tests() {
     in_netns(b"NDISC_NS_VALID", valid);
     in_netns(b"NDISC_NS_DAD", dad);
     in_netns(b"NDISC_DAD_STOP", dad_stop);
+    in_netns(b"NDISC_NS_REPLY", reply);
 }
 
 /// A node that is not there: its link-local address and Ethernet
@@ -172,6 +182,10 @@ struct Seen {
     /// Its advertisement for TARGET: the Ethernet destination, the
     /// flags, the length of the ICMPv6 message
     na: Option<([u8; 6], u8, usize)>,
+    /// The address that advertisement came from
+    from: [u8; 16],
+    /// It solicited the sender, `Sol::src`
+    ns: bool,
     /// The advertisement for MARK came
     mark: bool,
 }
@@ -226,11 +240,14 @@ impl Pair {
             return seen;
         }
         let mut buf = [0u8; 256];
-        let nd =
-            |f: &[u8], _: &Sll| f.len() >= ICMP + 24 && f[6..12] == self.far_mac && f[ICMP] == NA;
+        let nd = |f: &[u8], _: &Sll| {
+            f.len() >= ICMP + 24 && f[6..12] == self.far_mac && (f[ICMP] == NA || f[ICMP] == NS)
+        };
         while let Some((n, _)) = find(self.tap, &mut buf, ms, &nd) {
             let about = &buf[ICMP + 8..ICMP + 24];
-            if about == MARK {
+            if buf[ICMP] == NS {
+                seen.ns |= about == s.src;
+            } else if about == MARK {
                 if buf[..6] == mac {
                     seen.mark = true;
                     break;
@@ -239,9 +256,28 @@ impl Pair {
                 let mut to = [0u8; 6];
                 to.copy_from_slice(&buf[..6]);
                 seen.na = Some((to, buf[ICMP + 4] & 0x60, n - ICMP));
+                seen.from.copy_from_slice(&buf[ETH + 8..ETH + 24]);
             }
         }
         seen
+    }
+
+    /// Whether the far end has a neighbour entry for `a`
+    fn neighbour(&mut self, a: [u8; 16]) -> bool {
+        let mut found = false;
+        let far = self.far;
+        let mut r = Req::new(
+            RTM_GETNEIGH,
+            0,
+            &[AF_INET6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        self.nl.dump(&mut r, &mut |m| {
+            found |= m.ty == RTM_NEWNEIGH
+                && m.body.len() >= 12
+                && m.u32_at(4) == far
+                && m.attr(12, NDA_DST) == Some(&a);
+        });
+        found
     }
 
     /// The flags of address `a` at the far end
@@ -405,6 +441,66 @@ fn dad_stop(name: &'static [u8]) -> bool {
     let f = fail(&mut t, &mut p);
     let both = IFA_F_DADFAILED | IFA_F_TENTATIVE;
     t.ok(b"flags", f & both == both, f.into());
+    close(p.tap);
+    !t.failed()
+}
+
+fn reply(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut p) = Pair::new(&mut t) else {
+        return false;
+    };
+    // To the address itself: solicited, no override, no option
+    let (src, mac) = node(0xb1);
+    let s = Sol {
+        dst: TARGET,
+        ..Sol::new(src, TARGET, &slla(mac))
+    };
+    let seen = p.ask(&s, 2000);
+    t.ok(b"marker", seen.mark, 0);
+    let want = Some((mac, NA_SOLICITED, 24));
+    let (_, flags, len) = seen.na.unwrap_or_default();
+    t.ok(
+        b"unicast",
+        seen.na == want,
+        i64::from(flags) * 1000 + len as i64,
+    );
+    t.ok(
+        b"from the address",
+        seen.from == TARGET,
+        seen.from[15].into(),
+    );
+
+    // To the group by a stranger who does not say where it is
+    let (src, _) = node(0xb2);
+    let seen = p.ask(&Sol::new(src, TARGET, &[]), 2000);
+    t.ok(b"marker", seen.mark, 0);
+    t.ok(b"stranger not answered", seen.na.is_none(), 0);
+    t.ok(b"stranger not solicited", !seen.ns, 0);
+
+    // To the address itself by one: it is asked where it is
+    let (src, _) = node(0xb4);
+    let s = Sol {
+        dst: TARGET,
+        ..Sol::new(src, TARGET, &[])
+    };
+    let seen = p.ask(&s, 2000);
+    t.ok(b"marker", seen.mark, 0);
+    t.ok(b"sender solicited", seen.ns, 0);
+
+    // For another node's address
+    let (src, mac) = node(0xb3);
+    let mut other = TARGET;
+    other[15] = 0x99;
+    let seen = p.ask(&Sol::new(src, other, &slla(mac)), 2000);
+    t.ok(b"marker", seen.mark, 0);
+    t.ok(b"not remembered", !p.neighbour(src), 0);
+    // For ours: remembered
+    let (src, mac) = node(0xb5);
+    let seen = p.ask(&Sol::new(src, TARGET, &slla(mac)), 2000);
+    t.ok(b"marker", seen.mark, 0);
+    t.ok(b"remembered", p.neighbour(src), 0);
+
     close(p.tap);
     !t.failed()
 }

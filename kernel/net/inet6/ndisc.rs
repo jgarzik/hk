@@ -239,65 +239,45 @@ pub fn ndisc_send_ns(
     );
 }
 
-/// Send Neighbor Advertisement (RFC 4861 section 4.4); `flags` combines `NA_FLAG_*`.
-pub fn ndisc_send_na(
-    net: &NetNamespace,
-    dev: &Arc<NetDevice>,
-    daddr: Ipv6Addr,
-    dst_mac: Lladdr,
-    target: Ipv6Addr,
-    flags: u8,
-) {
-    let saddr = ipv6_dev_get_saddr(net, Some(dev), daddr).unwrap_or(target);
-    let mut msg = [0u8; 32];
-    msg[0] = icmp6_ty::NEIGHBOR_ADVERTISEMENT;
-    msg[4] = flags;
-    msg[8..24].copy_from_slice(&target.octets());
-    msg[24] = ND_OPT_TARGET_LL_ADDR;
-    msg[25] = 1;
-    msg[26..32].copy_from_slice(&dev.mac());
-    send_nd_frame(
-        net,
-        dev,
-        saddr,
-        daddr,
-        dst_mac,
-        &msg,
-        icmp6_ty::NEIGHBOR_ADVERTISEMENT,
-    );
-}
-
-/// Send Neighbor Advertisement via the normal neighbour output path
-/// (`ndisc::output`), resolving `daddr` if it is not yet in the ND cache.
-/// Used for unicast Neighbor Solicitations that omit SLLAO (RFC 4861 7.2.4).
-fn ndisc_send_na_routed(
+/// Send a Neighbor Advertisement for our address `target` (RFC 4861
+/// section 4.4; Linux ndisc_send_na): from that address, with the
+/// `NA_FLAG_*` of `flags`, and with the device's link-layer address
+/// if `inc_opt`. It goes out as any packet does (`output`): to a
+/// group at once, to a neighbour once its address is known.
+fn ndisc_send_na(
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
     daddr: Ipv6Addr,
     target: Ipv6Addr,
     flags: u8,
+    inc_opt: bool,
 ) {
-    let saddr = ipv6_dev_get_saddr(net, Some(dev), daddr).unwrap_or(target);
     let mut msg = [0u8; 32];
     msg[0] = icmp6_ty::NEIGHBOR_ADVERTISEMENT;
     msg[4] = flags;
     msg[8..24].copy_from_slice(&target.octets());
-    msg[24] = ND_OPT_TARGET_LL_ADDR;
-    msg[25] = 1;
-    msg[26..32].copy_from_slice(&dev.mac());
+    let len = if inc_opt {
+        msg[24] = ND_OPT_TARGET_LL_ADDR;
+        msg[25] = 1;
+        msg[26..32].copy_from_slice(&dev.mac());
+        32
+    } else {
+        24
+    };
+    let msg = &msg[..len];
 
-    let total = IPV6_HLEN + msg.len();
+    let total = IPV6_HLEN + len;
     let Some(mut skb) = SkBuff::alloc_tx(total, Gfp::ATOMIC) else {
         return;
     };
     let Some(buf) = skb.put(total) else {
         return;
     };
-    let hdr = Ipv6Hdr::build(saddr, daddr, msg.len() as u16, NEXTHDR_ICMP, 255, 0, 0);
+    let hdr = Ipv6Hdr::build(target, daddr, len as u16, NEXTHDR_ICMP, 255, 0, 0);
     buf[..IPV6_HLEN].copy_from_slice(crate::util::pod::IntoBytes::as_bytes(&hdr));
-    buf[IPV6_HLEN..].copy_from_slice(&msg);
+    buf[IPV6_HLEN..].copy_from_slice(msg);
 
-    let init = pseudo_header_checksum(saddr, daddr, NEXTHDR_ICMP, msg.len() as u32);
+    let init = pseudo_header_checksum(target, daddr, NEXTHDR_ICMP, len as u32);
     let ck = finish(init, csum(&buf[IPV6_HLEN..]));
     buf[IPV6_HLEN + 2..IPV6_HLEN + 4].copy_from_slice(&ck.to_be_bytes());
 
@@ -497,19 +477,6 @@ fn recv_ns(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv
         Some(_) => return,
     };
 
-    // Update neighbor cache for sender when SLLAO is present.
-    if let Some(ll) = lladdr
-        && let Ok(n) = nd_tbl().create(dev, &neigh::key6(saddr), false)
-    {
-        let _ = nd_tbl().update(
-            &n,
-            Some(ll),
-            nud::STALE,
-            upd::WEAK_OVERRIDE | upd::OVERRIDE,
-            0,
-        );
-    }
-
     let Some(ifa) = dev.in6_dev().find_addr(target) else {
         return;
     };
@@ -527,29 +494,34 @@ fn recv_ns(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv
         0
     };
     if is_dad {
-        // Defend our non-tentative address with an unsolicited NA to ff02::1.
-        let dst = Ipv6Addr::ALL_NODES_LINK_LOCAL;
-        ndisc_send_na(net, dev, dst, mc_map(dst), target, rflag | NA_FLAG_OVERRIDE);
-    } else if let Some(ll) = lladdr {
-        ndisc_send_na(
-            net,
-            dev,
-            saddr,
-            ll,
-            target,
-            rflag | NA_FLAG_SOLICITED | NA_FLAG_OVERRIDE,
-        );
-    } else {
-        // Unicast NS without SLLAO (RFC 4861 7.2.4): reply via normal neighbour
-        // output so the solicitor's MAC is resolved if not yet cached.
-        ndisc_send_na_routed(
-            net,
-            dev,
-            saddr,
-            target,
-            rflag | NA_FLAG_SOLICITED | NA_FLAG_OVERRIDE,
-        );
+        // Defend the address before all nodes
+        let all = Ipv6Addr::ALL_NODES_LINK_LOCAL;
+        ndisc_send_na(net, dev, all, target, rflag | NA_FLAG_OVERRIDE, true);
+        return;
     }
+    // The sender becomes a neighbour if it says where it is or asked
+    // us alone; one that is none gets no answer
+    let inc = daddr.is_multicast();
+    let key = neigh::key6(saddr);
+    let known = nd_tbl().lookup(dev, &key);
+    let n = match known {
+        None if !inc || lladdr.is_some() => nd_tbl().create(dev, &key, false).ok(),
+        n => n,
+    };
+    let Some(n) = n else {
+        return;
+    };
+    let _ = nd_tbl().update(
+        &n,
+        lladdr,
+        nud::STALE,
+        upd::WEAK_OVERRIDE | upd::OVERRIDE,
+        0,
+    );
+    // Who asked a group cannot know better, nor where we are
+    let over = if inc { NA_FLAG_OVERRIDE } else { 0 };
+    let flags = rflag | NA_FLAG_SOLICITED | over;
+    ndisc_send_na(net, dev, saddr, target, flags, inc);
 }
 
 fn recv_na(dev: &Arc<NetDevice>, daddr: Ipv6Addr, raw: &[u8]) {
