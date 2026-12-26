@@ -1595,10 +1595,6 @@ layout (file splits and moves), C6 redesign.
   a regular file that lists bad pages and for a count above
   MAX_SWAP_BADPAGES, and setup_swap_map marks each listed slot of a
   device unusable. Do both, in `parse_header` and `SwapMap::new`.
-- **mm: swapon turns every lookup error into ENOENT** (C1). `sys_swapon`
-  (`mm/reclaim/swap/swapfile.rs`) maps the error of `path_lookup` to
-  ENOENT, hiding ENOTDIR, EACCES, ELOOP and ENAMETOOLONG; Linux returns
-  file_open_name's error. Propagate it.
 - **mm: a forced remote access cannot fault in a PROT_NONE page** (C1).
   `remote_vma` (`mm/vma/remote.rs`) admits a forced access (ptrace,
   /proc/pid/mem) to any VMA, but `fault_in` brings an absent page in by

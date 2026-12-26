@@ -17,6 +17,7 @@ pub fn run_tests() {
     println(b"=== Swap Tests ===");
 
     test_swapon_enoent();
+    test_swapon_lookup();
     test_swapon_bad_flags();
     test_swapoff_einval();
     test_swapon_invalid_header();
@@ -83,6 +84,21 @@ fn test_swapon_enoent() {
         print_num(ret);
         println(b")");
     }
+}
+
+/// swapon returns the path walk's own error (Linux file_open_name):
+/// ENOTDIR below a file, ELOOP for a symlink to itself
+fn test_swapon_lookup() {
+    let notdir = sys_swapon(c"/test.txt/swap", 0);
+    let link = c"/tmp/swap_loop";
+    hk_syscall::sys_symlinkat(link, -100, link);
+    let looped = sys_swapon(link, 0);
+    hk_syscall::sys_unlink(link);
+    crate::harness::verdict_detail(
+        b"SWAPON_LOOKUP",
+        notdir == -20 && looped == -40,
+        notdir * 100 + looped,
+    );
 }
 
 /// Flags outside SWAP_FLAGS_VALID (prio mask, PREFER, the three

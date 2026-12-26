@@ -901,9 +901,9 @@ pub fn sys_swapon(path: UserPtr<u8>, swap_flags: i32) -> KernelResult<()> {
     let ty = SwapType::alloc()?;
     let swap_type = ty.0;
     let path = user_path(path)?;
+    // The walk's own error (Linux file_open_name's)
     let swap_file =
-        crate::fs::namei::path_lookup(crate::fs::namei::Start::Cwd, &path, LookupFlags::open())
-            .map_err(|_| KernelError::NotFound)?;
+        crate::fs::namei::path_lookup(crate::fs::namei::Start::Cwd, &path, LookupFlags::open())?;
     let node = swap_file.dentry.get_inode().ok_or(KernelError::NotFound)?;
     // claim_swapfile: a block device opened and claimed for the swap's
     // life (Linux file_open_name O_EXCL: holder the swap area, EBUSY if
