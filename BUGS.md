@@ -1429,14 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: fanout delivery walks the group list by index with the lock
-  dropped** (C1). `fanout::deliver` (`net/packet/fanout.rs`) takes
-  `PacketTable.fanouts` for read once per index; a group removed
-  meanwhile (`retain`) shifts the later ones down, so one is skipped and
-  misses the frame, uncounted. Linux walks the ptype list under RCU
-  (dev_add_pack, __dev_remove_pack), where a removal hides no other
-  hook. Keep the groups on an `RcuList`, as `PacketTable.sklist`
-  (`net/packet/rcv.rs`); update `doc/LOCKING.md`.
 - **net: a netlink bind drops the generic netlink groups it may not
   join** (C1). `NlSock::bind` (`net/netlink/mod.rs`) binds, then joins
   only the groups `NlProto::owns` accepts. Linux netlink_bind calls the

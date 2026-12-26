@@ -82,7 +82,13 @@ pub struct Fanout {
     arr: SpinRwLock<Vec<Arc<PacketSock>>>,
     /// Members, running or not (Linux sk_ref; under `FANOUT`)
     sk_ref: AtomicU32,
+    /// In `PacketTable.fanouts`
+    link: crate::util::list::Link,
+    rcu: crate::sync::rcu::RcuHead,
 }
+
+crate::adapter!(pub(super) FanoutLink, Fanout, link);
+crate::rcu_head!(Fanout, rcu);
 
 /// A rolling member's statistics and flow history (Linux struct
 /// packet_rollover)
@@ -307,13 +313,11 @@ pub fn deliver(net: &Arc<crate::net::NetNamespace>, t: &Tap<'_>, proto: u16) {
     // Under RCU as the socket walk (Linux: ptype handlers run under
     // rcu_read_lock): a ring swap's grace period waits for the member's
     // delivery, so a ring is never last released here
-    let _rcu = crate::sync::rcu::read_lock();
-    let mut i = 0;
-    loop {
-        let Some(f) = net.packet.fanouts.read().get(i).cloned() else {
-            return;
-        };
-        i += 1;
+    //
+    // The groups too are walked under it (Linux: each is a hook on the
+    // ptype lists): one that leaves the list hides no other
+    let g = crate::sync::rcu::read_lock();
+    for f in net.packet.fanouts.iter_ref(&g) {
         if !f.wants(t, proto) {
             continue;
         }
@@ -404,13 +408,7 @@ pub fn add(s: &PacketSock, id: u16, type_flags: u16, max: u32) -> Result<(), Ker
         // Ephemeral flag for the first socket in the group
         flags &= !((FLAG_UNIQUEID >> 8) as u8);
     }
-    let found = net
-        .packet
-        .fanouts
-        .read()
-        .iter()
-        .find(|f| f.id == id)
-        .cloned();
+    let found = net.packet.fanouts.find(|f| f.id == id);
     let (num, ifindex) = s.bound();
     let f = match found {
         Some(f) => {
@@ -440,8 +438,11 @@ pub fn add(s: &PacketSock, id: u16, type_flags: u16, max: u32) -> Result<(), Ker
                 bpf: SpinRwLock::new(None),
                 arr: SpinRwLock::new(arr),
                 sk_ref: AtomicU32::new(0),
+                link: crate::util::list::Link::new(),
+                rcu: crate::sync::rcu::RcuHead::new(),
             })?;
-            list_add(net, f.clone())?;
+            // Linux list_add to fanout_list
+            net.packet.fanouts.push_back(f.clone());
             f
         }
     };
@@ -469,45 +470,31 @@ pub fn add(s: &PacketSock, id: u16, type_flags: u16, max: u32) -> Result<(), Ker
         }
     };
     if r.is_err() && f.sk_ref.load(Ordering::Relaxed) == 0 {
-        net.packet.fanouts.write().retain(|g| !Arc::ptr_eq(g, &f));
+        list_del(net, &f);
     }
     r
 }
 
-/// Add a group to the namespace's list (Linux list_add to
-/// fanout_list), `FANOUT` held: a full list is grown into a vector
-/// allocated before the spin lock, the old one freed after it
-fn list_add(net: &crate::net::NetNamespace, f: Arc<Fanout>) -> Result<(), KernelError> {
-    let (len, cap) = {
-        let l = net.packet.fanouts.read();
-        (l.len(), l.capacity())
-    };
-    let mut grown = None;
-    if len == cap {
-        // `FANOUT` keeps other writers out until the swap
-        grown = Some(KVec::try_with_capacity(cap * 2 + 4)?.into_vec());
+/// Take a group off the namespace's list, `FANOUT` held (Linux
+/// list_del of fanout_list): the list's reference goes after a grace
+/// period, when no tap walks over it any more
+fn list_del(net: &crate::net::NetNamespace, f: &Arc<Fanout>) {
+    let gone = net
+        .packet
+        .fanouts
+        .remove_first(|g| core::ptr::eq(g, Arc::as_ptr(f)));
+    if let Some(u) = gone {
+        u.defer();
     }
-    let old = {
-        let mut l = net.packet.fanouts.write();
-        let old = grown.map(|mut g| {
-            g.append(&mut l);
-            core::mem::replace(&mut *l, g)
-        });
-        debug_assert!(l.len() < l.capacity());
-        l.push(f);
-        old
-    };
-    drop(old);
-    Ok(())
 }
 
 /// Linux __fanout_id_is_free / fanout_find_new_id
 fn find_new_id(net: &crate::net::NetNamespace, next: &mut u16) -> Option<u16> {
-    let l = net.packet.fanouts.read();
+    let l = &net.packet.fanouts;
     let start = *next;
     let mut id = start;
     loop {
-        if !l.iter().any(|f| f.id == id) {
+        if l.find(|f| f.id == id).is_none() {
             *next = id.wrapping_add(1);
             return Some(id);
         }
@@ -527,11 +514,7 @@ pub fn release(s: &PacketSock) {
     };
     s.set_flag(pf::FANOUT, false);
     if f.sk_ref.fetch_sub(1, Ordering::Relaxed) == 1 {
-        s.sk.net
-            .packet
-            .fanouts
-            .write()
-            .retain(|g| !Arc::ptr_eq(g, &f));
+        list_del(&s.sk.net, &f);
         let old_bpf = f.bpf.write().take();
         drop(old_bpf);
     }
