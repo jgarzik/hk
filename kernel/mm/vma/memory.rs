@@ -275,15 +275,19 @@ pub fn copy_page_range(
         match walk_pte_range(src, from, vma_end, &mut c) {
             Ok(()) => break Ok(c.wp),
             // A pinned page needs a copy: allocate it with no lock but
-            // the mm locks held (it may reclaim), and go on from there
-            // (Linux copy_pte_range's -EAGAIN and folio_prealloc)
-            Err(CopyErr::Page(at)) => match super::fault::alloc_user() {
-                Some(p) => {
-                    c.spare = Some(p);
-                    from = at;
+            // the mm locks held (it may reclaim), charged to the
+            // forking task's memory cgroup, and go on from there (Linux
+            // copy_pte_range's -EAGAIN and folio_prealloc, which
+            // charges src_mm)
+            Err(CopyErr::Page(at)) => {
+                match super::fault::alloc_user_charged(crate::mm::memcontrol::ChargeKind::Anon) {
+                    Some(p) => {
+                        c.spare = Some(p);
+                        from = at;
+                    }
+                    None => break Err(KernelError::OutOfMemory),
                 }
-                None => break Err(KernelError::OutOfMemory),
-            },
+            }
             Err(CopyErr::Oom) => break Err(KernelError::OutOfMemory),
         }
     }

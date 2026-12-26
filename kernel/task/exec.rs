@@ -937,10 +937,15 @@ impl crate::util::elf::ElfSource for FileImage<'_> {
     }
 }
 
-/// A frame for the new image's user memory: stops at the kernel's
-/// reserve like any user page (`mm::vma::fault::alloc_user`), ENOMEM then
+/// A frame for the new image's user memory (its segments, stack and
+/// sigpage): stops at the kernel's reserve and is charged to the
+/// caller's memory cgroup like any user page
+/// (`mm::vma::fault::alloc_user_charged`; Linux brings these pages in
+/// by faults on the new mm, whose owner is the caller), ENOMEM if
+/// either fails
 fn user_frame() -> KernelResult<crate::mm::alloc::page::OwnedFrame> {
-    crate::mm::vma::fault::alloc_user().ok_or(KernelError::OutOfMemory)
+    crate::mm::vma::fault::alloc_user_charged(crate::mm::memcontrol::ChargeKind::Anon)
+        .ok_or(KernelError::OutOfMemory)
 }
 
 /// Personality flags cleared on set-id or capability-gaining exec

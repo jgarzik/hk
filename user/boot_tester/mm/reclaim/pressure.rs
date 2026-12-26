@@ -416,6 +416,7 @@ fn oom_cgroup_tests() {
     }
 
     oom_cgroup_score_adj();
+    memcg_exec_charge();
     oom_cgroup_biggest();
     oom_cgroup_remote_victim();
     oom_cgroup_inherited_limit();
@@ -526,6 +527,58 @@ fn oom_cgroup_score_adj() {
         b"OOM_CGROUP_SCORE_ADJ",
         ok,
         i64::from(st_vic) * 10000 + i64::from(st_prot) * 100 + oom_kill,
+    );
+}
+
+/// The pages execve builds for the new image are charged like any
+/// other user page (Linux: they come by the fault path, charged to the
+/// new mm's owner): a process that joined a cgroup and then called
+/// execve has no anonymous memory that memory.current leaves out
+fn memcg_exec_charge() {
+    const NAME: &[u8] = b"MEMCG_EXEC_CHARGE";
+    let cg = c"/sys/fs/cgroup/hk_exec_chg";
+    let procs = c"/sys/fs/cgroup/hk_exec_chg/cgroup.procs";
+    let cur_f = c"/sys/fs/cgroup/hk_exec_chg/memory.current";
+    let _ = sys_rmdir(cg);
+    let mut p = [0i32; 2];
+    if sys_mkdir(cg, 0o755) != 0 || sys_pipe2(&mut p, 0) != 0 {
+        let _ = sys_rmdir(cg);
+        verdict_detail(NAME, false, -1);
+        return;
+    }
+    let pid = sys_fork();
+    if pid == 0 {
+        // `boot_tester2 sleep` writes a byte to fd 3 and waits
+        if p[1] != 3 && hk_syscall::sys_dup3(p[1], 3, 0) != 3 {
+            sys_exit(30);
+        }
+        if !write_pid_to_procs(procs, sys_getpid()) {
+            sys_exit(31);
+        }
+        sys_execve(c"/bin/boot_tester2", &[c"boot_tester2", c"sleep"], &[]);
+        sys_exit(32);
+    }
+    sys_close(p[1] as u64);
+    let mut r = 0u8;
+    let n = sys_read(p[0] as u64, &mut r);
+    sys_close(p[0] as u64);
+    let status: Path = Path::new().with(b"/proc/").with(pid).with(b"/status");
+    let rss = proc_kb(&status, b"RssAnon:");
+    let mut cbuf = [0u8; 32];
+    let cn = read_small(cur_f, &mut cbuf);
+    let cur = if cn > 0 {
+        parse_i64(&cbuf[..cn as usize]).unwrap_or(-1)
+    } else {
+        -1
+    };
+    hk_syscall::sys_kill(pid, SIGKILL as u32);
+    sys_wait4(pid, None, 0, None);
+    sleep_ms(50);
+    let _ = sys_rmdir(cg);
+    verdict_detail(
+        NAME,
+        n == 1 && rss > 0 && cur >= rss * 1024,
+        cur / 1024 - rss,
     );
 }
 

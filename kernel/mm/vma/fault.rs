@@ -176,7 +176,7 @@ pub fn insert_driver_pages(
 /// A frame for user data: below the low watermark it wakes kswapd0 and
 /// reclaims on the slowpath down to min (Linux GFP_HIGHUSER_MOVABLE)
 #[track_caller]
-pub(crate) fn alloc_user() -> Option<crate::mm::alloc::page::OwnedFrame> {
+fn alloc_user() -> Option<crate::mm::alloc::page::OwnedFrame> {
     FRAME_ALLOCATOR.alloc_frame_gfp(Gfp::HIGHUSER_MOVABLE)
 }
 

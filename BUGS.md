@@ -1563,15 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm::vma::remote::access_remote_vm_read` and `_write` are the pieces.
   `test_remote_cow_race` (`user/boot_tester/mm/accounting/mmlock.rs`)
   skips its `/proc/self/mem` writes when the open fails.
-- **mm: exec's pages and fork's copies of pinned pages are not charged**
-  (C1). `copy_page_range` (`mm/vma/memory.rs`) and exec's `user_frame`
-  (`task/exec.rs`: image pages, the stack, the sigpage) call
-  `alloc_user` where every other user page comes from
-  `alloc_user_charged` (`mm/vma/fault.rs`): such pages carry no memcg,
-  so memory.current and memory.max miss them and memcg reclaim cannot
-  take them. Linux charges both (folio_prealloc; exec's pages come by
-  the fault path). Use `alloc_user_charged(ChargeKind::Anon)`; a failed
-  charge is ENOMEM.
 - **mm: mincore reports mapped pages only** (C1). `mincore_chunk`
   (`mm/vma/syscall.rs`) takes residency from `memory::resident`: present
   PTEs and huge PMDs. Linux also reports a file page that is in the page
