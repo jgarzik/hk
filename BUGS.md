@@ -140,6 +140,11 @@ A frame received on lo counts as our own, already routed
 keeps, and looks up any other, such as one from a packet socket, so that
 127/8 needs route_localnet and our own source address accept_local there
 too.
+There is no net.ipv4.ip_nonlocal_bind: `Inet::nonlocal_bind`
+(`net/inet/af_inet.rs`) knows the socket's FREEBIND and TRANSPARENT
+bits only (Linux inet_can_nonlocal_bind also takes the namespace's
+sysctl, which `NetSysctl` lacks). The AF_INET bind of TCP, UDP, raw
+and ping sockets and the v4-mapped bind of AF_INET6 ones go by it.
 CIPSO (`net/inet/options.rs`) is always refused (no DOI support).
 IP_TRANSPARENT binds and sends from foreign addresses, but nothing
 steers foreign traffic to a transparent socket (no netfilter TPROXY;
@@ -1233,11 +1238,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: no net.ipv4.ip_nonlocal_bind** (C1). `Inet::nonlocal_bind`
-  (`net/inet/af_inet.rs`) knows the socket's FREEBIND and TRANSPARENT
-  bits only; Linux inet_can_nonlocal_bind also takes the namespace's
-  sysctl, which `NetSysctl` lacks. The AF_INET bind of TCP, UDP, raw
-  and ping sockets and the v4-mapped bind of AF_INET6 ones go by it.
 - **fs: ramfs and tmpfs directories report nlink 1** (C1).
   `fs/filesystems/ramfs/mod.rs`: `mkdir` bumps neither the new directory
   nor its parent, `rmdir_entry` drops only the victim, a directory
