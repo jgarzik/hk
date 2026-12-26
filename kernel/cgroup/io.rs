@@ -1,8 +1,12 @@
 //! IO controller - block I/O bandwidth limits and accounting
 //!
-//! The IO controller provides:
-//! - Per-device bandwidth limits via io.max
-//! - Per-device statistics via io.stat
+//! The IO controller keeps:
+//! - The per-device limits of io.max
+//! - The per-device statistics file io.stat
+//!
+//! The limits are stored and read back; the block layer does not
+//! throttle by them and io.stat is empty (BUGS.md, "cgroup controller
+//! application gaps").
 //!
 //! # Control Files
 //!

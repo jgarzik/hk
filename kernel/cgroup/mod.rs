@@ -6,7 +6,8 @@
 //! This implementation follows the Linux cgroup v2 (unified hierarchy) model:
 //! - Single unified hierarchy
 //! - All controllers follow the same tree structure
-//! - Tasks can only be in leaf cgroups (no internal process constraint)
+//! - The no-internal-processes rule (tasks in leaf cgroups only) is not
+//!   enforced (BUGS.md, "cgroup controller application gaps")
 //!
 //! # Architecture
 //!
@@ -17,10 +18,10 @@
 //! # Controllers
 //!
 //! - `pids`: Limits number of tasks in a cgroup
-//! - `freezer`: Freeze/thaw task execution
-//! - `cpu`: CPU bandwidth limits and weights
-//! - `memory`: Memory usage limits and accounting
-//! - `io`: Block I/O bandwidth limits
+//! - `memory`: Memory usage limits and accounting (`mm/memcontrol.rs`)
+//! - `freezer`, `cpu`, `io`: `cgroup.freeze`, CPU bandwidth and weights,
+//!   and block I/O limits are stored and read back; nothing freezes or
+//!   throttles a task by them (BUGS.md, as above)
 
 use crate::fs::filesystems::kernfs::{KNode, KernfsRoot};
 use crate::sync::RwSem;
@@ -82,7 +83,6 @@ pub struct Cgroup {
     /// Only populated for controllers enabled on this cgroup
     subsys: RwSem<BTreeMap<ControllerType, Arc<CgroupSubsysState>>>,
 
-    /// Tasks currently in this cgroup (pid list for iteration)
     /// Member tasks, linked through `Task.cg_node` (Linux css_set->tasks
     /// under css_set_lock): nothing allocates to join
     tasks: SpinRwLock<crate::util::list::List<CgTask>>,
