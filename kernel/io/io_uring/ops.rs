@@ -15,6 +15,7 @@ use super::req::{IoReq, IssueFlags, IssueResult, OpData, OpenArgs, done};
 use super::{IoRing, Submit, poll, timeout};
 use crate::fs::FileRef;
 use crate::net::socket::{SOCK_CLOEXEC, SOCK_NONBLOCK};
+use crate::net::syscall::KMsg;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
@@ -254,13 +255,18 @@ pub fn prep_statx(
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
+    if sqe.buf_index != 0 || sqe.splice_fd_in != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     if sqe.flags & IOSQE_FIXED_FILE != 0 {
         return Err(KernelError::BadFd);
     }
+    let flags = sqe.op_flags as i32;
+    let name = crate::fs::namei::getname_maybe_null(UserPtr::new(sqe.addr), flags)?;
     Ok(OpData::Statx {
         dfd: sqe.fd,
-        path_addr: sqe.addr,
-        flags: sqe.op_flags as i32,
+        name,
+        flags,
         mask: sqe.len,
         statxbuf_addr: sqe.off,
     })
@@ -269,24 +275,16 @@ pub fn prep_statx(
 pub fn issue_statx(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
     let OpData::Statx {
         dfd,
-        path_addr,
+        name,
         flags,
         mask,
         statxbuf_addr,
-    } = req.data
+    } = &req.data
     else {
         return done(Err(KernelError::InvalidArgument));
     };
-    done(
-        crate::fs::syscall::sys_statx(
-            dfd,
-            UserPtr::new(path_addr),
-            flags,
-            mask,
-            UserPtr::new(statxbuf_addr),
-        )
-        .map(|()| 0),
-    )
+    let buf = UserPtr::new(*statxbuf_addr);
+    done(crate::fs::stat::do_statx(*dfd, name, *flags, *mask, buf).map(|()| 0))
 }
 
 // Socket operations (uniformly use `req.file`, supporting IOSQE_FIXED_FILE)
@@ -341,20 +339,21 @@ pub fn prep_connect(
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
-    Ok(OpData::Connect {
-        addr: sqe.addr,
-        addrlen: sqe.off,
-    })
+    if sqe.len != 0 || sqe.buf_index != 0 || sqe.op_flags != 0 || sqe.splice_fd_in != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let addr = crate::net::syscall::addr_arg(UserPtr::new(sqe.addr), sqe.off)?;
+    Ok(OpData::Connect { addr })
 }
 
 pub fn issue_connect(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
-    let OpData::Connect { addr, addrlen } = req.data else {
+    let OpData::Connect { addr } = &req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
     let Some(file) = req.file.as_ref() else {
         return done(Err(KernelError::BadFd));
     };
-    done(crate::net::syscall::connect_file(file, UserPtr::new(addr), addrlen).map(|()| 0))
+    done(crate::net::syscall::connect_file(file, addr).map(|()| 0))
 }
 
 /// The `ioprio` flags of a send or receive (Linux io_sendmsg_prep,
@@ -483,7 +482,7 @@ pub fn prep_sendmsg(
     }
     sr_flags(sqe, false)?;
     Ok(OpData::SendMsg {
-        msg: sqe.addr,
+        k: KMsg::send(UserPtr::new(sqe.addr))?,
         flags: sqe.op_flags,
     })
 }
@@ -496,7 +495,7 @@ pub fn issue_sendmsg(
     if issue_flags.contains(IssueFlags::NONBLOCK) && req.sqe_flags & IOSQE_ASYNC != 0 {
         return IssueResult::NeedAsync(req);
     }
-    let OpData::SendMsg { msg, flags } = req.data else {
+    let OpData::SendMsg { k, flags } = &req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
     let Some(file) = req.file.as_ref() else {
@@ -507,8 +506,8 @@ pub fn issue_sendmsg(
     } else {
         0
     };
-    let r = crate::net::syscall::sendmsg_file(file, UserPtr::new(msg), (flags | extra) as i32)
-        .map(cqe_count);
+    let r =
+        crate::net::syscall::sendmsg_file(file, k.clone(), (flags | extra) as i32).map(cqe_count);
     if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
         return IssueResult::NeedAsync(req);
     }
@@ -526,6 +525,7 @@ pub fn prep_recvmsg(
     }
     sr_flags(sqe, true)?;
     Ok(OpData::RecvMsg {
+        k: KMsg::recv(UserPtr::new(sqe.addr))?,
         msg: sqe.addr,
         flags: sqe.op_flags,
     })
@@ -539,7 +539,7 @@ pub fn issue_recvmsg(
     if issue_flags.contains(IssueFlags::NONBLOCK) && req.sqe_flags & IOSQE_ASYNC != 0 {
         return IssueResult::NeedAsync(req);
     }
-    let OpData::RecvMsg { msg, flags } = req.data else {
+    let OpData::RecvMsg { k, msg, flags } = &req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
     let Some(file) = req.file.as_ref() else {
@@ -550,7 +550,8 @@ pub fn issue_recvmsg(
     } else {
         0
     };
-    let r = crate::net::syscall::recvmsg_file(file, UserPtr::new(msg), (flags | extra) as i32)
+    let umsg = UserPtr::new(*msg);
+    let r = crate::net::syscall::recvmsg_file(file, k.clone(), umsg, (flags | extra) as i32)
         .map(cqe_count);
     if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
         return IssueResult::NeedAsync(req);

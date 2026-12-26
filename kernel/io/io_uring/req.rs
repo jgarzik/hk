@@ -25,6 +25,7 @@ use crate::block::dio::AsyncIo;
 use crate::fs::FileRef;
 use crate::io::kiocb;
 use crate::mm::vma::gup::PageSeg;
+use crate::net::syscall::KMsg;
 use crate::task::current::current;
 use crate::task::tasklist::{TaskRef, task_ref};
 use crate::task::{Cred, override_creds};
@@ -190,9 +191,11 @@ pub enum OpData {
         fd: i32,
         slot: u32,
     },
+    /// `name`: the path, copied in at prep (Linux io_statx_prep:
+    /// getname)
     Statx {
         dfd: i32,
-        path_addr: u64,
+        name: Vec<u8>,
         flags: i32,
         mask: u32,
         statxbuf_addr: u64,
@@ -202,9 +205,10 @@ pub enum OpData {
         addrlen_ptr: u64,
         flags: i32,
     },
+    /// The address, copied in at prep (Linux io_connect_prep:
+    /// move_addr_to_kernel)
     Connect {
-        addr: u64,
-        addrlen: u64,
+        addr: Vec<u8>,
     },
     Send {
         buf: u64,
@@ -216,11 +220,17 @@ pub enum OpData {
         len: u64,
         flags: u32,
     },
+    /// `k`: the msghdr, its iovec array and the destination address,
+    /// copied in at prep (Linux io_sendmsg_copy_hdr)
     SendMsg {
-        msg: u64,
+        k: KMsg,
         flags: u32,
     },
+    /// `k`: the msghdr and its iovec array, copied in at prep (Linux
+    /// io_recvmsg_copy_hdr); `msg`: the user msghdr the lengths and
+    /// flags go back to
     RecvMsg {
+        k: KMsg,
         msg: u64,
         flags: u32,
     },

@@ -11,6 +11,7 @@ pub mod openat2;
 pub mod ring;
 pub mod setup;
 mod sqe;
+mod stable;
 pub mod wait;
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -36,6 +37,7 @@ pub fn run_tests() {
     openat2::run_tests();
     cancel::run_tests();
     sqe::run_tests();
+    stable::run_tests();
 }
 
 /// `len` bytes of the ring `fd` at `off`

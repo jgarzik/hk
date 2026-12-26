@@ -398,6 +398,20 @@ pub fn sys_statx(
     mask: u32,
     buf: UserPtr<Statx>,
 ) -> KernelResult<()> {
+    // The name first, as Linux sys_statx (getname_uflags, then do_statx)
+    let path = getname_maybe_null(path_ptr, flags)?;
+    do_statx(dirfd, &path, flags, mask, buf)
+}
+
+/// statx of the name `path`, already copied in (Linux do_statx;
+/// io_uring copies the name when it takes the request)
+pub fn do_statx(
+    dirfd: i32,
+    path: &[u8],
+    flags: i32,
+    mask: u32,
+    buf: UserPtr<Statx>,
+) -> KernelResult<()> {
     const STATX_RESERVED: u32 = 0x8000_0000;
     if mask & STATX_RESERVED != 0 || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE {
         return Err(KernelError::InvalidArgument);
@@ -405,8 +419,7 @@ pub fn sys_statx(
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE) != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let path = getname_maybe_null(path_ptr, flags)?;
-    let p = filename_lookup(dirfd, &path, LookupFlags::at(flags))?;
+    let p = filename_lookup(dirfd, path, LookupFlags::at(flags))?;
     let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     let is_mnt_root = super::DentryRef::ptr_eq(&p.dentry, &p.mnt.root);
     Ok(buf.write(&fill_statx(&inode, mask, Some(&p.mnt), is_mnt_root)?)?)

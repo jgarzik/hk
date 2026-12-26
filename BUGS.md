@@ -1497,14 +1497,6 @@ layout (file splits and moves), C6 redesign.
   reader, EAGAIN nonblocking, else it blocks on a full pipe), also for
   a count of 0, where `do_sendfile` returns 0 at once.
 
-- **io: IORING_FEAT_SUBMIT_STABLE is set but user memory is read after
-  submit returns** (C1). `FEATURES` (`io/io_uring/mod.rs`) has the bit,
-  yet `issue_statx` (path), `issue_connect` (sockaddr), `issue_sendmsg`
-  and `issue_recvmsg` (msghdr, iovecs) in `io/io_uring/ops.rs` read user
-  memory at issue: in a worker, for an IOSQE_ASYNC or linked request,
-  after io_uring_enter returned. Linux copies at prep (io_statx_prep,
-  io_connect_prep, io_sendmsg_prep; accept's addrlen is read at issue
-  there too). Copy at prep, or drop the bit.
 - **io: any thread's exit cancels its armed io_uring polls and
   timeouts** (C1). `Tctx::cancel` (`io/io_uring/tctx.rs`) runs
   `cancel_deferred` and `cancel_armed` whatever its argument, and
