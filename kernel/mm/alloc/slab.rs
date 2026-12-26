@@ -532,11 +532,18 @@ impl KmemCache {
         }
     }
 
-    /// Allocate an object (null if memory is exhausted). A new slab is
-    /// made with interrupts as the caller had them, so its pages come
-    /// GFP_KERNEL (reclaiming) where the caller may sleep (Linux
-    /// cache_grow_begin enables interrupts for a blocking allocation).
+    /// Allocate an object of a cache that is used by name (null if
+    /// memory is exhausted, or failslab took it: Linux
+    /// slab_pre_alloc_hook; the heap's objects, [`Self::alloc_gfp`],
+    /// are injected where they are asked for, `util::kalloc` and
+    /// `util::kmem`). A new slab is made with interrupts as the caller
+    /// had them, so its pages come GFP_KERNEL (reclaiming) where the
+    /// caller may sleep (Linux cache_grow_begin enables interrupts for
+    /// a blocking allocation).
     pub fn alloc(&self) -> *mut u8 {
+        if crate::mm::alloc::fault_inject::should_failslab() {
+            return core::ptr::null_mut();
+        }
         self.alloc_gfp(Gfp::empty())
     }
 
@@ -1092,6 +1099,26 @@ pub mod tests {
         // SAFETY: an object of a `Stable` cache whose slab is still the
         // cache's: its state stays constructed
         unsafe { &(*(o as *const Stable)).state }
+    }
+
+    /// A cache's own object is an allocation failslab reaches (Linux
+    /// slab_pre_alloc_hook: should_failslab)
+    #[test]
+    fn failslab_takes_a_cache_object() {
+        use crate::mm::alloc::fault_inject::{fail_nth, set_fail_nth};
+        let (c, _) = typesafe();
+        set_fail_nth(2);
+        let first = c.alloc();
+        assert!(!first.is_null());
+        assert!(c.alloc().is_null());
+        assert_eq!(fail_nth(), 0);
+        let again = c.alloc();
+        assert!(!again.is_null());
+        // SAFETY: two objects of `c`, ours, freed once
+        unsafe {
+            c.free(first);
+            c.free(again);
+        }
     }
 
     /// An object freed and handed out again keeps its constructed part:
