@@ -1431,20 +1431,23 @@ layout (file splits and moves), C6 redesign.
   working freezer) and `Cgroup.tasks`; `ipc/mod.rs` (Mutex/RwLock for
   the spinlock `KernIpcPerm.lock`); `sys_unshare` (promises EINVAL) and
   a "Future namespaces" note in `ns/mod.rs`; `ns/uts.rs`. Rewrite.
-- **tree-wide: `allow` with no reason where STYLE requires `expect`**
-  (C2). `#[allow(clippy::too_many_arguments)]` in `fs/namei/rcu.rs`
-  and `gfx`. Replace the long argument lists with parameter structs.
-- **tree-wide: trait methods nothing calls** (C2). `CharDevice::name`,
-  `Consw::name`, `Consw::con_clear` and `MqOps::into_any` sit under
-  `expect(dead_code)`; `TtyDriver::carrier_raised` has test callers
-  only. They keep `ModCharDev.name` and `EVDEV_NAMES` alive. Delete methods, impls and backing fields, or give
-  `CharDevice::name` a consumer (/proc/devices).
+- **gfx: `allow` with no reason where STYLE requires `expect`** (C2).
+  `#[allow(clippy::too_many_arguments)]` in `gfx/core.rs`, `gfx/fb.rs`
+  and `gfx/mod.rs`. Replace the long argument lists with parameter
+  structs.
+- **tree-wide: trait methods nothing calls** (C2). `Consw::name` and
+  `Consw::con_clear` sit under `expect(dead_code)`;
+  `TtyDriver::carrier_raised` has test callers only. `ModCharDev.name`,
+  `GfxCharDevice.name`, `EvdevSlotCharDevice.name` and `EVDEV_NAMES`
+  fed the deleted `CharDevice::name` and have no reader. Delete the
+  methods, impls and fields; record the then-unused `name` arguments
+  of `hk_register_chardev` with the module ABI.
 - **tree-wide: provisional and history comments** (C2). "for now"/TODO
   markers, review-finding and commit references, and sentences that
   narrate earlier states, beyond the per-subsystem lists above; STYLE
-  wants current behaviour only. Left: `fs/`, `io/`, `block/`, `tty/`,
-  `input/`, `gfx/`, `module/`, `bpf/`, `seccomp/`, `cgroup/`, `ns/`,
-  `keys/`, `ipc/`, `util/`.
+  wants current behaviour only. Left: `tty/`, `input/`, `gfx/`,
+  `module/`, `bpf/`, `seccomp/`, `cgroup/`, `ns/`, `keys/`, `ipc/`,
+  `util/`.
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).
