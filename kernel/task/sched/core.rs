@@ -1713,9 +1713,8 @@ pub extern "C" fn write_child_tid_if_needed() {
         // Its own number, in its namespace (Linux schedule_tail:
         // task_pid_vnr(current))
         let nr = crate::task::pid::vnr(me.tid()) as i32;
-        if put_user::<i32>(addr, nr).is_err() {
-            printkln!("CLONE: CLONE_CHILD_SETTID write failed in child");
-        }
+        // A failed write is ignored (Linux schedule_tail)
+        let _ = put_user::<i32>(addr, nr);
     }
 }
 

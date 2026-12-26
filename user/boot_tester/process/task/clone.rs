@@ -1,27 +1,35 @@
 //! clone flag dependencies, clone3 size validation, and what a clone
-//! waits for (run on hk and real Linux)
+//! waits for and writes (run on hk and real Linux)
 //!
 //! - VFORK_KILLABLE: SIGKILL ends a parent that waits for its vfork
 //!   child to exec or exit (Linux wait_for_vfork_done: TASK_KILLABLE),
 //!   while the child lives on
+//! - CLONE_TID_FAULT_QUIET: a clone whose parent_tid and child_tid
+//!   pointers cannot be written makes the child all the same (Linux
+//!   ignores put_user's result) and puts nothing in the kernel log
 
-use crate::harness::pass;
+use crate::harness::{R, check, pass, report_r};
 use crate::helpers::{print, print_num, println, sleep_ms};
 use crate::signal::jobctl::in_child;
 use hk_syscall::{
-    CLONE_SIGHAND, CLONE_VFORK, PR_SET_CHILD_SUBREAPER, sys_clone, sys_exit, sys_fork, sys_kill,
-    sys_pipe2, sys_prctl, sys_read, sys_setpgid, sys_wait4, sys_write,
+    CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_SIGHAND, CLONE_VFORK, PR_SET_CHILD_SUBREAPER,
+    clone_raw, sys_clone, sys_exit, sys_fork, sys_kill, sys_pipe2, sys_prctl, sys_read,
+    sys_setpgid, sys_syslog, sys_wait4, sys_write,
 };
 use hk_syscall::{SYS_CLONE3, syscall6};
 
 const SIGKILL: u32 = 9;
 const SIGCHLD: u64 = 17;
 const WNOHANG: i32 = 1;
+const SYSLOG_ACTION_READ_ALL: i32 = 3;
+/// Never mapped: below mmap_min_addr
+const UNMAPPED: u64 = 8;
 
 pub fn run_tests() {
     test_clone3_big_struct();
     clone_flag_deps();
     in_child(b"VFORK_KILLABLE", vfork_killable);
+    report_r(b"CLONE_TID_FAULT_QUIET", clone_tid_quiet());
 }
 
 /// clone with `flags`: the child (if the kernel made one) exits at once
@@ -136,4 +144,26 @@ fn vfork_killable() -> i32 {
         return 4;
     }
     0
+}
+
+fn clone_tid_quiet() -> R {
+    let flags = CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | SIGCHLD;
+    // SAFETY: a fork (no CLONE_VM); both tid addresses are ones the
+    // kernel cannot write
+    let c = unsafe { clone_raw(flags, 0, UNMAPPED, UNMAPPED, 0) };
+    if c == 0 {
+        sys_exit(0);
+    }
+    check(b"clone", c > 0, c)?;
+    let mut st = 0i32;
+    let w = sys_wait4(c, Some(&mut st), 0, None);
+    check(b"child exit", w == c && st == 0, i64::from(st))?;
+    // The log's tail: what the clone printed would be at its end
+    let mut log = [0u8; 4096];
+    let n = sys_syslog(SYSLOG_ACTION_READ_ALL, &mut log);
+    check(b"syslog", n >= 0, n)?;
+    let said = log[..n as usize]
+        .windows(19)
+        .any(|w| w == b"SETTID write failed");
+    check(b"log line", !said, 1)
 }

@@ -1313,10 +1313,9 @@ pub fn do_clone(config: CloneConfig) -> KernelResult<Tid> {
     let child_vnr = crate::task::pid::vnr(child_tid);
     if config.flags & CLONE_PARENT_SETTID != 0 && config.parent_tidptr != 0 {
         use crate::uaccess::put_user;
-        if put_user::<i32>(config.parent_tidptr, child_vnr as i32).is_err() {
-            // Continue even if write fails - Linux does the same
-            printkln!("CLONE: CLONE_PARENT_SETTID write failed");
-        }
+        // A failed write is ignored (Linux kernel_clone: put_user's
+        // result is not read)
+        let _ = put_user::<i32>(config.parent_tidptr, child_vnr as i32);
     }
 
     // CLONE_VFORK: the completion must be in place before the child can
@@ -1376,9 +1375,8 @@ fn install_clone_tid_ptrs(child_task: &TaskRef, child_tid: Tid, flags: u64, chil
     }
     if flags & (CLONE_CHILD_SETTID | CLONE_VM) == (CLONE_CHILD_SETTID | CLONE_VM) {
         let own = crate::task::pid::nr_ns(child_tid, child_task.pid_ns()) as i32;
-        if crate::uaccess::put_user::<i32>(child_tidptr, own).is_err() {
-            printkln!("CLONE: CLONE_CHILD_SETTID write failed");
-        }
+        // A failed write is ignored (Linux schedule_tail)
+        let _ = crate::uaccess::put_user::<i32>(child_tidptr, own);
     }
 }
 

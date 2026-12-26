@@ -1727,12 +1727,6 @@ layout (file splits and moves), C6 redesign.
   or is throttled. Linux __schedule clears it after pick_next_task,
   under the rq lock. Clear it under the lock on the switching path only;
   on the early return leave it set, or pick (`yield_cpu`).
-- **task: a failed clone TID write prints to the kernel log** (C1).
-  `do_clone` and `install_clone_tid_ptrs` (`task/fork.rs`) and
-  `write_child_tid_if_needed` (`task/sched/core.rs`) call `printkln!`,
-  with no rate limit, when the user's parent_tid or child_tid pointer
-  cannot be written: any user can flood the log. Linux kernel_clone and
-  schedule_tail ignore put_user's result. Delete the prints.
 - **task: getgroups builds its reply with an infallible allocation**
   (C1). `sys_getgroups` (`task/id.rs`) collects the group list into a
   `Vec` inside `with_current_cred`; its size follows an earlier
