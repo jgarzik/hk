@@ -733,7 +733,7 @@ fn do_sendfile_to_file(
     out_file: &FileRef,
     count: usize,
 ) -> KernelResult<usize> {
-    if !in_file.ops().can_splice_read(in_file) {
+    if !in_file.ops().can_splice_read(in_file) || !out_file.ops().can_splice_write(out_file) {
         return Err(KernelError::InvalidArgument);
     }
     let mut buf = bounce_page()?;

@@ -536,11 +536,8 @@ impl Key {
         type_name: &str,
         description: &str,
     ) -> Result<KeyRef, KernelError> {
-        match self.state() {
-            KeyState::Dead => return Err(KernelError::NoKey),
-            KeyState::Revoked => return Err(KernelError::KeyRevoked),
-            KeyState::Uninstantiated => return Err(KernelError::NoKey),
-            KeyState::Instantiated => {}
+        if !self.is_instantiated() {
+            return Err(KernelError::NoKey);
         }
         if !may(self, possessed, KEY_NEED_SEARCH) {
             return Err(KernelError::PermissionDenied);
