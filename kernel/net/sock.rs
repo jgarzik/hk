@@ -847,9 +847,15 @@ impl Sock {
     }
 
     /// Poll found the socket unwritable: the next `write_space` raises
-    /// SIGIO (Linux tcp_poll / unix_dgram_poll sk_set_bit(NOSPACE))
+    /// SIGIO (Linux tcp_poll / unix_dgram_poll / datagram_poll
+    /// sk_set_bit(NOSPACE))
     pub fn set_nospace(&self) {
         self.wq_flags.fetch_or(wqf::NOSPACE, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub fn nospace(&self) -> bool {
+        self.wq_flags.load(Ordering::Acquire) & wqf::NOSPACE != 0
     }
 
     /// A sender found no room with `timeo` left: one that will not wait

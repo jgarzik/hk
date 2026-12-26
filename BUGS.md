@@ -1194,11 +1194,6 @@ layout (file splits and moves), C6 redesign.
   protocol's handler (ip6_sk_update_pmtu after ip6_sk_accept_pmtu in
   __udp6_lib_err, tcp_v6_mtu_reduced), and __ip6_rt_update_pmtu ignores
   an MTU below IPV6_MIN_MTU.
-- **net: packet sockets get no write-space SIGIO** (C1).
-  `Sock::wmem_wait` (`net/wmem.rs`), which AF_PACKET sends use, never
-  calls `send_nospace`, and packet poll does not set NOSPACE, so
-  `wake_async` skips the socket (Linux sock_alloc_send_pskb,
-  datagram_poll). Arm it in both; add a boot_tester SIGIO case.
 - **fs: ramfs and tmpfs directories report nlink 1** (C1).
   `fs/filesystems/ramfs/mod.rs`: `mkdir` bumps neither the new directory
   nor its parent, `rmdir_entry` drops only the victim, a directory

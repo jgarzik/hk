@@ -123,7 +123,9 @@ impl Sock {
 
     /// Wait for room to send another skb (Linux sock_alloc_send_pskb):
     /// the pending error first; EPIPE once sending is shut down; EAGAIN
-    /// without waiting or at the end of SO_SNDTIMEO
+    /// without waiting or at the end of SO_SNDTIMEO. A sender that
+    /// leaves without room has armed the write-space SIGIO
+    /// (`send_nospace`)
     pub fn wmem_wait(&self, nonblock: bool) -> Result<(), KernelError> {
         use crate::net::sock::SEND_SHUTDOWN;
         let mut timeo = self.snd_timeo(nonblock);
@@ -138,6 +140,7 @@ impl Sock {
             if self.wmem_room() {
                 return Ok(());
             }
+            self.send_nospace(timeo);
             timeo = self.wait(timeo, || self.wmem_room() || shut() || self.has_err())?;
         }
     }
@@ -216,5 +219,20 @@ mod tests {
         // Again: nothing more is given back
         s.0.free();
         assert_eq!(s.0.wmem(), 0);
+    }
+
+    /// Linux sock_alloc_send_pskb: a sender that finds the buffer full
+    /// and does not wait sets SOCKWQ_ASYNC_NOSPACE, so that the skb
+    /// freed next raises SIGIO (sock_def_write_space)
+    #[test]
+    fn full_buffer_arms_nospace() {
+        let s = sock();
+        assert_eq!(s.0.wmem_wait(true), Ok(()));
+        assert!(!s.0.nospace());
+        let full = Charge::new(s.clone(), s.0.sndbuf() as usize);
+        assert_eq!(s.0.wmem_wait(true), Err(KernelError::WouldBlock));
+        assert!(s.0.nospace());
+        drop(full);
+        assert_eq!(s.0.wmem_wait(true), Ok(()));
     }
 }
