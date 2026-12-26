@@ -1615,11 +1615,6 @@ layout (file splits and moves), C6 redesign.
   KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
   know; Linux lookup_user_key answers EINVAL for those (only
   keyctl_read_key turns every lookup error into ENOKEY).
-- **mm: vmalloc drains interrupt-freed areas once** (C1).
-  `vmalloc::alloc` calls `drain_deferred` before its `Gfp::NOFAIL`
-  loop, not in it: areas an interrupt handler frees meanwhile (`free`,
-  onto `DEFERRED`) are never put back, and with the area full the
-  loop does not end. Drain in each round.
 - **mm: boot tests missing for three behaviours** (C1).
   `user/boot_tester` has no case for the OOM killer passing over a
   vfork child (`oom_kill` `in_vfork`), for

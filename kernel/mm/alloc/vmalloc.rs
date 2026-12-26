@@ -322,9 +322,11 @@ pub fn alloc(size: usize, gfp: crate::mm::alloc::page_alloc::Gfp) -> *mut u8 {
     if pages as u64 > ram || pages >= PAGES {
         return core::ptr::null_mut();
     }
-    drain_deferred();
-    // One more for the guard page
+    // One more for the guard page. Each round first puts back what
+    // interrupt handlers freed meanwhile (`free`): with the area full,
+    // theirs may be the only room there will be
     let p = loop {
+        drain_deferred();
         match take_range(pages + 1) {
             Some(p) => break p,
             None if nofail => wait_tick(),
