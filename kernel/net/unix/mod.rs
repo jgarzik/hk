@@ -275,7 +275,8 @@ fn peek_fds(skb: &SkBuff) -> Option<FpList> {
 /// is pinned. `peer_wake` is linked only on the `peer_wait` of the
 /// socket `peer_wake_to` names, which is our peer while it is linked
 /// (we hold it through `st`), and it is the first field: its drop
-/// unlinks it before anything else of ours (or our peer) goes.
+/// unlinks it, or waits for a wakeup that is calling it, before
+/// anything else of ours (or our peer) goes.
 pub struct UnixSock {
     /// Our entry on the peer's `peer_wait` while a poller waits for
     /// room in its queue (Linux unix_sock.peer_wake)

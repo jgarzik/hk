@@ -87,9 +87,10 @@ use crate::util::list::{Link, List};
 pub const WQ_EXCLUSIVE: u8 = 1;
 /// Unlinked by the waker that woke it (Linux autoremove_wake_function)
 pub const WQ_AUTOREMOVE: u8 = 2;
-/// Unlinked before invoking the wake callback (for one-shot relay callbacks
-/// such as AF_UNIX `peer_wake_relay` so `is_queued()` is already false
-/// when the callback clears its state and wakes pollers)
+/// Unlinked by the wakeup that calls it, whatever its function returns
+/// (a one-shot relay such as AF_UNIX `peer_wake_relay`, which Linux
+/// has remove itself). The function runs first: the entry stays
+/// claimed until it has returned, so its owner cannot go meanwhile
 pub const WQ_ONCE: u8 = 4;
 
 /// Outcome of a wait-queue entry's wake callback.
@@ -195,11 +196,14 @@ impl WaitEntry {
     ///
     /// # Safety
     /// `owner` must remain valid and immutable for `&T` for as long as this
-    /// `WaitEntry` can be linked on any `WaitQueue`.
+    /// `WaitEntry` is on a `WaitQueue` (`is_queued`, which holds through
+    /// a wakeup's call of it: an owner that drops the entry before the
+    /// rest of itself meets this).
     pub unsafe fn for_handler<T: WaitHandler>(owner: *const T) -> Self {
         fn trampoline<T: WaitHandler>(e: &WaitEntry, mode: WakeMode, key: usize) -> WakeOutcome {
             // SAFETY: caller of `for_handler` guarantees `e.data` was exposed
-            // from a live `*const T` while this entry is linked on a `WaitQueue`.
+            // from a live `*const T` while this entry is on a `WaitQueue`,
+            // which it is until its wake function has returned.
             let owner = unsafe { &*core::ptr::with_exposed_provenance::<T>(e.data) };
             WakeOutcome::from_woke(owner.wake(e, mode, key))
         }
@@ -366,9 +370,9 @@ impl WaitQueue {
         self.link(&mut list, w, 0);
     }
 
-    /// Register `w` until the next wakeup: the waker unlinks it, then
-    /// calls its function, whatever that returns (Linux: a wake function
-    /// that first removes its own entry, unix_dgram_peer_wake_relay)
+    /// Register `w` until the next wakeup: the waker calls its function
+    /// and unlinks it, whatever that returns (Linux: a wake function
+    /// that removes its own entry, unix_dgram_peer_wake_relay)
     pub fn add_wait_queue_once(&self, w: Pin<&WaitEntry>) {
         let mut list = self.head.lock();
         self.link(&mut list, w, WQ_ONCE);
@@ -655,35 +659,24 @@ impl WaitQueue {
         let mut cur = list.cursor_front_mut();
         while let Some(e) = cur.current() {
             let flags = e.flags.get();
-            if flags & WQ_ONCE != 0 {
-                // Unlink before invoking the callback so concurrent relinks see
-                // `is_queued() == false`.
+            let once = flags & WQ_ONCE != 0;
+            let outcome = e.func.unwrap_or(default_wake)(e, mode, key);
+            if once || outcome == WakeOutcome::Remove || {
+                outcome != WakeOutcome::Ignore && flags & WQ_AUTOREMOVE != 0
+            } {
                 let Some(p) = cur.remove_current() else {
                     break;
                 };
-                // SAFETY: `p` is live until `e.wq` clears below; `WQ_ONCE`
-                // entries stay alive across the callback under `self.head`.
-                let e = unsafe { &*p };
-                e.wq.store(core::ptr::null_mut(), Ordering::Release);
-                if e.func.unwrap_or(default_wake)(e, mode, key) == WakeOutcome::Ignore {
-                    continue;
-                }
+                // SAFETY: last touch of `p`: its owner may let it go
+                // once it sees `wq == null`. Until then, and so through
+                // the callback above, the owner's unlink (its drop)
+                // waits for this lock.
+                unsafe { (*p).wq.store(core::ptr::null_mut(), Ordering::Release) };
             } else {
-                let outcome = e.func.unwrap_or(default_wake)(e, mode, key);
-                if outcome == WakeOutcome::Ignore {
-                    cur.move_next();
-                    continue;
-                }
-                if outcome == WakeOutcome::Remove || flags & WQ_AUTOREMOVE != 0 {
-                    let Some(p) = cur.remove_current() else {
-                        break;
-                    };
-                    // SAFETY: last touch of `p`; the waiter may return once it
-                    // sees `wq == null`.
-                    unsafe { (*p).wq.store(core::ptr::null_mut(), Ordering::Release) };
-                } else {
-                    cur.move_next();
-                }
+                cur.move_next();
+            }
+            if outcome == WakeOutcome::Ignore {
+                continue;
             }
             woken += 1;
             if flags & WQ_EXCLUSIVE != 0 {
@@ -999,6 +992,35 @@ mod link_tests {
         assert_eq!(q1.wake_all(), 1);
         q1.remove_wait_queue(w.as_ref());
         assert!(!w.is_queued());
+    }
+
+    /// Records whether the entry is claimed while its callback runs
+    fn seen(e: &WaitEntry, _: WakeMode, _: usize) -> WakeOutcome {
+        // SAFETY: `data` is the test's cell, which outlives the entry
+        let n = unsafe { &*core::ptr::with_exposed_provenance::<AtomicUsize>(e.data()) };
+        n.store(1 + usize::from(e.is_queued()), Ordering::Relaxed);
+        WakeOutcome::Keep
+    }
+
+    /// A one-shot entry is taken off by the wakeup that calls it, and
+    /// stays claimed (its queue pointer set) until its callback has
+    /// returned: its owner's drop, which looks at that pointer, then
+    /// waits for the callback under the queue's lock
+    #[test]
+    fn once_entry_is_claimed_through_its_callback() {
+        let q = WaitQueue::new();
+        let n = AtomicUsize::new(0);
+        let w = pin!(WaitEntry::with_func(
+            seen,
+            (&raw const n).expose_provenance()
+        ));
+        q.add_wait_queue_once(w.as_ref());
+        assert_eq!(q.wake_all(), 1);
+        assert_eq!(n.load(Ordering::Relaxed), 2, "unclaimed in its callback");
+        assert!(!w.is_queued());
+        assert!(q.is_empty());
+        // Gone: a second wakeup finds nothing
+        assert_eq!(q.wake_all(), 0);
     }
 
     /// The entry is `Sync`: two queues that link it at the same time do

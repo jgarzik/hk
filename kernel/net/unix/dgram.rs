@@ -497,16 +497,19 @@ fn peer_wake_connect(s: &UnixSock, other: &UnixSock) -> bool {
 }
 
 /// Linux unix_dgram_peer_wake_disconnect: off `other`'s `peer_wait`
-/// (called before our reference to the old peer goes)
+/// (called before our reference to the old peer goes). The entry is
+/// taken off whatever `peer_wake_to` says, as Linux takes
+/// peer_wait.lock whatever it finds: a wakeup there that is calling
+/// our entry has cleared `peer_wake_to` and keeps the entry claimed
+/// until it is done, so this waits for it under the queue's lock, and
+/// the entry is free for a new peer's queue on return
 pub fn peer_wake_disconnect(s: &UnixSock, other: &UnixSock) {
     let _r = other.relay.lock();
-    if s.peer_wake_to.load(Ordering::Acquire) == other.id() {
-        other.peer_wait.remove_wait_queue(s.peer_wake());
-        // CAS ensures a concurrent relink onto a new peer is never clobbered
-        let _ = s
-            .peer_wake_to
-            .compare_exchange(other.id(), 0, Ordering::AcqRel, Ordering::Relaxed);
-    }
+    other.peer_wait.remove_wait_queue(s.peer_wake());
+    // CAS ensures a concurrent relink onto a new peer is never clobbered
+    let _ = s
+        .peer_wake_to
+        .compare_exchange(other.id(), 0, Ordering::AcqRel, Ordering::Relaxed);
 }
 
 /// Linux unix_dgram_peer_wake_me: true (stay unwritable, registered)
