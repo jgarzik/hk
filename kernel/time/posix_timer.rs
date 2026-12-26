@@ -913,7 +913,7 @@ impl PosixTimerRegistry {
 
     /// All its timers taken out (the tree freed after the lock)
     fn take(&mut self) -> RbTree<TimerT, Option<Arc<PosixTimer>>> {
-        core::mem::replace(&mut self.timers, RbTree::new())
+        core::mem::take(&mut self.timers)
     }
 }
 

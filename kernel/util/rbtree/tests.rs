@@ -123,6 +123,11 @@ fn random_against_btreemap() {
                 assert_eq!(a, b);
                 let p = t.before(&k).map(|(k, v)| (*k, *v));
                 assert_eq!(p, m.range(..k).next_back().map(|(k, v)| (*k, *v)));
+                let f = t.floor(&k).map(|(k, v)| (*k, *v));
+                assert_eq!(f, m.range(..=k).next_back().map(|(k, v)| (*k, *v)));
+                let a: Vec<_> = t.rev_before(&k).map(|(k, v)| (*k, *v)).collect();
+                let b: Vec<_> = m.range(..k).rev().map(|(k, v)| (*k, *v)).collect();
+                assert_eq!(a, b);
             }
         }
         let keys = check(&t);
@@ -155,6 +160,7 @@ fn ascending_and_descending() {
 fn empty_iter_last() {
     let mut t: RbTree<u32, u32> = RbTree::new();
     assert!(t.iter().next().is_none() && t.last().is_none());
+    assert!(t.is_empty() && t.floor(&3).is_none() && t.rev_before(&3).next().is_none());
     t.insert(node(3, 30));
     assert_eq!(t.last(), Some((&3, &30)));
     assert_eq!(
