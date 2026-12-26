@@ -293,7 +293,9 @@ impl DmaOps for DirectDmaOps {
         direction: DmaDirection,
     ) {
         CurrentArch::dma_unmap(phys_to_virt(dma_addr.0), size, direction);
-        swiotlb::unmap(dma_addr.0, size, direction);
+        // SAFETY: the caller's mapping, ended once (this method's
+        // contract)
+        unsafe { swiotlb::unmap(dma_addr.0, size, direction) };
     }
 
     unsafe fn sync_for_cpu(
@@ -304,7 +306,8 @@ impl DmaOps for DirectDmaOps {
         direction: DmaDirection,
     ) {
         CurrentArch::dma_sync_for_cpu(phys_to_virt(dma_addr.0), size, direction);
-        swiotlb::sync_for_cpu(dma_addr.0, size, direction);
+        // SAFETY: the caller's live mapping (this method's contract)
+        unsafe { swiotlb::sync_for_cpu(dma_addr.0, size, direction) };
     }
 
     unsafe fn sync_for_device(
@@ -314,7 +317,8 @@ impl DmaOps for DirectDmaOps {
         size: usize,
         direction: DmaDirection,
     ) {
-        swiotlb::sync_for_device(dma_addr.0, size, direction);
+        // SAFETY: the caller's live mapping (this method's contract)
+        unsafe { swiotlb::sync_for_device(dma_addr.0, size, direction) };
         CurrentArch::dma_sync_for_device(phys_to_virt(dma_addr.0), size, direction);
     }
 

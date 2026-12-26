@@ -1790,15 +1790,6 @@ layout (file splits and moves), C6 redesign.
   pointers where the value is one (`AtomicPtr<Task>`, `*mut u64` stack
   tops) and add the true register and stack boundaries to rule 7. The
   timer-data cast has its own entry (C4).
-- **hw: swiotlb `unmap` and the syncs are safe but copy on the caller's
-  word** (C1). `swiotlb::map` (`hw/swiotlb.rs`) is `unsafe`, but
-  `unmap`, `sync_for_cpu` and `sync_for_device` are safe pub fns: for
-  any address they look up the slot's recorded buffer (`orig_of` proves
-  only that the slot is mapped) and copy to or from it, so a stale
-  address after the slot's reuse writes another mapper's buffer
-  (`doc/UNSAFE.md` rule 4). Their only callers are the `unsafe`
-  `DirectDmaOps` methods (`hw/dma.rs`). Make them and the `Pool` methods
-  `unsafe fn` under the `DmaOps` contract.
 - **io: io_uring CLOSE ignores file_index** (C1). `prep_close`
   (`io/io_uring/ops.rs`) keeps `sqe.fd` only and refuses
   IOSQE_FIXED_FILE, so liburing's close_direct (fd 0, file_index the

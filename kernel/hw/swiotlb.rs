@@ -274,12 +274,19 @@ impl Pool {
     /// Copy a part of a mapping to its buffer (Linux
     /// swiotlb_sync_single_for_cpu): what the device wrote; false if
     /// [addr, addr + size) is in no mapping
-    fn sync_for_cpu(&self, addr: u64, size: usize, dir: DmaDirection) -> bool {
+    ///
+    /// # Safety
+    /// If `addr` is in a mapping, it is one the caller made with `map`
+    /// and has not unmapped: the buffer it recorded is still the
+    /// caller's. (A stale address may name slots mapped anew for
+    /// someone else's buffer.)
+    unsafe fn sync_for_cpu(&self, addr: u64, size: usize, dir: DmaDirection) -> bool {
         let orig = self.orig_of(addr, size);
         if let Some(orig) = orig
             && dir != DmaDirection::ToDevice
         {
-            // SAFETY: `map`'s caller keeps the buffer until `unmap`
+            // SAFETY: the caller's mapping, whose buffer `map`'s caller
+            // keeps until `unmap`
             unsafe { self.copy(orig, addr, size) };
         }
         orig.is_some()
@@ -288,7 +295,10 @@ impl Pool {
     /// Copy a part of a mapping from its buffer (Linux
     /// swiotlb_sync_single_for_device): what the CPU wrote; false as
     /// `sync_for_cpu`
-    fn sync_for_device(&self, addr: u64, size: usize, dir: DmaDirection) -> bool {
+    ///
+    /// # Safety
+    /// As `sync_for_cpu`.
+    unsafe fn sync_for_device(&self, addr: u64, size: usize, dir: DmaDirection) -> bool {
         let orig = self.orig_of(addr, size);
         if let Some(orig) = orig
             && dir != DmaDirection::FromDevice
@@ -301,8 +311,12 @@ impl Pool {
 
     /// End the mapping at `addr`, copying back what the device wrote
     /// (Linux swiotlb_tbl_unmap_single); false as `sync_for_cpu`
-    fn unmap(&self, addr: u64, size: usize, dir: DmaDirection) -> bool {
-        if !self.sync_for_cpu(addr, size, dir) {
+    ///
+    /// # Safety
+    /// As `sync_for_cpu`; the mapping is the caller's to end.
+    unsafe fn unmap(&self, addr: u64, size: usize, dir: DmaDirection) -> bool {
+        // SAFETY: the caller's
+        if !unsafe { self.sync_for_cpu(addr, size, dir) } {
             return false;
         }
         if let Some((area, i)) = self.slot_of(addr) {
@@ -489,25 +503,41 @@ pub unsafe fn map(orig: u64, size: usize, mask: u64) -> Option<u64> {
 }
 
 /// The CPU may read the bounced [addr, addr + size)
-pub fn sync_for_cpu(addr: u64, size: usize, dir: DmaDirection) {
+///
+/// # Safety
+/// As `dma_sync_single_for_cpu`: if `addr` is in the pool, it is in a
+/// mapping the caller made with [`map`] and has not unmapped, whose
+/// buffer is still allocated.
+pub unsafe fn sync_for_cpu(addr: u64, size: usize, dir: DmaDirection) {
     if let Some(p) = pool_of(addr) {
-        let ok = p.sync_for_cpu(addr, size, dir);
+        // SAFETY: the caller's
+        let ok = unsafe { p.sync_for_cpu(addr, size, dir) };
         debug_assert!(ok, "swiotlb: sync of {size} bytes at {addr:#x}: not mapped");
     }
 }
 
 /// The device may read the bounced [addr, addr + size)
-pub fn sync_for_device(addr: u64, size: usize, dir: DmaDirection) {
+///
+/// # Safety
+/// As [`sync_for_cpu`].
+pub unsafe fn sync_for_device(addr: u64, size: usize, dir: DmaDirection) {
     if let Some(p) = pool_of(addr) {
-        let ok = p.sync_for_device(addr, size, dir);
+        // SAFETY: the caller's
+        let ok = unsafe { p.sync_for_device(addr, size, dir) };
         debug_assert!(ok, "swiotlb: sync of {size} bytes at {addr:#x}: not mapped");
     }
 }
 
 /// End the bounced mapping at `addr`
-pub fn unmap(addr: u64, size: usize, dir: DmaDirection) {
+///
+/// # Safety
+/// As `dma_unmap_single_raw`: if `addr` is in the pool, it is a mapping
+/// the caller made with [`map`], ended here once, whose buffer is still
+/// allocated.
+pub unsafe fn unmap(addr: u64, size: usize, dir: DmaDirection) {
     if let Some(p) = pool_of(addr)
-        && !p.unmap(addr, size, dir)
+        // SAFETY: the caller's
+        && !unsafe { p.unmap(addr, size, dir) }
     {
         crate::printkln!("BUG: swiotlb: unmap of {size} bytes at {addr:#x}: not mapped");
     }
@@ -549,6 +579,22 @@ mod tests {
             unsafe { self.p.map(orig, size, ALL, cpu) }
         }
 
+        fn unmap(&self, addr: u64, size: usize, dir: DmaDirection) -> bool {
+            // SAFETY: the tests' buffers outlive their mappings, and a
+            // stale address names no slot mapped again
+            unsafe { self.p.unmap(addr, size, dir) }
+        }
+
+        fn sync_for_cpu(&self, addr: u64, size: usize, dir: DmaDirection) -> bool {
+            // SAFETY: as `unmap`
+            unsafe { self.p.sync_for_cpu(addr, size, dir) }
+        }
+
+        fn sync_for_device(&self, addr: u64, size: usize, dir: DmaDirection) -> bool {
+            // SAFETY: as `unmap`
+            unsafe { self.p.sync_for_device(addr, size, dir) }
+        }
+
         /// Every slot is free, and counted as at the start
         fn assert_empty(&self) {
             for a in &self.p.areas {
@@ -587,7 +633,7 @@ mod tests {
             assert!(all(d, 5000, |i| i as u8), "{dir:?}");
             // The device writes the first 1000 bytes
             fill(d, 1000, |_| 0xee);
-            assert!(t.p.unmap(d, 5000, dir));
+            assert!(t.unmap(d, 5000, dir));
             let back = if dir == ToDevice { 0 } else { 1000 };
             assert!(
                 all(buf, 5000, |i| if i < back { 0xee } else { i as u8 }),
@@ -607,24 +653,24 @@ mod tests {
         fill(buf, 9000, |_| 1);
         let d = t.map(buf, 9000, 0).unwrap();
         fill(d, 9000, |_| 2);
-        assert!(t.p.sync_for_cpu(d + 3000, 2500, FromDevice));
+        assert!(t.sync_for_cpu(d + 3000, 2500, FromDevice));
         assert!(all(buf, 9000, |i| if (3000..5500).contains(&i) {
             2
         } else {
             1
         }));
         // The wrong way round: nothing moves
-        assert!(t.p.sync_for_cpu(d, 9000, ToDevice));
-        assert!(t.p.sync_for_device(d, 9000, FromDevice));
+        assert!(t.sync_for_cpu(d, 9000, ToDevice));
+        assert!(t.sync_for_device(d, 9000, FromDevice));
         assert!(all(buf, 100, |_| 1) && all(d, 100, |_| 2));
         fill(buf, 9000, |_| 3);
-        assert!(t.p.sync_for_device(d + 8999, 1, ToDevice));
+        assert!(t.sync_for_device(d + 8999, 1, ToDevice));
         assert!(all(d, 9000, |i| if i == 8999 { 3 } else { 2 }));
         // Past its end, or in no mapping: refused
-        assert!(!t.p.sync_for_cpu(d + 8000, 1001, FromDevice));
-        assert!(!t.p.sync_for_cpu(d + 100_000, 1, FromDevice));
-        assert!(t.p.unmap(d, 9000, ToDevice));
-        assert!(!t.p.unmap(d, 9000, ToDevice), "unmapped twice");
+        assert!(!t.sync_for_cpu(d + 8000, 1001, FromDevice));
+        assert!(!t.sync_for_cpu(d + 100_000, 1, FromDevice));
+        assert!(t.unmap(d, 9000, ToDevice));
+        assert!(!t.unmap(d, 9000, ToDevice), "unmapped twice");
         t.assert_empty();
     }
 
@@ -638,7 +684,7 @@ mod tests {
             for size in [1, 2048, 4096, 5000] {
                 let d = t.map(buf + off, size, 0).unwrap();
                 assert_eq!(d % 4096, off, "offset {off}, {size} bytes");
-                assert!(t.p.unmap(d, size, ToDevice));
+                assert!(t.unmap(d, size, ToDevice));
             }
         }
         t.assert_empty();
@@ -653,7 +699,7 @@ mod tests {
         assert_eq!(MAX_MAPPING_SIZE, 252 << 10);
         for off in [0, 4095] {
             let d = t.map(buf + off, MAX_MAPPING_SIZE, 0).unwrap();
-            assert!(t.p.unmap(d, MAX_MAPPING_SIZE, ToDevice));
+            assert!(t.unmap(d, MAX_MAPPING_SIZE, ToDevice));
         }
         assert_eq!(t.map(buf, MAX_MAPPING_SIZE + 1, 0), None);
         assert_eq!(t.map(buf, 0, 0), None);
@@ -676,12 +722,12 @@ mod tests {
         let seg = |a: u64| (a - t.p.base) as usize / (SEGMENT * SLOT);
         assert!(got.iter().all(|&a| seg(a) == seg(a + 5999)));
         let d = got.swap_remove(37);
-        assert!(t.p.unmap(d, 6000, FromDevice));
+        assert!(t.unmap(d, 6000, FromDevice));
         assert_eq!(t.map(buf + 2048, 6000, 0), Some(d));
         got.push(d);
         // Any order
         for k in (0..got.len()).map(|k| k * 77 % got.len()) {
-            assert!(t.p.unmap(got[k], 6000, FromDevice));
+            assert!(t.unmap(got[k], 6000, FromDevice));
         }
         t.assert_empty();
         assert!(t.map(buf, MAX_MAPPING_SIZE.min(8192), 0).is_some());
@@ -726,7 +772,7 @@ mod tests {
                         if let Some(d) = t.map(buf + off as u64, size, cpu) {
                             std::thread::yield_now();
                             assert!(all(d, size, |_| v));
-                            assert!(t.p.unmap(d, size, FromDevice));
+                            assert!(t.unmap(d, size, FromDevice));
                         }
                     }
                 });
