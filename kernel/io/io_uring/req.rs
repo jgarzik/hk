@@ -184,8 +184,11 @@ pub enum OpData {
         length: i64,
     },
     Open(OpenArgs),
+    /// `slot`: the registered file slot to close, plus one (Linux
+    /// io_close.file_slot); 0 closes `fd`
     Close {
         fd: i32,
+        slot: u32,
     },
     Statx {
         dfd: i32,

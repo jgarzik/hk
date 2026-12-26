@@ -1658,13 +1658,6 @@ layout (file splits and moves), C6 redesign.
   with `# Safety`; its callers are the page-table code (`mm/pgtable`:
   `walker.rs` and its two test arches, `gather.rs`, `mod.rs`), each of
   which has to say why its frame is unreachable.
-- **io: io_uring CLOSE ignores file_index** (C1). `prep_close`
-  (`io/io_uring/ops.rs`) keeps `sqe.fd` only and refuses
-  IOSQE_FIXED_FILE, so liburing's close_direct (fd 0, file_index the
-  slot plus one) closes the task's fd 0 and leaves the slot that
-  `Submit::fixed_install` filled. Linux io_close_prep rejects the unused
-  fields and an fd given with a file_slot, and io_close removes the
-  fixed slot. Do the same.
 - **io: io_uring preps accept SQE fields and flags nothing implements**
   (C1). `SQE_VALID_FLAGS` (`io/io_uring/req.rs`) includes
   IOSQE_BUFFER_SELECT with no provided buffers (Linux io_init_req:

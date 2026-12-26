@@ -262,6 +262,18 @@ impl Submit {
         crate::fs::io::fget(crate::task::Fd::from_raw(fd)).map_err(|_| KernelError::BadFd)
     }
 
+    /// Empty registered slot `idx` (Linux io_fixed_fd_remove): the file
+    /// it held, for the caller to release after the lock. ENXIO with no
+    /// table, EINVAL past it, EBADF for an empty slot.
+    pub fn fixed_remove(&mut self, idx: usize) -> KernelResult<FileRef> {
+        let t = self.files.as_mut().ok_or(KernelError::NoDeviceOrAddress)?;
+        let slot = t.get_mut(idx).ok_or(KernelError::InvalidArgument)?;
+        let old = slot.take().ok_or(KernelError::BadFd)?;
+        // Linux io_file_bitmap_clear
+        self.file_hint = idx;
+        Ok(old)
+    }
+
     /// [`IoRing::fixed_install`] with the submission lock held (Linux
     /// __io_fixed_fd_install): its result, and the file it replaced, to
     /// release after the lock

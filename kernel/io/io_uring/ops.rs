@@ -208,16 +208,37 @@ pub fn prep_close(
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
+    if sqe.off != 0 || sqe.addr != 0 || sqe.len != 0 || sqe.op_flags != 0 || sqe.buf_index != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     if sqe.flags & IOSQE_FIXED_FILE != 0 {
         return Err(KernelError::BadFd);
     }
-    Ok(OpData::Close { fd: sqe.fd })
+    let slot = sqe.splice_fd_in as u32;
+    if slot != 0 && sqe.fd != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(OpData::Close { fd: sqe.fd, slot })
 }
 
-pub fn issue_close(req: IoReq, flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
-    let OpData::Close { fd } = req.data else {
+/// Close registered slot `idx` (Linux io_close_fixed): under the
+/// submission lock the caller holds, or taking it
+fn close_fixed(ring: &IoRing, held: Option<&mut Submit>, idx: usize) -> KernelResult<i32> {
+    let old = match held {
+        Some(s) => s.fixed_remove(idx),
+        None => ring.submit.lock().fixed_remove(idx),
+    };
+    // The file goes after the lock
+    old.map(|_| 0)
+}
+
+pub fn issue_close(req: IoReq, flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
+    let OpData::Close { fd, slot } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
+    if slot != 0 {
+        return done(close_fixed(&req.ring, held, slot as usize - 1));
+    }
     let res = if flags.contains(IssueFlags::WORKER) {
         crate::fs::syscall::sys_close(crate::task::Fd::from_raw(fd)).map(|()| 0)
     } else {
