@@ -997,12 +997,11 @@ impl Tty {
     }
 }
 
+/// The tty's side of its nodes' operations (`TtyCharNode` calls these
+/// with the tty a file was pointed at). It is not a char device by
+/// itself: its poll is [`Tty::poll`], which takes the tty borrowed from
+/// the file.
 impl CharDevice for Tty {
-    /// `tty_fops` has `tty_poll`.
-    fn can_poll(&self) -> bool {
-        true
-    }
-
     /// A background reader gets `SIGTTIN` (Linux `job_control`); a hung up
     /// file reads end of file (Linux `hung_up_tty_read`).
     fn read(&self, file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
