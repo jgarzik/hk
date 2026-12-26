@@ -942,6 +942,13 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   waits for every request still allocated, nr_req_allocated).
 - A queued request with offset -1 does not move the file position (as
   Linux), an inline one does
+- IORING_OP_ASYNC_CANCEL looks at the io-wq of the request's submitter
+  only (`Tctx::cancel_work`): work another thread queued on the same
+  ring is not found there (Linux __io_async_cancel walks
+  ctx->tctx_list). A request that waits in its worker where Linux has
+  it on a poll is interrupted and the cancel returns 0; if its
+  operation ended in that instant its CQE has that result, not
+  ECANCELED (Linux's poll cancel and the completion exclude each other)
 - IORING_OP_TIMEOUT has no `TIMEOUT_UPDATE` or `MULTISHOT` yet
 - IORING_OP_LINK_TIMEOUT returns 0 without arming a link timer yet
 - Most opcodes past IORING_OP_SHUTDOWN (other than `FTRUNCATE`) are not
@@ -1518,14 +1525,6 @@ layout (file splits and moves), C6 redesign.
   read 2: neither cancels its polls as a group exit does, and they stay
   armed until the ring goes. Split `thread_exiting` as Linux does and
   read the group state only.
-- **io: ASYNC_CANCEL does not find requests on io-wq** (C1).
-  `issue_async_cancel` (`io/io_uring/ops.rs`) searches armed polls and
-  timeouts (`cancel_polls`, `cancel_timeouts`); what would block waits
-  in an io-wq worker (io_uring gaps), so a pending recv, read or accept
-  is ENOENT and keeps running. Linux io_try_cancel dequeues pending work
-  with ECANCELED and signals a running worker (io_wq_cancel_cb). Add a
-  match-and-cancel to `io/io_uring/iowq.rs`; call it from
-  `issue_async_cancel` and `Tctx::cancel`.
 - **keys: possession does not need SEARCH permission** (C1).
   `keyring::possessed` (`keys/keyring.rs`) grants possession of any key
   reachable from the caller's thread, process or session keyring

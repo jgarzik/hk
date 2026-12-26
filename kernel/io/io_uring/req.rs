@@ -477,6 +477,16 @@ impl IoReq {
         opdef::op_def(self.opcode).is_some_and(|d| d.flags.contains(OpFlags::UNBOUND_WQ))
     }
 
+    /// Whether it waits, in its worker, where Linux parks the request
+    /// on a poll (io_arm_poll_handler: an opcode with pollin or pollout
+    /// on a file that has a poll): a cancel that interrupts the wait
+    /// ends it ECANCELED, as the cancel of that poll would
+    pub fn waits_pollable(&self) -> bool {
+        let op = matches!(self.data, OpData::Rw(_))
+            || opdef::op_def(self.opcode).is_some_and(|d| d.flags.contains(OpFlags::UNBOUND_WQ));
+        op && self.file.as_ref().is_some_and(|f| f.can_poll())
+    }
+
     /// True if a link chain containing this request must run inline in
     /// `io_uring_enter` rather than in an `io-wq` worker.
     pub fn inline_chain(&self) -> bool {
@@ -519,7 +529,7 @@ impl IoReq {
 
     /// Run this request to completion inside an `io-wq` worker thread and post
     /// its CQE, the ring counted in flight until then.
-    pub fn run(self) {
+    pub fn run(self, w: &iowq::Running<'_>) {
         let ring = self.ring.clone();
         let _hold = ring.inflight_hold();
         let ud = self.user_data;
@@ -532,6 +542,7 @@ impl IoReq {
         };
         match res {
             IssueResult::Done(v) => {
+                let v = w.result(v);
                 Self::post_cqe_outcome(&ring, ud, sqe_flags, v, Self::is_success(v, etime_success));
             }
             IssueResult::Queued => {}
@@ -560,6 +571,7 @@ impl IoReq {
     pub(super) fn run_linked(
         self,
         held: Option<&mut Submit>,
+        w: Option<&iowq::Running<'_>>,
         tail_rev: &mut Vec<IoReq>,
     ) -> LinkedOutcome {
         let hard = self.sqe_flags & IOSQE_IO_HARDLINK != 0;
@@ -591,6 +603,7 @@ impl IoReq {
         };
         match res {
             IssueResult::Done(v) => {
+                let v = w.map_or(v, |w| w.result(v));
                 let ok = Self::is_success(v, etime_success);
                 Self::post_cqe_outcome(&ring, ud, sqe_flags, v, ok);
                 let broke = !hard && (!ok || (v >= 0 && want.is_some_and(|w| (v as usize) < w)));
@@ -742,15 +755,21 @@ impl Drop for IoReq {
 /// `IOSQE_IO_HARDLINK` is set. If a member arms asynchronously (`POLL_ADD` or
 /// `TIMEOUT`), it takes ownership of the remaining tail and this function
 /// returns immediately.
-pub fn run_chain(mut c: Vec<IoReq>) {
+pub fn run_chain(mut c: Vec<IoReq>, w: &iowq::Running<'_>) {
     c.reverse();
     let mut failed = false;
+    let mut first = true;
     while let Some(req) = c.pop() {
-        if failed {
+        // The first is the worker's since it took the chain
+        if !core::mem::take(&mut first) {
+            w.begin(&req);
+        }
+        if failed || w.canceled() {
             req.cancel();
+            failed = true;
             continue;
         }
-        match req.run_linked(None, &mut c) {
+        match req.run_linked(None, Some(w), &mut c) {
             LinkedOutcome::Continue => {}
             LinkedOutcome::Failed => failed = true,
             LinkedOutcome::Armed => break,

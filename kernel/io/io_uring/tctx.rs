@@ -208,6 +208,11 @@ impl Tctx {
     }
 }
 
+/// The current task's context if it has one
+pub fn tctx_get() -> Option<Arc<Tctx>> {
+    current().io_uring.get().cloned()
+}
+
 /// The current task's context, made on first use; ENOMEM
 pub fn tctx() -> KernelResult<Arc<Tctx>> {
     current().io_uring.try_call_once(Tctx::new).map(Arc::clone)
@@ -246,6 +251,15 @@ impl Tctx {
     /// began without one
     pub fn io_wq(&self) -> KernelResult<Arc<IoWq>> {
         self.io_wq.get_or_make(IoWq::new)
+    }
+
+    /// Cancel `t`'s work on its io-wq (`IoWq::cancel_work`); nothing
+    /// is found without one
+    pub fn cancel_work(&self, t: super::iowq::Target<'_>, all: bool) -> super::iowq::Found {
+        match self.io_wq.get_live() {
+            Ok(Some(wq)) => wq.cancel_work(t, all),
+            _ => super::iowq::Found::default(),
+        }
     }
 
     /// Note that the task issued polled requests on `r`

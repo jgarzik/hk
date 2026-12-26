@@ -649,9 +649,9 @@ impl IoRing {
                     .intersects(OpFlags::NEEDS_ASYNC_WQ | OpFlags::SUPPORTS_NOWAIT)
             });
             let outcome = if blocking {
-                sg.unlocked(|| req.run_linked(None, &mut stack))
+                sg.unlocked(|| req.run_linked(None, None, &mut stack))
             } else {
-                req.run_linked(Some(sg.get()), &mut stack)
+                req.run_linked(Some(sg.get()), None, &mut stack)
             };
             match outcome {
                 LinkedOutcome::Continue => {}
@@ -2264,6 +2264,69 @@ mod tests {
         let canceled = KernelError::Canceled.to_errno_neg();
         assert_eq!(cqes, alloc::vec![(0xC201, canceled)]);
         assert!(timeout::front_timeout_for_test(&shared).is_some());
+    }
+
+    /// IORING_OP_ASYNC_CANCEL finds work queued on the submitter's io-wq
+    /// (Linux io_wq_cancel_cb, IO_WQ_CANCEL_OK): it ends unrun,
+    /// ECANCELED, the cancel returns 0, and with
+    /// IORING_ASYNC_CANCEL_ALL the number ended; other work stays.
+    #[test]
+    fn async_cancel_finds_queued_work() {
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let ring = IoRing::new_for_test(8, 16);
+        // A chain runs in a worker: found by its head
+        let nop = |ud, flags| IoUringSqe {
+            opcode: IORING_OP_NOP,
+            flags,
+            user_data: ud,
+            ..Default::default()
+        };
+        let cancel = |ud, flags| IoUringSqe {
+            opcode: IORING_OP_ASYNC_CANCEL,
+            addr: ud,
+            op_flags: flags,
+            user_data: 0xCA,
+            ..Default::default()
+        };
+        let cqes = |ring: &IoRing| {
+            let mut v = alloc::vec![];
+            while let Some(c) = ring.rings.test_pop_cqe() {
+                v.push((c.user_data, c.res));
+            }
+            v
+        };
+        let canceled = KernelError::Canceled.to_errno_neg();
+        for ud in [1, 2, 2, 3] {
+            ring.rings.test_push_sqe(nop(ud, IOSQE_IO_LINK));
+            ring.rings.test_push_sqe(nop(ud | 0x10, 0));
+        }
+        assert_eq!(ring.submit(8), 8);
+        assert!(cqes(&ring).is_empty(), "the chains wait on the io-wq");
+        ring.rings.test_push_sqe(cancel(1, 0));
+        assert_eq!(ring.submit(1), 1);
+        let one = |ud| [(ud, canceled), (ud | 0x10, canceled)];
+        assert_eq!(cqes(&ring), [&one(1)[..], &[(0xCA, 0)]].concat());
+        // A link is not found by its own user_data
+        ring.rings.test_push_sqe(cancel(0x12, 0));
+        assert_eq!(ring.submit(1), 1);
+        assert_eq!(
+            cqes(&ring),
+            alloc::vec![(0xCA, KernelError::NotFound.to_errno_neg())]
+        );
+        ring.rings.test_push_sqe(cancel(2, IORING_ASYNC_CANCEL_ALL));
+        assert_eq!(ring.submit(1), 1);
+        assert_eq!(
+            cqes(&ring),
+            [&one(2)[..], &one(2)[..], &[(0xCA, 2)]].concat()
+        );
+        ring.rings.test_push_sqe(cancel(1, 0));
+        assert_eq!(ring.submit(1), 1);
+        let enoent = KernelError::NotFound.to_errno_neg();
+        assert_eq!(cqes(&ring), alloc::vec![(0xCA, enoent)]);
+        if let Some(t) = crate::task::current::current().io_uring.get() {
+            t.drain_iowq_for_test();
+        }
+        assert_eq!(cqes(&ring), alloc::vec![(3, 0), (0x13, 0)]);
     }
 
     /// `IOSQE_IO_DRAIN` must wait for armed `POLL_ADD` requests (both
