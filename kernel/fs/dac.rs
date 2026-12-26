@@ -477,7 +477,7 @@ pub fn chmod(p: &super::Path, perm: u16) -> Result<(), KernelError> {
     let _l = inode.lock();
     let attr = super::inode::Iattr {
         mode: Some(perm & 0o7777),
-        ctime: Some(crate::time::TIMEKEEPER.current_time()),
+        ctime: Some(crate::fs::inode::current_time()),
         ..Default::default()
     };
     super::inode::notify_change(&inode, &attr)
@@ -508,7 +508,7 @@ pub fn chown(p: &super::Path, uid: Option<Uid>, gid: Option<Gid>) -> Result<(), 
     let attr = super::inode::Iattr {
         uid,
         gid,
-        ctime: Some(crate::time::TIMEKEEPER.current_time()),
+        ctime: Some(crate::fs::inode::current_time()),
         kill_suid: !is_dir,
         kill_sgid: !is_dir,
         kill_priv: !is_dir,

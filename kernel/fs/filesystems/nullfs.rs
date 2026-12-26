@@ -182,7 +182,7 @@ pub fn new_file(sb: &Arc<SuperBlock>) -> Result<crate::fs::DentryRef, KernelErro
             0,
             0,
             0,
-            crate::time::TIMEKEEPER.current_time(),
+            crate::fs::inode::current_time(),
             Some(sb),
             &NULLFS_FILE_INODE_OPS,
         )
@@ -208,7 +208,7 @@ fn fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
             0,
             0,
             0,
-            crate::time::TIMEKEEPER.current_time(),
+            crate::fs::inode::current_time(),
             Some(sb),
             &NULLFS_INODE_OPS,
         )

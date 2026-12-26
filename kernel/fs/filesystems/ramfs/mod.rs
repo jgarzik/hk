@@ -41,7 +41,9 @@ use crate::mm::cache::filemap::{self, Aops};
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{DevId, FileType, Inode, InodeMode, InodeOps, InodeRef, Timespec};
+use crate::fs::inode::{
+    DevId, FileType, Inode, InodeMode, InodeOps, InodeRef, Timespec, current_time,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::{FileSystemType, RAMFS_MAGIC, StatFs, SuperBlock, SuperOps};
 use crate::util::kstrtox::kstrtouint;
@@ -156,13 +158,6 @@ fn file_mapping(sb: &SuperBlock, inode: &InodeRef) {
         inode.i_mapping().set_flags(filemap::AsFlags::UNEVICTABLE);
         inode.i_mapping().set_aops(&RAMFS_AOPS, None);
     }
-}
-
-/// Get current timestamp for new inodes
-/// Returns current wall-clock time from TIMEKEEPER if available, otherwise zero
-fn current_time() -> Timespec {
-    use crate::time::TIMEKEEPER;
-    TIMEKEEPER.current_time()
 }
 
 /// Ramfs inode private data

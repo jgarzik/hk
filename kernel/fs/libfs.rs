@@ -64,7 +64,7 @@ pub fn simple_fsync_noflush(
 /// Linux simple_unlink's and simple_link's times: the inode's ctime,
 /// the directory's ctime and mtime, all one `now`
 pub fn simple_link_times(dir: &Inode, inode: &Inode) {
-    let now = crate::time::TIMEKEEPER.current_time();
+    let now = crate::fs::inode::current_time();
     inode.set_ctime(now);
     dir.set_ctime(now);
     dir.set_mtime(now);
@@ -74,7 +74,7 @@ pub fn simple_link_times(dir: &Inode, inode: &Inode) {
 /// the moved inode's ctime and the replaced (or exchanged) one's, all
 /// one `now`
 pub fn simple_rename_timestamp(old_dir: &Inode, new_dir: &Inode, old: &Inode, new: Option<&Inode>) {
-    let now = crate::time::TIMEKEEPER.current_time();
+    let now = crate::fs::inode::current_time();
     for d in [old_dir, new_dir] {
         d.set_ctime(now);
         d.set_mtime(now);
@@ -511,7 +511,7 @@ pub fn simple_new_inode(
     i_op: &'static dyn InodeOps,
     data: SimpleFileData,
 ) -> Result<InodeRef, KernelError> {
-    let now = crate::time::TIMEKEEPER.current_time();
+    let now = crate::fs::inode::current_time();
     let inode = Inode::alloc(
         Inode::new(ino, mode, uid, gid, 0, now, sb, i_op).with_fop(&SIMPLE_FILE_FOPS),
     )?;

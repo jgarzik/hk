@@ -20,7 +20,9 @@ use spin::Once;
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Link};
+use crate::fs::inode::{
+    FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Link, current_time,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::{SeqBuf, SeqFile, SeqOps, try_generate};
 use crate::fs::superblock::SuperBlock;
@@ -28,9 +30,7 @@ use crate::io::poll::{DEFAULT_POLLMASK, PollTable};
 use crate::sync::RwSem;
 use crate::util::kalloc::try_arc;
 
-use super::{
-    ProcPid, ProcfsInodeData, current_time, opts, pid, pid_ino, proc_setattr, proc_sysctl, set_data,
-};
+use super::{ProcPid, ProcfsInodeData, opts, pid, pid_ino, proc_setattr, proc_sysctl, set_data};
 
 /// Root `/proc` inode number (Linux `PROC_ROOT_INO`).
 pub(super) const PROC_ROOT_INO: u64 = 1;

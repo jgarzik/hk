@@ -29,14 +29,9 @@ use crate::task::sched::wake_q::WakeQ;
 use crate::task::{Cred, Gid, Task, Uid};
 use crate::time::hrtimer::{HrClock, WakeReason, sleep_until_woken};
 use crate::time::uapi::LinuxTimespec;
-use crate::time::{ClockId, TIMEKEEPER};
+use crate::time::{ClockId, realtime_secs};
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::{KernelError, KernelResult};
-
-/// Get current time in seconds
-fn current_time_secs() -> i64 {
-    TIMEKEEPER.current_time().sec
-}
 
 // Semaphore Constants
 
@@ -496,7 +491,7 @@ fn perform_atomic_semop(
         }
         return r;
     }
-    let now = current_time_secs();
+    let now = realtime_secs();
     for sop in sops {
         let s = l.sem(sop.sem_num as usize);
         s.pid = pid;

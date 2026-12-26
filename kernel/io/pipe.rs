@@ -1443,7 +1443,7 @@ fn create_pipe_path() -> Result<crate::fs::Path, KernelError> {
         fsuid,
         fsgid,
         0,
-        crate::time::TIMEKEEPER.current_time(),
+        crate::fs::inode::current_time(),
         Some(&PIPEFS.sb()?),
         &NULL_INODE_OPS,
     ))?;

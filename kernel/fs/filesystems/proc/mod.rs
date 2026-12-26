@@ -48,19 +48,13 @@ use spin::Once;
 use crate::fs::KernelError;
 use crate::fs::dentry::Dentry;
 use crate::fs::file::{File, RwFlags};
-use crate::fs::inode::{Inode, InodeRef, Timespec};
+use crate::fs::inode::{Inode, InodeRef};
 use crate::fs::iov_iter::IovDest;
 use crate::fs::seq_file::{SeqBuf, SeqFile, SeqOps};
 use crate::fs::superblock::{FileSystemType, PROC_SUPER_MAGIC, StatFs, SuperBlock, SuperOps};
 use crate::task::Pid;
 use crate::task::tasklist::TaskRef;
 use crate::util::kalloc::try_arc;
-
-/// Get current wall-clock timestamp for new procfs inodes.
-fn current_time() -> Timespec {
-    use crate::time::TIMEKEEPER;
-    TIMEKEEPER.current_time()
-}
 
 /// `t` is still in the task list, not reaped (Linux `pid_alive`, lock-free).
 fn alive(t: &crate::task::Task) -> bool {

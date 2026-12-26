@@ -34,16 +34,11 @@ use crate::ipc::{
 use crate::mm::{Prot, VmFlags, Vma};
 use crate::task::current::current_pid;
 use crate::task::{Gid, Uid};
-use crate::time::TIMEKEEPER;
+use crate::time::realtime_secs;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
 const PAGE_SIZE: usize = 4096;
-
-/// Get current time in seconds
-fn current_time_secs() -> i64 {
-    TIMEKEEPER.current_time().sec
-}
 
 // Shared Memory Constants
 
@@ -226,7 +221,7 @@ impl ShmAttach {
 
     /// Its VMA is made: attach time and last pid (Linux __shm_open)
     fn open(&self) {
-        let now = current_time_secs();
+        let now = realtime_secs();
         let pid = current_pid() as i32;
         {
             let mut st = self.seg.state.lock();
@@ -251,7 +246,7 @@ impl Clone for ShmAttach {
     /// Another VMA of an attachment (fork, split): the segment is
     /// attached, so it is not destroyed
     fn clone(&self) -> Self {
-        let now = current_time_secs();
+        let now = realtime_secs();
         let pid = current_pid() as i32;
         {
             let mut st = self.seg.state.lock();
@@ -275,7 +270,7 @@ impl Drop for ShmAttach {
     fn drop(&mut self) {
         let open = *self.open.get_mut();
         let shp = self.shm();
-        let now = current_time_secs();
+        let now = realtime_secs();
         let pid = current_pid() as i32;
         let last = {
             let mut st = shp.state.lock();

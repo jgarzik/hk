@@ -193,7 +193,7 @@ pub fn inode(sb: &Arc<SuperBlock>, kn: &Arc<KNode>) -> Result<InodeRef, KernelEr
         }
         Kind::Link(_) => (InodeMode::symlink(), 0),
     };
-    let now = crate::time::TIMEKEEPER.current_time();
+    let now = crate::fs::inode::current_time();
     let mut init = Inode::new(kn.ino, mode, 0, 0, size, now, Some(sb), &KERNFS_IOPS);
     if !mode.is_symlink() {
         init = init.with_fop(&KERNFS_FOPS);
@@ -271,7 +271,7 @@ impl InodeOps for KernfsIops {
         let kn = knode(&victim_inode).ok_or(KernelError::Io)?;
         let _act = kn.get_active().ok_or(KernelError::NoDevice)?;
         ops.rmdir(&kn)?;
-        let now = crate::time::TIMEKEEPER.current_time();
+        let now = crate::fs::inode::current_time();
         dir.set_ctime(now);
         dir.set_mtime(now);
         victim_inode.set_ctime(now);

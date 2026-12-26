@@ -16,7 +16,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Link};
+use crate::fs::inode::{
+    FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Link, current_time,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::{SeqFile, copy_slice_at};
 use crate::io::poll::{DEFAULT_POLLMASK, POLLERR, POLLIN, POLLPRI, POLLRDNORM, PollTable};
@@ -28,9 +30,8 @@ use crate::util::kalloc::try_arc;
 
 use super::pde::emit_dots;
 use super::{
-    FD_INO, FDINFO_INO, NamespaceType, ProcPid, ProcfsInodeData, alive, array, current_time,
-    mounts, opts, pid_ino, proc_net, proc_setattr, set_data, task_files, task_mm, task_mmu,
-    task_nsproxy,
+    FD_INO, FDINFO_INO, NamespaceType, ProcPid, ProcfsInodeData, alive, array, mounts, opts,
+    pid_ino, proc_net, proc_setattr, set_data, task_files, task_mm, task_mmu, task_nsproxy,
 };
 
 // PidEntry Table Model (Linux `fs/proc/base.c`: `struct pid_entry`)

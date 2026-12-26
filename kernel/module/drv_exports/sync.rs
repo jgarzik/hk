@@ -126,10 +126,10 @@ pub unsafe extern "C" fn hk_spin_lock_free(l: *mut HkSpinLock) {
 }
 export_symbol!(hk_spin_lock_free);
 
-/// Current wall-clock time (`TIMEKEEPER.current_time`).
+/// The time an inode timestamp is set to now (`fs::inode::current_time`).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_current_time() -> HkTimespec {
-    let ts = crate::time::TIMEKEEPER.current_time();
+    let ts = crate::fs::inode::current_time();
     HkTimespec {
         sec: ts.sec,
         nsec: i64::from(ts.nsec),

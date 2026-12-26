@@ -199,12 +199,6 @@ pub struct Utimbuf {
 }
 crate::pod!(Utimbuf { actime, modtime });
 
-/// Get current time from timekeeper
-fn current_time() -> crate::time::Timespec {
-    use crate::time::TIMEKEEPER;
-    TIMEKEEPER.current_time()
-}
-
 /// Linux do_utimes: no pathname and a descriptor is that descriptor's
 /// file (futimens); anything else is a path, read from `pathname` even
 /// when it is NULL (EFAULT)
@@ -263,7 +257,7 @@ fn vfs_utimes(path: &Path, times: Option<[LinuxTimespec; 2]>) -> KernelResult<()
     let lock = inode.lock();
     // The time is taken in the hold, so ctime never goes backwards
     // between racing updates (Linux notify_change under inode_lock)
-    let now = current_time();
+    let now = super::inode::current_time();
     let (atime, mtime, atime_set, mtime_set, touch) = match &times {
         None => (Some(now), Some(now), false, false, true),
         Some(t) => {

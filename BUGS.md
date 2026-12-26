@@ -1674,13 +1674,6 @@ layout (file splits and moves), C6 redesign.
   which differ from Linux on prefixes and signs. One definition for
   both sides must live in `hk-abi` (re-exported by `hk_mod` as `pod`
   is): move kstrtox there and use the call Linux uses at each site.
-- **tree-wide: wall-clock getters are copied** (C3). `current_time` is
-  private to `fs/perm.rs`, `fs/filesystems/proc/mod.rs` and
-  `fs/filesystems/ramfs/mod.rs`, while much of `fs/` spells
-  `TIMEKEEPER.current_time()` (Linux current_time(inode));
-  `current_time_secs` is copied into `ipc/{msg,sem,shm,util}.rs` (Linux
-  ktime_get_real_seconds). Add `fs::inode::current_time` and
-  `time::realtime_secs`; delete the copies.
 - **tree-wide: uapi constants are defined per file** (C3). Redefined in
   differing integer types: `AF_*`, `IPPROTO_*`, `ETH_P_IP`,
   `MSG_DONTWAIT` and rtnetlink attribute ids in `net/` and

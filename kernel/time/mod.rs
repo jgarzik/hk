@@ -368,14 +368,6 @@ impl TimeKeeper {
         }
     }
 
-    /// Get current wall-clock time using the stored read_cycles function
-    ///
-    /// This is a convenience method for code that doesn't have access to
-    /// architecture-specific modules (like the filesystem layer).
-    pub fn current_time(&self) -> Timespec {
-        self.read(ClockId::Realtime, self.get_read_cycles())
-    }
-
     /// Set the wall clock: CLOCK_REALTIME reads `new_time` from now on,
     /// CLOCK_MONOTONIC is unaffected. False if the timekeeper is not
     /// initialized or the time is out of range (Linux
@@ -544,9 +536,19 @@ pub fn deadline_ms(ms: i32) -> Deadline {
     }
 }
 
+/// CLOCK_REALTIME now (Linux ktime_get_real_ts64)
+pub fn realtime_ts() -> Timespec {
+    TIMEKEEPER.read(ClockId::Realtime, TIMEKEEPER.get_read_cycles())
+}
+
+/// CLOCK_REALTIME now in whole seconds (Linux ktime_get_real_seconds)
+pub fn realtime_secs() -> i64 {
+    realtime_ts().sec
+}
+
 /// CLOCK_REALTIME now in ns (0 before the epoch)
 pub fn realtime_ns() -> u64 {
-    let ts = TIMEKEEPER.read(ClockId::Realtime, TIMEKEEPER.get_read_cycles());
+    let ts = realtime_ts();
     if ts.sec < 0 {
         return 0;
     }

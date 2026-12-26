@@ -417,7 +417,7 @@ pub fn ns_get_path(ns: NsRef) -> Result<Path, KernelError> {
             0,
             0,
             0,
-            crate::time::TIMEKEEPER.current_time(),
+            crate::fs::inode::current_time(),
             Some(&mnt.sb),
             &NS_INODE_OPS,
         )

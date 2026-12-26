@@ -247,7 +247,7 @@ pub fn pty_create_node(
     let name = format!("{idx}");
 
     libfs::simple_create(&root, name.as_bytes(), |dir| {
-        let now = crate::time::TIMEKEEPER.current_time();
+        let now = crate::fs::inode::current_time();
         let inode = Inode::alloc(Inode::new_device(
             ino,
             mode,
@@ -439,7 +439,7 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
     // Linux devpts_init_fs_context
     opts.reserve = Arc::ptr_eq(&crate::ns::current_mnt_ns(), &crate::ns::INIT_MNT_NS);
 
-    let now = crate::time::TIMEKEEPER.current_time();
+    let now = crate::fs::inode::current_time();
     let root_inode = Inode::alloc(
         Inode::new(
             1,

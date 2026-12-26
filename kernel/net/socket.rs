@@ -285,7 +285,7 @@ impl NewSock {
             fsuid,
             fsgid,
             0,
-            crate::time::TIMEKEEPER.current_time(),
+            crate::fs::inode::current_time(),
             Some(&crate::fs::filesystems::pseudo::SOCKFS.sb()?),
             &SockInodeOps,
         ))?;

@@ -130,7 +130,7 @@ fn pseudo_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
         0,
         0,
         0,
-        crate::time::TIMEKEEPER.current_time(),
+        crate::fs::inode::current_time(),
         Some(sb),
         &NULL_INODE_OPS,
     ))?;

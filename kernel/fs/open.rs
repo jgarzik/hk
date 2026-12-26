@@ -619,7 +619,7 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
 /// memfd: EPERM, an active swapfile: ETXTBSY) fails the open
 fn handle_truncate(inode: &super::inode::InodeRef) -> Result<(), KernelError> {
     let _lock = inode.lock();
-    let now = crate::time::TIMEKEEPER.current_time();
+    let now = crate::fs::inode::current_time();
     let kill = crate::task::with_current_cred(|c| dac::kill_bits(c, inode));
     let attr = super::inode::Iattr {
         size: Some(0),

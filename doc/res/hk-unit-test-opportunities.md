@@ -124,7 +124,7 @@ instance; "medium" = needs a small fixture or cfg(test) shim.
   equal types; `i64::MIN`; E2BIG leaves message queued, MSG_NOERROR truncates; qbytes
   bounds both bytes and message count; send to a removed queue EIDRM.
 - Needs `MsgQueue::new(key, mode, Arc<IpcNamespace>)` (namespace ctor) and
-  `current_time_secs` (0 on host): medium.
+  `time::realtime_secs` (0 on host): medium.
 - Value: medium (ABI), easy-medium.
 
 ### 13. EEVDF fair-class math: `task/fair.rs` `weight`, `calc_delta_fair`, `avg_vruntime`, `pick`, `save_lag`, `place`, `update_curr`

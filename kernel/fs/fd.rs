@@ -34,7 +34,7 @@ fn do_truncate(inode: &super::InodeRef, length: u64, times: bool) -> KernelResul
     // RLIMIT_FSIZE / s_maxbytes / SUID+SGID removal happen inside the
     // single notify_change call.
     let lock = inode.lock();
-    let ts = times.then(|| crate::time::TIMEKEEPER.current_time());
+    let ts = times.then(super::inode::current_time);
     let kill = crate::task::with_current_cred(|c| super::dac::kill_bits(c, inode));
     let attr = super::inode::Iattr {
         size: Some(length),

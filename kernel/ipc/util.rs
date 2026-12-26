@@ -12,12 +12,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ipc::{IPC_CREAT, IPC_EXCL, IPC_PRIVATE};
 use crate::task::{Cred, Gid, Uid};
+use crate::time::realtime_secs;
 use crate::util::error::{KernelError, KernelResult};
-
-/// Get current wall-clock time in seconds (for IPC `ctime`).
-fn current_time_secs() -> i64 {
-    crate::time::TIMEKEEPER.current_time().sec
-}
 
 // ID Allocation Constants
 
@@ -87,7 +83,7 @@ impl KernIpcPerm {
                 gid,
                 mode: mode & 0o777,
                 seq: 0,
-                ctime: current_time_secs(),
+                ctime: realtime_secs(),
             }),
             deleted: AtomicBool::new(false),
             key: core::sync::atomic::AtomicI32::new(key),
@@ -117,7 +113,7 @@ impl KernIpcPerm {
 
     /// Update `ctime` to the current time (e.g., `semctl(SETVAL)` / `SETALL`).
     pub fn touch_ctime(&self) {
-        self.lock.lock().ctime = current_time_secs();
+        self.lock.lock().ctime = realtime_secs();
     }
 
     /// The key (IPC_PRIVATE after `IpcIds::set_key_private`)
@@ -368,7 +364,7 @@ impl<T: IpcObject> IpcIds<T> {
     /// Callers must hold `self.rwsem.write()` and any per-object lock ordered
     /// above `KernIpcPerm.lock`.
     pub fn update_perm(&self, perm: &KernIpcPerm, uid: Uid, gid: Gid, mode: u16) {
-        perm.update_perm_at(uid, gid, mode, current_time_secs());
+        perm.update_perm_at(uid, gid, mode, realtime_secs());
     }
 
     /// Look up an IPC object for `IPC_STAT` / `*_STAT` / `*_STAT_ANY`, checking

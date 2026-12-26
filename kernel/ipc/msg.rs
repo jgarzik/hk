@@ -23,14 +23,9 @@ use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::current::current_pid;
 use crate::task::{Cred, Gid, Uid};
-use crate::time::TIMEKEEPER;
+use crate::time::realtime_secs;
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user};
 use crate::util::error::{KernelError, KernelResult};
-
-/// Get current time in seconds
-fn current_time_secs() -> i64 {
-    TIMEKEEPER.current_time().sec
-}
 
 // Message Queue Constants
 
@@ -200,7 +195,7 @@ impl MsgQueue {
         // SAFETY: found on the queue's list
         let msg = unsafe { q.list.remove(&*m) };
         self.account(&mut q, -(msg.mtext.len() as i64));
-        q.rtime = current_time_secs();
+        q.rtime = realtime_secs();
         q.lrpid = pid;
         Ok(Some(msg))
     }
@@ -222,7 +217,7 @@ impl MsgQueue {
         let len = msg.mtext.len() as i64;
         q.list.push_back(msg);
         self.account(&mut q, len);
-        q.stime = current_time_secs();
+        q.stime = realtime_secs();
         q.lspid = pid;
         Ok(None)
     }

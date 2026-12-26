@@ -126,7 +126,7 @@ pub fn prepare(skb: &mut SkBuff, info: RxInfo, sport: u16) {
 /// The CLOCK_REALTIME time now (ns), for a skb not stamped on arrival
 pub fn now() -> i64 {
     // Truncation intended: ktime_t (signed 64-bit ns, past 2262)
-    crate::time::TIMEKEEPER.current_time().to_nanos() as i64
+    crate::time::realtime_ts().to_nanos() as i64
 }
 
 /// Why a datagram was not queued (Linux __udp_enqueue_schedule_skb's

@@ -12,13 +12,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::pde::emit_dots;
-use super::{
-    ProcPid, ProcfsInodeData, current_time, pid, pid_ino, proc_setattr, set_data, task_nsproxy,
-};
+use super::{ProcPid, ProcfsInodeData, pid, pid_ino, proc_setattr, set_data, task_nsproxy};
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef};
+use crate::fs::inode::{
+    FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, current_time,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::SeqFile;
 use crate::net::{NetNamespace, NetRef};

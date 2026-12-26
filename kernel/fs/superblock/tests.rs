@@ -61,7 +61,7 @@ fn t_fill(sb: &Arc<SuperBlock>, ops: &'static dyn InodeOps) -> Result<(), Kernel
         0,
         0,
         0,
-        crate::time::TIMEKEEPER.current_time(),
+        crate::fs::inode::current_time(),
         Some(sb),
         ops,
     ))?;
@@ -109,7 +109,7 @@ fn t3_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
             0,
             0,
             0,
-            crate::time::TIMEKEEPER.current_time(),
+            crate::fs::inode::current_time(),
             Some(sb),
             &crate::fs::inode::NULL_INODE_OPS,
         ))?;
@@ -197,7 +197,7 @@ fn t5_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
                 0,
                 0,
                 0,
-                crate::time::TIMEKEEPER.current_time(),
+                crate::fs::inode::current_time(),
                 Some(sb),
                 &crate::fs::inode::NULL_INODE_OPS,
             ))?;
@@ -247,7 +247,7 @@ fn t6_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
             0,
             0,
             0,
-            crate::time::TIMEKEEPER.current_time(),
+            crate::fs::inode::current_time(),
             Some(sb),
             &T6_IOPS,
         ))?;

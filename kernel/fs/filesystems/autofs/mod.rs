@@ -465,7 +465,7 @@ impl AutofsInodeOps {
             {
                 let ino = sbi.next_ino.fetch_add(1, Ordering::Relaxed);
                 let (fsuid, fsgid) = with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
-                let now = crate::time::TIMEKEEPER.current_time();
+                let now = crate::fs::inode::current_time();
                 let child = Inode::alloc(
                     Inode::new(
                         ino,
@@ -538,7 +538,7 @@ impl InodeOps for AutofsInodeOps {
             }
             let ino = sbi.next_ino.fetch_add(1, Ordering::Relaxed);
             let (fsuid, fsgid) = with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
-            let now = crate::time::TIMEKEEPER.current_time();
+            let now = crate::fs::inode::current_time();
             let child = Inode::alloc(
                 Inode::new(
                     ino,
@@ -593,7 +593,7 @@ impl InodeOps for AutofsInodeOps {
             }
             let ino = sbi.next_ino.fetch_add(1, Ordering::Relaxed);
             let (fsuid, fsgid) = with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
-            let now = crate::time::TIMEKEEPER.current_time();
+            let now = crate::fs::inode::current_time();
             let mut t = Vec::new();
             t.try_reserve_exact(target.len())
                 .map_err(|_| KernelError::OutOfMemory)?;
@@ -1016,7 +1016,7 @@ fn fill_super(
         dev_user,
     })?;
 
-    let now: Timespec = crate::time::TIMEKEEPER.current_time();
+    let now: Timespec = crate::fs::inode::current_time();
     let root_inode = Inode::alloc(
         Inode::new(
             1,

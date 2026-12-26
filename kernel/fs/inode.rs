@@ -33,6 +33,13 @@ pub type Gid = u32;
 /// Re-export Timespec from time module
 pub use crate::time::Timespec;
 
+/// The time an inode timestamp is set to now (Linux current_time(inode):
+/// the wall clock; hk superblocks have no timestamp granularity to
+/// truncate to, so no inode is taken)
+pub fn current_time() -> Timespec {
+    crate::time::realtime_ts()
+}
+
 /// Unique inode identifier within a filesystem
 pub type InodeId = u64;
 
@@ -1576,7 +1583,7 @@ impl Inode {
     /// Callers normally hold `i_rwsem` (else a reader may see a mix of
     /// two updates, as on Linux).
     pub fn touch_mc(&self) {
-        let now = crate::time::TIMEKEEPER.current_time();
+        let now = current_time();
         self.ctime.set(now);
         self.mtime.set(now);
     }
@@ -1585,7 +1592,7 @@ impl Inode {
     /// become the current time through its filesystem (->update_time),
     /// unless they are that already (inode_needs_update_time)
     pub fn file_update_time(&self) {
-        let now = crate::time::TIMEKEEPER.current_time();
+        let now = current_time();
         let same = |t: Timespec| (t.sec, t.nsec) == (now.sec, now.nsec);
         if same(self.mtime()) && same(self.ctime()) {
             return;
@@ -1629,7 +1636,7 @@ impl Inode {
         {
             return None;
         }
-        let now = crate::time::TIMEKEEPER.current_time();
+        let now = current_time();
         let atime = self.atime();
         let stale = |t: Timespec| (t.sec, t.nsec) >= (atime.sec, atime.nsec);
         let relatime_ok = stale(self.mtime())
@@ -1646,7 +1653,7 @@ impl Inode {
     /// Callers normally hold `i_rwsem` (else a reader may see a mix of
     /// two updates, as on Linux).
     pub fn touch_c(&self) {
-        self.ctime.set(crate::time::TIMEKEEPER.current_time());
+        self.ctime.set(current_time());
     }
 
     /// Its superblock (Linux inode->i_sb), borrowed: live with its
@@ -2095,7 +2102,7 @@ pub fn notify_change(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> 
                 || local.mtime.is_some()
                 || local.kill_suid
                 || local.kill_sgid));
-    let now = needs_now.then(|| crate::time::TIMEKEEPER.current_time());
+    let now = needs_now.then(current_time);
 
     if local.touch
         && let Some(t) = now
