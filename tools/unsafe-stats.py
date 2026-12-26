@@ -135,13 +135,13 @@ def has_safety(lineno, code_lines, comments):
         return True
     head = 0
     for k in range(lineno - 1, max(lineno - 1 - WINDOW, -1), -1):
+        code = code_lines[k].strip()
+        if code and code[-1] in ";{}":
+            return False
         if "SAFETY:" in comments.get(k, ""):
             return True
-        code = code_lines[k].strip()
         if not code or code.startswith("#["):
             continue
-        if code[-1] in ";{}":
-            return False
         head += 1
         if head > HEAD_LINES:
             return False

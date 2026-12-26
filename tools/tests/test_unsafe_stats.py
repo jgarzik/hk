@@ -60,6 +60,8 @@ class SafetyCommentTest(unittest.TestCase):
     def test_comment_does_not_cross_a_statement(self):
         src = "// SAFETY: for the first\nunsafe { a() };\nunsafe { b() };\n"
         self.assertEqual(scan(src), ((2, 0, 0, 1), [3], []))
+        src = "let a = unsafe { x() }; // SAFETY: for x\nunsafe { y() };\n"
+        self.assertEqual(scan(src), ((2, 0, 0, 1), [2], []))
 
     def test_block_comment_counts(self):
         self.assertEqual(scan("/* SAFETY: p is valid */\nunsafe { *p }\n")[1], [])
