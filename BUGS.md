@@ -757,15 +757,6 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 **Location**: `io/io_uring/`
 
-- A drain can complete before the request it waits for: `IoReq::run`
-  (`io/io_uring/req.rs`) hands the request to its issue function,
-  which drops it (`IoReq`'s drop: `inflight_put`, `flush_defer` queues
-  the held drain on another worker), and posts its CQE only afterwards.
-  The boot test's IO_URING_DRAIN then sees the drain's CQE first
-  ("read first got 2"; rare, more often with x2APIC's faster IPIs).
-  Linux drops the in-flight count after the CQE is posted
-  (io_req_complete_post, then io_queue_deferred): keep the ring counted
-  in `run` (and `run_linked`) until the CQE is in.
 - GETEVENTS ignores io_uring_getevents_arg's min_wait_usec (Linux
   IORING_FEAT_MIN_TIMEOUT) and IORING_ENTER_ABS_TIMER (EINVAL)
 - What would block goes to io-wq workers that block where Linux arms
@@ -775,6 +766,13 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   run in a worker, not issued inline one by one; a chain containing
   inline-chain ops (`POLL_*`/`TIMEOUT*`/`ASYNC_CANCEL`) runs in
   `io_uring_enter`
+- A link chain is never held back: `IoRing::submit_sqe` sends it to
+  `chain` before the drain check, so a chain behind a pending
+  IOSQE_IO_DRAIN request runs at once and IOSQE_IO_DRAIN on a member is
+  ignored (Linux io_drain_req defers the whole link and counts its
+  members, io_linked_nr). An armed IORING_OP_TIMEOUT is not counted in
+  `IoRing.inflight`, so a drain does not wait for it (Linux: the drain
+  waits for every request still allocated, nr_req_allocated).
 - A queued request with offset -1 does not move the file position (as
   Linux), an inline one does
 - IORING_OP_TIMEOUT has no `TIMEOUT_UPDATE` or `MULTISHOT` yet
@@ -2261,6 +2259,13 @@ layout (file splits and moves), C6 redesign.
   accounting, linked tail, completion, cancel and teardown. Linux keeps
   one io_kiocb with generic cancel matching (io_cancel_data). One shared
   armed core with poll and timeout payloads; one cancel walk.
+- **io: io_uring allocates the io-wq work item when a request is
+  queued** (C6). `iowq::Work::slot` (`io/io_uring/iowq.rs`) is a second
+  allocation per queued request or chain, so `IoRing::queue_iowq`,
+  `chain`, `ArmedTail::prepare` and `IoReq::dio_reissue` can end a
+  request with ENOMEM after it was accepted. Linux embeds io_wq_work in
+  io_kiocb (req->work): queueing cannot fail. Box the request once with
+  its work link, with the armed-request core above.
 - **gfx: the generic DRM core speaks virtio-gpu's vocabulary** (C6). The
   driver seam `ScanoutOps` (`gfx/core.rs`) is create resource, attach
   backing, set scanout, flush, with resource and scanout ids, which

@@ -190,6 +190,15 @@ impl Default for Link {
     }
 }
 
+/// [`IoRing::inflight_hold`]'s count on the ring
+pub(super) struct InflightHold<'a>(&'a IoRing);
+
+impl Drop for InflightHold<'_> {
+    fn drop(&mut self) {
+        self.0.inflight_put();
+    }
+}
+
 /// A request a drain held back (Linux io_defer_entry, allocated before
 /// list_add_tail on the defer list)
 struct Deferred {
@@ -562,13 +571,14 @@ impl IoRing {
     /// Hand `req`, counted in flight, to a worker of `wq` (Linux
     /// io_queue_iowq). Its work item is allocated here (Linux embeds it
     /// in the request): without memory the request ends with ENOMEM,
-    /// never without a completion.
+    /// never without a completion, and still counted when that is
+    /// posted.
     fn queue_iowq(&self, req: IoReq, wq: &iowq::IoWq) {
-        let (ud, unbound) = (req.user_data, req.unbound());
+        let unbound = req.unbound();
         req.count();
-        match iowq::Work::new(iowq::WorkKind::Req(req)) {
-            Ok(w) => wq.queue(w, unbound),
-            Err(e) => self.post_cqe(ud, e.to_errno_neg(), 0),
+        match iowq::Work::slot() {
+            Ok(s) => wq.queue(s.put(iowq::WorkKind::Req(req)), unbound),
+            Err(e) => req.fail(e),
         }
     }
 
@@ -599,20 +609,10 @@ impl IoRing {
         let Some(wq) = wq_slot else {
             return;
         };
-        let mut uds = match KVec::try_with_capacity(reqs.len()) {
-            Ok(v) => v,
-            Err(e) => return self.fail_all(&reqs, e),
-        };
-        for r in reqs.iter() {
-            let _ = uds.try_push(r.user_data);
-        }
-        match iowq::Work::new(iowq::WorkKind::Chain(reqs.into_vec())) {
-            Ok(w) => wq.queue(w, unbound),
-            Err(e) => {
-                for &ud in uds.iter() {
-                    self.post_cqe(ud, e.to_errno_neg(), 0);
-                }
-            }
+        match iowq::Work::slot() {
+            Ok(s) => wq.queue(s.put(iowq::WorkKind::Chain(reqs.into_vec())), unbound),
+            // Counted until their CQEs are posted
+            Err(e) => self.fail_all(&reqs, e),
         }
     }
 
@@ -774,6 +774,17 @@ impl IoRing {
                 self.queue_iowq(n.req, &n.wq);
             }
         }
+    }
+
+    /// The ring counted in flight until the result is dropped, for the
+    /// one who ends a request: the request's own count goes when its
+    /// operation is done with it, before its CQE is posted, and what a
+    /// drain holds back may go only after that (Linux
+    /// __io_submit_flush_completions: the CQEs, then the requests
+    /// freed, then io_queue_deferred)
+    pub(super) fn inflight_hold(&self) -> InflightHold<'_> {
+        self.inflight_get();
+        InflightHold(self)
     }
 
     /// One more asynchronous request in flight
@@ -2350,7 +2361,8 @@ mod tests {
 
     /// A request a drain held back still completes when its io-wq work
     /// item cannot be allocated: with each allocation of the flush failing
-    /// in turn, the NOP posts 0 or `-ENOMEM`, never nothing.
+    /// in turn, the NOP posts 0 or `-ENOMEM`, never nothing, and what
+    /// waits behind it is let go only after that CQE.
     #[test]
     #[cfg_attr(target_arch = "aarch64", ignore)]
     fn deferred_request_without_work_posts_enomem() {
@@ -2372,6 +2384,7 @@ mod tests {
         let enomem = KernelError::OutOfMemory.to_errno_neg();
         let mut failed = 0;
         for nth in 1.. {
+            let (probe, _reg) = probed(&ring);
             mock.ready.store(0, Ordering::Release);
             ring.rings.test_push_sqe(IoUringSqe {
                 opcode: IORING_OP_POLL_ADD,
@@ -2387,7 +2400,12 @@ mod tests {
                 user_data: 0xE002,
                 ..Default::default()
             });
-            assert_eq!(ring.submit(2), 2);
+            ring.rings.test_push_sqe(IoUringSqe {
+                opcode: IORING_OP_NOP,
+                user_data: 0xE003,
+                ..Default::default()
+            });
+            assert_eq!(ring.submit(3), 3);
             assert!(ring.rings.test_pop_cqe().is_none());
             // The poll's completion lets the NOP go: its work is made here
             mock.ready.store(POLLIN, Ordering::Release);
@@ -2405,7 +2423,12 @@ mod tests {
             assert_eq!(c2.user_data, 0xE002);
             assert!(c2.res == 0 || c2.res == enomem, "res {}", c2.res);
             failed += usize::from(c2.res == enomem);
+            let c3 = ring.rings.test_pop_cqe().expect("the NOP behind the drain");
+            assert_eq!((c3.user_data, c3.res), (0xE003, 0));
             assert!(ring.rings.test_pop_cqe().is_none());
+            // Something was still held back at the poll's CQE and at the
+            // drain's, whichever way the drain ended
+            assert_eq!(probe.held.load(Ordering::SeqCst), 0b011, "res {}", c2.res);
             assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
             if left != 0 {
                 break;
@@ -2657,5 +2680,102 @@ mod tests {
             weak_ring.upgrade().is_none(),
             "IoRing must not leak via post-teardown armed poll/timeout tail"
         );
+    }
+
+    /// A poller of the ring: at each CQE, whether the defer list still
+    /// holds a request (bit `n` for the `n`th CQE)
+    struct DeferProbe {
+        ring: alloc::sync::Weak<IoRing>,
+        cqes: AtomicUsize,
+        held: AtomicUsize,
+    }
+
+    impl crate::io::poll::PollConsumer for DeferProbe {
+        fn wake(&self, _key: u32) -> crate::io::poll::PollWakeAction {
+            let n = self.cqes.fetch_add(1, Ordering::SeqCst);
+            if let Some(r) = self.ring.upgrade()
+                && !r.defer.lock().is_empty()
+            {
+                self.held.fetch_or(1 << n, Ordering::SeqCst);
+            }
+            crate::io::poll::PollWakeAction::Keep
+        }
+    }
+
+    /// `ring` with a [`DeferProbe`] among its pollers
+    fn probed(ring: &Arc<IoRing>) -> (Arc<DeferProbe>, crate::io::poll::PollReg) {
+        let probe = Arc::new(DeferProbe {
+            ring: Arc::downgrade(ring),
+            cqes: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
+        });
+        let reg = crate::io::poll::PollReg::register_owned(ring.wq.clone(), |w| w, probe.clone())
+            .expect("probe");
+        (probe, reg)
+    }
+
+    /// A request a drain holds back is let go only once the CQE of what
+    /// it waits for is posted (Linux __io_submit_flush_completions: the
+    /// CQEs, then the requests freed, then io_queue_deferred): a worker
+    /// that ends a request alone, and one that ends the last of a chain.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn drain_is_let_go_after_the_cqe_it_waits_for() {
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(
+            InodeMode::regular(0o644),
+            flags::O_RDWR,
+            &MOCK_POLL_FOPS,
+            mock.clone(),
+        );
+        let fsync = |ud, link| IoUringSqe {
+            opcode: IORING_OP_FSYNC,
+            flags: IOSQE_FIXED_FILE | link,
+            fd: 0,
+            user_data: ud,
+            ..Default::default()
+        };
+        let drain = |ud| IoUringSqe {
+            opcode: IORING_OP_NOP,
+            flags: IOSQE_IO_DRAIN,
+            user_data: ud,
+            ..Default::default()
+        };
+        // Each: the SQEs, the drain last, and the CQE count at which
+        // the drain may first be gone from the defer list
+        let alone = alloc::vec![fsync(1, 0), drain(2)];
+        let chain = alloc::vec![fsync(1, IOSQE_IO_LINK), fsync(2, 0), drain(3)];
+        for sqes in [alone, chain] {
+            let ring = IoRing::new_for_test(8, 16);
+            ring.set_fixed_files_for_test(alloc::vec![Some(file.clone())]);
+            let (probe, _reg) = probed(&ring);
+            let n = sqes.len() as u32;
+            for sqe in sqes {
+                ring.rings.test_push_sqe(sqe);
+            }
+            assert_eq!(ring.submit(n), n);
+            assert!(ring.rings.test_pop_cqe().is_none());
+            assert!(!ring.defer.lock().is_empty(), "the drain is held back");
+            if let Some(t) = crate::task::current::current().io_uring.get() {
+                t.drain_iowq_for_test();
+            }
+            for ud in 1..=u64::from(n) {
+                let c = ring.rings.test_pop_cqe().expect("a CQE each");
+                assert_eq!((c.user_data, c.res), (ud, 0));
+            }
+            assert_eq!(probe.cqes.load(Ordering::SeqCst), n as usize);
+            // Held at every CQE before its own
+            assert_eq!(
+                probe.held.load(Ordering::SeqCst),
+                (1 << (n - 1)) - 1,
+                "the drain was let go before a CQE it waits for ({n} SQEs)"
+            );
+            assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+        }
     }
 }

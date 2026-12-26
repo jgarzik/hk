@@ -47,7 +47,7 @@ use crate::task::current::current;
 use crate::task::task_work::{TaskWork, WorkHead, task_work_run};
 use crate::task::tasklist::{TaskRef, task_ref};
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kalloc::{try_arc, try_box};
+use crate::util::kalloc::{try_arc, try_box_uninit};
 use crate::util::list::{ArcList, BoxList, Link};
 
 /// A worker idle this long exits, unless it is its pool's last (Linux
@@ -73,13 +73,28 @@ pub struct Work {
 
 crate::adapter!(WorkAdapter, Work, link);
 
+/// Room for a work item (Linux embeds io_wq_work in the request)
+pub struct WorkSlot(Box<core::mem::MaybeUninit<Work>>);
+
+impl WorkSlot {
+    /// The work item, for a queue
+    pub fn put(self, kind: WorkKind) -> Box<Work> {
+        Box::write(
+            self.0,
+            Work {
+                link: Link::new(),
+                kind,
+            },
+        )
+    }
+}
+
 impl Work {
-    /// Boxed for a queue: the only allocation, before any lock
-    pub fn new(kind: WorkKind) -> KernelResult<Box<Self>> {
-        try_box(Self {
-            link: Link::new(),
-            kind,
-        })
+    /// Room for one: the only allocation, before any lock, and before
+    /// its requests are given up. Without it they are still the
+    /// caller's to end, counted in flight until their CQEs are posted.
+    pub fn slot() -> KernelResult<WorkSlot> {
+        try_box_uninit().map(WorkSlot)
     }
 
     /// Run it to its end
@@ -330,7 +345,12 @@ impl IoWq {
         loop {
             let mut ran = false;
             for a in &self.accts {
-                while let Some(w) = a.q.lock().list.pop_front() {
+                loop {
+                    // Unlocked before the work runs: it may queue more
+                    let next = a.q.lock().list.pop_front();
+                    let Some(w) = next else {
+                        break;
+                    };
                     ran = true;
                     if self.exiting.load(Ordering::Acquire) {
                         (*w).cancel();

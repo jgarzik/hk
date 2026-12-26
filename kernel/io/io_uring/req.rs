@@ -91,26 +91,15 @@ impl ArmedTail {
         let Some(wq) = wq_slot else {
             return Err((KernelError::InvalidArgument, remaining));
         };
-        let ring = remaining[0].ring.clone();
-        let mut uds = match crate::util::kmem::KVec::try_with_capacity(remaining.len()) {
-            Ok(v) => v,
+        let slot = match iowq::Work::slot() {
+            Ok(s) => s,
             Err(e) => return Err((e, remaining)),
         };
         for req in remaining.iter() {
-            let _ = uds.try_push(req.user_data);
-        }
-        for req in remaining.iter() {
             req.count();
         }
-        match iowq::Work::new(iowq::WorkKind::Chain(remaining)) {
-            Ok(work) => Ok(Self { work, wq, unbound }),
-            Err(e) => {
-                for &ud in uds.iter() {
-                    ring.post_cqe(ud, KernelError::Canceled.to_errno_neg(), 0);
-                }
-                Err((e, Vec::new()))
-            }
-        }
+        let work = slot.put(iowq::WorkKind::Chain(remaining));
+        Ok(Self { work, wq, unbound })
     }
 
     /// Dispatch this tail in thread context with NO ring completion/poll locks
@@ -488,9 +477,10 @@ impl IoReq {
     }
 
     /// Run this request to completion inside an `io-wq` worker thread and post
-    /// its CQE.
+    /// its CQE, the ring counted in flight until then.
     pub fn run(self) {
         let ring = self.ring.clone();
+        let _hold = ring.inflight_hold();
         let ud = self.user_data;
         let sqe_flags = self.sqe_flags;
         let etime_success = self.etime_success();
@@ -512,8 +502,13 @@ impl IoReq {
 
     /// Complete this request unrun with `-ECANCELED`.
     pub fn cancel(self) {
-        self.ring
-            .post_cqe(self.user_data, KernelError::Canceled.to_errno_neg(), 0);
+        self.fail(KernelError::Canceled);
+    }
+
+    /// Complete this request unrun with `e`: its CQE first, then its
+    /// count in flight goes with it
+    pub fn fail(self, e: KernelError) {
+        self.ring.post_cqe(self.user_data, e.to_errno_neg(), 0);
     }
 
     /// Run this request as a link-chain member, posting its CQE, and return
@@ -530,6 +525,9 @@ impl IoReq {
         let want = self.want();
         let etime_success = self.etime_success();
         let ring = self.ring.clone();
+        // Its count in flight goes with it, inside its operation: the
+        // ring stays counted until its CQE is posted
+        let _hold = ring.inflight_hold();
         let ud = self.user_data;
         let sqe_flags = self.sqe_flags;
         let _creds = self.creds.clone().map(override_creds);
@@ -600,9 +598,9 @@ impl IoReq {
             Ok(wq) => wq,
             Err(e) => return Some(Err(e)),
         };
-        match super::iowq::Work::new(super::iowq::WorkKind::Dio(self)) {
-            Ok(w) => {
-                wq.queue(w, false);
+        match super::iowq::Work::slot() {
+            Ok(s) => {
+                wq.queue(s.put(super::iowq::WorkKind::Dio(self)), false);
                 None
             }
             Err(e) => Some(Err(e)),
