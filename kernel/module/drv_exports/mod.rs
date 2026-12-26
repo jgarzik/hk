@@ -117,7 +117,7 @@ impl Drop for DropCtx {
     }
 }
 
-// 1. Module self-reference
+// Module self-reference
 
 /// Capture a weak reference to the currently initializing module (call inside
 /// `mod_init()`, pass to `hk_register_chardev`/`hk_disk_add`/`hk_tty_create`,
@@ -196,7 +196,7 @@ pub unsafe extern "C" fn hk_module_put(r: *mut HkModRef) {
 }
 export_symbol!(hk_module_put);
 
-// 1. Module parameters, CPU topology, and memory barriers
+// Module parameters, CPU topology, and memory barriers
 
 /// Look up module parameter `param` for `modname` (checking `init_module` args
 /// first, then kernel cmdline `<modname>.<param>=<val>`).
@@ -296,7 +296,7 @@ pub unsafe extern "C" fn hk_get_random_bytes(buf: *mut u8, len: usize) {
 }
 export_symbol!(hk_get_random_bytes);
 
-// 9. Tracepoints (`trace.rs`)
+// Tracepoints (`trace.rs`)
 
 /// Register a dynamic trace system and its events under `/sys/kernel/tracing/events/<name>`.
 /// Writes each event handle into `events_out[0..event_count]`.

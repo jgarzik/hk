@@ -21,7 +21,7 @@ use super::super::drv_abi::*;
 use super::super::fs_abi::HkFile;
 use super::{DropCtx, errno_to_err, owner_upgrade, str_from_raw};
 
-// 6. Character devices (`fs/chardev.rs`)
+// Character devices (`fs/chardev.rs`)
 
 struct ModCharDev {
     #[expect(dead_code, reason = "returned by CharDevice::name")]

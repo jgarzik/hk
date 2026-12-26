@@ -16,7 +16,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi::*;
 use super::{DropCtx, device_arc_borrow, errno_to_err, owner_upgrade, set_err, str_from_raw};
 
-// 8. TTY and Console (`tty/`, `console.rs`)
+// TTY and Console (`tty/`, `console.rs`)
 
 struct ModTtyDriver {
     ops: HkTtyOps,

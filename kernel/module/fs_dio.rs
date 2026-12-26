@@ -2,9 +2,9 @@
 //! block-backed `.ko` filesystem modules (Linux `fs/direct-io.c`
 //! `__blockdev_direct_IO`).
 //!
-//! Generalized from vfat's direct I/O path so both `vfat.ko` and `ext4.ko`
-//! share one audited, lock-ordered direct I/O implementation over their
-//! `get_block` / `write_failed` / `mmu_private` callbacks.
+//! `vfat.ko` and `ext4.ko` share this one lock-ordered direct I/O
+//! implementation over their `get_block` / `write_failed` /
+//! `mmu_private` callbacks.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -321,8 +321,9 @@ impl Drop for ModAio {
     }
 }
 
-// SAFETY: same contract as `VfatAio`: `segs` are pinned while `inner` lives,
-// `complete` defers cache invalidation to `SYSTEM_WQ` and releases `i_dio_count`.
+// SAFETY: `segs` are `inner`'s, pinned while `inner` lives, and `self`
+// holds `inner`; `complete` defers the cache invalidation, which may
+// sleep, to `SYSTEM_WQ`, and otherwise only ends `inner`.
 unsafe impl AsyncIo for ModAio {
     fn segs(&self) -> &[PageSeg] {
         self.inner.segs()

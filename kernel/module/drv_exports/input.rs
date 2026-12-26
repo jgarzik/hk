@@ -16,7 +16,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi::*;
 use super::{errno_to_err, set_err, str_from_raw};
 
-// 6. Input device C-ABI (`usbhid.ko`, `virtio_input.ko`, `atkbd.ko`, `pcspkr.ko`)
+// Input device C-ABI (`usbhid.ko`, `virtio_input.ko`, `atkbd.ko`, `pcspkr.ko`)
 
 struct ModInputDevOps {
     ops: crate::sync::IrqSpinlock<Option<HkInputDevOps>>,

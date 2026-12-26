@@ -23,7 +23,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi::*;
 use super::{DropCtx, copy_str_out, device_arc_borrow, errno_to_err, set_err, str_from_raw};
 
-// 3. Device model & sysfs (`base/`, `fs/kernfs`)
+// Device model & sysfs (`base/`, `fs/kernfs`)
 
 /// Borrow an `&Arc<BusType>` from a `*const HkBus` without altering its refcount.
 ///

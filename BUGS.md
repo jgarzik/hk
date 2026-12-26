@@ -1404,10 +1404,6 @@ layout (file splits and moves), C6 redesign.
   `util/elf.rs` computes it under `cfg_attr(not(test),
   expect(dead_code))`; a test fixture in `task/exec.rs` (`mod tests`)
   sets it. Delete the field, its computation and both test uses.
-- **module: comments describe other code** (C2). `module/fs_dio.rs` (a
-  nonexistent `VfatAio`); `module::current_loading_module`; stray
-  section numbers in `module/drv_exports/`. Rewrite to current
-  behaviour.
 - **gfx: `allow` with no reason where STYLE requires `expect`** (C2).
   `#[allow(clippy::too_many_arguments)]` in `gfx/core.rs`, `gfx/fb.rs`
   and `gfx/mod.rs`. Replace the long argument lists with parameter
