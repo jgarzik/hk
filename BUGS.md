@@ -1260,11 +1260,6 @@ layout (file splits and moves), C6 redesign.
   pushes to a `Vec`, where Linux returns ENOMEM (__split_vma, dup_mmap);
   `remove_range` and `split_at` ignore a failed split. Allocate fallibly
   and return ENOMEM; merge `split_at` into `split_at_checked`.
-- **io: anonymous pipe read end hides POLLHUP while data is buffered**
-  (C1). `PipeReadFileOps::poll` (`io/pipe.rs`) sets POLLHUP only when
-  the mask is empty; Linux pipe_poll sets it whenever there are no
-  writers, as `FifoFileOps::poll` does. Set it unconditionally; extend
-  the pipe poll suite.
 - **io: io_uring drops a deferred request without a CQE** (C1).
   `IoRing::queue_deferred` (`io/io_uring/mod.rs`) queues only if
   `iowq::Work::new` succeeds; on failure the request is dropped unposted

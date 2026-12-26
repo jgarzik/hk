@@ -1000,8 +1000,10 @@ impl FileOps for PipeReadFileOps {
         if !pipe.ring_empty() {
             mask |= POLLIN | POLLRDNORM;
         }
-        // Write end closed: EOF once drained
-        if !has_writers && mask == 0 {
+        // No writer left (Linux pipe_poll: EPOLLHUP whenever writers is
+        // 0, with EPOLLIN while data is buffered; an anonymous pipe has
+        // always had one, so a FIFO's w_counter test does not apply)
+        if !has_writers {
             mask |= POLLHUP;
         }
         mask

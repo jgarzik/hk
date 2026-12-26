@@ -2,6 +2,9 @@
 //!
 //! Tests:
 //! - Test poll() basic functionality with pipes
+//! - POLL_PIPE_HUP_DATA: a pipe's read end whose writers are gone reads
+//!   POLLHUP also while data is buffered (Linux pipe_poll), with
+//!   POLLIN until it is drained; epoll reports the same
 //! - Test poll() timeout behavior (immediate, short timeout)
 //! - Test poll() POLLNVAL for bad fd
 //! - Test select() basic functionality with pipes
@@ -20,6 +23,7 @@ use hk_syscall::{
 /// Run all poll/select tests
 pub fn run_tests() {
     test_poll_pipe_readable();
+    test_poll_hup_data();
     test_poll_timeout_zero();
     test_poll_bad_fd();
     test_poll_write_ready();
@@ -140,6 +144,53 @@ fn test_poll_pipe_readable() {
 
     sys_close(pipefd[0] as u64);
     sys_close(pipefd[1] as u64);
+}
+
+/// The read end of a pipe with data left and no writer
+fn test_poll_hup_data() {
+    use hk_syscall::{EPOLLHUP, EPOLLIN, EpollEvent, POLLHUP};
+    let mut t = crate::harness::T::new(b"POLL_PIPE_HUP_DATA");
+    let mut p = [0i32; 2];
+    t.eq(b"pipe2", sys_pipe2(&mut p, 0), 0);
+    t.eq(b"write", sys_write(p[1] as u64, b"x"), 1);
+    let poll = |fd: i32| {
+        let mut fds = [PollFd::new(fd, POLLIN)];
+        let n = sys_poll(&mut fds, 0);
+        (n, i64::from(fds[0].revents))
+    };
+    t.eq(b"writer open", poll(p[0]).1, i64::from(POLLIN));
+    sys_close(p[1] as u64);
+    let (n, ev) = poll(p[0]);
+    t.eq(b"poll ready", n, 1);
+    t.eq(b"data and hup", ev, i64::from(POLLIN | POLLHUP));
+    let ep = hk_syscall::sys_epoll_create1(0) as i32;
+    let want = EpollEvent {
+        events: EPOLLIN,
+        data: 5,
+    };
+    t.eq(
+        b"epoll add",
+        hk_syscall::sys_epoll_ctl(ep, 1, p[0], Some(&want)),
+        0,
+    );
+    let mut got = [EpollEvent { events: 0, data: 0 }; 1];
+    t.eq(
+        b"epoll wait",
+        hk_syscall::sys_epoll_wait(ep, &mut got, 0),
+        1,
+    );
+    let events = got[0].events;
+    t.eq(
+        b"epoll events",
+        i64::from(events),
+        i64::from(EPOLLIN | EPOLLHUP),
+    );
+    sys_close(ep as u64);
+    let mut b = [0u8; 4];
+    t.eq(b"read", sys_read(p[0] as u64, &mut b), 1);
+    t.eq(b"drained", poll(p[0]).1, i64::from(POLLHUP));
+    sys_close(p[0] as u64);
+    t.done();
 }
 
 /// Test poll() with timeout=0 on non-ready fd
