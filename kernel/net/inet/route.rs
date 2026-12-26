@@ -28,6 +28,7 @@ use crate::net::uapi::RT_SCOPE_LINK;
 use crate::net::uapi::RouteType;
 use crate::sync::rcu::RcuHead;
 use crate::util::error::KernelError;
+use crate::util::hash::hash_64;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
 /// An output route (Linux struct rtable), for the call that looked it
@@ -513,11 +514,11 @@ pub struct Learned {
 #[derive(Default)]
 pub struct NhExceptions(spin::Once<Box<[FnheChain]>>);
 
-/// Linux fnhe_hashfun: the destination, keyed by a boot secret
+/// Linux fnhe_hashfun: SipHash of the destination under the boot
+/// secret, so a sender cannot pick destinations that share a chain
 fn fnhe_hashfun(daddr: Ipv4Addr) -> usize {
-    static KEY: spin::Once<u32> = spin::Once::new();
-    let k = *KEY.call_once(crate::random::get_random_u32);
-    ((daddr.0 ^ k).wrapping_mul(0x61C8_8647) >> (32 - FNHE_HASH_SHIFT)) as usize
+    let hval = super::port::secure_hash(0x666e_6865, &[u64::from(daddr.0)]);
+    hash_64(hval, FNHE_HASH_SHIFT) as usize
 }
 
 impl NhExceptions {

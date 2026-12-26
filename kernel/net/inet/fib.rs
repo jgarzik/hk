@@ -149,17 +149,12 @@ pub struct FibNhCfg {
 
 /// The hash that picks a path: of the addresses alone, so that every
 /// fragment and every connection of two hosts goes one way (Linux
-/// fib_multipath_hash, fib_multipath_hash_policy 0)
+/// fib_multipath_hash, fib_multipath_hash_policy 0: flow_hash_from_keys,
+/// SipHash under the boot secret), per namespace by `mix`
 fn ecmp_hash(key: &FlowKey, mix: u32) -> u32 {
-    let mut h = mix ^ 0x9e37_79b9;
-    for v in [key.saddr.0, key.daddr.0] {
-        h ^= v;
-        h = h.wrapping_mul(0x85eb_ca6b);
-        h ^= h >> 13;
-        h = h.wrapping_mul(0xc2b2_ae35);
-        h ^= h >> 16;
-    }
-    h
+    let addrs = (u64::from(key.saddr.0) << 32) | u64::from(key.daddr.0);
+    // Truncation intended: Linux's flow hash is the low word
+    super::port::secure_hash(0x6563_6d70, &[u64::from(mix), addrs]) as u32
 }
 
 /// One route (Linux fib_alias + fib_info + fib_nh\[0..N\] or nexthop object):

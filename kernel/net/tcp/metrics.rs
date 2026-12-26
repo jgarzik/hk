@@ -21,6 +21,7 @@ use super::cb::{FoCache, Foc};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::{IpAddr, NetNamespace};
 use crate::sync::Spinlock;
+use crate::util::hash::hash_32;
 use crate::util::kalloc::with_gfp;
 
 /// Linux TCP_METRICS_RECLAIM_DEPTH
@@ -101,9 +102,7 @@ fn bucket(t: &Table, net: Key, daddr: IpAddr) -> &Spinlock<Vec<Entry>> {
             }
         }
     };
-    let h = w ^ net.mix;
-    let i = h.wrapping_mul(0x61C8_8647) >> (32 - t.log);
-    &t.buckets[i as usize]
+    &t.buckets[hash_32(w ^ net.mix, t.log) as usize]
 }
 
 fn norm(a: IpAddr) -> IpAddr {

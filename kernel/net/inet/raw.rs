@@ -68,6 +68,7 @@ use crate::net::{IpAddr, NetNamespace, udp};
 use crate::sync::rcu::RcuPuts;
 use crate::sync::{Spinlock, UniqueOwner};
 use crate::util::error::KernelError;
+use crate::util::hash::hash_32;
 use crate::util::kalloc::try_arc_with;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
@@ -1124,8 +1125,7 @@ static RAW_TABLE: RawTable = RawTable {
 /// family, and protocol (Linux `raw_hashfunc`).
 fn slot(net: &NetNamespace, family: Family, proto: u16) -> &'static RcuHList<RawNode, RawLocked> {
     let key = net.hash_mix ^ u32::from(proto) ^ (u32::from(family.as_u8()) << 16);
-    let h = key.wrapping_mul(0x61C8_8647) >> (32 - RAW_HTABLE_LOG);
-    &RAW_TABLE.hash[h as usize]
+    &RAW_TABLE.hash[hash_32(key, RAW_HTABLE_LOG) as usize]
 }
 
 fn inuse_mib(family: Family) -> usize {

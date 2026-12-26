@@ -47,6 +47,7 @@ use crate::sync::IrqSpinlock;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::util::error::KernelError;
+use crate::util::hash::hash_32;
 use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList, RcuUnlinked};
 
@@ -489,7 +490,7 @@ static INET_ADDR_LST: [RcuList<IfaHash>; IN4_ADDR_HSIZE] =
 fn inet_addr_hash(net_id: u64, addr: Ipv4Addr) -> usize {
     // The low 32 bits of `net_id` mix enough.
     let val = addr.0 ^ (net_id as u32);
-    (val.wrapping_mul(0x61C8_8647) >> (32 - IN4_ADDR_HSIZE_SHIFT)) as usize
+    hash_32(val, IN4_ADDR_HSIZE_SHIFT) as usize
 }
 
 fn hash_chain(ifa: &InIfaddr) -> &'static RcuList<IfaHash> {

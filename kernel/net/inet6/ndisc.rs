@@ -39,6 +39,7 @@ use crate::net::uapi::{NLM_F_CREATE, RT_TABLE_MAIN, RTPROT_KERNEL, RouteType};
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 use crate::util::error::KernelError;
+use crate::util::hash::hash32_ptr;
 use crate::util::kalloc::try_arc;
 
 /// ND option types (RFC 4861 section 4.6).
@@ -111,13 +112,17 @@ fn ndisc_constructor(dev: &NetDevice, key: &Key) -> (u8, Option<Lladdr>) {
     (RouteType::Unicast as u8, None)
 }
 
+/// Linux ndisc_hashfn: each word of the address times its random word,
+/// the first mixed with the device's address (hash32_ptr)
 fn ndisc_hash(key: &Key, dev: &NetDevice, rnd: &[u32; HASH_RND]) -> u32 {
-    let mut h = (core::ptr::from_ref(dev).addr() as u32) ^ rnd[0];
-    for (i, chunk) in key.as_chunks::<4>().0.iter().enumerate() {
-        let w = u32::from_ne_bytes(*chunk);
-        h = h
-            .wrapping_mul(0x9e37_79b1)
-            .wrapping_add(w ^ rnd[i % HASH_RND]);
+    let (words, _) = key.as_chunks::<4>();
+    let mut h = 0u32;
+    for (i, (chunk, r)) in words.iter().zip(rnd).enumerate() {
+        let mut w = u32::from_ne_bytes(*chunk);
+        if i == 0 {
+            w ^= hash32_ptr(core::ptr::from_ref(dev));
+        }
+        h = h.wrapping_add(w.wrapping_mul(*r));
     }
     h
 }

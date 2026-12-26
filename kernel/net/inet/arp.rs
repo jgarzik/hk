@@ -32,6 +32,7 @@ use crate::net::rtnl::RtnlGuard;
 use crate::net::skb::SkBuff;
 use crate::net::uapi::RouteType;
 use crate::net::uapi::{RT_SCOPE_HOST, RT_SCOPE_LINK};
+use crate::util::hash::hash32_ptr;
 
 pub const ARPHRD_ETHER: u16 = 1;
 /// IEEE 802.2 hardware type, treated as Ethernet.
@@ -254,10 +255,7 @@ pub(crate) fn arp_init_for_test() -> &'static NeighTable {
 /// (hash32_ptr) times the table's first random word
 fn arp_hash(key: &Key, dev: &NetDevice, rnd: &[u32; HASH_RND]) -> u32 {
     let k = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
-    let p = core::ptr::from_ref(dev).addr() as u64;
-    // Folded to 32 bits on purpose (Linux hash32_ptr)
-    let hp = (p ^ (p >> 32)) as u32;
-    (k ^ hp).wrapping_mul(rnd[0])
+    (k ^ hash32_ptr(core::ptr::from_ref(dev))).wrapping_mul(rnd[0])
 }
 
 /// Receive an ARP packet (EtherType 0x0806 handler; thread context;
