@@ -844,8 +844,19 @@ fn migrate_one(
 
 /// Detach the exiting task `t` from its cgroup (Linux cgroup_exit):
 /// from exit_current while it still runs, before it is a zombie, so no
-/// reap can remove it from the task list first
+/// reap can remove it from the task list first.
+///
+/// CGROUP_THREADGROUP_RWSEM is held shared from the read of the
+/// cgroup's controllers to the task's leaving its list (Linux takes it
+/// in exit_signals, around PF_EXITING, and uncharges through the
+/// css_set the task keeps; hk has no css_set, so what the task is
+/// charged to is what its cgroup has enabled). A cgroup.subtree_control
+/// write, which holds it exclusively while it charges or uncharges
+/// every listed member for a controller it turns on or off, therefore
+/// sees this task either still a member, which its exit then uncharges
+/// with the new set, or gone, never between the two.
 pub fn detach_task(t: &Task) {
+    let _tg = CGROUP_THREADGROUP_RWSEM.read();
     let root = CGROUP_ROOT.clone();
     let pid = t.tid();
     if let Some(cg) = remove_task_cgroup(t) {
@@ -869,10 +880,13 @@ pub fn detach_task(t: &Task) {
 pub static CGROUP_MUTEX: crate::sync::Mutex<CgroupHierarchy> =
     crate::sync::Mutex::new(CgroupHierarchy::new());
 
-/// Fork against migration (Linux cgroup_threadgroup_rwsem, its default
-/// global form): a fork holds it shared from admission to post_fork, a
-/// cgroup.procs write exclusively while it moves a thread group, so no
-/// thread is created in the old cgroup behind a migration. Under
+/// Fork and exit against migration (Linux cgroup_threadgroup_rwsem,
+/// its default global form): a fork holds it shared from admission to
+/// post_fork and an exit while it leaves its cgroup ([`detach_task`]);
+/// a cgroup.procs write holds it exclusively while it moves a thread
+/// group, and a cgroup.subtree_control write while it charges or
+/// uncharges a cgroup's members, so no thread is created in the old
+/// cgroup behind a migration and none leaves half counted. Under
 /// CGROUP_MUTEX; above `Cgroup.subsys`, TASKLIST and the cgroup spin
 /// locks.
 pub static CGROUP_THREADGROUP_RWSEM: crate::sync::RwSem<()> = crate::sync::RwSem::new(());

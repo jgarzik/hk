@@ -43,6 +43,10 @@
 //!   controller it has itself (ENOENT otherwise); an unknown token is
 //!   EINVAL (Linux cgroup_subtree_control_write).
 //!
+//! - CGROUP_SUBTREE_EXIT_RACE: processes exit in a cgroup while its
+//!   parent's cgroup.subtree_control turns pids on and off for it;
+//!   afterwards pids.current counts exactly the processes left.
+//!
 //! - PIDS_EVENTS: a fork refused by a cgroup's pids.max counts in its
 //!   pids.events.local and in pids.events there and above (not below):
 //!   refused at the child, both count 1 in the child and the parent's
@@ -97,6 +101,7 @@ pub fn run_tests() {
     report_step(b"CGROUP_PROCS_PIDNS", procs_pidns());
     report_step(b"CGROUP_PROCS_PIDNS_READ", procs_pidns_read());
     report_step(b"CGROUP_SUBTREE_CONTROL", subtree_control());
+    report_step(b"CGROUP_SUBTREE_EXIT_RACE", subtree_exit_race());
     // Hierarchical pids.events and pids.events.local: Linux 6.11
     // (3f26a885a068); CI's reference kernel may be older
     if crate::helpers::linux_at_least(6, 11) {
@@ -925,6 +930,98 @@ fn procs_exited_leader() -> i64 {
         return 2;
     }
     0
+}
+
+/// The forker of [`subtree_exit_race`], in cgroup `c`: batches of
+/// children that exit at once, each batch reaped; then a byte to
+/// `done` and a wait for `go` to close
+fn exit_storm(c: &[u8], done: i32, go: i32) -> ! {
+    const BATCHES: usize = 500;
+    if !join(c) {
+        sys_exit(1);
+    }
+    for _ in 0..BATCHES {
+        let mut kids = [0i64; 4];
+        for k in &mut kids {
+            *k = sys_fork();
+            if *k == 0 {
+                sys_exit(0);
+            }
+        }
+        for k in kids {
+            if k > 0 {
+                sys_wait4(k, None, 0, None);
+            }
+        }
+    }
+    sys_write(done as u64, b"x");
+    let mut b = [0u8; 1];
+    sys_read(go as u64, &mut b);
+    sys_exit(0);
+}
+
+/// Members of sxr/c exit while sxr's cgroup.subtree_control turns pids
+/// on and off for it, each change charging or uncharging every member
+/// (Linux cgroup_update_dfl_csses, with exits held off by
+/// cgroup_threadgroup_rwsem): once the exits are over and pids is on,
+/// pids.current counts the one process left, in sxr/c and in sxr, and
+/// nothing after it has gone
+fn subtree_exit_race() -> i64 {
+    const P: &[u8] = b"sxr";
+    const C: &[u8] = b"sxr/c";
+    let (mut done, mut go) = ([0i32; 2], [0i32; 2]);
+    if hk_syscall::sys_pipe2(&mut done, hk_syscall::O_NONBLOCK) != 0
+        || hk_syscall::sys_pipe2(&mut go, 0) != 0
+    {
+        return 90;
+    }
+    sys_mkdir(&path(P, b""), 0o755);
+    sys_mkdir(&path(C, b""), 0o755);
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_close(done[0] as u64);
+        sys_close(go[1] as u64);
+        exit_storm(C, done[1], go[0]);
+    }
+    sys_close(done[1] as u64);
+    sys_close(go[0] as u64);
+    let ctl = |on: bool| {
+        let v: &[u8] = if on { b"+pids" } else { b"-pids" };
+        write_file(P, b"cgroup.subtree_control", v)
+    };
+    // Until the forker's byte (or its death: end of file)
+    let mut b = [0u8; 1];
+    let mut on = false;
+    while sys_read(done[0] as u64, &mut b) == EAGAIN {
+        on = !on;
+        ctl(on);
+        sys_sched_yield();
+    }
+    ctl(true);
+    let alone = [read_num(C, b"pids.current"), read_num(P, b"pids.current")];
+    sys_close(go[1] as u64);
+    let mut ws = 0;
+    sys_wait4(pid, Some(&mut ws), 0, None);
+    let gone = [read_num(C, b"pids.current"), read_num(P, b"pids.current")];
+    sys_close(done[0] as u64);
+    ctl(false);
+    remove_cgroup(C);
+    remove_cgroup(P);
+    if ws != 0 {
+        return 1;
+    }
+    if alone == [1, 1] && gone == [0, 0] {
+        return 0;
+    }
+    // pids.current of sxr/c and sxr, with the forker and without
+    use crate::helpers::{print, print_num, println};
+    print(b"CGROUP_SUBTREE_EXIT_RACE: pids.current");
+    for v in alone.into_iter().chain(gone) {
+        print(b" ");
+        print_num(v);
+    }
+    println(b", want 1 1 0 0");
+    2
 }
 
 /// pl_sub has pids (the root enables it) and nothing else

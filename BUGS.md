@@ -70,15 +70,6 @@ enabling in a cgroup with tasks) is not enforced. A pids charge goes back
 when the task exits; Linux keeps a zombie charged until it is reaped
 (pids_release from release_task).
 
-A member that exits while `cgroup.subtree_control` enables or disables
-a controller for its cgroup is miscounted: `detach_task`
-(`cgroup/mod.rs`) reads the cgroup's controllers, calls their `exit`
-and then leaves the task list, sharing no lock with
-`handle_subtree_control_write`'s attach or detach of every listed
-member (`cgroup/cgroupfs.rs`). The task is charged and never uncharged
-(`pids.current` stays high), or uncharged twice. Linux moves a task
-between css_sets under css_set_lock and uncharges the css_set it holds.
-
 Memory charging and cgroup OOM enforcement are implemented for user
 pages (`mm/memcontrol.rs` + `mm/vma/fault.rs` + `mm/reclaim/oom_kill.rs`). CPU
 bandwidth, IO limits, and `cgroup.freeze` are stored (and read back)
