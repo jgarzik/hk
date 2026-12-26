@@ -5032,7 +5032,8 @@ let uts_ns = current_uts_ns();  // cloned out lock-free (current)
 
 The timekeeper uses a **seqlock** pattern for lock-free reads with consistent
 snapshots. Writers (`update` from the CPU 0 timer tick, `set_realtime` from
-clock_settime/settimeofday, `init`) hold `TimeKeeper.lock`, an IrqSpinlock
+clock_settime/settimeofday, `inject_offset` and `ntp_update` from
+adjtimex, `init`) hold `TimeKeeper.lock`, an IrqSpinlock
 leaf, across the whole odd-`seq` window (Linux `timekeeper_lock`,
 `raw_spin_lock_irqsave` around `write_seqcount_begin/end`). IRQs off there is
 required: a tick on the writer's CPU reads the clock (timer expiry) and
@@ -5043,16 +5044,12 @@ readers accept a torn snapshot). Nothing is taken under it.
 ```rust
 pub struct TimeKeeper {
     lock: IrqSpinlock<Ntp>,      // Serializes writers, IRQs off (leaf); the adjtimex NTP state
-    seq: AtomicU32,              // Sequence counter (odd = write in progress)
+    seq: SeqCount,               // Sequence counter (odd = write in progress)
     cycle_base: AtomicU64,
     mono_base_ns: AtomicU64,
     realtime_offset_ns: AtomicI64,
     tai_offset: AtomicI32,       // TAI - UTC, seconds; seqlock-protected (CLOCK_TAI reads it in the same pass)
-    mult: AtomicU64,
-    shift: AtomicU32,
-    tsc_freq_hz: AtomicU64,
-    initialized: AtomicU32,
-    read_cycles_fn: spin::Once<fn() -> u64>,
+    config: spin::Once<ClockConfig>, // mult, shift, tsc_freq_hz, read_cycles: set once by init
 }
 ```
 
@@ -5060,30 +5057,29 @@ pub struct TimeKeeper {
 
 ```rust
 loop {
-    let seq1 = self.seq.load(Ordering::Acquire);
-    if seq1 & 1 != 0 { continue; }  // Writer active, retry
+    let seq = self.seq.read_begin();  // Acquire load; waits out a writer (odd)
 
     // Read all values...
     let cycle_base = self.cycle_base.load(Ordering::Relaxed);
     // ...
 
-    fence(Ordering::Acquire);         // smp_rmb (read_seqcount_retry)
-    let seq2 = self.seq.load(Ordering::Relaxed);
-    if seq1 != seq2 { continue; }  // Data changed, retry
+    if self.seq.read_retry(seq) { continue; }  // smp_rmb, then the counter: data changed, retry
 
     return computed_time;
 }
 ```
 
-Writers (`write_begin`/`write_end`, under `TimeKeeper.lock`): `seq += 1`
-then `fence(Release)` (smp_wmb) before the field stores, and
-`fence(Release)` then `seq += 1` after them (Linux write_seqcount_*).
+Writers (`SeqCount::write`, a guard, under `TimeKeeper.lock`): `seq += 1`
+then `fence(Release)` (smp_wmb) before the field stores, and a Release
+store of `seq + 1` when the guard drops (Linux write_seqcount_*).
+`ntp_update` changes the NTP state under the lock alone and opens a
+write section only to store a new TAI offset.
 
 #### CPU time (task/sched/cputime.rs; Linux kernel/sched/cputime.c)
 
 Tick-based, as Linux CONFIG_TICK_CPU_ACCOUNTING: nothing is done at
 syscall entry or exit. The arch's interrupt entry records in its
-`PerCpu.irq_user` whether the interrupted frame was user mode (x86: the
+`PerCpuCommon.irq_user` whether the interrupted frame was user mode (x86: the
 frame's CS RPL; arm64: the EL0 vector), saved and restored around the
 handler (Linux set_irq_regs); only that CPU writes it, interrupts off.
 Each tick (`scheduler_tick`, interrupt context) then calls
@@ -5214,16 +5210,8 @@ macro_rules! printkln {
 
 **SMP Safety:**
 
-Before the OUTPUT_LOCK fix, multiple CPUs could interleave output character-by-character:
-```
-Timer: stTimearted with Timer: started...  (corrupted)
-```
-
-After the fix, each message is atomic:
-```
-Timer: started with 10ms interval
-Timer: started with 10ms interval
-```
+`OUTPUT_LOCK` is held for a whole message, so the output of two CPUs
+never interleaves within a message.
 
 **Panic-Safe Output:**
 
@@ -5241,6 +5229,7 @@ if let Some(ref mut g) = self.guard {
 } else {
     let _ = crate::kmsg::log_text(s.as_bytes(), true);
     direct_serial_write(s.as_bytes());  // Panic fallback
+    // during an oops: console::panic_flush(s.as_bytes())
 }
 ```
 
@@ -5274,13 +5263,14 @@ irq_work, defer_console_output).
 
 ```rust
 pub(crate) fn console_write_at(data: &[u8], next_seq: u64) {
+    let oops = crate::printk::oops_in_progress();
     let snapshot = {
-        let mut registry = CONSOLE_REGISTRY.lock();  // IrqSpinlock
+        let mut registry = CONSOLE_REGISTRY.lock();  // IrqSpinlock; try_lock during an oops
         // ...panic early_write if none registered...
-        registry.snapshot_and_advance(next_seq)
+        registry.snapshot_and_advance(next_seq, oops)  // oops: replaying consoles too
     };
-    for console in snapshot.into_iter().flatten() {
-        console.write(data);  // outside the lock
+    for console in snapshot.iter().flatten() {
+        console.as_driver().write(data);  // outside the lock
     }
 }
 ```
@@ -5343,17 +5333,17 @@ state patterns.
 | Variable | Type | Purpose |
 |----------|------|---------|
 | `Task.sighand` | `RcuLockedArc<SigHand, GlobalTaskTable>` | The task's handler table (Linux task->sighand, `__rcu`): set by fork in the TASKLIST write section that lists the child (`install_fork_signal`, Linux copy_process: visible with its sighand); replaced (exec's unshare_sighand) or cleared at release (`unhash`, Linux __exit_signal from release_task: a zombie keeps its handlers) under TASKLIST's write lock and the old table's `siglock`, the old reference dropped a grace period later (`put_rcu` on `SigHand.puts`); read under TASKLIST (the views' `sighand`) or an RCU read guard (`get_task_sighand`) |
-| `SigHand.siglock` | `Spinlock<Box<[SigAction]>>` (its data the action table), thread context only (not IRQ-safe), one lockdep class (`new_siglock`); held through a `SigGuard` (`sync::InstanceGuard`), the proof siglock-owned cells check against their owner table | Linux sighand->siglock: held with TASKLIST's write lock while a task stops naming the table (`SigHand::leave`: exec, release) and while a thread list of a group whose threads name it changes (`SignalStruct.threads`); held across a send, from its prepare to its last wakeup (`send_task_in`, `send_timer_sigqueue`; Linux send_signal_locked), across do_signal_stop's thread walk, and around a group kill's (`zap_group`: exit_group, de_thread). Never two at once (one lockdep class): a stop notice to a parent is sent after the stopping thread's is dropped. Not IRQ-safe as in Linux PREEMPT_RT: hk sends no signal from an interrupt handler (rule 1, `check_send_context`); a hardirq sender would make it an IrqSpinlock (Linux irqsave). Owns `Task.sig` (each task's, of the tasks naming the table). Owns `SignalStruct.jobctl` and `shared` of the group whose threads name it. Its data is the action table. Order: TASKLIST → `siglock`. |
-| `SignalStruct.threads` | `sync::LockedByBoth<OwnedList<ThreadNode>, GlobalTaskTable, SigHand>` | The group's threads (Linux signal->thread_head): changed under TASKLIST's write lock and the siglock of the table every thread names (the cell's owner, checked at run time: set when the group gets its first task, moved by exec's unshare under the old siglock), walked under either: `GlobalTaskTable::threads` (TASKLIST), `SignalStruct::threads` (a `SigGuard`: complete_signal's thread choice, `zap_threads`, `stop::prepare`, do_signal_stop). A task joins in the section that gives it its group (`install_fork_signal`, `init_task_signal`) and leaves at release (`unhash`, with its sighand clear, under one siglock hold). CLONE_THREAD requires CLONE_SIGHAND (EINVAL), so a group's threads share one table |
+| `SigHand.siglock` | `Spinlock<Box<[SigAction]>>` (its data the action table), thread context only (not IRQ-safe), one lockdep class (`new_siglock`); held through a `SigGuard` (`sync::InstanceGuard`), the proof siglock-owned cells check against their owner table | Linux sighand->siglock: held with TASKLIST's write lock while a task stops naming the table (`SigHand::leave`: exec, release) and while a thread list of a group whose threads name it changes (`SignalStruct.threads`); held across a send, from its prepare to its last wakeup (`send_task_in`, `send_timer_sigqueue`; Linux send_signal_locked), across do_signal_stop's thread walk, and around a group kill's (`zap_threads`: exit_group, de_thread). Never two at once (one lockdep class): a stop notice to a parent is sent after the stopping thread's is dropped. Not IRQ-safe as in Linux PREEMPT_RT: hk sends no signal from an interrupt handler (rule 1, `check_send_context`); a hardirq sender would make it an IrqSpinlock (Linux irqsave). Owns `Task.sig` (each task's, of the tasks naming the table). Owns `SignalStruct.jobctl` and `shared` of the group whose threads name it. Its data is the action table. Order: TASKLIST → `siglock`. |
+| `SignalStruct.threads` | `sync::LockedByBoth<OwnedList<ThreadNode>, GlobalTaskTable, SigHand>` | The group's threads (Linux signal->thread_head): changed under TASKLIST's write lock and the siglock of the table every thread names (the cell's owner, checked at run time: set when the group gets its first task, moved by exec's unshare under the old siglock), walked under either: `GlobalTaskTable::threads` (TASKLIST), `SignalStruct::threads` (a `SigGuard`: complete_signal's thread choice, `zap_threads`, `stop::prepare`, do_signal_stop). A task joins in the section that gives it its group (`install_fork_signal`, `init_fresh_signal_locked`) and leaves at release (`unhash`, with its sighand clear, under one siglock hold). CLONE_THREAD requires CLONE_SIGHAND (EINVAL), so a group's threads share one table |
 | `SigHand.users` | `TableCell<u32>` (TASKLIST) | Tasks whose `Task.sighand` it is, changed with that field (Linux sighand->count): exec copies a table with more than one (unshare_sighand); unshare(2) refuses CLONE_SIGHAND and CLONE_VM for one (`SigHand::users` under TASKLIST's read lock, Linux check_unshare_flags) |
-| `Task.sig` | `sync::InstanceCell<TaskSignalState, SigHand>` (per task), owned by the siglock of the table `Task.sighand` names | Blocked mask, private pending set, altstack, `seccomp_filter`; a ptrace stop: `jobctl` (TRACED, PTRACE_FROZEN, LISTENING), `ptrace_code`, `last_siginfo` (3.1.3) (Linux task->blocked, ->pending, ->jobctl, ->exit_code, ->last_siginfo, ->seccomp.filter: no lock of their own, under the siglock of the table the task names). Borrowed (`signal::sig_of`) under a `SigGuard` of that table, checked at run time: `lock_task_sighand` (RCU, retry) or, under TASKLIST, `lock_sighand_in`. Seccomp install, TSYNC (walking `SignalStruct.threads` under the group's siglock), syscall-entry filter lookup, and `exit_seccomp` (dropping the detached filter after unlocking) all use `siglock` with no TASKLIST. The owner is set where the task first names a table (`install_fork_signal`, `init_task_signal`: the state was built unseen) and moves with `Task.sighand` (exec's unshare, TASKLIST write + the old siglock: Linux unshare_sighand), so a holder of the old table that found the task through it never shares the state with a holder of the new one; after release (no table) it is unreachable, as Linux's (lock_task_sighand fails). A kernel thread has no table: its state is never reached |
+| `Task.sig` | `sync::InstanceCell<TaskSignalState, SigHand>` (per task), owned by the siglock of the table `Task.sighand` names | Blocked mask, private pending set, altstack, `seccomp_filter`; a ptrace stop: `jobctl` (TRACED, PTRACE_FROZEN, LISTENING), `ptrace_code`, `last_siginfo` (3.1.3) (Linux task->blocked, ->pending, ->jobctl, ->exit_code, ->last_siginfo, ->seccomp.filter: no lock of their own, under the siglock of the table the task names). Borrowed (`signal::sig_of`) under a `SigGuard` of that table, checked at run time: `lock_task_sighand` (RCU, retry) or, under TASKLIST, `lock_sighand_in`. Seccomp install, TSYNC (walking `SignalStruct.threads` under the group's siglock), syscall-entry filter lookup, and `exit_seccomp` (dropping the detached filter after unlocking) all use `siglock` with no TASKLIST. The owner is set where the task first names a table (`install_fork_signal`, `init_fresh_signal_locked`: the state was built unseen) and moves with `Task.sighand` (exec's unshare, TASKLIST write + the old siglock: Linux unshare_sighand), so a holder of the old table that found the task through it never shares the state with a holder of the new one; after release (no table) it is unreachable, as Linux's (lock_task_sighand fails). A kernel thread has no table: its state is never reached |
 | `Task.thread_flags` TIF_SIGPENDING | atomic, recomputed under siglock | Pending-signal flag |
 | `SignalStruct.jobctl` | `sync::InstanceCell<stop::GroupStop, SigHand>`, owned by the siglock of the table the group's threads name (moved with the thread list: `SignalStruct::set_owner`); reached through the group's `SignalStruct` (a task's `cpu_group`, Linux task->signal, fixed for its life) | Job-control state (Linux signal->flags' SIGNAL_STOP_*/SIGNAL_CLD_*, group_stop_count, group_exit_code as the stop's signal: under siglock). A thread's stop bits (`jobctl` STOP_PENDING, STOP_CONSUME, STOPPED, TRAP_STOP, TRAP_NOTIFY, TRAPPING) change in the same hold. Borrowed by: a stop signal's or SIGCONT's send, across its prepare, queue, thread choice and wakeups (Linux prepare_signal/complete_signal); do_signal_stop; a ptrace trap's entry (`ptrace_stop_why`) and do_jobctl_trap; PTRACE_INTERRUPT; `zap_threads`; `exit_participate`; `notify_cld`; the tracer's attach and unlink; a clone's insert (`join_group_stop`); wait (`take_stopped`, `take_continued`, under `lock_sighand_in`); a stop notice's code. A group exit starts under the siglock (`SignalStruct::start_exit`: do_group_exit with its zap, a fatal signal's `group_kill`, the last thread's exit; Linux SIGNAL_GROUP_EXIT under siglock), so a stop signal's or SIGCONT's send, which checks for one before its prepare, is dropped by an exit begun before it and seen by one begun after. The siglock is dropped before any parent is notified (a SIGCHLD send takes the parent's); wakeups under it are allowed. Entries a stop signal or SIGCONT flushes go to the caller's `SigPending`, dropped with no signal lock held (a timer's entry goes back to its timer) |
 | `SignalStruct.shared` | `sync::InstanceCell<GroupPending, SigHand>`, owned as `jobctl` (`SignalStruct::shared`, `signal::group_pending`, Linux t->signal->shared_pending) | Thread-group pending set and curr_target (Linux signal->shared_pending, curr_target), and the forks in progress (`GroupPending.multiprocess`, Linux signal->multiprocess): a fork links its boxed `ForkDelay` node under its siglock at its start (`fork_signals_begin`, with its ERESTARTNOINTR check of the caller's pending signals in the same hold), a send of a `PidType::Pgid` signal records it in every node in the hold that queues it, and the child's attach (`install_fork_signal`, TASKLIST write) unlinks the node under the parent's siglock (Linux copy_process) and, after dropping it, ORs its set into the new group's set under the child's table's siglock; a failed fork unlinks it under its siglock as it returns |
 | `SignalStruct.ignored_timers` | `sync::InstanceCell<OwnedList<IgnoredAdapter>, SigHand>`, owned as `jobctl` | Interval timers whose signal was ignored or flushed, one reference each (Linux signal->ignored_posix_timers under siglock): listed by `posix_timer::sig_ignore` (a timer send that finds the signal ignored, `send_timer_sigqueue`; a flush under siglock: `flush_ignored` in a send's prepare and in sigaction's flush; Linux posixtimer_sig_ignore, sigqueue_free_ignored), each entry put back in its timer's `sigq` in that hold; taken off by sigaction's requeue (`sig_unignore`, the entry queued under the same siglock, Linux posixtimer_sig_unignore) and by the timer's delete, always by a thread of its process (`signal::cleanup_ignored` under that thread's siglock, Linux posix_timer_cleanup_ignored under current->sighand->siglock); entries left on a SignalStruct that goes (its last exit raced) are put by its Drop through exclusive access, no siglock (`posix_timer::drop_timers`, Linux exit_itimers' mop-up). Under the siglock a timer's `inner` (its periodic flag and sequence) and `sigq` are taken as leaves: no path takes the siglock under either (a timer's signal is sent after `inner` is dropped); a timer reference dropped there goes through `put_rcu` |
 | `SigPending` list | `Option<Box<SigQueue>>` under the set's lock | Queued siginfo (Linux sigpending.list of struct sigqueue) |
-| `SigHand.siglock` data | `Box<[SigAction]>` (64 entries, `Signal::idx`) inside the siglock (`SigGuard` derefs to it, `signal::action`) | Signal handler table (Linux sighand->action under siglock): read and written under the siglock; a send reads it in its hold (`sig_ignored`, `fatal`); `SigHand::get_action`, `set_action`, `ign_cgt`, `flush_handlers`, `deep_clone` take the siglock themselves (callers hold none); exec's unshare copies it into the new table under the old siglock (Linux unshare_sighand) |
-| `SignalStruct.rlim` | `IrqSpinlock<[RLimit; N]>` | Resource limits (leaf; nothing allocates under it: a fork allocates its SignalStruct, then copies the limits under the parent's, as Linux copy_signal under task_lock) |
+| `SigHand.siglock` data | `Box<[SigAction]>` (64 entries, `Signal::idx`) inside the siglock (`SigGuard` derefs to it, `signal::action`) | Signal handler table (Linux sighand->action under siglock): read and written under the siglock; a send reads it in its hold (`sig_ignored`, `fatal`); `SigHand::get_action`, `ign_cgt`, `flush_handlers`, `deep_clone` take the siglock themselves (callers hold none), `do_sigaction` the caller's table's; exec's unshare copies it into the new table under the old siglock (Linux unshare_sighand) |
+| `SignalStruct.rlim` | `IrqSpinlock<[RLimit; RLIM_NLIMITS]>` | Resource limits (leaf; nothing allocates under it: a fork allocates its SignalStruct, then copies the limits under the parent's, as Linux copy_signal under task_lock) |
 | `SignalStruct.subreaper` | `AtomicBool`, no lock | PR_SET_CHILD_SUBREAPER (Linux signal->is_child_subreaper): set atomically (`Release`) by any thread via prctl, read lock-free (`Acquire`) by `PR_GET_CHILD_SUBREAPER` and by `find_reaper` during reparenting |
 | `SignalStruct.unkillable` | `AtomicBool`, no lock | A pid namespace's init (Linux SIGNAL_UNKILLABLE): set before the group is visible (fork of a process numbered 1 in its namespace, the global init at boot), cleared once when the kernel forces a SIG_DFL signal on it; read by a send (`Target::protects`), CLONE_PARENT and delivery. A monotonic flag no other state is ordered with |
 
@@ -5376,7 +5366,7 @@ state patterns.
    fault's signal reads it in thread context with interrupts on, like
    every sender (rule 1); dequeueing reads it after the state's hold.
 
-3. **Never hold IrqSpinlock while acquiring Mutex** - Would violate lock
+3. **Never hold IrqSpinlock while acquiring a `Spinlock`** - Would violate lock
    ordering (except `IrqRwLock` -> `TASKLIST`/`siglock` in `kill_fasync`,
    which runs only in thread context and never in hardirq).
 
@@ -5426,9 +5416,9 @@ state patterns.
    signal_wake_up under siglock), all in the same hold (a wakeup takes
    only pi_lock and run-queue locks, allowed under siglock). A thread
    that blocks a group signal or starts exiting hands it on under
-   `siglock` (`retarget` / `retarget_shared_pending`, walking the
+   `siglock` (`retarget`, Linux retarget_shared_pending, walking the
    group's thread list without retaking `TASKLIST`). `SignalStruct` also
-   stores `oom_mm` (leaf spin mutex), `oom_score_adj` (atomic), `live`
+   stores `oom_mm` (leaf `Spinlock`), `oom_score_adj` (atomic), `live`
    (thread count), `dead_times` (`TableCell`), and `child_times`
    (`TableCell`); `DelayNode.signal` is a `Cell<SigSet>` under `siglock`.
 
@@ -5437,14 +5427,15 @@ state patterns.
 ```
 1. TASKLIST (read lock to find a task)
    ↓
-1a. SigHand.siglock (spin Mutex; a send, the thread list; with TASKLIST
+1a. SigHand.siglock (Spinlock; a send, the thread list; with TASKLIST
     written, Task.sighand and the thread list change; owns Task.sig,
     SignalStruct.jobctl and SignalStruct.shared: no locks of their own)
 ```
 
 #### Clone Integration (CLONE_SIGHAND)
 
-The signal subsystem integrates with `clone(2)` via `clone_task_signal()`:
+The signal subsystem integrates with `clone(2)` via `fork_signal()` and
+`install_fork_signal()`:
 
 **Without CLONE_SIGHAND:**
 ```rust
@@ -5537,7 +5528,8 @@ signal wins the swap; a fatal signal also overrides an exec's
 de_thread, exit_group does not.
 
 - `zap_threads` walks the group's thread list under its siglock (a
-  send's, or exit_group's and de_thread's own, `zap_group`; nothing
+  send's, or exit_group's and de_thread's own, `group_exit_code` and
+  `start_exec_and_zap`; nothing
   allocated: Linux zap_other_threads under siglock), queuing SIGKILL in
   the private pending set of each thread not yet exiting (PF_EXITING)
   under its siglock, setting its
@@ -5627,7 +5619,7 @@ primitives. It uses a hash bucket design similar to Linux's `futex_queues`.
 | Variable | Type | Purpose |
 |----------|------|---------|
 | `FUTEX_HASH_TABLE` | `[FutexHashBucket; 256]` | Hash buckets for waiters |
-| `FutexHashBucket.waiters` | `sync::Spinlock<List<FutexQ>>` | Per-bucket waiter list (intrusive; entries pinned on the waiters' stacks) |
+| `FutexHashBucket.waiters` | `sync::Spinlock<List<QAdapter>>` (a list of `FutexQ`) | Per-bucket waiter list (intrusive; entries pinned on the waiters' stacks) |
 | `FutexHashBucket.waiter_count` | `AtomicU32` | Fast-path check for waiters |
 | `Task.robust_list` | `AtomicU64` (no lock) | Per-task robust list head (`set_robust_list`, `get_robust_list`, atomic swap-to-0 in `exit_robust_list`) |
 
@@ -5642,7 +5634,7 @@ buckets in address order.
 #### Memory Barrier Pattern (Linux-style)
 
 The futex implementation follows Linux's memory barrier pattern from
-`kernel/futex/waitwake.c` lines 63-108 to prevent lost wakeups:
+`kernel/futex/waitwake.c` to prevent lost wakeups:
 
 ```
 Waiter (CPU 0)              Waker (CPU 1)
@@ -5666,7 +5658,7 @@ Neither thread can miss the other's update.
 #### Lock Ordering
 
 ```
-FutexHashBucket.waiters (spin Mutex): leaf (two in address order for a
+FutexHashBucket.waiters (Spinlock): leaf (two in address order for a
 requeue). Wakers dequeue FutexQ entries under it into a WakeQ (a
 reference to each task, Linux wake_q_add), drop it, then wake them
 (`task::sched::wake_q::WakeQ::wake` -> try_to_wake_up; no TASKLIST).
