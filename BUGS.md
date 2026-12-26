@@ -1351,12 +1351,6 @@ layout (file splits and moves), C6 redesign.
   word) and the `AS_*` flags of `AddressSpace` (`mm/cache/filemap.rs`;
   set by ramfs, tested by `/proc/<pid>/smaps`), where STYLE asks for
   bitflags. Convert; make the `Gfp` field private.
-- **sync: `add_wait_queue_once` doc contradicts `wake_common`** (C2).
-  `sync/waitqueue.rs`: the doc keeps the entry registered until a wakeup
-  its function accepts; `wake_common` unlinks a `WQ_ONCE` entry before
-  calling the handler, so a declining handler is dropped. Latent: the
-  only user (`peer_wake_connect`, `net/unix/dgram.rs`) always accepts.
-  Unlink after acceptance, or fix the doc.
 - **task: stale and wrong comments** (C2). `task/mod.rs`; review-finding
   references in `task/fork.rs` and `task/id.rs`; `CloneArgs::cgroup`
   (says not implemented); `try_schedule`; `task/sched/schedsys.rs`;
@@ -1364,10 +1358,6 @@ layout (file splits and moves), C6 redesign.
   `get_task_rlimit` (`None` means kernel thread, not reaped);
   `current_fs`, `current_cwd`, `write_child_tid_if_needed`;
   `task/acct.rs`, `task/rusage.rs`. Rewrite to current behaviour.
-- **sync, time: stale and wrong comments** (C2). `time/mod.rs`
-  (`USER_HZ` documented as NTP status flags; `ClockConfig`); the
-  `sync/mod.rs` module doc; `instance_lock!` (`sync/locked_by.rs`) names
-  `spin::Mutex`. Rewrite to current behaviour.
 - **arch: arm64 PL011 base is hard-coded** (C2).
   `arch/aarch64/serial.rs`: `PL011_PHYS` is QEMU virt's address, used
   for the boot console and to recognize the port in TIOCSSERIAL,

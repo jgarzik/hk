@@ -342,9 +342,9 @@ impl WaitQueue {
         self.link(&mut list, w, 0);
     }
 
-    /// Register `w` until a wakeup its function accepts: the waker then
-    /// unlinks it (Linux: a wake function that removes its own entry,
-    /// unix_dgram_peer_wake_relay)
+    /// Register `w` until the next wakeup: the waker unlinks it, then
+    /// calls its function, whatever that returns (Linux: a wake function
+    /// that first removes its own entry, unix_dgram_peer_wake_relay)
     pub fn add_wait_queue_once(&self, w: Pin<&WaitEntry>) {
         let mut list = self.head.lock();
         self.link(&mut list, w, WQ_ONCE);

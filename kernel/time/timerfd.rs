@@ -146,14 +146,8 @@ impl Timerfd {
         unsafe { Pin::new_unchecked(&self.timer) }
     }
 
-    /// Arm the timer
-    ///
-    /// # Arguments
-    /// * `new_value` - New timer specification
-    /// * `flags` - TFD_TIMER_ABSTIME for absolute time
-    ///
-    /// # Returns
-    /// Previous timer value
+    /// Arm the timer (`flags`: TFD_TIMER_ABSTIME for an absolute time).
+    /// Returns the previous value.
     pub fn settime(self: &Arc<Self>, new_value: &ITimerSpec, flags: i32) -> ITimerSpec {
         // Cancel any armed timer under `inner.lock()` via try_cancel,
         // retrying after `cancel_sync()` if its callback is running
@@ -456,20 +450,12 @@ impl FileOps for TimerfdFileOps {
     }
 }
 
-/// Create a timerfd file
-///
-/// # Arguments
-/// * `clockid` - CLOCK_REALTIME (0) or CLOCK_MONOTONIC (1)
-/// * `flags` - TFD_CLOEXEC | TFD_NONBLOCK
-///
-/// # Returns
-/// FileRef for the new timerfd
+/// A new timerfd file on clock `clockid`; TFD_NONBLOCK of `tfd_flags`
+/// becomes the file's O_NONBLOCK (TFD_CLOEXEC is the descriptor's, set
+/// by the caller)
 pub fn create_timerfd(clockid: i32, tfd_flags: i32) -> Result<FileRef, KernelError> {
     let timerfd = Timerfd::new(clockid)?;
 
-    // Create dummy dentry for timerfd
-
-    // Determine file flags
     let mut file_flags = flags::O_RDONLY;
     if tfd_flags & tfd_flags::TFD_NONBLOCK != 0 {
         file_flags |= flags::O_NONBLOCK;

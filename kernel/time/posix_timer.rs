@@ -256,14 +256,9 @@ impl PosixTimer {
         unsafe { Pin::new_unchecked(&self.timer) }
     }
 
-    /// Arm the timer
-    ///
-    /// # Arguments
-    /// * `new_value` - New timer specification
-    /// * `flags` - TIMER_ABSTIME for absolute time
-    ///
-    /// # Returns
-    /// Previous timer value, or `EINVAL` if the timer was deleted concurrently.
+    /// Arm the timer (`flags`: TIMER_ABSTIME for an absolute time).
+    /// Returns the previous value, or EINVAL if the timer was deleted
+    /// concurrently.
     pub fn settime(&self, new_value: &ITimerSpec, flags: i32) -> Result<ITimerSpec, KernelError> {
         if let Some(c) = self.cpu {
             return self.cpu_settime(c, new_value, flags);

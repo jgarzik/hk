@@ -161,7 +161,7 @@ pub unsafe trait InstanceLock {
 }
 
 /// Implement [`InstanceLock`] for a type through its field `$field`, a
-/// `spin::Mutex<$data>`
+/// `sync::Spinlock<$data>`
 #[macro_export]
 macro_rules! instance_lock {
     ($t:ty, $field:ident, $data:ty) => {

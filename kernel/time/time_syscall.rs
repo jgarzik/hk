@@ -615,16 +615,9 @@ const STA_RW_MASK: i32 = crate::time::STA_PLL
 
 /// sys_adjtimex - read or set kernel time variables
 ///
-/// # Arguments
-/// * `txc_p` - Pointer to user space timex structure
-///
-/// Returns TIME_OK (0) on success if clock is synchronized,
-/// or TIME_ERROR (5) if unsynchronized,
-/// or negative errno on error.
-///
-/// # Privilege
-/// Reading (modes=0) is always allowed.
-/// Setting values requires CAP_SYS_TIME capability.
+/// Returns TIME_OK (0) if the clock is synchronized, TIME_ERROR (5) if
+/// not. Reading (modes = 0) is always allowed; setting needs
+/// CAP_SYS_TIME.
 pub fn sys_adjtimex(txc_p: UserPtr<Timex>) -> KernelResult<i32> {
     const ADJ_ADJTIME: u32 = 0x8000;
 
