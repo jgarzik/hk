@@ -18,9 +18,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi;
 use super::set_err;
 
-// ============================================================================
 // Pixel format C-ABI conversion
-// ============================================================================
 
 /// Convert C-ABI pixel format tag (`0..=3`) to [`PixelFormat`].
 fn pixel_format_from_abi(tag: u32) -> Option<PixelFormat> {
@@ -43,9 +41,7 @@ const fn pixel_format_to_abi(fmt: PixelFormat) -> u32 {
     }
 }
 
-// ============================================================================
 // `ScanoutOps` FFI adapter for `HkDrmOps`
-// ============================================================================
 
 /// Safe [`ScanoutOps`] adapter wrapping raw `.ko` [`drv_abi::HkDrmOps`] callbacks.
 ///
@@ -177,9 +173,7 @@ unsafe fn parse_cfg_str(ptr: *const u8, len: usize, fallback: &str) -> String {
     String::from(core::str::from_utf8(slice).unwrap_or("mod-drm"))
 }
 
-// ============================================================================
 // Exported C-ABI symbols
-// ============================================================================
 
 /// Query the firmware boot framebuffer descriptor (`BOOT_FRAMEBUFFER`), if any.
 ///
@@ -226,7 +220,8 @@ pub unsafe extern "C" fn hk_drm_register(
     err_out: *mut i32,
 ) -> *mut drv_abi::HkDrmDev {
     if ops.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // Wrap `ops` immediately in `ModScanout` so any early error automatically
@@ -237,14 +232,16 @@ pub unsafe extern "C" fn hk_drm_register(
     };
 
     if cfg.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller guarantees `cfg` is readable.
     let c = unsafe { *cfg };
 
     let Some(format) = pixel_format_from_abi(c.format) else {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     };
 
@@ -266,7 +263,8 @@ pub unsafe extern "C" fn hk_drm_register(
     let scanout_arc: Arc<dyn ScanoutOps> = match try_arc(scanout) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -274,7 +272,8 @@ pub unsafe extern "C" fn hk_drm_register(
     let reg = match register_drm_device(drm_cfg, scanout_arc) {
         Ok(r) => r,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -284,7 +283,8 @@ pub unsafe extern "C" fn hk_drm_register(
         Ok(h) => h,
         Err(e) => {
             // `reg` drops here and automatically unregisters `/dev/dri/cardN` & `fbcon`.
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };

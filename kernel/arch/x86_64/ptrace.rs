@@ -7,9 +7,7 @@ use crate::task::Task;
 use crate::task::ptrace::with_stopped_regs;
 use crate::util::error::{KernelError, KernelResult};
 
-// =============================================================================
 // User register structure (matches Linux struct user_regs_struct)
-// =============================================================================
 
 /// x86-64 user_regs_struct (matches Linux layout)
 ///
@@ -80,9 +78,7 @@ crate::pod!(UserRegsStruct {
 /// The register block PTRACE_GETREGS / PTRACE_SETREGS copy
 pub type UserRegs = UserRegsStruct;
 
-// =============================================================================
 // Register access functions
-// =============================================================================
 
 /// All general-purpose registers of tracee `t`, from its pt_regs, held
 /// in its ptrace stop ([`with_stopped_regs`]; ESRCH otherwise)
@@ -178,9 +174,7 @@ fn sanitize_rflags(rflags: u64) -> u64 {
     (rflags & USER_FLAGS) | IF_FLAG | 0x2 // Bit 1 is always set
 }
 
-// =============================================================================
 // Single-step support
-// =============================================================================
 
 /// RFLAGS Trap Flag bit
 const RFLAGS_TF: u64 = 0x100;

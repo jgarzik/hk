@@ -52,9 +52,7 @@ use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 use crate::util::pod::IntoBytes;
 
-// =============================================================================
 // Inotify Constants (Linux ABI)
-// =============================================================================
 
 /// Inotify event flags - file was accessed
 pub const IN_ACCESS: u32 = 0x00000001;
@@ -88,29 +86,16 @@ pub const IN_Q_OVERFLOW: u32 = 0x00004000;
 /// File was ignored (watch removed)
 pub const IN_IGNORED: u32 = 0x00008000;
 
-/// Helper: close events
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IN_CLOSE: u32 = IN_CLOSE_WRITE | IN_CLOSE_NOWRITE;
-/// Helper: move events
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IN_MOVE: u32 = IN_MOVED_FROM | IN_MOVED_TO;
-
 /// Only watch if path is directory
 pub const IN_ONLYDIR: u32 = 0x01000000;
 /// Don't follow symlink
 pub const IN_DONT_FOLLOW: u32 = 0x02000000;
-/// Exclude events on unlinked objects
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IN_EXCL_UNLINK: u32 = 0x04000000;
 /// Only create watches (error if exists)
 pub const IN_MASK_CREATE: u32 = 0x10000000;
 /// Add to mask of existing watch
 pub const IN_MASK_ADD: u32 = 0x20000000;
 /// Event occurred against directory
 pub const IN_ISDIR: u32 = 0x40000000;
-/// Only send event once
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IN_ONESHOT: u32 = 0x80000000;
 
 /// All events user can watch for
 pub const IN_ALL_EVENTS: u32 = IN_ACCESS
@@ -137,9 +122,7 @@ pub mod in_flags {
 /// Maximum queued events per instance
 const INOTIFY_MAX_QUEUED_EVENTS: usize = 16384;
 
-// =============================================================================
 // Inotify Event Structure (Linux ABI)
-// =============================================================================
 
 /// inotify_event header - Linux ABI
 ///
@@ -166,9 +149,7 @@ crate::pod!(InotifyEventHeader {
 
 const INOTIFY_EVENT_HEADER_SIZE: usize = core::mem::size_of::<InotifyEventHeader>();
 
-// =============================================================================
 // Inotify Watch
-// =============================================================================
 
 /// An inotify watch on a specific path
 struct InotifyWatch {
@@ -220,9 +201,7 @@ impl Drop for WatchedInode {
     }
 }
 
-// =============================================================================
 // Queued Event
-// =============================================================================
 
 /// A queued inotify event
 struct QueuedEvent {
@@ -289,9 +268,7 @@ impl QueuedEvent {
     }
 }
 
-// =============================================================================
 // Inotify Instance
-// =============================================================================
 
 /// Internal inotify state
 struct InotifyInner {
@@ -368,9 +345,7 @@ impl Drop for Inotify {
     }
 }
 
-// =============================================================================
 // Marks: the watches on an inode (Linux fsnotify connector)
-// =============================================================================
 
 /// One watch, as its inode knows it (Linux fsnotify_mark on the inode's
 /// connector)
@@ -808,9 +783,7 @@ impl Inotify {
     }
 }
 
-// =============================================================================
 // File Operations
-// =============================================================================
 
 /// File operations for inotify
 pub struct InotifyFileOps;
@@ -870,17 +843,9 @@ impl FileOps for InotifyFileOps {
     }
 }
 
-// =============================================================================
 // Syscall Interface
-// =============================================================================
 
-/// Create a new inotify instance
-///
-/// # Arguments
-/// * `in_flags` - IN_CLOEXEC | IN_NONBLOCK
-///
-/// # Returns
-/// FileRef for the new inotify fd
+/// Create a new inotify instance; `in_flags` are IN_CLOEXEC | IN_NONBLOCK
 pub fn create_inotify(in_flags: i32) -> Result<FileRef, KernelError> {
     let inotify = Inotify::new()?;
 
@@ -906,9 +871,7 @@ pub fn get_inotify(file: &File) -> Option<Arc<Inotify>> {
     file.private_arc::<Inotify>()
 }
 
-// =============================================================================
 // Syscall Handlers
-// =============================================================================
 
 /// sys_inotify_init() - create inotify instance (legacy, no flags)
 pub fn sys_inotify_init() -> KernelResult<crate::task::Fd> {

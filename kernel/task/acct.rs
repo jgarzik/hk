@@ -33,17 +33,12 @@ use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 use crate::util::pod::IntoBytes;
 
-// =============================================================================
 // Accounting Flags
-// =============================================================================
 
 /// Process forked but didn't exec
 pub const AFORK: u8 = 0x01;
 /// Used superuser privileges
 pub const ASU: u8 = 0x02;
-/// Compatibility mode (unused)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const ACOMPAT: u8 = 0x04;
 /// Dumped core
 pub const ACORE: u8 = 0x08;
 /// Killed by a signal
@@ -52,9 +47,7 @@ pub const AXSIG: u8 = 0x10;
 /// Accounting version
 pub const ACCT_VERSION: u8 = 3;
 
-// =============================================================================
 // Accounting Record Structure (Linux ABI - acct_v3)
-// =============================================================================
 
 /// Linux acct_v3 structure (64 bytes, every field naturally aligned)
 #[repr(C)]
@@ -128,9 +121,7 @@ crate::pod!(AcctV3 {
     ac_comm,
 });
 
-// =============================================================================
 // comp_t Encoding
-// =============================================================================
 
 /// AHZ: the accounting clock (Linux acct v3: USER_HZ)
 const AHZ: u64 = 100;
@@ -179,9 +170,7 @@ fn encode_float(mut value: u64) -> u32 {
     ((value >> 40) as u32 & 0x7f_ffff) | (exp << 23)
 }
 
-// =============================================================================
 // Accounting State
-// =============================================================================
 
 /// A pid namespace's accounting file (Linux pid_namespace->bacct,
 /// acct->file). A leaf spin lock, thread context only: users clone the
@@ -234,9 +223,7 @@ pub fn exit_ns(ns: &PidNamespace) {
     }
 }
 
-// =============================================================================
 // Syscall Implementation
-// =============================================================================
 
 /// sys_acct(filename) - enable/disable process accounting
 ///
@@ -294,9 +281,7 @@ fn open_acct_file(path: &[u8]) -> KernelResult<FileRef> {
     )
 }
 
-// =============================================================================
 // Process Exit Hook
-// =============================================================================
 
 /// Write the accounting record of the calling, exiting process
 ///
@@ -358,9 +343,11 @@ fn write_record(file: &File, ns: &PidNamespace, t: &Task, task_info: &TaskInfo, 
         ac_etime: encode_float(nsec_to_ahz(task_info.elapsed_ns)),
         ac_utime: encode_comp_t(nsec_to_ahz(task_info.utime_ns)),
         ac_stime: encode_comp_t(nsec_to_ahz(task_info.stime_ns)),
-        ac_mem: 0, // TODO: Track memory usage
-        ac_io: 0,  // TODO: Track I/O
-        ac_rw: 0,  // TODO: Track block I/O
+        // ac_mem is not collected (BUGS.md); Linux never fills ac_io
+        // and ac_rw either
+        ac_mem: 0,
+        ac_io: 0,
+        ac_rw: 0,
         ac_minflt: encode_comp_t(task_info.minflt),
         ac_majflt: encode_comp_t(task_info.majflt),
         ac_swaps: 0, // Swaps not tracked
@@ -445,7 +432,8 @@ fn get_task_info(t: &Task) -> TaskInfo {
         gid,
         tgid: pid_of(t.pid),
         parent: pid_of(table.view(t).map_or(0, |v| v.ppid())),
-        tty: 0, // TODO: Get controlling terminal
+        // The controlling terminal is not looked up (BUGS.md)
+        tty: 0,
         start_time,
         elapsed_ns,
         utime_ns: t.utime.load(core::sync::atomic::Ordering::Relaxed),

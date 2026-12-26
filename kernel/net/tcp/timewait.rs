@@ -367,19 +367,30 @@ impl Drop for TimeWait {
     }
 }
 
+/// What an entry copies from its socket (Linux inet_twsk_alloc and
+/// tcp_time_wait: tw_family, the addresses and ports, the bind bucket's
+/// owner flags, tw_tos, tw_mark, tw_bound_dev_if)
+pub struct TwInit {
+    pub sk_family: Family,
+    pub tuple: Tuple,
+    pub bind: BindInfo,
+    /// The socket took its port with bind()
+    pub by_bind: bool,
+    pub params: IpParams,
+    pub oif: u32,
+}
+
 impl TimeWait {
     /// Entry for `cb` (already in TIME_WAIT); register with [`start`]
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        net: Arc<NetNamespace>,
-        sk_family: Family,
-        tuple: Tuple,
-        bind: BindInfo,
-        by_bind: bool,
-        params: IpParams,
-        oif: u32,
-        cb: TwCb,
-    ) -> Result<Arc<Self>, KernelError> {
+    pub fn new(net: Arc<NetNamespace>, i: TwInit, cb: TwCb) -> Result<Arc<Self>, KernelError> {
+        let TwInit {
+            sk_family,
+            tuple,
+            bind,
+            by_bind,
+            params,
+            oif,
+        } = i;
         // Linux inet_twsk_alloc: none past tcp_max_tw_buckets; counted
         // from here until it is killed (`unhash`, Linux inet_twsk_kill)
         let tn = Arc::clone(&net.tcp_net);

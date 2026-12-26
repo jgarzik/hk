@@ -21,9 +21,7 @@ use super::super::drv_abi::*;
 use super::dev::ModDriverOps;
 use super::{DropCtx, copy_str_out, set_err, str_from_raw};
 
-// ============================================================================
-// 4. PCI driver registration and device accessors
-// ============================================================================
+// PCI driver registration and device accessors
 
 /// Register a dynamic PCI driver on `PCI_BUS` with `ids[..id_count]`.
 ///
@@ -347,12 +345,14 @@ pub unsafe extern "C" fn hk_pci_request_irq(
         drop_fn: drop_ctx,
     };
     if dev.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
     let Some(p) = pci_dev(unsafe { &*dev.cast::<Device>() }) else {
-        set_err(err_out, KernelError::NoDevice);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::NoDevice) };
         return core::ptr::null_mut();
     };
     ctx_guard.disarm();
@@ -365,7 +365,8 @@ pub unsafe extern "C" fn hk_pci_request_irq(
     }) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -373,21 +374,21 @@ pub unsafe extern "C" fn hk_pci_request_irq(
         Ok(reg) => match try_box(reg) {
             Ok(b) => Box::into_raw(b).cast::<HkIrqHandle>(),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 core::ptr::null_mut()
             }
         },
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
 }
 export_symbol!(hk_pci_request_irq);
 
-// ============================================================================
-// 2. PCI config space, capabilities, MSI-X, IRQ number, and streaming DMA
-// ============================================================================
+// PCI config space, capabilities, MSI-X, IRQ number, and streaming DMA
 
 /// Read an 8-bit PCI config register of `dev`.
 ///
@@ -509,12 +510,14 @@ pub unsafe extern "C" fn hk_pci_alloc_irq_vectors(
     err_out: *mut i32,
 ) -> *mut HkPciIrqVectors {
     if dev.is_null() || (nr_cpus > 0 && cpus.is_null()) {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
     let Some(p) = pci_dev(unsafe { &*dev.cast::<crate::base::Device>() }) else {
-        set_err(err_out, KernelError::NoDevice);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::NoDevice) };
         return core::ptr::null_mut();
     };
     // SAFETY: caller contract (`nr_cpus > 0 && !cpus.is_null()`).
@@ -522,7 +525,8 @@ pub unsafe extern "C" fn hk_pci_alloc_irq_vectors(
     match PciIrqVectors::alloc(p, min_vecs as usize, max_vecs as usize, flags, affinity) {
         Ok(a) => Arc::into_raw(a).cast_mut().cast::<HkPciIrqVectors>(),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -600,7 +604,8 @@ pub unsafe extern "C" fn hk_pci_irq_vectors_request(
         drop_fn: drop_ctx,
     };
     if vecs.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: `vecs` is a live `Arc<PciIrqVectors>`; borrow without altering refcount.
@@ -615,7 +620,8 @@ pub unsafe extern "C" fn hk_pci_irq_vectors_request(
     }) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -623,12 +629,14 @@ pub unsafe extern "C" fn hk_pci_irq_vectors_request(
         Ok(reg) => match try_box(reg) {
             Ok(b) => Box::into_raw(b).cast::<HkPciIrqHandler>(),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 core::ptr::null_mut()
             }
         },
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }

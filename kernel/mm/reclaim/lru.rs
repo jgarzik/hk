@@ -171,9 +171,7 @@ impl Lruvec {
     }
 }
 
-// ============================================================================
 // Per-CPU add batches (Linux folio_batch, cpu_fbatches)
-// ============================================================================
 
 /// Pages a batch holds (Linux PAGEVEC_SIZE)
 const BATCH: usize = 15;
@@ -303,9 +301,7 @@ pub fn lru_add_drain_all() {
     }
 }
 
-// ============================================================================
 // Isolation and putback (reclaim)
-// ============================================================================
 
 /// The page at `pfn` is being freed (its count reached 0): off its
 /// list (Linux __page_cache_release), before the allocator reuses its
@@ -408,7 +404,7 @@ pub fn selftest() -> Option<&'static str> {
     for i in 0..8 {
         let gfp = match i % 2 {
             0 => Gfp::KERNEL,
-            _ => Gfp::KERNEL.with(Gfp::DMA32),
+            _ => Gfp::KERNEL | Gfp::DMA32,
         };
         let Some(folio) = FRAME_ALLOCATOR.alloc_folio(0, gfp) else {
             break;

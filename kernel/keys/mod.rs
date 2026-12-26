@@ -34,9 +34,7 @@ use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
 
 use alloc::sync::{Arc, Weak};
 
-// =============================================================================
 // Special keyring IDs (negative values, Linux ABI compatible)
-// =============================================================================
 
 /// Thread-specific keyring
 pub const KEY_SPEC_THREAD_KEYRING: i32 = -1;
@@ -48,19 +46,8 @@ pub const KEY_SPEC_SESSION_KEYRING: i32 = -3;
 pub const KEY_SPEC_USER_KEYRING: i32 = -4;
 /// Default session keyring for user
 pub const KEY_SPEC_USER_SESSION_KEYRING: i32 = -5;
-/// Group keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_SPEC_GROUP_KEYRING: i32 = -6;
-/// Auth key for request_key
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_SPEC_REQKEY_AUTH_KEY: i32 = -7;
-/// Requestor keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_SPEC_REQUESTOR_KEYRING: i32 = -8;
 
-// =============================================================================
 // Keyctl commands (Linux ABI compatible)
-// =============================================================================
 
 /// Get the ID of a special keyring
 pub const KEYCTL_GET_KEYRING_ID: i32 = 0;
@@ -86,42 +73,10 @@ pub const KEYCTL_UNLINK: i32 = 9;
 pub const KEYCTL_SEARCH: i32 = 10;
 /// Read a key's payload
 pub const KEYCTL_READ: i32 = 11;
-/// Instantiate a partially constructed key
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEYCTL_INSTANTIATE: i32 = 12;
-/// Negate a partially constructed key
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEYCTL_NEGATE: i32 = 13;
-/// Set the default keyring for request_key
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEYCTL_SET_REQKEY_KEYRING: i32 = 14;
-/// Set a key's timeout
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEYCTL_SET_TIMEOUT: i32 = 15;
-/// Assume authority to instantiate a key
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEYCTL_ASSUME_AUTHORITY: i32 = 16;
-/// Get the security label of a key
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEYCTL_GET_SECURITY: i32 = 17;
-/// Apply session keyring to parent process
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEYCTL_SESSION_TO_PARENT: i32 = 18;
-/// Reject a key with specific error
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEYCTL_REJECT: i32 = 19;
-/// Instantiate a key with iovec data
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEYCTL_INSTANTIATE_IOV: i32 = 20;
 /// Invalidate a key
 pub const KEYCTL_INVALIDATE: i32 = 21;
-/// Get persistent keyring for a user
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEYCTL_GET_PERSISTENT: i32 = 22;
 
-// =============================================================================
 // Global key database
-// =============================================================================
 
 /// A key's entry in the serial tree (Linux key->serial_node): it holds
 /// the key's serial from the key's creation, and makes the key findable
@@ -331,10 +286,4 @@ pub fn key_user_uncharge(uid: u32, bytes: usize) {
         u.nkeys = u.nkeys.saturating_sub(1);
         u.nbytes = u.nbytes.saturating_sub(bytes);
     }
-}
-
-/// The serial tree has an entry at `serial` (host tests)
-#[cfg(test)]
-pub fn has_entry(serial: KeySerial) -> bool {
-    KEY_DATABASE.read().get(&serial).is_some()
 }

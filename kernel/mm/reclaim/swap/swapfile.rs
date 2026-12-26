@@ -57,9 +57,7 @@ use core::ptr::NonNull;
 /// 512-byte sectors per page
 const SECTORS_PER_PAGE: u64 = (PAGE_SIZE / 512) as u64;
 
-// ============================================================================
 // Swap flags (for swapon syscall)
-// ============================================================================
 
 /// Prefer this swap device (priority set to 32767)
 pub const SWAP_FLAG_PREFER: i32 = 0x8000;
@@ -86,9 +84,7 @@ const SWAP_FLAGS_VALID: i32 = SWAP_FLAG_PRIO_MASK
 /// The device takes new slots (Linux SWP_WRITEOK)
 const SWP_WRITEOK: u32 = 1 << 1;
 
-// ============================================================================
 // Slot counts (Linux swap_map)
-// ============================================================================
 
 /// A swap-cache page stands for the slot (Linux SWAP_HAS_CACHE)
 pub const SWAP_HAS_CACHE: u16 = 0x8000;
@@ -97,9 +93,11 @@ pub const SWAP_HAS_CACHE: u16 = 0x8000;
 /// pages past SWAP_MAP_MAX; hk refuses, see `swap_duplicate`)
 const SWAP_MAP_MAX: u16 = 0x7ffe;
 
-// ============================================================================
+/// A slot never handed out: the header page, a bad page of the
+/// header's list (Linux SWAP_MAP_BAD)
+const SWAP_MAP_BAD: u16 = 0x7fff;
+
 // Swap header (mkswap format)
-// ============================================================================
 
 /// Magic string for swap signature (at offset 4086)
 const SWAP_MAGIC: &[u8; 10] = b"SWAPSPACE2";
@@ -109,6 +107,13 @@ const SWAP_MAGIC_OFFSET: usize = 4086;
 
 /// Offset of swap header info
 const SWAP_HEADER_INFO_OFFSET: usize = 1024;
+
+/// Offset of the header's bad-page list, one u32 slot each, up to the
+/// magic (Linux swap_header.info.badpages)
+const SWAP_BADPAGES_OFFSET: usize = SWAP_HEADER_INFO_OFFSET + size_of::<SwapHeaderInfo>();
+
+/// Most bad pages a header can list (Linux MAX_SWAP_BADPAGES)
+const MAX_SWAP_BADPAGES: usize = (SWAP_MAGIC_OFFSET - SWAP_BADPAGES_OFFSET) / size_of::<u32>();
 
 /// Swap header info structure (at offset 1024)
 #[repr(C)]
@@ -122,9 +127,7 @@ struct SwapHeaderInfo {
     _padding: [u32; 117],
 }
 
-// ============================================================================
 // Global swap state
-// ============================================================================
 
 /// The swap types (Linux swap_info[] under swap_lock)
 pub struct SwapTable {
@@ -225,9 +228,7 @@ fn free_type(t: u8) {
     SWAP_INFO.write().used &= !(1 << t);
 }
 
-// ============================================================================
 // SwapInfo - per-device state
-// ============================================================================
 
 /// Slot counts of a device (under `SwapInfo.map`)
 struct SwapMap {
@@ -252,7 +253,7 @@ impl SwapMap {
             .map_err(|_| KernelError::OutOfMemory)?;
         count.resize(max as usize, 0u16);
         // The header page (slot 0) is never handed out
-        count[0] = SWAP_MAP_MAX;
+        count[0] = SWAP_MAP_BAD;
 
         let nwords = (max as usize).div_ceil(64);
         let mut free_bits = Vec::new();
@@ -280,6 +281,21 @@ impl SwapMap {
             highest_bit,
             cluster_next,
         })
+    }
+
+    /// Slot `off` is a bad page of the header's list (Linux
+    /// swap_cluster_setup_bad_slot), never handed out. EINVAL for the
+    /// header page, a slot past the area, or one listed twice.
+    fn set_bad(&mut self, off: u64) -> Result<(), KernelError> {
+        let c = usize::try_from(off)
+            .ok()
+            .filter(|&o| o != 0)
+            .and_then(|o| self.count.get_mut(o))
+            .filter(|c| **c != SWAP_MAP_BAD)
+            .ok_or(KernelError::InvalidArgument)?;
+        *c = SWAP_MAP_BAD;
+        self.mark_used(off);
+        Ok(())
     }
 
     #[inline]
@@ -364,6 +380,9 @@ pub struct SwapInfo {
     pub swap_type: u8,
     /// One past the last usable slot (slot 0 is the header)
     pub max: u64,
+    /// Usable slots (Linux si->pages): all but the header page and the
+    /// header's bad pages
+    pub pages: u64,
     /// Slot counts (Linux si->lock + swap_map)
     map: Spinlock<SwapMap>,
     /// Slots in use (counted or cached)
@@ -427,14 +446,27 @@ impl SwapInfo {
         }
     }
 
+    /// An area of `max` slots whose header lists the slots `bad` as
+    /// bad pages. EINVAL for a bad page that is the header page, past
+    /// the area or listed twice, and for an area they leave no usable
+    /// slot (Linux setup_swap_clusters_info, "Empty swap-file").
     fn new(
         backing: (Option<InodeRef>, Option<crate::block::bdev::BdevHandle>),
         file_map: Option<(Arc<BlockDevice>, Vec<SwapExtent>)>,
         swap_type: u8,
-        max: u64,
+        (max, bad): (u64, impl Iterator<Item = u64>),
         priority: i16,
     ) -> Result<Self, KernelError> {
-        let map = SwapMap::new(max)?;
+        let mut map = SwapMap::new(max)?;
+        let mut pages = max.saturating_sub(1);
+        for off in bad {
+            map.set_bad(off)?;
+            pages -= 1;
+        }
+        if pages == 0 {
+            crate::printkln!("swapon: empty swap-file");
+            return Err(KernelError::InvalidArgument);
+        }
         Ok(Self {
             inode: backing.0,
             bdev: backing.1,
@@ -443,6 +475,7 @@ impl SwapInfo {
             priority,
             swap_type,
             max,
+            pages,
             map: Spinlock::new(map),
             inuse: AtomicU64::new(0),
             cache: IrqSpinlock::new(XArray::new()),
@@ -474,7 +507,7 @@ impl SwapInfo {
     /// is cleared under `map`, so a slot taken here is counted in
     /// `inuse` before swapoff's scans start
     fn alloc_slot(&self) -> Option<u64> {
-        if !self.writeok() || self.inuse.load(Ordering::Relaxed) >= self.max.saturating_sub(1) {
+        if !self.writeok() || self.inuse.load(Ordering::Relaxed) >= self.pages {
             return None;
         }
         let mut m = self.map.lock();
@@ -503,13 +536,17 @@ impl SwapInfo {
     }
 
     /// Change the count of slot `off` with `f` (None: refused), freeing
-    /// it when it drops to 0: the new count
+    /// it when it drops to 0: the new count. None for a slot that is
+    /// never handed out (the header page, a bad page).
     fn update(&self, off: u64, f: impl FnOnce(u16) -> Option<u16>) -> Option<u16> {
-        if off == 0 || off >= self.max {
+        if off >= self.max {
             return None;
         }
         let mut m = self.map.lock();
         let c = &mut m.count[off as usize];
+        if *c == SWAP_MAP_BAD {
+            return None;
+        }
         let new = f(*c)?;
         let freed = *c != 0 && new == 0;
         *c = new;
@@ -536,13 +573,14 @@ impl SwapInfo {
         if off >= self.max {
             return 0;
         }
-        self.map.lock().count[off as usize] & !SWAP_HAS_CACHE
+        match self.map.lock().count[off as usize] {
+            SWAP_MAP_BAD => 0,
+            c => c & !SWAP_HAS_CACHE,
+        }
     }
 }
 
-// ============================================================================
 // Swap device lookup
-// ============================================================================
 
 /// Format `/proc/swaps` (Linux mm/swapfile.c swap_show)
 pub fn proc_swaps() -> alloc::vec::Vec<u8> {
@@ -579,7 +617,7 @@ pub fn proc_swaps() -> alloc::vec::Vec<u8> {
         } else {
             "file\t"
         };
-        let size_kb = si.max.saturating_sub(1) * KB_PER_PAGE;
+        let size_kb = si.pages * KB_PER_PAGE;
         let used_kb = si.inuse.load(Ordering::Relaxed) * KB_PER_PAGE;
         let size_tab = if size_kb < 10_000_000 { "\t" } else { "" };
         let used_tab = if used_kb < 10_000_000 { "\t" } else { "" };
@@ -628,9 +666,7 @@ fn mapping_host(inode: InodeRef) -> KernelResult<InodeRef> {
     Ok(b.bd_inode.clone())
 }
 
-// ============================================================================
 // Slot references (Linux swap_duplicate, swap_free, ...)
-// ============================================================================
 
 /// A free slot for a page entering the swap cache, its count
 /// SWAP_HAS_CACHE (Linux folio_alloc_swap): the writable device of
@@ -730,9 +766,7 @@ pub fn free_swap_and_cache(e: SwapEntry) {
     }
 }
 
-// ============================================================================
 // Swap I/O
-// ============================================================================
 
 use crate::mm::alloc::vmstat::{Event, count};
 
@@ -781,20 +815,24 @@ pub fn swap_write_page(entry: SwapEntry, frame_phys: u64) -> KernelResult<()> {
     })
 }
 
-// ============================================================================
 // swapon/swapoff syscalls
-// ============================================================================
 
 /// The path argument of swapon/swapoff
 fn user_path(p: UserPtr<u8>) -> KernelResult<alloc::vec::Vec<u8>> {
     crate::fs::namei::getname(p, false)
 }
 
-/// The slots of the area whose header page is `hdr` on a file or
-/// device of `size` pages: one past the last usable one (Linux
-/// read_swap_header: last_page is the last usable page; 0, or an area
-/// longer than the file or device, is EINVAL, not clamped)
-fn parse_header(hdr: &[u8; PAGE_SIZE], size: u64) -> Result<u64, KernelError> {
+/// The slots of the area whose header page is `hdr` on a file
+/// (`regular`) or device of `size` pages: one past the last usable
+/// one, and the length of its bad-page list (Linux read_swap_header:
+/// last_page is the last usable page; 0, or an area longer than the
+/// file or device, is EINVAL, not clamped; so are bad pages on a
+/// regular file and more of them than the header holds)
+fn parse_header(
+    hdr: &[u8; PAGE_SIZE],
+    size: u64,
+    regular: bool,
+) -> Result<(u64, usize), KernelError> {
     if &hdr[SWAP_MAGIC_OFFSET..SWAP_MAGIC_OFFSET + 10] != SWAP_MAGIC {
         return Err(KernelError::InvalidArgument);
     }
@@ -810,7 +848,20 @@ fn parse_header(hdr: &[u8; PAGE_SIZE], size: u64) -> Result<u64, KernelError> {
     if info.version != 1 || info.last_page == 0 || max > size {
         return Err(KernelError::InvalidArgument);
     }
-    Ok(max)
+    let bad = info.nr_badpages as usize;
+    if (bad != 0 && regular) || bad > MAX_SWAP_BADPAGES {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok((max, bad))
+}
+
+/// The first `nr` slots of the bad-page list of header page `hdr`
+fn badpages(hdr: &[u8; PAGE_SIZE], nr: usize) -> impl Iterator<Item = u64> + '_ {
+    let (list, _) =
+        hdr[SWAP_BADPAGES_OFFSET..SWAP_MAGIC_OFFSET].as_chunks::<{ size_of::<u32>() }>();
+    list.iter()
+        .take(nr)
+        .map(|b| u64::from(u32::from_ne_bytes(*b)))
 }
 
 /// A swap area's header page, read through the page cache of its file
@@ -919,9 +970,9 @@ pub fn sys_swapon(path: UserPtr<u8>, swap_flags: i32) -> KernelResult<()> {
     let ty = SwapType::alloc()?;
     let swap_type = ty.0;
     let path = user_path(path)?;
+    // The walk's own error (Linux file_open_name's)
     let swap_file =
-        crate::fs::namei::path_lookup(crate::fs::namei::Start::Cwd, &path, LookupFlags::open())
-            .map_err(|_| KernelError::NotFound)?;
+        crate::fs::namei::path_lookup(crate::fs::namei::Start::Cwd, &path, LookupFlags::open())?;
     let node = swap_file.dentry.get_inode().ok_or(KernelError::NotFound)?;
     // claim_swapfile: a block device opened and claimed for the swap's
     // life (Linux file_open_name O_EXCL: holder the swap area, EBUSY if
@@ -957,7 +1008,7 @@ pub fn sys_swapon(path: UserPtr<u8>, swap_flags: i32) -> KernelResult<()> {
         });
     let hdr =
         <&[u8; PAGE_SIZE]>::try_from(hdr.as_slice()).map_err(|_| KernelError::InvalidArgument)?;
-    let mut max = parse_header(hdr, size)?;
+    let (mut max, nr_bad) = parse_header(hdr, size, bdev.is_none())?;
     // setup_swap_extents: a file's pages mapped to its disk
     let file_map = match &bdev {
         Some(_) => None,
@@ -985,9 +1036,10 @@ pub fn sys_swapon(path: UserPtr<u8>, swap_flags: i32) -> KernelResult<()> {
         (None, None),
         file_map,
         swap_type,
-        max,
+        (max, badpages(hdr, nr_bad)),
         priority,
     )?)?;
+    let pages = si.pages;
     let s = Arc::get_mut(&mut si).expect("swapon: a new area is unshared");
     (s.inode, s.bdev) = match bdev {
         Some(b) => (None, Some(b)),
@@ -1009,7 +1061,7 @@ pub fn sys_swapon(path: UserPtr<u8>, swap_flags: i32) -> KernelResult<()> {
         let mut t = SWAP_INFO.write();
         t.dev[swap_type as usize] = Some(si);
         t.rebuild_avail();
-        crate::sync::Sole::sole_add(&TOTAL_SWAP_PAGES, max - 1);
+        crate::sync::Sole::sole_add(&TOTAL_SWAP_PAGES, pages);
     }
     ty.keep();
     drop(lock);
@@ -1038,7 +1090,7 @@ fn swapoff_find(inode: &Inode) -> Option<Arc<SwapInfo>> {
         .clone();
     si.set_writeok(false);
     tbl.rebuild_avail();
-    crate::sync::Sole::sole_add(&TOTAL_SWAP_PAGES, (si.max - 1).wrapping_neg());
+    crate::sync::Sole::sole_add(&TOTAL_SWAP_PAGES, si.pages.wrapping_neg());
     Some(si)
 }
 
@@ -1049,7 +1101,7 @@ fn reinsert_swap_info(si: &SwapInfo) {
     let mut tbl = SWAP_INFO.write();
     si.set_writeok(true);
     tbl.rebuild_avail();
-    crate::sync::Sole::sole_add(&TOTAL_SWAP_PAGES, si.max - 1);
+    crate::sync::Sole::sole_add(&TOTAL_SWAP_PAGES, si.pages);
 }
 
 /// swapoff(2): bring every page of a swap area back into memory and
@@ -1147,19 +1199,75 @@ mod tests {
     #[test]
     fn header_sizes_the_area() {
         // mkswap of 64MB: last_page 16383, slots 1..=16383
-        assert_eq!(parse_header(&hdr(16383, 1), u64::MAX), Ok(16384));
-        assert!(parse_header(&hdr(16383, 1), 1000).is_err());
-        assert_eq!(parse_header(&hdr(16383, 1), 16384), Ok(16384));
-        assert!(parse_header(&hdr(16383, 2), u64::MAX).is_err());
-        assert!(parse_header(&hdr(0, 1), u64::MAX).is_err());
+        assert_eq!(
+            parse_header(&hdr(16383, 1), u64::MAX, false),
+            Ok((16384, 0))
+        );
+        assert!(parse_header(&hdr(16383, 1), 1000, false).is_err());
+        assert_eq!(parse_header(&hdr(16383, 1), 16384, true), Ok((16384, 0)));
+        assert!(parse_header(&hdr(16383, 2), u64::MAX, false).is_err());
+        assert!(parse_header(&hdr(0, 1), u64::MAX, false).is_err());
         let mut bad = hdr(10, 1);
         bad[SWAP_MAGIC_OFFSET] = b'X';
-        assert!(parse_header(&bad, u64::MAX).is_err());
+        assert!(parse_header(&bad, u64::MAX, false).is_err());
+    }
+
+    /// `hdr` with the bad-page list `bad`
+    fn with_bad(mut hdr: [u8; PAGE_SIZE], bad: &[u32]) -> [u8; PAGE_SIZE] {
+        let nr = SWAP_HEADER_INFO_OFFSET + 8;
+        hdr[nr..nr + 4].copy_from_slice(&(bad.len() as u32).to_ne_bytes());
+        for (i, b) in bad.iter().enumerate() {
+            let at = SWAP_BADPAGES_OFFSET + 4 * i;
+            hdr[at..at + 4].copy_from_slice(&b.to_ne_bytes());
+        }
+        hdr
+    }
+
+    #[test]
+    fn header_bad_pages() {
+        assert_eq!(MAX_SWAP_BADPAGES, 637);
+        let h = with_bad(hdr(7, 1), &[3, 5]);
+        // A device's header lists them; a regular file's may not
+        assert_eq!(parse_header(&h, u64::MAX, false), Ok((8, 2)));
+        assert!(parse_header(&h, u64::MAX, true).is_err());
+        assert_eq!(badpages(&h, 2).collect::<Vec<_>>(), [3, 5]);
+        // More than the header holds
+        let mut over = hdr(7, 1);
+        let nr = SWAP_HEADER_INFO_OFFSET + 8;
+        over[nr..nr + 4].copy_from_slice(&638u32.to_ne_bytes());
+        assert!(parse_header(&over, u64::MAX, false).is_err());
+    }
+
+    /// An area of `max` slots with the bad pages `bad`
+    fn area(max: u64, bad: &[u64]) -> Result<SwapInfo, KernelError> {
+        SwapInfo::new((None, None), None, 0, (max, bad.iter().copied()), 0)
+    }
+
+    #[test]
+    fn bad_pages_are_never_handed_out() {
+        let si = area(8, &[3, 5]).unwrap();
+        assert_eq!(si.pages, 5);
+        let mut got = Vec::new();
+        while let Some(s) = si.alloc_slot() {
+            got.push(s);
+        }
+        assert_eq!(got, [1, 2, 4, 6, 7]);
+        // No count changes on one, and none is reported
+        assert_eq!(si.update(3, |_| Some(0)), None);
+        assert_eq!(si.count(3), 0);
+        assert!(!si.has_cache(5));
+        // The header page, a slot past the area, one listed twice
+        assert!(area(8, &[0]).is_err());
+        assert!(area(8, &[8]).is_err());
+        assert!(area(8, &[3, 3]).is_err());
+        // Nothing left to use
+        assert!(area(3, &[1, 2]).is_err());
+        assert!(area(1, &[]).is_err());
     }
 
     #[test]
     fn slot_counts_and_cache_bit() {
-        let si = SwapInfo::new((None, None), None, 0, 4, 0).unwrap();
+        let si = area(4, &[]).unwrap();
         let a = si.alloc_slot().unwrap();
         let b = si.alloc_slot().unwrap();
         assert_eq!((a, b), (1, 2));
@@ -1181,7 +1289,7 @@ mod tests {
     #[test]
     fn bitmap_multiword_alloc_free_and_wrap() {
         // 200 slots spans 4 u64 words (bits 1..=199 usable)
-        let si = SwapInfo::new((None, None), None, 0, 200, 0).unwrap();
+        let si = area(200, &[]).unwrap();
         let mut got = Vec::new();
         while let Some(s) = si.alloc_slot() {
             got.push(s);

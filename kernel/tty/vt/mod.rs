@@ -2,7 +2,7 @@
 //!
 //! Provides 63 virtual consoles (`/dev/tty1..tty63`, major 4, minors 1..=63),
 //! `/dev/tty0` (major 4, minor 0, following the current foreground console),
-//! the `Consw` renderer interface (`dummycon`, and later `vgacon`/`fbcon`),
+//! the `Consw` renderer interface (`dummycon`, `vgacon`, `fbcon`),
 //! and the `vt` kernel console driver (`console=tty0` / `console=ttyN`).
 
 pub mod console;
@@ -285,7 +285,7 @@ pub fn vt_tty_get_or_alloc(vc_idx: usize) -> Result<Arc<Tty>, KernelError> {
         return Ok(existing);
     }
     let name = format!("tty{}", vc_idx + 1);
-    let dev = DevId::new(major::TTY, (vc_idx + 1) as u16);
+    let dev = DevId::new(major::TTY, (vc_idx + 1) as u32);
     let drv: Arc<dyn TtyDriver> = crate::util::kalloc::try_arc(VtTtyDriver { vc_idx })?;
     let tty = Tty::alloc_dyn(name, dev, drv, None)?;
     let mut table = VT_TTYS.lock();
@@ -383,7 +383,10 @@ impl TtyDriver for VtTtyDriver {
         if cols > 0 && rows > 0 {
             let (max_cols, max_rows) = {
                 let g = CONSOLE_SEM.lock();
-                if let Some(vc) = VC_TABLE.lock()[self.vc_idx].clone() {
+                // The leaf `VC_TABLE` is released before the renderer's
+                // lock is taken in `default_size`
+                let vc = VC_TABLE.lock()[self.vc_idx].clone();
+                if let Some(vc) = vc {
                     vc.ctl(&g).sw.default_size()
                 } else {
                     g.con_driver_map[self.vc_idx].default_size()
@@ -434,10 +437,6 @@ impl TtyDriver for VtTtyDriver {
 struct Vt0Policy;
 
 impl TtyOpenPolicy for Vt0Policy {
-    fn name(&self) -> &str {
-        "tty0"
-    }
-
     fn open_tty(&self, file: &File) -> Result<(), KernelError> {
         let fg = FG_CONSOLE.load(Ordering::Acquire);
         let tty = vt_tty_get_or_alloc(fg)?;
@@ -451,10 +450,6 @@ struct VtPolicy {
 }
 
 impl TtyOpenPolicy for VtPolicy {
-    fn name(&self) -> &str {
-        "tty"
-    }
-
     fn open_tty(&self, file: &File) -> Result<(), KernelError> {
         let tty = vt_tty_get_or_alloc(self.vc_idx)?;
         Redirect::open(file, tty, Via::Node)
@@ -637,7 +632,7 @@ pub fn vty_init() {
     }
 
     for vc_idx in 0..MAX_NR_CONSOLES {
-        let minor = (vc_idx + 1) as u16;
+        let minor = (vc_idx + 1) as u32;
         let _ = register_chardev(
             DevId::new(major::TTY, minor),
             arc_nofail(TtyCharNode(VtPolicy { vc_idx })),

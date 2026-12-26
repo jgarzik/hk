@@ -6,7 +6,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::fs::{File, FileRef};
-use crate::uaccess::{UserPtr, access_ok};
 
 use super::uapi::{
     MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT, MLOCK_ONFAULT, MREMAP_DONTUNMAP, MREMAP_FIXED,
@@ -16,20 +15,6 @@ use super::{MapFixed, MmapFlags, PAGE_SIZE, Prot, VmFlags, Vma, anon_vma::AnonVm
 use crate::mm::TASK_SIZE;
 use crate::util::error::{KernelError, KernelResult};
 
-/// mmap syscall
-///
-/// Maps files or anonymous memory into the process's address space.
-///
-/// # Arguments
-/// * `addr` - Requested address (hint or exact if MAP_FIXED)
-/// * `length` - Length of mapping in bytes
-/// * `prot` - Protection flags (PROT_READ, PROT_WRITE, PROT_EXEC)
-/// * `flags` - Map flags (MAP_SHARED, MAP_PRIVATE, MAP_ANONYMOUS, MAP_FIXED)
-/// * `fd` - File descriptor (ignored if MAP_ANONYMOUS)
-/// * `offset` - Offset in file (must be page-aligned)
-///
-/// # Returns
-/// Address of mapping on success, negative errno on failure
 /// mprotect's file checks (Linux VM_MAYWRITE, decided at mmap): the
 /// file must be readable, and a shared writable mapping needs it open
 /// for writing (EACCES); O_APPEND does not matter (Linux refuses only
@@ -101,6 +86,10 @@ fn file_mmap_ok(f: &File, pgoff: u64, len: u64) -> bool {
     len <= max && pgoff <= (max - len) / PAGE_SIZE
 }
 
+/// mmap syscall: map a file or anonymous memory into the caller's
+/// address space. `addr` is a hint, or exact with MAP_FIXED; `fd` is
+/// ignored with MAP_ANONYMOUS; `offset` is in bytes and must be
+/// page-aligned. Returns the mapping's address.
 pub fn sys_mmap(
     addr: u64,
     length: u64,
@@ -181,7 +170,7 @@ pub fn do_mmap(
         return Err(KernelError::OutOfMemory);
     }
 
-    let map_addr = mmap_choose_addr(&mm, &mut mm_guard, addr, length, flags.fixed, &mut replaced)?;
+    let map_addr = mmap_choose_addr(&mm_guard, addr, length, flags.fixed)?;
     let mut base_flags = flags.vm_flags | prep.seal_flags | prep.vm_flags | vm_flags;
     if prep.noexec {
         base_flags |= VmFlags::NOMAYEXEC;
@@ -212,7 +201,14 @@ pub fn do_mmap(
     vma.set_vm_ops(prep.hold);
 
     let should_populate = mmap_apply_lock_flags(&mut mm_guard, &mut vma, length, flags)?;
-    let start = mm_guard.insert_vma(vma);
+    let locked = vma.is_locked();
+    let replace = (flags.fixed == MapFixed::Fixed).then_some(&mut replaced);
+    let start = mmap_insert(&mut mm_guard, &mm, vma, replace).inspect_err(|_| {
+        // Not mapped: what `mmap_apply_lock_flags` counted goes back
+        if locked {
+            mm_guard.sub_locked_vm(length / PAGE_SIZE);
+        }
+    })?;
     mm_guard.add_total_vm(length / PAGE_SIZE);
 
     if let Some(pages) = prep.driver_pages {
@@ -263,7 +259,6 @@ fn mmap_prepare_backing(
             offset: pgoff * PAGE_SIZE,
             len: length,
             shared: is_shared,
-            prot,
         };
         Some(f.f_op.mmap(f, &req)?)
     } else {
@@ -307,15 +302,38 @@ fn mmap_prepare_backing(
     })
 }
 
-/// Pick the mapping address under `mmap_lock (write)`, enforcing `MAP_FIXED`,
-/// `MAP_FIXED_NOREPLACE`, and `RLIMIT_AS`, and collecting replaced VMAs.
-fn mmap_choose_addr(
-    mm: &crate::mm::Mm,
+/// Put `vma` in the map, in place of what its range maps with
+/// `replaced` (MAP_FIXED; the VMAs that go, for the caller to drop once
+/// it has unlocked). All that can fail comes first: the new VMA is
+/// made (`VmaMap::insert_prepare`) and the old range unmapped
+/// (`munmap_locked`, which fails before it unmaps) before the new one
+/// goes in, so ENOMEM leaves the old mappings with their contents.
+/// Linux __mmap_region keeps them when splitting them or a limit fails
+/// (vms_gather_munmap_vmas, reattach_vmas), and leaves a gap when the
+/// new VMA cannot be made (vms_abort_munmap_vmas): it has cleared the
+/// old page tables by then.
+fn mmap_insert(
     mm_guard: &mut crate::mm::VmaMap,
+    mm: &crate::mm::Mm,
+    vma: Vma,
+    replaced: Option<&mut Vec<Arc<Vma>>>,
+) -> KernelResult<u64> {
+    let (start, end) = vma.range();
+    let new = mm_guard.insert_prepare(vma)?;
+    if let Some(r) = replaced {
+        *r = munmap_locked(mm_guard, mm, start, end)?;
+    }
+    Ok(mm_guard.insert_commit(new))
+}
+
+/// Pick the mapping address under `mmap_lock (write)`, enforcing `MAP_FIXED`,
+/// `MAP_FIXED_NOREPLACE`, and `RLIMIT_AS`. What MAP_FIXED replaces is
+/// still mapped (`mmap_insert` unmaps it).
+fn mmap_choose_addr(
+    mm_guard: &crate::mm::VmaMap,
     addr: u64,
     length: u64,
     fixed: MapFixed,
-    replaced: &mut Vec<Arc<Vma>>,
 ) -> KernelResult<u64> {
     let map_addr = match fixed {
         MapFixed::Fixed | MapFixed::NoReplace => {
@@ -334,7 +352,6 @@ fn mmap_choose_addr(
                 if !mm_guard.may_expand(length, old) {
                     return Err(KernelError::OutOfMemory);
                 }
-                *replaced = munmap_locked(mm_guard, mm, addr, addr + length);
             }
             addr
         }
@@ -360,7 +377,10 @@ fn mmap_choose_addr(
 }
 
 /// Apply `MAP_LOCKED` / `MCL_FUTURE` (`def_flags`) and return whether the new
-/// range should be pre-populated after releasing `mmap_lock`.
+/// range should be pre-populated after releasing `mmap_lock`. The limit
+/// is checked for any mapping (Linux do_mmap: mlock_future_ok), but a
+/// special one is then neither locked nor counted (Linux
+/// __mmap_complete: vma_supports_mlock).
 fn mmap_apply_lock_flags(
     mm_guard: &mut crate::mm::VmaMap,
     vma: &mut Vma,
@@ -369,22 +389,22 @@ fn mmap_apply_lock_flags(
 ) -> KernelResult<bool> {
     let def_flags = mm_guard.def_flags();
     let pages = length / PAGE_SIZE;
-
-    if flags.locked {
+    let lock = if flags.locked {
         if !can_do_mlock() {
             return Err(KernelError::NotPermitted);
         }
+        VmFlags::LOCKED
+    } else {
+        def_flags
+    };
+    if !lock.is_empty() {
         if !memlock_ok(mm_guard, length) {
             return Err(KernelError::WouldBlock);
         }
-        vma.add_flags_unlinked(VmFlags::LOCKED);
-        mm_guard.add_locked_vm(pages);
-    } else if !def_flags.is_empty() {
-        if !memlock_ok(mm_guard, length) {
-            return Err(KernelError::WouldBlock);
+        if !vma.flags().intersects(VmFlags::SPECIAL) {
+            vma.add_flags_unlinked(lock);
+            mm_guard.add_locked_vm(pages);
         }
-        vma.add_flags_unlinked(def_flags);
-        mm_guard.add_locked_vm(pages);
     }
 
     Ok(flags.locked
@@ -393,11 +413,8 @@ fn mmap_apply_lock_flags(
 }
 
 /// munmap syscall (Linux do_vmi_munmap): EINVAL for an unaligned start,
-/// a range not inside user space, or length 0
-///
-/// # Returns
-/// 0 on success (also for a range with nothing mapped), negative errno
-/// on failure
+/// a range not inside user space, or length 0. A range with nothing
+/// mapped is a success.
 pub fn sys_munmap(addr: u64, length: u64) -> KernelResult<()> {
     if addr & (PAGE_SIZE - 1) != 0 || addr > TASK_SIZE || length > TASK_SIZE - addr {
         return Err(KernelError::InvalidArgument);
@@ -416,7 +433,7 @@ pub fn sys_munmap(addr: u64, length: u64) -> KernelResult<()> {
     if !mm_guard.may_unmap(addr, end) {
         return Err(KernelError::OutOfMemory);
     }
-    let removed = munmap_locked(&mut mm_guard, &mm, addr, end);
+    let removed = munmap_locked(&mut mm_guard, &mm, addr, end)?;
     drop(mm_guard);
     // The VMAs may hold the last reference to a mapped file
     drop(removed);
@@ -432,14 +449,15 @@ fn page_align(x: u64) -> u64 {
 /// (Linux do_vmi_munmap): VMAs straddling the edges are split, the
 /// pages inside are released (`memory::zap_range`), the VM counters and
 /// rmap chains updated. Returns the removed VMAs for the caller to drop
-/// once it has unlocked.
+/// once it has unlocked; ENOMEM (a VMA to split, the list) with
+/// everything still mapped.
 pub(crate) fn munmap_locked(
     mm: &mut crate::mm::VmaMap,
     owner: &crate::mm::Mm,
     start: u64,
     end: u64,
-) -> Vec<Arc<Vma>> {
-    let removed = mm.remove_range(start, end);
+) -> KernelResult<Vec<Arc<Vma>>> {
+    let removed = mm.remove_range(start, end)?;
     for vma in &removed {
         let pages = vma.size() / PAGE_SIZE;
         mm.sub_total_vm(pages);
@@ -459,7 +477,7 @@ pub(crate) fn munmap_locked(
     drop(tlb);
     #[cfg(feature = "mmcheck")]
     crate::mm::check::verify(owner, mm, "munmap");
-    removed
+    Ok(removed)
 }
 
 /// brk syscall (Linux mm/mmap.c brk): move the program break to `brk`.
@@ -489,7 +507,11 @@ pub fn sys_brk(brk: u64) -> KernelResult<u64> {
         if !map.overlaps(new, old) {
             return Ok(cur);
         }
-        let removed = munmap_locked(&mut map, &mm, new, old);
+        // Without memory to split the heap's VMA the break stays
+        // (Linux brk: do_vmi_align_munmap failing goes to out)
+        let Ok(removed) = munmap_locked(&mut map, &mm, new, old) else {
+            return Ok(cur);
+        };
         map.update_brk(brk);
         drop(map);
         drop(removed);
@@ -498,11 +520,23 @@ pub fn sys_brk(brk: u64) -> KernelResult<u64> {
     if !brk_fits(&map, old, new) || !map.may_map() {
         return Ok(cur);
     }
+    // Under mlockall(MCL_FUTURE) the heap grows locked: not past
+    // RLIMIT_MEMLOCK (Linux check_brk_limits: mlock_future_ok)
+    let def = map.def_flags();
+    if def.contains(VmFlags::LOCKED) && !memlock_ok(&map, new - old) {
+        return Ok(cur);
+    }
     // Without memory the break stays (Linux brk: the old one returned)
     if brk_grow(&mut map, old, new).is_err() {
         return Ok(cur);
     }
     map.update_brk(brk);
+    drop(map);
+    // Linux brk: mm_populate if def_flags has VM_LOCKED, which leaves a
+    // lock-on-fault VMA alone
+    if def.contains(VmFlags::LOCKED) {
+        let _ = populate_range(old, new - old, true);
+    }
     Ok(brk)
 }
 
@@ -536,58 +570,53 @@ fn brk_fits(mm: &crate::mm::VmaMap, old: u64, new: u64) -> bool {
         || (mm.total_vm() * PAGE_SIZE).saturating_add(new - old) <= as_limit
 }
 
-/// Map [old, new) for the heap: the heap VMA ending at `old` grows, or a
-/// new one is made (merged with its neighbours); pages come on demand.
-/// ENOMEM
+/// Map [old, new) for the heap (Linux do_brk_flags), read-write with
+/// the address space's `def_flags` (mlockall MCL_FUTURE): the heap VMA
+/// ending at `old` grows if it has just those, else a new one is made
+/// (merged with its neighbours); the pages are counted, as locked too
+/// if they are. ENOMEM
 fn brk_grow(mm: &mut crate::mm::VmaMap, old: u64, new: u64) -> Result<(), KernelError> {
+    let flags = VmFlags::ANONYMOUS | mm.def_flags();
     match mm.find_vma(old - 1) {
-        Some(v) if v.end() == old && is_heap(v) => {
+        Some(v) if v.end() == old && is_heap(v, flags) => {
             let start = v.start();
             mm.set_end(start, new);
             mm.merge_adjacent(start);
         }
         _ => {
-            let heap = Vma::new_anon(
-                old,
-                new,
-                Prot::READ | Prot::WRITE,
-                VmFlags::ANONYMOUS,
-                AnonVma::new()?,
-            );
-            let start = mm.insert_vma(heap);
+            let heap = Vma::new_anon(old, new, Prot::READ | Prot::WRITE, flags, AnonVma::new()?);
+            let start = mm.insert_vma(heap)?;
             mm.merge_adjacent(start);
         }
     }
-    mm.add_total_vm((new - old) / PAGE_SIZE);
+    let pages = (new - old) / PAGE_SIZE;
+    mm.add_total_vm(pages);
+    if flags.contains(VmFlags::LOCKED) {
+        mm.add_locked_vm(pages);
+    }
     Ok(())
 }
 
-/// A VMA the heap can grow into: private anonymous memory, no file
-/// or shared object behind it, and no memory policy (Linux
-/// do_brk_flags: !vma_policy(vma))
-fn is_heap(v: &Vma) -> bool {
-    v.file().is_none() && v.shm().is_none() && v.is_private() && v.mempolicy().is_none()
+/// A VMA the heap can grow into (Linux do_brk_flags: vma_merge_new_range
+/// with the new range's flags): private anonymous read-write memory
+/// with exactly `flags`, no file or shared object behind it, and no
+/// memory policy
+fn is_heap(v: &Vma, flags: VmFlags) -> bool {
+    v.file().is_none()
+        && v.shm().is_none()
+        && v.mempolicy().is_none()
+        && v.flags() == flags
+        && v.prot() == Prot::READ | Prot::WRITE
 }
 
-// ============================================================================
 // mlock syscalls
-// ============================================================================
 
-/// Check if the current task can perform mlock operations.
-///
-/// Check if the current task is permitted to lock memory.
-///
-/// A task can lock memory if:
-/// - It has CAP_IPC_LOCK capability (euid == 0)
-/// - Its RLIMIT_MEMLOCK is non-zero
-///
-/// This follows Linux's can_do_mlock() in mm/mlock.c
+/// The current task may lock memory (Linux can_do_mlock): it has
+/// CAP_IPC_LOCK, or its RLIMIT_MEMLOCK is not 0
 fn can_do_mlock() -> bool {
-    // CAP_IPC_LOCK bypasses all mlock restrictions
     if crate::task::capable(crate::task::CAP_IPC_LOCK) {
         return true;
     }
-    // Non-privileged users can mlock if RLIMIT_MEMLOCK > 0
     crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_MEMLOCK) > 0
 }
 
@@ -601,8 +630,8 @@ fn can_do_mlock() -> bool {
 /// With `ignore_errors` (MAP_POPULATE, mlockall: Linux mm_populate)
 /// the next VMA goes on, else that error is returned (mlock). A pending
 /// SIGKILL ends it with Interrupted (Linux __get_user_pages -EINTR).
-/// The mm lock is not held between faults (the kernel is preemptible:
-/// no cond_resched needed); a VMA changed meanwhile is looked up again.
+/// The mm lock is not held between faults; a VMA changed meanwhile is
+/// looked up again.
 fn populate_range(start: u64, len: u64, ignore_errors: bool) -> Result<(), KernelError> {
     let Some(mm) = crate::mm::current_mm() else {
         return Ok(());
@@ -627,7 +656,7 @@ fn populate_range(start: u64, len: u64, ignore_errors: bool) -> Result<(), Kerne
 }
 
 /// The next VMA meeting [addr, end): its bounds and the fault that
-/// populates it (None: inaccessible, skipped)
+/// populates it (None: inaccessible or lock-on-fault, skipped)
 fn populate_vma(
     mm: &crate::mm::VmaMap,
     addr: u64,
@@ -639,7 +668,9 @@ fn populate_vma(
     if vs >= end {
         return None;
     }
-    let access = if v.prot().is_empty() {
+    // A lock-on-fault VMA is not populated (Linux
+    // populate_vma_page_range)
+    let access = if v.prot().is_empty() || v.flags().contains(VmFlags::LOCKONFAULT) {
         None
     } else if v.is_writable() && !v.is_shared() {
         Some(Access::Write)
@@ -650,7 +681,9 @@ fn populate_vma(
 }
 
 /// Fault in [from, to) of one VMA, stopping at the first page that
-/// fails or at a pending SIGKILL
+/// fails or at a pending SIGKILL, and giving up the CPU between pages
+/// when the slice is used up (Linux __get_user_pages: fatal_signal_pending,
+/// then cond_resched, for every page). No lock is held between pages.
 fn populate_pages(
     mm: &crate::mm::Mm,
     from: u64,
@@ -662,6 +695,7 @@ fn populate_pages(
         if crate::signal::fatal_signal_pending() {
             return Err(KernelError::Interrupted);
         }
+        crate::task::sched::cond_resched();
         match handle_mm_fault(mm, a, access) {
             Ok(()) => {}
             Err(VmFault::Oom) => return Err(KernelError::OutOfMemory),
@@ -671,35 +705,14 @@ fn populate_pages(
     Ok(())
 }
 
-/// mlock syscall - Lock pages in memory
-///
-/// Locks the pages in the specified address range into RAM, preventing
-/// them from being swapped out. Since hk currently has no swap, this
-/// primarily sets the VM_LOCKED flag for ABI compatibility and prefaults
-/// the pages into memory.
-///
-/// # Arguments
-/// * `addr` - Start address of the memory range
-/// * `len` - Length of the memory range in bytes
-///
-/// # Returns
-/// 0 on success, negative errno on failure
+/// mlock syscall: lock the pages of [addr, addr + len) in memory. Sets
+/// VM_LOCKED on the range's VMAs and faults their pages in.
 pub fn sys_mlock(addr: u64, len: u64) -> KernelResult<()> {
     do_mlock(addr, len, VmFlags::LOCKED)
 }
 
-/// mlock2 syscall - Lock pages in memory with flags
-///
-/// Extended version of mlock that supports the MLOCK_ONFAULT flag
-/// for deferred locking (pages are locked when faulted in, not prefaulted).
-///
-/// # Arguments
-/// * `addr` - Start address of the memory range
-/// * `len` - Length of the memory range in bytes
-/// * `flags` - Flags (MLOCK_ONFAULT)
-///
-/// # Returns
-/// 0 on success, negative errno on failure
+/// mlock2 syscall: mlock with flags. MLOCK_ONFAULT locks each page when
+/// it is faulted in instead of faulting the range in now.
 pub fn sys_mlock2(addr: u64, len: u64, flags: i32) -> KernelResult<()> {
     // Validate flags - only MLOCK_ONFAULT is allowed
     if flags & !MLOCK_ONFAULT != 0 {
@@ -810,8 +823,9 @@ fn mlock_vmas(
 
 /// [start, end) of the VMA starting at `vma_start` takes the lock flags
 /// `vm_flags` (Linux mlock_fixup): split off at the range edges, locked_vm
-/// counted, and merged with its neighbours. No change: no split. A
-/// split at vm.max_map_count is ENOMEM (Linux vma_modify_flags).
+/// counted, and merged with its neighbours. No change, or a special
+/// mapping (driver pages, an AIO ring): nothing is done. A split at
+/// vm.max_map_count is ENOMEM (Linux vma_modify_flags).
 fn mlock_fixup(
     mm: &mut crate::mm::VmaMap,
     vma_start: u64,
@@ -823,7 +837,9 @@ fn mlock_fixup(
         return Ok(());
     };
     let new = (old - VmFlags::LOCKED_MASK) | vm_flags;
-    if new == old {
+    // A special mapping is neither locked nor counted (Linux
+    // mlock_fixup: vma_supports_mlock)
+    if new == old || old.intersects(VmFlags::SPECIAL) {
         return Ok(());
     }
     mm.split_at_checked(start)?;
@@ -844,9 +860,6 @@ fn mlock_fixup(
 /// munlock syscall - Unlock pages (Linux munlock): the range as mlock
 /// computes it, unlocked VMA part by VMA part (EINVAL if it wraps,
 /// ENOMEM at a hole)
-///
-/// # Returns
-/// 0 on success, negative errno on failure
 pub fn sys_munlock(addr: u64, len: u64) -> KernelResult<()> {
     let (start, len) = lock_range(addr, len);
     let Some(mm) = crate::mm::current_mm() else {
@@ -856,119 +869,61 @@ pub fn sys_munlock(addr: u64, len: u64) -> KernelResult<()> {
     mlock_vmas(&mut map, start, len, VmFlags::empty())
 }
 
-/// mlockall syscall - Lock all current and/or future mappings
-///
-/// Locks all pages in the calling process's virtual address space.
-///
-/// # Arguments
-/// * `flags` - Combination of MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT
-///
-/// # Returns
-/// 0 on success, negative errno on failure
+/// mlockall syscall (Linux mlockall): lock every current mapping
+/// (MCL_CURRENT), every future one (MCL_FUTURE), or both; MCL_ONFAULT as
+/// MLOCK_ONFAULT. EINVAL for no flag, an unknown one or MCL_ONFAULT
+/// alone, EPERM without the right to lock. With MCL_CURRENT the whole
+/// address space is measured against RLIMIT_MEMLOCK before anything
+/// changes: past it, without CAP_IPC_LOCK, ENOMEM.
 pub fn sys_mlockall(flags: i32) -> KernelResult<()> {
-    // Validate flags
-    if flags == 0 {
+    if flags == 0 || flags & !(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0 || flags == MCL_ONFAULT
+    {
         return Err(KernelError::InvalidArgument);
     }
-    if flags & !(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    // MCL_ONFAULT alone is invalid
-    if flags == MCL_ONFAULT {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    // Permission check
     if !can_do_mlock() {
         return Err(KernelError::NotPermitted);
     }
-
+    let limit = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_MEMLOCK) / PAGE_SIZE;
     let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::OutOfMemory)?;
-
-    let mut mm_guard = mm.mmap_write_killable()?;
-
-    // Clear old def_flags
-    mm_guard.set_def_flags(VmFlags::empty());
-
-    // Handle MCL_FUTURE
-    if flags & MCL_FUTURE != 0 {
-        let mut def = VmFlags::LOCKED;
-        if flags & MCL_ONFAULT != 0 {
-            def |= VmFlags::LOCKONFAULT;
-        }
-        mm_guard.set_def_flags(def);
-
-        // If only MCL_FUTURE (without MCL_CURRENT), we're done
-        if flags & MCL_CURRENT == 0 {
-            return Ok(());
-        }
+    let mut map = mm.mmap_write_killable()?;
+    if flags & MCL_CURRENT != 0
+        && map.total_vm() > limit
+        && !crate::task::capable(crate::task::CAP_IPC_LOCK)
+    {
+        return Err(KernelError::OutOfMemory);
     }
-
-    // Handle MCL_CURRENT - lock all existing VMAs
+    apply_mlockall_flags(&mut map, flags);
+    drop(map);
     if flags & MCL_CURRENT != 0 {
-        let vm_flags = if flags & MCL_ONFAULT != 0 {
-            VmFlags::LOCKED | VmFlags::LOCKONFAULT
-        } else {
-            VmFlags::LOCKED
-        };
-
-        // First pass: calculate total pages to add
-        let mut pages_to_add: u64 = 0;
-        for vma in mm_guard.iter() {
-            // Calculate pages
-            let pages = vma.size() / PAGE_SIZE;
-
-            // Only count if not already locked
-            if !vma.is_locked() {
-                pages_to_add += pages;
-            }
-        }
-
-        // Check RLIMIT_MEMLOCK before committing (CAP_IPC_LOCK bypasses limit)
-        if !crate::task::capable(crate::task::CAP_IPC_LOCK) {
-            let limit = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_MEMLOCK);
-            if limit != crate::task::rlimit::RLIM_INFINITY {
-                let current_bytes = mm_guard.locked_vm() * PAGE_SIZE;
-                let requested_bytes = pages_to_add * PAGE_SIZE;
-                if current_bytes.saturating_add(requested_bytes) > limit {
-                    return Err(KernelError::WouldBlock);
-                }
-            }
-        }
-
-        // Second pass: update VMA flags and collect ranges to populate
-        let mut ranges_to_populate: Vec<(u64, u64)> = Vec::new();
-        mm_guard.update_all_vma_flags(|vma| {
-            // Collect range for population if not ONFAULT
-            if !vm_flags.contains(VmFlags::LOCKONFAULT) {
-                let (vs, ve) = vma.range();
-                ranges_to_populate.push((vs, ve - vs));
-            }
-            (vma.flags() - VmFlags::LOCKED_MASK) | vm_flags
-        });
-
-        // Update locked_vm counter after iteration
-        mm_guard.add_locked_vm(pages_to_add);
-
-        drop(mm_guard);
-
-        // Populate pages if not ONFAULT
-        for (start, len) in ranges_to_populate {
-            let _ = populate_range(start, len, true);
-        }
+        let _ = populate_range(0, TASK_SIZE, true);
     }
-
     Ok(())
 }
 
-/// munlockall syscall - Unlock all mappings
-///
-/// Unlocks all pages in the calling process's virtual address space.
-///
-/// # Returns
-/// 0 on success, negative errno on failure
+/// Linux apply_mlockall_flags: `def_flags` for the mappings to come,
+/// then with MCL_CURRENT each VMA whole through `mlock_fixup`, whose
+/// errors are ignored
+fn apply_mlockall_flags(map: &mut crate::mm::VmaMap, flags: i32) {
+    let mut lock = VmFlags::LOCKED;
+    if flags & MCL_ONFAULT != 0 {
+        lock |= VmFlags::LOCKONFAULT;
+    }
+    let future = flags & MCL_FUTURE != 0;
+    map.set_def_flags(if future { lock } else { VmFlags::empty() });
+    if flags & MCL_CURRENT == 0 {
+        return;
+    }
+    let mut at = 0;
+    while let Some((start, end)) = map.next_vma(at).map(Vma::range) {
+        let _ = mlock_fixup(map, start, start, end, lock);
+        at = end;
+    }
+}
+
+/// munlockall syscall: unlock every mapping of the caller's address
+/// space and clear MCL_FUTURE.
 pub fn sys_munlockall() -> KernelResult<()> {
     let Some(mm) = crate::mm::current_mm() else {
         // No mm, nothing to unlock
@@ -989,9 +944,15 @@ pub fn sys_munlockall() -> KernelResult<()> {
     Ok(())
 }
 
-// ============================================================================
 // mprotect syscall
-// ============================================================================
+
+/// mprotect's PROT_GROWSDOWN / PROT_GROWSUP request
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MprotectGrow {
+    None,
+    Down,
+    Up,
+}
 
 /// mprotect syscall - Change protection of memory region (Linux
 /// do_mprotect_pkey)
@@ -1003,16 +964,6 @@ pub fn sys_munlockall() -> KernelResult<()> {
 /// VMAs before it keeping their new protection. PROT_GROWSDOWN extends
 /// the range down to the start of its stack VMA; PROT_GROWSUP never
 /// applies (no VM_GROWSUP on these architectures: EINVAL).
-///
-/// # Returns
-/// 0 on success, negative errno on failure
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MprotectGrow {
-    None,
-    Down,
-    Up,
-}
-
 pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> KernelResult<()> {
     let grows = match prot & (PROT_GROWSDOWN | PROT_GROWSUP) {
         0 => MprotectGrow::None,
@@ -1204,9 +1155,7 @@ fn mprotect_fixup(
     Ok((s, e))
 }
 
-// ============================================================================
 // msync syscall
-// ============================================================================
 
 /// msync syscall - Synchronize a file with a memory map (Linux
 /// mm/msync.c)
@@ -1216,9 +1165,6 @@ fn mprotect_fixup(
 /// turn: MS_INVALIDATE on a locked one is EBUSY, MS_SYNC writes back a
 /// shared file mapping (with the mm lock dropped: fsync sleeps); a hole
 /// is ENOMEM at the end, except that MS_ASYNC alone stops there.
-///
-/// # Returns
-/// 0 on success, negative errno on failure
 pub fn sys_msync(addr: u64, length: u64, flags: i32) -> KernelResult<()> {
     if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
         || addr & (PAGE_SIZE - 1) != 0
@@ -1281,24 +1227,12 @@ fn msync_vmas(mm: &crate::mm::Mm, mut start: u64, end: u64, flags: i32) -> Resul
     }
 }
 
-// ============================================================================
 // mremap syscall
-// ============================================================================
 
-/// mremap syscall - Remap a virtual memory region
-///
-/// Resizes and/or moves an existing memory mapping. This is used by realloc()
-/// for large allocations.
-///
-/// # Arguments
-/// * `old_addr` - Start address of existing mapping (must be page-aligned)
-/// * `old_len` - Old length of mapping in bytes
-/// * `new_len` - New length of mapping in bytes
-/// * `flags` - MREMAP_* flags
-/// * `new_addr` - New address (only used with MREMAP_FIXED)
-///
-/// # Returns
-/// New address on success, negative errno on failure
+/// mremap syscall: resize or move an existing mapping (realloc() uses it
+/// for large allocations). `old_addr` must be page-aligned; `new_addr`
+/// is read only with MREMAP_FIXED. Returns the mapping's address, which
+/// may be new.
 pub fn sys_mremap(
     old_addr: u64,
     old_len: u64,
@@ -1335,7 +1269,7 @@ pub fn sys_mremap(
         if !mm_guard.may_unmap(old_addr + p.new_len, old_addr + old_len) {
             return Err(KernelError::OutOfMemory);
         }
-        gone = munmap_locked(&mut mm_guard, &mm, old_addr + p.new_len, old_addr + old_len);
+        gone = munmap_locked(&mut mm_guard, &mm, old_addr + p.new_len, old_addr + old_len)?;
         old_len = p.new_len;
         if !moves {
             #[cfg(feature = "mmcheck")]
@@ -1492,7 +1426,7 @@ fn mremap_move_range(
         return Err(KernelError::OutOfMemory);
     }
     let target = if fixed {
-        gone.extend(munmap_locked(mm_guard, mm, new_addr, new_addr + new_len));
+        gone.extend(munmap_locked(mm_guard, mm, new_addr, new_addr + new_len)?);
         new_addr
     } else {
         mm_guard
@@ -1548,14 +1482,37 @@ fn move_vma_out(
     }
 }
 
+/// All of a move that can fail: the old range `from` split into a VMA
+/// of its own, its copy for `to` allocated with its places on its
+/// chains (Linux move_vma: copy_vma), and then the file's own say on
+/// the move (Linux vm_ops->mremap: AIO's ring takes its new address as
+/// the context id), which nothing that fails may follow. The copy, for
+/// `insert_commit`.
+fn move_vma_prep(
+    mm: &mut crate::mm::VmaMap,
+    owner: &crate::mm::Mm,
+    (old_addr, old_len): (u64, u64),
+    (new_addr, new_len): (u64, u64),
+) -> KernelResult<crate::mm::NewVma> {
+    mm.split_at_checked(old_addr)?;
+    mm.split_at_checked(old_addr + old_len)?;
+    let old = mm.find_vma_exact(old_addr).ok_or(KernelError::BadAddress)?;
+    let file = old.file().cloned();
+    let new_vma = mm.insert_prepare(old.clone_for_move(new_addr, new_addr + new_len)?)?;
+    if let Some(f) = file {
+        f.f_op.mremap(&f, owner, new_addr, new_len)?;
+    }
+    Ok(new_vma)
+}
+
 /// Move the old range `from` (address, length) to `to` (address, new
 /// length; Linux move_vma), mm lock held, the old range checked to lie
 /// in one VMA and the new one unmapped. What the move needs is
-/// allocated first (`mremap::move_prep`): ENOMEM leaves the old mapping
-/// as it was. Then, under the same mm lock hold, the old range is split
-/// into a VMA of its own, its copy inserted at the new address, the
-/// entries moved into it (each page once, with its reference), and the
-/// old VMA retired (kept empty with MREMAP_DONTUNMAP).
+/// allocated first (`mremap::move_prep`, `move_vma_prep`): ENOMEM, or
+/// the file's refusal, leaves the old mapping as it was. Then, under
+/// the same mm lock hold, the copy goes in at the new address, the
+/// entries are moved into it (each page once, with its reference), and
+/// the old VMA is retired (kept empty with MREMAP_DONTUNMAP).
 fn move_mapping(
     mm: &mut crate::mm::VmaMap,
     owner: &crate::mm::Mm,
@@ -1566,19 +1523,18 @@ fn move_mapping(
 ) -> Result<(), KernelError> {
     let ((old_addr, old_len), (new_addr, new_len)) = (from, to);
     let t = crate::mm::pgtable::PgTables::new(owner, mm);
-    let mut alloc = |va| t.pte_alloc(owner, va).is_some();
+    let mut alloc = |va| t.pte_alloc(owner, va).is_ok();
     super::mremap::move_prep(owner, t, old_addr, new_addr, old_len, &mut alloc)?;
-    // The file's own say on the move (Linux vm_ops->mremap: AIO's ring
-    // takes its new address as the context id), before anything moves
-    if let Some(f) = mm.find_vma(old_addr).and_then(|v| v.file().cloned()) {
-        f.f_op.mremap(&f, owner, new_addr, new_len)?;
-    }
-    mm.split_at(old_addr);
-    mm.split_at(old_addr + old_len);
-    let new_vma = mm
-        .find_vma_exact(old_addr)
-        .ok_or(KernelError::BadAddress)?
-        .clone_for_move(new_addr, new_addr + new_len);
+    let below = mm.find_vma(old_addr).map_or(old_addr, |v| v.start());
+    let new_vma = match move_vma_prep(mm, owner, from, to) {
+        Ok(v) => v,
+        Err(e) => {
+            // Whole again where the old range was split off
+            mm.merge_adjacent(old_addr);
+            mm.merge_adjacent(below);
+            return Err(e);
+        }
+    };
     // The signal return page moved (Linux special_mapping_mremap ->
     // vdso_mremap)
     if new_vma.flags().contains(VmFlags::SIGPAGE) {
@@ -1596,7 +1552,7 @@ fn move_mapping(
     // move_vma: copy_vma, move_page_tables under take_rmap_locks, then
     // the old range unmapped): a truncate or reclaim walking rmap always
     // finds the entries, at the old address or the new
-    mm.insert_vma(new_vma);
+    mm.insert_commit(new_vma);
     mm.add_total_vm(new_len / PAGE_SIZE);
     {
         let _rmap = inode.as_ref().map(|i| i.i_mapping().i_mmap.lock_write());
@@ -1612,77 +1568,4 @@ fn move_mapping(
         super::memory::free_pgtables(mm, &mut tlb, old_addr, old_addr + old_len);
     }
     Ok(())
-}
-
-// ============================================================================
-// mincore syscall
-// ============================================================================
-
-/// mincore syscall - Determine whether pages are resident in memory
-/// (Linux mm/mincore.c)
-///
-/// One byte per page of [addr, addr + length) goes to `vec`, bit 0 set
-/// if the page is mapped. An unaligned start is EINVAL, a range outside
-/// user space ENOMEM, a `vec` outside it EFAULT. The range is done in
-/// chunks of at most one VMA and PAGE_SIZE pages, each copied out with
-/// the mm lock dropped: a hole stops it with ENOMEM, the chunks before
-/// it already copied.
-///
-/// # Returns
-/// 0 on success, negative errno on failure
-pub fn sys_mincore(addr: u64, length: u64, vec: UserPtr<u8>) -> KernelResult<()> {
-    if addr & (PAGE_SIZE - 1) != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    if !access_ok(addr, length as usize) {
-        return Err(KernelError::OutOfMemory);
-    }
-    // No overflow: the range is inside user space
-    let pages = length.div_ceil(PAGE_SIZE);
-    if !access_ok(vec.addr(), pages as usize) {
-        return Err(KernelError::BadAddress);
-    }
-    let mm = crate::task::current::current()
-        .mm()
-        .ok_or(KernelError::OutOfMemory)?;
-    mincore_chunks(&mm, addr, pages, vec.addr())
-}
-
-/// Fill `vec` for `pages` pages from `addr`, chunk by chunk
-fn mincore_chunks(
-    mm: &crate::mm::Mm,
-    mut addr: u64,
-    mut pages: u64,
-    mut vec: u64,
-) -> Result<(), KernelError> {
-    let mut buf = alloc::vec![0u8; PAGE_SIZE as usize];
-    while pages > 0 {
-        let n = mincore_chunk(mm, addr, pages.min(PAGE_SIZE), &mut buf)?;
-        crate::uaccess::copy_to_user(vec, &buf[..n])?;
-        pages -= n as u64;
-        vec += n as u64;
-        addr += n as u64 * PAGE_SIZE;
-    }
-    Ok(())
-}
-
-/// Residency of up to `pages` pages from `addr`, within the VMA holding
-/// it (Linux do_mincore), into `buf`: the number of pages done; ENOMEM
-/// if `addr` is in a hole. A protnone page is resident too (Linux
-/// mincore_pte_range).
-fn mincore_chunk(
-    mm: &crate::mm::Mm,
-    addr: u64,
-    pages: u64,
-    buf: &mut [u8],
-) -> Result<usize, KernelError> {
-    let map = mm.mmap_read_killable()?;
-    let vma = map.find_vma(addr).ok_or(KernelError::OutOfMemory)?;
-    let end = vma.end().min(addr + pages * PAGE_SIZE);
-    let n = ((end - addr) / PAGE_SIZE) as usize;
-    let t = crate::mm::pgtable::PgTables::new(mm, &map);
-    for (i, b) in buf[..n].iter_mut().enumerate() {
-        *b = u8::from(super::memory::resident(t, addr + i as u64 * PAGE_SIZE));
-    }
-    Ok(n)
 }

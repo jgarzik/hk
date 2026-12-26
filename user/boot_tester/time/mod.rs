@@ -4,6 +4,7 @@ mod adjtimex;
 mod clock_ids;
 mod clocks;
 mod cpu_timers;
+mod errno_order;
 mod posix_timer;
 mod settime;
 mod timer_accuracy;
@@ -18,6 +19,7 @@ pub fn clocks() {
 
 pub fn run_tests() {
     timerfd::run_tests();
+    errno_order::run_tests();
     posix_timer::run_tests();
     adjtimex::run_tests();
     crate::harness::isolated(b"SETTIME", settime::run_tests);

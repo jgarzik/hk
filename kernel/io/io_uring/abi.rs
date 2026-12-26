@@ -10,16 +10,8 @@ pub const IORING_OFF_MMAP_MASK: u64 = 0xf800_0000;
 
 /// io_uring_setup flags
 pub const IORING_SETUP_IOPOLL: u32 = 1 << 0;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IORING_SETUP_SQPOLL: u32 = 1 << 1;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IORING_SETUP_SQ_AFF: u32 = 1 << 2;
 pub const IORING_SETUP_CQSIZE: u32 = 1 << 3;
 pub const IORING_SETUP_CLAMP: u32 = 1 << 4;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IORING_SETUP_ATTACH_WQ: u32 = 1 << 5;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IORING_SETUP_R_DISABLED: u32 = 1 << 6;
 
 /// io_uring_enter flags
 pub const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
@@ -39,9 +31,6 @@ pub const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
 /// CQE flags
 pub const IORING_CQE_F_MORE: u32 = 1 << 1;
 
-/// SQ ring flags
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
 pub const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 
 /// Feature flags (io_uring_params.features)
@@ -92,17 +81,23 @@ pub const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
 
 /// IORING_OP_ASYNC_CANCEL flags (in `sqe.op_flags`)
 pub const IORING_ASYNC_CANCEL_ALL: u32 = 1 << 0;
+pub const IORING_ASYNC_CANCEL_FD: u32 = 1 << 1;
+pub const IORING_ASYNC_CANCEL_ANY: u32 = 1 << 2;
+pub const IORING_ASYNC_CANCEL_FD_FIXED: u32 = 1 << 3;
+pub const IORING_ASYNC_CANCEL_USERDATA: u32 = 1 << 4;
+pub const IORING_ASYNC_CANCEL_OP: u32 = 1 << 5;
+/// `sqe.ioprio` of a send or receive: wait for readiness before the
+/// first attempt
+pub const IORING_RECVSEND_POLL_FIRST: u16 = 1 << 0;
+/// `sqe.ioprio` of a receive: keep receiving into provided buffers
+pub const IORING_RECV_MULTISHOT: u16 = 1 << 1;
 
 /// IORING_OP_TIMEOUT flags (in `sqe.op_flags`)
 pub const IORING_TIMEOUT_ABS: u32 = 1 << 0;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IORING_TIMEOUT_UPDATE: u32 = 1 << 1;
 pub const IORING_TIMEOUT_BOOTTIME: u32 = 1 << 2;
 /// IORING_OP_TIMEOUT on CLOCK_REALTIME (Linux IORING_TIMEOUT_REALTIME)
 pub const IORING_TIMEOUT_REALTIME: u32 = 1 << 3;
 pub const IORING_TIMEOUT_ETIME_SUCCESS: u32 = 1 << 5;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IORING_TIMEOUT_MULTISHOT: u32 = 1 << 6;
 
 /// FSYNC flags (op_flags of IORING_OP_FSYNC)
 pub const IORING_FSYNC_DATASYNC: u32 = 1 << 0;

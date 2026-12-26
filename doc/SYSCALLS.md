@@ -156,6 +156,7 @@ Timestamps:
 
 - [x] utime (x86-64 only, legacy)
 - [x] utimes (x86-64 only, legacy)
+- [x] futimesat (x86-64 only, legacy)
 - [x] utimensat
 
 Extended attributes:
@@ -407,7 +408,7 @@ Extended attributes:
 
 11.2 Namespaces
 
-- [x] unshare
+- [x] unshare (CLONE_FILES, CLONE_FS, CLONE_SYSVSEM, CLONE_NEW*; no CLONE_NEWTIME)
 - [x] setns (namespace file or pidfd)
 - [x] listns
 - [x] clone with namespace flags

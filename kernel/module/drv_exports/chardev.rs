@@ -1,6 +1,5 @@
 //! Character device (`fs/chardev.rs`) exports for loadable `.ko` modules.
 
-use alloc::string::String;
 use alloc::sync::Arc;
 use core::any::Any;
 use core::ffi::c_void;
@@ -12,7 +11,7 @@ use crate::fs::chardev::{self, CharDevice, DevId};
 use crate::fs::file::{FileOps, RwFlags, generic_llseek};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::PollTable;
-use crate::module::Module;
+use crate::module::{Module, out_bytes};
 use crate::sync::RwSem;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
@@ -21,13 +20,9 @@ use super::super::drv_abi::*;
 use super::super::fs_abi::HkFile;
 use super::{DropCtx, errno_to_err, owner_upgrade, str_from_raw};
 
-// ============================================================================
-// 6. Character devices (`fs/chardev.rs`)
-// ============================================================================
+// Character devices (`fs/chardev.rs`)
 
 struct ModCharDev {
-    #[expect(dead_code, reason = "returned by CharDevice::name")]
-    name: String,
     ops: HkCharDevOps,
     /// Placed last so `ops.drop_ctx` runs before `Arc<Module>` drops (keeping `.ko` mapped
     /// even if a concurrent `open()` holds the last `Arc<ModCharDev>` past `delete_module`).
@@ -259,10 +254,6 @@ static MOD_CHARDEVS: RwSem<alloc::collections::BTreeMap<DevId, Arc<ModCharDev>>>
     RwSem::new(alloc::collections::BTreeMap::new());
 
 impl CharDevice for ModCharDev {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
     fn fops(&self) -> Option<&'static dyn FileOps> {
         Some(&MOD_CHAR_FILE_OPS)
     }
@@ -320,23 +311,25 @@ pub unsafe extern "C" fn hk_register_chardev(
         ptr: ops_val.ctx,
         drop_fn: ops_val.drop_ctx,
     };
+    // The name has no reader in the kernel; it is still checked, so a
+    // module that passes a bad one fails as before
     // SAFETY: caller contract.
-    let n = match unsafe { str_from_raw(name, name_len) } {
-        Ok(s) => String::from(s),
-        Err(e) => return e.to_errno_neg(),
-    };
+    if let Err(e) = unsafe { str_from_raw(name, name_len) } {
+        return e.to_errno_neg();
+    }
     // SAFETY: caller contract.
     let owner_arc = unsafe { owner_upgrade(owner) };
     ctx_guard.disarm();
     let cdev = match try_arc(ModCharDev {
-        name: n,
         ops: ops_val,
         owner: owner_arc,
     }) {
         Ok(a) => a,
         Err(e) => return e.to_errno_neg(),
     };
-    let devt = DevId::new(major, minor);
+    let Some(devt) = DevId::try_new(major, u32::from(minor)) else {
+        return KernelError::InvalidArgument.to_errno_neg();
+    };
     {
         let mut map = MOD_CHARDEVS.write();
         if map.contains_key(&devt) {
@@ -356,7 +349,10 @@ export_symbol!(hk_register_chardev);
 /// Unregister a module character device at `(major, minor)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_unregister_chardev(major: u16, minor: u16) {
-    let devt = DevId::new(major, minor);
+    // Nothing was registered under a number that is no dev_t
+    let Some(devt) = DevId::try_new(major, u32::from(minor)) else {
+        return;
+    };
     let removed = MOD_CHARDEVS.write().remove(&devt);
     drop(removed);
     chardev::unregister_chardev(devt);
@@ -439,7 +435,8 @@ pub unsafe extern "C" fn hk_file_flags(file: *const HkFile) -> u32 {
 }
 export_symbol!(hk_file_flags);
 
-/// Read `file`'s inode `rdev` (`(major, minor)`). Returns `true` if present.
+/// Read `file`'s inode `rdev` (`(major, minor)`). Returns `true` if present
+/// and the ABI's 16-bit minor holds it (every module device's does).
 ///
 /// # Safety
 /// `file`, `major_out`, and `minor_out` must be valid.
@@ -457,10 +454,13 @@ pub unsafe extern "C" fn hk_file_rdev(
     let Some(ino) = f.get_inode() else {
         return false;
     };
+    let Ok(minor) = u16::try_from(ino.rdev.minor()) else {
+        return false;
+    };
     // SAFETY: caller contract.
     unsafe {
-        *major_out = ino.rdev.major;
-        *minor_out = ino.rdev.minor;
+        *major_out = ino.rdev.major();
+        *minor_out = minor;
     }
     true
 }
@@ -575,8 +575,9 @@ pub unsafe extern "C" fn hk_iov_src_copy_from(
     let out = if len == 0 {
         &mut [][..]
     } else {
-        // SAFETY: caller contract.
-        unsafe { core::slice::from_raw_parts_mut(dst, len) }
+        // SAFETY: writable for `len` bytes and the caller's alone (its
+        // contract)
+        unsafe { out_bytes(dst, len) }
     };
     match from.copy_from(out) {
         Ok(n) => {

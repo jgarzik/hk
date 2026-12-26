@@ -639,6 +639,12 @@ unsafe impl<K: Send, V: Send> Send for RbTree<K, V> {}
 // SAFETY: `&RbTree` hands out only `&K` and `&V`: Sync as a BTreeMap
 unsafe impl<K: Sync, V: Sync> Sync for RbTree<K, V> {}
 
+impl<K, V> Default for RbTree<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<K, V> RbTree<K, V> {
     pub const fn new() -> Self {
         // INVARIANT: the empty tree
@@ -653,7 +659,6 @@ impl<K, V> RbTree<K, V> {
         self.len
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "paired with len()"))]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -805,29 +810,60 @@ impl<K: Ord, V> RbTree<K, V> {
         }
     }
 
-    /// The entry with the greatest key below `key` (BTreeMap
-    /// `range(..key).next_back()`; Rust-for-Linux `cursor_lower_bound`
-    /// then prev): one descent
-    pub fn before(&self, key: &K) -> Option<(&K, &V)> {
+    /// The link of the greatest key below `key`, or at it too (`incl`);
+    /// null if there is none. One descent.
+    fn last_below(&self, key: &K, incl: bool) -> *mut RbLink {
         let (mut n, mut found) = (self.root.node, null_mut());
         while !n.is_null() {
             // SAFETY: a link of this tree heads a live node (type
             // invariant)
             let node = unsafe { &*n.cast::<Node<K, V>>() };
-            if node.key < *key {
+            if node.key < *key || (incl && node.key == *key) {
                 found = n;
                 n = node.link.right;
             } else {
                 n = node.link.left;
             }
         }
-        if found.is_null() {
+        found
+    }
+
+    /// The entry at `l`, borrowed with the tree; None for null
+    ///
+    /// # Safety
+    /// `l` is null or a link of this tree.
+    unsafe fn entry(&self, l: *mut RbLink) -> Option<(&K, &V)> {
+        if l.is_null() {
             return None;
         }
-        // SAFETY: a link of this tree heads a live node (type
-        // invariant), borrowed with the tree
-        let node = unsafe { &*found.cast::<Node<K, V>>() };
+        // SAFETY: the caller: a link of this tree heads a live node
+        // (type invariant), borrowed with the tree
+        let node = unsafe { &*l.cast::<Node<K, V>>() };
         Some((&node.key, &node.value))
+    }
+
+    /// The entry with the greatest key below `key` (BTreeMap
+    /// `range(..key).next_back()`; Rust-for-Linux `cursor_lower_bound`
+    /// then prev): one descent
+    pub fn before(&self, key: &K) -> Option<(&K, &V)> {
+        // SAFETY: null or a link of this tree
+        unsafe { self.entry(self.last_below(key, false)) }
+    }
+
+    /// The entry with the greatest key at or below `key` (BTreeMap
+    /// `range(..=key).next_back()`): one descent
+    pub fn floor(&self, key: &K) -> Option<(&K, &V)> {
+        // SAFETY: null or a link of this tree
+        unsafe { self.entry(self.last_below(key, true)) }
+    }
+
+    /// The entries with keys below `key`, from the greatest down
+    /// (BTreeMap `range(..key).rev()`; Linux rb_prev)
+    pub fn rev_before(&self, key: &K) -> RevIter<'_, K, V> {
+        RevIter {
+            cur: self.last_below(key, false),
+            _t: PhantomData,
+        }
     }
 }
 
@@ -870,6 +906,29 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
         let node = unsafe { &*self.cur.cast::<Node<K, V>>() };
         // SAFETY: as above: the tree's links are live
         self.cur = unsafe { rb_next(self.cur) };
+        Some((&node.key, &node.value))
+    }
+}
+
+/// Iterator over an [`RbTree`]'s entries from one down, in descending
+/// key order
+pub struct RevIter<'a, K, V> {
+    cur: *mut RbLink,
+    _t: PhantomData<&'a RbTree<K, V>>,
+}
+
+impl<'a, K, V> Iterator for RevIter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur.is_null() {
+            return None;
+        }
+        // SAFETY: a link of the borrowed tree heads a live node (its type
+        // invariant), which lives while the tree is borrowed
+        let node = unsafe { &*self.cur.cast::<Node<K, V>>() };
+        // SAFETY: as above: the tree's links are live
+        self.cur = unsafe { rb_prev(self.cur) };
         Some((&node.key, &node.value))
     }
 }
@@ -986,13 +1045,6 @@ impl RbNode {
             link: UnsafeCell::new(RbLink::new()),
             linked: AtomicBool::new(false),
         }
-    }
-
-    /// On a tree (Linux !RB_EMPTY_NODE): exact under the lock of the
-    /// tree it may be on, a hint without it
-    #[cfg(test)]
-    pub fn is_linked(&self) -> bool {
-        self.linked.load(Relaxed)
     }
 
     /// Claim the node for an insert: false if it is on a tree or being
@@ -1229,20 +1281,6 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> RbRoot<A, P> {
         (!l.is_null()).then(|| unsafe { self.unlink(l) })
     }
 
-    /// Unlink `item` and hand back the tree's pointer (Linux rb_erase).
-    /// Unsafe because a node does not record which tree it is on: an
-    /// owner id per item would cost a word and a global counter, for
-    /// users that remove through a cursor anyway.
-    ///
-    /// # Safety
-    /// `item` is on this tree.
-    #[cfg(test)]
-    pub unsafe fn remove(&mut self, item: &A::Item) -> P {
-        let l = A::node(item).raw();
-        // SAFETY: the caller: a link of this tree
-        unsafe { self.unlink(l) }
-    }
-
     fn cursor(&mut self, cur: *mut RbLink) -> RbCursorMut<'_, A, P> {
         RbCursorMut { tree: self, cur }
     }
@@ -1382,14 +1420,6 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> RbCursorMut<'_, A, P> {
     /// The item after the cursor (Linux rb_next), without moving
     pub fn peek_next(&self) -> Option<&A::Item> {
         let l = self.next_link();
-        // SAFETY: null or a link of the tree
-        unsafe { self.tree.get(l) }
-    }
-
-    /// The item before the cursor (Linux rb_prev), without moving
-    #[cfg(test)]
-    pub fn peek_prev(&self) -> Option<&A::Item> {
-        let l = self.prev_link();
         // SAFETY: null or a link of the tree
         unsafe { self.tree.get(l) }
     }

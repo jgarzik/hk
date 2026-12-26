@@ -110,7 +110,8 @@ pub fn init() {
     write_ctl(0);
 }
 
-/// Start the periodic timer with the specified interval
+/// Arm this CPU's timer to fire `interval_ms` from now and enable its
+/// interrupt (one shot: `set_next_event` re-arms it)
 pub fn start(interval_ms: u32) {
     let ticks_per_ms = TICKS_PER_MS.load(Ordering::Relaxed);
     let tval = ticks_per_ms * u64::from(interval_ms);

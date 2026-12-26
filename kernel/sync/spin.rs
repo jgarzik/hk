@@ -174,9 +174,7 @@ pub fn raw_leave(id: usize) {
     ThreadPolicy::leave(id, ());
 }
 
-// ============================================================================
 // Exclusive spinning lock: RawSpinlock<T, P>
-// ============================================================================
 
 /// Generic spinning mutual-exclusion lock parameterized by [`SpinPolicy`].
 pub struct RawSpinlock<T: ?Sized, P: SpinPolicy> {
@@ -415,9 +413,7 @@ impl<T: ?Sized, P: SpinPolicy> Drop for RawSpinlockGuard<'_, T, P> {
     }
 }
 
-// ============================================================================
 // Reader-writer spinning lock: RawSpinRwLock<T, P>
-// ============================================================================
 
 /// Generic spinning reader-writer lock parameterized by [`SpinPolicy`].
 pub struct RawSpinRwLock<T: ?Sized, P: SpinPolicy> {

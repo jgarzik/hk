@@ -252,12 +252,6 @@ impl MsiVectors {
         self.irqs.len()
     }
 
-    /// True if empty (never for an active `MsiVectors`).
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.irqs.is_empty()
-    }
-
     /// OS IRQ number of vector `i`, or `None` if out of range.
     pub fn irq_of(&self, i: usize) -> Option<u32> {
         self.irqs.get(i).map(MsiIrq::irq)
@@ -437,12 +431,6 @@ impl PciIrqVectors {
             VectorsInner::Msi(v) => v.len(),
             VectorsInner::Legacy { .. } => 1,
         }
-    }
-
-    /// Never true for a live allocation.
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Interrupt delivery mode selected (`Msix`, `Msi`, or `Legacy`).

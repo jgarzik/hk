@@ -121,14 +121,10 @@ pub const OPTMEM_MAX: usize = 20480;
 /// recv/send flags
 pub const MSG_OOB: i32 = 0x01;
 pub const MSG_PEEK: i32 = 0x02;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MSG_DONTROUTE: i32 = 0x04;
 pub const MSG_CTRUNC: i32 = 0x08;
 pub const MSG_PROBE: i32 = 0x10;
 pub const MSG_TRUNC: i32 = 0x20;
 pub const MSG_DONTWAIT: i32 = 0x40;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MSG_EOR: i32 = 0x80;
 pub const MSG_WAITALL: i32 = 0x100;
 pub const MSG_CONFIRM: i32 = 0x800;
 pub const MSG_ERRQUEUE: i32 = 0x2000;
@@ -215,17 +211,16 @@ impl MsgHdr {
     /// sockaddr_storage, negative is EINVAL, no name means length 0)
     pub fn read(p: UserPtr<UserMsgHdr>) -> Result<Self, KernelError> {
         let u = p.read()?;
-        if u.namelen < 0 {
+        let name = UserPtr::new(u.name);
+        // Linux __copy_msghdr: without a name its length is 0, whatever
+        // the field holds; only then is the sign looked at
+        let namelen = if name.is_null() { 0 } else { u.namelen };
+        if namelen < 0 {
             return Err(KernelError::InvalidArgument);
         }
-        let name = UserPtr::new(u.name);
         Ok(Self {
             name,
-            namelen: if name.is_null() {
-                0
-            } else {
-                (u.namelen as u32).min(SOCKADDR_MAX as u32)
-            },
+            namelen: (namelen as u32).min(SOCKADDR_MAX as u32),
             iov: u.iov,
             iovlen: u.iovlen as usize,
             control: UserPtr::new(u.control),
@@ -251,7 +246,9 @@ impl MsgHdr {
         if self.controllen > OPTMEM_MAX {
             return Err(KernelError::NoBufferSpace);
         }
-        let mut v = alloc::vec![0u8; self.controllen];
+        // Linux ____sys_sendmsg: sock_kmalloc, ENOBUFS
+        let mut v = crate::util::kmem::try_vec(self.controllen, 0u8)
+            .map_err(|_| KernelError::NoBufferSpace)?;
         copy_from_user(&mut v, self.control.addr(), self.controllen)?;
         Ok(v)
     }
@@ -283,7 +280,7 @@ pub fn addr_in(addr: UserPtr<u8>, len: u64) -> Result<Option<Vec<u8>>, KernelErr
     if len > SOCKADDR_MAX as u64 {
         return Err(KernelError::InvalidArgument);
     }
-    let mut v = alloc::vec![0u8; len as usize];
+    let mut v = crate::util::kmem::try_vec(len as usize, 0u8)?;
     copy_from_user(&mut v, addr.addr(), len as usize)?;
     Ok(Some(v))
 }
@@ -331,11 +328,6 @@ impl<'a> Src<'a> {
             Src::User(v) => v.total,
             Src::Iter { total, .. } => *total,
         }
-    }
-
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Copy in the first `n` bytes
@@ -403,11 +395,6 @@ impl<'a> Dst<'a> {
             Dst::User(v) => v.total,
             Dst::Iter { total, .. } => *total,
         }
-    }
-
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Copy `data` out at offset `off` (for an iterator, `off` is the

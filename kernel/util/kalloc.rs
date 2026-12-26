@@ -1,10 +1,13 @@
 //! Fallible `Box` and `Arc` construction (Rust-for-Linux
 //! `KBox::new(x, flags)?`, `Arc::new(x, flags)?`).
 //!
-//! The global allocator cannot fail gracefully: an allocation it cannot
-//! meet panics. Linux returns ENOMEM from every object allocation a
-//! syscall makes, so kernel objects are built through these instead of
-//! `Box::new`/`Arc::new` (clippy's `disallowed_methods` enforces it):
+//! The global allocator cannot fail gracefully: a null block panics,
+//! so the heap does not return one to a caller that may sleep
+//! (`Gfp::NOFAIL`, `mm::alloc::heap`). Linux returns ENOMEM from every
+//! object allocation a syscall makes, so kernel objects are built
+//! through these instead of `Box::new`/`Arc::new` (clippy's
+//! `disallowed_methods` enforces it); their allocations are made in a
+//! [`may_fail`] scope and can fail:
 //!
 //! - [`try_box`] allocates fallibly, then hands the block to `Box`.
 //! - `*_nofail` are the explicit infallible forms, for boot-time setup
@@ -16,7 +19,7 @@
 //!   then makes is served from it (`take_reserved`, called by the
 //!   heap). The block's layout is std's `ArcInner<T>`: `#[repr(C)]`
 //!   strong and weak counts, then `T`. Should that ever change, the
-//!   block is left over and debug builds panic (`boot_selftest` checks
+//!   block is left over and debug builds panic ([`selftest`] checks
 //!   several layouts at boot).
 //!
 //! Interrupt handlers never take the reserve, and preemption is off
@@ -73,7 +76,7 @@ const NAMED: u64 = 1 << 63;
 /// where the GFP fails.
 pub fn with_gfp<R>(gfp: Gfp, f: impl FnOnce() -> R) -> R {
     use crate::arch::{CurrentArch, PerCpuOps};
-    if gfp.has(Gfp::RECLAIM) || cfg!(test) || crate::cpu::try_this_id().is_none() {
+    if gfp.contains(Gfp::RECLAIM) || cfg!(test) || crate::cpu::try_this_id().is_none() {
         return f();
     }
     crate::arch::preempt_disable();
@@ -82,7 +85,7 @@ pub fn with_gfp<R>(gfp: Gfp, f: impl FnOnce() -> R) -> R {
     // This CPU's word alone, and an interrupt nesting a scope restores
     // it: a load and a store (Linux: the GFP is an argument)
     let old = cx.load(Relaxed);
-    cx.store(NAMED | depth << 32 | u64::from(gfp.0), Relaxed);
+    cx.store(NAMED | depth << 32 | u64::from(gfp.bits()), Relaxed);
     let r = f();
     cx.store(old, Relaxed);
     crate::arch::preempt_enable();
@@ -97,7 +100,37 @@ pub fn named_gfp() -> Option<Gfp> {
     if cx & NAMED == 0 || (cx >> 32) & 0x7fff_ffff != depth {
         return None;
     }
-    Some(Gfp(cx as u32))
+    Some(Gfp::from_bits_truncate(cx as u32))
+}
+
+/// Run `f`, whose heap allocations have an error path: they fail when
+/// memory cannot be had, where any other allocation that may sleep
+/// waits until it can (`Gfp::NOFAIL`: `Box::new`, a `Vec` growing, all
+/// that would panic on a null block). What Linux says in each call's
+/// GFP (no __GFP_NOFAIL) is this task's for the scope
+/// (`pf::KMALLOC_MAYFAIL`); an interrupt handler's allocations cannot
+/// wait in any case. `f` is the allocating call alone.
+pub fn may_fail<R>(f: impl FnOnce() -> R) -> R {
+    use crate::arch::{CurrentArch, PerCpuOps};
+    if cfg!(test) || crate::cpu::try_this_id().is_none() || CurrentArch::interrupt_depth() > 0 {
+        return f();
+    }
+    crate::mm::memalloc_scope(crate::task::pf::KMALLOC_MAYFAIL, f)
+}
+
+/// This heap allocation is one of a [`may_fail`] scope
+pub fn in_may_fail() -> bool {
+    use crate::arch::{CurrentArch, PerCpuOps};
+    crate::cpu::try_this_id().is_some()
+        && CurrentArch::interrupt_depth() == 0
+        && crate::task::current::current().has_flag(crate::task::pf::KMALLOC_MAYFAIL)
+}
+
+/// A block of `layout` (not of size 0) from the heap, or null: the
+/// allocation of the `try_*` forms
+fn try_alloc(layout: Layout) -> *mut u8 {
+    // SAFETY: a nonzero size (the callers check)
+    may_fail(|| unsafe { alloc::alloc::alloc(layout) })
 }
 
 /// [`try_box`] with `gfp` named (Rust-for-Linux `KBox::new(v, gfp)`)
@@ -126,12 +159,13 @@ pub fn try_box<T>(v: T) -> Result<Box<T>, KernelError> {
     }
     let layout = Layout::new::<T>();
     if layout.size() == 0 {
-        // No allocation to fail
-        #[expect(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a zero-sized type: no allocation to fail"
+        )]
         return Ok(Box::new(v));
     }
-    // SAFETY: a nonzero size
-    let p = unsafe { alloc::alloc::alloc(layout) }.cast::<T>();
+    let p = try_alloc(layout).cast::<T>();
     if p.is_null() {
         return Err(KernelError::OutOfMemory);
     }
@@ -152,8 +186,7 @@ pub fn try_box_uninit<T>() -> Result<Box<core::mem::MaybeUninit<T>>, KernelError
         // No allocation to fail
         return Ok(Box::new_uninit());
     }
-    // SAFETY: a nonzero size
-    let p = unsafe { alloc::alloc::alloc(layout) }.cast::<core::mem::MaybeUninit<T>>();
+    let p = try_alloc(layout).cast::<core::mem::MaybeUninit<T>>();
     if p.is_null() {
         return Err(KernelError::OutOfMemory);
     }
@@ -164,7 +197,10 @@ pub fn try_box_uninit<T>() -> Result<Box<core::mem::MaybeUninit<T>>, KernelError
 
 /// `Arc::new(v)`, or ENOMEM
 pub fn try_arc<T>(v: T) -> Result<Arc<T>, KernelError> {
-    #[expect(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "served from the block reserved for it"
+    )]
     reserved(arc_layout::<T>(), || Arc::new(v))
 }
 
@@ -246,30 +282,35 @@ pub fn try_arc_str(s: &str) -> Result<Arc<str>, KernelError> {
 
 /// `Arc::new_cyclic(f)`, or ENOMEM (before `f` runs)
 pub fn try_arc_cyclic<T>(f: impl FnOnce(&Weak<T>) -> T) -> Result<Arc<T>, KernelError> {
-    #[expect(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "served from the block reserved for it"
+    )]
     reserved(arc_layout::<T>(), || Arc::new_cyclic(f))
 }
 
 /// `Box::new` where a failure cannot be reported: boot-time setup, or a
-/// path Linux cannot fail either (`__GFP_NOFAIL`). Panics on failure; the
+/// path Linux cannot fail either (`__GFP_NOFAIL`). The heap waits for
+/// the memory (`Gfp::NOFAIL`) and returns null, a panic, only to a
+/// caller that cannot wait (atomic context, reclaim itself); the
 /// `_nofail` calls list the kernel's infallible allocations.
 #[track_caller]
 pub fn box_nofail<T>(v: T) -> Box<T> {
-    #[expect(clippy::disallowed_methods)]
+    #[expect(clippy::disallowed_methods, reason = "the named infallible form")]
     Box::new(v)
 }
 
 /// `Arc::new`, infallible: see [`box_nofail`]
 #[track_caller]
 pub fn arc_nofail<T>(v: T) -> Arc<T> {
-    #[expect(clippy::disallowed_methods)]
+    #[expect(clippy::disallowed_methods, reason = "the named infallible form")]
     Arc::new(v)
 }
 
 /// `Arc::new_cyclic`, infallible: see [`box_nofail`]
 #[track_caller]
 pub fn arc_cyclic_nofail<T>(f: impl FnOnce(&Weak<T>) -> T) -> Arc<T> {
-    #[expect(clippy::disallowed_methods)]
+    #[expect(clippy::disallowed_methods, reason = "the named infallible form")]
     Arc::new_cyclic(f)
 }
 
@@ -284,8 +325,8 @@ fn reserved<R>(layout: Layout, make: impl FnOnce() -> R) -> Result<R, KernelErro
     if cfg!(test) || crate::cpu::try_this_id().is_none() {
         return Ok(make());
     }
-    // SAFETY: ArcInner layouts are never zero-sized (the counts)
-    let p = unsafe { alloc::alloc::alloc(layout) };
+    // ArcInner layouts are never zero-sized (the counts)
+    let p = try_alloc(layout);
     if p.is_null() {
         return Err(KernelError::OutOfMemory);
     }

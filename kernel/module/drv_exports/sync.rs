@@ -22,10 +22,9 @@ use crate::util::kalloc::{try_arc, try_box};
 
 use super::super::drv_abi::*;
 use super::{DropCtx, str_from_raw};
+use crate::module::out_bytes;
 
-// ============================================================================
-// 2. Sync, wait queues, completions, workqueues, timers, time, creds, alloc, IDA
-// ============================================================================
+// Sync, wait queues, completions, workqueues, timers, time, creds, alloc, IDA
 
 /// Allocate a sleeping kernel mutex (`sync::Mutex<()>`).
 /// `class_key` is a per-site lockdep class key hashed by the calling module.
@@ -986,8 +985,9 @@ pub unsafe extern "C" fn hk_copy_from_user(dst: *mut u8, user_src: u64, len: usi
     if dst.is_null() {
         return KernelError::InvalidArgument.to_errno_neg();
     }
-    // SAFETY: caller contract.
-    let out = unsafe { core::slice::from_raw_parts_mut(dst, len) };
+    // SAFETY: writable for `len` bytes and the caller's alone (its
+    // contract)
+    let out = unsafe { out_bytes(dst, len) };
     match crate::uaccess::copy_from_user(out, user_src, len) {
         Ok(_) => 0,
         Err(e) => KernelError::from(e).to_errno_neg(),

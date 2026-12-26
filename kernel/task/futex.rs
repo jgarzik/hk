@@ -52,11 +52,7 @@ use crate::uaccess::{UserPtr, get_user};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::list::{CursorMut, Link, List};
 
-// Architecture-specific uaccess implementation
-
-// =============================================================================
 // Futex Operation Constants (Linux ABI compatible)
-// =============================================================================
 
 /// Futex operation codes and flags (matches Linux uapi/linux/futex.h)
 pub mod futex_op {
@@ -95,9 +91,7 @@ pub mod futex_op {
 /// Limit on robust list entries to prevent DoS
 const ROBUST_LIST_LIMIT: usize = 2048;
 
-// =============================================================================
 // Futex Key
-// =============================================================================
 
 /// What a futex key names (Linux futex_key's union and offset flags)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -155,9 +149,7 @@ impl KeySeq {
     }
 }
 
-// =============================================================================
 // Futex Queue Entry
-// =============================================================================
 
 /// A task waiting on a futex (Linux futex_q), pinned on the waiter's
 /// stack and linked into its key's hash bucket
@@ -279,9 +271,7 @@ fn wake_mark_current(b: &FutexHashBucket, cur: &mut CursorMut<'_, QAdapter>, wq:
     wq.add_safe(t);
 }
 
-// =============================================================================
 // Futex Hash Bucket
-// =============================================================================
 
 /// Hash bucket containing futex waiters (Linux futex_hash_bucket)
 ///
@@ -321,9 +311,7 @@ impl FutexHashBucket {
     }
 }
 
-// =============================================================================
 // Futex Hash Table
-// =============================================================================
 
 /// Number of buckets in the futex hash table
 const FUTEX_HASH_SIZE: usize = 256;
@@ -349,9 +337,7 @@ fn futex_bucket(key: &FutexKey) -> &'static FutexHashBucket {
     &FUTEX_HASH_TABLE[futex_hash(key)]
 }
 
-// =============================================================================
 // Robust Futex Support - lock-free atomic Task.robust_list
-// =============================================================================
 
 /// Robust list head structure (matches Linux ABI)
 #[repr(C)]
@@ -376,9 +362,7 @@ impl RobustListHead {
     pub const SIZE: usize = core::mem::size_of::<Self>();
 }
 
-// =============================================================================
 // User Memory Access Helpers
-// =============================================================================
 
 /// Read a u32 from user memory
 ///
@@ -443,9 +427,7 @@ fn read_user_timeout(
         .transpose()
 }
 
-// =============================================================================
 // Core Futex Operations
-// =============================================================================
 
 /// The futex key of `uaddr` in the current address space (Linux
 /// get_futex_key): a private futex is (mm, address); a shared one is
@@ -490,22 +472,11 @@ fn object_key(vma: &crate::mm::vma::Vma, uaddr: u64) -> Option<FutexKey> {
 
 /// Wait on a futex
 ///
-/// Blocks the current task until woken or the timeout expires.
-/// Returns immediately with -EAGAIN if the value at uaddr doesn't match expected.
-/// A waiter requeued to another futex keeps sleeping there.
-///
-/// # Arguments
-/// * `uaddr` - User address of the futex (must be 4-byte aligned)
-/// * `expected` - Expected value at uaddr
-/// * `timeout_ns` - Optional timeout in nanoseconds
-/// * `bitset` - Bitset for selective wake (must be non-zero)
-/// * `is_private` - True if FUTEX_PRIVATE_FLAG is set
-///
-/// # Returns
-/// * 0 on successful wake
-/// * -EAGAIN if value at uaddr != expected
-/// * ETIMEDOUT if timeout expired
-/// * -EINVAL if bitset is 0 or address is invalid
+/// Blocks the current task until woken or until `deadline_ns` (on
+/// CLOCK_REALTIME if `realtime`, else CLOCK_MONOTONIC) passes:
+/// ETIMEDOUT. EAGAIN at once if the word at `uaddr` (4-byte aligned) is
+/// not `expected`; EINVAL for a zero `bitset` or a bad address. A waiter
+/// requeued to another futex keeps sleeping there.
 pub fn futex_wait(
     uaddr: u64,
     expected: u32,
@@ -581,23 +552,11 @@ fn queue_if(
     r
 }
 
-/// Wake waiters on a futex
-///
-/// Wakes up to num_wake tasks waiting on the futex at uaddr.
-///
-/// # Arguments
-/// * `uaddr` - User address of the futex
-/// * `num_wake` - Maximum number of waiters to wake
-/// * `bitset` - Bitset for selective wake (must be non-zero)
-/// * `is_private` - True if FUTEX_PRIVATE_FLAG is set
-///
-/// # Returns
-/// Number of waiters woken (non-negative), or -EINVAL if bitset is 0
+/// Wake tasks waiting on the futex at `uaddr` whose bitset shares a bit
+/// with `bitset` (zero: EINVAL), until `num_wake` are woken: at least
+/// one, whatever the count (Linux futex_wake counts after each wake).
+/// Returns how many were woken.
 pub fn futex_wake(uaddr: u64, num_wake: i32, bitset: u32, is_private: bool) -> KernelResult<i32> {
-    if num_wake <= 0 {
-        return Ok(0);
-    }
-
     if bitset == 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -618,12 +577,13 @@ pub fn futex_wake(uaddr: u64, num_wake: i32, bitset: u32, is_private: bool) -> K
     {
         let mut list = bucket.waiters.lock();
         let mut cur = list.cursor_front_mut();
-        while let Some(q) = cur.current()
-            && woken < num_wake
-        {
+        while let Some(q) = cur.current() {
             if q.key() == key && q.bitset & bitset != 0 {
                 wake_mark_current(bucket, &mut cur, &mut to_wake);
                 woken += 1;
+                if woken >= num_wake {
+                    break;
+                }
             } else {
                 cur.move_next();
             }
@@ -640,17 +600,8 @@ pub fn futex_wake(uaddr: u64, num_wake: i32, bitset: u32, is_private: bool) -> K
 ///
 /// Wakes up to nr_wake waiters on uaddr, then moves up to nr_requeue
 /// waiters from uaddr to uaddr2 (they keep sleeping, now on uaddr2).
-///
-/// # Arguments
-/// * `uaddr` - Source futex address
-/// * `uaddr2` - Destination futex address
-/// * `nr_wake` - Number of waiters to wake
-/// * `nr_requeue` - Number of waiters to requeue
-/// * `cmpval` - Optional comparison value (for CMP_REQUEUE)
-/// * `is_private` - True if FUTEX_PRIVATE_FLAG is set
-///
-/// # Returns
-/// Total number of waiters woken + requeued, or negative error
+/// With `cmpval` (FUTEX_CMP_REQUEUE) the word at uaddr must hold it.
+/// Returns the number woken plus the number requeued.
 pub fn futex_requeue(
     uaddr: u64,
     uaddr2: u64,
@@ -780,18 +731,10 @@ impl Requeue {
     }
 }
 
-// =============================================================================
 // Robust Futex Syscalls
-// =============================================================================
 
-/// Set the robust list head for the current task
-///
-/// # Arguments
-/// * `head` - User address of robust_list_head structure
-/// * `len` - Size of the structure (must match expected size)
-///
-/// # Returns
-/// 0 on success, -EINVAL if len doesn't match
+/// Set the robust list head for the current task; EINVAL unless `len`
+/// is the size of struct robust_list_head
 pub fn sys_set_robust_list(head: UserPtr<RobustListHead>, len: u64) -> KernelResult<()> {
     if len as usize != RobustListHead::SIZE {
         return Err(KernelError::InvalidArgument);
@@ -801,22 +744,16 @@ pub fn sys_set_robust_list(head: UserPtr<RobustListHead>, len: u64) -> KernelRes
     Ok(())
 }
 
-/// Get the robust list head for a task
-///
-/// # Arguments
-/// * `pid` - Process ID (0 for current task)
-/// * `head_ptr` - User address to store the robust list head pointer
-/// * `len_ptr` - User address to store the length
-///
-/// # Returns
-/// 0 on success, -ESRCH if task not found, -EFAULT on bad address
+/// Get the robust list head of the calling task (`pid` 0 or its own
+/// number; another task's is ESRCH: BUGS.md, futex gaps) and the
+/// structure's size, stored through `head_ptr` and `len_ptr`
 pub fn sys_get_robust_list(
     pid: i32,
     head_ptr: UserPtr<u64>,
     len_ptr: UserPtr<u64>,
 ) -> KernelResult<()> {
     let me = crate::task::current::current();
-    // Only the caller itself for now: pid 0 or its own number
+    // Only the caller itself: pid 0 or its own number
     if pid != 0 && pid as Tid != u64::from(crate::task::pid::vnr(me.tid())) {
         return Err(KernelError::NoProcess);
     }
@@ -832,14 +769,8 @@ pub fn sys_get_robust_list(
     Ok(())
 }
 
-/// Walk and cleanup robust futex list on task exit
-///
-/// Called during task exit to:
-/// 1. Walk the user-space robust list
-/// 2. For each held futex, set FUTEX_OWNER_DIED and wake one waiter
-///
-/// # Arguments
-/// * `me` - The exiting task
+/// Walk the exiting task `me`'s robust list in user memory: each futex
+/// it still holds is marked FUTEX_OWNER_DIED and one waiter woken
 pub fn exit_robust_list(me: &crate::task::Task) {
     let tid = me.tid();
     // Atomically get and clear the robust list for this task
@@ -927,25 +858,16 @@ fn handle_futex_death(entry: u64, futex_offset: i64, tid: Tid, pi: bool, pending
     }
 }
 
-// =============================================================================
 // Syscall Entry Point
-// =============================================================================
 
 /// Linux futex syscall entry point
 ///
-/// # Arguments
-/// * `uaddr` - User address of the futex
-/// * `futex_op` - Operation code with optional flags
-/// * `val` - Value (meaning depends on operation)
-/// * `timeout_or_val2` - Timeout pointer or second value (for requeue)
-/// * `uaddr2` - Second futex address (for requeue operations)
-/// * `val3` - Third value (typically bitset)
-///
-/// # Returns
-/// Result depends on operation:
-/// - FUTEX_WAIT: 0 on wake, negative error code
-/// - FUTEX_WAKE: number of waiters woken
-/// - FUTEX_REQUEUE: number of waiters woken + requeued
+/// `futex_op` is the operation with its flags; `val`, `timeout_or_val2`
+/// (a timeout pointer, or a second count for the requeue operations),
+/// `uaddr2` and `val3` (a bitset or a compare value) mean what the
+/// operation says. FUTEX_WAIT returns 0 when woken, FUTEX_WAKE the
+/// number of waiters woken, FUTEX_REQUEUE the number woken plus
+/// requeued.
 pub fn sys_futex(
     uaddr: UserPtr<u32>,
     futex_op: u32,
@@ -962,11 +884,21 @@ pub fn sys_futex(
     let (uaddr, uaddr2) = (uaddr.addr(), uaddr2.addr());
     // A timeout pointer for the waits, a count for the requeues
     let timeout = UserPtr::<LinuxTimespec>::new(timeout_or_val2);
+    // A wait's timeout is read first (Linux sys_futex): relative and on
+    // CLOCK_MONOTONIC for FUTEX_WAIT, absolute for FUTEX_WAIT_BITSET
+    let deadline = match op {
+        FUTEX_WAIT => read_user_timeout(timeout, false, false)?,
+        FUTEX_WAIT_BITSET => read_user_timeout(timeout, true, use_realtime)?,
+        _ => None,
+    };
+    // Only an absolute wait takes a clock (Linux do_futex; the PI
+    // commands that do are not implemented)
+    if use_realtime && op != FUTEX_WAIT_BITSET {
+        return Err(KernelError::NotImplemented);
+    }
 
     match op {
         FUTEX_WAIT => {
-            // Relative timeout, always on CLOCK_MONOTONIC
-            let deadline = read_user_timeout(timeout, false, false)?;
             futex_wait(
                 uaddr,
                 val,
@@ -984,8 +916,6 @@ pub fn sys_futex(
             if val3 == 0 {
                 return Err(KernelError::InvalidArgument);
             }
-            // Absolute timeout on CLOCK_MONOTONIC (or REALTIME if flagged)
-            let deadline = read_user_timeout(timeout, true, use_realtime)?;
             futex_wait(uaddr, val, deadline, use_realtime, val3, is_private)?;
             Ok(0)
         }
@@ -1018,9 +948,7 @@ pub fn sys_futex(
     }
 }
 
-// =============================================================================
 // Futex Waitv (Linux 5.16+)
-// =============================================================================
 
 /// Maximum number of futexes in a single futex_waitv call
 const FUTEX_WAITV_MAX: usize = 128;
@@ -1069,22 +997,11 @@ struct FutexWaitvEntry {
 
 /// Linux futex_waitv syscall entry point
 ///
-/// Wait on multiple futexes simultaneously. Returns when any futex is woken,
-/// the timeout expires, or a signal is received.
-///
-/// # Arguments
-/// * `waiters_ptr` - Pointer to array of struct futex_waitv
-/// * `nr_futexes` - Number of futexes in array (1-128)
-/// * `flags` - Syscall flags (must be 0)
-/// * `timeout_ptr` - Optional pointer to struct timespec (absolute timeout)
-/// * `clockid` - Clock for timeout (CLOCK_MONOTONIC or CLOCK_REALTIME)
-///
-/// # Returns
-/// * >= 0: Index of woken futex (hint - others may also be woken)
-/// * -EINVAL: Invalid arguments
-/// * -EFAULT: Bad memory access
-/// * ETIMEDOUT: Timeout expired
-/// * -EAGAIN/-EWOULDBLOCK: Value mismatch at setup
+/// Wait on 1 to 128 futexes at once (`flags` must be 0) until one is
+/// woken, the absolute timeout on `clockid` (CLOCK_MONOTONIC or
+/// CLOCK_REALTIME) passes (ETIMEDOUT), or a signal arrives. Returns the
+/// index of a woken futex (a hint: others may have been woken too);
+/// EAGAIN if a word did not hold its expected value at setup.
 pub fn sys_futex_waitv(
     waiters: UserPtr<UserFutexWaitv>,
     nr_futexes: u32,
@@ -1107,15 +1024,15 @@ pub fn sys_futex_waitv(
         return Err(KernelError::InvalidArgument);
     }
 
-    // Validate clockid
+    // The clock is read only with a timeout (Linux sys_futex_waitv:
+    // futex2_setup_timeout); the timeout is absolute
     const CLOCK_REALTIME: i32 = 0;
     const CLOCK_MONOTONIC: i32 = 1;
-    if clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC {
+    let timed = !timeout_ptr.is_null();
+    if timed && clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC {
         return Err(KernelError::InvalidArgument);
     }
-    let use_realtime = clockid == CLOCK_REALTIME;
-
-    // Parse timeout (absolute time)
+    let use_realtime = timed && clockid == CLOCK_REALTIME;
     let timeout_ns = read_user_timeout(timeout_ptr, true, use_realtime)?;
 
     // Copy and validate waiters from userspace

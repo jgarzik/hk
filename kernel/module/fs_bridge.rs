@@ -50,7 +50,7 @@ fn ts_to_hk(ts: Timespec) -> HkTimespec {
     }
 }
 
-fn hk_to_ts(ts: HkTimespec) -> Timespec {
+pub(crate) fn hk_ts_from(ts: HkTimespec) -> Timespec {
     Timespec {
         sec: ts.sec,
         nsec: ts.nsec.clamp(0, 999_999_999) as u32,
@@ -513,9 +513,7 @@ fn mod_get_block_bmap_trampoline(
     fs.call_get_block(inode, iblock, bh, create)
 }
 
-// ============================================================================
 // Aops (page cache via buffer heads & mpage)
-// ============================================================================
 
 struct ModAops;
 
@@ -629,9 +627,7 @@ impl Aops for ModAops {
     }
 }
 
-// ============================================================================
 // ExportOps
-// ============================================================================
 
 struct ModExportOps;
 
@@ -691,9 +687,7 @@ impl ExportOps for ModExportOps {
     }
 }
 
-// ============================================================================
 // SuperOps
-// ============================================================================
 
 struct ModSuperOps {
     has_export: bool,
@@ -819,9 +813,7 @@ impl SuperOps for ModSuperOps {
     }
 }
 
-// ============================================================================
 // InodeOps
-// ============================================================================
 
 struct ModInodeOps {
     maps_cache: bool,
@@ -916,7 +908,7 @@ impl InodeOps for ModInodeOps {
             name.as_ptr(),
             name.len(),
             mode.raw(),
-            rdev.to_user(),
+            u64::from(rdev.to_user()),
             &raw mut err,
         );
         if ptr.is_null() {
@@ -1189,9 +1181,7 @@ impl InodeOps for ModInodeOps {
     }
 }
 
-// ============================================================================
 // FileOps
-// ============================================================================
 
 struct ModFileOps;
 
@@ -1323,9 +1313,7 @@ impl FileOps for ModFileOps {
     }
 }
 
-// ============================================================================
 // Registration & mount trampoline
-// ============================================================================
 
 fn mod_fs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
     // Acquire the module reference while holding `MOD_FS_LIST.lock()` so a
@@ -1461,8 +1449,4 @@ pub(crate) unsafe fn unregister_mod_fs(handle: *mut ModFsReg) -> Result<(), Kern
     drop(removed);
     drop(reg);
     res
-}
-
-pub(crate) fn hk_ts_from(ts: HkTimespec) -> Timespec {
-    hk_to_ts(ts)
 }

@@ -472,7 +472,7 @@ fn handle_exception(uframe: &UserFrame, vector: u64) {
         ::core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
     }
 
-    // Page faults: demand paging, copy-on-write, swap-in (mm/fault.rs)
+    // Page faults: demand paging, copy-on-write, swap-in (mm/vma/fault.rs)
     if vector == 14 {
         // CR2 is read: interrupts back on if the faulting context had
         // them (Linux do_user_addr_fault), so a fault that sleeps (the
@@ -710,9 +710,10 @@ pub fn backtrace(sp: u64, mut fp: u64) {
                 _ => break,
             }
         }
+        let rec = crate::util::addr::kstack::<[u64; 2]>(fp);
         // SAFETY: a frame record within a kernel stack (checked above),
         // mapped memory; the panic path's best effort
-        let (prev, ret) = unsafe { (*(fp as *const u64), *((fp + 8) as *const u64)) };
+        let [prev, ret] = unsafe { rec.read() };
         if ret == 0 {
             break;
         }
@@ -744,7 +745,7 @@ fn irq_stack_next(stack: &core::ops::Range<u64>) -> Option<core::ops::Range<u64>
         return None;
     }
     // SAFETY: the top word of this CPU's IRQ stack, mapped for good
-    let sp = unsafe { *((top - 8) as *const u64) };
+    let sp = unsafe { crate::util::addr::kstack::<u64>(top - 8).read() };
     Some(stack_of(sp))
 }
 
@@ -876,9 +877,6 @@ fn handle_lapic_timer() {
 
     super::percpu::irq_depth_enter();
 
-    // This CPU's tick count: its only writer (a plain add; others read)
-    percpu.common.inc_ticks();
-
     // Update global timekeeper (only on CPU 0 to avoid contention)
     if percpu.id() == 0 {
         crate::time::TIMEKEEPER.update(super::tsc::read_tsc);
@@ -897,19 +895,12 @@ fn handle_lapic_timer() {
 fn handle_irq(irq: u64) {
     let irq = irq as u8;
 
-    match irq {
-        0 => {
-            // Timer interrupt (PIT): the LAPIC timer drives the tick
-        }
-        _ => {
-            // Dispatch to registered handlers, in interrupt context
-            // (`in_irq`: the interrupt depth the heap and lockdep read;
-            // arm64's irq_body raises it for every interrupt)
-            in_irq(|| {
-                crate::irq::handle_irq(u32::from(irq));
-            });
-        }
-    }
+    // Dispatch to registered handlers, in interrupt context (`in_irq`:
+    // the interrupt depth the heap and lockdep read; arm64's irq_body
+    // raises it for every interrupt)
+    in_irq(|| {
+        crate::irq::handle_irq(u32::from(irq));
+    });
 
     // Send End of Interrupt
     pic::send_eoi(irq);

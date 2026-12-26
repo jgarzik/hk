@@ -66,11 +66,11 @@ impl ArchPerCpu {
     }
 
     /// Initialize the `ArchPerCpu` structure
-    pub fn init(&self, cpu_id: u32, apic_id: u32, is_bsp: bool) {
+    pub fn init(&self, cpu_id: u32, apic_id: u32) {
         set_tsc_aux(cpu_id);
         self.self_ptr.store(self.as_ptr(), Ordering::Relaxed);
         self.apic_id.store(apic_id, Ordering::Relaxed);
-        self.common.init(cpu_id, is_bsp);
+        self.common.init(cpu_id);
         // Don't set is_online yet - that happens after full init
     }
 
@@ -144,12 +144,13 @@ pub fn try_current_cpu() -> Option<&'static ArchPerCpu> {
 /// Initialize per-CPU data for the BSP (CPU 0)
 ///
 /// This must be called early in boot, before any per-CPU access.
-pub fn init_bsp(apic_id: u8) {
+pub fn init_bsp(apic_id: u32) {
     let percpu = get_percpu(0);
-    percpu.init(0, u32::from(apic_id), true);
+    percpu.init(0, apic_id);
 
     // Set GS base to point to our per-CPU data; no user GS base yet
-    set_gs_base(percpu.as_ptr() as u64);
+    // SAFETY: CPU 0's block in the static per-CPU array
+    unsafe { set_gs_base(percpu.as_ptr() as u64) };
     write_user_gsbase(0);
     crate::task::current::PERCPU_UP.store(true, Ordering::Release);
 
@@ -163,16 +164,18 @@ pub fn init_bsp(apic_id: u8) {
 ///
 /// Called by the AP after it has set up its GDT and stack.
 /// Returns the CPU ID assigned to this AP.
-pub fn init_ap(apic_id: u8) -> u32 {
+pub fn init_ap(apic_id: u32) -> u32 {
     // Atomically claim the next CPU ID
     let cpu_id = CPU_COUNT.fetch_add(1, Ordering::SeqCst);
     assert!((cpu_id as usize) < MAX_CPUS, "Too many CPUs");
 
     let percpu = get_percpu(cpu_id);
-    percpu.init(cpu_id, u32::from(apic_id), false);
+    percpu.init(cpu_id, apic_id);
 
     // Set GS base to point to our per-CPU data; no user GS base yet
-    set_gs_base(percpu.as_ptr() as u64);
+    // SAFETY: this CPU's block (the id claimed above) in the static
+    // per-CPU array
+    unsafe { set_gs_base(percpu.as_ptr() as u64) };
     write_user_gsbase(0);
 
     // Mark as online
@@ -215,7 +218,11 @@ fn wrmsr(msr: u32, v: u64) {
 use super::msr::rdmsr;
 
 /// Set the GS base register (this CPU's per-CPU pointer)
-pub fn set_gs_base(addr: u64) {
+///
+/// # Safety
+/// `addr` is this CPU's `ArchPerCpu`, which is never freed: every
+/// per-CPU access of the kernel goes through it from here on.
+unsafe fn set_gs_base(addr: u64) {
     wrmsr(MSR_GS_BASE, addr);
 }
 
@@ -249,9 +256,7 @@ pub fn load_user_gs_null() {
     }
 }
 
-// ============================================================================
 // User Thread-Local Storage (FS base register)
-// ============================================================================
 
 /// MSR address for FS base register (user TLS on x86_64)
 pub const MSR_FS_BASE: u32 = 0xC0000100;
@@ -272,9 +277,7 @@ pub fn read_fs_base() -> u64 {
     rdmsr(MSR_FS_BASE)
 }
 
-// ============================================================================
 // arch_prctl operation codes
-// ============================================================================
 
 /// arch_prctl: Set GS base address
 pub const ARCH_SET_GS: i32 = 0x1001;
@@ -289,9 +292,7 @@ pub const ARCH_GET_CPUID: i32 = 0x1011;
 /// arch_prctl: Enable (1) or disable/fault (0) the CPUID instruction
 pub const ARCH_SET_CPUID: i32 = 0x1012;
 
-// ============================================================================
 // Preemption & IRQ depth control
-// ============================================================================
 
 /// Add `$v` (wrapping) to this CPU's u32 field `common.$f` of its `ArchPerCpu`
 /// in one unlocked instruction on the GS base (Linux `raw_cpu_add_4`:
@@ -364,9 +365,7 @@ pub fn irq_regs_exit(old: bool) {
     }
 }
 
-// ============================================================================
 // PerCpuOps trait implementation
-// ============================================================================
 
 impl PerCpuOps for X86_64Arch {
     #[inline]

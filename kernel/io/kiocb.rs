@@ -19,9 +19,7 @@ use crate::mm::vma::gup::PinnedPages;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
-// =============================================================================
 // User Buffer / IoVec Import
-// =============================================================================
 
 /// Import a single user buffer `[addr, addr + len)` as a 1-element `Vec<IoVec>`
 /// (Linux `import_ubuf`).
@@ -47,9 +45,7 @@ pub fn import(addr: u64, len_or_nr: u64, vectored: bool) -> KernelResult<Vec<IoV
     }
 }
 
-// =============================================================================
 // Page Pinning for Async / Direct I/O
-// =============================================================================
 
 /// Pin the user pages backing `segs` for a read from the file (`write == false`,
 /// pages marked dirty on unpin) or a write to the file (`write == true`)
@@ -70,9 +66,7 @@ pub fn pin(segs: &[IoVec], write: bool) -> KernelResult<PinnedPages> {
     }
 }
 
-// =============================================================================
 // RWF_* Flag Preparation
-// =============================================================================
 
 /// Validate raw user `RWF_*` flags (`EOPNOTSUPP` for unknown or unsupported
 /// bits, `EINVAL` for `RWF_APPEND | RWF_NOAPPEND`, `RWF_SYNC` implies
@@ -112,9 +106,7 @@ pub fn check_iopoll_flags(file: &File, mut flags: RwFlags, iopoll: bool) -> Kern
     Ok(flags)
 }
 
-// =============================================================================
 // Mode & File-Kind Checks
-// =============================================================================
 
 /// Verify `fmode` permits reading (`write == false`) or writing (`write == true`),
 /// returning `EBADF` otherwise.
@@ -151,31 +143,11 @@ pub fn is_positioned_file(file: &File) -> bool {
     })
 }
 
-/// Pure capability check for asynchronous `O_DIRECT` I/O on `(fmode, iocb_flags)`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pure FMode helper tested on host")
-)]
-#[inline]
-pub const fn fmode_can_async_dio(fmode: FMode, iocb_flags: RwFlags) -> bool {
-    iocb_flags.contains(RwFlags::DIRECT) && fmode.contains(FMode::CAN_ASYNC_DIO)
-}
-
 /// True if `file` can issue asynchronous `O_DIRECT` I/O (`O_DIRECT` set and
 /// `FMode::CAN_ASYNC_DIO`).
 #[inline]
 pub fn can_async_dio(file: &File) -> bool {
     file.iocb_flags().contains(RwFlags::DIRECT) && file.can_async_dio()
-}
-
-/// Pure capability check for polled I/O (`iopoll`) on `(fmode, iocb_flags)`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pure FMode helper tested on host")
-)]
-#[inline]
-pub const fn fmode_can_iopoll(fmode: FMode, iocb_flags: RwFlags) -> bool {
-    fmode_can_async_dio(fmode, iocb_flags) && fmode.contains(FMode::CAN_IOPOLL)
 }
 
 /// True if `file` supports polled I/O (`O_DIRECT`, `CAN_ASYNC_DIO`, and
@@ -185,9 +157,7 @@ pub fn can_iopoll(file: &File) -> bool {
     can_async_dio(file) && file.can_iopoll()
 }
 
-// =============================================================================
 // Error Mapping
-// =============================================================================
 
 /// Map kernel-internal signal restart codes (`ERESTARTSYS`, `ERESTARTNOINTR`,
 /// `ERESTARTNOHAND`, `ERESTART_RESTARTBLOCK`) to `EINTR`
@@ -205,10 +175,6 @@ pub const fn restart_to_eintr(err: KernelError) -> KernelError {
         other => other,
     }
 }
-
-// =============================================================================
-// Host Unit Tests
-// =============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -295,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn fmode_read_write_and_dio_iopoll_checks() {
+    fn fmode_read_write_checks() {
         assert_eq!(check_fmode(FMode::READ, false), Ok(()));
         assert_eq!(check_fmode(FMode::READ, true), Err(KernelError::BadFd));
         assert_eq!(check_fmode(FMode::WRITE, true), Ok(()));
@@ -304,18 +270,5 @@ mod tests {
         assert_eq!(check_fmode(FMode::READ | FMode::WRITE, true), Ok(()));
         assert_eq!(check_fmode(FMode::PATH, false), Err(KernelError::BadFd));
         assert_eq!(check_fmode(FMode::PATH, true), Err(KernelError::BadFd));
-
-        // Async DIO requires both O_DIRECT and FMode::CAN_ASYNC_DIO
-        assert!(!fmode_can_async_dio(FMode::CAN_ASYNC_DIO, RwFlags::empty()));
-        assert!(!fmode_can_async_dio(FMode::READ, RwFlags::DIRECT));
-        assert!(fmode_can_async_dio(FMode::CAN_ASYNC_DIO, RwFlags::DIRECT));
-
-        // IOPOLL requires async DIO + FMode::CAN_IOPOLL
-        assert!(!fmode_can_iopoll(FMode::CAN_ASYNC_DIO, RwFlags::DIRECT));
-        assert!(!fmode_can_iopoll(FMode::CAN_IOPOLL, RwFlags::DIRECT));
-        assert!(fmode_can_iopoll(
-            FMode::CAN_ASYNC_DIO | FMode::CAN_IOPOLL,
-            RwFlags::DIRECT
-        ));
     }
 }

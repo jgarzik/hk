@@ -5,8 +5,8 @@
 //! `UDP_TABLE` (`table`: hash by local port, `hash2` by `(addr, port)`, and
 //! `hash4` by 4-tuple for connected sockets), from bind/autobind until close
 //! (or disconnect of an autobound port). Dual-stack `AF_INET6` sockets with
-//! `IPV6_V6ONLY == 0` handle `::ffff:a.b.c.d` traffic natively on the same
-//! socket and receive queue (`UdpRxq`) with zero shadow sockets.
+//! `IPV6_V6ONLY == 0` handle `::ffff:a.b.c.d` traffic on the same socket
+//! and receive queue (`UdpRxq`).
 //!
 //! Binding follows Linux dual-stack `SO_REUSEADDR`/`SO_REUSEPORT` rules
 //! atomically under one port slot lock; ephemeral ports come from
@@ -43,17 +43,16 @@ pub fn init() {
 }
 
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::core::dev;
 use crate::net::core::features;
 use crate::net::core::sock_reuseport::{self, ReuseCb};
 use crate::net::csum::{csum as raw_csum, csum_view, finish, pseudo};
 use crate::net::dgram;
-use crate::net::errqueue::{EE_ORIGIN_ICMP, EE_ORIGIN_ICMP6, EE_ORIGIN_LOCAL, ExtErr};
+use crate::net::errqueue::{EE_ORIGIN_LOCAL, ExtErr};
 use crate::net::gso::{Gso, GsoType};
 use crate::net::inet::af_inet::{
     self, IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_UDP, Inet, RxInfo, SOL_IP, rt_tos2priority,
 };
-use crate::net::inet::ipv4::{self, IpParams, Ipv4Addr, TxOpt};
+use crate::net::inet::ipv4::{self, IpParams, Ipv4Addr, TxOpt, pmtu};
 use crate::net::inet::port::Flow;
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
@@ -241,7 +240,7 @@ pub(super) struct UdpOp {
     pub(super) lrpa_hash: u32,
 }
 
-/// A unified dual-stack UDP socket (`AF_INET` or `AF_INET6`).
+/// A UDP socket of either family (`AF_INET` or `AF_INET6`).
 pub struct UdpSock {
     sk: Sock,
     family: Family,
@@ -352,13 +351,15 @@ impl UdpSock {
         }
     }
 
-    /// Mirror `sport`, `dport`, and IPv4 `daddr` to `self.inet.addr` (separate
-    /// leaf, never nested with `self.addr` or any table slot) so `Inet::params_segs`
-    /// and `getsockopt(IP_PROTOCOL)` stay exact.
+    /// Mirror `UdpAddr` to `self.inet.addr` (separate leaf, never nested
+    /// with `self.addr` or any table slot) so `Inet::params_segs`,
+    /// `getsockopt(IP_PROTOCOL)` and sock_diag's bytecode stay exact.
     fn sync_inet_addr(&self, a: UdpAddr) {
         let mut ia = self.inet.addr.lock();
         ia.sport = a.sport;
         ia.dport = a.dport;
+        ia.addr_lock = a.addr_lock;
+        ia.port_lock = a.port_lock;
         ia.daddr = match a.daddr {
             IpAddr::V4(v4) => v4,
             IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
@@ -562,22 +563,11 @@ impl UdpSock {
             .map(|rt| rt.mtu.max(IPV6_MIN_MTU))
     }
 
-    /// Queue a local `EMSGSIZE` error on `Sock::errq` for IPv4 or dual-stack IPv6.
+    /// Queue a local `EMSGSIZE` error of an IPv4 send, an `AF_INET6`
+    /// socket's to a v4-mapped peer too: `IP_RECVERR` asks for it
+    /// (Linux ip_local_error; udpv6_sendmsg hands such a send to
+    /// udp_sendmsg)
     fn local_error4(&self, errno: KernelError, daddr: Ipv4Addr, dport: u16, mtu: u32) {
-        if self.family == Family::Inet6 && self.inet6().flag(ip6f::RECVERR) {
-            let ee = ExtErr {
-                errno: errno as u32,
-                origin: EE_ORIGIN_LOCAL,
-                info: mtu,
-                addr: IpAddr::V6(Ipv6Addr::from_ipv4_mapped(daddr)),
-                port: dport,
-                ..Default::default()
-            };
-            if let Some(skb) = crate::net::errqueue::err_skb(&[], ee) {
-                self.sk.queue_err(skb);
-            }
-            return;
-        }
         af_inet::ip_local_error(&self.sk, &self.inet, errno, daddr, dport, mtu);
     }
 
@@ -747,7 +737,10 @@ impl UdpSock {
     }
 
     /// Build and send one native IPv6 UDP datagram (or GSO skb when
-    /// `d.gso > 0 && data.len() > d.gso`; Linux `udp6_send_skb`).
+    /// `d.gso > 0 && data.len() > d.gso`; Linux `udp_v6_send_skb`). The
+    /// device's or neighbour's `ENOBUFS` is the sender's only with
+    /// `IPV6_RECVERR` ([`send_err`]); no memory for the datagram is
+    /// `ENOBUFS` (Linux sock_alloc_send_skb through ip6_make_skb).
     fn send_out6(
         &self,
         rt: &crate::net::inet6::route::Rt6Info,
@@ -757,6 +750,12 @@ impl UdpSock {
         tclass: u8,
     ) -> Result<(), KernelError> {
         let inet6 = self.inet6();
+        let mib = &self.sk.net.mib;
+        let nobufs = || {
+            mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
+            mib.udp6.inc(UDP_MIB_SNDBUFERRORS);
+            KernelError::NoBufferSpace
+        };
         let err_mtu = rt.mtu.max(IPV6_MIN_MTU);
         if let Err(e) = self.gso_ok6(d.gso, d.fragsize, data.len()) {
             if e == KernelError::MessageTooLong {
@@ -776,16 +775,15 @@ impl UdpSock {
         let gso = Gso::new(GsoType::UdpL4, d.gso, data.len());
         let paged = gso.is_gso() && rt.dev.features() & features::SG != 0;
         let lin = if paged { 0 } else { data.len() };
-        let mut skb =
-            SkBuff::alloc_tx(UDP_HLEN + lin, Gfp::KERNEL).ok_or(KernelError::OutOfMemory)?;
+        let mut skb = SkBuff::alloc_tx(UDP_HLEN + lin, Gfp::KERNEL).ok_or_else(nobufs)?;
         if !paged {
-            skb.put_slice(data).ok_or(KernelError::OutOfMemory)?;
+            skb.put_slice(data).ok_or_else(nobufs)?;
         } else if !current().task_frag.with(|f| skb.append_frags(f, data)) {
-            return Err(KernelError::OutOfMemory);
+            return Err(nobufs());
         }
         skb.gso = gso;
         let ulen = UDP_HLEN + data.len();
-        let h = skb.push(UDP_HLEN).ok_or(KernelError::OutOfMemory)?;
+        let h = skb.push(UDP_HLEN).ok_or_else(nobufs)?;
         h[0..2].copy_from_slice(&d.sport.to_be_bytes());
         h[2..4].copy_from_slice(&d.dport.to_be_bytes());
         h[4..6].copy_from_slice(&(ulen as u16).to_be_bytes());
@@ -797,7 +795,7 @@ impl UdpSock {
             skb.csum_partial(6);
         }
         if d.corked && !gso.is_gso() && !skb.checksum_help() {
-            return Err(KernelError::OutOfMemory);
+            return Err(nobufs());
         }
         (skb.mark, skb.priority) = (d.mark, d.priority);
 
@@ -856,8 +854,7 @@ impl UdpSock {
 
         match ipv6::ip6_output(&self.sk.net, rt, skb, NEXTHDR_UDP, hops, tclass, 0) {
             Ok(()) => {
-                self.sk.net.mib.udp6.inc(UDP_MIB_OUTDATAGRAMS);
-                dev::netif_rx_flush_local();
+                mib.udp6.inc(UDP_MIB_OUTDATAGRAMS);
                 Ok(())
             }
             Err(KernelError::MessageTooLong) => {
@@ -866,10 +863,14 @@ impl UdpSock {
                 Err(e)
             }
             Err(e) => {
-                if e == KernelError::NoBufferSpace {
-                    self.sk.net.mib.udp6.inc(UDP_MIB_SNDBUFERRORS);
+                // Linux ip6_send_skb, then udp_v6_send_skb and
+                // udpv6_sendmsg's count of the ENOBUFS it returns
+                mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
+                let e = send_err(e, inet6.flag(ip6f::RECVERR));
+                if e.is_none_or(|e| e == KernelError::NoBufferSpace) {
+                    mib.udp6.inc(UDP_MIB_SNDBUFERRORS);
                 }
-                Err(e)
+                e.map_or(Ok(()), Err)
             }
         }
     }
@@ -1095,8 +1096,8 @@ impl UdpSock {
             m.daddr = rt.daddr;
         }
         (skb.mark, skb.priority) = (d.mark, d.priority);
-        let recverr = self.inet.flag(af_inet::ipf::RECVERR)
-            || self.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR));
+        // Linux udp_send_skb: IP_RECVERR, whatever the socket's family
+        let recverr = self.inet.flag(af_inet::ipf::RECVERR);
         match ipv4::ip_send_rt(&self.sk.net, rt, skb, IPPROTO_UDP as u8, p) {
             Ok(()) => Ok(true),
             Err(KernelError::MessageTooLong) => Err(KernelError::MessageTooLong),
@@ -1183,9 +1184,7 @@ impl UdpSock {
                     ty,
                     RouteType::Local | RouteType::Multicast | RouteType::Broadcast
                 )
-                || self.inet.nonlocal_bind()
-                || inet6.flag(ip6f::FREEBIND)
-                || inet6.flag(ip6f::TRANSPARENT);
+                || self.inet.nonlocal_bind();
             if !ok {
                 return Err(KernelError::AddressNotAvailable);
             }
@@ -1221,7 +1220,9 @@ impl UdpSock {
             let cur = {
                 let mut st = self.addr.lock();
                 st.sport = p;
-                st.addr_lock = !v4.is_unspecified();
+                // Linux __inet6_bind: every address but `::`, so also
+                // `::ffff:0.0.0.0`
+                st.addr_lock = true;
                 st.port_lock = sa.port != 0;
                 *st
             };
@@ -1243,8 +1244,7 @@ impl UdpSock {
         };
         if !sa.addr.is_unspecified()
             && !sa.addr.is_multicast()
-            && !inet6.flag(ip6f::FREEBIND)
-            && !inet6.flag(ip6f::TRANSPARENT)
+            && !af_inet6::can_nonlocal_bind(&self.sk.net, &self.inet)
         {
             let dev = (scope != 0)
                 .then(|| self.sk.net.dev_get_by_index(scope))
@@ -1369,8 +1369,7 @@ impl UdpSock {
                 self.sk.mark.load(Ordering::Relaxed),
             )?;
             let new_laddr = IpAddr::V6(Ipv6Addr::from_ipv4_mapped(rt.saddr));
-            let rehash =
-                (!cur.addr_lock || cur.rcv_saddr.is_unspecified()) && cur.rcv_saddr != new_laddr;
+            let rehash = (!cur.addr_lock || cur.rcv_saddr.is_any()) && cur.rcv_saddr != new_laddr;
             if rehash {
                 table::unhash4_on_disconnect(self, &mut g);
             }
@@ -1379,7 +1378,7 @@ impl UdpSock {
                 s.daddr = IpAddr::V6(Ipv6Addr::from_ipv4_mapped(rt.daddr));
                 s.dport = sa.port;
                 s.rscope = 0;
-                if !s.addr_lock || s.saddr.is_unspecified() {
+                if !s.addr_lock || s.saddr.is_any() {
                     s.saddr = new_laddr;
                 }
                 if rehash {
@@ -1418,7 +1417,11 @@ impl UdpSock {
         let cur = self.addr();
         let cur_saddr6 = match cur.saddr {
             IpAddr::V6(v6) if !v6.is_ipv4_mapped() => v6,
-            IpAddr::V6(_) if cur.addr_lock => return Err(KernelError::NetworkUnreachable),
+            // Linux ip6_dst_lookup_tail: no way from a v4-mapped source
+            // to a native peer
+            IpAddr::V6(_) if cur.addr_lock => {
+                return Err(KernelError::AddressFamilyNotSupported);
+            }
             _ => Ipv6Addr::UNSPECIFIED,
         };
         self.autobind_locked(&mut g)?;
@@ -1622,7 +1625,7 @@ impl UdpSock {
             return Err(KernelError::InvalidArgument);
         }
 
-        // Dual-stack IPv4-mapped transmit directly on this socket (zero shadow).
+        // A dual-stack socket sends to an IPv4-mapped address over IPv4
         if let Some(daddr4) = daddr.to_ipv4_mapped() {
             if self.v6only() {
                 return Err(KernelError::NetworkUnreachable);
@@ -1660,8 +1663,7 @@ impl UdpSock {
         }
         if let Some(src_req) = tx_cmsg.pktinfo_addr
             && !src_req.is_unspecified()
-            && !inet6.flag(ip6f::FREEBIND)
-            && !inet6.flag(ip6f::TRANSPARENT)
+            && !af_inet6::can_nonlocal_bind(&self.sk.net, &self.inet)
         {
             let dev = (oif != 0)
                 .then(|| self.sk.net.dev_get_by_index(oif))
@@ -1945,21 +1947,11 @@ impl ProtoOps for UdpSock {
             SOL_UDP => Some(self.udp_setsockopt(opt, v)),
             SOL_IP => Some(self.inet.setsockopt(&self.sk, opt, v)),
             SOL_IPV6 if self.family == Family::Inet6 => {
-                let inet6 = self.inet6();
-                if opt == IPV6_V6ONLY {
-                    let r = (|| {
-                        let val = v.int_or_byte()?;
-                        let _g = self.op.lock();
-                        if self.addr().sport != 0 || self.connected.load(Ordering::Acquire) {
-                            return Err(KernelError::InvalidArgument);
-                        }
-                        inet6.set_flag(ip6f::V6ONLY, val != 0);
-                        Ok(())
-                    })();
-                    return Some(r);
-                }
-                let bound = self.addr().sport != 0;
-                Some(inet6.setsockopt(&self.sk, opt, v, bound))
+                // IPV6_V6ONLY is fixed once the socket has its port,
+                // which `op` keeps it from getting meanwhile
+                let _g = (opt == IPV6_V6ONLY).then(|| self.op.lock());
+                let num = self.addr().sport != 0;
+                Some(self.inet6().setsockopt(&self.sk, &self.inet, opt, v, num))
             }
             _ => Some(Err(KernelError::NoProtocolOption)),
         }
@@ -1971,9 +1963,12 @@ impl ProtoOps for UdpSock {
             SOL_UDP => Some(self.udp_getsockopt(opt)),
             SOL_IP if opt == af_inet::IP_MTU => Some(self.mtu4().map(OptOut::Int)),
             SOL_IP => Some(self.inet.getsockopt(opt)),
+            SOL_IPV6 if self.family == Family::Inet6 && opt == af_inet6::IPV6_ADDRFORM => {
+                Some(af_inet6::addrform(self.connected.load(Ordering::Acquire)))
+            }
             SOL_IPV6 if self.family == Family::Inet6 => {
                 let mtu = (opt == af_inet6::IPV6_MTU).then(|| self.mtu6()).flatten();
-                Some(self.inet6().getsockopt(opt, mtu))
+                Some(self.inet6().getsockopt(&self.inet, opt, mtu))
             }
             // Linux do_ip_getsockopt: other levels are EOPNOTSUPP
             _ => Some(Err(KernelError::OperationNotSupported)),
@@ -2087,7 +2082,7 @@ impl ProtoOps for UdpSock {
 
 /// Receive an IPv4 UDP packet (from `ip_rcv`; thread context; the device's
 /// namespace). Delivers to matching `AF_INET` or dual-stack `AF_INET6`
-/// (`!IPV6_V6ONLY`) sockets via the unified `UDP_TABLE`.
+/// (`!IPV6_V6ONLY`) sockets via `UDP_TABLE`.
 pub fn udp_rcv(skb: SkBuff) {
     let Some(net) = skb.net() else {
         return;
@@ -2149,7 +2144,7 @@ fn udp_rcv_in(net: &NetNamespace, mut skb: SkBuff) {
 
 /// Receive an IPv6 UDP packet (from `ipv6_rcv`; `skb` starts at the 8-byte
 /// UDP header with `NetMeta::V6` and `dev` populated). Delivers zero-copy
-/// through the unified `UDP_TABLE` and `UdpRxq`.
+/// through `UDP_TABLE` and `UdpRxq`.
 pub fn udp6_rcv(skb: Box<SkBuff>) {
     let Some(net) = skb.dev.as_ref().and_then(|d| d.net()) else {
         return;
@@ -2338,24 +2333,9 @@ pub fn udp_err(net: &NetNamespace, e: &crate::net::inet::icmp::IcmpErr<'_>) {
     let Some((err, hard)) = e.errno(s.inet.pmtudisc()) else {
         return;
     };
-    let recverr6 = s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR));
-    let recverr4 = s.inet.flag(af_inet::ipf::RECVERR);
-    if recverr6 {
-        let ee = ExtErr {
-            errno: err as u32,
-            origin: EE_ORIGIN_ICMP,
-            ty: e.ty,
-            code: e.code,
-            info: e.info,
-            addr: IpAddr::V6(Ipv6Addr::from_ipv4_mapped(e.inner_daddr())),
-            port: dport,
-            offender: IpAddr::V6(Ipv6Addr::from_ipv4_mapped(e.from)),
-            rx: Some(e.rx),
-        };
-        if let Some(skb) = crate::net::errqueue::err_skb(&l4[UDP_HLEN..], ee) {
-            s.sk.queue_err(skb);
-        }
-    } else if recverr4 {
+    // Linux __udp4_lib_err: IP_RECVERR, for an AF_INET6 socket too
+    // (IPV6_RECVERR is __udp6_lib_err's)
+    if s.inet.flag(af_inet::ipf::RECVERR) {
         af_inet::ip_icmp_error(&s.sk, e, err, dport, &l4[UDP_HLEN..]);
     } else if !hard || !s.connected.load(Ordering::Acquire) {
         return;
@@ -2363,42 +2343,44 @@ pub fn udp_err(net: &NetNamespace, e: &crate::net::inet::icmp::IcmpErr<'_>) {
     s.sk.set_err(err);
 }
 
-/// An ICMPv6 error about an IPv6 UDP datagram we sent (Linux `udpv6_err`),
-/// looked up locklessly under RCU in `UDP_TABLE`.
-pub fn udp6_err(net: &NetNamespace, err: &Icmp6Err) {
+/// An ICMPv6 error about an IPv6 UDP datagram we sent (Linux
+/// `__udp6_lib_err`), looked up locklessly under RCU in `UDP_TABLE`: a
+/// packet too big is hard unless the socket does IPV6_PMTUDISC_DONT,
+/// and nothing to one that takes no path MTU from the network.
+pub fn udp6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
+    // Linux udpv6_err_update_exception: learned before a socket is
+    // looked for, so that what is learned tells nothing of which ports
+    // are in use
+    if e.toobig() {
+        e.update_pmtu(net, e.ifindex, 0);
+    }
     let k = Key6 {
-        saddr: err.inner_dst,
-        sport: err.inner_dport,
-        daddr: err.inner_src,
-        dport: err.inner_sport,
-        dif: err.ifindex,
+        saddr: e.inner_dst,
+        sport: e.inner_dport,
+        daddr: e.inner_src,
+        dport: e.inner_sport,
+        dif: e.ifindex,
     };
     let Some(s) = table::lookup6(net, &k) else {
         net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
         return;
     };
-    let (_, hard) = crate::net::inet6::icmpv6::err_to_errno(err.ty, err.code);
-    if s.inet6().flag(ip6f::RECVERR) {
-        let ee = ExtErr {
-            errno: err.errno,
-            origin: EE_ORIGIN_ICMP6,
-            ty: err.ty,
-            code: err.code,
-            info: err.info,
-            addr: IpAddr::V6(err.inner_dst),
-            port: err.inner_dport,
-            offender: IpAddr::V6(err.offender),
-            rx: None,
-        };
-        if let Some(skb) = crate::net::errqueue::err_skb(&[], ee) {
-            s.sk.queue_err(skb);
+    let i6 = s.inet6();
+    let mut hard = e.fatal;
+    if e.toobig() {
+        if !i6.accept_pmtu() {
+            return;
         }
-        s.sk.store_err(err.errno);
-        s.sk.error_report();
-    } else if hard && s.connected.load(Ordering::Acquire) {
-        s.sk.store_err(err.errno);
-        s.sk.error_report();
+        e.sk_update_pmtu(&s.sk);
+        hard = i6.pmtudisc() != pmtu::DONT;
     }
+    if i6.flag(ip6f::RECVERR) {
+        // What the datagram carried, as far as quoted
+        af_inet6::ipv6_icmp_error(&s.sk, i6, e, e.inner_dport, &e.l4()[UDP_HLEN..]);
+    } else if !hard || !s.connected.load(Ordering::Acquire) {
+        return;
+    }
+    s.sk.set_err(e.err);
 }
 
 /// Verify a received IPv4 UDP checksum
@@ -2620,6 +2602,7 @@ mod tests {
     use super::*;
     use crate::bpf::classic::*;
     use crate::fs::iov_iter::IovDest;
+    use crate::net::core::dev;
     use crate::net::core::filter::{Filter, Insn};
     use crate::net::msg::{Cmsg, Dst};
     use crate::net::skb::Ip4Meta;
@@ -2656,13 +2639,13 @@ mod tests {
         let ck = finish(init, raw_csum(b));
         let ck = if ck == 0 { 0xffff } else { ck };
         b[6..8].copy_from_slice(&ck.to_be_bytes());
-        skb.set_v4(Ip4Meta {
+        *skb.v4_or_init() = Ip4Meta {
             saddr,
             daddr,
             ttl: 64,
             tos: 0,
             ..Default::default()
-        });
+        };
         *skb
     }
 
@@ -3307,5 +3290,103 @@ mod tests {
         tx.release();
         rx.release();
         other.release();
+    }
+
+    /// A device whose transmit queue is always full
+    struct FullOps;
+
+    impl crate::net::device::NetDeviceOps for FullOps {
+        fn xmit(&self, _: Box<SkBuff>) -> Result<(), KernelError> {
+            Err(KernelError::NoBufferSpace)
+        }
+    }
+
+    /// Linux `udp_v6_send_skb`: the device's `ENOBUFS` is counted and
+    /// the send succeeds; with `IPV6_RECVERR` it is the sender's
+    #[test]
+    fn ipv6_enobufs_swallowed() {
+        use crate::net::core::neigh::{key6, nud, upd};
+        use crate::net::device::{LinkInfo, NetDevice, flags};
+        use crate::net::inet6::ifaddr::{Inet6Ifaddr, inet6_insert_ifa};
+        use crate::net::rtnl;
+
+        let _lo_guard = dev::test_backlog_lock();
+        let net = net_with_lo();
+        let ops = Arc::new(FullOps);
+        let full = Arc::new(NetDevice::new(
+            alloc::string::String::from("udp6full0"),
+            [0x02, 0, 0, 0, 0x07, 0x01],
+            LinkInfo::ETHER,
+            ops,
+        ));
+        let src = Ipv6Addr::from_segments([0x2001, 0xdb8, 7, 0, 0, 0, 0, 1]);
+        let dst = Ipv6Addr::from_segments([0x2001, 0xdb8, 7, 0, 0, 0, 0, 2]);
+        {
+            let r = rtnl::lock();
+            net.passive().register_device(&r, Arc::clone(&full));
+            full.in6_dev()
+                .cnf
+                .set(crate::net::inet6::devconf::ci::DAD_TRANSMITS, 0);
+            rtnl::dev_change_flags(&r, &net, &full, flags::IFF_UP).unwrap();
+            inet6_insert_ifa(&r, &net, &full, Inet6Ifaddr::new(src, 64)).unwrap();
+        }
+        let nd = crate::net::inet6::ndisc::nd_tbl();
+        let n = nd.create(&full, &key6(dst), false).unwrap();
+        let lladdr = Some([0x02, 0, 0, 0, 0x07, 0x02]);
+        nd.update(&n, lladdr, nud::PERMANENT, upd::OVERRIDE | upd::ADMIN, 0);
+
+        let s = create_in(net.clone(), Family::Inet6).unwrap();
+        let to = encode_sin6(dst, 9, 0, 0);
+        let send = || send_to_with(&s, b"abc", Some(to.clone()), Vec::new(), 0);
+        let counts = || {
+            let m = &net.mib;
+            (
+                m.udp6.fold(UDP_MIB_SNDBUFERRORS),
+                m.udp6.fold(UDP_MIB_OUTDATAGRAMS),
+            )
+        };
+        let discards = net.mib.ip6.fold(IPSTATS_MIB_OUTDISCARDS);
+        assert_eq!(send(), Ok(3));
+        assert_eq!(counts(), (1, 0));
+        s.inet6().set_flag(ip6f::RECVERR, true);
+        assert_eq!(send(), Err(KernelError::NoBufferSpace));
+        assert_eq!(counts(), (2, 0));
+        assert_eq!(net.mib.ip6.fold(IPSTATS_MIB_OUTDISCARDS), discards + 2);
+        s.release();
+    }
+
+    /// A native IPv6 send only queues to lo's backlog, pushed by
+    /// `UDP_CORK` off under `op` or not: delivering it is the socket
+    /// call's last step (`netif_rx_flush_local` runs with no lock held)
+    #[test]
+    fn ipv6_send_leaves_backlog() {
+        let _lo_guard = dev::test_backlog_lock();
+        let net = net_with_lo();
+        let tx = create_in(net.clone(), Family::Inet6).unwrap();
+        let rx = create_in(net, Family::Inet6).unwrap();
+        let rx_addr = encode_sin6(Ipv6Addr::LOOPBACK, 42004, 0, 0);
+        rx.bind(&rx_addr).unwrap();
+        let mut buf = [0u8; 16];
+        let send = |d: &[u8]| send_to_with(&tx, d, Some(rx_addr.clone()), Vec::new(), 0);
+
+        assert_eq!(send(b"one"), Ok(3));
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+        dev::netif_rx_flush_local();
+        assert_eq!(recv_into(&rx, &mut buf).map(|r| r.0), Ok(3));
+
+        let m = crate::uaccess::UserMem::with(&0i32.to_ne_bytes(), 0);
+        let off = OptIn {
+            ptr: m.addr(),
+            len: 4,
+        };
+        tx.set_uflag(uf::CORK, true);
+        assert_eq!(send(b"two"), Ok(3));
+        assert_eq!(tx.udp_setsockopt(UDP_CORK, off), Ok(()));
+        assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+        dev::netif_rx_flush_local();
+        assert_eq!(recv_into(&rx, &mut buf).map(|r| r.0), Ok(3));
+
+        tx.release();
+        rx.release();
     }
 }

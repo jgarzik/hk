@@ -51,12 +51,6 @@ impl Firmware {
         self.data.len()
     }
 
-    /// True if the firmware image is zero bytes long.
-    #[cfg_attr(not(test), expect(dead_code, reason = "paired with len()"))]
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-
     /// Pointer to the start of the firmware image bytes (non-null even if empty).
     pub fn as_ptr(&self) -> *const u8 {
         self.data.as_ptr()
@@ -265,7 +259,6 @@ mod tests {
     fn firmware_buffer_accessors() {
         let fw = Firmware::from_bytes(alloc::vec![0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
         assert_eq!(fw.len(), 4);
-        assert!(!fw.is_empty());
         assert_eq!(fw.data(), &[0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(fw.as_ref(), &[0xDE, 0xAD, 0xBE, 0xEF]);
         let cloned = fw.clone();
@@ -274,7 +267,6 @@ mod tests {
         assert_eq!(cloned.data(), &[0xDE, 0xAD, 0xBE, 0xEF]);
 
         let empty = Firmware::from_bytes(Vec::new()).unwrap();
-        assert!(empty.is_empty());
         assert_eq!(empty.len(), 0);
         assert_eq!(empty.data(), &[]);
     }

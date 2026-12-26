@@ -175,9 +175,7 @@ pub fn mpage_read_folio(inode: &Inode, page: FolioLock<'_>, get_block: GetBlock)
     }
 }
 
-// ============================================================================
 // Writing (Linux mpage_write_folio)
-// ============================================================================
 
 /// A page's write in flight: its page, and whether the bio failed, set
 /// by the completion before it ends the writeback that its writer

@@ -20,7 +20,8 @@
 //!
 //! ## Lock Ordering
 //!
-//! VFS locks → Namespace locks → Filesystem context → Per-CPU scheduler → TASKLIST
+//! A namespace's data lock is a leaf, taken with no task lock held: the
+//! `Arc<NsProxy>` is cloned out under `alloc_lock` first (doc/LOCKING.md).
 
 pub mod cgroup;
 pub mod common;
@@ -50,9 +51,7 @@ pub use uts::{INIT_UTS_NS, UtsNamespace};
 
 use crate::ipc::{INIT_IPC_NS, IpcNamespace};
 
-// ============================================================================
 // Namespace Clone Flags (Linux compatible)
-// ============================================================================
 
 /// Create new mount namespace (CLONE_NEWNS)
 pub const CLONE_NEWNS: u64 = 0x0002_0000;
@@ -84,9 +83,7 @@ pub const CLONE_NS_FLAGS: u64 = CLONE_NEWNS
     | CLONE_NEWUSER
     | CLONE_NEWCGROUP;
 
-// ============================================================================
 // NsProxy - Namespace Proxy
-// ============================================================================
 
 /// Namespace proxy - holds active references to all non-user namespaces for a
 /// task (and a passive reference to its user namespace, whose active reference
@@ -126,8 +123,6 @@ pub struct NsProxy {
 
     /// Cgroup namespace (cgroup hierarchy virtualization)
     pub cgroup_ns: NsActive<CgroupNamespace>,
-    // Future namespaces:
-    // pub time_ns: NsActive<TimeNamespace>,
 }
 
 impl NsProxy {
@@ -161,14 +156,9 @@ impl NsProxy {
     /// Copy this nsproxy, optionally creating new namespaces
     ///
     /// For each CLONE_NEW* flag set, create a new namespace.
-    /// For flags not set, share the existing namespace.
-    ///
-    /// # Arguments
-    /// * `flags` - Clone flags (CLONE_NEWUTS, CLONE_NEWNS, etc.)
-    ///
-    /// # Returns
-    /// * `Ok(Arc<NsProxy>)` - New nsproxy (may share namespaces with self)
-    /// * `Err(errno)` - On allocation failure
+    /// For flags not set, share the existing namespace. `fs` is the fs
+    /// context a new mount namespace moves to the copies of its root's
+    /// and cwd's mounts.
     pub fn copy(&self, flags: u64, fs: Option<&crate::fs::FsStruct>) -> KernelResult<Arc<Self>> {
         // First: every new namespace is owned by it (Linux
         // create_new_namespaces' user_ns, the new creds')
@@ -237,13 +227,7 @@ impl NsProxy {
 /// All tasks inherit from this unless they create new namespaces.
 pub static INIT_NSPROXY: LazyLock<Arc<NsProxy>> = LazyLock::new(|| arc_nofail(NsProxy::new_init()));
 
-// ============================================================================
-// Task-NsProxy Mapping (following FsStruct pattern)
-// ============================================================================
-
-// =============================================================================
 // Task NS accessors - Task.nsproxy under its alloc_lock (Linux task_lock)
-// =============================================================================
 
 use crate::task::Task;
 use crate::task::current::current;
@@ -306,7 +290,7 @@ pub fn fork_nsproxy(
     // A new ipc namespace cannot share the undo list (Linux
     // copy_namespaces): the old namespace's arrays are unreachable
     // from it
-    let both = CLONE_NEWIPC | CLONE_SYSVSEM;
+    let both = CLONE_NEWIPC | crate::task::clone_flags::CLONE_SYSVSEM;
     if flags & both == both {
         return Err(KernelError::InvalidArgument);
     }
@@ -317,9 +301,7 @@ pub fn fork_nsproxy(
     parent_ns.copy(ns_flags, child_fs)
 }
 
-// ============================================================================
 // Accessor Functions (for syscall handlers)
-// ============================================================================
 
 /// Get current task's UTS namespace
 ///
@@ -400,80 +382,25 @@ pub fn current_net_ns() -> NetRef {
         .unwrap_or_else(|| INIT_NET_NS.clone())
 }
 
-// ============================================================================
-// Unshare Syscall
-// ============================================================================
-
-/// Currently supported namespace flags for unshare
-///
-/// We support UTS, mount, PID, user, IPC, and network namespaces.
-const SUPPORTED_NS_FLAGS: u64 = CLONE_NEWUTS
-    | CLONE_NEWNS
-    | CLONE_NEWPID
-    | CLONE_NEWUSER
-    | CLONE_NEWIPC
-    | CLONE_NEWNET
-    | CLONE_NEWCGROUP;
-
-/// CLONE_SYSVSEM flag - used by unshare to detach from shared semundo
-const CLONE_SYSVSEM: u64 = 0x00040000;
-
-/// sys_unshare - disassociate parts of the process execution context
-///
-/// Creates new namespaces for the calling process, disassociating from
-/// the parent's namespace(s).
-///
-/// # Arguments
-/// * `unshare_flags` - Bitwise OR of CLONE_NEW* flags
-///
-/// # Returns
-/// * 0 on success
-/// * -EPERM if unprivileged and namespace requires privilege
-/// * -EINVAL if unsupported flags are specified
-///
-/// # Notes
-/// Unlike clone(), unshare() always affects the calling thread.
-/// The new namespace takes effect immediately.
-pub fn sys_unshare(unshare_flags: u64) -> KernelResult<()> {
-    let ns_flags = unshare_flags & CLONE_NS_FLAGS;
-    // A new ipc namespace also leaves the undo list (Linux ksys_unshare):
-    // the old namespace's arrays are unreachable from it
-    let sysvsem = unshare_flags & (CLONE_SYSVSEM | CLONE_NEWIPC) != 0;
-    if ns_flags & !SUPPORTED_NS_FLAGS != 0 {
-        return Err(KernelError::InvalidArgument);
+/// The namespaces unshare(2) moves the caller to for the CLONE_NEW*
+/// flags in `flags`, None for none (Linux unshare_userns and
+/// unshare_nsproxy_namespaces): not yet installed. `fs` is the fs
+/// context the caller will have, moved to the copies of its root's and
+/// cwd's mounts in a new mount namespace. EPERM without CAP_SYS_ADMIN
+/// for any but a user namespace; ENOMEM, ENOSPC.
+pub fn unshare_nsproxy(
+    flags: u64,
+    fs: Option<&crate::fs::FsStruct>,
+) -> KernelResult<Option<Arc<NsProxy>>> {
+    let ns_flags = flags & CLONE_NS_FLAGS;
+    if ns_flags == 0 {
+        return Ok(None);
     }
     if !may_create_namespaces(ns_flags) {
         return Err(KernelError::NotPermitted);
     }
-    // Everything new is made before anything changes (Linux
-    // unshare_fs, unshare_nsproxy_namespaces, then the switch): a
-    // failure leaves the task as it was. CLONE_NEWNS implies CLONE_FS:
-    // a private fs struct, moved to the copies of its mounts
-    let mut new = None;
-    if ns_flags != 0 {
-        let fs = if ns_flags & CLONE_NEWNS != 0 {
-            crate::task::current::current_fs()
-                .map(|f| f.copy())
-                .transpose()?
-        } else {
-            None
-        };
-        let current_ns = current().nsproxy().unwrap_or_else(|| INIT_NSPROXY.clone());
-        let ns = current_ns.copy(ns_flags, fs.as_deref())?;
-        new = Some((fs, ns));
-    }
-    if sysvsem {
-        // Detach from the undo list as exit does (Linux exit_sem): its
-        // adjustments are applied if this task was the last sharing it
-        crate::ipc::sem::exit_sem(&current());
-    }
-    if let Some((fs, ns)) = new {
-        if let Some(f) = fs {
-            crate::fs::init_task_fs(&current(), f);
-        }
-        switch_task_namespaces(&current(), ns);
-    }
-    Ok(())
+    let cur = current().nsproxy().unwrap_or_else(|| INIT_NSPROXY.clone());
+    cur.copy(ns_flags, fs).map(Some)
 }
 
 /// Switch task `t`'s namespaces to a new nsproxy

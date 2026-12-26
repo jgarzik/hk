@@ -11,6 +11,12 @@
 //! - chown() with -1 to keep existing value
 //! - umask() - set file creation mask
 //! - utimensat() - update file timestamps
+//! - UTIMES_NULL_PATH: utimensat with no pathname (Linux do_utimes):
+//!   with a descriptor it is futimens and takes no flag (EINVAL before
+//!   the descriptor is looked at, EBADF for a bad or O_PATH one); with
+//!   AT_FDCWD the NULL is a bad address (EFAULT), as for utimes and
+//!   utime; a bad nanosecond count is found after the file (ENOENT and
+//!   EBADF come first)
 //! - fchmodat2() - change file permissions with flags
 //! - fchmodat2() with invalid flags
 //! - chroot() - change root directory
@@ -36,6 +42,7 @@ pub fn run_tests() {
     test_chown_minus1();
     test_umask();
     test_utimensat();
+    test_utimes_null();
     test_fchmodat2();
     test_fchmodat2_invalid_flags();
     test_chroot();
@@ -356,6 +363,126 @@ fn test_utimensat() {
 
 /// AT_FDCWD constant for *at syscalls
 const AT_FDCWD: i32 = -100;
+
+fn test_utimes_null() {
+    const EFAULT: i64 = -14;
+    const EINVAL: i64 = -22;
+    const EBADF: i64 = -9;
+    const ENOENT: i64 = -2;
+    const NOFOLLOW: i32 = hk_syscall::AT_SYMLINK_NOFOLLOW;
+    const EMPTY: i32 = hk_syscall::AT_EMPTY_PATH;
+    let mut t = crate::harness::T::new(b"UTIMES_NULL_PATH");
+    let p = c"/utimes_null.txt";
+    let fd = sys_open(p, O_CREAT | O_RDWR, 0o644) as i32;
+    t.ok(b"create", fd >= 0, i64::from(fd));
+    let old = [Timespec {
+        tv_sec: 1000,
+        tv_nsec: 0,
+    }; 2];
+    let bad = [Timespec {
+        tv_sec: 0,
+        tv_nsec: 1_000_000_000,
+    }; 2];
+
+    // A descriptor and no path: futimens
+    t.eq(b"fd", sys_utimensat(fd, None, Some(&old), 0), 0);
+    let mut st = Stat::default();
+    sys_stat(p, &mut st);
+    t.eq(b"fd set mtime", st.st_mtime, 1000);
+    t.eq(b"fd touch", sys_utimensat(fd, None, None, 0), 0);
+    t.eq(
+        b"fd nofollow",
+        sys_utimensat(fd, None, None, NOFOLLOW),
+        EINVAL,
+    );
+    t.eq(b"fd empty", sys_utimensat(fd, None, None, EMPTY), EINVAL);
+    t.eq(
+        b"fd bad flag",
+        sys_utimensat(fd, None, None, 0x8000),
+        EINVAL,
+    );
+    t.eq(b"bad fd", sys_utimensat(-1, None, None, 0), EBADF);
+    t.eq(b"bad fd flag", sys_utimensat(-1, None, None, EMPTY), EINVAL);
+    t.eq(
+        b"bad fd nsec",
+        sys_utimensat(-1, None, Some(&bad), 0),
+        EBADF,
+    );
+    t.eq(b"fd nsec", sys_utimensat(fd, None, Some(&bad), 0), EINVAL);
+    let op = sys_open(p, hk_syscall::O_PATH, 0) as i32;
+    t.eq(b"O_PATH fd", sys_utimensat(op, None, None, 0), EBADF);
+    // Named by the empty path it is the file all the same
+    t.eq(
+        b"O_PATH empty",
+        sys_utimensat(op, Some(c""), None, EMPTY),
+        0,
+    );
+    sys_close(op as u64);
+
+    // AT_FDCWD and no path: the path is read, and is a bad address
+    t.eq(b"cwd", sys_utimensat(AT_FDCWD, None, None, 0), EFAULT);
+    t.eq(
+        b"cwd empty",
+        sys_utimensat(AT_FDCWD, None, None, EMPTY),
+        EFAULT,
+    );
+    t.eq(
+        b"cwd times",
+        sys_utimensat(AT_FDCWD, None, Some(&old), 0),
+        EFAULT,
+    );
+    t.eq(
+        b"cwd bad flag",
+        sys_utimensat(AT_FDCWD, None, None, 0x8000),
+        EINVAL,
+    );
+    t.eq(b"utimes", hk_syscall::sys_utimes(None, None), EFAULT);
+    t.eq(b"utime", hk_syscall::sys_utime(None, None), EFAULT);
+    let cwd = hk_syscall::sys_futimesat(AT_FDCWD, None, None);
+    t.eq(b"futimesat cwd", cwd, EFAULT);
+
+    // futimesat without a path is the descriptor's file too
+    let tv = [hk_syscall::Timeval {
+        tv_sec: 2000,
+        tv_usec: 0,
+    }; 2];
+    t.eq(
+        b"futimesat fd",
+        hk_syscall::sys_futimesat(fd, None, Some(&tv)),
+        0,
+    );
+    sys_stat(p, &mut st);
+    t.eq(b"futimesat fd mtime", st.st_mtime, 2000);
+    t.eq(
+        b"futimesat bad fd",
+        hk_syscall::sys_futimesat(-1, None, None),
+        EBADF,
+    );
+    let root = sys_open(c"/", hk_syscall::O_DIRECTORY, 0) as i32;
+    let name = Some(c"utimes_null.txt");
+    t.eq(
+        b"futimesat dirfd",
+        hk_syscall::sys_futimesat(root, name, None),
+        0,
+    );
+    sys_close(root as u64);
+
+    // The times are checked once the file is found
+    let gone = c"/utimes_null.gone";
+    t.eq(
+        b"nsec, no file",
+        sys_utimensat(AT_FDCWD, Some(gone), Some(&bad), 0),
+        ENOENT,
+    );
+    t.eq(
+        b"nsec",
+        sys_utimensat(AT_FDCWD, Some(p), Some(&bad), 0),
+        EINVAL,
+    );
+    sys_close(fd as u64);
+    sys_unlink(p);
+    t.done();
+}
 
 /// fchmodat2() - change file permissions with flags
 fn test_fchmodat2() {

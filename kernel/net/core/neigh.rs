@@ -1,11 +1,11 @@
 //! Generic neighbour subsystem (Linux net/core/neighbour.c)
 //!
 //! A `NeighTable` (Linux struct neigh_table, one per address family for
-//! every namespace: `arp::arp_tbl`) maps (device, protocol address) to a
-//! link-layer address with the Linux NUD state machine. Protocols plug
-//! in through `NeighOps` (bucket hash, solicit, transmit with a
-//! resolved address, report an undeliverable packet): ARP is the first
-//! user; IPv6 neighbour discovery adds a second table with 16-byte keys.
+//! every namespace: `arp::arp_tbl`, `ndisc::nd_tbl`) maps (device,
+//! protocol address) to a link-layer address with the Linux NUD state
+//! machine. Protocols plug in through `NeighOps` (bucket hash, solicit,
+//! transmit with a resolved address, report an undeliverable packet):
+//! ARP with 4-byte keys, IPv6 neighbour discovery with 16-byte keys.
 //!
 //! The state machine itself (`NState`) is pure (time in ms is passed in)
 //! and unit-tested; the table wraps it with entries, per-entry timers,
@@ -33,7 +33,7 @@
 //!   forced GC over the gc list when the table passes gc_thresh2/3.
 //! - Dumps and /proc/net/arp walk the table under RCU into
 //!   preallocated buffers (`NlBuf`, `SeqBuf`).
-//! - Proxy entries (`phash`, `net::pneigh`) and the queue of proxied
+//! - Proxy entries (`phash`, `net::core::pneigh`) and the queue of proxied
 //!   requests waiting for proxy_delay (`proxy`, with its `Alarm`;
 //!   Linux tbl->proxy_queue, proxy_timer, pneigh_enqueue).
 //! - Each entry runs on its device's parameters (`NeighParms`, Linux
@@ -1007,11 +1007,6 @@ impl NeighTable {
     /// Allocated entries (Linux tbl->entries)
     pub fn len(&self) -> usize {
         self.entries.load(Relaxed)
-    }
-
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// The entry for `key` on `dev`, under `g` (Linux

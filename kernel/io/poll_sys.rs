@@ -12,9 +12,7 @@ use crate::util::error::KernelResult;
 
 use crate::fs::syscall::current_fd_table;
 
-// =============================================================================
 // Signal Mask Helpers for ppoll/pselect6
-// =============================================================================
 
 /// Install ppoll/pselect6's temporary mask (TIF_RESTORE_SIGMASK);
 /// returns the old one
@@ -29,9 +27,7 @@ fn restore_poll_sigmask(result: &KernelResult<usize>) {
     crate::signal::restore_saved_sigmask_unless(*result == Err(KernelError::RestartNoHand));
 }
 
-// =============================================================================
 // Poll sleep helpers
-// =============================================================================
 
 use crate::time::{Deadline, deadline_ms as poll_deadline};
 
@@ -160,25 +156,15 @@ fn poll_wait_loop(
     }
 }
 
-// =============================================================================
 // Poll/Select Syscalls
-// =============================================================================
 
 /// poll - wait for events on file descriptors
 ///
 /// poll() performs a similar task to select(2): it waits for one of a set
 /// of file descriptors to become ready to perform I/O.
 ///
-/// # Arguments
-/// * `fds` - Pointer to array of pollfd structures
-/// * `nfds` - Number of fds in the array
-/// * `timeout_ms` - Timeout in milliseconds (-1 = infinite, 0 = immediate)
-///
-/// # Returns
-/// * Number of fds with events (can be 0 on timeout)
-/// * EFAULT if fds is invalid
-/// * EINVAL if nfds exceeds limit
-/// * EINTR if interrupted by signal
+/// `timeout_ms` is in milliseconds (negative: no timeout, 0: do not
+/// block). Returns the number of fds with events, 0 on timeout.
 pub fn sys_poll(fds: UserPtr<PollFd>, nfds: u32, timeout_ms: i32) -> KernelResult<usize> {
     poll_until(fds, nfds, poll_deadline(timeout_ms))
 }
@@ -198,11 +184,6 @@ pub fn poll_until(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kernel
 }
 
 /// Internal poll implementation
-///
-/// # Arguments
-/// * `fds` - Pointer to array of pollfd structures
-/// * `nfds` - Number of fds in the array
-/// * `deadline` - None = infinite, Some(0) = immediate, else CLOCK_MONOTONIC ns
 ///
 /// Sleeps on the polled files' wait queues; a deliverable signal ends the
 /// wait with -ERESTARTNOHAND.
@@ -254,16 +235,16 @@ fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kern
                 continue;
             };
 
-            // Set key for this fd's events
-            poll_table.set_key(pollfd.events as u16);
             poll_table.hold_file(&file);
 
-            // Call file's poll method
+            // What it waits for, and is woken for (Linux do_pollfd:
+            // the events asked for, an error and a hangup always)
+            let filter = pollfd.events as u16 | crate::io::poll::POLLERR | crate::io::poll::POLLHUP;
+            poll_table.set_key(u32::from(filter));
             let mask = file.poll(Some(poll_table));
 
             // Check if any requested events are ready
-            let revents =
-                mask & (pollfd.events as u16 | crate::io::poll::POLLERR | crate::io::poll::POLLHUP);
+            let revents = mask & filter;
             if revents != 0 {
                 pollfd.revents = revents as i16;
                 ready_count += 1;
@@ -285,18 +266,9 @@ fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kern
 
 /// ppoll - wait for events on file descriptors with timespec timeout
 ///
-/// Like poll(), but uses a timespec instead of milliseconds, and can
-/// atomically set a signal mask during the wait.
-///
-/// # Arguments
-/// * `fds` - Pointer to array of pollfd structures
-/// * `nfds` - Number of fds in the array
-/// * `tmo_p` - Pointer to timespec (NULL = infinite)
-/// * `sigmask_ptr` - Pointer to signal mask (NULL = don't change)
-/// * `sigsetsize` - Size of signal mask
-///
-/// # Returns
-/// Same as poll()
+/// Like poll(), but uses a timespec instead of milliseconds (NULL: no
+/// timeout), and can atomically set a signal mask during the wait
+/// (NULL: unchanged).
 pub fn sys_ppoll(
     fds: UserPtr<PollFd>,
     nfds: u32,
@@ -332,29 +304,16 @@ pub fn sys_ppoll(
     poll_finish_ts(deadline, tmo_p, result)
 }
 
-// =============================================================================
 // Select Syscalls
-// =============================================================================
 
 /// select - synchronous I/O multiplexing
 ///
 /// Allows a program to monitor multiple file descriptors, waiting until one or
 /// more of the file descriptors become "ready" for some class of I/O operation.
 ///
-/// # Arguments
-/// * `nfds` - Highest-numbered fd in any of the sets, plus 1
-/// * `readfds` - Optional pointer to fd_set for read readiness
-/// * `writefds` - Optional pointer to fd_set for write readiness
-/// * `exceptfds` - Optional pointer to fd_set for exceptional conditions
-/// * `timeout` - Optional pointer to timeval (NULL = block indefinitely)
-///
-/// # Returns
-/// * Number of ready fds on success
-/// * 0 on timeout
-/// * EBADF if an invalid fd is in any set
-/// * EINVAL if nfds is negative or exceeds limit
-/// * EFAULT if any pointer is invalid
-/// * EINTR if interrupted by signal
+/// `nfds` is the highest-numbered fd in any of the sets, plus 1; each
+/// set and `timeout` may be NULL (no set; no timeout). Returns the
+/// number of ready fds, 0 on timeout.
 pub fn sys_select(
     nfds: i32,
     readfds: UserPtr<u64>,
@@ -374,18 +333,8 @@ pub fn sys_select(
 /// pselect6 - synchronous I/O multiplexing with timespec and signal mask
 ///
 /// Like select(), but uses a timespec instead of timeval, and can atomically
-/// set a signal mask during the wait.
-///
-/// # Arguments
-/// * `nfds` - Highest-numbered fd in any of the sets, plus 1
-/// * `readfds` - Optional pointer to fd_set for read readiness
-/// * `writefds` - Optional pointer to fd_set for write readiness
-/// * `exceptfds` - Optional pointer to fd_set for exceptional conditions
-/// * `timeout` - Optional pointer to timespec (NULL = block indefinitely)
-/// * `sigmask` - Pointer to pselect6_data struct containing sigmask
-///
-/// # Returns
-/// Same as select()
+/// set a signal mask during the wait: `sigmask` points to the pair
+/// (pointer to the mask, its size).
 pub fn sys_pselect6(
     nfds: i32,
     readfds: UserPtr<u64>,
@@ -431,13 +380,6 @@ pub fn sys_pselect6(
 }
 
 /// Internal select implementation (see [`Deadline`])
-///
-/// # Arguments
-/// * `nfds` - Highest-numbered fd in any of the sets, plus 1
-/// * `readfds` - Optional pointer to fd_set for read readiness
-/// * `writefds` - Optional pointer to fd_set for write readiness
-/// * `exceptfds` - Optional pointer to fd_set for exceptional conditions
-/// * `deadline` - None = infinite, Some(0) = immediate, else CLOCK_MONOTONIC ns
 fn do_select_internal(
     nfds: i32,
     readfds: UserPtr<u64>,
@@ -445,7 +387,7 @@ fn do_select_internal(
     exceptfds: UserPtr<u64>,
     deadline: Deadline,
 ) -> KernelResult<usize> {
-    use crate::io::poll::{POLLIN, POLLOUT, POLLPRI, poll_to_select};
+    use crate::io::poll::poll_to_select;
     use crate::util::kmem::try_vec;
 
     if nfds < 0 {
@@ -507,17 +449,7 @@ fn do_select_internal(
                 return Err(KernelError::BadFd);
             };
             poll_table.hold_file(&file);
-            let mut events = 0u16;
-            if r {
-                events |= POLLIN;
-            }
-            if w {
-                events |= POLLOUT;
-            }
-            if x {
-                events |= POLLPRI;
-            }
-            poll_table.set_key(events);
+            poll_table.set_key(crate::io::poll::select_key(r, w));
             let mask = file.poll(Some(poll_table));
             let (rr, wr, xr) = poll_to_select(mask);
             let hits = [r && rr, w && wr, x && xr];

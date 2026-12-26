@@ -6,6 +6,9 @@
 //!
 //! GETDENTS_COUNT_U32: count is an unsigned int, so 2^32 + 8 is a count
 //! of 8 (too small: EINVAL) and 2^32 + 4096 one of 4096
+//!
+//! GETDENTS_DEAD_DIR: a removed directory still open reads ENOENT, not
+//! "." and ".." (iterate_dir's IS_DEADDIR)
 
 use crate::helpers::{print, println};
 use crate::path::Path;
@@ -29,6 +32,19 @@ pub fn run_tests() {
     #[cfg(target_arch = "x86_64")]
     check_legacy();
     check_count_u32();
+    check_dead();
+}
+
+fn check_dead() {
+    const ENOENT: i64 = -2;
+    let d = c"/tmp/gd_dead";
+    sys_mkdir(d, 0o755);
+    let fd = sys_open(d, O_RDONLY | O_DIRECTORY, 0);
+    let rm = sys_rmdir(d);
+    let mut buf = [0u8; 256];
+    let r = sys_getdents64(fd as u64, &mut buf);
+    sys_close(fd as u64);
+    crate::harness::verdict(b"GETDENTS_DEAD_DIR", fd >= 0 && rm == 0 && r == ENOENT, r);
 }
 
 fn check_count_u32() {

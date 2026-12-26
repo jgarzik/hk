@@ -21,7 +21,7 @@ use crate::tty::vt::vc::VcState;
 use crate::util::error::KernelError;
 
 #[cfg(not(test))]
-use super::io::{inb, outb};
+use super::io::PortRange;
 
 /// VGA text buffer physical address (color mode).
 const VGA_BUFFER_PHYS: u64 = 0xB8000;
@@ -37,6 +37,25 @@ pub const VGA_HEIGHT: usize = 25;
 const VGA_MAP_BYTES: usize = 0x8000;
 #[cfg(test)]
 const VGA_BUFFER_BYTES: usize = VGA_WIDTH * VGA_HEIGHT * 2;
+
+/// The VGA registers, 3C0..3DA (color mode)
+// SAFETY: the VGA's own ports; this console is their only driver
+#[cfg(not(test))]
+const VGA: PortRange = unsafe { PortRange::new(VGA_BASE, 0x1B) };
+#[cfg(not(test))]
+const VGA_BASE: u16 = 0x3C0;
+
+/// Write VGA port `port` (one of the constants below)
+#[cfg(not(test))]
+fn outb(port: u16, val: u8) {
+    VGA.outb(port.wrapping_sub(VGA_BASE), val);
+}
+
+/// Read VGA port `port`
+#[cfg(not(test))]
+fn inb(port: u16) -> u8 {
+    VGA.inb(port.wrapping_sub(VGA_BASE))
+}
 
 /// CRT Controller ports (color mode).
 #[cfg(not(test))]
@@ -274,10 +293,6 @@ impl VgaCon {
 pub static VGA_CON: VgaCon = VgaCon::new();
 
 impl Consw for VgaCon {
-    fn name(&self) -> &'static str {
-        "VGA+"
-    }
-
     fn default_size(&self) -> (usize, usize) {
         (VGA_WIDTH, self.state.lock().rows)
     }
@@ -315,23 +330,6 @@ impl Consw for VgaCon {
             vc.rows = rows;
         }
         vc.set_hi_font_mask(if ch512 { 0x0800 } else { 0 });
-    }
-
-    fn con_clear(&self, vc: &VcState, sy: usize, sx: usize, height: usize, width: usize) {
-        let Some(st) = self.state.try_lock() else {
-            return;
-        };
-        let Some(io) = st.io else { return };
-        let rows = st.rows;
-        if st.blanked || sx >= VGA_WIDTH || sy >= rows || width == 0 || height == 0 {
-            return;
-        }
-        let w = width.min(VGA_WIDTH - sx);
-        let y_end = sy.saturating_add(height).min(rows);
-        for row in sy..y_end {
-            let off = (row * VGA_WIDTH + sx) * 2;
-            io.fill16(off, vc.erase_char, w);
-        }
     }
 
     fn con_putcs(&self, _vc: &VcState, cells: &[u16], ypos: usize, xpos: usize) {
@@ -585,9 +583,7 @@ impl Consw for VgaCon {
     }
 }
 
-// ============================================================================
 // Early Boot VGA Console (`earlyprintk=vga`, CON_BOOT only)
-// ============================================================================
 
 struct EarlyVgaState {
     io: Option<IoMem>,

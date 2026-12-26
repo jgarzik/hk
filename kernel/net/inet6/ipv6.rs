@@ -22,28 +22,48 @@ use crate::util::error::KernelError;
 pub const IPV6_HLEN: usize = 40;
 pub const IPV6_MIN_MTU: u32 = 1280;
 pub const IPV6_DEFAULT_HOPLIMIT: u8 = 64;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IPV6_DEFAULT_MCASTHOPS: u8 = 1;
 
 /// IPv6 Next Header protocol numbers (Linux `include/net/ipv6.h`).
 pub const NEXTHDR_HOP: u8 = 0;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const NEXTHDR_IPV4: u8 = 4;
 pub const NEXTHDR_TCP: u8 = 6;
 pub const NEXTHDR_UDP: u8 = 17;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const NEXTHDR_IPV6: u8 = 41;
 pub const NEXTHDR_ROUTING: u8 = 43;
 pub const NEXTHDR_FRAGMENT: u8 = 44;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const NEXTHDR_ESP: u8 = 50;
-#[expect(dead_code, reason = "Linux uapi constant")]
 pub const NEXTHDR_AUTH: u8 = 51;
 pub const NEXTHDR_ICMP: u8 = 58;
 pub const NEXTHDR_NONE: u8 = 59;
 pub const NEXTHDR_DEST: u8 = 60;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const NEXTHDR_MAX: u8 = 255;
+
+/// Skip the extension headers of the packet `pkt`, where a header of
+/// type `nexthdr` starts at `start`: where its transport header starts
+/// and of which protocol it is (Linux ipv6_skip_exthdr). The fragment
+/// header of a later fragment ends the walk: what follows it is no
+/// header. None if a header is cut short or names no next header.
+pub fn skip_exthdr(pkt: &[u8], mut start: usize, mut nexthdr: u8) -> Option<(usize, u8)> {
+    while matches!(
+        nexthdr,
+        NEXTHDR_HOP
+            | NEXTHDR_ROUTING
+            | NEXTHDR_FRAGMENT
+            | NEXTHDR_AUTH
+            | NEXTHDR_NONE
+            | NEXTHDR_DEST
+    ) {
+        if nexthdr == NEXTHDR_NONE {
+            return None;
+        }
+        let &[next, len, off_hi, off_lo] = pkt.get(start..)?.first_chunk()?;
+        let hdrlen = match nexthdr {
+            NEXTHDR_FRAGMENT if u16::from_be_bytes([off_hi, off_lo]) & !7 != 0 => break,
+            NEXTHDR_FRAGMENT => 8,
+            NEXTHDR_AUTH => (usize::from(len) + 2) << 2,
+            _ => (usize::from(len) + 1) << 3,
+        };
+        nexthdr = next;
+        start += hdrlen;
+    }
+    Some((start, nexthdr))
+}
 
 /// Hard limit on traversed IPv6 extension headers (Linux `IP6_MAX_EXT_HDRS_CNT`).
 pub const IP6_MAX_EXT_HDRS_CNT: usize = 12;
@@ -57,8 +77,6 @@ pub mod addr_type {
     pub const LINKLOCAL: u32 = 0x0020;
     pub const SITELOCAL: u32 = 0x0040;
     pub const COMPATV4: u32 = 0x0080;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SCOPE_MASK: u32 = 0x00f0;
     pub const MAPPED: u32 = 0x1000;
 }
 
@@ -67,8 +85,6 @@ pub mod scope {
     pub const NODELOCAL: u8 = 0x01;
     pub const LINKLOCAL: u8 = 0x02;
     pub const SITELOCAL: u8 = 0x05;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const ORGLOCAL: u8 = 0x08;
     pub const GLOBAL: u8 = 0x0e;
 }
 
@@ -180,6 +196,12 @@ impl Ipv6Addr {
         Self([
             0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xff, self.0[13], self.0[14], self.0[15],
         ])
+    }
+
+    /// One of the solicited-node multicast addresses, ff02::1:ffXX:XXXX
+    /// (Linux `ipv6_addr_is_solict_mult`).
+    pub fn is_solicited_node_multicast(self) -> bool {
+        self.0[..13] == Self::UNSPECIFIED.solicited_node_multicast().0[..13]
     }
 
     /// Multicast scope nibble (RFC 4291 section 2.7; Linux `IPV6_ADDR_MC_SCOPE`).
@@ -547,6 +569,54 @@ pub fn ipv6_rcv(mut skb: Box<SkBuff>) {
 }
 
 /// Forward an IPv6 packet to `rt` (RFC 8200 / RFC 4443; Linux `ip6_forward`).
+/// Tell the sender of the packet `skb`, received on `in_dev`, why it
+/// is not forwarded
+fn fwd_error(
+    net: &NetNamespace,
+    in_dev: &Arc<NetDevice>,
+    hdr: &Ipv6Hdr,
+    skb: &SkBuff,
+    err: (u8, u8, u32),
+) {
+    let Ok(mut orig) = crate::util::kmem::try_vec(skb.len(), 0u8) else {
+        return;
+    };
+    if !skb.view().copy_bits(0, &mut orig) {
+        return;
+    }
+    icmpv6::icmpv6_send(
+        net,
+        in_dev,
+        &icmpv6::Icmp6Send {
+            orig_saddr: hdr.src(),
+            orig_daddr: hdr.dst(),
+            orig_nexthdr: hdr.nexthdr,
+            orig_pkt: &orig,
+            err_type: err.0,
+            err_code: err.1,
+            info: err.2,
+        },
+    );
+}
+
+/// May a packet from `hdr`'s source leave by another device than it
+/// came in on (Linux ip6_forward: "This check is security critical")?
+/// Not from the unspecified, a multicast or the loopback address; a
+/// link-local source is told that the destination is beyond its
+/// scope.
+fn fwd_saddr_ok(net: &NetNamespace, in_dev: &Arc<NetDevice>, hdr: &Ipv6Hdr, skb: &SkBuff) -> bool {
+    let saddr = hdr.src();
+    if saddr.is_unspecified() || saddr.is_multicast() || saddr.is_loopback() {
+        return false;
+    }
+    if saddr.is_link_local() {
+        let err = (icmpv6::ty::DEST_UNREACH, icmpv6::code::NOT_NEIGHBOUR, 0);
+        fwd_error(net, in_dev, hdr, skb, err);
+        return false;
+    }
+    true
+}
+
 fn ip6_forward(
     net: &NetNamespace,
     in_dev: &Arc<NetDevice>,
@@ -554,50 +624,20 @@ fn ip6_forward(
     rt: &Rt6Info,
     mut skb: Box<SkBuff>,
 ) {
-    let saddr = hdr.src();
-    let daddr = hdr.dst();
     if hdr.hop_limit <= 1 {
-        let len = skb.len();
-        if let Ok(mut orig) = crate::util::kmem::try_vec(len, 0u8)
-            && skb.view().copy_bits(0, &mut orig)
-        {
-            icmpv6::icmpv6_send(
-                net,
-                in_dev,
-                &icmpv6::Icmp6Send {
-                    orig_saddr: saddr,
-                    orig_daddr: daddr,
-                    orig_nexthdr: hdr.nexthdr,
-                    orig_pkt: &orig,
-                    err_type: icmpv6::ty::TIME_EXCEED,
-                    err_code: icmpv6::code::EXC_HOPLIMIT,
-                    info: 0,
-                },
-            );
-        }
+        let err = (icmpv6::ty::TIME_EXCEED, icmpv6::code::EXC_HOPLIMIT, 0);
+        fwd_error(net, in_dev, &hdr, &skb, err);
         net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
         return;
     }
 
+    if rt.dev.ifindex() != in_dev.ifindex() && !fwd_saddr_ok(net, in_dev, &hdr, &skb) {
+        net.mib.ip6.inc(IPSTATS_MIB_INADDRERRORS);
+        return;
+    }
+
     if skb.len() > rt.mtu as usize {
-        let len = skb.len();
-        if let Ok(mut orig) = crate::util::kmem::try_vec(len, 0u8)
-            && skb.view().copy_bits(0, &mut orig)
-        {
-            icmpv6::icmpv6_send(
-                net,
-                in_dev,
-                &icmpv6::Icmp6Send {
-                    orig_saddr: saddr,
-                    orig_daddr: daddr,
-                    orig_nexthdr: hdr.nexthdr,
-                    orig_pkt: &orig,
-                    err_type: icmpv6::ty::PKT_TOOBIG,
-                    err_code: 0,
-                    info: rt.mtu,
-                },
-            );
-        }
+        fwd_error(net, in_dev, &hdr, &skb, (icmpv6::ty::PKT_TOOBIG, 0, rt.mtu));
         net.mib.ip6.inc(IPSTATS_MIB_FRAGFAILS);
         return;
     }
@@ -625,7 +665,6 @@ fn ip6_local_deliver(
     mut hdr: Ipv6Hdr,
     mut skb: Box<SkBuff>,
 ) {
-    let saddr = hdr.src();
     let daddr = hdr.dst();
     let mut nexthdr = hdr.nexthdr;
     let mut nexthdr_off = 6usize;
@@ -641,9 +680,7 @@ fn ip6_local_deliver(
                     net,
                     dev,
                     &skb,
-                    saddr,
-                    daddr,
-                    hdr.nexthdr,
+                    &hdr,
                     icmpv6::code::UNK_NEXTHDR,
                     nexthdr_off as u32,
                 );
@@ -667,16 +704,7 @@ fn ip6_local_deliver(
                     daddr.is_multicast(),
                 ) {
                     if let Some(ptr) = param_ptr {
-                        send_param_prob(
-                            net,
-                            dev,
-                            &skb,
-                            saddr,
-                            daddr,
-                            hdr.nexthdr,
-                            icmpv6::code::UNK_OPTION,
-                            ptr,
-                        );
+                        send_param_prob(net, dev, &skb, &hdr, icmpv6::code::UNK_OPTION, ptr);
                     }
                     net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
                     return;
@@ -703,9 +731,7 @@ fn ip6_local_deliver(
                         net,
                         dev,
                         &skb,
-                        saddr,
-                        daddr,
-                        hdr.nexthdr,
+                        &hdr,
                         icmpv6::code::HDR_FIELD,
                         (off + 2) as u32,
                     );
@@ -733,16 +759,7 @@ fn ip6_local_deliver(
                 match net.frags6.add(net, skb, off, nexthdr_off, fh) {
                     Reasm6::Pending | Reasm6::Invalid => return,
                     Reasm6::ParamProblem { skb: bad, ptr } => {
-                        send_param_prob(
-                            net,
-                            dev,
-                            &bad,
-                            saddr,
-                            daddr,
-                            hdr.nexthdr,
-                            icmpv6::code::HDR_FIELD,
-                            ptr,
-                        );
+                        send_param_prob(net, dev, &bad, &hdr, icmpv6::code::HDR_FIELD, ptr);
                         return;
                     }
                     Reasm6::Complete {
@@ -812,9 +829,7 @@ fn ip6_local_deliver(
                         net,
                         dev,
                         &skb,
-                        saddr,
-                        daddr,
-                        hdr.nexthdr,
+                        &hdr,
                         icmpv6::code::UNK_NEXTHDR,
                         nexthdr_off as u32,
                     );
@@ -860,14 +875,13 @@ fn parse_tlv_options(opts: &[u8], base_off: usize, dst_multicast: bool) -> Resul
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// ICMPv6 Parameter Problem `code` for the packet `skb` with header
+/// `hdr`, pointing at byte `ptr` (Linux `icmpv6_param_prob`)
 fn send_param_prob(
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
     skb: &SkBuff,
-    saddr: Ipv6Addr,
-    daddr: Ipv6Addr,
-    nexthdr: u8,
+    hdr: &Ipv6Hdr,
     code: u8,
     ptr: u32,
 ) {
@@ -882,9 +896,9 @@ fn send_param_prob(
             net,
             dev,
             &icmpv6::Icmp6Send {
-                orig_saddr: saddr,
-                orig_daddr: daddr,
-                orig_nexthdr: nexthdr,
+                orig_saddr: hdr.src(),
+                orig_daddr: hdr.dst(),
+                orig_nexthdr: hdr.nexthdr,
                 orig_pkt: &orig,
                 err_type: icmpv6::ty::PARAMPROB,
                 err_code: code,
@@ -1076,6 +1090,32 @@ pub fn ip6_link_failure(skb: Box<SkBuff>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The walk over a quoted packet's extension headers (Linux
+    /// ipv6_skip_exthdr)
+    #[test]
+    fn skip_exthdr_walks() {
+        // Hop-by-hop (8 bytes), routing (16), first fragment, then UDP
+        let mut p = [0u8; 40];
+        (p[0], p[1]) = (NEXTHDR_ROUTING, 0);
+        (p[8], p[9]) = (NEXTHDR_FRAGMENT, 1);
+        p[24] = NEXTHDR_UDP;
+        assert_eq!(skip_exthdr(&p, 0, NEXTHDR_HOP), Some((32, NEXTHDR_UDP)));
+        // A later fragment's data is no header
+        p[27] = 8;
+        assert_eq!(
+            skip_exthdr(&p, 0, NEXTHDR_HOP),
+            Some((24, NEXTHDR_FRAGMENT))
+        );
+        // An authentication header counts in 4-byte words, less two
+        let mut a = [0u8; 16];
+        (a[0], a[1]) = (NEXTHDR_TCP, 1);
+        assert_eq!(skip_exthdr(&a, 0, NEXTHDR_AUTH), Some((12, NEXTHDR_TCP)));
+        // No next header, a header cut short, and no header at all
+        assert_eq!(skip_exthdr(&p, 0, NEXTHDR_NONE), None);
+        assert_eq!(skip_exthdr(&p[..10], 0, NEXTHDR_HOP), None);
+        assert_eq!(skip_exthdr(&p, 7, NEXTHDR_UDP), Some((7, NEXTHDR_UDP)));
+    }
     use crate::net::csum;
     use alloc::format;
 

@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::gfx::fb::FbSurface;
+use crate::gfx::fb::{FbSurface, GlyphImage};
 use crate::gfx::font::{DEFAULT_FONT, Font};
 use crate::gfx::{BOOT_FRAMEBUFFER, Color, FramebufferInfo};
 use crate::hw::mmio::IoMem;
@@ -312,8 +312,17 @@ impl FbConState {
 
     fn blit_cell_glyph(&self, x: u32, y: u32, glyph: u16, fg: Color, bg: Color) {
         if let Some(ref f) = self.custom_font {
-            self.surface
-                .blit_glyph_dims(x, y, f.width, f.height, f.glyph(glyph), fg, bg);
+            self.surface.blit_glyph_dims(
+                x,
+                y,
+                &GlyphImage {
+                    width: f.width,
+                    height: f.height,
+                    data: f.glyph(glyph),
+                    fg,
+                    bg,
+                },
+            );
         } else {
             self.surface.blit_glyph(
                 x,
@@ -392,10 +401,6 @@ impl FbCon {
 }
 
 impl Consw for FbCon {
-    fn name(&self) -> &'static str {
-        "frame buffer device"
-    }
-
     fn default_size(&self) -> (usize, usize) {
         let g = self.state.lock();
         if let Some(st) = g.as_ref() {
@@ -424,40 +429,6 @@ impl Consw for FbCon {
                 0
             };
             vc.set_hi_font_mask(hi);
-        }
-    }
-
-    fn con_clear(&self, vc: &VcState, sy: usize, sx: usize, height: usize, width: usize) {
-        let need_flush = {
-            let Some(mut guard) = self.lock_state() else {
-                return;
-            };
-            let Some(st) = guard.as_mut() else {
-                return;
-            };
-            if st.blanked || height == 0 || width == 0 {
-                return;
-            }
-            if let Some((cx, cy)) = st.cursor_drawn
-                && cy >= sy
-                && cy < sy + height
-                && cx >= sx
-                && cx < sx + width
-            {
-                st.cursor_drawn = None;
-            }
-            let (_, erase_attr) = VcState::decode_cell_with(vc.hi_font_mask, vc.erase_char);
-            let (_, bg) = vga_attr_colors(&vc.palette, erase_attr);
-            let (fw, fh) = st.font_dims();
-            let px = (sx as u32).saturating_mul(fw);
-            let py = (sy as u32).saturating_mul(fh);
-            let pw = (width as u32).saturating_mul(fw);
-            let ph = (height as u32).saturating_mul(fh);
-            st.surface.fill_rect(px, py, pw, ph, bg);
-            st.mark_dirty(px, py, pw, ph)
-        };
-        if need_flush {
-            schedule_fbcon_flush();
         }
     }
 

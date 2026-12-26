@@ -16,16 +16,22 @@
 //! - PTRACE_LISTEN_NOT_EVENT: LISTEN is ESRCH for a running tracee and
 //!   EIO in a signal-delivery stop; in an INTERRUPT's PTRACE_EVENT_STOP
 //!   trap it listens until the next INTERRUPT
+//! - PTRACE_LISTEN_KILL: a SIGKILL sent while PTRACE_LISTEN runs ends
+//!   the tracee, each of 1500 times: one that arrives while the request
+//!   holds the tracee in its stop is acted on when the request lets go
 
 use crate::helpers::sleep_ms;
 use crate::signal::jobctl::{in_child, kill_reap, wait_within};
 use crate::signal::ptrace::exit::stat_state;
+use core::sync::atomic::Ordering;
 use hk_syscall::{
-    PTRACE_ATTACH, PTRACE_CONT, PTRACE_GETSIGINFO, PTRACE_INTERRUPT, PTRACE_LISTEN, PTRACE_SEIZE,
-    SigInfo, Zeroable, sys_fork, sys_kill, sys_ptrace, sys_rt_sigprocmask, sys_wait4,
+    MAP_ANONYMOUS, MAP_SHARED, Map, PROT_READ, PROT_WRITE, PTRACE_ATTACH, PTRACE_CONT,
+    PTRACE_GETSIGINFO, PTRACE_INTERRUPT, PTRACE_LISTEN, PTRACE_SEIZE, SigInfo, Zeroable, sys_exit,
+    sys_fork, sys_kill, sys_ptrace, sys_rt_sigprocmask, sys_wait4,
 };
 
 const SIGTRAP: i32 = 5;
+const SIGKILL: i32 = 9;
 const SIGUSR1: i32 = 10;
 const SIGCONT: i32 = 18;
 const SIGSTOP: i32 = 19;
@@ -34,6 +40,8 @@ const SIG_SETMASK: i32 = 2;
 const ESRCH: i64 = -3;
 const EIO: i64 = -5;
 const EVENT_STOP: i32 = 128;
+/// PTRACE_LISTEN_KILL's rounds
+const ROUNDS: u32 = 1500;
 
 /// A wait4 status: stopped with `code` (WSTOPSIG and the event)
 const fn stopped(code: i32) -> i32 {
@@ -50,6 +58,7 @@ pub fn run_tests() {
     in_child(b"PTRACE_INTERRUPT_ATTACHED", interrupt_attached);
     in_child(b"PTRACE_LISTEN_CONT", listen_cont);
     in_child(b"PTRACE_LISTEN_NOT_EVENT", listen_not_event);
+    in_child(b"PTRACE_LISTEN_KILL", listen_kill);
 }
 
 /// A child that spins in user space (`spin`) or sleeps in a loop
@@ -230,4 +239,80 @@ fn listen_not_event() -> i32 {
         }
         0
     })
+}
+
+/// wait4 of `c` within 2 s, first without sleeping: its status
+fn waits(c: i64) -> Option<i32> {
+    let mut st = 0i32;
+    for i in 0..2200 {
+        if sys_wait4(c, Some(&mut st), WNOHANG, None) == c {
+            return Some(st);
+        }
+        if i >= 200 {
+            sleep_ms(1);
+        }
+    }
+    None
+}
+
+/// A tracee seized and in a PTRACE_INTERRUPT's trap
+fn trapped_tracee() -> Option<i64> {
+    let c = spawn(false);
+    let ok = sys_ptrace(PTRACE_SEIZE, c, 0, 0) == 0
+        && sys_ptrace(PTRACE_INTERRUPT, c, 0, 0) == 0
+        && waits(c) == Some(event_stop(SIGTRAP));
+    if ok {
+        return Some(c);
+    }
+    kill_reap(c);
+    None
+}
+
+fn listen_kill() -> i32 {
+    let Ok(m) = Map::new(
+        4096,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANONYMOUS,
+        -1,
+        0,
+    ) else {
+        return 1;
+    };
+    // Word 0: the round whose tracee, word 1, the killer is to kill
+    let (round, target) = (m.word(0), m.word(4));
+    let killer = sys_fork();
+    if killer == 0 {
+        for r in 1..=ROUNDS {
+            while round.load(Ordering::Acquire) != r {
+                core::hint::spin_loop();
+            }
+            // A delay that sweeps the request's first microseconds
+            for _ in 0..(r * 7) % 400 {
+                core::hint::spin_loop();
+            }
+            sys_kill(i64::from(target.load(Ordering::Acquire)), SIGKILL as u32);
+        }
+        sys_exit(0);
+    }
+    let mut step = 0;
+    for r in 1..=ROUNDS {
+        let Some(c) = trapped_tracee() else {
+            step = 2;
+            break;
+        };
+        target.store(c as u32, Ordering::Release);
+        round.store(r, Ordering::Release);
+        sys_ptrace(PTRACE_LISTEN, c, 0, 0);
+        if waits(c) != Some(SIGKILL) {
+            // Asleep with SIGKILL pending: a second one is not queued,
+            // an interrupt ends the trap it listens in
+            sys_ptrace(PTRACE_INTERRUPT, c, 0, 0);
+            waits(c);
+            step = 3;
+            break;
+        }
+    }
+    kill_reap(killer);
+    m.unmap();
+    step
 }

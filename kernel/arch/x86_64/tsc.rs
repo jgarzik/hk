@@ -4,7 +4,6 @@
 //! CPU cycles. On modern processors with invariant TSC, it runs at a constant
 //! rate regardless of CPU frequency changes, making it ideal for timekeeping.
 
-use super::io;
 use crate::printkln;
 
 /// TSC clocksource implementation
@@ -23,10 +22,8 @@ impl TscClockSource {
             printkln!("TSC: Warning - invariant TSC not detected, clock may drift");
         }
 
-        // Calibrate TSC frequency against PIT
-        let frequency_hz = calibrate_tsc_frequency();
-
-        Some(Self { frequency_hz })
+        // Calibrated against the PIT before the other CPUs started
+        Some(Self { frequency_hz: hz() })
     }
 
     /// Get the calibrated TSC frequency in Hz
@@ -70,45 +67,37 @@ fn has_invariant_tsc() -> bool {
     edx & (1 << 8) != 0
 }
 
-/// Calibrate TSC frequency using PIT channel 2
-///
-/// Measures TSC ticks over a known PIT interval to determine frequency.
-fn calibrate_tsc_frequency() -> u64 {
-    const CALIBRATION_MS: u64 = 10;
-    const PIT_FREQ: u64 = 1193182; // PIT frequency in Hz
+/// The TSC's frequency in Hz: measured once, by the first caller,
+/// which is the boot CPU before it starts the others (their bring-up
+/// is timed with it, `delay_ms` and `after_ms`; Linux tsc_early_init)
+static TSC_HZ: spin::Once<u64> = spin::Once::new();
 
-    let pit_count = ((PIT_FREQ * CALIBRATION_MS) / 1000) as u16;
+/// The TSC's frequency in Hz, calibrated against the PIT at the first
+/// call (boot CPU, interrupts off)
+pub fn hz() -> u64 {
+    *TSC_HZ.call_once(calibrate)
+}
 
-    // Set up PIT channel 2 for one-shot countdown
-    // Enable speaker gate (bit 0) for PIT channel 2, disable speaker (bit 1)
-    let gate = io::inb(0x61);
-    io::outb(0x61, (gate & 0xFC) | 0x01);
+/// Count the TSC over one PIT interval
+fn calibrate() -> u64 {
+    const CALIBRATION_MS: u32 = 10;
+    let mut start = 0;
+    super::pit::wait_ms(CALIBRATION_MS, || start = read_tsc());
+    (read_tsc() - start) * 1000 / u64::from(CALIBRATION_MS)
+}
 
-    // Configure PIT channel 2: mode 0 (interrupt on terminal count)
-    // 0xB0 = Channel 2 (bits 7-6), lobyte/hibyte (bits 5-4), mode 0 (bits 3-1), binary (bit 0)
-    io::outb(0x43, 0xB0);
+/// The TSC's value `ms` milliseconds from now: a deadline to compare
+/// [`read_tsc`] with
+pub fn after_ms(ms: u32) -> u64 {
+    read_tsc() + u64::from(ms) * hz() / 1000
+}
 
-    // Load count (low byte first, then high byte)
-    io::outb(0x42, (pit_count & 0xFF) as u8);
-    io::outb(0x42, ((pit_count >> 8) & 0xFF) as u8);
-
-    // Read starting TSC
-    let tsc_start = TscClockSource::read_tsc();
-
-    // Wait for PIT to count down (poll OUT pin via port 0x61 bit 5)
-    while (io::inb(0x61) & 0x20) == 0 {
+/// Busy-wait `ms` milliseconds on the TSC (Linux delay_tsc)
+pub fn delay_ms(ms: u32) {
+    let end = after_ms(ms);
+    while read_tsc() < end {
         core::hint::spin_loop();
     }
-
-    // Read ending TSC
-    let tsc_end = TscClockSource::read_tsc();
-
-    // Restore speaker gate
-    io::outb(0x61, gate);
-
-    // Calculate frequency
-    let tsc_elapsed = tsc_end - tsc_start;
-    (tsc_elapsed * 1000) / CALIBRATION_MS
 }
 
 /// Global function to read TSC (for use when TscClockSource isn't available)

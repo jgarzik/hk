@@ -43,9 +43,7 @@ use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 use crate::util::pod::IntoBytes;
 
-// =============================================================================
 // Fanotify Init Flags (Linux ABI)
-// =============================================================================
 
 /// Close-on-exec for fanotify fd
 pub const FAN_CLOEXEC: u32 = 0x00000001;
@@ -95,9 +93,7 @@ const FAN_INIT_VALID: u32 = FAN_CLOEXEC
     | FAN_REPORT_TARGET_FID
     | FAN_REPORT_PIDFD;
 
-// =============================================================================
 // Fanotify Mark Flags (Linux ABI)
-// =============================================================================
 
 /// Add mask to mark
 pub const FAN_MARK_ADD: u32 = 0x00000001;
@@ -122,111 +118,12 @@ pub const FAN_MARK_EVICTABLE: u32 = 0x00000200;
 /// Ignore mark (newer form)
 pub const FAN_MARK_IGNORE: u32 = 0x00000400;
 
-/// Mark inode (default, no flag set)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_MARK_INODE: u32 = 0x00000000;
-
-// =============================================================================
 // Fanotify Event Masks (Linux ABI)
-// =============================================================================
-
-/// File was accessed
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_ACCESS: u64 = 0x00000001;
-/// File was modified
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_MODIFY: u64 = 0x00000002;
-/// Metadata changed
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_ATTRIB: u64 = 0x00000004;
-/// Writable file closed
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_CLOSE_WRITE: u64 = 0x00000008;
-/// Unwritable file closed
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_CLOSE_NOWRITE: u64 = 0x00000010;
-/// File was opened
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_OPEN: u64 = 0x00000020;
-/// File was moved from X
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_MOVED_FROM: u64 = 0x00000040;
-/// File was moved to Y
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_MOVED_TO: u64 = 0x00000080;
-/// File was created in watched directory
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_CREATE: u64 = 0x00000100;
-/// File was deleted from watched directory
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_DELETE: u64 = 0x00000200;
-/// Watched file/directory was deleted
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_DELETE_SELF: u64 = 0x00000400;
-/// Watched file/directory was moved
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_MOVE_SELF: u64 = 0x00000800;
-/// File was opened for execution
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_OPEN_EXEC: u64 = 0x00001000;
 
 /// Event queue overflowed
 pub const FAN_Q_OVERFLOW: u64 = 0x00004000;
-/// Filesystem error
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_FS_ERROR: u64 = 0x00008000;
 
-/// File open permission event
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_OPEN_PERM: u64 = 0x00010000;
-/// File access permission event
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_ACCESS_PERM: u64 = 0x00020000;
-/// File open execute permission event
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_OPEN_EXEC_PERM: u64 = 0x00040000;
-
-/// Helper: close (write + nowrite)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_CLOSE: u64 = FAN_CLOSE_WRITE | FAN_CLOSE_NOWRITE;
-/// Helper: move (from + to)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_MOVE: u64 = FAN_MOVED_FROM | FAN_MOVED_TO;
-
-/// Event occurred on directory
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_ONDIR: u64 = 0x40000000;
-/// Interested in events on children (only for directories)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_EVENT_ON_CHILD: u64 = 0x08000000;
-
-/// Rename event (requires FAN_REPORT_NAME)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_RENAME: u64 = 0x10000000;
-
-/// All notification events (no permission events)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_ALL_EVENTS: u64 = FAN_ACCESS
-    | FAN_MODIFY
-    | FAN_ATTRIB
-    | FAN_CLOSE_WRITE
-    | FAN_CLOSE_NOWRITE
-    | FAN_OPEN
-    | FAN_MOVED_FROM
-    | FAN_MOVED_TO
-    | FAN_CREATE
-    | FAN_DELETE
-    | FAN_DELETE_SELF
-    | FAN_MOVE_SELF
-    | FAN_OPEN_EXEC;
-
-/// Permission events
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_ALL_PERM_EVENTS: u64 = FAN_OPEN_PERM | FAN_ACCESS_PERM | FAN_OPEN_EXEC_PERM;
-
-// =============================================================================
 // Fanotify Event Metadata (Linux ABI)
-// =============================================================================
 
 /// fanotify_event_metadata - Linux ABI
 #[repr(C)]
@@ -264,16 +161,12 @@ pub const FANOTIFY_METADATA_VERSION: u8 = 3;
 /// Size of metadata structure
 pub const FANOTIFY_METADATA_SIZE: usize = core::mem::size_of::<FanotifyEventMetadata>();
 
-// =============================================================================
 // Maximum queued events
-// =============================================================================
 
 /// Maximum queued events per instance (default)
 const FANOTIFY_MAX_QUEUED_EVENTS: usize = 16384;
 
-// =============================================================================
 // Fanotify Mark
-// =============================================================================
 
 /// A fanotify mark on an inode, mount, or filesystem
 struct FanotifyMark {
@@ -292,9 +185,7 @@ impl FanotifyMark {
     }
 }
 
-// =============================================================================
 // Fanotify Event
-// =============================================================================
 
 /// A queued fanotify event
 #[derive(Clone, Copy)]
@@ -318,9 +209,7 @@ static OVERFLOW_EVENT: FanotifyEvent = FanotifyEvent {
     pid: 0,
 };
 
-// =============================================================================
 // Fanotify Instance
-// =============================================================================
 
 /// A group's marks (Linux: the marks a group holds, under
 /// group->mark_mutex)
@@ -478,9 +367,7 @@ impl Fanotify {
     }
 }
 
-// =============================================================================
 // File Operations
-// =============================================================================
 
 /// File operations for fanotify
 pub struct FanotifyFileOps;
@@ -528,9 +415,7 @@ impl FileOps for FanotifyFileOps {
     }
 }
 
-// =============================================================================
 // Syscall Interface
-// =============================================================================
 
 /// Create a new fanotify instance
 pub fn create_fanotify(init_flags: u32) -> Result<FileRef, KernelError> {
@@ -538,8 +423,8 @@ pub fn create_fanotify(init_flags: u32) -> Result<FileRef, KernelError> {
 
     // Create dummy dentry for fanotify
 
-    // Determine file flags
-    let mut file_flags = flags::O_RDONLY;
+    // O_RDWR (Linux fanotify_init), as F_GETFL and fdinfo show
+    let mut file_flags = flags::O_RDWR;
     if init_flags & FAN_NONBLOCK != 0 {
         file_flags |= flags::O_NONBLOCK;
     }
@@ -558,9 +443,7 @@ pub fn get_fanotify(file: &File) -> Option<Arc<Fanotify>> {
     file.private_arc::<Fanotify>()
 }
 
-// =============================================================================
 // Syscall Handlers
-// =============================================================================
 
 /// sys_fanotify_init(flags, event_f_flags) - create fanotify instance
 pub fn sys_fanotify_init(init_flags: u32, event_f_flags: u32) -> KernelResult<crate::task::Fd> {
@@ -689,7 +572,8 @@ pub fn sys_fanotify_mark(
     }
 
     // Target ID by mark type: the superblock's dev_id for a filesystem
-    // or (simplified) a mount mark, else the inode number
+    // mark and for a mount mark (not the mount: BUGS.md), else the inode
+    // number
     let inode = dentry.get_inode();
     let target_id = if (mark_flags & (FAN_MARK_FILESYSTEM | FAN_MARK_MOUNT)) != 0 {
         inode

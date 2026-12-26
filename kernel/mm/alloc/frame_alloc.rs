@@ -122,9 +122,7 @@ impl FrameAllocator {
         (pg.is_head() && pg.compound_order() == HUGE_ORDER).then_some((z, p))
     }
 
-    // =========================================================================
     // First-class OwnedFrame / Folio allocation API
-    // =========================================================================
 
     /// Allocate a single uniquely-owned 4 KiB kernel frame (`Gfp::KERNEL`).
     #[track_caller]
@@ -145,7 +143,7 @@ impl FrameAllocator {
     /// (`Gfp::KERNEL | Gfp::ZERO`).
     #[track_caller]
     pub fn alloc_zeroed_frame(&self) -> Option<OwnedFrame> {
-        self.alloc_frame_gfp(Gfp::KERNEL.with(Gfp::ZERO))
+        self.alloc_frame_gfp(Gfp::KERNEL | Gfp::ZERO)
     }
 
     /// Allocate a uniquely-owned contiguous block of `2^order` frames with `gfp`.
@@ -161,7 +159,7 @@ impl FrameAllocator {
     /// automatically when `order > 0` so refcounts live on the head page).
     #[track_caller]
     pub fn alloc_folio(&self, order: u32, gfp: Gfp) -> Option<Folio> {
-        let flags = if order > 0 { gfp.with(Gfp::COMP) } else { gfp };
+        let flags = if order > 0 { gfp | Gfp::COMP } else { gfp };
         let phys = self.alloc_pages(order, flags)?;
         // SAFETY: freshly allocated, page-aligned RAM frame (or compound head
         // for `order > 0`) with refcount 1 owned by the returned `Folio`.
@@ -237,9 +235,7 @@ impl FrameAllocator {
         self.ours(frame).map_or(0, |(z, p)| z.count(p))
     }
 
-    // =========================================================================
     // Typed PhysAddr wrappers
-    // =========================================================================
 
     /// Drop `n` references at once, by typed [`PhysAddr`](crate::mm::PhysAddr).
     #[inline]
@@ -271,32 +267,7 @@ impl FrameAllocator {
         }
     }
 
-    // =========================================================================
     // Huge Page Support (2MB = 512 frames)
-    // =========================================================================
-
-    /// Allocate a 2MB-aligned compound huge page with `gfp`
-    #[cfg(test)]
-    pub(in crate::mm::alloc) fn alloc_huge_gfp(&self, gfp: Gfp) -> Option<u64> {
-        self.node
-            .alloc_pages(HUGE_ORDER, gfp.with(Gfp::COMP))
-            .map(phys)
-    }
-
-    /// Allocate a 2MB huge page for user data, if one is free at once
-    /// (no drain: the fault falls back to 4KB pages)
-    #[cfg(test)]
-    pub(in crate::mm::alloc) fn alloc_huge(&self) -> Option<u64> {
-        self.alloc_huge_gfp(Gfp::TRANSHUGE_LIGHT)
-    }
-
-    /// Free a 2MB huge page whatever its count
-    #[cfg(test)]
-    pub(in crate::mm::alloc) fn free_huge(&self, frame: u64) {
-        if let Some((z, p)) = self.huge(frame) {
-            z.free_pages(p, HUGE_ORDER);
-        }
-    }
 
     /// A huge page was split into 512 4KB mappings: every frame now
     /// carries the head's count, so each is released by its own PTE
@@ -304,12 +275,6 @@ impl FrameAllocator {
         if let Some((z, p)) = self.huge(frame) {
             z.split(p);
         }
-    }
-
-    /// Take a reference on a huge page unless it is free
-    #[cfg(test)]
-    pub(in crate::mm::alloc) fn incref_huge(&self, frame: u64) -> bool {
-        self.huge(frame).is_some_and(|(z, p)| z.get(p))
     }
 
     /// Drop a reference on a huge page; true if that freed it
@@ -322,15 +287,7 @@ impl FrameAllocator {
         self.huge(frame).map_or(0, |(z, p)| z.count(p))
     }
 
-    /// `frame` heads an allocated 2MB huge page
-    #[cfg(test)]
-    pub(in crate::mm::alloc) fn is_huge_page(&self, frame: u64) -> bool {
-        self.refcount_huge(frame) > 0
-    }
-
-    // =========================================================================
     // Contiguous runs and statistics
-    // =========================================================================
 
     /// Allocate `n` physically contiguous frames (aligned to n rounded
     /// up to a power of two), each with count 1 and freed one by one:
@@ -460,6 +417,14 @@ mod tests {
         BASE + (i * FRAME_SIZE) as u64
     }
 
+    /// A 2MB compound page, if one is free at once (as the huge fault
+    /// allocates it)
+    fn alloc_huge(a: &FrameAllocator) -> Option<u64> {
+        a.node
+            .alloc_pages(HUGE_ORDER, Gfp::TRANSHUGE_LIGHT | Gfp::COMP)
+            .map(phys)
+    }
+
     #[test]
     fn unfreed_frames_are_never_handed_out() {
         let (a, _m) = fa(1000);
@@ -493,10 +458,8 @@ mod tests {
             a.incref(f);
             assert!(!a.decref(f));
             assert_eq!(a.refcount(f), 0);
-            a.free_huge(f);
-            a.incref_huge(f);
             assert!(!a.decref_huge(f));
-            assert!(!a.is_huge_page(f));
+            assert_eq!(a.refcount_huge(f), 0);
         }
         assert_eq!(a.free_frames(), free);
     }
@@ -531,15 +494,15 @@ mod tests {
     fn huge_pages_aligned_and_split() {
         // 1100 frames: one full 2MB run (frames 512..1023)
         let (a, _m) = fa(1100);
-        let h = a.alloc_huge().expect("huge");
+        let h = alloc_huge(&a).expect("huge");
         assert_eq!(h, pa(512));
-        assert!(a.is_huge_page(h));
-        assert_eq!(a.alloc_huge(), None);
+        assert_eq!(a.refcount_huge(h), 1);
+        assert_eq!(alloc_huge(&a), None);
         assert!(a.decref_huge(h));
-        let h = a.alloc_huge().unwrap();
+        let h = alloc_huge(&a).unwrap();
         let free = a.free_frames();
         a.split_huge(h);
-        assert!(!a.is_huge_page(h));
+        assert_eq!(a.refcount_huge(h), 0);
         assert_eq!(a.refcount(pa(1023)), 1);
         // A shared (forked) tail frame survives one put
         a.incref(pa(600));

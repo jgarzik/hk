@@ -614,19 +614,9 @@ impl<A: Default + Send + Sync + 'static> FibRules<A> {
         nl: NlInfo,
         ext: &ExtAck,
     ) -> Result<(), KernelError> {
+        // Any action is taken (Linux fib_newrule): one the lookup does
+        // not know fails it (`action_table`)
         let (mut rule, user_pref) = nl2rule(self.ops, &req.h, &req.a, ext)?;
-        if !matches!(
-            rule.action,
-            FR_ACT_TO_TBL
-                | FR_ACT_GOTO
-                | FR_ACT_NOP
-                | FR_ACT_BLACKHOLE
-                | FR_ACT_UNREACHABLE
-                | FR_ACT_PROHIBIT
-        ) {
-            ext.msg("Invalid rule action");
-            return Err(KernelError::InvalidArgument);
-        }
         nl2rule_locked(self, net, &mut rule, user_pref, ext)?;
         if nlflags & NLM_F_EXCL != 0 {
             let g = crate::sync::rcu::read_lock();
@@ -652,7 +642,10 @@ impl<A: Default + Send + Sync + 'static> FibRules<A> {
         nl: NlInfo,
         ext: &ExtAck,
     ) -> Result<(), KernelError> {
-        let (nlrule, user_pref) = nl2rule(self.ops, &req.h, &req.a, ext)?;
+        let (mut nlrule, user_pref) = nl2rule(self.ops, &req.h, &req.a, ext)?;
+        // As for a new rule (Linux fib_delrule): a backward goto is
+        // refused before any rule is looked for
+        nl2rule_locked(self, net, &mut nlrule, user_pref, ext)?;
         let gone = self.remove_matching(&req.h, &nlrule, user_pref, &req.a.tb)?;
         notify_rule(net, self, gone.item(), RTM_DELRULE, nl);
         gone.defer();
@@ -989,7 +982,6 @@ fn rule_matches<A>(r: &FibRule<A>, nl: &FibRule<A>, user_pref: bool) -> bool {
     (nl.action == 0 || r.action == nl.action)
         && (nl.table == 0 || r.table == nl.table)
         && (!user_pref || r.pref == nl.pref)
-        && (nl.target == 0 || r.target == nl.target)
         && (nl.iifname[0] == 0 || r.iifname == nl.iifname)
         && (nl.oifname[0] == 0 || r.oifname == nl.oifname)
         && (nl.mark == 0 || r.mark == nl.mark)
@@ -1104,16 +1096,7 @@ fn notify_rule<A: 'static>(
     let built = (|| {
         let mut v = nlmsg_new(size)?;
         let g = crate::sync::rcu::read_lock();
-        fill_rule(
-            &mut NlBuf::new(&mut v, size),
-            rules,
-            &g,
-            r,
-            ty,
-            0,
-            nl.seq,
-            nl.portid,
-        )?;
+        fill_rule(&mut NlBuf::new(&mut v, size), rules, &g, r, ty, 0, nl)?;
         Ok::<_, KernelError>(v)
     })();
     let group = rules.ops.nlgroup;
@@ -1130,10 +1113,9 @@ fn notify_rule<A: 'static>(
     }
 }
 
-/// A rule as a message in `nb` (Linux fib_nl_fill_rule); `g` lets it
-/// see whether a goto resolves. EMSGSIZE, nothing left behind, if it
-/// does not fit.
-#[allow(clippy::too_many_arguments)]
+/// A rule as a message in `nb` for the request `nl` (its sequence and
+/// port; Linux fib_nl_fill_rule); `g` lets it see whether a goto
+/// resolves. EMSGSIZE, nothing left behind, if it does not fit.
 pub fn fill_rule<A: 'static>(
     nb: &mut NlBuf<'_>,
     rules: &FibRules<A>,
@@ -1141,8 +1123,7 @@ pub fn fill_rule<A: 'static>(
     r: &FibRule<A>,
     ty: u16,
     flags: u16,
-    seq: u32,
-    pid: u32,
+    nl: NlInfo,
 ) -> Result<(), KernelError> {
     let mut h = RuleHdr {
         family: rules.ops.family,
@@ -1161,7 +1142,7 @@ pub fn fill_rule<A: 'static>(
         h.flags |= FIB_RULE_OIF_DETACHED;
     }
     // The header is completed by the attributes' fill: written last
-    let m = nb.msg_put(ty, flags, seq, pid, &h.bytes())?;
+    let m = nb.msg_put(ty, flags, nl.seq, nl.portid, &h.bytes())?;
     let start = nb.len() - FIB_RULE_HDR_LEN;
     match rule_attrs_fill(nb, rules, r, &mut h) {
         Ok(()) => {
@@ -1362,7 +1343,7 @@ mod tests {
         let mut v = nlmsg_new(size).unwrap();
         let g = crate::sync::rcu::read_lock();
         let mut nb = NlBuf::new(&mut v, size);
-        assert!(fill_rule(&mut nb, &rs, &g, &r, RTM_NEWRULE, 0, 0, 0).is_ok());
+        assert!(fill_rule(&mut nb, &rs, &g, &r, RTM_NEWRULE, 0, NlInfo::default()).is_ok());
     }
 
     /// Port ranges and masks (Linux fib_rule_port_match)

@@ -44,16 +44,6 @@ fn fs_shared() -> bool {
         .is_some_and(|fs| fs.users.load(core::sync::atomic::Ordering::SeqCst) != 1)
 }
 
-/// The caller has another thread (Linux !thread_group_empty(current))
-fn has_threads() -> bool {
-    let me = current();
-    crate::task::tasklist::TASKLIST
-        .read()
-        .threads(me.pid)
-        .nth(1)
-        .is_some()
-}
-
 /// Linux ns_capable(<owner>, CAP_SYS_ADMIN) and ns_capable(<caller's
 /// user namespace>, CAP_SYS_ADMIN): the caller's own (module doc)
 fn may_install() -> KernelResult<()> {
@@ -94,7 +84,10 @@ impl NsSet {
                 // Linux userns_install: re-entering one's own user
                 // namespace would regain capabilities; a thread group
                 // and an fs context shared share a user namespace
-                if Arc::ptr_eq(u, &self.nsproxy.user_ns) || has_threads() || fs_shared() {
+                if Arc::ptr_eq(u, &self.nsproxy.user_ns)
+                    || !crate::task::tasklist::thread_group_empty(&current())
+                    || fs_shared()
+                {
                     return Err(KernelError::InvalidArgument);
                 }
                 may_install()?;

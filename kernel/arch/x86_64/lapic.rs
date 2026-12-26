@@ -5,8 +5,25 @@
 //! - Enable/configure the Local APIC
 //! - Send Inter-Processor Interrupts (IPIs)
 //! - Handle the APIC timer
+//!
+//! ## Mode
+//!
+//! The registers are reached through the register page (xAPIC) or
+//! through MSRs (x2APIC), and every access goes through one accessor
+//! (`LocalApic::read`, `write` and `icr`) that knows which. The mode is
+//! chosen once, on the boot CPU ([`LocalApic::init`], Linux check_x2apic
+//! and try_to_enable_x2apic), and every other CPU enters it before it
+//! touches its APIC ([`LocalApic::setup_mode`], Linux x2apic_setup).
+//!
+//! hk has no interrupt remapping, so the rule is Linux's without it.
+//! An I/O APIC entry and an MSI address carry an 8-bit destination,
+//! which reaches an x2APIC id only where a hypervisor says so: x2APIC
+//! is entered under KVM, with APIC ids up to 255. Anywhere else x2APIC
+//! that firmware enabled is switched back to xAPIC, unless the boot
+//! CPU's id does not fit xAPIC (a panic, as in Linux) or firmware
+//! locked the mode (it then stays).
 
-use ::core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use ::core::sync::atomic::{AtomicU32, Ordering};
 
 // LAPIC register offsets (from base address)
 const LAPIC_ID: u32 = 0x020; // Local APIC ID
@@ -42,9 +59,6 @@ const ICR_LEVEL_ASSERT: u32 = 0x04000;
 const ICR_LEVEL_DEASSERT: u32 = 0x00000;
 const ICR_TRIGGER_LEVEL: u32 = 0x08000;
 
-// ICR destination shorthand
-const ICR_DEST_FIELD: u32 = 0x00000; // Use destination field
-
 // ICR delivery status
 const ICR_DELIVERY_PENDING: u32 = 0x1000;
 
@@ -54,38 +68,54 @@ const TIMER_MASKED: u32 = 0x10000;
 // Timer divide values
 const TIMER_DIV_16: u32 = 0x3;
 
-/// The LAPIC register page (the same address on every CPU; set once)
-static LAPIC: spin::Once<IoMem> = spin::Once::new();
+/// How the local APICs' registers are reached
+#[derive(Clone, Copy)]
+enum Regs {
+    /// xAPIC: the register page (the same address on every CPU)
+    Mmio(IoMem),
+    /// x2APIC: MSR `x2apic_msr(register)`
+    Msr,
+}
 
-/// The LAPICs run in x2APIC mode (IA32_APIC_BASE.EXTD, as firmware left
-/// them; the same on every CPU): IPIs go through the ICR MSR
-static X2APIC: AtomicBool = AtomicBool::new(false);
+/// The mode every CPU's LAPIC runs in: set once by the boot CPU
+/// ([`LocalApic::init`]) before any other CPU starts
+static LAPIC: spin::Once<Regs> = spin::Once::new();
 
 /// Calibrated LAPIC timer ticks per millisecond (set by BSP, copied by APs)
 static LAPIC_TICKS_PER_MS: AtomicU32 = AtomicU32::new(0);
 
+/// The MSR that is xAPIC register `reg` in x2APIC mode
+const fn x2apic_msr(reg: u32) -> u32 {
+    0x800 + (reg >> 4)
+}
+
 /// Local APIC interface
 pub struct LocalApic {
-    regs: IoMem,
+    regs: Regs,
 }
 
 impl LocalApic {
-    /// Create a new LocalApic instance with the given MMIO base address
+    /// Choose the APIC mode on the boot CPU and enter it; `base` is the
+    /// register page, used in xAPIC mode
     ///
     /// # Safety
-    /// The base address must be a valid, mapped LAPIC MMIO region.
-    pub unsafe fn new(base: u64) -> Self {
-        let p = core::ptr::NonNull::new(base as *mut u8).expect("LAPIC base");
-        // SAFETY: the caller's mapped LAPIC page (4KB of registers)
-        let regs = *LAPIC.call_once(|| unsafe { IoMem::new(p, 4096) });
-        X2APIC.store(
-            rdmsr(IA32_APIC_BASE) & APIC_BASE_EXTD != 0,
-            Ordering::Relaxed,
-        );
+    /// The base address must be a valid, mapped LAPIC MMIO region; on
+    /// the boot CPU, before any other CPU is started.
+    pub unsafe fn init(base: u64) -> Self {
+        let p = core::ptr::NonNull::new(crate::util::addr::fixed::<u8>(base as usize))
+            .expect("LAPIC base");
+        let regs = *LAPIC.call_once(|| {
+            if choose_x2apic() {
+                Regs::Msr
+            } else {
+                // SAFETY: the caller's mapped LAPIC page (4KB of registers)
+                Regs::Mmio(unsafe { IoMem::new(p, 4096) })
+            }
+        });
         Self { regs }
     }
 
-    /// Get a LocalApic instance using the stored global base
+    /// Get a LocalApic instance in the mode the boot CPU chose
     ///
     /// # Panics
     /// Panics if the LAPIC has not been initialized.
@@ -95,21 +125,100 @@ impl LocalApic {
         }
     }
 
+    /// Put this CPU's APIC in the machine's mode, before its first
+    /// register access (Linux x2apic_setup on a secondary CPU): it
+    /// comes out of INIT in xAPIC mode, or as firmware left it
+    pub fn setup_mode(&self) {
+        match self.regs {
+            Regs::Msr => x2apic_enable(),
+            Regs::Mmio(_) => x2apic_disable(),
+        }
+    }
+
+    /// The largest APIC id a CPU may have (Linux apic->max_apic_id):
+    /// 0xFF is xAPIC's broadcast; x2APIC without interrupt remapping is
+    /// limited by the 8-bit I/O APIC and MSI destinations
+    /// (x2apic_set_max_apicid(255))
+    pub fn max_apic_id(&self) -> u32 {
+        match self.regs {
+            Regs::Mmio(_) => 0xFE,
+            Regs::Msr => 0xFF,
+        }
+    }
+
     /// Read a 32-bit LAPIC register
     #[inline]
-    fn read(&self, offset: u32) -> u32 {
-        self.regs.read32(offset as usize)
+    fn read(&self, reg: u32) -> u32 {
+        match self.regs {
+            Regs::Mmio(m) => m.read32(reg as usize),
+            // The registers are the MSRs' low halves
+            Regs::Msr => rdmsr(x2apic_msr(reg)) as u32,
+        }
     }
 
     /// Write a 32-bit LAPIC register
     #[inline]
-    fn write(&self, offset: u32, value: u32) {
-        self.regs.write32(offset as usize, value)
+    fn write(&self, reg: u32, value: u32) {
+        match self.regs {
+            Regs::Mmio(m) => m.write32(reg as usize, value),
+            // SAFETY: an x2APIC register of this CPU, which is in
+            // x2APIC mode (`init`, `setup_mode`); none of them changes
+            // how memory is reached
+            Regs::Msr => unsafe { wrmsr(x2apic_msr(reg), u64::from(value)) },
+        }
     }
 
-    /// Get this CPU's APIC ID
-    pub fn id(&self) -> u8 {
-        ((self.read(LAPIC_ID) >> 24) & 0xFF) as u8
+    /// Send the interrupt command `cmd` (ICR bits 0-31) to the CPU with
+    /// APIC id `dest`; the caller has interrupts off, so an interrupt
+    /// handler's command cannot interleave with this one.
+    ///
+    /// xAPIC: once the previous command has left (Linux
+    /// __xapic_wait_icr_idle), the destination and then the command;
+    /// MMIO stores keep program order with earlier stores. x2APIC: both
+    /// in one MSR write (Linux native_x2apic_icr_write), which is not
+    /// serializing, so earlier stores (a queued call) are fenced first
+    /// (Linux weak_wrmsr_fence).
+    fn icr(&self, dest: u32, cmd: u32) {
+        match self.regs {
+            Regs::Mmio(m) => {
+                self.wait_icr_idle();
+                m.write32(LAPIC_ICR_HIGH as usize, dest << 24);
+                m.write32(LAPIC_ICR_LOW as usize, cmd);
+            }
+            Regs::Msr => {
+                // SAFETY: fences, then a write of this CPU's x2APIC ICR
+                unsafe {
+                    core::arch::asm!(
+                        "mfence",
+                        "lfence",
+                        "wrmsr",
+                        in("ecx") x2apic_msr(LAPIC_ICR_LOW),
+                        in("eax") cmd,
+                        in("edx") dest,
+                        options(nostack)
+                    )
+                };
+            }
+        }
+    }
+
+    /// Wait until the last command has left this CPU's APIC (xAPIC's
+    /// delivery status; x2APIC has none, a command is sent when its
+    /// write returns)
+    fn wait_icr_idle(&self) {
+        if let Regs::Mmio(m) = self.regs {
+            while m.read32(LAPIC_ICR_LOW as usize) & ICR_DELIVERY_PENDING != 0 {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Get this CPU's APIC ID: xAPIC's 8 bits, x2APIC's 32
+    pub fn id(&self) -> u32 {
+        match self.regs {
+            Regs::Mmio(_) => self.read(LAPIC_ID) >> 24,
+            Regs::Msr => self.read(LAPIC_ID),
+        }
     }
 
     /// Get the LAPIC version
@@ -171,57 +280,28 @@ impl LocalApic {
         (self.version() >> 16) & 0xFF
     }
 
-    /// Wait for IPI delivery to complete
-    fn wait_for_ipi(&self) {
-        // Poll the delivery status bit
-        while (self.read(LAPIC_ICR_LOW) & ICR_DELIVERY_PENDING) != 0 {
-            core::hint::spin_loop();
-        }
-    }
-
-    /// Send an INIT IPI to another processor
-    pub fn send_init(&self, apic_id: u8) {
-        // Set destination APIC ID in high register
-        self.write(LAPIC_ICR_HIGH, u32::from(apic_id) << 24);
-
-        // Send INIT IPI (level triggered, assert)
-        self.write(
-            LAPIC_ICR_LOW,
-            ICR_INIT | ICR_LEVEL_ASSERT | ICR_TRIGGER_LEVEL | ICR_DEST_FIELD,
-        );
-
-        self.wait_for_ipi();
-
-        // Deassert INIT
-        self.write(LAPIC_ICR_HIGH, u32::from(apic_id) << 24);
-        self.write(
-            LAPIC_ICR_LOW,
-            ICR_INIT | ICR_LEVEL_DEASSERT | ICR_TRIGGER_LEVEL | ICR_DEST_FIELD,
-        );
-
-        self.wait_for_ipi();
+    /// Send an INIT IPI to another processor: asserted, then
+    /// deasserted (Linux wakeup_secondary_cpu_via_init)
+    pub fn send_init(&self, apic_id: u32) {
+        self.icr(apic_id, ICR_INIT | ICR_LEVEL_ASSERT | ICR_TRIGGER_LEVEL);
+        self.wait_icr_idle();
+        self.icr(apic_id, ICR_INIT | ICR_LEVEL_DEASSERT | ICR_TRIGGER_LEVEL);
+        self.wait_icr_idle();
     }
 
     /// Send a Startup IPI (SIPI) to another processor
     ///
     /// The vector specifies the page number (vector * 0x1000 = startup address).
     /// For example, vector 0x08 means the AP starts at physical address 0x8000.
-    pub fn send_sipi(&self, apic_id: u8, vector: u8) {
-        self.write(LAPIC_ICR_HIGH, u32::from(apic_id) << 24);
-        self.write(
-            LAPIC_ICR_LOW,
-            ICR_STARTUP | ICR_DEST_FIELD | u32::from(vector),
-        );
-        self.wait_for_ipi();
+    pub fn send_sipi(&self, apic_id: u32, vector: u8) {
+        self.icr(apic_id, ICR_STARTUP | u32::from(vector));
+        self.wait_icr_idle();
     }
 
     /// Configure and start the APIC timer in one-shot mode (the clock
-    /// event device: `set_next_event` re-arms it)
-    ///
-    /// # Arguments
-    /// * `vector` - Interrupt vector for timer
-    /// * `initial_count` - Initial countdown value
-    /// * `divider` - Clock divider (use TIMER_DIV_* constants)
+    /// event device: `set_next_event` re-arms it): `initial_count` counts
+    /// down at the bus clock over `divider` (a TIMER_DIV_* constant), then
+    /// interrupt `vector` fires
     pub fn start_timer_oneshot(&self, vector: u8, initial_count: u32, divider: u32) {
         // Set divider
         self.write(LAPIC_TIMER_DIV, divider);
@@ -238,60 +318,123 @@ impl LocalApic {
         self.read(LAPIC_TIMER_CURRENT)
     }
 
-    /// Calibrate the LAPIC timer against the PIT
-    ///
-    /// Returns the number of LAPIC timer ticks per millisecond.
+    /// The LAPIC timer's ticks per millisecond at divider 16, counted
+    /// over one PIT interval
     pub fn calibrate_timer(&self) -> u32 {
-        // Use PIT channel 2 for calibration (one-shot mode)
-        // We'll measure how many LAPIC ticks occur in 10ms
-
         const CALIBRATION_MS: u32 = 10;
-        const PIT_FREQ: u32 = 1193182; // PIT frequency in Hz
-        let pit_count = (PIT_FREQ * CALIBRATION_MS) / 1000;
-
-        // Set LAPIC timer to max count with divider 16
         self.write(LAPIC_TIMER_DIV, TIMER_DIV_16);
-        self.write(LAPIC_TIMER_LVT, TIMER_MASKED); // Mask during calibration
-        self.write(LAPIC_TIMER_INIT, 0xFFFFFFFF);
-
-        // Set up PIT channel 2 for one-shot countdown
-        // Channel 2, mode 0, binary, low/high byte
-        // Enable speaker gate (bit 0) for PIT channel 2, disable speaker (bit 1)
-        let gate = super::io::inb(0x61);
-        super::io::outb(0x61, (gate & 0xFC) | 0x01);
-
-        // Configure PIT channel 2: mode 0 (interrupt on terminal count)
-        super::io::outb(0x43, 0xB0); // Channel 2, lobyte/hibyte, mode 0, binary
-
-        // Load count
-        super::io::outb(0x42, (pit_count & 0xFF) as u8);
-        super::io::outb(0x42, ((pit_count >> 8) & 0xFF) as u8);
-
-        // Wait for PIT to count down (poll OUT pin via port 0x61 bit 5)
-        while (super::io::inb(0x61) & 0x20) == 0 {
-            core::hint::spin_loop();
-        }
-
-        // Read how many LAPIC ticks elapsed
-        let elapsed = 0xFFFFFFFF - self.timer_current();
-
+        // Masked: it only counts
+        self.write(LAPIC_TIMER_LVT, TIMER_MASKED);
+        // Down from the top while the PIT times the interval
+        super::pit::wait_ms(CALIBRATION_MS, || self.write(LAPIC_TIMER_INIT, u32::MAX));
+        let elapsed = u32::MAX - self.timer_current();
         // Stop the timer
         self.write(LAPIC_TIMER_INIT, 0);
-
-        // Calculate ticks per millisecond
-        // Note: We used divider 16, so actual frequency is base_freq / 16
         elapsed / CALIBRATION_MS
     }
 }
 
-/// IA32_APIC_BASE MSR and its x2APIC-enable bit
+/// IA32_APIC_BASE MSR: the APIC is enabled (EN), in x2APIC mode (EXTD)
 const IA32_APIC_BASE: u32 = 0x1b;
 const APIC_BASE_EXTD: u64 = 1 << 10;
-/// x2APIC ICR MSR
-const X2APIC_ICR: u32 = 0x830;
+const APIC_BASE_EN: u64 = 1 << 11;
+/// CPUID.1:ECX: x2APIC, and running under a hypervisor
+const CPUID_1_ECX_X2APIC: u32 = 1 << 21;
+const CPUID_1_ECX_HYPERVISOR: u32 = 1 << 31;
+/// CPUID.7.0:EDX: IA32_ARCH_CAPABILITIES exists
+const CPUID_7_EDX_ARCH_CAPABILITIES: u32 = 1 << 29;
+/// IA32_ARCH_CAPABILITIES and its bit for IA32_XAPIC_DISABLE_STATUS,
+/// whose bit 0 says xAPIC mode is locked out
+const IA32_ARCH_CAPABILITIES: u32 = 0x10a;
+const ARCH_CAP_XAPIC_DISABLE: u64 = 1 << 21;
+const IA32_XAPIC_DISABLE_STATUS: u32 = 0xbd;
+const LEGACY_XAPIC_DISABLED: u64 = 1;
 
-use super::msr::rdmsr;
+use super::msr::{cpuid, rdmsr, wrmsr};
 use crate::hw::mmio::IoMem;
+
+/// Running under KVM (Linux kvm_para_available): the hypervisor bit,
+/// and KVM's signature at one of the CPUID bases a hypervisor may use
+fn kvm() -> bool {
+    const SIGNATURE: [u8; 12] = *b"KVMKVMKVM\0\0\0";
+    if cpuid(1, 0).2 & CPUID_1_ECX_HYPERVISOR == 0 {
+        return false;
+    }
+    (0x4000_0000u32..0x4001_0000).step_by(0x100).any(|base| {
+        let (_, b, c, d) = cpuid(base, 0);
+        [b, c, d]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .eq(SIGNATURE)
+    })
+}
+
+/// Firmware locked the APIC in x2APIC mode (Linux x2apic_hw_locked)
+fn x2apic_locked() -> bool {
+    cpuid(0, 0).0 >= 7
+        && cpuid(7, 0).3 & CPUID_7_EDX_ARCH_CAPABILITIES != 0
+        && rdmsr(IA32_ARCH_CAPABILITIES) & ARCH_CAP_XAPIC_DISABLE != 0
+        && rdmsr(IA32_XAPIC_DISABLE_STATUS) & LEGACY_XAPIC_DISABLED != 0
+}
+
+/// Put this CPU's APIC in x2APIC mode if it is not (Linux
+/// __x2apic_enable)
+fn x2apic_enable() {
+    let base = rdmsr(IA32_APIC_BASE);
+    if base & APIC_BASE_EXTD == 0 {
+        // SAFETY: the CPU has x2APIC (`choose_x2apic` checked CPUID on
+        // the boot CPU; the others are the same model); the mode
+        // changes how the APIC is reached, not memory
+        unsafe { wrmsr(IA32_APIC_BASE, base | APIC_BASE_EXTD) };
+    }
+}
+
+/// Put this CPU's APIC back in xAPIC mode if firmware left it in
+/// x2APIC mode (Linux __x2apic_disable): the only way back is through
+/// disabled
+fn x2apic_disable() {
+    let base = rdmsr(IA32_APIC_BASE);
+    if base & APIC_BASE_EXTD != 0 {
+        // SAFETY: IA32_APIC_BASE exists; the two writes are the
+        // transition the SDM allows (x2APIC to disabled to xAPIC), and
+        // change how the APIC is reached, not memory
+        unsafe {
+            wrmsr(IA32_APIC_BASE, base & !(APIC_BASE_EXTD | APIC_BASE_EN));
+            wrmsr(IA32_APIC_BASE, base & !APIC_BASE_EXTD);
+        }
+    }
+}
+
+/// Choose the APIC mode on the boot CPU and enter it (Linux
+/// check_x2apic, then try_to_enable_x2apic with no interrupt
+/// remapping): true for x2APIC
+fn choose_x2apic() -> bool {
+    let on = rdmsr(IA32_APIC_BASE) & APIC_BASE_EXTD != 0;
+    if !on && cpuid(1, 0).2 & CPUID_1_ECX_X2APIC == 0 {
+        return false;
+    }
+    // 8-bit I/O APIC and MSI destinations reach x2APIC ids only where
+    // the hypervisor says so (Linux x86_init.hyper.x2apic_available)
+    if kvm() {
+        x2apic_enable();
+        crate::printkln!("x2apic enabled");
+        return true;
+    }
+    if !on {
+        return false;
+    }
+    // Enabled by firmware, where it cannot be used: back to xAPIC
+    // (Linux x2apic_disable)
+    let id = rdmsr(x2apic_msr(LAPIC_ID)) as u32;
+    assert!(id < 255, "Cannot disable x2apic, id: {id:08x}");
+    if x2apic_locked() {
+        crate::printkln!("x2apic: locked by firmware, id: {:08x}", id);
+        return true;
+    }
+    x2apic_disable();
+    crate::printkln!("x2apic disabled");
+    false
+}
 
 /// Send the fixed IPI `vector` to the CPU with APIC id `apic_id`
 /// (physical destination; Linux __default_send_IPI_dest_field,
@@ -299,37 +442,14 @@ use crate::hw::mmio::IoMem;
 /// off, so an interrupt handler's IPI cannot interleave with ours.
 pub fn send_ipi(apic_id: u32, vector: u8) {
     let _irq = crate::sync::local_irq_guard();
-    if X2APIC.load(Ordering::Relaxed) {
-        // WRMSR to the ICR is not serializing: earlier stores (the
-        // queued call) first (Linux weak_wrmsr_fence)
-        let icr = (u64::from(apic_id) << 32) | u64::from(vector);
-        // SAFETY: writes the x2APIC ICR
-        unsafe {
-            core::arch::asm!(
-                "mfence",
-                "lfence",
-                "wrmsr",
-                in("ecx") X2APIC_ICR,
-                in("eax") icr as u32,
-                in("edx") (icr >> 32) as u32,
-                options(nostack)
-            )
-        };
-    } else {
-        let lapic = LocalApic::get();
-        // The previous IPI must have left (Linux __xapic_wait_icr_idle);
-        // MMIO stores keep program order with the queue store
-        lapic.wait_for_ipi();
-        lapic.write(LAPIC_ICR_HIGH, apic_id << 24);
-        lapic.write(LAPIC_ICR_LOW, ICR_DEST_FIELD | u32::from(vector));
-    }
+    LocalApic::get().icr(apic_id, u32::from(vector));
 }
 
 /// Global function to send EOI (for use from interrupt handlers)
 #[inline]
 pub fn eoi() {
-    if let Some(regs) = LAPIC.get() {
-        regs.write32(LAPIC_EOI as usize, 0);
+    if let Some(&regs) = LAPIC.get() {
+        LocalApic { regs }.write(LAPIC_EOI, 0);
     }
 }
 
@@ -362,16 +482,19 @@ pub fn in_service(vector: u8) -> bool {
 }
 
 /// Get the current CPU's APIC ID
-pub fn current_apic_id() -> u8 {
+pub fn current_apic_id() -> u32 {
     match LAPIC.get() {
-        Some(r) => ((r.read32(LAPIC_ID as usize) >> 24) & 0xFF) as u8,
-        // Before the LAPIC is mapped: the initial APIC id (CPUID.1
-        // EBX[31:24], Linux's early boot_cpu_physical_apicid source)
-        None => (super::msr::cpuid(1, 0).1 >> 24) as u8,
+        Some(&regs) => LocalApic { regs }.id(),
+        // Before the mode is chosen: as firmware left the APIC. In
+        // x2APIC mode its id register; else the initial APIC id
+        // (CPUID.1 EBX[31:24], Linux's early boot_cpu_physical_apicid
+        // source)
+        None if rdmsr(IA32_APIC_BASE) & APIC_BASE_EXTD != 0 => rdmsr(x2apic_msr(LAPIC_ID)) as u32,
+        None => cpuid(1, 0).1 >> 24,
     }
 }
 
-/// Calibrate LAPIC timer and start periodic interrupts on BSP
+/// Calibrate the LAPIC timer and arm it (one shot) on the BSP
 ///
 /// This must be called on the BSP during boot. APs will use the
 /// stored calibration value.

@@ -286,9 +286,10 @@ fn do_entry(root: &DentryRef, e: &Entry<'_>, links: &mut Links) -> Result<bool, 
         }
         S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK => {
             let rdev = if ty == S_IFCHR || ty == S_IFBLK {
-                DevId::new(e.rdev.0 as u16, e.rdev.1 as u16)
+                // Linux do_name: new_encode_dev(MKDEV(major, minor))
+                DevId::mkdev(e.rdev.0, e.rdev.1)
             } else {
-                DevId::new(0, 0)
+                DevId::null()
             };
             let inode = dir
                 .i_op()

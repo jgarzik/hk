@@ -4,14 +4,19 @@
 //! __O_SYNC brings O_DSYNC, and O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC and
 //! O_CLOEXEC steer only the open (fdinfo adds O_CLOEXEC from the
 //! descriptor)
+//!
+//! OPEN_TRUNC_AFTER_OPEN: O_TRUNC truncates once the open has succeeded
+//! (do_open: vfs_open, then handle_truncate): an O_DIRECT open of a
+//! ramfs file is EINVAL and leaves its data
 
 use crate::harness::{R, check, report_r};
 use crate::mount::mountinfo::{field, octal, slurp_pub};
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    F_GETFL, O_CLOEXEC, O_CREAT, O_EXCL, O_LARGEFILE, O_RDWR, O_TRUNC, O_WRONLY, sys_close,
-    sys_fcntl, sys_open, sys_unlink,
+    F_GETFL, O_CLOEXEC, O_CREAT, O_DIRECT, O_EXCL, O_LARGEFILE, O_RDWR, O_TRUNC, O_WRONLY, Stat,
+    sys_close, sys_fcntl, sys_mkdir, sys_mount, sys_open, sys_rmdir, sys_stat, sys_umount2,
+    sys_unlink, sys_write,
 };
 
 const O_NOCTTY: u32 = 0o400;
@@ -26,7 +31,41 @@ pub fn run_tests() {
     report_r(b"OPEN_FLAGS_SYNC", sync());
     #[cfg(target_arch = "x86_64")]
     report_r(b"CREAT_SYSCALL", creat_syscall());
+    report_r(b"OPEN_TRUNC_AFTER_OPEN", trunc_failed());
     sys_unlink(F);
+}
+
+fn trunc_failed() -> R {
+    const EINVAL: i64 = -22;
+    let (d, f) = (c"/tmp/otf", c"/tmp/otf/f");
+    sys_mkdir(d, 0o755);
+    let m = sys_mount(Some(c"none"), d, Some(c"ramfs"), 0, None);
+    let r = (|| {
+        check(b"mount", m == 0, m)?;
+        let fd = sys_open(f, O_CREAT | O_WRONLY, 0o644);
+        check(b"create", fd >= 0, fd)?;
+        let w = sys_write(fd as u64, b"12345");
+        sys_close(fd as u64);
+        check(b"write", w == 5, w)?;
+        let fd = sys_open(f, O_WRONLY | O_TRUNC | O_DIRECT, 0);
+        if fd >= 0 {
+            sys_close(fd as u64);
+        }
+        check(b"O_DIRECT open", fd == EINVAL, fd)?;
+        let mut st = Stat::default();
+        let s = sys_stat(f, &mut st);
+        check(b"stat", s == 0, s)?;
+        check(b"size kept", st.st_size == 5, st.st_size)?;
+        // One that succeeds does truncate
+        let fd = sys_open(f, O_WRONLY | O_TRUNC, 0);
+        sys_close(fd as u64);
+        sys_stat(f, &mut st);
+        check(b"truncated", fd >= 0 && st.st_size == 0, st.st_size)
+    })();
+    sys_unlink(f);
+    sys_umount2(d, 0);
+    sys_rmdir(d);
+    r
 }
 
 /// fdinfo's flags of descriptor `fd`

@@ -14,6 +14,12 @@ infallible, so each one is investigated, not written off.
   -95 (EOPNOTSUPP) on Ubuntu 26.04's 7.0 kernel
   (`LINUX_RELEASE=resolute ./tools/linux-boot-tester.sh`); passes on 6.8
   and hk. Likely the boot's poll queues or the 7.0 IOPOLL rules.
+- **VETH_MARK failed once on Linux 6.8**
+  (`user/boot_tester/net/device/link/veth_rx.rs`): in one
+  `make check-linux` run the child in the other network namespace saw
+  no marked frame within its wait ("other ns got 1"); the test passed
+  in the next two runs there, and on hk each time. The parent sends
+  once, as soon as the child reports its end up. Not investigated.
 - **AF_UNIX GC leaks `mixed_lowpoint` on the reference kernel**
   (`user/boot_tester/net/unix/gc.rs`): Ubuntu's 6.8 kernel carries the
   graph collector (4090fa373f0e, v6.10) without 4a4263dfeaba
@@ -58,6 +64,24 @@ infallible, so each one is investigated, not written off.
   retries, so for about one ID in 65536 it takes none of slirp's
   offers, and for as many none of its ACKs. BUSYBOX_UDHCPC runs it again
   after such a reply; drop that when the image's busybox has a fix.
+- **Router advertisements make routes without a bound** (`ra_route_set`,
+  `net/inet6/ndisc.rs`; found by reading): each router address that
+  advertises itself gets a default route and each on-link prefix a
+  prefix route, so a neighbour on the link (hop limit 255) can grow the
+  table until memory runs out. Addresses are bounded (max_addresses);
+  routes are not, in Linux either (rt6_add_dflt_router,
+  addrconf_prefix_route: net.ipv6.route.max_size is INT_MAX and nothing
+  reads it for fib6_info).
+- **An advertised prefix's route with no lifetime stays the router's**
+  (`Fib6Table::insert`, `net/inet6/fib.rs`; found by reading): a prefix
+  advertised with an infinite valid lifetime makes an on-link route that
+  does not expire, and an address set by hand on that prefix afterwards
+  finds it as a duplicate and leaves it marked RTF_ADDRCONF |
+  RTF_PREFIX_RT, so a later advertisement with lifetime zero withdraws
+  the address's only on-link route. Linux fib6_add_rt2node returns
+  -EEXIST for a duplicate without RTF_EXPIRES before it clears those
+  flags, so it behaves the same. Taking the route over whatever its
+  expiry closes it.
 
 ## cgroup controller application gaps
 
@@ -90,7 +114,10 @@ tcp_rate.c; only the rate sample's prior_delivered, for RACK's
 reordering window), no CUBIC module parameters
 (/sys/module/tcp_cubic/parameters: Linux's defaults are constants).
 Fast Open lacks the route metric RTAX_FASTOPEN_NO_COOKIE (hk routes
-carry no metrics), TCP_INFO's tcpi_fastopen_client_fail, and a
+carry no metrics), TCP_INFO's tcpi_fastopen_client_fail and the
+TCPI_OPT_SYN_DATA and TCPI_OPT_TFO_CHILD bits of tcpi_options
+(`net/tcp/info.rs`; the state is `SynData::Acked` and the passive role
+of `HandshakeState`, `net/tcp/cb.rs`), and a
 connecting socket's SYN data is bounded by one segment (Linux sends up
 to the path MTU less the option space even past a small cached MSS).
 A TCP connection uses the net.ipv4.tcp_* values from when its socket was
@@ -103,6 +130,9 @@ listener that closes takes its requests and unaccepted connections
 along. SO_REUSEPORT groups, UDP's and TCP's, pick by flow hash or
 SO_INCOMING_CPU only: there is no SO_ATTACH_REUSEPORT_CBPF or _EBPF
 (Linux reuseport_attach_prog).
+There is no net.ipv4.ip_unprivileged_port_start sysctl: ports below the
+constant `PROT_SOCK` need CAP_NET_BIND_SERVICE (`net/inet/af_inet.rs`,
+with copies of the constant in `net/udp/mod.rs` and `net/sysctl.rs`).
 
 r8169 takes linear skbs only, each checksummed by the stack (Linux
 rtl8169_tso_csum_v2 and rtl8169_xmit_frags, with their per-chip quirks).
@@ -140,6 +170,11 @@ A frame received on lo counts as our own, already routed
 keeps, and looks up any other, such as one from a packet socket, so that
 127/8 needs route_localnet and our own source address accept_local there
 too.
+There is no net.ipv4.ip_nonlocal_bind: `Inet::nonlocal_bind`
+(`net/inet/af_inet.rs`) knows the socket's FREEBIND and TRANSPARENT
+bits only (Linux inet_can_nonlocal_bind also takes the namespace's
+sysctl, which `NetSysctl` lacks). The AF_INET bind of TCP, UDP, raw
+and ping sockets and the v4-mapped bind of AF_INET6 ones go by it.
 CIPSO (`net/inet/options.rs`) is always refused (no DOI support).
 IP_TRANSPARENT binds and sends from foreign addresses, but nothing
 steers foreign traffic to a transparent socket (no netfilter TPROXY;
@@ -173,16 +208,119 @@ Compared side by side with Linux; none is reproduced yet. Each needs its
 test first. Worst first within a group.
 
 Devices and interrupts:
+- A `softnet/N` thread delivers with preemption on (`softnet_thread`,
+  `net/core/dev.rs`): a task can take the CPU in the middle of a round,
+  and what the thread took off the backlog waits while other CPUs
+  deliver later segments of the same connection; a sender's own flush
+  (`netif_rx_flush_local`) leaves a backlog that is being polled to the
+  thread. Linux runs net_rx_action as a softirq, which no task
+  preempts (ksoftirqd apart).
+
+TCP (`net/tcp/mod.rs`):
+- A segment that finds its socket owned is queued by itself
+  (`TcpSock::add_backlog`). Linux tcp_add_backlog merges it into the
+  backlog's last one when the two are adjacent and their flags and
+  options match, so the ACKs that come back while an owner sends over
+  `lo` or veth reach the backlog's limit much later there.
 
 Routing:
 - A table's routes are listed longest prefix first (`FibTable.entries`),
   in dumps and /proc/net/route; Linux lists them by address.
+- A neighbour advertisement that clears the Router flag leaves the
+  routes through that neighbour (`recv_na`, `net/inet6/ndisc.rs`). Linux
+  ndisc_recv_na removes them (rt6_clean_tohost).
+- IPv6 routes of one prefix and metric that have gateways are separate
+  routes (`Fib6Table::insert`, `net/inet6/fib.rs`): a dump shows each,
+  and a lookup takes the first. Linux fib6_add_rt2node links them as
+  siblings (rt6_qualify_for_ecmp), dumps one route with RTA_MULTIPATH
+  and picks a sibling by the flow's hash (fib6_select_path).
+- A duplicate IPv6 route add leaves the MTU of the route that is there
+  (`Fib6Table::insert`). Linux fib6_add_rt2node takes the new route's
+  (fib6_metric_set).
+- The on-link route of an advertised prefix has protocol RTPROT_RA
+  (`apply_pio`, `net/inet6/ndisc.rs`). Linux addrconf_prefix_route makes
+  it RTPROT_KERNEL.
+- An address's on-link prefix route has no lifetime and goes when the
+  last address of the prefix does, whatever kind that address is
+  (`Fib6::add_ifaddr`, `Fib6::del_ifaddr`). Linux gives the route the
+  address's lifetime (inet6_addr_add), and on removal deletes it only
+  for an IFA_F_PERMANENT address, or leaves it to expire with the
+  addresses that remain (check_cleanup_prefix_route).
 - A multipath route picks its hop by the addresses' hash alone
   (`net/inet/fib.rs`). Linux fib_select_multipath first looks for one
   whose source address is the packet's (fib_nh_saddr), leaves out those
   with a failed neighbour with fib_multipath_use_neigh, and hashes ports
   or inner headers too with fib_multipath_hash_policy (hk has neither
   sysctl).
+
+IPv6 socket options (`net/inet6/af_inet6.rs`):
+- IPV6_MINHOPCOUNT, IPV6_UNICAST_IF, IPV6_MULTICAST_ALL and
+  IPV6_AUTOFLOWLABEL are checked and not kept (`Inet6::setsockopt`):
+  no packet is dropped for its hop count (Linux min_hopcount in
+  tcp_v6_rcv and tcp_v6_err), no route goes by the interface (Linux
+  ucast_oif), and IPV6_MULTICAST_ALL always reads 1, turned off or
+  not; the others cannot be read.
+- IPV6_RECVPKTINFO and IPV6_2292PKTINFO are one flag, and so are
+  IPV6_RECVHOPLIMIT and IPV6_2292HOPLIMIT (`rx_flag`). Linux keeps
+  them apart (rxopt.bits.rxinfo and rxoinfo) and each asks for the
+  control message of its own number.
+- IPV6_UNICAST_HOPS that was never set reads 64 (`Inet6::getsockopt`);
+  Linux reads the connected route's hop limit, then the namespace's
+  conf/all/hop_limit.
+- IPV6_MTU cannot be set (Linux frag_size, which caps what a send
+  fragments to).
+
+ICMPv6 (`net/inet6/icmpv6.rs`):
+- An error of a type hk does not know (below 128, not 1 to 4) is
+  dropped (`icmpv6_rcv`); Linux hands it to the quoted packet's
+  protocol like the others (icmpv6_notify, "error of unknown type"),
+  where icmpv6_err_convert makes it EPROTO.
+- A redirect updates the target's neighbour entry and nothing else
+  (`ndisc::recv_redirect`): no route to the destination changes and
+  no socket hears of it. Linux ndisc_redirect_rcv hands it to
+  icmpv6_notify, where the protocols' handlers redirect the route
+  (ip6_sk_redirect in tcp_v6_err, __udp6_lib_err and rawv6_err,
+  ip6_redirect in icmpv6_err).
+
+Neighbour discovery (`net/inet6/ndisc.rs`):
+- A neighbour advertisement, a router advertisement and a redirect
+  take a link-layer address option of any length (`LlOpt.mac` in
+  `recv_na`, `recv_ra`, `recv_redirect`). Linux ndisc_opt_addr_data
+  takes one of the device's address length only: ndisc_recv_na and
+  rt6_do_redirect drop the message, ndisc_router_discovery stops there,
+  before the prefixes and the MTU.
+- A solicitation for duplicate address detection carries no nonce
+  (`ndisc_send_ns`), and `recv_ns` reads none: one of our own that a
+  device loops back fails the address. Linux sends one (RFC 7527) and
+  ignores a solicitation with the nonce of its own (ndisc_recv_ns).
+- A tentative address another node has is flagged and nothing more
+  (`dad_failure`). Linux addrconf_dad_failure deletes one that is not
+  permanent (a temporary one is made anew), announces the failure
+  (RTM_NEWADDR), and with accept_dad 2 turns IPv6 off on the device
+  when its EUI-64 link-local address failed.
+
+Raw IPv6 sockets (`net/inet/raw.rs`):
+- A socket with IPV6_CHECKSUM set, an ICMPv6 one always, is given
+  packets whose checksum is wrong (`raw6_rcv`); Linux rawv6_rcv and
+  rawv6_recvmsg verify it there and drop them.
+- A checksum that comes out as zero for a UDP packet is sent as zero
+  (`sendmsg6`); Linux rawv6_push_pending_frames sends 0xffff.
+
+Scoped IPv6 addresses (`lscope` and `rscope` of `TcpAddr`, `UdpAddr`,
+`Raw6State` and `Ping6Addr`):
+- A bind or connect to a link-local address keeps its scope in the
+  protocol's own address state and leaves the socket's device
+  (`Sock::bound_dev_if`) alone. Linux keeps no scope: both set
+  sk_bound_dev_if (__inet6_bind, ping_check_bind_addr,
+  __ip6_datagram_connect, tcp_v6_connect), which SO_BINDTOIFINDEX and
+  SO_BINDTODEVICE then read, getsockname and getpeername take
+  sin6_scope_id from (ipv6_iface_scope_id), and a datagram disconnect
+  clears (__udp_disconnect). In hk the two options read no device, a
+  socket that disconnects keeps its bound scope, and a UDP, raw or
+  ping socket bound to a link-local address sends to an unscoped
+  link-local one with no device to go out of (`sendmsg6`). One device
+  per socket belongs with the single address tuple (C6, several
+  socket-address models).
 
 Netlink (`net/netlink/`):
 - A new link is announced before and after its flags. A veth whose peer
@@ -214,13 +352,9 @@ Missing:
   zero while its superblock is active is evicted at once, so
   `iput_final` writes it back first (WB_SYNC_NONE) where Linux keeps
   it cached, dirty, for the flusher.
-- Writeback (J): the periodic pass writes every dirty inode of a
-  device (Linux only those dirty for vm.dirty_expire_centisecs, which
-  is stored but unused); past vm.dirty_ratio the writer writes its own
-  inode back synchronously instead of sleeping in balance_dirty_pages;
-  the limits are fractions of all managed memory (Linux: dirtyable
-  memory). No errseq: fsync reports a writeback error once, to the
-  caller that ran the writeback, not to every open file.
+- Writeback (J): past vm.dirty_ratio the writer writes its own inode
+  back synchronously instead of sleeping in balance_dirty_pages; the
+  limits are fractions of all managed memory (Linux: dirtyable memory).
 
 - Reclaim (J, remaining details): 2MB transparent huge pages stay off
   the LRU until split (never reclaimed whole), and swap/file `->writepage`
@@ -297,6 +431,16 @@ The CPU stops in a WFI loop with nothing printed; Linux panics with the
 registers and ESR (do_serror, __panic_unhandled). An SError is how real
 hardware reports a bad access to a device or a secure region.
 
+## arm64 cannot be entered at EL2
+
+**Location**: `arch/aarch64/boot.S`
+
+The boot code assumes it is entered at EL1 (QEMU `-kernel` without
+`virtualization=on`, a guest of KVM). Entered at EL2, as most firmware
+on real machines does, nothing sets up HCR_EL2 and drops to EL1 (Linux
+head.S init_kernel_el): the EL1 system registers the boot code writes
+are not those in effect, and the boot fails.
+
 ## arm64 PSCI is called by HVC only
 
 **Location**: `arch/aarch64/power.rs`
@@ -328,6 +472,19 @@ without it).
 `ru_nivcsw` are 0. The tasks count faults already; what is missing is the
 sum over a process's ended threads and its reaped children (Linux
 signal->min_flt, signal->cmin_flt, ..).
+## Process accounting, kcmp and capget gaps
+
+- **acct(2) records** (`task/acct.rs`, `write_record`, `get_task_info`):
+  `ac_mem` and `ac_tty` are 0. Linux fill_ac writes the process's
+  virtual size (acct_collect) and its controlling terminal's device
+  number.
+- **kcmp(KCMP_EPOLL_TFD)** (`task/kcmp.rs`, `sys_kcmp`) is EOPNOTSUPP;
+  Linux kcmp_epoll_target compares the file an epoll instance watches
+  for a descriptor with a file of the other task.
+- **capget of another process** (`task/cred.rs`, `sys_capget`) is ESRCH
+  for any pid but the caller's; Linux cap_get_target_pid reads the
+  named task's capabilities under RCU.
+
 
 ## AF_PACKET gaps
 
@@ -344,6 +501,10 @@ flow dissector.
 PACKET_VNET_HDR: a send longer than its gso_size is EINVAL for UFO
 (VIRTIO_NET_HDR_GSO_UDP) and TCPV6, which Linux segments
 (`packet::vnet::to_skb`).
+TP_STATUS_CSUM_VALID is never set (`csum_status`, `net/packet/rcv.rs`):
+`Summed` (`net/csum.rs`) has no state for a checksum the device
+verified (Linux CHECKSUM_UNNECESSARY, skb_csum_unnecessary in
+tpacket_rcv and packet_recvmsg's PACKET_AUXDATA).
 
 ## fanotify gaps
 
@@ -354,6 +515,9 @@ PACKET_VNET_HDR: a send longer than its gso_size is EINVAL for UFO
 - fanotify_mark keeps only the mask: FAN_MARK_IGNORED_MASK,
   FAN_MARK_IGNORE, FAN_MARK_IGNORED_SURV_MODIFY and FAN_MARK_EVICTABLE
   are accepted but have no effect (Linux fanotify_add_mark).
+- A FAN_MARK_MOUNT mark is keyed by the mount's superblock, as a
+  FAN_MARK_FILESYSTEM mark is (`fanotify_mark`); Linux marks the mount
+  (do_fanotify_mark: FSNOTIFY_OBJ_TYPE_VFSMOUNT).
 
 ## vfat gaps
 
@@ -421,7 +585,7 @@ PACKET_VNET_HDR: a send longer than its gso_size is EINVAL for UFO
 
 **Location**: `fs/locks.rs`, `fs/posix_lock.rs`
 
-No leases (F_SETLEASE) and no OFD locks (F_OFD_*).
+No leases (F_SETLEASE).
 
 ## seccomp gaps
 
@@ -502,6 +666,19 @@ same-cred processes, can be linked on hk without `CAP_DAC_READ_SEARCH`; Linux
 gives `ENOENT`. The capability is checked in the caller's namespace (Linux:
 the opener's `user_ns`); hk has one user namespace.
 
+## SysV IPC gaps
+
+**Location**: `ipc/`
+
+- No `kernel.shm_rmid_forced`, and none of the other `kernel.shm*`,
+  `kernel.msg*` and `kernel.sem` sysctl files: the limits are
+  `IpcNamespace`'s fixed defaults, and segments behave as with
+  shm_rmid_forced 0. So there is no exit_shm either: Linux lists the
+  segments a task created (`sysvshm.shm_clist`), orphans them when it
+  exits or unshares its IPC namespace, and with the sysctl set
+  destroys an orphan once nothing is attached (exit_shm,
+  shm_destroy_orphaned).
+
 ## POSIX mqueue gaps
 
 **Location**: `ipc/mqueue.rs`
@@ -562,13 +739,15 @@ hub6, where Linux moves the port (uart_change_port).
 
 ## TTY gaps
 
-**Location:** `tty/`, `hw/serial.rs`, `arch/aarch64/serial.rs`.
+**Location:** `tty/`, `arch/x86_64/serial.rs`, `arch/aarch64/serial.rs`.
 
 - **Hangup gaps:** no boot test unbinds the console UART (the test output
   goes there); carrier (DCD) loss hangup is implemented for 16550A and
   PL011 (unit-tested in `tty/serial_core.rs`) because QEMU's 16550A
   loopback does not assert `MSR.DDCD`.
-- **Missing:** TIOCSTI, sending a break (TCSBRK 0), packet mode,
+- **Missing:** an open that waits for carrier (Linux
+  tty_port_block_til_ready, without CLOCAL and O_NONBLOCK), TIOCSTI,
+  sending a break (TCSBRK 0), packet mode,
   VLNEXT/VREPRINT/VDISCARD, ECHOPRT, IUCLC/OLCUC, IMAXBEL,
   PARMRK and parity/break input handling, hardware CTS TX throttling
   under CRTSCTS (IXOFF throttles by STOP/START; PL011 sets CR.CTSEN/RTSEN).
@@ -576,12 +755,39 @@ hub6, where Linux moves the port (uart_change_port).
   PL011 has no startup or
   shutdown (Linux pl011_startup/pl011_shutdown): its interrupts stay
   on while the port is down.
+- **VT setterm sequences:** the Linux-private `CSI ... ]` sequences
+  (`tty/vt/parse.rs`; Linux setterm_command: underline and half-bright
+  colours, bell pitch and duration, blank interval, VESA power-down,
+  bring a console to the front) are accepted and ignored.
+- **Console font:** `FONT_8X16_DATA` (`gfx/font.rs`), fbcon's font until
+  user space loads one, has the PC glyphs for 0x00-0x7F only: above that
+  it has a horizontal line at 0x80, block elements at 0xB0-0xB4 and
+  0xDB-0xDF, and blank glyphs. The VT maps Unicode to font positions
+  through the CP437 table (`default_unimap_pairs`,
+  `tty/vt/consolemap.rs`), so accented letters and box-drawing
+  characters draw blank or as the wrong block on a framebuffer console.
+  Linux's built-in font_vga_8x16 (lib/fonts/font_8x16.c) has all of
+  CP437. Fill in the upper half; hk is MIT-licensed and that file is
+  GPL-2.0, so the glyph data needs a source whose licence allows it.
+
+## DRM gaps
+
+**Location:** `gfx/`.
+
+- **No KMS properties:** `DRM_IOCTL_MODE_GETCONNECTOR`
+  (`handle_getconnector`, `gfx/ioctl.rs`) reports `count_props` 0, and
+  there is no GETPROPERTY, OBJ_GETPROPERTIES or SETPROPERTY ioctl
+  (Linux drm_mode_getconnector, drm_mode_object.c): no DPMS or EDID
+  property for userspace.
 
 ## Futex gaps
 
 **Location:** `task/futex.rs`
 
 - **FUTEX_WAKE_OP and PI futexes** are missing.
+- **get_robust_list of another task** is ESRCH (`sys_get_robust_list`;
+  Linux: any thread's list head, with PTRACE_MODE_READ_REALCREDS
+  access to it).
 - **FUTEX2_MPOL:** MPOL_BIND and MPOL_PREFERRED_MANY policies name no
   node (Linux: their home_node; hk has no set_mempolicy_home_node).
 - **FUTEX2_NUMA:** each call takes the global `NUMA_TOPOLOGY` lock for
@@ -635,6 +841,17 @@ No vDSO is mapped (no AT_SYSINFO_EHDR): libc makes real syscalls for
 clock_gettime and friends. On arm64 a page holding only the signal
 return trampoline stands in for the vDSO's sigtramp, shown as
 [sigpage] in /proc/<pid>/maps (Linux: [vdso], [vvar]).
+
+## `iopl(3)` grants no port access
+
+`sys_iopl` (`arch/x86_64/process.rs`) records the level in
+`ThreadStruct` (`iopl_emul`), which only `sys_iopl` reads back: the TSS
+has no I/O bitmap (`iomap_base` past its end, `arch/x86_64/cpu.rs`), so
+a user `in` or `out` still faults after a successful `iopl(3)`, and
+`sys_ioperm`'s ENOSYS points callers at it. Linux emulates the level
+through the TSS I/O bitmap (tss_update_io_bitmap: every port allowed for
+a level 3 task). Give a level 3 task an all-ports bitmap at context
+switch.
 
 ## ptrace request gaps
 
@@ -716,6 +933,13 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   run in a worker, not issued inline one by one; a chain containing
   inline-chain ops (`POLL_*`/`TIMEOUT*`/`ASYNC_CANCEL`) runs in
   `io_uring_enter`
+- A link chain is never held back: `IoRing::submit_sqe` sends it to
+  `chain` before the drain check, so a chain behind a pending
+  IOSQE_IO_DRAIN request runs at once and IOSQE_IO_DRAIN on a member is
+  ignored (Linux io_drain_req defers the whole link and counts its
+  members, io_linked_nr). An armed IORING_OP_TIMEOUT is not counted in
+  `IoRing.inflight`, so a drain does not wait for it (Linux: the drain
+  waits for every request still allocated, nr_req_allocated).
 - A queued request with offset -1 does not move the file position (as
   Linux), an inline one does
 - IORING_OP_TIMEOUT has no `TIMEOUT_UPDATE` or `MULTISHOT` yet
@@ -729,23 +953,12 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   (IORING_ENTER_REGISTERED_RING), personalities, provided buffers,
   eventfd, buffer updates or tags (IORING_REGISTER_BUFFERS2,
   BUFFERS_UPDATE)
-
-## Path MTU search ends early on a busy machine
-
-TCP_MTU_PROBE (`user/boot_tester/net/tcp/mtu.rs`) fails now and then with
-"mss after got 1121" on an emulated CPU: seen on x86-64 in CI and on
-arm64 in `make check-stress`. The path takes 1232. The search of
-`kernel/net/tcp/mtup.rs` ends at 1121 only if the probe of 1129 bytes is
-judged lost (`mtup_failed`) though the path takes it. Whether it was
-dropped or overtaken by the segments behind it is unknown.
-
-The test alone, looped with the VM held to two host CPUs, passes on hk
-and on Linux. Linux counts a reordering there once in a while, so
-segments can overtake each other on veth there too. Next: keep the last
-sends and ACKs of a connection with their CPUs, print them when such a
-probe is judged lost, and look for a D-SACK (TCPDSACKRecv), which shows
-that it did arrive. If it was overtaken, Linux gives up the probe as
-well, and the test must allow for that.
+- IORING_OP_ACCEPT has no multishot (IORING_ACCEPT_MULTISHOT in
+  ioprio) and no accept into a registered slot (file_index);
+  IORING_OP_SEND takes no destination address (addr2, addr_len);
+  IORING_OP_ASYNC_CANCEL matches by user_data only (no
+  IORING_ASYNC_CANCEL_FD, FD_FIXED, ANY or OP). Each is EINVAL at prep
+  (`prep_accept`, `prep_send`, `cancel_flags` in `io/io_uring/ops.rs`).
 
 ## No Spectre v1 clamp on user-indexed tables
 
@@ -819,10 +1032,9 @@ wait for or refuse pages pinned by other references (Linux
   (fail_futex, fail_usercopy, fail_make_request, fail_io_timeout,
   fail_function).
 - The heap's page refills (`mm::slab` `KernelPages`, `mm::vmalloc`
-  `alloc`) pass `Gfp::NOFAIL`, so fail_page_alloc never fails a
-  kmalloc's slab refill as in Linux: the heap also serves infallible
-  allocations, whose failure panics (failslab covers its fallible
-  ones).
+  `alloc`) pass `Gfp::HEAP`, so fail_page_alloc never fails a
+  kmalloc's slab refill, where Linux fails one that is not
+  __GFP_NOFAIL (failslab covers the heap's fallible allocations).
 - debugfs has no removal (debugfs_remove), no debugfs= boot option
   (debugfs_allow) or lockdown check, no automount points and only the
   bool and u32 file helpers; a u32 file formats its value on every read
@@ -853,10 +1065,11 @@ wait for or refuse pages pinned by other references (Linux
   page (BLKBSZSET up to 64K) gives its cache page-sized buffers, and
   bdev_getblk of such a block is EINVAL (Linux makes large folios of
   one block each, mapping_set_folio_min_order).
-- No __GFP_NOFAIL: bread and bdev_getblk fail ENOMEM when the
-  device-cache page or its buffers cannot be allocated
-  (`getblk_slow`), where Linux's (__bread_gfp, __getblk) retry until
-  they can; their callers return it.
+- bread and bdev_getblk fail ENOMEM when the device-cache page or
+  its buffers cannot be allocated (`getblk_slow`: neither allocation
+  is `Gfp::NOFAIL`), where Linux's (grow_dev_folio: __GFP_NOFAIL for
+  the folio and its buffers) retry until they can; their callers
+  return it.
 - No buffer-head count limit (Linux buffer_heads_over_limit, which
   makes reclaim strip buffers), no page migration of buffered pages,
   no BH_Delay / BH_Unwritten / BH_Boundary users.
@@ -878,13 +1091,45 @@ with RAM (empty slabs are drained under pressure via `SLAB_SHRINKER`);
 what is missing: no slab merging, poisoning or red zones.
 
 Objects are built fallibly (`util/kalloc.rs` try_box/try_arc, ENOMEM) and
-buffers sized from outside through `kmem`; the `*_nofail` calls (boot
-setup, NOFAIL paths) and plain `Vec`/`String` growth bounded by a sysctl
-or a constant still panic when the heap cannot meet them. User
-allocations stop at `Wmark::Low` on the fastpath (waking `kswapd0`) and
-`Wmark::Min` on the slowpath, matching Linux; a large allocation in
-atomic context, or of memory for a device (`heap::kzalloc`: skb heads),
-has no vmalloc fallback and can still fail under heavy pressure.
+buffers sized from outside through `kmem`. Every other heap allocation
+(the `*_nofail` calls, plain `Vec`, `String` and `BTreeMap` growth) has
+no error path and is `Gfp::NOFAIL`: where it may sleep it waits for
+memory. User allocations stop at `Wmark::Low` on the fastpath (waking
+`kswapd0`) and `Wmark::Min` on the slowpath, matching Linux; a large
+allocation in atomic context, or of memory for a device
+(`heap::kzalloc`: skb heads), has no vmalloc fallback and can still
+fail under heavy pressure.
+
+- An allocation with no error path still gets a null block, a panic,
+  where it cannot wait: in atomic context, and in reclaim
+  (`slab::heap_gfp` gives a PF_MEMALLOC task GFP_ATOMIC, so its
+  `Gfp::NOFAIL` is not honored; Linux gives it the whole reserve and
+  retries).
+- `try_reserve` called on a `Vec`, `VecDeque`, `String` or hash map
+  directly, not through `util::kmem`, is not in a `kalloc::may_fail`
+  scope: the heap takes it for an allocation with no error path and
+  waits (`Gfp::NOFAIL`) where the caller could have returned ENOMEM.
+  Route them through `kmem`.
+- Allocations with no error path that a syscall reaches, where Linux
+  returns ENOMEM (they wait for memory instead):
+  `fs/mount/mod.rs` `Mount::alloc_nofail` and `get_mountpoint`;
+  `fs/fsstruct.rs` `FsStruct::new`;
+  `fs/filesystems/kernfs/mod.rs` `new`, `new_with_priv`, `show`;
+  `mm/cache/writeback.rs` `new`, `bdi_register`;
+  `mm/vma/anon_vma.rs` `AnonVma::default` (an inode's `i_mmap`);
+  `task/exec.rs` `anon_vma`;
+  `task/workqueue.rs` `new`, `start_flush`, `flush_workqueue_sync`;
+  `keys/mod.rs` `alloc_key_nofail`;
+  `net/mod.rs` `alloc_netdev`; `net/core/dev.rs` `with_state`;
+  `net/core/neigh.rs` `start`; `net/core/fib_rules.rs` `push_rule`;
+  `net/inet/ifaddr.rs` `lifetime_work`; `net/inet6/ifaddr.rs`
+  `lifetime_work6`; `trace.rs` `register_system`;
+  `util/rbtree.rs` `RbTreeNodeReservation::new_nofail`'s callers;
+  and collections that grow with `push`, `insert` or `format!` on
+  such a path. (`block/bio.rs` `Bio::new`, `block/request.rs` `new`,
+  `block/flush.rs` `postflush` and `fs/pageio/buffer.rs`
+  `folio_alloc_buffers` are where Linux does not fail either: a
+  mempool, a preallocated request, __GFP_NOFAIL.)
 
 exec maps PT_LOAD segments from the page cache, except a static PIE
 with no interpreter (hk relocates it in the kernel, so its pages are
@@ -955,6 +1200,47 @@ QEMU's xHCI hides all of them.
   `drop_data`, a chardev's or a disk's `drop_ctx`) run when the last
   reference to the kernel's object goes; Linux objects pin the module of
   their release function, or its exit waits for them.
+- Device numbers cross the module ABI narrower than the kernel keeps
+  them: `hk_register_chardev`, `hk_disk_add`, `hk_tty_create` and
+  `HkDeviceCreateArgs` (`abi/syms.rs`, `abi/drv.rs`) carry major and
+  minor as `u16`, and `hk_inode_new` takes rdev as a raw `u64`
+  (`module/fs_exports.rs`: `DevId::from_user`), where
+  `fs::chardev::DevId` is Linux's dev_t (12-bit major, 20-bit minor).
+  `module/drv_exports/` converts with `DevId::try_new`, so a module
+  cannot name a minor past 65535 (Linux: any of the 20 bits). Pass
+  dev_t (major and minor as `u32`) at the next ABI revision.
+- `hk_dma_unmap_single`, `hk_dma_sync_for_cpu` and
+  `hk_dma_sync_for_device` are declared `safe fn` in the module ABI
+  (`abi/syms.rs`), though each has a memory-safety precondition (the
+  range is a live `hk_dma_map_single` mapping): the kernel's exports
+  (`module/drv_exports/dma.rs`) call the `unsafe` `hw::dma` functions on
+  the driver's word. Declare them `unsafe fn`, as `hk_dma_map_single`
+  is, at the next ABI revision.
+- `KernelSymbol` (`abi/module.rs`) has pub raw fields and a safe
+  `name_str` that runs `CStr::from_ptr` on `name` (`doc/UNSAFE.md`: a
+  safe fn that can cause UB). The loader no longer calls it on a
+  module's entries (`export_name`, `module/elf.rs`); `find_symbol`
+  (`module/loader.rs`) calls it on the kernel's own table. Make the
+  fields private or `name_str` `unsafe` at the next ABI revision.
+- `hk_ioport_inb` and `hk_ioport_outb` are declared `safe fn` in the
+  module ABI (`abi/syms.rs`) and reach any port: the kernel's exports
+  (`module/drv_exports/dma.rs`, `ioport_inb`/`ioport_outb` in
+  `arch/x86_64/mod.rs`) do the access on the driver's word. Declare them
+  `unsafe fn`, or hand a module a port range it claimed (Linux
+  request_region), at the next ABI revision; `modules/hk_mod/ioport.rs`
+  wraps them.
+- The `SpinLock` doc of `modules/hk_mod/sync.rs` calls the kernel's
+  `sync::Spinlock` a "spin Mutex"; `Mutex` is the sleeping lock.
+- `hk_register_chardev` takes a device name (`name`, `name_len`) that
+  the kernel checks for UTF-8 and then drops: nothing reads a
+  character device's name. Remove the two arguments from the ABI
+  (`abi/`, `kernel/module/drv_exports/chardev.rs`, the callers in
+  `modules/`).
+- `make test` builds each module's host tests with dead-code,
+  unused-import and unused-extern-crate warnings (`modules/net/e1000`,
+  `modules/virtio`, `modules/fs/ext4`, `modules/input` and others):
+  items only the module build uses are compiled into the test build
+  without their users.
 
 ## AHCI has no error recovery
 
@@ -1010,6 +1296,17 @@ commands do.
   but has no usb-serial bus, no modem control (DTR/RTS) requests, and
   the bulk IN endpoint is never read.
 
+## No `/proc/<pid>/mem`
+
+procfs (`fs/filesystems/proc`) has no `mem` file in a pid directory, so
+an open of `/proc/self/mem` is ENOENT; debuggers and sanitizers read and
+write a process through it. Linux fs/proc/base.c proc_mem_operations:
+`proc_mem_open` (PTRACE_MODE_ATTACH), `mem_rw` over access_remote_vm
+with FOLL_FORCE as `proc_mem.force_override` allows.
+`mm::vma::remote::access_remote_vm_read` and `_write` are the pieces.
+`test_remote_cow_race` (`user/boot_tester/mm/accounting/mmlock.rs`)
+skips its `/proc/self/mem` writes when the open fails.
+
 ## /proc/<pid>/smaps gaps
 
 **Location**: `fs/filesystems/proc/task_mmu.rs`
@@ -1043,6 +1340,12 @@ commands do.
 - Every I/O APIC line goes to the boot CPU (no affinity, no irqbalance
   interface: no /proc/irq/N/smp_affinity).
 - MSI cannot name an APIC id above 255 (no interrupt remapping).
+- x2APIC mode (`arch/x86_64/lapic.rs`) runs only under KVM, where the
+  boot test covers it. Untested: x2APIC that firmware enabled on bare
+  metal, which `choose_x2apic` switches back to xAPIC (`x2apic_disable`)
+  or keeps when firmware locked it (`x2apic_locked`). Not done: KVM's
+  extended MSI destination ids (Linux kvm_msi_ext_dest_id, APIC ids up
+  to 32767); a CPU above 255 is not started.
 - A BAR the firmware left unassigned gets an address from a fixed
   window, not from the host bridge's `_CRS` less what is reserved (Linux
   pci_assign_unassigned_resources): it can land on the ECAM region
@@ -1142,6 +1445,10 @@ its no-writeback skip, before it relies on sync.
   mark_dead, sync, freeze, thaw of a mounted filesystem when its device
   goes away or is frozen), no BLK_OPEN_RESTRICT_WRITES and no
   disk-event blocking for write holders.
+- ioprio_set(IOPRIO_WHO_USER) sets nothing and reports success, and
+  ioprio_get(IOPRIO_WHO_USER) reports the default (`block/ioprio.rs`);
+  Linux walks every thread of the user (for_each_process_thread with
+  uid_eq), ESRCH if there is none.
 
 fallocate on a block device is EOPNOTSUPP (Linux blkdev_fallocate zeroes
 or discards the range).
@@ -1156,16 +1463,6 @@ Designs that grew one commit at a time. Tag = roadmap phase
   nothing (the other events have no fsnotify hooks in the VFS
   operations); rename has no
   IN_MOVED_FROM/IN_MOVED_TO cookie pairing (Linux fsnotify_get_cookie).
-- **Copied helpers** (J, or as touched): `current_time` in `fs/perm.rs`,
-  `fs/filesystems/proc/mod.rs`, and `fs/filesystems/ramfs/mod.rs`;
-  `current_time_secs` in `ipc/{msg,sem,shm,util}.rs`.
-- **ID allocators** (J): PidMap, fdbits, IPC ids, and plain counters
-  (bpf map ids, mqueue ids, which wrap with no collision check) move
-  onto `util/ida.rs` (or an IDR), as sd, virtio-blk, virtio and
-  ns/inum already do. `util/ida.rs` is one contiguous bitmap grown a
-  word at a time (Linux ida: an xarray of 1 KiB chunks), so a large
-  one (UNNAMED_DEV_IDA, up to 2^20 ids) copies itself under its lock
-  every 64 ids and needs one large GFP_ATOMIC block.
 - **procfs** (H): single-show `/proc` files generate their full buffer
   on open via `SeqFile` (`fs/seq_file.rs`), so continued reads see one
   generation rather than streaming record by record.
@@ -1173,7 +1470,941 @@ Designs that grew one commit at a time. Tag = roadmap phase
   dead task cached at their last put (Linux `pid_delete_dentry`, the
   `d_delete` of `pid_dentry_operations`: `proc_inode_is_dead`); they go
   only when `proc_revalidate` or the shrinker finds them.
-- **Stale comments** (as touched): "for now"/TODO markers.
+
+## Consolidation audit gaps, by phase
+
+Found by the top-down audit of `kernel/`. Tag = consolidation phase: C1
+correctness, C2 hygiene (dead code, lint suppressions, stray cfg,
+comments), C3 shared helpers, C4 consolidation within one subsystem, C5
+layout (file splits and moves), C6 redesign.
+
+### C1 correctness
+- **fs: sendfile takes an unseekable input and skips the output pipe's
+  wait for a zero count** (C1). `do_sendfile` (`fs/splice.rs`) refuses
+  only a pipe as input. Linux splice_direct_to_actor returns EINVAL for
+  an input without FMODE_LSEEK (a socket) when the output is no pipe,
+  for a count of 0 too. To a pipe, Linux splice_file_to_pipe waits for
+  room before it reads (wait_for_space: EPIPE and SIGPIPE with no
+  reader, EAGAIN nonblocking, else it blocks on a full pipe), also for
+  a count of 0, where `do_sendfile` returns 0 at once.
+
+- **sync: a `WaitEntry` can outlive its queue or its task** (C1). Two
+  holes in `sync/waitqueue.rs` (`doc/UNSAFE.md` rules 4 and 5), each of
+  which changes the entry's type at every caller:
+  (1) An entry keeps a raw pointer to its queue (`wq`), which
+  `WaitEntry::drop` locks; `WaitQueue::drop` only debug-asserts that it
+  is empty, so safe code can free a queue an entry is still on.
+  Detaching the entries in `WaitQueue::drop` does not close it: the
+  entry's owner can load `wq` just before another CPU drops the queue.
+  The queue has to outlive the entry by construction: `WaitEntry<'q>`
+  borrowing its queue for stack waiters (the heap users, `io/poll.rs`
+  `PollRegInner` and `net/unix` `peer_wake`, hold the queue's owner and
+  would link through an `unsafe fn`), or queues freed a grace period
+  after their last unlink (Linux: __wake_up_pollfree and RCU).
+  (2) A func-less entry holds a raw pointer to the task that made it
+  and is `Send`: moved, it outlives its task. Hold a task reference, or
+  make the task's entry a `!Send` type.
+- **io: IORING_FEAT_SUBMIT_STABLE is set but user memory is read after
+  submit returns** (C1). `FEATURES` (`io/io_uring/mod.rs`) has the bit,
+  yet `issue_statx` (path), `issue_connect` (sockaddr), `issue_sendmsg`
+  and `issue_recvmsg` (msghdr, iovecs) in `io/io_uring/ops.rs` read user
+  memory at issue: in a worker, for an IOSQE_ASYNC or linked request,
+  after io_uring_enter returned. Linux copies at prep (io_statx_prep,
+  io_connect_prep, io_sendmsg_prep; accept's addrlen is read at issue
+  there too). Copy at prep, or drop the bit.
+- **io: any thread's exit cancels its armed io_uring polls and
+  timeouts** (C1). `Tctx::cancel` (`io/io_uring/tctx.rs`) runs
+  `cancel_deferred` and `cancel_armed` whatever its argument, and
+  `task/exit.rs` calls `task_cancel(false)` for every thread: a thread
+  that arms a poll and exits gets ECANCELED. Linux
+  io_uring_cancel_generic cancels only tracked (inflight) requests at a
+  plain thread exit, all of them at exec and group exit. Honour the
+  argument; that needs a completion path for requests whose submitter
+  has exited (Linux fallback work).
+- **io: ASYNC_CANCEL does not find requests on io-wq** (C1).
+  `issue_async_cancel` (`io/io_uring/ops.rs`) searches armed polls and
+  timeouts (`cancel_polls`, `cancel_timeouts`); what would block waits
+  in an io-wq worker (io_uring gaps), so a pending recv, read or accept
+  is ENOENT and keeps running. Linux io_try_cancel dequeues pending work
+  with ECANCELED and signals a running worker (io_wq_cancel_cb). Add a
+  match-and-cancel to `io/io_uring/iowq.rs`; call it from
+  `issue_async_cancel` and `Tctx::cancel`.
+- **keys: possession does not need SEARCH permission** (C1).
+  `keyring::possessed` (`keys/keyring.rs`) grants possession of any key
+  reachable from the caller's thread, process or session keyring
+  (`Key::keyring_reaches`). Linux lookup_user_key reaches it through
+  search_process_keyrings, whose keyring_search_iterator needs SEARCH
+  on the key and on each keyring it descends into: a key without
+  SEARCH for the caller is not possessed there, so its possessor
+  permissions do not apply. Test the permission in the reach walk.
+- **module: handles made from `&T` are turned back into `Arc`** (C1).
+  `ModBusOps::matches` and `uevent`, `call_devnode`
+  (`module/drv_exports/dev.rs`) and `ModNetDevOps::open`
+  (`module/drv_exports/net.rs`) hand modules `ptr::from_ref` of a
+  `&Device`, `&Driver` or `&NetDevice`; `hk_device_get`,
+  `device_arc_borrow`, `driver_arc_borrow` and `hk_netif_receive_skb`
+  then run `Arc::increment_strong_count` or `Arc::from_raw` on such a
+  handle (`tramp_matches`, `modules/hk_mod/dev.rs`), reaching the counts
+  outside the reference's provenance (`doc/UNSAFE.md` rule 7). Linux:
+  ArcBorrow. Give the `BusOps`, `ClassOps` and `NetDeviceOps` methods
+  `&Arc<T>` and pass `Arc::as_ptr`, as `probe` does.
+
+### C3 shared helpers
+- **cgroup: `io.max` has a device-number type of its own** (C3).
+  `cgroup/io.rs` defines `DevId = u64` with `make_dev` and
+  `dev_major_minor` (major in the high half) beside
+  `fs::chardev::DevId`, Linux's dev_t, so `MAJ:MIN` values past the
+  dev_t widths are stored as given. Key the limits by
+  `fs::chardev::DevId` (`try_new`: EINVAL, as Linux's lookup of the
+  disk fails).
+
+- **mm: page size is redefined per file** (C3). arch exports
+  `PAGE_SIZE`, yet `kernel/mm` redefines it (`PAGE`, `PAGE_BYTES`,
+  `FRAME_SIZE`, `PAGE_SIZE_U64`), repeats `PAGE_SHIFT`, and writes
+  literal sizes and private rounding helpers. Export one
+  `PAGE_SIZE`/`PAGE_SHIFT`/`PAGE_MASK` from mm with `Pfn`/`PhysAddr`
+  conversions (Linux PFN_PHYS, PHYS_PFN) and align helpers.
+- **time: no irq_work; `scheduler_tick` polls other subsystems' flags**
+  (C3). `scheduler_tick` (`task/sched/core.rs`) calls `kmsg::tick`,
+  `console::tick` and `fbcon::tick`, which poll pending flags on every
+  CPU. Linux queues an irq_work (wake_up_klogd) and splits
+  update_process_times from sched_tick. Add a per-CPU irq_work list
+  (`doc/LOCKING.md`), convert the flags, add `update_process_times`.
+- **util: ELF definitions are split across util, module and arch** (C3).
+  `ELF_MAGIC` and the `EM_*` machine ids are defined in `util/elf.rs`,
+  `module/elf.rs` and `arch/*/module.rs`; `module/elf.rs` has its own
+  Elf64 structs; `util/elf.rs` has private byte readers beside
+  `util/bytes.rs` and is the exec loader, used by `task/exec.rs` alone.
+  One shared ELF uapi file; the loader moves beside `task/exec.rs`.
+- **tree-wide: no shared hash helpers** (C3). Golden-ratio multiply is
+  open-coded in `net/inet/ifaddr.rs`, `net/inet/raw.rs`,
+  `net/inet/route.rs`, `net/tcp/metrics.rs`, `fs/icache.rs`,
+  `fs/dentry.rs`, `sync/waitqueue.rs` and lockdep; FNV-1a in
+  `base/core.rs`, kernfs and `bpf/map.rs`; fmix32 in `bpf/map.rs` and
+  `net/inet/fib.rs`. Add `util/hash.rs` (Linux hash_32).
+- **tree-wide: no util bitmap** (C3). Word-array bit scans are private
+  to `task/fdbits.rs` (`next_zero`, `next_set`, `last_set`),
+  `arch/aarch64/asid.rs` (`find_zero`), `mm/pgtable/ioremap.rs`
+  (`find_free_range`), `util/ida.rs` and `util/cpumask.rs`; a generic
+  `Bitmap<WORDS>` lives in `input/mod.rs`. Add `util/bitmap.rs` (Linux
+  lib/find_bit.c) holding the input type; convert the others.
+- **tree-wide: ID allocators** (C3). PidMap, fdbits, IPC ids and
+  wrapping counters (bpf map ids, mqueue ids) move onto `util/ida.rs` or
+  an IDR. `PidMap::alloc` probes one number per atomic `fetch_or` (Linux
+  idr_alloc_cyclic). `util/ida.rs` is one contiguous bitmap (Linux: an
+  xarray of chunks), so a large one (`UNNAMED_DEV_IDA`) copies itself
+  under its lock as it grows and needs a large GFP_ATOMIC block.
+- **tree-wide: rings are reimplemented beside `util/kfifo.rs`** (C3).
+  `Kfifo` holds bytes only, for `tty/serial_core.rs` alone;
+  `PendingRing` (`tty/vt/console.rs`), `FeedbackRing`
+  (`input/uinput.rs`) and `VtEventRing` (`tty/vt/switch.rs`) are
+  hand-rolled. Make `Kfifo` generic over `T: Copy`, as Linux kfifo, and
+  replace them; `ClientRing` (`input/evdev.rs`) mirrors Linux and stays.
+- **tree-wide: increment-unless-zero loop is written per refcount**
+  (C3). `FileRef::inc_not_zero` (`fs/file.rs`), `get_unless_zero`
+  (`fs/inode.rs`) and `mmget_not_zero` (`mm/mod.rs`) are the same
+  `compare_exchange_weak` loop; none checks overflow. Linux:
+  refcount_inc_not_zero. Add `util/refcount.rs` (`inc_not_zero`,
+  `dec_and_test`, overflow debug-asserted).
+- **tree-wide: NUL-terminated buffer helpers are written per file**
+  (C3). `copy_cstr` (`net/ethtool/ioctl.rs`), `copy_str` (`ns/uts.rs`),
+  `copy_str_out` (`module/drv_exports/mod.rs`), `cstr_from_array`
+  (`module/mod.rs`), `cstr_at` (`module/elf.rs`), `cstr_from_buf`
+  (`input/uinput.rs`), `cstr` (`arch/x86_64/multiboot2.rs`); others
+  open-code the scan. Add `util/string.rs` (Linux strscpy_pad, strnlen).
+- **tree-wide: user-written numbers are parsed with `str::parse`** (C3).
+  `util/kstrtox.rs` implements kstrto*, but `cgroup/cgroupfs.rs`,
+  `cgroup/cpu.rs`, `cgroup/io.rs`, autofs,
+  `fs/filesystems/proc/opts.rs`, `ns/user.rs` and `base/bus.rs` use
+  `str::parse`, which differs on prefixes and signs; `kstrtobool` lives
+  in `fs/filesystems/debugfs.rs`. Use the call Linux uses at each site.
+- **tree-wide: monotonic millisecond getters are copied** (C3).
+  `time::current_ticks` returns milliseconds and `net::now_ms` is the
+  same value; `net/inet6/icmpv6.rs` and `net/inet6/ndisc.rs` open-code
+  it; `net/core/frag.rs` mixes `now_ms` with the scheduler's
+  `get_ticks`; `task/rusage.rs` wraps `time::ns_to_clock_t`. Keep one
+  `time::monotonic_ms`; delete the copies.
+- **tree-wide: wall-clock getters are copied** (C3). `current_time` is
+  private to `fs/perm.rs`, `fs/filesystems/proc/mod.rs` and
+  `fs/filesystems/ramfs/mod.rs`, while much of `fs/` spells
+  `TIMEKEEPER.current_time()` (Linux current_time(inode));
+  `current_time_secs` is copied into `ipc/{msg,sem,shm,util}.rs` (Linux
+  ktime_get_real_seconds). Add `fs::inode::current_time` and
+  `time::realtime_secs`; delete the copies.
+- **tree-wide: uapi constants are defined per file** (C3). Redefined in
+  differing integer types: `AF_*`, `IPPROTO_*`, `ETH_P_IP`,
+  `MSG_DONTWAIT` and rtnetlink attribute ids in `net/` and
+  `io/io_uring/ops.rs`; `PATH_MAX`, `RENAME_*`, `XATTR_*`, `MS_*`,
+  `S_IF*` in `fs/`; `CLOCK_*`, wait flags, `FD_CLOEXEC` in `time/`,
+  `task/`, `io/pipe.rs`. One typed definition each, in the owning
+  subsystem's uapi file; delete the copies and the casts between them.
+- **tree-wide: duplicate CPU-count and in-interrupt primitives** (C3).
+  `cpu::nr_cpu_ids` (CPUs up) and `cpu::nr_possible` (CPUs with an area)
+  both claim Linux nr_cpu_ids; the arch percpu files alias `NR_CPUS` as
+  `MAX_CPUS`; many sites test `CurrentArch::interrupt_depth()` where
+  `sync::in_interrupt` exists; `mm/alloc/pgdat.rs` copies it. Merge the
+  counts; delete aliases and copy.
+- **tree-wide: generated-text files use several buffer types** (C3).
+  Single-shot /proc files register `fn(&mut SeqBuf)` or a
+  `Vec`-returning fn (`SingleVecShow`); generators build into `SeqBuf`,
+  `TextBuf`, `String` or `Vec`; `Line` and `Line6` (`net/tcp/info.rs`)
+  duplicate the setwidth and pad of `SeqBuf` (Linux seq_setwidth,
+  seq_pad). One `&mut SeqBuf` callback shape; delete the `Vec` form,
+  `Line` and `Line6`; fold `TextBuf` onto `SeqBuf`.
+
+### C4 consolidation within one subsystem
+
+- **net: UDP bind-conflict rules copy `net/inet/port.rs`** (C4).
+  `net/udp/table.rs` redefines `UdpBindInfo`, `bind_conflict` and the
+  overlap helpers that `port::conflict` provides behind its `tcp` switch
+  (Linux inet_rcv_saddr_equal); `PROT_SOCK` is defined in
+  `net/inet/af_inet.rs` and `net/udp/mod.rs`. Use `port::BindInfo` and
+  `port::conflict` from UDP; delete the copies.
+- **net: IPv6 multicast loopback lives in UDP's send path** (C4).
+  `UdpSock::send_out6` copies each datagram to `udp6_rcv` for
+  IPV6_MULTICAST_LOOP, delivering inside the send (under `UdpSock.op`
+  for a corked one); `ip6_output` has no loop, so raw6 and ping6
+  senders get none. Linux loops back in ip6_finish_output2
+  (ip6_dev_loopback_xmit) for every protocol. Move the loop into
+  `ip6_output`; delete the UDP copy.
+- **net: ICMPv6 has a private rate limiter** (C4). `Icmpv6Rate`
+  (`net/inet6/icmpv6.rs`) has a hard-coded rate, a non-atomic update
+  that concurrent CPUs can both pass, and ignores the icmp sysctls and
+  per-peer limits of IPv4 (`icmp::Global`; `net/inet/peer.rs`, keyed by
+  `Ipv4Addr`). Linux: icmpv6_global_allow, icmpv6_xrlim_allow. Key
+  `peer.rs` by `IpAddr`, call the shared limiters, delete `Icmpv6Rate`.
+- **net: `icmpv6_send` makes each caller heap-copy the offending
+  packet** (C4). It takes `orig_pkt: &[u8]`, so `ip6_forward`,
+  `send_param_prob`, `ip6_link_failure`, `ip6_expire` and `udp6_rcv_in`
+  copy the whole skb into a `Vec` though only a prefix is quoted. IPv4's
+  `icmp_send` and Linux icmp6_send take the skb. Do the same; add a
+  `port_unreach6` helper.
+- **net: IPv6 bind validation is copied into each protocol** (C4). IPv4
+  shares `af_inet::bind_check`; the IPv6 scope-id, device,
+  `ipv6_chk_addr` and privileged-port checks are written out in the
+  `bind6` of TCP and UDP, `RawSock::bind` and `PingSock::bind`, and TCP
+  repeats its bind commit per family. Add `af_inet6::bind_check` (Linux
+  __inet6_bind) and one TCP bind commit.
+- **net: TCP and UDP each implement proto memory accounting** (C4).
+  `net/tcp/mem.rs` and `net/udp/mem.rs` define the same counter, per-CPU
+  forward-allocation cache, limits and sysctl handlers; `udp/mem.rs`
+  reaches into `tcp::mem::rsv` for net.core.mem_pcpu_rsv. Linux: struct
+  proto with sk_memory_allocated_add/sub. One `ProtoMem` type
+  instantiated per protocol; the reserve knob moves to net core.
+- **net: IPv6 fragment ident keeps IPv4's bucket generator** (C4).
+  `ipv6_select_ident` (`net/inet6/frag.rs`) keeps the `IP6_IDENTS` and
+  `IP6_TSTAMPS` tables and a variant of `idents_reserve`; Linux
+  __ipv6_select_ident is one non-zero random draw, which the doc cites
+  wrongly. Replace the body, delete the tables, fix the doc.
+- **net: `ip6_output` copies the payload to fragment** (C4).
+  `ip6_output` (`net/inet6/ipv6.rs`) copies the whole payload into a
+  `Vec` before `fragment_ipv6`; IPv4's fragment and Linux ip6_fragment
+  take the skb. Make `fragment_ipv6` take the skb.
+- **net: AF_UNIX keeps a parallel sk_wmem_alloc** (C4). `UnixSock.wmem`,
+  `Wmem`, `UnixSock::wmem_wait` and `writable` (`net/unix/mod.rs`)
+  re-implement `Sock.wmem_alloc`, `Charge`, `Sock::wmem_wait` and
+  `Sock::writable` (`net/wmem.rs`), and the copies differ. Linux:
+  sock_alloc_send_pskb, sock_wfree. Charge unix skbs through `Charge`;
+  delete the copy.
+- **net: `sock_setsockopt` open-codes the filter slot swap** (C4).
+  SO_ATTACH_FILTER, SO_ATTACH_BPF and SO_DETACH_FILTER each repeat lock,
+  EPERM if locked, replace, after a redundant unlocked `filter_locked`
+  check. Add `Sock::set_filter`; move `sock_setsockopt`,
+  `sock_getsockopt` and the SO_* constants from `net/socket.rs` to
+  `net/sock.rs` (Linux net/core/sock.c).
+- **net: netns create and ifindex allocation repeat themselves** (C4).
+  `NetNamespace::create` copies `tcp_rmem`/`tcp_wmem` from init_net
+  inline, then `NetSysctl::inherit` copies them again; the
+  next-free-ifindex search is in both `register_device_inner` and
+  `alloc_ifindex_prefer` (Linux dev_index_reserve). Drop the loop; use
+  the one allocator.
+- **net: netlink builder `attr::Msg` allocates infallibly** (C4).
+  `attr::Msg` (`net/netlink/attr.rs`) grows a `Vec` with no failure path
+  beside `NlBuf` with `nlmsg_new` (preallocated, EMSGSIZE). Its users:
+  `net/ethtool/netlink.rs`, the RTM_NEWLINK fill in `rtnetlink/link.rs`,
+  `fill_rt` in `rtnetlink/route.rs`. Convert them; delete `Msg`.
+- **net: `NetDevice::tso_max` is keyed on the driver kind string** (C4).
+  It tests `ARPHRD_LOOPBACK` or `link_kind == Some("veth")`
+  (`net/device.rs`); Linux drivers set tso_max_size themselves
+  (netif_set_tso_max_size). Store the limits in `NetDevice`; loopback
+  and veth set theirs at setup.
+- **net: neighbour tables share one global `TBL_LOCK`** (C4). ARP and ND
+  share `TBL_LOCK` (`net/core/neigh.rs`; Linux tbl->lock per table) with
+  no justification; `neigh.rs` docs and the order diagrams of
+  `doc/LOCKING.md` say `NeighTable.lock`; the doc of `TblLocked` is
+  garbled. Unify the name; then move the lock into `NeighTable` or
+  justify the global, `doc/LOCKING.md` in the same commit.
+- **net: init_net is a `LazyLock` and the notifier path forges an
+  `RtnlGuard`** (C4). `INIT_NET_NS` (`net/netns.rs`) may first
+  initialise under RTNL, so `notify_register_unpublished`
+  (`net/rtnl.rs`) builds `RtnlGuard(None)` as proof. Linux creates
+  init_net at a fixed boot step (net_ns_init). Create it in a boot step
+  under a real RTNL hold; delete the forged guard.
+- **net: hand-copied twins in neigh, rtnetlink and `ProtoOps`** (C4).
+  `forced_gc`, `periodic_work` and `flush_entries` (`net/core/neigh.rs`)
+  each collect notes under the lock and notify after; rtnetlink
+  `lookup_doit`/`lookup_dumpit` are twins followed by `.expect`;
+  `ProtoOps` pairs `set_peek_off` with `has_set_peek_off` and
+  `getsockopt` with `getsockopt_in`. One helper or method each.
+- **net: device naming is split and `create_veth` has its own
+  allocator** (C4). `resolve_new_name` (`net/netlink/rtnetlink/link.rs`)
+  rebuilds Linux dev_prep_valid_name from `dev_alloc_name` and
+  `dev_valid_name`; `create_veth` adds another `%d` search because it
+  names both ends before either registers (Linux veth_newlink registers
+  the peer first). One `dev_get_valid_name`; register the peer first.
+- **fs: ramfs rename is written per directory case** (C4).
+  `RamfsInodeOps::rename_entries` handles the same-directory case and
+  `do_cross_dir_rename` repeats the noreplace, exchange, type and
+  emptiness checks; Linux simple_rename and simple_rename_exchange do
+  not branch on it. One path taking both directory locks in order.
+- **fs: chardev I/O looks up the registry on every call** (C4).
+  `CharDevFileOps::dev` (`fs/file.rs`) calls `get_chardev` per call;
+  `CharDevice::fops` and `prepare_file` are other routes; `filp_open`
+  and `dentry_open_chrdev` (`fs/open.rs`) duplicate the open sequence
+  and only the former calls `prepare_file`. Bind f_op once at open
+  (Linux chrdev_open).
+- **fs: `File` has parallel construction APIs** (C4).
+  `File::new`/`new_anon` followed by `alloc`, and the in-place
+  `File::try_alloc_with`/`try_alloc`, each spell the full field list.
+  Keep the in-place constructor (Linux alloc_empty_file), convert the
+  callers, delete `File::new` and `File::alloc`.
+- **fs: `proc::seq` aliases `fs::seq_file`** (C4).
+  `fs/filesystems/proc/mod.rs` re-exports `crate::fs::seq_file` as
+  `seq`, so the same types are reached by both paths (`net/proc.rs`,
+  `net/inet6/proc.rs` use the alias). Rewrite the uses; delete the
+  alias.
+- **fs: procfs entries are registered centrally** (C4). `proc::init`
+  names the generators of other subsystems (vmstat, slab, swaps,
+  partitions, irq, console, modules, ipc shm, loadavg, filesystems) and
+  discards each result with `let _`. Linux subsystems register their own
+  (proc_create_single_data). Let each init register, and report failure.
+- **fs: ops-trait boilerplate for want of defaults** (C4).
+  `InodeOps::lookup` has no default; procfs impls each forward `setattr`
+  to `proc_setattr`; directory `FileOps` impls each write a `read_iter`
+  returning EISDIR (Linux generic_read_dir); every `FileOps` impl writes
+  `as_any` for a few downcasts. Add the defaults and a generic directory
+  `read_iter`; make `Any` a supertrait of `FileOps`.
+- **fs: dentry-only `lookup_path*` API beside `Path` lookups** (C4).
+  `lookup_path`, `lookup_path_flags` and `lookup_path_at`
+  (`fs/namei/mod.rs`) return a `DentryRef` without its mount; users:
+  `lookup_bdev`, xattr get and list, `io/fanotify.rs`, `main.rs`,
+  swapfile, `net/unix/mod.rs`, selftest. Convert them to the `Path`
+  lookups (Linux kern_path, user_path_at); delete the old entry points.
+- **fs: hand-rolled mount-option parsers beside `fs_parse`** (C4).
+  `fs_parse` serves debugfs, devpts and tracefs only; procfs
+  (`opts::parse`), ramfs (`root_mode`, `parse_octal`), autofs
+  (`parse_autofs_opts`) and tmpfs parse by hand. Move procfs, ramfs and
+  autofs onto `fs_parse` specs (Linux proc_fs_parameters,
+  autofs_param_specs); tmpfs keeps its splitter.
+- **fs: tracefs and debugfs duplicate their superblock plumbing** (C4).
+  `fs/filesystems/tracefs.rs` and `fs/filesystems/debugfs.rs` carry
+  identical `FsInfo`, option struct, `OPT_SPECS`, `parse_opts`, remount,
+  `fill_super` and `kill_sb`; many filesystems hand-write the same
+  `StatFs`. Add libfs helpers: a uid/gid/mode options type and
+  `simple_statfs(magic)` (Linux simple_statfs).
+- **fs: autofs keeps a private errno table** (C4).
+  `errno_to_kernel_error` (`fs/filesystems/autofs/mod.rs`) maps the
+  daemon's status through its own short table, anything else to ENOENT;
+  Linux autofs_wait returns the status unchanged. Use
+  `KernelError::from_errno` with an ENOENT fallback.
+- **fs: paired copies in `fs/open.rs`** (C4). `console_on_rootfs` and
+  `attach_dev_null` both open a /dev node and install it on the stdio
+  fds; `sys_close` and `close_deferred` repeat the take-from-table and
+  `filp_close` sequence (Linux close_fd, close_fd_get_file). One helper
+  per pair.
+- **mm: file `i_mmap` reuses `AnonVma`** (C4). `AddressSpace.i_mmap`
+  (`mm/cache/filemap.rs`) is an `AnonVma` with `Avc.is_file` switching
+  offset semantics, so every `AddressSpace::new` allocates an
+  `Arc<AnonVmaRoot>` infallibly just to hold the rwsem. Linux embeds
+  i_mmap and i_mmap_rwsem. Factor a generic rmap chain with the lock
+  inline for files.
+- **mm: several bitmap VA allocators, lazy purge duplicated** (C4).
+  `ioremap::Alloc`, `vmalloc::Map` and `vmstack::Slots` are separate
+  range allocators over kernel VA; vmalloc and vmstack each implement
+  the lazy purge with their own `FLUSH` mutex and an identical `unmap`.
+  Linux has one vmap-area allocator (alloc_vmap_area). Reuse
+  `vmalloc::Map` with a granularity parameter and one purge helper.
+- **mm: memcontrol charge slow path repeats itself** (C4).
+  `try_charge_current_inner` (`mm/memcontrol.rs`) stamps the page tag
+  with the same block at every success exit and repeats its retry in the
+  Killed and InProgress arms; `oom_synchronize` repeats the
+  `out_of_memory` match; `try_charge_hierarchy` only forwards. Add a
+  stamp helper and a retry helper; inline the wrapper.
+- **mm: small duplicated helpers** (C4). `fault::Area` recomputes
+  `Vma::is_thp_eligible` and `index_of`; `Vma::with_flags` equals `add_flags_unlinked`;
+  `MAX_RECLAIM_RETRIES` is defined in pgdat and vmscan; `SIZES`
+  duplicates `kmalloc_caches!`; `lru_add_file` aliases `lru_add`;
+  `filemap::put_page` and `memory::put_page` differ. Keep one of each.
+- **mm: kernel stacks have no per-CPU cache** (C4). Every
+  `vmstack::alloc` and free takes the global `SLOTS` spinlock and maps
+  or unmaps the stack; the module doc does not justify the global. Linux
+  keeps cached_stacks per CPU (alloc_thread_stack_node). Performance
+  only: add a small per-CPU cache of mapped stacks, with
+  `doc/LOCKING.md`, or document why the global is acceptable.
+- **mm: host-test seams come in different styles** (C4). vmscan
+  abstracts the kernel behind `ReclaimOps`; `mm/memcontrol.rs`,
+  `mm/reclaim/oom_kill.rs`, `mm/alloc/pgdat.rs` and
+  `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
+  host tests never run `try_charge_current`, `oom_synchronize` or
+  `out_of_memory`. Inject the environment as vmscan does.
+- **task: TASKLIST is read-locked to reach lock-free `Task` fields**
+  (C4). `nproc_exec_check`, `exec_replace_image`,
+  `exit_current`, the `lookup_task_*` getters, `attach_refused` and
+  `get_task_times` take the global lock, then read atomic or fixed
+  fields. Read from `&Task`, with `Task::pid_alive` for liveness
+  (`last_pid` needs an RCU guard); update `doc/LOCKING.md`.
+- **task: several accessors for task->signal, under the name
+  `cpu_group`** (C4). The `SignalStruct` of a thread group is reached
+  through `Task::cpu_group`, the cloning pass-through
+  `get_task_signal_struct` (`signal/group.rs`) and `TaskView::signal`.
+  Rename to `Task::signal`/`set_signal` (Linux task_struct.signal);
+  delete the pass-through.
+- **time: `monotonic_ns` round-trips through `Timespec` and i128** (C4).
+  `TimeKeeper::read` (`time/mod.rs`) divides an i128 nanosecond value
+  into a `Timespec` and `monotonic_ns`/`realtime_ns` multiply it back on
+  every switch, tick and wakeup; `read` and `update` take a `read_tsc`
+  parameter the config already stores. Add `TimeKeeper::read_ns` as the
+  core path (Linux ktime_get); drop the parameter.
+- **time: timer callback context is an integer cast to a pointer** (C4).
+  `TimerList::data` and `HrTimer::data` are `AtomicUsize`; callbacks in
+  `time/`, `task/sched/core.rs`, `io/io_uring/timeout.rs` and
+  `module/drv_exports/sync.rs` cast it back to a reference, which
+  `doc/UNSAFE.md` rule 7 restricts to its chokepoints. Store a typed
+  owner pointer, or embed the timer (Linux timer_container_of). The
+  cross-call word has the same shape: `smp::call_ref` casts its `info`
+  (`usize`) back to the sender's pair.
+- **time: clock ids and nanosecond constants are spelled by hand** (C4).
+  `sys_timerfd_create` and `sys_timer_create` each match raw clock ids
+  instead of `PosixClock::decode` plus an allowed set; task and time
+  code writes the nanoseconds-per-second literal though `NSEC_PER_SEC`
+  exists in `time/uapi.rs`. Use both.
+- **task: redundant per-CPU scheduler accessors** (C4).
+  `task/sched/core.rs`: `get_percpu_sched(cpu)` is
+  `PERCPU_SCHEDS.get(cpu)` and both are used; `cpu_sched`,
+  `current_percpu_sched` and `this_sched` overlap; `sleep_until_ns` is a
+  thin wrapper; `KERNEL_STACK_SIZE` aliases `vmstack::THREAD_SIZE`. Keep
+  one by-cpu and one this-cpu accessor (Linux cpu_rq, this_rq).
+- **task: workqueue flush names are inverted versus Linux** (C4).
+  `flush_workqueue` (`task/workqueue.rs`) runs pending work in the
+  caller's context, for the file's own use; `flush_workqueue_sync` is
+  Linux's flush_workqueue. `WQ_MEM_RECLAIM` and `WQ_UNBOUND` are passed
+  but only `WQ_HIGHPRI` is read. Rename to a private `drain` and
+  `flush_workqueue`; drop or implement the unread flags.
+- **arch: AP bring-up tail is duplicated per arch** (C4).
+  `arch/x86_64/smp.rs` and `arch/aarch64/smp.rs` repeat the same
+  arch-neutral sequence: the `AP_READY` handshake, the
+  `SCHEDULING_ENABLED` gate, `enable_ap_scheduling`, `ap_idle_loop`.
+  Linux: bringup_cpu, secondary_start_kernel. Add `smp::secondary_start`
+  and `smp::wait_online` in `smp.rs`.
+- **arch: boot traits are x86-shaped** (C4). `main.rs` passes
+  `LocalTimerOps::TIMER_VECTOR` back to its arch, ioremaps an
+  interrupt-controller window aarch64 ignores, and builds a
+  `TimekeeperOps::ClockSource` only to read a frequency;
+  `ExceptionOps::init_exceptions` is empty on x86. Collapse to arch
+  `irq_init`, `timer_init`, `clock_freq` (Linux init_IRQ, time_init).
+- **arch: no single irq_enter/irq_exit** (C4). x86 raises interrupt
+  depth per handler through `in_irq` and again in `handle_lapic_timer`;
+  arm64 once in `irq_body`. `lockdep::irq_enter` is called from
+  `in_irq`, `irq::Line::run`, arm64 `handle_sgi`, `hrtimer::interrupt`
+  and `smp::poll`. Add generic `irq_enter`/`irq_exit` in `irq.rs` (Linux
+  irq_enter_rcu), called once from `idt_dispatch` and `irq_body`.
+- **arch: late BSP per-CPU setup forces checks on every preempt path**
+  (C4). The control block of the boot CPU is installed from `smp::init`,
+  after interrupts and printk work, so x86 loads the `PERCPU_UP` flag on
+  every preempt and depth change and handlers branch on
+  `try_current_cpu`/`try_this_id`. Install the block in arch early init
+  before interrupts are enabled; drop `PERCPU_UP` and the fallbacks.
+- **arch: x86 AP boot stack bypasses vmstack** (C4). `allocate_ap_stack`
+  (`arch/x86_64/smp.rs`) takes a fixed-size frame block through the
+  direct map, with no guard page and its own `AP_STACK_SIZE`; arm64 uses
+  `vmstack::alloc`, which stack-overflow detection relies on. Use
+  `vmstack::alloc` (the trampoline page table must map the vmalloc range
+  first).
+- **arch: thread registers are generic `Task` fields** (C4). `Task::tls`
+  and `Task::gsbase` (`task/mod.rs`) sit beside `arch::ThreadStruct`;
+  generic switch, fork and exec code handles the GS base through
+  `read_user_gsbase`/`write_user_gsbase`, no-ops on arm64. Linux keeps
+  both in thread_struct. Move them into each `ThreadStruct`, handled by
+  arch `thread_switch`, `dup_thread` and `flush_thread`.
+- **arch: boot-once values are `Relaxed` atomics** (C4). `X2APIC`,
+  `LAPIC_TICKS_PER_MS` (`arch/x86_64/lapic.rs`), `TIMER_FREQ`,
+  `TICKS_PER_MS` (`arch/aarch64/timer.rs`) and `DTB_PHYS`
+  (`arch/aarch64/dtb.rs`) are written during single-threaded boot and
+  read-only after; `TODO.md` lists the set. Introduce one write-once
+  cell (`spin::Once` or a small `BootOnce<T>`) and convert the list.
+- **hw: `DmaOps` is a speculative trait with a single implementor**
+  (C4). `DIRECT_DMA_OPS` (`hw/dma.rs`) is installed through the global
+  `DMA_OPS` by `dma_init` for an IOMMU backend that does not exist;
+  `DmaConfig` holds masks that are always equal. Linux:
+  kernel/dma/direct.c. Make the direct mapping functions the API, taking
+  a mask; delete the trait, the global, `dma_init` and `DmaConfig`.
+- **base: device model carries static and dynamic twins of each
+  callback** (C4). `DeviceInfo` and `Device` (`base/core.rs`) hold
+  `devnode`/`devnode_dyn`, `devtype`/`devtype_owned` and
+  `attrs`/`attrs_dyn`; the static `devnode` is only ever `None`. Keep
+  one field each; delete `devnode_fn`.
+- **printk: console unregister and the kmsg panic-lock pattern are
+  copied** (C4). `ConsoleReg::drop` (`console.rs`) re-implements
+  `unregister_console`; `kmsg.rs` writes out `LOG.try_lock()` during a
+  panic, `lock()` otherwise, in `next_seq`, `stats`,
+  `read_console_record`, `log_text` and `push_record`. Call
+  `unregister_console`; add one `log_lock` helper.
+- **boot: boot parameters are handled several ways** (C4).
+  `parse_cmdline` (`cmdline.rs`) is an if-chain of setters;
+  `KERNEL_PARAMS` is a second list filtering what init receives;
+  `trace.rs` and the module loader rescan `cmdline::saved`. The list
+  lacks tp_printk, which init gets as an argument. One static table of
+  name and handler (Linux __setup) for `parse_cmdline` and `init_args`.
+- **io: pipe has separate `FileOps` per end and for FIFOs** (C4).
+  `PipeReadFileOps`, `PipeWriteFileOps` and `FifoFileOps` (`io/pipe.rs`)
+  each carry llseek, ioctl, poll, release, fasync, read and write, and
+  the copies disagree. Linux has pipefifo_fops and pipeanon_fops,
+  differing only in write. One pipe `FileOps` keyed on the f_mode of the
+  file.
+- **io: copied sequences inside io_uring** (C4). Poll disarm repeats in
+  `issue_poll_add_with_tail`, `disarm_for_cancel` and
+  `poll_complete_work`; `cancel_timeouts` and `cancel_tctx_timeouts`
+  differ in predicate; `chain_inline` and `run_chain` duplicate the
+  chain loop; the net issue paths share a scaffold. Extract
+  `PollArm::disarm` (Linux io_poll_remove_entries); one helper each.
+- **io: io_uring walks whole lists per CQE under the CQ lock** (C4).
+  `flush_count_timeouts_locked` (`io/io_uring/timeout.rs`) rebuilds the
+  whole timeout list on every non-timeout CQE, IRQs off; `IoRing.polls`
+  is a vector with linear removal and a quadratic `cancel_tctx_polls`.
+  Linux io_flush_timeouts stops at the first unreached entry of a sorted
+  list; polls use a cancel hash. Do the same.
+- **io: `io/kiocb.rs` is mostly pass-through wrappers** (C4).
+  `check_rw_flags` and `resolve_flags` forward to `fs::iov` and
+  `RwFlags`; `import_single`, `import_iovec` and `check_fmode` have no
+  outside callers; `io/aio/kiocb.rs` shares the name. Call the fs
+  helpers; rename.
+- **io: ppoll and pselect6 open-code the temporary sigmask** (C4).
+  `sys_ppoll` and `sys_pselect6` (`io/poll_sys.rs`) read the mask
+  through `set_poll_sigmask` where epoll_pwait, io_getevents and
+  io_uring_enter use `signal::set_user_sigmask`; `poll_finish_ts` and
+  `poll_finish_tv` are one function per time type. Use
+  `set_user_sigmask`; one generic write-back.
+- **io: wakeup coalescing and per-task ring lists are built per user**
+  (C4). aio (`PollIocb::schedule`) and io_uring
+  (`PollArm::enqueue_work`) each implement the coalesced wakeup-to-work
+  state machine; `Tctx` keeps separate weak-ring vectors (`polled`,
+  `deferred`, `armed`) that prune differently (Linux: one tctx xarray).
+  One state machine in `io/poll.rs`; one per-task ring list.
+- **gfx: `GfxDriver` and `GfxError` are an extra layer over `DrmCore`**
+  (C4). `GfxDriver` (`gfx/mod.rs`) has `DrmCore` as its only non-test
+  implementor (drivers plug in through `ScanoutOps`); `GfxError`
+  duplicates `KernelError` and loses information at conversions. Call
+  `DrmCore` directly, reduce the trait to the test seam or delete it,
+  use `KernelError`.
+- **input: stack-avoidance debris** (C4). `input/mod.rs` has hand-rolled
+  hex printers (`push_hex4_upper`, `push_hex_u64`, ..), functions pinned
+  `inline(never)`, and `snapshot_caps` boxing a small struct to spare
+  the stack, while the same paths call `format!`. Use `write!` with hex
+  specifiers (Linux input_print_bitmap); fix a real stack limit where
+  the depth comes from.
+- **module: owner capture differs per registration call** (C4). Bus,
+  class, driver, PCI-driver and filesystem registration find the owner
+  through `current_loading_module` and the `LOADING` tid map, which
+  answers only during module init; disk, chardev and tty registration
+  take an explicit `HkModWeak`. Linux passes THIS_MODULE: pass the
+  handle in every registration ABI call (update `doc/LOCKING.md`).
+- **module: module filesystems have a registry beside the VFS one**
+  (C4). `MOD_FS_LIST` (`module/fs_bridge.rs`) is scanned at mount and
+  `ModuleSbData` pins the module again, though `find_filesystem`
+  (`fs/superblock.rs`) finds the type and pins its owner through
+  `FsTypeRef` (Linux get_fs_type). Hang the module's ops table off the
+  registered type; delete `MOD_FS_LIST` and its `doc/LOCKING.md` entry.
+- **module: loader duplicates privilege checks and busy-waits** (C4).
+  CAP_SYS_MODULE and modules_disabled are checked in `module/syscall.rs`
+  and again in `module/loader.rs`; module state is `u8` constants; a
+  failed init spins on `yield_now` until the refcount drops;
+  `proc_modules` returns empty on ENOMEM. Check once (Linux
+  may_init_module), use an enum, wait on a waitqueue, propagate ENOMEM.
+- **bpf: `BpfArrayMap` allocates a lock and a heap block per element**
+  (C4). `BpfArrayMap.data` (`bpf/map.rs`) is
+  `Vec<IrqSpinlock<Vec<u8>>>`, so overhead scales with max_entries
+  whatever the value size. Linux array_map_alloc uses one flat value
+  area. One contiguous buffer with plain element copies, or a small
+  striped lock set; update `doc/LOCKING.md`.
+- **bpf: fd lookup open-codes the fd-table walk** (C4).
+  `get_bpf_map_from_fd` and `get_bpf_prog_info_from_fd` (`bpf/fd.rs`)
+  lock the current fd table and call `get(fd)` by hand, the body of
+  `fget` (`fs/io.rs`; Linux bpf_map_get uses fdget). Call `fget`.
+- **ns: `NsProxy` carries a copy of the user namespace of the task**
+  (C4). `NsProxy.user_ns` (`ns/mod.rs`) duplicates the one the
+  credentials own; `switch_task_namespaces` updates both, and they can
+  disagree if a path changes one alone. Linux struct nsproxy has none.
+  Remove the field; pass the new user namespace explicitly and read it
+  from the credentials.
+- **ipc: helpers exist in cred and non-cred shapes** (C4). msg and sem
+  use `stat_object_cred`, `obtain_for_set_or_rmid_cred` and
+  `KernIpcPerm::new_with_cred`; shm the non-cred ones (`ipc/util.rs`).
+  `IpcIds::update_perm` only forwards; `KernIpcPerm.deleted` is an
+  atomic though lookups hold the perm lock. One shape taking the
+  caller's credential; a plain `deleted` field.
+- **seccomp: every filtered syscall takes the shared siglock** (C4).
+  `secure_computing_in` (`seccomp/check.rs`) calls `lock_task_sighand`
+  and clones the filter `Arc` per syscall, so all threads of a sandboxed
+  process contend on one lock and refcount. Linux seccomp_run_filters
+  reads current->seccomp.filter lock-free. Keep the filter pointer per
+  task (written under siglock for TSYNC); `doc/LOCKING.md`.
+- **sysctl: an entry is a product type with dummy handlers** (C4). `Ctl`
+  (`sysctl.rs`) and `NetCtl` (`net/sysctl.rs`) carry numeric show/store
+  plus `text: Option<Text>`: numeric entries write `text: None`, string
+  entries supply fake numeric handlers (`no_ints`, `ro`). Linux:
+  proc_dointvec_minmax, proc_dostring. Use an enum of `Ints` and `Text`
+  handlers, with const constructors for the atomic-with-range case.
+- **tree-wide: boot self-tests run under separate harnesses** (C4).
+  `main.rs` runs `sync::waitqueue::run_locking_tests` (assert-panicking,
+  its own banner, a test of mm's `PageGuard`) and then `selftest::start`
+  (the KSELFTEST lines the gate reads); registered self-tests return
+  differing shapes. Linux: lib/locking-selftest.c. Move the locking
+  tests under the KSELFTEST harness; one signature for every self-test.
+- **tree-wide: some init singletons are `spin::LazyLock`** (C4). Most
+  globals are `spin::Once` set at a named boot phase in `main.rs`; the
+  init namespaces (`INIT_NSPROXY`, `INIT_*_NS`), `CGROUP_ROOT`,
+  `INIT_STRUCT_PID` and the key types are `LazyLock`, allocated on first
+  dereference, outside the mirrored Linux init order and invisible to
+  lockdep. Convert to `Once` set in the matching phase.
+- **tree-wide: overlong functions** (C4). Led by `copy_process` and
+  `publish` in `task/fork.rs`, `ip6_local_deliver` in
+  `net/inet6/ipv6.rs`, `setsockopt` in `net/inet6/af_inet6.rs`,
+  `compile_hdr` in `net/inet/options.rs`, `vt_console_ioctl` in
+  `tty/vt/ioctl.rs`, `tty_ioctl` in `tty/ioctl.rs`,
+  `issue_poll_add_with_tail` in `io/io_uring/poll.rs`,
+  `autofs_dev_ioctl` in `fs/filesystems/autofs/mod.rs`. Split each.
+- **arch/aarch64: ASID slots are inline per-CPU arrays** (C4).
+  `AsidAlloc.active` is a `[ActiveSlot; NR_CPUS]` (cache-line padded)
+  and `Inner.reserved` and `flush_pending` are `[_; NR_CPUS]`, against
+  rule 11 of `doc/LOCKING.md` 5.4 (per-CPU data lives in the per-CPU
+  areas). Linux: `DEFINE_PER_CPU(atomic64_t, active_asids)` and
+  `reserved_asids`. Move them to `percpu!` variables.
+- **arch: arm64 PL011 base is hard-coded** (C4).
+  `arch/aarch64/serial.rs`: `PL011_PHYS` is QEMU virt's address, used
+  for the boot console and to recognize the port in TIOCSSERIAL,
+  although the device tree gives the base (Linux earlycon from
+  /chosen/stdout-path, of_setup_earlycon). Take the base from the DT
+  stdout node; the console is set up before the device tree is read, so
+  this reorders early boot.
+- **task: every exit scans the task table for tracees** (C4).
+  `exit_ptrace` (`task/ptrace.rs`) walks every task under TASKLIST's
+  read lock to learn whether the exiting one traces any, and
+  `detach_live` rescans under the write lock per tracee. Linux keeps a
+  per-tracer list (ptrace_link) and exit_ptrace tests list_empty. Keep a
+  per-tracer list or count, maintained by `set_tracer` under TASKLIST's
+  write lock.
+- **ipc: sempid is stored translated; msg and shm translate at read**
+  (C4). `sys_semtimedop`, `semctl_setval`, `semctl_setall` and
+  `exit_sem` (`ipc/sem.rs`) store `pid::vnr` of the caller in
+  `PerSem.pid`, and GETPID (`semctl_get_single`) returns it as is, so a
+  reader in another pid namespace sees the writer's number;
+  `fill_msqid64_ds` and `fill_shmid64_ds` keep the global pid and
+  translate when read, as Linux does with struct pid (ipc_update_pid;
+  GETPID: pid_vnr). Store the global tgid in `PerSem.pid` and
+  `SemQueue.pid`; translate in `semctl_get_single`.
+- **util: `RcuList::replace` leaves the replaced entry looking listed**
+  (C4). `RcuList::unlink` (`util/rculist.rs`) poisons the removed link's
+  `prev` (`unhash`) so writers see it gone at once; `replace` relinks
+  the neighbours only, and the old entry's `Link::is_listed` stays true
+  until its grace-period reset, which would mislead a caller that gates
+  the unsafe `remove` on it. Linux list_replace_rcu ends with
+  `old->prev = LIST_POISON2`. Unhash in `replace`; add a host test.
+  `net/inet/fib.rs` is the caller.
+
+### C5 layout
+
+- **net: shared cmsg and error-queue helpers live in protocol modules**
+  (C5). `udp::tx_cmsgs` (Linux ip_cmsg_send) and `udp::send_err` sit in
+  `net/udp/mod.rs` though raw and ping call them; IPv6 error-queue
+  building is `tcp::ip6_icmp_error` plus inline copies in `udp6_err` and
+  `local_error6`. Move the helpers to `net/inet/af_inet.rs`; add
+  `af_inet6::ipv6_icmp_error` and `ipv6_local_error`.
+- **net: `net/tcp/cb.rs` mixes many topics** (C5). It holds `TcpCb`,
+  config and segment types, the `Out`/`Link` transmit plumbing, the
+  handshake state machine (`HandshakeState`), the out-of-order queue
+  (`Ooo`), send/recv/close, window selection and memory scheduling,
+  though `buf.rs`, `mem.rs` and `output.rs` exist. Split by topic, code
+  unchanged: `handshake.rs`, `ofo.rs`.
+- **net: the `net/core` split is partial** (C5). `net/core/` claims
+  Linux net/core, yet `device.rs`, `rtnl.rs`, `netns.rs`, `skb.rs`,
+  `sock.rs`, `wmem.rs`, `dgram.rs`, `gso.rs`, `csum.rs`, `sysctl.rs` and
+  `devioctl.rs` sit at `net/` top level, and the device lifecycle of
+  Linux dev.c is spread over several of them and `net/mod.rs`. Move the
+  files into `core/`; gather the lifecycle in `core/dev.rs`.
+- **net: IPv4 code lives in shared layers, IPv6 under `net/inet6/`**
+  (C5). `net/proc.rs`, `net/devioctl.rs`, `net/sysctl.rs`, the addr,
+  route, nexthop and netconf files of `net/netlink/rtnetlink/`, the
+  `arp_event`/`ndisc_event` bodies in `net/rtnl.rs` and
+  `netif_receive_skb` carry IPv4 code, against the no-single-family
+  rule. Move the IPv4 handlers under `net/inet/` (Linux devinet.c);
+  register per-family handlers and notifier subscribers.
+- **net: misplaced types, drivers and near-empty directories** (C5).
+  `net/skb.rs` defines the TCP-only `TcpSkbCb`, `SentLink` and `Sacks`;
+  `net/ethtool/netlink/` and `net/skb/` hold one file each;
+  `net/netns.rs` hosts the loopback driver; `net/vdev.rs` hosts
+  `dev_valid_name` and the `eth_*` helpers. Move the cb types to
+  `net/tcp/`, flatten both, loopback beside veth, the helpers into core.
+- **fs: `fs/chardev.rs` mixes registry, mem devices and misc class**
+  (C5). It holds the registry (Linux fs/char_dev.c), the mem devices
+  (drivers/char/mem.c), the misc class and majors; `get_chardev`
+  special-cases `tty::pty` because the registry holds no minor range.
+  Keep the registry, add range registration (register_chrdev_region);
+  move mem and misc devices to a char directory.
+- **fs: `fs/mount/api.rs` and `mount_api.rs` split one topic** (C5).
+  `fs/mount/api.rs` holds the `do_*` helpers of the new mount API,
+  autofs mount open, test fixtures (`test_mnt`) and a mount test module;
+  `fs/mount/mount_api.rs` its syscalls (`sys_fsopen`, `sys_move_mount`).
+  Merge the helpers into the syscall file (Linux fs/namespace.c,
+  fsopen.c); tests and fixtures to `mount/tests.rs`.
+- **fs: fd helpers, rename locking and `open_exec` are misplaced** (C5).
+  `fget`, `fd_install` and `get_unused_fd_flags` sit in `fs/io.rs`;
+  `current_fd_table` and `get_nofile_limit` in `fs/syscall.rs`;
+  `lock_rename` and `open_exec` in `fs/mod.rs`. Linux: fs/file.c,
+  namei.c, exec.c. Move them to the fd table, namei and exec code; fold
+  the one-file `fs/exportfs/` into `fs/fhandle.rs`.
+- **fs: procfs and autofs files each merge several Linux files** (C5).
+  `fs/filesystems/proc/mod.rs` mixes procfs core with the version,
+  cpuinfo, meminfo, stat and ioports generators; `pid.rs` is Linux
+  base.c, fd.c and namespaces.c; `fs/filesystems/autofs/mod.rs` holds
+  waitq, root, expire, dev-ioctl and superblock code as a one-file
+  directory. Split each along the Linux files.
+- **mm: `mm/mod.rs` is a grab bag** (C5). The module root holds
+  `memalloc_scope`, mmap hint checks, the `MM_CTLS` sysctl, `VmaMap`
+  with its iterators and `VmaCursor`, `Mm`/`MmRef`/`MMLIST`, `dup_mm`
+  and tests (Linux mm/vma.c, mmap.c, mm_types.h). Pure moves: `VmaMap`
+  to `mm/vma/map.rs`; `Mm`, `MmRef` and `dup_mm` to `mm/mm_types.rs`.
+- **mm: `mm/alloc/page.rs` mixes many concerns** (C5). It holds `Page`
+  and `PageFlags`, the typed views, the page lock (`PageGuard`,
+  `lock_page`), the `OwnedFrame`/`Folio`/`LockedFolio` handles,
+  `clear_page`/`copy_page`, section and vmemmap init and a test harness.
+  Split into `page.rs` (struct, flags, views), `folio.rs` (handles,
+  lock) and `sparse.rs` (sections, vmemmap).
+- **mm: `mm/vma/syscall.rs` bundles many syscall families** (C5). It
+  implements mmap, munmap, brk, mlock*, mprotect, msync and mremap,
+  while `mm/vma/mprotect.rs` and `mm/vma/mremap.rs` hold only the
+  page-table halves. Linux has a file per family. Move each family
+  beside its PTE code (`mprotect.rs`, `mremap.rs`, a new `mlock.rs`); a
+  pure-move commit per family.
+- **mm: `mm/cache/filemap.rs` fronts for shmem and truncate, holds
+  reclaim glue** (C5). It re-exports functions of `mm/cache/shmem.rs`
+  and `mm/cache/truncate.rs`, which outside callers reach as
+  `filemap::*`, and hosts reclaim-only code (`classify_reclaim_folio`,
+  `reclaim_writepage`, `remove_mapping`, `shrink_cache`). Drop the
+  re-exports; move the reclaim helpers beside `KernelReclaimOps`.
+- **mm: vm.swappiness is registered in `mm/alloc/frame_alloc.rs`** (C5).
+  `VM_CTLS` (`mm/alloc/frame_alloc.rs`) registers vm/swappiness through
+  pub `vmscan::swappiness`/`set_swappiness`, which exist for that table;
+  other vm sysctls sit with their owners (`WB_CTLS`, `MEMFD_CTLS`,
+  `MM_CTLS`). Move the entry into a vmscan-owned table; make the
+  accessors private.
+- **task: `task/mod.rs` is a grab bag beyond `Task`** (C5). It holds
+  uapi modules (`clone_flags`, `wait_options`, `prctl_ops`, `dumpable`,
+  `pf`, `tif`), the SCHED_* constants and policy helpers, `Fd`,
+  `KthreadClass`, the cred cells (`TaskCred`, `CredGuard`), the
+  RLIMIT_NPROC helpers and `cgroup_from_fd`. Move them to `sched/`,
+  `prctl.rs`, `cred.rs`, `ucount.rs`, `fdtable.rs` and a `task/uapi.rs`.
+- **task: `task/proc.rs`, `current.rs` and `fdbits.rs` are misnamed**
+  (C5). `task/proc.rs` is the clone/wait/exit syscall file and holds
+  `sys_sched_yield`; `task/current.rs` holds
+  `task_count`; `task/fdbits.rs` defines `FdTable`/`Fdt` and
+  `task/fdtable.rs` `Files`. Linux: fork.c, exit.c, fs/file.c. Move into
+  `fork.rs`, `exit.rs`, schedsys and `tasklist.rs`; merge the fd files.
+- **task: `task/exec.rs` merges exec core, ELF loader and credential
+  code** (C5). It holds Linux fs/exec.c logic, the binfmt_elf loader
+  (`check_segments`, `load_elf_segments`, `apply_relocations`) and exec
+  credentials (`exec_creds`, `mnt_may_suid`; Linux commoncap.c), with
+  functions after the tests module. Split out `task/binfmt_elf.rs`;
+  credentials to `cred.rs` or `cap.rs`.
+- **signal: `signal/mod.rs` mixes types with fork, exec and sigaction
+  code** (C5). After the signal types come the fork paths
+  (`fork_signal`, `install_fork_signal`), `exec_signals` and
+  `do_sigaction`, with `use` statements mid-file, a banner naming the
+  wrong lock, and glob re-exports. Move the paths to `signal/fork.rs`,
+  `signal/exec.rs` and `signal/syscall.rs`.
+- **sync: `sync/waitqueue.rs` hosts the page wait table and signal
+  checks** (C5). `PAGE_WAIT_TABLE` with `page_wait_queue` serves mm and
+  fs only (Linux folio_wait_table in mm/filemap.c); `signal_pending`,
+  `signal_pending_run_work` and `signal_pending_state` belong with
+  `fatal_signal_pending` in `signal/send.rs` (Linux sched/signal.h).
+  Move both out.
+- **arch: single-arch device code is split between `hw/`, `dt/` and
+  `arch/`** (C5). ACPI is split between `hw/acpi/` and
+  `arch/x86_64/acpi.rs`, device tree between a near-empty `dt/` and
+  `arch/aarch64/dtb.rs`, each compiled dead on the other arch under a
+  whole-module `expect(dead_code)`; the x86 8250 UART
+  (`arch/x86_64/serial.rs`) has `asm!` port access of its own beside
+  the arch's port I/O helpers. Put each under its arch, splitting
+  `arch/x86_64/` (past the spill size) into `apic/` and `acpi/`; state
+  the rule in `DESIGN.md`.
+- **hw: generic DMA, swiotlb and MMIO layers live in `hw/`** (C5).
+  `hw/dma.rs`, `hw/swiotlb.rs` and `hw/mmio.rs` (`IoMem`, `IoRemap`) are
+  generic infrastructure (Linux kernel/dma/, include/linux/io.h), where
+  `hw/` is chip and device code; gfx and `cmdline.rs` reach into `hw`
+  for them. Move dma and swiotlb under `mm/` and `mmio.rs` beside
+  `mm/pgtable/ioremap.rs`; update the paths in `doc/UNSAFE.md`.
+- **printk: the printk family is loose at top level** (C5). `printk.rs`,
+  `console.rs` and `kmsg.rs` form one subsystem (Linux kernel/printk)
+  beside a one-file `console/` directory; `selftest.rs` is the only
+  parent file beside a submodule directory. Create
+  `printk/{mod,console,kmsg}.rs` with the tests inside; make selftest
+  `selftest/mod.rs`.
+- **io: IOPOLL reaping sits in `io/io_uring/wait.rs`** (C5). `poll_add`,
+  `poll_once` and `iopoll_check` (Linux io_do_iopoll in rw.c) live in
+  `io/io_uring/wait.rs`. Move them beside `rw.rs` or into an
+  `iopoll.rs`.
+- **tty: tty core imports generic constants from serial_core** (C5).
+  `tty/core.rs` and `tty/driver.rs` take `WAKEUP_CHARS`,
+  `ASYNC_CLOSING_WAIT_NONE` and `SerialStruct` from `tty/serial_core.rs`
+  (Linux: tty.h, the serial uapi header), so the core depends on one
+  driver family; `modules/hk_mod/tty.rs` defines `WAKEUP_CHARS` again.
+  Move them into the tty core or hk-abi.
+- **gfx, block: near-empty and mis-split files** (C5). `gfx/dumb.rs`
+  holds only `DumbBuffer`; `gfx/mod.rs` holds framebuffer types
+  (`PixelFormat`, `FramebufferInfo`, `Color`) that belong in
+  `gfx/fb.rs`; `block/gendisk.rs` and `block/genhd.rs` both map to Linux
+  genhd.c, and partition scan and rescan live in `genhd.rs` instead of
+  `block/part/` (Linux block/partitions/core.c). Fold, merge and move.
+- **module: ABI glue is grouped inconsistently** (C5). fs and block glue
+  sit at `module/` top level (`blk_exports.rs`, `fs_exports.rs`,
+  `fs_bridge.rs`) and driver glue under `module/drv_exports/`, whose
+  `sync.rs`, `dma.rs` and `chardev.rs` hold unrelated helpers;
+  `fs_dio.rs` is a generic direct-I/O engine (Linux fs/direct-io.c). One
+  exports subtree grouped by subsystem; `fs_dio.rs` to `fs/`.
+- **tree-wide: large inline test modules** (C5). `net/udp/mod.rs`,
+  `fs/inode.rs`, `fs/libfs.rs`, `fs/mount/api.rs`, `io/io_uring/mod.rs`,
+  `gfx/core.rs`, `mm/reclaim/vmscan.rs`, `mm/pgtable/walker.rs` and
+  `mm/alloc/page.rs` hold large inline tests; `mm/alloc/page_alloc/`
+  exists for `tests.rs` alone; net tests each redefine `stmt`, `jmp` and
+  `net_with_lo`. Extract to `tests` children; share builders.
+- **tree-wide: pub items used only in their own file** (C5). The crate
+  is a binary, so no lint flags a `pub` or `pub(crate)` item whose only
+  users are in its file (`syslog_read`, `LogBuf` in `kmsg.rs`;
+  `UnpublishedTask` in `task/fork.rs`; `pci_write8`, `assign_bar` in
+  `hw/pci/mod.rs`); the real surface of each module is hidden. Narrow
+  visibility per subsystem once its files have their final places (after
+  the splits and moves of this phase), largest files first.
+
+### C6 redesign
+
+- **net: several socket-address models** (C6). `TcpAddr` and `UdpAddr`
+  are field-identical, each mirrored by hand into the IPv4-only
+  `InetAddr` through `sync_inet_addr`; `Ping6Addr` and `Raw6State` are
+  further copies (Linux: one sock_common tuple). Make `Inet.addr` one
+  family-neutral tuple (raw6 and ping6 sockets gain an `Inet`); delete
+  the copies and both `sync_inet_addr`; update `doc/LOCKING.md`.
+- **net: `net/udp/mod.rs` carries per-family twins** (C6). The cork
+  prelude, the bind commit, the connect rehash tail and skb construction
+  are copied across `sendmsg4_to`/`sendmsg6`, `bind4`/`bind6`,
+  `connect4`/`connect6` and `send_out`/`send_out6`. Linux keeps
+  per-family sendmsg: write one cork, bind commit, connect commit and
+  skb builder over the single address tuple; split the file.
+- **net: IPv6 PMTU cache is one spinlock on every route lookup** (C6).
+  `Pmtu6Table` (`net/inet6/route.rs`) is a per-namespace `Spinlock<Vec>`
+  scanned linearly; `effective_mtu` takes it on every
+  `ip6_route_output`. IPv4 reads per-nexthop exceptions (`NhExceptions`)
+  under RCU (Linux rt6_exception_bucket). Store IPv6 exceptions per
+  route entry; update `doc/LOCKING.md`.
+- **net: ping and raw IPv6 arms are shallower copies** (C6). `PingProto`
+  and `RawProto` repeat bind, connect, disconnect and getname per
+  family; the IPv6 send paths lack MSG_PROBE/MSG_CONFIRM, `take_err`,
+  the SO_MARK cmsg and local error; `PingSock::sendmsg6` returns
+  EPROTONOSUPPORT for a non-echo type (Linux ping_common_sendmsg:
+  EINVAL); `RawSock::sendmsg6` takes an IPV6_PKTINFO source address
+  without the local-address check (Linux ip6_datagram_send_ctl). Write
+  them once over the single address tuple.
+- **net: receive queue plus rmem accounting is implemented per
+  protocol** (C6). `Sock` has no receive queue or rmem, so
+  `dgram::RxQueue`, `udp::rxq::UdpRxq`, `packet::rcv::PktQueue` (a near
+  copy of `RxQueue`), `NlSock.rxq` and the unix queue each build their
+  own. Linux keeps sk_receive_queue and sk_rmem_alloc in struct sock.
+  One queue with rmem charge in `Sock`; UDP keeps its specifics.
+- **net: no socket lock in `Sock`** (C6). `SockLock`
+  (`net/core/sock_lock.rs`) serves TCP only; UDP, raw, ping (`op`) and
+  packet (`sk_lock`) own a mutex each, and `sock_setsockopt` takes none,
+  so `Sock` races are patched per option with CAS (`set_timestamp_flag`,
+  `tune_rcvbuf`). Linux sk_setsockopt takes sk_lock. Give `Sock` the
+  lock, fold the mutexes into it; update `doc/LOCKING.md`.
+- **fs: ramfs keeps a name map per directory beside the dcache** (C6).
+  ramfs dentries are persistent, yet `RamfsInodeData.children` also maps
+  name to inode under its own RwSem. Linux uses the dcache for names
+  (simple_lookup, dcache_readdir); tmpfs keeps only an offset map, as
+  `Children.by_pos`. Drop the by-name map; `InodeOps` create and mkdir
+  take no dentry, so this reshapes the VFS; update `doc/LOCKING.md`.
+- **mm: `PhysAddr`/`Pfn` newtypes cover only part of mm** (C6).
+  `FrameAllocator`, `Zone`, `PgTables`, rmap, lru, filemap, vmscan and
+  the fault path pass raw `u64` while `Folio`, `OwnedFrame`, `PageGuard`
+  and `phys_to_page` take `PhysAddr`, so call sites wrap and unwrap at
+  every boundary and handles carry `*_u64` twin accessors. Convert the
+  signatures in one sweep; delete the twins. `rmap::try_to_unmap`,
+  `rmap::folio_referenced_anon`, `Page::get_anon_vma` and
+  `filemap::folio_mapping` are `unsafe fn`s whose contract is "the
+  caller holds a reference on the page": have reclaim's isolation hand
+  out `Folio`s (`lru::isolate_tail`, `vmscan` `Victim`) and take
+  `&Folio`, which proves it, so they are safe again.
+- **arch: per-CPU state has parallel mechanisms** (C6). `cpu.rs` areas
+  (`percpu!`) and a per-arch static `PERCPU_ARRAY` of `ArchPerCpu`
+  wrapping `PerCpuCommon`; both `arch/*/percpu.rs` repeat init, lookup,
+  CPU counting and the irq_regs helpers. Point GS/TPIDR_EL1 at the
+  `cpu.rs` area (Linux setup_percpu.c) and turn the `PerCpuCommon`
+  fields into `percpu!` variables; this touches the asm `gs:` offsets.
+- **arch: `arch/mod.rs` dispatches to arches several ways** (C6).
+  Generic code reaches arch code through traits on `CurrentArch`, cfg'd
+  `pub use` re-exports checked by a `const _` signature block, and
+  pass-through `paging`/`tlb` modules that re-wrap `Pte` from raw `u64`.
+  Keep traits only where generic code is parameterised (`UserPteOps`,
+  `SchedArch`); free functions elsewhere; finish typed `Pte`.
+- **io: io_uring armed requests re-implement the request lifecycle**
+  (C6). An armed poll or timeout becomes a `PollArm` or `TimeoutArm`
+  that copies the request identity and re-implements owner, inflight
+  accounting, linked tail, completion, cancel and teardown. Linux keeps
+  one io_kiocb with generic cancel matching (io_cancel_data). One shared
+  armed core with poll and timeout payloads; one cancel walk.
+- **io: io_uring allocates the io-wq work item when a request is
+  queued** (C6). `iowq::Work::slot` (`io/io_uring/iowq.rs`) is a second
+  allocation per queued request or chain, so `IoRing::queue_iowq`,
+  `chain`, `ArmedTail::prepare` and `IoReq::dio_reissue` can end a
+  request with ENOMEM after it was accepted. Linux embeds io_wq_work in
+  io_kiocb (req->work): queueing cannot fail. Box the request once with
+  its work link, with the armed-request core above.
+- **gfx: the generic DRM core speaks virtio-gpu's vocabulary** (C6). The
+  driver seam `ScanoutOps` (`gfx/core.rs`) is create resource, attach
+  backing, set scanout, flush, with resource and scanout ids, which
+  simpledrm must imitate; Linux's seam is CRTC, plane and framebuffer
+  callbacks. Names mix `Gfx*` and `Drm*`. Rename the seam to KMS terms
+  with resource ids private to virtio_gpu; settle on the `Drm` prefix.
+- **fs: a map `BufferHead` has the safe methods of a page buffer** (C6).
+  `BufferHead::new_map` (`fs/pageio/buffer.rs`) builds the by-value
+  buffer of a get_block call with no folio and a null ring pointer; the
+  safe `read_data` and `write_data` then copy through frame 0, `ring`
+  dereferences null and `get_bh` returns a `BhRef` with no lifetime to a
+  stack value (`doc/UNSAFE.md` rule 4). No caller does. Linux map_bh
+  fills a buffer read for its state and block number only. Design: a
+  kernel `MapBh` holds the mapping (`b_state`, `b_blocknr`, `b_size`,
+  the `b_bdev` Weak) and `BufferHead` embeds one as its mapping part;
+  `GetBlock` takes `&MapBh`, so the page-buffer callers in `buffer.rs`
+  pass the page buffer's own (the answer lands in it, as Linux), and
+  mpage, `generic_block_bmap` and `module/fs_dio.rs` a `MapBh` of
+  theirs. The folio, ring, count, data methods and `get_bh` stay on
+  `BufferHead`, which only `folio_alloc_buffers` makes; `new_map` goes.
+  The module ABI splits the same way: get_block's handle (`hk_mod`'s
+  `MapBh`) names a kernel `MapBh` and reaches only `hk_bh_map`, the
+  size, block and state-bit exports; `hk_bh_get`, `hk_bh_read`,
+  `hk_bh_write`, `hk_bh_zero` and the lock, dirty and wait exports
+  (`module/blk_exports.rs`) take a page buffer's handle alone, and
+  `mod_get_block_trampoline` (`module/fs_bridge.rs`) passes the first.
+- **fs: RCU readers get a whole `&Inode` after teardown dropped its
+  fields** (C6). `destroy_inode` (`fs/inode.rs`) drops `i_data`, `sb`,
+  `i_pipe`, `fsnotify`, `i_flctx` and `i_wb` at once and leaves only the
+  memory to the grace period (Linux i_callback), yet
+  `Dentry::d_inode_rcu` (`fs/dentry.rs`, safe) returns `&Inode` and
+  `filemap::folio_mapping` (`mm/cache/filemap.rs`, an `unsafe fn` whose
+  contract covers the page alone) `&AddressSpace`, on which the safe
+  `superblock()` and `i_mapping()` read dropped fields (`doc/UNSAFE.md`
+  rule 4); a doc comment alone restricts the callers, which comply.
+  Return views limited to the fields with no drop glue; RCU-mode
+  `permission` and `get_link` take the view. The inode operations of a
+  module filesystem take the same view, so the module ABI changes with
+  it.
 
 ## Review gaps, by phase
 
@@ -1244,6 +2475,14 @@ Tag = roadmap phase (doc/ROADMAP.md).
   the new runtime to the old ratio, and boot_tester's life so far is
   mostly system time. To tell: print the raw tick counts, or spin in
   a fresh child.
+- **tcp orphan-cache host unit test flake** (`make test`, a minority
+  of runs): `net::tcp::mem::tests::orphan_cache_from_timer` fails one
+  of its `ORPHAN_CACHE` comparisons, off by one. The test reads the
+  global orphan count and its cache (`net/tcp/mem.rs` `orphans`,
+  `ORPHAN_CACHE`) while other tests, which run in parallel threads,
+  orphan and free TCP sockets (`net/tcp/mod.rs`: `mem::Orphan`). Give
+  the test counters of its own, or keep the tests that touch them
+  from running at once.
 - **DEB_DISK apt flake on Linux** (`check-debian-arm`, L6 disk-rw,
   seen once, on the reference Linux 6.8 under TCG, with other VMs on
   the host): `apt-get update` in `tools/debian/guest-test.sh` failed
@@ -1253,6 +2492,15 @@ Tag = roadmap phase (doc/ROADMAP.md).
   getaddrinfo's AI_ADDRCONFIG check finding no IPv4 address. Cause
   unknown. The test prints the addresses, the routes and getent's
   answer to the serial log when it happens.
+
+## No console log level
+
+**Location**: `kmsg.rs` (`sys_syslog`), `console.rs`
+
+Every record goes to the console whatever its level. syslog(2)'s
+SYSLOG_ACTION_CONSOLE_OFF, CONSOLE_ON and CONSOLE_LEVEL check their
+arguments and return 0 with no effect, and the `loglevel=` and `quiet`
+boot parameters change nothing (Linux console_loglevel).
 
 ## Namespace file gaps
 

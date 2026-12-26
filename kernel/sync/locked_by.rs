@@ -80,7 +80,10 @@ impl<T, O: UniqueOwner> LockedBy<T, O> {
     /// The caller holds the owner exclusively (it derives `owner` from a
     /// mutable borrow), and no other reference to this cell's data is
     /// live for 'a. For iterators handing out each cell once.
-    #[expect(clippy::mut_from_ref)]
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "UnsafeCell accessor: the caller holds the owner exclusively"
+    )]
     pub unsafe fn access_mut_unchecked<'a>(&'a self, _owner: &'a O) -> &'a mut T {
         // SAFETY: see above
         unsafe { &mut *self.data.get() }
@@ -158,7 +161,7 @@ pub unsafe trait InstanceLock {
 }
 
 /// Implement [`InstanceLock`] for a type through its field `$field`, a
-/// `spin::Mutex<$data>`
+/// `sync::Spinlock<$data>`
 #[macro_export]
 macro_rules! instance_lock {
     ($t:ty, $field:ident, $data:ty) => {

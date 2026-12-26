@@ -937,10 +937,15 @@ impl crate::util::elf::ElfSource for FileImage<'_> {
     }
 }
 
-/// A frame for the new image's user memory: stops at the kernel's
-/// reserve like any user page (`mm::vma::fault::alloc_user`), ENOMEM then
+/// A frame for the new image's user memory (its segments, stack and
+/// sigpage): stops at the kernel's reserve and is charged to the
+/// caller's memory cgroup like any user page
+/// (`mm::vma::fault::alloc_user_charged`; Linux brings these pages in
+/// by faults on the new mm, whose owner is the caller), ENOMEM if
+/// either fails
 fn user_frame() -> KernelResult<crate::mm::alloc::page::OwnedFrame> {
-    crate::mm::vma::fault::alloc_user().ok_or(KernelError::OutOfMemory)
+    crate::mm::vma::fault::alloc_user_charged(crate::mm::memcontrol::ChargeKind::Anon)
+        .ok_or(KernelError::OutOfMemory)
 }
 
 /// Personality flags cleared on set-id or capability-gaining exec
@@ -1303,9 +1308,8 @@ fn exec_file(
 
     let loaded = load_exec_image(&file, pathname, &argv, &envp, unsafe_share)?;
 
-    // Point of no return (Linux begin_new_exec): failures below kill the
-    // process instead of returning to the old image.
-    let exec_event = begin_new_exec_state(in_exec, loaded.ident.secure)?;
+    // The new address space's VMAs, while a failure (ENOMEM) still
+    // returns to the old image: nothing of it is touched
     install_exec_vmas(
         &loaded.mm,
         exe_file,
@@ -1313,7 +1317,11 @@ fn exec_file(
         loaded.code,
         loaded.args,
         loaded.vmas,
-    );
+    )?;
+
+    // Point of no return (Linux begin_new_exec): failures below kill the
+    // process instead of returning to the old image.
+    let exec_event = begin_new_exec_state(in_exec, loaded.ident.secure)?;
 
     // exec_replace_image never returns: free everything owned here first.
     let LoadedExec {
@@ -1391,7 +1399,7 @@ fn load_exec_image(
         return Err(KernelError::OutOfMemory);
     };
     new_page_table.copy_kernel_mappings();
-    let mm = crate::mm::mm_alloc(new_page_table.root_table_phys());
+    let mm = crate::mm::mm_alloc(new_page_table.root_table_phys())?;
 
     let maps = |f: &File| f.get_inode().is_some_and(|i| i.i_op().maps_cache());
     let exe_map = (maps(file) && !(elf.is_pie && interp.is_none())).then_some(file);
@@ -1490,7 +1498,8 @@ fn begin_new_exec_state(
     Ok(exec_event)
 }
 
-/// Record the new executable's brk, exe file, code/arg layout, and VMAs on `mm`.
+/// Record the new executable's brk, exe file, code/arg layout, and VMAs
+/// on `mm`, the address space being built; ENOMEM
 fn install_exec_vmas(
     mm: &crate::mm::Mm,
     exe_file: DenyWrite,
@@ -1498,7 +1507,7 @@ fn install_exec_vmas(
     code: MmLayout,
     args: MmLayout,
     vmas: Vec<crate::mm::Vma>,
-) {
+) -> KernelResult<()> {
     let mut m = mm.mmap_write();
     m.set_brk(start_brk);
     m.set_exe(exe_file);
@@ -1513,20 +1522,16 @@ fn install_exec_vmas(
         if vma.flags().contains(crate::mm::VmFlags::SIGPAGE) {
             mm.set_sigpage(vma.start());
         }
-        m.add_total_vm(vma.size() / crate::mm::PAGE_SIZE);
-        m.insert_vma(vma);
+        let pages = vma.size() / crate::mm::PAGE_SIZE;
+        m.insert_vma(vma)?;
+        m.add_total_vm(pages);
     }
+    Ok(())
 }
 
-/// sys_execve - execute a program
-///
-/// # Arguments
-/// * `pathname` - Path to the executable
-/// * `argv` - Pointer to null-terminated array of argument strings
-/// * `envp` - Pointer to null-terminated array of environment strings
-///
-/// # Returns
-/// On success, does not return (new program is executing).
+/// sys_execve - execute the program at `pathname` with the
+/// NULL-terminated argument and environment arrays `argv` and `envp`.
+/// Does not return on success: the new program runs.
 pub fn sys_execve(
     pathname: UserPtr<u8>,
     argv: UserPtr<u64>,
@@ -1545,10 +1550,8 @@ pub fn sys_execve(
 /// directory); an empty one with AT_EMPTY_PATH executes dirfd's own file
 /// (fexecve); AT_SYMLINK_NOFOLLOW makes a final symlink ELOOP. Other
 /// flags are EINVAL. The program's name (AT_EXECFN, comm) is the path,
-/// or "/dev/fd/N" / "/dev/fd/N/path" when it came through dirfd.
-///
-/// # Returns
-/// On success, does not return (new program is executing).
+/// or "/dev/fd/N" / "/dev/fd/N/path" when it came through dirfd. Does
+/// not return on success: the new program runs.
 pub fn sys_execveat(
     dirfd: i32,
     pathname: UserPtr<u8>,
@@ -1651,7 +1654,6 @@ mod tests {
             phnum: segs.len() as u64,
             align: P,
             interp: None,
-            end: 0,
         }
     }
 
@@ -1837,12 +1839,9 @@ pub fn take_leadership(caller: &Task) -> Vec<TaskRef> {
 /// nothing else uses it -- a vfork parent or other CLONE_VM threads keep
 /// it alive. The function never returns.
 ///
-/// # Arguments
-/// * `mm` - The new address space (its top-level table is loaded)
-/// * `entry_point` - The entry point address in the new program
-/// * `user_sp` - The initial user stack pointer
-/// * `syscall_nr` - The exec syscall's number, kept in the new frame
-///   (Linux start_thread), u64::MAX for an exec from the kernel
+/// `mm`'s top-level table is loaded here. `syscall_nr` is the exec
+/// syscall's number, kept in the new frame (Linux start_thread),
+/// u64::MAX for an exec from the kernel.
 pub fn exec_replace_image(
     mm: crate::mm::MmRef,
     entry_point: u64,

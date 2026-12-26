@@ -10,7 +10,6 @@ use super::tasklist::{GlobalTaskTable, TASKLIST, TaskRef, TaskView, task_ref};
 use crate::signal::notify::{Told, Zombie, notify};
 use crate::task::{ExitState, Pid, Task, Tid};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 /// A thread of group `tgid` other than those in `but` will still
 /// report its leader when it leaves (Linux thread_group_empty is
@@ -33,13 +32,13 @@ fn wait_eligible(exit_signal: crate::signal::ExitSignal, wflags: i32) -> bool {
     is_clone == (wflags & __WCLONE != 0)
 }
 
-/// Like [`reap_zombie_child`], but also returns the reaped child's CPU times
-/// as `(pid, exit_status, utime_ns, stime_ns)` (for wait rusage reporting).
+/// Reap a zombie child `target_pid` names: its report, with its CPU
+/// times (for wait's rusage) and real uid (waitid's si_uid)
 pub fn reap_zombie_child_times(
     parent_pid: Pid,
     target_pid: i64,
     wflags: i32,
-) -> Option<(Pid, i32, u64, u64)> {
+) -> Option<WaitReport> {
     let (report, done) = {
         let mut table = TASKLIST.write();
         let w = Wait {
@@ -56,8 +55,9 @@ pub fn reap_zombie_child_times(
 }
 
 /// A reaped zombie's tid (a leader's: its pid; reported in the
-/// waiter's namespace), wait status, user and system time
-type WaitReport = (Pid, i32, u64, u64);
+/// waiter's namespace), wait status, user and system time, and real
+/// uid (the kernel's)
+type WaitReport = (Pid, i32, u64, u64, u32);
 
 /// What a wait4/waitid asks for: the waiting process, wait4's pid,
 /// the flags, the caller's process group
@@ -138,6 +138,7 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
         report.1,
         report.2,
         report.3,
+        report.4,
     );
     // WNOWAIT (waitid): report the zombie, leave it waitable
     if w.wflags & super::wait_options::WNOWAIT != 0 {
@@ -182,7 +183,7 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
     ))
 }
 
-/// Zombie `z`'s wait report `(tid, status, utime, stime)`: a leader's
+/// Zombie `z`'s wait report `(tid, status, utime, stime, uid)`: a leader's
 /// time is its group's (every thread gone) and its children's (wait's
 /// rusage, Linux RUSAGE_BOTH); a thread's its own
 fn zombie_report(table: &GlobalTaskTable, z: &TaskView<'_>) -> WaitReport {
@@ -200,7 +201,9 @@ fn zombie_report(table: &GlobalTaskTable, z: &TaskView<'_>) -> WaitReport {
         utime = utime.saturating_add(cu);
         stime = stime.saturating_add(cs);
     }
-    (z.task.tid(), group_status(z, own), utime, stime)
+    // Linux wait_task_zombie: task_uid(p)
+    let uid = z.task.cred_rcu(&crate::sync::rcu::read_lock()).uid.raw();
+    (z.task.tid(), group_status(z, own), utime, stime, uid)
 }
 
 /// The wait status a zombie leader reports (Linux wait_task_zombie):
@@ -215,15 +218,19 @@ fn group_status(t: &TaskView<'_>, own: i32) -> i32 {
 /// A ptrace stop of a task traced by the group `tracer_pid`, matching
 /// `target_pid` (wait4's pid: > 0 that tid, -1 any, 0 the caller's
 /// process group, < -1 that group), not yet reported: its tid (as the
-/// caller numbers it) and the stop's code. Reported once unless
+/// caller numbers it), the stop's code and its real uid. Reported once unless
 /// `wnowait` (Linux wait_task_stopped with ptrace: exit_code cleared
 /// under siglock), with its process's CPU time ([`rusage_both`]). The
 /// tracees are walked under the read lock, each stop read and its code
 /// taken under the tracee's siglock.
-pub fn wait_traced(tracer_pid: Pid, target_pid: i64, wnowait: bool) -> Option<(Tid, u32, Times)> {
+pub fn wait_traced(
+    tracer_pid: Pid,
+    target_pid: i64,
+    wnowait: bool,
+) -> Option<(Tid, u32, u32, Times)> {
     let table = TASKLIST.read();
     let pgid = current_pgid();
-    let (tid, pid, code) = table.iter().find_map(|t| {
+    let (tid, pid, code, uid) = table.iter().find_map(|t| {
         if !(tracee_of(&t, tracer_pid) && wait_match(&t, target_pid, pgid)) {
             return None;
         }
@@ -238,7 +245,9 @@ pub fn wait_traced(tracer_pid: Pid, target_pid: i64, wnowait: bool) -> Option<(T
         if !wnowait {
             s.ptrace_code = 0;
         }
-        Some((t.task.tid(), t.task.pid, code))
+        // Linux wait_task_stopped: task_uid(p)
+        let uid = t.task.cred_rcu(&crate::sync::rcu::read_lock()).uid.raw();
+        Some((t.task.tid(), t.task.pid, code, uid))
     })?;
     let times = rusage_both(&table, pid);
     // The tracee as the tracer numbers it (Linux wait_task_stopped:
@@ -246,6 +255,7 @@ pub fn wait_traced(tracer_pid: Pid, target_pid: i64, wnowait: bool) -> Option<(T
     Some((
         Tid::from(crate::task::pid::nr_ns(tid, current_pid_ns())),
         code,
+        uid,
         times,
     ))
 }
@@ -338,14 +348,9 @@ pub fn has_tracees(tracer_pid: Pid, target_pid: i64) -> bool {
         .any(|t| tracee_of(&t, tracer_pid) && wait_match(&t, target_pid, pgid))
 }
 
-/// Check if a process has any children matching the criteria
-///
-/// # Arguments
-/// * `parent_pid` - PID of the parent process
-/// * `target_pid` - Which children to check for:
-///   - > 0: check for specific child PID
-///   - -1: check for any child
-///   - 0: check for any child in same process group
+/// `parent_pid` has a child that `target_pid` names, as wait4 reads it
+/// (> 0 that child, -1 any, 0 any in the caller's process group) and
+/// that `wflags` lets it wait for
 pub fn has_children(parent_pid: Pid, target_pid: i64, wflags: i32) -> bool {
     let table = TASKLIST.read();
     let pgid = current_pgid();
@@ -383,81 +388,70 @@ fn forget_original_parent() {
     crate::task::ptrace::exit_ptrace();
     let me = task_ref(&current());
     crate::task::pidns::find_child_reaper(&me);
-    // Room for every child first: the moved list grows outside TASKLIST
-    // (only a notice's queue entry is made under it, GFP_ATOMIC)
-    let mut moved = Vec::new();
-    loop {
-        let n = TASKLIST.read().view(&me).map_or(0, |t| t.children.len());
-        moved.reserve(n + 1);
-        match reparent_children(&me, &mut moved) {
-            Moved::All => break,
-            Moved::Full => {}
-            Moved::Told(told, gone) => {
-                told.finish();
-                release(gone);
-            }
-        }
+    // Entries a pdeath stop signal or SIGCONT flushes: dropped at the
+    // end, with no lock held
+    let mut gone = crate::signal::SigPending::new();
+    while let Some((told, reaped)) = reparent_children(&me, &mut gone) {
+        told.finish();
+        release(reaped);
     }
-    // Then, with TASKLIST dropped (Linux forget_original_parent): each
-    // moved child's threads get their pdeath_signal, from this task
-    for c in &moved {
-        let deaths = GlobalTaskTable::collect_threads(c.pid, |_, t| {
-            let sig = t.task.pdeath_signal()?;
-            Some((task_ref(t.task), sig))
-        });
-        for (t, sig) in deaths {
-            let _ = crate::signal::send_group_signal(&t, sig, crate::signal::SendInfo::User);
+}
+
+/// Each thread of the adopted child process `pid` gets its
+/// pdeath_signal, from the exiting task (Linux forget_original_parent's
+/// reparent loop: group_send_sig_info under tasklist_lock): sent in
+/// place under the caller's TASKLIST hold, nothing allocated but each
+/// signal's queue entry
+fn pdeath_signals(table: &GlobalTaskTable, pid: Pid, gone: &mut crate::signal::SigPending) {
+    use crate::signal::{PidType, SendInfo, send_sig_info_in};
+    for t in table.threads(pid) {
+        if let Some(sig) = t.task.pdeath_signal() {
+            let _ = send_sig_info_in(t.task, sig, SendInfo::User, PidType::Tgid, gone);
         }
     }
 }
 
-/// How far [`reparent_children`] got
-enum Moved {
-    /// Every child moved
-    All,
-    /// `moved` has no room for the next
-    Full,
-    /// A zombie moved and its new parent told (it may be released)
-    Told(Told, Option<Reaped>),
-}
-
-/// Hand `me`'s children to their new parent ([`find_reaper`]). A
-/// zombie whose group is gone moving to another process tells its new
-/// parent in the same TASKLIST write section (Linux reparent_leader);
-/// one such move ends the pass.
-fn reparent_children(me: &TaskRef, moved: &mut Vec<TaskRef>) -> Moved {
+/// Hand `me`'s children to their new parent ([`find_reaper`]), each
+/// child's threads sent their pdeath_signal as it moves, all in one
+/// TASKLIST write section as in Linux. A zombie whose group is gone
+/// moving to another process tells its new parent in that section
+/// (Linux reparent_leader); one such move ends the pass, and what the
+/// caller finishes with the lock dropped is returned (the notice, and
+/// the zombie if its new parent ignores it). None once no child is
+/// left.
+fn reparent_children(
+    me: &TaskRef,
+    gone: &mut crate::signal::SigPending,
+) -> Option<(Told, Option<Reaped>)> {
     let mut table = TASKLIST.write();
     if table.view(me).is_none_or(|t| t.children.is_empty()) {
-        return Moved::All;
+        return None;
     }
-    let Some(reaper) = find_reaper(&table, me) else {
-        return Moved::All;
-    };
+    let reaper = find_reaper(&table, me)?;
     if Arc::ptr_eq(&reaper, me) {
-        return Moved::All;
+        return None;
     }
     let other = reaper.pid != me.pid;
     loop {
-        if moved.len() == moved.capacity() {
-            return Moved::Full;
-        }
-        let Some(c) = table
+        let c = table
             .view(me)
-            .and_then(|t| t.children.front().map(task_ref))
-        else {
-            return Moved::All;
-        };
+            .and_then(|t| t.children.front().map(task_ref))?;
         let tells = other && leader_waits(&table, c.pid);
         table.adopt(&c, &reaper, other);
-        moved.push(c.clone());
-        if tells {
-            let told = notify(&table, Zombie::Leader(c.pid));
-            let gone = if told.autoreap {
+        pdeath_signals(&table, c.pid, gone);
+        let told = tells.then(|| notify(&table, Zombie::Leader(c.pid)));
+        // The child's group may have lost its last link to the session
+        // (Linux reparent_leader: kill_orphaned_pgrp(p, father))
+        if other {
+            crate::task::pgrp::kill_orphaned_pgrp(&table, &c, Some(&**me), gone);
+        }
+        if let Some(told) = told {
+            let reaped = if told.autoreap {
                 reap_locked(&mut table, c.pid)
             } else {
                 None
             };
-            return Moved::Told(told, gone);
+            return Some((told, reaped));
         }
     }
 }
@@ -518,8 +512,20 @@ pub(crate) fn live_thread(table: &GlobalTaskTable, pid: Pid) -> Option<TaskRef> 
 // Not inlined: its send path's stack is used only for the call, not
 // added to exit_current's frame for the rest of the exit
 #[inline(never)]
-fn exit_notify(tid: Tid, status: i32) {
-    let done = exit_locked(&mut TASKLIST.write(), tid, status);
+fn exit_notify(tid: Tid, status: i32, group_dead: bool) {
+    // Entries a SIGCONT to an orphaned group flushes: dropped with no
+    // lock held
+    let mut gone = crate::signal::SigPending::new();
+    let done = {
+        let mut table = TASKLIST.write();
+        // Its process's exit may orphan its group (Linux exit_notify:
+        // kill_orphaned_pgrp(tsk->group_leader, NULL) when group_dead)
+        if group_dead && let Some(leader) = table.get(current().pid).map(|v| v.task) {
+            crate::task::pgrp::kill_orphaned_pgrp(&table, leader, None, &mut gone);
+        }
+        exit_locked(&mut table, tid, status)
+    };
+    drop(gone);
     if let Some(done) = done {
         done.finish();
     }
@@ -820,6 +826,7 @@ fn release(gone: Option<Reaped>) {
 /// runs on its resources.
 pub fn exit_current(status: Option<i32>) -> ! {
     let tid = current_tid();
+    let mut group_dead = false;
 
     // Release the task's resources first, without the rq lock: these paths
     // take sleeping-context locks and may wake other tasks (futex CLEARTID,
@@ -844,7 +851,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
         // Exactly one thread, the one taking the group's live count to
         // zero, does the group-level exit work (Linux do_exit:
         // group_dead = atomic_dec_and_test(&signal->live))
-        let group_dead = crate::signal::get_task_signal_struct(&current())
+        group_dead = crate::signal::get_task_signal_struct(&current())
             .is_none_or(|s| s.thread_exiting(&current(), status));
 
         // Nothing reaps orphans or keeps userspace going without the
@@ -950,7 +957,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
         crate::cgroup::detach_task(&current());
     }
     if let Some(st) = status {
-        exit_notify(tid, st);
+        exit_notify(tid, st, group_dead);
     }
 
     do_task_dead(dead_mm)

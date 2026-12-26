@@ -246,8 +246,10 @@ fn can_do_file_pageout(vma: &Vma) -> bool {
 fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64, pageout: bool) {
     let has_file = vma.file().is_some();
     let is_shmem = vma.file().is_some_and(|f| {
-        f.get_inode()
-            .is_some_and(|i| i.i_mapping().has_flag(crate::mm::cache::filemap::AS_SHMEM))
+        f.get_inode().is_some_and(|i| {
+            i.i_mapping()
+                .has_flag(crate::mm::cache::filemap::AsFlags::SHMEM)
+        })
     });
     let file_ok = can_do_file_pageout(vma);
     // Linux madvise_pageout: skip shared non-anonymous VMAs without write/owner access
@@ -437,7 +439,10 @@ fn new_flags(vma: &Vma, advice: i32) -> Result<VmFlags, KernelError> {
 
 /// Give [start, end) of the VMA starting at `vma_start` the flags `flags`
 /// (Linux madvise_update_vma): nothing to do if they are its own, else it is
-/// split at the range edges and the part merged with its neighbours
+/// split at the range edges and the part merged with its neighbours. A
+/// split that fails for want of memory or at vm.max_map_count is EAGAIN
+/// (Linux madvise_vma_behavior: ENOMEM from madvise means addresses
+/// that are not mapped).
 fn update_flags(
     mm: &mut VmaMap,
     vma_start: u64,
@@ -451,8 +456,12 @@ fn update_flags(
     {
         return Ok(());
     }
-    mm.split_at_checked(start)?;
-    mm.split_at_checked(end)?;
+    let again = |e| match e {
+        KernelError::OutOfMemory => KernelError::WouldBlock,
+        e => e,
+    };
+    mm.split_at_checked(start).map_err(again)?;
+    mm.split_at_checked(end).map_err(again)?;
     if !mm.set_flags(start, flags) {
         return Err(KernelError::WouldBlock);
     }

@@ -67,14 +67,6 @@ impl VcsCharDevice {
 }
 
 impl CharDevice for VcsCharDevice {
-    fn name(&self) -> &str {
-        match self.kind {
-            VcsKind::Vcs => "vcs",
-            VcsKind::Vcsu => "vcsu",
-            VcsKind::Vcsa => "vcsa",
-        }
-    }
-
     fn can_poll(&self) -> bool {
         true
     }
@@ -314,7 +306,7 @@ pub fn vcs_init() {
     });
 
     for cons in 0..=MAX_NR_CONSOLES {
-        let m = cons as u16;
+        let m = cons as u32;
         let _ = register_chardev(
             DevId::new(major::VCS, m),
             arc_nofail(VcsCharDevice {
@@ -339,7 +331,7 @@ pub fn vcs_init() {
     }
 
     for (name, minor) in [
-        ("vcs", 0u16),
+        ("vcs", 0u32),
         ("vcsu", 64),
         ("vcsa", 128),
         ("vcs1", 1),
@@ -366,17 +358,17 @@ pub fn vcs_make_sysfs(vc_idx: usize) {
     let n = vc_idx + 1;
     let d1 = device_create(DeviceInfo {
         class: Some(vc_class().clone()),
-        devt: Some(DevId::new(major::VCS, n as u16)),
+        devt: Some(DevId::new(major::VCS, n as u32)),
         ..DeviceInfo::named(&format!("vcs{}", n))
     });
     let d2 = device_create(DeviceInfo {
         class: Some(vc_class().clone()),
-        devt: Some(DevId::new(major::VCS, (64 + n) as u16)),
+        devt: Some(DevId::new(major::VCS, (64 + n) as u32)),
         ..DeviceInfo::named(&format!("vcsu{}", n))
     });
     let d3 = device_create(DeviceInfo {
         class: Some(vc_class().clone()),
-        devt: Some(DevId::new(major::VCS, (128 + n) as u16)),
+        devt: Some(DevId::new(major::VCS, (128 + n) as u32)),
         ..DeviceInfo::named(&format!("vcsa{}", n))
     });
     match (d1, d2, d3) {

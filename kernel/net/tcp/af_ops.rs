@@ -27,8 +27,8 @@ use crate::net::inet::ipv4::{self, IPPROTO_TCP, IpParams, Ipv4Addr, TxOpt, pmtu}
 use crate::net::inet::options::IpOptions;
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{self, Inet6, SOL_IPV6};
-use crate::net::inet6::ipv6::{self, IPV6_MIN_MTU, Ipv6Addr, NEXTHDR_TCP};
-use crate::net::inet6::route::{Flowi6, ip6_route_output};
+use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_TCP};
+use crate::net::inet6::route::{Flowi6, ip6_route_output, ip6_update_pmtu};
 use crate::net::mib::*;
 use crate::net::msg::RecvMsg;
 use crate::net::skb::SkBuff;
@@ -66,7 +66,8 @@ pub struct PmtuUpdate {
     pub new_mtu: u32,
     /// Record `EMSGSIZE` as `soft_err` (`mtu < new_mtu && df`).
     pub set_soft_err: bool,
-    /// Apply `cb.pmtu(new_mtu, ...)` (true unless `IP_PMTUDISC_DONT`).
+    /// Apply `cb.pmtu(new_mtu, ...)` (IPv4: true unless
+    /// `IP_PMTUDISC_DONT`).
     pub apply: bool,
 }
 
@@ -204,16 +205,6 @@ pub(crate) fn as_v4_or_mapped(a: IpAddr) -> Option<Ipv4Addr> {
     }
 }
 
-/// True for wildcard addresses in either family: `0.0.0.0`, `::`, or `::ffff:0.0.0.0`.
-pub(crate) fn is_any_addr(a: IpAddr) -> bool {
-    match a {
-        IpAddr::V4(v4) => v4.is_unspecified(),
-        IpAddr::V6(v6) => {
-            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(Ipv4Addr::is_unspecified)
-        }
-    }
-}
-
 /// IPv4 TCP address-family operations (Linux `ipv4_specific`).
 pub struct Ipv4Specific;
 
@@ -335,7 +326,7 @@ pub(crate) fn route_v4(
 }
 
 /// Transmit an IPv4 TCP segment on `sk` (shared by `IPV4_SPECIFIC` and
-/// `IPV6_MAPPED` in Commit 3.7b).
+/// `IPV6_MAPPED`).
 pub(crate) fn queue_xmit_v4(
     sk: &TcpSock,
     mut skb: Box<SkBuff>,
@@ -563,18 +554,26 @@ impl TcpAfOps for Ipv4Specific {
     }
 }
 
+/// What an IPv6 segment's route and header take from its sender beside
+/// the tuple (Linux: the flowi6 fields `inet6_csk_xmit` and
+/// `tcp_v6_send_response` fill, with `ip6_xmit`'s tclass and hop limit)
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Tx6 {
+    pub oif: u32,
+    /// None: the route's hop limit
+    pub hops: Option<u8>,
+    pub tclass: u8,
+    pub mark: u32,
+    pub uid: u32,
+}
+
 /// Route and transmit an IPv6 TCP `skb` (its TCP header and checksum already
 /// written) to `t`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn send_v6(
     net: &NetNamespace,
     t: &Tuple,
     skb: Box<SkBuff>,
-    oif: u32,
-    hops: Option<u8>,
-    tclass: u8,
-    mark: u32,
-    uid: u32,
+    x: &Tx6,
 ) -> Result<(), SendErr> {
     let t = t.canonical();
     let Some((laddr, raddr)) = t.v6_addrs() else {
@@ -583,37 +582,27 @@ pub(crate) fn send_v6(
     let fl = Flowi6 {
         saddr: laddr,
         daddr: raddr,
-        oif,
+        oif: x.oif,
         proto: NEXTHDR_TCP,
         sport: t.lport,
         dport: t.rport,
-        tclass,
-        mark,
-        uid,
+        tclass: x.tclass,
+        mark: x.mark,
+        uid: x.uid,
         ..Flowi6::default()
     };
     let rt = ip6_route_output(net, &fl).map_err(|_| SendErr::NoRoute)?;
-    let hl = hops.unwrap_or(rt.hoplimit);
-    ipv6::ip6_output(net, &rt, skb, NEXTHDR_TCP, hl, tclass, 0).map_err(|e| match e {
+    let hl = x.hops.unwrap_or(rt.hoplimit);
+    ipv6::ip6_output(net, &rt, skb, NEXTHDR_TCP, hl, x.tclass, 0).map_err(|e| match e {
         KernelError::NoBufferSpace => SendErr::Tx(TxErr::Dropped),
         _ => SendErr::Tx(TxErr::Failed),
     })
 }
 
 /// Transmit a header-only IPv6 segment `seg` on `t`, allocated `GFP_ATOMIC`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn xmit_v6(
-    net: &NetNamespace,
-    t: &Tuple,
-    seg: &Seg,
-    oif: u32,
-    hops: Option<u8>,
-    tclass: u8,
-    mark: u32,
-    uid: u32,
-) {
+pub(crate) fn xmit_v6(net: &NetNamespace, t: &Tuple, seg: &Seg, x: &Tx6) {
     if let Some(skb) = output::build(seg, t, Gfp::ATOMIC) {
-        let _ = send_v6(net, t, skb, oif, hops, tclass, mark, uid);
+        let _ = send_v6(net, t, skb, x);
     }
 }
 
@@ -660,7 +649,7 @@ fn fill_sockaddr_v6(sk: &TcpSock, peer: bool) -> Result<Vec<u8>, KernelError> {
         let scope = if d6.needs_scope_id() { a.rscope } else { 0 };
         return Ok(af_inet6::encode_sin6(d6, a.dport, 0, scope));
     }
-    let s = if is_any_addr(a.rcv_saddr) && !is_any_addr(a.saddr) {
+    let s = if a.rcv_saddr.is_any() && !a.saddr.is_any() {
         a.saddr
     } else {
         a.rcv_saddr
@@ -707,14 +696,18 @@ impl TcpAfOps for Ipv6Specific {
     ) -> Result<(), TxErr> {
         let a = sk.addr();
         let t = sk.cur_tuple().ok_or(TxErr::Failed)?;
-        let oif = sk.v6_oif(&a);
-        let tclass = sk.inet6.as_ref().map_or(0, Inet6::tclass);
-        let hops = sk.inet6.as_ref().and_then(Inet6::explicit_unicast_hops);
         let k = sk.sk.out_key(NEXTHDR_TCP, t.lport, t.rport);
+        let x = Tx6 {
+            oif: sk.v6_oif(&a),
+            hops: sk.inet6.as_ref().and_then(Inet6::explicit_unicast_hops),
+            tclass: sk.inet6.as_ref().map_or(0, Inet6::tclass),
+            mark: k.mark,
+            uid: k.uid,
+        };
         skb.set_owner_w(sk.arc());
         output::finish_hdr(&mut skb, &t).ok_or(TxErr::Failed)?;
         let net = &sk.sk.net;
-        match send_v6(net, &t, skb, oif, hops, tclass, k.mark, k.uid) {
+        match send_v6(net, &t, skb, &x) {
             Ok(()) => {
                 *confirm = false;
                 Ok(())
@@ -740,7 +733,11 @@ impl TcpAfOps for Ipv6Specific {
         } else {
             0
         };
-        xmit_v6(net, &t, seg, oif, None, 0, 0, 0);
+        let x = Tx6 {
+            oif,
+            ..Tx6::default()
+        };
+        xmit_v6(net, &t, seg, &x);
         net.mib.tcp.inc(TCP_MIB_OUTSEGS);
         net.mib.tcp.inc(TCP_MIB_OUTRSTS);
     }
@@ -757,13 +754,18 @@ impl TcpAfOps for Ipv6Specific {
         let net = &listener.sk.net;
         let skb = output::build(seg, &t, Gfp::ATOMIC).ok_or(SendErr::NoRoute)?;
         net.mib.tcp.inc(TCP_MIB_OUTSEGS);
-        let tclass = listener.inet6.as_ref().map_or(0, Inet6::tclass);
-        let hops = listener
-            .inet6
-            .as_ref()
-            .and_then(Inet6::explicit_unicast_hops);
         let k = listener.sk.out_key(NEXTHDR_TCP, t.lport, t.rport);
-        send_v6(net, &t, skb, oif, hops, tclass, k.mark, k.uid)
+        let x = Tx6 {
+            oif,
+            hops: listener
+                .inet6
+                .as_ref()
+                .and_then(Inet6::explicit_unicast_hops),
+            tclass: listener.inet6.as_ref().map_or(0, Inet6::tclass),
+            mark: k.mark,
+            uid: k.uid,
+        };
+        send_v6(net, &t, skb, &x)
     }
 
     fn send_req_ack(&self, listener: &TcpSock, t: &Tuple, seg: &Seg, skb: &SkBuff) {
@@ -779,29 +781,31 @@ impl TcpAfOps for Ipv6Specific {
             0
         };
         let net = &listener.sk.net;
-        let tclass = listener.inet6.as_ref().map_or(0, Inet6::tclass);
-        let hops = listener
-            .inet6
-            .as_ref()
-            .and_then(Inet6::explicit_unicast_hops);
         let k = listener.sk.out_key(NEXTHDR_TCP, t.lport, t.rport);
-        xmit_v6(net, &t, seg, oif, hops, tclass, k.mark, k.uid);
+        let x = Tx6 {
+            oif,
+            hops: listener
+                .inet6
+                .as_ref()
+                .and_then(Inet6::explicit_unicast_hops),
+            tclass: listener.inet6.as_ref().map_or(0, Inet6::tclass),
+            mark: k.mark,
+            uid: k.uid,
+        };
+        xmit_v6(net, &t, seg, &x);
         net.mib.tcp.inc(TCP_MIB_OUTSEGS);
     }
 
     fn send_tw_ack(&self, tw: &TimeWait, seg: &Seg) {
         let p = tw.params();
-        let hops = (p.ttl != 0).then_some(p.ttl);
-        xmit_v6(
-            tw.net(),
-            &tw.tuple,
-            seg,
-            tw.oif(),
-            hops,
-            p.tos,
-            p.mark,
-            p.uid,
-        );
+        let x = Tx6 {
+            oif: tw.oif(),
+            hops: (p.ttl != 0).then_some(p.ttl),
+            tclass: p.tos,
+            mark: p.mark,
+            uid: p.uid,
+        };
+        xmit_v6(tw.net(), &tw.tuple, seg, &x);
         tw.net().mib.tcp.inc(TCP_MIB_OUTSEGS);
     }
 
@@ -900,18 +904,15 @@ impl TcpAfOps for Ipv6Specific {
         let mut k = sk.sk.out_key(NEXTHDR_TCP, a.sport, a.dport);
         k.tos = sk.inet6.as_ref().map_or(0, Inet6::tclass);
         let fl = k.flow6(d6, s6, oif);
-        let old = ip6_route_output(&sk.sk.net, &fl).ok()?;
-        let clamped = mtu.max(IPV6_MIN_MTU);
-        sk.sk
-            .net
-            .pmtu6
-            .update(&sk.sk.net, d6, old.dev.ifindex(), clamped);
+        ip6_update_pmtu(&sk.sk.net, &fl, mtu);
         let new = ip6_route_output(&sk.sk.net, &fl).ok()?;
-        let disc = sk.inet6.as_ref().map_or(pmtu::WANT, Inet6::pmtudisc);
+        // Linux tcp_v6_mtu_reduced: no soft error, and the connection
+        // follows the route whatever IPV6_MTU_DISCOVER says (the
+        // sockets that take no path MTU never get here)
         Some(PmtuUpdate {
             new_mtu: new.mtu,
-            set_soft_err: clamped < new.mtu && disc != pmtu::DONT,
-            apply: disc != pmtu::DONT,
+            set_soft_err: false,
+            apply: true,
         })
     }
 
@@ -1338,8 +1339,7 @@ mod tests {
 
     /// Dual-stack `AF_INET6` listener (`::`, `!v6only`) accepts an IPv4
     /// connection directly onto a child `TcpSock` with `IPV6_MAPPED` (inheriting
-    /// listener options with zero shadow sockets), while `IPV6_V6ONLY = 1`
-    /// rejects IPv4 SYNs.
+    /// the listener's options), while `IPV6_V6ONLY = 1` rejects IPv4 SYNs.
     #[test]
     fn tcp6_dual_stack_accepts_ipv4_and_v6only_rejects() {
         let _lo = lo_test_lock();
@@ -1373,7 +1373,7 @@ mod tests {
         let child = child_dyn
             .as_any()
             .downcast_ref::<TcpSock>()
-            .expect("child is unified TcpSock");
+            .expect("child is a TcpSock");
         assert_eq!(child.sk_family, Family::Inet6);
         assert_eq!(child.af_ops().wire_family(), Family::Inet);
         assert_eq!(child.af_ops().hdr_len(), 40);
@@ -1384,7 +1384,7 @@ mod tests {
         assert_eq!(peer.addr, Ipv6Addr::from_ipv4_mapped(lo4));
         assert_eq!(peer.port, cli4.addr().sport);
 
-        // Listener options were inherited directly onto the child (no shadow socket loss!).
+        // The child inherited the listener's options
         assert_eq!(child.sk.mark.load(Ordering::Relaxed), 0x42);
         assert!(matches!(
             child.getsockopt(PROTO_TCP, TCP_NODELAY).unwrap().unwrap(),
@@ -1506,10 +1506,10 @@ mod tests {
         flush_lo();
     }
 
-    /// Regression test: options set on a dual-stack `AF_INET6` socket BEFORE
+    /// Options set on a dual-stack `AF_INET6` socket before
     /// `connect(::ffff:127.0.0.1)` (`SO_MARK`, `TCP_NODELAY`, `TCP_CONGESTION`,
     /// `IP_TTL`, `IPV6_TCLASS`, `SO_ATTACH_FILTER`) are preserved across the
-    /// `IPV6_SPECIFIC -> IPV6_MAPPED` transition (no hidden shadow socket loss).
+    /// `IPV6_SPECIFIC -> IPV6_MAPPED` transition.
     #[test]
     fn tcp6_dual_stack_options_preserved_across_mapped_connect() {
         let _lo = lo_test_lock();
@@ -1589,6 +1589,39 @@ mod tests {
         acc4.release();
         cli.release();
         srv4.release();
+        flush_lo();
+    }
+
+    /// What a socket's owner sends to this host is received before the
+    /// owner lets go (Linux: local_bh_enable in __dev_queue_xmit runs
+    /// the receive softirq): the SYN reaches the listener, whose SYN-ACK
+    /// waits in the owned socket's backlog; the release that answers it
+    /// completes the handshake with no receive pass of its own
+    #[test]
+    fn an_owner_delivers_what_it_sends() {
+        let _lo = lo_test_lock();
+        let net = net_with_lo();
+        let lo4 = Ipv4Addr::new(127, 0, 0, 1);
+        let srv = make_tcp4(&net);
+        srv.bind(&af_inet::sin_bytes(lo4, 0)).unwrap();
+        srv.listen(4).unwrap();
+        let dst = af_inet::sin_bytes(lo4, srv.addr().sport);
+
+        let cli = make_tcp4(&net);
+        let mut g = cli.lock_sock();
+        let mut out = cli.owner_out();
+        let r = cli.connect_start(&mut g, &mut out, &dst);
+        assert!(matches!(r, Ok(KernelError::InProgress)));
+        cli.finish(&mut g, &mut out);
+        assert_eq!(g.cb.state, TcpState::SynSent);
+        assert!(g.backlog_pending(), "the SYN-ACK waits for the owner");
+        drop(g);
+
+        assert_eq!(cli.state(), TcpState::Established);
+        let acc = srv.accept(true).expect("the listener's child");
+        acc.release();
+        cli.release();
+        srv.release();
         flush_lo();
     }
 }

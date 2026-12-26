@@ -78,9 +78,7 @@ use crate::sync::waitqueue::WaitQueue;
 use crate::task::Tid;
 use crate::task::sched::get_ticks;
 
-// ============================================================================
 // Work Flags
-// ============================================================================
 
 /// Work item state flags
 pub mod work_flags {
@@ -96,9 +94,7 @@ pub mod work_flags {
     pub const WORK_LINKED: u32 = 1 << 3;
 }
 
-// ============================================================================
 // Workqueue Flags
-// ============================================================================
 
 /// Workqueue flags
 pub mod wq_flags {
@@ -110,9 +106,7 @@ pub mod wq_flags {
     pub const WQ_HIGHPRI: u32 = 1 << 2;
 }
 
-// ============================================================================
 // Work
-// ============================================================================
 
 /// Work callback function type
 ///
@@ -274,9 +268,7 @@ impl Work {
     }
 }
 
-// ============================================================================
 // DelayedWork
-// ============================================================================
 
 /// A work item that executes after a delay
 ///
@@ -303,8 +295,21 @@ pub struct DelayedWork {
 impl DelayedWork {
     /// Create a new delayed work item
     pub fn new<F: FnMut() + Send + 'static>(func: F) -> Self {
+        Self::of(Work::new(func))
+    }
+
+    /// Fallible variant of [`DelayedWork::new`] for objects made on a
+    /// path that can report ENOMEM (a syscall)
+    pub fn try_new<F: FnMut() + Send + 'static>(
+        func: F,
+    ) -> Result<Self, crate::util::error::KernelError> {
+        Work::try_new(func).map(Self::of)
+    }
+
+    /// `work`, on no list
+    fn of(work: Work) -> Self {
         Self {
-            work: Work::new(func),
+            work,
             wake_tick: 0,
             seq: 0,
             queued_seq: 0,
@@ -314,9 +319,7 @@ impl DelayedWork {
     }
 }
 
-// ============================================================================
 // Workqueue
-// ============================================================================
 
 /// An item on a pending list
 #[derive(Clone)]
@@ -810,16 +813,12 @@ impl Workqueue {
     }
 }
 
-// ============================================================================
 // Global Workqueues
-// ============================================================================
 
 /// System workqueue for general deferred work
 pub static SYSTEM_WQ: Workqueue = Workqueue::new("system", 0);
 
-// ============================================================================
 // Worker threads
-// ============================================================================
 
 impl Workqueue {
     /// Start this workqueue's worker kernel thread

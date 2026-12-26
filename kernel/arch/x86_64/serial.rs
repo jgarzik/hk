@@ -204,10 +204,7 @@ impl SerialTty {
         unsafe { self.outb(regs::IER, v) };
     }
 
-    /// Initialize the UART hardware
-    ///
-    /// # Arguments
-    /// * `baud_rate` - Desired baud rate (e.g., 115200)
+    /// Initialize the UART hardware for `baud_rate` (such as 115200)
     pub fn init_hardware(&self, baud_rate: u32) {
         // Calculate divisor: 115200 base clock / baud_rate
         let divisor = 115200 / baud_rate;
@@ -335,16 +332,10 @@ impl SerialTty {
     /// `offset` is a register of this UART's port range.
     #[inline]
     unsafe fn outb(&self, offset: u16, value: u8) {
-        // SAFETY: caller guarantees `offset` is a register of this UART's
-        // port range; `out dx, al` performs a single byte port write.
-        unsafe {
-            core::arch::asm!(
-                "out dx, al",
-                in("dx") self.port.load(Ordering::Relaxed) as u16 + offset,
-                in("al") value,
-                options(nostack, preserves_flags)
-            );
-        }
+        // SAFETY: a register of this UART (the caller's contract), at
+        // the base it was made with or an administrator moved it to
+        // (TIOCSSERIAL)
+        unsafe { super::io::outb(self.port.load(Ordering::Relaxed) as u16 + offset, value) }
     }
 
     /// Read byte from I/O port
@@ -353,18 +344,8 @@ impl SerialTty {
     /// As [`Self::outb`].
     #[inline]
     unsafe fn inb(&self, offset: u16) -> u8 {
-        let value: u8;
-        // SAFETY: caller guarantees `offset` is a register of this UART's
-        // port range; `in al, dx` performs a single byte port read.
-        unsafe {
-            core::arch::asm!(
-                "in al, dx",
-                in("dx") self.port.load(Ordering::Relaxed) as u16 + offset,
-                out("al") value,
-                options(nostack, preserves_flags)
-            );
-        }
-        value
+        // SAFETY: as `outb`
+        unsafe { super::io::inb(self.port.load(Ordering::Relaxed) as u16 + offset) }
     }
 }
 
@@ -698,7 +679,7 @@ fn serial8250_timeout(t: &TimerList) {
 static SERIAL_TTYS: spin::Once<[Arc<Tty>; 2]> = spin::Once::new();
 
 /// ttyS<n> is (4, 64 + n) (Linux devices.txt)
-const fn ttys_dev(n: u16) -> DevId {
+const fn ttys_dev(n: u32) -> DevId {
     DevId::new(major::TTYS, 64 + n)
 }
 
@@ -755,7 +736,7 @@ impl crate::irq::IrqHandler for PortIrq {
 /// The serial ports' ttys (Linux serial8250 ports), allocated post-heap.
 pub fn serial_ttys() -> &'static [Arc<Tty>] {
     SERIAL_TTYS.call_once(|| {
-        let make = |con: &'static SerialConsole, n: u16| {
+        let make = |con: &'static SerialConsole, n: u32| {
             let drv: Arc<dyn TtyDriver> = arc_nofail(UartTty(con.driver));
             let tty = Tty::new_arc(con.name, ttys_dev(n), drv);
             con.tty.call_once(|| tty.clone());

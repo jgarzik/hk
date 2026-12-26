@@ -373,12 +373,9 @@ fn follow_pin(
     write: bool,
 ) -> Result<Follow, KernelError> {
     let access = if write { Access::Write } else { Access::Read };
-    // A racing fault may have split (or zapped) it first
-    if let Some(pmd) = t.pmd(addr).filter(|p| p.huge())
-        && super::huge_page::split_huge_pmd(mm, pmd).is_none()
-        && t.pmd(addr).is_some_and(|p| p.huge())
-    {
-        return Err(KernelError::OutOfMemory);
+    // A racing fault may have split (or zapped) it first: no error
+    if let Some(pmd) = t.pmd(addr).filter(|p| p.huge()) {
+        super::huge_page::split_huge_pmd(mm, pmd)?;
     }
     let Some(ptep) = t.pte(addr) else {
         return Ok(Follow::Fault(access));

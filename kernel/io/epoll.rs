@@ -69,21 +69,7 @@ pub const EPOLL_CTL_MOD: i32 = 3;
 
 /// epoll event masks (input)
 pub const EPOLLIN: u32 = 0x001;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLPRI: u32 = 0x002;
 pub const EPOLLOUT: u32 = 0x004;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLRDNORM: u32 = 0x040;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLRDBAND: u32 = 0x080;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLWRNORM: u32 = 0x100;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLWRBAND: u32 = 0x200;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLMSG: u32 = 0x400;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLRDHUP: u32 = 0x2000;
 
 /// epoll event masks (output only)
 pub const EPOLLERR: u32 = 0x008;
@@ -115,9 +101,7 @@ pub use crate::arch::uapi::EpollEvent;
 /// Most events one epoll_wait returns (Linux EP_MAX_EVENTS)
 const EP_MAX_EVENTS: usize = i32::MAX as usize / core::mem::size_of::<EpollEvent>();
 
-// ============================================================================
 // Items
-// ============================================================================
 
 /// Local sink used during `EPOLL_CTL_ADD` to collect an item's [`PollReg`]s
 /// while polling its file outside `EpItem.regs` (Linux `ep_ptable_queue_proc`).
@@ -129,7 +113,7 @@ struct EpSink {
 }
 
 impl PollQueue for EpSink {
-    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner) {
+    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
         if self.failed || self.regs.iter().any(|r| r.is_on(wq)) {
             return;
         }
@@ -137,7 +121,7 @@ impl PollQueue for EpSink {
             self.failed = true;
             return;
         }
-        match PollReg::register(wq, self.consumer.clone(), owner) {
+        match PollReg::register(wq, self.consumer.clone(), owner, key) {
             Ok(reg) => self.regs.push(reg),
             Err(_) => self.failed = true,
         }
@@ -257,9 +241,7 @@ impl EpItem {
     }
 }
 
-// ============================================================================
 // The epoll instance
-// ============================================================================
 
 /// Every item by (file address, fd) (Linux ep->rbr)
 type EpItems = BTreeMap<(usize, Fd), Arc<EpItem>>;
@@ -734,9 +716,7 @@ fn ep_loop_check(ep: &Arc<Eventpoll>, target: &Arc<Eventpoll>) -> Result<bool, K
     })
 }
 
-// ============================================================================
 // The epoll file
-// ============================================================================
 
 /// File operations for epoll fd
 pub struct EpollFileOps;
@@ -798,9 +778,7 @@ pub fn get_eventpoll(file: &File) -> Option<Arc<Eventpoll>> {
     file.private_arc::<Eventpoll>()
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
 /// sys_epoll_create(size): size is ignored but must be positive
 pub fn sys_epoll_create(size: i32) -> KernelResult<Fd> {

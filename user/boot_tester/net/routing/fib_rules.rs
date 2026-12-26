@@ -157,6 +157,8 @@ const RTA_TABLE: u16 = 15;
 const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
 const RTM_F_FIB_MATCH: u32 = 0x2000;
 const FR_ACT_GOTO: u8 = 2;
+/// An action without a meaning
+const FR_ACT_RES3: u8 = 4;
 const FR_ACT_BLACKHOLE: u8 = 6;
 const FR_ACT_UNREACHABLE: u8 = 7;
 const FR_ACT_PROHIBIT: u8 = 8;
@@ -411,6 +413,27 @@ fn rule_engine(name: &'static [u8]) -> bool {
     );
     let mut r = rule_req(RTM_DELRULE, 0, frh(0, 0, 0, 0), 600, &|_| {});
     t.eq(b"del again", i64::from(nl.ack(&mut r)), ENOENT);
+    // A deletion is checked as an addition is: no backward goto, even
+    // for a rule that is not there. The goto's target is not what a
+    // rule is found by (rule_find).
+    let mut r = rule_req(RTM_DELRULE, 0, frh(0, 0, 0, FR_ACT_GOTO), 650, &gt(640));
+    t.eq(b"del backward", i64::from(nl.ack(&mut r)), EINVAL);
+    let mut r = rule_req(RTM_DELRULE, 0, frh(0, 0, 0, FR_ACT_GOTO), 500, &gt(900));
+    t.eq(b"del other target", i64::from(nl.ack(&mut r)), 0);
+    rule_event(&sub);
+    // An action the lookup does not know makes a rule all the same
+    // (fib_newrule), and fails the lookups that come to it
+    let mut r = rule_req(RTM_NEWRULE, ce, frh(0, 0, 0, FR_ACT_RES3), 450, &|_| {});
+    t.eq(b"unknown action", i64::from(nl.ack(&mut r)), 0);
+    rule_event(&sub);
+    t.eq(
+        b"unknown action fails",
+        route_get(&mut nl, [10, 30, 0, 5], Some(ip)),
+        EINVAL,
+    );
+    let mut r = rule_req(RTM_DELRULE, 0, frh(0, 0, 0, 0), 450, &|_| {});
+    t.eq(b"del unknown action", i64::from(nl.ack(&mut r)), 0);
+    rule_event(&sub);
     // Interfaces by name; one that does not exist is detached
     let iif = |r: &mut Req| {
         r.attr(FRA_IIFNAME, b"nosuchdev0\0").u32(FRA_TABLE, 101);

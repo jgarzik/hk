@@ -30,8 +30,8 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::frag::{
-    FqDir, FragCache, FragInsert, FragQueue as CoreFragQueue, FragState, Ins, OverlapPolicy,
-    ecn_bit, frag_cb, reasm_ecn,
+    FqDir, FragCache, FragInsert, FragQueue as CoreFragQueue, FragState, Ins, ecn_bit, frag_cb,
+    reasm_ecn,
 };
 use crate::net::device::NetDevice;
 use crate::net::ethernet::PktType;
@@ -95,7 +95,7 @@ pub struct Frag6Key {
 /// IPv6-specific per-queue metadata stored under `FragQueue.st`.
 ///
 /// The unfragmentable headers themselves remain zero-copy inside the first
-/// fragment's `SkBuff` (`tree.first()`), so only their offsets and next-header
+/// fragment's `SkBuff` (`first()`), so only their offsets and next-header
 /// values are stored here.
 #[derive(Default)]
 pub struct Ip6QueueMeta {
@@ -341,7 +341,6 @@ impl Frag6Table {
                 first_overhead: unfrag_len - IPV6_HLEN,
                 min_first_overhead: 0,
                 ecn: ecn_bit(tclass),
-                overlap: OverlapPolicy::ExactDupOnly,
             },
         );
         self.dir.add_mem(st.mem - before);
@@ -441,7 +440,7 @@ fn assemble6(dead: &FragState<Ip6QueueMeta>, last: &PktMeta) -> Option<Reasm6> {
     let ext_len = unfrag_len.checked_sub(IPV6_HLEN)?;
     let ip6_plen = u16::try_from(ext_len.checked_add(dead.len)?).ok()?;
     let ecn = reasm_ecn(dead.ecn)?;
-    let first = dead.tree.first()?;
+    let first = dead.first()?;
 
     let mac = first.mac_header().unwrap_or_default();
     let total = mac.len() + unfrag_len + dead.len;
@@ -453,7 +452,7 @@ fn assemble6(dead: &FragState<Ip6QueueMeta>, last: &PktMeta) -> Option<Reasm6> {
     if !first.view().copy_bits(0, hdr_dst) {
         return None;
     }
-    for frag in dead.tree.iter() {
+    for frag in dead.frags() {
         let c = frag_cb(frag);
         let from = c.hlen as usize;
         let to = s.put((c.end - c.off) as usize)?;
@@ -493,7 +492,7 @@ fn ip6_expire(q: Arc<Frag6Queue>) {
     if !dead.first_in {
         return;
     }
-    let Some(first) = dead.tree.first() else {
+    let Some(first) = dead.first() else {
         return;
     };
     let Some(dev) = net.dev_get_by_index(dead.iif) else {
@@ -808,8 +807,8 @@ mod tests {
         assert_eq!(net.frags6.usage(), (0, 0));
         assert_eq!(net.mib.ip6.fold(IPSTATS_MIB_REASM_OVERLAPS), 1);
 
-        // 2. Proper sub-range [8..16) inside [0..16) also violates RFC 5722 and
-        //    must discard the entire queue.
+        // 2. A proper sub-range [8..16) of [0..16) is a duplicate (Linux
+        //    inet_frag_queue_insert: within one run): dropped, the queue kept.
         let fh3 = Frag6Hdr {
             nexthdr: 17,
             reserved: 0,
@@ -840,10 +839,10 @@ mod tests {
                 6,
                 fh4,
             ),
-            Reasm6::Invalid
+            Reasm6::Pending
         ));
-        assert_eq!(net.frags6.usage(), (0, 0));
-        assert_eq!(net.mib.ip6.fold(IPSTATS_MIB_REASM_OVERLAPS), 2);
+        assert_eq!(net.frags6.usage().0, 1);
+        assert_eq!(net.mib.ip6.fold(IPSTATS_MIB_REASM_OVERLAPS), 1);
 
         net_exit(&net);
     }
@@ -858,9 +857,6 @@ mod tests {
             assert!(skb.view().copy_bits(0, &mut buf));
             self.tx.lock().push(buf);
             Ok(())
-        }
-        fn mac_address(&self) -> [u8; 6] {
-            [0x02, 0x00, 0x00, 0x00, 0x06, 0x01]
         }
     }
 

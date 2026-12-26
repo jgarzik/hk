@@ -24,7 +24,7 @@ use crate::arch::{PageFlags, paging, phys_to_virt};
 use crate::fs::{File, FileRef};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::mm::pgtable::tlb::flush_tlb_page;
-use crate::mm::pgtable::{PgTables, Pte, PteTable};
+use crate::mm::pgtable::{NoEntry, PgTables, Pte, PteTable};
 use crate::mm::{Mm, SwapEntry, VmaMap};
 use crate::util::error::KernelError;
 
@@ -96,15 +96,16 @@ fn access_ok(prot: Prot, access: Access) -> bool {
     }
 }
 
-/// Find the VMA of `addr` and check the access; `Retry` if a stack
-/// must first grow down to it (needs the mmap_lock for writing)
-fn find_area(map: &VmaMap, addr: u64, access: Access) -> Result<Area, VmFault> {
+/// Find the VMA of `addr` and check the access, unless it is `forced`
+/// (a read: `handle_mm_fault_forced`); `Retry` if a stack must first
+/// grow down to it (needs the mmap_lock for writing)
+fn find_area(map: &VmaMap, addr: u64, access: Access, forced: bool) -> Result<Area, VmFault> {
     let Some(vma) = map.find_vma(addr) else {
         map.find_expandable_vma(addr).ok_or(VmFault::Segv)?;
         return Err(VmFault::Retry);
     };
     let area = area_of(vma);
-    if !access_ok(area.prot, access) {
+    if !forced && !access_ok(area.prot, access) {
         return Err(VmFault::Segv);
     }
     Ok(area)
@@ -115,8 +116,12 @@ fn area_of(vma: &super::Vma) -> Area {
     let c = vma.core();
     let shared = c.flags.contains(VmFlags::SHARED);
     let anon = c.flags.contains(VmFlags::ANONYMOUS);
+    // No 2MB page in an inaccessible VMA: hk has no protnone 2MB
+    // entry (`mprotect::split_huge`), so a fault that gets there (a
+    // forced one) maps 4KB pages, which are protnone
     let thp = anon
         && !shared
+        && !c.prot.is_empty()
         && !c.flags.contains(VmFlags::NOHUGEPAGE)
         && c.flags.contains(VmFlags::HUGEPAGE);
     Area {
@@ -139,7 +144,8 @@ fn area_of(vma: &super::Vma) -> Area {
 /// [`DriverPages`], Linux `vm_insert_pages` from `f_op->mmap`), page
 /// `i` of it at `vma.start + i` pages, until the driver has no more;
 /// the mmap_lock held for writing (`map`). Read-only and copy-on-write
-/// in a private mapping. ENOMEM if a page table cannot be allocated.
+/// in a private mapping. ENOMEM if a page table cannot be allocated, or
+/// in an address space the OOM reaper has been through.
 pub fn insert_driver_pages(
     mm: &Mm,
     map: &VmaMap,
@@ -158,9 +164,10 @@ pub fn insert_driver_pages(
             FRAME_ALLOCATOR.decref(page);
             return Err(KernelError::OutOfMemory);
         };
-        if do_fault(mm, ptep, ptep.get(), page, addr, &area, !area.shared).is_err() {
-            return Err(KernelError::OutOfMemory);
-        }
+        // Refused only in an address space the OOM reaper is taking
+        // apart, whose tasks are dying
+        do_fault(mm, ptep, ptep.get(), page, addr, &area, !area.shared)
+            .map_err(|_| KernelError::OutOfMemory)?;
         addr += PAGE_SIZE;
     }
     Ok(())
@@ -169,7 +176,7 @@ pub fn insert_driver_pages(
 /// A frame for user data: below the low watermark it wakes kswapd0 and
 /// reclaims on the slowpath down to min (Linux GFP_HIGHUSER_MOVABLE)
 #[track_caller]
-pub(crate) fn alloc_user() -> Option<crate::mm::alloc::page::OwnedFrame> {
+fn alloc_user() -> Option<crate::mm::alloc::page::OwnedFrame> {
     FRAME_ALLOCATOR.alloc_frame_gfp(Gfp::HIGHUSER_MOVABLE)
 }
 
@@ -218,6 +225,26 @@ fn add_anon(phys: u64, area: &Area, addr: u64) {
 /// cannot race fork's copy, munmap or mprotect of the range (Linux:
 /// mmap_lock for read + the page table lock).
 pub fn handle_mm_fault(mm: &Mm, addr: u64, access: Access) -> Result<(), VmFault> {
+    handle(mm, addr, access, false)
+}
+
+/// A read fault for a forced remote access (ptrace; Linux FOLL_FORCE,
+/// which check_vma_flags lets through a VMA that does not allow the
+/// access): the VMA's protection does not refuse it, which matters in
+/// a PROT_NONE mapping only (any other allows a read). Nothing the
+/// fault maps takes its permissions from the access: the page comes in
+/// with the VMA's own protection (Linux vm_page_prot), in a PROT_NONE
+/// mapping as a 4KB protnone entry that the remote access reads
+/// through and the task itself still faults on. There is no forced
+/// write fault: a forced write copies the page it finds
+/// (`unshare_for_write`, which keeps the mapping's protection too).
+/// The caller has checked that the access may be forced
+/// (`remote::remote_vma`).
+pub(super) fn handle_mm_fault_forced(mm: &Mm, addr: u64) -> Result<(), VmFault> {
+    handle(mm, addr, Access::Read, true)
+}
+
+fn handle(mm: &Mm, addr: u64, access: Access, forced: bool) -> Result<(), VmFault> {
     let me = crate::task::current::current();
     let had_pf = me.has_flag(crate::task::pf::IN_PAGEFAULT);
     if !had_pf {
@@ -229,7 +256,7 @@ pub fn handle_mm_fault(mm: &Mm, addr: u64, access: Access) -> Result<(), VmFault
         }
     });
     let mut major = false;
-    match fault(mm, addr, access, &mut major) {
+    match fault(mm, addr, access, forced, &mut major) {
         Err(VmFault::Retry) => Ok(()),
         r => {
             account_fault(r.is_ok(), major);
@@ -267,10 +294,15 @@ fn grow_stack(mm: &Mm, addr: u64) -> Result<(), VmFault> {
 
 /// The fault's VMA, the mmap_lock held for reading (Linux
 /// lock_mm_and_find_vma: a stack to grow takes it for writing first)
-fn lock_area(mm: &Mm, addr: u64, access: Access) -> Result<(MmRead<'_>, Area), VmFault> {
+fn lock_area(
+    mm: &Mm,
+    addr: u64,
+    access: Access,
+    forced: bool,
+) -> Result<(MmRead<'_>, Area), VmFault> {
     loop {
         let map = mm.mmap_read();
-        match find_area(&map, addr, access) {
+        match find_area(&map, addr, access, forced) {
             Ok(area) => return Ok((map, area)),
             Err(VmFault::Retry) => {
                 drop(map);
@@ -283,9 +315,16 @@ fn lock_area(mm: &Mm, addr: u64, access: Access) -> Result<(MmRead<'_>, Area), V
 
 type MmRead<'a> = crate::sync::RwSemReadGuard<'a, VmaMap>;
 
-/// `major` is set once the page has to be read in
-fn fault(mm: &Mm, addr: u64, access: Access, major: &mut bool) -> Result<(), VmFault> {
-    let (map, area) = lock_area(mm, addr, access)?;
+/// `major` is set once the page has to be read in. A `forced` fault
+/// skips the VMA's protection check.
+fn fault(
+    mm: &Mm,
+    addr: u64,
+    access: Access,
+    forced: bool,
+    major: &mut bool,
+) -> Result<(), VmFault> {
+    let (map, area) = lock_area(mm, addr, access, forced)?;
     let t = PgTables::new(mm, &map);
     if let Some(r) = huge_fault(mm, t, addr, &area, access) {
         return r;
@@ -293,9 +332,13 @@ fn fault(mm: &Mm, addr: u64, access: Access, major: &mut bool) -> Result<(), VmF
     let ptep = leaf(mm, t, addr)?;
     let pte = ptep.get();
     if paging::pte_protnone(pte) {
-        // Only mprotect makes protnone entries, with the VMA (which
-        // allows this access): restore it, read-only, and retry (a
-        // write then goes through do_wp_page; write implies read)
+        // The page of a PROT_NONE mapping is there for a forced access
+        if area.prot.is_empty() {
+            return Ok(());
+        }
+        // Else only mprotect makes protnone entries, with the VMA
+        // (which allows this access): restore it, read-only, and retry
+        // (a write then goes through do_wp_page; write implies read)
         let prot = (area.prot - Prot::WRITE) | Prot::READ;
         let l = ptep.lock();
         if l.set(addr, pte, paging::pte_modify(pte, prot)) {
@@ -333,34 +376,29 @@ fn fault(mm: &Mm, addr: u64, access: Access, major: &mut bool) -> Result<(), VmF
         return do_swap_page(mm, ptep, pte, addr, &area, access, major);
     }
     let fp = fault_page(addr, &area, access, major)?;
-    let r = do_fault(mm, ptep, pte, fp.phys, addr, &area, fp.wp);
+    do_fault(mm, ptep, pte, fp.phys, addr, &area, fp.wp)?;
     // Mapped under the page lock (Linux finish_fault): see filemap::fault
     drop(fp.guard);
     drop(map);
-    r
+    Ok(())
 }
 
-/// The leaf entry for `addr`, allocating missing tables; out of memory,
-/// pages are reclaimed and the allocation tried again while that frees
-/// some, a bounded number of times
+/// The leaf entry for `addr`, allocating missing tables. Out of memory
+/// is `VmFault::Oom` (Linux __handle_mm_fault: VM_FAULT_OOM from
+/// pmd_alloc and pte_alloc): the table's frame came from the page
+/// allocator, whose slowpath already ran direct reclaim under
+/// PF_MEMALLOC (`pgdat::direct_reclaim`), so nothing reclaims here. A
+/// huge page mapped there meanwhile is no failure: the access is
+/// retried (Linux returns 0 for a pmd that is huge or changed). The
+/// walk says which it met; the tables are not read again to guess,
+/// since a huge page can be split or unmapped in between.
 fn leaf<'a>(mm: &Mm, t: PgTables<'a>, addr: u64) -> Result<Pte<'a>, VmFault> {
-    for _ in 0..16 {
-        if let Some(p) = t.pte_alloc(mm, addr) {
-            return Ok(p);
-        }
-        // A huge page mapped there: the access is retried
-        if still_huge(t, addr) {
-            return Err(VmFault::Retry);
-        }
-        if crate::mm::reclaim::vmscan::try_to_free_pages(
-            crate::mm::reclaim::vmscan::SWAP_CLUSTER_MAX,
-            crate::mm::alloc::pgdat::ZoneType::Normal,
-        ) == 0
-        {
-            return Err(VmFault::Oom);
-        }
-    }
-    Err(VmFault::Oom)
+    t.pte_alloc(mm, addr).map_err(|e| match e {
+        NoEntry::NoMem => VmFault::Oom,
+        NoEntry::Huge => VmFault::Retry,
+        // No VMA is outside user space or the fault's own tables
+        NoEntry::Range => VmFault::Segv,
+    })
 }
 
 /// A fault in a 2MB region: None to continue at the 4KB level
@@ -376,11 +414,9 @@ fn huge_fault(
     if paging::pmd_huge(pmd) {
         if access == Access::Write && !paging::pte_write(pmd) {
             // Write-protected huge page: split, then fault on the 4KB
-            // page; a racing fault may have split (or unmapped) it first
-            if split_huge_pmd(mm, pmdp).is_none() && still_huge(t, addr) {
-                return Some(Err(VmFault::Oom));
-            }
-            return None;
+            // page; a racing fault may have split (or unmapped) it
+            // first, which is no error
+            return split_huge_pmd(mm, pmdp).err().map(|_| Err(VmFault::Oom));
         }
         if access == Access::Exec && !paging::pte_exec(pmd) {
             return Some(Err(VmFault::Segv));
@@ -392,11 +428,6 @@ fn huge_fault(
         return do_huge_anon(mm, t, addr, area).then_some(Ok(()));
     }
     None
-}
-
-/// A 2MB page still maps `addr`
-fn still_huge(t: PgTables<'_>, addr: u64) -> bool {
-    t.pmd(addr).is_some_and(|p| p.huge())
 }
 
 /// Map a zeroed 2MB page for a THP-eligible area if it covers the whole
@@ -443,8 +474,15 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
     // The upper tables first, outside the page_table_lock (Linux
     // __handle_mm_fault's pmd_alloc); fails if a racing fault installed
     // a table or a page first
-    let pmd = t.pmd_alloc(mm, base);
+    let pmd = t.pmd_alloc(mm, base).ok();
     let l = crate::mm::pgtable::ptl::pt_lock(mm);
+    if mm.unstable() {
+        // The OOM reaper has been through (Linux
+        // __do_huge_pmd_anonymous_page: check_stable_address_space):
+        // the small-page path reports it
+        drop(l);
+        return false;
+    }
     let entry = crate::arch::paging::mk_pmd(phys, flags);
     let Some(pmd) = pmd.filter(|p| p.set_huge(&l, entry)) else {
         // Release `pt_lock` before dropping `pt` and `frame`.
@@ -472,11 +510,10 @@ struct FaultPage {
 /// cache (tmpfs files of shared anonymous memory and SysV shm included,
 /// Linux shmem_fault), else a new page, zeroed for anonymous memory or
 /// holding a private copy of the file data (Linux do_anonymous_page,
-/// do_read_fault)
-/// Also whether the page comes locked (a page-cache page: unlocked
-/// once mapped) and whether it must be mapped read-only (a private
-/// mapping's page-cache page: a write copies it, Linux do_read_fault).
-/// `major` as in `fault`.
+/// do_read_fault). The result also says whether the page comes locked
+/// (a page-cache page: unlocked once mapped) and whether it must be
+/// mapped read-only (a private mapping's page-cache page: a write
+/// copies it, Linux do_read_fault). `major` as in `fault`.
 fn fault_page(
     addr: u64,
     area: &Area,
@@ -603,7 +640,10 @@ fn file_page(
 
 /// Map `page` (with its reference for the PTE) at `addr`, where the
 /// entry held `old` (none); read-only with `wp` (a private mapping's
-/// page-cache page: the first write copies it)
+/// page-cache page: the first write copies it). SIGBUS in a private
+/// mapping of an address space the OOM reaper has been through (Linux
+/// check_stable_address_space in do_anonymous_page and finish_fault,
+/// under the PTL): the entry may be empty because its page was taken.
 fn do_fault(
     mm: &Mm,
     ptep: Pte<'_>,
@@ -622,6 +662,11 @@ fn do_fault(
     // / finish_fault under the PTL): a reverse-map walk never sees the
     // entry without its page's rmap
     let l = ptep.lock();
+    if !area.shared && mm.unstable() {
+        drop(l);
+        FRAME_ALLOCATOR.decref(page);
+        return Err(VmFault::Bus);
+    }
     if !l.set(addr, old, paging::mk_pte(page, prot)) {
         drop(l);
         // A racing fault mapped the page first: this one never was
@@ -912,60 +957,38 @@ fn drain_for_reuse(phys: u64) {
     }
 }
 
-/// A user-mode fault found no memory (Linux `pagefault_out_of_memory`).
-///
-/// If a fatal signal is already pending (e.g., memcg OOM killed current),
-/// simply return so the arch return-to-user path delivers `SIGKILL`.
-/// Otherwise invoke the system OOM killer (`mm::reclaim::oom_kill::out_of_memory`):
-/// - If another victim was killed (or is exiting), return so the faulting
-///   instruction retries once memory is freed.
-/// - If no killable victim exists (e.g. every task has `oom_score_adj == -1000`),
-///   fall back to terminating `current` with `SIGKILL` to prevent a livelock.
+/// A user-mode fault came back without memory (Linux
+/// `pagefault_out_of_memory`, VM_FAULT_OOM). The system OOM killer does
+/// not run here: the page allocator ran it before it gave up
+/// (`Pgdat::may_oom`), so what is left is a memory cgroup's OOM put off
+/// until `mmap_lock` was released (Linux `mem_cgroup_oom_synchronize`),
+/// and otherwise nothing: the arch code returns to the faulting
+/// instruction and the fault is taken again. That covers a failure
+/// with memory to spare (an injected one), and a task being killed,
+/// whose signal is delivered on the way out.
 pub fn pagefault_out_of_memory() {
-    use crate::mm::reclaim::oom_kill::{OomResult, OomScope, out_of_memory};
     use crate::signal::SIGKILL;
 
     let me = crate::task::current::current();
-    let memcg_oom = me.has_flag(crate::task::pf::MEMCG_OOM);
-    if memcg_oom {
-        me.clear_flag(crate::task::pf::MEMCG_OOM);
-    }
-    if crate::signal::fatal_signal_pending() {
+    if !me.has_flag(crate::task::pf::MEMCG_OOM) {
         return;
     }
-    if memcg_oom {
-        // Resolve the deferred memcg OOM completely unlocked (after
-        // `mmap_lock` was released — Linux `mem_cgroup_oom_synchronize`).
-        if crate::mm::memcontrol::oom_synchronize() {
-            return;
-        }
-        // Never escalate a cgroup `memory.max` failure to system-wide OOM:
-        // if memcg OOM could not find a killable victim (e.g. all `-1000`),
-        // terminate the faulting process cleanly.
-        let (pid, name) = (me.pid, me.comm());
-        let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        let comm = crate::fs::name::Escaped(&name[..len]);
-        crate::printkln!(
-            "Memory cgroup out of memory: Killed process {} ({}) (no killable victim)",
-            pid,
-            comm
-        );
-        crate::signal::do_group_exit(i32::from(SIGKILL));
+    me.clear_flag(crate::task::pf::MEMCG_OOM);
+    if crate::signal::fatal_signal_pending() || crate::mm::memcontrol::oom_synchronize() {
+        return;
     }
-    match out_of_memory(OomScope::System) {
-        OomResult::Killed | OomResult::InProgress => {}
-        OomResult::NoVictim => {
-            let (pid, name) = (me.pid, me.comm());
-            let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-            let comm = crate::fs::name::Escaped(&name[..len]);
-            crate::printkln!(
-                "Out of memory: Killed process {} ({}) (no other killable victim)",
-                pid,
-                comm
-            );
-            crate::signal::do_group_exit(i32::from(SIGKILL));
-        }
-    }
+    // Never escalate a cgroup `memory.max` failure to system-wide OOM:
+    // if memcg OOM could not find a killable victim (e.g. all `-1000`),
+    // terminate the faulting process cleanly.
+    let (pid, name) = (me.pid, me.comm());
+    let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    let comm = crate::fs::name::Escaped(&name[..len]);
+    crate::printkln!(
+        "Memory cgroup out of memory: Killed process {} ({}) (no killable victim)",
+        pid,
+        comm
+    );
+    crate::signal::do_group_exit(i32::from(SIGKILL));
 }
 
 /// Before a write into another process's private page by the kernel

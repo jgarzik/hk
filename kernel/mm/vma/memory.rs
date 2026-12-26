@@ -7,7 +7,6 @@
 //! are never freed.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::huge_page::{HUGE_PAGE_SIZE, split_huge_pmd, take_huge_pmd};
@@ -72,7 +71,7 @@ pub(crate) fn exit_mmap(mm: &Mm) {
     // freed below. The tables go with the mmap_lock held for writing
     // (Linux exit_mmap), so no `PgTables` of this mm lives meanwhile.
     let mut map = mm.mmap_write();
-    let vmas: Vec<_> = map.take_vmas();
+    let vmas = map.take_vmas();
     // The executable too (Linux __mmput: set_mm_exe_file(mm, NULL)),
     // with its write denial: the mm itself may outlive its users
     let exe = map.take_exe();
@@ -177,7 +176,9 @@ fn free_level(tlb: &mut Gather<'_>, d: &mut PruneDir<'_>, start: u64, end: u64) 
             free_level(tlb, &mut c, start, end);
         }
         if let Some(table) = d.take_child(i) {
-            tlb.remove_table(base + i * span, span, table);
+            // SAFETY: `take_child` just unlinked this empty table of
+            // the gather's address space from entry `i`
+            unsafe { tlb.remove_table(base + i * span, span, table) };
         }
     }
 }
@@ -187,14 +188,6 @@ fn free_level(tlb: &mut Gather<'_>, d: &mut PruneDir<'_>, start: u64, end: u64) 
 /// USER_PGTABLES_CEILING)
 pub fn pgtables_ceiling() -> u64 {
     crate::mm::TASK_SIZE.next_multiple_of(1 << 39)
-}
-
-/// A page is mapped at `addr` in `t` (protnone included)
-pub fn resident(t: PgTables<'_>, addr: u64) -> bool {
-    match t.pte(addr) {
-        Some(p) => paging::pte_present(p.get()),
-        None => t.pmd(addr).is_some_and(|p| p.huge()),
-    }
 }
 
 /// (resident, swapped) 4KB pages of [start, end) in `t` (Linux
@@ -276,15 +269,19 @@ pub fn copy_page_range(
         match walk_pte_range(src, from, vma_end, &mut c) {
             Ok(()) => break Ok(c.wp),
             // A pinned page needs a copy: allocate it with no lock but
-            // the mm locks held (it may reclaim), and go on from there
-            // (Linux copy_pte_range's -EAGAIN and folio_prealloc)
-            Err(CopyErr::Page(at)) => match super::fault::alloc_user() {
-                Some(p) => {
-                    c.spare = Some(p);
-                    from = at;
+            // the mm locks held (it may reclaim), charged to the
+            // forking task's memory cgroup, and go on from there (Linux
+            // copy_pte_range's -EAGAIN and folio_prealloc, which
+            // charges src_mm)
+            Err(CopyErr::Page(at)) => {
+                match super::fault::alloc_user_charged(crate::mm::memcontrol::ChargeKind::Anon) {
+                    Some(p) => {
+                        c.spare = Some(p);
+                        from = at;
+                    }
+                    None => break Err(KernelError::OutOfMemory),
                 }
-                None => break Err(KernelError::OutOfMemory),
-            },
+            }
             Err(CopyErr::Oom) => break Err(KernelError::OutOfMemory),
         }
     }
@@ -313,7 +310,7 @@ impl PteWalk for CopyRange<'_> {
     type Err = CopyErr;
 
     fn huge(&mut self, pmd: Pmd<'_>, _: u64, _: u64) -> Result<bool, CopyErr> {
-        split_huge_pmd(self.src_mm, pmd).ok_or(CopyErr::Oom)?;
+        split_huge_pmd(self.src_mm, pmd).map_err(|_| CopyErr::Oom)?;
         Ok(false)
     }
 
@@ -329,7 +326,7 @@ impl PteWalk for CopyRange<'_> {
         self.dst
             .pte_alloc(self.dst_mm, addr)
             .map(|_| ())
-            .ok_or(CopyErr::Oom)
+            .map_err(|_| CopyErr::Oom)
     }
 
     fn ptes(&mut self, r: &PteRange<'_>) -> Result<(), CopyErr> {

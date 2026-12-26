@@ -86,6 +86,13 @@ pub trait Attr: Send + Sync {
     fn store_node(&self, _kn: &KNode, data: &[u8]) -> Result<usize, KernelError> {
         self.store(data)
     }
+
+    /// The longest write the file takes, whole or not at all (Linux
+    /// kernfs_ops.atomic_write_len: E2BIG past it); 0 for a file whose
+    /// longer writes are cut to `ATTR_MAX` and reported short (sysfs)
+    fn atomic_write_len(&self) -> usize {
+        0
+    }
 }
 
 /// Syscall operations on a kernfs hierarchy (Linux `struct kernfs_syscall_ops`).
@@ -241,7 +248,7 @@ pub enum Kind {
 }
 
 /// Attributes set on a node by chmod, chown or utimes (Linux struct
-/// kernfs_iattrs), unified onto VFS [`crate::fs::inode::Iattr`]: every
+/// kernfs_iattrs), as the VFS's [`crate::fs::inode::Iattr`]: every
 /// inode made for the node starts from them.
 pub use crate::fs::inode::Iattr;
 
@@ -899,9 +906,6 @@ mod tests {
     /// Linux kernfs_drain, then the ops are gone: a removed binary
     /// attribute no longer holds its object, though the node lives on
     #[test]
-    // The kernfs locks reach aarch64 per-CPU and IRQ-state registers,
-    // which a host (EL0) test cannot read
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn removed_bin_drops_ops() {
         let root = KNode::new_root();
         let ops: Arc<dyn BinAttr> = Arc::new(Probe);
@@ -918,7 +922,6 @@ mod tests {
     /// A break that went through a pointer lets a remover by, then counts
     /// again, and keeps no reference to the node
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn break_as_a_pointer() {
         let root = KNode::new_root();
         let kn = root.create_bin(b"delete", 0o200, Arc::new(Probe)).unwrap();

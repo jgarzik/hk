@@ -14,6 +14,8 @@ impl Link for Full {
         Err(TxErr::Dropped)
     }
 
+    fn rx_flush(&self) {}
+
     fn queued(&self) -> usize {
         0
     }

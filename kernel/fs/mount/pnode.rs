@@ -14,8 +14,10 @@
 //! a link names is linked itself, and stays alive while linked: it is
 //! in a namespace (the tree holds it) or held by the caller, and is
 //! made private before it leaves (umount, a namespace's end); its
-//! teardown unlinks one left behind (`teardown_prop`). Group ids come
-//! from [`GROUP_IDA`] (Linux mnt_group_ida).
+//! teardown unlinks one left behind (`teardown_prop`). A link, and
+//! every walker here, names a mount by a [`MntPtr`], which only
+//! code vouching for the mount's life makes (`MntPtr::new`). Group
+//! ids come from [`GROUP_IDA`] (Linux mnt_group_ida).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -49,13 +51,45 @@ pub enum Prop {
     Unbindable,
 }
 
+/// A mount by address, null for none (Linux struct mount *): what the
+/// links hold and the walkers pass around. The mount it names is alive
+/// whenever the handle is followed (`mnt`, `links`, `links_mut`,
+/// `get`): [`MntPtr::new`]'s caller vouches for that, and a stored
+/// link has it by the module's rule (a linked mount stays alive, its
+/// teardown unlinks it).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct MntPtr(*const Mount);
+
+impl MntPtr {
+    const NULL: Self = Self(null());
+
+    /// The handle of `m` (null: [`MntPtr::NULL`]), made under
+    /// NAMESPACE_SEM
+    ///
+    /// # Safety
+    /// `m` is null, or a mount that stays alive for as long as the
+    /// handle and its copies are followed. It is in a namespace's tree
+    /// or on a propagation ring or list, and they are followed under
+    /// this hold of NAMESPACE_SEM only (it keeps the mount there, and
+    /// what an umount under it takes off is freed after the unlock); or
+    /// the caller holds it until the last of them is gone. A copy
+    /// stored as a link is kept by the links' rule from then on.
+    unsafe fn new(_ns: &NsTree, m: *const Mount) -> Self {
+        Self(m)
+    }
+
+    fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+}
+
 /// Where a slave's `slave` link hangs (Linux mnt_slave.pprev): first
 /// on its master's list, or after another slave
 #[derive(Clone, Copy)]
 enum Pprev {
     Unlinked,
-    Head(*const Mount),
-    After(*const Mount),
+    Head(MntPtr),
+    After(MntPtr),
 }
 
 /// A mount's propagation state (Linux mnt_group_id, mnt_share,
@@ -67,15 +101,15 @@ pub struct PropLinks {
     /// invent_group_ids leaves before it is set)
     group_id: u32,
     /// The peer ring (Linux mnt_share); null alone (list_empty)
-    share_next: *const Mount,
-    share_prev: *const Mount,
+    share_next: MntPtr,
+    share_prev: MntPtr,
     /// First of this mount's slaves (Linux mnt_slave_list.first)
-    slave_first: *const Mount,
+    slave_first: MntPtr,
     /// The next slave of this mount's master (Linux mnt_slave.next)
-    slave_next: *const Mount,
+    slave_next: MntPtr,
     slave_pprev: Pprev,
     /// The mount this one is a slave of (Linux mnt_master)
-    master: *const Mount,
+    master: MntPtr,
     /// propagate_mnt's, propagate_umount's and bulk_make_private's
     /// mark (Linux T_MARKED)
     marked: bool,
@@ -93,12 +127,12 @@ impl PropLinks {
     pub const fn new() -> Self {
         Self {
             group_id: 0,
-            share_next: null(),
-            share_prev: null(),
-            slave_first: null(),
-            slave_next: null(),
+            share_next: MntPtr::NULL,
+            share_prev: MntPtr::NULL,
+            slave_first: MntPtr::NULL,
+            slave_next: MntPtr::NULL,
             slave_pprev: Pprev::Unlinked,
-            master: null(),
+            master: MntPtr::NULL,
             marked: false,
             candidate: false,
         }
@@ -114,28 +148,30 @@ impl PropLinks {
     }
 }
 
-/// The mount `p` names, borrowed for the guard's borrow `ns`
-fn mnt(ns: &NsTree, p: *const Mount) -> &Mount {
+/// The mount `p` names, borrowed for the guard's borrow `ns`; none
+/// (a null handle) panics
+fn mnt(ns: &NsTree, p: MntPtr) -> &Mount {
     let _ = ns;
-    // SAFETY: `p` is a held mount or one a link names, linked; a linked
-    // mount stays alive (module doc) and is unlinked only under
-    // `&mut NsTree`, which cannot be borrowed while `ns` is
-    unsafe { &*p }
+    // SAFETY: null or a mount alive while its handle is followed
+    // (`MntPtr::new`), for this borrow of the guard: a linked one is
+    // unlinked only under `&mut NsTree`, which cannot be borrowed
+    // while `ns` is, a held one stays with its holder
+    unsafe { p.0.as_ref() }.expect("pnode: no mount")
 }
 
-fn links(ns: &NsTree, p: *const Mount) -> &PropLinks {
+fn links(ns: &NsTree, p: MntPtr) -> &PropLinks {
     mnt(ns, p).prop.access(ns)
 }
 
-fn links_mut(ns: &mut NsTree, p: *const Mount) -> &mut PropLinks {
-    // SAFETY: as `mnt`: alive for this borrow of the guard, the only
-    // one that can unlink it
-    let m = unsafe { &*p };
+fn links_mut(ns: &mut NsTree, p: MntPtr) -> &mut PropLinks {
+    // SAFETY: as `mnt`: null or alive for this borrow of the guard, the
+    // only one that can unlink it
+    let m = unsafe { p.0.as_ref() }.expect("pnode: no mount");
     m.prop.access_mut(ns)
 }
 
-/// A reference to the linked mount `p` (in a namespace or held)
-fn get(ns: &NsTree, p: *const Mount) -> MountRef {
+/// A reference to the mount `p` names (in a namespace or held)
+fn get(ns: &NsTree, p: MntPtr) -> MountRef {
     MountRef::entry_ref(mnt(ns, p))
 }
 
@@ -149,48 +185,48 @@ pub fn is_shared(ns: &NsTree, m: &Mount) -> bool {
     group_id(ns, m) != 0
 }
 
-fn master(ns: &NsTree, m: *const Mount) -> *const Mount {
+fn master(ns: &NsTree, m: MntPtr) -> MntPtr {
     links(ns, m).master
 }
 
 /// Linux next_peer: alone, itself
-fn next_peer(ns: &NsTree, m: *const Mount) -> *const Mount {
+fn next_peer(ns: &NsTree, m: MntPtr) -> MntPtr {
     let n = links(ns, m).share_next;
     if n.is_null() { m } else { n }
 }
 
 /// Linux peers()
-fn peers(ns: &NsTree, a: *const Mount, b: *const Mount) -> bool {
+fn peers(ns: &NsTree, a: MntPtr, b: MntPtr) -> bool {
     let g = links(ns, a).group_id;
     g != 0 && g == links(ns, b).group_id
 }
 
 /// Added by the propagation under way: in no namespace yet (Linux
 /// IS_MNT_NEW)
-fn is_new(ns: &NsTree, m: *const Mount) -> bool {
+fn is_new(ns: &NsTree, m: MntPtr) -> bool {
     mnt(ns, m).ns() == 0
 }
 
 /// Linux mnt_alloc_group_id, failing with ENOMEM
-fn alloc_group_id(ns: &mut NsTree, m: *const Mount) -> Result<(), crate::fs::KernelError> {
+fn alloc_group_id(ns: &mut NsTree, m: MntPtr) -> Result<(), crate::fs::KernelError> {
     links_mut(ns, m).group_id = GROUP_IDA.try_alloc_min(1)?;
     Ok(())
 }
 
 /// Linux mnt_release_group_id
-fn release_group_id(ns: &mut NsTree, m: *const Mount) {
+fn release_group_id(ns: &mut NsTree, m: MntPtr) {
     let l = links_mut(ns, m);
     GROUP_IDA.free(l.group_id);
     l.group_id = 0;
 }
 
 /// Linux set_mnt_shared: shared ends unbindable (T_SHARED_MASK)
-fn set_mnt_shared(ns: &NsTree, m: *const Mount) {
+fn set_mnt_shared(ns: &NsTree, m: MntPtr) {
     mnt(ns, m).set_unbindable(false);
 }
 
 /// Linux list_add(&new->mnt_share, &old->mnt_share)
-fn share_add(ns: &mut NsTree, new: *const Mount, old: *const Mount) {
+fn share_add(ns: &mut NsTree, new: MntPtr, old: MntPtr) {
     let on = next_peer(ns, old);
     {
         let l = links_mut(ns, new);
@@ -202,7 +238,7 @@ fn share_add(ns: &mut NsTree, new: *const Mount, old: *const Mount) {
 }
 
 /// Linux list_del_init(&m->mnt_share)
-fn share_del_init(ns: &mut NsTree, m: *const Mount) {
+fn share_del_init(ns: &mut NsTree, m: MntPtr) {
     let (p, n) = {
         let l = links(ns, m);
         (l.share_prev, l.share_next)
@@ -213,19 +249,19 @@ fn share_del_init(ns: &mut NsTree, m: *const Mount) {
     if p == n {
         // Two in the ring: the other is left alone
         let l = links_mut(ns, p);
-        l.share_next = null();
-        l.share_prev = null();
+        l.share_next = MntPtr::NULL;
+        l.share_prev = MntPtr::NULL;
     } else {
         links_mut(ns, p).share_next = n;
         links_mut(ns, n).share_prev = p;
     }
     let l = links_mut(ns, m);
-    l.share_next = null();
-    l.share_prev = null();
+    l.share_next = MntPtr::NULL;
+    l.share_prev = MntPtr::NULL;
 }
 
 /// Point `pp` (a list head or a slave) at `next`
-fn set_pprev_target(ns: &mut NsTree, pp: Pprev, next: *const Mount) {
+fn set_pprev_target(ns: &mut NsTree, pp: Pprev, next: MntPtr) {
     match pp {
         Pprev::Unlinked => {}
         Pprev::Head(o) => links_mut(ns, o).slave_first = next,
@@ -234,7 +270,7 @@ fn set_pprev_target(ns: &mut NsTree, pp: Pprev, next: *const Mount) {
 }
 
 /// Linux hlist_add_head(&m->mnt_slave, &to->mnt_slave_list)
-fn slave_add_head(ns: &mut NsTree, m: *const Mount, to: *const Mount) {
+fn slave_add_head(ns: &mut NsTree, m: MntPtr, to: MntPtr) {
     let first = links(ns, to).slave_first;
     if !first.is_null() {
         links_mut(ns, first).slave_pprev = Pprev::After(m);
@@ -248,7 +284,7 @@ fn slave_add_head(ns: &mut NsTree, m: *const Mount, to: *const Mount) {
 }
 
 /// Linux hlist_add_behind(&m->mnt_slave, &prev->mnt_slave)
-fn slave_add_behind(ns: &mut NsTree, m: *const Mount, prev: *const Mount) {
+fn slave_add_behind(ns: &mut NsTree, m: MntPtr, prev: MntPtr) {
     let next = links(ns, prev).slave_next;
     if !next.is_null() {
         links_mut(ns, next).slave_pprev = Pprev::After(m);
@@ -262,7 +298,7 @@ fn slave_add_behind(ns: &mut NsTree, m: *const Mount, prev: *const Mount) {
 }
 
 /// Linux hlist_del_init(&m->mnt_slave)
-fn slave_del_init(ns: &mut NsTree, m: *const Mount) {
+fn slave_del_init(ns: &mut NsTree, m: MntPtr) {
     let (pp, next) = {
         let l = links(ns, m);
         (l.slave_pprev, l.slave_next)
@@ -275,14 +311,14 @@ fn slave_del_init(ns: &mut NsTree, m: *const Mount) {
         links_mut(ns, next).slave_pprev = pp;
     }
     let l = links_mut(ns, m);
-    l.slave_next = null();
+    l.slave_next = MntPtr::NULL;
     l.slave_pprev = Pprev::Unlinked;
 }
 
 /// Linux hlist_splice_init(&from->mnt_slave_list, last,
 /// &to->mnt_slave_list): `from`'s slaves, `last` the final one, go to
 /// the front of `to`'s
-fn slave_splice_init(ns: &mut NsTree, from: *const Mount, last: *const Mount, to: *const Mount) {
+fn slave_splice_init(ns: &mut NsTree, from: MntPtr, last: MntPtr, to: MntPtr) {
     let tf = links(ns, to).slave_first;
     if !tf.is_null() {
         links_mut(ns, tf).slave_pprev = Pprev::After(last);
@@ -291,7 +327,7 @@ fn slave_splice_init(ns: &mut NsTree, from: *const Mount, last: *const Mount, to
     let ff = links(ns, from).slave_first;
     links_mut(ns, to).slave_first = ff;
     links_mut(ns, ff).slave_pprev = Pprev::Head(to);
-    links_mut(ns, from).slave_first = null();
+    links_mut(ns, from).slave_first = MntPtr::NULL;
 }
 
 /// Set up `new`, a clone of `old`, for propagation as `flag` says
@@ -301,7 +337,9 @@ fn slave_splice_init(ns: &mut NsTree, from: *const Mount, last: *const Mount, to
 /// `old`'s master, nothing with CL_PRIVATE. `new` is fresh: no
 /// reference to it was shared.
 pub fn clone_links(ns: &mut NsTree, old: &Mount, new: &Mount, flag: u32) {
-    let (old, new) = (core::ptr::from_ref(old), core::ptr::from_ref(new));
+    // SAFETY: borrowed from the caller for the call, which the handles
+    // do not outlive (a link made of one is the links' to keep)
+    let (old, new) = unsafe { (MntPtr::new(ns, old), MntPtr::new(ns, new)) };
     let og = links(ns, old).group_id;
     links_mut(ns, new).group_id = if flag & (CL_SLAVE | CL_PRIVATE) != 0 {
         0
@@ -339,11 +377,15 @@ pub fn invent_group_ids(
     m: &MountRef,
     recurse: bool,
 ) -> Result<(), crate::fs::KernelError> {
-    let mut fresh: Vec<*const Mount> = Vec::new();
+    let mut fresh: Vec<MntPtr> = Vec::new();
     let mut err = Ok(());
-    let top = MountRef::as_ptr(m);
+    // SAFETY: borrowed from the caller for the call, which the handles
+    // do not outlive
+    let top = unsafe { MntPtr::new(ns, MountRef::as_ptr(m)) };
     for_each_mut(ns, m, |ns, t| {
-        let t = MountRef::as_ptr(t);
+        // SAFETY: of the caller's tree, each kept by its parent there
+        // under NAMESPACE_SEM
+        let t = unsafe { MntPtr::new(ns, MountRef::as_ptr(t)) };
         if err.is_err() || (!recurse && t != top) || links(ns, t).group_id != 0 {
             return;
         }
@@ -365,8 +407,8 @@ pub fn invent_group_ids(
 }
 
 /// Linux transfer_propagation: `mnt`'s slaves go to `to` (or are freed)
-fn transfer_propagation(ns: &mut NsTree, mnt: *const Mount, to: *const Mount) {
-    let mut last = null();
+fn transfer_propagation(ns: &mut NsTree, mnt: MntPtr, to: MntPtr) {
+    let mut last = MntPtr::NULL;
     let mut s = links(ns, mnt).slave_first;
     while !s.is_null() {
         let n = links(ns, s).slave_next;
@@ -386,13 +428,15 @@ fn transfer_propagation(ns: &mut NsTree, mnt: *const Mount, to: *const Mount) {
 /// Linux change_mnt_propagation; MS_SHARED needs a group id already
 /// (do_change_type's invent_group_ids)
 pub fn change_mnt_propagation(ns: &mut NsTree, mnt: &Mount, ty: Prop) {
-    let mnt = core::ptr::from_ref(mnt);
+    // SAFETY: borrowed from the caller for the call, which the handles
+    // do not outlive (a link made of one is the links' to keep)
+    let mnt = unsafe { MntPtr::new(ns, mnt) };
     let mut m = master(ns, mnt);
     if ty == Prop::Shared {
         set_mnt_shared(ns, mnt);
         return;
     }
-    if is_shared(ns, crate::fs::mount::pnode::mnt(ns, mnt)) {
+    if links(ns, mnt).group_id != 0 {
         if links(ns, mnt).share_next.is_null() {
             release_group_id(ns, mnt);
         } else {
@@ -409,13 +453,13 @@ pub fn change_mnt_propagation(ns: &mut NsTree, mnt: &Mount, ty: Prop) {
             slave_add_head(ns, mnt, m);
         }
     } else {
-        links_mut(ns, mnt).master = null();
+        links_mut(ns, mnt).master = MntPtr::NULL;
         self::mnt(ns, mnt).set_unbindable(ty == Prop::Unbindable);
     }
 }
 
 /// Linux __propagation_next
-fn __propagation_next(ns: &NsTree, m: *const Mount, origin: *const Mount) -> Option<*const Mount> {
+fn __propagation_next(ns: &NsTree, m: MntPtr, origin: MntPtr) -> Option<MntPtr> {
     let mut m = m;
     loop {
         let master = master(ns, m);
@@ -434,7 +478,7 @@ fn __propagation_next(ns: &NsTree, m: *const Mount, origin: *const Mount) -> Opt
 
 /// The next mount in the propagation tree from `origin`, `m` seen
 /// last (Linux propagation_next)
-fn propagation_next(ns: &NsTree, m: *const Mount, origin: *const Mount) -> Option<*const Mount> {
+fn propagation_next(ns: &NsTree, m: MntPtr, origin: MntPtr) -> Option<MntPtr> {
     let first = links(ns, m).slave_first;
     if !is_new(ns, m) && !first.is_null() {
         return Some(first);
@@ -444,7 +488,7 @@ fn propagation_next(ns: &NsTree, m: *const Mount, origin: *const Mount) -> Optio
 
 /// The first mount of the next peer group in the propagation tree
 /// from `origin`, depth first (Linux next_group)
-fn next_group(ns: &NsTree, m: *const Mount, origin: *const Mount) -> Option<*const Mount> {
+fn next_group(ns: &NsTree, m: MntPtr, origin: MntPtr) -> Option<MntPtr> {
     let og = links(ns, origin).group_id;
     let mut m = m;
     loop {
@@ -487,18 +531,13 @@ fn next_group(ns: &NsTree, m: *const Mount, origin: *const Mount) -> Option<*con
 
 /// Linux need_secondary: not one of this propagation's copies, and the
 /// mountpoint is inside what `m` shows
-fn need_secondary(ns: &NsTree, m: *const Mount, d: &DentryRef) -> bool {
+fn need_secondary(ns: &NsTree, m: MntPtr, d: &DentryRef) -> bool {
     !is_new(ns, m) && crate::fs::is_subdir(d, &mnt(ns, m).root)
 }
 
 /// Linux find_master: the copy the copies for `m`'s group are slaves
 /// of, from `last_copy` up the chain of copies toward `original`
-fn find_master(
-    ns: &NsTree,
-    m: *const Mount,
-    last_copy: *const Mount,
-    original: *const Mount,
-) -> *const Mount {
+fn find_master(ns: &NsTree, m: MntPtr, last_copy: MntPtr, original: MntPtr) -> MntPtr {
     let mut m = m;
     // Ascend until there's a copy for something with the same master
     let p = loop {
@@ -510,9 +549,7 @@ fn find_master(
     };
     let mut last_copy = last_copy;
     while !peers(ns, last_copy, original) {
-        let parent = mnt(ns, last_copy)
-            .parent_in(ns)
-            .map_or(null(), core::ptr::from_ref);
+        let parent = parent_of(ns, last_copy);
         if master(ns, parent) == p {
             if !peers(ns, parent, m) {
                 last_copy = master(ns, last_copy);
@@ -524,7 +561,7 @@ fn find_master(
     last_copy
 }
 
-fn set_mark(ns: &mut NsTree, m: *const Mount, on: bool) {
+fn set_mark(ns: &mut NsTree, m: MntPtr, on: bool) {
     if !m.is_null() {
         links_mut(ns, m).marked = on;
     }
@@ -547,8 +584,14 @@ pub(super) fn propagate_mnt(
     // SAFETY: the caller pins it, under NAMESPACE_SEM write
     let d = unsafe { dest_mp.dentry() };
     let d = &d;
-    let dest_p = MountRef::as_ptr(dest);
-    let src_p = MountRef::as_ptr(src);
+    // SAFETY: borrowed from the caller for the call, which the handles
+    // do not outlive (a link made of one is the links' to keep)
+    let (dest_p, src_p) = unsafe {
+        (
+            MntPtr::new(ns, MountRef::as_ptr(dest)),
+            MntPtr::new(ns, MountRef::as_ptr(src)),
+        )
+    };
     let dm = master(ns, dest_p);
     set_mark(ns, dm, true);
     let mut copy = src.clone();
@@ -576,7 +619,9 @@ pub(super) fn propagate_mnt(
             if need_secondary(ns, n, d) {
                 if ty & CL_SLAVE != 0 {
                     // First in this peer group
-                    let c = find_master(ns, n, MountRef::as_ptr(&copy), src_p);
+                    // SAFETY: `copy` is held here until `c` replaces it
+                    let last = unsafe { MntPtr::new(ns, MountRef::as_ptr(&copy)) };
+                    let c = find_master(ns, n, last, src_p);
                     copy = get(ns, c);
                 }
                 let this = copy_prop(ns, &copy, ty);
@@ -600,7 +645,7 @@ pub(super) fn propagate_mnt(
     for c in &list {
         let pm = c
             .parent_in(&*ns)
-            .map_or(null(), |p| master(ns, core::ptr::from_ref(p)));
+            .map_or(MntPtr::NULL, |p| p.prop.access(ns).master);
         set_mark(ns, pm, false);
     }
     set_mark(ns, dm, false);
@@ -614,7 +659,9 @@ pub(super) fn propagates(ns: &NsTree, dest: &MountRef, d: &DentryRef) -> bool {
     if !is_shared(ns, dest) {
         return false;
     }
-    let dest_p = MountRef::as_ptr(dest);
+    // SAFETY: borrowed from the caller for the call, which the handles
+    // do not outlive
+    let dest_p = unsafe { MntPtr::new(ns, MountRef::as_ptr(dest)) };
     let mut m = Some(dest_p);
     while let Some(mp) = m {
         let mut n = if mp == dest_p { next_peer(ns, mp) } else { mp };
@@ -645,43 +692,56 @@ fn copy_prop(ns: &mut NsTree, copy: &MountRef, ty: u32) -> MountRef {
 }
 
 /// The parent of the linked mount `m`, null for none
-fn parent_of(ns: &NsTree, m: *const Mount) -> *const Mount {
-    mnt(ns, m).parent_in(ns).map_or(null(), core::ptr::from_ref)
+fn parent_of(ns: &NsTree, m: MntPtr) -> MntPtr {
+    let p = mnt(ns, m).parent_in(ns).map_or(null(), core::ptr::from_ref);
+    // SAFETY: null, or what `m` hangs on: in the tree, or held by the
+    // mount on it, under NAMESPACE_SEM
+    unsafe { MntPtr::new(ns, p) }
 }
 
 /// The mount on `d` in `m` (Linux __lookup_mnt), null for none: a mount
 /// in the tree, which NAMESPACE_SEM keeps
-fn lookup_at(ns: &NsTree, m: *const Mount, d: *const Dentry) -> *const Mount {
+fn lookup_at(ns: &NsTree, m: MntPtr, d: *const Dentry) -> MntPtr {
     let g = crate::sync::rcu::read_lock();
     // SAFETY: `d` is a mountpoint of a mount in the tree, pinned by its
     // Mountpoint while NAMESPACE_SEM holds that mount there
     let d = unsafe { &*d };
-    super::__lookup_mnt(mnt(ns, m), d, &g).map_or(null(), core::ptr::from_ref)
+    let c = super::__lookup_mnt(mnt(ns, m), d, &g).map_or(null(), core::ptr::from_ref);
+    // SAFETY: null, or a mount in the hash: in the tree, under
+    // NAMESPACE_SEM
+    unsafe { MntPtr::new(ns, c) }
+}
+
+/// The mount on the root of `m`, null for none
+fn over_of(ns: &NsTree, m: MntPtr) -> MntPtr {
+    // SAFETY: null, or a submount of `m`: in the tree, under
+    // NAMESPACE_SEM
+    unsafe { MntPtr::new(ns, mnt(ns, m).overmount_in(ns)) }
 }
 
 /// Linux will_be_unmounted: MNT_UMOUNT set
-fn will_be_unmounted(ns: &NsTree, m: *const Mount) -> bool {
+fn will_be_unmounted(ns: &NsTree, m: MntPtr) -> bool {
     mnt(ns, m).flags() & MNT_UMOUNT != 0
 }
 
-fn is_candidate(ns: &NsTree, m: *const Mount) -> bool {
+fn is_candidate(ns: &NsTree, m: MntPtr) -> bool {
     links(ns, m).candidate
 }
 
-fn set_candidate(ns: &mut NsTree, m: *const Mount, on: bool) {
+fn set_candidate(ns: &mut NsTree, m: MntPtr, on: bool) {
     links_mut(ns, m).candidate = on;
 }
 
-fn is_marked(ns: &NsTree, m: *const Mount) -> bool {
+fn is_marked(ns: &NsTree, m: MntPtr) -> bool {
     links(ns, m).marked
 }
 
-fn locked(ns: &NsTree, m: *const Mount) -> bool {
+fn locked(ns: &NsTree, m: MntPtr) -> bool {
     mnt(ns, m).flags() & MNT_LOCKED != 0
 }
 
 /// A reference to the linked mount `m`, as an umount list entry
-fn entry(ns: &NsTree, m: *const Mount) -> Arc<Mount> {
+fn entry(ns: &NsTree, m: MntPtr) -> Arc<Mount> {
     get(ns, m).into_entry()
 }
 
@@ -695,11 +755,7 @@ fn put_entry(e: Arc<Mount>) {
 
 /// Linux skip_propagation_subtree: past everything that gets
 /// propagation from `m`
-fn skip_propagation_subtree(
-    ns: &NsTree,
-    m: *const Mount,
-    origin: *const Mount,
-) -> Option<*const Mount> {
+fn skip_propagation_subtree(ns: &NsTree, m: MntPtr, origin: MntPtr) -> Option<MntPtr> {
     let mut p = __propagation_next(ns, m, origin);
     while let Some(pp) = p {
         if !peers(ns, m, pp) {
@@ -711,7 +767,7 @@ fn skip_propagation_subtree(
 }
 
 /// `m` receives propagation from `parent` (Linux receives_from)
-fn receives_from(ns: &NsTree, m: *const Mount, parent: *const Mount) -> bool {
+fn receives_from(ns: &NsTree, m: MntPtr, parent: MntPtr) -> bool {
     if m == parent {
         return false;
     }
@@ -728,25 +784,28 @@ fn receives_from(ns: &NsTree, m: *const Mount, parent: *const Mount) -> bool {
 /// The next umount candidate below `m` in the chain of `victim` (Linux
 /// next_candidate): the mount at the victim's mountpoint in `m`, if `m`
 /// receives propagation from the victim's parent
-fn next_candidate(ns: &NsTree, m: *const Mount, victim: *const Mount) -> *const Mount {
+fn next_candidate(ns: &NsTree, m: MntPtr, victim: MntPtr) -> MntPtr {
     if !receives_from(ns, m, parent_of(ns, victim)) {
-        return null();
+        return MntPtr::NULL;
     }
     lookup_at(ns, m, mnt(ns, victim).mountpoint_in(ns))
 }
 
 /// `m` has a submount `f` accepts
-fn any_kid(ns: &NsTree, m: *const Mount, mut f: impl FnMut(*const Mount) -> bool) -> bool {
-    mnt(ns, m).kids_in(ns).any(|n| f(core::ptr::from_ref(n)))
+fn any_kid(ns: &NsTree, m: MntPtr, mut f: impl FnMut(MntPtr) -> bool) -> bool {
+    mnt(ns, m).kids_in(ns).any(|n| {
+        // SAFETY: in the tree, under NAMESPACE_SEM
+        f(unsafe { MntPtr::new(ns, n) })
+    })
 }
 
 /// Would propagate_umount take a mount of the chain of candidates
 /// from `c`, and has that mount references beyond its tree's (Linux
 /// chain_busy, for a synchronous umount of one `victim` with no
 /// submounts)
-fn chain_busy(ns: &NsTree, c: *const Mount, victim: *const Mount) -> bool {
+fn chain_busy(ns: &NsTree, c: MntPtr, victim: MntPtr) -> bool {
     // The deepest candidate with a submount outside the chain
-    let mut deepest = null();
+    let mut deepest = MntPtr::NULL;
     let mut m = c;
     while !m.is_null() {
         let next = next_candidate(ns, m, victim);
@@ -759,7 +818,7 @@ fn chain_busy(ns: &NsTree, c: *const Mount, victim: *const Mount) -> bool {
     m = c;
     while !m.is_null() {
         let next = next_candidate(ns, m, victim);
-        let over = mnt(ns, m).overmount_in(ns);
+        let over = over_of(ns, m);
         let mut goes = !any_kid(ns, m, |n| n != next && n != over && n != victim);
         if goes && !next.is_null() && next != over && above && m != deepest {
             goes = false;
@@ -784,7 +843,9 @@ pub(super) fn propagate_mount_busy(ns: &NsTree, _ml: &mut MntHash, m: &Mount, re
     if m.has_children(ns) || m.mnt_get_count() > refs {
         return true;
     }
-    let victim = core::ptr::from_ref(m);
+    // SAFETY: borrowed from the caller for the call, which the handles
+    // do not outlive
+    let victim = unsafe { MntPtr::new(ns, m) };
     let parent = parent_of(ns, victim);
     if parent.is_null() {
         return false;
@@ -811,7 +872,9 @@ pub(super) fn propagate_mount_busy(ns: &NsTree, _ml: &mut MntHash, m: &Mount, re
 /// Clear MNT_LOCKED on the copies an umount of `m` takes along (Linux
 /// propagate_mount_unlock), under MOUNT_LOCK write
 pub(super) fn propagate_mount_unlock(ns: &NsTree, ml: &mut MntHash, m: &Mount) {
-    let parent = parent_of(ns, core::ptr::from_ref(m));
+    // SAFETY: borrowed from the caller for the call, which the handles
+    // do not outlive
+    let parent = parent_of(ns, unsafe { MntPtr::new(ns, m) });
     if parent.is_null() {
         return;
     }
@@ -837,7 +900,7 @@ fn umount_one(ns: &mut NsTree, ml: &mut MntHash, e: Arc<Mount>, to_umount: &mut 
 /// reference handed back
 fn remove_from_candidate_list(
     ns: &mut NsTree,
-    m: *const Mount,
+    m: MntPtr,
     candidates: &mut UmountList,
 ) -> Option<Arc<Mount>> {
     let l = links_mut(ns, m);
@@ -851,7 +914,8 @@ fn remove_from_candidate_list(
 /// receiving propagation from its parent
 fn gather_candidates(ns: &mut NsTree, set: &UmountList, candidates: &mut UmountList) {
     for m in set.iter() {
-        let m = core::ptr::from_ref(m);
+        // SAFETY: a list entry is a reference, kept past the unlock
+        let m = unsafe { MntPtr::new(ns, m) };
         if is_candidate(ns, m) {
             continue;
         }
@@ -880,14 +944,16 @@ fn gather_candidates(ns: &mut NsTree, set: &UmountList, candidates: &mut UmountL
         }
     }
     for m in set.iter() {
-        set_candidate(ns, core::ptr::from_ref(m), false);
+        // SAFETY: a list entry is a reference, kept past the unlock
+        let m = unsafe { MntPtr::new(ns, m) };
+        set_candidate(ns, m, false);
     }
 }
 
 /// A submount of `m` stays: wherever `m`'s chain of descent has a mount
 /// not on its parent's root, the parent stays too (Linux
 /// trim_ancestors)
-fn trim_ancestors(ns: &mut NsTree, m: *const Mount) {
+fn trim_ancestors(ns: &mut NsTree, m: MntPtr) {
     let mut m = m;
     let mut p = parent_of(ns, m);
     while !p.is_null() && is_candidate(ns, p) {
@@ -896,7 +962,7 @@ fn trim_ancestors(ns: &mut NsTree, m: *const Mount) {
             return;
         }
         set_mark(ns, m, true);
-        if m != mnt(ns, p).overmount_in(ns) {
+        if m != over_of(ns, p) {
             set_candidate(ns, p, false);
         }
         m = p;
@@ -910,7 +976,7 @@ fn trim_ancestors(ns: &mut NsTree, m: *const Mount) {
 fn trim_one(
     ns: &mut NsTree,
     ml: &mut MntHash,
-    m: *const Mount,
+    m: MntPtr,
     candidates: &mut UmountList,
     to_umount: &mut UmountList,
 ) {
@@ -921,10 +987,11 @@ fn trim_one(
         }
         return;
     }
-    let over = mnt(ns, m).overmount_in(ns);
+    let over = over_of(ns, m);
     let (mut found, mut remove_this) = (false, false);
     for n in mnt(ns, m).kids_in(ns) {
-        let n = core::ptr::from_ref(n);
+        // SAFETY: in the tree, under NAMESPACE_SEM
+        let n = unsafe { MntPtr::new(ns, n) };
         if !is_candidate(ns, n) {
             found = true;
             if n != over {
@@ -954,7 +1021,7 @@ fn trim_one(
 fn handle_locked(
     ns: &mut NsTree,
     ml: &mut MntHash,
-    m: *const Mount,
+    m: MntPtr,
     candidates: &mut UmountList,
     to_umount: &mut UmountList,
 ) {
@@ -997,7 +1064,7 @@ fn handle_locked(
 /// covered by the one above: it slides to where the bottom of the stack
 /// hangs (Linux reparent); for the moment two mounts share that place,
 /// until umount_tree takes the stack off. Under MOUNT_LOCK write.
-fn reparent(ns: &mut NsTree, ml: &mut MntHash, m: *const Mount) {
+fn reparent(ns: &mut NsTree, ml: &mut MntHash, m: MntPtr) {
     let mut p = m;
     let mp = loop {
         let mp = mnt(ns, p)
@@ -1027,24 +1094,30 @@ pub(super) fn propagate_umount(ns: &mut NsTree, ml: &mut MntHash, set: &mut Umou
     let mut candidates = UmountList::new();
     gather_candidates(ns, set, &mut candidates);
     // Reduce the set until it's non-shifting
-    let mut cur = candidates.first().map(core::ptr::from_ref);
+    let at = |ns: &NsTree, m: Option<&Mount>| {
+        // SAFETY: an entry of `candidates` is in the tree
+        // (`gather_candidates`), one of `to_umount` a reference kept
+        // past the unlock; neither is freed under NAMESPACE_SEM
+        m.map(|m| unsafe { MntPtr::new(ns, m) })
+    };
+    let mut cur = at(ns, candidates.first());
     while let Some(c) = cur {
-        let next = candidates.next_ref(mnt(ns, c)).map(core::ptr::from_ref);
+        let next = at(ns, candidates.next_ref(mnt(ns, c)));
         trim_one(ns, ml, c, &mut candidates, &mut to_umount);
         cur = next;
     }
     // ... and non-revealing
-    while let Some(m) = candidates.first().map(core::ptr::from_ref) {
+    while let Some(m) = at(ns, candidates.first()) {
         handle_locked(ns, ml, m, &mut candidates, &mut to_umount);
     }
     // A surviving overmount of one that goes slides down
-    let mut cur = to_umount.first().map(core::ptr::from_ref);
+    let mut cur = at(ns, to_umount.first());
     while let Some(m) = cur {
-        let over = mnt(ns, m).overmount_in(ns);
+        let over = over_of(ns, m);
         if !over.is_null() && !will_be_unmounted(ns, over) {
             reparent(ns, ml, over);
         }
-        cur = to_umount.next_ref(mnt(ns, m)).map(core::ptr::from_ref);
+        cur = at(ns, to_umount.next_ref(mnt(ns, m)));
     }
     while let Some(e) = to_umount.pop_front() {
         set.push_back(e);
@@ -1054,7 +1127,7 @@ pub(super) fn propagate_umount(ns: &mut NsTree, ml: &mut MntHash, set: &mut Umou
 /// Linux trace_transfers: `m` and the peers or masters it would hand
 /// its slaves to that also go leave propagation, marked; the mount the
 /// slaves end up with
-fn trace_transfers(ns: &mut NsTree, m: *const Mount) -> *const Mount {
+fn trace_transfers(ns: &mut NsTree, m: MntPtr) -> MntPtr {
     let mut m = m;
     loop {
         let mut next = next_peer(ns, m);
@@ -1083,7 +1156,7 @@ fn trace_transfers(ns: &mut NsTree, m: *const Mount) -> *const Mount {
 
 /// Linux set_destinations: every mount on `m`'s master chain up to
 /// `master` hands its slaves to `master`
-fn set_destinations(ns: &mut NsTree, m: *const Mount, to: *const Mount) {
+fn set_destinations(ns: &mut NsTree, m: MntPtr, to: MntPtr) {
     let mut m = m;
     loop {
         let next = master(ns, m);
@@ -1099,30 +1172,27 @@ fn set_destinations(ns: &mut NsTree, m: *const Mount, to: *const Mount) {
 /// nearest peer or master that stays (Linux bulk_make_private)
 pub(super) fn bulk_make_private(ns: &mut NsTree, set: &UmountList) {
     for m in set.iter() {
-        let m = core::ptr::from_ref(m);
+        // SAFETY: a list entry is a reference, kept past the unlock
+        let m = unsafe { MntPtr::new(ns, m) };
         if !is_marked(ns, m) {
             let to = trace_transfers(ns, m);
             set_destinations(ns, m, to);
         }
     }
     for m in set.iter() {
-        let m = core::ptr::from_ref(m);
+        // SAFETY: a list entry is a reference, kept past the unlock
+        let m = unsafe { MntPtr::new(ns, m) };
         let to = master(ns, m);
         transfer_propagation(ns, m, to);
         let l = links_mut(ns, m);
-        l.master = null();
+        l.master = MntPtr::NULL;
         l.marked = false;
     }
 }
 
 /// A peer of `mnt` in namespace `ns_id` that the reader's `root`
 /// reaches (Linux get_peer_under_root)
-fn get_peer_under_root(
-    ns: &NsTree,
-    mnt: *const Mount,
-    ns_id: u64,
-    root: &Path,
-) -> Option<*const Mount> {
+fn get_peer_under_root(ns: &NsTree, mnt: MntPtr, ns_id: u64, root: &Path) -> Option<MntPtr> {
     let mut m = mnt;
     loop {
         // The namespace first, it is cheap
@@ -1141,7 +1211,7 @@ fn get_peer_under_root(
 /// The id of the closest dominating peer group with a member under
 /// `root` (Linux get_dominating_id), 0 if none
 fn get_dominating_id(ns: &NsTree, mnt: &Mount, root: &Path) -> u32 {
-    let mut m = master(ns, mnt);
+    let mut m = mnt.prop.access(ns).master;
     while !m.is_null() {
         if let Some(d) = get_peer_under_root(ns, m, mnt.ns(), root) {
             return links(ns, d).group_id;
@@ -1224,8 +1294,9 @@ pub fn propagation_would_overmount(
     if !crate::fs::dentry::DentryRef::ptr_eq(&to.root, mp) {
         return false;
     }
-    let from_ptr = core::ptr::from_ref(from);
-    let mut cur = core::ptr::from_ref(to);
+    // SAFETY: borrowed from the caller for the call, which the handles
+    // do not outlive
+    let (from_ptr, mut cur) = unsafe { (MntPtr::new(ns, from), MntPtr::new(ns, to)) };
     while !cur.is_null() {
         if peers(ns, from_ptr, cur) {
             return true;
@@ -1245,8 +1316,9 @@ pub fn set_group(ns: &mut NsTree, from: &Mount, to: &Mount) -> Result<(), crate:
     if from.is_unbindable() || to.is_unbindable() {
         return Err(crate::fs::KernelError::InvalidArgument);
     }
-    let from_ptr = core::ptr::from_ref(from);
-    let to_ptr = core::ptr::from_ref(to);
+    // SAFETY: borrowed from the caller for the call, which the handles
+    // do not outlive (a link made of one is the links' to keep)
+    let (from_ptr, to_ptr) = unsafe { (MntPtr::new(ns, from), MntPtr::new(ns, to)) };
     // Linux do_set_group: `to` must not already be shared, slave, or unbindable.
     let to_links = links(ns, to_ptr);
     if to_links.group_id != 0 || !to_links.master.is_null() {
@@ -1291,11 +1363,14 @@ mod tests {
     fn peers_and_slaves() {
         let mut ns = namespace_lock();
         let (a, b, s) = (test_mnt(), test_mnt(), test_mnt());
-        let (pa, pb, ps) = (
-            MountRef::as_ptr(&a),
-            MountRef::as_ptr(&b),
-            MountRef::as_ptr(&s),
-        );
+        // SAFETY: held until the test returns
+        let (pa, pb, ps) = unsafe {
+            (
+                MntPtr::new(&ns, MountRef::as_ptr(&a)),
+                MntPtr::new(&ns, MountRef::as_ptr(&b)),
+                MntPtr::new(&ns, MountRef::as_ptr(&s)),
+            )
+        };
         alloc_group_id(&mut ns, pa).unwrap();
         links_mut(&mut ns, pb).group_id = links(&ns, pa).group_id;
         share_add(&mut ns, pb, pa);
@@ -1312,7 +1387,7 @@ mod tests {
         assert_eq!(master(&ns, ps), pb);
         assert_eq!(links(&ns, pb).slave_first, ps);
         change_mnt_propagation(&mut ns, &b, Prop::Private);
-        assert_eq!(master(&ns, ps), null());
+        assert_eq!(master(&ns, ps), MntPtr::NULL);
         assert!(links(&ns, pb).slave_first.is_null());
         assert!(!links(&ns, pa).linked() && !links(&ns, pb).linked());
         assert!(!links(&ns, ps).linked());
@@ -1324,7 +1399,13 @@ mod tests {
     fn make_slave() {
         let mut ns = namespace_lock();
         let (a, b) = (test_mnt(), test_mnt());
-        let (pa, pb) = (MountRef::as_ptr(&a), MountRef::as_ptr(&b));
+        // SAFETY: held until the test returns
+        let (pa, pb) = unsafe {
+            (
+                MntPtr::new(&ns, MountRef::as_ptr(&a)),
+                MntPtr::new(&ns, MountRef::as_ptr(&b)),
+            )
+        };
         alloc_group_id(&mut ns, pa).unwrap();
         clone_links(&mut ns, &a, &b, 0);
         assert!(peers(&ns, pa, pb));

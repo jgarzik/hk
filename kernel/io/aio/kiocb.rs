@@ -15,7 +15,7 @@
 //! else through the context's `reap` list (Linux bio_dirty_work and
 //! delayed_fput doing the thread work of an interrupt-time end).
 
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 use super::abi::IoEvent;
@@ -26,7 +26,7 @@ use crate::fs::FileRef;
 use crate::io::eventfd::Eventfd;
 use crate::mm::vma::gup::{PageSeg, PinnedPages};
 use crate::util::error::KernelError;
-use crate::util::kalloc::try_arc_cyclic;
+use crate::util::kalloc::try_arc;
 use crate::util::list::Link;
 
 /// What the request does
@@ -86,18 +86,16 @@ crate::adapter!(pub ActiveAdapter, Kiocb, active);
 
 impl Kiocb {
     /// A request of `b` doing `op`, alive on its context (which gave it
-    /// an event slot); ENOMEM
+    /// an event slot); EAGAIN without memory for it (Linux aio_get_req:
+    /// io_submit_one answers a failed allocation with -EAGAIN)
     pub fn new(b: Base, op: Op) -> Result<Arc<Self>, KernelError> {
-        Self::new_with(b, |_| op)
-    }
-
-    /// As `new`, its operation made knowing where it will live
-    pub fn new_with(b: Base, op: impl FnOnce(&Weak<Self>) -> Op) -> Result<Arc<Self>, KernelError> {
-        let ctx = b.ctx.clone();
-        let k = try_arc_cyclic(|me| Self {
+        // Counted before it is made: one that cannot be allocated is
+        // dropped, and its `Live` gives the count back
+        b.ctx.req_get();
+        try_arc(Self {
             reap: Link::new(),
             active: Link::new(),
-            op: op(me),
+            op,
             file: b.file,
             eventfd: b.eventfd,
             data: b.data,
@@ -105,9 +103,8 @@ impl Kiocb {
             res: AtomicI64::new(0),
             refs: AtomicU32::new(2),
             ctx: Live(b.ctx),
-        })?;
-        ctx.req_get();
-        Ok(k)
+        })
+        .map_err(|_| KernelError::WouldBlock)
     }
 
     /// Release it unissued, with no event (Linux iocb_destroy after an

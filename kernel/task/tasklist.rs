@@ -6,6 +6,7 @@
 use super::current::INIT_TASK;
 use crate::sync::SpinRwLock;
 use crate::task::{Cred, Pid, Task, TaskInner, Tid};
+use crate::util::error::KernelResult;
 use ::core::sync::atomic::Ordering;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -45,15 +46,22 @@ pub fn for_each_task_rcu<'a>(
     TASKS.iter(g)
 }
 
+/// Task `t` is alone in its thread group (Linux thread_group_empty)
+pub fn thread_group_empty(t: &Task) -> bool {
+    TASKLIST.read().threads(t.pid).nth(1).is_none()
+}
+
 crate::adapter!(TasksAdapter, Task, tasks_link);
 crate::hadapter!(pub PgrpLink, Task, pgrp_link);
 crate::hadapter!(pub SessionLink, Task, session_link);
 
-/// A new reference to a task that lives in an `Arc` (every task but the
-/// boot task does: the table and run queues hold `TaskRef`s); one
-/// reached under RCU through a pid or a parent link still has the
-/// list's reference, dropped a grace period after it is unlisted
-/// (Linux get_task_struct under rcu_read_lock)
+/// A new reference to a task that lives in an `Arc`: every task but the
+/// boot task does. A `Task` is made only by `Task::alloc`, which
+/// returns it in its `Arc`, and by `Task::boot`, private to the task
+/// code, for the static `INIT_TASK`; it is neither `Clone` nor moved
+/// out of its `Arc`. One reached under RCU through a pid or a parent
+/// link still has the list's reference, dropped a grace period after
+/// it is unlisted (Linux get_task_struct under rcu_read_lock)
 pub fn task_ref(t: &Task) -> TaskRef {
     let p = core::ptr::from_ref::<Task>(t);
     // The static boot task is in no Arc: one pointer compare keeps this
@@ -62,7 +70,8 @@ pub fn task_ref(t: &Task) -> TaskRef {
         !core::ptr::eq(p, &raw const INIT_TASK),
         "task_ref of the boot task"
     );
-    // SAFETY: `t` is the data of a live `Arc<Task>` (see above)
+    // SAFETY: `t` is the data of a live `Arc<Task>` (how a `Task` is
+    // made: see above)
     unsafe {
         Arc::increment_strong_count(p);
         Arc::from_raw(p)
@@ -294,51 +303,14 @@ impl GlobalTaskTable {
         self.lookup(tid).map(task_ref)
     }
 
-    /// What `f` picks of each thread of process `pid`, gathered with no
-    /// allocation under TASKLIST: the vector is sized under one read
-    /// hold and filled under another, again if the group grew between
-    pub fn collect_threads<T>(
-        pid: Pid,
-        f: impl Fn(&GlobalTaskTable, &TaskView<'_>) -> Option<T>,
-    ) -> Vec<T> {
-        Self::collect(
-            |table, visit| {
-                for t in table.threads(pid) {
-                    if !visit(&t) {
-                        break;
-                    }
-                }
-            },
-            f,
-        )
-    }
-
-    /// What `f` picks of each thread of every process of group `pg`,
-    /// gathered as `collect_threads` does
-    pub fn collect_pgrp_threads<T>(
-        pg: &crate::task::pid::Pid,
-        f: impl Fn(&GlobalTaskTable, &TaskView<'_>) -> Option<T>,
-    ) -> Vec<T> {
-        Self::collect(
-            |table, visit| {
-                for t in table.pgrp_threads(pg) {
-                    if !visit(&t) {
-                        break;
-                    }
-                }
-            },
-            f,
-        )
-    }
-
     /// What `f` picks of each thread of task `t`'s process, gathered as
-    /// `collect_threads` does, nothing once `t` is no longer listed (its
-    /// group is found from `t` under each read hold, never by a number
-    /// taken earlier)
+    /// [`Self::collect_tasks`] does, nothing once `t` is no longer
+    /// listed (its group is found from `t` under each read hold, never
+    /// by a number taken earlier); ENOMEM
     pub fn collect_group<T>(
         t: &Task,
         f: impl Fn(&GlobalTaskTable, &TaskView<'_>) -> Option<T>,
-    ) -> Vec<T> {
+    ) -> KernelResult<Vec<T>> {
         Self::collect(
             |table, visit| {
                 if table.view(t).is_none() {
@@ -354,8 +326,12 @@ impl GlobalTaskTable {
         )
     }
 
-    /// What `f` picks of every task, gathered as `collect_threads` does
-    pub fn collect_tasks<T>(f: impl Fn(&GlobalTaskTable, &TaskView<'_>) -> Option<T>) -> Vec<T> {
+    /// What `f` picks of every task, for a caller that must sleep or
+    /// allocate per task and so cannot walk the list in place (one that
+    /// can, walks: [`Self::iter`], [`for_each_task_rcu`]); ENOMEM
+    pub fn collect_tasks<T>(
+        f: impl Fn(&GlobalTaskTable, &TaskView<'_>) -> Option<T>,
+    ) -> KernelResult<Vec<T>> {
         Self::collect(
             |table, visit| {
                 for t in table.iter() {
@@ -369,19 +345,22 @@ impl GlobalTaskTable {
     }
 
     /// What `f` picks of the tasks `walk` visits (until a visit returns
-    /// false), with no allocation under TASKLIST: sized under one read
-    /// hold, filled under another, again if the set grew between
+    /// false), with no allocation under TASKLIST: counted under one
+    /// read hold, room made with no lock held (ENOMEM: the count is
+    /// userspace's to choose), filled under another, again with twice
+    /// the room if the set grew between
     fn collect<T>(
         walk: impl Fn(&GlobalTaskTable, &mut dyn FnMut(&TaskView<'_>) -> bool),
         f: impl Fn(&GlobalTaskTable, &TaskView<'_>) -> Option<T>,
-    ) -> Vec<T> {
+    ) -> KernelResult<Vec<T>> {
         let mut cap = 1;
         walk(&TASKLIST.read(), &mut |_| {
             cap += 1;
             true
         });
         loop {
-            let mut v = Vec::with_capacity(cap);
+            let mut v = Vec::new();
+            crate::util::kmem::try_reserve(&mut v, cap)?;
             let mut full = false;
             {
                 let table = TASKLIST.read();
@@ -397,9 +376,9 @@ impl GlobalTaskTable {
                 });
             }
             if !full {
-                return v;
+                return Ok(v);
             }
-            cap *= 2;
+            cap = cap.saturating_mul(2);
         }
     }
 
@@ -817,11 +796,6 @@ impl GlobalTaskTable {
     /// Number of tasks, zombies included
     pub fn len(&self) -> usize {
         TASKS.count()
-    }
-
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        TASKS.is_empty()
     }
 }
 

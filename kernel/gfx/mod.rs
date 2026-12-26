@@ -49,7 +49,6 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 use ::core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use alloc::format;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -128,31 +127,14 @@ pub trait GfxDriver: Send + Sync {
     /// Get CRTC info by ID (a snapshot)
     fn get_crtc(&self, id: u32) -> Result<mode::GfxCrtc, GfxError>;
 
-    /// Set CRTC mode and framebuffer
-    #[allow(clippy::too_many_arguments)]
-    fn set_crtc(
-        &self,
-        file_id: u64,
-        crtc_id: u32,
-        fb_id: u32,
-        x: u32,
-        y: u32,
-        connectors: &[u32],
-        mode: Option<&mode::GfxModeInfo>,
-    ) -> Result<(), GfxError>;
+    /// Set CRTC mode and framebuffer, the framebuffer one of `file_id`'s
+    /// (Linux drm_mode_setcrtc -> drm_mode_set_config_internal)
+    fn set_crtc(&self, file_id: u64, set: &mode::GfxModeSet<'_>) -> Result<(), GfxError>;
 
-    /// Add a framebuffer owned by `file_id`
-    #[allow(clippy::too_many_arguments)]
-    fn add_fb(
-        &self,
-        file_id: u64,
-        width: u32,
-        height: u32,
-        pitch: u32,
-        bpp: u32,
-        depth: u32,
-        handle: u32,
-    ) -> Result<u32, GfxError>;
+    /// Add a framebuffer owned by `file_id` over the dumb buffer
+    /// `cmd.handle` (Linux drm_mode_addfb); `cmd.fb_id` is not read: the
+    /// new id is returned
+    fn add_fb(&self, file_id: u64, cmd: &ioctl::GfxModeFbCmd) -> Result<u32, GfxError>;
 
     /// Remove a framebuffer owned by `file_id`
     fn rm_fb(&self, file_id: u64, fb_id: u32) -> Result<(), GfxError>;
@@ -238,9 +220,6 @@ pub struct GfxCharDevice {
     driver: Arc<dyn GfxDriver>,
     /// Device minor number
     minor: u32,
-    /// Device name (e.g., "card0")
-    #[expect(dead_code, reason = "returned by CharDevice::name")]
-    name: String,
     /// Active open file count shared with [`GfxOpenFile`] so `lastclose()` fires
     /// only when the last fd opened on THIS card instance closes.
     open_count: Arc<AtomicUsize>,
@@ -255,7 +234,6 @@ impl GfxCharDevice {
         Ok(Self {
             driver,
             minor,
-            name: format!("card{}", minor),
             open_count,
             sysfs_dev: crate::sync::Mutex::new(None),
         })
@@ -269,10 +247,6 @@ impl GfxCharDevice {
 }
 
 impl CharDevice for GfxCharDevice {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
     fn open(&self, file: &File) -> Result<(), KernelError> {
         let file_id = NEXT_DRM_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let handle = try_arc(GfxOpenFile {
@@ -373,7 +347,7 @@ pub fn register_gfx_device(driver: Arc<dyn GfxDriver>) -> Result<u32, GfxError> 
         .ok_or(GfxError::NoMemory)?;
 
     let chardev = try_arc(GfxCharDevice::new(driver, minor)?).map_err(|_| GfxError::NoMemory)?;
-    let dev_id = DevId::new(GFX_MAJOR, minor as u16);
+    let dev_id = DevId::new(GFX_MAJOR, minor);
 
     devs.try_reserve(1).map_err(|_| GfxError::NoMemory)?;
     // Register with character device subsystem
@@ -410,7 +384,7 @@ pub fn unregister_gfx_device(minor: u32) {
         let devs = GFX_DEVICES.read();
         devs.iter().find(|d| d.minor == minor).cloned()
     };
-    let dev_id = DevId::new(GFX_MAJOR, minor as u16);
+    let dev_id = DevId::new(GFX_MAJOR, minor);
     crate::fs::chardev::unregister_chardev(dev_id);
     if let Some(ch) = target {
         let sys_dev = ch.sysfs_dev.lock().take();
@@ -468,9 +442,7 @@ pub fn init() {
     crate::printkln!("gfx: subsystem initialized");
 }
 
-// ============================================================================
-// Framebuffer Types (from graphics module)
-// ============================================================================
+// Framebuffer Types
 
 /// Pixel format enumeration
 ///

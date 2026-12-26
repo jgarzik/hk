@@ -17,18 +17,14 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::sync::IrqSpinlock;
 use crate::util::error::KernelError;
 
-// =============================================================================
 // Map Type Constants (Linux ABI)
-// =============================================================================
 
 /// Hash table map
 pub const BPF_MAP_TYPE_HASH: u32 = 1;
 /// Array map (indexed by u32)
 pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
 
-// =============================================================================
 // Map Update Flags (Linux ABI)
-// =============================================================================
 
 /// Create new element or update existing
 #[cfg(test)]
@@ -52,9 +48,7 @@ fn update_flags_ok(flags: u64) -> Result<(), KernelError> {
     Ok(())
 }
 
-// =============================================================================
 // Map Limits
-// =============================================================================
 
 /// Maximum key size in bytes
 pub const BPF_MAX_KEY_SIZE: u32 = 256;
@@ -63,9 +57,7 @@ pub const BPF_MAX_VALUE_SIZE: u32 = 65536;
 /// Maximum number of entries
 pub const BPF_MAX_ENTRIES: u32 = 1 << 20; // 1M entries
 
-// =============================================================================
 // Map Operations Trait
-// =============================================================================
 
 /// Atomic read-modify-write operation on a 4- or 8-byte aligned map value field.
 #[derive(Clone, Copy, Debug)]
@@ -160,9 +152,7 @@ pub trait BpfMapOps: Send + Sync {
     fn max_entries(&self) -> u32;
 }
 
-// =============================================================================
 // Map Memory Charging (Linux bpf_map_charge_memlock / cumulative budget)
-// =============================================================================
 
 /// Total preallocated bytes currently charged across all live BPF maps.
 static BPF_MAP_MEM_USED: AtomicU64 = AtomicU64::new(0);
@@ -257,14 +247,10 @@ impl Drop for MapCharge {
     }
 }
 
-// =============================================================================
 // BPF Hash Map
-// =============================================================================
 
-/// Hash map implementation using BTreeMap
-///
-/// Keys and values are stored as byte vectors. BTreeMap is used instead
-/// of HashMap because HashMap isn't available in alloc.
+/// Hash map (Linux BPF_MAP_TYPE_HASH, kernel/bpf/hashtab.c): a
+/// preallocated chained table of byte-string keys and values
 pub struct BpfHashMap {
     /// The table, every element preallocated at create (Linux htab
     /// prealloc_init): an update takes one from the free list and copies
@@ -475,13 +461,13 @@ impl BpfMapOps for BpfHashMap {
         let h = t.key_hash(key);
         // Linux htab check_flags
         if let Some(e) = self.find(&t, key, h) {
-            if flags & !BPF_F_LOCK == BPF_NOEXIST {
+            if flags == BPF_NOEXIST {
                 return Err(KernelError::AlreadyExists);
             }
             self.value_of(&mut t, e).copy_from_slice(value);
             return Ok(());
         }
-        if flags & !BPF_F_LOCK == BPF_EXIST {
+        if flags == BPF_EXIST {
             return Err(KernelError::NotFound);
         }
         // Full (Linux htab: E2BIG): the free list is empty
@@ -587,9 +573,7 @@ impl BpfMapOps for BpfHashMap {
     }
 }
 
-// =============================================================================
 // BPF Array Map
-// =============================================================================
 
 /// Array map implementation
 ///
@@ -757,9 +741,7 @@ impl BpfMapOps for BpfArrayMap {
     }
 }
 
-// =============================================================================
 // BPF Map Container
-// =============================================================================
 
 /// Global map ID counter
 static NEXT_MAP_ID: AtomicU32 = AtomicU32::new(1);

@@ -23,9 +23,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi::*;
 use super::{DropCtx, copy_str_out, device_arc_borrow, errno_to_err, set_err, str_from_raw};
 
-// ============================================================================
-// 3. Device model & sysfs (`base/`, `fs/kernfs`)
-// ============================================================================
+// Device model & sysfs (`base/`, `fs/kernfs`)
 
 /// Borrow an `&Arc<BusType>` from a `*const HkBus` without altering its refcount.
 ///
@@ -583,7 +581,8 @@ pub unsafe extern "C" fn hk_device_create(
     err_out: *mut i32,
 ) -> *mut HkDevice {
     if args.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
@@ -600,7 +599,8 @@ pub unsafe extern "C" fn hk_device_create(
     let name = match unsafe { str_from_raw(a.name, a.name_len) } {
         Ok(s) => String::from(s),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -611,7 +611,8 @@ pub unsafe extern "C" fn hk_device_create(
         match unsafe { str_from_raw(a.devtype, a.devtype_len) } {
             Ok(s) => Some(String::from(s)),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
@@ -627,7 +628,8 @@ pub unsafe extern "C" fn hk_device_create(
         })) {
             Ok(d) => Some(d as Arc<dyn Any + Send + Sync>),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
@@ -641,7 +643,8 @@ pub unsafe extern "C" fn hk_device_create(
         match try_box(move |dev: &Device| call_devnode(f, ctx_owned.as_ptr(), dev)) {
             Ok(b) => Some(b as Box<dyn Fn(&Device) -> Option<DevNode> + Send + Sync>),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
@@ -661,7 +664,8 @@ pub unsafe extern "C" fn hk_device_create(
         }) {
             Ok(b) => Some(b as Box<dyn FnOnce(&Arc<Device>) -> Result<(), KernelError>>),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
@@ -687,7 +691,16 @@ pub unsafe extern "C" fn hk_device_create(
         // SAFETY: `a.class`, when non-null, is a live `Arc<Class>` pointer.
         Some(Arc::clone(&*unsafe { class_arc_borrow(a.class) }))
     };
-    let devt = a.has_devt.then(|| DevId::new(a.major, a.minor));
+    let devt = if a.has_devt {
+        let Some(d) = DevId::try_new(a.major, u32::from(a.minor)) else {
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, KernelError::InvalidArgument) };
+            return core::ptr::null_mut();
+        };
+        Some(d)
+    } else {
+        None
+    };
 
     let info = DeviceInfo {
         name,
@@ -709,7 +722,8 @@ pub unsafe extern "C" fn hk_device_create(
     match device_create(info) {
         Ok(dev) => Arc::into_raw(dev).cast_mut().cast::<HkDevice>(),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }

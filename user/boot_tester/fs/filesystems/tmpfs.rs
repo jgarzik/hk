@@ -34,6 +34,16 @@
 //!   devtmpfs_init); another mount shows the same superblock; a bad
 //!   option is EINVAL, size= is parsed and dropped (Linux 6.15+; up to
 //!   6.14 reconfigure_single applied it to /dev too)
+//! - TMPFS_DIR_NLINK: a directory has two links and one more for each
+//!   subdirectory (Linux shmem_mkdir, shmem_rmdir, shmem_rename2,
+//!   simple_offset_rename_exchange): mkdir and rmdir count in the
+//!   parent, a directory renamed to another parent moves its count,
+//!   one that replaces an empty directory takes its place, an exchange
+//!   of a directory and a file across parents moves it; a removed
+//!   directory still open has none
+//! - MKNOD_RDEV: a device node keeps the 12 major and 20 minor bits of
+//!   mknod's dev (Linux new_decode_dev) in st_rdev and statx; the bits
+//!   above 32 are not part of it (mknod takes an unsigned int)
 
 use crate::exec::busybox::contains;
 use crate::harness::T;
@@ -44,8 +54,8 @@ use core::ffi::CStr;
 use hk_syscall::Space;
 use hk_syscall::{
     LinuxStatFs, O_CREAT, O_RDWR, O_WRONLY, Stat, sys_close, sys_fallocate, sys_ftruncate,
-    sys_link, sys_mkdir, sys_mount, sys_open, sys_pread64, sys_rmdir, sys_stat, sys_statfs,
-    sys_umount2, sys_unlink, sys_write,
+    sys_link, sys_mkdir, sys_mount, sys_open, sys_pread64, sys_rename, sys_rmdir, sys_stat,
+    sys_statfs, sys_umount2, sys_unlink, sys_write,
 };
 
 const TMPFS_MAGIC: i64 = 0x0102_1994;
@@ -66,6 +76,8 @@ pub fn run_tests() {
     tmpfile();
     madv_remove();
     falloc();
+    dir_nlink();
+    mknod_rdev();
     sys_rmdir(MP);
 }
 
@@ -500,6 +512,142 @@ fn falloc() {
     );
     sys_close(fd as u64);
     sys_unlink(c"/tmp/tmpfs_lim/f");
+    t.eq(b"umount", sys_umount2(MP, 0), 0);
+    t.done();
+}
+
+/// st_nlink of `p` (-1 if it cannot be read)
+fn nlink(p: &CStr) -> i64 {
+    let mut s = Stat::default();
+    if sys_stat(p, &mut s) != 0 {
+        return -1;
+    }
+    s.nlink() as i64
+}
+
+fn dir_nlink() {
+    const RENAME_EXCHANGE: u32 = 2;
+    let mut t = T::new(b"TMPFS_DIR_NLINK");
+    if !t.eq(b"mount", mount(c"size=64k"), 0) {
+        return t.done();
+    }
+    let (a, b) = (c"/tmp/tmpfs_lim/a", c"/tmp/tmpfs_lim/b");
+    t.eq(b"root", nlink(MP), 2);
+    t.eq(b"mkdir a", sys_mkdir(a, 0o755), 0);
+    t.eq(b"a new", nlink(a), 2);
+    t.eq(b"root +a", nlink(MP), 3);
+    t.eq(b"mkdir b", sys_mkdir(b, 0o755), 0);
+    t.eq(b"root +b", nlink(MP), 4);
+    // A file is no link of its directory
+    t.eq(b"touch", touch(c"/tmp/tmpfs_lim/a/f"), 0);
+    t.eq(b"a +file", nlink(a), 2);
+    t.eq(b"mkdir a/s", sys_mkdir(c"/tmp/tmpfs_lim/a/s", 0o755), 0);
+    t.eq(b"a +s", nlink(a), 3);
+
+    // To another parent: the count moves
+    let mv = sys_rename(c"/tmp/tmpfs_lim/a/s", c"/tmp/tmpfs_lim/b/s");
+    t.eq(b"rename a/s b/s", mv, 0);
+    t.eq(b"a -s", nlink(a), 2);
+    t.eq(b"b +s", nlink(b), 3);
+    t.eq(b"s moved", nlink(c"/tmp/tmpfs_lim/b/s"), 2);
+
+    // Onto an empty directory of another parent: the old parent loses
+    // one, the new one keeps the replaced directory's
+    t.eq(b"mkdir a/x", sys_mkdir(c"/tmp/tmpfs_lim/a/x", 0o755), 0);
+    t.eq(b"a +x", nlink(a), 3);
+    let fd = sys_open(c"/tmp/tmpfs_lim/a/x", hk_syscall::O_DIRECTORY, 0);
+    let mv = sys_rename(c"/tmp/tmpfs_lim/b/s", c"/tmp/tmpfs_lim/a/x");
+    t.eq(b"rename b/s a/x", mv, 0);
+    t.eq(b"b -s", nlink(b), 2);
+    t.eq(b"a same", nlink(a), 3);
+    let mut s = Stat::default();
+    hk_syscall::sys_fstat(fd as i32, &mut s);
+    t.eq(b"replaced dir", s.nlink() as i64, 0);
+    sys_close(fd as u64);
+
+    // Onto an empty directory of the same parent: it loses one
+    t.eq(b"mkdir a/y", sys_mkdir(c"/tmp/tmpfs_lim/a/y", 0o755), 0);
+    t.eq(b"a +y", nlink(a), 4);
+    let mv = sys_rename(c"/tmp/tmpfs_lim/a/x", c"/tmp/tmpfs_lim/a/y");
+    t.eq(b"rename a/x a/y", mv, 0);
+    t.eq(b"a -x", nlink(a), 3);
+
+    // A directory exchanged with a file of another parent
+    t.eq(b"touch b/g", touch(c"/tmp/tmpfs_lim/b/g"), 0);
+    let x = hk_syscall::sys_renameat2(
+        hk_syscall::AT_FDCWD,
+        c"/tmp/tmpfs_lim/a/y",
+        hk_syscall::AT_FDCWD,
+        c"/tmp/tmpfs_lim/b/g",
+        RENAME_EXCHANGE,
+    );
+    t.eq(b"exchange", x, 0);
+    t.eq(b"a -y", nlink(a), 2);
+    t.eq(b"b +g", nlink(b), 3);
+
+    // rmdir: the parent loses one, the directory both of its own
+    let fd = sys_open(c"/tmp/tmpfs_lim/b/g", hk_syscall::O_DIRECTORY, 0);
+    t.eq(b"rmdir b/g", sys_rmdir(c"/tmp/tmpfs_lim/b/g"), 0);
+    t.eq(b"b -g", nlink(b), 2);
+    hk_syscall::sys_fstat(fd as i32, &mut s);
+    t.eq(b"removed dir", s.nlink() as i64, 0);
+    sys_close(fd as u64);
+
+    sys_unlink(c"/tmp/tmpfs_lim/a/y");
+    sys_unlink(c"/tmp/tmpfs_lim/a/f");
+    t.eq(b"rmdir a", sys_rmdir(a), 0);
+    t.eq(b"rmdir b", sys_rmdir(b), 0);
+    t.eq(b"root back", nlink(MP), 2);
+    t.eq(b"umount", sys_umount2(MP, 0), 0);
+    t.done();
+}
+
+/// Linux new_encode_dev: the user dev_t of `major`, `minor`
+fn mkdev(major: u64, minor: u64) -> u64 {
+    (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
+}
+
+fn mknod_rdev() {
+    const S_IFCHR: u32 = 0o020000;
+    const S_IFBLK: u32 = 0o060000;
+    const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+    const STATX_BASIC_STATS: u32 = 0x7ff;
+    let mut t = T::new(b"MKNOD_RDEV");
+    if !t.eq(b"mount", mount(c"size=64k"), 0) {
+        return t.done();
+    }
+    let p = c"/tmp/tmpfs_lim/n";
+    let cases: [(&[u8], u32, u64, u64); 5] = [
+        (b"chr 1:3", S_IFCHR, 1, 3),
+        (b"chr minor 65536", S_IFCHR, 200, 65536),
+        (b"blk minor 65537", S_IFBLK, 259, 65537),
+        (b"chr minor 0xabcde", S_IFCHR, 0x123, 0xabcde),
+        (b"blk largest", S_IFBLK, 0xfff, 0xfffff),
+    ];
+    for (name, kind, major, minor) in cases {
+        let dev = mkdev(major, minor);
+        if !t.eq(name, hk_syscall::sys_mknod(p, kind | 0o600, dev), 0) {
+            continue;
+        }
+        let mut s = Stat::default();
+        hk_syscall::sys_lstat(p, &mut s);
+        t.eq(name, s.st_rdev as i64, dev as i64);
+        let mut sx = hk_syscall::Statx::default();
+        let flags = AT_SYMLINK_NOFOLLOW;
+        hk_syscall::sys_statx(hk_syscall::AT_FDCWD, p, flags, STATX_BASIC_STATS, &mut sx);
+        t.eq(name, i64::from(sx.stx_rdev_major), major as i64);
+        t.eq(name, i64::from(sx.stx_rdev_minor), minor as i64);
+        sys_unlink(p);
+    }
+    // dev is an unsigned int: bit 32 and up never reach the node
+    let dev = mkdev(1, 3);
+    let r = hk_syscall::sys_mknod(p, S_IFCHR | 0o600, dev | (0x7 << 32));
+    if t.eq(b"mknod high bits", r, 0) {
+        let mut s = Stat::default();
+        hk_syscall::sys_lstat(p, &mut s);
+        t.eq(b"high bits dropped", s.st_rdev as i64, dev as i64);
+        sys_unlink(p);
+    }
     t.eq(b"umount", sys_umount2(MP, 0), 0);
     t.done();
 }

@@ -98,7 +98,7 @@ impl BlockDevice {
         name: String,
         part_volname: Option<String>,
     ) -> Result<Self, KernelError> {
-        let dev = DevId::new(disk.major, disk.first_minor + partno);
+        let dev = DevId::new(disk.major, disk.first_minor + u32::from(partno));
         let bd_inode = crate::fs::pageio::blkdev_ops::bdev_inode(dev, nr_sects << SECTOR_SHIFT)?;
         Ok(Self {
             disk,
@@ -350,9 +350,7 @@ impl Drop for BdevHandle {
     }
 }
 
-// ============================================================================
 // Lookup (Linux block/bdev.c: blockdev_superblock, bdev_add)
-// ============================================================================
 
 /// The inode-cache key of a block device's inode: its device number
 /// (Linux bdev_add: i_ino = dev)
@@ -428,6 +426,11 @@ pub(super) fn for_each_bdev(mut f: impl FnMut(&Arc<BlockDevice>)) {
     });
 }
 
+/// Start writeback on every disk now (Linux wakeup_flusher_threads)
+pub fn wakeup_flusher_threads() {
+    for_each_bdev(|b| b.disk.bdi.wakeup());
+}
+
 /// Pages in every block device's cache (Linux nr_blockdev_pages:
 /// meminfo's Buffers)
 pub fn nr_blockdev_pages() -> u64 {
@@ -436,9 +439,7 @@ pub fn nr_blockdev_pages() -> u64 {
     n
 }
 
-// ============================================================================
 // Submission
-// ============================================================================
 
 /// Submit `bio` for `bdev` (Linux submit_bio): checked against the end
 /// of the device, remapped to the disk; completes through `end_io`. The
@@ -517,9 +518,7 @@ pub fn submit_bio_wait(
     (bio, st)
 }
 
-// ============================================================================
 // Synchronous I/O helpers (bounce through frames)
-// ============================================================================
 
 /// Frames of a bounce buffer, freed on drop
 struct Bounce(Vec<crate::mm::alloc::page::OwnedFrame>);

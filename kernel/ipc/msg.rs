@@ -32,17 +32,12 @@ fn current_time_secs() -> i64 {
     TIMEKEEPER.current_time().sec
 }
 
-// ============================================================================
 // Message Queue Constants
-// ============================================================================
 
 /// Don't truncate message if too big
 pub const MSG_NOERROR: i32 = 0o10000;
 /// Receive any message except specified type
 pub const MSG_EXCEPT: i32 = 0o20000;
-/// Copy message without removing
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MSG_COPY: i32 = 0o40000;
 
 /// msgctl commands
 pub const MSG_STAT: i32 = 11;
@@ -83,9 +78,7 @@ crate::pod!(MsgInfo {
 });
 const _: () = assert!(core::mem::size_of::<MsgInfo>() == 32);
 
-// ============================================================================
 // Message Structures
-// ============================================================================
 
 /// A single message (Linux struct msg_msg), on its queue's list
 pub struct MsgMsg {
@@ -296,15 +289,9 @@ impl IpcObject for MsgQueue {
     }
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
 /// msgget - get message queue
-///
-/// # Arguments
-/// * `key` - Key to identify queue
-/// * `msgflg` - Flags (IPC_CREAT, IPC_EXCL, permission bits)
 pub fn sys_msgget(key: i32, msgflg: i32) -> KernelResult<i32> {
     let ns = current_ipc_ns();
     let ns_clone = ns.clone();
@@ -317,13 +304,8 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> KernelResult<i32> {
     ipcget(ns.msg_ids(), key, msgflg, ns.msg_ctlmni, ops)
 }
 
-/// msgsnd - send message
-///
-/// # Arguments
-/// * `msqid` - Queue ID
-/// * `msgp` - Pointer to msgbuf (mtype + mtext)
-/// * `msgsz` - Size of mtext
-/// * `msgflg` - Flags (IPC_NOWAIT)
+/// msgsnd - send message: `msgp` points to a msgbuf (mtype, then
+/// `msgsz` bytes of mtext)
 pub fn sys_msgsnd(msqid: i32, msgp: UserPtr<i64>, msgsz: usize, msgflg: i32) -> KernelResult<()> {
     let ns = current_ipc_ns();
 
@@ -382,14 +364,8 @@ pub fn sys_msgsnd(msqid: i32, msgp: UserPtr<i64>, msgsz: usize, msgflg: i32) -> 
     Ok(())
 }
 
-/// msgrcv - receive message
-///
-/// # Arguments
-/// * `msqid` - Queue ID
-/// * `msgp` - Pointer to msgbuf (mtype + mtext)
-/// * `msgsz` - Maximum size of mtext
-/// * `msgtyp` - Message type to receive
-/// * `msgflg` - Flags (IPC_NOWAIT, MSG_NOERROR, MSG_EXCEPT)
+/// msgrcv - receive message: `msgp` points to a msgbuf (mtype, then
+/// room for `msgsz` bytes of mtext)
 pub fn sys_msgrcv(
     msqid: i32,
     msgp: UserPtr<i64>,
@@ -605,7 +581,7 @@ mod tests {
 
         // Force cyclic wrap so slot 0 gets seq == 1 (full_id == 65536 != 0),
         // exercising remove+recreate / non-zero sequence behavior.
-        ns.msg_ids().inner.write().last_idx = 32767;
+        ns.msg_ids().inner.write().last_idx = Some(32767);
         let q1 = make_queue(&ns, 0x1234, 0o600, &owner);
         let id1 = ns
             .msg_ids()
@@ -617,7 +593,7 @@ mod tests {
         // Remove and recreate at slot 0 again -> seq == 2, full_id == 131072.
         let removed = ns.msg_ids().remove(id1).expect("remove id1");
         removed.destroy();
-        ns.msg_ids().inner.write().last_idx = 32767;
+        ns.msg_ids().inner.write().last_idx = Some(32767);
         let q2 = make_queue(&ns, 0x5678, 0o600, &owner);
         let full_id = ns
             .msg_ids()

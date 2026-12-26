@@ -41,6 +41,7 @@ Next rung:
 | # | Phase | Why here |
 |---|-------|----------|
 | 9 | D — Dell OptiPlex 3020 bring-up | interrupt routing, xHCI, AHCI, UEFI, NIC |
+| 10 | C — `kernel/` consolidation | plateau: remove debt before new surface |
 | 11 | K — remaining `.ko` driver ABI | micro-macrokernel boundary (`DESIGN.md`) |
 | 13 | S2 — docs | last: describes the final code |
 | 14 | E — eBPF attach points, then a JIT | extends `bpf/` (verified engine already in tree) |
@@ -63,6 +64,22 @@ Remaining, in the Dell order:
   quirk, RTL8168g firmware load, MSI and sustained TCP, Debian to a
   login, clean shutdown.
 
+## 10. C — `kernel/` consolidation
+
+A top-down review of `kernel/` against Linux's structure, subsystem by
+subsystem. The work list is `BUGS.md`, "Consolidation audit gaps, by
+phase"; an entry is deleted by the commit that fixes it. Sub-phases, in
+order:
+
+- C1 correctness: bugs and syscall-path rule breaches, each with a
+  reproducing test.
+- C2 hygiene: dead code, lint suppressions, stray `cfg`, unused uapi
+  constants, and S2's comment work for `kernel/`.
+- A second review pass over function bodies, `doc/LOCKING.md` against
+  the code, and `doc/UNSAFE.md`; its findings join the list.
+- C3 shared helpers, C4 consolidation within one subsystem, C5 layout
+  (file splits and moves), C6 redesign toward Linux's design.
+
 ## 11. K — remaining `.ko` driver ABI
 
 Extend the existing micro-macrokernel boundary (`DESIGN.md`, `abi/`,
@@ -79,7 +96,8 @@ Extend the existing micro-macrokernel boundary (`DESIGN.md`, `abi/`,
 
 - S2 `# Arguments`/`# Returns` blocks and `// ====` banners removed;
   history and speculative comments rewritten to the current state;
-  `TODO(unsafe)` lines kept.
+  `TODO(unsafe)` lines kept. Phase C does this for `kernel/`; `modules/`
+  and `user/` remain here.
 
 ## 14. E — eBPF attach points, then a JIT
 

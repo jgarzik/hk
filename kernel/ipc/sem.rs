@@ -38,9 +38,7 @@ fn current_time_secs() -> i64 {
     TIMEKEEPER.current_time().sec
 }
 
-// ============================================================================
 // Semaphore Constants
-// ============================================================================
 
 /// Undo operation on exit
 pub const SEM_UNDO: i16 = 0x1000;
@@ -92,9 +90,7 @@ crate::pod!(SemInfo {
 });
 const _: () = assert!(core::mem::size_of::<SemInfo>() == 40);
 
-// ============================================================================
 // Semaphore Structures and locking (Linux ipc/sem.c sem_lock)
-// ============================================================================
 //
 // Two lock levels, as Linux:
 // - each semaphore's `SemSlot.lock` (Linux sem->lock) covers its value,
@@ -852,16 +848,9 @@ impl IpcObject for SemArray {
     }
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
 /// semget - get semaphore set
-///
-/// # Arguments
-/// * `key` - Key to identify semaphore set
-/// * `nsems` - Number of semaphores in set (for creation)
-/// * `semflg` - Flags (IPC_CREAT, IPC_EXCL, permission bits)
 pub fn sys_semget(key: i32, nsems: i32, semflg: i32) -> KernelResult<i32> {
     let ns = current_ipc_ns();
 
@@ -905,13 +894,8 @@ pub fn sys_semop(semid: i32, sops_ptr: UserPtr<Sembuf>, nsops: usize) -> KernelR
     sys_semtimedop(semid, sops_ptr, nsops, UserPtr::new(0))
 }
 
-/// semtimedop - semaphore operations with timeout
-///
-/// # Arguments
-/// * `semid` - Semaphore set ID
-/// * `sops_ptr` - Pointer to array of sembuf operations
-/// * `nsops` - Number of operations
-/// * `timeout_ptr` - Timeout (NULL = infinite)
+/// semtimedop - semaphore operations with timeout (a null
+/// `timeout_ptr` waits without limit)
 pub fn sys_semtimedop(
     semid: i32,
     sops_ptr: UserPtr<Sembuf>,
@@ -1244,9 +1228,7 @@ fn semctl_setall(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult
     Ok(0)
 }
 
-// ============================================================================
 // SEM_UNDO Support - Automatic semaphore adjustment on process exit
-// ============================================================================
 
 /// One process's adjustments of one array (Linux struct sem_undo), on
 /// its undo list (`list_proc`, under `SemUndoList.list_proc`'s lock) and
@@ -1378,9 +1360,7 @@ fn find_alloc_undo(
     Ok(new)
 }
 
-// =============================================================================
 // Task SemUndo accessors - Task.sysvsem OwnCell under alloc_lock
-// =============================================================================
 
 /// Current task's undo list, created if it has none (Linux get_undo_list):
 /// fast path reads lock-free through `&Cur`; slow path allocates before
@@ -1412,8 +1392,8 @@ pub fn clone_task_semundo(parent: &crate::task::current::Cur, child: &Task, shar
             drop(old);
         }
     }
-    // Without CLONE_SYSVSEM: child starts with no undo list
-    // It will be created lazily if the child uses SEM_UNDO
+    // Without CLONE_SYSVSEM: the child starts with no undo list; its
+    // first SEM_UNDO operation creates one
 }
 
 /// Apply all of task `t`'s semaphore undo operations on its exit
@@ -1517,7 +1497,7 @@ mod tests {
         let other = Cred::new(Uid::new(2000), Gid::new(2000));
 
         // Wrap to slot 0 with non-zero sequence so full_id != 0.
-        ns.sem_ids().inner.write().last_idx = 32767;
+        ns.sem_ids().inner.write().last_idx = Some(32767);
         let arr = make_sem(&ns, 3, 0o600, &owner);
         let full_id = ns
             .sem_ids()

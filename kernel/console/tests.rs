@@ -21,7 +21,7 @@ impl ConsoleDriver for PlainCon {
     fn write(&self, _data: &[u8]) {}
 }
 
-fn tty_con(name: &'static str, minor: u16) -> ConsoleRef {
+fn tty_con(name: &'static str, minor: u32) -> ConsoleRef {
     let tty = Tty::new_arc(name, DevId::new(4, minor), Arc::new(DummyDrv));
     ConsoleRef::Dynamic(Arc::new(TtyConsole(tty)))
 }

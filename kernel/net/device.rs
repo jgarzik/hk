@@ -23,9 +23,6 @@ pub mod flags {
     pub const IFF_BROADCAST: u32 = 1 << 1;
     /// Loopback interface
     pub const IFF_LOOPBACK: u32 = 1 << 3;
-    /// Point-to-point link
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const IFF_POINTOPOINT: u32 = 1 << 4;
     /// Resources allocated
     pub const IFF_RUNNING: u32 = 1 << 6;
     /// No ARP protocol
@@ -52,8 +49,6 @@ pub mod flags {
 /// RFC 2863 operational states (Linux IF_OPER_*)
 pub mod operstate {
     pub const IF_OPER_UNKNOWN: u8 = 0;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const IF_OPER_NOTPRESENT: u8 = 1;
     pub const IF_OPER_DOWN: u8 = 2;
     pub const IF_OPER_LOWERLAYERDOWN: u8 = 3;
     pub const IF_OPER_TESTING: u8 = 4;
@@ -107,9 +102,6 @@ pub trait NetDeviceOps: Send + Sync {
     /// Transmit a packet, taking ownership of `skb` and counting it once sent
     /// (`NetDeviceStats::tx_sent`).
     fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError>;
-
-    #[expect(dead_code, reason = "trait method implemented outside net/")]
-    fn mac_address(&self) -> [u8; 6];
 
     /// Initial MTU (default: 1500)
     fn mtu(&self) -> u32 {
@@ -327,7 +319,7 @@ impl LinkInfo {
 /// serialized by RTNL (`net::rtnl`); the fields are atomics or leaf
 /// `SpinRwLock`s so the receive path reads them without RTNL.
 pub struct NetDevice {
-    /// Interface name (e.g., "eth0"); leaf spin SpinRwLock, written only under RTNL
+    /// Interface name (e.g., "eth0"); leaf `SpinRwLock`, written only under RTNL
     /// (`dev_change_name` / `dev_change_net_namespace`).
     name: SpinRwLock<Arc<str>>,
 
@@ -396,7 +388,7 @@ pub struct NetDevice {
     /// __LINK_STATE_LINKWATCH_PENDING)
     pub linkwatch_pending: AtomicBool,
     /// On the queue of carrier changes (Linux link_watch_list;
-    /// `net::link_watch`)
+    /// `net::core::link_watch`)
     pub link_watch_list: crate::util::list::Link,
     /// Transmit was activated with the carrier on (Linux: the queue's
     /// qdisc is not noop); written under RTNL
@@ -476,7 +468,7 @@ crate::adapter!(pub TodoList, NetDevice, todo_list);
 crate::adapter!(pub LinkWatchList, NetDevice, link_watch_list);
 
 impl NetDevice {
-    /// Create a device named `name` (see `net::dev_alloc_name`)
+    /// Create a device named `name` (see `NetNamespace::dev_alloc_name`)
     pub fn new(name: String, mac: [u8; 6], link: LinkInfo, ops: Arc<dyn NetDeviceOps>) -> Self {
         let mtu = ops.mtu();
         let max_mtu = ops.max_mtu();
@@ -1021,7 +1013,7 @@ impl NetDevice {
         self.ops.read().is_none()
     }
 
-    /// Detach the driver (RTNL held; `net::unregister_netdevice`): waits
+    /// Detach the driver (RTNL held; `rtnl::unregister_netdevice`): waits
     /// for a transmit in flight; no driver callback runs after it
     pub(crate) fn detach_ops(&self, _rtnl: &crate::net::rtnl::RtnlGuard) {
         let ops = self.ops.write().take();

@@ -6,7 +6,7 @@
 //! that namespace and never stays cached (`d_revalidate` returns `false`),
 //! so a walk after `setns` finds the new namespace; an open pins the
 //! namespace while it is alive (`maybe_get`, else `ENXIO`) and every read
-//! generates from it via the unified [`SeqFile`].
+//! generates from it via [`SeqFile`].
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -40,16 +40,16 @@ const NET_FILES: [(&str, NetGen); 21] = [
     ("netstat", crate::net::proc::proc_net_netstat),
     ("packet", crate::net::packet::proc_net_packet),
     ("raw", crate::net::inet::raw::proc_net_raw),
-    ("raw6", crate::net::inet6::proc::proc_net_raw6),
+    ("raw6", crate::net::inet::raw::proc_net_raw6),
     ("route", crate::net::proc::proc_net_route),
     ("snmp", crate::net::proc::proc_net_snmp),
     ("snmp6", crate::net::inet6::proc::proc_net_snmp6),
     ("sockstat", crate::net::proc::proc_net_sockstat),
     ("sockstat6", crate::net::inet6::proc::proc_net_sockstat6),
     ("tcp", crate::net::tcp::info::proc_net_tcp),
-    ("tcp6", crate::net::inet6::proc::proc_net_tcp6),
+    ("tcp6", crate::net::tcp::info::proc_net_tcp6),
     ("udp", crate::net::udp::proc_net_udp),
-    ("udp6", crate::net::inet6::proc::proc_net_udp6),
+    ("udp6", crate::net::udp::proc_net_udp6),
     ("unix", crate::net::unix::proc_net_unix),
 ];
 
@@ -66,7 +66,7 @@ fn dir_pid(inode: &Inode) -> Option<&ProcPid> {
     inode.data::<ProcfsInodeData>()?.pid_ref()
 }
 
-/// Per-open state for a `/proc/<pid>/net/*` file: active netns ref + unified [`SeqFile`].
+/// Per-open state for a `/proc/<pid>/net/*` file: active netns ref + [`SeqFile`].
 struct NetOpen {
     net: NetRef,
     seq: SeqFile,

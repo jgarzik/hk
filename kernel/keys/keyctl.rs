@@ -101,10 +101,11 @@ pub fn keyctl_update(key_serial: i32, payload_ptr: UserPtr<u8>, plen: usize) -> 
     key.key_type().update(&key, &payload)
 }
 
-/// KEYCTL_REVOKE: revoke key `key_serial` (SETATTR)
+/// KEYCTL_REVOKE: revoke key `key_serial`: WRITE on it, or failing that
+/// SETATTR (Linux keyctl_revoke_key)
 pub fn keyctl_revoke(key_serial: i32) -> KernelResult<()> {
     let key = find_key(key_serial)?;
-    need(&key, KEY_NEED_SETATTR)?;
+    need(&key, KEY_NEED_WRITE).or_else(|_| need(&key, KEY_NEED_SETATTR))?;
     key.revoke();
     Ok(())
 }
@@ -219,22 +220,43 @@ pub fn keyctl_search(
     // SEARCH on the keyring being searched (Linux lookup_user_key
     // KEY_NEED_SEARCH)
     need(&keyring, KEY_NEED_SEARCH)?;
+    let dest = self::dest_keyring(dest_keyring, &current::current(), uid, gid)?;
     let key = keyring.keyring_search_recursive(&type_name, &description)?;
     if key.is_revoked() {
         return Err(KernelError::KeyRevoked);
     }
-    // Linking the found key needs LINK on it and WRITE on the
-    // destination (Linux keyctl_keyring_search)
-    if dest_keyring != 0 {
-        need(&key, KEY_NEED_LINK)?;
-        if let Ok(dest) =
-            resolve_special_keyring(dest_keyring, false, &current::current(), uid, gid)
-        {
-            need(&dest, KEY_NEED_WRITE)?;
-            let _ = keyring_link(&dest, &key);
-        }
-    }
+    link_found(dest.as_deref(), &key)?;
     Ok(key.serial)
+}
+
+/// The keyring a search links what it finds into, none for id 0: a
+/// special keyring is made if it is not there yet, and the caller needs
+/// WRITE on it (Linux keyctl_keyring_search and request_key:
+/// lookup_user_key KEY_LOOKUP_CREATE, KEY_NEED_WRITE), before the search
+pub(super) fn dest_keyring(
+    id: i32,
+    t: &crate::task::Task,
+    uid: u32,
+    gid: u32,
+) -> KernelResult<Option<Arc<Key>>> {
+    if id == 0 {
+        return Ok(None);
+    }
+    let dest = resolve_special_keyring(id, true, t, uid, gid)?;
+    need(&dest, KEY_NEED_WRITE)?;
+    Ok(Some(dest))
+}
+
+/// Link the key a search found into its destination: LINK on the key
+/// (EACCES), and the link's own error (ENOTDIR for a destination that
+/// is no keyring) is the search's (Linux keyctl_keyring_search,
+/// request_key_and_link)
+pub(super) fn link_found(dest: Option<&Key>, key: &Arc<Key>) -> KernelResult<()> {
+    let Some(dest) = dest else {
+        return Ok(());
+    };
+    need(key, KEY_NEED_LINK)?;
+    keyring_link(dest, key)
 }
 
 /// KEYCTL_READ: key `key_serial`'s payload into `buffer`, truncated;
@@ -270,8 +292,9 @@ pub fn keyctl_read(key_serial: i32, buffer: UserPtr<u8>, buflen: usize) -> Kerne
 pub fn keyctl_invalidate(key_serial: i32) -> KernelResult<()> {
     let key = find_key(key_serial)?;
     let serial = key.serial;
-    // SETATTR (Linux checks KEY_NEED_SEARCH plus a special case)
-    need(&key, KEY_NEED_SETATTR)?;
+    // SEARCH (Linux keyctl_invalidate_key; its CAP_SYS_ADMIN override is
+    // for keys flagged KEY_FLAG_ROOT_CAN_INVAL, which nothing here sets)
+    need(&key, KEY_NEED_SEARCH)?;
     key.invalidate();
     // Lookups no longer find it, and no keyring links it: it is freed
     // with its last reference (Linux: the key GC unlinks invalidated keys)

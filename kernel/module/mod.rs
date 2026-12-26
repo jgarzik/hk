@@ -25,7 +25,6 @@ pub mod syscall;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use crate::arch::{CurrentArch, ModuleArchOps};
 use crate::sysctl::Ctl;
@@ -37,8 +36,8 @@ pub use hk_abi::module::{KernelSymbol, MODULE_NAME_LEN, ModVersionInfo, ThisModu
 
 pub use kmod::request_module;
 pub use loader::{
-    Module, ModuleRef, delete_module, init, load_module, modparam_get, modules_disabled,
-    proc_modules, set_modules_disabled, try_module_get,
+    Module, ModuleRef, current_loading_module, delete_module, init, load_module, modparam_get,
+    modules_disabled, proc_modules, set_modules_disabled, try_module_get,
 };
 
 /// `finit_module(2)` flags (Linux `include/uapi/linux/module.h`).
@@ -169,17 +168,63 @@ pub(in crate::module) fn err_to_i32(r: Result<(), KernelError>) -> i32 {
     }
 }
 
+/// A module's output buffer as bytes. The module ABI promises only that
+/// the range is writable (a module may hand in a `MaybeUninit`), and a
+/// `&mut [u8]` over uninitialized bytes is not a valid reference, so the
+/// range is zeroed first.
+///
+/// # Safety
+/// `ptr` is valid for writes of `len` bytes, and nothing else touches
+/// the range while the slice lives. With `len` 0 it is not used.
+pub(in crate::module) unsafe fn out_bytes<'a>(ptr: *mut u8, len: usize) -> &'a mut [u8] {
+    if len == 0 {
+        return &mut [];
+    }
+    // SAFETY: writable for `len` bytes (the caller's contract)
+    unsafe { ptr.write_bytes(0, len) };
+    // SAFETY: as above, now initialized, and the caller's alone
+    unsafe { core::slice::from_raw_parts_mut(ptr, len) }
+}
+
 /// Write a negative errno to `err_out` if non-null.
+///
+/// # Safety
+/// `err_out` is null or valid for a write of an `i32`.
 #[inline]
-pub(in crate::module) fn set_err(err_out: *mut i32, e: KernelError) {
+pub(in crate::module) unsafe fn set_err(err_out: *mut i32, e: KernelError) {
     if !err_out.is_null() {
-        // SAFETY: caller provided a valid writable `err_out`.
+        // SAFETY: non-null, so writable (the caller's contract)
         unsafe { *err_out = e.to_errno_neg() };
     }
 }
 
-/// Lookup an active module by name for callers holding a module reference
-/// (e.g. filesystem registration).
-pub fn current_loading_module() -> Option<Arc<Module>> {
-    loader::current_loading_module()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::MaybeUninit;
+
+    #[test]
+    fn out_bytes_initializes_the_buffer() {
+        let mut buf = [MaybeUninit::<u8>::uninit(); 16];
+        // SAFETY: the array is writable for its length and borrowed here
+        // alone
+        let out = unsafe { out_bytes(buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(out, [0u8; 16]);
+        out[3] = 7;
+        // SAFETY: every byte was written by `out_bytes`
+        assert_eq!(unsafe { buf[3].assume_init() }, 7);
+        // SAFETY: a null pointer is not used when the length is 0
+        assert!(unsafe { out_bytes(core::ptr::null_mut(), 0) }.is_empty());
+    }
+
+    #[test]
+    fn set_err_skips_null() {
+        let mut e = 0i32;
+        // SAFETY: a live `i32`, then null
+        unsafe {
+            set_err(&raw mut e, KernelError::NoDevice);
+            set_err(core::ptr::null_mut(), KernelError::NoDevice);
+        }
+        assert_eq!(e, -19);
+    }
 }

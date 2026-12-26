@@ -46,9 +46,7 @@ use alloc::sync::Arc;
 
 use crate::task::{Pid, Tid};
 
-// =============================================================================
 // Signal Set
-// =============================================================================
 
 /// 64-bit signal set (signals 1-64, bit 0 is signal 1)
 ///
@@ -149,9 +147,7 @@ impl SigSet {
 /// Signals that cannot be caught, blocked, or ignored
 pub const UNMASKABLE_SIGNALS: SigSet = SigSet(SIGKILL.bit() | SIGSTOP.bit());
 
-// =============================================================================
 // Signal Action Flags (SA_*)
-// =============================================================================
 
 /// Signal action flags
 pub mod sa_flags {
@@ -159,25 +155,20 @@ pub mod sa_flags {
     pub const SA_NOCLDSTOP: u64 = 1;
     /// Don't create zombie on child death
     pub const SA_NOCLDWAIT: u64 = 2;
-    /// Call handler with siginfo_t
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SA_SIGINFO: u64 = 4;
     /// Use alternate signal stack
     pub const SA_ONSTACK: u64 = 0x08000000;
     /// Restart syscalls if possible
     pub const SA_RESTART: u64 = 0x10000000;
     /// Don't block signal during handler
     pub const SA_NODEFER: u64 = 0x40000000;
-    /// Reset handler to default after handling
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SA_RESETHAND: u64 = 0x80000000;
     /// Handler has restorer function
     pub const SA_RESTORER: u64 = 0x04000000;
+    /// Back to SIG_DFL once the handler is entered (Linux SA_RESETHAND,
+    /// SA_ONESHOT)
+    pub const SA_RESETHAND: u64 = 0x80000000;
 }
 
-// =============================================================================
 // Signal information (siginfo)
-// =============================================================================
 
 pub use siginfo::{SigFields, SigInfo, UserSigInfo, si_code};
 
@@ -245,17 +236,12 @@ pub fn segv_code(addr: u64) -> i32 {
     }
 }
 
-// =============================================================================
 // Signal Handler
-// =============================================================================
 
 /// Special handler value: default action
 pub const SIG_DFL: u64 = 0;
 /// Special handler value: ignore signal
 pub const SIG_IGN: u64 = 1;
-/// Special handler value: error
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const SIG_ERR: u64 = !0;
 
 /// Signal disposition
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -289,9 +275,7 @@ impl From<SigHandler> for u64 {
     }
 }
 
-// =============================================================================
 // Signal Action
-// =============================================================================
 
 /// Signal action (kernel-internal representation)
 ///
@@ -347,9 +331,7 @@ impl Default for SigAction {
     }
 }
 
-// =============================================================================
 // Shared Signal Handlers (SigHand)
-// =============================================================================
 
 /// Shared signal handlers (for CLONE_SIGHAND)
 ///
@@ -442,6 +424,11 @@ impl SigHand {
         t.sighand.replace(new, table).defer_put();
     }
 
+    /// The tasks naming it (Linux sighand->count), under TASKLIST
+    pub fn users(&self, table: &crate::task::tasklist::GlobalTaskTable) -> u32 {
+        *self.users.access(table)
+    }
+
     /// One more task uses it (under TASKLIST's write lock)
     fn get(&self, table: &mut crate::task::tasklist::GlobalTaskTable) {
         *self.users.access_mut(table) += 1;
@@ -457,6 +444,19 @@ impl SigHand {
     /// none: [`action`] under a held one)
     pub fn get_action(&self, sig: Signal) -> SigAction {
         action(&SigGuard::lock(self), sig)
+    }
+
+    /// `sig`'s action for a delivery (Linux get_signal: the copy into
+    /// ksig, then SA_ONESHOT): a handler installed with SA_RESETHAND
+    /// goes back to SIG_DFL in the same hold of the siglock, its flags
+    /// and mask kept
+    pub fn take_action(&self, sig: Signal) -> SigAction {
+        let mut g = SigGuard::lock(self);
+        let a = action(&g, sig);
+        if matches!(a.handler, SigHandler::Handler(_)) && a.flags & sa_flags::SA_RESETHAND != 0 {
+            g[sig.idx()].handler = SigHandler::Default;
+        }
+        a
     }
 
     /// The (ignored, caught) masks: signals whose handler is SIG_IGN, and
@@ -510,13 +510,7 @@ impl SigHand {
     }
 }
 
-// =============================================================================
-// Per-Task Signal State
-// =============================================================================
-
-// =============================================================================
 // Signal Alternate Stack (sigaltstack)
-// =============================================================================
 
 /// Signal stack flags
 pub mod ss_flags {
@@ -973,16 +967,12 @@ impl TaskSignalState {
     }
 }
 
-// =============================================================================
 // Task signal accessors - uses Task struct fields directly via TASKLIST
-// =============================================================================
 
 use crate::task::Task;
 use crate::task::tasklist::TASKLIST;
 
-// =============================================================================
 // Task Signal APIs
-// =============================================================================
 
 /// Initialize signal handlers and `SignalStruct` for a freshly created
 /// process (boot init PID 1 or a kernel usermode helper) under an existing
@@ -1435,9 +1425,7 @@ pub fn install_fork_signal(
     }
 }
 
-// =============================================================================
 // Signal Sending
-// =============================================================================
 
 /// What an exec does to the caller's signals (Linux begin_new_exec):
 /// a handler table shared with another process (CLONE_SIGHAND) is

@@ -26,9 +26,7 @@ use crate::mm::addr::{Pfn, PhysAddr};
 use crate::mm::vma::anon_vma::AnonVma;
 use crate::sync::rcu::RcuHead;
 
-// ============================================================================
 // Page flags (typed bitflags stored atomically for lock-free access)
-// ============================================================================
 
 bitflags::bitflags! {
     /// Descriptor flags for a physical page frame (stored atomically in [`Page`]).
@@ -90,9 +88,7 @@ bitflags::bitflags! {
 /// Page frame size shift (`1 << 12 == 4096`)
 pub const PAGE_SHIFT: u32 = 12;
 
-// ============================================================================
 // struct page
-// ============================================================================
 
 /// Descriptor of one physical page frame (Linux struct page, 64 bytes).
 ///
@@ -172,9 +168,7 @@ impl Page {
         }
     }
 
-    // ========================================================================
     // Typed atomic flag operations
-    // ========================================================================
 
     /// Snapshot the page's flags with `Acquire` ordering.
     #[inline]
@@ -226,9 +220,7 @@ impl Page {
         self.flags.fetch_and(!flag.bits(), Ordering::AcqRel) & flag.bits() != 0
     }
 
-    // ========================================================================
     // Flag predicates
-    // ========================================================================
 
     #[inline]
     fn has_relaxed(&self, flag: PageFlags) -> bool {
@@ -338,13 +330,6 @@ impl Page {
         self.has_relaxed(PageFlags::HEAD)
     }
 
-    /// Check if page is a tail of a compound page
-    #[cfg_attr(not(test), expect(dead_code, reason = "compound page query API"))]
-    #[inline]
-    pub fn is_tail(&self) -> bool {
-        self.has_relaxed(PageFlags::TAIL)
-    }
-
     /// Check if page heads a slab
     #[inline]
     pub fn is_slab(&self) -> bool {
@@ -389,9 +374,7 @@ impl Page {
             .fetch_and(!PageFlags::LOCKED.bits(), Ordering::Release);
     }
 
-    // ========================================================================
     // Compound order, refcount, mapcount, memcg
-    // ========================================================================
 
     /// Compound page order (`0` for order-0 / non-head pages).
     #[inline]
@@ -467,9 +450,7 @@ impl Page {
         self.memcg_id.store(tag, Ordering::Release);
     }
 
-    // ========================================================================
     // Page-cache / anonymous / swap metadata accessors
-    // ========================================================================
 
     /// Linear index within the mapping (page offset for page-cache pages,
     /// linear VMA page index for anonymous pages).
@@ -593,23 +574,23 @@ impl Page {
         self.private.store(0, Ordering::Relaxed);
     }
 
-    // ========================================================================
     // Anonymous page mapping
-    // ========================================================================
 
     /// Set this page as anonymous with the given `anon_vma`; the page holds a
     /// reference on it until `clear_mapping` / `free_prepare`. Uses CAS from 0
     /// so an already-installed `AnonVma` is never overwritten/dropped while
     /// concurrent `get_anon_vma()` readers load `mapping` lock-free.
     pub fn set_anon_mapping(&self, anon_vma: &Arc<AnonVma>) {
-        let ptr = Arc::into_raw(anon_vma.clone()) as u64 | 1;
+        let av = anon_vma.clone();
+        let ptr = Arc::as_ptr(&av) as u64 | 1;
         self.set_flag(PageFlags::ANON);
         if self
             .mapping
             .compare_exchange(0, ptr, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+            .is_ok()
         {
-            put_mapping(ptr);
+            // The page's reference now, until `take_anon` gets the word
+            core::mem::forget(av);
         }
     }
 
@@ -617,7 +598,13 @@ impl Page {
     ///
     /// Returns `None` if this is not an anonymous page or has no mapping.
     /// The returned `Arc` is a new reference (increments refcount).
-    pub fn get_anon_vma(&self) -> Option<Arc<AnonVma>> {
+    ///
+    /// # Safety
+    /// The page is not freed meanwhile: the caller holds a reference
+    /// on it, or the lock of a page table that maps it. (A free takes
+    /// the page's own `anon_vma` reference away, `free_prepare`, and
+    /// the count this would add to may then be freed memory.)
+    pub unsafe fn get_anon_vma(&self) -> Option<Arc<AnonVma>> {
         if !self.is_anon() {
             return None;
         }
@@ -626,7 +613,8 @@ impl Page {
             return None;
         }
         let raw = (ptr & !1) as *const AnonVma;
-        // SAFETY: the page holds a reference (`set_anon_mapping`); this
+        // SAFETY: the page holds a reference (`set_anon_mapping`) and
+        // keeps it while it is not freed (the caller's contract); this
         // takes another for the caller
         unsafe {
             Arc::increment_strong_count(raw);
@@ -639,13 +627,16 @@ impl Page {
     pub fn clear_mapping(&self) {
         let old = self.mapping.swap(0, Ordering::AcqRel);
         self.clear_flag(PageFlags::ANON);
-        put_mapping(old);
+        // SAFETY: the word just swapped out of this page's `mapping`
+        drop(unsafe { take_anon(old) });
     }
 
     /// Detach the mapping, flags and counts of a page about to be freed;
-    /// the returned mapping word goes to `put_mapping` once no allocator
-    /// lock is held (it may free an `AnonVma`)
-    pub fn free_prepare(&self) -> u64 {
+    /// the page's `anon_vma` reference, if it had one, is returned to
+    /// be dropped once no allocator lock is held (the drop may free the
+    /// `AnonVma`)
+    #[must_use = "the page's anon_vma reference is dropped outside allocator locks"]
+    pub fn free_prepare(&self) -> Option<Arc<AnonVma>> {
         let old = self.mapping.swap(0, Ordering::AcqRel);
         self.flags.store(0, Ordering::Relaxed);
         // Linux free_page_is_bad
@@ -653,12 +644,11 @@ impl Page {
         assert!(self.mapcount() == 0, "mmcheck: mapped page freed");
         self.mapcount.store(0, Ordering::Relaxed);
         self.index.store(0, Ordering::Relaxed);
-        old
+        // SAFETY: the word just swapped out of this page's `mapping`
+        unsafe { take_anon(old) }
     }
 
-    // ========================================================================
     // Owner-typed views over overloaded union-like fields
-    // ========================================================================
 
     /// Buddy / page-allocator view of this page descriptor.
     #[inline]
@@ -694,13 +684,6 @@ impl Page {
         SlabPage(self)
     }
 
-    /// Checked slab-allocator view: returns `Some` iff `PageFlags::SLAB` is set.
-    #[cfg_attr(not(test), expect(dead_code, reason = "checked slab view helper"))]
-    #[inline]
-    pub(in crate::mm::alloc) fn try_as_slab(&self) -> Option<SlabPage<'_>> {
-        self.is_slab().then_some(SlabPage(self))
-    }
-
     /// LRU-list view of a reclaimable page (debug-asserts not buddy or slab).
     #[inline]
     pub(crate) fn as_lru(&self) -> LruPage<'_> {
@@ -722,9 +705,7 @@ impl Page {
         PgtablePage(self)
     }
 
-    // ========================================================================
     // Host-test helpers
-    // ========================================================================
 
     #[cfg(test)]
     #[inline]
@@ -745,9 +726,7 @@ impl Page {
     }
 }
 
-// ============================================================================
 // Typed views over union-like Page metadata
-// ============================================================================
 
 /// Buddy / page-allocator view of a [`Page`]: owns `order`, buddy/PCP `next` &
 /// `prev` links, compound head/tail metadata, and allocator refcount/memcg
@@ -756,13 +735,6 @@ impl Page {
 pub(in crate::mm::alloc) struct BuddyPage<'a>(&'a Page);
 
 impl<'a> BuddyPage<'a> {
-    /// Underlying `Page` reference.
-    #[cfg_attr(not(test), expect(dead_code, reason = "BuddyPage accessor"))]
-    #[inline]
-    pub(in crate::mm::alloc) fn page(self) -> &'a Page {
-        self.0
-    }
-
     /// True if this page heads a free buddy block (`PageFlags::BUDDY` is the
     /// sole flag set).
     #[inline]
@@ -841,14 +813,6 @@ impl<'a> BuddyPage<'a> {
             .store(PageFlags::TAIL.bits(), Ordering::Relaxed);
     }
 
-    /// Head pfn stored in a compound tail page (debug-asserts `PageFlags::TAIL`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "compound tail query API"))]
-    #[inline]
-    pub(in crate::mm::alloc) fn compound_head_pfn(self) -> u64 {
-        debug_assert!(self.0.is_tail(), "BuddyPage::compound_head_pfn on non-tail");
-        self.0.private.load(Ordering::Relaxed)
-    }
-
     /// Reset a compound tail page during `Zone::split`, installing
     /// `inherit_flags`, `refcount`, and `memcg_id` from the head.
     #[inline]
@@ -900,13 +864,6 @@ impl<'a> BuddyPage<'a> {
 pub(in crate::mm::alloc) struct SlabPage<'a>(&'a Page);
 
 impl<'a> SlabPage<'a> {
-    /// Underlying `Page` reference.
-    #[cfg_attr(not(test), expect(dead_code, reason = "SlabPage accessor"))]
-    #[inline]
-    pub(in crate::mm::alloc) fn page(self) -> &'a Page {
-        self.0
-    }
-
     /// Owning `KmemCache` pointer stored in `mapping`.
     #[inline]
     pub(in crate::mm::alloc) fn cache_ptr(self) -> usize {
@@ -1125,9 +1082,7 @@ impl<'a> PgtablePage<'a> {
     }
 }
 
-// ============================================================================
 // Page lock (Linux folio_lock: PageFlags::LOCKED, hashed wait queues)
-// ============================================================================
 
 /// Lock the page at `phys` (Linux `folio_lock`), sleeping while another
 /// task holds it. A sleeping lock: thread context, no spinlock held;
@@ -1260,9 +1215,7 @@ impl Drop for PageGuard {
     }
 }
 
-// ============================================================================
 // OwnedFrame & Folio RAII handles
-// ============================================================================
 
 /// Direct-map virtual pointer for a physical frame address.
 ///
@@ -1365,13 +1318,6 @@ impl OwnedFrame {
         self.phys.as_u64()
     }
 
-    /// Buddy order of this allocation (`0` = 4 KiB single frame).
-    #[cfg_attr(not(test), expect(dead_code, reason = "OwnedFrame metadata view API"))]
-    #[inline]
-    pub fn order(&self) -> u32 {
-        self.order
-    }
-
     /// Total byte length of this allocation (`4096 << order`).
     #[inline]
     pub fn size(&self) -> usize {
@@ -1388,16 +1334,6 @@ impl OwnedFrame {
         unsafe { core::slice::from_raw_parts(frame_virt_ptr(self.phys).cast_const(), self.size()) }
     }
 
-    /// Alias for [`OwnedFrame::as_bytes`].
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "OwnedFrame byte-slice alias API")
-    )]
-    #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        self.as_bytes()
-    }
-
     /// Exclusive mutable view of the frame(s)' bytes through the direct map.
     #[inline]
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
@@ -1406,31 +1342,10 @@ impl OwnedFrame {
         unsafe { core::slice::from_raw_parts_mut(frame_virt_ptr(self.phys), self.size()) }
     }
 
-    /// Alias for [`OwnedFrame::as_bytes_mut`].
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "OwnedFrame byte-slice alias API")
-    )]
-    #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        self.as_bytes_mut()
-    }
-
     /// Zero all bytes of the allocation.
     #[inline]
     pub fn clear(&mut self) {
         self.as_bytes_mut().fill(0);
-    }
-
-    /// Zero all bytes and return `self` (fluent constructor helper).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "OwnedFrame fluent zeroing helper")
-    )]
-    #[inline]
-    pub fn zeroed(mut self) -> Self {
-        self.clear();
-        self
     }
 
     /// Consume the handle without freeing and return the physical address.
@@ -1509,93 +1424,6 @@ impl Folio {
     #[inline]
     pub fn phys_u64(&self) -> u64 {
         self.phys.as_u64()
-    }
-
-    /// Head [`Page`] descriptor of this folio.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Folio metadata view API"))]
-    #[inline]
-    pub fn page(&self) -> &'static Page {
-        phys_to_page(self.phys).expect("Folio invariant: valid RAM frame")
-    }
-
-    /// Typed page flags of this folio (`Acquire`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Folio metadata view API"))]
-    #[inline]
-    pub fn flags(&self) -> PageFlags {
-        self.page().flags()
-    }
-
-    /// Compound order of this folio (`0` for a 4 KiB base page).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Folio metadata view API"))]
-    #[inline]
-    pub fn order(&self) -> u32 {
-        self.page().compound_order()
-    }
-
-    /// Number of 4 KiB base pages in this folio (`1 << order`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Folio metadata view API"))]
-    #[inline]
-    pub fn nr_pages(&self) -> usize {
-        1usize << self.order()
-    }
-
-    /// Current reference count (`Acquire`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Folio metadata view API"))]
-    #[inline]
-    pub fn refcount(&self) -> u32 {
-        self.page().refcount()
-    }
-
-    /// Current user PTE mapcount.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Folio metadata view API"))]
-    #[inline]
-    pub fn mapcount(&self) -> u32 {
-        self.page().mapcount()
-    }
-
-    /// Raw page-cache `AddressSpace` mapping key (`0` if unmapped).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Folio metadata view API"))]
-    #[inline]
-    pub fn mapping(&self) -> u64 {
-        self.page().mapping_key()
-    }
-
-    /// Page index within the folio's mapping.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Folio metadata view API"))]
-    #[inline]
-    pub fn index(&self) -> u64 {
-        self.page().index()
-    }
-
-    /// Filesystem private data attached to this folio, if `PageFlags::PRIVATE`
-    /// is set.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Folio metadata view API"))]
-    #[inline]
-    pub fn private(&self) -> Option<u64> {
-        self.page().private_data()
-    }
-
-    /// Take an additional reference on this folio, returning a new owned
-    /// [`Folio`] handle (Linux `folio_get`), or `None` if the reference count
-    /// could not be incremented.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Folio refcount API"))]
-    #[inline]
-    pub fn try_clone(&self) -> Option<Self> {
-        #[cfg(test)]
-        let ok = test_mem::incref(self.phys.as_u64())
-            .unwrap_or_else(|| crate::FRAME_ALLOCATOR.incref(self.phys.as_u64()));
-        #[cfg(not(test))]
-        let ok = crate::FRAME_ALLOCATOR.incref(self.phys.as_u64());
-        // SAFETY: `self` is a valid `Folio` and `incref` just acquired one
-        // additional owned reference.
-        ok.then(|| unsafe { Self::from_raw(self.phys) })
-    }
-
-    /// Alias for [`Folio::try_clone`] (Linux `folio_get`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "Folio refcount API"))]
-    #[inline]
-    pub fn get(&self) -> Option<Self> {
-        self.try_clone()
     }
 
     /// Consume this `Folio` and transfer its owned reference count (e.g., to a
@@ -1891,9 +1719,7 @@ impl LockedFolio {
     }
 }
 
-// ============================================================================
 // Page contents (Linux clear_page, copy_page, kmap_local_page)
-// ============================================================================
 
 /// The bytes of the 4KB page frame at `phys`, through the direct map
 ///
@@ -2006,17 +1832,24 @@ pub unsafe fn copy_from_frame_racy(dst: &mut [u8], phys: PhysAddr, off: usize) {
     }
 }
 
-/// Release a mapping word taken off a page: an `anon_vma` reference
-pub fn put_mapping(word: u64) {
-    if word & 1 != 0 && word & !1 != 0 {
-        // SAFETY: anonymous mappings hold one reference (`set_anon_mapping`)
-        unsafe { Arc::decrement_strong_count((word & !1) as *const AnonVma) };
+/// The `anon_vma` reference a mapping word taken off a page carries:
+/// None for a word that is not an anonymous mapping
+///
+/// # Safety
+/// `word` was swapped out of a page's `mapping`, so the reference an
+/// anonymous page holds (`Page::set_anon_mapping`) is the caller's to
+/// take, once.
+unsafe fn take_anon(word: u64) -> Option<Arc<AnonVma>> {
+    if word & 1 == 0 || word & !1 == 0 {
+        return None;
     }
+    // SAFETY: `set_anon_mapping` stored `Arc::as_ptr() | 1` and left
+    // its reference with the page; the swap took it off (the caller's
+    // contract)
+    Some(unsafe { Arc::from_raw((word & !1) as *const AnonVma) })
 }
 
-// ============================================================================
 // vmemmap
-// ============================================================================
 
 /// Pfns per memory section (128MB, Linux `SECTION_SIZE_BITS` 27)
 pub const SECTION_PFNS: u64 = 1 << (27 - PAGE_SHIFT);
@@ -2140,9 +1973,7 @@ pub fn vmemmap_init() {
     }
 }
 
-// ============================================================================
 // Host-test RAM / vmemmap / FrameAllocator harness
-// ============================================================================
 
 #[cfg(test)]
 pub(in crate::mm::alloc) mod test_mem {
@@ -2280,22 +2111,7 @@ pub(in crate::mm::alloc) mod test_mem {
             true
         })
     }
-
-    pub(super) fn incref(phys: u64) -> Option<bool> {
-        CTX.with(|c| {
-            let borrow = c.borrow();
-            let ctx = borrow.as_ref()?;
-            // SAFETY: `ctx.alloc` points to the live boxed `FrameAllocator`
-            // owned by the active `TestMemGuard` on this thread.
-            let a = unsafe { &*ctx.alloc };
-            Some(a.incref(phys))
-        })
-    }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -2413,7 +2229,8 @@ mod tests {
         let page = Page::new();
         page.set_anon_mapping(&av);
         assert_eq!(Arc::strong_count(&av), 2);
-        let got = page.get_anon_vma().unwrap();
+        // SAFETY: the test's own page, never freed
+        let got = unsafe { page.get_anon_vma() }.unwrap();
         assert!(Arc::ptr_eq(&got, &av));
         drop(got);
         // Re-setting releases the old reference
@@ -2435,7 +2252,7 @@ mod tests {
         page.clear_flag(PageFlags::ANON_EXCL);
         assert!(!page.anon_exclusive());
         page.set_anon_exclusive();
-        put_mapping(page.free_prepare());
+        drop(page.free_prepare());
         assert!(!page.anon_exclusive());
     }
 
@@ -2452,7 +2269,7 @@ mod tests {
         assert_eq!(page.mapcount(), 0);
         assert_eq!(page.index(), 0);
         assert_eq!(Arc::strong_count(&av), 2);
-        put_mapping(m);
+        assert!(m.is_some_and(|m| Arc::ptr_eq(&m, &av)));
         assert_eq!(Arc::strong_count(&av), 1);
     }
 
@@ -2481,23 +2298,21 @@ mod tests {
         assert_eq!(p.compound_order(), 0);
 
         b.mark_compound_tail(0x100);
-        assert!(p.is_tail());
-        assert_eq!(b.compound_head_pfn(), 0x100);
+        assert_eq!(p.flags_relaxed(), PageFlags::TAIL);
         b.split_tail(PageFlags::SWAPBACKED, 2, 0x4001);
-        assert!(!p.is_tail());
+        assert!(!p.flags_relaxed().contains(PageFlags::TAIL));
         assert!(p.is_swapbacked());
         assert_eq!(p.refcount(), 2);
         assert_eq!(p.memcg_id(), 0x4001);
         p.set_memcg_id(0x8002);
         assert_eq!(p.memcg_id(), 0x8002);
 
-        // SlabPage view: checked access, freelist, inuse, links, cache ptr
+        // SlabPage view: freelist, inuse, links, cache ptr
         let sp = Page::new();
         sp.clear_flag(PageFlags::RESERVED);
-        assert!(sp.try_as_slab().is_none());
+        assert!(!sp.is_slab());
         let slab = sp.init_slab(0xDEAD_BEE0, 0xCAFE_0000);
         assert!(sp.is_slab());
-        assert!(sp.try_as_slab().is_some());
         assert_eq!(slab.cache_ptr(), 0xDEAD_BEE0);
         assert_eq!(slab.freelist(), 0xCAFE_0000);
         assert_eq!(slab.inuse(), 0);
@@ -2511,7 +2326,6 @@ mod tests {
         assert_eq!(slab.prev(), 0x2000);
         slab.deinit();
         assert!(!sp.is_slab());
-        assert!(sp.try_as_slab().is_none());
 
         // LruPage view: links and LRU flags
         let lp = Page::new();
@@ -2553,24 +2367,23 @@ mod tests {
         let initial_free = fa.free_frames();
         assert_eq!(initial_free, 63);
 
-        // Single 4 KiB frame: alloc, mutate via slice, zeroed(), RAII drop
+        // Single 4 KiB frame: alloc, mutate via slice, clear(), RAII drop
         {
             let mut f = fa.alloc_frame().expect("alloc_frame");
-            assert_eq!(f.order(), 0);
             assert_eq!(f.size(), 4096);
             assert_eq!(fa.free_frames(), initial_free - 1);
-            assert_eq!(f.as_slice()[0], 0xA5);
-            f.as_mut_slice()[0] = 0x42;
-            assert_eq!(f.as_slice()[0], 0x42);
-            let f = f.zeroed();
-            assert!(f.as_slice().iter().all(|&b| b == 0));
+            assert_eq!(f.as_bytes()[0], 0xA5);
+            f.as_bytes_mut()[0] = 0x42;
+            assert_eq!(f.as_bytes()[0], 0x42);
+            f.clear();
+            assert!(f.as_bytes().iter().all(|&b| b == 0));
         }
         assert_eq!(fa.free_frames(), initial_free);
 
         // alloc_zeroed_frame zeroes backing RAM automatically
         {
             let f = fa.alloc_zeroed_frame().expect("alloc_zeroed_frame");
-            assert!(f.as_slice().iter().all(|&b| b == 0));
+            assert!(f.as_bytes().iter().all(|&b| b == 0));
             assert_eq!(fa.free_frames(), initial_free - 1);
         }
         assert_eq!(fa.free_frames(), initial_free);
@@ -2593,70 +2406,40 @@ mod tests {
         // Multi-page order-2 allocation (4 contiguous frames = 16 KiB)
         {
             let mut blk = fa.alloc_order(2, Gfp::KERNEL).expect("alloc_order(2)");
-            assert_eq!(blk.order(), 2);
             assert_eq!(blk.size(), 4 * 4096);
             assert_eq!(blk.phys_u64() & (4 * 4096 - 1), 0);
             assert_eq!(fa.free_frames(), initial_free - 4);
-            blk.as_mut_slice()[16383] = 0x77;
-            assert_eq!(blk.as_slice()[16383], 0x77);
+            blk.as_bytes_mut()[16383] = 0x77;
+            assert_eq!(blk.as_bytes()[16383], 0x77);
         }
         assert_eq!(fa.free_frames(), initial_free);
     }
 
     #[test]
-    fn folio_raii_metadata_and_compound_clone() {
+    fn folio_raii_releases_its_reference() {
         const BASE: u64 = 0x4020_0000;
         let guard = test_mem::TestMemGuard::new(BASE, 64);
         let fa = guard.alloc();
         let initial_free = fa.free_frames();
 
-        // Order-0 folio: metadata accessors + try_clone/get refcounting
+        // Order-0 folio: one reference, released on drop
         {
             let folio = fa.alloc_folio(0, Gfp::KERNEL).expect("alloc_folio(0)");
-            assert_eq!(folio.order(), 0);
-            assert_eq!(folio.nr_pages(), 1);
-            assert_eq!(folio.refcount(), 1);
-            assert_eq!(folio.mapcount(), 0);
-
-            let pg = folio.page();
-            pg.set_mapping_key(0x1000_2000);
-            pg.set_index(77);
-            pg.attach_private_data(0xBEEF);
-            assert_eq!(folio.mapping(), 0x1000_2000);
-            assert_eq!(folio.index(), 77);
-            assert_eq!(folio.private(), Some(0xBEEF));
-            assert!(folio.flags().contains(PageFlags::PRIVATE));
-            assert_eq!(pg.detach_private_data(), Some(0xBEEF));
-            assert_eq!(folio.private(), None);
-            pg.clear_mapping_key();
-            assert_eq!(folio.mapping(), 0);
-
-            let clone = folio.try_clone().expect("try_clone");
-            assert_eq!(clone.phys(), folio.phys());
-            assert_eq!(folio.refcount(), 2);
-            let clone2 = folio.get().expect("get");
-            assert_eq!(folio.refcount(), 3);
-            drop(clone2);
-            assert_eq!(folio.refcount(), 2);
-            drop(clone);
-            assert_eq!(folio.refcount(), 1);
+            let pg = phys_to_page(folio.phys()).expect("page");
+            assert_eq!(pg.compound_order(), 0);
+            assert_eq!(pg.refcount(), 1);
+            assert_eq!(fa.free_frames(), initial_free - 1);
         }
         assert_eq!(fa.free_frames(), initial_free);
 
         // Compound order-2 folio (4 pages, Gfp::COMP set automatically)
         {
             let compound = fa.alloc_folio(2, Gfp::KERNEL).expect("alloc_folio(2)");
-            assert_eq!(compound.order(), 2);
-            assert_eq!(compound.nr_pages(), 4);
-            assert!(compound.flags().contains(PageFlags::HEAD));
-            assert_eq!(compound.refcount(), 1);
+            let pg = phys_to_page(compound.phys()).expect("page");
+            assert_eq!(pg.compound_order(), 2);
+            assert!(pg.flags().contains(PageFlags::HEAD));
+            assert_eq!(pg.refcount(), 1);
             assert_eq!(fa.free_frames(), initial_free - 4);
-
-            let extra = compound.get().expect("compound get");
-            assert_eq!(compound.refcount(), 2);
-            drop(compound);
-            assert_eq!(fa.free_frames(), initial_free - 4);
-            drop(extra);
         }
         assert_eq!(fa.free_frames(), initial_free);
     }

@@ -16,19 +16,14 @@ use super::percpu::{write_fs_base, write_user_gsbase};
 
 // External assembly functions from switch_to.S
 unsafe extern "C" {
-    /// Switch from current task context to new task context
-    ///
-    /// Arguments:
-    ///   prev_sp_ptr - Pointer to prev task's saved RSP location
-    ///   next_sp - next task's saved RSP value
-    ///   new_kstack - new kernel stack top (for TSS.RSP0)
+    /// Switch from the current task, whose RSP is saved at
+    /// `prev_sp_ptr`, to the one whose saved RSP is `next_sp`;
+    /// `new_kstack` is the new kernel stack top (for TSS.RSP0)
     fn __switch_to_asm(prev_sp_ptr: *mut u64, next_sp: u64, new_kstack: u64);
 
-    /// Switch to a new task without saving current context
-    ///
-    /// Arguments:
-    ///   next_sp - next task's saved RSP value
-    ///   new_kstack - new kernel stack top (for TSS.RSP0 and SYSCALL_KERNEL_STACK)
+    /// Switch to the task whose saved RSP is `next_sp` without saving
+    /// the current context; `new_kstack` is the new kernel stack top
+    /// (for TSS.RSP0 and SYSCALL_KERNEL_STACK)
     fn __switch_to_asm_first(next_sp: u64, new_kstack: u64);
 }
 
@@ -79,11 +74,8 @@ pub struct TaskContext {
 }
 
 impl TaskContext {
-    /// Create a new context for a kernel thread
-    ///
-    /// # Arguments
-    /// * `entry` - Entry point function address
-    /// * `stack_top` - Top of the kernel stack (highest address)
+    /// Create a new context for a kernel thread that starts at `entry` on
+    /// the kernel stack whose top (highest address) is `stack_top`
     ///
     /// The stack is set up so that when context_switch restores this context,
     /// it will "return" to kernel_thread_start, which will then call the
@@ -103,7 +95,7 @@ impl TaskContext {
         // kernel stack owned exclusively by the not-yet-running thread, with
         // well over 56 bytes below `stack_top`.
         unsafe {
-            let stack = stack_top as *mut u64;
+            let stack = crate::util::addr::kstack::<u64>(stack_top);
             // Write return address (popped last by `ret`)
             *stack.sub(1) = kernel_thread_start as *const () as u64;
             // Write callee-saved registers in pop order: rbp, rbx, r12, r13, r14, r15
@@ -208,11 +200,9 @@ extern "C" fn ret_from_fork(fpu: *const FpuArea) -> *mut super::PtRegs {
 }
 
 impl TaskContext {
-    /// Create a new context for a clone/fork child
-    ///
-    /// # Arguments
-    /// * `kstack_with_trapframe` - Where the child's first switch frame
-    ///   ends: its saved FP state (below its pt_regs)
+    /// Create a new context for a clone/fork child. `kstack_with_trapframe`
+    /// is where the child's first switch frame ends: its saved FP state
+    /// (below its pt_regs).
     ///
     /// When context_switch restores this context, it will jump to clone_child_entry
     /// which returns to user mode through the child's pt_regs.
@@ -235,7 +225,7 @@ impl TaskContext {
         // state on its newly allocated kernel stack, with at least 56 bytes
         // of writable stack space below it.
         unsafe {
-            let frame_base = kstack_with_trapframe as *mut u64;
+            let frame_base = crate::util::addr::kstack::<u64>(kstack_with_trapframe);
             // Write return address (popped last by `ret`)
             *frame_base.sub(1) = clone_child_entry as *const () as u64;
             // Write callee-saved registers in pop order: rbp, rbx, r12, r13, r14, r15
@@ -259,6 +249,10 @@ impl TaskContext {
 /// Switch from the current task context to a new task context
 ///
 /// Follows Linux kernel pattern: handle TLS in Rust wrapper, then call pure-asm switch.
+/// The current context is saved to `old_ctx` and `new_ctx` restored;
+/// `new_kstack` is the next task's kernel stack top (for TSS.RSP0),
+/// `next_tls` its user TLS register value and `next_gs` its user GS
+/// base (swapped in on its return to user).
 ///
 /// # Safety
 /// - `old_ctx` must point to valid, writable memory for storing the current context
@@ -266,13 +260,6 @@ impl TaskContext {
 /// - `new_kstack` must be a valid kernel stack top address
 /// - the next task's address space is loaded (`mm::pgtable::tlb::switch_mm`)
 /// - Interrupts should be disabled during the switch
-///
-/// # Arguments
-/// * `old_ctx` - Where to save the current task's context
-/// * `new_ctx` - The context to restore
-/// * `new_kstack` - New kernel stack top (for TSS.RSP0)
-/// * `next_tls` - its user TLS register value
-/// * `next_gs` - its user GS base (swapped in on its return to user)
 pub unsafe fn context_switch(
     old_ctx: *mut TaskContext,
     new_ctx: *const TaskContext,
@@ -339,9 +326,7 @@ pub unsafe fn context_switch_first(
     }
 }
 
-// ============================================================================
 // ContextOps trait implementation
-// ============================================================================
 
 use crate::arch::ContextOps;
 

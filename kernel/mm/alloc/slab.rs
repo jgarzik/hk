@@ -16,7 +16,7 @@
 //! each empty slab to the page allocator only a grace period after it
 //! left the cache's lists (Linux free_slab's call_rcu, on an `RcuHead`
 //! in the slab's head struct page over its list links, free list and
-//! counts: `Page::slab_rcu_head`): a freed object is reused at
+//! counts: `SlabPage::rcu_head`): a freed object is reused at
 //! once, but its memory stays an object of the cache while an RCU
 //! reader may still hold its address. Its constructor (Linux ctor) sets
 //! the type-stable part of each object when its slab is made; the cache
@@ -44,11 +44,28 @@ const KEEP_EMPTY: usize = 2;
 
 /// Where slabs come from: the page allocator through the direct map
 /// (host tests use their own)
-pub trait SlabPages: Sync {
-    /// A naturally aligned block of 2^order pages (its virtual address)
-    fn alloc(&self, order: u32) -> Option<usize>;
+///
+/// # Safety
+/// A cache writes its objects into the blocks `alloc` returns and keeps
+/// its slab state in the struct pages `page` returns, so an
+/// implementation must make sure that:
+/// - a block from `alloc(order, _)` is 2^order pages of memory, aligned
+///   to its size, valid for reads and writes and used by nothing else
+///   until it is given to `free`;
+/// - `page(base)` of such a block is its head struct page, the same
+///   one each time and no other block's, and `base` of that page is
+///   the block's address.
+pub unsafe trait SlabPages: Sync {
+    /// A naturally aligned block of 2^order pages (its virtual
+    /// address), with `gfp` added to the heap's own flags
+    /// (`Gfp::NORETRY` from a caller with a fallback)
+    fn alloc(&self, order: u32, gfp: Gfp) -> Option<usize>;
     /// Give back a block from `alloc`
-    fn free(&self, base: usize, order: u32);
+    ///
+    /// # Safety
+    /// `base` came from `alloc(order, _)` of this source, is given
+    /// back once, and nothing uses the block any more.
+    unsafe fn free(&self, base: usize, order: u32);
     /// The struct page of the block at `base`
     fn page(&self, base: usize) -> &Page;
     /// The block whose first struct page is `pg` (Linux slab_address)
@@ -87,17 +104,22 @@ struct Lists {
     active: usize,
 }
 
-/// Cache flag: memory stays type-stable for a grace period (Linux
-/// SLAB_TYPESAFE_BY_RCU)
-const SLAB_TYPESAFE_BY_RCU: u32 = 1;
+bitflags::bitflags! {
+    /// Cache flags (Linux slab_flags_t)
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct SlabFlags: u32 {
+        /// Memory stays type-stable for a grace period (Linux
+        /// SLAB_TYPESAFE_BY_RCU)
+        const TYPESAFE_BY_RCU = 1 << 0;
+    }
+}
 
 /// A cache of equally sized objects (Linux struct kmem_cache)
 pub struct KmemCache {
     pub name: &'static str,
     /// Object stride (size rounded up to the alignment)
     size: usize,
-    /// SLAB_TYPESAFE_BY_RCU or 0
-    flags: u32,
+    flags: SlabFlags,
     /// Where a free object links the next (Linux kmem_cache->offset)
     freeptr: usize,
     /// Sets a fresh object up (Linux kmem_cache->ctor)
@@ -159,7 +181,7 @@ impl KmemCache {
         Self {
             name,
             size,
-            flags: 0,
+            flags: SlabFlags::empty(),
             freeptr: 0,
             ctor: None,
             obj,
@@ -202,7 +224,7 @@ impl KmemCache {
     ) -> Self {
         assert!(freeptr.is_multiple_of(8) && freeptr + 8 <= size);
         let mut c = Self::new(name, size, align, src, cpu);
-        c.flags = SLAB_TYPESAFE_BY_RCU;
+        c.flags = SlabFlags::TYPESAFE_BY_RCU;
         c.freeptr = freeptr;
         c.ctor = Some(ctor);
         c
@@ -235,9 +257,7 @@ impl KmemCache {
         (obj + self.freeptr) as *mut usize
     }
 
-    // ------------------------------------------------------------------
     // Slab lists (under list_lock)
-    // ------------------------------------------------------------------
 
     fn push(&self, list: &mut usize, base: usize) {
         let s = self.slab(base);
@@ -368,13 +388,11 @@ impl KmemCache {
         freed_slabs << self.order
     }
 
-    // ------------------------------------------------------------------
     // Slabs from the page allocator
-    // ------------------------------------------------------------------
 
     /// A new slab, all objects free, on the empty list
-    fn grow(&self) -> bool {
-        let Some(base) = self.src.alloc(self.order) else {
+    fn grow(&self, gfp: Gfp) -> bool {
+        let Some(base) = self.src.alloc(self.order, gfp) else {
             return false;
         };
         let pg = self.head(base);
@@ -402,7 +420,7 @@ impl KmemCache {
     /// free_slab): to the page allocator, a grace period later for a
     /// type-stable cache (no list_lock held)
     fn discard(&self, base: usize) {
-        if self.flags & SLAB_TYPESAFE_BY_RCU == 0 {
+        if !self.flags.contains(SlabFlags::TYPESAFE_BY_RCU) {
             self.release(base);
             return;
         }
@@ -450,18 +468,21 @@ impl KmemCache {
     fn release(&self, base: usize) {
         self.slab(base).deinit();
         self.nr_slabs.fetch_sub(1, Ordering::Relaxed);
-        self.src.free(base, self.order);
+        // SAFETY: a slab of this cache, so a block from `src.alloc` of
+        // this order (`grow`); empty and off every list, released once
+        unsafe { self.src.free(base, self.order) };
     }
 
-    // ------------------------------------------------------------------
     // Allocation and free
-    // ------------------------------------------------------------------
 
     /// This CPU's array (None: no per-CPU data yet)
     ///
     /// # Safety
     /// Interrupts are off until the returned borrow ends.
-    #[expect(clippy::mut_from_ref)]
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "UnsafeCell accessor: this CPU's cell, borrowed with interrupts off"
+    )]
     unsafe fn array(&self) -> Option<&mut ArrayCache> {
         // SAFETY: only this CPU uses its cell, and interrupts are off
         this_cpu().map(|c| unsafe { &mut *self.cpu.get(c as u32).0.get() })
@@ -514,6 +535,12 @@ impl KmemCache {
     /// GFP_KERNEL (reclaiming) where the caller may sleep (Linux
     /// cache_grow_begin enables interrupts for a blocking allocation).
     pub fn alloc(&self) -> *mut u8 {
+        self.alloc_gfp(Gfp::empty())
+    }
+
+    /// [`Self::alloc`] with `gfp` added to the flags of a new slab's
+    /// pages, if one has to be made
+    pub fn alloc_gfp(&self, gfp: Gfp) -> *mut u8 {
         loop {
             let obj = {
                 let _irq = local_irq_guard();
@@ -533,14 +560,18 @@ impl KmemCache {
             if obj != 0 {
                 return obj as *mut u8;
             }
-            if !self.grow() {
+            if !self.grow(gfp) {
                 return core::ptr::null_mut();
             }
         }
     }
 
     /// Free an object of this cache
-    pub fn free(&self, obj: *mut u8) {
+    ///
+    /// # Safety
+    /// `obj` came from this cache's `alloc` or `alloc_gfp`, is freed
+    /// once, and nothing uses it any more.
+    pub unsafe fn free(&self, obj: *mut u8) {
         let _irq = local_irq_guard();
         // SAFETY: interrupts are off
         match unsafe { self.array() } {
@@ -590,9 +621,7 @@ unsafe fn rcu_free_slab(p: *const ()) {
     c.release(c.src.base(pg));
 }
 
-// ============================================================================
 // Slabs from the page allocator
-// ============================================================================
 
 /// Slab pages from `FRAME_ALLOCATOR`, used through the direct map
 pub struct KernelPages;
@@ -626,15 +655,17 @@ pub(crate) fn heap_gfp() -> Gfp {
     Gfp::KERNEL
 }
 
-impl SlabPages for KernelPages {
-    fn alloc(&self, order: u32) -> Option<usize> {
-        // NOFAIL: the heap backs infallible allocations, its failure a
-        // panic; failslab injects into its fallible ones
-        let pa = crate::FRAME_ALLOCATOR.alloc_pages(order, heap_gfp().with(Gfp::NOFAIL))?;
+// SAFETY: a block is 2^order frames the page allocator handed out,
+// naturally aligned, reached through the direct map and no one else's
+// until freed; `page` and `base` convert between the block's address
+// and its first frame's struct page, one to one
+unsafe impl SlabPages for KernelPages {
+    fn alloc(&self, order: u32, gfp: Gfp) -> Option<usize> {
+        let pa = crate::FRAME_ALLOCATOR.alloc_pages(order, heap_gfp() | Gfp::HEAP | gfp)?;
         Some(crate::arch::phys_to_virt(pa) as usize)
     }
 
-    fn free(&self, base: usize, order: u32) {
+    unsafe fn free(&self, base: usize, order: u32) {
         crate::FRAME_ALLOCATOR.free_pages(crate::arch::virt_to_phys(base as u64), order);
     }
 
@@ -654,9 +685,7 @@ impl SlabPages for KernelPages {
 
 pub static KERNEL_PAGES: KernelPages = KernelPages;
 
-// ============================================================================
 // kmalloc
-// ============================================================================
 
 /// kmalloc size classes (Linux kmalloc caches: powers of two plus 96
 /// and 192, up to 8KB; larger allocations take pages directly)
@@ -697,9 +726,7 @@ fn large_order(size: usize, align: usize) -> u32 {
     pages.next_power_of_two().trailing_zeros()
 }
 
-// ============================================================================
 // Named caches
-// ============================================================================
 
 const fn box_of<T>() -> (usize, usize) {
     (core::mem::size_of::<T>(), core::mem::align_of::<T>())
@@ -798,25 +825,31 @@ fn cache_for(size: usize, align: usize) -> Option<&'static KmemCache> {
     kmalloc_index(size, align).map(|i| &KMALLOC[i])
 }
 
-/// Allocate for `layout` (null if out of memory)
-pub fn kmalloc(size: usize, align: usize) -> *mut u8 {
+/// Allocate for `layout` (null if out of memory), with `gfp` added to
+/// the heap's flags for the pages it takes (`Gfp::NORETRY` from a
+/// caller with a fallback: Linux kvmalloc's kmalloc attempt)
+pub fn kmalloc(size: usize, align: usize, gfp: Gfp) -> *mut u8 {
     match cache_for(size, align) {
-        Some(c) => c.alloc(),
+        Some(c) => c.alloc_gfp(gfp),
         None => {
             let order = large_order(size, align);
-            // NOFAIL as the slab refills: the heap backs infallible
-            // allocations too (fallible callers have failslab)
             crate::FRAME_ALLOCATOR
-                .alloc_pages(order, heap_gfp().with(Gfp::NOFAIL))
+                .alloc_pages(order, heap_gfp() | Gfp::HEAP | gfp)
                 .map_or(core::ptr::null_mut(), crate::arch::phys_to_virt)
         }
     }
 }
 
 /// Free what `kmalloc(size, align)` returned
-pub fn kfree(ptr: *mut u8, size: usize, align: usize) {
+///
+/// # Safety
+/// `ptr` is a non-null pointer `kmalloc` returned for this `size` and
+/// `align`, is freed once, and nothing uses the memory any more.
+pub unsafe fn kfree(ptr: *mut u8, size: usize, align: usize) {
     match cache_for(size, align) {
-        Some(c) => c.free(ptr),
+        // SAFETY: `kmalloc` took it from this cache, the one of its
+        // size and alignment (the caller's contract)
+        Some(c) => unsafe { c.free(ptr) },
         None => {
             let pa = crate::arch::virt_to_phys(ptr as u64);
             crate::FRAME_ALLOCATOR.free_pages(pa, large_order(size, align));
@@ -833,8 +866,6 @@ pub fn fits(old: usize, new: usize, align: usize) -> bool {
     }
 }
 
-/// Bytes of slab pages (meminfo Slab; large kmallocs are page
-/// allocations, as in Linux)
 /// /proc/slabinfo (Linux slabinfo 2.1 format; active objects include
 /// those cached in per-CPU arrays, as Linux SLAB counted them)
 pub fn slabinfo() -> alloc::vec::Vec<u8> {
@@ -875,6 +906,8 @@ pub fn slabinfo() -> alloc::vec::Vec<u8> {
     out.into_bytes()
 }
 
+/// Bytes of slab pages (meminfo Slab; large kmallocs are page
+/// allocations, as in Linux)
 pub fn slab_bytes() -> usize {
     KMALLOC.iter().map(KmemCache::bytes).sum::<usize>()
         + OWN
@@ -918,10 +951,6 @@ pub struct SlabShrinker;
 pub static SLAB_SHRINKER: SlabShrinker = SlabShrinker;
 
 impl crate::mm::reclaim::shrinker::Shrinker for SlabShrinker {
-    fn name(&self) -> &'static str {
-        "slab_empty"
-    }
-
     fn count_objects(&self, _sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         empty_slab_pages()
     }
@@ -970,8 +999,11 @@ pub mod tests {
     /// The host tests' pages for `FILP_CACHE` and the like
     pub static HOST_PAGES: HostPages = HostPages::empty();
 
-    impl SlabPages for HostPages {
-        fn alloc(&self, order: u32) -> Option<usize> {
+    // SAFETY: a block is a fresh host allocation of 4096 << order
+    // bytes aligned to its size, with a struct page of its own in
+    // `pages` under its address until freed
+    unsafe impl SlabPages for HostPages {
+        fn alloc(&self, order: u32, _gfp: Gfp) -> Option<usize> {
             let l = Layout::from_size_align(4096 << order, 4096 << order).unwrap();
             // SAFETY: non-zero power-of-two layout for host test slab page.
             let p = unsafe { std::alloc::alloc(l) } as usize;
@@ -980,7 +1012,7 @@ pub mod tests {
             self.live.fetch_add(1, Ordering::Relaxed);
             Some(p)
         }
-        fn free(&self, base: usize, order: u32) {
+        unsafe fn free(&self, base: usize, order: u32) {
             let l = Layout::from_size_align(4096 << order, 4096 << order).unwrap();
             self.pages.lock().unwrap().remove(&base).unwrap();
             self.live.fetch_sub(1, Ordering::Relaxed);
@@ -1024,7 +1056,11 @@ pub mod tests {
         )))
     }
 
+    /// A cache of the test's own, on which the calling thread plays
+    /// CPU 0 (its array is this test's alone; threads the test starts
+    /// are no CPU)
     fn cache(size: usize, align: usize) -> (&'static KmemCache, &'static HostPages) {
+        crate::mm::alloc::page_alloc::TEST_CPU.with(|c| c.set(Some(0)));
         let src = HostPages::new();
         let c = Box::leak(Box::new(KmemCache::new("test", size, align, src, cpus())));
         (c, src)
@@ -1049,6 +1085,7 @@ pub mod tests {
     }
 
     fn typesafe() -> (&'static KmemCache, &'static HostPages) {
+        crate::mm::alloc::page_alloc::TEST_CPU.with(|c| c.set(Some(0)));
         let src = HostPages::new();
         let (s, a) = box_of::<Stable>();
         // SAFETY: leaked, never dropped; `stable_ctor` takes a fresh one
@@ -1075,7 +1112,8 @@ pub mod tests {
             unsafe { (*(o as *mut Stable)).body = [!0; 7] };
         }
         for &o in &v {
-            c.free(o as *mut u8);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o as *mut u8) };
             // Freed: still what its user left
             assert_eq!(state(o).load(Ordering::Relaxed), o as u64);
         }
@@ -1100,11 +1138,13 @@ pub mod tests {
         let bytes = c.bytes();
         let (a, b) = v.split_at(v.len() / 2);
         for &o in a {
-            c.free(o as *mut u8);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o as *mut u8) };
         }
         // Slabs emptied after the first ones were queued
         for &o in b {
-            c.free(o as *mut u8);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o as *mut u8) };
         }
         assert_eq!(src.live.load(Ordering::Relaxed), slabs, "none back yet");
         assert_eq!(c.bytes(), bytes, "counted until given back");
@@ -1115,6 +1155,39 @@ pub mod tests {
             "{left} of {slabs} after one grace period"
         );
         assert_eq!(c.bytes(), left * c.slab_bytes());
+    }
+
+    /// Host test threads that share a cache (the statics: `FILP_CACHE`)
+    /// never get the same object: none of them is a CPU, so none uses a
+    /// CPU's array, which only interrupts-off on one CPU keeps to one
+    /// user. Each thread marks its object, lets the others run and finds
+    /// its mark.
+    #[test]
+    fn test_threads_share_a_cache() {
+        use core::sync::atomic::AtomicU64;
+        let (c, _src) = cache(64, 8);
+        std::thread::scope(|s| {
+            for t in 1..=8u64 {
+                s.spawn(move || {
+                    for i in 0..20_000u64 {
+                        let o = c.alloc().cast::<AtomicU64>();
+                        assert!(!o.is_null());
+                        let mark = (t << 32) | i;
+                        // SAFETY: a fresh 64-byte object of `c`, this
+                        // thread's until it frees it; atomic, so that
+                        // a second owner (the failure) is no data race
+                        let a = unsafe {
+                            o.write(AtomicU64::new(mark));
+                            &*o
+                        };
+                        std::thread::yield_now();
+                        assert_eq!(a.load(Ordering::Relaxed), mark, "an object with two owners");
+                        // SAFETY: an object of `c`, freed once
+                        unsafe { c.free(o.cast()) };
+                    }
+                });
+            }
+        });
     }
 
     #[test]
@@ -1136,7 +1209,8 @@ pub mod tests {
         }
         let slabs = src.live.load(Ordering::Relaxed);
         for o in v.drain(..) {
-            c.free(o as *mut u8);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o as *mut u8) };
         }
         // Empty slabs went back (but a few kept and the CPU's array)
         let left = src.live.load(Ordering::Relaxed);
@@ -1145,7 +1219,8 @@ pub mod tests {
         let before = src.live.load(Ordering::Relaxed);
         for _ in 0..10_000 {
             let o = c.alloc();
-            c.free(o);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o) };
         }
         assert_eq!(src.live.load(Ordering::Relaxed), before);
     }
@@ -1160,7 +1235,8 @@ pub mod tests {
         assert_eq!(src.live.load(Ordering::Relaxed), 3);
         assert_eq!(c.bytes(), 3 * 32768);
         for o in v {
-            c.free(o as *mut u8);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o as *mut u8) };
         }
     }
 
@@ -1171,7 +1247,8 @@ pub mod tests {
         let slabs = src.live.load(Ordering::Relaxed);
         // Free every other object: slabs become partial, none empty
         for &o in v.iter().step_by(2) {
-            c.free(o as *mut u8);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o as *mut u8) };
         }
         for _ in 0..32 {
             assert!(!c.alloc().is_null());
@@ -1220,7 +1297,7 @@ pub mod tests {
             if let Some(o) = c.list_alloc(&mut c.list_lock.lock()) {
                 break o;
             }
-            assert!(c.grow());
+            assert!(c.grow(Gfp::empty()));
         };
         let v: Vec<usize> = (0..500).map(|_| take()).collect();
         for o in v {

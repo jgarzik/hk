@@ -1,12 +1,22 @@
-//! Sleeping locks (Linux kernel/locking): `Mutex` (struct mutex) and
-//! `RwSem` (struct rw_semaphore)
+//! Locking and synchronization (Linux kernel/locking, kernel/rcu,
+//! kernel/sched/wait.c); lock order and IRQ classes: `doc/LOCKING.md`
 //!
-//! A contended lock sleeps on a wait queue instead of spinning, so a
-//! holder may block (page locks, block I/O, user page faults). Rules:
-//! thread context only, never taken in IRQ context or while holding a
-//! spinlock (`might_sleep` checks the preempt count, which every spin
-//! lock raises); sleeping locks order above every spinlock. Before
-//! scheduling is enabled (early boot) a contended lock spins.
+//! Spinning locks (`spin`): `Spinlock`, `SpinRwLock` and their
+//! IRQ-disabling forms `IrqSpinlock`, `IrqRwLock`, over `qspinlock` and
+//! `qrwlock`. Sleeping locks: `Mutex` (struct mutex) and `RwSem`
+//! (struct rw_semaphore). Lockless readers: `SeqLock` / `SeqCount` and
+//! `rcu`. Waiting: `waitqueue` and `completion`. `locked_by`, `sole`
+//! and `racy` are cells whose access rule is a named lock, a single
+//! writer, or stated at each access; `lockdep` checks lock order and
+//! sleeping in atomic context at run time.
+//!
+//! A contended sleeping lock sleeps on a wait queue instead of
+//! spinning, so a holder may block (page locks, block I/O, user page
+//! faults). Rules: thread context only, never taken in IRQ context or
+//! while holding a spinlock (`might_sleep` checks the preempt count,
+//! which every spin lock raises); sleeping locks order above every
+//! spinlock. Before scheduling is enabled (early boot) a contended
+//! sleeping lock spins.
 
 pub mod completion;
 pub mod waitqueue;

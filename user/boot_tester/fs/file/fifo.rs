@@ -15,6 +15,8 @@
 //!   does once a writer came and went
 //! - FIFO_POLLHUP_PRESENT: a reader that opened while a writer was
 //!   there gets POLLHUP when that writer closes
+//! - FIFO_POLLHUP_DATA: data left by a writer that closed reads POLLIN
+//!   and POLLHUP together, POLLHUP alone once drained
 //! - FIFO_SPLICE: a FIFO is a pipe to splice and tee (Linux
 //!   get_pipe_info); splice into a FIFO open only for reading is EBADF;
 //!   preadv2 RWF_NOWAIT of a FIFO is EOPNOTSUPP (no FMODE_NOWAIT), not a
@@ -51,6 +53,7 @@ pub fn run_tests() {
     rdwr();
     pollhup();
     pollhup_present();
+    pollhup_data();
     splice();
     rdonly_inject();
     sys_unlink(PATH);
@@ -198,6 +201,38 @@ fn pollhup_present() {
     close(r1);
     close(r2);
     report_step(n, if p.revents & POLLHUP != 0 { 0 } else { 2 });
+}
+
+fn pollhup_data() {
+    let n = b"FIFO_POLLHUP_DATA";
+    let r = open(O_RDONLY | O_NONBLOCK);
+    let w = open(O_WRONLY | O_NONBLOCK);
+    if r < 0 || w < 0 || sys_write(w as u64, b"x") != 1 {
+        close(r);
+        close(w);
+        return report_step(n, 1);
+    }
+    close(w);
+    let poll = || {
+        let mut p = PollFd::new(r as i32, POLLIN);
+        sys_poll(core::slice::from_mut(&mut p), 0);
+        p.revents
+    };
+    let full = poll();
+    let mut b = [0u8; 4];
+    let got = sys_read(r as u64, &mut b);
+    let empty = poll();
+    close(r);
+    let step = if full != POLLIN | POLLHUP {
+        2
+    } else if got != 1 {
+        3
+    } else if empty != POLLHUP {
+        4
+    } else {
+        0
+    };
+    report_step(n, step);
 }
 
 fn splice() {

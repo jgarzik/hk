@@ -11,7 +11,7 @@ use crate::net::inet6::af_inet6;
 use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::msg::{MSG_DONTWAIT, SendMsg};
 use crate::net::socket::AF_UNSPEC;
-use crate::net::tcp::af_ops::{IPV4_SPECIFIC, IPV6_MAPPED, IPV6_SPECIFIC, TcpAfOps, is_any_addr};
+use crate::net::tcp::af_ops::{IPV4_SPECIFIC, IPV6_MAPPED, IPV6_SPECIFIC, TcpAfOps};
 use crate::net::tcp::cb::{Open, Out, TcpCb};
 use crate::net::tcp::output::Tuple;
 use crate::net::uapi::Family;
@@ -121,7 +121,7 @@ impl TcpSock {
         let snap = {
             let mut ad = self.addr.lock();
             ad.saddr = rt.saddr;
-            if is_any_addr(ad.rcv_saddr) {
+            if ad.rcv_saddr.is_any() {
                 ad.rcv_saddr = rt.saddr;
             }
             ad.sport = t.lport;
@@ -226,16 +226,7 @@ impl TcpSock {
         let a = self.addr();
         let net = &self.sk.net;
         let k = metrics::Key::of(net);
-        metrics::cache_set(
-            k,
-            a.saddr,
-            a.daddr,
-            f.mss,
-            f.cookie,
-            f.syn_lost,
-            f.try_exp,
-            now_ms(),
-        );
+        metrics::cache_set(k, a.saddr, a.daddr, f, now_ms());
     }
 
     /// Linux tcp_fastopen_active_disable_ofo_check, as the connection
@@ -284,7 +275,7 @@ impl TcpSock {
             return (0, Err(KernelError::AlreadyInProgress));
         }
         g.fastopen_req = true;
-        let mut out = self.out();
+        let mut out = self.owner_out();
         let mut copied = 0;
         let r = if g.cb.handshake.is_deferred() {
             copied = self.syn_data(g, &mut out, m);
@@ -426,7 +417,7 @@ impl TcpSock {
             return Ok(());
         }
         let e = self.sk.take_err().unwrap_or(KernelError::ConnectionAborted);
-        let mut out = self.out();
+        let mut out = self.owner_out();
         self.disconnect_locked(g, &mut out);
         self.finish(g, &mut out);
         self.reset_addrs();

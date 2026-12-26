@@ -31,9 +31,7 @@ use super::{
     task_nsproxy,
 };
 
-// ============================================================================
 // PidEntry Table Model (Linux `fs/proc/base.c`: `struct pid_entry`)
-// ============================================================================
 
 /// Operations for a regular file in `/proc/<pid>/` or `/proc/<pid>/task/<tid>/`.
 pub trait PidFileOps: Send + Sync {
@@ -126,9 +124,7 @@ impl PidEntry {
     }
 }
 
-// ============================================================================
 // Concrete PidFileOps and PidLinkOps Implementations
-// ============================================================================
 
 /// World-readable generated per-process file (`fn(&TaskRef) -> Vec<u8>`).
 struct PidPubOps(fn(&TaskRef) -> Vec<u8>);
@@ -185,7 +181,82 @@ impl PidFileOps for PidNsOps {
     }
 }
 
-/// Per-open state for address-space files (`maps`, `smaps`, `smaps_rollup`, `environ`).
+/// `/proc/<pid>/cmdline` (Linux proc_pid_cmdline_ops): no seq_file,
+/// each read copies its window of the task's argument area
+struct CmdlineOps;
+
+impl PidFileOps for CmdlineOps {
+    fn open(&self, _file: &File, _pid: &ProcPid) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        pid: &ProcPid,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        file.with_pos(at, |pos| {
+            let t = pid.task().ok_or(KernelError::NoProcess)?;
+            let n = array::read_cmdline(&t, to, *pos)?;
+            *pos += n as u64;
+            Ok(n)
+        })
+    }
+}
+
+/// `/proc/<pid>/environ` (Linux proc_environ_operations): `mm_access`
+/// at open pins the `Mm` (so a later setuid exec's is not shown); each
+/// read copies its window of that address space's environment, nothing
+/// once it has no users
+struct EnvironOps;
+
+/// What an open `environ` pinned (Linux file->private_data)
+struct EnvironOpen(Option<Arc<crate::mm::Mm>>);
+
+impl PidFileOps for EnvironOps {
+    fn open(&self, file: &File, pid: &ProcPid) -> Result<(), KernelError> {
+        let mm = match pid.task() {
+            Some(t) => mm_access(&t)?,
+            None => None,
+        };
+        let open = try_arc(EnvironOpen(mm))?;
+        file.private.call_once(|| open);
+        Ok(())
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        _pid: &ProcPid,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        let open = file.private_arc::<EnvironOpen>().ok_or(KernelError::Io)?;
+        let Some(mm) = open.0.as_ref().and_then(crate::mm::mmget_not_zero) else {
+            return Ok(0);
+        };
+        // The position moves by what was copied, also when the read
+        // then fails
+        let mut pos = at.unwrap_or_else(|| file.get_pos());
+        let r = array::read_environ(&mm, to, &mut pos);
+        if at.is_none() {
+            file.set_pos(pos);
+        }
+        r
+    }
+}
+
+/// Per-open state for address-space files (`maps`, `smaps`, `smaps_rollup`).
 struct MmOpen {
     mm: Option<Arc<crate::mm::Mm>>,
     seq: SeqFile,
@@ -409,11 +480,8 @@ static SMAPS_ROLLUP_OPS: PidMmOps = PidMmOps {
 };
 static STATUS_OPS: PidNsOps = PidNsOps(array::gen_status);
 static STAT_OPS: PidNsOps = PidNsOps(array::gen_stat);
-static CMDLINE_OPS: PidPubOps = PidPubOps(array::gen_cmdline);
-static ENVIRON_OPS: PidMmOps = PidMmOps {
-    show: array::gen_environ,
-    no_mm_esrch: false,
-};
+static CMDLINE_OPS: CmdlineOps = CmdlineOps;
+static ENVIRON_OPS: EnvironOps = EnvironOps;
 static MOUNTS_OPS: PidMntOps = PidMntOps(mounts::show_mounts);
 static MOUNTINFO_OPS: PidMntOps = PidMntOps(mounts::show_mountinfo);
 static OOM_SCORE_OPS: PidPubOps = PidPubOps(gen_oom_score);
@@ -451,9 +519,7 @@ static EXE_LINK_OPS: ExeLinkOps = ExeLinkOps;
 static CWD_LINK_OPS: CwdLinkOps = CwdLinkOps;
 static ROOT_LINK_OPS: RootLinkOps = RootLinkOps;
 
-// ============================================================================
 // Static `TGID_BASE_STUFF` and `TID_BASE_STUFF` Tables
-// ============================================================================
 
 /// Helper macro defining the entries shared by both `/proc/<pid>` and
 /// `/proc/<pid>/task/<tid>`, with optional TGID-only entries spliced in.
@@ -672,9 +738,7 @@ pub fn emit_table_entries(table: &'static [PidEntry], tid: Pid, ctx: &mut DirCon
     true
 }
 
-// ============================================================================
 // `/proc/<pid>` and `/proc/<pid>/task/<tid>` Directory Ops
-// ============================================================================
 
 /// Create a `/proc/<pid>` directory inode backed by [`TGID_BASE_STUFF`].
 pub(super) fn create_pid_dir_inode(
@@ -866,9 +930,7 @@ impl FileOps for PidBaseFops {
 
 static PID_BASE_FOPS: PidBaseFops = PidBaseFops;
 
-// ============================================================================
 // Per-PID Regular File and Symlink Ops (Dispatched via `&'static PidEntry`)
-// ============================================================================
 
 fn pid_file_entry(inode: &Inode) -> Result<(&ProcPid, &'static dyn PidFileOps), KernelError> {
     match inode.data::<ProcfsInodeData>() {
@@ -1006,9 +1068,7 @@ impl InodeOps for PidLinkIops {
 
 static PID_LINK_IOPS: PidLinkIops = PidLinkIops;
 
-// ============================================================================
 // `/proc/<pid>/ns` and `/proc/<pid>/ns/<type>`
-// ============================================================================
 
 struct PidNsDirIops;
 
@@ -1129,9 +1189,7 @@ impl InodeOps for PidNsLinkIops {
 
 static PID_NS_LINK_IOPS: PidNsLinkIops = PidNsLinkIops;
 
-// ============================================================================
 // `/proc/<pid>/fd` and `/proc/<pid>/fd/<n>`
-// ============================================================================
 
 /// Linux `proc_fd_permission`: generic DAC check, else a thread of the same
 /// thread group may still search `fd/` even when non-dumpable (owned by root).
@@ -1145,6 +1203,14 @@ fn proc_fd_permission(
         Err(_) if same => Ok(()),
         r => r,
     }
+}
+
+/// The descriptor an entry of /proc/<pid>/fd or fdinfo names (Linux
+/// proc_lookupfd_common: name_to_int)
+fn fd_of(name: &[u8]) -> Result<i32, KernelError> {
+    crate::fs::name::name_to_int(name)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or(KernelError::NotFound)
 }
 
 struct PidFdDirIops;
@@ -1167,16 +1233,12 @@ impl InodeOps for PidFdDirIops {
     }
 
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let p = dir
             .data::<ProcfsInodeData>()
             .and_then(ProcfsInodeData::pid_ref)
             .ok_or(KernelError::Io)?;
         let t = p.task().ok_or(KernelError::NotFound)?;
-        let fd: i32 = name.parse().map_err(|_| KernelError::NotFound)?;
-        if fd < 0 {
-            return Err(KernelError::NotFound);
-        }
+        let fd = fd_of(name)?;
         let file = task_files(&t)
             .and_then(|f| f.lock().get(crate::task::Fd::from_raw(fd)))
             .ok_or(KernelError::NotFound)?;
@@ -1269,9 +1331,7 @@ impl InodeOps for PidFdLinkIops {
 
 static PID_FD_LINK_IOPS: PidFdLinkIops = PidFdLinkIops;
 
-// ============================================================================
 // `/proc/<pid>/fdinfo` and `/proc/<pid>/fdinfo/<n>`
-// ============================================================================
 
 /// Linux `proc_fdinfo_permission`: `ESRCH` if gone, `EACCES` without
 /// ptrace-read access, then generic DAC. Supports RCU (`MAY_NOT_BLOCK`).
@@ -1304,16 +1364,12 @@ impl InodeOps for PidFdinfoDirIops {
     }
 
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let p = dir
             .data::<ProcfsInodeData>()
             .and_then(ProcfsInodeData::pid_ref)
             .ok_or(KernelError::Io)?;
         let t = p.task().ok_or(KernelError::NotFound)?;
-        let fd: i32 = name.parse().map_err(|_| KernelError::NotFound)?;
-        if fd < 0 {
-            return Err(KernelError::NotFound);
-        }
+        let fd = fd_of(name)?;
         let fd_exists =
             task_files(&t).is_some_and(|f| f.lock().get(crate::task::Fd::from_raw(fd)).is_some());
         if !fd_exists {
@@ -1474,15 +1530,13 @@ fn readdir_emit_fds(t: &TaskRef, ino_base: u64, file_type: FileType, ctx: &mut D
     }
 }
 
-// ============================================================================
 // `/proc/<pid>/task` Directory Ops
-// ============================================================================
 
-/// Live threads of task `t`'s thread group visible in `ns`.
+/// Live threads of task `t`'s thread group visible in `ns`; ENOMEM
 fn group_threads(
     t: &crate::task::Task,
     ns: &PidNamespace,
-) -> Vec<(*const crate::task::Task, crate::task::Tid, u32)> {
+) -> Result<Vec<(*const crate::task::Task, crate::task::Tid, u32)>, KernelError> {
     crate::task::tasklist::GlobalTaskTable::collect_group(t, |_, x| {
         if x.is_zombie() {
             return None;
@@ -1496,17 +1550,16 @@ struct PidTaskDirIops;
 
 impl InodeOps for PidTaskDirIops {
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let p = dir
             .data::<ProcfsInodeData>()
             .and_then(ProcfsInodeData::pid_ref)
             .ok_or(KernelError::Io)?;
         let t = p.task().ok_or(KernelError::NotFound)?;
-        let nr: u32 = name.parse().map_err(|_| KernelError::NotFound)?;
+        let nr = crate::fs::name::name_to_int(name).ok_or(KernelError::NotFound)?;
         let ns = opts::pid_ns(dir);
         let tp = ProcPid(crate::task::pid::find_pid(&ns, nr).ok_or(KernelError::NotFound)?);
         let thread = tp.task().ok_or(KernelError::NotFound)?;
-        let mine = group_threads(&t, &ns)
+        let mine = group_threads(&t, &ns)?
             .iter()
             .any(|&(x, _, _)| core::ptr::eq(x, Arc::as_ptr(&thread)));
         if !mine {
@@ -1549,7 +1602,7 @@ impl FileOps for PidTaskDirFops {
         if !emit_dots(file, &inode, ctx) {
             return Ok(());
         }
-        for (_, tid, nr) in group_threads(&t, &opts::pid_ns(&inode)) {
+        for (_, tid, nr) in group_threads(&t, &opts::pid_ns(&inode))? {
             if !ctx.emit(DirEntry {
                 ino: pid_ino(tid, 0),
                 file_type: FileType::Directory,
@@ -1564,9 +1617,7 @@ impl FileOps for PidTaskDirFops {
 
 static PID_TASK_DIR_FOPS: PidTaskDirFops = PidTaskDirFops;
 
-// ============================================================================
 // Shared Per-PID Helpers (Self Link, FD Links, Ownership, Generators, RW)
-// ============================================================================
 
 /// The target of `/proc/self`: reader's PID in the mount's PID namespace.
 pub(super) fn self_link(inode: &Inode) -> Result<Vec<u8>, KernelError> {

@@ -21,11 +21,8 @@ use super::redirect::{Redirect, Via};
 use super::{jobctrl, pty, vt};
 
 /// Policy defining how a TTY character device node resolves and opens its target
-/// [`Tty`] (and reports its device name and owning module).
+/// [`Tty`] (and reports its owning module).
 pub trait TtyOpenPolicy: Send + Sync {
-    /// Character device name reported by `CharDevice::name`.
-    fn name(&self) -> &str;
-
     /// Owning loadable module, if this device node belongs to a `.ko`.
     fn owner(&self) -> Option<Arc<crate::module::Module>> {
         None
@@ -40,10 +37,6 @@ pub trait TtyOpenPolicy: Send + Sync {
 pub struct TtyCharNode<P>(pub P);
 
 impl<P: TtyOpenPolicy> CharDevice for TtyCharNode<P> {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
     fn can_poll(&self) -> bool {
         true
     }
@@ -94,10 +87,6 @@ impl<P: TtyOpenPolicy> CharDevice for TtyCharNode<P> {
 pub struct DirectTty(pub Arc<Tty>);
 
 impl TtyOpenPolicy for DirectTty {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
     fn owner(&self) -> Option<Arc<crate::module::Module>> {
         self.0.owner()
     }
@@ -119,10 +108,6 @@ pub fn tty_chardev(tty: Arc<Tty>) -> TtyCharNode<DirectTty> {
 struct CurrentTtyPolicy;
 
 impl TtyOpenPolicy for CurrentTtyPolicy {
-    fn name(&self) -> &str {
-        "tty"
-    }
-
     fn open_tty(&self, file: &File) -> Result<(), KernelError> {
         let tty = jobctrl::current_tty().ok_or(KernelError::NoDeviceOrAddress)?;
         Redirect::open(file, tty, Via::Current)
@@ -137,10 +122,6 @@ impl TtyOpenPolicy for CurrentTtyPolicy {
 struct ConsolePolicy;
 
 impl TtyOpenPolicy for ConsolePolicy {
-    fn name(&self) -> &str {
-        "console"
-    }
-
     fn open_tty(&self, file: &File) -> Result<(), KernelError> {
         let tty = crate::console::console_device().ok_or(KernelError::NoDevice)?;
         Redirect::open(file, tty, Via::Console)
@@ -239,7 +220,7 @@ pub fn tty_class() -> &'static Arc<Class> {
 /// Linux `tty_devnode`: `/dev/tty` and `/dev/ptmx` are 0666.
 fn tty_devnode(d: &Device) -> Option<DevNode> {
     let dt = d.devt?;
-    if dt.major == crate::fs::chardev::major::TTYAUX && (dt.minor == 0 || dt.minor == 2) {
+    if dt.major() == crate::fs::chardev::major::TTYAUX && (dt.minor() == 0 || dt.minor() == 2) {
         return Some(DevNode {
             name: alloc::string::String::from(&*d.name()),
             mode: 0o666,
@@ -276,16 +257,13 @@ mod tests {
         });
         let tty = Tty::new_arc("ttyTest0", DevId::new(4, 90), drv);
         let node = tty_chardev(tty);
-        assert_eq!(node.name(), "ttyTest0");
         assert!(node.can_poll());
         assert!(node.owner().is_none());
 
         let console_node = TtyCharNode(ConsolePolicy);
-        assert_eq!(console_node.name(), "console");
         assert!(console_node.can_poll());
 
         let cur_node = TtyCharNode(CurrentTtyPolicy);
-        assert_eq!(cur_node.name(), "tty");
         assert!(cur_node.can_poll());
     }
 }

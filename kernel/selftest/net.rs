@@ -48,7 +48,13 @@ pub(super) fn run(check: &mut dyn FnMut(&str, bool, u64)) {
                 use crate::net::tcp::metrics;
                 let key = metrics::Key::of(&net);
                 let extra_ip = IpAddr::V4(extra);
-                metrics::cache_set(key, extra_ip, extra_ip, 1460, None, false, 0, 0);
+                let fo = crate::net::tcp::cb::FoCache {
+                    mss: 1460,
+                    cookie: None,
+                    syn_lost: false,
+                    try_exp: 0,
+                };
+                metrics::cache_set(key, extra_ip, extra_ip, &fo, 0);
                 let cached = || metrics::cache_get(key, extra_ip, extra_ip, 0).0;
                 check("netns_tfo_cached", cached() == 1460, u64::from(cached()));
                 drop(net);

@@ -1,6 +1,6 @@
 //! `IORING_OP_READ`, `WRITE`, `READV`, `WRITEV`, `READ_FIXED`, and `WRITE_FIXED`
-//! (Linux `io_uring/rw.c`), integrated into the single unified [`IoReq`] and
-//! static [`super::opdef::OP_DEFS`] dispatch table.
+//! (Linux `io_uring/rw.c`), as [`IoReq`]s dispatched through the static
+//! [`super::opdef::OP_DEFS`] table.
 //!
 //! - `O_DIRECT` I/O on an async-DIO-capable file (`kiocb::can_async_dio`) pins
 //!   user pages (or slices a registered buffer) and issues asynchronously via

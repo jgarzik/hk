@@ -214,7 +214,12 @@ pub fn accept(s: &UnixSock, nonblock: bool) -> Result<Arc<UnixSock>, KernelError
             s.peer_wait.wake_all();
             return Ok(e);
         }
-        // Receive shutdown: EINVAL (skb_recv_datagram returns no error)
+        // Linux __skb_recv_datagram: with no time to wait the empty
+        // queue is EAGAIN; only the wait sees the receive shutdown, and
+        // leaves no error, which unix_accept makes EINVAL
+        if timeo == 0 {
+            return Err(KernelError::WouldBlock);
+        }
         if super::rcv_shut(s) {
             return Err(KernelError::InvalidArgument);
         }
@@ -255,14 +260,14 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
     let mut sent = 0;
     while sent < len {
         let size = (len - sent).min(chunk_max(s));
-        match send_skb(s, &other, m, sent, size, &mut scm, nonblock, false) {
+        match send_skb(s, &other, m, sent..sent + size, &mut scm, nonblock, false) {
             Ok(()) => sent += size,
             Err(e) if sent == 0 => return Err(e),
             Err(_) => return Ok(sent),
         }
     }
     if oob {
-        match send_skb(s, &other, m, sent, 1, &mut scm, nonblock, true) {
+        match send_skb(s, &other, m, sent..sent + 1, &mut scm, nonblock, true) {
             Ok(()) => sent += 1,
             Err(e) if sent == 0 => return Err(e),
             Err(_) => {}
@@ -271,21 +276,20 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
     Ok(sent)
 }
 
-/// Queue `size` bytes at `off` as one skb, or as the out-of-band byte
-/// (`urg`, Linux queue_oob: the receiver's owner gets SIGURG)
-#[expect(clippy::too_many_arguments)]
+/// Queue the bytes `at` of the message as one skb, or as the
+/// out-of-band byte (`urg`, Linux queue_oob: the receiver's owner gets
+/// SIGURG)
 fn send_skb(
     s: &UnixSock,
     other: &Arc<UnixSock>,
     m: &mut SendMsg<'_>,
-    off: usize,
-    size: usize,
+    at: core::ops::Range<usize>,
     scm: &mut Scm,
     nonblock: bool,
     urg: bool,
 ) -> Result<(), KernelError> {
     s.wmem_wait(nonblock)?;
-    let data = m.data.take_at(off, size)?;
+    let data = m.data.take_at(at.start, at.len())?;
     let mut skb = unix_skb(&s.arc(), data)?;
     {
         let raw = Arc::get_mut(&mut skb).expect("unix_stream: unshared skb");
@@ -341,6 +345,15 @@ struct Got {
     named: bool,
 }
 
+/// What one read asks for (Linux struct unix_stream_read_state's flags
+/// and size, with unix_stream_read_generic's target)
+struct Read {
+    flags: i32,
+    size: usize,
+    /// Bytes to wait for (SO_RCVLOWAT, MSG_WAITALL)
+    target: usize,
+}
+
 /// Where the read loop goes next (Linux unix_stream_read_generic's
 /// labels)
 enum Next {
@@ -371,8 +384,13 @@ pub fn recvmsg(s: &UnixSock, m: &mut RecvMsg<'_>, flags: i32) -> Result<usize, K
     .max(1);
     let mut timeo = s.sk.rcv_timeo(flags & MSG_DONTWAIT != 0);
     let mut g = Got::default();
+    let rd = Read {
+        flags,
+        size,
+        target,
+    };
     let err = loop {
-        let last = match read_locked(s, m, flags, size, target, timeo, &mut g) {
+        let last = match read_locked(s, m, &rd, timeo, &mut g) {
             Ok(Some(last)) => last,
             Ok(None) => break None,
             Err(e) => break Some(e),
@@ -413,12 +431,11 @@ pub fn recvmsg(s: &UnixSock, m: &mut RecvMsg<'_>, flags: i32) -> Result<usize, K
 fn read_locked(
     s: &UnixSock,
     m: &mut RecvMsg<'_>,
-    flags: i32,
-    size: usize,
-    target: usize,
+    rd: &Read,
     timeo: u64,
     g: &mut Got,
 ) -> Result<Option<Option<Arc<SkBuff>>>, KernelError> {
+    let (flags, size) = (rd.flags, rd.size);
     let _io = s.iolock.lock();
     let peek = flags & MSG_PEEK != 0;
     let mut skip = s.sk.peek_offset(flags).max(0) as usize;
@@ -437,9 +454,7 @@ fn read_locked(
                 s.rq.peek()
             }
         };
-        let skb = match find(
-            s, first, &mut skip, flags, size, g.copied, target, &mut drops,
-        ) {
+        let skb = match find(s, first, &mut skip, rd, g.copied, &mut drops) {
             Next::Copy(skb) => skb,
             Next::Out(e) => return e.map_or(Ok(None), Err),
             Next::Wait(last) => {
@@ -493,17 +508,19 @@ type Drops = [Option<Arc<SkBuff>>; 2];
 /// `unix_state_lock`: past the out-of-band byte (`manage_oob`), the skb
 /// to copy from, past `skip` bytes, or what to do with none (Linux the
 /// `again` label's tests)
-#[expect(clippy::too_many_arguments)]
 fn find(
     s: &UnixSock,
     mut skb: Option<Arc<SkBuff>>,
     skip: &mut usize,
-    flags: i32,
-    size: usize,
+    rd: &Read,
     copied: usize,
-    target: usize,
     drops: &mut Drops,
 ) -> Next {
+    let Read {
+        flags,
+        size,
+        target,
+    } = *rd;
     let mut last = skb.clone();
     if let Some(cur) = skb {
         skb = manage_oob(s, cur, &mut last, flags, copied, drops);

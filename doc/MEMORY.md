@@ -187,15 +187,39 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   free memory at low reclaims (direct reclaim: swaps the oldest
   anonymous pages out, `mm/reclaim/vmscan.rs`), with no spinlock held, then
   drains the per-CPU lists and retries while reclaim frees pages. When
-  system or memcg memory is exhausted after reclaim, `mm/reclaim/oom_kill.rs`
+  reclaim frees nothing, the allocator itself (`Pgdat::may_oom`, Linux
+  __alloc_pages_may_oom; any allocation that may sleep, of order 3 or
+  less) or a memcg charge at its limit runs the OOM killer and tries
+  again: `mm/reclaim/oom_kill.rs`
   (`out_of_memory`) scores candidates by `oom_badness` (`oom_score_adj`
-  + RSS/swap/pgtables, skipping PID 1, kthreads, and `-1000`) and kills
-  the highest-scoring victim with SIGKILL, logged as
-  `Out of memory: Killed process <pid> (<comm>)`. A page read back from
-  swap keeps its slot as a clean copy, unless swap is over half full
-  (Linux `vm_swap_full`). `mlock` that cannot fault its range in fails
-  with `EAGAIN`. A kernel uaccess that finds no memory fails with
-  `EFAULT` (Linux `kernelmode_fixup_or_oops`). Past `RLIMIT_AS`,
+  + RSS/swap/pgtables, skipping the global init, kthreads, `-1000` and
+  the child of a vfork; the init of another PID namespace is a
+  candidate like any other process, Linux oom_unkillable_task) and
+  kills the highest-scoring victim with SIGKILL, logged as
+  `Out of memory: Killed process <pid> (<comm>)`; a caller or a chosen
+  task that is already exiting is only marked the victim. Every thread
+  of the victim allocates from half of the minimum reserve (Linux
+  ALLOC_OOM) and fails rather than wait for a kill. Other processes
+  sharing the victim's address space are killed with it. A victim
+  that has not exited two seconds later is reaped (`oom_reaper`,
+  Linux's): its private mappings are zapped under its `mmap_lock`
+  (read, trylock), later faults on them are SIGBUS (MMF_UNSTABLE),
+  and the address space is hidden from the OOM killer, so the next
+  round finds memory or another victim. `Gfp::NOFAIL` never comes
+  back without pages from a caller that may sleep (Linux
+  __GFP_NOFAIL): it goes round, with half of the minimum reserve
+  each time and all of it once the OOM killer has run. The heap
+  passes it for every allocation that has no error path, which is
+  all of them but the `try_*` and `kmem` forms
+  (`util::kalloc::may_fail`); its contiguous attempt for a block
+  that vmalloc can serve too is `Gfp::NORETRY` instead (Linux
+  kvmalloc), and the single pages vmalloc then takes are NOFAIL. A
+  page read back from swap keeps its slot as a clean copy, unless swap
+  is over half full (Linux `vm_swap_full`). A page fault that still
+  comes back without memory is taken again (Linux
+  pagefault_out_of_memory). `mlock` that cannot fault its range in
+  fails with `EAGAIN`. A kernel uaccess that finds no memory fails
+  with `EFAULT` (Linux `kernelmode_fixup_or_oops`). Past `RLIMIT_AS`,
   `mmap`/`mremap` fail with `ENOMEM` and `brk` keeps the break.
 - `access_ok` accepts a range only if it ends at or below `TASK_SIZE`;
   SMAP (x86) and PAN (arm64) catch stray kernel accesses to user memory.
@@ -205,7 +229,8 @@ Linux: `Documentation/arch/arm64/memory.rst`.
 
 An address space is an `Mm` (Linux mm_struct, `mm/mod.rs`): its
 top-level table (x86 PML4, arm64 TTBR0 L0) and its `VmaMap`, which stores
-VMAs in an ordered `BTreeMap<u64, Arc<Vma>>` with typed `VmFlags`/`Prot`
+VMAs in an ordered tree with preallocated nodes (`RbTree<u64, Arc<Vma>>`)
+with typed `VmFlags`/`Prot`
 bitflags and private metadata behind `Vma.core` (`mm/vma/mod.rs`). Locking
 and the reference rules are in `doc/LOCKING.md` (Address Spaces).
 
@@ -310,13 +335,18 @@ and the reference rules are in `doc/LOCKING.md` (Address Spaces).
   10; arm64: VALID clear, software bit 58), so every access faults
   (SIGSEGV with SEGV_ACCERR, from the VMA), but it keeps its frame and
   frame reference: fork shares it copy-on-write, munmap/exit free it,
-  the rmap finds it, remote access (ptrace, process_vm_*) is refused
-  (by the VMA, and the entry does not translate), mincore reports it
-  resident, and a later mprotect restores
-  access with the data intact. A 2MB page partly inside the range, or
-  made PROT_NONE, is split first, before anything changes (ENOMEM
-  leaves the mapping as it was). A private page becomes writable only
-  if no one else maps it (else at its write fault, copied).
+  the rmap finds it, remote access without force (process_vm_*) is
+  refused (by the VMA, and the entry does not translate), mincore
+  reports it resident, and a later mprotect restores access with the
+  data intact. A forced remote access (ptrace PEEK/POKE; Linux
+  FOLL_FORCE) reads and writes the frame of a protnone entry, and
+  faults a page that is not there yet in with the VMA's protection: a
+  4KB protnone entry, never a 2MB page (a VMA with no access is not
+  THP-eligible for a fault), so the task's own access still faults.
+  A 2MB page partly inside the range, or made PROT_NONE, is split
+  first, before anything changes (ENOMEM leaves the mapping as it
+  was). A private page becomes writable only if no one else maps it
+  (else at its write fault, copied).
 - **Range arguments (Linux semantics, errno for errno).** madvise,
   mlock/munlock, mprotect and msync walk the VMAs of their range in
   turn: a VMA that refuses the operation stops it with its error, the
@@ -327,12 +357,21 @@ and the reference rules are in `doc/LOCKING.md` (Address Spaces).
   pages locked); undoing the change merges them again. munmap needs
   its range inside user space (EINVAL), mincore too (ENOMEM; it copies
   out one chunk of at most a VMA and PAGE_SIZE pages at a time, so a
-  hole stops it after the chunks before). A rounded length that wraps
-  is EINVAL (madvise, munmap, mlock), ENOMEM (mprotect, msync) or a
-  no-op (a length that wraps to 0 in mlock/munlock and msync), as in
-  Linux. brk refuses (keeps the break) a break that wraps when
+  hole stops it after the chunks before). mincore
+  (`mm/vma/mincore.rs`) reports a page in core that is mapped, that
+  is unmapped but uptodate in its file's page cache, or that is
+  swapped out with its page still uptodate in the swap cache (a tmpfs
+  page too); of a file the caller neither owns nor could open for
+  writing it reports every page in core (Linux can_do_mincore). A
+  rounded length that wraps is EINVAL (madvise, munmap, mlock), ENOMEM
+  (mprotect, msync) or a no-op (a length that wraps to 0 in
+  mlock/munlock and msync), as in Linux. brk refuses (keeps the break) a break that wraps when
   rounded, lies past TASK_SIZE or RLIMIT_DATA, comes within a page of
-  the next mapping, or shrinks a heap no longer mapped.
+  the next mapping, shrinks a heap no longer mapped, or, after
+  mlockall(MCL_FUTURE), would lock more than RLIMIT_MEMLOCK allows;
+  after it the heap grows locked (counted in locked_vm) and
+  populated. A special mapping (driver pages, an AIO ring) is never
+  locked or counted, by mlock, mlockall or MAP_LOCKED.
   Every walk over a user-supplied range goes VMA by VMA (holes are
   jumped, not stepped through page by page: population for mlock,
   mlockall and MAP_POPULATE too), and the shared 4-level user page-table

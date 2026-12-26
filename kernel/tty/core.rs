@@ -571,9 +571,7 @@ impl Tty {
         self.hupping.load(Ordering::Acquire)
     }
 
-    // =========================================================================
     // Methods for ioctl support
-    // =========================================================================
 
     /// Get a copy of the termios structure.
     pub fn get_termios(&self) -> KTermios {
@@ -636,32 +634,6 @@ impl Tty {
             return Err(KernelError::InvalidArgument);
         }
         Ok(())
-    }
-
-    /// Change termios in place (used by unit tests). Under `ldata`, so
-    /// input, reads and polls see the old settings or the new ones with
-    /// the `ICANON` change applied, never half; readers and pollers are woken.
-    #[cfg(test)]
-    pub fn update_termios(&self, f: impl FnOnce(&mut KTermios)) {
-        let mut ld = n_tty::ldata(self);
-        let (canon, ixon_off) = {
-            let mut t = self.termios.lock();
-            let old = t.c_iflag;
-            f(&mut t);
-            (
-                t.c_lflag & super::termios::ICANON != 0,
-                old & IXON != 0 && t.c_iflag & IXON == 0,
-            )
-        };
-        ld.set_icanon(canon);
-        // Linux n_tty_set_termios: output stopped by STOP restarts once
-        // IXON is cleared (not output stopped by TCOOFF)
-        if ixon_off && !self.flow.lock().tco_stopped {
-            self.start_tty();
-            n_tty::process_echoes(self, &mut ld);
-        }
-        drop(ld);
-        self.read_wait.wake_all();
     }
 
     /// Get the window size.
@@ -1026,10 +998,6 @@ impl Tty {
 }
 
 impl CharDevice for Tty {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
     /// `tty_fops` has `tty_poll`.
     fn can_poll(&self) -> bool {
         true
@@ -1102,7 +1070,12 @@ impl CharDevice for Tty {
         if self.chars_in_buffer() < serial_core::WAKEUP_CHARS && self.write_room() > 0 {
             mask |= POLLOUT | POLLWRNORM;
         }
-        if n_tty::poll_in(self) {
+        // Input still in the port's buffer goes to the line discipline
+        // before the answer (Linux n_tty_poll: tty_buffer_flush_work)
+        if n_tty::poll_in(self) || {
+            flip::flush_work(self);
+            n_tty::poll_in(self)
+        } {
             mask |= POLLIN | POLLRDNORM;
         }
         if self.other_closed() {

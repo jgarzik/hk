@@ -43,7 +43,7 @@ pub mod swapper;
 pub mod tlb;
 pub mod walker;
 
-pub use walker::{UserPageTable, UserTables};
+pub use walker::{NoEntry, UserPageTable, UserTables};
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -157,12 +157,12 @@ impl<'a> PgTables<'a> {
     }
 
     /// `pmd`, installing missing upper tables in `mm`, the owner of the
-    /// tables (Linux pmd_alloc; see [`install`]); None outside the
-    /// pinned range or out of memory
-    pub fn pmd_alloc(&self, mm: &Mm, addr: u64) -> Option<Pmd<'a>> {
+    /// tables (Linux pmd_alloc; see [`install`]); [`NoEntry`] outside
+    /// the pinned range, out of memory, or under a 1GB page
+    pub fn pmd_alloc(&self, mm: &Mm, addr: u64) -> Result<Pmd<'a>, NoEntry> {
         assert_eq!(mm.pgd(), self.pgd, "page_table_lock of another mm");
         if !self.covers(addr) {
-            return None;
+            return Err(NoEntry::Range);
         }
         // SAFETY: the walker hands `install` only upper-level entries
         // of `pgd`'s tables, `mm`'s (asserted)
@@ -173,7 +173,7 @@ impl<'a> PgTables<'a> {
         // SAFETY: as in `pmd`
         let slot = unsafe { AtomicU64::from_ptr(p) };
         // INVARIANT: as in `pmd`
-        Some(Pmd {
+        Ok(Pmd {
             slot,
             pgd: self.pgd,
             addr: addr & !HUGE_PAGE_MASK,
@@ -203,16 +203,17 @@ impl<'a> PgTables<'a> {
     }
 
     /// `pte`, installing missing tables in `mm`, the owner of the
-    /// tables (Linux pte_alloc; see [`install`]). None outside the
-    /// pinned range, out of memory, or if a 2MB page maps `addr`.
+    /// tables (Linux pte_alloc; see [`install`]). [`NoEntry`] says
+    /// which: outside the pinned range, out of memory, or a 2MB page
+    /// maps `addr` (as met on the way down, not as the tables are now).
     #[track_caller]
-    pub fn pte_alloc(&self, mm: &Mm, addr: u64) -> Option<Pte<'a>> {
+    pub fn pte_alloc(&self, mm: &Mm, addr: u64) -> Result<Pte<'a>, NoEntry> {
         assert_eq!(mm.pgd(), self.pgd, "page_table_lock of another mm");
         if let Some(p) = self.pte(addr) {
-            return Some(p);
+            return Ok(p);
         }
         if !self.covers(addr) {
-            return None;
+            return Err(NoEntry::Range);
         }
         // SAFETY: as in `pmd_alloc`
         let mut put = |slot: &AtomicU64| unsafe { install(mm, slot) };
@@ -221,7 +222,7 @@ impl<'a> PgTables<'a> {
         // SAFETY: as in `pte`: the entry of `addr`, under `pgd`
         let slot = unsafe { AtomicU64::from_ptr(p) };
         // INVARIANT: as in `pte`
-        Some(Pte { slot })
+        Ok(Pte { slot })
     }
 
     /// Map the 4KB user frame `frame` at `addr` with protection `prot` into an
@@ -239,7 +240,7 @@ impl<'a> PgTables<'a> {
     ) -> Result<(), MapError> {
         let pte = self
             .pte_alloc(mm, addr)
-            .ok_or(MapError::FrameAllocationFailed)?;
+            .map_err(|_| MapError::FrameAllocationFailed)?;
         let val = <CurrentArch as UserPteOps>::mk_pte(frame, prot);
         if !pte.lock().set(addr, 0, val.raw()) {
             return Err(MapError::AlreadyMapped);
@@ -269,7 +270,9 @@ unsafe fn install(mm: &Mm, slot: &AtomicU64) -> bool {
     let put = unsafe { walker::table_install::<CurrentArch>(slot, new) };
     drop(l);
     if !put {
-        CurrentArch::free_table_frame(new);
+        // SAFETY: from `table_alloc` above and not installed: still
+        // ours, linked nowhere
+        unsafe { CurrentArch::free_table_frame(new) };
     }
     true
 }
@@ -735,7 +738,7 @@ impl PteTable<'_> {
 pub fn selftest() -> Option<&'static str> {
     let root = crate::FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
     // Owns `root`: dropping it frees the tables
-    let mm = super::mm_alloc(root);
+    let mm = super::mm_alloc(root).ok()?;
     let r = {
         let map = mm.mmap_read();
         selftest_in(&mm, PgTables::new(&mm, &map))
@@ -761,7 +764,7 @@ fn prune_selftest(mm: &Mm) -> Option<&'static str> {
     {
         let map = mm.mmap_read();
         let t = PgTables::new(mm, &map);
-        let Some(p) = t.pte_alloc(mm, A) else {
+        let Ok(p) = t.pte_alloc(mm, A) else {
             return Some("pgtable_prune_alloc");
         };
         p.lock().store(A, V);
@@ -773,8 +776,10 @@ fn prune_selftest(mm: &Mm) -> Option<&'static str> {
     }
     let taken = prune_pte_table(&mut PgPrune::new(mm, &mut map, A, A + PAGE_SIZE), A);
     if let Some(pt) = taken {
-        // Never loaded on a CPU: nothing to flush
-        CurrentArch::free_table_frame(pt);
+        // SAFETY: a table `prune_pte_table` just unlinked from its
+        // parent, in an address space never loaded on a CPU (nothing
+        // to flush)
+        unsafe { CurrentArch::free_table_frame(pt) };
     }
     let gone = PgTables::new(mm, &map).pte(A).is_none();
     match (busy, taken.is_some() && gone) {
@@ -793,7 +798,7 @@ fn selftest_in(mm: &Mm, t: PgTables<'_>) -> Option<&'static str> {
     if t.pte(A).is_some() {
         return Some("pgtable_absent");
     }
-    let Some(p) = t.pte_alloc(mm, A) else {
+    let Ok(p) = t.pte_alloc(mm, A) else {
         return Some("pgtable_alloc");
     };
     let set = {

@@ -11,6 +11,12 @@
 //!   large range: it dies long before the mlock would have finished
 //!   (timed against a full mlock of the same size; skipped when that
 //!   takes under 100 ms)
+//! - MLOCK_RESCHED: a task in mlock of a large range gives up the CPU
+//!   each time its slice is used up (Linux __get_user_pages:
+//!   cond_resched for every page): with another task spinning on the
+//!   same CPU it is switched out several times before the mlock
+//!   returns (its involuntary context switches; skipped when the mlock
+//!   is over too soon to use up a few slices)
 
 use crate::harness::verdict;
 use crate::helpers::{print, print_num, println, skip};
@@ -32,6 +38,7 @@ const SIGKILL: u32 = 9;
 pub fn run_tests() {
     beyond_eof();
     killable();
+    resched();
 }
 
 fn beyond_eof() {
@@ -132,4 +139,86 @@ fn killable() {
         return verdict(name, false, i64::from(st));
     }
     verdict(name, true, 0)
+}
+
+/// This process's involuntary context switches so far
+fn nivcsw() -> i64 {
+    let path = crate::exec::exec_identity::proc_path(hk_syscall::sys_getpid(), b"status");
+    crate::helpers::proc_kb(&path, b"nonvoluntary_ctxt_switches:")
+}
+
+/// Child: on one CPU with a spinning child of its own, mlock a million
+/// pages of address space, which are the pages of one small file
+/// mapped over and over (no memory but the page tables'); reports the
+/// ms it took and the times it was switched out meanwhile on `fd`
+fn resched_child(vm: &mut Space, fd: i32) -> ! {
+    const CHUNK: u64 = 256 * PAGE;
+    const CHUNKS: u64 = 4096;
+    const MAP_FIXED: u32 = 0x10;
+    hk_syscall::sys_sched_setaffinity(0, &1u64);
+    let file = hk_syscall::sys_memfd_create(c"resched", 0);
+    if file < 0 || sys_ftruncate(file as i32, CHUNK as i64) != 0 {
+        sys_exit(2);
+    }
+    let anon = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+    let base = vm.mmap(0, CHUNK * CHUNKS, hk_syscall::PROT_NONE, anon, -1, 0);
+    if base < 0 {
+        sys_exit(2);
+    }
+    let base = base as u64;
+    for i in 0..CHUNKS {
+        let at = base + i * CHUNK;
+        let p = vm.mmap(at, CHUNK, PROT_READ, MAP_SHARED | MAP_FIXED, file as i32, 0);
+        if p != at as i64 {
+            sys_exit(2);
+        }
+    }
+    let spinner = sys_fork();
+    if spinner == 0 {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    if spinner < 0 {
+        sys_exit(2);
+    }
+    let (t0, n0) = (now_ms(), nivcsw());
+    let r = sys_mlock(base, CHUNK * CHUNKS);
+    let out = [(now_ms() - t0) as i64, nivcsw() - n0];
+    crate::helpers::reap(spinner);
+    sys_write(fd as u64, &out);
+    sys_exit(if r == 0 { 0 } else { 3 })
+}
+
+fn resched() {
+    let mut vm = Space::new();
+    let name = b"MLOCK_RESCHED";
+    let mut p = [0i32; 2];
+    sys_pipe2(&mut p, 0);
+    let pid = sys_fork();
+    if pid == 0 {
+        resched_child(&mut vm, p[1]);
+    }
+    let mut out = [0i64; 2];
+    let n = sys_read(p[0] as u64, &mut out);
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    sys_close(p[0] as u64);
+    sys_close(p[1] as u64);
+    if n != 16 || st != 0 {
+        return verdict(name, false, -2 - i64::from(st));
+    }
+    let [ms, switches] = out;
+    // One switch is the way out of the syscall, with or without a
+    // scheduling point in it
+    if switches >= 4 {
+        return verdict(name, true, 0);
+    }
+    if ms < 100 {
+        return skip(name, b"the mlock takes under 100 ms here");
+    }
+    print(b"MLOCK_RESCHED: mlock ms ");
+    print_num(ms);
+    println(b"");
+    verdict(name, false, switches)
 }

@@ -195,11 +195,6 @@ impl<'a> View<'a> {
         self.len
     }
 
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// The range from `n` on (empty past the end)
     pub fn skip(self, n: usize) -> Self {
         let n = n.min(self.len);

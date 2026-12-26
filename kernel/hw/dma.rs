@@ -123,7 +123,12 @@ pub trait DmaOps: Send + Sync {
     ) -> Option<DmaAddr>;
 
     /// Unmap a single buffer
-    fn unmap_single(
+    ///
+    /// # Safety
+    /// `dma_addr` and `size` are those of a live `map_single` mapping
+    /// made with `direction`, which the device no longer uses; it is
+    /// unmapped once.
+    unsafe fn unmap_single(
         &self,
         config: &DmaConfig,
         dma_addr: DmaAddr,
@@ -132,7 +137,11 @@ pub trait DmaOps: Send + Sync {
     );
 
     /// Sync buffer for CPU access (after device writes)
-    fn sync_for_cpu(
+    ///
+    /// # Safety
+    /// `[dma_addr, dma_addr + size)` lies within a live `map_single`
+    /// mapping made with `direction`, and the device is not writing it.
+    unsafe fn sync_for_cpu(
         &self,
         config: &DmaConfig,
         dma_addr: DmaAddr,
@@ -141,7 +150,11 @@ pub trait DmaOps: Send + Sync {
     );
 
     /// Sync buffer for device access (before device reads)
-    fn sync_for_device(
+    ///
+    /// # Safety
+    /// As [`Self::sync_for_cpu`], and the CPU does not access the range
+    /// until the next `sync_for_cpu` or the unmap.
+    unsafe fn sync_for_device(
         &self,
         config: &DmaConfig,
         dma_addr: DmaAddr,
@@ -193,7 +206,7 @@ impl DirectDmaOps {
     /// `mask` reaches (Linux `__dma_direct_alloc_pages`).
     fn alloc_frames(&self, mask: u64, n: usize, gfp: Gfp) -> Option<crate::mm::PhysAddr> {
         let mut gfp = if mask <= dma_mask::DMA_BIT_MASK_32 {
-            gfp.with(Gfp::DMA32)
+            gfp | Gfp::DMA32
         } else {
             gfp
         };
@@ -203,10 +216,10 @@ impl DirectDmaOps {
                 return Some(first);
             }
             self.free_frames(first, n);
-            if gfp.has(Gfp::DMA32) {
+            if gfp.contains(Gfp::DMA32) {
                 return None;
             }
-            gfp = gfp.with(Gfp::DMA32);
+            gfp |= Gfp::DMA32;
         }
     }
 
@@ -272,7 +285,7 @@ impl DmaOps for DirectDmaOps {
         Some(DmaAddr(addr))
     }
 
-    fn unmap_single(
+    unsafe fn unmap_single(
         &self,
         _config: &DmaConfig,
         dma_addr: DmaAddr,
@@ -280,10 +293,12 @@ impl DmaOps for DirectDmaOps {
         direction: DmaDirection,
     ) {
         CurrentArch::dma_unmap(phys_to_virt(dma_addr.0), size, direction);
-        swiotlb::unmap(dma_addr.0, size, direction);
+        // SAFETY: the caller's mapping, ended once (this method's
+        // contract)
+        unsafe { swiotlb::unmap(dma_addr.0, size, direction) };
     }
 
-    fn sync_for_cpu(
+    unsafe fn sync_for_cpu(
         &self,
         _config: &DmaConfig,
         dma_addr: DmaAddr,
@@ -291,17 +306,19 @@ impl DmaOps for DirectDmaOps {
         direction: DmaDirection,
     ) {
         CurrentArch::dma_sync_for_cpu(phys_to_virt(dma_addr.0), size, direction);
-        swiotlb::sync_for_cpu(dma_addr.0, size, direction);
+        // SAFETY: the caller's live mapping (this method's contract)
+        unsafe { swiotlb::sync_for_cpu(dma_addr.0, size, direction) };
     }
 
-    fn sync_for_device(
+    unsafe fn sync_for_device(
         &self,
         _config: &DmaConfig,
         dma_addr: DmaAddr,
         size: usize,
         direction: DmaDirection,
     ) {
-        swiotlb::sync_for_device(dma_addr.0, size, direction);
+        // SAFETY: the caller's live mapping (this method's contract)
+        unsafe { swiotlb::sync_for_device(dma_addr.0, size, direction) };
         CurrentArch::dma_sync_for_device(phys_to_virt(dma_addr.0), size, direction);
     }
 
@@ -314,9 +331,7 @@ impl DmaOps for DirectDmaOps {
     }
 }
 
-// ============================================================================
 // Global DMA API
-// ============================================================================
 
 /// Global DMA operations backend.
 ///
@@ -378,12 +393,14 @@ fn streaming_selftest(frame: u64, mask: u64) -> Result<(), &'static str> {
         dev.add(10).write(0xa5);
         seen
     };
-    dma_sync_for_cpu_raw(addr, 11, dir);
+    // SAFETY: within the mapping made above, which no device writes
+    unsafe { dma_sync_for_cpu_raw(addr, 11, dir) };
     // SAFETY: synced for the CPU
     let synced = unsafe { buf.add(110).read() } == 0xa5;
     // SAFETY: the device's again, as above
     unsafe { dev.add(LEN - 1).write(0xa6) };
-    dma_unmap_single_raw(addr, LEN, dir);
+    // SAFETY: the mapping made above, unmapped once; no device has it
+    unsafe { dma_unmap_single_raw(addr, LEN, dir) };
     // SAFETY: unmapped: the CPU's alone
     let back = unsafe { [99, 100, 110, 3098, 3099, 3100].map(|i| buf.add(i).read()) };
     if addr + LEN as u64 - 1 > mask || bounced == (reachable && !swiotlb::force_bounce()) {
@@ -427,16 +444,27 @@ pub unsafe fn dma_free_coherent_raw(cpu_addr: *mut u8, dma_addr: u64, size: usiz
 }
 
 /// Sync a raw DMA address range for CPU access after device writes.
-pub fn dma_sync_for_cpu_raw(dma_addr: u64, size: usize, direction: DmaDirection) {
+///
+/// # Safety
+/// `[dma_addr, dma_addr + size)` lies within a live
+/// [`dma_map_single_raw`] mapping made with `direction`, and the device
+/// is not writing it.
+pub unsafe fn dma_sync_for_cpu_raw(dma_addr: u64, size: usize, direction: DmaDirection) {
     if let Some(ops) = ops() {
-        ops.sync_for_cpu(&DmaConfig::new_64bit(), DmaAddr(dma_addr), size, direction);
+        // SAFETY: the caller's
+        unsafe { ops.sync_for_cpu(&DmaConfig::new_64bit(), DmaAddr(dma_addr), size, direction) };
     }
 }
 
 /// Sync a raw DMA address range for device access before device reads.
-pub fn dma_sync_for_device_raw(dma_addr: u64, size: usize, direction: DmaDirection) {
+///
+/// # Safety
+/// As [`dma_sync_for_cpu_raw`], and the CPU does not access the range
+/// until it is synced for the CPU again or unmapped.
+pub unsafe fn dma_sync_for_device_raw(dma_addr: u64, size: usize, direction: DmaDirection) {
     if let Some(ops) = ops() {
-        ops.sync_for_device(&DmaConfig::new_64bit(), DmaAddr(dma_addr), size, direction);
+        // SAFETY: the caller's
+        unsafe { ops.sync_for_device(&DmaConfig::new_64bit(), DmaAddr(dma_addr), size, direction) };
     }
 }
 
@@ -470,9 +498,15 @@ pub fn dma_max_mapping_size_raw(dma_mask: u64) -> usize {
 }
 
 /// Unmap a streaming DMA mapping previously created by [`dma_map_single_raw`].
-pub fn dma_unmap_single_raw(dma_addr: u64, size: usize, direction: DmaDirection) {
+///
+/// # Safety
+/// `dma_addr` is what `dma_map_single_raw` returned for a buffer of
+/// `size` bytes and `direction`; the device no longer uses the mapping,
+/// which is unmapped once.
+pub unsafe fn dma_unmap_single_raw(dma_addr: u64, size: usize, direction: DmaDirection) {
     if let Some(ops) = ops() {
-        ops.unmap_single(&DmaConfig::new_64bit(), DmaAddr(dma_addr), size, direction);
+        // SAFETY: the caller's
+        unsafe { ops.unmap_single(&DmaConfig::new_64bit(), DmaAddr(dma_addr), size, direction) };
     }
 }
 

@@ -440,20 +440,16 @@ pub fn is_dot_or_dotdot(name: &[u8]) -> bool {
 }
 
 /// A decimal number as /proc names spell it (Linux name_to_int): digits
-/// only, no sign, no leading zero (except "0" itself), no overflow
-#[cfg(test)]
-pub fn name_to_int(name: &[u8]) -> Option<u64> {
+/// only, no sign, no leading zero (except "0" itself), and below
+/// Linux's bound of (~0U - 9) / 10 before each digit, so nothing wraps
+pub fn name_to_int(name: &[u8]) -> Option<u32> {
+    const MAX: u32 = (u32::MAX - 9) / 10;
     if name.is_empty() || (name.len() > 1 && name[0] == b'0') {
         return None;
     }
-    let mut n: u64 = 0;
-    for &c in name {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        n = n.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
-    }
-    Some(n)
+    name.iter().try_fold(0u32, |n, &c| {
+        (c.is_ascii_digit() && n < MAX).then(|| n * 10 + u32::from(c - b'0'))
+    })
 }
 
 /// Append `b` to `out` with each byte of `esc` written as `\ooo` octal
@@ -534,9 +530,17 @@ mod tests {
         assert_eq!(name_to_int(b"0"), Some(0));
         assert_eq!(name_to_int(b"42"), Some(42));
         assert_eq!(name_to_int(b"042"), None);
+        assert_eq!(name_to_int(b"00"), None);
         assert_eq!(name_to_int(b"+1"), None);
+        assert_eq!(name_to_int(b"-0"), None);
+        assert_eq!(name_to_int(b"1 "), None);
+        assert_eq!(name_to_int(b"1\0"), None);
         assert_eq!(name_to_int(b""), None);
         assert_eq!(name_to_int(b"99999999999999999999999"), None);
+        // Linux's bound: a digit is taken only below (~0U - 9) / 10
+        assert_eq!(name_to_int(b"4294967279"), Some(4_294_967_279));
+        assert_eq!(name_to_int(b"4294967280"), None);
+        assert_eq!(name_to_int(b"4294967296"), None);
     }
 
     #[test]

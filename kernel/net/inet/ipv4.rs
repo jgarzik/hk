@@ -28,8 +28,6 @@ pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
 
 pub const IP_HLEN_MIN: usize = 20;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IP_HLEN_MAX: usize = 60;
 pub const IP_DEFAULT_TTL: u8 = 64;
 
 /// IPv4 address stored in host byte order.

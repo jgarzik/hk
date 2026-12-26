@@ -7,8 +7,9 @@
 //! `ProtoOps::release` (last close) unregisters it from every table.
 //!
 //! Families register a create function (`FAMILIES`, Linux
-//! net_families[]); AF_INET dispatches on (type, protocol) itself (Linux
-//! inetsw), so AF_INET6 can reuse the TCP/UDP cores later.
+//! net_families[]); AF_INET and AF_INET6 each dispatch on (type,
+//! protocol) themselves (Linux inetsw, inetsw6) to the TCP, UDP, raw and
+//! ping sockets the two families share.
 //!
 //! Blocking follows the file's O_NONBLOCK at every call (fcntl/FIONBIO
 //! take effect immediately) plus MSG_DONTWAIT; timeouts and signal
@@ -71,6 +72,16 @@ impl OptIn {
     pub fn int(&self) -> Result<i32, KernelError> {
         if self.len < 4 {
             return Err(KernelError::InvalidArgument);
+        }
+        get_user::<i32>(self.ptr).map_err(|_| KernelError::BadAddress)
+    }
+
+    /// The int a value of an int's size or more starts with; nothing
+    /// is read of a shorter one or of none, which are zero (Linux
+    /// do_ipv6_setsockopt's `val`)
+    pub fn int_or_zero(&self) -> Result<i32, KernelError> {
+        if self.ptr == 0 || self.len < size_of::<i32>() {
+            return Ok(0);
         }
         get_user::<i32>(self.ptr).map_err(|_| KernelError::BadAddress)
     }
@@ -532,8 +543,6 @@ pub const SO_BINDTODEVICE: i32 = 25;
 pub const SO_ATTACH_FILTER: i32 = 26;
 pub const SO_GET_FILTER: i32 = SO_ATTACH_FILTER;
 pub const SO_DETACH_FILTER: i32 = 27;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const SO_DETACH_BPF: i32 = SO_DETACH_FILTER;
 pub const SO_INCOMING_CPU: i32 = 49;
 pub const SO_ATTACH_BPF: i32 = 50;
 pub const SO_TIMESTAMP_OLD: i32 = 29;

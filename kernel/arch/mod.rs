@@ -56,19 +56,13 @@ pub const CLONE_BACKWARDS: bool = cfg!(target_arch = "aarch64");
 /// The current architecture's page table
 pub type ArchPageTable = <CurrentArch as SchedArch>::SchedPageTable;
 
-// I/O port access - x86-64 specific
-// Re-exported for platform drivers (PIC, PIT, serial, PCI)
-#[cfg(target_arch = "x86_64")]
-#[expect(unused_imports)]
-pub use x86_64::io::{inb, inl, inw, io_wait, outb, outl, outw};
-
 // The serial ports' ttys (16550 on x86, PL011 on arm64)
-#[cfg(target_arch = "x86_64")]
-pub use crate::hw::serial::serial_ttys;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::serial::serial_ttys;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::{emulate_raw_scancode, ioport_inb, ioport_outb, irq_canonicalize};
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::serial::serial_ttys;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::{emulate_raw_scancode, ioport_inb, ioport_outb, irq_canonicalize};
 
@@ -469,8 +463,8 @@ pub use aarch64::ipi;
 const _: () = {
     let _: fn() -> &'static [alloc::sync::Arc<crate::tty::Tty>] = serial_ttys;
     let _: fn(u16, u8, bool, &mut [u8; 4]) -> usize = emulate_raw_scancode;
-    let _: fn(u16) -> u8 = ioport_inb;
-    let _: fn(u16, u8) = ioport_outb;
+    let _: unsafe fn(u16) -> u8 = ioport_inb;
+    let _: unsafe fn(u16, u8) = ioport_outb;
     let _: fn(i32) -> i32 = irq_canonicalize;
     let _: fn(u64) = clockevent_next;
     let _: fn(&[u32], &mut alloc::string::String) = show_cpuinfo;
@@ -485,6 +479,7 @@ const _: () = {
     let _: fn() = barrier::wmb;
     let _: fn() = barrier::sync_core;
     let _: fn(usize, usize) -> usize = barrier::array_index_mask_nospec;
+    let _: u32 = qspin::PENDING_LOOPS;
     let _: unsafe fn(*mut u8, u8) = qspin::store_release_u8;
     let _: unsafe fn(*mut u8, u8) = qspin::store_u8;
     let _: unsafe fn(*mut u16, u16) = qspin::store_u16;
@@ -578,10 +573,6 @@ pub enum MapError {
 pub struct Pte(pub u64);
 
 impl Pte {
-    /// An empty (not-present / invalid) descriptor.
-    #[cfg_attr(not(test), expect(dead_code, reason = "typed PTE constructor"))]
-    pub const EMPTY: Self = Self(0);
-
     /// Wrap a raw 64-bit descriptor.
     #[inline]
     pub const fn new(raw: u64) -> Self {
@@ -620,14 +611,19 @@ pub trait UserPteOps: Sized {
     /// `pte_alloc_one` / `pmd_alloc_one`, stopping at the low watermark).
     fn alloc_table_frame() -> Option<u64> {
         use crate::mm::alloc::page_alloc::Gfp;
-        let frame = crate::FRAME_ALLOCATOR.alloc_frame_gfp(Gfp::USER.with(Gfp::ZERO))?;
+        let frame = crate::FRAME_ALLOCATOR.alloc_frame_gfp(Gfp::USER | Gfp::ZERO)?;
         Some(frame.into_raw_u64())
     }
 
     /// Free a table frame allocated by [`Self::alloc_table_frame`].
-    fn free_table_frame(phys: u64) {
-        // SAFETY: `phys` was allocated by `alloc_table_frame` and is no longer
-        // referenced by any page table or TLB.
+    ///
+    /// # Safety
+    /// `phys` came from `alloc_table_frame`, is freed once, and no
+    /// page table entry, TLB or paging-structure cache refers to it
+    /// any more.
+    unsafe fn free_table_frame(phys: u64) {
+        // SAFETY: the frame `alloc_table_frame` gave out as a raw
+        // address, the caller's alone again (its contract)
         drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(phys) });
     }
 
@@ -828,64 +824,7 @@ pub enum Leaf {
     Swap(u64),
 }
 
-/// Page table abstraction trait
-///
-/// This trait provides architecture-independent page table operations.
-/// Each architecture implements this for its specific page table format:
-/// - x86-64: 4-level paging (PML4 → PDPT → PD → PT)
-/// - aarch64: 4-level translation tables (TTBR → L0 → L1 → L2 → L3)
-pub trait PageTable: Sized {
-    /// Translate a virtual address to a physical address
-    #[expect(
-        dead_code,
-        reason = "arch contract; runtime callers use PgTables::translate"
-    )]
-    fn translate(&self, va: u64) -> Option<u64>;
-
-    /// Create a new user-space page table
-    ///
-    /// Allocates the root page table (PML4 on x86-64, L0 on aarch64).
-    /// Returns None if frame allocation fails.
-    #[expect(
-        dead_code,
-        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
-    )]
-    fn new_user() -> Option<Self>;
-
-    /// Copy kernel mappings from the current page table to this one
-    ///
-    /// This ensures kernel code/data remains accessible when this page
-    /// table is loaded (e.g., during syscalls in user processes).
-    #[expect(
-        dead_code,
-        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
-    )]
-    fn copy_kernel_mappings(&mut self);
-
-    /// Get the physical address of the root page table
-    ///
-    /// Returns the address to load into the hardware page table register:
-    /// - x86-64: CR3 (PML4 physical address)
-    /// - aarch64: TTBR0/TTBR1 (translation table base)
-    #[expect(
-        dead_code,
-        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
-    )]
-    fn root_table_phys(&self) -> u64;
-
-    /// The root of the table kernel threads run on (x86 swapper, arm64
-    /// empty TTBR0), to load only: the shared kernel table is never a
-    /// page-table value, so nothing can map into it through one
-    #[expect(
-        dead_code,
-        reason = "arch contract; callers invoke inherent methods on ArchPageTable"
-    )]
-    fn kernel_root() -> u64;
-}
-
-// ============================================================================
 // Scheduler Architecture Traits
-// ============================================================================
 
 /// Shared architecture-independent per-CPU state embedded inside each
 /// architecture's `ArchPerCpu` block (after any assembly-pinned prefix fields).
@@ -896,8 +835,6 @@ pub trait PageTable: Sized {
 pub struct PerCpuCommon {
     /// Logical CPU ID (0 = BSP, 1+ = APs)
     pub cpu_id: core::sync::atomic::AtomicU32,
-    /// Is this the bootstrap processor?
-    pub is_bsp: core::sync::atomic::AtomicBool,
     /// Has this CPU completed initialization?
     pub is_online: core::sync::atomic::AtomicBool,
     /// The interrupt being handled came from user mode (Linux `__irq_regs`,
@@ -909,40 +846,35 @@ pub struct PerCpuCommon {
     /// Preemption count — tracks nested critical sections (spinlocks,
     /// explicit `preempt_disable`)
     pub preempt_count: core::sync::atomic::AtomicU32,
-    /// Timer tick count for this CPU
-    pub ticks: core::sync::atomic::AtomicU64,
-    /// The running task (`*const Task`; 0: the boot task,
+    /// The running task (null: the boot task,
     /// `task::current::INIT_TASK`), set by the scheduler at each switch
-    pub curr: core::sync::atomic::AtomicUsize,
+    /// ([`Self::set_curr`]); `current()` dereferences it
+    curr: core::sync::atomic::AtomicPtr<crate::task::Task>,
 }
 
 impl PerCpuCommon {
     /// Create an uninitialized shared per-CPU block.
     pub const fn uninit() -> Self {
-        use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
+        use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32};
         Self {
             cpu_id: AtomicU32::new(0),
-            is_bsp: AtomicBool::new(false),
             is_online: AtomicBool::new(false),
             irq_user: AtomicBool::new(false),
             interrupt_depth: AtomicU32::new(0),
             preempt_count: AtomicU32::new(0),
-            ticks: AtomicU64::new(0),
-            curr: AtomicUsize::new(0),
+            curr: AtomicPtr::new(core::ptr::null_mut()),
         }
     }
 
     /// Initialize shared per-CPU fields during CPU bring-up (leaves `is_online`
     /// false until [`Self::set_online`]).
-    pub fn init(&self, cpu_id: u32, is_bsp: bool) {
+    pub fn init(&self, cpu_id: u32) {
         use core::sync::atomic::Ordering::Relaxed;
         self.cpu_id.store(cpu_id, Relaxed);
-        self.is_bsp.store(is_bsp, Relaxed);
         self.irq_user.store(false, Relaxed);
         self.interrupt_depth.store(0, Relaxed);
         self.preempt_count.store(0, Relaxed);
-        self.ticks.store(0, Relaxed);
-        self.curr.store(0, Relaxed);
+        self.curr.store(core::ptr::null_mut(), Relaxed);
     }
 
     /// Logical CPU id.
@@ -964,16 +896,21 @@ impl PerCpuCommon {
         self.is_online.load(core::sync::atomic::Ordering::Acquire)
     }
 
-    /// Current task pointer (`*const Task`, 0 for boot task).
+    /// The running task (null for the boot task)
     #[inline]
-    pub fn curr(&self) -> usize {
+    pub fn curr(&self) -> *const crate::task::Task {
         self.curr.load(core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Record the running task pointer.
+    /// Record the running task.
+    ///
+    /// # Safety
+    /// `p` is null or a task that stays allocated until this CPU's
+    /// `curr` is next set: `current()` on that CPU dereferences it.
     #[inline]
-    pub fn set_curr(&self, p: usize) {
-        self.curr.store(p, core::sync::atomic::Ordering::Relaxed);
+    pub unsafe fn set_curr(&self, p: *const crate::task::Task) {
+        self.curr
+            .store(p.cast_mut(), core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Current interrupt nesting depth.
@@ -1012,26 +949,6 @@ impl PerCpuCommon {
         self.preempt_count
             .load(core::sync::atomic::Ordering::Relaxed)
     }
-
-    /// Increment this CPU's timer tick counter (single writer on this CPU).
-    #[inline]
-    #[cfg_attr(
-        all(not(test), not(target_arch = "x86_64")),
-        expect(dead_code, reason = "called on x86-64 LAPIC timer tick and unit tests")
-    )]
-    pub fn inc_ticks(&self) -> u64 {
-        use core::sync::atomic::Ordering::Relaxed;
-        let next = self.ticks.load(Relaxed).wrapping_add(1);
-        self.ticks.store(next, Relaxed);
-        next
-    }
-
-    /// Read this CPU's timer tick counter.
-    #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "PerCpuCommon accessor"))]
-    pub fn ticks(&self) -> u64 {
-        self.ticks.load(core::sync::atomic::Ordering::Relaxed)
-    }
 }
 
 /// Per-CPU operations abstraction
@@ -1054,10 +971,10 @@ pub trait PerCpuOps {
         Self::try_current_common().map(PerCpuCommon::id)
     }
 
-    /// The running task (`*const Task`), 0 for the boot task
-    /// (before the first switch, or before per-CPU data exists)
+    /// The running task, null for the boot task (before the first
+    /// switch, or before per-CPU data exists)
     #[inline]
-    fn current_task_ptr() -> usize {
+    fn current_task_ptr() -> *const crate::task::Task {
         match Self::try_current_common() {
             Some(c) => c.curr(),
             None => crate::task::current::no_percpu_task(),
@@ -1065,17 +982,23 @@ pub trait PerCpuOps {
     }
 
     /// Record the task this CPU switches to (the scheduler, with the
-    /// run-queue lock held; the run queue keeps it alive)
+    /// run-queue lock held)
+    ///
+    /// # Safety
+    /// `p` is a task that stays allocated until this CPU next switches
+    /// (the run queue's reference to its running task): `current()`
+    /// dereferences it.
     #[inline]
-    fn set_current_task_ptr(p: usize) {
+    unsafe fn set_current_task_ptr(p: *const crate::task::Task) {
         if let Some(c) = Self::try_current_common() {
-            c.set_curr(p);
+            // SAFETY: the caller's
+            unsafe { c.set_curr(p) };
         }
     }
 
-    /// The task running on CPU `cpu` (`*const Task`, 0 for its
-    /// boot task): a racy snapshot (Linux task_curr)
-    fn current_task_ptr_of(cpu: u32) -> usize {
+    /// The task running on CPU `cpu` (null for its boot task): a racy
+    /// snapshot (Linux task_curr), to compare, not to dereference
+    fn current_task_ptr_of(cpu: u32) -> *const crate::task::Task {
         Self::common_of(cpu)
             .expect("PerCpuOps::current_task_ptr_of: cpu out of range")
             .curr()
@@ -1238,11 +1161,6 @@ pub trait IrqChipOps {
     /// The IRQ of a PCI function's INTx `pin` (1 = INTA, 0 = none);
     /// `line` is its config-space Interrupt Line
     fn pci_intx_irq(bus: u8, device: u8, function: u8, pin: u8, line: u8) -> Option<u32>;
-    /// A free MSI line aimed at `cpu`, and the message that raises it
-    /// (Linux irq_domain_alloc_irqs on the MSI parent domain, then
-    /// irq_chip_compose_msi_msg); None when there is no room, or the
-    /// controller takes no MSI. Thread context
-    fn msi_alloc(cpu: u32) -> Option<(u32, crate::irq::MsiMsg)>;
     /// Allocate `count` (power of 2, 1..=32) contiguous, aligned MSI lines
     /// aimed at `cpu` for requester `dev_id` (PCI `(bus << 8) | (dev << 3) |
     /// func`). Returns the base `MsiMsg` (devices add `0..count` to `data`)
@@ -1252,16 +1170,8 @@ pub trait IrqChipOps {
         cpu: u32,
         count: usize,
         irqs_out: &mut [u32],
-    ) -> Option<crate::irq::MsiMsg> {
-        let _ = dev_id;
-        if count != 1 || irqs_out.is_empty() {
-            return None;
-        }
-        let (irq, msg) = Self::msi_alloc(cpu)?;
-        irqs_out[0] = irq;
-        Some(msg)
-    }
-    /// Free an MSI line of `msi_alloc` / `msi_alloc_dev` (its handlers are gone)
+    ) -> Option<crate::irq::MsiMsg>;
+    /// Free an MSI line of `msi_alloc_dev` (its handlers are gone)
     fn msi_free(irq: u32);
     /// Line `irq` as `/proc/interrupts` shows it. Any context
     fn irq_chip(irq: u32) -> crate::irq::ChipInfo;
@@ -1278,17 +1188,13 @@ pub trait ContextOps: Sized {
     /// An all-zero context (a static task's initial frame)
     const ZERO_CONTEXT: Self::TaskContext;
 
-    /// Create a new kernel thread context
-    ///
-    /// # Arguments
-    /// * `entry` - Entry point function address
-    /// * `stack_top` - Top of the kernel stack (highest address)
+    /// A new kernel thread's context: its first switch-in starts `entry`
+    /// on the kernel stack whose top (highest address) is `stack_top`
     fn new_kernel_thread_context(entry: usize, stack_top: u64) -> Self::TaskContext;
 
-    /// Create a clone/fork child context
-    ///
-    /// # Arguments
-    /// * `kstack_with_trapframe` - Stack pointer where TrapFrame is located
+    /// A clone/fork child's context: its first switch-in returns to user
+    /// mode through the user-register frame saved on its kernel stack at
+    /// `kstack_with_trapframe`
     fn new_clone_child_context(kstack_with_trapframe: u64) -> Self::TaskContext;
 
     /// Switch from current task to a new task, saving current context
@@ -1329,15 +1235,11 @@ pub trait ContextOps: Sized {
 ///
 /// This trait abstracts the mechanism for jumping to user mode.
 pub trait UserModeOps {
-    /// Jump to user mode
-    ///
-    /// # Arguments
-    /// * `entry` - User entry point address
-    /// * `user_stack` - User stack pointer
-    /// * `kernel_stack` - Kernel stack top for syscalls/interrupts
-    /// * `syscall_nr` - The frame's syscall number: the exec syscall's
-    ///   own, which Linux start_thread keeps (orig_ax, syscallno) for
-    ///   its exit stop and tracepoint; u64::MAX for none
+    /// Jump to user mode at `entry` on `user_stack`; `kernel_stack` is the
+    /// kernel stack top for the task's syscalls and interrupts.
+    /// `syscall_nr` is the frame's syscall number: the exec syscall's own,
+    /// which Linux start_thread keeps (orig_ax, syscallno) for its exit
+    /// stop and tracepoint; u64::MAX for none.
     ///
     /// # Safety
     /// The task's address space must be loaded (`mm::pgtable::tlb::switch_mm`)
@@ -1358,7 +1260,7 @@ pub trait UserModeOps {
 /// ```
 pub trait SchedArch: Arch + PerCpuOps + CpuOps + ContextOps + UserModeOps {
     /// The page table type for this architecture
-    type SchedPageTable: PageTable;
+    type SchedPageTable;
 
     /// Save the calling task's user FP/SIMD state for a clone child whose
     /// TrapFrame (at the top of its kernel stack) is at `regs`; returns
@@ -1370,9 +1272,7 @@ pub trait SchedArch: Arch + PerCpuOps + CpuOps + ContextOps + UserModeOps {
     unsafe fn clone_child_fpu(regs: u64) -> u64;
 }
 
-// ============================================================================
 // Kernel Initialization Traits
-// ============================================================================
 
 /// CPU halt operations
 ///
@@ -1439,10 +1339,6 @@ pub trait IoremapOps {
 /// Architecture-specific PLT veneer allocator for out-of-range module branches
 /// (unused on x86-64; emits 16-byte `ldr x16, #8; br x16; .quad target` stubs
 /// on aarch64 when a `CALL26`/`JUMP26` target exceeds ±128 MiB).
-#[allow(
-    dead_code,
-    reason = "fields and get_or_emit are used on aarch64 for PLT veneers"
-)]
 pub struct ModulePlt {
     base: *mut u8,
     used: usize,
@@ -1468,10 +1364,6 @@ impl ModulePlt {
 
     /// Look up an already-emitted veneer for `target`, or allocate a new slot
     /// of `entry_size` bytes and call `emit` to write it.
-    #[allow(
-        dead_code,
-        reason = "called on aarch64 for out-of-range branch veneers"
-    )]
     pub fn get_or_emit(
         &mut self,
         target: u64,
@@ -1548,9 +1440,7 @@ pub trait KmapOps: IoremapOps {
     fn kmap_sync() {}
 }
 
-// ============================================================================
 // Platform Discovery Traits and Structs
-// ============================================================================
 
 /// A CPU's hardware id, as firmware names it and the interrupt
 /// controller routes to it (Linux cpu_physical_id, phys_cpuid_t): the
@@ -1561,7 +1451,10 @@ pub type HwCpuId = u64;
 /// Power management information from ACPI/device tree
 /// Fields are x86-specific (ACPI); ARM uses PSCI instead
 #[derive(Debug, Clone, Copy, Default)]
-#[allow(dead_code, reason = "some fields are read on x86-64 only")]
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "ACPI power state: read on x86-64 only")
+)]
 pub struct PowerInfo {
     /// The FADT's power management register blocks
     pub pm: crate::hw::acpi::hw::PmRegs,
@@ -1626,27 +1519,20 @@ pub trait LocalTimerOps {
     /// Interrupt vector number for the local timer
     const TIMER_VECTOR: u8;
 
-    /// Initialize the local interrupt controller
+    /// Initialize the local interrupt controller, whose registers are
+    /// mapped at `base_virt`
     ///
     /// # Safety
     /// The base_virt address must be a valid mapped address for the
     /// interrupt controller registers.
-    ///
-    /// # Arguments
-    /// * `base_virt` - Virtual address of the interrupt controller
     unsafe fn init_local_interrupt_controller(base_virt: u64);
 
     /// The calling CPU's hardware id
     fn current_hw_cpu_id() -> HwCpuId;
 
-    /// Calibrate and start the local timer
-    ///
-    /// # Arguments
-    /// * `vector` - Interrupt vector to use for timer interrupts
-    /// * `interval_ms` - Timer interval in milliseconds
-    ///
-    /// # Returns
-    /// The timer frequency in ticks per second
+    /// Calibrate the local timer and start it on interrupt `vector`, first
+    /// firing `interval_ms` from now. Returns the timer's ticks per
+    /// millisecond.
     fn calibrate_and_start_timer(vector: u8, interval_ms: u32) -> u32;
 }
 
@@ -1683,10 +1569,8 @@ pub trait TimekeeperOps {
 /// Provides interface for system power state transitions
 /// (shutdown, reboot, sleep).
 pub trait PowerOps {
-    /// Initialize power management with platform info
-    ///
-    /// # Arguments
-    /// * `info` - Power management info from ACPI/device tree
+    /// Initialize power management from the platform's ACPI or device
+    /// tree description
     fn power_init(info: &PowerInfo);
 
     /// Take the power management hardware from the firmware (Linux
@@ -1710,9 +1594,7 @@ pub trait ArchBusOps {
     fn pci_mmio() -> (u64, u64);
 }
 
-// ============================================================================
 // Kernel Init Unification Traits
-// ============================================================================
 
 /// Memory layout and region discovery operations
 ///
@@ -1760,22 +1642,22 @@ mod tests {
         let pc = PerCpuCommon::uninit();
         assert_eq!(pc.id(), 0);
         assert!(!pc.is_online());
-        assert_eq!(pc.curr(), 0);
+        assert!(pc.curr().is_null());
         assert_eq!(pc.interrupt_depth(), 0);
         assert!(!pc.irq_from_user());
         assert_eq!(pc.preempt_count(), 0);
-        assert_eq!(pc.ticks(), 0);
 
-        pc.init(3, false);
+        pc.init(3);
         assert_eq!(pc.id(), 3);
-        assert!(!pc.is_bsp.load(Ordering::Relaxed));
         assert!(!pc.is_online());
 
         pc.set_online();
         assert!(pc.is_online());
 
-        pc.set_curr(0xdead_beef);
-        assert_eq!(pc.curr(), 0xdead_beef);
+        let t = &raw const crate::task::current::INIT_TASK;
+        // SAFETY: a static task
+        unsafe { pc.set_curr(t) };
+        assert!(core::ptr::eq(pc.curr(), t));
 
         // Nested IRQ user/kernel tracking
         assert!(!pc.irq_from_user());
@@ -1790,11 +1672,6 @@ mod tests {
         pc.irq_regs_exit(outer);
         assert!(!pc.irq_from_user());
 
-        // Tick increment
-        assert_eq!(pc.inc_ticks(), 1);
-        assert_eq!(pc.inc_ticks(), 2);
-        assert_eq!(pc.ticks(), 2);
-
         // Preempt & interrupt depth counters
         pc.preempt_count.store(2, Ordering::Relaxed);
         pc.interrupt_depth.store(1, Ordering::Relaxed);
@@ -1802,11 +1679,9 @@ mod tests {
         assert_eq!(pc.interrupt_depth(), 1);
 
         // Re-init resets mutable counters
-        pc.init(0, true);
+        pc.init(0);
         assert_eq!(pc.id(), 0);
-        assert!(pc.is_bsp.load(Ordering::Relaxed));
-        assert_eq!(pc.curr(), 0);
-        assert_eq!(pc.ticks(), 0);
+        assert!(pc.curr().is_null());
         assert_eq!(pc.preempt_count(), 0);
         assert_eq!(pc.interrupt_depth(), 0);
         assert!(!pc.irq_from_user());

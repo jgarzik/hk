@@ -156,7 +156,9 @@ impl PacketSock {
         skb.mark = sockc.mark;
         skb.priority = sockc.priority;
         skb.set_owner_w(self.arc()?);
-        crate::net::core::dev::dev_queue_xmit(skb)?;
+        // Linux packet_sendmsg_spkt: what becomes of the frame is not
+        // the sender's to know
+        let _ = crate::net::core::dev::dev_queue_xmit(skb);
         Ok(len)
     }
 }

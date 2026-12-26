@@ -44,15 +44,14 @@ static AP_READY: AtomicU32 = AtomicU32::new(0);
 /// Initialize SMP - bring up the APs among `cpus` (their APIC ids)
 ///
 /// Returns the total number of CPUs online (including BSP).
-/// Note: Caller must have already initialized LAPIC via LocalApic::new()
+/// Note: Caller must have already initialized LAPIC via LocalApic::init()
 pub fn init(cpus: &[HwCpuId]) -> usize {
     // Use existing LAPIC instance (already mapped via ioremap in main.rs)
     let lapic = LocalApic::get();
-    let bsp_apic_id = u32::from(lapic.id());
+    let bsp_apic_id = lapic.id();
 
     // Initialize BSP per-CPU data
-    // Note: percpu uses u8 APIC ID for xAPIC compatibility
-    percpu::init_bsp(bsp_apic_id as u8);
+    percpu::init_bsp(bsp_apic_id);
     printkln!("SMP_CPU_ONLINE: cpu=0 apic={}", bsp_apic_id);
     // Its IRQ stack, before it takes interrupts (Linux init_IRQ)
     if !crate::irq_stack::init(0) {
@@ -74,6 +73,10 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
 
     // Copy trampoline code to low memory
     copy_trampoline();
+
+    // The clock the bring-up below is timed with (its delays and
+    // timeouts), calibrated before any other CPU runs
+    super::tsc::hz();
 
     // Start each AP
     let mut cpu_id = 1u32;
@@ -155,29 +158,26 @@ fn allocate_ap_stack() -> Option<crate::mm::alloc::page::OwnedFrame> {
 }
 
 /// Start an AP using INIT-SIPI-SIPI sequence
-///
-/// Note: The LAPIC IPI functions currently only support xAPIC mode (8-bit APIC IDs).
-/// For X2APIC systems with APIC IDs > 255, this will fail. Full X2APIC support
-/// would require using MSRs instead of MMIO for IPI delivery.
 fn start_ap(lapic: &LocalApic, apic_id: u32) -> bool {
-    // xAPIC mode only supports 8-bit APIC IDs
-    if apic_id > 255 {
+    // Not a CPU an I/O APIC entry or an MSI could name (Linux: "APIC
+    // ID out of range", the CPU stays offline)
+    if apic_id > lapic.max_apic_id() {
         crate::printkln!(
-            "SMP: Cannot start AP with APIC ID {} > 255 (X2APIC mode not supported)",
-            apic_id
+            "SMP: APIC ID {} is above {} (no interrupt remapping), not started",
+            apic_id,
+            lapic.max_apic_id()
         );
         return false;
     }
-    let apic_id_u8 = apic_id as u8;
 
     // Send INIT IPI
-    lapic.send_init(apic_id_u8);
+    lapic.send_init(apic_id);
 
     // Wait 10ms
-    delay_ms(10);
+    super::tsc::delay_ms(10);
 
     // Send first SIPI
-    lapic.send_sipi(apic_id_u8, SIPI_VECTOR);
+    lapic.send_sipi(apic_id, SIPI_VECTOR);
 
     // Wait up to 200ms for AP to respond
     if wait_for_ap(200) {
@@ -185,79 +185,22 @@ fn start_ap(lapic: &LocalApic, apic_id: u32) -> bool {
     }
 
     // Send second SIPI (required by some older CPUs)
-    lapic.send_sipi(apic_id_u8, SIPI_VECTOR);
+    lapic.send_sipi(apic_id, SIPI_VECTOR);
 
     // Wait up to 1 second for AP
     wait_for_ap(1000)
 }
 
-/// Wait for an AP to signal ready
+/// Wait up to `timeout_ms` for the AP being started to signal ready
 fn wait_for_ap(timeout_ms: u32) -> bool {
-    let deadline = get_ticks() + u64::from(timeout_ms);
-
-    while get_ticks() < deadline {
+    let deadline = super::tsc::after_ms(timeout_ms);
+    while super::tsc::read_tsc() < deadline {
         if AP_READY.load(Ordering::Acquire) != 0 {
             return true;
         }
         core::hint::spin_loop();
     }
-
-    false
-}
-
-/// Simple millisecond delay using PIT
-fn delay_ms(ms: u32) {
-    // Use PIT channel 0 for timing
-    // PIT frequency is 1193182 Hz
-    // For 1ms, we need about 1193 ticks
-    let ticks_per_ms = 1193u32;
-
-    for _ in 0..ms {
-        // Read current count, wait for it to wrap
-        let start = read_pit_count();
-        let target = start.wrapping_sub(ticks_per_ms as u16);
-
-        loop {
-            let current = read_pit_count();
-            // Check if we've passed the target (accounting for wrap)
-            if start > target {
-                if current <= target || current > start {
-                    break;
-                }
-            } else if current <= target && current > start {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-    }
-}
-
-/// Read PIT channel 0 current count
-fn read_pit_count() -> u16 {
-    // Latch count for channel 0
-    super::io::outb(0x43, 0x00);
-    let low = u16::from(super::io::inb(0x40));
-    let high = u16::from(super::io::inb(0x40));
-    (high << 8) | low
-}
-
-/// Get a simple tick count (for timeouts)
-fn get_ticks() -> u64 {
-    // Use a simple TSC-based tick count
-    // This is not precise but good enough for timeouts
-    // SAFETY: `rdtsc` reads the timestamp counter with no memory side effects.
-    unsafe {
-        let mut low: u32;
-        let mut high: u32;
-        ::core::arch::asm!(
-            "rdtsc",
-            out("eax") low,
-            out("edx") high,
-            options(nostack, preserves_flags)
-        );
-        // Divide by approximate cycles per ms (assume ~1GHz for rough timing)
-        ((u64::from(high) << 32) | u64::from(low)) / 1_000_000
-    }
+    AP_READY.load(Ordering::Acquire) != 0
 }
 
 /// Copy trampoline code to low memory
@@ -299,7 +242,7 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
 
     // Set up per-CPU GS base BEFORE loading GDT/IDT so any early exception,
     // panic, or printk sees a valid `MSR_GS_BASE` while `PERCPU_UP == true`.
-    let cpu_id = percpu::init_ap(apic_id as u8);
+    let cpu_id = percpu::init_ap(apic_id);
     debug_assert_eq!(cpu_id, boot_cpu_id);
 
     // Its own GDT and TSS (the AP runs on the trampoline's minimal
@@ -318,8 +261,9 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     super::uaccess::enable_smap();
     super::syscall::init();
 
-    // Enable local APIC for this AP
+    // Enable local APIC for this AP, in the mode the BSP chose
     let lapic = super::lapic::LocalApic::get();
+    lapic.setup_mode();
     lapic.enable();
 
     // Signal that we're ready (BSP will print our status)

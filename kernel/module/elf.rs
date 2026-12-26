@@ -5,17 +5,19 @@
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::mem::size_of;
+use core::ffi::CStr;
+use core::mem::{offset_of, size_of};
 
 use crate::arch::{CurrentArch, ModuleArchOps, ModulePlt};
 use crate::util::error::KernelError;
 use crate::util::kmem;
+use crate::util::pod::FromBytes;
 
 use super::loader::{Module, ResolvedSymbol};
 use super::mem::{ModMemory, ModRegion};
 use super::{
-    KernelSymbol, MODULE_INIT_IGNORE_MODVERSIONS, MODULE_INIT_IGNORE_VERMAGIC, ModVersionInfo,
-    ThisModule, cstr_from_array, kernel_vermagic,
+    KernelSymbol, MODULE_INIT_IGNORE_MODVERSIONS, MODULE_INIT_IGNORE_VERMAGIC, MODULE_NAME_LEN,
+    ModVersionInfo, ThisModule, cstr_from_array, kernel_vermagic,
 };
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -57,6 +59,22 @@ struct Elf64Ehdr {
     e_shnum: u16,
     e_shstrndx: u16,
 }
+crate::pod!(Elf64Ehdr {
+    e_ident,
+    e_type,
+    e_machine,
+    e_version,
+    e_entry,
+    e_phoff,
+    e_shoff,
+    e_flags,
+    e_ehsize,
+    e_phentsize,
+    e_phnum,
+    e_shentsize,
+    e_shnum,
+    e_shstrndx
+});
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -72,6 +90,18 @@ struct Elf64Shdr {
     sh_addralign: u64,
     sh_entsize: u64,
 }
+crate::pod!(Elf64Shdr {
+    sh_name,
+    sh_type,
+    sh_flags,
+    sh_addr,
+    sh_offset,
+    sh_size,
+    sh_link,
+    sh_info,
+    sh_addralign,
+    sh_entsize
+});
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -83,6 +113,14 @@ struct Elf64Sym {
     st_value: u64,
     st_size: u64,
 }
+crate::pod!(Elf64Sym {
+    st_name,
+    st_info,
+    st_other,
+    st_shndx,
+    st_value,
+    st_size
+});
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -91,17 +129,18 @@ struct Elf64Rela {
     r_info: u64,
     r_addend: i64,
 }
+crate::pod!(Elf64Rela {
+    r_offset,
+    r_info,
+    r_addend
+});
 
-fn read_struct<T: Copy>(data: &[u8], off: usize) -> Result<T, KernelError> {
-    let end = off
-        .checked_add(size_of::<T>())
-        .ok_or(KernelError::ExecFormat)?;
-    if end > data.len() {
-        return Err(KernelError::ExecFormat);
-    }
-    // SAFETY: `off..end` is verified within `data`; `T` is a plain `#[repr(C)]`
-    // integer/array struct and we use `read_unaligned`.
-    Ok(unsafe { core::ptr::read_unaligned(data.as_ptr().add(off).cast::<T>()) })
+/// The `T` at byte offset `off` of `data`, at any alignment: ENOEXEC if
+/// the image ends first
+fn read_struct<T: FromBytes>(data: &[u8], off: usize) -> Result<T, KernelError> {
+    data.get(off..)
+        .and_then(T::read_from)
+        .ok_or(KernelError::ExecFormat)
 }
 
 fn cstr_at(table: &[u8], off: u32) -> Result<&str, KernelError> {
@@ -131,8 +170,6 @@ fn section_bytes<'a>(data: &'a [u8], sh: &Elf64Shdr) -> Result<&'a [u8], KernelE
 pub struct ModInfo {
     pub name: Option<String>,
     pub vermagic: Option<String>,
-    pub license: Option<String>,
-    pub depends: Vec<String>,
 }
 
 /// Parse NUL-separated `key=value` entries from `.modinfo` (Linux `get_modinfo`).
@@ -140,8 +177,6 @@ pub fn parse_modinfo(sec: &[u8]) -> Result<ModInfo, KernelError> {
     let mut info = ModInfo {
         name: None,
         vermagic: None,
-        license: None,
-        depends: Vec::new(),
     };
     let mut i = 0;
     while i < sec.len() {
@@ -160,13 +195,6 @@ pub fn parse_modinfo(sec: &[u8]) -> Result<ModInfo, KernelError> {
             match k {
                 "name" => info.name = Some(v.to_string()),
                 "vermagic" => info.vermagic = Some(v.to_string()),
-                "license" => info.license = Some(v.to_string()),
-                "depends" => {
-                    for dep in v.split(',').filter(|s| !s.is_empty()) {
-                        kmem::try_reserve(&mut info.depends, 1)?;
-                        info.depends.push(dep.to_string());
-                    }
-                }
                 _ => {}
             }
         }
@@ -285,9 +313,13 @@ impl VersionTable {
             let count = sec.len() / stride;
             kmem::try_reserve(&mut entries, count)?;
             for i in 0..count {
-                let mv: ModVersionInfo = read_struct(sec, i * stride)?;
-                let name = cstr_from_array(&mv.name)?;
-                entries.push((name.to_string(), mv.crc as u32));
+                // Field by field: `hk_abi` does not make the struct `FromBytes`
+                let at = i * stride;
+                let crc: u64 = read_struct(sec, at + offset_of!(ModVersionInfo, crc))?;
+                let name: [u8; MODULE_NAME_LEN] =
+                    read_struct(sec, at + offset_of!(ModVersionInfo, name))?;
+                let name = cstr_from_array(&name)?;
+                entries.push((name.to_string(), crc as u32));
             }
         }
         Ok(Self { entries })
@@ -433,8 +465,6 @@ fn parse_elf_sections(data: &[u8]) -> Result<ParsedElf<'_>, KernelError> {
         None => ModInfo {
             name: None,
             vermagic: None,
-            license: None,
-            depends: Vec::new(),
         },
     };
     let versions = VersionTable::parse(vers_sec, vers_ext_crc, vers_ext_name)?;
@@ -688,11 +718,33 @@ fn apply_elf_relocations(
     Ok(())
 }
 
+/// The NUL-terminated string at address `addr`, if all of it, its NUL
+/// included, lies in `bytes`, which start at address `base`
+fn cstr_in(bytes: &[u8], base: u64, addr: u64) -> Option<&str> {
+    let off = usize::try_from(addr.checked_sub(base)?).ok()?;
+    let tail = bytes.get(off..)?;
+    let s = CStr::from_bytes_until_nul(tail).ok()?;
+    s.to_str().ok()
+}
+
+/// An exported symbol's name: a string inside one of the module's own
+/// regions. A `__ksymtab` entry is the module's word alone, so its
+/// name pointer is checked before anything reads through it.
+fn export_name<'a>(name: *const u8, regs: &[Option<&'a ModRegion>]) -> Option<&'a str> {
+    regs.iter().flatten().find_map(|r| {
+        // SAFETY: the module is still being formed: none of its code
+        // runs, and the loader writes nothing during this borrow
+        let bytes = unsafe { r.as_slice() };
+        cstr_in(bytes, r.base(), name.addr() as u64)
+    })
+}
+
 fn extract_module_exports(
     shdrs: &[Elf64Shdr],
     sec_region: &[RegionKind],
     sec_addr: &[u64],
     ksymtab_idx: Option<usize>,
+    regs: &[Option<&ModRegion>],
 ) -> Result<Vec<ExportedSym>, KernelError> {
     let mut exports = Vec::new();
     let Some(kidx) = ksymtab_idx else {
@@ -713,7 +765,10 @@ fn extract_module_exports(
         let ptr = core::ptr::with_exposed_provenance::<KernelSymbol>(kbase as usize + i * stride);
         // SAFETY: relocated `__ksymtab` entry inside allocated module memory.
         let ks = unsafe { core::ptr::read_unaligned(ptr) };
-        let sym_name = ks.name_str();
+        if ks.name.is_null() {
+            continue;
+        }
+        let sym_name = export_name(ks.name, regs).ok_or(KernelError::ExecFormat)?;
         if !sym_name.is_empty() {
             exports.push(ExportedSym {
                 name: sym_name.to_string(),
@@ -814,6 +869,7 @@ pub fn load_elf(
         &layout.sec_region,
         &sec_addr,
         parsed.ksymtab_idx,
+        &[text_reg.as_ref(), rodata_reg.as_ref(), data_reg.as_ref()],
     )?;
 
     if let Some(ref mut r) = rodata_reg {
@@ -842,13 +898,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cstr_in_stays_inside_the_region() {
+        let bytes = b"ab\0cd\0ef";
+        assert_eq!(cstr_in(bytes, 0x1000, 0x1000), Some("ab"));
+        assert_eq!(cstr_in(bytes, 0x1000, 0x1003), Some("cd"));
+        assert_eq!(cstr_in(bytes, 0x1000, 0x1002), Some(""));
+        // no NUL before the region's end
+        assert_eq!(cstr_in(bytes, 0x1000, 0x1006), None);
+        // below, at the end and past it
+        assert_eq!(cstr_in(bytes, 0x1000, 0xfff), None);
+        assert_eq!(cstr_in(bytes, 0x1000, 0x1008), None);
+        assert_eq!(cstr_in(bytes, 0x1000, u64::MAX), None);
+        assert_eq!(cstr_in(b"\xff\0", 0, 0), None);
+    }
+
+    #[test]
     fn modinfo_and_vermagic_parsing() {
         let raw = b"name=ext4\0license=MIT\0vermagic=6.12.0-hk SMP x86_64\0depends=jbd2,mbcache\0";
         let mi = parse_modinfo(raw).unwrap();
         assert_eq!(mi.name.as_deref(), Some("ext4"));
-        assert_eq!(mi.license.as_deref(), Some("MIT"));
         assert_eq!(mi.vermagic.as_deref(), Some("6.12.0-hk SMP x86_64"));
-        assert_eq!(mi.depends, ["jbd2", "mbcache"]);
 
         assert!(vermagic_matches(
             "6.12.0-hk SMP x86_64",

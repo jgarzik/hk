@@ -335,21 +335,15 @@ impl FileOps for SignalfdFileOps {
     }
 }
 
-/// Create a signalfd file
-///
-/// # Arguments
-/// * `mask` - Signal mask to monitor
-/// * `sfd_flags` - SFD_CLOEXEC | SFD_NONBLOCK
-///
-/// # Returns
-/// FileRef for the new signalfd
+/// Create a signalfd file reporting the signals of `mask`; `sfd_flags`
+/// are SFD_CLOEXEC | SFD_NONBLOCK
 pub fn create_signalfd(mask: SigSet, sfd_flags: i32) -> Result<FileRef, KernelError> {
     let signalfd = Signalfd::new(mask)?;
 
     // Create dummy dentry for signalfd
 
-    // Determine file flags - signalfd is read-only
-    let mut file_flags = flags::O_RDONLY;
+    // O_RDWR (Linux do_signalfd4), as F_GETFL and fdinfo show
+    let mut file_flags = flags::O_RDWR;
     if sfd_flags & sfd_flags::SFD_NONBLOCK != 0 {
         file_flags |= flags::O_NONBLOCK;
     }

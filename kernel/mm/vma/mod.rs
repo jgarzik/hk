@@ -9,6 +9,7 @@ pub mod huge_page;
 pub mod madvise;
 pub mod memory;
 pub mod mempolicy;
+pub mod mincore;
 pub mod mprotect;
 pub mod mremap;
 pub mod remote;
@@ -346,8 +347,8 @@ impl Vma {
         }
     }
 
-    /// Create a new VMA
-    #[cfg_attr(not(test), expect(dead_code, reason = "VMA constructor for tests"))]
+    /// An anonymous VMA with no `AnonVma`, for unit tests
+    #[cfg(test)]
     pub fn new(start: u64, end: u64, prot: Prot, flags: VmFlags) -> Self {
         Self::from_parts(
             VmaCore {
@@ -482,13 +483,6 @@ impl Vma {
         self.core.lock().flags
     }
 
-    /// Anonymous page index of `start` (Linux `vm_pgoff`)
-    #[cfg_attr(not(test), expect(dead_code, reason = "VMA metadata getter"))]
-    #[inline]
-    pub fn pgoff(&self) -> u64 {
-        self.core.lock().pgoff
-    }
-
     /// Offset within backing file (in bytes, page-aligned)
     #[inline]
     pub fn offset(&self) -> u64 {
@@ -531,9 +525,7 @@ impl Vma {
         self.shm.as_ref()
     }
 
-    // ------------------------------------------------------------------------
     // Mutators restricted to `crate::mm` (`VmaMap` under `mmap_lock` write)
-    // ------------------------------------------------------------------------
 
     /// Update protection flags in place (`mprotect`).
     #[inline]
@@ -568,7 +560,17 @@ impl Vma {
         self.core.lock().mempolicy = policy;
     }
 
-    /// Clone the upper half `[split_addr, end)` of this VMA for `VmaMap::split_vma`.
+    /// A copy of the ancestor list, or ENOMEM
+    fn dup_ancestors(&self) -> Result<Vec<Arc<AnonVma>>, KernelError> {
+        let mut v = Vec::new();
+        crate::util::kmem::try_reserve(&mut v, self.anon_vma_ancestors.len())?;
+        v.extend(self.anon_vma_ancestors.iter().cloned());
+        Ok(v)
+    }
+
+    /// Clone the upper half `[split_addr, end)` of this VMA for
+    /// `VmaMap::split_vma`: None if `split_addr` is not inside it, or
+    /// without memory for the copy
     pub(in crate::mm) fn clone_for_split(&self, split_addr: u64) -> Option<Self> {
         let mut core = self.core();
         if split_addr <= core.start || split_addr >= core.end {
@@ -584,26 +586,30 @@ impl Vma {
             core,
             self.file.clone(),
             self.anon_vma.clone(),
-            self.anon_vma_ancestors.clone(),
+            self.dup_ancestors().ok()?,
             self.shm.clone(),
             self.vm_ops.clone(),
         ))
     }
 
     /// Clone this VMA relocated to `[new_start, new_end)` for `mremap`,
-    /// preserving `pgoff` and `offset`.
-    pub(in crate::mm) fn clone_for_move(&self, new_start: u64, new_end: u64) -> Self {
+    /// preserving `pgoff` and `offset`; ENOMEM
+    pub(in crate::mm) fn clone_for_move(
+        &self,
+        new_start: u64,
+        new_end: u64,
+    ) -> Result<Self, KernelError> {
         let mut core = self.core();
         core.start = new_start;
         core.end = new_end;
-        Self::from_parts(
+        Ok(Self::from_parts(
             core,
             self.file.clone(),
             self.anon_vma.clone(),
-            self.anon_vma_ancestors.clone(),
+            self.dup_ancestors()?,
             self.shm.clone(),
             self.vm_ops.clone(),
-        )
+        ))
     }
 
     /// Clone this VMA for a `fork()` child: clears `LOCKED_MASK` and builds the
@@ -650,19 +656,6 @@ impl Vma {
     pub fn size(&self) -> u64 {
         let c = self.core();
         c.end - c.start
-    }
-
-    /// Check if this is an anonymous mapping
-    #[expect(dead_code, reason = "VMA metadata query API")]
-    #[inline]
-    pub fn is_anonymous(&self) -> bool {
-        self.flags().contains(VmFlags::ANONYMOUS)
-    }
-
-    /// Check if this is a private mapping
-    #[inline]
-    pub fn is_private(&self) -> bool {
-        !self.is_shared()
     }
 
     /// Check if this is a shared mapping
@@ -795,30 +788,12 @@ impl Vma {
         }
     }
 
-    /// Check if this VMA is a private anonymous mapping
-    ///
-    /// These are the mappings that can be swapped out and need
-    /// reverse mapping support.
-    #[expect(dead_code, reason = "VMA metadata query API")]
-    #[inline]
-    pub fn is_anon_private(&self) -> bool {
-        let f = self.flags();
-        f.contains(VmFlags::ANONYMOUS) && !f.contains(VmFlags::SHARED)
-    }
-
-    // =========================================================================
     // Transparent Huge Page (THP) support
-    // =========================================================================
 
-    /// Check if this VMA is eligible for transparent huge pages
-    ///
-    /// A VMA is THP-eligible if:
-    /// - It is anonymous and private (not file-backed, not shared)
-    /// - VM_NOHUGEPAGE is not set
-    /// - VM_HUGEPAGE is set (we currently require explicit opt-in)
-    ///
-    /// For now we require MADV_HUGEPAGE to enable THP (madvise mode).
-    /// This is safer than always-on THP and matches typical Linux deployments.
+    /// The VMA may be backed by transparent huge pages: anonymous and
+    /// private, with VM_HUGEPAGE and without VM_NOHUGEPAGE. hk's policy
+    /// is Linux's `madvise` mode of transparent_hugepage/enabled: only
+    /// ranges that asked with MADV_HUGEPAGE.
     #[inline]
     pub fn is_thp_eligible(&self) -> bool {
         let f = self.flags();
@@ -826,24 +801,6 @@ impl Vma {
             && !f.contains(VmFlags::SHARED)
             && !f.contains(VmFlags::NOHUGEPAGE)
             && f.contains(VmFlags::HUGEPAGE)
-    }
-
-    /// Check if this VMA explicitly wants transparent huge pages
-    ///
-    /// Returns true if MADV_HUGEPAGE was called on this VMA.
-    #[expect(dead_code, reason = "VMA metadata query API")]
-    #[inline]
-    pub fn wants_hugepage(&self) -> bool {
-        self.flags().contains(VmFlags::HUGEPAGE)
-    }
-
-    /// Check if this VMA explicitly prohibits transparent huge pages
-    ///
-    /// Returns true if MADV_NOHUGEPAGE was called on this VMA.
-    #[expect(dead_code, reason = "VMA metadata query API")]
-    #[inline]
-    pub fn prohibits_hugepage(&self) -> bool {
-        self.flags().contains(VmFlags::NOHUGEPAGE)
     }
 }
 
@@ -893,11 +850,10 @@ mod tests {
 
     #[test]
     fn mmap_flags_isolated_from_legacy_map_bit_collisions() {
-        // Formerly MAP_NONBLOCK (0x10000) == VM_LOCKONFAULT,
-        // MAP_STACK (0x20000) == VM_SHM, MAP_HUGETLB (0x40000) == VM_SHARED,
-        // MAP_SYNC (0x80000) == VM_GROWSDOWN, MAP_FIXED_NOREPLACE (0x100000) == VM_RAND_READ,
-        // and high bit 0x4000_0000 == VM_NOMAYWRITE.
-        // Passing these through MmapFlags::from_user must never toggle unrelated VmFlags.
+        // The MAP_* values MAP_NONBLOCK, MAP_STACK, MAP_HUGETLB, MAP_SYNC
+        // and MAP_FIXED_NOREPLACE, and bit 0x4000_0000, are also the bits
+        // of unrelated VmFlags: passing them through MmapFlags::from_user
+        // must never set those.
         let raw = uapi::MAP_PRIVATE
             | uapi::MAP_ANONYMOUS
             | uapi::MAP_NONBLOCK

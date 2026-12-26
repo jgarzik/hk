@@ -498,10 +498,8 @@ impl DioWait {
     }
 }
 
-// ============================================================================
 // Asynchronous direct I/O (Linux __blkdev_direct_IO_async, and
 // __blkdev_direct_IO with an async kiocb)
-// ============================================================================
 
 /// The memory and completion of an asynchronous direct I/O (Linux an
 /// async kiocb with its bvec iterator): pages pinned at least as long as

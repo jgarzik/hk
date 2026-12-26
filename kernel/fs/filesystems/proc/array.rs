@@ -20,6 +20,8 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::fs::KernelError;
+use crate::fs::iov_iter::IovDest;
+use crate::mm::cache::filemap::PAGE_SIZE;
 use crate::mm::{Mm, MmLayout, VmaMap};
 use crate::ns::PidNamespace;
 use crate::task::tasklist::{TASKLIST, TaskRef};
@@ -36,9 +38,6 @@ enum ProcState {
 /// Linux PF_KTHREAD / PF_EXITING (stat field 9)
 const PF_EXITING: u64 = 0x0000_0004;
 const PF_KTHREAD: u64 = 0x0020_0000;
-/// The most cmdline/environ return (Linux reads them a page at a time
-/// but exec caps the strings at 128 KiB)
-const ARGS_MAX: u64 = 128 * 1024;
 
 /// What /proc reads of a task, copied under TASKLIST; the pids as the
 /// reading procfs's namespace numbers them (0 if not visible there)
@@ -509,57 +508,117 @@ fn fmt_stat(
     o.0
 }
 
-/// Read [start, end) of `mm` (Linux access_remote_vm, FOLL_FORCE), the
-/// mmap_lock not held; what could be read, at most ARGS_MAX bytes
-fn read_remote(mm: &Mm, start: u64, end: u64) -> Vec<u8> {
-    let len = end.saturating_sub(start).min(ARGS_MAX) as usize;
-    let Ok(mut buf) = crate::util::kmem::try_vec(len, 0u8) else {
-        return Vec::new();
-    };
-    let n = crate::mm::vma::remote::access_remote_vm_read(mm, start, &mut buf, true).unwrap_or(0);
-    buf.truncate(n);
-    buf
+/// Bytes of `mm` at `addr` into `page` (Linux access_remote_vm): what
+/// could be read, 0 for none
+fn read_remote(mm: &Mm, addr: u64, page: &mut [u8]) -> usize {
+    crate::mm::vma::remote::access_remote_vm_read(mm, addr, page, true).unwrap_or(0)
 }
 
-/// /proc/<pid>/cmdline (Linux get_mm_cmdline): the argument strings;
-/// if the program overwrote the final NUL of its arguments
-/// (setproctitle), the area through the environment up to the first NUL
-pub fn gen_cmdline(t: &TaskRef) -> Vec<u8> {
+/// The window of an argument or environment read: `to`'s room, at most
+/// what [start + pos, end) holds. exec bounds a string and the whole
+/// area (MAX_ARG_STRLEN, a quarter of the stack limit), not this file.
+fn window(start: u64, end: u64, pos: u64, to: &IovDest<'_>) -> usize {
+    let left = end.saturating_sub(start).saturating_sub(pos);
+    left.min(to.len() as u64) as usize
+}
+
+/// /proc/<pid>/cmdline at `pos` (Linux get_task_cmdline,
+/// get_mm_cmdline): the argument strings, copied a page at a time into
+/// the reader's window, short where the memory cannot be read; if the
+/// program overwrote the final NUL of its arguments (setproctitle), its
+/// title instead
+pub fn read_cmdline(t: &TaskRef, to: &mut IovDest<'_>, pos: u64) -> Result<usize, KernelError> {
     let Some(mm) = super::task_mm(t).and_then(|m| crate::mm::mmget_not_zero(&m)) else {
-        return Vec::new();
+        return Ok(0);
     };
-    let a = match mm.mmap_read_killable() {
-        Ok(m) => m.args(),
-        Err(_) => return Vec::new(),
-    };
-    if a.arg_start >= a.arg_end {
-        return Vec::new();
+    let a = mm.mmap_read_killable()?.args();
+    // Not spawned far enough to have one
+    if a.env_end == 0 || a.arg_start >= a.arg_end {
+        return Ok(0);
     }
-    let args = read_remote(&mm, a.arg_start, a.arg_end);
-    if args.last().is_none_or(|&c| c == 0) {
-        return args;
-    }
-    // setproctitle: past the arguments only if the environment follows
+    // A title may run past the arguments, but only into an environment
+    // that follows them
     let end = if a.env_start == a.arg_end && a.env_end >= a.env_start {
         a.env_end
     } else {
         a.arg_end
     };
-    let mut all = read_remote(&mm, a.arg_start, end);
-    if let Some(nul) = all.iter().position(|&c| c == 0) {
-        all.truncate(nul + 1);
+    if window(a.arg_start, end, pos, to) == 0 {
+        return Ok(0);
     }
-    all
+    let mut last = [0u8; 1];
+    if read_remote(&mm, a.arg_end - 1, &mut last) == 1 && last[0] != 0 {
+        return read_proctitle(&mm, a.arg_start, to, pos);
+    }
+    let n = window(a.arg_start, a.arg_end, pos, to);
+    let mut page = crate::util::kmem::try_vec(n.min(PAGE_SIZE), 0u8)?;
+    let mut done = 0;
+    while done < n {
+        let want = (n - done).min(PAGE_SIZE);
+        let got = read_remote(&mm, a.arg_start + pos + done as u64, &mut page[..want]);
+        if got == 0 {
+            break;
+        }
+        // EFAULT if the reader's buffer took nothing at all
+        match to.copy_to(&page[..got]) {
+            Ok(put) if put > 0 => done += put,
+            Err(e) if done == 0 => return Err(e),
+            _ => break,
+        }
+    }
+    Ok(done)
 }
 
-/// /proc/<pid>/environ (Linux environ_read): the environment strings of
-/// the address space pinned at open, which checked ptrace-read access
-pub fn gen_environ(mm: &Mm) -> Result<Vec<u8>, KernelError> {
-    let a = mm.mmap_read_killable()?.args();
-    if a.env_end == 0 {
-        return Ok(Vec::new());
+/// Linux get_mm_proctitle: the first page of the argument area up to
+/// and with its first NUL, from `pos`
+fn read_proctitle(
+    mm: &Mm,
+    arg_start: u64,
+    to: &mut IovDest<'_>,
+    pos: u64,
+) -> Result<usize, KernelError> {
+    if pos >= PAGE_SIZE as u64 {
+        return Ok(0);
     }
-    Ok(read_remote(mm, a.env_start, a.env_end))
+    let mut page = crate::util::kmem::try_vec(PAGE_SIZE, 0u8)?;
+    let got = read_remote(mm, arg_start, &mut page);
+    let len = match page[..got].iter().position(|&c| c == 0) {
+        Some(nul) => nul + 1,
+        None => got,
+    };
+    let pos = pos as usize;
+    if len <= pos {
+        return Ok(0);
+    }
+    to.copy_to(&page[pos..len])
+}
+
+/// /proc/<pid>/environ at `*pos` (Linux environ_read): the environment
+/// strings of `mm`, the address space pinned at open, which checked
+/// ptrace-read access; copied a page at a time. A page that cannot be
+/// read ends the read with 0 and one the reader's buffer does not take
+/// whole with EFAULT, the position past what was copied before.
+pub fn read_environ(mm: &Mm, to: &mut IovDest<'_>, pos: &mut u64) -> Result<usize, KernelError> {
+    let a = mm.mmap_read_killable()?.args();
+    // Not spawned far enough to have one
+    if a.env_end == 0 {
+        return Ok(0);
+    }
+    let mut page = crate::util::kmem::try_vec(PAGE_SIZE.min(to.len()), 0u8)?;
+    let mut done = 0;
+    loop {
+        let want = window(a.env_start, a.env_end, *pos, to).min(PAGE_SIZE);
+        if want == 0 {
+            return Ok(done);
+        }
+        let got = read_remote(mm, a.env_start + *pos, &mut page[..want]);
+        if got == 0 {
+            return Ok(0);
+        }
+        to.copy_to_full(&page[..got])?;
+        done += got;
+        *pos += got as u64;
+    }
 }
 
 #[cfg(test)]

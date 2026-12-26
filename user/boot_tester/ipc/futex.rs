@@ -9,6 +9,10 @@
 //! - set_robust_list with wrong size returns -EINVAL
 //! - get_robust_list returns 0
 //! - futex_waitv tests (error cases and basic operation)
+//! - FUTEX_ARG_CHECKS: a wake validates its word whatever the count;
+//!   FUTEX_CLOCK_REALTIME is ENOSYS on commands that take no absolute
+//!   timeout (Linux do_futex); futex_waitv reads its clock id only with
+//!   a timeout
 //! - FUTEX_UNALIGNED: a futex word not 4-byte aligned is EINVAL for
 //!   wait, wake and a requeue target (Linux get_futex_key)
 
@@ -41,6 +45,34 @@ pub fn run_tests() {
     test_futex_waitv_val_range();
     test_futex_waitv_numa();
     test_futex_unaligned();
+    crate::harness::report_r(b"FUTEX_ARG_CHECKS", arg_checks());
+}
+
+fn arg_checks() -> crate::harness::R {
+    use crate::harness::check;
+    use hk_syscall::FUTEX_CLOCK_REALTIME;
+    const EAGAIN: i64 = -11;
+    const EINVAL: i64 = -22;
+    const ENOSYS: i64 = -38;
+    let words = [0u32; 2];
+    let odd = &raw const words as u64 + 1;
+    let wake = u64::from(FUTEX_WAKE | FUTEX_PRIVATE_FLAG);
+    // SAFETY: live memory, which a wake only names
+    let r = unsafe { syscall6(SYS_FUTEX, odd, wake, 0, 0, 0, 0) };
+    check(b"wake of 0 at an odd address", r == EINVAL, r)?;
+
+    let word = AtomicU32::new(0);
+    let op = FUTEX_WAKE | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME;
+    let r = sys_futex(&word, op, 1, None, None, 0);
+    check(b"wake with CLOCK_REALTIME", r == ENOSYS, r)?;
+    // The word is not 1: EAGAIN if the wait were tried
+    let op = FUTEX_WAIT | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME;
+    let r = sys_futex(&word, op, 1, None, None, 0);
+    check(b"wait with CLOCK_REALTIME", r == ENOSYS, r)?;
+
+    let w = [FutexWaitv::new(&word, 1, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE)];
+    let r = sys_futex_waitv(&w, 0, None, 99);
+    check(b"waitv clock id without a timeout", r == EAGAIN, r)
 }
 
 fn test_futex_unaligned() {

@@ -14,9 +14,7 @@ use super::super::drv_abi::*;
 use super::pci::ModIrqHandler;
 use super::{DropCtx, set_err};
 
-// ============================================================================
-// 5. MMIO, DMA, and raw IRQ
-// ============================================================================
+// MMIO, DMA, and raw IRQ
 
 /// Map `len` bytes of MMIO at physical address `phys` (`ioremap`).
 ///
@@ -151,14 +149,18 @@ fn decode_dma_dir(dir: u32) -> DmaDirection {
 /// Sync a DMA buffer for CPU access after device writes.
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_dma_sync_for_cpu(dma_addr: u64, size: usize, dir: u32) {
-    dma::dma_sync_for_cpu_raw(dma_addr, size, decode_dma_dir(dir));
+    // SAFETY: the driver's side of the module ABI (declared `safe` in
+    // `hk_abi`, so not checkable here): the range lies within a live
+    // `hk_dma_map_single` mapping made with `dir`
+    unsafe { dma::dma_sync_for_cpu_raw(dma_addr, size, decode_dma_dir(dir)) };
 }
 export_symbol!(hk_dma_sync_for_cpu);
 
 /// Sync a DMA buffer for device access after CPU writes.
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_dma_sync_for_device(dma_addr: u64, size: usize, dir: u32) {
-    dma::dma_sync_for_device_raw(dma_addr, size, decode_dma_dir(dir));
+    // SAFETY: as `hk_dma_sync_for_cpu`
+    unsafe { dma::dma_sync_for_device_raw(dma_addr, size, decode_dma_dir(dir)) };
 }
 export_symbol!(hk_dma_sync_for_device);
 
@@ -183,7 +185,8 @@ pub unsafe extern "C" fn hk_request_irq(
     }) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -191,12 +194,14 @@ pub unsafe extern "C" fn hk_request_irq(
         Ok(reg) => match try_box(reg) {
             Ok(b) => Box::into_raw(b).cast::<HkIrqHandle>(),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 core::ptr::null_mut()
             }
         },
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -244,7 +249,10 @@ export_symbol!(hk_dma_map_single);
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32) {
     if dma_addr != 0 && size > 0 {
-        dma::dma_unmap_single_raw(dma_addr, size, decode_dma_dir(dir));
+        // SAFETY: the driver's side of the module ABI (declared `safe`
+        // in `hk_abi`, so not checkable here): what `hk_dma_map_single`
+        // returned for `size` and `dir`, the device done with it
+        unsafe { dma::dma_unmap_single_raw(dma_addr, size, decode_dma_dir(dir)) };
     }
 }
 export_symbol!(hk_dma_unmap_single);
@@ -257,20 +265,21 @@ pub extern "C" fn hk_dma_max_mapping_size(dma_mask: u64) -> usize {
 }
 export_symbol!(hk_dma_max_mapping_size);
 
-// ============================================================================
-// 5. x86 I/O ports (`atkbd.ko`, `pcspkr.ko`)
-// ============================================================================
+// x86 I/O ports (`atkbd.ko`, `pcspkr.ko`)
 
 /// Read one byte from x86 I/O port `port` (returns `0xff` on non-x86).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_ioport_inb(port: u16) -> u8 {
-    crate::arch::ioport_inb(port)
+    // SAFETY: the driver's side of the module ABI (declared `safe` in
+    // `hk_abi`, so not checkable here): a port of the device it drives
+    unsafe { crate::arch::ioport_inb(port) }
 }
 export_symbol!(hk_ioport_inb);
 
 /// Write one byte to x86 I/O port `port` (no-op on non-x86).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_ioport_outb(port: u16, val: u8) {
-    crate::arch::ioport_outb(port, val);
+    // SAFETY: as `hk_ioport_inb`
+    unsafe { crate::arch::ioport_outb(port, val) };
 }
 export_symbol!(hk_ioport_outb);

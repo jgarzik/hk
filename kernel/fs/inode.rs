@@ -391,14 +391,8 @@ pub trait InodeOps: Send + Sync {
     /// Rename a file or directory
     ///
     /// Moves the entry named `old_name` from `old_dir` to `new_dir` with name `new_name`.
-    /// If `new_name` already exists in `new_dir`, it is replaced (unless flags prevent it).
-    ///
-    /// # Arguments
-    /// * `old_dir` - Source directory inode
-    /// * `old_name` - Name of entry to rename
-    /// * `new_dir` - Destination directory inode
-    /// * `new_name` - New name for the entry
-    /// * `flags` - RENAME_* flags (NOREPLACE, EXCHANGE, etc.)
+    /// If `new_name` already exists in `new_dir`, it is replaced (unless
+    /// `flags`, RENAME_*, prevent it).
     fn rename(
         &self,
         old_dir: &Inode,
@@ -455,32 +449,19 @@ pub trait InodeOps: Send + Sync {
         generic_fillattr(inode)
     }
 
-    // =========================================================================
     // Extended attribute operations
-    // =========================================================================
 
-    /// Get an extended attribute value
+    /// Get the value of extended attribute `name` (e.g. "user.foo")
     ///
-    /// # Arguments
-    /// * `inode` - The inode to get the attribute from
-    /// * `name` - The attribute name (e.g., "user.foo")
-    /// * `value` - Buffer to store the attribute value (empty to query size)
-    ///
-    /// # Returns
-    /// The size of the attribute value on success.
-    /// If `value` is empty, returns the size that would be needed.
+    /// Returns the size of the value; an empty `value` asks for the
+    /// size alone.
     fn getxattr(&self, inode: &Inode, name: &[u8], value: &mut [u8]) -> Result<usize, KernelError> {
         let _ = (inode, name, value);
         Err(KernelError::OperationNotSupported)
     }
 
-    /// Set an extended attribute value
-    ///
-    /// # Arguments
-    /// * `inode` - The inode to set the attribute on
-    /// * `name` - The attribute name (e.g., "user.foo")
-    /// * `value` - The attribute value
-    /// * `flags` - XATTR_CREATE (fail if exists) or XATTR_REPLACE (fail if not exists)
+    /// Set an extended attribute value; `flags`: XATTR_CREATE (fail if
+    /// it exists) or XATTR_REPLACE (fail if it does not)
     fn setxattr(
         &self,
         inode: &Inode,
@@ -492,25 +473,16 @@ pub trait InodeOps: Send + Sync {
         Err(KernelError::OperationNotSupported)
     }
 
-    /// List extended attribute names
+    /// List extended attribute names into `list`, each NUL-terminated
     ///
-    /// # Arguments
-    /// * `inode` - The inode to list attributes from
-    /// * `list` - Buffer to store null-separated attribute names (empty to query size)
-    ///
-    /// # Returns
-    /// The total size of all attribute names (including null terminators).
-    /// If `list` is empty, returns the size that would be needed.
+    /// Returns the size of all the names with their terminators; an
+    /// empty `list` asks for the size alone.
     fn listxattr(&self, inode: &Inode, list: &mut [u8]) -> Result<usize, KernelError> {
         let _ = (inode, list);
         Err(KernelError::OperationNotSupported)
     }
 
     /// Remove an extended attribute
-    ///
-    /// # Arguments
-    /// * `inode` - The inode to remove the attribute from
-    /// * `name` - The attribute name to remove
     fn removexattr(&self, inode: &Inode, name: &[u8]) -> Result<(), KernelError> {
         let _ = (inode, name);
         Err(KernelError::OperationNotSupported)
@@ -1282,13 +1254,16 @@ impl Inode {
     }
 
     /// What a new inode starts with (Linux new_inode's caller filling
-    /// in i_mode, i_uid, ...), for [`Inode::alloc`]
-    ///
-    /// # Arguments
-    /// * `mtime` - Modification time (atime and ctime are initialized to same value)
-    // The inode itself is built in place by `alloc` (it is too large to
-    // pass by value)
-    #[expect(clippy::too_many_arguments, clippy::new_ret_no_self)]
+    /// in i_mode, i_uid, ...), for [`Inode::alloc`]; atime and ctime
+    /// start as `mtime`
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields Linux's callers of new_inode set one by one"
+    )]
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "an inode is too large to pass by value: `alloc` builds it in place from this"
+    )]
     pub fn new(
         ino: InodeId,
         mode: InodeMode,
@@ -1315,11 +1290,10 @@ impl Inode {
     }
 
     /// A new device inode's start, for [`Inode::alloc`]
-    ///
-    /// # Arguments
-    /// * `rdev` - Device ID (major/minor numbers)
-    /// * `mtime` - Modification time
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "`Inode::new`'s fields with the device number (Linux init_special_inode)"
+    )]
     pub fn new_device(
         ino: InodeId,
         mode: InodeMode,
@@ -1502,12 +1476,6 @@ impl Inode {
     /// Append-only inode (Linux `IS_APPEND`)
     pub fn is_append(&self) -> bool {
         self.iflag(iflags::S_APPEND)
-    }
-
-    /// Mark an inode append-only (`S_APPEND`)
-    #[cfg_attr(not(test), expect(dead_code, reason = "S_APPEND setter for chattr/+a"))]
-    pub fn set_append(&self, on: bool) {
-        self.set_iflag(iflags::S_APPEND, on);
     }
 
     /// Mark a removed directory dead (caller holds its i_rwsem)
@@ -1864,9 +1832,7 @@ impl Inode {
         }
     }
 
-    // ========================================================================
     // Directory locking (Linux i_rwsem pattern)
-    // ========================================================================
 
     /// Take i_rwsem for writing (Linux inode_lock): directory changes,
     /// truncate, attribute changes; held until the guard drops. For two
@@ -2981,7 +2947,7 @@ mod tests {
         i.set_swapfile(false);
 
         // S_APPEND refuses mode/uid/gid/size/explicit-times/touch with EPERM
-        i.set_append(true);
+        i.set_iflag(iflags::S_APPEND, true);
         assert_eq!(
             setattr_prepare_as(
                 &owner,
@@ -3020,8 +2986,6 @@ mod tests {
     /// Verify `notify_change`: SUID/SGID clearing on chown & truncate, and
     /// atomic multi-field `Iattr` (including no partial updates on failure).
     #[test]
-    // notify_change reads current task credentials (unavailable in aarch64 EL0 host tests)
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn notify_change_suid_sgid_and_multi_field() {
         let i = Inode::alloc(Inode::new(
             11,
@@ -3121,7 +3085,7 @@ mod tests {
         assert_eq!(i.get_size(), 16);
     }
 
-    /// Verify unified single `InodeOps::lookup` returning `Found` for positive,
+    /// Verify `InodeOps::lookup` returning `Found` for positive,
     /// negative (`d_time`), automount-flagged, and ENOENT lookups.
     #[test]
     fn unified_lookup_positive_negative_and_flags() {

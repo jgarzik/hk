@@ -16,9 +16,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi::*;
 use super::{DropCtx, device_arc_borrow, errno_to_err, owner_upgrade, set_err, str_from_raw};
 
-// ============================================================================
-// 8. TTY and Console (`tty/`, `console.rs`)
-// ============================================================================
+// TTY and Console (`tty/`, `console.rs`)
 
 struct ModTtyDriver {
     ops: HkTtyOps,
@@ -190,7 +188,8 @@ pub unsafe extern "C" fn hk_tty_create(
     err_out: *mut i32,
 ) -> *mut HkTtyHandle {
     if ops.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
@@ -203,7 +202,8 @@ pub unsafe extern "C" fn hk_tty_create(
     let tname = match unsafe { str_from_raw(name, name_len) } {
         Ok(s) => String::from(s),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -216,27 +216,35 @@ pub unsafe extern "C" fn hk_tty_create(
     }) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
-    let devt = DevId::new(major, minor);
+    let Some(devt) = DevId::try_new(major, u32::from(minor)) else {
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
+        return core::ptr::null_mut();
+    };
     let tty = match Tty::alloc_dyn(tname, devt, drv, owner_arc) {
         Ok(t) => t,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
     let cdev = match try_arc(tty_chardev(tty.clone())) {
         Ok(c) => c,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
     if let Err(e) = chardev::register_chardev(devt, cdev) {
-        set_err(err_out, e);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, e) };
         return core::ptr::null_mut();
     }
     let cls_dev = if parent.is_null() {
@@ -254,7 +262,8 @@ pub unsafe extern "C" fn hk_tty_create(
                 d.del();
             }
             chardev::unregister_chardev(devt);
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }

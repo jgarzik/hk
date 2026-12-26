@@ -44,7 +44,8 @@ pub const MEMORY_MAX_UNLIMITED: u64 = u64::MAX;
 const PAGE_BYTES: u64 = 4096;
 
 /// Maximum concurrent non-root memory cgroup slots (fits in low 14 bits of u16;
-/// fixed-size table in BSS so `register_memcg_slot` never allocates under `IrqRwLock`)
+/// fixed-size table in BSS so `reserve_memcg_slot` and `publish_memcg_slot`
+/// never allocate under the table's `IrqRwLock`)
 const MAX_MEMCG_SLOTS: usize = 2048;
 /// Number of `u64` words in a slot-ID bitmask covering `0..MAX_MEMCG_SLOTS`
 pub const MEMCG_SLOT_WORDS: usize = MAX_MEMCG_SLOTS / 64;
@@ -639,9 +640,7 @@ fn effective_memory_state(mut cg: Arc<Cgroup>) -> Option<Arc<MemoryState>> {
 }
 
 /// Charge `pages` frames starting at physical address `phys` to the current
-/// task's memory cgroup (Linux `mem_cgroup_charge`).
-///
-/// Charge `pages` pages to `current`'s effective memory cgroup.
+/// task's effective memory cgroup (Linux `mem_cgroup_charge`).
 ///
 /// Enforces `memory.max` hierarchically: on breach, increments `events.max`,
 /// attempts memcg-scoped direct reclaim, and either defers OOM kill/wait to
@@ -765,6 +764,7 @@ fn try_charge_current_inner(
     {
         let limit_pages = (over.max() / PAGE_BYTES).max(1);
         match crate::mm::reclaim::oom_kill::out_of_memory(
+            crate::mm::reclaim::oom_kill::oom_lock(),
             crate::mm::reclaim::oom_kill::OomScope::Memcg {
                 cgroup: oom_cg,
                 limit_pages,
@@ -842,6 +842,7 @@ pub fn oom_synchronize() -> bool {
     };
     let limit_pages = (over.max() / PAGE_BYTES).max(1);
     match crate::mm::reclaim::oom_kill::out_of_memory(
+        crate::mm::reclaim::oom_kill::oom_lock(),
         crate::mm::reclaim::oom_kill::OomScope::Memcg {
             cgroup: oom_cg,
             limit_pages,

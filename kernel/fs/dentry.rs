@@ -1965,39 +1965,6 @@ fn first_child(d: &Dentry) -> Option<DentryRef> {
     DentryRef::try_get(c)
 }
 
-/// Prune up to `budget` unused leaves of the tree under `root`, post
-/// order, so a directory left empty goes too; positive ones stay if
-/// `keep`
-#[cfg(test)]
-fn prune_tree(root: &DentryRef, budget: usize, keep: bool) -> usize {
-    let mut freed = 0;
-    let mut cur = root.clone();
-    loop {
-        while let Some(c) = first_child(&cur) {
-            cur = c;
-        }
-        loop {
-            if DentryRef::ptr_eq(&cur, root) || freed >= budget {
-                return freed;
-            }
-            let Some(parent) = cur.get_parent() else {
-                return freed;
-            };
-            let next = next_sibling(&parent, &cur);
-            if prune_one(&parent, &cur, keep) {
-                freed += 1;
-            }
-            match next {
-                Some(n) => {
-                    cur = n;
-                    break;
-                }
-                None => cur = parent,
-            }
-        }
-    }
-}
-
 /// The dcache shrinker (Linux `prune_dcache_sb` via `DENTRY_LRU`): pops up to
 /// `budget` candidates from the oldest end of `DENTRY_LRU` in O(budget) instead
 /// of walking the entire directory tree. Dentries touched since entering the
@@ -2104,10 +2071,6 @@ pub struct DcacheShrinker;
 pub static DCACHE_SHRINKER: DcacheShrinker = DcacheShrinker;
 
 impl crate::mm::reclaim::shrinker::Shrinker for DcacheShrinker {
-    fn name(&self) -> &'static str {
-        "dcache"
-    }
-
     fn count_objects(&self, _sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         dcache_lru_count()
     }
@@ -2220,36 +2183,7 @@ pub fn d_exchange(a: &DentryRef, b: &DentryRef) {
     __d_move(a, b, true);
 }
 
-/// Global root dentry anchor (keeps the namespace root dentry pinned for
-/// liveness via `set_root`).
-///
-/// The dentry cache itself consists of the global hash table
-/// (`DENTRY_HASHTABLE`) and the unused-dentry LRU list (`DENTRY_LRU`).
-pub struct DentryCache {
-    /// Root dentry of the namespace (pinned for liveness via `set_root`)
-    _root: SpinRwLock<Option<DentryRef>>,
-}
-
-impl DentryCache {
-    /// Create a new empty dentry cache
-    pub const fn new() -> Self {
-        Self {
-            _root: SpinRwLock::new(None),
-        }
-    }
-
-    /// Set the root dentry
-    pub fn set_root(&self, root: DentryRef) {
-        *self._root.write() = Some(root);
-    }
-}
-
-/// Global dentry cache instance
-pub static DCACHE: DentryCache = DentryCache::new();
-
-// ============================================================================
 // Rename locking helpers (Linux lock_rename pattern)
-// ============================================================================
 
 /// Check if `ancestor` is an ancestor of `child` in the directory tree
 ///

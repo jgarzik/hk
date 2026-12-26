@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 
 use crate::arch::CurrentArch;
 use crate::arch::PerCpuOps;
-use crate::task::tasklist::{GlobalTaskTable, TASKLIST};
+use crate::task::tasklist::TASKLIST;
 use crate::task::{Cred, Gid, Pid, Task, Tid, UcountsRef, Uid};
 
 /// The boot CPU has per-CPU data (`init_bsp`); from then on every CPU
@@ -16,11 +16,11 @@ pub static PERCPU_UP: AtomicBool = AtomicBool::new(false);
 /// no user code yet) is the boot task, root like Linux init_task;
 /// after `init_bsp` it is a bug or a corrupted per-CPU pointer, so fail
 /// closed instead of guessing credentials
-pub fn no_percpu_task() -> usize {
+pub fn no_percpu_task() -> *const Task {
     if PERCPU_UP.load(Ordering::Acquire) {
         panic!("current task: no per-CPU data");
     }
-    0
+    core::ptr::null()
 }
 
 /// The boot task (Linux init_task): current on each CPU until it first
@@ -132,8 +132,7 @@ impl Cur {
 
     /// Its name (Linux current->comm)
     pub fn comm(&self) -> [u8; 16] {
-        // SAFETY: the task itself
-        unsafe { self.task.comm() }
+        self.task.comm()
     }
 
     /// Its SysV semaphore undo list (Linux current->sysvsem.undo_list)
@@ -215,12 +214,13 @@ pub fn current() -> Cur {
             };
         }
     }
-    let p = CurrentArch::current_task_ptr() as *const Task;
+    let p = CurrentArch::current_task_ptr();
     let task = if p.is_null() {
         &INIT_TASK
     } else {
-        // SAFETY: a nonzero `curr` is the task this CPU switched to,
-        // kept alive by its run queue until it has switched away for good
+        // SAFETY: a non-null `curr` is the task this CPU switched to
+        // (`set_current_task_ptr`'s contract), kept alive by its run
+        // queue until it has switched away for good
         unsafe { &*p }
     };
     Cur {
@@ -294,17 +294,25 @@ pub fn current_ucounts() -> UcountsRef {
 /// task_pt_regs): the entry frame at the top of its kernel stack
 pub fn task_pt_regs(t: &Task) -> *mut <CurrentArch as crate::arch::Arch>::TrapFrame {
     let size = core::mem::size_of::<<CurrentArch as crate::arch::Arch>::TrapFrame>() as u64;
-    (t.kstack_top - size) as *mut _
+    crate::util::addr::kstack(t.kstack_top - size)
 }
 
-/// The current task's user registers (Linux current_pt_regs); only for a
-/// task that entered from user mode (not kernel threads). `'static`: the
-/// kernel stack outlives every use by the task itself, and `&UserFrame`
-/// is `!Send`, so it never leaves the task.
+/// The current task's user registers (Linux current_pt_regs). `'static`:
+/// the kernel stack outlives every use by the task itself, and
+/// `&UserFrame` is `!Send`, so it never leaves the task.
+///
+/// Panics for a kernel thread: it has no entry frame (the top of its
+/// stack is live stack, and the boot task has no stack top at all).
 pub fn current_pt_regs() -> &'static crate::arch::UserFrame {
-    // SAFETY: the running task's own frame, on its own kernel stack;
-    // only the task and a tracer (while it is stopped) access it
-    unsafe { crate::arch::UserFrame::from_ptr(task_pt_regs(&current())) }
+    let me = current();
+    assert!(
+        matches!(me.kind, super::TaskKind::UserProcess) && me.kstack_top != 0,
+        "current_pt_regs of a kernel thread"
+    );
+    // SAFETY: the running task's own frame, on its own kernel stack: a
+    // user task's stack is entered at that frame (checked above); only
+    // the task and a tracer (while it is stopped) access it
+    unsafe { crate::arch::UserFrame::from_ptr(task_pt_regs(&me)) }
 }
 
 /// Get the current task's process ID
@@ -371,20 +379,10 @@ pub fn current_sid_vnr() -> u32 {
         .map_or(0, |p| p.nr_ns(me.task.pid_ns()))
 }
 
-/// Get all unique PIDs in the system
-///
-/// Returns a sorted, deduplicated list of all process IDs.
-/// Used by kill(-1, sig) to signal all processes.
-pub fn get_all_pids() -> alloc::vec::Vec<Pid> {
-    let mut pids = GlobalTaskTable::collect_tasks(|_, t| Some(t.task.pid));
-    pids.sort_unstable();
-    pids.dedup();
-    pids
-}
-
-/// Get the current task's FsStruct (filesystem context)
-///
-/// Returns None if there is no current task or no filesystem context.
+/// The current task's FsStruct (root and working directory): a kernel
+/// thread's is the shared `KTHREAD_FS`. None in the boot and idle
+/// context (tid 0), for a kernel thread before `kthread_fs_init`, and
+/// for an exiting task that has dropped its own.
 pub fn current_fs() -> Option<alloc::sync::Arc<crate::fs::FsStruct>> {
     let me = current();
     if me.tid() == 0 {
@@ -393,9 +391,8 @@ pub fn current_fs() -> Option<alloc::sync::Arc<crate::fs::FsStruct>> {
     me.fs().or_else(|| crate::fs::fsstruct::kthread_fs(&me))
 }
 
-/// Get the current task's current working directory
-///
-/// Returns None if there is no current task or no filesystem context.
+/// The current task's working directory; None where [`current_fs`]
+/// is
 pub fn current_cwd() -> Option<crate::fs::Path> {
     current_fs().map(|fs| fs.get_pwd())
 }
@@ -409,9 +406,7 @@ pub fn task_count() -> usize {
     table.len()
 }
 
-// =============================================================================
 // Personality accessors
-// =============================================================================
 
 /// Get the current task's personality value
 ///

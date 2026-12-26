@@ -69,10 +69,6 @@ use crate::mm::cache::filemap::PAGE_SIZE;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::UcountsRef;
 
-/// Pipe buffer size (matches Linux PIPE_BUF for atomic writes)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const PIPE_BUF: usize = 4096;
-
 /// Buffer slots of a new pipe (Linux PIPE_DEF_BUFFERS)
 pub const PIPE_DEF_BUFFERS: usize = 16;
 
@@ -167,20 +163,10 @@ pub static PIPE_CTLS: &[crate::sysctl::Ctl] = &[
 
 /// Pipe buffer flags
 pub mod pipe_buf_flags {
-    /// Page is in LRU (can be reclaimed)
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const LRU: u32 = 0x01;
-    /// Page was atomically mapped
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const ATOMIC: u32 = 0x02;
-    /// User donated this page (for vmsplice with SPLICE_F_GIFT)
-    pub const GIFT: u32 = 0x04;
     /// Pages are a packet (for packet mode)
     pub const PACKET: u32 = 0x08;
     /// Can merge with previous buffer
     pub const CAN_MERGE: u32 = 0x10;
-    /// This buffer was created by the kernel (owned)
-    pub const OWNED: u32 = 0x20;
 }
 
 /// A page of pipe data (Linux the page of a pipe_buffer): shared by
@@ -247,10 +233,6 @@ impl PipeBuffer {
 
     /// Release the page reference
     pub fn release(&mut self) {
-        if let Some(ref page) = self.page {
-            // The Arc counts every buffer sharing the page (tee)
-            let _ = page;
-        }
         self.page = None;
         self.offset = 0;
         self.len = 0;
@@ -389,12 +371,11 @@ impl PipeInner {
             }
             self.total_len += written;
         }
-        let flags = pipe_buf_flags::OWNED
-            | if packet {
-                pipe_buf_flags::PACKET
-            } else {
-                pipe_buf_flags::CAN_MERGE
-            };
+        let flags = if packet {
+            pipe_buf_flags::PACKET
+        } else {
+            pipe_buf_flags::CAN_MERGE
+        };
         while !from.is_empty() && !self.is_full() {
             let Some(mut page) = allocate_pipe_page() else {
                 return (written, Some(KernelError::OutOfMemory));
@@ -1000,8 +981,10 @@ impl FileOps for PipeReadFileOps {
         if !pipe.ring_empty() {
             mask |= POLLIN | POLLRDNORM;
         }
-        // Write end closed: EOF once drained
-        if !has_writers && mask == 0 {
+        // No writer left (Linux pipe_poll: EPOLLHUP whenever writers is
+        // 0, with EPOLLIN while data is buffered; an anonymous pipe has
+        // always had one, so a FIFO's w_counter test does not apply)
+        if !has_writers {
             mask |= POLLHUP;
         }
         mask
@@ -1097,9 +1080,7 @@ impl FileOps for PipeWriteFileOps {
     }
 }
 
-// =============================================================================
 // Pipe Creation
-// =============================================================================
 
 /// FIONREAD: the bytes buffered, under the pipe's lock (Linux
 /// pipe_ioctl); anything else ENOTTY
@@ -1118,9 +1099,7 @@ pub fn pipe_of(file: &File) -> Result<&Pipe, KernelError> {
         .ok_or(KernelError::BadFd)
 }
 
-// =============================================================================
 // FIFOs (Linux fs/pipe.c fifo_open)
-// =============================================================================
 
 /// An open FIFO: its inode's pipe, and the write-open count when it was
 /// opened (POLLHUP needs a writer to have come and gone since)
@@ -1447,9 +1426,7 @@ fn create_pipe_path() -> Result<crate::fs::Path, KernelError> {
     PIPEFS.path("", inode)
 }
 
-// =============================================================================
 // FD flags
-// =============================================================================
 
 /// File descriptor flag: close on exec
 pub const FD_CLOEXEC: u32 = 1;

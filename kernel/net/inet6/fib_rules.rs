@@ -447,7 +447,16 @@ mod tests {
         let g = crate::sync::rcu::read_lock();
         let r0 = rules.iter(&g).next().unwrap();
         let mut nb = NlBuf::new(&mut buf, size);
-        fill_rule(&mut nb, &rules, &g, r0, RTM_NEWRULE, 0, 0, 0).unwrap();
+        fill_rule(
+            &mut nb,
+            &rules,
+            &g,
+            r0,
+            RTM_NEWRULE,
+            0,
+            crate::net::netlink::NlInfo::default(),
+        )
+        .unwrap();
         let flags =
             u32::from_ne_bytes(buf[NLMSG_HDRLEN + 8..NLMSG_HDRLEN + 12].try_into().unwrap());
         assert_ne!(flags & FIB_RULE_UNRESOLVED, 0);
@@ -462,7 +471,16 @@ mod tests {
         let g = crate::sync::rcu::read_lock();
         let r0 = rules.iter(&g).next().unwrap();
         let mut nb2 = NlBuf::new(&mut buf2, size);
-        fill_rule(&mut nb2, &rules, &g, r0, RTM_NEWRULE, 0, 0, 0).unwrap();
+        fill_rule(
+            &mut nb2,
+            &rules,
+            &g,
+            r0,
+            RTM_NEWRULE,
+            0,
+            crate::net::netlink::NlInfo::default(),
+        )
+        .unwrap();
         let flags2 = u32::from_ne_bytes(
             buf2[NLMSG_HDRLEN + 8..NLMSG_HDRLEN + 12]
                 .try_into()
@@ -739,6 +757,17 @@ mod tests {
         let mut v = nlmsg_new(size).unwrap();
         let g = crate::sync::rcu::read_lock();
         let mut nb = NlBuf::new(&mut v, size);
-        assert!(fill_rule(&mut nb, &rs, &g, &r, RTM_NEWRULE, 0, 0, 0).is_ok());
+        assert!(
+            fill_rule(
+                &mut nb,
+                &rs,
+                &g,
+                &r,
+                RTM_NEWRULE,
+                0,
+                crate::net::netlink::NlInfo::default()
+            )
+            .is_ok()
+        );
     }
 }

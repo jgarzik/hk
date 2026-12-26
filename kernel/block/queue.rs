@@ -17,11 +17,6 @@ use super::request::Request;
 
 const PAGE: usize = 4096;
 
-/// Default cap on a request's sectors when the device has none (Linux
-/// BLK_DEF_MAX_SECTORS_CAP: 4 MiB)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BLK_DEF_MAX_SECTORS_CAP: u32 = (4 << 20) >> SECTOR_SHIFT;
-
 /// Limits of a queue (Linux struct queue_limits)
 #[derive(Debug, Clone, Copy)]
 pub struct QueueLimits {

@@ -44,6 +44,32 @@ pub fn run_tests() {
     test_unbind_net();
     test_bind_fail_nth();
     test_chmod_keep();
+    test_write_clip();
+}
+
+/// A write longer than a page reaches store() cut to a page (Linux
+/// kernfs_fop_write_iter; E2BIG is for files with an atomic write
+/// length, cgroup's): uevent_helper refuses 4096 bytes as too long a
+/// path (ENOENT), and takes a short one whole
+fn test_write_clip() {
+    const N: &[u8] = b"SYSFS_WRITE_CLIP";
+    const ENOENT: i64 = -2;
+    let p = c"/sys/kernel/uevent_helper";
+    let mut old = [0u8; 256];
+    let n = read_file(p, &mut old);
+    if n < 0 {
+        return skip(N, b"no /sys/kernel/uevent_helper");
+    }
+    let long = [b'x'; 5000];
+    let r = write_str(p, &long);
+    let back = write_str(p, &old[..n as usize]);
+    if r != ENOENT {
+        return fail_why(N, b"long write", r);
+    }
+    if back != n {
+        return fail_why(N, b"restore", back);
+    }
+    pass(N);
 }
 
 /// chmod/chown of an attribute outlive its dentry (Linux kernfs

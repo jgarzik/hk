@@ -13,10 +13,17 @@ use crate::net::tcp::af_ops::TcpAfOps;
 use crate::net::tcp::cb::{Open, SegIn, TcpCb, flags};
 use crate::net::tcp::output::Tuple;
 use crate::net::tcp::req::{ReqState, Request};
-use crate::net::tcp::reqsk::Parent;
+use crate::net::tcp::reqsk::{Ireq, Parent};
 use crate::net::uapi::Family;
 
 use super::*;
+
+/// What a listener's requests and children take from it, read once for
+/// a SYN: its options and buffer limits (`TcpSock::child_caps`)
+pub(super) struct ListenCfg {
+    pub opts: cb::Opts,
+    pub caps: (u32, u32, u8),
+}
 
 impl TcpSock {
     pub(super) fn acceptq_full(&self) -> bool {
@@ -164,22 +171,28 @@ impl TcpSock {
             self.listen_drop();
             return;
         }
-        let opts = *self.listen_opts.lock();
-        let caps = self.child_caps();
-        let oif = self.listen_oif(&t, skb.tcp().iif);
-        let syn_opt = af_ops.save_ip_opts(&self.sk.net, &skb);
+        let lc = ListenCfg {
+            opts: *self.listen_opts.lock(),
+            caps: self.child_caps(),
+        };
+        let rq = Ireq {
+            t,
+            af_ops,
+            oif: self.listen_oif(&t, skb.tcp().iif),
+            opt: af_ops.save_ip_opts(&self.sk.net, &skb),
+        };
         if want_cookie {
-            return self.cookie_synack(s, t, af_ops, oif, &opts, caps, syn_opt, now);
+            return self.cookie_synack(s, &rq, &lc, now);
         }
-        let (tfo, alt, foc) = self.try_fastopen(s, &t, &opts);
+        let (tfo, alt, foc) = self.try_fastopen(s, &t, &lc.opts);
         // The child's SYN-ACK carries the primary key's cookie only
         // when a backup key matched; without a child the plain
         // request's carries it whatever key matched
         let child_foc = foc.filter(|_| alt);
-        if tfo && self.fastopen_child(s, skb, t, af_ops, oif, opts, caps, child_foc, syn_opt, now) {
+        if tfo && self.fastopen_child(s, skb, &rq, &lc, child_foc, now) {
             return;
         }
-        let Some(mut o) = af_ops.open_params(&self.sk.net, &t, oif) else {
+        let Some(mut o) = af_ops.open_params(&self.sk.net, &t, rq.oif) else {
             self.listen_drop();
             return;
         };
@@ -187,11 +200,8 @@ impl TcpSock {
         if isn != Seq::ZERO {
             o.iss = isn;
         }
-        let r = Request::new(s, &o, &cfg(&self.sk.net), &limits(&opts, caps));
-        if self
-            .add_request(r, t, af_ops, oif, syn_opt, foc, now)
-            .is_err()
-        {
+        let r = Request::new(s, &o, &cfg(&self.sk.net), &limits(&lc.opts, lc.caps));
+        if self.add_request(r, rq, foc, now).is_err() {
             self.listen_drop();
         }
     }
@@ -286,20 +296,21 @@ impl TcpSock {
     /// inet_csk_reqsk_queue_add queues it and the listener is woken).
     /// False if it could not be made (TCPFastOpenPassiveFail: a plain
     /// request follows)
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn fastopen_child(
         &self,
         s: &SegIn,
         skb: Box<SkBuff>,
-        t: Tuple,
-        af_ops: &'static dyn TcpAfOps,
-        oif: u32,
-        opts: cb::Opts,
-        caps: (u32, u32, u8),
+        rq: &Ireq,
+        lc: &ListenCfg,
         foc: Option<cb::Foc>,
-        syn_opt: Option<crate::net::inet::options::IpOptions>,
         now: u64,
     ) -> bool {
+        let Ireq {
+            t,
+            af_ops,
+            oif,
+            opt: syn_opt,
+        } = *rq;
         let net = &self.sk.net;
         let fail = || {
             net.mib.net.inc(LINUX_MIB_TCPFASTOPENPASSIVEFAIL);
@@ -321,7 +332,7 @@ impl TcpSock {
             return fail();
         };
         let mut out = Out::default();
-        self.init_child_cb(&mut g.cb, opts, caps);
+        self.init_child_cb(&mut g.cb, lc.opts, lc.caps);
         g.cb.ext_hdr_len = syn_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
         // A backup key's cookie: the SYN-ACK carries the primary's
         g.cb.fastopen_open(s, skb, o, foc, now, &mut out);
@@ -393,19 +404,15 @@ impl TcpSock {
     /// Answer the SYN `s` with a cookie SYN-ACK, keeping nothing (Linux
     /// tcp_conn_request with want_cookie: cookie_init_sequence, counting
     /// SyncookiesSent and noting the overflow, then tcp_v4_send_synack
-    /// with TCP_SYNACK_COOKIE; `opts` and `caps` the listener's)
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn cookie_synack(
-        &self,
-        s: &SegIn,
-        t: Tuple,
-        af_ops: &'static dyn TcpAfOps,
-        oif: u32,
-        opts: &cb::Opts,
-        caps: (u32, u32, u8),
-        syn_opt: Option<crate::net::inet::options::IpOptions>,
-        now: u64,
-    ) {
+    /// with TCP_SYNACK_COOKIE)
+    pub(super) fn cookie_synack(&self, s: &SegIn, rq: &Ireq, lc: &ListenCfg, now: u64) {
+        let Ireq {
+            t,
+            af_ops,
+            oif,
+            opt: syn_opt,
+        } = *rq;
+        let (opts, caps) = (&lc.opts, lc.caps);
         let net = &self.sk.net;
         let c = cfg(net);
         let (r, mss) = syncookies::request(s, &c, opts.user_mss);
@@ -495,10 +502,15 @@ impl TcpSock {
         let p = Parent {
             r: &req,
             st: &ReqState::default(),
-            opt: af_ops.save_ip_opts(net, &skb),
+            rq: Ireq {
+                t,
+                af_ops,
+                oif,
+                opt: af_ops.save_ip_opts(net, &skb),
+            },
             req: None,
         };
-        let _ = self.open_child(&p, t, af_ops, oif, s, 0, skb, now);
+        let _ = self.open_child(&p, s, 0, skb, now);
         None
     }
 

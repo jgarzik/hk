@@ -73,11 +73,6 @@ impl Block {
         self.len
     }
 
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// All of it. A fragment writer's block is never handed out as a
     /// `Block`, so whoever can call this shares it with readers only
     pub fn bytes(&self) -> &[u8] {
@@ -132,8 +127,7 @@ impl PageFrag {
             }
         }
         // Linux: no direct reclaim for the large block
-        let b =
-            Block::new(BIG, Gfp::NOWAIT.with(Gfp::NOWARN)).or_else(|| Block::new(SMALL, gfp))?;
+        let b = Block::new(BIG, Gfp::NOWAIT | Gfp::NOWARN).or_else(|| Block::new(SMALL, gfp))?;
         let n = b.len;
         // INVARIANT: a new block has no Frag
         self.block = Some(b);

@@ -13,12 +13,15 @@ use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::csum::{csum, csum_view, finish};
 use crate::net::device::NetDevice;
+use crate::net::inet::raw;
 use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum,
 };
-use crate::net::inet6::route::{Flowi6, ip6_route_output};
+use crate::net::inet6::route::{Flowi6, ip6_route_output, ip6_update_pmtu};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
+use crate::net::sock::Sock;
+use crate::util::error::KernelError;
 
 /// Size of an ICMPv6 header (`type`, `code`, `checksum`, 4-byte body word).
 pub const ICMPV6_HLEN: usize = 8;
@@ -48,6 +51,8 @@ pub mod code {
     pub const NOT_NEIGHBOUR: u8 = 2;
     pub const ADDR_UNREACH: u8 = 3;
     pub const PORT_UNREACH: u8 = 4;
+    pub const POLICY_FAIL: u8 = 5;
+    pub const REJECT_ROUTE: u8 = 6;
 
     pub const EXC_HOPLIMIT: u8 = 0;
     pub const EXC_FRAGTIME: u8 = 1;
@@ -108,38 +113,86 @@ impl Icmpv6Rate {
     }
 }
 
-/// Decoded ICMPv6 error passed to upper-layer error handlers.
+/// An ICMPv6 error as the protocols' error handlers get it (Linux
+/// icmpv6_notify and the skb it hands them)
 #[derive(Clone, Copy, Debug)]
-pub struct Icmp6Err {
+pub struct Icmp6Err<'a> {
     pub ty: u8,
     pub code: u8,
     pub info: u32,
     pub ifindex: u32,
     pub offender: Ipv6Addr,
+    /// Whom the error was sent to: an address of ours
+    pub to: Ipv6Addr,
+    /// The quoted offending packet, IPv6 header first
+    pub inner: &'a [u8],
+    /// Where in `inner` its transport header starts, past the
+    /// extension headers; at least 8 bytes follow
+    pub l4_off: usize,
+    /// That header's protocol
+    pub proto: u8,
     pub inner_src: Ipv6Addr,
     pub inner_dst: Ipv6Addr,
     pub inner_sport: u16,
     pub inner_dport: u16,
     /// Quoted TCP sequence number (bytes 4..8 of inner transport header; 0 if short).
     pub inner_seq: u32,
-    pub errno: u32,
+    /// What [`err_convert`] makes of `ty` and `code`
+    pub err: KernelError,
+    pub fatal: bool,
 }
 
-/// Map an ICMPv6 error `(type, code)` to Linux positive errno (`icmpv6_err_convert`).
-pub fn err_to_errno(t: u8, c: u8) -> (u32, bool) {
+impl Icmp6Err<'_> {
+    /// Path MTU discovery's message
+    pub fn toobig(&self) -> bool {
+        self.ty == ty::PKT_TOOBIG
+    }
+
+    /// Learn the path MTU a packet too big names, for the route the
+    /// offending packet takes out of `oif` with `mark` (Linux
+    /// ip6_update_pmtu). Who learns it is the quoted protocol's to
+    /// say: icmpv6_rcv itself learns nothing.
+    pub fn update_pmtu(&self, net: &NetNamespace, oif: u32, mark: u32) {
+        let fl = Flowi6 {
+            saddr: self.inner_src,
+            daddr: self.inner_dst,
+            oif,
+            mark,
+            ..Flowi6::default()
+        };
+        ip6_update_pmtu(net, &fl, self.info);
+    }
+
+    /// The same for a socket's packet: by its device and mark (Linux
+    /// ip6_sk_update_pmtu)
+    pub fn sk_update_pmtu(&self, sk: &Sock) {
+        self.update_pmtu(&sk.net, sk.bound_dev_if(), sk.mark.load(Relaxed));
+    }
+
+    /// The offending packet's transport header and data, as far as
+    /// quoted
+    pub fn l4(&self) -> &[u8] {
+        &self.inner[self.l4_off..]
+    }
+}
+
+/// The errno of an ICMPv6 error and whether it is fatal (Linux
+/// icmpv6_err_convert and its tab_unreach)
+pub fn err_convert(t: u8, c: u8) -> (KernelError, bool) {
+    use KernelError as E;
     match t {
         ty::DEST_UNREACH => match c {
-            code::NOROUTE => (113, false),       // EHOSTUNREACH
-            code::ADM_PROHIBITED => (13, true),  // EACCES
-            code::NOT_NEIGHBOUR => (113, false), // EHOSTUNREACH
-            code::ADDR_UNREACH => (113, false),  // EHOSTUNREACH
-            code::PORT_UNREACH => (111, true),   // ECONNREFUSED
-            _ => (113, false),
+            code::NOROUTE => (E::NetworkUnreachable, false),
+            code::ADM_PROHIBITED => (E::PermissionDenied, true),
+            code::NOT_NEIGHBOUR | code::ADDR_UNREACH => (E::HostUnreachable, false),
+            code::PORT_UNREACH => (E::ConnectionRefused, true),
+            code::POLICY_FAIL | code::REJECT_ROUTE => (E::PermissionDenied, true),
+            _ => (E::ProtocolError, true),
         },
-        ty::PKT_TOOBIG => (90, true), // EMSGSIZE
-        ty::TIME_EXCEED => (113, false),
-        ty::PARAMPROB => (71, true), // EPROTO
-        _ => (113, false),
+        ty::PKT_TOOBIG => (E::MessageTooLong, false),
+        ty::PARAMPROB => (E::ProtocolError, true),
+        ty::TIME_EXCEED => (E::HostUnreachable, false),
+        _ => (E::ProtocolError, false),
     }
 }
 
@@ -192,7 +245,12 @@ pub fn icmpv6_rcv(mut skb: Box<SkBuff>) {
             crate::net::inet6::ndisc::ndisc_rcv(&net, &dev, saddr, daddr, hop_limit, hdr, skb);
         }
         ty::DEST_UNREACH | ty::PKT_TOOBIG | ty::TIME_EXCEED | ty::PARAMPROB => {
-            handle_error(&net, &dev, saddr, hdr, &skb);
+            // The quoted packet is read in one piece
+            if skb.linearize() {
+                handle_error(&net, &dev, (saddr, daddr), hdr, &skb.data()[ICMPV6_HLEN..]);
+            } else {
+                net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
+            }
         }
         _ => {}
     }
@@ -252,75 +310,71 @@ fn send_echo_reply(
     let _ = ipv6::ip6_output(net, &rt, reply, NEXTHDR_ICMP, rt.hoplimit, 0, 0);
 }
 
+/// Hand an ICMPv6 error to the protocol of the packet it quotes
+/// (Linux icmpv6_notify). `quote` starts at that packet's IPv6 header.
 fn handle_error(
     net: &NetNamespace,
     in_dev: &Arc<NetDevice>,
-    offender: Ipv6Addr,
+    (offender, to): (Ipv6Addr, Ipv6Addr),
     hdr: Icmp6Hdr,
-    skb: &SkBuff,
+    quote: &[u8],
 ) {
-    // Quoted IPv6 packet starts immediately after the 8-byte ICMPv6 header.
-    let quoted_len = skb.len().saturating_sub(ICMPV6_HLEN);
-    if quoted_len < IPV6_HLEN {
-        return;
-    }
-    let mut inner_buf = [0u8; IPV6_HLEN + 8];
-    let take = quoted_len.min(inner_buf.len());
-    if !skb.view().copy_bits(ICMPV6_HLEN, &mut inner_buf[..take]) {
-        return;
-    }
-    let Some(ih) = <Ipv6Hdr as crate::util::pod::FromBytes>::ref_from(&inner_buf[..IPV6_HLEN])
-    else {
+    let Some((ih, l4_off, proto)) = quoted(quote) else {
+        net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
         return;
     };
-    let inner_dst = ih.dst();
-    let inner_src = ih.src();
-    let inner_proto = ih.nexthdr;
+    let l4 = &quote[l4_off..];
     let info = hdr.data_u32();
 
-    // RFC 8201: learn reduced PMTU on Packet Too Big.
-    if hdr.icmp6_type == ty::PKT_TOOBIG {
-        let mtu = info.max(IPV6_MIN_MTU);
-        net.pmtu6.update(net, inner_dst, in_dev.ifindex(), mtu);
-    }
-
-    let (sport, dport) = if take >= IPV6_HLEN + 4 {
-        (
-            u16::from_be_bytes([inner_buf[IPV6_HLEN], inner_buf[IPV6_HLEN + 1]]),
-            u16::from_be_bytes([inner_buf[IPV6_HLEN + 2], inner_buf[IPV6_HLEN + 3]]),
-        )
-    } else {
-        (0, 0)
-    };
-    let inner_seq = if take >= IPV6_HLEN + 8 {
-        u32::from_be_bytes([
-            inner_buf[IPV6_HLEN + 4],
-            inner_buf[IPV6_HLEN + 5],
-            inner_buf[IPV6_HLEN + 6],
-            inner_buf[IPV6_HLEN + 7],
-        ])
-    } else {
-        0
-    };
-    let (errno, _) = err_to_errno(hdr.icmp6_type, hdr.icmp6_code);
-    let err = Icmp6Err {
+    let (err, fatal) = err_convert(hdr.icmp6_type, hdr.icmp6_code);
+    let e = Icmp6Err {
         ty: hdr.icmp6_type,
         code: hdr.icmp6_code,
         info,
         ifindex: in_dev.ifindex(),
         offender,
-        inner_src,
-        inner_dst,
-        inner_sport: sport,
-        inner_dport: dport,
-        inner_seq,
-        errno,
+        to,
+        inner: quote,
+        l4_off,
+        proto,
+        inner_src: ih.src(),
+        inner_dst: ih.dst(),
+        inner_sport: u16::from_be_bytes([l4[0], l4[1]]),
+        inner_dport: u16::from_be_bytes([l4[2], l4[3]]),
+        inner_seq: u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]),
+        err,
+        fatal,
     };
-    match inner_proto {
-        crate::net::inet6::ipv6::NEXTHDR_TCP => crate::net::tcp::tcp6_err(net, &err),
-        crate::net::inet6::ipv6::NEXTHDR_UDP => crate::net::udp::udp6_err(net, &err),
+    match proto {
+        ipv6::NEXTHDR_TCP => crate::net::tcp::tcp6_err(net, &e),
+        ipv6::NEXTHDR_UDP => crate::net::udp::udp6_err(net, &e),
+        NEXTHDR_ICMP => icmpv6_err(net, &e),
         _ => {}
     }
+    // Whatever the protocol, its raw sockets hear of it too
+    raw::raw6_err(net, &e);
+}
+
+/// The packet an error quotes: its IPv6 header, where its transport
+/// header starts and that header's protocol (Linux icmpv6_notify).
+/// None if the transport header has not its first 8 bytes, which hold
+/// the ports and sequence number or an ICMPv6 header, or if the packet
+/// is of no protocol (IPPROTO_RAW).
+fn quoted(quote: &[u8]) -> Option<(&Ipv6Hdr, usize, u8)> {
+    let ih = <Ipv6Hdr as crate::util::pod::FromBytes>::ref_from(quote.get(..IPV6_HLEN)?)?;
+    let (l4_off, proto) = ipv6::skip_exthdr(quote, IPV6_HLEN, ih.nexthdr)?;
+    quote.get(l4_off..)?.first_chunk::<8>()?;
+    (i32::from(proto) != raw::IPPROTO_RAW).then_some((ih, l4_off, proto))
+}
+
+/// An ICMPv6 error about an ICMPv6 message of ours (Linux icmpv6_err):
+/// one about an echo request is its ping socket's
+fn icmpv6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
+    // No socket is asked: the echo may be the kernel's own
+    if e.toobig() {
+        e.update_pmtu(net, e.ifindex, 0);
+    }
+    crate::net::inet::ping::ping6_err(net, e);
 }
 
 /// Arguments for [`icmpv6_send`].
@@ -416,4 +470,39 @@ pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<
 
     net.mib.icmp6_out_count(err_type);
     let _ = ipv6::ip6_output(net, &rt, skb, NEXTHDR_ICMP, rt.hoplimit, 0, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Linux icmpv6_err_convert with tab_unreach, row by row
+    #[test]
+    fn err_convert_table() {
+        use KernelError as E;
+        let unreach = [
+            (E::NetworkUnreachable, false),
+            (E::PermissionDenied, true),
+            (E::HostUnreachable, false),
+            (E::HostUnreachable, false),
+            (E::ConnectionRefused, true),
+            (E::PermissionDenied, true),
+            (E::PermissionDenied, true),
+        ];
+        for (c, want) in (0u8..).zip(unreach) {
+            assert_eq!(err_convert(ty::DEST_UNREACH, c), want, "code {c}");
+        }
+        // A code past the table keeps the defaults of its type
+        for c in [7, 8, 255] {
+            assert_eq!(err_convert(ty::DEST_UNREACH, c), (E::ProtocolError, true));
+        }
+        for c in [0, 1, 9] {
+            assert_eq!(err_convert(ty::PKT_TOOBIG, c), (E::MessageTooLong, false));
+            assert_eq!(err_convert(ty::PARAMPROB, c), (E::ProtocolError, true));
+            assert_eq!(err_convert(ty::TIME_EXCEED, c), (E::HostUnreachable, false));
+        }
+        // Not an error the table knows
+        assert_eq!(err_convert(ty::REDIRECT, 0), (E::ProtocolError, false));
+        assert_eq!(err_convert(100, 0), (E::ProtocolError, false));
+    }
 }

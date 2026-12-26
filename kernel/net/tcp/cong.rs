@@ -61,11 +61,6 @@ pub struct AckSample {
 /// A congestion control algorithm (Linux struct tcp_congestion_ops)
 pub trait CongOps: Sync {
     fn name(&self) -> &'static str;
-    /// TCP_CONG_* flags (Linux tcp_congestion_ops.flags as registered)
-    #[cfg(test)]
-    fn flags(&self) -> u32 {
-        0
-    }
     /// Set up the private state (connection established, or switched
     /// to on one)
     fn init(&self, _tp: &mut TcpCb) {}
@@ -85,21 +80,12 @@ pub trait CongOps: Sync {
     fn undo_cwnd(&self, tp: &mut TcpCb) -> u32;
 }
 
-/// Linux TCP_CONG_NON_RESTRICTED: unprivileged users may select it
-#[cfg(test)]
-pub const NON_RESTRICTED: u32 = 1;
-
 /// RFC 5681 Reno (Linux tcp_reno)
 pub struct Reno;
 
 impl CongOps for Reno {
     fn name(&self) -> &'static str {
         "reno"
-    }
-
-    #[cfg(test)]
-    fn flags(&self) -> u32 {
-        NON_RESTRICTED
     }
 
     fn ssthresh(&self, tp: &mut TcpCb) -> u32 {
@@ -728,12 +714,8 @@ mod tests {
             "cubic"
         );
         assert_eq!(cb(0).cong.name(), "reno");
-        // Boot: reno by its flags, cubic as the default
-        let flagged = ALGOS.iter().enumerate();
-        let want = flagged
-            .filter(|(i, a)| a.flags() & NON_RESTRICTED != 0 || *i == DEFAULT)
-            .fold(0, |m, (i, _)| m | 1 << i);
-        assert_eq!(boot_allowed(), want);
+        // Boot: reno by its flag, cubic as the default
+        assert_eq!(boot_allowed(), 0b11);
     }
 
     #[test]

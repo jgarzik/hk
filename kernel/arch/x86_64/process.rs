@@ -78,38 +78,20 @@ pub fn sys_arch_prctl(code: i32, addr: u64) -> KernelResult<i64> {
     }
 }
 
-/// iopl(level): set the I/O privilege level
+/// iopl(level): set the calling thread's I/O privilege level, 0 to 3
+/// (3: every I/O port); EINVAL above 3
 ///
-/// Changes the I/O privilege level of the calling thread. The IOPL determines
-/// which I/O ports the thread can access.
-///
-/// # Arguments
-/// * `level` - The new IOPL level (0-3). Level 3 grants access to all I/O ports.
-///
-/// # Returns
-/// * 0 on success
-/// * -EINVAL if level > 3
-/// * -EPERM if trying to raise privilege without CAP_SYS_RAWIO
-///
-/// # Security
-/// Lowering the privilege level is always allowed. Raising it requires
-/// CAP_SYS_RAWIO capability.
-///
-/// # Note
-/// This is an emulated IOPL - it doesn't modify the CPU's actual IOPL register.
-/// The kernel stores the level per-task and uses it for permission checks.
+/// Lowering the level is always allowed; raising it needs CAP_SYS_RAWIO
+/// (EPERM). The level is emulated: kept per task and used for the
+/// kernel's permission checks, never loaded into the CPU's IOPL.
 pub fn sys_iopl(level: u32) -> KernelResult<()> {
     use crate::task::{CAP_SYS_RAWIO, capable};
 
-    // Validate level (must be 0-3)
     if level > 3 {
         return Err(KernelError::InvalidArgument);
     }
 
-    // Get current IOPL level
     let old = iopl_emul();
-
-    // No change? Done.
     if level == u32::from(old) {
         return Ok(());
     }
@@ -125,26 +107,13 @@ pub fn sys_iopl(level: u32) -> KernelResult<()> {
         return Err(KernelError::NotPermitted);
     }
 
-    // Set new level
     set_iopl_emul(level as u8);
     Ok(())
 }
 
-/// ioperm(from, num, turn_on): port permissions (not implemented)
-///
-/// This syscall allows fine-grained control over individual I/O ports (0-0x3ff).
-///
-/// # Arguments
-/// * `from` - Starting port number
-/// * `num` - Number of ports
-/// * `turn_on` - 1 to enable access, 0 to disable
-///
-/// # Returns
-/// * -ENOSYS - Not implemented (requires TSS I/O bitmap infrastructure)
-///
-/// # Note
-/// Full ioperm implementation requires per-task I/O permission bitmaps in the TSS.
-/// This is not yet implemented. Use iopl(3) for full I/O port access.
+/// ioperm(from, num, turn_on): per-port I/O permissions. ENOSYS: there
+/// are no per-task I/O bitmaps in the TSS; iopl(3) gives access to
+/// every port.
 pub fn sys_ioperm(_from: u64, _num: u64, _turn_on: i32) -> KernelResult<()> {
     Err(KernelError::NotImplemented)
 }

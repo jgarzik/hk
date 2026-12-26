@@ -147,7 +147,8 @@ pub fn pidfd_file(
 ) -> Result<FileRef, KernelError> {
     let thread = file_flags & pidfd_flags::PIDFD_THREAD != 0;
     let pidfd = try_arc(Pidfd { pid, thread })?;
-    let mut f_flags = flags::O_RDONLY;
+    // O_RDWR (Linux pidfs_alloc_file), as F_GETFL and fdinfo show
+    let mut f_flags = flags::O_RDWR;
     if file_flags & pidfd_flags::PIDFD_NONBLOCK != 0 {
         f_flags |= flags::O_NONBLOCK;
     }
@@ -212,23 +213,14 @@ pub fn pidfd_task(file: &File) -> Result<crate::task::tasklist::TaskRef, KernelE
     crate::task::tasklist::get_pid_task(&pidfd.pid).ok_or(KernelError::NoProcess)
 }
 
-// ============================================================================
 // pidfd syscalls
-// ============================================================================
 
-/// sys_pidfd_open - obtain a file descriptor for a process
-///
-/// # Arguments
-/// * `pid` - Process ID to obtain pidfd for
-/// * `flags` - PIDFD_NONBLOCK, PIDFD_THREAD (any thread, Linux 6.9)
-///
-/// # Returns
-/// * A file descriptor on success, always close-on-exec (Linux
-///   pidfd_prepare's get_unused_fd_flags(O_CLOEXEC))
-/// * -EINVAL: Invalid flags or pid
-/// * -ESRCH: No such process
-/// * -ENOENT: `pid` is a thread that does not lead its process, and no
-///   PIDFD_THREAD
+/// sys_pidfd_open - a file descriptor for process `pid`, always
+/// close-on-exec (Linux pidfd_prepare's get_unused_fd_flags(O_CLOEXEC)).
+/// `flags`: PIDFD_NONBLOCK, PIDFD_THREAD (any thread, Linux 6.9).
+/// EINVAL for other flags or a pid below 1, ESRCH for no such process,
+/// ENOENT for a thread that does not lead its process without
+/// PIDFD_THREAD.
 pub fn sys_pidfd_open(pid: i32, flags: u32) -> crate::util::error::KernelResult<super::Fd> {
     use pidfd_flags::{PIDFD_NONBLOCK, PIDFD_THREAD};
     let pid = i64::from(pid);
@@ -239,22 +231,13 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> crate::util::error::KernelResult<
     crate::fs::io::fd_install(pidfd_file, super::FD_CLOEXEC)
 }
 
-/// sys_pidfd_send_signal - send a signal to a process via a pidfd
+/// sys_pidfd_send_signal - send signal `sig` to the process a pidfd
+/// names, with `info` if given (else kill's, or tkill's to a thread).
 ///
-/// # Arguments
-/// * `pidfd` - File descriptor referring to the target process
-/// * `sig` - Signal number to send
-/// * `info` - Optional siginfo_t to send (else kill's, or tkill's to
-///   a thread)
-/// * `flags` - At most one scope: PIDFD_SIGNAL_THREAD, _THREAD_GROUP,
-///   _PROCESS_GROUP (the group whose id is the pidfd's pid); none: the
-///   pidfd's own (its thread for a PIDFD_THREAD pidfd, else its process)
-///
-/// # Returns
-/// * 0 on success
-/// * -EBADF: Invalid file descriptor
-/// * -EINVAL: Invalid signal number or flags
-/// * -ESRCH: Process no longer exists
+/// `flags` is at most one scope: PIDFD_SIGNAL_THREAD, _THREAD_GROUP,
+/// _PROCESS_GROUP (the group whose id is the pidfd's pid); none: the
+/// pidfd's own (its thread for a PIDFD_THREAD pidfd, else its process).
+/// ESRCH once the process is gone.
 pub fn sys_pidfd_send_signal(
     pidfd: super::Fd,
     sig: i32,
@@ -383,26 +366,13 @@ fn pidfd_info(
     Ok(SendInfo::Info(info))
 }
 
-/// sys_pidfd_getfd - obtain a duplicate of another process's file descriptor
+/// sys_pidfd_getfd - duplicate descriptor `targetfd` of the process a
+/// pidfd names into the caller's table, close-on-exec.
 ///
-/// This syscall duplicates a file descriptor from another process identified
-/// by a pidfd. The new fd is allocated in the caller's fd table with O_CLOEXEC set.
-///
-/// # Arguments
-/// * `pidfd` - File descriptor referring to the target process (from pidfd_open)
-/// * `targetfd` - File descriptor number in the target process to duplicate
-/// * `flags` - Flags (must be 0, reserved for future use)
-///
-/// # Returns
-/// * >= 0: New file descriptor on success
-/// * -EBADF: pidfd is not a valid fd or not a pidfd, or targetfd is invalid in target
-/// * -ESRCH: Target process doesn't exist or has exited
-/// * -EPERM: Permission denied (caller cannot access target's fds)
-/// * -EINVAL: flags is non-zero
-/// * -EMFILE: Too many open files in caller's process
-///
-/// # Permission Model
-/// Simplified PTRACE_MODE_ATTACH: allow if caller has CAP_SYS_PTRACE or same euid.
+/// `flags` must be 0 (EINVAL). EBADF if `pidfd` is not a pidfd or the
+/// target has no such descriptor, ESRCH if the target is gone, EPERM
+/// without PTRACE_MODE_ATTACH_REALCREDS access to it
+/// (`ptrace::may_access_task`).
 pub fn sys_pidfd_getfd(
     pidfd: super::Fd,
     targetfd: super::Fd,

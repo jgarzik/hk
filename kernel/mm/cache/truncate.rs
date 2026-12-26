@@ -4,9 +4,8 @@
 use core::sync::atomic::Ordering;
 
 use super::filemap::{
-    AS_SHMEM, AS_UNEVICTABLE, AddressSpace, PAGE_SIZE, count_file, filemap_release_folio,
-    find_get_range, folio_private, page, page_dirty, put_page, remove, test_clear_dirty, uptodate,
-    writeback,
+    AddressSpace, AsFlags, PAGE_SIZE, count_file, filemap_release_folio, find_get_range,
+    folio_private, page, page_dirty, put_page, remove, test_clear_dirty, uptodate, writeback,
 };
 use super::shmem::{find_get_or_swapin, xa_is_swap, xa_to_swap};
 use crate::FRAME_ALLOCATOR;
@@ -230,7 +229,7 @@ pub fn invalidate_clean(inode: &Inode, first: u64, last: u64) -> u64 {
     let m = inode.i_mapping();
     // The cache is the only copy of an unevictable or shmem mapping's data
     // (ramfs and tmpfs/shmem have no backing filesystem to re-read from)
-    if m.has_flag(AS_UNEVICTABLE | AS_SHMEM) {
+    if m.has_flag(AsFlags::UNEVICTABLE | AsFlags::SHMEM) {
         return 0;
     }
     let mut freed = 0;

@@ -19,29 +19,9 @@ pub type KeySerial = i32;
 /// Key permission mask (Linux ABI compatible)
 pub type KeyPerm = u32;
 
-// =============================================================================
 // Key permission bits (Linux ABI compatible)
-// =============================================================================
 
 // Possessor permissions (bits 24-29)
-/// Possessor can view key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_POS_VIEW: u32 = 0x01000000;
-/// Possessor can read key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_POS_READ: u32 = 0x02000000;
-/// Possessor can update key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_POS_WRITE: u32 = 0x04000000;
-/// Possessor can search keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_POS_SEARCH: u32 = 0x08000000;
-/// Possessor can link key to keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_POS_LINK: u32 = 0x10000000;
-/// Possessor can change key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_POS_SETATTR: u32 = 0x20000000;
 /// All possessor permissions
 pub const KEY_POS_ALL: u32 = 0x3f000000;
 
@@ -50,66 +30,22 @@ pub const KEY_POS_ALL: u32 = 0x3f000000;
 pub const KEY_USR_VIEW: u32 = 0x00010000;
 /// Owner can read key payload
 pub const KEY_USR_READ: u32 = 0x00020000;
-/// Owner can update key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_USR_WRITE: u32 = 0x00040000;
 /// Owner can search keyring
 pub const KEY_USR_SEARCH: u32 = 0x00080000;
 /// Owner can link key to keyring
 pub const KEY_USR_LINK: u32 = 0x00100000;
-/// Owner can change key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_USR_SETATTR: u32 = 0x00200000;
 /// All owner permissions
 pub const KEY_USR_ALL: u32 = 0x003f0000;
 
 // Group permissions (bits 8-13)
-/// Group can view key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_GRP_VIEW: u32 = 0x00000100;
-/// Group can read key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_GRP_READ: u32 = 0x00000200;
-/// Group can update key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_GRP_WRITE: u32 = 0x00000400;
-/// Group can search keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_GRP_SEARCH: u32 = 0x00000800;
-/// Group can link key to keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_GRP_LINK: u32 = 0x00001000;
-/// Group can change key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_GRP_SETATTR: u32 = 0x00002000;
 /// All group permissions
 pub const KEY_GRP_ALL: u32 = 0x00003f00;
 
 // Other permissions (bits 0-5)
-/// Others can view key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_OTH_VIEW: u32 = 0x00000001;
-/// Others can read key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_OTH_READ: u32 = 0x00000002;
-/// Others can update key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_OTH_WRITE: u32 = 0x00000004;
-/// Others can search keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_OTH_SEARCH: u32 = 0x00000008;
-/// Others can link key to keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_OTH_LINK: u32 = 0x00000010;
-/// Others can change key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_OTH_SETATTR: u32 = 0x00000020;
 /// All other permissions
 pub const KEY_OTH_ALL: u32 = 0x0000003f;
 
-// =============================================================================
 // Permission checking constants
-// =============================================================================
 
 /// Need VIEW permission
 pub const KEY_NEED_VIEW: u32 = 0x01;
@@ -342,12 +278,28 @@ impl Key {
     ) -> Result<(), KernelError> {
         let _sem = self.payload.write();
         allow(self.uid(), self.gid())?;
-        if let Some(u) = uid {
+        if let Some(u) = uid.filter(|&u| u != self.uid()) {
+            self.move_quota(u)?;
             self.uid.store(u, Ordering::Relaxed);
         }
         if let Some(g) = gid {
             self.gid.store(g, Ordering::Relaxed);
         }
+        Ok(())
+    }
+
+    /// The key's quota charge moves to its new owner `uid` (Linux
+    /// keyctl_chown_key "transfer the quota burden to the new user"):
+    /// EDQUOT if that user is at its limit, and nothing moves. Under the
+    /// payload lock (key->sem), which every change of the charge holds.
+    fn move_quota(&self, uid: u32) -> Result<(), KernelError> {
+        let bytes = self.quota_bytes.load(Ordering::Relaxed);
+        if bytes == 0 {
+            return Ok(());
+        }
+        super::key_user_charge(uid, bytes)?;
+        super::key_user_uncharge(self.quota_uid.load(Ordering::Relaxed), bytes);
+        self.quota_uid.store(uid, Ordering::Relaxed);
         Ok(())
     }
 
@@ -420,9 +372,7 @@ impl Key {
         &self.key_type
     }
 
-    // ==========================================================================
     // Keyring-specific operations
-    // ==========================================================================
 
     /// Link `key` into this keyring (if this is a keyring)
     pub fn keyring_add(&self, key: &Arc<Key>) -> Result<(), KernelError> {
@@ -448,13 +398,43 @@ impl Key {
             }
         }
 
-        let mut keys = self.keyring_keys.write();
-        if keys.iter().any(|k| k.serial == key.serial) {
-            return Ok(()); // Already linked, success
-        }
-        keys.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
-        keys.push(key.clone());
+        let displaced = {
+            let mut keys = self.keyring_keys.write();
+            if keys.iter().any(|k| k.serial == key.serial) {
+                return Ok(()); // Already linked, success
+            }
+            // A keyring holds one key of a type and description: the
+            // link takes the place of the one there (Linux __key_link:
+            // assoc_array_insert replaces the object with the same
+            // index key)
+            let same = keys
+                .iter()
+                .position(|k| k.type_name == key.type_name && k.description == key.description);
+            match same {
+                Some(i) => Some(core::mem::replace(&mut keys[i], key.clone())),
+                None => {
+                    keys.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+                    keys.push(key.clone());
+                    None
+                }
+            }
+        };
+        // The displaced link's reference goes after the lock (it may be
+        // the last)
+        drop(displaced);
         Ok(())
+    }
+
+    /// The key of `type_name` and `description` linked in this keyring
+    /// that add_key updates in place of making another (Linux
+    /// find_key_to_update): not a revoked or invalidated one
+    pub fn find_to_update(&self, type_name: &str, description: &str) -> Option<Arc<Key>> {
+        self.keyring_keys
+            .read()
+            .iter()
+            .find(|k| k.type_name == type_name && k.description == description)
+            .filter(|k| !matches!(k.state(), KeyState::Revoked | KeyState::Dead))
+            .cloned()
     }
 
     /// Unlink the key `key_serial` from this keyring
@@ -664,6 +644,47 @@ mod tests {
         drop(top);
     }
 
+    /// KEYCTL_CHOWN moves the key's quota charge to its new owner
+    /// (Linux keyctl_chown_key); a new owner at its limit is EDQUOT and
+    /// the key stays where it was
+    #[test]
+    fn chown_moves_quota() {
+        use super::super::{KEY_USERS, key_user_charge, key_user_uncharge};
+        // Uids no other test charges
+        let (a, b, full) = (0x7001_0001, 0x7001_0002, 0x7001_0003);
+        let used = |uid: u32| {
+            let users = KEY_USERS.read();
+            users.get(&uid).map_or((0, 0), |u| (u.nkeys, u.nbytes))
+        };
+        key_user_charge(a, 10).unwrap();
+        let key = Key::new(
+            1,
+            super::super::types::user_key_type(),
+            alloc::string::String::from("q"),
+            a,
+            0,
+            0,
+        );
+        key.set_quota(a, 10);
+
+        while key_user_charge(full, 1).is_ok() {}
+        let at_limit = used(full);
+        assert_eq!(
+            key.chown(Some(full), None, |_, _| Ok(())),
+            Err(KernelError::QuotaExceeded)
+        );
+        assert_eq!((key.uid(), used(a), used(full)), (a, (1, 10), at_limit));
+
+        key.chown(Some(b), None, |_, _| Ok(())).unwrap();
+        assert_eq!((key.uid(), used(a), used(b)), (b, (0, 0), (1, 10)));
+        // The charge is returned to the owner it moved to
+        drop(key);
+        assert_eq!(used(b), (0, 0));
+        for _ in 0..at_limit.0 {
+            key_user_uncharge(full, 1);
+        }
+    }
+
     /// A keyring's children freed with it leave the serial tree too:
     /// they are torn down after being moved out of their Arc, at another
     /// address than the one their entry names
@@ -694,7 +715,8 @@ mod tests {
         parent.keyring_keys.write().push(child);
         drop(parent);
         for s in serials {
-            assert!(!super::super::has_entry(s), "serial {} left in the tree", s);
+            let listed = super::super::KEY_DATABASE.read().get(&s).is_some();
+            assert!(!listed, "serial {} left in the tree", s);
         }
     }
 }

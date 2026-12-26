@@ -31,15 +31,18 @@ pub trait KeyType: Send + Sync {
     /// Update the key's payload
     fn update(&self, key: &Key, data: &[u8]) -> Result<(), KernelError>;
 
+    /// Whether the type has an update operation (Linux `key_type.update`
+    /// set): add_key then updates a key already in the keyring instead
+    /// of making another
+    fn can_update(&self) -> bool;
+
     /// Get the key's description string for KEYCTL_DESCRIBE
     ///
     /// Format: "type;uid;gid;perm;description"
     fn describe(&self, key: &Key) -> String;
 }
 
-// =============================================================================
 // Built-in "user" key type
-// =============================================================================
 
 /// The "user" key type stores arbitrary binary data
 ///
@@ -74,6 +77,10 @@ impl KeyType for UserKeyType {
         key.update(data.to_vec())
     }
 
+    fn can_update(&self) -> bool {
+        true
+    }
+
     fn describe(&self, key: &Key) -> String {
         format!(
             "user;{};{};{:08x};{}",
@@ -92,9 +99,7 @@ pub fn user_key_type() -> Arc<dyn KeyType> {
     T.clone()
 }
 
-// =============================================================================
 // Built-in "keyring" key type
-// =============================================================================
 
 /// The "keyring" key type is a container for other keys
 ///
@@ -136,6 +141,10 @@ impl KeyType for KeyringKeyType {
         Err(KernelError::OperationNotSupported)
     }
 
+    fn can_update(&self) -> bool {
+        false
+    }
+
     fn describe(&self, key: &Key) -> String {
         format!(
             "keyring;{};{};{:08x};{}",
@@ -153,9 +162,7 @@ pub fn keyring_key_type() -> Arc<dyn KeyType> {
     T.clone()
 }
 
-// =============================================================================
 // Key type registry
-// =============================================================================
 
 /// Look up a key type by name
 pub fn get_key_type(name: &str) -> Option<Arc<dyn KeyType>> {

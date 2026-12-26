@@ -116,6 +116,18 @@ impl ModRegion {
         unsafe { core::slice::from_raw_parts_mut(ptr, self.size()) }
     }
 
+    /// The region's bytes.
+    ///
+    /// # Safety
+    /// Nothing writes the region while the slice lives: the module's code
+    /// does not run yet, or the region is sealed.
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        let ptr = core::ptr::with_exposed_provenance::<u8>(self.base as usize);
+        // SAFETY: `[base, base + size)` is mapped and owned by `self`, and
+        // not written during the borrow (the caller's contract)
+        unsafe { core::slice::from_raw_parts(ptr, self.size()) }
+    }
+
     /// Seal this region read-only and non-executable (`MOD_RODATA`).
     pub fn seal_ro(&mut self) -> Result<(), KernelError> {
         self.set_prot(CurrentArch::PROT_KERNEL_RO, false)

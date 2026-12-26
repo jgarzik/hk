@@ -27,9 +27,7 @@ const ENTRIES_PER_TABLE: usize = 512;
 /// Mask for physical address in page table entry (bits [47:12])
 const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 
-// ============================================================================
 // Address space layout (see kmap.rs)
-// ============================================================================
 
 /// Linear map of RAM: physical address p is at PAGE_OFFSET + p (start of
 /// the TTBR1 half, Linux arm64 48-bit)
@@ -103,9 +101,7 @@ pub fn phys_to_virt_table(phys: u64) -> *mut RawPageTable {
     phys_to_virt(phys).cast::<RawPageTable>()
 }
 
-// ============================================================================
 // Page Table Entry Descriptor Types
-// ============================================================================
 
 /// Invalid descriptor (bits [1:0] = 0b00)
 const DESC_INVALID: u64 = 0b00;
@@ -119,9 +115,7 @@ const DESC_TABLE: u64 = 0b11;
 /// Page descriptor (bits [1:0] = 0b11) - for L3 4KB pages
 const DESC_PAGE: u64 = 0b11;
 
-// ============================================================================
 // Page Table Entry Attribute Bits
-// ============================================================================
 
 /// Access Flag (bit 10) - must be 1 for valid entries
 pub const AF: u64 = 1 << 10;
@@ -177,9 +171,7 @@ fn leaf_attrs(flags: PageFlags) -> u64 {
     attrs
 }
 
-// ============================================================================
 // UserPteOps trait implementation
-// ============================================================================
 
 impl UserPteOps for Aarch64Arch {
     const TASK_SIZE: u64 = TASK_SIZE;
@@ -395,9 +387,7 @@ impl UserPteOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // Raw Page Table & Entry Types (used by kmap / ioremap / exceptions / swapper)
-// ============================================================================
 
 /// Page table entry
 #[derive(Clone, Copy)]

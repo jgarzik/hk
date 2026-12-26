@@ -11,7 +11,7 @@
 //!
 //! ## Locking
 //!
-//! `VethOps.peer` is a leaf `spin::RwLock<Weak<NetDevice>>`, thread context
+//! `VethOps.peer` is a leaf `sync::SpinRwLock<Weak<NetDevice>>`, thread context
 //! only: read under `NetDevice.ops` (transmit, open, stop, iflink) and written
 //! under RTNL (pair creation and `detach_peer`). Peer upgrades and carrier
 //! updates always run after dropping the lock.
@@ -84,10 +84,6 @@ impl NetDeviceOps for DummyOps {
             dev.stats.tx_sent(1, skb.len() as u64);
         }
         Ok(())
-    }
-
-    fn mac_address(&self) -> [u8; 6] {
-        [0; 6]
     }
 
     fn mtu(&self) -> u32 {
@@ -211,10 +207,6 @@ impl NetDeviceOps for VethOps {
             dev.stats.tx_sent(1, len as u64);
         }
         Ok(())
-    }
-
-    fn mac_address(&self) -> [u8; 6] {
-        [0; 6]
     }
 
     fn features(&self) -> u64 {

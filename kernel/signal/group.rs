@@ -11,9 +11,7 @@ use crate::util::error::KernelError;
 
 use super::*;
 
-// =============================================================================
 // SignalStruct - Per-Process Structure (mirrors Linux signal_struct)
-// =============================================================================
 
 use crate::task::rlimit::{RLIM_NLIMITS, RLimit};
 
@@ -153,10 +151,11 @@ pub struct SignalStruct {
     /// (Linux signal->oom_score_adj, signal->oom_score_adj_min); lock-free atomic.
     oom_score_adj: core::sync::atomic::AtomicU32,
     /// Address space marked as an OOM victim (Linux signal->oom_mm): set by
-    /// `oom_kill_process` under `OOM_LOCK` so concurrent OOMs wait until
+    /// `mark_oom_victim` under `OOM_LOCK` so concurrent OOMs wait until
     /// `exit_mmap()` finishes freeing pages and sets `MMF_OOM_SKIP`, even
     /// after `SIGKILL` is dequeued and `exit_mm()` drops `mm_users` to 0.
-    /// Spin leaf, thread context, under `OOM_LOCK`.
+    /// Spin leaf, thread context; read by the page allocator's slowpath
+    /// with no other lock held (`oom_kill::current_is_victim`).
     oom_mm: Spinlock<Option<Arc<crate::mm::Mm>>>,
 }
 
@@ -353,10 +352,12 @@ impl SignalStruct {
         }
     }
 
-    /// Return the OOM-victim address space if this group was marked by the OOM
-    /// killer (Linux `tsk_is_oom_victim` / `signal->oom_mm`).
-    pub fn oom_mm(&self) -> Option<Arc<crate::mm::Mm>> {
-        self.oom_mm.lock().clone()
+    /// The group is an OOM victim (Linux `tsk_is_oom_victim`): whether
+    /// its address space has been torn down since (`MMF_OOM_SKIP`), or
+    /// still holds its memory. None for a group the OOM killer never
+    /// marked. No reference is taken, so a caller under RCU drops none.
+    pub fn oom_victim_reaped(&self) -> Option<bool> {
+        self.oom_mm.lock().as_ref().map(|m| m.oom_skip())
     }
 
     /// Update `oom_score_adj` (and `oom_score_adj_min` when `privileged`,
@@ -683,10 +684,6 @@ impl Drop for SignalStruct {
         crate::time::posix_timer::drop_timers(self);
     }
 }
-
-// =============================================================================
-// TASK_SIGNAL Global Table
-// =============================================================================
 
 // Task.signal field accessors (SignalStruct - shared by thread group)
 

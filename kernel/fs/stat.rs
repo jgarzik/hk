@@ -10,9 +10,7 @@ use crate::util::pod::FromBytes;
 use super::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW};
 use super::io::fget_raw;
 
-// =============================================================================
 // Stat structure and helpers
-// =============================================================================
 
 /// The block device a device node names, if it exists (Linux
 /// blkdev_get_no_open by i_rdev in bdev_statx)
@@ -39,7 +37,7 @@ fn fill_stat(inode: &Inode) -> Result<Stat, KernelError> {
 
     // Get rdev for device files (char/block device major/minor)
     let st_rdev = if attr.mode.is_device() {
-        attr.rdev.to_user()
+        u64::from(attr.rdev.to_user())
     } else {
         0
     };
@@ -66,9 +64,7 @@ fn fill_stat(inode: &Inode) -> Result<Stat, KernelError> {
     })
 }
 
-// =============================================================================
 // stat, fstat, fstatat, lstat syscalls
-// =============================================================================
 
 /// sys_stat - get file status by path
 pub fn sys_stat(path_ptr: UserPtr<u8>, statbuf: UserPtr<Stat>) -> KernelResult<()> {
@@ -116,9 +112,7 @@ pub fn sys_lstat(path_ptr: UserPtr<u8>, statbuf: UserPtr<Stat>) -> KernelResult<
     stat_path(AT_FDCWD, path_ptr, AT_SYMLINK_NOFOLLOW, statbuf)
 }
 
-// =============================================================================
 // statx structures and constants
-// =============================================================================
 
 /// Timestamp for statx (16 bytes)
 #[repr(C)]
@@ -251,44 +245,8 @@ crate::pod!(Statx {
 });
 
 // STATX mask bits - what fields caller wants / kernel provided
-/// Want/got stx_mode & S_IFMT
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const STATX_TYPE: u32 = 0x0001;
-/// Want/got stx_mode & ~S_IFMT
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const STATX_MODE: u32 = 0x0002;
-/// Want/got stx_nlink
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const STATX_NLINK: u32 = 0x0004;
-/// Want/got stx_uid
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const STATX_UID: u32 = 0x0008;
-/// Want/got stx_gid
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const STATX_GID: u32 = 0x0010;
-/// Want/got stx_atime
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const STATX_ATIME: u32 = 0x0020;
-/// Want/got stx_mtime
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const STATX_MTIME: u32 = 0x0040;
-/// Want/got stx_ctime
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const STATX_CTIME: u32 = 0x0080;
-/// Want/got stx_ino
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const STATX_INO: u32 = 0x0100;
-/// Want/got stx_size
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const STATX_SIZE: u32 = 0x0200;
-/// Want/got stx_blocks
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const STATX_BLOCKS: u32 = 0x0400;
 /// Basic stats - everything in normal stat struct
 pub const STATX_BASIC_STATS: u32 = 0x07ff;
-/// Want/got stx_btime
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const STATX_BTIME: u32 = 0x0800;
 /// Got stx_mnt_id
 pub const STATX_MNT_ID: u32 = 0x1000;
 /// Want/got direct I/O alignment (stx_dio_mem_align,
@@ -300,9 +258,6 @@ pub const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
 pub const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
 
 // AT_* flags used by statx
-/// Sync as stat (default)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const AT_STATX_SYNC_AS_STAT: i32 = 0x0000;
 /// Force sync
 pub const AT_STATX_FORCE_SYNC: i32 = 0x2000;
 /// Don't sync
@@ -310,9 +265,7 @@ pub const AT_STATX_DONT_SYNC: i32 = 0x4000;
 /// The sync type bits
 const AT_STATX_SYNC_TYPE: i32 = AT_STATX_FORCE_SYNC | AT_STATX_DONT_SYNC;
 
-// =============================================================================
 // statfs/fstatfs syscalls
-// =============================================================================
 
 /// sys_statfs - get filesystem statistics by path
 pub fn sys_statfs(path_ptr: UserPtr<u8>, buf: UserPtr<LinuxStatFs>) -> KernelResult<()> {
@@ -350,10 +303,6 @@ fn st_flags(mnt_flags: u32, sb: &super::SuperBlock) -> u64 {
 
 /// sys_fstatfs - get filesystem statistics by file descriptor
 ///
-/// # Arguments
-/// * `fd` - File descriptor
-/// * `buf` - User pointer to statfs structure to fill
-///
 /// The fd first, the copy last (Linux fstatfs: fd_statfs, copy_to_user)
 pub fn sys_fstatfs(fd: crate::task::Fd, buf: UserPtr<LinuxStatFs>) -> KernelResult<()> {
     let file = fget_raw(fd)?;
@@ -369,9 +318,7 @@ pub fn sys_fstatfs(fd: crate::task::Fd, buf: UserPtr<LinuxStatFs>) -> KernelResu
     Ok(buf.write(&linux_statfs)?)
 }
 
-// =============================================================================
 // statx syscall
-// =============================================================================
 
 /// Fill a Statx structure from an inode
 fn fill_statx(
@@ -386,7 +333,7 @@ fn fill_statx(
     let (dev_major, dev_minor) = sb.as_ref().map_or((0, 0), |sb| sb.dev_major_minor());
 
     let st_rdev = if attr.mode.is_device() {
-        attr.rdev.to_user()
+        u64::from(attr.rdev.to_user())
     } else {
         0
     };

@@ -9,10 +9,9 @@
 //!   `proc_symlink`) backing `/proc` root and static subdirectories.
 //! - **Static `PidEntry` tables (`pid.rs`)**: `TGID_BASE_STUFF` and
 //!   `TID_BASE_STUFF` drive BOTH lookup and readdir for `/proc/<pid>` and
-//!   `/proc/<pid>/task/<tid>`, eliminating lookup/readdir drift and closed-world
-//!   enum sprawl.
-//! - **Unified `seq_file` (`crate::fs::seq_file`)**: re-exported here as `seq`
-//!   so all buffered `/proc` files share one `SeqBuf`/`SeqOps`/`SeqFile`.
+//!   `/proc/<pid>/task/<tid>`, so the two cannot disagree.
+//! - **`seq_file` (`crate::fs::seq_file`)**: re-exported here as `seq`; all
+//!   buffered `/proc` files share its `SeqBuf`/`SeqOps`/`SeqFile`.
 //!
 //! ## PID namespaces
 //!
@@ -32,26 +31,11 @@ mod proc_sysctl;
 mod task_mmu;
 
 pub use crate::fs::seq_file as seq;
-#[cfg_attr(
-    not(test),
-    expect(unused_imports, reason = "public procfs registration API")
-)]
-pub use pde::{
-    PdeKind, proc_create_file_in, proc_create_seq_in, proc_create_single_in, proc_remove,
-    proc_symlink_in,
-};
 pub use pde::{
     ProcDirEntry, ProcFileOps, proc_create_file, proc_create_seq, proc_create_single,
     proc_create_single_fn, proc_mkdir, proc_root, proc_symlink,
 };
 pub use pid::{PidEntry, PidFileOps};
-#[cfg_attr(
-    not(test),
-    expect(unused_imports, reason = "public procfs PidEntry table API")
-)]
-pub use pid::{
-    PidEntryKind, PidLinkOps, TGID_BASE_STUFF, TID_BASE_STUFF, emit_table_entries, lookup_in_table,
-};
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -326,8 +310,7 @@ fn revalidate_ref(inode: &Inode) -> bool {
         return true;
     };
     match d {
-        D::Pde(pde) => !pde.is_removed(),
-        D::SelfLink { .. } => true,
+        D::Pde(_) | D::SelfLink { .. } => true,
         D::NetFile { .. } => false,
         D::Sysctl(s) => !s.unregistering(),
         D::PidFd { pid, fd } => {
@@ -410,9 +393,7 @@ pub fn proc_flush_pid(
     });
 }
 
-// ============================================================================
 // Built-in `/proc/*` Generators and Boot Registration
-// ============================================================================
 
 /// `/proc/version`
 fn show_version(m: &mut SeqBuf) -> Result<(), KernelError> {
@@ -689,9 +670,7 @@ pub fn init() {
     });
 }
 
-// ============================================================================
 // SuperBlock, DentryOps, and Mount
-// ============================================================================
 
 /// Procfs superblock operations.
 pub struct ProcfsSuperOps;
@@ -730,7 +709,6 @@ fn proc_d_delete(d: &Dentry) -> bool {
     };
     match inode.data::<ProcfsInodeData>() {
         Some(ProcfsInodeData::Sysctl(s)) => s.unregistering(),
-        Some(ProcfsInodeData::Pde(p)) => p.is_removed(),
         _ => false,
     }
 }
@@ -797,13 +775,16 @@ mod tests {
         Ok(())
     }
 
+    fn test_single_vec() -> Vec<u8> {
+        Vec::from(&b"hello-from-proc-create-single\n"[..])
+    }
+
     /// Global `proc_create_single` registration makes the entry visible to both
-    /// `lookup` and `readdir` with matching inode numbers, and readable via the
-    /// unified `SeqFile`.
+    /// `lookup` and `readdir` with matching inode numbers, and readable via
+    /// `SeqFile`.
     #[test]
     fn proc_create_single_visible_to_lookup_readdir_and_seq_file() {
         const NAME: &str = "_unit_test_single_entry";
-        let _ = proc_remove(None, NAME);
         let entry = proc_create_single(NAME, 0o444, test_single_show).unwrap();
 
         // Lookup through `PDE_DIR_IOPS` on a standalone root inode.
@@ -824,7 +805,7 @@ mod tests {
         assert_eq!(dir_hit.0, child_inode.ino);
         assert_eq!(dir_hit.1, FileType::Regular);
 
-        // Readable via unified `SeqFile` (chunked reads + EOF).
+        // Readable via `SeqFile` (chunked reads + EOF).
         let sf = SeqFile::new();
         let mut buf = [0u8; 10];
         let mut out = Vec::new();
@@ -843,31 +824,17 @@ mod tests {
             pos += n as u64;
         }
         assert_eq!(out, b"hello-from-proc-create-single\n");
-
-        // Cleanup removes it from both lookup and readdir.
-        assert!(proc_remove(None, NAME).is_some());
-        assert!(entry.is_removed());
-        assert_eq!(
-            pde::PDE_DIR_IOPS
-                .lookup(&root_inode, NAME.as_bytes(), LookupBits::empty())
-                .err(),
-            Some(KernelError::NotFound)
-        );
     }
 
     /// End-to-end open + `PDE_FILE_FOPS::read_iter` + `PDE_DIR_FOPS::readdir`
-    /// through a VFS `File` backed by `proc_create_single` and `proc_mkdir`.
+    /// through a VFS `File` backed by `proc_create_single_fn` and `proc_mkdir`.
     #[test]
-    // `File::new` calls `current_cred()`, which reads an EL1 per-CPU register on aarch64.
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn proc_create_single_file_ops_end_to_end() {
         const DIR_NAME: &str = "_unit_test_dir";
         const FILE_NAME: &str = "greeting";
-        let _ = proc_remove(None, DIR_NAME);
-
         let dir = proc_mkdir(DIR_NAME, None).unwrap();
         let file_pde =
-            proc_create_single_in(Some(&dir), FILE_NAME, 0o444, test_single_show).unwrap();
+            proc_create_single_fn(Some(&dir), FILE_NAME, 0o444, test_single_vec).unwrap();
 
         let dir_inode = pde::instantiate_pde(None, &dir).unwrap();
         let dir_dentry = DentryRef::new(Dentry::new_root(dir_inode.clone(), Weak::new())).unwrap();
@@ -916,7 +883,5 @@ mod tests {
             all.extend_from_slice(&chunk[..n]);
         }
         assert_eq!(all, b"hello-from-proc-create-single\n");
-
-        let _ = proc_remove(None, DIR_NAME);
     }
 }

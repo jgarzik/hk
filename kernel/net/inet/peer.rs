@@ -297,8 +297,8 @@ mod tests {
     }
 
     /// Lookups of the addresses around a peer's do not make the
-    /// collector take it, the table being full (CVE-2026-90110): which
-    /// entries a lookup passes cannot be told from the addresses
+    /// collector take it, the table being full: which entries a lookup
+    /// passes cannot be told from the addresses
     #[test]
     fn neighbours_do_not_evict() {
         let b = InetPeerBase::default();

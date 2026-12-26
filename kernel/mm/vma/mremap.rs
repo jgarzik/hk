@@ -49,7 +49,7 @@ pub fn move_prep(
     impl PteWalk for Prep<'_> {
         type Err = KernelError;
         fn huge(&mut self, pmd: Pmd<'_>, _: u64, _: u64) -> Result<bool, KernelError> {
-            split_huge_pmd(self.mm, pmd).ok_or(KernelError::OutOfMemory)?;
+            split_huge_pmd(self.mm, pmd)?;
             Ok(false)
         }
         /// Entries are read without the old table's PTE lock, so the
@@ -137,7 +137,7 @@ impl PteWalk for Move<'_> {
 pub fn selftest() -> Option<&'static str> {
     let root = FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
     // Owns `root`: dropping it frees the tables and pages left
-    let mm = crate::mm::mm_alloc(root);
+    let mm = crate::mm::mm_alloc(root).ok()?;
     let r = {
         let map = mm.mmap_write();
         selftest_in(&mm, PgTables::new(&mm, &map))
@@ -160,7 +160,7 @@ fn selftest_in(mm: &Mm, t: PgTables<'_>) -> Option<&'static str> {
             break;
         };
         let va = OLD + i as u64 * PAGE_SIZE;
-        let Some(p) = t.pte_alloc(mm, va) else {
+        let Ok(p) = t.pte_alloc(mm, va) else {
             r = Some("mremap_selftest_alloc");
             break;
         };
@@ -178,14 +178,14 @@ fn selftest_in(mm: &Mm, t: PgTables<'_>) -> Option<&'static str> {
         let mut n = 0;
         let mut alloc = |va| {
             n += 1;
-            n <= fail && t.pte_alloc(mm, va).is_some()
+            n <= fail && t.pte_alloc(mm, va).is_ok()
         };
         if move_prep(mm, t, OLD, NEW, len, &mut alloc).is_ok() || !holds(t, OLD, NEW, &ptes) {
             r = Some("mremap_enomem_intact");
         }
     }
     if r.is_none() {
-        let mut alloc = |va| t.pte_alloc(mm, va).is_some();
+        let mut alloc = |va| t.pte_alloc(mm, va).is_ok();
         if move_prep(mm, t, OLD, NEW, len, &mut alloc).is_err() {
             r = Some("mremap_prep");
         } else {

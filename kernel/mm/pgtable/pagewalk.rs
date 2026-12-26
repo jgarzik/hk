@@ -183,12 +183,12 @@ pub fn selftest() -> Option<&'static str> {
     const B: u64 = 0x8000_0000 + 0x20_0000; // 1GB later, second 2MB
     let root = crate::FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
     // Owns `root`: dropping it frees the tables
-    let mm = crate::mm::mm_alloc(root);
+    let mm = crate::mm::mm_alloc(root).ok()?;
     let map = mm.mmap_read();
     let tables = PgTables::new(&mm, &map);
     let addrs = [A, A + PAGE_SIZE, B, B + 5 * PAGE_SIZE];
     for (i, &a) in addrs.iter().enumerate() {
-        let Some(p) = tables.pte_alloc(&mm, a) else {
+        let Ok(p) = tables.pte_alloc(&mm, a) else {
             return Some("pagewalk_alloc");
         };
         // Swap-like values: no frame behind them, nothing to free

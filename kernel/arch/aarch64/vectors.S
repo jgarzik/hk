@@ -47,9 +47,7 @@
 .global exception_vectors
 exception_vectors:
 
-// ============================================================================
 // EL1t: Exception from EL1 while using SP_EL0 (unusual, treat as error)
-// ============================================================================
 .balign 0x80
 el1t_sync:
     b       unhandled_exception     // EL1 never runs on SP_EL0
@@ -66,9 +64,7 @@ el1t_fiq:
 el1t_serror:
     b       unhandled_exception
 
-// ============================================================================
 // EL1h: Exception from EL1 while using SP_EL1 (normal kernel exceptions)
-// ============================================================================
 .balign 0x80
 el1h_sync:
     KERNEL_ENTRY el1_sync_handler
@@ -85,9 +81,7 @@ el1h_fiq:
 el1h_serror:
     b       unhandled_exception
 
-// ============================================================================
 // EL0 64-bit: Exception from user mode (syscalls, IRQs)
-// ============================================================================
 .balign 0x80
 el0_64_sync:
     b       el0_sync_handler
@@ -104,9 +98,7 @@ el0_64_fiq:
 el0_64_serror:
     b       unhandled_exception
 
-// ============================================================================
 // EL0 32-bit: Not supported - just hang
-// ============================================================================
 .balign 0x80
 el0_32_sync:
     b       unhandled_exception
@@ -124,9 +116,7 @@ el0_32_serror:
     b       unhandled_exception
 
 
-// ============================================================================
 // Exception Handlers
-// ============================================================================
 
 /*
  * Size of an Aarch64TrapFrame: x0-x30, sp, elr, spsr (0x110 bytes), then

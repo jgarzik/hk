@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::R
 use crate::net::NetNamespace;
 use crate::net::core::neigh::NeighParms;
 use crate::net::device::{NetDevice, flags as dev_flags};
-use crate::net::inet::ifaddr::{IFA_F_DEPRECATED, IFA_F_PERMANENT, IFA_F_SECONDARY};
+use crate::net::inet::ifaddr::{IFA_F_DEPRECATED, IFA_F_PERMANENT};
 use crate::net::inet6::devconf::{DevConf6, addr_gen, ci};
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr, addr_type};
 use crate::net::rtnl::{self, RtnlGuard};
@@ -30,21 +30,10 @@ use crate::util::error::KernelError;
 use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList};
 
-/// Additional IPv6 `IFA_F_*` flags (Linux `include/uapi/linux/if_addr.h`).
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_TEMPORARY: u32 = IFA_F_SECONDARY;
 pub const IFA_F_NODAD: u32 = 0x02;
 pub const IFA_F_OPTIMISTIC: u32 = 0x04;
 pub const IFA_F_DADFAILED: u32 = 0x08;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_HOMEADDRESS: u32 = 0x10;
 pub const IFA_F_TENTATIVE: u32 = 0x40;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_MANAGETEMPADDR: u32 = 0x100;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_MCAUTOJOIN: u32 = 0x400;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_STABLE_PRIVACY: u32 = 0x800;
 
 /// Address originating protocol (`IFAPROT_*`, Linux `include/uapi/linux/if_addr.h`).
 pub const IFAPROT_UNSPEC: u8 = 0;
@@ -73,6 +62,9 @@ pub struct Inet6Ifaddr {
     flags: AtomicU32,
     /// Lifetimes, protocol, and prefix-route priority.
     meta: crate::sync::SpinRwLock<Ifa6Meta>,
+    /// The device made it from an advertised prefix
+    /// ([`Inet6Ifaddr::autoconf`])
+    autoconf: bool,
     link: Link,
     rcu: RcuHead,
 }
@@ -98,9 +90,27 @@ impl Inet6Ifaddr {
                 cstamp_ms: now,
                 tstamp_ms: now,
             }),
+            autoconf: false,
             link: Link::new(),
             rcu: RcuHead::new(),
         }
+    }
+
+    /// The address a device makes itself from an advertised prefix
+    /// (Linux addrconf_prefix_rcv_add_addr). Unlike one set by hand it
+    /// brings no on-link route (Linux ipv6_add_addr adds none,
+    /// inet6_addr_add does): whether the prefix is on-link is the
+    /// router's to say, with a route of its own
+    pub fn autoconf(addr: Ipv6Addr, prefixlen: u8) -> Self {
+        let mut ifa = Self::new(addr, prefixlen);
+        ifa.autoconf = true;
+        ifa.set_proto(IFAPROT_KERNEL_RA);
+        ifa
+    }
+
+    /// Made by [`Inet6Ifaddr::autoconf`]
+    pub fn is_autoconf(&self) -> bool {
+        self.autoconf
     }
 
     pub fn flags(&self) -> u32 {
@@ -260,6 +270,8 @@ pub struct Inet6Dev {
     if_flags: AtomicU32,
     /// Sysctl registration handle for `net/ipv6/{conf,neigh}/<dev>`.
     sysctl: crate::sync::Spinlock<Option<Arc<crate::net::sysctl::DevSysctl>>>,
+    /// Router advertisements received and not yet applied
+    pub(crate) ra_queue: crate::sync::Spinlock<crate::net::inet6::ndisc::RaQueue>,
 }
 
 /// `Inet6Dev.if_flags` bits (Linux `include/net/if_inet6.h`).
@@ -280,6 +292,7 @@ impl Default for Inet6Dev {
             all_routers: AtomicBool::new(false),
             if_flags: AtomicU32::new(0),
             sysctl: crate::sync::Spinlock::new(None),
+            ra_queue: crate::sync::Spinlock::new(Default::default()),
         }
     }
 }
@@ -381,6 +394,23 @@ impl Inet6Dev {
             self.mc_leave(Ipv6Addr::ALL_ROUTERS_LINK_LOCAL);
             self.mc_leave(Ipv6Addr::ALL_ROUTERS_SITE_LOCAL);
         }
+    }
+
+    /// The device's link-local address that is in use (Linux
+    /// ipv6_get_lladdr, tentative ones banned)
+    pub fn lladdr(&self) -> Option<Ipv6Addr> {
+        let g = crate::sync::rcu::read_lock();
+        self.addrs_rcu(&g)
+            .find(|ifa| ifa.addr.is_link_local() && ifa.is_usable())
+            .map(|ifa| ifa.addr)
+    }
+
+    /// Is `addr` in the prefix of an address of this device (Linux
+    /// ipv6_chk_prefix)?
+    pub fn chk_prefix(&self, addr: Ipv6Addr) -> bool {
+        let g = crate::sync::rcu::read_lock();
+        self.addrs_rcu(&g)
+            .any(|ifa| addr.prefix(ifa.prefixlen) == ifa.addr.prefix(ifa.prefixlen))
     }
 
     /// Find an address matching `addr` on this device.

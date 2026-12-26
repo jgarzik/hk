@@ -23,7 +23,7 @@ use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ipc::util::{
     IPC_PERM_READ, IPC_PERM_WRITE, IpcObject, IpcOps, KernIpcPerm, StatKind, ipc_checkperm, ipcget,
@@ -45,9 +45,7 @@ fn current_time_secs() -> i64 {
     TIMEKEEPER.current_time().sec
 }
 
-// ============================================================================
 // Shared Memory Constants
-// ============================================================================
 
 /// Read-only attach
 pub const SHM_RDONLY: i32 = 0o10000;
@@ -55,9 +53,6 @@ pub const SHM_RDONLY: i32 = 0o10000;
 pub const SHM_RND: i32 = 0o20000;
 /// Take over region on attach
 pub const SHM_REMAP: i32 = 0o40000;
-/// Execution access
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const SHM_EXEC: i32 = 0o100000;
 
 /// Lock segment in memory
 pub const SHM_LOCK: i32 = 11;
@@ -75,9 +70,7 @@ pub const SHM_DEST: u16 = 0o1000;
 /// Minimum segment size
 pub const SHMMIN: usize = 1;
 
-// ============================================================================
 // Shared Memory Segment
-// ============================================================================
 
 /// Mutable accounting state of a shared memory segment, protected by
 /// `ShmidKernel.state` (ordered above `KernIpcPerm.lock`, matching `MsgQueue.q`).
@@ -131,7 +124,8 @@ impl ShmidKernel {
                 nattch: 0,
                 atim: 0,
                 dtim: 0,
-                lpid: pid,
+                // No attach or detach yet (Linux newseg: shm_lprid NULL)
+                lpid: 0,
                 destroyed: false,
             }),
             file,
@@ -182,9 +176,7 @@ impl IpcObject for ShmidKernel {
     }
 }
 
-// ============================================================================
 // Attachments
-// ============================================================================
 
 /// One attachment of a segment, held by its VMA (Linux shm_open /
 /// shm_close through the VMA's vm_ops): counted in shm_nattch for as long
@@ -192,10 +184,19 @@ impl IpcObject for ShmidKernel {
 /// it (munmap, shmdt, exit, exec); the last drop of a removed segment
 /// destroys it. Takes the segment's perm lock (a leaf; safe under the mm
 /// lock).
+///
+/// shmat makes it in two steps, as Linux: counted first (do_shmat's
+/// own shm_nattch++), so that the segment stays while the VMA is made,
+/// and [`Self::open`] once it is (shm_mmap: __shm_open). One that is
+/// dropped in between (no memory for the VMA) only gives its count
+/// back (do_shmat's out_nattch): no attach or detach time, no last pid.
 pub struct ShmAttach {
     seg: Arc<ShmidKernel>,
     /// Attached SHM_RDONLY: never writable (Linux: no VM_MAYWRITE)
     rdonly: bool,
+    /// `open` ran. Set once, by shmat with the mm lock held for writing
+    /// and the VMA not yet in the map; read by the drop alone.
+    open: AtomicBool,
 }
 
 impl ShmAttach {
@@ -203,13 +204,11 @@ impl ShmAttach {
         &self.seg
     }
 
-    /// A new attachment, unless the segment was destroyed meanwhile
-    /// (its last detach after IPC_RMID raced the lookup): EINVAL like a
-    /// removed id. A removed segment still attached (SHM_DEST) may be
-    /// attached again, as Linux.
+    /// A new attachment, counted and not yet open, unless the segment
+    /// was destroyed meanwhile (its last detach after IPC_RMID raced
+    /// the lookup): EINVAL like a removed id. A removed segment still
+    /// attached (SHM_DEST) may be attached again, as Linux.
     fn attach_live(seg: Arc<ShmidKernel>, rdonly: bool) -> Option<Self> {
-        let now = current_time_secs();
-        let pid = current_pid() as i32;
         {
             let mut st = seg.state.lock();
             let _l = seg.perm().lock.lock();
@@ -217,10 +216,24 @@ impl ShmAttach {
                 return None;
             }
             st.nattch += 1;
+        }
+        Some(Self {
+            seg,
+            rdonly,
+            open: AtomicBool::new(false),
+        })
+    }
+
+    /// Its VMA is made: attach time and last pid (Linux __shm_open)
+    fn open(&self) {
+        let now = current_time_secs();
+        let pid = current_pid() as i32;
+        {
+            let mut st = self.seg.state.lock();
             st.atim = now;
             st.lpid = pid;
         }
-        Some(Self { seg, rdonly })
+        self.open.store(true, Ordering::Release);
     }
 
     /// Attached read-only (SHM_RDONLY)
@@ -249,6 +262,7 @@ impl Clone for ShmAttach {
         Self {
             seg: self.seg.clone(),
             rdonly: self.rdonly,
+            open: AtomicBool::new(true),
         }
     }
 }
@@ -256,16 +270,20 @@ impl Clone for ShmAttach {
 impl Drop for ShmAttach {
     /// Linux shm_close: detach time, last pid; the last detach of a
     /// removed (SHM_DEST) segment marks it deleted, then takes it out of
-    /// its table and destroys it
+    /// its table and destroys it. One never opened was no attach: only
+    /// the count (Linux do_shmat: out_nattch).
     fn drop(&mut self) {
+        let open = *self.open.get_mut();
         let shp = self.shm();
         let now = current_time_secs();
         let pid = current_pid() as i32;
         let last = {
             let mut st = shp.state.lock();
             let p = shp.perm().lock.lock();
-            st.dtim = now;
-            st.lpid = pid;
+            if open {
+                st.dtim = now;
+                st.lpid = pid;
+            }
             st.nattch -= 1;
             let last = st.nattch == 0 && p.mode & SHM_DEST != 0;
             if last {
@@ -282,16 +300,9 @@ impl Drop for ShmAttach {
     }
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
-/// shmget - get shared memory segment
-///
-/// # Arguments
-/// * `key` - Key to identify segment (IPC_PRIVATE for new private segment)
-/// * `size` - Size of segment in bytes
-/// * `shmflg` - Flags (IPC_CREAT, IPC_EXCL, permission bits)
+/// shmget - get shared memory segment of `size` bytes
 pub fn sys_shmget(key: i32, size: usize, shmflg: i32) -> KernelResult<i32> {
     let ns = current_ipc_ns();
 
@@ -339,15 +350,8 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: i32) -> KernelResult<i32> {
     ipcget(ns.shm_ids(), key, shmflg, ns.shm_ctlmni, ops)
 }
 
-/// shmat - attach shared memory segment
-///
-/// # Arguments
-/// * `shmid` - Segment ID from shmget
-/// * `shmaddr` - Desired attach address (0 = kernel chooses)
-/// * `shmflg` - Flags (SHM_RDONLY, SHM_RND, etc.)
-///
-/// # Returns
-/// * Address where segment was attached
+/// shmat - attach shared memory segment at `shmaddr` (0: the kernel
+/// chooses); returns the address it was attached at
 pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     let ns = current_ipc_ns();
     let einval = KernelError::InvalidArgument;
@@ -375,6 +379,8 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     let mut mm_guard = mm
         .mmap_write_killable()
         .map_err(|_| KernelError::Interrupted)?;
+    // SHM_REMAP over something mapped
+    let mut remap = false;
     let (addr, attach) = if shmaddr == 0 {
         // RLIMIT_AS, as for any mapping (Linux may_expand_vm)
         if !mm_guard.may_expand(size, 0) {
@@ -413,11 +419,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         // Confirm the segment is still live before unmapping any existing
         // SHM_REMAP range so an EINVAL failure never destroys caller VMAs.
         let att = ShmAttach::attach_live(shm_obj, shmflg & SHM_RDONLY != 0).ok_or(einval)?;
-        if old != 0 {
-            // SHM_REMAP: unmap what was there (dropped after unlocking)
-            replaced =
-                crate::mm::vma::syscall::munmap_locked(&mut mm_guard, &mm, aligned, aligned + size);
-        }
+        remap = old != 0;
         (aligned, att)
     };
     let prot = if shmflg & SHM_RDONLY != 0 {
@@ -427,7 +429,17 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     };
     // A mapping of the segment's file (Linux shm_mmap)
     let vma = Vma::new_file(addr, addr + size, prot, VmFlags::SHARED, file, 0).with_shm(attach);
-    mm_guard.insert_vma(vma);
+    let vma = mm_guard.insert_prepare(vma)?;
+    if remap {
+        // SHM_REMAP: unmap what was there (dropped after unlocking),
+        // with the new VMA made, so that ENOMEM leaves it mapped
+        replaced = crate::mm::vma::syscall::munmap_locked(&mut mm_guard, &mm, addr, addr + size)?;
+    }
+    // Made: the attach proper (Linux shm_mmap, once do_mmap has the VMA)
+    if let Some(a) = vma.shm() {
+        a.open();
+    }
+    mm_guard.insert_commit(vma);
     mm_guard.add_total_vm(size / PAGE_SIZE as u64);
     drop(mm_guard);
     drop(replaced);
@@ -461,7 +473,7 @@ pub fn sys_shmdt(shmaddr: u64) -> KernelResult<()> {
                 _ => break,
             }
         }
-        crate::mm::vma::syscall::munmap_locked(&mut map, &mm, shmaddr, end)
+        crate::mm::vma::syscall::munmap_locked(&mut map, &mm, shmaddr, end)?
     };
     // Dropped unlocked: the last detach may destroy the segment
     drop(gone);
@@ -469,11 +481,6 @@ pub fn sys_shmdt(shmaddr: u64) -> KernelResult<()> {
 }
 
 /// shmctl - shared memory control
-///
-/// # Arguments
-/// * `shmid` - Segment ID
-/// * `cmd` - Command (IPC_STAT, IPC_SET, IPC_RMID, etc.)
-/// * `buf` - User buffer for data
 pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult<i32> {
     let ns = current_ipc_ns();
     let cmd_only = cmd & !IPC_64;

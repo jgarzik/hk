@@ -5,7 +5,7 @@
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
-use super::filter::{SeccompFilter, SockFprog, create_filter_from_user};
+use super::filter::{SeccompFilter, SockFprog, create_filter_from_user, read_fprog};
 use super::{
     SECCOMP_FILTER_FLAG_LOG, SECCOMP_FILTER_FLAG_SPEC_ALLOW, SECCOMP_FILTER_FLAG_TSYNC,
     SECCOMP_FILTER_FLAG_TSYNC_ESRCH, SECCOMP_GET_ACTION_AVAIL, SECCOMP_GET_NOTIF_SIZES,
@@ -91,12 +91,18 @@ fn set_seccomp_strict() -> KernelResult<()> {
 /// every thread of the group (Linux SECCOMP_FILTER_FLAG_TSYNC): 0, or
 /// with TSYNC the tid of a thread that cannot take it
 fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i64> {
-    if fprog.is_null() {
-        return Err(KernelError::InvalidArgument);
-    }
-
     let cur = crate::task::current::current();
     let tid = cur.tid();
+
+    // The sock_fprog is copied in and its length checked before the
+    // caller's privilege (Linux seccomp_prepare_user_filter, then
+    // seccomp_prepare_filter): EFAULT for a NULL program, EINVAL for an
+    // empty or too long one, then EACCES without no_new_privs or
+    // CAP_SYS_ADMIN
+    let prog = read_fprog(fprog.addr())?;
+    if !cur.no_new_privs() && !crate::task::capable(crate::task::CAP_SYS_ADMIN) {
+        return Err(KernelError::PermissionDenied);
+    }
 
     // TSYNC holds the group's cred_guard (Linux: killable) so no exec
     // changes the threads meanwhile
@@ -116,15 +122,7 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
             let g = crate::signal::lock_task_sighand(&cur, &rcu).ok_or(KernelError::NoProcess)?;
             crate::signal::sig_of(&cur, &g).seccomp_filter.clone()
         };
-        let has_no_new_privs = cur.no_new_privs();
-        let is_privileged = crate::task::capable(crate::task::CAP_SYS_ADMIN);
-
-        // Must have no_new_privs set or be privileged (CAP_SYS_ADMIN)
-        if !has_no_new_privs && !is_privileged {
-            return Err(KernelError::PermissionDenied);
-        }
-
-        let new_filter = create_filter_from_user(fprog.addr(), existing_filter.clone())?;
+        let new_filter = create_filter_from_user(&prog, existing_filter.clone())?;
 
         let rcu = crate::sync::rcu::read_lock();
         let g = crate::signal::lock_task_sighand(&cur, &rcu).ok_or(KernelError::NoProcess)?;
@@ -225,14 +223,8 @@ pub fn prctl_get_seccomp() -> i64 {
     i64::from(crate::task::current::current().seccomp_mode())
 }
 
-/// prctl(PR_SET_SECCOMP) handler
-///
-/// # Arguments
-/// * `mode` - Mode to set (SECCOMP_MODE_STRICT or SECCOMP_MODE_FILTER)
-/// * `filter` - Filter program pointer (for FILTER mode)
-///
-/// # Returns
-/// 0 on success
+/// prctl(PR_SET_SECCOMP) handler: `mode` is SECCOMP_MODE_STRICT or
+/// SECCOMP_MODE_FILTER, `filter` the program of the latter
 pub fn prctl_set_seccomp(mode: u64, filter: UserPtr<SockFprog>) -> KernelResult<i64> {
     match mode as u8 {
         SECCOMP_MODE_STRICT => set_seccomp_strict().map(|()| 0),

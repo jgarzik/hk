@@ -1,6 +1,6 @@
 //! IPv6 Neighbor Discovery Protocol (RFC 4861, RFC 4862; Linux `net/ipv6/ndisc.c`).
 //!
-//! Plugs into `net::neigh` as `ND_TBL` (`AF_INET6`, 16-byte keys) with
+//! Plugs into `net::core::neigh` as `ND_TBL` (`AF_INET6`, 16-byte keys) with
 //! `ND_OPS`, reusing the generic NUD state machine, per-entry timers,
 //! bounded unresolved queues, and GC.
 //!
@@ -27,15 +27,16 @@ use crate::net::inet6::devconf::{self, ci};
 use crate::net::inet6::fib::{Fib6Config, IP6_RT_PRIO_ADDRCONF, rtf};
 use crate::net::inet6::icmpv6::{Icmp6Hdr, ty as icmp6_ty};
 use crate::net::inet6::ifaddr::{
-    IFA_F_DADFAILED, IFA_F_NODAD, IFA_F_TENTATIVE, IFAPROT_KERNEL_RA, Inet6Ifaddr, if_flags,
-    inet6_insert_ifa, ipv6_chk_addr, ipv6_dev_get_saddr,
+    IFA_F_DADFAILED, IFA_F_NODAD, IFA_F_TENTATIVE, Inet6Ifaddr, if_flags, inet6_insert_ifa,
+    ipv6_chk_addr, ipv6_dev_get_saddr,
 };
 use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, mc_map, pseudo_header_checksum,
 };
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
-use crate::net::uapi::{NLM_F_CREATE, NLM_F_REPLACE, RT_TABLE_MAIN, RouteType};
+use crate::net::rtnl::RtnlGuard;
+use crate::net::skb::{Ip6Meta, SkBuff};
+use crate::net::uapi::{NLM_F_CREATE, RT_TABLE_MAIN, RouteType};
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 use crate::util::error::KernelError;
@@ -46,6 +47,8 @@ const ND_OPT_SOURCE_LL_ADDR: u8 = 1;
 const ND_OPT_TARGET_LL_ADDR: u8 = 2;
 const ND_OPT_PREFIX_INFO: u8 = 3;
 const ND_OPT_MTU: u8 = 5;
+/// Options are this many bytes long, or a multiple
+const ND_OPT_UNIT: usize = 8;
 
 /// RA protocol identifier (`RTPROT_RA`, Linux `include/uapi/linux/rtnetlink.h`).
 const RTPROT_RA: u8 = 9;
@@ -125,11 +128,18 @@ fn ndisc_solicit(n: &Neighbour, dst_mac: Option<Lladdr>, hint: Option<Key>) {
     let Some(net) = n.dev.net() else {
         return;
     };
-    let saddr = hint
+    // The source of the packet that waits, if it is an address of the
+    // device in use; else the device's link-local address; with
+    // neither nothing is sent: a solicitation from the unspecified
+    // address is a duplicate address probe (Linux ndisc_solicit,
+    // ndisc_send_ns)
+    let Some(saddr) = hint
         .map(Ipv6Addr::from_bytes)
-        .filter(|a| !a.is_unspecified() && ipv6_chk_addr(&net, *a, Some(&n.dev), true))
-        .or_else(|| ipv6_dev_get_saddr(&net, Some(&n.dev), target))
-        .unwrap_or(Ipv6Addr::UNSPECIFIED);
+        .filter(|a| ipv6_chk_addr(&net, *a, Some(&n.dev), true))
+        .or_else(|| n.dev.in6_dev().lladdr())
+    else {
+        return;
+    };
 
     let (daddr, mac) = match dst_mac {
         Some(m) => (target, m),
@@ -237,68 +247,57 @@ pub fn ndisc_send_ns(
     );
 }
 
-/// Send Neighbor Advertisement (RFC 4861 section 4.4); `flags` combines `NA_FLAG_*`.
-pub fn ndisc_send_na(
-    net: &NetNamespace,
-    dev: &Arc<NetDevice>,
-    daddr: Ipv6Addr,
-    dst_mac: Lladdr,
-    target: Ipv6Addr,
-    flags: u8,
-) {
-    let saddr = ipv6_dev_get_saddr(net, Some(dev), daddr).unwrap_or(target);
-    let mut msg = [0u8; 32];
-    msg[0] = icmp6_ty::NEIGHBOR_ADVERTISEMENT;
-    msg[4] = flags;
-    msg[8..24].copy_from_slice(&target.octets());
-    msg[24] = ND_OPT_TARGET_LL_ADDR;
-    msg[25] = 1;
-    msg[26..32].copy_from_slice(&dev.mac());
-    send_nd_frame(
-        net,
-        dev,
-        saddr,
-        daddr,
-        dst_mac,
-        &msg,
-        icmp6_ty::NEIGHBOR_ADVERTISEMENT,
-    );
-}
-
-/// Send Neighbor Advertisement via the normal neighbour output path
-/// (`ndisc::output`), resolving `daddr` if it is not yet in the ND cache.
-/// Used for unicast Neighbor Solicitations that omit SLLAO (RFC 4861 7.2.4).
-fn ndisc_send_na_routed(
+/// Send a Neighbor Advertisement for our address `target` (RFC 4861
+/// section 4.4; Linux ndisc_send_na): from that address, with the
+/// `NA_FLAG_*` of `flags`, and with the device's link-layer address
+/// if `inc_opt`. It goes out as any packet does (`output`): to a
+/// group at once, to a neighbour once its address is known.
+fn ndisc_send_na(
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
     daddr: Ipv6Addr,
     target: Ipv6Addr,
     flags: u8,
+    inc_opt: bool,
 ) {
-    let saddr = ipv6_dev_get_saddr(net, Some(dev), daddr).unwrap_or(target);
     let mut msg = [0u8; 32];
     msg[0] = icmp6_ty::NEIGHBOR_ADVERTISEMENT;
     msg[4] = flags;
     msg[8..24].copy_from_slice(&target.octets());
-    msg[24] = ND_OPT_TARGET_LL_ADDR;
-    msg[25] = 1;
-    msg[26..32].copy_from_slice(&dev.mac());
+    let len = if inc_opt {
+        msg[24] = ND_OPT_TARGET_LL_ADDR;
+        msg[25] = 1;
+        msg[26..32].copy_from_slice(&dev.mac());
+        32
+    } else {
+        24
+    };
+    let msg = &msg[..len];
 
-    let total = IPV6_HLEN + msg.len();
+    let total = IPV6_HLEN + len;
     let Some(mut skb) = SkBuff::alloc_tx(total, Gfp::ATOMIC) else {
         return;
     };
     let Some(buf) = skb.put(total) else {
         return;
     };
-    let hdr = Ipv6Hdr::build(saddr, daddr, msg.len() as u16, NEXTHDR_ICMP, 255, 0, 0);
+    let hdr = Ipv6Hdr::build(target, daddr, len as u16, NEXTHDR_ICMP, 255, 0, 0);
     buf[..IPV6_HLEN].copy_from_slice(crate::util::pod::IntoBytes::as_bytes(&hdr));
-    buf[IPV6_HLEN..].copy_from_slice(&msg);
+    buf[IPV6_HLEN..].copy_from_slice(msg);
 
-    let init = pseudo_header_checksum(saddr, daddr, NEXTHDR_ICMP, msg.len() as u32);
+    let init = pseudo_header_checksum(target, daddr, NEXTHDR_ICMP, len as u32);
     let ck = finish(init, csum(&buf[IPV6_HLEN..]));
     buf[IPV6_HLEN + 2..IPV6_HLEN + 4].copy_from_slice(&ck.to_be_bytes());
 
+    // Its source, for the solicitation that asks where `daddr` is
+    // while this waits (Linux ndisc_solicit reads the queued packet)
+    skb.set_v6(Ip6Meta {
+        saddr: target,
+        daddr,
+        hop_limit: 255,
+        tclass: 0,
+        orig_nexthdr: NEXTHDR_ICMP,
+    });
     skb.dev = Some(Arc::clone(dev));
     net.mib.icmp6_out_count(icmp6_ty::NEIGHBOR_ADVERTISEMENT);
     net.mib
@@ -334,11 +333,40 @@ pub fn ndisc_send_rs(net: &NetNamespace, dev: &Arc<NetDevice>) {
     dev.in6_dev().set_if_flag(if_flags::RS_SENT);
 }
 
-/// Parsed ND options relevant to NS/NA/RA/Redirect.
+/// A source or target link-layer address option as it came (Linux
+/// nd_opt_hdr)
+#[derive(Clone, Copy)]
+struct LlOpt {
+    /// What follows its type and length
+    mac: Lladdr,
+    /// Its length, bytes
+    len: usize,
+}
+
+impl LlOpt {
+    /// Of an option at least `ND_OPT_UNIT` long
+    fn new(opt: &[u8]) -> Self {
+        let mut mac = [0u8; ETH_ALEN];
+        mac.copy_from_slice(&opt[2..2 + ETH_ALEN]);
+        Self {
+            mac,
+            len: opt.len(),
+        }
+    }
+
+    /// The address, if the option is as long as one for an Ethernet
+    /// address is (Linux ndisc_opt_addr_data)
+    fn addr(self) -> Option<Lladdr> {
+        (self.len == ND_OPT_UNIT).then_some(self.mac)
+    }
+}
+
+/// Parsed ND options relevant to NS/NA/RA/Redirect; of the link-layer
+/// address options the first of its type (Linux ndisc_parse_options)
 #[derive(Default)]
 struct NdOpts {
-    sllao: Option<Lladdr>,
-    tllao: Option<Lladdr>,
+    sllao: Option<LlOpt>,
+    tllao: Option<LlOpt>,
     mtu: Option<u32>,
     prefixes: Vec<Pio>,
 }
@@ -360,21 +388,17 @@ fn parse_nd_opts(mut b: &[u8]) -> Option<NdOpts> {
             return None;
         }
         let opt_type = b[0];
-        let opt_len = usize::from(b[1]) * 8;
+        let opt_len = usize::from(b[1]) * ND_OPT_UNIT;
         if opt_len == 0 || opt_len > b.len() {
             return None;
         }
         let body = &b[..opt_len];
         match opt_type {
-            ND_OPT_SOURCE_LL_ADDR if opt_len >= 8 => {
-                let mut m = [0u8; ETH_ALEN];
-                m.copy_from_slice(&body[2..8]);
-                out.sllao = Some(m);
+            ND_OPT_SOURCE_LL_ADDR => {
+                out.sllao.get_or_insert(LlOpt::new(body));
             }
-            ND_OPT_TARGET_LL_ADDR if opt_len >= 8 => {
-                let mut m = [0u8; ETH_ALEN];
-                m.copy_from_slice(&body[2..8]);
-                out.tllao = Some(m);
+            ND_OPT_TARGET_LL_ADDR => {
+                out.tllao.get_or_insert(LlOpt::new(body));
             }
             ND_OPT_MTU if opt_len >= 8 => {
                 out.mtu = Some(u32::from_be_bytes([body[4], body[5], body[6], body[7]]));
@@ -427,20 +451,23 @@ pub fn ndisc_rcv(
 
     match hdr.icmp6_type {
         icmp6_ty::NEIGHBOR_SOLICITATION => recv_ns(net, dev, saddr, daddr, &raw),
-        icmp6_ty::NEIGHBOR_ADVERTISEMENT => recv_na(net, dev, saddr, daddr, &raw),
-        icmp6_ty::ROUTER_ADVERTISEMENT => recv_ra(net, dev, saddr, &raw),
+        icmp6_ty::NEIGHBOR_ADVERTISEMENT => recv_na(dev, saddr, daddr, &raw),
+        icmp6_ty::ROUTER_ADVERTISEMENT => recv_ra(dev, saddr, &raw),
         icmp6_ty::REDIRECT => recv_redirect(dev, saddr, &raw),
         _ => {}
     }
 }
 
-fn recv_ns(
-    net: &NetNamespace,
-    dev: &Arc<NetDevice>,
-    saddr: Ipv6Addr,
-    _daddr: Ipv6Addr,
-    raw: &[u8],
-) {
+/// Another node has the tentative address `ifa`: it stays tentative,
+/// never to be used, and says why (Linux addrconf_dad_failure,
+/// addrconf_dad_stop for a permanent address)
+fn dad_failure(ifa: &Inet6Ifaddr) {
+    ifa.set_flag(IFA_F_DADFAILED);
+}
+
+/// A neighbour solicitation (Linux ndisc_recv_ns; RFC 4861 7.1.1 for
+/// what makes one valid)
+fn recv_ns(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv6Addr, raw: &[u8]) {
     if raw.len() < 24 {
         return;
     }
@@ -450,40 +477,31 @@ fn recv_ns(
     if target.is_multicast() {
         return;
     }
+    // Duplicate address detection asks the target's solicited-node
+    // group
+    let is_dad = saddr.is_unspecified();
+    if is_dad && !daddr.is_solicited_node_multicast() {
+        return;
+    }
     let Some(opts) = parse_nd_opts(&raw[24..]) else {
         return;
     };
-    let is_dad = saddr.is_unspecified();
-    if is_dad && opts.sllao.is_some() {
-        return; // RFC 4861 7.1.1: SLLAO must not appear with :: source.
-    }
-
-    // Update neighbor cache for sender when SLLAO is present.
-    if let Some(ll) = opts.sllao
-        && !is_dad
-        && let Ok(n) = nd_tbl().create(dev, &neigh::key6(saddr), false)
-    {
-        let _ = nd_tbl().update(
-            &n,
-            Some(ll),
-            nud::STALE,
-            upd::WEAK_OVERRIDE | upd::OVERRIDE,
-            0,
-        );
-    }
+    // The sender's link-layer address is one of the device's kind, and
+    // the unspecified address has none
+    let lladdr = match opts.sllao.map(LlOpt::addr) {
+        None => None,
+        Some(Some(ll)) if !is_dad => Some(ll),
+        Some(_) => return,
+    };
 
     let Some(ifa) = dev.in6_dev().find_addr(target) else {
         return;
     };
     if ifa.is_tentative() {
         if is_dad {
-            // Duplicate Address Detection conflict!
-            ifa.set_flag(IFA_F_DADFAILED);
-            ifa.clear_flag(IFA_F_TENTATIVE);
+            // Another node is detecting duplicates of it too
+            dad_failure(&ifa);
         }
-        return;
-    }
-    if ifa.is_dadfailed() {
         return;
     }
 
@@ -493,100 +511,137 @@ fn recv_ns(
         0
     };
     if is_dad {
-        // Defend our non-tentative address with an unsolicited NA to ff02::1.
-        let dst = Ipv6Addr::ALL_NODES_LINK_LOCAL;
-        ndisc_send_na(net, dev, dst, mc_map(dst), target, rflag | NA_FLAG_OVERRIDE);
-    } else if let Some(ll) = opts.sllao {
-        ndisc_send_na(
-            net,
-            dev,
-            saddr,
-            ll,
-            target,
-            rflag | NA_FLAG_SOLICITED | NA_FLAG_OVERRIDE,
-        );
-    } else {
-        // Unicast NS without SLLAO (RFC 4861 7.2.4): reply via normal neighbour
-        // output so the solicitor's MAC is resolved if not yet cached.
-        ndisc_send_na_routed(
-            net,
-            dev,
-            saddr,
-            target,
-            rflag | NA_FLAG_SOLICITED | NA_FLAG_OVERRIDE,
-        );
+        // Defend the address before all nodes
+        let all = Ipv6Addr::ALL_NODES_LINK_LOCAL;
+        ndisc_send_na(net, dev, all, target, rflag | NA_FLAG_OVERRIDE, true);
+        return;
+    }
+    // The sender becomes a neighbour if it says where it is or asked
+    // us alone; one that is none gets no answer
+    let inc = daddr.is_multicast();
+    let key = neigh::key6(saddr);
+    let known = nd_tbl().lookup(dev, &key);
+    let n = match known {
+        None if !inc || lladdr.is_some() => nd_tbl().create(dev, &key, false).ok(),
+        n => n,
+    };
+    let Some(n) = n else {
+        return;
+    };
+    let _ = nd_tbl().update(
+        &n,
+        lladdr,
+        nud::STALE,
+        upd::WEAK_OVERRIDE | upd::OVERRIDE,
+        0,
+    );
+    // Who asked a group cannot know better, nor where we are
+    let over = if inc { NA_FLAG_OVERRIDE } else { 0 };
+    let flags = rflag | NA_FLAG_SOLICITED | over;
+    ndisc_send_na(net, dev, saddr, target, flags, inc);
+}
+
+/// May an advertisement from `saddr` make an entry for a neighbour
+/// this device does not track (Linux accept_untracked_na)? Mode 1:
+/// yes; mode 2: if `saddr` is in the prefix of an address of the
+/// device.
+fn accept_untracked_na(dev: &NetDevice, saddr: Ipv6Addr) -> bool {
+    match dev.in6_dev().cnf.get(ci::ACCEPT_UNTRACKED_NA) {
+        1 => true,
+        2 => dev.in6_dev().chk_prefix(saddr),
+        _ => false,
     }
 }
 
-fn recv_na(
-    net: &NetNamespace,
+/// The entry an advertisement for `target` updates and the state it
+/// gives it (Linux ndisc_recv_na, RFC 9131). A tracked neighbour
+/// becomes REACHABLE if the advertisement was solicited, else STALE.
+/// One that is not tracked, or has failed, is only taken up by a
+/// router, from an advertisement with a link-layer address that
+/// accept_untracked_na lets in, and as STALE.
+fn na_neigh(
     dev: &Arc<NetDevice>,
-    _saddr: Ipv6Addr,
-    daddr: Ipv6Addr,
-    raw: &[u8],
-) {
+    saddr: Ipv6Addr,
+    target: Ipv6Addr,
+    solicited: bool,
+    lladdr: bool,
+) -> Option<(Arc<Neighbour>, u8)> {
+    let key = neigh::key6(target);
+    let found = nd_tbl().lookup(dev, &key);
+    if let Some(n) = found.as_ref()
+        && n.state() & nud::FAILED == 0
+    {
+        let state = if solicited {
+            nud::REACHABLE
+        } else {
+            nud::STALE
+        };
+        return Some((Arc::clone(n), state));
+    }
+    if !lladdr || !devconf::forwarding(dev) || !accept_untracked_na(dev, saddr) {
+        return None;
+    }
+    let n = match found {
+        Some(n) => n,
+        None => nd_tbl().create(dev, &key, false).ok()?,
+    };
+    Some((n, nud::STALE))
+}
+
+/// Linux ndisc_recv_na
+fn recv_na(dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv6Addr, raw: &[u8]) {
     if raw.len() < 24 {
         return;
     }
     let flags = raw[4];
-    let is_router = flags & NA_FLAG_ROUTER != 0;
     let is_solicited = flags & NA_FLAG_SOLICITED != 0;
-    let is_override = flags & NA_FLAG_OVERRIDE != 0;
-    // RFC 4861 7.1.2: Solicited NA must not have a multicast destination.
-    if daddr.is_multicast() && is_solicited {
-        return;
-    }
     let mut tbytes = [0u8; 16];
     tbytes.copy_from_slice(&raw[8..24]);
     let target = Ipv6Addr::from_bytes(tbytes);
-    if target.is_multicast() {
+    // RFC 4861 7.1.2: no multicast target, no solicited advertisement
+    // to a multicast destination
+    if target.is_multicast() || (daddr.is_multicast() && is_solicited) {
+        return;
+    }
+    // Before all else: it is how a link with a proxy keeps forged ones out
+    if !is_solicited && dev.in6_dev().cnf.get(ci::DROP_UNSOLICITED_NA) != 0 {
         return;
     }
     let Some(opts) = parse_nd_opts(&raw[24..]) else {
         return;
     };
+    let tllao = match opts.tllao {
+        Some(o) => match o.addr() {
+            Some(mac) => Some(mac),
+            None => return,
+        },
+        None => None,
+    };
 
-    // If we hold this address in tentative state, receiving an NA means DAD failed.
-    if let Some(ifa) = dev.in6_dev().find_addr(target)
-        && ifa.is_tentative()
-    {
-        ifa.set_flag(IFA_F_DADFAILED);
-        ifa.clear_flag(IFA_F_TENTATIVE);
+    // Our own address: under duplicate address detection it has
+    // failed; otherwise the advertisement is another node's mistake,
+    // and nothing is learned from it
+    if let Some(ifa) = dev.in6_dev().find_addr(target) {
+        if ifa.is_tentative() {
+            dad_failure(&ifa);
+        }
         return;
     }
 
-    if !is_solicited && dev.in6_dev().cnf.get(ci::DROP_UNSOLICITED_NA) != 0 {
+    let Some((n, state)) = na_neigh(dev, saddr, target, is_solicited, tllao.is_some()) else {
         return;
-    }
-
-    let mut uflags = upd::OVERRIDE_ISROUTER;
-    if is_override {
+    };
+    let mut uflags = upd::WEAK_OVERRIDE | upd::OVERRIDE_ISROUTER;
+    if flags & NA_FLAG_OVERRIDE != 0 {
         uflags |= upd::OVERRIDE;
     }
-    if is_router {
+    if flags & NA_FLAG_ROUTER != 0 {
         uflags |= upd::ISROUTER;
     }
-    let new_state = if is_solicited {
-        nud::REACHABLE
-    } else {
-        nud::STALE
-    };
-
-    let key = neigh::key6(target);
-    let n = if let Some(existing) = nd_tbl().lookup(dev, &key) {
-        Some(existing)
-    } else if dev.in6_dev().cnf.get(ci::ACCEPT_UNTRACKED_NA) > 0 && opts.tllao.is_some() {
-        nd_tbl().create(dev, &key, false).ok()
-    } else {
-        None
-    };
-    if let Some(n) = n {
-        let _ = nd_tbl().update(&n, opts.tllao, new_state, uflags, 0);
-    }
-    let _ = net;
+    let _ = nd_tbl().update(&n, tllao, state, uflags, 0);
 }
 
-fn recv_ra(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
+fn recv_ra(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
     if raw.len() < 16 || !saddr.is_link_local() || !devconf::accept_ra(dev) {
         return;
     }
@@ -617,142 +672,212 @@ fn recv_ra(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]
     {
         let _ = nd_tbl().update(
             &n,
-            Some(ll),
+            Some(ll.mac),
             nud::STALE,
             upd::WEAK_OVERRIDE | upd::OVERRIDE | upd::OVERRIDE_ISROUTER | upd::ISROUTER,
             0,
         );
     }
 
-    // Defer RTNL route + SLAAC address mutations to SYSTEM_WQ (never take RTNL in softnet).
-    let Some(net_arc) = dev.net() else {
+    // Routes and addresses change under RTNL, which softnet never
+    // takes: a worker applies what the device's queue holds
+    let ra = Ra {
+        router: saddr,
+        rt_lifetime,
+        prefixes: opts.prefixes,
+    };
+    let Some(kick) = dev.in6_dev().ra_queue.lock().push(ra) else {
         return;
     };
-    let dev_weak = Arc::downgrade(dev);
-    let net_weak = Arc::downgrade(&net_arc);
-    let _ = net;
-    let prefixes = opts.prefixes;
-    let work = try_arc(IrqSpinlock::new(Work::new(move || {
-        apply_ra_rtnl(&net_weak, &dev_weak, saddr, rt_lifetime, &prefixes);
-    })));
-    if let Ok(w) = work {
-        SYSTEM_WQ.queue_work(w);
+    if !kick {
+        return;
+    }
+    let Some(net) = dev.net() else {
+        dev.in6_dev().ra_queue.lock().clear();
+        return;
+    };
+    let (net, dev_weak) = (Arc::downgrade(&net), Arc::downgrade(dev));
+    match try_arc(IrqSpinlock::new(Work::new(move || {
+        ra_work(&net, &dev_weak)
+    }))) {
+        Ok(w) => {
+            SYSTEM_WQ.queue_work(w);
+        }
+        Err(_) => dev.in6_dev().ra_queue.lock().clear(),
     }
 }
 
-fn apply_ra_rtnl(
-    net_weak: &Weak<NetNamespace>,
-    dev_weak: &Weak<NetDevice>,
+/// What a router advertisement says of routes and prefixes
+struct Ra {
     router: Ipv6Addr,
     rt_lifetime: u16,
-    prefixes: &[Pio],
-) {
-    let (Some(net), Some(dev)) = (net_weak.upgrade(), dev_weak.upgrade()) else {
+    prefixes: Vec<Pio>,
+}
+
+/// The most advertisements a device holds unapplied
+const RA_PENDING_MAX: usize = 16;
+
+/// The router advertisements a device has received and not yet
+/// applied (`Inet6Dev.ra_queue`). One worker per device applies them
+/// in order; a link that sends them faster than that loses the rest,
+/// so neither the queue nor the work items grow with what a neighbour
+/// sends.
+#[derive(Default)]
+pub struct RaQueue {
+    pending: Vec<Ra>,
+    /// A worker is queued or running
+    busy: bool,
+}
+
+impl RaQueue {
+    /// Take `ra` in: None if there is no room for it, else whether a
+    /// worker has to be started
+    fn push(&mut self, ra: Ra) -> Option<bool> {
+        if self.pending.len() >= RA_PENDING_MAX || self.pending.try_reserve(1).is_err() {
+            return None;
+        }
+        self.pending.push(ra);
+        Some(!core::mem::replace(&mut self.busy, true))
+    }
+
+    /// What is pending, for the worker: with nothing it is done
+    fn take(&mut self) -> Vec<Ra> {
+        let ras = core::mem::take(&mut self.pending);
+        self.busy = !ras.is_empty();
+        ras
+    }
+
+    /// No worker could be started: forget what is pending
+    fn clear(&mut self) {
+        self.pending = Vec::new();
+        self.busy = false;
+    }
+}
+
+/// Apply the advertisements `dev` holds, until it holds none
+fn ra_work(net: &Weak<NetNamespace>, dev: &Weak<NetDevice>) {
+    let (Some(net), Some(dev)) = (net.upgrade(), dev.upgrade()) else {
         return;
     };
-    let rtnl = crate::net::rtnl::lock();
-    if !dev.is_up() || dev.is_gone() || !devconf::accept_ra(&dev) {
+    loop {
+        let ras = dev.in6_dev().ra_queue.lock().take();
+        if ras.is_empty() {
+            return;
+        }
+        let rtnl = crate::net::rtnl::lock();
+        for ra in &ras {
+            apply_ra(&rtnl, &net, &dev, ra);
+        }
+    }
+}
+
+/// May an advertised prefix give `dev` one more address (Linux
+/// addrconf_prefix_rcv_add_addr: fewer than max_addresses, 0 for no
+/// limit)?
+fn slaac_room(dev: &NetDevice) -> bool {
+    let max = dev.in6_dev().cnf.get(ci::MAX_ADDRESSES);
+    let g = crate::sync::rcu::read_lock();
+    max == 0 || dev.in6_dev().addrs_rcu(&g).count() < max.max(0) as usize
+}
+
+/// The routes and addresses of one router advertisement (Linux
+/// ndisc_router_discovery, addrconf_prefix_rcv)
+fn apply_ra(rtnl: &RtnlGuard, net: &Arc<NetNamespace>, dev: &Arc<NetDevice>, ra: &Ra) {
+    if !dev.is_up() || dev.is_gone() || !devconf::accept_ra(dev) {
         return;
     }
+    let (router, rt_lifetime) = (ra.router, ra.rt_lifetime);
     let now = crate::time::monotonic_ns() / 1_000_000;
 
-    // Default router entry (::/0 via router).
     if dev.in6_dev().cnf.get(ci::ACCEPT_RA_DEFRTR) != 0 {
-        let metric = dev.in6_dev().cnf.get(ci::RA_DEFRTR_METRIC).max(1) as u32;
-        if rt_lifetime > 0 {
-            let cfg = Fib6Config {
-                table: RT_TABLE_MAIN,
-                dst: Ipv6Addr::UNSPECIFIED,
-                dst_len: 0,
-                gateway: Some(router),
-                dev: Some(Arc::clone(&dev)),
-                metric,
-                rtype: RouteType::Unicast,
-                proto: RTPROT_RA,
-                flags: rtf::UP | rtf::GATEWAY | rtf::DEFAULT | rtf::ADDRCONF | rtf::EXPIRES,
-                expires_ms: now.saturating_add(u64::from(rt_lifetime) * 1000),
-                ..Fib6Config::default()
-            };
-            let _ = net.fib6.insert(&rtnl, cfg, NLM_F_CREATE | NLM_F_REPLACE);
-        } else {
-            let _ = net.fib6.delete(
-                &rtnl,
-                Fib6Config {
-                    table: RT_TABLE_MAIN,
-                    dst: Ipv6Addr::UNSPECIFIED,
-                    dst_len: 0,
-                    gateway: Some(router),
-                    dev: Some(Arc::clone(&dev)),
-                    metric: 0,
-                    proto: RTPROT_RA,
-                    ..Fib6Config::default()
-                },
-            );
+        let cfg = Fib6Config {
+            table: RT_TABLE_MAIN,
+            gateway: Some(router),
+            dev: Some(Arc::clone(dev)),
+            metric: dev.in6_dev().cnf.get(ci::RA_DEFRTR_METRIC).max(1) as u32,
+            rtype: RouteType::Unicast,
+            proto: RTPROT_RA,
+            flags: rtf::UP | rtf::GATEWAY | rtf::DEFAULT | rtf::ADDRCONF,
+            expires_ms: now.saturating_add(u64::from(rt_lifetime) * 1000),
+            ..Fib6Config::default()
+        };
+        ra_route_set(rtnl, net, cfg, rt_lifetime != 0);
+    }
+    if dev.in6_dev().cnf.get(ci::ACCEPT_RA_PINFO) != 0 {
+        for pio in &ra.prefixes {
+            apply_pio(rtnl, net, dev, pio, now);
         }
     }
+}
 
-    // Prefix Information Options: on-link routes and SLAAC addresses.
-    if dev.in6_dev().cnf.get(ci::ACCEPT_RA_PINFO) == 0 {
+/// One prefix of an advertisement: its on-link route, and the device's
+/// address in it (Linux addrconf_prefix_rcv)
+fn apply_pio(rtnl: &RtnlGuard, net: &Arc<NetNamespace>, dev: &Arc<NetDevice>, pio: &Pio, now: u64) {
+    if pio.prefix.is_link_local()
+        || pio.prefix.is_multicast()
+        || pio.prefix_len > 128
+        || pio.prefered_lft > pio.valid_lft
+    {
         return;
     }
-    for pio in prefixes {
-        if pio.prefix.is_link_local() || pio.prefix.is_multicast() || pio.prefix_len > 128 {
-            continue;
+    if pio.onlink && pio.prefix_len > 0 {
+        let cfg = Fib6Config {
+            table: RT_TABLE_MAIN,
+            dst: pio.prefix.prefix(pio.prefix_len),
+            dst_len: pio.prefix_len,
+            dev: Some(Arc::clone(dev)),
+            metric: IP6_RT_PRIO_ADDRCONF,
+            rtype: RouteType::Unicast,
+            proto: RTPROT_RA,
+            flags: rtf::UP | rtf::ADDRCONF | rtf::PREFIX_RT,
+            expires_ms: match pio.valid_lft {
+                u32::MAX => 0,
+                lft => now.saturating_add(u64::from(lft) * 1000),
+            },
+            ..Fib6Config::default()
+        };
+        ra_route_set(rtnl, net, cfg, pio.valid_lft != 0);
+    }
+    let mac = dev.mac();
+    if !pio.autoconf
+        || pio.prefix_len != 64
+        || !devconf::autoconf(dev)
+        || pio.valid_lft == 0
+        || mac == [0; 6]
+    {
+        return;
+    }
+    let addr = Ipv6Addr::slaac_from_prefix(pio.prefix, mac);
+    if let Some(existing) = dev.in6_dev().find_addr(addr) {
+        existing.set_lifetime(pio.prefered_lft, pio.valid_lft);
+        return;
+    }
+    // "Do not allow to create too much of autoconfigured addresses;
+    // this would be too easy way to crash kernel" (Linux)
+    if !slaac_room(dev) {
+        return;
+    }
+    let ifa = Inet6Ifaddr::autoconf(addr, 64);
+    ifa.set_lifetime(pio.prefered_lft, pio.valid_lft);
+    if let Ok(added) = inet6_insert_ifa(rtnl, net, dev, ifa) {
+        start_dad(net, dev, &added);
+    }
+}
+
+/// Leave the route a router advertisement speaks of as it says: the
+/// one this device has for `cfg`'s prefix and gateway is deleted unless
+/// `keep`, else its expiry becomes `cfg`'s; with none, `cfg` is added
+/// if `keep`. Another device's or router's route is not touched (Linux
+/// ndisc_router_discovery with rt6_get_dflt_router, addrconf_prefix_rcv
+/// with addrconf_get_prefix_route).
+fn ra_route_set(rtnl: &RtnlGuard, net: &NetNamespace, cfg: Fib6Config, keep: bool) {
+    match net.fib6.ra_route(&cfg) {
+        Some(e) if keep => e.set_expires(rtnl, cfg.expires_ms),
+        Some(e) => net.fib6.del_route(rtnl, &e),
+        None if keep => {
+            let _ = net.fib6.insert(rtnl, cfg, NLM_F_CREATE);
         }
-        if pio.prefered_lft > pio.valid_lft {
-            continue;
-        }
-        if pio.onlink && pio.prefix_len > 0 {
-            if pio.valid_lft > 0 {
-                let expires_ms = if pio.valid_lft == u32::MAX {
-                    0
-                } else {
-                    now.saturating_add(u64::from(pio.valid_lft) * 1000)
-                };
-                let cfg = Fib6Config {
-                    table: RT_TABLE_MAIN,
-                    dst: pio.prefix.prefix(pio.prefix_len),
-                    dst_len: pio.prefix_len,
-                    dev: Some(Arc::clone(&dev)),
-                    metric: IP6_RT_PRIO_ADDRCONF,
-                    rtype: RouteType::Unicast,
-                    proto: RTPROT_RA,
-                    flags: rtf::UP | rtf::ADDRCONF,
-                    expires_ms,
-                    ..Fib6Config::default()
-                };
-                let _ = net.fib6.insert(&rtnl, cfg, NLM_F_CREATE | NLM_F_REPLACE);
-            } else {
-                let _ = net.fib6.delete(
-                    &rtnl,
-                    Fib6Config {
-                        table: RT_TABLE_MAIN,
-                        dst: pio.prefix.prefix(pio.prefix_len),
-                        dst_len: pio.prefix_len,
-                        dev: Some(Arc::clone(&dev)),
-                        metric: 0,
-                        proto: RTPROT_RA,
-                        ..Fib6Config::default()
-                    },
-                );
-            }
-        }
-        if pio.autoconf && pio.prefix_len == 64 && devconf::autoconf(&dev) && pio.valid_lft > 0 {
-            let mac = dev.mac();
-            if mac != [0; 6] {
-                let addr = Ipv6Addr::slaac_from_prefix(pio.prefix, mac);
-                if let Some(existing) = dev.in6_dev().find_addr(addr) {
-                    existing.set_lifetime(pio.prefered_lft, pio.valid_lft);
-                } else {
-                    let ifa = Inet6Ifaddr::new(addr, 64);
-                    ifa.set_proto(IFAPROT_KERNEL_RA);
-                    ifa.set_lifetime(pio.prefered_lft, pio.valid_lft);
-                    if let Ok(added) = inet6_insert_ifa(&rtnl, &net, &dev, ifa) {
-                        start_dad(&net, &dev, &added);
-                    }
-                }
-            }
-        }
+        None => {}
     }
 }
 
@@ -772,7 +897,7 @@ fn recv_redirect(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
     {
         let _ = nd_tbl().update(
             &n,
-            Some(ll),
+            Some(ll.mac),
             nud::STALE,
             upd::WEAK_OVERRIDE | upd::OVERRIDE,
             0,
@@ -894,5 +1019,40 @@ pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr
     } else {
         ifa.clear_flag(IFA_F_TENTATIVE);
         dad_completed(net, dev, ifa);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ra(lifetime: u16) -> Ra {
+        Ra {
+            router: Ipv6Addr::UNSPECIFIED,
+            rt_lifetime: lifetime,
+            prefixes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_device_holds_a_bounded_number_of_advertisements() {
+        let mut q = RaQueue::default();
+        // The first starts the worker, the rest wait for it
+        assert_eq!(q.push(ra(0)), Some(true));
+        for n in 1..RA_PENDING_MAX {
+            assert_eq!(q.push(ra(n as u16)), Some(false));
+        }
+        assert_eq!(q.push(ra(99)), None);
+        // The worker takes them in order, and is done once none is left
+        let taken = q.take();
+        let lifetimes = taken.iter().map(|r| usize::from(r.rt_lifetime));
+        assert!(lifetimes.eq(0..RA_PENDING_MAX));
+        assert_eq!(q.push(ra(1)), Some(false));
+        assert_eq!(q.take().len(), 1);
+        assert!(q.take().is_empty());
+        assert_eq!(q.push(ra(2)), Some(true));
+        // A worker that could not be started leaves nothing behind
+        q.clear();
+        assert_eq!(q.push(ra(3)), Some(true));
     }
 }

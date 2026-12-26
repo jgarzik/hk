@@ -1,6 +1,6 @@
 //! Loss recovery (Linux tcp_input.c: the NewReno/SACK state machine,
 //! tcp_fastretrans_alert, PRR tcp_cwnd_reduction, the undo heuristics;
-//! tcp_recovery.c; tcp_output.c tcp_xmit_retransmit_queue), I/O-free
+//! tcp_recovery.c; tcp_output.c tcp_xmit_retransmit_queue)
 //!
 //! Every sent skb carries scoreboard tags (Linux TCPCB_SACKED_ACKED,
 //! _SACKED_RETRANS, _LOST, _EVER_RETRANS) counted in packets_out,

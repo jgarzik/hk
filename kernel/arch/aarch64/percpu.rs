@@ -34,9 +34,6 @@ pub struct ArchPerCpu {
     /// Hardware id: the MPIDR affinity fields (Linux `cpu_logical_map`)
     pub mpidr: AtomicU64,
 
-    /// Kernel stack top for this CPU
-    pub kernel_stack_top: AtomicU64,
-
     /// The user FP/SIMD state bound to this CPU's registers (Linux
     /// `fpsimd_last_state.st`; null none): written and read only by this
     /// CPU with its FP context claimed or interrupts off; followed only
@@ -57,21 +54,18 @@ impl ArchPerCpu {
             self_ptr: AtomicPtr::new(core::ptr::null_mut()),
             overflow_stack: AtomicU64::new(0),
             mpidr: AtomicU64::new(0),
-            kernel_stack_top: AtomicU64::new(0),
             fpsimd_last_state: AtomicPtr::new(core::ptr::null_mut()),
             common: PerCpuCommon::uninit(),
         }
     }
 
     /// Initialize the `ArchPerCpu` structure
-    pub fn init(&self, cpu_id: u32, mpidr: u64, is_bsp: bool, kernel_stack_top: u64) {
+    pub fn init(&self, cpu_id: u32, mpidr: u64) {
         self.self_ptr.store(self.as_ptr(), Ordering::Relaxed);
         self.mpidr.store(mpidr, Ordering::Relaxed);
-        self.kernel_stack_top
-            .store(kernel_stack_top, Ordering::Relaxed);
         self.fpsimd_last_state
             .store(core::ptr::null_mut(), Ordering::Relaxed);
-        self.common.init(cpu_id, is_bsp);
+        self.common.init(cpu_id);
     }
 
     /// This CPU's address, for `TPIDR_EL1` (only ever read through as
@@ -189,17 +183,23 @@ pub fn try_current_cpu() -> Option<&'static ArchPerCpu> {
     if tpidr == 0 {
         return None;
     }
+    // The register holds the pointer `set_tpidr_el1` put there
+    // (doc/UNSAFE.md rule 7: where a register's value becomes one)
     // SAFETY: TPIDR_EL1 is 0 or this CPU's element of the static
     // PERCPU_ARRAY (`set_tpidr_el1`), only ever shared
-    unsafe { Some(&*(tpidr as *const ArchPerCpu)) }
+    unsafe {
+        Some(&*core::ptr::with_exposed_provenance::<ArchPerCpu>(
+            tpidr as usize,
+        ))
+    }
 }
 
 /// Initialize per-CPU data for the BSP (CPU 0)
 ///
 /// This must be called early in boot, before any per-CPU access.
-pub fn init_bsp(mpidr: u64, kernel_stack_top: u64) {
+pub fn init_bsp(mpidr: u64) {
     let percpu = get_percpu(0);
-    percpu.init(0, mpidr, true, kernel_stack_top);
+    percpu.init(0, mpidr);
 
     // SAFETY: CPU 0's element, and this is CPU 0
     unsafe { set_tpidr_el1(percpu.as_ptr() as u64) };
@@ -215,13 +215,13 @@ pub fn init_bsp(mpidr: u64, kernel_stack_top: u64) {
 ///
 /// Called by the AP after it has set up its stack.
 /// Returns the CPU ID assigned to this AP.
-pub fn init_ap(mpidr: u64, kernel_stack_top: u64) -> u32 {
+pub fn init_ap(mpidr: u64) -> u32 {
     // Atomically claim the next CPU ID
     let cpu_id = CPU_COUNT.fetch_add(1, Ordering::SeqCst);
     assert!((cpu_id as usize) < MAX_CPUS, "Too many CPUs");
 
     let percpu = get_percpu(cpu_id);
-    percpu.init(cpu_id, mpidr, false, kernel_stack_top);
+    percpu.init(cpu_id, mpidr);
 
     // SAFETY: the element this AP just claimed
     unsafe { set_tpidr_el1(percpu.as_ptr() as u64) };
@@ -238,9 +238,7 @@ pub fn online_cpu_count() -> u32 {
     CPU_COUNT.load(Ordering::Acquire)
 }
 
-// ============================================================================
 // Preemption & IRQ depth control
-// ============================================================================
 
 /// Add `v` (wrapping) to this CPU's counter `c` with a plain load and
 /// store (Linux arm64 `__preempt_count_add`: READ_ONCE, WRITE_ONCE): only
@@ -289,9 +287,7 @@ pub fn irq_regs_exit(old: bool) {
     }
 }
 
-// ============================================================================
 // PerCpuOps trait implementation
-// ============================================================================
 
 impl PerCpuOps for Aarch64Arch {
     #[inline]

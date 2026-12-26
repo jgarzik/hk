@@ -86,9 +86,7 @@ pub fn cgroup_from_inode(inode: &Inode) -> Result<Arc<Cgroup>, KernelError> {
         .ok_or(KernelError::NotFound)
 }
 
-// ============================================================================
 // Core Control Files & Controller Files (kernfs Attrs)
-// ============================================================================
 
 /// Built-in cgroup2 control file types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +174,12 @@ impl Attr for ControlAttr {
         handle_control_file_write(&mut hier, &cg, self.file_type, data)?;
         Ok(data.len())
     }
+
+    /// Linux cgroup_kf_ops: a cgroup file takes a write of up to a page
+    /// whole, a longer one not at all
+    fn atomic_write_len(&self) -> usize {
+        kernfs::ATTR_MAX
+    }
 }
 
 /// `kernfs::Attr` implementation for controller-specific files (`pids.*`,
@@ -211,6 +215,12 @@ impl Attr for SubsysAttr {
             .ok_or(KernelError::NoDevice)?;
         handle_subsys_file_write(&cg, self.controller, self.file_name, data)?;
         Ok(data.len())
+    }
+
+    /// Linux cgroup_kf_ops: a cgroup file takes a write of up to a page
+    /// whole, a longer one not at all
+    fn atomic_write_len(&self) -> usize {
+        kernfs::ATTR_MAX
     }
 }
 
@@ -252,9 +262,7 @@ pub(crate) fn populate_subsys_files(
     cg: &Arc<Cgroup>,
     controller: ControllerType,
 ) -> Result<(), KernelError> {
-    let Some(ops) = CGROUP_ROOT.get_controller(controller) else {
-        return Ok(());
-    };
+    let ops = CGROUP_ROOT.get_controller(controller);
     let dir = cg.kn();
     let (uid, gid) = dir.ugid();
     let files = ops.control_files();
@@ -285,18 +293,30 @@ pub(crate) fn populate_subsys_files(
 /// Remove the kernfs files for `controller` from `cg.kn()` (Linux
 /// `cgroup_addrm_files(..., is_add = false)`).
 pub(crate) fn clear_subsys_files(cg: &Cgroup, controller: ControllerType) {
-    let Some(ops) = CGROUP_ROOT.get_controller(controller) else {
-        return;
-    };
+    let ops = CGROUP_ROOT.get_controller(controller);
     let dir = cg.kn();
     for cf in ops.control_files() {
         dir.remove_child(cf.name.as_bytes());
     }
 }
 
-// ============================================================================
 // Content Generation & Write Handlers
-// ============================================================================
+
+/// `nrs` in decimal, one per line (cgroup.procs); ENOMEM
+fn nr_lines<T: core::fmt::Display>(
+    nrs: impl ExactSizeIterator<Item = T>,
+) -> Result<Vec<u8>, KernelError> {
+    use core::fmt::Write;
+    // A 64-bit number's twenty digits and the newline at most: room
+    // for every line first, so the writes below allocate nothing
+    let mut text = Vec::new();
+    crate::util::kmem::try_reserve(&mut text, nrs.len().saturating_mul(21))?;
+    let mut out = crate::util::textbuf::TextBuf(text);
+    for nr in nrs {
+        let _ = writeln!(out, "{nr}");
+    }
+    Ok(out.0)
+}
 
 /// Generate content for a built-in control file
 fn generate_control_file_content(
@@ -305,15 +325,18 @@ fn generate_control_file_content(
 ) -> Result<Vec<u8>, KernelError> {
     match file_type {
         CgroupControlFileType::Procs => {
-            // Each member process once, by its tgid (Linux cgroup.procs)
-            let mut tgids = cgroup.task_tgids();
-            tgids.sort_unstable();
-            tgids.dedup();
-            let mut content = String::new();
-            for pid in tgids {
-                content.push_str(&format!("{}\n", pid));
-            }
-            Ok(content.into_bytes())
+            // Each member process once (its threads share a tgid), as
+            // the reader's pid namespace numbers it: 0 for one it does
+            // not number, which is still listed (Linux
+            // cgroup_procs_show: task_pid_vnr)
+            let ns = crate::task::pid::current_pid_ns();
+            let mut procs = cgroup.collect_tasks(|t| {
+                let g = crate::sync::rcu::read_lock();
+                Some((t.pid, t.tgid_nr_ns(ns, &g)))
+            })?;
+            procs.sort_unstable();
+            procs.dedup_by_key(|p| p.0);
+            nr_lines(procs.iter().map(|p| p.1))
         }
         CgroupControlFileType::Controllers => {
             let mut content = String::new();
@@ -451,9 +474,7 @@ fn handle_subtree_control_write(
             if added & bit == 0 {
                 continue;
             }
-            let Some(ops) = CGROUP_ROOT.get_controller(ctrl) else {
-                continue;
-            };
+            let ops = CGROUP_ROOT.get_controller(ctrl);
             let parent_css = cgroup.css(ctrl);
             for child in &children {
                 if child.css(ctrl).is_some() {
@@ -466,9 +487,7 @@ fn handle_subtree_control_write(
                 }
                 {
                     let _tg = CGROUP_THREADGROUP_RWSEM.write();
-                    for tid in child.task_tids() {
-                        ops.attach(&css, tid);
-                    }
+                    child.for_each_task(|t| ops.attach(&css, t.tid()));
                     child.set_css(hier, ctrl, css.clone());
                 }
                 created.push(CreatedCss {
@@ -493,9 +512,7 @@ fn handle_subtree_control_write(
             clear_subsys_files(&child, ctrl);
             {
                 let _tg = CGROUP_THREADGROUP_RWSEM.write();
-                for tid in child.task_tids() {
-                    ops.detach(&css, tid);
-                }
+                child.for_each_task(|t| ops.detach(&css, t.tid()));
                 child.remove_css(hier, ctrl);
             }
             ops.css_free(&css);
@@ -510,17 +527,13 @@ fn handle_subtree_control_write(
         if removed & bit == 0 {
             continue;
         }
-        let Some(ops) = CGROUP_ROOT.get_controller(ctrl) else {
-            continue;
-        };
+        let ops = CGROUP_ROOT.get_controller(ctrl);
         for child in &children {
             if let Some(css) = child.css(ctrl) {
                 clear_subsys_files(child, ctrl);
                 {
                     let _tg = CGROUP_THREADGROUP_RWSEM.write();
-                    for tid in child.task_tids() {
-                        ops.detach(&css, tid);
-                    }
+                    child.for_each_task(|t| ops.detach(&css, t.tid()));
                     child.remove_css(hier, ctrl);
                 }
                 ops.css_free(&css);
@@ -540,13 +553,11 @@ fn generate_subsys_file_content(
 ) -> Result<Vec<u8>, KernelError> {
     let css = cgroup.css(controller).ok_or(KernelError::NotFound)?;
 
-    if let Some(ops) = CGROUP_ROOT.get_controller(controller) {
-        for cf in ops.control_files() {
-            if cf.name == file_name
-                && let Some(read_fn) = cf.read
-            {
-                return read_fn(&css);
-            }
+    for cf in CGROUP_ROOT.get_controller(controller).control_files() {
+        if cf.name == file_name
+            && let Some(read_fn) = cf.read
+        {
+            return read_fn(&css);
         }
     }
 
@@ -562,22 +573,18 @@ fn handle_subsys_file_write(
 ) -> Result<(), KernelError> {
     let css = cgroup.css(controller).ok_or(KernelError::NotFound)?;
 
-    if let Some(ops) = CGROUP_ROOT.get_controller(controller) {
-        for cf in ops.control_files() {
-            if cf.name == file_name
-                && let Some(write_fn) = cf.write
-            {
-                return write_fn(&css, data);
-            }
+    for cf in CGROUP_ROOT.get_controller(controller).control_files() {
+        if cf.name == file_name
+            && let Some(write_fn) = cf.write
+        {
+            return write_fn(&css, data);
         }
     }
 
     Err(KernelError::OperationNotSupported)
 }
 
-// ============================================================================
 // kernfs SyscallOps (mkdir / rmdir / options)
-// ============================================================================
 
 /// Cgroup2 `kernfs_syscall_ops` (Linux `cgroup_kf_syscall_ops`)
 pub(crate) struct CgroupSyscallOps;
@@ -607,9 +614,7 @@ impl SyscallOps for CgroupSyscallOps {
 /// Static cgroup2 `kernfs_syscall_ops`
 pub(crate) static CGROUP_SYSCALL_OPS: CgroupSyscallOps = CgroupSyscallOps;
 
-// ============================================================================
 // Mount Options & Superblock Operations
-// ============================================================================
 
 /// Parse comma-separated cgroup2 mount options (Linux `cgroup2_parse_param`).
 /// Returns `(set_bits, clear_bits)`.
@@ -732,7 +737,9 @@ pub static CGROUPFS_TYPE: FileSystemType = FileSystemType::new_static(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cgroup::{cgroup_init, cgroup_init_early, cgroup_mkdir, cgroup_rmdir};
+    use crate::cgroup::{
+        CGROUP_MUTEX, cgroup_destroy_kn, cgroup_init, cgroup_init_early, cgroup_mkdir_mode,
+    };
     use crate::fs::dentry::LookupBits;
     use crate::fs::file::{DirContext, DirEntry, File, RwFlags, flags as fflags};
     use crate::fs::inode::{FileType, InodeMode};
@@ -747,6 +754,27 @@ mod tests {
     fn ensure_cgroup_init() {
         cgroup_init_early();
         cgroup_init();
+    }
+
+    /// A child cgroup with the default mode 0755
+    fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, KernelError> {
+        cgroup_mkdir_mode(parent, name, 0o755)
+    }
+
+    /// Remove a child cgroup by name, with no kernfs active reference
+    /// held on its directory
+    fn cgroup_rmdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<(), KernelError> {
+        let child_kn = {
+            let _hier = CGROUP_MUTEX.lock();
+            parent.lookup_child(name).ok_or(KernelError::NotFound)?.kn()
+        };
+        cgroup_destroy_kn(&child_kn, false)
+    }
+
+    /// A populated count change as `add_task` / `remove_task` make it
+    fn bump_populated(cg: &Cgroup, inc: bool) {
+        let (ns, mask, ov) = cg.update_populated_counts(inc);
+        cg.flush_populated_notify(ns, mask, ov);
     }
 
     fn mount_test_sb() -> crate::fs::superblock::SbActive {
@@ -781,11 +809,10 @@ mod tests {
             .expect("write_iter")
     }
 
-    /// Bug 1: Poll on `cgroup.events` receives `POLLPRI | POLLERR` via
+    /// Poll on `cgroup.events` receives `POLLPRI | POLLERR` via
     /// `kernfs_notify` whenever `populated` (0↔1) or `frozen` (0↔1) changes,
     /// and clears the notification once the file is re-read from offset 0.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn cgroup_events_poll_notifies_on_populated_and_frozen() {
         let sb = mount_test_sb();
         let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
@@ -806,7 +833,7 @@ mod tests {
         assert_eq!(read_chunk(&f, 64), b"populated 0\nfrozen 0\n");
 
         // Populated 0 -> 1 fires kernfs_notify.
-        cg.test_bump_populated(true);
+        bump_populated(&cg, true);
         let mask = f.f_op.poll(&f, None);
         assert_eq!(mask & (POLLPRI | POLLERR), POLLPRI | POLLERR);
 
@@ -834,7 +861,7 @@ mod tests {
         f.f_op.llseek(&f, 0, 0).expect("llseek 0");
         assert_eq!(read_chunk(&f, 64), b"populated 1\nfrozen 0\n");
 
-        cg.test_bump_populated(false);
+        bump_populated(&cg, false);
         assert_eq!(
             f.f_op.poll(&f, None) & (POLLPRI | POLLERR),
             POLLPRI | POLLERR
@@ -848,11 +875,10 @@ mod tests {
         cgroup_rmdir(&root_cg, b"ut_cg_poll").expect("rmdir");
     }
 
-    /// Bug 2: `readdir` and `stat`/`lookup` report identical, unique, stable
+    /// `readdir` and `stat`/`lookup` report identical, unique, stable
     /// inode numbers for every directory, core file, and controller file
     /// (including multiple files from the same controller such as `pids.*`).
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn readdir_and_stat_share_unique_stable_ino() {
         let sb = mount_test_sb();
         let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
@@ -931,11 +957,10 @@ mod tests {
         cgroup_rmdir(&root_cg, b"ut_cg_ino").expect("rmdir ut_cg_ino");
     }
 
-    /// Bug 3: Chunked reads from one open `File` slice a per-open buffered
+    /// Chunked reads from one open `File` slice a per-open buffered
     /// snapshot (`OpenAttr.buf`) and never mix two versions even if the cgroup
     /// state changes between read calls.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn chunked_read_uses_per_open_snapshot() {
         let sb = mount_test_sb();
         let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
@@ -954,7 +979,7 @@ mod tests {
         assert_eq!(c1, b"populated ");
 
         // Mutate BOTH populated and frozen before the second chunk!
-        cg.test_bump_populated(true);
+        bump_populated(&cg, true);
         cg.set_frozen(true);
 
         // Continuing read must still finish the original snapshot ("0\nfrozen 0\n"),
@@ -969,7 +994,7 @@ mod tests {
         f.f_op.llseek(&f, 0, 0).expect("llseek 0");
         assert_eq!(read_chunk(&f, 64), b"populated 1\nfrozen 1\n");
 
-        cg.test_bump_populated(false);
+        bump_populated(&cg, false);
         cg.set_frozen(false);
         drop(f);
         drop(ev_dentry);
@@ -980,7 +1005,6 @@ mod tests {
     /// `kernfs_syscall_ops` (`mkdir`/`rmdir`), `kernfs_node_dentry` for nested
     /// sub-node mount roots sharing ONE `SuperBlock`, and `EPERM` on sysfs.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn kernfs_mkdir_rmdir_and_node_dentry_mount_root() {
         let sb = mount_test_sb();
         let root_d = sb.get_root().expect("sb root");
@@ -1067,7 +1091,6 @@ mod tests {
     /// Writing `+pids` / `-pids` to `cgroup.subtree_control` dynamically adds
     /// and removes `pids.*` `KNode` files on existing child cgroups.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn subtree_control_dynamically_adds_and_removes_child_files() {
         let sb = mount_test_sb();
         let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
@@ -1129,12 +1152,11 @@ mod tests {
         ));
     }
 
-    /// Finding #9: A cgroup created by a non-root `fsuid`/`fsgid` must own its
+    /// A cgroup created by a non-root `fsuid`/`fsgid` must own its
     /// directory and control files (core + controller files), and controller
     /// files added later via `cgroup.subtree_control` must inherit the target
     /// cgroup directory's owner UID/GID.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn cgroup_mkdir_and_subtree_control_set_ugid_from_creator() {
         use crate::task::current::set_test_current;
         use crate::task::{Cred, Gid, Task, TaskAlloc, TaskInit, TaskInner, TaskKind, Uid};

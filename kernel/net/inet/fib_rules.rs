@@ -1,6 +1,6 @@
 //! IPv4 routing rules (Linux net/ipv4/fib_rules.c)
 //!
-//! The family's part of the rule engine (`net::fib_rules`): source and
+//! The family's part of the rule engine (`net::core::fib_rules`): source and
 //! destination prefixes, TOS / DSCP, the IP protocol and ports, and the
 //! action of a rule: a table lookup (`fib4_rule_action`) whose result a
 //! rule may suppress by prefix length or device group. Every namespace

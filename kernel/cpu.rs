@@ -87,11 +87,23 @@ impl<T> PerCpu<T> {
         Self(core::cell::UnsafeCell::new(init))
     }
 
+    /// Where the copy `off` bytes from the template is. A CPU's area is
+    /// another allocation than the template section, so no pointer
+    /// offset reaches it: the address is computed as an integer and
+    /// made a pointer again, which also keeps the compiler from tying
+    /// the access to the template (Linux RELOC_HIDE in per_cpu_ptr).
+    /// The areas' addresses are exposed where they are made
+    /// (`setup_boot_area`, `setup_areas`)
+    #[inline]
+    fn at(&self, off: usize) -> *const T {
+        core::ptr::with_exposed_provenance(self.0.get().addr().wrapping_add(off))
+    }
+
     /// CPU `cpu`'s copy, which must exist (`cpu` < the areas made)
     #[inline]
     fn slot(&self, cpu: u32) -> &T {
         let off = area_offset(cpu).expect("percpu: no area for this CPU");
-        let p = (self.0.get() as usize).wrapping_add(off) as *const T;
+        let p = self.at(off);
         // SAFETY: the area of `cpu` holds a copy of the whole template
         // section at `off` from it, made from the pristine image before
         // the CPU or anyone else used it, and never freed; `T`'s copy
@@ -107,7 +119,7 @@ impl<T> PerCpu<T> {
     pub fn this(&self) -> &T {
         let off = OFFSETS[this_id() as usize].load(Ordering::Relaxed);
         debug_assert_ne!(off, 0, "percpu: this() called before setup_boot_area()");
-        let p = (self.0.get() as usize).wrapping_add(off) as *const T;
+        let p = self.at(off);
         // SAFETY: as `slot`: the calling CPU runs, so its area was made
         // (and published to it) before it started
         unsafe { &*p }
@@ -139,7 +151,7 @@ impl<T> PerCpu<T> {
     pub unsafe fn get_unpublished(&self, cpu: u32) -> &T {
         let off = OFFSETS[cpu as usize].load(Ordering::Relaxed);
         debug_assert!(cpu > 0 && off != 0, "percpu: no unpublished area");
-        let p = (self.0.get() as usize).wrapping_add(off) as *const T;
+        let p = self.at(off);
         // SAFETY: as `slot`: the area exists (the caller's contract)
         unsafe { &*p }
     }
@@ -185,11 +197,10 @@ unsafe extern "C" {
 /// The template section's address and length
 #[cfg(not(test))]
 fn template() -> (usize, usize) {
-    // Linker symbols: only their addresses are taken
-    let (s, e) = (
-        core::ptr::addr_of!(__per_cpu_start) as usize,
-        core::ptr::addr_of!(__per_cpu_end) as usize,
-    );
+    // Linker symbols: only their addresses are taken (the start's is
+    // exposed: the areas are copied from it)
+    let s = (&raw const __per_cpu_start).expose_provenance();
+    let e = (&raw const __per_cpu_end).addr();
     (s, e - s)
 }
 
@@ -223,10 +234,16 @@ fn area_offset(cpu: u32) -> Option<usize> {
 pub unsafe fn setup_boot_area() {
     let (start, len) = template();
     // A linker symbol: only its address is taken
-    let area0 = core::ptr::addr_of!(__per_cpu_area0) as usize;
+    let area0 = (&raw const __per_cpu_area0).expose_provenance();
     // SAFETY: the linker reserves `len` bytes at `__per_cpu_area0` in
     // .bss for this, apart from the template; nothing uses either yet
-    unsafe { core::ptr::copy_nonoverlapping(start as *const u8, area0 as *mut u8, len) };
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            core::ptr::with_exposed_provenance::<u8>(start),
+            core::ptr::with_exposed_provenance_mut::<u8>(area0),
+            len,
+        )
+    };
     OFFSETS[0].store(area0.wrapping_sub(start), Ordering::Relaxed);
 }
 
@@ -256,8 +273,10 @@ pub fn setup_areas(n: u32) {
         assert!(!p.is_null(), "percpu: no memory for CPU {cpu}'s area");
         // SAFETY: a fresh allocation of `len` bytes; the template is
         // pristine (the boot CPU uses its own area)
-        unsafe { core::ptr::copy_nonoverlapping(start as *const u8, p, len) };
-        OFFSETS[cpu as usize].store((p as usize).wrapping_sub(start), Ordering::Relaxed);
+        unsafe {
+            core::ptr::copy_nonoverlapping(core::ptr::with_exposed_provenance::<u8>(start), p, len)
+        };
+        OFFSETS[cpu as usize].store(p.expose_provenance().wrapping_sub(start), Ordering::Relaxed);
         // SAFETY: its area was just made, not yet published
         unsafe { prepare_cpu(cpu) };
     }

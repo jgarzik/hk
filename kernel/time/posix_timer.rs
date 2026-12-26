@@ -256,14 +256,9 @@ impl PosixTimer {
         unsafe { Pin::new_unchecked(&self.timer) }
     }
 
-    /// Arm the timer
-    ///
-    /// # Arguments
-    /// * `new_value` - New timer specification
-    /// * `flags` - TIMER_ABSTIME for absolute time
-    ///
-    /// # Returns
-    /// Previous timer value, or `EINVAL` if the timer was deleted concurrently.
+    /// Arm the timer (`flags`: TIMER_ABSTIME for an absolute time).
+    /// Returns the previous value, or EINVAL if the timer was deleted
+    /// concurrently.
     pub fn settime(&self, new_value: &ITimerSpec, flags: i32) -> Result<ITimerSpec, KernelError> {
         if let Some(c) = self.cpu {
             return self.cpu_settime(c, new_value, flags);
@@ -918,7 +913,7 @@ impl PosixTimerRegistry {
 
     /// All its timers taken out (the tree freed after the lock)
     fn take(&mut self) -> RbTree<TimerT, Option<Arc<PosixTimer>>> {
-        core::mem::replace(&mut self.timers, RbTree::new())
+        core::mem::take(&mut self.timers)
     }
 }
 
@@ -968,9 +963,7 @@ pub fn drop_timers(sig: &mut crate::signal::SignalStruct) {
     }
 }
 
-// =============================================================================
 // Per-process POSIX timer storage (Linux signal->posix_timers)
-// =============================================================================
 
 /// The timers of task `t`'s thread group (its SignalStruct's)
 fn with_timers<R>(t: &Task, f: impl FnOnce(&mut PosixTimerRegistry) -> R) -> Option<R> {
@@ -1213,9 +1206,7 @@ pub fn exec_timers(sig: &crate::signal::SignalStruct) {
     delete_all(timers);
 }
 
-// =============================================================================
 // Syscall implementations
-// =============================================================================
 
 use crate::task::current::current;
 use crate::uaccess::UserPtr;
@@ -1290,9 +1281,7 @@ pub fn sys_timer_delete(timerid: TimerT) -> KernelResult<()> {
     delete_posix_timer(&current(), timerid)
 }
 
-// =============================================================================
 // Interval timers: setitimer/getitimer/alarm (Linux kernel/time/itimer.c)
-// =============================================================================
 //
 // The itimers live in the SignalStruct, made with it (Linux
 // signal->real_timer and signal->it[2]): getitimer, setitimer and alarm

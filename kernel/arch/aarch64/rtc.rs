@@ -33,7 +33,12 @@ static EARLY_RTC: IoMem = {
     const { assert!(PL031_BASE != 0) };
     // SAFETY: `PL031_BASE` is non-zero (asserted above) and maps the PL031
     // 4 KiB MMIO block in the early page tables.
-    unsafe { IoMem::new(NonNull::new_unchecked(PL031_BASE as *mut u8), PL031_LEN) }
+    unsafe {
+        IoMem::new(
+            NonNull::new_unchecked(crate::util::addr::fixed(PL031_BASE)),
+            PL031_LEN,
+        )
+    }
 };
 
 /// Read the current time from the PL031 RTC (early boot)

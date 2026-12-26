@@ -89,16 +89,11 @@ impl ClockId {
     }
 }
 
-/// Placeholder function for uninitialized TSC reader
+/// The cycle reader before `TimeKeeper::init` installs the clock's
 fn null_read_tsc() -> u64 {
     0
 }
 
-// ============================================================================
-// NTP state for adjtimex syscall
-// ============================================================================
-
-/// NTP-related status flags (from Linux)
 /// Clock ticks per second of the user ABI (Linux USER_HZ): times(),
 /// /proc stat fields, netlink and /proc/net ages are in these units
 pub const USER_HZ: u64 = 100;
@@ -119,6 +114,9 @@ pub fn ticks_to_clock_t(ticks: u64) -> u64 {
     ms_to_clock_t(ticks * crate::task::sched::TICK_MS)
 }
 
+// NTP state for adjtimex
+
+/// NTP status flags (Linux STA_*, uapi/linux/timex.h)
 pub const STA_PLL: i32 = 0x0001;
 pub const STA_PPSFREQ: i32 = 0x0002;
 pub const STA_PPSTIME: i32 = 0x0004;
@@ -144,8 +142,8 @@ pub struct Ntp {
     pub constant: i64,
     /// Tick value (usec per tick, nominally 10000 for 100Hz)
     pub tick: i64,
-    /// Frequency offset, ns/s << 32 (Linux time_freq; reported, not yet
-    /// applied to the clock)
+    /// Frequency offset, ns/s << 32 (Linux time_freq; reported, not
+    /// applied to the clock: BUGS.md)
     pub freq: i64,
     /// The monotonic second `maxerror` was last aged to
     aged: u64,
@@ -188,9 +186,9 @@ impl Ntp {
     }
 }
 
-/// Boot-once immutable clock configuration published via `spin::Once`
-/// (replaces 4 separate set-once atomics: `mult`, `shift`, `tsc_freq_hz`,
-/// `initialized` + `read_cycles_fn`).
+/// The clock's conversion factors and cycle reader: set once at boot
+/// (`TimeKeeper::init`, a `spin::Once`), so a reader gets all of them
+/// or none
 #[derive(Clone, Copy)]
 struct ClockConfig {
     mult: u64,
@@ -261,12 +259,8 @@ impl TimeKeeper {
         self.config.get().map_or(0, |c| c.tsc_freq_hz)
     }
 
-    /// Initialize the timekeeper with RTC time and TSC frequency
-    ///
-    /// # Arguments
-    /// * `rtc_time_secs` - Wall-clock time from RTC (seconds since Unix epoch)
-    /// * `tsc_freq_hz` - TSC frequency in Hz (from calibration)
-    /// * `read_tsc` - Function to read the current TSC value
+    /// Start the clock: wall time `rtc_time_secs` (seconds since the Unix
+    /// epoch, from the RTC), counted by `read_tsc` cycles at `tsc_freq_hz`
     pub fn init(&self, rtc_time_secs: i64, tsc_freq_hz: u64, read_tsc: fn() -> u64) {
         // Calculate mult/shift for cycles->ns conversion
         // We want: ns = cycles * 1_000_000_000 / freq
@@ -382,17 +376,10 @@ impl TimeKeeper {
         self.read(ClockId::Realtime, self.get_read_cycles())
     }
 
-    /// Set the realtime clock to a new value
-    ///
-    /// This updates the realtime offset so that CLOCK_REALTIME returns the
-    /// specified time. CLOCK_MONOTONIC is unaffected.
-    ///
-    /// # Arguments
-    /// * `new_time` - The new wall-clock time to set
-    ///
-    /// # Returns
-    /// `true` if successful, `false` if the timekeeper is not initialized
-    /// or the time is out of range (Linux timespec64_valid_settod)
+    /// Set the wall clock: CLOCK_REALTIME reads `new_time` from now on,
+    /// CLOCK_MONOTONIC is unaffected. False if the timekeeper is not
+    /// initialized or the time is out of range (Linux
+    /// timespec64_valid_settod).
     pub fn set_realtime(&self, new_time: Timespec) -> bool {
         if !self.is_initialized() || !settod_valid(&new_time) {
             return false;

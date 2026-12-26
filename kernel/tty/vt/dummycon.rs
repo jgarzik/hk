@@ -18,10 +18,6 @@ pub struct DummyCon;
 pub static DUMMY_CON: DummyCon = DummyCon;
 
 impl Consw for DummyCon {
-    fn name(&self) -> &'static str {
-        "dummy device"
-    }
-
     fn con_init(&self, vc: &mut VcState, init: bool) {
         vc.can_do_color = true;
         if init {

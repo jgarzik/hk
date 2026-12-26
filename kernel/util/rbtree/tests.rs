@@ -4,6 +4,11 @@ use alloc::rc::Rc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+/// The node is on a tree (Linux !RB_EMPTY_NODE)
+fn linked(n: &RbNode) -> bool {
+    n.linked.load(Relaxed)
+}
+
 fn node<K, V>(k: K, v: V) -> RbTreeNode<K, V> {
     RbTreeNodeReservation::new().unwrap().into_node(k, v)
 }
@@ -118,6 +123,11 @@ fn random_against_btreemap() {
                 assert_eq!(a, b);
                 let p = t.before(&k).map(|(k, v)| (*k, *v));
                 assert_eq!(p, m.range(..k).next_back().map(|(k, v)| (*k, *v)));
+                let f = t.floor(&k).map(|(k, v)| (*k, *v));
+                assert_eq!(f, m.range(..=k).next_back().map(|(k, v)| (*k, *v)));
+                let a: Vec<_> = t.rev_before(&k).map(|(k, v)| (*k, *v)).collect();
+                let b: Vec<_> = m.range(..k).rev().map(|(k, v)| (*k, *v)).collect();
+                assert_eq!(a, b);
             }
         }
         let keys = check(&t);
@@ -150,6 +160,7 @@ fn ascending_and_descending() {
 fn empty_iter_last() {
     let mut t: RbTree<u32, u32> = RbTree::new();
     assert!(t.iter().next().is_none() && t.last().is_none());
+    assert!(t.is_empty() && t.floor(&3).is_none() && t.rev_before(&3).next().is_none());
     t.insert(node(3, 30));
     assert_eq!(t.last(), Some((&3, &30)));
     assert_eq!(
@@ -205,7 +216,7 @@ fn drop_frees_all() {
             out.extend(t.insert(node(k, live.clone())));
         }
     }
-    assert!(!t.is_empty());
+    assert!(t.len() > 0);
     assert_eq!(Rc::strong_count(&live), 1 + t.len() + out.len());
     drop(t);
     drop(out);
@@ -285,28 +296,28 @@ fn floor_op<P: ListPtr<Target = It>>(
     let Some(a) = at else {
         // The ghost: next is the first, prev the last
         assert_eq!(c.peek_next().map(kid), r.first().copied());
-        assert_eq!(c.peek_prev().map(kid), r.last().copied());
         assert!(c.remove_current().is_none());
+        c.move_prev();
+        assert_eq!(c.current().map(kid), r.last().copied());
         return;
     };
     match rng.below(4) {
         0 => {
             let old = c.remove_current().expect("at an item");
             assert_eq!(kid(&old), r.remove(a));
-            assert!(!old.node.is_linked());
+            assert!(!linked(&old.node));
             assert_eq!(c.current().map(kid), r.get(a).copied());
         }
         1 => {
             *id += 1;
             let old = c.replace_current(mk(it(r[a].0, *id, live)));
             assert_eq!(kid(&old), r[a]);
-            assert!(!old.node.is_linked());
+            assert!(!linked(&old.node));
             r[a].1 = *id;
             assert_eq!(c.current().map(kid), Some(r[a]));
         }
         2 => {
             let prev = a.checked_sub(1).map(|b| r[b]);
-            assert_eq!(c.peek_prev().map(kid), prev);
             c.move_prev();
             assert_eq!(c.current().map(kid), prev);
         }
@@ -409,15 +420,17 @@ fn intrusive_arc_shared() {
         .map(|k| Arc::new(it(k, k.into(), &live)))
         .collect();
     for i in &items {
-        assert!(!i.node.is_linked());
+        assert!(!linked(&i.node));
         t.insert_by(i.clone(), less);
-        assert!(i.node.is_linked());
+        assert!(linked(&i.node));
     }
     check_rb(&t);
     for i in items.iter().step_by(2) {
-        // SAFETY: on this tree
-        let p = unsafe { t.remove(i) };
-        assert!(Arc::ptr_eq(&p, i) && !i.node.is_linked());
+        let p = t
+            .cursor_floor_mut(|x| x.key <= i.key)
+            .remove_current()
+            .expect("on this tree");
+        assert!(Arc::ptr_eq(&p, i) && !linked(&i.node));
     }
     assert!(check_rb(&t).iter().all(|x| x.0 % 2 == 1));
     drop(t);
@@ -425,7 +438,7 @@ fn intrusive_arc_shared() {
     assert!(
         items
             .iter()
-            .all(|i| !i.node.is_linked() && Arc::strong_count(i) == 1)
+            .all(|i| !linked(&i.node) && Arc::strong_count(i) == 1)
     );
     let mut t2: RbRoot<ItA, Arc<It>> = RbRoot::default();
     for i in &items {
@@ -451,7 +464,7 @@ fn intrusive_with_current_mut() {
     let out = c
         .with_current_mut(|i| core::mem::replace(i, it(8, 888, &live)))
         .expect("at 8");
-    assert!(out.node.is_linked() && out.key == 8);
+    assert!(linked(&out.node) && out.key == 8);
     drop(out);
     let v = check_rb(&t);
     assert_eq!(v[7], (8, 800));

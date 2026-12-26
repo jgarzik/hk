@@ -24,9 +24,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi::*;
 use super::{DropCtx, copy_str_out, device_arc_borrow, errno_to_err, set_err, str_from_raw};
 
-// ============================================================================
-// 4. Opaque SkBuff, Network Device, and NAPI C-ABI
-// ============================================================================
+// Opaque SkBuff, Network Device, and NAPI C-ABI
 
 /// Allocate an `SkBuff` with `headroom` and `data_len` bytes of tailroom.
 /// Returns null on OOM.
@@ -192,7 +190,8 @@ pub unsafe extern "C" fn hk_skb_dma_map(
         };
         let (Some(addr), true) = (a, n < max) else {
             if let Some(a) = a {
-                dma::dma_unmap_single_raw(a, p.len(), DmaDirection::ToDevice);
+                // SAFETY: the mapping just made, which no device was given
+                unsafe { dma::dma_unmap_single_raw(a, p.len(), DmaDirection::ToDevice) };
             }
             // SAFETY: the first `n` entries were written below
             unsafe { hk_skb_dma_unmap(out, n) };
@@ -221,7 +220,9 @@ pub unsafe extern "C" fn hk_skb_dma_unmap(segs: *const HkDmaSeg, n: usize) {
     for i in 0..n {
         // SAFETY: caller contract.
         let s = unsafe { segs.add(i).read() };
-        dma::dma_unmap_single_raw(s.addr, s.len as usize, DmaDirection::ToDevice);
+        // SAFETY: a mapping `hk_skb_dma_map` made, the device done with
+        // it (caller contract)
+        unsafe { dma::dma_unmap_single_raw(s.addr, s.len as usize, DmaDirection::ToDevice) };
     }
 }
 export_symbol!(hk_skb_dma_unmap);
@@ -262,8 +263,6 @@ export_symbol!(hk_netif_receive_skb);
 
 struct ModNetDevOps {
     ops: HkNetDevOps,
-    #[expect(dead_code, reason = "returned by NetDeviceOps::mac_address")]
-    mac: [u8; 6],
 }
 
 // SAFETY: module warrants netdev ops context is Send + Sync.
@@ -294,10 +293,6 @@ impl NetDeviceOps for ModNetDevOps {
         } else {
             Err(errno_to_err(rc))
         }
-    }
-
-    fn mac_address(&self) -> [u8; 6] {
-        self.mac
     }
 
     fn features(&self) -> u64 {
@@ -503,7 +498,8 @@ pub unsafe extern "C" fn hk_netdev_register(
     err_out: *mut i32,
 ) -> *mut HkNetDev {
     if ops.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
@@ -513,14 +509,16 @@ pub unsafe extern "C" fn hk_netdev_register(
         drop_fn: ops_val.drop_ctx,
     };
     if mac.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
     let tmpl = match unsafe { str_from_raw(template, template_len) } {
         Ok(s) => s,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -528,13 +526,11 @@ pub unsafe extern "C" fn hk_netdev_register(
     // SAFETY: caller contract (`mac` points to 6 readable bytes).
     unsafe { core::ptr::copy_nonoverlapping(mac, mac_arr.as_mut_ptr(), 6) };
     ctx_guard.disarm();
-    let mod_ops = match try_arc(ModNetDevOps {
-        ops: ops_val,
-        mac: mac_arr,
-    }) {
+    let mod_ops = match try_arc(ModNetDevOps { ops: ops_val }) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -558,14 +554,16 @@ pub unsafe extern "C" fn hk_netdev_register(
             // while holding global RTNL.
             drop(rtnl);
             drop(dev);
-            set_err(err_out, errno_to_err(rc));
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, errno_to_err(rc)) };
             return core::ptr::null_mut();
         }
     }
     if let Err(e) = NetDevice::init_restart(&dev) {
         drop(rtnl);
         drop(dev);
-        set_err(err_out, e);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, e) };
         return core::ptr::null_mut();
     }
     let out = Arc::clone(&dev);
@@ -851,7 +849,8 @@ pub unsafe extern "C" fn hk_napi_create(
     }) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -864,7 +863,8 @@ pub unsafe extern "C" fn hk_napi_create(
     }) {
         Ok(b) => Box::into_raw(b).cast::<HkNapi>(),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }

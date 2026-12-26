@@ -255,12 +255,6 @@ pub struct MmapReq {
     pub len: u64,
     /// `true` for `MAP_SHARED` / `MAP_SHARED_VALIDATE`, `false` for `MAP_PRIVATE`
     pub shared: bool,
-    /// Requested page protections
-    #[expect(
-        dead_code,
-        reason = "part of MmapReq for FileOps::mmap implementations"
-    )]
-    pub prot: crate::mm::vma::Prot,
 }
 
 /// Source of driver-owned RAM frames inserted into a VMA at `mmap` time
@@ -331,16 +325,6 @@ impl MmapSpec {
     /// Attach a `VmHold` (`vm_ops` open/close accounting) to this spec.
     pub fn with_hold(mut self, hold: crate::mm::vma::VmHold) -> Self {
         self.hold = Some(hold);
-        self
-    }
-
-    /// Add extra `VmFlags` to this spec.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "builder for FileOps::mmap VMA flag overrides")
-    )]
-    pub fn with_flags(mut self, flags: crate::mm::vma::VmFlags) -> Self {
-        self.vm_flags |= flags;
         self
     }
 }
@@ -1166,16 +1150,19 @@ impl File {
         self.f_op.llseek(self, offset, whence)
     }
 
-    /// Read directory entries
+    /// Read directory entries; the caller holds the directory's i_rwsem
     pub fn readdir(&self, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         if !self.is_dir() {
             return Err(KernelError::NotDirectory);
         }
-        let r = self.f_op.readdir(self, ctx);
-        // Linux iterate_dir: a directory not yet removed
-        if let Some(i) = self.get_inode().filter(|i| !i.is_dead()) {
-            self.accessed(&i);
+        // Linux iterate_dir, under the directory's lock: a removed
+        // directory is ENOENT and its file system is not asked
+        let inode = self.get_inode().ok_or(KernelError::NotFound)?;
+        if inode.is_dead() {
+            return Err(KernelError::NotFound);
         }
+        let r = self.f_op.readdir(self, ctx);
+        self.accessed(&inode);
         r
     }
 
@@ -1286,7 +1273,9 @@ impl File {
         }
         f_mut.sample_wb_err();
         if let Err(e) = init(f_mut) {
-            // SAFETY: drop initialized `File` before returning the slab slot.
+            // SAFETY: `slot` is the initialized `File` in `obj`, an
+            // object of `FILP_CACHE` this function allocated and has
+            // not published: dropped, then freed, once
             unsafe {
                 core::ptr::drop_in_place(slot);
                 crate::mm::alloc::slab::FILP_CACHE.free(obj.cast());
@@ -1648,15 +1637,23 @@ fn release(f: Last) {
     // readers that may still hold its address touch only its count,
     // outside the file; dropped once, as `f` is consumed
     unsafe { core::ptr::drop_in_place(p) };
-    file_free(p);
+    // SAFETY: a file from `FILP_CACHE` (every `File` is), dropped just
+    // above and owned by no one else
+    unsafe { file_free(p) };
 }
 
 /// Give a released file's memory back to the file cache (Linux
 /// file_free: kmem_cache_free(filp_cache)), to be reused at once: its
 /// count stays 0 there (type-stable), so an RCU reader that loaded its
 /// address finds no file to count until a new one is put there
-fn file_free(p: *mut File) {
-    crate::mm::alloc::slab::FILP_CACHE.free(p.cast());
+///
+/// # Safety
+/// `p` came from `FILP_CACHE`, its `File` has been dropped, and it is
+/// freed once.
+unsafe fn file_free(p: *mut File) {
+    // SAFETY: an object of `FILP_CACHE`, freed once (the caller's
+    // contract)
+    unsafe { crate::mm::alloc::slab::FILP_CACHE.free(p.cast()) };
 }
 
 /// Queue the release of `f` (Linux __fput_deferred)
@@ -1852,9 +1849,7 @@ pub fn generic_file_write_iter(
     generic_write_sync(file, pos, n, flags)
 }
 
-// ============================================================================
 // Character Device File Operations
-// ============================================================================
 
 use crate::fs::chardev::{CharDevice, get_chardev};
 
@@ -1958,9 +1953,7 @@ impl FileOps for CharDevFileOps {
 /// Static character device file ops
 pub static CHAR_FILE_OPS: CharDevFileOps = CharDevFileOps;
 
-// ============================================================================
 // Generic Page-Cache File Operations
-// ============================================================================
 
 /// A descriptor of `file` in the table whose lock-owner identity is
 /// `owner` was closed (Linux filp_flush): that owner's POSIX locks on
@@ -2011,8 +2004,6 @@ mod tests {
     /// Default `FileOps` does not opt into `FMode::CAN_POLL` (Linux
     /// `file_can_poll`), while an explicit `f_mode` opt-in sets it on `File`.
     #[test]
-    // `File::new` calls `current_cred()`, which reads an EL1 per-CPU register on aarch64.
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn default_fops_cannot_poll_and_opt_in_sets_can_poll() {
         let inode = test_inode(1, InodeMode::regular(0o644), Some(&DEFAULT_FOPS));
         let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
@@ -2057,7 +2048,6 @@ mod tests {
     /// `File::mapping_inode` returns the dentry inode by default and returns
     /// the `f_mapping` override cleanly without downcasting `File::private`.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn file_mapping_inode_uses_f_mapping_override() {
         let node_inode = test_inode(20, InodeMode::blockdev(0o600), None);
         let bdev_inode = test_inode(21, InodeMode::blockdev(0o600), None);
@@ -2091,12 +2081,5 @@ mod tests {
         assert!(!cleared.contains(RwFlags::APPEND));
         assert!(!cleared.contains(RwFlags::NOAPPEND));
         assert!(cleared.contains(RwFlags::DIRECT));
-    }
-
-    #[test]
-    fn mmap_spec_flags_and_defaults() {
-        let spec = MmapSpec::page_cache().with_flags(crate::mm::vma::VmFlags::DONTCOPY);
-        assert!(spec.vm_flags.contains(crate::mm::vma::VmFlags::DONTCOPY));
-        assert!(spec.hold.is_none());
     }
 }

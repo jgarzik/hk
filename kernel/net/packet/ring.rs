@@ -48,8 +48,6 @@ pub const TP_STATUS_USER: u32 = 1 << 0;
 pub const TP_STATUS_COPY: u32 = 1 << 1;
 pub const TP_STATUS_LOSING: u32 = 1 << 2;
 pub const TP_STATUS_CSUMNOTREADY: u32 = 1 << 3;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const TP_STATUS_CSUM_VALID: u32 = 1 << 7;
 
 const TPACKET_ALIGNMENT: usize = 16;
 

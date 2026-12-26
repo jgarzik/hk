@@ -23,9 +23,7 @@ use super::{
     DropCtx, copy_str_out, device_arc_borrow, errno_to_err, owner_upgrade, set_err, str_from_raw,
 };
 
-// ============================================================================
-// 7. GenDisk / Bio (`block/gendisk.rs`, `block/bio.rs`, `block/genhd.rs`)
-// ============================================================================
+// GenDisk / Bio (`block/gendisk.rs`, `block/bio.rs`, `block/genhd.rs`)
 
 /// Register a block major number (`register_blkdev`). Returns the positive major
 /// on success or negative errno.
@@ -349,7 +347,8 @@ pub unsafe extern "C" fn hk_disk_add(
         ))
     };
     if limits.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     if mq.is_null()
@@ -357,14 +356,16 @@ pub unsafe extern "C" fn hk_disk_add(
             .as_ref()
             .is_none_or(|(o, _)| o.submit_bio.is_none())
     {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
     let dname = match unsafe { str_from_raw(name, name_len) } {
         Ok(s) => String::from(s),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -376,7 +377,8 @@ pub unsafe extern "C" fn hk_disk_add(
             match try_arc(ModBlockDriver { ops: o }) {
                 Ok(a) => Some(a),
                 Err(e) => {
-                    set_err(err_out, e);
+                    // SAFETY: `err_out` is null or writable (the caller's contract)
+                    unsafe { set_err(err_out, e) };
                     return core::ptr::null_mut();
                 }
             }
@@ -385,7 +387,8 @@ pub unsafe extern "C" fn hk_disk_add(
     };
     let q = if mq.is_null() {
         let Some(ref d) = drv else {
-            set_err(err_out, KernelError::InvalidArgument);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, KernelError::InvalidArgument) };
             return core::ptr::null_mut();
         };
         RequestQueue::new_bio(d.clone(), ql, cache)
@@ -394,10 +397,12 @@ pub unsafe extern "C" fn hk_disk_add(
         let mq_borrow = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(mq.cast::<BlkMq>()) });
         RequestQueue::new_mq_arc(Arc::clone(&mq_borrow), ql, cache)
     };
+    let first_minor = u32::from(first_minor);
     let disk = match Disk::new(major, first_minor, minors, dname, sectors, q, read_only) {
         Ok(d) => d,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -428,7 +433,8 @@ pub unsafe extern "C" fn hk_disk_add(
                 }
             }
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
@@ -442,7 +448,8 @@ pub unsafe extern "C" fn hk_disk_add(
     let bdev = match add_disk(disk, parent_guard.as_deref()) {
         Ok(b) => b,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -450,7 +457,8 @@ pub unsafe extern "C" fn hk_disk_add(
         Ok(h) => Box::into_raw(h).cast::<HkDiskHandle>(),
         Err(e) => {
             del_gendisk(&bdev.disk);
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -597,29 +605,33 @@ pub unsafe extern "C" fn hk_bio_fill_segs(
     if bio.is_null() || out.is_null() || cap == 0 {
         return 0;
     }
-    // SAFETY: caller contract.
-    let dst = unsafe { core::slice::from_raw_parts_mut(out, cap) };
     let mut n = 0usize;
+    // Written through the pointer: the module's buffer may be
+    // uninitialized, which no `&mut [HkBioSeg]` may cover
+    let mut put = |seg: HkBioSeg| {
+        // SAFETY: `n < cap` (each walk below takes at most `cap`), so
+        // the entry is inside the buffer the caller says is writable
+        unsafe { out.add(n).write(seg) };
+        n += 1;
+    };
     // SAFETY: caller guarantees `bio` is live.
     match unsafe { decode_ref(bio) } {
         HkBioRef::Bio(b) => {
             for s in b.segs.iter().take(cap) {
-                dst[n] = HkBioSeg {
+                put(HkBioSeg {
                     frame: s.frame,
                     offset: s.offset,
                     len: s.len,
-                };
-                n += 1;
+                });
             }
         }
         HkBioRef::Rq(r) => {
             for s in r.segs().take(cap) {
-                dst[n] = HkBioSeg {
+                put(HkBioSeg {
                     frame: s.frame,
                     offset: s.offset,
                     len: s.len,
-                };
-                n += 1;
+                });
             }
         }
     }
@@ -655,9 +667,7 @@ pub unsafe extern "C" fn hk_bio_endio(bio: *mut HkBio, errno: i32) {
 }
 export_symbol!(hk_bio_endio);
 
-// ============================================================================
-// 3. Block major unregister & blk-mq C-ABI
-// ============================================================================
+// Block major unregister & blk-mq C-ABI
 
 /// Unregister a block major number previously registered under `name`.
 ///
@@ -757,10 +767,6 @@ impl MqOps for ModMqOps {
     fn depth(&self) -> usize {
         self.ops.depth
     }
-
-    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
-        self
-    }
 }
 
 impl Drop for ModMqOps {
@@ -809,7 +815,8 @@ pub unsafe extern "C" fn hk_blkmq_create(
                 }
             }
         }
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
@@ -830,7 +837,8 @@ pub unsafe extern "C" fn hk_blkmq_create(
                     unsafe { f(o.ctx) };
                 }
             }
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -843,7 +851,8 @@ pub unsafe extern "C" fn hk_blkmq_create(
                     unsafe { f(o.ctx) };
                 }
             }
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -863,7 +872,8 @@ pub unsafe extern "C" fn hk_blkmq_create(
                         unsafe { f(rem.ctx) };
                     }
                 }
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
@@ -883,7 +893,8 @@ pub unsafe extern "C" fn hk_blkmq_create(
                         unsafe { f(rem.ctx) };
                     }
                 }
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
@@ -892,7 +903,8 @@ pub unsafe extern "C" fn hk_blkmq_create(
     match BlkMq::with_polls(hw_vec.into_vec(), poll_vec.into_vec()) {
         Ok(a) => Arc::into_raw(a).cast_mut().cast::<HkBlkMq>(),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }

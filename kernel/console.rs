@@ -878,7 +878,13 @@ pub fn proc_consoles() -> alloc::vec::Vec<u8> {
             let _ = writeln!(
                 out,
                 "{:<20} -W- ({}{}{} {} a) {:4}:{}",
-                name, f_en, f_cd, f_bt, f_pb, d.major, d.minor
+                name,
+                f_en,
+                f_cd,
+                f_bt,
+                f_pb,
+                d.major(),
+                d.minor()
             );
         } else {
             let _ = writeln!(

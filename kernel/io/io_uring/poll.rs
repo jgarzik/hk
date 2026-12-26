@@ -125,7 +125,7 @@ struct UringPollSink<'a> {
 }
 
 impl PollQueue for UringPollSink<'_> {
-    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner) {
+    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
         if self.error.is_some() || self.regs.iter().any(|r| r.is_on(wq)) {
             return;
         }
@@ -133,7 +133,7 @@ impl PollQueue for UringPollSink<'_> {
             self.error = Some(KernelError::OutOfMemory);
             return;
         }
-        match PollReg::register(wq, self.consumer.clone(), owner) {
+        match PollReg::register(wq, self.consumer.clone(), owner, key) {
             Ok(reg) => self.regs.push(reg),
             Err(e) => self.error = Some(e),
         }
@@ -369,13 +369,16 @@ pub fn prep_poll_add(
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
-    if sqe.buf_index != 0 || sqe.splice_fd_in != 0 {
+    if sqe.buf_index != 0 || sqe.off != 0 || sqe.addr != 0 {
         return Err(KernelError::InvalidArgument);
     }
     if sqe.len & !IORING_POLL_ADD_MULTI != 0 {
         return Err(KernelError::InvalidArgument);
     }
     let multishot = sqe.len & IORING_POLL_ADD_MULTI != 0;
+    if multishot && sqe.flags & IOSQE_CQE_SKIP_SUCCESS != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     let events = u32::from((sqe.op_flags & 0xFFFF) as u16 | POLLERR | POLLHUP);
     Ok(OpData::PollAdd { events, multishot })
 }
@@ -451,7 +454,8 @@ pub(super) fn issue_poll_add_with_tail(
             if regs_guard.try_reserve(1).is_err() {
                 err = Some(KernelError::OutOfMemory);
             } else {
-                match PollReg::register(wq, consumer, PollOwner::Object { _obj: wq.clone() }) {
+                let owner = PollOwner::Object { _obj: wq.clone() };
+                match PollReg::register(wq, consumer, owner, crate::io::poll::POLL_ALL) {
                     Ok(reg) => regs_guard.push(reg),
                     Err(e) => err = Some(e),
                 }
@@ -469,7 +473,6 @@ pub(super) fn issue_poll_add_with_tail(
                 error: None,
             };
             let mut pt = PollTable::new(&mut sink);
-            pt.key = events;
             pt.hold_file(f);
             let ready = u32::from(f.poll(Some(&mut pt))) & events;
             (ready, sink.error)
@@ -613,8 +616,8 @@ pub fn cancel_polls(ring: &IoRing, target: u64, all: bool) -> i32 {
             let _ = removed.try_reserve(matching);
         }
         let mut found = false;
-        // Single O(n) pass (CVE-2026-99796); `removed` holds a clone before
-        // `retain` drops the slot, so no `PollArm` drops under `ring.polls`.
+        // One pass over the list; `removed` holds a clone before `retain`
+        // drops the slot, so no `PollArm` drops under `ring.polls`.
         polls.retain(|arm| {
             if arm.user_data == target && (all || !found) && removed.try_push(arm.clone()).is_ok() {
                 found = true;

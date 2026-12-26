@@ -4,12 +4,11 @@
 //!   against its region (context, stack)
 //! - `verifier`: iterative checks of shape, forward-only control flow
 //!   and register/stack types before a program may run
-//! - `classic`: classic (sock_filter) programs: Linux's checker, and the
-//!   classic interpreter the converter is tested against
+//! - `classic`: classic (sock_filter) programs: Linux's checker
 //! - `convert`: Linux's classic-to-eBPF conversion; seccomp(2) and
 //!   SO_ATTACH_FILTER run their programs this way
 //! - `syscall`, `map`, `prog`, `fd`: bpf(2) maps and program loading
-//!   (nothing attaches a loaded program yet: doc/ROADMAP.md phase E)
+//!   (SO_ATTACH_BPF attaches a loaded socket filter, `net/core/filter.rs`)
 
 pub mod classic;
 pub mod convert;

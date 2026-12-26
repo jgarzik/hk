@@ -51,7 +51,7 @@ pub mod filesystems;
 pub use crate::util::error::KernelError;
 use crate::util::error::KernelResult;
 pub use dac::{MAY_EXEC, MAY_READ, MAY_WRITE};
-pub use dentry::{DCACHE, Dentry, DentryRef, is_subdir};
+pub use dentry::{Dentry, DentryRef, is_subdir};
 pub use file::{
     DirContext, DirEntry, DriverPages, FMode, File, FileOps, FileRef, MmapKind, MmapReq, MmapSpec,
     RwFlags, file_count, flags,
@@ -60,7 +60,9 @@ pub use filesystems::ramfs::{ramfs_create_chrdev, ramfs_create_dir};
 pub use fsstruct::{FsStruct, exit_task_fs, get_task_fs, init_task_fs};
 pub use inode::{DevId, FileType, Inode, InodeMode, InodeRef};
 pub use ioctl::IoctlCmd;
-pub use namei::{LookupFlags, lookup_one, lookup_path, lookup_path_at, lookup_path_flags};
+pub use namei::{
+    LookupFlags, lookup_excl, lookup_one, lookup_path, lookup_path_at, lookup_path_flags,
+};
 pub use path_ref::Path;
 pub use superblock::{LinuxStatFs, SuperBlock, init_fs_registry};
 
@@ -98,9 +100,7 @@ pub fn open_exec(path: Path) -> KernelResult<FileRef> {
     File::try_alloc(dentry, Some(path.mnt.clone()), flags::O_RDONLY, f_op)
 }
 
-// ============================================================================
 // Rename locking helpers (Linux lock_rename pattern from fs/namei.c)
-// ============================================================================
 
 /// Lock two directories for rename operation
 ///
@@ -121,10 +121,6 @@ pub fn open_exec(path: Path) -> KernelResult<FileRef> {
 /// Returns the held locks; `trap()` is the parent that is an ancestor
 /// of the other, if one is: the source may not move into its own
 /// subtree.
-///
-/// # Arguments
-/// * `p1` - First directory dentry (typically old_parent)
-/// * `p2` - Second directory dentry (typically new_parent)
 pub fn lock_rename(p1: &DentryRef, p2: &DentryRef) -> RenameLock {
     let lock = |d: &DentryRef| d.get_inode().map(|i| i.lock_arc());
     let mut g = RenameLock {
@@ -198,23 +194,146 @@ fn nondirs<'a>(a: Option<&'a InodeRef>, b: Option<&'a InodeRef>) -> [Option<&'a 
     }
 }
 
-/// Lock the inodes whose link count a rename changes, inside the parents'
-/// locks (Linux vfs_rename -> lock_two_nondirectories): the non-directory
-/// source and target, by address. Directories are skipped: they have no
-/// hard links to race with.
+/// Lock two inodes that are not directories, by address (Linux
+/// lock_two_nondirectories): a rename's source and target inside the
+/// parents' locks, so their link counts do not race a link or unlink in
+/// another directory. Directories are skipped: [`lock_rename_children`]
+/// orders those.
 pub fn lock_two_nondirs<'a>(a: Option<&'a InodeRef>, b: Option<&'a InodeRef>) -> NondirsLock<'a> {
     let [x, y] = nondirs(a, b);
     let first = x.map(|i| i.lock());
     NondirsLock([first, y.map(|i| i.lock())])
 }
 
-/// The locks of [`lock_two_nondirs`], released in reverse order
+/// The locks of [`lock_two_nondirs`] and [`lock_rename_children`],
+/// released in reverse order
 #[must_use]
 pub struct NondirsLock<'a>([Option<inode::InodeLock<'a>>; 2]);
+
+/// One of the two inodes a rename moves
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Child {
+    Source,
+    Target,
+}
+
+/// Which of a rename's source and target vfs_rename locks, in order
+/// (Linux vfs_rename "Lock children"), given whether the source is a
+/// directory, whether the target (if there is one) is, whether the
+/// parents differ and whether it is an exchange: a directory that
+/// changes parent (its ".." is rewritten: the source of a
+/// cross-directory rename, the target of a cross-directory exchange)
+/// and a directory that is replaced, then the non-directory. None: two
+/// non-directories, locked by address.
+fn rename_children(
+    is_dir: bool,
+    new_is_dir: Option<bool>,
+    cross: bool,
+    exchange: bool,
+) -> Option<[Option<Child>; 2]> {
+    let lock_old_subdir = cross;
+    let lock_new_subdir = cross || !exchange;
+    match (is_dir, new_is_dir) {
+        (true, t) => Some([
+            lock_old_subdir.then_some(Child::Source),
+            t.filter(|&dir| !dir || lock_new_subdir)
+                .map(|_| Child::Target),
+        ]),
+        (false, Some(true)) => Some([
+            lock_new_subdir.then_some(Child::Target),
+            Some(Child::Source),
+        ]),
+        (false, _) => None,
+    }
+}
+
+/// Lock the inodes a rename moves, inside the parents' locks (Linux
+/// vfs_rename): as [`rename_children`] orders them, two
+/// non-directories as [`lock_two_nondirs`]. `cross`: the parents
+/// differ, so the caller's [`lock_rename`] holds s_vfs_rename_mutex,
+/// without which two unrelated directories are never locked. The
+/// caller has refused a source or target that is an ancestor of a
+/// parent (the trap), so neither is a directory already locked.
+pub fn lock_rename_children<'a>(
+    source: &'a InodeRef,
+    target: Option<&'a InodeRef>,
+    cross: bool,
+    exchange: bool,
+) -> NondirsLock<'a> {
+    let dir = |i: &InodeRef| i.mode().is_dir();
+    let Some(order) = rename_children(dir(source), target.map(dir), cross, exchange) else {
+        return lock_two_nondirs(Some(source), target);
+    };
+    let pick = |c: Option<Child>| match c? {
+        Child::Source => Some(source),
+        Child::Target => target,
+    };
+    let first = pick(order[0]).map(|i| i.lock());
+    NondirsLock([first, pick(order[1]).map(|i| i.lock())])
+}
 
 impl Drop for NondirsLock<'_> {
     fn drop(&mut self) {
         self.0[1].take();
         self.0[0].take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Child::{Source, Target};
+    use super::rename_children;
+
+    /// Linux vfs_rename's "Lock children" table: `lock_old_subdir` is a
+    /// cross-directory rename, `lock_new_subdir` that or no exchange
+    #[test]
+    fn rename_locks_moved_dirs() {
+        let (cross, same, exch, plain) = (true, false, true, false);
+        let (dir, file, none) = (Some(true), Some(false), None);
+        // A directory moving to another parent is locked: ".." changes
+        assert_eq!(
+            rename_children(true, none, cross, plain),
+            Some([Some(Source), None])
+        );
+        // ... and before the directory it replaces
+        assert_eq!(
+            rename_children(true, dir, cross, plain),
+            Some([Some(Source), Some(Target)])
+        );
+        // Within one parent only the replaced directory is
+        assert_eq!(rename_children(true, none, same, plain), Some([None, None]));
+        assert_eq!(
+            rename_children(true, dir, same, plain),
+            Some([None, Some(Target)])
+        );
+        // An exchange within one parent moves neither directory
+        assert_eq!(rename_children(true, dir, same, exch), Some([None, None]));
+        // Across parents both change their ".."
+        assert_eq!(
+            rename_children(true, dir, cross, exch),
+            Some([Some(Source), Some(Target)])
+        );
+        // A directory exchanged with a file: the directory first when it
+        // changes parent, the file always
+        assert_eq!(
+            rename_children(true, file, cross, exch),
+            Some([Some(Source), Some(Target)])
+        );
+        assert_eq!(
+            rename_children(true, file, same, exch),
+            Some([None, Some(Target)])
+        );
+        assert_eq!(
+            rename_children(false, dir, cross, exch),
+            Some([Some(Target), Some(Source)])
+        );
+        assert_eq!(
+            rename_children(false, dir, same, exch),
+            Some([None, Some(Source)])
+        );
+        // Two non-directories go by address
+        assert_eq!(rename_children(false, file, cross, plain), None);
+        assert_eq!(rename_children(false, none, same, plain), None);
+        assert_eq!(rename_children(false, file, cross, exch), None);
     }
 }

@@ -5,7 +5,6 @@
 //! (Linux amba-pl011).
 
 use alloc::sync::Arc;
-use core::fmt;
 
 use crate::console::ConsoleDriver;
 use crate::fs::chardev::{DevId, major};
@@ -280,7 +279,12 @@ static UART: Pl011 = Pl011::new({
     const { assert!(PL011_BASE != 0) };
     // SAFETY: `PL011_BASE` is non-zero (asserted above) and maps the PL011
     // 4 KiB MMIO block in the early page tables for the kernel's lifetime.
-    unsafe { IoMem::new(NonNull::new_unchecked(PL011_BASE as *mut u8), PL011_LEN) }
+    unsafe {
+        IoMem::new(
+            NonNull::new_unchecked(crate::util::addr::fixed(PL011_BASE)),
+            PL011_LEN,
+        )
+    }
 });
 
 /// The PL011's transmitter (Linux amba_pl011_pops), under the port lock
@@ -571,40 +575,6 @@ pub fn write_str(s: &str) {
 /// Write a single byte to the serial console
 pub fn write_byte(byte: u8) {
     UART.write_byte(byte);
-}
-
-/// Boot-time writer for direct serial output
-///
-/// This implements fmt::Write to allow formatted output during early boot
-/// when the printk buffer may not be flushed to console yet.
-pub struct BootWriter;
-
-impl fmt::Write for BootWriter {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        write_str(s);
-        Ok(())
-    }
-}
-
-/// Macro for early boot printing before the kernel heap is available
-#[macro_export]
-macro_rules! early_print {
-    ($($arg:tt)*) => {{
-        use core::fmt::Write;
-        let _ = write!($crate::arch::aarch64::serial::BootWriter, $($arg)*);
-    }};
-}
-
-/// Macro for early boot printing with newline
-#[macro_export]
-macro_rules! early_println {
-    () => {
-        $crate::early_print!("\n")
-    };
-    ($($arg:tt)*) => {{
-        $crate::early_print!($($arg)*);
-        $crate::early_print!("\n");
-    }};
 }
 
 static PL011_AMBA_IDS: [crate::base::amba::AmbaId; 1] = [crate::base::amba::AmbaId {

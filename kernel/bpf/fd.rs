@@ -16,9 +16,7 @@ use crate::io::poll::{POLLERR, PollTable};
 use crate::task::Fd;
 use crate::util::error::KernelError;
 
-// =============================================================================
 // BPF Map File Operations
-// =============================================================================
 
 /// File operations for BPF maps
 pub struct BpfMapFileOps;
@@ -46,9 +44,7 @@ impl FileOps for BpfMapFileOps {
     }
 }
 
-// =============================================================================
 // BPF Program File Operations
-// =============================================================================
 
 /// A BPF program fd's private data
 struct BpfProgFile {
@@ -74,9 +70,7 @@ impl FileOps for BpfProgFileOps {
     }
 }
 
-// =============================================================================
 // File Descriptor Creation
-// =============================================================================
 
 /// Create a file descriptor for a BPF map
 pub fn create_bpf_map_fd(map: Arc<BpfMap>) -> Result<Fd, KernelError> {
@@ -94,9 +88,7 @@ pub fn create_bpf_prog_fd(prog: Arc<BpfProg>, prog_type: u32) -> Result<Fd, Kern
     crate::fs::io::fd_install(file, 0)
 }
 
-// =============================================================================
 // File Descriptor Extraction
-// =============================================================================
 
 /// Get a BPF map from a file descriptor (Linux `__bpf_map_get`:
 /// `EBADF` if `fd` is not open, `EINVAL` if it is not a BPF map fd).

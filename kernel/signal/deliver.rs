@@ -7,15 +7,12 @@ use crate::task::Task;
 
 use super::*;
 
-// =============================================================================
 // Signal Delivery
-// =============================================================================
 
-/// Dequeue the next deliverable signal of task `t` with its action and
-/// info (Linux get_signal's dequeue): a queued fault first, then the
-/// next of its own, then the thread group's
-pub fn get_signal_to_deliver(t: &Task) -> Option<(Signal, SigAction, SigInfo)> {
-    let sighand = get_task_sighand(t)?;
+/// Dequeue the next deliverable signal of task `t` with its info
+/// (Linux get_signal's dequeue): a queued fault first, then the next of
+/// its own, then the thread group's
+fn get_signal_to_deliver(t: &Task) -> Option<(Signal, SigInfo)> {
     loop {
         let (d, alrm) = with_task_sig_group(t, |state, group| {
             let blocked = state.blocked;
@@ -31,7 +28,7 @@ pub fn get_signal_to_deliver(t: &Task) -> Option<(Signal, SigAction, SigInfo)> {
         }
         let sig = d.sig();
         if let Some(info) = d.info() {
-            return Some((sig, sighand.get_action(sig), info));
+            return Some((sig, info));
         }
     }
 }
@@ -239,28 +236,20 @@ pub fn cleanup_ignored(t: &crate::time::posix_timer::PosixTimer) {
     }
 }
 
-// =============================================================================
 // Signal Delivery Entry Point
-// =============================================================================
 
 /// Let the tracer of a traced task see `sig` with `info` before it is
 /// delivered: None if the tracer cancelled it, or if it changed it to
 /// one now blocked (queued again, as Linux ptrace_signal does)
-fn traced_signal(
-    me: &Task,
-    sig: Signal,
-    info: SigInfo,
-    action: SigAction,
-) -> Option<(Signal, SigInfo, SigAction)> {
+fn traced_signal(me: &Task, sig: Signal, info: SigInfo) -> Option<(Signal, SigInfo)> {
     if sig == SIGKILL {
-        return Some((sig, info, action));
+        return Some((sig, info));
     }
     // The tracer may change the info too (PTRACE_SETSIGINFO)
     let mut info = info;
     let new = crate::task::ptrace::ptrace_signal(&mut info, sig)?;
     if new == sig && info.sig() == Some(sig) {
-        let action = get_task_sighand(me)?.get_action(new);
-        return Some((new, info, action));
+        return Some((new, info));
     }
     // A signal other than the info's is the tracer's (Linux
     // ptrace_signal: signr != info->si_signo)
@@ -272,8 +261,7 @@ fn traced_signal(
         let _ = send_sig_info(me, new, SendInfo::Info(info));
         return None;
     }
-    let action = get_task_sighand(me)?.get_action(new);
-    Some((new, info, action))
+    Some((new, info))
 }
 
 /// `sig` as the tracer of `t` gives it: SI_USER from the tracer's
@@ -340,13 +328,19 @@ pub fn do_signal(regs: &UserFrame) {
         if stop::pending_step() {
             continue;
         }
-        let Some((sig, action, info)) = get_signal_to_deliver(&me) else {
+        let Some((sig, info)) = get_signal_to_deliver(&me) else {
             break;
         };
         // A tracee stops for its tracer first (Linux get_signal ->
         // ptrace_signal), which may cancel or change the signal
-        let Some((sig, info, action)) = traced_signal(&me, sig, info, action) else {
+        let Some((sig, info)) = traced_signal(&me, sig, info) else {
             continue;
+        };
+        // Its action as it is now, a one-shot handler reset as it is
+        // taken (Linux get_signal: ka read after ptrace_signal, under
+        // siglock)
+        let Some(action) = get_task_sighand(&me).map(|h| h.take_action(sig)) else {
+            break;
         };
         match action.handler {
             SigHandler::Ignore => continue,

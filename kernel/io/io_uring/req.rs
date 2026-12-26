@@ -1,8 +1,7 @@
-//! Unified `io_uring` request (`IoReq`, Linux `struct io_kiocb`).
+//! The `io_uring` request (`IoReq`, Linux `struct io_kiocb`).
 //!
-//! Replaces the previous split between `rw::Req` (async `O_DIRECT`) and
-//! `opreq::OpReq` / `opreq::Sqe` (io-wq workers and link chains) with ONE
-//! request type owning:
+//! One request type for every opcode and every way a request completes
+//! (inline, async `O_DIRECT`, io-wq workers, link chains), owning:
 //! - its `Arc<IoRing>` context, `user_data`, `opcode`, and `sqe_flags`;
 //! - its resolved `file: Option<FileRef>` (uniformly resolved during `prep` via
 //!   `Submit::resolve_file` for EVERY opcode declaring `OpFlags::NEEDS_FILE`,
@@ -91,26 +90,15 @@ impl ArmedTail {
         let Some(wq) = wq_slot else {
             return Err((KernelError::InvalidArgument, remaining));
         };
-        let ring = remaining[0].ring.clone();
-        let mut uds = match crate::util::kmem::KVec::try_with_capacity(remaining.len()) {
-            Ok(v) => v,
+        let slot = match iowq::Work::slot() {
+            Ok(s) => s,
             Err(e) => return Err((e, remaining)),
         };
         for req in remaining.iter() {
-            let _ = uds.try_push(req.user_data);
-        }
-        for req in remaining.iter() {
             req.count();
         }
-        match iowq::Work::new(iowq::WorkKind::Chain(remaining)) {
-            Ok(work) => Ok(Self { work, wq, unbound }),
-            Err(e) => {
-                for &ud in uds.iter() {
-                    ring.post_cqe(ud, KernelError::Canceled.to_errno_neg(), 0);
-                }
-                Err((e, Vec::new()))
-            }
-        }
+        let work = slot.put(iowq::WorkKind::Chain(remaining));
+        Ok(Self { work, wq, unbound })
     }
 
     /// Dispatch this tail in thread context with NO ring completion/poll locks
@@ -196,8 +184,11 @@ pub enum OpData {
         length: i64,
     },
     Open(OpenArgs),
+    /// `slot`: the registered file slot to close, plus one (Linux
+    /// io_close.file_slot); 0 closes `fd`
     Close {
         fd: i32,
+        slot: u32,
     },
     Statx {
         dfd: i32,
@@ -257,7 +248,7 @@ pub enum OpData {
     Failed(KernelError),
 }
 
-/// Single unified `io_uring` request (Linux `struct io_kiocb`).
+/// An `io_uring` request (Linux `struct io_kiocb`).
 pub struct IoReq {
     /// Intrusive link on `Tctx.reqs` for async `O_DIRECT` completion
     link: Link,
@@ -293,6 +284,12 @@ impl IoReq {
         if raw.flags & !SQE_VALID_FLAGS != 0 || raw.personality != 0 {
             return Err(KernelError::InvalidArgument);
         }
+        // Linux io_init_req: only an opcode that can take a provided
+        // buffer may ask for one
+        let select = raw.flags & IOSQE_BUFFER_SELECT != 0;
+        if select && !def.flags.contains(OpFlags::BUFFER_SELECT) {
+            return Err(KernelError::OperationNotSupported);
+        }
         if ring.iopoll && !def.flags.contains(OpFlags::IOPOLL_OK) {
             return Err(KernelError::InvalidArgument);
         }
@@ -303,6 +300,11 @@ impl IoReq {
             None
         };
         let data = (def.prep)(ring, s, raw, file.as_ref())?;
+        if select {
+            // No buffer group exists (nothing provides buffers), so
+            // Linux io_buffer_select finds none for the request
+            return Err(KernelError::NoBufferSpace);
+        }
         Ok(Self {
             link: Link::new(),
             ring: ring.clone(),
@@ -488,9 +490,10 @@ impl IoReq {
     }
 
     /// Run this request to completion inside an `io-wq` worker thread and post
-    /// its CQE.
+    /// its CQE, the ring counted in flight until then.
     pub fn run(self) {
         let ring = self.ring.clone();
+        let _hold = ring.inflight_hold();
         let ud = self.user_data;
         let sqe_flags = self.sqe_flags;
         let etime_success = self.etime_success();
@@ -512,8 +515,13 @@ impl IoReq {
 
     /// Complete this request unrun with `-ECANCELED`.
     pub fn cancel(self) {
-        self.ring
-            .post_cqe(self.user_data, KernelError::Canceled.to_errno_neg(), 0);
+        self.fail(KernelError::Canceled);
+    }
+
+    /// Complete this request unrun with `e`: its CQE first, then its
+    /// count in flight goes with it
+    pub fn fail(self, e: KernelError) {
+        self.ring.post_cqe(self.user_data, e.to_errno_neg(), 0);
     }
 
     /// Run this request as a link-chain member, posting its CQE, and return
@@ -530,6 +538,9 @@ impl IoReq {
         let want = self.want();
         let etime_success = self.etime_success();
         let ring = self.ring.clone();
+        // Its count in flight goes with it, inside its operation: the
+        // ring stays counted until its CQE is posted
+        let _hold = ring.inflight_hold();
         let ud = self.user_data;
         let sqe_flags = self.sqe_flags;
         let _creds = self.creds.clone().map(override_creds);
@@ -600,9 +611,9 @@ impl IoReq {
             Ok(wq) => wq,
             Err(e) => return Some(Err(e)),
         };
-        match super::iowq::Work::new(super::iowq::WorkKind::Dio(self)) {
-            Ok(w) => {
-                wq.queue(w, false);
+        match super::iowq::Work::slot() {
+            Ok(s) => {
+                wq.queue(s.put(super::iowq::WorkKind::Dio(self)), false);
                 None
             }
             Err(e) => Some(Err(e)),

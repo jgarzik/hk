@@ -27,7 +27,7 @@
 //! Its address fields never change once it is listed; `flags` is an
 //! `AtomicU32` read locklessly (Linux READ_ONCE), and `label`,
 //! `rt_priority`, `proto`, and lifetimes live under the per-address leaf
-//! spin `RwLock` (`meta`), updated under RTNL. Order: RTNL -> address
+//! `SpinRwLock` (`meta`), updated under RTNL. Order: RTNL -> address
 //! lists -> FIB -> netlink socket queues (notifications).
 
 use alloc::sync::{Arc, Weak};
@@ -94,7 +94,7 @@ impl core::fmt::Debug for IfaLabel {
 }
 
 /// Mutable non-TX metadata of an [`InIfaddr`], updated under RTNL and read
-/// coherently under the per-address leaf spin `RwLock` (avoids 5-field
+/// coherently under the per-address leaf `SpinRwLock` (avoids 5-field
 /// lifetime tearing across `cacheinfo`, `next_event_ms`, and `dup`).
 #[derive(Clone, Copy)]
 struct IfaMeta {
@@ -123,7 +123,7 @@ pub struct InIfaddr {
     /// IFA_F_* flags (Linux ifa_flags, READ_ONCE by lock-free RCU readers)
     flags: AtomicU32,
     /// Label, prefix-route priority, originating protocol, and lifetime
-    /// timestamps (all read/written coherently under leaf spin `RwLock`).
+    /// timestamps (all read/written coherently under a leaf `SpinRwLock`).
     meta: crate::sync::SpinRwLock<IfaMeta>,
     /// The device it is on (Linux ifa_dev), set when inserted
     dev: Weak<NetDevice>,

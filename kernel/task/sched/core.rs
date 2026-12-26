@@ -141,9 +141,10 @@ fn check_stack_usage(stack: &crate::mm::alloc::vmstack::VmStack, task: Option<&T
     /// The least left so far (Linux lowest_to_date)
     static LOWEST: AtomicUsize = AtomicUsize::new(usize::MAX);
     let size = crate::mm::alloc::vmstack::THREAD_SIZE;
+    let base = crate::util::addr::kstack::<u64>(stack.base());
     // SAFETY: the dead task's stack, mapped while `stack` lives and no
     // longer in use
-    let words = unsafe { core::slice::from_raw_parts(stack.base() as *const u64, size / 8) };
+    let words = unsafe { core::slice::from_raw_parts(base, size / 8) };
     let left = words.iter().position(|&w| w != 0).unwrap_or(words.len()) * 8;
     let tid = task.map_or(0, Task::tid);
     // A new lowest is reported with its task (Linux: "%s (%d) used
@@ -655,7 +656,9 @@ pub(in crate::task) fn install_boot_init_task(cpu: u32, task: &TaskRef) {
     rq.add_nr(1);
     task.started.store(true, Ordering::Release);
     rq.curr = Arc::into_raw(task.clone());
-    CurrentArch::set_current_task_ptr(rq.curr as usize);
+    // SAFETY: the reference the run queue took just above, kept while
+    // the task is its `curr`
+    unsafe { CurrentArch::set_current_task_ptr(rq.curr) };
 }
 
 /// Start a new task: the scheduler takes its reference and queues it
@@ -835,7 +838,10 @@ fn make_current(rq: &mut CpuRunQueue, t: &Task) -> (u64, *const crate::mm::Mm, (
         s.membarrier_state.store(st, Ordering::Relaxed);
         s.curr_rank.store(rank(t), Ordering::Relaxed);
     }
-    CurrentArch::set_current_task_ptr(core::ptr::from_ref::<Task>(t) as usize);
+    // SAFETY: the task this CPU switches to: its run queue's `curr`,
+    // whose reference is dropped only after the switch away from it
+    // (`finish_task_switch`)
+    unsafe { CurrentArch::set_current_task_ptr(core::ptr::from_ref::<Task>(t)) };
     // Linux prepare_task
     t.se.set_on_cpu(true);
     // Its runtime counts from now (Linux set_next_entity, set_next_task_*)
@@ -976,12 +982,18 @@ pub fn schedule() {
     if me.se.state() != RUNNING {
         crate::block::plug::flush_on_sleep();
     }
-    // This is the rescheduling a pending NEED_RESCHED asked for
-    me.clear_tif(crate::task::tif::NEED_RESCHED);
     let mut rq = sched.lock.lock();
+    if rq.curr.is_null() || rq.curr_is_idle() {
+        return;
+    }
     // A waker takes this rq lock to see us on it (ttwu_runnable): it set
-    // Running before we got here, or finds us off it
-    if rq.curr.is_null() || rq.curr_is_idle() || me.se.state() == RUNNING {
+    // Running before we got here, or finds us off it. Woken already,
+    // the task stays on the CPU unless a reschedule was asked for
+    // meanwhile (`resched_curr`, under this lock), which is not lost:
+    // Linux __schedule picks again for a runnable prev
+    if me.se.state() == RUNNING {
+        drop(rq);
+        cond_resched();
         return;
     }
     // Leave the run queue (Linux deactivate_task), a fair task keeping
@@ -1002,6 +1014,11 @@ pub fn schedule() {
     // The task's own counter (Linux prev->nvcsw++)
     crate::sync::Sole::sole_add(&me.nvcsw, 1);
     let next = rq.pick_next();
+    // This is the rescheduling a pending NEED_RESCHED asked for: taken
+    // back once the next task is picked, under the rq lock that
+    // `resched_curr` sets it under (Linux __schedule:
+    // clear_tsk_need_resched after pick_next_task)
+    me.clear_tif(crate::task::tif::NEED_RESCHED);
     context_switch_locked(sched, rq, &me, next);
 }
 
@@ -1537,7 +1554,7 @@ pub fn wait_task_inactive(p: &Task) -> bool {
 /// CPU (it is the caller, or not running) or not running at all.
 pub fn kick_process(t: &Task) {
     let cpu = t.cpu();
-    let running = CurrentArch::current_task_ptr_of(cpu) == core::ptr::from_ref::<Task>(t) as usize;
+    let running = core::ptr::eq(CurrentArch::current_task_ptr_of(cpu), t);
     if running && crate::cpu::try_this_id() != Some(cpu) {
         crate::smp::smp_send_reschedule(cpu);
     }
@@ -1695,9 +1712,9 @@ pub fn finish_context_switch() {
 /// Write the child TID for CLONE_CHILD_SETTID (from the fork child's
 /// first return: clone_child_entry / ret_from_fork)
 ///
-/// This is called in the child's context after its page table is loaded,
-/// specifically for fork (non-CLONE_VM) where we couldn't write at clone time.
-/// For threads (CLONE_VM), the TID was already written in do_clone().
+/// The child of a clone without CLONE_VM writes it itself, in its own
+/// address space, which the parent cannot reach (Linux schedule_tail).
+/// With CLONE_VM the parent wrote it (`install_clone_tid_ptrs`).
 #[unsafe(no_mangle)]
 pub extern "C" fn write_child_tid_if_needed() {
     let me = current();
@@ -1713,9 +1730,8 @@ pub extern "C" fn write_child_tid_if_needed() {
         // Its own number, in its namespace (Linux schedule_tail:
         // task_pid_vnr(current))
         let nr = crate::task::pid::vnr(me.tid()) as i32;
-        if put_user::<i32>(addr, nr).is_err() {
-            printkln!("CLONE: CLONE_CHILD_SETTID write failed in child");
-        }
+        // A failed write is ignored (Linux schedule_tail)
+        let _ = put_user::<i32>(addr, nr);
     }
 }
 
@@ -1752,14 +1768,20 @@ pub fn yield_now() {
 /// only if this task's slice is used up (TIF_NEED_RESCHED)
 pub fn cond_resched() {
     if current().has_tif(crate::task::tif::NEED_RESCHED) {
-        yield_cpu(true);
+        preempt_schedule();
     }
 }
 
 /// Give up the CPU on the way back to user mode, the slice used up
-/// (TIF_NEED_RESCHED; Linux schedule() in exit_to_user_mode_loop): like
-/// `yield_now`, an involuntary switch if another task runs
+/// (TIF_NEED_RESCHED; Linux schedule() in exit_to_user_mode_loop)
 pub fn preempt_schedule_user() {
+    preempt_schedule();
+}
+
+/// Give up the CPU, preempted (Linux __schedule(SM_PREEMPT), from
+/// preempt_schedule_common and the way out to user mode): like
+/// `yield_now`, but an involuntary switch if another task runs
+fn preempt_schedule() {
     if yield_cpu(true) {
         crate::sync::Sole::sole_add(&current().nivcsw, 1);
     }
@@ -1774,9 +1796,10 @@ fn yield_cpu(preempted: bool) -> bool {
         return false;
     };
     let me = current();
-    me.clear_tif(crate::task::tif::NEED_RESCHED);
     let mut rq = sched.lock.lock();
     if rq.curr.is_null() {
+        // No scheduler here yet: nothing to switch to
+        me.clear_tif(crate::task::tif::NEED_RESCHED);
         return false;
     }
     // Back on its class's list, a fair task charged first (and a
@@ -1790,6 +1813,9 @@ fn yield_cpu(preempted: bool) -> bool {
         rq.enqueue_prev(&me, preempted);
     }
     let next = rq.pick_next();
+    // Picked: the request is served, under the lock it is made under
+    // (Linux __schedule: clear_tsk_need_resched after pick_next_task)
+    me.clear_tif(crate::task::tif::NEED_RESCHED);
     if core::ptr::eq(next, &raw const *me) {
         return false;
     }
@@ -1797,10 +1823,10 @@ fn yield_cpu(preempted: bool) -> bool {
     true
 }
 
-/// Task `t`'s nice value; None once it is reaped
+/// Task `t`'s nice value; None once it is reaped (Linux pid_alive: no
+/// lock, so a caller may hold TASKLIST)
 pub fn lookup_task_nice(t: &Task) -> Option<i32> {
-    let table = TASKLIST.read();
-    table.view(t).map(|t| t.task.se.nice())
+    t.pid_alive().then(|| t.se.nice())
 }
 
 /// Task `t`'s scheduling policy, with SCHED_RESET_ON_FORK if set; None
@@ -1829,11 +1855,14 @@ pub fn lookup_task_cpus_allowed(t: &Task) -> Option<crate::util::cpumask::CpuSet
     table.view(t).map(|t| t.task.cpus_mask.snapshot())
 }
 
-/// ESRCH once task `t` is reaped
+/// ESRCH once task `t` is reaped (Linux pid_alive: no lock, so a
+/// caller may hold TASKLIST; a task reaped after the check has its
+/// parameters changed to no effect)
 fn esrch_if_reaped(t: &Task) -> KernelResult<()> {
-    match TASKLIST.read().view(t) {
-        Some(_) => Ok(()),
-        None => Err(KernelError::NoProcess),
+    if t.pid_alive() {
+        Ok(())
+    } else {
+        Err(KernelError::NoProcess)
     }
 }
 
@@ -1850,48 +1879,58 @@ pub fn membarrier_exec_mm(mm: &crate::mm::Mm) {
     }
 }
 
-/// Set task `t`'s scheduling policy and priority
-///
-/// This is the core implementation for sched_setscheduler/sched_setparam.
-///
-/// # Arguments
-/// * `task` - Target task
-/// * `policy` - New scheduling policy (may include SCHED_RESET_ON_FORK flag)
-/// * `rt_priority` - New real-time priority (1-99 for SCHED_FIFO/RR, 0 otherwise)
-///
-/// # Errors
-/// ESRCH: process not found; EINVAL: invalid policy or priority
-///
-/// # Locking
-/// The task's pi_lock and rq lock (`change_class`): a queued task moves
-/// to its new class's list at once.
-pub fn set_task_scheduler(task: &Task, policy: i32, rt_priority: i32) -> KernelResult<()> {
-    use crate::task::{
-        MAX_RT_PRIO, MIN_RT_PRIO, SCHED_BATCH, SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL,
-        SCHED_RESET_ON_FORK, SCHED_RR, is_rt_policy,
-    };
+/// A policy and rt priority a task may be given: checked before the
+/// task's permissions are, in Linux __sched_setscheduler's order
+#[derive(Clone, Copy)]
+pub struct SchedAttr {
+    /// SCHED_* without SCHED_RESET_ON_FORK
+    policy: i32,
+    reset_on_fork: bool,
+    /// 1..=MAX_RT_PRIO for an rt policy, else 0
+    rt_priority: u8,
+}
 
-    // Extract SCHED_RESET_ON_FORK flag
-    let reset_on_fork = (policy & SCHED_RESET_ON_FORK) != 0;
-    let base_policy = policy & !SCHED_RESET_ON_FORK;
-
-    // Validate policy
-    if !matches!(
-        base_policy,
-        SCHED_NORMAL | SCHED_FIFO | SCHED_RR | SCHED_BATCH | SCHED_IDLE
-    ) {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    // Validate rt_priority
-    if is_rt_policy(base_policy) {
-        if !(MIN_RT_PRIO..=MAX_RT_PRIO).contains(&rt_priority) {
+impl SchedAttr {
+    /// `policy` (SCHED_RESET_ON_FORK may be set in it) at `rt_priority`:
+    /// EINVAL for an unknown policy, an rt policy without a priority in
+    /// 1..=MAX_RT_PRIO, or another policy with a priority but 0
+    pub fn new(policy: i32, rt_priority: i32) -> KernelResult<Self> {
+        use crate::task::{MAX_RT_PRIO, SCHED_RESET_ON_FORK, is_rt_policy, is_valid_policy};
+        if !is_valid_policy(policy) {
             return Err(KernelError::InvalidArgument);
         }
-    } else if rt_priority != 0 {
-        return Err(KernelError::InvalidArgument); // non-RT policies must have priority 0
+        let prio = u8::try_from(rt_priority)
+            .ok()
+            .filter(|&p| i32::from(p) <= MAX_RT_PRIO)
+            .ok_or(KernelError::InvalidArgument)?;
+        if is_rt_policy(policy) != (prio != 0) {
+            return Err(KernelError::InvalidArgument);
+        }
+        Ok(Self {
+            policy: policy & !SCHED_RESET_ON_FORK,
+            reset_on_fork: policy & SCHED_RESET_ON_FORK != 0,
+            rt_priority: prio,
+        })
     }
 
+    pub fn policy(self) -> i32 {
+        self.policy
+    }
+
+    pub fn reset_on_fork(self) -> bool {
+        self.reset_on_fork
+    }
+
+    pub fn rt_priority(self) -> u8 {
+        self.rt_priority
+    }
+}
+
+/// Give task `task` the policy and priority `attr` (Linux
+/// __setscheduler_params under the task's pi_lock and rq lock,
+/// `change_class`: a queued task moves to its new class's list at
+/// once). ESRCH once it is reaped; EINVAL for a stopper or an idle task.
+pub fn set_task_scheduler(task: &Task, attr: SchedAttr) -> KernelResult<()> {
     esrch_if_reaped(task)?;
     // Not the stoppers nor an idle task (Linux: EINVAL for rq->stop)
     if matches!(task.se.class(), Class::Stop | Class::Idle) {
@@ -1901,30 +1940,41 @@ pub fn set_task_scheduler(task: &Task, policy: i32, rt_priority: i32) -> KernelR
     // `reset_on_fork` inside `change_class` under `pi_lock` + `rq.lock`
     // so concurrent `set_task_nice` updates are never clobbered.
     change_class(task, |se| {
-        if base_policy != se.policy() || rt_priority != i32::from(se.rt_priority()) {
+        if attr.policy != se.policy() || attr.rt_priority != se.rt_priority() {
             let static_prio = se.static_prio();
             se.set_params(
-                policy_class(base_policy),
-                base_policy,
+                policy_class(attr.policy),
+                attr.policy,
                 static_prio,
-                rt_priority as u8,
+                attr.rt_priority,
             );
         }
-        se.set_reset_on_fork(reset_on_fork);
+        se.set_reset_on_fork(attr.reset_on_fork);
     });
     Ok(())
 }
 
-/// Set task `t`'s CPU affinity mask
+/// Task `t`'s round-robin interval in ns (Linux sched_rr_get_interval:
+/// its class's get_rr_interval in ticks): SCHED_RR's slice; of a fair
+/// task the base slice in whole ticks while its run queue has fair
+/// load (get_rr_interval_fair; less than one at this tick period); 0
+/// for SCHED_FIFO, the stoppers and the idle tasks
+pub fn rr_interval(t: &Task) -> u64 {
+    // Its class and its queue's load under the queue's lock (Linux
+    // task_rq_lock around get_rr_interval)
+    let rq = task_rq_lock(t);
+    let ticks = match t.se.class() {
+        Class::Rt if t.se.policy() == crate::task::SCHED_RR => u64::from(entity::RR_TICKS),
+        Class::Fair if rq.fair_load(true) != 0 => super::fair::base_slice() / TICK_NS,
+        _ => 0,
+    };
+    ticks * TICK_NS
+}
+
+/// Set task `t`'s CPU affinity mask (bit N: CPU N is allowed). ESRCH
+/// once it is reaped; EINVAL for a mask with no usable CPU or a bound
+/// kernel thread.
 ///
-/// # Arguments
-/// * `t` - Target task
-/// * `mask` - New CPU affinity mask (bit N = CPU N is allowed)
-///
-/// # Errors
-/// ESRCH: task reaped; EINVAL: empty mask (no CPUs allowed)
-///
-/// # Locking
 /// See [`set_cpus_allowed_ptr`]: a task on a CPU it may no longer use
 /// is moved before this returns.
 pub fn set_task_cpus_allowed(t: &Task, mask: crate::util::cpumask::CpuSet) -> KernelResult<()> {
@@ -1996,10 +2046,10 @@ fn change_class(p: &Task, f: impl FnOnce(&entity::SchedEntity)) {
     }
 }
 
-/// Try to schedule a task on the current CPU
-///
-/// With a current task this is `yield_now()`. Without one (an AP still on
-/// its boot stack) it switches into the scheduler for good.
+/// An AP's way into the scheduler, called from its boot idle loop:
+/// nothing until the BSP gave this CPU a scheduler
+/// (`init_ap_schedulers`), then a switch off the boot stack (tid 0) to
+/// the first task, for good. Called by a task it is `yield_now()`.
 pub fn try_schedule() {
     let Some(sched) = this_sched() else { return };
     if current().tid() != 0 {
@@ -2019,8 +2069,8 @@ pub fn try_schedule() {
     // Under the rq lock (Linux rq->nr_switches++)
     crate::sync::Sole::sole_add(&sched.nr_switches, 1);
     // Held across the switch like any other: the task switched to
-    // releases it (finish_context_switch or its own guard). Dropping it
-    // here left the per-CPU preempt count at -1 after that release.
+    // releases it (finish_context_switch or its own guard), so this
+    // guard must not (the preempt count would be dropped twice)
     core::mem::forget(rq); // context_switch_first never returns
     // SAFETY: interrupts are off (rq lock held across the switch), `next`
     // is a runnable task owned by this run queue with a valid context and

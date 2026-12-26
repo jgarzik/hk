@@ -457,9 +457,6 @@ mod tests {
             fn depth(&self) -> usize {
                 8
             }
-            fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
-                self
-            }
         }
 
         static MQ_OWNED: Spinlock<Vec<u64>> = Spinlock::new(Vec::new());

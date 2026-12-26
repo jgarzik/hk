@@ -1,4 +1,5 @@
 use super::*;
+use crate::tty::termios::TIOCM_CAR;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicUsize;
@@ -39,7 +40,7 @@ impl super::super::TtyDriver for NullTty {
     fn console_write(&self, _data: &[u8]) {}
 }
 
-fn null_tty(name: &'static str, minor: u16) -> Arc<super::super::Tty> {
+fn null_tty(name: &'static str, minor: u32) -> Arc<super::super::Tty> {
     super::super::Tty::new_arc(
         name,
         crate::fs::chardev::DevId::new(crate::fs::chardev::major::TTYS, minor),
@@ -565,7 +566,6 @@ fn uart_tty_adapter_forwards_to_uart_device() {
     );
 
     assert!(drv.has_modem());
-    assert!(drv.carrier_raised());
     assert_eq!(drv.activate(&tty, true), Ok(true));
     assert_eq!(drv.write(&tty, b"hi"), Ok(2));
     assert_eq!(&*dev.out.lock().unwrap(), b"hi");

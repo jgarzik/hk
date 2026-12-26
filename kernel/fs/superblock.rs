@@ -10,13 +10,14 @@ use alloc::vec::Vec;
 use crate::sync::rcu::{RcuOnceArc, RcuReadGuard};
 use crate::sync::{LockedBy, UniqueOwner};
 use crate::sync::{SpinRwLock, Spinlock};
-use crate::util::list::{Adapter, Link, WeakList};
+use crate::util::list::{Link, WeakAdapter, WeakList};
 use ::core::mem::ManuallyDrop;
 use ::core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync;
 
 use super::KernelError;
+use super::chardev::{DevId, major};
 use super::dentry::DentryRef;
 use super::inode::{Inode, InodeId};
 use crate::util::kalloc::try_arc;
@@ -144,9 +145,7 @@ pub struct StatFs {
     pub f_namelen: u64,
 }
 
-// ============================================================================
 // Filesystem Magic Numbers (from Linux include/uapi/linux/magic.h)
-// ============================================================================
 
 /// Ramfs filesystem magic number
 pub const RAMFS_MAGIC: u64 = 0x858458f6;
@@ -154,13 +153,8 @@ pub const RAMFS_MAGIC: u64 = 0x858458f6;
 pub const TMPFS_MAGIC: u64 = 0x01021994;
 /// Procfs filesystem magic number
 pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
-/// FAT/VFAT filesystem magic number
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
 
-// ============================================================================
 // Linux ABI statfs Structure
-// ============================================================================
 
 /// Linux statfs structure (64-bit ABI)
 ///
@@ -222,7 +216,9 @@ impl StatFs {
             f_ffree: self.f_ffree as i64,
             f_fsid: [(dev_id & 0xFFFFFFFF) as i32, (dev_id >> 32) as i32],
             f_namelen: self.f_namelen as i64,
-            f_frsize: self.f_bsize as i64, // Same as bsize for simplicity
+            // No filesystem here has a fragment size of its own (Linux
+            // vfs_statfs: f_bsize where ->statfs leaves f_frsize 0)
+            f_frsize: self.f_bsize as i64,
             f_flags: st_flags as i64,
             f_spare: [0; 4],
         }
@@ -344,9 +340,6 @@ pub type FsSupers = LockedBy<WeakList<SInstanceA>, SbLists>;
 
 /// Filesystem type flags
 pub mod fs_flags {
-    /// Filesystem is in-memory (no backing device needed)
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const FS_IN_MEMORY: u32 = 0;
     /// Filesystem is pseudo (procfs, sysfs, etc.)
     pub const FS_PSEUDO: u32 = 1;
     /// Filesystem requires a backing block device
@@ -442,6 +435,15 @@ impl Drop for WriteAccess {
 crate::adapter!(pub SListA, SuperBlock, s_list);
 crate::adapter!(pub SInstanceA, SuperBlock, s_instances);
 crate::adapter!(pub MntInstanceA, super::mount::Mount, mnt_instance);
+// SAFETY: `SuperBlock`'s Drop takes itself off super_blocks and its
+// type's fs_supers under `SB_LOCK` before any field goes
+unsafe impl WeakAdapter for SListA {}
+// SAFETY: as `SListA`
+unsafe impl WeakAdapter for SInstanceA {}
+// SAFETY: a mount's one teardown (`Mount::cleanup`, from its Drop or
+// from the mntput that doomed it) takes it off its superblock's
+// `s_mounts` under that lock first
+unsafe impl WeakAdapter for MntInstanceA {}
 
 /// What sb_lock guards (Linux sb_lock): the list of every superblock
 /// (Linux super_blocks) and, through [`FsSupers`], each type's
@@ -668,40 +670,36 @@ pub fn kill_block_super(sb: &SuperBlock, g: SbUmount<'_>) {
 /// Anonymous device numbers (Linux unnamed_dev_ida): minors of major 0
 static UNNAMED_DEV_IDA: crate::util::ida::Ida = crate::util::ida::Ida::new();
 
-/// Bits of a device number's minor (Linux MINORBITS)
-const MINORBITS: u32 = 20;
-
 /// An anonymous device number (Linux get_anon_bdev): the lowest free
 /// minor of major 0 from 1 (an fsid of 0 counts as invalid), EMFILE once
 /// they are all taken. Called under sb_lock: the bitmap grows atomically
 /// (Linux GFP_ATOMIC).
-fn get_anon_bdev() -> Result<u32, KernelError> {
+fn get_anon_bdev() -> Result<DevId, KernelError> {
     use crate::mm::alloc::page_alloc::Gfp;
     use crate::util::kalloc::with_gfp;
-    let dev = with_gfp(Gfp::ATOMIC, || UNNAMED_DEV_IDA.try_alloc_min(1))?;
-    if dev >= 1 << MINORBITS {
-        UNNAMED_DEV_IDA.free(dev);
-        return Err(KernelError::ProcessFileLimit);
-    }
-    Ok(dev)
+    let minor = with_gfp(Gfp::ATOMIC, || UNNAMED_DEV_IDA.try_alloc_min(1))?;
+    DevId::try_new(major::UNNAMED, minor).ok_or_else(|| {
+        UNNAMED_DEV_IDA.free(minor);
+        KernelError::ProcessFileLimit
+    })
 }
 
 /// Give an anonymous device number back (Linux free_anon_bdev)
-fn free_anon_bdev(dev: u32) {
-    UNNAMED_DEV_IDA.free(dev & ((1 << MINORBITS) - 1));
+fn free_anon_bdev(dev: DevId) {
+    UNNAMED_DEV_IDA.free(dev.minor());
 }
 
 /// A new superblock's identity, an anonymous device number (Linux
 /// set_anon_super): `sget`'s `set`, under sb_lock
 pub fn set_anon_super(sb: &SuperBlock) -> Result<(), KernelError> {
-    sb.s_dev.store(get_anon_bdev()?, Ordering::Relaxed);
+    sb.s_dev.store(get_anon_bdev()?.encode(), Ordering::Relaxed);
     Ok(())
 }
 
 /// A device superblock's identity, its device's number (Linux
 /// set_bdev_super)
-fn set_bdev_super(sb: &SuperBlock, dev: u32) -> Result<(), KernelError> {
-    sb.s_dev.store(dev, Ordering::Relaxed);
+fn set_bdev_super(sb: &SuperBlock, dev: DevId) -> Result<(), KernelError> {
+    sb.s_dev.store(dev.encode(), Ordering::Relaxed);
     Ok(())
 }
 
@@ -795,7 +793,7 @@ fn sb_add(l: &mut SbLists, sb: &Arc<SuperBlock>) {
 /// __iterate_supers' step: skip SB_DYING, refcount_inc_not_zero); `cur`
 /// is held, so still listed. A dying one is skipped before any
 /// reference is taken: none is dropped under the lock.
-fn next_live<A: Adapter<Item = SuperBlock>>(
+fn next_live<A: WeakAdapter<Item = SuperBlock>>(
     cur: Option<&Arc<SuperBlock>>,
     on: impl Fn(&SbLists) -> &WeakList<A>,
 ) -> Option<Arc<SuperBlock>> {
@@ -821,12 +819,6 @@ pub fn iterate_supers(f: impl FnMut(&Arc<SuperBlock>)) {
     walk(f, |l| &l.supers, super_lock_shared);
 }
 
-/// `f` on every superblock of `fs_type` (Linux iterate_supers_type)
-#[cfg(test)]
-pub fn iterate_supers_type(fs_type: &'static FileSystemType, f: impl FnMut(&Arc<SuperBlock>)) {
-    walk(f, |l| fs_type.fs_supers.access(l), super_lock_shared);
-}
-
 /// `f` on every running superblock of `fs_type`, each held by an active
 /// reference taken without s_umount (Linux proc_invalidate_siblings_dcache:
 /// atomic_inc_not_zero(&sb->s_active), then deactivate_super): no wait
@@ -849,7 +841,7 @@ pub fn iterate_supers_trylock(f: impl FnMut(&Arc<SuperBlock>)) {
     walk(f, |l| &l.supers, super_trylock_shared);
 }
 
-fn walk<A: Adapter<Item = SuperBlock>>(
+fn walk<A: WeakAdapter<Item = SuperBlock>>(
     mut f: impl FnMut(&Arc<SuperBlock>),
     on: impl Fn(&SbLists) -> &WeakList<A>,
     lock: for<'a> fn(&'a SuperBlock) -> Option<sync::RwSemReadGuard<'a, ()>>,
@@ -1068,8 +1060,8 @@ pub fn get_tree_bdev(
         return Err(KernelError::InvalidArgument);
     }
     let bdev = lookup_bdev(fc.source)?;
-    let dev = bdev.dev.encode();
-    let test = |sb: &SuperBlock| sb.s_dev.load(Ordering::Relaxed) == dev;
+    let dev = bdev.dev;
+    let test = |sb: &SuperBlock| sb.dev() == dev;
     let sb = sget(fc, s_op, Some(&test), &|sb| set_bdev_super(sb, dev))?;
     if sb.has_root() {
         // Don't summarily change the RO/RW state (Linux): the active
@@ -1293,21 +1285,19 @@ impl SuperBlock {
     }
 
     /// Its device number (Linux s_dev)
-    pub fn dev(&self) -> u32 {
-        self.s_dev.load(Ordering::Relaxed)
+    pub fn dev(&self) -> DevId {
+        DevId::decode(self.s_dev.load(Ordering::Relaxed))
     }
 
     /// Its device number's major and minor (Linux MAJOR, MINOR)
     pub fn dev_major_minor(&self) -> (u32, u32) {
         let d = self.dev();
-        (d >> MINORBITS, d & ((1 << MINORBITS) - 1))
+        (u32::from(d.major()), d.minor())
     }
 
     /// Its device number as st_dev (Linux new_encode_dev)
     pub fn st_dev(&self) -> u64 {
-        let (ma, mi) = self.dev_major_minor();
-        let (ma, mi) = (u64::from(ma), u64::from(mi));
-        (mi & 0xff) | (ma << 8) | ((mi & !0xff) << 12)
+        u64::from(self.dev().to_user())
     }
 
     /// It has its root dentry: filled (Linux sb->s_root set)
@@ -1604,9 +1594,7 @@ impl SuperOps for NullSuperOps {}
 #[cfg(test)]
 pub static NULL_SUPER_OPS: NullSuperOps = NullSuperOps;
 
-// ============================================================================
 // Filesystem Type Registry
-// ============================================================================
 
 /// Linux file_systems_lock: a spin rwlock leaf, thread context only.
 /// Always grown via `grow_locked` and removed entries dropped outside the lock.

@@ -1,9 +1,10 @@
-//! PCI Host Controller Driver
+//! PCI core: configuration space access, bus scan, BARs
 //!
-//! Provides PCI configuration space access via I/O ports CF8/CFC
-//! and bus enumeration for device discovery.
-//!
-//! Functions are registered on the device core (`driver.rs`).
+//! Configuration space is reached through the `PciConfigAccess` the
+//! architecture installs (`init_config`): x86 port I/O (CF8/CFC,
+//! `arch/x86_64/pci_conf.rs`) or ECAM (`EcamConfigAccess`). `pci_scan`
+//! enumerates the bus; each function found is a `PciDevice`, registered
+//! on the device core (`driver.rs`).
 
 pub mod driver;
 #[cfg_attr(
@@ -28,9 +29,7 @@ use crate::printkln;
 use crate::util::error::KernelError;
 use crate::util::kalloc::box_nofail;
 
-// ============================================================================
 // PCI BAR Allocator (for platforms without firmware BAR assignment)
-// ============================================================================
 
 /// Cross-platform BAR address allocator
 ///
@@ -83,33 +82,6 @@ mod bar_alloc {
     }
 }
 
-/// PCI class codes
-#[expect(dead_code, reason = "PCI spec constant")]
-pub mod class {
-    pub const MASS_STORAGE: u8 = 0x01;
-    pub const NETWORK: u8 = 0x02;
-    pub const DISPLAY: u8 = 0x03;
-    pub const MULTIMEDIA: u8 = 0x04;
-    pub const MEMORY: u8 = 0x05;
-    pub const BRIDGE: u8 = 0x06;
-    pub const SERIAL_BUS: u8 = 0x0C;
-}
-
-/// PCI serial bus subclass codes
-#[expect(dead_code, reason = "PCI spec constant")]
-pub mod subclass {
-    pub const USB: u8 = 0x03;
-}
-
-/// USB programming interface codes
-#[expect(dead_code, reason = "PCI spec constant")]
-pub mod prog_if {
-    pub const UHCI: u8 = 0x00;
-    pub const OHCI: u8 = 0x10;
-    pub const EHCI: u8 = 0x20;
-    pub const XHCI: u8 = 0x30;
-}
-
 /// PCI configuration space offsets
 mod offset {
     pub const VENDOR_ID: u8 = 0x00;
@@ -144,7 +116,7 @@ mod status {
 pub mod cap_id {
     pub const PM: u8 = 0x01;
     pub const MSI: u8 = 0x05;
-    #[cfg_attr(not(test), expect(dead_code, reason = "PCI spec constant"))]
+    #[cfg(test)]
     pub const VNDR: u8 = 0x09;
     pub const MSIX: u8 = 0x11;
 }
@@ -200,9 +172,7 @@ pub mod command {
     pub const INTERRUPT_DISABLE: u16 = 1 << 10;
 }
 
-// ============================================================================
 // PCI Configuration Space Access Abstraction
-// ============================================================================
 
 /// Trait for PCI configuration space access
 ///
@@ -324,9 +294,7 @@ impl PciConfigAccess for EcamConfigAccess {
     }
 }
 
-// ============================================================================
 // Global PCI Config Accessor
-// ============================================================================
 
 /// Global PCI config access mechanism
 static PCI_CONFIG: Once<&'static dyn PciConfigAccess> = Once::new();
@@ -369,9 +337,7 @@ fn config() -> &'static dyn PciConfigAccess {
         .expect("PCI config access not initialized - call init_config() or init_ecam() first")
 }
 
-// ============================================================================
-// Legacy PCI Config Functions (now use trait)
-// ============================================================================
+// Config space access through the installed `PciConfigAccess`
 
 /// Read 32-bit value from PCI configuration space
 pub fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
@@ -830,11 +796,8 @@ impl PciDevice {
     /// the registration frees the line (Linux free_irq; INTx stays
     /// enabled at the device, so the driver first stops the device
     /// interrupting: a shared level-triggered line left asserted with
-    /// no handler to ack it is disabled as nobody cared)
-    ///
-    /// # Returns
-    /// The registration; NoDevice without an INTx line, the IRQ table's
-    /// error otherwise
+    /// no handler to ack it is disabled as nobody cared). NoDevice
+    /// without an INTx line, the IRQ table's error otherwise.
     pub fn request_irq<T: IrqHandler + 'static>(
         &self,
         handler: Arc<T>,

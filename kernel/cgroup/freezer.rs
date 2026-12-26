@@ -1,8 +1,8 @@
-//! Freezer controller - freeze/thaw task execution
+//! Freezer controller - the `cgroup.freeze` state
 //!
-//! The freezer controller allows stopping and resuming execution of all tasks
-//! in a cgroup. This is useful for checkpointing, debugging, and container
-//! migration.
+//! Linux's freezer stops and resumes every task of a cgroup. Here the
+//! frozen flag is stored and reported; no task is stopped by it (BUGS.md,
+//! "cgroup controller application gaps").
 //!
 //! # Control Files
 //!

@@ -244,10 +244,6 @@ struct RtcCharDev {
 }
 
 impl CharDevice for RtcCharDev {
-    fn name(&self) -> &str {
-        "rtc"
-    }
-
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
         Err(KernelError::OperationNotSupported)
     }
@@ -359,7 +355,7 @@ pub fn rtc_device_register(
 ) -> Result<RtcDevice, KernelError> {
     let index = RtcIndex::alloc()?;
     let id = index.0;
-    let devt = DevId::new(chr_major::RTC, id as u16);
+    let devt = DevId::new(chr_major::RTC, id);
     let dev_name = format!("rtc{id}");
     let display_name = format!("{drv_name} {}", parent.name());
 

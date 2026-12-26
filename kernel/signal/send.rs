@@ -354,9 +354,11 @@ pub(super) fn send_task_in(
     // A forced signal whose action is SIG_DFL (a blocked or ignored one
     // was reset by the caller) lifts a namespace init's protection
     // (Linux force_sig_info_to_task: SIGNAL_UNKILLABLE cleared); one
-    // init handles leaves it protected
+    // init handles leaves it protected, and so does any to a traced
+    // init (debugging does not leave init killable)
     let dfl = || action(&g, sig).is_default();
     if force
+        && !tg.traced
         && let Some(s) = tg.signal.as_ref()
         && s.unkillable()
         && dfl()
@@ -528,7 +530,10 @@ fn drops(g: &SigGuard<'_>, t: &crate::task::Task, state: &TaskSignalState, to: &
     if to.ty == PidType::Pid && t.has_flag(crate::task::pf::EXITING) {
         return true;
     }
-    if sig_ignored(state, g, sig, to.traced) || (to.init && init_ignores(state, g, sig)) {
+    // A tracer sees every signal but SIGKILL, an init's too (Linux
+    // sig_ignored: t->ptrace before sig_task_ignored)
+    let shown = to.traced && sig != SIGKILL;
+    if sig_ignored(state, g, sig, to.traced) || (to.init && !shown && init_ignores(state, g, sig)) {
         return true;
     }
     match to.ty {
@@ -706,13 +711,6 @@ pub fn send_group_signal(t: &Task, sig: Signal, info: SendInfo) -> KernelResult<
     send_task(t, sig, info, PidType::Tgid, false)
 }
 
-/// [`send_group_signal`] as one of a signal to every process (Linux
-/// kill_something_info: group_send_sig_info(.., PIDTYPE_MAX)): a fork
-/// in progress delays it for its child
-pub fn send_all_signal(t: &Task, sig: Signal, info: SendInfo) -> KernelResult<()> {
-    send_task(t, sig, info, PidType::Pgid, false)
-}
-
 /// `sig` with `info` to task `t` (`ty` Pid) or its thread group (Tgid),
 /// with no permission check, by a caller that may hold TASKLIST (read
 /// or write) or spin locks: sent in place under `t`'s siglock, nothing
@@ -806,6 +804,26 @@ pub fn kill_own_pgrp(
     pgrp_send(&table, pg, sig, info, &check, &mut gone)
 }
 
+/// `sig` from the kernel to each process of group `pg`, by a caller
+/// that holds TASKLIST (`table`; Linux __kill_pgrp_info(sig,
+/// SEND_SIG_PRIV, pgrp) under tasklist_lock); flushed entries go to
+/// `gone`
+pub fn kill_pgrp_in(
+    table: &crate::task::tasklist::GlobalTaskTable,
+    pg: &crate::task::pid::Pid,
+    sig: Signal,
+    gone: &mut SigPending,
+) {
+    let _ = pgrp_send(
+        table,
+        pg,
+        Ok(Some(sig)),
+        SendInfo::Kernel,
+        &|_, _| Ok(()),
+        gone,
+    );
+}
+
 /// [`kill_pgrp_info`]'s walk of group `pg`, under the caller's TASKLIST
 /// read hold; flushed entries go to `gone`
 fn pgrp_send(
@@ -827,6 +845,49 @@ fn pgrp_send(
         ok |= ret.is_ok();
     }
     if ok { Ok(()) } else { ret }
+}
+
+/// `sig` with `info` once to every process the caller's pid namespace
+/// numbers above 1, but the caller's own, after `check` of it (Linux
+/// kill_something_info, pid -1): the last result that is not EPERM (a
+/// bad number's EINVAL, a send's error; 0 if every one was EPERM),
+/// ESRCH if there was no such process; `sig` None only checks.
+///
+/// The task list is walked under TASKLIST's read lock and each process
+/// sent to in place, as [`kill_pgrp_info`] does (Linux: for_each_process
+/// under tasklist_lock), nothing allocated but each signal's queue
+/// entry.
+pub fn kill_all_info(
+    sig: KillSig,
+    info: SendInfo,
+    check: impl Fn(&Task, Option<Signal>) -> KernelResult<()>,
+) -> KernelResult<()> {
+    let ns = crate::task::pid::current_pid_ns();
+    let me = crate::task::current::current_pid();
+    // Flushed entries go after TASKLIST
+    let mut gone = SigPending::new();
+    let rcu = crate::sync::rcu::read_lock();
+    let table = TASKLIST.read();
+    let mut ret = Ok(());
+    let mut found = false;
+    let procs = table.iter().map(|v| v.task).filter(|t| t.tid() == t.pid);
+    for t in procs.filter(|t| t.pid != me && t.tgid_nr_ns(ns, &rcu) > 1) {
+        let r = sig.and_then(|s| {
+            check(t, s)?;
+            s.map_or(Ok(()), |s| {
+                send_task_in(t, s, info, PidType::Pgid, false, false, &mut gone)
+            })
+        });
+        found = true;
+        if !matches!(r, Err(KernelError::NotPermitted)) {
+            ret = r;
+        }
+    }
+    if found {
+        ret
+    } else {
+        Err(KernelError::NoProcess)
+    }
 }
 
 /// `sig` from the kernel to each process of the group `pg` names (Linux
@@ -853,9 +914,7 @@ pub fn kill_pgrp(
     kill_pgrp_info(&pg, sig, info, check)
 }
 
-// =============================================================================
 // Thread-group exit
-// =============================================================================
 
 /// `sig` kills the receiver's whole group on arrival (Linux sig_fatal
 /// and !sig_kernel_coredump in complete_signal): SIGKILL, or a SIG_DFL

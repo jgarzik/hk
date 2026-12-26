@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::paging;
 use crate::fs::KernelError;
 use crate::mm::alloc::page::{Page, phys_to_page};
-use crate::mm::cache::filemap::AS_SHMEM;
+use crate::mm::cache::filemap::AsFlags;
 use crate::mm::pgtable::pagewalk::{PteWalk, walk_pte_range};
 use crate::mm::pgtable::{PgTables, Pmd};
 use crate::mm::reclaim::swap::swapfile::swap_count;
@@ -84,9 +84,7 @@ fn line(out: &mut KVec<u8>, args: core::fmt::Arguments<'_>) -> Result<(), Kernel
     Ok(())
 }
 
-// ============================================================================
 // The line of /proc/<pid>/maps
-// ============================================================================
 
 /// What a maps line says before the name (Linux show_vma_header_prefix)
 struct Header {
@@ -159,9 +157,7 @@ fn show_map_vma(out: &mut KVec<u8>, map: &VmaMap, v: &Vma) -> Result<(), KernelE
     .show(out, &name)
 }
 
-// ============================================================================
 // Page counts
-// ============================================================================
 
 /// Fractional bits of the proportional sizes (Linux PSS_SHIFT)
 const PSS_SHIFT: u32 = 12;
@@ -363,7 +359,7 @@ fn show_vma_flags(out: &mut KVec<u8>, v: &Vma) -> Result<(), KernelError> {
     let shmem = v
         .file()
         .and_then(|x| x.get_inode())
-        .is_some_and(|i| i.i_mapping().has_flag(AS_SHMEM));
+        .is_some_and(|i| i.i_mapping().has_flag(AsFlags::SHMEM));
     let account = (!shared && v.is_writable()) || (shared && shmem);
     out.try_extend_from_slice(b"VmFlags: ")?;
     for (on, name) in [

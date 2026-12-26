@@ -102,12 +102,6 @@ pub trait MqOps: Send {
     fn complete(&mut self, done: &mut RequestList);
     /// Requests it can have started at once (Linux tag set queue_depth)
     fn depth(&self) -> usize;
-    /// The driver's own type, for its remove to take apart (`release`)
-    #[expect(
-        dead_code,
-        reason = "implemented by ModMqOps in module/drv_exports/blk.rs"
-    )]
-    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send>;
 }
 
 /// Cache-line-aligned wrapper preventing false sharing across per-CPU /
@@ -695,9 +689,6 @@ mod tests {
         fn depth(&self) -> usize {
             2
         }
-        fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
-            self
-        }
     }
 
     fn bio(nowait: bool) -> Box<Bio> {
@@ -785,9 +776,6 @@ mod tests {
         fn depth(&self) -> usize {
             4
         }
-        fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
-            self
-        }
     }
 
     /// A request the driver refuses for want of room (virtio-blk: no
@@ -840,9 +828,6 @@ mod tests {
         fn complete(&mut self, _done: &mut RequestList) {}
         fn depth(&self) -> usize {
             4
-        }
-        fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
-            self
         }
     }
 

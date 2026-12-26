@@ -31,7 +31,7 @@ use crate::sync::Mutex;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kalloc::{arc_nofail, try_arc};
+use crate::util::kalloc::try_arc;
 
 /// [`PollConsumer`] adapter for an AIO `IOCB_CMD_POLL` [`Kiocb`]
 /// (Linux `aio_poll_wake`).
@@ -61,19 +61,20 @@ impl PollConsumer for AioPollConsumer {
 struct AioPollSink<'a> {
     reg: &'a mut Option<PollReg>,
     consumer: Arc<dyn PollConsumer>,
-    /// A second queue (`EINVAL`), or no memory for the entry (`ENOMEM`).
+    /// A second queue (`EINVAL`), or no memory for the entry (`EAGAIN`:
+    /// the entry is part of Linux's aio_kiocb, see `aio_poll`).
     error: Option<KernelError>,
 }
 
 impl PollQueue for AioPollSink<'_> {
-    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner) {
+    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
         if self.reg.is_some() {
             self.error = Some(KernelError::InvalidArgument);
             return;
         }
-        match PollReg::register(wq, self.consumer.clone(), owner) {
+        match PollReg::register(wq, self.consumer.clone(), owner, key) {
             Ok(reg) => *self.reg = Some(reg),
-            Err(e) => self.error = Some(e),
+            Err(_) => self.error = Some(KernelError::WouldBlock),
         }
     }
 }
@@ -97,23 +98,37 @@ pub struct PollIocb {
     st: IrqSpinlock<PollSt>,
     /// The request while it waits (its completion's reference)
     me: crate::sync::Spinlock<Option<Arc<Kiocb>>>,
+    /// The request the work is for, set once it exists (`bind`)
+    owner: Arc<spin::Once<Weak<Kiocb>>>,
     work: Arc<IrqSpinlock<Work>>,
 }
 
 impl PollIocb {
-    fn new(events: u32, me: &Weak<Kiocb>) -> Self {
-        let w = me.clone();
-        Self {
+    /// A poll part for a request not yet made (Linux embeds the work in
+    /// the aio_kiocb; here it is allocated first, so that it can fail):
+    /// ENOMEM
+    fn new(events: u32) -> KernelResult<Self> {
+        let owner: Arc<spin::Once<Weak<Kiocb>>> = try_arc(spin::Once::new())?;
+        let w = owner.clone();
+        let work = try_arc(IrqSpinlock::new(Work::try_new(move || {
+            if let Some(k) = w.get().and_then(Weak::upgrade) {
+                complete_work(&k);
+            }
+        })?))?;
+        Ok(Self {
             events,
             reg: Mutex::new(None),
             st: IrqSpinlock::new(PollSt::default()),
             me: crate::sync::Spinlock::new(None),
-            work: arc_nofail(IrqSpinlock::new(Work::new(move || {
-                if let Some(k) = w.upgrade() {
-                    complete_work(&k);
-                }
-            }))),
-        }
+            owner,
+            work,
+        })
+    }
+
+    /// `k` is the request this is the poll part of: before the work
+    /// can be queued
+    fn bind(&self, k: &Arc<Kiocb>) {
+        self.owner.call_once(|| Arc::downgrade(k));
     }
 
     /// Queue the work, or have it run once more (any context)
@@ -210,15 +225,19 @@ pub fn aio_poll(b: Base, buf: u64, offset: i64, nbytes: u64, rw_flags: i32) -> K
     }
     // demangle_poll is the identity on x86-64 and arm64
     let events = u32::from(buf as u16 | POLLERR | POLLHUP);
-    let k = Kiocb::new_with(b, |me| Op::Poll(PollIocb::new(events, me)))?;
+    // The request with its work and wait entry is one allocation in
+    // Linux (aio_get_req), whose failure is EAGAIN
+    let again = |_| KernelError::WouldBlock;
+    let k = Kiocb::new(b, Op::Poll(PollIocb::new(events).map_err(again)?))?;
+    let p = poll_of(&k);
+    p.bind(&k);
     let consumer: Arc<dyn PollConsumer> = match try_arc(AioPollConsumer(Arc::downgrade(&k))) {
         Ok(c) => c,
         Err(e) => {
             k.abandon();
-            return Err(e);
+            return Err(again(e));
         }
     };
-    let p = poll_of(&k);
     *p.me.lock() = Some(k.clone());
     // Held across the poll (which may sleep) and the decision below: the
     // work, should a wakeup queue it meanwhile, waits for both
@@ -230,16 +249,16 @@ pub fn aio_poll(b: Base, buf: u64, offset: i64, nbytes: u64, rw_flags: i32) -> K
             error: None,
         };
         let mut pt = PollTable::new(&mut sink);
-        pt.key = events;
         let mask = u32::from(k.file().poll(Some(&mut pt))) & events;
         (mask, sink.reg.is_some(), sink.error)
     };
     // Linux: EINVAL for a file that registers on no queue and is not
-    // ready ("same as no support for IOCB_CMD_POLL")
+    // ready ("same as no support for IOCB_CMD_POLL"); one whose entry
+    // could not be made keeps that error
     let mut err = if queued {
         error
     } else {
-        Some(KernelError::InvalidArgument)
+        error.or(Some(KernelError::InvalidArgument))
     };
     let mut mask = mask;
     let ctx = k.ctx().clone();

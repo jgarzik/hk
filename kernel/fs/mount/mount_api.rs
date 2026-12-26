@@ -40,9 +40,7 @@ use crate::util::error::KernelResult;
 use crate::util::kalloc::try_arc;
 use crate::util::pod::IntoBytes;
 
-// ============================================================================
 // Linux UAPI constants & structures (include/uapi/linux/mount.h)
-// ============================================================================
 
 const FSOPEN_CLOEXEC: u32 = 0x0000_0001;
 
@@ -242,9 +240,7 @@ impl Default for UserStatMount {
     }
 }
 
-// ============================================================================
 // FsContext anonymous file (Linux fs/fsopen.c `fscontext_fops`)
-// ============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FcPhase {
@@ -463,7 +459,8 @@ fn parse_mount_setattr_bits(attr_set: u64, attr_clr: u64) -> Result<(u32, u32), 
     if (attr_set | attr_clr) & !MOUNT_ATTR_KNOWN != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    // MOUNT_ATTR_IDMAP cannot be cleared and requires idmapped mounts (not yet implemented).
+    // MOUNT_ATTR_IDMAP is not cleared alone (Linux build_mount_idmapped),
+    // and setting it needs idmapped mounts, which hk has none of (BUGS.md)
     if attr_clr & MOUNT_ATTR_IDMAP != 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -555,9 +552,7 @@ fn install_opath_fd(path: Path, cloexec: bool) -> KernelResult<i64> {
     Ok(i64::from(fd))
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
 /// `fsopen(const char *fs_name, unsigned int flags)` (syscall 430).
 pub fn sys_fsopen(fs_name_ptr: UserPtr<u8>, flags: u32) -> KernelResult<i64> {
@@ -756,7 +751,7 @@ fn fsconfig_set_binary(
     if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
         return Err(KernelError::Busy);
     }
-    // No filesystem currently accepts binary mount params.
+    // No filesystem takes a binary mount parameter
     Err(KernelError::InvalidArgument)
 }
 

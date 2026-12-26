@@ -332,7 +332,7 @@ fn run_queue(me: u32) {
 /// state owned by an IrqSpinlock, could deadlock (reported once)
 fn check_context() {
     // An IrqSpinlock raises the preempt count with interrupts off; a
-    // spin Mutex raises it too, but its waiters spin with interrupts on
+    // Spinlock raises it too, but its waiters spin with interrupts on
     // and so answer the call (Linux flushes TLBs under spinlocks too)
     if CurrentArch::interrupt_depth() > 0
         || (crate::arch::preempt_count() > 0 && crate::sync::irqs_disabled())

@@ -13,7 +13,7 @@ use core::any::Any;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
-use crate::fs::chardev::{CharDevice, DevId, register_misc_device};
+use crate::fs::chardev::{CharDevice, register_misc_device};
 use crate::fs::dac::{MAY_WRITE, generic_permission};
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef, d_path};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, FileRef, flags as fflags};
@@ -43,7 +43,7 @@ use crate::util::pod::IntoBytes;
 pub const AUTOFS_SUPER_MAGIC: u64 = 0x0187;
 
 /// Misc device minor number for `/dev/autofs` (Linux `AUTOFS_MINOR`).
-const AUTOFS_MINOR: u16 = 235;
+const AUTOFS_MINOR: u32 = 235;
 
 /// Autofs protocol v5 constants (`include/uapi/linux/auto_fs.h`).
 const AUTOFS_MIN_PROTO_VERSION: u32 = 3;
@@ -54,8 +54,6 @@ const AUTOFS_PROTO_SUBVERSION: u32 = 5;
 const AUTOFS_DEV_IOCTL_VERSION_MAJOR: u32 = 1;
 const AUTOFS_DEV_IOCTL_VERSION_MINOR: u32 = 1;
 
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const AUTOFS_TYPE_ANY: u32 = 0;
 pub const AUTOFS_TYPE_INDIRECT: u32 = 1;
 pub const AUTOFS_TYPE_DIRECT: u32 = 2;
 pub const AUTOFS_TYPE_OFFSET: u32 = 4;
@@ -365,9 +363,7 @@ pub fn sb_autofs_type(sb: &SuperBlock) -> Option<u32> {
     sb_info(sb).map(|s| s.autofs_type())
 }
 
-// ============================================================================
 // Autofs Inode / Directory / File Operations
-// ============================================================================
 
 enum AutofsInodeData {
     Dir {
@@ -909,9 +905,7 @@ static AUTOFS_DOPS: DentryOps = DentryOps {
     ..DentryOps::NONE
 };
 
-// ============================================================================
 // Mount Option Parsing & Superblock Lifecycle
-// ============================================================================
 
 struct AutofsOpts {
     pipefd: Option<i32>,
@@ -1013,8 +1007,7 @@ fn fill_super(
         _ => fget(crate::task::Fd::from_raw(pipefd))?,
     };
 
-    let (maj, min) = sb.dev_major_minor();
-    let dev_user = DevId::new(maj as u16, min as u16).to_user() as u32;
+    let dev_user = sb.dev().to_user();
     let version = opts.max_proto.min(AUTOFS_PROTO_VERSION);
 
     let sbi = try_arc(AutofsSbInfo {
@@ -1079,17 +1072,11 @@ fn autofs_kill_sb(sb: &SuperBlock, g: SbUmount<'_>) {
 pub static AUTOFS_TYPE: FileSystemType =
     FileSystemType::new_static("autofs", fs_flags::FS_PSEUDO, autofs_mount, autofs_kill_sb);
 
-// ============================================================================
 // `/dev/autofs` Misc Character Device (`AUTOFS_DEV_IOCTL_*`)
-// ============================================================================
 
 struct AutofsDevCharDevice;
 
 impl CharDevice for AutofsDevCharDevice {
-    fn name(&self) -> &str {
-        "autofs"
-    }
-
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
         Err(KernelError::InvalidArgument)
     }

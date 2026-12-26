@@ -32,6 +32,7 @@ pub mod task_work;
 pub mod tasklist;
 pub mod ucount;
 pub mod umh;
+pub mod unshare;
 pub mod workqueue;
 pub use cap::{
     CAP_AUDIT_CONTROL, CAP_BLOCK_SUSPEND, CAP_BPF, CAP_CHECKPOINT_RESTORE, CAP_CHOWN,
@@ -158,7 +159,6 @@ pub type Tid = u64;
 /// is cleared
 pub fn nproc_exec_check() -> KernelResult<()> {
     let me = current::current();
-    // rlimit() takes TASKLIST: decide before locking it
     let over = with_current_cred(|c| nproc_overlimit(&c.ucounts));
     let table = tasklist::TASKLIST.read();
     let Some(t) = table.view(&me) else {
@@ -198,9 +198,7 @@ pub const PRIO_MIN: i32 = -20;
 /// Maximum nice value (lowest priority)
 pub const PRIO_MAX: i32 = 19;
 
-// =============================================================================
 // Linux scheduling policy constants (from include/uapi/linux/sched.h)
-// =============================================================================
 
 /// SCHED_NORMAL: Default CFS (Completely Fair Scheduler) policy
 pub const SCHED_NORMAL: i32 = 0;
@@ -219,9 +217,7 @@ pub const SCHED_DEADLINE: i32 = 6;
 /// When set, child processes will not inherit privileged scheduling policies
 pub const SCHED_RESET_ON_FORK: i32 = 0x40000000;
 
-/// Minimum real-time priority (for SCHED_FIFO/RR)
-pub const MIN_RT_PRIO: i32 = 1;
-/// Maximum real-time priority (for SCHED_FIFO/RR)
+/// Maximum real-time priority (for SCHED_FIFO/RR; the minimum is 1)
 pub const MAX_RT_PRIO: i32 = 99;
 
 /// sched_param structure for sched_setparam/sched_getparam
@@ -248,9 +244,6 @@ pub fn is_valid_policy(policy: i32) -> bool {
         SCHED_NORMAL | SCHED_FIFO | SCHED_RR | SCHED_BATCH | SCHED_IDLE
     )
 }
-
-/// Round-robin time slice in nanoseconds (default: 100ms like Linux)
-pub const RR_TIMESLICE_NS: u64 = 100_000_000;
 
 /// Kind of task
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,9 +281,7 @@ impl ExitState {
     }
 }
 
-// =============================================================================
 // prctl state (PR_SET_NAME, PR_SET_DUMPABLE, etc.)
-// =============================================================================
 
 /// prctl operation codes
 pub mod prctl_ops {
@@ -369,9 +360,6 @@ pub mod dumpable {
     pub const SUID_DUMP_DISABLE: u8 = 0;
     /// Dumpable by user (default)
     pub const SUID_DUMP_USER: u8 = 1;
-    /// Dumpable by root only
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SUID_DUMP_ROOT: u8 = 2;
 }
 
 /// Default timer slack in nanoseconds (Linux TASK_TIMER_SLACK: 50 us)
@@ -505,13 +493,17 @@ pub mod pf {
     /// Its CPU affinity is not the user's to change (Linux
     /// PF_NO_SETAFFINITY): every hk kernel thread is bound to its CPU
     pub const NO_SETAFFINITY: u32 = 0x0400_0000;
-    /// A cgroup v2 `memory.max` charge failed on this task; prevents
-    /// `pagefault_out_of_memory()` from escalating to system-wide OOM
+    /// A cgroup v2 `memory.max` charge failed on this task:
+    /// `pagefault_out_of_memory()` settles the cgroup's OOM
     pub const MEMCG_OOM: u32 = 0x0040_0000;
     /// Currently inside `mm::vma::fault::handle_mm_fault`: memcg charge breaches
     /// defer OOM kill/wait to `pagefault_out_of_memory()` after `mmap_lock`
     /// is released (Linux `mem_cgroup_oom_synchronize`).
     pub const IN_PAGEFAULT: u32 = 0x0080_0000;
+    /// Inside `util::kalloc::may_fail`: the heap allocations made now
+    /// have an error path, so they are not `Gfp::NOFAIL` (Linux says it
+    /// in the GFP of each call; hk's heap takes none)
+    pub const KMALLOC_MAYFAIL: u32 = 0x0100_0000;
 }
 
 /// An io thread's function and its argument (`fork::create_io_thread`)
@@ -557,7 +549,7 @@ pub mod tif {
 /// A task (thread or process; Linux task_struct), shared as
 /// [`TaskRef`]: the task table, run queues and lookups hold references
 ///
-/// Seven kinds of fields:
+/// The kinds of fields:
 /// - fixed at creation: `tid`, `pid`, `pid_ns`, `kind`, `kstack_top`;
 /// - hot counters, flags, and lock-free task settings: atomics written
 ///   by the task itself (or its creator before it first runs, or sibling
@@ -742,7 +734,8 @@ pub struct Task {
     pub io_uring: spin::Once<Arc<crate::io::io_uring::Tctx>>,
     /// The vforking parent's completion until this task execs or exits
     /// (Linux vfork_done): set by the parent before the task runs, taken
-    /// once by the task
+    /// once by the task, or cleared by a parent whose wait was killed,
+    /// under the task's `alloc_lock`
     pub vfork_done: AtomicPtr<crate::sync::completion::Completion>,
     /// Next task on the `wake_q::WakeQ` it is queued on (Linux
     /// task->wake_q): null when on none
@@ -761,7 +754,8 @@ pub struct Task {
     /// this is `0` before replacing or dropping credentials, making `&Cred`
     /// borrows sound without disabling preemption or cloning.
     pub(super) cred_borrows: AtomicU32,
-    /// Linux task_lock(p) (p->alloc_lock): guards the cells below.
+    /// Linux task_lock(p) (p->alloc_lock): guards the cells below and
+    /// the taking of `vfork_done`.
     /// Spinlock, thread context only; order TASKLIST -> pidmap ->
     /// alloc_lock -> `sig`; only memory is freed under it (rule 4: the
     /// old value is taken or replaced under it, dropped after)
@@ -878,7 +872,10 @@ pub struct Task {
     /// is never in the table)
     inner: TableCell<Option<TaskInner>>,
     /// Per-task lockdep held sleeping-lock stack (zero-sized without `lockdep`)
-    #[cfg_attr(not(feature = "lockdep"), expect(dead_code))]
+    #[cfg_attr(
+        not(feature = "lockdep"),
+        expect(dead_code, reason = "read by the lockdep build only")
+    )]
     pub(crate) lockdep_sleep: crate::sync::lockdep::SleepStack,
 }
 
@@ -898,9 +895,7 @@ pub struct TaskInner {
     /// `cred::switch_cred_namespaces`. `None` for kernel threads (the
     /// initial one, always active).
     user_ns: Option<crate::ns::NsActive<crate::ns::UserNamespace>>,
-    // =========================================================================
     // Exit handling (like Linux task_struct exit fields)
-    // =========================================================================
     /// Signal to send to parent on exit (default SIGCHLD, from clone3
     /// exit_signal; -1 for a thread, Linux)
     exit_signal: crate::signal::ExitSignal,
@@ -1124,11 +1119,16 @@ impl<T> CurrentCell<T> {
 /// An owner field (Linux current->mm, ->files): the owning task reads it
 /// without a lock; others read it under the task's `alloc_lock`; it
 /// changes only under `alloc_lock`, by the owner or before the task
-/// first runs (`io_context`: by anyone, so read under the lock only)
+/// first runs (`io_context`: by anyone, so read under the lock only).
+/// The owner's lock-free reference ends before the owner next replaces
+/// the field: a replacement frees what the reference points into.
 pub struct OwnCell<T>(UnsafeCell<T>);
 
-// SAFETY: see the access rules above (enforced by `Task`'s unsafe API)
-unsafe impl<T: Send> Sync for OwnCell<T> {}
+// SAFETY: the access rules above (enforced by `Task`'s unsafe API) keep
+// writes exclusive. The owner and a lock holder read the value at the
+// same time through `&T` (`T: Sync`), and a replaced value leaves on
+// whichever thread replaced it (`T: Send`).
+unsafe impl<T: Send + Sync> Sync for OwnCell<T> {}
 
 impl<T> OwnCell<T> {
     pub const fn new(v: T) -> Self {
@@ -1142,18 +1142,26 @@ impl<T> OwnCell<T> {
     }
 
     /// # Safety
-    /// The caller owns the task, or holds its `alloc_lock`.
+    /// The caller holds the task's `alloc_lock` for as long as it uses
+    /// the reference, or owns the task (or runs in its stead: the
+    /// context switch, the creator of a task not yet started) and lets
+    /// go of the reference before the field is next replaced.
     unsafe fn get(&self) -> &T {
-        // SAFETY: no writer runs meanwhile: writers are the owner (not
-        // reading now, or this is it) under `alloc_lock`
+        // SAFETY: no writer runs meanwhile: a writer holds `alloc_lock`
+        // and is the owner, whose own references are gone by then (the
+        // contract above)
         unsafe { &*self.0.get() }
     }
 
     /// # Safety
     /// The task's `alloc_lock` is held, and the caller owns the task or
-    /// it has not run yet; no reference from `get` is live.
+    /// it has not run yet (`io_context`: or the field is never read
+    /// without the lock).
     unsafe fn replace(&self, v: T) -> T {
-        // SAFETY: see above
+        // SAFETY: no reference from `get` is live: a lock holder's ends
+        // with the lock, held here; the owner's ends before the owner
+        // replaces the field (`get`'s contract), and the owner is the
+        // caller
         unsafe { core::mem::replace(&mut *self.0.get(), v) }
     }
 }
@@ -1445,7 +1453,9 @@ impl TaskLock<'_> {
     /// (the owner rule, [`OwnCell`]).
     pub fn set_sysvsem(&mut self, u: Option<Arc<SemUndoList>>) -> Option<Arc<SemUndoList>> {
         self.owner_check();
-        // SAFETY: alloc_lock is held (the guard), the owner rule checked
+        // SAFETY: alloc_lock is held (the guard), the owner rule
+        // checked; the owner's lock-free references are gone
+        // (`Task::sysvsem`'s contract)
         unsafe { self.task.sysvsem.replace(u) }
     }
 
@@ -1466,7 +1476,9 @@ impl TaskLock<'_> {
     /// yet (the owner rule, [`OwnCell`])
     pub fn set_mm(&mut self, mm: Option<crate::mm::MmRef>) -> Option<crate::mm::MmRef> {
         self.owner_check();
-        // SAFETY: alloc_lock is held (the guard), the owner rule checked
+        // SAFETY: alloc_lock is held (the guard), the owner rule
+        // checked; the owner's lock-free references are gone
+        // (`Task::mm`'s contract)
         unsafe { self.task.mm.replace(mm) }
     }
 
@@ -1687,8 +1699,11 @@ impl Task {
     }
 
     /// The boot task (Linux init_task): current on every CPU until its
-    /// first switch, root, never in the task table
-    pub const fn boot(kstack_top: u64) -> Self {
+    /// first switch, root, never in the task table. Private to the task
+    /// code: the one `Task` outside an `Arc` is the static
+    /// `INIT_TASK`, which [`tasklist::task_ref`] relies on (a host test
+    /// that wants another puts it in an `Arc`).
+    const fn boot(kstack_top: u64) -> Self {
         task_literal! {
             tid: 0,
             pid: 0,
@@ -2039,7 +2054,9 @@ impl Task {
     ///
     /// # Safety
     /// The caller is the task itself, or it is not running (the
-    /// context switch): only the task itself changes it.
+    /// context switch, its creator): only the task itself changes it.
+    /// The reference is let go before the address space is next
+    /// replaced ([`TaskLock::set_mm`]).
     pub unsafe fn mm(&self) -> &Option<crate::mm::MmRef> {
         // SAFETY: see above
         unsafe { self.mm.get() }
@@ -2048,7 +2065,9 @@ impl Task {
     /// The descriptor table, lock-free
     ///
     /// # Safety
-    /// The caller is the task itself.
+    /// The caller is the task itself, and lets go of the reference
+    /// before it next replaces the field (the `TaskLock` setter of the
+    /// same name).
     pub unsafe fn files(&self) -> &Option<Arc<fdtable::Files>> {
         // SAFETY: see above
         unsafe { self.files.get() }
@@ -2103,12 +2122,10 @@ impl Task {
         self.comm[1].store(hi, Ordering::Relaxed);
     }
 
-    /// The name, lock-free
-    ///
-    /// # Safety
-    /// Retained as `unsafe` for signature compatibility with peer lock-free
-    /// accessors; reads atomic words and is race-free.
-    pub unsafe fn comm(&self) -> [u8; 16] {
+    /// The name, lock-free: two atomic words, so a reader racing
+    /// `set_comm` may see half of each name (Linux reads `comm` the
+    /// same way outside task_lock)
+    pub fn comm(&self) -> [u8; 16] {
         self.load_comm()
     }
 
@@ -2204,9 +2221,7 @@ pub fn self_exec_id(t: &Task) -> u64 {
         .map_or(0, |p| p.exec_gen())
 }
 
-// =============================================================================
 // RLIMIT_NPROC (Linux UCOUNT_RLIMIT_NPROC on the real cred's ucounts)
-// =============================================================================
 
 /// `u`'s tasks exceed the caller's RLIMIT_NPROC (Linux
 /// is_rlimit_overlimit)
@@ -2272,18 +2287,6 @@ pub(super) fn flag_nproc_exceeded(new: &Cred) {
         }
     }
 }
-
-// =============================================================================
-// Per-task Thread-Local Storage (TLS) pointer
-// =============================================================================
-//
-// `Task.tls` (Linux thread.fsbase / thread.uw.tp_value): written by the
-// task itself (arch_prctl, the switch-out save) or its creator, read at
-// switch-in.
-
-// =============================================================================
-// Cgroup file descriptor lookup (for CLONE_INTO_CGROUP)
-// =============================================================================
 
 /// The cgroup the caller's CLONE_INTO_CGROUP fd names (Linux
 /// cgroup_get_from_file): EBADF for no file or a file that is not a
@@ -2417,7 +2420,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "set_cred while credentials are borrowed")]
     fn set_cred_panics_while_borrowed() {
-        let task = Task::boot(0);
+        let task = Arc::new(Task::boot(0));
         task.cred_borrows.fetch_add(1, Ordering::Acquire);
         let new = Arc::new(Cred::new(Uid::new(1000), Gid::new(1000)));
         // SAFETY: host unit test verifying the borrow-count guard panics

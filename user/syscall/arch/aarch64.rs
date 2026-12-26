@@ -583,6 +583,39 @@ pub fn sys_mknod(pathname: &CStr, mode: u32, dev: u64) -> i64 {
     sys_mknodat(AT_FDCWD, pathname, mode, dev)
 }
 
+/// utimes(pathname, times) - compatibility wrapper (utimensat, as libc
+/// calls it)
+#[inline(always)]
+pub fn sys_utimes(pathname: Option<&CStr>, times: Option<&[Timeval; 2]>) -> i64 {
+    sys_futimesat(AT_FDCWD, pathname, times)
+}
+
+/// futimesat(dirfd, pathname, times) - compatibility wrapper (utimensat
+/// without flags, as Linux do_futimesat)
+#[inline(always)]
+pub fn sys_futimesat(dirfd: i32, pathname: Option<&CStr>, times: Option<&[Timeval; 2]>) -> i64 {
+    let ts = times.map(|t| {
+        [&t[0], &t[1]].map(|v| Timespec {
+            tv_sec: v.tv_sec,
+            tv_nsec: v.tv_usec * 1000,
+        })
+    });
+    sys_utimensat(dirfd, pathname, ts.as_ref(), 0)
+}
+
+/// utime(pathname, times) - compatibility wrapper; `times` is struct
+/// utimbuf (actime, modtime)
+#[inline(always)]
+pub fn sys_utime(pathname: Option<&CStr>, times: Option<&[i64; 2]>) -> i64 {
+    let ts = times.map(|t| {
+        t.map(|s| Timespec {
+            tv_sec: s,
+            tv_nsec: 0,
+        })
+    });
+    sys_utimensat(AT_FDCWD, pathname, ts.as_ref(), 0)
+}
+
 /// symlink(target, linkpath) - compatibility wrapper
 #[inline(always)]
 pub fn sys_symlink(target: &CStr, linkpath: &CStr) -> i64 {

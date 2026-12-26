@@ -31,9 +31,7 @@ use ctx::{CtxRef, Kioctx};
 use kiocb::Base;
 use ring::{AIO_RING_FOPS, AioRing, ring_size};
 
-// ============================================================================
 // Limits (Linux aio_nr, aio_max_nr: /proc/sys/fs/aio-nr, aio-max-nr)
-// ============================================================================
 
 /// Events asked for by every live context (Linux aio_nr under
 /// aio_nr_lock: system-wide by definition)
@@ -86,9 +84,7 @@ pub static AIO_CTLS: &[crate::sysctl::Ctl] = &[
     },
 ];
 
-// ============================================================================
 // The address space's contexts (Linux mm->ioctx_table, mm->ioctx_lock)
-// ============================================================================
 
 /// An address space's AIO contexts by id (Linux kioctx_table): a spin
 /// leaf, thread context; taken under the mmap_lock by mremap
@@ -197,9 +193,7 @@ fn lookup(ctx_id: u64) -> KernelResult<CtxRef> {
     CtxRef::get(c).ok_or(KernelError::InvalidArgument)
 }
 
-// ============================================================================
 // io_setup / io_destroy (Linux ioctx_alloc, kill_ioctx)
-// ============================================================================
 
 /// Map `ring` shared into the current address space (Linux
 /// aio_setup_ring: do_mmap of the "[aio]" file, VM_DONTCOPY: a child
@@ -320,9 +314,7 @@ pub fn exit_aio(table: &IoctxTable) {
     }
 }
 
-// ============================================================================
 // io_submit / io_cancel
-// ============================================================================
 
 /// One event slot taken for a request, given back unless it was issued
 struct Slot<'a>(&'a Kioctx, bool);
@@ -442,9 +434,7 @@ pub fn sys_io_cancel(ctx_id: u64, iocb: u64, _result: u64) -> KernelResult<i64> 
     Err(KernelError::InProgress)
 }
 
-// ============================================================================
 // io_getevents / io_pgetevents
-// ============================================================================
 
 /// A relative __kernel_timespec as a CLOCK_MONOTONIC deadline (Linux
 /// timespec64_to_ktime, unvalidated: negative is now); 0 stays 0 (no

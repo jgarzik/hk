@@ -480,8 +480,6 @@ pub fn softnet_napi(p: Arc<dyn NapiPoll>) -> Arc<Napi> {
     n
 }
 
-static SOFTNET_STARTED: AtomicU32 = AtomicU32::new(0);
-
 fn this_softnet() -> &'static Softnet {
     SOFTNET.this()
 }
@@ -512,7 +510,6 @@ pub fn softnet_init() {
             Err(e) => crate::printkln!("net: cannot start softnet/{}: {:?}", cpu, e),
         }
     }
-    SOFTNET_STARTED.store(started, Ordering::Release);
     crate::printkln!("net: {} softnet threads", started);
 }
 
@@ -619,19 +616,6 @@ pub fn netif_rx(skb: Box<SkBuff>) -> bool {
     true
 }
 
-/// Process the backlog the calling task last queued to (Linux: softirqs
-/// run at `local_bh_enable()` right after `dev_queue_xmit`, so loopback
-/// traffic is delivered before `sendto()` returns).
-///
-/// Call only at a point where the caller holds no locks (end of a socket
-/// send; never under a socket lock: delivery takes socket locks). If the
-/// softnet thread is mid-round, the packets are left to it.
-///
-/// A send may sleep between its transmits (a user copy that faults) and
-/// resume on another CPU: the backlog is the one `netif_rx` last used
-/// (`Task.rx_cpu`), possibly another CPU's (deviation: Linux processes
-/// only the local CPU's softirqs). Packets queued before an earlier move
-/// still arrive, through that CPU's softnet thread.
 /// Serialize host unit tests that share CPU 0's `SOFTNET.backlog` under
 /// parallel `cargo test` threads.
 #[cfg(test)]
@@ -640,8 +624,22 @@ pub(crate) fn test_backlog_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Flush the calling CPU's backlog queue immediately (Linux `local_bh_enable` ->
-/// `net_rx_action` for loopback frames).
+/// Process the backlog the calling task last queued to (Linux: softirqs
+/// run at `local_bh_enable()` right after `dev_queue_xmit`, so loopback
+/// traffic is delivered before `sendto()` returns).
+///
+/// Call only at a point where the caller holds no spin lock (delivery
+/// takes them, a socket's `slock` among them): the end of a socket
+/// call, or a TCP socket's owner after each segment
+/// (`netif_rx_flush_sent`), whose own input then waits in the socket's
+/// backlog. If the softnet thread is mid-round, the packets are left to
+/// it.
+///
+/// A send may sleep between its transmits (a user copy that faults) and
+/// resume on another CPU: the backlog is the one `netif_rx` last used
+/// (`Task.rx_cpu`), possibly another CPU's (deviation: Linux processes
+/// only the local CPU's softirqs). Packets queued before an earlier move
+/// still arrive, through that CPU's softnet thread.
 pub fn netif_rx_flush_local() {
     let cpu = match crate::task::current::current()
         .rx_cpu
@@ -686,6 +684,17 @@ pub fn netif_rx_flush_local() {
         // Budget spent: the rest is the thread's
         sd.poll_list.lock().push_back(napi);
         sd.wq.wake_all();
+    }
+}
+
+/// `netif_rx_flush_local` if the calling task queued to a backlog since
+/// its last flush (Linux local_softirq_pending at local_bh_enable): for
+/// a sender to call after each packet, at no cost when the packet left
+/// through a NIC
+pub fn netif_rx_flush_sent() {
+    let cur = crate::task::current::current();
+    if cur.rx_cpu.load(Ordering::Relaxed) != u32::MAX {
+        netif_rx_flush_local();
     }
 }
 

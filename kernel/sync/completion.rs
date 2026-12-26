@@ -77,6 +77,13 @@ impl Completion {
         self.wait.wait_event_exclusive(|| self.try_wait());
     }
 
+    /// As `wait`, but SIGKILL ends the sleep (Linux
+    /// wait_for_completion_killable): Err(EINTR) if it did, the
+    /// completion not consumed
+    pub fn wait_killable(&self) -> Result<(), crate::util::error::KernelError> {
+        self.wait.wait_event_killable(|| self.try_wait())
+    }
+
     /// As `wait`, giving up after `ticks` (Linux
     /// wait_for_completion_timeout): true if completed (and consumed)
     pub fn wait_timeout(&self, ticks: u64) -> bool {

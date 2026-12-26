@@ -125,7 +125,7 @@ impl UnixSock {
     fn bound_inode(&self) -> Option<(u64, u32)> {
         let p = self.path.lock().clone()?;
         let i = p.dentry.get_inode()?;
-        Some((i.ino, i.superblock().map_or(0, |sb| sb.dev())))
+        Some((i.ino, i.superblock().map_or(0, |sb| sb.dev().encode())))
     }
 
     /// Linux sk_diag_show_rqlen: a listener's queue and its limit, else

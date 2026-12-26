@@ -1,9 +1,13 @@
 //! CPU controller - CPU bandwidth limits and weights
 //!
-//! The CPU controller provides:
-//! - Bandwidth limiting via cpu.max (quota/period)
-//! - Weighted fair scheduling via cpu.weight
-//! - Usage statistics via cpu.stat
+//! The CPU controller keeps:
+//! - The bandwidth limit of cpu.max (quota/period)
+//! - The weight of cpu.weight
+//! - The statistics file cpu.stat
+//!
+//! The values are stored and read back; the scheduler does not apply
+//! them and cpu.stat reports zeros (BUGS.md, "cgroup controller
+//! application gaps").
 //!
 //! # Control Files
 //!

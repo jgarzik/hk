@@ -118,8 +118,7 @@ impl PktCb {
 
 /// tp_status checksum bits of a tapped frame (Linux tpacket_rcv and
 /// packet_recvmsg from skb->ip_summed): CHECKSUM_PARTIAL is
-/// TP_STATUS_CSUMNOTREADY, in both directions; a received frame whose
-/// checksum the device verified is TP_STATUS_CSUM_VALID
+/// TP_STATUS_CSUMNOTREADY, in both directions
 pub(super) fn csum_status(t: &Tap<'_>) -> u32 {
     match t.ip_summed {
         Summed::Partial(_) => TP_STATUS_CSUMNOTREADY,
@@ -214,11 +213,14 @@ impl PktQueue {
     }
 
     /// Linux datagram_poll (no shutdown on packet sockets), `writable`
-    /// with room in the send buffer
+    /// with room in the send buffer; without, the write-space SIGIO is
+    /// armed
     pub fn poll(&self, sk: &Sock, writable: bool) -> u16 {
         let mut mask = 0;
         if writable {
             mask |= POLLOUT | POLLWRNORM | POLLWRBAND;
+        } else {
+            sk.set_nospace();
         }
         if sk.err_pending() {
             mask |= POLLERR;
@@ -303,8 +305,9 @@ crate::rcu_head!(PacketSock, rcu);
 pub struct PacketTable {
     sklist: RcuList<PacketLink>,
     /// Fanout groups (Linux fanout_list, its entries of this
-    /// namespace; changed under the fanout mutex)
-    pub(super) fanouts: crate::sync::SpinRwLock<Vec<Arc<super::fanout::Fanout>>>,
+    /// namespace; changed under the fanout mutex, walked by the tap
+    /// under RCU as Linux walks their hooks)
+    pub(super) fanouts: RcuList<super::fanout::FanoutLink>,
 }
 
 impl PacketTable {
@@ -484,4 +487,25 @@ pub fn proc_net_packet(net: &crate::net::NetNamespace) -> Vec<u8> {
             );
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::socket::{AF_PACKET, SOCK_RAW};
+
+    /// Linux datagram_poll: a poll that finds no room to send sets
+    /// SOCKWQ_ASYNC_NOSPACE; one that finds room leaves it
+    #[test]
+    fn poll_arms_nospace() {
+        let cred = alloc::sync::Arc::new(crate::task::Cred::root());
+        let net = crate::net::netns::init_net_ns();
+        let sk = Sock::with_cred(net, AF_PACKET, SOCK_RAW, 0, cred);
+        let q = PktQueue::new();
+        let out = POLLOUT | POLLWRNORM | POLLWRBAND;
+        assert_eq!(q.poll(&sk, true), out);
+        assert!(!sk.nospace());
+        assert_eq!(q.poll(&sk, false), 0);
+        assert!(sk.nospace());
+    }
 }

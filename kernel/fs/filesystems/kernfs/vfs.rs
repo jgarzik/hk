@@ -5,8 +5,9 @@
 //! seq_file semantics: a read that does not continue where the last one
 //! ended (the first, one at offset 0, one after a seek) runs show() into
 //! a per-open buffer that continuing reads slice;
-//! one write() is one store() of at most `ATTR_MAX` bytes (E2BIG past
-//! it, Linux atomic_write_len), copied in before the lock. poll()
+//! one write() is one store() of at most `ATTR_MAX` bytes (a longer
+//! one is cut to that and reported short, or E2BIG for an attribute
+//! with an atomic write length), copied in before the lock. poll()
 //! reports POLLERR|POLLPRI once the node was notified since the file
 //! last read it. Binary attributes read and write at the file offset,
 //! below their size, at most a page per call (Linux
@@ -380,6 +381,9 @@ struct OpenAttr {
     seq: SeqFile,
     /// Node event count seen by the last show() (poll compares)
     event: AtomicU32,
+    /// The attribute's, read at open under the active reference (the
+    /// write path needs it outside one)
+    atomic_write_len: usize,
 }
 
 fn attr_of(file: &File) -> Result<(Arc<KNode>, Arc<OpenAttr>), KernelError> {
@@ -483,8 +487,10 @@ impl KernfsFops {
         of.seq.read_at(to, off, || of.fill(&kn, a))
     }
 
-    /// Write at `off`: one store() of the whole write (E2BIG past
-    /// `ATTR_MAX`), from a kernel copy taken before the lock
+    /// Write at `off` (Linux kernfs_fop_write_iter): one store() from a
+    /// kernel copy taken before the lock, of the whole write for an
+    /// attribute with an atomic write length (E2BIG past it), else of
+    /// at most `ATTR_MAX` bytes of it
     fn write_any(
         &self,
         file: &File,
@@ -495,13 +501,17 @@ impl KernfsFops {
             return bin_write(&kn, from, off);
         }
         let (kn, of) = attr_of(file)?;
-        if from.len() > ATTR_MAX {
+        let len = if of.atomic_write_len == 0 {
+            from.len().min(ATTR_MAX)
+        } else if from.len() > of.atomic_write_len {
             return Err(KernelError::ArgListTooLong);
-        }
-        if from.is_empty() {
+        } else {
+            from.len()
+        };
+        if len == 0 {
             return Ok(0);
         }
-        let mut data = try_vec(from.len(), 0u8)?;
+        let mut data = try_vec(len, 0u8)?;
         // Whole or EFAULT (Linux kernfs_fop_write_iter)
         from.copy_from_full(&mut data)?;
         of.seq.serialize(|| {
@@ -551,9 +561,11 @@ impl FileOps for KernfsFops {
             };
         }
         let _act = kn.get_active().ok_or(KernelError::NoDevice)?;
+        let a = attr_node(&kn);
         let of = OpenAttr {
             seq: SeqFile::new(),
-            event: AtomicU32::new(attr_node(&kn).event.load(Ordering::Acquire)),
+            event: AtomicU32::new(a.event.load(Ordering::Acquire)),
+            atomic_write_len: a.ops().map_or(0, |o| o.atomic_write_len()),
         };
         let of = try_arc(of)?;
         file.private.call_once(|| of);

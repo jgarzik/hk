@@ -1,7 +1,7 @@
 //! NETLINK_SOCK_DIAG (Linux net/core/sock_diag.c): what `ss` reads
 //!
-//! - `inet`: TCP, UDP and raw sockets (inet_diag.c), filtered by the
-//!   programs of `bc`; AF_INET6 is empty while there is no IPv6.
+//! - `inet`: TCP, UDP and raw sockets of AF_INET and AF_INET6
+//!   (inet_diag.c), filtered by the programs of `bc`.
 //! - The other families fill their own messages: `net::unix::diag`,
 //!   `net::packet::diag`, `netlink::diag`.
 //!

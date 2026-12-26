@@ -455,7 +455,8 @@ fn parse_madt(t: &[u8]) -> Result<AcpiInfo, KernelError> {
     let mut info = AcpiInfo {
         lapic_base: u64::from(le32(t, 36).ok_or_else(short)?),
         cpus: Vec::new(),
-        power_info: None, // Will be set after FADT parsing
+        // Set from the FADT by the caller
+        power_info: None,
         ioapics: Vec::new(),
         isos: Vec::new(),
     };

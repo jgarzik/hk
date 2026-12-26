@@ -719,11 +719,7 @@ pub(super) fn getroute(
             reply(sk, v);
             return Ok(());
         }
-        let tos = rt.fi.as_ref().map_or(0, |e| e.tos);
-        reply(
-            sk,
-            fill_rt(&rt, tb, src, tos, k.mark, iif, k.uid, h.seq, sk.portid()),
-        );
+        reply(sk, fill_rt(&rt, tb, src, &k, iif, h.seq, sk.portid()));
         return Ok(());
     }
     if rtm.flags & RTM_F_FIB_MATCH != 0 {
@@ -751,27 +747,23 @@ pub(super) fn getroute(
     }
     let rt = route::output_key(net, dst, src, oif, &k)?;
     let table = lookup_table(rtm.flags, rt.table);
-    let tos = rt.fi.as_ref().map_or(0, |e| e.tos);
-    reply(
-        sk,
-        fill_rt(&rt, table, src, tos, k.mark, 0, k.uid, h.seq, sk.portid()),
-    );
+    reply(sk, fill_rt(&rt, table, src, &k, 0, h.seq, sk.portid()));
     Ok(())
 }
 
-/// `RTM_NEWROUTE` answer for a route lookup (Linux `rt_fill_info`).
-#[allow(clippy::too_many_arguments)]
+/// `RTM_NEWROUTE` answer for a route lookup with the flow `k`, its
+/// mark and uid echoed (Linux `rt_fill_info` and its `fl4`).
 fn fill_rt(
     rt: &route::Rtable,
     table: u32,
     src: Ipv4Addr,
-    tos: u8,
-    mark: u32,
+    k: &route::OutKey,
     iif: u32,
-    uid: u32,
     seq: u32,
     pid: u32,
 ) -> Vec<u8> {
+    let (mark, uid) = (k.mark, k.uid);
+    let tos = rt.fi.as_ref().map_or(0, |e| e.tos);
     let mut m = Msg::new(RTM_NEWROUTE, 0, seq, pid);
     let mut hd = [0u8; RTMSG_LEN];
     hd[0] = AF_INET;

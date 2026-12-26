@@ -24,33 +24,11 @@ pub const PORT_TP: u8 = 0x00;
 pub const PORT_OTHER: u8 = 0xff;
 /// Autoneg constants (Linux `AUTONEG_*`)
 pub const AUTONEG_DISABLE: u8 = 0x00;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const AUTONEG_ENABLE: u8 = 0x01;
 /// Transceiver constants (Linux `XCVR_*`)
 pub const XCVR_INTERNAL: u8 = 0x00;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const XCVR_EXTERNAL: u8 = 0x01;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const XCVR_DUMMY1: u8 = 0x02;
 
 /// Link mode bit indices (Linux `enum ethtool_link_mode_bit_indices`)
 pub mod link_mode {
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const BIT_10BASE_T_HALF: u32 = 1 << 0;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const BIT_10BASE_T_FULL: u32 = 1 << 1;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const BIT_100BASE_T_HALF: u32 = 1 << 2;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const BIT_100BASE_T_FULL: u32 = 1 << 3;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const BIT_1000BASE_T_HALF: u32 = 1 << 4;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const BIT_1000BASE_T_FULL: u32 = 1 << 5;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const BIT_AUTONEG: u32 = 1 << 6;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const BIT_TP: u32 = 1 << 7;
 
     /// Number of u32 words in link mode bitmaps (Linux
     /// `__ETHTOOL_LINK_MODE_MASK_NU32`, 3 words = 96 bits)
@@ -148,9 +126,10 @@ pub struct EthtoolInfo {
     pub port: u8,
     /// `AUTONEG_*`
     pub autoneg: u8,
-    /// Low 32 bits of supported link modes (`link_mode::BIT_*`)
+    /// Low 32 bits of supported link modes (bits of Linux
+    /// `enum ethtool_link_mode_bit_indices`)
     pub supported: u32,
-    /// Low 32 bits of advertised link modes (`link_mode::BIT_*`)
+    /// Low 32 bits of advertised link modes (the same bits)
     pub advertising: u32,
     /// Ring parameters (None -> `EOPNOTSUPP`)
     pub ring: Option<EthtoolRing>,

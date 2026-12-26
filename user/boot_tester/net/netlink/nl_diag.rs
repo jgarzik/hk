@@ -2,6 +2,8 @@
 //! af_packet_diag, netlink_diag), the same on hk and Linux:
 //!
 //! - DIAG_BYTECODE: the filter programs of a dump, and refused ones
+//! - DIAG_AUTO: INET_DIAG_BC_AUTO keeps the sockets whose port no
+//!   bind() asked for, UDP's as TCP's
 //! - DIAG_TCP_ONE: one connection by its addresses and cookie, with
 //!   INET_DIAG_INFO, CONG, SKMEMINFO, TOS and MARK
 //! - DIAG_TCP_LISTEN: a listener's accept queue in its numbers
@@ -84,6 +86,7 @@ pub fn run_tests() {
         }
     }
     in_netns(b"DIAG_BYTECODE", bytecode);
+    in_netns(b"DIAG_AUTO", auto);
     in_netns(b"DIAG_TCP_ONE", tcp_one);
     in_netns(b"DIAG_TCP_LISTEN", tcp_listen);
     in_netns(b"DIAG_UDP_ONE", udp_one);
@@ -176,6 +179,7 @@ fn op(code: u8, yes: u8, no: u16) -> [u8; 4] {
 }
 
 const S_EQ: u8 = 11;
+const AUTO: u8 = 6;
 const S_COND: u8 = 7;
 const MARK_COND: u8 = 10;
 
@@ -240,6 +244,64 @@ fn bytecode(name: &'static [u8]) -> bool {
     t.eq(b"prefix", run(&host_is(33, -1, LO)).0, bad);
     sk::close(a);
     sk::close(b);
+    end(t)
+}
+
+/// A port nothing is bound to: one the kernel just gave out
+fn free_port(udp: bool) -> u16 {
+    let s = if udp { sk::udp() } else { sk::tcp() };
+    sk::bind(s, LO, 0);
+    let p = sk::port(s);
+    sk::close(s);
+    p
+}
+
+/// The local ports an AUTO dump of `proto` shows, and how many
+fn auto_ports(nl: &mut Nl, proto: u8, states: u32) -> ([u16; 4], i64) {
+    let mut r = inet(proto, states, 0);
+    r.attr(BYTECODE, &op(AUTO, 4, 8));
+    let (mut seen, mut n) = ([0u16; 4], 0);
+    let shown = nl.dump(&mut r, &mut |m| {
+        if n < seen.len() {
+            seen[n] = sport(m);
+            n += 1;
+        }
+    });
+    (seen, shown.into())
+}
+
+/// Linux inet_diag_bc_run INET_DIAG_BC_AUTO: SOCK_BINDPORT_LOCK is set
+/// by a bind() to a port other than 0, and by nothing else
+fn auto(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = setup() else {
+        return false;
+    };
+    // UDP: a port by bind(0), one by connect(), one asked for
+    let (a, pa) = sk::udp_lo();
+    let c = sk::udp();
+    t.eq(b"udp connect", sk::connect(c, LO, 9), 0);
+    let pc = sk::port(c);
+    let pf = free_port(true);
+    let x = sk::udp();
+    t.eq(b"udp bind", sk::bind(x, LO, pf), 0);
+    let (seen, n) = auto_ports(&mut nl, UDP, ALL);
+    t.eq(b"udp shown", n, 2);
+    t.ok(b"udp bind(0)", seen.contains(&pa), pa.into());
+    t.ok(b"udp connect()", seen.contains(&pc), pc.into());
+    t.ok(b"udp asked for", !seen.contains(&pf), pf.into());
+    // TCP: a listener on a port by bind(0), one on a port asked for
+    let (l, pl) = listener();
+    let pf = free_port(false);
+    let y = sk::tcp();
+    t.eq(b"tcp bind", sk::bind(y, LO, pf), 0);
+    sys_listen(y, 4);
+    let (seen, n) = auto_ports(&mut nl, TCP, 1 << LISTEN);
+    t.eq(b"tcp shown", n, 1);
+    t.ok(b"tcp bind(0)", seen.contains(&pl), pl.into());
+    for fd in [a, c, x, l, y] {
+        sk::close(fd);
+    }
     end(t)
 }
 

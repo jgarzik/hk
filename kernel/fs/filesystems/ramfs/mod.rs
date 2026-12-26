@@ -7,9 +7,9 @@
 //! ## Locking Model
 //!
 //! Directory operations (create, mkdir, unlink, rmdir, symlink, link, rename)
-//! are serialized by the VFS layer via `inode_lock()`/`inode_unlock()` on the
-//! parent directory's inode. For rename operations involving two directories,
-//! VFS uses `lock_rename()`/`unlock_rename()` with proper ancestor-first ordering.
+//! are serialized by the VFS layer under the parent directory's i_rwsem
+//! (`Inode::lock`). For a rename between two directories the VFS takes
+//! both with `lock_rename()`, the ancestor first.
 //!
 //! `RamfsInodeData.children` is a sleeping `RwSem` (Linux ramfs keeps a
 //! directory's entries in the dcache under the directory's i_rwsem,
@@ -18,8 +18,9 @@
 //! Complex lock ordering is unnecessary since VFS guarantees no
 //! concurrent directory modifications.
 //!
-//! File data (`RamfsInodeData.data`) uses SpinRwLock independently for concurrent
-//! read access and exclusive write access during file I/O.
+//! File data is in the page cache (`RamfsAops`), under the page
+//! cache's own locks. tmpfs's extended attributes
+//! (`RamfsInodeData.xattrs`) are under a `SpinRwLock` leaf.
 
 pub mod cpio;
 pub mod devtmpfs;
@@ -44,9 +45,7 @@ use crate::fs::inode::{DevId, FileType, Inode, InodeMode, InodeOps, InodeRef, Ti
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::{FileSystemType, RAMFS_MAGIC, StatFs, SuperBlock, SuperOps};
 
-// ============================================================================
 // Ramfs Address Space Operations
-// ============================================================================
 
 /// Ramfs page I/O: there is no backing store, so a page not in the
 /// cache is a hole and reads as zeros (Linux ramfs simple_read_folio)
@@ -140,9 +139,9 @@ fn file_mapping(sb: &SuperBlock, inode: &InodeRef) {
     // tmpfs charges its pages (Linux shmem_inode_acct_blocks)
     if let Some((a, noswap)) = tmpfs::with(sb, |t| (t.page_acct(), t.is_noswap())) {
         if noswap {
-            inode.i_mapping().set_flags(filemap::AS_UNEVICTABLE);
+            inode.i_mapping().set_flags(filemap::AsFlags::UNEVICTABLE);
         } else {
-            inode.i_mapping().set_flags(filemap::AS_SHMEM);
+            inode.i_mapping().set_flags(filemap::AsFlags::SHMEM);
         }
         inode.i_mapping().set_aops(&TMPFS_AOPS, Some(inode));
         inode.i_mapping().set_acct(a);
@@ -153,7 +152,7 @@ fn file_mapping(sb: &SuperBlock, inode: &InodeRef) {
             .seals
             .store(crate::mm::cache::memfd::F_SEAL_SEAL, Ordering::Relaxed);
     } else {
-        inode.i_mapping().set_flags(filemap::AS_UNEVICTABLE);
+        inode.i_mapping().set_flags(filemap::AsFlags::UNEVICTABLE);
         inode.i_mapping().set_aops(&RAMFS_AOPS, None);
     }
 }
@@ -621,12 +620,53 @@ impl RamfsInodeOps {
             children.remove(name).ok_or(KernelError::NotFound)?
         };
 
-        // Linux simple_rmdir -> simple_unlink: the times, the link
+        // Linux shmem_rmdir, simple_rmdir: the directory's "." and its
+        // ".." in the parent, then simple_unlink's times and link
+        removed_inode.dec_nlink();
+        dir.dec_nlink();
         crate::fs::libfs::simple_link_times(dir, &removed_inode);
         removed_inode.dec_nlink();
 
         Ok(())
     }
+
+    /// The link counts a rename of `src` moves (Linux shmem_rename2,
+    /// simple_rename, simple_rename_exchange), the entries renamed:
+    /// a directory counts in its parent and a replaced directory loses
+    /// its own two links, the first with its entry (`drop_link`)
+    fn rename_nlink(
+        old_dir: &Inode,
+        new_dir: &Inode,
+        src: &Inode,
+        tgt: Option<&Inode>,
+        exchange: bool,
+    ) {
+        let dir = src.mode().is_dir();
+        match tgt {
+            Some(t) if exchange => {
+                if core::ptr::eq(old_dir, new_dir) || dir == t.mode().is_dir() {
+                    return;
+                }
+                let (from, to) = if dir {
+                    (old_dir, new_dir)
+                } else {
+                    (new_dir, old_dir)
+                };
+                from.dec_nlink();
+                to.inc_nlink();
+            }
+            Some(t) if dir => {
+                t.dec_nlink();
+                old_dir.dec_nlink();
+            }
+            None if dir => {
+                old_dir.dec_nlink();
+                new_dir.inc_nlink();
+            }
+            _ => {}
+        }
+    }
+
     /// Helper for cross-directory rename operations
     fn do_cross_dir_rename(
         old_children: &mut Children,
@@ -897,7 +937,7 @@ impl InodeOps for RamfsInodeOps {
 
         // Linux simple_unlink: the times, then the link
         crate::fs::libfs::simple_link_times(dir, &removed_inode);
-        // The inode goes with its last reference (Arc drop)
+        // The inode goes with its last reference
         drop_link(&removed_inode);
 
         Ok(())
@@ -928,6 +968,7 @@ impl InodeOps for RamfsInodeOps {
         let tgt = child(new_dir, new_name);
         self.rename_entries(old_dir, old_name, new_dir, new_name, flags)?;
         if let Some(s) = &src {
+            Self::rename_nlink(old_dir, new_dir, s, tgt.as_deref(), exchange);
             crate::fs::libfs::simple_rename_timestamp(old_dir, new_dir, s, tgt.as_deref());
         }
         Ok(())
@@ -937,9 +978,7 @@ impl InodeOps for RamfsInodeOps {
         self.rmdir_entry(dir, name, d)
     }
 
-    // =========================================================================
     // Extended attribute operations
-    // =========================================================================
 
     fn getxattr(&self, inode: &Inode, name: &[u8], value: &mut [u8]) -> Result<usize, KernelError> {
         if !has_xattrs(inode) || !tmpfs_xattr_ok(inode, name) {
@@ -1291,7 +1330,12 @@ fn new_inode(
             inode.set_data(RamfsInodeData::new_file())?;
             file_mapping(sb, &inode);
         }
-        Kind::Dir => inode.set_data(RamfsInodeData::new_dir())?,
+        Kind::Dir => {
+            inode.set_data(RamfsInodeData::new_dir())?;
+            // Two links, the second its "." (Linux ramfs_get_inode,
+            // shmem_get_inode)
+            inode.inc_nlink();
+        }
         Kind::Symlink(t) => {
             // Before the inode is visible (Linux inode_set_cached_link)
             inode.set_link(t.into_vec().into_boxed_slice());
@@ -1329,11 +1373,16 @@ fn add_new(
     if dir_data.children.read().contains_key(name) {
         return Err(KernelError::AlreadyExists);
     }
+    let is_dir = matches!(kind, Kind::Dir);
     let inode = new_inode(sb, kind, mode, uid, gid, time)?;
     dir_data
         .children
         .write()
         .insert(FileName::from(name), inode.clone());
+    if is_dir {
+        // Its ".." (Linux ramfs_mkdir, shmem_mkdir)
+        dir.inc_nlink();
+    }
     Ok(inode)
 }
 

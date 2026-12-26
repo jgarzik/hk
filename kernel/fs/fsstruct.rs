@@ -211,21 +211,22 @@ impl FsStruct {
     }
 
     /// Root and cwd at `old` move to `new` in one write section (Linux
-    /// chroot_fs_refs' replace_path for one fs_struct)
-    pub fn replace_refs(&self, old: &Path, new: &Path) {
-        let olds = {
-            let mut inner = self.seq.write();
-            let root = inner.root.same(old).then(|| {
-                self.root_rcu.set(new);
-                core::mem::replace(&mut inner.root, new.clone())
-            });
-            let pwd = inner.pwd.same(old).then(|| {
-                self.pwd_rcu.set(new);
-                core::mem::replace(&mut inner.pwd, new.clone())
-            });
-            (root, pwd)
-        };
-        drop(olds);
+    /// chroot_fs_refs' replace_path for one fs_struct). The paths
+    /// replaced are returned: the caller, which may hold spin locks
+    /// here, puts them once it holds none (Linux counts them and calls
+    /// path_put after tasklist_lock).
+    #[must_use]
+    pub fn replace_refs(&self, old: &Path, new: &Path) -> [Option<Path>; 2] {
+        let mut inner = self.seq.write();
+        let root = inner.root.same(old).then(|| {
+            self.root_rcu.set(new);
+            core::mem::replace(&mut inner.root, new.clone())
+        });
+        let pwd = inner.pwd.same(old).then(|| {
+            self.pwd_rcu.set(new);
+            core::mem::replace(&mut inner.pwd, new.clone())
+        });
+        [root, pwd]
     }
 
     /// After a mount namespace copy: root and pwd move to the copies of
@@ -305,13 +306,7 @@ impl Drop for InExecGuard {
     }
 }
 
-// =============================================================================
-// Global task -> FsStruct mapping
-// =============================================================================
-
-// =============================================================================
 // Task FS accessors - Task.fs under its alloc_lock (Linux task_lock)
-// =============================================================================
 
 use crate::task::Task;
 
@@ -466,7 +461,7 @@ mod tests {
         assert!(same(fs.root_rcu(&g), &a) && same(fs.pwd_rcu(&g), &b));
         assert_eq!(DentryRef::count(&b.root), n + 1);
         drop(g);
-        fs.replace_refs(&at(&a), &at(&b));
+        drop(fs.replace_refs(&at(&a), &at(&b)));
         let g = crate::sync::rcu::read_lock();
         assert!(same(fs.root_rcu(&g), &b) && same(fs.pwd_rcu(&g), &b));
         drop(g);

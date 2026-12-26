@@ -5,7 +5,7 @@
 
 use alloc::string::ToString;
 
-use super::mode::GfxModeInfo;
+use super::mode::{GfxModeInfo, GfxModeSet};
 use super::{GfxDriver, GfxError};
 use crate::uaccess::UserPtr;
 use core::mem::size_of;
@@ -67,59 +67,21 @@ pub const GFX_CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
 // Connector status
 pub const GFX_MODE_CONNECTED: u32 = 1;
 pub const GFX_MODE_DISCONNECTED: u32 = 2;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_UNKNOWNCONNECTION: u32 = 3;
 
 // Connector types (names match Linux DRM header for ABI compatibility)
-#[expect(non_upper_case_globals)]
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_Unknown: u32 = 0;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_VGA: u32 = 1;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_DVII: u32 = 2;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_DVID: u32 = 3;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_DVIA: u32 = 4;
-#[expect(non_upper_case_globals)]
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_Composite: u32 = 5;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_SVIDEO: u32 = 6;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_LVDS: u32 = 7;
-#[expect(non_upper_case_globals)]
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_Component: u32 = 8;
-#[expect(non_upper_case_globals)]
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_9PinDIN: u32 = 9;
-#[expect(non_upper_case_globals)]
-#[expect(dead_code, reason = "Linux uapi constant")]
+#[expect(
+    non_upper_case_globals,
+    reason = "Linux's spelling, DRM_MODE_CONNECTOR_DisplayPort"
+)]
+#[cfg(test)]
 pub const GFX_MODE_CONNECTOR_DisplayPort: u32 = 10;
-#[expect(dead_code, reason = "Linux uapi constant")]
+#[cfg(test)]
 pub const GFX_MODE_CONNECTOR_HDMIA: u32 = 11;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_HDMIB: u32 = 12;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_TV: u32 = 13;
-#[expect(non_upper_case_globals)]
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_CONNECTOR_eDP: u32 = 14;
 pub const GFX_MODE_CONNECTOR_VIRTUAL: u32 = 15;
 
 // Encoder types
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_ENCODER_NONE: u32 = 0;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_ENCODER_DAC: u32 = 1;
-#[expect(dead_code, reason = "Linux uapi constant")]
+#[cfg(test)]
 pub const GFX_MODE_ENCODER_TMDS: u32 = 2;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_ENCODER_LVDS: u32 = 3;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const GFX_MODE_ENCODER_TVDAC: u32 = 4;
 pub const GFX_MODE_ENCODER_VIRTUAL: u32 = 5;
 
 /// DRM version structure (matches Linux ABI)
@@ -654,17 +616,15 @@ fn handle_setcrtc(
     // Convert mode if valid
     let mode = (crtc_cmd.mode_valid != 0).then(|| modeinfo_to_drmmode(&crtc_cmd.mode));
 
-    driver
-        .set_crtc(
-            file_id,
-            crtc_cmd.crtc_id,
-            crtc_cmd.fb_id,
-            crtc_cmd.x,
-            crtc_cmd.y,
-            &connectors,
-            mode.as_ref(),
-        )
-        .map(|()| 0)
+    let set = GfxModeSet {
+        crtc_id: crtc_cmd.crtc_id,
+        fb_id: crtc_cmd.fb_id,
+        x: crtc_cmd.x,
+        y: crtc_cmd.y,
+        connectors: &connectors,
+        mode: mode.as_ref(),
+    };
+    driver.set_crtc(file_id, &set).map(|()| 0)
 }
 
 /// Handle GFX_IOCTL_MODE_GETENCODER
@@ -718,7 +678,8 @@ fn handle_getconnector(
     conn_cmd.mm_width = connector.mm_width;
     conn_cmd.mm_height = connector.mm_height;
     conn_cmd.subpixel = connector.subpixel;
-    conn_cmd.count_props = 0; // No properties for now
+    // No KMS properties (BUGS.md, "DRM gaps")
+    conn_cmd.count_props = 0;
 
     write_arg(ptr, &conn_cmd)?;
     Ok(0)
@@ -731,16 +692,7 @@ fn handle_addfb(
     ptr: UserPtr<GfxModeFbCmd>,
 ) -> Result<i64, GfxError> {
     let mut fb_cmd = read_arg(ptr)?;
-    let fb_id = driver.add_fb(
-        file_id,
-        fb_cmd.width,
-        fb_cmd.height,
-        fb_cmd.pitch,
-        fb_cmd.bpp,
-        fb_cmd.depth,
-        fb_cmd.handle,
-    )?;
-    fb_cmd.fb_id = fb_id;
+    fb_cmd.fb_id = driver.add_fb(file_id, &fb_cmd)?;
 
     write_arg(ptr, &fb_cmd)?;
     Ok(0)
@@ -914,28 +866,10 @@ mod tests {
         fn get_crtc(&self, _id: u32) -> Result<GfxCrtc, GfxError> {
             Err(GfxError::NoSuchObject)
         }
-        fn set_crtc(
-            &self,
-            _file_id: u64,
-            _crtc_id: u32,
-            _fb_id: u32,
-            _x: u32,
-            _y: u32,
-            _connectors: &[u32],
-            _mode: Option<&GfxModeInfo>,
-        ) -> Result<(), GfxError> {
+        fn set_crtc(&self, _file_id: u64, _set: &GfxModeSet<'_>) -> Result<(), GfxError> {
             Ok(())
         }
-        fn add_fb(
-            &self,
-            _: u64,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-        ) -> Result<u32, GfxError> {
+        fn add_fb(&self, _: u64, _: &GfxModeFbCmd) -> Result<u32, GfxError> {
             Ok(1)
         }
         fn rm_fb(&self, _: u64, _: u32) -> Result<(), GfxError> {

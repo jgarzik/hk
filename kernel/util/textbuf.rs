@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 /// Text written with `write!` and raw bytes, appended as they come;
-/// for a caller that may allocate (no lock held: `fs::filesystems::proc::seq` is the
-/// fixed buffer for one that may not)
+/// for a caller that may allocate (no lock held: `fs::seq_file::SeqBuf`
+/// is the fixed buffer for one that may not)
 #[derive(Default)]
 pub struct TextBuf(pub Vec<u8>);
 

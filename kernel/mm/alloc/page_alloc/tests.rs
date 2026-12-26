@@ -23,7 +23,10 @@ impl TestNode {
     }
 }
 
+/// A node of the test's own, on which the calling thread plays CPU 0
+/// (its per-CPU lists are this test's alone)
 pub fn node(start: u64, n: usize) -> TestNode {
+    TEST_CPU.with(|c| c.set(Some(0)));
     let map: Vec<Page> = (0..n).map(|_| Page::new()).collect();
     let base = (map.as_ptr() as usize).wrapping_sub(start as usize * 64);
     let n = Pgdat::new(test_pcp(), test_pcp());
@@ -110,9 +113,9 @@ fn pcp_stays_bounded() {
 fn compound_counts_on_head() {
     let t = node(0, 2048);
     t.n.free_range(0, 2048);
-    let h = t.n.alloc_pages(9, Gfp::KERNEL.with(Gfp::COMP)).unwrap();
+    let h = t.n.alloc_pages(9, Gfp::KERNEL | Gfp::COMP).unwrap();
     assert!(t.z().page(h).is_head());
-    assert_eq!(t.z().page(h + 7).as_buddy().compound_head_pfn(), h);
+    assert_eq!(t.z().page(h + 7).flags_relaxed(), PageFlags::TAIL);
     t.z().get(h);
     assert!(!t.z().put(h));
     assert!(t.z().put(h));
@@ -125,7 +128,7 @@ fn split_compound_frees_page_by_page() {
     let t = node(0, 1024);
     t.n.free_range(0, 1024);
     t.z().setup_pcp();
-    let h = t.n.alloc_pages(9, Gfp::KERNEL.with(Gfp::COMP)).unwrap();
+    let h = t.n.alloc_pages(9, Gfp::KERNEL | Gfp::COMP).unwrap();
     t.z().get(h);
     t.z().split(h);
     for i in 0..512 {
@@ -230,7 +233,7 @@ fn failed_alloc_drains_other_cpus() {
     let mut got = Vec::new();
     std::thread::scope(|s| {
         s.spawn(|| {
-            TEST_CPU.with(|c| c.set(1));
+            TEST_CPU.with(|c| c.set(Some(1)));
             let mut v = Vec::new();
             while let Some(p) = t.n.alloc_pages(0, Gfp::KERNEL) {
                 v.push(p);
@@ -290,7 +293,7 @@ fn nowait_alloc_does_not_drain() {
     t.z().size_pcp(8, 32);
     std::thread::scope(|s| {
         s.spawn(|| {
-            TEST_CPU.with(|c| c.set(1));
+            TEST_CPU.with(|c| c.set(Some(1)));
             let v: Vec<_> = (0..64)
                 .map_while(|_| t.n.alloc_pages(0, Gfp::KERNEL))
                 .collect();
@@ -401,8 +404,8 @@ fn watermarks_order_user_kernel_atomic() {
         kernel += 1;
     }
     assert!(t.z().nr_free() <= min + 1 && kernel > 0);
-    assert!(t.n.alloc_pages(0, Gfp::KERNEL.with(Gfp::HIGH)).is_some());
-    while t.n.alloc_pages(0, Gfp::KERNEL.with(Gfp::HIGH)).is_some() {}
+    assert!(t.n.alloc_pages(0, Gfp::KERNEL | Gfp::HIGH).is_some());
+    while t.n.alloc_pages(0, Gfp::KERNEL | Gfp::HIGH).is_some() {}
     assert!(t.n.alloc_pages(0, Gfp::ATOMIC).is_some());
     while t.n.alloc_pages(0, Gfp::ATOMIC).is_some() {}
     assert!(t.z().nr_free() > 0);

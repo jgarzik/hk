@@ -21,10 +21,14 @@
 //!   on creation so an incomplete datagram expires on time even if no other
 //!   fragment ever arrives, invoking the family's `on_expire` callback (ICMP /
 //!   ICMPv6 Time Exceeded when fragment 0 arrived).
-//! - **Overlap:** fragments are stored zero-copy in an intrusive [`SkbTree`]
-//!   ordered by payload offset (`O(log N)` insert, capped at [`MAX_FRAGS`]);
-//!   overlaps kill the entire queue (RFC 5722 strict exact-duplicate policy for
-//!   IPv6, subset-duplicate policy for IPv4).
+//! - **Overlap:** fragments are stored zero-copy, at most [`MAX_FRAGS`], as
+//!   Linux inet_frag_queue_insert stores them: in runs, each fragment of a
+//!   run at the end of the one before. An intrusive [`SkbTree`] holds the
+//!   first fragment of each run by payload offset; the rest are on a list.
+//!   A fragment that continues the last run is appended without a look at
+//!   the tree; any other costs one descent, `O(log runs)`, however long the
+//!   runs are. Overlaps kill the entire queue, and a fragment that lies
+//!   within a run is dropped as a duplicate, the same for IPv4 and IPv6.
 //! - **Hash flooding:** buckets are indexed by SipHash-2-4 keyed by a boot-time
 //!   CSPRNG secret, family domain separator, and per-namespace `hash_mix`.
 //!
@@ -50,7 +54,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::skb::{SkBuff, SkbCb, SkbTree};
+use crate::net::skb::{SkBuff, SkbCb, SkbHead, SkbTree};
 use crate::sync::rcu::{HasRcuPuts, RcuPuts};
 use crate::sync::{Spinlock, SpinlockGuard};
 use crate::time::timer::ArcTimer;
@@ -71,6 +75,46 @@ pub struct FragCb {
     pub off: u32,
     pub end: u32,
     pub hlen: u32,
+    /// On the first fragment of a run that is not the last: where the
+    /// run ends (Linux frag_run_len, as an end). The last run's end is
+    /// the queue's (`Tail`).
+    run_end: u32,
+}
+
+/// The last run (Linux `q->last_run_head` and `q->fragments_tail`):
+/// where its first fragment starts and its last one ends
+#[derive(Clone, Copy)]
+struct Tail {
+    off: u32,
+    end: u32,
+}
+
+/// Where a new fragment goes (Linux inet_frag_queue_insert)
+enum Place {
+    /// At the end of the last run (fragrun_append_to_last)
+    Append(Tail),
+    /// Beyond the last run, or the first of all: a new last run
+    /// (fragrun_create)
+    Last,
+    /// Before the last run's end, clear of every run: a run of its own,
+    /// which never grows
+    Alone,
+}
+
+/// A fragment on the tree was looked at to place a new one. The host
+/// tests count these, so that the work of an insert stays bounded.
+#[cfg(not(test))]
+fn visit() {}
+
+#[cfg(test)]
+fn visit() {
+    tests::VISITS.with(|v| v.set(v.get() + 1));
+}
+
+/// The tree's order: by payload offset
+fn before(a: &SkBuff, b: &SkBuff) -> bool {
+    visit();
+    frag_cb(a).off < frag_cb(b).off
 }
 
 /// Extract [`FragCb`] from a queued fragment `SkBuff`.
@@ -97,19 +141,6 @@ pub enum Ins {
     Done,
 }
 
-/// Duplicate vs overlap policy for [`FragState::insert`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OverlapPolicy {
-    /// IPv4: a piece completely contained within a single stored piece
-    /// (`p.off <= off && end <= p.end`) is dropped as a duplicate; any partial
-    /// overlap kills the queue.
-    SubsetDup,
-    /// IPv6 (RFC 5722): only an exact range match (`p.off == off && p.end == end`)
-    /// is dropped as a duplicate; any partial or proper sub-range overlap kills
-    /// the entire queue.
-    ExactDupOnly,
-}
-
 /// Per-fragment parameters for [`FragState::insert`].
 #[derive(Clone, Copy, Debug)]
 pub struct FragInsert {
@@ -131,8 +162,6 @@ pub struct FragInsert {
     pub min_first_overhead: usize,
     /// ECN bitmask from [`ecn_bit`].
     pub ecn: u8,
-    /// Overlap vs duplicate classification policy.
-    pub overlap: OverlapPolicy,
 }
 
 /// The ECN field of IPv4 TOS / IPv6 Traffic Class as one bit of a set:
@@ -155,8 +184,16 @@ pub fn reasm_ecn(set: u8) -> Option<u8> {
 
 /// A queue's fragments, lengths, and family metadata (protected by `FragQueue.st`).
 pub struct FragState<M> {
-    /// Queued fragment `SkBuff`s ordered by payload offset (Linux `q->rb_fragments`).
-    pub tree: SkbTree,
+    /// The first fragment of each run, by payload offset (Linux
+    /// `q->rb_fragments`). A run is fragments that came one after the
+    /// other, each at the end of the one before.
+    heads: SkbTree,
+    /// The runs' other fragments as they came (Linux
+    /// `FRAG_CB(skb)->next_frag`). Only the last run grows, so these
+    /// are in payload order too.
+    rest: SkbHead<Box<SkBuff>>,
+    /// The last run, None with no fragment
+    tail: Option<Tail>,
     /// Total payload length (exact once `last_in` is true).
     pub len: usize,
     /// Contiguous/non-overlapping payload bytes received so far.
@@ -184,7 +221,9 @@ pub struct FragState<M> {
 impl<M: Default> Default for FragState<M> {
     fn default() -> Self {
         Self {
-            tree: SkbTree::default(),
+            heads: SkbTree::default(),
+            rest: SkbHead::default(),
+            tail: None,
             len: 0,
             meat: 0,
             last_in: false,
@@ -201,7 +240,7 @@ impl<M: Default> Default for FragState<M> {
 }
 
 impl<M> FragState<M> {
-    /// Insert fragment `skb` into the zero-copy rbtree according to `p`
+    /// Queue fragment `skb`, zero-copy, according to `p`
     /// (Linux `inet_frag_queue_insert` / `ip_frag_queue`). A dropped fragment
     /// is freed by this method.
     pub fn insert(&mut self, mut skb: Box<SkBuff>, p: FragInsert) -> Ins {
@@ -240,12 +279,12 @@ impl<M> FragState<M> {
         if end <= p.off || overhead.saturating_add(new_len) > p.max_len {
             return Ins::Kill;
         }
-        match self.place(p.off, end, p.overlap) {
-            Some(true) => {}
-            Some(false) => return Ins::Dup,
-            None => return Ins::Overlap,
-        }
-        if self.tree.len() >= MAX_FRAGS {
+        let (off32, end32) = (p.off as u32, end as u32);
+        let place = match self.place(off32, end32) {
+            Ok(place) => place,
+            Err(dup_or_overlap) => return dup_or_overlap,
+        };
+        if self.heads.len() + self.rest.len() >= MAX_FRAGS {
             return Ins::Kill;
         }
         self.last_in = new_last_in;
@@ -253,15 +292,22 @@ impl<M> FragState<M> {
         // Release device reference while queued (Linux keeps ifindex in qp->iif).
         skb.dev = None;
         skb.cb = SkbCb::Frag(FragCb {
-            off: p.off as u32,
-            end: end as u32,
+            off: off32,
+            end: end32,
             hlen: p.hlen as u32,
+            run_end: end32,
         });
         // Charge full buffer truesize so tiny fragments in large skbs cannot
         // bypass memory limits (Linux `add_frag_mem_limit(fqdir, skb->truesize)`).
         self.mem += skb.truesize();
-        self.tree
-            .insert_by(skb, |a, b| frag_cb(a).off < frag_cb(b).off);
+        self.link(
+            skb,
+            place,
+            Tail {
+                off: off32,
+                end: end32,
+            },
+        );
         self.meat += end - p.off;
         self.ecn |= p.ecn;
         if p.off == 0 {
@@ -272,30 +318,94 @@ impl<M> FragState<M> {
         if self.done() { Ins::Done } else { Ins::More }
     }
 
-    /// Check where `[off, end)` fits in `self.tree`:
-    /// - `Some(true)`: free (no overlap)
-    /// - `Some(false)`: duplicate (drop this fragment, keep queue)
-    /// - `None`: overlap (kill entire queue)
-    fn place(&mut self, off: usize, end: usize, policy: OverlapPolicy) -> Option<bool> {
-        let (off, end) = (off as u32, end as u32);
-        let c = self.tree.cursor_floor_mut(|x| frag_cb(x).off <= off);
-        let next = match c.current().map(frag_cb) {
-            Some(p) if off < p.end => {
-                let is_dup = match policy {
-                    OverlapPolicy::SubsetDup => end <= p.end,
-                    OverlapPolicy::ExactDupOnly => p.off == off && p.end == end,
-                };
-                return is_dup.then_some(false);
-            }
-            Some(_) => c.peek_next().map(frag_cb),
-            None => None,
+    /// Where `[off, end)` goes among the runs (Linux
+    /// inet_frag_queue_insert, for IPv4 and IPv6 alike). What reaches
+    /// past the last run is settled against that run alone ("the
+    /// common case: skb goes to the end"); anything else by one descent
+    /// of the tree, which holds a fragment for each run, not for each
+    /// fragment. A fragment all within one run is a duplicate
+    /// ([`Ins::Dup`]: dropped, the queue kept); one partly within a run
+    /// overlaps ([`Ins::Overlap`]: the queue is killed).
+    fn place(&mut self, off: u32, end: u32) -> Result<Place, Ins> {
+        let Some(t) = self.tail else {
+            return Ok(Place::Last);
         };
-        // Nothing at or before `off`: the first piece is next.
-        let next = next.or_else(|| self.tree.first().map(frag_cb).filter(|f| f.off > off));
-        match next {
-            Some(n) if n.off < end => None,
-            _ => Some(true),
+        if t.end < end {
+            return match off.cmp(&t.end) {
+                core::cmp::Ordering::Less => Err(Ins::Overlap),
+                core::cmp::Ordering::Equal => Ok(Place::Append(t)),
+                core::cmp::Ordering::Greater => Ok(Place::Last),
+            };
         }
+        // The run that starts at or before it, then the one after
+        let c = self.heads.cursor_floor_mut(|h| {
+            visit();
+            frag_cb(h).off <= off
+        });
+        if let Some(h) = c.current().map(frag_cb) {
+            let run_end = if h.off == t.off { t.end } else { h.run_end };
+            if off < run_end {
+                return Err(if end <= run_end {
+                    Ins::Dup
+                } else {
+                    Ins::Overlap
+                });
+            }
+        }
+        match c.peek_next().map(frag_cb) {
+            Some(n) if n.off < end => Err(Ins::Overlap),
+            _ => Ok(Place::Alone),
+        }
+    }
+
+    /// Put `skb`, the fragment `at`, in its `place`
+    fn link(&mut self, skb: Box<SkBuff>, place: Place, at: Tail) {
+        match place {
+            Place::Append(t) => {
+                self.tail = Some(Tail { end: at.end, ..t });
+                self.rest.push_back(skb);
+            }
+            Place::Last => {
+                // The run that was last grows no more: its end goes to
+                // its first fragment, the tree's last
+                if let Some(t) = self.tail {
+                    self.heads.cursor_back_mut().with_current_mut(|h| {
+                        if let SkbCb::Frag(c) = &mut h.cb {
+                            c.run_end = t.end;
+                        }
+                    });
+                }
+                self.tail = Some(at);
+                self.heads.insert_by(skb, before);
+            }
+            Place::Alone => self.heads.insert_by(skb, before),
+        }
+    }
+
+    /// No fragment is queued
+    pub fn is_empty(&self) -> bool {
+        self.heads.is_empty()
+    }
+
+    /// The fragment with the lowest payload offset
+    pub fn first(&self) -> Option<&SkBuff> {
+        self.heads.first()
+    }
+
+    /// The fragments by payload offset: each run's first from the tree,
+    /// its others from the list (Linux inet_frag_reasm_finish's walk)
+    pub fn frags(&self) -> impl Iterator<Item = &SkBuff> {
+        let mut heads = self.heads.iter().peekable();
+        let mut rest = self.rest.iter().peekable();
+        core::iter::from_fn(move || {
+            let h = heads.peek().map(|s| frag_cb(s).off);
+            let r = rest.peek().map(|s| frag_cb(s).off);
+            match (h, r) {
+                (Some(h), Some(r)) if r < h => rest.next(),
+                (Some(_), _) => heads.next(),
+                (None, _) => rest.next(),
+            }
+        })
     }
 
     /// True once fragment 0, the final fragment, and every byte in `[0, len)`
@@ -684,53 +794,128 @@ mod tests {
         s
     }
 
-    #[test]
-    fn overlap_policies_subset_vs_exact() {
-        // SubsetDup (IPv4): sub-range [8, 16) inside [0, 16) is Dup.
-        let mut s4 = FragState::<()>::default();
-        let base = |off, more, overlap| FragInsert {
+    /// Put a fragment of `len` payload bytes at `off` into `s`
+    fn put(s: &mut FragState<()>, off: usize, len: usize) -> Ins {
+        let p = FragInsert {
             hlen: 20,
             off,
-            more,
+            more: true,
             trim_non_final: false,
             max_len: 65535,
             first_overhead: 20,
             min_first_overhead: 20,
             ecn: ecn_bit(0),
-            overlap,
         };
-        assert_eq!(
-            s4.insert(make_skb(20, 16, 1), base(0, true, OverlapPolicy::SubsetDup)),
-            Ins::More
-        );
-        assert_eq!(
-            s4.insert(make_skb(20, 8, 1), base(8, true, OverlapPolicy::SubsetDup)),
-            Ins::Dup
-        );
+        s.insert(make_skb(20, len, 1), p)
+    }
 
-        // ExactDupOnly (IPv6 RFC 5722): exact [0, 16) is Dup, sub-range [8, 16) is Overlap!
-        let mut s6 = FragState::<()>::default();
-        assert_eq!(
-            s6.insert(
-                make_skb(48, 16, 1),
-                base(0, true, OverlapPolicy::ExactDupOnly)
-            ),
-            Ins::More
-        );
-        assert_eq!(
-            s6.insert(
-                make_skb(48, 16, 1),
-                base(0, true, OverlapPolicy::ExactDupOnly)
-            ),
-            Ins::Dup
-        );
-        assert_eq!(
-            s6.insert(
-                make_skb(48, 8, 2),
-                base(8, true, OverlapPolicy::ExactDupOnly)
-            ),
-            Ins::Overlap
-        );
+    std::thread_local! {
+        /// How many fragments on the tree this thread's inserts looked at
+        pub(super) static VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    /// The visits `f` makes
+    fn visits(f: impl FnOnce()) -> usize {
+        let before = VISITS.with(core::cell::Cell::get);
+        f();
+        VISITS.with(core::cell::Cell::get) - before
+    }
+
+    /// The work of an insert is bounded by the runs, not the fragments
+    /// (FragmentSmack, CVE-2018-5391): a queue of many small fragments
+    /// costs its sender's next fragment no walk along them
+    #[test]
+    fn an_insert_looks_at_few_fragments() {
+        const N: usize = 1024;
+        // In order: one run, and the tree is never searched
+        let mut s = FragState::<()>::default();
+        let n = visits(|| {
+            for i in 0..N {
+                assert_eq!(put(&mut s, i * 8, 8), Ins::More);
+            }
+        });
+        assert_eq!(n, 0);
+        assert_eq!((s.heads.len(), s.rest.len()), (1, N - 1));
+        // A duplicate in the middle of that run, and an overlap: the
+        // one fragment that stands for the run
+        assert_eq!(visits(|| assert_eq!(put(&mut s, 800, 160), Ins::Dup)), 1);
+        let mut o = FragState::<()>::default();
+        assert_eq!(put(&mut o, 0, 8), Ins::More);
+        assert_eq!(put(&mut o, 8, 8), Ins::More);
+        assert_eq!(put(&mut o, 32, 8), Ins::More);
+        assert!(visits(|| assert_eq!(put(&mut o, 8, 16), Ins::Overlap)) <= 2);
+
+        // In reverse order every fragment is a run: an insert descends
+        // the tree to place it and again to link it, and a red-black
+        // tree of N is at most 2 log2(N + 1) high
+        let bound = 4 * (N.ilog2() as usize + 1);
+        let mut s = FragState::<()>::default();
+        for i in (0..N).rev() {
+            let n = visits(|| assert_eq!(put(&mut s, i * 16, 8), Ins::More));
+            assert!(n <= bound, "{n} visits with {} runs", s.heads.len());
+        }
+        assert_eq!((s.heads.len(), s.rest.len()), (N, 0));
+        let n = visits(|| assert_eq!(put(&mut s, 800, 8), Ins::Dup));
+        assert!(n <= bound, "{n} visits for a duplicate");
+        // The gaps between them, in order: none joins a run, since
+        // only the last run grows
+        for i in 0..N - 1 {
+            let n = visits(|| assert_eq!(put(&mut s, i * 16 + 8, 8), Ins::More));
+            assert!(n <= bound, "{n} visits with {} runs", s.heads.len());
+        }
+        assert_eq!(s.heads.len(), 2 * N - 1);
+    }
+
+    /// The fragments come back by offset whatever way they came
+    #[test]
+    fn fragments_are_walked_in_payload_order() {
+        let mut s = FragState::<()>::default();
+        for off in [0, 8, 40, 48, 32, 16, 56, 72, 64] {
+            assert_eq!(put(&mut s, off, 8), Ins::More);
+        }
+        // Runs: 0..16, 16..24, 32..40, 40..64, 64..72, 72..80
+        assert_eq!((s.heads.len(), s.rest.len()), (6, 3));
+        let offs: alloc::vec::Vec<u32> = s.frags().map(|f| frag_cb(f).off).collect();
+        assert_eq!(offs, [0, 8, 16, 32, 40, 48, 56, 64, 72]);
+        assert_eq!(s.first().map(|f| frag_cb(f).off), Some(0));
+        // Within the run that was last before the last
+        assert_eq!(put(&mut s, 48, 16), Ins::Dup);
+        assert_eq!(put(&mut s, 56, 16), Ins::Overlap);
+        assert_eq!(put(&mut s, 24, 8), Ins::More);
+        assert_eq!(s.meat, 80);
+    }
+
+    #[test]
+    fn a_duplicate_lies_within_a_run() {
+        // Two fragments, the second put at the first's end: one run
+        let mut s = FragState::<()>::default();
+        assert_eq!(put(&mut s, 0, 8), Ins::More);
+        assert_eq!(put(&mut s, 8, 8), Ins::More);
+        assert_eq!(put(&mut s, 0, 8), Ins::Dup);
+        assert_eq!(put(&mut s, 4, 8), Ins::Dup);
+        assert_eq!(put(&mut s, 0, 16), Ins::Dup);
+        assert_eq!(put(&mut s, 12, 4), Ins::Dup);
+        // Beyond the run's end, or into it from before a gap
+        assert_eq!(put(&mut s, 12, 8), Ins::Overlap);
+        assert_eq!(put(&mut s, 24, 8), Ins::More);
+        assert_eq!(put(&mut s, 16, 12), Ins::Overlap);
+        assert_eq!(put(&mut s, 16, 8), Ins::More);
+        assert_eq!(s.meat, 32);
+    }
+
+    #[test]
+    fn a_fragment_put_before_the_tail_is_a_run_of_its_own() {
+        // Linux inet_frag_queue_insert: runs grow at the tail only
+        let mut s = FragState::<()>::default();
+        assert_eq!(put(&mut s, 8, 8), Ins::More);
+        assert_eq!(put(&mut s, 0, 8), Ins::More);
+        assert_eq!(put(&mut s, 2, 4), Ins::Dup);
+        assert_eq!(put(&mut s, 10, 6), Ins::Dup);
+        assert_eq!(put(&mut s, 4, 8), Ins::Overlap);
+        assert_eq!(put(&mut s, 0, 16), Ins::Overlap);
+        // What follows the tail joins the tail's run, not the first
+        assert_eq!(put(&mut s, 16, 8), Ins::More);
+        assert_eq!(put(&mut s, 12, 12), Ins::Dup);
     }
 
     #[test]
@@ -764,7 +949,6 @@ mod tests {
                     first_overhead: 0,
                     min_first_overhead: 0,
                     ecn: ecn_bit(0),
-                    overlap: OverlapPolicy::ExactDupOnly,
                 },
             );
             assert_eq!(ins, Ins::More);
@@ -804,7 +988,6 @@ mod tests {
                         first_overhead: 0,
                         min_first_overhead: 0,
                         ecn: ecn_bit(0),
-                        overlap: OverlapPolicy::ExactDupOnly,
                     },
                 ),
                 Ins::More

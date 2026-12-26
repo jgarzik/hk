@@ -283,7 +283,11 @@ fn passive_ref_outliving_umount_runs_no_shutdown() {
     assert_eq!(EVICTS.load(Ordering::Relaxed), 1);
     // Walkers no longer reach it
     let mut seen = false;
-    iterate_supers_type(&T1, |sb| seen |= Arc::ptr_eq(sb, &passive));
+    walk(
+        |sb| seen |= Arc::ptr_eq(sb, &passive),
+        |l| T1.fs_supers.access(l),
+        super_lock_shared,
+    );
     assert!(!seen);
     let gone = Arc::downgrade(&passive);
     drop(passive);
@@ -312,9 +316,6 @@ fn inode_keeps_its_superblock() {
 /// One test: `T5_KEEP` is shared. The inode is taken out of
 /// `T5_KEPT` and leaked, never put: its eviction would panic too
 #[test]
-// The busy report is a printk, whose aarch64 early console is a
-// device register a host (EL0) test cannot write
-#[cfg_attr(target_arch = "aarch64", ignore)]
 fn busy_inode_poisoned() {
     let sb = get(&T5).unwrap();
     let passive = Arc::clone(&sb);

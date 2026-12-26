@@ -164,7 +164,6 @@ impl Mmio for Bar {
     }
 }
 
-// ---------------------------------------------------------------------------
 // xHCI (xHCI spec 7.1, USB Legacy Support Capability; Linux
 // quirk_usb_handoff_xhci)
 
@@ -340,7 +339,6 @@ fn quirk_usb_handoff_xhci(dev: &PciDevice, all: &[PciDevice], bar: &Bar) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Intel EHCI/xHCI port routing (Linux usb_enable_intel_xhci_ports)
 //
 // Intel chipsets from Panther Point on (the Dell's Lynx Point included)
@@ -385,7 +383,6 @@ fn usb_enable_intel_xhci_ports(xhci: &PciDevice, all: &[PciDevice]) -> Option<(u
     all.iter().any(ehci).then(|| switch_intel_ports(xhci))
 }
 
-// ---------------------------------------------------------------------------
 // EHCI (EHCI spec 2.1.7-2.1.8 and 5.1, USBLEGSUP/USBLEGCTLSTS in config
 // space; Linux quirk_usb_disable_ehci, ehci_bios_handoff)
 

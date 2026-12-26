@@ -132,6 +132,10 @@ fn test_namelen() {
     let mut m = MsgIn::new(&io).no_name(77);
     t.eq(b"recv", sys_recvmsg(rx, &mut m, 0), 1);
     t.eq(b"namelen", m.name_len().into(), 77);
+    // Nor does a length below zero count without one (__copy_msghdr)
+    t.eq(b"send", send_to(rx, b"y", LO, p, 0), 1);
+    let mut m = MsgIn::new(&io).no_name(u32::MAX);
+    t.eq(b"negative namelen", sys_recvmsg(rx, &mut m, 0), 1);
     close(rx);
     t.done();
 }

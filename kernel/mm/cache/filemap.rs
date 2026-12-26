@@ -52,13 +52,18 @@ pub use super::truncate::{
 /// Page size
 pub const PAGE_SIZE: usize = 4096;
 
-/// The mapping's pages never leave memory (Linux AS_UNEVICTABLE: ramfs,
-/// `noswap` tmpfs)
-pub const AS_UNEVICTABLE: u32 = 1 << 0;
-
-/// The mapping is tmpfs / shmem and can swap its pages out into `i_pages`
-/// swap entries (Linux `shmem_mapping`)
-pub const AS_SHMEM: u32 = 1 << 1;
+bitflags::bitflags! {
+    /// A mapping's flags (Linux enum mapping_flags, AS_*)
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct AsFlags: u32 {
+        /// The mapping's pages never leave memory (Linux
+        /// AS_UNEVICTABLE: ramfs, `noswap` tmpfs)
+        const UNEVICTABLE = 1 << 0;
+        /// The mapping is tmpfs / shmem and can swap its pages out into
+        /// `i_pages` swap entries (Linux `shmem_mapping`)
+        const SHMEM = 1 << 1;
+    }
+}
 
 /// Filesystem I/O of a mapping (Linux address_space_operations)
 pub trait Aops: Sync {
@@ -195,7 +200,7 @@ pub struct AddressSpace {
     pub(super) nrpages: AtomicU64,
     /// Swapped-out shmem entries in `i_pages` (Linux shmem_inode_info.swapped)
     pub(super) swapped: AtomicU64,
-    /// AS_* flags
+    /// Its [`AsFlags`], set once at the inode's making
     flags: AtomicU32,
     /// The filesystem's I/O
     a_ops: Once<&'static dyn Aops>,
@@ -353,12 +358,13 @@ impl AddressSpace {
             .map_err(|_| KernelError::Busy)
     }
 
-    pub fn set_flags(&self, f: u32) {
-        self.flags.fetch_or(f, Ordering::Relaxed);
+    pub fn set_flags(&self, f: AsFlags) {
+        self.flags.fetch_or(f.bits(), Ordering::Relaxed);
     }
 
-    pub fn has_flag(&self, f: u32) -> bool {
-        self.flags.load(Ordering::Relaxed) & f != 0
+    /// Any of `f` is set
+    pub fn has_flag(&self, f: AsFlags) -> bool {
+        AsFlags::from_bits_truncate(self.flags.load(Ordering::Relaxed)).intersects(f)
     }
 
     /// Pages cached (Linux mapping->nrpages)
@@ -387,7 +393,7 @@ use crate::mm::alloc::vmstat::{Item, add as vm_add, read as vm_read};
 /// `d` pages entered (or left) the cache of `m`
 pub(super) fn count_file(m: &AddressSpace, d: i64) {
     vm_add(Item::FilePages, d);
-    if m.has_flag(AS_UNEVICTABLE) {
+    if m.has_flag(AsFlags::UNEVICTABLE) {
         vm_add(Item::Unevictable, d);
     }
     if m.acct.get().is_some() {
@@ -534,7 +540,16 @@ pub fn folio_pos(phys: u64) -> u64 {
 /// inode, whose memory is freed a grace period after its teardown, and
 /// the teardown takes every page out first. As Linux, a caller that
 /// changes the mapping keeps the page from being truncated meanwhile.
-pub fn folio_mapping(phys: u64, _rcu: &crate::sync::rcu::RcuReadGuard) -> Option<&AddressSpace> {
+///
+/// # Safety
+/// `phys` is a user or page-cache page that is not freed meanwhile:
+/// the caller holds a reference on it (its own, or the one the page's
+/// attached buffers hold). In any other page the mapping word is not
+/// an `AddressSpace`'s address.
+pub unsafe fn folio_mapping(
+    phys: u64,
+    _rcu: &crate::sync::rcu::RcuReadGuard,
+) -> Option<&AddressSpace> {
     let pg = page(phys);
     if pg.has_any_flag(PageFlags::ANON | PageFlags::SLAB) {
         return None;
@@ -543,10 +558,10 @@ pub fn folio_mapping(phys: u64, _rcu: &crate::sync::rcu::RcuReadGuard) -> Option
     if key == 0 || key & 1 != 0 {
         return None;
     }
-    // SAFETY: a page-cache page's mapping word is its AddressSpace's
-    // address (`insert`), cleared before the inode holding it is torn
-    // down; read under the guard, the inode's memory outlives it
-    // (freed by RCU, `i_callback`)
+    // SAFETY: a live page-cache page (the caller's contract), whose
+    // mapping word is its AddressSpace's address (`insert`), cleared
+    // before the inode holding it is torn down; read under the guard,
+    // the inode's memory outlives it (freed by RCU, `i_callback`)
     Some(unsafe { &*(key as *const AddressSpace) })
 }
 
@@ -574,6 +589,20 @@ pub(super) fn lookup_entry(m: &AddressSpace, index: u64) -> Lookup {
         Lookup::Page(unsafe { Folio::from_raw(PhysAddr::new(v)) })
     } else {
         Lookup::None
+    }
+}
+
+/// The page of `index` is in core (Linux mincore_page): in the page
+/// cache and uptodate, so that mapping and reading it needs no page-in.
+/// A tmpfs page that was swapped out is, if its page is still in the
+/// swap cache and uptodate.
+pub fn mincore_page(m: &AddressSpace, index: u64) -> bool {
+    match lookup_entry(m, index) {
+        Lookup::None => false,
+        Lookup::Page(f) => uptodate(f.phys_u64()),
+        Lookup::Swap(e) => {
+            crate::mm::reclaim::swap::swap_state::lookup(e).is_some_and(|f| uptodate(f.phys_u64()))
+        }
     }
 }
 
@@ -639,7 +668,7 @@ fn insert(m: &AddressSpace, phys: u64, index: u64) -> Result<(), KernelError> {
     let pg = page(phys);
     pg.set_index(index);
     pg.set_mapping_key(m.key());
-    if m.has_flag(AS_SHMEM) {
+    if m.has_flag(AsFlags::SHMEM) {
         pg.set_flag(PageFlags::SWAPBACKED);
     }
     FRAME_ALLOCATOR.incref(phys);
@@ -664,7 +693,7 @@ fn insert(m: &AddressSpace, phys: u64, index: u64) -> Result<(), KernelError> {
             crate::sync::Sole::sole_add(&m.nrpages, 1);
             drop(pages);
             count_file(m, 1);
-            if !m.has_flag(AS_UNEVICTABLE) {
+            if !m.has_flag(AsFlags::UNEVICTABLE) {
                 crate::mm::reclaim::lru::lru_add_file(phys);
             }
             Ok(())
@@ -709,7 +738,7 @@ pub fn grab(m: &AddressSpace, index: u64) -> Result<LockedFolio, KernelError> {
 /// (Linux filemap_alloc_folio + filemap_add_folio); None if one is
 /// there already (Linux EEXIST)
 fn add_new(m: &AddressSpace, index: u64) -> Result<Option<LockedFolio>, KernelError> {
-    let kind = if m.has_flag(AS_SHMEM) {
+    let kind = if m.has_flag(AsFlags::SHMEM) {
         crate::mm::memcontrol::ChargeKind::Shmem
     } else {
         crate::mm::memcontrol::ChargeKind::File
@@ -766,7 +795,7 @@ fn read_page_major(inode: &Inode, index: u64, major: &mut bool) -> Result<Folio,
     loop {
         let Some(folio) = find_get_or_swapin(m, index, major)? else {
             // A hole in a tmpfs file is a new page, nothing is read
-            *major |= !m.has_flag(AS_SHMEM);
+            *major |= !m.has_flag(AsFlags::SHMEM);
             let _inv = m.invalidate_lock.read();
             let Some(locked) = add_new(m, index)? else {
                 continue;
@@ -1510,13 +1539,13 @@ pub fn active_file_referenced(phys: u64) -> bool {
     // SAFETY: page lock is held across the borrow of `m`.
     match unsafe { locked_mapping(phys) } {
         Some(m) => {
-            if m.has_flag(AS_UNEVICTABLE) {
+            if m.has_flag(AsFlags::UNEVICTABLE) {
                 true
             } else {
                 let index = pg.index();
                 let (refs, locked, exec) =
                     crate::mm::vma::rmap::folio_referenced_file(m, index, phys);
-                locked || (!m.has_flag(AS_SHMEM) && refs > 0 && exec)
+                locked || (!m.has_flag(AsFlags::SHMEM) && refs > 0 && exec)
             }
         }
         None => false,
@@ -1540,10 +1569,10 @@ pub fn classify_reclaim_folio(phys: u64, _lock: &FolioLock<'_>) -> ReclaimMappin
     let Some(m) = (unsafe { locked_mapping(phys) }) else {
         return ReclaimMapping::NotReady;
     };
-    if m.has_flag(AS_UNEVICTABLE) {
+    if m.has_flag(AsFlags::UNEVICTABLE) {
         return ReclaimMapping::Unevictable;
     }
-    let is_shmem = m.has_flag(AS_SHMEM);
+    let is_shmem = m.has_flag(AsFlags::SHMEM);
     let Some(inode) = host_igrab(m) else {
         return ReclaimMapping::NotReady;
     };
@@ -1616,7 +1645,7 @@ pub fn remove_mapping(m: &AddressSpace, phys: u64, index: u64, swap: Option<Swap
         if state_ok && pg.try_freeze_refcount(2, 0) {
             match swap {
                 Some(e) => {
-                    let old = pages.store(index, super::shmem::xa_mk_swap(e), &mut || None);
+                    let old = pages.store(index, super::shmem::xa_mk_swap(e), None);
                     debug_assert_eq!(old, Some(phys));
                     crate::sync::Sole::sole_add(&m.swapped, 1);
                 }

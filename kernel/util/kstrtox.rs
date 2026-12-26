@@ -98,12 +98,6 @@ pub fn kstrtoll(s: &[u8], base: u32) -> Result<i64, KernelError> {
     }
 }
 
-/// Linux kstrtoint: `kstrtoll` within i32
-#[cfg(test)]
-pub fn kstrtoint(s: &[u8], base: u32) -> Result<i32, KernelError> {
-    i32::try_from(kstrtoll(s, base)?).map_err(|_| KernelError::Range)
-}
-
 /// Linux memparse (lib/cmdline.c): a base-0 `simple_strtoull` number
 /// and an optional K, M, G, T, P or E suffix (either case), shifted
 /// with no overflow check, as Linux; the value and the rest
@@ -129,16 +123,16 @@ mod tests {
     /// trailing newline
     #[test]
     fn bases() {
-        assert_eq!(kstrtoint(b"60", 0), Ok(60));
-        assert_eq!(kstrtoint(b"-60", 0), Ok(-60));
-        assert_eq!(kstrtoint(b"+60", 0), Ok(60));
-        assert_eq!(kstrtoint(b"0x3c", 0), Ok(60));
-        assert_eq!(kstrtoint(b"0X3C", 0), Ok(60));
-        assert_eq!(kstrtoint(b"-0x3c", 0), Ok(-60));
-        assert_eq!(kstrtoint(b"074", 0), Ok(60));
-        assert_eq!(kstrtoint(b"0", 0), Ok(0));
-        assert_eq!(kstrtoint(b"-0", 0), Ok(0));
-        assert_eq!(kstrtoint(b"60\n", 0), Ok(60));
+        assert_eq!(kstrtoll(b"60", 0), Ok(60));
+        assert_eq!(kstrtoll(b"-60", 0), Ok(-60));
+        assert_eq!(kstrtoll(b"+60", 0), Ok(60));
+        assert_eq!(kstrtoll(b"0x3c", 0), Ok(60));
+        assert_eq!(kstrtoll(b"0X3C", 0), Ok(60));
+        assert_eq!(kstrtoll(b"-0x3c", 0), Ok(-60));
+        assert_eq!(kstrtoll(b"074", 0), Ok(60));
+        assert_eq!(kstrtoll(b"0", 0), Ok(0));
+        assert_eq!(kstrtoll(b"-0", 0), Ok(0));
+        assert_eq!(kstrtoll(b"60\n", 0), Ok(60));
     }
 
     /// What Linux refuses: EINVAL when malformed, ERANGE past the type
@@ -159,10 +153,8 @@ mod tests {
             b" 6",
             b"\n",
         ] {
-            assert_eq!(kstrtoint(s, 0), inval, "{s:?}");
+            assert_eq!(kstrtoll(s, 0), inval, "{s:?}");
         }
-        assert_eq!(kstrtoint(b"2147483648", 0), Err(KernelError::Range));
-        assert_eq!(kstrtoint(b"-2147483648", 0), Ok(i32::MIN));
         assert_eq!(kstrtoll(b"-9223372036854775808", 0), Ok(i64::MIN));
         assert_eq!(kstrtoll(b"9223372036854775808", 0), Err(KernelError::Range));
         assert_eq!(

@@ -16,7 +16,7 @@ use crate::signal::{
     dequeue_signal, get_task_sighand, kill_pgrp, proc_target, send_group_signal, send_sig_info,
     si_code, ss_flags, with_task_signal_state,
 };
-use crate::task::current::{current, current_tid, get_all_pids};
+use crate::task::current::{current, current_tid};
 use crate::task::tasklist::TaskRef;
 use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::UserPtr;
@@ -177,9 +177,7 @@ pub fn sys_rt_sigpending(set: UserPtr<u64>, sigsetsize: u64) -> KernelResult<()>
     Ok(set.write(&pending)?)
 }
 
-// =============================================================================
 // Kill Permission Check
-// =============================================================================
 
 /// `sig` as a [`KillSig`]
 pub(crate) fn kill_sig(sig: u32) -> KillSig {
@@ -251,13 +249,6 @@ fn user_group_send(pid: u64, sig: KillSig, info: SendInfo) -> KernelResult<()> {
     sig?.map_or(Ok(()), |s| send_group_signal(&t, s, info))
 }
 
-/// [`user_group_send`] as one process of kill(-1)'s (Linux
-/// kill_something_info: PIDTYPE_MAX, delayed by a fork in progress)
-fn user_all_send(pid: u64, sig: KillSig, info: SendInfo) -> KernelResult<()> {
-    let t = group_target(pid, sig)?;
-    sig?.map_or(Ok(()), |s| crate::signal::send_all_signal(&t, s, info))
-}
-
 /// A user signal to one thread `tid`, which must be in group `tgid`
 /// if one is given (Linux do_send_specific; tkill gives none): ESRCH
 /// if it is not, then the same
@@ -322,44 +313,12 @@ pub fn sys_kill(pid: i32, sig: u32) -> KernelResult<()> {
         1.. => user_group_send(vpid(pid as u64)?, sig, SendInfo::User),
         // Every process in the caller's process group, once each
         0 => crate::signal::kill_own_pgrp(sig, SendInfo::User, check),
-        -1 => kill_all(sig),
+        // Every process the caller's namespace numbers, but its init
+        // and the caller's own
+        -1 => crate::signal::kill_all_info(sig, SendInfo::User, check),
         // Every process in group -pid, once each (signal 0: does the
         // group exist, may we signal it)
         _ => kill_pgrp(vpid(pid.unsigned_abs())?, sig, SendInfo::User, check),
-    }
-}
-
-/// kill(-1, sig): every process the caller may signal, except init and
-/// its own thread group (Linux kill_something_info): the last result
-/// that is not EPERM (a bad number's EINVAL, a send's error), 0 if all
-/// were EPERM, ESRCH if there was none
-fn kill_all(sig: KillSig) -> KernelResult<()> {
-    let self_tgid = {
-        let table = crate::task::tasklist::TASKLIST.read();
-        table.view(&current()).map_or(0, |t| t.task.pid)
-    };
-    // Only processes the caller's namespace numbers, but its init
-    // (Linux kill_something_info: task_pid_vnr(p) > 1)
-    let ns = crate::task::pid::current_pid_ns();
-    let mut found = false;
-    let mut ret = Ok(());
-    for target_pid in get_all_pids() {
-        if crate::task::pid::nr_ns(target_pid, ns) <= 1 || target_pid == self_tgid {
-            continue;
-        }
-        match user_all_send(target_pid, sig, SendInfo::User) {
-            // Gone between listing and now
-            Err(KernelError::NoProcess) => continue,
-            // Permission denied, but it exists
-            Err(KernelError::NotPermitted) => {}
-            r => ret = r,
-        }
-        found = true;
-    }
-    if found {
-        ret
-    } else {
-        Err(KernelError::NoProcess)
     }
 }
 
