@@ -1402,16 +1402,6 @@ layout (file splits and moves), C6 redesign.
   empty. Linux detaches the old VMAs and puts them back when the new
   mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
   the new VMA with `insert_prepare` before the unmap.
-- **net: `recv_ns` learns the sender before the target is known to be
-  ours** (C1). `recv_ns` (`net/inet6/ndisc.rs`) creates or updates the
-  sender's neighbour entry from the source link-layer option before
-  `find_addr(target)`, so solicitations for addresses we do not own fill
-  the cache; Linux ndisc_recv_ns touches it only once the target matched
-  a local, proxied or anycast address. The solicited advertisement
-  always sets Override; Linux only for a solicitation sent to a
-  multicast address (`inc`). Move the update after the target and DAD
-  checks, beside the reply; set Override as Linux. Same function as the
-  DAD destination entry: fix them together.
 - **net: `recv_na` differs from ndisc_recv_na** (C1). `recv_na`
   (`net/inet6/ndisc.rs`) updates without `upd::WEAK_OVERRIDE`, so an
   advertisement with Override clear and another link-layer address
