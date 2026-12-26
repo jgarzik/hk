@@ -1252,12 +1252,6 @@ layout (file splits and moves), C6 redesign.
   pushes to a `Vec`, where Linux returns ENOMEM (__split_vma, dup_mmap);
   `remove_range` and `split_at` ignore a failed split. Allocate fallibly
   and return ENOMEM; merge `split_at` into `split_at_checked`.
-- **task: sched syscalls check arguments out of Linux's order** (C1).
-  `sys_sched_rr_get_interval` (`task/sched/schedsys.rs`) fails a NULL or
-  bad timespec before the pid lookup (Linux: ESRCH first, then EFAULT);
-  `sys_sched_setscheduler` rejects an unknown policy before ESRCH
-  (Linux: only a negative one). The RR quantum is both `RR_TIMESLICE_NS`
-  and `RR_TICKS`. Reorder; add boot_tester cases.
 - **task: task-list snapshots allocate infallibly** (C1).
   `GlobalTaskTable::collect` (`task/tasklist.rs`) sizes a
   `Vec::with_capacity` by the task count for proc, mount, exit, cgroup

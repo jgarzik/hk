@@ -4,12 +4,19 @@ use crate::harness::{R, check, fail_num, pass, report_r};
 use crate::helpers::{print, print_num, println};
 use crate::path::Path;
 use hk_syscall::{
-    IOPRIO_CLASS_BE, IOPRIO_WHO_PROCESS, PRIO_PROCESS, SCHED_NORMAL, SchedParam, Timespec,
-    ioprio_prio_value, sys_exit, sys_fork, sys_getcpu, sys_getppid, sys_getpriority,
-    sys_ioprio_get, sys_ioprio_set, sys_sched_get_priority_max, sys_sched_get_priority_min,
-    sys_sched_getaffinity, sys_sched_getparam, sys_sched_getscheduler, sys_sched_rr_get_interval,
-    sys_sched_setaffinity, sys_setpriority, sys_setresgid, sys_setresuid, sys_wait4,
+    IOPRIO_CLASS_BE, IOPRIO_WHO_PROCESS, PRIO_PROCESS, SCHED_FIFO, SCHED_NORMAL,
+    SYS_SCHED_GETPARAM, SYS_SCHED_RR_GET_INTERVAL, SYS_SCHED_SETPARAM, SYS_SCHED_SETSCHEDULER,
+    SchedParam, Timespec, ioprio_prio_value, sys_exit, sys_fork, sys_getcpu, sys_getppid,
+    sys_getpriority, sys_ioprio_get, sys_ioprio_set, sys_sched_get_priority_max,
+    sys_sched_get_priority_min, sys_sched_getaffinity, sys_sched_getparam, sys_sched_getscheduler,
+    sys_sched_rr_get_interval, sys_sched_setaffinity, sys_sched_setscheduler, sys_setpriority,
+    sys_setresgid, sys_setresuid, sys_wait4, syscall6,
 };
+
+const ESRCH: i64 = -3;
+const EPERM: i64 = -1;
+const EFAULT: i64 = -14;
+const EINVAL: i64 = -22;
 
 pub fn run_tests() {
     test_getcpu();
@@ -24,6 +31,10 @@ pub fn run_tests() {
     test_sched_setaffinity();
     test_sched_rr_get_interval();
     test_sched_getscheduler_esrch();
+    report_r(b"SCHED_RR_INTERVAL_ERRNO", rr_interval_errno());
+    report_r(b"SCHED_GETPARAM_ERRNO", getparam_errno());
+    report_r(b"SCHED_SETSCHEDULER_ERRNO", setscheduler_errno());
+    report_r(b"SCHED_SETSCHEDULER_PRIO_PERM", setscheduler_prio_perm());
     report_r(b"SCHED_AFFINITY_NEG_PID", sched_affinity_neg_pid());
     report_r(b"SCHED_PRIORITY_MIN_MAX", sched_priority_min_max());
     test_ioprio_get_set();
@@ -381,4 +392,150 @@ fn sched_priority_min_max() -> R {
     check(b"bad min EINVAL", bad_lo == -22, bad_lo)?;
     let bad_hi = sys_sched_get_priority_max(99);
     check(b"bad max EINVAL", bad_hi == -22, bad_hi)
+}
+
+/// The pid of a child that has exited and been reaped: no task
+fn dead_pid() -> i64 {
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_exit(0);
+    }
+    crate::helpers::wait_child(pid);
+    pid
+}
+
+/// A sched syscall with the pointer argument `p` as a plain address
+fn raw(nr: u64, pid: i64, a1: u64, a2: u64) -> i64 {
+    // SAFETY: the callers pass an address the kernel refuses (NULL,
+    // unmapped) or that of a live value of the type the call uses
+    unsafe { syscall6(nr, pid.cast_unsigned(), a1, a2, 0, 0, 0) }
+}
+
+/// Never mapped: below mmap_min_addr
+const UNMAPPED: u64 = 8;
+/// A kernel address on both architectures: no user range (access_ok)
+const KERNEL: u64 = u64::MAX - 0xffff;
+
+/// sched_rr_get_interval checks in Linux's order: a negative pid
+/// (EINVAL), the task (ESRCH), and only then the copy out (EFAULT, a
+/// NULL pointer too)
+fn rr_interval_errno() -> R {
+    let dead = dead_pid();
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let ok = core::ptr::from_mut(&mut ts) as u64;
+    let rr = |pid, p| raw(SYS_SCHED_RR_GET_INTERVAL, pid, p, 0);
+    let r = rr(-1, ok);
+    check(b"pid -1", r == EINVAL, r)?;
+    let r = rr(-1, 0);
+    check(b"pid -1, NULL", r == EINVAL, r)?;
+    let r = rr(dead, ok);
+    check(b"no task", r == ESRCH, r)?;
+    let r = rr(dead, 0);
+    check(b"no task, NULL", r == ESRCH, r)?;
+    let r = rr(dead, UNMAPPED);
+    check(b"no task, unmapped", r == ESRCH, r)?;
+    let r = rr(dead, KERNEL);
+    check(b"no task, kernel address", r == ESRCH, r)?;
+    let r = rr(0, 0);
+    check(b"NULL", r == EFAULT, r)?;
+    let r = rr(0, UNMAPPED);
+    check(b"unmapped", r == EFAULT, r)?;
+    let r = rr(0, KERNEL);
+    check(b"kernel address", r == EFAULT, r)
+}
+
+/// sched_getparam: a NULL pointer or a negative pid (EINVAL), the task
+/// (ESRCH), then the copy out (EFAULT)
+fn getparam_errno() -> R {
+    let dead = dead_pid();
+    let mut sp = SchedParam { sched_priority: 0 };
+    let ok = core::ptr::from_mut(&mut sp) as u64;
+    let get = |pid, p| raw(SYS_SCHED_GETPARAM, pid, p, 0);
+    let r = get(dead, 0);
+    check(b"no task, NULL", r == EINVAL, r)?;
+    let r = get(-1, ok);
+    check(b"pid -1", r == EINVAL, r)?;
+    let r = get(dead, ok);
+    check(b"no task", r == ESRCH, r)?;
+    let r = get(dead, UNMAPPED);
+    check(b"no task, unmapped", r == ESRCH, r)?;
+    let r = get(dead, KERNEL);
+    check(b"no task, kernel address", r == ESRCH, r)?;
+    let r = get(0, UNMAPPED);
+    check(b"unmapped", r == EFAULT, r)?;
+    let r = get(0, KERNEL);
+    check(b"kernel address", r == EFAULT, r)
+}
+
+/// sched_setscheduler and sched_setparam: a negative policy, a NULL
+/// pointer or a negative pid (EINVAL), the copy in (EFAULT), the task
+/// (ESRCH), and only then the policy's value (EINVAL)
+fn setscheduler_errno() -> R {
+    let dead = dead_pid();
+    let sp = SchedParam { sched_priority: 0 };
+    let ok = core::ptr::from_ref(&sp) as u64;
+    let set = |pid, pol: i32, p| {
+        raw(
+            SYS_SCHED_SETSCHEDULER,
+            pid,
+            i64::from(pol).cast_unsigned(),
+            p,
+        )
+    };
+    let r = set(dead, -1, ok);
+    check(b"negative policy", r == EINVAL, r)?;
+    let r = set(dead, 0, 0);
+    check(b"NULL", r == EINVAL, r)?;
+    let r = set(-1, 0, ok);
+    check(b"pid -1", r == EINVAL, r)?;
+    let r = set(dead, 99, UNMAPPED);
+    check(b"no task, unmapped", r == EFAULT, r)?;
+    let r = set(dead, 99, ok);
+    check(b"no task, bad policy", r == ESRCH, r)?;
+    let r = set(0, 99, ok);
+    check(b"bad policy", r == EINVAL, r)?;
+    let r = raw(SYS_SCHED_SETPARAM, dead, UNMAPPED, 0);
+    check(b"setparam unmapped", r == EFAULT, r)?;
+    let r = raw(SYS_SCHED_SETPARAM, dead, ok, 0);
+    check(b"setparam no task", r == ESRCH, r)
+}
+
+/// An unprivileged caller naming another user's task: a priority the
+/// policy cannot have is EINVAL before the permission check (EPERM;
+/// Linux __sched_setscheduler validates before
+/// user_check_sched_setscheduler)
+fn setscheduler_prio_perm() -> R {
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_setresgid(1000, 1000, 1000);
+        sys_setresuid(1000, 1000, 1000);
+        let init = sys_getppid();
+        let set = |pol, prio| {
+            sys_sched_setscheduler(
+                init,
+                pol,
+                &SchedParam {
+                    sched_priority: prio,
+                },
+            )
+        };
+        let bad = [
+            (SCHED_FIFO, 0, EINVAL),
+            (SCHED_FIFO, 100, EINVAL),
+            (SCHED_NORMAL, 1, EINVAL),
+            (SCHED_NORMAL, -1, EINVAL),
+            (SCHED_NORMAL, 0, EPERM),
+            (SCHED_FIFO, 1, EPERM),
+        ]
+        .iter()
+        .position(|&(pol, prio, want)| set(pol, prio) != want);
+        sys_exit(bad.map_or(0, |i| i as u64 + 1));
+    }
+    let mut st = 0;
+    let r = sys_wait4(pid, Some(&mut st), 0, None);
+    check(b"wait", r == pid, r)?;
+    check(b"case", st == 0, i64::from(st >> 8))
 }

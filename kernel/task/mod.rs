@@ -219,9 +219,7 @@ pub const SCHED_DEADLINE: i32 = 6;
 /// When set, child processes will not inherit privileged scheduling policies
 pub const SCHED_RESET_ON_FORK: i32 = 0x40000000;
 
-/// Minimum real-time priority (for SCHED_FIFO/RR)
-pub const MIN_RT_PRIO: i32 = 1;
-/// Maximum real-time priority (for SCHED_FIFO/RR)
+/// Maximum real-time priority (for SCHED_FIFO/RR; the minimum is 1)
 pub const MAX_RT_PRIO: i32 = 99;
 
 /// sched_param structure for sched_setparam/sched_getparam
@@ -248,9 +246,6 @@ pub fn is_valid_policy(policy: i32) -> bool {
         SCHED_NORMAL | SCHED_FIFO | SCHED_RR | SCHED_BATCH | SCHED_IDLE
     )
 }
-
-/// Round-robin time slice in nanoseconds (default: 100ms like Linux)
-pub const RR_TIMESLICE_NS: u64 = 100_000_000;
 
 /// Kind of task
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

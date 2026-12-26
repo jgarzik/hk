@@ -1850,48 +1850,58 @@ pub fn membarrier_exec_mm(mm: &crate::mm::Mm) {
     }
 }
 
-/// Set task `t`'s scheduling policy and priority
-///
-/// This is the core implementation for sched_setscheduler/sched_setparam.
-///
-/// # Arguments
-/// * `task` - Target task
-/// * `policy` - New scheduling policy (may include SCHED_RESET_ON_FORK flag)
-/// * `rt_priority` - New real-time priority (1-99 for SCHED_FIFO/RR, 0 otherwise)
-///
-/// # Errors
-/// ESRCH: process not found; EINVAL: invalid policy or priority
-///
-/// # Locking
-/// The task's pi_lock and rq lock (`change_class`): a queued task moves
-/// to its new class's list at once.
-pub fn set_task_scheduler(task: &Task, policy: i32, rt_priority: i32) -> KernelResult<()> {
-    use crate::task::{
-        MAX_RT_PRIO, MIN_RT_PRIO, SCHED_BATCH, SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL,
-        SCHED_RESET_ON_FORK, SCHED_RR, is_rt_policy,
-    };
+/// A policy and rt priority a task may be given: checked before the
+/// task's permissions are, in Linux __sched_setscheduler's order
+#[derive(Clone, Copy)]
+pub struct SchedAttr {
+    /// SCHED_* without SCHED_RESET_ON_FORK
+    policy: i32,
+    reset_on_fork: bool,
+    /// 1..=MAX_RT_PRIO for an rt policy, else 0
+    rt_priority: u8,
+}
 
-    // Extract SCHED_RESET_ON_FORK flag
-    let reset_on_fork = (policy & SCHED_RESET_ON_FORK) != 0;
-    let base_policy = policy & !SCHED_RESET_ON_FORK;
-
-    // Validate policy
-    if !matches!(
-        base_policy,
-        SCHED_NORMAL | SCHED_FIFO | SCHED_RR | SCHED_BATCH | SCHED_IDLE
-    ) {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    // Validate rt_priority
-    if is_rt_policy(base_policy) {
-        if !(MIN_RT_PRIO..=MAX_RT_PRIO).contains(&rt_priority) {
+impl SchedAttr {
+    /// `policy` (SCHED_RESET_ON_FORK may be set in it) at `rt_priority`:
+    /// EINVAL for an unknown policy, an rt policy without a priority in
+    /// 1..=MAX_RT_PRIO, or another policy with a priority but 0
+    pub fn new(policy: i32, rt_priority: i32) -> KernelResult<Self> {
+        use crate::task::{MAX_RT_PRIO, SCHED_RESET_ON_FORK, is_rt_policy, is_valid_policy};
+        if !is_valid_policy(policy) {
             return Err(KernelError::InvalidArgument);
         }
-    } else if rt_priority != 0 {
-        return Err(KernelError::InvalidArgument); // non-RT policies must have priority 0
+        let prio = u8::try_from(rt_priority)
+            .ok()
+            .filter(|&p| i32::from(p) <= MAX_RT_PRIO)
+            .ok_or(KernelError::InvalidArgument)?;
+        if is_rt_policy(policy) != (prio != 0) {
+            return Err(KernelError::InvalidArgument);
+        }
+        Ok(Self {
+            policy: policy & !SCHED_RESET_ON_FORK,
+            reset_on_fork: policy & SCHED_RESET_ON_FORK != 0,
+            rt_priority: prio,
+        })
     }
 
+    pub fn policy(self) -> i32 {
+        self.policy
+    }
+
+    pub fn reset_on_fork(self) -> bool {
+        self.reset_on_fork
+    }
+
+    pub fn rt_priority(self) -> u8 {
+        self.rt_priority
+    }
+}
+
+/// Give task `task` the policy and priority `attr` (Linux
+/// __setscheduler_params under the task's pi_lock and rq lock,
+/// `change_class`: a queued task moves to its new class's list at
+/// once). ESRCH once it is reaped; EINVAL for a stopper or an idle task.
+pub fn set_task_scheduler(task: &Task, attr: SchedAttr) -> KernelResult<()> {
     esrch_if_reaped(task)?;
     // Not the stoppers nor an idle task (Linux: EINVAL for rq->stop)
     if matches!(task.se.class(), Class::Stop | Class::Idle) {
@@ -1901,18 +1911,35 @@ pub fn set_task_scheduler(task: &Task, policy: i32, rt_priority: i32) -> KernelR
     // `reset_on_fork` inside `change_class` under `pi_lock` + `rq.lock`
     // so concurrent `set_task_nice` updates are never clobbered.
     change_class(task, |se| {
-        if base_policy != se.policy() || rt_priority != i32::from(se.rt_priority()) {
+        if attr.policy != se.policy() || attr.rt_priority != se.rt_priority() {
             let static_prio = se.static_prio();
             se.set_params(
-                policy_class(base_policy),
-                base_policy,
+                policy_class(attr.policy),
+                attr.policy,
                 static_prio,
-                rt_priority as u8,
+                attr.rt_priority,
             );
         }
-        se.set_reset_on_fork(reset_on_fork);
+        se.set_reset_on_fork(attr.reset_on_fork);
     });
     Ok(())
+}
+
+/// Task `t`'s round-robin interval in ns (Linux sched_rr_get_interval:
+/// its class's get_rr_interval in ticks): SCHED_RR's slice; of a fair
+/// task the base slice in whole ticks while its run queue has fair
+/// load (get_rr_interval_fair; less than one at this tick period); 0
+/// for SCHED_FIFO, the stoppers and the idle tasks
+pub fn rr_interval(t: &Task) -> u64 {
+    // Its class and its queue's load under the queue's lock (Linux
+    // task_rq_lock around get_rr_interval)
+    let rq = task_rq_lock(t);
+    let ticks = match t.se.class() {
+        Class::Rt if t.se.policy() == crate::task::SCHED_RR => u64::from(entity::RR_TICKS),
+        Class::Fair if rq.fair_load(true) != 0 => super::fair::base_slice() / TICK_NS,
+        _ => 0,
+    };
+    ticks * TICK_NS
 }
 
 /// Set task `t`'s CPU affinity mask

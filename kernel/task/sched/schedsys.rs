@@ -8,11 +8,12 @@
 //! - sched_rr_get_interval
 //! - getcpu
 
+use super::core::SchedAttr;
 use crate::task::current::{current_euid, current_pgid, current_pid_ns, current_tid, current_uid};
 use crate::task::tasklist::TaskRef;
 use crate::task::{SchedParam, Task};
 use crate::time::uapi::LinuxTimespec;
-use crate::uaccess::{UserPtr, access_ok};
+use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
 /// sys_getcpu - get CPU and NUMA node for calling thread
@@ -226,56 +227,43 @@ pub fn sys_sched_getscheduler(pid: i32) -> KernelResult<i64> {
     Ok(i64::from(policy))
 }
 
-/// sys_sched_setscheduler - set scheduling policy and parameters
-///
-/// Sets the scheduling policy and parameters for the process specified by pid.
-/// If pid is 0, sets for the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-/// * `policy` - Scheduling policy (SCHED_NORMAL, SCHED_FIFO, etc.)
-/// * `param_ptr` - Pointer to sched_param struct
-///
-/// # Returns
-/// * 0 on success
-/// * Negative errno on error
-///
-/// # Permission Model
-/// - Root (euid=0): Can set any policy
-/// - Without CAP_SYS_NICE: see `check_setscheduler`
-///
-/// # Locking
-/// Acquires TASKLIST lock to modify policy.
+/// sched_setscheduler(2): a negative policy is EINVAL at once (Linux:
+/// it is sched_setparam's marker inside the kernel)
 pub fn sys_sched_setscheduler(
     pid: i32,
     policy: i32,
     param_ptr: UserPtr<SchedParam>,
 ) -> KernelResult<()> {
-    use crate::uaccess::get_user;
-    let pid = i64::from(pid);
-
-    // pid < 0 is invalid
-    if pid < 0 {
+    if policy < 0 {
         return Err(KernelError::InvalidArgument);
     }
+    do_setscheduler(pid, Some(policy), param_ptr)
+}
 
-    // Validate param_ptr, read sched_param from user space
-    if param_ptr.is_null() {
+/// sched_setscheduler and sched_setparam (`policy` None: the task
+/// keeps its own) in Linux do_sched_setscheduler's order: EINVAL for a
+/// NULL `param_ptr` or a negative pid, EFAULT for the copy in, ESRCH
+/// for the task, then __sched_setscheduler's EINVAL for a policy or
+/// priority that cannot be (`SchedAttr::new`), and the permission
+/// checks last
+fn do_setscheduler(
+    pid: i32,
+    policy: Option<i32>,
+    param_ptr: UserPtr<SchedParam>,
+) -> KernelResult<()> {
+    use crate::uaccess::get_user;
+    if param_ptr.is_null() || pid < 0 {
         return Err(KernelError::InvalidArgument);
     }
     let param: SchedParam = get_user::<SchedParam>(param_ptr.addr())?;
-
-    // Validate policy
-    if !crate::task::is_valid_policy(policy) {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    let t = sched_target(pid)?;
-    let euid = current_euid();
-    check_setscheduler(&t, policy, param.sched_priority, euid)?;
-
-    // Set the scheduler
-    super::core::set_task_scheduler(&t, policy, param.sched_priority)
+    let t = sched_target(i64::from(pid))?;
+    let policy = match policy {
+        Some(p) => p,
+        None => super::core::lookup_task_policy(&t).ok_or(KernelError::NoProcess)?,
+    };
+    let attr = SchedAttr::new(policy, param.sched_priority)?;
+    check_setscheduler(&t, attr, current_euid())?;
+    super::core::set_task_scheduler(&t, attr)
 }
 
 /// The task a sched syscall's `pid` names (the caller's number, 0 the
@@ -291,20 +279,14 @@ fn sched_target(pid: i64) -> KernelResult<TaskRef> {
 /// only its own tasks (check_same_owner: its euid is their uid or euid),
 /// an rt policy within RLIMIT_RTPRIO (none to switch to one, and no
 /// raise past it), leaving SCHED_IDLE only as far as RLIMIT_NICE allows
-/// its nice, and never clearing its SCHED_RESET_ON_FORK (`policy` may
-/// carry the flag)
-fn check_setscheduler(
-    t: &Task,
-    policy: i32,
-    prio: i32,
-    euid: crate::task::Uid,
-) -> Result<(), KernelError> {
-    use crate::task::{CAP_SYS_NICE, SCHED_IDLE, SCHED_RESET_ON_FORK, capable, is_rt_policy};
+/// its nice, and never clearing its SCHED_RESET_ON_FORK
+fn check_setscheduler(t: &Task, attr: SchedAttr, euid: crate::task::Uid) -> KernelResult<()> {
+    use crate::task::{CAP_SYS_NICE, SCHED_IDLE, capable, is_rt_policy};
     if capable(CAP_SYS_NICE) {
         return Ok(());
     }
-    let reset = policy & SCHED_RESET_ON_FORK != 0;
-    let policy = policy & !SCHED_RESET_ON_FORK;
+    let (policy, reset) = (attr.policy(), attr.reset_on_fork());
+    let prio = i32::from(attr.rt_priority());
     // One setting of the parameters (one load)
     let se = &t.se;
     let p = se.params();
@@ -344,95 +326,26 @@ fn check_setscheduler(
     Ok(())
 }
 
-/// sys_sched_getparam - get scheduling parameters
-///
-/// Returns the scheduling parameters of the process specified by pid.
-/// If pid is 0, returns the parameters of the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-/// * `param_ptr` - Pointer to sched_param struct to fill
-///
-/// # Returns
-/// * 0 on success
-/// * Negative errno on error
-///
-/// # Locking
-/// Acquires TASKLIST lock briefly to read parameters.
+/// sched_getparam(2), in Linux's order: EINVAL for a NULL `param_ptr`
+/// or a negative pid, ESRCH for the task, and only then the copy out
+/// (EFAULT); the rt priority, 0 for a task that is not rt
 pub fn sys_sched_getparam(pid: i32, param_ptr: UserPtr<SchedParam>) -> KernelResult<()> {
     use crate::uaccess::put_user;
-    let pid = i64::from(pid);
-
-    // pid < 0 is invalid
-    if pid < 0 {
+    if param_ptr.is_null() || pid < 0 {
         return Err(KernelError::InvalidArgument);
     }
-
-    // Validate param_ptr (EFAULT before ESRCH)
-    if param_ptr.is_null() {
-        return Err(KernelError::InvalidArgument);
-    }
-    if !access_ok(param_ptr.addr(), core::mem::size_of::<SchedParam>()) {
-        return Err(KernelError::BadAddress);
-    }
-
-    let t = sched_target(pid)?;
-
-    // Get the RT priority (0 for non-RT tasks)
+    let t = sched_target(i64::from(pid))?;
     let rt_prio = super::core::lookup_task_rt_priority(&t).ok_or(KernelError::NoProcess)?;
-
     let param = SchedParam {
         sched_priority: rt_prio,
     };
-
     put_user::<SchedParam>(param_ptr.addr(), param)?;
     Ok(())
 }
 
-/// sys_sched_setparam - set scheduling parameters
-///
-/// Sets the scheduling parameters for the process specified by pid,
-/// keeping the current scheduling policy.
-/// If pid is 0, sets for the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-/// * `param_ptr` - Pointer to sched_param struct
-///
-/// # Returns
-/// * 0 on success
-/// * Negative errno on error
-///
-/// # Permission Model
-/// - Root (euid=0): Can set any parameters
-/// - Without CAP_SYS_NICE: see `check_setscheduler`
-///
-/// # Locking
-/// Acquires TASKLIST lock to modify parameters.
+/// sched_setparam(2): a new rt priority under the task's own policy
 pub fn sys_sched_setparam(pid: i32, param_ptr: UserPtr<SchedParam>) -> KernelResult<()> {
-    use crate::uaccess::get_user;
-    let pid = i64::from(pid);
-
-    // pid < 0 is invalid
-    if pid < 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    // Validate param_ptr, read sched_param from user space
-    if param_ptr.is_null() {
-        return Err(KernelError::InvalidArgument);
-    }
-    let param: SchedParam = get_user::<SchedParam>(param_ptr.addr())?;
-
-    let t = sched_target(pid)?;
-
-    // Get current policy to preserve it
-    let current_policy = super::core::lookup_task_policy(&t).ok_or(KernelError::NoProcess)?;
-
-    check_setscheduler(&t, current_policy, param.sched_priority, current_euid())?;
-
-    // Set the scheduler with current policy
-    super::core::set_task_scheduler(&t, current_policy, param.sched_priority)
+    do_setscheduler(pid, None, param_ptr)
 }
 
 /// sys_sched_getaffinity - get CPU affinity mask
@@ -582,55 +495,16 @@ pub fn sys_sched_get_priority_min(policy: i32) -> KernelResult<i64> {
     }
 }
 
-/// sys_sched_rr_get_interval - get round-robin time quantum
-///
-/// Returns the round-robin time quantum for the process specified by pid.
-/// If pid is 0, returns for the calling process.
-///
-/// For non-SCHED_RR tasks, returns 0.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-/// * `tp_ptr` - Pointer to timespec structure to fill
-///
-/// # Returns
-/// * 0 on success
-/// * Negative errno on error
-///
-/// # Locking
-/// Acquires TASKLIST lock briefly to read policy.
+/// sched_rr_get_interval(2), in Linux's order: EINVAL for a negative
+/// pid, ESRCH for the task, and only then the copy out (EFAULT, for a
+/// NULL `tp_ptr` too); the interval is `rr_interval`'s
 pub fn sys_sched_rr_get_interval(pid: i32, tp_ptr: UserPtr<LinuxTimespec>) -> KernelResult<()> {
     use crate::uaccess::put_user;
-    let pid = i64::from(pid);
-
-    // pid < 0 is invalid
     if pid < 0 {
         return Err(KernelError::InvalidArgument);
     }
-
-    // Validate tp_ptr (EFAULT before ESRCH)
-    if tp_ptr.is_null() {
-        return Err(KernelError::InvalidArgument);
-    }
-    if !access_ok(tp_ptr.addr(), core::mem::size_of::<LinuxTimespec>()) {
-        return Err(KernelError::BadAddress);
-    }
-
-    let t = sched_target(pid)?;
-
-    // Get the scheduling policy
-    let policy = super::core::lookup_task_policy(&t).ok_or(KernelError::NoProcess)?;
-
-    // Only SCHED_RR has a meaningful time quantum
-    let base_policy = policy & !crate::task::SCHED_RESET_ON_FORK;
-    let time_slice_ns = if base_policy == crate::task::SCHED_RR {
-        crate::task::RR_TIMESLICE_NS
-    } else {
-        0
-    };
-
-    let ts = LinuxTimespec::from_ns(time_slice_ns);
-
+    let t = sched_target(i64::from(pid))?;
+    let ts = LinuxTimespec::from_ns(super::core::rr_interval(&t));
     put_user::<LinuxTimespec>(tp_ptr.addr(), ts)?;
     Ok(())
 }
