@@ -2093,12 +2093,10 @@ impl Task {
         self.comm[1].store(hi, Ordering::Relaxed);
     }
 
-    /// The name, lock-free
-    ///
-    /// # Safety
-    /// Retained as `unsafe` for signature compatibility with peer lock-free
-    /// accessors; reads atomic words and is race-free.
-    pub unsafe fn comm(&self) -> [u8; 16] {
+    /// The name, lock-free: two atomic words, so a reader racing
+    /// `set_comm` may see half of each name (Linux reads `comm` the
+    /// same way outside task_lock)
+    pub fn comm(&self) -> [u8; 16] {
         self.load_comm()
     }
 

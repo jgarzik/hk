@@ -1364,10 +1364,6 @@ layout (file splits and moves), C6 redesign.
   `arch/x86_64/interrupts.rs`; `Pgdat::zone`. `sys_mlock` says hk has no
   swap; `can_do_mlock`, `Vma::is_thp_eligible`, `KernelAlloc.init` and
   `Zone::watermark_ok` narrate provisional or earlier states. Rewrite.
-- **task: `Task::comm` is an `unsafe fn` with no caller obligation**
-  (C2). It reads atomic words (`task/mod.rs`); its only caller,
-  `Cur::comm` (`task/current.rs`), wraps it in an `unsafe` block that
-  justifies nothing. Make it safe (`doc/UNSAFE.md`).
 - **sync: `add_wait_queue_once` doc contradicts `wake_common`** (C2).
   `sync/waitqueue.rs`: the doc keeps the entry registered until a wakeup
   its function accepts; `wake_common` unlinks a `WQ_ONCE` entry before

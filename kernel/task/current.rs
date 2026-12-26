@@ -132,8 +132,7 @@ impl Cur {
 
     /// Its name (Linux current->comm)
     pub fn comm(&self) -> [u8; 16] {
-        // SAFETY: the task itself
-        unsafe { self.task.comm() }
+        self.task.comm()
     }
 
     /// Its SysV semaphore undo list (Linux current->sysvsem.undo_list)
