@@ -73,12 +73,13 @@ infallible, so each one is investigated, not written off.
   addrconf_prefix_route: net.ipv6.route.max_size is INT_MAX and nothing
   reads it for fib6_info).
 - **An advertised prefix's route with no lifetime stays the router's**
-  (`Fib6Table::insert`, `net/inet6/fib.rs`; found by reading): a prefix
-  advertised with an infinite valid lifetime makes an on-link route that
-  does not expire, and an address set by hand on that prefix afterwards
-  finds it as a duplicate and leaves it marked RTF_ADDRCONF |
-  RTF_PREFIX_RT, so a later advertisement with lifetime zero withdraws
-  the address's only on-link route. Linux fib6_add_rt2node returns
+  (`Fib6Table::insert`, `net/inet6/fib.rs`; found by reading,
+  confirmed on 6.8): a prefix advertised with an infinite valid
+  lifetime makes an on-link route that does not expire, and an address
+  set by hand on that prefix afterwards finds it as a duplicate and
+  leaves it marked RTF_ADDRCONF | RTF_PREFIX_RT, so a later
+  advertisement with lifetime zero withdraws the address's only on-link
+  route. Linux fib6_add_rt2node returns
   -EEXIST for a duplicate without RTF_EXPIRES before it clears those
   flags, so it behaves the same. Taking the route over whatever its
   expiry closes it.
