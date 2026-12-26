@@ -282,7 +282,7 @@ pub fn alloc() -> Option<VmStack> {
         }
     }
     // SAFETY: the pages just mapped
-    unsafe { core::ptr::write_bytes(base as *mut u8, 0, THREAD_SIZE) };
+    unsafe { core::ptr::write_bytes(crate::util::addr::vmalloc::<u8>(base), 0, THREAD_SIZE) };
     // INVARIANT: the slot's stack pages, all mapped, ours alone
     Some(VmStack(area))
 }

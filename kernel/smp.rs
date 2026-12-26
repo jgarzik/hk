@@ -219,7 +219,7 @@ pub fn on_each_cpu_ref<T: Sync>(func: fn(&T), arg: &T) {
 pub(crate) fn call_ref<T: Sync>(info: usize) {
     // SAFETY: the `_ref` senders pass their pair's address and wait for
     // every call, so it is live and unchanged
-    let (func, arg) = unsafe { *(info as *const (fn(&T), &T)) };
+    let (func, arg) = unsafe { *crate::util::addr::word::<(fn(&T), &T)>(info as u64).cast_const() };
     func(arg);
 }
 

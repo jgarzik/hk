@@ -1622,12 +1622,6 @@ layout (file splits and moves), C6 redesign.
   adapter the raw projection `util::list::Adapter::link_ptr` has, have
   each unlink return the stored pointer, and queue the pointer the run
   queue's reference came from.
-- **mm, fs: integers cast to pointers outside the chokepoints** (C1).
-  `BootHeap` (`mm/alloc/heap.rs`), `mm/alloc/vmalloc.rs`,
-  `mm/alloc/vmstack.rs` and `fs/pageio/buffer.rs` turn an address into
-  a pointer with `as`, which `doc/UNSAFE.md` rule 7 says happens
-  nowhere outside its named functions. Use pointer arithmetic or the
-  rule's chokepoints.
 - **mm: a memcg OOM does not look again under the OOM lock** (C1).
   `memcontrol::mem_cgroup_out_of_memory` sleeps for `OOM_LOCK`
   uninterruptibly and runs the killer as soon as it has it. Linux
@@ -1950,14 +1944,14 @@ layout (file splits and moves), C6 redesign.
   every switch, tick and wakeup; `read` and `update` take a `read_tsc`
   parameter the config already stores. Add `TimeKeeper::read_ns` as the
   core path (Linux ktime_get); drop the parameter.
-- **time: timer callback context is an integer cast to a pointer** (C4).
+- **time: timer callback context is an integer word, not a typed owner** (C4).
   `TimerList::data` and `HrTimer::data` are `AtomicUsize`; callbacks in
   `time/`, `task/sched/core.rs`, `io/io_uring/timeout.rs` and
-  `module/drv_exports/sync.rs` cast it back to a reference, which
-  `doc/UNSAFE.md` rule 7 restricts to its chokepoints. Store a typed
-  owner pointer, or embed the timer (Linux timer_container_of). The
-  cross-call word has the same shape: `smp::call_ref` casts its `info`
-  (`usize`) back to the sender's pair.
+  `module/drv_exports/sync.rs` turn the word back into a pointer through
+  `util::addr::word`. Store a typed owner pointer, or embed the timer
+  (Linux timer_container_of). The cross-call word has the same shape:
+  `smp::call_ref` passes its `info` (`usize`) through `util::addr::word`
+  to recover the sender's pair.
 - **time: clock ids and nanosecond constants are spelled by hand** (C4).
   `sys_timerfd_create` and `sys_timer_create` each match raw clock ids
   instead of `PosixClock::decode` plus an allowed set; task and time

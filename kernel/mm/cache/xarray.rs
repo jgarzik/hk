@@ -195,7 +195,7 @@ pub struct XArray {
 /// `&mut` to it exists meanwhile.
 unsafe fn node<'a>(p: u64) -> &'a Node {
     // SAFETY: per the caller
-    unsafe { &*(p as *const Node) }
+    unsafe { &*crate::util::addr::word::<Node>(p).cast_const() }
 }
 
 /// Node `p`, exclusive (the `&mut self` paths)
@@ -205,7 +205,7 @@ unsafe fn node<'a>(p: u64) -> &'a Node {
 /// no other reference to that node is used meanwhile.
 unsafe fn node_mut<'a>(p: u64) -> &'a mut Node {
     // SAFETY: per the caller
-    unsafe { &mut *(p as *mut Node) }
+    unsafe { &mut *crate::util::addr::word::<Node>(p) }
 }
 
 /// Indexes a tree of `height` levels holds
@@ -323,7 +323,7 @@ impl XArray {
                 };
                 // SAFETY: a live node of this tree, borrowed as the method's self
                 let cn = unsafe { node_mut(c.as_ptr() as u64) };
-                cn.parent = n as *mut Node;
+                cn.parent = crate::util::addr::word(n);
                 cn.offset = s as u8;
                 // SAFETY: a live node of this tree, borrowed as the method's self
                 unsafe { node_mut(n) }.slots[s] = c.as_ptr() as u64;
@@ -645,7 +645,7 @@ fn destroy(n: u64, level: u8, f: &mut dyn FnMut(u64)) {
         }
     }
     // SAFETY: a node of the destroyed tree
-    node_free(unsafe { NonNull::new_unchecked(n as *mut Node) });
+    node_free(unsafe { NonNull::new_unchecked(crate::util::addr::word(n)) });
 }
 
 #[cfg(test)]

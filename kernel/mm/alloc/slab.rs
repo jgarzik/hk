@@ -256,7 +256,7 @@ impl KmemCache {
 
     /// The free-list link of `obj`
     fn link(&self, obj: usize) -> *mut usize {
-        (obj + self.freeptr) as *mut usize
+        crate::util::addr::word((obj + self.freeptr) as u64)
     }
 
     // Slab lists (under list_lock)
@@ -404,7 +404,7 @@ impl KmemCache {
             if let Some(ctor) = self.ctor {
                 // SAFETY: a fresh object of this cache (the constructor's
                 // contract), which no one else reaches yet
-                unsafe { ctor(obj as *mut u8) };
+                unsafe { ctor(crate::util::addr::word(obj as u64)) };
             }
             // SAFETY: the fresh slab's objects are ours
             unsafe { *self.link(obj) = free };
@@ -567,7 +567,7 @@ impl KmemCache {
                 }
             };
             if obj != 0 {
-                return obj as *mut u8;
+                return crate::util::addr::word(obj as u64);
             }
             if !self.grow(gfp) {
                 return core::ptr::null_mut();
@@ -624,7 +624,7 @@ unsafe fn rcu_free_slab(p: *const ()) {
     let slab = pg.as_slab();
     // SAFETY: a slab page's `mapping` is its cache (`grow`), never
     // dropped (`typesafe_by_rcu`'s contract)
-    let c = unsafe { &*(slab.cache_ptr() as *const KmemCache) };
+    let c = unsafe { &*crate::util::addr::word::<KmemCache>(slab.cache_ptr() as u64).cast_const() };
     // SAFETY: its head's callback runs: on no list, never used again
     unsafe { slab.rcu_end() };
     c.release(c.src.base(pg));
@@ -1019,7 +1019,7 @@ pub mod tests {
             self.pages.lock().unwrap().remove(&base).unwrap();
             self.live.fetch_sub(1, Ordering::Relaxed);
             // SAFETY: `base` was allocated with identical layout `l` in `alloc`.
-            unsafe { std::alloc::dealloc(base as *mut u8, l) };
+            unsafe { std::alloc::dealloc(core::ptr::with_exposed_provenance_mut::<u8>(base), l) };
         }
         fn page(&self, base: usize) -> &Page {
             self.pages.lock().unwrap()[&base]
@@ -1040,7 +1040,7 @@ pub mod tests {
             let (mine, rest) = q.drain(..).partition(|&p| {
                 // SAFETY: a struct page queued by `free_rcu` (leaked,
                 // never freed)
-                let pg = unsafe { &*(p as *const Page) };
+                let pg = unsafe { &*(core::ptr::with_exposed_provenance::<Page>(p)) };
                 pg.as_slab().cache_ptr() == core::ptr::from_ref(c) as usize
             });
             *q = rest;
@@ -1048,7 +1048,7 @@ pub mod tests {
         };
         for p in mine {
             // SAFETY: queued by `free_rcu`, taken off the queue once
-            unsafe { rcu_free_slab(p as *const ()) };
+            unsafe { rcu_free_slab(core::ptr::with_exposed_provenance::<()>(p)) };
         }
     }
 
@@ -1098,7 +1098,7 @@ pub mod tests {
     fn state(o: usize) -> &'static core::sync::atomic::AtomicU64 {
         // SAFETY: an object of a `Stable` cache whose slab is still the
         // cache's: its state stays constructed
-        unsafe { &(*(o as *const Stable)).state }
+        unsafe { &(*(core::ptr::with_exposed_provenance::<Stable>(o))).state }
     }
 
     /// A cache's own object is an allocation failslab reaches (Linux
@@ -1131,11 +1131,11 @@ pub mod tests {
             assert_eq!(state(o).load(Ordering::Relaxed), CTOR);
             state(o).store(o as u64, Ordering::Relaxed);
             // SAFETY: allocated, ours: its body is its user's
-            unsafe { (*(o as *mut Stable)).body = [!0; 7] };
+            unsafe { (*(core::ptr::with_exposed_provenance_mut::<Stable>(o))).body = [!0; 7] };
         }
         for &o in &v {
             // SAFETY: an object of `c`, freed once
-            unsafe { c.free(o as *mut u8) };
+            unsafe { c.free(core::ptr::with_exposed_provenance_mut::<u8>(o)) };
             // Freed: still what its user left
             assert_eq!(state(o).load(Ordering::Relaxed), o as u64);
         }
@@ -1161,12 +1161,12 @@ pub mod tests {
         let (a, b) = v.split_at(v.len() / 2);
         for &o in a {
             // SAFETY: an object of `c`, freed once
-            unsafe { c.free(o as *mut u8) };
+            unsafe { c.free(core::ptr::with_exposed_provenance_mut::<u8>(o)) };
         }
         // Slabs emptied after the first ones were queued
         for &o in b {
             // SAFETY: an object of `c`, freed once
-            unsafe { c.free(o as *mut u8) };
+            unsafe { c.free(core::ptr::with_exposed_provenance_mut::<u8>(o)) };
         }
         assert_eq!(src.live.load(Ordering::Relaxed), slabs, "none back yet");
         assert_eq!(c.bytes(), bytes, "counted until given back");
@@ -1219,7 +1219,9 @@ pub mod tests {
         for &o in &v {
             assert!(o != 0 && o % 32 == 0);
             // SAFETY: `o` is a freshly allocated 96-byte object from `c`.
-            unsafe { core::ptr::write_bytes(o as *mut u8, 0xab, 96) };
+            unsafe {
+                core::ptr::write_bytes(core::ptr::with_exposed_provenance_mut::<u8>(o), 0xab, 96)
+            };
         }
         let mut s = v.clone();
         s.sort();
@@ -1232,7 +1234,7 @@ pub mod tests {
         let slabs = src.live.load(Ordering::Relaxed);
         for o in v.drain(..) {
             // SAFETY: an object of `c`, freed once
-            unsafe { c.free(o as *mut u8) };
+            unsafe { c.free(core::ptr::with_exposed_provenance_mut::<u8>(o)) };
         }
         // Empty slabs went back (but a few kept and the CPU's array)
         let left = src.live.load(Ordering::Relaxed);
@@ -1258,7 +1260,7 @@ pub mod tests {
         assert_eq!(c.bytes(), 3 * 32768);
         for o in v {
             // SAFETY: an object of `c`, freed once
-            unsafe { c.free(o as *mut u8) };
+            unsafe { c.free(core::ptr::with_exposed_provenance_mut::<u8>(o)) };
         }
     }
 
@@ -1270,7 +1272,7 @@ pub mod tests {
         // Free every other object: slabs become partial, none empty
         for &o in v.iter().step_by(2) {
             // SAFETY: an object of `c`, freed once
-            unsafe { c.free(o as *mut u8) };
+            unsafe { c.free(core::ptr::with_exposed_provenance_mut::<u8>(o)) };
         }
         for _ in 0..32 {
             assert!(!c.alloc().is_null());

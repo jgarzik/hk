@@ -559,7 +559,7 @@ pub unsafe fn folio_mapping(
     // mapping word is its AddressSpace's address (`insert`), cleared
     // before the inode holding it is torn down; read under the guard,
     // the inode's memory outlives it (freed by RCU, `i_callback`)
-    Some(unsafe { &*(key as *const AddressSpace) })
+    Some(unsafe { &*crate::util::addr::word::<AddressSpace>(key).cast_const() })
 }
 
 /// Result of looking up one index in `AddressSpace.i_pages`
@@ -922,7 +922,7 @@ pub(super) unsafe fn locked_mapping<'a>(phys: u64) -> Option<&'a AddressSpace> {
     // torn down only after `truncate_final` locked every page, so the
     // mapping lives while the caller holds this page's lock (its
     // contract)
-    Some(unsafe { &*(key as *const AddressSpace) })
+    Some(unsafe { &*crate::util::addr::word::<AddressSpace>(key).cast_const() })
 }
 
 /// The mapping's host inode borrowed directly (no `InodeRef` grab/drop;

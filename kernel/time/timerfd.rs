@@ -400,7 +400,7 @@ pub fn clock_was_set() {
 /// The timer of a timerfd expired (timer interrupt)
 fn timerfd_fire(t: &HrTimer) {
     // SAFETY: `data` is the timerfd owning `t` (see `Timerfd::timer`)
-    unsafe { &*(t.data() as *const Timerfd) }.on_expire();
+    unsafe { &*(crate::util::addr::word::<Timerfd>(t.data() as u64).cast_const()) }.on_expire();
 }
 
 /// File operations for timerfd

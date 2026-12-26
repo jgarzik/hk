@@ -195,7 +195,7 @@ fn flush_func(f: &FlushInfo) {
         return;
     }
     // SAFETY: `f.mm` is loaded here, so alive (see TlbState::loaded_mm)
-    let ctx = unsafe { &*(f.mm as *const Mm) }.context();
+    let ctx = unsafe { &*crate::util::addr::word::<Mm>(f.mm as u64).cast_const() }.context();
     let mm_gen = ctx.tlb_gen.load(Ordering::Acquire);
     let local = st.loaded_gen.load(Ordering::Relaxed);
     if local >= mm_gen || f.new_gen <= local {
@@ -241,7 +241,7 @@ fn switch_mm_irqs_off(next: Option<&Mm>) {
     st.loaded_mm.store(SWITCHING, Ordering::Relaxed);
     if prev > SWITCHING {
         // SAFETY: the previous mm is still loaded here, so alive
-        unsafe { &*(prev as *const Mm) }
+        unsafe { &*crate::util::addr::word::<Mm>(prev as u64).cast_const() }
             .context()
             .cpumask
             .clear(cpu);

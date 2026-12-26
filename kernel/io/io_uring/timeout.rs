@@ -170,7 +170,7 @@ fn timeout_fire(t: &HrTimer) {
     // SAFETY: `t.data()` was set to `Arc::as_ptr(&arm)` in `TimeoutArm::new`,
     // and every teardown/drop path waits out running callbacks via
     // `HrTimer::cancel_sync()` before freeing `TimeoutArm` or its `IoRing`.
-    let arm = unsafe { &*(t.data() as *const TimeoutArm) };
+    let arm = unsafe { &*(crate::util::addr::word::<TimeoutArm>(t.data() as u64).cast_const()) };
     if arm.done.load(Ordering::Acquire) {
         return;
     }

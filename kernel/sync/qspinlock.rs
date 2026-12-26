@@ -135,7 +135,7 @@ fn node_of(cpu: u32, idx: u32) -> &'static QNode {
     debug_assert!(p != 0);
     // SAFETY: a leaked thread's nodes, published with Release before `cpu`
     // can appear in any lock tail, and never freed.
-    unsafe { &(*(p as *const [QNode; MAX_NODES]))[idx as usize] }
+    unsafe { &(*core::ptr::with_exposed_provenance::<[QNode; MAX_NODES]>(p))[idx as usize] }
 }
 
 /// Yield while spinning. In the kernel this is a plain CPU pause; in host

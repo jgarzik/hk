@@ -164,6 +164,13 @@ pub fn access_ok(addr: u64, size: usize) -> bool {
     Arch::access_ok(addr, size)
 }
 
+/// A pointer to the user address `addr`, for the arch's copy routines
+/// (doc/UNSAFE.md rule 7: where a user address becomes a pointer); they
+/// open user access and handle the fault
+fn user_ptr<T>(addr: u64) -> *mut T {
+    core::ptr::with_exposed_provenance_mut(addr as usize)
+}
+
 /// Copy the kernel slice `from` to user address `to`: `Ok(0)` when
 /// every byte was copied, `BadAddress` for a range outside user space,
 /// `Fault` if a page could not be written
@@ -183,7 +190,7 @@ pub fn copy_to_user(to: u64, from: &[u8]) -> UaccessResult<usize> {
     // bytes; begin/end paired
     let left = unsafe {
         Arch::user_access_begin();
-        let left = Arch::copy_user_raw(to as *mut u8, from.as_ptr(), len);
+        let left = Arch::copy_user_raw(user_ptr::<u8>(to), from.as_ptr(), len);
         Arch::user_access_end();
         left
     };
@@ -217,7 +224,7 @@ pub fn copy_from_user(to: &mut [u8], from: u64, len: usize) -> UaccessResult<usi
     // `len` bytes (checked above); begin/end paired
     let left = unsafe {
         Arch::user_access_begin();
-        let left = Arch::copy_user_raw(to.as_mut_ptr(), from as *const u8, len);
+        let left = Arch::copy_user_raw(to.as_mut_ptr(), user_ptr::<u8>(from), len);
         Arch::user_access_end();
         left
     };
@@ -242,7 +249,7 @@ pub fn copy_to_user_some(to: u64, from: &[u8]) -> usize {
     // the fixup and counted); `from` is a kernel slice; begin/end paired
     let left = unsafe {
         Arch::user_access_begin();
-        let left = Arch::copy_user_raw(to as *mut u8, from.as_ptr(), from.len());
+        let left = Arch::copy_user_raw(user_ptr::<u8>(to), from.as_ptr(), from.len());
         Arch::user_access_end();
         left
     };
@@ -260,7 +267,7 @@ pub fn copy_from_user_some(to: &mut [u8], from: u64) -> usize {
     // SAFETY: as in copy_to_user_some, the other way
     let left = unsafe {
         Arch::user_access_begin();
-        let left = Arch::copy_user_raw(to.as_mut_ptr(), from as *const u8, to.len());
+        let left = Arch::copy_user_raw(to.as_mut_ptr(), user_ptr::<u8>(from), to.len());
         Arch::user_access_end();
         left
     };
@@ -345,7 +352,7 @@ pub fn put_user<T: IntoBytes>(to: u64, value: T) -> UaccessResult<()> {
     // and counted); `src` is the value's `size` initialized bytes
     let left = unsafe {
         Arch::user_access_begin();
-        let left = Arch::copy_user_raw(to as *mut u8, src.as_ptr(), size);
+        let left = Arch::copy_user_raw(user_ptr::<u8>(to), src.as_ptr(), size);
         Arch::user_access_end();
         left
     };
@@ -377,7 +384,7 @@ pub fn get_user<T: FromBytes>(from: u64) -> UaccessResult<T> {
     // and counted); the destination is `value`'s `size` bytes
     let left = unsafe {
         Arch::user_access_begin();
-        let left = Arch::copy_user_raw(value.as_mut_ptr().cast::<u8>(), from as *const u8, size);
+        let left = Arch::copy_user_raw(value.as_mut_ptr().cast::<u8>(), user_ptr::<u8>(from), size);
         Arch::user_access_end();
         left
     };
@@ -406,7 +413,7 @@ pub fn cmpxchg_user_u32(uaddr: u64, old: u32, new: u32) -> UaccessResult<u32> {
     // fault is caught by the fixup); `cur` is a local; begin/end paired
     let r = unsafe {
         Arch::user_access_begin();
-        let r = Arch::cmpxchg_user_raw(uaddr as *mut u32, old, new, &raw mut cur);
+        let r = Arch::cmpxchg_user_raw(user_ptr::<u32>(uaddr), old, new, &raw mut cur);
         Arch::user_access_end();
         r
     };

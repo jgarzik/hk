@@ -320,7 +320,7 @@ impl Zone {
         let at = self.span().map.wrapping_add(pfn as usize * 64);
         // SAFETY: `init` mapped struct pages for the span's RAM
         // sections, and `pfn` is in one (checked above)
-        unsafe { &*(at as *const Page) }
+        unsafe { &*crate::util::addr::fixed::<Page>(at).cast_const() }
     }
 
     /// The pfn is inside the zone

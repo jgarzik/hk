@@ -654,7 +654,9 @@ impl<T: Send + Sync> ArcTimer<T> {
         }
         // SAFETY: it was pending, so its data is the reference the arm
         // took (type invariant), given back once here
-        drop(unsafe { Arc::from_raw(self.timer.data() as *const T) });
+        drop(unsafe {
+            Arc::from_raw(crate::util::addr::word::<T>(self.timer.data() as u64).cast_const())
+        });
         true
     }
 
@@ -665,7 +667,9 @@ impl<T: Send + Sync> ArcTimer<T> {
         for _ in 0..count {
             // SAFETY: each detached pending arming held one Arc reference
             // taken via `Arc::into_raw` when armed.
-            drop(unsafe { Arc::from_raw(self.timer.data() as *const T) });
+            drop(unsafe {
+                Arc::from_raw(crate::util::addr::word::<T>(self.timer.data() as u64).cast_const())
+            });
         }
         count != 0
     }
@@ -696,7 +700,8 @@ fn arc_timer_fire<T: Send + Sync>(t: &TimerList) {
     let at = unsafe { &*core::ptr::from_ref(t).cast::<ArcTimer<T>>() };
     // SAFETY: it was pending until the base detached it, so its data is
     // the reference its arm took (type invariant), handed over here
-    let owner = unsafe { Arc::from_raw(t.data() as *const T) };
+    let owner =
+        unsafe { Arc::from_raw(crate::util::addr::word::<T>(t.data() as u64).cast_const()) };
     // INVARIANT: `at` and `t` are not touched once `owner` is handed
     // over: the callback may drop the last reference
     let func = at.func;
@@ -799,7 +804,7 @@ impl Alarm {
 /// An `Alarm`'s timer expired: its callback (the alarm is static)
 fn alarm_fire(t: &TimerList) {
     // SAFETY: set by `arm` to the static alarm owning `t`
-    let a = unsafe { &*(t.data() as *const Alarm) };
+    let a = unsafe { &*(crate::util::addr::word::<Alarm>(t.data() as u64).cast_const()) };
     (a.cb)(0);
 }
 

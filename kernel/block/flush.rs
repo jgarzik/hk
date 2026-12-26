@@ -121,7 +121,7 @@ fn send_flush(q: usize, f: Option<FlushToken>) {
     let Some(f) = f else { return };
     // SAFETY: `q` came from a write's live queue, whose disk outlives the bios
     // submitted to it, this flush's writes among them.
-    let rq_queue = unsafe { &*(q as *const RequestQueue) };
+    let rq_queue = unsafe { &*crate::util::addr::word::<RequestQueue>(q as u64).cast_const() };
     // A blk-mq dispatch takes only IRQ-safe queue locks and does not allocate
     // (the flush `Request` is preallocated): fine in hardirq.
     match f {
@@ -181,7 +181,7 @@ impl BioBoxCb<FlushSeq> for FlushDataDone {
     fn complete(mut bio: Box<Bio>, seq: Box<FlushSeq>) {
         let (q, h) = (seq.q, seq.h);
         // SAFETY: the queue outlives its bios (FlushSeq.q)
-        let rq = unsafe { &*(q as *const RequestQueue) };
+        let rq = unsafe { &*crate::util::addr::word::<RequestQueue>(q as u64).cast_const() };
         let fq = &rq.fqs[h];
         let failed = bio.status.is_err();
         let (f, done_bio, fq_idle) = {
@@ -248,7 +248,7 @@ fn finish_flush(fq: &FlushQueue, status: Result<(), KernelError>, token: FlushTo
     }
     if fq_idle {
         // SAFETY: `q` outlives its flush queues (`FlushSeq.q` / `kick`).
-        let rq = unsafe { &*(q as *const RequestQueue) };
+        let rq = unsafe { &*crate::util::addr::word::<RequestQueue>(q as u64).cast_const() };
         if rq.dying.load(Ordering::Acquire) {
             rq.drain_wq.wake_all();
         }

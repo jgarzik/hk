@@ -610,7 +610,7 @@ impl Page {
         if ptr & 1 == 0 || ptr & !1 == 0 {
             return None;
         }
-        let raw = (ptr & !1) as *const AnonVma;
+        let raw = crate::util::addr::word::<AnonVma>(ptr & !1).cast_const();
         // SAFETY: the page holds a reference (`set_anon_mapping`) and
         // keeps it while it is not freed (the caller's contract); this
         // takes another for the caller
@@ -1844,7 +1844,7 @@ unsafe fn take_anon(word: u64) -> Option<Arc<AnonVma>> {
     // SAFETY: `set_anon_mapping` stored `Arc::as_ptr() | 1` and left
     // its reference with the page; the swap took it off (the caller's
     // contract)
-    Some(unsafe { Arc::from_raw((word & !1) as *const AnonVma) })
+    Some(unsafe { Arc::from_raw(crate::util::addr::word::<AnonVma>(word & !1).cast_const()) })
 }
 
 // vmemmap
@@ -1876,8 +1876,9 @@ pub fn pfn_valid(pfn: Pfn) -> bool {
 #[inline]
 pub fn pfn_to_page(pfn: Pfn) -> &'static Page {
     assert!(pfn_valid(pfn), "pfn_to_page: invalid pfn {pfn:#x}");
+    let at = crate::arch::paging::VMEMMAP_START + pfn.as_u64() * 64;
     // SAFETY: the memory map of a valid pfn's section is mapped for good
-    unsafe { &*((crate::arch::paging::VMEMMAP_START + pfn.as_u64() * 64) as *const Page) }
+    unsafe { &*crate::util::addr::fixed::<Page>(at as usize).cast_const() }
 }
 
 /// The pfn of a struct page of the memory map (Linux `page_to_pfn`)

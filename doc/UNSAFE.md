@@ -142,12 +142,19 @@ declared in `unsafe extern` blocks and only their addresses are used
   machine keeps an address as a number, each with its fn:
   `util::addr::kstack` (a kernel stack top or a saved stack or frame
   pointer), `util::addr::fixed` (a device window of the boot page
-  tables, the image's alias of a physical address), arm64's
-  `percpu::try_current_cpu` (TPIDR_EL1, the per-CPU base) and x86's
-  `uaccess::user_ptr` (a user address for XSAVE/XRSTOR's memory
-  operand). All use `with_exposed_provenance`; no `as` cast from an
-  integer to a pointer anywhere else. A value that is a pointer is kept
-  as one (the per-CPU current task: `AtomicPtr<Task>`).
+  tables, the image's alias of a physical address, a struct page of
+  the memory map), `util::addr::vmalloc` (an address of the vmalloc
+  range, which the area allocator hands out as a number),
+  `util::addr::word` (a pointer its owner stored in a word beside tag
+  bits or other kinds of value: a page's private and mapping words, a
+  timer's data, an XArray slot, a slab free-list link),
+  `uaccess::user_ptr` (a user address for the arch's copy routines;
+  x86 has its own for XSAVE/XRSTOR's memory operand) and arm64's
+  `percpu::try_current_cpu` (TPIDR_EL1, the per-CPU base). All use
+  `with_exposed_provenance`. An `as` cast from an integer to a pointer
+  is written nowhere else: one found is a bug. A value that is a
+  pointer is kept as one (the per-CPU current task: `AtomicPtr<Task>`;
+  an allocator's block pointers).
 - Never cast `&T` to `*mut T` and write through the result. Mutation
   through a shared reference needs `UnsafeCell` (an atomic, a lock, a cell).
 - A handle that is turned back into an `Arc` (`Arc::from_raw`,

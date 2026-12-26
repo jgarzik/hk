@@ -402,7 +402,11 @@ mod tests {
     fn arena_free(phys: u64) {
         ARENA.lock().freed.push(phys);
         // SAFETY: `phys` was produced by `Box::into_raw(Box<MockTable>)` in `arena_alloc`.
-        unsafe { drop(Box::from_raw(phys as *mut MockTable)) };
+        unsafe {
+            drop(Box::from_raw(core::ptr::with_exposed_provenance_mut::<
+                MockTable,
+            >(phys as usize)))
+        };
     }
 
     fn arena_free_deposits(phys: u64) {
@@ -429,7 +433,7 @@ mod tests {
         const USER_ROOT_SLOTS: usize = 256;
 
         fn table_virt(phys: u64) -> *mut u64 {
-            phys as *mut u64
+            core::ptr::with_exposed_provenance_mut(phys as usize)
         }
         fn alloc_table_frame() -> Option<u64> {
             arena_alloc()
@@ -585,7 +589,7 @@ mod tests {
         const USER_ROOT_SLOTS: usize = 512;
 
         fn table_virt(phys: u64) -> *mut u64 {
-            phys as *mut u64
+            core::ptr::with_exposed_provenance_mut(phys as usize)
         }
         fn alloc_table_frame() -> Option<u64> {
             arena_alloc()

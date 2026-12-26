@@ -79,22 +79,26 @@ impl HeapAllocator {
         }
     }
 
-    /// Initialize the heap with the given memory region
+    /// Initialize the heap with the `size` bytes at `start`
     ///
     /// # Safety
-    /// The memory region must be valid and not used elsewhere.
-    pub unsafe fn init(&self, start: usize, size: usize) {
+    /// The memory region must be valid and not used elsewhere, and
+    /// `start` a pointer to all of it.
+    pub unsafe fn init(&self, start: *mut u8, size: usize) {
         let mut inner = self.inner.lock();
-        let start = round_up(start, GRAIN);
-        let size = size & !(GRAIN - 1);
-        inner.heap_start = start;
-        inner.heap_end = start + size;
+        // Up to the grain, the size cut by as much, then down to it
+        let pad = start.align_offset(GRAIN).min(size);
+        let size = (size - pad) & !(GRAIN - 1);
+        inner.heap_start = start.addr() + pad;
+        inner.heap_end = inner.heap_start + size;
 
         // Create initial free block spanning entire heap
-        let block = start as *mut Block;
         // SAFETY: caller guarantees `[start, start + size)` is valid,
-        // writable, and exclusively owned by this allocator; `start` is
-        // aligned to `GRAIN` (>= align_of::<Block>()).
+        // writable, and exclusively owned by this allocator; `pad`
+        // stays inside it and aligns the block to `GRAIN` (>=
+        // align_of::<Block>()).
+        let block = unsafe { start.byte_add(pad).cast::<Block>() };
+        // SAFETY: as above
         unsafe {
             (*block).size = size;
             (*block).next = None;
@@ -114,6 +118,8 @@ impl HeapAllocator {
 /// headers of split remainders are aligned
 const GRAIN: usize = 16;
 const HDR: usize = core::mem::size_of::<Block>();
+/// The back pointer to its block below every allocation
+const BACK: usize = core::mem::size_of::<*mut Block>();
 
 /// `n` rounded up to `a`, a power of two (a mask, not `next_multiple_of`:
 /// `a` is a run-time alignment on the allocation path)
@@ -140,14 +146,14 @@ unsafe impl GlobalAlloc for HeapAllocator {
             // under `self.inner`; split remainders and back-pointers stay
             // within `[start, start + bsize)`.
             unsafe {
-                let start = block as usize;
+                let start = block.addr();
                 let bsize = (*block).size;
-                let aligned = round_up(start + HDR + core::mem::size_of::<usize>(), align);
+                let aligned = round_up(start + HDR + BACK, align);
                 let used = round_up(aligned - start + size, GRAIN);
                 if bsize >= used {
                     let next = (*block).next;
                     let link = if bsize - used >= HDR + MIN_BLOCK_SIZE {
-                        let rest = (start + used) as *mut Block;
+                        let rest = block.byte_add(used);
                         (*rest).size = bsize - used;
                         (*rest).next = next;
                         (*block).size = used;
@@ -159,9 +165,12 @@ unsafe impl GlobalAlloc for HeapAllocator {
                         Some(p) => (*p).next = link,
                         None => inner.free_list = link,
                     }
-                    *((aligned - core::mem::size_of::<usize>()) as *mut usize) = start;
+                    // The block's own pointer, kept just below what
+                    // is handed out: `dealloc` finds the block by it
+                    let user = block.cast::<u8>().byte_add(aligned - start);
+                    user.cast::<*mut Block>().sub(1).write(block);
                     inner.free_bytes -= (*block).size;
-                    return aligned as *mut u8;
+                    return user;
                 }
                 prev = current;
                 current = (*block).next;
@@ -179,16 +188,16 @@ unsafe impl GlobalAlloc for HeapAllocator {
         }
         let mut inner = self.inner.lock();
         // SAFETY: `ptr` was returned by `Self::alloc`, which stored the
-        // `Block` start address immediately before `ptr`; `self.inner`
+        // `Block`'s pointer immediately before `ptr`; `self.inner`
         // serializes free-list traversal and adjacent-block coalescing.
         unsafe {
-            let start = *((ptr as usize - core::mem::size_of::<usize>()) as *const usize);
-            let block = start as *mut Block;
+            let block = ptr.cast::<*mut Block>().sub(1).read();
+            let start = block.addr();
             inner.free_bytes += (*block).size;
             let mut prev: Option<*mut Block> = None;
             let mut cur = inner.free_list;
             while let Some(c) = cur {
-                if c as usize > start {
+                if c.addr() > start {
                     break;
                 }
                 prev = cur;
@@ -196,13 +205,13 @@ unsafe impl GlobalAlloc for HeapAllocator {
             }
             (*block).next = cur;
             if let Some(c) = cur
-                && start + (*block).size == c as usize
+                && start + (*block).size == c.addr()
             {
                 (*block).size += (*c).size;
                 (*block).next = (*c).next;
             }
             match prev {
-                Some(p) if p as usize + (*p).size == start => {
+                Some(p) if p.addr() + (*p).size == start => {
                     (*p).size += (*block).size;
                     (*p).next = (*block).next;
                 }
@@ -231,8 +240,8 @@ static ARENA_BUF: ArenaBuf = ArenaBuf(core::cell::UnsafeCell::new([0; ARENA_SIZE
 
 /// The block came from the boot arena (its static bounds: no lock)
 fn in_arena(p: *mut u8) -> bool {
-    let base = ARENA_BUF.0.get() as usize;
-    (base..base + ARENA_SIZE).contains(&(p as usize))
+    let base = ARENA_BUF.0.get().addr();
+    (base..base + ARENA_SIZE).contains(&p.addr())
 }
 
 /// The global allocator: boot arena, then slab
@@ -258,7 +267,7 @@ impl KernelAlloc {
     fn arena(&self) -> &HeapAllocator {
         self.init.call_once(|| {
             // SAFETY: the buffer is used by this arena only, set up once
-            unsafe { self.arena.init(ARENA_BUF.0.get() as usize, ARENA_SIZE) };
+            unsafe { self.arena.init(ARENA_BUF.0.get().cast(), ARENA_SIZE) };
         });
         &self.arena
     }
@@ -431,7 +440,7 @@ mod tests {
         let mut arena = Box::new(Arena([0; 64 * 1024]));
         let h = HeapAllocator::new();
         // SAFETY: `arena` is 16-byte aligned, writable, and outlives `h`.
-        unsafe { h.init(arena.0.as_mut_ptr() as usize, arena.0.len()) };
+        unsafe { h.init(arena.0.as_mut_ptr(), arena.0.len()) };
         let big = Layout::from_size_align(60 * 1024, 8).unwrap();
         let mut ptrs = std::vec::Vec::new();
         for i in 0..200 {

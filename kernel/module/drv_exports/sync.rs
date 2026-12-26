@@ -775,7 +775,7 @@ struct ModTimer {
 }
 
 fn mod_timer_trampoline(t: &TimerList) {
-    let p = t.data() as *const ModTimer;
+    let p = crate::util::addr::word::<ModTimer>(t.data() as u64).cast_const();
     if !p.is_null() {
         // SAFETY: `p` is the pinned `ModTimer` whose `TimerList` is `t`.
         let mt = unsafe { &*p };

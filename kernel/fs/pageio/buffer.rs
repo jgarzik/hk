@@ -368,7 +368,7 @@ fn put_bdev(p: *mut BlockDevice) {
 /// The caller holds the page lock, the mapping's `i_private_lock`, or a
 /// reference on a buffer of the page, for `'a`.
 pub(crate) unsafe fn folio_buffers<'a>(phys: u64) -> Option<&'a BufferHead> {
-    let p = filemap::folio_private(phys)? as *const BufferHead;
+    let p = crate::util::addr::word::<BufferHead>(filemap::folio_private(phys)?).cast_const();
     // SAFETY: a page's private word holds the head of its ring (only
     // this module attaches one), freed only under both the page lock
     // and `i_private_lock` with no buffer referenced, which the caller

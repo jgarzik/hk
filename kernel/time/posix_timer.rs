@@ -812,7 +812,7 @@ fn cpu_value(inner: &mut PosixTimerInner, now: u64) -> ITimerSpec {
 /// A POSIX timer expired (`ktimers/N`)
 fn posix_timer_fire(t: &HrTimer) {
     // SAFETY: `data` is the PosixTimer owning `t` (see `PosixTimer::timer`)
-    unsafe { &*(t.data() as *const PosixTimer) }.on_expire();
+    unsafe { &*(crate::util::addr::word::<PosixTimer>(t.data() as u64).cast_const()) }.on_expire();
 }
 
 /// A registry node, allocated before the registry lock is taken
@@ -1359,7 +1359,9 @@ impl ITimers {
 fn it_real_fn(t: &HrTimer) {
     // SAFETY: `data` is the SignalStruct embedding `t` (`ITimers::own`),
     // whose Drop waits out this callback before anything in it goes
-    let sig = unsafe { &*(t.data() as *const crate::signal::SignalStruct) };
+    let sig = unsafe {
+        &*(crate::util::addr::word::<crate::signal::SignalStruct>(t.data() as u64).cast_const())
+    };
     if !sig.itimers.real.expire() {
         return;
     }

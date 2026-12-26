@@ -121,7 +121,7 @@ fn send(q: usize, run: &mut RequestList, from_schedule: bool) {
     // SAFETY: `hold` took `q` from a live queue; its disk outlives the
     // requests submitted to it (the submitter keeps its block device until
     // they complete), and they are still held
-    let q = unsafe { &*(q as *const RequestQueue) };
+    let q = unsafe { &*crate::util::addr::word::<RequestQueue>(q as u64).cast_const() };
     match q.mq_arc() {
         Some(mq) => mq.submit_list(run, from_schedule),
         None => unreachable!("plugged request for a bio-based queue"),

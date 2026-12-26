@@ -646,7 +646,8 @@ pub fn schedule_hrtimeout(deadline: Option<u64>, clock: HrClock) -> bool {
 /// A sleep's deadline passed: wake its task
 fn wakeup_fire(t: &HrTimer) {
     // SAFETY: the sleeper, which cancels the timer before it returns
-    let task = unsafe { &*(t.data() as *const crate::task::Task) };
+    let task =
+        unsafe { &*(crate::util::addr::word::<crate::task::Task>(t.data() as u64).cast_const()) };
     crate::task::sched::try_to_wake_up(task, crate::task::sched::WakeMode::Any);
 }
 

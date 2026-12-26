@@ -361,7 +361,7 @@ pub fn alloc(size: usize, gfp: crate::mm::alloc::page_alloc::Gfp) -> *mut u8 {
             wait_tick();
         }
     }
-    area.base() as *mut u8
+    crate::util::addr::vmalloc(area.base())
 }
 
 /// Sleep a tick before a `Gfp::NOFAIL` step is tried again (Linux
@@ -431,7 +431,7 @@ impl VmUser {
 
     /// The first page, to the kernel (as `alloc`'s pointer)
     pub fn base(&self) -> *mut u8 {
-        self.area.base() as *mut u8
+        crate::util::addr::vmalloc(self.area.base())
     }
 
     /// The frame of page `i` (None past the end)
