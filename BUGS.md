@@ -1404,10 +1404,6 @@ layout (file splits and moves), C6 redesign.
   `util/elf.rs` computes it under `cfg_attr(not(test),
   expect(dead_code))`; a test fixture in `task/exec.rs` (`mod tests`)
   sets it. Delete the field, its computation and both test uses.
-- **module: ELF `read_struct` is safe and generic over any `Copy` type**
-  (C2). `read_struct<T: Copy>` (`module/elf.rs`) does `read_unaligned`
-  with only a length check; `doc/UNSAFE.md` bounds byte views by the Pod
-  traits. Bound it by `FromBytes` or use the `util/pod.rs` reader.
 - **module: comments describe other code** (C2). `module/fs_dio.rs` (a
   nonexistent `VfatAio`); `module::current_loading_module`; stray
   section numbers in `module/drv_exports/`. Rewrite to current

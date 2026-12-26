@@ -5,17 +5,18 @@
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::mem::size_of;
+use core::mem::{offset_of, size_of};
 
 use crate::arch::{CurrentArch, ModuleArchOps, ModulePlt};
 use crate::util::error::KernelError;
 use crate::util::kmem;
+use crate::util::pod::FromBytes;
 
 use super::loader::{Module, ResolvedSymbol};
 use super::mem::{ModMemory, ModRegion};
 use super::{
-    KernelSymbol, MODULE_INIT_IGNORE_MODVERSIONS, MODULE_INIT_IGNORE_VERMAGIC, ModVersionInfo,
-    ThisModule, cstr_from_array, kernel_vermagic,
+    KernelSymbol, MODULE_INIT_IGNORE_MODVERSIONS, MODULE_INIT_IGNORE_VERMAGIC, MODULE_NAME_LEN,
+    ModVersionInfo, ThisModule, cstr_from_array, kernel_vermagic,
 };
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -57,6 +58,22 @@ struct Elf64Ehdr {
     e_shnum: u16,
     e_shstrndx: u16,
 }
+crate::pod!(Elf64Ehdr {
+    e_ident,
+    e_type,
+    e_machine,
+    e_version,
+    e_entry,
+    e_phoff,
+    e_shoff,
+    e_flags,
+    e_ehsize,
+    e_phentsize,
+    e_phnum,
+    e_shentsize,
+    e_shnum,
+    e_shstrndx
+});
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -72,6 +89,18 @@ struct Elf64Shdr {
     sh_addralign: u64,
     sh_entsize: u64,
 }
+crate::pod!(Elf64Shdr {
+    sh_name,
+    sh_type,
+    sh_flags,
+    sh_addr,
+    sh_offset,
+    sh_size,
+    sh_link,
+    sh_info,
+    sh_addralign,
+    sh_entsize
+});
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -83,6 +112,14 @@ struct Elf64Sym {
     st_value: u64,
     st_size: u64,
 }
+crate::pod!(Elf64Sym {
+    st_name,
+    st_info,
+    st_other,
+    st_shndx,
+    st_value,
+    st_size
+});
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -91,17 +128,18 @@ struct Elf64Rela {
     r_info: u64,
     r_addend: i64,
 }
+crate::pod!(Elf64Rela {
+    r_offset,
+    r_info,
+    r_addend
+});
 
-fn read_struct<T: Copy>(data: &[u8], off: usize) -> Result<T, KernelError> {
-    let end = off
-        .checked_add(size_of::<T>())
-        .ok_or(KernelError::ExecFormat)?;
-    if end > data.len() {
-        return Err(KernelError::ExecFormat);
-    }
-    // SAFETY: `off..end` is verified within `data`; `T` is a plain `#[repr(C)]`
-    // integer/array struct and we use `read_unaligned`.
-    Ok(unsafe { core::ptr::read_unaligned(data.as_ptr().add(off).cast::<T>()) })
+/// The `T` at byte offset `off` of `data`, at any alignment: ENOEXEC if
+/// the image ends first
+fn read_struct<T: FromBytes>(data: &[u8], off: usize) -> Result<T, KernelError> {
+    data.get(off..)
+        .and_then(T::read_from)
+        .ok_or(KernelError::ExecFormat)
 }
 
 fn cstr_at(table: &[u8], off: u32) -> Result<&str, KernelError> {
@@ -274,9 +312,13 @@ impl VersionTable {
             let count = sec.len() / stride;
             kmem::try_reserve(&mut entries, count)?;
             for i in 0..count {
-                let mv: ModVersionInfo = read_struct(sec, i * stride)?;
-                let name = cstr_from_array(&mv.name)?;
-                entries.push((name.to_string(), mv.crc as u32));
+                // Field by field: `hk_abi` does not make the struct `FromBytes`
+                let at = i * stride;
+                let crc: u64 = read_struct(sec, at + offset_of!(ModVersionInfo, crc))?;
+                let name: [u8; MODULE_NAME_LEN] =
+                    read_struct(sec, at + offset_of!(ModVersionInfo, name))?;
+                let name = cstr_from_array(&name)?;
+                entries.push((name.to_string(), crc as u32));
             }
         }
         Ok(Self { entries })
