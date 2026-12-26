@@ -329,6 +329,7 @@ make clippy-arm     # Run clippy for aarch64 (abi/, kernel/, modules/, user/)
 make fmt            # Format abi/, kernel/, modules/, and user/
 make fmt-check      # Check formatting across abi/, kernel/, modules/, and user/
 make unsafe-stats   # unsafe count and // SAFETY: coverage per directory
+make unsafe-check   # the same as a pass/fail step (gate and CI)
 make check-dup      # Cross-file Rust duplication report
 ```
 

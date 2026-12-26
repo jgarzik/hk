@@ -5,7 +5,11 @@
 # have a `// SAFETY:` comment above them (walking contiguous comment/attribute
 # lines plus the enclosing expression head).
 #
-# Usage: tools/unsafe-stats.sh   (or make unsafe-stats)
+# With --check the exit status is 1 unless every block and impl has its
+# comment and no `static mut` exists (the gate's and CI's rule).
+#
+# Usage: tools/unsafe-stats.sh [--check]   (or make unsafe-stats,
+#        make unsafe-check)
 
 cd "$(dirname "$0")/.." || exit 1
 
@@ -88,5 +92,21 @@ out=$(find abi kernel modules user -name '*.rs' |
 
 printf "%-18s %7s %7s %7s %9s\n" dir blocks fns impls SAFETY%
 grep -v '^TOTAL' <<< "$out" | sort -k2 -rn
-grep '^TOTAL' <<< "$out"
-printf "static mut: %d\n" "$(grep -rn --include=*.rs -E "^([^/]*[^/'])?\bstatic mut\b" abi kernel modules user | wc -l)"
+total=$(grep '^TOTAL' <<< "$out")
+muts=$(grep -rn --include=*.rs -E "^([^/]*[^/'])?\bstatic mut\b" abi kernel modules user)
+nmut=$(grep -c . <<< "$muts")
+echo "$total"
+printf "static mut: %d\n" "$nmut"
+
+[ "${1:-}" = --check ] || exit 0
+rc=0
+if [ "$(awk '{print $NF}' <<< "$total")" != "100%" ]; then
+    echo "unsafe-check: an unsafe block or impl has no // SAFETY: comment"
+    rc=1
+fi
+if [ "$nmut" -ne 0 ]; then
+    echo "unsafe-check: static mut (doc/UNSAFE.md rule 6):"
+    echo "$muts"
+    rc=1
+fi
+exit $rc

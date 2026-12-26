@@ -126,7 +126,7 @@ or code outside Rust's view also uses (boot page tables, IST stacks, AP
 boot data), use `sync::RacyCell`: it hands out only a raw pointer, so
 each access is an `unsafe` block with its own reason. Linker symbols are
 declared in `unsafe extern` blocks and only their addresses are used
-(`&raw const`). `make unsafe-stats` counts any `static mut` (0).
+(`&raw const`). `make unsafe-check` fails on any `static mut`.
 
 ### 7. Pointers and provenance
 
