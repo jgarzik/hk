@@ -1429,15 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: FIB rule add and delete check differently** (C1).
-  `FibRules::newrule_req` (`net/core/fib_rules.rs`) refuses an unknown
-  action with EINVAL; Linux fib_newrule stores the rule and the lookup
-  fails with EINVAL (fib4_rule_action). `delrule_req` skips the
-  backward-goto check of `nl2rule_locked` (Linux fib_nl2rule_locked:
-  EINVAL), and `rule_matches` compares the goto target, which Linux
-  rule_find does not. Drop the action check and the target comparison,
-  return EINVAL from the lookup for an unknown action, run the goto
-  check in delete too.
 - **net: a fragment is a duplicate only within one stored piece** (C1).
   `FragState::place` (`net/core/frag.rs`) calls a fragment a duplicate
   when it lies in one piece (`OverlapPolicy::SubsetDup`, IPv4) or equals

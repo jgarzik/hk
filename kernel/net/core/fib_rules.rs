@@ -614,19 +614,9 @@ impl<A: Default + Send + Sync + 'static> FibRules<A> {
         nl: NlInfo,
         ext: &ExtAck,
     ) -> Result<(), KernelError> {
+        // Any action is taken (Linux fib_newrule): one the lookup does
+        // not know fails it (`action_table`)
         let (mut rule, user_pref) = nl2rule(self.ops, &req.h, &req.a, ext)?;
-        if !matches!(
-            rule.action,
-            FR_ACT_TO_TBL
-                | FR_ACT_GOTO
-                | FR_ACT_NOP
-                | FR_ACT_BLACKHOLE
-                | FR_ACT_UNREACHABLE
-                | FR_ACT_PROHIBIT
-        ) {
-            ext.msg("Invalid rule action");
-            return Err(KernelError::InvalidArgument);
-        }
         nl2rule_locked(self, net, &mut rule, user_pref, ext)?;
         if nlflags & NLM_F_EXCL != 0 {
             let g = crate::sync::rcu::read_lock();
@@ -652,7 +642,10 @@ impl<A: Default + Send + Sync + 'static> FibRules<A> {
         nl: NlInfo,
         ext: &ExtAck,
     ) -> Result<(), KernelError> {
-        let (nlrule, user_pref) = nl2rule(self.ops, &req.h, &req.a, ext)?;
+        let (mut nlrule, user_pref) = nl2rule(self.ops, &req.h, &req.a, ext)?;
+        // As for a new rule (Linux fib_delrule): a backward goto is
+        // refused before any rule is looked for
+        nl2rule_locked(self, net, &mut nlrule, user_pref, ext)?;
         let gone = self.remove_matching(&req.h, &nlrule, user_pref, &req.a.tb)?;
         notify_rule(net, self, gone.item(), RTM_DELRULE, nl);
         gone.defer();
@@ -989,7 +982,6 @@ fn rule_matches<A>(r: &FibRule<A>, nl: &FibRule<A>, user_pref: bool) -> bool {
     (nl.action == 0 || r.action == nl.action)
         && (nl.table == 0 || r.table == nl.table)
         && (!user_pref || r.pref == nl.pref)
-        && (nl.target == 0 || r.target == nl.target)
         && (nl.iifname[0] == 0 || r.iifname == nl.iifname)
         && (nl.oifname[0] == 0 || r.oifname == nl.oifname)
         && (nl.mark == 0 || r.mark == nl.mark)
