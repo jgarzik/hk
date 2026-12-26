@@ -2532,6 +2532,16 @@ Tag = roadmap phase (doc/ROADMAP.md).
   the new runtime to the old ratio, and boot_tester's life so far is
   mostly system time. To tell: print the raw tick counts, or spin in
   a fresh child.
+- **MEM_SLAB_TIME_WAIT flake** (hk arm64 under TCG, seen once, with
+  three builds running on the host): `MEM_SLAB_TIME_WAIT:FAIL 1999`: of
+  2000 connections closed into TIME_WAIT one was not listed in
+  `/proc/net/tcp`, with no reset counted and every batch younger than
+  TIME_WAIT (`user/boot_tester/mm/accounting/memcore.rs`
+  `slab_time_wait`). Cause unknown: either a close that skipped
+  TIME_WAIT (`net/tcp` timewait entry creation failing, or a FIN lost
+  to the listener's backlog under load) or the listing missing an entry
+  that is in the table. To tell: on failure print the missing port and
+  whether its close saw the peer's FIN.
 - **tcp orphan-cache host unit test flake** (`make test`, a minority
   of runs): `net::tcp::mem::tests::orphan_cache_from_timer` fails one
   of its `ORPHAN_CACHE` comparisons, off by one. The test reads the
