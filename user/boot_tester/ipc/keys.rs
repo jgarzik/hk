@@ -946,6 +946,9 @@ fn key_invalidated_keyring() {
     }
     let k = sys_add_key(c"user", c"inv_thr_key", b"v", KEY_SPEC_THREAD_KEYRING);
     t.ok(b"key", k > 0, k);
+    // Pin k in the unpossessed user keyring so k stays alive after the
+    // thread keyring is invalidated and cleared.
+    t.eq(b"pin user", link(k, USER), 0);
     t.eq(b"pos-only", setperm(k as u64, KEY_POS_ALL), 0);
     t.ok(b"desc before", view(k as u64) > 0, 0);
     t.eq(
@@ -959,6 +962,7 @@ fn key_invalidated_keyring() {
         sys_request_key(c"user", c"inv_thr_key", None, 0),
         ENOKEY,
     );
+    let _ = unlink(k, USER);
     t.done();
 }
 

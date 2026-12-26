@@ -106,9 +106,8 @@ impl KeyType for KeyringKeyType {
         "keyring"
     }
 
-    fn instantiate(&self, _key: &Key, _data: &[u8]) -> Result<(), KernelError> {
-        // Keyrings have no payload; create_keyring instantiates them
-        Ok(())
+    fn instantiate(&self, key: &Key, _data: &[u8]) -> Result<(), KernelError> {
+        key.instantiate(alloc::vec::Vec::new())
     }
 
     fn read(&self, key: &Key, buffer: &mut [u8]) -> Result<usize, KernelError> {
