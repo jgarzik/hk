@@ -1550,13 +1550,6 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
-- **net: ipv6: a queued ICMPv6 error forgets the error packet's hop
-  limit, class and destination** (C1). `af_inet6::ipv6_icmp_error`
-  fills `RxInfo` with ttl and tos 0 and the quoted packet's source as
-  destination, so IPV6_HOPLIMIT and IPV6_TCLASS on MSG_ERRQUEUE are 0.
-  Linux ipv6_recv_error reads them from the ICMPv6 packet's own IPv6
-  header (ip6_datagram_recv_common_ctl, _specific_ctl). Carry the
-  error packet's `RxInfo` in `Icmp6Err`, as `IcmpErr` does.
 - **net: udp: a socket bound to a v4-mapped address may send to a
   native IPv6 one** (C1). `UdpSock::sendmsg6` (`net/udp/mod.rs`) fails
   EINVAL from a v4-mapped source address where Linux ip6_dst_lookup_tail

@@ -45,6 +45,8 @@ fn icmp6_noroute_alone_reverts() {
             ifindex: 1,
             offender: Ipv6Addr::LOOPBACK,
             to: Ipv6Addr::LOOPBACK,
+            hop_limit: 64,
+            tclass: 0,
             inner: &[],
             l4_off: 0,
             proto: crate::net::inet6::ipv6::NEXTHDR_TCP,

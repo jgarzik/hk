@@ -12,10 +12,14 @@
 //! - ICMP6_ERR_PAYLOAD: the queued error's data is what the offending
 //!   datagram carried, as far as the error quotes it (ipv6_icmp_error)
 //! - ICMP6_ERR_PURGE: IPV6_RECVERR turned off drops what is queued
+//! - ICMP6_ERR_RXINFO: the hop limit, traffic class and destination a
+//!   queued error reports (IPV6_HOPLIMIT, IPV6_TCLASS, IPV6_PKTINFO)
+//!   are those of the error packet itself (ipv6_recv_error)
 
 use hk_syscall::{
-    AF_INET6, IPPROTO_ICMPV6, IPV6_MTU_DISCOVER, IPV6_RECVERR, SOCK_RAW, SOL_IPV6, sys_bind,
-    sys_connect, sys_sendto, sys_socket,
+    AF_INET6, IPPROTO_ICMPV6, IPV6_HOPLIMIT, IPV6_MTU_DISCOVER, IPV6_PKTINFO, IPV6_RECVERR,
+    IPV6_RECVHOPLIMIT, IPV6_RECVPKTINFO, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_UNICAST_HOPS, SOCK_RAW,
+    SOL_IPV6, sys_bind, sys_connect, sys_sendto, sys_socket,
 };
 
 use crate::harness::T;
@@ -53,6 +57,52 @@ pub fn run_tests() {
     in_netns(b"ICMP6_ERR_TOOBIG", toobig);
     in_netns(b"ICMP6_ERR_PAYLOAD", payload);
     in_netns(b"ICMP6_ERR_PURGE", purge);
+    in_netns(b"ICMP6_ERR_RXINFO", rxinfo);
+}
+
+fn rxinfo(name: &'static [u8]) -> bool {
+    const PORT_UNREACH: u8 = 4;
+    let mut t = T::new(name);
+    let Some(icmp) = icmp_socket(&mut t) else {
+        return false;
+    };
+    // The error packet's own hop limit and traffic class
+    t.eq(b"hops", setint(icmp, IPV6_UNICAST_HOPS, 33), 0);
+    t.eq(b"class", setint(icmp, IPV6_TCLASS, 0x28), 0);
+    let (u, port) = connected(true);
+    for o in [IPV6_RECVHOPLIMIT, IPV6_RECVTCLASS, IPV6_RECVPKTINFO] {
+        t.eq(b"option", setint(u, o, 1), 0);
+    }
+    let sent = send_err(
+        icmp,
+        DEST_UNREACH,
+        PORT_UNREACH,
+        0,
+        NEXTHDR_UDP,
+        (port, PEER),
+        0,
+    );
+    t.eq(b"sent", sent, 0);
+    poll1(u, 0, 500);
+    let (mut buf, mut ctl) = ([0u8; 64], [0u8; 256]);
+    let (r, _, clen) = recv_msg(u, &mut buf, &mut ctl, MSG_ERRQUEUE);
+    t.ok(b"queued", r >= 0, r);
+    let int = |ty: i32| {
+        cmsg_find(&ctl, clen, SOL_IPV6, ty)
+            .and_then(|d| d.first_chunk::<4>())
+            .map_or(-1, |b| i64::from(i32::from_ne_bytes(*b)))
+    };
+    t.eq(b"hop limit", int(IPV6_HOPLIMIT.name()), 33);
+    t.eq(b"traffic class", int(IPV6_TCLASS.name()), 0x28);
+    let to = cmsg_find(&ctl, clen, SOL_IPV6, IPV6_PKTINFO.name());
+    t.ok(
+        b"sent to",
+        to.is_some_and(|d| d.len() >= 20 && d[..16] == LO6 && d[16..20] == 1i32.to_ne_bytes()),
+        to.map_or(-1, |d| d.len() as i64),
+    );
+    close(u);
+    close(icmp);
+    !t.failed()
 }
 
 fn purge(name: &'static [u8]) -> bool {

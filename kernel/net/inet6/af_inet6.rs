@@ -277,7 +277,10 @@ pub fn addrform(established: bool) -> Result<OptOut, KernelError> {
 /// Queue an ICMPv6 error for a socket with IPV6_RECVERR, and for no
 /// other (Linux ipv6_icmp_error): the offending packet's destination
 /// and `port` become msg_name, `payload` (the packet from there on, as
-/// far as quoted) the data.
+/// far as quoted) the data. What the reader's control messages say of
+/// the packet received is of the error packet itself: its own
+/// destination, hop limit and traffic class (Linux ipv6_recv_error
+/// reads them from the queued skb's IPv6 header).
 pub fn ipv6_icmp_error(sk: &Sock, inet6: &Inet6, e: &Icmp6Err<'_>, port: u16, payload: &[u8]) {
     if !inet6.flag(ip6f::RECVERR) {
         return;
@@ -293,9 +296,11 @@ pub fn ipv6_icmp_error(sk: &Sock, inet6: &Inet6, e: &Icmp6Err<'_>, port: u16, pa
         offender: IpAddr::V6(e.offender),
         rx: Some(RxInfo {
             ifindex: e.ifindex,
-            daddr: IpAddr::V6(e.inner_src),
+            daddr: IpAddr::V6(e.to),
             saddr: IpAddr::V6(e.offender),
             dport: port,
+            ttl: e.hop_limit,
+            tos: e.tclass,
             ..Default::default()
         }),
     };

@@ -124,6 +124,10 @@ pub struct Icmp6Err<'a> {
     pub offender: Ipv6Addr,
     /// Whom the error was sent to: an address of ours
     pub to: Ipv6Addr,
+    /// The error packet's own hop limit and traffic class, what a
+    /// reader of the error queue is told of (Linux ipv6_recv_error)
+    pub hop_limit: u8,
+    pub tclass: u8,
     /// The quoted offending packet, IPv6 header first
     pub inner: &'a [u8],
     /// Where in `inner` its transport header starts, past the
@@ -247,7 +251,7 @@ pub fn icmpv6_rcv(mut skb: Box<SkBuff>) {
         ty::DEST_UNREACH | ty::PKT_TOOBIG | ty::TIME_EXCEED | ty::PARAMPROB => {
             // The quoted packet is read in one piece
             if skb.linearize() {
-                handle_error(&net, &dev, (saddr, daddr), hdr, &skb.data()[ICMPV6_HLEN..]);
+                handle_error(&net, &dev, &v6, hdr, &skb.data()[ICMPV6_HLEN..]);
             } else {
                 net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
             }
@@ -315,7 +319,7 @@ fn send_echo_reply(
 fn handle_error(
     net: &NetNamespace,
     in_dev: &Arc<NetDevice>,
-    (offender, to): (Ipv6Addr, Ipv6Addr),
+    outer: &crate::net::skb::Ip6Meta,
     hdr: Icmp6Hdr,
     quote: &[u8],
 ) {
@@ -332,8 +336,10 @@ fn handle_error(
         code: hdr.icmp6_code,
         info,
         ifindex: in_dev.ifindex(),
-        offender,
-        to,
+        offender: outer.saddr,
+        to: outer.daddr,
+        hop_limit: outer.hop_limit,
+        tclass: outer.tclass,
         inner: quote,
         l4_off,
         proto,
