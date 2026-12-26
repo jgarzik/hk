@@ -384,7 +384,8 @@ unsafe fn load_gdt_raw(limit: u16, base: u64) {
             "mov ss, {ds:x}",
             cs = in(reg) u64::from(KERNEL_CODE_SELECTOR),
             ds = in(reg) u32::from(KERNEL_DATA_SELECTOR),
-            tmp = lateout(reg) _,
+            // Written before `ds` is read: a register of its own
+            tmp = out(reg) _,
             options(preserves_flags)
         );
     }

@@ -1741,16 +1741,6 @@ layout (file splits and moves), C6 redesign.
   (2) A func-less entry holds a raw pointer to the task that made it
   and is `Send`: moved, it outlives its task. Hold a task reference, or
   make the task's entry a `!Send` type.
-- **arch: asm blocks clobber inputs through `lateout` and undeclared
-  registers** (C1). `psci_cpu_on` (`arch/aarch64/power.rs`) declares
-  `lateout("x0")`, which may share its register with an input, and
-  writes x0 before it reads the inputs; `load_gdt_raw`
-  (`arch/x86_64/cpu.rs`) writes its `lateout` `tmp` before it reads
-  `ds`; `shutdown` and `reboot` write x0 and issue `hvc` with no
-  register declared, under `nomem` (`doc/UNSAFE.md` rule 10). Linux
-  __arm_smccc_hvc takes its arguments in x0-x3. Bind the PSCI arguments
-  to fixed registers (`inout("x0")`), make `tmp` an `out`, declare x0-x3
-  clobbered and drop `nomem`.
 - **arch: `UserPteOps::free_table_frame` is a safe fn that frees by
   physical address** (C1). `free_table_frame` (`arch/mod.rs`) turns any
   `u64` into an `OwnedFrame` and drops it; its SAFETY comment states the

@@ -19,23 +19,49 @@ pub mod psci {
     pub const ALREADY_ON: i64 = -4;
 }
 
-/// Query PSCI version to test if PSCI is working
-pub fn psci_version() -> u32 {
-    let result: u32;
-    // SAFETY: SMCCC `PSCI_VERSION` via `hvc #0` is a read-only firmware query;
-    // clobbered registers x0-x3 are declared.
+/// Call PSCI function `func` through the hypervisor conduit (Linux
+/// __invoke_psci_fn_hvc: arm_smccc_hvc): its result, x0. The arguments
+/// sit in the registers the call takes them in, and every register
+/// SMCCC lets the callee change (x0-x17) is declared.
+///
+/// # Safety
+/// `func` with `a1`-`a3` is a PSCI call the caller may make: whatever it
+/// starts, stops or resets is the caller's to answer for.
+unsafe fn psci_call(func: u32, a1: u64, a2: u64, a3: u64) -> u64 {
+    let result: u64;
+    // SAFETY: an SMCCC call with its arguments in x0-x3 and all
+    // caller-saved registers declared; the caller vouches for the call
     unsafe {
         core::arch::asm!(
-            "mov x0, {func}",
             "hvc #0",
-            func = in(reg) u64::from(psci::PSCI_VERSION),
-            lateout("x0") result,
-            out("x1") _,
-            out("x2") _,
-            out("x3") _,
+            inout("x0") u64::from(func) => result,
+            inout("x1") a1 => _,
+            inout("x2") a2 => _,
+            inout("x3") a3 => _,
+            lateout("x4") _,
+            lateout("x5") _,
+            lateout("x6") _,
+            lateout("x7") _,
+            lateout("x8") _,
+            lateout("x9") _,
+            lateout("x10") _,
+            lateout("x11") _,
+            lateout("x12") _,
+            lateout("x13") _,
+            lateout("x14") _,
+            lateout("x15") _,
+            lateout("x16") _,
+            lateout("x17") _,
+            options(nostack),
         );
     }
     result
+}
+
+/// Query PSCI version to test if PSCI is working
+pub fn psci_version() -> u32 {
+    // SAFETY: PSCI_VERSION is a query: it changes nothing
+    unsafe { psci_call(psci::PSCI_VERSION, 0, 0, 0) as u32 }
 }
 
 /// Call PSCI CPU_ON to start the secondary CPU whose MPIDR affinity
@@ -46,78 +72,40 @@ pub fn psci_version() -> u32 {
 /// `entry_point` is the physical address of code that can start a CPU
 /// with the MMU off, and `context_id` what that code expects in x0.
 pub unsafe fn psci_cpu_on(target_mpidr: u64, entry_point: u64, context_id: u64) -> i64 {
-    let result: i64;
-    // SAFETY: caller guarantees `entry_point` and `context_id` are valid for
-    // starting `target_mpidr` with MMU off via SMCCC `CPU_ON_64`.
-    unsafe {
-        core::arch::asm!(
-            "mov x0, {func}",
-            "mov x1, {mpidr}",
-            "mov x2, {entry}",
-            "mov x3, {ctx}",
-            "hvc #0",
-            func = in(reg) u64::from(psci::CPU_ON_64),
-            mpidr = in(reg) target_mpidr,
-            entry = in(reg) entry_point,
-            ctx = in(reg) context_id,
-            lateout("x0") result,
-            out("x1") _,
-            out("x2") _,
-            out("x3") _,
-        );
+    // SAFETY: the caller's contract is CPU_ON's
+    unsafe { psci_call(psci::CPU_ON_64, target_mpidr, entry_point, context_id) }.cast_signed()
+}
+
+/// Wait for the firmware to act on a power call that returned
+fn park() -> ! {
+    loop {
+        // SAFETY: `wfi` idles the CPU until an interrupt
+        unsafe {
+            core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+        }
     }
-    result
 }
 
 /// Shutdown the system using PSCI
 pub fn shutdown() -> ! {
     crate::printkln!("System shutdown via PSCI");
-    // SAFETY: SMCCC `SYSTEM_OFF` requests immediate firmware power-off.
-    unsafe {
-        core::arch::asm!(
-            "mov x0, {func}",
-            "hvc #0",
-            func = in(reg) u64::from(psci::SYSTEM_OFF),
-            options(nostack, nomem)
-        );
-    }
-    // If PSCI fails, loop forever
-    loop {
-        // SAFETY: `wfi` halts the CPU while waiting for power-off.
-        unsafe {
-            core::arch::asm!("wfi");
-        }
-    }
+    // SAFETY: SYSTEM_OFF powers the machine off: the caller of a
+    // diverging shutdown asked for exactly that
+    unsafe { psci_call(psci::SYSTEM_OFF, 0, 0, 0) };
+    park()
 }
 
 /// Reboot the system using PSCI
 pub fn reboot() -> ! {
     crate::printkln!("System reboot via PSCI");
-    // SAFETY: SMCCC `SYSTEM_RESET` requests immediate firmware reboot.
-    unsafe {
-        core::arch::asm!(
-            "mov x0, {func}",
-            "hvc #0",
-            func = in(reg) u64::from(psci::SYSTEM_RESET),
-            options(nostack, nomem)
-        );
-    }
-    // If PSCI fails, loop forever
-    loop {
-        // SAFETY: `wfi` halts the CPU while waiting for reset.
-        unsafe {
-            core::arch::asm!("wfi");
-        }
-    }
+    // SAFETY: SYSTEM_RESET resets the machine: the caller of a
+    // diverging reboot asked for exactly that
+    unsafe { psci_call(psci::SYSTEM_RESET, 0, 0, 0) };
+    park()
 }
 
 /// Halt the CPU
 pub fn halt() -> ! {
     crate::printkln!("System halt");
-    loop {
-        // SAFETY: `wfi` halts the CPU permanently.
-        unsafe {
-            core::arch::asm!("wfi");
-        }
-    }
+    park()
 }
