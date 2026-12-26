@@ -296,7 +296,7 @@ pub trait UartOps: Sync {
 
 /// The port lock's data (Linux uart_state.port.xmit_fifo)
 struct Xmit {
-    fifo: Kfifo<UART_XMIT_SIZE>,
+    fifo: Kfifo<u8, UART_XMIT_SIZE>,
     /// The TX interrupt (or the poll timer) is on
     tx_on: bool,
     /// Output is stopped (Linux tty->flow.stopped as uart_tx_stopped
@@ -337,7 +337,7 @@ impl UartPort {
             desc,
             cfg: Spinlock::new(cfg),
             xmit: IrqSpinlock::new(Xmit {
-                fifo: Kfifo::new(),
+                fifo: Kfifo::new(0),
                 tx_on: false,
                 stopped: false,
                 x_char: 0,
