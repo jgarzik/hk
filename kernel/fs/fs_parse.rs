@@ -8,6 +8,7 @@
 
 use crate::fs::KernelError;
 use crate::fs::superblock::sb_flag_word;
+use crate::util::kstrtox::kstrtouint;
 
 /// Expected value kind for a mount option in [`OptSpec`] (Linux `fsparam_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,11 +113,13 @@ where
             (OptKind::Flag, None) => OptVal::Flag,
             (OptKind::Flag, Some(_)) => return Err(KernelError::InvalidArgument),
             (OptKind::U32, Some(v)) => {
-                let n = v.parse::<u32>().map_err(|_| KernelError::InvalidArgument)?;
+                // Linux fs_param_is_u32, base 0
+                let n = kstrtouint(v.as_bytes(), 0).map_err(|_| KernelError::InvalidArgument)?;
                 OptVal::U32(n)
             }
             (OptKind::OctalMode, Some(v)) => {
-                let n = u32::from_str_radix(v, 8).map_err(|_| KernelError::InvalidArgument)?;
+                // Linux fsparam_u32oct: fs_param_is_u32, base 8
+                let n = kstrtouint(v.as_bytes(), 8).map_err(|_| KernelError::InvalidArgument)?;
                 OptVal::OctalMode((n & 0o7777) as u16)
             }
             (OptKind::U32 | OptKind::OctalMode, None) => {
@@ -231,5 +234,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(seen_uid, Some(7));
+    }
+
+    /// Numbers as Linux fs_param_is_u32: kstrtouint, base 0 for a u32
+    /// (0x hex, leading-0 octal), base 8 for a mode, past 32 bits
+    /// refused
+    #[test]
+    fn numbers_as_kstrtouint() {
+        const SPECS: &[OptSpec] = &[OptSpec::u32("uid"), OptSpec::octal_mode("mode")];
+        let one = |opts: &str| {
+            let mut got = None;
+            fs_parse(opts, SPECS, UnknownOptPolicy::Reject, |_, v| {
+                got = Some(v);
+                Ok(())
+            })
+            .map(|()| got)
+        };
+        assert_eq!(one("uid=0x10"), Ok(Some(OptVal::U32(16))));
+        assert_eq!(one("uid=010"), Ok(Some(OptVal::U32(8))));
+        assert_eq!(one("uid=+7"), Ok(Some(OptVal::U32(7))));
+        assert_eq!(one("mode=0755"), Ok(Some(OptVal::OctalMode(0o755))));
+        for bad in ["uid=08", "uid=-1", "uid=4294967296", "uid=1 ", "mode=0x1ed"] {
+            assert_eq!(one(bad), Err(KernelError::InvalidArgument), "{bad:?}");
+        }
     }
 }

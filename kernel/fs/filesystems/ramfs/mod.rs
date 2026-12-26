@@ -39,6 +39,7 @@ use core::sync::atomic::Ordering;
 use crate::mm::cache::filemap::{self, Aops};
 
 use crate::fs::KernelError;
+use crate::util::kstrtox::kstrtouint;
 use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
 use crate::fs::inode::{DevId, FileType, Inode, InodeMode, InodeOps, InodeRef, Timespec};
@@ -1402,27 +1403,18 @@ fn add_dentry(
 }
 
 /// The root's mode from ramfs options (Linux ramfs_parse_param):
-/// `mode=` in octal (default 0755, EINVAL if not octal); other options
+/// `mode=` in octal (fsparam_u32oct: kstrtouint, base 8; EINVAL if it
+/// is not that), its permission bits kept; default 0755. Other options
 /// are ignored, as Linux ramfs does
 fn root_mode(opts: &[u8]) -> Result<u16, KernelError> {
     let mut mode = 0o755;
     for o in opts.split(|&c| c == b',') {
         if let Some(v) = o.strip_prefix(b"mode=") {
-            mode = parse_octal(v).ok_or(KernelError::InvalidArgument)? & 0o7777;
+            let m = kstrtouint(v, 8).map_err(|_| KernelError::InvalidArgument)?;
+            mode = (m & 0o7777) as u16;
         }
     }
     Ok(mode)
-}
-
-/// An octal number (mount option values)
-pub(crate) fn parse_octal(v: &[u8]) -> Option<u16> {
-    if v.is_empty() {
-        return None;
-    }
-    v.iter().try_fold(0u16, |n, &c| match c {
-        b'0'..=b'7' => n.checked_mul(8)?.checked_add(u16::from(c - b'0')),
-        _ => None,
-    })
 }
 
 /// Create a directory in ramfs with default ownership (root:root, mode 0755)
@@ -1563,4 +1555,25 @@ pub fn ramfs_create_chrdev(
 ) -> Result<DentryRef, KernelError> {
     let mode = InodeMode::chardev(mode);
     add_dentry(parent, name, Kind::Dev(rdev), mode, 0, 0, current_time())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::root_mode;
+    use crate::fs::KernelError;
+
+    /// `mode=` as Linux fsparam_u32oct and ramfs_parse_param:
+    /// kstrtouint base 8, then the permission bits kept
+    #[test]
+    fn root_mode_is_octal() {
+        assert_eq!(root_mode(b""), Ok(0o755));
+        assert_eq!(root_mode(b"size=1m,mode=1777"), Ok(0o1777));
+        assert_eq!(root_mode(b"mode=0700"), Ok(0o700));
+        assert_eq!(root_mode(b"mode=+700"), Ok(0o700));
+        assert_eq!(root_mode(b"mode=200755"), Ok(0o755));
+        for bad in [&b"mode="[..], b"mode=8", b"mode=0x1ff", b"mode=-1"] {
+            assert_eq!(root_mode(bad), Err(KernelError::InvalidArgument));
+        }
+        assert_eq!(root_mode(b"mode=40000000000"), Err(KernelError::InvalidArgument));
+    }
 }

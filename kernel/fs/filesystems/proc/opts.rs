@@ -12,6 +12,7 @@ use crate::fs::superblock::{SuperBlock, SuperBlockData};
 use crate::ns::PidNamespace;
 use crate::task::Task;
 use crate::util::error::KernelError;
+use crate::util::kstrtox::kstrtouint;
 
 /// hidepid=: every /proc/<pid> visible and accessible (Linux HIDEPID_OFF)
 const HIDEPID_OFF: u8 = 0;
@@ -64,13 +65,23 @@ struct Parsed {
     pidonly: Option<bool>,
 }
 
-/// Linux proc_parse_hidepid_param: a number (0, 1, 2, 4) or its name
+/// Linux proc_parse_hidepid_param: a number (kstrtouint, base 0) that
+/// is one of the modes, or else a mode's name
 fn hidepid(v: &[u8]) -> Option<u8> {
+    const MODES: [u8; 4] = [
+        HIDEPID_OFF,
+        HIDEPID_NO_ACCESS,
+        HIDEPID_INVISIBLE,
+        HIDEPID_NOT_PTRACEABLE,
+    ];
+    if let Ok(n) = kstrtouint(v, 0) {
+        return MODES.into_iter().find(|&m| u32::from(m) == n);
+    }
     match v {
-        b"0" | b"off" => Some(HIDEPID_OFF),
-        b"1" | b"noaccess" => Some(HIDEPID_NO_ACCESS),
-        b"2" | b"invisible" => Some(HIDEPID_INVISIBLE),
-        b"4" | b"ptraceable" => Some(HIDEPID_NOT_PTRACEABLE),
+        b"off" => Some(HIDEPID_OFF),
+        b"noaccess" => Some(HIDEPID_NO_ACCESS),
+        b"invisible" => Some(HIDEPID_INVISIBLE),
+        b"ptraceable" => Some(HIDEPID_NOT_PTRACEABLE),
         _ => None,
     }
 }
@@ -90,10 +101,8 @@ fn parse(data: &[u8]) -> Result<Parsed, KernelError> {
         match k {
             b"hidepid" => p.hidepid = Some(hidepid(v).ok_or(KernelError::InvalidArgument)?),
             b"gid" => {
-                let g = core::str::from_utf8(v)
-                    .ok()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .ok_or(KernelError::InvalidArgument)?;
+                // Linux fsparam_u32: kstrtouint, base 0
+                let g = kstrtouint(v, 0).map_err(|_| KernelError::InvalidArgument)?;
                 p.gid = Some(g);
             }
             // Linux proc_parse_subset_param: "pid", or nothing
@@ -246,5 +255,25 @@ mod tests {
         assert!(parse(b"nosuid").is_err());
         assert!(parse(b"gid=x").is_err());
         assert!(parse(b"").is_ok());
+    }
+
+    /// Numbers as Linux kstrtouint base 0 (fs_param_is_u32,
+    /// proc_parse_hidepid_param)
+    #[test]
+    fn numbers_take_a_base_prefix() {
+        assert_eq!(parse(b"gid=0x1b").unwrap().gid, Some(27));
+        assert_eq!(parse(b"gid=033").unwrap().gid, Some(27));
+        assert_eq!(parse(b"gid=+27").unwrap().gid, Some(27));
+        assert_eq!(
+            parse(b"hidepid=0x2").unwrap().hidepid,
+            Some(HIDEPID_INVISIBLE)
+        );
+        assert_eq!(
+            parse(b"hidepid=01").unwrap().hidepid,
+            Some(HIDEPID_NO_ACCESS)
+        );
+        assert!(parse(b"gid=4294967296").is_err());
+        assert!(parse(b"gid=-1").is_err());
+        assert!(parse(b"gid=").is_err());
     }
 }

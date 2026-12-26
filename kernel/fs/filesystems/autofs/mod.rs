@@ -5,6 +5,7 @@
 //! (`autofs_v5_packet`), `AUTOFS_IOC_*` ioctls on mount FDs, and
 //! `AUTOFS_DEV_IOCTL_*` ioctls on `/dev/autofs` (major 10, minor 235).
 
+use crate::util::kstrtox::kstrtouint;
 use crate::util::string::strnlen;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -918,12 +919,10 @@ struct AutofsOpts {
     gid: u32,
 }
 
-fn parse_u32_ascii(b: &[u8]) -> Option<u32> {
-    core::str::from_utf8(b).ok()?.parse::<u32>().ok()
-}
-
-fn parse_i32_ascii(b: &[u8]) -> Option<i32> {
-    core::str::from_utf8(b).ok()?.parse::<i32>().ok()
+/// An option's number (Linux fs_param_is_u32: kstrtouint, base 0)
+fn opt_u32(v: Option<&[u8]>) -> Result<u32, KernelError> {
+    v.and_then(|v| kstrtouint(v, 0).ok())
+        .ok_or(KernelError::InvalidArgument)
 }
 
 fn parse_autofs_opts(data: &[u8]) -> Result<AutofsOpts, KernelError> {
@@ -945,38 +944,24 @@ fn parse_autofs_opts(data: &[u8]) -> Result<AutofsOpts, KernelError> {
         };
         match k {
             b"fd" => {
-                let fd = v
-                    .and_then(parse_i32_ascii)
-                    .ok_or(KernelError::InvalidArgument)?;
-                if fd < 0 {
-                    return Err(KernelError::InvalidArgument);
-                }
+                // Linux fs_param_is_fd: a u32 no greater than INT_MAX
+                let fd = i32::try_from(opt_u32(v)?).map_err(|_| KernelError::InvalidArgument)?;
                 opts.pipefd = Some(fd);
             }
             b"pgrp" => {
-                opts.pgrp = v
-                    .and_then(parse_u32_ascii)
-                    .ok_or(KernelError::InvalidArgument)?;
+                opts.pgrp = opt_u32(v)?;
             }
             b"minproto" => {
-                opts.min_proto = v
-                    .and_then(parse_u32_ascii)
-                    .ok_or(KernelError::InvalidArgument)?;
+                opts.min_proto = opt_u32(v)?;
             }
             b"maxproto" => {
-                opts.max_proto = v
-                    .and_then(parse_u32_ascii)
-                    .ok_or(KernelError::InvalidArgument)?;
+                opts.max_proto = opt_u32(v)?;
             }
             b"uid" => {
-                opts.uid = v
-                    .and_then(parse_u32_ascii)
-                    .ok_or(KernelError::InvalidArgument)?;
+                opts.uid = opt_u32(v)?;
             }
             b"gid" => {
-                opts.gid = v
-                    .and_then(parse_u32_ascii)
-                    .ok_or(KernelError::InvalidArgument)?;
+                opts.gid = opt_u32(v)?;
             }
             b"direct" if v.is_none() => opts.autofs_type = AUTOFS_TYPE_DIRECT,
             b"indirect" if v.is_none() => opts.autofs_type = AUTOFS_TYPE_INDIRECT,
