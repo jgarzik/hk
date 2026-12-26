@@ -14,10 +14,16 @@
 //! groups list is per namespace, which Linux's global fanout_list
 //! filters by). A group's running members (`arr`, Linux arr and
 //! num_members under f->lock) change under the member's `bind_lock`
-//! (hook registration): `FANOUT` -> `bind_lock` -> `arr`. The tap reads
-//! the namespace's list and a group's members under their spin read
-//! locks, choosing a member there (rollover reads members' room: `arr`
-//! -> `rx`), and delivers after dropping them.
+//! (hook registration): `FANOUT` -> `bind_lock` -> `arr`. The tap walks
+//! the namespace's list under RCU (`PacketTable.fanouts`, an
+//! `RcuList`) and reads a group's members under `arr`'s spin read
+//! lock, choosing a member there (rollover reads members' room: `arr`
+//! -> `rx`), and delivers after dropping it. A group's program (`bpf`,
+//! its own spin lock) is changed by a member (`set_data`, Linux
+//! fanout_set_data under f->lock alone): a member's release needs its
+//! last file reference, which the setsockopt holds, so the group
+//! cannot go meanwhile, and its last release takes the program out
+//! before the group's list reference waits for a grace period.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
