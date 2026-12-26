@@ -6,6 +6,7 @@
 
 use crate::mm::pgtable::Pmd;
 use crate::mm::pgtable::ptl::PtLock;
+use crate::util::error::KernelError;
 
 /// 2MB huge page size
 pub const HUGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
@@ -130,12 +131,14 @@ pub fn free_deposits(table: u64) {
 /// D8.16, Intel SDM 4.10.2.3); accessed/dirty bits set until then are
 /// kept. Each 4KB frame gets the head's reference count.
 ///
-/// Returns the physical base of the split page; None if `pmd` maps no
-/// 2MB page.
-pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
+/// Ok once `pmd` maps no 2MB page: split here, or split or unmapped by
+/// another (Linux __split_huge_pmd returns nothing). ENOMEM only when
+/// the page had no deposit and no table could be allocated; a caller
+/// never has to look at the entry again to tell the two apart.
+pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Result<(), KernelError> {
     assert_eq!(mm.pgd(), pmd.pgd(), "2MB entry of another mm");
     if !pmd.huge() {
-        return None;
+        return Ok(());
     }
     // The table deposited when the 2MB page was mapped: a split never
     // fails for memory (Linux __split_huge_pmd). Without one, one is
@@ -145,7 +148,7 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
         let l = crate::mm::pgtable::ptl::pt_lock(mm);
         if !pmd.huge() {
             drop(l);
-            return None;
+            return Ok(());
         }
         if let Some(pt) = withdraw(&pmd, &l).or_else(|| {
             spare
@@ -155,12 +158,13 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
             break (l, pt);
         }
         drop(l);
-        spare = Some(crate::FRAME_ALLOCATOR.alloc_frame()?);
+        let frame = crate::FRAME_ALLOCATOR.alloc_frame();
+        spare = Some(frame.ok_or(KernelError::OutOfMemory)?);
     };
     let Some(old) = clear_huge(&pmd, &l, PMD_SPLITTING) else {
         deposit(&pmd, &l, pt);
         drop(l);
-        return None;
+        return Ok(());
     };
     // All levels (Linux flush_pmd_tlb_range): a table replaces the block
     flush_huge(mm, pmd.addr());
@@ -184,7 +188,7 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
             crate::mm::reclaim::lru::lru_add(base + i * PAGE_SIZE);
         }
     }
-    Some(base)
+    Ok(())
 }
 
 /// The 512 pages of a split anonymous 2MB page each take the head's

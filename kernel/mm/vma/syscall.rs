@@ -1566,7 +1566,7 @@ fn move_mapping(
 ) -> Result<(), KernelError> {
     let ((old_addr, old_len), (new_addr, new_len)) = (from, to);
     let t = crate::mm::pgtable::PgTables::new(owner, mm);
-    let mut alloc = |va| t.pte_alloc(owner, va).is_some();
+    let mut alloc = |va| t.pte_alloc(owner, va).is_ok();
     super::mremap::move_prep(owner, t, old_addr, new_addr, old_len, &mut alloc)?;
     // The file's own say on the move (Linux vm_ops->mremap: AIO's ring
     // takes its new address as the context id), before anything moves

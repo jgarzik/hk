@@ -103,9 +103,25 @@ pub(crate) unsafe fn pte_ptr<A: UserPteOps>(root: u64, va: u64) -> Option<*mut u
     Some(slot::<A>(pt, va >> 12))
 }
 
+/// Why [`pmd_alloc`] or [`pte_alloc`] has no entry for an address. The
+/// cause is the one met on the way down: a caller must not guess it from
+/// a later look at the tables, which may have changed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoEntry {
+    /// A table could not be allocated (the only failure of Linux
+    /// `pmd_alloc` and `pte_alloc`)
+    NoMem,
+    /// A huge/block entry maps the address at an upper level: there is
+    /// no table under it (Linux callers see the huge pmd and retry)
+    Huge,
+    /// Not an address of the tables (outside user space, or the range
+    /// the caller pinned)
+    Range,
+}
+
 /// The child table under upper-level entry `p`, calling `install` to allocate
-/// and install one while the entry is empty. Returns `None` if `install` fails
-/// (out of memory) or a huge/block entry maps it.
+/// and install one while the entry is empty: `NoMem` if `install` fails,
+/// `Huge` if the entry, read once settled, is a huge/block leaf.
 ///
 /// # Safety
 /// `p` is an upper-level entry of a live user table; `install` changes the
@@ -113,23 +129,23 @@ pub(crate) unsafe fn pte_ptr<A: UserPteOps>(root: u64, va: u64) -> Option<*mut u
 unsafe fn next_alloc<A: UserPteOps>(
     p: *mut u64,
     install: &mut dyn FnMut(&AtomicU64) -> bool,
-) -> Option<u64> {
+) -> Result<u64, NoEntry> {
     // SAFETY: a live entry (the caller's guarantee), accessed atomically.
     let entry = unsafe { AtomicU64::from_ptr(p) };
     loop {
         let e = crate::mm::vma::huge_page::pmd_settled(entry);
         if e != 0 {
-            return A::table_of(Pte::new(e));
+            return A::table_of(Pte::new(e)).ok_or(NoEntry::Huge);
         }
         if !install(entry) {
-            return None;
+            return Err(NoEntry::NoMem);
         }
     }
 }
 
 /// Pointer to the 2MB-level (PD/L2) entry for `va`, installing missing upper
-/// tables via `install` (Linux `pmd_alloc`); `None` outside user space, out of
-/// memory, or if a 1GB huge page covers `va`.
+/// tables via `install` (Linux `pmd_alloc`); [`NoEntry`] outside user space,
+/// out of memory, or if a 1GB huge page covers `va`.
 ///
 /// # Safety
 /// As [`pmd_ptr`]; `install` changes the entry it is handed only through
@@ -138,9 +154,9 @@ pub(crate) unsafe fn pmd_alloc<A: UserPteOps>(
     root: u64,
     va: u64,
     install: &mut dyn FnMut(&AtomicU64) -> bool,
-) -> Option<*mut u64> {
+) -> Result<*mut u64, NoEntry> {
     if !user_va::<A>(va) {
-        return None;
+        return Err(NoEntry::Range);
     }
     let mut table = root;
     for shift in [39, 30] {
@@ -148,12 +164,12 @@ pub(crate) unsafe fn pmd_alloc<A: UserPteOps>(
         // kept for the call; `install` as required.
         table = unsafe { next_alloc::<A>(slot::<A>(table, va >> shift), install) }?;
     }
-    Some(slot::<A>(table, va >> 21))
+    Ok(slot::<A>(table, va >> 21))
 }
 
 /// Pointer to the 4KB leaf (PT/L3) entry for `va`, installing missing tables
-/// via `install` (Linux `pte_alloc`); `None` outside user space, out of memory,
-/// or if a 2MB huge page covers `va`.
+/// via `install` (Linux `pte_alloc`); [`NoEntry`] outside user space, out of
+/// memory, or if a 2MB huge page covers `va`.
 ///
 /// # Safety
 /// As [`pmd_alloc`].
@@ -161,12 +177,12 @@ pub(crate) unsafe fn pte_alloc<A: UserPteOps>(
     root: u64,
     va: u64,
     install: &mut dyn FnMut(&AtomicU64) -> bool,
-) -> Option<*mut u64> {
+) -> Result<*mut u64, NoEntry> {
     // SAFETY: the caller's guarantee.
     let pmd = unsafe { pmd_alloc::<A>(root, va, install) }?;
     // SAFETY: the 2MB-level entry of `va` under `root`, kept; `install` as required.
     let pt = unsafe { next_alloc::<A>(pmd, install) }?;
-    Some(slot::<A>(pt, va >> 12))
+    Ok(slot::<A>(pt, va >> 12))
 }
 
 /// Physical address `va` maps to in the user tables rooted at `root` (a 4KB
@@ -792,8 +808,15 @@ mod tests {
             assert!(translate::<A>(root, va_page).is_none());
 
             // Past TASK_SIZE is always rejected.
-            assert!(pmd_alloc::<A>(root, A::TASK_SIZE, &mut install).is_none());
-            assert!(pte_alloc::<A>(root, A::TASK_SIZE, &mut install).is_none());
+            let past = A::TASK_SIZE;
+            assert_eq!(
+                pmd_alloc::<A>(root, past, &mut install),
+                Err(NoEntry::Range)
+            );
+            assert_eq!(
+                pte_alloc::<A>(root, past, &mut install),
+                Err(NoEntry::Range)
+            );
             assert!(translate::<A>(root, A::TASK_SIZE).is_none());
 
             // Allocate and map 4KB page.
@@ -826,12 +849,18 @@ mod tests {
             );
             assert!(A::is_huge_pmd(huge_val));
             assert!(A::pmd_set_huge(AtomicU64::from_ptr(p_pmd), huge_val));
+            let tables = ARENA.lock().allocated.len();
             assert_eq!(
                 translate::<A>(root, va_huge + 0x12_3456),
                 Some(pa_huge + 0x12_3456)
             );
             assert!(pte_ptr::<A>(root, va_huge).is_none());
-            assert!(pte_alloc::<A>(root, va_huge, &mut install).is_none());
+            // A huge page there is not a lack of memory, whether or not
+            // a table could be had
+            let huge = Err(NoEntry::Huge);
+            assert_eq!(pte_alloc::<A>(root, va_huge, &mut install), huge);
+            assert_eq!(pte_alloc::<A>(root, va_huge, &mut |_| false), huge);
+            assert_eq!(ARENA.lock().allocated.len(), tables);
 
             // 5. Verify split_table expands 2MB huge PMD into 512 4KB leaf PTEs.
             let split_pt = table_alloc::<A>().expect("split pt");
@@ -897,6 +926,67 @@ mod tests {
             1,
             "free_level must invoke free_pmd_deposits on the PMD table"
         );
+    }
+
+    /// `pte_alloc` says why it has no entry: `NoMem` when a table cannot
+    /// be installed, at whichever level, `Huge` under a 2MB page whether
+    /// or not memory is to be had (it is no lack of memory)
+    fn run_no_entry<A: UserPteOps>() {
+        let _guard = TEST_LOCK.lock();
+        reset_arena();
+        let root = table_alloc::<A>().expect("alloc root");
+        let mut install = |s: &AtomicU64| -> bool {
+            let new = table_alloc::<A>().expect("table");
+            // SAFETY: a slot of this test's tree, `new` freshly zeroed
+            if !unsafe { table_install::<A>(s, new) } {
+                A::free_table_frame(new);
+            }
+            true
+        };
+        let va: u64 = 0x0000_0040_0020_3000;
+        // SAFETY: `root` is this test's own mock tree
+        unsafe {
+            // The tables put in stay: the walk fails one level further
+            // down each time, for the three levels of tables
+            for ok in [0u32, 1, 1] {
+                let mut left = ok;
+                let mut some = |s: &AtomicU64| {
+                    let go = left > 0;
+                    left -= u32::from(go);
+                    go && install(s)
+                };
+                assert_eq!(pte_alloc::<A>(root, va, &mut some), Err(NoEntry::NoMem));
+                assert!(pte_ptr::<A>(root, va).is_none());
+            }
+            assert!(pte_alloc::<A>(root, va, &mut install).is_ok());
+
+            let va_huge = va + (1 << 30);
+            let pmd = pmd_alloc::<A>(root, va_huge, &mut install).expect("pmd");
+            let flags = PageFlags::READ | PageFlags::USER;
+            let entry = A::mk_huge_pmd(0x80_0000, flags);
+            assert!(A::pmd_set_huge(AtomicU64::from_ptr(pmd), entry));
+            let huge = Err(NoEntry::Huge);
+            assert_eq!(pte_alloc::<A>(root, va_huge, &mut install), huge);
+            assert_eq!(pte_alloc::<A>(root, va_huge, &mut |_| false), huge);
+            // Gone again (split or unmapped): the next walk allocates
+            AtomicU64::from_ptr(pmd).store(0, Ordering::Release);
+            assert!(pte_alloc::<A>(root, va_huge, &mut install).is_ok());
+
+            detach_user::<A>(root).free(&mut |_| {});
+        }
+        A::free_table_frame(root);
+        let a = ARENA.lock();
+        assert_eq!(a.allocated.len(), a.freed.len());
+    }
+
+    #[test]
+    fn no_entry_says_why_x86_64() {
+        run_no_entry::<MockX86>();
+    }
+
+    #[test]
+    fn no_entry_says_why_aarch64() {
+        run_no_entry::<MockArm64>();
     }
 
     #[test]

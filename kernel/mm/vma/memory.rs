@@ -313,7 +313,7 @@ impl PteWalk for CopyRange<'_> {
     type Err = CopyErr;
 
     fn huge(&mut self, pmd: Pmd<'_>, _: u64, _: u64) -> Result<bool, CopyErr> {
-        split_huge_pmd(self.src_mm, pmd).ok_or(CopyErr::Oom)?;
+        split_huge_pmd(self.src_mm, pmd).map_err(|_| CopyErr::Oom)?;
         Ok(false)
     }
 
@@ -329,7 +329,7 @@ impl PteWalk for CopyRange<'_> {
         self.dst
             .pte_alloc(self.dst_mm, addr)
             .map(|_| ())
-            .ok_or(CopyErr::Oom)
+            .map_err(|_| CopyErr::Oom)
     }
 
     fn ptes(&mut self, r: &PteRange<'_>) -> Result<(), CopyErr> {

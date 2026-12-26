@@ -1248,6 +1248,17 @@ layout (file splits and moves), C6 redesign.
   `sys_mknodat` with a larger minor aliases a low one. Linux dev_t has
   20 minor and 12 major bits (new_decode_dev). Store the Linux layout;
   no narrowing casts.
+- **mm: the system OOM killer runs from the page fault** (C1).
+  `pagefault_out_of_memory` (`mm/vma/fault.rs`) calls
+  `out_of_memory(OomScope::System)` for every `VmFault::Oom` of a user
+  fault, and the page allocator's `slowpath` (`mm/alloc/pgdat.rs`) gives
+  up after reclaim without killing. Linux kills from the allocator
+  (__alloc_pages_may_oom, under oom_lock, then retries) and its
+  pagefault_out_of_memory only settles a memcg OOM and returns, so the
+  fault retries. Here a fault that fails for a reason other than
+  exhaustion (an injected failure) kills a task, and a kernel allocation
+  never starts a kill. Move the kill into the slowpath; reduce
+  `pagefault_out_of_memory` to Linux's.
 - **mm: VMA and mm allocation panics on mmap, munmap and fork** (C1).
   `VmaMap::insert_vma`, `split_vma`, `dup_mm` and `MmRef::new`
   (`mm/mod.rs`) use the `*_nofail` constructors and `AnonVma::link`

@@ -188,7 +188,7 @@ pub fn selftest() -> Option<&'static str> {
     let tables = PgTables::new(&mm, &map);
     let addrs = [A, A + PAGE_SIZE, B, B + 5 * PAGE_SIZE];
     for (i, &a) in addrs.iter().enumerate() {
-        let Some(p) = tables.pte_alloc(&mm, a) else {
+        let Ok(p) = tables.pte_alloc(&mm, a) else {
             return Some("pagewalk_alloc");
         };
         // Swap-like values: no frame behind them, nothing to free

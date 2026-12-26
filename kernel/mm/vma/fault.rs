@@ -24,7 +24,7 @@ use crate::arch::{PageFlags, paging, phys_to_virt};
 use crate::fs::{File, FileRef};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::mm::pgtable::tlb::flush_tlb_page;
-use crate::mm::pgtable::{PgTables, Pte, PteTable};
+use crate::mm::pgtable::{NoEntry, PgTables, Pte, PteTable};
 use crate::mm::{Mm, SwapEntry, VmaMap};
 use crate::util::error::KernelError;
 
@@ -344,16 +344,18 @@ fn fault(mm: &Mm, addr: u64, access: Access, major: &mut bool) -> Result<(), VmF
 /// is `VmFault::Oom` (Linux __handle_mm_fault: VM_FAULT_OOM from
 /// pmd_alloc and pte_alloc): the table's frame came from the page
 /// allocator, whose slowpath already ran direct reclaim under
-/// PF_MEMALLOC (`pgdat::direct_reclaim`), so nothing reclaims here.
+/// PF_MEMALLOC (`pgdat::direct_reclaim`), so nothing reclaims here. A
+/// huge page mapped there meanwhile is no failure: the access is
+/// retried (Linux returns 0 for a pmd that is huge or changed). The
+/// walk says which it met; the tables are not read again to guess,
+/// since a huge page can be split or unmapped in between.
 fn leaf<'a>(mm: &Mm, t: PgTables<'a>, addr: u64) -> Result<Pte<'a>, VmFault> {
-    if let Some(p) = t.pte_alloc(mm, addr) {
-        return Ok(p);
-    }
-    // A huge page mapped there: the access is retried
-    if still_huge(t, addr) {
-        return Err(VmFault::Retry);
-    }
-    Err(VmFault::Oom)
+    t.pte_alloc(mm, addr).map_err(|e| match e {
+        NoEntry::NoMem => VmFault::Oom,
+        NoEntry::Huge => VmFault::Retry,
+        // No VMA is outside user space or the fault's own tables
+        NoEntry::Range => VmFault::Segv,
+    })
 }
 
 /// A fault in a 2MB region: None to continue at the 4KB level
@@ -369,11 +371,9 @@ fn huge_fault(
     if paging::pmd_huge(pmd) {
         if access == Access::Write && !paging::pte_write(pmd) {
             // Write-protected huge page: split, then fault on the 4KB
-            // page; a racing fault may have split (or unmapped) it first
-            if split_huge_pmd(mm, pmdp).is_none() && still_huge(t, addr) {
-                return Some(Err(VmFault::Oom));
-            }
-            return None;
+            // page; a racing fault may have split (or unmapped) it
+            // first, which is no error
+            return split_huge_pmd(mm, pmdp).err().map(|_| Err(VmFault::Oom));
         }
         if access == Access::Exec && !paging::pte_exec(pmd) {
             return Some(Err(VmFault::Segv));
@@ -385,11 +385,6 @@ fn huge_fault(
         return do_huge_anon(mm, t, addr, area).then_some(Ok(()));
     }
     None
-}
-
-/// A 2MB page still maps `addr`
-fn still_huge(t: PgTables<'_>, addr: u64) -> bool {
-    t.pmd(addr).is_some_and(|p| p.huge())
 }
 
 /// Map a zeroed 2MB page for a THP-eligible area if it covers the whole
@@ -436,7 +431,7 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
     // The upper tables first, outside the page_table_lock (Linux
     // __handle_mm_fault's pmd_alloc); fails if a racing fault installed
     // a table or a page first
-    let pmd = t.pmd_alloc(mm, base);
+    let pmd = t.pmd_alloc(mm, base).ok();
     let l = crate::mm::pgtable::ptl::pt_lock(mm);
     let entry = crate::arch::paging::mk_pmd(phys, flags);
     let Some(pmd) = pmd.filter(|p| p.set_huge(&l, entry)) else {
