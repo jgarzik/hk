@@ -95,7 +95,7 @@ pub struct Frag6Key {
 /// IPv6-specific per-queue metadata stored under `FragQueue.st`.
 ///
 /// The unfragmentable headers themselves remain zero-copy inside the first
-/// fragment's `SkBuff` (`tree.first()`), so only their offsets and next-header
+/// fragment's `SkBuff` (`first()`), so only their offsets and next-header
 /// values are stored here.
 #[derive(Default)]
 pub struct Ip6QueueMeta {
@@ -440,7 +440,7 @@ fn assemble6(dead: &FragState<Ip6QueueMeta>, last: &PktMeta) -> Option<Reasm6> {
     let ext_len = unfrag_len.checked_sub(IPV6_HLEN)?;
     let ip6_plen = u16::try_from(ext_len.checked_add(dead.len)?).ok()?;
     let ecn = reasm_ecn(dead.ecn)?;
-    let first = dead.tree.first()?;
+    let first = dead.first()?;
 
     let mac = first.mac_header().unwrap_or_default();
     let total = mac.len() + unfrag_len + dead.len;
@@ -452,7 +452,7 @@ fn assemble6(dead: &FragState<Ip6QueueMeta>, last: &PktMeta) -> Option<Reasm6> {
     if !first.view().copy_bits(0, hdr_dst) {
         return None;
     }
-    for frag in dead.tree.iter() {
+    for frag in dead.frags() {
         let c = frag_cb(frag);
         let from = c.hlen as usize;
         let to = s.put((c.end - c.off) as usize)?;
@@ -492,7 +492,7 @@ fn ip6_expire(q: Arc<Frag6Queue>) {
     if !dead.first_in {
         return;
     }
-    let Some(first) = dead.tree.first() else {
+    let Some(first) = dead.first() else {
         return;
     };
     let Some(dev) = net.dev_get_by_index(dead.iif) else {
