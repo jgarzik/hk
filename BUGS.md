@@ -58,6 +58,14 @@ infallible, so each one is investigated, not written off.
   retries, so for about one ID in 65536 it takes none of slirp's
   offers, and for as many none of its ACKs. BUSYBOX_UDHCPC runs it again
   after such a reply; drop that when the image's busybox has a fix.
+- **Router advertisements make routes without a bound** (`ra_route_set`,
+  `net/inet6/ndisc.rs`; found by reading): each router address that
+  advertises itself gets a default route and each on-link prefix a
+  prefix route, so a neighbour on the link (hop limit 255) can grow the
+  table until memory runs out. Addresses are bounded (max_addresses);
+  routes are not, in Linux either (rt6_add_dflt_router,
+  addrconf_prefix_route: net.ipv6.route.max_size is INT_MAX and nothing
+  reads it for fib6_info).
 
 ## cgroup controller application gaps
 
@@ -210,14 +218,20 @@ Routing:
   and a lookup takes the first. Linux fib6_add_rt2node links them as
   siblings (rt6_qualify_for_ecmp), dumps one route with RTA_MULTIPATH
   and picks a sibling by the flow's hash (fib6_select_path).
-- A duplicate IPv6 route add refreshes only the expiry of the route that
-  is there (`Fib6Table::insert`). Linux fib6_add_rt2node also takes the
-  new route's MTU (fib6_metric_set) and, for a permanent duplicate of a
-  route without a gateway, clears RTF_ADDRCONF and RTF_PREFIX_RT.
-- The on-link route of an advertised prefix has protocol RTPROT_RA and
-  no RTF_PREFIX_RT (`apply_pio`, `net/inet6/ndisc.rs`). Linux
-  addrconf_prefix_route makes it RTPROT_KERNEL with RTF_ADDRCONF |
-  RTF_PREFIX_RT, and addrconf_get_prefix_route finds it by those flags.
+- A duplicate IPv6 route add leaves the MTU of the route that is there
+  (`Fib6Table::insert`). Linux fib6_add_rt2node takes the new route's
+  (fib6_metric_set).
+- The on-link route of an advertised prefix has protocol RTPROT_RA
+  (`apply_pio`, `net/inet6/ndisc.rs`). Linux addrconf_prefix_route makes
+  it RTPROT_KERNEL.
+- Every address adds an on-link prefix route and takes it away when the
+  last address of the prefix goes (`Fib6::add_ifaddr`,
+  `Fib6::del_ifaddr`), without a lifetime. Linux adds one for an address
+  set by netlink or a generated link-local one (inet6_addr_add,
+  addrconf_add_linklocal), with the address's lifetime, and none for an
+  autoconfigured or temporary address (ipv6_add_addr); on removal only
+  an IFA_F_PERMANENT address's route is deleted, or left to expire with
+  the addresses that remain (check_cleanup_prefix_route).
 - A multipath route picks its hop by the addresses' hash alone
   (`net/inet/fib.rs`). Linux fib_select_multipath first looks for one
   whose source address is the packet's (fib_nh_saddr), leaves out those

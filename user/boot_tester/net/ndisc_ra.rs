@@ -10,11 +10,19 @@
 //!   routes of two devices that hear the same router
 //! - NDISC_RA_MAX_ADDRS: prefixes make addresses only while the device
 //!   has fewer than max_addresses (addrconf_prefix_rcv_add_addr)
+//! - NDISC_RA_STATIC_PREFIX: the on-link route of an address set by
+//!   hand is not a router's to renew or withdraw: a prefix option for
+//!   it adds no second route, and one with a lifetime of zero leaves
+//!   the route (addrconf_prefix_rcv looks for RTF_ADDRCONF and
+//!   RTF_PREFIX_RT, which only its own routes have); an address set on
+//!   a prefix a router advertised takes the route over
+//!   (fib6_add_rt2node)
 
 use hk_syscall::{SOCK_RAW, sys_send};
 
 use crate::harness::T;
 use crate::net::device::vdev::{create_veth_req, ensure_vdev_modules, get_link_by_name};
+use crate::net::ipv6::add_addr6;
 use crate::net::ndisc_ns::{ALL_NODES, FRAME, frame, node, slla};
 use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
@@ -36,6 +44,7 @@ pub fn run_tests() {
     ensure_vdev_modules();
     in_netns(b"NDISC_RA_ROUTERS", routers);
     in_netns(b"NDISC_RA_MAX_ADDRS", max_addrs);
+    in_netns(b"NDISC_RA_STATIC_PREFIX", static_prefix);
 }
 
 /// A prefix information option: the prefix, its length, flags and
@@ -216,6 +225,60 @@ fn max_addrs(name: &'static [u8]) -> bool {
     t.eq(b"send", h.advertise(2, 600, None), 0);
     t.eq(b"dealt with", settle(&mut nl, 1, &|nl| via(nl, 2, d)), 1);
     t.eq(b"addresses", addrs(&mut nl, d), 3);
+    close(h.tap);
+    !t.failed()
+}
+
+fn static_prefix(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some(h) = Host::new(&mut t, &mut nl, b"sp0\0", b"sp1\0") else {
+        return false;
+    };
+    let d = h.dev;
+    let mut pio = Pio {
+        prefix: PREFIX,
+        len: 64,
+        flags: PIO_ONLINK,
+        valid: 600,
+    };
+    pio.prefix[5] = 0xd0;
+    let prefix = pio.prefix;
+    let mut addr = prefix;
+    addr[15] = 1;
+    let on = |nl: &mut Nl| count_dev(nl, prefix, 64, d);
+    t.eq(b"address", add_addr6(&mut nl, d, addr, 64).into(), 0);
+    t.eq(b"its route", settle(&mut nl, 1, &|nl| on(nl)), 1);
+    // Each advertisement is followed by a router's, whose route shows
+    // that the one before it was dealt with
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"send", h.advertise(2, 600, None), 0);
+    t.eq(b"renewed", settle(&mut nl, 1, &|nl| via(nl, 2, d)), 1);
+    t.eq(b"one route", on(&mut nl), 1);
+    pio.valid = 0;
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"send", h.advertise(3, 600, None), 0);
+    t.eq(b"withdrawn", settle(&mut nl, 1, &|nl| via(nl, 3, d)), 1);
+    t.eq(b"route stays", on(&mut nl), 1);
+
+    // The other order: the router's prefix first, then an address
+    pio.prefix[5] = 0xd1;
+    pio.valid = 600;
+    let prefix = pio.prefix;
+    let mut addr = prefix;
+    addr[15] = 1;
+    let on = |nl: &mut Nl| count_dev(nl, prefix, 64, d);
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"advertised", settle(&mut nl, 1, &|nl| on(nl)), 1);
+    t.eq(b"address", add_addr6(&mut nl, d, addr, 64).into(), 0);
+    t.eq(b"still one", on(&mut nl), 1);
+    pio.valid = 0;
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"send", h.advertise(4, 600, None), 0);
+    t.eq(b"withdrawn", settle(&mut nl, 1, &|nl| via(nl, 4, d)), 1);
+    t.eq(b"taken over", on(&mut nl), 1);
     close(h.tap);
     !t.failed()
 }

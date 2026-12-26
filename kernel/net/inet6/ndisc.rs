@@ -829,7 +829,7 @@ fn apply_pio(rtnl: &RtnlGuard, net: &Arc<NetNamespace>, dev: &Arc<NetDevice>, pi
             metric: IP6_RT_PRIO_ADDRCONF,
             rtype: RouteType::Unicast,
             proto: RTPROT_RA,
-            flags: rtf::UP | rtf::ADDRCONF,
+            flags: rtf::UP | rtf::ADDRCONF | rtf::PREFIX_RT,
             expires_ms: match pio.valid_lft {
                 u32::MAX => 0,
                 lft => now.saturating_add(u64::from(lft) * 1000),
