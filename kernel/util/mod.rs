@@ -36,6 +36,7 @@ pub mod scope;
 pub mod seg;
 pub mod siphash;
 pub mod smallvec;
+pub mod string;
 pub mod textbuf;
 pub mod win_minmax;
 
