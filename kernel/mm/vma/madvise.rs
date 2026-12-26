@@ -439,7 +439,10 @@ fn new_flags(vma: &Vma, advice: i32) -> Result<VmFlags, KernelError> {
 
 /// Give [start, end) of the VMA starting at `vma_start` the flags `flags`
 /// (Linux madvise_update_vma): nothing to do if they are its own, else it is
-/// split at the range edges and the part merged with its neighbours
+/// split at the range edges and the part merged with its neighbours. A
+/// split that fails for want of memory or at vm.max_map_count is EAGAIN
+/// (Linux madvise_vma_behavior: ENOMEM from madvise means addresses
+/// that are not mapped).
 fn update_flags(
     mm: &mut VmaMap,
     vma_start: u64,
@@ -453,8 +456,12 @@ fn update_flags(
     {
         return Ok(());
     }
-    mm.split_at_checked(start)?;
-    mm.split_at_checked(end)?;
+    let again = |e| match e {
+        KernelError::OutOfMemory => KernelError::WouldBlock,
+        e => e,
+    };
+    mm.split_at_checked(start).map_err(again)?;
+    mm.split_at_checked(end).map_err(again)?;
     if !mm.set_flags(start, flags) {
         return Err(KernelError::WouldBlock);
     }

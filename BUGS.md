@@ -1581,11 +1581,6 @@ layout (file splits and moves), C6 redesign.
   "all resident" to a caller who neither owns nor may write the file
   (can_do_mincore). Look both caches up for absent entries; add
   can_do_mincore.
-- **mm: madvise returns ENOMEM for a failed split** (C1). `update_flags`
-  (`mm/vma/madvise.rs`) passes the ENOMEM of `split_at_checked` (map
-  count, allocation) on through `vma_advise`. Linux madvise_vma_behavior
-  turns it into EAGAIN: ENOMEM from madvise means addresses that are not
-  mapped. Map it on the flag-update path.
 - **mm: swapoff gives up with ENOMEM after a fixed number of passes**
   (C1). `try_to_unuse` (`mm/reclaim/swap/swap_state.rs`) runs a bounded
   loop, then returns ENOMEM, and stops early for a fatal signal only.

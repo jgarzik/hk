@@ -1,7 +1,8 @@
 //! vm.max_map_count (Linux mm/mmap.c sysctl_max_map_count): the
 //! default, mmap refused with ENOMEM once the address space has more
 //! VMAs than the limit, and a split (an munmap hole, an mprotect of a
-//! VMA's middle) refused at it. Runs in an isolated child; the limit
+//! VMA's middle) refused at it; flag-changing madvise refused there
+//! with EAGAIN. Runs in an isolated child; the limit
 //! is restored.
 
 use crate::harness::verdict;
@@ -14,6 +15,7 @@ use hk_syscall::{
 
 const PAGE: u64 = 4096;
 const ENOMEM: i64 = -12;
+const EAGAIN: i64 = -11;
 const PATH: &CStr = c"/proc/sys/vm/max_map_count";
 
 fn read_limit() -> i64 {
@@ -100,6 +102,10 @@ pub fn run_tests() {
     let mid = vm.mprotect(last as u64 + PAGE, PAGE, PROT_READ | 2);
     // So would locking or unlocking the middle page (Linux mlock_fixup)
     let lock = hk_syscall::sys_mlock(last as u64 + PAGE, PAGE);
+    // Advice that changes the middle page's flags too, but that is
+    // EAGAIN: ENOMEM from madvise means addresses that are not mapped
+    // (Linux madvise_vma_behavior)
+    let adv = vm.madvise(last as u64 + PAGE, PAGE, hk_syscall::MADV_DONTFORK);
     let whole = vm.munmap(last as u64, 3 * PAGE);
     verdict(
         b"MAX_MAP_COUNT_SPLIT",
@@ -108,5 +114,6 @@ pub fn run_tests() {
     );
     let restored = write_limit(def);
     let again = map(&mut vm, PROT_READ);
+    verdict(b"MAX_MAP_COUNT_MADVISE", adv == EAGAIN, adv);
     verdict(b"MAX_MAP_COUNT_RESTORE", restored && again > 0, again);
 }
