@@ -496,13 +496,19 @@ pub(super) fn dellink(
 ) -> Result<(), KernelError> {
     let ifm = ifinfo(p)?;
     let a = Attrs::checked(&p[IFINFOMSG_LEN..], &policy::LINK, LIBERAL, ext)?;
-    ensure_unique_netns(&a, ext)?;
-    let tgt = link_get_net(&a)?;
-    let net: &NetNamespace = tgt.as_deref().unwrap_or(sk.net());
-    if ifm.index.cast_signed() < 0 {
+    // Linux rtnl_ensure_unique_netns with netns_id_only: a link is
+    // deleted where the socket is, or where a namespace id says
+    if a.has(IFLA_NET_NS_PID) || a.has(IFLA_NET_NS_FD) {
+        ext.msg("specified netns attribute not supported");
+        return Err(KernelError::OperationNotSupported);
+    }
+    // No namespace has an id here (Linux rtnl_get_net_ns_capable)
+    if a.has(IFLA_TARGET_NETNSID) {
         return Err(KernelError::InvalidArgument);
     }
-    let specified = ifm.index != 0 || a.has(IFLA_IFNAME) || a.has(IFLA_ALT_IFNAME);
+    let net = sk.net();
+    // An index that is not positive names nothing: the name does
+    let specified = ifm.index.cast_signed() > 0 || a.has(IFLA_IFNAME) || a.has(IFLA_ALT_IFNAME);
     let r = rtnl::lock();
     if specified {
         let dev = link_dev(net, &ifm, &a)?.ok_or(KernelError::NoDevice)?;
@@ -514,7 +520,7 @@ pub(super) fn dellink(
         return Ok(());
     }
     let Some(group) = a.u32(IFLA_GROUP)? else {
-        return Err(KernelError::NoDevice);
+        return Err(KernelError::InvalidArgument);
     };
     // Linux rtnl_group_dellink: group 0 is the default group and cannot be
     // bulk-deleted; if any member in the group is non-deletable (no link_kind),

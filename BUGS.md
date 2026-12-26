@@ -1429,13 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: RTM_DELLINK follows IFLA_NET_NS_PID/FD and has other errnos**
-  (C1). `dellink` (`net/netlink/rtnetlink/link.rs`) resolves a namespace
-  from the attributes (`link_get_net`) and deletes the device there;
-  Linux rtnl_dellink refuses them (rtnl_ensure_unique_netns,
-  netns_id_only: EOPNOTSUPP). No index, name or group is ENODEV (Linux
-  EINVAL); a negative index is EINVAL (Linux goes on to the name).
-  Follow rtnl_dellink's selector order and errnos.
 - **net: FIB rule add and delete check differently** (C1).
   `FibRules::newrule_req` (`net/core/fib_rules.rs`) refuses an unknown
   action with EINVAL; Linux fib_newrule stores the rule and the lookup
