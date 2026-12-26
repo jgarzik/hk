@@ -1469,12 +1469,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: a filesystem mounted again on its own root stacks** (C1).
-  `attach` (`fs/mount/tree.rs`) checks `check_mnt` only before `graft`.
-  Linux do_add_mount returns EBUSY when the new mount's superblock is
-  the one mounted there and the mountpoint is that mount's root, so a
-  second mount of sysfs, debugfs or tracefs (one superblock each) or of
-  the same block device on the same point fails there. Add the check.
 - **fs: `/proc/<pid>/cmdline` and `environ` stop at 128 KiB** (C1).
   `read_remote` (`fs/filesystems/proc/array.rs`) clamps both to
   `ARGS_MAX`, and its comment says exec caps the strings there; exec

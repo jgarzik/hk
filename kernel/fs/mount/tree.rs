@@ -60,7 +60,8 @@ pub fn init_mount_tree() -> Result<MountRef, KernelError> {
 /// flags `mnt_flags`, which are set before the mount becomes visible
 /// (Linux do_new_mount_fc: vfs_create_mount, then do_add_mount; no
 /// window with weaker flags). The new mount is a child of the mount the
-/// mountpoint is in.
+/// mountpoint is in; a superblock already mounted on that point (the
+/// mountpoint is the root of a mount of it) is EBUSY.
 pub fn attach(
     sb: SbActive,
     mountpoint: Option<Path>,
@@ -78,6 +79,10 @@ pub fn attach(
         // Linux do_add_mount
         if !check_mnt(&l.at.mnt) {
             return Err(KernelError::InvalidArgument);
+        }
+        // "Refuse the same filesystem on the same mount point"
+        if Arc::ptr_eq(&l.at.mnt.sb, &mount.sb) && DentryRef::ptr_eq(&l.at.dentry, &l.at.mnt.root) {
+            return Err(KernelError::Busy);
         }
         graft(&mut l.ns, mount.clone(), &l.at)?;
     } else {
