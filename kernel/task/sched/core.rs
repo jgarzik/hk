@@ -1797,10 +1797,10 @@ fn yield_cpu(preempted: bool) -> bool {
     true
 }
 
-/// Task `t`'s nice value; None once it is reaped
+/// Task `t`'s nice value; None once it is reaped (Linux pid_alive: no
+/// lock, so a caller may hold TASKLIST)
 pub fn lookup_task_nice(t: &Task) -> Option<i32> {
-    let table = TASKLIST.read();
-    table.view(t).map(|t| t.task.se.nice())
+    t.pid_alive().then(|| t.se.nice())
 }
 
 /// Task `t`'s scheduling policy, with SCHED_RESET_ON_FORK if set; None
@@ -1829,11 +1829,14 @@ pub fn lookup_task_cpus_allowed(t: &Task) -> Option<crate::util::cpumask::CpuSet
     table.view(t).map(|t| t.task.cpus_mask.snapshot())
 }
 
-/// ESRCH once task `t` is reaped
+/// ESRCH once task `t` is reaped (Linux pid_alive: no lock, so a
+/// caller may hold TASKLIST; a task reaped after the check has its
+/// parameters changed to no effect)
 fn esrch_if_reaped(t: &Task) -> KernelResult<()> {
-    match TASKLIST.read().view(t) {
-        Some(_) => Ok(()),
-        None => Err(KernelError::NoProcess),
+    if t.pid_alive() {
+        Ok(())
+    } else {
+        Err(KernelError::NoProcess)
     }
 }
 

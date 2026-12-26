@@ -932,13 +932,6 @@ last page and bss of each segment (copied).
 
 **Location**: `task/sched/fair.rs`, `task/sched/core.rs`
 
-- getpriority, setpriority, ioprio_get and ioprio_set of a process
-  group copy the group's threads first (`pgrp_tasks`, `task/pgrp.rs`;
-  `prio_tasks`, `task/sched/schedsys.rs`, also builds a `Vec` for one
-  task) and so can return ENOMEM; Linux walks the group in place under
-  tasklist_lock (do_each_pid_thread) and cannot. Walk under TASKLIST's
-  read lock, which `set_task_ioprio`'s allocation of an I/O context
-  must first leave.
 - EEVDF scans a list per pick and computes the average vruntime per use
   (Linux: an rbtree augmented with min_vruntime and incremental sums,
   O(log n)); fine for short run queues.

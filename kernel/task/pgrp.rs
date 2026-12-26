@@ -6,7 +6,7 @@
 use crate::util::error::{KernelError, KernelResult};
 
 use super::Pid;
-use super::tasklist::{GlobalTaskTable, TASKLIST, TaskRef, task_ref, vpid_task};
+use super::tasklist::{GlobalTaskTable, TASKLIST, vpid_task};
 use alloc::sync::Arc;
 
 /// sys_getpgid - get process group ID
@@ -109,15 +109,6 @@ pub fn sys_setpgid(pid: i32, pgid: i32) -> KernelResult<()> {
 pub fn sys_setsid() -> KernelResult<i64> {
     let new_sid = create_session(super::current::current_pid())?;
     Ok(i64::from(super::pid::vnr(new_sid)))
-}
-
-/// Every thread of every process in group `pgid` (its pid links), none
-/// if there is no such group; ENOMEM
-pub fn pgrp_tasks(pgid: Pid) -> KernelResult<alloc::vec::Vec<TaskRef>> {
-    let Some(pg) = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, pgid) else {
-        return Ok(alloc::vec::Vec::new());
-    };
-    GlobalTaskTable::collect_pgrp_threads(&pg, |_, t| Some(task_ref(t.task)))
 }
 
 /// Is group `pg` orphaned: no member has a parent in another group of

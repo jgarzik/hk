@@ -1659,7 +1659,15 @@ IOPRIO_WHO_PGRP walk a group's list, never the whole task list; the
 signal senders (`kill_pgrp_info`, `send_sigio`) walk it under one
 TASKLIST read hold and send to each process in place (Linux
 __kill_pgrp_info, send_sigio under tasklist_lock), allocating nothing
-but each signal's queue entry.
+but each signal's queue entry. getpriority, setpriority, ioprio_get and
+ioprio_set of a group walk it under one TASKLIST read hold too
+(`for_each_prio_task`, `sys_ioprio_get`, `sys_ioprio_set`; Linux
+do_each_pid_thread under tasklist_lock) and take no copy of it: a nice
+change takes TASKLIST → the thread's pi_lock → its run-queue lock
+(`set_task_nice`), an I/O priority TASKLIST → alloc_lock. An I/O
+context a thread lacks is allocated in the hold, GFP_ATOMIC and outside
+alloc_lock (Linux set_task_ioprio); one made and not installed is kept
+for the next thread and dropped after TASKLIST (`set_ioprio_in`).
 
 A `Task` has eight kinds of fields: fixed at creation (`tid`, `pid`,
 `pid_ns`, `kind`, `kstack_top`); hot atomics and lock-free task

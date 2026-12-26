@@ -10,8 +10,10 @@
 //!
 //! - FAULT_INJECT_<CALL>: one line per syscall, with the paths it ran
 //!   (among them the calls that gather tasks into a buffer the caller's
-//!   task count sizes: PROC_READDIR, TASK_READDIR, PRIO_PGRP and
-//!   CGROUP_PROCS, the last on a cgroup2 mount made for it)
+//!   task count sizes: PROC_READDIR, TASK_READDIR and CGROUP_PROCS, the
+//!   last on a cgroup2 mount made for it)
+//! - FAULT_INJECT_PRIO_PGRP: getpriority, setpriority and ioprio_get of
+//!   a process group allocate nothing, so none can fail for memory
 //! - FAULT_INJECT_EPOLL_ADD: an EPOLL_CTL_ADD without memory is ENOMEM
 //!   and leaves nothing (the next add is no EEXIST); one that succeeds
 //!   reports the file's events
@@ -49,7 +51,7 @@ pub fn run_tests() {
     }
     let fd = fd as i32;
     let reach = Reach::new(false);
-    let calls: [Case; 13] = [
+    let calls: [Case; 12] = [
         (b"SOCKETPAIR", socketpair, close_pair),
         (b"SOCKET_INET", || sys_socket(2, 1, 0), close_one),
         (b"PIPE2", pipe2, close_pair),
@@ -62,11 +64,11 @@ pub fn run_tests() {
         (b"XATTR", xattr, |_| {}),
         (b"PROC_READDIR", || getdents(c"/proc"), |_| {}),
         (b"TASK_READDIR", || getdents(c"/proc/self/task"), |_| {}),
-        (b"PRIO_PGRP", prio_pgrp, |_| {}),
     ];
     for (name, call, undo) in calls {
         run(fd, name, call, undo);
     }
+    prio_pgrp(fd);
     run(fd, b"FORK", fork, |_| {});
     cgroup_procs(fd);
     epoll_add(fd);
@@ -134,9 +136,39 @@ fn getdents(path: &CStr) -> i64 {
     r
 }
 
-/// getpriority of the caller's process group: 0, or the error
-fn prio_pgrp() -> i64 {
-    hk_syscall::sys_getpriority(hk_syscall::PRIO_PGRP, 0).min(0)
+/// The process-group priority calls walk the group in place (Linux
+/// do_each_pid_thread under tasklist_lock): with the next allocation
+/// set to fail, each succeeds and that failure is still to come
+fn prio_pgrp(fd: i32) {
+    use hk_syscall::{IOPRIO_WHO_PGRP, PRIO_PGRP, sys_getpriority, sys_setpriority};
+    // The group's nice now, set again: nothing changes
+    let nice = 20 - sys_getpriority(PRIO_PGRP, 0);
+    let calls: [(&[u8], &dyn Fn() -> i64); 3] = [
+        (b"getpriority", &|| sys_getpriority(PRIO_PGRP, 0)),
+        (b"setpriority", &|| {
+            sys_setpriority(PRIO_PGRP, 0, nice as i32)
+        }),
+        (b"ioprio_get", &|| {
+            hk_syscall::sys_ioprio_get(IOPRIO_WHO_PGRP, 0)
+        }),
+    ];
+    for (name, call) in calls {
+        set(fd, 1);
+        let r = call();
+        let left = get(fd);
+        set(fd, 0);
+        if r < 0 || left != 1 {
+            print(b"FAULT_INJECT_PRIO_PGRP:FAIL ");
+            print(name);
+            print(b" returned ");
+            print_num(r);
+            print(b", fail-nth left ");
+            print_num(i64::from(left));
+            println(b"");
+            return;
+        }
+    }
+    println(b"FAULT_INJECT_PRIO_PGRP:OK");
 }
 
 /// The root cgroup's cgroup.procs, read on a cgroup2 mount made for it

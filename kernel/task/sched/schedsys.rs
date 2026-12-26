@@ -46,60 +46,50 @@ pub fn sys_getcpu(cpup: UserPtr<u32>, nodep: UserPtr<u32>) -> KernelResult<()> {
     Ok(())
 }
 
-/// sys_getpriority - get program scheduling priority
-///
-/// # Arguments
-/// * `which` - PRIO_PROCESS, PRIO_PGRP, or PRIO_USER
-/// * `who` - PID, PGID, or UID depending on `which` (0 = calling process)
-///
-/// # Returns
-/// * 20 - nice (range 1-40) on success, to avoid negative return values
-/// * Negative errno on error (-ESRCH, -EINVAL)
-///
-/// # Locking
-/// Acquires TASKLIST lock briefly to read priority.
+/// sys_getpriority - 20 - nice (1 to 40, never negative) of the thread
+/// `which` and `who` name; of several, the highest (Linux: the largest
+/// 20 - nice). ESRCH if they name none, EINVAL for a bad `which`.
 pub fn sys_getpriority(which: i32, who: i32) -> KernelResult<i64> {
-    use crate::task::PRIO_USER;
-
-    // `who` is an int (id_t of a pid or pgid): a negative one names none
-    if which != PRIO_USER && who < 0 {
-        return Err(KernelError::NoProcess);
-    }
-    let who = u64::from(who as u32);
-    // 20 - nice (range 1-40) to avoid negative return values; of a
-    // group, the highest (Linux: the largest 20 - nice)
-    // 0 is the calling thread (Linux: current)
-    let nice = |t: &Task| super::core::lookup_task_nice(t).map(|n| i64::from(20 - n));
-    if which == PRIO_USER {
-        let mut best = None;
-        for_each_user_task(who, |t| best = best.max(nice(t)));
-        return best.ok_or(KernelError::NoProcess);
-    }
-    let tasks = prio_tasks(which, who)?;
-    tasks
-        .iter()
-        .filter_map(|t| nice(t))
-        .max()
-        .ok_or(KernelError::NoProcess)
+    let mut best = None;
+    for_each_prio_task(which, who, |t| {
+        best = best.max(super::core::lookup_task_nice(t).map(|n| i64::from(20 - n)));
+    })?;
+    best.ok_or(KernelError::NoProcess)
 }
 
-/// The threads `which` and `who` name for getpriority/setpriority (the
-/// caller's numbers, 0 the caller's own): EINVAL for a bad `which`
-fn prio_tasks(which: i32, who: u64) -> KernelResult<alloc::vec::Vec<TaskRef>> {
-    use crate::task::{PRIO_PGRP, PRIO_PROCESS};
-    Ok(match which {
-        PRIO_PROCESS => {
-            let tid =
-                crate::task::pid::from_vnr_or(who, current_tid()).ok_or(KernelError::NoProcess)?;
-            crate::task::tasklist::find_task(tid).into_iter().collect()
+/// Run `f` on each thread `which` and `who` name for getpriority and
+/// setpriority (the caller's numbers; 0 is the calling thread, its
+/// process group or its user), walked in place with nothing allocated,
+/// as Linux does: one thread found under RCU, a process group's threads
+/// under TASKLIST's read lock (do_each_pid_thread under tasklist_lock),
+/// a user's under RCU. `f` takes no TASKLIST and only spin locks.
+/// EINVAL for a bad `which`.
+fn for_each_prio_task(which: i32, who: i32, mut f: impl FnMut(&Task)) -> KernelResult<()> {
+    use crate::task::pid::{find_pgrp, from_vnr_or};
+    use crate::task::{PRIO_PGRP, PRIO_PROCESS, PRIO_USER};
+    // `who` is an int (id_t): a negative pid or pgid names none
+    let id = u64::from(who as u32);
+    match which {
+        PRIO_PROCESS if who >= 0 => {
+            let tid = from_vnr_or(id, current_tid());
+            if let Some(t) = tid.and_then(crate::task::tasklist::find_task) {
+                f(&t);
+            }
         }
-        PRIO_PGRP => {
-            let pgid =
-                crate::task::pid::from_vnr_or(who, current_pgid()).ok_or(KernelError::NoProcess)?;
-            crate::task::pgrp::pgrp_tasks(pgid)?
+        PRIO_PGRP if who >= 0 => {
+            let pgid = from_vnr_or(id, current_pgid());
+            if let Some(pg) = pgid.and_then(|n| find_pgrp(&crate::ns::INIT_PID_NS, n)) {
+                let table = crate::task::tasklist::TASKLIST.read();
+                for t in table.pgrp_threads(&pg) {
+                    f(t.task);
+                }
+            }
         }
+        PRIO_PROCESS | PRIO_PGRP => {}
+        PRIO_USER => for_each_user_task(id, f),
         _ => return Err(KernelError::InvalidArgument),
-    })
+    }
+    Ok(())
 }
 
 /// Run `f` on each thread whose real uid is `who` (0: the caller's) and
@@ -125,7 +115,10 @@ fn for_each_user_task(who: u64, mut f: impl FnMut(&Task)) {
 /// Set task `t`'s nice value (Linux set_one_prio): EPERM unless the
 /// caller's euid is its uid or euid or the caller has CAP_SYS_NICE;
 /// EACCES for a lower nice beyond RLIMIT_NICE without CAP_SYS_NICE.
-/// `error` is the result so far: a success turns ESRCH into Ok.
+/// `error` is the result so far: a success turns ESRCH into Ok. The
+/// caller may hold TASKLIST's read lock (the group walk, as Linux under
+/// tasklist_lock): only RCU, the rlimit leaf and the task's pi_lock
+/// and run-queue lock are taken.
 fn set_one_prio(
     t: &Task,
     niceval: i32,
@@ -145,8 +138,12 @@ fn set_one_prio(
     if !owner && !capable(CAP_SYS_NICE) {
         return Err(KernelError::NotPermitted);
     }
-    // Linux can_nice: 20 - nice within the target's RLIMIT_NICE
-    let rlim = crate::task::rlimit::get_task_rlimit(t, crate::task::rlimit::RLIMIT_NICE)
+    // Linux can_nice: 20 - nice within the target's RLIMIT_NICE (its
+    // signal struct borrowed: the caller may hold TASKLIST, under
+    // which nothing is released)
+    let rlim = t
+        .cpu_group()
+        .and_then(|s| s.get_rlimit(crate::task::rlimit::RLIMIT_NICE))
         .map_or(crate::task::rlimit::RLIM_INFINITY, |r| r.rlim_cur);
     let lower = niceval < cur_nice;
     if lower && (20 - niceval) as u64 > rlim && !capable(CAP_SYS_NICE) {
@@ -159,45 +156,17 @@ fn set_one_prio(
     }
 }
 
-/// sys_setpriority - set program scheduling priority
-///
-/// # Arguments
-/// * `which` - PRIO_PROCESS, PRIO_PGRP, or PRIO_USER
-/// * `who` - PID, PGID, or UID depending on `which` (0 = calling process)
-/// * `niceval` - New nice value (-20 to 19)
-///
-/// # Returns
-/// * 0 on success
-/// * Negative errno on error (-ESRCH, -EINVAL, -EACCES, -EPERM)
-///
-/// # Locking
-/// Acquires TASKLIST lock briefly to modify priority.
-///
-/// # Permission Model
-/// - Root (euid=0): Can set any priority for any process
-/// - Non-root: Can only lower priority (increase nice value), not raise it
+/// sys_setpriority - set the nice value (clamped to -20..=19) of every
+/// thread `which` and `who` name (Linux set_one_prio each): the first
+/// success clears ESRCH, an error stays. EINVAL for a bad `which`.
 pub fn sys_setpriority(which: i32, who: i32, niceval: i32) -> KernelResult<()> {
-    use crate::task::{PRIO_MAX, PRIO_MIN, PRIO_USER};
-
-    // Clamp nice value to valid range (Linux does this)
+    use crate::task::{PRIO_MAX, PRIO_MIN};
     let niceval = niceval.clamp(PRIO_MIN, PRIO_MAX);
-    if which != PRIO_USER && who < 0 {
-        return Err(KernelError::NoProcess);
-    }
-    let who = u64::from(who as u32);
     let caller_euid = current_euid();
-
-    // Every thread named (Linux set_one_prio each): the first success
-    // clears ESRCH, an error stays
     let mut ret = Err(KernelError::NoProcess);
-    if which == PRIO_USER {
-        for_each_user_task(who, |t| ret = set_one_prio(t, niceval, caller_euid, ret));
-        return ret;
-    }
-    let tasks = prio_tasks(which, who)?;
-    for t in &tasks {
+    for_each_prio_task(which, who, |t| {
         ret = set_one_prio(t, niceval, caller_euid, ret);
-    }
+    })?;
     ret
 }
 

@@ -300,24 +300,6 @@ impl GlobalTaskTable {
         self.lookup(tid).map(task_ref)
     }
 
-    /// What `f` picks of each thread of every process of group `pg`,
-    /// gathered as [`Self::collect_tasks`] does; ENOMEM
-    pub fn collect_pgrp_threads<T>(
-        pg: &crate::task::pid::Pid,
-        f: impl Fn(&GlobalTaskTable, &TaskView<'_>) -> Option<T>,
-    ) -> KernelResult<Vec<T>> {
-        Self::collect(
-            |table, visit| {
-                for t in table.pgrp_threads(pg) {
-                    if !visit(&t) {
-                        break;
-                    }
-                }
-            },
-            f,
-        )
-    }
-
     /// What `f` picks of each thread of task `t`'s process, gathered as
     /// [`Self::collect_tasks`] does, nothing once `t` is no longer
     /// listed (its group is found from `t` under each read hold, never

@@ -3,10 +3,11 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU16, Ordering};
 
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::task::current::{current, current_pgid, current_tid, with_current_cred};
 use crate::task::{CAP_SYS_ADMIN, CAP_SYS_NICE, Task, capable, pf};
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kalloc::try_arc;
+use crate::util::kalloc::{try_arc, try_arc_gfp};
 
 /// I/O priority type (matches Linux: 3-bit class + 13-bit data)
 pub type IoPrio = u16;
@@ -120,30 +121,54 @@ pub fn set_task_io_context(t: &Task, ctx: Arc<IoContext>) {
     drop(t.task_lock().set_io_context(Some(ctx)));
 }
 
+/// Task `t`'s I/O priority, none if it has no I/O context (Linux
+/// __get_task_ioprio under task_lock); nothing is counted, so a caller
+/// may hold TASKLIST
+fn task_ioprio(t: &Task) -> Option<IoPrio> {
+    t.task_lock().io_context().map(|c| c.get_ioprio())
+}
+
 /// Set task `t`'s I/O priority (Linux set_task_ioprio), making it an
 /// I/O context if it has none, but not once it is exiting (its context
-/// would outlive exit_io_context); ENOMEM if one cannot be made. The
-/// context is allocated only when `t` has none, outside its alloc_lock,
-/// and the lock retaken to recheck; a spare is dropped after unlocking.
-pub fn set_task_ioprio(t: &Task, ioprio: IoPrio) -> Result<(), KernelError> {
+/// would outlive exit_io_context); ENOMEM if one cannot be made.
+///
+/// The caller may hold TASKLIST's read lock (a process group's walk),
+/// as Linux's holds tasklist_lock: the context is allocated GFP_ATOMIC,
+/// only when `t` has none, outside its alloc_lock, which is retaken to
+/// recheck. A context made and not installed is not released here
+/// (nothing is under TASKLIST or alloc_lock): it stays in `spare`, for
+/// the next task that needs one and for the caller to drop once it
+/// holds no lock.
+fn set_ioprio_in(
+    t: &Task,
+    ioprio: IoPrio,
+    spare: &mut Option<Arc<IoContext>>,
+) -> Result<(), KernelError> {
     if let Some(c) = t.task_lock().io_context() {
         c.set_ioprio(ioprio);
         return Ok(());
     }
-    let new = try_arc(IoContext::with_ioprio(ioprio))?;
-    let mut a = t.task_lock();
-    let spare = if let Some(c) = a.io_context() {
-        c.set_ioprio(ioprio);
-        Some(new)
-    } else if t.has_flag(pf::EXITING) {
-        Some(new)
-    } else {
-        a.set_io_context(Some(new));
-        None
+    let new = match spare.take() {
+        Some(c) => c,
+        None => try_arc_gfp(IoContext::with_ioprio(ioprio), Gfp::ATOMIC)?,
     };
-    drop(a);
-    drop(spare);
+    let mut a = t.task_lock();
+    if let Some(c) = a.io_context() {
+        c.set_ioprio(ioprio);
+        *spare = Some(new);
+    } else if t.has_flag(pf::EXITING) {
+        *spare = Some(new);
+    } else {
+        // It had none: nothing comes back
+        let _none = a.set_io_context(Some(new));
+    }
     Ok(())
+}
+
+/// [`set_ioprio_in`] for one task, by a caller holding no spin lock
+pub fn set_task_ioprio(t: &Task, ioprio: IoPrio) -> Result<(), KernelError> {
+    let mut spare = None;
+    set_ioprio_in(t, ioprio, &mut spare)
 }
 
 /// Remove the I/O context of task `t` (on exit)
@@ -211,29 +236,23 @@ pub fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> KernelResult<()> {
             set_task_ioprio(&t, ioprio)
         }
         IOPRIO_WHO_PGRP => {
-            // Set ioprio for all processes in a process group
-            let pgid = crate::task::pid::from_vnr_or(who as u64, current_pgid())
-                .ok_or(KernelError::NoProcess)?;
-
-            // A thread reaped since the group was gathered is skipped
-            // (Linux walks the group under tasklist_lock and never sees
-            // it); ESRCH if none was left
-            let mut found = false;
-            for t in &crate::task::pgrp::pgrp_tasks(pgid)? {
-                if crate::task::tasklist::TASKLIST.read().view(t).is_none() {
-                    continue;
-                }
-                if !ioprio_owner_ok(t) {
+            // Every thread of the group, walked in place under
+            // TASKLIST's read lock (Linux do_each_pid_thread under
+            // tasklist_lock); the first error ends it; ESRCH if the
+            // group has none
+            let pg = group(who).ok_or(KernelError::NoProcess)?;
+            // Declared first: dropped after the lock
+            let mut spare = None;
+            let table = crate::task::tasklist::TASKLIST.read();
+            let mut ret = Err(KernelError::NoProcess);
+            for t in table.pgrp_threads(&pg) {
+                if !ioprio_owner_ok(t.task) {
                     return Err(KernelError::NotPermitted);
                 }
-                set_task_ioprio(t, ioprio)?;
-                found = true;
+                set_ioprio_in(t.task, ioprio, &mut spare)?;
+                ret = Ok(());
             }
-            if found {
-                Ok(())
-            } else {
-                Err(KernelError::NoProcess)
-            }
+            ret
         }
         IOPRIO_WHO_USER => {
             // Set ioprio for all processes of a user - not fully implemented
@@ -242,6 +261,13 @@ pub fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> KernelResult<()> {
         }
         _ => Err(KernelError::InvalidArgument),
     }
+}
+
+/// The process group `who` names for IOPRIO_WHO_PGRP (the caller's
+/// number, 0 its own group), if there is one
+fn group(who: i32) -> Option<Arc<crate::task::pid::Pid>> {
+    let pgid = crate::task::pid::from_vnr_or(who as u64, current_pgid())?;
+    crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, pgid)
 }
 
 /// May the caller change task `t`'s I/O priority (Linux
@@ -273,30 +299,22 @@ pub fn sys_ioprio_get(which: i32, who: i32) -> KernelResult<i64> {
             let tid = crate::task::pid::from_vnr_or(who as u64, current_tid())
                 .ok_or(KernelError::NoProcess)?;
             let t = crate::task::tasklist::find_task(tid).ok_or(KernelError::NoProcess)?;
-            let ioprio = get_task_io_context(&t).map_or(IOPRIO_DEFAULT, |c| c.get_ioprio());
+            let ioprio = task_ioprio(&t).unwrap_or(IOPRIO_DEFAULT);
             Ok(i64::from(ioprio))
         }
         IOPRIO_WHO_PGRP => {
-            let pgid = crate::task::pid::from_vnr_or(who as u64, current_pgid())
-                .ok_or(KernelError::NoProcess)?;
-
-            let tasks = crate::task::pgrp::pgrp_tasks(pgid)?;
-            if tasks.is_empty() {
-                return Err(KernelError::NoProcess);
+            // The best of the group's threads (the lowest class, then
+            // level; one with no I/O context has the default), walked
+            // in place under TASKLIST's read lock as Linux under
+            // tasklist_lock; ESRCH if the group has none
+            let pg = group(who).ok_or(KernelError::NoProcess)?;
+            let table = crate::task::tasklist::TASKLIST.read();
+            let mut best = None;
+            for t in table.pgrp_threads(&pg) {
+                let p = task_ioprio(t.task).unwrap_or(IOPRIO_DEFAULT);
+                best = Some(best.map_or(p, |b: IoPrio| b.min(p)));
             }
-
-            // Return the highest priority (lowest class value, then highest level)
-            let mut best_ioprio = IOPRIO_DEFAULT;
-            for t in &tasks {
-                if let Some(ctx) = get_task_io_context(t) {
-                    let ioprio = ctx.get_ioprio();
-                    // Compare: lower class is higher priority
-                    if ioprio < best_ioprio {
-                        best_ioprio = ioprio;
-                    }
-                }
-            }
-            Ok(i64::from(best_ioprio))
+            best.map(i64::from).ok_or(KernelError::NoProcess)
         }
         IOPRIO_WHO_USER => {
             // Get highest ioprio for all processes of a user - not fully implemented

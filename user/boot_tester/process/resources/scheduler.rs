@@ -4,13 +4,14 @@ use crate::harness::{R, check, fail_num, pass, report_r};
 use crate::helpers::{print, print_num, println};
 use crate::path::Path;
 use hk_syscall::{
-    IOPRIO_CLASS_BE, IOPRIO_WHO_PROCESS, PRIO_PROCESS, SCHED_FIFO, SCHED_NORMAL,
-    SYS_SCHED_GETPARAM, SYS_SCHED_RR_GET_INTERVAL, SYS_SCHED_SETPARAM, SYS_SCHED_SETSCHEDULER,
-    SchedParam, Timespec, ioprio_prio_value, sys_exit, sys_fork, sys_getcpu, sys_getppid,
-    sys_getpriority, sys_ioprio_get, sys_ioprio_set, sys_sched_get_priority_max,
-    sys_sched_get_priority_min, sys_sched_getaffinity, sys_sched_getparam, sys_sched_getscheduler,
-    sys_sched_rr_get_interval, sys_sched_setaffinity, sys_sched_setscheduler, sys_setpriority,
-    sys_setresgid, sys_setresuid, sys_wait4, syscall6,
+    IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE, IOPRIO_WHO_PGRP, IOPRIO_WHO_PROCESS, PRIO_PROCESS,
+    SCHED_FIFO, SCHED_NORMAL, SYS_SCHED_GETPARAM, SYS_SCHED_RR_GET_INTERVAL, SYS_SCHED_SETPARAM,
+    SYS_SCHED_SETSCHEDULER, SchedParam, Timespec, ioprio_prio_value, sys_exit, sys_fork,
+    sys_getcpu, sys_getppid, sys_getpriority, sys_ioprio_get, sys_ioprio_set,
+    sys_sched_get_priority_max, sys_sched_get_priority_min, sys_sched_getaffinity,
+    sys_sched_getparam, sys_sched_getscheduler, sys_sched_rr_get_interval, sys_sched_setaffinity,
+    sys_sched_setscheduler, sys_setpgid, sys_setpriority, sys_setresgid, sys_setresuid, sys_wait4,
+    syscall6,
 };
 
 const ESRCH: i64 = -3;
@@ -39,6 +40,8 @@ pub fn run_tests() {
     report_r(b"SCHED_PRIORITY_MIN_MAX", sched_priority_min_max());
     test_ioprio_get_set();
     report_r(b"IOPRIO_NONE_LEVEL", ioprio_none_level());
+    report_r(b"IOPRIO_PGRP", ioprio_pgrp());
+    report_r(b"PRIO_BAD_WHICH", prio_bad_which());
 }
 
 /// getcpu syscall - get CPU and NUMA node
@@ -368,6 +371,49 @@ fn ioprio_none_level() -> R {
     check(b"NONE with a hint", r == 0, r)?;
     let r = sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, old as i32);
     check(b"restore", r == 0, r)
+}
+
+/// ioprio_set of a process group sets each of its threads, and
+/// ioprio_get of the group is then the best of them (Linux ioprio_best
+/// over the group: here the one value set, not the default of a thread
+/// that has none)
+fn ioprio_pgrp() -> R {
+    let idle = i64::from(ioprio_prio_value(IOPRIO_CLASS_IDLE, 0));
+    let pid = sys_fork();
+    if pid == 0 {
+        let mut bad = 0;
+        if sys_setpgid(0, 0) != 0 {
+            bad |= 1;
+        }
+        if sys_ioprio_set(IOPRIO_WHO_PGRP, 0, idle as i32) != 0 {
+            bad |= 2;
+        }
+        if sys_ioprio_get(IOPRIO_WHO_PGRP, 0) != idle {
+            bad |= 4;
+        }
+        if sys_ioprio_get(IOPRIO_WHO_PROCESS, 0) != idle {
+            bad |= 8;
+        }
+        sys_exit(bad);
+    }
+    check(b"fork", pid > 0, pid)?;
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    check(b"child status", st == 0, i64::from(st))?;
+    // The group left with its only member
+    let r = sys_ioprio_get(IOPRIO_WHO_PGRP, pid as i32);
+    check(b"no such group", r == ESRCH, r)
+}
+
+/// getpriority and setpriority check `which` before `who` (Linux:
+/// EINVAL first), so a bad `which` with a negative `who` is EINVAL
+fn prio_bad_which() -> R {
+    let r = sys_getpriority(3, u64::MAX);
+    check(b"getpriority", r == EINVAL, r)?;
+    let r = sys_setpriority(3, u64::MAX, 0);
+    check(b"setpriority", r == EINVAL, r)?;
+    let r = sys_getpriority(PRIO_PROCESS, u64::MAX);
+    check(b"getpriority pid -1", r == ESRCH, r)
 }
 
 /// sched_getaffinity/setaffinity with pid < 0 return ESRCH (-3), not EINVAL
