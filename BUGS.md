@@ -1175,11 +1175,6 @@ layout (file splits and moves), C6 redesign.
   ping6 only `ip6f`, raw6 bind only `ip6f::FREEBIND`. Linux has one
   inet_flags bit per option (ipv6_can_nonlocal_bind). Drop the `ip6f`
   bits; test through one `af_inet6` helper.
-- **net: UDPv6 send returns ENOBUFS** (C1). `UdpSock::send_out6` counts
-  SNDBUFERRORS and returns ENOBUFS, and ENOMEM for allocation failures;
-  Linux udp_v6_send_skb returns 0 for ENOBUFS unless IPV6_RECVERR is
-  set, as IPv4 does here through `udp::send_err`. Route its errors
-  through `send_err`; add a test.
 - **net: ICMPv6 error table has wrong values** (C1).
   `icmpv6::err_to_errno` (`net/inet6/icmpv6.rs`) returns raw errno
   literals: NOROUTE gives EHOSTUNREACH (Linux tab_unreach: ENETUNREACH),

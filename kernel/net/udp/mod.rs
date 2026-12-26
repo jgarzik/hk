@@ -748,7 +748,10 @@ impl UdpSock {
     }
 
     /// Build and send one native IPv6 UDP datagram (or GSO skb when
-    /// `d.gso > 0 && data.len() > d.gso`; Linux `udp6_send_skb`).
+    /// `d.gso > 0 && data.len() > d.gso`; Linux `udp_v6_send_skb`). The
+    /// device's or neighbour's `ENOBUFS` is the sender's only with
+    /// `IPV6_RECVERR` ([`send_err`]); no memory for the datagram is
+    /// `ENOBUFS` (Linux sock_alloc_send_skb through ip6_make_skb).
     fn send_out6(
         &self,
         rt: &crate::net::inet6::route::Rt6Info,
@@ -758,6 +761,12 @@ impl UdpSock {
         tclass: u8,
     ) -> Result<(), KernelError> {
         let inet6 = self.inet6();
+        let mib = &self.sk.net.mib;
+        let nobufs = || {
+            mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
+            mib.udp6.inc(UDP_MIB_SNDBUFERRORS);
+            KernelError::NoBufferSpace
+        };
         let err_mtu = rt.mtu.max(IPV6_MIN_MTU);
         if let Err(e) = self.gso_ok6(d.gso, d.fragsize, data.len()) {
             if e == KernelError::MessageTooLong {
@@ -777,16 +786,15 @@ impl UdpSock {
         let gso = Gso::new(GsoType::UdpL4, d.gso, data.len());
         let paged = gso.is_gso() && rt.dev.features() & features::SG != 0;
         let lin = if paged { 0 } else { data.len() };
-        let mut skb =
-            SkBuff::alloc_tx(UDP_HLEN + lin, Gfp::KERNEL).ok_or(KernelError::OutOfMemory)?;
+        let mut skb = SkBuff::alloc_tx(UDP_HLEN + lin, Gfp::KERNEL).ok_or_else(nobufs)?;
         if !paged {
-            skb.put_slice(data).ok_or(KernelError::OutOfMemory)?;
+            skb.put_slice(data).ok_or_else(nobufs)?;
         } else if !current().task_frag.with(|f| skb.append_frags(f, data)) {
-            return Err(KernelError::OutOfMemory);
+            return Err(nobufs());
         }
         skb.gso = gso;
         let ulen = UDP_HLEN + data.len();
-        let h = skb.push(UDP_HLEN).ok_or(KernelError::OutOfMemory)?;
+        let h = skb.push(UDP_HLEN).ok_or_else(nobufs)?;
         h[0..2].copy_from_slice(&d.sport.to_be_bytes());
         h[2..4].copy_from_slice(&d.dport.to_be_bytes());
         h[4..6].copy_from_slice(&(ulen as u16).to_be_bytes());
@@ -798,7 +806,7 @@ impl UdpSock {
             skb.csum_partial(6);
         }
         if d.corked && !gso.is_gso() && !skb.checksum_help() {
-            return Err(KernelError::OutOfMemory);
+            return Err(nobufs());
         }
         (skb.mark, skb.priority) = (d.mark, d.priority);
 
@@ -857,7 +865,7 @@ impl UdpSock {
 
         match ipv6::ip6_output(&self.sk.net, rt, skb, NEXTHDR_UDP, hops, tclass, 0) {
             Ok(()) => {
-                self.sk.net.mib.udp6.inc(UDP_MIB_OUTDATAGRAMS);
+                mib.udp6.inc(UDP_MIB_OUTDATAGRAMS);
                 Ok(())
             }
             Err(KernelError::MessageTooLong) => {
@@ -866,10 +874,14 @@ impl UdpSock {
                 Err(e)
             }
             Err(e) => {
-                if e == KernelError::NoBufferSpace {
-                    self.sk.net.mib.udp6.inc(UDP_MIB_SNDBUFERRORS);
+                // Linux ip6_send_skb, then udp_v6_send_skb and
+                // udpv6_sendmsg's count of the ENOBUFS it returns
+                mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
+                let e = send_err(e, inet6.flag(ip6f::RECVERR));
+                if e.is_none_or(|e| e == KernelError::NoBufferSpace) {
+                    mib.udp6.inc(UDP_MIB_SNDBUFERRORS);
                 }
-                Err(e)
+                e.map_or(Ok(()), Err)
             }
         }
     }
@@ -3308,6 +3320,72 @@ mod tests {
         tx.release();
         rx.release();
         other.release();
+    }
+
+    /// A device whose transmit queue is always full
+    struct FullOps;
+
+    impl crate::net::device::NetDeviceOps for FullOps {
+        fn xmit(&self, _: Box<SkBuff>) -> Result<(), KernelError> {
+            Err(KernelError::NoBufferSpace)
+        }
+        fn mac_address(&self) -> [u8; 6] {
+            [0x02, 0, 0, 0, 0x07, 0x01]
+        }
+    }
+
+    /// Linux `udp_v6_send_skb`: the device's `ENOBUFS` is counted and
+    /// the send succeeds; with `IPV6_RECVERR` it is the sender's
+    #[test]
+    fn ipv6_enobufs_swallowed() {
+        use crate::net::core::neigh::{key6, nud, upd};
+        use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps, flags};
+        use crate::net::inet6::ifaddr::{Inet6Ifaddr, inet6_insert_ifa};
+        use crate::net::rtnl;
+
+        let _lo_guard = dev::test_backlog_lock();
+        let net = net_with_lo();
+        let ops = Arc::new(FullOps);
+        let full = Arc::new(NetDevice::new(
+            alloc::string::String::from("udp6full0"),
+            ops.mac_address(),
+            LinkInfo::ETHER,
+            ops,
+        ));
+        let src = Ipv6Addr::from_segments([0x2001, 0xdb8, 7, 0, 0, 0, 0, 1]);
+        let dst = Ipv6Addr::from_segments([0x2001, 0xdb8, 7, 0, 0, 0, 0, 2]);
+        {
+            let r = rtnl::lock();
+            net.passive().register_device(&r, Arc::clone(&full));
+            full.in6_dev()
+                .cnf
+                .set(crate::net::inet6::devconf::ci::DAD_TRANSMITS, 0);
+            rtnl::dev_change_flags(&r, &net, &full, flags::IFF_UP).unwrap();
+            inet6_insert_ifa(&r, &net, &full, Inet6Ifaddr::new(src, 64)).unwrap();
+        }
+        let nd = crate::net::inet6::ndisc::nd_tbl();
+        let n = nd.create(&full, &key6(dst), false).unwrap();
+        let lladdr = Some([0x02, 0, 0, 0, 0x07, 0x02]);
+        nd.update(&n, lladdr, nud::PERMANENT, upd::OVERRIDE | upd::ADMIN, 0);
+
+        let s = create_in(net.clone(), Family::Inet6).unwrap();
+        let to = encode_sin6(dst, 9, 0, 0);
+        let send = || send_to_with(&s, b"abc", Some(to.clone()), Vec::new(), 0);
+        let counts = || {
+            let m = &net.mib;
+            (
+                m.udp6.fold(UDP_MIB_SNDBUFERRORS),
+                m.udp6.fold(UDP_MIB_OUTDATAGRAMS),
+            )
+        };
+        let discards = net.mib.ip6.fold(IPSTATS_MIB_OUTDISCARDS);
+        assert_eq!(send(), Ok(3));
+        assert_eq!(counts(), (1, 0));
+        s.inet6().set_flag(ip6f::RECVERR, true);
+        assert_eq!(send(), Err(KernelError::NoBufferSpace));
+        assert_eq!(counts(), (2, 0));
+        assert_eq!(net.mib.ip6.fold(IPSTATS_MIB_OUTDISCARDS), discards + 2);
+        s.release();
     }
 
     /// A native IPv6 send only queues to lo's backlog, pushed by
