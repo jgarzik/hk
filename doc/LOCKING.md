@@ -3119,12 +3119,6 @@ buffer lock.)
 The VFS uses fine-grained locking with `SpinRwLock` for concurrent read access.
 **All VFS locks are NOT IRQ-safe** and must only be accessed from thread context.
 
-#### Global Structures
-
-| Variable | Type | Purpose |
-|----------|------|---------|
-| `DCACHE` | `DentryCache` (contains `SpinRwLock`) | Dentry cache root |
-
 #### Descriptor Tables (Linux files_struct)
 
 **Location:** `task/fdtable.rs`, `task/fdbits.rs` (`FdTable`, `Fdt`)
@@ -3799,7 +3793,7 @@ spin leaf), hidepid and fd/ checks with the superblock's options and
 ECHILD where Linux is (PDE entries, fd/<n>, /proc/sys). Global `/proc`
 directory children (`PdeKind::Dir.children` in `fs/filesystems/proc/pde.rs`)
 use a sleeping `sync::RwSem` (thread context only: `proc::init`, `lookup`,
-`readdir`, `proc_remove`, never taken in RCU walk or atomic context) so
+`readdir`, never taken in RCU walk or atomic context) so
 `BTreeMap` insertions and `readdir` snapshots allocate safely without
 holding a spinlock. A stale answer invalidates that dentry (`dentry::d_invalidate`,
 Linux d_invalidate: the parent's d_lock, then its own, as every
@@ -3904,8 +3898,8 @@ device's last put puts its inode (sleeps). Its life's flags in `s_flags` (Linux 
 mount returns, `vfs_get_tree`; SB_DYING: set by the shutdown under
 s_umount; SB_DEAD: set under `SB_LOCK` after kill_sb) are waited for on
 `sync::waitqueue::var_waitqueue` (Linux wait_var_event); SB_DEAD's
-wakeup is taken under `SB_LOCK`. A walker (`iterate_supers`,
-`iterate_supers_type`; Linux __iterate_supers) skips a dying
+wakeup is taken under `SB_LOCK`. A walker (`iterate_supers`; Linux
+__iterate_supers) skips a dying
 superblock and takes the next one's passive reference under the lock,
 releases it, waits for SB_BORN or SB_DYING and takes s_umount for
 reading unless it is dying (Linux super_lock_shared), runs its

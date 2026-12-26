@@ -1872,9 +1872,8 @@ layout (file splits and moves), C6 redesign.
 - **io: `io/kiocb.rs` is mostly pass-through wrappers** (C4).
   `check_rw_flags` and `resolve_flags` forward to `fs::iov` and
   `RwFlags`; `import_single`, `import_iovec` and `check_fmode` have no
-  outside callers; `fmode_can_async_dio` and `fmode_can_iopoll` are
-  test-only twins of `can_async_dio`/`can_iopoll`; `io/aio/kiocb.rs`
-  shares the name. Call the fs helpers; test the real functions; rename.
+  outside callers; `io/aio/kiocb.rs` shares the name. Call the fs
+  helpers; rename.
 - **io: ppoll and pselect6 open-code the temporary sigmask** (C4).
   `sys_ppoll` and `sys_pselect6` (`io/poll_sys.rs`) read the mask
   through `set_poll_sigmask` where epoll_pwait, io_getevents and
