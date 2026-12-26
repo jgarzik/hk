@@ -1408,10 +1408,10 @@ layout (file splits and moves), C6 redesign.
   `CgroupRoot::get_controller` always returns `Some`. Delete.
 - **util: production API that only unit tests use** (C2). `kstrtoint`,
   `Minmax::running_max`, the unsafe `RbTree::remove`, `bytes::be16`,
-  `ElfExecutable.end`, `NsActive::try_new` with `active_try_inc`, and
-  the classic BPF interpreter `classic::run` (`bpf/classic.rs`) with the
-  production `impl Env for SeccompData` only it uses. Delete; keep the
-  interpreter as a test oracle in the tests module.
+  `ElfExecutable.end`, and the classic BPF interpreter `classic::run`
+  (`bpf/classic.rs`) with the production `impl Env for SeccompData`
+  only it uses. Delete; keep the interpreter as a test oracle in the
+  tests module.
 - **seccomp: raw errno literal** (C2). `seccomp/check.rs` encodes ENOSYS
   as the literal -38 in the SECCOMP_RET_USER_NOTIF verdict
   (`Verdict::Ret`) and in `trace`. Derive both from
