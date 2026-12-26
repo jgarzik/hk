@@ -1397,16 +1397,6 @@ layout (file splits and moves), C6 redesign.
   it.
 
 ### C2 hygiene
-- **fs: safe mount-propagation helpers dereference raw mount pointers**
-  (C2). `fs/mount/pnode.rs` keeps its links as `*const Mount`, and its
-  private helpers (`mnt`, `links`, `links_mut`, `get` and the walkers
-  built on them) are safe functions that dereference whichever pointer
-  the caller passes, on the module's word that a linked mount stays
-  alive under `NsTree`. `doc/UNSAFE.md` rule 4: a safe fn that is UB for
-  some argument is a bug. Give the links a typed handle whose invariant
-  is "names a linked mount" (private constructor), or make the helpers
-  `unsafe fn` with the contract.
-
 - **mm: `Gfp` and the `AS_*` flags are raw `u32`** (C2). `Gfp(pub u32)`
   (`mm/alloc/page_alloc.rs`; `util/kalloc.rs` reads and builds the raw
   word) and the `AS_*` flags of `AddressSpace` (`mm/cache/filemap.rs`;
