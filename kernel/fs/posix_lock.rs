@@ -6,11 +6,17 @@
 //!
 //! ## Key Semantics
 //!
-//! - Locks are associated with (inode, owning-PID) pairs
+//! - A lock belongs to an inode and to the descriptor table that took
+//!   it (Linux fl_owner = current->files, [`current_owner`]): tasks
+//!   sharing the table share its locks
 //! - Read locks (F_RDLCK) allow multiple readers
 //! - Write locks (F_WRLCK) are exclusive
-//! - Closing ANY fd to a file releases ALL POSIX locks held by that process
-//! - Locks are NOT inherited across fork() but ARE released on exec()
+//! - Closing ANY descriptor of the file in that table releases ALL the
+//!   locks the table holds on it (Linux locks_remove_posix)
+//! - Locks are not inherited across fork(), whose child has a table of
+//!   its own, and survive exec(), which keeps the table (a table shared
+//!   with other tasks stays theirs, with its locks: the exec'ing task
+//!   gets a copy)
 //! - Length 0 means "to end of file" (EOF lock)
 
 use alloc::vec::Vec;

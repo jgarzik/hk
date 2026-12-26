@@ -1560,11 +1560,6 @@ layout (file splits and moves), C6 redesign.
   `&Arc<T>` and pass `Arc::as_ptr`, as `probe` does.
 
 ### C2 hygiene
-- **fs: the `fs/posix_lock.rs` module doc says POSIX locks go on exec**
-  (C2). The header says locks "ARE released on exec()" and belong to
-  (inode, PID) pairs; the owner is the descriptor table
-  (`current_owner`), so they survive exec and go when that table closes
-  the file, as Linux (locks_remove_posix). Correct the doc.
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).
