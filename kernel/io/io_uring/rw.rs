@@ -102,6 +102,7 @@ fn prep_rw_common(
     if sqe.off != u64::MAX && sqe.off > i64::MAX as u64 {
         return Err(KernelError::InvalidArgument);
     }
+    let select = sqe.flags & super::abi::IOSQE_BUFFER_SELECT != 0;
     let mem = match kind {
         Kind::Fixed => {
             let b = s.fixed_buf(sqe.buf_index)?;
@@ -109,6 +110,15 @@ fn prep_rw_common(
             b.slice(sqe.addr, sqe.len as usize)?;
             RwMem::Fixed(b.clone())
         }
+        Kind::Vec if select => {
+            // Linux io_iov_buffer_select_prep: len == 1 and readable iovec
+            if sqe.len != 1 {
+                return Err(KernelError::InvalidArgument);
+            }
+            let _ = crate::uaccess::UserPtr::<crate::fs::iov::IoVec>::new(sqe.addr).read()?;
+            RwMem::User(Vec::new())
+        }
+        Kind::Buf if select => RwMem::User(Vec::new()),
         Kind::Vec => RwMem::User(kiocb::import(sqe.addr, u64::from(sqe.len), true)?),
         Kind::Buf => RwMem::User(kiocb::import(sqe.addr, u64::from(sqe.len), false)?),
     };
@@ -186,6 +196,9 @@ pub fn issue_rw(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>)
     let Some(file) = req.file.clone() else {
         return done(Err(KernelError::BadFd));
     };
+    if req.sqe_flags & super::abi::IOSQE_BUFFER_SELECT != 0 {
+        return done(Err(KernelError::NoBufferSpace));
+    }
 
     // Direct non-chain inline submission on an async-DIO file uses `dio_submit`
     // directly via `Arc<IoReq>: AsyncIo`.

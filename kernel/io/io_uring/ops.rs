@@ -444,6 +444,15 @@ pub fn prep_recv(
 }
 
 pub fn issue_recv(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+    if req.sqe_flags & super::abi::IOSQE_BUFFER_SELECT != 0 {
+        let Some(file) = req.file.as_ref() else {
+            return done(Err(KernelError::BadFd));
+        };
+        if crate::net::socket::sock_of(file).is_none() {
+            return done(Err(KernelError::NotSocket));
+        }
+        return done(Err(KernelError::NoBufferSpace));
+    }
     if issue_flags.contains(IssueFlags::NONBLOCK) && req.sqe_flags & IOSQE_ASYNC != 0 {
         return IssueResult::NeedAsync(req);
     }
@@ -526,8 +535,13 @@ pub fn prep_recvmsg(
         return Err(KernelError::InvalidArgument);
     }
     sr_flags(sqe, true)?;
+    let k = if sqe.flags & super::abi::IOSQE_BUFFER_SELECT != 0 {
+        KMsg::recv_buf_select(UserPtr::new(sqe.addr))?
+    } else {
+        KMsg::recv(UserPtr::new(sqe.addr))?
+    };
     Ok(OpData::RecvMsg {
-        k: KMsg::recv(UserPtr::new(sqe.addr))?,
+        k,
         msg: sqe.addr,
         flags: sqe.op_flags,
     })
@@ -538,6 +552,15 @@ pub fn issue_recvmsg(
     issue_flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {
+    if req.sqe_flags & super::abi::IOSQE_BUFFER_SELECT != 0 {
+        let Some(file) = req.file.as_ref() else {
+            return done(Err(KernelError::BadFd));
+        };
+        if crate::net::socket::sock_of(file).is_none() {
+            return done(Err(KernelError::NotSocket));
+        }
+        return done(Err(KernelError::NoBufferSpace));
+    }
     if issue_flags.contains(IssueFlags::NONBLOCK) && req.sqe_flags & IOSQE_ASYNC != 0 {
         return IssueResult::NeedAsync(req);
     }

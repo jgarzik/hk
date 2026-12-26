@@ -196,12 +196,72 @@ fn addr2(op: u8, fd: i32) -> IoUringSqe {
 }
 
 fn select(t: &mut T, r: &mut Ring, fd: i32) {
+    const ECANCELED: i32 = -125;
     let mut s = IoUringSqe::new(IORING_OP_NOP, -1, 5);
     s.flags = IOSQE_BUFFER_SELECT;
     refuse(t, r, b"nop buffer select", s, EOPNOTSUPP);
     let mut s = rx(IORING_OP_RECV, fd);
     s.flags = IOSQE_BUFFER_SELECT;
     refuse(t, r, b"recv no buffers", s, ENOBUFS);
+
+    // Multi-SQE batch: ENOBUFS is an issue-time error, so following SQEs still submit and run
+    let mut s = rx(IORING_OP_RECV, fd);
+    s.flags = IOSQE_BUFFER_SELECT;
+    s.user_data = 51;
+    r.push(s);
+    r.push(IoUringSqe::new(IORING_OP_NOP, -1, 52));
+    t.eq(b"bufsel batch submit", r.enter(2, 2, IORING_ENTER_GETEVENTS), 2);
+    let c1 = r.pop();
+    let c2 = r.pop();
+    t.ok(
+        b"bufsel batch cqes",
+        c1.is_some_and(|c| c.user_data == 51 && c.res == ENOBUFS)
+            && c2.is_some_and(|c| c.user_data == 52 && c.res == 0),
+        0,
+    );
+
+    // LINK chain: preceding NOP runs, RECV fails ENOBUFS, trailing NOP is ECANCELED
+    let mut n1 = IoUringSqe::new(IORING_OP_NOP, -1, 61);
+    n1.flags = hk_syscall::IOSQE_IO_LINK;
+    let mut s = rx(IORING_OP_RECV, fd);
+    s.flags = IOSQE_BUFFER_SELECT | hk_syscall::IOSQE_IO_LINK;
+    s.user_data = 62;
+    let n2 = IoUringSqe::new(IORING_OP_NOP, -1, 63);
+    r.push(n1);
+    r.push(s);
+    r.push(n2);
+    t.eq(b"bufsel link submit", r.enter(3, 3, IORING_ENTER_GETEVENTS), 3);
+    let c1 = r.pop();
+    let c2 = r.pop();
+    let c3 = r.pop();
+    t.ok(
+        b"bufsel link cqes",
+        c1.is_some_and(|c| c.user_data == 61 && c.res == 0)
+            && c2.is_some_and(|c| c.user_data == 62 && c.res == ENOBUFS)
+            && c3.is_some_and(|c| c.user_data == 63 && c.res == ECANCELED),
+        0,
+    );
+
+    // HARDLINK chain: RECV fails ENOBUFS, trailing NOP still runs
+    let mut s = rx(IORING_OP_RECV, fd);
+    s.flags = IOSQE_BUFFER_SELECT | hk_syscall::IOSQE_IO_HARDLINK;
+    s.user_data = 71;
+    let n2 = IoUringSqe::new(IORING_OP_NOP, -1, 72);
+    r.push(s);
+    r.push(n2);
+    t.eq(
+        b"bufsel hardlink submit",
+        r.enter(2, 2, IORING_ENTER_GETEVENTS),
+        2,
+    );
+    let c1 = r.pop();
+    let c2 = r.pop();
+    t.ok(
+        b"bufsel hardlink cqes",
+        c1.is_some_and(|c| c.user_data == 71 && c.res == ENOBUFS)
+            && c2.is_some_and(|c| c.user_data == 72 && c.res == 0),
+        0,
+    );
 }
 
 fn net(t: &mut T, r: &mut Ring, fd: i32) {

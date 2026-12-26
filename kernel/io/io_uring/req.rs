@@ -326,11 +326,6 @@ impl IoReq {
             None
         };
         let data = (def.prep)(ring, s, raw, file.as_ref())?;
-        if select {
-            // No buffer group exists (nothing provides buffers), so
-            // Linux io_buffer_select finds none for the request
-            return Err(KernelError::NoBufferSpace);
-        }
         Ok(Self {
             link: Link::new(),
             ring: ring.clone(),

@@ -376,6 +376,17 @@ impl KMsg {
         let iov = h.iov()?;
         Ok(Self { h, iov, addr: None })
     }
+
+    /// The header of a buffer-select receive (Linux `io_recvmsg_copy_hdr`
+    /// with `IOSQE_BUFFER_SELECT`: reads msghdr only, skips iov import)
+    pub fn recv_buf_select(msg: UserPtr<UserMsgHdr>) -> KernelResult<Self> {
+        let h = MsgHdr::read(msg)?;
+        Ok(Self {
+            h,
+            iov: Iov::default(),
+            addr: None,
+        })
+    }
 }
 
 /// One sendmsg on an already resolved socket
