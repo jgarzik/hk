@@ -1362,12 +1362,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C2 hygiene
 
-- **fs: test-only and never-read items in production files** (C2). Tests
-  only: `Inode::set_append`, `MmapSpec::with_flags`,
-  `iterate_supers_type`, `IocDir::is_read`/`is_write`, `IoctlCmd::io`,
-  `OptSpec::str`. Never read: `MmapReq.prot`, `major::BLOCK`, `DCACHE`.
-  `fs/libfs.rs` holds `fs_parse_bytes` and the parser's test, which
-  belong in `fs/fs_parse.rs`. Delete or move.
 - **fs: stale comments** (C2). `fs/path_ref.rs` says `Path` refcounting
   goes through `Arc`; the `fs/filesystems/ramfs/mod.rs` module doc names
   a `RamfsInodeData.data` field that does not exist; the

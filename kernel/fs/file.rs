@@ -255,12 +255,6 @@ pub struct MmapReq {
     pub len: u64,
     /// `true` for `MAP_SHARED` / `MAP_SHARED_VALIDATE`, `false` for `MAP_PRIVATE`
     pub shared: bool,
-    /// Requested page protections
-    #[expect(
-        dead_code,
-        reason = "part of MmapReq for FileOps::mmap implementations"
-    )]
-    pub prot: crate::mm::vma::Prot,
 }
 
 /// Source of driver-owned RAM frames inserted into a VMA at `mmap` time
@@ -331,16 +325,6 @@ impl MmapSpec {
     /// Attach a `VmHold` (`vm_ops` open/close accounting) to this spec.
     pub fn with_hold(mut self, hold: crate::mm::vma::VmHold) -> Self {
         self.hold = Some(hold);
-        self
-    }
-
-    /// Add extra `VmFlags` to this spec.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "builder for FileOps::mmap VMA flag overrides")
-    )]
-    pub fn with_flags(mut self, flags: crate::mm::vma::VmFlags) -> Self {
-        self.vm_flags |= flags;
         self
     }
 }
@@ -2084,12 +2068,5 @@ mod tests {
         assert!(!cleared.contains(RwFlags::APPEND));
         assert!(!cleared.contains(RwFlags::NOAPPEND));
         assert!(cleared.contains(RwFlags::DIRECT));
-    }
-
-    #[test]
-    fn mmap_spec_flags_and_defaults() {
-        let spec = MmapSpec::page_cache().with_flags(crate::mm::vma::VmFlags::DONTCOPY);
-        assert!(spec.vm_flags.contains(crate::mm::vma::VmFlags::DONTCOPY));
-        assert!(spec.hold.is_none());
     }
 }

@@ -259,7 +259,6 @@ fn mmap_prepare_backing(
             offset: pgoff * PAGE_SIZE,
             len: length,
             shared: is_shared,
-            prot,
         };
         Some(f.f_op.mmap(f, &req)?)
     } else {
