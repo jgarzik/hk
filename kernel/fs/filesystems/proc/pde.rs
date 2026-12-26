@@ -13,7 +13,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use spin::Once;
 
@@ -116,7 +116,6 @@ pub struct ProcDirEntry {
     pub ino: u64,
     pub mode: InodeMode,
     pub is_root: bool,
-    removed: AtomicBool,
     pub kind: PdeKind,
 }
 
@@ -131,14 +130,8 @@ impl ProcDirEntry {
             ino,
             mode,
             is_root,
-            removed: AtomicBool::new(false),
             kind,
         })
-    }
-
-    /// True once removed via [`proc_remove`].
-    pub fn is_removed(&self) -> bool {
-        self.removed.load(Ordering::Acquire)
     }
 
     /// Directory entry file type for `readdir`.
@@ -226,23 +219,8 @@ pub fn proc_create_single(
     mode: u16,
     show: fn(&mut SeqBuf) -> Result<(), KernelError>,
 ) -> Result<Arc<ProcDirEntry>, KernelError> {
-    proc_create_single_in(None, name, mode, show)
-}
-
-/// Register a single-shot `/proc` file under `parent` (`None` = `/proc` root).
-pub fn proc_create_single_in(
-    parent: Option<&Arc<ProcDirEntry>>,
-    name: &str,
-    mode: u16,
-    show: fn(&mut SeqBuf) -> Result<(), KernelError>,
-) -> Result<Arc<ProcDirEntry>, KernelError> {
     let mode = if mode == 0 { 0o444 } else { mode };
-    register_pde(
-        parent,
-        name,
-        InodeMode::regular(mode),
-        PdeKind::Single(show),
-    )
+    register_pde(None, name, InodeMode::regular(mode), PdeKind::Single(show))
 }
 
 /// Register a single-shot `/proc` file backed by a `fn() -> Vec<u8>` generator
@@ -269,18 +247,8 @@ pub fn proc_create_seq(
     mode: u16,
     ops: &'static dyn SeqOps,
 ) -> Result<Arc<ProcDirEntry>, KernelError> {
-    proc_create_seq_in(None, name, mode, ops)
-}
-
-/// Register a record-oriented `/proc` sequence file under `parent` (`None` = `/proc` root).
-pub fn proc_create_seq_in(
-    parent: Option<&Arc<ProcDirEntry>>,
-    name: &str,
-    mode: u16,
-    ops: &'static dyn SeqOps,
-) -> Result<Arc<ProcDirEntry>, KernelError> {
     let mode = if mode == 0 { 0o444 } else { mode };
-    register_pde(parent, name, InodeMode::regular(mode), PdeKind::Seq(ops))
+    register_pde(None, name, InodeMode::regular(mode), PdeKind::Seq(ops))
 }
 
 /// Register a custom `/proc/<name>` file backed by [`ProcFileOps`]
@@ -290,18 +258,8 @@ pub fn proc_create_file(
     mode: u16,
     ops: &'static dyn ProcFileOps,
 ) -> Result<Arc<ProcDirEntry>, KernelError> {
-    proc_create_file_in(None, name, mode, ops)
-}
-
-/// Register a custom `/proc` file under `parent` (`None` = `/proc` root).
-pub fn proc_create_file_in(
-    parent: Option<&Arc<ProcDirEntry>>,
-    name: &str,
-    mode: u16,
-    ops: &'static dyn ProcFileOps,
-) -> Result<Arc<ProcDirEntry>, KernelError> {
     let mode = if mode == 0 { 0o444 } else { mode };
-    register_pde(parent, name, InodeMode::regular(mode), PdeKind::File(ops))
+    register_pde(None, name, InodeMode::regular(mode), PdeKind::File(ops))
 }
 
 /// Register a `/proc` subdirectory under `parent` (`None` = `/proc` root)
@@ -339,16 +297,7 @@ pub(super) fn proc_mkdir_or_get(
 /// Register a fixed `/proc/<name>` symlink pointing to `target`
 /// (Linux `proc_symlink`).
 pub fn proc_symlink(name: &str, target: &'static [u8]) -> Result<Arc<ProcDirEntry>, KernelError> {
-    proc_symlink_in(None, name, target)
-}
-
-/// Register a fixed `/proc` symlink under `parent` (`None` = `/proc` root).
-pub fn proc_symlink_in(
-    parent: Option<&Arc<ProcDirEntry>>,
-    name: &str,
-    target: &'static [u8],
-) -> Result<Arc<ProcDirEntry>, KernelError> {
-    register_pde(parent, name, InodeMode::symlink(), PdeKind::Symlink(target))
+    register_pde(None, name, InodeMode::symlink(), PdeKind::Symlink(target))
 }
 
 /// Register a global `/proc/sys/...` sysctl file under `parent`.
@@ -375,18 +324,6 @@ pub(super) fn proc_create_sysctl_net_root(
         InodeMode::directory(0o555),
         PdeKind::SysctlNetRoot,
     )
-}
-
-/// Unregister `name` from `parent` (`None` = `/proc` root), marking the PDE
-/// removed so any cached dentries fail revalidation.
-#[cfg_attr(not(test), expect(dead_code, reason = "public procfs removal API"))]
-pub fn proc_remove(parent: Option<&Arc<ProcDirEntry>>, name: &str) -> Option<Arc<ProcDirEntry>> {
-    let PdeKind::Dir { children } = &parent_or_root(parent).kind else {
-        return None;
-    };
-    let removed = children.write().remove(name)?;
-    removed.removed.store(true, Ordering::Release);
-    Some(removed)
 }
 
 // PDE VFS Instantiation and Operations

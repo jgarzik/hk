@@ -1362,12 +1362,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C2 hygiene
 
-- **fs: procfs API kept alive by lint expectations** (C2).
-  `fs/filesystems/proc/`: `proc_remove` has test callers only; the
-  `*_in` registration variants are called by their root wrappers only;
-  `mod.rs` re-exports them and the PidEntry table items under
-  `expect(unused_imports)` with no outside user. Drop the re-exports,
-  inline the variants, delete `proc_remove`.
 - **fs: test-only and never-read items in production files** (C2). Tests
   only: `Inode::set_append`, `MmapSpec::with_flags`,
   `iterate_supers_type`, `IocDir::is_read`/`is_write`, `IoctlCmd::io`,
