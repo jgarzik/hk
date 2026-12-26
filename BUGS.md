@@ -1723,13 +1723,6 @@ layout (file splits and moves), C6 redesign.
   call tty_buffer_flush_work first, so a write then a non-blocking read
   on a pty pair always sees the data. Flush in `read`, no lock held,
   before the checks; give poll a sleepable flush step.
-- **block: a GPT is rejected when the protective MBR's size differs from
-  the disk's** (C1). `pmbr_valid` (`block/part/efi.rs`) wants the 0xEE
-  record's size to be 0xFFFFFFFF or the disk size less one, and
-  `msdos_partition` (`block/part/msdos.rs`) declines 0xEE tables, so an
-  image copied to or grown on a larger disk shows no partitions. Linux
-  is_pmbr_valid only logs the mismatch. Accept any size; update the unit
-  test.
 - **keys: add_key never updates or replaces an existing key** (C1).
   `sys_add_key` (`keys/syscall.rs`) always allocates a key and links it;
   `Key::keyring_add` (`keys/key.rs`) dedups by serial only, so a
