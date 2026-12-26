@@ -905,8 +905,12 @@ impl UdpSock {
                     self.local_error4(e, daddr, dport, now.err_mtu(mtu));
                     return Err(e);
                 }
-                if c.data.try_reserve(data.len()).is_err() {
-                    self.sk.net.mib.out_discard();
+                if crate::util::kmem::try_reserve(&mut c.data, data.len()).is_err() {
+                    // Linux __ip_append_data's count, then udp_sendmsg's
+                    // of the ENOBUFS it returns
+                    let mib = &self.sk.net.mib;
+                    mib.out_discard();
+                    mib.udp.inc(UDP_MIB_SNDBUFERRORS);
                     self.flush(g);
                     return Err(KernelError::NoBufferSpace);
                 }
@@ -926,7 +930,12 @@ impl UdpSock {
                     self.local_error6(e, daddr, dport, mtu);
                     return Err(e);
                 }
-                if c.data.try_reserve(data.len()).is_err() {
+                if crate::util::kmem::try_reserve(&mut c.data, data.len()).is_err() {
+                    // Linux __ip6_append_data's count, then
+                    // udpv6_sendmsg's of the ENOBUFS it returns
+                    let mib = &self.sk.net.mib;
+                    mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
+                    mib.udp6.inc(UDP_MIB_SNDBUFERRORS);
                     self.flush(g);
                     return Err(KernelError::NoBufferSpace);
                 }
@@ -3397,5 +3406,62 @@ mod tests {
 
         tx.release();
         rx.release();
+    }
+
+    /// A corked datagram that cannot grow is ENOBUFS, an output discard
+    /// and a send buffer error of the socket's family (Linux
+    /// ip_append_data and ip6_append_data, udp_sendmsg and
+    /// udpv6_sendmsg)
+    #[test]
+    fn a_cork_that_cannot_grow_is_counted() {
+        use crate::mm::alloc::fault_inject::{fail_nth, set_fail_nth};
+        let _lo_guard = dev::test_backlog_lock();
+        let net = net_with_lo();
+        for v6 in [false, true] {
+            let (fam, to) = if v6 {
+                (Family::Inet6, encode_sin6(Ipv6Addr::LOOPBACK, 9, 0, 0))
+            } else {
+                let lo = Ipv4Addr::new(127, 0, 0, 1);
+                (Family::Inet, af_inet::sin_bytes(lo, 9))
+            };
+            let s = create_in(net.clone(), fam).unwrap();
+            let send = |d: &[u8], f: i32| send_to_with(&s, d, Some(to.clone()), Vec::new(), f);
+            let counts = || {
+                let m = &net.mib;
+                let (ip, udp) = if v6 {
+                    (&m.ip6, &m.udp6)
+                } else {
+                    (&m.ip, &m.udp)
+                };
+                (
+                    ip.fold(IPSTATS_MIB_OUTDISCARDS),
+                    udp.fold(UDP_MIB_SNDBUFERRORS),
+                )
+            };
+            // Each allocation of the second send fails in turn, until
+            // the one that grows the cork
+            let mut seen = false;
+            for nth in 1..32 {
+                assert_eq!(send(b"abc", MSG_MORE), Ok(3));
+                let (discards, errors) = counts();
+                set_fail_nth(nth);
+                let r = send(b"def", MSG_MORE);
+                let left = fail_nth();
+                set_fail_nth(0);
+                if r == Err(KernelError::NoBufferSpace) {
+                    assert_eq!(counts(), (discards + 1, errors + 1));
+                    seen = true;
+                    break;
+                }
+                // What is corked goes, for the next round
+                let _ = send(b"", 0);
+                if left != 0 {
+                    break;
+                }
+            }
+            assert!(seen, "no allocation grows the cork");
+            dev::netif_rx_flush_local();
+            s.release();
+        }
     }
 }

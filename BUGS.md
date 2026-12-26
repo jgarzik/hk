@@ -1576,11 +1576,6 @@ layout (file splits and moves), C6 redesign.
   takes `valid_until()` of an advertised address with an infinite
   valid lifetime as an expiry, so the route is RTF_EXPIRES for good.
   Keep the route as it is for such an address.
-- **net: udp: a corked IPv6 datagram that cannot grow is not counted**
-  (C1). `UdpSock::append` (`net/udp/mod.rs`) returns ENOBUFS for
-  `Cork::V6` without IPSTATS_MIB_OUTDISCARDS (Linux ip6_append_data)
-  or UDP_MIB_SNDBUFERRORS (udpv6_sendmsg), and both corks reserve
-  outside `kalloc::may_fail`.
 - **net: ipv6: `skip_exthdr` passes the end of a cut packet** (C1).
   `ipv6::skip_exthdr` (`net/inet6/ipv6.rs`) adds an extension header's
   length without looking whether the packet holds it, and can return a

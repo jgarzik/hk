@@ -450,7 +450,7 @@ impl RawSock {
             af_inet::ip_local_error(&self.sk, inet, e, daddr, dport, mtu);
             return Err(e);
         }
-        if c.data.try_reserve(data.len()).is_err() {
+        if crate::util::kmem::try_reserve(&mut c.data, data.len()).is_err() {
             self.sk.net.mib.out_discard();
             *g = None;
             return Err(KernelError::NoBufferSpace);
