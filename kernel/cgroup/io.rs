@@ -213,58 +213,51 @@ fn io_max_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
     }
 }
 
-/// Write io.max
-/// Format: "MAJ:MIN rbps=N wbps=N riops=N wiops=N"
+/// Write io.max (Linux `blkg_conf_open_bdev` + `tg_set_limit`):
+/// one device per write, `"MAJ:MIN rbps=N wbps=N riops=N wiops=N"`.
 fn io_max_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelError> {
-    if let Some(state) = css.private_as::<IoState>() {
-        let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
+    let state = css.private_as::<IoState>().ok_or(KernelError::Io)?;
+    let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
+    let (dev, set) = parse_io_max(s)?;
+    state.set_limits(dev, set)
+}
 
-        for line in s.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
+/// Parse one `io.max` write as Linux `blkg_conf_open_bdev` + `tg_set_limit`
+fn parse_io_max(s: &str) -> Result<(DevId, IoMaxSet), KernelError> {
+    let trimmed = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (major, minor, body) = parse_dev(trimmed)?;
+    // Numbers a dev_t has no room for name no disk (Linux
+    // blkg_conf_open_bdev: ENODEV)
+    let dev = u16::try_from(major)
+        .ok()
+        .and_then(|major| DevId::try_new(major, minor))
+        .ok_or(KernelError::NoDevice)?;
 
-            let (major, minor, body) = parse_dev(line)?;
-            // Numbers a dev_t has no room for name no disk (Linux
-            // blkg_conf_open_bdev: ENODEV)
-            let dev = u16::try_from(major)
-                .ok()
-                .and_then(|major| DevId::try_new(major, minor))
-                .ok_or(KernelError::NoDevice)?;
-            let parts = body.split_whitespace();
-
-            let mut set = IoMaxSet::default();
-            for param in parts {
-                if let Some(val) = param.strip_prefix("rbps=") {
-                    set.rbps = Some(parse_io_value(val)?);
-                } else if let Some(val) = param.strip_prefix("wbps=") {
-                    set.wbps = Some(parse_io_value(val)?);
-                } else if let Some(val) = param.strip_prefix("riops=") {
-                    set.riops = Some(parse_io_value(val)?);
-                } else if let Some(val) = param.strip_prefix("wiops=") {
-                    set.wiops = Some(parse_io_value(val)?);
-                }
-            }
-
-            state.set_limits(dev, set)?;
+    let mut set = IoMaxSet::default();
+    for param in body.split_ascii_whitespace() {
+        let (key, val_str) = param.split_once('=').ok_or(KernelError::InvalidArgument)?;
+        let val = parse_io_value(val_str)?;
+        match key {
+            "rbps" => set.rbps = Some(val),
+            "wbps" => set.wbps = Some(val),
+            "riops" => set.riops = Some(val.min(u64::from(u32::MAX))),
+            "wiops" => set.wiops = Some(val.min(u64::from(u32::MAX))),
+            _ => return Err(KernelError::InvalidArgument),
         }
-
-        Ok(())
-    } else {
-        Err(KernelError::Io)
     }
+
+    Ok((dev, set))
 }
 
 /// The device of an io.max line and what follows it (Linux
 /// blkg_conf_open_bdev: sscanf("%u:%u"), each number narrowed to 32
-/// bits as "%u" stores it, then white space or the end)
+/// bits as "%u" stores it, followed by white space)
 fn parse_dev(line: &str) -> Result<(u32, u32, &str), KernelError> {
     let inval = KernelError::InvalidArgument;
     let (major, rest) = sscanf_uint(line.as_bytes(), 10).ok_or(inval)?;
     let rest = rest.strip_prefix(b":").ok_or(inval)?;
     let (minor, rest) = sscanf_uint(rest, 10).ok_or(inval)?;
-    if rest.first().is_some_and(|&c| !isspace(c)) {
+    if !rest.first().copied().is_some_and(isspace) {
         return Err(inval);
     }
     // The numbers and the colon are ASCII: the rest starts on a
@@ -272,10 +265,11 @@ fn parse_dev(line: &str) -> Result<(u32, u32, &str), KernelError> {
     Ok((major as u32, minor as u32, &line[line.len() - rest.len()..]))
 }
 
-/// An io.max limit: a number as Linux tg_set_limit's sscanf("%llu")
-/// reads it (it ends at its last digit), or "max"; 0 is unlimited
+/// An io.max limit: a non-zero number as Linux tg_set_limit's
+/// sscanf("%llu") reads it (0 is ERANGE), or "max" (returned as 0)
 fn parse_io_value(s: &str) -> Result<u64, KernelError> {
     match sscanf_uint(s.as_bytes(), 10) {
+        Some((0, _)) => Err(KernelError::Range),
         Some((v, _)) => Ok(v),
         None if s == "max" => Ok(0),
         None => Err(KernelError::InvalidArgument),
@@ -305,8 +299,9 @@ mod tests {
     #[test]
     fn numbers_as_sscanf() {
         let inval = KernelError::InvalidArgument;
+        let range = KernelError::Range;
         assert_eq!(parse_dev("8:16 rbps=1"), Ok((8, 16, " rbps=1")));
-        assert_eq!(parse_dev("8: 16"), Ok((8, 16, "")));
+        assert_eq!(parse_dev("8: 16\n"), Ok((8, 16, "\n")));
         assert_eq!(parse_dev("08:016\twbps=max"), Ok((8, 16, "\twbps=max")));
         for bad in [
             "8",
@@ -315,6 +310,7 @@ mod tests {
             "+8:0",
             "8:-1",
             "8 :0",
+            "8:0",
             "8:0rbps=1",
             "a:b",
             "",
@@ -324,10 +320,32 @@ mod tests {
         assert_eq!(parse_io_value("1048576"), Ok(1_048_576));
         assert_eq!(parse_io_value("max"), Ok(0));
         assert_eq!(parse_io_value("10k"), Ok(10));
-        assert_eq!(parse_io_value("0x10"), Ok(0));
+        assert_eq!(parse_io_value("0"), Err(range));
+        assert_eq!(parse_io_value("0x10"), Err(range));
         for bad in ["", "+10", "-1", "maxi"] {
             assert_eq!(parse_io_value(bad), Err(inval), "{bad:?}");
         }
+    }
+
+    /// Reject unknown keys, tokens without '=', 0 limits (ERANGE), and
+    /// multi-device writes as Linux tg_set_limit does
+    #[test]
+    fn io_max_rejects_bad_writes() {
+        let inval = Some(KernelError::InvalidArgument);
+        let range = Some(KernelError::Range);
+        assert_eq!(parse_io_max("8:0 foo=1").err(), inval);
+        assert_eq!(parse_io_max("8:0 bogus").err(), inval);
+        assert_eq!(parse_io_max("8:0 rbps=0").err(), range);
+        assert_eq!(parse_io_max("8:0 foo=0").err(), range);
+        assert_eq!(parse_io_max("8:0 rbps=1\n8:16 wbps=2\n").err(), inval);
+        assert_eq!(parse_io_max("").err(), inval);
+        assert_eq!(parse_io_max("   \n").err(), inval);
+        let (dev, s) = parse_io_max(" 8:16 rbps=100 riops=99999999999 wbps=max\n").unwrap();
+        assert_eq!(dev, DevId::new(8, 16));
+        assert_eq!(s.rbps, Some(100));
+        assert_eq!(s.wbps, Some(0));
+        assert_eq!(s.riops, Some(u64::from(u32::MAX)));
+        assert_eq!(s.wiops, None);
     }
 
     /// A device appears with its first limit, keeps values a later line

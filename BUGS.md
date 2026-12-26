@@ -1554,12 +1554,6 @@ layout (file splits and moves), C6 redesign.
   a cgroup file is a seq_file of any length (cgroup_seqfile_show).
   Apply the cut to sysfs attributes alone; test with a cgroup whose
   `cgroup.procs` passes a page.
-- **cgroup: `io.max` takes writes Linux refuses** (C1). `io_max_write`
-  (`cgroup/io.rs`) ignores a key it does not know and a word with no
-  `=`, takes a limit of 0 as "max", and reads every line of a write as
-  a device. Linux tg_set_limit (block/blk-throttle.c) reads one device
-  per write and fails EINVAL for an unknown key or a word with no `=`,
-  ERANGE for a limit of 0. Parse as tg_set_limit does.
 - **ns: `uid_map` and `gid_map` skip blank lines** (C1). `parse_id_map`
   (`ns/user.rs`) passes over an empty line. Linux map_write fails
   EINVAL for one (map_parse_u32 of nothing); only the newline that ends
