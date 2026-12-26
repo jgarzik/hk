@@ -1495,13 +1495,6 @@ layout (file splits and moves), C6 redesign.
   only. They keep `ModNetDevOps.mac`, `ModCharDev.name` and
   `EVDEV_NAMES` alive. Delete methods, impls and backing fields, or give
   `CharDevice::name` a consumer (/proc/devices).
-- **tree-wide: `doc/LOCKING.md` names missing symbols** (C2). The
-  timekeeper section shows `seq: AtomicU32` with
-  `write_begin`/`write_end` (code: `SeqCount`) and omits `inject_offset`
-  and `ntp_update`. Absent: `read_interruptible`, `write_interruptible`,
-  `lock_nested`, `write_nested`, `zap_group`, `set_action`,
-  `init_task_signal`, `net::sock_lock::SockLock`, `Page::slab_rcu_head`.
-  `doc/UNSAFE.md` lists flat `mm/*.rs` paths.
 - **tree-wide: pub items used only in their own file** (C2). The crate
   is a binary, so no lint flags a `pub` or `pub(crate)` item whose only
   users are in its file (`syslog_read`, `LogBuf` in `kmsg.rs`;
