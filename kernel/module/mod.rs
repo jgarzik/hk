@@ -169,10 +169,28 @@ pub(in crate::module) fn err_to_i32(r: Result<(), KernelError>) -> i32 {
 }
 
 /// Write a negative errno to `err_out` if non-null.
+///
+/// # Safety
+/// `err_out` is null or valid for a write of an `i32`.
 #[inline]
-pub(in crate::module) fn set_err(err_out: *mut i32, e: KernelError) {
+pub(in crate::module) unsafe fn set_err(err_out: *mut i32, e: KernelError) {
     if !err_out.is_null() {
-        // SAFETY: caller provided a valid writable `err_out`.
+        // SAFETY: non-null, so writable (the caller's contract)
         unsafe { *err_out = e.to_errno_neg() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn set_err_skips_null() {
+        let mut e = 0i32;
+        // SAFETY: a live `i32`, then null
+        unsafe {
+            set_err(&raw mut e, KernelError::NoDevice);
+            set_err(core::ptr::null_mut(), KernelError::NoDevice);
+        }
+        assert_eq!(e, -19);
     }
 }

@@ -498,7 +498,8 @@ pub unsafe extern "C" fn hk_netdev_register(
     err_out: *mut i32,
 ) -> *mut HkNetDev {
     if ops.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
@@ -508,14 +509,16 @@ pub unsafe extern "C" fn hk_netdev_register(
         drop_fn: ops_val.drop_ctx,
     };
     if mac.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
     let tmpl = match unsafe { str_from_raw(template, template_len) } {
         Ok(s) => s,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -526,7 +529,8 @@ pub unsafe extern "C" fn hk_netdev_register(
     let mod_ops = match try_arc(ModNetDevOps { ops: ops_val }) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -550,14 +554,16 @@ pub unsafe extern "C" fn hk_netdev_register(
             // while holding global RTNL.
             drop(rtnl);
             drop(dev);
-            set_err(err_out, errno_to_err(rc));
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, errno_to_err(rc)) };
             return core::ptr::null_mut();
         }
     }
     if let Err(e) = NetDevice::init_restart(&dev) {
         drop(rtnl);
         drop(dev);
-        set_err(err_out, e);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, e) };
         return core::ptr::null_mut();
     }
     let out = Arc::clone(&dev);
@@ -843,7 +849,8 @@ pub unsafe extern "C" fn hk_napi_create(
     }) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -856,7 +863,8 @@ pub unsafe extern "C" fn hk_napi_create(
     }) {
         Ok(b) => Box::into_raw(b).cast::<HkNapi>(),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }

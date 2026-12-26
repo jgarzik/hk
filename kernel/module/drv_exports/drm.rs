@@ -220,7 +220,8 @@ pub unsafe extern "C" fn hk_drm_register(
     err_out: *mut i32,
 ) -> *mut drv_abi::HkDrmDev {
     if ops.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // Wrap `ops` immediately in `ModScanout` so any early error automatically
@@ -231,14 +232,16 @@ pub unsafe extern "C" fn hk_drm_register(
     };
 
     if cfg.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller guarantees `cfg` is readable.
     let c = unsafe { *cfg };
 
     let Some(format) = pixel_format_from_abi(c.format) else {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     };
 
@@ -260,7 +263,8 @@ pub unsafe extern "C" fn hk_drm_register(
     let scanout_arc: Arc<dyn ScanoutOps> = match try_arc(scanout) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -268,7 +272,8 @@ pub unsafe extern "C" fn hk_drm_register(
     let reg = match register_drm_device(drm_cfg, scanout_arc) {
         Ok(r) => r,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -278,7 +283,8 @@ pub unsafe extern "C" fn hk_drm_register(
         Ok(h) => h,
         Err(e) => {
             // `reg` drops here and automatically unregisters `/dev/dri/cardN` & `fbcon`.
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };

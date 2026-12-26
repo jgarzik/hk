@@ -139,7 +139,8 @@ pub unsafe extern "C" fn hk_input_builder_new(
     let name_str = match unsafe { str_from_raw(name, name_len) } {
         Ok(s) => s,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -150,7 +151,8 @@ pub unsafe extern "C" fn hk_input_builder_new(
         match unsafe { str_from_raw(phys, phys_len) } {
             Ok(s) => s,
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
@@ -162,28 +164,32 @@ pub unsafe extern "C" fn hk_input_builder_new(
         match unsafe { str_from_raw(uniq, uniq_len) } {
             Ok(s) => s,
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
     };
     let mut name_owned = String::new();
     if name_owned.try_reserve(name_str.len()).is_err() {
-        set_err(err_out, KernelError::OutOfMemory);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::OutOfMemory) };
         return core::ptr::null_mut();
     }
     name_owned.push_str(name_str);
 
     let mut phys_owned = String::new();
     if phys_owned.try_reserve(phys_str.len()).is_err() {
-        set_err(err_out, KernelError::OutOfMemory);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::OutOfMemory) };
         return core::ptr::null_mut();
     }
     phys_owned.push_str(phys_str);
 
     let mut uniq_owned = String::new();
     if uniq_owned.try_reserve(uniq_str.len()).is_err() {
-        set_err(err_out, KernelError::OutOfMemory);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::OutOfMemory) };
         return core::ptr::null_mut();
     }
     uniq_owned.push_str(uniq_str);
@@ -213,7 +219,8 @@ pub unsafe extern "C" fn hk_input_builder_new(
     match try_box(builder) {
         Ok(b) => Box::into_raw(b).cast::<HkInputBuilder>(),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -394,7 +401,8 @@ pub unsafe extern "C" fn hk_input_register(
     err_out: *mut i32,
 ) -> *mut HkInputDev {
     if builder.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller transfers ownership of `builder`.
@@ -402,12 +410,14 @@ pub unsafe extern "C" fn hk_input_register(
     let (dev, handle) = match build_input_handle(boxed) {
         Ok(pair) => pair,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
     if let Err(e) = input_register_device(dev) {
-        set_err(err_out, e);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, e) };
         return core::ptr::null_mut();
     }
     Box::into_raw(handle).cast::<HkInputDev>()

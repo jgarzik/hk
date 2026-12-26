@@ -5,6 +5,7 @@
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ffi::CStr;
 use core::mem::{offset_of, size_of};
 
 use crate::arch::{CurrentArch, ModuleArchOps, ModulePlt};
@@ -717,11 +718,33 @@ fn apply_elf_relocations(
     Ok(())
 }
 
+/// The NUL-terminated string at address `addr`, if all of it, its NUL
+/// included, lies in `bytes`, which start at address `base`
+fn cstr_in(bytes: &[u8], base: u64, addr: u64) -> Option<&str> {
+    let off = usize::try_from(addr.checked_sub(base)?).ok()?;
+    let tail = bytes.get(off..)?;
+    let s = CStr::from_bytes_until_nul(tail).ok()?;
+    s.to_str().ok()
+}
+
+/// An exported symbol's name: a string inside one of the module's own
+/// regions. A `__ksymtab` entry is the module's word alone, so its
+/// name pointer is checked before anything reads through it.
+fn export_name<'a>(name: *const u8, regs: &[Option<&'a ModRegion>]) -> Option<&'a str> {
+    regs.iter().flatten().find_map(|r| {
+        // SAFETY: the module is still being formed: none of its code
+        // runs, and the loader writes nothing during this borrow
+        let bytes = unsafe { r.as_slice() };
+        cstr_in(bytes, r.base(), name.addr() as u64)
+    })
+}
+
 fn extract_module_exports(
     shdrs: &[Elf64Shdr],
     sec_region: &[RegionKind],
     sec_addr: &[u64],
     ksymtab_idx: Option<usize>,
+    regs: &[Option<&ModRegion>],
 ) -> Result<Vec<ExportedSym>, KernelError> {
     let mut exports = Vec::new();
     let Some(kidx) = ksymtab_idx else {
@@ -742,7 +765,10 @@ fn extract_module_exports(
         let ptr = core::ptr::with_exposed_provenance::<KernelSymbol>(kbase as usize + i * stride);
         // SAFETY: relocated `__ksymtab` entry inside allocated module memory.
         let ks = unsafe { core::ptr::read_unaligned(ptr) };
-        let sym_name = ks.name_str();
+        if ks.name.is_null() {
+            continue;
+        }
+        let sym_name = export_name(ks.name, regs).ok_or(KernelError::ExecFormat)?;
         if !sym_name.is_empty() {
             exports.push(ExportedSym {
                 name: sym_name.to_string(),
@@ -843,6 +869,7 @@ pub fn load_elf(
         &layout.sec_region,
         &sec_addr,
         parsed.ksymtab_idx,
+        &[text_reg.as_ref(), rodata_reg.as_ref(), data_reg.as_ref()],
     )?;
 
     if let Some(ref mut r) = rodata_reg {
@@ -869,6 +896,21 @@ pub fn load_elf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cstr_in_stays_inside_the_region() {
+        let bytes = b"ab\0cd\0ef";
+        assert_eq!(cstr_in(bytes, 0x1000, 0x1000), Some("ab"));
+        assert_eq!(cstr_in(bytes, 0x1000, 0x1003), Some("cd"));
+        assert_eq!(cstr_in(bytes, 0x1000, 0x1002), Some(""));
+        // no NUL before the region's end
+        assert_eq!(cstr_in(bytes, 0x1000, 0x1006), None);
+        // below, at the end and past it
+        assert_eq!(cstr_in(bytes, 0x1000, 0xfff), None);
+        assert_eq!(cstr_in(bytes, 0x1000, 0x1008), None);
+        assert_eq!(cstr_in(bytes, 0x1000, u64::MAX), None);
+        assert_eq!(cstr_in(b"\xff\0", 0, 0), None);
+    }
 
     #[test]
     fn modinfo_and_vermagic_parsing() {

@@ -151,7 +151,8 @@ pub unsafe extern "C" fn hk_sb_bread(sb: *const HkSb, block: u64, err_out: *mut 
     match buffer::sb_bread(unsafe { sb_ref(sb) }, block) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -168,7 +169,8 @@ pub unsafe extern "C" fn hk_sb_getblk(sb: *const HkSb, block: u64, err_out: *mut
     match buffer::sb_getblk(unsafe { sb_ref(sb) }, block) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -188,13 +190,15 @@ pub unsafe extern "C" fn hk_bdev_bread(
 ) -> *mut HkBh {
     // SAFETY: caller contract.
     let Some(bdev) = unsafe { sb_ref(sb) }.bdev() else {
-        set_err(err_out, KernelError::NoDevice);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::NoDevice) };
         return core::ptr::null_mut();
     };
     match buffer::bread(bdev, block, size as usize) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -214,13 +218,15 @@ pub unsafe extern "C" fn hk_bdev_getblk(
 ) -> *mut HkBh {
     // SAFETY: caller contract.
     let Some(bdev) = unsafe { sb_ref(sb) }.bdev() else {
-        set_err(err_out, KernelError::NoDevice);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::NoDevice) };
         return core::ptr::null_mut();
     };
     match buffer::bdev_getblk(bdev, block, size as usize) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -253,7 +259,8 @@ pub unsafe extern "C" fn hk_bdev_bread_raw(
     match buffer::bread(&bd, block, size as usize) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -276,7 +283,8 @@ pub unsafe extern "C" fn hk_bdev_getblk_raw(
     match buffer::bdev_getblk(&bd, block, size as usize) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }

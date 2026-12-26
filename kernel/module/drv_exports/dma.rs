@@ -185,7 +185,8 @@ pub unsafe extern "C" fn hk_request_irq(
     }) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -193,12 +194,14 @@ pub unsafe extern "C" fn hk_request_irq(
         Ok(reg) => match try_box(reg) {
             Ok(b) => Box::into_raw(b).cast::<HkIrqHandle>(),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 core::ptr::null_mut()
             }
         },
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }

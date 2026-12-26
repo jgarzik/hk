@@ -1204,6 +1204,12 @@ QEMU's xHCI hides all of them.
   (`module/drv_exports/dma.rs`) call the `unsafe` `hw::dma` functions on
   the driver's word. Declare them `unsafe fn`, as `hk_dma_map_single`
   is, at the next ABI revision.
+- `KernelSymbol` (`abi/module.rs`) has pub raw fields and a safe
+  `name_str` that runs `CStr::from_ptr` on `name` (`doc/UNSAFE.md`: a
+  safe fn that can cause UB). The loader no longer calls it on a
+  module's entries (`export_name`, `module/elf.rs`); `find_symbol`
+  (`module/loader.rs`) calls it on the kernel's own table. Make the
+  fields private or `name_str` `unsafe` at the next ABI revision.
 - `hk_ioport_inb` and `hk_ioport_outb` are declared `safe fn` in the
   module ABI (`abi/syms.rs`) and reach any port: the kernel's exports
   (`module/drv_exports/dma.rs`, `ioport_inb`/`ioport_outb` in
@@ -1707,14 +1713,6 @@ layout (file splits and moves), C6 redesign.
   on the key and on each keyring it descends into: a key without
   SEARCH for the caller is not possessed there, so its possessor
   permissions do not apply. Test the permission in the reach walk.
-- **module: loader helpers dereference raw pointers from safe fns**
-  (C1). `set_err` (`module/mod.rs`) is a safe fn that writes through its
-  `*mut i32`; `KernelSymbol` (`abi/module.rs`) has pub raw fields and a
-  safe `name_str` that runs `CStr::from_ptr` on `name` (`doc/UNSAFE.md`
-  rule 4), and `extract_module_exports` (`module/elf.rs`) calls it on
-  `__ksymtab` entries unchecked. Make `set_err` `unsafe`; make the
-  fields private or `name_str` `unsafe`. Bounding `name` to the module's
-  regions is hardening past Linux (verify_exported_symbols trusts it).
 - **module: ABI output buffers become `&mut` slices over uninitialized
   memory** (C1). `hk_copy_from_user` (`module/drv_exports/sync.rs`),
   `hk_get_random_bytes` (`module/drv_exports/mod.rs`),
