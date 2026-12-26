@@ -1048,7 +1048,7 @@ impl TcpSock {
                     }
                 }
                 TCP_QUICKACK => g.cb.set_quickack(val, out),
-                TCP_MAXSEG if val != 0 && !(88..=65535).contains(&val) => return bad(),
+                TCP_MAXSEG if val != 0 && !MAXSEG.contains(&val) => return bad(),
                 TCP_MAXSEG => g.cb.opts.user_mss = val as u32,
                 TCP_KEEPIDLE if !(1..=MAX_KEEPIDLE).contains(&val) => return bad(),
                 TCP_KEEPIDLE => {

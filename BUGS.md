@@ -1435,10 +1435,6 @@ layout (file splits and moves), C6 redesign.
   address that expires at once, or with NLM_F_REPLACE expires an
   existing one (`set_lifetime`). Linux inet6_rtm_newaddr returns EINVAL.
   Reject it before RTNL is taken.
-- **net: TCP_MAXSEG accepts values above MAX_TCP_WINDOW** (C1).
-  `set_tcp_opt` (`net/tcp/ops.rs`) takes 88 to 65535; Linux
-  tcp_sock_set_maxseg returns EINVAL above MAX_TCP_WINDOW (32767). Bound
-  it by a named constant.
 - **net: a negative msg_namelen is refused with a NULL msg_name** (C1).
   `MsgHdr::read` (`net/msg.rs`) tests `namelen < 0` before it zeroes the
   length of a NULL name; Linux __copy_msghdr zeroes first, so sendmsg

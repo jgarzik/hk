@@ -161,6 +161,10 @@ const TFO_SERVER_WO_SOCKOPT1: i32 = 0x400;
 const MAX_KEEPIDLE: i32 = 32767;
 const MAX_KEEPCNT: i32 = 127;
 const MAX_SYNCNT: i32 = 127;
+/// What TCP_MAXSEG takes besides 0: Linux TCP_MIN_MSS to
+/// MAX_TCP_WINDOW, the largest window that is not scaled
+/// (tcp_sock_set_maxseg)
+const MAXSEG: core::ops::RangeInclusive<i32> = 88..=32767;
 
 /// Work left for the owner's release (Linux sk_tsq_flags
 /// TCP_*_DEFERRED)
