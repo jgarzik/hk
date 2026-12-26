@@ -147,6 +147,11 @@ impl Work {
         }
     }
 
+    /// Unwrap the work payload without running or cancelling it.
+    pub(super) fn into_kind(self) -> WorkKind {
+        self.kind
+    }
+
     /// Its requests hold their task again: a chain that was parked
     /// behind an armed poll or timeout is queued
     pub(super) fn count_tctx(&self) {
@@ -483,7 +488,7 @@ impl IoWq {
                 gone.push_back(w);
             }
         }
-        let mut requeue = BoxList::new();
+        let mut requeue: BoxList<WorkAdapter> = BoxList::new();
         while let Some(mut w) = gone.pop_front() {
             found.ended += 1;
             match &mut w.kind {

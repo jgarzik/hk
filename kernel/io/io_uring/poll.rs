@@ -442,7 +442,7 @@ pub fn issue_poll_add(req: IoReq, flags: IssueFlags, held: Option<&mut Submit>) 
 /// poll's final completion instead of running immediately.
 pub(super) fn issue_poll_add_with_tail(
     req: IoReq,
-    _flags: IssueFlags,
+    flags: IssueFlags,
     _held: Option<&mut Submit>,
     tail_rev: &mut Vec<IoReq>,
 ) -> IssueResult {
@@ -598,7 +598,7 @@ pub(super) fn issue_poll_add_with_tail(
         drop(regs_guard);
         drop(dropped);
         if let Some(tail) = arm.tail.lock().take() {
-            tail.dispatch(false);
+            tail.restore(tail_rev, flags.contains(IssueFlags::WORKER));
         }
         return done(Err(e));
     }

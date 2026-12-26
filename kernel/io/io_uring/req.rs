@@ -120,6 +120,23 @@ impl ArmedTail {
             (*self.work).cancel();
         }
     }
+
+    /// Hand back the untouched tail into `tail_rev` when arming fails after
+    /// `prepare()`, restoring prior inflight accounting so `run_linked` posts
+    /// the head CQE before the tail is cancelled or (for `HARDLINK`) run.
+    pub(super) fn restore(self, tail_rev: &mut Vec<IoReq>, restore_tctx: bool) {
+        if let iowq::WorkKind::Chain(mut reqs) = (*self.work).into_kind() {
+            for req in &reqs {
+                if restore_tctx {
+                    req.count_tctx();
+                } else {
+                    req.uncount_ring();
+                }
+            }
+            reqs.reverse();
+            *tail_rev = reqs;
+        }
+    }
 }
 
 /// Whether a member of the chain `c` holds an io_uring file (Linux
@@ -459,6 +476,13 @@ impl IoReq {
     pub fn count_ring(&self) {
         if !self.counted_ring.swap(true, Ordering::AcqRel) {
             self.ring.inflight_get();
+        }
+    }
+
+    /// Release the `IoRing.inflight` count taken by [`Self::count_ring`].
+    pub fn uncount_ring(&self) {
+        if self.counted_ring.swap(false, Ordering::AcqRel) {
+            self.ring.inflight_put();
         }
     }
 

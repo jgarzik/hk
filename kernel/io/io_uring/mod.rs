@@ -2821,6 +2821,8 @@ mod tests {
             IssueResult::Done(e) if e == KernelError::Canceled.to_errno_neg()
         ));
         assert!(ring.polls.lock().is_empty());
+        assert_eq!(tail_poll.len(), 1);
+        assert!(ring.rings.test_pop_cqe().is_none());
 
         let tmo_req = IoReq::from_data_for_test(
             &ring,
@@ -2850,7 +2852,10 @@ mod tests {
             IssueResult::Done(e) if e == KernelError::Canceled.to_errno_neg()
         ));
         assert!(ring.cq.lock().timeouts.is_empty());
+        assert_eq!(tail_tmo.len(), 1);
+        assert!(ring.rings.test_pop_cqe().is_none());
 
+        drop((tail_poll, tail_tmo));
         if let Some(t) = crate::task::current::current().io_uring.get() {
             t.drain_iowq_for_test();
         }
@@ -2859,6 +2864,96 @@ mod tests {
             weak_ring.upgrade().is_none(),
             "IoRing must not leak via post-teardown armed poll/timeout tail"
         );
+    }
+
+    /// Post-teardown arming failure must restore the tail so the head CQE
+    /// posts before the tail and `IOSQE_IO_HARDLINK` tails still run.
+    #[test]
+    fn post_teardown_chain_posts_head_cqe_before_tail() {
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let ring = IoRing::new_for_test(8, 16);
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(InodeMode::fifo(0o600), flags::O_RDWR, &MOCK_POLL_FOPS, mock);
+        let canceled = KernelError::Canceled.to_errno_neg();
+
+        ring.teardown();
+
+        let cases = [
+            (
+                0xF101u64,
+                0xF102u64,
+                IOSQE_IO_LINK,
+                canceled,
+                IORING_OP_POLL_ADD,
+            ),
+            (
+                0xF103,
+                0xF104,
+                IOSQE_IO_HARDLINK,
+                0,
+                IORING_OP_POLL_ADD,
+            ),
+            (
+                0xF105,
+                0xF106,
+                IOSQE_IO_LINK,
+                canceled,
+                IORING_OP_TIMEOUT,
+            ),
+            (
+                0xF107,
+                0xF108,
+                IOSQE_IO_HARDLINK,
+                0,
+                IORING_OP_TIMEOUT,
+            ),
+        ];
+        for (h_ud, t_ud, h_flags, t_res, op) in cases {
+            let head = if op == IORING_OP_POLL_ADD {
+                IoReq::from_data_for_test(
+                    &ring,
+                    h_ud,
+                    IORING_OP_POLL_ADD,
+                    h_flags,
+                    Some(file.clone()),
+                    req::OpData::PollAdd {
+                        events: u32::from(POLLIN),
+                        multishot: false,
+                    },
+                )
+            } else {
+                IoReq::from_data_for_test(
+                    &ring,
+                    h_ud,
+                    IORING_OP_TIMEOUT,
+                    h_flags,
+                    None,
+                    req::OpData::Timeout(req::TimeoutPrep {
+                        clock: HrClock::Monotonic,
+                        deadline: u64::MAX / 2,
+                        count: 0,
+                        etime_success: false,
+                    }),
+                )
+            };
+            let tail =
+                IoReq::from_data_for_test(&ring, t_ud, IORING_OP_NOP, 0, None, req::OpData::Nop);
+            let mut reqs = crate::util::kmem::KVec::new();
+            reqs.try_push(head).unwrap();
+            reqs.try_push(tail).unwrap();
+            let mut sg = SubmitGuard::lock(&ring);
+            ring.chain_inline(&mut sg, reqs);
+            drop(sg);
+            let c1 = ring.rings.test_pop_cqe().expect("head CQE");
+            let c2 = ring.rings.test_pop_cqe().expect("tail CQE");
+            assert_eq!((c1.user_data, c1.res), (h_ud, canceled));
+            assert_eq!((c2.user_data, c2.res), (t_ud, t_res));
+        }
+        assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
     }
 
     /// A poller of the ring: at each CQE, whether the defer list still

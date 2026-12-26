@@ -287,7 +287,7 @@ pub fn issue_timeout(req: IoReq, flags: IssueFlags, held: Option<&mut Submit>) -
 /// onto the [`TimeoutArm`] and dispatched in thread context on expiry/count/cancel.
 pub(super) fn issue_timeout_with_tail(
     req: IoReq,
-    _flags: IssueFlags,
+    flags: IssueFlags,
     held: Option<&mut Submit>,
     tail_rev: &mut Vec<IoReq>,
 ) -> IssueResult {
@@ -364,7 +364,7 @@ pub(super) fn issue_timeout_with_tail(
     };
     if closed {
         if let Some(tail) = arm.tail.lock().take() {
-            tail.dispatch(false);
+            tail.restore(tail_rev, flags.contains(IssueFlags::WORKER));
         }
         return done(Err(KernelError::Canceled));
     }
