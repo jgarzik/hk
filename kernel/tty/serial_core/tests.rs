@@ -18,6 +18,8 @@ struct Fake {
 
 const TAKEN: u64 = 0x3f8;
 const ABSENT: u64 = 0x3e8;
+/// `Fake.at` of a port with no registers claimed
+const NO_PORT: u64 = u64::MAX;
 
 fn fake() -> Fake {
     Fake {
@@ -100,27 +102,24 @@ impl UartOps for Fake {
     fn tx_drain(&self) {}
     fn arm_poll(&self) {}
     fn startup(&self) -> Result<(), KernelError> {
-        if self.at.load(Ordering::Relaxed) == ABSENT {
+        if matches!(self.at.load(Ordering::Relaxed), ABSENT | NO_PORT) {
             return Err(KernelError::NoDevice);
         }
         Ok(())
     }
-    fn request_port(&self) -> Result<(), KernelError> {
-        let at = self.at.load(Ordering::Relaxed);
+    fn request_port(&self, at: u64) -> Result<(), KernelError> {
         let mut c = self.claimed.lock().unwrap();
         // Linux __request_region: outside the root or busy
         if at > 0xffff || at == TAKEN || c.contains(&at) {
             return Err(KernelError::Busy);
         }
         c.push(at);
+        self.at.store(at, Ordering::Relaxed);
         Ok(())
     }
     fn release_port(&self) {
-        let at = self.at.load(Ordering::Relaxed);
+        let at = self.at.swap(NO_PORT, Ordering::Relaxed);
         self.claimed.lock().unwrap().retain(|&x| x != at);
-    }
-    fn set_port(&self, iobase: u64, _type: i32) {
-        self.at.store(iobase, Ordering::Relaxed);
     }
 }
 
@@ -300,6 +299,36 @@ fn port_move() {
     p.down(&f, true, true);
     assert_eq!(p.activate(&f, &tty, false), Err(KernelError::NoDevice));
     assert_eq!(p.activate(&f, &tty, true), Ok(false));
+}
+
+/// A port whose registers are not claimed is not driven: a move to an
+/// unknown type releases the old ones and claims none (Linux
+/// uart_change_port), so the driver is left with no port, whatever
+/// address came with it; a move that cannot be claimed leaves it on
+/// the old one
+#[test]
+fn unclaimed_port_is_not_driven() {
+    let f = fake();
+    let p = port();
+    let tty = null_tty("t", 99);
+    let mut tp = TtyPort::new();
+    assert_eq!(p.activate(&f, &tty, true), Ok(true));
+    tp.initialized = true;
+    let home = p.get_info(&tp).unwrap();
+    let mut ss = home;
+    ss.port = TAKEN as u32;
+    assert_eq!(
+        p.set_info(&f, &tty, &mut tp, &ss, 1, true),
+        Err(KernelError::Busy)
+    );
+    assert_eq!(f.at.load(Ordering::Relaxed), 0x2f8);
+    let mut ss = home;
+    ss.type_ = PORT_UNKNOWN;
+    ss.port = 0xffff;
+    assert_eq!(p.set_info(&f, &tty, &mut tp, &ss, 1, true), Ok(()));
+    assert_eq!(p.port(), (0xffff, PORT_UNKNOWN));
+    assert!(f.claimed.lock().unwrap().is_empty());
+    assert_eq!(f.at.load(Ordering::Relaxed), NO_PORT);
 }
 
 /// TIOCSSERIAL's port_high is the iobase's high half (Linux

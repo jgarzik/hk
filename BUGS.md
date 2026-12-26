@@ -1635,18 +1635,6 @@ layout (file splits and moves), C6 redesign.
   adapter the raw projection `util::list::Adapter::link_ptr` has, have
   each unlink return the stored pointer, and queue the pointer the run
   queue's reference came from.
-- **x86: `TIOCSSERIAL` moves ttyS0 to a port nobody claimed** (C1).
-  `UartPort::change_port` (`tty/serial_core.rs`) stores the new base
-  in the driver (`SerialTty::set_port`, `arch/x86_64/serial.rs`)
-  before `request_port` has claimed it, and for `PORT_UNKNOWN` never
-  claims one; `console_write` and `write_byte_com1` then do I/O at
-  `port + offset` in `u16`, unchecked. With CAP_SYS_ADMIN, type
-  `PORT_UNKNOWN` and port 0xffff make the next printk overflow (a
-  panic inside the console path) or write other devices' ports. Linux
-  uart_set_info / uart_change_port: request the new resources, publish
-  them, release the old ones, and a port of type PORT_UNKNOWN has no
-  I/O. Hold the claimed `PortRange` in the driver, none for
-  `PORT_UNKNOWN`, and refuse a base whose registers do not fit.
 - **signal: a synchronous fault does not reset an SA_RESETHAND
   handler** (C1). `force_sig_fault` (`signal/deliver.rs`) sets up the
   handler's frame itself for an untraced task and leaves the action in

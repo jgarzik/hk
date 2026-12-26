@@ -249,20 +249,19 @@ pub trait UartOps: Sync {
     /// lock
     fn shutdown(&self) {}
 
-    /// Claim the port's registers (Linux uart_ops.request_port): EBUSY
-    /// if someone else has them
-    fn request_port(&self) -> Result<(), KernelError> {
+    /// Claim the port's registers at `iobase` and drive the port there
+    /// from now on (Linux uart_ops.request_port, which reads
+    /// uport->iobase): EBUSY if someone else has them or they are
+    /// outside the I/O space. A driver touches no register it has not
+    /// claimed: this is the only way it learns a new address.
+    fn request_port(&self, iobase: u64) -> Result<(), KernelError> {
+        let _ = iobase;
         Ok(())
     }
 
-    /// Give the port's registers back (Linux uart_ops.release_port)
+    /// Give the port's registers back (Linux uart_ops.release_port):
+    /// the driver has none, and touches none, until its next claim
     fn release_port(&self) {}
-
-    /// Drive the port at `iobase` as `type_` from now on (Linux sets
-    /// uport->iobase and uport->type in uart_set_info)
-    fn set_port(&self, iobase: u64, type_: i32) {
-        let _ = (iobase, type_);
-    }
 
     /// Read hardware modem status lines (Linux uart_ops.get_mctrl), under the
     /// port lock (`UartPort.xmit`)
@@ -958,42 +957,39 @@ impl UartPort {
     /// Move the port to `iobase` as `type_` (Linux uart_change_port):
     /// its registers released, the new ones claimed; if they are taken,
     /// the old settings come back with their registers (EBUSY; the
-    /// port's type unknown if those are gone too). Under the tty's
-    /// `port`, not `cfg`: claiming allocates
+    /// port's type unknown if those are gone too). The driver drives
+    /// only what a claim gave it: between the release and the claim,
+    /// and for good as a port of unknown type (which claims nothing,
+    /// whatever address came with it), it has no registers. Under the
+    /// tty's `port`, not `cfg`: claiming allocates
     fn change_port(&self, ops: &dyn UartOps, iobase: u64, type_: i32) -> Result<(), KernelError> {
-        let (old_iobase, old_type) = {
-            let c = self.cfg.lock();
-            (c.iobase, c.type_)
-        };
+        let (old_iobase, old_type) = self.port();
         if old_type != PORT_UNKNOWN {
             ops.release_port();
         }
-        self.set_port(ops, iobase, type_);
+        self.set_port(iobase, type_);
         if type_ == PORT_UNKNOWN {
             return Ok(());
         }
-        let Err(e) = ops.request_port() else {
+        let Err(e) = ops.request_port(iobase) else {
             return Ok(());
         };
-        self.set_port(ops, old_iobase, old_type);
+        self.set_port(old_iobase, old_type);
         if old_type == PORT_UNKNOWN {
             return Err(e);
         }
-        if ops.request_port().is_err() {
-            self.set_port(ops, old_iobase, PORT_UNKNOWN);
+        if ops.request_port(old_iobase).is_err() {
+            self.set_port(old_iobase, PORT_UNKNOWN);
         }
         Err(KernelError::Busy)
     }
 
-    /// Record the port's address and type, for TIOCGSERIAL and the
-    /// driver
-    fn set_port(&self, ops: &dyn UartOps, iobase: u64, type_: i32) {
-        {
-            let mut c = self.cfg.lock();
-            c.iobase = iobase;
-            c.type_ = type_;
-        }
-        ops.set_port(iobase, type_);
+    /// Record the port's address and type (Linux uport->iobase and
+    /// uport->type), as TIOCGSERIAL reports them
+    fn set_port(&self, iobase: u64, type_: i32) {
+        let mut c = self.cfg.lock();
+        c.iobase = iobase;
+        c.type_ = type_;
     }
 
     /// The port's I/O address and type
