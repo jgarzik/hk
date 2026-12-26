@@ -25,7 +25,8 @@ pub enum Item {
     Shmem,
 }
 
-const N: usize = 4;
+/// How many items there are: one past the last
+const N: usize = Item::Shmem as usize + 1;
 
 /// The folded counts (Linux vm_node_stat)
 static GLOBAL: [AtomicI64; N] = [const { AtomicI64::new(0) }; N];
@@ -80,7 +81,8 @@ pub enum Event {
     PgMajFault,
 }
 
-const NR_EVENTS: usize = 6;
+/// How many events there are: one past the last
+const NR_EVENTS: usize = Event::PgMajFault as usize + 1;
 
 crate::percpu! {
     /// Written by its CPU alone, interrupts off

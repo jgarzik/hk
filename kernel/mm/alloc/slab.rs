@@ -87,17 +87,22 @@ struct Lists {
     active: usize,
 }
 
-/// Cache flag: memory stays type-stable for a grace period (Linux
-/// SLAB_TYPESAFE_BY_RCU)
-const SLAB_TYPESAFE_BY_RCU: u32 = 1;
+bitflags::bitflags! {
+    /// Cache flags (Linux slab_flags_t)
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct SlabFlags: u32 {
+        /// Memory stays type-stable for a grace period (Linux
+        /// SLAB_TYPESAFE_BY_RCU)
+        const TYPESAFE_BY_RCU = 1 << 0;
+    }
+}
 
 /// A cache of equally sized objects (Linux struct kmem_cache)
 pub struct KmemCache {
     pub name: &'static str,
     /// Object stride (size rounded up to the alignment)
     size: usize,
-    /// SLAB_TYPESAFE_BY_RCU or 0
-    flags: u32,
+    flags: SlabFlags,
     /// Where a free object links the next (Linux kmem_cache->offset)
     freeptr: usize,
     /// Sets a fresh object up (Linux kmem_cache->ctor)
@@ -159,7 +164,7 @@ impl KmemCache {
         Self {
             name,
             size,
-            flags: 0,
+            flags: SlabFlags::empty(),
             freeptr: 0,
             ctor: None,
             obj,
@@ -202,7 +207,7 @@ impl KmemCache {
     ) -> Self {
         assert!(freeptr.is_multiple_of(8) && freeptr + 8 <= size);
         let mut c = Self::new(name, size, align, src, cpu);
-        c.flags = SLAB_TYPESAFE_BY_RCU;
+        c.flags = SlabFlags::TYPESAFE_BY_RCU;
         c.freeptr = freeptr;
         c.ctor = Some(ctor);
         c
@@ -398,7 +403,7 @@ impl KmemCache {
     /// free_slab): to the page allocator, a grace period later for a
     /// type-stable cache (no list_lock held)
     fn discard(&self, base: usize) {
-        if self.flags & SLAB_TYPESAFE_BY_RCU == 0 {
+        if !self.flags.contains(SlabFlags::TYPESAFE_BY_RCU) {
             self.release(base);
             return;
         }

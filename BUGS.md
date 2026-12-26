@@ -1346,12 +1346,11 @@ layout (file splits and moves), C6 redesign.
   `fs/seq_file.rs` module doc narrates a merge and a deleted file;
   `fs/chardev.rs` cites a nonexistent tty.txt; the `fs/mount/api.rs`
   module doc.
-- **mm: flag words are raw `u32`** (C2). `Gfp(pub u32)`
-  (`mm/alloc/page_alloc.rs`), the `AS_*` flags of `AddressSpace`
-  (`mm/cache/filemap.rs`) and `KmemCache.flags` (`mm/alloc/slab.rs`),
-  where STYLE asks for bitflags; `N` and `NR_EVENTS` in
-  `mm/alloc/vmstat.rs` are hand-counted beside their enums. Convert;
-  make the `Gfp` field private; derive the counts.
+- **mm: `Gfp` and the `AS_*` flags are raw `u32`** (C2). `Gfp(pub u32)`
+  (`mm/alloc/page_alloc.rs`; `util/kalloc.rs` reads and builds the raw
+  word) and the `AS_*` flags of `AddressSpace` (`mm/cache/filemap.rs`;
+  set by ramfs, tested by `/proc/<pid>/smaps`), where STYLE asks for
+  bitflags. Convert; make the `Gfp` field private.
 - **mm: doc comments attached to the wrong item** (C2). The doc of
   `dup_mm` sits on `vma_needs_copy` (`mm/mod.rs`), that of `sys_mmap` on
   `file_prot_ok` (`mm/vma/syscall.rs`), that of `slab_bytes` on
