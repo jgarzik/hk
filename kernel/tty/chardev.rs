@@ -204,7 +204,7 @@ pub fn tty_register_device(tty: &Arc<Tty>, parent: &Arc<Device>) -> Option<Arc<D
 struct TtyClassOps;
 
 impl crate::base::ClassOps for TtyClassOps {
-    fn devnode(&self, d: &Device) -> Option<DevNode> {
+    fn devnode(&self, d: &Arc<Device>) -> Option<DevNode> {
         tty_devnode(d)
     }
 }

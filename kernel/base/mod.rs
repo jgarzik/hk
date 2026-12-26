@@ -61,7 +61,7 @@ mod tests {
     }
 
     impl BusOps for TestBusOps {
-        fn matches(&self, _dev: &Device, _drv: &Driver) -> bool {
+        fn matches(&self, _dev: &Arc<Device>, _drv: &Arc<Driver>) -> bool {
             true
         }
     }

@@ -148,6 +148,13 @@ declared in `unsafe extern` blocks and only their addresses are used
   as one (the per-CPU current task: `AtomicPtr<Task>`).
 - Never cast `&T` to `*mut T` and write through the result. Mutation
   through a shared reference needs `UnsafeCell` (an atomic, a lock, a cell).
+- A handle that is turned back into an `Arc` (`Arc::from_raw`,
+  `Arc::increment_strong_count`: the module exports' borrows and gets)
+  is made from an `Arc` that is held, by `Arc::as_ptr` or
+  `Arc::into_raw`, never from a `&T`: a reference reaches the value,
+  not the counts beside it. A callback that hands out such a handle
+  takes `&Arc<T>` (`BusOps`, `ClassOps`), which also
+  shows that the value is in an `Arc`.
 
 ### 8. Device memory
 

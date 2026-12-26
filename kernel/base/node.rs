@@ -20,7 +20,7 @@ use crate::util::kalloc::box_nofail;
 struct NodeBusOps;
 
 impl BusOps for NodeBusOps {
-    fn matches(&self, _: &Device, _: &Driver) -> bool {
+    fn matches(&self, _: &Arc<Device>, _: &Arc<Driver>) -> bool {
         false
     }
 }

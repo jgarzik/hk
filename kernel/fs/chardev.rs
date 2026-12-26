@@ -464,7 +464,7 @@ impl CharDevice for RandomCharDevice {
 struct MemClassOps;
 
 impl ClassOps for MemClassOps {
-    fn devnode(&self, d: &Device) -> Option<DevNode> {
+    fn devnode(&self, d: &Arc<Device>) -> Option<DevNode> {
         mem_devnode(d)
     }
 }
@@ -498,7 +498,7 @@ fn mem_devnode(d: &Device) -> Option<DevNode> {
 struct MiscClassOps;
 
 impl ClassOps for MiscClassOps {
-    fn devnode(&self, d: &Device) -> Option<DevNode> {
+    fn devnode(&self, d: &Arc<Device>) -> Option<DevNode> {
         misc_devnode(d)
     }
 }

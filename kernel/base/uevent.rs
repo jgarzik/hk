@@ -5,6 +5,7 @@
 //! event (`kobject_synth_uevent`).
 
 use alloc::format;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
@@ -51,7 +52,7 @@ impl Action {
 
 /// Send `action` for `dev` with extra variables `ext` (Linux
 /// kobject_uevent_env); devices with neither bus nor class send none
-pub fn uevent_env(dev: &Device, action: Action, ext: &[Vec<u8>]) {
+pub fn uevent_env(dev: &Arc<Device>, action: Action, ext: &[Vec<u8>]) {
     let Some(subsystem) = dev.subsystem() else {
         return;
     };
@@ -106,7 +107,7 @@ fn send(
 }
 
 /// Linux kobject_uevent
-pub fn uevent(dev: &Device, action: Action) {
+pub fn uevent(dev: &Arc<Device>, action: Action) {
     uevent_env(dev, action, &[]);
 }
 
@@ -230,7 +231,7 @@ fn synth_parse(buf: &[u8]) -> Result<(Action, Vec<Vec<u8>>), KernelError> {
 
 /// Linux kobject_synth_uevent: "action[ UUID[ KEY=VALUE...]]", a
 /// trailing newline or NUL ignored; EINVAL if malformed
-pub fn synth_uevent(dev: &Device, buf: &[u8]) -> Result<(), KernelError> {
+pub fn synth_uevent(dev: &Arc<Device>, buf: &[u8]) -> Result<(), KernelError> {
     let (action, ext) = synth_parse(buf)?;
     uevent_env(dev, action, &ext);
     Ok(())

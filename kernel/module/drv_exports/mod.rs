@@ -66,11 +66,13 @@ pub(super) unsafe fn copy_str_out(src: &str, buf: *mut u8, cap: usize) -> usize 
 /// Borrow an `&Arc<Device>` from a `*const HkDevice` without altering its refcount.
 ///
 /// # Safety
-/// `dev` must point to a live `Device` owned by an `Arc<Device>`.
+/// `dev` is a handle the kernel made from an `Arc<Device>` that is still
+/// held (`Arc::as_ptr`, `Arc::into_raw`).
 pub(super) unsafe fn device_arc_borrow(
     dev: *const HkDevice,
 ) -> core::mem::ManuallyDrop<Arc<Device>> {
-    // SAFETY: `Device` is always allocated inside `Arc<Device>`.
+    // SAFETY: caller contract: the handle came from an `Arc<Device>`,
+    // whose count this borrow leaves alone.
     core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(dev.cast::<Device>()) })
 }
 

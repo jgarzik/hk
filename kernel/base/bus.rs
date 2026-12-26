@@ -43,10 +43,10 @@ pub fn system_dir() -> &'static Arc<KNode> {
 /// Bus-specific callbacks (Linux `bus_type->match`, `uevent`, `drv_groups`).
 pub trait BusOps: Send + Sync {
     /// Does `drv` handle `dev` (Linux `bus->match`)?
-    fn matches(&self, dev: &Device, drv: &Driver) -> bool;
+    fn matches(&self, dev: &Arc<Device>, drv: &Arc<Driver>) -> bool;
 
     /// Bus variables of a device's uevents (Linux `bus->uevent`).
-    fn uevent(&self, _dev: &Device, _env: &mut Vec<Vec<u8>>) {}
+    fn uevent(&self, _dev: &Arc<Device>, _env: &mut Vec<Vec<u8>>) {}
 
     /// Bus files of each driver directory (Linux `bus->drv_groups`).
     fn drv_attrs(&self, _drv: &Arc<Driver>, _dir: &Arc<KNode>) {}
@@ -219,12 +219,12 @@ impl BusType {
     }
 
     /// Match `dev` against `drv` using this bus's match policy.
-    pub fn matches(&self, dev: &Device, drv: &Driver) -> bool {
+    pub fn matches(&self, dev: &Arc<Device>, drv: &Arc<Driver>) -> bool {
         self.ops.matches(dev, drv)
     }
 
     /// Append bus-specific uevent variables for `dev`.
-    pub fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+    pub fn uevent(&self, dev: &Arc<Device>, env: &mut Vec<Vec<u8>>) {
         self.ops.uevent(dev, env);
     }
 

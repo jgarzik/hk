@@ -38,7 +38,7 @@ use crate::fs::filesystems::kernfs::sysfs;
 use crate::fs::filesystems::kernfs::{self, Attr, KNode, SysBuf};
 use crate::sync::Mutex;
 use crate::sync::{SpinRwLock, Spinlock};
-use crate::util::kalloc::{try_arc, try_arc_cyclic};
+use crate::util::kalloc::try_arc;
 
 static DEVICES: Once<Arc<KNode>> = Once::new();
 static DEV_CHAR: Once<Arc<KNode>> = Once::new();
@@ -100,7 +100,7 @@ struct Added {
 pub type DevData = Arc<dyn Any + Send + Sync>;
 
 /// Dynamic devnode callback for loadable `.ko` drivers.
-pub type DevnodeDynFn = Box<dyn Fn(&Device) -> Option<DevNode> + Send + Sync>;
+pub type DevnodeDynFn = Box<dyn Fn(&Arc<Device>) -> Option<DevNode> + Send + Sync>;
 
 /// Dynamic attribute creation callback for loadable `.ko` drivers.
 pub type AttrsDynFn = Box<dyn FnOnce(&Arc<Device>) -> Result<(), KernelError>>;
@@ -193,7 +193,6 @@ pub struct Device {
     pub(super) knode_bus: crate::util::klist::KlistNode,
     /// On `DEVICES_LIST` (Linux kobj.entry in devices_kset)
     kset_link: crate::util::list::Link,
-    me: Weak<Device>,
 }
 
 crate::klist_adapter!(pub DevBus, Device, knode_bus);
@@ -292,7 +291,7 @@ impl Device {
     }
 
     /// devtmpfs name and mode (Linux device_get_devnode)
-    pub fn devnode(&self) -> DevNode {
+    pub fn devnode(self: &Arc<Self>) -> DevNode {
         if let Some(f) = self.devnode_fn
             && let Some(n) = f(self)
         {
@@ -362,7 +361,7 @@ impl Device {
     }
 
     /// Environment of the device's uevents (Linux dev_uevent)
-    pub fn uevent_env(&self) -> Vec<Vec<u8>> {
+    pub fn uevent_env(self: &Arc<Self>) -> Vec<Vec<u8>> {
         let mut env = Vec::new();
         let mut kv = |args: core::fmt::Arguments<'_>| {
             let mut s = String::new();
@@ -426,7 +425,7 @@ impl Device {
 
     /// Linux device_add: each step it completes is recorded, so a
     /// failure undoes exactly those (Linux's error unwinding)
-    fn add(&self, attrs_dyn: Option<AttrsDynFn>) -> Result<(), KernelError> {
+    fn add(self: &Arc<Self>, attrs_dyn: Option<AttrsDynFn>) -> Result<(), KernelError> {
         let name = self.name();
         let ns = self.ns();
         let dir = {
@@ -438,8 +437,7 @@ impl Device {
         };
         self.kobj.call_once(|| dir.clone());
         self.added.lock().dir = true;
-        dir.create_file(b"uevent", 0o644, try_arc(UeventAttr(self.me.clone()))?)?;
-        let me = self.me.upgrade().expect("device alive");
+        dir.create_file(b"uevent", 0o644, try_arc(UeventAttr(Arc::downgrade(self)))?)?;
         if let Some(ref c) = self.class {
             let cdir = c.try_dir().ok_or(KernelError::NoDevice)?;
             dir.create_link(b"subsystem", &cdir)?;
@@ -466,21 +464,21 @@ impl Device {
             self.added.lock().devnode = true;
         }
         if let Some(f) = self.attrs {
-            f(&me)?;
+            f(self)?;
         }
         if let Some(f) = attrs_dyn {
-            f(&me)?;
+            f(self)?;
         }
         if let Some(ref b) = self.bus {
-            b.add_device(&me)?;
+            b.add_device(self)?;
             self.added.lock().bus = true;
         }
-        DEVICES_LIST.lock().push_back(me.clone());
+        DEVICES_LIST.lock().push_back(self.clone());
         self.added.lock().listed = true;
         super::uevent::uevent(self, super::uevent::Action::Add);
         self.added.lock().announced = true;
         if self.bus.as_deref().is_some_and(|b| b.autoprobe()) {
-            super::dd::device_attach(&me);
+            super::dd::device_attach(self);
         }
         Ok(())
     }
@@ -584,7 +582,7 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
         }
         h
     };
-    let d = try_arc_cyclic(|me| Device {
+    let d = try_arc(Device {
         name: SpinRwLock::new(Arc::from(info.name.as_str())),
         parent: info.parent.cloned(),
         depth,
@@ -609,7 +607,6 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
         bound: Spinlock::new(None),
         knode_bus: crate::util::klist::KlistNode::new(),
         kset_link: crate::util::list::Link::new(),
-        me: me.clone(),
     })?;
     if let Err(e) = d.add(attrs_dyn) {
         d.undo();

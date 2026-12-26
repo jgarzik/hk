@@ -59,7 +59,7 @@ pub fn part_name(disk: &str, partno: u16) -> String {
 struct BlockClassOps;
 
 impl ClassOps for BlockClassOps {
-    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+    fn uevent(&self, dev: &Arc<Device>, env: &mut Vec<Vec<u8>>) {
         block_uevent(dev, env);
     }
 }

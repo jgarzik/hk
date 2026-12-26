@@ -43,11 +43,11 @@ pub struct AmbaIds(pub &'static [AmbaId]);
 struct AmbaBusOps;
 
 impl BusOps for AmbaBusOps {
-    fn matches(&self, dev: &Device, drv: &Driver) -> bool {
+    fn matches(&self, dev: &Arc<Device>, drv: &Arc<Driver>) -> bool {
         amba_match(dev, drv)
     }
 
-    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+    fn uevent(&self, dev: &Arc<Device>, env: &mut Vec<Vec<u8>>) {
         amba_uevent(dev, env);
     }
 }

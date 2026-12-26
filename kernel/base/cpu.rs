@@ -18,7 +18,7 @@ use crate::util::kalloc::box_nofail;
 struct CpuBusOps;
 
 impl BusOps for CpuBusOps {
-    fn matches(&self, _: &Device, _: &Driver) -> bool {
+    fn matches(&self, _: &Arc<Device>, _: &Arc<Driver>) -> bool {
         false
     }
 }

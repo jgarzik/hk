@@ -179,7 +179,7 @@ pub trait RtcOps: Send + Sync {
 struct RtcClassOps;
 
 impl ClassOps for RtcClassOps {
-    fn devnode(&self, dev: &Device) -> Option<DevNode> {
+    fn devnode(&self, dev: &Arc<Device>) -> Option<DevNode> {
         rtc_devnode(dev)
     }
 }

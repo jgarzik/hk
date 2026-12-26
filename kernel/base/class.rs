@@ -25,12 +25,12 @@ pub fn classes_init() {
 /// Class-specific callbacks (Linux `class->devnode`, `class->dev_uevent`).
 pub trait ClassOps: Send + Sync {
     /// Device node name and mode (Linux `class->devnode`).
-    fn devnode(&self, _dev: &Device) -> Option<DevNode> {
+    fn devnode(&self, _dev: &Arc<Device>) -> Option<DevNode> {
         None
     }
 
     /// Class variables of a device's uevents (Linux `class->dev_uevent`).
-    fn uevent(&self, _dev: &Device, _env: &mut Vec<Vec<u8>>) {}
+    fn uevent(&self, _dev: &Arc<Device>, _env: &mut Vec<Vec<u8>>) {}
 }
 
 /// Default no-op [`ClassOps`] for classes without custom `devnode` or `uevent`.
@@ -122,12 +122,12 @@ impl Class {
     }
 
     /// Compute the devtmpfs node name and mode for `dev` (Linux `class->devnode`).
-    pub fn devnode(&self, dev: &Device) -> Option<DevNode> {
+    pub fn devnode(&self, dev: &Arc<Device>) -> Option<DevNode> {
         self.ops.devnode(dev)
     }
 
     /// Append class-specific uevent variables for `dev`.
-    pub fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+    pub fn uevent(&self, dev: &Arc<Device>, env: &mut Vec<Vec<u8>>) {
         self.ops.uevent(dev, env);
     }
 }

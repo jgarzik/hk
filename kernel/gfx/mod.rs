@@ -321,7 +321,7 @@ fn drm_devnode(d: &Device) -> Option<DevNode> {
 struct DrmClassOps;
 
 impl ClassOps for DrmClassOps {
-    fn devnode(&self, d: &Device) -> Option<DevNode> {
+    fn devnode(&self, d: &Arc<Device>) -> Option<DevNode> {
         drm_devnode(d)
     }
 }

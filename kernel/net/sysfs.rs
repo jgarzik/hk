@@ -35,7 +35,7 @@ use crate::util::kalloc::box_nofail;
 struct NetClassOps;
 
 impl ClassOps for NetClassOps {
-    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+    fn uevent(&self, dev: &Arc<Device>, env: &mut Vec<Vec<u8>>) {
         net_uevent(dev, env);
     }
 }

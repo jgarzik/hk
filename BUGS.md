@@ -1531,16 +1531,12 @@ layout (file splits and moves), C6 redesign.
   SEARCH for the caller is not possessed there, so its possessor
   permissions do not apply. Test the permission in the reach walk.
 - **module: handles made from `&T` are turned back into `Arc`** (C1).
-  `ModBusOps::matches` and `uevent`, `call_devnode`
-  (`module/drv_exports/dev.rs`) and `ModNetDevOps::open`
-  (`module/drv_exports/net.rs`) hand modules `ptr::from_ref` of a
-  `&Device`, `&Driver` or `&NetDevice`; `hk_device_get`,
-  `device_arc_borrow`, `driver_arc_borrow` and `hk_netif_receive_skb`
-  then run `Arc::increment_strong_count` or `Arc::from_raw` on such a
-  handle (`tramp_matches`, `modules/hk_mod/dev.rs`), reaching the counts
-  outside the reference's provenance (`doc/UNSAFE.md` rule 7). Linux:
-  ArcBorrow. Give the `BusOps`, `ClassOps` and `NetDeviceOps` methods
-  `&Arc<T>` and pass `Arc::as_ptr`, as `probe` does.
+  `ModNetDevOps::open` and `stop` (`module/drv_exports/net.rs`) hand
+  modules `ptr::from_ref` of a `&NetDevice`; `hk_netif_receive_skb` and
+  `hk_netdev_downgrade` then run `Arc::from_raw` on such a handle,
+  reaching the counts outside the reference's provenance
+  (`doc/UNSAFE.md` rule 7). Give the `NetDeviceOps` methods `&Arc<T>`
+  and pass `Arc::as_ptr`, as the driver core's callbacks do.
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).

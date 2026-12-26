@@ -986,11 +986,11 @@ fn input_class_uevent(d: &Device, env: &mut Vec<Vec<u8>>) {
 struct InputClassOps;
 
 impl crate::base::ClassOps for InputClassOps {
-    fn devnode(&self, dev: &Device) -> Option<DevNode> {
+    fn devnode(&self, dev: &Arc<Device>) -> Option<DevNode> {
         input_devnode(dev)
     }
 
-    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+    fn uevent(&self, dev: &Arc<Device>, env: &mut Vec<Vec<u8>>) {
         input_class_uevent(dev, env);
     }
 }
