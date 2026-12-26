@@ -23,7 +23,7 @@ use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ipc::util::{
     IPC_PERM_READ, IPC_PERM_WRITE, IpcObject, IpcOps, KernIpcPerm, StatKind, ipc_checkperm, ipcget,
@@ -193,10 +193,19 @@ impl IpcObject for ShmidKernel {
 /// it (munmap, shmdt, exit, exec); the last drop of a removed segment
 /// destroys it. Takes the segment's perm lock (a leaf; safe under the mm
 /// lock).
+///
+/// shmat makes it in two steps, as Linux: counted first (do_shmat's
+/// own shm_nattch++), so that the segment stays while the VMA is made,
+/// and [`Self::open`] once it is (shm_mmap: __shm_open). One that is
+/// dropped in between (no memory for the VMA) only gives its count
+/// back (do_shmat's out_nattch): no attach or detach time, no last pid.
 pub struct ShmAttach {
     seg: Arc<ShmidKernel>,
     /// Attached SHM_RDONLY: never writable (Linux: no VM_MAYWRITE)
     rdonly: bool,
+    /// `open` ran. Set once, by shmat with the mm lock held for writing
+    /// and the VMA not yet in the map; read by the drop alone.
+    open: AtomicBool,
 }
 
 impl ShmAttach {
@@ -204,13 +213,11 @@ impl ShmAttach {
         &self.seg
     }
 
-    /// A new attachment, unless the segment was destroyed meanwhile
-    /// (its last detach after IPC_RMID raced the lookup): EINVAL like a
-    /// removed id. A removed segment still attached (SHM_DEST) may be
-    /// attached again, as Linux.
+    /// A new attachment, counted and not yet open, unless the segment
+    /// was destroyed meanwhile (its last detach after IPC_RMID raced
+    /// the lookup): EINVAL like a removed id. A removed segment still
+    /// attached (SHM_DEST) may be attached again, as Linux.
     fn attach_live(seg: Arc<ShmidKernel>, rdonly: bool) -> Option<Self> {
-        let now = current_time_secs();
-        let pid = current_pid() as i32;
         {
             let mut st = seg.state.lock();
             let _l = seg.perm().lock.lock();
@@ -218,10 +225,24 @@ impl ShmAttach {
                 return None;
             }
             st.nattch += 1;
+        }
+        Some(Self {
+            seg,
+            rdonly,
+            open: AtomicBool::new(false),
+        })
+    }
+
+    /// Its VMA is made: attach time and last pid (Linux __shm_open)
+    fn open(&self) {
+        let now = current_time_secs();
+        let pid = current_pid() as i32;
+        {
+            let mut st = self.seg.state.lock();
             st.atim = now;
             st.lpid = pid;
         }
-        Some(Self { seg, rdonly })
+        self.open.store(true, Ordering::Release);
     }
 
     /// Attached read-only (SHM_RDONLY)
@@ -250,6 +271,7 @@ impl Clone for ShmAttach {
         Self {
             seg: self.seg.clone(),
             rdonly: self.rdonly,
+            open: AtomicBool::new(true),
         }
     }
 }
@@ -257,16 +279,20 @@ impl Clone for ShmAttach {
 impl Drop for ShmAttach {
     /// Linux shm_close: detach time, last pid; the last detach of a
     /// removed (SHM_DEST) segment marks it deleted, then takes it out of
-    /// its table and destroys it
+    /// its table and destroys it. One never opened was no attach: only
+    /// the count (Linux do_shmat: out_nattch).
     fn drop(&mut self) {
+        let open = *self.open.get_mut();
         let shp = self.shm();
         let now = current_time_secs();
         let pid = current_pid() as i32;
         let last = {
             let mut st = shp.state.lock();
             let p = shp.perm().lock.lock();
-            st.dtim = now;
-            st.lpid = pid;
+            if open {
+                st.dtim = now;
+                st.lpid = pid;
+            }
             st.nattch -= 1;
             let last = st.nattch == 0 && p.mode & SHM_DEST != 0;
             if last {
@@ -432,7 +458,12 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     };
     // A mapping of the segment's file (Linux shm_mmap)
     let vma = Vma::new_file(addr, addr + size, prot, VmFlags::SHARED, file, 0).with_shm(attach);
-    mm_guard.insert_vma(vma)?;
+    let vma = mm_guard.insert_prepare(vma)?;
+    // Made: the attach proper (Linux shm_mmap, once do_mmap has the VMA)
+    if let Some(a) = vma.shm() {
+        a.open();
+    }
+    mm_guard.insert_commit(vma);
     mm_guard.add_total_vm(size / PAGE_SIZE as u64);
     drop(mm_guard);
     drop(replaced);

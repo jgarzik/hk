@@ -26,6 +26,10 @@
 //! - FAULT_INJECT_MUNMAP_SPLIT: munmap of the middle of a mapping
 //!   without memory for the VMAs of its two splits is ENOMEM (Linux
 //!   __split_vma) and unmaps nothing
+//! - FAULT_INJECT_SHMAT: a shmat that fails for memory leaves the
+//!   segment as it was: IPC_STAT shows no attach or detach time, no
+//!   last pid and no attachment (Linux do_shmat: only shm_mmap, with
+//!   the VMA made, stamps them)
 //! - FAULT_INJECT_CGROUP_MKDIR: after each failed mkdir of a cgroup the
 //!   name is still free (nothing half made)
 //! - FAULT_INJECT_KNOBS: the debugfs knobs (failslab/ignore-gfp-wait,
@@ -86,6 +90,7 @@ pub fn run_tests() {
     epoll_add(fd);
     aio_poll(fd);
     munmap_split(fd);
+    shmat(fd);
     cgroup_mkdir(fd);
     set(fd, 0);
     drop(reach);
@@ -450,6 +455,45 @@ fn munmap_split(fd: i32) {
     t.ok(b"ENOMEM failure points", enomem >= 2, enomem);
     // SAFETY: this test's mapping, used by nothing
     unsafe { hk_syscall::sys_munmap(base, 3 * PAGE) };
+    t.done();
+}
+
+/// shmat of a fresh segment with the 1st, 2nd, ... allocation failing:
+/// ENOMEM, and IPC_STAT as before any attach each time
+fn shmat(fd: i32) {
+    use hk_syscall::{IPC_CREAT, shm, sys_shmctl, sys_shmget};
+    const ENOMEM: i64 = -12;
+    let mut t = crate::harness::T::new(b"FAULT_INJECT_SHMAT");
+    let mut vm = hk_syscall::Space::new();
+    let id = sys_shmget(0, PAGE as usize, IPC_CREAT | 0o600);
+    if !t.ok(b"shmget", id >= 0, id) {
+        return t.done();
+    }
+    let id = id as i32;
+    let (mut failed, mut done) = (0, false);
+    for nth in 1..=MAX_NTH {
+        set(fd, nth);
+        let a = vm.shmat(id, 0, 0);
+        let left = get(fd);
+        set(fd, 0);
+        if a >= 0 {
+            done = left != 0;
+            vm.shmdt(a as u64);
+            break;
+        }
+        failed += i64::from(t.eq(b"shmat", a, ENOMEM));
+        // shmid64_ds in words: shm_atime, shm_dtime, shm_lpid (the
+        // high half of its word), shm_nattch
+        let mut ds = [0u64; 14];
+        t.eq(b"stat", sys_shmctl(id, shm::IPC_STAT, &mut ds), 0);
+        t.eq(b"atime after a failed shmat", ds[7] as i64, 0);
+        t.eq(b"dtime after a failed shmat", ds[8] as i64, 0);
+        t.eq(b"lpid after a failed shmat", (ds[10] >> 32) as i64, 0);
+        t.eq(b"nattch after a failed shmat", ds[11] as i64, 0);
+    }
+    t.ok(b"got through", done, 0);
+    t.ok(b"ENOMEM failure points", failed >= 1, failed);
+    sys_shmctl(id, shm::IPC_RMID, 0);
     t.done();
 }
 
