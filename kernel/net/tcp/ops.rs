@@ -512,9 +512,6 @@ impl ProtoOps for TcpSock {
             return self.bind6(a);
         }
         let (addr, port, ty) = af_inet::bind_check(&self.sk, &self.inet, a)?;
-        if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
-            return Err(KernelError::AddressNotAvailable);
-        }
         let me = self.arc();
         let mut g = self.lock_sock();
         if g.cb.state != TcpState::Closed || self.addr().sport != 0 {
@@ -528,7 +525,13 @@ impl ProtoOps for TcpSock {
         let snap = {
             let mut ad = self.addr.lock();
             ad.rcv_saddr = ip;
-            ad.saddr = ip;
+            // Linux __inet_bind: a multicast or broadcast address is
+            // the socket's name, not what it sends from ("Use device")
+            ad.saddr = if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
+                IpAddr::V4(Ipv4Addr::default())
+            } else {
+                ip
+            };
             *ad
         };
         self.sync_inet_addr(&snap);

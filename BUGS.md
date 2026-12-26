@@ -1576,10 +1576,6 @@ layout (file splits and moves), C6 redesign.
   takes `valid_until()` of an advertised address with an infinite
   valid lifetime as an expiry, so the route is RTF_EXPIRES for good.
   Keep the route as it is for such an address.
-- **net: tcp: bind refuses a multicast or broadcast address** (C1).
-  `TcpSock::bind` (`net/tcp/ops.rs`) fails EADDRNOTAVAIL for
-  `RouteType::Multicast` and `Broadcast`. Linux __inet_bind takes them
-  (inet_addr_valid_or_nonlocal) and clears inet_saddr.
 - **net: a send that times out waiting for room arms no SIGIO** (C1).
   `Sock::wmem_wait` (`net/wmem.rs`) returns EAGAIN at the end of
   SO_SNDTIMEO with `wqf::NOSPACE` cleared by the wait. Linux

@@ -121,7 +121,10 @@ impl TcpSock {
         let snap = {
             let mut ad = self.addr.lock();
             ad.saddr = rt.saddr;
-            if ad.rcv_saddr.is_any() {
+            // A socket with no source address takes the route's as its
+            // name too, also one bound to a multicast or broadcast
+            // address (Linux tcp_v4_connect: inet_bhash2_update_saddr)
+            if ad.rcv_saddr.is_any() || a.saddr.is_any() {
                 ad.rcv_saddr = rt.saddr;
             }
             ad.sport = t.lport;
