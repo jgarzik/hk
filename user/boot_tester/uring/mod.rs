@@ -4,6 +4,7 @@
 pub mod bench;
 mod cancel;
 pub mod dio;
+mod exit;
 pub mod fixed;
 pub mod iopoll;
 pub mod iowq;
@@ -38,6 +39,7 @@ pub fn run_tests() {
     cancel::run_tests();
     sqe::run_tests();
     stable::run_tests();
+    exit::run_tests();
 }
 
 /// `len` bytes of the ring `fd` at `off`

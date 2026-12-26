@@ -273,6 +273,33 @@ impl PollArm {
         won
     }
 
+    /// Whether it holds an io_uring file (Linux REQ_F_INFLIGHT, the
+    /// tracked requests): its task's exit ends it, whoever stays
+    fn tracked(&self) -> bool {
+        matches!(self.target, PollTarget::Ring { .. })
+    }
+
+    /// Whether its task exits or is gone: nobody is left to take the
+    /// event (Linux io_should_terminate_tw: PF_EXITING, or the fallback
+    /// work of a task that has exited)
+    fn orphan(&self) -> bool {
+        self.owner_tctx.upgrade().is_none_or(|t| t.in_cancel())
+    }
+
+    /// End it ECANCELED unless it has ended, its link chain failed with
+    /// it or (`cont`) going on; true if this ended it
+    fn cancel(&self, ring: &IoRing, cont: bool) -> bool {
+        if !self.disarm_for_cancel() {
+            return false;
+        }
+        ring.post_cqe(self.user_data, KernelError::Canceled.to_errno_neg(), 0);
+        if let Some(tail) = self.tail.lock().take() {
+            tail.dispatch(cont);
+        }
+        self.release_inflight(ring);
+        true
+    }
+
     #[cfg(test)]
     pub(super) fn is_scheduled(&self) -> bool {
         self.st.lock().scheduled
@@ -283,6 +310,9 @@ impl PollArm {
 /// disarms on single-shot completion, removes from `IoRing.polls`, and posts
 /// the CQE with the exact readiness mask.
 pub(super) fn poll_complete_work(arm: &Arc<PollArm>) {
+    if arm.orphan() {
+        return end_orphan(arm);
+    }
     let mut regs_guard = arm.regs.lock();
     if arm.st.lock().completed {
         return;
@@ -360,6 +390,21 @@ pub(super) fn poll_complete_work(arm: &Arc<PollArm>) {
     if requeue {
         arm.enqueue_work();
     }
+}
+
+/// The event of a poll whose task exits or is gone: ECANCELED, and it
+/// is off the ring (Linux io_poll_check_events: tw.cancel)
+fn end_orphan(arm: &Arc<PollArm>) {
+    let Some(ring) = arm.ring.upgrade() else {
+        return;
+    };
+    {
+        let mut polls = ring.polls.lock();
+        if let Some(i) = polls.iter().position(|p| Arc::ptr_eq(p, arm)) {
+            polls.remove(i);
+        }
+    }
+    arm.cancel(&ring, false);
 }
 
 /// `IORING_OP_POLL_ADD` prep: validate flags and compute masked events
@@ -627,38 +672,31 @@ pub fn cancel_polls(ring: &IoRing, target: u64, all: bool) -> i32 {
     }
     let mut cancelled = 0i32;
     for arm in removed.into_vec() {
-        if arm.disarm_for_cancel() {
-            ring.post_cqe(arm.user_data, KernelError::Canceled.to_errno_neg(), 0);
-            if let Some(tail) = arm.tail.lock().take() {
-                tail.dispatch(arm.sqe_flags & IOSQE_IO_HARDLINK != 0);
-            }
-            arm.release_inflight(ring);
+        if arm.cancel(ring, arm.sqe_flags & IOSQE_IO_HARDLINK != 0) {
             cancelled += 1;
         }
     }
     cancelled
 }
 
-/// Cancel every armed [`PollArm`] on `ring` submitted by `tctx` (called on
-/// task exit/exec via `Tctx::cancel`). Allocation-free so OOM during exit
-/// cannot leave armed polls pinned.
-pub fn cancel_tctx_polls(ring: &IoRing, owner: &Tctx) {
+/// Cancel the armed [`PollArm`]s on `ring` submitted by `owner`, at its
+/// exit or exec (`Tctx::cancel`, Linux io_poll_remove_all with
+/// io_match_task_safe): every one (`all`), or only those that hold an
+/// io_uring file. Allocation-free so OOM during exit cannot leave armed
+/// polls pinned.
+pub fn cancel_tctx_polls(ring: &IoRing, owner: &Tctx, all: bool) {
     loop {
         let arm = {
             let mut polls = ring.polls.lock();
             let pos = polls.iter().position(|a| {
-                a.owner_tctx.strong_count() > 0 && core::ptr::eq(a.owner_tctx.as_ptr(), owner)
+                a.owner_tctx.strong_count() > 0
+                    && core::ptr::eq(a.owner_tctx.as_ptr(), owner)
+                    && (all || a.tracked())
             });
             pos.map(|i| polls.remove(i))
         };
         let Some(arm) = arm else { break };
-        if arm.disarm_for_cancel() {
-            ring.post_cqe(arm.user_data, KernelError::Canceled.to_errno_neg(), 0);
-            if let Some(tail) = arm.tail.lock().take() {
-                tail.dispatch(false);
-            }
-            arm.release_inflight(ring);
-        }
+        arm.cancel(ring, false);
     }
 }
 

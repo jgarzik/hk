@@ -106,6 +106,16 @@ impl Work {
         }
     }
 
+    /// Its requests hold their task again: a chain that was parked
+    /// behind an armed poll or timeout is queued
+    pub(super) fn count_tctx(&self) {
+        if let WorkKind::Chain(c) = &self.kind {
+            for r in c {
+                r.count_tctx();
+            }
+        }
+    }
+
     /// End it unrun: ECANCELED (Linux io_wq_cancel_cb)
     pub(super) fn cancel(self) {
         match self.kind {

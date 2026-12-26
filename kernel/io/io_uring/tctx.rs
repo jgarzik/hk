@@ -11,7 +11,11 @@
 //!
 //! Exit and exec wait until the task has no request in flight (Linux
 //! io_uring_files_cancel / io_uring_task_cancel), finishing them as they
-//! end, so a request always finds its task.
+//! end, so a request always finds its task. An armed poll or timeout,
+//! and the link chain parked behind one, is not in flight on its task:
+//! it ends in the system workqueue or the timer interrupt, and a
+//! thread's exit leaves it on the ring for whoever still holds that
+//! (`Scope`).
 
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -54,6 +58,47 @@ pub struct Tctx {
     /// Its io-wq, made by its first request that needs one and gone at
     /// exit or exec (Linux tctx->io_wq, tctx->in_cancel)
     io_wq: WqSlot<IoWq>,
+}
+
+/// Which of the task's armed requests a cancel ends (Linux
+/// io_uring_cancel_generic)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// A thread exits and its group goes on: the polls that hold an
+    /// io_uring file (Linux's tracked requests, REQ_F_INFLIGHT). The
+    /// rest stays armed: a timeout runs out as ever, a poll's event
+    /// finds no task and ends it ECANCELED (`poll::end_orphan`)
+    Thread,
+    /// The whole group exits, nobody is left to act on a completion:
+    /// every poll, no timeout (Linux io_task_group_exiting:
+    /// IO_CANCEL_ALL | IO_CANCEL_KEEP_TIMEOUTS)
+    Group,
+    /// exec: all of them (Linux io_uring_task_cancel)
+    Exec,
+}
+
+impl Scope {
+    /// The scope of the current task's exit (`exec`: of its exec)
+    fn of(exec: bool) -> Self {
+        if exec {
+            Self::Exec
+        } else if group_exiting() {
+            Self::Group
+        } else {
+            Self::Thread
+        }
+    }
+}
+
+/// Whether the current task's whole thread group exits (Linux
+/// SIGNAL_GROUP_EXIT, which do_exit's synchronize_group_exit sets for
+/// the last thread too, before io_uring_files_cancel). The group's
+/// status is set later here (`SignalStruct::thread_exiting`), so the
+/// last thread is told by the live count: itself only.
+fn group_exiting() -> bool {
+    use crate::signal::{GroupExit, get_task_signal_struct};
+    get_task_signal_struct(&current())
+        .is_none_or(|s| matches!(s.group_exit(), GroupExit::Exit(_)) || s.live() == 1)
 }
 
 /// A task's io-wq and whether a cancel began (Linux tctx->io_wq,
@@ -106,6 +151,11 @@ impl<T> WqSlot<T> {
             None if s.in_cancel => Err(KernelError::Canceled),
             None => Ok(None),
         }
+    }
+
+    /// Whether a cancel began and, but after an exec, is over
+    fn in_cancel(&self) -> bool {
+        self.s.lock().in_cancel
     }
 
     /// A cancel begins (Linux io_uring_cancel_generic: in_cancel): the
@@ -223,16 +273,27 @@ impl Tctx {
         }
     }
 
-    /// Cancel any armed `PollArm` or `TimeoutArm` requests owned by this task
-    /// across rings it submitted to (Linux `io_uring_cancel_generic`). Drains
-    /// `self.armed` without allocation and releases the lock before touching
-    /// any ring lock (keeps `Tctx.armed` a strict leaf).
-    fn cancel_armed(&self) {
+    /// Cancel the armed `PollArm` and `TimeoutArm` requests of this task
+    /// that `scope` ends, across the rings it submitted to (Linux
+    /// `io_uring_try_cancel_requests`: io_poll_remove_all,
+    /// io_kill_timeouts). Drains `self.armed` without allocation and
+    /// releases the lock before touching any ring lock (keeps
+    /// `Tctx.armed` a strict leaf).
+    fn cancel_armed(&self, scope: Scope) {
         let rings = core::mem::replace(&mut *self.armed.lock(), KVec::new());
         for r in rings.into_vec().into_iter().filter_map(|w| w.upgrade()) {
-            super::poll::cancel_tctx_polls(&r, self);
-            super::timeout::cancel_tctx_timeouts(&r, self);
+            super::poll::cancel_tctx_polls(&r, self, scope != Scope::Thread);
+            if scope == Scope::Exec {
+                super::timeout::cancel_tctx_timeouts(&r, self);
+            }
         }
+    }
+
+    /// Whether its task exits, has exited, or is in an exec's cancel:
+    /// no event of an armed request finds it (Linux PF_EXITING as
+    /// io_should_terminate_tw reads it)
+    pub fn in_cancel(&self) -> bool {
+        self.io_wq.in_cancel()
     }
 
     /// Drive all queued `io-wq` work synchronously (host unit tests).
@@ -255,9 +316,10 @@ impl Tctx {
         }
     }
 
-    /// Finish requests until none of the task's is in flight, polling
-    /// its IOPOLL rings meanwhile (`exec`: the task goes on)
-    fn cancel(&self, exec: bool) {
+    /// End what `scope` ends, then finish requests until none of the
+    /// task's is in flight, polling its IOPOLL rings meanwhile (the
+    /// task goes on after an exec)
+    fn cancel(&self, scope: Scope) {
         // Its workers first: queued work ends, running work is
         // interrupted, and they are gone. The io-wq stays, refusing
         // work: a request queued meanwhile (a reissue as it ends) ends
@@ -266,7 +328,7 @@ impl Tctx {
             wq.cancel();
         }
         self.cancel_deferred();
-        self.cancel_armed();
+        self.cancel_armed(scope);
         loop {
             task_work_run();
             self.poll_rings();
@@ -281,16 +343,16 @@ impl Tctx {
                 1,
             );
         }
-        drop(self.io_wq.cancel_end(exec));
+        drop(self.io_wq.cancel_end(scope == Scope::Exec));
     }
 }
 
-/// Wait out the current task's requests in flight (Linux
-/// io_uring_files_cancel at exit, io_uring_task_cancel at exec:
-/// `exec`)
+/// End the current task's requests that its exit (or, `exec`, its
+/// exec) ends and wait out those in flight (Linux io_uring_files_cancel
+/// at exit, io_uring_task_cancel at exec)
 pub fn task_cancel(exec: bool) {
     if let Some(t) = current().io_uring.get() {
-        t.cancel(exec);
+        t.cancel(Scope::of(exec));
     }
 }
 

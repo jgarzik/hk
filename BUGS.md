@@ -1497,15 +1497,27 @@ layout (file splits and moves), C6 redesign.
   reader, EAGAIN nonblocking, else it blocks on a full pipe), also for
   a count of 0, where `do_sendfile` returns 0 at once.
 
-- **io: any thread's exit cancels its armed io_uring polls and
-  timeouts** (C1). `Tctx::cancel` (`io/io_uring/tctx.rs`) runs
-  `cancel_deferred` and `cancel_armed` whatever its argument, and
-  `task/exit.rs` calls `task_cancel(false)` for every thread: a thread
-  that arms a poll and exits gets ECANCELED. Linux
-  io_uring_cancel_generic cancels only tracked (inflight) requests at a
-  plain thread exit, all of them at exec and group exit. Honour the
-  argument; that needs a completion path for requests whose submitter
-  has exited (Linux fallback work).
+- **io: a thread's exit cancels the requests a drain holds back for
+  it** (C1). `Tctx::cancel` (`io/io_uring/tctx.rs`) runs
+  `cancel_deferred` for every scope, since a deferred request counts in
+  flight on its task (`IoRing::cancel_tctx_deferred`): at the exit of
+  one thread of a group they end ECANCELED at once. Linux
+  io_cancel_defer_files ends only the tracked ones there
+  (io_match_task_safe); the others stay on the defer list and end
+  EFAULT when the drain lets them go (io_req_task_submit in the
+  fallback work). Needs deferred requests that do not hold their task,
+  as the chain parked behind an armed poll (`ArmedTail`).
+- **task: the group's exit status is set after the io_uring cancel**
+  (C1). `exit_current` (`task/exit.rs`) calls
+  `io_uring::task_cancel` before `SignalStruct::thread_exiting`, which
+  is where the last thread makes its status the group's; Linux do_exit
+  runs synchronize_group_exit (quick_threads, under siglock) before
+  io_uring_files_cancel. `group_exiting` (`io/io_uring/tctx.rs`)
+  therefore tells the last thread by `SignalStruct::live`, and two
+  threads that exit at the same time as a group's last two can both
+  read 2: neither cancels its polls as a group exit does, and they stay
+  armed until the ring goes. Split `thread_exiting` as Linux does and
+  read the group state only.
 - **io: ASYNC_CANCEL does not find requests on io-wq** (C1).
   `issue_async_cancel` (`io/io_uring/ops.rs`) searches armed polls and
   timeouts (`cancel_polls`, `cancel_timeouts`); what would block waits

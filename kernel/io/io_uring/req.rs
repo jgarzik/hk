@@ -95,8 +95,13 @@ impl ArmedTail {
             Ok(s) => s,
             Err(e) => return Err((e, remaining)),
         };
+        // Parked, they hold the ring (a drain waits for them) but not
+        // their task: its exit does not wait for an event that may
+        // never come (Linux counts them, and waits only for the
+        // requests that hold an io_uring file)
         for req in remaining.iter() {
-            req.count();
+            req.count_ring();
+            req.uncount_tctx();
         }
         let work = slot.put(iowq::WorkKind::Chain(remaining));
         Ok(Self { work, wq, unbound })
@@ -107,6 +112,9 @@ impl ArmedTail {
     /// remaining request with `-ECANCELED`.
     pub(super) fn dispatch(self, continue_chain: bool) {
         if continue_chain {
+            // Queued, they hold their task again; its io-wq ends them
+            // unrun (ECANCELED) if it has exited meanwhile
+            self.work.count_tctx();
             self.wq.queue(self.work, self.unbound);
         } else {
             (*self.work).cancel();
@@ -431,6 +439,16 @@ impl IoReq {
             && let Some(t) = &self.tctx
         {
             t.get();
+        }
+    }
+
+    /// No longer counted against the submitter's `Tctx`: parked behind
+    /// an armed poll or timeout, it needs no task until it is queued.
+    pub fn uncount_tctx(&self) {
+        if self.counted_tctx.swap(false, Ordering::AcqRel)
+            && let Some(t) = &self.tctx
+        {
+            t.put();
         }
     }
 

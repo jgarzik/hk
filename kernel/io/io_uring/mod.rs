@@ -2204,8 +2204,9 @@ mod tests {
             "ring B leaked after closing in mutual A<->B poll"
         );
 
-        // 3. Task exit (`task_cancel(false)`) cancels armed polls & timeouts
-        //    owned by the exiting task on a still-open shared ring.
+        // 3. The exit of a whole group (`task_cancel(false)` in a task
+        //    with no other thread) cancels the polls it armed on a
+        //    still-open shared ring; its timeouts stay armed.
         let shared = IoRing::new_for_test(8, 16);
         let mock = Arc::new(MockPollFile {
             wq: WaitQueue::new(),
@@ -2261,7 +2262,8 @@ mod tests {
         }
         cqes.sort_unstable();
         let canceled = KernelError::Canceled.to_errno_neg();
-        assert_eq!(cqes, alloc::vec![(0xC201, canceled), (0xC202, canceled)]);
+        assert_eq!(cqes, alloc::vec![(0xC201, canceled)]);
+        assert!(timeout::front_timeout_for_test(&shared).is_some());
     }
 
     /// `IOSQE_IO_DRAIN` must wait for armed `POLL_ADD` requests (both
