@@ -131,7 +131,8 @@ impl ShmidKernel {
                 nattch: 0,
                 atim: 0,
                 dtim: 0,
-                lpid: pid,
+                // No attach or detach yet (Linux newseg: shm_lprid NULL)
+                lpid: 0,
                 destroyed: false,
             }),
             file,
