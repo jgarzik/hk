@@ -390,7 +390,7 @@ impl TtyOpenPolicy for PtsPolicy {
 
 static PTS_DEV: Once<Arc<dyn CharDevice>> = Once::new();
 
-/// Singleton `/dev/pts/<N>` character device handler for major 136..=143
+/// Singleton `/dev/pts/<N>` character device handler for major 136
 pub fn pts_chardev() -> Arc<dyn CharDevice> {
     PTS_DEV
         .call_once(|| {

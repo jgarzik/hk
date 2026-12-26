@@ -214,7 +214,14 @@ impl Disk {
         queue: RequestQueue,
         ro: bool,
     ) -> Result<Arc<Self>, KernelError> {
-        let dev = DevId::new(major, first_minor);
+        // Linux __add_disk: each of the disk's minors is one of a dev_t
+        // (EINVAL), so its partitions' numbers are too
+        let last = u32::from(minors.max(1)) - 1;
+        let dev = DevId::try_new(major, first_minor).ok_or(KernelError::InvalidArgument)?;
+        first_minor
+            .checked_add(last)
+            .and_then(|m| DevId::try_new(major, m))
+            .ok_or(KernelError::InvalidArgument)?;
         let slots = usize::from(minors.max(1));
         let part_tbl = crate::util::kmem::try_vec(slots, None)?;
         let part_openers = crate::util::kmem::try_vec(slots, 0u32)?;

@@ -39,7 +39,7 @@ fn fill_stat(inode: &Inode) -> Result<Stat, KernelError> {
 
     // Get rdev for device files (char/block device major/minor)
     let st_rdev = if attr.mode.is_device() {
-        attr.rdev.to_user()
+        u64::from(attr.rdev.to_user())
     } else {
         0
     };
@@ -386,7 +386,7 @@ fn fill_statx(
     let (dev_major, dev_minor) = sb.as_ref().map_or((0, 0), |sb| sb.dev_major_minor());
 
     let st_rdev = if attr.mode.is_device() {
-        attr.rdev.to_user()
+        u64::from(attr.rdev.to_user())
     } else {
         0
     };

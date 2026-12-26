@@ -1238,11 +1238,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: `DevId` keeps a 16-bit minor** (C1). `DevId::from_user`
-  (`fs/chardev.rs`) narrows the decoded minor with `as u16`, so
-  `sys_mknodat` with a larger minor aliases a low one. Linux dev_t has
-  20 minor and 12 major bits (new_decode_dev). Store the Linux layout;
-  no narrowing casts.
 - **mm: the system OOM killer runs from the page fault** (C1).
   `pagefault_out_of_memory` (`mm/vma/fault.rs`) calls
   `out_of_memory(OomScope::System)` for every `VmFault::Oom` of a user

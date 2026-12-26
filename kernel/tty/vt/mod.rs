@@ -285,7 +285,7 @@ pub fn vt_tty_get_or_alloc(vc_idx: usize) -> Result<Arc<Tty>, KernelError> {
         return Ok(existing);
     }
     let name = format!("tty{}", vc_idx + 1);
-    let dev = DevId::new(major::TTY, (vc_idx + 1) as u16);
+    let dev = DevId::new(major::TTY, (vc_idx + 1) as u32);
     let drv: Arc<dyn TtyDriver> = crate::util::kalloc::try_arc(VtTtyDriver { vc_idx })?;
     let tty = Tty::alloc_dyn(name, dev, drv, None)?;
     let mut table = VT_TTYS.lock();
@@ -637,7 +637,7 @@ pub fn vty_init() {
     }
 
     for vc_idx in 0..MAX_NR_CONSOLES {
-        let minor = (vc_idx + 1) as u16;
+        let minor = (vc_idx + 1) as u32;
         let _ = register_chardev(
             DevId::new(major::TTY, minor),
             arc_nofail(TtyCharNode(VtPolicy { vc_idx })),

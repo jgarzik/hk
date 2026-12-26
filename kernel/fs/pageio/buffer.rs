@@ -719,8 +719,8 @@ fn buffer_io_error(bh: &BufferHead, msg: &str) {
     match dev {
         Some(d) => crate::printkln!(
             "Buffer I/O error on dev {}:{}, logical block {}{}",
-            d.major,
-            d.minor,
+            d.major(),
+            d.minor(),
             bh.blocknr(),
             msg
         ),

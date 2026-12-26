@@ -370,8 +370,8 @@ impl Device {
             env.push(s.into_bytes());
         };
         if let Some(dt) = self.devt {
-            kv(format_args!("MAJOR={}", dt.major));
-            kv(format_args!("MINOR={}", dt.minor));
+            kv(format_args!("MAJOR={}", dt.major()));
+            kv(format_args!("MINOR={}", dt.minor()));
             let n = self.devnode();
             kv(format_args!("DEVNAME={}", n.name));
             if n.mode != 0 {
@@ -454,10 +454,10 @@ impl Device {
                 b"dev",
                 0o444,
                 kernfs::show(move |o| {
-                    let _ = writeln!(o, "{}:{}", dt.major, dt.minor);
+                    let _ = writeln!(o, "{}:{}", dt.major(), dt.minor());
                 }),
             )?;
-            let mm = alloc::format!("{}:{}", dt.major, dt.minor);
+            let mm = alloc::format!("{}:{}", dt.major(), dt.minor());
             self.sys_dev_dir().create_link(mm.as_bytes(), &dir)?;
             self.added.lock().sys_dev = true;
             let n = self.devnode();
@@ -531,7 +531,7 @@ impl Device {
                 crate::fs::filesystems::ramfs::devtmpfs::device_del(&self.devnode().name);
             }
             if a.sys_dev {
-                let mm = alloc::format!("{}:{}", dt.major, dt.minor);
+                let mm = alloc::format!("{}:{}", dt.major(), dt.minor());
                 self.sys_dev_dir().remove_child(mm.as_bytes());
             }
         }

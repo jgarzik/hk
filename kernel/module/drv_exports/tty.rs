@@ -220,7 +220,10 @@ pub unsafe extern "C" fn hk_tty_create(
             return core::ptr::null_mut();
         }
     };
-    let devt = DevId::new(major, minor);
+    let Some(devt) = DevId::try_new(major, u32::from(minor)) else {
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    };
     let tty = match Tty::alloc_dyn(tname, devt, drv, owner_arc) {
         Ok(t) => t,
         Err(e) => {

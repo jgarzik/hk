@@ -445,8 +445,8 @@ pub fn proc_partitions() -> Vec<u8> {
         let _ = writeln!(
             s,
             "{:4}  {:7} {:10} {}",
-            b.dev.major,
-            b.dev.minor,
+            b.dev.major(),
+            b.dev.minor(),
             b.nr_sects() >> 1,
             b.name
         );

@@ -13,7 +13,7 @@ use core::any::Any;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
-use crate::fs::chardev::{CharDevice, DevId, register_misc_device};
+use crate::fs::chardev::{CharDevice, register_misc_device};
 use crate::fs::dac::{MAY_WRITE, generic_permission};
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef, d_path};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, FileRef, flags as fflags};
@@ -43,7 +43,7 @@ use crate::util::pod::IntoBytes;
 pub const AUTOFS_SUPER_MAGIC: u64 = 0x0187;
 
 /// Misc device minor number for `/dev/autofs` (Linux `AUTOFS_MINOR`).
-const AUTOFS_MINOR: u16 = 235;
+const AUTOFS_MINOR: u32 = 235;
 
 /// Autofs protocol v5 constants (`include/uapi/linux/auto_fs.h`).
 const AUTOFS_MIN_PROTO_VERSION: u32 = 3;
@@ -1013,8 +1013,7 @@ fn fill_super(
         _ => fget(crate::task::Fd::from_raw(pipefd))?,
     };
 
-    let (maj, min) = sb.dev_major_minor();
-    let dev_user = DevId::new(maj as u16, min as u16).to_user() as u32;
+    let dev_user = sb.dev().to_user();
     let version = opts.max_proto.min(AUTOFS_PROTO_VERSION);
 
     let sbi = try_arc(AutofsSbInfo {

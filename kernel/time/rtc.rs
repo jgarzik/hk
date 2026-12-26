@@ -359,7 +359,7 @@ pub fn rtc_device_register(
 ) -> Result<RtcDevice, KernelError> {
     let index = RtcIndex::alloc()?;
     let id = index.0;
-    let devt = DevId::new(chr_major::RTC, id as u16);
+    let devt = DevId::new(chr_major::RTC, id);
     let dev_name = format!("rtc{id}");
     let display_name = format!("{drv_name} {}", parent.name());
 

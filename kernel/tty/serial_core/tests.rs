@@ -39,7 +39,7 @@ impl super::super::TtyDriver for NullTty {
     fn console_write(&self, _data: &[u8]) {}
 }
 
-fn null_tty(name: &'static str, minor: u16) -> Arc<super::super::Tty> {
+fn null_tty(name: &'static str, minor: u32) -> Arc<super::super::Tty> {
     super::super::Tty::new_arc(
         name,
         crate::fs::chardev::DevId::new(crate::fs::chardev::major::TTYS, minor),

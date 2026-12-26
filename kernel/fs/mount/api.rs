@@ -482,8 +482,7 @@ pub fn open_autofs_mount(devid: u32, path_hint: &[u8]) -> Result<Path, KernelErr
         if !reached {
             continue;
         }
-        let (maj, min) = m.sb.dev_major_minor();
-        let m_dev = crate::fs::chardev::DevId::new(maj as u16, min as u16).to_user() as u32;
+        let m_dev = m.sb.dev().to_user();
         if devid != 0 && m_dev == devid {
             if path_hint.is_empty() || mp.as_slice() == path_hint {
                 return Ok(Path::new(m.clone(), m.root.clone()));
@@ -531,8 +530,7 @@ pub fn is_mountpoint_at(
                     continue;
                 }
             }
-            let (maj, min) = m.sb.dev_major_minor();
-            let dev = crate::fs::chardev::DevId::new(maj as u16, min as u16).to_user() as u32;
+            let dev = m.sb.dev().to_user();
             matched = Some((dev, m.sb.clone()));
             // Keep scanning so the topmost matching mount at `path_bytes` wins.
         }

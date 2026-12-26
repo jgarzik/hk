@@ -40,7 +40,7 @@ use super::{
 };
 
 /// Base minor for `/dev/input/eventN` (Linux `EVDEV_MINOR_BASE = 64`).
-const EVDEV_MINOR_BASE: u16 = 64;
+const EVDEV_MINOR_BASE: u32 = 64;
 /// Maximum simultaneous `evdev` devices (`event0..event31`).
 const EVDEV_MINORS: usize = 32;
 /// Per-client event ring capacity (power of 2).
@@ -888,7 +888,7 @@ impl InputHandler for EvdevHandler {
         evdev.handle.call_once(|| Arc::downgrade(&handle));
         input_register_handle(&handle)?;
 
-        let devt = DevId::new(major::INPUT, EVDEV_MINOR_BASE + minor as u16);
+        let devt = DevId::new(major::INPUT, EVDEV_MINOR_BASE + minor as u32);
         EVDEV_TABLE.lock()[minor] = Some(Arc::clone(&evdev));
 
         let parent = dev.sysfs_device();
@@ -940,7 +940,7 @@ impl InputHandler for EvdevHandler {
 /// Register `/dev/input/event0..event31` chardev slots and the `evdev` handler.
 pub fn init() {
     for (minor, &name) in EVDEV_NAMES.iter().enumerate() {
-        let devt = DevId::new(major::INPUT, EVDEV_MINOR_BASE + minor as u16);
+        let devt = DevId::new(major::INPUT, EVDEV_MINOR_BASE + minor as u32);
         let _ = register_chardev(
             devt,
             crate::util::kalloc::arc_nofail(EvdevSlotCharDevice { minor, name }),

@@ -41,6 +41,9 @@
 //!   one that replaces an empty directory takes its place, an exchange
 //!   of a directory and a file across parents moves it; a removed
 //!   directory still open has none
+//! - MKNOD_RDEV: a device node keeps the 12 major and 20 minor bits of
+//!   mknod's dev (Linux new_decode_dev) in st_rdev and statx; the bits
+//!   above 32 are not part of it (mknod takes an unsigned int)
 
 use crate::exec::busybox::contains;
 use crate::harness::T;
@@ -74,6 +77,7 @@ pub fn run_tests() {
     madv_remove();
     falloc();
     dir_nlink();
+    mknod_rdev();
     sys_rmdir(MP);
 }
 
@@ -594,6 +598,56 @@ fn dir_nlink() {
     t.eq(b"rmdir a", sys_rmdir(a), 0);
     t.eq(b"rmdir b", sys_rmdir(b), 0);
     t.eq(b"root back", nlink(MP), 2);
+    t.eq(b"umount", sys_umount2(MP, 0), 0);
+    t.done();
+}
+
+/// Linux new_encode_dev: the user dev_t of `major`, `minor`
+fn mkdev(major: u64, minor: u64) -> u64 {
+    (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
+}
+
+fn mknod_rdev() {
+    const S_IFCHR: u32 = 0o020000;
+    const S_IFBLK: u32 = 0o060000;
+    const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+    const STATX_BASIC_STATS: u32 = 0x7ff;
+    let mut t = T::new(b"MKNOD_RDEV");
+    if !t.eq(b"mount", mount(c"size=64k"), 0) {
+        return t.done();
+    }
+    let p = c"/tmp/tmpfs_lim/n";
+    let cases: [(&[u8], u32, u64, u64); 5] = [
+        (b"chr 1:3", S_IFCHR, 1, 3),
+        (b"chr minor 65536", S_IFCHR, 200, 65536),
+        (b"blk minor 65537", S_IFBLK, 259, 65537),
+        (b"chr minor 0xabcde", S_IFCHR, 0x123, 0xabcde),
+        (b"blk largest", S_IFBLK, 0xfff, 0xfffff),
+    ];
+    for (name, kind, major, minor) in cases {
+        let dev = mkdev(major, minor);
+        if !t.eq(name, hk_syscall::sys_mknod(p, kind | 0o600, dev), 0) {
+            continue;
+        }
+        let mut s = Stat::default();
+        hk_syscall::sys_lstat(p, &mut s);
+        t.eq(name, s.st_rdev as i64, dev as i64);
+        let mut sx = hk_syscall::Statx::default();
+        let flags = AT_SYMLINK_NOFOLLOW;
+        hk_syscall::sys_statx(hk_syscall::AT_FDCWD, p, flags, STATX_BASIC_STATS, &mut sx);
+        t.eq(name, i64::from(sx.stx_rdev_major), major as i64);
+        t.eq(name, i64::from(sx.stx_rdev_minor), minor as i64);
+        sys_unlink(p);
+    }
+    // dev is an unsigned int: bit 32 and up never reach the node
+    let dev = mkdev(1, 3);
+    let r = hk_syscall::sys_mknod(p, S_IFCHR | 0o600, dev | (0x7 << 32));
+    if t.eq(b"mknod high bits", r, 0) {
+        let mut s = Stat::default();
+        hk_syscall::sys_lstat(p, &mut s);
+        t.eq(b"high bits dropped", s.st_rdev as i64, dev as i64);
+        sys_unlink(p);
+    }
     t.eq(b"umount", sys_umount2(MP, 0), 0);
     t.done();
 }

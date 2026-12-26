@@ -36,7 +36,7 @@ use super::{
 };
 
 /// Linux `UINPUT_MINOR` (include/linux/miscdevice.h).
-const UINPUT_MINOR: u16 = 223;
+const UINPUT_MINOR: u32 = 223;
 /// Linux `UINPUT_VERSION` (include/uapi/linux/uinput.h).
 const UINPUT_VERSION: u32 = 5;
 const UINPUT_MAX_NAME_SIZE: usize = 80;

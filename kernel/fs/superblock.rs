@@ -17,6 +17,7 @@ use ::core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Orderi
 use crate::sync;
 
 use super::KernelError;
+use super::chardev::{DevId, major};
 use super::dentry::DentryRef;
 use super::inode::{Inode, InodeId};
 use crate::util::kalloc::try_arc;
@@ -668,40 +669,36 @@ pub fn kill_block_super(sb: &SuperBlock, g: SbUmount<'_>) {
 /// Anonymous device numbers (Linux unnamed_dev_ida): minors of major 0
 static UNNAMED_DEV_IDA: crate::util::ida::Ida = crate::util::ida::Ida::new();
 
-/// Bits of a device number's minor (Linux MINORBITS)
-const MINORBITS: u32 = 20;
-
 /// An anonymous device number (Linux get_anon_bdev): the lowest free
 /// minor of major 0 from 1 (an fsid of 0 counts as invalid), EMFILE once
 /// they are all taken. Called under sb_lock: the bitmap grows atomically
 /// (Linux GFP_ATOMIC).
-fn get_anon_bdev() -> Result<u32, KernelError> {
+fn get_anon_bdev() -> Result<DevId, KernelError> {
     use crate::mm::alloc::page_alloc::Gfp;
     use crate::util::kalloc::with_gfp;
-    let dev = with_gfp(Gfp::ATOMIC, || UNNAMED_DEV_IDA.try_alloc_min(1))?;
-    if dev >= 1 << MINORBITS {
-        UNNAMED_DEV_IDA.free(dev);
-        return Err(KernelError::ProcessFileLimit);
-    }
-    Ok(dev)
+    let minor = with_gfp(Gfp::ATOMIC, || UNNAMED_DEV_IDA.try_alloc_min(1))?;
+    DevId::try_new(major::UNNAMED, minor).ok_or_else(|| {
+        UNNAMED_DEV_IDA.free(minor);
+        KernelError::ProcessFileLimit
+    })
 }
 
 /// Give an anonymous device number back (Linux free_anon_bdev)
-fn free_anon_bdev(dev: u32) {
-    UNNAMED_DEV_IDA.free(dev & ((1 << MINORBITS) - 1));
+fn free_anon_bdev(dev: DevId) {
+    UNNAMED_DEV_IDA.free(dev.minor());
 }
 
 /// A new superblock's identity, an anonymous device number (Linux
 /// set_anon_super): `sget`'s `set`, under sb_lock
 pub fn set_anon_super(sb: &SuperBlock) -> Result<(), KernelError> {
-    sb.s_dev.store(get_anon_bdev()?, Ordering::Relaxed);
+    sb.s_dev.store(get_anon_bdev()?.encode(), Ordering::Relaxed);
     Ok(())
 }
 
 /// A device superblock's identity, its device's number (Linux
 /// set_bdev_super)
-fn set_bdev_super(sb: &SuperBlock, dev: u32) -> Result<(), KernelError> {
-    sb.s_dev.store(dev, Ordering::Relaxed);
+fn set_bdev_super(sb: &SuperBlock, dev: DevId) -> Result<(), KernelError> {
+    sb.s_dev.store(dev.encode(), Ordering::Relaxed);
     Ok(())
 }
 
@@ -1068,8 +1065,8 @@ pub fn get_tree_bdev(
         return Err(KernelError::InvalidArgument);
     }
     let bdev = lookup_bdev(fc.source)?;
-    let dev = bdev.dev.encode();
-    let test = |sb: &SuperBlock| sb.s_dev.load(Ordering::Relaxed) == dev;
+    let dev = bdev.dev;
+    let test = |sb: &SuperBlock| sb.dev() == dev;
     let sb = sget(fc, s_op, Some(&test), &|sb| set_bdev_super(sb, dev))?;
     if sb.has_root() {
         // Don't summarily change the RO/RW state (Linux): the active
@@ -1293,21 +1290,19 @@ impl SuperBlock {
     }
 
     /// Its device number (Linux s_dev)
-    pub fn dev(&self) -> u32 {
-        self.s_dev.load(Ordering::Relaxed)
+    pub fn dev(&self) -> DevId {
+        DevId::decode(self.s_dev.load(Ordering::Relaxed))
     }
 
     /// Its device number's major and minor (Linux MAJOR, MINOR)
     pub fn dev_major_minor(&self) -> (u32, u32) {
         let d = self.dev();
-        (d >> MINORBITS, d & ((1 << MINORBITS) - 1))
+        (u32::from(d.major()), d.minor())
     }
 
     /// Its device number as st_dev (Linux new_encode_dev)
     pub fn st_dev(&self) -> u64 {
-        let (ma, mi) = self.dev_major_minor();
-        let (ma, mi) = (u64::from(ma), u64::from(mi));
-        (mi & 0xff) | (ma << 8) | ((mi & !0xff) << 12)
+        u64::from(self.dev().to_user())
     }
 
     /// It has its root dentry: filled (Linux sb->s_root set)

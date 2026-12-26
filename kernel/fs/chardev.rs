@@ -22,51 +22,89 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use spin::Once;
 
-/// Major device number type
+/// Major device number (Linux MAJOR of a dev_t: 12 bits)
 pub type DevMajor = u16;
 
-/// Minor device number type
-pub type DevMinor = u16;
+/// Minor device number (Linux MINOR of a dev_t: 20 bits)
+pub type DevMinor = u32;
 
-/// Device ID combining major and minor numbers
-///
-/// Following Linux conventions:
-/// - major = which driver (or device class)
-/// - minor = which instance handled by that driver
+/// The bits of a dev_t that hold the minor (Linux MINORBITS)
+pub const MINORBITS: u32 = 20;
+/// Linux MINORMASK
+const MINORMASK: u32 = (1 << MINORBITS) - 1;
+
+/// A device number (Linux dev_t): the major (which driver or device
+/// class) in the upper 12 bits, the minor (which of its instances) in
+/// the lower 20, as Linux MKDEV lays them out, so every 32-bit value is
+/// one. A user dev_t (st_rdev, mknod's dev) is another encoding:
+/// [`Self::to_user`], [`Self::from_user`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DevId {
-    pub major: DevMajor,
-    pub minor: DevMinor,
-}
+pub struct DevId(u32);
 
 impl DevId {
-    /// Create a new device ID
+    /// The device `major`:`minor` of numbers the kernel chose; one a
+    /// dev_t has no room for is a kernel bug
     pub const fn new(major: DevMajor, minor: DevMinor) -> Self {
-        Self { major, minor }
+        match Self::try_new(major, minor) {
+            Some(d) => d,
+            None => panic!("DevId::new: not a dev_t"),
+        }
+    }
+
+    /// The device `major`:`minor` of numbers a module gave: None if a
+    /// dev_t has no room for them
+    pub const fn try_new(major: DevMajor, minor: DevMinor) -> Option<Self> {
+        if major as u32 > u32::MAX >> MINORBITS || minor > MINORMASK {
+            return None;
+        }
+        Some(Self::mkdev(major as u32, minor))
+    }
+
+    /// Linux MKDEV, of numbers from outside the kernel (an archive):
+    /// what a dev_t has no room for is cut off the major, and a minor
+    /// too wide spills into it
+    pub const fn mkdev(major: u32, minor: u32) -> Self {
+        Self((major << MINORBITS) | minor)
     }
 
     /// Create a null device ID (0, 0)
     pub const fn null() -> Self {
-        Self { major: 0, minor: 0 }
+        Self(0)
     }
 
-    /// Encode as a single u32 (Linux dev_t style: 12-bit major, 20-bit minor)
-    pub const fn encode(&self) -> u32 {
-        ((self.major as u32) << 20) | (self.minor as u32 & 0xFFFFF)
+    /// Linux MAJOR
+    pub const fn major(self) -> DevMajor {
+        // 12 bits are left
+        (self.0 >> MINORBITS) as DevMajor
+    }
+
+    /// Linux MINOR
+    pub const fn minor(self) -> DevMinor {
+        self.0 & MINORMASK
+    }
+
+    /// The dev_t as a number (Linux's kernel-internal dev_t)
+    pub const fn encode(self) -> u32 {
+        self.0
+    }
+
+    /// The device of a kernel-internal dev_t number
+    pub const fn decode(dev: u32) -> Self {
+        Self(dev)
     }
 
     /// Encode as a user dev_t (st_rdev; Linux new_encode_dev)
-    pub const fn to_user(self) -> u64 {
-        let (ma, mi) = (self.major as u64, self.minor as u64);
+    pub const fn to_user(self) -> u32 {
+        let (ma, mi) = (self.0 >> MINORBITS, self.minor());
         (mi & 0xff) | (ma << 8) | ((mi & !0xff) << 12)
     }
 
-    /// Decode a user dev_t (Linux new_decode_dev / huge_decode_dev)
-    pub const fn from_user(dev: u64) -> Self {
-        Self {
-            major: (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u16,
-            minor: ((dev & 0xff) | ((dev >> 12) & !0xff)) as u16,
-        }
+    /// Decode a user dev_t (Linux new_decode_dev): the major is bits
+    /// 8..20, the minor bits 0..8 and 20..32
+    pub const fn from_user(dev: u32) -> Self {
+        let major = (dev & 0xfff00) >> 8;
+        let minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
+        Self::mkdev(major, minor)
     }
 }
 
@@ -75,7 +113,6 @@ pub mod major {
     use super::DevMajor;
 
     /// Unnamed/null device
-    #[expect(dead_code, reason = "Linux uapi constant")]
     pub const UNNAMED: DevMajor = 0;
     /// Memory devices (/dev/null, /dev/zero, /dev/random)
     pub const MEM: DevMajor = 1;
@@ -98,7 +135,7 @@ pub mod major {
     /// SCSI generic devices (/dev/sg*, Linux SCSI_GENERIC_MAJOR)
     #[expect(dead_code, reason = "Linux uapi constant")]
     pub const SCSI_GENERIC: DevMajor = 21;
-    /// Unix98 pty slave devices (/dev/pts/*, majors 136..=143)
+    /// Unix98 pty slave devices (/dev/pts/*)
     pub const UNIX98_PTY_SLAVE_MAJOR: DevMajor = 136;
     /// USB serial ports (ttyUSB*)
     #[expect(dead_code, reason = "Linux uapi constant")]
@@ -269,7 +306,7 @@ pub fn unregister_chardev(id: DevId) -> Option<Arc<dyn CharDevice>> {
 
 /// Look up a character device by ID
 pub fn get_chardev(id: DevId) -> Option<Arc<dyn CharDevice>> {
-    if (major::UNIX98_PTY_SLAVE_MAJOR..major::UNIX98_PTY_SLAVE_MAJOR + 8).contains(&id.major) {
+    if id.major() == major::UNIX98_PTY_SLAVE_MAJOR {
         return Some(crate::tty::pty::pts_chardev());
     }
     CHARDEV_REGISTRY.read().get(id)
@@ -470,7 +507,7 @@ fn mem_class() -> &'static Arc<Class> {
 }
 
 /// Name and minor of each mem device, and its node mode (Linux devlist)
-const MEM_DEVS: [(&str, u16, u16); 6] = [
+const MEM_DEVS: [(&str, DevMinor, u16); 6] = [
     ("null", 3, 0o666),
     ("zero", 5, 0o666),
     ("full", 7, 0o666),
@@ -480,7 +517,7 @@ const MEM_DEVS: [(&str, u16, u16); 6] = [
 ];
 
 fn mem_devnode(d: &Device) -> Option<DevNode> {
-    let minor = d.devt?.minor;
+    let minor = d.devt?.minor();
     let &(name, _, mode) = MEM_DEVS.iter().find(|m| m.1 == minor)?;
     Some(DevNode {
         name: name.into(),
@@ -504,7 +541,7 @@ fn misc_class() -> &'static Arc<Class> {
 }
 
 fn misc_devnode(d: &Device) -> Option<DevNode> {
-    let minor = d.devt?.minor;
+    let minor = d.devt?.minor();
     let mode = match minor {
         // /dev/autofs (Linux AUTOFS_MINOR = 235)
         235 => 0o600,
@@ -568,4 +605,36 @@ pub fn register_builtin_chardevs() {
         Class::register("misc", box_nofail(MiscClassOps), false, None).expect("misc class")
     });
     crate::fs::filesystems::autofs::init_autofs_dev();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DevId;
+
+    #[test]
+    fn dev_t_layout_is_linux() {
+        // MKDEV: 12 bits of major over 20 of minor
+        let d = DevId::new(259, 65537);
+        assert_eq!(d.encode(), (259 << 20) | 65537);
+        assert_eq!((d.major(), d.minor()), (259, 65537));
+        assert_eq!(DevId::decode(d.encode()), d);
+        assert_eq!(DevId::new(0xfff, 0xfffff).encode(), u32::MAX);
+        assert_eq!(DevId::try_new(0x1000, 0), None);
+        assert_eq!(DevId::try_new(0, 0x10_0000), None);
+        // MKDEV keeps no bound: a wide minor reaches the major
+        assert_eq!(DevId::mkdev(1, 0x20_0003), DevId::new(3, 3));
+    }
+
+    #[test]
+    fn user_dev_t_is_new_encode_dev() {
+        // new_encode_dev: minor 0..8, major 8..20, minor's rest 20..32
+        assert_eq!(DevId::new(1, 3).to_user(), 0x103);
+        assert_eq!(DevId::new(200, 65536).to_user(), 0x1000_c800);
+        assert_eq!(DevId::new(0xfff, 0xfffff).to_user(), u32::MAX);
+        for u in [0, 0x103, 0x1000_c800, 0xabcd_e123, u32::MAX] {
+            assert_eq!(DevId::from_user(u).to_user(), u);
+        }
+        let d = DevId::from_user(0xabcd_e123);
+        assert_eq!((d.major(), d.minor()), (0xde1, 0xabc23));
+    }
 }

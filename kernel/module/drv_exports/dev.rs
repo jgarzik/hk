@@ -687,7 +687,15 @@ pub unsafe extern "C" fn hk_device_create(
         // SAFETY: `a.class`, when non-null, is a live `Arc<Class>` pointer.
         Some(Arc::clone(&*unsafe { class_arc_borrow(a.class) }))
     };
-    let devt = a.has_devt.then(|| DevId::new(a.major, a.minor));
+    let devt = if a.has_devt {
+        let Some(d) = DevId::try_new(a.major, u32::from(a.minor)) else {
+            set_err(err_out, KernelError::InvalidArgument);
+            return core::ptr::null_mut();
+        };
+        Some(d)
+    } else {
+        None
+    };
 
     let info = DeviceInfo {
         name,

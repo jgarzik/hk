@@ -373,7 +373,7 @@ pub fn register_gfx_device(driver: Arc<dyn GfxDriver>) -> Result<u32, GfxError> 
         .ok_or(GfxError::NoMemory)?;
 
     let chardev = try_arc(GfxCharDevice::new(driver, minor)?).map_err(|_| GfxError::NoMemory)?;
-    let dev_id = DevId::new(GFX_MAJOR, minor as u16);
+    let dev_id = DevId::new(GFX_MAJOR, minor);
 
     devs.try_reserve(1).map_err(|_| GfxError::NoMemory)?;
     // Register with character device subsystem
@@ -410,7 +410,7 @@ pub fn unregister_gfx_device(minor: u32) {
         let devs = GFX_DEVICES.read();
         devs.iter().find(|d| d.minor == minor).cloned()
     };
-    let dev_id = DevId::new(GFX_MAJOR, minor as u16);
+    let dev_id = DevId::new(GFX_MAJOR, minor);
     crate::fs::chardev::unregister_chardev(dev_id);
     if let Some(ch) = target {
         let sys_dev = ch.sysfs_dev.lock().take();

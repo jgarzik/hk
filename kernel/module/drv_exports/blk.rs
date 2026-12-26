@@ -394,6 +394,7 @@ pub unsafe extern "C" fn hk_disk_add(
         let mq_borrow = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(mq.cast::<BlkMq>()) });
         RequestQueue::new_mq_arc(Arc::clone(&mq_borrow), ql, cache)
     };
+    let first_minor = u32::from(first_minor);
     let disk = match Disk::new(major, first_minor, minors, dname, sectors, q, read_only) {
         Ok(d) => d,
         Err(e) => {

@@ -206,17 +206,18 @@ pub fn do_rmdir(dirfd: i32, path: &[u8]) -> Result<(), KernelError> {
 }
 
 /// sys_mknod - create a special or ordinary file
-pub fn sys_mknod(pathname_ptr: UserPtr<u8>, mode: u32, dev: u64) -> KernelResult<()> {
+pub fn sys_mknod(pathname_ptr: UserPtr<u8>, mode: u32, dev: u32) -> KernelResult<()> {
     sys_mknodat(AT_FDCWD, pathname_ptr, mode, dev)
 }
 
 /// sys_mknodat - create a special or ordinary file relative to directory fd
 ///
-/// Device nodes need CAP_MKNOD (checked after the parent's permission,
-/// like vfs_mknod). Sockets get an S_IFSOCK inode (connectable only
+/// `dev` is a user dev_t in 32 bits (Linux: unsigned int, decoded by
+/// new_decode_dev). Device nodes need CAP_MKNOD (checked after the
+/// parent's permission, like vfs_mknod). Sockets get an S_IFSOCK inode (connectable only
 /// once an AF_UNIX socket binds it, so a mknod'ed one refuses
 /// connections); FIFOs open with `FIFO_FOPS` backed by an inode pipe.
-pub fn sys_mknodat(dirfd: i32, pathname_ptr: UserPtr<u8>, mode: u32, dev: u64) -> KernelResult<()> {
+pub fn sys_mknodat(dirfd: i32, pathname_ptr: UserPtr<u8>, mode: u32, dev: u32) -> KernelResult<()> {
     const S_IFREG: u32 = 0o100000;
     const S_IFCHR: u32 = 0o020000;
     const S_IFBLK: u32 = 0o060000;
@@ -251,10 +252,10 @@ pub fn sys_mknodat(dirfd: i32, pathname_ptr: UserPtr<u8>, mode: u32, dev: u64) -
             }
             S_IFSOCK => dir
                 .i_op()
-                .mknod(dir, name, InodeMode::socket(perm), DevId::from_user(0)),
+                .mknod(dir, name, InodeMode::socket(perm), DevId::null()),
             S_IFIFO => dir
                 .i_op()
-                .mknod(dir, name, InodeMode::fifo(perm), DevId::from_user(0)),
+                .mknod(dir, name, InodeMode::fifo(perm), DevId::null()),
             _ => dir.i_op().create(dir, name, InodeMode::regular(perm)),
         }
     })
@@ -272,7 +273,7 @@ pub fn mknod_sock(path: &[u8], perm: u16) -> Result<super::path_ref::Path, Kerne
     let d = create_entry(&p, |dir, c| {
         let perm = dac::create_mode(c, dir, perm);
         dir.i_op()
-            .mknod(dir, &p.name, InodeMode::socket(perm), DevId::from_user(0))
+            .mknod(dir, &p.name, InodeMode::socket(perm), DevId::null())
     })
     .map_err(no_op_eperm)?;
     Ok(super::path_ref::Path::new(p.mnt, d))

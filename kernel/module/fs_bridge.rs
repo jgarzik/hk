@@ -916,7 +916,7 @@ impl InodeOps for ModInodeOps {
             name.as_ptr(),
             name.len(),
             mode.raw(),
-            rdev.to_user(),
+            u64::from(rdev.to_user()),
             &raw mut err,
         );
         if ptr.is_null() {

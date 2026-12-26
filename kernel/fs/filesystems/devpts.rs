@@ -46,8 +46,8 @@ pub const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
 
 /// Linux NR_UNIX98_PTY_DEFAULT
 const PTY_DEFAULT_MAX: u32 = 4096;
-/// 8 Unix98 pty slave majors (136..=143) * 65536 minors per u16 DevMinor
-const PTY_HARD_MAX: u32 = 8 * 65536;
+/// Linux NR_UNIX98_PTY_MAX: the minors of the pty slave major
+const PTY_HARD_MAX: u32 = 1 << crate::fs::chardev::MINORBITS;
 
 /// Mount options (Linux pts_mount_opts)
 #[derive(Clone, Copy)]
@@ -177,12 +177,10 @@ pub fn pty_free_index(pool: &Weak<PtsIda>, idx: u32) {
     pool.count.fetch_sub(1, Ordering::AcqRel);
 }
 
-/// Device ID for Unix98 pty slave index `idx`.
+/// Device ID for Unix98 pty slave index `idx` (below `PTY_HARD_MAX`):
+/// the index is the minor (Linux pts_driver, minor_start 0)
 pub fn slave_dev_id(idx: u32) -> DevId {
-    DevId::new(
-        major::UNIX98_PTY_SLAVE_MAJOR + (idx >> 16) as u16,
-        (idx & 0xffff) as u16,
-    )
+    DevId::new(major::UNIX98_PTY_SLAVE_MAJOR, idx)
 }
 
 /// Create `/dev/pts/<idx>` in `sb` (Linux `devpts_pty_new`).

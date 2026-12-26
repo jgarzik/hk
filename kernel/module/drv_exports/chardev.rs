@@ -336,7 +336,9 @@ pub unsafe extern "C" fn hk_register_chardev(
         Ok(a) => a,
         Err(e) => return e.to_errno_neg(),
     };
-    let devt = DevId::new(major, minor);
+    let Some(devt) = DevId::try_new(major, u32::from(minor)) else {
+        return KernelError::InvalidArgument.to_errno_neg();
+    };
     {
         let mut map = MOD_CHARDEVS.write();
         if map.contains_key(&devt) {
@@ -356,7 +358,10 @@ export_symbol!(hk_register_chardev);
 /// Unregister a module character device at `(major, minor)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_unregister_chardev(major: u16, minor: u16) {
-    let devt = DevId::new(major, minor);
+    // Nothing was registered under a number that is no dev_t
+    let Some(devt) = DevId::try_new(major, u32::from(minor)) else {
+        return;
+    };
     let removed = MOD_CHARDEVS.write().remove(&devt);
     drop(removed);
     chardev::unregister_chardev(devt);
@@ -439,7 +444,8 @@ pub unsafe extern "C" fn hk_file_flags(file: *const HkFile) -> u32 {
 }
 export_symbol!(hk_file_flags);
 
-/// Read `file`'s inode `rdev` (`(major, minor)`). Returns `true` if present.
+/// Read `file`'s inode `rdev` (`(major, minor)`). Returns `true` if present
+/// and the ABI's 16-bit minor holds it (every module device's does).
 ///
 /// # Safety
 /// `file`, `major_out`, and `minor_out` must be valid.
@@ -457,10 +463,13 @@ pub unsafe extern "C" fn hk_file_rdev(
     let Some(ino) = f.get_inode() else {
         return false;
     };
+    let Ok(minor) = u16::try_from(ino.rdev.minor()) else {
+        return false;
+    };
     // SAFETY: caller contract.
     unsafe {
-        *major_out = ino.rdev.major;
-        *minor_out = ino.rdev.minor;
+        *major_out = ino.rdev.major();
+        *minor_out = minor;
     }
     true
 }

@@ -698,7 +698,7 @@ fn serial8250_timeout(t: &TimerList) {
 static SERIAL_TTYS: spin::Once<[Arc<Tty>; 2]> = spin::Once::new();
 
 /// ttyS<n> is (4, 64 + n) (Linux devices.txt)
-const fn ttys_dev(n: u16) -> DevId {
+const fn ttys_dev(n: u32) -> DevId {
     DevId::new(major::TTYS, 64 + n)
 }
 
@@ -755,7 +755,7 @@ impl crate::irq::IrqHandler for PortIrq {
 /// The serial ports' ttys (Linux serial8250 ports), allocated post-heap.
 pub fn serial_ttys() -> &'static [Arc<Tty>] {
     SERIAL_TTYS.call_once(|| {
-        let make = |con: &'static SerialConsole, n: u16| {
+        let make = |con: &'static SerialConsole, n: u32| {
             let drv: Arc<dyn TtyDriver> = arc_nofail(UartTty(con.driver));
             let tty = Tty::new_arc(con.name, ttys_dev(n), drv);
             con.tty.call_once(|| tty.clone());

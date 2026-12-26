@@ -247,7 +247,8 @@ export_symbol!(hk_sb_flag_word);
 // Inode creation, lifecycle, metadata, and page cache
 // ============================================================================
 
-/// Allocate a new VFS inode on `sb`, returning an owned `*mut HkInode` (null on ENOMEM).
+/// Allocate a new VFS inode on `sb`, returning an owned `*mut HkInode` (null
+/// on ENOMEM, or for an `rdev` that is no user dev_t).
 ///
 /// # Safety
 /// `sb` must be a valid `*const HkSb` of a registered module filesystem.
@@ -273,6 +274,10 @@ pub unsafe extern "C" fn hk_inode_new(
         return core::ptr::null_mut();
     };
     let Some(sb_arc) = msd.sb.upgrade() else {
+        return core::ptr::null_mut();
+    };
+    // A user dev_t has 32 bits (Linux new_decode_dev)
+    let Ok(rdev) = u32::try_from(rdev) else {
         return core::ptr::null_mut();
     };
     let fs = &msd.fs;
@@ -536,7 +541,7 @@ export_symbol!(hk_inode_blkbits);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_inode_rdev(inode: *const HkInode) -> u64 {
     // SAFETY: caller contract.
-    unsafe { inode_ref(inode) }.rdev.to_user()
+    u64::from(unsafe { inode_ref(inode) }.rdev.to_user())
 }
 export_symbol!(hk_inode_rdev);
 

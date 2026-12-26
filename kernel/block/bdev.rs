@@ -98,7 +98,7 @@ impl BlockDevice {
         name: String,
         part_volname: Option<String>,
     ) -> Result<Self, KernelError> {
-        let dev = DevId::new(disk.major, disk.first_minor + partno);
+        let dev = DevId::new(disk.major, disk.first_minor + u32::from(partno));
         let bd_inode = crate::fs::pageio::blkdev_ops::bdev_inode(dev, nr_sects << SECTOR_SHIFT)?;
         Ok(Self {
             disk,
