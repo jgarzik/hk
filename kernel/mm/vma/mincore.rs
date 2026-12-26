@@ -67,6 +67,9 @@ fn do_mincore(
         return Ok(n);
     }
     let cache = vma.inode();
+    // The file page mapped at `addr` (Linux linear_page_index; a VMA's
+    // `pgoff` here is its anonymous index, its file offset is `offset`)
+    let index = (vma.offset() + (addr - vma.start())) / PAGE_SIZE;
     let t = PgTables::new(mm, &map);
     for (i, b) in buf[..n].iter_mut().enumerate() {
         let at = addr + i as u64 * PAGE_SIZE;
@@ -75,7 +78,7 @@ fn do_mincore(
             Slot::Swap(e) => mincore_swap(e),
             Slot::None => cache
                 .as_ref()
-                .is_some_and(|i| filemap::mincore_page(i.i_mapping(), vma.index_of(at))),
+                .is_some_and(|c| filemap::mincore_page(c.i_mapping(), index + i as u64)),
         });
     }
     Ok(n)
