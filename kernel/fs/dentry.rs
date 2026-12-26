@@ -2104,10 +2104,6 @@ pub struct DcacheShrinker;
 pub static DCACHE_SHRINKER: DcacheShrinker = DcacheShrinker;
 
 impl crate::mm::reclaim::shrinker::Shrinker for DcacheShrinker {
-    fn name(&self) -> &'static str {
-        "dcache"
-    }
-
     fn count_objects(&self, _sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         dcache_lru_count()
     }

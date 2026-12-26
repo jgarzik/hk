@@ -1339,9 +1339,6 @@ layout (file splits and moves), C6 redesign.
   `fs/seq_file.rs` module doc narrates a merge and a deleted file;
   `fs/chardev.rs` cites a nonexistent tty.txt; the `fs/mount/api.rs`
   module doc.
-- **mm: `Shrinker::name` has no reader** (C2). The trait method
-  (`mm/reclaim/shrinker.rs`) sits under `expect(dead_code)`; the slab,
-  dcache and buffer-LRU shrinkers implement it. Delete it.
 - **mm: test-only VMA API** (C2). No production caller: `VmaCursor`
   `start`, `prev`, `next_vma`, `move_prev`, `seek`;
   `VmaMap::cursor_first`/`cursor_last`; the `Vma` predicates

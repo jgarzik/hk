@@ -906,10 +906,6 @@ pub struct SlabShrinker;
 pub static SLAB_SHRINKER: SlabShrinker = SlabShrinker;
 
 impl crate::mm::reclaim::shrinker::Shrinker for SlabShrinker {
-    fn name(&self) -> &'static str {
-        "slab_empty"
-    }
-
     fn count_objects(&self, _sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         empty_slab_pages()
     }

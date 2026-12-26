@@ -2597,10 +2597,6 @@ pub struct BhLruShrinker;
 pub static BH_LRU_SHRINKER: BhLruShrinker = BhLruShrinker;
 
 impl crate::mm::reclaim::shrinker::Shrinker for BhLruShrinker {
-    fn name(&self) -> &'static str {
-        "bh_lru"
-    }
-
     fn count_objects(&self, _sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         count_bh_lrus()
     }
