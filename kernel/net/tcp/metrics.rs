@@ -207,7 +207,7 @@ pub fn cache_set(net: Key, saddr: IpAddr, daddr: IpAddr, f: &FoCache, now: u64) 
             i
         }
         None => {
-            if with_gfp(Gfp::ATOMIC, || b.try_reserve(1)).is_err() {
+            if with_gfp(Gfp::ATOMIC, || crate::util::kmem::try_reserve(&mut *b, 1)).is_err() {
                 return;
             }
             b.push(fresh);

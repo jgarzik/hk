@@ -59,7 +59,6 @@
 use crate::util::kalloc::{try_arc_gfp, with_gfp};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::alloc::page_alloc::Gfp;
@@ -855,11 +854,7 @@ impl NeighHash {
     /// neigh_hash_alloc: GFP_ATOMIC, it grows under the table lock)
     fn alloc(shift: u32) -> Result<Arc<Self>, KernelError> {
         with_gfp(Gfp::ATOMIC, || {
-            let n = 1usize << shift;
-            let mut v = Vec::new();
-            v.try_reserve_exact(n)
-                .map_err(|_| KernelError::OutOfMemory)?;
-            v.extend((0..n).map(|_| RcuHList::new()));
+            let v = crate::util::kmem::try_vec_with(1usize << shift, RcuHList::new)?;
             // Linux neigh_get_hash_rnd: odd
             let rnd = core::array::from_fn(|_| crate::random::get_random_u32() | 1);
             try_arc_gfp(

@@ -534,11 +534,10 @@ impl NhExceptions {
             return Some(h);
         }
         let h = crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
-            let mut v = alloc::vec::Vec::new();
-            v.try_reserve_exact(FNHE_HASH_SIZE).ok()?;
-            v.extend((0..FNHE_HASH_SIZE).map(|_| FnheChain::new()));
-            Some(v.into_boxed_slice())
-        })?;
+            crate::util::kmem::try_vec_with(FNHE_HASH_SIZE, FnheChain::new)
+        })
+        .ok()?
+        .into_boxed_slice();
         // Writers hold FNHE_LOCK: no other call_once races this one
         Some(self.0.call_once(|| h))
     }

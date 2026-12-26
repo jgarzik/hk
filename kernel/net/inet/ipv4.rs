@@ -888,7 +888,10 @@ pub fn fragment(skb: &SkBuff, mtu: usize) -> Result<Vec<Box<SkBuff>>, KernelErro
         ..Default::default()
     };
     crate::net::inet::options::fragment(&mut later[..ihl], &mut m);
+    // The list is made whole before the first fragment: a push that
+    // grew it would be an allocation with no error path
     let mut out = Vec::new();
+    crate::util::kmem::try_reserve(&mut out, payload.len().div_ceil(room))?;
     let mut off = 0;
     while off < payload.len() {
         let len = room.min(payload.len() - off);

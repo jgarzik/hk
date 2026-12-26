@@ -129,7 +129,7 @@ impl Pmtu6Table {
             l.remove(0);
         }
         crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
-            if l.try_reserve(1).is_ok() {
+            if crate::util::kmem::try_reserve(&mut *l, 1).is_ok() {
                 l.push(Pmtu6Entry {
                     daddr,
                     oif,

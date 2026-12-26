@@ -553,7 +553,10 @@ pub fn fragment_ipv6(p: Frag6Params, payload: &[u8]) -> Result<Vec<Box<SkBuff>>,
     if max_frag_payload == 0 {
         return Err(KernelError::MessageTooLong);
     }
+    // The list is made whole before the first fragment: a push that
+    // grew it would be an allocation with no error path
     let mut out = Vec::new();
+    crate::util::kmem::try_reserve(&mut out, payload.len().div_ceil(max_frag_payload))?;
     let mut offset = 0usize;
     while offset < payload.len() {
         let rem = payload.len() - offset;
