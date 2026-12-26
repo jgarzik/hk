@@ -1280,13 +1280,16 @@ impl Inode {
     }
 
     /// What a new inode starts with (Linux new_inode's caller filling
-    /// in i_mode, i_uid, ...), for [`Inode::alloc`]
-    ///
-    /// # Arguments
-    /// * `mtime` - Modification time (atime and ctime are initialized to same value)
-    // The inode itself is built in place by `alloc` (it is too large to
-    // pass by value)
-    #[expect(clippy::too_many_arguments, clippy::new_ret_no_self)]
+    /// in i_mode, i_uid, ...), for [`Inode::alloc`]; atime and ctime
+    /// start as `mtime`
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields Linux's callers of new_inode set one by one"
+    )]
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "an inode is too large to pass by value: `alloc` builds it in place from this"
+    )]
     pub fn new(
         ino: InodeId,
         mode: InodeMode,
@@ -1313,11 +1316,10 @@ impl Inode {
     }
 
     /// A new device inode's start, for [`Inode::alloc`]
-    ///
-    /// # Arguments
-    /// * `rdev` - Device ID (major/minor numbers)
-    /// * `mtime` - Modification time
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "`Inode::new`'s fields with the device number (Linux init_special_inode)"
+    )]
     pub fn new_device(
         ino: InodeId,
         mode: InodeMode,
