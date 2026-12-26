@@ -1530,13 +1530,6 @@ layout (file splits and moves), C6 redesign.
   on the key and on each keyring it descends into: a key without
   SEARCH for the caller is not possessed there, so its possessor
   permissions do not apply. Test the permission in the reach walk.
-- **module: handles made from `&T` are turned back into `Arc`** (C1).
-  `ModNetDevOps::open` and `stop` (`module/drv_exports/net.rs`) hand
-  modules `ptr::from_ref` of a `&NetDevice`; `hk_netif_receive_skb` and
-  `hk_netdev_downgrade` then run `Arc::from_raw` on such a handle,
-  reaching the counts outside the reference's provenance
-  (`doc/UNSAFE.md` rule 7). Give the `NetDeviceOps` methods `&Arc<T>`
-  and pass `Arc::as_ptr`, as the driver core's callbacks do.
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).

@@ -153,7 +153,7 @@ declared in `unsafe extern` blocks and only their addresses are used
   is made from an `Arc` that is held, by `Arc::as_ptr` or
   `Arc::into_raw`, never from a `&T`: a reference reaches the value,
   not the counts beside it. A callback that hands out such a handle
-  takes `&Arc<T>` (`BusOps`, `ClassOps`), which also
+  takes `&Arc<T>` (`BusOps`, `ClassOps`, `NetDeviceOps`), which also
   shows that the value is in an `Arc`.
 
 ### 8. Device memory

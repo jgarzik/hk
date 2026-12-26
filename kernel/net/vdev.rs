@@ -105,7 +105,7 @@ impl NetDeviceOps for DummyOps {
     }
 
     /// Linux dummy_change_carrier
-    fn change_carrier(&self, dev: &NetDevice, on: bool) -> Result<(), KernelError> {
+    fn change_carrier(&self, dev: &Arc<NetDevice>, on: bool) -> Result<(), KernelError> {
         if on {
             dev.netif_carrier_on();
         } else {
@@ -222,7 +222,7 @@ impl NetDeviceOps for VethOps {
         ETH_MAX_MTU
     }
 
-    fn open(&self, dev: &NetDevice) -> Result<(), KernelError> {
+    fn open(&self, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
         let peer = self.peer().ok_or(KernelError::NotConnected)?;
         if peer.is_up() {
             dev.netif_carrier_on();
@@ -231,7 +231,7 @@ impl NetDeviceOps for VethOps {
         Ok(())
     }
 
-    fn stop(&self, dev: &NetDevice) -> Result<(), KernelError> {
+    fn stop(&self, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
         dev.netif_carrier_off();
         if let Some(peer) = self.peer() {
             peer.netif_carrier_off();

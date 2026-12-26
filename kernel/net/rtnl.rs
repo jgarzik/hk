@@ -95,7 +95,11 @@ pub fn dev_change_flags(
 /// Store the flags userspace may change, open or close the device for
 /// IFF_UP, count the administrator's IFF_PROMISC and IFF_ALLMULTI (Linux
 /// __dev_change_flags); everything else is ignored. Nothing is announced.
-pub(crate) fn change_flags(rtnl: &RtnlGuard, dev: &NetDevice, new: u32) -> Result<(), KernelError> {
+pub(crate) fn change_flags(
+    rtnl: &RtnlGuard,
+    dev: &Arc<NetDevice>,
+    new: u32,
+) -> Result<(), KernelError> {
     dev.set_flags(new);
     let r = match (dev.is_up(), new & flags::IFF_UP != 0) {
         (false, true) => dev.open(),
@@ -902,7 +906,7 @@ mod tests {
             Ok(())
         }
 
-        fn open(&self, dev: &NetDevice) -> Result<(), KernelError> {
+        fn open(&self, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
             assert!(dev.netif_running());
             self.opens_left
                 .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
@@ -910,7 +914,7 @@ mod tests {
                 .map_err(|_| KernelError::Io)
         }
 
-        fn stop(&self, dev: &NetDevice) -> Result<(), KernelError> {
+        fn stop(&self, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
             assert!(!dev.netif_running());
             self.stops.fetch_add(1, Relaxed);
             Ok(())

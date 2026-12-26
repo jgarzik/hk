@@ -244,7 +244,9 @@ export_symbol!(hk_skb_free);
 /// attaching `dev` as `skb.dev`.
 ///
 /// # Safety
-/// `dev` must be a valid `*const HkNetDev`; `skb` must be an owned `*mut HkSkb`.
+/// `dev` must be null or a live `*const HkNetDev` the kernel handed out
+/// (every one is made from an `Arc<NetDevice>`); `skb` must be an owned
+/// `*mut HkSkb`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_netif_receive_skb(dev: *const HkNetDev, skb: *mut HkSkb) {
     if skb.is_null() {
@@ -253,7 +255,8 @@ pub unsafe extern "C" fn hk_netif_receive_skb(dev: *const HkNetDev, skb: *mut Hk
     // SAFETY: caller transfers ownership of `skb`.
     let mut s = unsafe { Box::from_raw(skb.cast::<SkBuff>()) };
     if !dev.is_null() {
-        // SAFETY: `dev` is a live `Arc<NetDevice>`; borrow and clone.
+        // SAFETY: caller contract: the handle came from an
+        // `Arc<NetDevice>` that is still held; borrow and clone.
         let d = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(dev.cast::<NetDevice>()) });
         s.dev = Some(Arc::clone(&d));
     }
@@ -332,12 +335,12 @@ impl NetDeviceOps for ModNetDevOps {
         }
     }
 
-    fn open(&self, dev: &NetDevice) -> Result<(), KernelError> {
+    fn open(&self, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
         let Some(f) = self.ops.open else {
             return Ok(());
         };
         // SAFETY: `dev` is live for the duration of `open`.
-        let rc = unsafe { f(self.ops.ctx, core::ptr::from_ref(dev).cast::<HkNetDev>()) };
+        let rc = unsafe { f(self.ops.ctx, Arc::as_ptr(dev).cast::<HkNetDev>()) };
         if rc == 0 {
             Ok(())
         } else {
@@ -345,12 +348,12 @@ impl NetDeviceOps for ModNetDevOps {
         }
     }
 
-    fn stop(&self, dev: &NetDevice) -> Result<(), KernelError> {
+    fn stop(&self, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
         let Some(f) = self.ops.stop else {
             return Ok(());
         };
         // SAFETY: `dev` is live for the duration of `stop`.
-        let rc = unsafe { f(self.ops.ctx, core::ptr::from_ref(dev).cast::<HkNetDev>()) };
+        let rc = unsafe { f(self.ops.ctx, Arc::as_ptr(dev).cast::<HkNetDev>()) };
         if rc == 0 {
             Ok(())
         } else {

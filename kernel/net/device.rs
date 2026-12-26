@@ -127,11 +127,11 @@ pub trait NetDeviceOps: Send + Sync {
     /// Open/start the interface (Linux ndo_open; called under RTNL with
     /// the device going up). Drivers report the current link state with
     /// `netif_carrier_on/off` from here.
-    fn open(&self, _dev: &NetDevice) -> Result<(), KernelError> {
+    fn open(&self, _dev: &Arc<NetDevice>) -> Result<(), KernelError> {
         Ok(())
     }
 
-    fn stop(&self, _dev: &NetDevice) -> Result<(), KernelError> {
+    fn stop(&self, _dev: &Arc<NetDevice>) -> Result<(), KernelError> {
         Ok(())
     }
 
@@ -142,7 +142,7 @@ pub trait NetDeviceOps: Send + Sync {
     }
 
     /// Pretend the carrier is on or off (Linux ndo_change_carrier)
-    fn change_carrier(&self, _dev: &NetDevice, _on: bool) -> Result<(), KernelError> {
+    fn change_carrier(&self, _dev: &Arc<NetDevice>, _on: bool) -> Result<(), KernelError> {
         Err(KernelError::OperationNotSupported)
     }
 
@@ -833,7 +833,7 @@ impl NetDevice {
     }
 
     /// Linux netif_change_carrier (RTNL held)
-    pub(crate) fn change_carrier(&self, on: bool) -> Result<(), KernelError> {
+    pub(crate) fn change_carrier(self: &Arc<Self>, on: bool) -> Result<(), KernelError> {
         let ops = self.ops().ok_or(KernelError::NoDevice)?;
         ops.change_carrier(self, on)
     }
@@ -932,7 +932,7 @@ impl NetDevice {
     /// Open the device (RTNL held; see `rtnl::dev_change_flags`). Like
     /// Linux __dev_open, running is set before the driver's open, so a
     /// poll scheduled by an interrupt it enables re-enables them.
-    pub(crate) fn open(&self) -> Result<(), KernelError> {
+    pub(crate) fn open(self: &Arc<Self>) -> Result<(), KernelError> {
         let ops = self.ops().ok_or(KernelError::NoDevice)?;
         self.running.store(true, Ordering::SeqCst);
         if let Err(e) = ops.open(self) {
@@ -948,7 +948,7 @@ impl NetDevice {
 
     /// Close the device (RTNL held; Linux __dev_close: running is
     /// cleared before the driver's stop, which disables NAPI)
-    pub(crate) fn close(&self) {
+    pub(crate) fn close(self: &Arc<Self>) {
         self.flags.fetch_and(!flags::IFF_UP, Ordering::AcqRel);
         self.running.store(false, Ordering::SeqCst);
         // Linux dev_deactivate_many
@@ -961,7 +961,7 @@ impl NetDevice {
     /// Stop the driver and open it again, the device staying up (RTNL
     /// held; see `rtnl::dev_restart`). If it does not open, the device is
     /// down.
-    pub(crate) fn restart(&self) -> Result<(), KernelError> {
+    pub(crate) fn restart(self: &Arc<Self>) -> Result<(), KernelError> {
         let ops = self.ops().ok_or(KernelError::NoDevice)?;
         self.running.store(false, Ordering::SeqCst);
         let _ = ops.stop(self);
