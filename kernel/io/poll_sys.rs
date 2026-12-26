@@ -8,6 +8,7 @@ use crate::signal::SigSet;
 use crate::signal::restart::{RestartBlock, set_restart};
 use crate::time::uapi::{LinuxTimespec, LinuxTimeval};
 use crate::uaccess::UserPtr;
+use crate::util::bitmap;
 use crate::util::error::KernelResult;
 
 use crate::fs::syscall::current_fd_table;
@@ -405,7 +406,7 @@ fn do_select_internal(
     ];
     let words = n.div_ceil(64);
     let mut out = [try_vec(words, 0)?, try_vec(words, 0)?, try_vec(words, 0)?];
-    let bit = |v: &[u64], fd: usize| v.get(fd / 64).is_some_and(|w| w & (1 << (fd % 64)) != 0);
+    let bit = |v: &[u64], fd: usize| fd < v.len() * bitmap::BITS && bitmap::test_bit(v, fd);
 
     // Sized for the fds asked about (not nfds: select(FD_SETSIZE) with a
     // few bits set is the common case); only a select that may sleep
@@ -451,7 +452,7 @@ fn do_select_internal(
             let hits = [r && rr, w && wr, x && xr];
             for (o, hit) in out.iter_mut().zip(hits) {
                 if hit {
-                    o[fd / 64] |= 1 << (fd % 64);
+                    bitmap::set_bit(o, fd);
                 }
             }
             // Each set bit counts (Linux do_select: retval per set)

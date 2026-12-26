@@ -31,6 +31,7 @@ use alloc::vec::Vec;
 
 use super::insn::*;
 use super::interp::{self, BPF_CMPXCHG, BPF_FETCH, BPF_MEMSX, BPF_XCHG};
+use crate::util::bitmap;
 use crate::util::error::KernelError;
 
 /// Most instructions processed over all paths (Linux
@@ -263,13 +264,12 @@ impl State {
     }
 
     fn written(&self, at: usize, size: usize) -> bool {
-        (at..at + size).all(|b| self.init[b / 64] & (1 << (b % 64)) != 0)
+        let end = at + size;
+        bitmap::find_next_zero_bit(&self.init, end, at) == end
     }
 
     fn mark(&mut self, at: usize, size: usize) {
-        for b in at..at + size {
-            self.init[b / 64] |= 1 << (b % 64);
-        }
+        bitmap::set(&mut self.init, at, size);
     }
 
     fn has_spill(&self, at: usize, size: usize) -> bool {
@@ -282,10 +282,7 @@ impl State {
     fn clobber_spill(&mut self, at: usize, size: usize) {
         for slot in (at / 8)..=((at + size - 1) / 8) {
             if self.spill[slot].take().is_some() {
-                let base = slot * 8;
-                for b in base..base + 8 {
-                    self.init[b / 64] &= !(1u64 << (b % 64));
-                }
+                bitmap::clear(&mut self.init, slot * 8, 8);
             }
         }
     }

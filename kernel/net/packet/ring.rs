@@ -31,6 +31,7 @@ use crate::net::core::dev::Tap;
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
 use crate::net::skb::data::View;
 use crate::net::socket::{AF_PACKET, SOCK_DGRAM};
+use crate::util::bitmap;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
@@ -249,15 +250,14 @@ pub struct RxRing {
 
 impl RxRing {
     fn owned(&self, i: u32) -> bool {
-        self.owner_map[(i / 64) as usize] & (1 << (i % 64)) != 0
+        bitmap::test_bit(&self.owner_map, i as usize)
     }
 
     fn set_owned(&mut self, i: u32, on: bool) {
-        let w = &mut self.owner_map[(i / 64) as usize];
         if on {
-            *w |= 1 << (i % 64);
+            bitmap::set_bit(&mut self.owner_map, i as usize);
         } else {
-            *w &= !(1 << (i % 64));
+            bitmap::clear_bit(&mut self.owner_map, i as usize);
         }
     }
 

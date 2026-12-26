@@ -28,6 +28,7 @@ use crate::hw::mmio::IoMem;
 use crate::irq::MsiMsg;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::IrqSpinlock;
+use crate::util::bitmap;
 use crate::util::cpumask::NR_CPUS;
 
 /// First kernel IRQ number assigned to ITS LPIs (above every SPI).
@@ -242,12 +243,9 @@ impl ItsDevice {
             if base + count > self.max_events {
                 break;
             }
-            let free =
-                (base..base + count).all(|e| self.event_used[e / 64] & (1u64 << (e % 64)) == 0);
-            if free {
-                for e in base..base + count {
-                    self.event_used[e / 64] |= 1u64 << (e % 64);
-                }
+            let end = base + count;
+            if bitmap::find_next_bit(&self.event_used, end, base) == end {
+                bitmap::set(&mut self.event_used, base, count);
                 return Some(base as u32);
             }
         }
@@ -257,7 +255,7 @@ impl ItsDevice {
     fn free_event(&mut self, event_id: u32) {
         let e = event_id as usize;
         if e < self.max_events {
-            self.event_used[e / 64] &= !(1u64 << (e % 64));
+            bitmap::clear_bit(&mut self.event_used, e);
         }
     }
 }

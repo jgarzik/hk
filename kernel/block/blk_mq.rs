@@ -66,6 +66,7 @@ use crate::sync::waitqueue::WaitQueue;
 use crate::task::workqueue::{
     DelayedWork, Work, Workqueue, wq_flags::WQ_HIGHPRI, wq_flags::WQ_MEM_RECLAIM,
 };
+use crate::util::bitmap;
 use crate::util::cpumask::NR_CPUS;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::KVec;
@@ -284,11 +285,11 @@ struct HctxSet([u64; NR_CPUS.div_ceil(64)]);
 
 impl HctxSet {
     fn add(&mut self, h: usize) {
-        self.0[h / 64] |= 1 << (h % 64);
+        bitmap::set_bit(&mut self.0, h);
     }
 
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..NR_CPUS).filter(|&h| self.0[h / 64] & (1 << (h % 64)) != 0)
+        bitmap::iter(&self.0, NR_CPUS)
     }
 }
 

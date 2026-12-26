@@ -35,6 +35,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::arch::paging::{VMALLOC_AREA, VMALLOC_AREA_SIZE};
 use crate::sync::Spinlock;
+use crate::util::bitmap;
 
 const PAGE_SIZE: u64 = 4096;
 /// Pages in the area
@@ -131,13 +132,10 @@ impl<const W: usize> Map<W> {
     }
 
     fn set_used(&mut self, p: usize, n: usize, used: bool) {
-        for q in p..p + n {
-            let (w, b) = (q / 64, 1u64 << (q % 64));
-            if used {
-                self.used[w] |= b;
-            } else {
-                self.used[w] &= !b;
-            }
+        if used {
+            bitmap::set(&mut self.used, p, n);
+        } else {
+            bitmap::clear(&mut self.used, p, n);
         }
     }
 
@@ -145,9 +143,7 @@ impl<const W: usize> Map<W> {
     pub(crate) fn put(&mut self, p: usize, n: usize) {
         self.set_used(p, n, false);
         let c = self.cur;
-        for q in p..p + n {
-            self.dirty[c][q / 64] |= 1 << (q % 64);
-        }
+        bitmap::set(&mut self.dirty[c], p, n);
         self.nr_dirty[c] += n;
     }
 

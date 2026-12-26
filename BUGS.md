@@ -1588,12 +1588,6 @@ layout (file splits and moves), C6 redesign.
   Elf64 structs; `util/elf.rs` has private byte readers beside
   `util/bytes.rs` and is the exec loader, used by `task/exec.rs` alone.
   One shared ELF uapi file; the loader moves beside `task/exec.rs`.
-- **tree-wide: no util bitmap** (C3). Word-array bit scans are private
-  to `task/fdbits.rs` (`next_zero`, `next_set`, `last_set`),
-  `arch/aarch64/asid.rs` (`find_zero`), `mm/pgtable/ioremap.rs`
-  (`find_free_range`), `util/ida.rs` and `util/cpumask.rs`; a generic
-  `Bitmap<WORDS>` lives in `input/mod.rs`. Add `util/bitmap.rs` (Linux
-  lib/find_bit.c) holding the input type; convert the others.
 - **tree-wide: ID allocators** (C3). PidMap, fdbits, IPC ids and
   wrapping counters (bpf map ids, mqueue ids) move onto `util/ida.rs` or
   an IDR. `PidMap::alloc` probes one number per atomic `fetch_or` (Linux

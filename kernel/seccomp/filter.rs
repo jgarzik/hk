@@ -27,6 +27,7 @@ use alloc::vec::Vec;
 use crate::bpf::BpfInsn;
 use crate::bpf::classic::{self, Insn};
 use crate::bpf::convert;
+use crate::util::bitmap;
 use crate::util::error::KernelError;
 
 use super::{SECCOMP_RET_ACTION_FULL, SeccompData};
@@ -128,8 +129,8 @@ fn const_allow(insns: &[Insn], nr: u32) -> bool {
 fn cache_prepare(insns: &[Insn], prev: Option<&SeccompFilter>) -> [u64; CACHE_NR / 64] {
     let mut bits = prev.map_or([u64::MAX; CACHE_NR / 64], |p| p.cache);
     for nr in 0..CACHE_NR {
-        if bits[nr / 64] & (1 << (nr % 64)) != 0 && !const_allow(insns, nr as u32) {
-            bits[nr / 64] &= !(1 << (nr % 64));
+        if bitmap::test_bit(&bits, nr) && !const_allow(insns, nr as u32) {
+            bitmap::clear_bit(&mut bits, nr);
         }
     }
     bits
@@ -185,7 +186,7 @@ impl SeccompFilter {
     /// (Linux seccomp_cache_check_allow)
     pub fn cache_allows(&self, nr: u64) -> bool {
         let nr = nr as usize;
-        nr < CACHE_NR && self.cache[nr / 64] & (1 << (nr % 64)) != 0
+        nr < CACHE_NR && bitmap::test_bit(&self.cache, nr)
     }
 
     /// Run this filter and every one it stacks on: the most restrictive

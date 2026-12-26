@@ -34,6 +34,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::vmalloc::VmArea;
 use crate::arch::paging::VMSTACK_START;
 use crate::sync::Spinlock;
+use crate::util::bitmap;
 
 /// Kernel stack size (Linux THREAD_SIZE on x86-64 and arm64)
 pub const THREAD_SIZE: usize = 16 * 1024;
@@ -98,8 +99,8 @@ impl Slots {
 
     /// Free `slot`: dirty until the next flush
     fn put(&mut self, slot: usize) {
-        self.used[slot / 64] &= !(1 << (slot % 64));
-        self.dirty[slot / 64] |= 1 << (slot % 64);
+        bitmap::clear_bit(&mut self.used, slot);
+        bitmap::set_bit(&mut self.dirty, slot);
         self.nr_dirty += 1;
     }
 

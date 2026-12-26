@@ -32,6 +32,7 @@ use super::{X86_64Arch, pic};
 use crate::arch::IrqChipOps;
 use crate::irq::{ChipInfo, MsiMsg};
 use crate::sync::Spinlock;
+use crate::util::bitmap;
 use crate::util::cpumask::NR_CPUS;
 
 /// MSI device vectors (below are PIC 0x20-0x2f, timer 0x40, and IOAPIC
@@ -74,8 +75,11 @@ impl Matrix {
     fn alloc(&mut self, cpu: usize) -> Option<(usize, usize)> {
         let line = self.lines.iter().position(Option::is_none)?;
         let used = &mut self.used[cpu];
-        let v = (0..NR_DEV_VECTORS).find(|&v| used[v / 64] & (1 << (v % 64)) == 0)?;
-        used[v / 64] |= 1 << (v % 64);
+        let v = bitmap::find_next_zero_bit(used, NR_DEV_VECTORS, 0);
+        if v == NR_DEV_VECTORS {
+            return None;
+        }
+        bitmap::set_bit(used, v);
         // cpu < NR_CPUS (256 fits u16) and v < NR_DEV_VECTORS fit
         self.lines[line] = Some((cpu as u16, v as u8));
         Some((line, v))
@@ -124,17 +128,15 @@ impl Matrix {
             if v + count > NR_DEV_VECTORS {
                 break;
             }
-            let all_free = (v..v + count).all(|k| used[k / 64] & (1 << (k % 64)) == 0);
-            if all_free {
+            if bitmap::find_next_bit(used, v + count, v) == v + count {
                 base_v = Some(v);
                 break;
             }
         }
         let v0 = base_v?;
+        bitmap::set(used, v0, count);
         for i in 0..count {
-            let v = v0 + i;
-            used[v / 64] |= 1 << (v % 64);
-            self.lines[lines_out[i]] = Some((cpu as u16, v as u8));
+            self.lines[lines_out[i]] = Some((cpu as u16, (v0 + i) as u8));
         }
         Some(v0)
     }
@@ -143,7 +145,7 @@ impl Matrix {
     fn free(&mut self, line: usize) -> Option<(usize, usize)> {
         let (cpu, v) = self.lines.get_mut(line)?.take()?;
         let (cpu, v) = (usize::from(cpu), usize::from(v));
-        self.used[cpu][v / 64] &= !(1 << (v % 64));
+        bitmap::clear_bit(&mut self.used[cpu], v);
         Some((cpu, v))
     }
 }

@@ -31,6 +31,7 @@ use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use spin::Once;
 
 use crate::sync::{IrqRwLock, IrqSpinlock};
+use crate::util::bitmap;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
@@ -230,34 +231,24 @@ fn reserve_memcg_slot() -> Result<u16, KernelError> {
         if let Some(id) = reserve_from_free_mask(&mut tbl) {
             Some(id)
         } else {
-            let mut pick = None;
-            for w in 0..MEMCG_SLOT_WORDS {
-                let mut bits = tbl.live_mask[w];
-                while bits != 0 {
-                    let b = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let idx = w * 64 + b;
-                    let reusable = matches!(
-                        &tbl.slots[idx],
-                        MemcgSlot::Live { state, dead: true }
-                            if Arc::strong_count(state) == 1
-                                && state.current.load(Ordering::Acquire) <= 0
-                    );
-                    if reusable {
-                        let old = core::mem::replace(&mut tbl.slots[idx], MemcgSlot::Reserved);
-                        tbl.live_mask[w] &= !(1u64 << b);
-                        if let MemcgSlot::Live { state, .. } = old {
-                            replaced = Some(state);
-                        }
-                        pick = Some(idx as u16);
-                        break;
-                    }
+            let reusable = |tbl: &MemcgTable, idx: usize| {
+                matches!(
+                    &tbl.slots[idx],
+                    MemcgSlot::Live { state, dead: true }
+                        if Arc::strong_count(state) == 1
+                            && state.current.load(Ordering::Acquire) <= 0
+                )
+            };
+            let pick = bitmap::iter(&tbl.live_mask, MAX_MEMCG_SLOTS).find(|&i| reusable(&tbl, i));
+            pick.map(|idx| {
+                let old = core::mem::replace(&mut tbl.slots[idx], MemcgSlot::Reserved);
+                bitmap::clear_bit(&mut tbl.live_mask, idx);
+                if let MemcgSlot::Live { state, .. } = old {
+                    replaced = Some(state);
                 }
-                if pick.is_some() {
-                    break;
-                }
-            }
-            pick
+                // Below MAX_MEMCG_SLOTS
+                idx as u16
+            })
         }
     };
     // Drop any recycled Arc outside the IrqRwLock
@@ -271,17 +262,14 @@ fn try_reserve_free_slot() -> Option<u16> {
 }
 
 fn reserve_from_free_mask(tbl: &mut MemcgTable) -> Option<u16> {
-    for w in 0..MEMCG_SLOT_WORDS {
-        let bits = tbl.free_mask[w];
-        if bits != 0 {
-            let b = bits.trailing_zeros() as usize;
-            let idx = w * 64 + b;
-            tbl.free_mask[w] &= !(1u64 << b);
-            tbl.slots[idx] = MemcgSlot::Reserved;
-            return Some(idx as u16);
-        }
+    let idx = bitmap::find_first_bit(&tbl.free_mask, MAX_MEMCG_SLOTS);
+    if idx == MAX_MEMCG_SLOTS {
+        return None;
     }
-    None
+    bitmap::clear_bit(&mut tbl.free_mask, idx);
+    tbl.slots[idx] = MemcgSlot::Reserved;
+    // Below MAX_MEMCG_SLOTS
+    Some(idx as u16)
 }
 
 fn publish_memcg_slot(slot_id: u16, state: &Arc<MemoryState>) {
@@ -291,7 +279,7 @@ fn publish_memcg_slot(slot_id: u16, state: &Arc<MemoryState>) {
         state: state.clone(),
         dead: false,
     };
-    tbl.live_mask[idx / 64] |= 1u64 << (idx % 64);
+    bitmap::set_bit(&mut tbl.live_mask, idx);
 }
 
 fn cancel_memcg_slot(slot_id: u16) {
@@ -299,7 +287,7 @@ fn cancel_memcg_slot(slot_id: u16) {
     let mut tbl = MEMCG_TABLE.write();
     if matches!(tbl.slots[idx], MemcgSlot::Reserved) {
         tbl.slots[idx] = MemcgSlot::Free;
-        tbl.free_mask[idx / 64] |= 1u64 << (idx % 64);
+        bitmap::set_bit(&mut tbl.free_mask, idx);
     }
 }
 
@@ -592,23 +580,17 @@ fn subtree_slot_mask(root: &MemoryState) -> [u64; MEMCG_SLOT_WORDS] {
         return mask;
     }
     let tbl = MEMCG_TABLE.read();
-    for w in 0..MEMCG_SLOT_WORDS {
-        let mut bits = tbl.live_mask[w];
-        while bits != 0 {
-            let b = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let slot = w * 64 + b;
-            let Some(st) = tbl.get_live(slot) else {
-                continue;
-            };
-            let mut cur: Option<&MemoryState> = Some(st);
-            while let Some(c) = cur {
-                if c.slot_id == root_slot {
-                    mask[w] |= 1u64 << b;
-                    break;
-                }
-                cur = c.parent.as_deref();
+    for slot in bitmap::iter(&tbl.live_mask, MAX_MEMCG_SLOTS) {
+        let Some(st) = tbl.get_live(slot) else {
+            continue;
+        };
+        let mut cur: Option<&MemoryState> = Some(st);
+        while let Some(c) = cur {
+            if c.slot_id == root_slot {
+                bitmap::set_bit(&mut mask, slot);
+                break;
             }
+            cur = c.parent.as_deref();
         }
     }
     mask
@@ -622,7 +604,7 @@ pub fn page_matches_slot_mask(phys: u64, mask: &[u64; MEMCG_SLOT_WORDS]) -> bool
         return false;
     };
     let slot = usize::from(pg.memcg_id() & SLOT_MASK);
-    slot != 0 && slot < MAX_MEMCG_SLOTS && (mask[slot / 64] & (1u64 << (slot % 64))) != 0
+    slot != 0 && slot < MAX_MEMCG_SLOTS && bitmap::test_bit(mask, slot)
 }
 
 /// Resolve the effective `MemoryState` for `cg` (Linux `cgroup_e_css`):

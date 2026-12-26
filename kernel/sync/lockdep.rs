@@ -206,6 +206,7 @@ mod imp {
     use super::{Class, Loc};
     use crate::sync::irqflags::{self, Raw};
     use crate::sync::qspinlock::QSpinLock;
+    use crate::util::bitmap;
     use crate::util::hash::{GOLDEN_RATIO_64, hash_64};
     use hk_abi::hash::{FNV1A_64_INIT, fnv1a_64};
 
@@ -788,7 +789,7 @@ mod imp {
             let mut qh = 0usize;
             let mut qt = 0usize;
             let s = start as usize;
-            self.bfs_vis[s >> 6] |= 1u64 << (s & 63);
+            bitmap::set_bit(&mut self.bfs_vis, s);
             self.bfs_prev_edge[s] = NONE;
             self.bfs_prev_node[s] = NONE;
             self.bfs_q[qt] = start;
@@ -803,8 +804,7 @@ mod imp {
                         break;
                     };
                     let nxt = e.to as usize;
-                    if (self.bfs_vis[nxt >> 6] & (1u64 << (nxt & 63))) == 0 {
-                        self.bfs_vis[nxt >> 6] |= 1u64 << (nxt & 63);
+                    if !bitmap::test_and_set_bit(&mut self.bfs_vis, nxt) {
                         self.bfs_prev_edge[nxt] = eidx;
                         self.bfs_prev_node[nxt] = cur;
                         if e.to == target {

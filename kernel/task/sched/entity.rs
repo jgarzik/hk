@@ -10,6 +10,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::LockedCell;
+use crate::util::bitmap;
 use crate::util::list::{Adapter, Link, List};
 
 /// Scheduling class, highest first (Linux stop/rt/fair/idle_sched_class)
@@ -362,7 +363,7 @@ impl<A: Adapter> PrioQueue<A> {
         let p = prio as usize;
         // SAFETY: see above
         unsafe { self.lists[p].push_back(item) };
-        self.bitmap[p / 64] |= 1u64 << (p % 64);
+        bitmap::set_bit(&mut self.bitmap, p);
     }
 
     /// Put `item` first at priority `prio`
@@ -373,7 +374,7 @@ impl<A: Adapter> PrioQueue<A> {
         let p = prio as usize;
         // SAFETY: see above
         unsafe { self.lists[p].push_front(item) };
-        self.bitmap[p / 64] |= 1u64 << (p % 64);
+        bitmap::set_bit(&mut self.bitmap, p);
     }
 
     /// Remove `item`, queued at `prio`
@@ -385,24 +386,21 @@ impl<A: Adapter> PrioQueue<A> {
         // SAFETY: see above
         unsafe { self.lists[p].remove(item) };
         if self.lists[p].is_empty() {
-            self.bitmap[p / 64] &= !(1u64 << (p % 64));
+            bitmap::clear_bit(&mut self.bitmap, p);
         }
     }
 
     /// Remove and return the first task of the highest priority
     pub fn pop(&mut self) -> Option<*const A::Item> {
-        for w in (0..4).rev() {
-            if self.bitmap[w] == 0 {
-                continue;
-            }
-            let p = w * 64 + 63 - self.bitmap[w].leading_zeros() as usize;
-            let item = self.lists[p].pop_front();
-            if self.lists[p].is_empty() {
-                self.bitmap[w] &= !(1u64 << (p % 64));
-            }
-            return item;
+        let p = bitmap::find_last_bit(&self.bitmap, NUM_PRIORITIES);
+        if p == NUM_PRIORITIES {
+            return None;
         }
-        None
+        let item = self.lists[p].pop_front();
+        if self.lists[p].is_empty() {
+            bitmap::clear_bit(&mut self.bitmap, p);
+        }
+        item
     }
 
     pub fn is_empty(&self) -> bool {
