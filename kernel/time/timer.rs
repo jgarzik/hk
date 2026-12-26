@@ -17,8 +17,9 @@
 //! base's wait queue for SOFT), and dropping a timer does that too, so
 //! its owner may go once it returns. A callback may re-arm its own
 //! timer, and may drop the timer's owner (the timer with it): from its
-//! own callback `del_timer_sync` does not wait (the base records the
-//! task running it, and touches the timer no more once it returns),
+//! own callback `del_timer_sync` does not wait (the base records who
+//! runs it, a HARD one's CPU or a SOFT one's task, and touches the
+//! timer no more once it returns),
 //! as Linux frees a socket from its timer's final sock_put.
 //! [`ArcTimer`] is a timer embedded in an `Arc`-owned object whose
 //! pending arm holds a reference to it (Linux sk_reset_timer, neigh_hold
@@ -208,7 +209,13 @@ impl TimerList {
             if w.detach(self) {
                 detached += 1;
             }
-            if w.running != me || w.runner == crate::task::current::current_tid() {
+            let inside = || {
+                w.runner.is_caller(
+                    crate::cpu::try_this_id(),
+                    crate::task::current::current_tid(),
+                )
+            };
+            if w.running != me || inside() {
                 return detached;
             }
             drop(w);
@@ -238,9 +245,32 @@ struct Wheel {
     /// Address of the timer whose callback runs now, 0: none (Linux
     /// running_timer); compared only, never dereferenced
     running: usize,
-    /// The task running it (valid while `running` is set): a
-    /// `del_timer_sync` by that task is inside the callback
-    runner: u64,
+    /// Who runs it (valid while `running` is set): a `del_timer_sync`
+    /// by that one is inside the callback
+    runner: Runner,
+}
+
+/// Who runs a base's callback
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Runner {
+    /// A HARD base: the tick interrupt of this CPU, whatever task it
+    /// interrupted (every CPU's idle task has tid 0)
+    Tick(u32),
+    /// A SOFT base: this task (`ktimers/N`)
+    Task(u64),
+}
+
+impl Runner {
+    /// The caller, task `tid` on CPU `cpu` with the base's lock held
+    /// (interrupts off), is inside the callback. A HARD callback runs
+    /// with interrupts off: while it runs, nothing else on its CPU
+    /// reaches the base's lock.
+    fn is_caller(self, cpu: Option<u32>, tid: u64) -> bool {
+        match self {
+            Self::Tick(c) => cpu == Some(c),
+            Self::Task(t) => tid == t,
+        }
+    }
 }
 
 impl Wheel {
@@ -354,7 +384,7 @@ impl TimerBase {
                 slots: None,
                 clk: 0,
                 running: 0,
-                runner: 0,
+                runner: Runner::Task(0),
             }),
             wq: WaitQueue::new(),
             sync_wq: WaitQueue::new(),
@@ -365,10 +395,11 @@ impl TimerBase {
         self.wheel.lock().slots.is_some()
     }
 
-    /// Run the callbacks due by jiffy `now` (Linux __run_timers); when
-    /// `wake_sync` is true (SOFT base), wake `sync_wq` immediately after
-    /// each callback clears `running = 0`.
-    fn run(&self, now: u64, wake_sync: bool) {
+    /// Run the callbacks due by jiffy `now` (Linux __run_timers) as
+    /// `runner`; on the SOFT base (a task runs them), wake `sync_wq`
+    /// immediately after each callback clears `running = 0`.
+    fn run(&self, now: u64, runner: Runner) {
+        let wake_sync = matches!(runner, Runner::Task(_));
         let mut w = self.wheel.lock();
         for _ in 0..MAX_RUN {
             let Some(p) = w.due(now) else { break };
@@ -385,7 +416,7 @@ impl TimerBase {
             // under the lock, the lock dropped for the callback, cleared
             // once it is taken again
             w.running = p.addr();
-            w.runner = crate::task::current::current_tid();
+            w.runner = runner;
             drop(w);
             // `t` may be freed by its callback: not touched after it
             (t.func)(t);
@@ -446,7 +477,7 @@ pub fn run_local() {
     };
     let now = get_ticks();
     let [hard, soft] = BASES.get(cpu);
-    hard.run(now, false);
+    hard.run(now, Runner::Tick(cpu));
     if soft.wheel.lock().any_due(now) {
         soft.wq.wake_all();
     }
@@ -460,7 +491,10 @@ fn ktimers(cpu: u32) {
         soft.wq.wait_event(|| {
             soft.wheel.lock().any_due(get_ticks()) || crate::time::hrtimer::soft_due(cpu)
         });
-        soft.run(get_ticks(), true);
+        soft.run(
+            get_ticks(),
+            Runner::Task(crate::task::current::current_tid()),
+        );
         crate::time::hrtimer::run_soft(cpu);
         // A scheduling point between passes: callbacks due again at
         // once cannot keep this CPU's tasks off it
@@ -513,7 +547,7 @@ pub fn run_soft_at_for_test(cpu: u32, now_ticks: u64, now_ns: u64) -> usize {
         let t = unsafe { &*p };
         w.detach(t);
         w.running = p.addr();
-        w.runner = crate::task::current::current_tid();
+        w.runner = Runner::Task(crate::task::current::current_tid());
         drop(w);
         (t.func)(t);
         ran += 1;
@@ -777,4 +811,51 @@ fn alarm_fire(t: &TimerList) {
 fn base_ref(p: *mut TimerBase) -> Option<&'static TimerBase> {
     // SAFETY: null or a static base (above)
     unsafe { p.as_ref() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::AtomicBool;
+
+    fn noop(_: &TimerList) {}
+
+    /// A HARD callback that runs in another CPU's tick is waited for,
+    /// whatever task that tick interrupted: every CPU's idle task has
+    /// tid 0, the caller's here
+    #[test]
+    fn hard_del_sync_waits_for_another_cpus_callback() {
+        init_cpu(0);
+        let t = core::pin::pin!(TimerList::new(noop, TIMER_HARD));
+        t.as_ref().mod_timer(u64::MAX / 2);
+        let base = base_of(0, TIMER_HARD);
+        let me = core::ptr::from_ref::<TimerList>(&t).addr();
+        {
+            let mut w = base.wheel.lock();
+            w.running = me;
+            w.runner = Runner::Tick(7);
+        }
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                done.store(true, Ordering::Release);
+                base.wheel.lock().running = 0;
+            });
+            assert!(t.del_timer_sync(), "the pending timer is detached");
+            assert!(
+                done.load(Ordering::Acquire),
+                "returned while the callback ran"
+            );
+        });
+    }
+
+    #[test]
+    fn runner_is_a_cpu_or_a_task() {
+        assert!(Runner::Tick(1).is_caller(Some(1), 0));
+        assert!(!Runner::Tick(1).is_caller(Some(0), 0));
+        assert!(!Runner::Tick(1).is_caller(None, 0));
+        assert!(Runner::Task(9).is_caller(Some(3), 9));
+        assert!(!Runner::Task(9).is_caller(Some(3), 0));
+    }
 }

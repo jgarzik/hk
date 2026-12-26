@@ -1758,16 +1758,6 @@ layout (file splits and moves), C6 redesign.
   queue that dies first. Claim the entry (a compare-and-swap of `wq`)
   before linking; detach or assert in `WaitQueue::drop`; hold a task
   reference, or keep func-less entries to stack pins.
-- **time: a HARD timer's self-delete check compares task ids** (C1).
-  `TimerBase::run` (`time/timer.rs`) records `current_tid()` as the
-  runner and `TimerList::del_timer_sync_count` skips its wait for a
-  caller with that id. On a HARD base the runner is the task the tick
-  interrupted, and every idle task has tid 0: a delete from interrupt
-  context on one idle CPU does not wait for a callback running on
-  another. No kernel caller does that; `hk_timer_new`
-  (`module/drv_exports/sync.rs`) opens it to modules. Linux
-  __timer_delete_sync has no self exemption. For a HARD base compare its
-  CPU with this one; keep the tid test for the SOFT base.
 - **arch: asm blocks clobber inputs through `lateout` and undeclared
   registers** (C1). `psci_cpu_on` (`arch/aarch64/power.rs`) declares
   `lateout("x0")`, which may share its register with an input, and
