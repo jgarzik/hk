@@ -1639,13 +1639,13 @@ mod tests {
         skb.mark_network_header();
         skb.pull(IP_HLEN_MIN).unwrap();
         skb.ip_protocol = proto;
-        skb.set_v4(Ip4Meta {
+        *skb.v4_or_init() = Ip4Meta {
             saddr,
             daddr,
             ttl: 64,
             tos: 0,
             ..Default::default()
-        });
+        };
         skb
     }
 

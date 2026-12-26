@@ -859,9 +859,6 @@ mod tests {
             self.tx.lock().push(buf);
             Ok(())
         }
-        fn mac_address(&self) -> [u8; 6] {
-            [0x02, 0x00, 0x00, 0x00, 0x06, 0x01]
-        }
     }
 
     #[test]

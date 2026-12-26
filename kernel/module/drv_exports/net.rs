@@ -260,8 +260,6 @@ export_symbol!(hk_netif_receive_skb);
 
 struct ModNetDevOps {
     ops: HkNetDevOps,
-    #[expect(dead_code, reason = "returned by NetDeviceOps::mac_address")]
-    mac: [u8; 6],
 }
 
 // SAFETY: module warrants netdev ops context is Send + Sync.
@@ -292,10 +290,6 @@ impl NetDeviceOps for ModNetDevOps {
         } else {
             Err(errno_to_err(rc))
         }
-    }
-
-    fn mac_address(&self) -> [u8; 6] {
-        self.mac
     }
 
     fn features(&self) -> u64 {
@@ -526,10 +520,7 @@ pub unsafe extern "C" fn hk_netdev_register(
     // SAFETY: caller contract (`mac` points to 6 readable bytes).
     unsafe { core::ptr::copy_nonoverlapping(mac, mac_arr.as_mut_ptr(), 6) };
     ctx_guard.disarm();
-    let mod_ops = match try_arc(ModNetDevOps {
-        ops: ops_val,
-        mac: mac_arr,
-    }) {
+    let mod_ops = match try_arc(ModNetDevOps { ops: ops_val }) {
         Ok(a) => a,
         Err(e) => {
             set_err(err_out, e);

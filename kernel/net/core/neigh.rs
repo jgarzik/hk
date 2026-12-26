@@ -1009,11 +1009,6 @@ impl NeighTable {
         self.entries.load(Relaxed)
     }
 
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// The entry for `key` on `dev`, under `g` (Linux
     /// __neigh_lookup_noref)
     fn lookup_rcu<'a>(

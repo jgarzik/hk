@@ -822,23 +822,6 @@ impl HandshakeState {
         )
     }
 
-    /// True if the peer's SYN-ACK acknowledged our SYN payload
-    /// (Linux `syn_data_acked`).
-    #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "Active Fast Open state query"))]
-    pub const fn syn_data_acked(&self) -> bool {
-        matches!(
-            self.role,
-            OpenRole::Active(ActiveHandshake {
-                fastopen: ActiveFastOpen::Sent {
-                    data: SynData::Acked,
-                    ..
-                },
-                ..
-            })
-        )
-    }
-
     /// True if an active Fast Open SYN carried an option or payload data.
     #[inline]
     pub const fn active_fastopen_sent(&self) -> bool {
@@ -3193,6 +3176,23 @@ impl TcpCb {
 #[cfg(test)]
 mod handshake_tests {
     use super::*;
+
+    impl HandshakeState {
+        /// True if the peer's SYN-ACK acknowledged our SYN payload
+        /// (Linux `syn_data_acked`)
+        pub(crate) const fn syn_data_acked(&self) -> bool {
+            matches!(
+                self.role,
+                OpenRole::Active(ActiveHandshake {
+                    fastopen: ActiveFastOpen::Sent {
+                        data: SynData::Acked,
+                        ..
+                    },
+                    ..
+                })
+            )
+        }
+    }
 
     #[test]
     fn handshake_state_compact_size() {

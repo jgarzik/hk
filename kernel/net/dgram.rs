@@ -17,7 +17,6 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
-use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::inet::af_inet::{self, Inet};
 use crate::net::inet6::af_inet6::{self, Inet6};
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
@@ -26,7 +25,6 @@ use crate::net::sock::{RCV_SHUTDOWN, SHUTDOWN_MASK, Sock, sf};
 use crate::net::socket::SOL_SOCKET;
 use crate::net::{EtherType, IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::util::error::KernelError;
-use crate::util::kalloc::try_arc_gfp;
 
 /// Family-neutral per-datagram receive metadata kept for control messages
 /// (`IP_PKTINFO`/`IP_RECVTTL`/`IP_RECVTOS` for IPv4;
@@ -203,48 +201,6 @@ impl RxQueue {
             s.tstamp = now();
         }
         let size = s.truesize();
-        self.rmem.fetch_add(size, Ordering::AcqRel);
-        self.q.lock().push_back(skb);
-        sk.data_ready();
-        Ok(true)
-    }
-
-    /// Filter, prepare, charge, and queue an owned `SkBuff` (Linux
-    /// `sock_queue_rcv_skb`: runs `sk_filter_trim_cap` first, admits while
-    /// `rmem <= rcvbuf`, counts overflow/OOM drops). The `Arc` around the skb
-    /// is allocated `GFP_ATOMIC` before the lock.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "shared owned-skb path alongside enqueue_arc")
-    )]
-    pub fn enqueue(
-        &self,
-        sk: &Sock,
-        mut skb: SkBuff,
-        info: RxInfo,
-        sport: u16,
-        cap: usize,
-    ) -> Result<bool, QueueErr> {
-        if !sk.filter_trim_cap(&mut skb, cap, filter_protocol(&info)) {
-            return Ok(false);
-        }
-        if self.rmem.load(Ordering::Acquire) > sk.rcvbuf() as usize {
-            sk.drops.fetch_add(1, Ordering::Relaxed);
-            return Err(QueueErr::RcvBuf);
-        }
-        prepare(&mut skb, info, sport);
-        skb.dropcount = sk.drops.load(Ordering::Relaxed);
-        // No device reference in a socket queue (Linux: the cb keeps
-        // the ifindex)
-        skb.dev = None;
-        if skb.tstamp == 0 {
-            skb.tstamp = now();
-        }
-        let size = skb.truesize();
-        let Ok(skb) = try_arc_gfp(skb, Gfp::ATOMIC) else {
-            sk.drops.fetch_add(1, Ordering::Relaxed);
-            return Err(QueueErr::NoMem);
-        };
         self.rmem.fetch_add(size, Ordering::AcqRel);
         self.q.lock().push_back(skb);
         sk.data_ready();

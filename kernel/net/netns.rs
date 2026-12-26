@@ -639,10 +639,6 @@ impl NetDeviceOps for LoopbackOps {
         Ok(())
     }
 
-    fn mac_address(&self) -> [u8; 6] {
-        [0, 0, 0, 0, 0, 0] // Loopback has no MAC
-    }
-
     fn features(&self) -> u64 {
         use crate::net::core::features;
         features::SG | features::HW_CSUM | features::RXCSUM | features::GSO_SOFTWARE

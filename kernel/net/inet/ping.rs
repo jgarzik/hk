@@ -1197,13 +1197,13 @@ mod tests {
         skb.put_slice(&hdr).unwrap();
         skb.put_slice(payload).unwrap();
         skb.ip_protocol = IPPROTO_ICMP;
-        skb.set_v4(Ip4Meta {
+        *skb.v4_or_init() = Ip4Meta {
             saddr,
             daddr,
             ttl: 64,
             tos: 0,
             ..Default::default()
-        });
+        };
         skb
     }
 

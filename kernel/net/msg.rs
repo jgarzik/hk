@@ -329,11 +329,6 @@ impl<'a> Src<'a> {
         }
     }
 
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Copy in the first `n` bytes
     pub fn take(&mut self, n: usize) -> Result<Vec<u8>, KernelError> {
         self.take_at(0, n)
@@ -399,11 +394,6 @@ impl<'a> Dst<'a> {
             Dst::User(v) => v.total,
             Dst::Iter { total, .. } => *total,
         }
-    }
-
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Copy `data` out at offset `off` (for an iterator, `off` is the

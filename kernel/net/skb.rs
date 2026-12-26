@@ -765,16 +765,6 @@ impl SkBuff {
         }
     }
 
-    /// Replace network metadata with IPv4 metadata.
-    #[inline]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "family-neutral SkBuff metadata API")
-    )]
-    pub fn set_v4(&mut self, m: Ip4Meta) {
-        self.net_meta = NetMeta::V4(m);
-    }
-
     /// IPv6 network metadata, if this skb carries IPv6 state.
     #[inline]
     pub fn v6(&self) -> Option<&Ip6Meta> {
@@ -793,20 +783,6 @@ impl SkBuff {
         }
     }
 
-    /// Return mutable IPv6 metadata, initializing `NetMeta::V6` with defaults
-    /// if another variant is currently stored.
-    #[inline]
-    #[expect(dead_code, reason = "family-neutral SkBuff metadata API")]
-    pub fn v6_or_init(&mut self) -> &mut Ip6Meta {
-        if !matches!(self.net_meta, NetMeta::V6(_)) {
-            self.net_meta = NetMeta::V6(Ip6Meta::default());
-        }
-        match &mut self.net_meta {
-            NetMeta::V6(m) => m,
-            _ => unreachable!("net_meta just set to V6"),
-        }
-    }
-
     /// Replace network metadata with IPv6 metadata.
     #[inline]
     pub fn set_v6(&mut self, m: Ip6Meta) {
@@ -821,68 +797,6 @@ impl SkBuff {
             NetMeta::V4(m) => Some(IpAddr::V4(m.saddr)),
             NetMeta::V6(m) => Some(IpAddr::V6(m.saddr)),
         }
-    }
-
-    /// Family-neutral destination IP address, if network metadata is present.
-    #[inline]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "family-neutral SkBuff metadata API")
-    )]
-    pub fn dst_ip(&self) -> Option<IpAddr> {
-        match &self.net_meta {
-            NetMeta::None => None,
-            NetMeta::V4(m) => Some(IpAddr::V4(m.daddr)),
-            NetMeta::V6(m) => Some(IpAddr::V6(m.daddr)),
-        }
-    }
-
-    /// IPv4 TTL or IPv6 Hop Limit (0 if no network metadata is attached).
-    #[inline]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "family-neutral SkBuff metadata API")
-    )]
-    pub fn hop_limit(&self) -> u8 {
-        match &self.net_meta {
-            NetMeta::None => 0,
-            NetMeta::V4(m) => m.ttl,
-            NetMeta::V6(m) => m.hop_limit,
-        }
-    }
-
-    /// Alias for [`hop_limit`](Self::hop_limit) (IPv4 TTL / IPv6 Hop Limit).
-    #[inline]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "family-neutral SkBuff metadata API")
-    )]
-    pub fn ttl(&self) -> u8 {
-        self.hop_limit()
-    }
-
-    /// IPv4 TOS or IPv6 Traffic Class (0 if no network metadata is attached).
-    #[inline]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "family-neutral SkBuff metadata API")
-    )]
-    pub fn traffic_class(&self) -> u8 {
-        match &self.net_meta {
-            NetMeta::None => 0,
-            NetMeta::V4(m) => m.tos,
-            NetMeta::V6(m) => m.tclass,
-        }
-    }
-
-    /// Alias for [`traffic_class`](Self::traffic_class) (IPv4 TOS / IPv6 Traffic Class).
-    #[inline]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "family-neutral SkBuff metadata API")
-    )]
-    pub fn tos(&self) -> u8 {
-        self.traffic_class()
     }
 }
 
@@ -1105,12 +1019,6 @@ impl SkbOwnedQueue {
         self.q.lock()
     }
 
-    /// Linux skb_queue_tail
-    #[cfg(test)]
-    pub fn push(&self, skb: Arc<SkBuff>) {
-        self.q.lock().push_back(skb);
-    }
-
     /// The first skb, taken off (Linux skb_dequeue)
     pub fn dequeue(&self) -> Option<Arc<SkBuff>> {
         self.q.lock().pop_front()
@@ -1127,28 +1035,12 @@ impl SkbOwnedQueue {
         self.q.lock().next(skb)
     }
 
-    /// Take `skb` off (Linux skb_unlink): the queue's reference, which
-    /// the caller drops after the lock; None if it is not queued here
-    #[cfg(test)]
-    #[must_use]
-    pub fn unlink(&self, skb: &SkBuff) -> Option<Arc<SkBuff>> {
-        self.q.lock().remove(skb)
-    }
-
     pub fn is_empty(&self) -> bool {
         self.q.lock().is_empty()
     }
 
     pub fn len(&self) -> usize {
         self.q.lock().len()
-    }
-
-    /// Take every skb off at once; the caller drops them after the lock
-    /// (Linux skb_queue_splice_init + __skb_queue_purge)
-    #[cfg(test)]
-    #[must_use]
-    pub fn purge(&self) -> OwnedList<SkbOwned> {
-        core::mem::take(&mut *self.q.lock())
     }
 }
 
@@ -1261,17 +1153,17 @@ mod tests {
         let q = SkbOwnedQueue::new();
         let a: Arc<SkBuff> = Arc::from(skb(1));
         let b: Arc<SkBuff> = Arc::from(skb(2));
-        q.push(a.clone());
-        q.push(b.clone());
+        q.lock().push_back(a.clone());
+        q.lock().push_back(b.clone());
         assert_eq!(q.peek_next(&a).map(|s| s.len()), Some(2));
         assert!(q.peek_next(&b).is_none());
-        let gone = q.purge();
+        let gone = core::mem::take(&mut *q.lock());
         assert!(q.peek_next(&a).is_none());
-        assert!(q.unlink(&a).is_none());
+        assert!(q.lock().remove(&a).is_none());
         drop(gone);
-        q.push(a.clone());
-        assert!(q.unlink(&b).is_none());
-        assert!(q.unlink(&a).is_some());
+        q.lock().push_back(a.clone());
+        assert!(q.lock().remove(&b).is_none());
+        assert!(q.lock().remove(&a).is_some());
         assert!(q.is_empty());
     }
 
@@ -1319,47 +1211,20 @@ mod tests {
         assert_eq!(s.v4().unwrap().opt.optlen, 0);
     }
 
-    /// Family-neutral `NetMeta` accessors cover both IPv4 and IPv6
+    /// `src_ip` reads the source address of either family's metadata
     #[test]
-    fn net_meta_accessors() {
+    fn src_ip_both_families() {
         let mut s = SkBuff::alloc(0, 16, Gfp::ATOMIC).unwrap();
         assert!(s.src_ip().is_none());
-        assert!(s.dst_ip().is_none());
-        assert_eq!(s.ttl(), 0);
-        assert_eq!(s.tos(), 0);
-
         let v4_src = Ipv4Addr::new(10, 0, 0, 1);
-        let v4_dst = Ipv4Addr::new(10, 0, 0, 2);
-        s.set_v4(Ip4Meta {
-            saddr: v4_src,
-            daddr: v4_dst,
-            ttl: 64,
-            tos: 0x10,
+        s.v4_or_init().saddr = v4_src;
+        assert_eq!(s.src_ip(), Some(IpAddr::V4(v4_src)));
+        assert!(s.v6().is_none());
+        s.set_v6(Ip6Meta {
+            saddr: Ipv6Addr::LOOPBACK,
             ..Default::default()
         });
-        assert_eq!(s.src_ip(), Some(IpAddr::V4(v4_src)));
-        assert_eq!(s.dst_ip(), Some(IpAddr::V4(v4_dst)));
-        assert_eq!(s.ttl(), 64);
-        assert_eq!(s.hop_limit(), 64);
-        assert_eq!(s.tos(), 0x10);
-        assert_eq!(s.traffic_class(), 0x10);
-        assert!(s.v6().is_none());
-
-        let v6_src = Ipv6Addr::LOOPBACK;
-        let v6_dst = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]);
-        s.set_v6(Ip6Meta {
-            saddr: v6_src,
-            daddr: v6_dst,
-            hop_limit: 255,
-            tclass: 0x28,
-            orig_nexthdr: 17,
-        });
-        assert_eq!(s.src_ip(), Some(IpAddr::V6(v6_src)));
-        assert_eq!(s.dst_ip(), Some(IpAddr::V6(v6_dst)));
-        assert_eq!(s.hop_limit(), 255);
-        assert_eq!(s.ttl(), 255);
-        assert_eq!(s.traffic_class(), 0x28);
-        assert_eq!(s.tos(), 0x28);
+        assert_eq!(s.src_ip(), Some(IpAddr::V6(Ipv6Addr::LOOPBACK)));
         assert!(s.v4().is_none());
     }
 }

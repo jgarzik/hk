@@ -480,8 +480,6 @@ pub fn softnet_napi(p: Arc<dyn NapiPoll>) -> Arc<Napi> {
     n
 }
 
-static SOFTNET_STARTED: AtomicU32 = AtomicU32::new(0);
-
 fn this_softnet() -> &'static Softnet {
     SOFTNET.this()
 }
@@ -512,7 +510,6 @@ pub fn softnet_init() {
             Err(e) => crate::printkln!("net: cannot start softnet/{}: {:?}", cpu, e),
         }
     }
-    SOFTNET_STARTED.store(started, Ordering::Release);
     crate::printkln!("net: {} softnet threads", started);
 }
 

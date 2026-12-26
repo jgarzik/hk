@@ -90,7 +90,10 @@ tcp_rate.c; only the rate sample's prior_delivered, for RACK's
 reordering window), no CUBIC module parameters
 (/sys/module/tcp_cubic/parameters: Linux's defaults are constants).
 Fast Open lacks the route metric RTAX_FASTOPEN_NO_COOKIE (hk routes
-carry no metrics), TCP_INFO's tcpi_fastopen_client_fail, and a
+carry no metrics), TCP_INFO's tcpi_fastopen_client_fail and the
+TCPI_OPT_SYN_DATA and TCPI_OPT_TFO_CHILD bits of tcpi_options
+(`net/tcp/info.rs`; the state is `SynData::Acked` and the passive role
+of `HandshakeState`, `net/tcp/cb.rs`), and a
 connecting socket's SYN data is bounded by one segment (Linux sends up
 to the path MTU less the option space even past a small cached MSS).
 A TCP connection uses the net.ipv4.tcp_* values from when its socket was
@@ -1292,13 +1295,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C2 hygiene
 
-- **net: unused and test-only items** (C2). `net/skb.rs`: `SkBuff`
-  `v6_or_init`, `dst_ip`, `hop_limit`, `ttl`, `traffic_class`, `tos`,
-  `set_v4`, and `SkbOwnedQueue` `push`, `unlink`, `purge`;
-  `SOFTNET_STARTED` (write-only); `RxQueue::enqueue`; `Family::from_u8`,
-  `IpAddr::is_multicast`; `NetdevSubscriber.name`; ethtool's
-  `link_mode::BIT_*`, `AUTONEG_ENABLE`, `XCVR_*`; the forwarders
-  `proc_net_tcp6`/`udp6`/`raw6`. Delete.
 - **net: stale docs in tcp, udp and inet** (C2). The `net/tcp/cb.rs` and
   `net/tcp/mod.rs` module docs say the control block never transmits
   (`Out::xmit` does) and reports timers through the test-only

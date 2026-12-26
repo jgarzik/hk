@@ -146,15 +146,8 @@ pub enum NetdevEvent {
     ChangeFeatures,
 }
 
-/// One statically registered netdev lifecycle subscriber.
-struct NetdevSubscriber {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "inspected by unit tests and diagnostics")
-    )]
-    name: &'static str,
-    notify: fn(&RtnlGuard, &NetNamespace, &Arc<NetDevice>, NetdevEvent),
-}
+/// A netdev lifecycle subscriber (Linux notifier_block.notifier_call)
+type NetdevNotify = fn(&RtnlGuard, &NetNamespace, &Arc<NetDevice>, NetdevEvent);
 
 /// Single static ordered subscriber list (Linux `netdev_chain`, without heap
 /// allocation or dynamic registration).
@@ -168,43 +161,16 @@ struct NetdevSubscriber {
 /// 4. `packet` updates AF_PACKET hooks and bindings.
 /// 5. `fib_rules` attaches/detaches IPv4 + IPv6 policy routing rules by ifname.
 /// 6. `rtnetlink` announces link updates after internal state has settled.
-static SUBSCRIBERS: &[NetdevSubscriber] = &[
-    NetdevSubscriber {
-        name: "inet_dev",
-        notify: inet_dev_event,
-    },
-    NetdevSubscriber {
-        name: "inet6_dev",
-        notify: inet6_dev_event,
-    },
-    NetdevSubscriber {
-        name: "arp",
-        notify: arp_event,
-    },
-    NetdevSubscriber {
-        name: "ndisc",
-        notify: ndisc_event,
-    },
-    NetdevSubscriber {
-        name: "fib4",
-        notify: fib4_event,
-    },
-    NetdevSubscriber {
-        name: "nexthop",
-        notify: nexthop_event,
-    },
-    NetdevSubscriber {
-        name: "packet",
-        notify: packet_event,
-    },
-    NetdevSubscriber {
-        name: "fib_rules",
-        notify: fib_rules_event,
-    },
-    NetdevSubscriber {
-        name: "rtnetlink",
-        notify: rtnetlink_event,
-    },
+static SUBSCRIBERS: &[NetdevNotify] = &[
+    inet_dev_event,
+    inet6_dev_event,
+    arp_event,
+    ndisc_event,
+    fib4_event,
+    nexthop_event,
+    packet_event,
+    fib_rules_event,
+    rtnetlink_event,
 ];
 
 /// Dispatch `event` for `dev` in `net` to every subscriber in [`SUBSCRIBERS`]
@@ -215,8 +181,8 @@ pub fn call_netdevice_notifiers(
     dev: &Arc<NetDevice>,
     event: NetdevEvent,
 ) {
-    for sub in SUBSCRIBERS {
-        (sub.notify)(rtnl, net, dev, event);
+    for notify in SUBSCRIBERS {
+        notify(rtnl, net, dev, event);
     }
 }
 
@@ -881,10 +847,6 @@ mod tests {
         fn xmit(&self, _skb: Box<SkBuff>) -> Result<(), KernelError> {
             Ok(())
         }
-
-        fn mac_address(&self) -> [u8; 6] {
-            [0; 6]
-        }
     }
 
     fn dev(name: &str) -> Arc<NetDevice> {
@@ -938,10 +900,6 @@ mod tests {
     impl NetDeviceOps for RestartOps {
         fn xmit(&self, _skb: Box<SkBuff>) -> Result<(), KernelError> {
             Ok(())
-        }
-
-        fn mac_address(&self) -> [u8; 6] {
-            [0; 6]
         }
 
         fn open(&self, dev: &NetDevice) -> Result<(), KernelError> {
@@ -1001,10 +959,6 @@ mod tests {
             _skb: alloc::boxed::Box<crate::net::skb::SkBuff>,
         ) -> Result<(), KernelError> {
             Ok(())
-        }
-
-        fn mac_address(&self) -> [u8; 6] {
-            [0; 6]
         }
 
         fn set_rx_mode(&self, mode: &crate::net::core::dev_addr::RxMode<'_>) {
@@ -1176,22 +1130,6 @@ mod tests {
         use crate::net::inet6::ifaddr::if_flags;
         use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
         use crate::net::inet6::ndisc::ndisc_init_for_test;
-
-        let names: alloc::vec::Vec<&str> = SUBSCRIBERS.iter().map(|s| s.name).collect();
-        assert_eq!(
-            names,
-            [
-                "inet_dev",
-                "inet6_dev",
-                "arp",
-                "ndisc",
-                "fib4",
-                "nexthop",
-                "packet",
-                "fib_rules",
-                "rtnetlink",
-            ]
-        );
 
         crate::time::timer::init_cpu(0);
         crate::net::netns::net_ns_init();

@@ -103,9 +103,6 @@ pub trait NetDeviceOps: Send + Sync {
     /// (`NetDeviceStats::tx_sent`).
     fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError>;
 
-    #[expect(dead_code, reason = "trait method implemented outside net/")]
-    fn mac_address(&self) -> [u8; 6];
-
     /// Initial MTU (default: 1500)
     fn mtu(&self) -> u32 {
         1500

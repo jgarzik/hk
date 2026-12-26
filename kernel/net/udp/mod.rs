@@ -2639,13 +2639,13 @@ mod tests {
         let ck = finish(init, raw_csum(b));
         let ck = if ck == 0 { 0xffff } else { ck };
         b[6..8].copy_from_slice(&ck.to_be_bytes());
-        skb.set_v4(Ip4Meta {
+        *skb.v4_or_init() = Ip4Meta {
             saddr,
             daddr,
             ttl: 64,
             tos: 0,
             ..Default::default()
-        });
+        };
         *skb
     }
 
@@ -3299,9 +3299,6 @@ mod tests {
         fn xmit(&self, _: Box<SkBuff>) -> Result<(), KernelError> {
             Err(KernelError::NoBufferSpace)
         }
-        fn mac_address(&self) -> [u8; 6] {
-            [0x02, 0, 0, 0, 0x07, 0x01]
-        }
     }
 
     /// Linux `udp_v6_send_skb`: the device's `ENOBUFS` is counted and
@@ -3309,7 +3306,7 @@ mod tests {
     #[test]
     fn ipv6_enobufs_swallowed() {
         use crate::net::core::neigh::{key6, nud, upd};
-        use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps, flags};
+        use crate::net::device::{LinkInfo, NetDevice, flags};
         use crate::net::inet6::ifaddr::{Inet6Ifaddr, inet6_insert_ifa};
         use crate::net::rtnl;
 
@@ -3318,7 +3315,7 @@ mod tests {
         let ops = Arc::new(FullOps);
         let full = Arc::new(NetDevice::new(
             alloc::string::String::from("udp6full0"),
-            ops.mac_address(),
+            [0x02, 0, 0, 0, 0x07, 0x01],
             LinkInfo::ETHER,
             ops,
         ));

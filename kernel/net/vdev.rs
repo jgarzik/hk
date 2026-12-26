@@ -86,10 +86,6 @@ impl NetDeviceOps for DummyOps {
         Ok(())
     }
 
-    fn mac_address(&self) -> [u8; 6] {
-        [0; 6]
-    }
-
     fn mtu(&self) -> u32 {
         1500
     }
@@ -211,10 +207,6 @@ impl NetDeviceOps for VethOps {
             dev.stats.tx_sent(1, len as u64);
         }
         Ok(())
-    }
-
-    fn mac_address(&self) -> [u8; 6] {
-        [0; 6]
     }
 
     fn features(&self) -> u64 {
