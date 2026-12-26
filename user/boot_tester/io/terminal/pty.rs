@@ -14,6 +14,10 @@
 //! - PTY_WINSZ_CLOSE: TIOCSWINSZ propagation from master to slave with
 //!   SIGWINCH, slave close drain -> EIO + POLLHUP on master, and master
 //!   close hangup -> EOF + POLLHUP on slave.
+//! - PTY_LEADER_EXIT: a session leader's exit does not hang up a pty
+//!   (Linux disassociate_ctty: only other drivers' ttys): the
+//!   foreground group gets SIGHUP and no SIGCONT, and the slave's open
+//!   descriptors keep working
 
 use crate::path::Path;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -51,7 +55,9 @@ const EIO: i64 = -5;
 const EBUSY: i64 = -16;
 const EEXIST: i64 = -17;
 
+const SIGHUP: u32 = 1;
 const SIGINT: u32 = 2;
+const SIGCONT: u32 = 18;
 const SIGWINCH: u32 = 28;
 
 // struct termios offsets (asm-generic, 36 bytes)
@@ -203,6 +209,96 @@ pub fn run_tests() {
     report_r(b"PTY_NTTY_RAW", test_ntty_raw());
     report_r(b"PTY_NTTY_ISIG", test_ntty_isig());
     report_r(b"PTY_WINSZ_CLOSE", test_winsz_close());
+    report_r(b"PTY_LEADER_EXIT", test_leader_exit());
+}
+
+static HUPS: AtomicU32 = AtomicU32::new(0);
+static CONTS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn hup_inc(_sig: i32) {
+    HUPS.store(HUPS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+extern "C" fn cont_inc(_sig: i32) {
+    CONTS.store(CONTS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+/// The leader's child, in the foreground group of the pty `s`: 0 if it
+/// gets one SIGHUP, no SIGCONT, and can still write to the slave
+fn leader_child(s: u64, ready: u64) -> u64 {
+    HUPS.store(0, Ordering::Relaxed);
+    CONTS.store(0, Ordering::Relaxed);
+    sigaction(SIGHUP, SigAction::new(hup_inc, 0));
+    sigaction(SIGCONT, SigAction::new(cont_inc, 0));
+    let _ = sys_write(ready, b"R");
+    sys_close(ready);
+    for _ in 0..300 {
+        if HUPS.load(Ordering::Relaxed) != 0 {
+            break;
+        }
+        crate::helpers::sleep_ms(10);
+    }
+    // A SIGCONT that followed the SIGHUP would be here by now
+    crate::helpers::sleep_ms(100);
+    let w = sys_write(s, b"x");
+    u64::from(HUPS.load(Ordering::Relaxed) != 1)
+        | u64::from(CONTS.load(Ordering::Relaxed) != 0) << 1
+        | u64::from(w != 1) << 2
+}
+
+fn test_leader_exit() -> R {
+    use hk_syscall::{PR_SET_CHILD_SUBREAPER, sys_prctl};
+    ensure_devpts().map_err(|e| (b"mount /dev/pts" as &[u8], e))?;
+    // `keep`: a descriptor of the slave outside the session
+    let (m, keep, idx) = open_pty_pair().map_err(|e| (b"open pty" as &[u8], e))?;
+    let mut pfd = [0i32; 2];
+    let pr = sys_pipe(&mut pfd);
+    check(b"pipe", pr == 0, pr)?;
+    // The leader's child comes to us when the leader exits
+    let r = sys_prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    check(b"subreaper", r == 0, r)?;
+
+    let leader = sys_fork();
+    check(b"fork", leader >= 0, leader)?;
+    if leader == 0 {
+        sys_close(m);
+        sys_close(keep);
+        if sys_setsid() < 0 {
+            sys_exit(10);
+        }
+        // No O_NOCTTY: the session's controlling tty
+        let s = sys_open(&fmt_pts_path(b"/dev/pts/", idx), O_RDWR, 0);
+        if s < 0 {
+            sys_exit(11);
+        }
+        let child = sys_fork();
+        if child == 0 {
+            sys_close(pfd[0] as u64);
+            sys_exit(leader_child(s as u64, pfd[1] as u64));
+        }
+        sys_close(pfd[1] as u64);
+        // Exit once the child has its handlers
+        let mut ready = [0u8; 1];
+        let rn = sys_read(pfd[0] as u64, &mut ready);
+        sys_exit(if child > 0 && rn == 1 { 0 } else { 12 });
+    }
+    sys_close(pfd[0] as u64);
+    sys_close(pfd[1] as u64);
+
+    let mut st = 0i32;
+    let wr = sys_wait4(leader, Some(&mut st), 0, None);
+    let mut cst = -1i32;
+    let cw = sys_wait4(-1, Some(&mut cst), 0, None);
+    let kw = sys_write(keep, b"y");
+    let _ = sys_prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0);
+    sys_close(keep);
+    sys_close(m);
+    check(b"leader", wr == leader && st == 0, i64::from(st))?;
+    check(b"child reaped", cw > 0, cw)?;
+    // 1: SIGHUP count, 2: a SIGCONT, 4: its write failed
+    check(b"child", cst == 0, i64::from(cst >> 8))?;
+    check(b"write after the leader's exit", kw == 1, kw)?;
+    Ok(())
 }
 
 fn test_devpts() -> R {

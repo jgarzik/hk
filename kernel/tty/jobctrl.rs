@@ -354,22 +354,26 @@ pub(super) fn signal_session_leader(
 }
 
 /// A session leader gives up its controlling tty (Linux
-/// disassociate_ctty). At exit (`on_exit`) the tty is hung up (Linux
-/// tty_vhangup_session), or with none the group of one a hangup took
-/// gets SIGHUP and SIGCONT; by TIOCNOTTY the foreground group gets
-/// SIGHUP and SIGCONT. Then the tty has no session and no member of the
-/// session a controlling tty. No-op for others
+/// disassociate_ctty). At exit (`on_exit`) a tty that is no pty is hung
+/// up (Linux tty_vhangup_session); a pty is not: its foreground group
+/// gets SIGHUP, and its open files keep working. With no tty at exit
+/// the group of one a hangup took gets SIGHUP and SIGCONT; by TIOCNOTTY
+/// the foreground group gets SIGHUP and SIGCONT. Then the tty has no
+/// session and no member of the session a controlling tty. No-op for
+/// others
 pub fn disassociate_ctty(on_exit: bool) {
     if !is_leader() {
         return;
     }
     let me = crate::signal::current_signal();
     match current_tty() {
-        Some(tty) if on_exit => tty.hangup(true),
+        Some(tty) if on_exit && tty.pty().is_none() => tty.hangup(true),
         Some(tty) => {
             if let Some(pg) = tty.pgrp() {
                 kill_pgrp_pid(&pg, SIGHUP);
-                kill_pgrp_pid(&pg, SIGCONT);
+                if !on_exit {
+                    kill_pgrp_pid(&pg, SIGCONT);
+                }
             }
         }
         None if on_exit => {

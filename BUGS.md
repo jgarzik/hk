@@ -1699,14 +1699,6 @@ layout (file splits and moves), C6 redesign.
   `IORING_MAX_FIXED_FILES`, 1 << 15, with no rlimit test. Linux
   io_sqe_files_register allows 1 << 20 and returns EMFILE past
   RLIMIT_NOFILE. Raise the constant; add the test.
-- **tty: a session leader's exit hangs up a pty** (C1).
-  `disassociate_ctty` (`tty/jobctrl.rs`) calls `Tty::hangup` for any tty
-  on exit. Linux does that for non-pty drivers only
-  (tty_vhangup_session); for a pty it sends SIGHUP to the foreground
-  group, with SIGCONT only when not exiting, and the tty stays usable.
-  Here the processes that outlive the leader on a pty slave get EIO, and
-  the session the hangup's SIGHUP and SIGCONT. Branch on the driver type
-  as Linux.
 - **tty: N_TTY takes NUL for a disabled START or STOP; EOL2 and ECHONL
   differ** (C1). `flow_ctrl` (`tty/n_tty.rs`) compares each byte under
   IXON with `c_cc[VSTART]` and `c_cc[VSTOP]` with no test for 0, the
