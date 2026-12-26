@@ -28,6 +28,7 @@ use crate::task::{CAP_KILL, CAP_SYS_ADMIN, CAP_SYS_RESOURCE, CAP_SYS_TTY_CONFIG,
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user, strncpy_from_user};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc, try_box_array};
+use crate::util::pod::{slice_bytes, slice_bytes_mut};
 
 use super::consolemap::{conv_8bit_to_uni, conv_uni_to_8bit};
 use super::keymap::{
@@ -1503,14 +1504,7 @@ pub fn vt_do_diacrit(is_set: bool, is_uc: bool, arg: u64, perm: bool) -> Result<
             };
             put_user(arg, cnt as u32)?;
             if cnt > 0 {
-                // SAFETY: `KbDiacrUc` is `#[repr(C)]` POD with no padding and `cnt <= MAX_DIACR`.
-                let bytes = unsafe {
-                    core::slice::from_raw_parts(
-                        tmp.as_ptr().cast::<u8>(),
-                        cnt * core::mem::size_of::<KbDiacrUc>(),
-                    )
-                };
-                copy_to_user(arr_ptr, bytes)?;
+                copy_to_user(arr_ptr, slice_bytes(&tmp[..cnt]))?;
             }
             return Ok(());
         }
@@ -1527,14 +1521,7 @@ pub fn vt_do_diacrit(is_set: bool, is_uc: bool, arg: u64, perm: bool) -> Result<
         };
         put_user(arg, cnt as u32)?;
         if cnt > 0 {
-            // SAFETY: `KbDiacr` is `#[repr(C)]` POD with no padding and `cnt <= MAX_DIACR`.
-            let bytes = unsafe {
-                core::slice::from_raw_parts(
-                    tmp.as_ptr().cast::<u8>(),
-                    cnt * core::mem::size_of::<KbDiacr>(),
-                )
-            };
-            copy_to_user(arr_ptr, bytes)?;
+            copy_to_user(arr_ptr, slice_bytes(&tmp[..cnt]))?;
         }
         return Ok(());
     }
@@ -1551,10 +1538,8 @@ pub fn vt_do_diacrit(is_set: bool, is_uc: bool, arg: u64, perm: bool) -> Result<
     if is_uc {
         let mut tmp = try_box_array::<_, MAX_DIACR>(KbDiacrUc::default)?;
         if ct_usize > 0 {
-            let byte_len = ct_usize * core::mem::size_of::<KbDiacrUc>();
-            // SAFETY: `KbDiacrUc` is `#[repr(C)]` POD with no padding and `ct_usize < MAX_DIACR`.
-            let bytes =
-                unsafe { core::slice::from_raw_parts_mut(tmp.as_mut_ptr().cast::<u8>(), byte_len) };
+            let bytes = slice_bytes_mut(&mut tmp[..ct_usize]);
+            let byte_len = bytes.len();
             copy_from_user(bytes, arr_ptr, byte_len)?;
         }
         let mut st = KBD.lock();
@@ -1567,10 +1552,8 @@ pub fn vt_do_diacrit(is_set: bool, is_uc: bool, arg: u64, perm: bool) -> Result<
 
     let mut tmp = try_box_array::<_, MAX_DIACR>(KbDiacr::default)?;
     if ct_usize > 0 {
-        let byte_len = ct_usize * core::mem::size_of::<KbDiacr>();
-        // SAFETY: `KbDiacr` is `#[repr(C)]` POD with no padding and `ct_usize < MAX_DIACR`.
-        let bytes =
-            unsafe { core::slice::from_raw_parts_mut(tmp.as_mut_ptr().cast::<u8>(), byte_len) };
+        let bytes = slice_bytes_mut(&mut tmp[..ct_usize]);
+        let byte_len = bytes.len();
         copy_from_user(bytes, arr_ptr, byte_len)?;
     }
     let mut st = KBD.lock();

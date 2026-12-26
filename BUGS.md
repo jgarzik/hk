@@ -1730,12 +1730,6 @@ layout (file splits and moves), C6 redesign.
   call tty_buffer_flush_work first, so a write then a non-blocking read
   on a pty pair always sees the data. Flush in `read`, no lock held,
   before the checks; give poll a sleepable flush step.
-- **tty: VT ioctls hand-roll byte-slice casts** (C1).
-  `con_get_uniscrnmap` and `con_set_uniscrnmap` (`tty/vt/font.rs`) and
-  the diacritic-table copies of `tty/vt/keyboard.rs` build byte slices
-  with `from_raw_parts` over `[u16; 256]`, `KbDiacr` and `KbDiacrUc`
-  (both `pod!`, `tty/vt/keymap.rs`), where `pod::slice_bytes` and
-  `slice_bytes_mut` do it safely (`doc/UNSAFE.md` rule 2). Use them.
 - **block: a GPT is rejected when the protective MBR's size differs from
   the disk's** (C1). `pmbr_valid` (`block/part/efi.rs`) wants the 0xEE
   record's size to be 0xFFFFFFFF or the disk size less one, and

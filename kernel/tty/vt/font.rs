@@ -9,6 +9,7 @@ use core::sync::atomic::Ordering;
 
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user};
 use crate::util::error::KernelError;
+use crate::util::pod::{slice_bytes, slice_bytes_mut};
 
 use super::consolemap::{
     UNI_DIRECT_BASE, default_unimap_pairs, get_user_uniscrnmap, set_user_scrnmap,
@@ -179,9 +180,7 @@ pub fn con_get_uniscrnmap(arg: u64) -> Result<(), KernelError> {
         let _g = CONSOLE_SEM.lock();
         *umap = get_user_uniscrnmap();
     }
-    // SAFETY: `[u16; 256]` is 512 initialized native-endian bytes with no padding.
-    let bytes = unsafe { core::slice::from_raw_parts(umap.as_ptr().cast::<u8>(), 512) };
-    copy_to_user(arg, bytes)?;
+    copy_to_user(arg, slice_bytes(&umap[..]))?;
     Ok(())
 }
 
@@ -190,9 +189,7 @@ pub fn con_set_uniscrnmap(arg: u64, perm: bool) -> Result<(), KernelError> {
         return Err(KernelError::NotPermitted);
     }
     let mut umap = crate::util::kalloc::try_box_array(|| 0u16)?;
-    // SAFETY: `[u16; 256]` is 512 writable bytes with no padding.
-    let bytes = unsafe { core::slice::from_raw_parts_mut(umap.as_mut_ptr().cast::<u8>(), 512) };
-    copy_from_user(bytes, arg, 512)?;
+    copy_from_user(slice_bytes_mut(&mut umap[..]), arg, 512)?;
     let _g = CONSOLE_SEM.lock();
     set_user_uniscrnmap(*umap);
     Ok(())
