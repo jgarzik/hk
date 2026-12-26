@@ -470,10 +470,17 @@ pub(super) fn newlink(
     let Some(kind) = li.str(IFLA_INFO_KIND, 32)? else {
         return Err(KernelError::OperationNotSupported);
     };
-    let tnet: &NetRef = tgt.as_ref().unwrap_or(net);
+    let np = NewlinkParams {
+        src_net: net,
+        net: tgt.as_ref().unwrap_or(net),
+        peer_net: veth_peer_tgt.as_ref(),
+        ifm: &ifm,
+        tb: &a,
+        linkinfo: li,
+    };
     match kind {
-        "dummy" => create_dummy(&r, tnet, &ifm, &a, nl, ext),
-        "veth" => create_veth(&r, net, tnet, veth_peer_tgt.as_ref(), &ifm, &a, li, nl, ext),
+        "dummy" => create_dummy(&r, &np, nl, ext),
+        "veth" => create_veth(&r, &np, nl, ext),
         _ => Err(KernelError::OperationNotSupported),
     }
 }
@@ -674,15 +681,30 @@ fn configure_created_link(
     Ok(())
 }
 
+/// What a link kind's creation gets (Linux `struct rtnl_newlink_params`
+/// with the request's `ifinfomsg`).
+struct NewlinkParams<'a> {
+    /// The requester's namespace
+    src_net: &'a NetRef,
+    /// Where the device goes (Linux `dev_net(dev)`)
+    net: &'a NetRef,
+    /// The peer's namespace, if the request names one
+    peer_net: Option<&'a NetRef>,
+    ifm: &'a IfInfo,
+    /// The `IFLA_*` attributes
+    tb: &'a Attrs<'a>,
+    /// The `IFLA_LINKINFO` attributes
+    linkinfo: &'a Attrs<'a>,
+}
+
 /// Create and register a `dummy` link (Linux `dummy_link_ops`).
 fn create_dummy(
     r: &RtnlGuard,
-    tnet: &NetRef,
-    ifm: &IfInfo,
-    a: &Attrs<'_>,
+    p: &NewlinkParams<'_>,
     nl: NlInfo,
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
+    let (tnet, ifm, a) = (p.net, p.ifm, p.tb);
     let mac = parse_create_mac(a)?;
     let name = resolve_new_name(tnet, a.str(IFLA_IFNAME, IFNAMSIZ)?, "dummy%d")?;
     let dev = crate::net::vdev::new_dummy(name, mac)?;
@@ -694,18 +716,20 @@ fn create_dummy(
 }
 
 /// Create and register a `veth` pair (Linux `veth_newlink`).
-#[allow(clippy::too_many_arguments)]
 fn create_veth(
     r: &RtnlGuard,
-    src_net: &NetRef,
-    tnet: &NetRef,
-    peer_tgt: Option<&NetRef>,
-    ifm: &IfInfo,
-    a: &Attrs<'_>,
-    li: &Attrs<'_>,
+    p: &NewlinkParams<'_>,
     nl: NlInfo,
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
+    let NewlinkParams {
+        src_net,
+        net: tnet,
+        peer_net: peer_tgt,
+        ifm,
+        tb: a,
+        linkinfo: li,
+    } = *p;
     // Parse optional IFLA_INFO_DATA -> VETH_INFO_PEER (ifinfomsg + IFLA_*).
     let peer_raw: Option<&[u8]> = if let Some(data_bytes) = li.get(IFLA_INFO_DATA) {
         let data = Attrs::checked(data_bytes, &policy::VETH, LIBERAL, ext)?;
@@ -879,7 +903,6 @@ fn nested(mut b: &[u8]) -> Result<Vec<(u16, &[u8])>, KernelError> {
 }
 
 /// Change device `dev` as link request `a` asks (Linux `do_setlink`).
-#[allow(clippy::too_many_arguments)]
 fn do_setlink(
     r: &RtnlGuard,
     net: &NetNamespace,

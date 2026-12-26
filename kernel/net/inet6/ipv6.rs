@@ -641,7 +641,6 @@ fn ip6_local_deliver(
     mut hdr: Ipv6Hdr,
     mut skb: Box<SkBuff>,
 ) {
-    let saddr = hdr.src();
     let daddr = hdr.dst();
     let mut nexthdr = hdr.nexthdr;
     let mut nexthdr_off = 6usize;
@@ -657,9 +656,7 @@ fn ip6_local_deliver(
                     net,
                     dev,
                     &skb,
-                    saddr,
-                    daddr,
-                    hdr.nexthdr,
+                    &hdr,
                     icmpv6::code::UNK_NEXTHDR,
                     nexthdr_off as u32,
                 );
@@ -683,16 +680,7 @@ fn ip6_local_deliver(
                     daddr.is_multicast(),
                 ) {
                     if let Some(ptr) = param_ptr {
-                        send_param_prob(
-                            net,
-                            dev,
-                            &skb,
-                            saddr,
-                            daddr,
-                            hdr.nexthdr,
-                            icmpv6::code::UNK_OPTION,
-                            ptr,
-                        );
+                        send_param_prob(net, dev, &skb, &hdr, icmpv6::code::UNK_OPTION, ptr);
                     }
                     net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
                     return;
@@ -719,9 +707,7 @@ fn ip6_local_deliver(
                         net,
                         dev,
                         &skb,
-                        saddr,
-                        daddr,
-                        hdr.nexthdr,
+                        &hdr,
                         icmpv6::code::HDR_FIELD,
                         (off + 2) as u32,
                     );
@@ -749,16 +735,7 @@ fn ip6_local_deliver(
                 match net.frags6.add(net, skb, off, nexthdr_off, fh) {
                     Reasm6::Pending | Reasm6::Invalid => return,
                     Reasm6::ParamProblem { skb: bad, ptr } => {
-                        send_param_prob(
-                            net,
-                            dev,
-                            &bad,
-                            saddr,
-                            daddr,
-                            hdr.nexthdr,
-                            icmpv6::code::HDR_FIELD,
-                            ptr,
-                        );
+                        send_param_prob(net, dev, &bad, &hdr, icmpv6::code::HDR_FIELD, ptr);
                         return;
                     }
                     Reasm6::Complete {
@@ -828,9 +805,7 @@ fn ip6_local_deliver(
                         net,
                         dev,
                         &skb,
-                        saddr,
-                        daddr,
-                        hdr.nexthdr,
+                        &hdr,
                         icmpv6::code::UNK_NEXTHDR,
                         nexthdr_off as u32,
                     );
@@ -876,14 +851,13 @@ fn parse_tlv_options(opts: &[u8], base_off: usize, dst_multicast: bool) -> Resul
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// ICMPv6 Parameter Problem `code` for the packet `skb` with header
+/// `hdr`, pointing at byte `ptr` (Linux `icmpv6_param_prob`)
 fn send_param_prob(
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
     skb: &SkBuff,
-    saddr: Ipv6Addr,
-    daddr: Ipv6Addr,
-    nexthdr: u8,
+    hdr: &Ipv6Hdr,
     code: u8,
     ptr: u32,
 ) {
@@ -898,9 +872,9 @@ fn send_param_prob(
             net,
             dev,
             &icmpv6::Icmp6Send {
-                orig_saddr: saddr,
-                orig_daddr: daddr,
-                orig_nexthdr: nexthdr,
+                orig_saddr: hdr.src(),
+                orig_daddr: hdr.dst(),
+                orig_nexthdr: hdr.nexthdr,
                 orig_pkt: &orig,
                 err_type: icmpv6::ty::PARAMPROB,
                 err_code: code,

@@ -37,9 +37,14 @@ fn fill_rules<A>(
     ctx: &mut DumpCtx,
 ) -> Result<bool, KernelError> {
     let g = crate::sync::rcu::read_lock();
-    let (f, seq, pid) = (ctx.flags, ctx.seq, ctx.pid);
+    let f = ctx.flags;
+    let nl = NlInfo {
+        portid: ctx.pid,
+        seq: ctx.seq,
+        report: false,
+    };
     ctx.take(nb, rules.iter(&g).map(|r| ([0, 0, 0, 0], r)), |nb, r| {
-        fib_rules::fill_rule(nb, rules, &g, r, RTM_NEWRULE, f, seq, pid)
+        fib_rules::fill_rule(nb, rules, &g, r, RTM_NEWRULE, f, nl)
     })
 }
 

@@ -1104,16 +1104,7 @@ fn notify_rule<A: 'static>(
     let built = (|| {
         let mut v = nlmsg_new(size)?;
         let g = crate::sync::rcu::read_lock();
-        fill_rule(
-            &mut NlBuf::new(&mut v, size),
-            rules,
-            &g,
-            r,
-            ty,
-            0,
-            nl.seq,
-            nl.portid,
-        )?;
+        fill_rule(&mut NlBuf::new(&mut v, size), rules, &g, r, ty, 0, nl)?;
         Ok::<_, KernelError>(v)
     })();
     let group = rules.ops.nlgroup;
@@ -1130,10 +1121,9 @@ fn notify_rule<A: 'static>(
     }
 }
 
-/// A rule as a message in `nb` (Linux fib_nl_fill_rule); `g` lets it
-/// see whether a goto resolves. EMSGSIZE, nothing left behind, if it
-/// does not fit.
-#[allow(clippy::too_many_arguments)]
+/// A rule as a message in `nb` for the request `nl` (its sequence and
+/// port; Linux fib_nl_fill_rule); `g` lets it see whether a goto
+/// resolves. EMSGSIZE, nothing left behind, if it does not fit.
 pub fn fill_rule<A: 'static>(
     nb: &mut NlBuf<'_>,
     rules: &FibRules<A>,
@@ -1141,8 +1131,7 @@ pub fn fill_rule<A: 'static>(
     r: &FibRule<A>,
     ty: u16,
     flags: u16,
-    seq: u32,
-    pid: u32,
+    nl: NlInfo,
 ) -> Result<(), KernelError> {
     let mut h = RuleHdr {
         family: rules.ops.family,
@@ -1161,7 +1150,7 @@ pub fn fill_rule<A: 'static>(
         h.flags |= FIB_RULE_OIF_DETACHED;
     }
     // The header is completed by the attributes' fill: written last
-    let m = nb.msg_put(ty, flags, seq, pid, &h.bytes())?;
+    let m = nb.msg_put(ty, flags, nl.seq, nl.portid, &h.bytes())?;
     let start = nb.len() - FIB_RULE_HDR_LEN;
     match rule_attrs_fill(nb, rules, r, &mut h) {
         Ok(()) => {
@@ -1362,7 +1351,7 @@ mod tests {
         let mut v = nlmsg_new(size).unwrap();
         let g = crate::sync::rcu::read_lock();
         let mut nb = NlBuf::new(&mut v, size);
-        assert!(fill_rule(&mut nb, &rs, &g, &r, RTM_NEWRULE, 0, 0, 0).is_ok());
+        assert!(fill_rule(&mut nb, &rs, &g, &r, RTM_NEWRULE, 0, NlInfo::default()).is_ok());
     }
 
     /// Port ranges and masks (Linux fib_rule_port_match)
