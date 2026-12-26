@@ -1591,4 +1591,37 @@ mod tests {
         srv4.release();
         flush_lo();
     }
+
+    /// What a socket's owner sends to this host is received before the
+    /// owner lets go (Linux: local_bh_enable in __dev_queue_xmit runs
+    /// the receive softirq): the SYN reaches the listener, whose SYN-ACK
+    /// waits in the owned socket's backlog; the release that answers it
+    /// completes the handshake with no receive pass of its own
+    #[test]
+    fn an_owner_delivers_what_it_sends() {
+        let _lo = lo_test_lock();
+        let net = net_with_lo();
+        let lo4 = Ipv4Addr::new(127, 0, 0, 1);
+        let srv = make_tcp4(&net);
+        srv.bind(&af_inet::sin_bytes(lo4, 0)).unwrap();
+        srv.listen(4).unwrap();
+        let dst = af_inet::sin_bytes(lo4, srv.addr().sport);
+
+        let cli = make_tcp4(&net);
+        let mut g = cli.lock_sock();
+        let mut out = cli.owner_out();
+        let r = cli.connect_start(&mut g, &mut out, &dst);
+        assert!(matches!(r, Ok(KernelError::InProgress)));
+        cli.finish(&mut g, &mut out);
+        assert_eq!(g.cb.state, TcpState::SynSent);
+        assert!(g.backlog_pending(), "the SYN-ACK waits for the owner");
+        drop(g);
+
+        assert_eq!(cli.state(), TcpState::Established);
+        let acc = srv.accept(true).expect("the listener's child");
+        acc.release();
+        cli.release();
+        srv.release();
+        flush_lo();
+    }
 }

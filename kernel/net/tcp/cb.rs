@@ -474,6 +474,14 @@ pub struct Out {
     /// What sends the segments, each as it is made, so that the control
     /// block learns its fate at once (Linux icsk_af_ops->queue_xmit)
     pub link: Option<Arc<dyn Link>>,
+    /// The socket's owner sends: a segment for this host is received
+    /// before the next is made (Linux: process context, where the
+    /// local_bh_enable that ends __dev_queue_xmit runs the receive
+    /// softirq), so none of the connection's waits in a CPU's receive
+    /// queue when the owner lets go and another CPU may send. Not under
+    /// `slock` (Linux: BH off), where it waits for that CPU's receive
+    /// pass
+    pub owner: bool,
     /// Without a `link`, the segments in order, for the caller to send
     /// later (a SYN-ACK before its connection can be found): skbs
     /// holding the TCP header and payload with headroom for the rest,
@@ -510,6 +518,10 @@ pub trait Link: Send + Sync {
     /// confirmation `confirm`, which is cleared once it is routed
     /// (Linux ip_queue_xmit; sock_confirm_neigh)
     fn queue_xmit(&self, skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr>;
+    /// Receive what `queue_xmit` sent to this host itself, for a caller
+    /// that holds no spin lock (Linux local_bh_enable in
+    /// __dev_queue_xmit)
+    fn rx_flush(&self);
     /// Bytes of its segments that are still on this host (Linux
     /// sk_wmem_alloc)
     fn queued(&self) -> usize;
@@ -572,6 +584,7 @@ impl Default for Out {
     fn default() -> Self {
         Self {
             link: None,
+            owner: false,
             segs: SkbHead::new(),
             gfp: Gfp::ATOMIC,
             err: None,
@@ -590,7 +603,13 @@ impl Out {
     /// Send `skb`
     pub fn xmit(&mut self, skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr> {
         match &self.link {
-            Some(l) => l.queue_xmit(skb, confirm),
+            Some(l) => {
+                let r = l.queue_xmit(skb, confirm);
+                if self.owner {
+                    l.rx_flush();
+                }
+                r
+            }
             None => {
                 self.segs.push_back(skb);
                 Ok(())

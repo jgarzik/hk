@@ -628,9 +628,12 @@ pub(crate) fn test_backlog_lock() -> std::sync::MutexGuard<'static, ()> {
 /// run at `local_bh_enable()` right after `dev_queue_xmit`, so loopback
 /// traffic is delivered before `sendto()` returns).
 ///
-/// Call only at a point where the caller holds no locks (end of a socket
-/// send; never under a socket lock: delivery takes socket locks). If the
-/// softnet thread is mid-round, the packets are left to it.
+/// Call only at a point where the caller holds no spin lock (delivery
+/// takes them, a socket's `slock` among them): the end of a socket
+/// call, or a TCP socket's owner after each segment
+/// (`netif_rx_flush_sent`), whose own input then waits in the socket's
+/// backlog. If the softnet thread is mid-round, the packets are left to
+/// it.
 ///
 /// A send may sleep between its transmits (a user copy that faults) and
 /// resume on another CPU: the backlog is the one `netif_rx` last used
@@ -681,6 +684,17 @@ pub fn netif_rx_flush_local() {
         // Budget spent: the rest is the thread's
         sd.poll_list.lock().push_back(napi);
         sd.wq.wake_all();
+    }
+}
+
+/// `netif_rx_flush_local` if the calling task queued to a backlog since
+/// its last flush (Linux local_softirq_pending at local_bh_enable): for
+/// a sender to call after each packet, at no cost when the packet left
+/// through a NIC
+pub fn netif_rx_flush_sent() {
+    let cur = crate::task::current::current();
+    if cur.rx_cpu.load(Ordering::Relaxed) != u32::MAX {
+        netif_rx_flush_local();
     }
 }
 

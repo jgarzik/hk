@@ -40,6 +40,8 @@ impl Link for Slow {
         Ok(())
     }
 
+    fn rx_flush(&self) {}
+
     fn queued(&self) -> usize {
         self.held.lock().iter().map(|s| s.truesize()).sum()
     }

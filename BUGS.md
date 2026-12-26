@@ -184,6 +184,20 @@ Compared side by side with Linux; none is reproduced yet. Each needs its
 test first. Worst first within a group.
 
 Devices and interrupts:
+- A `softnet/N` thread delivers with preemption on (`softnet_thread`,
+  `net/core/dev.rs`): a task can take the CPU in the middle of a round,
+  and what the thread took off the backlog waits while other CPUs
+  deliver later segments of the same connection; a sender's own flush
+  (`netif_rx_flush_local`) leaves a backlog that is being polled to the
+  thread. Linux runs net_rx_action as a softirq, which no task
+  preempts (ksoftirqd apart).
+
+TCP (`net/tcp/mod.rs`):
+- A segment that finds its socket owned is queued by itself
+  (`TcpSock::add_backlog`). Linux tcp_add_backlog merges it into the
+  backlog's last one when the two are adjacent and their flags and
+  options match, so the ACKs that come back while an owner sends over
+  `lo` or veth reach the backlog's limit much later there.
 
 Routing:
 - A table's routes are listed longest prefix first (`FibTable.entries`),
@@ -895,23 +909,6 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   (IORING_ENTER_REGISTERED_RING), personalities, provided buffers,
   eventfd, buffer updates or tags (IORING_REGISTER_BUFFERS2,
   BUFFERS_UPDATE)
-
-## Path MTU search ends early on a busy machine
-
-TCP_MTU_PROBE (`user/boot_tester/net/tcp/mtu.rs`) fails now and then with
-"mss after got 1121" on an emulated CPU: seen on x86-64 in CI and on
-arm64 in `make check-stress`. The path takes 1232. The search of
-`kernel/net/tcp/mtup.rs` ends at 1121 only if the probe of 1129 bytes is
-judged lost (`mtup_failed`) though the path takes it. Whether it was
-dropped or overtaken by the segments behind it is unknown.
-
-The test alone, looped with the VM held to two host CPUs, passes on hk
-and on Linux. Linux counts a reordering there once in a while, so
-segments can overtake each other on veth there too. Next: keep the last
-sends and ACKs of a connection with their CPUs, print them when such a
-probe is judged lost, and look for a D-SACK (TCPDSACKRecv), which shows
-that it did arrive. If it was overtaken, Linux gives up the probe as
-well, and the test must allow for that.
 
 ## No Spectre v1 clamp on user-indexed tables
 

@@ -275,7 +275,7 @@ impl TcpSock {
             return (0, Err(KernelError::AlreadyInProgress));
         }
         g.fastopen_req = true;
-        let mut out = self.out();
+        let mut out = self.owner_out();
         let mut copied = 0;
         let r = if g.cb.handshake.is_deferred() {
             copied = self.syn_data(g, &mut out, m);
@@ -417,7 +417,7 @@ impl TcpSock {
             return Ok(());
         }
         let e = self.sk.take_err().unwrap_or(KernelError::ConnectionAborted);
-        let mut out = self.out();
+        let mut out = self.owner_out();
         self.disconnect_locked(g, &mut out);
         self.finish(g, &mut out);
         self.reset_addrs();

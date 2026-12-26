@@ -66,7 +66,7 @@ pub(super) fn recv_some(
     let peek = flags & MSG_PEEK != 0;
     let oobinline = s.sk.flag(sf::OOBINLINE);
     let want = m.data.len() - copied;
-    let mut out = s.out();
+    let mut out = s.owner_out();
     let rd = cb::Read {
         skip,
         max: want,
@@ -120,7 +120,7 @@ pub(super) fn recvmsg_locked(
         let shut_rd = s.sk.shutdown() & RCV_SHUTDOWN != 0;
         let (byte, ret_len, mflags) =
             g.cb.recv_urg(oobinline, peek, trunc, m.data.len(), shut_rd)?;
-        let mut out = s.out();
+        let mut out = s.owner_out();
         s.finish(g, &mut out);
         m.flags |= mflags;
         if let Some(b) = byte {
@@ -369,7 +369,7 @@ pub(super) fn send_some(
     let n = current()
         .task_frag
         .with(|pf| g.cb.send_with(pf, total - sent, fill))?;
-    let mut out = s.out();
+    let mut out = s.owner_out();
     if n > 0 {
         let oob = flags & MSG_OOB != 0;
         if oob {
@@ -569,7 +569,7 @@ impl ProtoOps for TcpSock {
             return Ok(());
         }
         let mut g = self.lock_sock();
-        let mut out = self.out();
+        let mut out = self.owner_out();
         let next = self.connect_start(&mut g, &mut out, a);
         self.finish(&mut g, &mut out);
         let r = match next {

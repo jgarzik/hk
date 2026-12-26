@@ -40,8 +40,11 @@
 //! SIGIO included, run in the step: from the owner, or under `slock`
 //! (unowned input, timers and errors; `release_cb`), as Linux.
 //! Transmitting never re-enters a socket lock: `lo` queues to the
-//! receive backlog and `netif_rx_flush_local` runs only with no lock
-//! held.
+//! receive backlog, which `netif_rx_flush_local` delivers with no spin
+//! lock held. The owner runs it after each segment it sends
+//! (`Out.owner`; Linux local_bh_enable in __dev_queue_xmit), so what
+//! it sent to this host is received before it lets go, and input for
+//! the owned socket waits in the socket's backlog.
 //!
 //! Order: `TcpSock.lock` owner (sleeping) -> its `slock` (one socket's
 //! at a time: a listener's SYN path takes none, its new child is set up
@@ -514,6 +517,13 @@ pub(crate) fn cfg(net: &NetNamespace) -> Cfg {
 impl cb::Link for TcpSock {
     fn queue_xmit(&self, skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr> {
         self.af_ops().queue_xmit(self, skb, confirm)
+    }
+
+    fn rx_flush(&self) {
+        // The owner's: no spin lock is held that the receive path
+        // could want
+        crate::sync::might_sleep();
+        crate::net::core::dev::netif_rx_flush_sent();
     }
 
     fn queued(&self) -> usize {
@@ -1019,7 +1029,8 @@ impl TcpSock {
         self.wake(w);
     }
 
-    /// An `Out` whose segments go out as they are made
+    /// An `Out` whose segments go out as they are made, for a caller
+    /// under `slock`
     fn out(&self) -> Out {
         Out {
             link: Some(self.arc()),
@@ -1027,10 +1038,19 @@ impl TcpSock {
         }
     }
 
+    /// The same for the socket's owner, whose segments for this host
+    /// are also received as they are made (`Out.owner`)
+    fn owner_out(&self) -> Out {
+        Out {
+            owner: true,
+            ..self.out()
+        }
+    }
+
     /// Own the socket, run `f` on it, apply the result and wake,
     /// release (which runs the backlog)
     fn step<R>(&self, f: impl FnOnce(&mut Inner, &mut Out) -> R) -> R {
-        let mut out = self.out();
+        let mut out = self.owner_out();
         let mut g = self.lock_sock();
         let r = f(&mut g, &mut out);
         self.finish(&mut g, &mut out);
@@ -1271,7 +1291,7 @@ impl SockHooks<Inner> for TcpSock {
         let Some(t) = seg_of(&skb).and_then(|s| tuple_of(&skb, &s)) else {
             return;
         };
-        let mut out = self.out();
+        let mut out = self.owner_out();
         // Linux sock_owned_by_user, as tcp_rcv_state_process sees it
         g.cb.owned = true;
         self.do_rcv(g, skb, t, now_ms(), &mut out);
