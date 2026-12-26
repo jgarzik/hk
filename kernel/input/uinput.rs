@@ -25,6 +25,7 @@ use crate::sync::waitqueue::WaitQueue;
 use crate::uaccess::{copy_to_user, get_user, put_user};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
+use crate::util::kfifo::Kfifo;
 use crate::util::pod::{FromBytes, IntoBytes};
 
 use super::codes::{
@@ -80,55 +81,11 @@ crate::pod!(
     UinputUserDev { name, id, ff_effects_max, absmax, absmin, absfuzz, absflat };
 );
 
-struct FeedbackRing {
-    buf: alloc::boxed::Box<[InputEvent; FEEDBACK_RING_CAP]>,
-    head: usize,
-    tail: usize,
-}
-
-impl FeedbackRing {
-    fn try_new() -> Result<Self, KernelError> {
-        let buf = crate::util::kalloc::try_box_array(|| InputEvent {
-            tv_sec: 0,
-            tv_usec: 0,
-            type_: 0,
-            code: 0,
-            value: 0,
-        })?;
-        Ok(Self {
-            buf,
-            head: 0,
-            tail: 0,
-        })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.head == self.tail
-    }
-
-    fn push(&mut self, ev: InputEvent) {
-        let mask = FEEDBACK_RING_CAP - 1;
-        let next = (self.head + 1) & mask;
-        if next == self.tail {
-            self.tail = (self.tail + 1) & mask;
-        }
-        self.buf[self.head] = ev;
-        self.head = next;
-    }
-
-    fn pop(&mut self) -> Option<InputEvent> {
-        if self.head == self.tail {
-            return None;
-        }
-        let ev = self.buf[self.tail];
-        self.tail = (self.tail + 1) & (FEEDBACK_RING_CAP - 1);
-        Some(ev)
-    }
-}
-
 /// Shared feedback channel from `InputDevOps::event` back to the uinput fd reader.
 struct UinputFeedback {
-    ring: IrqSpinlock<FeedbackRing>,
+    /// Events for the fd's reader; a new one pushes the oldest out of
+    /// a full ring
+    ring: IrqSpinlock<Kfifo<InputEvent, FEEDBACK_RING_CAP>>,
     wq: WaitQueue,
     created: AtomicBool,
 }
@@ -143,7 +100,12 @@ impl InputDevOps for UinputFeedback {
             code,
             value,
         };
-        self.ring.lock().push(ev);
+        let mut ring = self.ring.lock();
+        if ring.is_full() {
+            ring.skip();
+        }
+        ring.put(ev);
+        drop(ring);
         self.wq.wake_all();
         Ok(())
     }
@@ -203,11 +165,7 @@ impl UinputFile {
             input_unregister_device(&dev);
         }
         st.reset_in_place();
-        {
-            let mut ring = feedback.ring.lock();
-            ring.head = 0;
-            ring.tail = 0;
-        }
+        feedback.ring.lock().reset();
         feedback.wq.wake_all();
     }
 }
@@ -220,9 +178,8 @@ impl CharDevice for UinputCharDevice {
     }
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
-        let ring = FeedbackRing::try_new()?;
         let feedback = try_arc(UinputFeedback {
-            ring: IrqSpinlock::new(ring),
+            ring: IrqSpinlock::new(Kfifo::new(InputEvent::default())),
             wq: WaitQueue::new(),
             created: AtomicBool::new(false),
         })?;
@@ -257,7 +214,7 @@ impl CharDevice for UinputCharDevice {
                 return Err(KernelError::NoDevice);
             }
             while to.len() >= ev_sz {
-                let ev = uf.feedback.ring.lock().pop();
+                let ev = uf.feedback.ring.lock().get();
                 let Some(ev) = ev else {
                     break;
                 };

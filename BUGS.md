@@ -1594,12 +1594,6 @@ layout (file splits and moves), C6 redesign.
   idr_alloc_cyclic). `util/ida.rs` is one contiguous bitmap (Linux: an
   xarray of chunks), so a large one (`UNNAMED_DEV_IDA`) copies itself
   under its lock as it grows and needs a large GFP_ATOMIC block.
-- **tree-wide: rings are reimplemented beside `util/kfifo.rs`** (C3).
-  `Kfifo` holds bytes only, for `tty/serial_core.rs` alone;
-  `PendingRing` (`tty/vt/console.rs`), `FeedbackRing`
-  (`input/uinput.rs`) and `VtEventRing` (`tty/vt/switch.rs`) are
-  hand-rolled. Make `Kfifo` generic over `T: Copy`, as Linux kfifo, and
-  replace them; `ClientRing` (`input/evdev.rs`) mirrors Linux and stays.
 - **modules: NUL scans are written per driver** (C3). The kernel reads
   and fills NUL-terminated fields through `util/string.rs` (`strnlen`,
   `until_nul`, `cstr`, `strscpy_pad`), which a module cannot reach:

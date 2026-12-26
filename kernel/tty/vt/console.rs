@@ -12,58 +12,39 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::console::ConsoleDriver;
 use crate::sync::IrqSpinlock;
 use crate::tty::Tty;
+use crate::util::kfifo::Kfifo;
 
 use super::{CONSOLE_SEM, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, VtGlobal, vt_tty_get_or_alloc};
 
 /// Pending printk ring size when `CONSOLE_SEM` is contended.
 const PENDING_CAP: usize = 4096;
 
-struct PendingRing {
-    buf: [u8; PENDING_CAP],
-    head: usize,
-    len: usize,
+/// Printk bytes waiting for `CONSOLE_SEM`, and how many found no room
+struct Pending {
+    fifo: Kfifo<u8, PENDING_CAP>,
     dropped: usize,
 }
 
-impl PendingRing {
-    const fn new() -> Self {
-        Self {
-            buf: [0; PENDING_CAP],
-            head: 0,
-            len: 0,
-            dropped: 0,
-        }
-    }
-
+impl Pending {
     fn push(&mut self, data: &[u8]) {
-        for &b in data {
-            if self.len < PENDING_CAP {
-                let tail = (self.head + self.len) % PENDING_CAP;
-                self.buf[tail] = b;
-                self.len += 1;
-            } else {
-                self.dropped += 1;
-            }
-        }
+        self.dropped += data.len() - self.fifo.push(data);
     }
 
+    /// Up to `dst.len()` bytes into `dst`: how many, and the bytes
+    /// dropped since the last call
     fn pop_chunk(&mut self, dst: &mut [u8]) -> (usize, usize) {
-        let dropped = core::mem::take(&mut self.dropped);
-        let n = self.len.min(dst.len());
-        for slot in dst.iter_mut().take(n) {
-            *slot = self.buf[self.head];
-            self.head = (self.head + 1) % PENDING_CAP;
-        }
-        self.len -= n;
-        (n, dropped)
+        (self.fifo.pop(dst), core::mem::take(&mut self.dropped))
     }
 
     fn is_empty(&self) -> bool {
-        self.len == 0 && self.dropped == 0
+        self.fifo.is_empty() && self.dropped == 0
     }
 }
 
-static VT_PRINTK_PENDING: IrqSpinlock<PendingRing> = IrqSpinlock::new(PendingRing::new());
+static VT_PRINTK_PENDING: IrqSpinlock<Pending> = IrqSpinlock::new(Pending {
+    fifo: Kfifo::new(0),
+    dropped: 0,
+});
 
 /// Console index matched via `console=ttyN` (`0` = follow `fg_console`,
 /// `1..=63` = pinned to VC `index - 1`).
