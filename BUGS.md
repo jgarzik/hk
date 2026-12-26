@@ -1013,6 +1013,15 @@ QEMU's xHCI hides all of them.
   `drop_data`, a chardev's or a disk's `drop_ctx`) run when the last
   reference to the kernel's object goes; Linux objects pin the module of
   their release function, or its exit waits for them.
+- Device numbers cross the module ABI narrower than the kernel keeps
+  them: `hk_register_chardev`, `hk_disk_add`, `hk_tty_create` and
+  `HkDeviceCreateArgs` (`abi/syms.rs`, `abi/drv.rs`) carry major and
+  minor as `u16`, and `hk_inode_new` takes rdev as a raw `u64`
+  (`module/fs_exports.rs`: `DevId::from_user`), where
+  `fs::chardev::DevId` is Linux's dev_t (12-bit major, 20-bit minor).
+  `module/drv_exports/` converts with `DevId::try_new`, so a module
+  cannot name a minor past 65535 (Linux: any of the 20 bits). Pass
+  dev_t (major and minor as `u32`) at the next ABI revision.
 
 ## AHCI has no error recovery
 
@@ -1264,6 +1273,15 @@ layout (file splits and moves), C6 redesign.
   empty. Linux detaches the old VMAs and puts them back when the new
   mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
   the new VMA with `insert_prepare` before the unmap.
+- **fs: devpts limits ptys per mount at 4096 by default** (C1).
+  `PtsOpts::default` (`fs/filesystems/devpts.rs`) starts `max` at
+  `PTY_DEFAULT_MAX`, and `show_options` prints `max=` when it differs
+  from that. Linux's per-mount default is NR_UNIX98_PTY_MAX
+  (devpts_fill_super), printed only when lower (devpts_show_options);
+  4096 is the system-wide kernel.pty.max, counted over all mounts with
+  kernel.pty.reserve and kernel.pty.nr beside it (devpts_new_index),
+  none of which exist here. Default to `PTY_HARD_MAX`; add the global
+  count and the three sysctls.
 
 ### C2 hygiene
 
@@ -1502,6 +1520,13 @@ layout (file splits and moves), C6 redesign.
   wants current behaviour only. Rewrite as files are touched.
 
 ### C3 shared helpers
+- **cgroup: `io.max` has a device-number type of its own** (C3).
+  `cgroup/io.rs` defines `DevId = u64` with `make_dev` and
+  `dev_major_minor` (major in the high half) beside
+  `fs::chardev::DevId`, Linux's dev_t, so `MAJ:MIN` values past the
+  dev_t widths are stored as given. Key the limits by
+  `fs::chardev::DevId` (`try_new`: EINVAL, as Linux's lookup of the
+  disk fails).
 
 - **mm: page size is redefined per file** (C3). arch exports
   `PAGE_SIZE`, yet `kernel/mm` redefines it (`PAGE`, `PAGE_BYTES`,
