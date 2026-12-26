@@ -12,6 +12,7 @@
 //!   executing `init()` task tid -> `Arc<Module>` so subsystem registration
 //!   (`register_filesystem`) attaches the owning module.
 
+use crate::fs::seq_file::SeqBuf;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -443,12 +444,12 @@ pub fn delete_module(name: &str, _flags: u32) -> Result<(), KernelError> {
 
 /// Generate `/proc/modules` content (Linux `kernel/module/procfs.c`):
 /// `<name> <size> <refcnt> <holders|-> <Live|Loading|Unloading> 0x<addr>\n`
-pub fn proc_modules() -> Vec<u8> {
+pub fn proc_modules(sf: &mut SeqBuf) -> Result<(), KernelError> {
     let _g = MODULE_MUTEX.lock();
     let count = MODULES.read().len();
     let mut snapshot = Vec::new();
     if snapshot.try_reserve(count).is_err() {
-        return Vec::new();
+        return Err(KernelError::OutOfMemory);
     }
     {
         let list = MODULES.read();
@@ -458,7 +459,6 @@ pub fn proc_modules() -> Vec<u8> {
             }
         }
     }
-    let mut out = String::new();
     for m in &snapshot {
         let mut holders = String::new();
         for other in &snapshot {
@@ -474,7 +474,7 @@ pub fn proc_modules() -> Vec<u8> {
             holders.push('-');
         }
         let _ = writeln!(
-            out,
+            sf,
             "{} {} {} {} {} {:#x}",
             m.name,
             m.size(),
@@ -484,7 +484,7 @@ pub fn proc_modules() -> Vec<u8> {
             m.mem.text_base(),
         );
     }
-    out.into_bytes()
+    Ok(())
 }
 
 /// Compare two Linux module/parameter names treating `-` and `_` as equivalent

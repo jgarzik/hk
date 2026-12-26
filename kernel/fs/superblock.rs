@@ -3,6 +3,7 @@
 //! Each mounted filesystem has a superblock that holds filesystem-wide
 //! state and provides operations for managing inodes.
 
+use crate::fs::seq_file::SeqBuf;
 use alloc::borrow::Cow;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -1674,38 +1675,19 @@ pub fn find_filesystem(name: &str) -> Option<FsTypeRef> {
 }
 
 /// Format `/proc/filesystems` (Linux fs/filesystems.c filesystems_proc_show)
-pub fn proc_filesystems() -> alloc::vec::Vec<u8> {
+pub fn proc_filesystems(m: &mut SeqBuf) -> Result<(), KernelError> {
     use core::fmt::Write;
-    // Copy names into stack buffers under FILE_SYSTEMS.read() so no heap
-    // allocation happens under the spinlock.
-    const MAX_FS: usize = 32;
-    const MAX_NAME: usize = 64;
-    let mut snap: [([u8; MAX_NAME], usize, u32); MAX_FS] = [([0u8; MAX_NAME], 0, 0); MAX_FS];
-    let mut n = 0usize;
-    {
-        let list = FILE_SYSTEMS.read();
-        for t in list.iter() {
-            if n < MAX_FS {
-                let bytes = t.name.as_bytes();
-                let len = bytes.len().min(MAX_NAME);
-                snap[n].0[..len].copy_from_slice(&bytes[..len]);
-                snap[n].1 = len;
-                snap[n].2 = t.fs_flags;
-                n += 1;
-            }
-        }
-    }
-    let mut out = alloc::string::String::new();
-    for (buf, len, flags) in &snap[..n] {
-        let name = core::str::from_utf8(&buf[..*len]).unwrap_or("");
-        let prefix = if flags & fs_flags::FS_REQUIRES_DEV == 0 {
+    // Under the registry's lock, as Linux under file_systems_lock: a
+    // SeqBuf write allocates nothing
+    for t in FILE_SYSTEMS.read().iter() {
+        let prefix = if t.fs_flags & fs_flags::FS_REQUIRES_DEV == 0 {
             "nodev"
         } else {
             ""
         };
-        let _ = writeln!(out, "{}\t{}", prefix, name);
+        let _ = writeln!(m, "{}\t{}", prefix, t.name);
     }
-    out.into_bytes()
+    Ok(())
 }
 
 /// Initialize the filesystem type registry with built-in types

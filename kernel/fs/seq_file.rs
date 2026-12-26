@@ -43,6 +43,18 @@ impl SeqBuf {
         }
     }
 
+    /// [`Self::with_size`] for a size the caller's data sets: ENOMEM
+    pub fn try_with_size(size: usize) -> Result<Self, KernelError> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size)
+            .map_err(|_| KernelError::OutOfMemory)?;
+        Ok(Self {
+            buf,
+            overflow: false,
+            pad_until: 0,
+        })
+    }
+
     /// True if a write did not fit and the caller should retry with a larger buffer
     /// (Linux `seq_has_overflowed`).
     pub fn has_overflowed(&self) -> bool {
@@ -308,6 +320,17 @@ mod tests {
         let _ = m.write_str("long");
         m.pad('\n');
         assert_eq!(m.buf, b"ab      \nlong\n");
+    }
+
+    /// A buffer of a size the caller's data sets holds that much and
+    /// no more.
+    #[test]
+    fn try_with_size_is_fixed() {
+        let mut m = SeqBuf::try_with_size(4).unwrap();
+        assert!(m.write_str("abcd").is_ok());
+        assert!(m.write_str("e").is_err());
+        assert!(m.has_overflowed());
+        assert_eq!(m.into_vec(), b"abcd");
     }
 
     /// A write that does not fit is dropped whole and marks overflow.

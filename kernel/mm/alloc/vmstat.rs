@@ -10,6 +10,7 @@
 //! Events (Linux vm_event_states) only count up: a word per CPU, summed
 //! by the reader. /proc/vmstat shows both.
 
+use crate::fs::seq_file::SeqBuf;
 use crate::mm::PAGE_SHIFT;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -106,14 +107,13 @@ fn events(e: Event) -> u64 {
 }
 
 /// /proc/vmstat: Linux's names, those hk counts, in Linux's order
-pub fn proc_vmstat() -> alloc::vec::Vec<u8> {
+pub fn proc_vmstat(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
     use crate::mm::{
         alloc::slab,
         reclaim::{lru, swap},
     };
     use core::fmt::Write;
     let [inact_anon, act_anon, inact_file, act_file] = lru::LRUVEC.counts().map(|n| n as u64);
-    let mut out = alloc::string::String::new();
     for (name, v) in [
         ("nr_free_pages", crate::FRAME_ALLOCATOR.free_frames() as u64),
         ("nr_inactive_anon", inact_anon),
@@ -137,9 +137,9 @@ pub fn proc_vmstat() -> alloc::vec::Vec<u8> {
         ("pgfault", events(Event::PgFault)),
         ("pgmajfault", events(Event::PgMajFault)),
     ] {
-        let _ = writeln!(out, "{name} {v}");
+        let _ = writeln!(m, "{name} {v}");
     }
-    out.into_bytes()
+    Ok(())
 }
 
 /// Ticks between folds: a second (Linux sysctl_stat_interval = HZ)

@@ -27,8 +27,9 @@ use crate::cgroup::{
 };
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryRef};
-use crate::fs::filesystems::kernfs::{self, Attr, KNode, SysBuf, SyscallOps};
+use crate::fs::filesystems::kernfs::{self, Attr, KNode, SyscallOps};
 use crate::fs::inode::Inode;
+use crate::fs::seq_file::SeqBuf;
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, sb_flag_word};
 use crate::task::Pid;
 use crate::util::kalloc::try_arc;
@@ -148,14 +149,14 @@ struct ControlAttr {
 }
 
 impl Attr for ControlAttr {
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
         let cg = self
             .cgroup
             .upgrade()
             .filter(|c| !c.is_dead())
             .ok_or(KernelError::NoDevice)?;
         let content = generate_control_file_content(&cg, self.file_type)?;
-        out.0.extend_from_slice(&content);
+        let _ = out.write_bytes(&content);
         Ok(())
     }
 
@@ -193,14 +194,14 @@ struct SubsysAttr {
 }
 
 impl Attr for SubsysAttr {
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
         let cg = self
             .cgroup
             .upgrade()
             .filter(|c| !c.is_dead())
             .ok_or(KernelError::NoDevice)?;
         let content = generate_subsys_file_content(&cg, self.controller, self.file_name)?;
-        out.0.extend_from_slice(&content);
+        let _ = out.write_bytes(&content);
         Ok(())
     }
 
@@ -310,14 +311,12 @@ fn nr_lines<T: core::fmt::Display>(
 ) -> Result<Vec<u8>, KernelError> {
     use core::fmt::Write;
     // A 64-bit number's twenty digits and the newline at most: room
-    // for every line first, so the writes below allocate nothing
-    let mut text = Vec::new();
-    crate::util::kmem::try_reserve(&mut text, nrs.len().saturating_mul(21))?;
-    let mut out = crate::util::textbuf::TextBuf(text);
+    // for every line
+    let mut out = SeqBuf::try_with_size(nrs.len().saturating_mul(21))?;
     for nr in nrs {
         let _ = writeln!(out, "{nr}");
     }
-    Ok(out.0)
+    Ok(out.into_vec())
 }
 
 /// Generate content for a built-in control file

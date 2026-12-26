@@ -15,7 +15,8 @@ use crate::base::dd;
 use crate::base::driver::{Bound, Driver, DriverOps, DriverReg};
 use crate::export_symbol;
 use crate::fs::chardev::DevId;
-use crate::fs::filesystems::kernfs::{Attr, BinAttr, KNode, OwnedActiveBreak, SysBuf};
+use crate::fs::filesystems::kernfs::{Attr, BinAttr, KNode, OwnedActiveBreak};
+use crate::fs::seq_file::SeqBuf;
 use crate::module::{Module, current_loading_module};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
@@ -901,7 +902,7 @@ pub unsafe extern "C" fn hk_device_release_driver(dev: *const HkDevice) {
 }
 export_symbol!(hk_device_release_driver);
 
-/// Write bytes into a sysfs `SysBuf` during an attribute `show` callback.
+/// Write bytes into a sysfs `SeqBuf` during an attribute `show` callback.
 ///
 /// # Safety
 /// `out` must be a valid `*mut HkSysBuf`; `data` must be readable for `len` bytes.
@@ -911,10 +912,10 @@ pub unsafe extern "C" fn hk_sysbuf_write(out: *mut HkSysBuf, data: *const u8, le
         return;
     }
     // SAFETY: caller contract.
-    let buf = unsafe { &mut *out.cast::<SysBuf>() };
+    let buf = unsafe { &mut *out.cast::<SeqBuf>() };
     // SAFETY: caller contract.
     let bytes = unsafe { core::slice::from_raw_parts(data, len) };
-    buf.bytes(bytes);
+    let _ = buf.write_bytes(bytes);
 }
 export_symbol!(hk_sysbuf_write);
 
@@ -928,7 +929,7 @@ unsafe impl Send for ModAttr {}
 unsafe impl Sync for ModAttr {}
 
 impl Attr for ModAttr {
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
         let Some(f) = self.ops.show else {
             return Err(KernelError::Io);
         };

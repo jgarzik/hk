@@ -9,6 +9,7 @@
 //!
 //! Locking: atomics; written by CPU 0's tick only.
 
+use crate::fs::seq_file::SeqBuf;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Bits of fraction (Linux FSHIFT)
@@ -63,15 +64,17 @@ fn last_pid() -> u32 {
 
 /// /proc/loadavg (Linux loadavg_proc_show): the three loads with two
 /// decimals, runnable/total tasks, the last pid handed out
-pub fn proc_loadavg() -> alloc::vec::Vec<u8> {
+pub fn proc_loadavg(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
+    use core::fmt::Write;
     // Rounded to the nearest hundredth (Linux get_avenrun(.., FIXED_1/200, 0))
     let part = |a: u64| {
         let a = a + FIXED_1 / 200;
         (a >> FSHIFT, ((a & (FIXED_1 - 1)) * 100) >> FSHIFT)
     };
     let [a, b, c] = avenrun().map(part);
-    alloc::format!(
-        "{}.{:02} {}.{:02} {}.{:02} {}/{} {}\n",
+    let _ = writeln!(
+        m,
+        "{}.{:02} {}.{:02} {}.{:02} {}/{} {}",
         a.0,
         a.1,
         b.0,
@@ -81,6 +84,6 @@ pub fn proc_loadavg() -> alloc::vec::Vec<u8> {
         super::core::nr_running_all(),
         crate::task::current::task_count(),
         last_pid()
-    )
-    .into_bytes()
+    );
+    Ok(())
 }

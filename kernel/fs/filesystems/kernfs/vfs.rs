@@ -24,7 +24,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::{ATTR_MAX, AttrNode, BinAttr, KNode, KernfsRoot, Kind, SysBuf, SyscallOps};
+use super::{ATTR_MAX, AttrNode, BinAttr, KNode, KernfsRoot, Kind, SyscallOps};
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, generic_llseek};
@@ -408,10 +408,10 @@ impl OpenAttr {
         let _act = kn.get_active().ok_or(KernelError::NoDevice)?;
         self.event
             .store(a.event.load(Ordering::Acquire), Ordering::Release);
-        let mut out = SysBuf::default();
-        a.ops().ok_or(KernelError::NoDevice)?.show(&mut out)?;
-        out.0.truncate(ATTR_MAX - 1);
-        Ok(out.0)
+        let ops = a.ops().ok_or(KernelError::NoDevice)?;
+        let mut out = crate::fs::seq_file::try_generate(|m| ops.show(m))?;
+        out.truncate(ATTR_MAX - 1);
+        Ok(out)
     }
 }
 

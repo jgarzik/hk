@@ -599,10 +599,10 @@ pub fn con_init() {
 /// `/sys/class/tty/tty0/active` kernfs node (wakes pollers on VT switch).
 static TTY0_ACTIVE: spin::Once<Arc<crate::fs::filesystems::kernfs::KNode>> = spin::Once::new();
 
-fn show_tty0_active(out: &mut crate::fs::filesystems::kernfs::SysBuf) {
+fn show_tty0_active(out: &mut crate::fs::seq_file::SeqBuf) {
     let fg = FG_CONSOLE.load(Ordering::Acquire) + 1;
     let s = format!("tty{}\n", fg);
-    out.bytes(s.as_bytes());
+    let _ = out.write_bytes(s.as_bytes());
 }
 
 /// Wake pollers of `/sys/class/tty/tty0/active` (Linux `sysfs_notify` on switch).

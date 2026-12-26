@@ -37,7 +37,6 @@ pub mod seg;
 pub mod siphash;
 pub mod smallvec;
 pub mod string;
-pub mod textbuf;
 pub mod win_minmax;
 
 /// Recover a `NonNull<T>` to an enclosing struct from a pointer to one of its

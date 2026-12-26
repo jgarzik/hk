@@ -13,8 +13,8 @@
 //! remote reads of cmdline/environ), the sighand action lock, the shared
 //! pending set, `FsStruct.inner` (umask) and the descriptor table lock.
 
+use crate::fs::seq_file::SeqBuf;
 use crate::util::string::{cstr, until_nul};
-use crate::util::textbuf::TextBuf;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -301,72 +301,72 @@ pub fn gen_status(t: &TaskRef, ns: &PidNamespace) -> Vec<u8> {
     let Some(s) = snap(t, ns) else {
         return Vec::new();
     };
-    let mut o = TextBuf::default();
-    let c = &s.cred;
-    let (letter, name) = state(&s);
-    o.0.extend_from_slice(b"Name:\t");
-    o.0.extend_from_slice(&comm(&s, true));
-    o.0.push(b'\n');
-    if let Some(fs) = &s.fs {
-        let _ = writeln!(o, "Umask:\t{:04o}", fs.get_umask());
-    }
-    let _ = writeln!(o, "State:\t{letter} ({name})");
-    let _ = writeln!(o, "Tgid:\t{}\nNgid:\t0\nPid:\t{}", s.tgid, s.pid);
-    let _ = writeln!(o, "PPid:\t{}\nTracerPid:\t{}", s.ppid, s.tracer);
-    let _ = writeln!(o, "Uid:\t{}\t{}\t{}\t{}", c.uid, c.euid, c.suid, c.fsuid);
-    let _ = writeln!(o, "Gid:\t{}\t{}\t{}\t{}", c.gid, c.egid, c.sgid, c.fsgid);
-    let _ = write!(o, "FDSize:\t{}\nGroups:\t", fd_size(&s));
-    // Linux: the groups space-separated, then a trailing space
-    for (i, g) in c.groups.as_slice().iter().enumerate() {
-        let _ = write!(o, "{}{g}", if i > 0 { " " } else { "" });
-    }
-    let _ = writeln!(o, " ");
-    for (i, key) in ["NStgid:", "NSpid:", "NSpgid:", "NSsid:"]
-        .iter()
-        .enumerate()
-    {
-        let _ = write!(o, "{key}");
-        let [leader, me, pg, se] = s.pids.each_ref().map(Option::as_deref);
-        let nr = |p: Option<&crate::task::pid::Pid>, u: &crate::task::pid::UPid| {
-            p.map_or(0, |p| p.nr_ns(&u.ns))
-        };
-        for u in me
-            .map_or(&[][..], |p| p.numbers())
-            .iter()
-            .skip(ns.level as usize)
-        {
-            let id = [nr(leader, u), u.nr, nr(pg, u), nr(se, u)][i];
-            let _ = write!(o, "\t{id}");
+    crate::fs::seq_file::generate(|o| {
+        let c = &s.cred;
+        let (letter, name) = state(&s);
+        let _ = o.write_bytes(b"Name:\t");
+        let _ = o.write_bytes(&comm(&s, true));
+        let _ = o.write_char('\n');
+        if let Some(fs) = &s.fs {
+            let _ = writeln!(o, "Umask:\t{:04o}", fs.get_umask());
         }
-        let _ = writeln!(o);
-    }
-    let _ = writeln!(o, "Kthread:\t{}", u8::from(s.kthread));
-    if let Some(v) = task_vm(t) {
-        status_mem(&mut o, &v);
-    }
-    status_sig(&mut o, &s);
-    hex_line(&mut o, "CapInh", c.cap_inheritable.0);
-    hex_line(&mut o, "CapPrm", c.cap_permitted.0);
-    hex_line(&mut o, "CapEff", c.cap_effective.0);
-    hex_line(&mut o, "CapBnd", c.cap_bset.0);
-    hex_line(&mut o, "CapAmb", c.cap_ambient.0);
-    let _ = writeln!(o, "NoNewPrivs:\t{}", u8::from(s.no_new_privs));
-    let _ = writeln!(o, "Seccomp:\t{}\nSeccomp_filters:\t0", s.seccomp);
-    let _ = writeln!(o, "Speculation_Store_Bypass:\tunknown");
-    let _ = writeln!(o, "SpeculationIndirectBranch:\tunknown");
-    let n = crate::cpu::nr_cpu_ids();
-    let cpus = s.cpus.and(&crate::util::cpumask::CpuSet::first(n));
-    let _ = writeln!(o, "Cpus_allowed:\t{}", cpus.fmt_hex(n));
-    let _ = writeln!(o, "Cpus_allowed_list:\t{}", cpus.fmt_list());
-    let _ = writeln!(o, "Mems_allowed:\t1\nMems_allowed_list:\t0");
-    let _ = writeln!(o, "voluntary_ctxt_switches:\t{}", s.nvcsw);
-    let _ = writeln!(o, "nonvoluntary_ctxt_switches:\t{}", s.nivcsw);
-    o.0
+        let _ = writeln!(o, "State:\t{letter} ({name})");
+        let _ = writeln!(o, "Tgid:\t{}\nNgid:\t0\nPid:\t{}", s.tgid, s.pid);
+        let _ = writeln!(o, "PPid:\t{}\nTracerPid:\t{}", s.ppid, s.tracer);
+        let _ = writeln!(o, "Uid:\t{}\t{}\t{}\t{}", c.uid, c.euid, c.suid, c.fsuid);
+        let _ = writeln!(o, "Gid:\t{}\t{}\t{}\t{}", c.gid, c.egid, c.sgid, c.fsgid);
+        let _ = write!(o, "FDSize:\t{}\nGroups:\t", fd_size(&s));
+        // Linux: the groups space-separated, then a trailing space
+        for (i, g) in c.groups.as_slice().iter().enumerate() {
+            let _ = write!(o, "{}{g}", if i > 0 { " " } else { "" });
+        }
+        let _ = writeln!(o, " ");
+        for (i, key) in ["NStgid:", "NSpid:", "NSpgid:", "NSsid:"]
+            .iter()
+            .enumerate()
+        {
+            let _ = write!(o, "{key}");
+            let [leader, me, pg, se] = s.pids.each_ref().map(Option::as_deref);
+            let nr = |p: Option<&crate::task::pid::Pid>, u: &crate::task::pid::UPid| {
+                p.map_or(0, |p| p.nr_ns(&u.ns))
+            };
+            for u in me
+                .map_or(&[][..], |p| p.numbers())
+                .iter()
+                .skip(ns.level as usize)
+            {
+                let id = [nr(leader, u), u.nr, nr(pg, u), nr(se, u)][i];
+                let _ = write!(o, "\t{id}");
+            }
+            let _ = writeln!(o);
+        }
+        let _ = writeln!(o, "Kthread:\t{}", u8::from(s.kthread));
+        if let Some(v) = task_vm(t) {
+            status_mem(o, &v);
+        }
+        status_sig(o, &s);
+        hex_line(o, "CapInh", c.cap_inheritable.0);
+        hex_line(o, "CapPrm", c.cap_permitted.0);
+        hex_line(o, "CapEff", c.cap_effective.0);
+        hex_line(o, "CapBnd", c.cap_bset.0);
+        hex_line(o, "CapAmb", c.cap_ambient.0);
+        let _ = writeln!(o, "NoNewPrivs:\t{}", u8::from(s.no_new_privs));
+        let _ = writeln!(o, "Seccomp:\t{}\nSeccomp_filters:\t0", s.seccomp);
+        let _ = writeln!(o, "Speculation_Store_Bypass:\tunknown");
+        let _ = writeln!(o, "SpeculationIndirectBranch:\tunknown");
+        let n = crate::cpu::nr_cpu_ids();
+        let cpus = s.cpus.and(&crate::util::cpumask::CpuSet::first(n));
+        let _ = writeln!(o, "Cpus_allowed:\t{}", cpus.fmt_hex(n));
+        let _ = writeln!(o, "Cpus_allowed_list:\t{}", cpus.fmt_list());
+        let _ = writeln!(o, "Mems_allowed:\t1\nMems_allowed_list:\t0");
+        let _ = writeln!(o, "voluntary_ctxt_switches:\t{}", s.nvcsw);
+        let _ = writeln!(o, "nonvoluntary_ctxt_switches:\t{}", s.nivcsw);
+    })
 }
 
 /// The Vm* lines (Linux task_mem; hk keeps no high-water marks, so
 /// VmPeak/VmHWM are the current sizes)
-fn status_mem(o: &mut TextBuf, v: &VmStat) {
+fn status_mem(o: &mut SeqBuf, v: &VmStat) {
     // Printed one by one, as Linux task_mem: no table on the stack
     kb_line(o, "VmPeak", v.total);
     kb_line(o, "VmSize", v.total);
@@ -388,7 +388,7 @@ fn status_mem(o: &mut TextBuf, v: &VmStat) {
 }
 
 /// Threads, SigQ and the signal sets (Linux task_sig)
-fn status_sig(o: &mut TextBuf, s: &Snap) {
+fn status_sig(o: &mut SeqBuf, s: &Snap) {
     let qlim = s
         .signal
         .as_ref()
@@ -406,13 +406,13 @@ fn status_sig(o: &mut TextBuf, s: &Snap) {
 }
 
 /// A `key:\t` line of `pages` in kB (Linux task_mem's SEQ_PUT_DEC)
-fn kb_line(o: &mut TextBuf, key: &str, pages: u64) {
+fn kb_line(o: &mut SeqBuf, key: &str, pages: u64) {
     let _ = writeln!(o, "{key}:\t{:>8} kB", pages << (PAGE_SHIFT - 10));
 }
 
 /// A `key:\t` line of a 64-bit set in hex (Linux render_sigset_t,
 /// render_cap_t)
-fn hex_line(o: &mut TextBuf, key: &str, v: u64) {
+fn hex_line(o: &mut SeqBuf, key: &str, v: u64) {
     let _ = writeln!(o, "{key}:\t{v:016x}");
 }
 
@@ -448,63 +448,65 @@ fn fmt_stat(
     let flags = if s.kthread { PF_KTHREAD } else { 0 } | if s.exiting { PF_EXITING } else { 0 };
     let running = s.state == ProcState::Running;
     let wchan = u8::from(permitted && s.threads < 2 && !running);
-    let mut o = TextBuf::default();
-    let _ = write!(o, "{} (", s.pid);
-    o.0.extend_from_slice(&comm(s, false));
-    let _ = write!(o, ") {} ", state(s).0);
-    let _ = write!(o, "{} {} {} 0 -1 {} ", s.ppid, s.pgid, s.sid, flags);
-    let _ = write!(o, "{} 0 {} 0 ", s.min_flt, s.maj_flt);
-    let _ = write!(
-        o,
-        "{} {} {} {} ",
-        ticks(s.utime),
-        ticks(s.stime),
-        ticks(s.cutime),
-        ticks(s.cstime)
-    );
-    let _ = write!(o, "{} {} {} 0 {} ", prio, s.nice, s.threads, ticks(s.start));
-    let (vsize, rss) = v.map_or((0, 0), |v| (v.total * PAGE_SIZE, v.rss));
-    let _ = write!(o, "{vsize} {rss} {rlim} ");
-    let code = |x: u64| if permitted { x } else { 1 };
-    let (sc, ec, ss) = match v {
-        Some(v) => (
-            code(v.lay.start_code),
-            code(v.lay.end_code),
-            if permitted { v.lay.start_stack } else { 0 },
-        ),
-        None => (0, 0, 0),
-    };
-    let _ = write!(o, "{sc} {ec} {ss} 0 0 ");
-    let low = |x: u64| x & 0x7fff_ffff;
-    let _ = write!(
-        o,
-        "{} {} {} {} ",
-        low(s.pending),
-        low(s.blocked),
-        low(ign),
-        low(cgt)
-    );
-    let _ = write!(o, "{wchan} 0 0 {} {} ", s.exit_signal, s.cpu);
-    let _ = write!(o, "{} {} 0 0 0", s.rt_priority, s.policy);
-    match v {
-        Some(v) if permitted => {
-            let a = &v.lay;
-            let _ = write!(
-                o,
-                " {} {} {} {} {} {} {}",
-                a.start_data,
-                a.end_data,
-                v.start_brk,
-                a.arg_start,
-                a.arg_end,
-                a.env_start,
-                a.env_end
-            );
+    crate::fs::seq_file::generate(|o| {
+        let _ = write!(o, "{} (", s.pid);
+        let _ = o.write_bytes(&comm(s, false));
+        let _ = write!(o, ") {} ", state(s).0);
+        let _ = write!(o, "{} {} {} 0 -1 {} ", s.ppid, s.pgid, s.sid, flags);
+        let _ = write!(o, "{} 0 {} 0 ", s.min_flt, s.maj_flt);
+        let _ = write!(
+            o,
+            "{} {} {} {} ",
+            ticks(s.utime),
+            ticks(s.stime),
+            ticks(s.cutime),
+            ticks(s.cstime)
+        );
+        let _ = write!(o, "{} {} {} 0 {} ", prio, s.nice, s.threads, ticks(s.start));
+        let (vsize, rss) = v.map_or((0, 0), |v| (v.total * PAGE_SIZE, v.rss));
+        let _ = write!(o, "{vsize} {rss} {rlim} ");
+        let code = |x: u64| if permitted { x } else { 1 };
+        let (sc, ec, ss) = match v {
+            Some(v) => (
+                code(v.lay.start_code),
+                code(v.lay.end_code),
+                if permitted { v.lay.start_stack } else { 0 },
+            ),
+            None => (0, 0, 0),
+        };
+        let _ = write!(o, "{sc} {ec} {ss} 0 0 ");
+        let low = |x: u64| x & 0x7fff_ffff;
+        let _ = write!(
+            o,
+            "{} {} {} {} ",
+            low(s.pending),
+            low(s.blocked),
+            low(ign),
+            low(cgt)
+        );
+        let _ = write!(o, "{wchan} 0 0 {} {} ", s.exit_signal, s.cpu);
+        let _ = write!(o, "{} {} 0 0 0", s.rt_priority, s.policy);
+        match v {
+            Some(v) if permitted => {
+                let a = &v.lay;
+                let _ = write!(
+                    o,
+                    " {} {} {} {} {} {} {}",
+                    a.start_data,
+                    a.end_data,
+                    v.start_brk,
+                    a.arg_start,
+                    a.arg_end,
+                    a.env_start,
+                    a.env_end
+                );
+            }
+            _ => {
+                let _ = o.write_bytes(b" 0 0 0 0 0 0 0");
+            }
         }
-        _ => o.0.extend_from_slice(b" 0 0 0 0 0 0 0"),
-    }
-    let _ = writeln!(o, " {}", if permitted { s.exit_code } else { 0 });
-    o.0
+        let _ = writeln!(o, " {}", if permitted { s.exit_code } else { 0 });
+    })
 }
 
 /// Bytes of `mm` at `addr` into `page` (Linux access_remote_vm): what

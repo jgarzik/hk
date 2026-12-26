@@ -74,7 +74,13 @@ pub fn node_dev_init() {
         (b"has_normal_memory", || node_list(online())),
     ];
     for (name, f) in attrs {
-        let _ = root.create_file(name, 0o444, kernfs::show(move |o| o.bytes(f().as_bytes())));
+        let _ = root.create_file(
+            name,
+            0o444,
+            kernfs::show(move |o| {
+                let _ = o.write_bytes(f().as_bytes());
+            }),
+        );
     }
     let mask = online();
     for n in (0..MAX_NUMA_NODES as u32).filter(|&n| mask & (1 << n) != 0) {
@@ -132,7 +138,7 @@ fn register_node(root: &Arc<Device>, n: u32) {
             for (i, v) in d[..k].iter().enumerate() {
                 let _ = write!(o, "{}{}", if i == 0 { "" } else { " " }, v);
             }
-            o.bytes(b"\n");
+            let _ = o.write_bytes(b"\n");
         }),
     );
     for c in node_cpus(n).iter() {

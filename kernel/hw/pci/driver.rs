@@ -19,7 +19,8 @@ use spin::Once;
 use super::PciDevice;
 use crate::base::bus::{BusOps, BusReg, BusType};
 use crate::base::{Device, DeviceInfo, Driver, device_create};
-use crate::fs::filesystems::kernfs::{self, Attr, BinAttr, KNode, SysBuf};
+use crate::fs::filesystems::kernfs::{self, Attr, BinAttr, KNode};
+use crate::fs::seq_file::SeqBuf;
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{box_nofail, try_arc, try_box};
@@ -179,7 +180,7 @@ fn field_id(f: &[u32]) -> PciDeviceId {
 struct NewId(Weak<Driver>);
 
 impl Attr for NewId {
-    fn show(&self, _out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, _out: &mut SeqBuf) -> Result<(), KernelError> {
         Err(KernelError::Io)
     }
 
@@ -221,7 +222,7 @@ impl Attr for NewId {
 struct RemoveId(Weak<Driver>);
 
 impl Attr for RemoveId {
-    fn show(&self, _out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, _out: &mut SeqBuf) -> Result<(), KernelError> {
         Err(KernelError::Io)
     }
 
@@ -364,7 +365,7 @@ impl BinAttr for ConfigAttr {
 struct DriverOverride(Arc<PciDev>);
 
 impl Attr for DriverOverride {
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
         let o = self.0.driver_override.lock();
         let _ = writeln!(out, "{}", o.as_deref().unwrap_or("(null)"));
         Ok(())
@@ -395,7 +396,13 @@ fn pci_attrs(dev: &Arc<Device>) -> Result<(), KernelError> {
         (b"revision", format!("0x{:02x}\n", h.revision_id)),
     ];
     for (name, v) in text {
-        dev.create_file(name, 0o444, kernfs::show(move |o| o.bytes(v.as_bytes())))?;
+        dev.create_file(
+            name,
+            0o444,
+            kernfs::show(move |o| {
+                let _ = o.write_bytes(v.as_bytes());
+            }),
+        )?;
     }
     let irq = d.pci.intx_irq().unwrap_or(0);
     dev.create_file(

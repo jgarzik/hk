@@ -35,7 +35,8 @@ use super::driver::{Bound, Driver};
 use crate::fs::KernelError;
 use crate::fs::chardev::DevId;
 use crate::fs::filesystems::kernfs::sysfs;
-use crate::fs::filesystems::kernfs::{self, Attr, KNode, SysBuf};
+use crate::fs::filesystems::kernfs::{self, Attr, KNode};
+use crate::fs::seq_file::SeqBuf;
 use crate::sync::Mutex;
 use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::kalloc::try_arc;
@@ -204,11 +205,11 @@ crate::adapter!(DevKset, Device, kset_link);
 struct UeventAttr(Weak<Device>);
 
 impl Attr for UeventAttr {
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
         if let Some(d) = self.0.upgrade() {
             for kv in d.uevent_env() {
-                out.bytes(&kv);
-                out.bytes(b"\n");
+                let _ = out.write_bytes(&kv);
+                let _ = out.write_bytes(b"\n");
             }
         }
         Ok(())

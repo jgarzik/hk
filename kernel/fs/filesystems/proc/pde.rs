@@ -83,11 +83,8 @@ pub trait ProcFileOps: Send + Sync {
     }
 }
 
-/// Single-shot `/proc` file callback writing into a [`SeqBuf`].
+/// A single-shot `/proc` file's generator (Linux single_open's show)
 pub type SingleShow = fn(&mut SeqBuf) -> Result<(), KernelError>;
-
-/// Single-shot `/proc` file callback returning `Vec<u8>` directly.
-pub type SingleVecShow = fn() -> Vec<u8>;
 
 /// What a registered [`ProcDirEntry`] represents.
 pub enum PdeKind {
@@ -97,8 +94,6 @@ pub enum PdeKind {
     },
     /// Single-shot generated file writing into a [`SeqBuf`] (`proc_create_single`).
     Single(SingleShow),
-    /// Single-shot generated file returning `Vec<u8>` directly.
-    SingleVec(SingleVecShow),
     /// Record-oriented sequence file (`proc_create_seq`).
     Seq(&'static dyn SeqOps),
     /// Custom file backed by [`ProcFileOps`] (`proc_create_file`).
@@ -139,11 +134,9 @@ impl ProcDirEntry {
         match self.kind {
             PdeKind::Dir { .. } | PdeKind::SysctlNetRoot => FileType::Directory,
             PdeKind::Symlink(_) => FileType::Symlink,
-            PdeKind::Single(_)
-            | PdeKind::SingleVec(_)
-            | PdeKind::Seq(_)
-            | PdeKind::File(_)
-            | PdeKind::Sysctl(_) => FileType::Regular,
+            PdeKind::Single(_) | PdeKind::Seq(_) | PdeKind::File(_) | PdeKind::Sysctl(_) => {
+                FileType::Regular
+            }
         }
     }
 
@@ -212,31 +205,21 @@ fn register_pde(
     parent_or_root(parent).insert_child(name, entry)
 }
 
-/// Register a single-shot `/proc/<name>` file whose `show` writes into a [`SeqBuf`]
-/// (Linux `proc_create_single`).
+/// Register a single-shot `/proc` file under `parent` (`None` = the
+/// `/proc` root) whose `show` writes into a [`SeqBuf`] (Linux
+/// `proc_create_single`).
 pub fn proc_create_single(
     name: &str,
     mode: u16,
-    show: fn(&mut SeqBuf) -> Result<(), KernelError>,
-) -> Result<Arc<ProcDirEntry>, KernelError> {
-    let mode = if mode == 0 { 0o444 } else { mode };
-    register_pde(None, name, InodeMode::regular(mode), PdeKind::Single(show))
-}
-
-/// Register a single-shot `/proc` file backed by a `fn() -> Vec<u8>` generator
-/// under `parent` (`None` = `/proc` root).
-pub fn proc_create_single_fn(
     parent: Option<&Arc<ProcDirEntry>>,
-    name: &str,
-    mode: u16,
-    show: fn() -> Vec<u8>,
+    show: SingleShow,
 ) -> Result<Arc<ProcDirEntry>, KernelError> {
     let mode = if mode == 0 { 0o444 } else { mode };
     register_pde(
         parent,
         name,
         InodeMode::regular(mode),
-        PdeKind::SingleVec(show),
+        PdeKind::Single(show),
     )
 }
 
@@ -351,7 +334,7 @@ pub(super) fn instantiate_pde(
             set_data(&inode, ProcfsInodeData::Pde(pde.clone()))?;
             Ok(inode)
         }
-        PdeKind::Single(_) | PdeKind::SingleVec(_) | PdeKind::Seq(_) | PdeKind::File(_) => {
+        PdeKind::Single(_) | PdeKind::Seq(_) | PdeKind::File(_) => {
             let inode = Inode::alloc(
                 Inode::new(
                     pde.ino,
@@ -634,7 +617,7 @@ impl InodeOps for PdeFileIops {
 
 pub(super) static PDE_FILE_IOPS: PdeFileIops = PdeFileIops;
 
-/// File operations for registered `/proc` regular files (`Single`, `SingleVec`,
+/// File operations for registered `/proc` regular files (`Single`,
 /// `Seq`, `File`), backed by [`SeqFile`].
 pub(super) struct PdeFileFops;
 
@@ -675,7 +658,7 @@ impl FileOps for PdeFileFops {
         };
         match pde.kind {
             PdeKind::File(ops) => ops.open(file),
-            PdeKind::Single(_) | PdeKind::SingleVec(_) | PdeKind::Seq(_) => {
+            PdeKind::Single(_) | PdeKind::Seq(_) => {
                 let sf = try_arc(SeqFile::new())?;
                 file.private.call_once(|| sf);
                 Ok(())
@@ -701,7 +684,6 @@ impl FileOps for PdeFileFops {
         let sf = file.private_arc::<SeqFile>().ok_or(KernelError::Io)?;
         sf.read_iter(file, to, at, rw, || match pde.kind {
             PdeKind::Single(show) => try_generate(show),
-            PdeKind::SingleVec(show) => Ok(show()),
             PdeKind::Seq(ops) => ops.render(file),
             _ => Err(KernelError::Io),
         })

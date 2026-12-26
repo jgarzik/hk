@@ -128,7 +128,7 @@ pub struct HkKNode {
     _opaque: [u8; 0],
 }
 
-/// Opaque sysfs text output buffer (`&mut SysBuf`).
+/// Opaque sysfs text output buffer (the kernel's `SeqBuf`).
 #[repr(C)]
 pub struct HkSysBuf {
     _opaque: [u8; 0],

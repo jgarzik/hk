@@ -47,6 +47,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
+use crate::fs::seq_file::SeqBuf;
 use crate::sync::RwSem;
 use crate::sync::SpinRwLock;
 use crate::sync::waitqueue::WaitQueue;
@@ -66,13 +67,11 @@ const DEACTIVATED: i32 = i32::MIN / 2;
 /// Next inode number (Linux kernfs IDR; 1 is the root)
 static NEXT_INO: AtomicU64 = AtomicU64::new(1);
 
-/// Output of a show() (Linux sysfs_emit buffer)
-pub use crate::util::textbuf::TextBuf as SysBuf;
-
 /// A text attribute (Linux sysfs_ops show/store)
 pub trait Attr: Send + Sync {
-    /// Produce the whole value (at most `ATTR_MAX - 1` bytes are kept)
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError>;
+    /// Produce the whole value (at most `ATTR_MAX - 1` bytes are kept);
+    /// run again with a larger buffer if a write did not fit
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError>;
 
     /// Consume one write: bytes accepted
     fn store(&self, data: &[u8]) -> Result<usize, KernelError> {
@@ -188,15 +187,15 @@ pub trait BinAttr: Send + Sync {
 /// Read-only attribute from a closure
 pub struct ShowFn<F>(pub F);
 
-impl<F: Fn(&mut SysBuf) + Send + Sync> Attr for ShowFn<F> {
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+impl<F: Fn(&mut SeqBuf) + Send + Sync> Attr for ShowFn<F> {
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
         (self.0)(out);
         Ok(())
     }
 }
 
 /// Read-only attribute showing `f()`
-pub fn show(f: impl Fn(&mut SysBuf) + Send + Sync + 'static) -> Arc<dyn Attr> {
+pub fn show(f: impl Fn(&mut SeqBuf) + Send + Sync + 'static) -> Arc<dyn Attr> {
     arc_nofail(ShowFn(f))
 }
 

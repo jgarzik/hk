@@ -19,6 +19,7 @@
 //! mark), then remove it from the table (`IpcIds.inner`) after releasing
 //! it; a detach may run under the mm lock (both are leaves below it).
 
+use crate::fs::seq_file::SeqBuf;
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;
@@ -666,11 +667,11 @@ fn shm_swp(ns: &IpcNamespace) -> u64 {
 
 /// /proc/sysvipc/shm of the reader's IPC namespace (Linux
 /// sysvipc_shm_proc_show): a header, then a line per segment
-pub fn proc_sysvipc_shm() -> Vec<u8> {
+pub fn proc_sysvipc_shm(m: &mut SeqBuf) -> Result<(), KernelError> {
     use core::fmt::Write;
     let ns = current_ipc_ns();
     let ids = ns.shm_ids();
-    let mut out = alloc::string::String::from(
+    let _ = m.write_str(
         "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
     );
     // The segments taken in one walk of the table, printed after it
@@ -685,7 +686,7 @@ pub fn proc_sysvipc_shm() -> Vec<u8> {
         };
         let vnr = |pid: i32| crate::task::pid::vnr(pid as u64) as i32;
         let _ = writeln!(
-            out,
+            m,
             "{:>10} {:>10}  {:>4o} {:>21} {:>5} {:>5}  {:>5} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10} {:>10} {:>21} {:>21}",
             p.key(),
             id,
@@ -705,5 +706,5 @@ pub fn proc_sysvipc_shm() -> Vec<u8> {
             swp(&s) * PAGE_SIZE
         );
     }
-    out.into_bytes()
+    Ok(())
 }

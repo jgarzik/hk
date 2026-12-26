@@ -126,9 +126,9 @@ struct NetAttr(
 );
 
 impl kernfs::Attr for NetAttr {
-    fn show(&self, out: &mut kernfs::SysBuf) -> Result<(), KernelError> {
+    fn show(&self, out: &mut crate::fs::seq_file::SeqBuf) -> Result<(), KernelError> {
         let n = self.0.upgrade().ok_or(KernelError::NoDevice)?;
-        out.bytes((self.1)(&n)?.as_bytes());
+        let _ = out.write_bytes((self.1)(&n)?.as_bytes());
         Ok(())
     }
 }
@@ -161,14 +161,14 @@ impl kernfs::Attr for Carrier {
     /// Linux carrier_show: EINVAL while the interface is down; a change of
     /// the carrier is put into effect first, so frames are sent on one
     /// that is there
-    fn show(&self, out: &mut kernfs::SysBuf) -> Result<(), KernelError> {
+    fn show(&self, out: &mut crate::fs::seq_file::SeqBuf) -> Result<(), KernelError> {
         let n = self.dev.upgrade().ok_or(KernelError::NoDevice)?;
         let r = self.rtnl(&n)?;
         if !n.netif_running() {
             return Err(KernelError::InvalidArgument);
         }
         link_watch::sync_dev(&r, &n);
-        out.bytes(if n.carrier_ok() { b"1\n" } else { b"0\n" });
+        let _ = out.write_bytes(if n.carrier_ok() { b"1\n" } else { b"0\n" });
         Ok(())
     }
 }

@@ -32,8 +32,8 @@ mod task_mmu;
 
 pub use crate::fs::seq_file as seq;
 pub use pde::{
-    ProcDirEntry, ProcFileOps, proc_create_file, proc_create_seq, proc_create_single,
-    proc_create_single_fn, proc_mkdir, proc_root, proc_symlink,
+    ProcDirEntry, ProcFileOps, proc_create_file, proc_create_seq, proc_create_single, proc_mkdir,
+    proc_root, proc_symlink,
 };
 pub use pid::{PidEntry, PidFileOps};
 
@@ -600,7 +600,7 @@ fn register_sys() -> Result<(), KernelError> {
 /// Register `/proc/sysvipc/shm`.
 fn register_sysvipc() -> Result<(), KernelError> {
     let dir = proc_mkdir("sysvipc", None)?;
-    proc_create_single_fn(Some(&dir), "shm", 0o444, crate::ipc::shm::proc_sysvipc_shm)?;
+    proc_create_single("shm", 0o444, Some(&dir), crate::ipc::shm::proc_sysvipc_shm)?;
     Ok(())
 }
 
@@ -613,30 +613,14 @@ pub fn init() {
     PROC_INIT.call_once(|| {
         let _ = proc_root();
 
-        // Single-shot `SeqBuf` files (`proc_create_single`).
+        // Single-shot files (`proc_create_single`), hk's own and the
+        // other subsystems'
         let singles: &[(&str, u16, pde::SingleShow)] = &[
             ("version", 0o444, show_version),
             ("meminfo", 0o444, show_meminfo),
             ("uptime", 0o444, show_uptime),
             ("cmdline", 0o444, show_cmdline),
             ("cpuinfo", 0o444, show_cpuinfo),
-        ];
-        for &(name, mode, show) in singles {
-            let _ = proc_create_single(name, mode, show);
-        }
-
-        // Sequence-operations files (`proc_create_seq`).
-        let _ = proc_create_seq("stat", 0o444, &STAT_SEQ_OPS);
-
-        // Custom-ops files (`proc_create_file`).
-        let _ = proc_create_file("ioports", 0o444, &IOPORTS_PROC_OPS);
-
-        // Fixed symlinks (`proc_symlink`).
-        let _ = proc_symlink("mounts", b"self/mounts");
-        let _ = proc_symlink("net", b"self/net");
-
-        // Subsystem `fn() -> Vec<u8>` files registered uniformly.
-        let subsystem_files: &[(&str, u16, pde::SingleVecShow)] = &[
             ("vmstat", 0o444, crate::mm::alloc::vmstat::proc_vmstat),
             ("loadavg", 0o444, crate::task::sched::loadavg::proc_loadavg),
             ("slabinfo", 0o400, crate::mm::alloc::slab::slabinfo),
@@ -655,9 +639,19 @@ pub fn init() {
                 crate::mm::reclaim::swap::swapfile::proc_swaps,
             ),
         ];
-        for &(name, mode, show) in subsystem_files {
-            let _ = proc_create_single_fn(None, name, mode, show);
+        for &(name, mode, show) in singles {
+            let _ = proc_create_single(name, mode, None, show);
         }
+
+        // Sequence-operations files (`proc_create_seq`).
+        let _ = proc_create_seq("stat", 0o444, &STAT_SEQ_OPS);
+
+        // Custom-ops files (`proc_create_file`).
+        let _ = proc_create_file("ioports", 0o444, &IOPORTS_PROC_OPS);
+
+        // Fixed symlinks (`proc_symlink`).
+        let _ = proc_symlink("mounts", b"self/mounts");
+        let _ = proc_symlink("net", b"self/net");
 
         let _ = register_sys();
         let _ = register_sysvipc();
@@ -769,17 +763,13 @@ mod tests {
         Ok(())
     }
 
-    fn test_single_vec() -> Vec<u8> {
-        Vec::from(&b"hello-from-proc-create-single\n"[..])
-    }
-
     /// Global `proc_create_single` registration makes the entry visible to both
     /// `lookup` and `readdir` with matching inode numbers, and readable via
     /// `SeqFile`.
     #[test]
     fn proc_create_single_visible_to_lookup_readdir_and_seq_file() {
         const NAME: &str = "_unit_test_single_entry";
-        let entry = proc_create_single(NAME, 0o444, test_single_show).unwrap();
+        let entry = proc_create_single(NAME, 0o444, None, test_single_show).unwrap();
 
         // Lookup through `PDE_DIR_IOPS` on a standalone root inode.
         let root_inode = pde::instantiate_pde(None, proc_root()).unwrap();
@@ -821,14 +811,13 @@ mod tests {
     }
 
     /// End-to-end open + `PDE_FILE_FOPS::read_iter` + `PDE_DIR_FOPS::readdir`
-    /// through a VFS `File` backed by `proc_create_single_fn` and `proc_mkdir`.
+    /// through a VFS `File` backed by `proc_create_single` and `proc_mkdir`.
     #[test]
     fn proc_create_single_file_ops_end_to_end() {
         const DIR_NAME: &str = "_unit_test_dir";
         const FILE_NAME: &str = "greeting";
         let dir = proc_mkdir(DIR_NAME, None).unwrap();
-        let file_pde =
-            proc_create_single_fn(Some(&dir), FILE_NAME, 0o444, test_single_vec).unwrap();
+        let file_pde = proc_create_single(FILE_NAME, 0o444, Some(&dir), test_single_show).unwrap();
 
         let dir_inode = pde::instantiate_pde(None, &dir).unwrap();
         let dir_dentry = DentryRef::new(Dentry::new_root(dir_inode.clone(), Weak::new())).unwrap();

@@ -15,7 +15,8 @@ use super::core::{DevBus, Device};
 use super::driver::Driver;
 use crate::fs::KernelError;
 use crate::fs::filesystems::kernfs::sysfs;
-use crate::fs::filesystems::kernfs::{Attr, KNode, SysBuf};
+use crate::fs::filesystems::kernfs::{Attr, KNode};
+use crate::fs::seq_file::SeqBuf;
 use crate::module::Module;
 use crate::sync::Mutex as SleepMutex;
 use crate::sync::Spinlock;
@@ -129,7 +130,7 @@ impl Drop for BusReg {
 struct Autoprobe(Weak<BusType>);
 
 impl Attr for Autoprobe {
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
         let bus = self.0.upgrade().ok_or(KernelError::NoDevice)?;
         let _ = writeln!(out, "{}", u8::from(bus.autoprobe.load(Ordering::Acquire)));
         Ok(())
@@ -148,7 +149,7 @@ impl Attr for Autoprobe {
 struct DriversProbe(Weak<BusType>);
 
 impl Attr for DriversProbe {
-    fn show(&self, _out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, _out: &mut SeqBuf) -> Result<(), KernelError> {
         Err(KernelError::Io)
     }
 
@@ -169,7 +170,7 @@ impl Attr for DriversProbe {
 struct BusUevent(Weak<BusType>);
 
 impl Attr for BusUevent {
-    fn show(&self, _out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, _out: &mut SeqBuf) -> Result<(), KernelError> {
         Err(KernelError::Io)
     }
 

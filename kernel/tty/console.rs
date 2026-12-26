@@ -3,7 +3,8 @@
 use alloc::sync::Arc;
 
 use crate::console::ConsoleDriver;
-use crate::fs::filesystems::kernfs::{KNode, SysBuf};
+use crate::fs::filesystems::kernfs::KNode;
+use crate::fs::seq_file::SeqBuf;
 
 use super::core::Tty;
 
@@ -42,17 +43,17 @@ pub(super) fn set_console_active(node: Arc<KNode>) {
 }
 
 /// Linux `show_cons_active`: the enabled consoles' ttys, last registered first.
-pub(super) fn show_cons_active(out: &mut SysBuf) {
+pub(super) fn show_cons_active(out: &mut SeqBuf) {
     let ttys = crate::console::console_ttys();
     let mut first = true;
     for t in ttys.iter().rev().flatten() {
         if !first {
-            out.bytes(b" ");
+            let _ = out.write_bytes(b" ");
         }
-        out.bytes(t.name().as_bytes());
+        let _ = out.write_bytes(t.name().as_bytes());
         first = false;
     }
-    out.bytes(b"\n");
+    let _ = out.write_bytes(b"\n");
 }
 
 /// The console list changed: wake pollers of `console/active` (Linux

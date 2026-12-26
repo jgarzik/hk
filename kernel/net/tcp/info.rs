@@ -176,36 +176,8 @@ fn raw(a: crate::net::inet::ipv4::Ipv4Addr) -> u32 {
 
 use crate::time::ms_to_clock_t as ticks;
 
-/// One line, built on the stack (no allocation under the RCU guard)
-/// and padded like Linux seq_pad (TMPSZ - 1 = 149 columns)
-struct Line {
-    b: [u8; 192],
-    n: usize,
-}
-
-impl Line {
-    fn new() -> Self {
-        Self { b: [0; 192], n: 0 }
-    }
-
-    /// Write it to `m`, padded
-    fn put(&self, m: &mut SeqBuf) {
-        let t = core::str::from_utf8(&self.b[..self.n]).unwrap_or("");
-        let _ = writeln!(m, "{:<149}", t);
-    }
-}
-
-impl Write for Line {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let end = self.n + s.len();
-        if end > self.b.len() {
-            return Err(core::fmt::Error);
-        }
-        self.b[self.n..end].copy_from_slice(s.as_bytes());
-        self.n = end;
-        Ok(())
-    }
-}
+/// A /proc/net/tcp line with its newline (Linux TMPSZ)
+const TMPSZ: usize = 150;
 
 /// What /proc/net/tcp shows of a connection beyond its addresses (Linux
 /// get_tcp4_sock's reads), loaded with no lock
@@ -279,9 +251,9 @@ fn sock_line(m: &mut SeqBuf, i: usize, s: &super::TcpSock, now: u64) {
     } else {
         v.when.saturating_sub(now)
     };
-    let mut l = Line::new();
+    m.setwidth(TMPSZ - 1);
     let _ = write!(
-        l,
+        m,
         "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {} {} {} {} {}",
         i,
         raw(a.rcv_saddr.as_v4().unwrap_or_default()),
@@ -305,16 +277,16 @@ fn sock_line(m: &mut SeqBuf, i: usize, s: &super::TcpSock, now: u64) {
         v.cwnd,
         v.last
     );
-    l.put(m);
+    m.pad('\n');
 }
 
 /// A TIME_WAIT line (Linux get_timewait4_sock)
-fn tw_line(i: usize, tw: &super::timewait::TimeWait, now: u64) -> Line {
+fn tw_line(m: &mut SeqBuf, i: usize, tw: &super::timewait::TimeWait, now: u64) {
     let t = &tw.tuple;
     let (laddr, raddr) = t.v4_addrs().unwrap_or_default();
-    let mut l = Line::new();
+    m.setwidth(TMPSZ - 1);
     let _ = write!(
-        l,
+        m,
         "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x}",
         i,
         raw(laddr),
@@ -333,16 +305,16 @@ fn tw_line(i: usize, tw: &super::timewait::TimeWait, now: u64) -> Line {
         3,
         0
     );
-    l
+    m.pad('\n');
 }
 
 /// A request's line (Linux get_openreq4)
-fn req_line(i: usize, r: &super::reqsk::ReqSock) -> Line {
+fn req_line(m: &mut SeqBuf, i: usize, r: &super::reqsk::ReqSock) {
     let (t, p) = (&r.tuple, r.pending());
     let (laddr, raddr) = t.v4_addrs().unwrap_or_default();
-    let mut l = Line::new();
+    m.setwidth(TMPSZ - 1);
     let _ = write!(
-        l,
+        m,
         "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:x}",
         i,
         raw(laddr),
@@ -361,7 +333,7 @@ fn req_line(i: usize, r: &super::reqsk::ReqSock) -> Line {
         0,
         0
     );
-    l
+    m.pad('\n');
 }
 
 /// `/proc/net/tcp` of `net`: IPv4 (`Family::Inet`) listeners, then
@@ -369,11 +341,11 @@ fn req_line(i: usize, r: &super::reqsk::ReqSock) -> Line {
 /// takes no socket lock (`sock_line`), a request's its leaf
 pub fn proc_net_tcp(net: &crate::net::NetNamespace) -> Vec<u8> {
     seq::generate(|m| {
-        let mut l = Line::new();
-        let _ = l.write_str(
+        m.setwidth(TMPSZ - 1);
+        let _ = m.write_str(
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
         );
-        l.put(m);
+        m.pad('\n');
         let now = monotonic_ms();
         let i = core::cell::Cell::new(0);
         let next = || {
@@ -397,53 +369,24 @@ pub fn proc_net_tcp(net: &crate::net::NetNamespace) -> Vec<u8> {
             },
             |t| {
                 if t.sk_family == Family::Inet {
-                    tw_line(next(), t, now).put(&mut m.borrow_mut());
+                    tw_line(&mut m.borrow_mut(), next(), t, now);
                 }
             },
             |r| {
                 if r.sk_family() == Family::Inet {
-                    req_line(next(), r).put(&mut m.borrow_mut());
+                    req_line(&mut m.borrow_mut(), next(), r);
                 }
             },
         );
     })
 }
 
-/// One IPv6 line, built on the stack (no allocation under the RCU guard).
-struct Line6 {
-    b: [u8; 256],
-    n: usize,
-}
-
-impl Line6 {
-    fn new() -> Self {
-        Self { b: [0; 256], n: 0 }
-    }
-
-    fn put(&self, m: &mut SeqBuf) {
-        let t = core::str::from_utf8(&self.b[..self.n]).unwrap_or("");
-        let _ = writeln!(m, "{t}");
-    }
-}
-
-impl Write for Line6 {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let end = self.n + s.len();
-        if end > self.b.len() {
-            return Err(core::fmt::Error);
-        }
-        self.b[self.n..end].copy_from_slice(s.as_bytes());
-        self.n = end;
-        Ok(())
-    }
-}
-
-/// Format an IPv6 address into `Line6` in Linux `/proc/net/tcp6` order:
+/// Write an IPv6 address in Linux `/proc/net/tcp6` order:
 /// 4 host-order `u32` words printed as `%08X` (Linux `get_tcp6_sock`).
-fn write_v6_proc(l: &mut Line6, a: crate::net::Ipv6Addr) {
+fn write_v6_proc(m: &mut SeqBuf, a: crate::net::Ipv6Addr) {
     for chunk in a.octets().as_chunks::<4>().0 {
         let w = u32::from_ne_bytes(*chunk);
-        let _ = write!(l, "{w:08X}");
+        let _ = write!(m, "{w:08X}");
     }
 }
 
@@ -466,13 +409,12 @@ fn sock_line6(m: &mut SeqBuf, i: usize, s: &super::TcpSock, now: u64) {
     } else {
         v.when.saturating_sub(now)
     };
-    let mut l = Line6::new();
-    let _ = write!(l, "{i:4}: ");
-    write_v6_proc(&mut l, a.rcv_saddr.to_v6_mapped());
-    let _ = write!(l, ":{:04X} ", a.sport);
-    write_v6_proc(&mut l, a.daddr.to_v6_mapped());
+    let _ = write!(m, "{i:4}: ");
+    write_v6_proc(m, a.rcv_saddr.to_v6_mapped());
+    let _ = write!(m, ":{:04X} ", a.sport);
+    write_v6_proc(m, a.daddr.to_v6_mapped());
     let _ = write!(
-        l,
+        m,
         ":{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {} {} {} {} {}",
         a.dport,
         state.linux(),
@@ -492,19 +434,18 @@ fn sock_line6(m: &mut SeqBuf, i: usize, s: &super::TcpSock, now: u64) {
         v.cwnd,
         v.last
     );
-    l.put(m);
+    let _ = m.write_char('\n');
 }
 
 /// A `/proc/net/tcp6` TIME_WAIT line (Linux `get_timewait6_sock`).
-fn tw_line6(i: usize, tw: &super::timewait::TimeWait, now: u64) -> Line6 {
+fn tw_line6(m: &mut SeqBuf, i: usize, tw: &super::timewait::TimeWait, now: u64) {
     let t = &tw.tuple;
-    let mut l = Line6::new();
-    let _ = write!(l, "{i:4}: ");
-    write_v6_proc(&mut l, t.laddr.to_v6_mapped());
-    let _ = write!(l, ":{:04X} ", t.lport);
-    write_v6_proc(&mut l, t.raddr.to_v6_mapped());
+    let _ = write!(m, "{i:4}: ");
+    write_v6_proc(m, t.laddr.to_v6_mapped());
+    let _ = write!(m, ":{:04X} ", t.lport);
+    write_v6_proc(m, t.raddr.to_v6_mapped());
     let _ = write!(
-        l,
+        m,
         ":{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x}",
         t.rport,
         tw.substate().linux(),
@@ -519,19 +460,18 @@ fn tw_line6(i: usize, tw: &super::timewait::TimeWait, now: u64) -> Line6 {
         3,
         0
     );
-    l
+    let _ = m.write_char('\n');
 }
 
 /// A `/proc/net/tcp6` request line (Linux `get_openreq6`).
-fn req_line6(i: usize, r: &super::reqsk::ReqSock) -> Line6 {
+fn req_line6(m: &mut SeqBuf, i: usize, r: &super::reqsk::ReqSock) {
     let (t, p) = (&r.tuple, r.pending());
-    let mut l = Line6::new();
-    let _ = write!(l, "{i:4}: ");
-    write_v6_proc(&mut l, t.laddr.to_v6_mapped());
-    let _ = write!(l, ":{:04X} ", t.lport);
-    write_v6_proc(&mut l, t.raddr.to_v6_mapped());
+    let _ = write!(m, "{i:4}: ");
+    write_v6_proc(m, t.laddr.to_v6_mapped());
+    let _ = write!(m, ":{:04X} ", t.lport);
+    write_v6_proc(m, t.raddr.to_v6_mapped());
     let _ = write!(
-        l,
+        m,
         ":{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:x}",
         t.rport,
         TcpState::SynReceived.linux(),
@@ -546,18 +486,17 @@ fn req_line6(i: usize, r: &super::reqsk::ReqSock) -> Line6 {
         0,
         0
     );
-    l
+    let _ = m.write_char('\n');
 }
 
 /// `/proc/net/tcp6` of `net`: IPv6 (`Family::Inet6`) listeners, then
 /// connections, requests, and TIME_WAIT entries (Linux `tcp6_seq_show`).
 pub fn proc_net_tcp6(net: &crate::net::NetNamespace) -> Vec<u8> {
     seq::generate(|m| {
-        let mut l = Line6::new();
-        let _ = l.write_str(
+        let _ = m.write_str(
             "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
         );
-        l.put(m);
+        let _ = m.write_char('\n');
         let now = monotonic_ms();
         let i = core::cell::Cell::new(0);
         let next = || {
@@ -581,12 +520,12 @@ pub fn proc_net_tcp6(net: &crate::net::NetNamespace) -> Vec<u8> {
             },
             |t| {
                 if t.sk_family == Family::Inet6 {
-                    tw_line6(next(), t, now).put(&mut m.borrow_mut());
+                    tw_line6(&mut m.borrow_mut(), next(), t, now);
                 }
             },
             |r| {
                 if r.sk_family() == Family::Inet6 {
-                    req_line6(next(), r).put(&mut m.borrow_mut());
+                    req_line6(&mut m.borrow_mut(), next(), r);
                 }
             },
         );

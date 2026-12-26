@@ -939,8 +939,8 @@ fn add_sysfs_line(dir: &Arc<crate::fs::filesystems::kernfs::KNode>, file: &[u8],
         file,
         0o444,
         crate::fs::filesystems::kernfs::show(move |out| {
-            out.bytes(val.as_bytes());
-            out.bytes(b"\n");
+            let _ = out.write_bytes(val.as_bytes());
+            let _ = out.write_bytes(b"\n");
         }),
     );
 }

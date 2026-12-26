@@ -1541,6 +1541,14 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
+- **cgroup: control files are cut at a page** (C1). `OpenAttr::fill`
+  (`fs/filesystems/kernfs/vfs.rs`) cuts every attribute's text at
+  `ATTR_MAX - 1`, cgroup files included, so `cgroup.procs` and
+  `cgroup.threads` of a large cgroup end early, possibly inside a
+  number. Linux cuts only sysfs attributes there (sysfs_kf_seq_show);
+  a cgroup file is a seq_file of any length (cgroup_seqfile_show).
+  Apply the cut to sysfs attributes alone; test with a cgroup whose
+  `cgroup.procs` passes a page.
 - **cgroup: `io.max` takes writes Linux refuses** (C1). `io_max_write`
   (`cgroup/io.rs`) ignores a key it does not know and a word with no
   `=`, takes a limit of 0 as "max", and reads every line of a write as
@@ -1672,12 +1680,11 @@ layout (file splits and moves), C6 redesign.
   `task/`, `io/pipe.rs`. One typed definition each, in the owning
   subsystem's uapi file; delete the copies and the casts between them.
 - **tree-wide: generated-text files use several buffer types** (C3).
-  Single-shot /proc files register `fn(&mut SeqBuf)` or a
-  `Vec`-returning fn (`SingleVecShow`); generators build into `SeqBuf`,
-  `TextBuf`, `String` or `Vec`; `Line` and `Line6` (`net/tcp/info.rs`)
-  duplicate the setwidth and pad of `SeqBuf` (Linux seq_setwidth,
-  seq_pad). One `&mut SeqBuf` callback shape; delete the `Vec` form,
-  `Line` and `Line6`; fold `TextBuf` onto `SeqBuf`.
+  `/proc/<pid>` files (`proc/pid.rs` `PidPubOps`, `PidNsOps`),
+  `/proc/net` files (`proc/proc_net.rs` `NetGen`) and cgroup control
+  files (`cgroup/subsys.rs` `ControlFile` `read`) are generators that
+  return a `Vec<u8>` built in a `String` or `Vec`. Give them the
+  `&mut SeqBuf` show shape of `proc_create_single`.
 
 ### C4 consolidation within one subsystem
 

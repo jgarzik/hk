@@ -73,7 +73,13 @@ pub fn cpu_dev_init() {
         (b"kernel_max", || format!("{}\n", NR_CPUS - 1)),
     ];
     for (name, f) in attrs {
-        let _ = root.create_file(name, 0o444, kernfs::show(move |o| o.bytes(f().as_bytes())));
+        let _ = root.create_file(
+            name,
+            0o444,
+            kernfs::show(move |o| {
+                let _ = o.write_bytes(f().as_bytes());
+            }),
+        );
     }
     ROOT.call_once(|| root);
 }

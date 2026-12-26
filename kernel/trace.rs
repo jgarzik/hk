@@ -50,7 +50,6 @@ use crate::fs::libfs;
 use crate::sync::{IrqSpinlock, Mutex};
 use crate::util::kalloc::{arc_nofail, try_arc};
 use crate::util::kmem::try_vec;
-use crate::util::textbuf::TextBuf;
 
 /// Bytes of each CPU's ring
 const RING_SIZE: usize = 64 * 1024;
@@ -657,44 +656,49 @@ fn trace_text() -> Result<Vec<u8>, KernelError> {
             .map_err(|_| KernelError::OutOfMemory)?;
         copies.push((cpu, b));
     }
-    let mut out = TextBuf::default();
-    let _ = write!(
-        out,
-        "# tracer: nop\n#\n# entries-in-buffer/entries-written: {}/{}   #P:{}\n#\n\
-         #           TASK-PID     CPU#     TIMESTAMP  FUNCTION\n\
-         #              | |         |         |         |\n",
-        entries,
-        written,
-        crate::cpu::num_online_cpus()
-    );
-    let mut pos: Vec<usize> = try_vec(copies.len(), 0)?;
-    loop {
-        let mut best: Option<(usize, Rec<'_>, usize)> = None;
-        for (i, (cpu, b)) in copies.iter().enumerate() {
-            if let Some((r, l)) = parse(*cpu, &b[pos[i]..])
-                && best.as_ref().is_none_or(|(_, x, _)| r.ts < x.ts)
-            {
-                best = Some((i, r, l));
-            }
-        }
-        let Some((i, r, l)) = best else {
-            break;
-        };
-        let comm = core::str::from_utf8(r.comm).unwrap_or("?");
+    crate::fs::seq_file::try_generate(|out| {
         let _ = write!(
             out,
-            "{:>16}-{:<7} [{:03}] {:5}.{:06}: ",
-            comm,
-            r.pid,
-            r.cpu,
-            r.ts / 1_000_000_000,
-            r.ts % 1_000_000_000 / 1000
+            "# tracer: nop\n#\n# entries-in-buffer/entries-written: {}/{}   #P:{}\n#\n\
+         #           TASK-PID     CPU#     TIMESTAMP  FUNCTION\n\
+         #              | |         |         |         |\n",
+            entries,
+            written,
+            crate::cpu::num_online_cpus()
         );
-        out.0.extend_from_slice(r.text);
-        out.0.push(b'\n');
-        pos[i] += l;
-    }
-    Ok(out.0)
+        let mut pos: Vec<usize> = try_vec(copies.len(), 0)?;
+        loop {
+            let mut best: Option<(usize, Rec<'_>, usize)> = None;
+            for (i, (cpu, b)) in copies.iter().enumerate() {
+                if let Some((r, l)) = parse(*cpu, &b[pos[i]..])
+                    && best.as_ref().is_none_or(|(_, x, _)| r.ts < x.ts)
+                {
+                    best = Some((i, r, l));
+                }
+            }
+            let Some((i, r, l)) = best else {
+                break;
+            };
+            // Too small: the caller runs this again with more room
+            if out.has_overflowed() {
+                break;
+            }
+            let comm = core::str::from_utf8(r.comm).unwrap_or("?");
+            let _ = write!(
+                out,
+                "{:>16}-{:<7} [{:03}] {:5}.{:06}: ",
+                comm,
+                r.pid,
+                r.cpu,
+                r.ts / 1_000_000_000,
+                r.ts % 1_000_000_000 / 1000
+            );
+            let _ = out.write_bytes(r.text);
+            let _ = out.write_char('\n');
+            pos[i] += l;
+        }
+        Ok(())
+    })
 }
 
 /// /sys/kernel/tracing/trace (Linux tracing_fops)

@@ -4,7 +4,8 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::fs::filesystems::kernfs::sysfs;
-use crate::fs::filesystems::kernfs::{self, Attr, SysBuf};
+use crate::fs::filesystems::kernfs::{self, Attr};
+use crate::fs::seq_file::SeqBuf;
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::arc_nofail;
@@ -24,11 +25,11 @@ static UEVENT_HELPER: Spinlock<([u8; UEVENT_HELPER_PATH_LEN], usize)> =
 struct UeventHelper;
 
 impl Attr for UeventHelper {
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
         // Copied out, then emitted with the lock released
         let (b, n) = *UEVENT_HELPER.lock();
-        out.bytes(&b[..n]);
-        out.bytes(b"\n");
+        let _ = out.write_bytes(&b[..n]);
+        let _ = out.write_bytes(b"\n");
         Ok(())
     }
 

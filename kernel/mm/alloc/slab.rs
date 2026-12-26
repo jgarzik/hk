@@ -29,6 +29,7 @@
 //! for a type-stable cache). Everything is IRQ-safe. A CPU without
 //! per-CPU data yet allocates and frees under `list_lock`.
 
+use crate::fs::seq_file::SeqBuf;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -868,16 +869,12 @@ pub fn fits(old: usize, new: usize, align: usize) -> bool {
 
 /// /proc/slabinfo (Linux slabinfo 2.1 format; active objects include
 /// those cached in per-CPU arrays, as Linux SLAB counted them)
-pub fn slabinfo() -> alloc::vec::Vec<u8> {
+pub fn slabinfo(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
     use core::fmt::Write;
     const HEAD: &str = "slabinfo - version: 2.1\n# name            <active_objs> <num_objs> <objsize> \
          <objperslab> <pagesperslab> : tunables <limit> <batchcount> <sharedfactor> \
          : slabdata <active_slabs> <num_slabs> <sharedavail>\n";
-    // Each cache line below is about 110 bytes
-    const LINE: usize = 112;
-    let n = OWN.len() + NAMED.len() + KMALLOC.len();
-    let mut out = alloc::string::String::with_capacity(HEAD.len() + n * LINE);
-    out.push_str(HEAD);
+    let _ = m.write_str(HEAD);
     for c in OWN
         .iter()
         .chain(NAMED.iter())
@@ -887,7 +884,7 @@ pub fn slabinfo() -> alloc::vec::Vec<u8> {
         let active = c.list_lock.lock().active;
         let slabs = c.nr_slabs.load(Ordering::Relaxed);
         let _ = writeln!(
-            out,
+            m,
             "{:<17} {:>6} {:>6} {:>6} {:>4} {:>4} : tunables {:>4} {:>4} {:>4} : slabdata {:>6} {:>6} {:>6}",
             c.name,
             active,
@@ -903,7 +900,7 @@ pub fn slabinfo() -> alloc::vec::Vec<u8> {
             0
         );
     }
-    out.into_bytes()
+    Ok(())
 }
 
 /// Bytes of slab pages (meminfo Slab; large kmallocs are page
