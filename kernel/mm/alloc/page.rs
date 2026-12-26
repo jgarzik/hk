@@ -2089,7 +2089,6 @@ pub(in crate::mm::alloc) mod test_mem {
             true
         })
     }
-
 }
 
 #[cfg(test)]

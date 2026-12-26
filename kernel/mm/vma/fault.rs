@@ -590,15 +590,7 @@ fn file_page(
 /// Map `page` (with its reference for the PTE) at `addr`, where the
 /// entry held `old` (none); read-only with `wp` (a private mapping's
 /// page-cache page: the first write copies it)
-fn do_fault(
-    mm: &Mm,
-    ptep: Pte<'_>,
-    old: u64,
-    page: u64,
-    addr: u64,
-    area: &Area,
-    wp: bool,
-) {
+fn do_fault(mm: &Mm, ptep: Pte<'_>, old: u64, page: u64, addr: u64, area: &Area, wp: bool) {
     let prot = if wp {
         area.prot - Prot::WRITE
     } else {

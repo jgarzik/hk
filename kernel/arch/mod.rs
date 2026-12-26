@@ -57,12 +57,12 @@ pub const CLONE_BACKWARDS: bool = cfg!(target_arch = "aarch64");
 pub type ArchPageTable = <CurrentArch as SchedArch>::SchedPageTable;
 
 // The serial ports' ttys (16550 on x86, PL011 on arm64)
-#[cfg(target_arch = "x86_64")]
-pub use x86_64::serial::serial_ttys;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::serial::serial_ttys;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::{emulate_raw_scancode, ioport_inb, ioport_outb, irq_canonicalize};
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::serial::serial_ttys;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::{emulate_raw_scancode, ioport_inb, ioport_outb, irq_canonicalize};
 

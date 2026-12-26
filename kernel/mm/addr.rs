@@ -115,7 +115,10 @@ mod tests {
         let pfn = pa.pfn();
         assert_eq!(pfn, Pfn::new(0x12345));
         assert_eq!(pfn.phys(), PhysAddr::new(0x1234_5000));
-        assert_eq!(PhysAddr::from_pfn(Pfn::new(0x12347)), PhysAddr::new(0x1234_7000));
+        assert_eq!(
+            PhysAddr::from_pfn(Pfn::new(0x12347)),
+            PhysAddr::new(0x1234_7000)
+        );
         assert_eq!(pfn.as_u64(), 0x12345);
         assert_eq!(pa.as_u64(), 0x1234_5678);
     }
