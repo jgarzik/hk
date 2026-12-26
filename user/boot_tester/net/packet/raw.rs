@@ -21,7 +21,7 @@ use hk_syscall::{SockFilter, SockFprog, sys_attach_filter};
 use crate::harness::{T, fail_num, pass};
 use crate::helpers::sleep_ms;
 use crate::helpers::{host_mode, loopback_up, println, skip};
-use crate::net::nl::{Nl, addr as nl_addr, net_setup_eth0};
+use crate::net::nl::{Nl, addr as nl_addr, net_setup_eth0, set_link_up};
 use crate::net::sk::*;
 use crate::net::tcp::xfer::{accept, listener, pat, set_timeo};
 
@@ -63,6 +63,7 @@ pub fn run_tests() {
     test_many_memberships(lo);
     test_proc();
     test_netdev_down();
+    test_dgram_limit();
     match net_setup_eth0() {
         Ok(eth) => {
             test_eth_errors(eth as i32);
@@ -819,6 +820,38 @@ fn test_eth_errors(eth: i32) {
     t.eq(b"802.1Q", tagged(0x8100), 1518);
     t.eq(b"802.1AD", tagged(0x88a8), EMSGSIZE);
     close(r);
+    t.done();
+}
+
+/// A SOCK_DGRAM send's link header is not the sender's and does not
+/// count beside the MTU (Linux packet_snd's reserve): the limit is the
+/// MTU, a tag's 4 bytes more for 802.1Q. On a veth pair, whose driver
+/// has no frame limit of its own.
+fn test_dgram_limit() {
+    let mut t = T::new(b"PACKET_DGRAM_LIMIT");
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return t.done();
+    };
+    let r = crate::net::device::vdev::create_veth_req(&mut nl, b"pd0\0", b"pd1\0", None);
+    t.eq(b"veth", r, 0);
+    let (a, b) = (ifindex(b"pd0"), ifindex(b"pd1"));
+    for i in [a, b] {
+        t.eq(b"up", i64::from(set_link_up(&mut nl, i as u32, true)), 0);
+    }
+    let d = psock(SOCK_DGRAM, 0);
+    let mut to = Sll::new(0x8100, a);
+    to.halen = 6;
+    to.addr = [2, 0, 0, 0, 0, 1, 0, 0];
+    let f = [0u8; 1600];
+    t.eq(b"over", sendto_ll(d, &f[..1505], &to, 20), EMSGSIZE);
+    t.eq(b"tagged", sendto_ll(d, &f[..1504], &to, 20), 1504);
+    to.protocol = ETH_P_TEST;
+    t.eq(b"mtu", sendto_ll(d, &f[..1500], &to, 20), 1500);
+    t.eq(b"over mtu", sendto_ll(d, &f[..1501], &to, 20), EMSGSIZE);
+    close(d);
+    let r = crate::net::device::vdev::del_link_by_index(&mut nl, a as u32);
+    t.eq(b"del", r, 0);
     t.done();
 }
 

@@ -1429,13 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: a SOCK_DGRAM packet send may be a link header longer than Linux
-  allows** (C1). `PacketSock::sendmsg` (`net/packet/mod.rs`) caps every
-  socket type at mtu + ETH_HLEN + VLAN_HLEN and computes `reserve`
-  later, so a DGRAM send with protocol 0x8100 (`extra_vlan_allowed`)
-  goes out though it is past the MTU by more than a VLAN tag. Linux
-  packet_snd caps at mtu + reserve + VLAN_HLEN, reserve 0 for
-  SOCK_DGRAM: EMSGSIZE. Compute `reserve` first and use it in the cap.
 - **net: a SOCK_PACKET send returns the transmit error** (C1).
   `PacketSock::sendmsg_spkt` (`net/packet/spkt.rs`) propagates the
   result of `dev_queue_xmit`; Linux packet_sendmsg_spkt ignores it and
