@@ -20,7 +20,8 @@
 //!
 //! ## Lock Ordering
 //!
-//! VFS locks → Namespace locks → Filesystem context → Per-CPU scheduler → TASKLIST
+//! A namespace's data lock is a leaf, taken with no task lock held: the
+//! `Arc<NsProxy>` is cloned out under `alloc_lock` first (doc/LOCKING.md).
 
 pub mod cgroup;
 pub mod common;
@@ -122,8 +123,6 @@ pub struct NsProxy {
 
     /// Cgroup namespace (cgroup hierarchy virtualization)
     pub cgroup_ns: NsActive<CgroupNamespace>,
-    // Future namespaces:
-    // pub time_ns: NsActive<TimeNamespace>,
 }
 
 impl NsProxy {
@@ -157,14 +156,9 @@ impl NsProxy {
     /// Copy this nsproxy, optionally creating new namespaces
     ///
     /// For each CLONE_NEW* flag set, create a new namespace.
-    /// For flags not set, share the existing namespace.
-    ///
-    /// # Arguments
-    /// * `flags` - Clone flags (CLONE_NEWUTS, CLONE_NEWNS, etc.)
-    ///
-    /// # Returns
-    /// * `Ok(Arc<NsProxy>)` - New nsproxy (may share namespaces with self)
-    /// * `Err(errno)` - On allocation failure
+    /// For flags not set, share the existing namespace. `fs` is the fs
+    /// context a new mount namespace moves to the copies of its root's
+    /// and cwd's mounts.
     pub fn copy(&self, flags: u64, fs: Option<&crate::fs::FsStruct>) -> KernelResult<Arc<Self>> {
         // First: every new namespace is owned by it (Linux
         // create_new_namespaces' user_ns, the new creds')
@@ -387,8 +381,6 @@ pub fn current_net_ns() -> NetRef {
         .map(|ns| ns.net_ns.to_net_ref())
         .unwrap_or_else(|| INIT_NET_NS.clone())
 }
-
-// Unshare Syscall
 
 /// The namespaces unshare(2) moves the caller to for the CLONE_NEW*
 /// flags in `flags`, None for none (Linux unshare_userns and

@@ -1425,12 +1425,10 @@ layout (file splits and moves), C6 redesign.
   nonexistent `VfatAio`); `module::current_loading_module`; stray
   section numbers in `module/drv_exports/`; `util/textbuf.rs`,
   `util/kalloc.rs`. Rewrite to current behaviour.
-- **ns, cgroup, ipc: comments describe other code** (C2). `ns/user.rs`
-  (`from_kuid`/`from_kgid`, `UidGidExtent.lower_first`, capabilities,
-  its lock field); the `cgroup/mod.rs` header (leaf-only tasks, a
-  working freezer) and `Cgroup.tasks`; `ipc/mod.rs` (Mutex/RwLock for
-  the spinlock `KernIpcPerm.lock`); `sys_unshare` (promises EINVAL) and
-  a "Future namespaces" note in `ns/mod.rs`; `ns/uts.rs`. Rewrite.
+- **cgroup, ipc: comments describe other code** (C2). The
+  `cgroup/mod.rs` header (leaf-only tasks, a working freezer) and
+  `Cgroup.tasks`; `ipc/mod.rs` (Mutex/RwLock for the spinlock
+  `KernIpcPerm.lock`). Rewrite.
 - **gfx: `allow` with no reason where STYLE requires `expect`** (C2).
   `#[allow(clippy::too_many_arguments)]` in `gfx/core.rs`, `gfx/fb.rs`
   and `gfx/mod.rs`. Replace the long argument lists with parameter

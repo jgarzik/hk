@@ -79,26 +79,6 @@ crate::pod!(NewUtsname {
 ///
 /// Contains the utsname data for this namespace. Each namespace
 /// can have its own hostname/domainname independent of others.
-///
-/// ## Fields
-///
-/// - `name`: The actual utsname data, protected by SpinRwLock
-/// - `user_ns`: Owning user namespace (for capability checks)
-///
-/// ## Usage
-///
-/// ```rust,ignore
-/// let uts_ns = current_uts_ns();
-///
-/// // Reading (shared lock)
-/// let name = *uts_ns.name.read();
-///
-/// // Writing (exclusive lock)
-/// {
-///     let mut guard = uts_ns.name.write();
-///     copy_str(&mut guard.nodename, b"newhostname");
-/// }
-/// ```
 pub struct UtsNamespace {
     /// The utsname data for this namespace
     ///
@@ -188,7 +168,7 @@ fn copy_str(dest: &mut [u8], src: &[u8]) {
     dest[len..].fill(0);
 }
 
-// Syscall Handlers (Phase 2)
+// Syscall Handlers
 
 /// uname(buf)
 pub fn sys_uname(buf: UserPtr<NewUtsname>) -> KernelResult<()> {
