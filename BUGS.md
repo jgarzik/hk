@@ -1693,11 +1693,6 @@ layout (file splits and moves), C6 redesign.
   with ECANCELED and signals a running worker (io_wq_cancel_cb). Add a
   match-and-cancel to `io/io_uring/iowq.rs`; call it from
   `issue_async_cancel` and `Tctx::cancel`.
-- **io: io_uring file registration stops at 32768 and skips
-  RLIMIT_NOFILE** (C1). `read_user_fds` (`io/io_uring/mod.rs`) caps at
-  `IORING_MAX_FIXED_FILES`, 1 << 15, with no rlimit test. Linux
-  io_sqe_files_register allows 1 << 20 and returns EMFILE past
-  RLIMIT_NOFILE. Raise the constant; add the test.
 - **keys: possession does not need SEARCH permission** (C1).
   `keyring::possessed` (`keys/keyring.rs`) grants possession of any key
   reachable from the caller's thread, process or session keyring

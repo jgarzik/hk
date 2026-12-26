@@ -66,6 +66,7 @@ use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{IrqSpinlock, Mutex};
 use crate::task::current::current;
+use crate::task::rlimit::{RLIMIT_NOFILE, rlimit};
 use crate::uaccess::{UserPtr, copy_from_user, copy_val_from_user};
 use crate::util::error::KernelResult;
 use crate::util::kalloc::try_arc;
@@ -927,9 +928,14 @@ impl IoRing {
         r
     }
 
-    /// Register files for fixed file access (Linux
-    /// io_sqe_files_register): EBUSY if some are
-    fn register_files(&self, fds: &[i32]) -> KernelResult<()> {
+    /// Register the `nr` files of the fd array at `arg` for fixed file
+    /// access (Linux io_sqe_files_register): EBUSY if some are, then
+    /// the count's limits, then the array
+    fn register_files(&self, arg: u64, nr: u32) -> KernelResult<()> {
+        if self.submit.lock().files.is_some() {
+            return Err(KernelError::Busy);
+        }
+        let fds = read_user_fds(arg, files_nr(nr)?)?;
         let mut files = KVec::try_with_capacity(fds.len())?;
         let fd_table = current().files().ok_or(KernelError::BadFd)?;
         let mut s = self.submit.lock();
@@ -938,7 +944,7 @@ impl IoRing {
         }
         {
             let t = fd_table.lock();
-            for &fd in fds {
+            for &fd in &fds {
                 let slot = if fd == -1 {
                     None
                 } else {
@@ -982,8 +988,19 @@ impl IoRing {
     }
 
     /// Replace registered files from `offset` on
-    fn update_files(&self, offset: u32, fds: &[i32]) -> KernelResult<usize> {
+    fn update_files(&self, offset: u32, arg: u64, nr: u32) -> KernelResult<usize> {
         const SKIP: i32 = -2;
+        // Linux __io_sqe_files_update checks the table and the range
+        // before it reads the first fd
+        let len = self.submit.lock().files.as_ref().map(|t| t.len());
+        let len = len.ok_or(KernelError::NoDeviceOrAddress)?;
+        if (offset as usize)
+            .checked_add(nr as usize)
+            .is_none_or(|e| e > len)
+        {
+            return Err(KernelError::InvalidArgument);
+        }
+        let fds = &read_user_fds(arg, nr as usize)?[..];
         let mut old = KVec::try_with_capacity(fds.len())?;
         let fd_table = current().files().ok_or(KernelError::BadFd)?;
         let mut s = self.submit.lock();
@@ -1118,13 +1135,22 @@ pub fn get_io_uring(file: &File) -> Option<Arc<IoRing>> {
     file.private_arc::<IoRing>()
 }
 
-/// Copy an `int fds[n]` array from user space (EMFILE over
-/// IORING_MAX_FIXED_FILES, as Linux io_sqe_files_register)
-fn read_user_fds(arg: u64, n: usize) -> Result<Vec<i32>, KernelError> {
-    const IORING_MAX_FIXED_FILES: usize = 1 << 15;
-    if n > IORING_MAX_FIXED_FILES {
+/// The size of a file table to register (Linux io_sqe_files_register):
+/// EINVAL for none, EMFILE past IORING_MAX_FIXED_FILES or the caller's
+/// RLIMIT_NOFILE
+fn files_nr(nr: u32) -> KernelResult<usize> {
+    const IORING_MAX_FIXED_FILES: u32 = 1 << 20;
+    if nr == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if nr > IORING_MAX_FIXED_FILES || u64::from(nr) > rlimit(RLIMIT_NOFILE) {
         return Err(KernelError::ProcessFileLimit);
     }
+    Ok(nr as usize)
+}
+
+/// Copy an `int fds[n]` array from user space; the caller bounds `n`
+fn read_user_fds(arg: u64, n: usize) -> Result<Vec<i32>, KernelError> {
     let mut fds = crate::util::kmem::try_vec(n, 0i32)?;
     copy_from_user(crate::util::pod::slice_bytes_mut(&mut fds), arg, n * 4)?;
     Ok(fds)
@@ -1244,13 +1270,7 @@ crate::pod!(FilesUpdate { offset, resv, fds });
 pub fn sys_io_uring_register(fd: u32, opcode: u32, arg: u64, nr_args: u32) -> KernelResult<usize> {
     let ring = ring_of(fd)?;
     match opcode {
-        IORING_REGISTER_FILES => {
-            if nr_args == 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            let fds = read_user_fds(arg, nr_args as usize)?;
-            ring.register_files(&fds).map(|()| 0)
-        }
+        IORING_REGISTER_FILES => ring.register_files(arg, nr_args).map(|()| 0),
         IORING_UNREGISTER_FILES if arg == 0 && nr_args == 0 => ring.unregister_files().map(|()| 0),
         IORING_UNREGISTER_FILES => Err(KernelError::InvalidArgument),
         IORING_REGISTER_BUFFERS => ring.register_buffers(arg, nr_args).map(|()| 0),
@@ -1269,8 +1289,7 @@ pub fn sys_io_uring_register(fd: u32, opcode: u32, arg: u64, nr_args: u32) -> Ke
             if up.resv != 0 {
                 return Err(KernelError::InvalidArgument);
             }
-            let fds = read_user_fds(up.fds, nr_args as usize)?;
-            ring.update_files(up.offset, &fds)
+            ring.update_files(up.offset, up.fds, nr_args)
         }
         _ => Err(KernelError::InvalidArgument),
     }
