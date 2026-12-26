@@ -71,11 +71,17 @@ bitflags::bitflags! {
         const NOWARN = 1 << 6;
         /// A page for the kernel heap (a slab's pages, a large block,
         /// a vmalloc'ed one): fail_page_alloc leaves it alone
-        /// (`fault_inject`), because the heap also backs allocations
-        /// that cannot report a failure and panic; failslab covers its
-        /// fallible ones. Nothing else: the allocation fails as any
-        /// other (hk has no __GFP_NOFAIL).
+        /// (`fault_inject`); failslab covers the heap's fallible
+        /// allocations. Nothing else: whether it may fail is `NOFAIL`.
         const HEAP = 1 << 7;
+        /// The caller cannot handle a failure (Linux __GFP_NOFAIL): an
+        /// allocation that may sleep (`RECLAIM`) is retried until it
+        /// has its pages, with access to the reserves once the OOM
+        /// killer has run. Without `RECLAIM` it fails as any other.
+        /// Only for a caller with no error to return and a small
+        /// order: the kernel heap's infallible allocations
+        /// (`mm::alloc::heap`). Not injected.
+        const NOFAIL = 1 << 11;
         /// The caller has a fallback: one round of reclaim, no retry
         /// and no OOM kill (Linux __GFP_NORETRY; kvmalloc's contiguous
         /// attempt, which falls back to vmalloc)

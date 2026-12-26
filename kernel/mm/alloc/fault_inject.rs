@@ -134,8 +134,9 @@ pub fn should_fail_alloc_page(gfp: Gfp, order: u32) -> bool {
     if order < f.min_order.load(Relaxed) {
         return false;
     }
-    // The heap's own pages: see `Gfp::HEAP`
-    if gfp.contains(Gfp::HEAP) {
+    // The heap's own pages (see `Gfp::HEAP`), and Linux's "if (gfp_mask
+    // & __GFP_NOFAIL) return false"
+    if gfp.intersects(Gfp::HEAP | Gfp::NOFAIL) {
         return false;
     }
     if f.ignore_gfp_highmem.load(Relaxed) && gfp.contains(Gfp::HIGHMEM) {
