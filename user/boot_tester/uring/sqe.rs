@@ -14,6 +14,8 @@
 //!   timeout refuse unknown ioprio or command flags and nonzero unused
 //!   fields with EINVAL; a timeout with no timespec is EFAULT
 
+use core::sync::atomic::AtomicU64;
+
 use super::Ring;
 use crate::harness::{R, T, check, isolated, report_r};
 use crate::helpers::sleep_ms;
@@ -170,7 +172,9 @@ fn prep_fields() {
 }
 
 static BYTE: [u8; 1] = *b"x";
-static mut SINK: [u8; 8] = [0; 8];
+/// Eight bytes the kernel may write: an atomic, so the write goes
+/// through interior mutability
+static SINK: AtomicU64 = AtomicU64::new(0);
 
 /// An SQE of `op` on `fd` over one static byte to send
 fn tx(op: u8, fd: i32) -> IoUringSqe {
@@ -181,14 +185,14 @@ fn tx(op: u8, fd: i32) -> IoUringSqe {
 /// An SQE of `op` on `fd` into a static sink
 fn rx(op: u8, fd: i32) -> IoUringSqe {
     // SAFETY: a static nothing else uses, written by the kernel alone
-    unsafe { IoUringSqe::mem(op, fd, (&raw mut SINK) as u64, 8, 0, 3) }
+    unsafe { IoUringSqe::mem(op, fd, SINK.as_ptr() as u64, 8, 0, 3) }
 }
 
 /// A message SQE of `op` with the second address (addr2, the `off`
 /// field) set
 fn addr2(op: u8, fd: i32) -> IoUringSqe {
     // SAFETY: refused before the message header is read
-    unsafe { IoUringSqe::mem(op, fd, (&raw mut SINK) as u64, 0, 1, 4) }
+    unsafe { IoUringSqe::mem(op, fd, SINK.as_ptr() as u64, 0, 1, 4) }
 }
 
 fn select(t: &mut T, r: &mut Ring, fd: i32) {
