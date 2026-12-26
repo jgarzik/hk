@@ -1495,18 +1495,6 @@ layout (file splits and moves), C6 redesign.
   `Page::slab_rcu_head` (code: `SlabPage::rcu_head`); the `deferred`
   constants of `net/tcp/mod.rs` name `TcpSock.mtu_info` and
   `TcpSock.err_soft` (code: `sock_lock::Deferred`). Correct them.
-- **arch/aarch64: ASID slots are inline per-CPU arrays** (C2).
-  `AsidAlloc.active` is a `[ActiveSlot; NR_CPUS]` (cache-line padded)
-  and `Inner.reserved` and `flush_pending` are `[_; NR_CPUS]`, against
-  rule 11 of `doc/LOCKING.md` 5.4 (per-CPU data lives in the per-CPU
-  areas). Linux: `DEFINE_PER_CPU(atomic64_t, active_asids)` and
-  `reserved_asids`. Move them to `percpu!` variables.
-- **tree-wide: pub items used only in their own file** (C2). The crate
-  is a binary, so no lint flags a `pub` or `pub(crate)` item whose only
-  users are in its file (`syslog_read`, `LogBuf` in `kmsg.rs`;
-  `UnpublishedTask` in `task/fork.rs`; `pci_write8`, `assign_bar` in
-  `hw/pci/mod.rs`); the real surface of each module is hidden. Narrow
-  visibility per subsystem with its cleanup, largest files first.
 - **tree-wide: provisional and history comments** (C2). "for now"/TODO
   markers, review-finding and commit references, and sentences that
   narrate earlier states, beyond the per-subsystem lists above; STYLE
@@ -2036,6 +2024,12 @@ layout (file splits and moves), C6 redesign.
   `tty/vt/ioctl.rs`, `tty_ioctl` in `tty/ioctl.rs`,
   `issue_poll_add_with_tail` in `io/io_uring/poll.rs`,
   `autofs_dev_ioctl` in `fs/filesystems/autofs/mod.rs`. Split each.
+- **arch/aarch64: ASID slots are inline per-CPU arrays** (C4).
+  `AsidAlloc.active` is a `[ActiveSlot; NR_CPUS]` (cache-line padded)
+  and `Inner.reserved` and `flush_pending` are `[_; NR_CPUS]`, against
+  rule 11 of `doc/LOCKING.md` 5.4 (per-CPU data lives in the per-CPU
+  areas). Linux: `DEFINE_PER_CPU(atomic64_t, active_asids)` and
+  `reserved_asids`. Move them to `percpu!` variables.
 
 ### C5 layout
 
@@ -2201,6 +2195,13 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page.rs` hold large inline tests; `mm/alloc/page_alloc/`
   exists for `tests.rs` alone; net tests each redefine `stmt`, `jmp` and
   `net_with_lo`. Extract to `tests` children; share builders.
+- **tree-wide: pub items used only in their own file** (C5). The crate
+  is a binary, so no lint flags a `pub` or `pub(crate)` item whose only
+  users are in its file (`syslog_read`, `LogBuf` in `kmsg.rs`;
+  `UnpublishedTask` in `task/fork.rs`; `pci_write8`, `assign_bar` in
+  `hw/pci/mod.rs`); the real surface of each module is hidden. Narrow
+  visibility per subsystem once its files have their final places (after
+  the splits and moves of this phase), largest files first.
 
 ### C6 redesign
 
