@@ -32,8 +32,11 @@
 //! transmitting under the socket lock: segments are transmitted (so
 //! two CPUs never reorder one connection's segments), the error and
 //! shutdown bits and the lockless view (`Snap`: state, queue sizes,
-//! writability, send window edges, Linux's READ_ONCE fields that
-//! tcp_poll, the waits and tcp_v4_err read) are published. The fields
+//! writability, Linux's READ_ONCE fields that tcp_poll and the waits
+//! read) are published. What tcp_v4_err reads of an owned socket
+//! (`ErrView`: state and send window edges) is published there too,
+//! and by the owner before each segment it sends: the error for a
+//! segment sent to this host comes back within the step. The fields
 //! /proc/net/tcp reads beyond `Snap` (timers, RTO, cwnd, ...) are the
 //! block's own `cb::Live` cells, stored where they change and read with
 //! no lock (`TcpSock.live`; Linux get_tcp4_sock's racy reads). Wakeups,
@@ -270,9 +273,6 @@ struct Snap {
     sndq: AtomicUsize,
     /// Linux sk_stream_is_writeable
     writable: AtomicBool,
-    /// Linux snd_una / snd_nxt (the ICMP error sequence check)
-    snd_una: AtomicU32,
-    snd_max: AtomicU32,
     /// A Fast Open child holding its request (Linux tp->fastopen_rsk,
     /// which tcp_poll reads)
     tfo: AtomicBool,
@@ -295,8 +295,6 @@ impl Snap {
         self.rmem.store(c.rmem_alloc(), Ordering::Release);
         self.sndq.store(c.sndq_len(), Ordering::Release);
         self.writable.store(c.writable(), Ordering::Release);
-        self.snd_una.store(c.snd_una.raw(), Ordering::Release);
-        self.snd_max.store(c.snd_max.raw(), Ordering::Release);
         self.tfo
             .store(c.handshake.is_passive_tfo(), Ordering::Release);
         self.defer
@@ -306,6 +304,39 @@ impl Snap {
         self.urg_in_rcvq
             .store(c.has_urg_in_rcvq(), Ordering::Release);
         self.state.store(c.state.linux(), Ordering::Release);
+    }
+}
+
+/// What an ICMP error is checked against while the socket is owned
+/// (`TcpSock::err_owned`; Linux tcp_v4_err reads sk_state, snd_una and
+/// snd_nxt with no lock): stored at the end of each locked step, and
+/// by the owner before each segment it sends (`cb::Link::publish`),
+/// whose error can come back before its step ends. Apart from `Snap`,
+/// whose state a poller reads and which changes only with the error
+/// and shutdown bits of the step.
+#[derive(Default)]
+struct ErrView {
+    state: AtomicU8,
+    snd_una: AtomicU32,
+    snd_max: AtomicU32,
+    defer: AtomicBool,
+}
+
+impl ErrView {
+    fn store(&self, e: cb::Edges) {
+        self.snd_una.store(e.snd_una.raw(), Ordering::Release);
+        self.snd_max.store(e.snd_max.raw(), Ordering::Release);
+        self.defer.store(e.defer, Ordering::Release);
+        self.state.store(e.state.linux(), Ordering::Release);
+    }
+
+    fn load(&self) -> cb::Edges {
+        cb::Edges {
+            state: TcpState::from_linux(self.state.load(Ordering::Acquire)),
+            snd_una: Seq::new(self.snd_una.load(Ordering::Acquire)),
+            snd_max: Seq::new(self.snd_max.load(Ordering::Acquire)),
+            defer: self.defer.load(Ordering::Acquire),
+        }
     }
 }
 
@@ -382,6 +413,7 @@ pub struct TcpSock {
     req_qlen: AtomicI32,
     req_young: AtomicI32,
     snap: Snap,
+    errv: ErrView,
     /// Its control block's fields /proc/net/tcp reads with no lock
     /// (`cb::Live`, shared with the block)
     live: Arc<cb::Live>,
@@ -523,6 +555,10 @@ impl cb::Link for TcpSock {
         self.af_ops().queue_xmit(self, skb, confirm)
     }
 
+    fn publish(&self, e: cb::Edges) {
+        self.errv.store(e);
+    }
+
     fn rx_flush(&self) {
         // The owner's: no spin lock is held that the receive path
         // could want
@@ -578,6 +614,8 @@ impl TcpSock {
         cb.assign_cc(cb.opts.ca);
         let snap = Snap::default();
         snap.store(&cb);
+        let errv = ErrView::default();
+        errv.store(cb.edges());
         try_arc_cyclic(|me| Self {
             sk,
             sk_family,
@@ -603,6 +641,7 @@ impl TcpSock {
             req_qlen: AtomicI32::new(0),
             req_young: AtomicI32::new(0),
             snap,
+            errv,
             live,
             tsq_flags: AtomicU32::new(0),
             tsq_link: Link::new(),
@@ -1023,6 +1062,7 @@ impl TcpSock {
             *self.listen_opts.lock() = g.cb.opts;
         }
         self.snap.store(&g.cb);
+        self.errv.store(g.cb.edges());
         w
     }
 
@@ -1704,13 +1744,12 @@ impl TcpSock {
         if e.mtu.is_none() {
             mib.inc(LINUX_MIB_LOCKDROPPEDICMPS);
         }
-        let state = self.state();
-        if state == TcpState::Closed || self.snap.defer.load(Ordering::Acquire) {
+        let v = self.errv.load();
+        let state = v.state;
+        if state == TcpState::Closed || v.defer {
             return false;
         }
-        let una = Seq::new(self.snap.snd_una.load(Ordering::Acquire));
-        let nxt = Seq::new(self.snap.snd_max.load(Ordering::Acquire));
-        if state != TcpState::Listen && !e.seq.between(una, nxt) {
+        if state != TcpState::Listen && !e.seq.between(v.snd_una, v.snd_max) {
             mib.inc(LINUX_MIB_OUTOFWINDOWICMPS);
             return false;
         }

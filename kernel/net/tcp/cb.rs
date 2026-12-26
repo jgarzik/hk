@@ -518,6 +518,11 @@ pub trait Link: Send + Sync {
     /// confirmation `confirm`, which is cleared once it is routed
     /// (Linux ip_queue_xmit; sock_confirm_neigh)
     fn queue_xmit(&self, skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr>;
+    /// The owner is about to send a segment: `e` is what an error
+    /// about it is checked against, which may come back before the
+    /// owner's step ends ([`Link::rx_flush`]). Linux tcp_v4_err and
+    /// tcp_v6_err read the socket's fields as its owner has them
+    fn publish(&self, e: Edges);
     /// Receive what `queue_xmit` sent to this host itself, for a caller
     /// that holds no spin lock (Linux local_bh_enable in
     /// __dev_queue_xmit)
@@ -531,6 +536,17 @@ pub trait Link: Send + Sync {
     /// TSQ_THROTTLED, smp_mb__after_atomic); false if that was asked for
     /// already
     fn throttle(&self) -> bool;
+}
+
+/// What an ICMP error about a segment is checked against (Linux
+/// tcp_v4_err, tcp_v6_err: sk_state, snd_una and snd_nxt, and a connect
+/// that TCP_FASTOPEN_CONNECT deferred)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edges {
+    pub state: TcpState,
+    pub snd_una: Seq,
+    pub snd_max: Seq,
+    pub defer: bool,
 }
 
 /// Why a segment did not go out
@@ -600,6 +616,15 @@ impl Default for Out {
 }
 
 impl Out {
+    /// The owner sends a segment next: publish `e` for the error that
+    /// may come back for it at once (`Link::publish`). Under `slock`
+    /// an error waits for the lock, and the step's end publishes
+    pub(super) fn sending(&self, e: Edges) {
+        if let (true, Some(l)) = (self.owner, &self.link) {
+            l.publish(e);
+        }
+    }
+
     /// Send `skb`
     pub fn xmit(&mut self, skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr> {
         match &self.link {

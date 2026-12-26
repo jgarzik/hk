@@ -1550,18 +1550,6 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
-- **net: tcp: an error for a segment the owner just sent is judged by
-  stale window edges** (C1). `Out::xmit` (`net/tcp/cb.rs`) has the
-  socket's owner receive what it sent to this host (`Link::rx_flush`)
-  before the step ends and `TcpSock::apply` publishes `Snap`, and
-  `TcpSock::err_owned` (`net/tcp/mod.rs`) checks the error against
-  `Snap`: an ICMP error that comes back at once for a connect's SYN
-  (state still CLOSED there), for a later segment of a burst (beyond
-  the old `snd_max`: counted as LINUX_MIB_OUTOFWINDOWICMPS) or for a
-  deferred Fast Open SYN is dropped. Linux tcp_v4_err and tcp_v6_err
-  read sk_state, snd_una and snd_nxt as the owner has them at that
-  moment. Publish what the error check reads before the owner receives
-  what it sent.
 - **net: `OptIn::bytes` cannot fail** (C1). `OptIn::bytes`
   (`net/socket.rs`) makes its buffer with `vec!`, of a size the caller
   gives: `read_fprog` (`net/core/filter.rs`) asks for a whole classic
