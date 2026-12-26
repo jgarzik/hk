@@ -137,7 +137,7 @@ impl PteWalk for Move<'_> {
 pub fn selftest() -> Option<&'static str> {
     let root = FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
     // Owns `root`: dropping it frees the tables and pages left
-    let mm = crate::mm::mm_alloc(root);
+    let mm = crate::mm::mm_alloc(root).ok()?;
     let r = {
         let map = mm.mmap_write();
         selftest_in(&mm, PgTables::new(&mm, &map))

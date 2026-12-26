@@ -15,7 +15,7 @@ pub mod vma;
 
 extern crate alloc as alloc_crate;
 
-use crate::util::kalloc::{arc_cyclic_nofail, arc_nofail};
+use crate::util::kalloc::{arc_nofail, try_arc_cyclic};
 use alloc_crate::collections::{BTreeMap, btree_map};
 use alloc_crate::sync::{Arc, Weak};
 use alloc_crate::vec::Vec;
@@ -1269,10 +1269,11 @@ impl Drop for Mm {
 pub struct MmRef(Arc<Mm>);
 
 impl MmRef {
-    /// A new address space rooted at the fresh table `pgd`, with one user
-    pub fn new(pgd: u64, mut map: VmaMap) -> Self {
-        // The failure is not plumbed (fork, exec and boot callers)
-        MmRef(arc_cyclic_nofail(|me| {
+    /// A new address space rooted at the fresh table `pgd`, with one
+    /// user. It owns `pgd` from here: on ENOMEM (Linux mm_alloc,
+    /// dup_mm: allocate_mm) the table is freed.
+    pub fn new(pgd: u64, mut map: VmaMap) -> KernelResult<Self> {
+        let mm = try_arc_cyclic(|me| {
             // Knowing the address space (for rmap chains)
             map.set_owner(me, pgd);
             Mm {
@@ -1291,7 +1292,12 @@ impl MmRef {
                 swap_ents: AtomicI64::new(0),
                 oom_skip: AtomicBool::new(false),
             }
-        }))
+        });
+        mm.map(MmRef).inspect_err(|_| {
+            // SAFETY: no `Mm` was made, so the fresh table the caller
+            // handed over is still referenced by nothing: free it
+            drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(pgd) });
+        })
     }
 
     /// The address space, as an mm_count reference (mmgrab)
@@ -1420,7 +1426,7 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
     header.total_vm = guard.total_vm;
     header.exe_file = guard.exe_file.clone();
     header.args = guard.args;
-    let child = MmRef::new(pgd, header);
+    let child = MmRef::new(pgd, header)?;
     // The child's mm lock for writing, nested in the parent's (Linux
     // dup_mmap: mmap_write_lock_nested): no one else can reach the
     // child yet, and its page tables are borrowed from this guard
@@ -1480,7 +1486,7 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
 
 /// A fresh, empty address space for exec / the first task, rooted at
 /// `pgd`
-pub fn mm_alloc(pgd: u64) -> MmRef {
+pub fn mm_alloc(pgd: u64) -> KernelResult<MmRef> {
     MmRef::new(pgd, VmaMap::new(mmap_base()))
 }
 

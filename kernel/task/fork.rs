@@ -746,7 +746,7 @@ fn alloc_task_struct(spec: &CopySpec<'_>) -> KernelResult<UnpublishedTask> {
         }
         CopySpec::InitUser(cfg) => {
             let pgd = cfg.page_table.root_table_phys();
-            let mm = crate::mm::mm_alloc(pgd);
+            let mm = crate::mm::mm_alloc(pgd)?;
             let task = Task::alloc(TaskInit {
                 tid: 0,
                 pid: 0,

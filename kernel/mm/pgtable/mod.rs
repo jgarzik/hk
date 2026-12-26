@@ -736,7 +736,7 @@ impl PteTable<'_> {
 pub fn selftest() -> Option<&'static str> {
     let root = crate::FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
     // Owns `root`: dropping it frees the tables
-    let mm = super::mm_alloc(root);
+    let mm = super::mm_alloc(root).ok()?;
     let r = {
         let map = mm.mmap_read();
         selftest_in(&mm, PgTables::new(&mm, &map))
