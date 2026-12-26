@@ -1563,16 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm::vma::remote::access_remote_vm_read` and `_write` are the pieces.
   `test_remote_cow_race` (`user/boot_tester/mm/accounting/mmlock.rs`)
   skips its `/proc/self/mem` writes when the open fails.
-- **mm: a page's mapping word becomes a reference with no page reference
-  proven** (C1). `Page::get_anon_vma` (`mm/alloc/page.rs`) is safe and
-  takes an `Arc` count from the mapping word; with no reference on the
-  page a racing free drops that count first (`Page::free_prepare`) and
-  slab reuses the word. `rmap_walk` (`mm/vma/rmap.rs`) and
-  `filemap::folio_mapping` (`mm/cache/filemap.rs`) are safe, take a
-  physical address and say "the caller holds a reference" in prose
-  (`doc/UNSAFE.md` rule 4). Linux folio_get_anon_vma takes rcu_read_lock
-  and atomic_inc_not_zero. Take `&Folio` or `&FolioLock` as the proof,
-  or make them `unsafe fn`.
 - **sync: a `WaitEntry` can outlive its queue or its task** (C1). Two
   holes in `sync/waitqueue.rs` (`doc/UNSAFE.md` rules 4 and 5), each of
   which changes the entry's type at every caller:
@@ -2435,7 +2425,12 @@ layout (file splits and moves), C6 redesign.
   the fault path pass raw `u64` while `Folio`, `OwnedFrame`, `PageGuard`
   and `phys_to_page` take `PhysAddr`, so call sites wrap and unwrap at
   every boundary and handles carry `*_u64` twin accessors. Convert the
-  signatures in one sweep; delete the twins.
+  signatures in one sweep; delete the twins. `rmap::try_to_unmap`,
+  `rmap::folio_referenced_anon`, `Page::get_anon_vma` and
+  `filemap::folio_mapping` are `unsafe fn`s whose contract is "the
+  caller holds a reference on the page": have reclaim's isolation hand
+  out `Folio`s (`lru::isolate_tail`, `vmscan` `Victim`) and take
+  `&Folio`, which proves it, so they are safe again.
 - **arch: per-CPU state has parallel mechanisms** (C6). `cpu.rs` areas
   (`percpu!`) and a per-arch static `PERCPU_ARRAY` of `ArchPerCpu`
   wrapping `PerCpuCommon`; both `arch/*/percpu.rs` repeat init, lookup,

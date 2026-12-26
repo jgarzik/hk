@@ -540,7 +540,16 @@ pub fn folio_pos(phys: u64) -> u64 {
 /// inode, whose memory is freed a grace period after its teardown, and
 /// the teardown takes every page out first. As Linux, a caller that
 /// changes the mapping keeps the page from being truncated meanwhile.
-pub fn folio_mapping(phys: u64, _rcu: &crate::sync::rcu::RcuReadGuard) -> Option<&AddressSpace> {
+///
+/// # Safety
+/// `phys` is a user or page-cache page that is not freed meanwhile:
+/// the caller holds a reference on it (its own, or the one the page's
+/// attached buffers hold). In any other page the mapping word is not
+/// an `AddressSpace`'s address.
+pub unsafe fn folio_mapping(
+    phys: u64,
+    _rcu: &crate::sync::rcu::RcuReadGuard,
+) -> Option<&AddressSpace> {
     let pg = page(phys);
     if pg.has_any_flag(PageFlags::ANON | PageFlags::SLAB) {
         return None;
@@ -549,10 +558,10 @@ pub fn folio_mapping(phys: u64, _rcu: &crate::sync::rcu::RcuReadGuard) -> Option
     if key == 0 || key & 1 != 0 {
         return None;
     }
-    // SAFETY: a page-cache page's mapping word is its AddressSpace's
-    // address (`insert`), cleared before the inode holding it is torn
-    // down; read under the guard, the inode's memory outlives it
-    // (freed by RCU, `i_callback`)
+    // SAFETY: a live page-cache page (the caller's contract), whose
+    // mapping word is its AddressSpace's address (`insert`), cleared
+    // before the inode holding it is torn down; read under the guard,
+    // the inode's memory outlives it (freed by RCU, `i_callback`)
     Some(unsafe { &*(key as *const AddressSpace) })
 }
 

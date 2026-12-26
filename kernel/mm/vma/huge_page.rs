@@ -207,7 +207,9 @@ fn split_rmap_locked(base: u64) -> bool {
             pg.set_mapcount(maps);
         }
     }
-    let Some(av) = head.get_anon_vma() else {
+    // SAFETY: the 2MB page is mapped by the entry being split, under
+    // the page-table lock the caller holds: not freed meanwhile
+    let Some(av) = (unsafe { head.get_anon_vma() }) else {
         return false;
     };
     let index = head.index();

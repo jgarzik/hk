@@ -702,7 +702,9 @@ fn buffer_io_error(bh: &BufferHead, msg: &str) {
     }
     let dev = {
         let g = crate::sync::rcu::read_lock();
-        filemap::folio_mapping(bh.folio(), &g).and_then(|m| m.host_rdev())
+        // SAFETY: a page's buffer, its page held by the ring's reference
+        // (a map buffer has no page and is never passed here)
+        unsafe { filemap::folio_mapping(bh.folio(), &g) }.and_then(|m| m.host_rdev())
     };
     match dev {
         Some(d) => crate::printkln!(
@@ -877,7 +879,9 @@ fn end_buffer_async_write(bh: &BufferHead, ok: bool) {
 pub fn mark_buffer_write_io_error(bh: &BufferHead) {
     bh.set(BH_WRITE_EIO);
     let g = crate::sync::rcu::read_lock();
-    if let Some(m) = filemap::folio_mapping(bh.folio(), &g) {
+    // SAFETY: a page's buffer, its page held by the ring's reference
+    // (a map buffer has no page and is never passed here)
+    if let Some(m) = unsafe { filemap::folio_mapping(bh.folio(), &g) } {
         if bh.locked() {
             // SAFETY: a locked buffer of a page in `m`: the teardown of
             // `m`'s inode waits for its lock before it drops `i_data`,
@@ -1386,7 +1390,9 @@ pub fn mark_buffer_dirty(bh: &BufferHead) {
         // `InodeRef` (Linux `__mark_inode_dirty`) so `mark_buffer_dirty`
         // truly never sleeps.
         let g = crate::sync::rcu::read_lock();
-        if let Some(m) = filemap::folio_mapping(phys, &g) {
+        // SAFETY: a page's buffer, its page held by the ring's reference
+        // (a map buffer has no page and is never passed here)
+        if let Some(m) = unsafe { filemap::folio_mapping(phys, &g) } {
             filemap::account_dirtied(m, phys);
             if let Some(inode) = filemap::host_inode(m) {
                 crate::fs::pageio::fs_writeback::mark_inode_dirty_pages(inode);

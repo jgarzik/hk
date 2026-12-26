@@ -254,7 +254,9 @@ impl ReclaimOps<'static> for KernelReclaimOps {
             return (0, false);
         }
         match f.kind {
-            FolioKind::Anon => crate::mm::vma::rmap::folio_referenced_anon(phys),
+            // SAFETY: a `Victim` is an isolated folio: `shrink_folio_list`
+            // holds its isolation reference until it is freed or put back
+            FolioKind::Anon => unsafe { crate::mm::vma::rmap::folio_referenced_anon(phys) },
             FolioKind::File { index } | FolioKind::Shmem { index } => {
                 let Some(inode) = f.inode else {
                     return (0, false);
@@ -302,7 +304,10 @@ impl ReclaimOps<'static> for KernelReclaimOps {
                 let Some(e) = anon_swap else {
                     return UnmapResult::Busy;
                 };
-                crate::mm::vma::rmap::try_to_unmap(phys, e)
+                // SAFETY: a `Victim` is an isolated folio:
+                // `shrink_folio_list` holds its isolation reference
+                // until it is freed or put back
+                unsafe { crate::mm::vma::rmap::try_to_unmap(phys, e) }
             }
             FolioKind::File { index } | FolioKind::Shmem { index } => {
                 let Some(inode) = f.inode else {
@@ -640,7 +645,10 @@ fn shrink_active_list(active_list: Lru, nr: usize, sc: &ScanControl<'_>) {
                 if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys))
                     && pg.is_anon()
                 {
-                    let (_refs, locked) = crate::mm::vma::rmap::folio_referenced_anon(phys);
+                    // SAFETY: isolated above with a reference
+                    // (`ScanControl::isolate`), held until the putback
+                    let (_refs, locked) =
+                        unsafe { crate::mm::vma::rmap::folio_referenced_anon(phys) };
                     let _ = pg.test_clear_referenced();
                     locked
                 } else {

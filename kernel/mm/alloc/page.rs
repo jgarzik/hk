@@ -598,7 +598,13 @@ impl Page {
     ///
     /// Returns `None` if this is not an anonymous page or has no mapping.
     /// The returned `Arc` is a new reference (increments refcount).
-    pub fn get_anon_vma(&self) -> Option<Arc<AnonVma>> {
+    ///
+    /// # Safety
+    /// The page is not freed meanwhile: the caller holds a reference
+    /// on it, or the lock of a page table that maps it. (A free takes
+    /// the page's own `anon_vma` reference away, `free_prepare`, and
+    /// the count this would add to may then be freed memory.)
+    pub unsafe fn get_anon_vma(&self) -> Option<Arc<AnonVma>> {
         if !self.is_anon() {
             return None;
         }
@@ -607,7 +613,8 @@ impl Page {
             return None;
         }
         let raw = (ptr & !1) as *const AnonVma;
-        // SAFETY: the page holds a reference (`set_anon_mapping`); this
+        // SAFETY: the page holds a reference (`set_anon_mapping`) and
+        // keeps it while it is not freed (the caller's contract); this
         // takes another for the caller
         unsafe {
             Arc::increment_strong_count(raw);
@@ -2222,7 +2229,8 @@ mod tests {
         let page = Page::new();
         page.set_anon_mapping(&av);
         assert_eq!(Arc::strong_count(&av), 2);
-        let got = page.get_anon_vma().unwrap();
+        // SAFETY: the test's own page, never freed
+        let got = unsafe { page.get_anon_vma() }.unwrap();
         assert!(Arc::ptr_eq(&got, &av));
         drop(got);
         // Re-setting releases the old reference

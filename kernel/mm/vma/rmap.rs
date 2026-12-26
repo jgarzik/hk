@@ -56,15 +56,19 @@ type RmapOne<'f> =
 /// `f(mm, live VMA snapshot, address, PTE table, PTE value)` with that
 /// table's PTE lock held (the `PteTable`), the AnonVma chain held for
 /// reading (so no table of a VMA in the chain is freed meanwhile); `f`
-/// returns false to stop the walk, and so does `rmap_walk`. The caller
-/// holds a reference on the page (its mapping stays until it is
-/// freed). Sleeps (the chain lock): thread context, no spinlock held.
-pub fn rmap_walk(phys: u64, f: &mut RmapOne<'_>) -> bool {
+/// returns false to stop the walk, and so does `rmap_walk`. Sleeps
+/// (the chain lock): thread context, no spinlock held.
+///
+/// # Safety
+/// The caller holds a reference on the page: its mapping stays until
+/// it is freed.
+unsafe fn rmap_walk(phys: u64, f: &mut RmapOne<'_>) -> bool {
     use crate::arch::paging;
     let Some(pg) = phys_to_page(PhysAddr::new(phys)).filter(|p| p.is_anon()) else {
         return true;
     };
-    let Some(av) = pg.get_anon_vma() else {
+    // SAFETY: the caller's reference keeps the page from being freed
+    let Some(av) = (unsafe { pg.get_anon_vma() }) else {
         return true;
     };
     let index = pg.index();
@@ -111,9 +115,13 @@ pub enum UnmapResult {
 /// swap entry `e` (Linux try_to_unmap_one): each swap PTE takes a slot
 /// reference, each PTE's page reference goes (the caller holds its own).
 /// Stops at a memory-locked VMA or DMA-pinned page.
-pub fn try_to_unmap(phys: u64, e: crate::mm::SwapEntry) -> UnmapResult {
+///
+/// # Safety
+/// The caller holds a reference on the page `phys` (reclaim: its
+/// isolation reference).
+pub unsafe fn try_to_unmap(phys: u64, e: crate::mm::SwapEntry) -> UnmapResult {
     let mut unevictable = false;
-    rmap_walk(phys, &mut |mm, avc, addr, t, pte| {
+    let walk: &mut RmapOne<'_> = &mut |mm, avc, addr, t, pte| {
         // Pinned since reclaim checked (under this PTE lock, which a pin
         // takes): keep it mapped
         if avc.locked || crate::mm::vma::gup::maybe_dma_pinned(phys) {
@@ -140,7 +148,9 @@ pub fn try_to_unmap(phys: u64, e: crate::mm::SwapEntry) -> UnmapResult {
         page_remove_rmap(phys);
         crate::FRAME_ALLOCATOR.decref(phys);
         true
-    });
+    };
+    // SAFETY: the caller's reference (this function's contract)
+    unsafe { rmap_walk(phys, walk) };
     if phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.mapcount() == 0) {
         UnmapResult::Unmapped
     } else if unevictable {
@@ -210,10 +220,14 @@ pub fn check_references(
 
 /// Test and clear accessed bits across all PTEs mapping anonymous page `phys`
 /// (Linux `folio_referenced` for anon pages). Returns `(referenced_ptes, vm_locked)`.
-pub fn folio_referenced_anon(phys: u64) -> (usize, bool) {
+///
+/// # Safety
+/// The caller holds a reference on the page `phys` (reclaim: its
+/// isolation reference).
+pub unsafe fn folio_referenced_anon(phys: u64) -> (usize, bool) {
     let mut referenced = 0usize;
     let mut locked = false;
-    let walked = rmap_walk(phys, &mut |mm, avc, addr, t, pte| {
+    let walk: &mut RmapOne<'_> = &mut |mm, avc, addr, t, pte| {
         if avc.locked {
             locked = true;
             return false;
@@ -223,7 +237,9 @@ pub fn folio_referenced_anon(phys: u64) -> (usize, bool) {
             referenced += 1;
         }
         true
-    });
+    };
+    // SAFETY: the caller's reference (this function's contract)
+    let walked = unsafe { rmap_walk(phys, walk) };
     if !walked && !locked {
         // Chain lock was contended under PF_MEMALLOC: treat as referenced so
         // reclaim leaves it active rather than evicting blindly.
