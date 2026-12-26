@@ -661,7 +661,7 @@ hub6, where Linux moves the port (uart_change_port).
 
 ## TTY gaps
 
-**Location:** `tty/`, `hw/serial.rs`, `arch/aarch64/serial.rs`.
+**Location:** `tty/`, `arch/x86_64/serial.rs`, `arch/aarch64/serial.rs`.
 
 - **Hangup gaps:** no boot test unbinds the console UART (the test output
   goes there); carrier (DCD) loss hangup is implemented for 16550A and
@@ -2108,14 +2108,14 @@ layout (file splits and moves), C6 redesign.
   `fatal_signal_pending` in `signal/send.rs` (Linux sched/signal.h).
   Move both out.
 - **arch: single-arch device code is split between `hw/`, `dt/` and
-  `arch/`** (C5). The x86 8250 UART is `hw/serial.rs` (a module of
-  `arch/x86_64/` by `#[path]`), with private `asm!` port access, while
-  PL011 and vgacon sit under arch; ACPI is split between `hw/acpi/`
-  and `arch/x86_64/acpi.rs`, device tree
-  between a near-empty `dt/` and `arch/aarch64/dtb.rs`, each compiled
-  dead on the other arch under a whole-module `expect(dead_code)`. Put
-  each under its arch, splitting `arch/x86_64/` (past the spill size)
-  into `apic/` and `acpi/`; state the rule in `DESIGN.md`.
+  `arch/`** (C5). ACPI is split between `hw/acpi/` and
+  `arch/x86_64/acpi.rs`, device tree between a near-empty `dt/` and
+  `arch/aarch64/dtb.rs`, each compiled dead on the other arch under a
+  whole-module `expect(dead_code)`; the x86 8250 UART
+  (`arch/x86_64/serial.rs`) has `asm!` port access of its own beside
+  the arch's port I/O helpers. Put each under its arch, splitting
+  `arch/x86_64/` (past the spill size) into `apic/` and `acpi/`; state
+  the rule in `DESIGN.md`.
 - **hw: generic DMA, swiotlb and MMIO layers live in `hw/`** (C5).
   `hw/dma.rs`, `hw/swiotlb.rs` and `hw/mmio.rs` (`IoMem`, `IoRemap`) are
   generic infrastructure (Linux kernel/dma/, include/linux/io.h), where

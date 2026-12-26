@@ -35,7 +35,6 @@ pub mod ptrace;
 pub mod qspin;
 pub mod rtc;
 /// The PC's 8250/16550 UARTs: port I/O, so compiled on x86-64 only
-#[path = "../../hw/serial.rs"]
 pub mod serial;
 pub mod signal;
 pub mod smp;
