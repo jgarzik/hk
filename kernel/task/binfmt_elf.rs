@@ -17,6 +17,7 @@
 //! the user frames at exec, never as a whole-image copy.
 
 use crate::arch::uapi::{ELF_ARCH, R_RELATIVE};
+use crate::mm::{PAGE_SIZE, offset_in_page, page_align_down};
 use crate::util::elf::{
     DT_NULL, DT_RELA, DT_RELAENT, DT_RELASZ, EI_CLASS, EI_DATA, ELFCLASS64, ELFDATA2LSB, ELFMAG,
     ET_DYN, ET_EXEC, Elf64Dyn, Elf64Ehdr, Elf64Phdr, Elf64Rela, PF_R, PF_W, PF_X, PT_DYNAMIC,
@@ -57,9 +58,6 @@ const MAX_DYNAMIC: usize = 64 * 1024;
 
 /// RELA entries read at a time
 const RELA_CHUNK: usize = 170;
-
-/// Page size segments are mapped with
-const PAGE: u64 = 4096;
 
 /// Segment flags
 #[derive(Debug, Clone, Copy)]
@@ -103,11 +101,11 @@ impl ElfSegment {
     /// partial last page and the bss are loaded otherwise.
     pub fn file_pages(&self, base: u64, from: u64) -> Option<(u64, u64, u64)> {
         let start = self.vaddr.checked_add(base)?;
-        if start % PAGE != self.offset % PAGE {
+        if offset_in_page(start) != offset_in_page(self.offset) {
             return None;
         }
-        let lo = (start & !(PAGE - 1)).max(from);
-        let hi = start.checked_add(self.file_size as u64)? & !(PAGE - 1);
+        let lo = page_align_down(start).max(from);
+        let hi = page_align_down(start.checked_add(self.file_size as u64)?);
         if lo >= hi {
             return None;
         }
@@ -132,7 +130,7 @@ impl ElfSegment {
         file_len: usize,
     ) -> Option<(usize, usize, usize)> {
         let start = self.vaddr.checked_add(base)?;
-        if page.checked_add(PAGE)? <= start {
+        if page.checked_add(PAGE_SIZE)? <= start {
             return None;
         }
         let dst = start.saturating_sub(page);
@@ -144,7 +142,7 @@ impl ElfSegment {
         if src >= file_len {
             return None;
         }
-        let len = ((PAGE - dst) as usize)
+        let len = ((PAGE_SIZE - dst) as usize)
             .min(self.file_size - rel as usize)
             .min(file_len - src);
         Some((dst as usize, src, len))
@@ -248,7 +246,8 @@ fn load_segment(p: &Elf64Phdr) -> Result<ElfSegment, ElfError> {
     if p.p_vaddr.checked_add(p.p_memsz).is_none() || p.p_offset.checked_add(p.p_filesz).is_none() {
         return Err(ElfError::BadSegment);
     }
-    if p.p_filesz > p.p_memsz || (p.p_filesz > 0 && !(p.p_vaddr ^ p.p_offset).is_multiple_of(PAGE))
+    if p.p_filesz > p.p_memsz
+        || (p.p_filesz > 0 && !(p.p_vaddr ^ p.p_offset).is_multiple_of(PAGE_SIZE))
     {
         return Err(ElfError::BadSegment);
     }
@@ -331,7 +330,7 @@ impl ElfExecutable {
             .collect();
 
         let mut segments = Vec::new();
-        let (mut phdr, mut align) = (0u64, PAGE);
+        let (mut phdr, mut align) = (0u64, PAGE_SIZE);
         let mut interp_path = None;
         let mut dynamic = None;
         for p in &phdrs {
@@ -514,7 +513,7 @@ mod tests {
         assert_eq!(err(&f), Some(ElfError::NotExecutable)); // nothing to load
         let mut f = exe();
         set_phdr(&mut f, 0, PT_LOAD, [0, 0x400000, 0x2000, 0x2000, 3]);
-        assert_eq!(ElfExecutable::parse(&f[..]).unwrap().align, PAGE);
+        assert_eq!(ElfExecutable::parse(&f[..]).unwrap().align, PAGE_SIZE);
     }
 
     #[test]
@@ -584,7 +583,7 @@ mod tests {
         // Never more than a page, whatever the sizes
         let big = seg(0x400000, 0, usize::MAX, usize::MAX);
         let (d, _, n) = big.page_fill(0, 0x400000, usize::MAX).unwrap();
-        assert!(d + n <= PAGE as usize);
+        assert!(d + n <= PAGE_SIZE as usize);
         // Overflowing base or offset: nothing, no panic
         assert_eq!(s.page_fill(u64::MAX, 0x401000, 0x10000), None);
         let o = seg(0x400000, u64::MAX - 2, 0x10, 0x10);

@@ -1600,10 +1600,8 @@ layout (file splits and moves), C6 redesign.
   keyctl_read_key turns every lookup error into ENOKEY).
 
 ### C3 shared helpers
-- **mm: page size is redefined per file** (C3). The exec ELF loader
-  (`util/elf.rs`) keeps a private `PAGE`; use `mm::PAGE_SIZE` and the
-  `mm::page_align` helpers there. The `user/boot_tester` suites each
-  define `PAGE`; give `helpers` one.
+- **boot_tester: page size is redefined per suite** (C3). The
+  `user/boot_tester` suites each define `PAGE`; give `helpers` one.
 - **time: no irq_work; `scheduler_tick` polls other subsystems' flags**
   (C3). `scheduler_tick` (`task/sched/core.rs`) calls `kmsg::tick`,
   `console::tick` and `fbcon::tick`, which poll pending flags on every
