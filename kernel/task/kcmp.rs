@@ -32,7 +32,7 @@ pub const KCMP_SIGHAND: i32 = 4;
 pub const KCMP_IO: i32 = 5;
 /// Compare SysV semaphore undo lists
 pub const KCMP_SYSVSEM: i32 = 6;
-/// Compare epoll target fds (not implemented)
+/// Compare epoll target fds (EOPNOTSUPP: BUGS.md)
 pub const KCMP_EPOLL_TFD: i32 = 7;
 /// Number of comparison types
 pub const KCMP_TYPES: i32 = 8;
@@ -122,22 +122,10 @@ fn fd_key(t: &Task, idx: u64) -> Option<u64> {
     Some(crate::fs::FileRef::as_ptr(&f) as u64)
 }
 
-/// kcmp syscall implementation
-///
-/// Compare resources between two processes.
-///
-/// # Arguments
-/// * `pid1` - First process ID
-/// * `pid2` - Second process ID
-/// * `kcmp_type` - Type of comparison (KCMP_*)
-/// * `idx1` - First index (fd number for KCMP_FILE, unused otherwise)
-/// * `idx2` - Second index (fd number for KCMP_FILE, unused otherwise)
-///
-/// # Returns
-/// * 0 if resources are equal
-/// * 1 if first < second
-/// * 2 if first > second
-/// * Negative errno on error
+/// kcmp syscall: compare a resource (`kcmp_type`, KCMP_*) of processes
+/// `pid1` and `pid2`; `idx1` and `idx2` are their fd numbers for
+/// KCMP_FILE. Returns 0 if they share it, else 1 or 2 by an ordering of
+/// the two objects (first below second: 1).
 pub fn sys_kcmp(pid1: i32, pid2: i32, kcmp_type: i32, idx1: u64, idx2: u64) -> KernelResult<i64> {
     // pid_t: a negative one names no task (Linux find_task_by_vpid)
     if pid1 <= 0 || pid2 <= 0 {
@@ -158,7 +146,7 @@ pub fn sys_kcmp(pid1: i32, pid2: i32, kcmp_type: i32, idx1: u64, idx2: u64) -> K
         return Err(KernelError::InvalidArgument);
     }
 
-    // KCMP_EPOLL_TFD is not supported (requires complex epoll internals)
+    // KCMP_EPOLL_TFD is not supported (BUGS.md)
     if kcmp_type == KCMP_EPOLL_TFD {
         return Err(KernelError::OperationNotSupported);
     }

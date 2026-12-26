@@ -588,8 +588,8 @@ fn can_do_mlock() -> bool {
 /// With `ignore_errors` (MAP_POPULATE, mlockall: Linux mm_populate)
 /// the next VMA goes on, else that error is returned (mlock). A pending
 /// SIGKILL ends it with Interrupted (Linux __get_user_pages -EINTR).
-/// The mm lock is not held between faults (the kernel is preemptible:
-/// no cond_resched needed); a VMA changed meanwhile is looked up again.
+/// The mm lock is not held between faults; a VMA changed meanwhile is
+/// looked up again.
 fn populate_range(start: u64, len: u64, ignore_errors: bool) -> Result<(), KernelError> {
     let Some(mm) = crate::mm::current_mm() else {
         return Ok(());

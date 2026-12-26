@@ -20,13 +20,9 @@ pub fn sys_sched_yield() {
     super::sched::yield_now();
 }
 
-/// sys_exit - terminate the calling process
-///
-/// # Arguments
-/// * `status` - Exit code; the low 8 bits are reported to the parent
-///
-/// This function never returns. The task is marked as zombie and the
-/// scheduler switches to the next runnable task.
+/// sys_exit - terminate the calling thread; the low 8 bits of `status`
+/// are reported to the parent. Never returns: the task becomes a zombie
+/// and the scheduler switches away.
 pub fn sys_exit(status: i32) -> u64 {
     do_exit((status & 0xff) << 8)
 }
@@ -49,20 +45,15 @@ pub fn do_exit(wait_status: i32) -> ! {
 
 /// sys_clone - create a new thread or process
 ///
-/// # Arguments
-/// * `flags` - Clone flags (CLONE_VM, CLONE_THREAD, etc.)
-/// * `child_stack` - Stack pointer for child (required for CLONE_VM)
-/// * `parent_tidptr` - Where to store parent TID (if CLONE_PARENT_SETTID),
-///   or the child's pidfd (if CLONE_PIDFD)
-/// * `_child_tidptr` - Where to store child TID (if CLONE_CHILD_SETTID)
-/// * `_tls` - TLS pointer for child (if CLONE_SETTLS)
+/// `child_stack` is the child's stack pointer (0: the caller's own
+/// value). `parent_tidptr` takes the child's tid
+/// (CLONE_PARENT_SETTID) or its pidfd (CLONE_PIDFD). `arg3` and `arg4`
+/// are the child tid pointer (CLONE_CHILD_SETTID, CLONE_CHILD_CLEARTID)
+/// and the TLS value (CLONE_SETTLS), in the architecture's order
+/// (`CLONE_BACKWARDS`).
 ///
-/// The child gets a copy of the caller's user registers (its pt_regs).
-///
-/// # Returns
-/// * > 0: Child TID (to parent)
-/// * 0: Child returns 0 (handled via TrapFrame)
-/// * < 0: Error code
+/// The child gets a copy of the caller's user registers (its pt_regs)
+/// and returns 0; the caller gets the child's tid.
 pub fn sys_clone(
     flags: u64,
     child_stack: u64,
@@ -118,15 +109,8 @@ fn clone(config: super::fork::CloneConfig) -> KernelResult<i64> {
     Ok(super::fork::do_clone(config)? as i64)
 }
 
-/// sys_fork - create a new process (classic fork)
-///
-/// Creates a new process by duplicating the calling process.
-/// The child process has a copy of the parent's address space.
-///
-/// # Returns
-/// * > 0: Child PID (to parent)
-/// * 0: Child returns 0
-/// * < 0: Error code
+/// sys_fork - create a new process with a copy of the caller's address
+/// space. Returns the child's pid to the caller, 0 in the child.
 pub fn sys_fork() -> KernelResult<i64> {
     // fork() is clone() with no CLONE_* flags and child_stack = 0 (inherit parent stack)
     clone(super::fork::CloneConfig {
@@ -150,18 +134,14 @@ pub fn sys_fork() -> KernelResult<i64> {
 /// 1. The child shares the parent's address space (CLONE_VM)
 /// 2. The parent is suspended until the child calls exec() or _exit()
 ///
-/// This is an optimization for the common fork+exec pattern.
-///
 /// The user-space contract (not a Rust one):
 /// The child MUST NOT:
 /// - Return from the function containing vfork()
 /// - Modify any data except the vfork() return value
 /// - Call exit() (only _exit() is safe)
 ///
-/// # Returns
-/// * > 0: Child PID (to parent, after child exits/execs)
-/// * 0: Child returns 0
-/// * < 0: Error code
+/// Returns the child's pid to the caller once the child has exec'd or
+/// exited, 0 in the child.
 pub fn sys_vfork() -> KernelResult<i64> {
     use crate::task::clone_flags::{CLONE_VFORK, CLONE_VM};
 
@@ -182,21 +162,13 @@ pub fn sys_vfork() -> KernelResult<i64> {
     })
 }
 
-/// sys_wait4 - wait for child process state change
+/// sys_wait4 - wait for a child to change state
 ///
-/// # Arguments
-/// * `pid` - Which children to wait for:
-///   - pid > 0: wait for specific child
-///   - pid == -1: wait for any child
-///   - pid == 0: wait for any child in same process group
-/// * `wstatus` - Pointer to store status (can be null)
-/// * `options` - WNOHANG, etc.
-/// * `rusage` - The child's resource usage, if not NULL
-///
-/// # Returns
-/// * > 0: PID of terminated child
-/// * 0: WNOHANG and no child ready
-/// * -ECHILD: No matching children
+/// `pid` > 0 names one child, -1 any child, 0 any child of the caller's
+/// process group, < -1 any child of group `-pid`. The status goes to
+/// `wstatus` and the child's resource usage to `rusage`, each if not
+/// NULL. Returns the child's pid, or 0 with WNOHANG when none is ready;
+/// ECHILD if no child matches.
 pub fn sys_wait4(
     pid: i32,
     wstatus: UserPtr<i32>,
@@ -379,23 +351,15 @@ fn chld_info(code: i32, pid: i32, status: i32) -> crate::signal::SigInfo {
     crate::signal::SigInfo::new(crate::signal::SIGCHLD, code, fields)
 }
 
-/// sys_waitid - wait for child process state change (extended interface)
+/// sys_waitid - wait for a child to change state, reported as a
+/// siginfo
 ///
-/// # Arguments
-/// * `idtype` - Type of ID:
-///   - P_PID (1): wait for specific child
-///   - P_PGID (2): wait for any child in process group
-///   - P_ALL (0): wait for any child
-/// * `id` - The ID value (PID or PGID depending on idtype)
-/// * `infop` - Pointer to siginfo_t structure to fill
-/// * `options` - WEXITED, WSTOPPED, WCONTINUED, WNOHANG, WNOWAIT
-/// * `rusage` - Optional `struct rusage *` filled with the child's usage
-///   (Linux kernel/exit.c: waitid takes 5 args)
-///
-/// # Returns
-/// * 0: Success (or WNOHANG with no child ready)
-/// * -ECHILD: No matching children
-/// * -EINVAL: Invalid arguments
+/// `idtype` and `id` name the children: P_PID one child, P_PGID a
+/// process group's (0: the caller's), P_ALL any, P_PIDFD the process of
+/// pidfd `id`. `options` are WEXITED, WSTOPPED, WCONTINUED, WNOHANG and
+/// WNOWAIT. `infop` and `rusage` (Linux kernel/exit.c: waitid takes 5
+/// arguments) are filled if not NULL. Returns 0, also with WNOHANG when
+/// no child is ready; ECHILD if no child matches.
 pub fn sys_waitid(
     idtype: i32,
     id: u64,
@@ -605,7 +569,7 @@ pub struct CloneArgs {
     pub set_tid: u64,
     /// Size of set_tid array
     pub set_tid_size: u64,
-    /// Cgroup file descriptor (CLONE_INTO_CGROUP, not implemented)
+    /// The cgroup's directory fd (CLONE_INTO_CGROUP)
     pub cgroup: u64,
 }
 
@@ -634,19 +598,9 @@ const CLONE_INTO_CGROUP: u64 = 0x200000000;
 /// Signal mask for exit signal
 const CSIGNAL: u64 = 0x000000ff;
 
-/// sys_clone3 - create a new process with extended arguments
-///
-/// This is the modern, extensible syscall for process/thread creation.
-/// It takes a struct clone_args that is versioned by size.
-///
-/// # Arguments
-/// * `uargs` - User pointer to struct clone_args
-/// * `size` - Size of the clone_args structure
-///
-/// # Returns
-/// * > 0: Child PID/TID (to parent)
-/// * 0: Child returns 0
-/// * < 0: Error code
+/// sys_clone3 - create a new process or thread from a `struct
+/// clone_args` of `size` bytes (versioned by its size). Returns the
+/// child's pid or tid to the caller, 0 in the child.
 pub fn sys_clone3(uargs: UserPtr<CloneArgs>, size: u64) -> KernelResult<i64> {
     use super::fork::CloneConfig;
 

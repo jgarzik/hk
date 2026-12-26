@@ -337,14 +337,9 @@ pub fn has_tracees(tracer_pid: Pid, target_pid: i64) -> bool {
         .any(|t| tracee_of(&t, tracer_pid) && wait_match(&t, target_pid, pgid))
 }
 
-/// Check if a process has any children matching the criteria
-///
-/// # Arguments
-/// * `parent_pid` - PID of the parent process
-/// * `target_pid` - Which children to check for:
-///   - > 0: check for specific child PID
-///   - -1: check for any child
-///   - 0: check for any child in same process group
+/// `parent_pid` has a child that `target_pid` names, as wait4 reads it
+/// (> 0 that child, -1 any, 0 any in the caller's process group) and
+/// that `wflags` lets it wait for
 pub fn has_children(parent_pid: Pid, target_pid: i64, wflags: i32) -> bool {
     let table = TASKLIST.read();
     let pgid = current_pgid();

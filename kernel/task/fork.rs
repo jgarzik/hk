@@ -1258,12 +1258,8 @@ pub fn spawn_init_user(config: InitUserConfig) -> KernelResult<TaskRef> {
 /// Create a new thread/process via clone() (Linux kernel_clone): the
 /// child made by [`copy_process`], its number stored for
 /// CLONE_PARENT_SETTID, then woken; with CLONE_VFORK the caller waits
-/// until the child execs or exits
-///
-/// # Returns
-/// * Ok(child's pid as the caller numbers it) on success (the child
-///   returns 0 when scheduled)
-/// * Err(e) on failure
+/// until the child execs or exits. Returns the child's pid as the
+/// caller numbers it (the child returns 0 when scheduled).
 pub fn do_clone(config: CloneConfig) -> KernelResult<Tid> {
     use crate::task::clone_flags::*;
     use crate::task::ptrace::{self, PTRACE_EVENT_CLONE, PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK};
@@ -1683,7 +1679,7 @@ mod tests {
         );
     }
 
-    /// Finding #1: A non-thread fork whose parent had `no_new_privs == false`
+    /// A non-thread fork whose parent had `no_new_privs == false`
     /// during `alloc_task_struct` and then received a TSYNC seccomp filter
     /// (`no_new_privs = true`, `seccomp_mode = FILTER`, filter installed under
     /// `siglock`) before `fork_signal` MUST propagate `no_new_privs = true`

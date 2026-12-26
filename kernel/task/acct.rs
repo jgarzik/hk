@@ -343,9 +343,11 @@ fn write_record(file: &File, ns: &PidNamespace, t: &Task, task_info: &TaskInfo, 
         ac_etime: encode_float(nsec_to_ahz(task_info.elapsed_ns)),
         ac_utime: encode_comp_t(nsec_to_ahz(task_info.utime_ns)),
         ac_stime: encode_comp_t(nsec_to_ahz(task_info.stime_ns)),
-        ac_mem: 0, // TODO: Track memory usage
-        ac_io: 0,  // TODO: Track I/O
-        ac_rw: 0,  // TODO: Track block I/O
+        // ac_mem is not collected (BUGS.md); Linux never fills ac_io
+        // and ac_rw either
+        ac_mem: 0,
+        ac_io: 0,
+        ac_rw: 0,
         ac_minflt: encode_comp_t(task_info.minflt),
         ac_majflt: encode_comp_t(task_info.majflt),
         ac_swaps: 0, // Swaps not tracked
@@ -430,7 +432,8 @@ fn get_task_info(t: &Task) -> TaskInfo {
         gid,
         tgid: pid_of(t.pid),
         parent: pid_of(table.view(t).map_or(0, |v| v.ppid())),
-        tty: 0, // TODO: Get controlling terminal
+        // The controlling terminal is not looked up (BUGS.md)
+        tty: 0,
         start_time,
         elapsed_ns,
         utime_ns: t.utime.load(core::sync::atomic::Ordering::Relaxed),

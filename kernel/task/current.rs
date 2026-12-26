@@ -370,9 +370,9 @@ pub fn current_sid_vnr() -> u32 {
         .map_or(0, |p| p.nr_ns(me.task.pid_ns()))
 }
 
-/// Get the current task's FsStruct (filesystem context)
-///
-/// Returns None if there is no current task or no filesystem context.
+/// The current task's FsStruct (root and working directory): a kernel
+/// thread's is the shared `KTHREAD_FS`. None in the boot and idle
+/// context (tid 0), and for a kernel thread before `kthread_fs_init`.
 pub fn current_fs() -> Option<alloc::sync::Arc<crate::fs::FsStruct>> {
     let me = current();
     if me.tid() == 0 {
@@ -381,9 +381,8 @@ pub fn current_fs() -> Option<alloc::sync::Arc<crate::fs::FsStruct>> {
     me.fs().or_else(|| crate::fs::fsstruct::kthread_fs(&me))
 }
 
-/// Get the current task's current working directory
-///
-/// Returns None if there is no current task or no filesystem context.
+/// The current task's working directory; None where [`current_fs`]
+/// is
 pub fn current_cwd() -> Option<crate::fs::Path> {
     current_fs().map(|fs| fs.get_pwd())
 }

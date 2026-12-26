@@ -1,12 +1,8 @@
-//! Scheduler and priority syscalls
-//!
-//! This module contains syscalls for scheduling and priority management:
-//! - nice, getpriority, setpriority
-//! - sched_getscheduler, sched_setscheduler
-//! - sched_getparam, sched_setparam
-//! - sched_getaffinity, sched_setaffinity
-//! - sched_rr_get_interval
-//! - getcpu
+//! Scheduler and priority syscalls: getpriority, setpriority,
+//! sched_getscheduler, sched_setscheduler, sched_getparam,
+//! sched_setparam, sched_getaffinity, sched_setaffinity,
+//! sched_get_priority_max, sched_get_priority_min,
+//! sched_rr_get_interval and getcpu
 
 use super::core::SchedAttr;
 use crate::task::current::{current_euid, current_pgid, current_pid_ns, current_tid, current_uid};
@@ -16,29 +12,17 @@ use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
-/// sys_getcpu - get CPU and NUMA node for calling thread
-///
-/// Returns the CPU number and NUMA node that the calling thread is running on.
-///
-/// # Arguments
-/// * `cpu` - Current CPU number (from per-CPU data)
-/// * `cpup` - Optional user pointer to store CPU number (can be 0/NULL)
-/// * `nodep` - Optional user pointer to store NUMA node (can be 0/NULL)
-///
-/// EFAULT if a copy to user space fails.
-///
-/// # Locking
-/// None required - reads per-CPU data which is stable during syscall execution.
-/// This matches Linux's implementation which uses raw_smp_processor_id().
+/// sys_getcpu - the CPU the calling thread runs on and that CPU's NUMA
+/// node, each stored if its pointer is not NULL (EFAULT if a store
+/// fails). No lock: the CPU number is this CPU's own, as Linux reads
+/// raw_smp_processor_id().
 pub fn sys_getcpu(cpup: UserPtr<u32>, nodep: UserPtr<u32>) -> KernelResult<()> {
     use crate::uaccess::put_user;
     let cpu = crate::cpu::this_id();
 
-    // Write CPU number if pointer provided
     if !cpup.is_null() {
         put_user::<u32>(cpup.addr(), cpu)?;
     }
-    // Write NUMA node if pointer provided, lock-free from per-CPU node table.
     if !nodep.is_null() {
         let node = crate::mm::alloc::numa::cpu_node(cpu);
         put_user::<u32>(nodep.addr(), node)?;
@@ -170,23 +154,11 @@ pub fn sys_setpriority(which: i32, who: i32, niceval: i32) -> KernelResult<()> {
     ret
 }
 
-/// sys_sched_getscheduler - get scheduling policy
-///
-/// Returns the scheduling policy of the process specified by pid.
-/// If pid is 0, returns the policy of the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-///
-/// # Returns
-/// * Scheduling policy (SCHED_NORMAL, SCHED_FIFO, SCHED_RR, etc.) on success
-/// * Negative errno on error
-///
-/// # Locking
-/// Acquires TASKLIST lock briefly to read policy.
+/// sys_sched_getscheduler - the scheduling policy (SCHED_*) of the
+/// thread `pid` names (0: the caller). EINVAL for a negative pid, ESRCH
+/// for none.
 pub fn sys_sched_getscheduler(pid: i32) -> KernelResult<i64> {
     let pid = i64::from(pid);
-    // pid < 0 is invalid
     if pid < 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -317,22 +289,10 @@ pub fn sys_sched_setparam(pid: i32, param_ptr: UserPtr<SchedParam>) -> KernelRes
     do_setscheduler(pid, None, param_ptr)
 }
 
-/// sys_sched_getaffinity - get CPU affinity mask
-///
-/// Returns the CPU affinity mask of the process specified by pid.
-/// If pid is 0, returns the mask of the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-/// * `cpusetsize` - Size of the user buffer in bytes
-/// * `mask_ptr` - Pointer to user buffer for the CPU mask
-///
-/// # Returns
-/// * Number of bytes written on success (minimum of cpusetsize and sizeof(cpu_set_t))
-/// * Negative errno on error
-///
-/// # Locking
-/// Acquires TASKLIST lock briefly to read affinity mask.
+/// sys_sched_getaffinity - the CPUs the thread `pid` names (0: the
+/// caller) may run on that are up, copied to `mask_ptr`. Returns the
+/// bytes written: the smaller of `cpusetsize` and the kernel's mask
+/// size.
 pub fn sys_sched_getaffinity(
     pid: i32,
     cpusetsize: u32,
@@ -377,26 +337,9 @@ fn cpumask_size() -> usize {
     (crate::cpu::nr_cpu_ids() as usize).div_ceil(64) * 8
 }
 
-/// sys_sched_setaffinity - set CPU affinity mask
-///
-/// Sets the CPU affinity mask for the process specified by pid.
-/// If pid is 0, sets for the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-/// * `cpusetsize` - Size of the user buffer in bytes
-/// * `mask_ptr` - Pointer to user buffer containing the CPU mask
-///
-/// # Returns
-/// * 0 on success
-/// * Negative errno on error
-///
-/// # Permission Model
-/// - Can always set own affinity
-/// - Setting another process's affinity requires CAP_SYS_NICE (or root)
-///
-/// # Locking
-/// Acquires TASKLIST lock to modify affinity mask.
+/// sys_sched_setaffinity - set the CPUs the thread `pid` names (0: the
+/// caller) may run on. The caller's own tasks, or any with
+/// CAP_SYS_NICE (EPERM).
 pub fn sys_sched_setaffinity(pid: i32, cpusetsize: u32, mask_ptr: UserPtr<u8>) -> KernelResult<()> {
     use crate::uaccess::copy_from_user;
     let pid = i64::from(pid);
@@ -434,7 +377,6 @@ pub fn sys_sched_setaffinity(pid: i32, cpusetsize: u32, mask_ptr: UserPtr<u8>) -
         return Err(KernelError::NotPermitted);
     }
 
-    // Set the CPU affinity mask
     super::core::set_task_cpus_allowed(&t, mask)
 }
 

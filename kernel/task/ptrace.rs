@@ -530,13 +530,9 @@ fn ptrace_wake(task: &Task, sig: Option<Signal>) {
 
 // PTRACE_CONT / PTRACE_SYSCALL / PTRACE_SINGLESTEP implementation
 
-/// Resume execution of a traced process.
-///
-/// # Arguments
-/// * `target_pid` - PID of the tracee
-/// * `request` - PTRACE_CONT, PTRACE_SYSCALL, or PTRACE_SINGLESTEP
-/// * `signal` - Signal to inject (0 for none; EIO past NSIG, the whole
-///   word: Linux ptrace_resume)
+/// Resume the stopped tracee `target_pid` for PTRACE_CONT,
+/// PTRACE_SYSCALL or PTRACE_SINGLESTEP (`request`), delivering `signal`
+/// (0 for none; EIO past NSIG, the whole word: Linux ptrace_resume)
 fn ptrace_resume(target_pid: Pid, request: i64, signal: u64) -> KernelResult<i64> {
     let task = tracee(target_pid)?;
 
@@ -1282,16 +1278,8 @@ fn detach_live(me: &crate::task::Task) -> bool {
 
 // Main ptrace syscall dispatcher
 
-/// Main ptrace syscall entry point.
-///
-/// # Arguments
-/// * `request` - Ptrace operation to perform
-/// * `pid` - Target process ID (or 0 for TRACEME)
-/// * `addr` - Address argument (operation-specific)
-/// * `data` - Data argument (operation-specific)
-///
-/// # Returns
-/// 0 on success, or negative error code.
+/// Main ptrace syscall entry point: `request` on tracee `pid` (unused
+/// by PTRACE_TRACEME); `addr` and `data` mean what the request says.
 /// For PEEKDATA/PEEKTEXT, the word goes to `data` (the raw syscall ABI).
 pub fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> KernelResult<i64> {
     let pid = i64::from(pid);
@@ -1333,7 +1321,7 @@ pub fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> KernelResult<
             super::ptrace_regs::regset(&t, request == PTRACE_SETREGSET, addr, data)
         }
 
-        // Not yet implemented
+        // Not supported (BUGS.md, ptrace request gaps)
         PTRACE_PEEKUSER | PTRACE_POKEUSER | PTRACE_GETFPREGS | PTRACE_SETFPREGS => {
             Err(KernelError::InvalidArgument)
         }

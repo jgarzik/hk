@@ -159,7 +159,6 @@ pub type Tid = u64;
 /// is cleared
 pub fn nproc_exec_check() -> KernelResult<()> {
     let me = current::current();
-    // rlimit() takes TASKLIST: decide before locking it
     let over = with_current_cred(|c| nproc_overlimit(&c.ucounts));
     let table = tasklist::TASKLIST.read();
     let Some(t) = table.view(&me) else {
@@ -546,7 +545,7 @@ pub mod tif {
 /// A task (thread or process; Linux task_struct), shared as
 /// [`TaskRef`]: the task table, run queues and lookups hold references
 ///
-/// Seven kinds of fields:
+/// The kinds of fields:
 /// - fixed at creation: `tid`, `pid`, `pid_ns`, `kind`, `kstack_top`;
 /// - hot counters, flags, and lock-free task settings: atomics written
 ///   by the task itself (or its creator before it first runs, or sibling
@@ -2258,14 +2257,6 @@ pub(super) fn flag_nproc_exceeded(new: &Cred) {
         }
     }
 }
-
-// Per-task Thread-Local Storage (TLS) pointer
-//
-// `Task.tls` (Linux thread.fsbase / thread.uw.tp_value): written by the
-// task itself (arch_prctl, the switch-out save) or its creator, read at
-// switch-in.
-
-// Cgroup file descriptor lookup (for CLONE_INTO_CGROUP)
 
 /// The cgroup the caller's CLONE_INTO_CGROUP fd names (Linux
 /// cgroup_get_from_file): EBADF for no file or a file that is not a

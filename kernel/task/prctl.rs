@@ -160,8 +160,7 @@ fn prctl_tsc(
     if mode != PR_TSC_ENABLE && mode != PR_TSC_SIGSEGV {
         return Err(KernelError::InvalidArgument);
     }
-    // Stored only; CR4.TSD switching on context switch is not yet implemented
-    // (see BUGS.md).
+    // Stored only: CR4.TSD is not switched (BUGS.md)
     me.with_private_mut(|p| p.tsc_mode = mode as u8);
     Ok(0)
 }
@@ -314,31 +313,13 @@ fn read_comm(addr: u64) -> KernelResult<[u8; 16]> {
 
 // personality syscall - Process execution domain
 
-/// sys_personality - set process execution domain
-///
-/// The personality syscall controls various execution behaviors like
-/// how the kernel reports certain system information. Used primarily
-/// for running programs compiled for different ABIs.
-///
-/// # Arguments
-/// * `personality` - New personality value, or 0xFFFFFFFF to query current
-///
-/// # Returns
-/// * Previous personality value on success
-///
-/// # Linux ABI
-/// If personality is 0xFFFFFFFF, returns current personality without changing it.
-/// Otherwise, sets new personality and returns old value.
+/// sys_personality - set the process execution domain; returns the
+/// previous value. 0xFFFFFFFF only queries it.
 pub fn sys_personality(personality: u32) -> i64 {
-    // Get current personality
     let old = super::current::get_current_personality();
-
-    // If querying only, return current value
     if personality == 0xFFFFFFFF {
         return i64::from(old);
     }
-
-    // Set new personality
     super::current::set_current_personality(personality);
 
     i64::from(old)

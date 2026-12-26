@@ -290,7 +290,7 @@ mod tests {
         .expect("Task::alloc")
     }
 
-    /// Finding #8: `setuid(-1)` and `setgid(-1)` must return `EINVAL` even for
+    /// `setuid(-1)` and `setgid(-1)` must return `EINVAL` even for
     /// a privileged (root) caller, while `setre*`/`setres*`/`setfs*` keep
     /// `-1` as their "leave unchanged / query" sentinel.
     #[test]

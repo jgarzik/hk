@@ -151,18 +151,16 @@ pub fn init_rlimits() -> [RLimit; RLIM_NLIMITS] {
 
 // Task Accessor Functions
 
-/// Task `t`'s resource limit
-///
-/// Returns the RLimit for the specified resource, or None if the task
-/// is reaped or the resource doesn't exist.
+/// Task `t`'s limit for `resource`: None for a kernel thread (it has
+/// no signal struct) or an unknown resource
 pub fn get_task_rlimit(t: &Task, resource: u32) -> Option<RLimit> {
     let signal = get_task_signal_struct(t)?;
     signal.get_rlimit(resource)
 }
 
 /// Set task `t`'s resource limit (`SignalStruct::set_rlimit`: EINVAL,
-/// EPERM for an unprivileged raise of the hard limit; ESRCH once it is
-/// reaped); the limit it replaced, read in the same hold as the store
+/// EPERM for an unprivileged raise of the hard limit; ESRCH for a
+/// kernel thread); the limit it replaced, read in the same hold as the store
 pub fn set_task_rlimit(t: &Task, resource: u32, new: RLimit) -> KernelResult<RLimit> {
     let signal = get_task_signal_struct(t).ok_or(KernelError::NoProcess)?;
     let old = signal.set_rlimit(resource, new)?;
@@ -173,9 +171,8 @@ pub fn set_task_rlimit(t: &Task, resource: u32, new: RLimit) -> KernelResult<RLi
     Ok(old)
 }
 
-/// Convenience function: get soft limit for current task
-///
-/// Returns RLIM_INFINITY if the task or resource doesn't exist.
+/// The current task's soft limit for `resource`: RLIM_INFINITY for a
+/// kernel thread or an unknown resource
 pub fn rlimit(resource: u32) -> u64 {
     get_task_rlimit(&current(), resource)
         .map(|r| r.rlim_cur)

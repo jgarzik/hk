@@ -387,6 +387,19 @@ without it).
 `ru_nivcsw` are 0. The tasks count faults already; what is missing is the
 sum over a process's ended threads and its reaped children (Linux
 signal->min_flt, signal->cmin_flt, ..).
+## Process accounting, kcmp and capget gaps
+
+- **acct(2) records** (`task/acct.rs`, `write_record`, `get_task_info`):
+  `ac_mem` and `ac_tty` are 0. Linux fill_ac writes the process's
+  virtual size (acct_collect) and its controlling terminal's device
+  number.
+- **kcmp(KCMP_EPOLL_TFD)** (`task/kcmp.rs`, `sys_kcmp`) is EOPNOTSUPP;
+  Linux kcmp_epoll_target compares the file an epoll instance watches
+  for a descriptor with a file of the other task.
+- **capget of another process** (`task/cred.rs`, `sys_capget`) is ESRCH
+  for any pid but the caller's; Linux cap_get_target_pid reads the
+  named task's capabilities under RCU.
+
 
 ## AF_PACKET gaps
 
@@ -658,6 +671,9 @@ hub6, where Linux moves the port (uart_change_port).
 **Location:** `task/futex.rs`
 
 - **FUTEX_WAKE_OP and PI futexes** are missing.
+- **get_robust_list of another task** is ESRCH (`sys_get_robust_list`;
+  Linux: any thread's list head, with PTRACE_MODE_READ_REALCREDS
+  access to it).
 - **FUTEX2_MPOL:** MPOL_BIND and MPOL_PREFERRED_MANY policies name no
   node (Linux: their home_node; hk has no set_mempolicy_home_node).
 - **FUTEX2_NUMA:** each call takes the global `NUMA_TOPOLOGY` lock for
@@ -1306,6 +1322,12 @@ layout (file splits and moves), C6 redesign.
   empty. Linux detaches the old VMAs and puts them back when the new
   mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
   the new VMA with `insert_prepare` before the unmap.
+- **mm: populate has no scheduling point** (C1). `populate_pages`
+  (`mm/vma/syscall.rs`; mlock, mlockall, MAP_POPULATE) faults a whole
+  VMA in page by page and only stops for a pending SIGKILL. The kernel
+  is not preemptive, so a large range keeps the CPU until it is done.
+  Linux `__get_user_pages` calls cond_resched for every page. Add a
+  scheduling point per page, or per batch of pages.
 - **arch: PIT IRQ 0 is unmasked with no consumer** (C1).
   `arch/x86_64/mod.rs` (`early_init`) programs PIT channel 0 as a 100 Hz
   rate generator (`pit::init`) and unmasks IRQ 0 at the PIC; the arm for
@@ -1351,13 +1373,6 @@ layout (file splits and moves), C6 redesign.
   word) and the `AS_*` flags of `AddressSpace` (`mm/cache/filemap.rs`;
   set by ramfs, tested by `/proc/<pid>/smaps`), where STYLE asks for
   bitflags. Convert; make the `Gfp` field private.
-- **task: stale and wrong comments** (C2). `task/mod.rs`; review-finding
-  references in `task/fork.rs` and `task/id.rs`; `CloneArgs::cgroup`
-  (says not implemented); `try_schedule`; `task/sched/schedsys.rs`;
-  `nproc_exec_check` (claims `rlimit()` takes TASKLIST);
-  `get_task_rlimit` (`None` means kernel thread, not reaped);
-  `current_fs`, `current_cwd`, `write_child_tid_if_needed`;
-  `task/acct.rs`, `task/rusage.rs`. Rewrite to current behaviour.
 - **arch: arm64 PL011 base is hard-coded** (C2).
   `arch/aarch64/serial.rs`: `PL011_PHYS` is QEMU virt's address, used
   for the boot console and to recognize the port in TIOCSSERIAL,

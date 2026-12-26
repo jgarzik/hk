@@ -1524,15 +1524,9 @@ fn install_exec_vmas(
     Ok(())
 }
 
-/// sys_execve - execute a program
-///
-/// # Arguments
-/// * `pathname` - Path to the executable
-/// * `argv` - Pointer to null-terminated array of argument strings
-/// * `envp` - Pointer to null-terminated array of environment strings
-///
-/// # Returns
-/// On success, does not return (new program is executing).
+/// sys_execve - execute the program at `pathname` with the
+/// NULL-terminated argument and environment arrays `argv` and `envp`.
+/// Does not return on success: the new program runs.
 pub fn sys_execve(
     pathname: UserPtr<u8>,
     argv: UserPtr<u64>,
@@ -1551,10 +1545,8 @@ pub fn sys_execve(
 /// directory); an empty one with AT_EMPTY_PATH executes dirfd's own file
 /// (fexecve); AT_SYMLINK_NOFOLLOW makes a final symlink ELOOP. Other
 /// flags are EINVAL. The program's name (AT_EXECFN, comm) is the path,
-/// or "/dev/fd/N" / "/dev/fd/N/path" when it came through dirfd.
-///
-/// # Returns
-/// On success, does not return (new program is executing).
+/// or "/dev/fd/N" / "/dev/fd/N/path" when it came through dirfd. Does
+/// not return on success: the new program runs.
 pub fn sys_execveat(
     dirfd: i32,
     pathname: UserPtr<u8>,
@@ -1843,12 +1835,9 @@ pub fn take_leadership(caller: &Task) -> Vec<TaskRef> {
 /// nothing else uses it -- a vfork parent or other CLONE_VM threads keep
 /// it alive. The function never returns.
 ///
-/// # Arguments
-/// * `mm` - The new address space (its top-level table is loaded)
-/// * `entry_point` - The entry point address in the new program
-/// * `user_sp` - The initial user stack pointer
-/// * `syscall_nr` - The exec syscall's number, kept in the new frame
-///   (Linux start_thread), u64::MAX for an exec from the kernel
+/// `mm`'s top-level table is loaded here. `syscall_nr` is the exec
+/// syscall's number, kept in the new frame (Linux start_thread),
+/// u64::MAX for an exec from the kernel.
 pub fn exec_replace_image(
     mm: crate::mm::MmRef,
     entry_point: u64,

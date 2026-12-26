@@ -1695,9 +1695,9 @@ pub fn finish_context_switch() {
 /// Write the child TID for CLONE_CHILD_SETTID (from the fork child's
 /// first return: clone_child_entry / ret_from_fork)
 ///
-/// This is called in the child's context after its page table is loaded,
-/// specifically for fork (non-CLONE_VM) where we couldn't write at clone time.
-/// For threads (CLONE_VM), the TID was already written in do_clone().
+/// The child of a clone without CLONE_VM writes it itself, in its own
+/// address space, which the parent cannot reach (Linux schedule_tail).
+/// With CLONE_VM the parent wrote it (`install_clone_tid_ptrs`).
 #[unsafe(no_mangle)]
 pub extern "C" fn write_child_tid_if_needed() {
     let me = current();
@@ -1945,16 +1945,10 @@ pub fn rr_interval(t: &Task) -> u64 {
     ticks * TICK_NS
 }
 
-/// Set task `t`'s CPU affinity mask
+/// Set task `t`'s CPU affinity mask (bit N: CPU N is allowed). ESRCH
+/// once it is reaped; EINVAL for a mask with no usable CPU or a bound
+/// kernel thread.
 ///
-/// # Arguments
-/// * `t` - Target task
-/// * `mask` - New CPU affinity mask (bit N = CPU N is allowed)
-///
-/// # Errors
-/// ESRCH: task reaped; EINVAL: empty mask (no CPUs allowed)
-///
-/// # Locking
 /// See [`set_cpus_allowed_ptr`]: a task on a CPU it may no longer use
 /// is moved before this returns.
 pub fn set_task_cpus_allowed(t: &Task, mask: crate::util::cpumask::CpuSet) -> KernelResult<()> {
@@ -2026,10 +2020,10 @@ fn change_class(p: &Task, f: impl FnOnce(&entity::SchedEntity)) {
     }
 }
 
-/// Try to schedule a task on the current CPU
-///
-/// With a current task this is `yield_now()`. Without one (an AP still on
-/// its boot stack) it switches into the scheduler for good.
+/// An AP's way into the scheduler, called from its boot idle loop:
+/// nothing until the BSP gave this CPU a scheduler
+/// (`init_ap_schedulers`), then a switch off the boot stack (tid 0) to
+/// the first task, for good. Called by a task it is `yield_now()`.
 pub fn try_schedule() {
     let Some(sched) = this_sched() else { return };
     if current().tid() != 0 {
@@ -2049,8 +2043,8 @@ pub fn try_schedule() {
     // Under the rq lock (Linux rq->nr_switches++)
     crate::sync::Sole::sole_add(&sched.nr_switches, 1);
     // Held across the switch like any other: the task switched to
-    // releases it (finish_context_switch or its own guard). Dropping it
-    // here left the per-CPU preempt count at -1 after that release.
+    // releases it (finish_context_switch or its own guard), so this
+    // guard must not (the preempt count would be dropped twice)
     core::mem::forget(rq); // context_switch_first never returns
     // SAFETY: interrupts are off (rq lock held across the switch), `next`
     // is a runnable task owned by this run queue with a valid context and

@@ -818,7 +818,7 @@ pub fn sys_capget(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) ->
         return Err(KernelError::InvalidArgument);
     }
     if pid != 0 && pid != current_pid {
-        // Querying another process's capabilities is not yet implemented
+        // Only the caller's own capabilities can be read (BUGS.md)
         return Err(KernelError::NoProcess);
     }
 

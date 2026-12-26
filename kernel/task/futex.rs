@@ -472,22 +472,11 @@ fn object_key(vma: &crate::mm::vma::Vma, uaddr: u64) -> Option<FutexKey> {
 
 /// Wait on a futex
 ///
-/// Blocks the current task until woken or the timeout expires.
-/// Returns immediately with -EAGAIN if the value at uaddr doesn't match expected.
-/// A waiter requeued to another futex keeps sleeping there.
-///
-/// # Arguments
-/// * `uaddr` - User address of the futex (must be 4-byte aligned)
-/// * `expected` - Expected value at uaddr
-/// * `timeout_ns` - Optional timeout in nanoseconds
-/// * `bitset` - Bitset for selective wake (must be non-zero)
-/// * `is_private` - True if FUTEX_PRIVATE_FLAG is set
-///
-/// # Returns
-/// * 0 on successful wake
-/// * -EAGAIN if value at uaddr != expected
-/// * ETIMEDOUT if timeout expired
-/// * -EINVAL if bitset is 0 or address is invalid
+/// Blocks the current task until woken or until `deadline_ns` (on
+/// CLOCK_REALTIME if `realtime`, else CLOCK_MONOTONIC) passes:
+/// ETIMEDOUT. EAGAIN at once if the word at `uaddr` (4-byte aligned) is
+/// not `expected`; EINVAL for a zero `bitset` or a bad address. A waiter
+/// requeued to another futex keeps sleeping there.
 pub fn futex_wait(
     uaddr: u64,
     expected: u32,
@@ -563,18 +552,9 @@ fn queue_if(
     r
 }
 
-/// Wake waiters on a futex
-///
-/// Wakes up to num_wake tasks waiting on the futex at uaddr.
-///
-/// # Arguments
-/// * `uaddr` - User address of the futex
-/// * `num_wake` - Maximum number of waiters to wake
-/// * `bitset` - Bitset for selective wake (must be non-zero)
-/// * `is_private` - True if FUTEX_PRIVATE_FLAG is set
-///
-/// # Returns
-/// Number of waiters woken (non-negative), or -EINVAL if bitset is 0
+/// Wake up to `num_wake` tasks waiting on the futex at `uaddr` whose
+/// bitset shares a bit with `bitset` (zero: EINVAL). Returns how many
+/// were woken.
 pub fn futex_wake(uaddr: u64, num_wake: i32, bitset: u32, is_private: bool) -> KernelResult<i32> {
     if num_wake <= 0 {
         return Ok(0);
@@ -622,17 +602,8 @@ pub fn futex_wake(uaddr: u64, num_wake: i32, bitset: u32, is_private: bool) -> K
 ///
 /// Wakes up to nr_wake waiters on uaddr, then moves up to nr_requeue
 /// waiters from uaddr to uaddr2 (they keep sleeping, now on uaddr2).
-///
-/// # Arguments
-/// * `uaddr` - Source futex address
-/// * `uaddr2` - Destination futex address
-/// * `nr_wake` - Number of waiters to wake
-/// * `nr_requeue` - Number of waiters to requeue
-/// * `cmpval` - Optional comparison value (for CMP_REQUEUE)
-/// * `is_private` - True if FUTEX_PRIVATE_FLAG is set
-///
-/// # Returns
-/// Total number of waiters woken + requeued, or negative error
+/// With `cmpval` (FUTEX_CMP_REQUEUE) the word at uaddr must hold it.
+/// Returns the number woken plus the number requeued.
 pub fn futex_requeue(
     uaddr: u64,
     uaddr2: u64,
@@ -764,14 +735,8 @@ impl Requeue {
 
 // Robust Futex Syscalls
 
-/// Set the robust list head for the current task
-///
-/// # Arguments
-/// * `head` - User address of robust_list_head structure
-/// * `len` - Size of the structure (must match expected size)
-///
-/// # Returns
-/// 0 on success, -EINVAL if len doesn't match
+/// Set the robust list head for the current task; EINVAL unless `len`
+/// is the size of struct robust_list_head
 pub fn sys_set_robust_list(head: UserPtr<RobustListHead>, len: u64) -> KernelResult<()> {
     if len as usize != RobustListHead::SIZE {
         return Err(KernelError::InvalidArgument);
@@ -781,22 +746,16 @@ pub fn sys_set_robust_list(head: UserPtr<RobustListHead>, len: u64) -> KernelRes
     Ok(())
 }
 
-/// Get the robust list head for a task
-///
-/// # Arguments
-/// * `pid` - Process ID (0 for current task)
-/// * `head_ptr` - User address to store the robust list head pointer
-/// * `len_ptr` - User address to store the length
-///
-/// # Returns
-/// 0 on success, -ESRCH if task not found, -EFAULT on bad address
+/// Get the robust list head of the calling task (`pid` 0 or its own
+/// number; another task's is ESRCH: BUGS.md, futex gaps) and the
+/// structure's size, stored through `head_ptr` and `len_ptr`
 pub fn sys_get_robust_list(
     pid: i32,
     head_ptr: UserPtr<u64>,
     len_ptr: UserPtr<u64>,
 ) -> KernelResult<()> {
     let me = crate::task::current::current();
-    // Only the caller itself for now: pid 0 or its own number
+    // Only the caller itself: pid 0 or its own number
     if pid != 0 && pid as Tid != u64::from(crate::task::pid::vnr(me.tid())) {
         return Err(KernelError::NoProcess);
     }
@@ -812,14 +771,8 @@ pub fn sys_get_robust_list(
     Ok(())
 }
 
-/// Walk and cleanup robust futex list on task exit
-///
-/// Called during task exit to:
-/// 1. Walk the user-space robust list
-/// 2. For each held futex, set FUTEX_OWNER_DIED and wake one waiter
-///
-/// # Arguments
-/// * `me` - The exiting task
+/// Walk the exiting task `me`'s robust list in user memory: each futex
+/// it still holds is marked FUTEX_OWNER_DIED and one waiter woken
 pub fn exit_robust_list(me: &crate::task::Task) {
     let tid = me.tid();
     // Atomically get and clear the robust list for this task
@@ -911,19 +864,12 @@ fn handle_futex_death(entry: u64, futex_offset: i64, tid: Tid, pi: bool, pending
 
 /// Linux futex syscall entry point
 ///
-/// # Arguments
-/// * `uaddr` - User address of the futex
-/// * `futex_op` - Operation code with optional flags
-/// * `val` - Value (meaning depends on operation)
-/// * `timeout_or_val2` - Timeout pointer or second value (for requeue)
-/// * `uaddr2` - Second futex address (for requeue operations)
-/// * `val3` - Third value (typically bitset)
-///
-/// # Returns
-/// Result depends on operation:
-/// - FUTEX_WAIT: 0 on wake, negative error code
-/// - FUTEX_WAKE: number of waiters woken
-/// - FUTEX_REQUEUE: number of waiters woken + requeued
+/// `futex_op` is the operation with its flags; `val`, `timeout_or_val2`
+/// (a timeout pointer, or a second count for the requeue operations),
+/// `uaddr2` and `val3` (a bitset or a compare value) mean what the
+/// operation says. FUTEX_WAIT returns 0 when woken, FUTEX_WAKE the
+/// number of waiters woken, FUTEX_REQUEUE the number woken plus
+/// requeued.
 pub fn sys_futex(
     uaddr: UserPtr<u32>,
     futex_op: u32,
@@ -1045,22 +991,11 @@ struct FutexWaitvEntry {
 
 /// Linux futex_waitv syscall entry point
 ///
-/// Wait on multiple futexes simultaneously. Returns when any futex is woken,
-/// the timeout expires, or a signal is received.
-///
-/// # Arguments
-/// * `waiters_ptr` - Pointer to array of struct futex_waitv
-/// * `nr_futexes` - Number of futexes in array (1-128)
-/// * `flags` - Syscall flags (must be 0)
-/// * `timeout_ptr` - Optional pointer to struct timespec (absolute timeout)
-/// * `clockid` - Clock for timeout (CLOCK_MONOTONIC or CLOCK_REALTIME)
-///
-/// # Returns
-/// * >= 0: Index of woken futex (hint - others may also be woken)
-/// * -EINVAL: Invalid arguments
-/// * -EFAULT: Bad memory access
-/// * ETIMEDOUT: Timeout expired
-/// * -EAGAIN/-EWOULDBLOCK: Value mismatch at setup
+/// Wait on 1 to 128 futexes at once (`flags` must be 0) until one is
+/// woken, the absolute timeout on `clockid` (CLOCK_MONOTONIC or
+/// CLOCK_REALTIME) passes (ETIMEDOUT), or a signal arrives. Returns the
+/// index of a woken futex (a hint: others may have been woken too);
+/// EAGAIN if a word did not hold its expected value at setup.
 pub fn sys_futex_waitv(
     waiters: UserPtr<UserFutexWaitv>,
     nr_futexes: u32,

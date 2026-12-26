@@ -9,13 +9,8 @@ use super::Pid;
 use super::tasklist::{GlobalTaskTable, TASKLIST, vpid_task};
 use alloc::sync::Arc;
 
-/// sys_getpgid - get process group ID
-///
-/// Returns the process group ID of the process specified by pid.
-/// If pid is 0, returns the PGID of the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID to query (0 = calling process)
+/// sys_getpgid - the process group ID of process `pid` (0: the
+/// caller)
 pub fn sys_getpgid(pid: i32) -> KernelResult<i64> {
     if pid < 0 {
         return Err(KernelError::NoProcess);
@@ -36,15 +31,8 @@ pub fn sys_getpgrp() -> KernelResult<i64> {
     sys_getpgid(0)
 }
 
-/// sys_getsid - get session ID
-///
-/// Returns the session ID of the process specified by pid.
-/// If pid is 0, returns the SID of the calling process.
-///
-/// Note: Linux does NOT return EPERM for cross-session queries.
-///
-/// # Arguments
-/// * `pid` - Process ID to query (0 = calling process)
+/// sys_getsid - the session ID of process `pid` (0: the caller). As in
+/// Linux, a process of another session may be queried (no EPERM).
 pub fn sys_getsid(pid: i32) -> KernelResult<i64> {
     if pid < 0 {
         return Err(KernelError::NoProcess);
@@ -63,16 +51,10 @@ pub fn sys_getsid(pid: i32) -> KernelResult<i64> {
 /// If pid is 0, the calling process's PID is used.
 /// If pgid is 0, the PID is used as the new PGID (creating a new process group).
 ///
-/// # Restrictions
 /// - Only the caller's own process or a child of it (same session, not
 ///   yet exec'd: EPERM, EACCES; anything else ESRCH)
 /// - Cannot change PGID of session leader
 /// - Target PGID must exist in same session, or pgid==pid (new group)
-///
-/// # Arguments
-/// * `pid` - Process to modify (0 = calling process)
-/// * `pgid` - New process group ID (0 = use pid)
-/// * `caller_pid` - PID of calling process
 pub fn sys_setpgid(pid: i32, pgid: i32) -> KernelResult<()> {
     let caller_pid = super::current::current_pid();
     // Linux: a negative pgid is EINVAL, a negative pid names no task
@@ -103,9 +85,8 @@ pub fn sys_setpgid(pid: i32, pgid: i32) -> KernelResult<()> {
 /// - The process group leader of a new process group
 /// - Have no controlling terminal
 ///
-/// # Returns
-/// - Session ID (== PID) on success
-/// - -EPERM if a session leader, or a process group with its id exists
+/// Returns the session ID (the caller's pid); EPERM if the caller is a
+/// session leader or a process group with its id exists.
 pub fn sys_setsid() -> KernelResult<i64> {
     let new_sid = create_session(super::current::current_pid())?;
     Ok(i64::from(super::pid::vnr(new_sid)))
