@@ -124,6 +124,8 @@ pub struct Tty {
     pub(super) flip: IrqSpinlock<flip::Flip>,
     /// Per-port flip work item on `SYSTEM_UNBOUND_WQ` (Linux `tty_bufhead.work`).
     pub(super) flip_work: spin::Once<Arc<IrqSpinlock<crate::task::workqueue::Work>>>,
+    /// Hangup work item on `SYSTEM_WQ` (Linux `tty->hangup_work`).
+    pub(super) hangup_work: spin::Once<Arc<IrqSpinlock<crate::task::workqueue::Work>>>,
     /// Serializes feeding the flip buffer to the line discipline with
     /// input flushes (Linux `tty_bufhead.lock`, a mutex) and owns the
     /// `FLIP_SIZE` drain scratch buffer off the kernel stack.
@@ -160,7 +162,7 @@ pub struct Tty {
     /// That `SIGIO` is due from an interrupt handler: the flip work sends it.
     wakeup_due: AtomicBool,
     /// A carrier-loss (DCD drop) hangup is due from IRQ/modem status: the
-    /// flip work runs `hangup(false)` in thread context with no lock held
+    /// hangup work runs `hangup(false)` in thread context with no lock held
     /// (Linux `tty_hangup` via `system_wq`).
     hangup_due: AtomicBool,
     /// Open files and the port's opens (Linux `tty_lock`: `tty->count`,
@@ -270,6 +272,7 @@ impl Tty {
             avail: n_tty::Avail::with_icanon(icanon),
             flip: IrqSpinlock::new(flip),
             flip_work: spin::Once::new(),
+            hangup_work: spin::Once::new(),
             buf_lock: crate::sync::Mutex::new(drain),
             read_wait: WaitQueue::new(),
             write_wait: WaitQueue::new(),
@@ -521,14 +524,14 @@ impl Tty {
     }
 
     /// Carrier (DCD) dropped while `!CLOCAL`: defer `hangup(false)` to
-    /// thread context via this port's flip work (Linux `uart_handle_dcd_change`
+    /// thread context via this tty's hangup work (Linux `uart_handle_dcd_change`
     /// -> `tty_hangup`). Safe from IRQ context; caller must hold no tty/port lock.
     pub fn carrier_lost(&self) {
         self.hangup_due.store(true, Ordering::Release);
         flip::kick_hangup(self);
     }
 
-    /// Flip work: execute a deferred carrier-loss hangup with no lock held.
+    /// Hangup work: execute a deferred carrier-loss hangup with no lock held.
     pub(crate) fn deferred_hangup(&self) {
         if self.hangup_due.swap(false, Ordering::AcqRel) {
             self.hangup(false);
@@ -1071,9 +1074,6 @@ impl Tty {
             pt.poll_wait(&self.write_wait);
         }
         let mut mask = 0;
-        if self.chars_in_buffer() < serial_core::WAKEUP_CHARS && self.write_room() > 0 {
-            mask |= POLLOUT | POLLWRNORM;
-        }
         // Input still in the port's buffer goes to the line discipline
         // before the answer (Linux n_tty_poll: tty_buffer_flush_work)
         if n_tty::poll_in(self) || {
@@ -1082,8 +1082,14 @@ impl Tty {
         } {
             mask |= POLLIN | POLLRDNORM;
         }
-        if self.other_closed() {
+        // The hangup and the output room are read after the wait for
+        // the buffer work, as Linux n_tty_poll reads them: a hangup that
+        // came meanwhile is reported, not a writable tty
+        if self.other_closed() || tty_hung_up_p(file) {
             mask |= POLLHUP;
+        }
+        if self.chars_in_buffer() < serial_core::WAKEUP_CHARS && self.write_room() > 0 {
+            mask |= POLLOUT | POLLWRNORM;
         }
         mask
     }

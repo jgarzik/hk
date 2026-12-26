@@ -296,7 +296,7 @@ pub unsafe extern "C" fn hk_tty_write_wakeup(tty: *const HkTtyHandle) {
 }
 export_symbol!(hk_tty_write_wakeup);
 
-/// Flush any pending flip work on `tty`.
+/// Flush any pending hangup and flip work on `tty`.
 ///
 /// # Safety
 /// `tty` must be a valid `*const HkTtyHandle`.
@@ -304,13 +304,13 @@ export_symbol!(hk_tty_write_wakeup);
 pub unsafe extern "C" fn hk_tty_flush_flip(tty: *const HkTtyHandle) {
     if !tty.is_null() {
         // SAFETY: caller contract.
-        tty::flip::flush_work(&unsafe { &*tty.cast::<ModTtyHandle>() }.tty);
+        tty::flip::flush_works(&unsafe { &*tty.cast::<ModTtyHandle>() }.tty);
     }
 }
 export_symbol!(hk_tty_flush_flip);
 
 /// Remove `tty`'s class device, hang up opens, unregister its chardev, flush
-/// flip work, and release the handle.
+/// hangup and flip work, and release the handle.
 ///
 /// # Safety
 /// `tty` must be null or an owned pointer returned by `hk_tty_create`.
@@ -326,7 +326,7 @@ pub unsafe extern "C" fn hk_tty_destroy(tty: *mut HkTtyHandle) {
     }
     h.tty.hangup(false);
     chardev::unregister_chardev(h.devt);
-    tty::flip::flush_work(&h.tty);
+    tty::flip::flush_works(&h.tty);
 }
 export_symbol!(hk_tty_destroy);
 

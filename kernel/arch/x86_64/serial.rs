@@ -792,7 +792,7 @@ impl crate::base::Bound for Serial8250 {
         }
         for tty in serial_ttys() {
             tty.port_remove();
-            crate::tty::flip::flush_work(tty);
+            crate::tty::flip::flush_works(tty);
         }
         // A port of known type releases its registers
         for d in [&SERIAL_DRIVER_S0, &SERIAL_DRIVER_S1] {

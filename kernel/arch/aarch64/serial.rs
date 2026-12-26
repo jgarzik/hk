@@ -627,7 +627,7 @@ impl crate::base::Bound for Pl011Port {
         if let Some(irq) = irq {
             rx_irq_exit(irq);
         }
-        crate::tty::flip::flush_work(tty);
+        crate::tty::flip::flush_works(tty);
     }
 }
 

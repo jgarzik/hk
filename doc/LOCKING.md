@@ -5878,7 +5878,7 @@ Each `Tty` struct contains:
 | `ctrl` | `Spinlock<TtyCtrl>` | Session, foreground group, window size (Linux `ctrl.lock` + `winsize_mutex`) |
 | `flip` | `IrqSpinlock<Flip>` | Bytes from the UART interrupt handler (Linux `tty_bufhead`) |
 | `buf_lock` | `sync::Mutex<DrainBuf>` (sleeping) | Feeding `flip` to N_TTY vs input flushes (Linux `tty_bufhead.lock`) and heap-boxed `FLIP_SIZE` drain buffer; outside `ldata` |
-| `read_lock` | `sync::Mutex<()>` (sleeping) | One N_TTY reader at a time, held across the whole read and its sleeps (Linux `atomic_read_lock`): a canonical line copied out in pieces goes to one reader; outermost tty lock, taken before `ldata` |
+| `read_lock` | `sync::Mutex<()>` (sleeping) | One N_TTY reader at a time, held across the whole read and its sleeps (Linux `atomic_read_lock`): a canonical line copied out in pieces goes to one reader; outermost tty lock, taken before `ldata`. A read with nothing to copy waits under it for the port's buffer work (`flip::flush_work`, Linux n_tty_read's tty_buffer_flush_work under atomic_read_lock), which takes `buf_lock` and `ldata`, both after it, and never `files` (a hangup is other work) |
 | `write_lock` | `sync::Mutex<()>` (sleeping) | One writer at a time, held across the whole write(2) (Linux `atomic_write_lock`, tty_write_lock): another writer's bytes never land inside it; outermost on the write side, taken before the TOSTOP check (`termios`, TASKLIST → `ctrl`, SIGTTOU) and the driver writes; O_NONBLOCK try-locks (EAGAIN), else interruptible. Thread context only: printk's console write and N_TTY echo do not take it (as Linux). Not nested with `read_lock` or `buf_lock` |
 | `port` | `sync::Mutex<TtyPort>` (sleeping) | The port's close_delay, closing_wait and initialized flag (Linux `tty_port` under `port->mutex`). TIOCSSERIAL sets them under `files` → `ldata` → `port` → `UartPort.cfg`, and moves the port under it (shutdown, `IOPORT`, startup); an open brings a port that is down up under `files` → `port` (applying `set_termios` and initial DTR/RTS), a hangup or the last close takes it down there; `uart_set_termios` takes `port` → `UartPort.xmit` under `ldata` (reading `throttle` before taking `port`, so `throttle` and `port` never nest); `TIOCMGET`/`TIOCMSET`/`TIOCMBIS`/`TIOCMBIC` take `port` → `UartPort.xmit`; TIOCGSERIAL reads it |
 | `UartPort.detached` | `AtomicBool` | The port's device is gone (Linux `state->uart_port` NULL): set by the removal, cleared by the probe, under `port`; read by an open's activation and TIOC[GS]SERIAL under `port` |
@@ -5919,12 +5919,16 @@ Linux `tty_bufhead.work`) on `SYSTEM_UNBOUND_WQ` (IRQ-safe, no allocation). Carr
 loss (8250 `MSR.DDCD` / PL011 `DCDMIS` while `!CLOCAL`, tracked in
 `UartPort.xmit.dcd_enable`) drops `UartPort.xmit` (and `Tty.port` on
 `TIOCMGET`) before calling `Tty::carrier_lost`, which sets `Tty.hangup_due`
-(`AtomicBool`) and queues `Tty.flip_work` on `SYSTEM_UNBOUND_WQ`. The
-`kworker/unbound` worker runs `deferred_hangup` (`hangup(false)` with no
-lock held), `deferred_wakeup`, and `flush_to_ldisc` (taking `buf_lock`,
-peeking/consuming `Tty.flip`, and feeding N_TTY, which wakes `read_wait`
-under `ldata`). Driver `remove()` calls `flip::flush_work` (sleeping, no
-lock held) after freeing the port's IRQ.
+(`AtomicBool`) and queues `Tty.hangup_work` on `SYSTEM_WQ` (Linux
+tty_hangup: schedule_work of `tty->hangup_work`): the `kworker/system`
+worker runs `deferred_hangup` (`hangup(false)` with no lock held). The
+`kworker/unbound` worker runs the flip work: `deferred_wakeup` and
+`flush_to_ldisc` (taking `buf_lock`, peeking/consuming `Tty.flip`, and
+feeding N_TTY, which wakes `read_wait` under `ldata`); it takes no
+`files`, so a reader may wait for it under `read_lock` and a poller
+under its caller's locks. Driver `remove()` calls `flip::flush_works`
+(both items; sleeping, no lock held, not from a `SYSTEM_WQ` item) after
+freeing the port's IRQ.
 Order: `IrqDesc.lock` → `Tty.flip` (released) → `Work` lock (released) →
 `SYSTEM_UNBOUND_WQ.inner` → `Work` lock / wait queue head. `UartPort.xmit`
 is never held across its `queue_work`.
