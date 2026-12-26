@@ -410,7 +410,7 @@ fn parse_nd_opts(mut b: &[u8]) -> Option<NdOpts> {
             ND_OPT_PREFIX_INFO
                 if opt_len >= 32
                     && out.prefixes.len() < 64
-                    && out.prefixes.try_reserve(1).is_ok() =>
+                    && crate::util::kmem::try_reserve(&mut out.prefixes, 1).is_ok() =>
             {
                 let mut pfx = [0u8; 16];
                 pfx.copy_from_slice(&body[16..32]);
@@ -690,25 +690,24 @@ fn recv_ra(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
         rt_lifetime,
         prefixes: opts.prefixes,
     };
-    let Some(kick) = dev.in6_dev().ra_queue.lock().push(ra) else {
+    let idev = dev.in6_dev();
+    let Some(work) = idev.ra_work.get() else {
         return;
     };
-    if !kick {
-        return;
+    if idev.ra_queue.lock().push(ra) {
+        SYSTEM_WQ.queue_work(Arc::clone(work));
     }
-    let Some(net) = dev.net() else {
-        dev.in6_dev().ra_queue.lock().clear();
-        return;
-    };
-    let (net, dev_weak) = (Arc::downgrade(&net), Arc::downgrade(dev));
-    match try_arc(IrqSpinlock::new(Work::new(move || {
-        ra_work(&net, &dev_weak)
-    }))) {
-        Ok(w) => {
-            SYSTEM_WQ.queue_work(w);
-        }
-        Err(_) => dev.in6_dev().ra_queue.lock().clear(),
-    }
+}
+
+/// Make the work that applies `dev`'s router advertisements (its
+/// registration, a task under RTNL): softnet, which may not wait for
+/// memory, only queues it (Linux applies an advertisement in the
+/// softirq, under no RTNL)
+pub fn ra_init(dev: &Arc<NetDevice>) {
+    let weak = Arc::downgrade(dev);
+    dev.in6_dev().ra_work.call_once(|| {
+        crate::util::kalloc::arc_nofail(IrqSpinlock::new(Work::new(move || ra_work(&weak))))
+    });
 }
 
 /// What a router advertisement says of routes and prefixes
@@ -722,55 +721,63 @@ struct Ra {
 const RA_PENDING_MAX: usize = 16;
 
 /// The router advertisements a device has received and not yet
-/// applied (`Inet6Dev.ra_queue`). One worker per device applies them
-/// in order; a link that sends them faster than that loses the rest,
-/// so neither the queue nor the work items grow with what a neighbour
-/// sends.
-#[derive(Default)]
+/// applied (`Inet6Dev.ra_queue`): a ring of slots in the device, so
+/// taking one in under the lock allocates nothing. The device's one
+/// worker applies them in order; a link that sends them faster than
+/// that loses the rest.
 pub struct RaQueue {
-    pending: Vec<Ra>,
-    /// A worker is queued or running
-    busy: bool,
+    slots: [Option<Ra>; RA_PENDING_MAX],
+    /// The slot of the oldest
+    head: usize,
+    len: usize,
 }
 
 impl RaQueue {
-    /// Take `ra` in: None if there is no room for it, else whether a
-    /// worker has to be started
-    fn push(&mut self, ra: Ra) -> Option<bool> {
-        if self.pending.len() >= RA_PENDING_MAX || self.pending.try_reserve(1).is_err() {
-            return None;
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { None }; RA_PENDING_MAX],
+            head: 0,
+            len: 0,
         }
-        self.pending.push(ra);
-        Some(!core::mem::replace(&mut self.busy, true))
     }
 
-    /// What is pending, for the worker: with nothing it is done
-    fn take(&mut self) -> Vec<Ra> {
-        let ras = core::mem::take(&mut self.pending);
-        self.busy = !ras.is_empty();
-        ras
+    /// Take `ra` in; false if there is no room for it
+    fn push(&mut self, ra: Ra) -> bool {
+        if self.len == RA_PENDING_MAX {
+            return false;
+        }
+        self.slots[(self.head + self.len) % RA_PENDING_MAX] = Some(ra);
+        self.len += 1;
+        true
     }
 
-    /// No worker could be started: forget what is pending
-    fn clear(&mut self) {
-        self.pending = Vec::new();
-        self.busy = false;
+    /// The oldest one pending
+    fn pop(&mut self) -> Option<Ra> {
+        let ra = self.slots[self.head].take()?;
+        self.head = (self.head + 1) % RA_PENDING_MAX;
+        self.len -= 1;
+        Some(ra)
+    }
+
+    /// Forget what is pending (the device leaves its namespace)
+    pub(crate) fn clear(&mut self) {
+        while self.pop().is_some() {}
     }
 }
 
-/// Apply the advertisements `dev` holds, until it holds none
-fn ra_work(net: &Weak<NetNamespace>, dev: &Weak<NetDevice>) {
-    let (Some(net), Some(dev)) = (net.upgrade(), dev.upgrade()) else {
+/// Apply the advertisements `dev` holds, until it holds none; in the
+/// namespace it is in by then
+fn ra_work(dev: &Weak<NetDevice>) {
+    let Some(dev) = dev.upgrade() else {
         return;
     };
     loop {
-        let ras = dev.in6_dev().ra_queue.lock().take();
-        if ras.is_empty() {
+        let Some(ra) = dev.in6_dev().ra_queue.lock().pop() else {
             return;
-        }
+        };
         let rtnl = crate::net::rtnl::lock();
-        for ra in &ras {
-            apply_ra(&rtnl, &net, &dev, ra);
+        if let Some(net) = dev.net() {
+            apply_ra(&rtnl, &net, &dev, &ra);
         }
     }
 }
@@ -953,7 +960,7 @@ fn schedule_rs_retry(dev_weak: alloc::sync::Weak<NetDevice>, remaining: u32) {
         .get(ci::RTR_SOLICIT_INTERVAL)
         .clamp(1000, 60_000) as u64;
     let dw = dev_weak.clone();
-    if let Ok(w) = try_arc(IrqSpinlock::new(DelayedWork::new(move || {
+    let work = DelayedWork::try_new(move || {
         let Some(d) = dw.upgrade() else {
             return;
         };
@@ -967,7 +974,8 @@ fn schedule_rs_retry(dev_weak: alloc::sync::Weak<NetDevice>, remaining: u32) {
                 schedule_rs_retry(Arc::downgrade(&d), remaining - 1);
             }
         }
-    }))) {
+    });
+    if let Ok(w) = work.and_then(|w| try_arc(IrqSpinlock::new(w))) {
         SYSTEM_WQ.queue_delayed_work(w, crate::task::sched::ms_to_ticks(interval_ms));
     }
 }
@@ -1031,12 +1039,12 @@ pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr
         .clamp(50, 5000) as u64;
     let ifa_weak = Arc::downgrade(ifa);
     let dev_weak = Arc::downgrade(dev);
-    let work = try_arc(IrqSpinlock::new(DelayedWork::new(move || {
+    let work = DelayedWork::try_new(move || {
         if let (Some(ifa), Some(dev)) = (ifa_weak.upgrade(), dev_weak.upgrade()) {
             dad_timeout(&dev, &ifa, run);
         }
-    })));
-    if let Ok(w) = work {
+    });
+    if let Ok(w) = work.and_then(|w| try_arc(IrqSpinlock::new(w))) {
         SYSTEM_WQ.queue_delayed_work(w, crate::task::sched::ms_to_ticks(retrans_ms));
     } else if ifa.dad_end(run) {
         dad_completed(net, dev, ifa);
@@ -1057,23 +1065,27 @@ mod tests {
 
     #[test]
     fn a_device_holds_a_bounded_number_of_advertisements() {
-        let mut q = RaQueue::default();
-        // The first starts the worker, the rest wait for it
-        assert_eq!(q.push(ra(0)), Some(true));
-        for n in 1..RA_PENDING_MAX {
-            assert_eq!(q.push(ra(n as u16)), Some(false));
+        let mut q = RaQueue::new();
+        let lifetime = |r: Option<Ra>| r.map(|r| usize::from(r.rt_lifetime));
+        for n in 0..RA_PENDING_MAX {
+            assert!(q.push(ra(n as u16)));
         }
-        assert_eq!(q.push(ra(99)), None);
-        // The worker takes them in order, and is done once none is left
-        let taken = q.take();
-        let lifetimes = taken.iter().map(|r| usize::from(r.rt_lifetime));
-        assert!(lifetimes.eq(0..RA_PENDING_MAX));
-        assert_eq!(q.push(ra(1)), Some(false));
-        assert_eq!(q.take().len(), 1);
-        assert!(q.take().is_empty());
-        assert_eq!(q.push(ra(2)), Some(true));
-        // A worker that could not be started leaves nothing behind
-        q.clear();
-        assert_eq!(q.push(ra(3)), Some(true));
+        assert!(!q.push(ra(99)));
+        // The worker takes them in order
+        for n in 0..3 {
+            assert_eq!(lifetime(q.pop()), Some(n));
+        }
+        // and the slots it emptied are used again, around the end
+        for n in 0..3 {
+            assert!(q.push(ra(100 + n)));
+        }
+        assert!(!q.push(ra(99)));
+        let rest = (3..RA_PENDING_MAX).chain(100..103);
+        for n in rest {
+            assert_eq!(lifetime(q.pop()), Some(n));
+        }
+        assert_eq!(lifetime(q.pop()), None);
+        assert!(q.push(ra(7)));
+        assert_eq!(lifetime(q.pop()), Some(7));
     }
 }

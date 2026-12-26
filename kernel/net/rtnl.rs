@@ -225,6 +225,7 @@ fn inet6_dev_event(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, e
     match event {
         NetdevEvent::Register => {
             dev.in6_dev().init(net, dev.mtu(), &dev.name());
+            crate::net::inet6::ndisc::ra_init(dev);
             crate::net::inet6::rtnetlink::notify_netconf6_new(net, dev);
         }
         NetdevEvent::Up => crate::net::inet6::ifaddr::inet6dev_up(rtnl, net, dev),

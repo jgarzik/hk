@@ -526,7 +526,14 @@ fn softnet_thread(cpu: u32) {
             let Some(napi) = sd.poll_list.lock().pop_front() else {
                 break;
             };
-            let (work, again) = sd.poll_one(&napi, napi.weight.min(budget));
+            // Atomic and allocating GFP_ATOMIC, as the softirq Linux
+            // polls in: no receive path waits for memory, here or under
+            // `netif_rx_flush_local`
+            let quota = napi.weight.min(budget);
+            let (work, again) =
+                crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
+                    sd.poll_one(&napi, quota)
+                });
             budget = budget.saturating_sub(work);
             if again {
                 // Still scheduled (SCHED held): keep polling it

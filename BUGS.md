@@ -209,13 +209,11 @@ Compared side by side with Linux; none is reproduced yet. Each needs its
 test first. Worst first within a group.
 
 Devices and interrupts:
-- A `softnet/N` thread delivers with preemption on (`softnet_thread`,
-  `net/core/dev.rs`): a task can take the CPU in the middle of a round,
-  and what the thread took off the backlog waits while other CPUs
-  deliver later segments of the same connection; a sender's own flush
-  (`netif_rx_flush_local`) leaves a backlog that is being polled to the
-  thread. Linux runs net_rx_action as a softirq, which no task
-  preempts (ksoftirqd apart).
+- A `softnet/N` thread can lose the CPU to a task between two polls of
+  a round (`softnet_thread`, `net/core/dev.rs`: preemption is off for
+  one poll at a time), and a sender's own flush (`netif_rx_flush_local`)
+  leaves a backlog that is being polled to the thread. Linux runs
+  net_rx_action as a softirq, which no task preempts (ksoftirqd apart).
 
 TCP (`net/tcp/mod.rs`):
 - A segment that finds its socket owned is queued by itself
@@ -1570,21 +1568,6 @@ layout (file splits and moves), C6 redesign.
   read sk_state, snd_una and snd_nxt as the owner has them at that
   moment. Publish what the error check reads before the owner receives
   what it sent.
-- **net: softnet receive allocates as a sleeping task** (C1).
-  `softnet_thread` (`net/core/dev.rs`) polls with no GFP named, where
-  `netif_rx_flush_local` names `Gfp::ATOMIC`: an allocation under a spin
-  lock there fails the boot (`MIGHT_ALLOC:FAIL`), as `RaQueue::push`
-  (`net/inet6/ndisc.rs`) does on a router advertisement, which also
-  allocates on every push after a drain; any other waits for memory.
-  Linux net_rx_action is a softirq: every allocation is GFP_ATOMIC and
-  fails. Poll under `Gfp::ATOMIC`, and make every allocation of the
-  receive path fallible or preallocated.
-- **net: ipv6: a router advertisement's work is allocated without a
-  way to fail** (C1). `ndisc::recv_ra` builds its `Work` with
-  `Work::new` (`box_nofail`) in atomic context, where no memory panics,
-  and `parse_nd_opts` reserves its prefix list outside
-  `kalloc::may_fail`. Preallocate the device's advertisement work and
-  reserve through `util::kmem`.
 - **net: ipv6: a duplicate found late ends a detection run that is
   over** (C1). `Inet6Ifaddr::dad_fail` (`net/inet6/ifaddr.rs`) sets
   `Dad::Post` and IFA_F_DADFAILED whatever the state, after `recv_ns`

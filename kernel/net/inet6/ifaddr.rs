@@ -409,6 +409,9 @@ pub struct Inet6Dev {
     sysctl: crate::sync::Spinlock<Option<Arc<crate::net::sysctl::DevSysctl>>>,
     /// Router advertisements received and not yet applied
     pub(crate) ra_queue: crate::sync::Spinlock<crate::net::inet6::ndisc::RaQueue>,
+    /// The work that applies them, made at the device's registration
+    /// (`ndisc::ra_init`): softnet only queues it
+    pub(crate) ra_work: spin::Once<Arc<IrqSpinlock<crate::task::workqueue::Work>>>,
 }
 
 /// `Inet6Dev.if_flags` bits (Linux `include/net/if_inet6.h`).
@@ -429,7 +432,8 @@ impl Default for Inet6Dev {
             all_routers: AtomicBool::new(false),
             if_flags: AtomicU32::new(0),
             sysctl: crate::sync::Spinlock::new(None),
-            ra_queue: crate::sync::Spinlock::new(Default::default()),
+            ra_queue: crate::sync::Spinlock::new(crate::net::inet6::ndisc::RaQueue::new()),
+            ra_work: spin::Once::new(),
         }
     }
 }
@@ -753,6 +757,7 @@ pub fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevic
     idev.all_nodes.store(false, Ordering::Release);
     idev.all_routers.store(false, Ordering::Release);
     idev.mc_clear();
+    idev.ra_queue.lock().clear();
     idev.sysctl_unregister();
     crate::net::inet6::rtnetlink::notify_netconf6_del(net, dev);
 }
