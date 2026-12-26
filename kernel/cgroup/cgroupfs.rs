@@ -174,6 +174,12 @@ impl Attr for ControlAttr {
         handle_control_file_write(&mut hier, &cg, self.file_type, data)?;
         Ok(data.len())
     }
+
+    /// Linux cgroup_kf_ops: a cgroup file takes a write of up to a page
+    /// whole, a longer one not at all
+    fn atomic_write_len(&self) -> usize {
+        kernfs::ATTR_MAX
+    }
 }
 
 /// `kernfs::Attr` implementation for controller-specific files (`pids.*`,
@@ -209,6 +215,12 @@ impl Attr for SubsysAttr {
             .ok_or(KernelError::NoDevice)?;
         handle_subsys_file_write(&cg, self.controller, self.file_name, data)?;
         Ok(data.len())
+    }
+
+    /// Linux cgroup_kf_ops: a cgroup file takes a write of up to a page
+    /// whole, a longer one not at all
+    fn atomic_write_len(&self) -> usize {
+        kernfs::ATTR_MAX
     }
 }
 

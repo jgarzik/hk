@@ -86,6 +86,13 @@ pub trait Attr: Send + Sync {
     fn store_node(&self, _kn: &KNode, data: &[u8]) -> Result<usize, KernelError> {
         self.store(data)
     }
+
+    /// The longest write the file takes, whole or not at all (Linux
+    /// kernfs_ops.atomic_write_len: E2BIG past it); 0 for a file whose
+    /// longer writes are cut to `ATTR_MAX` and reported short (sysfs)
+    fn atomic_write_len(&self) -> usize {
+        0
+    }
 }
 
 /// Syscall operations on a kernfs hierarchy (Linux `struct kernfs_syscall_ops`).

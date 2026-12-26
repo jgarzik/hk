@@ -1469,12 +1469,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: a kernfs attribute write over a page is E2BIG** (C1).
-  `KernfsFops::write_any` (`fs/filesystems/kernfs/vfs.rs`) returns E2BIG
-  past `ATTR_MAX` for every attribute. Linux kernfs_fop_write_iter does
-  that only for files with atomic_write_len (cgroup); a sysfs write is
-  clipped to PAGE_SIZE and reported short. Clip unless the attribute
-  declares an atomic length.
 - **fs: a cross-directory rename does not lock the moved directory**
   (C1). `rename_locked` (`fs/link.rs`) holds the parents, the
   non-directories (`lock_two_nondirs`) and a replaced directory. Linux
