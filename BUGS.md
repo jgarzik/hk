@@ -1081,6 +1081,8 @@ QEMU's xHCI hides all of them.
   (`module/drv_exports/dma.rs`) call the `unsafe` `hw::dma` functions on
   the driver's word. Declare them `unsafe fn`, as `hk_dma_map_single`
   is, at the next ABI revision.
+- The `SpinLock` doc of `modules/hk_mod/sync.rs` calls the kernel's
+  `sync::Spinlock` a "spin Mutex"; `Mutex` is the sleeping lock.
 
 ## AHCI has no error recovery
 
@@ -1438,27 +1440,19 @@ layout (file splits and moves), C6 redesign.
   the spinlock `KernIpcPerm.lock`); `sys_unshare` (promises EINVAL) and
   a "Future namespaces" note in `ns/mod.rs`; `ns/uts.rs`. Rewrite.
 - **tree-wide: `allow` with no reason where STYLE requires `expect`**
-  (C2). `#[allow(clippy::too_many_arguments)]` in `fs/namei/rcu.rs`,
-  `gfx` and `mm/reclaim/vmscan.rs`; `allow(clippy::mut_from_ref)` on
-  `AnonVma::chain_mut`; `#[allow(dead_code)]` on `has_user_console` and
-  `earlyprintk_vga` (`cmdline.rs`). Replace the long argument lists with
-  parameter structs; elsewhere `expect` with a reason.
+  (C2). `#[allow(clippy::too_many_arguments)]` in `fs/namei/rcu.rs`
+  and `gfx`. Replace the long argument lists with parameter structs.
 - **tree-wide: trait methods nothing calls** (C2). `CharDevice::name`,
   `Consw::name`, `Consw::con_clear` and `MqOps::into_any` sit under
   `expect(dead_code)`; `TtyDriver::carrier_raised` has test callers
   only. They keep `ModCharDev.name` and `EVDEV_NAMES` alive. Delete methods, impls and backing fields, or give
   `CharDevice::name` a consumer (/proc/devices).
-- **tree-wide: source comments name absent lock types and symbols**
-  (C2). Comments call a `sync::Spinlock` or `sync::SpinRwLock` a
-  `spin::Mutex`, "spin Mutex" or `spin::RwLock` (the `instance_lock!`
-  doc in `sync/locked_by.rs`, `check_context` in `smp.rs`, `SpinLock`
-  in `modules/hk_mod/sync.rs`). `mm/alloc/slab.rs` and `sync/rcu.rs`
-  name `Page::slab_rcu_head` (code: `SlabPage::rcu_head`). Correct
-  them.
 - **tree-wide: provisional and history comments** (C2). "for now"/TODO
   markers, review-finding and commit references, and sentences that
   narrate earlier states, beyond the per-subsystem lists above; STYLE
-  wants current behaviour only. `net/` is done; rewrite the rest.
+  wants current behaviour only. Left: `fs/`, `io/`, `block/`, `tty/`,
+  `input/`, `gfx/`, `module/`, `bpf/`, `seccomp/`, `cgroup/`, `ns/`,
+  `keys/`, `ipc/`, `util/`.
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).
