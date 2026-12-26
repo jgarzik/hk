@@ -60,7 +60,9 @@ pub use filesystems::ramfs::{ramfs_create_chrdev, ramfs_create_dir};
 pub use fsstruct::{FsStruct, exit_task_fs, get_task_fs, init_task_fs};
 pub use inode::{DevId, FileType, Inode, InodeMode, InodeRef};
 pub use ioctl::IoctlCmd;
-pub use namei::{LookupFlags, lookup_one, lookup_path, lookup_path_at, lookup_path_flags};
+pub use namei::{
+    LookupFlags, lookup_excl, lookup_one, lookup_path, lookup_path_at, lookup_path_flags,
+};
 pub use path_ref::Path;
 pub use superblock::{LinuxStatFs, SuperBlock, init_fs_registry};
 

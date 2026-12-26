@@ -232,9 +232,13 @@ pub fn may_open(c: &Cred, inode: &Inode, acc: u32, flags: u32) -> Result<(), Ker
     Ok(())
 }
 
-/// may_create: write and search on the parent (callers report EEXIST
-/// first, like Linux)
+/// may_create: nothing is made in a removed directory (ENOENT), then
+/// write and search on the parent (callers report EEXIST first, like
+/// Linux)
 pub fn may_create(c: &Cred, dir: &Inode) -> Result<(), KernelError> {
+    if dir.is_dead() {
+        return Err(KernelError::NotFound);
+    }
     permission_as(c, dir, MAY_WRITE | MAY_EXEC)
 }
 

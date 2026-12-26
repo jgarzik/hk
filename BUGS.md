@@ -1469,17 +1469,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: create and rename take any lookup error for an absent name**
-  (C1). `create_entry` (`fs/namei/mod.rs`) tests
-  `lookup_one(..).is_ok()` and `rename_locked` (`fs/link.rs`) uses
-  `.ok()`, dropping ENAMETOOLONG and the ENOENT of a dead directory:
-  mkdir, mknod, symlink, link, an AF_UNIX bind and a rename target
-  succeed on ramfs with a name past NAME_MAX (never found again, so its
-  parent never empties) and inside a removed directory. Linux
-  lookup_one_qstr_excl returns the error (filename_create,
-  __start_renaming). Check `name_ok` and `is_dead` first, as
-  `simple_create` (`fs/libfs.rs`) does; treat only a negative answer as
-  absent.
 - **fs: O_TRUNC truncates before the open can fail** (C1). `filp_open`
   (`fs/open.rs`) runs `notify_change` to size 0 before the `File` is
   allocated and before `dentry_open_in_place` calls ->open and checks

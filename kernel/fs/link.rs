@@ -10,7 +10,7 @@ use crate::fs::namei::{
 };
 use crate::fs::{
     InodeRef, KernelError, LookupFlags, MAY_WRITE, Path, dac, is_subdir, lock_rename,
-    lock_two_nondirs, lookup_one,
+    lock_two_nondirs, lookup_excl, lookup_one,
 };
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::KernelResult;
@@ -321,20 +321,12 @@ fn rename_locked(old: Side<'_>, new: Side<'_>, flags: u32) -> Result<(), KernelE
         tflags = LookupBits::empty();
     }
     tflags.set(LookupBits::EXCL, flags & RENAME_NOREPLACE != 0);
-    let dst = lookup_one(np, nname, tflags)
-        .ok()
-        .filter(|d| d.get_inode().is_some());
+    // The target must exist for EXCHANGE (ENOENT) and must not for
+    // NOREPLACE (EEXIST); a lookup that fails otherwise (a name too
+    // long, a removed directory) fails the rename
+    let dst = lookup_excl(np, nname, tflags)?;
     let dinode = dst.as_ref().and_then(|d| d.get_inode());
     let is_dir = sinode.mode().is_dir();
-
-    // The target must exist for EXCHANGE and must not for NOREPLACE
-    // (Linux __start_renaming)
-    if flags & RENAME_EXCHANGE != 0 && dinode.is_none() {
-        return Err(KernelError::NotFound);
-    }
-    if flags & RENAME_NOREPLACE != 0 && dinode.is_some() {
-        return Err(KernelError::AlreadyExists);
-    }
 
     // lock_rename's trap (Linux __start_renaming): the source may not
     // be an ancestor of the new parent (moving a directory into its own

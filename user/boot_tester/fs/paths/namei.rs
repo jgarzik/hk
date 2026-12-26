@@ -5,16 +5,23 @@
 //! absolute, a trailing slash asks for a directory, a last name of
 //! "/", "." or ".." gets each call's own errno, and ".." never leaves a
 //! bind mount through a directory renamed out of it
+//!
+//! - CREATE_LONG_NAME: mkdir, mknod, symlink, link and a rename target
+//!   with a name past NAME_MAX are ENAMETOOLONG (the file system's
+//!   lookup, through lookup_one_qstr_excl), and nothing is made
+//! - CREATE_IN_DEAD_DIR: in a removed working directory mkdir, mknod,
+//!   symlink, link, an AF_UNIX bind and a rename target are ENOENT
+//!   (lookup_one_qstr_excl: no child of a dead directory)
 
 use crate::harness::verdict_detail;
 use crate::harness::{R, report_r};
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_WRONLY, Stat, sys_chdir, sys_close,
-    sys_dup3, sys_execve, sys_fstatat, sys_getcwd, sys_link, sys_lstat, sys_mkdir, sys_mount,
-    sys_open, sys_openat, sys_openat2, sys_rename, sys_renameat2, sys_rmdir, sys_stat, sys_symlink,
-    sys_umount2, sys_unlink,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_WRONLY, Stat, sys_bind, sys_chdir,
+    sys_close, sys_dup3, sys_execve, sys_fstatat, sys_getcwd, sys_getdents64, sys_link, sys_lstat,
+    sys_mkdir, sys_mknod, sys_mount, sys_open, sys_openat, sys_openat2, sys_rename, sys_renameat2,
+    sys_rmdir, sys_socket, sys_stat, sys_symlink, sys_umount2, sys_unlink,
 };
 
 const ENOENT: i64 = -2;
@@ -50,6 +57,84 @@ pub fn run_tests() {
     report_r(b"DOTDOT_DISCONNECTED", disconnected());
     report_r(b"LINK_STACK_UNLAZY", link_stack());
     report_r(b"LINK_STACK_REF", link_stack_ref());
+    report_r(b"CREATE_LONG_NAME", create_long());
+    crate::harness::isolated(b"CREATE_IN_DEAD_DIR", || {
+        report_r(b"CREATE_IN_DEAD_DIR", create_dead());
+    });
+}
+
+/// Entries of the open directory `fd` besides "." and ".."
+fn entries(fd: i64) -> i64 {
+    let mut buf = [0u8; 1024];
+    let mut n = 0;
+    loop {
+        let got = sys_getdents64(fd as u64, &mut buf);
+        if got <= 0 {
+            return if got < 0 { got } else { n - 2 };
+        }
+        let mut at = 0usize;
+        while at < got as usize {
+            at += usize::from(u16::from_ne_bytes([buf[at + 16], buf[at + 17]]));
+            n += 1;
+        }
+    }
+}
+
+fn create_long() -> R {
+    const S_IFIFO: u32 = 0o010000;
+    let dir = c"/tmp/cln";
+    sys_mkdir(dir, 0o755);
+    let f = c"/tmp/cln_f";
+    let fd = sys_open(f, O_CREAT | O_WRONLY, 0o644);
+    sys_close(fd as u64);
+    let long = &*(0..256).fold(Path::<270>::new().with(b"/tmp/cln/"), |c, _| c.with(b"b"));
+    let r = (|| {
+        want(b"mkdir", sys_mkdir(long, 0o755), ENAMETOOLONG)?;
+        want(b"mknod", sys_mknod(long, S_IFIFO | 0o644, 0), ENAMETOOLONG)?;
+        want(b"symlink", sys_symlink(c"x", long), ENAMETOOLONG)?;
+        want(b"link", sys_link(f, long), ENAMETOOLONG)?;
+        want(b"rename to", sys_rename(f, long), ENAMETOOLONG)?;
+        want(b"rename from", sys_rename(long, f), ENAMETOOLONG)?;
+        let d = sys_open(dir, O_RDONLY | O_DIRECTORY, 0);
+        let n = entries(d);
+        sys_close(d as u64);
+        want(b"entries made", n, 0)
+    })();
+    sys_unlink(f);
+    sys_rmdir(dir);
+    r
+}
+
+/// Runs in a child: the working directory is removed under it
+fn create_dead() -> R {
+    const S_IFIFO: u32 = 0o010000;
+    const AF_UNIX: i32 = 1;
+    const SOCK_STREAM: i32 = 1;
+    let (dir, f) = (c"/tmp/cdd", c"/tmp/cdd_f");
+    sys_mkdir(dir, 0o755);
+    let fd = sys_open(f, O_CREAT | O_WRONLY, 0o644);
+    sys_close(fd as u64);
+    want(b"chdir", sys_chdir(dir), 0)?;
+    want(b"rmdir", sys_rmdir(dir), 0)?;
+    let x = c"x";
+    let s = sys_socket(AF_UNIX, SOCK_STREAM, 0);
+    // sockaddr_un: the family, then the name and its NUL
+    let mut sun = [0u8; 4];
+    sun[..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
+    sun[2] = b'x';
+    let r = (|| {
+        want(b"mkdir", sys_mkdir(x, 0o755), ENOENT)?;
+        want(b"mknod", sys_mknod(x, S_IFIFO | 0o644, 0), ENOENT)?;
+        want(b"symlink", sys_symlink(c"t", x), ENOENT)?;
+        want(b"link", sys_link(f, x), ENOENT)?;
+        want(b"bind", sys_bind(s as i32, &sun[..]), ENOENT)?;
+        want(b"rename to", sys_rename(f, x), ENOENT)?;
+        want(b"rename from", sys_rename(x, f), ENOENT)?;
+        want(b"open", sys_open(x, O_CREAT | O_WRONLY, 0o644), ENOENT)
+    })();
+    sys_close(s as u64);
+    sys_unlink(f);
+    r
 }
 
 /// `got` must be `want`

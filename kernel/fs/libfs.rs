@@ -114,11 +114,7 @@ pub fn simple_create(
     if dir.is_dead() {
         return Err(KernelError::NotFound);
     }
-    match crate::fs::lookup_one(parent, name, LookupBits::CREATE | LookupBits::EXCL) {
-        Ok(_) => return Err(KernelError::AlreadyExists),
-        Err(KernelError::NotFound) => {}
-        Err(e) => return Err(e),
-    }
+    crate::fs::lookup_excl(parent, name, LookupBits::CREATE | LookupBits::EXCL)?;
     let d = Dentry::prealloc(parent, name)?;
     let inode = make(&dir)?;
     Ok(Dentry::add(parent, d, Some(inode)))
