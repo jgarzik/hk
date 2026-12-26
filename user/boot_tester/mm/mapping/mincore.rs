@@ -1,0 +1,71 @@
+//! mincore residency of file mappings (Linux mm/mincore.c
+//! mincore_page, __mincore_unmapped_range, can_do_mincore)
+//!
+//! Tests:
+//! - MINCORE_CACHE: a page of a file mapping nobody touched is resident
+//!   if the file's page is in the page cache, shared or private; a hole
+//!   of the file is not
+//! - MINCORE_NOT_OWNER: a caller who neither owns the file nor may
+//!   write it is told every page is resident, the hole included
+
+use crate::harness::verdict_detail;
+use hk_syscall::Space;
+use hk_syscall::{
+    MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDWR, O_TRUNC, PROT_READ, sys_close, sys_exit, sys_fork,
+    sys_ftruncate, sys_mincore, sys_open, sys_pwrite64, sys_setresuid, sys_unlink, sys_wait4,
+};
+
+const P: u64 = 4096;
+
+/// The low bits of mincore's vector for the first four pages of `fd`
+/// mapped with `flags`, as a number of four decimal digits; -1 on error
+fn residency(fd: i32, flags: u32) -> i64 {
+    let mut vm = Space::new();
+    let p = vm.mmap(0, 4 * P, PROT_READ, flags, fd, 0);
+    if p < 0 {
+        return -1;
+    }
+    let mut v = [0u8; 4];
+    let r = sys_mincore(p as u64, 4 * P, &mut v);
+    vm.munmap(p as u64, 4 * P);
+    if r != 0 {
+        return -1;
+    }
+    v.iter().fold(0, |n, &b| n * 10 + i64::from(b & 1))
+}
+
+pub fn run_tests() {
+    let path = c"/tmp/mincore_file";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o444) as i32;
+    let page = [7u8; 4096];
+    // Three pages written, a fourth that is a hole
+    let made = fd >= 0
+        && (0..3).all(|i| sys_pwrite64(fd, &page, i * 4096) == 4096)
+        && sys_ftruncate(fd, 4 * 4096) == 0;
+    if !made {
+        verdict_detail(b"MINCORE_CACHE", false, -1);
+        return;
+    }
+    let (shared, private) = (residency(fd, MAP_SHARED), residency(fd, MAP_PRIVATE));
+    verdict_detail(
+        b"MINCORE_CACHE",
+        shared == 1110 && private == 1110,
+        shared * 10000 + private,
+    );
+    let pid = sys_fork();
+    if pid == 0 {
+        if sys_setresuid(65534, 65534, 65534) != 0 {
+            sys_exit(1);
+        }
+        sys_exit(if residency(fd, MAP_SHARED) == 1111 {
+            0
+        } else {
+            2
+        });
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    verdict_detail(b"MINCORE_NOT_OWNER", st == 0, i64::from(st >> 8));
+    sys_close(fd as u64);
+    sys_unlink(path);
+}

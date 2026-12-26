@@ -6,7 +6,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::fs::{File, FileRef};
-use crate::uaccess::{UserPtr, access_ok};
 
 use super::uapi::{
     MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT, MLOCK_ONFAULT, MREMAP_DONTUNMAP, MREMAP_FIXED,
@@ -1569,72 +1568,4 @@ fn move_mapping(
         super::memory::free_pgtables(mm, &mut tlb, old_addr, old_addr + old_len);
     }
     Ok(())
-}
-
-// mincore syscall
-
-/// mincore syscall - Determine whether pages are resident in memory
-/// (Linux mm/mincore.c)
-///
-/// One byte per page of [addr, addr + length) goes to `vec`, bit 0 set
-/// if the page is mapped. An unaligned start is EINVAL, a range outside
-/// user space ENOMEM, a `vec` outside it EFAULT. The range is done in
-/// chunks of at most one VMA and PAGE_SIZE pages, each copied out with
-/// the mm lock dropped: a hole stops it with ENOMEM, the chunks before
-/// it already copied.
-pub fn sys_mincore(addr: u64, length: u64, vec: UserPtr<u8>) -> KernelResult<()> {
-    if addr & (PAGE_SIZE - 1) != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    if !access_ok(addr, length as usize) {
-        return Err(KernelError::OutOfMemory);
-    }
-    // No overflow: the range is inside user space
-    let pages = length.div_ceil(PAGE_SIZE);
-    if !access_ok(vec.addr(), pages as usize) {
-        return Err(KernelError::BadAddress);
-    }
-    let mm = crate::task::current::current()
-        .mm()
-        .ok_or(KernelError::OutOfMemory)?;
-    mincore_chunks(&mm, addr, pages, vec.addr())
-}
-
-/// Fill `vec` for `pages` pages from `addr`, chunk by chunk
-fn mincore_chunks(
-    mm: &crate::mm::Mm,
-    mut addr: u64,
-    mut pages: u64,
-    mut vec: u64,
-) -> Result<(), KernelError> {
-    let mut buf = alloc::vec![0u8; PAGE_SIZE as usize];
-    while pages > 0 {
-        let n = mincore_chunk(mm, addr, pages.min(PAGE_SIZE), &mut buf)?;
-        crate::uaccess::copy_to_user(vec, &buf[..n])?;
-        pages -= n as u64;
-        vec += n as u64;
-        addr += n as u64 * PAGE_SIZE;
-    }
-    Ok(())
-}
-
-/// Residency of up to `pages` pages from `addr`, within the VMA holding
-/// it (Linux do_mincore), into `buf`: the number of pages done; ENOMEM
-/// if `addr` is in a hole. A protnone page is resident too (Linux
-/// mincore_pte_range).
-fn mincore_chunk(
-    mm: &crate::mm::Mm,
-    addr: u64,
-    pages: u64,
-    buf: &mut [u8],
-) -> Result<usize, KernelError> {
-    let map = mm.mmap_read_killable()?;
-    let vma = map.find_vma(addr).ok_or(KernelError::OutOfMemory)?;
-    let end = vma.end().min(addr + pages * PAGE_SIZE);
-    let n = ((end - addr) / PAGE_SIZE) as usize;
-    let t = crate::mm::pgtable::PgTables::new(mm, &map);
-    for (i, b) in buf[..n].iter_mut().enumerate() {
-        *b = u8::from(super::memory::resident(t, addr + i as u64 * PAGE_SIZE));
-    }
-    Ok(n)
 }

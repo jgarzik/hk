@@ -1563,14 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm::vma::remote::access_remote_vm_read` and `_write` are the pieces.
   `test_remote_cow_race` (`user/boot_tester/mm/accounting/mmlock.rs`)
   skips its `/proc/self/mem` writes when the open fails.
-- **mm: mincore reports mapped pages only** (C1). `mincore_chunk`
-  (`mm/vma/syscall.rs`) takes residency from `memory::resident`: present
-  PTEs and huge PMDs. Linux also reports a file page that is in the page
-  cache though unmapped (__mincore_unmapped_range, mincore_page) and a
-  swap entry whose page is in the swap cache (mincore_swap), and answers
-  "all resident" to a caller who neither owns nor may write the file
-  (can_do_mincore). Look both caches up for absent entries; add
-  can_do_mincore.
 - **mm: swapoff gives up with ENOMEM after a fixed number of passes**
   (C1). `try_to_unuse` (`mm/reclaim/swap/swap_state.rs`) runs a bounded
   loop, then returns ENOMEM, and stops early for a fatal signal only.

@@ -583,6 +583,20 @@ pub(super) fn lookup_entry(m: &AddressSpace, index: u64) -> Lookup {
     }
 }
 
+/// The page of `index` is in core (Linux mincore_page): in the page
+/// cache and uptodate, so that mapping and reading it needs no page-in.
+/// A tmpfs page that was swapped out is, if its page is still in the
+/// swap cache and uptodate.
+pub fn mincore_page(m: &AddressSpace, index: u64) -> bool {
+    match lookup_entry(m, index) {
+        Lookup::None => false,
+        Lookup::Page(f) => uptodate(f.phys_u64()),
+        Lookup::Swap(e) => {
+            crate::mm::reclaim::swap::swap_state::lookup(e).is_some_and(|f| uptodate(f.phys_u64()))
+        }
+    }
+}
+
 /// The first cached resident folio with index in [from, last], with a reference
 /// (skips swapped-out shmem entries)
 pub fn find_get_range(m: &AddressSpace, from: u64, last: u64) -> Option<(u64, Folio)> {

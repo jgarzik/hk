@@ -9,6 +9,7 @@ pub mod huge_page;
 pub mod madvise;
 pub mod memory;
 pub mod mempolicy;
+pub mod mincore;
 pub mod mprotect;
 pub mod mremap;
 pub mod remote;

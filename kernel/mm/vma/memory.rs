@@ -188,14 +188,6 @@ pub fn pgtables_ceiling() -> u64 {
     crate::mm::TASK_SIZE.next_multiple_of(1 << 39)
 }
 
-/// A page is mapped at `addr` in `t` (protnone included)
-pub fn resident(t: PgTables<'_>, addr: u64) -> bool {
-    match t.pte(addr) {
-        Some(p) => paging::pte_present(p.get()),
-        None => t.pmd(addr).is_some_and(|p| p.huge()),
-    }
-}
-
 /// (resident, swapped) 4KB pages of [start, end) in `t` (Linux
 /// MM_*PAGES and MM_SWAPENTS, counted from the tables): a 2MB page
 /// counts its part inside; a 1GB range without tables is skipped whole

@@ -506,7 +506,7 @@ define_syscalls! {
     Membarrier           => (324, 283, crate::task::sched::membarrier::sys_membarrier),
     MemfdCreate          => (319, 279, crate::mm::cache::memfd::sys_memfd_create),
     MigratePages         => (256, 238, crate::mm::vma::mempolicy::sys_migrate_pages),
-    Mincore              => ( 27, 232, crate::mm::vma::syscall::sys_mincore),
+    Mincore              => ( 27, 232, crate::mm::vma::mincore::sys_mincore),
     Mkdir                => ( 83,   -, crate::fs::syscall::sys_mkdir),
     Mkdirat              => (258,  34, crate::fs::syscall::sys_mkdirat),
     Mknod                => (133,   -, crate::fs::syscall::sys_mknod),

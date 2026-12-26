@@ -357,10 +357,15 @@ and the reference rules are in `doc/LOCKING.md` (Address Spaces).
   pages locked); undoing the change merges them again. munmap needs
   its range inside user space (EINVAL), mincore too (ENOMEM; it copies
   out one chunk of at most a VMA and PAGE_SIZE pages at a time, so a
-  hole stops it after the chunks before). A rounded length that wraps
-  is EINVAL (madvise, munmap, mlock), ENOMEM (mprotect, msync) or a
-  no-op (a length that wraps to 0 in mlock/munlock and msync), as in
-  Linux. brk refuses (keeps the break) a break that wraps when
+  hole stops it after the chunks before). mincore
+  (`mm/vma/mincore.rs`) reports a page in core that is mapped, that
+  is unmapped but uptodate in its file's page cache, or that is
+  swapped out with its page still uptodate in the swap cache (a tmpfs
+  page too); of a file the caller neither owns nor could open for
+  writing it reports every page in core (Linux can_do_mincore). A
+  rounded length that wraps is EINVAL (madvise, munmap, mlock), ENOMEM
+  (mprotect, msync) or a no-op (a length that wraps to 0 in
+  mlock/munlock and msync), as in Linux. brk refuses (keeps the break) a break that wraps when
   rounded, lies past TASK_SIZE or RLIMIT_DATA, comes within a page of
   the next mapping, shrinks a heap no longer mapped, or, after
   mlockall(MCL_FUTURE), would lock more than RLIMIT_MEMLOCK allows;
