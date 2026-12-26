@@ -128,8 +128,10 @@ pub trait WaitHandler: Sync + Sized + 'static {
 ///
 /// # Invariants
 /// `wq` is the queue the entry is linked on, or null when unlinked; it
-/// and `link` change only under that queue's lock, and a waker clears
-/// `wq` last (Release). `task` outlives the entry's time on a queue.
+/// and `link` change only under that queue's lock: a linker claims the
+/// entry by setting `wq` first (null to its queue, one winner), and
+/// whoever unlinks it clears `wq` last (Release). `task` outlives the
+/// entry's time on a queue.
 pub struct WaitEntry {
     link: Link,
     /// The waiting task (the entry is unlinked before it can go away)
@@ -296,14 +298,29 @@ impl WaitQueue {
         }
     }
 
-    /// Link `w` unless it is linked (head lock held)
+    /// Link `w` unless it is linked, here or on another queue (head
+    /// lock held). The entry is claimed first, by its queue pointer
+    /// going from null to this queue: an entry is `Sync`, so another
+    /// queue may be linking it under its own lock, and only the claim's
+    /// winner touches `flags` and the link
     fn link(&self, list: &mut List<EntryAdapter>, w: Pin<&WaitEntry>, flags: u8) {
-        if w.is_queued() {
+        let me = core::ptr::from_ref::<Self>(self).cast_mut();
+        if w.wq
+            .compare_exchange(
+                core::ptr::null_mut(),
+                me,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
             return;
         }
         w.flags.set(flags);
         let p = &raw const *w;
-        // SAFETY: pinned, on no list, unlinked before it goes (Drop)
+        // SAFETY: pinned, on no list (claimed above: its queue pointer
+        // was null, and is cleared only after the unlink), unlinked
+        // before it goes (Drop)
         unsafe {
             if flags & WQ_EXCLUSIVE != 0 {
                 list.push_back(p);
@@ -311,10 +328,6 @@ impl WaitQueue {
                 list.push_front(p);
             }
         }
-        w.wq.store(
-            core::ptr::from_ref::<Self>(self).cast_mut(),
-            Ordering::Release,
-        );
     }
 
     /// Register `w` (if not registered) and set the current task's state
@@ -940,5 +953,67 @@ mod relock_tests {
         assert_eq!(g.unlocked(|| 7), 7);
         assert!(l.try_lock().is_none());
         drop(g);
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    extern crate std;
+    use super::{WaitEntry, WaitQueue, WakeOutcome};
+    use crate::task::sched::WakeMode;
+    use core::pin::pin;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts the wakeups that reach it
+    fn count(e: &WaitEntry, _: WakeMode, _: usize) -> WakeOutcome {
+        // SAFETY: `data` is the test's counter, which outlives the entry
+        let n = unsafe { &*core::ptr::with_exposed_provenance::<AtomicUsize>(e.data()) };
+        n.fetch_add(1, Ordering::Relaxed);
+        WakeOutcome::Keep
+    }
+
+    /// An entry linked on one queue is left alone by another
+    #[test]
+    fn linked_entry_is_not_linked_again() {
+        let (q1, q2) = (WaitQueue::new(), WaitQueue::new());
+        let n = AtomicUsize::new(0);
+        let w = pin!(WaitEntry::with_func(
+            Some(count),
+            (&raw const n).expose_provenance()
+        ));
+        q1.add_wait_queue(w.as_ref());
+        q2.add_wait_queue(w.as_ref());
+        assert!(w.is_on(&q1));
+        assert_eq!(q2.wake_all(), 0);
+        assert_eq!(q1.wake_all(), 1);
+        q1.remove_wait_queue(w.as_ref());
+        assert!(!w.is_queued());
+    }
+
+    /// The entry is `Sync`: two queues that link it at the same time do
+    /// not both take it (each list stays whole, and every wakeup that
+    /// finds the entry finds it on the queue it says it is on)
+    #[test]
+    fn two_queues_racing_link_one_entry_once() {
+        let (q1, q2) = (WaitQueue::new(), WaitQueue::new());
+        let n = AtomicUsize::new(0);
+        let w = pin!(WaitEntry::with_func(
+            Some(count),
+            (&raw const n).expose_provenance()
+        ));
+        let w = w.as_ref();
+        std::thread::scope(|s| {
+            for q in [&q1, &q2] {
+                s.spawn(move || {
+                    for _ in 0..200_000 {
+                        q.add_wait_queue(w);
+                        q.remove_wait_queue(w);
+                    }
+                });
+            }
+        });
+        assert!(!w.is_queued());
+        assert_eq!(q1.wake_all() + q2.wake_all(), 0);
+        assert_eq!(n.load(Ordering::Relaxed), 0);
     }
 }

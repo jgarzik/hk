@@ -1725,26 +1725,20 @@ layout (file splits and moves), C6 redesign.
   is a safe trait whose results unsafe code trusts (`doc/UNSAFE.md` rule
   4; `heap::kfree` above them is an `unsafe fn`). Make the fns
   `unsafe fn` with `# Safety` and the trait an `unsafe trait`.
-- **sync: the safe `WaitQueue` link API has unchecked preconditions**
-  (C1). Three holes in `sync/waitqueue.rs` (`doc/UNSAFE.md` rules 4 and
-  5), two of which change the entry's type at every caller:
+- **sync: a `WaitEntry` can outlive its queue or its task** (C1). Two
+  holes in `sync/waitqueue.rs` (`doc/UNSAFE.md` rules 4 and 5), each of
+  which changes the entry's type at every caller:
   (1) An entry keeps a raw pointer to its queue (`wq`), which
   `WaitEntry::drop` locks; `WaitQueue::drop` only debug-asserts that it
-  is empty, and a woken entry keeps the pointer after the wakeup
-  unlinked it, so safe code can free the queue first. Clearing `wq` at
-  the unlink and asserting in release do not close it: the entry's
-  owner can load `wq` just before another CPU's wakeup unlinks the
-  entry and frees the queue. The queue has to outlive the entry by
-  construction: `WaitEntry<'q>` borrowing its queue for stack waiters
-  (the heap users, `io/poll.rs` `PollRegInner` and `net/unix`
-  `peer_wake`, hold the queue's owner and would link through an
-  `unsafe fn`), or queues freed a grace period after their last unlink
-  (Linux: __wake_up_pollfree and RCU).
-  (2) `WaitQueue::link` tests `is_queued` under its own lock, then
-  writes the `flags` cell and pushes with no `Link::claim`, and
-  `WaitEntry` is `Sync`: two queues can link one entry at once. Claim
-  the entry by a compare-and-swap of `wq` (null to this queue) first.
-  (3) A func-less entry holds a raw pointer to the task that made it
+  is empty, so safe code can free a queue an entry is still on.
+  Detaching the entries in `WaitQueue::drop` does not close it: the
+  entry's owner can load `wq` just before another CPU drops the queue.
+  The queue has to outlive the entry by construction: `WaitEntry<'q>`
+  borrowing its queue for stack waiters (the heap users, `io/poll.rs`
+  `PollRegInner` and `net/unix` `peer_wake`, hold the queue's owner and
+  would link through an `unsafe fn`), or queues freed a grace period
+  after their last unlink (Linux: __wake_up_pollfree and RCU).
+  (2) A func-less entry holds a raw pointer to the task that made it
   and is `Send`: moved, it outlives its task. Hold a task reference, or
   make the task's entry a `!Send` type.
 - **arch: asm blocks clobber inputs through `lateout` and undeclared
