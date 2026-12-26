@@ -1636,15 +1636,6 @@ layout (file splits and moves), C6 redesign.
   adapter the raw projection `util::list::Adapter::link_ptr` has, have
   each unlink return the stored pointer, and queue the pointer the run
   queue's reference came from.
-- **x86: PIT calibration trusts an interval it did not watch** (C1).
-  `pit::wait_ms` (`arch/x86_64/pit.rs`) starts the one-shot, then runs
-  the caller's clock read; a stall between the two (an SMI, a
-  descheduled vCPU) ends the interval before it is timed, giving a
-  zero or bogus TSC and LAPIC timer rate (`tsc::calibrate`,
-  `lapic.rs`). A count of 0 ms loads 65536. Linux pit_calibrate_tsc
-  counts its polls of the gate and rejects a run with too few, and the
-  caller tries again. `tsc::after_ms` multiplies unchecked and its
-  users compare without wrap.
 - **task: a process whose leader is a zombie stops anchoring its
   group** (C1). `orphaned_in` (`task/pgrp.rs`) skips every zombie
   member; Linux will_become_orphaned_pgrp skips one only if its thread

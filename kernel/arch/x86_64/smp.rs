@@ -192,8 +192,8 @@ fn start_ap(lapic: &LocalApic, apic_id: u32) -> bool {
 
 /// Wait up to `timeout_ms` for the AP being started to signal ready
 fn wait_for_ap(timeout_ms: u32) -> bool {
-    let deadline = super::tsc::after_ms(timeout_ms);
-    while super::tsc::read_tsc() < deadline {
+    let span = super::tsc::Span::ms(timeout_ms);
+    while !span.over() {
         if AP_READY.load(Ordering::Acquire) != 0 {
             return true;
         }

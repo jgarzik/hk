@@ -319,20 +319,55 @@ impl LocalApic {
         self.read(LAPIC_TIMER_CURRENT)
     }
 
+    /// The timer's count gone by since it was started from the top,
+    /// with the TSC at that read. The count is read between two TSC
+    /// reads and the closest pair of a few tries is kept (Linux
+    /// tsc_read_refs), so a stall at the read costs a retry, not an
+    /// error.
+    fn sample(&self) -> (u64, u32) {
+        let mut best = (u64::MAX, 0, 0);
+        for _ in 0..5 {
+            let t1 = super::tsc::read_tsc();
+            let gone = u32::MAX - self.timer_current();
+            let t2 = super::tsc::read_tsc();
+            let width = t2.wrapping_sub(t1);
+            if width < best.0 {
+                best = (width, t2, gone);
+            }
+        }
+        (best.1, best.2)
+    }
+
     /// The LAPIC timer's ticks per millisecond at divider 16, counted
-    /// over one PIT interval
+    /// against the TSC (Linux calibrate_APIC_clock polls the TSC for
+    /// its interval the same way). Both counters are read together at
+    /// each end and the rate is their ratio, so a stall in between
+    /// stretches both alike. Panics if the timer does not count: the
+    /// tick has no other source.
     pub fn calibrate_timer(&self) -> u32 {
         const CALIBRATION_MS: u32 = 10;
         self.write(LAPIC_TIMER_DIV, TIMER_DIV_16);
         // Masked: it only counts
         self.write(LAPIC_TIMER_LVT, TIMER_MASKED);
-        // Down from the top while the PIT times the interval
-        super::pit::wait_ms(CALIBRATION_MS, || self.write(LAPIC_TIMER_INIT, u32::MAX));
-        let elapsed = u32::MAX - self.timer_current();
+        // Down from the top
+        self.write(LAPIC_TIMER_INIT, u32::MAX);
+        let (t1, c1) = self.sample();
+        super::tsc::delay_ms(CALIBRATION_MS);
+        let (t2, c2) = self.sample();
         // Stop the timer
         self.write(LAPIC_TIMER_INIT, 0);
-        elapsed / CALIBRATION_MS
+        let gone = c2.saturating_sub(c1);
+        let per_ms = ticks_per_ms(gone, t2.wrapping_sub(t1), super::tsc::hz());
+        assert!(per_ms > 0, "LAPIC timer does not count");
+        per_ms
     }
+}
+
+/// A timer that counted `ticks` while a clock of `hz` ticks a second
+/// counted `clock`: its ticks per millisecond (0 if neither moved)
+fn ticks_per_ms(ticks: u32, clock: u64, hz: u64) -> u32 {
+    let per_ms = u128::from(ticks) * u128::from(hz) / (u128::from(clock.max(1)) * 1000);
+    u32::try_from(per_ms).unwrap_or(u32::MAX)
 }
 
 /// IA32_APIC_BASE MSR: the APIC is enabled (EN), in x2APIC mode (EXTD)
@@ -504,14 +539,14 @@ pub fn current_apic_id() -> u32 {
 pub fn calibrate_and_start_timer(vector: u8, interval_ms: u32) -> u32 {
     let lapic = LocalApic::get();
 
-    // Calibrate timer against PIT
+    // Calibrate the timer against the TSC
     let ticks_per_ms = lapic.calibrate_timer();
 
     // Store calibration for APs
     LAPIC_TICKS_PER_MS.store(ticks_per_ms, Ordering::SeqCst);
 
     // Calculate initial count for desired interval
-    let initial_count = ticks_per_ms * interval_ms;
+    let initial_count = ticks_per_ms.saturating_mul(interval_ms);
 
     // Start the one-shot timer with divider 16 (same as calibration)
     lapic.start_timer_oneshot(vector, initial_count, TIMER_DIV_16);
@@ -527,7 +562,7 @@ pub fn start_timer_on_ap(vector: u8, interval_ms: u32) {
     assert!(ticks_per_ms > 0, "LAPIC timer not calibrated");
 
     let lapic = LocalApic::get();
-    let initial_count = ticks_per_ms * interval_ms;
+    let initial_count = ticks_per_ms.saturating_mul(interval_ms);
     lapic.start_timer_oneshot(vector, initial_count, TIMER_DIV_16);
 }
 
@@ -538,4 +573,20 @@ pub fn set_next_event(delta_ns: u64) {
     let count =
         (u128::from(delta_ns) * u128::from(per_ms) / 1_000_000).clamp(1, u128::from(u32::MAX));
     LocalApic::get().write(LAPIC_TIMER_INIT, count as u32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ticks_per_ms;
+
+    #[test]
+    fn timer_rate_is_the_ratio_of_the_counts() {
+        // 10 ms of a 3 GHz clock, a timer at 62.5 MHz
+        assert_eq!(ticks_per_ms(625_000, 30_000_000, 3_000_000_000), 62_500);
+        // The interval ran long (a stall): both counted on, same rate
+        assert_eq!(ticks_per_ms(1_250_000, 60_000_000, 3_000_000_000), 62_500);
+        // A timer that does not count, a clock that did not move
+        assert_eq!(ticks_per_ms(0, 30_000_000, 3_000_000_000), 0);
+        assert_eq!(ticks_per_ms(u32::MAX, 0, u64::MAX), u32::MAX);
+    }
 }
