@@ -35,7 +35,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::pgdat::{NR_ZONES, ZoneType};
 use crate::mm::PhysAddr;
-use crate::mm::alloc::page::{Page, PageFlags, frame_virt_ptr, put_mapping};
+use crate::mm::alloc::page::{Page, PageFlags, frame_virt_ptr};
 use crate::sync::IrqSpinlock;
 
 /// Largest block order (2^10 pages = 4MB, Linux MAX_PAGE_ORDER)
@@ -612,7 +612,7 @@ impl Zone {
                     crate::mm::memcontrol::uncharge_page_tag(tail_memcg, 1);
                 }
             }
-            put_mapping(pg.free_prepare());
+            drop(pg.free_prepare());
         }
         if order == 0 {
             self.pcp_free(pfn);

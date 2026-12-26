@@ -1270,7 +1270,9 @@ impl File {
         }
         f_mut.sample_wb_err();
         if let Err(e) = init(f_mut) {
-            // SAFETY: drop initialized `File` before returning the slab slot.
+            // SAFETY: `slot` is the initialized `File` in `obj`, an
+            // object of `FILP_CACHE` this function allocated and has
+            // not published: dropped, then freed, once
             unsafe {
                 core::ptr::drop_in_place(slot);
                 crate::mm::alloc::slab::FILP_CACHE.free(obj.cast());
@@ -1632,15 +1634,23 @@ fn release(f: Last) {
     // readers that may still hold its address touch only its count,
     // outside the file; dropped once, as `f` is consumed
     unsafe { core::ptr::drop_in_place(p) };
-    file_free(p);
+    // SAFETY: a file from `FILP_CACHE` (every `File` is), dropped just
+    // above and owned by no one else
+    unsafe { file_free(p) };
 }
 
 /// Give a released file's memory back to the file cache (Linux
 /// file_free: kmem_cache_free(filp_cache)), to be reused at once: its
 /// count stays 0 there (type-stable), so an RCU reader that loaded its
 /// address finds no file to count until a new one is put there
-fn file_free(p: *mut File) {
-    crate::mm::alloc::slab::FILP_CACHE.free(p.cast());
+///
+/// # Safety
+/// `p` came from `FILP_CACHE`, its `File` has been dropped, and it is
+/// freed once.
+unsafe fn file_free(p: *mut File) {
+    // SAFETY: an object of `FILP_CACHE`, freed once (the caller's
+    // contract)
+    unsafe { crate::mm::alloc::slab::FILP_CACHE.free(p.cast()) };
 }
 
 /// Queue the release of `f` (Linux __fput_deferred)

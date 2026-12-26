@@ -581,14 +581,16 @@ impl Page {
     /// so an already-installed `AnonVma` is never overwritten/dropped while
     /// concurrent `get_anon_vma()` readers load `mapping` lock-free.
     pub fn set_anon_mapping(&self, anon_vma: &Arc<AnonVma>) {
-        let ptr = Arc::into_raw(anon_vma.clone()) as u64 | 1;
+        let av = anon_vma.clone();
+        let ptr = Arc::as_ptr(&av) as u64 | 1;
         self.set_flag(PageFlags::ANON);
         if self
             .mapping
             .compare_exchange(0, ptr, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+            .is_ok()
         {
-            put_mapping(ptr);
+            // The page's reference now, until `take_anon` gets the word
+            core::mem::forget(av);
         }
     }
 
@@ -618,13 +620,16 @@ impl Page {
     pub fn clear_mapping(&self) {
         let old = self.mapping.swap(0, Ordering::AcqRel);
         self.clear_flag(PageFlags::ANON);
-        put_mapping(old);
+        // SAFETY: the word just swapped out of this page's `mapping`
+        drop(unsafe { take_anon(old) });
     }
 
     /// Detach the mapping, flags and counts of a page about to be freed;
-    /// the returned mapping word goes to `put_mapping` once no allocator
-    /// lock is held (it may free an `AnonVma`)
-    pub fn free_prepare(&self) -> u64 {
+    /// the page's `anon_vma` reference, if it had one, is returned to
+    /// be dropped once no allocator lock is held (the drop may free the
+    /// `AnonVma`)
+    #[must_use = "the page's anon_vma reference is dropped outside allocator locks"]
+    pub fn free_prepare(&self) -> Option<Arc<AnonVma>> {
         let old = self.mapping.swap(0, Ordering::AcqRel);
         self.flags.store(0, Ordering::Relaxed);
         // Linux free_page_is_bad
@@ -632,7 +637,8 @@ impl Page {
         assert!(self.mapcount() == 0, "mmcheck: mapped page freed");
         self.mapcount.store(0, Ordering::Relaxed);
         self.index.store(0, Ordering::Relaxed);
-        old
+        // SAFETY: the word just swapped out of this page's `mapping`
+        unsafe { take_anon(old) }
     }
 
     // Owner-typed views over overloaded union-like fields
@@ -1819,12 +1825,21 @@ pub unsafe fn copy_from_frame_racy(dst: &mut [u8], phys: PhysAddr, off: usize) {
     }
 }
 
-/// Release a mapping word taken off a page: an `anon_vma` reference
-pub fn put_mapping(word: u64) {
-    if word & 1 != 0 && word & !1 != 0 {
-        // SAFETY: anonymous mappings hold one reference (`set_anon_mapping`)
-        unsafe { Arc::decrement_strong_count((word & !1) as *const AnonVma) };
+/// The `anon_vma` reference a mapping word taken off a page carries:
+/// None for a word that is not an anonymous mapping
+///
+/// # Safety
+/// `word` was swapped out of a page's `mapping`, so the reference an
+/// anonymous page holds (`Page::set_anon_mapping`) is the caller's to
+/// take, once.
+unsafe fn take_anon(word: u64) -> Option<Arc<AnonVma>> {
+    if word & 1 == 0 || word & !1 == 0 {
+        return None;
     }
+    // SAFETY: `set_anon_mapping` stored `Arc::as_ptr() | 1` and left
+    // its reference with the page; the swap took it off (the caller's
+    // contract)
+    Some(unsafe { Arc::from_raw((word & !1) as *const AnonVma) })
 }
 
 // vmemmap
@@ -2229,7 +2244,7 @@ mod tests {
         page.clear_flag(PageFlags::ANON_EXCL);
         assert!(!page.anon_exclusive());
         page.set_anon_exclusive();
-        put_mapping(page.free_prepare());
+        drop(page.free_prepare());
         assert!(!page.anon_exclusive());
     }
 
@@ -2246,7 +2261,7 @@ mod tests {
         assert_eq!(page.mapcount(), 0);
         assert_eq!(page.index(), 0);
         assert_eq!(Arc::strong_count(&av), 2);
-        put_mapping(m);
+        assert!(m.is_some_and(|m| Arc::ptr_eq(&m, &av)));
         assert_eq!(Arc::strong_count(&av), 1);
     }
 

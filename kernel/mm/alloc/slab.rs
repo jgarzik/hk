@@ -44,13 +44,28 @@ const KEEP_EMPTY: usize = 2;
 
 /// Where slabs come from: the page allocator through the direct map
 /// (host tests use their own)
-pub trait SlabPages: Sync {
+///
+/// # Safety
+/// A cache writes its objects into the blocks `alloc` returns and keeps
+/// its slab state in the struct pages `page` returns, so an
+/// implementation must make sure that:
+/// - a block from `alloc(order, _)` is 2^order pages of memory, aligned
+///   to its size, valid for reads and writes and used by nothing else
+///   until it is given to `free`;
+/// - `page(base)` of such a block is its head struct page, the same
+///   one each time and no other block's, and `base` of that page is
+///   the block's address.
+pub unsafe trait SlabPages: Sync {
     /// A naturally aligned block of 2^order pages (its virtual
     /// address), with `gfp` added to the heap's own flags
     /// (`Gfp::NORETRY` from a caller with a fallback)
     fn alloc(&self, order: u32, gfp: Gfp) -> Option<usize>;
     /// Give back a block from `alloc`
-    fn free(&self, base: usize, order: u32);
+    ///
+    /// # Safety
+    /// `base` came from `alloc(order, _)` of this source, is given
+    /// back once, and nothing uses the block any more.
+    unsafe fn free(&self, base: usize, order: u32);
     /// The struct page of the block at `base`
     fn page(&self, base: usize) -> &Page;
     /// The block whose first struct page is `pg` (Linux slab_address)
@@ -453,7 +468,9 @@ impl KmemCache {
     fn release(&self, base: usize) {
         self.slab(base).deinit();
         self.nr_slabs.fetch_sub(1, Ordering::Relaxed);
-        self.src.free(base, self.order);
+        // SAFETY: a slab of this cache, so a block from `src.alloc` of
+        // this order (`grow`); empty and off every list, released once
+        unsafe { self.src.free(base, self.order) };
     }
 
     // Allocation and free
@@ -550,7 +567,11 @@ impl KmemCache {
     }
 
     /// Free an object of this cache
-    pub fn free(&self, obj: *mut u8) {
+    ///
+    /// # Safety
+    /// `obj` came from this cache's `alloc` or `alloc_gfp`, is freed
+    /// once, and nothing uses it any more.
+    pub unsafe fn free(&self, obj: *mut u8) {
         let _irq = local_irq_guard();
         // SAFETY: interrupts are off
         match unsafe { self.array() } {
@@ -634,13 +655,17 @@ pub(crate) fn heap_gfp() -> Gfp {
     Gfp::KERNEL
 }
 
-impl SlabPages for KernelPages {
+// SAFETY: a block is 2^order frames the page allocator handed out,
+// naturally aligned, reached through the direct map and no one else's
+// until freed; `page` and `base` convert between the block's address
+// and its first frame's struct page, one to one
+unsafe impl SlabPages for KernelPages {
     fn alloc(&self, order: u32, gfp: Gfp) -> Option<usize> {
         let pa = crate::FRAME_ALLOCATOR.alloc_pages(order, heap_gfp() | Gfp::HEAP | gfp)?;
         Some(crate::arch::phys_to_virt(pa) as usize)
     }
 
-    fn free(&self, base: usize, order: u32) {
+    unsafe fn free(&self, base: usize, order: u32) {
         crate::FRAME_ALLOCATOR.free_pages(crate::arch::virt_to_phys(base as u64), order);
     }
 
@@ -816,9 +841,15 @@ pub fn kmalloc(size: usize, align: usize, gfp: Gfp) -> *mut u8 {
 }
 
 /// Free what `kmalloc(size, align)` returned
-pub fn kfree(ptr: *mut u8, size: usize, align: usize) {
+///
+/// # Safety
+/// `ptr` is a non-null pointer `kmalloc` returned for this `size` and
+/// `align`, is freed once, and nothing uses the memory any more.
+pub unsafe fn kfree(ptr: *mut u8, size: usize, align: usize) {
     match cache_for(size, align) {
-        Some(c) => c.free(ptr),
+        // SAFETY: `kmalloc` took it from this cache, the one of its
+        // size and alignment (the caller's contract)
+        Some(c) => unsafe { c.free(ptr) },
         None => {
             let pa = crate::arch::virt_to_phys(ptr as u64);
             crate::FRAME_ALLOCATOR.free_pages(pa, large_order(size, align));
@@ -968,7 +999,10 @@ pub mod tests {
     /// The host tests' pages for `FILP_CACHE` and the like
     pub static HOST_PAGES: HostPages = HostPages::empty();
 
-    impl SlabPages for HostPages {
+    // SAFETY: a block is a fresh host allocation of 4096 << order
+    // bytes aligned to its size, with a struct page of its own in
+    // `pages` under its address until freed
+    unsafe impl SlabPages for HostPages {
         fn alloc(&self, order: u32, _gfp: Gfp) -> Option<usize> {
             let l = Layout::from_size_align(4096 << order, 4096 << order).unwrap();
             // SAFETY: non-zero power-of-two layout for host test slab page.
@@ -978,7 +1012,7 @@ pub mod tests {
             self.live.fetch_add(1, Ordering::Relaxed);
             Some(p)
         }
-        fn free(&self, base: usize, order: u32) {
+        unsafe fn free(&self, base: usize, order: u32) {
             let l = Layout::from_size_align(4096 << order, 4096 << order).unwrap();
             self.pages.lock().unwrap().remove(&base).unwrap();
             self.live.fetch_sub(1, Ordering::Relaxed);
@@ -1078,7 +1112,8 @@ pub mod tests {
             unsafe { (*(o as *mut Stable)).body = [!0; 7] };
         }
         for &o in &v {
-            c.free(o as *mut u8);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o as *mut u8) };
             // Freed: still what its user left
             assert_eq!(state(o).load(Ordering::Relaxed), o as u64);
         }
@@ -1103,11 +1138,13 @@ pub mod tests {
         let bytes = c.bytes();
         let (a, b) = v.split_at(v.len() / 2);
         for &o in a {
-            c.free(o as *mut u8);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o as *mut u8) };
         }
         // Slabs emptied after the first ones were queued
         for &o in b {
-            c.free(o as *mut u8);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o as *mut u8) };
         }
         assert_eq!(src.live.load(Ordering::Relaxed), slabs, "none back yet");
         assert_eq!(c.bytes(), bytes, "counted until given back");
@@ -1145,7 +1182,8 @@ pub mod tests {
                         };
                         std::thread::yield_now();
                         assert_eq!(a.load(Ordering::Relaxed), mark, "an object with two owners");
-                        c.free(o.cast());
+                        // SAFETY: an object of `c`, freed once
+                        unsafe { c.free(o.cast()) };
                     }
                 });
             }
@@ -1171,7 +1209,8 @@ pub mod tests {
         }
         let slabs = src.live.load(Ordering::Relaxed);
         for o in v.drain(..) {
-            c.free(o as *mut u8);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o as *mut u8) };
         }
         // Empty slabs went back (but a few kept and the CPU's array)
         let left = src.live.load(Ordering::Relaxed);
@@ -1180,7 +1219,8 @@ pub mod tests {
         let before = src.live.load(Ordering::Relaxed);
         for _ in 0..10_000 {
             let o = c.alloc();
-            c.free(o);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o) };
         }
         assert_eq!(src.live.load(Ordering::Relaxed), before);
     }
@@ -1195,7 +1235,8 @@ pub mod tests {
         assert_eq!(src.live.load(Ordering::Relaxed), 3);
         assert_eq!(c.bytes(), 3 * 32768);
         for o in v {
-            c.free(o as *mut u8);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o as *mut u8) };
         }
     }
 
@@ -1206,7 +1247,8 @@ pub mod tests {
         let slabs = src.live.load(Ordering::Relaxed);
         // Free every other object: slabs become partial, none empty
         for &o in v.iter().step_by(2) {
-            c.free(o as *mut u8);
+            // SAFETY: an object of `c`, freed once
+            unsafe { c.free(o as *mut u8) };
         }
         for _ in 0..32 {
             assert!(!c.alloc().is_null());

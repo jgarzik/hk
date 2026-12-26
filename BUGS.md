@@ -1566,20 +1566,13 @@ layout (file splits and moves), C6 redesign.
 - **mm: a page's mapping word becomes a reference with no page reference
   proven** (C1). `Page::get_anon_vma` (`mm/alloc/page.rs`) is safe and
   takes an `Arc` count from the mapping word; with no reference on the
-  page a racing free drops that count first (`put_mapping`) and slab
-  reuses the word. `rmap_walk` (`mm/vma/rmap.rs`) and
+  page a racing free drops that count first (`Page::free_prepare`) and
+  slab reuses the word. `rmap_walk` (`mm/vma/rmap.rs`) and
   `filemap::folio_mapping` (`mm/cache/filemap.rs`) are safe, take a
   physical address and say "the caller holds a reference" in prose
   (`doc/UNSAFE.md` rule 4). Linux folio_get_anon_vma takes rcu_read_lock
   and atomic_inc_not_zero. Take `&Folio` or `&FolioLock` as the proof,
   or make them `unsafe fn`.
-- **mm: safe functions free or unref through a raw pointer or integer**
-  (C1). `slab::kfree` and `KmemCache::free` (`mm/alloc/slab.rs`) are
-  safe pub fns that free any `*mut u8`; `put_mapping`
-  (`mm/alloc/page.rs`) drops an `Arc` count at any odd word; `SlabPages`
-  is a safe trait whose results unsafe code trusts (`doc/UNSAFE.md` rule
-  4; `heap::kfree` above them is an `unsafe fn`). Make the fns
-  `unsafe fn` with `# Safety` and the trait an `unsafe trait`.
 - **sync: a `WaitEntry` can outlive its queue or its task** (C1). Two
   holes in `sync/waitqueue.rs` (`doc/UNSAFE.md` rules 4 and 5), each of
   which changes the entry's type at every caller:

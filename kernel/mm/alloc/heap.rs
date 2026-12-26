@@ -354,7 +354,9 @@ pub unsafe fn kfree(p: core::ptr::NonNull<u8>, size: usize) {
             alloc::alloc::dealloc(p.as_ptr(), l);
         }
     } else {
-        crate::mm::alloc::slab::kfree(p.as_ptr(), size, 1);
+        // SAFETY: `kzalloc(size)` took it from `slab::kmalloc(size, 1)`;
+        // freed once and used no more (the caller's contract)
+        unsafe { crate::mm::alloc::slab::kfree(p.as_ptr(), size, 1) };
     }
 }
 
@@ -386,7 +388,10 @@ unsafe impl GlobalAlloc for KernelAlloc {
             // block it is; freed once (GlobalAlloc::dealloc's contract)
             unsafe { crate::mm::alloc::vmalloc::free(ptr, layout.size()) };
         } else {
-            crate::mm::alloc::slab::kfree(ptr, layout.size(), layout.align());
+            // SAFETY: not the arena's and not vmalloc's, so `alloc`
+            // took it from `slab::kmalloc` with this layout; freed once
+            // (GlobalAlloc::dealloc's contract)
+            unsafe { crate::mm::alloc::slab::kfree(ptr, layout.size(), layout.align()) };
         }
     }
 
