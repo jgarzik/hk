@@ -267,13 +267,16 @@ export_symbol!(hk_dma_max_mapping_size);
 /// Read one byte from x86 I/O port `port` (returns `0xff` on non-x86).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_ioport_inb(port: u16) -> u8 {
-    crate::arch::ioport_inb(port)
+    // SAFETY: the driver's side of the module ABI (declared `safe` in
+    // `hk_abi`, so not checkable here): a port of the device it drives
+    unsafe { crate::arch::ioport_inb(port) }
 }
 export_symbol!(hk_ioport_inb);
 
 /// Write one byte to x86 I/O port `port` (no-op on non-x86).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_ioport_outb(port: u16, val: u8) {
-    crate::arch::ioport_outb(port, val);
+    // SAFETY: as `hk_ioport_inb`
+    unsafe { crate::arch::ioport_outb(port, val) };
 }
 export_symbol!(hk_ioport_outb);

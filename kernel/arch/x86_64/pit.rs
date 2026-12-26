@@ -6,15 +6,19 @@
 //! one wired to IRQ 0, is stopped at boot ([`stop`]): the scheduler's
 //! tick is the LAPIC timer, and nothing takes IRQ 0.
 
-use super::io::{inb, outb};
+use super::io::PortRange;
 
 /// PIT I/O ports
-const PIT_CHANNEL0: u16 = 0x40;
-const PIT_CHANNEL2: u16 = 0x42;
-const PIT_COMMAND: u16 = 0x43;
+// SAFETY: the 8254's four ports; this file is its only driver
+const PIT: PortRange = unsafe { PortRange::new(0x40, 4) };
+const PIT_CHANNEL0: u16 = 0;
+const PIT_CHANNEL2: u16 = 2;
+const PIT_COMMAND: u16 = 3;
 
 /// Channel 2's gate and output are in the keyboard controller's port B
-const PORT_B: u16 = 0x61;
+// SAFETY: port B (the speaker and channel 2 gate bits): this file
+// writes it only inside `wait_ms`, at boot, and puts it back
+const PORT_B: PortRange = unsafe { PortRange::new(0x61, 1) };
 /// Gate of channel 2: the count runs while it is set
 const PORT_B_GATE2: u8 = 0x01;
 /// Channel 2's output drives the speaker
@@ -44,10 +48,10 @@ const PIT_CMD_CHANNEL0_ONESHOT: u8 = 0x30;
 /// its next interrupt, so the mode is written, a count, and the mode
 /// again, as Linux does. For the boot CPU, before interrupts are on.
 pub fn stop() {
-    outb(PIT_COMMAND, PIT_CMD_CHANNEL0_ONESHOT);
-    outb(PIT_CHANNEL0, 0);
-    outb(PIT_CHANNEL0, 0);
-    outb(PIT_COMMAND, PIT_CMD_CHANNEL0_ONESHOT);
+    PIT.outb(PIT_COMMAND, PIT_CMD_CHANNEL0_ONESHOT);
+    PIT.outb(PIT_CHANNEL0, 0);
+    PIT.outb(PIT_CHANNEL0, 0);
+    PIT.outb(PIT_COMMAND, PIT_CMD_CHANNEL0_ONESHOT);
 }
 
 /// Busy-wait `ms` milliseconds (at most [`MAX_WAIT_MS`]) on a one-shot
@@ -60,18 +64,18 @@ pub fn stop() {
 pub fn wait_ms(ms: u32, started: impl FnOnce()) {
     assert!(ms <= MAX_WAIT_MS, "a PIT one-shot of {ms} ms");
     let count = PIT_FREQUENCY * ms / 1000;
-    let port_b = inb(PORT_B);
-    outb(
-        PORT_B,
+    let port_b = PORT_B.inb(0);
+    PORT_B.outb(
+        0,
         (port_b & !(PORT_B_GATE2 | PORT_B_SPEAKER)) | PORT_B_GATE2,
     );
-    outb(PIT_COMMAND, PIT_CMD_CHANNEL2_ONESHOT);
+    PIT.outb(PIT_COMMAND, PIT_CMD_CHANNEL2_ONESHOT);
     // The count starts when its high byte is loaded
-    outb(PIT_CHANNEL2, (count & 0xFF) as u8);
-    outb(PIT_CHANNEL2, ((count >> 8) & 0xFF) as u8);
+    PIT.outb(PIT_CHANNEL2, (count & 0xFF) as u8);
+    PIT.outb(PIT_CHANNEL2, ((count >> 8) & 0xFF) as u8);
     started();
-    while inb(PORT_B) & PORT_B_OUT2 == 0 {
+    while PORT_B.inb(0) & PORT_B_OUT2 == 0 {
         core::hint::spin_loop();
     }
-    outb(PORT_B, port_b);
+    PORT_B.outb(0, port_b);
 }

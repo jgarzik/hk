@@ -463,8 +463,8 @@ pub use aarch64::ipi;
 const _: () = {
     let _: fn() -> &'static [alloc::sync::Arc<crate::tty::Tty>] = serial_ttys;
     let _: fn(u16, u8, bool, &mut [u8; 4]) -> usize = emulate_raw_scancode;
-    let _: fn(u16) -> u8 = ioport_inb;
-    let _: fn(u16, u8) = ioport_outb;
+    let _: unsafe fn(u16) -> u8 = ioport_inb;
+    let _: unsafe fn(u16, u8) = ioport_outb;
     let _: fn(i32) -> i32 = irq_canonicalize;
     let _: fn(u64) = clockevent_next;
     let _: fn(&[u32], &mut alloc::string::String) = show_cpuinfo;

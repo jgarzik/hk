@@ -1765,23 +1765,6 @@ layout (file splits and moves), C6 redesign.
   with `# Safety`; its callers are the page-table code (`mm/pgtable`:
   `walker.rs` and its two test arches, `gather.rs`, `mod.rs`), each of
   which has to say why its frame is unreachable.
-- **arch: port I/O is a safe fn to any port, also in the module ABI**
-  (C1). `outb`, `outw`, `outl` and the reads (`arch/x86_64/io.rs`) are
-  safe pub fns, though a write to the PCI conf1 ports reaches BARs and
-  bus mastering (`doc/UNSAFE.md` rule 4); MMIO needs the `unsafe`
-  `IoMem::new`. Linux claims a port range first (__request_region).
-  The callers hold their ports three ways: fixed ranges (`pic.rs`,
-  `pit.rs`, `rtc.rs`, `vgacon.rs`, conf1 in `pci_conf.rs`, the reset
-  and keyboard ports of `power.rs`), a probed base (`serial.rs`), and
-  ports the firmware names (`hw/acpi/hw.rs` through its port trait,
-  implemented in `power.rs`: the FADT's PM1, GPE and SMI command
-  blocks, the reset register). Add a port-range type to `io.rs` (base
-  and length; an `unsafe` constructor by which the caller owns the
-  range; safe reads and writes checked against it), make the raw fns
-  `unsafe`, give each driver its ranges once, build the ACPI ranges
-  where the FADT is parsed and have the port trait take a range. The
-  module exports stay as they are until the ABI changes (Module
-  loading and unloading gaps).
 - **io: io_uring CLOSE ignores file_index** (C1). `prep_close`
   (`io/io_uring/ops.rs`) keeps `sqe.fd` only and refuses
   IOSQE_FIXED_FILE, so liburing's close_direct (fd 0, file_index the

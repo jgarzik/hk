@@ -541,15 +541,23 @@ pub fn irq_canonicalize(irq: i32) -> i32 {
 }
 
 /// Read one byte from an x86 I/O port.
+///
+/// # Safety
+/// As [`io::inb`].
 #[inline]
-pub fn ioport_inb(port: u16) -> u8 {
-    io::inb(port)
+pub unsafe fn ioport_inb(port: u16) -> u8 {
+    // SAFETY: the caller's contract
+    unsafe { io::inb(port) }
 }
 
 /// Write one byte to an x86 I/O port.
+///
+/// # Safety
+/// As [`io::outb`].
 #[inline]
-pub fn ioport_outb(port: u16, val: u8) {
-    io::outb(port, val);
+pub unsafe fn ioport_outb(port: u16, val: u8) {
+    // SAFETY: the caller's contract
+    unsafe { io::outb(port, val) };
 }
 
 #[rustfmt::skip]

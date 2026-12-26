@@ -21,7 +21,7 @@ use crate::tty::vt::vc::VcState;
 use crate::util::error::KernelError;
 
 #[cfg(not(test))]
-use super::io::{inb, outb};
+use super::io::PortRange;
 
 /// VGA text buffer physical address (color mode).
 const VGA_BUFFER_PHYS: u64 = 0xB8000;
@@ -37,6 +37,25 @@ pub const VGA_HEIGHT: usize = 25;
 const VGA_MAP_BYTES: usize = 0x8000;
 #[cfg(test)]
 const VGA_BUFFER_BYTES: usize = VGA_WIDTH * VGA_HEIGHT * 2;
+
+/// The VGA registers, 3C0..3DA (color mode)
+// SAFETY: the VGA's own ports; this console is their only driver
+#[cfg(not(test))]
+const VGA: PortRange = unsafe { PortRange::new(VGA_BASE, 0x1B) };
+#[cfg(not(test))]
+const VGA_BASE: u16 = 0x3C0;
+
+/// Write VGA port `port` (one of the constants below)
+#[cfg(not(test))]
+fn outb(port: u16, val: u8) {
+    VGA.outb(port.wrapping_sub(VGA_BASE), val);
+}
+
+/// Read VGA port `port`
+#[cfg(not(test))]
+fn inb(port: u16) -> u8 {
+    VGA.inb(port.wrapping_sub(VGA_BASE))
+}
 
 /// CRT Controller ports (color mode).
 #[cfg(not(test))]

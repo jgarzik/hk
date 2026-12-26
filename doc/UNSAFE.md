@@ -46,6 +46,7 @@ abstraction instead, and the callers stay safe. The usual wrapper shapes are:
 | `Pod` byte views (`util/pod.rs`, `modules/hk_mod/pod.rs`) | marker trait |
 | `IoMem` registers (`hw/mmio.rs`, `modules/hk_mod/dma.rs`; ordered `read*`/`write*` plus `*_relaxed` variants) | checked volatile |
 | `IoRemap` (`hw/mmio.rs`, Linux pci_ioremap_bar / iounmap; Rust-for-Linux `io::mem::IoMem`) | owned register mapping, never copied out, unmapped on drop |
+| `PortRange` (`arch/x86_64/io.rs`, Linux request_region; the raw `inb`/`outb` family is `unsafe`) | a driver's own I/O ports: `unsafe` constructor, range-checked reads and writes |
 | `DmaAddr`, `DmaBox`, `DmaRing<T: Pod>`, `DmaRingView<T: Pod>`, `DmaMapping` (`hw/dma.rs`, `modules/hk_mod/dma.rs`; Rust-for-Linux `CoherentAllocation`) | private-constructor device addresses, owned coherent buffers and volatile descriptor rings freed on drop, RAII streaming mappings unmapped on drop |
 | page-table `PgTables` / `Pte` / `PteTable` / `Pmd` / `Dir`, `PgPrune` (`mm/pgtable/mod.rs`) | typed handle borrowing the lock |
 | vmalloc-area range `VmArea` (`mm/alloc/vmalloc.rs`, Linux vm_struct) | ownership token |

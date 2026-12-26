@@ -10,7 +10,7 @@
 
 use core::arch::asm;
 
-use super::io::{inb, inw, outb, outw};
+use super::io::{self, PortRange};
 use crate::arch::PowerInfo;
 use crate::hw::acpi::aml::SleepType;
 use crate::hw::acpi::hw::{self, PmRegs, PortIo, ResetReg, Space};
@@ -30,24 +30,30 @@ struct Power {
 /// and the reset value
 #[derive(Clone, Copy)]
 enum Reset {
-    Io(u16, u8),
+    Io(PortRange, u8),
     Mem(IoMem, u8),
 }
 
 static POWER: spin::Once<Power> = spin::Once::new();
 
-/// The CPU's I/O ports
+/// The CPU's I/O ports, for the ACPI fixed hardware: `hw::acpi::hw`
+/// is given it with `POWER`'s register blocks only, which are the
+/// FADT's
 struct Ports;
 
 impl PortIo for Ports {
     fn outb(&mut self, port: u16, val: u8) {
-        outb(port, val)
+        // SAFETY: a port of the FADT's fixed hardware (the SMI command
+        // port, a PM1 or GPE block), which the firmware gives the OS
+        unsafe { io::outb(port, val) }
     }
     fn inw(&mut self, port: u16) -> u16 {
-        inw(port)
+        // SAFETY: as `outb`
+        unsafe { io::inw(port) }
     }
     fn outw(&mut self, port: u16, val: u16) {
-        outw(port, val)
+        // SAFETY: as `outb`
+        unsafe { io::outw(port, val) }
     }
 }
 
@@ -64,7 +70,12 @@ pub fn init(info: &PowerInfo) {
 /// may run where mapping is unwise
 fn reset_map(r: ResetReg) -> Option<Reset> {
     match r.space {
-        Space::Io => Some(Reset::Io(r.addr as u16, r.value)),
+        // SAFETY: the FADT reset register, one port the firmware
+        // gives the OS for this
+        Space::Io => Some(Reset::Io(
+            unsafe { PortRange::new(r.addr as u16, 1) },
+            r.value,
+        )),
         // SAFETY: the FADT reset register, chipset MMIO
         Space::Mem => unsafe { IoMem::ioremap(r.addr, 1) }.map(|io| Reset::Mem(io, r.value)),
     }
@@ -129,14 +140,16 @@ fn acpi_reset() {
         return;
     };
     match reset {
-        Reset::Io(port, val) => outb(port, val),
+        Reset::Io(port, val) => port.outb(0, val),
         Reset::Mem(io, val) => io.write8(0, val),
     }
     crate::time::delay::mdelay(15);
 }
 
 /// 8042 status and command port
-const KBD_PORT: u16 = 0x64;
+// SAFETY: the 8042's command port, written here only to reset the
+// machine: nothing runs after it that the keyboard driver could race
+const KBD_PORT: PortRange = unsafe { PortRange::new(0x64, 1) };
 /// 8042 status: input buffer full
 const KBD_IBF: u8 = 1 << 1;
 /// 8042 command: pulse the reset line low
@@ -148,7 +161,7 @@ fn kbd_reset() {
     for _ in 0..10 {
         kb_wait();
         crate::time::delay::udelay(50);
-        outb(KBD_PORT, KBD_RESET);
+        KBD_PORT.outb(0, KBD_RESET);
         crate::time::delay::udelay(50);
     }
 }
@@ -156,7 +169,7 @@ fn kbd_reset() {
 /// Wait, bounded, for the 8042 input buffer to drain (Linux kb_wait)
 fn kb_wait() {
     for _ in 0..0x10000 {
-        if inb(KBD_PORT) & KBD_IBF == 0 {
+        if KBD_PORT.inb(0) & KBD_IBF == 0 {
             break;
         }
         crate::time::delay::udelay(2);
@@ -164,7 +177,10 @@ fn kb_wait() {
 }
 
 /// PCH reset control register
-const RST_CNT: u16 = 0xcf9;
+// SAFETY: the chipset's reset control port (a byte inside the PCI
+// conf1 address port's four, which only 32-bit accesses reach); this
+// file is its only user
+const RST_CNT: PortRange = unsafe { PortRange::new(0xcf9, 1) };
 /// RST_CNT: SYS_RST (hard reset), RST_CPU (do it) and FULL_RST (power
 /// cycle)
 const RST_SYS: u8 = 1 << 1;
@@ -175,10 +191,10 @@ const RST_FULL: u8 = 1 << 3;
 /// REBOOT_COLD: code 0x0e)
 fn cf9_reset() {
     let code = RST_SYS | RST_CPU | RST_FULL;
-    let cf9 = inb(RST_CNT) & !code;
-    outb(RST_CNT, cf9 | RST_SYS);
+    let cf9 = RST_CNT.inb(0) & !code;
+    RST_CNT.outb(0, cf9 | RST_SYS);
     crate::time::delay::udelay(50);
-    outb(RST_CNT, cf9 | code);
+    RST_CNT.outb(0, cf9 | code);
     crate::time::delay::udelay(50);
 }
 

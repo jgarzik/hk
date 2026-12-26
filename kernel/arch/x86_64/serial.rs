@@ -332,16 +332,10 @@ impl SerialTty {
     /// `offset` is a register of this UART's port range.
     #[inline]
     unsafe fn outb(&self, offset: u16, value: u8) {
-        // SAFETY: caller guarantees `offset` is a register of this UART's
-        // port range; `out dx, al` performs a single byte port write.
-        unsafe {
-            core::arch::asm!(
-                "out dx, al",
-                in("dx") self.port.load(Ordering::Relaxed) as u16 + offset,
-                in("al") value,
-                options(nostack, preserves_flags)
-            );
-        }
+        // SAFETY: a register of this UART (the caller's contract), at
+        // the base it was made with or an administrator moved it to
+        // (TIOCSSERIAL)
+        unsafe { super::io::outb(self.port.load(Ordering::Relaxed) as u16 + offset, value) }
     }
 
     /// Read byte from I/O port
@@ -350,18 +344,8 @@ impl SerialTty {
     /// As [`Self::outb`].
     #[inline]
     unsafe fn inb(&self, offset: u16) -> u8 {
-        let value: u8;
-        // SAFETY: caller guarantees `offset` is a register of this UART's
-        // port range; `in al, dx` performs a single byte port read.
-        unsafe {
-            core::arch::asm!(
-                "in al, dx",
-                in("dx") self.port.load(Ordering::Relaxed) as u16 + offset,
-                out("al") value,
-                options(nostack, preserves_flags)
-            );
-        }
-        value
+        // SAFETY: as `outb`
+        unsafe { super::io::inb(self.port.load(Ordering::Relaxed) as u16 + offset) }
     }
 }
 
