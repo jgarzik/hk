@@ -804,6 +804,26 @@ pub fn kill_own_pgrp(
 fn pgrp_send(
     table: &crate::task::tasklist::GlobalTaskTable,
     pg: &crate::task::pid::Pid,
+/// `sig` from the kernel to each process of group `pg`, by a caller
+/// that holds TASKLIST (`table`; Linux __kill_pgrp_info(sig,
+/// SEND_SIG_PRIV, pgrp) under tasklist_lock); flushed entries go to
+/// `gone`
+pub fn kill_pgrp_in(
+    table: &crate::task::tasklist::GlobalTaskTable,
+    pg: &crate::task::pid::Pid,
+    sig: Signal,
+    gone: &mut SigPending,
+) {
+    let _ = pgrp_send(
+        table,
+        pg,
+        Ok(Some(sig)),
+        SendInfo::Kernel,
+        &|_, _| Ok(()),
+        gone,
+    );
+}
+
     sig: KillSig,
     info: SendInfo,
     check: &impl Fn(&Task, Option<Signal>) -> KernelResult<()>,

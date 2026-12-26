@@ -428,8 +428,13 @@ fn reparent_children(
         let tells = other && leader_waits(&table, c.pid);
         table.adopt(&c, &reaper, other);
         pdeath_signals(&table, c.pid, gone);
-        if tells {
-            let told = notify(&table, Zombie::Leader(c.pid));
+        let told = tells.then(|| notify(&table, Zombie::Leader(c.pid)));
+        // The child's group may have lost its last link to the session
+        // (Linux reparent_leader: kill_orphaned_pgrp(p, father))
+        if other {
+            crate::task::pgrp::kill_orphaned_pgrp(&table, &c, Some(&**me), gone);
+        }
+        if let Some(told) = told {
             let reaped = if told.autoreap {
                 reap_locked(&mut table, c.pid)
             } else {
@@ -496,8 +501,20 @@ pub(crate) fn live_thread(table: &GlobalTaskTable, pid: Pid) -> Option<TaskRef> 
 // Not inlined: its send path's stack is used only for the call, not
 // added to exit_current's frame for the rest of the exit
 #[inline(never)]
-fn exit_notify(tid: Tid, status: i32) {
-    let done = exit_locked(&mut TASKLIST.write(), tid, status);
+fn exit_notify(tid: Tid, status: i32, group_dead: bool) {
+    // Entries a SIGCONT to an orphaned group flushes: dropped with no
+    // lock held
+    let mut gone = crate::signal::SigPending::new();
+    let done = {
+        let mut table = TASKLIST.write();
+        // Its process's exit may orphan its group (Linux exit_notify:
+        // kill_orphaned_pgrp(tsk->group_leader, NULL) when group_dead)
+        if group_dead && let Some(leader) = table.get(current().pid).map(|v| v.task) {
+            crate::task::pgrp::kill_orphaned_pgrp(&table, leader, None, &mut gone);
+        }
+        exit_locked(&mut table, tid, status)
+    };
+    drop(gone);
     if let Some(done) = done {
         done.finish();
     }
@@ -809,6 +826,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
             crate::task::ptrace::PTRACE_EVENT_EXIT,
             u64::from(status.unwrap_or(0) as u32),
         );
+    let mut group_dead = false;
         // Its io_uring requests end first, so none outlives the task
         // (Linux do_exit: io_uring_files_cancel, which runs the task's
         // callbacks as it waits)
@@ -822,7 +840,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
         // Exactly one thread, the one taking the group's live count to
         // zero, does the group-level exit work (Linux do_exit:
         // group_dead = atomic_dec_and_test(&signal->live))
-        let group_dead = crate::signal::get_task_signal_struct(&current())
+        group_dead = crate::signal::get_task_signal_struct(&current())
             .is_none_or(|s| s.thread_exiting(&current(), status));
 
         // Nothing reaps orphans or keeps userspace going without the
@@ -928,7 +946,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
         crate::cgroup::detach_task(&current());
     }
     if let Some(st) = status {
-        exit_notify(tid, st);
+        exit_notify(tid, st, group_dead);
     }
 
     do_task_dead(dead_mm)

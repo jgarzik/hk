@@ -96,12 +96,23 @@ pub fn sys_setsid() -> KernelResult<i64> {
 /// its session (Linux will_become_orphaned_pgrp(pg, NULL); members that
 /// exited and children of the global init do not count)
 pub fn pgrp_orphaned(pg: &crate::task::pid::Pid) -> bool {
-    let table = TASKLIST.read();
-    let same = |a: Option<&crate::task::pid::Pid>, b: &crate::task::pid::Pid| {
-        a.is_some_and(|a| core::ptr::eq(a, b))
-    };
+    orphaned_in(&TASKLIST.read(), pg, None)
+}
+
+/// Two struct pids are one
+fn same_pid(a: Option<&crate::task::pid::Pid>, b: &crate::task::pid::Pid) -> bool {
+    a.is_some_and(|a| core::ptr::eq(a, b))
+}
+
+/// [`pgrp_orphaned`] under the caller's TASKLIST hold, not counting
+/// member `ignored` (Linux will_become_orphaned_pgrp)
+fn orphaned_in(
+    table: &crate::task::tasklist::GlobalTaskTable,
+    pg: &crate::task::pid::Pid,
+    ignored: Option<&crate::task::Task>,
+) -> bool {
     !table.pgrp(pg).any(|m| {
-        if m.is_zombie() {
+        if ignored.is_some_and(|i| core::ptr::eq(i, m.task)) || m.is_zombie() {
             return false;
         }
         let Some(parent) = m.real_parent() else {
@@ -116,8 +127,57 @@ pub fn pgrp_orphaned(pg: &crate::task::pid::Pid) -> bool {
         let Some(ms) = m.session() else {
             return false;
         };
-        !same(p.pgrp(), pg) && same(p.session(), ms)
+        !same_pid(p.pgrp(), pg) && same_pid(p.session(), ms)
     })
+}
+
+/// A process of group `pg` is in a completed group stop (Linux
+/// has_stopped_jobs)
+fn has_stopped_jobs(
+    table: &crate::task::tasklist::GlobalTaskTable,
+    pg: &crate::task::pid::Pid,
+) -> bool {
+    table
+        .pgrp(pg)
+        .any(|m| crate::signal::stop::group_stopped(m.task, table))
+}
+
+/// An exit may have orphaned the group of process `tsk` (its leader):
+/// if it did, and the group has stopped jobs, every process of it gets
+/// SIGHUP, then SIGCONT (Linux kill_orphaned_pgrp), under the caller's
+/// TASKLIST hold; flushed entries go to `gone`.
+///
+/// `father` None: `tsk` exits, and was the group's only member with a
+/// parent in another group of the session. Some: `tsk` is a child the
+/// exiting `father` hands on, and `father` was that only link.
+pub fn kill_orphaned_pgrp(
+    table: &crate::task::tasklist::GlobalTaskTable,
+    tsk: &crate::task::Task,
+    father: Option<&crate::task::Task>,
+    gone: &mut crate::signal::SigPending,
+) {
+    use crate::signal::{SIGCONT, SIGHUP, kill_pgrp_in};
+    let Some(v) = table.view(tsk) else {
+        return;
+    };
+    let (Some(pg), Some(ses)) = (v.pgrp(), v.session()) else {
+        return;
+    };
+    let (parent, ignored) = match father {
+        Some(f) => (Some(f), None),
+        None => (v.real_parent(), Some(tsk)),
+    };
+    let Some(p) = parent.and_then(|p| table.view(p)) else {
+        return;
+    };
+    if !same_pid(p.pgrp(), pg)
+        && same_pid(p.session(), ses)
+        && orphaned_in(table, pg, ignored)
+        && has_stopped_jobs(table, pg)
+    {
+        kill_pgrp_in(table, pg, SIGHUP, gone);
+        kill_pgrp_in(table, pg, SIGCONT, gone);
+    }
 }
 
 /// The group (`session`: the session) of the task the caller numbers

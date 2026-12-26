@@ -1727,13 +1727,6 @@ layout (file splits and moves), C6 redesign.
   or is throttled. Linux __schedule clears it after pick_next_task,
   under the rq lock. Clear it under the lock on the switching path only;
   on the early return leave it set, or pick (`yield_cpu`).
-- **task: exit does not signal a newly orphaned, stopped process group**
-  (C1). `exit_notify` and `reparent_children` (`task/exit.rs`) have no
-  kill_orphaned_pgrp step; `pgrp_orphaned` (`task/pgrp.rs`) serves
-  `stop::stop_applies` alone, so jobs stopped under an exiting shell
-  stay stopped. Linux exit_notify and reparent_leader send SIGHUP, then
-  SIGCONT, to a group the exit orphans that has a stopped member. Port
-  kill_orphaned_pgrp, under TASKLIST.
 - **task: waitid reports si_uid 0 for exited and trapped children**
   (C1). `chld_info` (`task/proc.rs`) hard-codes uid 0 for the zombie and
   CLD_TRAPPED reports of `waitid_try_collect`; only the job-control
