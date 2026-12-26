@@ -1468,6 +1468,14 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
+- **fs: sendfile takes an unseekable input and skips the output pipe's
+  wait for a zero count** (C1). `do_sendfile` (`fs/splice.rs`) refuses
+  only a pipe as input. Linux splice_direct_to_actor returns EINVAL for
+  an input without FMODE_LSEEK (a socket) when the output is no pipe,
+  for a count of 0 too. To a pipe, Linux splice_file_to_pipe waits for
+  room before it reads (wait_for_space: EPIPE and SIGPIPE with no
+  reader, EAGAIN nonblocking, else it blocks on a full pipe), also for
+  a count of 0, where `do_sendfile` returns 0 at once.
 
 - **fs: a map `BufferHead` has the safe methods of a page buffer** (C1).
   `BufferHead::new_map` (`fs/pageio/buffer.rs`) builds the by-value
