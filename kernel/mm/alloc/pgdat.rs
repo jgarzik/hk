@@ -126,7 +126,8 @@ impl Pgdat {
     /// how far down the next goes. On failure an allocation from thread
     /// context (`Gfp::RECLAIM`) drains the per-CPU lists, reclaims and
     /// tries again, and when reclaim frees nothing the OOM killer runs
-    /// and it tries again (Linux __alloc_pages_slowpath); atomic and
+    /// and it tries again (Linux __alloc_pages_slowpath; `Gfp::NOFAIL`
+    /// until it has a block); atomic and
     /// opportunistic ones (a huge page the fault can do without) fail
     /// at once.
     #[track_caller]
@@ -164,19 +165,40 @@ impl Pgdat {
             self.drain_all();
             return self.get_page_from_freelist(order, gfp, true);
         }
-        // Reclaim while it helps, then the OOM killer, and round again
-        // while that makes progress (Linux: "Retry as long as the OOM
-        // killer is making progress")
+        let nofail = gfp.contains(Gfp::NOFAIL);
         let mut since = None;
         loop {
+            // What this round's attempts may take from the reserves
+            // (Linux: alloc_flags, set at "retry")
+            let oom_reserves = matches!(reserves(), Reserves::Oom);
             if let Some(p) = self.reclaim_retry(order, gfp) {
                 return Some(p);
             }
-            match self.may_oom(order, gfp, &mut since) {
+            // "Reclaim has failed us, start killing things"
+            let progress = match self.may_oom(order, gfp, &mut since) {
                 MayOom::Page(p) => return Some(p),
-                MayOom::Retry => {}
-                MayOom::Fail => return None,
+                MayOom::Progress => true,
+                MayOom::NoProgress => false,
+            };
+            // "Retry as long as the OOM killer is making progress", but
+            // an OOM victim that had its reserves this round does not
+            // go round again ("Avoid allocations with no watermarks
+            // from looping endlessly")
+            if progress && !oom_reserves {
+                continue;
             }
+            if !nofail {
+                return None;
+            }
+            // "Make sure that __GFP_NOFAIL request doesn't leak out and
+            // make sure we always retry", helped by half of the minimum
+            // reserve (Linux ALLOC_MIN_RESERVE) and no more, which
+            // "could deplete whole memory reserves"
+            if let Some(p) = self.rmqueue_above(order, gfp, |z| Some(z.wmark(Wmark::Min) / 2)) {
+                return Some(p);
+            }
+            #[cfg(not(test))]
+            crate::task::sched::yield_now();
         }
     }
 
@@ -203,86 +225,92 @@ impl Pgdat {
         None
     }
 
-    /// Reclaim has failed: kill for memory (Linux __alloc_pages_may_oom
-    /// and the slowpath's checks around it). Under the OOM lock, taken
-    /// only if free (whoever holds it is making progress for us): one
-    /// more attempt above the high watermark, which a kill that ran
-    /// meanwhile satisfies; then the OOM killer, unless it would not
-    /// help (an order above [`COSTLY_ORDER`], a ZONE_DMA32-only
-    /// allocation). A kill, or one under way, is progress: the caller
-    /// goes round again after a tick. A task that is being killed does
-    /// not wait for others: it had the reserves in the attempts before
-    /// (`memalloc_bypass`) and fails, to exit (Linux tsk_is_oom_victim:
-    /// nopage). `Gfp::NOFAIL` of a small order never fails here (Linux:
-    /// "goto retry"). `since` is the tick this allocation first got
-    /// here: a victim that does not die within [`OOM_WAIT_TICKS`] (it
-    /// waits for a lock this caller holds, say) fails the allocation,
-    /// where Linux's oom_reaper would free its memory or let the next
-    /// victim be chosen.
+    /// Reclaim has failed: kill for memory (Linux __alloc_pages_may_oom,
+    /// in its order). Under the OOM lock, taken only if free (whoever
+    /// holds it is making progress for us: a tick of sleep, and
+    /// progress): one more attempt above the high watermark, which a
+    /// kill that ran meanwhile satisfies; then the OOM killer, unless
+    /// it would not help (an order above [`COSTLY_ORDER`], a
+    /// ZONE_DMA32-only allocation: no progress). A kill, or one under
+    /// way, is progress, and so is anything for `Gfp::NOFAIL`, which
+    /// then gets one attempt at the whole reserve ("Help non-failing
+    /// allocations by giving them access to memory reserves"). The
+    /// caller goes round again after a tick, in which the victim gets
+    /// the CPU (Linux sleeps that tick in should_reclaim_retry).
+    ///
+    /// `since` is the tick this allocation first got here: a victim
+    /// that does not die within [`OOM_WAIT_TICKS`] (it waits for a lock
+    /// this caller holds, say) fails the allocation, where Linux's
+    /// oom_reaper would free its memory and let the next victim be
+    /// chosen.
     fn may_oom(&self, order: u32, gfp: Gfp, since: &mut Option<u64>) -> MayOom {
         use crate::mm::reclaim::oom_kill::{OomResult, OomScope, oom_trylock, out_of_memory};
         use crate::task::sched::{get_ticks, sleep_current_until};
-        let costly = order > COSTLY_ORDER;
-        let nofail = gfp.contains(Gfp::NOFAIL) && !costly;
-        if !nofail && crate::signal::fatal_signal_pending() {
-            return MayOom::Fail;
-        }
         let Some(lock) = oom_trylock() else {
             sleep_current_until(get_ticks() + 1);
-            return MayOom::Retry;
+            return MayOom::Progress;
         };
-        if let Some(p) = self.get_page_high(order, gfp) {
+        if let Some(p) = self.rmqueue_above(order, gfp, |z| Some(z.wmark(Wmark::High))) {
             return MayOom::Page(p);
         }
         // "The OOM killer will not help higher order allocs" and "does
         // not needlessly kill tasks for lowmem"
-        if costly || gfp.zone_type() != ZoneType::Normal {
-            return MayOom::Fail;
+        if order > COSTLY_ORDER || gfp.zone_type() != ZoneType::Normal {
+            return MayOom::NoProgress;
         }
-        if out_of_memory(lock, OomScope::System) == OomResult::NoVictim {
-            return MayOom::Fail;
+        let nofail = gfp.contains(Gfp::NOFAIL);
+        if out_of_memory(lock, OomScope::System) == OomResult::NoVictim && !nofail {
+            return MayOom::NoProgress;
+        }
+        if nofail && let Some(p) = self.rmqueue_above(order, gfp, |_| None) {
+            return MayOom::Page(p);
         }
         let now = get_ticks();
         if !nofail && now - *since.get_or_insert(now) > OOM_WAIT_TICKS {
-            return MayOom::Fail;
+            return MayOom::NoProgress;
         }
-        // The victim needs the CPU to die
         sleep_current_until(now + 1);
-        MayOom::Retry
+        MayOom::Progress
     }
 
-    /// One attempt that leaves every zone above its high watermark
-    /// (Linux ALLOC_WMARK_HIGH in __alloc_pages_may_oom)
-    fn get_page_high(&self, order: u32, gfp: Gfp) -> Option<u64> {
+    /// One attempt from each zone `gfp` may use, highest first, that
+    /// leaves the zone `mark` pages and its lowmem reserve free; `None`
+    /// takes whatever the zone has (Linux get_page_from_freelist with
+    /// the watermark its alloc_flags name, ALLOC_NO_WATERMARKS)
+    fn rmqueue_above(
+        &self,
+        order: u32,
+        gfp: Gfp,
+        mark: impl Fn(&Zone) -> Option<usize>,
+    ) -> Option<u64> {
         let highest = gfp.zone_type();
         self.zones_to(highest).rev().find_map(|z| {
-            let mark = z.wmark(Wmark::High) + z.lowmem_reserve(highest);
-            if z.watermark_ok(order, mark) {
-                z.rmqueue(order, gfp)
-            } else {
-                None
-            }
+            mark(z)
+                .is_none_or(|m| z.watermark_ok(order, m + z.lowmem_reserve(highest)))
+                .then(|| z.rmqueue(order, gfp))
+                .flatten()
         })
     }
 
     /// One attempt from each zone `gfp` may use, highest first (Linux
     /// get_page_from_freelist): above the low watermark, or (`slow`)
-    /// above the mark `gfp` stops at, and none for a task that frees
-    /// memory (`memalloc_bypass`, Linux ALLOC_NO_WATERMARKS)
+    /// above the mark `gfp` stops at, lowered by the reserves the
+    /// current task may use ([`reserves`]): none for a task that frees
+    /// memory (Linux ALLOC_NO_WATERMARKS), half of the minimum for an
+    /// OOM victim (Linux ALLOC_OOM)
     fn get_page_from_freelist(&self, order: u32, gfp: Gfp, slow: bool) -> Option<u64> {
-        let highest = gfp.zone_type();
-        let no_marks = slow && gfp.contains(Gfp::RECLAIM) && memalloc_bypass();
-        self.zones_to(highest).rev().find_map(|z| {
-            let mark = if slow {
-                z.alloc_mark(gfp)
-            } else {
-                z.wmark(Wmark::Low)
-            };
-            if no_marks || z.watermark_ok(order, mark + z.lowmem_reserve(highest)) {
-                z.rmqueue(order, gfp)
-            } else {
-                None
-            }
+        if !slow {
+            return self.rmqueue_above(order, gfp, |z| Some(z.wmark(Wmark::Low)));
+        }
+        let reserves = if gfp.contains(Gfp::RECLAIM) {
+            reserves()
+        } else {
+            Reserves::None
+        };
+        self.rmqueue_above(order, gfp, |z| match reserves {
+            Reserves::NoMarks => None,
+            Reserves::Oom => Some(z.wmark(Wmark::Min) / 2),
+            Reserves::None => Some(z.alloc_mark(gfp)),
         })
     }
 
@@ -406,12 +434,27 @@ const OOM_WAIT_TICKS: u64 = 3000 / crate::task::sched::TICK_MS;
 
 /// What the OOM step of the slowpath came to (`Pgdat::may_oom`)
 enum MayOom {
-    /// The last attempt under the OOM lock got a block
+    /// An attempt under the OOM lock, or a `Gfp::NOFAIL` one at the
+    /// reserves after the kill, got a block
     Page(u64),
-    /// A kill made, or one under way: reclaim and try again
-    Retry,
-    /// Nothing to kill for this allocation: it fails
-    Fail,
+    /// A kill made, or one under way (Linux did_some_progress)
+    Progress,
+    /// Nothing to kill for this allocation
+    NoProgress,
+}
+
+/// The reserves below the watermarks the current task may use (Linux
+/// __gfp_pfmemalloc_flags)
+#[derive(Clone, Copy)]
+enum Reserves {
+    /// None: the watermark of its `Gfp`
+    None,
+    /// An OOM victim, any thread of it: half of the minimum, to exit
+    /// (Linux ALLOC_OOM, oom_reserves_allowed)
+    Oom,
+    /// A task that frees memory (PF_MEMALLOC: reclaim, `kswapd0`): all
+    /// of it (Linux ALLOC_NO_WATERMARKS)
+    NoMarks,
 }
 
 /// One pass of direct reclaim for an allocation that may use zones up to
@@ -463,20 +506,26 @@ fn in_interrupt() -> bool {
     false
 }
 
-/// True if the current task has `PF_MEMALLOC` (reclaim, `kswapd0`) or a fatal
-/// signal pending (dying OOM victim), granting `ALLOC_NO_WATERMARKS` reserve
-/// access without any cross-task `Task.flags` write.
-fn memalloc_bypass() -> bool {
+/// The reserves the current task may use (Linux
+/// __gfp_pfmemalloc_flags), read without any cross-task `Task.flags`
+/// write: a victim is known by its process (`oom_kill::current_is_victim`),
+/// so every thread of it has them, also after SIGKILL is dequeued
+fn reserves() -> Reserves {
     #[cfg(not(test))]
     {
         if in_interrupt() || !crate::task::sched::can_sleep() {
-            return false;
+            return Reserves::None;
         }
-        crate::task::current::current().has_flag(crate::task::pf::MEMALLOC)
-            || crate::signal::fatal_signal_pending()
+        if crate::task::current::current().has_flag(crate::task::pf::MEMALLOC) {
+            Reserves::NoMarks
+        } else if crate::mm::reclaim::oom_kill::current_is_victim() {
+            Reserves::Oom
+        } else {
+            Reserves::None
+        }
     }
     #[cfg(test)]
-    false
+    Reserves::None
 }
 
 #[cfg(test)]
@@ -541,6 +590,35 @@ mod tests {
         assert_eq!(free(), (63, 191));
         t.n.zone(low).free_pages(low, 0);
         assert_eq!(free(), (64, 192));
+    }
+
+    /// The reserves below the minimum watermark go in the steps Linux
+    /// gives them out in: none to a plain allocation, half to an OOM
+    /// victim or a `Gfp::NOFAIL` retry (ALLOC_OOM, ALLOC_MIN_RESERVE),
+    /// all to a `Gfp::NOFAIL` allocation after a kill and to reclaim
+    /// (ALLOC_NO_WATERMARKS)
+    #[test]
+    fn reserves_in_steps() {
+        let t = split_node(0, 4096);
+        t.n.set_min_free_kb(Some(1024));
+        let min = t.n.zone(MAX_DMA32_PFN).wmark(Wmark::Min);
+        assert!(min >= 64, "min watermark {min}");
+        let half = |z: &Zone| Some(z.wmark(Wmark::Min) / 2);
+        let drain = |mark: &dyn Fn(&Zone) -> Option<usize>| {
+            core::iter::from_fn(|| t.n.rmqueue_above(0, Gfp::KERNEL, mark)).count()
+        };
+        while t.n.alloc_pages(0, Gfp::KERNEL).is_some() {}
+        let left = t.n.free_pages_all();
+        assert!(left >= min, "{left} free, min {min}");
+        // Nothing more above the minimum, about half of it below
+        assert_eq!(drain(&|z| Some(z.wmark(Wmark::Min))), 0);
+        let got = drain(&half);
+        assert!(got > 0 && got < left, "{got} of {left}");
+        assert!(t.n.free_pages_all() >= min / 2);
+        assert_eq!(drain(&half), 0);
+        // The rest only without watermarks
+        assert_eq!(drain(&|_| None), left - got);
+        assert_eq!(t.n.free_pages_all(), 0);
     }
 
     /// A large block the zone above has in pieces only comes from below

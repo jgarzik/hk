@@ -711,8 +711,8 @@ Address space: mmap_lock (sleeping RwSem; under i_rwsem: a write's user
     i_rwsem, ...) → OOM_LOCK (sleeping; the page allocator takes it by
     trylock only, a memcg OOM sleeps for it; no sleeping lock is taken
     under it) → an RCU read section over
-    the task list, in which Task.cgroup, SignalStruct.oom_mm, the
-    siglock, alloc_lock and TASKLIST read → alloc_lock are each taken
+    the task list, in which Task.cgroup, SignalStruct.oom_mm,
+    alloc_lock and TASKLIST read → alloc_lock are each taken
     and dropped (OOM victim selection never takes mmap_lock, allocates
     nothing and drops no reference there; never reverse);
     SWAP_INFO (SpinRwLock, swapon/swapoff); SHRINKERS (SpinRwLock,
@@ -2631,9 +2631,14 @@ pub struct Zone {
   (`oom_badness`) reads only lock-free atomic counters on `Mm`
   (`rss_pages`, `swap_ents`, `oom_skip`) and
   `SignalStruct.oom_score_adj`, NEVER taking any task's `mmap_lock`.
-  `oom_kill_process` records `SignalStruct.oom_mm` (leaf spinlock,
-  thread context, under `OOM_LOCK`) so concurrent OOMs observe
-  `InProgress` until `exit_mmap()` frees user pages and sets `oom_skip`.
+  `mark_oom_victim` (a kill, or a chosen or calling task that is
+  already exiting: `task_will_free_mem`) records `SignalStruct.oom_mm`
+  (leaf spinlock, thread context; written under `OOM_LOCK`) so
+  concurrent OOMs observe `InProgress` until `exit_mmap()` frees user
+  pages and sets `oom_skip`. The page allocator's slowpath reads it
+  with no other lock held (`current_is_victim`, Linux
+  tsk_is_oom_victim): every thread of a victim allocates from half of
+  the minimum reserve and fails rather than wait for a kill.
   `select_bad_process` walks the task list in place under an RCU read
   guard (Linux select_bad_process; `for_each_task_rcu`), for a memory
   cgroup too: a thread is in scope if its cgroup is in the subtree
@@ -2647,10 +2652,11 @@ pub struct Zone {
   Order: the caller's sleeping locks (`mmap_lock` in a memcg charge,
   any in the page allocator) -> `OOM_LOCK` -> RCU read section {
   `Task.cgroup` (leaf) |
-  `SignalStruct.oom_mm` (leaf) | the siglock (`task_fatal_pending`) |
+  `SignalStruct.oom_mm` (leaf) |
   `alloc_lock` | `TASKLIST.read()` -> `alloc_lock` }, each dropped
-  before the next -> `SignalStruct.oom_mm` (leaf) ->
-  `send_group_sig_info`.
+  before the next -> `alloc_lock` of the chosen task, then an RCU walk
+  taking each leader's `alloc_lock` in turn (`task_will_free_mem`) ->
+  `SignalStruct.oom_mm` (leaf) -> `send_group_sig_info`.
 - `MEMCG_TABLE` (`IrqRwLock<MemcgTable>`): fixed 2048-slot BSS table
   with `live_mask` and `free_mask` bitmaps mapping non-root memory
   cgroup slot IDs (`Page.memcg_id`, immutable after creation) to

@@ -194,7 +194,11 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   (`out_of_memory`) scores candidates by `oom_badness` (`oom_score_adj`
   + RSS/swap/pgtables, skipping PID 1, kthreads, and `-1000`) and kills
   the highest-scoring victim with SIGKILL, logged as
-  `Out of memory: Killed process <pid> (<comm>)`. A page read back from
+  `Out of memory: Killed process <pid> (<comm>)`; a caller or a chosen
+  task that is already exiting is only marked the victim. Every thread
+  of the victim allocates from half of the minimum reserve (Linux
+  ALLOC_OOM) and fails rather than wait for a kill; `Gfp::NOFAIL`
+  never fails. A page read back from
   swap keeps its slot as a clean copy, unless swap is over half full
   (Linux `vm_swap_full`). A page fault that still comes back without
   memory is taken again (Linux pagefault_out_of_memory). `mlock` that

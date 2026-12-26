@@ -151,10 +151,11 @@ pub struct SignalStruct {
     /// (Linux signal->oom_score_adj, signal->oom_score_adj_min); lock-free atomic.
     oom_score_adj: core::sync::atomic::AtomicU32,
     /// Address space marked as an OOM victim (Linux signal->oom_mm): set by
-    /// `oom_kill_process` under `OOM_LOCK` so concurrent OOMs wait until
+    /// `mark_oom_victim` under `OOM_LOCK` so concurrent OOMs wait until
     /// `exit_mmap()` finishes freeing pages and sets `MMF_OOM_SKIP`, even
     /// after `SIGKILL` is dequeued and `exit_mm()` drops `mm_users` to 0.
-    /// Spin leaf, thread context, under `OOM_LOCK`.
+    /// Spin leaf, thread context; read by the page allocator's slowpath
+    /// with no other lock held (`oom_kill::current_is_victim`).
     oom_mm: Spinlock<Option<Arc<crate::mm::Mm>>>,
 }
 
