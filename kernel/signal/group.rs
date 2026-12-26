@@ -353,10 +353,12 @@ impl SignalStruct {
         }
     }
 
-    /// Return the OOM-victim address space if this group was marked by the OOM
-    /// killer (Linux `tsk_is_oom_victim` / `signal->oom_mm`).
-    pub fn oom_mm(&self) -> Option<Arc<crate::mm::Mm>> {
-        self.oom_mm.lock().clone()
+    /// The group is an OOM victim (Linux `tsk_is_oom_victim`): whether
+    /// its address space has been torn down since (`MMF_OOM_SKIP`), or
+    /// still holds its memory. None for a group the OOM killer never
+    /// marked. No reference is taken, so a caller under RCU drops none.
+    pub fn oom_victim_reaped(&self) -> Option<bool> {
+        self.oom_mm.lock().as_ref().map(|m| m.oom_skip())
     }
 
     /// Update `oom_score_adj` (and `oom_score_adj_min` when `privileged`,

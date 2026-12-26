@@ -25,16 +25,20 @@
 //! - `OOM_CGROUP_INHERITED_LIMIT`: a task placed in a child cgroup whose
 //!   parent has `memory.max = 16 MiB` without `+memory` in `subtree_control`
 //!   is still charged to the parent's effective memory css and OOM-killed.
+//! - `OOM_CGROUP_LEADER_EXITED`: a process whose leader has exited
+//!   (`pthread_exit`), leaving one thread that outgrows `memory.max`, is
+//!   still found and OOM-killed.
 
 use crate::harness::verdict_detail;
 use crate::helpers::{host_mode, print, print_num, println, proc_kb, skip};
 use crate::path::Path;
+use crate::thread::Thread;
 use core::ffi::CStr;
 use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ, PROT_WRITE, sys_close,
-    sys_execve, sys_exit, sys_fork, sys_getdents64, sys_getpid, sys_mkdir, sys_mount, sys_open,
-    sys_pipe2, sys_read, sys_rmdir, sys_wait4, sys_write,
+    sys_execve, sys_exit, sys_exit_group, sys_fork, sys_getdents64, sys_getpid, sys_mkdir,
+    sys_mount, sys_open, sys_pipe2, sys_read, sys_rmdir, sys_wait4, sys_write,
 };
 
 const PAGE: u64 = 4096;
@@ -404,6 +408,10 @@ fn oom_cgroup_tests() {
             b"OOM_CGROUP_INHERITED_LIMIT",
             b"cgroup v2 memory controller not available",
         );
+        skip(
+            b"OOM_CGROUP_LEADER_EXITED",
+            b"cgroup v2 memory controller not available",
+        );
         return;
     }
 
@@ -411,6 +419,7 @@ fn oom_cgroup_tests() {
     oom_cgroup_biggest();
     oom_cgroup_remote_victim();
     oom_cgroup_inherited_limit();
+    oom_cgroup_leader_exited();
 }
 
 fn oom_cgroup_score_adj() {
@@ -811,4 +820,54 @@ fn oom_cgroup_inherited_limit() {
 
     let ok = (st & 0x7f) == SIGKILL;
     verdict_detail(b"OOM_CGROUP_INHERITED_LIMIT", ok, i64::from(st));
+}
+
+/// The thread a process is left with once its leader has exited:
+/// faults in more than its cgroup's limit
+extern "C" fn hog(_: u64) -> ! {
+    let mut vm = Space::new();
+    let _ = fault_anon(&mut vm, 24 * MIB);
+    sys_exit_group(93)
+}
+
+/// The OOM killer finds a process through its threads (Linux
+/// find_lock_task_mm; the cgroup's task iterator shows a dead leader
+/// with live threads): the leader exits alone, having left its cgroup
+/// and its address space, and the thread that remains is killed
+fn oom_cgroup_leader_exited() {
+    static HOG: Thread = Thread::new();
+    const N: &[u8] = b"OOM_CGROUP_LEADER_EXITED";
+    let cg = c"/sys/fs/cgroup/hk_oom_thr";
+    let procs = c"/sys/fs/cgroup/hk_oom_thr/cgroup.procs";
+    let max_f = c"/sys/fs/cgroup/hk_oom_thr/memory.max";
+    let swap_max_f = c"/sys/fs/cgroup/hk_oom_thr/memory.swap.max";
+
+    let _ = sys_rmdir(cg);
+    if sys_mkdir(cg, 0o755) != 0 {
+        verdict_detail(N, false, -1);
+        return;
+    }
+    if write_small(max_f, b"16777216\n") <= 0 {
+        let _ = sys_rmdir(cg);
+        verdict_detail(N, false, -2);
+        return;
+    }
+    let _ = write_small(swap_max_f, b"0\n");
+
+    let pid = sys_fork();
+    if pid == 0 {
+        if !write_pid_to_procs(procs, sys_getpid()) {
+            sys_exit_group(91);
+        }
+        if HOG.start(hog, 0) < 0 {
+            sys_exit_group(92);
+        }
+        // The leader alone: the process lives on in its thread
+        sys_exit(0);
+    }
+
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    let _ = sys_rmdir(cg);
+    verdict_detail(N, (st & 0x7f) == SIGKILL, i64::from(st));
 }

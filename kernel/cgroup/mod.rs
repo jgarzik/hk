@@ -369,50 +369,43 @@ impl Cgroup {
         self.dead.load(Ordering::Acquire)
     }
 
-    /// The member processes' ids (tgids, repeated per thread): sized
-    /// from the count, filled under the lock, again if it grew (Linux
-    /// cgroup.procs walks css_task_iter into a seq_file buffer)
-    pub fn task_tgids(&self) -> Vec<Pid> {
+    /// What `f` picks of each member task (Linux css_task_iter, into a
+    /// buffer): room for every member is made before the lock, the
+    /// buffer filled under it with nothing allocated, again if the list
+    /// grew in between; ENOMEM. `f` runs under `tasks` (a spin lock) on
+    /// a task that may be exiting: it reads the task's own fields and
+    /// takes no reference to it.
+    pub fn collect_tasks<T>(&self, f: impl Fn(&Task) -> Option<T>) -> Result<Vec<T>, KernelError> {
         loop {
             let n = self.tasks.read().len();
-            let mut v = Vec::with_capacity(n);
+            let mut v = Vec::new();
+            crate::util::kmem::try_reserve(&mut v, n)?;
             let tasks = self.tasks.read();
-            if tasks.len() > n {
+            if tasks.len() > v.capacity() {
                 continue;
             }
-            v.extend(tasks.iter().map(|t| t.pid));
-            return v;
+            v.extend(tasks.iter().filter_map(&f));
+            return Ok(v);
         }
     }
 
-    /// The member threads' TIDs (for attaching/detaching tasks when
-    /// `cgroup.subtree_control` enables/disables controllers on children).
-    pub fn task_tids(&self) -> Vec<Pid> {
-        loop {
-            let n = self.tasks.read().len();
-            let mut v = Vec::with_capacity(n);
-            let tasks = self.tasks.read();
-            if tasks.len() > n {
-                continue;
-            }
-            v.extend(tasks.iter().map(|t| t.tid() as Pid));
-            return v;
-        }
+    /// `f` on each member task, under `tasks`' read lock (a spin lock):
+    /// for what must not fail and so cannot gather the members first,
+    /// a controller's attach and detach when it is enabled or disabled
+    /// for a populated cgroup. `f` neither sleeps nor allocates, and
+    /// takes no reference to the task (it may be exiting).
+    pub fn for_each_task(&self, f: impl FnMut(&Task)) {
+        self.tasks.read().iter().for_each(f);
     }
 
-    /// All thread-group IDs in this cgroup and its descendant cgroups
-    /// (used by memcg OOM victim selection). Walks the subtree iteratively
-    /// with an explicit work stack (matching Linux `css_next_descendant_pre`)
-    /// so arbitrarily deep cgroup hierarchies cannot overflow the kernel stack.
-    /// Takes `children` and `tasks` locks sequentially (never nested).
-    pub fn subtree_tgids(&self) -> Vec<Pid> {
-        let mut out = self.task_tgids();
-        let mut stack = self.children();
-        while let Some(node) = stack.pop() {
-            out.extend(node.task_tgids());
-            stack.extend(node.children());
-        }
-        out
+    /// This cgroup is `anc` or below it (Linux cgroup_is_descendant):
+    /// no reference is taken, so it may be asked under a spin lock
+    pub fn is_descendant(&self, anc: &Cgroup) -> bool {
+        core::ptr::eq(self, anc)
+            || self
+                .ancestors
+                .get(anc.level as usize)
+                .is_some_and(|a| core::ptr::eq(a.as_ptr(), anc))
     }
 
     /// Check if cgroup is empty (no tasks, no children)
@@ -691,6 +684,17 @@ pub static CGROUP_ROOT: LazyLock<Arc<CgroupRoot>> = LazyLock::new(|| arc_nofail(
 /// The cgroup of task `t` (`Task.cgroup`, Linux task->cgroups)
 pub fn get_task_cgroup(t: &Task) -> Option<Arc<Cgroup>> {
     t.cgroup.lock().clone()
+}
+
+/// Task `t`'s cgroup is `root` or below it (Linux
+/// task_under_cgroup_hierarchy), read under `Task.cgroup` with no
+/// reference taken: a task that has left its cgroup (exiting) is under
+/// none
+pub fn task_under(t: &Task, root: &Cgroup) -> bool {
+    t.cgroup
+        .lock()
+        .as_ref()
+        .is_some_and(|cg| cg.is_descendant(root))
 }
 
 /// Set the cgroup of task `t` (the old one is dropped after its lock)

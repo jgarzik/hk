@@ -22,12 +22,15 @@
 //!   `SignalStruct.oom_score_adj`, NEVER taking any task's `mmap_lock` (so
 //!   calling `out_of_memory` from a memcg charge under the caller's
 //!   `mmap_lock` cannot invert lock order).
+//! - The candidates are walked in place under RCU (Linux
+//!   `select_bad_process`): nothing is allocated to choose a victim, and
+//!   no reference is dropped inside the walk.
 //! - Lock order: `mmap_lock` (optional, caller's own) -> `OOM_LOCK` ->
-//!   `Cgroup.children` / `Cgroup.tasks` (dropped) -> `TASKLIST.read()`
-//!   (dropped) -> `send_group_sig_info`.
+//!   RCU read section { `Task.cgroup` | `SignalStruct.oom_mm` | the
+//!   siglock | `alloc_lock` | `TASKLIST.read()` -> `alloc_lock` }, each
+//!   dropped before the next -> `send_group_sig_info`.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use crate::cgroup::Cgroup;
 use crate::mm::Mm;
@@ -95,49 +98,45 @@ fn system_totalpages() -> u64 {
     1 << 18
 }
 
-/// Extract a live `Arc<Mm>` for `t`'s thread group without blocking on
-/// `mmap_lock` (Linux `find_lock_task_mm`). Checks `t` first, then scans
-/// sibling threads so multi-threaded processes whose leader exited via
-/// `pthread_exit()` remain visible to OOM scoring.
+/// `f` on the address space of `t`'s thread group, under the
+/// `alloc_lock` of the thread that names it (Linux `find_lock_task_mm`):
+/// `t` first, then its siblings, so a process whose leader exited by
+/// `pthread_exit()` stays visible. None if no thread has a live one.
+///
+/// Nothing is allocated, and no `MmRef` is taken: dropping one here
+/// (under `OOM_LOCK`, and under the caller's `mmap_lock` in a memcg
+/// OOM) would run `exit_mmap` if the task exited meanwhile, an AB-BA
+/// deadlock. `mm.users() != 0` is read instead. `f` runs under spin
+/// locks.
 #[cfg(not(test))]
-fn task_live_mm(t: &Task, allow_exiting: bool) -> Option<Arc<Mm>> {
-    // Check `mm.users() != 0` directly without calling `mmget_not_zero()`:
-    // dropping an `MmRef` here (under `OOM_LOCK`, and under caller's
-    // `mmap_lock` during memcg OOM) would synchronously run `exit_mmap`
-    // if the victim exited concurrently, causing an AB-BA deadlock.
-    if (allow_exiting || !t.has_flag(crate::task::pf::EXITING))
-        && let Some(mm) = t.task_lock().mm().map(|m| m.arc().clone())
-        && mm.users() != 0
-    {
-        return Some(mm);
-    }
-    let siblings = crate::task::tasklist::GlobalTaskTable::collect_threads(t.pid, |_, v| {
-        if v.task.tid() == t.tid() {
+fn with_task_mm<R>(t: &Task, allow_exiting: bool, f: impl Fn(&Arc<Mm>) -> R) -> Option<R> {
+    let own = |x: &Task| {
+        if !allow_exiting && x.has_flag(crate::task::pf::EXITING) {
             return None;
         }
-        if !allow_exiting && v.task.has_flag(crate::task::pf::EXITING) {
-            return None;
-        }
-        Some(crate::task::tasklist::task_ref(v.task))
-    });
-    for sib in siblings {
-        if let Some(mm) = sib.task_lock().mm().map(|m| m.arc().clone())
-            && mm.users() != 0
-        {
-            return Some(mm);
-        }
+        let g = x.task_lock();
+        let mm = g.mm()?.arc();
+        (mm.users() != 0).then(|| f(mm))
+    };
+    if let Some(r) = own(t) {
+        return Some(r);
     }
-    None
+    let table = crate::task::tasklist::TASKLIST.read();
+    table
+        .threads(t.pid)
+        .filter(|v| v.task.tid() != t.tid())
+        .find_map(|v| own(v.task))
 }
 
-/// Compute `oom_badness` for task `t` (Linux `oom_badness`).
-/// Returns `None` if the task is unkillable or has no live address space.
+/// Task `t`'s process's points (Linux `oom_badness`), found through any
+/// of its threads; None if it is unkillable or has no live address
+/// space
 #[cfg(not(test))]
-pub fn oom_badness(t: &Task, totalpages: u64) -> Option<(i64, i16, Arc<Mm>)> {
+pub fn oom_badness(t: &Task, totalpages: u64) -> Option<i64> {
     if t.pid <= 1 || t.has_flag(crate::task::pf::KTHREAD) {
         return None;
     }
-    let sig = crate::signal::get_task_signal_struct(t)?;
+    let sig = t.cpu_group()?;
     if sig.unkillable() {
         return None;
     }
@@ -145,20 +144,15 @@ pub fn oom_badness(t: &Task, totalpages: u64) -> Option<(i64, i16, Arc<Mm>)> {
     if adj <= OOM_SCORE_ADJ_MIN {
         return None;
     }
-    let mm = task_live_mm(t, false)?;
-    if mm.oom_skip() {
-        return None;
-    }
-    let points = compute_badness(mm.oom_points(), adj, totalpages)?;
-    Some((points, adj, mm))
+    let points = with_task_mm(t, false, |mm| (!mm.oom_skip()).then(|| mm.oom_points()))??;
+    compute_badness(points, adj, totalpages)
 }
 
 /// Compute `/proc/<pid>/oom_score` (`0..=1000`) for task `t`
 #[cfg(not(test))]
 pub fn proc_oom_score(t: &Task) -> u64 {
     let total = system_totalpages();
-    let pts = oom_badness(t, total).map(|(p, _, _)| p);
-    badness_to_proc_score(pts, total)
+    badness_to_proc_score(oom_badness(t, total), total)
 }
 
 #[cfg(test)]
@@ -171,89 +165,92 @@ pub fn proc_oom_score(_t: &Task) -> u64 {
 enum SelectResult {
     /// A candidate already has a fatal signal pending; let it exit
     InProgress,
-    /// Best victim found
-    Victim {
-        task: TaskRef,
-        mm: Arc<Mm>,
-        adj: i16,
-    },
+    /// Best victim found (any thread of it)
+    Victim(TaskRef),
     /// No killable candidate exists
     None,
 }
 
+/// What one process means to the choice (Linux `oom_evaluate_task`)
 #[cfg(not(test))]
-fn select_from_candidates(candidates: Vec<TaskRef>, totalpages: u64) -> SelectResult {
-    let mut best: Option<(TaskRef, Arc<Mm>, i16, i64)> = None;
-    for t in candidates {
-        if t.tid() != t.pid {
-            continue;
+enum Eval {
+    /// Not a candidate
+    Skip,
+    /// It is already dying and will free memory: choose nobody
+    Abort,
+    /// A candidate with these points
+    Points(i64),
+}
+
+#[cfg(not(test))]
+impl OomScope {
+    /// The pages `oom_score_adj` scales against (Linux `oc->totalpages`)
+    fn totalpages(&self) -> u64 {
+        match self {
+            Self::System => system_totalpages(),
+            Self::Memcg { limit_pages, .. } => (*limit_pages).max(1),
         }
-        // If this process was already marked as an OOM victim and its oom_mm
-        // has not finished exit_mmap() yet (MMF_OOM_SKIP not set), wait for
-        // it to finish freeing pages instead of killing an innocent bystander
-        // (Linux oom_evaluate_task / tsk_is_oom_victim). This stays true even
-        // after SIGKILL is dequeued and exit_mm() drops mm_users to 0.
-        if let Some(sig) = crate::signal::get_task_signal_struct(&t)
-            && let Some(oom_mm) = sig.oom_mm()
-        {
-            if !oom_mm.oom_skip() {
-                return SelectResult::InProgress;
-            }
-            continue;
+    }
+
+    /// Task `t` stands for a process of the scope. System-wide every
+    /// thread group leader does (Linux `for_each_process`). In a memory
+    /// cgroup every thread whose cgroup is in the subtree does (Linux
+    /// `mem_cgroup_scan_tasks`), so a process whose leader has exited,
+    /// and left its cgroup, is still found through its other threads;
+    /// one seen through several threads scores the same each time.
+    fn candidate(&self, t: &Task) -> bool {
+        match self {
+            Self::System => t.tid() == t.pid,
+            Self::Memcg { cgroup, .. } => crate::cgroup::task_under(t, cgroup),
         }
-        // If an eligible process already has a fatal signal pending and
-        // hasn't finished exiting its mm yet, wait for it instead of killing
-        // an additional innocent victim (Linux oom_evaluate_task).
-        if crate::signal::task_fatal_pending(&t) {
-            if let Some(mm) = task_live_mm(&t, true)
-                && !mm.oom_skip()
-            {
-                return SelectResult::InProgress;
-            }
-            continue;
-        }
-        let Some((pts, adj, mm)) = oom_badness(&t, totalpages) else {
-            continue;
+    }
+}
+
+/// Linux `oom_evaluate_task` for the process of thread `t`
+#[cfg(not(test))]
+fn oom_evaluate(t: &Task, totalpages: u64) -> Eval {
+    // Already an OOM victim: until `exit_mmap()` has freed its pages
+    // (`MMF_OOM_SKIP`), wait for it instead of killing a bystander
+    // (Linux `tsk_is_oom_victim`). This holds even after SIGKILL is
+    // dequeued and `exit_mm()` drops `mm_users` to 0.
+    if let Some(reaped) = t.cpu_group().and_then(|s| s.oom_victim_reaped()) {
+        return if reaped { Eval::Skip } else { Eval::Abort };
+    }
+    // Killed by someone else and not yet done with its mm: the same
+    if crate::signal::task_fatal_pending(t) {
+        return match with_task_mm(t, true, |mm| mm.oom_skip()) {
+            Some(false) => Eval::Abort,
+            _ => Eval::Skip,
         };
-        if best.as_ref().is_none_or(|b| pts > b.3) {
-            best = Some((t, mm, adj, pts));
-        }
     }
-    match best {
-        Some((task, mm, adj, _)) => SelectResult::Victim { task, mm, adj },
-        None => SelectResult::None,
-    }
+    oom_badness(t, totalpages).map_or(Eval::Skip, Eval::Points)
 }
 
+/// The process to kill in `scope` (Linux `select_bad_process`): the
+/// task list walked under RCU, the best candidate so far borrowed from
+/// it, and a reference taken only to the one chosen, at the end (Linux
+/// `get_task_struct` under `rcu_read_lock`). Nothing is allocated and
+/// no task reference is dropped inside the walk.
 #[cfg(not(test))]
-fn collect_candidates(scope: &OomScope) -> (Vec<TaskRef>, u64) {
-    match scope {
-        OomScope::System => {
-            let tasks = crate::task::tasklist::GlobalTaskTable::collect_tasks(|_, v| {
-                (v.task.tid() == v.task.pid).then(|| crate::task::tasklist::task_ref(v.task))
-            });
-            (tasks, system_totalpages())
-        }
-        OomScope::Memcg {
-            cgroup,
-            limit_pages,
-        } => {
-            let mut tgids = cgroup.subtree_tgids();
-            tgids.sort_unstable();
-            tgids.dedup();
-            let mut tasks = Vec::new();
-            for pid in tgids {
-                if let Some(t) = crate::task::tasklist::find_task(pid) {
-                    tasks.push(t);
-                }
-            }
-            let total = (*limit_pages).max(1);
-            (tasks, total)
+fn select_bad_process(scope: &OomScope) -> SelectResult {
+    let totalpages = scope.totalpages();
+    let g = crate::sync::rcu::read_lock();
+    let mut best: Option<(&Task, i64)> = None;
+    for t in crate::task::tasklist::for_each_task_rcu(&g).filter(|t| scope.candidate(t)) {
+        match oom_evaluate(t, totalpages) {
+            Eval::Abort => return SelectResult::InProgress,
+            Eval::Points(p) if best.is_none_or(|(_, b)| p > b) => best = Some((t, p)),
+            _ => {}
         }
     }
+    best.map_or(SelectResult::None, |(t, _)| {
+        SelectResult::Victim(crate::task::tasklist::task_ref(t))
+    })
 }
 
-/// Kill the selected victim and log in Linux `oom_kill_process` format.
+/// Kill the selected victim and log in Linux `oom_kill_process` format;
+/// false if it has no address space any more (Linux
+/// `__oom_kill_process`: "is already exiting", nothing sent).
 ///
 /// Marks `signal->oom_mm` (`mark_oom_victim`) without setting `MMF_OOM_SKIP`
 /// here — `exit_mmap()` sets `MMF_OOM_SKIP` only after freeing and uncharging
@@ -262,8 +259,23 @@ fn collect_candidates(scope: &OomScope) -> (Vec<TaskRef>, u64) {
 /// Reserve access for the victim is granted in `page_alloc::memalloc_bypass()`
 /// via `fatal_signal_pending()` (never writing another task's `Task.flags`).
 #[cfg(not(test))]
-fn oom_kill_process(victim: &TaskRef, mm: &Arc<Mm>, adj: i16, scope: &OomScope) {
-    if let Some(sig) = crate::signal::get_task_signal_struct(victim) {
+fn oom_kill_process(victim: &Task, scope: &OomScope) -> bool {
+    let prefix = match scope {
+        OomScope::System => "Out of memory",
+        OomScope::Memcg { .. } => "Memory cgroup out of memory",
+    };
+    // A count reference (Linux mmgrab under find_lock_task_mm)
+    let Some(mm) = with_task_mm(victim, false, Arc::clone) else {
+        crate::printkln!(
+            "{}: OOM victim {} is already exiting. Skip killing the task",
+            prefix,
+            victim.pid
+        );
+        return false;
+    };
+    let sig = victim.cpu_group();
+    let adj = sig.map_or(0, |s| s.oom_score_adj());
+    if let Some(sig) = sig {
         sig.set_oom_mm(mm.clone());
     }
     let comm_raw = victim.task_lock().comm();
@@ -273,10 +285,6 @@ fn oom_kill_process(victim: &TaskRef, mm: &Arc<Mm>, adj: i16, scope: &OomScope) 
         .unwrap_or(comm_raw.len());
     let comm = crate::fs::name::Escaped(&comm_raw[..len]);
     let rss_kb = mm.rss_pages() * (crate::mm::PAGE_SIZE / 1024);
-    let prefix = match scope {
-        OomScope::System => "Out of memory",
-        OomScope::Memcg { .. } => "Memory cgroup out of memory",
-    };
     let (sw_tot, sw_free) = crate::mm::reclaim::swap::swapfile::swap_totals();
     let lru = crate::mm::reclaim::lru::LRUVEC.counts();
     crate::printkln!(
@@ -298,6 +306,7 @@ fn oom_kill_process(victim: &TaskRef, mm: &Arc<Mm>, adj: i16, scope: &OomScope) 
         crate::signal::SIGKILL,
         crate::signal::SendInfo::Kernel,
     );
+    true
 }
 
 /// Outcome of `out_of_memory()`
@@ -323,17 +332,19 @@ pub fn out_of_memory(scope: OomScope) -> OomResult {
         return OomResult::InProgress;
     }
 
-    // Run candidate collection and selection under PF_MEMALLOC so small
-    // Vec allocations use emergency reserves and never re-enter direct
-    // reclaim while holding OOM_LOCK.
+    // Under PF_MEMALLOC, so the kill's signal queue entry and log
+    // record use the emergency reserves and never re-enter direct
+    // reclaim while holding OOM_LOCK (choosing allocates nothing)
     let (res, should_yield) = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
-        let (candidates, totalpages) = collect_candidates(&scope);
-        match select_from_candidates(candidates, totalpages) {
+        match select_bad_process(&scope) {
             SelectResult::InProgress => (OomResult::InProgress, true),
-            SelectResult::Victim { task, mm, adj } => {
+            SelectResult::Victim(task) => {
                 let killed_self = task.pid == crate::task::current::current().pid;
-                oom_kill_process(&task, &mm, adj, &scope);
-                (OomResult::Killed, !killed_self)
+                if oom_kill_process(&task, &scope) {
+                    (OomResult::Killed, !killed_self)
+                } else {
+                    (OomResult::InProgress, true)
+                }
             }
             SelectResult::None => (OomResult::NoVictim, false),
         }

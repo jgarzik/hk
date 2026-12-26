@@ -298,6 +298,22 @@ pub(crate) fn clear_subsys_files(cg: &Cgroup, controller: ControllerType) {
 // Content Generation & Write Handlers
 // ============================================================================
 
+/// `nrs` in decimal, one per line (cgroup.procs); ENOMEM
+fn nr_lines<T: core::fmt::Display>(
+    nrs: impl ExactSizeIterator<Item = T>,
+) -> Result<Vec<u8>, KernelError> {
+    use core::fmt::Write;
+    // A 64-bit number's twenty digits and the newline at most: room
+    // for every line first, so the writes below allocate nothing
+    let mut text = Vec::new();
+    crate::util::kmem::try_reserve(&mut text, nrs.len().saturating_mul(21))?;
+    let mut out = crate::util::textbuf::TextBuf(text);
+    for nr in nrs {
+        let _ = writeln!(out, "{nr}");
+    }
+    Ok(out.0)
+}
+
 /// Generate content for a built-in control file
 fn generate_control_file_content(
     cgroup: &Arc<Cgroup>,
@@ -306,14 +322,10 @@ fn generate_control_file_content(
     match file_type {
         CgroupControlFileType::Procs => {
             // Each member process once, by its tgid (Linux cgroup.procs)
-            let mut tgids = cgroup.task_tgids();
+            let mut tgids = cgroup.collect_tasks(|t| Some(t.pid))?;
             tgids.sort_unstable();
             tgids.dedup();
-            let mut content = String::new();
-            for pid in tgids {
-                content.push_str(&format!("{}\n", pid));
-            }
-            Ok(content.into_bytes())
+            nr_lines(tgids.iter())
         }
         CgroupControlFileType::Controllers => {
             let mut content = String::new();
@@ -466,9 +478,7 @@ fn handle_subtree_control_write(
                 }
                 {
                     let _tg = CGROUP_THREADGROUP_RWSEM.write();
-                    for tid in child.task_tids() {
-                        ops.attach(&css, tid);
-                    }
+                    child.for_each_task(|t| ops.attach(&css, t.tid()));
                     child.set_css(hier, ctrl, css.clone());
                 }
                 created.push(CreatedCss {
@@ -493,9 +503,7 @@ fn handle_subtree_control_write(
             clear_subsys_files(&child, ctrl);
             {
                 let _tg = CGROUP_THREADGROUP_RWSEM.write();
-                for tid in child.task_tids() {
-                    ops.detach(&css, tid);
-                }
+                child.for_each_task(|t| ops.detach(&css, t.tid()));
                 child.remove_css(hier, ctrl);
             }
             ops.css_free(&css);
@@ -518,9 +526,7 @@ fn handle_subtree_control_write(
                 clear_subsys_files(child, ctrl);
                 {
                     let _tg = CGROUP_THREADGROUP_RWSEM.write();
-                    for tid in child.task_tids() {
-                        ops.detach(&css, tid);
-                    }
+                    child.for_each_task(|t| ops.detach(&css, t.tid()));
                     child.remove_css(hier, ctrl);
                 }
                 ops.css_free(&css);

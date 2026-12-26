@@ -70,6 +70,15 @@ enabling in a cgroup with tasks) is not enforced. A pids charge goes back
 when the task exits; Linux keeps a zombie charged until it is reaped
 (pids_release from release_task).
 
+A member that exits while `cgroup.subtree_control` enables or disables
+a controller for its cgroup is miscounted: `detach_task`
+(`cgroup/mod.rs`) reads the cgroup's controllers, calls their `exit`
+and then leaves the task list, sharing no lock with
+`handle_subtree_control_write`'s attach or detach of every listed
+member (`cgroup/cgroupfs.rs`). The task is charged and never uncharged
+(`pids.current` stays high), or uncharged twice. Linux moves a task
+between css_sets under css_set_lock and uncharges the css_set it holds.
+
 Memory charging and cgroup OOM enforcement are implemented for user
 pages (`mm/memcontrol.rs` + `mm/vma/fault.rs` + `mm/reclaim/oom_kill.rs`). CPU
 bandwidth, IO limits, and `cgroup.freeze` are stored (and read back)
@@ -1254,8 +1263,8 @@ layout (file splits and moves), C6 redesign.
   and return ENOMEM; merge `split_at` into `split_at_checked`.
 - **task: task-list snapshots allocate infallibly** (C1).
   `GlobalTaskTable::collect` (`task/tasklist.rs`) sizes a
-  `Vec::with_capacity` by the task count for proc, mount, exit, cgroup
-  and OOM; `get_all_pids` (`task/current.rs`) copies every pid for
+  `Vec::with_capacity` by the task count for proc, mount, exit and
+  cgroup; `get_all_pids` (`task/current.rs`) copies every pid for
   `kill_all` (Linux kill_something_info walks under tasklist_lock).
   Reserve fallibly in `collect`; walk under RCU in `kill_all`.
 - **arch: x2APIC is partly wired** (C1). `X2APIC`
@@ -1291,12 +1300,6 @@ layout (file splits and moves), C6 redesign.
   namespace. Linux cgroup_procs_show prints task_pid_vnr, so a task
   outside the reader's namespace shows as 0. Print `pid::vnr`, keeping
   the zeros; add a boot_tester case.
-- **cgroup: task listing allocates infallibly, also during memcg OOM**
-  (C1). `Cgroup::task_tgids` and `task_tids` (`cgroup/mod.rs`) are the
-  same loop over an infallible `Vec`; `subtree_tgids` feeds
-  `collect_candidates` (`mm/reclaim/oom_kill.rs`) while out of memory.
-  Linux iterates (css_task_iter_start, mem_cgroup_scan_tasks). One
-  fallible helper; the OOM path iterates without collecting.
 
 ### C2 hygiene
 
