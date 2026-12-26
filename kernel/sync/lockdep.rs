@@ -127,6 +127,16 @@ pub fn irq_enter() {}
 #[inline(always)]
 pub fn irq_exit() {}
 
+/// A tracked spinlock that leaves interrupts alone was taken /
+/// released (no-ops without `lockdep`)
+#[cfg(not(feature = "lockdep"))]
+#[inline(always)]
+pub fn acquire(_id: usize, _class: Class, _at: Loc, _check: bool) {}
+
+#[cfg(not(feature = "lockdep"))]
+#[inline(always)]
+pub fn release(_id: usize) {}
+
 /// An `IrqSpinlock`/`IrqRwLock` was taken / released (no-ops without `lockdep`)
 #[cfg(not(feature = "lockdep"))]
 #[inline(always)]
