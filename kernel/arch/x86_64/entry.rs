@@ -331,7 +331,7 @@ unsafe extern "C" fn idt_common() {
 /// overlap at the top of the kernel stack: read all, then write.
 extern "C" fn fixup_bad_iret(bad: &PtRegs) -> *mut PtRegs {
     // SAFETY: the IRET frame on this kernel stack, under `bad`'s RSP
-    let user = unsafe { (bad.rsp as *const [u64; 5]).read() };
+    let user = unsafe { crate::util::addr::kstack::<[u64; 5]>(bad.rsp).read() };
     let regs = PtRegs {
         rip: user[0],
         cs: user[1],
@@ -479,7 +479,8 @@ pub unsafe extern "C" fn irq_return() {
 /// The current task's address space is loaded and maps `entry` and `sp`;
 /// `kstack_top` is its kernel stack.
 pub unsafe fn enter_user(entry: u64, sp: u64, kstack_top: u64, syscall_nr: u64) -> ! {
-    let regs = (kstack_top - core::mem::size_of::<PtRegs>() as u64) as *mut PtRegs;
+    let regs =
+        crate::util::addr::kstack::<PtRegs>(kstack_top - core::mem::size_of::<PtRegs>() as u64);
     // SAFETY: the top of this task's kernel stack, below the caller's
     // frames only if the caller runs on another stack (init)
     unsafe {

@@ -141,9 +141,10 @@ fn check_stack_usage(stack: &crate::mm::alloc::vmstack::VmStack, task: Option<&T
     /// The least left so far (Linux lowest_to_date)
     static LOWEST: AtomicUsize = AtomicUsize::new(usize::MAX);
     let size = crate::mm::alloc::vmstack::THREAD_SIZE;
+    let base = crate::util::addr::kstack::<u64>(stack.base());
     // SAFETY: the dead task's stack, mapped while `stack` lives and no
     // longer in use
-    let words = unsafe { core::slice::from_raw_parts(stack.base() as *const u64, size / 8) };
+    let words = unsafe { core::slice::from_raw_parts(base, size / 8) };
     let left = words.iter().position(|&w| w != 0).unwrap_or(words.len()) * 8;
     let tid = task.map_or(0, Task::tid);
     // A new lowest is reported with its task (Linux: "%s (%d) used

@@ -231,7 +231,9 @@ extern "C" fn ap_rust_entry(boot_data_phys: u64) -> ! {
     super::kmap::drop_idmap();
     // SAFETY: `boot_data_phys` is the physical address of this AP's static
     // `AP_BOOT_DATA` slot populated by the BSP before `psci_cpu_on`.
-    let boot_data = unsafe { &*(super::kmap::kimage_va(boot_data_phys) as *const ApBootData) };
+    let boot_data = unsafe {
+        &*crate::util::addr::fixed::<ApBootData>(super::kmap::kimage_va(boot_data_phys) as usize)
+    };
 
     // Initialize per-CPU data
     let cpu_id = percpu::init_ap(boot_data.mpidr);

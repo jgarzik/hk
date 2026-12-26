@@ -264,7 +264,7 @@ pub fn load_init_state() {
 pub unsafe fn save_for_clone_child(regs: u64) -> u64 {
     let area = (regs - FPU_AREA_SIZE as u64) & !63;
     // SAFETY: the child's kernel stack, not running yet (caller)
-    unsafe { save(&mut *(area as *mut FpuArea)) };
+    unsafe { save(&mut *crate::util::addr::kstack::<FpuArea>(area)) };
     area
 }
 

@@ -95,7 +95,7 @@ impl TaskContext {
         // kernel stack owned exclusively by the not-yet-running thread, with
         // well over 56 bytes below `stack_top`.
         unsafe {
-            let stack = stack_top as *mut u64;
+            let stack = crate::util::addr::kstack::<u64>(stack_top);
             // Write return address (popped last by `ret`)
             *stack.sub(1) = kernel_thread_start as *const () as u64;
             // Write callee-saved registers in pop order: rbp, rbx, r12, r13, r14, r15
@@ -225,7 +225,7 @@ impl TaskContext {
         // state on its newly allocated kernel stack, with at least 56 bytes
         // of writable stack space below it.
         unsafe {
-            let frame_base = kstack_with_trapframe as *mut u64;
+            let frame_base = crate::util::addr::kstack::<u64>(kstack_with_trapframe);
             // Write return address (popped last by `ret`)
             *frame_base.sub(1) = clone_child_entry as *const () as u64;
             // Write callee-saved registers in pop order: rbp, rbx, r12, r13, r14, r15

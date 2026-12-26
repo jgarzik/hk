@@ -102,7 +102,8 @@ impl LocalApic {
     /// The base address must be a valid, mapped LAPIC MMIO region; on
     /// the boot CPU, before any other CPU is started.
     pub unsafe fn init(base: u64) -> Self {
-        let p = core::ptr::NonNull::new(base as *mut u8).expect("LAPIC base");
+        let p = core::ptr::NonNull::new(crate::util::addr::fixed::<u8>(base as usize))
+            .expect("LAPIC base");
         let regs = *LAPIC.call_once(|| {
             if choose_x2apic() {
                 Regs::Msr

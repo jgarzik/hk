@@ -224,6 +224,14 @@ unsafe extern "C" {
     static hk_fprestore_user_fixup: u8;
 }
 
+/// A pointer to the user address `addr`, for an instruction that takes
+/// a memory operand (doc/UNSAFE.md rule 7: where a user address
+/// becomes a pointer); the callers open user access and handle the
+/// fault
+fn user_ptr(addr: u64) -> *mut u8 {
+    core::ptr::with_exposed_provenance_mut(addr as usize)
+}
+
 /// XRSTOR (`mask` the features) or FXRSTOR of this CPU's FP registers
 /// from the image at the user address `buf`: 0, or the number of the
 /// trap that stopped it (14: a page fault the handler did not resolve;
@@ -234,7 +242,7 @@ unsafe extern "C" {
 /// `buf` passed access_ok for the image's size; user access is open
 /// (`user_access_begin`).
 pub unsafe fn fprestore_user(buf: u64, xrstor: bool, mask: u64) -> u32 {
-    let p = buf as *const u8;
+    let p = user_ptr(buf).cast_const();
     // Truncating on purpose: EDX:EAX halves of the mask
     let (lo, hi) = (mask as u32, (mask >> 32) as u32);
     // SAFETY: a user address that passed access_ok (caller): a trap
@@ -277,7 +285,7 @@ pub fn fprestore_fixup(rip: u64) -> Option<u64> {
 /// `buf` is 64-byte aligned (16 for FXSAVE) and passed access_ok for
 /// the image's size; user access is open (`user_access_begin`).
 pub unsafe fn fpsave_user(buf: u64, xsave: bool, mask: u64) -> bool {
-    let p = buf as *mut u8;
+    let p = user_ptr(buf);
     // Truncating on purpose: EDX:EAX halves of the mask
     let (lo, hi) = (mask as u32, (mask >> 32) as u32);
     // SAFETY: a user address that passed access_ok, aligned (caller): a

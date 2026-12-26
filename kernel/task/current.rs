@@ -294,7 +294,7 @@ pub fn current_ucounts() -> UcountsRef {
 /// task_pt_regs): the entry frame at the top of its kernel stack
 pub fn task_pt_regs(t: &Task) -> *mut <CurrentArch as crate::arch::Arch>::TrapFrame {
     let size = core::mem::size_of::<<CurrentArch as crate::arch::Arch>::TrapFrame>() as u64;
-    (t.kstack_top - size) as *mut _
+    crate::util::addr::kstack(t.kstack_top - size)
 }
 
 /// The current task's user registers (Linux current_pt_regs). `'static`:

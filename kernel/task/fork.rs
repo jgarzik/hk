@@ -944,7 +944,7 @@ fn copy_thread(t: &Task, config: &CloneConfig) -> KernelResult<()> {
     // Every user register (Linux *childregs = *current_pt_regs()),
     // copied straight onto the child's kernel stack: through this frame
     // it would cost the whole frame, FP/SIMD state included, of stack
-    let tf_ptr = trapframe_ptr as *mut <CurrentArch as Arch>::TrapFrame;
+    let tf_ptr = crate::util::addr::kstack::<<CurrentArch as Arch>::TrapFrame>(trapframe_ptr);
     // SAFETY: the parent's frame (ours, running) into the TrapFrame slot
     // at the top of the child's new kernel stack, which nothing else
     // reaches before the child runs; plain registers, no drop

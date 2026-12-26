@@ -8,7 +8,6 @@
 use crate::printkln;
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::ptr::NonNull;
 
 use crate::arch::HwCpuId;
 use crate::hw::mmio::IoMem;
@@ -286,12 +285,11 @@ fn rdist_of(hwid: HwCpuId) -> Option<Rdist> {
         let off = find_rdist(r.io.len(), gic().stride, aff, |off| {
             r.io.read64(off + GICR_TYPER)
         })?;
-        let base = NonNull::new((r.io.addr() + off) as *mut u8)?;
         Some(Rdist {
             phys: r.phys + off as u64,
-            // SAFETY: GICR_LEN bytes at `off` of the region's window
-            // (`find_rdist`), which is never unmapped
-            io: unsafe { IoMem::new(base, GICR_LEN) },
+            // GICR_LEN bytes at `off` of the region's window
+            // (`find_rdist`)
+            io: r.io.sub(off, GICR_LEN)?,
         })
     })
 }

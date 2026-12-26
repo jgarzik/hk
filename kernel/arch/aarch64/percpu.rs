@@ -183,9 +183,15 @@ pub fn try_current_cpu() -> Option<&'static ArchPerCpu> {
     if tpidr == 0 {
         return None;
     }
+    // The register holds the pointer `set_tpidr_el1` put there
+    // (doc/UNSAFE.md rule 7: where a register's value becomes one)
     // SAFETY: TPIDR_EL1 is 0 or this CPU's element of the static
     // PERCPU_ARRAY (`set_tpidr_el1`), only ever shared
-    unsafe { Some(&*(tpidr as *const ArchPerCpu)) }
+    unsafe {
+        Some(&*core::ptr::with_exposed_provenance::<ArchPerCpu>(
+            tpidr as usize,
+        ))
+    }
 }
 
 /// Initialize per-CPU data for the BSP (CPU 0)

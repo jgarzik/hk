@@ -420,8 +420,9 @@ impl UserModeOps for Aarch64Arch {
         // left through vectors.S ret_to_user. The image's code was synced
         // to the instruction caches when exec loaded it
         // (paging::sync_page).
-        let regs = (kernel_stack - core::mem::size_of::<Aarch64TrapFrame>() as u64)
-            as *mut Aarch64TrapFrame;
+        let regs = crate::util::addr::kstack::<Aarch64TrapFrame>(
+            kernel_stack - core::mem::size_of::<Aarch64TrapFrame>() as u64,
+        );
         // The exec syscall's number stays (Linux start_thread keeps
         // syscallno)
         let mut frame = Aarch64TrapFrame::new_user(entry, user_stack);

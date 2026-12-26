@@ -279,7 +279,12 @@ static UART: Pl011 = Pl011::new({
     const { assert!(PL011_BASE != 0) };
     // SAFETY: `PL011_BASE` is non-zero (asserted above) and maps the PL011
     // 4 KiB MMIO block in the early page tables for the kernel's lifetime.
-    unsafe { IoMem::new(NonNull::new_unchecked(PL011_BASE as *mut u8), PL011_LEN) }
+    unsafe {
+        IoMem::new(
+            NonNull::new_unchecked(crate::util::addr::fixed(PL011_BASE)),
+            PL011_LEN,
+        )
+    }
 });
 
 /// The PL011's transmitter (Linux amba_pl011_pops), under the port lock

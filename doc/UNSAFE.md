@@ -131,10 +131,18 @@ declared in `unsafe extern` blocks and only their addresses are used
 - Use pointer arithmetic (`add`, `byte_add`, `map_addr`), not a round trip
   through an integer.
 - Integer-to-pointer conversion happens only at the direct-map and ioremap
-  chokepoints (`phys_to_virt`, `ioremap`) and where a per-CPU variable's
+  chokepoints (`phys_to_virt`, `ioremap`), where a per-CPU variable's
   copy is found from its template (`cpu::PerCpu::at`, Linux RELOC_HIDE:
-  the copy is in another allocation), which use
-  `with_exposed_provenance`.
+  the copy is in another allocation), and at the boundaries where the
+  machine keeps an address as a number, each with its fn:
+  `util::addr::kstack` (a kernel stack top or a saved stack or frame
+  pointer), `util::addr::fixed` (a device window of the boot page
+  tables, the image's alias of a physical address), arm64's
+  `percpu::try_current_cpu` (TPIDR_EL1, the per-CPU base) and x86's
+  `uaccess::user_ptr` (a user address for XSAVE/XRSTOR's memory
+  operand). All use `with_exposed_provenance`; no `as` cast from an
+  integer to a pointer anywhere else. A value that is a pointer is kept
+  as one (the per-CPU current task: `AtomicPtr<Task>`).
 - Never cast `&T` to `*mut T` and write through the result. Mutation
   through a shared reference needs `UnsafeCell` (an atomic, a lock, a cell).
 

@@ -710,9 +710,10 @@ pub fn backtrace(sp: u64, mut fp: u64) {
                 _ => break,
             }
         }
+        let rec = crate::util::addr::kstack::<[u64; 2]>(fp);
         // SAFETY: a frame record within a kernel stack (checked above),
         // mapped memory; the panic path's best effort
-        let (prev, ret) = unsafe { (*(fp as *const u64), *((fp + 8) as *const u64)) };
+        let [prev, ret] = unsafe { rec.read() };
         if ret == 0 {
             break;
         }
@@ -744,7 +745,7 @@ fn irq_stack_next(stack: &core::ops::Range<u64>) -> Option<core::ops::Range<u64>
         return None;
     }
     // SAFETY: the top word of this CPU's IRQ stack, mapped for good
-    let sp = unsafe { *((top - 8) as *const u64) };
+    let sp = unsafe { crate::util::addr::kstack::<u64>(top - 8).read() };
     Some(stack_of(sp))
 }
 

@@ -1758,17 +1758,6 @@ layout (file splits and moves), C6 redesign.
   with an `unsafe` constructor and safe methods; make the raw fns and
   the ABI symbols `unsafe`. The callers are spread over pic, serial,
   vgacon and acpi.
-- **arch: integers are cast to pointers with `as` outside rule 7's
-  chokepoints** (C1). `doc/UNSAFE.md` rule 7 keeps integer-to-pointer
-  conversion to `phys_to_virt`, `ioremap` and `cpu::PerCpu::at`.
-  `current` (`task/current.rs`), `sync/lockdep.rs`,
-  `arch/aarch64/percpu.rs` (TPIDR_EL1) and x86's `fpu.rs`, `context.rs`
-  and `interrupts.rs` cast the current-task word, kernel stack tops,
-  frame pointers and save areas with `as` and dereference them. `as`
-  exposes provenance, so this is conformance, not UB. Keep typed
-  pointers where the value is one (`AtomicPtr<Task>`, `*mut u64` stack
-  tops) and add the true register and stack boundaries to rule 7. The
-  timer-data cast has its own entry (C4).
 - **io: io_uring CLOSE ignores file_index** (C1). `prep_close`
   (`io/io_uring/ops.rs`) keeps `sqe.fd` only and refuses
   IOSQE_FIXED_FILE, so liburing's close_direct (fd 0, file_index the
@@ -2272,8 +2261,10 @@ layout (file splits and moves), C6 redesign.
   `TimerList::data` and `HrTimer::data` are `AtomicUsize`; callbacks in
   `time/`, `task/sched/core.rs`, `io/io_uring/timeout.rs` and
   `module/drv_exports/sync.rs` cast it back to a reference, which
-  `doc/UNSAFE.md` restricts to mapping chokepoints. Store a typed owner
-  pointer, or embed the timer (Linux timer_container_of).
+  `doc/UNSAFE.md` rule 7 restricts to its chokepoints. Store a typed
+  owner pointer, or embed the timer (Linux timer_container_of). The
+  cross-call word has the same shape: `smp::call_ref` casts its `info`
+  (`usize`) back to the sender's pair.
 - **time: clock ids and nanosecond constants are spelled by hand** (C4).
   `sys_timerfd_create` and `sys_timer_create` each match raw clock ids
   instead of `PosixClock::decode` plus an allowed set; task and time
