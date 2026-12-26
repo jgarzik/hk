@@ -1636,7 +1636,7 @@ pub fn remove_mapping(m: &AddressSpace, phys: u64, index: u64, swap: Option<Swap
         if state_ok && pg.try_freeze_refcount(2, 0) {
             match swap {
                 Some(e) => {
-                    let old = pages.store(index, super::shmem::xa_mk_swap(e), &mut || None);
+                    let old = pages.store(index, super::shmem::xa_mk_swap(e), None);
                     debug_assert_eq!(old, Some(phys));
                     crate::sync::Sole::sole_add(&m.swapped, 1);
                 }

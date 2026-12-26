@@ -63,7 +63,7 @@ pub(super) fn shmem_swapin(
         let mut pages = m.i_pages.lock();
         if pages.load(index) == xa_mk_swap(e) {
             FRAME_ALLOCATOR.incref(phys);
-            let old = pages.store(index, phys, &mut || None);
+            let old = pages.store(index, phys, None);
             debug_assert_eq!(old, Some(xa_mk_swap(e)));
             crate::sync::Sole::sole_add(&m.nrpages, 1);
             crate::sync::Sole::sole_add(&m.swapped, u64::MAX);
@@ -89,7 +89,7 @@ pub(super) fn shmem_swapin(
         let restored = {
             let mut pages = m.i_pages.lock();
             if pg.mapping_key() == m.key() {
-                let old = pages.store(index, xa_mk_swap(e), &mut || None);
+                let old = pages.store(index, xa_mk_swap(e), None);
                 debug_assert_eq!(old, Some(phys));
                 pg.clear_mapping_key();
                 crate::sync::Sole::sole_add(&m.nrpages, u64::MAX);

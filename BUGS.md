@@ -1563,13 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm::vma::remote::access_remote_vm_read` and `_write` are the pieces.
   `test_remote_cow_race` (`user/boot_tester/mm/accounting/mmlock.rs`)
   skips its `/proc/self/mem` writes when the open fails.
-- **mm: `XArray::store` trusts node pointers from a safe closure** (C1).
-  `XArray::store` (`mm/cache/xarray.rs`) is a safe pub fn that links,
-  and later frees, whatever `NonNull<Node>` its `alloc` closure returns;
-  `Preload::take` is pub too, so safe code can hand one node in twice
-  (`doc/UNSAFE.md` rule 4). Linux nodes come from the xa_state's own
-  preallocation (xas_nomem). Take `Option<&mut Preload>`, or a node
-  handle only `xarray.rs` can make.
 - **mm: a page's mapping word becomes a reference with no page reference
   proven** (C1). `Page::get_anon_vma` (`mm/alloc/page.rs`) is safe and
   takes an `Arc` count from the mapping word; with no reference on the
