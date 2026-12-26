@@ -284,6 +284,12 @@ impl IoReq {
         if raw.flags & !SQE_VALID_FLAGS != 0 || raw.personality != 0 {
             return Err(KernelError::InvalidArgument);
         }
+        // Linux io_init_req: only an opcode that can take a provided
+        // buffer may ask for one
+        let select = raw.flags & IOSQE_BUFFER_SELECT != 0;
+        if select && !def.flags.contains(OpFlags::BUFFER_SELECT) {
+            return Err(KernelError::OperationNotSupported);
+        }
         if ring.iopoll && !def.flags.contains(OpFlags::IOPOLL_OK) {
             return Err(KernelError::InvalidArgument);
         }
@@ -294,6 +300,11 @@ impl IoReq {
             None
         };
         let data = (def.prep)(ring, s, raw, file.as_ref())?;
+        if select {
+            // No buffer group exists (nothing provides buffers), so
+            // Linux io_buffer_select finds none for the request
+            return Err(KernelError::NoBufferSpace);
+        }
         Ok(Self {
             link: Link::new(),
             ring: ring.clone(),

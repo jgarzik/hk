@@ -369,13 +369,16 @@ pub fn prep_poll_add(
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
-    if sqe.buf_index != 0 || sqe.splice_fd_in != 0 {
+    if sqe.buf_index != 0 || sqe.off != 0 || sqe.addr != 0 {
         return Err(KernelError::InvalidArgument);
     }
     if sqe.len & !IORING_POLL_ADD_MULTI != 0 {
         return Err(KernelError::InvalidArgument);
     }
     let multishot = sqe.len & IORING_POLL_ADD_MULTI != 0;
+    if multishot && sqe.flags & IOSQE_CQE_SKIP_SUCCESS != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     let events = u32::from((sqe.op_flags & 0xFFFF) as u16 | POLLERR | POLLHUP);
     Ok(OpData::PollAdd { events, multishot })
 }

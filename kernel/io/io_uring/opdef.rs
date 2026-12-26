@@ -3,7 +3,8 @@
 //!
 //! Every supported opcode is described once in [`OP_DEFS`], declaring its
 //! static [`OpFlags`] (`NEEDS_FILE`, `SUPPORTS_NOWAIT`, `NEEDS_ASYNC_WQ`,
-//! `POLLABLE`, `IOPOLL_OK`, `UNBOUND_WQ`, `INLINE_CHAIN`, `LINK_ONLY`), its
+//! `POLLABLE`, `IOPOLL_OK`, `UNBOUND_WQ`, `INLINE_CHAIN`, `LINK_ONLY`,
+//! `BUFFER_SELECT`), its
 //! `prep` function, and its `issue` function.
 
 use alloc::sync::Arc;
@@ -37,6 +38,8 @@ bitflags::bitflags! {
         const INLINE_CHAIN    = 1 << 6;
         /// Valid only inside a link chain (`IORING_OP_LINK_TIMEOUT`).
         const LINK_ONLY       = 1 << 7;
+        /// Takes `IOSQE_BUFFER_SELECT` (Linux `io_issue_def.buffer_select`).
+        const BUFFER_SELECT   = 1 << 8;
     }
 }
 
@@ -66,11 +69,12 @@ const fn build_op_defs() -> [Option<IoOpDef>; IORING_OP_LAST as usize] {
     let rw_flags = OpFlags::NEEDS_FILE
         .union(OpFlags::SUPPORTS_NOWAIT)
         .union(OpFlags::IOPOLL_OK);
-    t[IORING_OP_READV as usize] = def(rw_flags, rw::prep_readv, rw::issue_rw);
+    let rd_flags = rw_flags.union(OpFlags::BUFFER_SELECT);
+    t[IORING_OP_READV as usize] = def(rd_flags, rw::prep_readv, rw::issue_rw);
     t[IORING_OP_WRITEV as usize] = def(rw_flags, rw::prep_writev, rw::issue_rw);
     t[IORING_OP_READ_FIXED as usize] = def(rw_flags, rw::prep_read_fixed, rw::issue_rw);
     t[IORING_OP_WRITE_FIXED as usize] = def(rw_flags, rw::prep_write_fixed, rw::issue_rw);
-    t[IORING_OP_READ as usize] = def(rw_flags, rw::prep_read, rw::issue_rw);
+    t[IORING_OP_READ as usize] = def(rd_flags, rw::prep_read, rw::issue_rw);
     t[IORING_OP_WRITE as usize] = def(rw_flags, rw::prep_write, rw::issue_rw);
 
     t[IORING_OP_FSYNC as usize] = def(
@@ -125,9 +129,10 @@ const fn build_op_defs() -> [Option<IoOpDef>; IORING_OP_LAST as usize] {
         .union(OpFlags::NEEDS_ASYNC_WQ)
         .union(OpFlags::UNBOUND_WQ);
     t[IORING_OP_SENDMSG as usize] = def(sock_nowait, ops::prep_sendmsg, ops::issue_sendmsg);
-    t[IORING_OP_RECVMSG as usize] = def(sock_nowait, ops::prep_recvmsg, ops::issue_recvmsg);
+    let sock_rx = sock_nowait.union(OpFlags::BUFFER_SELECT);
+    t[IORING_OP_RECVMSG as usize] = def(sock_rx, ops::prep_recvmsg, ops::issue_recvmsg);
     t[IORING_OP_SEND as usize] = def(sock_nowait, ops::prep_send, ops::issue_send);
-    t[IORING_OP_RECV as usize] = def(sock_nowait, ops::prep_recv, ops::issue_recv);
+    t[IORING_OP_RECV as usize] = def(sock_rx, ops::prep_recv, ops::issue_recv);
     t[IORING_OP_ACCEPT as usize] = def(sock_punt, ops::prep_accept, ops::issue_accept);
     t[IORING_OP_CONNECT as usize] = def(sock_punt, ops::prep_connect, ops::issue_connect);
     t[IORING_OP_SHUTDOWN as usize] =

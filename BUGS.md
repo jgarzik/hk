@@ -947,6 +947,12 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   (IORING_ENTER_REGISTERED_RING), personalities, provided buffers,
   eventfd, buffer updates or tags (IORING_REGISTER_BUFFERS2,
   BUFFERS_UPDATE)
+- IORING_OP_ACCEPT has no multishot (IORING_ACCEPT_MULTISHOT in
+  ioprio) and no accept into a registered slot (file_index);
+  IORING_OP_SEND takes no destination address (addr2, addr_len);
+  IORING_OP_ASYNC_CANCEL matches by user_data only (no
+  IORING_ASYNC_CANCEL_FD, FD_FIXED, ANY or OP). Each is EINVAL at prep
+  (`prep_accept`, `prep_send`, `cancel_flags` in `io/io_uring/ops.rs`).
 
 ## No Spectre v1 clamp on user-indexed tables
 
@@ -1658,16 +1664,6 @@ layout (file splits and moves), C6 redesign.
   with `# Safety`; its callers are the page-table code (`mm/pgtable`:
   `walker.rs` and its two test arches, `gather.rs`, `mod.rs`), each of
   which has to say why its frame is unreachable.
-- **io: io_uring preps accept SQE fields and flags nothing implements**
-  (C1). `SQE_VALID_FLAGS` (`io/io_uring/req.rs`) includes
-  IOSQE_BUFFER_SELECT with no provided buffers (Linux io_init_req:
-  EOPNOTSUPP for an opcode without buffer_select); `prep_accept` ignores
-  file_index, the ioprio flags, len and buf_index, `prep_send` and
-  `prep_recv` the ioprio flags (Linux io_accept_prep: EINVAL);
-  `prep_async_cancel` reads the ALL flag alone, so FD, ANY and OP act as
-  a user_data match (Linux io_async_cancel_prep: EINVAL for unknown
-  flags). Validate per opcode until each feature exists; compare the
-  field checks of `prep_poll_add` and `prep_timeout` with Linux's too.
 - **io: IORING_FEAT_SUBMIT_STABLE is set but user memory is read after
   submit returns** (C1). `FEATURES` (`io/io_uring/mod.rs`) has the bit,
   yet `issue_statx` (path), `issue_connect` (sockaddr), `issue_sendmsg`

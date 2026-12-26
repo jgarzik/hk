@@ -207,9 +207,9 @@ fn timeout_fire(t: &HrTimer) {
     }
 }
 
-/// Validate a `__kernel_timespec` `[tv_sec, tv_nsec]` and compute
-/// `(HrClock, deadline_ns)`.
-pub fn parse_timespec(sec: i64, nsec: i64, op_flags: u32) -> KernelResult<(HrClock, u64)> {
+/// The timeout flags, which Linux __io_timeout_prep checks before it
+/// reads the timespec
+fn check_flags(op_flags: u32) -> KernelResult<()> {
     if op_flags & !TIMEOUT_VALID_FLAGS != 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -217,6 +217,13 @@ pub fn parse_timespec(sec: i64, nsec: i64, op_flags: u32) -> KernelResult<(HrClo
     if op_flags & IORING_TIMEOUT_BOOTTIME != 0 && op_flags & IORING_TIMEOUT_REALTIME != 0 {
         return Err(KernelError::InvalidArgument);
     }
+    Ok(())
+}
+
+/// Validate a `__kernel_timespec` `[tv_sec, tv_nsec]` and compute
+/// `(HrClock, deadline_ns)`.
+pub fn parse_timespec(sec: i64, nsec: i64, op_flags: u32) -> KernelResult<(HrClock, u64)> {
+    check_flags(op_flags)?;
     let ts = LinuxTimespec {
         tv_sec: sec,
         tv_nsec: nsec,
@@ -243,12 +250,13 @@ pub fn prep_timeout(
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
-    if sqe.addr == 0 || sqe.buf_index != 0 || sqe.splice_fd_in != 0 {
+    if sqe.buf_index != 0 || sqe.len != 1 || sqe.splice_fd_in != 0 {
         return Err(KernelError::InvalidArgument);
     }
     if sqe.flags & IOSQE_FIXED_FILE != 0 {
         return Err(KernelError::InvalidArgument);
     }
+    check_flags(sqe.op_flags)?;
     let ts = LinuxTimespec::read_user(UserPtr::new(sqe.addr))?;
     let (clock, deadline) = parse_timespec(ts.tv_sec, ts.tv_nsec, sqe.op_flags)?;
     Ok(OpData::Timeout(TimeoutPrep {

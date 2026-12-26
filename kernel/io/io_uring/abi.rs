@@ -81,6 +81,16 @@ pub const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
 
 /// IORING_OP_ASYNC_CANCEL flags (in `sqe.op_flags`)
 pub const IORING_ASYNC_CANCEL_ALL: u32 = 1 << 0;
+pub const IORING_ASYNC_CANCEL_FD: u32 = 1 << 1;
+pub const IORING_ASYNC_CANCEL_ANY: u32 = 1 << 2;
+pub const IORING_ASYNC_CANCEL_FD_FIXED: u32 = 1 << 3;
+pub const IORING_ASYNC_CANCEL_USERDATA: u32 = 1 << 4;
+pub const IORING_ASYNC_CANCEL_OP: u32 = 1 << 5;
+/// `sqe.ioprio` of a send or receive: wait for readiness before the
+/// first attempt
+pub const IORING_RECVSEND_POLL_FIRST: u16 = 1 << 0;
+/// `sqe.ioprio` of a receive: keep receiving into provided buffers
+pub const IORING_RECV_MULTISHOT: u16 = 1 << 1;
 
 /// IORING_OP_TIMEOUT flags (in `sqe.op_flags`)
 pub const IORING_TIMEOUT_ABS: u32 = 1 << 0;

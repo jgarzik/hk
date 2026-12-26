@@ -14,6 +14,7 @@ use super::abi::*;
 use super::req::{IoReq, IssueFlags, IssueResult, OpData, OpenArgs, done};
 use super::{IoRing, Submit, poll, timeout};
 use crate::fs::FileRef;
+use crate::net::socket::{SOCK_CLOEXEC, SOCK_NONBLOCK};
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
@@ -296,6 +297,17 @@ pub fn prep_accept(
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
+    if sqe.len != 0 || sqe.buf_index != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    // No multishot accept (IORING_ACCEPT_MULTISHOT), no accept into a
+    // registered slot (file_index): BUGS.md, io_uring gaps
+    if sqe.ioprio != 0 || sqe.splice_fd_in != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if sqe.op_flags as i32 & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     Ok(OpData::Accept {
         addr: sqe.addr,
         addrlen_ptr: sqe.off,
@@ -345,12 +357,37 @@ pub fn issue_connect(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>)
     done(crate::net::syscall::connect_file(file, UserPtr::new(addr), addrlen).map(|()| 0))
 }
 
+/// The `ioprio` flags of a send or receive (Linux io_sendmsg_prep,
+/// io_recvmsg_prep). IORING_RECVSEND_POLL_FIRST only orders the first
+/// attempt after the readiness wait, which changes no result. A
+/// multishot receive needs provided buffers; with IOSQE_BUFFER_SELECT
+/// the request then fails for want of one (`IoReq::prep`).
+fn sr_flags(sqe: &IoUringSqe, recv: bool) -> KernelResult<()> {
+    let mut valid = IORING_RECVSEND_POLL_FIRST;
+    if recv {
+        valid |= IORING_RECV_MULTISHOT;
+    }
+    if sqe.ioprio & !valid != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let select = sqe.flags & IOSQE_BUFFER_SELECT != 0;
+    if sqe.ioprio & IORING_RECV_MULTISHOT != 0 && !select {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(())
+}
+
 pub fn prep_send(
     _ring: &Arc<IoRing>,
     _s: &Submit,
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
+    // No destination address (addr2, addr_len): BUGS.md, io_uring gaps
+    if sqe.off != 0 || sqe.splice_fd_in != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    sr_flags(sqe, false)?;
     Ok(OpData::Send {
         buf: sqe.addr,
         len: u64::from(sqe.len),
@@ -394,6 +431,10 @@ pub fn prep_recv(
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
+    if sqe.off != 0 || sqe.splice_fd_in != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    sr_flags(sqe, true)?;
     Ok(OpData::Recv {
         buf: sqe.addr,
         len: u64::from(sqe.len),
@@ -437,6 +478,10 @@ pub fn prep_sendmsg(
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
+    if sqe.off != 0 || sqe.splice_fd_in != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    sr_flags(sqe, false)?;
     Ok(OpData::SendMsg {
         msg: sqe.addr,
         flags: sqe.op_flags,
@@ -476,6 +521,10 @@ pub fn prep_recvmsg(
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
+    if sqe.off != 0 || sqe.splice_fd_in != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    sr_flags(sqe, true)?;
     Ok(OpData::RecvMsg {
         msg: sqe.addr,
         flags: sqe.op_flags,
@@ -532,15 +581,38 @@ pub fn issue_shutdown(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>
 
 // ASYNC_CANCEL (cancels real armed PollArms and TimeoutArms)
 
+/// The cancel flags (Linux io_async_cancel_prep). Requests are matched
+/// by user_data alone here: a match by file, opcode or any request is
+/// refused (BUGS.md, io_uring gaps).
+fn cancel_flags(sqe: &IoUringSqe) -> KernelResult<()> {
+    const BY_KEY: u32 = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_USERDATA;
+    const VALID: u32 = BY_KEY
+        | IORING_ASYNC_CANCEL_FD
+        | IORING_ASYNC_CANCEL_ANY
+        | IORING_ASYNC_CANCEL_FD_FIXED
+        | IORING_ASYNC_CANCEL_OP;
+    let f = sqe.op_flags;
+    let any = f & IORING_ASYNC_CANCEL_ANY != 0;
+    if f & !VALID != 0
+        || (any && f & (IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_OP) != 0)
+        || (f & IORING_ASYNC_CANCEL_OP != 0 && sqe.len >= u32::from(IORING_OP_LAST))
+        || f & !BY_KEY != 0
+    {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(())
+}
+
 pub fn prep_async_cancel(
     _ring: &Arc<IoRing>,
     _s: &Submit,
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
-    if sqe.buf_index != 0 || sqe.splice_fd_in != 0 {
+    if sqe.off != 0 || sqe.splice_fd_in != 0 {
         return Err(KernelError::InvalidArgument);
     }
+    cancel_flags(sqe)?;
     Ok(OpData::AsyncCancel {
         target_user_data: sqe.addr,
         all: sqe.op_flags & IORING_ASYNC_CANCEL_ALL != 0,
