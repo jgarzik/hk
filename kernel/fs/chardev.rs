@@ -147,13 +147,6 @@ pub mod major {
 /// `CharDevFileOps` routes the VFS ones here. Errors are the errno the
 /// syscall returns.
 pub trait CharDevice: Send + Sync {
-    /// Device name for identification
-    #[expect(
-        dead_code,
-        reason = "implemented by character device drivers outside fs/"
-    )]
-    fn name(&self) -> &str;
-
     /// Open (Linux f_op->open): `file` carries the open flags and may
     /// take per-open state in `file.private`
     fn open(&self, _file: &File) -> Result<(), KernelError> {
@@ -304,10 +297,6 @@ pub fn get_chardev(id: DevId) -> Option<Arc<dyn CharDevice>> {
 pub struct NullCharDevice;
 
 impl CharDevice for NullCharDevice {
-    fn name(&self) -> &str {
-        "null"
-    }
-
     fn positional(&self) -> bool {
         true
     }
@@ -353,10 +342,6 @@ fn read_zero(to: &mut IovDest<'_>) -> Result<usize, KernelError> {
 pub struct ZeroCharDevice;
 
 impl CharDevice for ZeroCharDevice {
-    fn name(&self) -> &str {
-        "zero"
-    }
-
     fn positional(&self) -> bool {
         true
     }
@@ -394,10 +379,6 @@ impl CharDevice for ZeroCharDevice {
 pub struct FullCharDevice;
 
 impl CharDevice for FullCharDevice {
-    fn name(&self) -> &str {
-        "full"
-    }
-
     fn positional(&self) -> bool {
         true
     }
@@ -423,10 +404,6 @@ impl CharDevice for FullCharDevice {
 pub struct RandomCharDevice(&'static str);
 
 impl CharDevice for RandomCharDevice {
-    fn name(&self) -> &str {
-        self.0
-    }
-
     /// random_fops has random_poll, urandom_fops none
     fn can_poll(&self) -> bool {
         self.0 == "random"

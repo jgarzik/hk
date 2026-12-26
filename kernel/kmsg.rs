@@ -912,10 +912,6 @@ impl crate::fs::FileOps for KmsgFileOps {
 pub struct KmsgCharDevice;
 
 impl crate::fs::chardev::CharDevice for KmsgCharDevice {
-    fn name(&self) -> &str {
-        "kmsg"
-    }
-
     /// Not reached: the file uses `KMSG_FILE_OPS`
     fn read(&self, _file: &crate::fs::File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
         Err(KernelError::OperationNotSupported)

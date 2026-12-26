@@ -434,10 +434,6 @@ impl TtyDriver for VtTtyDriver {
 struct Vt0Policy;
 
 impl TtyOpenPolicy for Vt0Policy {
-    fn name(&self) -> &str {
-        "tty0"
-    }
-
     fn open_tty(&self, file: &File) -> Result<(), KernelError> {
         let fg = FG_CONSOLE.load(Ordering::Acquire);
         let tty = vt_tty_get_or_alloc(fg)?;
@@ -451,10 +447,6 @@ struct VtPolicy {
 }
 
 impl TtyOpenPolicy for VtPolicy {
-    fn name(&self) -> &str {
-        "tty"
-    }
-
     fn open_tty(&self, file: &File) -> Result<(), KernelError> {
         let tty = vt_tty_get_or_alloc(self.vc_idx)?;
         Redirect::open(file, tty, Via::Node)

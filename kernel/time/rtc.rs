@@ -244,10 +244,6 @@ struct RtcCharDev {
 }
 
 impl CharDevice for RtcCharDev {
-    fn name(&self) -> &str {
-        "rtc"
-    }
-
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
         Err(KernelError::OperationNotSupported)
     }

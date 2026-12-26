@@ -219,10 +219,6 @@ impl UinputFile {
 struct UinputCharDevice;
 
 impl CharDevice for UinputCharDevice {
-    fn name(&self) -> &str {
-        "uinput"
-    }
-
     fn can_poll(&self) -> bool {
         true
     }

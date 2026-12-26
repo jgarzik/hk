@@ -1077,10 +1077,6 @@ pub static AUTOFS_TYPE: FileSystemType =
 struct AutofsDevCharDevice;
 
 impl CharDevice for AutofsDevCharDevice {
-    fn name(&self) -> &str {
-        "autofs"
-    }
-
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
         Err(KernelError::InvalidArgument)
     }

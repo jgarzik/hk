@@ -269,10 +269,6 @@ impl GfxCharDevice {
 }
 
 impl CharDevice for GfxCharDevice {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
     fn open(&self, file: &File) -> Result<(), KernelError> {
         let file_id = NEXT_DRM_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let handle = try_arc(GfxOpenFile {

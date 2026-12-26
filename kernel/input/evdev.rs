@@ -306,10 +306,6 @@ const EVDEV_NAMES: [&str; EVDEV_MINORS] = [
 ];
 
 impl CharDevice for EvdevSlotCharDevice {
-    fn name(&self) -> &str {
-        self.name
-    }
-
     fn can_poll(&self) -> bool {
         true
     }

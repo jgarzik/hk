@@ -291,10 +291,6 @@ fn open_peer(_master_file: &File, pair: &Arc<PtyPair>, raw_flags: u32) -> Result
 pub struct PtmxPolicy;
 
 impl TtyOpenPolicy for PtmxPolicy {
-    fn name(&self) -> &str {
-        "ptmx"
-    }
-
     fn open_tty(&self, file: &File) -> Result<(), KernelError> {
         let (mnt, sb) = crate::fs::filesystems::devpts::resolve_sb(file)?;
         let (idx, pool) = crate::fs::filesystems::devpts::pty_alloc_index(&sb)?;
@@ -373,10 +369,6 @@ impl TtyOpenPolicy for PtmxPolicy {
 struct PtsPolicy;
 
 impl TtyOpenPolicy for PtsPolicy {
-    fn name(&self) -> &str {
-        "pts"
-    }
-
     fn open_tty(&self, file: &File) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::Io)?;
         let pair = crate::fs::filesystems::devpts::inode_pty(&inode).ok_or(KernelError::Io)?;

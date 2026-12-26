@@ -1024,10 +1024,6 @@ impl Tty {
 }
 
 impl CharDevice for Tty {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
     /// `tty_fops` has `tty_poll`.
     fn can_poll(&self) -> bool {
         true

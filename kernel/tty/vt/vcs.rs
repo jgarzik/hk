@@ -67,14 +67,6 @@ impl VcsCharDevice {
 }
 
 impl CharDevice for VcsCharDevice {
-    fn name(&self) -> &str {
-        match self.kind {
-            VcsKind::Vcs => "vcs",
-            VcsKind::Vcsu => "vcsu",
-            VcsKind::Vcsa => "vcsa",
-        }
-    }
-
     fn can_poll(&self) -> bool {
         true
     }

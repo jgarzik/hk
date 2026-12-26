@@ -257,10 +257,6 @@ static MOD_CHARDEVS: RwSem<alloc::collections::BTreeMap<DevId, Arc<ModCharDev>>>
     RwSem::new(alloc::collections::BTreeMap::new());
 
 impl CharDevice for ModCharDev {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
     fn fops(&self) -> Option<&'static dyn FileOps> {
         Some(&MOD_CHAR_FILE_OPS)
     }
