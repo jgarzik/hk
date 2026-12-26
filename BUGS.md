@@ -1615,6 +1615,16 @@ layout (file splits and moves), C6 redesign.
   KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
   know; Linux lookup_user_key answers EINVAL for those (only
   keyctl_read_key turns every lookup error into ENOKEY).
+- **mm: a memcg OOM does not look again under the OOM lock** (C1).
+  `memcontrol::mem_cgroup_out_of_memory` sleeps for `OOM_LOCK`
+  uninterruptibly and runs the killer as soon as it has it. Linux
+  mem_cgroup_out_of_memory takes oom_lock killable (a caller with a
+  fatal signal goes back) and, holding it, kills nobody when
+  mem_cgroup_margin shows room again ("check again after holding
+  oom_lock"): of two tasks charging one cgroup at its limit, the
+  second finds the first one's victim gone and its memory free. Here
+  it kills another process. Take the lock killable and recheck the
+  margin under it.
 
 ### C3 shared helpers
 - **boot_tester: page size is redefined per suite** (C3). The
