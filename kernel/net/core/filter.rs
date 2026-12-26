@@ -238,12 +238,11 @@ pub fn read_fprog(v: crate::net::socket::OptIn, locked: bool) -> Result<Filter, 
         return Err(KernelError::InvalidArgument);
     }
     let raw = crate::net::socket::OptIn { ptr, len: n * 8 }.bytes(n * 8)?;
-    let insns = raw
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(Insn::from_bytes)
-        .collect();
+    // As many as the caller says: ENOMEM, not an abort (Linux
+    // bpf_prog_alloc)
+    let mut insns = alloc::vec::Vec::new();
+    crate::util::kmem::try_reserve(&mut insns, n)?;
+    insns.extend(raw.as_chunks::<8>().0.iter().map(Insn::from_bytes));
     Filter::new(insns)
 }
 

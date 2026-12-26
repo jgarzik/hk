@@ -246,7 +246,9 @@ impl MsgHdr {
         if self.controllen > OPTMEM_MAX {
             return Err(KernelError::NoBufferSpace);
         }
-        let mut v = alloc::vec![0u8; self.controllen];
+        // Linux ____sys_sendmsg: sock_kmalloc, ENOBUFS
+        let mut v = crate::util::kmem::try_vec(self.controllen, 0u8)
+            .map_err(|_| KernelError::NoBufferSpace)?;
         copy_from_user(&mut v, self.control.addr(), self.controllen)?;
         Ok(v)
     }
@@ -278,7 +280,7 @@ pub fn addr_in(addr: UserPtr<u8>, len: u64) -> Result<Option<Vec<u8>>, KernelErr
     if len > SOCKADDR_MAX as u64 {
         return Err(KernelError::InvalidArgument);
     }
-    let mut v = alloc::vec![0u8; len as usize];
+    let mut v = crate::util::kmem::try_vec(len as usize, 0u8)?;
     copy_from_user(&mut v, addr.addr(), len as usize)?;
     Ok(Some(v))
 }

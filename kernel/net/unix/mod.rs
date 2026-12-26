@@ -265,7 +265,7 @@ fn peek_fds(skb: &SkBuff) -> Option<FpList> {
     let fp = cb.fp.lock().take()?;
     let dup = fp.dup();
     *cb.fp.lock() = Some(fp);
-    Some(dup)
+    dup
 }
 
 /// An AF_UNIX socket (Linux struct unix_sock)
@@ -740,7 +740,7 @@ impl UnixSock {
         if a[SUN_PATH] != 0 {
             self.bind_bsd(a)
         } else {
-            self.bind_abstract(a.to_vec())
+            self.bind_abstract(crate::util::kmem::try_to_vec(a)?)
         }
     }
 
@@ -1062,8 +1062,10 @@ fn validate(a: &[u8]) -> Result<(), KernelError> {
 fn bsd_name(a: &[u8]) -> Result<(Vec<u8>, Vec<u8>), KernelError> {
     let p = &a[SUN_PATH..];
     let n = p.iter().position(|&c| c == 0).unwrap_or(p.len());
-    let path = p[..n].to_vec();
-    let mut name = a[..SUN_PATH + n].to_vec();
+    let path = crate::util::kmem::try_to_vec(&p[..n])?;
+    let mut name = Vec::new();
+    crate::util::kmem::try_reserve(&mut name, SUN_PATH + n + 1)?;
+    name.extend_from_slice(&a[..SUN_PATH + n]);
     name.push(0);
     Ok((path, name))
 }
@@ -1402,4 +1404,30 @@ fn tail_is(s: &UnixSock, last: Option<*const SkBuff>) -> bool {
 /// Common receive tail: credentials and files into control messages
 fn scm_recv(s: &UnixSock, m: &mut RecvMsg<'_>, creds: Option<Creds>, fds: Option<FpList>) {
     scm::put(m, s.passcred(), s.sk.flag(sf::PASSPIDFD), creds, fds);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mm::alloc::fault_inject::{fail_nth, set_fail_nth};
+
+    /// A bind's name is as long as its caller says: each copy
+    /// `bsd_name` makes of it may fail, and that is ENOMEM
+    #[test]
+    fn a_name_that_cannot_be_copied_is_enomem() {
+        let mut a = [0u8; SUN_PATH + 8];
+        a[..SUN_PATH].copy_from_slice(&AF_UNIX.to_ne_bytes());
+        a[SUN_PATH..SUN_PATH + 6].copy_from_slice(b"/tmp/x");
+        for nth in 1..=2 {
+            set_fail_nth(nth);
+            let r = bsd_name(&a);
+            let left = fail_nth();
+            set_fail_nth(0);
+            assert_eq!(left, 0, "allocation {nth} cannot fail");
+            assert_eq!(r.err(), Some(KernelError::OutOfMemory));
+        }
+        let (path, name) = bsd_name(&a).unwrap();
+        assert_eq!(path, b"/tmp/x");
+        assert_eq!(name.len(), SUN_PATH + 7);
+    }
 }

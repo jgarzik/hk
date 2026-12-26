@@ -1429,17 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: socket paths allocate infallibly by user-given sizes** (C1).
-  `NlSock::send` (`net/netlink/mod.rs`) copies the message with
-  `to_vec`, and again for a group (`mc_snapshot`); `MsgHdr::control_in`
-  and `addr_in` (`net/msg.rs`), `read_fprog` (`net/core/filter.rs`),
-  `FpList::all_files` and `dup` (`net/unix/scm.rs`), `bind_abstract` and
-  `bsd_name` (`net/unix/mod.rs`) use `vec!`, `to_vec` or `collect`,
-  which panic where `doc/STYLE.md` asks for a fallible path. Linux
-  returns ENOBUFS (netlink_sendmsg) or ENOMEM (scm_fp_copy,
-  sk_attach_filter). Use `kmem::try_vec` and `try_to_vec`: netlink,
-  control messages and filters first, the address copies are bounded by
-  the kernel.
 - **fs: create and rename take any lookup error for an absent name**
   (C1). `create_entry` (`fs/namei/mod.rs`) tests
   `lookup_one(..).is_ok()` and `rename_locked` (`fs/link.rs`) uses

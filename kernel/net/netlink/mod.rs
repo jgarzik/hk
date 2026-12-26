@@ -1099,20 +1099,25 @@ impl NlSock {
             group,
             creds: creds.clone(),
         };
-        if group != 0 {
-            let skb = nl_skb(data.to_vec(), cb.clone());
+        // The copies first: ENOBUFS before anything is sent (Linux
+        // netlink_sendmsg's netlink_alloc_large_skb)
+        let copy = || crate::util::kmem::try_to_vec(data).map_err(|_| KernelError::NoBufferSpace);
+        let to_group = if group != 0 { Some(copy()?) } else { None };
+        let to_port = if portid != 0 { Some(copy()?) } else { None };
+        if let Some(v) = to_group {
+            let skb = nl_skb(v, cb.clone());
             let not = [me, portid];
             broadcast_but(&self.sk.net, self.sk.protocol, skb, not, Gfp::KERNEL);
         }
-        if portid == 0 {
+        let Some(v) = to_port else {
             let input = self.proto.input.ok_or(KernelError::ConnectionRefused)?;
             input(self, data, explicit, &creds);
             return Ok(data.len());
-        }
+        };
         let peer = NlNet::get(&self.sk.net, self.sk.protocol, portid)
             .filter(|p| p.accepts_from(me))
             .ok_or(KernelError::ConnectionRefused)?;
-        let mut skb = nl_skb(data.to_vec(), cb);
+        let mut skb = nl_skb(v, cb);
         if !peer.run_filter(&mut skb) {
             return Ok(data.len());
         }
@@ -1166,12 +1171,25 @@ fn broadcast_but(net: &NetNamespace, protocol: i32, skb: SkBuff, exclude: [u32; 
     }
     let bit = 1u64 << (group - 1);
     let list = net.nl.mc(protocol);
-    if gfp.contains(Gfp::RECLAIM) {
-        let socks = mc_snapshot(list);
-        deliver(socks.iter().map(|s| &**s), skb, exclude, bit, gfp);
+    // Clones that may sleep need the sockets off the list; with no
+    // memory for that the walk stays under RCU and does not sleep
+    let socks = if gfp.contains(Gfp::RECLAIM) {
+        mc_snapshot(list)
     } else {
-        let g = crate::sync::rcu::read_lock();
-        deliver(list.iter_ref(&g).map(|s| s.item()), skb, exclude, bit, gfp);
+        None
+    };
+    match socks {
+        Some(socks) => deliver(socks.iter().map(|s| &**s), skb, exclude, bit, gfp),
+        None => {
+            let nosleep = if gfp.contains(Gfp::RECLAIM) {
+                Gfp::ATOMIC
+            } else {
+                gfp
+            };
+            let g = crate::sync::rcu::read_lock();
+            let socks = list.iter_ref(&g).map(|s| s.item());
+            deliver(socks, skb, exclude, bit, nosleep);
+        }
     }
 }
 
@@ -1218,11 +1236,13 @@ pub fn set_err(net: &NetNamespace, protocol: i32, group: u32, err: KernelError) 
 
 /// References to the sockets on `list`, for a broadcast whose clones
 /// may sleep: sized under the table lock, allocated with no lock, then
-/// filled under RCU without allocating; again if the list grew
-fn mc_snapshot(list: &RcuHList<NlMcNode, NlLocked>) -> Vec<Arc<NlSock>> {
+/// filled under RCU without allocating; again if the list grew. None
+/// without memory for them.
+fn mc_snapshot(list: &RcuHList<NlMcNode, NlLocked>) -> Option<Vec<Arc<NlSock>>> {
     loop {
         let n = list.iter_locked(&NL_TABLE.lock.lock()).count();
-        let mut v = Vec::with_capacity(n + 1);
+        let mut v = Vec::new();
+        crate::util::kmem::try_reserve(&mut v, n + 1).ok()?;
         let g = crate::sync::rcu::read_lock();
         for s in list.iter_ref(&g) {
             if v.len() == v.capacity() {
@@ -1232,7 +1252,7 @@ fn mc_snapshot(list: &RcuHList<NlMcNode, NlLocked>) -> Vec<Arc<NlSock>> {
         }
         drop(g);
         if v.len() < v.capacity() {
-            return v;
+            return Some(v);
         }
     }
 }
