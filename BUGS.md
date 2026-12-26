@@ -235,6 +235,11 @@ Neighbour discovery (`net/inet6/ndisc.rs`):
   (`ndisc_send_ns`), and `recv_ns` reads none: one of our own that a
   device loops back fails the address. Linux sends one (RFC 7527) and
   ignores a solicitation with the nonce of its own (ndisc_recv_ns).
+- A tentative address another node has is flagged and nothing more
+  (`dad_failure`). Linux addrconf_dad_failure deletes one that is not
+  permanent (a temporary one is made anew), announces the failure
+  (RTM_NEWADDR), and with accept_dad 2 turns IPv6 off on the device
+  when its EUI-64 link-local address failed.
 
 Raw IPv6 sockets (`net/inet/raw.rs`):
 - A socket with IPV6_CHECKSUM set, an ICMPv6 one always, is given

@@ -461,6 +461,13 @@ pub fn ndisc_rcv(
     }
 }
 
+/// Another node has the tentative address `ifa`: it stays tentative,
+/// never to be used, and says why (Linux addrconf_dad_failure,
+/// addrconf_dad_stop for a permanent address)
+fn dad_failure(ifa: &Inet6Ifaddr) {
+    ifa.set_flag(IFA_F_DADFAILED);
+}
+
 /// A neighbour solicitation (Linux ndisc_recv_ns; RFC 4861 7.1.1 for
 /// what makes one valid)
 fn recv_ns(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv6Addr, raw: &[u8]) {
@@ -508,13 +515,9 @@ fn recv_ns(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv
     };
     if ifa.is_tentative() {
         if is_dad {
-            // Duplicate Address Detection conflict!
-            ifa.set_flag(IFA_F_DADFAILED);
-            ifa.clear_flag(IFA_F_TENTATIVE);
+            // Another node is detecting duplicates of it too
+            dad_failure(&ifa);
         }
-        return;
-    }
-    if ifa.is_dadfailed() {
         return;
     }
 
@@ -576,8 +579,7 @@ fn recv_na(dev: &Arc<NetDevice>, daddr: Ipv6Addr, raw: &[u8]) {
     if let Some(ifa) = dev.in6_dev().find_addr(target)
         && ifa.is_tentative()
     {
-        ifa.set_flag(IFA_F_DADFAILED);
-        ifa.clear_flag(IFA_F_TENTATIVE);
+        dad_failure(&ifa);
         return;
     }
 

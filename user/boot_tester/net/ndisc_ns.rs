@@ -14,6 +14,8 @@
 //! - NDISC_NS_DAD: a tentative address fails its detection for a valid
 //!   solicitation from the unspecified address, not for one sent
 //!   elsewhere than its solicited-node address
+//! - NDISC_DAD_STOP: an address that failed stays tentative
+//!   (addrconf_dad_stop), with IFA_F_DADFAILED beside
 
 use core::cell::Cell;
 
@@ -40,6 +42,7 @@ const OPT_SLLA: u8 = 1;
 const NA_SOLICITED: u8 = 0x40;
 const NA_OVERRIDE: u8 = 0x20;
 const IFA_F_DADFAILED: u32 = 0x08;
+const IFA_F_TENTATIVE: u32 = 0x40;
 const IFA_FLAGS: u16 = 8;
 
 const ANY: [u8; 16] = [0; 16];
@@ -56,6 +59,7 @@ pub fn run_tests() {
     ensure_vdev_modules();
     in_netns(b"NDISC_NS_VALID", valid);
     in_netns(b"NDISC_NS_DAD", dad);
+    in_netns(b"NDISC_DAD_STOP", dad_stop);
 }
 
 /// A node that is not there: its link-local address and Ethernet
@@ -388,6 +392,19 @@ fn dad(name: &'static [u8]) -> bool {
     );
     let f = fail(&mut t, &mut p);
     t.ok(b"failed", f & IFA_F_DADFAILED != 0, f.into());
+    close(p.tap);
+    !t.failed()
+}
+
+fn dad_stop(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut p) = Pair::new(&mut t) else {
+        return false;
+    };
+    tentative(&mut t, &mut p);
+    let f = fail(&mut t, &mut p);
+    let both = IFA_F_DADFAILED | IFA_F_TENTATIVE;
+    t.ok(b"flags", f & both == both, f.into());
     close(p.tap);
     !t.failed()
 }
