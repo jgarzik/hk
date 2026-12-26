@@ -249,9 +249,8 @@ crate::pod!(Timezone {
 
 /// clock_gettime(clockid, tp)
 pub fn sys_clock_gettime(clockid: i32, tp: UserPtr<LinuxTimespec>) -> KernelResult<()> {
-    if !user_ok(tp) {
-        return Err(KernelError::BadAddress);
-    }
+    // The clock first, the result written last (Linux clock_gettime:
+    // clockid_to_kclock, then put_timespec64)
     let Some(Ok(ns)) = PosixClock::decode(clockid).map(PosixClock::now_ns) else {
         return Err(KernelError::InvalidArgument);
     };
@@ -261,11 +260,6 @@ pub fn sys_clock_gettime(clockid: i32, tp: UserPtr<LinuxTimespec>) -> KernelResu
         tv_nsec: i64::from(ts.nsec),
     };
     Ok(tp.write(&result)?)
-}
-
-/// `p` is non-NULL and in user space (checked ahead of other errors)
-fn user_ok<T>(p: UserPtr<T>) -> bool {
-    !p.is_null() && access_ok(p.addr(), core::mem::size_of::<T>())
 }
 
 /// gettimeofday(tv, tz): either may be NULL; the timezone reads as
@@ -462,7 +456,9 @@ pub fn sys_timerfd_settime(
     // Linux itimerspec64_valid
     new_spec.validate()?;
     let file = crate::fs::io::fget(fd)?;
-    let timerfd = get_timerfd(&file).ok_or(KernelError::BadFd)?;
+    // An open file that is no timerfd (Linux do_timerfd_settime:
+    // verify_file)
+    let timerfd = get_timerfd(&file).ok_or(KernelError::InvalidArgument)?;
     let old_spec = timerfd.settime(&new_spec, flags);
     if !old_value.is_null() {
         old_value.write(&old_spec)?;
@@ -475,11 +471,10 @@ pub fn sys_timerfd_gettime(
     fd: crate::task::Fd,
     curr_value: UserPtr<ITimerSpec>,
 ) -> KernelResult<()> {
-    if !user_ok(curr_value) {
-        return Err(KernelError::BadAddress);
-    }
+    // The descriptor first, the result written last (Linux
+    // do_timerfd_gettime, then put_itimerspec64)
     let file = crate::fs::io::fget(fd)?;
-    let timerfd = get_timerfd(&file).ok_or(KernelError::BadFd)?;
+    let timerfd = get_timerfd(&file).ok_or(KernelError::InvalidArgument)?;
     Ok(curr_value.write(&timerfd.gettime())?)
 }
 

@@ -1758,14 +1758,6 @@ layout (file splits and moves), C6 redesign.
   queue that dies first. Claim the entry (a compare-and-swap of `wq`)
   before linking; detach or assert in `WaitQueue::drop`; hold a task
   reference, or keep func-less entries to stack pins.
-- **time: timerfd and clock_gettime errnos for a wrong fd and a bad
-  pointer** (C1). In `time/time_syscall.rs`: `sys_timerfd_settime` and
-  `sys_timerfd_gettime` return EBADF for a file that is not a timerfd
-  (Linux do_timerfd_settime, do_timerfd_gettime: EINVAL);
-  `sys_timerfd_gettime` and `sys_clock_gettime` test the user pointer
-  (`user_ok`) before they resolve the fd or the clock, so with both bad
-  they return EFAULT (Linux: EBADF or EINVAL). Return EINVAL; resolve
-  first.
 - **time: a HARD timer's self-delete check compares task ids** (C1).
   `TimerBase::run` (`time/timer.rs`) records `current_tid()` as the
   runner and `TimerList::del_timer_sync_count` skips its wait for a
