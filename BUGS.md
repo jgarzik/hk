@@ -1169,12 +1169,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: UDP address mirror drops the bind locks** (C1).
-  `UdpSock::sync_inet_addr` (`net/udp/mod.rs`) does not copy `addr_lock`
-  or `port_lock` into `Inet.addr` as TCP's does, so sock_diag's bytecode
-  AUTO test (`net/netlink/sock_diag/bc.rs`) matches every UDP socket as
-  auto-bound (Linux inet_diag_bc_run: SOCK_BINDPORT_LOCK). Copy both;
-  add a host test.
 - **net: FREEBIND, TRANSPARENT and HDRINCL are kept per family** (C1).
   `ipf` and `ip6f` hold separate bits and each site tests another mix:
   `TcpSock::bind6` and UDP's mapped bind both, UDP's native `bind6` and

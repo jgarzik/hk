@@ -352,13 +352,15 @@ impl UdpSock {
         }
     }
 
-    /// Mirror `sport`, `dport`, and IPv4 `daddr` to `self.inet.addr` (separate
-    /// leaf, never nested with `self.addr` or any table slot) so `Inet::params_segs`
-    /// and `getsockopt(IP_PROTOCOL)` stay exact.
+    /// Mirror `UdpAddr` to `self.inet.addr` (separate leaf, never nested
+    /// with `self.addr` or any table slot) so `Inet::params_segs`,
+    /// `getsockopt(IP_PROTOCOL)` and sock_diag's bytecode stay exact.
     fn sync_inet_addr(&self, a: UdpAddr) {
         let mut ia = self.inet.addr.lock();
         ia.sport = a.sport;
         ia.dport = a.dport;
+        ia.addr_lock = a.addr_lock;
+        ia.port_lock = a.port_lock;
         ia.daddr = match a.daddr {
             IpAddr::V4(v4) => v4,
             IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
