@@ -112,15 +112,16 @@ impl Pmtu6Table {
             .map(|e| e.mtu)
     }
 
-    pub fn update(&self, net: &NetNamespace, daddr: Ipv6Addr, oif: u32, mtu: u32) {
-        let mtu = mtu.max(IPV6_MIN_MTU);
+    /// Keep `mtu` for packets to `daddr` out of `oif`, the smallest it
+    /// was told (the caller is [`ip6_update_pmtu`], which sifts them)
+    fn update(&self, net: &NetNamespace, daddr: Ipv6Addr, oif: u32, mtu: u32) {
         let now = now_ms();
         let expires_ms = now.saturating_add(PMTU6_EXPIRES_MS);
         let genid = net.fnhe_genid.load(Relaxed);
         let mut l = self.entries.lock();
         l.retain(|e| e.genid == genid && e.expires_ms > now);
         if let Some(e) = l.iter_mut().find(|e| e.daddr == daddr && e.oif == oif) {
-            e.mtu = e.mtu.min(mtu).max(IPV6_MIN_MTU);
+            e.mtu = e.mtu.min(mtu);
             e.expires_ms = expires_ms;
             return;
         }
@@ -138,6 +139,22 @@ impl Pmtu6Table {
                 });
             }
         });
+    }
+}
+
+/// Learn the path MTU a packet too big names for the packets of `fl`
+/// (Linux `ip6_update_pmtu` with `__ip6_rt_update_pmtu`): the route
+/// they take gets it, unless it is below the IPv6 minimum or lowers
+/// nothing.
+pub fn ip6_update_pmtu(net: &NetNamespace, fl: &Flowi6, mtu: u32) {
+    if mtu < IPV6_MIN_MTU {
+        return;
+    }
+    let Ok(rt) = ip6_route_output(net, fl) else {
+        return;
+    };
+    if mtu < rt.mtu {
+        net.pmtu6.update(net, fl.daddr, rt.dev.ifindex(), mtu);
     }
 }
 

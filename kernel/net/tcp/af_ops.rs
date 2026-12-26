@@ -28,7 +28,7 @@ use crate::net::inet::options::IpOptions;
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{self, Inet6, SOL_IPV6};
 use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_TCP};
-use crate::net::inet6::route::{Flowi6, ip6_route_output};
+use crate::net::inet6::route::{Flowi6, ip6_route_output, ip6_update_pmtu};
 use crate::net::mib::*;
 use crate::net::msg::RecvMsg;
 use crate::net::skb::SkBuff;
@@ -891,11 +891,7 @@ impl TcpAfOps for Ipv6Specific {
         let mut k = sk.sk.out_key(NEXTHDR_TCP, a.sport, a.dport);
         k.tos = sk.inet6.as_ref().map_or(0, Inet6::tclass);
         let fl = k.flow6(d6, s6, oif);
-        let old = ip6_route_output(&sk.sk.net, &fl).ok()?;
-        sk.sk
-            .net
-            .pmtu6
-            .update(&sk.sk.net, d6, old.dev.ifindex(), mtu);
+        ip6_update_pmtu(&sk.sk.net, &fl, mtu);
         let new = ip6_route_output(&sk.sk.net, &fl).ok()?;
         // Linux tcp_v6_mtu_reduced: no soft error, and the connection
         // follows the route whatever IPV6_MTU_DISCOVER says (the

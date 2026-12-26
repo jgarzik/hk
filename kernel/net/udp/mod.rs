@@ -2348,6 +2348,12 @@ pub fn udp_err(net: &NetNamespace, e: &crate::net::inet::icmp::IcmpErr<'_>) {
 /// packet too big is hard unless the socket does IPV6_PMTUDISC_DONT,
 /// and nothing to one that takes no path MTU from the network.
 pub fn udp6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
+    // Linux udpv6_err_update_exception: learned before a socket is
+    // looked for, so that what is learned tells nothing of which ports
+    // are in use
+    if e.toobig() {
+        e.update_pmtu(net, e.ifindex, 0);
+    }
     let k = Key6 {
         saddr: e.inner_dst,
         sport: e.inner_dport,
@@ -2365,6 +2371,7 @@ pub fn udp6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
         if !i6.accept_pmtu() {
             return;
         }
+        e.sk_update_pmtu(&s.sk);
         hard = i6.pmtudisc() != pmtu::DONT;
     }
     if i6.flag(ip6f::RECVERR) {

@@ -1527,6 +1527,7 @@ fn err6_one(s: &RawSock, e: &Icmp6Err<'_>) {
         return;
     }
     let hard = if e.toobig() {
+        e.sk_update_pmtu(&s.sk);
         inet6.pmtudisc() == pmtu::DO
     } else {
         e.fatal

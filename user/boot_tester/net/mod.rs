@@ -4,6 +4,7 @@ pub(crate) mod bench;
 mod bpf;
 pub(crate) mod device;
 mod icmp6_err;
+mod icmp6_pmtu;
 mod icmp6_raw;
 pub(crate) mod ipv4;
 mod ipv6;
@@ -35,6 +36,7 @@ pub fn run_tests() {
     ipv6_opt::run_tests();
     icmp6_err::run_tests();
     icmp6_raw::run_tests();
+    icmp6_pmtu::run_tests();
     packet::run_tests();
     tcp::run_tests();
     net_stress::run_tests();

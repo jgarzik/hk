@@ -1238,12 +1238,6 @@ layout (file splits and moves), C6 redesign.
   bits only; Linux inet_can_nonlocal_bind also takes the namespace's
   sysctl, which `NetSysctl` lacks. The AF_INET bind of TCP, UDP, raw
   and ping sockets and the v4-mapped bind of AF_INET6 ones go by it.
-- **net: packet too big is learned before the socket is asked** (C1).
-  `icmpv6::handle_error` updates `pmtu6` for every PKT_TOOBIG and
-  raises an MTU below 1280 to 1280. Linux leaves the update to the
-  protocol's handler (ip6_sk_update_pmtu after ip6_sk_accept_pmtu in
-  __udp6_lib_err, tcp_v6_mtu_reduced), and __ip6_rt_update_pmtu ignores
-  an MTU below IPV6_MIN_MTU.
 - **fs: ramfs and tmpfs directories report nlink 1** (C1).
   `fs/filesystems/ramfs/mod.rs`: `mkdir` bumps neither the new directory
   nor its parent, `rmdir_entry` drops only the victim, a directory

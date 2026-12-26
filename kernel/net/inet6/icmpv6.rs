@@ -17,9 +17,10 @@ use crate::net::inet::raw;
 use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum,
 };
-use crate::net::inet6::route::{Flowi6, ip6_route_output};
+use crate::net::inet6::route::{Flowi6, ip6_route_output, ip6_update_pmtu};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
+use crate::net::sock::Sock;
 use crate::util::error::KernelError;
 
 /// Size of an ICMPv6 header (`type`, `code`, `checksum`, 4-byte body word).
@@ -145,6 +146,27 @@ impl Icmp6Err<'_> {
     /// Path MTU discovery's message
     pub fn toobig(&self) -> bool {
         self.ty == ty::PKT_TOOBIG
+    }
+
+    /// Learn the path MTU a packet too big names, for the route the
+    /// offending packet takes out of `oif` with `mark` (Linux
+    /// ip6_update_pmtu). Who learns it is the quoted protocol's to
+    /// say: icmpv6_rcv itself learns nothing.
+    pub fn update_pmtu(&self, net: &NetNamespace, oif: u32, mark: u32) {
+        let fl = Flowi6 {
+            saddr: self.inner_src,
+            daddr: self.inner_dst,
+            oif,
+            mark,
+            ..Flowi6::default()
+        };
+        ip6_update_pmtu(net, &fl, self.info);
+    }
+
+    /// The same for a socket's packet: by its device and mark (Linux
+    /// ip6_sk_update_pmtu)
+    pub fn sk_update_pmtu(&self, sk: &Sock) {
+        self.update_pmtu(&sk.net, sk.bound_dev_if(), sk.mark.load(Relaxed));
     }
 
     /// The offending packet's transport header and data, as far as
@@ -304,12 +326,6 @@ fn handle_error(
     let l4 = &quote[l4_off..];
     let info = hdr.data_u32();
 
-    // RFC 8201: learn reduced PMTU on Packet Too Big.
-    if hdr.icmp6_type == ty::PKT_TOOBIG {
-        let mtu = info.max(IPV6_MIN_MTU);
-        net.pmtu6.update(net, ih.dst(), in_dev.ifindex(), mtu);
-    }
-
     let (err, fatal) = err_convert(hdr.icmp6_type, hdr.icmp6_code);
     let e = Icmp6Err {
         ty: hdr.icmp6_type,
@@ -354,6 +370,10 @@ fn quoted(quote: &[u8]) -> Option<(&Ipv6Hdr, usize, u8)> {
 /// An ICMPv6 error about an ICMPv6 message of ours (Linux icmpv6_err):
 /// one about an echo request is its ping socket's
 fn icmpv6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
+    // No socket is asked: the echo may be the kernel's own
+    if e.toobig() {
+        e.update_pmtu(net, e.ifindex, 0);
+    }
     crate::net::inet::ping::ping6_err(net, e);
 }
 
