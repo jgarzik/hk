@@ -639,12 +639,12 @@ impl TcpSock {
         }
     }
 
-    /// Whether this socket accepts PMTU reductions from ICMP / ICMPv6.
-    pub(crate) fn accept_pmtu(&self) -> bool {
+    /// Whether this socket takes the path MTU `mtu` from ICMP / ICMPv6
+    /// (Linux tcp_v4_err: ip_sk_accept_pmtu; tcp_v6_err:
+    /// ip6_sk_accept_pmtu, and nothing below the IPv6 minimum MTU)
+    fn accept_pmtu(&self, mtu: u32) -> bool {
         if self.af_ops().wire_family() == Family::Inet6 {
-            self.inet6
-                .as_ref()
-                .is_none_or(|i6| i6.pmtudisc() != pmtu::DONT)
+            mtu >= IPV6_MIN_MTU && self.inet6.as_ref().is_none_or(Inet6::accept_pmtu)
         } else {
             self.inet.accept_pmtu()
         }
@@ -1544,7 +1544,7 @@ pub fn tcp6_err(net: &NetNamespace, e: &Icmp6Err) {
     let te = TcpErr {
         seq,
         err: e.err,
-        mtu: e.toobig().then(|| e.info.max(IPV6_MIN_MTU)),
+        mtu: e.toobig().then_some(e.info),
         revert: revert6(e),
         recverr: s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR)),
     };
@@ -1662,7 +1662,7 @@ impl TcpSock {
             return false;
         }
         if let Some(mtu) = e.mtu {
-            if self.accept_pmtu() {
+            if self.accept_pmtu(mtu) {
                 self.mtu_reduced(g, mtu, now_ms(), out);
             }
             return false;
@@ -1706,7 +1706,7 @@ impl TcpSock {
             return false;
         }
         if let Some(mtu) = e.mtu {
-            if state != TcpState::Listen && self.accept_pmtu() {
+            if state != TcpState::Listen && self.accept_pmtu(mtu) {
                 b.defer_mtu(deferred::MTU, mtu);
             }
             return false;

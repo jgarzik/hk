@@ -27,7 +27,7 @@ use crate::net::inet::ipv4::{self, IPPROTO_TCP, IpParams, Ipv4Addr, TxOpt, pmtu}
 use crate::net::inet::options::IpOptions;
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{self, Inet6, SOL_IPV6};
-use crate::net::inet6::ipv6::{self, IPV6_MIN_MTU, Ipv6Addr, NEXTHDR_TCP};
+use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_TCP};
 use crate::net::inet6::route::{Flowi6, ip6_route_output};
 use crate::net::mib::*;
 use crate::net::msg::RecvMsg;
@@ -66,7 +66,8 @@ pub struct PmtuUpdate {
     pub new_mtu: u32,
     /// Record `EMSGSIZE` as `soft_err` (`mtu < new_mtu && df`).
     pub set_soft_err: bool,
-    /// Apply `cb.pmtu(new_mtu, ...)` (true unless `IP_PMTUDISC_DONT`).
+    /// Apply `cb.pmtu(new_mtu, ...)` (IPv4: true unless
+    /// `IP_PMTUDISC_DONT`).
     pub apply: bool,
 }
 
@@ -901,17 +902,18 @@ impl TcpAfOps for Ipv6Specific {
         k.tos = sk.inet6.as_ref().map_or(0, Inet6::tclass);
         let fl = k.flow6(d6, s6, oif);
         let old = ip6_route_output(&sk.sk.net, &fl).ok()?;
-        let clamped = mtu.max(IPV6_MIN_MTU);
         sk.sk
             .net
             .pmtu6
-            .update(&sk.sk.net, d6, old.dev.ifindex(), clamped);
+            .update(&sk.sk.net, d6, old.dev.ifindex(), mtu);
         let new = ip6_route_output(&sk.sk.net, &fl).ok()?;
-        let disc = sk.inet6.as_ref().map_or(pmtu::WANT, Inet6::pmtudisc);
+        // Linux tcp_v6_mtu_reduced: no soft error, and the connection
+        // follows the route whatever IPV6_MTU_DISCOVER says (the
+        // sockets that take no path MTU never get here)
         Some(PmtuUpdate {
             new_mtu: new.mtu,
-            set_soft_err: clamped < new.mtu && disc != pmtu::DONT,
-            apply: disc != pmtu::DONT,
+            set_soft_err: false,
+            apply: true,
         })
     }
 

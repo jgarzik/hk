@@ -6,13 +6,17 @@
 //!   queued (only a handshake's is); without the option it is a soft
 //!   error, which poll does not report; the connection goes on either
 //!   way
+//! - TCP6_TOOBIG_WANT, _DONT, _INTERFACE, _OMIT: a packet too big
+//!   lowers the connection's MSS unless the socket takes no path MTU
+//!   from the network (IPV6_PMTUDISC_INTERFACE, IPV6_PMTUDISC_OMIT);
+//!   IPV6_PMTUDISC_DONT still takes it
 //! - TCP_BAD_HDR: a segment too short for its header, or for the header
 //!   length it states, is discarded and counted in InSegs alone; a
 //!   header length below 20 bytes is counted in InErrs; IPv4 and IPv6
 
 use hk_syscall::{
-    AF_INET, AF_INET6, IPPROTO_TCP, IPV6_RECVERR, POLLERR, SOCK_DGRAM, SOCK_RAW, sys_accept,
-    sys_bind, sys_connect, sys_listen, sys_sendto, sys_socket,
+    AF_INET, AF_INET6, IPPROTO_TCP, IPV6_MTU_DISCOVER, IPV6_RECVERR, POLLERR, SOCK_DGRAM, SOCK_RAW,
+    TCP_MAXSEG, sys_accept, sys_bind, sys_connect, sys_listen, sys_sendto, sys_socket,
 };
 
 use crate::harness::T;
@@ -32,10 +36,18 @@ const NEXTHDR_TCP: u8 = 6;
 const ADDR_UNREACH: u8 = 3;
 const EHOSTUNREACH: i64 = 113;
 const IPV6_HLEN: usize = 40;
+const PKT_TOOBIG: u8 = 2;
+const PMTUDISC_DONT: i32 = 0;
+const PMTUDISC_INTERFACE: i32 = 4;
+const PMTUDISC_OMIT: i32 = 5;
 
 pub fn run_tests() {
     crate::helpers::println(b"=== TCP IPv6 Error Tests ===");
     in_netns(b"TCP6_ERR_EST", err_established);
+    in_netns(b"TCP6_TOOBIG_WANT", toobig);
+    in_netns(b"TCP6_TOOBIG_DONT", toobig);
+    in_netns(b"TCP6_TOOBIG_INTERFACE", toobig);
+    in_netns(b"TCP6_TOOBIG_OMIT", toobig);
     in_netns(b"TCP_BAD_HDR", bad_hdr);
 }
 
@@ -111,6 +123,51 @@ fn err_established(name: &'static [u8]) -> bool {
         t.eq(b"arrives", recv(s, &mut buf, MSG_DONTWAIT), 1);
         close(c);
         close(s);
+    }
+    close(tap);
+    close(icmp);
+    !t.failed()
+}
+
+/// The MSS of `c` after a packet too big for `mtu` about its next
+/// segment
+fn mss_after_toobig(t: &mut T, icmp: i32, tap: i32, disc: Option<i32>) -> (i64, i64) {
+    let (c, s, cport, sport) = pair6(t);
+    if let Some(d) = disc {
+        t.eq(b"IPV6_MTU_DISCOVER", setint(c, IPV6_MTU_DISCOVER, d), 0);
+    }
+    let seq = next_seq(t, tap, c, s, cport);
+    let before = i64::from(getint(c, TCP_MAXSEG).1);
+    let sent = send_err(icmp, PKT_TOOBIG, 0, 1280, NEXTHDR_TCP, (cport, sport), seq);
+    t.eq(b"sent", sent, 0);
+    sleep_ms(20);
+    let after = i64::from(getint(c, TCP_MAXSEG).1);
+    close(c);
+    close(s);
+    (before, after)
+}
+
+/// One socket setting in a namespace of its own: a path MTU that is
+/// taken stays with the route to ::1
+fn toobig(name: &'static [u8]) -> bool {
+    // Linux ip6_sk_accept_pmtu: all but INTERFACE and OMIT
+    let (disc, lowers) = match name {
+        b"TCP6_TOOBIG_DONT" => (Some(PMTUDISC_DONT), true),
+        b"TCP6_TOOBIG_INTERFACE" => (Some(PMTUDISC_INTERFACE), false),
+        b"TCP6_TOOBIG_OMIT" => (Some(PMTUDISC_OMIT), false),
+        _ => (None, true),
+    };
+    let mut t = T::new(name);
+    let Some(icmp) = icmp_socket(&mut t) else {
+        return false;
+    };
+    let tap = bound(SOCK_DGRAM, ETH_P_IPV6, 1);
+    let (before, after) = mss_after_toobig(&mut t, icmp, tap, disc);
+    t.ok(b"mss before", before > 1280, before);
+    if lowers {
+        t.ok(b"lowered", after <= 1280 - 40 - 20, after);
+    } else {
+        t.eq(b"kept", after, before);
     }
     close(tap);
     close(icmp);
