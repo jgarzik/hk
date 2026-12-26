@@ -1495,6 +1495,21 @@ layout (file splits and moves), C6 redesign.
   only. They keep `ModNetDevOps.mac`, `ModCharDev.name` and
   `EVDEV_NAMES` alive. Delete methods, impls and backing fields, or give
   `CharDevice::name` a consumer (/proc/devices).
+- **tree-wide: source comments name absent lock types and symbols**
+  (C2). Comments call a `sync::Spinlock` or `sync::SpinRwLock` a
+  `spin::Mutex`, "spin Mutex" or `spin::RwLock` (`net/sock.rs` for
+  `errq`, `net/vdev.rs` for `VethOps.peer`, the `instance_lock!` doc in
+  `sync/locked_by.rs`, `check_context` in `smp.rs`, `SpinLock` in
+  `modules/hk_mod/sync.rs`). `mm/alloc/slab.rs` and `sync/rcu.rs` name
+  `Page::slab_rcu_head` (code: `SlabPage::rcu_head`); the `deferred`
+  constants of `net/tcp/mod.rs` name `TcpSock.mtu_info` and
+  `TcpSock.err_soft` (code: `sock_lock::Deferred`). Correct them.
+- **arch/aarch64: ASID slots are inline per-CPU arrays** (C2).
+  `AsidAlloc.active` is a `[ActiveSlot; NR_CPUS]` (cache-line padded)
+  and `Inner.reserved` and `flush_pending` are `[_; NR_CPUS]`, against
+  rule 11 of `doc/LOCKING.md` 5.4 (per-CPU data lives in the per-CPU
+  areas). Linux: `DEFINE_PER_CPU(atomic64_t, active_asids)` and
+  `reserved_asids`. Move them to `percpu!` variables.
 - **tree-wide: pub items used only in their own file** (C2). The crate
   is a binary, so no lint flags a `pub` or `pub(crate)` item whose only
   users are in its file (`syslog_read`, `LogBuf` in `kmsg.rs`;
