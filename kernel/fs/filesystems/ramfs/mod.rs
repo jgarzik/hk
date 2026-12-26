@@ -655,7 +655,7 @@ impl RamfsInodeOps {
                 t.dec_nlink();
                 old_dir.dec_nlink();
             }
-            None if dir => {
+            None if dir && !core::ptr::eq(old_dir, new_dir) => {
                 old_dir.dec_nlink();
                 new_dir.inc_nlink();
             }
