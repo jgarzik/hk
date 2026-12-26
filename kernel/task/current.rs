@@ -372,7 +372,8 @@ pub fn current_sid_vnr() -> u32 {
 
 /// The current task's FsStruct (root and working directory): a kernel
 /// thread's is the shared `KTHREAD_FS`. None in the boot and idle
-/// context (tid 0), and for a kernel thread before `kthread_fs_init`.
+/// context (tid 0), for a kernel thread before `kthread_fs_init`, and
+/// for an exiting task that has dropped its own.
 pub fn current_fs() -> Option<alloc::sync::Arc<crate::fs::FsStruct>> {
     let me = current();
     if me.tid() == 0 {

@@ -5953,7 +5953,7 @@ ISRs only ack the device, set atomics and use IRQ-safe deferral
 | Lock | Type | IRQ class | Order |
 |------|------|-----------|-------|
 | `IrqDesc.lock` (`irq.rs`; one per line of the static `IRQ_TABLE`, Linux desc->lock) | `IrqSpinlock` | taken in IRQ (`handle_irq`) and process context (`request_irq`, a registration's drop) | leaf, except that the interrupt controller's line mask/unmask (`arch::IrqChipOps`) and the line's handlers run under it. Lines never nest: no code holds two descriptors' locks |
-| `MATRIX` (`arch/x86_64/irq.rs`, Linux vector_lock over the irq_matrix) | `Spinlock` | thread only (`msi_alloc`, `msi_free`: a driver's probe and remove) | leaf: hands out MSI lines and per-CPU device vectors and writes each CPU's `VECTOR_IRQ` table (atomics, read lock-free with acquire by the interrupt entry on that CPU, Linux per-CPU vector_irq) |
+| `MATRIX` (`arch/x86_64/irq.rs`, Linux vector_lock over the irq_matrix) | `Spinlock` | thread only (`msi_alloc_dev`, `msi_free`: a driver's probe and remove) | leaf: hands out MSI lines and per-CPU device vectors and writes each CPU's `VECTOR_IRQ` table (atomics, read lock-free with acquire by the interrupt entry on that CPU, Linux per-CPU vector_irq) |
 | `I8259A_LOCK` (`arch/x86_64/pic.rs`), `IOAPIC_LOCK` (`arch/x86_64/ioapic.rs`), `IRQ_CONTROLLER_LOCK` (`arch/aarch64/gic.rs`), `ITS_LOCK` (`arch/aarch64/gic_its.rs`) | `IrqSpinlock<()>` / `IrqSpinlock<IoApicState>` / `IrqSpinlock<SpiTypes>` / `IrqSpinlock<ItsState>` | any context | leaf, under `IrqDesc.lock` or alone (`gic::map_irq`, as a device is set up): the chip state lines share (the PIC mask registers; IOAPIC `IOREGSEL`/`IOWIN` redirection registers and ISO/trigger state; GICD_ICFGR, 16 SPIs per register, and the SPIs' trigger types; GICv3 ITS command queue, device/LPI tables, and LPI property updates) changes under it (Linux i8259A_lock, ioapic_lock, irq-gic-common.c irq_controller_lock, its_lock) |
 | `PRT_TABLE` (`arch/x86_64/ioapic.rs`) | `Spinlock<Vec<PrtEntry>>` | thread only (`record_acpi_tables`, `pci_intx_irq`) | leaf: parsed ACPI `_PRT` PCI IRQ routing table; dropped before taking `IOAPIC_LOCK` |
 | `PNP_DEVICES` (`hw/acpi/pnp.rs`) | `Spinlock<Vec<PnpDevice>>` | thread only (`record_devices`) | leaf: boot-enumerated ACPI namespace PNP device list |
@@ -5989,7 +5989,7 @@ __setup_irq clearing IRQS_SPURIOUS_DISABLED).
 - x86-64: I/O APIC lines (`NR_GSI` of them, to the boot CPU), PCI INTx
   routed by ACPI `_PRT`; the 8259 PIC with the firmware-assigned
   config-space Interrupt Line only without a MADT I/O APIC. MSI lines
-  (`NR_GSI` and up) are one LAPIC vector of one CPU each (`msi_alloc`, an `MsiIrq` freed
+  (`NR_GSI` and up) are one LAPIC vector of one CPU each (`msi_alloc_dev`, an `MsiIrq` freed
   on drop); the chip's mask/unmask leave them alone, the device's MSI-X
   entry is their mask (`hw/pci/msix.rs`: unmasked after `request`,
   masked before the handler is dropped, under no lock). The entry acks
@@ -5998,7 +5998,7 @@ __setup_irq clearing IRQS_SPURIOUS_DISABLED).
   found by its affinity) as it comes up, before it is online; other CPUs
   read it lock-free. MSI lines are LPIs of the GICv3 ITS
   (`arch/aarch64/gic_its.rs`), masked in their LPI property byte under
-  `ITS_LOCK`; `msi_alloc` is None without an ITS, and drivers fall back
+  `ITS_LOCK`; `msi_alloc_dev` is None without an ITS, and drivers fall back
   to INTx.
 - Handlers run in IRQ context with their line's lock held: they must only ack
   the device, touch atomics/IrqSpinlocks and wake threads; they must not
