@@ -1484,33 +1484,27 @@ layout (file splits and moves), C6 redesign.
   `try_current_cpu` returns `None` under `cfg!(test)`. Find the real
   trap under `make test-arm` and remove the attributes.
 - **tree-wide: `allow` with no reason where STYLE requires `expect`**
-  (C2). `#[allow(clippy::too_many_arguments)]` across `net/tcp`,
-  `net/netlink/rtnetlink`, `net/inet/fib.rs`, `net/inet6/ipv6.rs`,
-  `net/core/fib_rules.rs`, `fs/namei/rcu.rs`, `gfx` and
-  `mm/reclaim/vmscan.rs`; `allow(clippy::mut_from_ref)` on
+  (C2). `#[allow(clippy::too_many_arguments)]` in `fs/namei/rcu.rs`,
+  `gfx` and `mm/reclaim/vmscan.rs`; `allow(clippy::mut_from_ref)` on
   `AnonVma::chain_mut`; `#[allow(dead_code)]` on `has_user_console` and
   `earlyprintk_vga` (`cmdline.rs`). Replace the long argument lists with
   parameter structs; elsewhere `expect` with a reason.
-- **tree-wide: trait methods nothing calls** (C2).
-  `NetDeviceOps::mac_address`, `CharDevice::name`, `Consw::name`,
-  `Consw::con_clear` and `MqOps::into_any` sit under
+- **tree-wide: trait methods nothing calls** (C2). `CharDevice::name`,
+  `Consw::name`, `Consw::con_clear` and `MqOps::into_any` sit under
   `expect(dead_code)`; `TtyDriver::carrier_raised` has test callers
-  only. They keep `ModNetDevOps.mac`, `ModCharDev.name` and
-  `EVDEV_NAMES` alive. Delete methods, impls and backing fields, or give
+  only. They keep `ModCharDev.name` and `EVDEV_NAMES` alive. Delete methods, impls and backing fields, or give
   `CharDevice::name` a consumer (/proc/devices).
 - **tree-wide: source comments name absent lock types and symbols**
   (C2). Comments call a `sync::Spinlock` or `sync::SpinRwLock` a
-  `spin::Mutex`, "spin Mutex" or `spin::RwLock` (`net/sock.rs` for
-  `errq`, `net/vdev.rs` for `VethOps.peer`, the `instance_lock!` doc in
-  `sync/locked_by.rs`, `check_context` in `smp.rs`, `SpinLock` in
-  `modules/hk_mod/sync.rs`). `mm/alloc/slab.rs` and `sync/rcu.rs` name
-  `Page::slab_rcu_head` (code: `SlabPage::rcu_head`); the `deferred`
-  constants of `net/tcp/mod.rs` name `TcpSock.mtu_info` and
-  `TcpSock.err_soft` (code: `sock_lock::Deferred`). Correct them.
+  `spin::Mutex`, "spin Mutex" or `spin::RwLock` (the `instance_lock!`
+  doc in `sync/locked_by.rs`, `check_context` in `smp.rs`, `SpinLock`
+  in `modules/hk_mod/sync.rs`). `mm/alloc/slab.rs` and `sync/rcu.rs`
+  name `Page::slab_rcu_head` (code: `SlabPage::rcu_head`). Correct
+  them.
 - **tree-wide: provisional and history comments** (C2). "for now"/TODO
   markers, review-finding and commit references, and sentences that
   narrate earlier states, beyond the per-subsystem lists above; STYLE
-  wants current behaviour only. Rewrite as files are touched.
+  wants current behaviour only. `net/` is done; rewrite the rest.
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).
