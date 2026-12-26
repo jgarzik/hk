@@ -1752,14 +1752,20 @@ pub fn yield_now() {
 /// only if this task's slice is used up (TIF_NEED_RESCHED)
 pub fn cond_resched() {
     if current().has_tif(crate::task::tif::NEED_RESCHED) {
-        yield_cpu(true);
+        preempt_schedule();
     }
 }
 
 /// Give up the CPU on the way back to user mode, the slice used up
-/// (TIF_NEED_RESCHED; Linux schedule() in exit_to_user_mode_loop): like
-/// `yield_now`, an involuntary switch if another task runs
+/// (TIF_NEED_RESCHED; Linux schedule() in exit_to_user_mode_loop)
 pub fn preempt_schedule_user() {
+    preempt_schedule();
+}
+
+/// Give up the CPU, preempted (Linux __schedule(SM_PREEMPT), from
+/// preempt_schedule_common and the way out to user mode): like
+/// `yield_now`, but an involuntary switch if another task runs
+fn preempt_schedule() {
     if yield_cpu(true) {
         crate::sync::Sole::sole_add(&current().nivcsw, 1);
     }

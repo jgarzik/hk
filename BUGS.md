@@ -1367,12 +1367,6 @@ layout (file splits and moves), C6 redesign.
   empty. Linux detaches the old VMAs and puts them back when the new
   mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
   the new VMA with `insert_prepare` before the unmap.
-- **mm: populate has no scheduling point** (C1). `populate_pages`
-  (`mm/vma/syscall.rs`; mlock, mlockall, MAP_POPULATE) faults a whole
-  VMA in page by page and only stops for a pending SIGKILL. The kernel
-  is not preemptive, so a large range keeps the CPU until it is done.
-  Linux `__get_user_pages` calls cond_resched for every page. Add a
-  scheduling point per page, or per batch of pages.
 - **arch: PIT IRQ 0 is unmasked with no consumer** (C1).
   `arch/x86_64/mod.rs` (`early_init`) programs PIT channel 0 as a 100 Hz
   rate generator (`pit::init`) and unmasks IRQ 0 at the PIC; the arm for

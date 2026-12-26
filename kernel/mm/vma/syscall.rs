@@ -636,7 +636,9 @@ fn populate_vma(
 }
 
 /// Fault in [from, to) of one VMA, stopping at the first page that
-/// fails or at a pending SIGKILL
+/// fails or at a pending SIGKILL, and giving up the CPU between pages
+/// when the slice is used up (Linux __get_user_pages: fatal_signal_pending,
+/// then cond_resched, for every page). No lock is held between pages.
 fn populate_pages(
     mm: &crate::mm::Mm,
     from: u64,
@@ -648,6 +650,7 @@ fn populate_pages(
         if crate::signal::fatal_signal_pending() {
             return Err(KernelError::Interrupted);
         }
+        crate::task::sched::cond_resched();
         match handle_mm_fault(mm, a, access) {
             Ok(()) => {}
             Err(VmFault::Oom) => return Err(KernelError::OutOfMemory),
