@@ -407,7 +407,7 @@ Extended attributes:
 
 11.2 Namespaces
 
-- [x] unshare
+- [x] unshare (CLONE_FILES, CLONE_FS, CLONE_SYSVSEM, CLONE_NEW*; no CLONE_NEWTIME)
 - [x] setns (namespace file or pidfd)
 - [x] listns
 - [x] clone with namespace flags

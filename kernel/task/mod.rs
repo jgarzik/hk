@@ -32,6 +32,7 @@ pub mod task_work;
 pub mod tasklist;
 pub mod ucount;
 pub mod umh;
+pub mod unshare;
 pub mod workqueue;
 pub use cap::{
     CAP_AUDIT_CONTROL, CAP_BLOCK_SUSPEND, CAP_BPF, CAP_CHECKPOINT_RESTORE, CAP_CHOWN,

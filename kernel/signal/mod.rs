@@ -442,6 +442,11 @@ impl SigHand {
         t.sighand.replace(new, table).defer_put();
     }
 
+    /// The tasks naming it (Linux sighand->count), under TASKLIST
+    pub fn users(&self, table: &crate::task::tasklist::GlobalTaskTable) -> u32 {
+        *self.users.access(table)
+    }
+
     /// One more task uses it (under TASKLIST's write lock)
     fn get(&self, table: &mut crate::task::tasklist::GlobalTaskTable) {
         *self.users.access_mut(table) += 1;

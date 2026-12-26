@@ -640,7 +640,7 @@ define_syscalls! {
     Uname                => ( 63, 160, crate::ns::uts::sys_uname),
     Unlink               => ( 87,   -, crate::fs::syscall::sys_unlink),
     Unlinkat             => (263,  35, crate::fs::syscall::sys_unlinkat),
-    Unshare              => (272,  97, crate::ns::sys_unshare),
+    Unshare              => (272,  97, crate::task::unshare::sys_unshare),
     Utime                => (132,   -, crate::fs::syscall::sys_utime),
     Utimensat            => (280,  88, crate::fs::syscall::sys_utimensat),
     Utimes               => (235,   -, crate::fs::syscall::sys_utimes),

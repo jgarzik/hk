@@ -45,6 +45,11 @@ pub fn for_each_task_rcu<'a>(
     TASKS.iter(g)
 }
 
+/// Task `t` is alone in its thread group (Linux thread_group_empty)
+pub fn thread_group_empty(t: &Task) -> bool {
+    TASKLIST.read().threads(t.pid).nth(1).is_none()
+}
+
 crate::adapter!(TasksAdapter, Task, tasks_link);
 crate::hadapter!(pub PgrpLink, Task, pgrp_link);
 crate::hadapter!(pub SessionLink, Task, session_link);

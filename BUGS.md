@@ -1285,12 +1285,6 @@ layout (file splits and moves), C6 redesign.
   io_setup) use `arc_nofail`. Make both fallible (`DelayedWork` has no
   `try_new`) and return ENOMEM, as `PollArm::new` in io_uring does
   (Linux aio_poll, ioctx_alloc).
-- **ns: unshare ignores CLONE_FILES and CLONE_FS and validates no
-  flags** (C1). `sys_unshare` (`ns/mod.rs`) acts only on the namespace
-  flags and CLONE_SYSVSEM: CLONE_FILES, CLONE_FS and unknown bits return
-  0 untouched, with no thread-group checks. Move it to `task/` as Linux
-  ksys_unshare (check_unshare_flags, unshare_fs, unshare_fd); add
-  boot_tester cases; update `doc/SYSCALLS.md`.
 - **cgroup: cgroup.procs prints init-namespace pids** (C1).
   `generate_control_file_content` (`cgroup/cgroupfs.rs`) prints the raw
   `Cgroup::task_tgids`, while writes resolve in the caller's pid
