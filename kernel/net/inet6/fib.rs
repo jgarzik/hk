@@ -585,7 +585,10 @@ impl Fib6 {
         n
     }
 
-    /// Install local `/128` and on-link prefix routes for a newly added IPv6 address.
+    /// Install the local `/128` route of a newly added IPv6 address, and
+    /// its on-link prefix route unless it asks for none
+    /// (IFA_F_NOPREFIXROUTE) or the device made it from an advertised
+    /// prefix (`Inet6Ifaddr::autoconf`)
     pub fn add_ifaddr(
         &self,
         rtnl: &RtnlGuard,
@@ -612,7 +615,8 @@ impl Fib6 {
 
         let is_lo = dev.admin_flags() & dev_flags::IFF_LOOPBACK != 0;
         let no_prefix = ifa.flags() & crate::net::inet::ifaddr::IFA_F_NOPREFIXROUTE != 0;
-        if !is_lo && !no_prefix && ifa.prefixlen > 0 && ifa.prefixlen < 128 {
+        let wants = !is_lo && !no_prefix && !ifa.is_autoconf();
+        if wants && ifa.prefixlen > 0 && ifa.prefixlen < 128 {
             let metric = if ifa.rt_priority() != 0 {
                 ifa.rt_priority()
             } else {

@@ -66,6 +66,16 @@ infallible, so each one is investigated, not written off.
   routes are not, in Linux either (rt6_add_dflt_router,
   addrconf_prefix_route: net.ipv6.route.max_size is INT_MAX and nothing
   reads it for fib6_info).
+- **An advertised prefix's route with no lifetime stays the router's**
+  (`Fib6Table::insert`, `net/inet6/fib.rs`; found by reading): a prefix
+  advertised with an infinite valid lifetime makes an on-link route that
+  does not expire, and an address set by hand on that prefix afterwards
+  finds it as a duplicate and leaves it marked RTF_ADDRCONF |
+  RTF_PREFIX_RT, so a later advertisement with lifetime zero withdraws
+  the address's only on-link route. Linux fib6_add_rt2node returns
+  -EEXIST for a duplicate without RTF_EXPIRES before it clears those
+  flags, so it behaves the same. Taking the route over whatever its
+  expiry closes it.
 
 ## cgroup controller application gaps
 
@@ -224,14 +234,12 @@ Routing:
 - The on-link route of an advertised prefix has protocol RTPROT_RA
   (`apply_pio`, `net/inet6/ndisc.rs`). Linux addrconf_prefix_route makes
   it RTPROT_KERNEL.
-- Every address adds an on-link prefix route and takes it away when the
-  last address of the prefix goes (`Fib6::add_ifaddr`,
-  `Fib6::del_ifaddr`), without a lifetime. Linux adds one for an address
-  set by netlink or a generated link-local one (inet6_addr_add,
-  addrconf_add_linklocal), with the address's lifetime, and none for an
-  autoconfigured or temporary address (ipv6_add_addr); on removal only
-  an IFA_F_PERMANENT address's route is deleted, or left to expire with
-  the addresses that remain (check_cleanup_prefix_route).
+- An address's on-link prefix route has no lifetime and goes when the
+  last address of the prefix does, whatever kind that address is
+  (`Fib6::add_ifaddr`, `Fib6::del_ifaddr`). Linux gives the route the
+  address's lifetime (inet6_addr_add), and on removal deletes it only
+  for an IFA_F_PERMANENT address, or leaves it to expire with the
+  addresses that remain (check_cleanup_prefix_route).
 - A multipath route picks its hop by the addresses' hash alone
   (`net/inet/fib.rs`). Linux fib_select_multipath first looks for one
   whose source address is the packet's (fib_nh_saddr), leaves out those

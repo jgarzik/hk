@@ -62,6 +62,9 @@ pub struct Inet6Ifaddr {
     flags: AtomicU32,
     /// Lifetimes, protocol, and prefix-route priority.
     meta: crate::sync::SpinRwLock<Ifa6Meta>,
+    /// The device made it from an advertised prefix
+    /// ([`Inet6Ifaddr::autoconf`])
+    autoconf: bool,
     link: Link,
     rcu: RcuHead,
 }
@@ -87,9 +90,27 @@ impl Inet6Ifaddr {
                 cstamp_ms: now,
                 tstamp_ms: now,
             }),
+            autoconf: false,
             link: Link::new(),
             rcu: RcuHead::new(),
         }
+    }
+
+    /// The address a device makes itself from an advertised prefix
+    /// (Linux addrconf_prefix_rcv_add_addr). Unlike one set by hand it
+    /// brings no on-link route (Linux ipv6_add_addr adds none,
+    /// inet6_addr_add does): whether the prefix is on-link is the
+    /// router's to say, with a route of its own
+    pub fn autoconf(addr: Ipv6Addr, prefixlen: u8) -> Self {
+        let mut ifa = Self::new(addr, prefixlen);
+        ifa.autoconf = true;
+        ifa.set_proto(IFAPROT_KERNEL_RA);
+        ifa
+    }
+
+    /// Made by [`Inet6Ifaddr::autoconf`]
+    pub fn is_autoconf(&self) -> bool {
+        self.autoconf
     }
 
     pub fn flags(&self) -> u32 {

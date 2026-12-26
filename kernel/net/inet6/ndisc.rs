@@ -27,8 +27,8 @@ use crate::net::inet6::devconf::{self, ci};
 use crate::net::inet6::fib::{Fib6Config, IP6_RT_PRIO_ADDRCONF, rtf};
 use crate::net::inet6::icmpv6::{Icmp6Hdr, ty as icmp6_ty};
 use crate::net::inet6::ifaddr::{
-    IFA_F_DADFAILED, IFA_F_NODAD, IFA_F_TENTATIVE, IFAPROT_KERNEL_RA, Inet6Ifaddr, if_flags,
-    inet6_insert_ifa, ipv6_chk_addr, ipv6_dev_get_saddr,
+    IFA_F_DADFAILED, IFA_F_NODAD, IFA_F_TENTATIVE, Inet6Ifaddr, if_flags, inet6_insert_ifa,
+    ipv6_chk_addr, ipv6_dev_get_saddr,
 };
 use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, mc_map, pseudo_header_checksum,
@@ -857,8 +857,7 @@ fn apply_pio(rtnl: &RtnlGuard, net: &Arc<NetNamespace>, dev: &Arc<NetDevice>, pi
     if !slaac_room(dev) {
         return;
     }
-    let ifa = Inet6Ifaddr::new(addr, 64);
-    ifa.set_proto(IFAPROT_KERNEL_RA);
+    let ifa = Inet6Ifaddr::autoconf(addr, 64);
     ifa.set_lifetime(pio.prefered_lft, pio.valid_lft);
     if let Ok(added) = inet6_insert_ifa(rtnl, net, dev, ifa) {
         start_dad(net, dev, &added);

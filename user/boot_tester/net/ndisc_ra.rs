@@ -17,6 +17,9 @@
 //!   RTF_PREFIX_RT, which only its own routes have); an address set on
 //!   a prefix a router advertised takes the route over
 //!   (fib6_add_rt2node)
+//! - NDISC_RA_AUTO_PREFIX: the address a device makes itself from an
+//!   advertised prefix adds no route of its own (ipv6_add_addr), so
+//!   the prefix's on-link route stays the router's to withdraw
 
 use hk_syscall::{SOCK_RAW, sys_send};
 
@@ -45,6 +48,7 @@ pub fn run_tests() {
     in_netns(b"NDISC_RA_ROUTERS", routers);
     in_netns(b"NDISC_RA_MAX_ADDRS", max_addrs);
     in_netns(b"NDISC_RA_STATIC_PREFIX", static_prefix);
+    in_netns(b"NDISC_RA_AUTO_PREFIX", auto_prefix);
 }
 
 /// A prefix information option: the prefix, its length, flags and
@@ -279,6 +283,35 @@ fn static_prefix(name: &'static [u8]) -> bool {
     t.eq(b"send", h.advertise(4, 600, None), 0);
     t.eq(b"withdrawn", settle(&mut nl, 1, &|nl| via(nl, 4, d)), 1);
     t.eq(b"taken over", on(&mut nl), 1);
+    close(h.tap);
+    !t.failed()
+}
+
+fn auto_prefix(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some(h) = Host::new(&mut t, &mut nl, b"ap0\0", b"ap1\0") else {
+        return false;
+    };
+    let d = h.dev;
+    let mut pio = Pio {
+        prefix: PREFIX,
+        len: 64,
+        flags: PIO_ONLINK | PIO_AUTO,
+        valid: 600,
+    };
+    pio.prefix[5] = 0xd2;
+    let prefix = pio.prefix;
+    let on = |nl: &mut Nl| count_dev(nl, prefix, 64, d);
+    t.eq(b"link-local", settle(&mut nl, 1, &|nl| addrs(nl, d)), 1);
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"address", settle(&mut nl, 2, &|nl| addrs(nl, d)), 2);
+    t.eq(b"one route", on(&mut nl), 1);
+    pio.valid = 0;
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"withdrawn", settle(&mut nl, 0, &|nl| on(nl)), 0);
     close(h.tap);
     !t.failed()
 }
