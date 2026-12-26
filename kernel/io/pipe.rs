@@ -163,14 +163,10 @@ pub static PIPE_CTLS: &[crate::sysctl::Ctl] = &[
 
 /// Pipe buffer flags
 pub mod pipe_buf_flags {
-    /// User donated this page (for vmsplice with SPLICE_F_GIFT)
-    pub const GIFT: u32 = 0x04;
     /// Pages are a packet (for packet mode)
     pub const PACKET: u32 = 0x08;
     /// Can merge with previous buffer
     pub const CAN_MERGE: u32 = 0x10;
-    /// This buffer was created by the kernel (owned)
-    pub const OWNED: u32 = 0x20;
 }
 
 /// A page of pipe data (Linux the page of a pipe_buffer): shared by
@@ -237,10 +233,6 @@ impl PipeBuffer {
 
     /// Release the page reference
     pub fn release(&mut self) {
-        if let Some(ref page) = self.page {
-            // The Arc counts every buffer sharing the page (tee)
-            let _ = page;
-        }
         self.page = None;
         self.offset = 0;
         self.len = 0;
@@ -379,12 +371,11 @@ impl PipeInner {
             }
             self.total_len += written;
         }
-        let flags = pipe_buf_flags::OWNED
-            | if packet {
-                pipe_buf_flags::PACKET
-            } else {
-                pipe_buf_flags::CAN_MERGE
-            };
+        let flags = if packet {
+            pipe_buf_flags::PACKET
+        } else {
+            pipe_buf_flags::CAN_MERGE
+        };
         while !from.is_empty() && !self.is_full() {
             let Some(mut page) = allocate_pipe_page() else {
                 return (written, Some(KernelError::OutOfMemory));

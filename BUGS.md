@@ -1388,11 +1388,6 @@ layout (file splits and moves), C6 redesign.
   /chosen/stdout-path, of_setup_earlycon). Take the base from the DT
   stdout node; the console is set up before the device tree is read, so
   this reorders early boot.
-- **io: dead pipe buffer flags and a no-op statement** (C2).
-  `io/pipe.rs`: `pipe_buf_flags::OWNED` (the value of Linux
-  PIPE_BUF_FLAG_WHOLE) is set, in `fs/splice.rs` too, and never tested;
-  `LRU` and `ATOMIC` are unused; `PipeBuffer::release` has a statement
-  with no effect. Delete them.
 - **io: invented CVE id and history in comments** (C2). `cancel_polls`
   (`io/io_uring/poll.rs`) cites a CVE id that matches nothing real; the
   `io/io_uring/req.rs` module doc narrates what it replaces;
