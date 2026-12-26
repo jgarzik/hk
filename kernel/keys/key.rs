@@ -22,6 +22,8 @@ pub type KeyPerm = u32;
 // Key permission bits (Linux ABI compatible)
 
 // Possessor permissions (bits 24-29)
+/// Possessor can change key attributes
+pub const KEY_POS_SETATTR: u32 = 0x20000000;
 /// All possessor permissions
 pub const KEY_POS_ALL: u32 = 0x3f000000;
 
@@ -30,8 +32,6 @@ pub const KEY_POS_ALL: u32 = 0x3f000000;
 pub const KEY_USR_VIEW: u32 = 0x00010000;
 /// Owner can read key payload
 pub const KEY_USR_READ: u32 = 0x00020000;
-/// Owner can search keyring
-pub const KEY_USR_SEARCH: u32 = 0x00080000;
 /// Owner can link key to keyring
 pub const KEY_USR_LINK: u32 = 0x00100000;
 /// All owner permissions
@@ -509,10 +509,7 @@ impl Key {
     /// bytes) without allocating, returning the full byte length needed.
     pub fn read_keyring_serials(&self, dst: &mut [u8]) -> usize {
         let keys = self.keyring_keys.read();
-        let count = keys
-            .iter()
-            .filter(|k| k.state() != KeyState::Dead)
-            .count();
+        let count = keys.iter().filter(|k| k.state() != KeyState::Dead).count();
         let needed = count * 4;
         if !dst.is_empty() && dst.len() >= needed {
             let mut off = 0;
@@ -597,7 +594,9 @@ impl Key {
         }
         links
             .iter()
-            .filter(|k| k.is_keyring() && k.is_instantiated() && may(k, s.possessed, KEY_NEED_SEARCH))
+            .filter(|k| {
+                k.is_keyring() && k.is_instantiated() && may(k, s.possessed, KEY_NEED_SEARCH)
+            })
             .find_map(|k| k.search_depth(s, depth - 1, denied, revoked))
     }
 }
@@ -673,17 +672,30 @@ pub fn check_key_permission(k: &KeyRef, needed: u32) -> bool {
     may(k, k.possessed, needed)
 }
 
-/// Default permissions for new keys
-pub const KEY_DEFAULT_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_ALL;
+/// Default permissions for keys and keyrings created by `add_key`
+/// (Linux `__key_create_or_update` with `KEY_PERM_UNDEF`): possessor
+/// gets all rights, owner gets VIEW only.
+pub const KEY_DEFAULT_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_VIEW;
 
-/// Default permissions for new keyrings
-pub const KEYRING_DEFAULT_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_ALL | KEY_USR_SEARCH;
+/// Default permissions for thread and process keyrings (Linux
+/// `install_thread_keyring_to_cred` / `install_process_keyring_to_cred`).
+pub const KEYRING_DEFAULT_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_VIEW;
 
-/// Default permissions for session keyrings created by
-/// `KEYCTL_JOIN_SESSION_KEYRING` (Linux `join_session_keyring` /
-/// `install_session_keyring_to_cred`): possessor has all rights; owner has
-/// VIEW|READ|LINK (no SEARCH unless explicitly granted via KEYCTL_SETPERM).
+/// Default permissions for anonymous session keyrings (`_ses`, Linux
+/// `install_session_keyring_to_cred`): possessor gets all rights; owner
+/// gets VIEW and READ (no LINK, no SEARCH).
+pub const ANON_SESSION_KEYRING_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_VIEW | KEY_USR_READ;
+
+/// Default permissions for named session keyrings created by
+/// `KEYCTL_JOIN_SESSION_KEYRING` (Linux `join_session_keyring`):
+/// possessor has all rights; owner has VIEW|READ|LINK (no SEARCH unless
+/// explicitly granted via KEYCTL_SETPERM).
 pub const SESSION_KEYRING_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_VIEW | KEY_USR_READ | KEY_USR_LINK;
+
+/// Default permissions for `_uid.<uid>` and `_uid_ses.<uid>` keyrings
+/// (Linux `look_up_user_keyrings`): possessor gets all except SETATTR;
+/// owner gets all rights.
+pub const USER_KEYRING_PERM: KeyPerm = (KEY_POS_ALL & !KEY_POS_SETATTR) | KEY_USR_ALL;
 
 impl Drop for Key {
     /// The last link and reference went (Linux key_put -> key GC): the

@@ -46,6 +46,10 @@ pub const KEY_SPEC_SESSION_KEYRING: i32 = -3;
 pub const KEY_SPEC_USER_KEYRING: i32 = -4;
 /// Default session keyring for user
 pub const KEY_SPEC_USER_SESSION_KEYRING: i32 = -5;
+/// Assumed request_key() authorization key
+pub const KEY_SPEC_REQKEY_AUTH_KEY: i32 = -7;
+/// Requestor's keyring during request_key() upcall
+pub const KEY_SPEC_REQUESTOR_KEYRING: i32 = -8;
 
 // Keyctl commands (Linux ABI compatible)
 

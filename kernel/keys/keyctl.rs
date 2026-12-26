@@ -270,7 +270,8 @@ pub(super) fn link_found(dest: Option<&Key>, key: &KeyRef) -> KernelResult<()> {
 /// KEYCTL_READ: key `key_serial`'s payload into `buffer`, truncated;
 /// the payload's full size
 pub fn keyctl_read(key_serial: i32, buffer: UserPtr<u8>, buflen: usize) -> KernelResult<usize> {
-    let key = find_key(key_serial)?;
+    // Linux keyctl_read_key maps every lookup_user_key error to ENOKEY.
+    let key = find_key(key_serial).map_err(|_| KernelError::NoKey)?;
     // READ on it, or it is possessed: the search of the caller's
     // keyrings finds it (Linux keyctl_read_key: is_key_possessed)
     if !key.possessed {

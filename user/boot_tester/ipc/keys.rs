@@ -65,6 +65,8 @@ const KEY_POS_SETATTR: u64 = 0x2000_0000;
 
 /// Run all keyring tests
 pub fn run_tests() {
+    // Run before test_join_session_keyring installs a session keyring on PID 1.
+    crate::harness::isolated(b"KEY_SESSION_FALLBACK", key_session_fallback);
     test_add_key_user();
     test_keyctl_read();
     test_keyctl_describe();
@@ -84,6 +86,10 @@ pub fn run_tests() {
     test_search_dest_err();
     test_possess_search();
     crate::harness::isolated(b"KEY_REF", key_ref);
+    crate::harness::isolated(b"KEY_REVOKED_KEYRING", key_revoked_keyring);
+    crate::harness::isolated(b"KEY_INVALIDATED_KEYRING", key_invalidated_keyring);
+    crate::harness::isolated(b"KEY_DEFAULT_PERM", key_default_perm);
+    test_spec_einval();
 }
 
 const KEY_POS_READ: u64 = 0x0200_0000;
@@ -878,4 +884,233 @@ fn test_join_session_keyring() {
     }
 
     pass(N);
+}
+
+fn describe_has(serial: u64, needle: &[u8]) -> bool {
+    let mut buf = [0u8; 128];
+    let n = sys_keyctl_get(KEYCTL_DESCRIBE, serial, &mut buf);
+    if n <= 0 {
+        return false;
+    }
+    let slice = &buf[..(n as usize).min(buf.len())];
+    slice.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Revoked nested keyring stops granting possession and serving keys (F-14)
+fn key_revoked_keyring() {
+    let mut t = crate::harness::T::new(b"KEY_REVOKED_KEYRING");
+    if sys_setresuid(4243, 4243, 4243) != 0 || sys_keyctl_join(None) <= 0 {
+        t.ok(b"setup", false, 0);
+        t.done();
+        return;
+    }
+    let r = sys_add_key(c"keyring", c"rev_ring", b"", KEY_SPEC_PROCESS_KEYRING);
+    t.ok(b"ring", r > 0, r);
+    let k = sys_add_key(c"user", c"rev_inner", b"secret", r as i32);
+    t.ok(b"inner key", k > 0, k);
+    // Strip all owner bits so only possessor bits grant access
+    t.eq(b"pos-only", setperm(k as u64, KEY_POS_ALL), 0);
+    t.ok(b"desc before", view(k as u64) > 0, 0);
+    t.eq(
+        b"revoke ring",
+        sys_keyctl(KEYCTL_REVOKE, r as u64, 0, 0, 0),
+        0,
+    );
+    // Possession via revoked keyring is gone; searches skip it; direct search is EKEYREVOKED
+    t.eq(b"desc after", view(k as u64), EACCES);
+    t.eq(
+        b"search process",
+        sys_keyctl_search(PROCESS, c"user", c"rev_inner", 0),
+        ENOKEY,
+    );
+    t.eq(
+        b"request_key",
+        sys_request_key(c"user", c"rev_inner", None, 0),
+        ENOKEY,
+    );
+    t.eq(
+        b"search revoked",
+        sys_keyctl_search(r as u64, c"user", c"rev_inner", 0),
+        EKEYREVOKED,
+    );
+    t.done();
+}
+
+/// Invalidated thread keyring stops granting possession and serving keys (F-14)
+fn key_invalidated_keyring() {
+    let mut t = crate::harness::T::new(b"KEY_INVALIDATED_KEYRING");
+    if sys_setresuid(4244, 4244, 4244) != 0 || sys_keyctl_join(None) <= 0 {
+        t.ok(b"setup", false, 0);
+        t.done();
+        return;
+    }
+    let k = sys_add_key(c"user", c"inv_thr_key", b"v", KEY_SPEC_THREAD_KEYRING);
+    t.ok(b"key", k > 0, k);
+    t.eq(b"pos-only", setperm(k as u64, KEY_POS_ALL), 0);
+    t.ok(b"desc before", view(k as u64) > 0, 0);
+    t.eq(
+        b"invalidate thread",
+        sys_keyctl(KEYCTL_INVALIDATE, spec(KEY_SPEC_THREAD_KEYRING), 0, 0, 0),
+        0,
+    );
+    t.eq(b"desc after", view(k as u64), EACCES);
+    t.eq(
+        b"request_key",
+        sys_request_key(c"user", c"inv_thr_key", None, 0),
+        ENOKEY,
+    );
+    t.done();
+}
+
+/// Default permission masks match Linux across user keys and special keyrings
+fn key_default_perm() {
+    let mut t = crate::harness::T::new(b"KEY_DEFAULT_PERM");
+    if sys_setresuid(4245, 4245, 4245) != 0 {
+        t.ok(b"setresuid", false, 0);
+        t.done();
+        return;
+    }
+    let anon_ses = sys_keyctl_join(None);
+    t.ok(b"anon ses", anon_ses > 0, anon_ses);
+    t.ok(
+        b"anon ses perm",
+        describe_has(anon_ses as u64, b";3f030000;"),
+        0,
+    );
+
+    let k = sys_add_key(c"user", c"def_u", b"abc", KEY_SPEC_PROCESS_KEYRING);
+    t.ok(b"add user", k > 0, k);
+    t.ok(b"user perm", describe_has(k as u64, b";3f010000;"), 0);
+
+    let kr = sys_add_key(c"keyring", c"def_kr", b"", KEY_SPEC_PROCESS_KEYRING);
+    t.ok(b"add keyring", kr > 0, kr);
+    t.ok(b"keyring perm", describe_has(kr as u64, b";3f010000;"), 0);
+
+    let pid_kr = sys_keyctl(KEYCTL_GET_KEYRING_ID, PROCESS, 1, 0, 0);
+    t.ok(b"pid perm", describe_has(pid_kr as u64, b";3f010000;"), 0);
+
+    let usr_kr = sys_keyctl(KEYCTL_GET_KEYRING_ID, USER, 0, 0, 0);
+    t.ok(b"uid perm", describe_has(usr_kr as u64, b";1f3f0000;"), 0);
+
+    // Pin k in user keyring (not possessed since we joined an anon session),
+    // then unlink from process keyring: owner still has VIEW only, not READ/WRITE/SETPERM.
+    t.eq(b"link user", link(k, USER), 0);
+    t.eq(b"unlink proc", unlink(k, PROCESS), 0);
+    t.ok(b"owner view", view(k as u64) > 0, 0);
+    let mut buf = [0u8; 8];
+    t.eq(
+        b"owner read",
+        sys_keyctl_get(KEYCTL_READ, k as u64, &mut buf),
+        EACCES,
+    );
+    t.eq(b"owner update", sys_keyctl_update(k as u64, b"xyz"), EACCES);
+    t.eq(
+        b"owner setperm",
+        setperm(k as u64, KEY_POS_ALL | KEY_USR_ALL),
+        EACCES,
+    );
+
+    let named_ses = sys_keyctl_join(Some(c"def_named_ses"));
+    t.ok(b"named ses", named_ses > 0, named_ses);
+    t.ok(
+        b"named ses perm",
+        describe_has(named_ses as u64, b";3f130000;"),
+        0,
+    );
+    t.done();
+}
+
+/// Without a session keyring, lookups and request_key fall back to _uid_ses
+fn key_session_fallback() {
+    const KEY_SPEC_USER_SESSION_KEYRING: i32 = -5;
+    let mut t = crate::harness::T::new(b"KEY_SESSION_FALLBACK");
+    if sys_setresuid(4246, 4246, 4246) != 0 {
+        t.ok(b"setresuid", false, 0);
+        t.done();
+        return;
+    }
+    // User and user-session keyrings are created even with create=0, and _uid is linked into _uid_ses
+    let uk = sys_keyctl(KEYCTL_GET_KEYRING_ID, USER, 0, 0, 0);
+    let usk = sys_keyctl(
+        KEYCTL_GET_KEYRING_ID,
+        spec(KEY_SPEC_USER_SESSION_KEYRING),
+        0,
+        0,
+        0,
+    );
+    t.ok(b"user created", uk > 0, uk);
+    t.ok(b"user_ses created", usk > 0, usk);
+    t.ok(
+        b"uid linked in uid_ses",
+        links(KEY_SPEC_USER_SESSION_KEYRING, uk),
+        uk,
+    );
+
+    // Without a session keyring, KEY_SPEC_SESSION_KEYRING (create=0) returns user_session
+    let ses0 = sys_keyctl(
+        KEYCTL_GET_KEYRING_ID,
+        spec(KEY_SPEC_SESSION_KEYRING),
+        0,
+        0,
+        0,
+    );
+    t.eq(b"ses fallback", ses0, usk);
+
+    // request_key searches user_session -> linked user keyring
+    let k = sys_add_key(c"user", c"fb_user_key", b"ok", KEY_SPEC_USER_KEYRING);
+    t.ok(b"add to user", k > 0, k);
+    t.eq(
+        b"request via fallback",
+        sys_request_key(c"user", c"fb_user_key", None, 0),
+        k,
+    );
+
+    // KEY_SPEC_SESSION_KEYRING with create=1 installs a fresh anonymous session keyring
+    let ses1 = sys_keyctl(
+        KEYCTL_GET_KEYRING_ID,
+        spec(KEY_SPEC_SESSION_KEYRING),
+        1,
+        0,
+        0,
+    );
+    t.ok(b"ses create new", ses1 > 0 && ses1 != usk, ses1);
+
+    // When all searched keyrings deny SEARCH, request_key returns EACCES (not ENOKEY)
+    t.eq(
+        b"strip ses search",
+        setperm(ses1 as u64, KEY_POS_VIEW | KEY_POS_SETATTR),
+        0,
+    );
+    t.eq(
+        b"request all denied",
+        sys_request_key(c"user", c"fb_missing", None, 0),
+        EACCES,
+    );
+    t.done();
+}
+
+/// Invalid special keyring IDs return EINVAL (except KEYCTL_READ -> ENOKEY)
+fn test_spec_einval() {
+    let mut t = crate::harness::T::new(b"KEY_SPEC_EINVAL");
+    for id in [0i32, -6, -99] {
+        let sid = spec(id);
+        t.eq(
+            b"get_id",
+            sys_keyctl(KEYCTL_GET_KEYRING_ID, sid, 0, 0, 0),
+            EINVAL,
+        );
+        t.eq(b"describe", view(sid), EINVAL);
+        t.eq(
+            b"add_key",
+            sys_add_key(c"user", c"bad_spec", b"x", id),
+            EINVAL,
+        );
+        let mut buf = [0u8; 8];
+        t.eq(
+            b"read enokey",
+            sys_keyctl_get(KEYCTL_READ, sid, &mut buf),
+            ENOKEY,
+        );
+    }
+    t.done();
 }

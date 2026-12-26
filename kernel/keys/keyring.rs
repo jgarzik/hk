@@ -16,11 +16,15 @@ use alloc::sync::Arc;
 use crate::task::Task;
 use crate::util::error::KernelError;
 
-use super::key::{KEYRING_DEFAULT_PERM, Key, KeyPerm, KeyRef, KeySerial, SESSION_KEYRING_PERM};
+use super::key::{
+    ANON_SESSION_KEYRING_PERM, KEYRING_DEFAULT_PERM, Key, KeyPerm, KeyRef, KeySerial,
+    SESSION_KEYRING_PERM, USER_KEYRING_PERM,
+};
 use super::types::keyring_key_type;
 use super::{
-    KEY_SPEC_PROCESS_KEYRING, KEY_SPEC_SESSION_KEYRING, KEY_SPEC_THREAD_KEYRING,
-    KEY_SPEC_USER_KEYRING, KEY_SPEC_USER_SESSION_KEYRING,
+    KEY_SPEC_PROCESS_KEYRING, KEY_SPEC_REQKEY_AUTH_KEY, KEY_SPEC_REQUESTOR_KEYRING,
+    KEY_SPEC_SESSION_KEYRING, KEY_SPEC_THREAD_KEYRING, KEY_SPEC_USER_KEYRING,
+    KEY_SPEC_USER_SESSION_KEYRING,
 };
 use super::{alloc_key, alloc_key_nofail, lookup_key, register_key};
 
@@ -102,11 +106,6 @@ pub fn exec_keyrings(t: &Task) {
     set_task_keyrings(t, k);
 }
 
-/// Create a new keyring with the given description
-pub fn create_keyring(description: &str, uid: u32, gid: u32) -> Result<Arc<Key>, KernelError> {
-    create_keyring_perm(description, uid, gid, KEYRING_DEFAULT_PERM)
-}
-
 /// Create a new keyring with explicit permissions
 fn create_keyring_perm(
     description: &str,
@@ -155,25 +154,45 @@ fn live(slot: &Option<Arc<Key>>) -> Option<Arc<Key>> {
         .cloned()
 }
 
-/// The keyring in `slot`, made (as `name`) if `create` and none is there
-/// (under the sleeping `USER_KEYRINGS`)
-fn slot_keyring(
-    slot: &mut Option<Arc<Key>>,
-    create: bool,
-    name: &str,
-    uid: u32,
-    gid: u32,
-) -> Result<Arc<Key>, KernelError> {
-    if let Some(k) = live(slot) {
-        return Ok(k);
+/// Look up or create both `_uid.<uid>` and `_uid_ses.<uid>` for `uid`,
+/// linking `_uid.<uid>` into `_uid_ses.<uid>` (Linux
+/// `look_up_user_keyrings`). Always creates both regardless of
+/// `KEY_LOOKUP_CREATE`.
+fn look_up_user_keyrings(uid: u32) -> Result<(Arc<Key>, Arc<Key>), KernelError> {
+    let mut users = USER_KEYRINGS.lock();
+    let entry = users.entry(uid).or_default();
+    let mut created = false;
+    let uid_kr = if let Some(k) = live(&entry.user_keyring) {
+        k
+    } else {
+        let name = alloc::format!("_uid.{uid}");
+        let k = create_keyring_perm(&name, uid, u32::MAX, USER_KEYRING_PERM)?;
+        drop(entry.user_keyring.replace(k.clone()));
+        created = true;
+        k
+    };
+    let ses_kr = if let Some(k) = live(&entry.user_session_keyring) {
+        k
+    } else {
+        let name = alloc::format!("_uid_ses.{uid}");
+        let k = create_keyring_perm(&name, uid, u32::MAX, USER_KEYRING_PERM)?;
+        drop(entry.user_session_keyring.replace(k.clone()));
+        created = true;
+        k
+    };
+    if created {
+        keyring_link(&ses_kr, &uid_kr)?;
     }
-    if !create {
-        return Err(KernelError::NoKey);
-    }
-    let k = create_keyring(name, uid, gid)?;
-    // An invalidated keyring the slot held goes (a sleeping lock held)
-    drop(slot.replace(k.clone()));
-    Ok(k)
+    Ok((uid_kr, ses_kr))
+}
+
+/// Non-creating lookup of `uid`'s live user-session keyring (Linux
+/// `get_user_session_keyring_rcu`).
+fn get_user_session_keyring(uid: u32) -> Option<Arc<Key>> {
+    USER_KEYRINGS
+        .lock()
+        .get(&uid)
+        .and_then(|u| live(&u.user_session_keyring))
 }
 
 /// Join or create a session keyring for task `t` (Linux
@@ -190,7 +209,7 @@ pub fn join_session_keyring(
     gid: u32,
 ) -> Result<KeySerial, KernelError> {
     let keyring = match name {
-        None => create_keyring_perm("_ses", uid, gid, SESSION_KEYRING_PERM)?,
+        None => create_keyring_perm("_ses", uid, gid, ANON_SESSION_KEYRING_PERM)?,
         Some(desc) => {
             if desc.is_empty() {
                 return Err(KernelError::InvalidArgument);
@@ -283,14 +302,14 @@ fn special_keyring(
     // installed if the slot is still empty (Linux install_*_keyring:
     // keyring_alloc, then commit_creds); the replaced or spare key is
     // dropped after the lock
-    let task_slot = |pick: fn(&mut TaskKeyrings) -> &mut Option<Arc<Key>>, name| {
+    let task_slot = |pick: fn(&mut TaskKeyrings) -> &mut Option<Arc<Key>>, name, perm| {
         if let Some(k) = live(pick(&mut t.keyrings.lock())) {
             return Ok(k);
         }
         if !create {
             return Err(KernelError::NoKey);
         }
-        let new = create_keyring(name, uid, gid)?;
+        let new = create_keyring_perm(name, uid, gid, perm)?;
         let (k, spare) = {
             let mut keys = t.keyrings.lock();
             let slot = pick(&mut keys);
@@ -302,18 +321,32 @@ fn special_keyring(
         drop(spare);
         Ok(k)
     };
-    let user_slot = |pick: fn(&mut UserKeyrings) -> &mut Option<Arc<Key>>, name| {
-        let mut users = USER_KEYRINGS.lock();
-        slot_keyring(pick(users.entry(uid).or_default()), create, name, uid, gid)
-    };
     match special_id {
-        KEY_SPEC_THREAD_KEYRING => task_slot(|k| &mut k.thread_keyring, "_tid"),
-        KEY_SPEC_PROCESS_KEYRING => task_slot(|k| &mut k.process_keyring, "_pid"),
-        KEY_SPEC_SESSION_KEYRING => task_slot(|k| &mut k.session_keyring, "_ses"),
-        KEY_SPEC_USER_KEYRING => user_slot(|k| &mut k.user_keyring, "_uid"),
-        KEY_SPEC_USER_SESSION_KEYRING => user_slot(|k| &mut k.user_session_keyring, "_uid_ses"),
-        // Invalid special ID
-        _ => Err(KernelError::NoKey),
+        KEY_SPEC_THREAD_KEYRING => {
+            task_slot(|k| &mut k.thread_keyring, "_tid", KEYRING_DEFAULT_PERM)
+        }
+        KEY_SPEC_PROCESS_KEYRING => {
+            task_slot(|k| &mut k.process_keyring, "_pid", KEYRING_DEFAULT_PERM)
+        }
+        KEY_SPEC_SESSION_KEYRING => {
+            if let Some(k) = live(&t.keyrings.lock().session_keyring) {
+                return Ok(k);
+            }
+            let (_, user_ses) = look_up_user_keyrings(uid)?;
+            if !create {
+                return Ok(user_ses);
+            }
+            task_slot(
+                |k| &mut k.session_keyring,
+                "_ses",
+                ANON_SESSION_KEYRING_PERM,
+            )
+        }
+        KEY_SPEC_USER_KEYRING => Ok(look_up_user_keyrings(uid)?.0),
+        KEY_SPEC_USER_SESSION_KEYRING => Ok(look_up_user_keyrings(uid)?.1),
+        KEY_SPEC_REQKEY_AUTH_KEY | KEY_SPEC_REQUESTOR_KEYRING => Err(KernelError::NoKey),
+        // Invalid special ID (0, KEY_SPEC_GROUP_KEYRING, unknown negative IDs)
+        _ => Err(KernelError::InvalidArgument),
     }
 }
 
@@ -334,29 +367,43 @@ pub fn keyring_unlink(keyring: &Key, key: &Key) -> Result<(), KernelError> {
 /// that keyring, on the key and on every keyring on the way
 fn possessed(key: &Key, t: &Task) -> bool {
     let k = get_task_keyrings(t);
-    let session = live(&k.session_keyring).or_else(|| {
-        let uid = crate::task::current_uid().raw();
-        USER_KEYRINGS
-            .lock()
-            .get(&uid)
-            .and_then(|u| live(&u.user_session_keyring))
-    });
+    let session = live(&k.session_keyring)
+        .or_else(|| get_user_session_keyring(crate::task::current_uid().raw()));
     [live(&k.thread_keyring), live(&k.process_keyring), session]
         .into_iter()
         .flatten()
         .any(|r| r.keyring_finds(key))
 }
 
-/// Search task `t`'s thread, process and session keyrings, each one
-/// possessed, for a key (Linux search_cred_keyrings_rcu): what is
-/// found is possessed
-pub fn search_process_keyrings(type_name: &str, description: &str, t: &Task) -> Option<KeyRef> {
+/// Search task `t`'s thread, process and session keyrings (falling back
+/// to the user-session keyring when no session keyring is installed),
+/// each one possessed, for a key (Linux `search_cred_keyrings_rcu`).
+/// Priority: found > searchable miss (`NoKey`) > permission/revoked error.
+pub fn search_process_keyrings(
+    type_name: &str,
+    description: &str,
+    t: &Task,
+) -> Result<KeyRef, KernelError> {
     let k = get_task_keyrings(t);
-    [k.thread_keyring, k.process_keyring, k.session_keyring]
+    let session = live(&k.session_keyring)
+        .or_else(|| get_user_session_keyring(crate::task::current_uid().raw()));
+    let mut saw_miss = false;
+    let mut other_err = None;
+    for r in [live(&k.thread_keyring), live(&k.process_keyring), session]
         .into_iter()
         .flatten()
-        .find_map(|r| {
-            r.keyring_search_recursive(true, type_name, description)
-                .ok()
-        })
+    {
+        match r.keyring_search_recursive(true, type_name, description) {
+            Ok(found) => return Ok(found),
+            Err(KernelError::NoKey) => saw_miss = true,
+            Err(e) => other_err = Some(e),
+        }
+    }
+    if saw_miss {
+        Err(KernelError::NoKey)
+    } else if let Some(e) = other_err {
+        Err(e)
+    } else {
+        Err(KernelError::NoKey)
+    }
 }

@@ -1554,37 +1554,6 @@ layout (file splits and moves), C6 redesign.
   a cgroup file is a seq_file of any length (cgroup_seqfile_show).
   Apply the cut to sysfs attributes alone; test with a cgroup whose
   `cgroup.procs` passes a page.
-- **keys: a new key gives its owner every right** (C1).
-  `KEY_DEFAULT_PERM` and `KEYRING_DEFAULT_PERM` (`keys/key.rs`) hold
-  KEY_USR_ALL, for the keys `sys_add_key` makes and for the thread,
-  process and user keyrings (`keyring::create_keyring`), and an
-  anonymous session keyring gets the named one's KEY_USR_LINK
-  (`SESSION_KEYRING_PERM`). Linux gives the owner VIEW only on a key
-  add_key makes (READ too on a keyring) and the possessor the rest
-  bar what the type cannot do (key_create_or_update); KEY_POS_ALL |
-  KEY_USR_VIEW on a thread or process keyring; VIEW and READ on an
-  anonymous session keyring (install_session_keyring); all but the
-  possessor's SETATTR on the user keyrings (look_up_user_keyrings). An
-  owner who does not possess a key may do with it here what Linux
-  refuses.
-- **keys: a task without a session keyring does not fall back on the
-  user session keyring** (C1). `keyring::special_keyring` answers
-  KEY_SPEC_SESSION_KEYRING with ENOKEY, or with a plain keyring it
-  makes; Linux lookup_user_key gives the user-session keyring, or
-  joins a new anonymous session (join_session_keyring).
-  `search_process_keyrings`, request_key's search, stops at the
-  session keyring where `possessed` and Linux
-  search_cred_keyrings_rcu go on to the user-session keyring. The
-  user keyrings are made only by a lookup that creates, and the user
-  keyring is not linked into the user-session keyring
-  (look_up_user_keyrings makes both at any lookup and links them).
-  `search_process_keyrings` also answers ENOKEY where every keyring it
-  searched refused (Linux EACCES).
-- **keys: an id that names no special keyring is ENOKEY** (C1).
-  `keyring::special_keyring` answers ENOKEY for 0, for
-  KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
-  know; Linux lookup_user_key answers EINVAL for those (only
-  keyctl_read_key turns every lookup error into ENOKEY).
 - **util, sched: the other intrusive containers narrow their link
   pointers** (C1). `util::list` projects an item's link from the item
   pointer and hands the listed pointer back on unlink

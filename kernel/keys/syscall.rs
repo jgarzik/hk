@@ -137,7 +137,7 @@ pub fn sys_request_key(
     // yet, WRITE on it (Linux request_key: lookup_user_key
     // KEY_LOOKUP_CREATE, KEY_NEED_WRITE), its error the call's
     let dest = super::keyctl::dest_keyring(dest_keyring, &me, uid, gid)?;
-    let key = search_process_keyrings(&type_name, &description, &me).ok_or(KernelError::NoKey)?;
+    let key = search_process_keyrings(&type_name, &description, &me)?;
     if key.is_revoked() {
         return Err(KernelError::KeyRevoked);
     }
