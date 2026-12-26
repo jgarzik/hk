@@ -279,7 +279,6 @@ pub struct Inet6 {
     mcast_if: AtomicU32,
     tclass: AtomicI32,
     pmtudisc: AtomicU8,
-    checksum_off: AtomicI32,
     /// Multicast groups joined by this socket (`(group, ifindex)`), released on drop.
     mc_groups: Spinlock<Vec<(Ipv6Addr, u32)>>,
 }
@@ -297,7 +296,6 @@ impl Inet6 {
             mcast_if: AtomicU32::new(0),
             tclass: AtomicI32::new(-1),
             pmtudisc: AtomicU8::new(1), // IPV6_PMTUDISC_WANT
-            checksum_off: AtomicI32::new(-1),
             mc_groups: Spinlock::new(Vec::new()),
         }
     }
@@ -317,8 +315,6 @@ impl Inet6 {
             .store(src.tclass.load(Ordering::Acquire), Ordering::Release);
         self.pmtudisc
             .store(src.pmtudisc.load(Ordering::Acquire), Ordering::Release);
-        self.checksum_off
-            .store(src.checksum_off.load(Ordering::Acquire), Ordering::Release);
     }
 
     pub fn flag(&self, bit: u32) -> bool {
@@ -376,14 +372,6 @@ impl Inet6 {
             t if (0..=255).contains(&t) => t as u8,
             _ => 0,
         }
-    }
-
-    pub fn checksum_off(&self) -> i32 {
-        self.checksum_off.load(Ordering::Acquire)
-    }
-
-    pub fn set_checksum_off(&self, off: i32) {
-        self.checksum_off.store(off, Ordering::Release);
     }
 
     /// Emit requested IPv6 receive cmsgs (`IPV6_PKTINFO`, `IPV6_HOPLIMIT`,
@@ -493,13 +481,6 @@ impl Inet6 {
             IPV6_MTU_DISCOVER => {
                 let d = ranged(int()?, 0, i32::from(pmtu::OMIT))?;
                 self.pmtudisc.store(d as u8, Ordering::Release);
-            }
-            IPV6_CHECKSUM => {
-                let off = int()?;
-                if off >= 0 && (off & 1 != 0) {
-                    return Err(KernelError::InvalidArgument);
-                }
-                self.checksum_off.store(off, Ordering::Release);
             }
             IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP => return self.set_member(sk, opt, v),
             // Checked as Linux does, and not kept
@@ -617,7 +598,6 @@ impl Inet6 {
             IPV6_DONTFRAG => b(ip6f::DONTFRAG),
             IPV6_MTU_DISCOVER => i32::from(self.pmtudisc.load(Ordering::Acquire)),
             IPV6_MTU => mtu.ok_or(KernelError::NotConnected)? as i32,
-            IPV6_CHECKSUM => self.checksum_off(),
             IPV6_MULTICAST_ALL => 1,
             _ => return Err(KernelError::NoProtocolOption),
         }))

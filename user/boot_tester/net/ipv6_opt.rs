@@ -1,18 +1,21 @@
 //! SOL_IPV6 options where they differ from SOL_IP's (hk and Linux:
-//! do_ipv6_setsockopt, do_ipv6_getsockopt).
+//! do_ipv6_setsockopt, do_ipv6_getsockopt, do_rawv6_setsockopt).
 //!
 //! - IPV6_OPT_LEN: an option's value is an int, nothing shorter
 //!   (EINVAL), but for IPV6_DONTFRAG, where a shorter one reads as
 //!   zero; the values that are refused; the options a stream socket
 //!   does not have; IPV6_MTU and IPV6_ADDRFORM of a socket without a
 //!   peer are ENOTCONN
+//! - IPV6_CHECKSUM_RAW: IPV6_CHECKSUM is a raw socket's option alone,
+//!   and not an ICMPv6 one's to set but at the raw level; a packet that
+//!   ends before its checksum is not sent
 
 use hk_syscall::{
-    AF_INET6, IPPROTO_ICMPV6, IPV6_ADD_MEMBERSHIP, IPV6_ADDRFORM, IPV6_DONTFRAG, IPV6_MINHOPCOUNT,
-    IPV6_MTU, IPV6_MULTICAST_HOPS, IPV6_MULTICAST_IF, IPV6_MULTICAST_LOOP, IPV6_RECVERR,
-    IPV6_RECVHOPLIMIT, IPV6_RECVPKTINFO, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_UNICAST_HOPS,
-    IPV6_UNICAST_IF, IPV6_V6ONLY, Opt, SOCK_DGRAM, SOCK_RAW, sys_connect, sys_setsockopt,
-    sys_socket,
+    AF_INET6, IPPROTO_ICMPV6, IPV6_ADD_MEMBERSHIP, IPV6_ADDRFORM, IPV6_CHECKSUM, IPV6_DONTFRAG,
+    IPV6_MINHOPCOUNT, IPV6_MTU, IPV6_MULTICAST_HOPS, IPV6_MULTICAST_IF, IPV6_MULTICAST_LOOP,
+    IPV6_RECVERR, IPV6_RECVHOPLIMIT, IPV6_RECVPKTINFO, IPV6_RECVTCLASS, IPV6_TCLASS,
+    IPV6_UNICAST_HOPS, IPV6_UNICAST_IF, IPV6_V6ONLY, Opt, RAW_IPV6_CHECKSUM, SOCK_DGRAM, SOCK_RAW,
+    sys_bind, sys_connect, sys_sendto, sys_setsockopt, sys_socket,
 };
 
 use crate::harness::T;
@@ -30,6 +33,7 @@ const PING_RANGE: &core::ffi::CStr = c"/proc/sys/net/ipv4/ping_group_range";
 pub fn run_tests() {
     crate::helpers::println(b"=== IPv6 Socket Option Tests ===");
     in_netns(b"IPV6_OPT_LEN", lens);
+    in_netns(b"IPV6_CHECKSUM_RAW", checksum);
 }
 
 fn lo_up(t: &mut T) -> bool {
@@ -164,6 +168,55 @@ fn lens(name: &'static [u8]) -> bool {
         t.ok(why, e == 0 && mtu >= 1280, mtu.into());
         close(fd);
     }
+    write_file(PING_RANGE, b"1 0");
+    !t.failed()
+}
+
+fn checksum(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    if !lo_up(&mut t) {
+        return false;
+    }
+    let ping = sys_socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6) as i32;
+    for (fd, why) in [(udp6(), &b"udp"[..]), (tcp6(), b"tcp"), (ping, b"ping")] {
+        t.ok(why, fd >= 0, fd.into());
+        t.eq(why, setint(fd, IPV6_CHECKSUM, 2), ENOPROTOOPT);
+        t.eq(why, getint(fd, IPV6_CHECKSUM).0, ENOPROTOOPT);
+        close(fd);
+    }
+    // An ICMPv6 raw socket's checksum is always the kernel's, at 2
+    let icmp = sys_socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) as i32;
+    t.eq(b"icmp get", i64::from(getint(icmp, IPV6_CHECKSUM).1), 2);
+    t.eq(b"icmp set", setint(icmp, IPV6_CHECKSUM, 4), EINVAL);
+    t.eq(b"icmp raw level", setint(icmp, RAW_IPV6_CHECKSUM, 2), 0);
+    close(icmp);
+    // A mobility header's is at 4 (rawv6_init_sk)
+    let mh = sys_socket(AF_INET6, SOCK_RAW, 135) as i32;
+    t.eq(b"mh default", i64::from(getint(mh, IPV6_CHECKSUM).1), 4);
+    close(mh);
+    let raw = sys_socket(AF_INET6, SOCK_RAW, 253) as i32;
+    t.eq(b"raw default", i64::from(getint(raw, IPV6_CHECKSUM).1), -1);
+    t.eq(b"raw odd", setint(raw, IPV6_CHECKSUM, 3), EINVAL);
+    t.eq(
+        b"raw short",
+        sys_setsockopt(raw, IPV6_CHECKSUM, &2u16),
+        EINVAL,
+    );
+    t.eq(b"raw set", setint(raw, IPV6_CHECKSUM, 2), 0);
+    t.eq(b"raw get", i64::from(getint(raw, IPV6_CHECKSUM).1), 2);
+    t.eq(
+        b"raw level get",
+        i64::from(getint(raw, RAW_IPV6_CHECKSUM).1),
+        2,
+    );
+    let to = sin6(LO6, 0, 0);
+    t.eq(b"too short", sys_sendto(raw, &[0u8; 3], 0, &to), EINVAL);
+    t.eq(b"long enough", sys_sendto(raw, &[0u8; 4], 0, &to), 4);
+    t.eq(b"raw off", setint(raw, IPV6_CHECKSUM, -5), 0);
+    t.eq(b"raw is off", i64::from(getint(raw, IPV6_CHECKSUM).1), -1);
+    // It still sends: the bind shows the socket works
+    t.eq(b"raw bind", sys_bind(raw, &sin6(LO6, 0, 0)), 0);
+    close(raw);
     write_file(PING_RANGE, b"1 0");
     !t.failed()
 }

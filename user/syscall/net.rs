@@ -475,6 +475,7 @@ opts! {
 opts! {
     unsafe SOL_IPV6 {
         IPV6_ADDRFORM = 1;
+        IPV6_CHECKSUM = 7;
         IPV6_UNICAST_HOPS = 16;
         IPV6_MULTICAST_IF = 17;
         IPV6_MULTICAST_HOPS = 18;
@@ -547,6 +548,8 @@ opts! {
 opts! {
     unsafe SOL_RAW {
         ICMP_FILTER = 1;
+        // IPV6_CHECKSUM at the raw level (Linux rawv6_setsockopt)
+        RAW_IPV6_CHECKSUM = 7;
     }
 }
 
