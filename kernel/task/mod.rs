@@ -1004,6 +1004,12 @@ unsafe impl crate::util::list::Adapter for Sibling {
     fn link(t: &Task) -> &crate::util::list::Link {
         &t.sibling
     }
+    unsafe fn link_ptr(item: *const Task) -> *const crate::util::list::Link {
+        // SAFETY: the caller passes a live item; a place projection,
+        // no reference
+        unsafe { &raw const (*item).sibling }
+    }
+
     unsafe fn item(l: *const crate::util::list::Link) -> *const Task {
         // SAFETY: `l` is the `sibling` of a live task
         unsafe {

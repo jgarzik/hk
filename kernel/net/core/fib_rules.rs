@@ -357,6 +357,12 @@ unsafe impl<A> crate::util::list::Adapter for RuleLink<A> {
         &item.link
     }
 
+    unsafe fn link_ptr(item: *const FibRule<A>) -> *const Link {
+        // SAFETY: the caller passes a live item; a place projection,
+        // no reference
+        unsafe { &raw const (*item).link }
+    }
+
     unsafe fn item(link: *const Link) -> *const FibRule<A> {
         // SAFETY: caller passes a link inside a live `FibRule<A>`.
         unsafe {

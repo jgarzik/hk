@@ -1616,16 +1616,25 @@ layout (file splits and moves), C6 redesign.
   KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
   know; Linux lookup_user_key answers EINVAL for those (only
   keyctl_read_key turns every lookup error into ENOKEY).
-- **util: list link pointers are narrowed through `&Item` and `&Link`**
-  (C1). `List::lk` (`util/list.rs`) makes the stored link pointer from
-  `A::link(&*item)`, a `&Link`, and `Adapter::item` steps back from it
-  to the item; `PtrList::remove`, `remove_first`, `find_arc` and the
-  `OwnedList` steps make the pointer they hand to `P::from_raw` or
-  `Arc::increment_strong_count` from a `&Item`. Both reach memory
-  outside the reference they came from (the rest of the item; an
-  `Arc`'s counts), against `doc/UNSAFE.md` rule 7. Project the link
-  with a raw-pointer adapter function (`&raw const (*item).field`) and
-  take the item pointer from the one the list was given.
+- **util, sched: the other intrusive containers narrow their link
+  pointers** (C1). `util::list` projects an item's link from the item
+  pointer and hands the listed pointer back on unlink
+  (`doc/UNSAFE.md` rule 7); these still store a link pointer made
+  from a `&Link` (or `&HNode`, `&NullsLink`, `&RbNode`) and step back
+  from it to the item, or turn a `&Item` back into the owning pointer:
+  `util/rculist.rs` (`lk`; `Entry::get`'s
+  `Arc::increment_strong_count`), `util/rcuhlist.rs` (`np`;
+  `del_init` and `remove_first`'s `Arc::from_raw`),
+  `util/hlist_nulls.rs` (`link`; `del_rcu`'s `Arc::from_raw`;
+  `arc_ref`), `util/hlist_bl.rs` (`link`; `del`'s `P::from_raw`) and
+  `util/rbtree.rs` (`RbAdapter::node`). The run queue does the same
+  with tasks: `Rq::enqueue_at` (`task/sched/core.rs`) queues a pointer
+  made from `&Task`, while the reference the queue owns
+  (`attach_asleep`, `wake_up_new_task`: `Arc::into_raw`, the pointer
+  dropped) is taken back from `rq.curr` by `Arc::from_raw`. Give each
+  adapter the raw projection `util::list::Adapter::link_ptr` has, have
+  each unlink return the stored pointer, and queue the pointer the run
+  queue's reference came from.
 - **x86: `TIOCSSERIAL` moves ttyS0 to a port nobody claimed** (C1).
   `UartPort::change_port` (`tty/serial_core.rs`) stores the new base
   in the driver (`SerialTty::set_port`, `arch/x86_64/serial.rs`)

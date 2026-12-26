@@ -157,6 +157,14 @@ declared in `unsafe extern` blocks and only their addresses are used
   not the counts beside it. A callback that hands out such a handle
   takes `&Arc<T>` (`BusOps`, `ClassOps`, `NetDeviceOps`), which also
   shows that the value is in an `Arc`.
+- An intrusive list keeps the pointer it was given
+  (`util::list::List`): an item's link is projected from the item
+  pointer with no reference formed (`Adapter::link_ptr`, `&raw const
+  (*item).field`), so stepping back from a stored link
+  (`Adapter::item`) gives that pointer again, and an unlink hands it
+  back (`List::remove`). What becomes an owning pointer again
+  (`ListPtr::from_raw`, `Arc::increment_strong_count`) is the list's
+  pointer, never one made from the `&Item` that named the entry.
 
 ### 8. Device memory
 

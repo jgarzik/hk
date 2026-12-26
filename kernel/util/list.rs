@@ -168,10 +168,20 @@ impl Link {
 /// Maps a list's items to their [`Link`] and back
 ///
 /// # Safety
-/// `link` and `item` must be inverse: `item(link(x)) == x`.
+/// `link`, `link_ptr` and `item` name the same field:
+/// `item(link_ptr(x)) == x`, and `link_ptr` and `item` only offset the
+/// pointer they are given (no reference is formed), so each result
+/// reaches what its argument reached.
 pub unsafe trait Adapter {
     type Item;
     fn link(item: &Self::Item) -> &Link;
+    /// The link of the item at `item`: what a list stores, so the
+    /// pointer [`Adapter::item`] steps back to is the one it was given
+    /// (a `&Link` would reach the link only)
+    ///
+    /// # Safety
+    /// `item` points to a live `Item`.
+    unsafe fn link_ptr(item: *const Self::Item) -> *const Link;
     /// # Safety
     /// `link` is the link of a live `Item`.
     unsafe fn item(link: *const Link) -> *const Self::Item;
@@ -188,6 +198,11 @@ macro_rules! adapter {
             type Item = $t;
             fn link(item: &$t) -> &$crate::util::list::Link {
                 &item.$($field).+
+            }
+            unsafe fn link_ptr(item: *const $t) -> *const $crate::util::list::Link {
+                // SAFETY: the caller passes a live item; a place
+                // projection, no reference
+                unsafe { &raw const (*item).$($field).+ }
             }
             unsafe fn item(link: *const $crate::util::list::Link) -> *const $t {
                 // SAFETY: the caller passes a link inside a live item
@@ -236,9 +251,26 @@ impl<A: Adapter> List<A> {
         self.len == 0
     }
 
+    /// The link of `item`, reaching what `item` reaches
     fn lk(item: *const A::Item) -> *mut Link {
         // SAFETY: callers pass live items
-        core::ptr::from_ref::<Link>(A::link(unsafe { &*item })).cast_mut()
+        unsafe { A::link_ptr(item) }.cast_mut()
+    }
+
+    /// The list's own pointer to the link `l` of an entry: the one made
+    /// from the pointer the entry was listed with, whatever `l` was
+    /// made from (a `&Item` of a caller that names an entry)
+    ///
+    /// # Safety
+    /// `l` is the link of an entry of this list.
+    unsafe fn listed(&self, l: *mut Link) -> *mut Link {
+        // SAFETY: a live link of this list, and so is its predecessor
+        unsafe {
+            match (*l).prev.load(Relaxed).as_ref() {
+                Some(p) => p.next.load(Relaxed),
+                None => self.head,
+            }
+        }
     }
 
     /// Append `item` (Linux list_add_tail)
@@ -287,7 +319,9 @@ impl<A: Adapter> List<A> {
     /// # Safety
     /// `at` is on this list; `item` as for [`List::push_back`].
     pub unsafe fn insert_after(&mut self, at: *const A::Item, item: *const A::Item) {
-        let (a, l) = (Self::lk(at), Self::lk(item));
+        // SAFETY: `at` is on this list (the caller)
+        let a = unsafe { self.listed(Self::lk(at)) };
+        let l = Self::lk(item);
         // SAFETY: `a` is on this list, `l` is a free live link
         unsafe {
             let n = (*a).next.load(Relaxed);
@@ -302,12 +336,16 @@ impl<A: Adapter> List<A> {
         self.len += 1;
     }
 
-    /// Unlink `item` (Linux list_del)
+    /// Unlink `item` (Linux list_del); returns the pointer it was
+    /// listed with, which is the one to turn back into an owning
+    /// pointer (`item` may come from a `&Item`, which reaches the item
+    /// and not, say, an `Arc`'s counts)
     ///
     /// # Safety
     /// `item` is on this list.
-    pub unsafe fn remove(&mut self, item: *const A::Item) {
-        let l = Self::lk(item);
+    pub unsafe fn remove(&mut self, item: *const A::Item) -> *const A::Item {
+        // SAFETY: on this list (the caller)
+        let l = unsafe { self.listed(Self::lk(item)) };
         // SAFETY: `l` and its neighbours are links of this list
         unsafe {
             let next = (*l).next.load(Relaxed);
@@ -326,6 +364,8 @@ impl<A: Adapter> List<A> {
             (*l).prev.store(UNLINKED, Relaxed);
         }
         self.len -= 1;
+        // SAFETY: the link of the entry just unlinked, still live
+        unsafe { A::item(l) }
     }
 
     /// Move every item of `other` to the end of this list, in order,
@@ -392,8 +432,7 @@ impl<A: Adapter> List<A> {
         // SAFETY: a non-null tail is an entry's link
         let item = (!self.tail.is_null()).then(|| unsafe { A::item(self.tail) })?;
         // SAFETY: it is on this list
-        unsafe { self.remove(item) };
-        Some(item)
+        Some(unsafe { self.remove(item) })
     }
 
     /// Remove and return the first item (Linux list_first_entry +
@@ -401,8 +440,7 @@ impl<A: Adapter> List<A> {
     pub fn pop_front(&mut self) -> Option<*const A::Item> {
         let item = self.front()?;
         // SAFETY: it is on this list
-        unsafe { self.remove(item) };
-        Some(item)
+        Some(unsafe { self.remove(item) })
     }
 
     /// The items, front to back (Linux list_for_each_entry; the list
@@ -474,8 +512,7 @@ impl<A: Adapter> CursorMut<'_, A> {
         // SAFETY: `cur` is a live link on `self.list`.
         self.cur = unsafe { (*self.cur).next.load(Relaxed) };
         // SAFETY: `item` is currently on `self.list`.
-        unsafe { self.list.remove(item) };
-        Some(item)
+        Some(unsafe { self.list.remove(item) })
     }
 
     /// Reset the cursor back to the front of the list.
@@ -660,12 +697,9 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> PtrList<A, P> {
     /// # Safety
     /// `item` is on this list.
     pub unsafe fn remove(&mut self, item: &A::Item) -> P {
-        let p = core::ptr::from_ref::<A::Item>(item);
-        // SAFETY: on this list, which owns it from into_raw
-        unsafe {
-            self.list.remove(p);
-            P::from_raw(p)
-        }
+        // SAFETY: on this list (the caller); what comes back is the
+        // pointer it was listed with, from into_raw
+        unsafe { P::from_raw(self.list.remove(core::ptr::from_ref(item))) }
     }
 
     /// Remove and return the first entry
@@ -714,11 +748,9 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> PtrList<A, P> {
     /// Unlink and return the first entry `f` picks
     pub fn remove_first(&mut self, f: impl Fn(&A::Item) -> bool) -> Option<P> {
         let p = core::ptr::from_ref(self.list.iter().find(|i| f(i))?);
-        // SAFETY: found on this list, which owns it from into_raw
-        unsafe {
-            self.list.remove(p);
-            Some(P::from_raw(p))
-        }
+        // SAFETY: found on this list, which hands back the pointer it
+        // owns from into_raw
+        Some(unsafe { P::from_raw(self.list.remove(p)) })
     }
 
     /// Unlink every entry `f` picks, in one walk, handing each to `sink`
@@ -731,11 +763,9 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> PtrList<A, P> {
             cur = unsafe { self.list.next(p) };
             // SAFETY: a live entry of this list
             if f(unsafe { &*p }) {
-                // SAFETY: on this list, which owns it from into_raw
-                unsafe {
-                    self.list.remove(p);
-                    sink(P::from_raw(p));
-                }
+                // SAFETY: on this list, which hands back the pointer it
+                // owns from into_raw
+                sink(unsafe { P::from_raw(self.list.remove(p)) });
             }
         }
     }
@@ -755,7 +785,7 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> PtrList<A, P> {
                 // one into_raw pointer per entry (type invariant), so
                 // the pointer moves with it
                 unsafe {
-                    self.list.remove(p);
+                    let p = self.list.remove(p);
                     to.list.push_back(p);
                 }
             }

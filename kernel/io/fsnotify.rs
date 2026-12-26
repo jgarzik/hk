@@ -32,6 +32,12 @@ unsafe impl<E> Adapter for EvAdapter<E> {
     fn link(item: &EvNode<E>) -> &Link {
         &item.link
     }
+    unsafe fn link_ptr(item: *const EvNode<E>) -> *const Link {
+        // SAFETY: the caller passes a live item; a place projection,
+        // no reference
+        unsafe { &raw const (*item).link }
+    }
+
     unsafe fn item(link: *const Link) -> *const EvNode<E> {
         // SAFETY: the caller passes the link of a live node
         unsafe {

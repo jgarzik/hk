@@ -214,6 +214,33 @@ fn find_arc_after_continues_a_walk() {
     assert!(l.find_arc(|n| n.v > 3).is_none());
 }
 
+/// An adapter's raw projection names the field `link` does and steps
+/// back to the item, and an unlink hands back the pointer the entry
+/// was listed with (the one an owning pointer is made from again)
+#[test]
+fn list_hands_back_the_listed_pointer() {
+    let a = node(1);
+    let p = Arc::as_ptr(&a);
+    // SAFETY: `p` points to the live node `a` holds
+    let l = unsafe { NodeA::link_ptr(p) };
+    assert!(core::ptr::eq(l, NodeA::link(&a)));
+    // SAFETY: the link of the live node
+    assert!(core::ptr::eq(unsafe { NodeA::item(l) }, p));
+    let mut list: List<NodeA> = List::new();
+    let b = node(2);
+    // SAFETY: live while listed (held here), unlinked below
+    unsafe {
+        list.push_back(p);
+        list.push_back(Arc::as_ptr(&b));
+        assert!(core::ptr::eq(
+            list.remove(core::ptr::from_ref(&*b)),
+            Arc::as_ptr(&b)
+        ));
+        assert!(core::ptr::eq(list.remove(core::ptr::from_ref(&*a)), p));
+    }
+    assert!(list.is_empty());
+}
+
 #[test]
 fn raw_list_stack_items() {
     let x = Node {

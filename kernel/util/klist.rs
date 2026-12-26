@@ -122,15 +122,11 @@ impl<A: KlistAdapter> Klist<A> {
         if n.refs.load(Relaxed) != 0 || !n.dead.load(Relaxed) {
             return None;
         }
-        let p = core::ptr::from_ref(item);
         n.owner.store(core::ptr::null_mut(), Relaxed);
         // SAFETY: on this list (owner checked by the caller or set by
-        // add_tail for an item an iterator holds); its reference came
-        // from into_raw
-        unsafe {
-            l.remove(p);
-            Some(Arc::from_raw(p))
-        }
+        // add_tail for an item an iterator holds); the list hands back
+        // the pointer it was given, from into_raw
+        Some(unsafe { Arc::from_raw(l.remove(core::ptr::from_ref(item))) })
     }
 
     /// Remove `item` (Linux klist_del): no iterator reaches it again; the
@@ -162,20 +158,28 @@ impl<A: KlistAdapter> Klist<A> {
     /// after
     pub fn find(&self, mut f: impl FnMut(&A::Item) -> bool) -> Option<Arc<A::Item>> {
         let l = self.list.lock();
-        let it = l
-            .iter()
-            .find(|it| !A::knode(it).dead.load(Relaxed) && f(it))?;
-        // SAFETY: a live entry of the list, which holds a reference
-        Some(unsafe { arc_ref(it) })
+        let mut cur = l.front();
+        while let Some(p) = cur {
+            // SAFETY: every pointer from front/next is a live entry
+            let it = unsafe { &*p };
+            if !A::knode(it).dead.load(Relaxed) && f(it) {
+                // SAFETY: an entry of the list, which holds a reference
+                return Some(unsafe { arc_ref(p) });
+            }
+            // SAFETY: an entry of this list
+            cur = unsafe { l.next(p) };
+        }
+        None
     }
 }
 
 /// A new reference to an entry the list holds
 ///
 /// # Safety
-/// `it` is on a `Klist` (holding its `into_raw` reference) under its lock.
-unsafe fn arc_ref<T>(it: &T) -> Arc<T> {
-    let p = core::ptr::from_ref(it);
+/// `p` is the list's pointer to an entry of a `Klist` (its `into_raw`
+/// reference, as `List::front` and `List::next` hand it out) under its
+/// lock.
+unsafe fn arc_ref<T>(p: *const T) -> Arc<T> {
     // SAFETY: the list's reference keeps the Arc alive
     unsafe {
         Arc::increment_strong_count(p);
@@ -224,8 +228,8 @@ impl<A: KlistAdapter> KlistIter<'_, A> {
             // SAFETY: a live entry under the lock
             let it = unsafe { &*p };
             A::knode(it).refs.fetch_add(1, Relaxed);
-            // SAFETY: as above
-            unsafe { arc_ref(it) }
+            // SAFETY: as above, and `p` is the list's pointer
+            unsafe { arc_ref(p) }
         });
         let gone = self.cur.as_ref().and_then(|c| {
             A::knode(c).refs.fetch_sub(1, Relaxed);

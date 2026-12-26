@@ -452,9 +452,13 @@ impl<A: Adapter> ClassQueues<A> {
         // SAFETY: see above
         unsafe {
             match class {
-                Class::Stop => self.stop.remove(item),
+                Class::Stop => {
+                    self.stop.remove(item);
+                }
                 Class::Rt => self.rt.remove(item, rt_prio),
-                Class::Fair => self.fair.remove(item),
+                Class::Fair => {
+                    self.fair.remove(item);
+                }
                 Class::Idle => {}
             }
         }
