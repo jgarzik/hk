@@ -5,6 +5,7 @@
 //! trailing newline), the others parse a prefix and return the rest.
 
 use super::error::KernelError;
+use super::string::skip_spaces;
 
 /// Linux _parse_integer_fixup_radix: base 0 resolved, a `0x` before
 /// base 16 skipped
@@ -98,6 +99,35 @@ pub fn kstrtoll(s: &[u8], base: u32) -> Result<i64, KernelError> {
     }
 }
 
+/// Linux kstrtoint: `kstrtoll` within i32
+pub fn kstrtoint(s: &[u8], base: u32) -> Result<i32, KernelError> {
+    i32::try_from(kstrtoll(s, base)?).map_err(|_| KernelError::Range)
+}
+
+/// Linux kstrtobool: by the first byte, y/Y/t/T/e/E/1 true and
+/// n/N/f/F/d/D/0 false; "on" and "off" by the second; else EINVAL.
+/// What follows is not looked at
+pub fn kstrtobool(s: &[u8]) -> Result<bool, KernelError> {
+    match s {
+        [b'y' | b'Y' | b't' | b'T' | b'e' | b'E' | b'1', ..] => Ok(true),
+        [b'n' | b'N' | b'f' | b'F' | b'd' | b'D' | b'0', ..] => Ok(false),
+        [b'o' | b'O', b'n' | b'N', ..] => Ok(true),
+        [b'o' | b'O', b'f' | b'F', ..] => Ok(false),
+        _ => Err(KernelError::InvalidArgument),
+    }
+}
+
+/// One unsigned conversion of Linux vsscanf ("%u", "%llu": base 10;
+/// "%x": base 16, which takes a `0x`): spaces skipped, then the digits
+/// there are, wrapping past u64 (the caller narrows as the C type
+/// would); the value and the rest. None if no digit comes first: no
+/// sign is taken
+pub fn sscanf_uint(s: &[u8], base: u32) -> Option<(u64, &[u8])> {
+    let s = skip_spaces(s);
+    let first = *s.first()? as char;
+    first.is_digit(base).then(|| simple_strtoull(s, base))
+}
+
 /// Linux memparse (lib/cmdline.c): a base-0 `simple_strtoull` number
 /// and an optional K, M, G, T, P or E suffix (either case), shifted
 /// with no overflow check, as Linux; the value and the rest
@@ -186,6 +216,61 @@ mod tests {
             kstrtoull(b"18446744073709551617", 0),
             Err(KernelError::Range)
         );
+    }
+
+    /// kstrtoint: kstrtoll within 32 bits
+    #[test]
+    fn ints() {
+        assert_eq!(kstrtoint(b"-0x10\n", 0), Ok(-16));
+        assert_eq!(kstrtoint(b"010", 0), Ok(8));
+        assert_eq!(kstrtoint(b"+2147483647", 0), Ok(i32::MAX));
+        assert_eq!(kstrtoint(b"-2147483648", 0), Ok(i32::MIN));
+        assert_eq!(kstrtoint(b"2147483648", 0), Err(KernelError::Range));
+        assert_eq!(kstrtoint(b"-2147483649", 0), Err(KernelError::Range));
+        assert_eq!(kstrtoint(b" 1", 0), Err(KernelError::InvalidArgument));
+    }
+
+    #[test]
+    fn bools() {
+        for (s, v) in [
+            (&b"Y\n"[..], Ok(true)),
+            (b"1", Ok(true)),
+            (b"on", Ok(true)),
+            (b"enable", Ok(true)),
+            (b"True", Ok(true)),
+            (b"N", Ok(false)),
+            (b"0\n", Ok(false)),
+            (b"off", Ok(false)),
+            (b"D", Ok(false)),
+            (b"false", Ok(false)),
+            (b"o", Err(KernelError::InvalidArgument)),
+            (b"ox", Err(KernelError::InvalidArgument)),
+            (b"x", Err(KernelError::InvalidArgument)),
+            (b" 1", Err(KernelError::InvalidArgument)),
+            (b"", Err(KernelError::InvalidArgument)),
+        ] {
+            assert_eq!(kstrtobool(s), v, "{s:?}");
+        }
+    }
+
+    /// A vsscanf number: spaces before it, what follows left, no sign,
+    /// a digit required
+    #[test]
+    fn scanned() {
+        assert_eq!(sscanf_uint(b" \t42 7", 10), Some((42, &b" 7"[..])));
+        assert_eq!(sscanf_uint(b"42abc", 10), Some((42, &b"abc"[..])));
+        assert_eq!(sscanf_uint(b"0x10", 10), Some((0, &b"x10"[..])));
+        assert_eq!(sscanf_uint(b"0x1fz", 16), Some((31, &b"z"[..])));
+        assert_eq!(sscanf_uint(b"ff", 16), Some((255, &b""[..])));
+        assert_eq!(sscanf_uint(b"0xz", 16), Some((0, &b"z"[..])));
+        assert_eq!(
+            sscanf_uint(b"18446744073709551617", 10),
+            Some((1, &b""[..]))
+        );
+        for s in [&b""[..], b"  ", b"+1", b"-1", b"x", b"max"] {
+            assert_eq!(sscanf_uint(s, 10), None, "{s:?}");
+        }
+        assert_eq!(sscanf_uint(b"g", 16), None);
     }
 
     /// simple_strtoull: a prefix, the rest returned, wrapping past u64;

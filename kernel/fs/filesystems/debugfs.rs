@@ -92,24 +92,10 @@ impl DebugFops for DebugBool {
         let mut buf = [0u8; 3];
         let n = len.min(buf.len());
         from.copy_from_full(&mut buf[..n])?;
-        if let Some(v) = kstrtobool(&buf[..n]) {
+        if let Ok(v) = crate::util::kstrtox::kstrtobool(&buf[..n]) {
             self.0.store(v, Ordering::Relaxed);
         }
         Ok(len)
-    }
-}
-
-/// Linux kstrtobool: y/Y/t/T/1 true, n/N/f/F/0 false, "on" / "off"
-pub fn kstrtobool(s: &[u8]) -> Option<bool> {
-    match s.first()? {
-        b'y' | b'Y' | b't' | b'T' | b'1' => Some(true),
-        b'n' | b'N' | b'f' | b'F' | b'0' => Some(false),
-        b'o' | b'O' => match s.get(1)? {
-            b'n' | b'N' => Some(true),
-            b'f' | b'F' => Some(false),
-            _ => None,
-        },
-        _ => None,
     }
 }
 
@@ -309,23 +295,6 @@ pub fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn kstrtobool_forms() {
-        for (s, v) in [
-            (&b"Y\n"[..], Some(true)),
-            (b"1", Some(true)),
-            (b"on", Some(true)),
-            (b"N", Some(false)),
-            (b"0\n", Some(false)),
-            (b"off", Some(false)),
-            (b"o", None),
-            (b"x", None),
-            (b"", None),
-        ] {
-            assert_eq!(kstrtobool(s), v);
-        }
-    }
 
     #[test]
     fn options() {

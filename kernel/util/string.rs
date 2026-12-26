@@ -43,6 +43,26 @@ pub fn strscpy_pad(dst: &mut [u8], src: &[u8]) -> Option<usize> {
     (n == src.len()).then_some(n)
 }
 
+/// Linux isspace (lib/ctype.c): tab to carriage return, space, and
+/// Latin-1's no-break space
+pub fn isspace(c: u8) -> bool {
+    matches!(c, b'\t'..=b'\r' | b' ' | 0xa0)
+}
+
+/// Linux skip_spaces: `s` past its leading white space
+pub fn skip_spaces(s: &[u8]) -> &[u8] {
+    let n = s.iter().position(|&c| !isspace(c)).unwrap_or(s.len());
+    &s[n..]
+}
+
+/// Linux strim (strstrip): `s` without leading and trailing white
+/// space
+pub fn strim(s: &[u8]) -> &[u8] {
+    let s = skip_spaces(s);
+    let n = s.iter().rposition(|&c| !isspace(c)).map_or(0, |i| i + 1);
+    &s[..n]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +116,16 @@ mod tests {
         assert_eq!(d, [0]);
         assert_eq!(strscpy_pad(&mut [], b"x"), None);
         assert_eq!(strscpy_pad(&mut [], b""), None);
+    }
+
+    #[test]
+    fn spaces() {
+        assert!(isspace(b'\x0b') && isspace(0xa0) && !isspace(0) && !isspace(b'a'));
+        assert_eq!(skip_spaces(b" \t\na b "), b"a b ");
+        assert_eq!(skip_spaces(b"  "), b"");
+        assert_eq!(strim(b" \t\na b \r\n"), b"a b");
+        assert_eq!(strim(b"ab"), b"ab");
+        assert_eq!(strim(b" \n"), b"");
+        assert_eq!(strim(b""), b"");
     }
 }
