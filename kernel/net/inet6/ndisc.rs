@@ -665,19 +665,26 @@ fn recv_ra(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
             .cnf
             .set(ci::HOPLIMIT, i32::from(cur_hop_limit));
     }
+    // A source link-layer address option of another length than the
+    // device's addresses ends the work after the default router: no
+    // neighbour, prefix or MTU is taken from the message (Linux
+    // ndisc_router_discovery: ndisc_opt_addr_data, "goto out")
+    let lladdr = opts.sllao.map(LlOpt::addr);
+    let cut = lladdr == Some(None);
     if let Some(mtu) = opts.mtu
+        && !cut
         && dev.in6_dev().cnf.get(ci::ACCEPT_RA_MTU) != 0
         && mtu >= IPV6_MIN_MTU
         && mtu <= dev.mtu()
     {
         dev.in6_dev().cnf.set(ci::MTU6, mtu as i32);
     }
-    if let Some(ll) = opts.sllao
+    if let Some(Some(mac)) = lladdr
         && let Ok(n) = nd_tbl().create(dev, &neigh::key6(saddr), false)
     {
         let _ = nd_tbl().update(
             &n,
-            Some(ll.mac),
+            Some(mac),
             nud::STALE,
             upd::WEAK_OVERRIDE | upd::OVERRIDE | upd::OVERRIDE_ISROUTER | upd::ISROUTER,
             0,
@@ -689,7 +696,7 @@ fn recv_ra(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
     let ra = Ra {
         router: saddr,
         rt_lifetime,
-        prefixes: opts.prefixes,
+        prefixes: if cut { Vec::new() } else { opts.prefixes },
     };
     let idev = dev.in6_dev();
     let Some(work) = idev.ra_work.get() else {
@@ -908,12 +915,15 @@ fn recv_redirect(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
     let Some(opts) = parse_nd_opts(&raw[40..]) else {
         return;
     };
-    if let Some(ll) = opts.tllao
-        && let Ok(n) = nd_tbl().create(dev, &neigh::key6(target), false)
-    {
+    // Linux rt6_do_redirect: a target link-layer address option of
+    // another length than the device's addresses drops the message
+    let Some(Some(mac)) = opts.tllao.map(LlOpt::addr) else {
+        return;
+    };
+    if let Ok(n) = nd_tbl().create(dev, &neigh::key6(target), false) {
         let _ = nd_tbl().update(
             &n,
-            Some(ll.mac),
+            Some(mac),
             nud::STALE,
             upd::WEAK_OVERRIDE | upd::OVERRIDE,
             0,

@@ -307,12 +307,6 @@ ICMPv6 (`net/inet6/icmpv6.rs`):
   ip6_redirect in icmpv6_err).
 
 Neighbour discovery (`net/inet6/ndisc.rs`):
-- A neighbour advertisement, a router advertisement and a redirect
-  take a link-layer address option of any length (`LlOpt.mac` in
-  `recv_na`, `recv_ra`, `recv_redirect`). Linux ndisc_opt_addr_data
-  takes one of the device's address length only: ndisc_recv_na and
-  rt6_do_redirect drop the message, ndisc_router_discovery stops there,
-  before the prefixes and the MTU.
 - A solicitation for duplicate address detection carries no nonce
   (`ndisc_send_ns`), and `recv_ns` reads none: one of our own that a
   device loops back fails the address. Linux sends one (RFC 7527) and
