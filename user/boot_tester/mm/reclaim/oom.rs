@@ -30,6 +30,10 @@
 //!   1000: pipe pages are in nobody's badness), dies by SIGKILL; pipe
 //!   pages stop at the low watermark, nothing panics, and it all comes
 //!   back
+//! - OOM_NSINIT_KILL (hk only): the hog is the init of a new PID
+//!   namespace; it is killed like any other process (Linux exempts
+//!   only the global init, oom_unkillable_task, and the kernel's
+//!   SIGKILL is forced on a namespace's init)
 //! - OOM_MLOCK_KILL (hk only): mlock of more memory than there is does
 //!   not return: the process is killed, and the memory comes back
 //! - OOM_REAP_STUCK (hk only): the victim cannot die, because it
@@ -71,6 +75,7 @@ pub fn run_tests() {
     verdict_detail(b"OOM_RLIMIT_AS_SHM_REMAP", r == 0, r);
     rlimit_memlock();
     fault_kill(b"OOM_FAULT_KILL", hog);
+    ns_init_kill();
     fault_kill(b"OOM_SHARED_KILL", hog_shared);
     fault_kill(b"OOM_SPARSE_KILL", hog_sparse);
     fault_kill(b"OOM_PIPE_KILL", pipe_hog);
@@ -416,6 +421,47 @@ fn rlimit_as() {
 /// fault that finds no memory must kill it
 fn hog() -> u64 {
     touch_all(MAP_PRIVATE)
+}
+
+/// Child: run `hog` as the init of a new PID namespace and report
+/// how it ended: 100 + the signal that killed it, else its exit
+/// status. This process is out of the OOM killer's reach
+/// (oom_score_adj -1000, which the hog raises to 0 for itself), so the
+/// hog is the one process to kill.
+fn ns_init_hog() -> u64 {
+    if !set_oom_adj(b"-1000") {
+        return 7;
+    }
+    let flags = hk_syscall::CLONE_NEWPID | u64::from(hk_syscall::SIGCHLD);
+    let pid = hk_syscall::sys_clone(flags, None, None);
+    if pid == 0 {
+        if !set_oom_adj(b"0") {
+            sys_exit(8);
+        }
+        sys_exit(hog());
+    }
+    let mut st = 0i32;
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
+        return 3;
+    }
+    if st & 0x7f != 0 {
+        return 100 + (st & 0x7f) as u64;
+    }
+    ((st >> 8) & 0xff) as u64
+}
+
+fn ns_init_kill() {
+    let name = b"OOM_NSINIT_KILL";
+    if host_mode() {
+        skip(name, b"Linux OOM killer victim choice depends on the host");
+        return;
+    }
+    if !exhaust_ok(name) {
+        return;
+    }
+    settle();
+    let r = in_child(ns_init_hog);
+    verdict_detail(name, r == 100 + i64::from(SIGKILL), r);
 }
 
 /// Child: the same with shared anonymous memory

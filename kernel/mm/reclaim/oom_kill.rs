@@ -138,14 +138,14 @@ fn system_totalpages() -> u64 {
 /// Nothing is allocated, and no `MmRef` is taken: dropping one here
 /// (under `OOM_LOCK`, and under the caller's `mmap_lock` in a memcg
 /// OOM) would run `exit_mmap` if the task exited meanwhile, an AB-BA
-/// deadlock. `mm.users() != 0` is read instead. `f` runs under spin
-/// locks.
+/// deadlock. `mm.users() != 0` is read instead. `f` is given the
+/// thread too, and runs under spin locks.
 #[cfg(not(test))]
-fn with_task_mm<R>(t: &Task, f: impl Fn(&Arc<Mm>) -> R) -> Option<R> {
+fn with_task_mm<R>(t: &Task, f: impl Fn(&Task, &Arc<Mm>) -> R) -> Option<R> {
     let own = |x: &Task| {
         let g = x.task_lock();
         let mm = g.mm()?.arc();
-        (mm.users() != 0).then(|| f(mm))
+        (mm.users() != 0).then(|| f(x, mm))
     };
     if let Some(r) = own(t) {
         return Some(r);
@@ -157,23 +157,60 @@ fn with_task_mm<R>(t: &Task, f: impl Fn(&Arc<Mm>) -> R) -> Option<R> {
         .find_map(|v| own(v.task))
 }
 
+/// `t` is a thread of the first process, the init of the initial PID
+/// namespace (Linux `is_global_init`)
+#[cfg(not(test))]
+fn is_global_init(t: &Task) -> bool {
+    t.pid == 1
+}
+
+/// The OOM killer never kills `t` (Linux `oom_unkillable_task`): the
+/// global init or a kernel thread. The init of another PID namespace is
+/// a process like any other here: SIGKILL from the kernel reaches it
+/// (`signal::send`, Linux `sig_task_ignored`: forced).
+#[cfg(not(test))]
+fn oom_unkillable_task(t: &Task) -> bool {
+    is_global_init(t) || t.has_flag(crate::task::pf::KTHREAD)
+}
+
+/// The process of `t` is the child of a vfork that still runs on its
+/// parent's address space `mm` (Linux `in_vfork`: "CLONE_VFORK does not
+/// imply CLONE_VM", so the parent's is compared). `mm` is an identity,
+/// never dereferenced; the answer is racy, as on Linux.
+#[cfg(not(test))]
+fn in_vfork(t: &Task, mm: *const Mm) -> bool {
+    let rcu = crate::sync::rcu::read_lock();
+    t.parent(&rcu).is_some_and(|p| {
+        let g = p.task_lock();
+        g.mm().is_some_and(|m| Arc::as_ptr(m.arc()) == mm)
+    })
+}
+
 /// Task `t`'s process's points (Linux `oom_badness`), found through any
-/// of its threads; None if it is unkillable or has no live address
-/// space
+/// of its threads; None if it is not to be killed (the global init, a
+/// kernel thread, `oom_score_adj` -1000, an address space already
+/// reaped, the child of a vfork) or has no live address space
 #[cfg(not(test))]
 pub fn oom_badness(t: &Task, totalpages: u64) -> Option<i64> {
-    if t.pid <= 1 || t.has_flag(crate::task::pf::KTHREAD) {
+    if oom_unkillable_task(t) {
         return None;
     }
-    let sig = t.cpu_group()?;
-    if sig.unkillable() {
-        return None;
-    }
-    let adj = sig.oom_score_adj();
+    let adj = t.cpu_group()?.oom_score_adj();
     if adj <= OOM_SCORE_ADJ_MIN {
         return None;
     }
-    let points = with_task_mm(t, |mm| (!mm.oom_skip()).then(|| mm.oom_points()))??;
+    // Under the alloc_lock of the thread that names the address space;
+    // its parent's is taken after that one is dropped
+    let (points, vfork, mm) = with_task_mm(t, |x, mm| {
+        let vfork = !x
+            .vfork_done
+            .load(core::sync::atomic::Ordering::Acquire)
+            .is_null();
+        (!mm.oom_skip()).then(|| (mm.oom_points(), vfork, Arc::as_ptr(mm)))
+    })??;
+    if vfork && in_vfork(t, mm) {
+        return None;
+    }
     compute_badness(points, adj, totalpages)
 }
 
@@ -295,7 +332,7 @@ fn task_exiting(t: &Task) -> bool {
 /// leader has exited is known by its other threads
 #[cfg(not(test))]
 fn process_shares_mm(p: &Task, mm: &Arc<Mm>) -> bool {
-    with_task_mm(p, |m| Arc::ptr_eq(m, mm)).unwrap_or(false)
+    with_task_mm(p, |_, m| Arc::ptr_eq(m, mm)).unwrap_or(false)
 }
 
 /// Thread `t` is about to free its address space without help (Linux
@@ -522,7 +559,7 @@ fn oom_kill_process(victim: &Task, scope: &OomScope) -> bool {
         OomScope::Memcg { .. } => "Memory cgroup out of memory",
     };
     // A count reference (Linux mmgrab under find_lock_task_mm)
-    let Some(mm) = with_task_mm(victim, Arc::clone) else {
+    let Some(mm) = with_task_mm(victim, |_, m| m.clone()) else {
         crate::printkln!(
             "{}: OOM victim {} is already exiting. Skip killing the task",
             prefix,
@@ -573,8 +610,9 @@ fn oom_kill_process(victim: &Task, scope: &OomScope) -> bool {
 /// CLONE_VM; Linux `__oom_kill_process`: "Kill all user processes
 /// sharing victim->mm in other thread groups, if any"), so that the
 /// memory really goes and the reaper may take it. False if one of them
-/// cannot be killed (init, or a group that ignores SIGKILL): the
-/// address space is then not reaped. One at a time, the signal sent
+/// is the global init, which is not killed: the address space is then
+/// not reaped. A PID namespace's init is killed like any other process.
+/// One at a time, the signal sent
 /// outside the RCU walk that finds it; a fatal signal starts the
 /// group's exit when it is sent, so the walk does not find it again.
 #[cfg(not(test))]
@@ -591,7 +629,7 @@ fn kill_sharers(victim: &Task, mm: &Arc<Mm>) -> bool {
                 if !process_shares_mm(p, mm) || task_exiting(p) {
                     continue;
                 }
-                if p.pid <= 1 || p.cpu_group().is_none_or(|s| s.unkillable()) {
+                if is_global_init(p) {
                     can_reap = false;
                     continue;
                 }

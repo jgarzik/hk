@@ -2674,12 +2674,18 @@ pub struct Zone {
   borrowed from the list, and only the one chosen gets a reference, at
   the end. Each candidate's address space is read under the
   `alloc_lock` of the thread that names it (`with_task_mm`, Linux
-  find_lock_task_mm), its siblings found under `TASKLIST.read()`.
+  find_lock_task_mm), its siblings found under `TASKLIST.read()`. A
+  thread with `Task.vfork_done` set is then compared with its parent's
+  address space, read under the parent's `alloc_lock` once its own is
+  dropped (`in_vfork`, Linux in_vfork: the child of a vfork is no
+  candidate); the global init and kernel threads are none either
+  (`oom_unkillable_task`), a PID namespace's init is one.
   Order: the caller's sleeping locks (`mmap_lock` in a memcg charge,
   any in the page allocator) -> `OOM_LOCK` -> RCU read section {
   `Task.cgroup` (leaf) |
   `SignalStruct.oom_mm` (leaf) |
-  `alloc_lock` | `TASKLIST.read()` -> `alloc_lock` }, each dropped
+  `alloc_lock` | `TASKLIST.read()` -> `alloc_lock` |
+  the parent's `alloc_lock` }, each dropped
   before the next -> `alloc_lock` of the chosen task, then an RCU walk
   asking of each process whether it shares the address space
   (`process_shares_mm`: `alloc_lock`, `TASKLIST.read()` ->

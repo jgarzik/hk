@@ -192,8 +192,10 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   less) or a memcg charge at its limit runs the OOM killer and tries
   again: `mm/reclaim/oom_kill.rs`
   (`out_of_memory`) scores candidates by `oom_badness` (`oom_score_adj`
-  + RSS/swap/pgtables, skipping PID 1, kthreads, and `-1000`) and kills
-  the highest-scoring victim with SIGKILL, logged as
+  + RSS/swap/pgtables, skipping the global init, kthreads, `-1000` and
+  the child of a vfork; the init of another PID namespace is a
+  candidate like any other process, Linux oom_unkillable_task) and
+  kills the highest-scoring victim with SIGKILL, logged as
   `Out of memory: Killed process <pid> (<comm>)`; a caller or a chosen
   task that is already exiting is only marked the victim. Every thread
   of the victim allocates from half of the minimum reserve (Linux
@@ -211,12 +213,13 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   all of them but the `try_*` and `kmem` forms
   (`util::kalloc::may_fail`); its contiguous attempt for a block
   that vmalloc can serve too is `Gfp::NORETRY` instead (Linux
-  kvmalloc), and the single pages vmalloc then takes are NOFAIL. A page read back from
-  swap keeps its slot as a clean copy, unless swap is over half full
-  (Linux `vm_swap_full`). A page fault that still comes back without
-  memory is taken again (Linux pagefault_out_of_memory). `mlock` that
-  cannot fault its range in fails with `EAGAIN`. A kernel uaccess that finds no memory fails with
-  `EFAULT` (Linux `kernelmode_fixup_or_oops`). Past `RLIMIT_AS`,
+  kvmalloc), and the single pages vmalloc then takes are NOFAIL. A
+  page read back from swap keeps its slot as a clean copy, unless swap
+  is over half full (Linux `vm_swap_full`). A page fault that still
+  comes back without memory is taken again (Linux
+  pagefault_out_of_memory). `mlock` that cannot fault its range in
+  fails with `EAGAIN`. A kernel uaccess that finds no memory fails
+  with `EFAULT` (Linux `kernelmode_fixup_or_oops`). Past `RLIMIT_AS`,
   `mmap`/`mremap` fail with `ENOMEM` and `brk` keeps the break.
 - `access_ok` accepts a range only if it ends at or below `TASK_SIZE`;
   SMAP (x86) and PAN (arm64) catch stray kernel accesses to user memory.
