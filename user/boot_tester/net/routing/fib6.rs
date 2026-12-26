@@ -99,6 +99,15 @@ pub fn settle(nl: &mut Nl, want: i64, f: &dyn Fn(&mut Nl) -> i64) -> i64 {
     got
 }
 
+/// Wait for the local route of `addr`, which Linux adds from the
+/// address's duplicate detection work: until then nothing sent to the
+/// address arrives
+pub fn local_route(nl: &mut Nl, addr: [u8; 16]) -> bool {
+    settle(nl, 1, &|nl| {
+        count6(nl, &|r| r.dst == addr && r.dst_len == 128)
+    }) == 1
+}
+
 /// The two devices, up, each with its link-local address's route
 fn devices(t: &mut T, nl: &mut Nl) -> Option<(u32, u32)> {
     t.eq(b"veth", create_veth_req(nl, b"fa0\0", b"fa1\0", None), 0);

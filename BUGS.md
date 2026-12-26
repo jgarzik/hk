@@ -202,6 +202,9 @@ TCP (`net/tcp/mod.rs`):
 Routing:
 - A table's routes are listed longest prefix first (`FibTable.entries`),
   in dumps and /proc/net/route; Linux lists them by address.
+- A neighbour advertisement that clears the Router flag leaves the
+  routes through that neighbour (`recv_na`, `net/inet6/ndisc.rs`). Linux
+  ndisc_recv_na removes them (rt6_clean_tohost).
 - IPv6 routes of one prefix and metric that have gateways are separate
   routes (`Fib6Table::insert`, `net/inet6/fib.rs`): a dump shows each,
   and a lookup takes the first. Linux fib6_add_rt2node links them as
@@ -1426,15 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: `recv_na` differs from ndisc_recv_na** (C1). `recv_na`
-  (`net/inet6/ndisc.rs`) updates without `upd::WEAK_OVERRIDE`, so an
-  advertisement with Override clear and another link-layer address
-  leaves a REACHABLE entry as it is (RFC 4861 7.2.5: STALE). It creates
-  an entry for an untracked advertisement whenever accept_untracked_na
-  is set and a target option is present, REACHABLE if solicited; Linux
-  requires forwarding, for mode 2 a sender in a configured prefix, and
-  forces STALE. An advertisement for a non-tentative address of ours
-  still updates the cache; Linux returns. Follow ndisc_recv_na in each.
 - **net: ndisc picks its source addresses differently** (C1). With no
   usable source `ndisc_solicit` (`net/inet6/ndisc.rs`) sends the
   solicitation from `::`, which its target takes for a DAD probe and

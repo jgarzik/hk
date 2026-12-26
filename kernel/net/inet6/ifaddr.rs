@@ -372,6 +372,14 @@ impl Inet6Dev {
         }
     }
 
+    /// Is `addr` in the prefix of an address of this device (Linux
+    /// ipv6_chk_prefix)?
+    pub fn chk_prefix(&self, addr: Ipv6Addr) -> bool {
+        let g = crate::sync::rcu::read_lock();
+        self.addrs_rcu(&g)
+            .any(|ifa| addr.prefix(ifa.prefixlen) == ifa.addr.prefix(ifa.prefixlen))
+    }
+
     /// Find an address matching `addr` on this device.
     pub fn find_addr(&self, addr: Ipv6Addr) -> Option<Arc<Inet6Ifaddr>> {
         self.addr_list.find(|ifa| ifa.addr == addr)

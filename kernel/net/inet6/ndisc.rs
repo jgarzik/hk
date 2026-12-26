@@ -435,7 +435,7 @@ pub fn ndisc_rcv(
 
     match hdr.icmp6_type {
         icmp6_ty::NEIGHBOR_SOLICITATION => recv_ns(net, dev, saddr, daddr, &raw),
-        icmp6_ty::NEIGHBOR_ADVERTISEMENT => recv_na(dev, daddr, &raw),
+        icmp6_ty::NEIGHBOR_ADVERTISEMENT => recv_na(dev, saddr, daddr, &raw),
         icmp6_ty::ROUTER_ADVERTISEMENT => recv_ra(dev, saddr, &raw),
         icmp6_ty::REDIRECT => recv_redirect(dev, saddr, &raw),
         _ => {}
@@ -525,65 +525,104 @@ fn recv_ns(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv
     ndisc_send_na(net, dev, saddr, target, flags, inc);
 }
 
-fn recv_na(dev: &Arc<NetDevice>, daddr: Ipv6Addr, raw: &[u8]) {
+/// May an advertisement from `saddr` make an entry for a neighbour
+/// this device does not track (Linux accept_untracked_na)? Mode 1:
+/// yes; mode 2: if `saddr` is in the prefix of an address of the
+/// device.
+fn accept_untracked_na(dev: &NetDevice, saddr: Ipv6Addr) -> bool {
+    match dev.in6_dev().cnf.get(ci::ACCEPT_UNTRACKED_NA) {
+        1 => true,
+        2 => dev.in6_dev().chk_prefix(saddr),
+        _ => false,
+    }
+}
+
+/// The entry an advertisement for `target` updates and the state it
+/// gives it (Linux ndisc_recv_na, RFC 9131). A tracked neighbour
+/// becomes REACHABLE if the advertisement was solicited, else STALE.
+/// One that is not tracked, or has failed, is only taken up by a
+/// router, from an advertisement with a link-layer address that
+/// accept_untracked_na lets in, and as STALE.
+fn na_neigh(
+    dev: &Arc<NetDevice>,
+    saddr: Ipv6Addr,
+    target: Ipv6Addr,
+    solicited: bool,
+    lladdr: bool,
+) -> Option<(Arc<Neighbour>, u8)> {
+    let key = neigh::key6(target);
+    let found = nd_tbl().lookup(dev, &key);
+    if let Some(n) = found.as_ref()
+        && n.state() & nud::FAILED == 0
+    {
+        let state = if solicited {
+            nud::REACHABLE
+        } else {
+            nud::STALE
+        };
+        return Some((Arc::clone(n), state));
+    }
+    if !lladdr || !devconf::forwarding(dev) || !accept_untracked_na(dev, saddr) {
+        return None;
+    }
+    let n = match found {
+        Some(n) => n,
+        None => nd_tbl().create(dev, &key, false).ok()?,
+    };
+    Some((n, nud::STALE))
+}
+
+/// Linux ndisc_recv_na
+fn recv_na(dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv6Addr, raw: &[u8]) {
     if raw.len() < 24 {
         return;
     }
     let flags = raw[4];
-    let is_router = flags & NA_FLAG_ROUTER != 0;
     let is_solicited = flags & NA_FLAG_SOLICITED != 0;
-    let is_override = flags & NA_FLAG_OVERRIDE != 0;
-    // RFC 4861 7.1.2: Solicited NA must not have a multicast destination.
-    if daddr.is_multicast() && is_solicited {
-        return;
-    }
     let mut tbytes = [0u8; 16];
     tbytes.copy_from_slice(&raw[8..24]);
     let target = Ipv6Addr::from_bytes(tbytes);
-    if target.is_multicast() {
+    // RFC 4861 7.1.2: no multicast target, no solicited advertisement
+    // to a multicast destination
+    if target.is_multicast() || (daddr.is_multicast() && is_solicited) {
+        return;
+    }
+    // Before all else: it is how a link with a proxy keeps forged ones out
+    if !is_solicited && dev.in6_dev().cnf.get(ci::DROP_UNSOLICITED_NA) != 0 {
         return;
     }
     let Some(opts) = parse_nd_opts(&raw[24..]) else {
         return;
     };
-    let tllao = opts.tllao.map(|o| o.mac);
+    let tllao = match opts.tllao {
+        Some(o) => match o.addr() {
+            Some(mac) => Some(mac),
+            None => return,
+        },
+        None => None,
+    };
 
-    // If we hold this address in tentative state, receiving an NA means DAD failed.
-    if let Some(ifa) = dev.in6_dev().find_addr(target)
-        && ifa.is_tentative()
-    {
-        dad_failure(&ifa);
+    // Our own address: under duplicate address detection it has
+    // failed; otherwise the advertisement is another node's mistake,
+    // and nothing is learned from it
+    if let Some(ifa) = dev.in6_dev().find_addr(target) {
+        if ifa.is_tentative() {
+            dad_failure(&ifa);
+        }
         return;
     }
 
-    if !is_solicited && dev.in6_dev().cnf.get(ci::DROP_UNSOLICITED_NA) != 0 {
+    let Some((n, state)) = na_neigh(dev, saddr, target, is_solicited, tllao.is_some()) else {
         return;
-    }
-
-    let mut uflags = upd::OVERRIDE_ISROUTER;
-    if is_override {
+    };
+    let mut uflags = upd::WEAK_OVERRIDE | upd::OVERRIDE_ISROUTER;
+    if flags & NA_FLAG_OVERRIDE != 0 {
         uflags |= upd::OVERRIDE;
     }
-    if is_router {
+    if flags & NA_FLAG_ROUTER != 0 {
         uflags |= upd::ISROUTER;
     }
-    let new_state = if is_solicited {
-        nud::REACHABLE
-    } else {
-        nud::STALE
-    };
-
-    let key = neigh::key6(target);
-    let n = if let Some(existing) = nd_tbl().lookup(dev, &key) {
-        Some(existing)
-    } else if dev.in6_dev().cnf.get(ci::ACCEPT_UNTRACKED_NA) > 0 && tllao.is_some() {
-        nd_tbl().create(dev, &key, false).ok()
-    } else {
-        None
-    };
-    if let Some(n) = n {
-        let _ = nd_tbl().update(&n, tllao, new_state, uflags, 0);
-    }
+    let _ = nd_tbl().update(&n, tllao, state, uflags, 0);
 }
 
 fn recv_ra(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
