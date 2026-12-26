@@ -11,6 +11,7 @@
 //!   no path MTUs (IPV6_PMTUDISC_INTERFACE)
 //! - ICMP6_ERR_PAYLOAD: the queued error's data is what the offending
 //!   datagram carried, as far as the error quotes it (ipv6_icmp_error)
+//! - ICMP6_ERR_PURGE: IPV6_RECVERR turned off drops what is queued
 
 use hk_syscall::{
     AF_INET6, IPPROTO_ICMPV6, IPV6_MTU_DISCOVER, IPV6_RECVERR, SOCK_RAW, SOL_IPV6, sys_bind,
@@ -51,6 +52,28 @@ pub fn run_tests() {
     in_netns(b"ICMP6_ERR_UDP", udp_errs);
     in_netns(b"ICMP6_ERR_TOOBIG", toobig);
     in_netns(b"ICMP6_ERR_PAYLOAD", payload);
+    in_netns(b"ICMP6_ERR_PURGE", purge);
+}
+
+fn purge(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(icmp) = icmp_socket(&mut t) else {
+        return false;
+    };
+    let (u, port) = connected(true);
+    let mut q = [0u8; 96];
+    let n = quote6(&mut q, NEXTHDR_UDP, false, &udp_hdr(port, 0));
+    for _ in 0..2 {
+        t.eq(b"sent", send_quote(icmp, DEST_UNREACH, 0, 0, &q[..n]), 0);
+    }
+    poll1(u, 0, 500);
+    sleep_ms(20);
+    t.ok(b"queued", queued(u).is_ok(), 0);
+    t.eq(b"off", setint(u, IPV6_RECVERR, 0), 0);
+    t.eq(b"purged", queued(u).err().unwrap_or(0), EAGAIN);
+    close(u);
+    close(icmp);
+    !t.failed()
 }
 
 /// A raw ICMPv6 socket with lo up

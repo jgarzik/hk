@@ -481,7 +481,15 @@ impl Inet6 {
                 }
                 self.set_flag(ip6f::V6ONLY, on);
             }
-            IPV6_RECVERR => self.set_flag(ip6f::RECVERR, int()? != 0),
+            IPV6_RECVERR => {
+                let on = int()? != 0;
+                self.set_flag(ip6f::RECVERR, on);
+                // Linux: skb_errqueue_purge, what was queued goes with
+                // the wish for it
+                if !on {
+                    sk.purge_err();
+                }
+            }
             IPV6_DONTFRAG => self.set_flag(ip6f::DONTFRAG, val != 0),
             IPV6_MULTICAST_LOOP => {
                 let on = ranged(int()?, 0, 1)? != 0;

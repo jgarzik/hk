@@ -11,6 +11,7 @@
 //!   error is the socket's with IP_RECVERR and a soft one without
 //! - ICMP_SYN_QUEUED: the error that ends a TCP handshake is queued for
 //!   MSG_ERRQUEUE whether or not the socket set IP_RECVERR
+//! - ICMP_ERR_PURGE: IP_RECVERR turned off drops what is queued
 
 use hk_syscall::{
     AF_INET, AF_INET6, IP_RECVERR, IPV6_RECVERR, IoOut, MsgIn, POLLERR, SOCK_DGRAM, SOCK_NONBLOCK,
@@ -52,6 +53,32 @@ pub fn run_tests() {
     in_netns(b"ICMP_DUAL_TCP", dual_tcp);
     crate::net::device::vdev::ensure_vdev_modules();
     in_netns(b"ICMP_SYN_QUEUED", syn_queued);
+    in_netns(b"ICMP_ERR_PURGE", purge);
+}
+
+fn purge(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(icmp) = icmp_socket(&mut t) else {
+        return false;
+    };
+    let u = udp();
+    t.eq(b"bind", bind(u, LO, 0), 0);
+    t.eq(b"connect", connect(u, LO, PEER), 0);
+    t.eq(b"on", setint(u, IP_RECVERR, 1), 0);
+    for _ in 0..2 {
+        let sent = send_err(icmp, NET_UNREACH, IPPROTO_UDP, (LO, LO), (port(u), PEER), 0);
+        t.eq(b"sent", sent, 0);
+    }
+    poll1(u, 0, 500);
+    sleep_ms(20);
+    let mut buf = [0u8; 16];
+    let r = recv(u, &mut buf, MSG_ERRQUEUE);
+    t.ok(b"queued", r >= 0, r);
+    t.eq(b"off", setint(u, IP_RECVERR, 0), 0);
+    t.eq(b"purged", recv(u, &mut buf, MSG_ERRQUEUE), EAGAIN);
+    close(u);
+    close(icmp);
+    !t.failed()
 }
 
 /// A raw ICMP socket with lo up

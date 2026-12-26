@@ -311,7 +311,13 @@ impl Inet {
             _ => None,
         };
         if let Some(f) = bool_flag {
-            self.set_flag(f, v.int_or_byte()? != 0);
+            let on = v.int_or_byte()? != 0;
+            self.set_flag(f, on);
+            // Linux: skb_errqueue_purge, what was queued goes with the
+            // wish for it
+            if f == ipf::RECVERR && !on {
+                sk.purge_err();
+            }
             return Ok(());
         }
         match opt {
