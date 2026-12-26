@@ -185,8 +185,8 @@ impl<'a> Gather<'a> {
         if self.batches.len() == MAX_GATHER_BATCH_COUNT {
             return false;
         }
-        let gfp = crate::mm::alloc::page_alloc::Gfp::NOWAIT
-            .with(crate::mm::alloc::page_alloc::Gfp::NOWARN);
+        let gfp =
+            crate::mm::alloc::page_alloc::Gfp::NOWAIT | crate::mm::alloc::page_alloc::Gfp::NOWARN;
         let b = crate::util::kalloc::with_gfp(gfp, || {
             if self.batches.capacity() == 0 {
                 // The chain's slots, once: pushes below then never

@@ -73,7 +73,7 @@ const NAMED: u64 = 1 << 63;
 /// where the GFP fails.
 pub fn with_gfp<R>(gfp: Gfp, f: impl FnOnce() -> R) -> R {
     use crate::arch::{CurrentArch, PerCpuOps};
-    if gfp.has(Gfp::RECLAIM) || cfg!(test) || crate::cpu::try_this_id().is_none() {
+    if gfp.contains(Gfp::RECLAIM) || cfg!(test) || crate::cpu::try_this_id().is_none() {
         return f();
     }
     crate::arch::preempt_disable();
@@ -82,7 +82,7 @@ pub fn with_gfp<R>(gfp: Gfp, f: impl FnOnce() -> R) -> R {
     // This CPU's word alone, and an interrupt nesting a scope restores
     // it: a load and a store (Linux: the GFP is an argument)
     let old = cx.load(Relaxed);
-    cx.store(NAMED | depth << 32 | u64::from(gfp.0), Relaxed);
+    cx.store(NAMED | depth << 32 | u64::from(gfp.bits()), Relaxed);
     let r = f();
     cx.store(old, Relaxed);
     crate::arch::preempt_enable();
@@ -97,7 +97,7 @@ pub fn named_gfp() -> Option<Gfp> {
     if cx & NAMED == 0 || (cx >> 32) & 0x7fff_ffff != depth {
         return None;
     }
-    Some(Gfp(cx as u32))
+    Some(Gfp::from_bits_truncate(cx as u32))
 }
 
 /// [`try_box`] with `gfp` named (Rust-for-Linux `KBox::new(v, gfp)`)

@@ -206,7 +206,7 @@ impl DirectDmaOps {
     /// `mask` reaches (Linux `__dma_direct_alloc_pages`).
     fn alloc_frames(&self, mask: u64, n: usize, gfp: Gfp) -> Option<crate::mm::PhysAddr> {
         let mut gfp = if mask <= dma_mask::DMA_BIT_MASK_32 {
-            gfp.with(Gfp::DMA32)
+            gfp | Gfp::DMA32
         } else {
             gfp
         };
@@ -216,10 +216,10 @@ impl DirectDmaOps {
                 return Some(first);
             }
             self.free_frames(first, n);
-            if gfp.has(Gfp::DMA32) {
+            if gfp.contains(Gfp::DMA32) {
                 return None;
             }
-            gfp = gfp.with(Gfp::DMA32);
+            gfp |= Gfp::DMA32;
         }
     }
 

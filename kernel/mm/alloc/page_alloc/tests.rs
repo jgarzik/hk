@@ -113,7 +113,7 @@ fn pcp_stays_bounded() {
 fn compound_counts_on_head() {
     let t = node(0, 2048);
     t.n.free_range(0, 2048);
-    let h = t.n.alloc_pages(9, Gfp::KERNEL.with(Gfp::COMP)).unwrap();
+    let h = t.n.alloc_pages(9, Gfp::KERNEL | Gfp::COMP).unwrap();
     assert!(t.z().page(h).is_head());
     assert_eq!(t.z().page(h + 7).flags_relaxed(), PageFlags::TAIL);
     t.z().get(h);
@@ -128,7 +128,7 @@ fn split_compound_frees_page_by_page() {
     let t = node(0, 1024);
     t.n.free_range(0, 1024);
     t.z().setup_pcp();
-    let h = t.n.alloc_pages(9, Gfp::KERNEL.with(Gfp::COMP)).unwrap();
+    let h = t.n.alloc_pages(9, Gfp::KERNEL | Gfp::COMP).unwrap();
     t.z().get(h);
     t.z().split(h);
     for i in 0..512 {
@@ -404,8 +404,8 @@ fn watermarks_order_user_kernel_atomic() {
         kernel += 1;
     }
     assert!(t.z().nr_free() <= min + 1 && kernel > 0);
-    assert!(t.n.alloc_pages(0, Gfp::KERNEL.with(Gfp::HIGH)).is_some());
-    while t.n.alloc_pages(0, Gfp::KERNEL.with(Gfp::HIGH)).is_some() {}
+    assert!(t.n.alloc_pages(0, Gfp::KERNEL | Gfp::HIGH).is_some());
+    while t.n.alloc_pages(0, Gfp::KERNEL | Gfp::HIGH).is_some() {}
     assert!(t.n.alloc_pages(0, Gfp::ATOMIC).is_some());
     while t.n.alloc_pages(0, Gfp::ATOMIC).is_some() {}
     assert!(t.z().nr_free() > 0);

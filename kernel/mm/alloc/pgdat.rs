@@ -59,7 +59,7 @@ impl ZoneType {
 impl Gfp {
     /// The highest zone the allocation may use (Linux gfp_zone)
     pub const fn zone_type(self) -> ZoneType {
-        if self.has(Gfp::DMA32) {
+        if self.contains(Gfp::DMA32) {
             ZoneType::Dma32
         } else {
             ZoneType::Normal
@@ -130,7 +130,7 @@ impl Pgdat {
     /// at once.
     #[track_caller]
     pub fn alloc_pages(&self, order: u32, gfp: Gfp) -> Option<u64> {
-        if gfp.has(Gfp::RECLAIM) {
+        if gfp.contains(Gfp::RECLAIM) {
             crate::sync::might_alloc_pages(order);
         }
         if order > MAX_ORDER {
@@ -154,7 +154,7 @@ impl Pgdat {
         if let Some(p) = self.get_page_from_freelist(order, gfp, true) {
             return Some(p);
         }
-        if !gfp.has(Gfp::RECLAIM) || in_interrupt() {
+        if !gfp.contains(Gfp::RECLAIM) || in_interrupt() {
             return None;
         }
         if !may_direct_reclaim() {
@@ -191,7 +191,7 @@ impl Pgdat {
     /// memory (`memalloc_bypass`, Linux ALLOC_NO_WATERMARKS)
     fn get_page_from_freelist(&self, order: u32, gfp: Gfp, slow: bool) -> Option<u64> {
         let highest = gfp.zone_type();
-        let no_marks = slow && gfp.has(Gfp::RECLAIM) && memalloc_bypass();
+        let no_marks = slow && gfp.contains(Gfp::RECLAIM) && memalloc_bypass();
         self.zones_to(highest).rev().find_map(|z| {
             let mark = if slow {
                 z.alloc_mark(gfp)
@@ -386,7 +386,7 @@ mod tests {
     use crate::mm::alloc::page_alloc::tests::{TestNode, node};
     use ZoneType::{Dma32, Normal};
 
-    const DMA32: Gfp = Gfp::KERNEL.with(Gfp::DMA32);
+    const DMA32: Gfp = Gfp::KERNEL.union(Gfp::DMA32);
 
     /// `low` free pages below 4GB, `high` above
     fn split_node(low: u64, high: u64) -> TestNode {
@@ -539,7 +539,7 @@ mod tests {
         assert_eq!(reserve, 1024);
         // ZONE_DMA32 short, ZONE_NORMAL not
         while d.nr_free() > d.wmark(Wmark::High) {
-            t.n.alloc_pages(0, DMA32.with(Gfp::HIGH)).unwrap();
+            t.n.alloc_pages(0, DMA32 | Gfp::HIGH).unwrap();
         }
         assert!(!t.n.watermark_ok(Wmark::High, Dma32));
         assert!(t.n.watermark_ok(Wmark::High, Normal));

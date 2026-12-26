@@ -630,7 +630,7 @@ impl SlabPages for KernelPages {
     fn alloc(&self, order: u32) -> Option<usize> {
         // NOFAIL: the heap backs infallible allocations, its failure a
         // panic; failslab injects into its fallible ones
-        let pa = crate::FRAME_ALLOCATOR.alloc_pages(order, heap_gfp().with(Gfp::NOFAIL))?;
+        let pa = crate::FRAME_ALLOCATOR.alloc_pages(order, heap_gfp() | Gfp::NOFAIL)?;
         Some(crate::arch::phys_to_virt(pa) as usize)
     }
 
@@ -803,7 +803,7 @@ pub fn kmalloc(size: usize, align: usize) -> *mut u8 {
             // NOFAIL as the slab refills: the heap backs infallible
             // allocations too (fallible callers have failslab)
             crate::FRAME_ALLOCATOR
-                .alloc_pages(order, heap_gfp().with(Gfp::NOFAIL))
+                .alloc_pages(order, heap_gfp() | Gfp::NOFAIL)
                 .map_or(core::ptr::null_mut(), crate::arch::phys_to_virt)
         }
     }

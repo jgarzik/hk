@@ -1166,7 +1166,7 @@ fn broadcast_but(net: &NetNamespace, protocol: i32, skb: SkBuff, exclude: [u32; 
     }
     let bit = 1u64 << (group - 1);
     let list = net.nl.mc(protocol);
-    if gfp.has(Gfp::RECLAIM) {
+    if gfp.contains(Gfp::RECLAIM) {
         let socks = mc_snapshot(list);
         deliver(socks.iter().map(|s| &**s), skb, exclude, bit, gfp);
     } else {

@@ -371,8 +371,7 @@ fn do_splice_file_to_pipe(
     // Zeroed: a read that claims more than it wrote cannot pass old
     // memory to the pipe's reader; allocate both frame and Arc upfront so an
     // OOM never drops bytes already consumed from `file`.
-    let mut page =
-        pipe_page(Gfp::HIGHUSER_MOVABLE.with(Gfp::ZERO)).ok_or(KernelError::OutOfMemory)?;
+    let mut page = pipe_page(Gfp::HIGHUSER_MOVABLE | Gfp::ZERO).ok_or(KernelError::OutOfMemory)?;
     let mut g = pipe.lock_room(flags & SPLICE_F_NONBLOCK != 0)?;
 
     // Read into the new page, not page cache pages: works for every

@@ -120,12 +120,12 @@ fn should_fail_ex() -> bool {
 /// handler, else GFP_KERNEL).
 pub fn should_failslab() -> bool {
     let gfp = crate::mm::alloc::slab::heap_gfp();
-    if gfp.has(Gfp::NOFAIL) {
+    if gfp.contains(Gfp::NOFAIL) {
         return false;
     }
     // A host test's countdown takes allocations that may sleep too (a
     // boot test sets ignore-gfp-wait to N for the same)
-    if !cfg!(test) && FAILSLAB.ignore_gfp_reclaim.load(Relaxed) && gfp.has(Gfp::RECLAIM) {
+    if !cfg!(test) && FAILSLAB.ignore_gfp_reclaim.load(Relaxed) && gfp.contains(Gfp::RECLAIM) {
         return false;
     }
     should_fail_ex()
@@ -138,13 +138,13 @@ pub fn should_fail_alloc_page(gfp: Gfp, order: u32) -> bool {
     if order < f.min_order.load(Relaxed) {
         return false;
     }
-    if gfp.has(Gfp::NOFAIL) {
+    if gfp.contains(Gfp::NOFAIL) {
         return false;
     }
-    if f.ignore_gfp_highmem.load(Relaxed) && gfp.has(Gfp::HIGHMEM) {
+    if f.ignore_gfp_highmem.load(Relaxed) && gfp.contains(Gfp::HIGHMEM) {
         return false;
     }
-    if f.ignore_gfp_reclaim.load(Relaxed) && gfp.has(Gfp::RECLAIM) {
+    if f.ignore_gfp_reclaim.load(Relaxed) && gfp.contains(Gfp::RECLAIM) {
         return false;
     }
     should_fail_ex()

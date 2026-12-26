@@ -127,8 +127,7 @@ impl PageFrag {
             }
         }
         // Linux: no direct reclaim for the large block
-        let b =
-            Block::new(BIG, Gfp::NOWAIT.with(Gfp::NOWARN)).or_else(|| Block::new(SMALL, gfp))?;
+        let b = Block::new(BIG, Gfp::NOWAIT | Gfp::NOWARN).or_else(|| Block::new(SMALL, gfp))?;
         let n = b.len;
         // INVARIANT: a new block has no Frag
         self.block = Some(b);

@@ -611,7 +611,7 @@ pub trait UserPteOps: Sized {
     /// `pte_alloc_one` / `pmd_alloc_one`, stopping at the low watermark).
     fn alloc_table_frame() -> Option<u64> {
         use crate::mm::alloc::page_alloc::Gfp;
-        let frame = crate::FRAME_ALLOCATOR.alloc_frame_gfp(Gfp::USER.with(Gfp::ZERO))?;
+        let frame = crate::FRAME_ALLOCATOR.alloc_frame_gfp(Gfp::USER | Gfp::ZERO)?;
         Some(frame.into_raw_u64())
     }
 

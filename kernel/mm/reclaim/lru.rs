@@ -404,7 +404,7 @@ pub fn selftest() -> Option<&'static str> {
     for i in 0..8 {
         let gfp = match i % 2 {
             0 => Gfp::KERNEL,
-            _ => Gfp::KERNEL.with(Gfp::DMA32),
+            _ => Gfp::KERNEL | Gfp::DMA32,
         };
         let Some(folio) = FRAME_ALLOCATOR.alloc_folio(0, gfp) else {
             break;

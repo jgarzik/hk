@@ -143,7 +143,7 @@ impl FrameAllocator {
     /// (`Gfp::KERNEL | Gfp::ZERO`).
     #[track_caller]
     pub fn alloc_zeroed_frame(&self) -> Option<OwnedFrame> {
-        self.alloc_frame_gfp(Gfp::KERNEL.with(Gfp::ZERO))
+        self.alloc_frame_gfp(Gfp::KERNEL | Gfp::ZERO)
     }
 
     /// Allocate a uniquely-owned contiguous block of `2^order` frames with `gfp`.
@@ -159,7 +159,7 @@ impl FrameAllocator {
     /// automatically when `order > 0` so refcounts live on the head page).
     #[track_caller]
     pub fn alloc_folio(&self, order: u32, gfp: Gfp) -> Option<Folio> {
-        let flags = if order > 0 { gfp.with(Gfp::COMP) } else { gfp };
+        let flags = if order > 0 { gfp | Gfp::COMP } else { gfp };
         let phys = self.alloc_pages(order, flags)?;
         // SAFETY: freshly allocated, page-aligned RAM frame (or compound head
         // for `order > 0`) with refcount 1 owned by the returned `Folio`.
@@ -421,7 +421,7 @@ mod tests {
     /// allocates it)
     fn alloc_huge(a: &FrameAllocator) -> Option<u64> {
         a.node
-            .alloc_pages(HUGE_ORDER, Gfp::TRANSHUGE_LIGHT.with(Gfp::COMP))
+            .alloc_pages(HUGE_ORDER, Gfp::TRANSHUGE_LIGHT | Gfp::COMP)
             .map(phys)
     }
 

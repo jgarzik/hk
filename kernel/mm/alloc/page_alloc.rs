@@ -48,67 +48,66 @@ const _: () = assert!(crate::mm::alloc::page::SECTION_PFNS >= 1 << MAX_ORDER);
 
 // GFP flags
 
-/// Allocation flags (Linux gfp_t subset)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Gfp(pub u32);
+bitflags::bitflags! {
+    /// Allocation flags (Linux gfp_t subset)
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Gfp: u32 {
+        /// May use part of the reserves (Linux __GFP_HIGH)
+        const HIGH = 1 << 0;
+        /// Zero the pages
+        const ZERO = 1 << 1;
+        /// A compound page (head counts for all)
+        const COMP = 1 << 2;
+        /// The caller may sleep (Linux __GFP_DIRECT_RECLAIM): direct
+        /// reclaim runs when it really can (`may_direct_reclaim`: no
+        /// spin lock, interrupts on, not reclaim itself; clean pages
+        /// only under PF_MEMALLOC_NOIO)
+        const RECLAIM = 1 << 3;
+        /// For user space (Linux __GFP_HARDWALL)
+        const HARDWALL = 1 << 4;
+        /// Movable user data (Linux __GFP_MOVABLE)
+        const MOVABLE = 1 << 5;
+        /// Failure is expected; do not report it
+        const NOWARN = 1 << 6;
+        /// The caller cannot handle a failure (Linux __GFP_NOFAIL): the
+        /// heap's own page refills, which back its infallible
+        /// allocations (failing them panics). Consulted only by fault
+        /// injection (`fault_inject`); the allocator does not retry for
+        /// it.
+        const NOFAIL = 1 << 7;
+        /// User data, highmem on 32-bit (Linux __GFP_HIGHMEM, part of
+        /// GFP_HIGHUSER): a 64-bit kernel has no highmem zone, so only
+        /// fault injection (fail_page_alloc's ignore-gfp-highmem) reads
+        /// it
+        const HIGHMEM = 1 << 8;
+        /// Only memory a 32-bit device reaches: ZONE_DMA32 (Linux
+        /// __GFP_DMA32); without it any zone will do
+        const DMA32 = 1 << 9;
+    }
+}
 
 impl Gfp {
-    /// May use part of the reserves (Linux __GFP_HIGH)
-    pub const HIGH: Gfp = Gfp(1 << 0);
-    /// Zero the pages
-    pub const ZERO: Gfp = Gfp(1 << 1);
-    /// A compound page (head counts for all)
-    pub const COMP: Gfp = Gfp(1 << 2);
-    /// The caller may sleep (Linux __GFP_DIRECT_RECLAIM): direct reclaim
-    /// runs when it really can (`may_direct_reclaim`: no spin lock,
-    /// interrupts on, not reclaim itself; clean pages only under
-    /// PF_MEMALLOC_NOIO)
-    pub const RECLAIM: Gfp = Gfp(1 << 3);
-    /// For user space (Linux __GFP_HARDWALL)
-    pub const HARDWALL: Gfp = Gfp(1 << 4);
-    /// Movable user data (Linux __GFP_MOVABLE)
-    pub const MOVABLE: Gfp = Gfp(1 << 5);
-    /// Failure is expected; do not report it
-    pub const NOWARN: Gfp = Gfp(1 << 6);
-    /// The caller cannot handle a failure (Linux __GFP_NOFAIL): the
-    /// heap's own page refills, which back its infallible allocations
-    /// (failing them panics). Consulted only by fault injection
-    /// (`fault_inject`); the allocator does not retry for it.
-    pub const NOFAIL: Gfp = Gfp(1 << 7);
-    /// User data, highmem on 32-bit (Linux __GFP_HIGHMEM, part of
-    /// GFP_HIGHUSER): a 64-bit kernel has no highmem zone, so only
-    /// fault injection (fail_page_alloc's ignore-gfp-highmem) reads it
-    pub const HIGHMEM: Gfp = Gfp(1 << 8);
-    /// Only memory a 32-bit device reaches: ZONE_DMA32 (Linux
-    /// __GFP_DMA32); without it any zone will do
-    pub const DMA32: Gfp = Gfp(1 << 9);
     /// Kernel allocation from thread context
     pub const KERNEL: Gfp = Gfp::RECLAIM;
     /// Cannot sleep, may dip into reserves (interrupt context)
     pub const ATOMIC: Gfp = Gfp::HIGH;
     /// Cannot sleep, no reserves
-    pub const NOWAIT: Gfp = Gfp(0);
+    pub const NOWAIT: Gfp = Gfp::empty();
     /// User memory the kernel needs to address
-    pub const USER: Gfp = Gfp(Gfp::KERNEL.0 | Gfp::HARDWALL.0);
+    pub const USER: Gfp = Gfp::KERNEL.union(Gfp::HARDWALL);
     /// User page data (anonymous memory, page cache)
-    pub const HIGHUSER_MOVABLE: Gfp = Gfp(Gfp::USER.0 | Gfp::HIGHMEM.0 | Gfp::MOVABLE.0);
+    pub const HIGHUSER_MOVABLE: Gfp = Gfp::USER.union(Gfp::HIGHMEM).union(Gfp::MOVABLE);
     /// An opportunistic huge page for user data (Linux
     /// GFP_TRANSHUGE_LIGHT): never drains or reclaims, the fault falls
     /// back to 4KB pages
-    pub const TRANSHUGE_LIGHT: Gfp =
-        Gfp(Gfp::HARDWALL.0 | Gfp::HIGHMEM.0 | Gfp::MOVABLE.0 | Gfp::NOWARN.0);
-
-    pub const fn has(self, f: Gfp) -> bool {
-        self.0 & f.0 == f.0
-    }
-
-    pub const fn with(self, f: Gfp) -> Gfp {
-        Gfp(self.0 | f.0)
-    }
+    pub const TRANSHUGE_LIGHT: Gfp = Gfp::HARDWALL
+        .union(Gfp::HIGHMEM)
+        .union(Gfp::MOVABLE)
+        .union(Gfp::NOWARN);
 
     /// User data: kept above the kernel's reserve
     pub const fn user(self) -> bool {
-        self.has(Gfp::HARDWALL)
+        self.contains(Gfp::HARDWALL)
     }
 }
 
@@ -143,9 +142,9 @@ pub(super) fn alloc_mark(wmark: &[AtomicUsize; 3], gfp: Gfp) -> usize {
         return wmark[Wmark::Low as usize].load(Ordering::Relaxed);
     }
     let mut min = wmark[Wmark::Min as usize].load(Ordering::Relaxed);
-    if gfp.has(Gfp::HIGH) {
+    if gfp.contains(Gfp::HIGH) {
         min -= min / 2;
-        if !gfp.has(Gfp::RECLAIM) {
+        if !gfp.contains(Gfp::RECLAIM) {
             min -= min / 4;
         }
     }
@@ -530,13 +529,13 @@ impl Zone {
     fn prep_new(&self, pfn: u64, order: u32, gfp: Gfp) {
         let head = self.page(pfn).as_buddy();
         head.refcount_atomic().store(1, Ordering::Relaxed);
-        if gfp.has(Gfp::COMP) && order > 0 {
+        if gfp.contains(Gfp::COMP) && order > 0 {
             head.mark_compound_head(order);
             for i in 1..1u64 << order {
                 self.page(pfn + i).as_buddy().mark_compound_tail(pfn);
             }
         }
-        if gfp.has(Gfp::ZERO) {
+        if gfp.contains(Gfp::ZERO) {
             let len = 4096usize << order;
             // SAFETY: the block is ours, reached through the direct map
             unsafe { core::ptr::write_bytes(frame_virt_ptr(PhysAddr::new(pfn << 12)), 0, len) };
