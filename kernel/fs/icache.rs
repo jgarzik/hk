@@ -55,6 +55,7 @@ use super::superblock::SuperBlock;
 use crate::sync::Spinlock;
 use crate::sync::{LockedBy, UniqueOwner};
 use crate::util::error::KernelError;
+use crate::util::hash::hash_64;
 
 crate::adapter!(pub HashA, Inode, i_hash_node);
 
@@ -94,8 +95,9 @@ fn table() -> &'static [Bucket] {
 /// The bucket of (sb, hashval) (Linux hash())
 fn bucket(sb: *const SuperBlock, hashval: u64) -> &'static Bucket {
     let t = table();
-    let h = (hashval ^ (sb as usize as u64 >> 4)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    &t[(h >> 32) as usize & (t.len() - 1)]
+    // The table's length is a power of two
+    let bits = t.len().trailing_zeros();
+    &t[hash_64(hashval ^ (sb.addr() as u64 >> 4), bits) as usize]
 }
 
 /// What a search found

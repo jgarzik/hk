@@ -51,6 +51,7 @@ use crate::sync::RwSem;
 use crate::sync::SpinRwLock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::util::error::KernelError;
+use crate::util::hash::hash_64;
 use crate::util::kalloc::{arc_nofail, try_arc};
 
 /// Serializes changes to the tree's shape
@@ -286,13 +287,15 @@ pub struct KNode {
     priv_data: Option<Arc<dyn core::any::Any + Send + Sync>>,
 }
 
-/// Linux kernfs_name_hash: positions 0, 1 and i32::MAX are reserved
-fn name_hash(name: &[u8]) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for &b in name {
-        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
-    }
-    let h = h & 0x7fff_ffff;
+/// Linux kernfs_name_hash (init_name_hash of the namespace,
+/// partial_name_hash per byte, end_name_hash): positions 0, 1 and
+/// i32::MAX are reserved
+fn name_hash(name: &[u8], ns: u64) -> u32 {
+    let h = name.iter().fold(ns, |h, &b| {
+        let c = u64::from(b);
+        h.wrapping_add(c << 4).wrapping_add(c >> 4).wrapping_mul(11)
+    });
+    let h = hash_64(h, 32) & 0x7fff_ffff;
     if h < 2 {
         h + 2
     } else if h >= i32::MAX as u32 {
@@ -303,7 +306,7 @@ fn name_hash(name: &[u8]) -> u32 {
 }
 
 fn key(name: &[u8], ns: u64) -> Key {
-    (name_hash(name), ns, name.to_vec())
+    (name_hash(name, ns), ns, name.to_vec())
 }
 
 /// An active reference: the node is not removed while it is held

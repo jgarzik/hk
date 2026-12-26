@@ -25,6 +25,7 @@ use core::sync::atomic::{
 };
 
 use crate::sync::{SpinRwLock, Spinlock};
+use crate::util::hash::GOLDEN_RATIO_64;
 use crate::util::hlist_bl::BlHead;
 use crate::util::list::{Link, List, OwnedList, Owner};
 
@@ -170,7 +171,7 @@ fn table() -> &'static [Bucket] {
 /// parent alone picks the bucket
 fn d_key(parent: &Dentry, hash: u64) -> u64 {
     let p = core::ptr::from_ref(parent).addr() as u64;
-    (hash ^ p.rotate_left(29)).wrapping_mul(0x61c8_8646_80b5_83eb)
+    (hash ^ p.rotate_left(29)).wrapping_mul(GOLDEN_RATIO_64)
 }
 
 /// The bucket of `key` (Linux d_hash: its top bits)
