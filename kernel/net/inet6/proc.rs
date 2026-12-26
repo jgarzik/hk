@@ -81,7 +81,7 @@ pub fn proc_net_ipv6_route(net: &NetNamespace) -> Vec<u8> {
                     e.metric,
                     1u32,
                     0u32,
-                    e.flags,
+                    e.flags(),
                     dev_name.as_deref().unwrap_or("")
                 );
             }

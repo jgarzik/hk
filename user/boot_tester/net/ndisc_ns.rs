@@ -41,21 +41,21 @@ use crate::net::sk::close;
 
 const ETH_P_IPV6: [u8; 2] = [0x86, 0xdd];
 const NEXTHDR_ICMPV6: u8 = 58;
-const ETH: usize = 14;
+pub(super) const ETH: usize = 14;
 /// Where the ICMPv6 message starts in a frame
-const ICMP: usize = ETH + 40;
-const NS: u8 = 135;
-const NA: u8 = 136;
+pub(super) const ICMP: usize = ETH + 40;
+pub(super) const NS: u8 = 135;
+pub(super) const NA: u8 = 136;
 const OPT_SLLA: u8 = 1;
 const NA_SOLICITED: u8 = 0x40;
 const NA_OVERRIDE: u8 = 0x20;
 const IFA_F_DADFAILED: u32 = 0x08;
 const IFA_F_TENTATIVE: u32 = 0x40;
-const NDA_DST: u16 = 1;
-const IFA_FLAGS: u16 = 8;
+pub(super) const NDA_DST: u16 = 1;
+pub(super) const IFA_FLAGS: u16 = 8;
 
-const ANY: [u8; 16] = [0; 16];
-const ALL_NODES: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+pub(super) const ANY: [u8; 16] = [0; 16];
+pub(super) const ALL_NODES: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 /// The address the solicitations ask for
 const TARGET: [u8; 16] = [0xfd, 0, 0, 0xad, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 /// The address the solicitation after each asks for
@@ -74,14 +74,14 @@ pub fn run_tests() {
 
 /// A node that is not there: its link-local address and Ethernet
 /// address, both ending in `n`
-fn node(n: u8) -> ([u8; 16], [u8; 6]) {
+pub(super) fn node(n: u8) -> ([u8; 16], [u8; 6]) {
     let mut a = [0u8; 16];
     (a[0], a[1], a[15]) = (0xfe, 0x80, n);
     (a, [2, 0, 0, 0, 0, n])
 }
 
 /// The solicited-node multicast address of `a`
-fn solicited(a: &[u8; 16]) -> [u8; 16] {
+pub(super) fn solicited(a: &[u8; 16]) -> [u8; 16] {
     let mut m = ALL_NODES;
     (m[11], m[12]) = (1, 0xff);
     m[13..].copy_from_slice(&a[13..]);
@@ -90,7 +90,7 @@ fn solicited(a: &[u8; 16]) -> [u8; 16] {
 
 /// The Ethernet address a frame for IPv6 address `a` goes to, if `a` is
 /// not `own`'s
-fn eth_dst(a: &[u8; 16], own: [u8; 6]) -> [u8; 6] {
+pub(super) fn eth_dst(a: &[u8; 16], own: [u8; 6]) -> [u8; 6] {
     if a[0] == 0xff {
         [0x33, 0x33, a[12], a[13], a[14], a[15]]
     } else {
@@ -99,7 +99,7 @@ fn eth_dst(a: &[u8; 16], own: [u8; 6]) -> [u8; 6] {
 }
 
 /// A source link-layer address option for `mac`
-fn slla(mac: [u8; 6]) -> [u8; 8] {
+pub(super) fn slla(mac: [u8; 6]) -> [u8; 8] {
     [OPT_SLLA, 1, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]
 }
 
@@ -133,37 +133,55 @@ impl Sol {
     }
 
     /// The frame that carries it to the device whose address is `peer`
-    fn frame(&self, out: &mut [u8; 160], peer: [u8; 6]) -> usize {
+    fn frame(&self, out: &mut [u8; FRAME], peer: [u8; 6]) -> usize {
+        let mut m = [0u8; 40];
         let len = 24 + self.olen;
-        out.fill(0);
-        out[..6].copy_from_slice(&eth_dst(&self.dst, peer));
-        out[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 0xee]);
-        out[12..14].copy_from_slice(&ETH_P_IPV6);
-        let ip = &mut out[ETH..];
-        ip[0] = 0x60;
-        ip[4..6].copy_from_slice(&(len as u16).to_be_bytes());
-        (ip[6], ip[7]) = (NEXTHDR_ICMPV6, self.hops);
-        ip[8..24].copy_from_slice(&self.src);
-        ip[24..40].copy_from_slice(&self.dst);
-        let m = &mut out[ICMP..ICMP + len];
         (m[0], m[1]) = (NS, self.code);
         m[8..24].copy_from_slice(&self.target);
-        m[24..].copy_from_slice(&self.opts[..self.olen]);
-        let ck = self.checksum(&out[ICMP..ICMP + len]);
-        out[ICMP + 2..ICMP + 4].copy_from_slice(&ck.to_be_bytes());
-        ICMP + len
+        m[24..len].copy_from_slice(&self.opts[..self.olen]);
+        frame(out, peer, (&self.src, &self.dst), self.hops, &m[..len])
     }
+}
 
-    /// The ICMPv6 checksum of message `m`: over the pseudo-header too
-    fn checksum(&self, m: &[u8]) -> u16 {
-        let mut b = [0u8; 40 + 96];
-        b[..16].copy_from_slice(&self.src);
-        b[16..32].copy_from_slice(&self.dst);
-        b[32..36].copy_from_slice(&(m.len() as u32).to_be_bytes());
-        b[39] = NEXTHDR_ICMPV6;
-        b[40..40 + m.len()].copy_from_slice(m);
-        csum(&b[..40 + m.len()])
-    }
+/// The most a frame made here holds
+pub(super) const FRAME: usize = 160;
+
+/// The frame that carries ICMPv6 message `m`, its checksum not yet
+/// filled in, between the addresses `ends` (source, destination) to
+/// the device whose Ethernet address is `peer`: its length
+pub(super) fn frame(
+    out: &mut [u8; FRAME],
+    peer: [u8; 6],
+    ends: (&[u8; 16], &[u8; 16]),
+    hops: u8,
+    m: &[u8],
+) -> usize {
+    let (src, dst) = ends;
+    out.fill(0);
+    out[..6].copy_from_slice(&eth_dst(dst, peer));
+    out[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 0xee]);
+    out[12..14].copy_from_slice(&ETH_P_IPV6);
+    let ip = &mut out[ETH..];
+    ip[0] = 0x60;
+    ip[4..6].copy_from_slice(&(m.len() as u16).to_be_bytes());
+    (ip[6], ip[7]) = (NEXTHDR_ICMPV6, hops);
+    ip[8..24].copy_from_slice(src);
+    ip[24..40].copy_from_slice(dst);
+    out[ICMP..ICMP + m.len()].copy_from_slice(m);
+    let ck = checksum(ends, m);
+    out[ICMP + 2..ICMP + 4].copy_from_slice(&ck.to_be_bytes());
+    ICMP + m.len()
+}
+
+/// The ICMPv6 checksum of message `m`: over the pseudo-header too
+fn checksum(ends: (&[u8; 16], &[u8; 16]), m: &[u8]) -> u16 {
+    let mut b = [0u8; 40 + FRAME];
+    b[..16].copy_from_slice(ends.0);
+    b[16..32].copy_from_slice(ends.1);
+    b[32..36].copy_from_slice(&(m.len() as u32).to_be_bytes());
+    b[39] = NEXTHDR_ICMPV6;
+    b[40..40 + m.len()].copy_from_slice(m);
+    csum(&b[..40 + m.len()])
 }
 
 /// The veth pair: the socket at the near end, the far end's link
@@ -223,7 +241,7 @@ impl Pair {
     }
 
     fn send(&self, s: &Sol) -> bool {
-        let mut f = [0u8; 160];
+        let mut f = [0u8; FRAME];
         let n = s.frame(&mut f, self.far_mac);
         sys_send(self.tap, &f[..n], 0) == n as i64
     }

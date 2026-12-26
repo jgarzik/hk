@@ -202,6 +202,19 @@ TCP (`net/tcp/mod.rs`):
 Routing:
 - A table's routes are listed longest prefix first (`FibTable.entries`),
   in dumps and /proc/net/route; Linux lists them by address.
+- IPv6 routes of one prefix and metric that have gateways are separate
+  routes (`Fib6Table::insert`, `net/inet6/fib.rs`): a dump shows each,
+  and a lookup takes the first. Linux fib6_add_rt2node links them as
+  siblings (rt6_qualify_for_ecmp), dumps one route with RTA_MULTIPATH
+  and picks a sibling by the flow's hash (fib6_select_path).
+- A duplicate IPv6 route add refreshes only the expiry of the route that
+  is there (`Fib6Table::insert`). Linux fib6_add_rt2node also takes the
+  new route's MTU (fib6_metric_set) and, for a permanent duplicate of a
+  route without a gateway, clears RTF_ADDRCONF and RTF_PREFIX_RT.
+- The on-link route of an advertised prefix has protocol RTPROT_RA and
+  no RTF_PREFIX_RT (`apply_pio`, `net/inet6/ndisc.rs`). Linux
+  addrconf_prefix_route makes it RTPROT_KERNEL with RTF_ADDRCONF |
+  RTF_PREFIX_RT, and addrconf_get_prefix_route finds it by those flags.
 - A multipath route picks its hop by the addresses' hash alone
   (`net/inet/fib.rs`). Linux fib_select_multipath first looks for one
   whose source address is the packet's (fib_nh_saddr), leaves out those
@@ -1438,28 +1451,6 @@ layout (file splits and moves), C6 redesign.
   and the work queue without bound. Linux addrconf_prefix_rcv_add_addr
   creates only while ipv6_count_addresses is below max_addresses (0: no
   limit). Count and skip; coalesce the pending RA work per device.
-- **net: IPv6 kernel routes on different devices replace each other**
-  (C1). `Fib6Entry::same_key` (`net/inet6/fib.rs`) compares prefix,
-  source prefix and metric, not device or gateway, and
-  `Fib6::add_ifaddr`, `add_multicast_route` and `apply_ra_rtnl`
-  (`net/inet6/ndisc.rs`) insert with NLM_F_REPLACE: the fe80::/64 and
-  ff00::/8 routes of two devices, a prefix on two links and two default
-  routers on a link displace each other, and the survivor's device going
-  down removes the route for all. Linux keeps siblings unless device and
-  gateway both match (rt6_duplicate_nexthop), and its internal adds
-  never replace. Match on device and gateway too; make the internal adds
-  create-only; the RA paths find the entry of their device and gateway
-  and refresh its lifetime (rt6_get_dflt_router,
-  addrconf_get_prefix_route), which `expires_ms` does not allow yet.
-- **net: fib6 insert defaults the metric, unlinks before it allocates,
-  keeps expired routes** (C1). `Fib6::insert` (`net/inet6/fib.rs`) turns
-  metric 0 into 1024, so the local /128 routes of `add_ifaddr` show 1024
-  (Linux 0: only inet6_rtm_newroute defaults it, as `newroute6` does).
-  `Fib6Table::insert` unlinks the replaced entry before the fallible
-  allocation of the new one: ENOMEM loses the route. Expired entries
-  (`Fib6Entry::is_dead`) leave only by `flush_where` when the device
-  goes down (Linux fib6_run_gc). Drop the default from `Fib6::insert`;
-  allocate first; reap expired entries from periodic work under RTNL.
 - **net: IPv6 forwarding takes an unspecified or link-local source**
   (C1). `ip6_route_input` (`net/inet6/route.rs`) and `ip6_forward`
   (`net/inet6/ipv6.rs`) forward a packet whose source is `::` and drop

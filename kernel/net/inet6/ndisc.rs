@@ -34,8 +34,9 @@ use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, mc_map, pseudo_header_checksum,
 };
 use crate::net::mib::*;
+use crate::net::rtnl::RtnlGuard;
 use crate::net::skb::SkBuff;
-use crate::net::uapi::{NLM_F_CREATE, NLM_F_REPLACE, RT_TABLE_MAIN, RouteType};
+use crate::net::uapi::{NLM_F_CREATE, RT_TABLE_MAIN, RouteType};
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 use crate::util::error::KernelError;
@@ -623,134 +624,134 @@ fn recv_ra(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
         );
     }
 
-    // Defer RTNL route + SLAAC address mutations to SYSTEM_WQ (never take RTNL in softnet).
-    let Some(net_arc) = dev.net() else {
+    // Routes and addresses change under RTNL, which softnet never
+    // takes: a worker applies them
+    let Some(net) = dev.net() else {
         return;
     };
-    let dev_weak = Arc::downgrade(dev);
-    let net_weak = Arc::downgrade(&net_arc);
-    let prefixes = opts.prefixes;
-    let work = try_arc(IrqSpinlock::new(Work::new(move || {
-        apply_ra_rtnl(&net_weak, &dev_weak, saddr, rt_lifetime, &prefixes);
-    })));
-    if let Ok(w) = work {
+    let ra = Ra {
+        router: saddr,
+        rt_lifetime,
+        prefixes: opts.prefixes,
+    };
+    let (net, dev_weak) = (Arc::downgrade(&net), Arc::downgrade(dev));
+    if let Ok(w) = try_arc(IrqSpinlock::new(Work::new(move || {
+        ra_work(&net, &dev_weak, &ra)
+    }))) {
         SYSTEM_WQ.queue_work(w);
     }
 }
 
-fn apply_ra_rtnl(
-    net_weak: &Weak<NetNamespace>,
-    dev_weak: &Weak<NetDevice>,
+/// What a router advertisement says of routes and prefixes
+struct Ra {
     router: Ipv6Addr,
     rt_lifetime: u16,
-    prefixes: &[Pio],
-) {
-    let (Some(net), Some(dev)) = (net_weak.upgrade(), dev_weak.upgrade()) else {
+    prefixes: Vec<Pio>,
+}
+
+/// Apply an advertisement to `dev`
+fn ra_work(net: &Weak<NetNamespace>, dev: &Weak<NetDevice>, ra: &Ra) {
+    let (Some(net), Some(dev)) = (net.upgrade(), dev.upgrade()) else {
         return;
     };
     let rtnl = crate::net::rtnl::lock();
-    if !dev.is_up() || dev.is_gone() || !devconf::accept_ra(&dev) {
+    apply_ra(&rtnl, &net, &dev, ra);
+}
+
+/// The routes and addresses of one router advertisement (Linux
+/// ndisc_router_discovery, addrconf_prefix_rcv)
+fn apply_ra(rtnl: &RtnlGuard, net: &Arc<NetNamespace>, dev: &Arc<NetDevice>, ra: &Ra) {
+    if !dev.is_up() || dev.is_gone() || !devconf::accept_ra(dev) {
         return;
     }
+    let (router, rt_lifetime) = (ra.router, ra.rt_lifetime);
     let now = crate::time::monotonic_ns() / 1_000_000;
 
-    // Default router entry (::/0 via router).
     if dev.in6_dev().cnf.get(ci::ACCEPT_RA_DEFRTR) != 0 {
-        let metric = dev.in6_dev().cnf.get(ci::RA_DEFRTR_METRIC).max(1) as u32;
-        if rt_lifetime > 0 {
-            let cfg = Fib6Config {
-                table: RT_TABLE_MAIN,
-                dst: Ipv6Addr::UNSPECIFIED,
-                dst_len: 0,
-                gateway: Some(router),
-                dev: Some(Arc::clone(&dev)),
-                metric,
-                rtype: RouteType::Unicast,
-                proto: RTPROT_RA,
-                flags: rtf::UP | rtf::GATEWAY | rtf::DEFAULT | rtf::ADDRCONF | rtf::EXPIRES,
-                expires_ms: now.saturating_add(u64::from(rt_lifetime) * 1000),
-                ..Fib6Config::default()
-            };
-            let _ = net.fib6.insert(&rtnl, cfg, NLM_F_CREATE | NLM_F_REPLACE);
-        } else {
-            let _ = net.fib6.delete(
-                &rtnl,
-                Fib6Config {
-                    table: RT_TABLE_MAIN,
-                    dst: Ipv6Addr::UNSPECIFIED,
-                    dst_len: 0,
-                    gateway: Some(router),
-                    dev: Some(Arc::clone(&dev)),
-                    metric: 0,
-                    proto: RTPROT_RA,
-                    ..Fib6Config::default()
-                },
-            );
+        let cfg = Fib6Config {
+            table: RT_TABLE_MAIN,
+            gateway: Some(router),
+            dev: Some(Arc::clone(dev)),
+            metric: dev.in6_dev().cnf.get(ci::RA_DEFRTR_METRIC).max(1) as u32,
+            rtype: RouteType::Unicast,
+            proto: RTPROT_RA,
+            flags: rtf::UP | rtf::GATEWAY | rtf::DEFAULT | rtf::ADDRCONF,
+            expires_ms: now.saturating_add(u64::from(rt_lifetime) * 1000),
+            ..Fib6Config::default()
+        };
+        ra_route_set(rtnl, net, cfg, rt_lifetime != 0);
+    }
+    if dev.in6_dev().cnf.get(ci::ACCEPT_RA_PINFO) != 0 {
+        for pio in &ra.prefixes {
+            apply_pio(rtnl, net, dev, pio, now);
         }
     }
+}
 
-    // Prefix Information Options: on-link routes and SLAAC addresses.
-    if dev.in6_dev().cnf.get(ci::ACCEPT_RA_PINFO) == 0 {
+/// One prefix of an advertisement: its on-link route, and the device's
+/// address in it (Linux addrconf_prefix_rcv)
+fn apply_pio(rtnl: &RtnlGuard, net: &Arc<NetNamespace>, dev: &Arc<NetDevice>, pio: &Pio, now: u64) {
+    if pio.prefix.is_link_local()
+        || pio.prefix.is_multicast()
+        || pio.prefix_len > 128
+        || pio.prefered_lft > pio.valid_lft
+    {
         return;
     }
-    for pio in prefixes {
-        if pio.prefix.is_link_local() || pio.prefix.is_multicast() || pio.prefix_len > 128 {
-            continue;
+    if pio.onlink && pio.prefix_len > 0 {
+        let cfg = Fib6Config {
+            table: RT_TABLE_MAIN,
+            dst: pio.prefix.prefix(pio.prefix_len),
+            dst_len: pio.prefix_len,
+            dev: Some(Arc::clone(dev)),
+            metric: IP6_RT_PRIO_ADDRCONF,
+            rtype: RouteType::Unicast,
+            proto: RTPROT_RA,
+            flags: rtf::UP | rtf::ADDRCONF,
+            expires_ms: match pio.valid_lft {
+                u32::MAX => 0,
+                lft => now.saturating_add(u64::from(lft) * 1000),
+            },
+            ..Fib6Config::default()
+        };
+        ra_route_set(rtnl, net, cfg, pio.valid_lft != 0);
+    }
+    let mac = dev.mac();
+    if !pio.autoconf
+        || pio.prefix_len != 64
+        || !devconf::autoconf(dev)
+        || pio.valid_lft == 0
+        || mac == [0; 6]
+    {
+        return;
+    }
+    let addr = Ipv6Addr::slaac_from_prefix(pio.prefix, mac);
+    if let Some(existing) = dev.in6_dev().find_addr(addr) {
+        existing.set_lifetime(pio.prefered_lft, pio.valid_lft);
+        return;
+    }
+    let ifa = Inet6Ifaddr::new(addr, 64);
+    ifa.set_proto(IFAPROT_KERNEL_RA);
+    ifa.set_lifetime(pio.prefered_lft, pio.valid_lft);
+    if let Ok(added) = inet6_insert_ifa(rtnl, net, dev, ifa) {
+        start_dad(net, dev, &added);
+    }
+}
+
+/// Leave the route a router advertisement speaks of as it says: the
+/// one this device has for `cfg`'s prefix and gateway is deleted unless
+/// `keep`, else its expiry becomes `cfg`'s; with none, `cfg` is added
+/// if `keep`. Another device's or router's route is not touched (Linux
+/// ndisc_router_discovery with rt6_get_dflt_router, addrconf_prefix_rcv
+/// with addrconf_get_prefix_route).
+fn ra_route_set(rtnl: &RtnlGuard, net: &NetNamespace, cfg: Fib6Config, keep: bool) {
+    match net.fib6.ra_route(&cfg) {
+        Some(e) if keep => e.set_expires(rtnl, cfg.expires_ms),
+        Some(e) => net.fib6.del_route(rtnl, &e),
+        None if keep => {
+            let _ = net.fib6.insert(rtnl, cfg, NLM_F_CREATE);
         }
-        if pio.prefered_lft > pio.valid_lft {
-            continue;
-        }
-        if pio.onlink && pio.prefix_len > 0 {
-            if pio.valid_lft > 0 {
-                let expires_ms = if pio.valid_lft == u32::MAX {
-                    0
-                } else {
-                    now.saturating_add(u64::from(pio.valid_lft) * 1000)
-                };
-                let cfg = Fib6Config {
-                    table: RT_TABLE_MAIN,
-                    dst: pio.prefix.prefix(pio.prefix_len),
-                    dst_len: pio.prefix_len,
-                    dev: Some(Arc::clone(&dev)),
-                    metric: IP6_RT_PRIO_ADDRCONF,
-                    rtype: RouteType::Unicast,
-                    proto: RTPROT_RA,
-                    flags: rtf::UP | rtf::ADDRCONF,
-                    expires_ms,
-                    ..Fib6Config::default()
-                };
-                let _ = net.fib6.insert(&rtnl, cfg, NLM_F_CREATE | NLM_F_REPLACE);
-            } else {
-                let _ = net.fib6.delete(
-                    &rtnl,
-                    Fib6Config {
-                        table: RT_TABLE_MAIN,
-                        dst: pio.prefix.prefix(pio.prefix_len),
-                        dst_len: pio.prefix_len,
-                        dev: Some(Arc::clone(&dev)),
-                        metric: 0,
-                        proto: RTPROT_RA,
-                        ..Fib6Config::default()
-                    },
-                );
-            }
-        }
-        if pio.autoconf && pio.prefix_len == 64 && devconf::autoconf(&dev) && pio.valid_lft > 0 {
-            let mac = dev.mac();
-            if mac != [0; 6] {
-                let addr = Ipv6Addr::slaac_from_prefix(pio.prefix, mac);
-                if let Some(existing) = dev.in6_dev().find_addr(addr) {
-                    existing.set_lifetime(pio.prefered_lft, pio.valid_lft);
-                } else {
-                    let ifa = Inet6Ifaddr::new(addr, 64);
-                    ifa.set_proto(IFAPROT_KERNEL_RA);
-                    ifa.set_lifetime(pio.prefered_lft, pio.valid_lft);
-                    if let Ok(added) = inet6_insert_ifa(&rtnl, &net, &dev, ifa) {
-                        start_dad(&net, &dev, &added);
-                    }
-                }
-            }
-        }
+        None => {}
     }
 }
 
