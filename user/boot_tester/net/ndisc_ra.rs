@@ -21,11 +21,18 @@
 //!   advertised prefix adds no route of its own (ipv6_add_addr), so
 //!   the prefix's on-link route stays the router's to withdraw
 
+//! - NDISC_RA_AUTO_ROUTE: an advertised prefix's on-link route is the
+//!   kernel's (RTPROT_KERNEL, addrconf_prefix_route) and expires with
+//!   the prefix's valid lifetime; the address the device made in the
+//!   prefix is not permanent, so the route stays when the address goes
+//!   (ipv6_del_addr on the reference kernel; Linux 6.19 and later
+//!   remove the route with the prefix's last address)
+
 use hk_syscall::{SOCK_RAW, sys_send};
 
 use crate::harness::T;
 use crate::net::device::vdev::{create_veth_req, ensure_vdev_modules, get_link_by_name};
-use crate::net::ipv6::add_addr6;
+use crate::net::ipv6::{add_addr6, del_addr6};
 use crate::net::ndisc_ns::{ALL_NODES, FRAME, frame, node, slla};
 use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
@@ -49,6 +56,7 @@ pub fn run_tests() {
     in_netns(b"NDISC_RA_MAX_ADDRS", max_addrs);
     in_netns(b"NDISC_RA_STATIC_PREFIX", static_prefix);
     in_netns(b"NDISC_RA_AUTO_PREFIX", auto_prefix);
+    in_netns(b"NDISC_RA_AUTO_ROUTE", auto_route);
 }
 
 /// A prefix information option: the prefix, its length, flags and
@@ -312,6 +320,51 @@ fn auto_prefix(name: &'static [u8]) -> bool {
     pio.valid = 0;
     t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
     t.eq(b"withdrawn", settle(&mut nl, 0, &|nl| on(nl)), 0);
+    close(h.tap);
+    !t.failed()
+}
+
+fn auto_route(name: &'static [u8]) -> bool {
+    const RTPROT_KERNEL: u8 = 2;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some(h) = Host::new(&mut t, &mut nl, b"ar0\0", b"ar1\0") else {
+        return false;
+    };
+    let d = h.dev;
+    let mut pio = Pio {
+        prefix: PREFIX,
+        len: 64,
+        flags: PIO_ONLINK | PIO_AUTO,
+        valid: 600,
+    };
+    pio.prefix[5] = 0xd3;
+    let prefix = pio.prefix;
+    let on = |nl: &mut Nl| count_dev(nl, prefix, 64, d);
+    t.eq(b"link-local", settle(&mut nl, 1, &|nl| addrs(nl, d)), 1);
+    t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
+    t.eq(b"address", settle(&mut nl, 2, &|nl| addrs(nl, d)), 2);
+    let left = core::cell::Cell::new((0, 0));
+    let n = count6(&mut nl, &|r| {
+        let it = r.dst == prefix && r.dst_len == 64 && r.oif == d;
+        if it {
+            left.set((r.proto, r.expires));
+        }
+        it
+    });
+    let (proto, expires) = left.get();
+    t.eq(b"one route", n, 1);
+    t.eq(b"the kernel's", proto.into(), RTPROT_KERNEL.into());
+    t.ok(b"expires", expires > 0 && expires <= 60_000, expires.into());
+    // The address the device made: the prefix and its modified EUI-64
+    let m = h.mac;
+    let mut addr = prefix;
+    addr[8..].copy_from_slice(&[m[0] ^ 2, m[1], m[2], 0xff, 0xfe, m[3], m[4], m[5]]);
+    t.eq(b"delete", del_addr6(&mut nl, d, addr, 64).into(), 0);
+    t.eq(b"address gone", addrs(&mut nl, d), 1);
+    t.eq(b"route stays", on(&mut nl), 1);
     close(h.tap);
     !t.failed()
 }

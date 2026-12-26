@@ -36,7 +36,7 @@ use crate::net::inet6::ipv6::{
 use crate::net::mib::*;
 use crate::net::rtnl::RtnlGuard;
 use crate::net::skb::{Ip6Meta, SkBuff};
-use crate::net::uapi::{NLM_F_CREATE, RT_TABLE_MAIN, RouteType};
+use crate::net::uapi::{NLM_F_CREATE, RT_TABLE_MAIN, RTPROT_KERNEL, RouteType};
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 use crate::util::error::KernelError;
@@ -828,7 +828,7 @@ fn apply_pio(rtnl: &RtnlGuard, net: &Arc<NetNamespace>, dev: &Arc<NetDevice>, pi
             dev: Some(Arc::clone(dev)),
             metric: IP6_RT_PRIO_ADDRCONF,
             rtype: RouteType::Unicast,
-            proto: RTPROT_RA,
+            proto: RTPROT_KERNEL,
             flags: rtf::UP | rtf::ADDRCONF | rtf::PREFIX_RT,
             expires_ms: match pio.valid_lft {
                 u32::MAX => 0,
@@ -849,7 +849,7 @@ fn apply_pio(rtnl: &RtnlGuard, net: &Arc<NetNamespace>, dev: &Arc<NetDevice>, pi
     }
     let addr = Ipv6Addr::slaac_from_prefix(pio.prefix, mac);
     if let Some(existing) = dev.in6_dev().find_addr(addr) {
-        existing.set_lifetime(pio.prefered_lft, pio.valid_lft);
+        existing.ra_lifetime(pio.prefered_lft, pio.valid_lft);
         return;
     }
     // "Do not allow to create too much of autoconfigured addresses;
@@ -858,7 +858,7 @@ fn apply_pio(rtnl: &RtnlGuard, net: &Arc<NetNamespace>, dev: &Arc<NetDevice>, pi
         return;
     }
     let ifa = Inet6Ifaddr::autoconf(addr, 64);
-    ifa.set_lifetime(pio.prefered_lft, pio.valid_lft);
+    ifa.ra_lifetime(pio.prefered_lft, pio.valid_lft);
     if let Ok(added) = inet6_insert_ifa(rtnl, net, dev, ifa) {
         start_dad(net, dev, &added);
     }

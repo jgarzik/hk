@@ -100,10 +100,12 @@ impl Inet6Ifaddr {
     /// (Linux addrconf_prefix_rcv_add_addr). Unlike one set by hand it
     /// brings no on-link route (Linux ipv6_add_addr adds none,
     /// inet6_addr_add does): whether the prefix is on-link is the
-    /// router's to say, with a route of its own
+    /// router's to say, with a route of its own. It is not permanent,
+    /// whatever lifetime the router gives it.
     pub fn autoconf(addr: Ipv6Addr, prefixlen: u8) -> Self {
         let mut ifa = Self::new(addr, prefixlen);
         ifa.autoconf = true;
+        ifa.set_flags(0);
         ifa.set_proto(IFAPROT_KERNEL_RA);
         ifa
     }
@@ -162,16 +164,33 @@ impl Inet6Ifaddr {
         self.meta.write().proto = v;
     }
 
+    /// The lifetimes an administrator gives it (Linux
+    /// inet6_rtm_newaddr): one valid for ever is permanent, any other
+    /// is not
     pub fn set_lifetime(&self, prefered: u32, valid: u32) {
+        let perm = match valid {
+            INFINITY_LIFE_TIME => IFA_F_PERMANENT,
+            _ => 0,
+        };
+        self.lifetime(prefered, valid, IFA_F_PERMANENT, perm);
+    }
+
+    /// The lifetimes a router advertisement gives it (Linux
+    /// addrconf_prefix_rcv_add_addr): whether it is permanent stays as
+    /// it is
+    pub fn ra_lifetime(&self, prefered: u32, valid: u32) {
+        self.lifetime(prefered, valid, 0, 0);
+    }
+
+    /// Set the lifetimes from now; of the flags, IFA_F_DEPRECATED
+    /// follows `prefered` and those in `clear` become `set`
+    fn lifetime(&self, prefered: u32, valid: u32, clear: u32, set: u32) {
         let now = now_ms();
         {
             let mut m = self.meta.write();
             m.valid_lft = valid;
             m.prefered_lft = prefered;
-            let mut add = 0u32;
-            if valid == INFINITY_LIFE_TIME {
-                add |= IFA_F_PERMANENT;
-            }
+            let mut add = set;
             if prefered == 0 {
                 add |= IFA_F_DEPRECATED;
             }
@@ -180,7 +199,7 @@ impl Inet6Ifaddr {
             let _ = self
                 .flags
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some((cur & !(IFA_F_PERMANENT | IFA_F_DEPRECATED)) | add)
+                    Some((cur & !(clear | IFA_F_DEPRECATED)) | add)
                 });
             m.tstamp_ms = now;
             if m.cstamp_ms == 0 {

@@ -237,9 +237,6 @@ Routing:
 - A duplicate IPv6 route add leaves the MTU of the route that is there
   (`Fib6Table::insert`). Linux fib6_add_rt2node takes the new route's
   (fib6_metric_set).
-- The on-link route of an advertised prefix has protocol RTPROT_RA
-  (`apply_pio`, `net/inet6/ndisc.rs`). Linux addrconf_prefix_route makes
-  it RTPROT_KERNEL.
 - An address on the loopback device, and a host address (prefix
   length 128), get no on-link prefix route (`Fib6::has_prefix_route`).
   Linux inet6_addr_add adds one for both.
@@ -252,7 +249,7 @@ Routing:
   does. Linux 6.19 and later do it for every address without
   IFA_F_NOPREFIXROUTE (ipv6_del_addr): the route of a deleted address
   with a lifetime goes with it, and so does an advertised prefix's with
-  the last address in it.
+  the last address in it. NDISC_RA_AUTO_ROUTE tests the 6.8 rule.
 - An IPv6 route is dumped without RTA_PREF (`fill_route6`,
   `net/inet6/rtnetlink.rs`). Linux rt6_fill_node always adds it.
 - A multipath route picks its hop by the addresses' hash alone
