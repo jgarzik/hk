@@ -1636,11 +1636,6 @@ layout (file splits and moves), C6 redesign.
   adapter the raw projection `util::list::Adapter::link_ptr` has, have
   each unlink return the stored pointer, and queue the pointer the run
   queue's reference came from.
-- **task: a process whose leader is a zombie stops anchoring its
-  group** (C1). `orphaned_in` (`task/pgrp.rs`) skips every zombie
-  member; Linux will_become_orphaned_pgrp skips one only if its thread
-  group is empty. A multi-threaded process whose leader has exited no
-  longer counts, and its group gets SIGHUP and SIGCONT as orphaned.
 - **mm, fs: integers cast to pointers outside the chokepoints** (C1).
   `BootHeap` (`mm/alloc/heap.rs`), `mm/alloc/vmalloc.rs`,
   `mm/alloc/vmstack.rs` and `fs/pageio/buffer.rs` turn an address into

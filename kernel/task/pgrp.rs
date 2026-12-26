@@ -93,8 +93,9 @@ pub fn sys_setsid() -> KernelResult<i64> {
 }
 
 /// Is group `pg` orphaned: no member has a parent in another group of
-/// its session (Linux will_become_orphaned_pgrp(pg, NULL); members that
-/// exited and children of the global init do not count)
+/// its session (Linux will_become_orphaned_pgrp(pg, NULL); processes
+/// that exited, every thread of them, and children of the global init
+/// do not count)
 pub fn pgrp_orphaned(pg: &crate::task::pid::Pid) -> bool {
     orphaned_in(&TASKLIST.read(), pg, None)
 }
@@ -112,7 +113,11 @@ fn orphaned_in(
     ignored: Option<&crate::task::Task>,
 ) -> bool {
     !table.pgrp(pg).any(|m| {
-        if ignored.is_some_and(|i| core::ptr::eq(i, m.task)) || m.is_zombie() {
+        // A process is gone once its leader has exited and no other
+        // thread is left (Linux: exit_state and thread_group_empty); a
+        // zombie leader with live threads still counts
+        let gone = m.is_zombie() && table.threads(m.task.pid).nth(1).is_none();
+        if ignored.is_some_and(|i| core::ptr::eq(i, m.task)) || gone {
             return false;
         }
         let Some(parent) = m.real_parent() else {
