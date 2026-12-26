@@ -1727,12 +1727,6 @@ layout (file splits and moves), C6 redesign.
   or is throttled. Linux __schedule clears it after pick_next_task,
   under the rq lock. Clear it under the lock on the switching path only;
   on the early return leave it set, or pick (`yield_cpu`).
-- **task: setreuid and setresuid leave fsuid alone unless an effective
-  id is given** (C1). `apply_resuid` and `apply_resgid` (`task/cred.rs`)
-  set fsuid or fsgid only with an effective id, so after setfsuid a
-  `setresuid(r, -1, -1)` keeps the old fsuid. Linux __sys_setreuid,
-  __sys_setresuid and the gid twins set fsuid = euid whenever they pass
-  the no-change return. Set it unconditionally there.
 - **task: a failed clone TID write prints to the kernel log** (C1).
   `do_clone` and `install_clone_tid_ptrs` (`task/fork.rs`) and
   `write_child_tid_if_needed` (`task/sched/core.rs`) call `printkln!`,
