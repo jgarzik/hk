@@ -1615,12 +1615,6 @@ layout (file splits and moves), C6 redesign.
   KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
   know; Linux lookup_user_key answers EINVAL for those (only
   keyctl_read_key turns every lookup error into ENOKEY).
-- **mm: boot tests missing for three behaviours** (C1).
-  `user/boot_tester` has no case for the OOM killer passing over a
-  vfork child (`oom_kill` `in_vfork`), for
-  `mlockall(MCL_CURRENT | MCL_ONFAULT)` leaving mapped pages
-  nonresident, or for `mincore` on a file mapping at a nonzero file
-  offset (`MINCORE_CACHE` maps at 0 only).
 
 ### C3 shared helpers
 - **boot_tester: page size is redefined per suite** (C3). The

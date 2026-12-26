@@ -59,6 +59,7 @@ pub fn run_tests() {
     test_mlockall_current();
     test_mlockall_invalid_flags();
     test_mlockall_limit();
+    test_mlockall_onfault();
     test_munlockall();
     // MAP_POPULATE, MAP_NONBLOCK, MAP_STACK tests
     test_mmap_populate();
@@ -512,6 +513,63 @@ fn mlockall_limit_child() -> u64 {
     // MCL_FUTURE alone is not measured against the limit
     if sys_mlockall(hk_syscall::MCL_FUTURE) != 0 {
         return 5;
+    }
+    0
+}
+
+/// Test: mlockall(MCL_CURRENT | MCL_ONFAULT) locks pages as they are
+/// faulted in and brings none in itself; MCL_CURRENT without it then
+/// populates them (Linux apply_mlockall_flags: VM_LOCKONFAULT, and
+/// __mm_populate skips such a mapping)
+fn test_mlockall_onfault() {
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_exit(mlockall_onfault_child());
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    crate::harness::verdict_detail(b"MLOCKALL_ONFAULT", st == 0, i64::from(st >> 8));
+}
+
+/// In a child, which every lock leaves with: four untouched pages
+fn mlockall_onfault_child() -> u64 {
+    let mut vm = Space::new();
+    let len = 4 * 4096;
+    let p = vm.mmap(
+        0,
+        len,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if p < 0 {
+        return 1;
+    }
+    let p = p as u64;
+    // The pages resident, a decimal digit each; -1 on error
+    let resident = || {
+        let mut v = [0u8; 4];
+        match hk_syscall::sys_mincore(p, len, &mut v) {
+            0 => v.iter().fold(0, |n, &b| n * 10 + i64::from(b & 1)),
+            _ => -1,
+        }
+    };
+    if sys_mlockall(MCL_CURRENT | MCL_ONFAULT) != 0 {
+        return 2;
+    }
+    if resident() != 0 {
+        return 3;
+    }
+    vm.put::<u8>(p + 4096, 1);
+    if resident() != 100 {
+        return 4;
+    }
+    if sys_mlockall(MCL_CURRENT) != 0 {
+        return 5;
+    }
+    if resident() != 1111 {
+        return 6;
     }
     0
 }

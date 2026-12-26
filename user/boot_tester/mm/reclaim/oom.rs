@@ -34,6 +34,10 @@
 //!   namespace; it is killed like any other process (Linux exempts
 //!   only the global init, oom_unkillable_task, and the kernel's
 //!   SIGKILL is forced on a namespace's init)
+//! - OOM_VFORK_SCORE: the child of a vfork, still on its parent's
+//!   address space, is not the OOM killer's to choose (Linux
+//!   oom_badness: in_vfork): its oom_score reads 0, its parent's does
+//!   not
 //! - OOM_MLOCK_KILL (hk only): mlock of more memory than there is does
 //!   not return: the process is killed, and the memory comes back
 //! - OOM_REAP_STUCK (hk only): the victim cannot die, because it
@@ -74,6 +78,8 @@ pub fn run_tests() {
     let r = in_child(rlimit_as_shm_child);
     verdict_detail(b"OOM_RLIMIT_AS_SHM_REMAP", r == 0, r);
     rlimit_memlock();
+    let r = in_child(vfork_score_child);
+    verdict_detail(b"OOM_VFORK_SCORE", r == 0, r);
     fault_kill(b"OOM_FAULT_KILL", hog);
     ns_init_kill();
     fault_kill(b"OOM_SHARED_KILL", hog_shared);
@@ -197,6 +203,33 @@ fn mlock_hog() -> u64 {
         6
     } else {
         3
+    }
+}
+
+/// A process's oom_score, then that of its vfork child while the
+/// child still runs on its address space
+fn vfork_score_child() -> u64 {
+    use core::sync::atomic::{AtomicI64, Ordering::Relaxed};
+    /// What the vfork child read (it shares this memory)
+    static CHILD: AtomicI64 = AtomicI64::new(-2);
+    let path = c"/proc/self/oom_score";
+    let own = read_int(path);
+    // SAFETY: the child only makes calls and exits
+    let c = unsafe { hk_syscall::sys_vfork() };
+    if c == 0 {
+        CHILD.store(read_int(path), Relaxed);
+        sys_exit(0);
+    }
+    let mut st = 0i32;
+    if c < 0 || sys_wait4(c, Some(&mut st), 0, None) != c || st != 0 {
+        return 1;
+    }
+    if own <= 0 {
+        return 2;
+    }
+    match CHILD.load(Relaxed) {
+        0 => 0,
+        _ => 3,
     }
 }
 

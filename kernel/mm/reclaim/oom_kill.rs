@@ -5,10 +5,13 @@
 //! enough pages.
 //!
 //! ## Badness scoring (Linux `oom_badness`)
-//! - Global init (PID 1), kernel threads (`PF_KTHREAD`), tasks with
-//!   `SIGNAL_UNKILLABLE`, exiting tasks (`PF_EXITING`), tasks whose `Mm`
-//!   has `MMF_OOM_SKIP` set, and tasks with `oom_score_adj == -1000`
-//!   (`OOM_SCORE_ADJ_MIN`) are never selected (`None`).
+//! - The global init and kernel threads (`oom_unkillable_task`),
+//!   processes with `oom_score_adj == -1000` (`OOM_SCORE_ADJ_MIN`),
+//!   those whose `Mm` has `MMF_OOM_SKIP` set or is gone, and the child
+//!   of a vfork still on its parent's address space (`in_vfork`) are
+//!   never selected (`None`). A PID namespace's init and a process on
+//!   its way out that still has its address space are scored like any
+//!   other.
 //! - Otherwise: `points = mm.oom_points() + (oom_score_adj * totalpages) / 1000`
 //!   (signed `i64`, so negative `oom_score_adj` values remain ranked against
 //!   each other as in Linux `mm/oom_kill.c`).
