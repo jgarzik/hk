@@ -1502,12 +1502,6 @@ layout (file splits and moves), C6 redesign.
   `lock_nested`, `write_nested`, `zap_group`, `set_action`,
   `init_task_signal`, `net::sock_lock::SockLock`, `Page::slab_rcu_head`.
   `doc/UNSAFE.md` lists flat `mm/*.rs` paths.
-- **tree-wide: `doc/LOCKING.md` gives wrong lock types** (C2). Spin
-  locks are written `Mutex<..>` or "spin `Mutex`" where the code type is
-  `sync::Spinlock` (`Tty.termios`, `Tty.ctrl`, `Tty.flow`, `CTTY_LOCK`,
-  `UartPort.cfg`, `HctxRun.hold`); `Sock.errq` is an `SkbQueue` there;
-  `Tctx.deferred` has no row; the printk section narrates history and
-  shows a one-argument `snapshot_and_advance`. Correct them.
 - **tree-wide: pub items used only in their own file** (C2). The crate
   is a binary, so no lint flags a `pub` or `pub(crate)` item whose only
   users are in its file (`syslog_read`, `LogBuf` in `kmsg.rs`;
