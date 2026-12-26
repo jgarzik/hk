@@ -1238,11 +1238,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: utimensat with a NULL path differs from Linux** (C1).
-  `do_utimes` (`fs/perm.rs`): a NULL pathname with AT_FDCWD is EINVAL
-  (Linux reaches getname: EFAULT), and with a real fd it accepts
-  AT_SYMLINK_NOFOLLOW and AT_EMPTY_PATH (Linux do_utimes_fd: EINVAL for
-  any flag). Mirror do_utimes; add a boot_tester case.
 - **fs: `DevId` keeps a 16-bit minor** (C1). `DevId::from_user`
   (`fs/chardev.rs`) narrows the decoded minor with `as u16`, so
   `sys_mknodat` with a larger minor aliases a low one. Linux dev_t has

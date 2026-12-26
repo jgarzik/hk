@@ -156,6 +156,7 @@ Timestamps:
 
 - [x] utime (x86-64 only, legacy)
 - [x] utimes (x86-64 only, legacy)
+- [x] futimesat (x86-64 only, legacy)
 - [x] utimensat
 
 Extended attributes:

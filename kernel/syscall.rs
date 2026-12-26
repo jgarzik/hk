@@ -401,6 +401,7 @@ define_syscalls! {
     Fsync                => ( 74,  82, crate::fs::syscall::sys_fsync),
     Ftruncate            => ( 77,  46, crate::fs::syscall::sys_ftruncate),
     Futex                => (202,  98, crate::task::futex::sys_futex),
+    Futimesat            => (261,   -, crate::fs::syscall::sys_futimesat),
     FutexWaitv           => (449, 449, crate::task::futex::sys_futex_waitv),
     GetMempolicy         => (239, 236, crate::mm::vma::mempolicy::sys_get_mempolicy),
     GetRobustList        => (274, 100, crate::task::futex::sys_get_robust_list),
@@ -660,7 +661,7 @@ mod tests {
     #[test]
     fn x86_64_table_parity() {
         let count = X86_64_SYS_TABLE.iter().filter(|e| e.is_some()).count();
-        assert_eq!(count, 323);
+        assert_eq!(count, 324);
         assert_eq!(X86_64_SYS_TABLE.len(), 471);
 
         // Arch-trap-frame/hardware syscalls stay in arch/x86_64/syscall.rs
