@@ -22,6 +22,9 @@
 //!   __DISABLED_CHAR): with IXON and no START/STOP an input NUL is data;
 //!   VEOL2 ends a line only under IEXTEN; ECHONL echoes the newline
 //!   only, not VEOL
+//! - PTY_NB_READ: input written to the master is there for the slave's
+//!   next poll and non-blocking read (Linux n_tty_poll and n_tty_read
+//!   flush the port's buffer work first)
 
 use crate::path::Path;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -215,6 +218,7 @@ pub fn run_tests() {
     report_r(b"PTY_WINSZ_CLOSE", test_winsz_close());
     report_r(b"PTY_LEADER_EXIT", test_leader_exit());
     report_r(b"PTY_NTTY_VDISABLE", test_ntty_vdisable());
+    report_r(b"PTY_NB_READ", test_nb_read());
 }
 
 static HUPS: AtomicU32 = AtomicU32::new(0);
@@ -376,6 +380,53 @@ fn test_ntty_vdisable() -> R {
             n == 1 && echo[0] == b'\n',
             n,
         )?;
+        Ok(())
+    })();
+
+    sys_close(s);
+    sys_close(m);
+    res
+}
+
+fn test_nb_read() -> R {
+    use hk_syscall::{F_SETFL, O_NONBLOCK, sys_fcntl};
+    ensure_devpts().map_err(|e| (b"mount /dev/pts" as &[u8], e))?;
+    let (m, s, _) = open_pty_pair().map_err(|e| (b"open pty" as &[u8], e))?;
+
+    let res = (|| -> R {
+        let mut t = [0u8; T_SIZE];
+        let r = sys_ioctl(s as i32, TCGETS, &mut t);
+        check(b"TCGETS", r == 0, r)?;
+        let lflag = u32_at(&t, C_LFLAG) & !(ICANON | ECHO | ISIG);
+        set_u32(&mut t, C_LFLAG, lflag);
+        t[C_CC + VMIN] = 1;
+        t[C_CC + VTIME] = 0;
+        let r = sys_ioctl(s as i32, TCSETS, &t);
+        check(b"TCSETS raw", r == 0, r)?;
+        let r = sys_fcntl(s as i32, F_SETFL, u64::from(O_RDWR | O_NONBLOCK));
+        check(b"O_NONBLOCK", r == 0, r)?;
+
+        for i in 0..400i64 {
+            let w = sys_write(m, b"z");
+            check(b"write", w == 1, w)?;
+            // Even rounds poll first, odd ones read at once
+            if i % 2 == 0 {
+                let mut pfd = PollFd {
+                    fd: s as i32,
+                    events: POLLIN,
+                    revents: 0,
+                };
+                let pr = sys_poll(core::slice::from_mut(&mut pfd), 0);
+                check(b"poll sees the input", pr == 1, i)?;
+            }
+            let mut b = [0u8; 4];
+            let n = sys_read(s, &mut b);
+            check(
+                b"non-blocking read",
+                n == 1 && b[0] == b'z',
+                if n == 1 { i } else { n },
+            )?;
+        }
         Ok(())
     })();
 

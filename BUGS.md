@@ -1699,14 +1699,6 @@ layout (file splits and moves), C6 redesign.
   `IORING_MAX_FIXED_FILES`, 1 << 15, with no rlimit test. Linux
   io_sqe_files_register allows 1 << 20 and returns EMFILE past
   RLIMIT_NOFILE. Raise the constant; add the test.
-- **tty: a non-blocking N_TTY read and poll miss input still in the flip
-  buffer** (C1). `read` (`tty/n_tty.rs`) returns EAGAIN and `poll_in`
-  reports nothing while bytes the peer wrote wait for the flip work;
-  only the `other_closed` path flushes, and nothing in N_TTY calls
-  `flip::flush_work` (`tty/flip.rs`). Linux n_tty_read and n_tty_poll
-  call tty_buffer_flush_work first, so a write then a non-blocking read
-  on a pty pair always sees the data. Flush in `read`, no lock held,
-  before the checks; give poll a sleepable flush step.
 - **keys: possession does not need SEARCH permission** (C1).
   `keyring::possessed` (`keys/keyring.rs`) grants possession of any key
   reachable from the caller's thread, process or session keyring

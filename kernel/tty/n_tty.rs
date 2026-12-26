@@ -16,7 +16,7 @@
 //! signals under it (Linux __isig under termios_rwsem). Its read, line
 //! and commit heads are published in `Tty.avail` (atomics), so poll and
 //! a reader's wait condition test for input without it (Linux
-//! input_available_p): a poll may run under a spin lock.
+//! input_available_p): the condition runs with the task state set.
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -760,7 +760,15 @@ pub fn read(tty: &Tty, file: &File, to: &mut IovDest<'_>) -> Result<usize, Kerne
     let ready = || tty.avail.ready(1) || hung() || tty.other_closed();
     let mut n = 0;
     loop {
-        if let Some(g) = copy_out(tty, to) {
+        // With nothing to read, what the port's buffer still holds goes
+        // to the line discipline first (Linux n_tty_read:
+        // tty_buffer_flush_work before it decides to return or wait),
+        // so a read right after the peer's write finds it
+        let got = copy_out(tty, to).or_else(|| {
+            super::flip::flush_work(tty);
+            copy_out(tty, to)
+        });
+        if let Some(g) = got {
             n += g.n;
             // Room was made: input held in the flip buffer may go on
             // (Linux n_tty_kick_worker)
@@ -826,8 +834,7 @@ pub fn read(tty: &Tty, file: &File, to: &mut IovDest<'_>) -> Result<usize, Kerne
 }
 
 /// Input a poll reports (Linux input_available_p for poll): a line, or
-/// VMIN bytes when VTIME is 0; takes no sleeping lock (a poll may run
-/// under a spin lock)
+/// VMIN bytes when VTIME is 0; lock-free
 pub fn poll_in(tty: &Tty) -> bool {
     let t = tty.get_termios();
     let min = if t.c_cc[VTIME] == 0 {

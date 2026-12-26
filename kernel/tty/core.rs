@@ -1070,7 +1070,12 @@ impl CharDevice for Tty {
         if self.chars_in_buffer() < serial_core::WAKEUP_CHARS && self.write_room() > 0 {
             mask |= POLLOUT | POLLWRNORM;
         }
-        if n_tty::poll_in(self) {
+        // Input still in the port's buffer goes to the line discipline
+        // before the answer (Linux n_tty_poll: tty_buffer_flush_work)
+        if n_tty::poll_in(self) || {
+            flip::flush_work(self);
+            n_tty::poll_in(self)
+        } {
             mask |= POLLIN | POLLRDNORM;
         }
         if self.other_closed() {
