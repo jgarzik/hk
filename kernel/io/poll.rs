@@ -28,10 +28,8 @@ use core::pin::Pin;
 
 use crate::fs::FileRef;
 use crate::sync::waitqueue::{WaitEntry, WaitQueue, WakeOutcome};
-use crate::task::Task;
-use crate::task::current::{INIT_TASK, current};
 use crate::task::sched::{WakeMode, try_to_wake_up};
-use crate::task::tasklist::{TaskRef, task_ref};
+use crate::task::tasklist::Wakee;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
@@ -203,7 +201,7 @@ impl PollReg {
         key: u32,
     ) -> Result<Self, KernelError> {
         let boxed = try_box(PollRegInner {
-            entry: WaitEntry::new(),
+            entry: WaitEntry::with_func(poll_wake_trampoline, 0),
             key,
             consumer,
         })?;
@@ -211,11 +209,11 @@ impl PollReg {
         // SAFETY: `raw` is uniquely owned, valid, aligned, and not yet linked
         // on any `WaitQueue`. Writing `entry` via `raw` preserves provenance
         // over the entire `PollRegInner` allocation for `poll_wake_trampoline`.
-        // The overwritten dummy `WaitEntry::new()` is unlinked so dropping it
-        // is a no-op.
+        // The overwritten placeholder entry is unlinked and owns nothing,
+        // so not dropping it loses nothing.
         unsafe {
             core::ptr::addr_of_mut!((*raw).entry).write(WaitEntry::with_func(
-                Some(poll_wake_trampoline),
+                poll_wake_trampoline,
                 raw.cast_const().expose_provenance(),
             ));
         }
@@ -265,20 +263,17 @@ pub trait PollQueue {
 // Poll Context (Per-Syscall State for poll/select)
 
 /// [`PollConsumer`] that wakes a polling task (used by [`PollContext`]).
-struct TaskWaker(Option<TaskRef>);
+struct TaskWaker(Wakee);
 
 impl TaskWaker {
     fn current() -> Self {
-        let cur = current();
-        let task = (!core::ptr::eq(&raw const *cur, &raw const INIT_TASK)).then(|| task_ref(&cur));
-        Self(task)
+        Self(Wakee::current())
     }
 }
 
 impl PollConsumer for TaskWaker {
     fn wake(&self, _key: u32) -> PollWakeAction {
-        let task: &Task = self.0.as_deref().unwrap_or(&INIT_TASK);
-        try_to_wake_up(task, WakeMode::Any);
+        try_to_wake_up(self.0.task(), WakeMode::Any);
         PollWakeAction::Keep
     }
 }

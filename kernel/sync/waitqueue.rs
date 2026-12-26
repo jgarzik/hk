@@ -50,6 +50,9 @@
 //! removes an entry clears its queue pointer last (Release): once a
 //! waiter sees it clear (Acquire) the waker no longer touches the entry.
 //!
+//! The task an entry wakes is held by reference, so an entry that is
+//! moved or leaked never names a freed task.
+//!
 //! ## Lock Ordering
 //!
 //! The queue's IrqSpinlock is taken before the task's pi_lock and the
@@ -71,11 +74,10 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::sync::IrqSpinlock;
-use crate::task::Task;
-use crate::task::current::current;
 use crate::task::sched::{
     MAX_SCHEDULE_TIMEOUT, SleepState, WakeMode, schedule_timeout, set_current_state, try_to_wake_up,
 };
+use crate::task::tasklist::Wakee;
 use crate::time::hrtimer::HrClock;
 use crate::util::error::KernelError;
 use crate::util::list::{Link, List};
@@ -122,7 +124,7 @@ pub trait WaitHandler: Sync + Sized + 'static {
     fn wake(&self, e: &WaitEntry, mode: WakeMode, key: usize) -> bool;
 }
 
-/// A task's registration on one wait queue (Linux `wait_queue_entry`)
+/// A registration on one wait queue (Linux `wait_queue_entry`)
 ///
 /// Pin it (on the stack: `pin!(WaitEntry::new())`) before linking it.
 ///
@@ -130,12 +132,12 @@ pub trait WaitHandler: Sync + Sized + 'static {
 /// `wq` is the queue the entry is linked on, or null when unlinked; it
 /// and `link` change only under that queue's lock: a linker claims the
 /// entry by setting `wq` first (null to its queue, one winner), and
-/// whoever unlinks it clears `wq` last (Release). `task` outlives the
-/// entry's time on a queue.
+/// whoever unlinks it clears `wq` last (Release).
 pub struct WaitEntry {
     link: Link,
-    /// The waiting task (the entry is unlinked before it can go away)
-    task: *const Task,
+    /// The task a wakeup wakes (`default_wake`, [`Self::wake_task`]);
+    /// none for an entry whose function wakes by other means
+    task: Option<Wakee>,
     /// WQ_EXCLUSIVE | WQ_AUTOREMOVE | WQ_ONCE; accessed solely under the
     /// owning queue's lock (`Cell`, Rule 1).
     flags: core::cell::Cell<u8>,
@@ -149,26 +151,38 @@ pub struct WaitEntry {
     _pin: PhantomPinned,
 }
 
-// SAFETY: the links and `task` are only followed under the owning
-// queue's lock (type invariant)
+// SAFETY: the links and `flags` are only touched under the owning
+// queue's lock (type invariant); the rest is `Sync`
 unsafe impl Sync for WaitEntry {}
-// SAFETY: an unlinked `WaitEntry` holds only raw pointers never
-// dereferenced until linked under a queue lock; once linked it is pinned.
+// SAFETY: an unlinked entry's link pointers are null, and a linked one
+// is pinned; the task is held by reference
 unsafe impl Send for WaitEntry {}
 
 crate::adapter!(EntryAdapter, WaitEntry, link);
 
 impl WaitEntry {
-    /// An entry for the current task (unlinked)
+    /// An entry that wakes the current task (unlinked)
     pub fn new() -> Self {
-        Self::with_func(None, 0)
+        Self::build(Some(Wakee::current()), None, 0)
     }
 
-    /// An entry whose wakeups call `func` with plain numeric `data`
-    pub fn with_func(func: Option<WakeFn>, data: usize) -> Self {
+    /// An entry of the current task whose wakeups call `func` with
+    /// plain numeric `data`; `func` wakes the task with
+    /// [`Self::wake_task`]
+    pub fn with_wake(func: WakeFn, data: usize) -> Self {
+        Self::build(Some(Wakee::current()), Some(func), data)
+    }
+
+    /// An entry of no task, whose wakeups call `func` with plain
+    /// numeric `data`
+    pub fn with_func(func: WakeFn, data: usize) -> Self {
+        Self::build(None, Some(func), data)
+    }
+
+    fn build(task: Option<Wakee>, func: Option<WakeFn>, data: usize) -> Self {
         Self {
             link: Link::new(),
-            task: &raw const *current(),
+            task,
             flags: core::cell::Cell::new(0),
             func,
             data,
@@ -189,7 +203,7 @@ impl WaitEntry {
             let owner = unsafe { &*core::ptr::with_exposed_provenance::<T>(e.data) };
             WakeOutcome::from_woke(owner.wake(e, mode, key))
         }
-        Self::with_func(Some(trampoline::<T>), owner.expose_provenance())
+        Self::with_func(trampoline::<T>, owner.expose_provenance())
     }
 
     /// Plain numeric data passed to [`WaitEntry::with_func`].
@@ -198,14 +212,13 @@ impl WaitEntry {
         self.data
     }
 
-    /// The waiting task
-    ///
-    /// # Safety
-    /// The waiting task that created `self` must still be alive (e.g.
-    /// `self` is stack-pinned in that task and unlinked before returning).
-    pub unsafe fn task(&self) -> &Task {
-        // SAFETY: the task outlives its entries (caller's contract)
-        unsafe { &*self.task }
+    /// Wake the entry's task (Linux default_wake_function, for a wake
+    /// function that filters first): true if it was woken, false also
+    /// for an entry of no task
+    pub fn wake_task(&self, mode: WakeMode) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|t| try_to_wake_up(t.task(), mode))
     }
 
     /// Linked on a queue (Linux !list_empty_careful)
@@ -241,9 +254,7 @@ impl Drop for WaitEntry {
 
 /// Wake `e`'s task (Linux default_wake_function)
 fn default_wake(e: &WaitEntry, mode: WakeMode, _key: usize) -> WakeOutcome {
-    // SAFETY: `default_wake` is only invoked for entries with `func == None`
-    // while linked under `self.head`, so the waiting task is live.
-    WakeOutcome::from_woke(try_to_wake_up(unsafe { e.task() }, mode))
+    WakeOutcome::from_woke(e.wake_task(mode))
 }
 
 /// A wait queue for blocking synchronization
@@ -978,7 +989,7 @@ mod link_tests {
         let (q1, q2) = (WaitQueue::new(), WaitQueue::new());
         let n = AtomicUsize::new(0);
         let w = pin!(WaitEntry::with_func(
-            Some(count),
+            count,
             (&raw const n).expose_provenance()
         ));
         q1.add_wait_queue(w.as_ref());
@@ -998,7 +1009,7 @@ mod link_tests {
         let (q1, q2) = (WaitQueue::new(), WaitQueue::new());
         let n = AtomicUsize::new(0);
         let w = pin!(WaitEntry::with_func(
-            Some(count),
+            count,
             (&raw const n).expose_provenance()
         ));
         let w = w.as_ref();

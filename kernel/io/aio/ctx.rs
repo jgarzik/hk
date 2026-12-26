@@ -32,7 +32,7 @@ use super::ring::AioRing;
 use crate::io::eventfd::Eventfd;
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::{WaitEntry, WaitQueue, signal_pending};
-use crate::task::sched::{SleepState, WakeMode, try_to_wake_up};
+use crate::task::sched::{SleepState, WakeMode};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::time::hrtimer::HrClock;
 use crate::uaccess::copy_to_user;
@@ -120,9 +120,7 @@ fn aio_wake(e: &WaitEntry, mode: WakeMode, key: usize) -> crate::sync::waitqueue
     if key != 0 && key < e.data() {
         return WakeOutcome::Ignore;
     }
-    // SAFETY: `e` is stack-pinned in `getevents` on the waiting task and
-    // unlinked before returning, so its task pointer is live under the queue lock.
-    WakeOutcome::from_woke(try_to_wake_up(unsafe { e.task() }, mode))
+    WakeOutcome::from_woke(e.wake_task(mode))
 }
 
 impl Kioctx {
@@ -517,7 +515,7 @@ impl Kioctx {
         }
         loop {
             let want = min - got;
-            let w = pin!(WaitEntry::with_func(Some(aio_wake), want));
+            let w = pin!(WaitEntry::with_wake(aio_wake, want));
             self.wait
                 .prepare_to_wait(w.as_ref(), SleepState::Interruptible);
             let ready = self.is_dead() || self.ready() as usize >= want;

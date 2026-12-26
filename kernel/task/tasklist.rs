@@ -78,6 +78,33 @@ pub fn task_ref(t: &Task) -> TaskRef {
     }
 }
 
+/// A task kept for a later wakeup, by a reference that keeps it alive
+/// until then; the boot task is static and in no `Arc`
+pub enum Wakee {
+    Boot,
+    Task(TaskRef),
+}
+
+impl Wakee {
+    /// The running task
+    pub fn current() -> Self {
+        let me = super::current::current();
+        if me.is(&INIT_TASK) {
+            Self::Boot
+        } else {
+            Self::Task(task_ref(&me))
+        }
+    }
+
+    /// The task
+    pub fn task(&self) -> &Task {
+        match self {
+            Self::Boot => &INIT_TASK,
+            Self::Task(t) => t,
+        }
+    }
+}
+
 /// A task with its locked fields readable (the table is locked)
 #[derive(Clone, Copy)]
 pub struct TaskView<'a> {
