@@ -163,6 +163,9 @@ pub mod sa_flags {
     pub const SA_NODEFER: u64 = 0x40000000;
     /// Handler has restorer function
     pub const SA_RESTORER: u64 = 0x04000000;
+    /// Back to SIG_DFL once the handler is entered (Linux SA_RESETHAND,
+    /// SA_ONESHOT)
+    pub const SA_RESETHAND: u64 = 0x80000000;
 }
 
 // Signal information (siginfo)
@@ -441,6 +444,19 @@ impl SigHand {
     /// none: [`action`] under a held one)
     pub fn get_action(&self, sig: Signal) -> SigAction {
         action(&SigGuard::lock(self), sig)
+    }
+
+    /// `sig`'s action for a delivery (Linux get_signal: the copy into
+    /// ksig, then SA_ONESHOT): a handler installed with SA_RESETHAND
+    /// goes back to SIG_DFL in the same hold of the siglock, its flags
+    /// and mask kept
+    pub fn take_action(&self, sig: Signal) -> SigAction {
+        let mut g = SigGuard::lock(self);
+        let a = action(&g, sig);
+        if matches!(a.handler, SigHandler::Handler(_)) && a.flags & sa_flags::SA_RESETHAND != 0 {
+            g[sig.idx()].handler = SigHandler::Default;
+        }
+        a
     }
 
     /// The (ignored, caught) masks: signals whose handler is SIG_IGN, and

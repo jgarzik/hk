@@ -1812,12 +1812,6 @@ layout (file splits and moves), C6 redesign.
   `kstack_top` is 0 (`doc/UNSAFE.md` rule 4). Keep `Task::boot` to the
   static and an `Arc`-returning test helper; assert in `current_pt_regs`
   (`PF_KTHREAD` or `kstack_top`).
-- **signal: SA_RESETHAND is accepted and never honoured** (C1).
-  sigaction stores `sa_flags` as given and `signal/` has no SA_RESETHAND
-  (SA_ONESHOT) constant: the handler stays installed after a delivery.
-  Linux get_signal resets it to SIG_DFL under siglock. Add the constant;
-  reset the action in `get_signal_to_deliver` (`signal/deliver.rs`),
-  before the frame is built.
 - **signal: init's signal protection ignores ptrace** (C1). `drops`
   (`signal/send.rs`) applies `init_ignores` to a traced task too, so a
   traced init's SIG_DFL signals never reach the tracer and
