@@ -621,12 +621,53 @@ impl RamfsInodeOps {
             children.remove(name).ok_or(KernelError::NotFound)?
         };
 
-        // Linux simple_rmdir -> simple_unlink: the times, the link
+        // Linux shmem_rmdir, simple_rmdir: the directory's "." and its
+        // ".." in the parent, then simple_unlink's times and link
+        removed_inode.dec_nlink();
+        dir.dec_nlink();
         crate::fs::libfs::simple_link_times(dir, &removed_inode);
         removed_inode.dec_nlink();
 
         Ok(())
     }
+
+    /// The link counts a rename of `src` moves (Linux shmem_rename2,
+    /// simple_rename, simple_rename_exchange), the entries renamed:
+    /// a directory counts in its parent and a replaced directory loses
+    /// its own two links, the first with its entry (`drop_link`)
+    fn rename_nlink(
+        old_dir: &Inode,
+        new_dir: &Inode,
+        src: &Inode,
+        tgt: Option<&Inode>,
+        exchange: bool,
+    ) {
+        let dir = src.mode().is_dir();
+        match tgt {
+            Some(t) if exchange => {
+                if core::ptr::eq(old_dir, new_dir) || dir == t.mode().is_dir() {
+                    return;
+                }
+                let (from, to) = if dir {
+                    (old_dir, new_dir)
+                } else {
+                    (new_dir, old_dir)
+                };
+                from.dec_nlink();
+                to.inc_nlink();
+            }
+            Some(t) if dir => {
+                t.dec_nlink();
+                old_dir.dec_nlink();
+            }
+            None if dir => {
+                old_dir.dec_nlink();
+                new_dir.inc_nlink();
+            }
+            _ => {}
+        }
+    }
+
     /// Helper for cross-directory rename operations
     fn do_cross_dir_rename(
         old_children: &mut Children,
@@ -928,6 +969,7 @@ impl InodeOps for RamfsInodeOps {
         let tgt = child(new_dir, new_name);
         self.rename_entries(old_dir, old_name, new_dir, new_name, flags)?;
         if let Some(s) = &src {
+            Self::rename_nlink(old_dir, new_dir, s, tgt.as_deref(), exchange);
             crate::fs::libfs::simple_rename_timestamp(old_dir, new_dir, s, tgt.as_deref());
         }
         Ok(())
@@ -1291,7 +1333,12 @@ fn new_inode(
             inode.set_data(RamfsInodeData::new_file())?;
             file_mapping(sb, &inode);
         }
-        Kind::Dir => inode.set_data(RamfsInodeData::new_dir())?,
+        Kind::Dir => {
+            inode.set_data(RamfsInodeData::new_dir())?;
+            // Two links, the second its "." (Linux ramfs_get_inode,
+            // shmem_get_inode)
+            inode.inc_nlink();
+        }
         Kind::Symlink(t) => {
             // Before the inode is visible (Linux inode_set_cached_link)
             inode.set_link(t.into_vec().into_boxed_slice());
@@ -1329,11 +1376,16 @@ fn add_new(
     if dir_data.children.read().contains_key(name) {
         return Err(KernelError::AlreadyExists);
     }
+    let is_dir = matches!(kind, Kind::Dir);
     let inode = new_inode(sb, kind, mode, uid, gid, time)?;
     dir_data
         .children
         .write()
         .insert(FileName::from(name), inode.clone());
+    if is_dir {
+        // Its ".." (Linux ramfs_mkdir, shmem_mkdir)
+        dir.inc_nlink();
+    }
     Ok(inode)
 }
 

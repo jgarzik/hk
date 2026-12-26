@@ -34,6 +34,13 @@
 //!   devtmpfs_init); another mount shows the same superblock; a bad
 //!   option is EINVAL, size= is parsed and dropped (Linux 6.15+; up to
 //!   6.14 reconfigure_single applied it to /dev too)
+//! - TMPFS_DIR_NLINK: a directory has two links and one more for each
+//!   subdirectory (Linux shmem_mkdir, shmem_rmdir, shmem_rename2,
+//!   simple_offset_rename_exchange): mkdir and rmdir count in the
+//!   parent, a directory renamed to another parent moves its count,
+//!   one that replaces an empty directory takes its place, an exchange
+//!   of a directory and a file across parents moves it; a removed
+//!   directory still open has none
 
 use crate::exec::busybox::contains;
 use crate::harness::T;
@@ -44,8 +51,8 @@ use core::ffi::CStr;
 use hk_syscall::Space;
 use hk_syscall::{
     LinuxStatFs, O_CREAT, O_RDWR, O_WRONLY, Stat, sys_close, sys_fallocate, sys_ftruncate,
-    sys_link, sys_mkdir, sys_mount, sys_open, sys_pread64, sys_rmdir, sys_stat, sys_statfs,
-    sys_umount2, sys_unlink, sys_write,
+    sys_link, sys_mkdir, sys_mount, sys_open, sys_pread64, sys_rename, sys_rmdir, sys_stat,
+    sys_statfs, sys_umount2, sys_unlink, sys_write,
 };
 
 const TMPFS_MAGIC: i64 = 0x0102_1994;
@@ -66,6 +73,7 @@ pub fn run_tests() {
     tmpfile();
     madv_remove();
     falloc();
+    dir_nlink();
     sys_rmdir(MP);
 }
 
@@ -500,6 +508,92 @@ fn falloc() {
     );
     sys_close(fd as u64);
     sys_unlink(c"/tmp/tmpfs_lim/f");
+    t.eq(b"umount", sys_umount2(MP, 0), 0);
+    t.done();
+}
+
+/// st_nlink of `p` (-1 if it cannot be read)
+fn nlink(p: &CStr) -> i64 {
+    let mut s = Stat::default();
+    if sys_stat(p, &mut s) != 0 {
+        return -1;
+    }
+    s.nlink() as i64
+}
+
+fn dir_nlink() {
+    const RENAME_EXCHANGE: u32 = 2;
+    let mut t = T::new(b"TMPFS_DIR_NLINK");
+    if !t.eq(b"mount", mount(c"size=64k"), 0) {
+        return t.done();
+    }
+    let (a, b) = (c"/tmp/tmpfs_lim/a", c"/tmp/tmpfs_lim/b");
+    t.eq(b"root", nlink(MP), 2);
+    t.eq(b"mkdir a", sys_mkdir(a, 0o755), 0);
+    t.eq(b"a new", nlink(a), 2);
+    t.eq(b"root +a", nlink(MP), 3);
+    t.eq(b"mkdir b", sys_mkdir(b, 0o755), 0);
+    t.eq(b"root +b", nlink(MP), 4);
+    // A file is no link of its directory
+    t.eq(b"touch", touch(c"/tmp/tmpfs_lim/a/f"), 0);
+    t.eq(b"a +file", nlink(a), 2);
+    t.eq(b"mkdir a/s", sys_mkdir(c"/tmp/tmpfs_lim/a/s", 0o755), 0);
+    t.eq(b"a +s", nlink(a), 3);
+
+    // To another parent: the count moves
+    let mv = sys_rename(c"/tmp/tmpfs_lim/a/s", c"/tmp/tmpfs_lim/b/s");
+    t.eq(b"rename a/s b/s", mv, 0);
+    t.eq(b"a -s", nlink(a), 2);
+    t.eq(b"b +s", nlink(b), 3);
+    t.eq(b"s moved", nlink(c"/tmp/tmpfs_lim/b/s"), 2);
+
+    // Onto an empty directory of another parent: the old parent loses
+    // one, the new one keeps the replaced directory's
+    t.eq(b"mkdir a/x", sys_mkdir(c"/tmp/tmpfs_lim/a/x", 0o755), 0);
+    t.eq(b"a +x", nlink(a), 3);
+    let fd = sys_open(c"/tmp/tmpfs_lim/a/x", hk_syscall::O_DIRECTORY, 0);
+    let mv = sys_rename(c"/tmp/tmpfs_lim/b/s", c"/tmp/tmpfs_lim/a/x");
+    t.eq(b"rename b/s a/x", mv, 0);
+    t.eq(b"b -s", nlink(b), 2);
+    t.eq(b"a same", nlink(a), 3);
+    let mut s = Stat::default();
+    hk_syscall::sys_fstat(fd as i32, &mut s);
+    t.eq(b"replaced dir", s.nlink() as i64, 0);
+    sys_close(fd as u64);
+
+    // Onto an empty directory of the same parent: it loses one
+    t.eq(b"mkdir a/y", sys_mkdir(c"/tmp/tmpfs_lim/a/y", 0o755), 0);
+    t.eq(b"a +y", nlink(a), 4);
+    let mv = sys_rename(c"/tmp/tmpfs_lim/a/x", c"/tmp/tmpfs_lim/a/y");
+    t.eq(b"rename a/x a/y", mv, 0);
+    t.eq(b"a -x", nlink(a), 3);
+
+    // A directory exchanged with a file of another parent
+    t.eq(b"touch b/g", touch(c"/tmp/tmpfs_lim/b/g"), 0);
+    let x = hk_syscall::sys_renameat2(
+        hk_syscall::AT_FDCWD,
+        c"/tmp/tmpfs_lim/a/y",
+        hk_syscall::AT_FDCWD,
+        c"/tmp/tmpfs_lim/b/g",
+        RENAME_EXCHANGE,
+    );
+    t.eq(b"exchange", x, 0);
+    t.eq(b"a -y", nlink(a), 2);
+    t.eq(b"b +g", nlink(b), 3);
+
+    // rmdir: the parent loses one, the directory both of its own
+    let fd = sys_open(c"/tmp/tmpfs_lim/b/g", hk_syscall::O_DIRECTORY, 0);
+    t.eq(b"rmdir b/g", sys_rmdir(c"/tmp/tmpfs_lim/b/g"), 0);
+    t.eq(b"b -g", nlink(b), 2);
+    hk_syscall::sys_fstat(fd as i32, &mut s);
+    t.eq(b"removed dir", s.nlink() as i64, 0);
+    sys_close(fd as u64);
+
+    sys_unlink(c"/tmp/tmpfs_lim/a/y");
+    sys_unlink(c"/tmp/tmpfs_lim/a/f");
+    t.eq(b"rmdir a", sys_rmdir(a), 0);
+    t.eq(b"rmdir b", sys_rmdir(b), 0);
+    t.eq(b"root back", nlink(MP), 2);
     t.eq(b"umount", sys_umount2(MP, 0), 0);
     t.done();
 }

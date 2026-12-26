@@ -1238,12 +1238,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: ramfs and tmpfs directories report nlink 1** (C1).
-  `fs/filesystems/ramfs/mod.rs`: `mkdir` bumps neither the new directory
-  nor its parent, `rmdir_entry` drops only the victim, a directory
-  rename moves no parent count. Linux shows 2 plus subdirectories
-  (ramfs_mkdir, shmem_mkdir, simple_rename), as libfs `simple_create_in`
-  does here. Fix the counts; add a boot_tester st_nlink test.
 - **fs: /proc numeric names accept "+1" and "01"** (C1). The /proc/<pid>
   lookup (`PdeDirIops::lookup`, `fs/filesystems/proc/pde.rs`) and the
   task, fd and fdinfo lookups (`fs/filesystems/proc/pid.rs`) use
