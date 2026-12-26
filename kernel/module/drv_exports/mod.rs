@@ -23,7 +23,7 @@ use core::ffi::c_void;
 
 use crate::base::core::Device;
 use crate::export_symbol;
-use crate::module::{self, Module};
+use crate::module::{self, Module, out_bytes};
 use crate::trace::{self, TraceEvent, TraceSystem, TraceSystemReg};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
@@ -290,8 +290,9 @@ pub unsafe extern "C" fn hk_get_random_bytes(buf: *mut u8, len: usize) {
     if buf.is_null() || len == 0 {
         return;
     }
-    // SAFETY: caller guarantees `buf[..len]` is valid writable memory.
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    // SAFETY: writable for `len` bytes and the caller's alone (its
+    // contract)
+    let slice = unsafe { out_bytes(buf, len) };
     let _ = crate::random::get_random_bytes(slice, 0);
 }
 export_symbol!(hk_get_random_bytes);

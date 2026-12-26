@@ -1713,17 +1713,6 @@ layout (file splits and moves), C6 redesign.
   on the key and on each keyring it descends into: a key without
   SEARCH for the caller is not possessed there, so its possessor
   permissions do not apply. Test the permission in the reach walk.
-- **module: ABI output buffers become `&mut` slices over uninitialized
-  memory** (C1). `hk_copy_from_user` (`module/drv_exports/sync.rs`),
-  `hk_get_random_bytes` (`module/drv_exports/mod.rs`),
-  `hk_iov_src_copy_from` (`module/drv_exports/chardev.rs`), `hk_bh_read`
-  (`module/blk_exports.rs`) and `hk_bio_fill_segs`
-  (`module/drv_exports/blk.rs`) ask for a "writable" pointer and build a
-  `&mut` slice over it; `copy_val_from_user`
-  (`modules/hk_mod/uaccess.rs`) passes `MaybeUninit::uninit()`, so a
-  reference to uninitialized bytes is formed (`doc/UNSAFE.md` rule 3:
-  the `# Safety` text lacks the precondition). Require initialized
-  memory and zero it in the wrapper, or write through raw pointers.
 - **module: handles made from `&T` are turned back into `Arc`** (C1).
   `ModBusOps::matches` and `uevent`, `call_devnode`
   (`module/drv_exports/dev.rs`) and `ModNetDevOps::open`

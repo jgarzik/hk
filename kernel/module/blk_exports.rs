@@ -12,7 +12,7 @@ use crate::util::error::KernelError;
 
 use super::fs_abi::{HkBdev, HkBh, HkInode, HkSb};
 use super::fs_bridge::with_inode_mmb;
-use super::{err_to_i32, set_err};
+use super::{err_to_i32, out_bytes, set_err};
 
 /// Convert a borrowed `*const HkSb` back to `&SuperBlock`.
 ///
@@ -408,8 +408,9 @@ export_symbol!(hk_bforget);
 /// `bh` must be valid; `dst` must be writable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_bh_read(bh: *const HkBh, off: usize, dst: *mut u8, len: usize) {
-    // SAFETY: caller contract.
-    let out = unsafe { core::slice::from_raw_parts_mut(dst, len) };
+    // SAFETY: writable for `len` bytes and the caller's alone (its
+    // contract)
+    let out = unsafe { out_bytes(dst, len) };
     // SAFETY: caller contract.
     unsafe { bh_ref(bh) }.read_data(off, out);
 }

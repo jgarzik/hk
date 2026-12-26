@@ -11,7 +11,7 @@ use crate::fs::chardev::{self, CharDevice, DevId};
 use crate::fs::file::{FileOps, RwFlags, generic_llseek};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::PollTable;
-use crate::module::Module;
+use crate::module::{Module, out_bytes};
 use crate::sync::RwSem;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
@@ -575,8 +575,9 @@ pub unsafe extern "C" fn hk_iov_src_copy_from(
     let out = if len == 0 {
         &mut [][..]
     } else {
-        // SAFETY: caller contract.
-        unsafe { core::slice::from_raw_parts_mut(dst, len) }
+        // SAFETY: writable for `len` bytes and the caller's alone (its
+        // contract)
+        unsafe { out_bytes(dst, len) }
     };
     match from.copy_from(out) {
         Ok(n) => {

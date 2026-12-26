@@ -605,29 +605,33 @@ pub unsafe extern "C" fn hk_bio_fill_segs(
     if bio.is_null() || out.is_null() || cap == 0 {
         return 0;
     }
-    // SAFETY: caller contract.
-    let dst = unsafe { core::slice::from_raw_parts_mut(out, cap) };
     let mut n = 0usize;
+    // Written through the pointer: the module's buffer may be
+    // uninitialized, which no `&mut [HkBioSeg]` may cover
+    let mut put = |seg: HkBioSeg| {
+        // SAFETY: `n < cap` (each walk below takes at most `cap`), so
+        // the entry is inside the buffer the caller says is writable
+        unsafe { out.add(n).write(seg) };
+        n += 1;
+    };
     // SAFETY: caller guarantees `bio` is live.
     match unsafe { decode_ref(bio) } {
         HkBioRef::Bio(b) => {
             for s in b.segs.iter().take(cap) {
-                dst[n] = HkBioSeg {
+                put(HkBioSeg {
                     frame: s.frame,
                     offset: s.offset,
                     len: s.len,
-                };
-                n += 1;
+                });
             }
         }
         HkBioRef::Rq(r) => {
             for s in r.segs().take(cap) {
-                dst[n] = HkBioSeg {
+                put(HkBioSeg {
                     frame: s.frame,
                     offset: s.offset,
                     len: s.len,
-                };
-                n += 1;
+                });
             }
         }
     }
