@@ -158,7 +158,8 @@ impl NsProxy {
     /// For each CLONE_NEW* flag set, create a new namespace.
     /// For flags not set, share the existing namespace. `fs` is the fs
     /// context a new mount namespace moves to the copies of its root's
-    /// and cwd's mounts.
+    /// and cwd's mounts. `self` is the caller's: CLONE_NEWPID is EINVAL
+    /// unless the caller is in the pid namespace its children get.
     pub fn copy(&self, flags: u64, fs: Option<&crate::fs::FsStruct>) -> KernelResult<Arc<Self>> {
         // First: every new namespace is owned by it (Linux
         // create_new_namespaces' user_ns, the new creds')
@@ -181,6 +182,17 @@ impl NsProxy {
         };
 
         let pid_ns = if flags & CLONE_NEWPID != 0 {
+            // Only from inside the namespace the children are made in
+            // (Linux copy_pid_ns): one made by unshare that no child
+            // entered yet would be left with no init, and its
+            // descendants with it
+            let inside = core::ptr::eq(
+                crate::task::pid::current_pid_ns(),
+                Arc::as_ptr(self.pid_ns.passive()),
+            );
+            if !inside {
+                return Err(KernelError::InvalidArgument);
+            }
             NsActive::new_initial(PidNamespace::clone_ns(self.pid_ns.passive(), &user_ns)?)
         } else {
             self.pid_ns.clone()

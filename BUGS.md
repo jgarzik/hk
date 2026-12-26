@@ -1650,13 +1650,6 @@ layout (file splits and moves), C6 redesign.
   bounds only; with a corrupt or non-frame `rbp` the aligned read of
   two words is undefined. Linux's frame-pointer unwinders stop at a
   misaligned frame pointer.
-- **ns: a second CLONE_NEWPID makes a pid namespace with no init**
-  (C1). `NsProxy::copy` (`ns/mod.rs`) creates the new pid namespace
-  below `pid_ns` (the one for children) whatever the caller's own is.
-  After `unshare(CLONE_NEWPID)`, another unshare or a
-  `clone(CLONE_NEWPID)` nests a namespace under one that has no init,
-  whose first task cannot fork. Linux copy_pid_ns: EINVAL unless
-  task_active_pid_ns(current) is the namespace being copied.
 - **task: a process whose leader is a zombie stops anchoring its
   group** (C1). `orphaned_in` (`task/pgrp.rs`) skips every zombie
   member; Linux will_become_orphaned_pgrp skips one only if its thread

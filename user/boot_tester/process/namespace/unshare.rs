@@ -4,6 +4,9 @@
 //! - unshare(2) - create new namespace(s) for current process
 //! - setns(2) - join existing namespace via file descriptor
 //! - /proc/<pid>/ns/<type>: links reading "<type>:[<inum>]" (NS_LINK)
+//! - PIDNS_UNSHARE_TWICE: a second unshare(CLONE_NEWPID) before a
+//!   child entered the first new namespace is EINVAL (Linux
+//!   copy_pid_ns), and an unshare that fails so changes no namespace
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{linux_at_least, print, print_num, println};
@@ -11,9 +14,9 @@ use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
     CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, O_CREAT, O_RDONLY,
-    O_WRONLY, Stat, UtsName, sys_chdir, sys_close, sys_exit, sys_fork, sys_mkdir, sys_mount,
-    sys_open, sys_pivot_root, sys_sethostname, sys_setns, sys_stat, sys_umount2, sys_uname,
-    sys_unshare, sys_wait4,
+    O_WRONLY, Stat, UtsName, sys_chdir, sys_close, sys_exit, sys_fork, sys_getpid, sys_mkdir,
+    sys_mount, sys_open, sys_pivot_root, sys_sethostname, sys_setns, sys_stat, sys_umount2,
+    sys_uname, sys_unshare, sys_wait4,
 };
 
 const EINVAL: i64 = -22;
@@ -28,6 +31,7 @@ pub fn run_tests() {
     test_unshare_newpid();
     test_unshare_newuser();
     in_child(b"PIDNS_ENOSPC", pidns_depth);
+    in_child(b"PIDNS_UNSHARE_TWICE", pidns_twice);
     test_unshare_newns();
     test_setns_ebadf();
     test_setns_uts();
@@ -369,6 +373,40 @@ fn pidns_depth() -> i32 {
         }
     }
     52
+}
+
+/// The pid namespace a task's children get can be replaced only from
+/// inside it: once unshare(CLONE_NEWPID) made one, a second (which
+/// would leave the first with no init) is EINVAL (Linux copy_pid_ns:
+/// task_active_pid_ns(current) != old_ns). A call that fails there
+/// installs none of the namespaces it asked for, and the namespace
+/// made first still gets its init.
+fn pidns_twice() -> i32 {
+    if sys_unshare(CLONE_NEWPID) != 0 {
+        return 1;
+    }
+    if sys_unshare(CLONE_NEWPID) != EINVAL {
+        return 2;
+    }
+    let before = ns_stat(c"/proc/self/ns/uts");
+    if sys_unshare(CLONE_NEWUTS | CLONE_NEWPID) != EINVAL {
+        return 3;
+    }
+    if !before.1 || ns_stat(c"/proc/self/ns/uts") != before {
+        return 4;
+    }
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_exit(u64::from(sys_getpid() != 1));
+    }
+    let mut ws: i32 = 0;
+    if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid {
+        return 5;
+    }
+    if ws != 0 {
+        return 6;
+    }
+    0
 }
 
 /// Test: unshare(CLONE_NEWUSER) creates new user namespace
