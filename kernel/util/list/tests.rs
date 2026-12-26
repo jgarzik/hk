@@ -192,6 +192,9 @@ struct WNode {
     list: *const crate::sync::Spinlock<WeakList<WNodeA>>,
 }
 crate::adapter!(WNodeA, WNode, link);
+// SAFETY: `WNode`'s Drop unlinks it under the list's lock before
+// anything else
+unsafe impl WeakAdapter for WNodeA {}
 // SAFETY: the tests use the list pointer only under its lock
 unsafe impl Send for WNode {}
 // SAFETY: as above

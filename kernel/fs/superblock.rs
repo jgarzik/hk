@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use crate::sync::rcu::{RcuOnceArc, RcuReadGuard};
 use crate::sync::{LockedBy, UniqueOwner};
 use crate::sync::{SpinRwLock, Spinlock};
-use crate::util::list::{Adapter, Link, WeakList};
+use crate::util::list::{Link, WeakAdapter, WeakList};
 use ::core::mem::ManuallyDrop;
 use ::core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -435,6 +435,15 @@ impl Drop for WriteAccess {
 crate::adapter!(pub SListA, SuperBlock, s_list);
 crate::adapter!(pub SInstanceA, SuperBlock, s_instances);
 crate::adapter!(pub MntInstanceA, super::mount::Mount, mnt_instance);
+// SAFETY: `SuperBlock`'s Drop takes itself off super_blocks and its
+// type's fs_supers under `SB_LOCK` before any field goes
+unsafe impl WeakAdapter for SListA {}
+// SAFETY: as `SListA`
+unsafe impl WeakAdapter for SInstanceA {}
+// SAFETY: a mount's one teardown (`Mount::cleanup`, from its Drop or
+// from the mntput that doomed it) takes it off its superblock's
+// `s_mounts` under that lock first
+unsafe impl WeakAdapter for MntInstanceA {}
 
 /// What sb_lock guards (Linux sb_lock): the list of every superblock
 /// (Linux super_blocks) and, through [`FsSupers`], each type's
@@ -784,7 +793,7 @@ fn sb_add(l: &mut SbLists, sb: &Arc<SuperBlock>) {
 /// __iterate_supers' step: skip SB_DYING, refcount_inc_not_zero); `cur`
 /// is held, so still listed. A dying one is skipped before any
 /// reference is taken: none is dropped under the lock.
-fn next_live<A: Adapter<Item = SuperBlock>>(
+fn next_live<A: WeakAdapter<Item = SuperBlock>>(
     cur: Option<&Arc<SuperBlock>>,
     on: impl Fn(&SbLists) -> &WeakList<A>,
 ) -> Option<Arc<SuperBlock>> {
@@ -832,7 +841,7 @@ pub fn iterate_supers_trylock(f: impl FnMut(&Arc<SuperBlock>)) {
     walk(f, |l| &l.supers, super_trylock_shared);
 }
 
-fn walk<A: Adapter<Item = SuperBlock>>(
+fn walk<A: WeakAdapter<Item = SuperBlock>>(
     mut f: impl FnMut(&Arc<SuperBlock>),
     on: impl Fn(&SbLists) -> &WeakList<A>,
     lock: for<'a> fn(&'a SuperBlock) -> Option<sync::RwSemReadGuard<'a, ()>>,

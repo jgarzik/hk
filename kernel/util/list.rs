@@ -1017,6 +1017,15 @@ impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> Default for OwnedList<A, P> {
     }
 }
 
+/// An [`Adapter`] whose items may be on a [`WeakList`]
+///
+/// # Safety
+/// `Item`'s `Drop` unlinks the item from every [`WeakList`] it is on
+/// through this link, under that list's lock, before any of its fields
+/// is dropped; and nothing else drops a linked item's fields. A
+/// [`WeakEntry`] hands out `&Item` on the strength of this alone.
+pub unsafe trait WeakAdapter: Adapter {}
+
 /// A [`List`] that holds a `Weak` reference to each entry: for objects
 /// that stay listed for their whole life and leave the list in their
 /// teardown (Linux super_blocks and fs_supers, whose entries
@@ -1026,23 +1035,24 @@ impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> Default for OwnedList<A, P> {
 /// (Linux SB_DYING, I_FREEING): [`WeakEntry::upgrade`] fails for it
 /// (refcount_inc_not_zero).
 ///
-/// The item's owner keeps the contract the walkers rely on: every
-/// entry leaves the list (`remove`) under its lock as the first step of
-/// its `Drop`, before any field is dropped, so a linked entry is never
-/// a dropped value. The list's `Weak` keeps the allocation, which is
-/// what lets an entry be upgraded from its link.
+/// The item's type keeps the contract the walkers rely on, and says
+/// so by implementing [`WeakAdapter`]: every entry leaves the list
+/// (`remove`) under its lock as the first step of its `Drop`, before
+/// any field is dropped, so a linked entry is never a dropped value.
+/// The list's `Weak` keeps the allocation, which is what lets an entry
+/// be upgraded from its link.
 ///
 /// # Invariants
 /// Every item on `list` was inserted with `Weak::into_raw`: the list
 /// holds that weak reference until the item leaves it through
 /// `from_raw`.
-pub struct WeakList<A: Adapter> {
+pub struct WeakList<A: WeakAdapter> {
     list: List<A>,
     /// It drops `Weak<Item>`s wherever it goes: Send/Sync as Weak's
     _owns: PhantomData<Weak<A::Item>>,
 }
 
-impl<A: Adapter> WeakList<A> {
+impl<A: WeakAdapter> WeakList<A> {
     pub const fn new() -> Self {
         Self {
             list: List::new(),
@@ -1059,8 +1069,8 @@ impl<A: Adapter> WeakList<A> {
     pub fn push_back(&mut self, item: &Arc<A::Item>) {
         assert!(A::link(item).claim(), "WeakList: item already linked");
         // SAFETY: unlinked and claimed for this insert (the CAS); the
-        // weak reference keeps the allocation, and the owner unlinks it
-        // before it is dropped (type contract)
+        // weak reference keeps the allocation, and the item unlinks
+        // itself before it is dropped (`WeakAdapter`)
         unsafe { self.list.push_back(Weak::into_raw(Arc::downgrade(item))) };
     }
 
@@ -1115,19 +1125,19 @@ impl<A: Adapter> WeakList<A> {
     }
 }
 
-impl<A: Adapter> Drop for WeakList<A> {
+impl<A: WeakAdapter> Drop for WeakList<A> {
     fn drop(&mut self) {
         while self.pop_front().is_some() {}
     }
 }
 
 /// Iterator over a [`WeakList`]'s entries
-pub struct WeakIter<'a, A: Adapter> {
+pub struct WeakIter<'a, A: WeakAdapter> {
     list: &'a WeakList<A>,
     cur: Option<*const A::Item>,
 }
 
-impl<'a, A: Adapter> Iterator for WeakIter<'a, A> {
+impl<'a, A: WeakAdapter> Iterator for WeakIter<'a, A> {
     type Item = WeakEntry<'a, A>;
     fn next(&mut self) -> Option<WeakEntry<'a, A>> {
         let p = self.cur?;
@@ -1142,18 +1152,18 @@ impl<'a, A: Adapter> Iterator for WeakIter<'a, A> {
 /// # Invariants
 /// `p` is on the list borrowed for 'a, which holds a weak reference to
 /// it from `Weak::into_raw`.
-pub struct WeakEntry<'a, A: Adapter> {
+pub struct WeakEntry<'a, A: WeakAdapter> {
     p: *const A::Item,
     _l: PhantomData<&'a WeakList<A>>,
 }
 
-impl<'a, A: Adapter> WeakEntry<'a, A> {
+impl<'a, A: WeakAdapter> WeakEntry<'a, A> {
     /// The item, possibly in its teardown (its last strong reference
     /// gone, its `Drop` waiting for the list's lock): only what stays
     /// valid until that `Drop` unlinks it may be used (no field has
     /// been dropped yet; Linux reads a dying sb under sb_lock likewise)
     pub fn get(&self) -> &'a A::Item {
-        // SAFETY: listed, so not dropped (type contract: an entry leaves
+        // SAFETY: listed, so not dropped (`WeakAdapter`: an entry leaves
         // the list before any of it is dropped, under the lock the
         // borrowed list stands for)
         unsafe { &*self.p }

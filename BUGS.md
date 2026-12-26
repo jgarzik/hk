@@ -1737,14 +1737,6 @@ layout (file splits and moves), C6 redesign.
   outside the reference's provenance (`doc/UNSAFE.md` rule 7). Linux:
   ArcBorrow. Give the `BusOps`, `ClassOps` and `NetDeviceOps` methods
   `&Arc<T>` and pass `Arc::as_ptr`, as `probe` does.
-- **util: `WeakList` pushes are safe but rely on the item's `Drop`**
-  (C1). `WeakEntry::get` (`util/list.rs`) returns `&Item` from a list
-  that holds only a `Weak`; that is sound only if every item unlinks
-  itself under the list's lock first thing in its `Drop`, a contract
-  `push_back` and `push_front` (safe, for any `Adapter`) keep in prose
-  (`doc/UNSAFE.md` rule 4). Users: `fs/superblock.rs`,
-  `net/unix/mod.rs`, `module/fs_bridge.rs`. Make the pushes `unsafe fn`,
-  or bound the item by an `unsafe trait` with that contract.
 
 ### C2 hygiene
 - **fs: the `fs/posix_lock.rs` module doc says POSIX locks go on exec**

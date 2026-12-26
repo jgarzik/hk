@@ -100,7 +100,7 @@ use crate::net::{NetNamespace, NetRef};
 use crate::sync::Mutex as SMutex;
 use crate::sync::waitqueue::{WaitEntry, WaitQueue};
 use crate::util::error::KernelError;
-use crate::util::list::{Link, OwnedList, WeakList};
+use crate::util::list::{Link, OwnedList, WeakAdapter, WeakList};
 use core::pin::Pin;
 
 use scm::{Creds, FpList};
@@ -361,6 +361,12 @@ const UNIX_HASH_MOD: u32 = UNIX_HASH_SIZE as u32 - 1;
 
 crate::adapter!(UnixNode, UnixSock, node);
 crate::adapter!(UnixBindNode, UnixSock, bind_node);
+// SAFETY: `UnixSock`'s Drop takes it out of its namespace's table under
+// the bucket lock before any field goes (a released socket left it at
+// release)
+unsafe impl WeakAdapter for UnixNode {}
+// SAFETY: as `UnixNode`, for the bound-socket table (`unhash_bsd`)
+unsafe impl WeakAdapter for UnixBindNode {}
 
 /// A hash bucket: sockets linked through `node` (or `bind_node`), held
 /// weakly (Linux __sk_add_node takes no reference); a socket leaves it
