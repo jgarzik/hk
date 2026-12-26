@@ -1373,7 +1373,7 @@ mod tests {
         let child = child_dyn
             .as_any()
             .downcast_ref::<TcpSock>()
-            .expect("child is unified TcpSock");
+            .expect("child is a TcpSock");
         assert_eq!(child.sk_family, Family::Inet6);
         assert_eq!(child.af_ops().wire_family(), Family::Inet);
         assert_eq!(child.af_ops().hdr_len(), 40);

@@ -1232,8 +1232,8 @@ mod tests {
 #[cfg(test)]
 mod tcp_cb_tests {
     /// TCP's per-skb state fits Linux's 48-byte skb->cb, which every
-    /// skb of every protocol carries; and `SkBuff` stays compact after
-    /// adding family-neutral `NetMeta` and `IpAddr` error/datagram metadata.
+    /// skb of every protocol carries; and `SkBuff` stays compact with
+    /// its family-neutral `NetMeta` and `IpAddr` error/datagram metadata.
     #[test]
     fn tcp_cb_fits_linux_cb() {
         assert!(core::mem::size_of::<super::TcpSkbCb>() <= 48);
