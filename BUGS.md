@@ -1299,6 +1299,15 @@ layout (file splits and moves), C6 redesign.
   empty. Linux detaches the old VMAs and puts them back when the new
   mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
   the new VMA with `insert_prepare` before the unmap.
+- **net: a DAD Neighbor Solicitation's destination is not checked**
+  (C1). `recv_ns` (`net/inet6/ndisc.rs`) takes the packet's destination
+  and ignores it. Linux ndisc_recv_ns drops a solicitation from the
+  unspecified address whose destination is not a solicited-node
+  multicast address ("bad DAD packet (wrong destination)", RFC 4861
+  7.1.1); here one sent to a unicast or all-nodes address fails the
+  tentative address or draws the defending advertisement. Drop it when
+  the source is unspecified and the destination is not solicited-node
+  multicast.
 
 ### C2 hygiene
 

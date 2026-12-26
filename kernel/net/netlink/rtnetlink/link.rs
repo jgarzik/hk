@@ -1054,8 +1054,7 @@ fn gso_set(dev: &NetDevice, i: usize, v: u32) {
 
 /// Linux `dev_set_alias`: `EINVAL` at `IFALIASZ` bytes or more, an empty one
 /// clears it.
-fn dev_set_alias(r: &RtnlGuard, dev: &NetDevice, al: &[u8]) -> Result<(), KernelError> {
-    let _ = r;
+fn dev_set_alias(_rtnl: &RtnlGuard, dev: &NetDevice, al: &[u8]) -> Result<(), KernelError> {
     if al.len() >= IFALIASZ {
         return Err(KernelError::InvalidArgument);
     }

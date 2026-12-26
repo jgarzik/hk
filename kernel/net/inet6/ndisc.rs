@@ -427,8 +427,8 @@ pub fn ndisc_rcv(
 
     match hdr.icmp6_type {
         icmp6_ty::NEIGHBOR_SOLICITATION => recv_ns(net, dev, saddr, daddr, &raw),
-        icmp6_ty::NEIGHBOR_ADVERTISEMENT => recv_na(net, dev, saddr, daddr, &raw),
-        icmp6_ty::ROUTER_ADVERTISEMENT => recv_ra(net, dev, saddr, &raw),
+        icmp6_ty::NEIGHBOR_ADVERTISEMENT => recv_na(dev, daddr, &raw),
+        icmp6_ty::ROUTER_ADVERTISEMENT => recv_ra(dev, saddr, &raw),
         icmp6_ty::REDIRECT => recv_redirect(dev, saddr, &raw),
         _ => {}
     }
@@ -518,13 +518,7 @@ fn recv_ns(
     }
 }
 
-fn recv_na(
-    net: &NetNamespace,
-    dev: &Arc<NetDevice>,
-    _saddr: Ipv6Addr,
-    daddr: Ipv6Addr,
-    raw: &[u8],
-) {
+fn recv_na(dev: &Arc<NetDevice>, daddr: Ipv6Addr, raw: &[u8]) {
     if raw.len() < 24 {
         return;
     }
@@ -583,10 +577,9 @@ fn recv_na(
     if let Some(n) = n {
         let _ = nd_tbl().update(&n, opts.tllao, new_state, uflags, 0);
     }
-    let _ = net;
 }
 
-fn recv_ra(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
+fn recv_ra(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
     if raw.len() < 16 || !saddr.is_link_local() || !devconf::accept_ra(dev) {
         return;
     }
@@ -630,7 +623,6 @@ fn recv_ra(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]
     };
     let dev_weak = Arc::downgrade(dev);
     let net_weak = Arc::downgrade(&net_arc);
-    let _ = net;
     let prefixes = opts.prefixes;
     let work = try_arc(IrqSpinlock::new(Work::new(move || {
         apply_ra_rtnl(&net_weak, &dev_weak, saddr, rt_lifetime, &prefixes);

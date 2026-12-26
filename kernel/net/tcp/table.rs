@@ -444,7 +444,6 @@ impl EhKey {
 /// namespace's identity in them (Linux net_eq)
 #[derive(Default)]
 pub struct TcpTables {
-    _id: u8,
     /// The namespace's Fast Open keys (Linux net->ipv4.tcp_fastopen_ctx,
     /// replaced whole: tcp_fastopen_reset_cipher); leaf
     fastopen_ctx: Spinlock<Option<super::fastopen::Ctx>>,
