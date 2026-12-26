@@ -318,9 +318,10 @@ impl LocalTimerOps for X86_64Arch {
     const TIMER_VECTOR: u8 = interrupts::LAPIC_TIMER_VECTOR;
 
     unsafe fn init_local_interrupt_controller(base_virt: u64) {
-        // SAFETY: caller guarantees `base_virt` is the mapped LAPIC MMIO page.
+        // SAFETY: caller guarantees `base_virt` is the mapped LAPIC MMIO
+        // page, on the boot CPU before the others start
         unsafe {
-            lapic::LocalApic::new(base_virt);
+            lapic::LocalApic::init(base_virt);
         }
     }
 

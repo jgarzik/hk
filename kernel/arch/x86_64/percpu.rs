@@ -144,9 +144,9 @@ pub fn try_current_cpu() -> Option<&'static ArchPerCpu> {
 /// Initialize per-CPU data for the BSP (CPU 0)
 ///
 /// This must be called early in boot, before any per-CPU access.
-pub fn init_bsp(apic_id: u8) {
+pub fn init_bsp(apic_id: u32) {
     let percpu = get_percpu(0);
-    percpu.init(0, u32::from(apic_id), true);
+    percpu.init(0, apic_id, true);
 
     // Set GS base to point to our per-CPU data; no user GS base yet
     set_gs_base(percpu.as_ptr() as u64);
@@ -163,13 +163,13 @@ pub fn init_bsp(apic_id: u8) {
 ///
 /// Called by the AP after it has set up its GDT and stack.
 /// Returns the CPU ID assigned to this AP.
-pub fn init_ap(apic_id: u8) -> u32 {
+pub fn init_ap(apic_id: u32) -> u32 {
     // Atomically claim the next CPU ID
     let cpu_id = CPU_COUNT.fetch_add(1, Ordering::SeqCst);
     assert!((cpu_id as usize) < MAX_CPUS, "Too many CPUs");
 
     let percpu = get_percpu(cpu_id);
-    percpu.init(cpu_id, u32::from(apic_id), false);
+    percpu.init(cpu_id, apic_id, false);
 
     // Set GS base to point to our per-CPU data; no user GS base yet
     set_gs_base(percpu.as_ptr() as u64);

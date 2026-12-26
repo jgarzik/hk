@@ -1065,6 +1065,12 @@ commands do.
 - Every I/O APIC line goes to the boot CPU (no affinity, no irqbalance
   interface: no /proc/irq/N/smp_affinity).
 - MSI cannot name an APIC id above 255 (no interrupt remapping).
+- x2APIC mode (`arch/x86_64/lapic.rs`) runs only under KVM, where the
+  boot test covers it. Untested: x2APIC that firmware enabled on bare
+  metal, which `choose_x2apic` switches back to xAPIC (`x2apic_disable`)
+  or keeps when firmware locked it (`x2apic_locked`). Not done: KVM's
+  extended MSI destination ids (Linux kvm_msi_ext_dest_id, APIC ids up
+  to 32767); a CPU above 255 is not started.
 - A BAR the firmware left unassigned gets an address from a fixed
   window, not from the host bridge's `_CRS` less what is reserved (Linux
   pci_assign_unassigned_resources): it can land on the ECAM region
@@ -1268,12 +1274,6 @@ layout (file splits and moves), C6 redesign.
   pushes to a `Vec`, where Linux returns ENOMEM (__split_vma, dup_mmap);
   `remove_range` and `split_at` ignore a failed split. Allocate fallibly
   and return ENOMEM; merge `split_at` into `split_at_checked`.
-- **arch: x2APIC is partly wired** (C1). `X2APIC`
-  (`arch/x86_64/lapic.rs`) switches only `send_ipi` to the MSR; `eoi`,
-  `id`, the timer, `send_init` and `send_sipi` use MMIO, which is off
-  once firmware enables x2APIC; APIC ids pass through `u8` parameters.
-  Route every LAPIC register through one accessor and carry ids as
-  `u32`, or refuse x2APIC explicitly.
 - **io: anonymous pipe read end hides POLLHUP while data is buffered**
   (C1). `PipeReadFileOps::poll` (`io/pipe.rs`) sets POLLHUP only when
   the mask is empty; Linux pipe_poll sets it whenever there are no
