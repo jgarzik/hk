@@ -38,9 +38,11 @@ pub fn run_tests() {
     report_r(b"SCHED_SETSCHEDULER_PRIO_PERM", setscheduler_prio_perm());
     report_r(b"SCHED_AFFINITY_NEG_PID", sched_affinity_neg_pid());
     report_r(b"SCHED_PRIORITY_MIN_MAX", sched_priority_min_max());
+    report_r(b"IOPRIO_UNSET", ioprio_unset());
     test_ioprio_get_set();
     report_r(b"IOPRIO_NONE_LEVEL", ioprio_none_level());
     report_r(b"IOPRIO_PGRP", ioprio_pgrp());
+    report_r(b"IOPRIO_PGRP_NONE", ioprio_pgrp_none());
     report_r(b"PRIO_BAD_WHICH", prio_bad_which());
 }
 
@@ -403,6 +405,51 @@ fn ioprio_pgrp() -> R {
     // The group left with its only member
     let r = sys_ioprio_get(IOPRIO_WHO_PGRP, pid as i32);
     check(b"no such group", r == ESRCH, r)
+}
+
+/// A task whose I/O priority was never set reads as class none, level
+/// 0 (Linux IOPRIO_DEFAULT, get_task_raw_ioprio); run before any test
+/// here sets one
+fn ioprio_unset() -> R {
+    let r = sys_ioprio_get(IOPRIO_WHO_PROCESS, 0);
+    check(b"never set", r == 0, r)
+}
+
+/// ioprio_get of a process group reads a member of class none as the
+/// best-effort level its nice value gives, (nice + 20) / 5 (Linux
+/// __get_task_ioprio: the group's best is taken over those), while
+/// ioprio_get of the process itself is the raw value
+fn ioprio_pgrp_none() -> R {
+    let be = |nice: i64| i64::from(ioprio_prio_value(IOPRIO_CLASS_BE, ((nice + 20) / 5) as u16));
+    let pid = sys_fork();
+    if pid == 0 {
+        let mut bad = 0;
+        if sys_setpgid(0, 0) != 0 {
+            bad |= 1;
+        }
+        if sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, 0) != 0 {
+            bad |= 2;
+        }
+        if sys_ioprio_get(IOPRIO_WHO_PROCESS, 0) != 0 {
+            bad |= 4;
+        }
+        // The raw getpriority(2) is 20 - nice
+        let nice = 20 - sys_getpriority(PRIO_PROCESS, 0);
+        if sys_ioprio_get(IOPRIO_WHO_PGRP, 0) != be(nice) {
+            bad |= 8;
+        }
+        if sys_setpriority(PRIO_PROCESS, 0, 10) != 0 {
+            bad |= 16;
+        }
+        if sys_ioprio_get(IOPRIO_WHO_PGRP, 0) != be(10) {
+            bad |= 32;
+        }
+        sys_exit(bad);
+    }
+    check(b"fork", pid > 0, pid)?;
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    check(b"child status", st == 0, i64::from(st))
 }
 
 /// getpriority and setpriority check `which` before `who` (Linux:

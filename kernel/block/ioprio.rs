@@ -30,8 +30,13 @@ pub const IOPRIO_PRIO_MASK: u16 = (1 << IOPRIO_CLASS_SHIFT) - 1;
 /// bits above them up to the class are hints
 pub const IOPRIO_LEVEL_MASK: u16 = 7;
 
-/// Default I/O priority (best-effort class, level 4)
-pub const IOPRIO_DEFAULT: IoPrio = ioprio_prio_value(IOPRIO_CLASS_BE, 4);
+/// No I/O priority set (Linux IOPRIO_DEFAULT: class none, level 0):
+/// what ioprio_get reports of a task that never set one, whose I/O
+/// runs at the priority its scheduling gives ([`sched_ioprio`])
+pub const IOPRIO_DEFAULT: IoPrio = ioprio_prio_value(IOPRIO_CLASS_NONE, 0);
+
+/// The middle best-effort level (Linux IOPRIO_BE_NORM): a nice 0 task's
+const IOPRIO_BE_NORM: u16 = 4;
 
 /// Extract priority class from ioprio value
 #[inline]
@@ -72,7 +77,7 @@ pub struct IoContext {
 }
 
 impl IoContext {
-    /// Create a new I/O context with default priority
+    /// Create a new I/O context with no priority set
     pub fn new() -> Self {
         Self {
             ioprio: AtomicU16::new(IOPRIO_DEFAULT),
@@ -119,11 +124,37 @@ pub fn set_task_io_context(t: &Task, ctx: Arc<IoContext>) {
     drop(t.task_lock().set_io_context(Some(ctx)));
 }
 
-/// Task `t`'s I/O priority, none if it has no I/O context (Linux
-/// __get_task_ioprio under task_lock); nothing is counted, so a caller
-/// may hold TASKLIST
-fn task_ioprio(t: &Task) -> Option<IoPrio> {
-    t.task_lock().io_context().map(|c| c.get_ioprio())
+/// Task `t`'s I/O priority as it was set: [`IOPRIO_DEFAULT`] if it has
+/// no I/O context (Linux get_task_raw_ioprio, under task_lock)
+fn raw_ioprio(t: &Task) -> IoPrio {
+    t.task_lock()
+        .io_context()
+        .map_or(IOPRIO_DEFAULT, |c| c.get_ioprio())
+}
+
+/// The I/O priority a task with none set runs at (Linux
+/// task_nice_ioclass, task_nice_ioprio): class IDLE under SCHED_IDLE,
+/// RT under a realtime or deadline policy, else BE; level
+/// (nice + 20) / 5
+fn sched_ioprio(policy: i32, nice: i32) -> IoPrio {
+    use crate::task::{SCHED_DEADLINE, SCHED_IDLE, is_rt_policy};
+    let class = match policy {
+        SCHED_IDLE => IOPRIO_CLASS_IDLE,
+        p if is_rt_policy(p) || p == SCHED_DEADLINE => IOPRIO_CLASS_RT,
+        _ => IOPRIO_CLASS_BE,
+    };
+    ioprio_prio_value(class, ((nice + 20) / 5) as u16)
+}
+
+/// The I/O priority task `t`'s I/O runs at (Linux __get_task_ioprio
+/// under task_lock): the one set, or with none set (no I/O context, or
+/// class NONE) the one its scheduling gives. Nothing is counted, so a
+/// caller may hold TASKLIST.
+fn task_ioprio(t: &Task) -> IoPrio {
+    match raw_ioprio(t) {
+        p if ioprio_prio_class(p) == IOPRIO_CLASS_NONE => sched_ioprio(t.se.policy(), t.se.nice()),
+        p => p,
+    }
 }
 
 /// Set task `t`'s I/O priority (Linux set_task_ioprio), making it an
@@ -271,34 +302,57 @@ fn ioprio_owner_ok(t: &Task) -> bool {
 /// sys_ioprio_get - get I/O scheduling class and priority
 ///
 /// `which` is an IOPRIO_WHO_* and `who` the pid, pgid or uid it names
-/// (0: the caller's); the value returned is class << 13 | level.
+/// (0: the caller's); the value returned is class << 13 | level. A
+/// process reads as it was set (class NONE if it was not, so that is
+/// told from a priority set); a group reads as the best of the
+/// priorities its threads run at.
 pub fn sys_ioprio_get(which: i32, who: i32) -> KernelResult<i64> {
     match which {
         IOPRIO_WHO_PROCESS => {
             let tid = crate::task::pid::from_vnr_or(who as u64, current_tid())
                 .ok_or(KernelError::NoProcess)?;
             let t = crate::task::tasklist::find_task(tid).ok_or(KernelError::NoProcess)?;
-            let ioprio = task_ioprio(&t).unwrap_or(IOPRIO_DEFAULT);
-            Ok(i64::from(ioprio))
+            Ok(i64::from(raw_ioprio(&t)))
         }
         IOPRIO_WHO_PGRP => {
-            // The best of the group's threads (the lowest class, then
-            // level; one with no I/O context has the default), walked
-            // in place under TASKLIST's read lock as Linux under
-            // tasklist_lock; ESRCH if the group has none
+            // The best of what the group's threads run at (the
+            // lowest class, then level: Linux ioprio_best over
+            // get_task_ioprio), walked in place under TASKLIST's read
+            // lock as Linux under tasklist_lock; ESRCH if the group
+            // has none
             let pg = group(who).ok_or(KernelError::NoProcess)?;
             let table = crate::task::tasklist::TASKLIST.read();
             let mut best = None;
             for t in table.pgrp_threads(&pg) {
-                let p = task_ioprio(t.task).unwrap_or(IOPRIO_DEFAULT);
+                let p = task_ioprio(t.task);
                 best = Some(best.map_or(p, |b: IoPrio| b.min(p)));
             }
             best.map(i64::from).ok_or(KernelError::NoProcess)
         }
         IOPRIO_WHO_USER => {
-            // The user's tasks are not walked (BUGS.md)
-            Ok(i64::from(IOPRIO_DEFAULT))
+            // The user's tasks are not walked (BUGS.md): what a nice 0
+            // task with none set runs at
+            Ok(i64::from(ioprio_prio_value(
+                IOPRIO_CLASS_BE,
+                IOPRIO_BE_NORM,
+            )))
         }
         _ => Err(KernelError::InvalidArgument),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::{SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL};
+
+    #[test]
+    fn unset_priority_follows_scheduling() {
+        let v = ioprio_prio_value;
+        assert_eq!(sched_ioprio(SCHED_NORMAL, 0), v(IOPRIO_CLASS_BE, 4));
+        assert_eq!(sched_ioprio(SCHED_NORMAL, -20), v(IOPRIO_CLASS_BE, 0));
+        assert_eq!(sched_ioprio(SCHED_NORMAL, 19), v(IOPRIO_CLASS_BE, 7));
+        assert_eq!(sched_ioprio(SCHED_FIFO, 0), v(IOPRIO_CLASS_RT, 4));
+        assert_eq!(sched_ioprio(SCHED_IDLE, 10), v(IOPRIO_CLASS_IDLE, 6));
     }
 }

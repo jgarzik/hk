@@ -1526,7 +1526,8 @@ its no-writeback skip, before it relies on sync.
   goes away or is frozen), no BLK_OPEN_RESTRICT_WRITES and no
   disk-event blocking for write holders.
 - ioprio_set(IOPRIO_WHO_USER) sets nothing and reports success, and
-  ioprio_get(IOPRIO_WHO_USER) reports the default (`block/ioprio.rs`);
+  ioprio_get(IOPRIO_WHO_USER) reports best-effort level 4
+  (`block/ioprio.rs`);
   Linux walks every thread of the user (for_each_process_thread with
   uid_eq), ESRCH if there is none.
 
@@ -1649,14 +1650,6 @@ layout (file splits and moves), C6 redesign.
   bounds only; with a corrupt or non-frame `rbp` the aligned read of
   two words is undefined. Linux's frame-pointer unwinders stop at a
   misaligned frame pointer.
-- **block: ioprio_get of a group ranks "none" best, and the default is
-  not Linux's** (C1). `sys_ioprio_get` (`block/ioprio.rs`) takes the
-  minimum of the raw values for IOPRIO_WHO_PGRP, so a thread with
-  class NONE (0) beats RT. Linux get_task_ioprio maps a context with
-  no class, or no context, to the nice-derived value
-  (`__get_task_ioprio`: class from the policy, level (nice + 20) / 5)
-  before ioprio_best. `IOPRIO_DEFAULT` is BE level 4 where Linux's is
-  class NONE, which IOPRIO_WHO_PROCESS reports raw.
 - **ns: a second CLONE_NEWPID makes a pid namespace with no init**
   (C1). `NsProxy::copy` (`ns/mod.rs`) creates the new pid namespace
   below `pid_ns` (the one for children) whatever the caller's own is.
