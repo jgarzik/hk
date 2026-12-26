@@ -43,6 +43,7 @@ pub fn run_tests() {
     report_r(b"IOPRIO_NONE_LEVEL", ioprio_none_level());
     report_r(b"IOPRIO_PGRP", ioprio_pgrp());
     report_r(b"IOPRIO_PGRP_NONE", ioprio_pgrp_none());
+    report_r(b"IOPRIO_FORK", ioprio_fork());
     report_r(b"PRIO_BAD_WHICH", prio_bad_which());
 }
 
@@ -443,6 +444,41 @@ fn ioprio_pgrp_none() -> R {
         }
         if sys_ioprio_get(IOPRIO_WHO_PGRP, 0) != be(10) {
             bad |= 32;
+        }
+        sys_exit(bad);
+    }
+    check(b"fork", pid > 0, pid)?;
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    check(b"child status", st == 0, i64::from(st))
+}
+
+/// A child made without CLONE_IO starts with its parent's I/O priority
+/// in a context of its own (Linux __copy_io): setting the child's
+/// leaves the parent's
+fn ioprio_fork() -> R {
+    let want = ioprio_prio_value(IOPRIO_CLASS_BE, 2);
+    let pid = sys_fork();
+    if pid == 0 {
+        let mut bad = 0;
+        if sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, want) != 0 {
+            bad |= 1;
+        }
+        let c = sys_fork();
+        if c == 0 {
+            let inherited = sys_ioprio_get(IOPRIO_WHO_PROCESS, 0) == i64::from(want);
+            let other = ioprio_prio_value(IOPRIO_CLASS_BE, 6);
+            let set = sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, other) == 0;
+            sys_exit(u64::from(!inherited) | u64::from(!set) << 1);
+        }
+        let mut st = 0i32;
+        if c < 0 || sys_wait4(c, Some(&mut st), 0, None) != c {
+            bad |= 2;
+        }
+        // The grandchild's status: 1 not inherited, 2 not settable
+        bad |= ((st >> 8) as u64 & 3) << 2;
+        if sys_ioprio_get(IOPRIO_WHO_PROCESS, 0) != i64::from(want) {
+            bad |= 16;
         }
         sys_exit(bad);
     }

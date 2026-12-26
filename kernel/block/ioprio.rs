@@ -77,13 +77,6 @@ pub struct IoContext {
 }
 
 impl IoContext {
-    /// Create a new I/O context with no priority set
-    pub fn new() -> Self {
-        Self {
-            ioprio: AtomicU16::new(IOPRIO_DEFAULT),
-        }
-    }
-
     /// Create a new I/O context with specific priority
     pub fn with_ioprio(ioprio: IoPrio) -> Self {
         Self {
@@ -205,21 +198,24 @@ pub fn remove_task_io_context(t: &Task) {
     drop(t.task_lock().set_io_context(None));
 }
 
-/// The I/O context for a new task, built before it exists (installed
-/// with `set_task_io_context`)
+/// The I/O context for a new task, if it starts with one, built before
+/// it exists (installed with `set_task_io_context`; Linux copy_io)
 ///
-/// If `share` is true (CLONE_IO set), the child shares the caller's
-/// Arc<IoContext>; otherwise it gets a new one inheriting the caller's
-/// ioprio. Read under the caller's alloc_lock: ioprio_set may install
-/// one in it meanwhile.
-pub fn fork_io(share: bool) -> Result<Arc<IoContext>, KernelError> {
-    match get_task_io_context(&current()) {
-        // CLONE_IO: share the same context
-        Some(parent_ctx) if share => Ok(parent_ctx),
-        // No CLONE_IO: create new context with inherited ioprio
-        Some(parent_ctx) => try_arc(IoContext::with_ioprio(parent_ctx.get_ioprio())),
-        // Parent has no context, create default for child
-        None => try_arc(IoContext::new()),
+/// A caller with no I/O context gives none. If `share` is true
+/// (CLONE_IO set), the child shares the caller's Arc<IoContext>;
+/// otherwise it gets one of its own with the caller's priority, if the
+/// caller set one (a class other than NONE). Read under the caller's
+/// alloc_lock: ioprio_set may install one in it meanwhile.
+pub fn fork_io(share: bool) -> Result<Option<Arc<IoContext>>, KernelError> {
+    let Some(parent) = get_task_io_context(&current()) else {
+        return Ok(None);
+    };
+    if share {
+        return Ok(Some(parent));
+    }
+    match parent.get_ioprio() {
+        p if ioprio_prio_class(p) == IOPRIO_CLASS_NONE => Ok(None),
+        p => try_arc(IoContext::with_ioprio(p)).map(Some),
     }
 }
 

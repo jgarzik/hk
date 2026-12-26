@@ -1136,8 +1136,8 @@ pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
                 inner.user_ns = Some(crate::ns::NsActive::new_initial(child_ns.user_ns.clone()));
             }
             guard.set_nsproxy(child_ns);
-            if config.flags & CLONE_IO != 0 {
-                guard.set_io_context(crate::block::ioprio::fork_io(true)?);
+            if let Some(io) = crate::block::ioprio::fork_io(config.flags & CLONE_IO != 0)? {
+                guard.set_io_context(io);
             }
         }
     }
