@@ -30,6 +30,42 @@ fn icmp_unreachable_reverts_backoff() {
     assert_eq!(p.a.live.backoff.get(), 2);
 }
 
+/// Linux tcp_v6_err: of the ICMPv6 errors only "no route to
+/// destination" reverts the backoff
+#[test]
+fn icmp6_noroute_alone_reverts() {
+    use crate::net::inet6::icmpv6::{Icmp6Err, code, err_convert, ty};
+    use crate::net::inet6::ipv6::Ipv6Addr;
+    let revert = |t: u8, c: u8| {
+        let (err, fatal) = err_convert(t, c);
+        crate::net::tcp::revert6(&Icmp6Err {
+            ty: t,
+            code: c,
+            info: 0,
+            ifindex: 1,
+            offender: Ipv6Addr::LOOPBACK,
+            inner_src: Ipv6Addr::LOOPBACK,
+            inner_dst: Ipv6Addr::LOOPBACK,
+            inner_sport: 1,
+            inner_dport: 2,
+            inner_seq: 0,
+            err,
+            fatal,
+        })
+    };
+    assert!(revert(ty::DEST_UNREACH, code::NOROUTE));
+    for c in [
+        code::ADM_PROHIBITED,
+        code::NOT_NEIGHBOUR,
+        code::ADDR_UNREACH,
+        code::PORT_UNREACH,
+    ] {
+        assert!(!revert(ty::DEST_UNREACH, c), "code {c}");
+    }
+    assert!(!revert(ty::TIME_EXCEED, code::NOROUTE));
+    assert!(!revert(ty::PARAMPROB, code::NOROUTE));
+}
+
 #[test]
 fn soft_error_reported_on_timeout() {
     let mut p = Pair::bare();

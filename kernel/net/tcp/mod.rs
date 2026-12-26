@@ -110,6 +110,7 @@ use crate::net::inet6::icmpv6::{self, Icmp6Err};
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
+use crate::net::skb::data::View;
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
 use crate::net::socket::{AF_INET, AF_INET6, ProtoOps, SOCK_STREAM};
 use crate::net::uapi::Family;
@@ -1383,7 +1384,7 @@ fn tcp_demux(
 
 /// Receive an IPv4 TCP segment (softnet or an inline loopback flush; thread
 /// context). Lookups use the receiving device's namespace.
-pub fn tcp_rcv(mut skb: Box<SkBuff>) {
+pub fn tcp_rcv(skb: Box<SkBuff>) {
     let (Some(net), Some(v4)) = (skb.net(), skb.v4()) else {
         return;
     };
@@ -1392,23 +1393,66 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     if is_bcast {
         return;
     }
-    let tcp = &net.mib.tcp;
+    let csum = |seg: View<'_>| output::checksum(saddr, daddr, seg);
+    let tuple = |s: &Seg| Tuple::v4(daddr, s.dport, saddr, s.sport);
+    rcv(&net, skb, csum, tuple, &IPV4_SPECIFIC);
+}
+
+/// Receive an IPv6 TCP segment (`skb` starts at the TCP header, with
+/// `NetMeta::V6` and `dev` populated by `ipv6_rcv`; Linux `tcp_v6_rcv`).
+pub fn tcp6_rcv(skb: Box<SkBuff>) {
+    use crate::net::inet6::ipv6::{NEXTHDR_TCP, pseudo_header_checksum};
+    let (Some(net), Some(v6)) = (skb.net(), skb.v6().copied()) else {
+        return;
+    };
+    let (saddr, daddr) = (v6.saddr, v6.daddr);
+    if daddr.is_multicast() || saddr.is_multicast() {
+        return;
+    }
+    let csum = |seg: View<'_>| {
+        let init = pseudo_header_checksum(saddr, daddr, NEXTHDR_TCP, seg.len() as u32);
+        crate::net::csum::finish(init, crate::net::csum::csum_view(seg))
+    };
+    let tuple = |s: &Seg| Tuple::v6(daddr, s.dport, saddr, s.sport);
+    rcv(&net, skb, csum, tuple, &IPV6_SPECIFIC);
+}
+
+/// A received segment's header (Linux tcp_v4_rcv and tcp_v6_rcv down to
+/// their lookup): every segment is an InSegs; one shorter than its
+/// header, or than the header length it states, is discarded; a stated
+/// length below 20 bytes (Linux bad_packet) or a checksum that fails is
+/// an InErrs too. `csum` folds the segment with its pseudo header.
+fn hdr_ok(tcp: &Mib<TCP_MIB_MAX>, skb: &mut SkBuff, csum: impl FnOnce(View<'_>) -> u16) -> bool {
     tcp.inc(TCP_MIB_INSEGS);
     if !skb.may_pull(output::HLEN) {
-        return;
+        return false;
     }
     let doff = skb.head()[12] >> 4;
     if doff < 5 {
-        // Linux bad_packet: doff below the header
         tcp.inc(TCP_MIB_INERRS);
-        return;
+        return false;
     }
     if !skb.may_pull(usize::from(doff) * 4) {
-        return;
+        return false;
     }
-    if !skb.csum_unnecessary() && output::checksum(saddr, daddr, skb.view()) != 0 {
+    if !skb.csum_unnecessary() && csum(skb.view()) != 0 {
         tcp.inc(TCP_MIB_CSUMERRORS);
         tcp.inc(TCP_MIB_INERRS);
+        return false;
+    }
+    true
+}
+
+/// tcp_v4_rcv / tcp_v6_rcv past the addresses: the header checked, the
+/// control block filled from it, and the segment to its socket
+fn rcv(
+    net: &NetNamespace,
+    mut skb: Box<SkBuff>,
+    csum: impl FnOnce(View<'_>) -> u16,
+    tuple: impl FnOnce(&Seg) -> Tuple,
+    ops: &'static dyn TcpAfOps,
+) {
+    if !hdr_ok(&net.mib.tcp, &mut skb, csum) {
         return;
     }
     // The control block from the header, which stays until TCP
@@ -1428,60 +1472,8 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     cb.flags = s.flags;
     cb.tw_isn = Seq::ZERO;
     cb.iif = dif;
-    let t = Tuple::v4(daddr, s.dport, saddr, s.sport);
-    tcp_demux(&net, skb, s, t, dev, dif, &IPV4_SPECIFIC);
-}
-
-/// Receive an IPv6 TCP segment (`skb` starts at the TCP header, with
-/// `NetMeta::V6` and `dev` populated by `ipv6_rcv`; Linux `tcp_v6_rcv`).
-pub fn tcp6_rcv(mut skb: Box<SkBuff>) {
-    let (Some(net), Some(v6)) = (skb.net(), skb.v6().copied()) else {
-        return;
-    };
-    let (saddr, daddr) = (v6.saddr, v6.daddr);
-    if daddr.is_multicast() || saddr.is_multicast() {
-        return;
-    }
-    let tcp = &net.mib.tcp;
-    tcp.inc(TCP_MIB_INSEGS);
-    if !skb.may_pull(output::HLEN) {
-        tcp.inc(TCP_MIB_INERRS);
-        return;
-    }
-    let doff = skb.head()[12] >> 4;
-    let hdr_bytes = usize::from(doff) * 4;
-    if doff < 5 || hdr_bytes > skb.len() || !skb.may_pull(hdr_bytes) {
-        tcp.inc(TCP_MIB_INERRS);
-        return;
-    }
-    if !skb.csum_unnecessary() {
-        let init = crate::net::inet6::ipv6::pseudo_header_checksum(
-            saddr,
-            daddr,
-            crate::net::inet6::ipv6::NEXTHDR_TCP,
-            skb.len() as u32,
-        );
-        if crate::net::csum::finish(init, crate::net::csum::csum_view(skb.view())) != 0 {
-            tcp.inc(TCP_MIB_CSUMERRORS);
-            tcp.inc(TCP_MIB_INERRS);
-            return;
-        }
-    }
-    let Some((s, doff)) = output::parse_skb(&skb) else {
-        return;
-    };
-    let dev = skb.dev.take();
-    let dif = dev.as_ref().map_or(0, |d| d.ifindex());
-    let cb = skb.tcp_mut();
-    cb.doff = (doff / 4) as u8;
-    cb.seq = s.seq;
-    cb.end_seq = s.end_seq;
-    cb.ack_seq = s.ack;
-    cb.flags = s.flags;
-    cb.tw_isn = Seq::ZERO;
-    cb.iif = dif;
-    let t = Tuple::v6(daddr, s.dport, saddr, s.sport);
-    tcp_demux(&net, skb, s, t, dev, dif, &IPV6_SPECIFIC);
+    let t = tuple(&s);
+    tcp_demux(net, skb, s, t, dev, dif, ops);
 }
 
 /// Queue an ICMPv6 error onto `sk.errq` for `IPV6_RECVERR` (Linux `ipv6_icmp_error`).
@@ -1508,6 +1500,13 @@ fn ip6_icmp_error(sk: &Sock, e: &Icmp6Err, err: KernelError) {
     }
 }
 
+/// RFC 6069 for IPv6 (Linux tcp_v6_err before tcp_ld_RTO_revert): only
+/// "no route to destination" lets a backed-off retransmit timer step
+/// back
+fn revert6(e: &Icmp6Err) -> bool {
+    e.ty == icmpv6::ty::DEST_UNREACH && e.code == icmpv6::code::NOROUTE
+}
+
 /// An ICMPv6 error quoting one of our IPv6 TCP segments (Linux `tcp_v6_err`).
 pub fn tcp6_err(net: &NetNamespace, e: &Icmp6Err) {
     let t = Tuple::v6(e.inner_src, e.inner_sport, e.inner_dst, e.inner_dport);
@@ -1524,8 +1523,9 @@ pub fn tcp6_err(net: &NetNamespace, e: &Icmp6Err) {
     let is_ptb = e.toobig();
     let err = e.err;
     let recverr = s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR));
-    let queue = |should_queue: bool| {
-        if should_queue && recverr {
+    // As tcp_err: only a handshake's error is queued
+    let queue = |syn_err: bool| {
+        if syn_err && recverr {
             ip6_icmp_error(&s.sk, e, err);
         }
     };
@@ -1672,8 +1672,9 @@ impl TcpSock {
         false
     }
 
-    /// `tcp_v6_err` on an unowned socket (`slock` held): returns true if the
-    /// error should be queued onto `sk.errq` when `IPV6_RECVERR` is set.
+    /// `tcp_v6_err` on an unowned socket (`slock` held): true if the
+    /// handshake failed with `err` (only then is the error queued for
+    /// `IPV6_RECVERR`; a connected socket's is its error or soft error)
     fn err6_rcv(
         &self,
         g: &mut Inner,
@@ -1692,13 +1693,7 @@ impl TcpSock {
             }
             return false;
         }
-        // RFC 6069 (Linux tcp_ld_RTO_revert)
-        let unreach = e.ty == icmpv6::ty::DEST_UNREACH
-            && matches!(
-                e.code,
-                icmpv6::code::NOROUTE | icmpv6::code::NOT_NEIGHBOUR | icmpv6::code::ADDR_UNREACH
-            );
-        if unreach && g.cb.state.synced() {
+        if revert6(e) && g.cb.state.synced() {
             g.cb.rto_revert(seq, now_ms(), out);
             if g.cb.state == TcpState::Closed {
                 return false;
@@ -1707,17 +1702,12 @@ impl TcpSock {
         match g.cb.state {
             TcpState::SynSent | TcpState::SynReceived => {
                 g.cb.fail(err, out);
-                true
+                return true;
             }
-            _ if recverr => {
-                out.err = Some(err);
-                true
-            }
-            _ => {
-                g.cb.soft_err = Some(err);
-                false
-            }
+            _ if recverr => out.err = Some(err),
+            _ => g.cb.soft_err = Some(err),
         }
+        false
     }
 
     /// tcp_v4_err / tcp_v6_err on an owned socket: the sequence check on the

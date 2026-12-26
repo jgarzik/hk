@@ -1194,12 +1194,10 @@ layout (file splits and moves), C6 redesign.
   protocol's handler (ip6_sk_update_pmtu after ip6_sk_accept_pmtu in
   __udp6_lib_err, tcp_v6_mtu_reduced), and __ip6_rt_update_pmtu ignores
   an MTU below IPV6_MIN_MTU.
-- **net: tcp6 error and receive paths differ from Linux** (C1).
-  `TcpSock::err6_rcv` (`net/tcp/mod.rs`) queues an ICMPv6 error on
-  established sockets (Linux tcp_v6_err: SYN_SENT and SYN_RECV only) and
-  reverts the RTO for NOT_NEIGHBOUR and ADDR_UNREACH (Linux: NOROUTE
-  only); `tcp6_rcv` counts InErrs for a short header (Linux discards).
-  Merge `err_rcv`/`err6_rcv` and the header validation.
+- **net: tcp ICMP error handling is written once per family** (C1).
+  `TcpSock::err_rcv` and `err6_rcv` (`net/tcp/mod.rs`), and `Req::err`
+  and `err6` (`net/tcp/reqsk.rs`), differ only in how they read the
+  error. Merge each pair over a family-neutral error descriptor.
 - **net: packet sockets get no write-space SIGIO** (C1).
   `Sock::wmem_wait` (`net/wmem.rs`), which AF_PACKET sends use, never
   calls `send_nospace`, and packet poll does not set NOSPACE, so
