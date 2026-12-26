@@ -1429,11 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: a non-blocking unix accept after SHUT_RD is EINVAL** (C1).
-  `accept` (`net/unix/stream.rs`) tests `rcv_shut` before the wait;
-  Linux __skb_recv_datagram returns EAGAIN for an empty queue with no
-  timeout, and only the blocking wait sees RCV_SHUTDOWN (unix_accept:
-  EINVAL). Return EAGAIN for a zero timeout first.
 - **net: a SOCK_DGRAM packet send may be a link header longer than Linux
   allows** (C1). `PacketSock::sendmsg` (`net/packet/mod.rs`) caps every
   socket type at mtu + ETH_HLEN + VLAN_HLEN and computes `reserve`

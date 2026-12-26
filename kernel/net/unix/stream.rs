@@ -214,7 +214,12 @@ pub fn accept(s: &UnixSock, nonblock: bool) -> Result<Arc<UnixSock>, KernelError
             s.peer_wait.wake_all();
             return Ok(e);
         }
-        // Receive shutdown: EINVAL (skb_recv_datagram returns no error)
+        // Linux __skb_recv_datagram: with no time to wait the empty
+        // queue is EAGAIN; only the wait sees the receive shutdown, and
+        // leaves no error, which unix_accept makes EINVAL
+        if timeo == 0 {
+            return Err(KernelError::WouldBlock);
+        }
         if super::rcv_shut(s) {
             return Err(KernelError::InvalidArgument);
         }
