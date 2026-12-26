@@ -17,6 +17,7 @@
 
 use crate::fs::FileRef;
 use crate::util::kalloc::try_arc;
+use crate::util::string::until_nul;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -809,8 +810,7 @@ fn timeval_bytes(ns: u64) -> Vec<u8> {
 /// binding needs CAP_NET_RAW (Linux sock_bindtoindex_locked)
 fn bindtodevice(sk: &Sock, v: OptIn) -> Result<(), KernelError> {
     let b = v.bytes(crate::net::uapi::IFNAMSIZ - 1)?;
-    let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    let name = core::str::from_utf8(&b[..n]).map_err(|_| KernelError::NoDevice)?;
+    let name = core::str::from_utf8(until_nul(&b)).map_err(|_| KernelError::NoDevice)?;
     let idx = if name.is_empty() {
         0
     } else {

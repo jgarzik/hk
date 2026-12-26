@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+use crate::util::string::cstr;
 use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
 
@@ -464,8 +465,8 @@ pub fn strndup_user_bytes(from: u64, max_len: usize) -> UaccessResult<alloc::vec
         let to_page_end = (PAGE - (ptr % PAGE)) as usize;
         let n = chunk.len().min(to_page_end).min(max_len - out.len());
         copy_from_user(&mut chunk[..n], ptr, n)?;
-        if let Some(z) = chunk[..n].iter().position(|&b| b == 0) {
-            out.extend_from_slice(&chunk[..z]);
+        if let Some(s) = cstr(&chunk[..n]) {
+            out.extend_from_slice(s);
             return Ok(out);
         }
         out.extend_from_slice(&chunk[..n]);

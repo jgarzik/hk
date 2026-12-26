@@ -30,6 +30,7 @@
 //! `SpinRwLock` (`meta`), updated under RTNL. Order: RTNL -> address
 //! lists -> FIB -> netlink socket queues (notifications).
 
+use crate::util::string::until_nul;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
@@ -82,9 +83,8 @@ impl IfaLabel {
     }
 
     pub fn as_str(&self) -> &str {
-        let n = self.0.iter().position(|&c| c == 0).unwrap_or(IFNAMSIZ);
         // Built from a str cut on a character boundary
-        core::str::from_utf8(&self.0[..n]).unwrap_or("")
+        core::str::from_utf8(until_nul(&self.0)).unwrap_or("")
     }
 }
 

@@ -3,6 +3,7 @@
 //! This module defines the DRM ioctl command numbers following the Linux ABI
 //! and implements the dispatch logic for the dumb buffer path.
 
+use crate::util::string::until_nul;
 use alloc::string::ToString;
 
 use super::mode::{GfxModeInfo, GfxModeSet};
@@ -798,8 +799,7 @@ fn handle_dirtyfb(
 /// Convert GfxModeModeinfo to GfxModeInfo
 fn modeinfo_to_drmmode(info: &GfxModeModeinfo) -> GfxModeInfo {
     // Extract name as string
-    let name_end = info.name.iter().position(|&c| c == 0).unwrap_or(32);
-    let name = core::str::from_utf8(&info.name[..name_end])
+    let name = core::str::from_utf8(until_nul(&info.name))
         .unwrap_or("")
         .to_string();
 

@@ -137,6 +137,7 @@ pub mod wait_options {
 
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::arc_nofail;
+use crate::util::string::strscpy_pad;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -1369,8 +1370,7 @@ impl TaskAlloc {
     /// Named `name` (truncated to 15 bytes), default memory policy
     pub fn named(name: &[u8]) -> Self {
         let mut comm = [0u8; 16];
-        let n = name.len().min(15);
-        comm[..n].copy_from_slice(&name[..n]);
+        strscpy_pad(&mut comm, name);
         Self {
             comm,
             mempolicy: crate::mm::vma::mempolicy::TaskMempolicy::new(),

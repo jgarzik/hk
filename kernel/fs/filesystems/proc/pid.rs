@@ -6,6 +6,7 @@
 //! [`TID_BASE_STUFF`]), guaranteeing lookup/readdir parity and identical inode
 //! numbers (`pid_ino(tid, entry.ino_slot)`).
 
+use crate::util::string::{strnlen, until_nul};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1918,9 +1919,9 @@ fn write_oom_score_adj(
 
 fn read_comm(t: &TaskRef) -> Vec<u8> {
     let comm = t.task_lock().comm();
-    let end = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
-    let mut out = Vec::with_capacity(end + 1);
-    out.extend_from_slice(&comm[..end]);
+    let name = until_nul(&comm);
+    let mut out = Vec::with_capacity(name.len() + 1);
+    out.extend_from_slice(name);
     out.push(b'\n');
     out
 }
@@ -1937,9 +1938,9 @@ fn write_comm(t: &TaskRef, from: &mut IovSource<'_>, _pos: u64) -> Result<usize,
     let copy_len = len.min(15);
     let mut comm = [0u8; 16];
     from.copy_from(&mut comm[..copy_len])?;
-    if let Some(nul) = comm[..copy_len].iter().position(|&b| b == 0) {
-        comm[nul..].fill(0);
-    }
+    // Nothing past the name's NUL
+    let end = strnlen(&comm);
+    comm[end..].fill(0);
     t.task_lock().set_comm(comm);
     Ok(len)
 }

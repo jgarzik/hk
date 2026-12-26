@@ -1,6 +1,7 @@
 //! `RTM_{NEW,DEL,GET,SET}LINK` handlers, link dump cursor, and link
 //! serialization/notification (Linux `net/core/rtnetlink.c`).
 
+use crate::util::string::until_nul;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -1064,8 +1065,7 @@ fn dev_set_alias(_rtnl: &RtnlGuard, dev: &NetDevice, al: &[u8]) -> Result<(), Ke
     if al.len() >= IFALIASZ {
         return Err(KernelError::InvalidArgument);
     }
-    let n = al.iter().position(|&c| c == 0).unwrap_or(al.len());
-    let s = core::str::from_utf8(&al[..n]).map_err(|_| KernelError::InvalidArgument)?;
+    let s = core::str::from_utf8(until_nul(al)).map_err(|_| KernelError::InvalidArgument)?;
     let new = if s.is_empty() {
         None
     } else {

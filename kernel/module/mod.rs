@@ -137,12 +137,6 @@ pub static MODULE_CTLS: &[Ctl] = &[
     },
 ];
 
-/// Helper to read a NUL-terminated fixed byte array as `&str`.
-pub(crate) fn cstr_from_array(buf: &[u8]) -> Result<&str, KernelError> {
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    core::str::from_utf8(&buf[..end]).map_err(|_| KernelError::ExecFormat)
-}
-
 /// Convert a positive or negative Linux errno from a `.ko` module into `KernelError`.
 #[inline]
 pub(in crate::module) fn errno_to_err(rc: i32) -> KernelError {

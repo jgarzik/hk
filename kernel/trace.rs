@@ -31,6 +31,7 @@
 //! under it (`EVENT_MUTEX` -> the tracefs directory's i_rwsem); an
 //! enable file's write takes it under that file's i_rwsem.
 
+use crate::util::string::until_nul;
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -600,8 +601,7 @@ pub fn emit(ev: &TraceEvent, args: fmt::Arguments<'_>) {
     ring.lock().push(&hdr, &text[..tlen]);
     if TP_PRINTK.load(Ordering::Relaxed) && !IN_TP_PRINTK.get(cpu).swap(true, Ordering::Acquire) {
         let cb = cur.comm();
-        let cl = cb.iter().position(|&c| c == 0).unwrap_or(cb.len());
-        let comm = core::str::from_utf8(&cb[..cl]).unwrap_or("?");
+        let comm = core::str::from_utf8(until_nul(&cb)).unwrap_or("?");
         let msg = core::str::from_utf8(&text[..tlen]).unwrap_or("?");
         crate::printkln!("{}-{} [{:03}] {}", comm, cur.tid(), cpu, msg);
         IN_TP_PRINTK.get(cpu).store(false, Ordering::Release);
@@ -622,7 +622,7 @@ fn parse(cpu: u32, b: &[u8]) -> Option<(Rec<'_>, usize)> {
     let len = usize::from(u16::from_le_bytes(b.get(0..2)?.try_into().ok()?));
     let rec = b.get(..len).filter(|r| r.len() >= HDR)?;
     let comm = &rec[14..30];
-    let comm = &comm[..comm.iter().position(|&c| c == 0).unwrap_or(16)];
+    let comm = until_nul(comm);
     Some((
         Rec {
             cpu,

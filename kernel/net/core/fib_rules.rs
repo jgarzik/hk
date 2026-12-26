@@ -28,6 +28,7 @@
 //! detach_rules), read by lookups without a lock (Linux
 //! READ_ONCE/WRITE_ONCE).
 
+use crate::util::string::{strnlen, strscpy_pad, until_nul};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 
@@ -685,8 +686,7 @@ pub fn detach_dev(net: &NetNamespace, dev: &NetDevice) {
 
 /// `name` (NUL-padded) is `s`
 fn name_is(name: &[u8; IFNAMSIZ], s: &str) -> bool {
-    let n = name.iter().position(|&c| c == 0).unwrap_or(IFNAMSIZ);
-    name[0] != 0 && &name[..n] == s.as_bytes()
+    name[0] != 0 && until_nul(name) == s.as_bytes()
 }
 
 /// Netlink request attributes, read as Linux's fib_rule_policy validates
@@ -793,8 +793,7 @@ fn rule_attrs<'a>(p: &'a [u8], ext: &'a ExtAck) -> Result<RuleAttrs<'a>, KernelE
 /// NUL-padded copy of `s` (Linux nla_strscpy into IFNAMSIZ)
 fn ifname(s: &str) -> [u8; IFNAMSIZ] {
     let mut b = [0u8; IFNAMSIZ];
-    let n = s.len().min(IFNAMSIZ - 1);
-    b[..n].copy_from_slice(&s.as_bytes()[..n]);
+    strscpy_pad(&mut b, s.as_bytes());
     b
 }
 
@@ -1165,7 +1164,7 @@ fn rule_attrs_fill<A: 'static>(
     h: &mut RuleHdr,
 ) -> Result<(), KernelError> {
     let str_put = |nb: &mut NlBuf<'_>, t, n: &[u8; IFNAMSIZ]| {
-        let len = n.iter().position(|&c| c == 0).unwrap_or(IFNAMSIZ - 1);
+        let len = strnlen(n).min(IFNAMSIZ - 1);
         nb.put(t, &n[..=len])
     };
     nb.put_u32(FRA_TABLE, r.table)?;

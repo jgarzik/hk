@@ -7,6 +7,7 @@
 //! `write()`, discover the created sysfs name via `UI_GET_SYSNAME`, and read
 //! back device-directed `EV_LED`/`EV_SND` events via `read()`/`poll()`.
 
+use crate::util::string::until_nul;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::mem::size_of;
@@ -78,11 +79,6 @@ crate::pod!(
     UinputAbsSetup { code, _pad, absinfo };
     UinputUserDev { name, id, ff_effects_max, absmax, absmin, absfuzz, absflat };
 );
-
-fn cstr_from_buf(buf: &[u8]) -> String {
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..len]).into_owned()
-}
 
 struct FeedbackRing {
     buf: alloc::boxed::Box<[InputEvent; FEEDBACK_RING_CAP]>,
@@ -326,7 +322,7 @@ impl CharDevice for UinputCharDevice {
         if n != legacy_sz {
             return Err(KernelError::BadAddress);
         }
-        let name = cstr_from_buf(&buf[..UINPUT_MAX_NAME_SIZE]);
+        let name = String::from_utf8_lossy(until_nul(&buf[..UINPUT_MAX_NAME_SIZE])).into_owned();
         if name.is_empty() {
             return Err(KernelError::InvalidArgument);
         }
@@ -393,7 +389,7 @@ impl CharDevice for UinputCharDevice {
             // UI_DEV_SETUP
             (3, IocDir::Write) => {
                 let setup: UinputSetup = get_user(arg)?;
-                let name = cstr_from_buf(&setup.name);
+                let name = String::from_utf8_lossy(until_nul(&setup.name)).into_owned();
                 if name.is_empty() {
                     return Err(KernelError::InvalidArgument);
                 }

@@ -2,6 +2,7 @@
 //! relocation application (Linux `kernel/module/main.c`, `version.c`,
 //! `strict_rwx.c`).
 
+use crate::util::string::{cstr, strnlen, until_nul};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -17,7 +18,7 @@ use super::loader::{Module, ResolvedSymbol};
 use super::mem::{ModMemory, ModRegion};
 use super::{
     KernelSymbol, MODULE_INIT_IGNORE_MODVERSIONS, MODULE_INIT_IGNORE_VERMAGIC, MODULE_NAME_LEN,
-    ModVersionInfo, ThisModule, cstr_from_array, kernel_vermagic,
+    ModVersionInfo, ThisModule, kernel_vermagic,
 };
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -144,16 +145,11 @@ fn read_struct<T: FromBytes>(data: &[u8], off: usize) -> Result<T, KernelError> 
 }
 
 fn cstr_at(table: &[u8], off: u32) -> Result<&str, KernelError> {
-    let start = off as usize;
-    if start >= table.len() {
-        return Err(KernelError::ExecFormat);
-    }
-    let tail = &table[start..];
-    let len = tail
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or(KernelError::ExecFormat)?;
-    core::str::from_utf8(&tail[..len]).map_err(|_| KernelError::ExecFormat)
+    table
+        .get(off as usize..)
+        .and_then(cstr)
+        .and_then(|s| core::str::from_utf8(s).ok())
+        .ok_or(KernelError::ExecFormat)
 }
 
 fn section_bytes<'a>(data: &'a [u8], sh: &Elf64Shdr) -> Result<&'a [u8], KernelError> {
@@ -186,10 +182,7 @@ pub fn parse_modinfo(sec: &[u8]) -> Result<ModInfo, KernelError> {
         if i >= sec.len() {
             break;
         }
-        let end = sec[i..]
-            .iter()
-            .position(|&b| b == 0)
-            .map_or(sec.len(), |p| i + p);
+        let end = i + strnlen(&sec[i..]);
         let entry = core::str::from_utf8(&sec[i..end]).map_err(|_| KernelError::ExecFormat)?;
         if let Some((k, v)) = entry.split_once('=') {
             match k {
@@ -293,12 +286,9 @@ impl VersionTable {
             let mut npos = 0usize;
             for &[b0, b1, b2, b3] in crcs.as_chunks::<4>().0 {
                 let crc = u32::from_le_bytes([b0, b1, b2, b3]);
-                let rel_end = names[npos..]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .ok_or(KernelError::ExecFormat)?;
-                let name = core::str::from_utf8(&names[npos..npos + rel_end])
-                    .map_err(|_| KernelError::ExecFormat)?;
+                let name = cstr(&names[npos..]).ok_or(KernelError::ExecFormat)?;
+                let rel_end = name.len();
+                let name = core::str::from_utf8(name).map_err(|_| KernelError::ExecFormat)?;
                 kmem::try_reserve(&mut entries, 1)?;
                 entries.push((name.to_string(), crc));
                 npos += rel_end + 1;
@@ -318,7 +308,8 @@ impl VersionTable {
                 let crc: u64 = read_struct(sec, at + offset_of!(ModVersionInfo, crc))?;
                 let name: [u8; MODULE_NAME_LEN] =
                     read_struct(sec, at + offset_of!(ModVersionInfo, name))?;
-                let name = cstr_from_array(&name)?;
+                let name =
+                    core::str::from_utf8(until_nul(&name)).map_err(|_| KernelError::ExecFormat)?;
                 entries.push((name.to_string(), crc as u32));
             }
         }
@@ -854,7 +845,8 @@ pub fn load_elf(
     // SAFETY: `.gnu.linkonce.this_module` was copied, relocated, and bounds-checked above.
     let this_mod = unsafe { core::ptr::read_unaligned(this_mod_ptr) };
     let name = {
-        let s = cstr_from_array(&this_mod.name)?;
+        let s =
+            core::str::from_utf8(until_nul(&this_mod.name)).map_err(|_| KernelError::ExecFormat)?;
         if !s.is_empty() {
             s.to_string()
         } else if let Some(n) = parsed.modinfo.name {

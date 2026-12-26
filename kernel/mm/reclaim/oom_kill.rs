@@ -40,6 +40,7 @@
 //!   `alloc_lock` }, each dropped before the next ->
 //!   `send_group_sig_info` -> `REAP_LIST`.
 
+use crate::util::string::until_nul;
 use alloc::sync::Arc;
 
 use crate::cgroup::Cgroup;
@@ -570,11 +571,7 @@ fn oom_kill_process(victim: &Task, scope: &OomScope) -> bool {
     let adj = victim.cpu_group().map_or(0, |s| s.oom_score_adj());
     mark_oom_victim(victim, mm.clone());
     let comm_raw = victim.task_lock().comm();
-    let len = comm_raw
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(comm_raw.len());
-    let comm = crate::fs::name::Escaped(&comm_raw[..len]);
+    let comm = crate::fs::name::Escaped(until_nul(&comm_raw));
     let rss_kb = mm.rss_pages() * (crate::mm::PAGE_SIZE / 1024);
     let (sw_tot, sw_free) = crate::mm::reclaim::swap::swapfile::swap_totals();
     let lru = crate::mm::reclaim::lru::LRUVEC.counts();

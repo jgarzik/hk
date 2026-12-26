@@ -5,6 +5,7 @@
 //! (`autofs_v5_packet`), `AUTOFS_IOC_*` ioctls on mount FDs, and
 //! `AUTOFS_DEV_IOCTL_*` ioctls on `/dev/autofs` (major 10, minor 235).
 
+use crate::util::string::strnlen;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -1116,9 +1117,7 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             .ok_or(KernelError::BadAddress)?;
         copy_from_user(&mut path_bytes, path_addr, path_len)
             .map_err(|_| KernelError::BadAddress)?;
-        if let Some(nul) = path_bytes.iter().position(|&b| b == 0) {
-            path_bytes.truncate(nul);
-        }
+        path_bytes.truncate(strnlen(&path_bytes));
     }
 
     let mut opened_fd: Option<crate::task::Fd> = None;

@@ -1,6 +1,7 @@
 //! TCP `recvmsg`, `sendmsg`, `ProtoOps`, `SkbSock`, and socket options
 //! (Linux `net/ipv4/tcp.c`).
 
+use crate::util::string::until_nul;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -1136,8 +1137,7 @@ impl TcpSock {
             return Err(KernelError::InvalidArgument);
         }
         let b = v.bytes(cong::NAME_MAX - 1)?;
-        let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-        let name = core::str::from_utf8(&b[..n]).map_err(|_| KernelError::NotFound)?;
+        let name = core::str::from_utf8(until_nul(&b)).map_err(|_| KernelError::NotFound)?;
         let i = cong::find(name);
         let mut g = self.lock_sock();
         if i != Some(g.cb.cong.algo()) {

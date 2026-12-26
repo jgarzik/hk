@@ -3,6 +3,7 @@
 //! NUL-terminated, back to back in one fallibly grown buffer, so the
 //! kernel memory they take is their own bytes, not an allocation each
 
+use crate::util::string::cstr;
 use alloc::vec::Vec;
 
 use crate::uaccess::{UaccessError, copy_from_user};
@@ -50,10 +51,10 @@ impl ArgStrings {
     /// Append every string of `other` but its first (Linux
     /// remove_arg_zero, for a script's interpreter)
     pub fn push_tail(&mut self, other: &ArgStrings) -> Result<(), KernelError> {
-        let Some(z) = other.buf.iter().position(|&b| b == 0) else {
+        let Some(first) = cstr(&other.buf) else {
             return Ok(());
         };
-        self.grow(&other.buf[z + 1..])?;
+        self.grow(&other.buf[first.len() + 1..])?;
         self.n += other.n - 1;
         Ok(())
     }
@@ -82,7 +83,7 @@ impl ArgStrings {
                 UaccessError::TooLong => KernelError::ArgListTooLong,
                 _ => KernelError::BadAddress,
             })?;
-            let end = chunk[..n].iter().position(|&b| b == 0);
+            let end = cstr(&chunk[..n]).map(<[u8]>::len);
             let take = end.map_or(n, |z| z + 1);
             *budget = budget
                 .checked_sub(take)

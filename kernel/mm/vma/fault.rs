@@ -14,6 +14,7 @@
 //! and the loser drops its page (Linux pte_same under the page table
 //! lock).
 
+use crate::util::string::until_nul;
 use alloc::sync::Arc;
 
 use super::anon_vma::AnonVma;
@@ -981,8 +982,7 @@ pub fn pagefault_out_of_memory() {
     // if memcg OOM could not find a killable victim (e.g. all `-1000`),
     // terminate the faulting process cleanly.
     let (pid, name) = (me.pid, me.comm());
-    let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-    let comm = crate::fs::name::Escaped(&name[..len]);
+    let comm = crate::fs::name::Escaped(until_nul(&name));
     crate::printkln!(
         "Memory cgroup out of memory: Killed process {} ({}) (no killable victim)",
         pid,

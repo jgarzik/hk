@@ -7,6 +7,7 @@
 //! request's attributes into a table indexed by type, rejecting
 //! malformed ones like Linux's deprecated (liberal) validation.
 
+use crate::util::string::strnlen;
 use alloc::vec::Vec;
 
 use super::ExtAck;
@@ -482,7 +483,7 @@ impl<'a> Attrs<'a> {
         let Some(p) = self.get(ty) else {
             return Ok(None);
         };
-        let n = p.iter().position(|&c| c == 0).unwrap_or(p.len());
+        let n = strnlen(p);
         if n >= max {
             return Err(self.policy_err(p));
         }

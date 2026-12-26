@@ -1600,12 +1600,14 @@ layout (file splits and moves), C6 redesign.
   (`input/uinput.rs`) and `VtEventRing` (`tty/vt/switch.rs`) are
   hand-rolled. Make `Kfifo` generic over `T: Copy`, as Linux kfifo, and
   replace them; `ClientRing` (`input/evdev.rs`) mirrors Linux and stays.
-- **tree-wide: NUL-terminated buffer helpers are written per file**
-  (C3). `copy_cstr` (`net/ethtool/ioctl.rs`), `copy_str` (`ns/uts.rs`),
-  `copy_str_out` (`module/drv_exports/mod.rs`), `cstr_from_array`
-  (`module/mod.rs`), `cstr_at` (`module/elf.rs`), `cstr_from_buf`
-  (`input/uinput.rs`), `cstr` (`arch/x86_64/multiboot2.rs`); others
-  open-code the scan. Add `util/string.rs` (Linux strscpy_pad, strnlen).
+- **modules: NUL scans are written per driver** (C3). The kernel reads
+  and fills NUL-terminated fields through `util/string.rs` (`strnlen`,
+  `until_nul`, `cstr`, `strscpy_pad`), which a module cannot reach:
+  `modules/input/virtio_input/lib.rs`, `modules/net/r8169/fw.rs`,
+  `modules/scsi/scsi/sysfs.rs` and `modules/usb/core/devio.rs` open-code
+  the scan. One definition for both sides must live in `hk-abi`
+  (re-exported by `hk_mod` as `pod` is): move the four functions there
+  and convert the drivers.
 - **tree-wide: user-written numbers are parsed with `str::parse`** (C3).
   `util/kstrtox.rs` implements kstrto*, but `cgroup/cgroupfs.rs`,
   `cgroup/cpu.rs`, `cgroup/io.rs`, autofs,

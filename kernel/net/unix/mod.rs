@@ -75,6 +75,7 @@ pub mod scm;
 pub mod stream;
 
 use crate::util::kalloc::{try_arc, try_arc_cyclic, try_box};
+use crate::util::string::strnlen;
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -1068,7 +1069,7 @@ fn validate(a: &[u8]) -> Result<(), KernelError> {
 /// address end); the stored name is family + path + NUL
 fn bsd_name(a: &[u8]) -> Result<(Vec<u8>, Vec<u8>), KernelError> {
     let p = &a[SUN_PATH..];
-    let n = p.iter().position(|&c| c == 0).unwrap_or(p.len());
+    let n = strnlen(p);
     let path = crate::util::kmem::try_to_vec(&p[..n])?;
     let mut name = Vec::new();
     crate::util::kmem::try_reserve(&mut name, SUN_PATH + n + 1)?;

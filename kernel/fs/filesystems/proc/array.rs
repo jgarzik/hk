@@ -13,6 +13,7 @@
 //! remote reads of cmdline/environ), the sighand action lock, the shared
 //! pending set, `FsStruct.inner` (umask) and the descriptor table lock.
 
+use crate::util::string::{cstr, until_nul};
 use crate::util::textbuf::TextBuf;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -204,9 +205,8 @@ fn state(s: &Snap) -> (char, &'static str) {
 /// and '\\' escaped for status (seq_escape_str ESCAPE_SPACE |
 /// ESCAPE_SPECIAL, "\n\\")
 fn comm(s: &Snap, escape: bool) -> Vec<u8> {
-    let n = s.comm.iter().position(|&b| b == 0).unwrap_or(16);
     let mut out = Vec::new();
-    for &b in &s.comm[..n] {
+    for &b in until_nul(&s.comm) {
         match b {
             b'\n' if escape => out.extend_from_slice(b"\\n"),
             b'\\' if escape => out.extend_from_slice(b"\\\\"),
@@ -582,10 +582,7 @@ fn read_proctitle(
     }
     let mut page = crate::util::kmem::try_vec(PAGE_SIZE, 0u8)?;
     let got = read_remote(mm, arg_start, &mut page);
-    let len = match page[..got].iter().position(|&c| c == 0) {
-        Some(nul) => nul + 1,
-        None => got,
-    };
+    let len = cstr(&page[..got]).map_or(got, |s| s.len() + 1);
     let pos = pos as usize;
     if len <= pos {
         return Ok(0);

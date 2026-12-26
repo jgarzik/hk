@@ -6,6 +6,7 @@
 //! features this kernel leaves off (AVX-512, PCID, FSGSBASE, PKU, UMIP,
 //! VMX).
 
+use crate::util::string::until_nul;
 use alloc::string::String;
 use core::fmt::Write;
 use core::sync::atomic::Ordering;
@@ -198,8 +199,7 @@ fn text<const N: usize>(regs: [u32; N], buf: &mut [u8; 48]) -> &str {
     for (b, r) in buf.as_chunks_mut::<4>().0.iter_mut().zip(regs) {
         *b = r.to_le_bytes();
     }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    core::str::from_utf8(&buf[..len]).unwrap_or("").trim()
+    core::str::from_utf8(until_nul(buf)).unwrap_or("").trim()
 }
 
 fn or_unknown(s: &str) -> &str {

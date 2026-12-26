@@ -5,6 +5,7 @@
 //! Frames from the link header, addressed by device name (struct
 //! sockaddr_pkt); no socket options of its own, no rings.
 
+use crate::util::string::{strscpy_pad, until_nul};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -30,16 +31,14 @@ const DEV_LEN: usize = 14;
 /// A device name, at most `DEV_LEN - 1` bytes kept, as text up to its
 /// first NUL
 fn name_of(b: &[u8]) -> &str {
-    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    core::str::from_utf8(&b[..end]).unwrap_or("")
+    core::str::from_utf8(until_nul(b)).unwrap_or("")
 }
 
 /// A device name zero-padded into `DEV_LEN` bytes (Linux strscpy: at
 /// most 13 bytes and the NUL)
 pub fn dev_name(name: &str) -> [u8; DEV_LEN] {
     let mut b = [0u8; DEV_LEN];
-    let n = name.len().min(DEV_LEN - 1);
-    b[..n].copy_from_slice(&name.as_bytes()[..n]);
+    strscpy_pad(&mut b, name.as_bytes());
     b
 }
 

@@ -6,6 +6,7 @@ use crate::arch::ArchPageTable;
 use crate::fs::FileRef;
 use crate::fs::file::DenyWrite;
 use crate::fs::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+use crate::util::string::strscpy_pad;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -1191,8 +1192,7 @@ fn exec_identity(path: &[u8], file: &File, staged: ExecCreds) -> ExecIdentity {
     use super::dumpable::{SUID_DUMP_DISABLE, SUID_DUMP_USER};
     let base = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
     let mut name = [0u8; 16];
-    let n = base.len().min(15);
-    name[..n].copy_from_slice(&base[..n]);
+    strscpy_pad(&mut name, base);
     let readable = file
         .get_inode()
         .is_some_and(|i| crate::fs::dac::permission(&i, crate::fs::MAY_READ).is_ok());
