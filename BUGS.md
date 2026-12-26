@@ -722,6 +722,15 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 **Location**: `io/io_uring/`
 
+- A drain can complete before the request it waits for: `IoReq::run`
+  (`io/io_uring/req.rs`) hands the request to its issue function,
+  which drops it (`IoReq`'s drop: `inflight_put`, `flush_defer` queues
+  the held drain on another worker), and posts its CQE only afterwards.
+  The boot test's IO_URING_DRAIN then sees the drain's CQE first
+  ("read first got 2"; rare, more often with x2APIC's faster IPIs).
+  Linux drops the in-flight count after the CQE is posted
+  (io_req_complete_post, then io_queue_deferred): keep the ring counted
+  in `run` (and `run_linked`) until the CQE is in.
 - GETEVENTS ignores io_uring_getevents_arg's min_wait_usec (Linux
   IORING_FEAT_MIN_TIMEOUT) and IORING_ENTER_ABS_TIMER (EINVAL)
 - What would block goes to io-wq workers that block where Linux arms
