@@ -1642,12 +1642,6 @@ layout (file splits and moves), C6 redesign.
   a pointer with `as`, which `doc/UNSAFE.md` rule 7 says happens
   nowhere outside its named functions. Use pointer arithmetic or the
   rule's chokepoints.
-- **x86, user: two unchecked narrowings** (C1). `reset_map`
-  (`arch/x86_64/power.rs`) truncates the FADT reset register's 64-bit
-  address to a port with `as u16`. The aarch64 `sys_futimesat` wrapper
-  (`user/syscall/arch/aarch64.rs`) multiplies `tv_usec` by 1000
-  unchecked; Linux do_futimesat returns EINVAL for a `tv_usec` outside
-  0..1000000.
 - **sync: `Completion::wait_killable` is not an exclusive wait** (C1).
   `wait` and `wait_timeout` (`sync/completion.rs`) wait exclusively;
   the killable one does not, so one `complete` wakes every killable

@@ -591,9 +591,14 @@ pub fn sys_utimes(pathname: Option<&CStr>, times: Option<&[Timeval; 2]>) -> i64 
 }
 
 /// futimesat(dirfd, pathname, times) - compatibility wrapper (utimensat
-/// without flags, as Linux do_futimesat)
+/// without flags, as Linux do_futimesat: microseconds outside a second
+/// are EINVAL, UTIME_NOW and UTIME_OMIT with them)
 #[inline(always)]
 pub fn sys_futimesat(dirfd: i32, pathname: Option<&CStr>, times: Option<&[Timeval; 2]>) -> i64 {
+    const EINVAL: i64 = -22;
+    if times.is_some_and(|t| t.iter().any(|v| !(0..1_000_000).contains(&v.tv_usec))) {
+        return EINVAL;
+    }
     let ts = times.map(|t| {
         [&t[0], &t[1]].map(|v| Timespec {
             tv_sec: v.tv_sec,

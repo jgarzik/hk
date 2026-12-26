@@ -453,6 +453,19 @@ fn test_utimes_null() {
     );
     sys_stat(p, &mut st);
     t.eq(b"futimesat fd mtime", st.st_mtime, 2000);
+    // Microseconds outside a second are refused, also a count whose
+    // nanoseconds would wrap into range (Linux do_futimesat)
+    for usec in [1_000_000, -1, 18_446_744_073_709_552] {
+        let tv = [hk_syscall::Timeval {
+            tv_sec: 2000,
+            tv_usec: usec,
+        }; 2];
+        t.eq(
+            b"futimesat usec",
+            hk_syscall::sys_futimesat(fd, None, Some(&tv)),
+            EINVAL,
+        );
+    }
     t.eq(
         b"futimesat bad fd",
         hk_syscall::sys_futimesat(-1, None, None),

@@ -70,12 +70,14 @@ pub fn init(info: &PowerInfo) {
 /// may run where mapping is unwise
 fn reset_map(r: ResetReg) -> Option<Reset> {
     match r.space {
-        // SAFETY: the FADT reset register, one port the firmware
-        // gives the OS for this
-        Space::Io => Some(Reset::Io(
-            unsafe { PortRange::new(r.addr as u16, 1) },
-            r.value,
-        )),
+        // A port has 16 bits of address: a register the FADT puts
+        // past them is not one this machine can write
+        Space::Io => {
+            let port = u16::try_from(r.addr).ok()?;
+            // SAFETY: the FADT reset register, one port the firmware
+            // gives the OS for this
+            Some(Reset::Io(unsafe { PortRange::new(port, 1) }, r.value))
+        }
         // SAFETY: the FADT reset register, chipset MMIO
         Space::Mem => unsafe { IoMem::ioremap(r.addr, 1) }.map(|io| Reset::Mem(io, r.value)),
     }
