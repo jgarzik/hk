@@ -2,9 +2,9 @@
 //!
 //! The 8254 PIT has a base frequency of 1.193182 MHz. Its channel 2 is
 //! the boot's reference clock: the TSC and the LAPIC timer are
-//! calibrated against one-shots of it ([`wait_ms`]). Channel 0 runs as
-//! a rate generator on IRQ 0 ([`init`]); the scheduler's tick is the
-//! LAPIC timer, not this.
+//! calibrated against one-shots of it ([`wait_ms`]). Channel 0, the
+//! one wired to IRQ 0, is stopped at boot ([`stop`]): the scheduler's
+//! tick is the LAPIC timer, and nothing takes IRQ 0.
 
 use super::io::{inb, outb};
 
@@ -32,27 +32,22 @@ pub const MAX_WAIT_MS: u32 = 0xFFFF * 1000 / PIT_FREQUENCY;
 /// PIT base frequency (Hz)
 const PIT_FREQUENCY: u32 = 1193182;
 
-/// Command byte for channel 0, access mode lo/hi, rate generator
-const PIT_CMD_CHANNEL0: u8 = 0x00;
-const PIT_CMD_ACCESS_LOHI: u8 = 0x30;
-const PIT_CMD_MODE_RATE: u8 = 0x04; // Mode 2: rate generator
+/// Command byte for channel 0, access mode lo/hi, mode 0 (a one-shot):
+/// written without a count, it stops the channel
+const PIT_CMD_CHANNEL0_ONESHOT: u8 = 0x30;
 
-/// Initialize the PIT for periodic interrupts at the given frequency
-pub fn init(frequency_hz: u32) {
-    let divisor = match PIT_FREQUENCY.checked_div(frequency_hz) {
-        None => 0xFFFF, // Maximum divisor for ~18.2 Hz
-        Some(div) => div.clamp(1, 0xFFFF) as u16,
-    };
-
-    // Send command: channel 0, access mode lo/hi, mode 2 (rate generator)
-    outb(
-        PIT_COMMAND,
-        PIT_CMD_CHANNEL0 | PIT_CMD_ACCESS_LOHI | PIT_CMD_MODE_RATE,
-    );
-
-    // Send divisor (low byte first, then high byte)
-    outb(PIT_CHANNEL0, (divisor & 0xFF) as u8);
-    outb(PIT_CHANNEL0, ((divisor >> 8) & 0xFF) as u8);
+/// Stop channel 0, which the firmware leaves running (Linux
+/// pit_timer_init -> clockevent_i8253_disable, for a machine whose
+/// tick is not the PIT's): no interrupt of it is raised any more, and
+/// a hypervisor stops emulating its timer. A mode write alone stops a
+/// real 8254; KVM's stops only once a count is written and QEMU's at
+/// its next interrupt, so the mode is written, a count, and the mode
+/// again, as Linux does. For the boot CPU, before interrupts are on.
+pub fn stop() {
+    outb(PIT_COMMAND, PIT_CMD_CHANNEL0_ONESHOT);
+    outb(PIT_CHANNEL0, 0);
+    outb(PIT_CHANNEL0, 0);
+    outb(PIT_COMMAND, PIT_CMD_CHANNEL0_ONESHOT);
 }
 
 /// Busy-wait `ms` milliseconds (at most [`MAX_WAIT_MS`]) on a one-shot

@@ -1367,16 +1367,15 @@ layout (file splits and moves), C6 redesign.
   empty. Linux detaches the old VMAs and puts them back when the new
   mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
   the new VMA with `insert_prepare` before the unmap.
-- **arch: PIT IRQ 0 is unmasked with no consumer** (C1).
-  `arch/x86_64/mod.rs` (`early_init`) programs PIT channel 0 as a 100 Hz
-  rate generator (`pit::init`) and unmasks IRQ 0 at the PIC; the arm for
-  it in `handle_irq` (`arch/x86_64/interrupts.rs`) is empty (the LAPIC
-  timer drives the tick), and without an I/O APIC the interrupts never
-  stop, each one waking the boot CPU. Linux stops the PIT once the LAPIC
-  timer runs (clockevents handover, pit_timer_init / clockevent_i8253
-  shutdown). Drop `pit::init`'s channel 0 setup, `pic::enable_irq(0)`
-  and the arm; first check that no early `hlt` wait depends on the
-  100 Hz wakeups.
+- **arch: `iopl(3)` grants no port access** (C1). `sys_iopl`
+  (`arch/x86_64/process.rs`) records the level in `ThreadStruct`
+  (`iopl_emul`), which only `sys_iopl` reads back: the TSS has no I/O
+  bitmap (`iomap_base` past its end, `arch/x86_64/cpu.rs`), so a user
+  `in` or `out` still faults after a successful `iopl(3)`, and
+  `sys_ioperm`'s ENOSYS points callers at it. Linux emulates the level
+  through the TSS I/O bitmap (tss_update_io_bitmap: every port allowed
+  for a level 3 task). Give a level 3 task an all-ports bitmap at
+  context switch.
 - **net: a DAD Neighbor Solicitation's destination is not checked**
   (C1). `recv_ns` (`net/inet6/ndisc.rs`) takes the packet's destination
   and ignores it. Linux ndisc_recv_ns drops a solicitation from the

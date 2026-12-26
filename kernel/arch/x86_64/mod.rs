@@ -526,14 +526,12 @@ pub fn early_init() {
     // Initialize syscall MSRs (STAR, LSTAR, SFMASK)
     syscall::init();
 
-    // Initialize and remap PIC
+    // Initialize and remap PIC: every line masked
     pic::init();
 
-    // Initialize PIT for timer interrupts
-    pit::init(100); // 100Hz timer
-
-    // Enable timer interrupt
-    pic::enable_irq(0);
+    // The LAPIC timer is the tick: the PIT's channel 0 is stopped and
+    // its IRQ 0 stays masked
+    pit::stop();
 }
 
 /// The interrupt a device configured for `irq` uses: IRQ 2 is the PIC cascade: a device asking for it gets 9 (Linux
