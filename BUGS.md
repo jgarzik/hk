@@ -1394,11 +1394,6 @@ layout (file splits and moves), C6 redesign.
   cache maintenance over any address and length. Make them and the unmap
   and sync methods of `DmaOps` `unsafe fn` with `# Safety`; add `//
   SAFETY:` in `module/drv_exports/dma.rs` and `net.rs`.
-- **arch: `cpu.rs` round-trips pointers through integers** (C2).
-  `template` and `setup_boot_area` use `addr_of!` and `(ptr as
-  usize).wrapping_add(off) as *const T`, against the integer round-trip
-  rule of `doc/UNSAFE.md`. Use `&raw const` and
-  `byte_add`/`wrapping_byte_add`.
 - **arch: stale comments in arch, boot and printk** (C2). `main.rs` (a
   relocation note, phase numbers, `boot_platform_smp`);
   `arch/aarch64/mod.rs` (`early_init`, a nonexistent `kmain_aarch64`);

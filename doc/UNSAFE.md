@@ -131,7 +131,9 @@ declared in `unsafe extern` blocks and only their addresses are used
 - Use pointer arithmetic (`add`, `byte_add`, `map_addr`), not a round trip
   through an integer.
 - Integer-to-pointer conversion happens only at the direct-map and ioremap
-  chokepoints (`phys_to_virt`, `ioremap`), which use
+  chokepoints (`phys_to_virt`, `ioremap`) and where a per-CPU variable's
+  copy is found from its template (`cpu::PerCpu::at`, Linux RELOC_HIDE:
+  the copy is in another allocation), which use
   `with_exposed_provenance`.
 - Never cast `&T` to `*mut T` and write through the result. Mutation
   through a shared reference needs `UnsafeCell` (an atomic, a lock, a cell).
