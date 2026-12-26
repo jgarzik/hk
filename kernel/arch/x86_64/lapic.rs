@@ -238,48 +238,18 @@ impl LocalApic {
         self.read(LAPIC_TIMER_CURRENT)
     }
 
-    /// Calibrate the LAPIC timer against the PIT
-    ///
-    /// Returns the number of LAPIC timer ticks per millisecond.
+    /// The LAPIC timer's ticks per millisecond at divider 16, counted
+    /// over one PIT interval
     pub fn calibrate_timer(&self) -> u32 {
-        // Use PIT channel 2 for calibration (one-shot mode)
-        // We'll measure how many LAPIC ticks occur in 10ms
-
         const CALIBRATION_MS: u32 = 10;
-        const PIT_FREQ: u32 = 1193182; // PIT frequency in Hz
-        let pit_count = (PIT_FREQ * CALIBRATION_MS) / 1000;
-
-        // Set LAPIC timer to max count with divider 16
         self.write(LAPIC_TIMER_DIV, TIMER_DIV_16);
-        self.write(LAPIC_TIMER_LVT, TIMER_MASKED); // Mask during calibration
-        self.write(LAPIC_TIMER_INIT, 0xFFFFFFFF);
-
-        // Set up PIT channel 2 for one-shot countdown
-        // Channel 2, mode 0, binary, low/high byte
-        // Enable speaker gate (bit 0) for PIT channel 2, disable speaker (bit 1)
-        let gate = super::io::inb(0x61);
-        super::io::outb(0x61, (gate & 0xFC) | 0x01);
-
-        // Configure PIT channel 2: mode 0 (interrupt on terminal count)
-        super::io::outb(0x43, 0xB0); // Channel 2, lobyte/hibyte, mode 0, binary
-
-        // Load count
-        super::io::outb(0x42, (pit_count & 0xFF) as u8);
-        super::io::outb(0x42, ((pit_count >> 8) & 0xFF) as u8);
-
-        // Wait for PIT to count down (poll OUT pin via port 0x61 bit 5)
-        while (super::io::inb(0x61) & 0x20) == 0 {
-            core::hint::spin_loop();
-        }
-
-        // Read how many LAPIC ticks elapsed
-        let elapsed = 0xFFFFFFFF - self.timer_current();
-
+        // Masked: it only counts
+        self.write(LAPIC_TIMER_LVT, TIMER_MASKED);
+        // Down from the top while the PIT times the interval
+        super::pit::wait_ms(CALIBRATION_MS, || self.write(LAPIC_TIMER_INIT, u32::MAX));
+        let elapsed = u32::MAX - self.timer_current();
         // Stop the timer
         self.write(LAPIC_TIMER_INIT, 0);
-
-        // Calculate ticks per millisecond
-        // Note: We used divider 16, so actual frequency is base_freq / 16
         elapsed / CALIBRATION_MS
     }
 }

@@ -1,13 +1,32 @@
 //! 8254 Programmable Interval Timer (PIT) driver
 //!
 //! The 8254 PIT provides periodic timer interrupts for the scheduler.
-//! It has a base frequency of 1.193182 MHz.
+//! It has a base frequency of 1.193182 MHz. Its channel 2 is the
+//! boot's reference clock: the TSC and the LAPIC timer are calibrated
+//! against one-shots of it ([`wait_ms`]).
 
-use super::io::outb;
+use super::io::{inb, outb};
 
 /// PIT I/O ports
 const PIT_CHANNEL0: u16 = 0x40;
+const PIT_CHANNEL2: u16 = 0x42;
 const PIT_COMMAND: u16 = 0x43;
+
+/// Channel 2's gate and output are in the keyboard controller's port B
+const PORT_B: u16 = 0x61;
+/// Gate of channel 2: the count runs while it is set
+const PORT_B_GATE2: u8 = 0x01;
+/// Channel 2's output drives the speaker
+const PORT_B_SPEAKER: u8 = 0x02;
+/// Channel 2's output: set when a mode 0 count has run out
+const PORT_B_OUT2: u8 = 0x20;
+
+/// Command byte for channel 2, access mode lo/hi, mode 0 (interrupt on
+/// terminal count: a one-shot), binary
+const PIT_CMD_CHANNEL2_ONESHOT: u8 = 0xB0;
+
+/// The longest wait channel 2's 16-bit count can time
+pub const MAX_WAIT_MS: u32 = 0xFFFF * 1000 / PIT_FREQUENCY;
 
 /// PIT base frequency (Hz)
 const PIT_FREQUENCY: u32 = 1193182;
@@ -33,4 +52,30 @@ pub fn init(frequency_hz: u32) {
     // Send divisor (low byte first, then high byte)
     outb(PIT_CHANNEL0, (divisor & 0xFF) as u8);
     outb(PIT_CHANNEL0, ((divisor >> 8) & 0xFF) as u8);
+}
+
+/// Busy-wait `ms` milliseconds (at most [`MAX_WAIT_MS`]) on a one-shot
+/// of channel 2 (Linux pit_calibrate_tsc's gate sequence). `started`
+/// runs once the count is running, for the caller to read or start the
+/// clock it calibrates; the caller reads that clock again when this
+/// returns. For the boot CPU with interrupts off: nothing else uses
+/// channel 2, and port B is put back as it was (the speaker stays off
+/// meanwhile).
+pub fn wait_ms(ms: u32, started: impl FnOnce()) {
+    assert!(ms <= MAX_WAIT_MS, "a PIT one-shot of {ms} ms");
+    let count = PIT_FREQUENCY * ms / 1000;
+    let port_b = inb(PORT_B);
+    outb(
+        PORT_B,
+        (port_b & !(PORT_B_GATE2 | PORT_B_SPEAKER)) | PORT_B_GATE2,
+    );
+    outb(PIT_COMMAND, PIT_CMD_CHANNEL2_ONESHOT);
+    // The count starts when its high byte is loaded
+    outb(PIT_CHANNEL2, (count & 0xFF) as u8);
+    outb(PIT_CHANNEL2, ((count >> 8) & 0xFF) as u8);
+    started();
+    while inb(PORT_B) & PORT_B_OUT2 == 0 {
+        core::hint::spin_loop();
+    }
+    outb(PORT_B, port_b);
 }

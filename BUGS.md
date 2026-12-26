@@ -1274,12 +1274,6 @@ layout (file splits and moves), C6 redesign.
   once firmware enables x2APIC; APIC ids pass through `u8` parameters.
   Route every LAPIC register through one accessor and carry ids as
   `u32`, or refuse x2APIC explicitly.
-- **arch: x86 bring-up timing is inaccurate** (C1). `get_ticks`
-  (`arch/x86_64/smp.rs`) scales the raw TSC by an assumed frequency, so
-  `wait_for_ap` timeouts shrink on faster CPUs; `delay_ms` assumes a
-  full-width PIT wrap although `pit::init` reloads lower; the channel-2
-  gate sequence is copied in `tsc.rs` and `lapic.rs`. One
-  `pit::wait_ms`; calibrate the TSC before AP bring-up and time from it.
 - **io: anonymous pipe read end hides POLLHUP while data is buffered**
   (C1). `PipeReadFileOps::poll` (`io/pipe.rs`) sets POLLHUP only when
   the mask is empty; Linux pipe_poll sets it whenever there are no
