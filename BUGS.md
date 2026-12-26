@@ -1608,6 +1608,57 @@ layout (file splits and moves), C6 redesign.
   KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
   know; Linux lookup_user_key answers EINVAL for those (only
   keyctl_read_key turns every lookup error into ENOKEY).
+- **mm: `kalloc`'s reserved block is not interrupt-safe** (C1).
+  `reserved` (`util/kalloc.rs`) parks the `ArcInner` block in this
+  CPU's `RESERVE` with preemption off and interrupts on, and
+  `take_reserved` refuses it in an interrupt handler: a
+  `try_arc_gfp(.., Gfp::ATOMIC)` there (a safe call) overwrites the
+  slot of the thread it interrupted, whose block and preempt count
+  leak, and its own block goes unused. `take_reserved` also reads the
+  slot preemptible: a thread that migrates between reading the CPU and
+  the slot can take another task's block. Rust-for-Linux
+  `Arc::new(x, GFP_ATOMIC)` is valid in any context. Keep the slot set
+  only with this CPU's interrupts off, from `reserved` to the take,
+  and take it only then.
+- **mm: reclaim's heap allocations miss the reserves, and vmalloc has
+  its own GFP** (C1). `slab::heap_gfp` turns a PF_MEMALLOC task's
+  allocation into GFP_ATOMIC, `Pgdat::get_page_from_freelist` asks
+  `reserves` only for a `Gfp::RECLAIM` one, and `vmalloc::alloc`
+  builds `Gfp::KERNEL` itself: a slab page for reclaim stops above
+  part of the minimum watermark and its `Gfp::NOFAIL` is dropped,
+  while a vmalloc'ed block under PF_MEMALLOC goes round
+  `Pgdat::slowpath` with no kswapd wakeup and no report. Linux
+  __gfp_pfmemalloc_flags gives PF_MEMALLOC ALLOC_NO_WATERMARKS
+  whatever the GFP (bar __GFP_NOMEMALLOC), and __alloc_pages_slowpath
+  warns once of a __GFP_NOFAIL request under PF_MEMALLOC and retries
+  it (kswapd woken, no watermarks, then ALLOC_MIN_RESERVE,
+  cond_resched). One GFP rule for the heap (`heap_gfp`, vmalloc
+  included), the reserves by task, and the loop as Linux's.
+- **mm: an XArray node is an allocation with no error path** (C1).
+  `xarray::node_alloc` calls the allocator outside `kalloc::may_fail`
+  and failslab: `Preload::new` (the `filemap` and `swap_state` stores)
+  waits for memory (`Gfp::NOFAIL`) where it has an ENOMEM path, and
+  fail-nth never reaches it. Linux xas_nomem allocates the node with
+  the caller's GFP, failslab included (kmem_cache_alloc_lru). Allocate
+  it as the `kalloc` `try_*` forms do.
+- **mm: the OOM killer's NOFAIL attempt runs unlocked** (C1).
+  `Pgdat::may_oom` hands the OOM lock to `oom_kill::out_of_memory`,
+  which releases it and yields before it returns; the `Gfp::NOFAIL`
+  attempt at the whole reserve comes after, beside other allocators'
+  kills. Linux __alloc_pages_may_oom makes that attempt under
+  oom_lock. `out_of_memory` borrows the lock; the caller releases it
+  and only then gives up the CPU.
+- **mm: vmalloc drains interrupt-freed areas once** (C1).
+  `vmalloc::alloc` calls `drain_deferred` before its `Gfp::NOFAIL`
+  loop, not in it: areas an interrupt handler frees meanwhile (`free`,
+  onto `DEFERRED`) are never put back, and with the area full the
+  loop does not end. Drain in each round.
+- **mm: boot tests missing for three behaviours** (C1).
+  `user/boot_tester` has no case for the OOM killer passing over a
+  vfork child (`oom_kill` `in_vfork`), for
+  `mlockall(MCL_CURRENT | MCL_ONFAULT)` leaving mapped pages
+  nonresident, or for `mincore` on a file mapping at a nonzero file
+  offset (`MINCORE_CACHE` maps at 0 only).
 
 ### C3 shared helpers
 - **boot_tester: page size is redefined per suite** (C3). The
