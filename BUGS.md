@@ -1730,13 +1730,6 @@ layout (file splits and moves), C6 redesign.
   image copied to or grown on a larger disk shows no partitions. Linux
   is_pmbr_valid only logs the mismatch. Accept any size; update the unit
   test.
-- **seccomp: a NULL filter program is EINVAL** (C1).
-  `set_seccomp_filter` (`seccomp/syscall.rs`) returns EINVAL for a NULL
-  sock_fprog and checks no_new_privs and CAP_SYS_ADMIN (EACCES) before
-  it copies. Linux seccomp_prepare_user_filter copies first (EFAULT),
-  then seccomp_prepare_filter checks the length (EINVAL), then the
-  privilege; a probe with a NULL program expects EFAULT. Follow that
-  order.
 - **keys: add_key never updates or replaces an existing key** (C1).
   `sys_add_key` (`keys/syscall.rs`) always allocates a key and links it;
   `Key::keyring_add` (`keys/key.rs`) dedups by serial only, so a

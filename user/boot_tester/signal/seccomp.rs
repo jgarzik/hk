@@ -131,6 +131,7 @@ pub fn run_tests() {
     arch_prologue();
     scratch();
     rejects();
+    copy_first();
     path_enomem();
     action_avail();
     flags();
@@ -569,6 +570,55 @@ fn rejects() {
         if sys_getppid() <= 0 { 2 } else { 0 }
     });
     report(b"SECCOMP_REJECTS", st == 0, st);
+}
+
+/// The program is copied in before anything is checked (Linux
+/// seccomp_prepare_user_filter, then seccomp_prepare_filter): a NULL
+/// sock_fprog is EFAULT (how systemd probes for filter support), an
+/// empty program EINVAL, and only then is a caller with neither
+/// no_new_privs nor CAP_SYS_ADMIN refused (EACCES)
+fn copy_first() {
+    const EFAULT: i64 = -14;
+    const EACCES: i64 = -13;
+    const SET_MODE_FILTER: u64 = 1;
+    const PR_SET_SECCOMP: u64 = 22;
+    const MODE_FILTER: u64 = 2;
+    let pid = sys_fork();
+    if pid == 0 {
+        // No capability, and no_new_privs not set
+        if hk_syscall::sys_setresuid(1000, 1000, 1000) != 0 {
+            sys_exit(100);
+        }
+        // SAFETY: a null program pointer, which the kernel faults on
+        let null = unsafe { syscall6(SYS_SECCOMP, SET_MODE_FILTER, 0, 0, 0, 0, 0) };
+        // SAFETY: the same through prctl
+        let prctl = unsafe {
+            syscall6(
+                hk_syscall::SYS_PRCTL,
+                PR_SET_SECCOMP,
+                MODE_FILTER,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        let st = if null != EFAULT {
+            1
+        } else if prctl != EFAULT {
+            2
+        } else if load(&[], 0) != EINVAL {
+            3
+        } else if load(&[ins(RET_K, 0, 0, RET_ALLOW)], 0) != EACCES {
+            4
+        } else {
+            0
+        };
+        sys_exit(st);
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    report(b"SECCOMP_COPY_FIRST", st == 0, st);
 }
 
 /// 4095 loads and a RET: the longest program
