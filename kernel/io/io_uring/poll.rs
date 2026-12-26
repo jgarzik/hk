@@ -469,7 +469,6 @@ pub(super) fn issue_poll_add_with_tail(
                 error: None,
             };
             let mut pt = PollTable::new(&mut sink);
-            pt.key = events;
             pt.hold_file(f);
             let ready = u32::from(f.poll(Some(&mut pt))) & events;
             (ready, sink.error)

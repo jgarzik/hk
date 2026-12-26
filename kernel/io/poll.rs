@@ -207,24 +207,6 @@ impl PollReg {
         Ok(reg)
     }
 
-    /// Register `consumer` on a wait queue projected directly from `owner`,
-    /// statically tying the queue's lifetime to `self._owner`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "owned-queue registration for tests and callers")
-    )]
-    pub fn register_owned<T: Send + Sync + 'static>(
-        owner: Arc<T>,
-        wq: impl FnOnce(&T) -> &WaitQueue,
-        consumer: Arc<dyn PollConsumer>,
-    ) -> Result<Self, KernelError> {
-        let q: *const WaitQueue = wq(&owner);
-        // SAFETY: `q` borrows from `&*owner`, whose `Arc<T>` is moved into
-        // `PollOwner::Object` and dropped strictly AFTER `self.inner` unlinks
-        // `entry` from `q`.
-        Self::register(unsafe { &*q }, consumer, PollOwner::Object { _obj: owner })
-    }
-
     /// Structurally pinned reference to the embedded `WaitEntry`.
     fn entry_pin(&self) -> Pin<&WaitEntry> {
         // SAFETY: `entry` is structurally pinned inside `PollRegInner` and
@@ -246,16 +228,6 @@ impl PollReg {
     /// True if this registration is currently linked on `wq`.
     pub fn is_on(&self, wq: &WaitQueue) -> bool {
         self.inner.entry.is_on(wq)
-    }
-
-    /// True if this registration is still linked on a wait queue (false after
-    /// [`PollWakeAction::Remove`] or [`PollReg::unlink`]).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by tests and upcoming io_uring POLL_ADD")
-    )]
-    pub fn is_armed(&self) -> bool {
-        self.inner.entry.is_queued()
     }
 }
 
@@ -368,8 +340,6 @@ impl PollQueue for PollContext {
 pub struct PollTable<'a> {
     /// Consumer sink receiving each `(wq, owner)` pair
     sink: &'a mut dyn PollQueue,
-    /// Event mask of interest (filters wakeups)
-    pub key: u32,
     /// Polled file kept alive across its `poll_wait` calls (used by poll/select)
     current_file: Option<FileRef>,
     /// Auxiliary owner supplied by a driver via `hold()` (e.g. `Arc<SigHand>`)
@@ -383,7 +353,6 @@ impl<'a> PollTable<'a> {
     pub fn new(sink: &'a mut dyn PollQueue) -> Self {
         Self {
             sink,
-            key: 0,
             current_file: None,
             extra_owner: None,
             qproc_enabled: true,
@@ -429,12 +398,6 @@ impl<'a> PollTable<'a> {
         self.qproc_enabled = false;
         self.current_file = None;
         self.extra_owner = None;
-    }
-
-    /// Set the event key for the next `poll_wait` call.
-    pub fn set_key(&mut self, events: u16) {
-        // Include error/hangup events that are always monitored
-        self.key = u32::from(events | POLLERR | POLLHUP);
     }
 }
 
@@ -522,28 +485,29 @@ mod tests {
         });
         let consumer = RecordingConsumer::new(u32::from(POLLIN | POLLERR), false);
 
-        let reg = PollReg::register_owned(owner.clone(), |o| &o.wq, consumer.clone())
-            .expect("register_owned");
-        assert!(reg.is_armed());
+        let held = PollOwner::Object {
+            _obj: owner.clone(),
+        };
+        let reg = PollReg::register(&owner.wq, consumer.clone(), held).expect("register");
         assert!(reg.is_on(&owner.wq));
         assert!(!owner.wq.is_empty());
 
         // Non-matching key is ignored and does not count as woken
         assert_eq!(owner.wq.wake_poll(u32::from(POLLOUT)), 0);
         assert_eq!(consumer.calls.load(Ordering::SeqCst), 0);
-        assert!(reg.is_armed());
+        assert!(reg.is_on(&owner.wq));
 
         // Matching key wakes consumer and keeps registration armed
         assert_eq!(owner.wq.wake_poll(u32::from(POLLIN)), 1);
         assert_eq!(consumer.calls.load(Ordering::SeqCst), 1);
         assert_eq!(consumer.last_key.load(Ordering::SeqCst), u32::from(POLLIN));
-        assert!(reg.is_armed());
+        assert!(reg.is_on(&owner.wq));
 
         // Unkeyed wake also invokes persistent consumer
         assert_eq!(owner.wq.wake_all(), 1);
         assert_eq!(consumer.calls.load(Ordering::SeqCst), 2);
         assert_eq!(consumer.last_key.load(Ordering::SeqCst), 0);
-        assert!(reg.is_armed());
+        assert!(reg.is_on(&owner.wq));
 
         // Drop our external Arc<OwnedQueue>; PollReg still keeps the WaitQueue alive
         drop(owner);
@@ -569,20 +533,22 @@ mod tests {
         });
         let consumer = RecordingConsumer::new(u32::from(POLLOUT), true);
 
-        let reg = PollReg::register_owned(owner.clone(), |o| &o.wq, consumer.clone())
-            .expect("register_owned");
-        assert!(reg.is_armed());
+        let held = PollOwner::Object {
+            _obj: owner.clone(),
+        };
+        let reg = PollReg::register(&owner.wq, consumer.clone(), held).expect("register");
+        assert!(reg.is_on(&owner.wq));
 
         // Non-matching key must leave one-shot registration armed
         assert_eq!(owner.wq.wake_poll(u32::from(POLLIN)), 0);
         assert_eq!(consumer.calls.load(Ordering::SeqCst), 0);
-        assert!(reg.is_armed());
+        assert!(reg.is_on(&owner.wq));
         assert!(!owner.wq.is_empty());
 
         // Matching key wakes once and atomically unlinks under the queue lock
         assert_eq!(owner.wq.wake_poll(u32::from(POLLOUT)), 1);
         assert_eq!(consumer.calls.load(Ordering::SeqCst), 1);
-        assert!(!reg.is_armed());
+        assert!(!reg.is_on(&owner.wq));
         assert!(owner.wq.is_empty());
 
         // Subsequent wakeups do not fire the disarmed consumer
@@ -623,8 +589,6 @@ mod tests {
 
         {
             let mut pt = PollTable::new(&mut sink);
-            pt.set_key(POLLIN);
-            assert_eq!(pt.key, u32::from(POLLIN | POLLERR | POLLHUP));
             pt.hold(owner.clone());
             pt.poll_wait(&owner.wq);
             pt.disable();

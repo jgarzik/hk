@@ -1389,9 +1389,7 @@ mod tests {
             let def = opdef::op_def(op).expect("file opcode must be in OP_DEFS");
             assert!(
                 def.flags.contains(OpFlags::NEEDS_FILE),
-                "opcode {} ({}) must set NEEDS_FILE",
-                op,
-                def.name
+                "opcode {op} must set NEEDS_FILE"
             );
         }
 
@@ -1412,9 +1410,7 @@ mod tests {
             let def = opdef::op_def(op).expect("non-file opcode must be in OP_DEFS");
             assert!(
                 !def.flags.contains(OpFlags::NEEDS_FILE),
-                "opcode {} ({}) must not set NEEDS_FILE",
-                op,
-                def.name
+                "opcode {op} must not set NEEDS_FILE"
             );
         }
 
@@ -2693,8 +2689,10 @@ mod tests {
             cqes: AtomicUsize::new(0),
             held: AtomicUsize::new(0),
         });
-        let reg = crate::io::poll::PollReg::register_owned(ring.wq.clone(), |w| w, probe.clone())
-            .expect("probe");
+        let held = crate::io::poll::PollOwner::Object {
+            _obj: ring.wq.clone(),
+        };
+        let reg = crate::io::poll::PollReg::register(&ring.wq, probe.clone(), held).expect("probe");
         (probe, reg)
     }
 

@@ -248,8 +248,6 @@ fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kern
                 continue;
             };
 
-            // Set key for this fd's events
-            poll_table.set_key(pollfd.events as u16);
             poll_table.hold_file(&file);
 
             // Call file's poll method
@@ -437,7 +435,7 @@ fn do_select_internal(
     exceptfds: UserPtr<u64>,
     deadline: Deadline,
 ) -> KernelResult<usize> {
-    use crate::io::poll::{POLLIN, POLLOUT, POLLPRI, poll_to_select};
+    use crate::io::poll::poll_to_select;
     use crate::util::kmem::try_vec;
 
     if nfds < 0 {
@@ -499,17 +497,6 @@ fn do_select_internal(
                 return Err(KernelError::BadFd);
             };
             poll_table.hold_file(&file);
-            let mut events = 0u16;
-            if r {
-                events |= POLLIN;
-            }
-            if w {
-                events |= POLLOUT;
-            }
-            if x {
-                events |= POLLPRI;
-            }
-            poll_table.set_key(events);
             let mask = file.poll(Some(poll_table));
             let (rr, wr, xr) = poll_to_select(mask);
             let hits = [r && rr, w && wr, x && xr];

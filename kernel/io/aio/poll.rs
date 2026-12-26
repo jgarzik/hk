@@ -249,7 +249,6 @@ pub fn aio_poll(b: Base, buf: u64, offset: i64, nbytes: u64, rw_flags: i32) -> K
             error: None,
         };
         let mut pt = PollTable::new(&mut sink);
-        pt.key = events;
         let mask = u32::from(k.file().poll(Some(&mut pt))) & events;
         (mask, sink.reg.is_some(), sink.error)
     };

@@ -143,31 +143,11 @@ pub fn is_positioned_file(file: &File) -> bool {
     })
 }
 
-/// Pure capability check for asynchronous `O_DIRECT` I/O on `(fmode, iocb_flags)`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pure FMode helper tested on host")
-)]
-#[inline]
-pub const fn fmode_can_async_dio(fmode: FMode, iocb_flags: RwFlags) -> bool {
-    iocb_flags.contains(RwFlags::DIRECT) && fmode.contains(FMode::CAN_ASYNC_DIO)
-}
-
 /// True if `file` can issue asynchronous `O_DIRECT` I/O (`O_DIRECT` set and
 /// `FMode::CAN_ASYNC_DIO`).
 #[inline]
 pub fn can_async_dio(file: &File) -> bool {
     file.iocb_flags().contains(RwFlags::DIRECT) && file.can_async_dio()
-}
-
-/// Pure capability check for polled I/O (`iopoll`) on `(fmode, iocb_flags)`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pure FMode helper tested on host")
-)]
-#[inline]
-pub const fn fmode_can_iopoll(fmode: FMode, iocb_flags: RwFlags) -> bool {
-    fmode_can_async_dio(fmode, iocb_flags) && fmode.contains(FMode::CAN_IOPOLL)
 }
 
 /// True if `file` supports polled I/O (`O_DIRECT`, `CAN_ASYNC_DIO`, and
@@ -281,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn fmode_read_write_and_dio_iopoll_checks() {
+    fn fmode_read_write_checks() {
         assert_eq!(check_fmode(FMode::READ, false), Ok(()));
         assert_eq!(check_fmode(FMode::READ, true), Err(KernelError::BadFd));
         assert_eq!(check_fmode(FMode::WRITE, true), Ok(()));
@@ -290,18 +270,5 @@ mod tests {
         assert_eq!(check_fmode(FMode::READ | FMode::WRITE, true), Ok(()));
         assert_eq!(check_fmode(FMode::PATH, false), Err(KernelError::BadFd));
         assert_eq!(check_fmode(FMode::PATH, true), Err(KernelError::BadFd));
-
-        // Async DIO requires both O_DIRECT and FMode::CAN_ASYNC_DIO
-        assert!(!fmode_can_async_dio(FMode::CAN_ASYNC_DIO, RwFlags::empty()));
-        assert!(!fmode_can_async_dio(FMode::READ, RwFlags::DIRECT));
-        assert!(fmode_can_async_dio(FMode::CAN_ASYNC_DIO, RwFlags::DIRECT));
-
-        // IOPOLL requires async DIO + FMode::CAN_IOPOLL
-        assert!(!fmode_can_iopoll(FMode::CAN_ASYNC_DIO, RwFlags::DIRECT));
-        assert!(!fmode_can_iopoll(FMode::CAN_IOPOLL, RwFlags::DIRECT));
-        assert!(fmode_can_iopoll(
-            FMode::CAN_ASYNC_DIO | FMode::CAN_IOPOLL,
-            RwFlags::DIRECT
-        ));
     }
 }

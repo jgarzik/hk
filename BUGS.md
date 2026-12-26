@@ -1334,6 +1334,14 @@ layout (file splits and moves), C6 redesign.
   empty. Linux detaches the old VMAs and puts them back when the new
   mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
   the new VMA with `insert_prepare` before the unmap.
+- **io: poll and select wake on every event of a polled queue** (C1).
+  `TaskWaker::wake` (`io/poll.rs`) wakes the polling task whatever the
+  wakeup's key, and `PollTable` carries no mask of the events asked
+  for, so a task polling a socket for POLLOUT is woken by every
+  arriving packet, rescans and sleeps again. Linux records the events
+  in the table's `_key` and `pollwake` ignores a keyed wakeup that
+  matches none of them. Give `PollTable` the key, hand it to the
+  consumer at registration and filter in `TaskWaker::wake`.
 - **mm: populate has no scheduling point** (C1). `populate_pages`
   (`mm/vma/syscall.rs`; mlock, mlockall, MAP_POPULATE) faults a whole
   VMA in page by page and only stops for a pending SIGKILL. The kernel
@@ -1380,12 +1388,6 @@ layout (file splits and moves), C6 redesign.
   /chosen/stdout-path, of_setup_earlycon). Take the base from the DT
   stdout node; the console is set up before the device tree is read, so
   this reorders early boot.
-- **io: dead poll-core surface** (C2). `PollTable.key` (`io/poll.rs`) is
-  written by poll, select, aio and io_uring and read by a unit test only
-  (Linux pollwake filters on it); `PollReg::register_owned` and
-  `is_armed` are test-only; `POLL_IN_EVENTS`, `POLL_OUT_EVENTS` and
-  `POLL_ERR_EVENTS` have no users. Filter on the key in
-  `TaskWaker::wake` or delete it; delete the rest.
 - **io: dead pipe buffer flags and a no-op statement** (C2).
   `io/pipe.rs`: `pipe_buf_flags::OWNED` (the value of Linux
   PIPE_BUF_FLAG_WHOLE) is set, in `fs/splice.rs` too, and never tested;
