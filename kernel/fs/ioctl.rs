@@ -166,13 +166,9 @@ pub fn sys_ioctl(fd: crate::task::Fd, cmd: u32, arg: u64) -> crate::util::error:
     // Handle generic ioctls first (work on any fd type)
     match cmd {
         FIONBIO => {
+            // Linux ioctl_fionbio: the one bit, under f_lock
             return crate::uaccess::ioctl_write::<i32>(arg, |enable| {
-                let current_flags = file.get_flags();
-                if enable != 0 {
-                    file.set_status_flags(current_flags | crate::fs::flags::O_NONBLOCK);
-                } else {
-                    file.set_status_flags(current_flags & !crate::fs::flags::O_NONBLOCK);
-                }
+                file.swap_nonblock(enable != 0);
                 Ok(())
             });
         }

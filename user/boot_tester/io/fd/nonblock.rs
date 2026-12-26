@@ -9,6 +9,9 @@
 //!   O_RDWR (Linux timerfd_create, do_signalfd4, pidfs_alloc_file,
 //!   fanotify_init), as F_GETFL shows, and a write to one is EINVAL (no
 //!   write operation, or too short a fanotify response), not EBADF
+//! - FIONBIO_SETFL_RACE: FIONBIO changes O_NONBLOCK alone (Linux
+//!   ioctl_fionbio, under f_lock): run against F_SETFL on the same open
+//!   file from another process, it never brings back or drops O_APPEND
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use hk_syscall::SigAction;
@@ -34,6 +37,7 @@ pub fn run_tests() {
     test_fcntl_nonblock();
     anon_rdwr();
     test_fionbio();
+    test_fionbio_race();
     test_sock_nonblock();
     test_rcvtimeo();
     test_signals();
@@ -108,6 +112,41 @@ fn test_fionbio() {
     let mut buf = [0u8; 4];
     t.eq(b"EAGAIN", recv(fd, &mut buf, 0), EAGAIN);
     close(fd);
+    t.done();
+}
+
+/// A child flips O_NONBLOCK with FIONBIO on the pipe end this process
+/// sets and clears O_APPEND on with F_SETFL: each F_GETFL shows the
+/// O_APPEND just set
+fn test_fionbio_race() {
+    const O_APPEND: u64 = 0o2000;
+    const ROUNDS: u32 = 300_000;
+    let mut t = T::new(b"FIONBIO_SETFL_RACE");
+    let mut p = [0i32; 2];
+    t.eq(b"pipe", sys_pipe(&mut p), 0);
+    let fd = p[1];
+    let pid = sys_fork();
+    if pid == 0 {
+        let (on, off) = (1i32, 0i32);
+        loop {
+            sys_ioctl(fd, FIONBIO, &on);
+            sys_ioctl(fd, FIONBIO, &off);
+        }
+    }
+    let mut lost = 0i64;
+    for i in 0..ROUNDS {
+        let want = if i % 2 == 0 { O_APPEND } else { 0 };
+        sys_fcntl(fd, F_SETFL, want);
+        let got = sys_fcntl(fd, F_GETFL, 0) as u64 & O_APPEND;
+        if got != want {
+            lost += 1;
+        }
+    }
+    sys_kill(pid, 9);
+    sys_wait4(pid, None, 0, None);
+    close(p[0]);
+    close(p[1]);
+    t.eq(b"O_APPEND changes lost", lost, 0);
     t.done();
 }
 

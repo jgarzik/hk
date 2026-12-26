@@ -1469,11 +1469,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: FIONBIO rewrites all status flags from an unlocked read** (C1).
-  `sys_ioctl` (`fs/ioctl.rs`) reads `get_flags`, then
-  `File::set_status_flags` replaces every F_SETFL bit from that value: a
-  concurrent F_SETFL on the open file is lost. Linux ioctl_fionbio flips
-  O_NONBLOCK alone under f_lock, as `File::swap_nonblock` does. Call it.
 - **fs: a kernfs attribute write over a page is E2BIG** (C1).
   `KernfsFops::write_any` (`fs/filesystems/kernfs/vfs.rs`) returns E2BIG
   past `ATTR_MAX` for every attribute. Linux kernfs_fop_write_iter does
