@@ -14,6 +14,12 @@ infallible, so each one is investigated, not written off.
   -95 (EOPNOTSUPP) on Ubuntu 26.04's 7.0 kernel
   (`LINUX_RELEASE=resolute ./tools/linux-boot-tester.sh`); passes on 6.8
   and hk. Likely the boot's poll queues or the 7.0 IOPOLL rules.
+- **VETH_MARK failed once on Linux 6.8**
+  (`user/boot_tester/net/device/link/veth_rx.rs`): in one
+  `make check-linux` run the child in the other network namespace saw
+  no marked frame within its wait ("other ns got 1"); the test passed
+  in the next two runs there, and on hk each time. The parent sends
+  once, as soon as the child reports its end up. Not investigated.
 - **AF_UNIX GC leaks `mixed_lowpoint` on the reference kernel**
   (`user/boot_tester/net/unix/gc.rs`): Ubuntu's 6.8 kernel carries the
   graph collector (4090fa373f0e, v6.10) without 4a4263dfeaba
