@@ -214,9 +214,18 @@ impl Key {
         Ok(())
     }
 
-    /// Read the key's payload
-    pub fn read_payload(&self) -> Option<Vec<u8>> {
-        self.payload.read().clone()
+    /// Copy the key's payload into `dst` without allocating, returning the
+    /// full payload length.
+    pub fn read_payload_into(&self, dst: &mut [u8]) -> usize {
+        let payload = self.payload.read();
+        let Some(data) = payload.as_ref() else {
+            return 0;
+        };
+        let len = dst.len().min(data.len());
+        if len > 0 {
+            dst[..len].copy_from_slice(&data[..len]);
+        }
+        data.len()
     }
 
     /// Get the key's current state
@@ -438,7 +447,7 @@ impl Key {
             match same {
                 Some(i) => Some(core::mem::replace(&mut keys[i], key.clone())),
                 None => {
-                    keys.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+                    crate::util::kmem::try_reserve(&mut keys, 1)?;
                     keys.push(key.clone());
                     None
                 }
@@ -492,9 +501,23 @@ impl Key {
         Ok(())
     }
 
-    /// The serials of the live keys in this keyring
-    pub fn keyring_keys(&self) -> Vec<KeySerial> {
-        self.links().iter().map(|k| k.serial).collect()
+    /// Write live linked key serials into `dst` (as `i32` native-endian
+    /// bytes) without allocating, returning the full byte length needed.
+    pub fn read_keyring_serials(&self, dst: &mut [u8]) -> usize {
+        let keys = self.keyring_keys.read();
+        let count = keys
+            .iter()
+            .filter(|k| k.state() != KeyState::Dead)
+            .count();
+        let needed = count * 4;
+        if !dst.is_empty() && dst.len() >= needed {
+            let mut off = 0;
+            for k in keys.iter().filter(|k| k.state() != KeyState::Dead) {
+                dst[off..off + 4].copy_from_slice(&k.serial.to_ne_bytes());
+                off += 4;
+            }
+        }
+        needed
     }
 
     /// An instantiated, unrevoked key of this type and description

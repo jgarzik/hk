@@ -56,7 +56,7 @@ impl KeyType for UserKeyType {
     }
 
     fn instantiate(&self, key: &Key, data: &[u8]) -> Result<(), KernelError> {
-        key.instantiate(data.to_vec())
+        key.instantiate(crate::util::kmem::try_to_vec(data)?)
     }
 
     fn read(&self, key: &Key, buffer: &mut [u8]) -> Result<usize, KernelError> {
@@ -64,17 +64,11 @@ impl KeyType for UserKeyType {
             return Err(KernelError::KeyRevoked);
         }
 
-        if let Some(payload) = key.read_payload() {
-            let len = core::cmp::min(buffer.len(), payload.len());
-            buffer[..len].copy_from_slice(&payload[..len]);
-            Ok(payload.len())
-        } else {
-            Ok(0)
-        }
+        Ok(key.read_payload_into(buffer))
     }
 
     fn update(&self, key: &Key, data: &[u8]) -> Result<(), KernelError> {
-        key.update(data.to_vec())
+        key.update(crate::util::kmem::try_to_vec(data)?)
     }
 
     fn can_update(&self) -> bool {
@@ -122,18 +116,7 @@ impl KeyType for KeyringKeyType {
             return Err(KernelError::KeyRevoked);
         }
 
-        // Return list of key serial numbers as i32 array
-        let keys = key.keyring_keys();
-        let needed = keys.len() * 4; // 4 bytes per i32 serial
-
-        if !buffer.is_empty() && buffer.len() >= needed {
-            for (i, &serial) in keys.iter().enumerate() {
-                let bytes = serial.to_ne_bytes();
-                buffer[i * 4..(i + 1) * 4].copy_from_slice(&bytes);
-            }
-        }
-
-        Ok(needed)
+        Ok(key.read_keyring_serials(buffer))
     }
 
     fn update(&self, _key: &Key, _data: &[u8]) -> Result<(), KernelError> {

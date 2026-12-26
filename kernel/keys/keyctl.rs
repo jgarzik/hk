@@ -3,7 +3,6 @@
 //! This module implements the various KEYCTL_* operations for the keyctl syscall.
 
 use alloc::sync::Arc;
-use alloc::vec;
 
 use crate::task::current;
 use crate::uaccess::{UserPtr, UserSlice};
@@ -94,7 +93,7 @@ pub fn keyctl_update(key_serial: i32, payload_ptr: UserPtr<u8>, plen: usize) -> 
         return Err(KernelError::InvalidArgument);
     }
     let payload = if plen > 0 && !payload_ptr.is_null() {
-        let mut buf = vec![0u8; plen];
+        let mut buf = crate::util::kmem::try_vec(plen, 0u8)?;
         UserSlice::new(payload_ptr.addr(), plen)
             .reader()
             .read_slice(&mut buf)?;
