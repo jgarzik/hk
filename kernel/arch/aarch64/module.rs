@@ -4,8 +4,6 @@
 use crate::arch::{ModuleArchOps, ModulePlt};
 use crate::util::error::KernelError;
 
-const EM_AARCH64: u16 = 183;
-
 const R_AARCH64_NONE: u32 = 0;
 const R_AARCH64_ABS64: u32 = 257;
 const R_AARCH64_ABS32: u32 = 258;
@@ -113,7 +111,6 @@ fn patch_branch26(place: u64, target: u64, insn: u32) -> Option<u32> {
 }
 
 impl ModuleArchOps for super::Aarch64Arch {
-    const ELF_MACHINE: u16 = EM_AARCH64;
     const ARCH_NAME: &'static str = "aarch64";
     const PLT_ENTRY_SIZE: usize = PLT_ENTRY_BYTES;
 

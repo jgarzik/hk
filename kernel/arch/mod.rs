@@ -1393,8 +1393,6 @@ impl ModulePlt {
 /// Architecture-specific ELF64 `ET_REL` module relocation support (Linux
 /// `arch/{x86,arm64}/kernel/module.c`).
 pub trait ModuleArchOps {
-    /// Expected ELF `e_machine` (`EM_X86_64 = 62`, `EM_AARCH64 = 183`)
-    const ELF_MACHINE: u16;
     /// Architecture token in `.modinfo` `vermagic` (`"x86_64"` or `"aarch64"`)
     const ARCH_NAME: &'static str;
     /// Byte size of one executable PLT veneer entry (0 when no veneers are needed)

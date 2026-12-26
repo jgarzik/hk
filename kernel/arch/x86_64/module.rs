@@ -3,8 +3,6 @@
 use crate::arch::{ModuleArchOps, ModulePlt};
 use crate::util::error::KernelError;
 
-const EM_X86_64: u16 = 62;
-
 const R_X86_64_NONE: u32 = 0;
 const R_X86_64_64: u32 = 1;
 const R_X86_64_PC32: u32 = 2;
@@ -22,7 +20,6 @@ fn emit_got_entry(slot: *mut u8, sym_val: u64) {
 }
 
 impl ModuleArchOps for super::X86_64Arch {
-    const ELF_MACHINE: u16 = EM_X86_64;
     const ARCH_NAME: &'static str = "x86_64";
     const PLT_ENTRY_SIZE: usize = 0;
 

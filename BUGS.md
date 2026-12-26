@@ -1600,12 +1600,6 @@ layout (file splits and moves), C6 redesign.
   CPU. Linux queues an irq_work (wake_up_klogd) and splits
   update_process_times from sched_tick. Add a per-CPU irq_work list
   (`doc/LOCKING.md`), convert the flags, add `update_process_times`.
-- **util: ELF definitions are split across util, module and arch** (C3).
-  `ELF_MAGIC` and the `EM_*` machine ids are defined in `util/elf.rs`,
-  `module/elf.rs` and `arch/*/module.rs`; `module/elf.rs` has its own
-  Elf64 structs; `util/elf.rs` has private byte readers beside
-  `util/bytes.rs` and is the exec loader, used by `task/exec.rs` alone.
-  One shared ELF uapi file; the loader moves beside `task/exec.rs`.
 - **tree-wide: ID allocators** (C3). PidMap, fdbits, IPC ids and
   wrapping counters (bpf map ids, mqueue ids) move onto `util/ida.rs` or
   an IDR. `PidMap::alloc` probes one number per atomic `fetch_or` (Linux
@@ -2224,8 +2218,9 @@ layout (file splits and moves), C6 redesign.
   code** (C5). It holds Linux fs/exec.c logic, the binfmt_elf loader
   (`check_segments`, `load_elf_segments`, `apply_relocations`) and exec
   credentials (`exec_creds`, `mnt_may_suid`; Linux commoncap.c), with
-  functions after the tests module. Split out `task/binfmt_elf.rs`;
-  credentials to `cred.rs` or `cap.rs`.
+  functions after the tests module. Move the loader into
+  `task/binfmt_elf.rs`, beside the ELF parser; credentials to `cred.rs`
+  or `cap.rs`.
 - **signal: `signal/mod.rs` mixes types with fork, exec and sigaction
   code** (C5). After the signal types come the fork paths
   (`fork_signal`, `install_fork_signal`), `exec_signals` and

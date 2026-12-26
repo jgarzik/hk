@@ -21,8 +21,8 @@ use crate::arch::{CurrentArch, UserModeOps};
 use crate::fs::{File, kernel_open_exec};
 use crate::mm::{ELF_ET_DYN_BASE, MmLayout, STACK_TOP};
 use crate::task::Task;
+use crate::task::binfmt_elf::ElfExecutable;
 use crate::uaccess::UserPtr;
-use crate::util::elf::ElfExecutable;
 use crate::util::error::{KernelError, KernelResult};
 use core::convert::Infallible;
 use core::sync::atomic::Ordering;
@@ -600,7 +600,7 @@ struct Span {
 
 /// The page-aligned [start, end) of segment `seg` loaded `base` higher;
 /// None past u64 (check_segments rules that out for a loaded image)
-fn seg_pages(seg: &crate::util::elf::ElfSegment, base: u64) -> Option<(u64, u64)> {
+fn seg_pages(seg: &crate::task::binfmt_elf::ElfSegment, base: u64) -> Option<(u64, u64)> {
     let start = seg.vaddr.checked_add(base)?;
     let end = start
         .checked_add(seg.mem_size as u64)?
@@ -661,7 +661,7 @@ fn span_file(elf: &ElfExecutable, base: u64, sp: &Span) -> Option<(u64, u64, u64
 }
 
 /// mmap protection of a segment
-fn seg_prot(f: &crate::util::elf::SegmentFlags) -> crate::mm::Prot {
+fn seg_prot(f: &crate::task::binfmt_elf::SegmentFlags) -> crate::mm::Prot {
     use crate::mm::Prot;
     let mut prot = Prot::NONE;
     if f.read {
@@ -879,7 +879,7 @@ fn resolve_scripts(
         let head = {
             let image = FileImage::new(&file)?;
             let n = (image.size as usize).min(BINPRM_BUF_SIZE);
-            crate::util::elf::ElfSource::read_at(&image, 0, n).ok_or(KernelError::Io)?
+            crate::task::binfmt_elf::ElfSource::read_at(&image, 0, n).ok_or(KernelError::Io)?
         };
         let (interp, arg) = match parse(&head) {
             None => break,
@@ -931,7 +931,7 @@ impl FileImage<'_> {
     }
 }
 
-impl crate::util::elf::ElfSource for FileImage<'_> {
+impl crate::task::binfmt_elf::ElfSource for FileImage<'_> {
     fn read_at(&self, off: u64, len: usize) -> Option<Vec<u8>> {
         let mut v = alloc::vec![0u8; len];
         (self.read_into(&mut v, off).ok()? == len).then_some(v)
@@ -1634,7 +1634,7 @@ mod tests {
     }
 
     fn elf(segs: &[(u64, usize)]) -> ElfExecutable {
-        use crate::util::elf::{ElfSegment, SegmentFlags};
+        use crate::task::binfmt_elf::{ElfSegment, SegmentFlags};
         ElfExecutable {
             entry: 0,
             segments: segs

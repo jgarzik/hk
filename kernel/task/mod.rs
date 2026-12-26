@@ -2,6 +2,7 @@
 
 pub mod acct;
 pub(crate) mod argstr;
+pub(crate) mod binfmt_elf;
 pub(crate) mod binfmt_script;
 pub mod cap;
 pub mod cred;

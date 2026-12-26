@@ -9,7 +9,14 @@ use alloc::vec::Vec;
 use core::ffi::CStr;
 use core::mem::{offset_of, size_of};
 
+use crate::arch::uapi::ELF_ARCH;
 use crate::arch::{CurrentArch, ModuleArchOps, ModulePlt};
+use crate::util::elf::{
+    EI_CLASS, EI_DATA, ELFCLASS64, ELFDATA2LSB, ELFMAG, ET_REL, Elf64Ehdr, Elf64Rela, Elf64Shdr,
+    Elf64Sym, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHN_ABS, SHN_COMMON, SHN_LORESERVE, SHN_UNDEF,
+    SHT_NOBITS, SHT_RELA, SHT_STRTAB, SHT_SYMTAB, STB_WEAK, elf64_r_sym, elf64_r_type,
+    elf64_st_bind,
+};
 use crate::util::error::KernelError;
 use crate::util::kmem;
 use crate::util::pod::FromBytes;
@@ -20,121 +27,6 @@ use super::{
     KernelSymbol, MODULE_INIT_IGNORE_MODVERSIONS, MODULE_INIT_IGNORE_VERMAGIC, MODULE_NAME_LEN,
     ModVersionInfo, ThisModule, kernel_vermagic,
 };
-
-const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
-const ELFCLASS64: u8 = 2;
-const ELFDATA2LSB: u8 = 1;
-const ET_REL: u16 = 1;
-
-const SHT_SYMTAB: u32 = 2;
-const SHT_STRTAB: u32 = 3;
-const SHT_RELA: u32 = 4;
-const SHT_NOBITS: u32 = 8;
-
-const SHF_WRITE: u64 = 0x1;
-const SHF_ALLOC: u64 = 0x2;
-const SHF_EXECINSTR: u64 = 0x4;
-
-const SHN_UNDEF: u16 = 0;
-const SHN_LORESERVE: u16 = 0xff00;
-const SHN_ABS: u16 = 0xfff1;
-const SHN_COMMON: u16 = 0xfff2;
-
-const STB_WEAK: u8 = 2;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Elf64Ehdr {
-    e_ident: [u8; 16],
-    e_type: u16,
-    e_machine: u16,
-    e_version: u32,
-    e_entry: u64,
-    e_phoff: u64,
-    e_shoff: u64,
-    e_flags: u32,
-    e_ehsize: u16,
-    e_phentsize: u16,
-    e_phnum: u16,
-    e_shentsize: u16,
-    e_shnum: u16,
-    e_shstrndx: u16,
-}
-crate::pod!(Elf64Ehdr {
-    e_ident,
-    e_type,
-    e_machine,
-    e_version,
-    e_entry,
-    e_phoff,
-    e_shoff,
-    e_flags,
-    e_ehsize,
-    e_phentsize,
-    e_phnum,
-    e_shentsize,
-    e_shnum,
-    e_shstrndx
-});
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Elf64Shdr {
-    sh_name: u32,
-    sh_type: u32,
-    sh_flags: u64,
-    sh_addr: u64,
-    sh_offset: u64,
-    sh_size: u64,
-    sh_link: u32,
-    sh_info: u32,
-    sh_addralign: u64,
-    sh_entsize: u64,
-}
-crate::pod!(Elf64Shdr {
-    sh_name,
-    sh_type,
-    sh_flags,
-    sh_addr,
-    sh_offset,
-    sh_size,
-    sh_link,
-    sh_info,
-    sh_addralign,
-    sh_entsize
-});
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Elf64Sym {
-    st_name: u32,
-    st_info: u8,
-    st_other: u8,
-    st_shndx: u16,
-    st_value: u64,
-    st_size: u64,
-}
-crate::pod!(Elf64Sym {
-    st_name,
-    st_info,
-    st_other,
-    st_shndx,
-    st_value,
-    st_size
-});
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Elf64Rela {
-    r_offset: u64,
-    r_info: u64,
-    r_addend: i64,
-}
-crate::pod!(Elf64Rela {
-    r_offset,
-    r_info,
-    r_addend
-});
 
 /// The `T` at byte offset `off` of `data`, at any alignment: ENOEXEC if
 /// the image ends first
@@ -284,8 +176,8 @@ impl VersionTable {
                 return Err(KernelError::ExecFormat);
             }
             let mut npos = 0usize;
-            for &[b0, b1, b2, b3] in crcs.as_chunks::<4>().0 {
-                let crc = u32::from_le_bytes([b0, b1, b2, b3]);
+            for c in crcs.as_chunks::<4>().0 {
+                let crc = u32::from_le_bytes(*c);
                 let name = cstr(&names[npos..]).ok_or(KernelError::ExecFormat)?;
                 let rel_end = name.len();
                 let name = core::str::from_utf8(name).map_err(|_| KernelError::ExecFormat)?;
@@ -380,11 +272,11 @@ struct ElfLayout {
 
 fn parse_elf_sections(data: &[u8]) -> Result<ParsedElf<'_>, KernelError> {
     let ehdr: Elf64Ehdr = read_struct(data, 0)?;
-    if ehdr.e_ident[0..4] != ELF_MAGIC
-        || ehdr.e_ident[4] != ELFCLASS64
-        || ehdr.e_ident[5] != ELFDATA2LSB
+    if ehdr.e_ident[0..4] != ELFMAG
+        || ehdr.e_ident[EI_CLASS] != ELFCLASS64
+        || ehdr.e_ident[EI_DATA] != ELFDATA2LSB
         || ehdr.e_type != ET_REL
-        || ehdr.e_machine != CurrentArch::ELF_MACHINE
+        || ehdr.e_machine != ELF_ARCH
         || usize::from(ehdr.e_shentsize) != size_of::<Elf64Shdr>()
         || ehdr.e_shnum == 0
     {
@@ -537,7 +429,7 @@ fn layout_elf_regions(data: &[u8], shdrs: &[Elf64Shdr]) -> Result<ElfLayout, Ker
         }
         for idx in 0..(rbytes.len() / size_of::<Elf64Rela>()) {
             let rela: Elf64Rela = read_struct(rbytes, idx * size_of::<Elf64Rela>())?;
-            let r_type = (rela.r_info & 0xffff_ffff) as u32;
+            let r_type = elf64_r_type(rela.r_info);
             if CurrentArch::PLT_ENTRY_SIZE != 0 && CurrentArch::needs_plt_slot(r_type) {
                 plt_cap = plt_cap.checked_add(1).ok_or(KernelError::ExecFormat)?;
             }
@@ -598,7 +490,7 @@ fn resolve_elf_symbols(
                 if name.is_empty() {
                     continue;
                 }
-                let bind = sym.st_info >> 4;
+                let bind = elf64_st_bind(sym.st_info);
                 if let Some(resolved) = resolve_sym(name) {
                     parsed
                         .versions
@@ -675,8 +567,8 @@ fn apply_elf_relocations(
         }
         for idx in 0..(rbytes.len() / size_of::<Elf64Rela>()) {
             let rela: Elf64Rela = read_struct(rbytes, idx * size_of::<Elf64Rela>())?;
-            let r_sym = (rela.r_info >> 32) as usize;
-            let r_type = (rela.r_info & 0xffff_ffff) as u32;
+            let r_sym = elf64_r_sym(rela.r_info) as usize;
+            let r_type = elf64_r_type(rela.r_info);
             if r_sym >= sym_vals.len() {
                 return Err(KernelError::ExecFormat);
             }
