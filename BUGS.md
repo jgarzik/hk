@@ -1411,11 +1411,10 @@ layout (file splits and moves), C6 redesign.
   (C2). `read_struct<T: Copy>` (`module/elf.rs`) does `read_unaligned`
   with only a length check; `doc/UNSAFE.md` bounds byte views by the Pod
   traits. Bound it by `FromBytes` or use the `util/pod.rs` reader.
-- **module, util: comments describe other code** (C2).
-  `module/fs_dio.rs` (a nonexistent `VfatAio`);
-  `module::current_loading_module`; stray section numbers in
-  `module/drv_exports/`; `util/textbuf.rs`, `util/kalloc.rs`. Rewrite to
-  current behaviour.
+- **module: comments describe other code** (C2). `module/fs_dio.rs` (a
+  nonexistent `VfatAio`); `module::current_loading_module`; stray
+  section numbers in `module/drv_exports/`. Rewrite to current
+  behaviour.
 - **gfx: `allow` with no reason where STYLE requires `expect`** (C2).
   `#[allow(clippy::too_many_arguments)]` in `gfx/core.rs`, `gfx/fb.rs`
   and `gfx/mod.rs`. Replace the long argument lists with parameter

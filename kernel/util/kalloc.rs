@@ -16,7 +16,7 @@
 //!   then makes is served from it (`take_reserved`, called by the
 //!   heap). The block's layout is std's `ArcInner<T>`: `#[repr(C)]`
 //!   strong and weak counts, then `T`. Should that ever change, the
-//!   block is left over and debug builds panic (`boot_selftest` checks
+//!   block is left over and debug builds panic ([`selftest`] checks
 //!   several layouts at boot).
 //!
 //! Interrupt handlers never take the reserve, and preemption is off
@@ -126,8 +126,10 @@ pub fn try_box<T>(v: T) -> Result<Box<T>, KernelError> {
     }
     let layout = Layout::new::<T>();
     if layout.size() == 0 {
-        // No allocation to fail
-        #[expect(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a zero-sized type: no allocation to fail"
+        )]
         return Ok(Box::new(v));
     }
     // SAFETY: a nonzero size
@@ -164,7 +166,10 @@ pub fn try_box_uninit<T>() -> Result<Box<core::mem::MaybeUninit<T>>, KernelError
 
 /// `Arc::new(v)`, or ENOMEM
 pub fn try_arc<T>(v: T) -> Result<Arc<T>, KernelError> {
-    #[expect(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "served from the block reserved for it"
+    )]
     reserved(arc_layout::<T>(), || Arc::new(v))
 }
 
@@ -246,7 +251,10 @@ pub fn try_arc_str(s: &str) -> Result<Arc<str>, KernelError> {
 
 /// `Arc::new_cyclic(f)`, or ENOMEM (before `f` runs)
 pub fn try_arc_cyclic<T>(f: impl FnOnce(&Weak<T>) -> T) -> Result<Arc<T>, KernelError> {
-    #[expect(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "served from the block reserved for it"
+    )]
     reserved(arc_layout::<T>(), || Arc::new_cyclic(f))
 }
 
@@ -255,21 +263,21 @@ pub fn try_arc_cyclic<T>(f: impl FnOnce(&Weak<T>) -> T) -> Result<Arc<T>, Kernel
 /// `_nofail` calls list the kernel's infallible allocations.
 #[track_caller]
 pub fn box_nofail<T>(v: T) -> Box<T> {
-    #[expect(clippy::disallowed_methods)]
+    #[expect(clippy::disallowed_methods, reason = "the named infallible form")]
     Box::new(v)
 }
 
 /// `Arc::new`, infallible: see [`box_nofail`]
 #[track_caller]
 pub fn arc_nofail<T>(v: T) -> Arc<T> {
-    #[expect(clippy::disallowed_methods)]
+    #[expect(clippy::disallowed_methods, reason = "the named infallible form")]
     Arc::new(v)
 }
 
 /// `Arc::new_cyclic`, infallible: see [`box_nofail`]
 #[track_caller]
 pub fn arc_cyclic_nofail<T>(f: impl FnOnce(&Weak<T>) -> T) -> Arc<T> {
-    #[expect(clippy::disallowed_methods)]
+    #[expect(clippy::disallowed_methods, reason = "the named infallible form")]
     Arc::new_cyclic(f)
 }
 
