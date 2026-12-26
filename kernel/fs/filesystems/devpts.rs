@@ -13,16 +13,18 @@
 //!
 //! ## Locking
 //!
-//! `PtsFsInfo.lock` (sleeping `Mutex`) protects the per-mount IDA, mount
-//! options, and active pty count. It is a leaf: never held across dcache
-//! operations (`simple_create` / `simple_recursive_removal`), never nested
-//! with any `Tty` lock or `tty::flip::DYN_TTYS`.
+//! `PtsFsInfo.opts` (sleeping `Mutex`) protects the mount options. It is
+//! a leaf: never held across dcache operations (`simple_create` /
+//! `simple_recursive_removal`), never nested with any `Tty` lock or
+//! `tty::flip::DYN_TTYS`. The index pool has its own `Ida` lock, and the
+//! system-wide count and limits are lone atomics (Linux `pty_count`,
+//! `pty_limit`, `pty_reserve`).
 
 use alloc::format;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, Ordering};
 
 use crate::fs::KernelError;
 use crate::fs::chardev::{DevId, major};
@@ -44,10 +46,51 @@ use crate::util::kalloc::try_arc;
 /// Linux DEVPTS_SUPER_MAGIC
 pub const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
 
-/// Linux NR_UNIX98_PTY_DEFAULT
-const PTY_DEFAULT_MAX: u32 = 4096;
 /// Linux NR_UNIX98_PTY_MAX: the minors of the pty slave major
 const PTY_HARD_MAX: u32 = 1 << crate::fs::chardev::MINORBITS;
+
+/// `kernel.pty.max`: ptys over all mounts (Linux `pty_limit`,
+/// NR_UNIX98_PTY_DEFAULT)
+static PTY_LIMIT: AtomicI32 = AtomicI32::new(4096);
+/// `kernel.pty.reserve`: how many of those only a mount made in the
+/// initial mount namespace may use (Linux `pty_reserve`,
+/// NR_UNIX98_PTY_RESERVE)
+static PTY_RESERVE: AtomicI32 = AtomicI32::new(1024);
+/// `kernel.pty.nr`: ptys that hold an index (Linux `pty_count`)
+static PTY_COUNT: AtomicI32 = AtomicI32::new(0);
+
+/// `/proc/sys/kernel/pty/{max,reserve,nr}` (Linux pty_table)
+pub static PTY_CTLS: &[crate::sysctl::Ctl] = &[
+    crate::sysctl::Ctl {
+        path: "kernel/pty/max",
+        mode: 0o644,
+        show: || alloc::vec![i64::from(PTY_LIMIT.load(Ordering::Relaxed))],
+        store: |v| store_limit(&PTY_LIMIT, v[0]),
+        text: None,
+    },
+    crate::sysctl::Ctl {
+        path: "kernel/pty/reserve",
+        mode: 0o644,
+        show: || alloc::vec![i64::from(PTY_RESERVE.load(Ordering::Relaxed))],
+        store: |v| store_limit(&PTY_RESERVE, v[0]),
+        text: None,
+    },
+    crate::sysctl::Ctl {
+        path: "kernel/pty/nr",
+        mode: 0o444,
+        show: || alloc::vec![i64::from(PTY_COUNT.load(Ordering::Relaxed))],
+        store: |_| Err(KernelError::PermissionDenied),
+        text: None,
+    },
+];
+
+/// Store a pty limit: any non-negative int (Linux pty_limit_min,
+/// pty_limit_max)
+fn store_limit(ctl: &AtomicI32, v: i64) -> Result<(), KernelError> {
+    crate::sysctl::range(v, 0, i64::from(i32::MAX))?;
+    ctl.store(v as i32, Ordering::Relaxed);
+    Ok(())
+}
 
 /// Mount options (Linux pts_mount_opts)
 #[derive(Clone, Copy)]
@@ -57,6 +100,9 @@ struct PtsOpts {
     mode: u16,
     ptmxmode: u16,
     max: u32,
+    /// Mounted in the initial mount namespace: its ptys may use
+    /// `kernel.pty.reserve`. Set once by the mount; a remount keeps it
+    reserve: bool,
 }
 
 impl Default for PtsOpts {
@@ -66,7 +112,8 @@ impl Default for PtsOpts {
             gid: None,
             mode: 0o600,
             ptmxmode: 0o000,
-            max: PTY_DEFAULT_MAX,
+            max: PTY_HARD_MAX,
+            reserve: false,
         }
     }
 }
@@ -76,7 +123,6 @@ impl Default for PtsOpts {
 /// `SB_LOCK`).
 pub struct PtsIda {
     ida: Ida,
-    count: AtomicU32,
 }
 
 /// Per-superblock devpts state (Linux pts_fs_info)
@@ -129,37 +175,34 @@ pub fn resolve_sb(file: &File) -> Result<(MountRef, Arc<SuperBlock>), KernelErro
     Ok((path.mnt.clone(), pts_sb))
 }
 
-/// Allocate a new Unix98 pty index in `sb` (Linux `devpts_new_index`).
-/// Returns `(idx, Weak<PtsIda>)`; the caller releases `idx` via
+/// Allocate a new Unix98 pty index in `sb` (Linux `devpts_new_index`):
+/// ENOSPC at the system-wide limit, less the reserve for a mount that
+/// may not use it, or with the mount's `max` indices taken. Returns
+/// `(idx, Weak<PtsIda>)`; the caller releases `idx` via
 /// [`pty_free_index`] once both master and slave are gone.
 pub fn pty_alloc_index(sb: &Arc<SuperBlock>) -> Result<(u32, Weak<PtsIda>), KernelError> {
     let info = sb.fs_info::<PtsFsInfo>().ok_or(KernelError::NoDevice)?;
-    let max = info.opts.lock().max;
-    // Atomically reserve a count slot below `max`
-    let mut cur = info.pool.count.load(Ordering::Acquire);
-    loop {
-        if cur >= max {
-            return Err(KernelError::NoSpace);
-        }
-        match info.pool.count.compare_exchange_weak(
-            cur,
-            cur + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break,
-            Err(v) => cur = v,
-        }
+    let opts = *info.opts.lock();
+    let held_back = if opts.reserve {
+        0
+    } else {
+        PTY_RESERVE.load(Ordering::Relaxed)
+    };
+    let limit = PTY_LIMIT.load(Ordering::Relaxed) - held_back;
+    if PTY_COUNT.fetch_add(1, Ordering::Relaxed) + 1 >= limit {
+        PTY_COUNT.fetch_sub(1, Ordering::Relaxed);
+        return Err(KernelError::NoSpace);
     }
+    // The lowest free index, as Linux ida_alloc_max(max - 1)
     let idx = match info.pool.ida.try_alloc() {
-        Ok(i) if i < max => i,
+        Ok(i) if i < opts.max => i,
         Ok(i) => {
             info.pool.ida.free(i);
-            info.pool.count.fetch_sub(1, Ordering::AcqRel);
+            PTY_COUNT.fetch_sub(1, Ordering::Relaxed);
             return Err(KernelError::NoSpace);
         }
         Err(e) => {
-            info.pool.count.fetch_sub(1, Ordering::AcqRel);
+            PTY_COUNT.fetch_sub(1, Ordering::Relaxed);
             return Err(e);
         }
     };
@@ -168,13 +211,13 @@ pub fn pty_alloc_index(sb: &Arc<SuperBlock>) -> Result<(u32, Weak<PtsIda>), Kern
 
 /// Free a previously allocated pty index (Linux `devpts_kill_index`).
 /// Atomic-context safe: takes only `Ida`'s `IrqSpinlock` leaf and never
-/// touches `SuperBlock` / `SB_LOCK`.
+/// touches `SuperBlock` / `SB_LOCK`. The pty is uncounted even when its
+/// mount's pool is gone.
 pub fn pty_free_index(pool: &Weak<PtsIda>, idx: u32) {
-    let Some(pool) = pool.upgrade() else {
-        return;
-    };
-    pool.ida.free(idx);
-    pool.count.fetch_sub(1, Ordering::AcqRel);
+    if let Some(pool) = pool.upgrade() {
+        pool.ida.free(idx);
+    }
+    PTY_COUNT.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// Device ID for Unix98 pty slave index `idx` (below `PTY_HARD_MAX`):
@@ -377,7 +420,7 @@ impl SuperOps for DevptsSuperOps {
             let _ = write!(s, ",gid={g}");
         }
         let _ = write!(s, ",mode={:03o},ptmxmode={:03o}", opts.mode, opts.ptmxmode);
-        if opts.max != PTY_DEFAULT_MAX {
+        if opts.max < PTY_HARD_MAX {
             let _ = write!(s, ",max={}", opts.max);
         }
         out.extend_from_slice(s.as_bytes());
@@ -392,6 +435,8 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
     sb.set_d_op(&libfs::SIMPLE_DOPS);
     let mut opts = PtsOpts::default();
     parse_opts(data, &mut opts)?;
+    // Linux devpts_init_fs_context
+    opts.reserve = Arc::ptr_eq(&crate::ns::current_mnt_ns(), &crate::ns::INIT_MNT_NS);
 
     let now = crate::time::TIMEKEEPER.current_time();
     let root_inode = Inode::alloc(
@@ -427,10 +472,7 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
         Ok(inode)
     })?;
 
-    let pool = try_arc(PtsIda {
-        ida: Ida::new(),
-        count: AtomicU32::new(0),
-    })?;
+    let pool = try_arc(PtsIda { ida: Ida::new() })?;
     let info = PtsFsInfo {
         opts: Mutex::new(opts),
         pool,

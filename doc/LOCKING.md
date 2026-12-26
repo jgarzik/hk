@@ -5815,9 +5815,14 @@ Unix98 ptys and `devpts` (`tty/pty.rs`, `fs/filesystems/devpts.rs`):
   protects each devpts mount's mount options; released before
   `libfs::simple_create` / `simple_recursive_removal` (`i_rwsem`) and never
   nested with any `Tty` lock. `PtsIda.ida` (`Ida` leaf
-  `IrqSpinlock`) and `PtsIda.count` (`AtomicU32`), the mount's index pool
-  (`PtsFsInfo.pool`), live outside `opts` so
-  `PtyPair::drop` (`pty_free_index`) never takes a sleeping lock.
+  `IrqSpinlock`), the mount's index pool (`PtsFsInfo.pool`), lives
+  outside `opts` so `PtyPair::drop` (`pty_free_index`) never takes a
+  sleeping lock. `PTY_COUNT` (`AtomicI32`, Linux `pty_count`) counts
+  the ptys of all mounts: `pty_alloc_index` adds one before it tests
+  the limit and takes it back on failure, as `devpts_new_index` does, so
+  concurrent opens can only refuse a pty near the limit, never exceed
+  it. `PTY_LIMIT` and `PTY_RESERVE` (`kernel.pty.max`, `.reserve`) are
+  lone sysctl values read once per open.
 - `tty::pty::PtyPair.peer_path` (`sync::Mutex<Option<Path>>`, sleeping
   leaf): holds the slave `(mnt, dentry)` for `TIOCGPTPEER` and pins the devpts
   mount until master `post_close`; locked briefly to store, clone, or take the

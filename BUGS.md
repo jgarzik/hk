@@ -1273,15 +1273,6 @@ layout (file splits and moves), C6 redesign.
   empty. Linux detaches the old VMAs and puts them back when the new
   mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
   the new VMA with `insert_prepare` before the unmap.
-- **fs: devpts limits ptys per mount at 4096 by default** (C1).
-  `PtsOpts::default` (`fs/filesystems/devpts.rs`) starts `max` at
-  `PTY_DEFAULT_MAX`, and `show_options` prints `max=` when it differs
-  from that. Linux's per-mount default is NR_UNIX98_PTY_MAX
-  (devpts_fill_super), printed only when lower (devpts_show_options);
-  4096 is the system-wide kernel.pty.max, counted over all mounts with
-  kernel.pty.reserve and kernel.pty.nr beside it (devpts_new_index),
-  none of which exist here. Default to `PTY_HARD_MAX`; add the global
-  count and the three sysctls.
 
 ### C2 hygiene
 
