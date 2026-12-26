@@ -120,6 +120,20 @@ pub(super) fn add_addr6(nl: &mut Nl, ifindex: u32, addr: [u8; 16], prefix: u8) -
     nl.ack(&mut r)
 }
 
+/// RTM_NEWADDR for `addr/64` with the lifetimes `pref` and `valid`,
+/// seconds (IFA_CACHEINFO)
+fn add_addr6_lft(nl: &mut Nl, ifindex: u32, addr: [u8; 16], pref: u32, valid: u32) -> i32 {
+    const IFA_CACHEINFO: u16 = 6;
+    let mut ci = [0u8; 16];
+    ci[..4].copy_from_slice(&pref.to_ne_bytes());
+    ci[4..8].copy_from_slice(&valid.to_ne_bytes());
+    let mut r = Req::new(RTM_NEWADDR, NLM_F_CREATE, &ifaddr(AF_INET6, 64, ifindex));
+    r.attr(IFA_LOCAL, &addr)
+        .attr(IFA_ADDRESS, &addr)
+        .attr(IFA_CACHEINFO, &ci);
+    nl.ack(&mut r)
+}
+
 pub(super) fn del_addr6(nl: &mut Nl, ifindex: u32, addr: [u8; 16], prefix: u8) -> i32 {
     let mut r = Req::new(RTM_DELADDR, 0, &ifaddr(AF_INET6, prefix, ifindex));
     r.attr(IFA_LOCAL, &addr).attr(IFA_ADDRESS, &addr);
@@ -531,6 +545,15 @@ fn test_rtnl(name: &'static [u8]) -> bool {
         return false;
     };
     t.eq(b"dum6 up", i64::from(set_link_up(&mut nl, didx, true)), 0);
+
+    // An address valid for no time, or preferred for longer than valid
+    let brief: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let r = add_addr6_lft(&mut nl, didx, brief, 0, 0);
+    t.eq(b"valid 0", r.into(), -22);
+    let r = add_addr6_lft(&mut nl, didx, brief, 10, 5);
+    t.eq(b"preferred > valid", r.into(), -22);
+    let r = add_addr6_lft(&mut nl, didx, brief, 5, 10);
+    t.eq(b"lifetimes", r.into(), 0);
 
     // Verify link-local fe80:: auto-assigned on dum6
     let mut saw_ll = false;

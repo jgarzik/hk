@@ -176,7 +176,8 @@ pub fn newaddr6(
     } else {
         (INFINITY_LIFE_TIME, INFINITY_LIFE_TIME)
     };
-    if pref_lft > valid_lft {
+    // Linux inet6_rtm_newaddr: an address valid for no time is none
+    if valid_lft == 0 || pref_lft > valid_lft {
         return Err(KernelError::InvalidArgument);
     }
 

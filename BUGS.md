@@ -1429,12 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: RTM_NEWADDR takes an IPv6 valid lifetime of zero** (C1).
-  `newaddr6` (`net/inet6/rtnetlink.rs`) rejects only a preferred
-  lifetime above the valid one, so IFA_CACHEINFO with valid 0 makes an
-  address that expires at once, or with NLM_F_REPLACE expires an
-  existing one (`set_lifetime`). Linux inet6_rtm_newaddr returns EINVAL.
-  Reject it before RTNL is taken.
 - **net: a negative msg_namelen is refused with a NULL msg_name** (C1).
   `MsgHdr::read` (`net/msg.rs`) tests `namelen < 0` before it zeroes the
   length of a NULL name; Linux __copy_msghdr zeroes first, so sendmsg
