@@ -1296,6 +1296,17 @@ commands do.
   but has no usb-serial bus, no modem control (DTR/RTS) requests, and
   the bulk IN endpoint is never read.
 
+## No `/proc/<pid>/mem`
+
+procfs (`fs/filesystems/proc`) has no `mem` file in a pid directory, so
+an open of `/proc/self/mem` is ENOENT; debuggers and sanitizers read and
+write a process through it. Linux fs/proc/base.c proc_mem_operations:
+`proc_mem_open` (PTRACE_MODE_ATTACH), `mem_rw` over access_remote_vm
+with FOLL_FORCE as `proc_mem.force_override` allows.
+`mm::vma::remote::access_remote_vm_read` and `_write` are the pieces.
+`test_remote_cow_race` (`user/boot_tester/mm/accounting/mmlock.rs`)
+skips its `/proc/self/mem` writes when the open fails.
+
 ## /proc/<pid>/smaps gaps
 
 **Location**: `fs/filesystems/proc/task_mmu.rs`
@@ -1477,46 +1488,6 @@ layout (file splits and moves), C6 redesign.
   reader, EAGAIN nonblocking, else it blocks on a full pipe), also for
   a count of 0, where `do_sendfile` returns 0 at once.
 
-- **fs: a map `BufferHead` has the safe methods of a page buffer** (C1).
-  `BufferHead::new_map` (`fs/pageio/buffer.rs`) builds the by-value
-  buffer of a get_block call with no folio and a null ring pointer; the
-  safe `read_data` and `write_data` then copy through frame 0, `ring`
-  dereferences null and `get_bh` returns a `BhRef` with no lifetime to a
-  stack value (`doc/UNSAFE.md` rule 4). No caller does. Linux map_bh
-  fills a buffer read for its state and block number only. Design: a
-  kernel `MapBh` holds the mapping (`b_state`, `b_blocknr`, `b_size`,
-  the `b_bdev` Weak) and `BufferHead` embeds one as its mapping part;
-  `GetBlock` takes `&MapBh`, so the page-buffer callers in `buffer.rs`
-  pass the page buffer's own (the answer lands in it, as Linux), and
-  mpage, `generic_block_bmap` and `module/fs_dio.rs` a `MapBh` of
-  theirs. The folio, ring, count, data methods and `get_bh` stay on
-  `BufferHead`, which only `folio_alloc_buffers` makes; `new_map` goes.
-  The module ABI splits the same way: get_block's handle (`hk_mod`'s
-  `MapBh`) names a kernel `MapBh` and reaches only `hk_bh_map`, the
-  size, block and state-bit exports; `hk_bh_get`, `hk_bh_read`,
-  `hk_bh_write`, `hk_bh_zero` and the lock, dirty and wait exports
-  (`module/blk_exports.rs`) take a page buffer's handle alone, and
-  `mod_get_block_trampoline` (`module/fs_bridge.rs`) passes the first.
-- **fs: RCU readers get a whole `&Inode` after teardown dropped its
-  fields** (C1). `destroy_inode` (`fs/inode.rs`) drops `i_data`, `sb`,
-  `i_pipe`, `fsnotify`, `i_flctx` and `i_wb` at once and leaves only the
-  memory to the grace period (Linux i_callback), yet
-  `Dentry::d_inode_rcu` (`fs/dentry.rs`) and `filemap::folio_mapping`
-  (`mm/cache/filemap.rs`) are safe and return `&Inode` and
-  `&AddressSpace`, on which the safe `superblock()` and `i_mapping()`
-  read dropped fields (`doc/UNSAFE.md` rule 4); a doc comment alone
-  restricts the callers, which comply. Return views limited to the
-  fields with no drop glue; RCU-mode `permission` and `get_link` take
-  the view.
-- **fs: there is no `/proc/<pid>/mem`** (C1). procfs
-  (`fs/filesystems/proc`) has no `mem` file in a pid directory, so an
-  open of `/proc/self/mem` is ENOENT; debuggers and sanitizers read and
-  write a process through it. Linux fs/proc/base.c proc_mem_operations:
-  `proc_mem_open` (PTRACE_MODE_ATTACH), `mem_rw` over access_remote_vm
-  with FOLL_FORCE as `proc_mem.force_override` allows.
-  `mm::vma::remote::access_remote_vm_read` and `_write` are the pieces.
-  `test_remote_cow_race` (`user/boot_tester/mm/accounting/mmlock.rs`)
-  skips its `/proc/self/mem` writes when the open fails.
 - **sync: a `WaitEntry` can outlive its queue or its task** (C1). Two
   holes in `sync/waitqueue.rs` (`doc/UNSAFE.md` rules 4 and 5), each of
   which changes the entry's type at every caller:
@@ -1577,8 +1548,6 @@ layout (file splits and moves), C6 redesign.
   outside the reference's provenance (`doc/UNSAFE.md` rule 7). Linux:
   ArcBorrow. Give the `BusOps`, `ClassOps` and `NetDeviceOps` methods
   `&Arc<T>` and pass `Arc::as_ptr`, as `probe` does.
-
-### C2 hygiene
 
 ### C3 shared helpers
 - **cgroup: `io.max` has a device-number type of its own** (C3).
@@ -2403,6 +2372,39 @@ layout (file splits and moves), C6 redesign.
   simpledrm must imitate; Linux's seam is CRTC, plane and framebuffer
   callbacks. Names mix `Gfx*` and `Drm*`. Rename the seam to KMS terms
   with resource ids private to virtio_gpu; settle on the `Drm` prefix.
+- **fs: a map `BufferHead` has the safe methods of a page buffer** (C6).
+  `BufferHead::new_map` (`fs/pageio/buffer.rs`) builds the by-value
+  buffer of a get_block call with no folio and a null ring pointer; the
+  safe `read_data` and `write_data` then copy through frame 0, `ring`
+  dereferences null and `get_bh` returns a `BhRef` with no lifetime to a
+  stack value (`doc/UNSAFE.md` rule 4). No caller does. Linux map_bh
+  fills a buffer read for its state and block number only. Design: a
+  kernel `MapBh` holds the mapping (`b_state`, `b_blocknr`, `b_size`,
+  the `b_bdev` Weak) and `BufferHead` embeds one as its mapping part;
+  `GetBlock` takes `&MapBh`, so the page-buffer callers in `buffer.rs`
+  pass the page buffer's own (the answer lands in it, as Linux), and
+  mpage, `generic_block_bmap` and `module/fs_dio.rs` a `MapBh` of
+  theirs. The folio, ring, count, data methods and `get_bh` stay on
+  `BufferHead`, which only `folio_alloc_buffers` makes; `new_map` goes.
+  The module ABI splits the same way: get_block's handle (`hk_mod`'s
+  `MapBh`) names a kernel `MapBh` and reaches only `hk_bh_map`, the
+  size, block and state-bit exports; `hk_bh_get`, `hk_bh_read`,
+  `hk_bh_write`, `hk_bh_zero` and the lock, dirty and wait exports
+  (`module/blk_exports.rs`) take a page buffer's handle alone, and
+  `mod_get_block_trampoline` (`module/fs_bridge.rs`) passes the first.
+- **fs: RCU readers get a whole `&Inode` after teardown dropped its
+  fields** (C6). `destroy_inode` (`fs/inode.rs`) drops `i_data`, `sb`,
+  `i_pipe`, `fsnotify`, `i_flctx` and `i_wb` at once and leaves only the
+  memory to the grace period (Linux i_callback), yet
+  `Dentry::d_inode_rcu` (`fs/dentry.rs`, safe) returns `&Inode` and
+  `filemap::folio_mapping` (`mm/cache/filemap.rs`, an `unsafe fn` whose
+  contract covers the page alone) `&AddressSpace`, on which the safe
+  `superblock()` and `i_mapping()` read dropped fields (`doc/UNSAFE.md`
+  rule 4); a doc comment alone restricts the callers, which comply.
+  Return views limited to the fields with no drop glue; RCU-mode
+  `permission` and `get_link` take the view. The inode operations of a
+  module filesystem take the same view, so the module ABI changes with
+  it.
 
 ## Review gaps, by phase
 
