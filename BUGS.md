@@ -2291,16 +2291,14 @@ Tag = roadmap phase (doc/ROADMAP.md).
   the new runtime to the old ratio, and boot_tester's life so far is
   mostly system time. To tell: print the raw tick counts, or spin in
   a fresh child.
-- **io_uring host unit test flake** (`make test`, x86-64, a minority
-  of runs, two tests failing together each time):
-  `io::io_uring::tests::poll_add_on_ring_fd_does_not_leak_ring` finds
-  the `IoRing` still alive after `fput_close_sync`, beside either
-  `drain_waits_for_armed_poll` failing its `ring.inflight == 1` check
-  (got 0) or `post_teardown_chain_does_not_arm_or_leak_ring` not
-  getting ECANCELED from its issue. Cause unproven; the tests run in
-  parallel threads and share the io-wq and poll work of
-  `io/io_uring/`, so one test's `drain_iowq` or deferred put may run
-  the other's work.
+- **tcp orphan-cache host unit test flake** (`make test`, a minority
+  of runs): `net::tcp::mem::tests::orphan_cache_from_timer` fails one
+  of its `ORPHAN_CACHE` comparisons, off by one. The test reads the
+  global orphan count and its cache (`net/tcp/mem.rs` `orphans`,
+  `ORPHAN_CACHE`) while other tests, which run in parallel threads,
+  orphan and free TCP sockets (`net/tcp/mod.rs`: `mem::Orphan`). Give
+  the test counters of its own, or keep the tests that touch them
+  from running at once.
 - **DEB_DISK apt flake on Linux** (`check-debian-arm`, L6 disk-rw,
   seen once, on the reference Linux 6.8 under TCG, with other VMs on
   the host): `apt-get update` in `tools/debian/guest-test.sh` failed

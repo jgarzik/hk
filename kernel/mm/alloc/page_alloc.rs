@@ -176,21 +176,24 @@ impl Pcp {
 
 #[cfg(test)]
 std::thread_local! {
-    /// The CPU a host test thread plays
-    pub static TEST_CPU: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// The CPU a host test thread plays, if it said so
+    pub static TEST_CPU: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
 }
 
 /// This CPU; None before its per-CPU data exists (a CPU coming up, or
 /// the boot CPU early), when per-CPU caches must not be used: the
-/// caller takes the shared slow path instead. Host tests play CPU 0
-/// unless they set `TEST_CPU`.
+/// caller takes the shared slow path instead. A host test thread is no
+/// CPU: test threads run in parallel and share the statics
+/// (`FILP_CACHE`), and nothing keeps a CPU's data to one of them as
+/// interrupts-off does on a CPU. One that sets `TEST_CPU` plays that
+/// CPU, on per-CPU data of its own (a zone or cache it made).
 pub fn this_cpu() -> Option<usize> {
     #[cfg(not(test))]
     {
         crate::cpu::try_this_id().map(|c| c as usize)
     }
     #[cfg(test)]
-    Some(TEST_CPU.with(|c| c.get()))
+    TEST_CPU.with(core::cell::Cell::get)
 }
 
 // Zone

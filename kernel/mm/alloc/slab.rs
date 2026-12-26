@@ -1016,7 +1016,11 @@ pub mod tests {
         )))
     }
 
+    /// A cache of the test's own, on which the calling thread plays
+    /// CPU 0 (its array is this test's alone; threads the test starts
+    /// are no CPU)
     fn cache(size: usize, align: usize) -> (&'static KmemCache, &'static HostPages) {
+        crate::mm::alloc::page_alloc::TEST_CPU.with(|c| c.set(Some(0)));
         let src = HostPages::new();
         let c = Box::leak(Box::new(KmemCache::new("test", size, align, src, cpus())));
         (c, src)
@@ -1041,6 +1045,7 @@ pub mod tests {
     }
 
     fn typesafe() -> (&'static KmemCache, &'static HostPages) {
+        crate::mm::alloc::page_alloc::TEST_CPU.with(|c| c.set(Some(0)));
         let src = HostPages::new();
         let (s, a) = box_of::<Stable>();
         // SAFETY: leaked, never dropped; `stable_ctor` takes a fresh one
@@ -1107,6 +1112,38 @@ pub mod tests {
             "{left} of {slabs} after one grace period"
         );
         assert_eq!(c.bytes(), left * c.slab_bytes());
+    }
+
+    /// Host test threads that share a cache (the statics: `FILP_CACHE`)
+    /// never get the same object: none of them is a CPU, so none uses a
+    /// CPU's array, which only interrupts-off on one CPU keeps to one
+    /// user. Each thread marks its object, lets the others run and finds
+    /// its mark.
+    #[test]
+    fn test_threads_share_a_cache() {
+        use core::sync::atomic::AtomicU64;
+        let (c, _src) = cache(64, 8);
+        std::thread::scope(|s| {
+            for t in 1..=8u64 {
+                s.spawn(move || {
+                    for i in 0..20_000u64 {
+                        let o = c.alloc().cast::<AtomicU64>();
+                        assert!(!o.is_null());
+                        let mark = (t << 32) | i;
+                        // SAFETY: a fresh 64-byte object of `c`, this
+                        // thread's until it frees it; atomic, so that
+                        // a second owner (the failure) is no data race
+                        let a = unsafe {
+                            o.write(AtomicU64::new(mark));
+                            &*o
+                        };
+                        std::thread::yield_now();
+                        assert_eq!(a.load(Ordering::Relaxed), mark, "an object with two owners");
+                        c.free(o.cast());
+                    }
+                });
+            }
+        });
     }
 
     #[test]
