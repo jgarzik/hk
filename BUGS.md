@@ -244,6 +244,12 @@ Routing:
   metric, protocol and IFA_F_NOPREFIXROUTE only (`newaddr6`,
   `net/inet6/rtnetlink.rs`). Linux inet6_addr_modify takes IFA_F_NODAD,
   IFA_F_HOMEADDRESS and IFA_F_MANAGETEMPADDR from the request too.
+- A device that goes down sends no RTM_DELADDR for the addresses it
+  loses, and with keep_addr_on_down leaves a kept address its local
+  route and its state (`inet6dev_down`). Linux addrconf_ifdown
+  notifies, deletes the local route and makes the address tentative,
+  and duplicate detection runs again when the device comes up
+  (fixup_permanent_addr).
 - Removing an address looks at its on-link route only for a permanent
   address (`Fib6::del_ifaddr`), as Linux 6.8, the reference kernel,
   does. Linux 6.19 and later do it for every address without

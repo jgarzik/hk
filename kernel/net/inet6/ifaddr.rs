@@ -580,14 +580,37 @@ pub fn inet6dev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>)
     if let Some(tbl) = crate::net::inet6::ndisc::nd_tbl_get() {
         tbl.flush_dev(dev);
     }
-    if idev.cnf.get(ci::KEEP_ADDR_ON_DOWN) <= 0 {
-        inet6_flush_addrs(rtnl, net, dev);
+    let keep = keep_on_down(net, idev);
+    for ifa in idev.addrs() {
+        if !(keep && kept_on_down(&ifa)) {
+            let _ = inet6_del_ifa(rtnl, net, dev, ifa.addr);
+        }
     }
     if idev.all_nodes.swap(false, Ordering::AcqRel) {
         idev.mc_leave(Ipv6Addr::ALL_NODES_IF_LOCAL);
         idev.mc_leave(Ipv6Addr::ALL_NODES_LINK_LOCAL);
     }
     idev.sync_all_routers(false);
+}
+
+/// Whether a device that goes down keeps addresses at all (Linux
+/// addrconf_ifdown): keep_addr_on_down of all devices, or else its own,
+/// is positive, and IPv6 is not disabled on it
+fn keep_on_down(net: &NetNamespace, idev: &Inet6Dev) -> bool {
+    if idev.cnf.get(ci::DISABLE_IPV6) != 0 {
+        return false;
+    }
+    let keep = match net.devconf6_all.get(ci::KEEP_ADDR_ON_DOWN) {
+        0 => idev.cnf.get(ci::KEEP_ADDR_ON_DOWN),
+        all => all,
+    };
+    keep > 0
+}
+
+/// The addresses such a device keeps (Linux addrconf_ifdown): the
+/// permanent ones that are not link-local or loopback
+fn kept_on_down(ifa: &Inet6Ifaddr) -> bool {
+    ifa.flags() & IFA_F_PERMANENT != 0 && !ifa.addr.is_link_local() && !ifa.addr.is_loopback()
 }
 
 /// Permanently tear down IPv6 state on `NETDEV_UNREGISTER`.

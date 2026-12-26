@@ -14,6 +14,10 @@
 //!   first to go leaves the route and the last takes it; a permanent
 //!   one that leaves an expiring one behind leaves the route to expire
 //!   with it (check_cleanup_prefix_route)
+//! - FIB6_KEEP_DOWN: with keep_addr_on_down a device that goes down
+//!   keeps its permanent addresses, not the link-local one or one
+//!   with a lifetime (addrconf_ifdown), and gets their on-link routes
+//!   back when it comes up (fixup_permanent_addr)
 //! - FIB6_SIBLING: a route to a prefix through another device stands
 //!   beside the first unless NLM_F_EXCL is set; one through the same
 //!   device is a duplicate; NLM_F_REPLACE takes the place of one route
@@ -22,8 +26,10 @@ use crate::harness::T;
 use crate::helpers::sleep_ms;
 use crate::net::device::vdev::{create_veth_req, ensure_vdev_modules, get_link_by_name};
 use crate::net::ipv6::{add_addr6, del_addr6};
+use crate::net::ndisc_ra::addrs;
 use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
+use crate::proc::sysctl::write_file;
 
 const RTA_PRIORITY: u16 = 6;
 const RTA_CACHEINFO: u16 = 12;
@@ -46,6 +52,7 @@ pub fn run_tests() {
     in_netns(b"FIB6_PER_DEV", per_dev);
     in_netns(b"FIB6_SIBLING", sibling);
     in_netns(b"FIB6_ADDR_ROUTE", addr_route);
+    in_netns(b"FIB6_KEEP_DOWN", keep_down);
 }
 
 /// An IPv6 route as RTM_GETROUTE lists it
@@ -290,6 +297,35 @@ fn addr_route(name: &'static [u8]) -> bool {
     t.eq(b"delete", del_addr6(nl, a, host(p, 1), 64).into(), 0);
     let e = expiry(nl, p, a);
     t.ok(b"left to expire", e > 0 && e <= 60_000, e);
+    !t.failed()
+}
+
+fn keep_down(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some((a, _)) = devices(&mut t, &mut nl) else {
+        return false;
+    };
+    let nl = &mut nl;
+    let keep = c"/proc/sys/net/ipv6/conf/fa0/keep_addr_on_down";
+    t.ok(b"keep", write_file(keep, b"1") > 0, 0);
+    let (p, q) = (net(5), net(6));
+    t.eq(b"permanent", add_addr6(nl, a, host(p, 1), 64).into(), 0);
+    t.eq(
+        b"a while",
+        addr_lft(nl, a, host(q, 1), 600, NLM_F_CREATE),
+        0,
+    );
+    t.eq(b"addresses", addrs(nl, a), 3);
+    t.eq(b"down", set_link_up(nl, a, false).into(), 0);
+    t.eq(b"kept", addrs(nl, a), 1);
+    t.eq(b"no route", count_dev(nl, p, 64, a), 0);
+    t.eq(b"up", set_link_up(nl, a, true).into(), 0);
+    t.eq(b"route back", settle(nl, 0, &|nl| expiry(nl, p, a)), 0);
+    t.eq(b"the other's not", count_dev(nl, q, 64, a), 0);
+    t.eq(b"link-local back", settle(nl, 2, &|nl| addrs(nl, a)), 2);
     !t.failed()
 }
 
