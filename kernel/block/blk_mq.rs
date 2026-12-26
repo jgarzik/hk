@@ -257,20 +257,22 @@ impl HctxRun {
     fn new(h: usize, me: &Arc<spin::Once<Weak<BlkMq>>>) -> Result<Self, KernelError> {
         let hold: Arc<Spinlock<Option<Arc<BlkMq>>>> = try_arc(Spinlock::new(None))?;
         let k = hold.clone();
-        let work = try_arc(IrqSpinlock::new(Work::new(move || {
+        let work = Work::try_new(move || {
             // Taken under the lock, run and dropped unlocked: it may be
             // the queues' last hold
             let mq = k.lock().take();
             if let Some(mq) = mq {
                 mq.run(h);
             }
-        })))?;
+        })
+        .and_then(|w| try_arc(IrqSpinlock::new(w)))?;
         let me = me.clone();
-        let delayed = try_arc(IrqSpinlock::new(DelayedWork::new(move || {
+        let delayed = DelayedWork::try_new(move || {
             if let Some(mq) = me.get().and_then(Weak::upgrade) {
                 mq.run(h);
             }
-        })))?;
+        })
+        .and_then(|dw| try_arc(IrqSpinlock::new(dw)))?;
         Ok(Self {
             work,
             hold,

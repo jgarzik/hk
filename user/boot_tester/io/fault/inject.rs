@@ -99,6 +99,7 @@ pub fn run_tests() {
     cgroup_procs(fd);
     epoll_add(fd);
     aio_poll(fd);
+    aio_fsync(fd);
     munmap_split(fd);
     map_fixed(fd);
     fault_retry();
@@ -704,6 +705,63 @@ fn aio_poll(fd: i32) {
     complete(&mut t, b"event after");
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
+    io_destroy(id);
+    t.done();
+}
+
+/// IOCB_CMD_FSYNC submitted with the 1st, 2nd, ... allocation failing:
+/// returns EAGAIN/ENOMEM cleanly without panicking, and completes normally
+/// once injection is cleared.
+fn aio_fsync(fd: i32) {
+    const EAGAIN: i64 = -11;
+    const ENOMEM: i64 = -12;
+    let mut t = crate::harness::T::new(b"FAULT_INJECT_AIO_FSYNC");
+    let id = io_setup();
+    let f = sys_open(c"/tmp/fault_aio_fsync", O_CREAT | O_RDWR, 0o600);
+    if !t.ok(b"setup", id > 0 && f >= 0, id) {
+        if f >= 0 {
+            sys_close(f as u64);
+            sys_unlink(c"/tmp/fault_aio_fsync");
+        }
+        if id > 0 {
+            io_destroy(id);
+        }
+        return t.done();
+    }
+    let ctx = id as u64;
+    // SAFETY: the ring's first page is mapped at the context id
+    let nr = unsafe { (ctx as *const u32).add(1).read_volatile() };
+    t.ok(b"ring mapped", nr != 0, i64::from(nr));
+    let cb = hk_syscall::Iocb::new(hk_syscall::IOCB_CMD_FSYNC, f as i32, 9);
+    let reap = |t: &mut crate::harness::T, why: &'static [u8]| {
+        let mut ev = [hk_syscall::IoEvent::default(); 1];
+        let n = hk_syscall::sys_io_getevents(ctx, 1, &mut ev, None);
+        t.ok(why, n == 1 && ev[0].data == 9 && ev[0].res == 0, n);
+    };
+    let (mut failed, mut done) = (0i64, false);
+    for nth in 1..=MAX_NTH {
+        set(fd, nth);
+        let r = hk_syscall::sys_io_submit(ctx, &[&cb]);
+        let left = get(fd);
+        set(fd, 0);
+        match r {
+            1 => reap(&mut t, b"event of a taken fsync"),
+            EAGAIN | ENOMEM => failed += 1,
+            _ => {
+                t.eq(b"submit", r, EAGAIN);
+            }
+        }
+        if left != 0 {
+            done = true;
+            break;
+        }
+    }
+    t.ok(b"got through", done, 0);
+    t.ok(b"some failed", failed > 0, failed);
+    t.eq(b"submit after", hk_syscall::sys_io_submit(ctx, &[&cb]), 1);
+    reap(&mut t, b"event after");
+    sys_close(f as u64);
+    sys_unlink(c"/tmp/fault_aio_fsync");
     io_destroy(id);
     t.done();
 }

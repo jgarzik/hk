@@ -95,7 +95,7 @@ pub fn aio_fsync(b: Base, iocb: &Iocb, datasync: bool) -> KernelResult<()> {
     let creds = crate::task::current::current().cred_arc();
     let k = Kiocb::new(b, Op::Fsync)?;
     let mut job = Some((k.clone(), creds));
-    let work = try_arc(crate::sync::IrqSpinlock::new(Work::new(move || {
+    let work = Work::try_new(move || {
         if let Some((k, creds)) = job.take() {
             let r = {
                 let _c = crate::task::override_creds(creds);
@@ -103,15 +103,17 @@ pub fn aio_fsync(b: Base, iocb: &Iocb, datasync: bool) -> KernelResult<()> {
             };
             k.done(r.map(|()| 0));
         }
-    })));
+    })
+    .and_then(|w| try_arc(crate::sync::IrqSpinlock::new(w)));
     match work {
         Ok(w) => {
             SYSTEM_WQ.queue_work(w);
         }
-        Err(e) => {
-            // The work holds a reference: gone with it
+        Err(_) => {
+            // The work holds a reference: gone with it (Linux aio_fsync
+            // returns EAGAIN on allocation failure)
             k.abandon();
-            return Err(e);
+            return Err(KernelError::WouldBlock);
         }
     }
     k.put_thread();

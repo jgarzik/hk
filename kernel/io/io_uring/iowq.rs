@@ -284,13 +284,12 @@ impl IoWq {
         let spawn = try_arc(WorkHead::new())?;
         let owner = Arc::downgrade(&task_ref(&current()));
         let (o, s) = (owner.clone(), spawn.clone());
-        let retry = try_arc(crate::sync::IrqSpinlock::new(
-            crate::task::workqueue::DelayedWork::new(move || {
-                if let Some(t) = o.upgrade() {
-                    let _ = s.queue(&t);
-                }
-            }),
-        ))?;
+        let retry = crate::task::workqueue::DelayedWork::try_new(move || {
+            if let Some(t) = o.upgrade() {
+                let _ = s.queue(&t);
+            }
+        })
+        .and_then(|dw| try_arc(crate::sync::IrqSpinlock::new(dw)))?;
         let wq = try_arc(Self {
             accts: [Acct::new(), Acct::new()],
             owner,

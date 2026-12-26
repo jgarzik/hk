@@ -259,13 +259,14 @@ impl PostWrite {
     fn new(pos: u64) -> Result<Self, KernelError> {
         let job: Arc<IrqSpinlock<Option<Job>>> = try_arc(IrqSpinlock::new(None))?;
         let j = job.clone();
-        let work = try_arc(IrqSpinlock::new(Work::new(move || {
+        let work = Work::try_new(move || {
             let done = j.lock().take();
             if let Some((w, res)) = done {
                 w.invalidate(&res);
                 w.finish(res);
             }
-        })))?;
+        })
+        .and_then(|w| try_arc(IrqSpinlock::new(w)))?;
         Ok(Self { pos, work, job })
     }
 }

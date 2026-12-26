@@ -657,10 +657,12 @@ pub unsafe extern "C" fn hk_delayed_work_new(
         ptr: ctx,
         drop_fn: drop_ctx,
     };
-    let dw = DelayedWork::new(move || {
+    let Ok(dw) = DelayedWork::try_new(move || {
         // SAFETY: caller contract.
         unsafe { func(owned.as_ptr()) };
-    });
+    }) else {
+        return core::ptr::null_mut();
+    };
     match try_arc(IrqSpinlock::new(dw)) {
         Ok(a) => Arc::into_raw(a).cast_mut().cast::<HkDelayedWork>(),
         Err(_) => core::ptr::null_mut(),
