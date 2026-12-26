@@ -37,7 +37,7 @@ impl<const N: usize> Mib<N> {
     /// is never constructed on the kernel stack.
     #[inline(never)]
     fn new() -> Result<Self, KernelError> {
-        let n = crate::cpu::nr_possible() as usize;
+        let n = crate::cpu::nr_cpu_ids() as usize;
         let mut v = crate::util::kmem::KVec::<Part<N>>::try_with_capacity(n)?.into_vec();
         // SAFETY: `Part<N>` wraps `[AtomicU64; N]`, whose all-zero bytes are
         // a valid `AtomicU64::new(0)` representation, and `v` has capacity
@@ -52,7 +52,7 @@ impl<const N: usize> Mib<N> {
     /// [`new`](Self::new) for a structure made where allocation cannot
     /// fail (a network device: Linux alloc_netdev's pcpu stats)
     pub fn new_nofail() -> Self {
-        let n = crate::cpu::nr_possible() as usize;
+        let n = crate::cpu::nr_cpu_ids() as usize;
         let mut v = alloc::vec::Vec::<Part<N>>::with_capacity(n);
         // SAFETY: same all-zero `AtomicU64` invariant as `new()`.
         unsafe {

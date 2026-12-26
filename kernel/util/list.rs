@@ -866,7 +866,7 @@ impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> OwnedList<A, P> {
             id: crate::util::id_batch::next_from(
                 &NEXT_OWNER,
                 |c| Some(OWNER_LAST.get(c as u32)),
-                crate::cpu::nr_possible() as usize,
+                crate::cpu::nr_cpu_ids() as usize,
             ),
         }
     }

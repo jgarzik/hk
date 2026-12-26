@@ -172,7 +172,7 @@ impl AsidAlloc {
         // A rollover keeps one ASID per CPU, so there must be more ASIDs
         // than CPUs (plus ASID 0)
         assert!(
-            self.count() > crate::cpu::nr_cpu_ids() as usize + 1,
+            self.count() > crate::cpu::num_online_cpus() as usize + 1,
             "too few ASIDs for the CPUs"
         );
         inner.map.fill(0);

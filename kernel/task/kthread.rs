@@ -119,7 +119,7 @@ pub fn kthread_run_class(
 /// CPU for a thread created without one: round-robin over the CPUs
 /// that schedule (it stays bound to it)
 fn pick_cpu() -> u32 {
-    let ncpu = crate::cpu::nr_cpu_ids();
+    let ncpu = crate::cpu::num_online_cpus();
     for _ in 0..ncpu {
         // One fetch_add: racing creators get different CPUs (a load
         // then store handed several the same one)

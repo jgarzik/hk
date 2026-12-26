@@ -36,7 +36,7 @@ use hk_mod::gendisk::{
 #[cfg(not(test))]
 use hk_mod::sync::{Ida, ModuleOwner, SleepMutex, SpinLock};
 #[cfg(not(test))]
-use hk_mod::{group_cpus_first_cpu, modparam_u32, nr_cpu_ids, printkln, try_arc, try_vec};
+use hk_mod::{group_cpus_first_cpu, modparam_u32, num_online_cpus, printkln, try_arc, try_vec};
 #[cfg(not(test))]
 use hk_virtio_abi::{
     Desc, HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, VirtioDevRef, VirtioDriverOps, VirtioDriverReg,
@@ -660,7 +660,7 @@ mod driver {
         if n == 0 {
             return Err(EINVAL);
         }
-        let cpus = u16::try_from(nr_cpu_ids()).unwrap_or(u16::MAX);
+        let cpus = u16::try_from(num_online_cpus()).unwrap_or(u16::MAX);
         match n.min(vdev.num_queues()).min(cpus) {
             0 => Err(ENOENT),
             n => Ok(n),
@@ -668,7 +668,7 @@ mod driver {
     }
 
     fn alloc_vectors(vdev: &VirtioDevRef, nq: u16) -> ModResult<()> {
-        let n = nr_cpu_ids();
+        let n = num_online_cpus();
         let mut cpus = Vec::new();
         cpus.try_reserve_exact(usize::from(nq))
             .map_err(|_| ENOMEM)?;

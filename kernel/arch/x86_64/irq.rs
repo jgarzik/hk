@@ -197,7 +197,7 @@ impl IrqChipOps for X86_64Arch {
     /// Contiguous aligned vector allocation on `cpu` (supports 1..=32 vectors
     /// for classic PCI MSI as well as single-vector MSI-X).
     fn msi_alloc_dev(_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) -> Option<MsiMsg> {
-        if cpu >= crate::cpu::nr_cpu_ids()
+        if cpu >= crate::cpu::num_online_cpus()
             || count == 0
             || count > 32
             || !count.is_power_of_two()

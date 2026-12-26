@@ -243,12 +243,12 @@ pub unsafe extern "C" fn hk_modparam_get(
 }
 export_symbol!(hk_modparam_get);
 
-/// Return the number of possible CPUs (`nr_cpu_ids`).
+/// The online CPUs, ids below it (`cpu::num_online_cpus`).
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_nr_cpu_ids() -> u32 {
-    crate::cpu::nr_cpu_ids()
+pub extern "C" fn hk_num_online_cpus() -> u32 {
+    crate::cpu::num_online_cpus()
 }
-export_symbol!(hk_nr_cpu_ids);
+export_symbol!(hk_num_online_cpus);
 
 /// First CPU belonging to `group` when `nr_cpus` are split into `nr_groups`
 /// (`util::group_cpus::first_cpu`).

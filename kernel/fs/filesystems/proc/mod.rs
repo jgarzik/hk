@@ -482,7 +482,7 @@ struct StatSeqOps;
 
 impl StatSeqOps {
     fn footer_pos() -> u64 {
-        u64::from(crate::cpu::nr_cpu_ids()) + 1
+        u64::from(crate::cpu::num_online_cpus()) + 1
     }
 }
 
@@ -508,7 +508,7 @@ impl SeqOps for StatSeqOps {
     }
 
     fn show(&self, m: &mut SeqBuf, pos: u64) -> Result<(), KernelError> {
-        let ncpus = crate::cpu::nr_cpu_ids();
+        let ncpus = crate::cpu::num_online_cpus();
         let footer = u64::from(ncpus) + 1;
         if pos == 0 {
             let (mut tot_user, mut tot_sys, mut tot_idle) = (0u64, 0u64, 0u64);

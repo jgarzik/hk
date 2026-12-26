@@ -349,7 +349,7 @@ impl PciIrqVectors {
             && cap_max >= min_vecs
         {
             let mut n = max_vecs.min(cap_max);
-            let nr_cpus = crate::cpu::nr_cpu_ids().max(1);
+            let nr_cpus = crate::cpu::num_online_cpus().max(1);
             loop {
                 let res = if let Some(aff) = affinity
                     && n <= aff.len()

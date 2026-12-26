@@ -8,6 +8,7 @@ use super::{cpu, exceptions, gic, percpu, power, timer};
 use crate::arch::HwCpuId;
 use crate::mm::pgtable::swapper::pa_symbol;
 use crate::printkln;
+use crate::util::cpumask::NR_CPUS;
 
 /// Stack size per AP (16KB)
 const AP_STACK_SIZE: usize = crate::mm::alloc::vmstack::THREAD_SIZE;
@@ -46,8 +47,8 @@ impl ApBootData {
 }
 
 /// Static boot data for each AP (read by the AP with the MMU off)
-static AP_BOOT_DATA: crate::sync::RacyCell<[ApBootData; percpu::MAX_CPUS]> =
-    crate::sync::RacyCell::new([const { ApBootData::zeroed() }; percpu::MAX_CPUS]);
+static AP_BOOT_DATA: crate::sync::RacyCell<[ApBootData; NR_CPUS]> =
+    crate::sync::RacyCell::new([const { ApBootData::zeroed() }; NR_CPUS]);
 
 /// Flag set by AP when ready
 static AP_READY: AtomicU32 = AtomicU32::new(0);
@@ -94,7 +95,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
             continue;
         }
 
-        if cpu_id as usize >= percpu::MAX_CPUS {
+        if cpu_id as usize >= NR_CPUS {
             printkln!("SMP: Maximum CPU count reached");
             break;
         }

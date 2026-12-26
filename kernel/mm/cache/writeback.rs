@@ -214,7 +214,7 @@ pub fn dirtied(n: i64) {
 
 /// Linux writeback_set_ratelimit: from the dirty limits and the CPUs
 fn set_ratelimit() -> u64 {
-    let cpus = u64::from(crate::cpu::nr_possible().max(1));
+    let cpus = u64::from(crate::cpu::nr_cpu_ids().max(1));
     let r = (limit(&DIRTY_LIMIT) / (cpus * 32)).max(16);
     RATELIMIT_PAGES.store(r, Ordering::Relaxed);
     r

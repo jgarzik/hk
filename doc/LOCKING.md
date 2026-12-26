@@ -2815,7 +2815,7 @@ reschedule (`resched_curr` after queueing a task on its run queue,
   shootdown contend on each target's lock with interrupts off. Only the
   push onto an empty queue raises the IPI.
 - `CFD` (`PerCpu<Once<Box<[Csd]>>>`, per sending CPU): the sender's
-  call slots, one per target CPU (`nr_cpu_ids` of them, allocated by
+  call slots, one per target CPU (`num_online_cpus` of them, allocated by
   `smp::init` at bring-up before any CPU is active, never freed; Linux
   cfd_data). A CPU makes one call at a time (thread
   context, kernel not preemptive); a slot's `locked` flag (set by the

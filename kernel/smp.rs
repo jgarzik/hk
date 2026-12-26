@@ -27,7 +27,7 @@ use crate::sync::local_irq_guard;
 use alloc::boxed::Box;
 use spin::Once;
 
-use crate::cpu::{nr_cpu_ids, this_id};
+use crate::cpu::{num_online_cpus, this_id};
 use crate::util::cpumask::{CpuMask, CpuSet};
 
 /// One call (Linux call_single_data); cache-line aligned so broadcast IPIs
@@ -57,7 +57,7 @@ impl Csd {
 
 crate::percpu! {
     /// Per sender CPU, one call slot per target CPU (Linux per-CPU cfd_data),
-    /// `nr_cpu_ids` of them, allocated at bring-up (`init`). A CPU sends from
+    /// one per online CPU, allocated at bring-up (`init`). A CPU sends from
     /// thread context only and the kernel is not preemptive, so its row is
     /// used by one call at a time.
     static CFD: Once<Box<[Csd]>> = Once::new();
@@ -101,11 +101,12 @@ fn stop_this_cpu() {
     CurrentArch::halt_loop();
 }
 
-/// SMP bring-up found `n` CPUs (ids 0..n): record them (nr_cpu_ids) and
-/// give each its call slots, before any of them is active
+/// SMP bring-up brought `n` CPUs up (ids 0..n): record them
+/// (num_online_cpus) and give each its call slots, before any of them
+/// is active
 pub fn init(n: u32) {
-    crate::cpu::set_nr_cpu_ids(n);
-    let n = nr_cpu_ids();
+    crate::cpu::set_num_online_cpus(n);
+    let n = num_online_cpus();
     for cpu in 0..n {
         CFD.get(cpu)
             .call_once(|| (0..n).map(|_| Csd::new()).collect());
@@ -334,7 +335,7 @@ fn check_context() {
     // An IrqSpinlock raises the preempt count with interrupts off; a
     // Spinlock raises it too, but its waiters spin with interrupts on
     // and so answer the call (Linux flushes TLBs under spinlocks too)
-    if CurrentArch::interrupt_depth() > 0
+    if crate::sync::in_interrupt()
         || (crate::arch::preempt_count() > 0 && crate::sync::irqs_disabled())
     {
         static WARNED: AtomicBool = AtomicBool::new(false);

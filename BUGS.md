@@ -1681,12 +1681,6 @@ layout (file splits and moves), C6 redesign.
   `S_IF*` in `fs/`; `CLOCK_*`, wait flags, `FD_CLOEXEC` in `time/`,
   `task/`, `io/pipe.rs`. One typed definition each, in the owning
   subsystem's uapi file; delete the copies and the casts between them.
-- **tree-wide: duplicate CPU-count and in-interrupt primitives** (C3).
-  `cpu::nr_cpu_ids` (CPUs up) and `cpu::nr_possible` (CPUs with an area)
-  both claim Linux nr_cpu_ids; the arch percpu files alias `NR_CPUS` as
-  `MAX_CPUS`; many sites test `CurrentArch::interrupt_depth()` where
-  `sync::in_interrupt` exists; `mm/alloc/pgdat.rs` copies it. Merge the
-  counts; delete aliases and copy.
 - **tree-wide: generated-text files use several buffer types** (C3).
   Single-shot /proc files register `fn(&mut SeqBuf)` or a
   `Vec`-returning fn (`SingleVecShow`); generators build into `SeqBuf`,

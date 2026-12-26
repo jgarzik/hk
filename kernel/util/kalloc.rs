@@ -111,8 +111,7 @@ pub fn named_gfp() -> Option<Gfp> {
 /// (`pf::KMALLOC_MAYFAIL`); an interrupt handler's allocations cannot
 /// wait in any case. `f` is the allocating call alone.
 pub fn may_fail<R>(f: impl FnOnce() -> R) -> R {
-    use crate::arch::{CurrentArch, PerCpuOps};
-    if cfg!(test) || crate::cpu::try_this_id().is_none() || CurrentArch::interrupt_depth() > 0 {
+    if cfg!(test) || crate::cpu::try_this_id().is_none() || crate::sync::in_interrupt() {
         return f();
     }
     crate::mm::memalloc_scope(crate::task::pf::KMALLOC_MAYFAIL, f)
@@ -120,9 +119,8 @@ pub fn may_fail<R>(f: impl FnOnce() -> R) -> R {
 
 /// This heap allocation is one of a [`may_fail`] scope
 pub fn in_may_fail() -> bool {
-    use crate::arch::{CurrentArch, PerCpuOps};
     crate::cpu::try_this_id().is_some()
-        && CurrentArch::interrupt_depth() == 0
+        && !crate::sync::in_interrupt()
         && crate::task::current::current().has_flag(crate::task::pf::KMALLOC_MAYFAIL)
 }
 
@@ -356,10 +354,9 @@ fn reserved<R>(layout: Layout, make: impl FnOnce() -> R) -> Result<R, KernelErro
 /// set and the caller is not an interrupt handler
 #[inline]
 pub fn take_reserved(layout: Layout) -> Option<*mut u8> {
-    use crate::arch::{CurrentArch, PerCpuOps};
     let r = RESERVE.get(crate::cpu::try_this_id()?);
     if r.ptr.load(Relaxed).is_null()
-        || CurrentArch::interrupt_depth() > 0
+        || crate::sync::in_interrupt()
         || r.size.load(Relaxed) != layout.size()
         || r.align.load(Relaxed) != layout.align()
     {

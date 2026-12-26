@@ -150,6 +150,12 @@ impl Pgdat {
     /// The allocation failed its first attempt (Linux
     /// __alloc_pages_slowpath)
     fn slowpath(&self, order: u32, gfp: Gfp) -> Option<u64> {
+        // Allocations in an interrupt handler never drain or reclaim,
+        // whatever their flags: one there must pass `Gfp::ATOMIC`
+        debug_assert!(
+            !(gfp.contains(Gfp::RECLAIM) && crate::sync::in_interrupt()),
+            "Gfp::RECLAIM allocation in interrupt context"
+        );
         // Outside allocator locks; IRQ-safe, so atomic, softirq and IRQ
         // allocations wake it too, as in Linux
         #[cfg(not(test))]
@@ -160,7 +166,7 @@ impl Pgdat {
         // "Lacking direct_reclaim we can't do anything to reclaim
         // memory, we disregard these unreasonable nofail requests and
         // still return NULL"
-        if !gfp.contains(Gfp::RECLAIM) || in_interrupt() {
+        if !gfp.contains(Gfp::RECLAIM) || crate::sync::in_interrupt() {
             return None;
         }
         let nofail = gfp.contains(Gfp::NOFAIL);
@@ -521,21 +527,6 @@ fn can_wait() -> bool {
     false
 }
 
-/// In an interrupt handler: allocations there never drain or reclaim,
-/// whatever their flags (an IRQ-context caller must pass `Gfp::ATOMIC`;
-/// one that passes `Gfp::RECLAIM` is a bug, caught in debug builds)
-fn in_interrupt() -> bool {
-    #[cfg(not(test))]
-    {
-        use crate::arch::{CurrentArch, PerCpuOps};
-        let irq = CurrentArch::interrupt_depth() > 0;
-        debug_assert!(!irq, "Gfp::RECLAIM allocation in interrupt context");
-        irq
-    }
-    #[cfg(test)]
-    false
-}
-
 /// The reserves the current task may use (Linux
 /// __gfp_pfmemalloc_flags), read without any cross-task `Task.flags`
 /// write: a victim is known by its process (`oom_kill::current_is_victim`),
@@ -543,7 +534,7 @@ fn in_interrupt() -> bool {
 fn reserves() -> Reserves {
     #[cfg(not(test))]
     {
-        if in_interrupt() || !crate::task::sched::can_sleep() {
+        if crate::sync::in_interrupt() || !crate::task::sched::can_sleep() {
             return Reserves::None;
         }
         if crate::task::current::current().has_flag(crate::task::pf::MEMALLOC) {

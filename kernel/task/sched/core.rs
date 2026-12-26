@@ -1213,7 +1213,7 @@ fn select_task_rq(p: &Task, why: Placement) -> u32 {
 /// The allowed CPU with the fewest tasks, the first found from `from`
 /// on (Linux sched_balance_find_dst_cpu, without groups or idle states)
 fn find_idlest_cpu(allowed: &crate::util::cpumask::CpuSet, from: u32) -> u32 {
-    let n = crate::cpu::nr_cpu_ids();
+    let n = crate::cpu::num_online_cpus();
     let mut best = (u32::MAX, from);
     for i in 0..n {
         let cpu = (from + i) % n;
@@ -1234,7 +1234,7 @@ fn select_idle_sibling(allowed: &crate::util::cpumask::CpuSet, prev: u32) -> u32
     if allowed.test(prev) && idle_cpu(prev) {
         return prev;
     }
-    let n = crate::cpu::nr_cpu_ids();
+    let n = crate::cpu::num_online_cpus();
     for i in 1..n {
         let cpu = (prev + i) % n;
         if allowed.test(cpu) && idle_cpu(cpu) {
@@ -1335,7 +1335,7 @@ fn double_rq_lock(a: u32, b: u32) -> DoubleRq {
 
 /// Runnable tasks on every CPU (Linux nr_running())
 pub fn nr_running_all() -> u32 {
-    (0..crate::cpu::nr_cpu_ids())
+    (0..crate::cpu::num_online_cpus())
         .filter_map(|c| PERCPU_SCHEDS.try_get(c))
         .map(|s| s.nr_running.load(Ordering::Relaxed))
         .sum()
@@ -1344,7 +1344,7 @@ pub fn nr_running_all() -> u32 {
 /// Tasks counting in the load: runnable, or asleep uninterruptibly
 /// (Linux calc_load_fold_active, summed at once)
 pub fn nr_active() -> u64 {
-    let unint: i64 = (0..crate::cpu::nr_cpu_ids())
+    let unint: i64 = (0..crate::cpu::num_online_cpus())
         .filter_map(|c| PERCPU_SCHEDS.try_get(c))
         .map(|s| s.nr_uninterruptible.load(Ordering::Relaxed))
         .sum();

@@ -223,7 +223,7 @@ crate::percpu! {
 /// Start each CPU's kblockd worker, bound to it (Linux blk_dev_init);
 /// before any disk
 pub fn kblockd_init() {
-    for cpu in 0..crate::cpu::nr_cpu_ids() {
+    for cpu in 0..crate::cpu::num_online_cpus() {
         if !crate::task::sched::cpu_has_scheduler(cpu) {
             continue;
         }

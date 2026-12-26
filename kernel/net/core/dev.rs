@@ -497,7 +497,7 @@ pub fn net_dev_init() {
 /// picked up on the threads' first pass.
 pub fn softnet_init() {
     let mut started = 0;
-    for cpu in 0..crate::cpu::nr_cpu_ids() {
+    for cpu in 0..crate::cpu::num_online_cpus() {
         if !cpu_has_scheduler(cpu) {
             continue;
         }

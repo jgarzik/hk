@@ -11,8 +11,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::util::bitmap;
 
-/// Logical CPU ids are below this (Linux CONFIG_NR_CPUS); the CPUs found
-/// at boot are `cpu::nr_cpu_ids()`
+/// Logical CPU ids are below this (Linux CONFIG_NR_CPUS); the possible
+/// CPUs found at boot are the ids below `cpu::nr_cpu_ids()`
 pub const NR_CPUS: usize = 256;
 
 const WORDS: usize = NR_CPUS.div_ceil(64);

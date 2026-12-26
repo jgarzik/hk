@@ -177,11 +177,10 @@ pub fn rcu_unlock() {}
 pub fn might_alloc(size: usize, align: usize) {
     #[cfg(not(test))]
     {
-        use crate::arch::{CurrentArch, PerCpuOps};
         if crate::arch::preempt_count() == 0 && !crate::sync::irqs_disabled() {
             return;
         }
-        if CurrentArch::interrupt_depth() != 0
+        if crate::sync::in_interrupt()
             || crate::cpu::try_this_id().is_none()
             || crate::util::kalloc::named_gfp().is_some()
             || !crate::system_state::checks_apply()
@@ -1222,7 +1221,6 @@ mod imp {
     /// attributed to the exact innermost atomic lock on the unified per-CPU
     /// stack, else RCU read-side, else `local_irq_save`.
     pub fn might_alloc(size: usize, align: usize) {
-        use crate::arch::{CurrentArch, PerCpuOps};
         let Some(c) = cpu() else {
             return;
         };
@@ -1232,7 +1230,7 @@ mod imp {
         if c.busy.get() || (depth == 0 && pc == 0 && !off) {
             return;
         }
-        if c.irq.get() != 0 || CurrentArch::interrupt_depth() != 0 {
+        if c.irq.get() != 0 || crate::sync::in_interrupt() {
             return;
         }
         if crate::util::kalloc::named_gfp().is_some()

@@ -443,7 +443,7 @@ pub fn init() {
     };
     let p = params();
     let cpus = match p.areas {
-        0 => crate::cpu::nr_possible() as usize,
+        0 => crate::cpu::nr_cpu_ids() as usize,
         n => n.min(crate::util::cpumask::NR_CPUS),
     };
     match Pool::try_new(base, size, cpus, crate::arch::phys_to_virt) {

@@ -101,7 +101,7 @@ pub struct ChipInfo {
 pub fn proc_interrupts() -> Vec<u8> {
     use core::fmt::Write;
     const PREC: usize = 3;
-    let cpus = crate::cpu::nr_cpu_ids();
+    let cpus = crate::cpu::num_online_cpus();
     let mut out = String::new();
     let _ = write!(out, "{:w$}", "", w = PREC + 8);
     for cpu in 0..cpus {

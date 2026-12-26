@@ -117,10 +117,12 @@ pub fn modparam_u32(modname: &str, param: &str) -> Option<u32> {
     modparam_get(modname, param)?.parse().ok()
 }
 
-/// Return the number of possible CPUs (`nr_cpu_ids`).
-pub fn nr_cpu_ids() -> u32 {
+/// The online CPUs (Linux num_online_cpus): hk has no CPU hotplug, so
+/// they are the ids below it, and what a driver sizes its queues and
+/// spreads its interrupts by (Linux: nr_cpu_ids, num_possible_cpus)
+pub fn num_online_cpus() -> u32 {
     // SAFETY: pure kernel getter.
-    unsafe { drv_abi::hk_nr_cpu_ids() }
+    unsafe { drv_abi::hk_num_online_cpus() }
 }
 
 /// First CPU in `group` when `nr_cpus` are split into `nr_groups`.

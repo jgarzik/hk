@@ -211,8 +211,7 @@ pub fn in_interrupt() -> bool {
 /// Spin lock held, interrupts off or in an interrupt handler: this
 /// context must not sleep (Linux preempt_count() != 0 || irqs_disabled())
 pub fn in_atomic() -> bool {
-    use crate::arch::{CurrentArch, PerCpuOps};
-    crate::arch::preempt_count() != 0 || irqs_disabled() || CurrentArch::interrupt_depth() != 0
+    crate::arch::preempt_count() != 0 || irqs_disabled() || in_interrupt()
 }
 
 /// A page allocation of 2^`order` pages whose GFP may sleep (direct

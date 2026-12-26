@@ -14,22 +14,24 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::arch::{CurrentArch, PerCpuOps};
 use crate::util::cpumask::NR_CPUS;
 
-/// CPUs found at boot (Linux nr_cpu_ids): logical ids are below it
-static NR_CPU_IDS: AtomicU32 = AtomicU32::new(1);
+/// CPUs that came up at boot (Linux __num_online_cpus)
+static NUM_ONLINE: AtomicU32 = AtomicU32::new(1);
 
-/// Number of possible CPUs: every CPU brought up at boot (hk has no
-/// hotplug), 1 until SMP bring-up is done (early boot code, on the boot
-/// CPU, sizes nothing per CPU before that). Acquire pairs with the one
-/// store: the application CPUs are already running when it is made.
+/// Online CPUs (Linux num_online_cpus): those that came up at boot.
+/// hk has no hotplug and numbers CPUs as they come up, so they are the
+/// ids below it (Linux for_each_online_cpu is `0..num_online_cpus()`);
+/// at most [`nr_cpu_ids`]. 1 until SMP bring-up is done. Acquire pairs
+/// with the one store: the application CPUs are already running when
+/// it is made.
 #[inline]
-pub fn nr_cpu_ids() -> u32 {
-    NR_CPU_IDS.load(Ordering::Acquire)
+pub fn num_online_cpus() -> u32 {
+    NUM_ONLINE.load(Ordering::Acquire)
 }
 
-/// Record the CPUs found at boot (`smp::init`, once, on the boot CPU,
+/// Record the CPUs that came up (`smp::init`, once, on the boot CPU,
 /// before any CPU takes call-function IPIs or schedules)
-pub fn set_nr_cpu_ids(n: u32) {
-    NR_CPU_IDS.store(n.clamp(1, NR_CPUS as u32), Ordering::Release);
+pub fn set_num_online_cpus(n: u32) {
+    NUM_ONLINE.store(n.clamp(1, nr_cpu_ids()), Ordering::Release);
 }
 
 /// The calling CPU's logical id (Linux smp_processor_id); 0 before
@@ -139,7 +141,7 @@ impl<T> PerCpu<T> {
 
     /// Every possible CPU's copy, with its id (Linux for_each_possible_cpu)
     pub fn for_each_possible(&self) -> impl Iterator<Item = (u32, &T)> {
-        (0..nr_possible()).map(move |c| (c, self.slot(c)))
+        (0..nr_cpu_ids()).map(move |c| (c, self.slot(c)))
     }
 
     /// CPU `cpu`'s copy in an area made but not yet published, for a
@@ -181,10 +183,10 @@ macro_rules! percpu {
 static OFFSETS: [core::sync::atomic::AtomicUsize; NR_CPUS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; NR_CPUS];
 
-/// Possible CPUs (Linux nr_cpu_ids at setup_per_cpu_areas): those with
-/// an area; 1 (the boot CPU) until `setup_areas`
+/// Possible CPUs (Linux nr_cpu_ids): those with an area; 1 (the boot
+/// CPU) until `setup_areas`
 #[cfg(not(test))]
-static NR_POSSIBLE: AtomicU32 = AtomicU32::new(1);
+static NR_CPU_IDS: AtomicU32 = AtomicU32::new(1);
 
 #[cfg(not(test))]
 unsafe extern "C" {
@@ -204,16 +206,18 @@ fn template() -> (usize, usize) {
     (s, e - s)
 }
 
-/// Possible CPUs (Linux nr_cpu_ids at setup_per_cpu_areas): those
-/// with a per-CPU area
+/// Logical CPU ids are below this (Linux nr_cpu_ids): the possible
+/// CPUs, found in the platform tables at boot, each with a per-CPU
+/// area whether or not it came up ([`num_online_cpus`]). Ids are dense,
+/// so this is also their number (Linux num_possible_cpus)
 #[cfg(not(test))]
-pub fn nr_possible() -> u32 {
-    NR_POSSIBLE.load(Ordering::Acquire)
+pub fn nr_cpu_ids() -> u32 {
+    NR_CPU_IDS.load(Ordering::Acquire)
 }
 
 /// Host unit tests: every slot
 #[cfg(test)]
-pub fn nr_possible() -> u32 {
+pub fn nr_cpu_ids() -> u32 {
     NR_CPUS as u32
 }
 
@@ -221,7 +225,7 @@ pub fn nr_possible() -> u32 {
 #[cfg(not(test))]
 #[inline]
 fn area_offset(cpu: u32) -> Option<usize> {
-    (cpu < nr_possible()).then(|| OFFSETS[cpu as usize].load(Ordering::Relaxed))
+    (cpu < nr_cpu_ids()).then(|| OFFSETS[cpu as usize].load(Ordering::Relaxed))
 }
 
 /// Make the boot CPU's area from the template (Linux: the boot CPU's
@@ -282,7 +286,7 @@ pub fn setup_areas(n: u32) {
     }
     // The offsets before the count (Release): a CPU that sees the count
     // sees its area
-    NR_POSSIBLE.store(n, Ordering::Release);
+    NR_CPU_IDS.store(n, Ordering::Release);
 }
 
 /// One `T` per possible CPU (host unit tests: no per-CPU areas, an
@@ -340,7 +344,7 @@ macro_rules! percpu {
 /// for slot 0 while other CPUs share it
 pub fn own_slot(len: usize) -> Option<usize> {
     let cpu = try_this_id()? as usize;
-    (cpu < len && (cpu != 0 || len >= nr_possible() as usize)).then_some(cpu)
+    (cpu < len && (cpu != 0 || len >= nr_cpu_ids() as usize)).then_some(cpu)
 }
 
 /// A 64-bit per-CPU counter word (Linux this_cpu_add /

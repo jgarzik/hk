@@ -8,11 +8,9 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::{PerCpuCommon, PerCpuOps};
+use crate::util::cpumask::NR_CPUS;
 
 use super::Aarch64Arch;
-
-/// Per-CPU data slots (logical CPU ids are below this)
-pub const MAX_CPUS: usize = crate::util::cpumask::NR_CPUS;
 
 /// AArch64 per-CPU control block (distinct from `crate::cpu::PerCpu<T>`).
 ///
@@ -96,7 +94,7 @@ impl ArchPerCpu {
 /// Global array of per-CPU data
 ///
 /// Statically allocated to avoid heap allocation during early boot.
-static PERCPU_ARRAY: [ArchPerCpu; MAX_CPUS] = [const { ArchPerCpu::uninit() }; MAX_CPUS];
+static PERCPU_ARRAY: [ArchPerCpu; NR_CPUS] = [const { ArchPerCpu::uninit() }; NR_CPUS];
 
 /// Number of CPUs that have come online
 pub static CPU_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -167,7 +165,7 @@ pub fn read_tpidr_el0() -> u64 {
     val
 }
 
-/// A CPU's per-CPU data by CPU id (panics past `MAX_CPUS`)
+/// A CPU's per-CPU data by CPU id (panics past `NR_CPUS`)
 pub fn get_percpu(cpu_id: u32) -> &'static ArchPerCpu {
     &PERCPU_ARRAY[cpu_id as usize]
 }
@@ -218,7 +216,7 @@ pub fn init_bsp(mpidr: u64) {
 pub fn init_ap(mpidr: u64) -> u32 {
     // Atomically claim the next CPU ID
     let cpu_id = CPU_COUNT.fetch_add(1, Ordering::SeqCst);
-    assert!((cpu_id as usize) < MAX_CPUS, "Too many CPUs");
+    assert!((cpu_id as usize) < NR_CPUS, "Too many CPUs");
 
     let percpu = get_percpu(cpu_id);
     percpu.init(cpu_id, mpidr);

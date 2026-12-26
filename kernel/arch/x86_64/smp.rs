@@ -9,9 +9,10 @@ use ::core::sync::atomic::{AtomicU32, Ordering};
 use super::cpu;
 use super::lapic::LocalApic;
 use super::paging::phys_to_virt;
-use super::percpu::{self, MAX_CPUS};
+use super::percpu;
 use crate::arch::HwCpuId;
 use crate::printkln;
+use crate::util::cpumask::NR_CPUS;
 
 /// Trampoline code location in low memory (must be below 1MB for real mode)
 /// We use 0x8000 (32KB) which is safe conventional memory
@@ -86,7 +87,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
             continue; // Skip BSP
         }
 
-        if cpu_id as usize >= MAX_CPUS {
+        if cpu_id as usize >= NR_CPUS {
             printkln!("SMP: Maximum CPU count reached");
             break;
         }

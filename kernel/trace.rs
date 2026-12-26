@@ -665,7 +665,7 @@ fn trace_text() -> Result<Vec<u8>, KernelError> {
          #              | |         |         |         |\n",
         entries,
         written,
-        crate::cpu::nr_cpu_ids()
+        crate::cpu::num_online_cpus()
     );
     let mut pos: Vec<usize> = try_vec(copies.len(), 0)?;
     loop {

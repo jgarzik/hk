@@ -475,10 +475,9 @@ fn release(mut area: VmArea) {
 /// `ptr` was returned by `alloc(size)`, is not used afterwards, and is
 /// freed once.
 pub unsafe fn free(ptr: *mut u8, size: usize) {
-    use crate::arch::{CurrentArch, PerCpuOps};
     debug_assert!(contains(ptr as u64) && (ptr as u64).is_multiple_of(PAGE_SIZE));
     let pages = size.div_ceil(PAGE_SIZE as usize);
-    if CurrentArch::interrupt_depth() == 0 {
+    if !crate::sync::in_interrupt() {
         // SAFETY: the block of `alloc(size)`, ours alone and unused (the
         // caller's guarantee)
         release(unsafe { VmArea::new(ptr as u64, pages) });

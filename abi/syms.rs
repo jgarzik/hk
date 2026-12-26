@@ -251,7 +251,7 @@ macro_rules! hk_syms_drv_core {
             unsafe fn hk_module_try_get(w: *const $crate::drv::HkModWeak) -> *mut $crate::drv::HkModRef;
             unsafe fn hk_module_put(r: *mut $crate::drv::HkModRef);
             unsafe fn hk_modparam_get(modname: *const u8, modname_len: usize, param: *const u8, param_len: usize, buf: *mut u8, cap: usize, found_out: *mut bool) -> usize;
-            safe fn hk_nr_cpu_ids() -> u32;
+            safe fn hk_num_online_cpus() -> u32;
             safe fn hk_group_cpus_first_cpu(group: u32, nr_cpus: u32, nr_groups: u32) -> u32;
             safe fn hk_dma_rmb();
             safe fn hk_dma_wmb();

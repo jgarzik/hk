@@ -166,7 +166,7 @@ pub fn tick() {
 fn threshold() -> i64 {
     static T: spin::Once<i64> = spin::Once::new();
     *T.call_once(|| {
-        let cpus = u64::from(crate::cpu::nr_possible());
+        let cpus = u64::from(crate::cpu::nr_cpu_ids());
         let mem = crate::FRAME_ALLOCATOR.stats().total_bytes >> 27;
         calc_threshold(cpus, mem)
     })

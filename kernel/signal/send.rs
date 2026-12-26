@@ -662,8 +662,7 @@ pub(super) fn signal_wake_task(t: &Task, mode: crate::task::sched::WakeMode) {
 /// pending set are non-IRQ spin locks (an interrupt handler that must
 /// signal defers to a thread). Reported once as SIGNAL:FAIL otherwise.
 fn check_send_context() {
-    use crate::arch::{CurrentArch, PerCpuOps};
-    if CurrentArch::interrupt_depth() > 0 {
+    if crate::sync::in_interrupt() {
         static REPORTED: core::sync::atomic::AtomicBool =
             core::sync::atomic::AtomicBool::new(false);
         if !REPORTED.swap(true, Ordering::Relaxed) {

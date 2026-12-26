@@ -288,7 +288,7 @@ impl IoWq {
     /// RLIMIT_NPROC)
     fn max(i: usize) -> u32 {
         if i == 0 {
-            4 * crate::cpu::nr_cpu_ids()
+            4 * crate::cpu::num_online_cpus()
         } else {
             let n = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_NPROC);
             u32::try_from(n).unwrap_or(u32::MAX).max(1)

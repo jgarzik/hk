@@ -640,8 +640,7 @@ pub struct KernelPages;
 pub(crate) fn heap_gfp() -> Gfp {
     #[cfg(not(test))]
     {
-        use crate::arch::{CurrentArch, PerCpuOps};
-        let irq = CurrentArch::interrupt_depth() > 0;
+        let irq = crate::sync::in_interrupt();
         if !irq && crate::task::current::current().has_flag(crate::task::pf::MEMALLOC) {
             return Gfp::ATOMIC;
         }
