@@ -1429,13 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: IPv6 forwarding takes an unspecified or link-local source**
-  (C1). `ip6_route_input` (`net/inet6/route.rs`) and `ip6_forward`
-  (`net/inet6/ipv6.rs`) forward a packet whose source is `::` and drop
-  one with a link-local source silently. Linux ip6_forward, where the
-  packet leaves by another device than it came in on, drops the first
-  ("security critical") and answers the second with destination
-  unreachable, ICMPV6_NOT_NEIGHBOUR. Do the same on the forward path.
 - **net: RTM_NEWADDR takes an IPv6 valid lifetime of zero** (C1).
   `newaddr6` (`net/inet6/rtnetlink.rs`) rejects only a preferred
   lifetime above the valid one, so IFA_CACHEINFO with valid 0 makes an

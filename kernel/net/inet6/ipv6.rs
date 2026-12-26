@@ -569,6 +569,54 @@ pub fn ipv6_rcv(mut skb: Box<SkBuff>) {
 }
 
 /// Forward an IPv6 packet to `rt` (RFC 8200 / RFC 4443; Linux `ip6_forward`).
+/// Tell the sender of the packet `skb`, received on `in_dev`, why it
+/// is not forwarded
+fn fwd_error(
+    net: &NetNamespace,
+    in_dev: &Arc<NetDevice>,
+    hdr: &Ipv6Hdr,
+    skb: &SkBuff,
+    err: (u8, u8, u32),
+) {
+    let Ok(mut orig) = crate::util::kmem::try_vec(skb.len(), 0u8) else {
+        return;
+    };
+    if !skb.view().copy_bits(0, &mut orig) {
+        return;
+    }
+    icmpv6::icmpv6_send(
+        net,
+        in_dev,
+        &icmpv6::Icmp6Send {
+            orig_saddr: hdr.src(),
+            orig_daddr: hdr.dst(),
+            orig_nexthdr: hdr.nexthdr,
+            orig_pkt: &orig,
+            err_type: err.0,
+            err_code: err.1,
+            info: err.2,
+        },
+    );
+}
+
+/// May a packet from `hdr`'s source leave by another device than it
+/// came in on (Linux ip6_forward: "This check is security critical")?
+/// Not from the unspecified, a multicast or the loopback address; a
+/// link-local source is told that the destination is beyond its
+/// scope.
+fn fwd_saddr_ok(net: &NetNamespace, in_dev: &Arc<NetDevice>, hdr: &Ipv6Hdr, skb: &SkBuff) -> bool {
+    let saddr = hdr.src();
+    if saddr.is_unspecified() || saddr.is_multicast() || saddr.is_loopback() {
+        return false;
+    }
+    if saddr.is_link_local() {
+        let err = (icmpv6::ty::DEST_UNREACH, icmpv6::code::NOT_NEIGHBOUR, 0);
+        fwd_error(net, in_dev, hdr, skb, err);
+        return false;
+    }
+    true
+}
+
 fn ip6_forward(
     net: &NetNamespace,
     in_dev: &Arc<NetDevice>,
@@ -576,50 +624,20 @@ fn ip6_forward(
     rt: &Rt6Info,
     mut skb: Box<SkBuff>,
 ) {
-    let saddr = hdr.src();
-    let daddr = hdr.dst();
     if hdr.hop_limit <= 1 {
-        let len = skb.len();
-        if let Ok(mut orig) = crate::util::kmem::try_vec(len, 0u8)
-            && skb.view().copy_bits(0, &mut orig)
-        {
-            icmpv6::icmpv6_send(
-                net,
-                in_dev,
-                &icmpv6::Icmp6Send {
-                    orig_saddr: saddr,
-                    orig_daddr: daddr,
-                    orig_nexthdr: hdr.nexthdr,
-                    orig_pkt: &orig,
-                    err_type: icmpv6::ty::TIME_EXCEED,
-                    err_code: icmpv6::code::EXC_HOPLIMIT,
-                    info: 0,
-                },
-            );
-        }
+        let err = (icmpv6::ty::TIME_EXCEED, icmpv6::code::EXC_HOPLIMIT, 0);
+        fwd_error(net, in_dev, &hdr, &skb, err);
         net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
         return;
     }
 
+    if rt.dev.ifindex() != in_dev.ifindex() && !fwd_saddr_ok(net, in_dev, &hdr, &skb) {
+        net.mib.ip6.inc(IPSTATS_MIB_INADDRERRORS);
+        return;
+    }
+
     if skb.len() > rt.mtu as usize {
-        let len = skb.len();
-        if let Ok(mut orig) = crate::util::kmem::try_vec(len, 0u8)
-            && skb.view().copy_bits(0, &mut orig)
-        {
-            icmpv6::icmpv6_send(
-                net,
-                in_dev,
-                &icmpv6::Icmp6Send {
-                    orig_saddr: saddr,
-                    orig_daddr: daddr,
-                    orig_nexthdr: hdr.nexthdr,
-                    orig_pkt: &orig,
-                    err_type: icmpv6::ty::PKT_TOOBIG,
-                    err_code: 0,
-                    info: rt.mtu,
-                },
-            );
-        }
+        fwd_error(net, in_dev, &hdr, &skb, (icmpv6::ty::PKT_TOOBIG, 0, rt.mtu));
         net.mib.ip6.inc(IPSTATS_MIB_FRAGFAILS);
         return;
     }

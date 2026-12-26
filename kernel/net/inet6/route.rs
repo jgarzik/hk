@@ -307,8 +307,9 @@ pub fn ip6_route_input(
         return Input6::Local;
     }
 
-    // Never forward link-local destinations or packets when forwarding is off.
-    if daddr.is_link_local() || saddr.is_link_local() || !devconf::forwarding(in_dev) {
+    // Never forward link-local destinations or packets when forwarding
+    // is off. What the source may be is `ip6_forward`'s to say.
+    if daddr.is_link_local() || !devconf::forwarding(in_dev) {
         return Input6::Drop;
     }
 

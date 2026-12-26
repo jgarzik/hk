@@ -1,8 +1,14 @@
-//! From which address a router asks for a neighbour (hk and Linux:
-//! ndisc_solicit). The router's two devices are the far ends of two
-//! veth pairs; a packet socket at the near end of the second sees the
-//! router ask for a destination's link-layer address.
+//! What a router forwards, and from which neighbour it asks (hk and
+//! Linux: ip6_forward, ndisc_solicit). The router's two devices are
+//! the far ends of two veth pairs; packets are made by hand on a
+//! packet socket at the near end of the first, and a socket at the
+//! near end of the second sees the router ask for the destination's
+//! link-layer address when it forwards.
 //!
+//! - IP6_FWD_SRC: a packet from the unspecified address is not
+//!   forwarded to another link; one from a link-local address is
+//!   answered with destination unreachable, beyond scope of the source
+//!   address's neighbour (ICMPV6_NOT_NEIGHBOUR)
 //! - NDISC_NS_SOURCE: a solicitation for a packet whose source is not
 //!   an address of the device goes from the device's link-local
 //!   address, and is not sent when it has none (ndisc_send_ns)
@@ -12,13 +18,20 @@ use hk_syscall::{sys_bind, sys_sendto};
 use crate::harness::T;
 use crate::helpers::sleep_ms;
 use crate::net::ipv6::{add_addr6, del_addr6, sin6, udp6};
-use crate::net::ndisc_ns::{ETH, ICMP, NS};
+use crate::net::ndisc_ns::{ETH, ICMP, NDA_DST, NS, node};
 use crate::net::ndisc_ra::Host;
 use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
 use crate::net::packet::raw::find;
 use crate::net::sk::close;
+use crate::proc::sysctl::write_file;
 
+const ECHO_REQUEST: u8 = 128;
+const DEST_UNREACH: u8 = 1;
+const NOT_NEIGHBOUR: u8 = 2;
+const NDA_LLADDR: u16 = 2;
+const NUD_PERMANENT: u16 = 0x80;
+const ANY: [u8; 16] = [0; 16];
 /// The link the packets come from, and the one they are for
 const NEAR: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0, 0xf0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const FAR: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0, 0xf1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -28,6 +41,7 @@ const ELSEWHERE: [u8; 16] = [0xfd, 0, 0, 0xd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
 pub fn run_tests() {
     crate::helpers::println(b"=== IPv6 Forwarding Tests ===");
     crate::net::device::vdev::ensure_vdev_modules();
+    in_netns(b"IP6_FWD_SRC", fwd_src);
     in_netns(b"NDISC_NS_SOURCE", ns_source);
 }
 
@@ -116,6 +130,62 @@ fn link_local(nl: &mut Nl, dev: u32) -> Option<[u8; 16]> {
         sleep_ms(50);
     }
     out
+}
+
+/// An echo request from `src` to host `n` of FAR, handed to the router
+fn echo(a: &Host, src: &[u8; 16], n: u8) -> i64 {
+    let m = [ECHO_REQUEST, 0, 0, 0, 0, 7, 0, n];
+    a.send(src, &host(FAR, n), &m)
+}
+
+fn fwd_src(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some((a, b)) = router(&mut t, &mut nl) else {
+        return false;
+    };
+    let all = c"/proc/sys/net/ipv6/conf/all/forwarding";
+    t.ok(b"forwarding", write_file(all, b"1") > 0, 0);
+    // The link-local sender is a neighbour the router knows
+    let (ll, mac) = node(0xb1);
+    let mut hdr = [0u8; 12];
+    hdr[0] = AF_INET6;
+    hdr[4..8].copy_from_slice(&a.dev.to_ne_bytes());
+    hdr[8..10].copy_from_slice(&NUD_PERMANENT.to_ne_bytes());
+    let mut r = Req::new(RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_EXCL, &hdr);
+    r.attr(NDA_DST, &ll).attr(NDA_LLADDR, &mac);
+    t.eq(b"neighbour", nl.ack(&mut r).into(), 0);
+
+    for h in [&a, &b] {
+        t.ok(b"link-local", link_local(&mut nl, h.dev).is_some(), 0);
+    }
+    let global = host(NEAR, 5);
+    t.eq(b"send", echo(&a, &global, 0x21), 0);
+    let asked = Asked::until(&b, 0x21);
+    t.ok(b"forwarded", asked.from(0x21).is_some(), 0);
+    // From nowhere, from the link only, then one that is forwarded
+    t.eq(b"send", echo(&a, &ANY, 0x22), 0);
+    t.eq(b"send", echo(&a, &ll, 0x23), 0);
+    t.eq(b"send", echo(&a, &global, 0x24), 0);
+    let asked = Asked::until(&b, 0x24);
+    t.ok(b"marker", asked.from(0x24).is_some(), 0);
+    t.ok(b"unspecified", asked.from(0x22).is_none(), 0);
+    t.ok(b"link-local", asked.from(0x23).is_none(), 0);
+    // The answer to the link-local sender
+    let mut buf = [0u8; 256];
+    let unreach = |f: &[u8], _: &_| {
+        f.len() >= ICMP + 8
+            && f[..6] == mac
+            && f[ICMP] == DEST_UNREACH
+            && f[ICMP + 1] == NOT_NEIGHBOUR
+    };
+    let got = find(a.tap, &mut buf, 2000, &unreach);
+    t.ok(b"not a neighbour", got.is_some(), 0);
+    close(a.tap);
+    close(b.tap);
+    !t.failed()
 }
 
 /// A datagram from the router's address `src` (None: its choice) to
