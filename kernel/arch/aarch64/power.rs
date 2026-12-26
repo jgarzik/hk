@@ -38,15 +38,9 @@ pub fn psci_version() -> u32 {
     result
 }
 
-/// Call PSCI CPU_ON to start a secondary CPU
-///
-/// # Arguments
-/// * `target_mpidr` - MPIDR affinity fields of the target CPU (all of them)
-/// * `entry_point` - Physical address where the CPU should start execution
-/// * `context_id` - Value passed to the CPU in x0 register
-///
-/// # Returns
-/// PSCI return code (0 = success)
+/// Call PSCI CPU_ON to start the secondary CPU whose MPIDR affinity
+/// fields (all of them) are `target_mpidr`. Returns the PSCI return
+/// code (0: success).
 ///
 /// # Safety
 /// `entry_point` is the physical address of code that can start a CPU

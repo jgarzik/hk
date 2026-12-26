@@ -145,32 +145,23 @@ fn cad_pid_store(v: &[i64]) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// sys_reboot implementation
+/// sys_reboot - reboot(2): power off, restart or halt the machine, or
+/// set what Ctrl-Alt-Del does
 ///
-/// Implements the Linux reboot(2) syscall. The caller must provide valid
-/// magic numbers to prevent accidental shutdown.
-///
-/// # Arguments
-/// * `magic1` - Must be LINUX_REBOOT_MAGIC1 (0xfee1dead)
-/// * `magic2` - Must be one of the LINUX_REBOOT_MAGIC2 variants
-/// * `cmd` - Reboot command (POWER_OFF, RESTART, HALT)
-/// * `_arg` - Unused for power off/restart/halt
-///
-/// # Returns
-/// Does not return on success (system shuts down/reboots/halts).
-/// Returns -EINVAL on invalid magic numbers or unknown command.
+/// Needs CAP_SYS_BOOT (EPERM), then `magic1` LINUX_REBOOT_MAGIC1 and
+/// `magic2` one of the LINUX_REBOOT_MAGIC2 variants (EINVAL, so that no
+/// stray call ends the machine). Does not return when the machine goes
+/// down; EINVAL for an unknown `cmd`.
 pub fn sys_reboot(magic1: u32, magic2: u32, cmd: u32, arg: u64) -> KernelResult<()> {
     // The capability first, then the magic numbers (Linux)
     if !crate::task::capable(crate::task::CAP_SYS_BOOT) {
         return Err(KernelError::NotPermitted);
     }
 
-    // Validate magic number 1
     if magic1 != cmd::LINUX_REBOOT_MAGIC1 {
         return Err(KernelError::InvalidArgument);
     }
 
-    // Validate magic number 2 (any of the valid variants)
     if magic2 != cmd::LINUX_REBOOT_MAGIC2
         && magic2 != cmd::LINUX_REBOOT_MAGIC2A
         && magic2 != cmd::LINUX_REBOOT_MAGIC2B

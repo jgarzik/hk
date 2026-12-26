@@ -298,12 +298,9 @@ impl LocalApic {
     }
 
     /// Configure and start the APIC timer in one-shot mode (the clock
-    /// event device: `set_next_event` re-arms it)
-    ///
-    /// # Arguments
-    /// * `vector` - Interrupt vector for timer
-    /// * `initial_count` - Initial countdown value
-    /// * `divider` - Clock divider (use TIMER_DIV_* constants)
+    /// event device: `set_next_event` re-arms it): `initial_count` counts
+    /// down at the bus clock over `divider` (a TIMER_DIV_* constant), then
+    /// interrupt `vector` fires
     pub fn start_timer_oneshot(&self, vector: u8, initial_count: u32, divider: u32) {
         // Set divider
         self.write(LAPIC_TIMER_DIV, divider);
@@ -496,7 +493,7 @@ pub fn current_apic_id() -> u32 {
     }
 }
 
-/// Calibrate LAPIC timer and start periodic interrupts on BSP
+/// Calibrate the LAPIC timer and arm it (one shot) on the BSP
 ///
 /// This must be called on the BSP during boot. APs will use the
 /// stored calibration value.

@@ -181,13 +181,8 @@ pub fn rlimit(resource: u32) -> u64 {
 
 // Syscall Implementations
 
-/// sys_getrlimit - get resource limits
-///
-/// Syscall number: 97 (x86_64), 163 (aarch64)
-///
-/// Arguments:
-/// - resource: Which resource limit to get (RLIMIT_*)
-/// - rlim_ptr: Pointer to user-space rlimit structure to fill
+/// sys_getrlimit - the caller's limit for `resource` (RLIMIT_*), stored
+/// at `rlim_ptr`
 pub fn sys_getrlimit(resource: u32, rlim_ptr: UserPtr<RLimit>) -> KernelResult<()> {
     if resource as usize >= RLIM_NLIMITS {
         return Err(KernelError::InvalidArgument);
@@ -200,13 +195,8 @@ pub fn sys_getrlimit(resource: u32, rlim_ptr: UserPtr<RLimit>) -> KernelResult<(
     Ok(rlim_ptr.write(&rlim)?)
 }
 
-/// sys_setrlimit - set resource limits
-///
-/// Syscall number: 160 (x86_64), 164 (aarch64)
-///
-/// Arguments:
-/// - resource: Which resource limit to set (RLIMIT_*)
-/// - rlim_ptr: Pointer to user-space rlimit structure with new limits
+/// sys_setrlimit - set the caller's limit for `resource` (RLIMIT_*)
+/// from the `struct rlimit` at `rlim_ptr`
 pub fn sys_setrlimit(resource: u32, rlim_ptr: UserPtr<RLimit>) -> KernelResult<()> {
     // Linux sys_setrlimit: copied in first (EFAULT), then do_prlimit
     let new_rlim = rlim_ptr.read()?;
@@ -231,18 +221,9 @@ fn check(resource: u32, new: &RLimit) -> KernelResult<()> {
     Ok(())
 }
 
-/// sys_prlimit64 - get/set resource limits (can target other processes)
-///
-/// Syscall number: 302 (x86_64), 261 (aarch64)
-///
-/// This is the modern, preferred interface for rlimits. It combines
-/// getrlimit and setrlimit into one call and can operate on other processes.
-///
-/// Arguments:
-/// - pid: Target process ID (0 = current process)
-/// - resource: Which resource limit (RLIMIT_*)
-/// - new_rlim_ptr: Pointer to new limits (NULL to only get)
-/// - old_rlim_ptr: Pointer to store old limits (NULL to only set)
+/// sys_prlimit64 - get and/or set a resource limit of process `pid`
+/// (0: the caller): the new limit is read from `new_rlim_ptr` and the
+/// old one stored at `old_rlim_ptr`, each if not NULL
 pub fn sys_prlimit64(
     pid: i32,
     resource: u32,

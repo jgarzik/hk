@@ -2,13 +2,9 @@
 //!
 //! The kcmp syscall allows comparing kernel resources between two processes,
 //! returning whether they refer to the same kernel object. Used by container
-//! runtimes (Docker, CRIU) and process inspection tools.
-//!
-//! Returns:
-//! - 0 if resources are equal (same pointer)
-//! - 1 if first < second (pointer comparison)
-//! - 2 if first > second
-//! - Negative errno on error
+//! runtimes (Docker, CRIU) and process inspection tools. The result
+//! is 0 for the same object, else 1 or 2: an ordering of the two
+//! objects' obfuscated addresses.
 
 use alloc::sync::Arc;
 use core::cmp::Ordering;
@@ -67,12 +63,8 @@ fn kptr_obfuscate(ptr: u64, kcmp_type: i32) -> u64 {
     (ptr ^ xor_val).wrapping_mul(mult)
 }
 
-/// Compare two pointers, returning kcmp result
-///
-/// Returns:
-/// - 0 if equal
-/// - 1 if ptr1 < ptr2 (obfuscated)
-/// - 2 if ptr1 > ptr2 (obfuscated)
+/// kcmp's result for two object addresses: 0 if equal, else 1 if the
+/// first's obfuscated value is below the second's, 2 if above
 fn kcmp_ptr(ptr1: u64, ptr2: u64, kcmp_type: i32) -> i64 {
     let t1 = kptr_obfuscate(ptr1, kcmp_type);
     let t2 = kptr_obfuscate(ptr2, kcmp_type);

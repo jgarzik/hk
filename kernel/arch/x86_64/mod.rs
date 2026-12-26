@@ -1,12 +1,8 @@
-//! hk-arch-x86_64: x86-64 architecture support
-//!
-//! This crate provides x86-64 specific implementations including:
-//! - CPU initialization (GDT, TSS, IDT)
-//! - Paging (4-level page tables)
-//! - Syscall entry/exit (syscall/sysret)
-//! - Interrupt handling (PIC, PIT)
-//! - SMP support (ACPI, LAPIC, per-CPU data)
-//! - Platform drivers (PIC, PIT, Serial)
+//! x86-64 architecture support: CPU setup (GDT, TSS, IDT), paging,
+//! syscall and interrupt entry, interrupt controllers (LAPIC, I/O APIC,
+//! 8259 PIC), ACPI tables, SMP bring-up, per-CPU data, and the PC
+//! platform devices the kernel itself needs (PIT, RTC, 8250 serial,
+//! VGA text console)
 
 pub mod acpi;
 pub mod barrier;
@@ -159,14 +155,16 @@ impl crate::arch::UserRegs for PtRegs {
 
     fn forget_syscall(&mut self) {}
 
-    /// RIP back over the 2-byte `syscall`, the number back in RAX (Linux
-    /// regs->ax = regs->orig_ax; regs->ip -= 2). A RIP the 2 bytes do not
-    /// fit below (only a debugger could have put one there) is left alone
-    /// and the syscall fails with EINTR: the result stays a user address.
+    /// RAX as at entry: the syscall number (Linux syscall_rollback:
+    /// regs->ax = regs->orig_ax)
     fn syscall_rollback(&mut self) {
         self.rax = self.orig_rax;
     }
 
+    /// RIP back over the 2-byte `syscall`, the number back in RAX (Linux
+    /// regs->ax = regs->orig_ax; regs->ip -= 2). A RIP the 2 bytes do not
+    /// fit below (only a debugger could have put one there) is left alone
+    /// and the syscall fails with EINTR: the result stays a user address.
     fn restart_syscall(&mut self) {
         match self.rip.checked_sub(2) {
             Some(ip) if ip < paging::TASK_SIZE => {

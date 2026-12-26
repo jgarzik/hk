@@ -195,7 +195,8 @@ const USER_SS: u16 = 0x1b; // RPL=3, index=3
 /// pt_regs are redirected to it:
 /// - RIP = handler, RSP = frame, RDI = signo, RSI = &info, RDX = &uc
 ///
-/// Returns Ok(()) on success, Err(errno) on failure.
+/// EINVAL for an action without SA_RESTORER; EFAULT if the frame
+/// cannot be written.
 pub fn setup_rt_frame(
     sig: Signal,
     action: &SigAction,
@@ -221,14 +222,12 @@ pub fn setup_rt_frame(
         _ => return Err(KernelError::InvalidArgument), // not a (usable) handler
     };
 
-    // Get restorer (trampoline that calls rt_sigreturn)
-    // If SA_RESTORER is set, use the provided restorer address
-    // Otherwise we'd need to provide a default trampoline
+    // The handler returns to the restorer, which calls rt_sigreturn.
+    // x86-64 has no default one (Linux x64_setup_rt_frame: "x86-64
+    // should always use SA_RESTORER"); libc always passes it.
     let restorer = if action.flags & sa_flags::SA_RESTORER != 0 {
         action.restorer
     } else {
-        // No restorer provided - signal delivery will fail
-        // In a real kernel we'd provide a VDSO trampoline
         return Err(KernelError::InvalidArgument);
     };
 

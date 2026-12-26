@@ -356,6 +356,16 @@ The CPU stops in a WFI loop with nothing printed; Linux panics with the
 registers and ESR (do_serror, __panic_unhandled). An SError is how real
 hardware reports a bad access to a device or a secure region.
 
+## arm64 cannot be entered at EL2
+
+**Location**: `arch/aarch64/boot.S`
+
+The boot code assumes it is entered at EL1 (QEMU `-kernel` without
+`virtualization=on`, a guest of KVM). Entered at EL2, as most firmware
+on real machines does, nothing sets up HCR_EL2 and drops to EL1 (Linux
+head.S init_kernel_el): the EL1 system registers the boot code writes
+are not those in effect, and the boot fails.
+
 ## arm64 PSCI is called by HVC only
 
 **Location**: `arch/aarch64/power.rs`
@@ -1380,13 +1390,6 @@ layout (file splits and moves), C6 redesign.
   /chosen/stdout-path, of_setup_earlycon). Take the base from the DT
   stdout node; the console is set up before the device tree is read, so
   this reorders early boot.
-- **arch: stale comments in arch, boot and printk** (C2). `main.rs` (a
-  relocation note, phase numbers, `boot_platform_smp`);
-  `arch/aarch64/mod.rs` (`early_init`, a nonexistent `kmain_aarch64`);
-  `timer::start` ("periodic" on a one-shot timer); the
-  `arch/x86_64/mod.rs` header; `PtRegs::syscall_rollback`,
-  `setup_rt_frame`; the `hw/pci/mod.rs` module doc; "no-op for now" arms
-  in `kmsg.rs`. Rewrite.
 - **io: dead poll-core surface** (C2). `PollTable.key` (`io/poll.rs`) is
   written by poll, select, aio and io_uring and read by a unit test only
   (Linux pollwake filters on it); `PollReg::register_owned` and

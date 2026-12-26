@@ -1171,17 +1171,13 @@ pub trait ContextOps: Sized {
     /// An all-zero context (a static task's initial frame)
     const ZERO_CONTEXT: Self::TaskContext;
 
-    /// Create a new kernel thread context
-    ///
-    /// # Arguments
-    /// * `entry` - Entry point function address
-    /// * `stack_top` - Top of the kernel stack (highest address)
+    /// A new kernel thread's context: its first switch-in starts `entry`
+    /// on the kernel stack whose top (highest address) is `stack_top`
     fn new_kernel_thread_context(entry: usize, stack_top: u64) -> Self::TaskContext;
 
-    /// Create a clone/fork child context
-    ///
-    /// # Arguments
-    /// * `kstack_with_trapframe` - Stack pointer where TrapFrame is located
+    /// A clone/fork child's context: its first switch-in returns to user
+    /// mode through the user-register frame saved on its kernel stack at
+    /// `kstack_with_trapframe`
     fn new_clone_child_context(kstack_with_trapframe: u64) -> Self::TaskContext;
 
     /// Switch from current task to a new task, saving current context
@@ -1222,15 +1218,11 @@ pub trait ContextOps: Sized {
 ///
 /// This trait abstracts the mechanism for jumping to user mode.
 pub trait UserModeOps {
-    /// Jump to user mode
-    ///
-    /// # Arguments
-    /// * `entry` - User entry point address
-    /// * `user_stack` - User stack pointer
-    /// * `kernel_stack` - Kernel stack top for syscalls/interrupts
-    /// * `syscall_nr` - The frame's syscall number: the exec syscall's
-    ///   own, which Linux start_thread keeps (orig_ax, syscallno) for
-    ///   its exit stop and tracepoint; u64::MAX for none
+    /// Jump to user mode at `entry` on `user_stack`; `kernel_stack` is the
+    /// kernel stack top for the task's syscalls and interrupts.
+    /// `syscall_nr` is the frame's syscall number: the exec syscall's own,
+    /// which Linux start_thread keeps (orig_ax, syscallno) for its exit
+    /// stop and tracepoint; u64::MAX for none.
     ///
     /// # Safety
     /// The task's address space must be loaded (`mm::pgtable::tlb::switch_mm`)
@@ -1510,27 +1502,20 @@ pub trait LocalTimerOps {
     /// Interrupt vector number for the local timer
     const TIMER_VECTOR: u8;
 
-    /// Initialize the local interrupt controller
+    /// Initialize the local interrupt controller, whose registers are
+    /// mapped at `base_virt`
     ///
     /// # Safety
     /// The base_virt address must be a valid mapped address for the
     /// interrupt controller registers.
-    ///
-    /// # Arguments
-    /// * `base_virt` - Virtual address of the interrupt controller
     unsafe fn init_local_interrupt_controller(base_virt: u64);
 
     /// The calling CPU's hardware id
     fn current_hw_cpu_id() -> HwCpuId;
 
-    /// Calibrate and start the local timer
-    ///
-    /// # Arguments
-    /// * `vector` - Interrupt vector to use for timer interrupts
-    /// * `interval_ms` - Timer interval in milliseconds
-    ///
-    /// # Returns
-    /// The timer frequency in ticks per second
+    /// Calibrate the local timer and start it on interrupt `vector`, first
+    /// firing `interval_ms` from now. Returns the timer's ticks per
+    /// millisecond.
     fn calibrate_and_start_timer(vector: u8, interval_ms: u32) -> u32;
 }
 
@@ -1567,10 +1552,8 @@ pub trait TimekeeperOps {
 /// Provides interface for system power state transitions
 /// (shutdown, reboot, sleep).
 pub trait PowerOps {
-    /// Initialize power management with platform info
-    ///
-    /// # Arguments
-    /// * `info` - Power management info from ACPI/device tree
+    /// Initialize power management from the platform's ACPI or device
+    /// tree description
     fn power_init(info: &PowerInfo);
 
     /// Take the power management hardware from the firmware (Linux

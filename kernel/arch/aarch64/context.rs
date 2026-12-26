@@ -13,23 +13,18 @@ use super::percpu::write_tpidr_el0;
 
 // External assembly functions from switch_to.S
 unsafe extern "C" {
-    /// Switch from current task context to new task context
-    ///
-    /// Arguments:
-    ///   prev_ctx - Pointer to prev task's TaskContext (to save into)
-    ///   next_ctx - Pointer to next task's TaskContext (to restore from)
-    ///   new_kstack - new kernel stack top (unused on aarch64)
+    /// Switch from the current task's context, saved into `prev_ctx`,
+    /// to the one restored from `next_ctx`; `new_kstack` (the new
+    /// kernel stack top) is unused on aarch64
     fn __switch_to_asm(
         prev_ctx: *mut Aarch64TaskContext,
         next_ctx: *const Aarch64TaskContext,
         new_kstack: u64,
     );
 
-    /// Switch to a new task without saving current context
-    ///
-    /// Arguments:
-    ///   next_ctx - Pointer to next task's TaskContext (to restore from)
-    ///   new_kstack - new kernel stack top (unused on aarch64)
+    /// Switch to the task whose context is restored from `next_ctx`
+    /// without saving the current one; `new_kstack` is unused on
+    /// aarch64
     fn __switch_to_asm_first(next_ctx: *const Aarch64TaskContext, new_kstack: u64);
 }
 
@@ -80,11 +75,8 @@ pub struct Aarch64TaskContext {
 }
 
 impl Aarch64TaskContext {
-    /// Create a new context for a kernel thread
-    ///
-    /// # Arguments
-    /// * `entry` - Entry point function address
-    /// * `stack_top` - Top of the kernel stack (highest address)
+    /// Create a new context for a kernel thread that starts at `entry` on
+    /// the kernel stack whose top (highest address) is `stack_top`
     ///
     /// When context_switch restores this context, it will "return" to
     /// kernel_thread_start, which will then call the actual entry function.
@@ -97,10 +89,8 @@ impl Aarch64TaskContext {
         }
     }
 
-    /// Create a new context for a clone/fork child
-    ///
-    /// # Arguments
-    /// * `kstack_with_trapframe` - Kernel stack pointer where TrapFrame is stored
+    /// Create a new context for a clone/fork child, whose TrapFrame is
+    /// stored at kernel stack pointer `kstack_with_trapframe`
     ///
     /// When context_switch restores this context, it will jump to clone_child_entry
     /// which will restore the TrapFrame and ERET to user mode.

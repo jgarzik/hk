@@ -204,10 +204,7 @@ impl SerialTty {
         unsafe { self.outb(regs::IER, v) };
     }
 
-    /// Initialize the UART hardware
-    ///
-    /// # Arguments
-    /// * `baud_rate` - Desired baud rate (e.g., 115200)
+    /// Initialize the UART hardware for `baud_rate` (such as 115200)
     pub fn init_hardware(&self, baud_rate: u32) {
         // Calculate divisor: 115200 base clock / baud_rate
         let divisor = 115200 / baud_rate;

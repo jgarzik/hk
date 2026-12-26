@@ -312,14 +312,9 @@ pub fn init() {
     }
 }
 
-/// Fill buffer with random bytes
-///
-/// # Arguments
-/// * `buf` - Buffer to fill with random bytes
-/// * `flags` - getrandom flags (GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE)
-///
-/// # Returns
-/// The number of bytes written; EINVAL for bad flags
+/// Fill `buf` with random bytes for getrandom's `flags` (GRND_NONBLOCK,
+/// GRND_RANDOM, GRND_INSECURE; EINVAL for others or for GRND_INSECURE
+/// with GRND_RANDOM). Returns the buffer's length.
 pub fn get_random_bytes(buf: &mut [u8], flags: u32) -> KernelResult<usize> {
     if flags & !GRND_VALID_FLAGS != 0 {
         return Err(KernelError::InvalidArgument);
@@ -341,21 +336,10 @@ pub fn get_random_u32() -> u32 {
     u32::from_ne_bytes(buf)
 }
 
-/// sys_getrandom - get random bytes
-///
-/// Fills a buffer with random bytes from the kernel CRNG.
-///
-/// # Arguments
-/// * `buf` - User pointer to buffer to fill
-/// * `buflen` - Number of bytes to generate
-/// * `flags` - GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE
-///
-/// # Returns
-/// Number of bytes written on success, negative errno on error.
-///
-/// # Errors
-/// * EFAULT - Invalid buffer pointer
-/// * EINVAL - Invalid flags
+/// sys_getrandom - fill `buflen` bytes at `buf` from the kernel CRNG
+/// (at most MAX_RW_COUNT a call). Returns the bytes written: EFAULT
+/// only if none could be; EINVAL for bad flags, an empty buffer
+/// included.
 pub fn sys_getrandom(
     buf: crate::uaccess::UserPtr<u8>,
     buflen: usize,

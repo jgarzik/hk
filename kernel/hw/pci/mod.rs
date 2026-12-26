@@ -1,9 +1,10 @@
-//! PCI Host Controller Driver
+//! PCI core: configuration space access, bus scan, BARs
 //!
-//! Provides PCI configuration space access via I/O ports CF8/CFC
-//! and bus enumeration for device discovery.
-//!
-//! Functions are registered on the device core (`driver.rs`).
+//! Configuration space is reached through the `PciConfigAccess` the
+//! architecture installs (`init_config`): x86 port I/O (CF8/CFC,
+//! `arch/x86_64/pci_conf.rs`) or ECAM (`EcamConfigAccess`). `pci_scan`
+//! enumerates the bus; each function found is a `PciDevice`, registered
+//! on the device core (`driver.rs`).
 
 pub mod driver;
 #[cfg_attr(
@@ -336,7 +337,7 @@ fn config() -> &'static dyn PciConfigAccess {
         .expect("PCI config access not initialized - call init_config() or init_ecam() first")
 }
 
-// Legacy PCI Config Functions (now use trait)
+// Config space access through the installed `PciConfigAccess`
 
 /// Read 32-bit value from PCI configuration space
 pub fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
@@ -795,11 +796,8 @@ impl PciDevice {
     /// the registration frees the line (Linux free_irq; INTx stays
     /// enabled at the device, so the driver first stops the device
     /// interrupting: a shared level-triggered line left asserted with
-    /// no handler to ack it is disabled as nobody cared)
-    ///
-    /// # Returns
-    /// The registration; NoDevice without an INTx line, the IRQ table's
-    /// error otherwise
+    /// no handler to ack it is disabled as nobody cared). NoDevice
+    /// without an INTx line, the IRQ table's error otherwise.
     pub fn request_irq<T: IrqHandler + 'static>(
         &self,
         handler: Arc<T>,

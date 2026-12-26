@@ -269,7 +269,6 @@ impl LocalTimerOps for Aarch64Arch {
     fn calibrate_and_start_timer(_vector: u8, interval_ms: u32) -> u32 {
         // Initialize timer (reads and caches frequency)
         timer::init();
-        // Start the periodic timer
         timer::start(interval_ms);
         // Return ticks per ms (frequency / 1000)
         (timer::read_frequency() / 1000) as u32

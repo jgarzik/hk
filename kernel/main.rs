@@ -20,7 +20,6 @@
 
 extern crate alloc;
 
-// Core modules (formerly in core/ subdir)
 mod base;
 mod block;
 mod console;
@@ -161,7 +160,7 @@ pub(crate) fn kmain() -> ! {
     run_init()
 }
 
-/// Phase 1: firmware memory map, vmemmap, frame allocator, slab, DMA, ioremap,
+/// Boot memory: firmware memory map, vmemmap, frame allocator, slab, DMA, ioremap,
 /// and early framebuffer.
 fn boot_memory() {
     CurrentArch::memblock_init();
@@ -185,7 +184,7 @@ fn boot_memory() {
     unsafe { gfx::earlyfb::init() };
 }
 
-/// Phase 3: ACPI/DT platform discovery, per-CPU areas, local interrupt
+/// Platform and SMP: ACPI/DT platform discovery, per-CPU areas, local interrupt
 /// controller, SMP bring-up, local timer, timekeeper, and CRNG.
 fn boot_platform_smp() {
     let Some(platform) = CurrentArch::platform_info() else {
@@ -228,7 +227,7 @@ fn boot_platform_smp() {
     smp::set_active(crate::cpu::this_id());
 }
 
-/// Phase 4: create PID 1, start core kernel threads (RCU, timers, workqueue,
+/// Scheduler: create PID 1, start core kernel threads (RCU, timers, workqueue,
 /// softnet), enable interrupts, and enter `SystemState::Scheduling`.
 fn boot_scheduler() -> task::tasklist::TaskRef {
     let Some(mut user_pt) = ArchPageTable::new_user() else {
@@ -263,7 +262,7 @@ fn boot_scheduler() -> task::tasklist::TaskRef {
     init
 }
 
-/// Phase 5: VFS caches, mount tree, pseudo-filesystems, sysfs/module/chrdev
+/// VFS and drivers: VFS caches, mount tree, pseudo-filesystems, sysfs/module/chrdev
 /// core initcalls, bus probes, shrinkers/kswapd, and PID 1's root fs.
 fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     let pages = FRAME_ALLOCATOR.stats().total_bytes / 4096;
@@ -313,7 +312,7 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     }
 }
 
-/// Phase 6: unpack initramfs into rootfs and release the boot archive.
+/// Initramfs: unpack initramfs into rootfs and release the boot archive.
 fn boot_initramfs() {
     let initrd = CurrentArch::get_initramfs();
     let root_dentry = crate::ns::init_mnt_ns()

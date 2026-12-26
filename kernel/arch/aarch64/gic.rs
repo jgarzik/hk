@@ -559,8 +559,8 @@ fn set_type(intid: u32) {
 /// Configure and enable an SPI (INTID 32..1019)
 ///
 /// Sets its trigger type, priority 0x80 and Group 1 (init already did
-/// those two for all SPIs), routes it to CPU 0 (whose tick and threads
-/// handle device interrupts for now) and unmasks it at the distributor.
+/// those two for all SPIs), routes it to CPU 0 (every device interrupt
+/// is handled there) and unmasks it at the distributor.
 /// Safe to call again for an already enabled SPI. Process context.
 pub fn enable_spi(intid: u32) {
     if !(32..1020).contains(&intid) {
