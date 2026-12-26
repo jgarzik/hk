@@ -374,6 +374,16 @@ Sockets (`net/socket.rs`, `net/sock.rs`):
 
 Missing:
 
+- The per-CPU counter threshold is fixed too early
+  (`mm/alloc/vmstat.rs` `threshold`): a `spin::Once` computes it at the
+  first counter update, which is the first page allocation of the
+  boot, when one CPU is known and the frame allocator may not have all
+  its memory. It stays at the one-CPU value, so each CPU folds its
+  part into the global counters far more often than Linux's would
+  (calculate_normal_threshold uses num_online_cpus() and
+  refresh_zone_stat_thresholds recomputes it at init and at each CPU
+  or memory change). Recompute it when the CPUs are up and memory is
+  final. A cost only: the counters stay right.
 - No inode LRU (Linux inode_lru, prune_icache_sb): an inode put to
   zero while its superblock is active is evicted at once, so
   `iput_final` writes it back first (WB_SYNC_NONE) where Linux keeps
