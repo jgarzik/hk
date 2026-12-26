@@ -17,6 +17,9 @@
 //!   attachment still works after the unshare, where the id and key
 //!   name nothing; afterwards the parent finds it by key, unattached,
 //!   with its contents
+//! - IPC_FIRST_ID: the first segment, semaphore set and message queue
+//!   of an IPC namespace have id 0 and the next segment id 1 (Linux
+//!   ipc_init_ids: last_idx -1, ids allocated cyclically from 0)
 
 use crate::harness::T;
 use crate::helpers::read_file;
@@ -36,6 +39,33 @@ pub fn run_tests() {
     stat_times();
     info();
     creator_gone();
+    first_id();
+}
+
+fn first_id() {
+    use hk_syscall::{IPC_PRIVATE, sys_msgget, sys_semget};
+    let pid = sys_fork();
+    if pid == 0 {
+        if sys_unshare(CLONE_NEWIPC) != 0 {
+            sys_exit(100);
+        }
+        let shm = || sys_shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0o600);
+        let st = if shm() != 0 {
+            1
+        } else if shm() != 1 {
+            2
+        } else if sys_semget(IPC_PRIVATE, 1, IPC_CREAT | 0o600) != 0 {
+            3
+        } else if sys_msgget(IPC_PRIVATE, IPC_CREAT | 0o600) != 0 {
+            4
+        } else {
+            0
+        };
+        sys_exit(st);
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    crate::harness::report_exit(b"IPC_FIRST_ID", st, 0);
 }
 
 /// The child of [`creator_gone`]: its exit status, a bit per failure

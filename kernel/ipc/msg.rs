@@ -581,7 +581,7 @@ mod tests {
 
         // Force cyclic wrap so slot 0 gets seq == 1 (full_id == 65536 != 0),
         // exercising remove+recreate / non-zero sequence behavior.
-        ns.msg_ids().inner.write().last_idx = 32767;
+        ns.msg_ids().inner.write().last_idx = Some(32767);
         let q1 = make_queue(&ns, 0x1234, 0o600, &owner);
         let id1 = ns
             .msg_ids()
@@ -593,7 +593,7 @@ mod tests {
         // Remove and recreate at slot 0 again -> seq == 2, full_id == 131072.
         let removed = ns.msg_ids().remove(id1).expect("remove id1");
         removed.destroy();
-        ns.msg_ids().inner.write().last_idx = 32767;
+        ns.msg_ids().inner.write().last_idx = Some(32767);
         let q2 = make_queue(&ns, 0x5678, 0o600, &owner);
         let full_id = ns
             .msg_ids()

@@ -188,8 +188,9 @@ pub struct IpcIdsInner<T> {
     pub in_use: u32,
     /// Global sequence number
     pub seq: u32,
-    /// Last allocated index (for cyclic allocation)
-    pub last_idx: u32,
+    /// Last allocated index (for cyclic allocation); none before the
+    /// first (Linux ipc_init_ids: last_idx -1)
+    pub last_idx: Option<u32>,
     /// Index -> object (Linux ipcs_idr): nodes reserved before the lock
     pub entries: RbTree<u32, Arc<T>>,
     /// Key -> index, for non-private keys (Linux key_ht)
@@ -201,7 +202,7 @@ impl<T> IpcIdsInner<T> {
         Self {
             in_use: 0,
             seq: 0,
-            last_idx: 0,
+            last_idx: None,
             entries: RbTree::new(),
             key_map: RbTree::new(),
         }
@@ -273,22 +274,23 @@ impl<T: IpcObject> IpcIds<T> {
             return Err(KernelError::NoSpace);
         }
 
-        // Find free index (cyclic allocation)
-        let start_idx = inner.last_idx;
+        // The first free index after the last one given, from 0 at
+        // first and past the end (Linux idr_alloc_cyclic)
+        let start = inner.last_idx.map_or(0, |last| last + 1);
         let idx = inner
-            .free_idx(start_idx + 1, IPCMNI)
-            .or_else(|| inner.free_idx(0, start_idx + 1))
+            .free_idx(start, IPCMNI)
+            .or_else(|| inner.free_idx(0, start))
             .ok_or(KernelError::NoSpace)?;
 
         // Update sequence number whenever cyclic allocation wraps
-        if idx <= inner.last_idx {
+        if inner.last_idx.is_some_and(|last| idx <= last) {
             inner.seq = inner.seq.wrapping_add(1);
             if inner.seq >= IPCMNI_SEQ_MAX {
                 inner.seq = 0;
             }
         }
 
-        inner.last_idx = idx;
+        inner.last_idx = Some(idx);
 
         // Calculate composite ID
         let id = ((inner.seq << IPCMNI_SEQ_SHIFT) | idx) as i32;
@@ -709,9 +711,11 @@ mod tests {
         let b = DummyObj::new(IPC_PRIVATE, 0o640, &owner);
         let id_b = ids.alloc_id(b, 16).expect("alloc b");
 
+        // The first two ids are indexes 0 and 1 (Linux last_idx -1)
+        assert_eq!((id_a, id_b), (0, 1));
         assert_eq!(ids.in_use(), 2);
-        assert_eq!(ids.max_idx(), 2);
-        assert_eq!(ids.max_id(), 2);
+        assert_eq!(ids.max_idx(), 1);
+        assert_eq!(ids.max_id(), 1);
         assert!(ids.find_by_id(id_a).is_some());
         assert!(ids.find_by_id(id_b).is_some());
         assert!(ids.find_by_key(0x1111).is_some());
@@ -729,7 +733,7 @@ mod tests {
         // Remove highest entry shrinks max_id.
         let removed_b = ids.remove(id_b).expect("remove b");
         assert!(removed_b.perm().is_deleted());
-        assert_eq!(ids.max_id(), 1);
+        assert_eq!(ids.max_id(), 0);
         assert!(ids.find_by_id(id_b).is_none());
 
         // Remove last remaining entry returns max_idx = -1, max_id = 0.
@@ -745,7 +749,7 @@ mod tests {
         let owner = Cred::new(Uid::new(1000), Gid::new(1000));
 
         // Advance near end of index space so the next allocation wraps to slot 0.
-        ids.inner.write().last_idx = IPCMNI - 1;
+        ids.inner.write().last_idx = Some(IPCMNI - 1);
         let obj0 = DummyObj::new(IPC_PRIVATE, 0o600, &owner);
         let id0 = ids.alloc_id(obj0, 16).expect("alloc wrapped slot 0");
         assert_eq!((id0 as u32) & (IPCMNI - 1), 0);
@@ -760,7 +764,7 @@ mod tests {
 
         // Removing slot 0 and wrapping again increments seq again (ABA prevention).
         ids.remove(id0).expect("remove id0");
-        ids.inner.write().last_idx = IPCMNI - 1;
+        ids.inner.write().last_idx = Some(IPCMNI - 1);
         let obj0_b = DummyObj::new(IPC_PRIVATE, 0o600, &owner);
         let id0_b = ids.alloc_id(obj0_b, 16).expect("realloc wrapped slot 0");
         assert_eq!((id0_b as u32) & (IPCMNI - 1), 0);
@@ -772,7 +776,7 @@ mod tests {
         ids.remove(id0_b).expect("remove id0_b");
         {
             let mut inner = ids.inner.write();
-            inner.last_idx = IPCMNI - 1;
+            inner.last_idx = Some(IPCMNI - 1);
             inner.seq = IPCMNI_SEQ_MAX - 1;
         }
         let obj_wrap = DummyObj::new(IPC_PRIVATE, 0o600, &owner);
@@ -845,7 +849,7 @@ mod tests {
         let ipc_owner = cred_with_cap(2000, 2000, CAP_IPC_OWNER);
 
         // Place object at slot 0 with non-zero sequence so full_id != 0.
-        ids.inner.write().last_idx = IPCMNI - 1;
+        ids.inner.write().last_idx = Some(IPCMNI - 1);
         let obj = DummyObj::new(IPC_PRIVATE, 0o640, &owner);
         let full_id = ids.alloc_id(obj, 16).expect("alloc");
         assert_ne!(full_id, 0);

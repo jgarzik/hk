@@ -1746,12 +1746,6 @@ layout (file splits and moves), C6 redesign.
   resolve or link (Linux returns the error). `Key::chown`
   (`keys/key.rs`) leaves the quota charged to the old owner
   (`quota_uid`; Linux keyctl_chown_key moves it). Follow Linux in each.
-- **ipc: the first SysV IPC id is index 1** (C1). `IpcIdsInner::new`
-  (`ipc/util.rs`) starts `last_idx` at 0 and `IpcIds::alloc_id` searches
-  from `last_idx + 1`, so index 0 is used only after a wrap. Linux
-  ipc_init_ids starts last_idx at -1: the first shmget, semget or msgget
-  returns id 0. Represent "none given yet"; keep the seq-on-wrap rule;
-  fix the unit test.
 - **module: loader helpers dereference raw pointers from safe fns**
   (C1). `set_err` (`module/mod.rs`) is a safe fn that writes through its
   `*mut i32`; `KernelSymbol` (`abi/module.rs`) has pub raw fields and a
