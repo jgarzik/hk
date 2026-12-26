@@ -80,23 +80,8 @@ pub const PTRACE_INTERRUPT: i64 = 0x4207;
 pub const PTRACE_LISTEN: i64 = 0x4208;
 /// Peek at siginfo
 pub const PTRACE_PEEKSIGINFO: i64 = 0x4209;
-/// Get seccomp filter metadata
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const PTRACE_SECCOMP_GET_FILTER: i64 = 0x420c;
-/// Get seccomp filter metadata
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const PTRACE_SECCOMP_GET_METADATA: i64 = 0x420d;
 /// Get syscall info
 pub const PTRACE_GET_SYSCALL_INFO: i64 = 0x420e;
-/// Get RSeq configuration
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const PTRACE_GET_RSEQ_CONFIGURATION: i64 = 0x420f;
-/// Set/clear syscall user dispatch config
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG: i64 = 0x4210;
-/// Get syscall user dispatch config
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const PTRACE_GET_SYSCALL_USER_DISPATCH_CONFIG: i64 = 0x4211;
 
 // =============================================================================
 // Ptrace flags (stored in task->ptrace)

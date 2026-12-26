@@ -122,107 +122,12 @@ pub const FAN_MARK_EVICTABLE: u32 = 0x00000200;
 /// Ignore mark (newer form)
 pub const FAN_MARK_IGNORE: u32 = 0x00000400;
 
-/// Mark inode (default, no flag set)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_MARK_INODE: u32 = 0x00000000;
-
 // =============================================================================
 // Fanotify Event Masks (Linux ABI)
 // =============================================================================
 
-/// File was accessed
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_ACCESS: u64 = 0x00000001;
-/// File was modified
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_MODIFY: u64 = 0x00000002;
-/// Metadata changed
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_ATTRIB: u64 = 0x00000004;
-/// Writable file closed
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_CLOSE_WRITE: u64 = 0x00000008;
-/// Unwritable file closed
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_CLOSE_NOWRITE: u64 = 0x00000010;
-/// File was opened
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_OPEN: u64 = 0x00000020;
-/// File was moved from X
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_MOVED_FROM: u64 = 0x00000040;
-/// File was moved to Y
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_MOVED_TO: u64 = 0x00000080;
-/// File was created in watched directory
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_CREATE: u64 = 0x00000100;
-/// File was deleted from watched directory
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_DELETE: u64 = 0x00000200;
-/// Watched file/directory was deleted
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_DELETE_SELF: u64 = 0x00000400;
-/// Watched file/directory was moved
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_MOVE_SELF: u64 = 0x00000800;
-/// File was opened for execution
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_OPEN_EXEC: u64 = 0x00001000;
-
 /// Event queue overflowed
 pub const FAN_Q_OVERFLOW: u64 = 0x00004000;
-/// Filesystem error
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_FS_ERROR: u64 = 0x00008000;
-
-/// File open permission event
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_OPEN_PERM: u64 = 0x00010000;
-/// File access permission event
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_ACCESS_PERM: u64 = 0x00020000;
-/// File open execute permission event
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_OPEN_EXEC_PERM: u64 = 0x00040000;
-
-/// Helper: close (write + nowrite)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_CLOSE: u64 = FAN_CLOSE_WRITE | FAN_CLOSE_NOWRITE;
-/// Helper: move (from + to)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_MOVE: u64 = FAN_MOVED_FROM | FAN_MOVED_TO;
-
-/// Event occurred on directory
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_ONDIR: u64 = 0x40000000;
-/// Interested in events on children (only for directories)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_EVENT_ON_CHILD: u64 = 0x08000000;
-
-/// Rename event (requires FAN_REPORT_NAME)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_RENAME: u64 = 0x10000000;
-
-/// All notification events (no permission events)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_ALL_EVENTS: u64 = FAN_ACCESS
-    | FAN_MODIFY
-    | FAN_ATTRIB
-    | FAN_CLOSE_WRITE
-    | FAN_CLOSE_NOWRITE
-    | FAN_OPEN
-    | FAN_MOVED_FROM
-    | FAN_MOVED_TO
-    | FAN_CREATE
-    | FAN_DELETE
-    | FAN_DELETE_SELF
-    | FAN_MOVE_SELF
-    | FAN_OPEN_EXEC;
-
-/// Permission events
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FAN_ALL_PERM_EVENTS: u64 = FAN_OPEN_PERM | FAN_ACCESS_PERM | FAN_OPEN_EXEC_PERM;
 
 // =============================================================================
 // Fanotify Event Metadata (Linux ABI)

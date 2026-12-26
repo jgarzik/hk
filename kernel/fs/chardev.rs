@@ -132,25 +132,13 @@ pub mod major {
     pub const MISC: DevMajor = 10;
     /// Input event devices (/dev/input/event*, Linux INPUT_MAJOR)
     pub const INPUT: DevMajor = 13;
-    /// SCSI generic devices (/dev/sg*, Linux SCSI_GENERIC_MAJOR)
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SCSI_GENERIC: DevMajor = 21;
     /// Unix98 pty slave devices (/dev/pts/*)
     pub const UNIX98_PTY_SLAVE_MAJOR: DevMajor = 136;
-    /// USB serial ports (ttyUSB*)
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const TTYUSB: DevMajor = 188;
-    /// USB device nodes (/dev/bus/usb/BBB/DDD, Linux USB_DEVICE_MAJOR)
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const USB_DEVICE: DevMajor = 189;
     /// AMBA serial ports (ttyAMA*, the arm64 PL011)
     #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     pub const AMBA: DevMajor = 204;
     /// Real-Time Clocks (/dev/rtc*, Linux dynamic RTC major)
     pub const RTC: DevMajor = 254;
-    /// Block device placeholder (for future)
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const BLOCK: DevMajor = 0;
 }
 
 /// Character device trait (Linux file_operations of a cdev)

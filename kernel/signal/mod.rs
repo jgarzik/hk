@@ -159,18 +159,12 @@ pub mod sa_flags {
     pub const SA_NOCLDSTOP: u64 = 1;
     /// Don't create zombie on child death
     pub const SA_NOCLDWAIT: u64 = 2;
-    /// Call handler with siginfo_t
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SA_SIGINFO: u64 = 4;
     /// Use alternate signal stack
     pub const SA_ONSTACK: u64 = 0x08000000;
     /// Restart syscalls if possible
     pub const SA_RESTART: u64 = 0x10000000;
     /// Don't block signal during handler
     pub const SA_NODEFER: u64 = 0x40000000;
-    /// Reset handler to default after handling
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SA_RESETHAND: u64 = 0x80000000;
     /// Handler has restorer function
     pub const SA_RESTORER: u64 = 0x04000000;
 }
@@ -253,9 +247,6 @@ pub fn segv_code(addr: u64) -> i32 {
 pub const SIG_DFL: u64 = 0;
 /// Special handler value: ignore signal
 pub const SIG_IGN: u64 = 1;
-/// Special handler value: error
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const SIG_ERR: u64 = !0;
 
 /// Signal disposition
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

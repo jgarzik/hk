@@ -69,10 +69,6 @@ use crate::mm::cache::filemap::PAGE_SIZE;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::UcountsRef;
 
-/// Pipe buffer size (matches Linux PIPE_BUF for atomic writes)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const PIPE_BUF: usize = 4096;
-
 /// Buffer slots of a new pipe (Linux PIPE_DEF_BUFFERS)
 pub const PIPE_DEF_BUFFERS: usize = 16;
 
@@ -167,12 +163,6 @@ pub static PIPE_CTLS: &[crate::sysctl::Ctl] = &[
 
 /// Pipe buffer flags
 pub mod pipe_buf_flags {
-    /// Page is in LRU (can be reclaimed)
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const LRU: u32 = 0x01;
-    /// Page was atomically mapped
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const ATOMIC: u32 = 0x02;
     /// User donated this page (for vmsplice with SPLICE_F_GIFT)
     pub const GIFT: u32 = 0x04;
     /// Pages are a packet (for packet mode)

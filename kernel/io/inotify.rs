@@ -88,29 +88,16 @@ pub const IN_Q_OVERFLOW: u32 = 0x00004000;
 /// File was ignored (watch removed)
 pub const IN_IGNORED: u32 = 0x00008000;
 
-/// Helper: close events
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IN_CLOSE: u32 = IN_CLOSE_WRITE | IN_CLOSE_NOWRITE;
-/// Helper: move events
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IN_MOVE: u32 = IN_MOVED_FROM | IN_MOVED_TO;
-
 /// Only watch if path is directory
 pub const IN_ONLYDIR: u32 = 0x01000000;
 /// Don't follow symlink
 pub const IN_DONT_FOLLOW: u32 = 0x02000000;
-/// Exclude events on unlinked objects
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IN_EXCL_UNLINK: u32 = 0x04000000;
 /// Only create watches (error if exists)
 pub const IN_MASK_CREATE: u32 = 0x10000000;
 /// Add to mask of existing watch
 pub const IN_MASK_ADD: u32 = 0x20000000;
 /// Event occurred against directory
 pub const IN_ISDIR: u32 = 0x40000000;
-/// Only send event once
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IN_ONESHOT: u32 = 0x80000000;
 
 /// All events user can watch for
 pub const IN_ALL_EVENTS: u32 = IN_ACCESS

@@ -1608,11 +1608,6 @@ layout (file splits and moves), C6 redesign.
   `S_IF*` in `fs/`; `CLOCK_*`, wait flags, `FD_CLOEXEC` in `time/`,
   `task/`, `io/pipe.rs`. One typed definition each, in the owning
   subsystem's uapi file; delete the copies and the casts between them.
-- **tree-wide: unused uapi constants kept by lint expectations** (C2).
-  Each unused Linux uapi constant carries `#[expect(dead_code, reason =
-  "Linux uapi constant")]` (worst: `tty/termios.rs`, `io/fanotify.rs`,
-  `gfx/ioctl.rs`, `keys/`). Delete every constant nothing references,
-  with its expectation.
 - **tree-wide: duplicate CPU-count and in-interrupt primitives** (C3).
   `cpu::nr_cpu_ids` (CPUs up) and `cpu::nr_possible` (CPUs with an area)
   both claim Linux nr_cpu_ids; the arch percpu files alias `NR_CPUS` as

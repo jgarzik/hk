@@ -82,27 +82,11 @@ pub mod ad {
     pub const PROTOCOL: u32 = 0;
     pub const PKTTYPE: u32 = 4;
     pub const IFINDEX: u32 = 8;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const NLATTR: u32 = 12;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const NLATTR_NEST: u32 = 16;
     pub const MARK: u32 = 20;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const QUEUE: u32 = 24;
     pub const HATYPE: u32 = 28;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const RXHASH: u32 = 32;
     pub const CPU: u32 = 36;
     pub const ALU_XOR_X: u32 = 40;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const VLAN_TAG: u32 = 44;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const VLAN_TAG_PRESENT: u32 = 48;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const PAY_OFFSET: u32 = 52;
     pub const RANDOM: u32 = 56;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const VLAN_TPID: u32 = 60;
 }
 
 /// One classic instruction (struct sock_filter)

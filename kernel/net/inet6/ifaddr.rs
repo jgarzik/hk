@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::R
 use crate::net::NetNamespace;
 use crate::net::core::neigh::NeighParms;
 use crate::net::device::{NetDevice, flags as dev_flags};
-use crate::net::inet::ifaddr::{IFA_F_DEPRECATED, IFA_F_PERMANENT, IFA_F_SECONDARY};
+use crate::net::inet::ifaddr::{IFA_F_DEPRECATED, IFA_F_PERMANENT};
 use crate::net::inet6::devconf::{DevConf6, addr_gen, ci};
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr, addr_type};
 use crate::net::rtnl::{self, RtnlGuard};
@@ -30,21 +30,10 @@ use crate::util::error::KernelError;
 use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList};
 
-/// Additional IPv6 `IFA_F_*` flags (Linux `include/uapi/linux/if_addr.h`).
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_TEMPORARY: u32 = IFA_F_SECONDARY;
 pub const IFA_F_NODAD: u32 = 0x02;
 pub const IFA_F_OPTIMISTIC: u32 = 0x04;
 pub const IFA_F_DADFAILED: u32 = 0x08;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_HOMEADDRESS: u32 = 0x10;
 pub const IFA_F_TENTATIVE: u32 = 0x40;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_MANAGETEMPADDR: u32 = 0x100;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_MCAUTOJOIN: u32 = 0x400;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_STABLE_PRIVACY: u32 = 0x800;
 
 /// Address originating protocol (`IFAPROT_*`, Linux `include/uapi/linux/if_addr.h`).
 pub const IFAPROT_UNSPEC: u8 = 0;

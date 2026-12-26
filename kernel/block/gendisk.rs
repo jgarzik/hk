@@ -25,18 +25,6 @@ use crate::util::kalloc::try_arc;
 use super::bdev::{BdevOpen, BlockDevice, Medium};
 use super::queue::RequestQueue;
 
-/// Fixed block major numbers (Linux include/uapi/linux/major.h)
-pub mod major {
-    use super::DevMajor;
-
-    /// RAM disks
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const RAMDISK: DevMajor = 1;
-    /// SCSI disks sda..sdp (16 minors each)
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SCSI_DISK: DevMajor = 8;
-}
-
 // ============================================================================
 // Major numbers (Linux register_blkdev)
 // ============================================================================

@@ -55,9 +55,6 @@ pub const SHM_RDONLY: i32 = 0o10000;
 pub const SHM_RND: i32 = 0o20000;
 /// Take over region on attach
 pub const SHM_REMAP: i32 = 0o40000;
-/// Execution access
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const SHM_EXEC: i32 = 0o100000;
 
 /// Lock segment in memory
 pub const SHM_LOCK: i32 = 11;

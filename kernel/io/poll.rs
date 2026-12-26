@@ -64,16 +64,6 @@ pub const POLLMSG: u16 = 0x0400;
 /// Linux extension: peer closed connection
 pub const POLLRDHUP: u16 = 0x2000;
 
-/// Default readable events mask
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const POLL_IN_EVENTS: u16 = POLLIN | POLLRDNORM;
-/// Default writable events mask
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const POLL_OUT_EVENTS: u16 = POLLOUT | POLLWRNORM;
-/// Error events (always checked)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const POLL_ERR_EVENTS: u16 = POLLERR | POLLHUP;
-
 // =============================================================================
 // User-Space Structures (Linux ABI)
 // =============================================================================

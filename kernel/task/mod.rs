@@ -365,9 +365,6 @@ pub mod dumpable {
     pub const SUID_DUMP_DISABLE: u8 = 0;
     /// Dumpable by user (default)
     pub const SUID_DUMP_USER: u8 = 1;
-    /// Dumpable by root only
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SUID_DUMP_ROOT: u8 = 2;
 }
 
 /// Default timer slack in nanoseconds (Linux TASK_TIMER_SLACK: 50 us)

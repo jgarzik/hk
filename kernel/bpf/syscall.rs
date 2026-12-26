@@ -112,21 +112,6 @@ pub const BPF_MAP_DELETE_ELEM: i32 = 3;
 pub const BPF_MAP_GET_NEXT_KEY: i32 = 4;
 /// Load a BPF program
 pub const BPF_PROG_LOAD: i32 = 5;
-/// Pin an object to the filesystem
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BPF_OBJ_PIN: i32 = 6;
-/// Get a pinned object
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BPF_OBJ_GET: i32 = 7;
-/// Attach a program
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BPF_PROG_ATTACH: i32 = 8;
-/// Detach a program
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BPF_PROG_DETACH: i32 = 9;
-/// Test run a program
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BPF_PROG_TEST_RUN: i32 = 10;
 /// Copy `n` instructions from user `ptr`, fallibly (ENOMEM past the
 /// heap's cap)
 fn copy_insns(ptr: u64, n: usize) -> Result<Vec<BpfInsn>, KernelError> {
@@ -142,34 +127,13 @@ fn copy_insns(ptr: u64, n: usize) -> Result<Vec<BpfInsn>, KernelError> {
 
 /// Get object info by fd
 pub const BPF_OBJ_GET_INFO_BY_FD: i32 = 15;
-/// Freeze a map (make read-only)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BPF_MAP_FREEZE: i32 = 22;
 
 // =============================================================================
 // BPF Program Types (Linux ABI)
 // =============================================================================
 
-/// Unspecified program type
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BPF_PROG_TYPE_UNSPEC: u32 = 0;
 /// Socket filter
 pub const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
-/// kprobe
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BPF_PROG_TYPE_KPROBE: u32 = 2;
-/// Traffic classifier
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
-/// Traffic action
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BPF_PROG_TYPE_SCHED_ACT: u32 = 4;
-/// Tracepoint
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BPF_PROG_TYPE_TRACEPOINT: u32 = 5;
-/// XDP
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BPF_PROG_TYPE_XDP: u32 = 6;
 
 // =============================================================================
 // BPF Attribute Structures (Linux ABI)

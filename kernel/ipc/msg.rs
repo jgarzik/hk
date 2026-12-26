@@ -40,9 +40,6 @@ fn current_time_secs() -> i64 {
 pub const MSG_NOERROR: i32 = 0o10000;
 /// Receive any message except specified type
 pub const MSG_EXCEPT: i32 = 0o20000;
-/// Copy message without removing
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MSG_COPY: i32 = 0o40000;
 
 /// msgctl commands
 pub const MSG_STAT: i32 = 11;

@@ -155,9 +155,6 @@ pub const RAMFS_MAGIC: u64 = 0x858458f6;
 pub const TMPFS_MAGIC: u64 = 0x01021994;
 /// Procfs filesystem magic number
 pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
-/// FAT/VFAT filesystem magic number
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
 
 // ============================================================================
 // Linux ABI statfs Structure
@@ -345,9 +342,6 @@ pub type FsSupers = LockedBy<WeakList<SInstanceA>, SbLists>;
 
 /// Filesystem type flags
 pub mod fs_flags {
-    /// Filesystem is in-memory (no backing device needed)
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const FS_IN_MEMORY: u32 = 0;
     /// Filesystem is pseudo (procfs, sysfs, etc.)
     pub const FS_PSEUDO: u32 = 1;
     /// Filesystem requires a backing block device

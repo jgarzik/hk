@@ -54,8 +54,6 @@ const AUTOFS_PROTO_SUBVERSION: u32 = 5;
 const AUTOFS_DEV_IOCTL_VERSION_MAJOR: u32 = 1;
 const AUTOFS_DEV_IOCTL_VERSION_MINOR: u32 = 1;
 
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const AUTOFS_TYPE_ANY: u32 = 0;
 pub const AUTOFS_TYPE_INDIRECT: u32 = 1;
 pub const AUTOFS_TYPE_DIRECT: u32 = 2;
 pub const AUTOFS_TYPE_OFFSET: u32 = 4;

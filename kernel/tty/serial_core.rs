@@ -89,10 +89,6 @@ crate::pod!(SerialStruct {
     iomap_base,
 });
 
-/// closing_wait: wait for output as long as it takes, or not at all
-/// (Linux uapi/linux/serial.h)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const ASYNC_CLOSING_WAIT_INF: u16 = 0;
 pub const ASYNC_CLOSING_WAIT_NONE: u16 = 65535;
 
 /// Port types (Linux uapi/linux/serial.h, serial_core.h)

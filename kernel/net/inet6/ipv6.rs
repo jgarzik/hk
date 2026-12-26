@@ -22,27 +22,17 @@ use crate::util::error::KernelError;
 pub const IPV6_HLEN: usize = 40;
 pub const IPV6_MIN_MTU: u32 = 1280;
 pub const IPV6_DEFAULT_HOPLIMIT: u8 = 64;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IPV6_DEFAULT_MCASTHOPS: u8 = 1;
 
 /// IPv6 Next Header protocol numbers (Linux `include/net/ipv6.h`).
 pub const NEXTHDR_HOP: u8 = 0;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const NEXTHDR_IPV4: u8 = 4;
 pub const NEXTHDR_TCP: u8 = 6;
 pub const NEXTHDR_UDP: u8 = 17;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const NEXTHDR_IPV6: u8 = 41;
 pub const NEXTHDR_ROUTING: u8 = 43;
 pub const NEXTHDR_FRAGMENT: u8 = 44;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const NEXTHDR_ESP: u8 = 50;
 pub const NEXTHDR_AUTH: u8 = 51;
 pub const NEXTHDR_ICMP: u8 = 58;
 pub const NEXTHDR_NONE: u8 = 59;
 pub const NEXTHDR_DEST: u8 = 60;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const NEXTHDR_MAX: u8 = 255;
 
 /// Skip the extension headers of the packet `pkt`, where a header of
 /// type `nexthdr` starts at `start`: where its transport header starts
@@ -87,8 +77,6 @@ pub mod addr_type {
     pub const LINKLOCAL: u32 = 0x0020;
     pub const SITELOCAL: u32 = 0x0040;
     pub const COMPATV4: u32 = 0x0080;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SCOPE_MASK: u32 = 0x00f0;
     pub const MAPPED: u32 = 0x1000;
 }
 
@@ -97,8 +85,6 @@ pub mod scope {
     pub const NODELOCAL: u8 = 0x01;
     pub const LINKLOCAL: u8 = 0x02;
     pub const SITELOCAL: u8 = 0x05;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const ORGLOCAL: u8 = 0x08;
     pub const GLOBAL: u8 = 0x0e;
 }
 

@@ -69,21 +69,7 @@ pub const EPOLL_CTL_MOD: i32 = 3;
 
 /// epoll event masks (input)
 pub const EPOLLIN: u32 = 0x001;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLPRI: u32 = 0x002;
 pub const EPOLLOUT: u32 = 0x004;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLRDNORM: u32 = 0x040;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLRDBAND: u32 = 0x080;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLWRNORM: u32 = 0x100;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLWRBAND: u32 = 0x200;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLMSG: u32 = 0x400;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLRDHUP: u32 = 0x2000;
 
 /// epoll event masks (output only)
 pub const EPOLLERR: u32 = 0x008;

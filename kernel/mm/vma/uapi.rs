@@ -8,11 +8,11 @@
 
 // ============================================================================
 // Protection flags (Linux PROT_*)
+/// No access (`PROT_NONE`)
+#[cfg(test)]
+pub const PROT_NONE: u32 = 0;
 // ============================================================================
 
-/// No access (`PROT_NONE`)
-#[cfg_attr(not(test), expect(dead_code, reason = "Linux uapi constant"))]
-pub const PROT_NONE: u32 = 0;
 /// Pages may be read
 pub const PROT_READ: u32 = 1;
 /// Pages may be written
@@ -55,7 +55,7 @@ pub const MAP_STACK: u32 = 0x20000;
 /// Huge TLB pages (accepted/ignored on non-hugetlb paths)
 pub const MAP_HUGETLB: u32 = 0x40000;
 /// Synchronous page faults for DAX mappings (`EOPNOTSUPP` with `MAP_SHARED_VALIDATE`)
-#[cfg_attr(not(test), expect(dead_code, reason = "Linux uapi constant"))]
+#[cfg(test)]
 pub const MAP_SYNC: u32 = 0x80000;
 /// Like `MAP_FIXED` but fails with `EEXIST` instead of unmapping
 pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
@@ -75,10 +75,6 @@ pub const LEGACY_MAP_MASK: u32 = MAP_SHARED_VALIDATE
     | MAP_STACK
     | MAP_HUGETLB
     | MAP_FIXED_NOREPLACE;
-
-/// Return value for failed `mmap`
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MAP_FAILED: i64 = -1;
 
 // ============================================================================
 // msync flags (Linux MS_*)

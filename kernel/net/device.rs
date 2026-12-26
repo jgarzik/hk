@@ -23,9 +23,6 @@ pub mod flags {
     pub const IFF_BROADCAST: u32 = 1 << 1;
     /// Loopback interface
     pub const IFF_LOOPBACK: u32 = 1 << 3;
-    /// Point-to-point link
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const IFF_POINTOPOINT: u32 = 1 << 4;
     /// Resources allocated
     pub const IFF_RUNNING: u32 = 1 << 6;
     /// No ARP protocol
@@ -52,8 +49,6 @@ pub mod flags {
 /// RFC 2863 operational states (Linux IF_OPER_*)
 pub mod operstate {
     pub const IF_OPER_UNKNOWN: u8 = 0;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const IF_OPER_NOTPRESENT: u8 = 1;
     pub const IF_OPER_DOWN: u8 = 2;
     pub const IF_OPER_LOWERLAYERDOWN: u8 = 3;
     pub const IF_OPER_TESTING: u8 = 4;

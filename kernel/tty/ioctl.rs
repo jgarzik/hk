@@ -65,9 +65,6 @@ pub const TIOCGPGRP: u32 = 0x540F;
 pub const TIOCSPGRP: u32 = 0x5410;
 /// Get output queue size
 pub const TIOCOUTQ: u32 = 0x5411;
-/// Simulate terminal input
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const TIOCSTI: u32 = 0x5412;
 /// Get window size
 pub const TIOCGWINSZ: u32 = 0x5413;
 /// Set window size
@@ -86,9 +83,6 @@ pub const TIOCGSOFTCAR: u32 = 0x5419;
 pub const TIOCSSOFTCAR: u32 = 0x541A;
 /// Get number of bytes in input queue
 pub const FIONREAD: u32 = crate::fs::ioctl::FIONREAD.raw();
-/// Alias for FIONREAD
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const TIOCINQ: u32 = FIONREAD;
 /// Get serial port settings (struct serial_struct)
 pub const TIOCGSERIAL: u32 = 0x541E;
 /// Set serial port settings
@@ -103,9 +97,6 @@ pub const TIOCGETD: u32 = 0x5424;
 pub const TCSBRKP: u32 = 0x5425;
 /// Get session ID
 pub const TIOCGSID: u32 = 0x5429;
-/// Set/clear non-blocking I/O
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const FIONBIO: u32 = crate::fs::ioctl::FIONBIO.raw();
 /// Send break
 pub const TIOCSBRK: u32 = 0x5427;
 /// Clear break

@@ -121,14 +121,10 @@ pub const OPTMEM_MAX: usize = 20480;
 /// recv/send flags
 pub const MSG_OOB: i32 = 0x01;
 pub const MSG_PEEK: i32 = 0x02;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MSG_DONTROUTE: i32 = 0x04;
 pub const MSG_CTRUNC: i32 = 0x08;
 pub const MSG_PROBE: i32 = 0x10;
 pub const MSG_TRUNC: i32 = 0x20;
 pub const MSG_DONTWAIT: i32 = 0x40;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const MSG_EOR: i32 = 0x80;
 pub const MSG_WAITALL: i32 = 0x100;
 pub const MSG_CONFIRM: i32 = 0x800;
 pub const MSG_ERRQUEUE: i32 = 0x2000;

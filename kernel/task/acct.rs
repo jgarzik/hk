@@ -41,9 +41,6 @@ use crate::util::pod::IntoBytes;
 pub const AFORK: u8 = 0x01;
 /// Used superuser privileges
 pub const ASU: u8 = 0x02;
-/// Compatibility mode (unused)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const ACOMPAT: u8 = 0x04;
 /// Dumped core
 pub const ACORE: u8 = 0x08;
 /// Killed by a signal
