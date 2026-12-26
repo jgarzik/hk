@@ -4,12 +4,14 @@ A kernel needs `unsafe`, but most of it can live in a few small, well-checked
 wrappers. Everything else should then be safe Rust. This policy follows the
 Rust-for-Linux safety standard (`Documentation/rust/coding-guidelines.rst`),
 Asterinas's rule of confining `unsafe` to a small core, and the safe-mmio
-model of device memory. The rules apply to the core kernel (`kernel/`),
-loadable modules (`modules/`), the boot tester and its syscall layer (`user/`),
-and `tools/`. Unqualified subsystem paths below are relative to `kernel/`.
+model of device memory. The rules apply to the shared ABI crate (`abi/`), the core kernel
+(`kernel/`), loadable modules (`modules/`), the boot tester and its syscall
+layer (`user/`), and `tools/`. Unqualified subsystem paths below are relative to `kernel/`.
 
-`make unsafe-stats` prints the `unsafe` count and `// SAFETY:` coverage per
-directory.
+`make unsafe-stats` (`tools/unsafe-stats.py`) prints the `unsafe` count and
+`// SAFETY:` coverage per directory; `make unsafe-check`, a gate and CI step,
+fails on an `unsafe` block or `unsafe impl` with no `// SAFETY:` comment and
+on any `static mut`, naming each.
 
 ## Rules
 
@@ -184,7 +186,7 @@ Give no `options(...)` without a comment that justifies each one.
 
 ### 11. Lints
 
-The workspace `[lints]` tables (`Cargo.toml` of `kernel/`, `modules/` and
+The `[lints]` tables (`Cargo.toml` of `abi/`, `kernel/`, `modules/` and
 `user/`) and the `clippy.toml` next to each (with `check-private-items`)
 enforce these rules. The gate runs clippy with
 `-D warnings`, so every lint listed there, warn-level included, blocks

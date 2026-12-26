@@ -426,13 +426,13 @@ gate:
 check-stress:
 	@tools/stress.sh
 
-# unsafe use per kernel directory (doc/UNSAFE.md)
+# unsafe use per source directory (doc/UNSAFE.md)
 unsafe-stats:
-	@tools/unsafe-stats.sh
+	@tools/unsafe-stats.py
 
 # the gate's and CI's rule: full SAFETY coverage, no `static mut`
 unsafe-check:
-	@tools/unsafe-stats.sh --check
+	@tools/unsafe-stats.py --check
 
 # cross-file Rust code duplication report (tools/check-dup.py)
 check-dup:
