@@ -23,8 +23,8 @@ use core::sync::atomic::Ordering;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::frag::{
-    FqDir, FragCache, FragInsert, FragQueue as CoreFragQueue, FragState, Ins, OverlapPolicy,
-    ecn_bit, frag_cb, reasm_ecn,
+    FqDir, FragCache, FragInsert, FragQueue as CoreFragQueue, FragState, Ins, ecn_bit, frag_cb,
+    reasm_ecn,
 };
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::peer::InetPeer;
@@ -230,7 +230,6 @@ impl FragTable {
                 first_overhead: ihl,
                 min_first_overhead: crate::net::inet::ipv4::IP_HLEN_MIN,
                 ecn: ecn_bit(tos),
-                overlap: OverlapPolicy::SubsetDup,
             },
         );
         self.dir.add_mem(st.mem - before);
@@ -367,7 +366,6 @@ mod tests {
                 first_overhead: ihl,
                 min_first_overhead: crate::net::inet::ipv4::IP_HLEN_MIN,
                 ecn: ecn_bit(tos),
-                overlap: OverlapPolicy::SubsetDup,
             },
         )
     }

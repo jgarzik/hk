@@ -30,8 +30,8 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::frag::{
-    FqDir, FragCache, FragInsert, FragQueue as CoreFragQueue, FragState, Ins, OverlapPolicy,
-    ecn_bit, frag_cb, reasm_ecn,
+    FqDir, FragCache, FragInsert, FragQueue as CoreFragQueue, FragState, Ins, ecn_bit, frag_cb,
+    reasm_ecn,
 };
 use crate::net::device::NetDevice;
 use crate::net::ethernet::PktType;
@@ -341,7 +341,6 @@ impl Frag6Table {
                 first_overhead: unfrag_len - IPV6_HLEN,
                 min_first_overhead: 0,
                 ecn: ecn_bit(tclass),
-                overlap: OverlapPolicy::ExactDupOnly,
             },
         );
         self.dir.add_mem(st.mem - before);
@@ -808,8 +807,8 @@ mod tests {
         assert_eq!(net.frags6.usage(), (0, 0));
         assert_eq!(net.mib.ip6.fold(IPSTATS_MIB_REASM_OVERLAPS), 1);
 
-        // 2. Proper sub-range [8..16) inside [0..16) also violates RFC 5722 and
-        //    must discard the entire queue.
+        // 2. A proper sub-range [8..16) of [0..16) is a duplicate (Linux
+        //    inet_frag_queue_insert: within one run): dropped, the queue kept.
         let fh3 = Frag6Hdr {
             nexthdr: 17,
             reserved: 0,
@@ -840,10 +839,10 @@ mod tests {
                 6,
                 fh4,
             ),
-            Reasm6::Invalid
+            Reasm6::Pending
         ));
-        assert_eq!(net.frags6.usage(), (0, 0));
-        assert_eq!(net.mib.ip6.fold(IPSTATS_MIB_REASM_OVERLAPS), 2);
+        assert_eq!(net.frags6.usage().0, 1);
+        assert_eq!(net.mib.ip6.fold(IPSTATS_MIB_REASM_OVERLAPS), 1);
 
         net_exit(&net);
     }

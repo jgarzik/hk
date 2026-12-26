@@ -1429,14 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: a fragment is a duplicate only within one stored piece** (C1).
-  `FragState::place` (`net/core/frag.rs`) calls a fragment a duplicate
-  when it lies in one piece (`OverlapPolicy::SubsetDup`, IPv4) or equals
-  one (`ExactDupOnly`, IPv6); any other overlap kills the queue, so a
-  datagram retransmitted with other fragment sizes is lost. Linux
-  inet_frag_queue_insert returns IPFRAG_DUP for a fragment inside a run,
-  in both families, and keeps the queue. Keep run lengths as Linux
-  (frag_run_len: a run grows by tail appends only); one policy.
 - **net: socket paths allocate infallibly by user-given sizes** (C1).
   `NlSock::send` (`net/netlink/mod.rs`) copies the message with
   `to_vec`, and again for a group (`mc_snapshot`); `MsgHdr::control_in`
