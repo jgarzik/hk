@@ -1965,39 +1965,6 @@ fn first_child(d: &Dentry) -> Option<DentryRef> {
     DentryRef::try_get(c)
 }
 
-/// Prune up to `budget` unused leaves of the tree under `root`, post
-/// order, so a directory left empty goes too; positive ones stay if
-/// `keep`
-#[cfg(test)]
-fn prune_tree(root: &DentryRef, budget: usize, keep: bool) -> usize {
-    let mut freed = 0;
-    let mut cur = root.clone();
-    loop {
-        while let Some(c) = first_child(&cur) {
-            cur = c;
-        }
-        loop {
-            if DentryRef::ptr_eq(&cur, root) || freed >= budget {
-                return freed;
-            }
-            let Some(parent) = cur.get_parent() else {
-                return freed;
-            };
-            let next = next_sibling(&parent, &cur);
-            if prune_one(&parent, &cur, keep) {
-                freed += 1;
-            }
-            match next {
-                Some(n) => {
-                    cur = n;
-                    break;
-                }
-                None => cur = parent,
-            }
-        }
-    }
-}
-
 /// The dcache shrinker (Linux `prune_dcache_sb` via `DENTRY_LRU`): pops up to
 /// `budget` candidates from the oldest end of `DENTRY_LRU` in O(budget) instead
 /// of walking the entire directory tree. Dentries touched since entering the
