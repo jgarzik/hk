@@ -1429,10 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: a SOCK_PACKET send returns the transmit error** (C1).
-  `PacketSock::sendmsg_spkt` (`net/packet/spkt.rs`) propagates the
-  result of `dev_queue_xmit`; Linux packet_sendmsg_spkt ignores it and
-  returns the length. Discard it.
 - **net: fanout delivery walks the group list by index with the lock
   dropped** (C1). `fanout::deliver` (`net/packet/fanout.rs`) takes
   `PacketTable.fanouts` for read once per index; a group removed
