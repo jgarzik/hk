@@ -38,7 +38,10 @@ pub const NEXTHDR_DEST: u8 = 60;
 /// type `nexthdr` starts at `start`: where its transport header starts
 /// and of which protocol it is (Linux ipv6_skip_exthdr). The fragment
 /// header of a later fragment ends the walk: what follows it is no
-/// header. None if a header is cut short or names no next header.
+/// header. None if a header is cut short or names no next header: the
+/// start returned is never past the packet's end (Linux's may be,
+/// "if the last recognized header is truncated in the middle", for its
+/// callers to find out).
 pub fn skip_exthdr(pkt: &[u8], mut start: usize, mut nexthdr: u8) -> Option<(usize, u8)> {
     while matches!(
         nexthdr,
@@ -61,6 +64,9 @@ pub fn skip_exthdr(pkt: &[u8], mut start: usize, mut nexthdr: u8) -> Option<(usi
         };
         nexthdr = next;
         start += hdrlen;
+        if start > pkt.len() {
+            return None;
+        }
     }
     Some((start, nexthdr))
 }
@@ -1115,6 +1121,14 @@ mod tests {
         assert_eq!(skip_exthdr(&p, 0, NEXTHDR_NONE), None);
         assert_eq!(skip_exthdr(&p[..10], 0, NEXTHDR_HOP), None);
         assert_eq!(skip_exthdr(&p, 7, NEXTHDR_UDP), Some((7, NEXTHDR_UDP)));
+        // The last header cut in the middle: nothing starts past the
+        // end, but something may start at it
+        assert_eq!(skip_exthdr(&p[..20], 0, NEXTHDR_HOP), None);
+        assert_eq!(skip_exthdr(&a[..11], 0, NEXTHDR_AUTH), None);
+        assert_eq!(
+            skip_exthdr(&a[..12], 0, NEXTHDR_AUTH),
+            Some((12, NEXTHDR_TCP))
+        );
     }
     use crate::net::csum;
     use alloc::format;

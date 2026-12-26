@@ -1576,10 +1576,6 @@ layout (file splits and moves), C6 redesign.
   takes `valid_until()` of an advertised address with an infinite
   valid lifetime as an expiry, so the route is RTF_EXPIRES for good.
   Keep the route as it is for such an address.
-- **net: ipv6: `skip_exthdr` passes the end of a cut packet** (C1).
-  `ipv6::skip_exthdr` (`net/inet6/ipv6.rs`) adds an extension header's
-  length without looking whether the packet holds it, and can return a
-  start beyond the packet, against its own contract. Return None.
 - **net: tests the Packet Too Big and advertisement fixes lack** (C1).
   `user/boot_tester/net/tcp/err6.rs` has no case for an MTU below 1280
   nor for SO_ERROR staying 0 with IPV6_PMTUDISC_DONT;
