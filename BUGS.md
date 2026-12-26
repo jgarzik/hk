@@ -1642,14 +1642,6 @@ layout (file splits and moves), C6 redesign.
   a pointer with `as`, which `doc/UNSAFE.md` rule 7 says happens
   nowhere outside its named functions. Use pointer arithmetic or the
   rule's chokepoints.
-- **printk: syslog(2) clears or consumes before the copy to user
-  succeeds** (C1). `sys_syslog` (`kmsg.rs`) advances the read cursor
-  (SYSLOG_ACTION_READ) and clears the buffer
-  (SYSLOG_ACTION_READ_CLEAR) inside `syslog_read` and
-  `syslog_read_all`, then copies out; a bad pointer returns EFAULT with
-  the log gone. Linux syslog_print advances `syslog_seq` only past
-  what it copied, and syslog_print_all clears up to the record whose
-  copy failed.
 - **x86, user: two unchecked narrowings** (C1). `reset_map`
   (`arch/x86_64/power.rs`) truncates the FADT reset register's 64-bit
   address to a port with `as u16`. The aarch64 `sys_futimesat` wrapper

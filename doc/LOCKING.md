@@ -5268,7 +5268,12 @@ from the very first `printk!` before heap init). Both `printk` and
 enabled consoles after dropping `LOG`. Nothing allocates under `LOG`:
 readers size their buffers before taking it, `printk` / `replay_console`
 reuse `OUTPUT_LOCK`'s static `LineBuf`, and `syslog(2)` reads copy the
-ring out (one memcpy) and format after releasing it. `printk` may run
+ring out (one memcpy) and format after releasing it. A `syslog(2)`
+read copies to its caller with no lock held and moves its cursor
+under `LOG` (Linux syslog_print, syslog_print_all): READ past each
+record before that record's copy, so two readers never get the same
+one; READ_CLEAR after the copies, up to the record a copy stopped at.
+`printk` may run
 with run-queue locks held, so it never wakes readers itself: it sets
 `WAKE_PENDING`, and the scheduler tick (no locks held) wakes them (Linux
 defers the klogd wakeup through irq_work).

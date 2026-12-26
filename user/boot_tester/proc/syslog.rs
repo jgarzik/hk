@@ -3,8 +3,10 @@
 use crate::harness::{R, check, pass, report_r};
 use crate::helpers::{print, print_num};
 use hk_syscall::{
-    SYSLOG_ACTION_CLOSE, SYSLOG_ACTION_CONSOLE_LEVEL, SYSLOG_ACTION_OPEN, SYSLOG_ACTION_READ,
-    SYSLOG_ACTION_READ_ALL, SYSLOG_ACTION_READ_CLEAR, SYSLOG_ACTION_SIZE_BUFFER, Span, sys_syslog,
+    MAP_ANONYMOUS, MAP_PRIVATE, O_WRONLY, PROT_READ, PROT_WRITE, SYSLOG_ACTION_CLOSE,
+    SYSLOG_ACTION_CONSOLE_LEVEL, SYSLOG_ACTION_OPEN, SYSLOG_ACTION_READ, SYSLOG_ACTION_READ_ALL,
+    SYSLOG_ACTION_READ_CLEAR, SYSLOG_ACTION_SIZE_BUFFER, Span, sys_close, sys_mmap, sys_munmap,
+    sys_open, sys_syslog, sys_write,
 };
 
 const EFAULT: i64 = -14;
@@ -17,6 +19,39 @@ pub fn run_tests() {
     test_syslog_invalid_type();
     report_r(b"SYSLOG_READ_LEN", syslog_read_len());
     report_r(b"SYSLOG_LEN_IGNORED", syslog_len_ignored());
+    report_r(b"SYSLOG_READ_CLEAR_FAULT", syslog_read_clear_fault());
+}
+
+/// A READ_CLEAR whose copy to the caller faults clears no record it
+/// did not copy (Linux syslog_print_all: clear_seq is the record the
+/// copy stopped at): the log is still there for READ_ALL
+fn syslog_read_clear_fault() -> R {
+    const PAGE: u64 = 4096;
+    // A record to read, whatever was cleared before
+    let line = b"<6>hk syslog read-clear fault 4711\n";
+    let fd = sys_open(c"/dev/kmsg", O_WRONLY, 0);
+    let w = sys_write(fd as u64, line);
+    sys_close(fd as u64);
+    check(b"write", w == line.len() as i64, w)?;
+    // 16 writable bytes, then a hole: no record fits before it
+    let prot = PROT_READ | PROT_WRITE;
+    let map = sys_mmap(0, 2 * PAGE, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(b"mmap", map > 0, map)?;
+    let map = map as u64;
+    // SAFETY: the second page of the mapping just made, which nothing
+    // refers to
+    let r = unsafe { sys_munmap(map + PAGE, PAGE) };
+    check(b"munmap", r == 0, r)?;
+    let buf = core::ptr::with_exposed_provenance_mut::<u8>((map + PAGE - 16) as usize);
+    // SAFETY: the kernel writes at most the 16 mapped bytes at `buf`
+    // and faults at the hole after them
+    let r = sys_syslog(SYSLOG_ACTION_READ_CLEAR, unsafe { Span::new(buf, 1 << 20) });
+    check(b"read-clear into a hole", r == EFAULT, r)?;
+    let mut all = [0u8; 4096];
+    let n = sys_syslog(SYSLOG_ACTION_READ_ALL, &mut all[..]);
+    // SAFETY: the first page, used only through `buf` above
+    unsafe { sys_munmap(map, PAGE) };
+    check(b"still readable", n > 0, n)
 }
 
 /// syslog(type, buf, len) with a buffer the kernel must refuse or not
