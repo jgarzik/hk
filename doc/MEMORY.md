@@ -362,7 +362,11 @@ and the reference rules are in `doc/LOCKING.md` (Address Spaces).
   no-op (a length that wraps to 0 in mlock/munlock and msync), as in
   Linux. brk refuses (keeps the break) a break that wraps when
   rounded, lies past TASK_SIZE or RLIMIT_DATA, comes within a page of
-  the next mapping, or shrinks a heap no longer mapped.
+  the next mapping, shrinks a heap no longer mapped, or, after
+  mlockall(MCL_FUTURE), would lock more than RLIMIT_MEMLOCK allows;
+  after it the heap grows locked (counted in locked_vm) and
+  populated. A special mapping (driver pages, an AIO ring) is never
+  locked or counted, by mlock, mlockall or MAP_LOCKED.
   Every walk over a user-supplied range goes VMA by VMA (holes are
   jumped, not stepped through page by page: population for mlock,
   mlockall and MAP_POPULATE too), and the shared 4-level user page-table
