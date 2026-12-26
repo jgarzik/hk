@@ -334,14 +334,14 @@ pub fn keyring_unlink(keyring: &Key, key: &Key) -> Result<(), KernelError> {
 /// that keyring, on the key and on every keyring on the way
 fn possessed(key: &Key, t: &Task) -> bool {
     let k = get_task_keyrings(t);
-    let session = k.session_keyring.clone().or_else(|| {
+    let session = live(&k.session_keyring).or_else(|| {
         let uid = crate::task::current_uid().raw();
         USER_KEYRINGS
             .lock()
             .get(&uid)
-            .and_then(|u| u.user_session_keyring.clone())
+            .and_then(|u| live(&u.user_session_keyring))
     });
-    [k.thread_keyring, k.process_keyring, session]
+    [live(&k.thread_keyring), live(&k.process_keyring), session]
         .into_iter()
         .flatten()
         .any(|r| r.keyring_finds(key))

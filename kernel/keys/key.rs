@@ -328,8 +328,12 @@ impl Key {
 
     /// `serial` is linked in this keyring, or in a nested one the caller
     /// may search, at most `depth` levels down; a keyring's own links
-    /// before its nested keyrings (Linux search_nested_keyrings)
+    /// before its nested keyrings (Linux search_nested_keyrings). Revoked
+    /// and invalidated keyrings are never descended into.
     fn finds(&self, serial: KeySerial, depth: u32) -> bool {
+        if !self.is_instantiated() {
+            return false;
+        }
         let links = self.links();
         if links.iter().any(|k| k.serial == serial) {
             return true;
@@ -337,7 +341,7 @@ impl Key {
         depth != 0
             && links
                 .iter()
-                .filter(|k| k.is_keyring() && may(k, true, KEY_NEED_SEARCH))
+                .filter(|k| k.is_keyring() && k.is_instantiated() && may(k, true, KEY_NEED_SEARCH))
                 .any(|k| k.finds(serial, depth - 1))
     }
 
@@ -520,38 +524,40 @@ impl Key {
         needed
     }
 
-    /// An instantiated, unrevoked key of this type and description
-    fn matches(&self, type_name: &str, description: &str) -> bool {
-        self.type_name == type_name
-            && self.description == description
-            && self.is_instantiated()
-            && !self.is_revoked()
-    }
-
     /// Search this keyring, held by a reference that is `possessed` or
     /// not, and the nested keyrings the caller may search (Linux
     /// keyring_search_rcu, search_nested_keyrings). What the search
     /// meets has the possession of that reference, the key it returns
-    /// too (Linux ctx->possessed). EACCES without SEARCH on this
-    /// keyring; a nested keyring or a match without SEARCH is skipped;
-    /// ENOKEY if nothing is found, EACCES if only skipped keys matched.
+    /// too (Linux ctx->possessed). Revoked and dead keyrings are never
+    /// searched. EACCES without SEARCH on this keyring; a nested keyring
+    /// or a match without SEARCH is skipped; ENOKEY if nothing is found,
+    /// EKEYREVOKED if a revoked match was seen, EACCES if only skipped
+    /// keys matched.
     pub fn keyring_search_recursive(
         &self,
         possessed: bool,
         type_name: &str,
         description: &str,
     ) -> Result<KeyRef, KernelError> {
+        match self.state() {
+            KeyState::Dead => return Err(KernelError::NoKey),
+            KeyState::Revoked => return Err(KernelError::KeyRevoked),
+            KeyState::Uninstantiated => return Err(KernelError::NoKey),
+            KeyState::Instantiated => {}
+        }
         if !may(self, possessed, KEY_NEED_SEARCH) {
             return Err(KernelError::PermissionDenied);
         }
         let mut denied = false;
+        let mut revoked = false;
         let s = Search {
             possessed,
             type_name,
             description,
         };
-        match self.search_depth(&s, KEYRING_SEARCH_MAX_DEPTH, &mut denied) {
+        match self.search_depth(&s, KEYRING_SEARCH_MAX_DEPTH, &mut denied, &mut revoked) {
             Some(key) => Ok(KeyRef { key, possessed }),
+            None if revoked => Err(KernelError::KeyRevoked),
             None if denied => Err(KernelError::PermissionDenied),
             None => Err(KernelError::NoKey),
         }
@@ -559,15 +565,28 @@ impl Key {
 
     /// At most `depth` nested keyrings deep (Linux KEYRING_SEARCH_MAX_DEPTH);
     /// a keyring's own keys before its nested keyrings
-    fn search_depth(&self, s: &Search<'_>, depth: u32, denied: &mut bool) -> Option<Arc<Key>> {
-        if !self.is_keyring() {
+    fn search_depth(
+        &self,
+        s: &Search<'_>,
+        depth: u32,
+        denied: &mut bool,
+        revoked: &mut bool,
+    ) -> Option<Arc<Key>> {
+        if !self.is_keyring() || !self.is_instantiated() {
             return None;
         }
         let links = self.links();
         for key in links
             .iter()
-            .filter(|k| k.matches(s.type_name, s.description))
+            .filter(|k| k.type_name == s.type_name && k.description == s.description)
         {
+            if key.is_revoked() {
+                *revoked = true;
+                continue;
+            }
+            if !key.is_instantiated() {
+                continue;
+            }
             if may(key, s.possessed, KEY_NEED_SEARCH) {
                 return Some(key.clone());
             }
@@ -578,8 +597,8 @@ impl Key {
         }
         links
             .iter()
-            .filter(|k| k.is_keyring() && may(k, s.possessed, KEY_NEED_SEARCH))
-            .find_map(|k| k.search_depth(s, depth - 1, denied))
+            .filter(|k| k.is_keyring() && k.is_instantiated() && may(k, s.possessed, KEY_NEED_SEARCH))
+            .find_map(|k| k.search_depth(s, depth - 1, denied, revoked))
     }
 }
 

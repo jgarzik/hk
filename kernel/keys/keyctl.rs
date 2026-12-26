@@ -220,6 +220,11 @@ pub fn keyctl_search(
     let type_name = user_str(type_ptr, MAX_TYPE_LEN)?;
     let description = user_str(desc_ptr, MAX_DESC_LEN)?;
     let keyring = find_keyring(keyring_serial)?;
+    match keyring.state() {
+        super::KeyState::Dead => return Err(KernelError::NoKey),
+        super::KeyState::Revoked => return Err(KernelError::KeyRevoked),
+        _ => {}
+    }
     // SEARCH on the keyring being searched (Linux lookup_user_key
     // KEY_NEED_SEARCH)
     need(&keyring, KEY_NEED_SEARCH)?;
@@ -303,6 +308,9 @@ pub fn keyctl_invalidate(key_serial: i32) -> KernelResult<()> {
     // for keys flagged KEY_FLAG_ROOT_CAN_INVAL, which nothing here sets)
     need(&key, KEY_NEED_SEARCH)?;
     key.invalidate();
+    if key.is_keyring() {
+        let _ = key.keyring_clear();
+    }
     // Lookups no longer find it, and no keyring links it: it is freed
     // with its last reference (Linux: the key GC unlinks invalidated keys)
     remove_key(&key);
