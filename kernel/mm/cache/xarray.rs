@@ -22,7 +22,7 @@
 //! xas_nomem), so the allocation can sleep and reclaim. Only this
 //! file makes a node or hands one to a tree.
 
-use alloc::alloc::{Layout, alloc_zeroed, dealloc};
+use alloc::boxed::Box;
 use core::ptr::NonNull;
 
 /// Index bits per level
@@ -56,20 +56,30 @@ pub struct Node {
     marks: [u64; MARKS],
 }
 
-/// A new zeroed node from the heap, None when out of memory (no panic:
-/// the allocation is fallible, unlike `Box::new`)
+/// A new empty node from the heap, None when out of memory: an
+/// allocation that can fail and that failslab reaches, as every
+/// `util::kalloc` `try_*` one (Linux xas_nomem: kmem_cache_alloc_lru
+/// with the caller's GFP)
 fn node_alloc() -> Option<NonNull<Node>> {
+    let n = crate::util::kalloc::try_box_with(|| Node {
+        parent: core::ptr::null_mut(),
+        offset: 0,
+        count: 0,
+        slots: [0; SLOTS],
+        marks: [0; MARKS],
+    })
+    .ok()?;
     #[cfg(test)]
     tests::LIVE.with(|l| l.set(l.get() + 1));
-    // SAFETY: Node is not zero-sized; all-zero is a valid empty node
-    NonNull::new(unsafe { alloc_zeroed(Layout::new::<Node>()) }.cast::<Node>())
+    Some(NonNull::from(Box::leak(n)))
 }
 
 fn node_free(n: NonNull<Node>) {
     #[cfg(test)]
     tests::LIVE.with(|l| l.set(l.get() - 1));
-    // SAFETY: allocated by `node_alloc` with this layout
-    unsafe { dealloc(n.as_ptr().cast::<u8>(), Layout::new::<Node>()) }
+    // SAFETY: the box `node_alloc` leaked, given up by the tree or
+    // preload that held the node
+    drop(unsafe { Box::from_raw(n.as_ptr()) });
 }
 
 /// The most nodes one store links: a tree that is a lone entry at
@@ -657,6 +667,22 @@ mod tests {
     fn put(xa: &mut XArray, idx: u64, val: u64) -> Option<u64> {
         let mut p = Preload::new().unwrap();
         xa.store(idx, val, Some(&mut p))
+    }
+
+    /// A node is a heap allocation that can fail (Linux xas_nomem's
+    /// kmem_cache_alloc_lru, failslab included): the preload fails with
+    /// it and keeps none of the nodes it had
+    #[test]
+    fn preload_fails_with_its_node() {
+        use crate::mm::alloc::fault_inject::{fail_nth, set_fail_nth};
+        for nth in [1, PRELOAD_NODES as u32] {
+            set_fail_nth(nth);
+            assert!(Preload::new().is_none(), "node {nth} did not fail");
+            assert_eq!(fail_nth(), 0);
+            assert_eq!(live(), 0);
+        }
+        drop(Preload::new().unwrap());
+        assert_eq!(live(), 0);
     }
 
     #[test]

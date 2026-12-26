@@ -1160,11 +1160,19 @@ fail under heavy pressure.
   where it cannot wait: in atomic context (a spin lock held,
   interrupts off, an interrupt handler), reclaim under a spin lock
   included.
-- `try_reserve` called on a `Vec`, `VecDeque`, `String` or hash map
-  directly, not through `util::kmem`, is not in a `kalloc::may_fail`
-  scope: the heap takes it for an allocation with no error path and
-  waits (`Gfp::NOFAIL`) where the caller could have returned ENOMEM.
-  Route them through `kmem`.
+- Whether a heap allocation may fail is the task's
+  `pf::KMALLOC_MAYFAIL`, set by `kalloc::may_fail` around the
+  allocating call alone: the `kalloc` `try_*` forms and `util::kmem`
+  do it, and failslab (`should_failslab`) is theirs too. An allocation
+  that has an error path but reaches the allocator outside that scope
+  is taken for one with none: it waits (`Gfp::NOFAIL`) where the
+  caller could have returned ENOMEM, and fail-nth never picks it.
+  Those are `try_reserve` called on a `Vec`, `VecDeque`, `String` or
+  hash map directly, not through `util::kmem`, in `kernel/`; and
+  every fallible allocation of a module, which has no `may_fail`:
+  `hk_kmalloc`, `hk_kzalloc` and `hk_krealloc` (`module/exports.rs`)
+  serve its global allocator and its `try_reserve` alike. Route the
+  kernel's through `kmem`; export a fallible allocation to modules.
 - Allocations with no error path that a syscall reaches, where Linux
   returns ENOMEM (they wait for memory instead):
   `fs/mount/mod.rs` `Mount::alloc_nofail` and `get_mountpoint`;
@@ -1607,13 +1615,6 @@ layout (file splits and moves), C6 redesign.
   KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
   know; Linux lookup_user_key answers EINVAL for those (only
   keyctl_read_key turns every lookup error into ENOKEY).
-- **mm: an XArray node is an allocation with no error path** (C1).
-  `xarray::node_alloc` calls the allocator outside `kalloc::may_fail`
-  and failslab: `Preload::new` (the `filemap` and `swap_state` stores)
-  waits for memory (`Gfp::NOFAIL`) where it has an ENOMEM path, and
-  fail-nth never reaches it. Linux xas_nomem allocates the node with
-  the caller's GFP, failslab included (kmem_cache_alloc_lru). Allocate
-  it as the `kalloc` `try_*` forms do.
 - **mm: the OOM killer's NOFAIL attempt runs unlocked** (C1).
   `Pgdat::may_oom` hands the OOM lock to `oom_kill::out_of_memory`,
   which releases it and yields before it returns; the `Gfp::NOFAIL`
