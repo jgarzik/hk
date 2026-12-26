@@ -219,7 +219,6 @@ const fn build_table<const N: usize>(entries: &[(Option<u64>, Sys)]) -> [Option<
 
 /// Look up `nr` in a dense syscall table using Spectre v1 `array_index_nospec` clamping.
 #[inline]
-#[allow(dead_code, reason = "called by per-arch lookup helpers and host tests")]
 fn lookup<const N: usize>(table: &[Option<Sys>; N], nr: u64) -> Option<Sys> {
     let idx = usize::try_from(nr).ok()?;
     if idx >= N {
@@ -249,7 +248,10 @@ macro_rules! define_syscalls {
 
         impl Sys {
             /// Linux x86-64 syscall number for this call, if defined on x86-64.
-            #[allow(dead_code, reason = "used by x86-64 arch code and host tests")]
+            #[cfg_attr(
+    all(not(test), target_arch = "aarch64"),
+    expect(dead_code, reason = "x86-64 syscall numbers; host tests check both tables")
+)]
             pub const fn x86_nr(self) -> Option<u64> {
                 match self {
                     $( Self::$variant => opt_nr!($x86), )*
@@ -257,7 +259,10 @@ macro_rules! define_syscalls {
             }
 
             /// Linux aarch64 syscall number for this call, if defined on aarch64.
-            #[allow(dead_code, reason = "used by aarch64 arch code and host tests")]
+            #[cfg_attr(
+    all(not(test), target_arch = "x86_64"),
+    expect(dead_code, reason = "arm64 syscall numbers; host tests check both tables")
+)]
             pub const fn arm64_nr(self) -> Option<u64> {
                 match self {
                     $( Self::$variant => opt_nr!($arm64), )*
@@ -274,12 +279,18 @@ macro_rules! define_syscalls {
         ];
 
         /// Dense x86-64 syscall lookup table (compile-time uniqueness checked).
-        #[allow(dead_code, reason = "used by x86-64 arch code and host tests")]
+        #[cfg_attr(
+    all(not(test), target_arch = "aarch64"),
+    expect(dead_code, reason = "x86-64 syscall numbers; host tests check both tables")
+)]
         pub const X86_64_SYS_TABLE: [Option<Sys>; table_len(X86_64_ENTRIES)] =
             build_table(X86_64_ENTRIES);
 
         /// Dense aarch64 syscall lookup table (compile-time uniqueness checked).
-        #[allow(dead_code, reason = "used by aarch64 arch code and host tests")]
+        #[cfg_attr(
+    all(not(test), target_arch = "x86_64"),
+    expect(dead_code, reason = "arm64 syscall numbers; host tests check both tables")
+)]
         pub const AARCH64_SYS_TABLE: [Option<Sys>; table_len(AARCH64_ENTRIES)] =
             build_table(AARCH64_ENTRIES);
 
@@ -293,7 +304,13 @@ macro_rules! define_syscalls {
 }
 
 /// Const helper to extract a required x86-64 syscall number from [`Sys`].
-#[allow(dead_code, reason = "used by x86-64 arch code and host tests")]
+#[cfg_attr(
+    all(not(test), target_arch = "aarch64"),
+    expect(
+        dead_code,
+        reason = "x86-64 syscall numbers; host tests check both tables"
+    )
+)]
 pub const fn x86_nr_of(sys: Sys) -> u64 {
     match sys.x86_nr() {
         Some(nr) => nr,
@@ -302,7 +319,13 @@ pub const fn x86_nr_of(sys: Sys) -> u64 {
 }
 
 /// Const helper to extract a required aarch64 syscall number from [`Sys`].
-#[allow(dead_code, reason = "used by aarch64 arch code and host tests")]
+#[cfg_attr(
+    all(not(test), target_arch = "x86_64"),
+    expect(
+        dead_code,
+        reason = "arm64 syscall numbers; host tests check both tables"
+    )
+)]
 pub const fn arm64_nr_of(sys: Sys) -> u64 {
     match sys.arm64_nr() {
         Some(nr) => nr,
@@ -312,7 +335,13 @@ pub const fn arm64_nr_of(sys: Sys) -> u64 {
 
 /// Look up the architecture-independent syscall for x86-64 syscall number `nr`,
 /// clamped against Spectre v1 speculative out-of-bounds indexing.
-#[allow(dead_code, reason = "used by x86-64 arch code and host tests")]
+#[cfg_attr(
+    all(not(test), target_arch = "aarch64"),
+    expect(
+        dead_code,
+        reason = "x86-64 syscall numbers; host tests check both tables"
+    )
+)]
 #[inline]
 pub fn sys_of_x86_64(nr: u64) -> Option<Sys> {
     lookup(&X86_64_SYS_TABLE, nr)
@@ -320,7 +349,13 @@ pub fn sys_of_x86_64(nr: u64) -> Option<Sys> {
 
 /// Look up the architecture-independent syscall for aarch64 syscall number `nr`,
 /// clamped against Spectre v1 speculative out-of-bounds indexing.
-#[allow(dead_code, reason = "used by aarch64 arch code and host tests")]
+#[cfg_attr(
+    all(not(test), target_arch = "x86_64"),
+    expect(
+        dead_code,
+        reason = "arm64 syscall numbers; host tests check both tables"
+    )
+)]
 #[inline]
 pub fn sys_of_aarch64(nr: u64) -> Option<Sys> {
     lookup(&AARCH64_SYS_TABLE, nr)

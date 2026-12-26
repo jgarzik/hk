@@ -281,7 +281,10 @@ impl AnonVma {
     /// # Safety
     /// Caller must hold `self.root.rwsem` exclusively for the returned borrow.
     #[inline]
-    #[allow(clippy::mut_from_ref)]
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "UnsafeCell accessor: the rwsem the caller holds exclusively makes the borrow unique"
+    )]
     unsafe fn chain_mut(&self) -> &mut Vec<Avc> {
         // SAFETY: caller holds `self.root.rwsem` exclusively.
         unsafe { &mut *self.chain.get() }

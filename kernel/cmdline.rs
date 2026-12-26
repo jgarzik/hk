@@ -336,7 +336,10 @@ pub fn add_preferred_console(name: &str, options: Option<&str>, user_specified: 
 }
 
 /// True if at least one `console=` parameter was given on the kernel command line
-#[allow(dead_code)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    expect(dead_code, reason = "used by the aarch64 DT stdout-path default")
+)]
 pub fn has_user_console() -> bool {
     CMDLINE_CONSOLE.lock().has_user_specified()
 }
@@ -357,7 +360,10 @@ pub fn earlycon_requested() -> bool {
 }
 
 /// True if `earlyprintk=vga` or `earlycon=vga` was requested on the command line
-#[allow(dead_code)]
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "used by the x86-64 vgacon boot console")
+)]
 pub fn earlyprintk_vga() -> bool {
     EARLYPRINTK_VGA.load(Ordering::Acquire)
 }

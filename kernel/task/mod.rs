@@ -867,7 +867,10 @@ pub struct Task {
     /// is never in the table)
     inner: TableCell<Option<TaskInner>>,
     /// Per-task lockdep held sleeping-lock stack (zero-sized without `lockdep`)
-    #[cfg_attr(not(feature = "lockdep"), expect(dead_code))]
+    #[cfg_attr(
+        not(feature = "lockdep"),
+        expect(dead_code, reason = "read by the lockdep build only")
+    )]
     pub(crate) lockdep_sleep: crate::sync::lockdep::SleepStack,
 }
 

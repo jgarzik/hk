@@ -455,7 +455,10 @@ impl KmemCache {
     ///
     /// # Safety
     /// Interrupts are off until the returned borrow ends.
-    #[expect(clippy::mut_from_ref)]
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "UnsafeCell accessor: this CPU's cell, borrowed with interrupts off"
+    )]
     unsafe fn array(&self) -> Option<&mut ArrayCache> {
         // SAFETY: only this CPU uses its cell, and interrupts are off
         this_cpu().map(|c| unsafe { &mut *self.cpu.get(c as u32).0.get() })
