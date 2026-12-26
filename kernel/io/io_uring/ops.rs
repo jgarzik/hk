@@ -517,8 +517,7 @@ pub fn issue_sendmsg(
     } else {
         0
     };
-    let r =
-        crate::net::syscall::sendmsg_file(file, k.clone(), (flags | extra) as i32).map(cqe_count);
+    let r = crate::net::syscall::sendmsg_file(file, k, (flags | extra) as i32).map(cqe_count);
     if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
         return IssueResult::NeedAsync(req);
     }
@@ -576,8 +575,7 @@ pub fn issue_recvmsg(
         0
     };
     let umsg = UserPtr::new(*msg);
-    let r = crate::net::syscall::recvmsg_file(file, k.clone(), umsg, (flags | extra) as i32)
-        .map(cqe_count);
+    let r = crate::net::syscall::recvmsg_file(file, k, umsg, (flags | extra) as i32).map(cqe_count);
     if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
         return IssueResult::NeedAsync(req);
     }

@@ -1624,7 +1624,7 @@ impl UdpSock {
                 return Ok(len);
             }
         }
-        let (daddr, dport, dscope) = if let Some(ref addr) = m.addr {
+        let (daddr, dport, dscope) = if let Some(addr) = m.addr {
             let sa = parse_sin6(addr)?;
             (sa.addr, sa.port, sa.scope_id)
         } else {
@@ -3103,7 +3103,7 @@ mod tests {
                 from: crate::fs::iov_iter::IovSource::kernel(data),
                 total: data.len(),
             },
-            addr,
+            addr: addr.as_deref(),
             control,
         };
         s.sendmsg(&mut m, flags)

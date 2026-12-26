@@ -296,10 +296,11 @@ pub fn sendto_file(
     alen: u64,
 ) -> KernelResult<usize> {
     let s = sock_from_file(file)?;
-    let data = Src::User(Iov::single(buf.addr(), len)?);
+    let iov = Iov::single(buf.addr(), len)?;
+    let addr = addr_in(addr, alen)?;
     let mut m = SendMsg {
-        addr: addr_in(addr, alen)?,
-        data,
+        addr: addr.as_deref(),
+        data: Src::User(&iov),
         control: Vec::new(),
     };
     let r = sock_sendmsg(&*s, &mut m, file_nb(file, flags));
@@ -329,7 +330,8 @@ pub fn recvfrom_file(
     lenp: UserPtr<u32>,
 ) -> KernelResult<usize> {
     let s = sock_from_file(file)?;
-    let mut m = RecvMsg::new(Dst::User(Iov::single(buf.addr(), len)?), !addr.is_null(), 0);
+    let iov = Iov::single(buf.addr(), len)?;
+    let mut m = RecvMsg::new(Dst::User(&iov), !addr.is_null(), 0);
     let n = s.recvmsg(&mut m, file_nb(file, flags))?;
     if !addr.is_null() {
         addr_out(addr, lenp, m.name.as_deref().unwrap_or(&[]))?;
@@ -354,7 +356,6 @@ pub fn sys_recvfrom(
 /// recvmsg_copy_msghdr): what no longer depends on the caller's
 /// memory. The data, a send's control data and a receive's name and
 /// control buffers stay in user memory until the message moves.
-#[derive(Clone)]
 pub struct KMsg {
     h: MsgHdr,
     iov: Iov,
@@ -390,10 +391,10 @@ impl KMsg {
 }
 
 /// One sendmsg on an already resolved socket
-fn sendmsg_one(file: &File, s: &dyn ProtoOps, k: KMsg, flags: i32) -> KernelResult<usize> {
+fn sendmsg_one(file: &File, s: &dyn ProtoOps, k: &KMsg, flags: i32) -> KernelResult<usize> {
     let mut m = SendMsg {
-        addr: k.addr,
-        data: Src::User(k.iov),
+        addr: k.addr.as_deref(),
+        data: Src::User(&k.iov),
         control: k.h.control_in()?,
     };
     let r = sock_sendmsg(s, &mut m, file_nb(file, flags));
@@ -403,7 +404,7 @@ fn sendmsg_one(file: &File, s: &dyn ProtoOps, k: KMsg, flags: i32) -> KernelResu
 
 /// `sendmsg` of a header already copied in, on an already-resolved
 /// socket file (io_uring: Linux __sys_sendmsg_sock)
-pub fn sendmsg_file(file: &File, k: KMsg, flags: i32) -> KernelResult<usize> {
+pub fn sendmsg_file(file: &File, k: &KMsg, flags: i32) -> KernelResult<usize> {
     let s = sock_from_file(file)?;
     sendmsg_one(file, &*s, k, flags)
 }
@@ -411,7 +412,8 @@ pub fn sendmsg_file(file: &File, k: KMsg, flags: i32) -> KernelResult<usize> {
 pub fn sys_sendmsg(fd: i32, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
     let file = fget(crate::task::Fd::from_raw(fd))?;
     let s = sock_from_file(&file)?;
-    sendmsg_one(&file, &*s, KMsg::send(msg)?, flags)
+    let k = KMsg::send(msg)?;
+    sendmsg_one(&file, &*s, &k, flags)
 }
 
 /// One recvmsg; writes msg_namelen (with a name buffer, as Linux
@@ -420,12 +422,12 @@ pub fn sys_sendmsg(fd: i32, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResul
 fn recvmsg_one(
     file: &File,
     s: &dyn ProtoOps,
-    k: KMsg,
+    k: &KMsg,
     msg: UserPtr<UserMsgHdr>,
     flags: i32,
 ) -> KernelResult<(usize, i32)> {
     let h = k.h;
-    let mut m = RecvMsg::new(Dst::User(k.iov), !h.name.is_null(), h.controllen);
+    let mut m = RecvMsg::new(Dst::User(&k.iov), !h.name.is_null(), h.controllen);
     m.flags = flags & MSG_CMSG_CLOEXEC;
     let n = s.recvmsg(&mut m, file_nb(file, flags))?;
     // The control data first, its files installed once it is out
@@ -456,7 +458,7 @@ fn recvmsg_one(
 /// __sys_recvmsg_sock)
 pub fn recvmsg_file(
     file: &File,
-    k: KMsg,
+    k: &KMsg,
     msg: UserPtr<UserMsgHdr>,
     flags: i32,
 ) -> KernelResult<usize> {
@@ -467,7 +469,8 @@ pub fn recvmsg_file(
 pub fn sys_recvmsg(fd: i32, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
     let file = fget(crate::task::Fd::from_raw(fd))?;
     let s = sock_from_file(&file)?;
-    recvmsg_one(&file, &*s, KMsg::recv(msg)?, msg, flags).map(|(n, _)| n)
+    let k = KMsg::recv(msg)?;
+    recvmsg_one(&file, &*s, &k, msg, flags).map(|(n, _)| n)
 }
 
 /// sendmmsg(fd, msgvec, vlen, flags): the count sent, or the first
@@ -478,7 +481,7 @@ pub fn sys_sendmmsg(fd: i32, vec: UserPtr<MMsgHdr>, vlen: u32, flags: i32) -> Ke
     for i in 0..(vlen as usize).min(UIO_MAXIOV) {
         let at = MMsgHdr::at(vec, i);
         let r = KMsg::send(MMsgHdr::hdr(at))
-            .and_then(|k| sendmsg_one(&file, &*s, k, flags))
+            .and_then(|k| sendmsg_one(&file, &*s, &k, flags))
             .and_then(|k| MMsgHdr::set_len(at, k as u32));
         match r {
             Ok(()) => n += 1,
@@ -529,7 +532,7 @@ fn do_recvmmsg(
     while n < vlen as usize {
         let at = MMsgHdr::at(vec, n);
         let hdr = MMsgHdr::hdr(at);
-        let one = |k| recvmsg_one(&file, &*s, k, hdr, flags & !MSG_WAITFORONE);
+        let one = |k: KMsg| recvmsg_one(&file, &*s, &k, hdr, flags & !MSG_WAITFORONE);
         let r = KMsg::recv(hdr).and_then(one).and_then(|(k, fl)| {
             MMsgHdr::set_len(at, k as u32)?;
             Ok(fl)

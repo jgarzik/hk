@@ -188,7 +188,7 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
         match try_send(s, &other, &mut skb)? {
             Tx::Sent => return Ok(len),
             Tx::Dead => {
-                other = peer_died(s, &other, m.addr.as_deref())?;
+                other = peer_died(s, &other, m.addr)?;
                 // Re-run the replacement receiver's socket filter & cred check
                 // (Linux unix_dgram_sendmsg restart_locked -> sk_filter).
                 if let Some(raw) = skb.as_mut().and_then(Arc::get_mut) {

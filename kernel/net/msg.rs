@@ -22,7 +22,7 @@ use crate::util::kmem::try_to_vec;
 use core::mem::{offset_of, size_of};
 
 /// A validated user I/O vector
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Iov {
     segs: Vec<IoVec>,
     /// Sum of the (clamped) segment lengths, <= MAX_RW_COUNT
@@ -304,7 +304,7 @@ pub fn addr_out(addr: UserPtr<u8>, lenp: UserPtr<u32>, a: &[u8]) -> Result<(), K
 /// iterator of a write(), which moves forward only: its bytes are taken
 /// in order
 pub enum Src<'a> {
-    User(Iov),
+    User(&'a Iov),
     Iter { from: IovSource<'a>, total: usize },
 }
 
@@ -371,7 +371,7 @@ impl<'a> Src<'a> {
 /// iterator of a read(), which moves forward only: its bytes are put in
 /// order
 pub enum Dst<'a> {
-    User(Iov),
+    User(&'a Iov),
     Iter { to: IovDest<'a>, total: usize },
 }
 
@@ -430,7 +430,7 @@ impl<'a> Dst<'a> {
 /// A send request
 pub struct SendMsg<'a> {
     /// Destination address (msg_name / sendto), if given
-    pub addr: Option<Vec<u8>>,
+    pub addr: Option<&'a [u8]>,
     pub data: Src<'a>,
     /// Raw control messages
     pub control: Vec<u8>,

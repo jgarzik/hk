@@ -678,7 +678,7 @@ impl RawSock {
             return Err(KernelError::OperationNotSupported);
         }
         let tx_cmsg = parse_tx_cmsg6(&m.control)?;
-        let (daddr, dscope) = if let Some(ref a) = m.addr {
+        let (daddr, dscope) = if let Some(a) = m.addr {
             let sa = parse_sin6(a)?;
             (sa.addr, sa.scope_id)
         } else {

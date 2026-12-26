@@ -269,7 +269,6 @@ impl TcpSock {
         let tfo = self.sk.net.sysctl.tcp_fastopen.load(Ordering::Relaxed);
         let unspec = m
             .addr
-            .as_deref()
             .is_some_and(|a| af_inet::sa_family(a).is_ok_and(|f| f == AF_UNSPEC));
         if tfo & TFO_CLIENT_ENABLE == 0 || unspec {
             return (0, Err(KernelError::OperationNotSupported));
@@ -286,12 +285,9 @@ impl TcpSock {
         } else {
             match g.ss {
                 Ss::Unconnected if g.cb.state == TcpState::Closed => {
-                    let r = m
-                        .addr
-                        .as_deref()
-                        .map_or(Err(KernelError::InvalidArgument), |a| {
-                            self.parse_connect_addr(a)
-                        });
+                    let r = m.addr.map_or(Err(KernelError::InvalidArgument), |a| {
+                        self.parse_connect_addr(a)
+                    });
                     match r.and_then(|(d, p, sc, ops)| self.start_connect(g, d, p, sc, ops)) {
                         Ok(()) => {
                             copied = self.syn_data(g, &mut out, m);
