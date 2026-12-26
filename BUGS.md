@@ -1429,13 +1429,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **net: a netlink bind drops the generic netlink groups it may not
-  join** (C1). `NlSock::bind` (`net/netlink/mod.rs`) binds, then joins
-  only the groups `NlProto::owns` accepts. Linux netlink_bind calls the
-  protocol's bind for each group first (genl_bind: ENOENT) and fails
-  with nothing joined and the socket unbound, as NETLINK_ADD_MEMBERSHIP
-  does here (`membership`). Check every requested group before the
-  socket is inserted.
 - **net: RTM_DELLINK follows IFLA_NET_NS_PID/FD and has other errnos**
   (C1). `dellink` (`net/netlink/rtnetlink/link.rs`) resolves a namespace
   from the attributes (`link_get_net`) and deletes the device there;
