@@ -352,9 +352,14 @@ fn calls_and_control() {
 // Verifier
 
 use super::verifier::{
-    ArgType, CtxAccess, HelperProto, Kind, MapMeta, RetType, Verified, verify, verify_with_maps,
+    ArgType, CtxAccess, HelperProto, Kind, MapMeta, RetType, Verified, verify_with_maps,
 };
 use crate::util::error::KernelError;
+
+/// Check a program that references no map
+fn verify(insns: &[BpfInsn], kind: &Kind, max: usize) -> Result<Verified, KernelError> {
+    verify_with_maps(insns, kind, &[], max)
+}
 
 const KIND: Kind = Kind {
     ctx: CtxAccess::Flat(64),
@@ -595,16 +600,158 @@ impl cl::Env for Pkt {
     }
 }
 
-/// seccomp_data-like words (classic Env, LDX_W_ABS)
+/// seccomp_data-like words (LDX_W_ABS)
 struct Words([u8; 64]);
 
-impl cl::Env for Words {
+impl cl::Env for Words {}
+
+/// What the classic interpreter reads: a classic `Env`, and the
+/// native-endian context word at offset `k` (LDX_W_ABS), which a
+/// converted program loads from its context
+trait Oracle: cl::Env {
+    fn word(&self, k: u32) -> Option<u32> {
+        let _ = k;
+        None
+    }
+}
+
+impl Oracle for Pkt {}
+
+impl Oracle for Words {
     fn word(&self, k: u32) -> Option<u32> {
         let k = k as usize;
         let w = self.0.get(k..k + 4)?;
         Some(u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
     }
 }
+
+/// The classic interpreter (Linux before bpf_convert_filter): the
+/// oracle converted programs are compared with
+mod oracle {
+    use super::cl::*;
+    use super::{CInsn, Oracle};
+
+    fn size_of(code: u16) -> usize {
+        match code & 0x18 {
+            W => 4,
+            H => 2,
+            _ => 1,
+        }
+    }
+
+    fn alu(op: u16, a: u32, v: u32) -> Option<u32> {
+        Some(match op {
+            ADD => a.wrapping_add(v),
+            SUB => a.wrapping_sub(v),
+            MUL => a.wrapping_mul(v),
+            DIV => a.checked_div(v)?,
+            MOD => a.checked_rem(v)?,
+            AND => a & v,
+            OR => a | v,
+            XOR => a ^ v,
+            LSH => a.wrapping_shl(v),
+            RSH => a.wrapping_shr(v),
+            _ => a.wrapping_neg(),
+        })
+    }
+
+    fn jump(op: u16, a: u32, v: u32) -> bool {
+        match op {
+            JEQ => a == v,
+            JGT => a > v,
+            JGE => a >= v,
+            _ => a & v != 0,
+        }
+    }
+
+    /// LD|ABS at `k`: an ancillary value or a packet load
+    fn ld_abs<E: Oracle>(env: &E, code: u16, k: u32, a: u32, x: u32) -> Option<u32> {
+        if anc_known(k) {
+            let ad = k.wrapping_sub(SKF_AD_OFF as u32);
+            return Some(if ad == ad::ALU_XOR_X {
+                a ^ x
+            } else {
+                env.anc(ad)
+            });
+        }
+        env.load(k as i32, size_of(code))
+    }
+
+    /// What one instruction does to the program counter
+    enum Step {
+        Next,
+        Skip(usize),
+        Ret(u32),
+    }
+
+    /// A, X and the scratch memory
+    #[derive(Default)]
+    struct Machine {
+        a: u32,
+        x: u32,
+        mem: [u32; BPF_MEMWORDS as usize],
+    }
+
+    impl Machine {
+        /// Execute `f`; None for a failed load or a division by zero
+        fn exec<E: Oracle>(&mut self, f: &CInsn, env: &E) -> Option<Step> {
+            let src = if f.code & X != 0 { self.x } else { f.k };
+            match f.code & 0x07 {
+                LD => {
+                    self.a = match f.code & 0xe0 {
+                        IMM => f.k,
+                        MEM => self.mem[f.k as usize],
+                        LEN => env.pkt_len(),
+                        ABS => ld_abs(env, f.code, f.k, self.a, self.x)?,
+                        IND => env.load(self.x.wrapping_add(f.k) as i32, size_of(f.code))?,
+                        _ => return None,
+                    }
+                }
+                LDX if f.code == LDX_W_ABS => self.a = env.word(f.k)?,
+                LDX => {
+                    self.x = match f.code & 0xe0 {
+                        IMM => f.k,
+                        MEM => self.mem[f.k as usize],
+                        LEN => env.pkt_len(),
+                        MSH => (env.load(f.k as i32, 1)? & 0xf) << 2,
+                        _ => return None,
+                    }
+                }
+                ST => self.mem[f.k as usize] = self.a,
+                STX => self.mem[f.k as usize] = self.x,
+                ALU => self.a = alu(f.code & 0xf0, self.a, src)?,
+                JMP if f.code == JMP | JA => return Some(Step::Skip(f.k as usize)),
+                JMP => {
+                    let taken = jump(f.code & 0xf0, self.a, src);
+                    return Some(Step::Skip(if taken { f.jt } else { f.jf } as usize));
+                }
+                RET if f.code & A != 0 => return Some(Step::Ret(self.a)),
+                RET => return Some(Step::Ret(f.k)),
+                _ if f.code == MISC | TAX => self.x = self.a,
+                _ => self.a = self.x,
+            }
+            Some(Step::Next)
+        }
+    }
+
+    /// Run a checked classic program: its return value, 0 on a failed load
+    pub fn run<E: Oracle>(insns: &[CInsn], env: &E) -> u32 {
+        let mut m = Machine::default();
+        let mut pc = 0;
+        while let Some(f) = insns.get(pc) {
+            pc += 1;
+            match m.exec(f, env) {
+                Some(Step::Next) => {}
+                Some(Step::Skip(n)) => pc += n,
+                Some(Step::Ret(v)) => return v,
+                None => return 0,
+            }
+        }
+        0
+    }
+}
+
+use oracle::run as cl_run;
 
 const fn c(code: u16, jt: u8, jf: u8, k: u32) -> CInsn {
     CInsn { code, jt, jf, k }
@@ -758,7 +905,7 @@ fn differential_socket() {
                 data,
                 salt: r.next() as u32,
             };
-            assert_eq!(cl::run(&p, &env), convert::run(&e, &[], &env), "{p:?}");
+            assert_eq!(cl_run(&p, &env), convert::run(&e, &[], &env), "{p:?}");
         }
     }
 }
@@ -777,7 +924,7 @@ fn differential_seccomp() {
                 *b = r.next() as u8;
             }
             let env = Words(w);
-            assert_eq!(cl::run(&p, &env), convert::run(&e, &w, &env), "{p:?}");
+            assert_eq!(cl_run(&p, &env), convert::run(&e, &w, &env), "{p:?}");
         }
     }
 }
@@ -873,7 +1020,7 @@ fn verifier_ptr_overflow_and_cross_slot_atomic() {
         BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
         BpfInsn::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
     ];
-    assert!(super::verifier::verify(&add_ovf, &kind, 64).is_err());
+    assert!(verify(&add_ovf, &kind, 64).is_err());
 
     // R1 -= i64::MIN; R0 = 0; EXIT
     let sub_min = [
@@ -883,7 +1030,7 @@ fn verifier_ptr_overflow_and_cross_slot_atomic() {
         BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
         BpfInsn::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
     ];
-    assert!(super::verifier::verify(&sub_min, &kind, 64).is_err());
+    assert!(verify(&sub_min, &kind, 64).is_err());
 
     // Spill ctx pointer at [fp-8], init [fp-16] = 0, then 8-byte atomic at [fp-12]
     // spanning slots -16..-8 and -8..0 must be rejected.
@@ -895,7 +1042,7 @@ fn verifier_ptr_overflow_and_cross_slot_atomic() {
         BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
         BpfInsn::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
     ];
-    assert!(super::verifier::verify(&cross_atomic, &kind, 64).is_err());
+    assert!(verify(&cross_atomic, &kind, 64).is_err());
 }
 
 // Maps in programs: verifier & interpreter

@@ -1400,18 +1400,13 @@ layout (file splits and moves), C6 redesign.
   this reorders early boot.
 - **gfx: history banner in a comment** (C2). `gfx/mod.rs` has a "from
   graphics module" banner. Delete it.
-- **ns, bpf, module, cgroup: dead branches and forwarders** (C2).
-  `SUPPORTED_NS_FLAGS` equals `CLONE_NS_FLAGS`, so its check is dead;
-  `BpfHashMap::update` masks BPF_F_LOCK after `update_flags_ok` rejects
-  it; `hk_ts_from` and `current_loading_module` only forward;
+- **module, cgroup: dead branches and forwarders** (C2). `hk_ts_from`
+  and `current_loading_module` only forward;
   `ModInfo.license`/`depends` are never read;
   `CgroupRoot::get_controller` always returns `Some`. Delete.
 - **util: production API that only unit tests use** (C2). `kstrtoint`,
   `Minmax::running_max`, the unsafe `RbTree::remove`, `bytes::be16`,
-  `ElfExecutable.end`, and the classic BPF interpreter `classic::run`
-  (`bpf/classic.rs`) with the production `impl Env for SeccompData`
-  only it uses. Delete; keep the interpreter as a test oracle in the
-  tests module.
+  `ElfExecutable.end`. Delete.
 - **seccomp: raw errno literal** (C2). `seccomp/check.rs` encodes ENOSYS
   as the literal -38 in the SECCOMP_RET_USER_NOTIF verdict
   (`Verdict::Ret`) and in `trace`. Derive both from
@@ -1420,11 +1415,11 @@ layout (file splits and moves), C6 redesign.
   (C2). `read_struct<T: Copy>` (`module/elf.rs`) does `read_unaligned`
   with only a length check; `doc/UNSAFE.md` bounds byte views by the Pod
   traits. Bound it by `FromBytes` or use the `util/pod.rs` reader.
-- **module, bpf, util: comments describe other code** (C2). `BpfHashMap`
-  (doc says BTreeMap; it is a chained `Htab`); `module/fs_dio.rs` (a
-  nonexistent `VfatAio`); `module::current_loading_module`; stray
-  section numbers in `module/drv_exports/`; `util/textbuf.rs`,
-  `util/kalloc.rs`. Rewrite to current behaviour.
+- **module, util: comments describe other code** (C2).
+  `module/fs_dio.rs` (a nonexistent `VfatAio`);
+  `module::current_loading_module`; stray section numbers in
+  `module/drv_exports/`; `util/textbuf.rs`, `util/kalloc.rs`. Rewrite to
+  current behaviour.
 - **cgroup, ipc: comments describe other code** (C2). The
   `cgroup/mod.rs` header (leaf-only tasks, a working freezer) and
   `Cgroup.tasks`; `ipc/mod.rs` (Mutex/RwLock for the spinlock

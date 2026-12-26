@@ -249,10 +249,8 @@ impl Drop for MapCharge {
 
 // BPF Hash Map
 
-/// Hash map implementation using BTreeMap
-///
-/// Keys and values are stored as byte vectors. BTreeMap is used instead
-/// of HashMap because HashMap isn't available in alloc.
+/// Hash map (Linux BPF_MAP_TYPE_HASH, kernel/bpf/hashtab.c): a
+/// preallocated chained table of byte-string keys and values
 pub struct BpfHashMap {
     /// The table, every element preallocated at create (Linux htab
     /// prealloc_init): an update takes one from the free list and copies
@@ -463,13 +461,13 @@ impl BpfMapOps for BpfHashMap {
         let h = t.key_hash(key);
         // Linux htab check_flags
         if let Some(e) = self.find(&t, key, h) {
-            if flags & !BPF_F_LOCK == BPF_NOEXIST {
+            if flags == BPF_NOEXIST {
                 return Err(KernelError::AlreadyExists);
             }
             self.value_of(&mut t, e).copy_from_slice(value);
             return Ok(());
         }
-        if flags & !BPF_F_LOCK == BPF_EXIST {
+        if flags == BPF_EXIST {
             return Err(KernelError::NotFound);
         }
         // Full (Linux htab: E2BIG): the free list is empty

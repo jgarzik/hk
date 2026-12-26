@@ -49,15 +49,9 @@ pub struct SeccompFilter {
     prev: Option<Arc<SeccompFilter>>,
 }
 
-/// seccomp_data words (LDX_W_ABS; the classic interpreter's view)
-impl classic::Env for SeccompData {
-    fn word(&self, k: u32) -> Option<u32> {
-        let b = crate::util::pod::IntoBytes::as_bytes(self);
-        let k = k as usize;
-        let w = b.get(k..k.checked_add(4)?)?;
-        Some(u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
-    }
-}
+/// A seccomp filter reads seccomp_data alone, its converted program's
+/// context: no packet, no ancillary values
+impl classic::Env for SeccompData {}
 
 /// What seccomp allows of a checked program, rewriting the seccomp_data
 /// loads (Linux seccomp_check_filter)

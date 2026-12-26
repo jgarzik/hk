@@ -1,19 +1,21 @@
 //! Classic BPF (struct sock_filter): Linux's checker (net/core/filter.c
-//! bpf_check_classic, check_load_and_stores) and the classic interpreter
+//! bpf_check_classic, check_load_and_stores)
 //!
 //! Socket filters and seccomp both start here. A program is checked once
 //! when it is installed: known opcodes only, forward jumps inside the
 //! program, scratch-memory indices below 16 and every slot stored before
 //! it is loaded on all paths, no division by a zero constant, shifts
 //! below 32, a RET last. Running it is then bounded by its length (jumps
-//! only go forward).
+//! only go forward). A checked program runs converted to eBPF
+//! (`convert`).
 //!
 //! What a program reads besides A, X and M[] comes from an `Env`: the
-//! packet (big-endian loads, the length, ancillary values) for sockets,
-//! the seccomp_data words for seccomp. An out-of-range load or a
-//! division by a zero X ends the program with 0.
+//! packet (big-endian loads, the length, ancillary values) for sockets;
+//! seccomp's seccomp_data words are loads from the converted program's
+//! context. An out-of-range load or a division by a zero X ends the
+//! program with 0.
 //!
-//! No locks: programs are immutable and runs keep state on the stack.
+//! No locks: programs are immutable.
 
 use crate::util::error::KernelError;
 
@@ -116,7 +118,7 @@ impl Insn {
     }
 }
 
-/// What a running program reads besides A, X and M[]
+/// What a running program reads besides A, X, M[] and its context
 pub trait Env {
     /// Packet length (LD/LDX LEN)
     fn pkt_len(&self) -> u32 {
@@ -131,18 +133,6 @@ pub trait Env {
     fn anc(&self, ad: u32) -> u32 {
         let _ = ad;
         0
-    }
-    /// Native-endian context word at offset `k` (LDX_W_ABS)
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by classic BPF interpreter in tests and implemented by seccomp::filter"
-        )
-    )]
-    fn word(&self, k: u32) -> Option<u32> {
-        let _ = k;
-        None
     }
 }
 
@@ -273,133 +263,4 @@ pub fn check(insns: &[Insn]) -> Result<(), KernelError> {
         return Err(KernelError::InvalidArgument);
     }
     check_mem(insns)
-}
-
-// Interpreter
-
-#[cfg(test)]
-fn size_of(code: u16) -> usize {
-    match code & 0x18 {
-        W => 4,
-        H => 2,
-        _ => 1,
-    }
-}
-
-#[cfg(test)]
-fn alu(op: u16, a: u32, v: u32) -> Option<u32> {
-    Some(match op {
-        ADD => a.wrapping_add(v),
-        SUB => a.wrapping_sub(v),
-        MUL => a.wrapping_mul(v),
-        DIV => a.checked_div(v)?,
-        MOD => a.checked_rem(v)?,
-        AND => a & v,
-        OR => a | v,
-        XOR => a ^ v,
-        LSH => a.wrapping_shl(v),
-        RSH => a.wrapping_shr(v),
-        _ => a.wrapping_neg(),
-    })
-}
-
-#[cfg(test)]
-fn jump(op: u16, a: u32, v: u32) -> bool {
-    match op {
-        JEQ => a == v,
-        JGT => a > v,
-        JGE => a >= v,
-        _ => a & v != 0,
-    }
-}
-
-/// LD|ABS at `k`: an ancillary value or a packet load
-#[cfg(test)]
-fn ld_abs<E: Env>(env: &E, code: u16, k: u32, a: u32, x: u32) -> Option<u32> {
-    if anc_known(k) {
-        let ad = k.wrapping_sub(SKF_AD_OFF as u32);
-        return Some(if ad == ad::ALU_XOR_X {
-            a ^ x
-        } else {
-            env.anc(ad)
-        });
-    }
-    env.load(k as i32, size_of(code))
-}
-
-/// What one instruction does to the program counter
-#[cfg(test)]
-enum Step {
-    Next,
-    Skip(usize),
-    Ret(u32),
-}
-
-/// A, X and the scratch memory
-#[cfg(test)]
-#[derive(Default)]
-struct Machine {
-    a: u32,
-    x: u32,
-    mem: [u32; BPF_MEMWORDS as usize],
-}
-
-#[cfg(test)]
-impl Machine {
-    /// Execute `f`; None for a failed load or a division by zero
-    fn exec<E: Env>(&mut self, f: &Insn, env: &E) -> Option<Step> {
-        let src = if f.code & X != 0 { self.x } else { f.k };
-        match f.code & 0x07 {
-            LD => {
-                self.a = match f.code & 0xe0 {
-                    IMM => f.k,
-                    MEM => self.mem[f.k as usize],
-                    LEN => env.pkt_len(),
-                    ABS => ld_abs(env, f.code, f.k, self.a, self.x)?,
-                    IND => env.load(self.x.wrapping_add(f.k) as i32, size_of(f.code))?,
-                    _ => return None,
-                }
-            }
-            LDX if f.code == LDX_W_ABS => self.a = env.word(f.k)?,
-            LDX => {
-                self.x = match f.code & 0xe0 {
-                    IMM => f.k,
-                    MEM => self.mem[f.k as usize],
-                    LEN => env.pkt_len(),
-                    MSH => (env.load(f.k as i32, 1)? & 0xf) << 2,
-                    _ => return None,
-                }
-            }
-            ST => self.mem[f.k as usize] = self.a,
-            STX => self.mem[f.k as usize] = self.x,
-            ALU => self.a = alu(f.code & 0xf0, self.a, src)?,
-            JMP if f.code == JMP | JA => return Some(Step::Skip(f.k as usize)),
-            JMP => {
-                let taken = jump(f.code & 0xf0, self.a, src);
-                return Some(Step::Skip(if taken { f.jt } else { f.jf } as usize));
-            }
-            RET if f.code & A != 0 => return Some(Step::Ret(self.a)),
-            RET => return Some(Step::Ret(f.k)),
-            _ if f.code == MISC | TAX => self.x = self.a,
-            _ => self.a = self.x,
-        }
-        Some(Step::Next)
-    }
-}
-
-/// Run a checked program: its return value, 0 on a failed load
-#[cfg(test)]
-pub fn run<E: Env>(insns: &[Insn], env: &E) -> u32 {
-    let mut m = Machine::default();
-    let mut pc = 0;
-    while let Some(f) = insns.get(pc) {
-        pc += 1;
-        match m.exec(f, env) {
-            Some(Step::Next) => {}
-            Some(Step::Skip(n)) => pc += n,
-            Some(Step::Ret(v)) => return v,
-            None => return 0,
-        }
-    }
-    0
 }
