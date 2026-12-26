@@ -101,7 +101,7 @@ impl OptIn {
     /// The first `max` bytes
     pub fn bytes(&self, max: usize) -> Result<Vec<u8>, KernelError> {
         let n = self.len.min(max);
-        let mut v = alloc::vec![0u8; n];
+        let mut v = crate::util::kmem::try_vec(n, 0u8)?;
         if n > 0 {
             copy_from_user(&mut v, self.ptr, n).map_err(|_| KernelError::BadAddress)?;
         }

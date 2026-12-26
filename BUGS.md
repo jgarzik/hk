@@ -1550,11 +1550,6 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
-- **net: `OptIn::bytes` cannot fail** (C1). `OptIn::bytes`
-  (`net/socket.rs`) makes its buffer with `vec!`, of a size the caller
-  gives: `read_fprog` (`net/core/filter.rs`) asks for a whole classic
-  program. Linux copy_bpf_fprog_from_user and memdup_sockptr return
-  ENOMEM. Use `kmem::try_vec`.
 - **net: ipv6: a queued ICMPv6 error forgets the error packet's hop
   limit, class and destination** (C1). `af_inet6::ipv6_icmp_error`
   fills `RxInfo` with ttl and tos 0 and the quoted packet's source as
