@@ -199,16 +199,13 @@ fn boot_platform_smp() {
         CurrentArch::power_init(power_info);
     }
 
+    // An invariant of the boot, as the platform tables above are:
+    // without its interrupt controller the kernel has no timer, clock
+    // or other CPU
     // SAFETY: the interrupt controller's registers from ACPI/DTB
-    let ic_virt = match unsafe {
-        crate::mm::pgtable::ioremap::ioremap(platform.interrupt_controller_base, 4096)
-    } {
-        Ok(v) => v,
-        Err(e) => {
-            printkln!("SMP: Failed to ioremap interrupt controller: {:?}", e);
-            return;
-        }
-    };
+    let ic_virt =
+        unsafe { crate::mm::pgtable::ioremap::ioremap(platform.interrupt_controller_base, 4096) }
+            .unwrap_or_else(|e| panic!("cannot map the interrupt controller: {e:?}"));
     // SAFETY: the controller just mapped, on the BSP, once
     unsafe { CurrentArch::init_local_interrupt_controller(ic_virt as u64) };
 

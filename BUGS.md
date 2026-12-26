@@ -1281,11 +1281,6 @@ layout (file splits and moves), C6 redesign.
   rejects a negative one only in the read and level actions, and checks
   permission first; hk rejects for every action, before the permission
   check. Mirror do_syslog; add a boot_tester case.
-- **boot: boot continues after the interrupt controller fails to map**
-  (C1). `boot_platform_smp` (`main.rs`) prints and returns on the
-  ioremap error, skipping interrupt controller, timer, timekeeper,
-  random and SMP setup; the failure shows later, elsewhere. Panic there,
-  as the same function does for missing platform info.
 - **io: anonymous pipe read end hides POLLHUP while data is buffered**
   (C1). `PipeReadFileOps::poll` (`io/pipe.rs`) sets POLLHUP only when
   the mask is empty; Linux pipe_poll sets it whenever there are no
