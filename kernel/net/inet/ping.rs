@@ -8,7 +8,7 @@
 //! `CAP_NET_RAW` bypass). The local "port" is the echo identifier: `bind` picks
 //! it (`0` = next free from the per-namespace rover under `PING_TABLE.lock`),
 //! the kernel writes it into every request, and echo replies are demultiplexed
-//! by `(net, family, ident)` (plus bound address, connected peer, and device).
+//! by `(net, family, ident)` (plus bound address and device).
 //! Both families share one family-aware RCU hash table (`PING_TABLE`) and
 //! zero-copy `dgram::RxQueue` delivery (with `filter_trim_cap`, receive memory
 //! accounting, and timestamps).
@@ -987,14 +987,15 @@ fn ping_unhash(s: &PingSock, ident: u16) {
     }
 }
 
-/// Socket of `(net, family)` for identifier `ident` of a packet from `raddr`
-/// to `daddr` received on `dif` (Linux `ping_lookup`: the first match, under
-/// RCU), with a reference taken under the guard (`sock_hold`).
+/// Socket of `(net, family)` for identifier `ident` of a packet to `daddr`
+/// received on `dif` (Linux `ping_lookup`: the first match, under RCU), with
+/// a reference taken under the guard (`sock_hold`). Who sent the packet
+/// plays no part, connected socket or not: a reply may come from another
+/// address than the request went to, an error from a router on the way.
 fn ping_lookup(
     net: &NetNamespace,
     family: Family,
     ident: u16,
-    raddr: IpAddr,
     daddr: IpAddr,
     dif: u32,
 ) -> Option<Arc<PingSock>> {
@@ -1007,13 +1008,12 @@ fn ping_lookup(
         if dev != 0 && dev != dif {
             return false;
         }
-        match (&s.v6, raddr, daddr) {
-            (None, IpAddr::V4(_), IpAddr::V4(d)) => {
+        match (&s.v6, daddr) {
+            (None, IpAddr::V4(d)) => {
                 let a = s.inet.get();
                 a.sport == ident && (a.rcv_saddr.is_unspecified() || a.rcv_saddr == d)
             }
-            (Some(Ping6 { addr, .. }), IpAddr::V6(r), IpAddr::V6(d)) => {
-                let connected = s.connected.load(Ordering::Acquire);
+            (Some(Ping6 { addr, .. }), IpAddr::V6(d)) => {
                 let st = *addr.lock();
                 if !st.bound || st.sport != ident {
                     return false;
@@ -1022,9 +1022,6 @@ fn ping_lookup(
                     return false;
                 }
                 if st.lscope != 0 && dif != 0 && st.lscope != dif {
-                    return false;
-                }
-                if connected && !st.raddr.is_unspecified() && st.raddr != r {
                     return false;
                 }
                 true
@@ -1044,23 +1041,18 @@ fn ping_rcv_common(net: &NetNamespace, family: Family, skb: &SkBuff) {
     let Some(ident) = skb.view().be16(4) else {
         return;
     };
-    let (raddr, daddr) = match family {
-        Family::Inet => {
-            let (s, d) = skb
-                .v4()
-                .map_or((Ipv4Addr(0), Ipv4Addr(0)), |m| (m.saddr, m.daddr));
-            (IpAddr::V4(s), IpAddr::V4(d))
-        }
+    let daddr = match family {
+        Family::Inet => IpAddr::V4(skb.v4().map_or(Ipv4Addr(0), |m| m.daddr)),
         Family::Inet6 => {
             let Some(m) = skb.v6() else {
                 return;
             };
-            (IpAddr::V6(m.saddr), IpAddr::V6(m.daddr))
+            IpAddr::V6(m.daddr)
         }
         Family::Unspec => return,
     };
     let dif = skb.dev.as_ref().map_or(0, |d| d.ifindex());
-    let Some(s) = ping_lookup(net, family, ident, raddr, daddr, dif) else {
+    let Some(s) = ping_lookup(net, family, ident, daddr, dif) else {
         return;
     };
     let info = RxInfo::of(net, skb);
@@ -1090,14 +1082,8 @@ pub fn ping_err(net: &NetNamespace, e: &IcmpErr<'_>) {
         return;
     }
     let ident = u16::from_be_bytes([l4[4], l4[5]]);
-    let Some(s) = ping_lookup(
-        net,
-        Family::Inet,
-        ident,
-        IpAddr::V4(e.rx.saddr_v4()),
-        IpAddr::V4(e.rx.daddr_v4()),
-        e.rx.ifindex,
-    ) else {
+    let to = IpAddr::V4(e.rx.daddr_v4());
+    let Some(s) = ping_lookup(net, Family::Inet, ident, to, e.rx.ifindex) else {
         return;
     };
     if s.v6.is_some() {
@@ -1125,15 +1111,15 @@ pub fn ping_err(net: &NetNamespace, e: &IcmpErr<'_>) {
 
 /// An ICMPv6 error about one of our echo requests (Linux `ping_err`
 /// from icmpv6_err): its socket is found by the request's identifier
-/// and the addresses of the error itself.
+/// and the address the error itself was sent to.
 pub fn ping6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
     let l4 = e.l4();
     if l4[0] != icmp6_ty::ECHO_REQUEST || l4[1] != 0 {
         return;
     }
     let ident = u16::from_be_bytes([l4[4], l4[5]]);
-    let (from, to) = (IpAddr::V6(e.offender), IpAddr::V6(e.to));
-    let Some(s) = ping_lookup(net, Family::Inet6, ident, from, to, e.ifindex) else {
+    let to = IpAddr::V6(e.to);
+    let Some(s) = ping_lookup(net, Family::Inet6, ident, to, e.ifindex) else {
         return;
     };
     let Some(Ping6 { inet6, .. }) = &s.v6 else {

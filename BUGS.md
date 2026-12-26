@@ -225,6 +225,22 @@ Raw IPv6 sockets (`net/inet/raw.rs`):
 - A checksum that comes out as zero for a UDP packet is sent as zero
   (`sendmsg6`); Linux rawv6_push_pending_frames sends 0xffff.
 
+Scoped IPv6 addresses (`lscope` and `rscope` of `TcpAddr`, `UdpAddr`,
+`Raw6State` and `Ping6Addr`):
+- A bind or connect to a link-local address keeps its scope in the
+  protocol's own address state and leaves the socket's device
+  (`Sock::bound_dev_if`) alone. Linux keeps no scope: both set
+  sk_bound_dev_if (__inet6_bind, ping_check_bind_addr,
+  __ip6_datagram_connect, tcp_v6_connect), which SO_BINDTOIFINDEX and
+  SO_BINDTODEVICE then read, getsockname and getpeername take
+  sin6_scope_id from (ipv6_iface_scope_id), and a datagram disconnect
+  clears (__udp_disconnect). In hk the two options read no device, a
+  socket that disconnects keeps its bound scope, and a UDP, raw or
+  ping socket bound to a link-local address sends to an unscoped
+  link-local one with no device to go out of (`sendmsg6`). One device
+  per socket belongs with the single address tuple (C6, several
+  socket-address models).
+
 Netlink (`net/netlink/`):
 - A new link is announced before and after its flags. A veth whose peer
   is asked to be up is created (Linux: ENOTCONN, the peer being opened

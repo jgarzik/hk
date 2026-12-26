@@ -108,7 +108,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-fn add_addr6(nl: &mut Nl, ifindex: u32, addr: [u8; 16], prefix: u8) -> i32 {
+pub(super) fn add_addr6(nl: &mut Nl, ifindex: u32, addr: [u8; 16], prefix: u8) -> i32 {
     let mut r = Req::new(
         RTM_NEWADDR,
         NLM_F_CREATE | NLM_F_EXCL,
