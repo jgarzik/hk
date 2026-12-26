@@ -993,10 +993,6 @@ impl UartPort {
     }
 
     /// The port's I/O address and type
-    #[cfg_attr(
-        all(target_arch = "aarch64", not(test)),
-        expect(dead_code, reason = "x86-64 only")
-    )]
     pub fn port(&self) -> (u64, i32) {
         let c = self.cfg.lock();
         (c.iobase, c.type_)
