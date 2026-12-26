@@ -2,7 +2,7 @@
 //!
 //! Provides 63 virtual consoles (`/dev/tty1..tty63`, major 4, minors 1..=63),
 //! `/dev/tty0` (major 4, minor 0, following the current foreground console),
-//! the `Consw` renderer interface (`dummycon`, and later `vgacon`/`fbcon`),
+//! the `Consw` renderer interface (`dummycon`, `vgacon`, `fbcon`),
 //! and the `vt` kernel console driver (`console=tty0` / `console=ttyN`).
 
 pub mod console;

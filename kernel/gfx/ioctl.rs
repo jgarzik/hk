@@ -678,7 +678,8 @@ fn handle_getconnector(
     conn_cmd.mm_width = connector.mm_width;
     conn_cmd.mm_height = connector.mm_height;
     conn_cmd.subpixel = connector.subpixel;
-    conn_cmd.count_props = 0; // No properties for now
+    // No KMS properties (BUGS.md, "DRM gaps")
+    conn_cmd.count_props = 0;
 
     write_arg(ptr, &conn_cmd)?;
     Ok(0)

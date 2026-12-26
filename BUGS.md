@@ -670,7 +670,9 @@ hub6, where Linux moves the port (uart_change_port).
   goes there); carrier (DCD) loss hangup is implemented for 16550A and
   PL011 (unit-tested in `tty/serial_core.rs`) because QEMU's 16550A
   loopback does not assert `MSR.DDCD`.
-- **Missing:** TIOCSTI, sending a break (TCSBRK 0), packet mode,
+- **Missing:** an open that waits for carrier (Linux
+  tty_port_block_til_ready, without CLOCAL and O_NONBLOCK), TIOCSTI,
+  sending a break (TCSBRK 0), packet mode,
   VLNEXT/VREPRINT/VDISCARD, ECHOPRT, IUCLC/OLCUC, IMAXBEL,
   PARMRK and parity/break input handling, hardware CTS TX throttling
   under CRTSCTS (IXOFF throttles by STOP/START; PL011 sets CR.CTSEN/RTSEN).
@@ -678,6 +680,20 @@ hub6, where Linux moves the port (uart_change_port).
   PL011 has no startup or
   shutdown (Linux pl011_startup/pl011_shutdown): its interrupts stay
   on while the port is down.
+- **VT setterm sequences:** the Linux-private `CSI ... ]` sequences
+  (`tty/vt/parse.rs`; Linux setterm_command: underline and half-bright
+  colours, bell pitch and duration, blank interval, VESA power-down,
+  bring a console to the front) are accepted and ignored.
+
+## DRM gaps
+
+**Location:** `gfx/`.
+
+- **No KMS properties:** `DRM_IOCTL_MODE_GETCONNECTOR`
+  (`handle_getconnector`, `gfx/ioctl.rs`) reports `count_props` 0, and
+  there is no GETPROPERTY, OBJ_GETPROPERTIES or SETPROPERTY ioctl
+  (Linux drm_mode_getconnector, drm_mode_object.c): no DPMS or EDID
+  property for userspace.
 
 ## Futex gaps
 
@@ -1374,6 +1390,16 @@ layout (file splits and moves), C6 redesign.
   tentative address or draws the defending advertisement. Drop it when
   the source is unspecified and the destination is not solicited-node
   multicast.
+- **gfx: the built-in console font is not CP437 above 0x7F** (C1).
+  `FONT_8X16_DATA` (`gfx/font.rs`), fbcon's font until user space loads
+  one, has the PC glyphs for 0x00-0x7F only: above that it has a
+  horizontal line at 0x80, block elements at 0xB0-0xB4 and 0xDB-0xDF,
+  and blank glyphs. The VT maps Unicode to font positions through the
+  CP437 table (`default_unimap_pairs`, `tty/vt/consolemap.rs`), so
+  accented letters and box-drawing characters draw blank or as the wrong
+  block on a framebuffer console. Linux's built-in font_vga_8x16
+  (lib/fonts/font_8x16.c) has all of CP437. Fill in the upper half from
+  it.
 
 ### C2 hygiene
 - **fs: safe mount-propagation helpers dereference raw mount pointers**

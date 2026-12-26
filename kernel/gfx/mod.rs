@@ -447,7 +447,7 @@ pub fn init() {
     crate::printkln!("gfx: subsystem initialized");
 }
 
-// Framebuffer Types (from graphics module)
+// Framebuffer Types
 
 /// Pixel format enumeration
 ///
