@@ -1502,12 +1502,6 @@ impl Inode {
         self.iflag(iflags::S_APPEND)
     }
 
-    /// Mark an inode append-only (`S_APPEND`)
-    #[cfg_attr(not(test), expect(dead_code, reason = "S_APPEND setter for chattr/+a"))]
-    pub fn set_append(&self, on: bool) {
-        self.set_iflag(iflags::S_APPEND, on);
-    }
-
     /// Mark a removed directory dead (caller holds its i_rwsem)
     pub fn set_dead(&self) {
         self.set_iflag(iflags::S_DEAD, true);
@@ -2977,7 +2971,7 @@ mod tests {
         i.set_swapfile(false);
 
         // S_APPEND refuses mode/uid/gid/size/explicit-times/touch with EPERM
-        i.set_append(true);
+        i.set_iflag(iflags::S_APPEND, true);
         assert_eq!(
             setattr_prepare_as(
                 &owner,

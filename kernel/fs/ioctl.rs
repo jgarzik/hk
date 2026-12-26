@@ -36,20 +36,6 @@ impl IocDir {
             _ => Self::ReadWrite,
         }
     }
-
-    /// True if the command reads data from kernel to user (`_IOC_READ`).
-    #[cfg(test)]
-    #[inline]
-    pub const fn is_read(self) -> bool {
-        matches!(self, Self::Read | Self::ReadWrite)
-    }
-
-    /// True if the command writes data from user to kernel (`_IOC_WRITE`).
-    #[cfg(test)]
-    #[inline]
-    pub const fn is_write(self) -> bool {
-        matches!(self, Self::Write | Self::ReadWrite)
-    }
 }
 
 /// Typed 32-bit Linux ioctl command number (`_IOC(dir, type, nr, size)`).
@@ -93,13 +79,6 @@ impl IoctlCmd {
                 | ((ty as u32) << Self::TYPE_SHIFT)
                 | ((nr as u32) << Self::NR_SHIFT),
         )
-    }
-
-    /// Encode Linux `_IO(ty, nr)`.
-    #[cfg(test)]
-    #[inline]
-    pub const fn io(ty: u8, nr: u8) -> Self {
-        Self::ioc(IocDir::None, ty, nr, 0)
     }
 
     /// Encode Linux `_IOR(ty, nr, T)`.
@@ -278,24 +257,19 @@ mod tests {
         assert_eq!(rtc_rd.ty(), b'p');
         assert_eq!(rtc_rd.nr(), 0x09);
         assert_eq!(rtc_rd.size(), 36);
-        assert!(rtc_rd.dir().is_read());
-        assert!(!rtc_rd.dir().is_write());
 
         // TIOCSPTLCK = _IOW('T', 0x31, i32) = 0x4004_5431
         let sptlck = IoctlCmd::iow::<i32>(b'T', 0x31);
         assert_eq!(sptlck.raw(), 0x4004_5431);
         assert_eq!(sptlck.dir(), IocDir::Write);
-        assert!(sptlck.dir().is_write());
-        assert!(!sptlck.dir().is_read());
 
         // DRM _IOWR('d', 0x00, [u64; 9]) (72 bytes) = 0xc048_6400
         let drm = IoctlCmd::iowr::<[u64; 9]>(b'd', 0x00);
         assert_eq!(drm.raw(), 0xc048_6400);
         assert_eq!(drm.dir(), IocDir::ReadWrite);
-        assert!(drm.dir().is_read() && drm.dir().is_write());
 
         // _IO('T', 0x41) = 0x5441
-        let peer = IoctlCmd::io(b'T', 0x41);
+        let peer = IoctlCmd::ioc(IocDir::None, b'T', 0x41, 0);
         assert_eq!(peer.raw(), 0x5441);
         assert_eq!(peer.dir(), IocDir::None);
         assert_eq!(peer.size(), 0);

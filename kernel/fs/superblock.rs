@@ -808,12 +808,6 @@ pub fn iterate_supers(f: impl FnMut(&Arc<SuperBlock>)) {
     walk(f, |l| &l.supers, super_lock_shared);
 }
 
-/// `f` on every superblock of `fs_type` (Linux iterate_supers_type)
-#[cfg(test)]
-pub fn iterate_supers_type(fs_type: &'static FileSystemType, f: impl FnMut(&Arc<SuperBlock>)) {
-    walk(f, |l| fs_type.fs_supers.access(l), super_lock_shared);
-}
-
 /// `f` on every running superblock of `fs_type`, each held by an active
 /// reference taken without s_umount (Linux proc_invalidate_siblings_dcache:
 /// atomic_inc_not_zero(&sb->s_active), then deactivate_super): no wait

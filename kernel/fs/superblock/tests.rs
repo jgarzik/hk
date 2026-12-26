@@ -283,7 +283,11 @@ fn passive_ref_outliving_umount_runs_no_shutdown() {
     assert_eq!(EVICTS.load(Ordering::Relaxed), 1);
     // Walkers no longer reach it
     let mut seen = false;
-    iterate_supers_type(&T1, |sb| seen |= Arc::ptr_eq(sb, &passive));
+    walk(
+        |sb| seen |= Arc::ptr_eq(sb, &passive),
+        |l| T1.fs_supers.access(l),
+        super_lock_shared,
+    );
     assert!(!seen);
     let gone = Arc::downgrade(&passive);
     drop(passive);
