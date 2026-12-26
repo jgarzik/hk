@@ -1568,15 +1568,6 @@ layout (file splits and moves), C6 redesign.
   read sk_state, snd_una and snd_nxt as the owner has them at that
   moment. Publish what the error check reads before the owner receives
   what it sent.
-- **net: ipv6: a duplicate found late ends a detection run that is
-  over** (C1). `Inet6Ifaddr::dad_fail` (`net/inet6/ifaddr.rs`) sets
-  `Dad::Post` and IFA_F_DADFAILED whatever the state, after `recv_ns`
-  and `recv_na` read IFA_F_TENTATIVE with no lock: an address whose run
-  just ended is marked failed and not tentative, and one parked by link
-  down (`Dad::Pre`) never runs detection again. Linux
-  addrconf_dad_failure acts only if addrconf_dad_end finds
-  INET6_IFADDR_STATE_DAD under ifp->lock. Test the state under `meta`
-  and set both flags there.
 - **net: `OptIn::bytes` cannot fail** (C1). `OptIn::bytes`
   (`net/socket.rs`) makes its buffer with `vec!`, of a size the caller
   gives: `read_fprog` (`net/core/filter.rs`) asks for a whole classic

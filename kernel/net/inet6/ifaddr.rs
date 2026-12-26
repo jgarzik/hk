@@ -202,12 +202,20 @@ impl Inet6Ifaddr {
     }
 
     /// Another node has the address (Linux addrconf_dad_failure,
-    /// addrconf_dad_stop): the run is over, and the address stays
-    /// tentative and says why
-    pub fn dad_fail(&self) {
+    /// addrconf_dad_stop): the run under way is over, and the address
+    /// stays tentative and says why; true then. With no run under way
+    /// nothing changes (Linux addrconf_dad_end finds no
+    /// INET6_IFADDR_STATE_DAD): the caller saw the address tentative
+    /// with no lock, and the run has ended or the device gone down
+    /// since.
+    pub fn dad_fail(&self) -> bool {
         let mut m = self.meta.write();
+        if !matches!(m.dad, Dad::Run(_)) {
+            return false;
+        }
         m.dad = Dad::Post;
-        self.set_flag(IFA_F_DADFAILED);
+        self.set_flag(IFA_F_TENTATIVE | IFA_F_DADFAILED);
+        true
     }
 
     /// The device went down under an address that stays on it (Linux
@@ -1053,6 +1061,34 @@ mod tests {
         assert!(failed(&ifa));
         assert!(ifa.dad_end(run));
         assert!(!ifa.is_tentative() && !failed(&ifa));
+    }
+
+    #[test]
+    fn a_duplicate_ends_only_a_run_under_way() {
+        // Seen as the run's time was up: the address is good
+        let ifa = addr(false);
+        let run = ifa.dad_begin();
+        assert!(ifa.dad_end(run));
+        assert!(!ifa.dad_fail());
+        assert_eq!(ifa.dad(), Dad::Post);
+        assert!(!ifa.is_tentative() && !failed(&ifa));
+        // Seen as the device went down: detection runs when it is up
+        let ifa = addr(false);
+        ifa.dad_begin();
+        ifa.dad_park();
+        assert!(!ifa.dad_fail());
+        assert_eq!(ifa.dad(), Dad::Pre);
+        assert!(ifa.is_tentative() && !failed(&ifa));
+        // Before any run: nothing to end
+        let ifa = addr(false);
+        assert!(!ifa.dad_fail());
+        assert_eq!(ifa.dad(), Dad::Pre);
+        assert!(!failed(&ifa));
+        // A run under way ends, the address tentative and failed
+        let run = ifa.dad_begin();
+        assert!(ifa.dad_fail());
+        assert!(ifa.is_tentative() && failed(&ifa));
+        assert!(!ifa.dad_end(run));
     }
 
     #[test]

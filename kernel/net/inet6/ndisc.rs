@@ -464,7 +464,8 @@ pub fn ndisc_rcv(
 
 /// Another node has the tentative address `ifa`: it stays tentative,
 /// not to be used, and says why (Linux addrconf_dad_failure,
-/// addrconf_dad_stop for a permanent address)
+/// addrconf_dad_stop for a permanent address), if its detection still
+/// runs
 fn dad_failure(ifa: &Inet6Ifaddr) {
     ifa.dad_fail();
 }
