@@ -225,14 +225,8 @@ pub fn prctl_get_seccomp() -> i64 {
     i64::from(crate::task::current::current().seccomp_mode())
 }
 
-/// prctl(PR_SET_SECCOMP) handler
-///
-/// # Arguments
-/// * `mode` - Mode to set (SECCOMP_MODE_STRICT or SECCOMP_MODE_FILTER)
-/// * `filter` - Filter program pointer (for FILTER mode)
-///
-/// # Returns
-/// 0 on success
+/// prctl(PR_SET_SECCOMP) handler: `mode` is SECCOMP_MODE_STRICT or
+/// SECCOMP_MODE_FILTER, `filter` the program of the latter
 pub fn prctl_set_seccomp(mode: u64, filter: UserPtr<SockFprog>) -> KernelResult<i64> {
     match mode as u8 {
         SECCOMP_MODE_STRICT => set_seccomp_strict().map(|()| 0),

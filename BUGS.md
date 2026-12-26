@@ -1407,10 +1407,6 @@ layout (file splits and moves), C6 redesign.
 - **util: production API that only unit tests use** (C2). `kstrtoint`,
   `Minmax::running_max`, the unsafe `RbTree::remove`, `bytes::be16`,
   `ElfExecutable.end`. Delete.
-- **seccomp: raw errno literal** (C2). `seccomp/check.rs` encodes ENOSYS
-  as the literal -38 in the SECCOMP_RET_USER_NOTIF verdict
-  (`Verdict::Ret`) and in `trace`. Derive both from
-  `KernelError::NotImplemented`.
 - **module: ELF `read_struct` is safe and generic over any `Copy` type**
   (C2). `read_struct<T: Copy>` (`module/elf.rs`) does `read_unaligned`
   with only a length check; `doc/UNSAFE.md` bounds byte views by the Pod
