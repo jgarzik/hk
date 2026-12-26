@@ -21,6 +21,7 @@ use crate::arch::{CurrentArch, IoremapOps};
 use crate::mm::pgtable::swapper::{self, idx, swapper_phys};
 use crate::mm::pgtable::tlb::flush_tlb_kernel_range;
 use crate::sync::Spinlock;
+use crate::util::bitmap;
 use crate::util::error::KernelError;
 use crate::util::scope::ScopeGuard;
 
@@ -89,28 +90,16 @@ impl<const W: usize> Alloc<W> {
         let hint = self.next_free;
         let p = self
             .find_free_range(hint, Self::PAGES, n)
-            .or_else(|| (hint > 0).then(|| self.find_free_range(0, hint, n))?)?;
-        for q in p..p + n {
-            self.set(q, true);
-        }
+            .or_else(|| self.find_free_range(0, hint, n))?;
+        bitmap::set(&mut self.bitmap, p, n);
         self.next_free = (p + n) % Self::PAGES;
         Some(p)
     }
 
     /// A run of `count` free pages within [start, end)
     fn find_free_range(&self, start: usize, end: usize, count: usize) -> Option<usize> {
-        let mut run = 0;
-        for page in start..end {
-            if self.is_free(page) {
-                run += 1;
-                if run >= count {
-                    return Some(page + 1 - count);
-                }
-            } else {
-                run = 0;
-            }
-        }
-        None
+        let p = bitmap::find_next_zero_area(&self.bitmap, end, start, count);
+        (p + count <= end).then_some(p)
     }
 
     /// Free `n` pages at `p` (pages past the end are ignored)
@@ -118,23 +107,8 @@ impl<const W: usize> Alloc<W> {
         if p >= Self::PAGES {
             return;
         }
-        for q in p..(p + n).min(Self::PAGES) {
-            self.set(q, false);
-        }
+        bitmap::clear(&mut self.bitmap, p, n.min(Self::PAGES - p));
         self.next_free = self.next_free.min(p);
-    }
-
-    fn is_free(&self, page: usize) -> bool {
-        self.bitmap[page / 64] & (1 << (page % 64)) == 0
-    }
-
-    fn set(&mut self, page: usize, used: bool) {
-        let (w, b) = (page / 64, 1u64 << (page % 64));
-        if used {
-            self.bitmap[w] |= b;
-        } else {
-            self.bitmap[w] &= !b;
-        }
     }
 }
 

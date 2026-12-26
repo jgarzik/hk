@@ -26,6 +26,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
+use crate::util::bitmap::{find_next_zero_bit, set_bit, test_and_set_bit};
 use crate::util::cpumask::NR_CPUS;
 
 /// Largest supported ASID space (16-bit ASIDs)
@@ -143,24 +144,24 @@ impl AsidAlloc {
             if self.update_reserved(inner, old, new) {
                 return new;
             }
-            if !test_and_set(&mut inner.map, self.asid(old) as usize) {
+            if !test_and_set_bit(&mut inner.map, self.asid(old) as usize) {
                 return new;
             }
         }
-        let asid = match find_zero(&inner.map, inner.cur_idx, self.count()) {
-            Some(a) => a,
-            None => {
-                let next_gen = generation + self.count() as u64;
-                // Clear all `active[*]` before publishing `next_gen` with
-                // Release so fast-path readers cannot match the new
-                // generation while observing a stale non-zero `active[c]`.
-                self.flush_context(inner);
-                self.generation.store(next_gen, Ordering::Release);
-                generation = next_gen;
-                find_zero(&inner.map, 1, self.count()).expect("no ASID after rollover")
-            }
-        };
-        test_and_set(&mut inner.map, asid);
+        let count = self.count();
+        let mut asid = find_next_zero_bit(&inner.map, count, inner.cur_idx);
+        if asid == count {
+            let next_gen = generation + count as u64;
+            // Clear all `active[*]` before publishing `next_gen` with
+            // Release so fast-path readers cannot match the new
+            // generation while observing a stale non-zero `active[c]`.
+            self.flush_context(inner);
+            self.generation.store(next_gen, Ordering::Release);
+            generation = next_gen;
+            asid = find_next_zero_bit(&inner.map, count, 1);
+            assert!(asid < count, "no ASID after rollover");
+        }
+        set_bit(&mut inner.map, asid);
         inner.cur_idx = asid;
         generation | asid as u64
     }
@@ -182,7 +183,7 @@ impl AsidAlloc {
             if asid == 0 {
                 asid = inner.reserved[c];
             }
-            test_and_set(&mut inner.map, self.asid(asid) as usize);
+            set_bit(&mut inner.map, self.asid(asid) as usize);
             inner.reserved[c] = asid;
         }
         // Bit 0 (the kernel's ASID) may be marked by an idle CPU: harmless
@@ -201,19 +202,6 @@ impl AsidAlloc {
         }
         hit
     }
-}
-
-/// Set bit `n`; whether it was set
-fn test_and_set(map: &mut [u64], n: usize) -> bool {
-    let (w, b) = (n / 64, 1u64 << (n % 64));
-    let was = map[w] & b != 0;
-    map[w] |= b;
-    was
-}
-
-/// The first clear bit at or after `from`, below `count`
-fn find_zero(map: &[u64], from: usize, count: usize) -> Option<usize> {
-    (from..count).find(|&n| map[n / 64] & (1 << (n % 64)) == 0)
 }
 
 #[cfg(test)]

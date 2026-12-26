@@ -9,6 +9,8 @@ use alloc::string::String;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::util::bitmap;
+
 /// Logical CPU ids are below this (Linux CONFIG_NR_CPUS); the CPUs found
 /// at boot are `cpu::nr_cpu_ids()`
 pub const NR_CPUS: usize = 256;
@@ -109,7 +111,8 @@ impl CpuSet {
 
     /// Number of CPUs in the set
     pub fn count(&self) -> u32 {
-        self.0.iter().map(|w| w.count_ones()).sum()
+        // At most NR_CPUS
+        bitmap::weight(&self.0, NR_CPUS) as u32
     }
 
     /// The first `nbits` bits as Linux "%*pb": hex, a comma between
@@ -159,25 +162,23 @@ impl CpuSet {
     /// Every CPU below `n`
     pub fn first(n: u32) -> Self {
         let mut s = CpuSet::default();
-        for cpu in 0..(n as usize).min(NR_CPUS) as u32 {
-            s.set(cpu);
-        }
+        bitmap::set(&mut s.0, 0, (n as usize).min(NR_CPUS));
         s
     }
 
     pub fn set(&mut self, cpu: u32) {
-        let (w, b) = bit(cpu);
-        self.0[w] |= b;
+        debug_assert!((cpu as usize) < NR_CPUS);
+        bitmap::set_bit(&mut self.0, cpu as usize);
     }
 
     pub fn clear(&mut self, cpu: u32) {
-        let (w, b) = bit(cpu);
-        self.0[w] &= !b;
+        debug_assert!((cpu as usize) < NR_CPUS);
+        bitmap::clear_bit(&mut self.0, cpu as usize);
     }
 
     pub fn test(&self, cpu: u32) -> bool {
-        let (w, b) = bit(cpu);
-        self.0[w] & b != 0
+        debug_assert!((cpu as usize) < NR_CPUS);
+        bitmap::test_bit(&self.0, cpu as usize)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -195,7 +196,8 @@ impl CpuSet {
 
     /// The CPUs in the set, in increasing order
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        (0..NR_CPUS as u32).filter(move |&c| self.test(c))
+        // Below NR_CPUS
+        bitmap::iter(&self.0, NR_CPUS).map(|c| c as u32)
     }
 }
 

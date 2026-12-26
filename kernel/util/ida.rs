@@ -12,6 +12,7 @@
 use alloc::vec::Vec;
 
 use crate::sync::IrqSpinlock;
+use crate::util::bitmap::{BITS, clear_bit, find_next_zero_bit, set_bit};
 
 /// An id allocator (Linux struct ida)
 pub struct Ida(IrqSpinlock<Vec<u64>>);
@@ -43,20 +44,12 @@ impl Ida {
     pub fn try_alloc_min(&self, min: u32) -> Result<u32, crate::util::error::KernelError> {
         loop {
             let mut w = self.0.lock();
-            for (i, word) in w.iter_mut().enumerate() {
-                let base = i as u32 * 64;
-                // The bits below `min` count as taken
-                let below = match min.saturating_sub(base) {
-                    0 => 0,
-                    k if k >= 64 => !0,
-                    k => (1u64 << k) - 1,
-                };
-                let free = !(*word | below);
-                if free != 0 {
-                    let b = free.trailing_zeros();
-                    *word |= 1 << b;
-                    return Ok(base + b);
-                }
+            let size = w.len() * BITS;
+            let id = find_next_zero_bit(&w, size, min as usize);
+            if id < size {
+                set_bit(&mut w, id);
+                // Fits: the map grows a word at a time from u32 ids
+                return Ok(id as u32);
             }
             let n = w.len();
             drop(w);
@@ -79,8 +72,8 @@ impl Ida {
     /// Give `id` back (Linux ida_free); any context
     pub fn free(&self, id: u32) {
         let mut w = self.0.lock();
-        if let Some(word) = w.get_mut((id / 64) as usize) {
-            *word &= !(1 << (id % 64));
+        if (id as usize) < w.len() * BITS {
+            clear_bit(&mut w, id as usize);
         }
     }
 }
