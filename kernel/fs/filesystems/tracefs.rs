@@ -395,9 +395,6 @@ mod tests {
     /// directories dead, the parent's link count back; a held dentry
     /// stays usable, unhashed
     #[test]
-    // The i_rwsem reads the current task, an aarch64 per-CPU register a
-    // host (EL0) test cannot read
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn create_and_remove() {
         let ri = libfs::simple_new_inode(
             None,
@@ -447,9 +444,6 @@ mod tests {
     /// getattr, each unless chown set its own (PERM_SET); the root
     /// keeps its own
     #[test]
-    // The i_rwsem reads the current task, an aarch64 per-CPU register a
-    // host (EL0) test cannot read
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn owner_follows_root() {
         let fc = crate::fs::superblock::FsContext::new(&TRACEFS_TYPE, b"");
         let sb = crate::fs::superblock::vfs_get_tree(&fc).unwrap().unlock();

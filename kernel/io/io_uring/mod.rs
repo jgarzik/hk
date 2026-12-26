@@ -1450,8 +1450,6 @@ mod tests {
     }
 
     #[test]
-    // `File::try_alloc_with` calls `current_cred()`, which reads EL1 on aarch64.
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn uniform_fixed_file_resolution_for_fsync_ftruncate_and_sockets() {
         let ring = IoRing::new_for_test(8, 16);
         let mock = Arc::new(MockPollFile {
@@ -1542,7 +1540,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn poll_add_arms_wakes_with_mask_and_cancels() {
         let ring = IoRing::new_for_test(8, 16);
         let mock = Arc::new(MockPollFile {
@@ -1860,7 +1857,6 @@ mod tests {
     /// `TIMEOUT` requests instead of running the linked tail immediately, and
     /// must respect normal-link vs hardlink vs `IORING_TIMEOUT_ETIME_SUCCESS`.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn link_chain_waits_for_armed_poll_and_timeout() {
         let _cur = crate::task::current::set_test_current(make_test_task());
         let ring = IoRing::new_for_test(16, 32);
@@ -2079,7 +2075,6 @@ mod tests {
     /// polls) must not create a strong reference cycle that leaks the ring on
     /// close, and task exit must cancel any armed polls/timeouts on open rings.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn poll_add_on_ring_fd_does_not_leak_ring() {
         let _cur = crate::task::current::set_test_current(make_test_task());
 
@@ -2246,7 +2241,6 @@ mod tests {
     /// requests (both single-shot and multishot) until final completion or
     /// cancellation.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn drain_waits_for_armed_poll() {
         let _cur = crate::task::current::set_test_current(make_test_task());
         let ring = IoRing::new_for_test(8, 16);
@@ -2356,7 +2350,6 @@ mod tests {
     /// in turn, the NOP posts 0 or `-ENOMEM`, never nothing, and what
     /// waits behind it is let go only after that CQE.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn deferred_request_without_work_posts_enomem() {
         use crate::mm::alloc::fault_inject::{fail_nth, set_fail_nth};
         let _cur = crate::task::current::set_test_current(make_test_task());
@@ -2594,7 +2587,6 @@ mod tests {
     /// Regression test: post-`teardown()` `io-wq` chain issuance must refuse to
     /// arm `POLL_ADD` or `TIMEOUT` so no `IoRing <-> ArmedTail` cycle can form.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn post_teardown_chain_does_not_arm_or_leak_ring() {
         let _cur = crate::task::current::set_test_current(make_test_task());
         let ring = IoRing::new_for_test(8, 16);
@@ -2711,7 +2703,6 @@ mod tests {
     /// CQEs, then the requests freed, then io_queue_deferred): a worker
     /// that ends a request alone, and one that ends the last of a chain.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn drain_is_let_go_after_the_cqe_it_waits_for() {
         let _cur = crate::task::current::set_test_current(make_test_task());
         let mock = Arc::new(MockPollFile {

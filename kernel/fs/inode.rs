@@ -3016,8 +3016,6 @@ mod tests {
     /// Verify `notify_change`: SUID/SGID clearing on chown & truncate, and
     /// atomic multi-field `Iattr` (including no partial updates on failure).
     #[test]
-    // notify_change reads current task credentials (unavailable in aarch64 EL0 host tests)
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn notify_change_suid_sgid_and_multi_field() {
         let i = Inode::alloc(Inode::new(
             11,

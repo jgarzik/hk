@@ -790,7 +790,6 @@ mod tests {
     /// `kernfs_notify` whenever `populated` (0↔1) or `frozen` (0↔1) changes,
     /// and clears the notification once the file is re-read from offset 0.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn cgroup_events_poll_notifies_on_populated_and_frozen() {
         let sb = mount_test_sb();
         let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
@@ -857,7 +856,6 @@ mod tests {
     /// inode numbers for every directory, core file, and controller file
     /// (including multiple files from the same controller such as `pids.*`).
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn readdir_and_stat_share_unique_stable_ino() {
         let sb = mount_test_sb();
         let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
@@ -940,7 +938,6 @@ mod tests {
     /// snapshot (`OpenAttr.buf`) and never mix two versions even if the cgroup
     /// state changes between read calls.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn chunked_read_uses_per_open_snapshot() {
         let sb = mount_test_sb();
         let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
@@ -985,7 +982,6 @@ mod tests {
     /// `kernfs_syscall_ops` (`mkdir`/`rmdir`), `kernfs_node_dentry` for nested
     /// sub-node mount roots sharing ONE `SuperBlock`, and `EPERM` on sysfs.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn kernfs_mkdir_rmdir_and_node_dentry_mount_root() {
         let sb = mount_test_sb();
         let root_d = sb.get_root().expect("sb root");
@@ -1072,7 +1068,6 @@ mod tests {
     /// Writing `+pids` / `-pids` to `cgroup.subtree_control` dynamically adds
     /// and removes `pids.*` `KNode` files on existing child cgroups.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn subtree_control_dynamically_adds_and_removes_child_files() {
         let sb = mount_test_sb();
         let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
@@ -1139,7 +1134,6 @@ mod tests {
     /// files added later via `cgroup.subtree_control` must inherit the target
     /// cgroup directory's owner UID/GID.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn cgroup_mkdir_and_subtree_control_set_ugid_from_creator() {
         use crate::task::current::set_test_current;
         use crate::task::{Cred, Gid, Task, TaskAlloc, TaskInit, TaskInner, TaskKind, Uid};

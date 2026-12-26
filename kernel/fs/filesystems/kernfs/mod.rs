@@ -899,9 +899,6 @@ mod tests {
     /// Linux kernfs_drain, then the ops are gone: a removed binary
     /// attribute no longer holds its object, though the node lives on
     #[test]
-    // The kernfs locks reach aarch64 per-CPU and IRQ-state registers,
-    // which a host (EL0) test cannot read
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn removed_bin_drops_ops() {
         let root = KNode::new_root();
         let ops: Arc<dyn BinAttr> = Arc::new(Probe);
@@ -918,7 +915,6 @@ mod tests {
     /// A break that went through a pointer lets a remover by, then counts
     /// again, and keeps no reference to the node
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn break_as_a_pointer() {
         let root = KNode::new_root();
         let kn = root.create_bin(b"delete", 0o200, Arc::new(Probe)).unwrap();

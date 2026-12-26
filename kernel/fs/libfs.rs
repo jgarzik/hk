@@ -792,8 +792,6 @@ mod tests {
     /// `f_pos` untouched for positioned `at: Some`, and leaves `f_pos`
     /// unchanged when the callback returns an error.
     #[test]
-    // `File::new` calls `current_cred()`, which reads an EL1 per-CPU register on aarch64.
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn file_with_pos_updates_or_preserves_pos() {
         let i = inode(10, InodeMode::regular(0o644));
         let d = DentryRef::new(Dentry::new_root(i, Weak::new())).unwrap();
@@ -830,8 +828,6 @@ mod tests {
     /// `SIMPLE_FILE_FOPS` dispatches `open`, sequential/positioned `read_iter`,
     /// `write_iter`, rejects `RWF_NOWAIT`, and returns `EISDIR` on directories.
     #[test]
-    // `File::new` calls `current_cred()`, which reads an EL1 per-CPU register on aarch64.
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn simple_file_ops_dispatch() {
         use core::sync::atomic::Ordering;
 

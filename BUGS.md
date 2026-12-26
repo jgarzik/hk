@@ -1477,12 +1477,6 @@ layout (file splits and moves), C6 redesign.
   `hw/mod.rs` gates `hw::serial` on x86-64. Export `PENDING_LOOPS`
   through `arch::qspin`; the `hw/mod.rs` gate goes when the 8250 driver
   moves under `arch/x86_64/`.
-- **tree-wide: host tests ignored on aarch64** (C2). Host unit tests
-  carry `cfg_attr(target_arch = "aarch64", ignore)` across `kernel/`
-  (fs, cgroupfs, io_uring, `task/fork.rs`) with a stale reason:
-  `current_cred` is said to read a per-CPU register, but aarch64
-  `try_current_cpu` returns `None` under `cfg!(test)`. Find the real
-  trap under `make test-arm` and remove the attributes.
 - **tree-wide: `allow` with no reason where STYLE requires `expect`**
   (C2). `#[allow(clippy::too_many_arguments)]` in `fs/namei/rcu.rs`,
   `gfx` and `mm/reclaim/vmscan.rs`; `allow(clippy::mut_from_ref)` on

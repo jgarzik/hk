@@ -1689,7 +1689,6 @@ mod tests {
     /// `siglock`) before `fork_signal` MUST propagate `no_new_privs = true`
     /// onto the child together with the filter.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn fork_signal_inherits_tsync_no_new_privs_atomically() {
         use crate::bpf::classic::{self, Insn};
         use crate::seccomp::{SECCOMP_MODE_FILTER, SECCOMP_RET_ALLOW, SeccompFilter};

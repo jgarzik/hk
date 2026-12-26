@@ -2007,8 +2007,6 @@ mod tests {
     /// Default `FileOps` does not opt into `FMode::CAN_POLL` (Linux
     /// `file_can_poll`), while an explicit `f_mode` opt-in sets it on `File`.
     #[test]
-    // `File::new` calls `current_cred()`, which reads an EL1 per-CPU register on aarch64.
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn default_fops_cannot_poll_and_opt_in_sets_can_poll() {
         let inode = test_inode(1, InodeMode::regular(0o644), Some(&DEFAULT_FOPS));
         let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
@@ -2053,7 +2051,6 @@ mod tests {
     /// `File::mapping_inode` returns the dentry inode by default and returns
     /// the `f_mapping` override cleanly without downcasting `File::private`.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn file_mapping_inode_uses_f_mapping_override() {
         let node_inode = test_inode(20, InodeMode::blockdev(0o600), None);
         let bdev_inode = test_inode(21, InodeMode::blockdev(0o600), None);

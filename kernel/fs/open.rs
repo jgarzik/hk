@@ -742,9 +742,6 @@ mod tests {
     /// seeing nd->flags: LOOKUP_FOLLOW and the open's intent. A walk a
     /// concurrent mount change sent to ref mode is tried again.
     #[test]
-    // The walk reads the current task, an aarch64 per-CPU register a
-    // host (EL0) test cannot read
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn creat_existing_rcu() {
         let root = DentryRef::new(Dentry::new_root_op(
             inode(1, InodeMode::directory(0o755)),
@@ -777,9 +774,6 @@ mod tests {
     /// already, as a ref-mode retry after an RCU try that followed them
     /// would, is ELOOP at its first link
     #[test]
-    // The walk reads the current task, an aarch64 per-CPU register a
-    // host (EL0) test cannot read
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn link_count_is_the_opens() {
         let root = DentryRef::new(Dentry::new_root_op(
             inode(1, InodeMode::directory(0o755)),

@@ -854,8 +854,6 @@ mod tests {
     /// End-to-end open + `PDE_FILE_FOPS::read_iter` + `PDE_DIR_FOPS::readdir`
     /// through a VFS `File` backed by `proc_create_single` and `proc_mkdir`.
     #[test]
-    // `File::new` calls `current_cred()`, which reads an EL1 per-CPU register on aarch64.
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn proc_create_single_file_ops_end_to_end() {
         const DIR_NAME: &str = "_unit_test_dir";
         const FILE_NAME: &str = "greeting";
