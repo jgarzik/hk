@@ -20,7 +20,18 @@
 //!   back when it comes up (fixup_permanent_addr)
 //! - FIB6_SIBLING: a route to a prefix through another device stands
 //!   beside the first unless NLM_F_EXCL is set; one through the same
-//!   device is a duplicate; NLM_F_REPLACE takes the place of one route
+//!   device is a duplicate; NLM_F_REPLACE takes the place of one route;
+//!   without NLM_F_CREATE a route is still made unless NLM_F_REPLACE
+//!   asks for one that is there (fib6_add_1)
+//! - FIB6_DUP_EXPIRING: a duplicate of a route that expires is
+//!   refused, and the route that is there stays the kernel's, no
+//!   longer expiring (fib6_add_rt2node)
+//! - FIB6_DOWN_ADDR: an address added to a device that is down, or
+//!   changed there, has no on-link route and no local route until the
+//!   device is up (fib6_nh_init, addrconf_dad_begin)
+//! - FIB6_SHARED_DOWN: the local route of an address two devices have
+//!   goes when the last device that is up loses or parks the address
+//!   (ipv6_del_addr, addrconf_ifdown)
 
 use crate::harness::T;
 use crate::helpers::sleep_ms;
@@ -32,6 +43,7 @@ use crate::net::nl::*;
 use crate::proc::sysctl::write_file;
 
 const RTA_PRIORITY: u16 = 6;
+const IFA_RT_PRIORITY: u16 = 9;
 const RTA_CACHEINFO: u16 = 12;
 const RTPROT_KERNEL: u8 = 2;
 const RTA_TABLE: u16 = 15;
@@ -53,6 +65,9 @@ pub fn run_tests() {
     in_netns(b"FIB6_SIBLING", sibling);
     in_netns(b"FIB6_ADDR_ROUTE", addr_route);
     in_netns(b"FIB6_KEEP_DOWN", keep_down);
+    in_netns(b"FIB6_DUP_EXPIRING", dup_expiring);
+    in_netns(b"FIB6_DOWN_ADDR", down_addr);
+    in_netns(b"FIB6_SHARED_DOWN", shared_down);
 }
 
 /// An IPv6 route as RTM_GETROUTE lists it
@@ -193,7 +208,6 @@ fn per_dev(name: &'static [u8]) -> bool {
     !t.failed()
 }
 
-/// RTM_NEWROUTE for FAR/64 through `oif` at `metric`
 /// RTM_NEWADDR for `addr/64`, valid and preferred for `valid` seconds,
 /// with no duplicate detection
 fn addr_lft(nl: &mut Nl, oif: u32, addr: [u8; 16], valid: u32, flags: u16) -> i64 {
@@ -329,7 +343,116 @@ fn keep_down(name: &'static [u8]) -> bool {
     !t.failed()
 }
 
-fn add(nl: &mut Nl, oif: u32, metric: u32, flags: u16) -> i64 {
+/// How many local routes `addr` has
+fn locals(nl: &mut Nl, addr: [u8; 16]) -> i64 {
+    count6(nl, &|r| r.dst == addr && r.dst_len == 128)
+}
+
+fn dup_expiring(name: &'static [u8]) -> bool {
+    /// The metric of an address's on-link route
+    const ADDRCONF: u32 = 256;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some((a, _)) = devices(&mut t, &mut nl) else {
+        return false;
+    };
+    let nl = &mut nl;
+    let p = net(8);
+    t.eq(
+        b"a while",
+        addr_lft(nl, a, host(p, 1), 600, NLM_F_CREATE),
+        0,
+    );
+    let e = expiry(nl, p, a);
+    t.ok(b"expires", e > 0, e);
+    t.eq(
+        b"duplicate",
+        add_to(nl, p, a, ADDRCONF, NLM_F_CREATE),
+        EEXIST,
+    );
+    // Still the one route, the kernel's, and it no longer expires
+    t.eq(b"one route", count_dev(nl, p, 64, a), 1);
+    t.eq(b"the kernel's, for good", expiry(nl, p, a), 0);
+    !t.failed()
+}
+
+fn down_addr(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some((a, _)) = devices(&mut t, &mut nl) else {
+        return false;
+    };
+    let nl = &mut nl;
+    let p = net(7);
+    t.eq(b"down", set_link_up(nl, a, false).into(), 0);
+    // Add without IFA_F_NODAD: Linux's addrconf_dad_begin completes
+    // NODAD addresses even while !IF_READY, whereas a normal address
+    // stays tentative with neither on-link nor local route until UP.
+    let mut add = Req::new(
+        RTM_NEWADDR,
+        NLM_F_CREATE | NLM_F_EXCL,
+        &ifaddr(AF_INET6, 64, a),
+    );
+    add.attr(IFA_LOCAL, &host(p, 1))
+        .attr(IFA_ADDRESS, &host(p, 1));
+    t.eq(b"add", nl.ack(&mut add).into(), 0);
+    t.eq(b"no on-link route", count_dev(nl, p, 64, a), 0);
+    t.eq(b"no local route", locals(nl, host(p, 1)), 0);
+    // A change of its metric makes none either
+    let mut r = Req::new(RTM_NEWADDR, NLM_F_REPLACE, &ifaddr(AF_INET6, 64, a));
+    r.attr(IFA_LOCAL, &host(p, 1))
+        .attr(IFA_ADDRESS, &host(p, 1))
+        .u32(IFA_RT_PRIORITY, 300);
+    t.eq(b"change", nl.ack(&mut r).into(), 0);
+    t.eq(b"still none", count_dev(nl, p, 64, a), 0);
+    t.eq(b"up", set_link_up(nl, a, true).into(), 0);
+    let back = settle(nl, 1, &|nl| count_dev(nl, p, 64, a));
+    t.eq(b"on-link route", back, 1);
+    !t.failed()
+}
+
+fn shared_down(name: &'static [u8]) -> bool {
+    const FOREVER: u32 = u32::MAX;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some((a, b)) = devices(&mut t, &mut nl) else {
+        return false;
+    };
+    let nl = &mut nl;
+    for keep in [
+        c"/proc/sys/net/ipv6/conf/fa0/keep_addr_on_down",
+        c"/proc/sys/net/ipv6/conf/fa1/keep_addr_on_down",
+    ] {
+        t.ok(b"keep", write_file(keep, b"1") > 0, 0);
+    }
+    let x = host(net(9), 1);
+    // Linux has a local route for each device's address, hk one for both
+    let some = |nl: &mut Nl| settle(nl, 1, &|nl| i64::from(locals(nl, x) > 0));
+    for dev in [a, b] {
+        t.eq(b"add", addr_lft(nl, dev, x, FOREVER, NLM_F_CREATE), 0);
+    }
+    t.eq(b"local route", some(nl), 1);
+    t.eq(b"one down", set_link_up(nl, a, false).into(), 0);
+    t.eq(b"the other's", some(nl), 1);
+    t.eq(b"delete the other's", del_addr6(nl, b, x, 64).into(), 0);
+    t.eq(b"none: one parked", locals(nl, x), 0);
+    t.eq(b"add", addr_lft(nl, b, x, FOREVER, NLM_F_CREATE), 0);
+    t.eq(b"local route again", some(nl), 1);
+    t.eq(b"both down", set_link_up(nl, b, false).into(), 0);
+    t.eq(b"none: both parked", locals(nl, x), 0);
+    t.eq(b"one up", set_link_up(nl, a, true).into(), 0);
+    t.eq(b"back", some(nl), 1);
+    !t.failed()
+}
+
+/// RTM_NEWROUTE for `dst/64` through `oif` at `metric`
+fn add_to(nl: &mut Nl, dst: [u8; 16], oif: u32, metric: u32, flags: u16) -> i64 {
     let mut hdr = rtmsg(
         64,
         RT_TABLE_MAIN,
@@ -339,10 +462,14 @@ fn add(nl: &mut Nl, oif: u32, metric: u32, flags: u16) -> i64 {
     );
     hdr[0] = AF_INET6;
     let mut r = Req::new(RTM_NEWROUTE, flags, &hdr);
-    r.attr(RTA_DST, &FAR)
+    r.attr(RTA_DST, &dst)
         .u32(RTA_OIF, oif)
         .u32(RTA_PRIORITY, metric);
     nl.ack(&mut r).into()
+}
+
+fn add(nl: &mut Nl, oif: u32, metric: u32, flags: u16) -> i64 {
+    add_to(nl, FAR, oif, metric, flags)
 }
 
 fn sibling(name: &'static [u8]) -> bool {
@@ -366,5 +493,10 @@ fn sibling(name: &'static [u8]) -> bool {
     t.eq(b"replaced one", at(&mut nl, 7), 2);
     t.eq(b"of a", count_dev(&mut nl, FAR, 64, a), 1);
     t.eq(b"of b", count_dev(&mut nl, FAR, 64, b), 2);
+    // Linux only warns of a missing NLM_F_CREATE
+    t.eq(b"excl alone", add(&mut nl, a, 9, NLM_F_EXCL), 0);
+    t.eq(b"made", at(&mut nl, 9), 1);
+    t.eq(b"no flag", add(&mut nl, a, 10, 0), 0);
+    t.eq(b"made", at(&mut nl, 10), 1);
     !t.failed()
 }

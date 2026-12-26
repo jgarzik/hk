@@ -233,9 +233,6 @@ Routing:
   and a lookup takes the first. Linux fib6_add_rt2node links them as
   siblings (rt6_qualify_for_ecmp), dumps one route with RTA_MULTIPATH
   and picks a sibling by the flow's hash (fib6_select_path).
-- A duplicate IPv6 route add leaves the MTU of the route that is there
-  (`Fib6Table::insert`). Linux fib6_add_rt2node takes the new route's
-  (fib6_metric_set).
 - An address on the loopback device, and a host address (prefix
   length 128), get no on-link prefix route (`Fib6::has_prefix_route`).
   Linux inet6_addr_add adds one for both.
@@ -1550,32 +1547,6 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
-- **net: ipv6: an address on a device that is down counts as having a
-  local route** (C1). `park_addr` (`net/inet6/ifaddr.rs`) and
-  `Fib6::del_ifaddr` (`net/inet6/fib.rs`) keep the shared local route
-  of an address while any other device lists it, parked or not: two
-  devices that keep one address over link down leave its local route
-  behind. Linux has one local route per address (ifp->rt), deleted with
-  it or in addrconf_ifdown. Count only devices that are up.
-- **net: ipv6: an address added to a device that is down gets routes**
-  (C1). `Fib6::add_ifaddr` and `mod_ifaddr` (`net/inet6/fib.rs`) install
-  the local and on-link routes whatever the device's state, and
-  `ip6_route_output` then picks a route through a down device. Linux
-  fib6_nh_init refuses a device that is not IFF_UP (ENETDOWN, which
-  addrconf_prefix_route ignores) and inserts ifp->rt only when
-  detection completes. Install none until `inet6dev_up`.
-- **net: ipv6: a duplicate route add replaces the route it refuses**
-  (C1). `Fib6Table::insert` (`net/inet6/fib.rs`), finding an expiring
-  route of the same device and no gateway, puts the new route in its
-  place (type, protocol, source and MTU with it) and returns EEXIST.
-  Linux fib6_add_rt2node changes the route that is there: its expiry,
-  RTF_ADDRCONF and RTF_PREFIX_RT cleared, and its MTU. Change it in
-  place.
-- **net: ipv6: an address that never expires makes its prefix route
-  expire** (C1). `Fib6::cleanup_prefix_route` (`net/inet6/fib.rs`)
-  takes `valid_until()` of an advertised address with an infinite
-  valid lifetime as an expiry, so the route is RTF_EXPIRES for good.
-  Keep the route as it is for such an address.
 - **net: tests the Packet Too Big and advertisement fixes lack** (C1).
   `user/boot_tester/net/tcp/err6.rs` has no case for an MTU below 1280
   nor for SO_ERROR staying 0 with IPV6_PMTUDISC_DONT;

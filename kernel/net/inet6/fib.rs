@@ -19,7 +19,7 @@
 //! RTNL (Linux fib6_run_gc).
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
 use crate::net::core::fib_rules::FibRules;
@@ -113,9 +113,13 @@ pub struct Fib6Entry {
     pub metric: u32,
     pub rtype: RouteType,
     pub proto: u8,
-    /// `rtf` bits but EXPIRES, which `flags()` adds
-    flags: u32,
-    pub mtu: u32,
+    /// `rtf` bits but EXPIRES, which `flags()` adds. Written under
+    /// RTNL, read by the lookups with no lock (Linux fib6_flags under
+    /// tb6_lock)
+    flags: AtomicU32,
+    /// The route's own MTU, 0 for none; written and read as `flags`
+    /// (Linux fib6_metrics' RTAX_MTU)
+    mtu: AtomicU32,
     pub hoplimit: u8,
     /// Monotonic expiry timestamp in ms (`0` = never expires).
     expires_ms: AtomicU64,
@@ -163,8 +167,8 @@ impl Fib6Entry {
             metric: cfg.metric,
             rtype: cfg.rtype,
             proto: cfg.proto,
-            flags,
-            mtu: cfg.mtu,
+            flags: AtomicU32::new(flags),
+            mtu: AtomicU32::new(cfg.mtu),
             hoplimit: cfg.hoplimit,
             expires_ms: AtomicU64::new(cfg.expires_ms),
             dead: AtomicBool::new(false),
@@ -197,9 +201,29 @@ impl Fib6Entry {
     /// Its `rtf` bits
     pub fn flags(&self) -> u32 {
         match self.expires() {
-            0 => self.flags,
-            _ => self.flags | rtf::EXPIRES,
+            0 => self.own_flags(),
+            _ => self.own_flags() | rtf::EXPIRES,
         }
+    }
+
+    /// Its `rtf` bits but EXPIRES
+    fn own_flags(&self) -> u32 {
+        self.flags.load(Relaxed)
+    }
+
+    /// Take `bits` from its `rtf` bits (RTNL makes it the one writer)
+    fn clear_flags(&self, _rtnl: &RtnlGuard, bits: u32) {
+        self.flags.fetch_and(!bits, Relaxed);
+    }
+
+    /// The route's own MTU, 0 for none
+    pub fn mtu(&self) -> u32 {
+        self.mtu.load(Relaxed)
+    }
+
+    /// Linux fib6_metric_set of RTAX_MTU
+    fn set_mtu(&self, _rtnl: &RtnlGuard, mtu: u32) {
+        self.mtu.store(mtu, Relaxed);
     }
 
     pub fn mark_dead(&self) {
@@ -253,7 +277,7 @@ impl Fib6Entry {
     /// Linux rt6_qualify_for_ecmp: through a gateway, and not learned
     /// from a router advertisement
     fn can_ecmp(&self) -> bool {
-        self.flags & rtf::ADDRCONF == 0 && self.gateway.is_some()
+        self.own_flags() & rtf::ADDRCONF == 0 && self.gateway.is_some()
     }
 
     /// The route of `dev` for this prefix that `cfg` names by gateway
@@ -265,7 +289,7 @@ impl Fib6Entry {
             && self.dst_len == cfg.dst_len
             && self.dev.as_ref().map(|d| d.ifindex()) == cfg.dev.as_ref().map(|d| d.ifindex())
             && self.gateway == cfg.gateway
-            && self.flags & RA_KIND == cfg.flags & RA_KIND
+            && self.own_flags() & RA_KIND == cfg.flags & RA_KIND
     }
 }
 
@@ -333,8 +357,12 @@ impl Fib6Table {
     /// one; NLM_F_REPLACE takes the place of the first that is, as the
     /// new one is or is not, a multipath candidate, else of the first,
     /// and a replaced candidate's fellows go with it; otherwise a route
-    /// of the same device and gateway refuses the new one, its expiry
-    /// taken over if it has one, and any other stands beside it.
+    /// of the same device and gateway refuses the new one, and any
+    /// other stands beside it. The route that refuses, if it expires,
+    /// takes from the one refused its lifetime, or none, and its MTU,
+    /// and is no router advertisement's any more if the one refused
+    /// was not and it has no gateway: it stays the route it is in all
+    /// else.
     fn insert(
         &self,
         rtnl: &RtnlGuard,
@@ -360,16 +388,15 @@ impl Fib6Table {
             if dup.expires() == 0 {
                 return Err(KernelError::AlreadyExists);
             }
-            if new.flags & RA_PREFIX == 0 && dup.gateway.is_none() {
+            dup.set_expires(rtnl, new.expires());
+            if new.own_flags() & RA_PREFIX == 0 && dup.gateway.is_none() {
                 // The kernel or the administrator now has a route a
-                // router advertisement made: it is theirs, with their
-                // lifetime, and no advertisement withdraws it (Linux
-                // clears RTF_ADDRCONF and RTF_PREFIX_RT on the route
-                // that is there; a route's flags do not change here,
-                // so the new one takes its place)
-                self.replace(&dup, new);
-            } else {
-                dup.set_expires(rtnl, new.expires());
+                // router advertisement made: no advertisement renews
+                // or withdraws it any more
+                dup.clear_flags(rtnl, RA_PREFIX);
+            }
+            if new.mtu() != 0 {
+                dup.set_mtu(rtnl, new.mtu());
             }
             return Err(KernelError::AlreadyExists);
         }
@@ -591,7 +618,8 @@ impl Fib6 {
     /// (IFA_F_NOPREFIXROUTE). Linux ipv6_add_addr adds no prefix route:
     /// inet6_addr_add, addrconf_add_linklocal and fixup_permanent_addr
     /// do, for an address set by hand, a link-local one and one kept
-    /// over link down.
+    /// over link down. An address of a device IPv6 is not up on gets
+    /// neither: `inet6dev_up` adds them when it is.
     pub fn add_ifaddr(
         &self,
         rtnl: &RtnlGuard,
@@ -600,6 +628,9 @@ impl Fib6 {
         ifa: &Inet6Ifaddr,
         prefix: bool,
     ) {
+        if !crate::net::inet6::ifaddr::dev_ready(dev) {
+            return;
+        }
         let lo = net.loopback().unwrap_or_else(|| Arc::clone(dev));
         let local_cfg = Fib6Config {
             table: RT_TABLE_LOCAL,
@@ -632,9 +663,11 @@ impl Fib6 {
     /// Add the on-link route of `ifa`'s prefix on `dev` (Linux
     /// addrconf_prefix_route): with the address's metric, and expiring
     /// with the address's valid lifetime unless that is infinite
-    /// (inet6_addr_add: RTF_EXPIRES)
+    /// (inet6_addr_add: RTF_EXPIRES). None to a device IPv6 is not up
+    /// on (Linux fib6_nh_init: ENETDOWN, which the address code
+    /// ignores).
     fn add_prefix_route(&self, rtnl: &RtnlGuard, dev: &Arc<NetDevice>, ifa: &Inet6Ifaddr) {
-        if !Self::has_prefix_route(dev, ifa) {
+        if !Self::has_prefix_route(dev, ifa) || !crate::net::inet6::ifaddr::dev_ready(dev) {
             return;
         }
         let cfg = Fib6Config {
@@ -670,7 +703,7 @@ impl Fib6 {
                 && e.src_len == 0
                 && e.dev.as_ref().is_some_and(|d| d.ifindex() == dev.ifindex())
                 && e.gateway.is_none()
-                && e.flags & rtf::DEFAULT == 0
+                && e.own_flags() & rtf::DEFAULT == 0
         })
     }
 
@@ -706,9 +739,12 @@ impl Fib6 {
     /// The on-link route of a permanent address that went, or wants
     /// none any more (Linux check_cleanup_prefix_route,
     /// cleanup_prefix_route): it stays for another address of the
-    /// prefix that is permanent or looks after its own route; with only
-    /// addresses that expire left it expires with the last of them,
-    /// unless it expires already; else it is deleted
+    /// prefix that is permanent, never expires or looks after its own
+    /// route; with only addresses that expire left it expires with the
+    /// last of them, unless it expires already; else it is deleted.
+    /// (An advertised address may never expire and not be permanent.
+    /// Linux takes its lifetime for a time all the same, which wraps
+    /// to one in the past, and the route expires at once.)
     fn cleanup_prefix_route(&self, rtnl: &RtnlGuard, dev: &Arc<NetDevice>, ifa: &Inet6Ifaddr) {
         let mut left: Option<u64> = None;
         for a in dev.in6_dev().addrs() {
@@ -717,7 +753,7 @@ impl Fib6 {
             if a.addr == ifa.addr || !same {
                 continue;
             }
-            if a.flags() & (IFA_F_PERMANENT | IFA_F_NOPREFIXROUTE) != 0 {
+            if a.flags() & (IFA_F_PERMANENT | IFA_F_NOPREFIXROUTE) != 0 || a.route_expires() == 0 {
                 return;
             }
             left = Some(left.unwrap_or(0).max(a.valid_until()));
@@ -764,8 +800,8 @@ impl Fib6 {
     }
 
     /// The routes of an address taken off `dev` (Linux ipv6_del_addr):
-    /// its local `/128` route goes unless another interface in `net`
-    /// still owns the address; its on-link prefix route is looked at
+    /// its local `/128` route goes unless a device IPv6 is up on
+    /// still has the address; its on-link prefix route is looked at
     /// only for a permanent address that wanted one
     /// ([`Self::cleanup_prefix_route`]). The route of an address that
     /// expires is left to expire.
@@ -776,7 +812,7 @@ impl Fib6 {
         dev: &Arc<NetDevice>,
         ifa: &Inet6Ifaddr,
     ) {
-        if !crate::net::inet6::ifaddr::ipv6_chk_addr(net, ifa.addr, None, false) {
+        if !crate::net::inet6::ifaddr::routed_elsewhere(net, ifa.addr, None) {
             self.del_local(rtnl, ifa.addr);
         }
         let f = ifa.flags();
@@ -1008,13 +1044,43 @@ mod tests {
         let found = fib.ra_route(&onlink(true, 0)).unwrap();
         assert!(Arc::ptr_eq(&found, &ra));
         assert!(fib.insert(&rtnl, onlink(false, 0), NLM_F_CREATE).is_err());
-        assert!(ra.is_dead());
+        assert!(!ra.is_dead());
         assert!(fib.ra_route(&onlink(true, 0)).is_none());
         let g = crate::sync::rcu::read_lock();
         let t = fib.get_table(RT_TABLE_MAIN).unwrap();
         let live: Vec<_> = t.entries(&g).filter(|e| !e.is_dead()).collect();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].flags() & (RA_PREFIX | rtf::EXPIRES), 0);
+    }
+
+    /// A route that refuses its duplicate stays the route it is: of
+    /// the one refused it takes the lifetime and the MTU, nothing else
+    /// (Linux fib6_add_rt2node)
+    #[test]
+    fn a_duplicate_changes_no_more_than_lifetime_and_mtu() {
+        let rtnl = crate::net::rtnl::lock();
+        let fib = Fib6::new().unwrap();
+        let ra = fib.insert(&rtnl, onlink(true, 5), NLM_F_CREATE).unwrap();
+        let other = Fib6Config {
+            rtype: RouteType::Blackhole,
+            proto: crate::net::uapi::RTPROT_BOOT,
+            hoplimit: 9,
+            mtu: 1400,
+            ..onlink(false, 0)
+        };
+        let r = fib.insert(&rtnl, other, NLM_F_CREATE);
+        assert_eq!(r.err(), Some(KernelError::AlreadyExists));
+        assert!(!ra.is_dead());
+        assert_eq!((ra.rtype, ra.proto), (RouteType::Unicast, RTPROT_KERNEL));
+        assert_eq!((ra.hoplimit, ra.mtu(), ra.expires()), (0, 1400, 0));
+        assert_eq!(ra.flags() & (RA_PREFIX | rtf::EXPIRES | rtf::REJECT), 0);
+        // Not expiring any more, it takes nothing: not even an MTU
+        let later = Fib6Config {
+            mtu: 1300,
+            ..onlink(false, 7)
+        };
+        assert!(fib.insert(&rtnl, later, NLM_F_CREATE).is_err());
+        assert_eq!((ra.mtu(), ra.expires()), (1400, 0));
     }
 
     #[test]

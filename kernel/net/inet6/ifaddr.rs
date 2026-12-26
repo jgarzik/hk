@@ -738,19 +738,35 @@ fn kept_on_down(ifa: &Inet6Ifaddr) -> bool {
 }
 
 /// An address stays on a device that goes down (Linux addrconf_ifdown,
-/// INET6_IFADDR_STATE_PREDAD): its local route goes, unless another
-/// device has the address, and duplicate detection is to run again
+/// INET6_IFADDR_STATE_PREDAD): its local route goes, unless a device
+/// that is up has the address, and duplicate detection is to run again
 /// when the device is up ([`Inet6Ifaddr::dad_park`])
 fn park_addr(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, ifa: &Inet6Ifaddr) {
     ifa.dad_park();
-    let elsewhere = net
-        .devices()
-        .iter()
-        .any(|d| d.ifindex() != dev.ifindex() && d.in6_dev().find_addr(ifa.addr).is_some());
-    if !elsewhere {
+    if !routed_elsewhere(net, ifa.addr, Some(dev)) {
         net.fib6.del_local(rtnl, ifa.addr);
     }
     net.dev6_addr_genid.fetch_add(1, Relaxed);
+}
+
+/// Whether IPv6 is up on `dev`: only then do its addresses have routes
+/// (Linux takes an address's local route out in addrconf_ifdown and
+/// puts it back in fixup_permanent_addr, and fib6_nh_init refuses an
+/// on-link route to a device that is not IFF_UP)
+pub fn dev_ready(dev: &NetDevice) -> bool {
+    dev.is_up() && dev.in6_dev().if_flags() & if_flags::READY != 0
+}
+
+/// Whether a device IPv6 is up on, `but` aside, has `addr`: the
+/// address's local route, one for all the devices that have it, is
+/// that device's too (Linux has one such route for each: ifp->rt). An
+/// address a device that is down keeps holds no route.
+pub fn routed_elsewhere(net: &NetNamespace, addr: Ipv6Addr, but: Option<&NetDevice>) -> bool {
+    net.devices().iter().any(|d| {
+        but.is_none_or(|b| d.ifindex() != b.ifindex())
+            && dev_ready(d)
+            && d.in6_dev().find_addr(addr).is_some()
+    })
 }
 
 /// Permanently tear down IPv6 state on `NETDEV_UNREGISTER`.

@@ -304,10 +304,10 @@ pub fn fill_route6(
         }
         nb.put_u32(RTA_PRIORITY, e.metric)?;
         nb.put(RTA_CACHEINFO, &cacheinfo6(e))?;
-        if e.mtu != 0 || e.hoplimit != 0 {
+        if e.mtu() != 0 || e.hoplimit != 0 {
             let nest = nb.nest_start(RTA_METRICS)?;
-            if e.mtu != 0 {
-                nb.put_u32(RTAX_MTU, e.mtu)?;
+            if e.mtu() != 0 {
+                nb.put_u32(RTAX_MTU, e.mtu())?;
             }
             if e.hoplimit != 0 {
                 nb.put_u32(RTAX_HOPLIMIT, u32::from(e.hoplimit))?;

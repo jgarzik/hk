@@ -243,7 +243,7 @@ pub fn ip6_route_output(net: &NetNamespace, fl: &Flowi6) -> Result<Rt6Info, Kern
     } else {
         ipv6_dev_get_saddr(net, Some(&dev), fl.daddr).unwrap_or(Ipv6Addr::UNSPECIFIED)
     };
-    let mtu = effective_mtu(net, &dev, fl.daddr, e.mtu);
+    let mtu = effective_mtu(net, &dev, fl.daddr, e.mtu());
     let hoplimit = if e.hoplimit != 0 {
         e.hoplimit
     } else {
