@@ -215,7 +215,19 @@ impl Avc {
 /// `chain` is protected exclusively by `self.root.rwsem`.
 pub struct AnonVma {
     root: Arc<AnonVmaRoot>,
-    chain: UnsafeCell<Vec<Avc>>,
+    chain: UnsafeCell<Chain>,
+}
+
+/// The entries of a chain, and the places promised to VMAs that are
+/// not on it yet (`AnonVma::reserve`)
+///
+/// # Invariants
+///
+/// `entries` has room for `reserved` more without allocating.
+#[derive(Default)]
+struct Chain {
+    entries: Vec<Avc>,
+    reserved: usize,
 }
 
 // SAFETY: `AnonVma` is safe to send across threads because `root` is `Arc` and
@@ -225,12 +237,16 @@ unsafe impl Send for AnonVma {}
 // mutation of `self.chain` holds `self.root.rwsem` (shared or exclusive).
 unsafe impl Sync for AnonVma {}
 
-/// Room for one more entry in `chain`, or ENOMEM: an allocation as far
-/// as fault injection goes (Linux allocates an anon_vma_chain for each),
-/// though the chain grows by doubling
-fn room(chain: &mut Vec<Avc>) -> Result<(), KernelError> {
+/// Room for one more entry in `chain` than is promised already, or
+/// ENOMEM: an allocation as far as fault injection goes (Linux
+/// allocates an anon_vma_chain for each), though the chain grows by
+/// doubling
+fn room(chain: &mut Chain) -> Result<(), KernelError> {
     crate::util::kmem::inject()?;
-    chain.try_reserve(1).map_err(|_| KernelError::OutOfMemory)
+    chain
+        .entries
+        .try_reserve(chain.reserved + 1)
+        .map_err(|_| KernelError::OutOfMemory)
 }
 
 impl AnonVma {
@@ -239,7 +255,7 @@ impl AnonVma {
         let root = try_arc(AnonVmaRoot::new())?;
         try_arc(Self {
             root,
-            chain: UnsafeCell::new(Vec::new()),
+            chain: UnsafeCell::new(Chain::default()),
         })
     }
 
@@ -248,7 +264,7 @@ impl AnonVma {
     pub fn fork_child(parent: &AnonVma) -> Result<Arc<Self>, KernelError> {
         try_arc(Self {
             root: parent.root.clone(),
-            chain: UnsafeCell::new(Vec::new()),
+            chain: UnsafeCell::new(Chain::default()),
         })
     }
 
@@ -285,7 +301,7 @@ impl AnonVma {
         clippy::mut_from_ref,
         reason = "UnsafeCell accessor: the rwsem the caller holds exclusively makes the borrow unique"
     )]
-    unsafe fn chain_mut(&self) -> &mut Vec<Avc> {
+    unsafe fn chain_mut(&self) -> &mut Chain {
         // SAFETY: caller holds `self.root.rwsem` exclusively.
         unsafe { &mut *self.chain.get() }
     }
@@ -297,16 +313,13 @@ impl AnonVma {
     #[inline]
     unsafe fn chain_ref(&self) -> &[Avc] {
         // SAFETY: caller holds `self.root.rwsem`.
-        unsafe { &*self.chain.get() }
+        unsafe { &(*self.chain.get()).entries }
     }
 
-    /// Link `vma` into this `AnonVma` (and all of `vma`'s ancestor `AnonVma`s
-    /// when `self` is `vma`'s leaf `AnonVma`) under one write lock on their
-    /// shared `AnonVmaRoot` (Linux `anon_vma_chain_link`). ENOMEM with
-    /// nothing linked (Linux anon_vma_clone, anon_vma_fork): room is
-    /// made in every chain before any entry goes in.
-    pub fn link(&self, vma: &Arc<Vma>, mm: &Weak<Mm>, pgd: u64) -> Result<(), KernelError> {
-        let avc = Avc::new_anon(vma, mm, pgd);
+    /// The chains `vma` goes on through this one: this one, and before
+    /// it those of `vma`'s ancestor `AnonVma`s when `self` is `vma`'s
+    /// leaf (all under the same root)
+    fn chains<'a>(&'a self, vma: &'a Vma) -> impl Iterator<Item = &'a AnonVma> {
         let is_leaf = vma
             .anon_vma()
             .is_some_and(|l| core::ptr::eq(Arc::as_ptr(l), self));
@@ -315,32 +328,82 @@ impl AnonVma {
         } else {
             &[]
         };
+        ancestors
+            .iter()
+            .map(|av| {
+                assert!(Arc::ptr_eq(&av.root, &self.root));
+                av.as_ref()
+            })
+            .chain(core::iter::once(self))
+    }
+
+    /// Room for `vma` on this chain (and on those of its ancestors, when
+    /// this is its leaf), kept until it is linked or `unreserve` (Linux
+    /// allocates the anon_vma_chains before it changes anything,
+    /// anon_vma_clone). ENOMEM with nothing kept.
+    pub fn reserve(&self, vma: &Vma) -> Result<(), KernelError> {
         let _g = self.root.rwsem.write();
-        for av in ancestors {
-            assert!(Arc::ptr_eq(&av.root, &self.root));
+        for (done, av) in self.chains(vma).enumerate() {
             // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
-            room(unsafe { av.chain_mut() })?;
+            let c = unsafe { av.chain_mut() };
+            if let Err(e) = room(c) {
+                for av in self.chains(vma).take(done) {
+                    // SAFETY: as above
+                    unsafe { av.chain_mut() }.reserved -= 1;
+                }
+                return Err(e);
+            }
+            // INVARIANT: `room` made room for this one more
+            c.reserved += 1;
         }
-        // SAFETY: `_g` holds `self.root.rwsem` exclusively.
-        room(unsafe { self.chain_mut() })?;
-        for av in ancestors {
-            // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
-            unsafe { av.chain_mut() }.push(avc.clone());
-        }
-        // SAFETY: `_g` holds `self.root.rwsem` exclusively.
-        unsafe { self.chain_mut() }.push(avc);
         Ok(())
     }
 
-    /// Link `vma` into a file's `i_mmap` chain (page offset is
-    /// `vma.offset() / PAGE_SIZE`); ENOMEM
-    pub fn link_file(&self, vma: &Arc<Vma>, mm: &Weak<Mm>, pgd: u64) -> Result<(), KernelError> {
-        let avc = Avc::new_file(vma, mm, pgd);
+    /// Give back the room `reserve` kept for `vma`
+    pub fn unreserve(&self, vma: &Vma) {
         let _g = self.root.rwsem.write();
-        // SAFETY: `_g` holds `self.root.rwsem` exclusively.
-        let chain = unsafe { self.chain_mut() };
-        room(chain)?;
-        chain.push(avc);
+        for av in self.chains(vma) {
+            // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
+            unsafe { av.chain_mut() }.reserved -= 1;
+        }
+    }
+
+    /// Put `avc`, the entry of `vma`, in the room `reserve` kept:
+    /// nothing is allocated
+    fn link_reserved(&self, vma: &Vma, avc: &Avc) {
+        let _g = self.root.rwsem.write();
+        for av in self.chains(vma) {
+            // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
+            let c = unsafe { av.chain_mut() };
+            debug_assert!(c.reserved > 0 && c.entries.len() < c.entries.capacity());
+            // INVARIANT: one promise less, one entry more
+            c.reserved -= 1;
+            c.entries.push(avc.clone());
+        }
+    }
+
+    /// Link `vma` into this `AnonVma` (and all of `vma`'s ancestor
+    /// `AnonVma`s when `self` is `vma`'s leaf; Linux
+    /// `anon_vma_chain_link`), in the room `reserve` kept for it: it
+    /// cannot fail
+    pub fn link_anon_reserved(&self, vma: &Arc<Vma>, mm: &Weak<Mm>, pgd: u64) {
+        self.link_reserved(vma, &Avc::new_anon(vma, mm, pgd));
+    }
+
+    /// Link `vma` into a file's `i_mmap` chain (page offset is
+    /// `vma.offset() / PAGE_SIZE`), in the room `reserve` kept for it:
+    /// it cannot fail
+    pub fn link_file_reserved(&self, vma: &Arc<Vma>, mm: &Weak<Mm>, pgd: u64) {
+        self.link_reserved(vma, &Avc::new_file(vma, mm, pgd));
+    }
+
+    /// Link `vma` into this `AnonVma` and its ancestors' in one call
+    /// (Linux `anon_vma_chain_link`), as `VmaMap` does in two: ENOMEM
+    /// with nothing linked
+    #[cfg(test)]
+    pub fn link(&self, vma: &Arc<Vma>, mm: &Weak<Mm>, pgd: u64) -> Result<(), KernelError> {
+        self.reserve(vma)?;
+        self.link_anon_reserved(vma, mm, pgd);
         Ok(())
     }
 
@@ -356,11 +419,15 @@ impl AnonVma {
             for av in vma.anon_vma_ancestors() {
                 assert!(Arc::ptr_eq(&av.root, &self.root));
                 // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
-                unsafe { av.chain_mut() }.retain(|c| !c.matches_vma(vma));
+                unsafe { av.chain_mut() }
+                    .entries
+                    .retain(|c| !c.matches_vma(vma));
             }
         }
         // SAFETY: `_g` holds `self.root.rwsem` exclusively.
-        unsafe { self.chain_mut() }.retain(|c| !c.matches_vma(vma));
+        unsafe { self.chain_mut() }
+            .entries
+            .retain(|c| !c.matches_vma(vma));
     }
 
     /// Hold the root rwsem for writing with no change (Linux `take_rmap_locks`):
@@ -416,7 +483,7 @@ impl Default for AnonVma {
     fn default() -> Self {
         Self {
             root: arc_nofail(AnonVmaRoot::new()),
-            chain: UnsafeCell::new(Vec::new()),
+            chain: UnsafeCell::new(Chain::default()),
         }
     }
 }

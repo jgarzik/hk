@@ -379,6 +379,8 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     let mut mm_guard = mm
         .mmap_write_killable()
         .map_err(|_| KernelError::Interrupted)?;
+    // SHM_REMAP over something mapped
+    let mut remap = false;
     let (addr, attach) = if shmaddr == 0 {
         // RLIMIT_AS, as for any mapping (Linux may_expand_vm)
         if !mm_guard.may_expand(size, 0) {
@@ -417,15 +419,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         // Confirm the segment is still live before unmapping any existing
         // SHM_REMAP range so an EINVAL failure never destroys caller VMAs.
         let att = ShmAttach::attach_live(shm_obj, shmflg & SHM_RDONLY != 0).ok_or(einval)?;
-        if old != 0 {
-            // SHM_REMAP: unmap what was there (dropped after unlocking)
-            replaced = crate::mm::vma::syscall::munmap_locked(
-                &mut mm_guard,
-                &mm,
-                aligned,
-                aligned + size,
-            )?;
-        }
+        remap = old != 0;
         (aligned, att)
     };
     let prot = if shmflg & SHM_RDONLY != 0 {
@@ -436,6 +430,11 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     // A mapping of the segment's file (Linux shm_mmap)
     let vma = Vma::new_file(addr, addr + size, prot, VmFlags::SHARED, file, 0).with_shm(attach);
     let vma = mm_guard.insert_prepare(vma)?;
+    if remap {
+        // SHM_REMAP: unmap what was there (dropped after unlocking),
+        // with the new VMA made, so that ENOMEM leaves it mapped
+        replaced = crate::mm::vma::syscall::munmap_locked(&mut mm_guard, &mm, addr, addr + size)?;
+    }
     // Made: the attach proper (Linux shm_mmap, once do_mmap has the VMA)
     if let Some(a) = vma.shm() {
         a.open();

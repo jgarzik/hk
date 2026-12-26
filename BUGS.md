@@ -1044,8 +1044,7 @@ what is missing: no slab merging, poisoning or red zones.
 Objects are built fallibly (`util/kalloc.rs` try_box/try_arc, ENOMEM) and
 buffers sized from outside through `kmem`; the `*_nofail` calls (boot
 setup, NOFAIL paths) and plain `Vec`, `String` and `BTreeMap` growth
-bounded by a sysctl or a constant (the VMA map's nodes, by
-vm.max_map_count) still panic when the heap cannot meet them. User
+bounded by a sysctl or a constant still panic when the heap cannot meet them. User
 allocations stop at `Wmark::Low` on the fastpath (waking `kswapd0`) and
 `Wmark::Min` on the slowpath, matching Linux; a large allocation in
 atomic context, or of memory for a device (`heap::kzalloc`: skb heads),
@@ -1376,22 +1375,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **mm: the VMA map's nodes allocate infallibly** (C1).
-  `VmaMap.vmas` (`mm/mod.rs`) is a `BTreeMap`: `insert_commit`,
-  `split_vma` and `dup_mm` insert after their fallible steps, and a node
-  that cannot be allocated panics; `VmaMap::take_vmas` (exit_mmap, which
-  cannot fail) collects into a `Vec` the same way. Linux preallocates
-  the tree's nodes before it changes it (vma_iter_prealloc) and frees an
-  address space without allocating. Keep the VMAs in a tree with
-  preallocated or intrusive nodes.
-- **mm: a MAP_FIXED mapping that fails loses what it replaced** (C1).
-  `mmap_choose_addr` (`mm/vma/syscall.rs`) unmaps the old range before
-  `do_mmap` allocates the new VMA, its `AnonVma` and its writable hold;
-  `sys_shmat` (`ipc/shm.rs`, SHM_REMAP) and `mremap_move_range`
-  (MREMAP_FIXED) do the same. ENOMEM after that returns with the range
-  empty. Linux detaches the old VMAs and puts them back when the new
-  mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
-  the new VMA with `insert_prepare` before the unmap.
 - **net: `recv_na` differs from ndisc_recv_na** (C1). `recv_na`
   (`net/inet6/ndisc.rs`) updates without `upd::WEAK_OVERRIDE`, so an
   advertisement with Override clear and another link-layer address

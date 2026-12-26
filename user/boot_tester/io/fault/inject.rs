@@ -26,6 +26,12 @@
 //! - FAULT_INJECT_MUNMAP_SPLIT: munmap of the middle of a mapping
 //!   without memory for the VMAs of its two splits is ENOMEM (Linux
 //!   __split_vma) and unmaps nothing
+//! - FAULT_INJECT_MAP_FIXED (hk only): a MAP_FIXED mmap, and a
+//!   SHM_REMAP shmat, over the middle page of a mapping without memory
+//!   for the new mapping or for splitting the old one is ENOMEM and
+//!   the old pages are still there with their contents (Linux keeps
+//!   them when the split fails and leaves a hole when the new VMA
+//!   cannot be made, vms_abort_munmap_vmas)
 //! - FAULT_INJECT_FAULT: a page fault whose allocation fails with
 //!   memory to spare is retried: the write lands and nobody is killed
 //!   (Linux pagefault_out_of_memory runs no OOM killer: the page
@@ -94,6 +100,7 @@ pub fn run_tests() {
     epoll_add(fd);
     aio_poll(fd);
     munmap_split(fd);
+    map_fixed(fd);
     fault_retry();
     shmat(fd);
     cgroup_mkdir(fd);
@@ -460,6 +467,84 @@ fn munmap_split(fd: i32) {
     t.ok(b"ENOMEM failure points", enomem >= 2, enomem);
     // SAFETY: this test's mapping, used by nothing
     unsafe { hk_syscall::sys_munmap(base, 3 * PAGE) };
+    t.done();
+}
+
+/// A MAP_FIXED mmap (then a SHM_REMAP shmat) over the middle page of
+/// three, with the 1st, 2nd, ... allocation failing: ENOMEM leaves all
+/// three mapped (mincore sees them) with what was written to them
+fn map_fixed(fd: i32) {
+    use hk_syscall::{
+        IPC_CREAT, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, PROT_READ,
+        PROT_WRITE, shm, sys_shmctl, sys_shmget,
+    };
+    const ENOMEM: i64 = -12;
+    const SHM_REMAP: i32 = 0o40000;
+    const MARK: u64 = 0x6d61_705f_6669_7865;
+    let name = b"FAULT_INJECT_MAP_FIXED";
+    if crate::helpers::host_mode() {
+        skip(
+            name,
+            b"Linux leaves a hole where the new mapping could not be made",
+        );
+        return;
+    }
+    let mut t = crate::harness::T::new(name);
+    let mut vm = hk_syscall::Space::new();
+    let (prot, flags) = (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    let base = vm.mmap(0, 3 * PAGE, prot, flags, -1, 0);
+    let id = sys_shmget(0, PAGE as usize, IPC_CREAT | 0o600);
+    if !t.ok(b"mmap", base > 0, base) || !t.ok(b"shmget", id >= 0, id) {
+        return t.done();
+    }
+    let (base, id) = (base as u64, id as i32);
+    let mid = base + PAGE;
+    for shm_remap in [false, true] {
+        let (mut failed, mut done) = (0, false);
+        for nth in 1..=MAX_NTH {
+            for i in 0..3 {
+                vm.put::<u64>(base + i * PAGE, MARK + i);
+            }
+            set(fd, nth);
+            let r = if shm_remap {
+                vm.shmat(id, mid, SHM_REMAP)
+            } else {
+                vm.mmap(mid, PAGE, prot, flags | MAP_FIXED, -1, 0)
+            };
+            let left = get(fd);
+            set(fd, 0);
+            if r < 0 {
+                failed += i64::from(t.eq(b"error", r, ENOMEM));
+                let mut vec = [0u8; 3];
+                let m = hk_syscall::sys_mincore(base, 3 * PAGE, &mut vec);
+                if !t.eq(b"still mapped", m, 0) {
+                    break;
+                }
+                for i in 0..3 {
+                    let v = vm.get::<u64>(base + i * PAGE);
+                    t.eq(b"contents kept", v as i64, (MARK + i) as i64);
+                }
+            } else {
+                t.eq(b"mapped at", r, mid as i64);
+                if shm_remap {
+                    // Private memory again, for the next round
+                    vm.shmdt(mid);
+                    let m = vm.mmap(mid, PAGE, prot, flags | MAP_FIXED_NOREPLACE, -1, 0);
+                    if !t.eq(b"hole mapped again", m, mid as i64) {
+                        break;
+                    }
+                }
+            }
+            if left != 0 {
+                done = true;
+                break;
+            }
+        }
+        t.ok(b"got through", done, 0);
+        t.ok(b"ENOMEM failure points", failed >= 2, failed);
+    }
+    vm.munmap(base, 3 * PAGE);
+    sys_shmctl(id, shm::IPC_RMID, 0);
     t.done();
 }
 

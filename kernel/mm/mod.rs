@@ -16,10 +16,9 @@ pub mod vma;
 extern crate alloc as alloc_crate;
 
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
-use alloc_crate::collections::{BTreeMap, btree_map};
+use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
 use alloc_crate::sync::{Arc, Weak};
 use alloc_crate::vec::Vec;
-use core::ops::Bound;
 use core::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
@@ -122,7 +121,10 @@ pub const STACK_GUARD_GAP: u64 = 256 * 1024;
 /// Per-task memory descriptor
 ///
 /// Manages the virtual memory areas (VMAs) for a task's address space in an
-/// ordered [`BTreeMap`] keyed by `vma.start()`.
+/// ordered tree keyed by `vma.start()` (Linux mm->mm_mt). Its nodes are
+/// allocated before the map changes ([`VmaNode`], Linux
+/// vma_iter_prealloc): putting a VMA in, or moving one to another key,
+/// allocates nothing and cannot fail.
 ///
 /// # Invariants
 ///
@@ -134,7 +136,7 @@ pub const STACK_GUARD_GAP: u64 = 256 * 1024;
 pub struct VmaMap {
     /// Ordered map of disjoint non-empty `[start, end)` VMAs keyed by
     /// `vma.start()` (each `Arc<Vma>` allocated from `VMA_CACHE`).
-    vmas: BTreeMap<u64, Arc<Vma>>,
+    vmas: VmaTree,
     /// Top of the mmap region: allocations grow down from here
     mmap_base: u64,
     /// Initial program break (page-aligned end of loaded segments)
@@ -164,9 +166,71 @@ pub struct VmaMap {
     pgd: u64,
 }
 
+/// The VMA tree: `vma.start()` to the VMA
+pub type VmaTree = RbTree<u64, Arc<Vma>>;
+
+/// Memory for one node of the VMA tree, allocated before the map is
+/// changed (Linux vma_iter_prealloc)
+type VmaNode = RbTreeNodeReservation<u64, Arc<Vma>>;
+
+/// A VMA ready to go into a [`VmaMap`] ([`VmaMap::insert_prepare`]):
+/// allocated, with the tree node it goes in and its places on its
+/// reverse-map chains kept, but on no chain and in no map yet, so no
+/// reverse-map walk finds it (Linux: vma_link_file comes after
+/// vma_iter_store_new). For [`VmaMap::insert_commit`], which cannot
+/// fail; dropped, it gives back what it kept.
+pub struct NewVma {
+    vma: Arc<Vma>,
+    /// `None` once it is in the map
+    node: Option<VmaNode>,
+}
+
+impl Drop for NewVma {
+    fn drop(&mut self) {
+        if self.node.is_some() {
+            link_unreserve(&self.vma);
+        }
+    }
+}
+
+/// Room for `v` on its reverse-map chains (its anon_vma's and its
+/// file's i_mmap), for `VmaMap::link_reserved`: ENOMEM with none kept
+fn link_reserve(v: &Vma) -> KernelResult<()> {
+    if let Some(av) = v.anon_vma() {
+        av.reserve(v)?;
+    }
+    if let Some(i) = v.inode()
+        && let Err(e) = i.i_mapping().i_mmap.reserve(v)
+    {
+        if let Some(av) = v.anon_vma() {
+            av.unreserve(v);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Give back the room `link_reserve` kept for `v`
+fn link_unreserve(v: &Vma) {
+    if let Some(av) = v.anon_vma() {
+        av.unreserve(v);
+    }
+    if let Some(i) = v.inode() {
+        i.i_mapping().i_mmap.unreserve(v);
+    }
+}
+
+impl core::ops::Deref for NewVma {
+    type Target = Vma;
+
+    fn deref(&self) -> &Vma {
+        &self.vma
+    }
+}
+
 /// Iterator over all VMAs in a [`VmaMap`] in ascending address order.
 pub struct VmaIter<'a> {
-    inner: btree_map::Values<'a, u64, Arc<Vma>>,
+    inner: crate::util::rbtree::Iter<'a, u64, Arc<Vma>>,
 }
 
 impl<'a> Iterator for VmaIter<'a> {
@@ -174,33 +238,15 @@ impl<'a> Iterator for VmaIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(Arc::as_ref)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl DoubleEndedIterator for VmaIter<'_> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(Arc::as_ref)
-    }
-}
-
-impl ExactSizeIterator for VmaIter<'_> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.next().map(|(_, v)| v.as_ref())
     }
 }
 
 /// Iterator over all VMAs intersecting a half-open `[start, end)` range in
 /// ascending address order (`O(log n + k)`).
 pub struct VmaRangeIter<'a> {
-    inner: Option<btree_map::Range<'a, u64, Arc<Vma>>>,
+    /// From the first VMA of the range on, and the range's end
+    inner: Option<(crate::util::rbtree::Iter<'a, u64, Arc<Vma>>, u64)>,
 }
 
 impl<'a> Iterator for VmaRangeIter<'a> {
@@ -208,14 +254,10 @@ impl<'a> Iterator for VmaRangeIter<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.as_mut()?.next().map(|(_, v)| v.as_ref())
-    }
-}
-
-impl DoubleEndedIterator for VmaRangeIter<'_> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.as_mut()?.next_back().map(|(_, v)| v.as_ref())
+        let (it, end) = self.inner.as_mut()?;
+        it.next()
+            .filter(|(s, _)| **s < *end)
+            .map(|(_, v)| v.as_ref())
     }
 }
 
@@ -239,12 +281,7 @@ impl<'a> VmaCursor<'a> {
     /// Advance the cursor to the next VMA in ascending address order (`O(log n)`).
     pub fn move_next(&mut self) -> Option<&'a Vma> {
         let (k, _) = self.cur?;
-        self.cur = self
-            .map
-            .vmas
-            .range((Bound::Excluded(k), Bound::Unbounded))
-            .next()
-            .map(|(&nk, v)| (nk, v.as_ref()));
+        self.cur = self.map.after(k).map(|(nk, v)| (nk, v.as_ref()));
         self.get()
     }
 }
@@ -287,28 +324,28 @@ impl VmaMap {
     // `start`, `end`, `pgoff`) mutate `Vma.core` directly and are
     // immediately visible to rmap walkers via `Avc`'s `Weak<Vma>`.
 
-    /// Add the chain entries of `v`: its `anon_vma` hierarchy, and its file's
-    /// `i_mmap` (Linux `vma_link -> vma_link_file`). ENOMEM with
-    /// `v` in no chain.
+    /// Put `v` on its reverse-map chains (its anon_vma's and its
+    /// file's i_mmap): ENOMEM with `v` on none
     fn link(&self, v: &Arc<Vma>) -> KernelResult<()> {
+        link_reserve(v)?;
+        self.link_reserved(v);
+        Ok(())
+    }
+
+    /// Put `v` on its chains in the room `link_reserve` kept: nothing
+    /// is allocated
+    fn link_reserved(&self, v: &Arc<Vma>) {
         if let Some(av) = v.anon_vma() {
-            av.link(v, &self.owner, self.pgd)?;
+            av.link_anon_reserved(v, &self.owner, self.pgd);
         }
         if let Some(i) = v.inode() {
             if v.shared_maywrite() {
                 i.i_mapping().allow_writable();
             }
-            if let Err(e) = i.i_mapping().i_mmap.link_file(v, &self.owner, self.pgd) {
-                if v.shared_maywrite() {
-                    i.i_mapping().unmap_writable();
-                }
-                if let Some(av) = v.anon_vma() {
-                    av.unlink(v);
-                }
-                return Err(e);
-            }
+            i.i_mapping()
+                .i_mmap
+                .link_file_reserved(v, &self.owner, self.pgd);
         }
-        Ok(())
     }
 
     /// Drop the chain entries of `v` before `v` is dropped or its page tables
@@ -327,22 +364,35 @@ impl VmaMap {
 
     // O(log n) lookups and borrowed cursor / range iteration
 
+    /// The start of the first VMA starting at or above `k` (`O(log n)`)
+    fn first_from(&self, k: u64) -> Option<u64> {
+        self.vmas.range_from(&k).next().map(|(&s, _)| s)
+    }
+
+    /// The first VMA starting above `k` (`O(log n)`)
+    fn after(&self, k: u64) -> Option<(u64, &Arc<Vma>)> {
+        self.vmas
+            .range_from(&k)
+            .find(|(s, _)| **s > k)
+            .map(|(&s, v)| (s, v))
+    }
+
     /// Internal helper: `(start, &Vma)` for the first VMA with `end > addr`.
     fn next_vma_entry(&self, addr: u64) -> Option<(u64, &Vma)> {
-        if let Some((&s, v)) = self.vmas.range(..=addr).next_back()
+        if let Some((&s, v)) = self.vmas.floor(&addr)
             && v.end() > addr
         {
             return Some((s, v.as_ref()));
         }
         self.vmas
-            .range(addr..)
+            .range_from(&addr)
             .next()
             .map(|(&s, v)| (s, v.as_ref()))
     }
 
     /// Find VMA containing `addr` (`O(log n)`).
     pub fn find_vma(&self, addr: u64) -> Option<&Vma> {
-        let (_, vma) = self.vmas.range(..=addr).next_back()?;
+        let (_, vma) = self.vmas.floor(&addr)?;
         vma.contains(addr).then_some(vma.as_ref())
     }
 
@@ -362,16 +412,12 @@ impl VmaMap {
     /// and `prev` is the VMA immediately preceding `next` (or the highest VMA
     /// if `next` is `None`).
     pub fn find_vma_prev(&self, addr: u64) -> (Option<&Vma>, Option<&Vma>) {
-        if let Some((&s, v)) = self.vmas.range(..=addr).next_back() {
+        if let Some((&s, v)) = self.vmas.floor(&addr) {
             if v.end() > addr {
-                let prev = self.vmas.range(..s).next_back().map(|(_, p)| p.as_ref());
+                let prev = self.vmas.before(&s).map(|(_, p)| p.as_ref());
                 return (prev, Some(v.as_ref()));
             }
-            let next = self
-                .vmas
-                .range((Bound::Excluded(s), Bound::Unbounded))
-                .next()
-                .map(|(_, n)| n.as_ref());
+            let next = self.after(s).map(|(_, n)| n.as_ref());
             return (Some(v.as_ref()), next);
         }
         let next = self.vmas.iter().next().map(|(_, n)| n.as_ref());
@@ -400,19 +446,19 @@ impl VmaMap {
         if start >= end {
             return VmaRangeIter { inner: None };
         }
-        let first_key = match self.vmas.range(..=start).next_back() {
+        let first_key = match self.vmas.floor(&start) {
             Some((&s, v)) if v.end() > start => s,
             _ => start,
         };
         VmaRangeIter {
-            inner: Some(self.vmas.range(first_key..end)),
+            inner: Some((self.vmas.range_from(&first_key), end)),
         }
     }
 
     /// Iterator over all VMAs in ascending address order.
     pub fn iter(&self) -> VmaIter<'_> {
         VmaIter {
-            inner: self.vmas.values(),
+            inner: self.vmas.iter(),
         }
     }
 
@@ -445,7 +491,7 @@ impl VmaMap {
 
     /// Update flags on every VMA in address order.
     pub fn update_all_vma_flags(&mut self, mut f: impl FnMut(&Vma) -> VmFlags) {
-        for vma in self.vmas.values() {
+        for (_, vma) in self.vmas.iter() {
             let flags = f(vma);
             if flags != vma.flags() {
                 vma.set_flags_locked(flags);
@@ -469,10 +515,7 @@ impl VmaMap {
         };
         debug_assert!(end > start, "set_end: non-empty VMA invariant");
         debug_assert!(
-            self.vmas
-                .range((Bound::Excluded(start), Bound::Unbounded))
-                .next()
-                .is_none_or(|(&ns, _)| end <= ns),
+            self.after(start).is_none_or(|(ns, _)| end <= ns),
             "set_end: overlaps next VMA"
         );
         v.set_end_locked(end);
@@ -582,46 +625,51 @@ impl VmaMap {
     }
 
     /// The part of [`Self::insert_vma`] that can fail (Linux
-    /// vm_area_alloc and the chain allocations of vma_link): `vma`
-    /// allocated and on its reverse-map chains, not yet in the map. A
-    /// caller with a step between the two that cannot be undone takes
-    /// it after this; the result goes to [`Self::insert_commit`], or to
-    /// [`Self::insert_abort`].
-    pub fn insert_prepare(&self, vma: Vma) -> KernelResult<Arc<Vma>> {
+    /// vm_area_alloc, vma_iter_prealloc and the anon_vma_chain
+    /// allocations): `vma` allocated, its tree node and its places on
+    /// its reverse-map chains kept. The map is not looked at and the
+    /// VMA is on no chain: its range may still be mapped, for a caller
+    /// that replaces what is there and unmaps it only once nothing can
+    /// fail any more (MAP_FIXED, SHM_REMAP). The result goes to
+    /// [`Self::insert_commit`]; dropped, nothing is left of it.
+    pub fn insert_prepare(&self, vma: Vma) -> KernelResult<NewVma> {
         let (start, end) = vma.range();
         assert!(start < end, "insert_vma: empty VMA");
+        let node = VmaNode::new()?;
+        let vma = try_arc(vma)?;
+        link_reserve(&vma)?;
+        Ok(NewVma {
+            vma,
+            node: Some(node),
+        })
+    }
+
+    /// Put the VMA [`Self::insert_prepare`] made on its chains and in
+    /// the map, which allocates nothing and cannot fail; its start
+    pub fn insert_commit(&mut self, mut new: NewVma) -> u64 {
+        let node = new.node.take().expect("a prepared VMA has its node");
+        let vma = new.vma.clone();
+        let (start, end) = vma.range();
         // VMAs never overlap: two would own the same pages and free
         // them twice (callers remove the range first, as Linux
         // vma_link's callers do)
         assert!(
             self.vmas
-                .range(..=start)
-                .next_back()
+                .floor(&start)
                 .is_none_or(|(_, prev)| prev.end() <= start),
             "insert_vma: overlaps the VMA below"
         );
         assert!(
             self.vmas
-                .range(start..)
+                .range_from(&start)
                 .next()
                 .is_none_or(|(&next_start, _)| end <= next_start),
             "insert_vma: overlaps the VMA above"
         );
-        let vma = try_arc(vma)?;
-        self.link(&vma)?;
-        Ok(vma)
-    }
-
-    /// Put the VMA [`Self::insert_prepare`] made in the map; its start
-    pub fn insert_commit(&mut self, vma: Arc<Vma>) -> u64 {
-        let start = vma.start();
-        self.vmas.insert(start, vma);
+        self.link_reserved(&vma);
+        let old = self.vmas.insert(node.into_node(start, vma));
+        debug_assert!(old.is_none());
         start
-    }
-
-    /// Give up the VMA [`Self::insert_prepare`] made: off its chains
-    pub fn insert_abort(&self, vma: &Arc<Vma>) {
-        self.unlink(vma);
     }
 
     /// Remove the VMA parts inside `[start, end)` (Linux
@@ -648,10 +696,16 @@ impl VmaMap {
                 }
             }
         }
-        let n = self.vmas.range(start..end).count();
+        let inside = |s: u64| s < end;
+        let n = self
+            .vmas
+            .range_from(&start)
+            .take_while(|(s, _)| inside(**s))
+            .count();
         crate::util::kmem::try_reserve(&mut removed, n)?;
-        while let Some((&k, _)) = self.vmas.range(start..end).next() {
-            if let Some(v) = self.vmas.remove(&k) {
+        while let Some(k) = self.first_from(start).filter(|&s| inside(s)) {
+            if let Some(node) = self.vmas.remove_node(&k) {
+                let (_, v) = node.into_key_value();
                 self.unlink(&v);
                 removed.push(v);
             }
@@ -663,10 +717,10 @@ impl VmaMap {
     ///
     /// Top-down: the highest gap below `mmap_base` and above `MMAP_MIN_ADDR`
     /// that fits (Linux `arch_get_unmapped_area_topdown`), starting directly at
-    /// `range(..mmap_base).rev()` without scanning VMAs above `mmap_base`.
+    /// the VMA below `mmap_base` without scanning VMAs above it.
     pub fn find_free_region(&self, size: u64) -> Option<u64> {
         let mut top = self.mmap_base;
-        for (&vma_start, vma) in self.vmas.range(..self.mmap_base).rev() {
+        for (&vma_start, vma) in self.vmas.rev_before(&self.mmap_base) {
             let vma_end = vma.end();
             if vma_end <= top && top - vma_end >= size {
                 return top.checked_sub(size).filter(|&a| a >= MMAP_MIN_ADDR);
@@ -682,18 +736,15 @@ impl VmaMap {
     pub fn gap_around(&self, start: u64, end: u64) -> (u64, u64) {
         let floor = self
             .vmas
-            .range(..start)
-            .rev()
+            .rev_before(&start)
             .find_map(|(_, v)| {
                 let ve = v.end();
                 (ve <= start).then_some(ve)
             })
             .unwrap_or(0);
         let ceiling = self
-            .vmas
-            .range(end..)
-            .next()
-            .map_or_else(vma::memory::pgtables_ceiling, |(&s, _)| s);
+            .first_from(end)
+            .unwrap_or_else(vma::memory::pgtables_ceiling);
         (floor, ceiling)
     }
 
@@ -726,14 +777,17 @@ impl VmaMap {
     }
 
     /// Remove every VMA, resetting the VM counters (`exit_mmap`): each
-    /// leaves its reverse-map chain before the page tables go.
-    pub fn take_vmas(&mut self) -> Vec<Arc<Vma>> {
+    /// leaves its reverse-map chain before the page tables go. They
+    /// come back in their tree, for the caller to drop once it has
+    /// unlocked: an exiting task allocates nothing to hold them.
+    pub fn take_vmas(&mut self) -> VmaTree {
         self.total_vm = 0;
         self.locked_vm = 0;
-        core::mem::take(&mut self.vmas)
-            .into_values()
-            .inspect(|v| self.unlink(v))
-            .collect()
+        let vmas = core::mem::take(&mut self.vmas);
+        for (_, v) in vmas.iter() {
+            self.unlink(v);
+        }
+        vmas
     }
 
     // Memory locking (mlock/mlockall) support
@@ -811,9 +865,9 @@ impl VmaMap {
     /// Expand the growsdown VMA starting at `vma_start` downward to include
     /// `address`.
     ///
-    /// Removes the old `BTreeMap` key, atomically updates `(start, pgoff)` on
-    /// `Vma.core`, and reinserts under the new key so the `BTreeMap` key
-    /// invariant is always preserved.
+    /// Takes the VMA's node off the tree, atomically updates `(start,
+    /// pgoff)` on `Vma.core`, and puts the same node back under the new
+    /// key, so the key invariant is preserved and nothing is allocated.
     pub fn expand_downwards(&mut self, vma_start: u64, address: u64) -> KernelResult<()> {
         let address = address & !0xFFF; // Page align down
 
@@ -828,7 +882,7 @@ impl VmaMap {
         }
 
         // Guard against colliding with or violating guard gap of preceding VMA
-        if let Some((_, prev)) = self.vmas.range(..vma_start).next_back()
+        if let Some((_, prev)) = self.vmas.before(&vma_start)
             && address < prev.end().saturating_add(STACK_GUARD_GAP)
         {
             return Err(KernelError::BadAddress);
@@ -850,13 +904,17 @@ impl VmaMap {
         };
         let locked = core.flags.contains(VmFlags::LOCKED);
 
-        // Preserve BTreeMap key invariant: remove old key, update core, reinsert.
-        let vma = self
+        // Preserve the key invariant: off the tree, update core, back
+        // on under the new key in the node it had
+        let vma = vma.clone();
+        let node = self
             .vmas
-            .remove(&vma_start)
-            .ok_or(KernelError::BadAddress)?;
+            .remove_node(&vma_start)
+            .ok_or(KernelError::BadAddress)?
+            .into_reservation();
         vma.set_start_and_pgoff_locked(address, pgoff);
-        self.vmas.insert(address, vma);
+        let old = self.vmas.insert(node.into_node(address, vma));
+        debug_assert!(old.is_none());
 
         self.total_vm = self.total_vm.saturating_add(grow_pages);
         if locked {
@@ -876,10 +934,7 @@ impl VmaMap {
         let Some(vma) = self.vmas.get(&start) else {
             return false;
         };
-        if let Some((&next_start, _)) = self
-            .vmas
-            .range((Bound::Excluded(start), Bound::Unbounded))
-            .next()
+        if let Some((next_start, _)) = self.after(start)
             && new_end > next_start
         {
             return false;
@@ -903,7 +958,7 @@ impl VmaMap {
     ///
     /// Updates `total_vm` and `locked_vm` accounting and unlinks rmap chains.
     pub fn remove_vma(&mut self, start: u64) -> Option<Arc<Vma>> {
-        let vma = self.vmas.remove(&start)?;
+        let (_, vma) = self.vmas.remove_node(&start)?.into_key_value();
         self.unlink(&vma);
         let pages = vma.size() >> 12;
         self.total_vm = self.total_vm.saturating_sub(pages);
@@ -921,19 +976,21 @@ impl VmaMap {
     /// `[split_addr, end)`.
     ///
     /// Returns `split_addr` (the key of the new upper VMA). ENOMEM
-    /// (Linux __split_vma: vm_area_dup, anon_vma_clone) with the VMA
-    /// whole, also when no VMA starts at `start` or `split_addr` is
-    /// not inside it.
+    /// (Linux __split_vma: vm_area_dup, vma_iter_prealloc,
+    /// anon_vma_clone) with the VMA whole, also when no VMA starts at
+    /// `start` or `split_addr` is not inside it.
     pub fn split_vma(&mut self, start: u64, split_addr: u64) -> KernelResult<u64> {
         let vma = self.vmas.get(&start).ok_or(KernelError::OutOfMemory)?;
         let upper = vma
             .clone_for_split(split_addr)
             .ok_or(KernelError::OutOfMemory)?;
+        let node = VmaNode::new()?;
         let new_vma = try_arc(upper)?;
         // Link upper half before shrinking lower half so rmap coverage never has a gap.
         self.link(&new_vma)?;
         vma.set_end_locked(split_addr);
-        self.vmas.insert(split_addr, new_vma);
+        let old = self.vmas.insert(node.into_node(split_addr, new_vma));
+        debug_assert!(old.is_none());
         Ok(split_addr)
     }
 
@@ -942,11 +999,7 @@ impl VmaMap {
         let Some(cur) = self.vmas.get(&start) else {
             return false;
         };
-        let Some((&next_start, next)) = self
-            .vmas
-            .range((Bound::Excluded(start), Bound::Unbounded))
-            .next()
-        else {
+        let Some((next_start, next)) = self.after(start) else {
             return false;
         };
         if !cur.can_merge_with(next) {
@@ -955,8 +1008,11 @@ impl VmaMap {
         let next_end = next.end();
         // Expand `cur` before unlinking `next` so rmap coverage never has a gap.
         cur.set_end_locked(next_end);
-        let removed = self.vmas.remove(&next_start).expect("next VMA present");
-        self.unlink(&removed);
+        let removed = self
+            .vmas
+            .remove_node(&next_start)
+            .expect("next VMA present");
+        self.unlink(&removed.into_key_value().1);
         true
     }
 
@@ -965,15 +1021,15 @@ impl VmaMap {
     /// Returns `Some(prev_start)` if merged, `None` otherwise.
     pub fn try_merge_with_prev(&mut self, start: u64) -> Option<u64> {
         let cur = self.vmas.get(&start)?;
-        let (&prev_start, prev) = self.vmas.range(..start).next_back()?;
+        let (&prev_start, prev) = self.vmas.before(&start)?;
         if !prev.can_merge_with(cur) {
             return None;
         }
         let cur_end = cur.end();
         // Expand `prev` before unlinking `cur` so rmap coverage never has a gap.
         prev.set_end_locked(cur_end);
-        let removed = self.vmas.remove(&start).expect("current VMA present");
-        self.unlink(&removed);
+        let removed = self.vmas.remove_node(&start).expect("current VMA present");
+        self.unlink(&removed.into_key_value().1);
         Some(prev_start)
     }
 
@@ -982,7 +1038,7 @@ impl VmaMap {
     /// Cascades forward (merging with following VMAs) until no more merges,
     /// then attempts to merge with the preceding VMA.
     pub fn merge_adjacent(&mut self, start: u64) {
-        if !self.vmas.contains_key(&start) {
+        if self.vmas.get(&start).is_none() {
             return;
         }
         while self.try_merge_with_next(start) {}
@@ -1453,9 +1509,9 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
         }
         // In the chain before its pages are copied (Linux
         // anon_vma_fork before copy_page_range)
-        let made = vma.clone_for_fork().and_then(try_arc);
-        let v = match made.and_then(|v| map.link(&v).map(|()| v)) {
-            Ok(v) => v,
+        let made = VmaNode::new().and_then(|n| Ok((n, vma.clone_for_fork().and_then(try_arc)?)));
+        let (node, v) = match made.and_then(|(n, v)| map.link(&v).map(|()| (n, v))) {
+            Ok(made) => made,
             Err(e) => {
                 // Not linked: the child is torn down below
                 res = Err(e);
@@ -1478,7 +1534,8 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
                 }
             });
         }
-        map.vmas.insert(v_start, v);
+        let old = map.vmas.insert(node.into_node(v_start, v));
+        debug_assert!(old.is_none());
         if res.is_err() {
             break;
         }
@@ -1883,10 +1940,71 @@ mod tests {
             |m| m.insert_vma(anon(0x20000, 0x24000, &av)).map(|_| ()),
             |m| spans(m) == [(0x10000, 0x14000)] && av.is_empty(),
         );
-        // The VMA, and its place on the chain
-        assert!(points >= 2, "{points} failure points");
+        // The tree node, the VMA, and its place on the chain
+        assert!(points >= 3, "{points} failure points");
         assert_eq!(spans(&m), [(0x10000, 0x14000), (0x20000, 0x24000)]);
         assert_eq!(av.len(), 1);
+    }
+
+    #[test]
+    fn prepared_vma_is_on_no_chain_and_in_no_map() {
+        let av = vma::anon_vma::AnonVma::new().unwrap();
+        let mut m = VmaMap::new(0x7000_0000);
+        m.insert_vma(anon(0x10000, 0x20000, &av)).unwrap();
+        // Over a mapped range: nothing sees it, and dropping it leaves
+        // nothing
+        let new = m.insert_prepare(anon(0x14000, 0x18000, &av)).unwrap();
+        assert_eq!(spans(&m), [(0x10000, 0x20000)]);
+        assert_eq!(av.len(), 1);
+        drop(new);
+        assert_eq!(av.len(), 1);
+        // In, once its range is free: committing allocates nothing
+        let new = m.insert_prepare(anon(0x14000, 0x18000, &av)).unwrap();
+        m.remove_range(0x14000, 0x18000).unwrap();
+        crate::mm::alloc::fault_inject::set_fail_nth(1);
+        m.insert_commit(new);
+        assert_eq!(crate::mm::alloc::fault_inject::fail_nth(), 1);
+        crate::mm::alloc::fault_inject::set_fail_nth(0);
+        assert_eq!(
+            spans(&m),
+            [(0x10000, 0x14000), (0x14000, 0x18000), (0x18000, 0x20000)]
+        );
+        assert_eq!(av.len(), 3);
+    }
+
+    /// MAP_FIXED's order (`vma::syscall::mmap_insert`): the new VMA
+    /// made, the old range unmapped, the new one in
+    #[test]
+    fn replace_without_memory_keeps_what_was_mapped() {
+        let av = vma::anon_vma::AnonVma::new().unwrap();
+        let new_av = vma::anon_vma::AnonVma::new().unwrap();
+        let mut m = VmaMap::new(0x7000_0000);
+        m.insert_vma(anon(0x10000, 0x20000, &av)).unwrap();
+        let points = each_enomem(
+            &mut m,
+            |m| {
+                let new = m.insert_prepare(anon(0x14000, 0x18000, &new_av))?;
+                m.remove_range(0x14000, 0x18000)?;
+                m.insert_commit(new);
+                Ok(())
+            },
+            |m| {
+                let s = spans(m);
+                let whole = s.windows(2).all(|w| w[0].1 == w[1].0);
+                whole
+                    && s[0].0 == 0x10000
+                    && s[s.len() - 1].1 == 0x20000
+                    && av.len() == s.len()
+                    && new_av.is_empty()
+            },
+        );
+        // The new VMA's node, VMA and chain place, then the splits'
+        assert!(points >= 6, "{points} failure points");
+        assert_eq!(
+            spans(&m),
+            [(0x10000, 0x14000), (0x14000, 0x18000), (0x18000, 0x20000)]
+        );
+        assert_eq!((av.len(), new_av.len()), (2, 1));
     }
 
     #[test]
@@ -1899,7 +2017,8 @@ mod tests {
             |m| m.split_at_checked(0x14000),
             |m| spans(m) == [(0x10000, 0x18000)] && av.len() == 1,
         );
-        assert!(points >= 2, "{points} failure points");
+        // The upper half's tree node, VMA and chain place
+        assert!(points >= 3, "{points} failure points");
         assert_eq!(spans(&m), [(0x10000, 0x14000), (0x14000, 0x18000)]);
         assert_eq!(av.len(), 2);
     }
@@ -1920,10 +2039,10 @@ mod tests {
                 whole && s[0].0 == 0x10000 && s[s.len() - 1].1 == 0x20000 && av.len() == s.len()
             },
         );
-        // A split that got through stays: the lower one's VMA and its
-        // chain place, then the upper one's VMA (the next round starts
-        // past the lower split)
-        assert!(points >= 3, "{points} failure points");
+        // A split that got through stays: the lower one's node, VMA and
+        // chain place, then the upper one's (the next round starts past
+        // the lower split)
+        assert!(points >= 4, "{points} failure points");
         assert_eq!(spans(&m), [(0x10000, 0x14000), (0x18000, 0x20000)]);
         assert_eq!(av.len(), 2);
     }

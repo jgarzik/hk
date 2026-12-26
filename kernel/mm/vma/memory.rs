@@ -7,7 +7,6 @@
 //! are never freed.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::huge_page::{HUGE_PAGE_SIZE, split_huge_pmd, take_huge_pmd};
@@ -72,7 +71,7 @@ pub(crate) fn exit_mmap(mm: &Mm) {
     // freed below. The tables go with the mmap_lock held for writing
     // (Linux exit_mmap), so no `PgTables` of this mm lives meanwhile.
     let mut map = mm.mmap_write();
-    let vmas: Vec<_> = map.take_vmas();
+    let vmas = map.take_vmas();
     // The executable too (Linux __mmput: set_mm_exe_file(mm, NULL)),
     // with its write denial: the mm itself may outlive its users
     let exe = map.take_exe();

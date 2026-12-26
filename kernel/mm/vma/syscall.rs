@@ -171,7 +171,7 @@ pub fn do_mmap(
         return Err(KernelError::OutOfMemory);
     }
 
-    let map_addr = mmap_choose_addr(&mm, &mut mm_guard, addr, length, flags.fixed, &mut replaced)?;
+    let map_addr = mmap_choose_addr(&mm_guard, addr, length, flags.fixed)?;
     let mut base_flags = flags.vm_flags | prep.seal_flags | prep.vm_flags | vm_flags;
     if prep.noexec {
         base_flags |= VmFlags::NOMAYEXEC;
@@ -203,7 +203,8 @@ pub fn do_mmap(
 
     let should_populate = mmap_apply_lock_flags(&mut mm_guard, &mut vma, length, flags)?;
     let locked = vma.is_locked();
-    let start = mm_guard.insert_vma(vma).inspect_err(|_| {
+    let replace = (flags.fixed == MapFixed::Fixed).then_some(&mut replaced);
+    let start = mmap_insert(&mut mm_guard, &mm, vma, replace).inspect_err(|_| {
         // Not mapped: what `mmap_apply_lock_flags` counted goes back
         if locked {
             mm_guard.sub_locked_vm(length / PAGE_SIZE);
@@ -302,15 +303,38 @@ fn mmap_prepare_backing(
     })
 }
 
-/// Pick the mapping address under `mmap_lock (write)`, enforcing `MAP_FIXED`,
-/// `MAP_FIXED_NOREPLACE`, and `RLIMIT_AS`, and collecting replaced VMAs.
-fn mmap_choose_addr(
-    mm: &crate::mm::Mm,
+/// Put `vma` in the map, in place of what its range maps with
+/// `replaced` (MAP_FIXED; the VMAs that go, for the caller to drop once
+/// it has unlocked). All that can fail comes first: the new VMA is
+/// made (`VmaMap::insert_prepare`) and the old range unmapped
+/// (`munmap_locked`, which fails before it unmaps) before the new one
+/// goes in, so ENOMEM leaves the old mappings with their contents.
+/// Linux __mmap_region keeps them when splitting them or a limit fails
+/// (vms_gather_munmap_vmas, reattach_vmas), and leaves a gap when the
+/// new VMA cannot be made (vms_abort_munmap_vmas): it has cleared the
+/// old page tables by then.
+fn mmap_insert(
     mm_guard: &mut crate::mm::VmaMap,
+    mm: &crate::mm::Mm,
+    vma: Vma,
+    replaced: Option<&mut Vec<Arc<Vma>>>,
+) -> KernelResult<u64> {
+    let (start, end) = vma.range();
+    let new = mm_guard.insert_prepare(vma)?;
+    if let Some(r) = replaced {
+        *r = munmap_locked(mm_guard, mm, start, end)?;
+    }
+    Ok(mm_guard.insert_commit(new))
+}
+
+/// Pick the mapping address under `mmap_lock (write)`, enforcing `MAP_FIXED`,
+/// `MAP_FIXED_NOREPLACE`, and `RLIMIT_AS`. What MAP_FIXED replaces is
+/// still mapped (`mmap_insert` unmaps it).
+fn mmap_choose_addr(
+    mm_guard: &crate::mm::VmaMap,
     addr: u64,
     length: u64,
     fixed: MapFixed,
-    replaced: &mut Vec<Arc<Vma>>,
 ) -> KernelResult<u64> {
     let map_addr = match fixed {
         MapFixed::Fixed | MapFixed::NoReplace => {
@@ -329,7 +353,6 @@ fn mmap_choose_addr(
                 if !mm_guard.may_expand(length, old) {
                     return Err(KernelError::OutOfMemory);
                 }
-                *replaced = munmap_locked(mm_guard, mm, addr, addr + length)?;
             }
             addr
         }
@@ -1482,26 +1505,24 @@ fn move_vma_out(
 }
 
 /// All of a move that can fail: the old range `from` split into a VMA
-/// of its own, its copy for `to` allocated and on its chains (Linux
-/// move_vma: copy_vma), and then the file's own say on the move (Linux
-/// vm_ops->mremap: AIO's ring takes its new address as the context id),
-/// which nothing that fails may follow. The copy, for `insert_commit`.
+/// of its own, its copy for `to` allocated with its places on its
+/// chains (Linux move_vma: copy_vma), and then the file's own say on
+/// the move (Linux vm_ops->mremap: AIO's ring takes its new address as
+/// the context id), which nothing that fails may follow. The copy, for
+/// `insert_commit`.
 fn move_vma_prep(
     mm: &mut crate::mm::VmaMap,
     owner: &crate::mm::Mm,
     (old_addr, old_len): (u64, u64),
     (new_addr, new_len): (u64, u64),
-) -> KernelResult<Arc<Vma>> {
+) -> KernelResult<crate::mm::NewVma> {
     mm.split_at_checked(old_addr)?;
     mm.split_at_checked(old_addr + old_len)?;
     let old = mm.find_vma_exact(old_addr).ok_or(KernelError::BadAddress)?;
     let file = old.file().cloned();
     let new_vma = mm.insert_prepare(old.clone_for_move(new_addr, new_addr + new_len)?)?;
-    if let Some(f) = file
-        && let Err(e) = f.f_op.mremap(&f, owner, new_addr, new_len)
-    {
-        mm.insert_abort(&new_vma);
-        return Err(e);
+    if let Some(f) = file {
+        f.f_op.mremap(&f, owner, new_addr, new_len)?;
     }
     Ok(new_vma)
 }

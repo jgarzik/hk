@@ -2204,8 +2204,10 @@ pub struct Zone {
   while taking an mm lock.
 - Reverse-map chains (`mm::anon_vma`, Linux `anon_vma->root->rwsem`) and
   `Vma.core` (`Spinlock<VmaCore>`):
-  `VmaMap` stores disjoint VMAs in an ordered `BTreeMap<u64, Arc<Vma>>`
-  keyed by `vma.start()`. Each `Vma` keeps its mutable, rmap-visible
+  `VmaMap` stores disjoint VMAs in an ordered tree (`util::rbtree`,
+  `RbTree<u64, Arc<Vma>>`) keyed by `vma.start()`, whose nodes are
+  allocated before the map changes (Linux vma_iter_prealloc). Each
+  `Vma` keeps its mutable, rmap-visible
   metadata (`start`, `end`, `pgoff`, `offset`, `prot`, `flags`,
   `mempolicy`) inside a strict leaf `Spinlock<VmaCore>` (`Vma.core`),
   which never allocates, never sleeps, and never acquires any other lock
@@ -2220,7 +2222,15 @@ pub struct Zone {
   `VmaMap` links and unlinks a VMA across its `anon_vma_ancestors` plus
   leaf `anon_vma` under a single write lock on `root.rwsem` on VMA
   creation, fork, split, merge, removal, and exit (`mmap_lock ->
-  AnonVmaRoot.rwsem`); in-place updates (`mprotect`, `mlock`, `madvise`,
+  AnonVmaRoot.rwsem`). A link is in two steps, each under that write
+  lock: room for the entry is kept in every chain (`AnonVma::reserve`,
+  which can fail; the chain counts the places it has promised), and
+  the entry goes in (`link_*_reserved`, which cannot). A VMA that
+  `insert_prepare` made has only its room: it is on no chain and in no
+  map until `insert_commit`, so no reverse-map walk finds it while its
+  range still holds what it replaces (MAP_FIXED and SHM_REMAP unmap
+  the old range between the two), and the page tables of a range are
+  never freed under a VMA that a chain shows. In-place updates (`mprotect`, `mlock`, `madvise`,
   `mbind`, `brk`, `expand_downwards`) mutate `Vma.core` directly under
   `mmap_lock` write without relinking, so rmap walkers always observe
   live `prot`/`flags`/bounds with no stale `Avc` copies. Order:
