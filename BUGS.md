@@ -1727,13 +1727,6 @@ layout (file splits and moves), C6 redesign.
   or is throttled. Linux __schedule clears it after pick_next_task,
   under the rq lock. Clear it under the lock on the switching path only;
   on the early return leave it set, or pick (`yield_cpu`).
-- **task: futex argument checks differ** (C1). In `task/futex.rs`:
-  `futex_wake` returns 0 for a count of zero or less before it validates
-  the key (Linux futex_wake validates, then wakes one waiter);
-  `sys_futex` honours FUTEX_CLOCK_REALTIME on every command (Linux
-  do_futex: ENOSYS but for WAIT_BITSET, WAIT_REQUEUE_PI and LOCK_PI2);
-  `sys_futex_waitv` rejects a bad clockid with a NULL timeout (Linux
-  checks it only with one). Follow Linux in each.
 - **task: PTRACE_LISTEN unfreezes the tracee without the SIGKILL
   wakeup** (C1). A SIGKILL sent while `ptrace_check_attach` holds the
   tracee frozen is left to the unfreeze (`signal_wake_up` ends the stop

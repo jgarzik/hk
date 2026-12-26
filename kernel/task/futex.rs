@@ -552,14 +552,11 @@ fn queue_if(
     r
 }
 
-/// Wake up to `num_wake` tasks waiting on the futex at `uaddr` whose
-/// bitset shares a bit with `bitset` (zero: EINVAL). Returns how many
-/// were woken.
+/// Wake tasks waiting on the futex at `uaddr` whose bitset shares a bit
+/// with `bitset` (zero: EINVAL), until `num_wake` are woken: at least
+/// one, whatever the count (Linux futex_wake counts after each wake).
+/// Returns how many were woken.
 pub fn futex_wake(uaddr: u64, num_wake: i32, bitset: u32, is_private: bool) -> KernelResult<i32> {
-    if num_wake <= 0 {
-        return Ok(0);
-    }
-
     if bitset == 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -580,12 +577,13 @@ pub fn futex_wake(uaddr: u64, num_wake: i32, bitset: u32, is_private: bool) -> K
     {
         let mut list = bucket.waiters.lock();
         let mut cur = list.cursor_front_mut();
-        while let Some(q) = cur.current()
-            && woken < num_wake
-        {
+        while let Some(q) = cur.current() {
             if q.key() == key && q.bitset & bitset != 0 {
                 wake_mark_current(bucket, &mut cur, &mut to_wake);
                 woken += 1;
+                if woken >= num_wake {
+                    break;
+                }
             } else {
                 cur.move_next();
             }
@@ -886,11 +884,21 @@ pub fn sys_futex(
     let (uaddr, uaddr2) = (uaddr.addr(), uaddr2.addr());
     // A timeout pointer for the waits, a count for the requeues
     let timeout = UserPtr::<LinuxTimespec>::new(timeout_or_val2);
+    // A wait's timeout is read first (Linux sys_futex): relative and on
+    // CLOCK_MONOTONIC for FUTEX_WAIT, absolute for FUTEX_WAIT_BITSET
+    let deadline = match op {
+        FUTEX_WAIT => read_user_timeout(timeout, false, false)?,
+        FUTEX_WAIT_BITSET => read_user_timeout(timeout, true, use_realtime)?,
+        _ => None,
+    };
+    // Only an absolute wait takes a clock (Linux do_futex; the PI
+    // commands that do are not implemented)
+    if use_realtime && op != FUTEX_WAIT_BITSET {
+        return Err(KernelError::NotImplemented);
+    }
 
     match op {
         FUTEX_WAIT => {
-            // Relative timeout, always on CLOCK_MONOTONIC
-            let deadline = read_user_timeout(timeout, false, false)?;
             futex_wait(
                 uaddr,
                 val,
@@ -908,8 +916,6 @@ pub fn sys_futex(
             if val3 == 0 {
                 return Err(KernelError::InvalidArgument);
             }
-            // Absolute timeout on CLOCK_MONOTONIC (or REALTIME if flagged)
-            let deadline = read_user_timeout(timeout, true, use_realtime)?;
             futex_wait(uaddr, val, deadline, use_realtime, val3, is_private)?;
             Ok(0)
         }
@@ -1018,15 +1024,15 @@ pub fn sys_futex_waitv(
         return Err(KernelError::InvalidArgument);
     }
 
-    // Validate clockid
+    // The clock is read only with a timeout (Linux sys_futex_waitv:
+    // futex2_setup_timeout); the timeout is absolute
     const CLOCK_REALTIME: i32 = 0;
     const CLOCK_MONOTONIC: i32 = 1;
-    if clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC {
+    let timed = !timeout_ptr.is_null();
+    if timed && clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC {
         return Err(KernelError::InvalidArgument);
     }
-    let use_realtime = clockid == CLOCK_REALTIME;
-
-    // Parse timeout (absolute time)
+    let use_realtime = timed && clockid == CLOCK_REALTIME;
     let timeout_ns = read_user_timeout(timeout_ptr, true, use_realtime)?;
 
     // Copy and validate waiters from userspace
