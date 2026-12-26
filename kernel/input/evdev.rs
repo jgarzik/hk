@@ -23,6 +23,7 @@ use crate::sync::IrqSpinlock;
 use crate::sync::Mutex;
 use crate::sync::waitqueue::WaitQueue;
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user};
+use crate::util::bitmap::Bitmap;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 use crate::util::pod::{FromBytes, IntoBytes};
@@ -33,8 +34,8 @@ use super::codes::{
     LED_CNT, MSC_CNT, REL_CNT, SND_CNT, SW_CNT, SYN_DROPPED, SYN_REPORT,
 };
 use super::{
-    ABS_WORDS, Bitmap, EV_WORDS, InputDev, InputHandle, InputHandler, KEY_WORDS, LED_WORDS,
-    MSC_WORDS, REL_WORDS, SND_WORDS, SW_WORDS, input_class, input_close_device, input_grab_device,
+    ABS_WORDS, EV_WORDS, InputDev, InputHandle, InputHandler, KEY_WORDS, LED_WORDS, MSC_WORDS,
+    REL_WORDS, SND_WORDS, SW_WORDS, input_class, input_close_device, input_grab_device,
     input_inject_event, input_open_device, input_register_handle, input_register_handler,
     input_release_device, input_unregister_handle,
 };

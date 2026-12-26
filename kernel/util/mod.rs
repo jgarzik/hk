@@ -3,6 +3,7 @@
 //! for crate roots)
 
 pub mod addr;
+pub mod bitmap;
 pub mod bytes;
 pub mod cpumask;
 pub mod elf;

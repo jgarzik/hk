@@ -17,7 +17,7 @@ use crate::input::codes::{
     SND_BELL, SND_TONE, SYN_REPORT,
 };
 use crate::input::{
-    Bitmap, InputDev, InputHandle, InputHandler, KEY_WORDS, input_close_device, input_inject_event,
+    InputDev, InputHandle, InputHandler, KEY_WORDS, input_close_device, input_inject_event,
     input_open_device, input_register_handle, input_register_handler, input_unregister_handle,
 };
 use crate::signal::{PidType, SIGKILL, SendInfo, Signal, kill_pid_info_type};
@@ -26,6 +26,7 @@ use crate::task::pid::Pid;
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 use crate::task::{CAP_KILL, CAP_SYS_ADMIN, CAP_SYS_RESOURCE, CAP_SYS_TTY_CONFIG, capable};
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user, strncpy_from_user};
+use crate::util::bitmap::Bitmap;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc, try_box_array};
 use crate::util::pod::{slice_bytes, slice_bytes_mut};
