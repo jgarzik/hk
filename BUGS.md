@@ -9,6 +9,18 @@ Failures that also occur when the boot tester runs on real Linux
 (`check-linux*`). The cause may be the test, the environment, or a
 real bug in Linux as well as hk: Linux is the reference, not
 infallible, so each one is investigated, not written off.
+- **A raw exit status is lost while an io-wq worker lives**
+  (`signal/group.rs` `sync_exit`, `task/fork.rs`; Linux
+  `synchronize_group_exit`, `copy_process`): an io-wq worker is a
+  thread of the group and is counted in `SignalStruct.quick` (Linux
+  `quick_threads`). When the last user thread calls raw `exit(code)`
+  with a worker alive, the count goes 2 to 1 and no group exit is set;
+  the worker then exits with 0 during the ring's cancel, takes the
+  count to 0 and sets the group's exit code to 0, which is what wait
+  reports. Linux's exit path is the same, so no boot test may expect
+  the thread's own code. hk reaches it more often, since blocking
+  pollable operations go to io-wq. A fix would not count
+  `pf::IO_WORKER` tasks in `quick`.
 
 - **IO_URING_IOPOLL_READ on Linux 7.0** (`user/boot_tester/uring/iopoll.rs`):
   -95 (EOPNOTSUPP) on Ubuntu 26.04's 7.0 kernel
@@ -1604,6 +1616,119 @@ layout (file splits and moves), C6 redesign.
   KEY_SPEC_GROUP_KEYRING and for any other negative id it does not
   know; Linux lookup_user_key answers EINVAL for those (only
   keyctl_read_key turns every lookup error into ENOKEY).
+- **util: a `WeakList` walker reads an item its last reference is
+  dropping** (C1). `WeakAdapter`'s contract (`util/list.rs`) is that the
+  item's `Drop` unlinks it under the list's lock, and
+  `WeakEntry::get` hands walkers `&Item` on that strength. The last
+  `Arc`'s drop forms `&mut Item` for `Drop::drop` before that lock is
+  taken, so a walker's `&Item` (and the list's own link reads) alias
+  it: `SuperBlock` on `SbLists.supers` and its type's `fs_supers`
+  (`fs/superblock.rs` `next_live`, `sget`), `UnixSock` on the
+  `UnixTable` buckets (`net/unix/mod.rs` `find_in`, the proc and diag
+  walks; a socket whose creation fails is dropped while linked), and
+  `Mount` on `SuperBlock.s_mounts`. Linux unlinks outside the free: a
+  superblock leaves `fs_supers` in generic_shutdown_super and
+  `super_blocks` at the put that takes `s_count` to zero under sb_lock
+  (walkers take `s_count` under it); unix_release_sock takes a socket
+  off its table, and lookups sock_hold under the table lock. Give each
+  list a counted reference to its entries and unlink at those points;
+  no entry is unlinked from its own `Drop`.
+- **util: list link pointers are narrowed through `&Item` and `&Link`**
+  (C1). `List::lk` (`util/list.rs`) makes the stored link pointer from
+  `A::link(&*item)`, a `&Link`, and `Adapter::item` steps back from it
+  to the item; `WeakList::remove` makes its `Weak::from_raw` pointer
+  from a `&Item`. Both reach memory outside the reference they came
+  from (the rest of the item; an `Arc`'s counts), against
+  `doc/UNSAFE.md` rule 7. Project the link with a raw-pointer adapter
+  function (`&raw const (*item).field`) and take the item pointer from
+  the owning pointer the list was given.
+- **x86: `TIOCSSERIAL` moves ttyS0 to a port nobody claimed** (C1).
+  `UartPort::change_port` (`tty/serial_core.rs`) stores the new base
+  in the driver (`SerialTty::set_port`, `arch/x86_64/serial.rs`)
+  before `request_port` has claimed it, and for `PORT_UNKNOWN` never
+  claims one; `console_write` and `write_byte_com1` then do I/O at
+  `port + offset` in `u16`, unchecked. With CAP_SYS_ADMIN, type
+  `PORT_UNKNOWN` and port 0xffff make the next printk overflow (a
+  panic inside the console path) or write other devices' ports. Linux
+  uart_set_info / uart_change_port: request the new resources, publish
+  them, release the old ones, and a port of type PORT_UNKNOWN has no
+  I/O. Hold the claimed `PortRange` in the driver, none for
+  `PORT_UNKNOWN`, and refuse a base whose registers do not fit.
+- **signal: a synchronous fault does not reset an SA_RESETHAND
+  handler** (C1). `force_sig_fault` (`signal/deliver.rs`) sets up the
+  handler's frame itself for an untraced task and leaves the action in
+  place; `SigHand::take_action` resets it only on the `do_signal`
+  path. A SIGSEGV handler installed with SA_RESETHAND is entered again
+  at the next fault instead of the task dying. Linux force_sig_fault
+  delivers through get_signal, which resets SA_ONESHOT handlers.
+- **x86: PIT calibration trusts an interval it did not watch** (C1).
+  `pit::wait_ms` (`arch/x86_64/pit.rs`) starts the one-shot, then runs
+  the caller's clock read; a stall between the two (an SMI, a
+  descheduled vCPU) ends the interval before it is timed, giving a
+  zero or bogus TSC and LAPIC timer rate (`tsc::calibrate`,
+  `lapic.rs`). A count of 0 ms loads 65536. Linux pit_calibrate_tsc
+  counts its polls of the gate and rejects a run with too few, and the
+  caller tries again. `tsc::after_ms` multiplies unchecked and its
+  users compare without wrap.
+- **x86: the backtrace reads a frame record at an unaligned address**
+  (C1). `frame_in` (`arch/x86_64/interrupts.rs`) checks the stack's
+  bounds only; with a corrupt or non-frame `rbp` the aligned read of
+  two words is undefined. Linux's frame-pointer unwinders stop at a
+  misaligned frame pointer.
+- **block: ioprio_get of a group ranks "none" best, and the default is
+  not Linux's** (C1). `sys_ioprio_get` (`block/ioprio.rs`) takes the
+  minimum of the raw values for IOPRIO_WHO_PGRP, so a thread with
+  class NONE (0) beats RT. Linux get_task_ioprio maps a context with
+  no class, or no context, to the nice-derived value
+  (`__get_task_ioprio`: class from the policy, level (nice + 20) / 5)
+  before ioprio_best. `IOPRIO_DEFAULT` is BE level 4 where Linux's is
+  class NONE, which IOPRIO_WHO_PROCESS reports raw.
+- **ns: a second CLONE_NEWPID makes a pid namespace with no init**
+  (C1). `NsProxy::copy` (`ns/mod.rs`) creates the new pid namespace
+  below `pid_ns` (the one for children) whatever the caller's own is.
+  After `unshare(CLONE_NEWPID)`, another unshare or a
+  `clone(CLONE_NEWPID)` nests a namespace under one that has no init,
+  whose first task cannot fork. Linux copy_pid_ns: EINVAL unless
+  task_active_pid_ns(current) is the namespace being copied.
+- **task: a process whose leader is a zombie stops anchoring its
+  group** (C1). `orphaned_in` (`task/pgrp.rs`) skips every zombie
+  member; Linux will_become_orphaned_pgrp skips one only if its thread
+  group is empty. A multi-threaded process whose leader has exited no
+  longer counts, and its group gets SIGHUP and SIGCONT as orphaned.
+- **mm, fs: integers cast to pointers outside the chokepoints** (C1).
+  `BootHeap` (`mm/alloc/heap.rs`), `mm/alloc/vmalloc.rs`,
+  `mm/alloc/vmstack.rs` and `fs/pageio/buffer.rs` turn an address into
+  a pointer with `as`, which `doc/UNSAFE.md` rule 7 says happens
+  nowhere outside its named functions. Use pointer arithmetic or the
+  rule's chokepoints.
+- **printk: syslog(2) clears or consumes before the copy to user
+  succeeds** (C1). `sys_syslog` (`kmsg.rs`) advances the read cursor
+  (SYSLOG_ACTION_READ) and clears the buffer
+  (SYSLOG_ACTION_READ_CLEAR) inside `syslog_read` and
+  `syslog_read_all`, then copies out; a bad pointer returns EFAULT with
+  the log gone. Linux syslog_print advances `syslog_seq` only past
+  what it copied, and syslog_print_all clears up to the record whose
+  copy failed.
+- **x86, user: two unchecked narrowings** (C1). `reset_map`
+  (`arch/x86_64/power.rs`) truncates the FADT reset register's 64-bit
+  address to a port with `as u16`. The aarch64 `sys_futimesat` wrapper
+  (`user/syscall/arch/aarch64.rs`) multiplies `tv_usec` by 1000
+  unchecked; Linux do_futimesat returns EINVAL for a `tv_usec` outside
+  0..1000000.
+- **sync: `Completion::wait_killable` is not an exclusive wait** (C1).
+  `wait` and `wait_timeout` (`sync/completion.rs`) wait exclusively;
+  the killable one does not, so one `complete` wakes every killable
+  waiter for one to win. Linux's completion waits are all exclusive.
+- **module: `err_out` is missing from eleven exports' contracts** (C1).
+  The exports that report failure through `set_err(err_out, ..)`
+  (`module/drv_exports/` `blk.rs`, `dev.rs`, `dma.rs`, `input.rs`,
+  `net.rs`, `pci.rs`, `tty.rs`) do not name `err_out` in `# Safety`.
+- **tests: task, signal and namespace gaps** (C1). No boot test covers
+  a synchronous fault under SA_RESETHAND
+  (`user/boot_tester/` resethand suite), ioprio_get of a group with a
+  class-NONE member, `PTRACE_SETOPTIONS` with bits above the low 32
+  (attach_errno suite), or a repeated `unshare(CLONE_NEWPID)` and an
+  unshare that fails part way (unshare suite).
 - **mm: a memcg OOM does not look again under the OOM lock** (C1).
   `memcontrol::mem_cgroup_out_of_memory` sleeps for `OOM_LOCK`
   uninterruptibly and runs the killer as soon as it has it. Linux
