@@ -11,7 +11,7 @@ use crate::net::inet6::af_inet6;
 use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::msg::{MSG_DONTWAIT, SendMsg};
 use crate::net::socket::AF_UNSPEC;
-use crate::net::tcp::af_ops::{IPV4_SPECIFIC, IPV6_MAPPED, IPV6_SPECIFIC, TcpAfOps, is_any_addr};
+use crate::net::tcp::af_ops::{IPV4_SPECIFIC, IPV6_MAPPED, IPV6_SPECIFIC, TcpAfOps};
 use crate::net::tcp::cb::{Open, Out, TcpCb};
 use crate::net::tcp::output::Tuple;
 use crate::net::uapi::Family;
@@ -121,7 +121,7 @@ impl TcpSock {
         let snap = {
             let mut ad = self.addr.lock();
             ad.saddr = rt.saddr;
-            if is_any_addr(ad.rcv_saddr) {
+            if ad.rcv_saddr.is_any() {
                 ad.rcv_saddr = rt.saddr;
             }
             ad.sport = t.lport;

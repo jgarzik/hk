@@ -1220,7 +1220,9 @@ impl UdpSock {
             let cur = {
                 let mut st = self.addr.lock();
                 st.sport = p;
-                st.addr_lock = !v4.is_unspecified();
+                // Linux __inet6_bind: every address but `::`, so also
+                // `::ffff:0.0.0.0`
+                st.addr_lock = true;
                 st.port_lock = sa.port != 0;
                 *st
             };
@@ -1367,8 +1369,7 @@ impl UdpSock {
                 self.sk.mark.load(Ordering::Relaxed),
             )?;
             let new_laddr = IpAddr::V6(Ipv6Addr::from_ipv4_mapped(rt.saddr));
-            let rehash =
-                (!cur.addr_lock || cur.rcv_saddr.is_unspecified()) && cur.rcv_saddr != new_laddr;
+            let rehash = (!cur.addr_lock || cur.rcv_saddr.is_any()) && cur.rcv_saddr != new_laddr;
             if rehash {
                 table::unhash4_on_disconnect(self, &mut g);
             }
@@ -1377,7 +1378,7 @@ impl UdpSock {
                 s.daddr = IpAddr::V6(Ipv6Addr::from_ipv4_mapped(rt.daddr));
                 s.dport = sa.port;
                 s.rscope = 0;
-                if !s.addr_lock || s.saddr.is_unspecified() {
+                if !s.addr_lock || s.saddr.is_any() {
                     s.saddr = new_laddr;
                 }
                 if rehash {
@@ -1416,7 +1417,11 @@ impl UdpSock {
         let cur = self.addr();
         let cur_saddr6 = match cur.saddr {
             IpAddr::V6(v6) if !v6.is_ipv4_mapped() => v6,
-            IpAddr::V6(_) if cur.addr_lock => return Err(KernelError::NetworkUnreachable),
+            // Linux ip6_dst_lookup_tail: no way from a v4-mapped source
+            // to a native peer
+            IpAddr::V6(_) if cur.addr_lock => {
+                return Err(KernelError::AddressFamilyNotSupported);
+            }
             _ => Ipv6Addr::UNSPECIFIED,
         };
         self.autobind_locked(&mut g)?;

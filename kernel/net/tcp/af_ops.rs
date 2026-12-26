@@ -205,16 +205,6 @@ pub(crate) fn as_v4_or_mapped(a: IpAddr) -> Option<Ipv4Addr> {
     }
 }
 
-/// True for wildcard addresses in either family: `0.0.0.0`, `::`, or `::ffff:0.0.0.0`.
-pub(crate) fn is_any_addr(a: IpAddr) -> bool {
-    match a {
-        IpAddr::V4(v4) => v4.is_unspecified(),
-        IpAddr::V6(v6) => {
-            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(Ipv4Addr::is_unspecified)
-        }
-    }
-}
-
 /// IPv4 TCP address-family operations (Linux `ipv4_specific`).
 pub struct Ipv4Specific;
 
@@ -661,7 +651,7 @@ fn fill_sockaddr_v6(sk: &TcpSock, peer: bool) -> Result<Vec<u8>, KernelError> {
         let scope = if d6.needs_scope_id() { a.rscope } else { 0 };
         return Ok(af_inet6::encode_sin6(d6, a.dport, 0, scope));
     }
-    let s = if is_any_addr(a.rcv_saddr) && !is_any_addr(a.saddr) {
+    let s = if a.rcv_saddr.is_any() && !a.saddr.is_any() {
         a.saddr
     } else {
         a.rcv_saddr

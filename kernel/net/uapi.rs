@@ -118,6 +118,17 @@ impl IpAddr {
         }
     }
 
+    /// No address of either family: `0.0.0.0`, `::` or `::ffff:0.0.0.0`
+    /// (Linux `ipv6_addr_any() || ipv6_mapped_addr_any()`)
+    pub fn is_any(self) -> bool {
+        match self {
+            Self::V4(a) => a.is_unspecified(),
+            Self::V6(a) => {
+                a.is_unspecified() || a.to_ipv4_mapped().is_some_and(Ipv4Addr::is_unspecified)
+            }
+        }
+    }
+
     #[inline]
     pub fn is_loopback(self) -> bool {
         match self {

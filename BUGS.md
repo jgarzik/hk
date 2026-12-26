@@ -1202,12 +1202,6 @@ layout (file splits and moves), C6 redesign.
   bits only; Linux inet_can_nonlocal_bind also takes the namespace's
   sysctl, which `NetSysctl` lacks. The AF_INET bind of TCP, UDP, raw
   and ping sockets and the v4-mapped bind of AF_INET6 ones go by it.
-- **net: a v4-mapped any address does not lock the bound address**
-  (C1). `UdpSock`'s mapped bind (`net/udp/mod.rs`) sets `addr_lock`
-  only for an IPv4 address that is not 0.0.0.0, and TCP's `bind6`
-  likewise. Linux __inet6_bind sets SOCK_BINDADDR_LOCK for every
-  address but `::`, `::ffff:0.0.0.0` included, so a later disconnect
-  keeps the source address there and resets it here.
 - **net: IPv6 options take a one-byte value** (C1). `Inet6::setsockopt`
   (`net/inet6/af_inet6.rs`) reads its boolean and integer options with
   `OptIn::int_or_byte`, which is do_ip_setsockopt's rule. Linux

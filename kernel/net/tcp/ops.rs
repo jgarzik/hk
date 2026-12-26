@@ -25,7 +25,6 @@ use crate::net::socket::{
     AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_ERROR, SO_KEEPALIVE,
     SO_RCVLOWAT, SOL_SOCKET, shut_bits,
 };
-use crate::net::tcp::af_ops::is_any_addr;
 use crate::net::tcp::cb::Out;
 use crate::net::uapi::{Family, RouteType};
 use crate::sync::waitqueue::Relock;
@@ -982,7 +981,9 @@ impl TcpSock {
         let snap = {
             let mut s = self.addr.lock();
             s.sport = p;
-            s.addr_lock = !is_any_addr(ip);
+            // Linux __inet6_bind: every address but `::`, so also
+            // `::ffff:0.0.0.0`
+            s.addr_lock = !sa.addr.is_unspecified();
             s.port_lock = sa.port != 0;
             *s
         };

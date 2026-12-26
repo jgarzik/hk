@@ -14,20 +14,28 @@
 //!   IPPROTO_RAW
 //! - IPV6_BIND_MCAST: a stream socket refuses a multicast address with
 //!   EINVAL, but takes a v4-mapped one as an AF_INET socket does
+//! - IPV6_BIND_MAPPED_ANY: ::ffff:0.0.0.0 fixes the socket's address
+//!   as any address but :: does: the source a connect chose stays over
+//!   a disconnect, and a socket bound to a v4-mapped address has no
+//!   way to a native peer (EAFNOSUPPORT)
 
 use core::ffi::CStr;
 use hk_syscall::{
     AF_INET6, IP_FREEBIND, IP_TRANSPARENT, IPPROTO_ICMPV6, IPV6_FREEBIND, IPV6_HDRINCL,
-    IPV6_TRANSPARENT, Opt, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, SOL_IP, sys_bind, sys_socket,
+    IPV6_TRANSPARENT, Opt, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, SOL_IP, SockAddrIn, sys_bind,
+    sys_connect, sys_listen, sys_socket,
 };
 
 use crate::harness::T;
-use crate::net::ipv6::sin6;
+use crate::net::ipv6::{LO6, sin6, sockname6};
 use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
-use crate::net::sk::{EADDRNOTAVAIL, EINVAL, ENOPROTOOPT, close, getint, setint};
+use crate::net::sk::{
+    EADDRNOTAVAIL, EINVAL, ENOPROTOOPT, LO, bind, close, getint, port, setint, tcp,
+};
 use crate::proc::sysctl::{reads, write_file};
 
+const EAFNOSUPPORT: i64 = -97;
 /// In the documentation prefix (RFC 3849): nobody's
 const FAR6: [u8; 16] = [
     0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
@@ -66,6 +74,7 @@ pub fn run_tests() {
     in_netns(b"IPV6_NONLOCAL_SYSCTL", sysctl);
     in_netns(b"IPV6_FLAG_SHARED", shared);
     in_netns(b"IPV6_BIND_MCAST", mcast);
+    in_netns(b"IPV6_BIND_MAPPED_ANY", mapped_any);
 }
 
 fn open(k: Kind) -> i32 {
@@ -257,6 +266,60 @@ fn mcast(name: &'static [u8]) -> bool {
     t.eq(b"tcp mapped multicast", r, 0);
     let (_, r) = bind_with(Kind::Udp, None, MAPPED_MCAST);
     t.eq(b"udp mapped multicast", r, 0);
+    write_file(PING_RANGE, b"1 0");
+    !t.failed()
+}
+
+/// Linux __inet6_bind: every address but :: fixes the socket's address
+/// (SOCK_BINDADDR_LOCK), so a disconnect does not forget it
+/// (__udp_disconnect, tcp_disconnect: inet_reset_saddr)
+fn mapped_any(name: &'static [u8]) -> bool {
+    /// ::ffff:0.0.0.0
+    const ANY4: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
+    /// ::ffff:127.0.0.1
+    const LO4: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+    let mut t = T::new(name);
+    if !setup(&mut t) {
+        return false;
+    }
+    let l = tcp();
+    t.eq(b"listener", bind(l, LO, 0), 0);
+    t.eq(b"listen", sys_listen(l, 8), 0);
+    let lp = port(l);
+    for (k, kn) in [(Kind::Udp, &b"udp"[..]), (Kind::Tcp, b"tcp")] {
+        for (addr, an, stays) in [(ANY4, &b"mapped any"[..], true), ([0; 16], b"any", false)] {
+            let s = open(k);
+            let r = sys_bind(s, &sin6(addr, 0, 0));
+            t.eq(Label::of([kn, an, b"bind"]).get(), r, 0);
+            let r = sys_connect(s, &sin6(LO4, lp, 0));
+            t.eq(Label::of([kn, an, b"connect"]).get(), r, 0);
+            let from = sockname6(s).0.sin6_addr;
+            t.ok(Label::of([kn, an, b"source"]).get(), from == LO4, 0);
+            let r = sys_connect(s, &SockAddrIn::new(0, 0, 0));
+            t.eq(Label::of([kn, an, b"disconnect"]).get(), r, 0);
+            let after = sockname6(s).0.sin6_addr;
+            let want = if stays { LO4 } else { [0; 16] };
+            let shown = i64::from(after[10]) << 8 | i64::from(after[12]);
+            t.ok(Label::of([kn, an, b"after"]).get(), after == want, shown);
+            close(s);
+        }
+    }
+    for (addr, an) in [(ANY4, &b"mapped any"[..]), (LO4, b"mapped")] {
+        let s = open(Kind::Udp);
+        t.eq(
+            Label::of([b"udp", an, b"bind"]).get(),
+            sys_bind(s, &sin6(addr, 0, 0)),
+            0,
+        );
+        let r = sys_connect(s, &sin6(LO6, lp, 0));
+        t.eq(
+            Label::of([b"udp", an, b"native peer"]).get(),
+            r,
+            EAFNOSUPPORT,
+        );
+        close(s);
+    }
+    close(l);
     write_file(PING_RANGE, b"1 0");
     !t.failed()
 }
