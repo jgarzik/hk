@@ -635,7 +635,7 @@ impl InodeOps for PdeFileIops {
 pub(super) static PDE_FILE_IOPS: PdeFileIops = PdeFileIops;
 
 /// File operations for registered `/proc` regular files (`Single`, `SingleVec`,
-/// `Seq`, `File`), backed by the unified [`SeqFile`].
+/// `Seq`, `File`), backed by [`SeqFile`].
 pub(super) struct PdeFileFops;
 
 impl FileOps for PdeFileFops {

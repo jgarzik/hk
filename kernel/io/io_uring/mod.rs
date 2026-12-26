@@ -4,7 +4,7 @@
 //! region and the SQE array, mapped by user space at IORING_OFF_SQ_RING
 //! (or CQ_RING: one region, IORING_FEAT_SINGLE_MMAP) and IORING_OFF_SQES.
 //! io_uring_enter consumes the SQEs user space published (each copied
-//! once), prepares a single unified [`req::IoReq`] via the static
+//! once), prepares a [`req::IoReq`] for each via the static
 //! [`opdef::OP_DEFS`] table (uniformly resolving `sqe.fd` and
 //! `IOSQE_FIXED_FILE` for every file-taking opcode), runs them, and
 //! posts one CQE each (unless IOSQE_CQE_SKIP_SUCCESS); a full CQ keeps

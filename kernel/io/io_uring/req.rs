@@ -245,7 +245,7 @@ pub enum OpData {
     Failed(KernelError),
 }
 
-/// Single unified `io_uring` request (Linux `struct io_kiocb`).
+/// An `io_uring` request (Linux `struct io_kiocb`).
 pub struct IoReq {
     /// Intrusive link on `Tctx.reqs` for async `O_DIRECT` completion
     link: Link,

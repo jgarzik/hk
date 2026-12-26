@@ -9,10 +9,9 @@
 //!   `proc_symlink`) backing `/proc` root and static subdirectories.
 //! - **Static `PidEntry` tables (`pid.rs`)**: `TGID_BASE_STUFF` and
 //!   `TID_BASE_STUFF` drive BOTH lookup and readdir for `/proc/<pid>` and
-//!   `/proc/<pid>/task/<tid>`, eliminating lookup/readdir drift and closed-world
-//!   enum sprawl.
-//! - **Unified `seq_file` (`crate::fs::seq_file`)**: re-exported here as `seq`
-//!   so all buffered `/proc` files share one `SeqBuf`/`SeqOps`/`SeqFile`.
+//!   `/proc/<pid>/task/<tid>`, so the two cannot disagree.
+//! - **`seq_file` (`crate::fs::seq_file`)**: re-exported here as `seq`; all
+//!   buffered `/proc` files share its `SeqBuf`/`SeqOps`/`SeqFile`.
 //!
 //! ## PID namespaces
 //!
@@ -781,8 +780,8 @@ mod tests {
     }
 
     /// Global `proc_create_single` registration makes the entry visible to both
-    /// `lookup` and `readdir` with matching inode numbers, and readable via the
-    /// unified `SeqFile`.
+    /// `lookup` and `readdir` with matching inode numbers, and readable via
+    /// `SeqFile`.
     #[test]
     fn proc_create_single_visible_to_lookup_readdir_and_seq_file() {
         const NAME: &str = "_unit_test_single_entry";
@@ -806,7 +805,7 @@ mod tests {
         assert_eq!(dir_hit.0, child_inode.ino);
         assert_eq!(dir_hit.1, FileType::Regular);
 
-        // Readable via unified `SeqFile` (chunked reads + EOF).
+        // Readable via `SeqFile` (chunked reads + EOF).
         let sf = SeqFile::new();
         let mut buf = [0u8; 10];
         let mut out = Vec::new();

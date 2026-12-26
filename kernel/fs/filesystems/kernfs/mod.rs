@@ -241,7 +241,7 @@ pub enum Kind {
 }
 
 /// Attributes set on a node by chmod, chown or utimes (Linux struct
-/// kernfs_iattrs), unified onto VFS [`crate::fs::inode::Iattr`]: every
+/// kernfs_iattrs), as the VFS's [`crate::fs::inode::Iattr`]: every
 /// inode made for the node starts from them.
 pub use crate::fs::inode::Iattr;
 

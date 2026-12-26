@@ -3085,7 +3085,7 @@ mod tests {
         assert_eq!(i.get_size(), 16);
     }
 
-    /// Verify unified single `InodeOps::lookup` returning `Found` for positive,
+    /// Verify `InodeOps::lookup` returning `Found` for positive,
     /// negative (`d_time`), automount-flagged, and ENOENT lookups.
     #[test]
     fn unified_lookup_positive_negative_and_flags() {

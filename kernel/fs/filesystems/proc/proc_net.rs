@@ -6,7 +6,7 @@
 //! that namespace and never stays cached (`d_revalidate` returns `false`),
 //! so a walk after `setns` finds the new namespace; an open pins the
 //! namespace while it is alive (`maybe_get`, else `ENXIO`) and every read
-//! generates from it via the unified [`SeqFile`].
+//! generates from it via [`SeqFile`].
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -66,7 +66,7 @@ fn dir_pid(inode: &Inode) -> Option<&ProcPid> {
     inode.data::<ProcfsInodeData>()?.pid_ref()
 }
 
-/// Per-open state for a `/proc/<pid>/net/*` file: active netns ref + unified [`SeqFile`].
+/// Per-open state for a `/proc/<pid>/net/*` file: active netns ref + [`SeqFile`].
 struct NetOpen {
     net: NetRef,
     seq: SeqFile,
