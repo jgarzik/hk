@@ -302,7 +302,10 @@ fn free_level<A: UserPteOps>(phys: u64, level: u32, put: &mut dyn FnMut(Leaf)) {
     if level == 1 {
         A::free_pmd_deposits(phys);
     }
-    A::free_table_frame(phys);
+    // SAFETY: a table of the detached tree (`UserTables`' invariant:
+    // from `alloc_table_frame`, walked by no CPU), each reached once;
+    // its children are freed above
+    unsafe { A::free_table_frame(phys) };
 }
 
 /// Generic 4-level user-space root page table parameterized over [`UserPteOps`].
@@ -433,7 +436,7 @@ mod tests {
         fn alloc_table_frame() -> Option<u64> {
             arena_alloc()
         }
-        fn free_table_frame(phys: u64) {
+        unsafe fn free_table_frame(phys: u64) {
             arena_free(phys);
         }
         fn free_pmd_deposits(phys: u64) {
@@ -589,7 +592,7 @@ mod tests {
         fn alloc_table_frame() -> Option<u64> {
             arena_alloc()
         }
-        fn free_table_frame(phys: u64) {
+        unsafe fn free_table_frame(phys: u64) {
             arena_free(phys);
         }
         fn free_pmd_deposits(phys: u64) {
@@ -746,8 +749,11 @@ mod tests {
             A::table_of(Pte::new(test_slot.load(Ordering::Acquire))),
             Some(t1)
         );
-        A::free_table_frame(t1);
-        A::free_table_frame(t2);
+        // SAFETY: this test's frames; `test_slot` is not used again
+        unsafe {
+            A::free_table_frame(t1);
+            A::free_table_frame(t2);
+        }
 
         // Helper installer callback
         let mut install = |s: &AtomicU64| -> bool {
@@ -757,7 +763,8 @@ mod tests {
             // SAFETY: slot in our live test tree, `new` freshly zeroed
             let ok = unsafe { table_install::<A>(s, new) };
             if !ok {
-                A::free_table_frame(new);
+                // SAFETY: not installed: still this closure's own
+                unsafe { A::free_table_frame(new) };
             }
             true
         };
@@ -846,7 +853,8 @@ mod tests {
                 assert!(!A::pte_exec(e));
                 assert_eq!(A::pte_addr(e), pa_huge + i * PAGE_SIZE);
             }
-            A::free_table_frame(split_pt);
+            // SAFETY: this test's frame, linked nowhere
+            unsafe { A::free_table_frame(split_pt) };
 
             // If x86-64 (USER_ROOT_SLOTS < 512), plant a sentinel in kernel slot 256
             // and verify detach_user leaves kernel half untouched.
@@ -885,7 +893,8 @@ mod tests {
             );
         }
         // Root frame itself is left to the caller
-        A::free_table_frame(root);
+        // SAFETY: this test's root, its tree detached and freed above
+        unsafe { A::free_table_frame(root) };
 
         let a = ARENA.lock();
         assert_eq!(
@@ -911,7 +920,8 @@ mod tests {
             let new = table_alloc::<A>().expect("table");
             // SAFETY: a slot of this test's tree, `new` freshly zeroed
             if !unsafe { table_install::<A>(s, new) } {
-                A::free_table_frame(new);
+                // SAFETY: not installed: still this closure's own
+                unsafe { A::free_table_frame(new) };
             }
             true
         };
@@ -946,7 +956,8 @@ mod tests {
 
             detach_user::<A>(root).free(&mut |_| {});
         }
-        A::free_table_frame(root);
+        // SAFETY: this test's root, its tree detached and freed above
+        unsafe { A::free_table_frame(root) };
         let a = ARENA.lock();
         assert_eq!(a.allocated.len(), a.freed.len());
     }

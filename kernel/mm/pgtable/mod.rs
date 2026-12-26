@@ -270,7 +270,9 @@ unsafe fn install(mm: &Mm, slot: &AtomicU64) -> bool {
     let put = unsafe { walker::table_install::<CurrentArch>(slot, new) };
     drop(l);
     if !put {
-        CurrentArch::free_table_frame(new);
+        // SAFETY: from `table_alloc` above and not installed: still
+        // ours, linked nowhere
+        unsafe { CurrentArch::free_table_frame(new) };
     }
     true
 }
@@ -774,8 +776,10 @@ fn prune_selftest(mm: &Mm) -> Option<&'static str> {
     }
     let taken = prune_pte_table(&mut PgPrune::new(mm, &mut map, A, A + PAGE_SIZE), A);
     if let Some(pt) = taken {
-        // Never loaded on a CPU: nothing to flush
-        CurrentArch::free_table_frame(pt);
+        // SAFETY: a table `prune_pte_table` just unlinked from its
+        // parent, in an address space never loaded on a CPU (nothing
+        // to flush)
+        unsafe { CurrentArch::free_table_frame(pt) };
     }
     let gone = PgTables::new(mm, &map).pte(A).is_none();
     match (busy, taken.is_some() && gone) {

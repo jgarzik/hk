@@ -1579,14 +1579,6 @@ layout (file splits and moves), C6 redesign.
   (2) A func-less entry holds a raw pointer to the task that made it
   and is `Send`: moved, it outlives its task. Hold a task reference, or
   make the task's entry a `!Send` type.
-- **arch: `UserPteOps::free_table_frame` is a safe fn that frees by
-  physical address** (C1). `free_table_frame` (`arch/mod.rs`) turns any
-  `u64` into an `OwnedFrame` and drops it; its SAFETY comment states the
-  caller's duty (a frame from `alloc_table_frame` that no table or TLB
-  still names; `doc/UNSAFE.md` rules 3 and 4). Make it an `unsafe fn`
-  with `# Safety`; its callers are the page-table code (`mm/pgtable`:
-  `walker.rs` and its two test arches, `gather.rs`, `mod.rs`), each of
-  which has to say why its frame is unreachable.
 - **io: IORING_FEAT_SUBMIT_STABLE is set but user memory is read after
   submit returns** (C1). `FEATURES` (`io/io_uring/mod.rs`) has the bit,
   yet `issue_statx` (path), `issue_connect` (sockaddr), `issue_sendmsg`

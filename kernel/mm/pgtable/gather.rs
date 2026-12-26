@@ -141,7 +141,12 @@ impl<'a> Gather<'a> {
     /// The empty page table `phys` mapping [va, va + size) was unlinked
     /// from its parent: free it after the flush, which then covers the
     /// paging-structure caches (Linux pte_free_tlb / pmd_free_tlb)
-    pub fn remove_table(&mut self, va: u64, size: u64, phys: u64) {
+    ///
+    /// # Safety
+    /// `phys` is a table frame of this gather's address space (from
+    /// `UserPteOps::alloc_table_frame`) that the caller has just
+    /// unlinked from its parent entry; it is the gather's from here.
+    pub unsafe fn remove_table(&mut self, va: u64, size: u64, phys: u64) {
         self.freed_tables = true;
         self.range.add(va, size, PMD_SHIFT);
         self.table_frames.push(phys);
@@ -225,7 +230,10 @@ impl<'a> Gather<'a> {
         }
         self.active = 0;
         for t in self.table_frames.drain(..) {
-            <crate::arch::CurrentArch as crate::arch::UserPteOps>::free_table_frame(t);
+            // SAFETY: a table frame given to `remove_table` (its
+            // contract: unlinked, ours), freed once as it leaves the
+            // list, after the flush above dropped every cached walk
+            unsafe { <crate::arch::CurrentArch as crate::arch::UserPteOps>::free_table_frame(t) };
         }
         if let Some(t) = self.tables.take() {
             t.free(&mut crate::mm::vma::memory::zap_leaf);

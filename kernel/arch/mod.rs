@@ -616,9 +616,14 @@ pub trait UserPteOps: Sized {
     }
 
     /// Free a table frame allocated by [`Self::alloc_table_frame`].
-    fn free_table_frame(phys: u64) {
-        // SAFETY: `phys` was allocated by `alloc_table_frame` and is no longer
-        // referenced by any page table or TLB.
+    ///
+    /// # Safety
+    /// `phys` came from `alloc_table_frame`, is freed once, and no
+    /// page table entry, TLB or paging-structure cache refers to it
+    /// any more.
+    unsafe fn free_table_frame(phys: u64) {
+        // SAFETY: the frame `alloc_table_frame` gave out as a raw
+        // address, the caller's alone again (its contract)
         drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(phys) });
     }
 

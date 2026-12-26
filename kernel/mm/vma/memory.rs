@@ -176,7 +176,9 @@ fn free_level(tlb: &mut Gather<'_>, d: &mut PruneDir<'_>, start: u64, end: u64) 
             free_level(tlb, &mut c, start, end);
         }
         if let Some(table) = d.take_child(i) {
-            tlb.remove_table(base + i * span, span, table);
+            // SAFETY: `take_child` just unlinked this empty table of
+            // the gather's address space from entry `i`
+            unsafe { tlb.remove_table(base + i * span, span, table) };
         }
     }
 }
