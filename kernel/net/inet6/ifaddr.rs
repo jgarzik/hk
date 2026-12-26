@@ -192,6 +192,26 @@ impl Inet6Ifaddr {
         }
     }
 
+    /// When its valid lifetime ends, monotonic ms (Linux tstamp +
+    /// valid_lft)
+    pub fn valid_until(&self) -> u64 {
+        let m = self.meta.read();
+        m.tstamp_ms
+            .saturating_add(u64::from(m.valid_lft).saturating_mul(1000))
+    }
+
+    /// When its on-link route expires, monotonic ms; 0, never, for a
+    /// permanent address (Linux inet6_rtm_newaddr: RTF_EXPIRES only
+    /// with a finite valid lifetime)
+    pub fn route_expires(&self) -> u64 {
+        let forever = self.meta.read().valid_lft == INFINITY_LIFE_TIME;
+        if forever || self.flags() & IFA_F_PERMANENT != 0 {
+            0
+        } else {
+            self.valid_until()
+        }
+    }
+
     /// Milliseconds until the next lifetime event (deprecation or expiration),
     /// or `None` if permanent / no remaining timer event.
     pub fn next_event_ms(&self, now: u64) -> Option<u64> {
@@ -440,7 +460,8 @@ pub fn inet6_insert_ifa(
     let arc = crate::util::kalloc::try_arc(ifa)?;
     idev.addr_list.push_back(Arc::clone(&arc));
     idev.mc_join(arc.addr.solicited_node_multicast());
-    net.fib6.add_ifaddr(_rtnl, net, dev, &arc);
+    net.fib6
+        .add_ifaddr(_rtnl, net, dev, &arc, !arc.is_autoconf());
     net.dev6_addr_genid.fetch_add(1, Relaxed);
     if let Some(delay) = arc.next_event_ms(now_ms()) {
         schedule_lifetime_check6(delay);
@@ -464,7 +485,7 @@ pub fn inet6_del_ifa(
         removed.defer();
     }
     idev.mc_leave(addr.solicited_node_multicast());
-    net.fib6.del_ifaddr(_rtnl, net, dev, addr, arc.prefixlen);
+    net.fib6.del_ifaddr(_rtnl, net, dev, &arc);
     net.dev6_addr_genid.fetch_add(1, Relaxed);
     Ok(arc)
 }
@@ -492,11 +513,12 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     }
     idev.sync_all_routers(crate::net::inet6::devconf::forwarding(dev));
     net.fib6.add_multicast_route(rtnl, dev);
-    // Restore local/prefix routes for addresses preserved across link-down
-    // (KEEP_ADDR_ON_DOWN > 0); their solicited-node multicast memberships were
-    // retained in mc_list across down/up.
+    // Restore local/prefix routes for the permanent addresses kept
+    // across link-down (Linux addrconf_permanent_addr,
+    // fixup_permanent_addr); their solicited-node multicast memberships
+    // were retained in mc_list across down/up.
     for kept in idev.addrs() {
-        net.fib6.add_ifaddr(rtnl, net, dev, &kept);
+        net.fib6.add_ifaddr(rtnl, net, dev, &kept, true);
     }
     idev.set_if_flag(if_flags::READY);
 

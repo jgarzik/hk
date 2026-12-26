@@ -240,12 +240,21 @@ Routing:
 - The on-link route of an advertised prefix has protocol RTPROT_RA
   (`apply_pio`, `net/inet6/ndisc.rs`). Linux addrconf_prefix_route makes
   it RTPROT_KERNEL.
-- An address's on-link prefix route has no lifetime and goes when the
-  last address of the prefix does, whatever kind that address is
-  (`Fib6::add_ifaddr`, `Fib6::del_ifaddr`). Linux gives the route the
-  address's lifetime (inet6_addr_add), and on removal deletes it only
-  for an IFA_F_PERMANENT address, or leaves it to expire with the
-  addresses that remain (check_cleanup_prefix_route).
+- An address on the loopback device, and a host address (prefix
+  length 128), get no on-link prefix route (`Fib6::has_prefix_route`).
+  Linux inet6_addr_add adds one for both.
+- RTM_NEWADDR for an address that is there changes its lifetimes,
+  metric, protocol and IFA_F_NOPREFIXROUTE only (`newaddr6`,
+  `net/inet6/rtnetlink.rs`). Linux inet6_addr_modify takes IFA_F_NODAD,
+  IFA_F_HOMEADDRESS and IFA_F_MANAGETEMPADDR from the request too.
+- Removing an address looks at its on-link route only for a permanent
+  address (`Fib6::del_ifaddr`), as Linux 6.8, the reference kernel,
+  does. Linux 6.19 and later do it for every address without
+  IFA_F_NOPREFIXROUTE (ipv6_del_addr): the route of a deleted address
+  with a lifetime goes with it, and so does an advertised prefix's with
+  the last address in it.
+- An IPv6 route is dumped without RTA_PREF (`fill_route6`,
+  `net/inet6/rtnetlink.rs`). Linux rt6_fill_node always adds it.
 - A multipath route picks its hop by the addresses' hash alone
   (`net/inet/fib.rs`). Linux fib_select_multipath first looks for one
   whose source address is the packet's (fib_nh_saddr), leaves out those

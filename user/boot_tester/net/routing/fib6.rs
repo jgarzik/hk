@@ -6,6 +6,14 @@
 //!   device's: fe80::/64, ff00::/8 and an address's prefix stay on one
 //!   device when another gets them, and when the other goes down; an
 //!   address's local route has metric 0
+//! - FIB6_ADDR_ROUTE: the on-link route of an address's prefix lives
+//!   as the address does (inet6_addr_add, inet6_addr_modify): it
+//!   expires with an address that has a valid lifetime, as
+//!   RTA_CACHEINFO shows, and not with one set for ever, also after
+//!   the lifetime changes; of two permanent addresses in a prefix the
+//!   first to go leaves the route and the last takes it; a permanent
+//!   one that leaves an expiring one behind leaves the route to expire
+//!   with it (check_cleanup_prefix_route)
 //! - FIB6_SIBLING: a route to a prefix through another device stands
 //!   beside the first unless NLM_F_EXCL is set; one through the same
 //!   device is a duplicate; NLM_F_REPLACE takes the place of one route
@@ -13,11 +21,13 @@
 use crate::harness::T;
 use crate::helpers::sleep_ms;
 use crate::net::device::vdev::{create_veth_req, ensure_vdev_modules, get_link_by_name};
-use crate::net::ipv6::add_addr6;
+use crate::net::ipv6::{add_addr6, del_addr6};
 use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
 
 const RTA_PRIORITY: u16 = 6;
+const RTA_CACHEINFO: u16 = 12;
+const RTPROT_KERNEL: u8 = 2;
 const RTA_TABLE: u16 = 15;
 const NLM_F_REPLACE: u16 = 0x100;
 const EEXIST: i64 = -17;
@@ -35,6 +45,7 @@ pub fn run_tests() {
     ensure_vdev_modules();
     in_netns(b"FIB6_PER_DEV", per_dev);
     in_netns(b"FIB6_SIBLING", sibling);
+    in_netns(b"FIB6_ADDR_ROUTE", addr_route);
 }
 
 /// An IPv6 route as RTM_GETROUTE lists it
@@ -45,6 +56,10 @@ pub struct Route6 {
     pub oif: u32,
     pub metric: Option<u32>,
     pub table: u32,
+    pub proto: u8,
+    /// What is left of its life in clock ticks, 0 if it does not
+    /// expire (RTA_CACHEINFO's rta_expires)
+    pub expires: i32,
 }
 
 fn addr_of(m: &Msg<'_>, ty: u16) -> [u8; 16] {
@@ -74,6 +89,11 @@ pub fn count6(nl: &mut Nl, f: &dyn Fn(&Route6) -> bool) -> i64 {
             oif: m.attr_u32(12, RTA_OIF).unwrap_or(0),
             metric: m.attr_u32(12, RTA_PRIORITY),
             table: m.attr_u32(12, RTA_TABLE).unwrap_or(u32::from(m.body[4])),
+            proto: m.body[5],
+            expires: m
+                .attr(12, RTA_CACHEINFO)
+                .and_then(|c| c.get(8..12)?.try_into().ok())
+                .map_or(0, i32::from_ne_bytes),
         };
         n += i64::from(f(&route));
     });
@@ -167,6 +187,112 @@ fn per_dev(name: &'static [u8]) -> bool {
 }
 
 /// RTM_NEWROUTE for FAR/64 through `oif` at `metric`
+/// RTM_NEWADDR for `addr/64`, valid and preferred for `valid` seconds,
+/// with no duplicate detection
+fn addr_lft(nl: &mut Nl, oif: u32, addr: [u8; 16], valid: u32, flags: u16) -> i64 {
+    const IFA_CACHEINFO: u16 = 6;
+    const IFA_FLAGS: u16 = 8;
+    const IFA_F_NODAD: u32 = 2;
+    let mut ci = [0u8; 16];
+    ci[..4].copy_from_slice(&valid.to_ne_bytes());
+    ci[4..8].copy_from_slice(&valid.to_ne_bytes());
+    let mut r = Req::new(RTM_NEWADDR, flags, &ifaddr(AF_INET6, 64, oif));
+    r.attr(IFA_LOCAL, &addr)
+        .attr(IFA_ADDRESS, &addr)
+        .attr(IFA_CACHEINFO, &ci)
+        .u32(IFA_FLAGS, IFA_F_NODAD);
+    nl.ack(&mut r).into()
+}
+
+/// What is left of the life of the kernel's on-link route to `dst/64`
+/// through `oif`, in clock ticks: 0 if it does not expire, -1 if there
+/// is not one such route
+fn expiry(nl: &mut Nl, dst: [u8; 16], oif: u32) -> i64 {
+    let left = core::cell::Cell::new(0);
+    let n = count6(nl, &|r| {
+        let it = r.dst == dst && r.dst_len == 64 && r.oif == oif && r.proto == RTPROT_KERNEL;
+        if it {
+            left.set(r.expires);
+        }
+        it
+    });
+    match n {
+        1 => left.get().into(),
+        _ => -1,
+    }
+}
+
+/// Prefix `k` of the test's, and host `h` in a prefix
+fn net(k: u8) -> [u8; 16] {
+    let mut p = NET;
+    p[5] = k;
+    p
+}
+
+fn host(mut p: [u8; 16], h: u8) -> [u8; 16] {
+    p[15] = h;
+    p
+}
+
+fn addr_route(name: &'static [u8]) -> bool {
+    const FOREVER: u32 = u32::MAX;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let Some((a, _)) = devices(&mut t, &mut nl) else {
+        return false;
+    };
+    let nl = &mut nl;
+    // For ever, for a while, and from one to the other
+    let p = net(1);
+    t.eq(b"permanent", add_addr6(nl, a, host(p, 1), 64).into(), 0);
+    t.eq(b"no expiry", expiry(nl, p, a), 0);
+    let p = net(2);
+    let mine = host(p, 1);
+    t.eq(b"a while", addr_lft(nl, a, mine, 600, NLM_F_CREATE), 0);
+    let e = expiry(nl, p, a);
+    t.ok(b"expires", e > 0 && e <= 60_000, e);
+    t.eq(
+        b"for ever",
+        addr_lft(nl, a, mine, FOREVER, NLM_F_REPLACE),
+        0,
+    );
+    t.eq(b"expiry gone", expiry(nl, p, a), 0);
+    t.eq(
+        b"a while again",
+        addr_lft(nl, a, mine, 300, NLM_F_REPLACE),
+        0,
+    );
+    let e = expiry(nl, p, a);
+    t.ok(b"expires again", e > 0 && e <= 30_000, e);
+
+    // Two permanent addresses: the route goes with the last
+    let p = net(3);
+    for h in [1, 2] {
+        t.eq(b"permanent", add_addr6(nl, a, host(p, h), 64).into(), 0);
+    }
+    t.eq(b"one route", count_dev(nl, p, 64, a), 1);
+    t.eq(b"delete", del_addr6(nl, a, host(p, 1), 64).into(), 0);
+    t.eq(b"route stays", count_dev(nl, p, 64, a), 1);
+    t.eq(b"delete", del_addr6(nl, a, host(p, 2), 64).into(), 0);
+    t.eq(b"route gone", count_dev(nl, p, 64, a), 0);
+
+    // A permanent address goes, one that expires is left
+    let p = net(4);
+    t.eq(b"permanent", add_addr6(nl, a, host(p, 1), 64).into(), 0);
+    t.eq(
+        b"a while",
+        addr_lft(nl, a, host(p, 2), 600, NLM_F_CREATE),
+        0,
+    );
+    t.eq(b"the first one's", expiry(nl, p, a), 0);
+    t.eq(b"delete", del_addr6(nl, a, host(p, 1), 64).into(), 0);
+    let e = expiry(nl, p, a);
+    t.ok(b"left to expire", e > 0 && e <= 60_000, e);
+    !t.failed()
+}
+
 fn add(nl: &mut Nl, oif: u32, metric: u32, flags: u16) -> i64 {
     let mut hdr = rtmsg(
         64,

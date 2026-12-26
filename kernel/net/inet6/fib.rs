@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use crate::net::NetNamespace;
 use crate::net::core::fib_rules::FibRules;
 use crate::net::device::{NetDevice, flags as dev_flags};
+use crate::net::inet::ifaddr::{IFA_F_NOPREFIXROUTE, IFA_F_PERMANENT};
 use crate::net::inet6::fib_rules::{Fib6Rule, fib6_rules_init};
 use crate::net::inet6::ifaddr::Inet6Ifaddr;
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
@@ -585,16 +586,19 @@ impl Fib6 {
         n
     }
 
-    /// Install the local `/128` route of a newly added IPv6 address, and
-    /// its on-link prefix route unless it asks for none
-    /// (IFA_F_NOPREFIXROUTE) or the device made it from an advertised
-    /// prefix (`Inet6Ifaddr::autoconf`)
+    /// Install the local `/128` route of an IPv6 address of `dev`, and
+    /// if `prefix` its on-link prefix route unless it asks for none
+    /// (IFA_F_NOPREFIXROUTE). Linux ipv6_add_addr adds no prefix route:
+    /// inet6_addr_add, addrconf_add_linklocal and fixup_permanent_addr
+    /// do, for an address set by hand, a link-local one and one kept
+    /// over link down.
     pub fn add_ifaddr(
         &self,
         rtnl: &RtnlGuard,
         net: &NetNamespace,
         dev: &Arc<NetDevice>,
         ifa: &Inet6Ifaddr,
+        prefix: bool,
     ) {
         let lo = net.loopback().unwrap_or_else(|| Arc::clone(dev));
         let local_cfg = Fib6Config {
@@ -613,29 +617,118 @@ impl Fib6 {
         // stays
         let _ = self.insert(rtnl, local_cfg, NLM_F_CREATE);
 
+        if prefix && ifa.flags() & IFA_F_NOPREFIXROUTE == 0 {
+            self.add_prefix_route(rtnl, dev, ifa);
+        }
+    }
+
+    /// Whether an address of `dev` has an on-link prefix route at all:
+    /// not on the loopback device, not a host address
+    fn has_prefix_route(dev: &NetDevice, ifa: &Inet6Ifaddr) -> bool {
         let is_lo = dev.admin_flags() & dev_flags::IFF_LOOPBACK != 0;
-        let no_prefix = ifa.flags() & crate::net::inet::ifaddr::IFA_F_NOPREFIXROUTE != 0;
-        let wants = !is_lo && !no_prefix && !ifa.is_autoconf();
-        if wants && ifa.prefixlen > 0 && ifa.prefixlen < 128 {
-            let metric = if ifa.rt_priority() != 0 {
-                ifa.rt_priority()
-            } else {
-                IP6_RT_PRIO_ADDRCONF
-            };
-            let prefix_cfg = Fib6Config {
-                table: RT_TABLE_MAIN,
-                dst: ifa.addr.prefix(ifa.prefixlen),
-                dst_len: ifa.prefixlen,
-                dev: Some(Arc::clone(dev)),
-                metric,
-                rtype: RouteType::Unicast,
-                proto: RTPROT_KERNEL,
-                // Not RTF_ADDRCONF: that is a router's route, which
-                // its advertisements renew and withdraw
-                flags: rtf::UP,
-                ..Fib6Config::default()
-            };
-            let _ = self.insert(rtnl, prefix_cfg, NLM_F_CREATE);
+        !is_lo && ifa.prefixlen > 0 && ifa.prefixlen < 128
+    }
+
+    /// Add the on-link route of `ifa`'s prefix on `dev` (Linux
+    /// addrconf_prefix_route): with the address's metric, and expiring
+    /// with the address's valid lifetime unless that is infinite
+    /// (inet6_addr_add: RTF_EXPIRES)
+    fn add_prefix_route(&self, rtnl: &RtnlGuard, dev: &Arc<NetDevice>, ifa: &Inet6Ifaddr) {
+        if !Self::has_prefix_route(dev, ifa) {
+            return;
+        }
+        let cfg = Fib6Config {
+            table: RT_TABLE_MAIN,
+            dst: ifa.addr.prefix(ifa.prefixlen),
+            dst_len: ifa.prefixlen,
+            dev: Some(Arc::clone(dev)),
+            metric: prefix_metric(ifa),
+            rtype: RouteType::Unicast,
+            proto: RTPROT_KERNEL,
+            // Not RTF_ADDRCONF: that is a router's route, which
+            // its advertisements renew and withdraw
+            flags: rtf::UP,
+            expires_ms: ifa.route_expires(),
+            ..Fib6Config::default()
+        };
+        let _ = self.insert(rtnl, cfg, NLM_F_CREATE);
+    }
+
+    /// The on-link route of `ifa`'s prefix: the first one of `dev` for
+    /// it with no gateway, whoever made it (Linux
+    /// addrconf_get_prefix_route as the address code calls it: no flags
+    /// asked, RTF_DEFAULT refused)
+    fn prefix_route(&self, dev: &NetDevice, ifa: &Inet6Ifaddr) -> Option<Arc<Fib6Entry>> {
+        if !Self::has_prefix_route(dev, ifa) {
+            return None;
+        }
+        let pfx = ifa.addr.prefix(ifa.prefixlen);
+        self.get_table(RT_TABLE_MAIN)?.entries.find(|e| {
+            !e.is_dead()
+                && e.dst == pfx
+                && e.dst_len == ifa.prefixlen
+                && e.src_len == 0
+                && e.dev.as_ref().is_some_and(|d| d.ifindex() == dev.ifindex())
+                && e.gateway.is_none()
+                && e.flags & rtf::DEFAULT == 0
+        })
+    }
+
+    /// The on-link route of an address whose lifetime, metric or
+    /// IFA_F_NOPREFIXROUTE changed (Linux inet6_addr_modify); `had`: it
+    /// had one before the change (permanent, and wanted one). The route
+    /// takes the new metric and lifetime, and is added if it is gone;
+    /// one no longer wanted is cleaned up as on removal.
+    pub fn mod_ifaddr(&self, rtnl: &RtnlGuard, dev: &Arc<NetDevice>, ifa: &Inet6Ifaddr, had: bool) {
+        if ifa.flags() & IFA_F_NOPREFIXROUTE != 0 {
+            if had {
+                self.cleanup_prefix_route(rtnl, dev, ifa);
+            }
+        } else if !(had && self.mod_prefix_route(rtnl, dev, ifa)) {
+            self.add_prefix_route(rtnl, dev, ifa);
+        }
+    }
+
+    /// Linux modify_prefix_route: false if there is none
+    fn mod_prefix_route(&self, rtnl: &RtnlGuard, dev: &Arc<NetDevice>, ifa: &Inet6Ifaddr) -> bool {
+        let Some(rt) = self.prefix_route(dev, ifa) else {
+            return false;
+        };
+        if rt.metric == prefix_metric(ifa) {
+            rt.set_expires(rtnl, ifa.route_expires());
+        } else {
+            self.del_route(rtnl, &rt);
+            self.add_prefix_route(rtnl, dev, ifa);
+        }
+        true
+    }
+
+    /// The on-link route of a permanent address that went, or wants
+    /// none any more (Linux check_cleanup_prefix_route,
+    /// cleanup_prefix_route): it stays for another address of the
+    /// prefix that is permanent or looks after its own route; with only
+    /// addresses that expire left it expires with the last of them,
+    /// unless it expires already; else it is deleted
+    fn cleanup_prefix_route(&self, rtnl: &RtnlGuard, dev: &Arc<NetDevice>, ifa: &Inet6Ifaddr) {
+        let mut left: Option<u64> = None;
+        for a in dev.in6_dev().addrs() {
+            let same = a.prefixlen == ifa.prefixlen
+                && a.addr.prefix(a.prefixlen) == ifa.addr.prefix(ifa.prefixlen);
+            if a.addr == ifa.addr || !same {
+                continue;
+            }
+            if a.flags() & (IFA_F_PERMANENT | IFA_F_NOPREFIXROUTE) != 0 {
+                return;
+            }
+            left = Some(left.unwrap_or(0).max(a.valid_until()));
+        }
+        let Some(rt) = self.prefix_route(dev, ifa) else {
+            return;
+        };
+        match left {
+            None => self.del_route(rtnl, &rt),
+            Some(at) if rt.expires() == 0 => rt.set_expires(rtnl, at.max(now_ms())),
+            Some(_) => {}
         }
     }
 
@@ -655,16 +748,20 @@ impl Fib6 {
         let _ = self.insert(rtnl, cfg, NLM_F_CREATE);
     }
 
-    /// Remove local `/128` (only if no other interface in `net` still owns `addr`)
-    /// and (if no sibling address remains) prefix route for a deleted address.
+    /// The routes of an address taken off `dev` (Linux ipv6_del_addr):
+    /// its local `/128` route goes unless another interface in `net`
+    /// still owns the address; its on-link prefix route is looked at
+    /// only for a permanent address that wanted one
+    /// ([`Self::cleanup_prefix_route`]). The route of an address that
+    /// expires is left to expire.
     pub fn del_ifaddr(
         &self,
         rtnl: &RtnlGuard,
         net: &NetNamespace,
         dev: &Arc<NetDevice>,
-        addr: Ipv6Addr,
-        prefixlen: u8,
+        ifa: &Inet6Ifaddr,
     ) {
+        let addr = ifa.addr;
         if !crate::net::inet6::ifaddr::ipv6_chk_addr(net, addr, None, false) {
             let _ = self.delete(
                 rtnl,
@@ -678,28 +775,19 @@ impl Fib6 {
                 },
             );
         }
-        if prefixlen > 0 && prefixlen < 128 {
-            let pfx = addr.prefix(prefixlen);
-            let still_has = dev
-                .in6_dev()
-                .addrs()
-                .iter()
-                .any(|a| a.prefixlen == prefixlen && a.addr.prefix(prefixlen) == pfx);
-            if !still_has {
-                let _ = self.delete(
-                    rtnl,
-                    Fib6Config {
-                        table: RT_TABLE_MAIN,
-                        dst: pfx,
-                        dst_len: prefixlen,
-                        dev: Some(Arc::clone(dev)),
-                        metric: 0,
-                        proto: RTPROT_KERNEL,
-                        ..Fib6Config::default()
-                    },
-                );
-            }
+        let f = ifa.flags();
+        if f & IFA_F_PERMANENT != 0 && f & IFA_F_NOPREFIXROUTE == 0 {
+            self.cleanup_prefix_route(rtnl, dev, ifa);
         }
+    }
+}
+
+/// The metric of an address's on-link route: its own, else the kernel's
+/// (Linux addrconf_prefix_route)
+fn prefix_metric(ifa: &Inet6Ifaddr) -> u32 {
+    match ifa.rt_priority() {
+        0 => IP6_RT_PRIO_ADDRCONF,
+        m => m,
     }
 }
 
