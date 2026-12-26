@@ -1718,15 +1718,6 @@ layout (file splits and moves), C6 redesign.
   is a safe trait whose results unsafe code trusts (`doc/UNSAFE.md` rule
   4; `heap::kfree` above them is an `unsafe fn`). Make the fns
   `unsafe fn` with `# Safety` and the trait an `unsafe trait`.
-- **task: `schedule` loses a pending NEED_RESCHED when it does not
-  switch** (C1). `schedule` (`task/sched/core.rs`) clears
-  TIF_NEED_RESCHED before it takes the run-queue lock and returns early
-  when a wakeup already made the task RUNNING, so a `resched_curr`
-  request made before that (a higher-class wakee, stopper work, a
-  used-up slice) is lost and a SCHED_FIFO task runs on until it blocks
-  or is throttled. Linux __schedule clears it after pick_next_task,
-  under the rq lock. Clear it under the lock on the switching path only;
-  on the early return leave it set, or pick (`yield_cpu`).
 - **task: `OwnCell::replace`'s contract is not established** (C1).
   `OwnCell::replace` (`task/mod.rs`) needs no reference from `get` to be
   live, but the safe `TaskLock::set_mm`, `set_files`, `set_fs`,

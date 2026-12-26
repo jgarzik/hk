@@ -976,12 +976,18 @@ pub fn schedule() {
     if me.se.state() != RUNNING {
         crate::block::plug::flush_on_sleep();
     }
-    // This is the rescheduling a pending NEED_RESCHED asked for
-    me.clear_tif(crate::task::tif::NEED_RESCHED);
     let mut rq = sched.lock.lock();
+    if rq.curr.is_null() || rq.curr_is_idle() {
+        return;
+    }
     // A waker takes this rq lock to see us on it (ttwu_runnable): it set
-    // Running before we got here, or finds us off it
-    if rq.curr.is_null() || rq.curr_is_idle() || me.se.state() == RUNNING {
+    // Running before we got here, or finds us off it. Woken already,
+    // the task stays on the CPU unless a reschedule was asked for
+    // meanwhile (`resched_curr`, under this lock), which is not lost:
+    // Linux __schedule picks again for a runnable prev
+    if me.se.state() == RUNNING {
+        drop(rq);
+        cond_resched();
         return;
     }
     // Leave the run queue (Linux deactivate_task), a fair task keeping
@@ -1002,6 +1008,11 @@ pub fn schedule() {
     // The task's own counter (Linux prev->nvcsw++)
     crate::sync::Sole::sole_add(&me.nvcsw, 1);
     let next = rq.pick_next();
+    // This is the rescheduling a pending NEED_RESCHED asked for: taken
+    // back once the next task is picked, under the rq lock that
+    // `resched_curr` sets it under (Linux __schedule:
+    // clear_tsk_need_resched after pick_next_task)
+    me.clear_tif(crate::task::tif::NEED_RESCHED);
     context_switch_locked(sched, rq, &me, next);
 }
 
@@ -1779,9 +1790,10 @@ fn yield_cpu(preempted: bool) -> bool {
         return false;
     };
     let me = current();
-    me.clear_tif(crate::task::tif::NEED_RESCHED);
     let mut rq = sched.lock.lock();
     if rq.curr.is_null() {
+        // No scheduler here yet: nothing to switch to
+        me.clear_tif(crate::task::tif::NEED_RESCHED);
         return false;
     }
     // Back on its class's list, a fair task charged first (and a
@@ -1795,6 +1807,9 @@ fn yield_cpu(preempted: bool) -> bool {
         rq.enqueue_prev(&me, preempted);
     }
     let next = rq.pick_next();
+    // Picked: the request is served, under the lock it is made under
+    // (Linux __schedule: clear_tsk_need_resched after pick_next_task)
+    me.clear_tif(crate::task::tif::NEED_RESCHED);
     if core::ptr::eq(next, &raw const *me) {
         return false;
     }
