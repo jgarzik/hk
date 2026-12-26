@@ -325,8 +325,10 @@ fn port_high_and_irq() {
     let mut ss = home;
     ss.irq = 2;
     assert_eq!(p.set_info(&f, &tty, &mut tp, &ss, 1, true), Ok(()));
-    let want = if cfg!(target_arch = "x86_64") { 9 } else { 2 };
-    assert_eq!(p.get_info(&tp).unwrap().irq, want);
+    assert_eq!(
+        p.get_info(&tp).unwrap().irq,
+        crate::arch::irq_canonicalize(2)
+    );
 }
 
 /// A port whose device is gone (Linux uart_port_check NULL): an

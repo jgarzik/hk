@@ -1710,6 +1710,19 @@ layout (file splits and moves), C6 redesign.
 
 ### C4 consolidation within one subsystem
 
+- **modules: one module's imports from another are declared by hand**
+  (C4). The `unsafe extern "C"` blocks of `modules/ata/ata_abi`,
+  `modules/scsi/scsi_abi`, `modules/usb/usb_abi`,
+  `modules/virtio/virtio_abi`, `modules/fs/ext4/jbd2_ffi.rs` and
+  `modules/test/modtest` repeat the signatures of functions the
+  exporting module defines; nothing compares the two, and the loader's
+  CRC (`tools/genmodcrc.py`) is computed from the definition alone, so a
+  declaration that drifts is a call with the wrong arguments. The
+  kernel's exports have the answer: one table per group in `abi/syms.rs`
+  (`__hk_syms_expand`), expanded to the imports (`@extern_imports`) and
+  to a type assertion against each definition (`@verify_exports`). Give
+  each of these ABI crates such a table and have its exporting module
+  verify against it.
 - **net: UDP bind-conflict rules copy `net/inet/port.rs`** (C4).
   `net/udp/table.rs` redefines `UdpBindInfo`, `bind_conflict` and the
   overlap helpers that `port::conflict` provides behind its `tcp` switch
@@ -1982,7 +1995,7 @@ layout (file splits and moves), C6 redesign.
   `read_user_gsbase`/`write_user_gsbase`, no-ops on arm64. Linux keeps
   both in thread_struct. Move them into each `ThreadStruct`, handled by
   arch `thread_switch`, `dup_thread` and `flush_thread`.
-- **arch: boot-once values are `Relaxed` atomics** (C4). `X2APIC`,
+- **arch: boot-once values are `Relaxed` atomics** (C4).
   `LAPIC_TICKS_PER_MS` (`arch/x86_64/lapic.rs`), `TIMER_FREQ`,
   `TICKS_PER_MS` (`arch/aarch64/timer.rs`) and `DTB_PHYS`
   (`arch/aarch64/dtb.rs`) are written during single-threaded boot and
@@ -2171,10 +2184,10 @@ layout (file splits and moves), C6 redesign.
 
 - **net: shared cmsg and error-queue helpers live in protocol modules**
   (C5). `udp::tx_cmsgs` (Linux ip_cmsg_send) and `udp::send_err` sit in
-  `net/udp/mod.rs` though raw and ping call them; IPv6 error-queue
-  building is `tcp::ip6_icmp_error` plus inline copies in `udp6_err` and
-  `local_error6`. Move the helpers to `net/inet/af_inet.rs`; add
-  `af_inet6::ipv6_icmp_error` and `ipv6_local_error`.
+  `net/udp/mod.rs` though raw and ping call them; the IPv6 local error
+  is built inline in `UdpSock::local_error6`. Move the helpers to
+  `net/inet/af_inet.rs`; add `af_inet6::ipv6_local_error` beside
+  `ipv6_icmp_error`.
 - **net: `net/tcp/cb.rs` mixes many topics** (C5). It holds `TcpCb`,
   config and segment types, the `Out`/`Link` transmit plumbing, the
   handshake state machine (`HandshakeState`), the out-of-order queue
@@ -2275,8 +2288,7 @@ layout (file splits and moves), C6 redesign.
 - **signal: `signal/mod.rs` mixes types with fork, exec and sigaction
   code** (C5). After the signal types come the fork paths
   (`fork_signal`, `install_fork_signal`), `exec_signals` and
-  `do_sigaction`, with `use` statements mid-file, a banner naming the
-  wrong lock, and glob re-exports. Move the paths to `signal/fork.rs`,
+  `do_sigaction`, with `use` statements mid-file and glob re-exports. Move the paths to `signal/fork.rs`,
   `signal/exec.rs` and `signal/syscall.rs`.
 - **sync: `sync/waitqueue.rs` hosts the page wait table and signal
   checks** (C5). `PAGE_WAIT_TABLE` with `page_wait_queue` serves mm and
@@ -2288,9 +2300,7 @@ layout (file splits and moves), C6 redesign.
   `arch/`** (C5). ACPI is split between `hw/acpi/` and
   `arch/x86_64/acpi.rs`, device tree between a near-empty `dt/` and
   `arch/aarch64/dtb.rs`, each compiled dead on the other arch under a
-  whole-module `expect(dead_code)`; the x86 8250 UART
-  (`arch/x86_64/serial.rs`) has `asm!` port access of its own beside
-  the arch's port I/O helpers. Put each under its arch, splitting
+  whole-module `expect(dead_code)`. Put each under its arch, splitting
   `arch/x86_64/` (past the spill size) into `apic/` and `acpi/`; state
   the rule in `DESIGN.md`.
 - **hw: generic DMA, swiotlb and MMIO layers live in `hw/`** (C5).
