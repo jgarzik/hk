@@ -70,10 +70,15 @@ fn node_free(n: NonNull<Node>) {
     unsafe { dealloc(n.as_ptr().cast::<u8>(), Layout::new::<Node>()) }
 }
 
+/// The most nodes one store links: a tree that is a lone entry at
+/// index 0 (no node) grows by MAX_LEVELS levels, then gets a node at
+/// each level below the top on the way down to the new index
+const PRELOAD_NODES: usize = 2 * MAX_LEVELS - 1;
+
 /// Nodes allocated before taking the tree's lock (Linux xas_nomem /
 /// radix_tree_preload); the ones not used are freed on drop
 pub struct Preload {
-    nodes: [Option<NonNull<Node>>; MAX_LEVELS + 1],
+    nodes: [Option<NonNull<Node>>; PRELOAD_NODES],
 }
 
 impl Preload {
@@ -81,7 +86,7 @@ impl Preload {
     /// of memory
     pub fn new() -> Option<Self> {
         let mut p = Self {
-            nodes: [None; MAX_LEVELS + 1],
+            nodes: [None; PRELOAD_NODES],
         };
         for n in p.nodes.iter_mut() {
             *n = Some(node_alloc()?);
@@ -847,6 +852,18 @@ mod tests {
         assert_eq!(xa.store(u64::MAX, 1, &mut || p.take()), Some(0));
         drop(p);
         xa.erase(u64::MAX);
+        assert!(xa.is_empty());
+        // The most a store needs: a lone entry at index 0 has no node,
+        // so the tree grows to full height and then gets a node at
+        // every level below the top on the way to the last index
+        assert_eq!(xa.store(0, 7, &mut || None), Some(0));
+        let mut p = Preload::new().unwrap();
+        assert_eq!(xa.store(u64::MAX, 1, &mut || p.take()), Some(0));
+        assert!(p.take().is_none());
+        drop(p);
+        assert_eq!((xa.load(0), xa.load(u64::MAX)), (7, 1));
+        xa.erase(u64::MAX);
+        xa.erase(0);
         assert!(xa.is_empty());
     }
 }
