@@ -2368,6 +2368,14 @@ Tag = roadmap phase (doc/ROADMAP.md).
   the new runtime to the old ratio, and boot_tester's life so far is
   mostly system time. To tell: print the raw tick counts, or spin in
   a fresh child.
+- **io_uring host unit test flake** (`make test`, x86-64, once in six
+  runs): `io::io_uring::tests::drain_waits_for_armed_poll` failed its
+  `ring.inflight == 1` check (got 0) and
+  `poll_add_on_ring_fd_does_not_leak_ring` found the `IoRing` still
+  alive after `fput_close_sync`, both in the same run. Cause unproven;
+  the tests run in parallel threads and share the io-wq and poll work
+  of `io/io_uring/`, so one test's `drain_iowq` or deferred put may
+  run the other's work.
 - **DEB_DISK apt flake on Linux** (`check-debian-arm`, L6 disk-rw,
   seen once, on the reference Linux 6.8 under TCG, with other VMs on
   the host): `apt-get update` in `tools/debian/guest-test.sh` failed
