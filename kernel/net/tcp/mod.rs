@@ -1521,12 +1521,8 @@ pub fn tcp6_err(net: &NetNamespace, e: &Icmp6Err) {
             return;
         }
     };
-    let is_ptb = e.ty == icmpv6::ty::PKT_TOOBIG;
-    let err = if is_ptb {
-        KernelError::MessageTooLong
-    } else {
-        KernelError::from_errno(e.errno as i32).unwrap_or(KernelError::HostUnreachable)
-    };
+    let is_ptb = e.toobig();
+    let err = e.err;
     let recverr = s.inet6.as_ref().is_some_and(|i6| i6.flag(ip6f::RECVERR));
     let queue = |should_queue: bool| {
         if should_queue && recverr {

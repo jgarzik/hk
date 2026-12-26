@@ -19,6 +19,7 @@ use crate::net::inet6::ipv6::{
 use crate::net::inet6::route::{Flowi6, ip6_route_output};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
+use crate::util::error::KernelError;
 
 /// Size of an ICMPv6 header (`type`, `code`, `checksum`, 4-byte body word).
 pub const ICMPV6_HLEN: usize = 8;
@@ -48,6 +49,8 @@ pub mod code {
     pub const NOT_NEIGHBOUR: u8 = 2;
     pub const ADDR_UNREACH: u8 = 3;
     pub const PORT_UNREACH: u8 = 4;
+    pub const POLICY_FAIL: u8 = 5;
+    pub const REJECT_ROUTE: u8 = 6;
 
     pub const EXC_HOPLIMIT: u8 = 0;
     pub const EXC_FRAGTIME: u8 = 1;
@@ -122,24 +125,35 @@ pub struct Icmp6Err {
     pub inner_dport: u16,
     /// Quoted TCP sequence number (bytes 4..8 of inner transport header; 0 if short).
     pub inner_seq: u32,
-    pub errno: u32,
+    /// What [`err_convert`] makes of `ty` and `code`
+    pub err: KernelError,
+    pub fatal: bool,
 }
 
-/// Map an ICMPv6 error `(type, code)` to Linux positive errno (`icmpv6_err_convert`).
-pub fn err_to_errno(t: u8, c: u8) -> (u32, bool) {
+impl Icmp6Err {
+    /// Path MTU discovery's message
+    pub fn toobig(&self) -> bool {
+        self.ty == ty::PKT_TOOBIG
+    }
+}
+
+/// The errno of an ICMPv6 error and whether it is fatal (Linux
+/// icmpv6_err_convert and its tab_unreach)
+pub fn err_convert(t: u8, c: u8) -> (KernelError, bool) {
+    use KernelError as E;
     match t {
         ty::DEST_UNREACH => match c {
-            code::NOROUTE => (113, false),       // EHOSTUNREACH
-            code::ADM_PROHIBITED => (13, true),  // EACCES
-            code::NOT_NEIGHBOUR => (113, false), // EHOSTUNREACH
-            code::ADDR_UNREACH => (113, false),  // EHOSTUNREACH
-            code::PORT_UNREACH => (111, true),   // ECONNREFUSED
-            _ => (113, false),
+            code::NOROUTE => (E::NetworkUnreachable, false),
+            code::ADM_PROHIBITED => (E::PermissionDenied, true),
+            code::NOT_NEIGHBOUR | code::ADDR_UNREACH => (E::HostUnreachable, false),
+            code::PORT_UNREACH => (E::ConnectionRefused, true),
+            code::POLICY_FAIL | code::REJECT_ROUTE => (E::PermissionDenied, true),
+            _ => (E::ProtocolError, true),
         },
-        ty::PKT_TOOBIG => (90, true), // EMSGSIZE
-        ty::TIME_EXCEED => (113, false),
-        ty::PARAMPROB => (71, true), // EPROTO
-        _ => (113, false),
+        ty::PKT_TOOBIG => (E::MessageTooLong, false),
+        ty::PARAMPROB => (E::ProtocolError, true),
+        ty::TIME_EXCEED => (E::HostUnreachable, false),
+        _ => (E::ProtocolError, false),
     }
 }
 
@@ -302,8 +316,8 @@ fn handle_error(
     } else {
         0
     };
-    let (errno, _) = err_to_errno(hdr.icmp6_type, hdr.icmp6_code);
-    let err = Icmp6Err {
+    let (err, fatal) = err_convert(hdr.icmp6_type, hdr.icmp6_code);
+    let e = Icmp6Err {
         ty: hdr.icmp6_type,
         code: hdr.icmp6_code,
         info,
@@ -314,11 +328,12 @@ fn handle_error(
         inner_sport: sport,
         inner_dport: dport,
         inner_seq,
-        errno,
+        err,
+        fatal,
     };
     match inner_proto {
-        crate::net::inet6::ipv6::NEXTHDR_TCP => crate::net::tcp::tcp6_err(net, &err),
-        crate::net::inet6::ipv6::NEXTHDR_UDP => crate::net::udp::udp6_err(net, &err),
+        crate::net::inet6::ipv6::NEXTHDR_TCP => crate::net::tcp::tcp6_err(net, &e),
+        crate::net::inet6::ipv6::NEXTHDR_UDP => crate::net::udp::udp6_err(net, &e),
         _ => {}
     }
 }
@@ -416,4 +431,39 @@ pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<
 
     net.mib.icmp6_out_count(err_type);
     let _ = ipv6::ip6_output(net, &rt, skb, NEXTHDR_ICMP, rt.hoplimit, 0, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Linux icmpv6_err_convert with tab_unreach, row by row
+    #[test]
+    fn err_convert_table() {
+        use KernelError as E;
+        let unreach = [
+            (E::NetworkUnreachable, false),
+            (E::PermissionDenied, true),
+            (E::HostUnreachable, false),
+            (E::HostUnreachable, false),
+            (E::ConnectionRefused, true),
+            (E::PermissionDenied, true),
+            (E::PermissionDenied, true),
+        ];
+        for (c, want) in (0u8..).zip(unreach) {
+            assert_eq!(err_convert(ty::DEST_UNREACH, c), want, "code {c}");
+        }
+        // A code past the table keeps the defaults of its type
+        for c in [7, 8, 255] {
+            assert_eq!(err_convert(ty::DEST_UNREACH, c), (E::ProtocolError, true));
+        }
+        for c in [0, 1, 9] {
+            assert_eq!(err_convert(ty::PKT_TOOBIG, c), (E::MessageTooLong, false));
+            assert_eq!(err_convert(ty::PARAMPROB, c), (E::ProtocolError, true));
+            assert_eq!(err_convert(ty::TIME_EXCEED, c), (E::HostUnreachable, false));
+        }
+        // Not an error the table knows
+        assert_eq!(err_convert(ty::REDIRECT, 0), (E::ProtocolError, false));
+        assert_eq!(err_convert(100, 0), (E::ProtocolError, false));
+    }
 }

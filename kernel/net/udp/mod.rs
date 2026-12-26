@@ -52,7 +52,7 @@ use crate::net::gso::{Gso, GsoType};
 use crate::net::inet::af_inet::{
     self, IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_UDP, Inet, RxInfo, SOL_IP, rt_tos2priority,
 };
-use crate::net::inet::ipv4::{self, IpParams, Ipv4Addr, TxOpt};
+use crate::net::inet::ipv4::{self, IpParams, Ipv4Addr, TxOpt, pmtu};
 use crate::net::inet::port::Flow;
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
@@ -2375,42 +2375,49 @@ pub fn udp_err(net: &NetNamespace, e: &crate::net::inet::icmp::IcmpErr<'_>) {
     s.sk.set_err(err);
 }
 
-/// An ICMPv6 error about an IPv6 UDP datagram we sent (Linux `udpv6_err`),
-/// looked up locklessly under RCU in `UDP_TABLE`.
-pub fn udp6_err(net: &NetNamespace, err: &Icmp6Err) {
+/// An ICMPv6 error about an IPv6 UDP datagram we sent (Linux
+/// `__udp6_lib_err`), looked up locklessly under RCU in `UDP_TABLE`: a
+/// packet too big is hard unless the socket does IPV6_PMTUDISC_DONT,
+/// and nothing to one that takes no path MTU from the network.
+pub fn udp6_err(net: &NetNamespace, e: &Icmp6Err) {
     let k = Key6 {
-        saddr: err.inner_dst,
-        sport: err.inner_dport,
-        daddr: err.inner_src,
-        dport: err.inner_sport,
-        dif: err.ifindex,
+        saddr: e.inner_dst,
+        sport: e.inner_dport,
+        daddr: e.inner_src,
+        dport: e.inner_sport,
+        dif: e.ifindex,
     };
     let Some(s) = table::lookup6(net, &k) else {
         net.mib.icmp6.inc(ICMP6_MIB_INERRORS);
         return;
     };
-    let (_, hard) = crate::net::inet6::icmpv6::err_to_errno(err.ty, err.code);
-    if s.inet6().flag(ip6f::RECVERR) {
+    let i6 = s.inet6();
+    let mut hard = e.fatal;
+    if e.toobig() {
+        if !i6.accept_pmtu() {
+            return;
+        }
+        hard = i6.pmtudisc() != pmtu::DONT;
+    }
+    if i6.flag(ip6f::RECVERR) {
         let ee = ExtErr {
-            errno: err.errno,
+            errno: e.err as u32,
             origin: EE_ORIGIN_ICMP6,
-            ty: err.ty,
-            code: err.code,
-            info: err.info,
-            addr: IpAddr::V6(err.inner_dst),
-            port: err.inner_dport,
-            offender: IpAddr::V6(err.offender),
+            ty: e.ty,
+            code: e.code,
+            info: e.info,
+            addr: IpAddr::V6(e.inner_dst),
+            port: e.inner_dport,
+            offender: IpAddr::V6(e.offender),
             rx: None,
         };
         if let Some(skb) = crate::net::errqueue::err_skb(&[], ee) {
             s.sk.queue_err(skb);
         }
-        s.sk.store_err(err.errno);
-        s.sk.error_report();
-    } else if hard && s.connected.load(Ordering::Acquire) {
-        s.sk.store_err(err.errno);
-        s.sk.error_report();
+    } else if !hard || !s.connected.load(Ordering::Acquire) {
+        return;
     }
+    s.sk.set_err(e.err);
 }
 
 /// Verify a received IPv4 UDP checksum

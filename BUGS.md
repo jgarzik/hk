@@ -1175,12 +1175,25 @@ layout (file splits and moves), C6 redesign.
   ping6 only `ip6f`, raw6 bind only `ip6f::FREEBIND`. Linux has one
   inet_flags bit per option (ipv6_can_nonlocal_bind). Drop the `ip6f`
   bits; test through one `af_inet6` helper.
-- **net: ICMPv6 error table has wrong values** (C1).
-  `icmpv6::err_to_errno` (`net/inet6/icmpv6.rs`) returns raw errno
-  literals: NOROUTE gives EHOSTUNREACH (Linux tab_unreach: ENETUNREACH),
-  policy-fail and reject-route a non-fatal EHOSTUNREACH (Linux: fatal
-  EACCES), an unknown code EHOSTUNREACH (Linux icmpv6_err_convert:
-  EPROTO). Return `(KernelError, fatal)` from a table copied from Linux.
+- **net: ICMPv6 errors reach TCP and UDP sockets only** (C1).
+  `icmpv6::handle_error` (`net/inet6/icmpv6.rs`) dispatches on the
+  quoted next header to `tcp6_err` and `udp6_err`: raw IPv6 and ping
+  sockets get no error, and a quoted packet's extension headers are not
+  skipped to reach its transport header. Linux icmpv6_notify:
+  ipv6_skip_exthdr, the protocol's err_handler (icmpv6_err to ping_err
+  for an echo), then raw6_icmp_error for every protocol.
+- **net: ICMPv6 errors queue no payload** (C1). `Icmp6Err` carries the
+  quoted ports and sequence number only, so `udp6_err` and
+  `tcp::ip6_icmp_error` queue an IPV6_RECVERR message with no data.
+  Linux ipv6_icmp_error queues the offending packet from its payload
+  on. Hand the handlers the quoted packet, as `IcmpErr.inner` does for
+  IPv4.
+- **net: packet too big is learned before the socket is asked** (C1).
+  `icmpv6::handle_error` updates `pmtu6` for every PKT_TOOBIG and
+  raises an MTU below 1280 to 1280. Linux leaves the update to the
+  protocol's handler (ip6_sk_update_pmtu after ip6_sk_accept_pmtu in
+  __udp6_lib_err, tcp_v6_mtu_reduced), and __ip6_rt_update_pmtu ignores
+  an MTU below IPV6_MIN_MTU.
 - **net: tcp6 error and receive paths differ from Linux** (C1).
   `TcpSock::err6_rcv` (`net/tcp/mod.rs`) queues an ICMPv6 error on
   established sockets (Linux tcp_v6_err: SYN_SENT and SYN_RECV only) and

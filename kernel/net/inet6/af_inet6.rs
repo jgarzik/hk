@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
 use crate::net::inet::af_inet::{IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP};
+use crate::net::inet::ipv4::pmtu;
 use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, IPV6_MIN_MTU, Ipv6Addr};
 use crate::net::msg::{Cmsg, cmsgs};
 use crate::net::sock::Sock;
@@ -278,6 +279,11 @@ impl Inet6 {
 
     pub fn pmtudisc(&self) -> u8 {
         self.pmtudisc.load(Ordering::Acquire)
+    }
+
+    /// It takes path MTUs from ICMPv6 (Linux ip6_sk_accept_pmtu)
+    pub fn accept_pmtu(&self) -> bool {
+        !matches!(self.pmtudisc(), pmtu::INTERFACE | pmtu::OMIT)
     }
 
     pub fn mcast_hops(&self) -> u8 {

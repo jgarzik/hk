@@ -27,7 +27,7 @@ use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
 use crate::net::sk::{EADDRINUSE, EINVAL, LO, close, getint, setint, sin};
 
-const LO6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+pub(super) const LO6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 const ANY6: [u8; 16] = [0; 16];
 const V4MAPPED_LO: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
 
@@ -61,19 +61,19 @@ pub fn run_tests() {
     in_netns(b"IPV6_PROC_DIAG", test_proc_diag);
 }
 
-fn sin6(addr: [u8; 16], port: u16, scope: u32) -> SockAddrIn6 {
+pub(super) fn sin6(addr: [u8; 16], port: u16, scope: u32) -> SockAddrIn6 {
     SockAddrIn6::new(addr, port, scope)
 }
 
-fn tcp6() -> i32 {
+pub(super) fn tcp6() -> i32 {
     sys_socket(SYS_AF_INET6, SOCK_STREAM, 0) as i32
 }
 
-fn udp6() -> i32 {
+pub(super) fn udp6() -> i32 {
     sys_socket(SYS_AF_INET6, SOCK_DGRAM, 0) as i32
 }
 
-fn sockname6(fd: i32) -> (SockAddrIn6, i64) {
+pub(super) fn sockname6(fd: i32) -> (SockAddrIn6, i64) {
     let mut a = SockAddrIn6::any();
     let mut len = size_of::<SockAddrIn6>() as u32;
     let r = sys_getsockname(fd, &mut a, &mut len);
