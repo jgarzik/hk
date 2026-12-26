@@ -5,6 +5,12 @@
 //! - POLL_PIPE_HUP_DATA: a pipe's read end whose writers are gone reads
 //!   POLLHUP also while data is buffered (Linux pipe_poll), with
 //!   POLLIN until it is drained; epoll reports the same
+//! - POLL_WAKE_KEY: a task in poll for writing on a socket whose send
+//!   side is full is not woken by data arriving on it, and one in poll
+//!   or select for reading is not woken by room to write (Linux
+//!   pollwake: a wakeup whose key names none of the entry's events is
+//!   none); its voluntary context switches stand still meanwhile, and
+//!   the awaited event ends the wait
 //! - Test poll() timeout behavior (immediate, short timeout)
 //! - Test poll() POLLNVAL for bad fd
 //! - Test select() basic functionality with pipes
@@ -30,6 +36,7 @@ pub fn run_tests() {
     test_select_pipe_readable();
     test_select_timeout_zero();
     test_select_sets();
+    wake_key();
     test_ppoll_null_sigmask();
     test_ppoll_with_timeout();
     test_pselect6_null_sigmask();
@@ -527,5 +534,122 @@ fn test_select_sets() {
         t.eq(b"count", got, n);
         sys_close(p[end] as u64);
     }
+    t.done();
+}
+
+/// Wait on `fd` for `ev` (POLLIN or POLLOUT) by poll or select, 5 s at
+/// most: 0 when it came, 1 on the timeout, 2 otherwise
+fn wait_ev(fd: i32, ev: i16, select: bool) -> u64 {
+    if select {
+        let mut set = FdSet::new();
+        set.set(fd);
+        let mut tv = Timeval {
+            tv_sec: 5,
+            tv_usec: 0,
+        };
+        let r = if ev == POLLIN {
+            sys_select(fd + 1, Some(&mut set.bits), None, None, Some(&mut tv))
+        } else {
+            sys_select(fd + 1, None, Some(&mut set.bits), None, Some(&mut tv))
+        };
+        return match r {
+            1 if set.is_set(fd) => 0,
+            0 => 1,
+            _ => 2,
+        };
+    }
+    let mut fds = [PollFd::new(fd, ev)];
+    match sys_poll(&mut fds, 5000) {
+        1 if fds[0].revents == ev => 0,
+        0 => 1,
+        _ => 2,
+    }
+}
+
+/// The voluntary context switches of `pid` so far
+fn nvcsw(pid: i64) -> i64 {
+    let path = crate::exec::exec_identity::proc_path(pid, b"status");
+    crate::helpers::proc_kb(&path, b"voluntary_ctxt_switches:")
+}
+
+/// A child waits on `a` for `ev` while the peer `b` makes the other
+/// event on it, twenty times: for a POLLOUT waiter (`a`'s send side
+/// full) data to read, for a POLLIN waiter room to write (`b` reads the
+/// bytes `a` sent, one skb each). Then `b` makes the awaited event.
+fn wake_key_case(t: &mut crate::harness::T, a: i32, b: i32, ev: i16, select: bool) {
+    use crate::signal::ptrace::exit::stat_state;
+    const EAGAIN: i64 = -11;
+    const ROUNDS: usize = 20;
+    let block = [0u8; 4096];
+    let mut buf = [0u8; 4096];
+    if ev == POLLOUT {
+        let mut w = 0;
+        for _ in 0..4096 {
+            w = sys_write(a as u64, &block);
+            if w < 0 {
+                break;
+            }
+        }
+        t.eq(b"send side full", w, EAGAIN);
+    } else {
+        for _ in 0..ROUNDS {
+            t.eq(b"a byte in flight", sys_write(a as u64, &block[..1]), 1);
+        }
+    }
+    let pid = hk_syscall::sys_fork();
+    if pid == 0 {
+        hk_syscall::sys_exit(wait_ev(a, ev, select));
+    }
+    let mut asleep = false;
+    for _ in 0..500 {
+        asleep = stat_state(pid) == b'S';
+        if asleep {
+            break;
+        }
+        crate::helpers::sleep_ms(10);
+    }
+    t.ok(b"waiter asleep", asleep, i64::from(ev));
+    let before = nvcsw(pid);
+    for _ in 0..ROUNDS {
+        let r = if ev == POLLOUT {
+            sys_write(b as u64, &block[..1])
+        } else {
+            sys_read(b as u64, &mut buf[..1])
+        };
+        t.eq(b"the other event", r, 1);
+        crate::helpers::sleep_ms(2);
+    }
+    let woken = nvcsw(pid) - before;
+    t.ok(b"counted", before >= 0, before);
+    t.eq(b"wakeups by the other event", woken, 0);
+    if ev == POLLOUT {
+        while sys_read(b as u64, &mut buf) > 0 {}
+    } else {
+        t.eq(b"data for the waiter", sys_write(b as u64, &block[..1]), 1);
+    }
+    let mut st = 0i32;
+    hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
+    t.eq(b"waiter (1 timed out)", i64::from(st), 0);
+    while sys_read(a as u64, &mut buf) > 0 {}
+}
+
+fn wake_key() {
+    const AF_UNIX: i32 = 1;
+    const SOCK_STREAM: i32 = 1;
+    let mut t = crate::harness::T::new(b"POLL_WAKE_KEY");
+    let mut sv = [-1i32; 2];
+    let r =
+        hk_syscall::sys_socketpair(AF_UNIX, SOCK_STREAM | hk_syscall::SOCK_NONBLOCK, 0, &mut sv);
+    if !t.eq(b"socketpair", r, 0) {
+        return t.done();
+    }
+    let [a, b] = sv;
+    // select for writing is woken by data too: its key holds POLLPRI,
+    // as a socket's readable wakeup does
+    for (ev, select) in [(POLLOUT, false), (POLLIN, false), (POLLIN, true)] {
+        wake_key_case(&mut t, a, b, ev, select);
+    }
+    sys_close(a as u64);
+    sys_close(b as u64);
     t.done();
 }

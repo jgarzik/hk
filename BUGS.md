@@ -1367,14 +1367,6 @@ layout (file splits and moves), C6 redesign.
   empty. Linux detaches the old VMAs and puts them back when the new
   mapping fails (vms_gather_munmap_vmas, vms_abort_munmap_vmas). Make
   the new VMA with `insert_prepare` before the unmap.
-- **io: poll and select wake on every event of a polled queue** (C1).
-  `TaskWaker::wake` (`io/poll.rs`) wakes the polling task whatever the
-  wakeup's key, and `PollTable` carries no mask of the events asked
-  for, so a task polling a socket for POLLOUT is woken by every
-  arriving packet, rescans and sleeps again. Linux records the events
-  in the table's `_key` and `pollwake` ignores a keyed wakeup that
-  matches none of them. Give `PollTable` the key, hand it to the
-  consumer at registration and filter in `TaskWaker::wake`.
 - **mm: populate has no scheduling point** (C1). `populate_pages`
   (`mm/vma/syscall.rs`; mlock, mlockall, MAP_POPULATE) faults a whole
   VMA in page by page and only stops for a pending SIGKILL. The kernel

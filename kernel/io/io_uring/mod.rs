@@ -2690,7 +2690,13 @@ mod tests {
         let held = crate::io::poll::PollOwner::Object {
             _obj: ring.wq.clone(),
         };
-        let reg = crate::io::poll::PollReg::register(&ring.wq, probe.clone(), held).expect("probe");
+        let reg = crate::io::poll::PollReg::register(
+            &ring.wq,
+            probe.clone(),
+            held,
+            crate::io::poll::POLL_ALL,
+        )
+        .expect("probe");
         (probe, reg)
     }
 

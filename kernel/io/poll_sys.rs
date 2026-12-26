@@ -237,12 +237,14 @@ fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kern
 
             poll_table.hold_file(&file);
 
-            // Call file's poll method
+            // What it waits for, and is woken for (Linux do_pollfd:
+            // the events asked for, an error and a hangup always)
+            let filter = pollfd.events as u16 | crate::io::poll::POLLERR | crate::io::poll::POLLHUP;
+            poll_table.set_key(u32::from(filter));
             let mask = file.poll(Some(poll_table));
 
             // Check if any requested events are ready
-            let revents =
-                mask & (pollfd.events as u16 | crate::io::poll::POLLERR | crate::io::poll::POLLHUP);
+            let revents = mask & filter;
             if revents != 0 {
                 pollfd.revents = revents as i16;
                 ready_count += 1;
@@ -447,6 +449,7 @@ fn do_select_internal(
                 return Err(KernelError::BadFd);
             };
             poll_table.hold_file(&file);
+            poll_table.set_key(crate::io::poll::select_key(r, w));
             let mask = file.poll(Some(poll_table));
             let (rr, wr, xr) = poll_to_select(mask);
             let hits = [r && rr, w && wr, x && xr];

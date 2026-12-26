@@ -113,7 +113,7 @@ struct EpSink {
 }
 
 impl PollQueue for EpSink {
-    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner) {
+    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
         if self.failed || self.regs.iter().any(|r| r.is_on(wq)) {
             return;
         }
@@ -121,7 +121,7 @@ impl PollQueue for EpSink {
             self.failed = true;
             return;
         }
-        match PollReg::register(wq, self.consumer.clone(), owner) {
+        match PollReg::register(wq, self.consumer.clone(), owner, key) {
             Ok(reg) => self.regs.push(reg),
             Err(_) => self.failed = true,
         }
