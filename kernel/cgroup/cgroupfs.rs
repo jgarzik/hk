@@ -32,6 +32,8 @@ use crate::fs::inode::Inode;
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, sb_flag_word};
 use crate::task::Pid;
 use crate::util::kalloc::try_arc;
+use crate::util::kstrtox::kstrtoint;
+use crate::util::string::{strim, until_nul};
 
 /// Cgroup2 superblock magic (Linux `CGROUP2_SUPER_MAGIC`)
 pub const CGROUP2_SUPER_MAGIC: u64 = 0x63677270;
@@ -384,6 +386,16 @@ fn generate_control_file_content(
     }
 }
 
+/// The pid a cgroup.procs write names (Linux cgroup_procs_write_start:
+/// kstrtoint, base 0, of the stripped text; EINVAL if malformed, out
+/// of an int or negative)
+fn procs_pid(data: &[u8]) -> Result<Pid, KernelError> {
+    kstrtoint(strim(until_nul(data)), 0)
+        .ok()
+        .and_then(|pid| Pid::try_from(pid).ok())
+        .ok_or(KernelError::InvalidArgument)
+}
+
 /// Handle write to a built-in control file (under `CGROUP_MUTEX`)
 fn handle_control_file_write(
     hier: &mut CgroupHierarchy,
@@ -393,8 +405,7 @@ fn handle_control_file_write(
 ) -> Result<(), KernelError> {
     match file_type {
         CgroupControlFileType::Procs => {
-            let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
-            let pid: Pid = s.trim().parse().map_err(|_| KernelError::InvalidArgument)?;
+            let pid = procs_pid(data)?;
             let tg = CGROUP_THREADGROUP_RWSEM.write();
             crate::cgroup::migrate_thread_group(hier, &tg, cgroup, pid)
         }

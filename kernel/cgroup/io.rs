@@ -23,6 +23,8 @@ use alloc::vec::Vec;
 use core::any::Any;
 
 use crate::util::error::KernelError;
+use crate::util::kstrtox::sscanf_uint;
+use crate::util::string::isspace;
 
 use super::CgroupSubsysState;
 use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
@@ -236,23 +238,9 @@ fn io_max_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelError>
                 continue;
             }
 
-            let mut parts = line.split_whitespace();
-            let dev_str = parts.next().ok_or(KernelError::InvalidArgument)?;
-
-            // Parse MAJ:MIN
-            let mut dev_parts = dev_str.split(':');
-            let major: u32 = dev_parts
-                .next()
-                .ok_or(KernelError::InvalidArgument)?
-                .parse()
-                .map_err(|_| KernelError::InvalidArgument)?;
-            let minor: u32 = dev_parts
-                .next()
-                .ok_or(KernelError::InvalidArgument)?
-                .parse()
-                .map_err(|_| KernelError::InvalidArgument)?;
-
+            let (major, minor, body) = parse_dev(line)?;
             let dev = make_dev(major, minor);
+            let parts = body.split_whitespace();
 
             let mut set = IoMaxSet::default();
             for param in parts {
@@ -276,12 +264,29 @@ fn io_max_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelError>
     }
 }
 
-/// Parse IO value (number or "max" for unlimited/0)
+/// The device of an io.max line and what follows it (Linux
+/// blkg_conf_open_bdev: sscanf("%u:%u"), each number narrowed to 32
+/// bits as "%u" stores it, then white space or the end)
+fn parse_dev(line: &str) -> Result<(u32, u32, &str), KernelError> {
+    let inval = KernelError::InvalidArgument;
+    let (major, rest) = sscanf_uint(line.as_bytes(), 10).ok_or(inval)?;
+    let rest = rest.strip_prefix(b":").ok_or(inval)?;
+    let (minor, rest) = sscanf_uint(rest, 10).ok_or(inval)?;
+    if rest.first().is_some_and(|&c| !isspace(c)) {
+        return Err(inval);
+    }
+    // The numbers and the colon are ASCII: the rest starts on a
+    // character boundary
+    Ok((major as u32, minor as u32, &line[line.len() - rest.len()..]))
+}
+
+/// An io.max limit: a number as Linux tg_set_limit's sscanf("%llu")
+/// reads it (it ends at its last digit), or "max"; 0 is unlimited
 fn parse_io_value(s: &str) -> Result<u64, KernelError> {
-    if s == "max" {
-        Ok(0) // 0 means unlimited for IO limits
-    } else {
-        s.parse().map_err(|_| KernelError::InvalidArgument)
+    match sscanf_uint(s.as_bytes(), 10) {
+        Some((v, _)) => Ok(v),
+        None if s == "max" => Ok(0),
+        None => Err(KernelError::InvalidArgument),
     }
 }
 
@@ -301,6 +306,25 @@ mod tests {
             rbps,
             wiops,
             ..IoMaxSet::default()
+        }
+    }
+
+    /// The device and the limits as Linux's sscanf calls read them
+    #[test]
+    fn numbers_as_sscanf() {
+        let inval = KernelError::InvalidArgument;
+        assert_eq!(parse_dev("8:16 rbps=1"), Ok((8, 16, " rbps=1")));
+        assert_eq!(parse_dev("8: 16"), Ok((8, 16, "")));
+        assert_eq!(parse_dev("08:016\twbps=max"), Ok((8, 16, "\twbps=max")));
+        for bad in ["8", "8:", ":0", "+8:0", "8:-1", "8 :0", "8:0rbps=1", "a:b", ""] {
+            assert_eq!(parse_dev(bad), Err(inval), "{bad:?}");
+        }
+        assert_eq!(parse_io_value("1048576"), Ok(1_048_576));
+        assert_eq!(parse_io_value("max"), Ok(0));
+        assert_eq!(parse_io_value("10k"), Ok(10));
+        assert_eq!(parse_io_value("0x10"), Ok(0));
+        for bad in ["", "+10", "-1", "maxi"] {
+            assert_eq!(parse_io_value(bad), Err(inval), "{bad:?}");
         }
     }
 
