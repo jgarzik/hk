@@ -797,7 +797,7 @@ mod tests {
             .expect("write_iter")
     }
 
-    /// Bug 1: Poll on `cgroup.events` receives `POLLPRI | POLLERR` via
+    /// Poll on `cgroup.events` receives `POLLPRI | POLLERR` via
     /// `kernfs_notify` whenever `populated` (0↔1) or `frozen` (0↔1) changes,
     /// and clears the notification once the file is re-read from offset 0.
     #[test]
@@ -863,7 +863,7 @@ mod tests {
         cgroup_rmdir(&root_cg, b"ut_cg_poll").expect("rmdir");
     }
 
-    /// Bug 2: `readdir` and `stat`/`lookup` report identical, unique, stable
+    /// `readdir` and `stat`/`lookup` report identical, unique, stable
     /// inode numbers for every directory, core file, and controller file
     /// (including multiple files from the same controller such as `pids.*`).
     #[test]
@@ -945,7 +945,7 @@ mod tests {
         cgroup_rmdir(&root_cg, b"ut_cg_ino").expect("rmdir ut_cg_ino");
     }
 
-    /// Bug 3: Chunked reads from one open `File` slice a per-open buffered
+    /// Chunked reads from one open `File` slice a per-open buffered
     /// snapshot (`OpenAttr.buf`) and never mix two versions even if the cgroup
     /// state changes between read calls.
     #[test]
@@ -1140,7 +1140,7 @@ mod tests {
         ));
     }
 
-    /// Finding #9: A cgroup created by a non-root `fsuid`/`fsgid` must own its
+    /// A cgroup created by a non-root `fsuid`/`fsgid` must own its
     /// directory and control files (core + controller files), and controller
     /// files added later via `cgroup.subtree_control` must inherit the target
     /// cgroup directory's owner UID/GID.
