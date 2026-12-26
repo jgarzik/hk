@@ -125,7 +125,8 @@ impl Pgdat {
     /// at the low watermarks; past them kswapd is woken and `gfp` says
     /// how far down the next goes. On failure an allocation from thread
     /// context (`Gfp::RECLAIM`) drains the per-CPU lists, reclaims and
-    /// tries again (Linux __alloc_pages_slowpath); atomic and
+    /// tries again, and when reclaim frees nothing the OOM killer runs
+    /// and it tries again (Linux __alloc_pages_slowpath); atomic and
     /// opportunistic ones (a huge page the fault can do without) fail
     /// at once.
     #[track_caller]
@@ -163,9 +164,26 @@ impl Pgdat {
             self.drain_all();
             return self.get_page_from_freelist(order, gfp, true);
         }
-        // Linux order: reclaim, drain, retry (should_reclaim_retry): allow up
-        // to 2 zero-progress rounds while aging clears initial PTE accessed
-        // bits before giving up, at most MAX_RECLAIM_RETRIES total rounds.
+        // Reclaim while it helps, then the OOM killer, and round again
+        // while that makes progress (Linux: "Retry as long as the OOM
+        // killer is making progress")
+        let mut since = None;
+        loop {
+            if let Some(p) = self.reclaim_retry(order, gfp) {
+                return Some(p);
+            }
+            match self.may_oom(order, gfp, &mut since) {
+                MayOom::Page(p) => return Some(p),
+                MayOom::Retry => {}
+                MayOom::Fail => return None,
+            }
+        }
+    }
+
+    /// Linux order: reclaim, drain, retry (should_reclaim_retry): allow up
+    /// to 2 zero-progress rounds while aging clears initial PTE accessed
+    /// bits before giving up, at most MAX_RECLAIM_RETRIES total rounds.
+    fn reclaim_retry(&self, order: u32, gfp: Gfp) -> Option<u64> {
         let mut no_progress = 0usize;
         for _ in 0..MAX_RECLAIM_RETRIES {
             let freed = direct_reclaim(gfp.zone_type());
@@ -183,6 +201,68 @@ impl Pgdat {
             }
         }
         None
+    }
+
+    /// Reclaim has failed: kill for memory (Linux __alloc_pages_may_oom
+    /// and the slowpath's checks around it). Under the OOM lock, taken
+    /// only if free (whoever holds it is making progress for us): one
+    /// more attempt above the high watermark, which a kill that ran
+    /// meanwhile satisfies; then the OOM killer, unless it would not
+    /// help (an order above [`COSTLY_ORDER`], a ZONE_DMA32-only
+    /// allocation). A kill, or one under way, is progress: the caller
+    /// goes round again after a tick. A task that is being killed does
+    /// not wait for others: it had the reserves in the attempts before
+    /// (`memalloc_bypass`) and fails, to exit (Linux tsk_is_oom_victim:
+    /// nopage). `Gfp::NOFAIL` of a small order never fails here (Linux:
+    /// "goto retry"). `since` is the tick this allocation first got
+    /// here: a victim that does not die within [`OOM_WAIT_TICKS`] (it
+    /// waits for a lock this caller holds, say) fails the allocation,
+    /// where Linux's oom_reaper would free its memory or let the next
+    /// victim be chosen.
+    fn may_oom(&self, order: u32, gfp: Gfp, since: &mut Option<u64>) -> MayOom {
+        use crate::mm::reclaim::oom_kill::{OomResult, OomScope, oom_trylock, out_of_memory};
+        use crate::task::sched::{get_ticks, sleep_current_until};
+        let costly = order > COSTLY_ORDER;
+        let nofail = gfp.contains(Gfp::NOFAIL) && !costly;
+        if !nofail && crate::signal::fatal_signal_pending() {
+            return MayOom::Fail;
+        }
+        let Some(lock) = oom_trylock() else {
+            sleep_current_until(get_ticks() + 1);
+            return MayOom::Retry;
+        };
+        if let Some(p) = self.get_page_high(order, gfp) {
+            return MayOom::Page(p);
+        }
+        // "The OOM killer will not help higher order allocs" and "does
+        // not needlessly kill tasks for lowmem"
+        if costly || gfp.zone_type() != ZoneType::Normal {
+            return MayOom::Fail;
+        }
+        if out_of_memory(lock, OomScope::System) == OomResult::NoVictim {
+            return MayOom::Fail;
+        }
+        let now = get_ticks();
+        if !nofail && now - *since.get_or_insert(now) > OOM_WAIT_TICKS {
+            return MayOom::Fail;
+        }
+        // The victim needs the CPU to die
+        sleep_current_until(now + 1);
+        MayOom::Retry
+    }
+
+    /// One attempt that leaves every zone above its high watermark
+    /// (Linux ALLOC_WMARK_HIGH in __alloc_pages_may_oom)
+    fn get_page_high(&self, order: u32, gfp: Gfp) -> Option<u64> {
+        let highest = gfp.zone_type();
+        self.zones_to(highest).rev().find_map(|z| {
+            let mark = z.wmark(Wmark::High) + z.lowmem_reserve(highest);
+            if z.watermark_ok(order, mark) {
+                z.rmqueue(order, gfp)
+            } else {
+                None
+            }
+        })
     }
 
     /// One attempt from each zone `gfp` may use, highest first (Linux
@@ -314,6 +394,25 @@ impl Pgdat {
 /// Rounds of direct reclaim before an allocation fails (Linux
 /// MAX_RECLAIM_RETRIES)
 const MAX_RECLAIM_RETRIES: usize = 16;
+
+/// The largest order the OOM killer is run for (Linux
+/// PAGE_ALLOC_COSTLY_ORDER)
+const COSTLY_ORDER: u32 = 3;
+
+/// How long one allocation waits for OOM victims to die: 3 s, about
+/// what Linux's oom_reaper gives a victim before it lets go of it
+/// (OOM_REAPER_DELAY and its retries)
+const OOM_WAIT_TICKS: u64 = 3000 / crate::task::sched::TICK_MS;
+
+/// What the OOM step of the slowpath came to (`Pgdat::may_oom`)
+enum MayOom {
+    /// The last attempt under the OOM lock got a block
+    Page(u64),
+    /// A kill made, or one under way: reclaim and try again
+    Retry,
+    /// Nothing to kill for this allocation: it fails
+    Fail,
+}
 
 /// One pass of direct reclaim for an allocation that may use zones up to
 /// `highest` (none in host tests): pages freed

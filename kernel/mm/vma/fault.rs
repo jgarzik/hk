@@ -888,60 +888,38 @@ fn drain_for_reuse(phys: u64) {
     }
 }
 
-/// A user-mode fault found no memory (Linux `pagefault_out_of_memory`).
-///
-/// If a fatal signal is already pending (e.g., memcg OOM killed current),
-/// simply return so the arch return-to-user path delivers `SIGKILL`.
-/// Otherwise invoke the system OOM killer (`mm::reclaim::oom_kill::out_of_memory`):
-/// - If another victim was killed (or is exiting), return so the faulting
-///   instruction retries once memory is freed.
-/// - If no killable victim exists (e.g. every task has `oom_score_adj == -1000`),
-///   fall back to terminating `current` with `SIGKILL` to prevent a livelock.
+/// A user-mode fault came back without memory (Linux
+/// `pagefault_out_of_memory`, VM_FAULT_OOM). The system OOM killer does
+/// not run here: the page allocator ran it before it gave up
+/// (`Pgdat::may_oom`), so what is left is a memory cgroup's OOM put off
+/// until `mmap_lock` was released (Linux `mem_cgroup_oom_synchronize`),
+/// and otherwise nothing: the arch code returns to the faulting
+/// instruction and the fault is taken again. That covers a failure
+/// with memory to spare (an injected one), and a task being killed,
+/// whose signal is delivered on the way out.
 pub fn pagefault_out_of_memory() {
-    use crate::mm::reclaim::oom_kill::{OomResult, OomScope, out_of_memory};
     use crate::signal::SIGKILL;
 
     let me = crate::task::current::current();
-    let memcg_oom = me.has_flag(crate::task::pf::MEMCG_OOM);
-    if memcg_oom {
-        me.clear_flag(crate::task::pf::MEMCG_OOM);
-    }
-    if crate::signal::fatal_signal_pending() {
+    if !me.has_flag(crate::task::pf::MEMCG_OOM) {
         return;
     }
-    if memcg_oom {
-        // Resolve the deferred memcg OOM completely unlocked (after
-        // `mmap_lock` was released — Linux `mem_cgroup_oom_synchronize`).
-        if crate::mm::memcontrol::oom_synchronize() {
-            return;
-        }
-        // Never escalate a cgroup `memory.max` failure to system-wide OOM:
-        // if memcg OOM could not find a killable victim (e.g. all `-1000`),
-        // terminate the faulting process cleanly.
-        let (pid, name) = (me.pid, me.comm());
-        let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        let comm = crate::fs::name::Escaped(&name[..len]);
-        crate::printkln!(
-            "Memory cgroup out of memory: Killed process {} ({}) (no killable victim)",
-            pid,
-            comm
-        );
-        crate::signal::do_group_exit(i32::from(SIGKILL));
+    me.clear_flag(crate::task::pf::MEMCG_OOM);
+    if crate::signal::fatal_signal_pending() || crate::mm::memcontrol::oom_synchronize() {
+        return;
     }
-    match out_of_memory(OomScope::System) {
-        OomResult::Killed | OomResult::InProgress => {}
-        OomResult::NoVictim => {
-            let (pid, name) = (me.pid, me.comm());
-            let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-            let comm = crate::fs::name::Escaped(&name[..len]);
-            crate::printkln!(
-                "Out of memory: Killed process {} ({}) (no other killable victim)",
-                pid,
-                comm
-            );
-            crate::signal::do_group_exit(i32::from(SIGKILL));
-        }
-    }
+    // Never escalate a cgroup `memory.max` failure to system-wide OOM:
+    // if memcg OOM could not find a killable victim (e.g. all `-1000`),
+    // terminate the faulting process cleanly.
+    let (pid, name) = (me.pid, me.comm());
+    let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    let comm = crate::fs::name::Escaped(&name[..len]);
+    crate::printkln!(
+        "Memory cgroup out of memory: Killed process {} ({}) (no killable victim)",
+        pid,
+        comm
+    );
+    crate::signal::do_group_exit(i32::from(SIGKILL));
 }
 
 /// Before a write into another process's private page by the kernel

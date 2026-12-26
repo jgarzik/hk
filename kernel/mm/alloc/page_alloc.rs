@@ -132,8 +132,7 @@ pub fn min_free_kbytes(managed: usize) -> usize {
 /// gfp_to_alloc_flags + __zone_watermark_ok):
 /// - User data (`gfp.user()`) stops at `Wmark::Low` (fastpath and slowpath),
 ///   leaving `Low - Min` exclusively for `GFP_KERNEL` allocations (such as
-///   `/proc/meminfo` reads or OOM unwind) whose Rust heap cannot trigger OOM
-///   inside `kmalloc`.
+///   `/proc/meminfo` reads or OOM unwind).
 /// - `GFP_KERNEL` stops at `Wmark::Min` (`min_free_kbytes`).
 /// - `__GFP_HIGH` stops at half of `Min`, atomic (`__GFP_HIGH` without
 ///   `RECLAIM`) a quarter lower still.

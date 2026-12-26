@@ -1375,17 +1375,18 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **mm: the system OOM killer runs from the page fault** (C1).
-  `pagefault_out_of_memory` (`mm/vma/fault.rs`) calls
-  `out_of_memory(OomScope::System)` for every `VmFault::Oom` of a user
-  fault, and the page allocator's `slowpath` (`mm/alloc/pgdat.rs`) gives
-  up after reclaim without killing. Linux kills from the allocator
-  (__alloc_pages_may_oom, under oom_lock, then retries) and its
-  pagefault_out_of_memory only settles a memcg OOM and returns, so the
-  fault retries. Here a fault that fails for a reason other than
-  exhaustion (an injected failure) kills a task, and a kernel allocation
-  never starts a kill. Move the kill into the slowpath; reduce
-  `pagefault_out_of_memory` to Linux's.
+- **mm: no OOM reaper** (C1). An OOM victim's memory comes back only
+  when the victim itself runs `exit_mmap`. One that cannot run (it
+  waits, not killable, for a lock the allocating task holds) frees
+  nothing: `Pgdat::may_oom` (`mm/alloc/pgdat.rs`) waits `OOM_WAIT_TICKS`
+  for it and then fails the allocation, and no other victim is chosen
+  meanwhile (`oom_evaluate`: `Eval::Abort`). Linux's oom_reaper kthread
+  unmaps the victim's private memory under its mmap_lock (trylock,
+  retried), marks the mm MMF_UNSTABLE so a fault on it gets SIGBUS, and
+  sets MMF_OOM_SKIP whether it could or not, so the next round picks
+  another victim (`oom_reap_task`, `__oom_reap_task_mm`). Add the
+  kthread and `check_stable_address_space` in the fault; then drop the
+  bounded wait.
 - **mm: the VMA map's nodes allocate infallibly** (C1).
   `VmaMap.vmas` (`mm/mod.rs`) is a `BTreeMap`: `insert_commit`,
   `split_vma` and `dup_mm` insert after their fallible steps, and a node
@@ -2368,8 +2369,7 @@ layout (file splits and moves), C6 redesign.
   `out_of_memory` match; `try_charge_hierarchy` only forwards. Add a
   stamp helper and a retry helper; inline the wrapper.
 - **mm: small duplicated helpers** (C4). `fault::Area` recomputes
-  `Vma::is_thp_eligible` and `index_of`; `pagefault_out_of_memory`
-  repeats its kill block; `Vma::with_flags` equals `add_flags_unlinked`;
+  `Vma::is_thp_eligible` and `index_of`; `Vma::with_flags` equals `add_flags_unlinked`;
   `MAX_RECLAIM_RETRIES` is defined in pgdat and vmscan; `SIZES`
   duplicates `kmalloc_caches!`; `lru_add_file` aliases `lru_add`;
   `filemap::put_page` and `memory::put_page` differ. Keep one of each.

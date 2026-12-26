@@ -764,6 +764,7 @@ fn try_charge_current_inner(
     {
         let limit_pages = (over.max() / PAGE_BYTES).max(1);
         match crate::mm::reclaim::oom_kill::out_of_memory(
+            crate::mm::reclaim::oom_kill::oom_lock(),
             crate::mm::reclaim::oom_kill::OomScope::Memcg {
                 cgroup: oom_cg,
                 limit_pages,
@@ -841,6 +842,7 @@ pub fn oom_synchronize() -> bool {
     };
     let limit_pages = (over.max() / PAGE_BYTES).max(1);
     match crate::mm::reclaim::oom_kill::out_of_memory(
+        crate::mm::reclaim::oom_kill::oom_lock(),
         crate::mm::reclaim::oom_kill::OomScope::Memcg {
             cgroup: oom_cg,
             limit_pages,

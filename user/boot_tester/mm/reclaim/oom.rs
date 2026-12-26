@@ -22,17 +22,19 @@
 //!   twice RAM's worth of touches fit): those stop at the same
 //!   watermark as user pages, the kernel keeps its reserve (MemFree at
 //!   least vm.min_free_kbytes afterwards) and the next fork works
-//! - OOM_PIPE_RESERVE (hk only: Linux would OOM-kill): kernel objects
-//!   driven by a user, pipes full of data (enough pipes, and fds for
-//!   them, to hold twice RAM), until memory runs out: pipe
-//!   pages stop at the low watermark, so at that point MemFree is still
-//!   at least vm.min_free_kbytes, nothing panics, and it all comes back
-//! - OOM_MLOCK_EAGAIN (hk only: Linux would OOM-kill instead): mlock of
-//!   more memory than there is fails with EAGAIN, and the memory comes
-//!   back when the process exits
+//! - OOM_PIPE_KILL (hk only): kernel objects driven by a user, pipes
+//!   full of data (enough pipes, and fds for them, to hold twice RAM):
+//!   the write that finds no memory does not come up short, the page
+//!   allocator runs the OOM killer (Linux __alloc_pages_may_oom) and
+//!   the process, which made itself the first choice (oom_score_adj
+//!   1000: pipe pages are in nobody's badness), dies by SIGKILL; pipe
+//!   pages stop at the low watermark, nothing panics, and it all comes
+//!   back
+//! - OOM_MLOCK_KILL (hk only): mlock of more memory than there is does
+//!   not return: the process is killed, and the memory comes back
 //!
-//! OOM_*_KILL, OOM_PIPE_RESERVE and OOM_MLOCK_EAGAIN fill all of RAM,
-//! sized from MemTotal; above 4GB they are skipped (mm_life::exhaust_ok)
+//! The OOM_*_KILL tests fill all of RAM, sized from MemTotal; above 4GB
+//! they are skipped (mm_life::exhaust_ok)
 
 use crate::harness::verdict_detail;
 use crate::helpers::{host_mode, print, print_num, println, skip};
@@ -43,9 +45,9 @@ use hk_syscall::Space;
 use hk_syscall::{IPC_CREAT, IPC_PRIVATE, MAP_FIXED, shm, sys_shmctl, sys_shmget};
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_DONTUNMAP, MREMAP_MAYMOVE, O_NONBLOCK, O_RDONLY,
-    PROT_READ, PROT_WRITE, RLIMIT_AS, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLimit, Timespec, sys_close,
-    sys_exit, sys_fork, sys_mlock, sys_nanosleep, sys_open, sys_pipe2, sys_read, sys_setresuid,
-    sys_setrlimit, sys_wait4, sys_write,
+    O_WRONLY, PROT_READ, PROT_WRITE, RLIMIT_AS, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLimit, Timespec,
+    sys_close, sys_exit, sys_fork, sys_mlock, sys_nanosleep, sys_open, sys_pipe2, sys_read,
+    sys_setresuid, sys_setrlimit, sys_wait4, sys_write,
 };
 
 const MAP_NORESERVE: u32 = 0x4000;
@@ -65,12 +67,11 @@ pub fn run_tests() {
     fault_kill(b"OOM_FAULT_KILL", hog);
     fault_kill(b"OOM_SHARED_KILL", hog_shared);
     fault_kill(b"OOM_SPARSE_KILL", hog_sparse);
-    fault_kill(b"OOM_PIPE_RESERVE", pipe_hog);
-    fault_kill(b"OOM_MLOCK_EAGAIN", mlock_hog);
+    fault_kill(b"OOM_PIPE_KILL", pipe_hog);
+    fault_kill(b"OOM_MLOCK_KILL", mlock_hog);
 }
 
-/// Child: mlock more than the machine has; EAGAIN expected (exit 0x80
-/// stands in for the SIGKILL the other children expect)
+/// Child: mlock more than the machine has; it must not return
 fn mlock_hog() -> u64 {
     let mut vm = Space::new();
     let len = (ram() * 2) & !(PAGE - 1);
@@ -79,8 +80,8 @@ fn mlock_hog() -> u64 {
     if p < 0 {
         return 2;
     }
-    if sys_mlock(p as u64, len) == -11 {
-        0x80
+    if sys_mlock(p as u64, len) == EAGAIN {
+        6
     } else {
         3
     }
@@ -340,10 +341,16 @@ fn hog_sparse() -> u64 {
 
 static PIPE_DATA: [u8; 65536] = [0x5a; 65536];
 
-/// Child: fill pipes (64KB each, enough for twice RAM) until writes
-/// come up short; exit 0x80 if free memory then is still at least
-/// min_free_kbytes
+/// Child: fill pipes (64KB each, enough for twice RAM); it is killed
+/// before a write comes up short (exit 6 if one does). Pipe pages
+/// count for nobody's badness, so it names itself the victim
+/// (oom_score_adj 1000) to be chosen before the test runner.
 fn pipe_hog() -> u64 {
+    let adj = sys_open(c"/proc/self/oom_score_adj", O_WRONLY, 0);
+    if adj < 0 || sys_write(adj as u64, b"1000") != 4 {
+        return 7;
+    }
+    sys_close(adj as u64);
     let pipes = 2 * ram() / PIPE_DATA.len() as u64;
     // Two fds per pipe
     let fds = 2 * pipes + 64;
@@ -354,10 +361,6 @@ fn pipe_hog() -> u64 {
     if sys_setrlimit(RLIMIT_NOFILE, &lim) != 0 {
         return 2;
     }
-    // Fault in what the check below uses (stack, the readers) first:
-    // a page fault at exhaustion would kill the child before it looks
-    let min = read_int(c"/proc/sys/vm/min_free_kbytes");
-    meminfo(b"MemFree:");
     let mut full = false;
     for _ in 0..pipes {
         let mut fds = [0i32; 2];
@@ -371,22 +374,7 @@ fn pipe_hog() -> u64 {
             break;
         }
     }
-    if !full {
-        return 4;
-    }
-    let free = meminfo(b"MemFree:");
-    print(b"OOM_PIPE_RESERVE: MemFree at exhaustion ");
-    print_num(free);
-    println(b" kB");
-    if min <= 0 || free < min {
-        print(b"OOM_PIPE_RESERVE: MemFree ");
-        print_num(free);
-        print(b" kB at exhaustion, min_free_kbytes ");
-        print_num(min);
-        println(b"");
-        return 5;
-    }
-    0x80
+    if full { 6 } else { 4 }
 }
 
 /// An integer file such as /proc/sys/vm/min_free_kbytes (-1 if none)
@@ -443,7 +431,7 @@ fn fault_kill(name: &[u8], f: fn() -> u64) {
     settle();
     let before = meminfo(b"MemFree:");
     let r = in_child(f);
-    if r != 0x100 + i64::from(SIGKILL) && r != 0x80 {
+    if r != 0x100 + i64::from(SIGKILL) {
         verdict_detail(name, false, r);
         return;
     }

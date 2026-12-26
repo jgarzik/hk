@@ -493,8 +493,8 @@ pub mod pf {
     /// Its CPU affinity is not the user's to change (Linux
     /// PF_NO_SETAFFINITY): every hk kernel thread is bound to its CPU
     pub const NO_SETAFFINITY: u32 = 0x0400_0000;
-    /// A cgroup v2 `memory.max` charge failed on this task; prevents
-    /// `pagefault_out_of_memory()` from escalating to system-wide OOM
+    /// A cgroup v2 `memory.max` charge failed on this task:
+    /// `pagefault_out_of_memory()` settles the cgroup's OOM
     pub const MEMCG_OOM: u32 = 0x0040_0000;
     /// Currently inside `mm::vma::fault::handle_mm_fault`: memcg charge breaches
     /// defer OOM kill/wait to `pagefault_out_of_memory()` after `mmap_lock`

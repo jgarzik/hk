@@ -707,7 +707,10 @@ Address space: mmap_lock (sleeping RwSem; under i_rwsem: a write's user
       Linux i_pages; never nested with SwapInfo.map) | LRU add batch
       (IrqSpinlock, per CPU) | Lruvec.lock (IrqSpinlock, Linux lru_lock;
       never nested with the others)
-    Also: mmap_lock → OOM_LOCK (sleeping) → an RCU read section over
+    Also: an allocating caller's sleeping locks (mmap_lock, an
+    i_rwsem, ...) → OOM_LOCK (sleeping; the page allocator takes it by
+    trylock only, a memcg OOM sleeps for it; no sleeping lock is taken
+    under it) → an RCU read section over
     the task list, in which Task.cgroup, SignalStruct.oom_mm, the
     siglock, alloc_lock and TASKLIST read → alloc_lock are each taken
     and dropped (OOM victim selection never takes mmap_lock, allocates
@@ -2612,7 +2615,19 @@ pub struct Zone {
 #### OOM Killer and Memory Cgroup Charging (`mm/reclaim/oom_kill.rs`, `mm/memcontrol.rs`)
 
 - `OOM_LOCK` (`sync::Mutex<()>`, Linux `oom_lock`): serializes system-wide
-  and memcg OOM victim selection and killing. Victim scoring
+  and memcg OOM victim selection and killing. The system OOM killer
+  runs from the page allocator's slowpath (`Pgdat::may_oom`, Linux
+  __alloc_pages_may_oom), for a `Gfp::RECLAIM` allocation that may
+  really sleep and whose reclaim freed nothing, so under whatever
+  sleeping locks the allocating caller holds: it takes `OOM_LOCK` with
+  `oom_trylock` only (a holder is making progress for it: it sleeps a
+  tick and goes round again), and no sleeping lock is taken under
+  `OOM_LOCK`, so the lock is last among sleeping locks. A memcg OOM
+  (`oom_lock`, from a charge or from `pagefault_out_of_memory` after
+  the fault released `mmap_lock`) sleeps for it. The page fault itself
+  runs no system OOM killer. An allocation waits for victims to die
+  for a bounded time (`OOM_WAIT_TICKS`), then fails: there is no
+  oom_reaper to free a victim that cannot run. Victim scoring
   (`oom_badness`) reads only lock-free atomic counters on `Mm`
   (`rss_pages`, `swap_ents`, `oom_skip`) and
   `SignalStruct.oom_score_adj`, NEVER taking any task's `mmap_lock`.
@@ -2629,8 +2644,9 @@ pub struct Zone {
   the end. Each candidate's address space is read under the
   `alloc_lock` of the thread that names it (`with_task_mm`, Linux
   find_lock_task_mm), its siblings found under `TASKLIST.read()`.
-  Order: caller's `mmap_lock` (optional, e.g. from memcg charge in a
-  fault) -> `OOM_LOCK` -> RCU read section { `Task.cgroup` (leaf) |
+  Order: the caller's sleeping locks (`mmap_lock` in a memcg charge,
+  any in the page allocator) -> `OOM_LOCK` -> RCU read section {
+  `Task.cgroup` (leaf) |
   `SignalStruct.oom_mm` (leaf) | the siglock (`task_fatal_pending`) |
   `alloc_lock` | `TASKLIST.read()` -> `alloc_lock` }, each dropped
   before the next -> `SignalStruct.oom_mm` (leaf) ->

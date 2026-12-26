@@ -26,6 +26,10 @@
 //! - FAULT_INJECT_MUNMAP_SPLIT: munmap of the middle of a mapping
 //!   without memory for the VMAs of its two splits is ENOMEM (Linux
 //!   __split_vma) and unmaps nothing
+//! - FAULT_INJECT_FAULT: a page fault whose allocation fails with
+//!   memory to spare is retried: the write lands and nobody is killed
+//!   (Linux pagefault_out_of_memory runs no OOM killer: the page
+//!   allocator did, if memory was the reason)
 //! - FAULT_INJECT_SHMAT: a shmat that fails for memory leaves the
 //!   segment as it was: IPC_STAT shows no attach or detach time, no
 //!   last pid and no attachment (Linux do_shmat: only shm_mmap, with
@@ -90,6 +94,7 @@ pub fn run_tests() {
     epoll_add(fd);
     aio_poll(fd);
     munmap_split(fd);
+    fault_retry();
     shmat(fd);
     cgroup_mkdir(fd);
     set(fd, 0);
@@ -455,6 +460,52 @@ fn munmap_split(fd: i32) {
     t.ok(b"ENOMEM failure points", enomem >= 2, enomem);
     // SAFETY: this test's mapping, used by nothing
     unsafe { hk_syscall::sys_munmap(base, 3 * PAGE) };
+    t.done();
+}
+
+/// Child: write to fresh pages, 2MB apart (each needs a page table
+/// too), with the 1st, 2nd, ... allocation of the fault failing; exit
+/// 0 if at least one fault met its failure and every write landed
+fn fault_retry_child() -> u64 {
+    use hk_syscall::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+    const STEP: u64 = 2 << 20;
+    const ROUNDS: u64 = 8;
+    let fd = sys_open(c"/proc/self/fail-nth", O_RDWR, 0);
+    if fd < 0 {
+        return 2;
+    }
+    let fd = fd as i32;
+    let mut vm = hk_syscall::Space::new();
+    let (prot, flags) = (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    let base = vm.mmap(0, ROUNDS * STEP, prot, flags, -1, 0);
+    if base < 0 {
+        return 3;
+    }
+    let mut hit = 0;
+    for i in 0..ROUNDS {
+        let at = base as u64 + i * STEP;
+        set(fd, 1 + i as u32);
+        vm.put::<u8>(at, 0x40 + i as u8);
+        hit += u64::from(get(fd) == 0);
+        set(fd, 0);
+        if vm.get::<u8>(at) != 0x40 + i as u8 {
+            return 4;
+        }
+    }
+    if hit == 0 { 5 } else { 0 }
+}
+
+fn fault_retry() {
+    let mut t = crate::harness::T::new(b"FAULT_INJECT_FAULT");
+    let pages = Reach::new(true);
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_exit(fault_retry_child());
+    }
+    let mut st = 0i32;
+    t.eq(b"wait", sys_wait4(pid, Some(&mut st), 0, None), pid);
+    t.eq(b"child status (9: killed)", i64::from(st), 0);
+    drop(pages);
     t.done();
 }
 
