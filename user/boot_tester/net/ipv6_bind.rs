@@ -12,6 +12,8 @@
 //! - IPV6_FLAG_SHARED: an option set at one level reads back at the
 //!   other; IPV6_HDRINCL is a raw socket's alone, on by default for
 //!   IPPROTO_RAW
+//! - IPV6_BIND_MCAST: a stream socket refuses a multicast address with
+//!   EINVAL, but takes a v4-mapped one as an AF_INET socket does
 
 use core::ffi::CStr;
 use hk_syscall::{
@@ -23,7 +25,7 @@ use crate::harness::T;
 use crate::net::ipv6::sin6;
 use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
-use crate::net::sk::{EADDRNOTAVAIL, ENOPROTOOPT, close, getint, setint};
+use crate::net::sk::{EADDRNOTAVAIL, EINVAL, ENOPROTOOPT, close, getint, setint};
 use crate::proc::sysctl::{reads, write_file};
 
 /// In the documentation prefix (RFC 3849): nobody's
@@ -63,6 +65,7 @@ pub fn run_tests() {
     in_netns(b"IPV6_NONLOCAL_BIND", nonlocal);
     in_netns(b"IPV6_NONLOCAL_SYSCTL", sysctl);
     in_netns(b"IPV6_FLAG_SHARED", shared);
+    in_netns(b"IPV6_BIND_MCAST", mcast);
 }
 
 fn open(k: Kind) -> i32 {
@@ -235,6 +238,25 @@ fn shared(name: &'static [u8]) -> bool {
         1,
     );
     close(s);
+    write_file(PING_RANGE, b"1 0");
+    !t.failed()
+}
+
+fn mcast(name: &'static [u8]) -> bool {
+    /// ff02::1
+    const ALL_NODES: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    /// ::ffff:224.0.0.1
+    const MAPPED_MCAST: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 224, 0, 0, 1];
+    let mut t = T::new(name);
+    if !setup(&mut t) {
+        return false;
+    }
+    let (_, r) = bind_with(Kind::Tcp, None, ALL_NODES);
+    t.eq(b"tcp multicast", r, EINVAL);
+    let (_, r) = bind_with(Kind::Tcp, None, MAPPED_MCAST);
+    t.eq(b"tcp mapped multicast", r, 0);
+    let (_, r) = bind_with(Kind::Udp, None, MAPPED_MCAST);
+    t.eq(b"udp mapped multicast", r, 0);
     write_file(PING_RANGE, b"1 0");
     !t.failed()
 }

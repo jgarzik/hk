@@ -878,8 +878,9 @@ impl TcpSock {
     /// `scope_id`, and `::ffff:a.b.c.d` when `!v6only`.
     fn bind6(&self, a: &[u8]) -> Result<(), KernelError> {
         let sa = af_inet6::parse_sin6(a)?;
+        // Linux __inet6_bind: no stream socket on a multicast address
         if sa.addr.is_multicast() {
-            return Err(KernelError::AddressNotAvailable);
+            return Err(KernelError::InvalidArgument);
         }
         if sa.port != 0
             && sa.port < af_inet::PROT_SOCK
@@ -892,13 +893,14 @@ impl TcpSock {
             if i6.v6only() {
                 return Err(KernelError::InvalidArgument);
             }
-            if !v4.is_unspecified() {
+            // The AF_INET rule (Linux inet_addr_valid_or_nonlocal): a
+            // multicast or broadcast address binds too
+            if !v4.is_unspecified() && !self.inet.nonlocal_bind() {
                 let ty = self.sk.net.fib.addr_type(v4);
-                if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
-                    return Err(KernelError::AddressNotAvailable);
-                }
-                // The AF_INET rule (Linux inet_addr_valid_or_nonlocal)
-                if ty != RouteType::Local && !self.inet.nonlocal_bind() {
+                if !matches!(
+                    ty,
+                    RouteType::Local | RouteType::Multicast | RouteType::Broadcast
+                ) {
                     return Err(KernelError::AddressNotAvailable);
                 }
             }
