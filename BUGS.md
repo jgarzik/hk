@@ -1554,13 +1554,6 @@ layout (file splits and moves), C6 redesign.
   a cgroup file is a seq_file of any length (cgroup_seqfile_show).
   Apply the cut to sysfs attributes alone; test with a cgroup whose
   `cgroup.procs` passes a page.
-- **proc: a number write longer than its buffer is refused** (C1).
-  `copy_text_write` (`fs/filesystems/proc/pid.rs`) fails EINVAL for a
-  write of no bytes or of more than its limit, before `write_fail_nth`,
-  `write_loginuid` and `write_oom_score_adj` parse. Linux
-  kstrtouint_from_user and oom_score_adj_write copy at most the
-  buffer's size less one and parse that, so a long write is judged by
-  its first bytes. Copy as kstrto*_from_user does.
 - **keys: a new key gives its owner every right** (C1).
   `KEY_DEFAULT_PERM` and `KEYRING_DEFAULT_PERM` (`keys/key.rs`) hold
   KEY_USR_ALL, for the keys `sys_add_key` makes and for the thread,

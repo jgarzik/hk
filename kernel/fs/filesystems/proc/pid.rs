@@ -1842,18 +1842,28 @@ fn copy_text_write(from: &mut IovSource<'_>, max_len: usize) -> Result<Vec<u8>, 
     Ok(kbuf)
 }
 
+fn copy_num_write<const N: usize>(
+    from: &mut IovSource<'_>,
+) -> Result<([u8; N], usize, usize), KernelError> {
+    let total = from.len();
+    let n = total.min(N);
+    let mut buf = [0u8; N];
+    from.copy_from_full(&mut buf[..n])?;
+    Ok((buf, n, total))
+}
+
 fn read_fail_nth(t: &TaskRef) -> Vec<u8> {
     let n = t.fail_nth.load(Ordering::Relaxed);
     alloc::format!("{n}\n").into_bytes()
 }
 
 fn write_fail_nth(t: &TaskRef, from: &mut IovSource<'_>, _pos: u64) -> Result<usize, KernelError> {
-    let kbuf = copy_text_write(from, 32)?;
-    let len = kbuf.len();
-    // Linux proc_fail_nth_write: kstrtouint_from_user, base 0
-    let n = kstrtouint(until_nul(&kbuf), 0)?;
-    t.fail_nth.store(n, Ordering::Relaxed);
-    Ok(len)
+    // Linux proc_fail_nth_write: kstrtouint_from_user, base 0 (copies
+    // at most 34 bytes, parses up to NUL, returns original count)
+    let (buf, n, total) = copy_num_write::<34>(from)?;
+    let val = kstrtouint(until_nul(&buf[..n]), 0)?;
+    t.fail_nth.store(val, Ordering::Relaxed);
+    Ok(total)
 }
 
 fn read_loginuid(t: &TaskRef) -> Vec<u8> {
@@ -1869,16 +1879,15 @@ fn write_loginuid(t: &TaskRef, from: &mut IovSource<'_>, pos: u64) -> Result<usi
     if pos != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let kbuf = copy_text_write(from, 32)?;
-    let len = kbuf.len();
     // Linux proc_loginuid_write: kstrtou32_from_user, base 10
-    let uid = kstrtouint(until_nul(&kbuf), 10)?;
+    let (buf, n, total) = copy_num_write::<34>(from)?;
+    let uid = kstrtouint(until_nul(&buf[..n]), 10)?;
     let cur = t.loginuid.load(Ordering::Relaxed);
     if cur != u32::MAX && !crate::task::capable(crate::task::CAP_AUDIT_CONTROL) {
         return Err(KernelError::NotPermitted);
     }
     t.loginuid.store(uid, Ordering::Relaxed);
-    Ok(len)
+    Ok(total)
 }
 
 fn read_oom_score_adj(t: &TaskRef) -> Vec<u8> {
@@ -1891,16 +1900,15 @@ fn write_oom_score_adj(
     from: &mut IovSource<'_>,
     _pos: u64,
 ) -> Result<usize, KernelError> {
-    let kbuf = copy_text_write(from, 32)?;
-    let len = kbuf.len();
-    // Linux oom_score_adj_write: kstrtoint, base 0, of the stripped
-    // text; a value out of the adjustment's range is EINVAL
-    let val = kstrtoint(strim(until_nul(&kbuf)), 0)?;
+    // Linux oom_score_adj_write (PROC_NUMBUF = 13): caps count to 12,
+    // parses kstrtoint(strstrip(buffer), 0), returns capped count
+    let (buf, n, _) = copy_num_write::<12>(from)?;
+    let val = kstrtoint(strim(until_nul(&buf[..n])), 0)?;
     let val = i16::try_from(val).map_err(|_| KernelError::InvalidArgument)?;
     let sig = crate::signal::get_task_signal_struct(t).ok_or(KernelError::NoProcess)?;
     let priv_ok = crate::task::capable(crate::task::CAP_SYS_RESOURCE);
     sig.set_oom_score_adj(val, priv_ok)?;
-    Ok(len)
+    Ok(n)
 }
 
 fn read_comm(t: &TaskRef) -> Vec<u8> {
