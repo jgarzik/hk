@@ -23,6 +23,9 @@
 //!   for the request, its work or its wait entry is EAGAIN (Linux
 //!   aio_get_req), at several failure points; the context goes on
 //!   working and io_destroy does not wait for a request never made
+//! - FAULT_INJECT_MUNMAP_SPLIT: munmap of the middle of a mapping
+//!   without memory for the VMAs of its two splits is ENOMEM (Linux
+//!   __split_vma) and unmaps nothing
 //! - FAULT_INJECT_CGROUP_MKDIR: after each failed mkdir of a cgroup the
 //!   name is still free (nothing half made)
 //! - FAULT_INJECT_KNOBS: the debugfs knobs (failslab/ignore-gfp-wait,
@@ -55,7 +58,7 @@ pub fn run_tests() {
     }
     let fd = fd as i32;
     let reach = Reach::new(false);
-    let calls: [Case; 13] = [
+    let calls: [Case; 14] = [
         (b"SOCKETPAIR", socketpair, close_pair),
         (b"SOCKET_INET", || sys_socket(2, 1, 0), close_one),
         (b"PIPE2", pipe2, close_pair),
@@ -69,6 +72,10 @@ pub fn run_tests() {
         (b"PROC_READDIR", || getdents(c"/proc"), |_| {}),
         (b"TASK_READDIR", || getdents(c"/proc/self/task"), |_| {}),
         (b"IO_SETUP", io_setup, io_destroy),
+        (b"MMAP", mmap, |a| {
+            // SAFETY: the mapping `mmap` just made, which nothing uses
+            unsafe { hk_syscall::sys_munmap(a as u64, 3 * PAGE) };
+        }),
     ];
     for (name, call, undo) in calls {
         run(fd, name, call, undo);
@@ -78,6 +85,7 @@ pub fn run_tests() {
     cgroup_procs(fd);
     epoll_add(fd);
     aio_poll(fd);
+    munmap_split(fd);
     cgroup_mkdir(fd);
     set(fd, 0);
     drop(reach);
@@ -392,6 +400,57 @@ fn creat() -> i64 {
     let fd = sys_open(p, O_CREAT | O_RDWR, 0o600);
     sys_unlink(p);
     fd
+}
+
+const PAGE: u64 = 4096;
+
+/// Three pages of private anonymous memory: the address, or the error
+fn mmap() -> i64 {
+    use hk_syscall::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+    let (prot, flags) = (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    hk_syscall::sys_mmap(0, 3 * PAGE, prot, flags, -1, 0)
+}
+
+/// munmap of the middle page of three, with the 1st, 2nd, ... allocation
+/// failing: ENOMEM leaves all three mapped (mincore sees them), at
+/// least once for each of the two VMAs the splits make
+fn munmap_split(fd: i32) {
+    use hk_syscall::{MAP_ANONYMOUS, MAP_FIXED_NOREPLACE, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+    const ENOMEM: i64 = -12;
+    let mut t = crate::harness::T::new(b"FAULT_INJECT_MUNMAP_SPLIT");
+    let base = mmap();
+    if !t.ok(b"mmap", base > 0, base) {
+        return t.done();
+    }
+    let base = base as u64;
+    let mut vec = [0u8; 3];
+    let (mut enomem, mut done) = (0, false);
+    for nth in 1..=MAX_NTH {
+        set(fd, nth);
+        // SAFETY: the middle page of this test's mapping, used by nothing
+        let r = unsafe { hk_syscall::sys_munmap(base + PAGE, PAGE) };
+        let left = get(fd);
+        set(fd, 0);
+        if r == 0 {
+            // The hole back, for the next round
+            let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+            let m = hk_syscall::sys_mmap(base + PAGE, PAGE, PROT_READ | PROT_WRITE, flags, -1, 0);
+            t.eq(b"hole mapped again", m, (base + PAGE) as i64);
+        } else {
+            enomem += i64::from(t.eq(b"munmap", r, ENOMEM));
+            let m = hk_syscall::sys_mincore(base, 3 * PAGE, &mut vec);
+            t.eq(b"still mapped", m, 0);
+        }
+        if left != 0 {
+            done = true;
+            break;
+        }
+    }
+    t.ok(b"got through", done, 0);
+    t.ok(b"ENOMEM failure points", enomem >= 2, enomem);
+    // SAFETY: this test's mapping, used by nothing
+    unsafe { hk_syscall::sys_munmap(base, 3 * PAGE) };
+    t.done();
 }
 
 /// io_setup of a small context: its id (a user address), or the error

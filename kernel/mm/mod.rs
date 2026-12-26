@@ -15,7 +15,7 @@ pub mod vma;
 
 extern crate alloc as alloc_crate;
 
-use crate::util::kalloc::{arc_nofail, try_arc_cyclic};
+use crate::util::kalloc::{try_arc, try_arc_cyclic};
 use alloc_crate::collections::{BTreeMap, btree_map};
 use alloc_crate::sync::{Arc, Weak};
 use alloc_crate::vec::Vec;
@@ -339,17 +339,27 @@ impl VmaMap {
     // ------------------------------------------------------------------
 
     /// Add the chain entries of `v`: its `anon_vma` hierarchy, and its file's
-    /// `i_mmap` (Linux `vma_link -> vma_link_file`).
-    fn link(&self, v: &Arc<Vma>) {
+    /// `i_mmap` (Linux `vma_link -> vma_link_file`). ENOMEM with
+    /// `v` in no chain.
+    fn link(&self, v: &Arc<Vma>) -> KernelResult<()> {
         if let Some(av) = v.anon_vma() {
-            av.link(v, &self.owner, self.pgd);
+            av.link(v, &self.owner, self.pgd)?;
         }
         if let Some(i) = v.inode() {
             if v.shared_maywrite() {
                 i.i_mapping().allow_writable();
             }
-            i.i_mapping().i_mmap.link_file(v, &self.owner, self.pgd);
+            if let Err(e) = i.i_mapping().i_mmap.link_file(v, &self.owner, self.pgd) {
+                if v.shared_maywrite() {
+                    i.i_mapping().unmap_writable();
+                }
+                if let Some(av) = v.anon_vma() {
+                    av.unlink(v);
+                }
+                return Err(e);
+            }
         }
+        Ok(())
     }
 
     /// Drop the chain entries of `v` before `v` is dropped or its page tables
@@ -619,10 +629,12 @@ impl VmaMap {
         if self.map_count() >= max_map_count() {
             return Err(KernelError::OutOfMemory);
         }
-        self.split_vma(start, at).ok_or(KernelError::OutOfMemory)
+        self.split_vma(start, at)
     }
 
-    /// [`Self::split_at`] refused at `vm.max_map_count` (`O(log n)`).
+    /// Split the VMA containing `addr` there, if it starts below it
+    /// (`O(log n)`): ENOMEM at `vm.max_map_count` or without memory,
+    /// the address space as it was
     pub fn split_at_checked(&mut self, addr: u64) -> Result<(), KernelError> {
         match self.find_vma(addr) {
             Some(v) if v.start() < addr => {
@@ -635,8 +647,20 @@ impl VmaMap {
 
     /// Insert a VMA, maintaining disjoint sorted order by start address (`O(log n)`).
     ///
-    /// Returns the start address of the inserted VMA, for use with [`Self::merge_adjacent`].
-    pub fn insert_vma(&mut self, vma: Vma) -> u64 {
+    /// Returns the start address of the inserted VMA, for use with
+    /// [`Self::merge_adjacent`]; ENOMEM with the address space as it was.
+    pub fn insert_vma(&mut self, vma: Vma) -> KernelResult<u64> {
+        let v = self.insert_prepare(vma)?;
+        Ok(self.insert_commit(v))
+    }
+
+    /// The part of [`Self::insert_vma`] that can fail (Linux
+    /// vm_area_alloc and the chain allocations of vma_link): `vma`
+    /// allocated and on its reverse-map chains, not yet in the map. A
+    /// caller with a step between the two that cannot be undone takes
+    /// it after this; the result goes to [`Self::insert_commit`], or to
+    /// [`Self::insert_abort`].
+    pub fn insert_prepare(&self, vma: Vma) -> KernelResult<Arc<Vma>> {
         let (start, end) = vma.range();
         assert!(start < end, "insert_vma: empty VMA");
         // VMAs never overlap: two would own the same pages and free
@@ -656,11 +680,21 @@ impl VmaMap {
                 .is_none_or(|(&next_start, _)| end <= next_start),
             "insert_vma: overlaps the VMA above"
         );
-        // VMA allocation failure is not plumbed to the ~20 callers
-        let vma = arc_nofail(vma);
-        self.link(&vma);
+        let vma = try_arc(vma)?;
+        self.link(&vma)?;
+        Ok(vma)
+    }
+
+    /// Put the VMA [`Self::insert_prepare`] made in the map; its start
+    pub fn insert_commit(&mut self, vma: Arc<Vma>) -> u64 {
+        let start = vma.start();
         self.vmas.insert(start, vma);
         start
+    }
+
+    /// Give up the VMA [`Self::insert_prepare`] made: off its chains
+    pub fn insert_abort(&self, vma: &Arc<Vma>) {
+        self.unlink(vma);
     }
 
     /// Remove the VMA parts inside `[start, end)` (Linux
@@ -670,27 +704,32 @@ impl VmaMap {
     /// Touches only VMAs intersecting `[start, end)` in `O(log n + k)`.
     /// Returns the removed VMAs, each within the range, for the caller to
     /// release their pages and accounting and drop them outside `mmap_lock`.
-    pub fn remove_range(&mut self, start: u64, end: u64) -> Vec<Arc<Vma>> {
+    ///
+    /// ENOMEM (a split, or the list returned) with nothing removed: at
+    /// most an edge is split, which maps what it mapped (Linux
+    /// do_vmi_align_munmap fails before it detaches a VMA).
+    pub fn remove_range(&mut self, start: u64, end: u64) -> KernelResult<Vec<Arc<Vma>>> {
+        let mut removed = Vec::new();
         if start >= end {
-            return Vec::new();
+            return Ok(removed);
         }
         for at in [start, end] {
             if let Some(v) = self.find_vma(at) {
                 let (vs, ve) = v.range();
                 if vs < at && at < ve {
-                    self.split_vma(vs, at);
+                    self.split_vma(vs, at)?;
                 }
             }
         }
-        let keys: Vec<u64> = self.vmas.range(start..end).map(|(&k, _)| k).collect();
-        let mut removed = Vec::with_capacity(keys.len());
-        for k in keys {
+        let n = self.vmas.range(start..end).count();
+        crate::util::kmem::try_reserve(&mut removed, n)?;
+        while let Some((&k, _)) = self.vmas.range(start..end).next() {
             if let Some(v) = self.vmas.remove(&k) {
                 self.unlink(&v);
                 removed.push(v);
             }
         }
-        removed
+        Ok(removed)
     }
 
     /// Find a free virtual address range of the given size.
@@ -910,16 +949,6 @@ impl VmaMap {
     // Splitting, expanding, removing, and merging (address-keyed, O(log n))
     // ========================================================================
 
-    /// Split the VMA containing `addr` there, if it starts below it (`O(log n)`).
-    pub fn split_at(&mut self, addr: u64) {
-        if let Some(v) = self.find_vma(addr) {
-            let start = v.start();
-            if start < addr {
-                self.split_vma(start, addr);
-            }
-        }
-    }
-
     /// Try to expand the end address of the VMA starting at `start` in-place (`O(log n)`).
     ///
     /// Returns `true` if expansion succeeded (no collision with next VMA),
@@ -972,15 +1001,21 @@ impl VmaMap {
     /// chains before the original is truncated so concurrent walkers never miss
     /// `[split_addr, end)`.
     ///
-    /// Returns `Some(split_addr)` (the key of the new upper VMA) on success.
-    pub fn split_vma(&mut self, start: u64, split_addr: u64) -> Option<u64> {
-        let vma = self.vmas.get(&start)?;
-        let new_vma = arc_nofail(vma.clone_for_split(split_addr)?);
+    /// Returns `split_addr` (the key of the new upper VMA). ENOMEM
+    /// (Linux __split_vma: vm_area_dup, anon_vma_clone) with the VMA
+    /// whole, also when no VMA starts at `start` or `split_addr` is
+    /// not inside it.
+    pub fn split_vma(&mut self, start: u64, split_addr: u64) -> KernelResult<u64> {
+        let vma = self.vmas.get(&start).ok_or(KernelError::OutOfMemory)?;
+        let upper = vma
+            .clone_for_split(split_addr)
+            .ok_or(KernelError::OutOfMemory)?;
+        let new_vma = try_arc(upper)?;
         // Link upper half before shrinking lower half so rmap coverage never has a gap.
-        self.link(&new_vma);
+        self.link(&new_vma)?;
         vma.set_end_locked(split_addr);
         self.vmas.insert(split_addr, new_vma);
-        Some(split_addr)
+        Ok(split_addr)
     }
 
     /// Try to merge the VMA starting at `start` with the next VMA (`O(log n)`).
@@ -1437,8 +1472,11 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
             map.total_vm -= vma.size() / PAGE_SIZE;
             continue;
         }
-        let v = match vma.clone_for_fork() {
-            Ok(v) => arc_nofail(v),
+        // In the chain before its pages are copied (Linux
+        // anon_vma_fork before copy_page_range)
+        let made = vma.clone_for_fork().and_then(try_arc);
+        let v = match made.and_then(|v| map.link(&v).map(|()| v)) {
+            Ok(v) => v,
             Err(e) => {
                 // Not linked: the child is torn down below
                 res = Err(e);
@@ -1446,9 +1484,6 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
             }
         };
         let (v_start, v_end) = v.range();
-        // In the chain before its pages are copied (Linux
-        // anon_vma_fork before copy_page_range)
-        map.link(&v);
         if vma_needs_copy(&v) {
             let dst = pgtable::PgTables::new(&child, &map);
             let src = pgtable::PgTables::new(parent, &guard);
@@ -1497,7 +1532,8 @@ mod tests {
     fn map(ranges: &[(u64, u64)]) -> VmaMap {
         let mut m = VmaMap::new(0x7000_0000);
         for &(a, b) in ranges {
-            m.insert_vma(Vma::new(a, b, Prot::READ, VmFlags::ANONYMOUS));
+            m.insert_vma(Vma::new(a, b, Prot::READ, VmFlags::ANONYMOUS))
+                .unwrap();
         }
         m
     }
@@ -1539,14 +1575,14 @@ mod tests {
     #[test]
     fn split_then_merge_back() {
         let mut m = map(&[(0x10000, 0x20000)]);
-        m.split_at(0x14000);
+        m.split_at_checked(0x14000).unwrap();
         assert_eq!(spans(&m), [(0x10000, 0x14000), (0x14000, 0x20000)]);
         assert!(m.find_vma_exact(0x14000).is_some());
         m.merge_adjacent(0x14000);
         assert_eq!(spans(&m), [(0x10000, 0x20000)]);
         // Different protections do not merge
         let mut m = map(&[(0x10000, 0x20000)]);
-        m.split_at(0x14000);
+        m.split_at_checked(0x14000).unwrap();
         assert!(m.set_prot(0x14000, Prot::READ | Prot::WRITE));
         m.merge_adjacent(0x14000);
         assert_eq!(m.iter().count(), 2);
@@ -1555,7 +1591,7 @@ mod tests {
     #[test]
     fn remove_range_splits_edges() {
         let mut m = map(&[(0x10000, 0x20000), (0x30000, 0x40000)]);
-        let gone = m.remove_range(0x18000, 0x34000);
+        let gone = m.remove_range(0x18000, 0x34000).unwrap();
         let gone: Vec<_> = gone.iter().map(|v| v.range()).collect();
         assert_eq!(gone, [(0x18000, 0x20000), (0x30000, 0x34000)]);
         assert_eq!(spans(&m), [(0x10000, 0x18000), (0x34000, 0x40000)]);
@@ -1564,7 +1600,7 @@ mod tests {
     #[test]
     fn remove_range_inside_one_vma() {
         let mut m = map(&[(0x10000, 0x20000)]);
-        let gone = m.remove_range(0x11000, 0x12000);
+        let gone = m.remove_range(0x11000, 0x12000).unwrap();
         assert_eq!(gone.len(), 1);
         assert_eq!(spans(&m), [(0x10000, 0x11000), (0x12000, 0x20000)]);
     }
@@ -1592,7 +1628,8 @@ mod tests {
         let av = vma::anon_vma::AnonVma::new().unwrap();
         let rw = Prot::READ | Prot::WRITE;
         let flags = VmFlags::ANONYMOUS;
-        m.insert_vma(Vma::new_anon(0x10000, 0x20000, rw, flags, av.clone()));
+        m.insert_vma(Vma::new_anon(0x10000, 0x20000, rw, flags, av.clone()))
+            .unwrap();
         assert_eq!(chain(&av), [(0x10000, 0x20000, 0x10, false, false)]);
         let hi = m.split_vma(0x10000, 0x18000).unwrap();
         assert_eq!(hi, 0x18000);
@@ -1607,7 +1644,7 @@ mod tests {
         assert!(m.set_flags(hi, flags));
         m.merge_adjacent(0x10000);
         assert_eq!(chain(&av), [(0x10000, 0x20000, 0x10, false, false)]);
-        let gone = m.remove_range(0x12000, 0x13000);
+        let gone = m.remove_range(0x12000, 0x13000).unwrap();
         assert_eq!(gone.len(), 1);
         assert_eq!(
             chain(&av),
@@ -1634,7 +1671,8 @@ mod tests {
             Prot::READ | Prot::WRITE,
             VmFlags::ANONYMOUS,
             av.clone(),
-        ));
+        ))
+        .unwrap();
         assert_eq!(chain(&av), [(0x20000, 0x30000, 0x20, false, false)]);
 
         // Turn PROT_EXEC on: Avc observes exec == true immediately.
@@ -1659,7 +1697,8 @@ mod tests {
             Prot::READ | Prot::WRITE,
             VmFlags::ANONYMOUS,
             av.clone(),
-        ));
+        ))
+        .unwrap();
         assert_eq!(chain(&av), [(0x40000, 0x50000, 0x40, false, false)]);
 
         assert!(m.set_flags(0x40000, VmFlags::ANONYMOUS | VmFlags::LOCKED));
@@ -1682,12 +1721,13 @@ mod tests {
             Prot::READ | Prot::WRITE,
             VmFlags::ANONYMOUS,
             av.clone(),
-        ));
+        ))
+        .unwrap();
         // Grab a Weak<Vma> directly from the Avc before unmapping.
         let stale_avc = av.read()[0].clone();
         assert!(stale_avc.vma.upgrade().is_some());
 
-        let removed = m.remove_range(0x10000, 0x20000);
+        let removed = m.remove_range(0x10000, 0x20000).unwrap();
         assert_eq!(removed.len(), 1);
         assert!(av.is_empty());
         assert_eq!(Arc::strong_count(&removed[0]), 1);
@@ -1714,7 +1754,8 @@ mod tests {
                 start + 0x1000,
                 Prot::READ,
                 VmFlags::ANONYMOUS,
-            ));
+            ))
+            .unwrap();
         }
         assert_eq!(m.map_count(), COUNT as usize);
 
@@ -1768,7 +1809,7 @@ mod tests {
         assert_eq!(c.seek(mid + 0x1500).unwrap().start(), mid + 0x2000);
 
         // remove_range removes only intersecting middle band
-        let removed = m.remove_range(mid, mid + 10 * 0x2000);
+        let removed = m.remove_range(mid, mid + 10 * 0x2000).unwrap();
         assert_eq!(removed.len(), 10);
         assert_eq!(m.map_count(), (COUNT - 10) as usize);
         assert!(!m.overlaps(mid, mid + 10 * 0x2000));
@@ -1781,7 +1822,8 @@ mod tests {
             band_end,
             Prot::READ | Prot::WRITE,
             VmFlags::ANONYMOUS,
-        ));
+        ))
+        .unwrap();
         let hi1 = m.split_vma(band_start, band_start + 0x2000).unwrap();
         let hi2 = m.split_vma(hi1, band_start + 0x4000).unwrap();
         assert_eq!(m.find_vma_exact(band_start).unwrap().end(), hi1);
@@ -1805,7 +1847,8 @@ mod tests {
             Prot::READ | Prot::WRITE,
             VmFlags::ANONYMOUS | VmFlags::GROWSDOWN,
             av.clone(),
-        ));
+        ))
+        .unwrap();
         let grow_target = stack_start - 0x2000;
         assert_eq!(m.find_expandable_vma(grow_target), Some(stack_start));
         m.expand_downwards(stack_start, grow_target).unwrap();
@@ -1829,7 +1872,90 @@ mod tests {
     #[test]
     fn remove_range_of_a_hole_is_empty() {
         let mut m = map(&[(0x10000, 0x20000)]);
-        assert!(m.remove_range(0x20000, 0x30000).is_empty());
+        assert!(m.remove_range(0x20000, 0x30000).unwrap().is_empty());
         assert_eq!(spans(&m), [(0x10000, 0x20000)]);
+    }
+
+    /// Each allocation of `op` failing in turn (fail-nth): `op` reports
+    /// ENOMEM and `same` holds after it, until it gets through. Returns
+    /// the failure points run.
+    fn each_enomem(
+        m: &mut VmaMap,
+        op: impl Fn(&mut VmaMap) -> KernelResult<()>,
+        same: impl Fn(&VmaMap) -> bool,
+    ) -> u32 {
+        use crate::mm::alloc::fault_inject::{fail_nth, set_fail_nth};
+        for nth in 1.. {
+            set_fail_nth(nth);
+            let r = op(m);
+            let left = fail_nth();
+            set_fail_nth(0);
+            if left != 0 {
+                r.expect("no allocation failed");
+                return nth - 1;
+            }
+            assert_eq!(r, Err(KernelError::OutOfMemory), "failure point {nth}");
+            assert!(same(m), "changed at failure point {nth}");
+        }
+        unreachable!()
+    }
+
+    /// An anonymous VMA on the reverse map `av`, as mmap makes it
+    fn anon(a: u64, b: u64, av: &Arc<vma::anon_vma::AnonVma>) -> Vma {
+        Vma::new_anon(a, b, Prot::READ, VmFlags::ANONYMOUS, av.clone())
+    }
+
+    #[test]
+    fn insert_without_memory_changes_nothing() {
+        let av = vma::anon_vma::AnonVma::new().unwrap();
+        let mut m = map(&[(0x10000, 0x14000)]);
+        let points = each_enomem(
+            &mut m,
+            |m| m.insert_vma(anon(0x20000, 0x24000, &av)).map(|_| ()),
+            |m| spans(m) == [(0x10000, 0x14000)] && av.is_empty(),
+        );
+        // The VMA, and its place on the chain
+        assert!(points >= 2, "{points} failure points");
+        assert_eq!(spans(&m), [(0x10000, 0x14000), (0x20000, 0x24000)]);
+        assert_eq!(av.len(), 1);
+    }
+
+    #[test]
+    fn split_without_memory_leaves_the_vma_whole() {
+        let av = vma::anon_vma::AnonVma::new().unwrap();
+        let mut m = VmaMap::new(0x7000_0000);
+        m.insert_vma(anon(0x10000, 0x18000, &av)).unwrap();
+        let points = each_enomem(
+            &mut m,
+            |m| m.split_at_checked(0x14000),
+            |m| spans(m) == [(0x10000, 0x18000)] && av.len() == 1,
+        );
+        assert!(points >= 2, "{points} failure points");
+        assert_eq!(spans(&m), [(0x10000, 0x14000), (0x14000, 0x18000)]);
+        assert_eq!(av.len(), 2);
+    }
+
+    #[test]
+    fn remove_range_without_memory_removes_nothing() {
+        let av = vma::anon_vma::AnonVma::new().unwrap();
+        let mut m = VmaMap::new(0x7000_0000);
+        m.insert_vma(anon(0x10000, 0x20000, &av)).unwrap();
+        // A hole in the middle: both edges split. A failure may leave
+        // an edge split, never a page unmapped.
+        let points = each_enomem(
+            &mut m,
+            |m| m.remove_range(0x14000, 0x18000).map(|_| ()),
+            |m| {
+                let s = spans(m);
+                let whole = s.windows(2).all(|w| w[0].1 == w[1].0);
+                whole && s[0].0 == 0x10000 && s[s.len() - 1].1 == 0x20000 && av.len() == s.len()
+            },
+        );
+        // A split that got through stays: the lower one's VMA and its
+        // chain place, then the upper one's VMA (the next round starts
+        // past the lower split)
+        assert!(points >= 3, "{points} failure points");
+        assert_eq!(spans(&m), [(0x10000, 0x14000), (0x18000, 0x20000)]);
+        assert_eq!(av.len(), 2);
     }
 }

@@ -415,8 +415,12 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         let att = ShmAttach::attach_live(shm_obj, shmflg & SHM_RDONLY != 0).ok_or(einval)?;
         if old != 0 {
             // SHM_REMAP: unmap what was there (dropped after unlocking)
-            replaced =
-                crate::mm::vma::syscall::munmap_locked(&mut mm_guard, &mm, aligned, aligned + size);
+            replaced = crate::mm::vma::syscall::munmap_locked(
+                &mut mm_guard,
+                &mm,
+                aligned,
+                aligned + size,
+            )?;
         }
         (aligned, att)
     };
@@ -427,7 +431,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     };
     // A mapping of the segment's file (Linux shm_mmap)
     let vma = Vma::new_file(addr, addr + size, prot, VmFlags::SHARED, file, 0).with_shm(attach);
-    mm_guard.insert_vma(vma);
+    mm_guard.insert_vma(vma)?;
     mm_guard.add_total_vm(size / PAGE_SIZE as u64);
     drop(mm_guard);
     drop(replaced);
@@ -461,7 +465,7 @@ pub fn sys_shmdt(shmaddr: u64) -> KernelResult<()> {
                 _ => break,
             }
         }
-        crate::mm::vma::syscall::munmap_locked(&mut map, &mm, shmaddr, end)
+        crate::mm::vma::syscall::munmap_locked(&mut map, &mm, shmaddr, end)?
     };
     // Dropped unlocked: the last detach may destroy the segment
     drop(gone);

@@ -568,7 +568,17 @@ impl Vma {
         self.core.lock().mempolicy = policy;
     }
 
-    /// Clone the upper half `[split_addr, end)` of this VMA for `VmaMap::split_vma`.
+    /// A copy of the ancestor list, or ENOMEM
+    fn dup_ancestors(&self) -> Result<Vec<Arc<AnonVma>>, KernelError> {
+        let mut v = Vec::new();
+        crate::util::kmem::try_reserve(&mut v, self.anon_vma_ancestors.len())?;
+        v.extend(self.anon_vma_ancestors.iter().cloned());
+        Ok(v)
+    }
+
+    /// Clone the upper half `[split_addr, end)` of this VMA for
+    /// `VmaMap::split_vma`: None if `split_addr` is not inside it, or
+    /// without memory for the copy
     pub(in crate::mm) fn clone_for_split(&self, split_addr: u64) -> Option<Self> {
         let mut core = self.core();
         if split_addr <= core.start || split_addr >= core.end {
@@ -584,26 +594,30 @@ impl Vma {
             core,
             self.file.clone(),
             self.anon_vma.clone(),
-            self.anon_vma_ancestors.clone(),
+            self.dup_ancestors().ok()?,
             self.shm.clone(),
             self.vm_ops.clone(),
         ))
     }
 
     /// Clone this VMA relocated to `[new_start, new_end)` for `mremap`,
-    /// preserving `pgoff` and `offset`.
-    pub(in crate::mm) fn clone_for_move(&self, new_start: u64, new_end: u64) -> Self {
+    /// preserving `pgoff` and `offset`; ENOMEM
+    pub(in crate::mm) fn clone_for_move(
+        &self,
+        new_start: u64,
+        new_end: u64,
+    ) -> Result<Self, KernelError> {
         let mut core = self.core();
         core.start = new_start;
         core.end = new_end;
-        Self::from_parts(
+        Ok(Self::from_parts(
             core,
             self.file.clone(),
             self.anon_vma.clone(),
-            self.anon_vma_ancestors.clone(),
+            self.dup_ancestors()?,
             self.shm.clone(),
             self.vm_ops.clone(),
-        )
+        ))
     }
 
     /// Clone this VMA for a `fork()` child: clears `LOCKED_MASK` and builds the

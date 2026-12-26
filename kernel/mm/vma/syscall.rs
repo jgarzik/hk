@@ -212,7 +212,13 @@ pub fn do_mmap(
     vma.set_vm_ops(prep.hold);
 
     let should_populate = mmap_apply_lock_flags(&mut mm_guard, &mut vma, length, flags)?;
-    let start = mm_guard.insert_vma(vma);
+    let locked = vma.is_locked();
+    let start = mm_guard.insert_vma(vma).inspect_err(|_| {
+        // Not mapped: what `mmap_apply_lock_flags` counted goes back
+        if locked {
+            mm_guard.sub_locked_vm(length / PAGE_SIZE);
+        }
+    })?;
     mm_guard.add_total_vm(length / PAGE_SIZE);
 
     if let Some(pages) = prep.driver_pages {
@@ -334,7 +340,7 @@ fn mmap_choose_addr(
                 if !mm_guard.may_expand(length, old) {
                     return Err(KernelError::OutOfMemory);
                 }
-                *replaced = munmap_locked(mm_guard, mm, addr, addr + length);
+                *replaced = munmap_locked(mm_guard, mm, addr, addr + length)?;
             }
             addr
         }
@@ -416,7 +422,7 @@ pub fn sys_munmap(addr: u64, length: u64) -> KernelResult<()> {
     if !mm_guard.may_unmap(addr, end) {
         return Err(KernelError::OutOfMemory);
     }
-    let removed = munmap_locked(&mut mm_guard, &mm, addr, end);
+    let removed = munmap_locked(&mut mm_guard, &mm, addr, end)?;
     drop(mm_guard);
     // The VMAs may hold the last reference to a mapped file
     drop(removed);
@@ -432,14 +438,15 @@ fn page_align(x: u64) -> u64 {
 /// (Linux do_vmi_munmap): VMAs straddling the edges are split, the
 /// pages inside are released (`memory::zap_range`), the VM counters and
 /// rmap chains updated. Returns the removed VMAs for the caller to drop
-/// once it has unlocked.
+/// once it has unlocked; ENOMEM (a VMA to split, the list) with
+/// everything still mapped.
 pub(crate) fn munmap_locked(
     mm: &mut crate::mm::VmaMap,
     owner: &crate::mm::Mm,
     start: u64,
     end: u64,
-) -> Vec<Arc<Vma>> {
-    let removed = mm.remove_range(start, end);
+) -> KernelResult<Vec<Arc<Vma>>> {
+    let removed = mm.remove_range(start, end)?;
     for vma in &removed {
         let pages = vma.size() / PAGE_SIZE;
         mm.sub_total_vm(pages);
@@ -459,7 +466,7 @@ pub(crate) fn munmap_locked(
     drop(tlb);
     #[cfg(feature = "mmcheck")]
     crate::mm::check::verify(owner, mm, "munmap");
-    removed
+    Ok(removed)
 }
 
 /// brk syscall (Linux mm/mmap.c brk): move the program break to `brk`.
@@ -489,7 +496,11 @@ pub fn sys_brk(brk: u64) -> KernelResult<u64> {
         if !map.overlaps(new, old) {
             return Ok(cur);
         }
-        let removed = munmap_locked(&mut map, &mm, new, old);
+        // Without memory to split the heap's VMA the break stays
+        // (Linux brk: do_vmi_align_munmap failing goes to out)
+        let Ok(removed) = munmap_locked(&mut map, &mm, new, old) else {
+            return Ok(cur);
+        };
         map.update_brk(brk);
         drop(map);
         drop(removed);
@@ -554,7 +565,7 @@ fn brk_grow(mm: &mut crate::mm::VmaMap, old: u64, new: u64) -> Result<(), Kernel
                 VmFlags::ANONYMOUS,
                 AnonVma::new()?,
             );
-            let start = mm.insert_vma(heap);
+            let start = mm.insert_vma(heap)?;
             mm.merge_adjacent(start);
         }
     }
@@ -1335,7 +1346,7 @@ pub fn sys_mremap(
         if !mm_guard.may_unmap(old_addr + p.new_len, old_addr + old_len) {
             return Err(KernelError::OutOfMemory);
         }
-        gone = munmap_locked(&mut mm_guard, &mm, old_addr + p.new_len, old_addr + old_len);
+        gone = munmap_locked(&mut mm_guard, &mm, old_addr + p.new_len, old_addr + old_len)?;
         old_len = p.new_len;
         if !moves {
             #[cfg(feature = "mmcheck")]
@@ -1492,7 +1503,7 @@ fn mremap_move_range(
         return Err(KernelError::OutOfMemory);
     }
     let target = if fixed {
-        gone.extend(munmap_locked(mm_guard, mm, new_addr, new_addr + new_len));
+        gone.extend(munmap_locked(mm_guard, mm, new_addr, new_addr + new_len)?);
         new_addr
     } else {
         mm_guard
@@ -1548,14 +1559,39 @@ fn move_vma_out(
     }
 }
 
+/// All of a move that can fail: the old range `from` split into a VMA
+/// of its own, its copy for `to` allocated and on its chains (Linux
+/// move_vma: copy_vma), and then the file's own say on the move (Linux
+/// vm_ops->mremap: AIO's ring takes its new address as the context id),
+/// which nothing that fails may follow. The copy, for `insert_commit`.
+fn move_vma_prep(
+    mm: &mut crate::mm::VmaMap,
+    owner: &crate::mm::Mm,
+    (old_addr, old_len): (u64, u64),
+    (new_addr, new_len): (u64, u64),
+) -> KernelResult<Arc<Vma>> {
+    mm.split_at_checked(old_addr)?;
+    mm.split_at_checked(old_addr + old_len)?;
+    let old = mm.find_vma_exact(old_addr).ok_or(KernelError::BadAddress)?;
+    let file = old.file().cloned();
+    let new_vma = mm.insert_prepare(old.clone_for_move(new_addr, new_addr + new_len)?)?;
+    if let Some(f) = file
+        && let Err(e) = f.f_op.mremap(&f, owner, new_addr, new_len)
+    {
+        mm.insert_abort(&new_vma);
+        return Err(e);
+    }
+    Ok(new_vma)
+}
+
 /// Move the old range `from` (address, length) to `to` (address, new
 /// length; Linux move_vma), mm lock held, the old range checked to lie
 /// in one VMA and the new one unmapped. What the move needs is
-/// allocated first (`mremap::move_prep`): ENOMEM leaves the old mapping
-/// as it was. Then, under the same mm lock hold, the old range is split
-/// into a VMA of its own, its copy inserted at the new address, the
-/// entries moved into it (each page once, with its reference), and the
-/// old VMA retired (kept empty with MREMAP_DONTUNMAP).
+/// allocated first (`mremap::move_prep`, `move_vma_prep`): ENOMEM, or
+/// the file's refusal, leaves the old mapping as it was. Then, under
+/// the same mm lock hold, the copy goes in at the new address, the
+/// entries are moved into it (each page once, with its reference), and
+/// the old VMA is retired (kept empty with MREMAP_DONTUNMAP).
 fn move_mapping(
     mm: &mut crate::mm::VmaMap,
     owner: &crate::mm::Mm,
@@ -1568,17 +1604,16 @@ fn move_mapping(
     let t = crate::mm::pgtable::PgTables::new(owner, mm);
     let mut alloc = |va| t.pte_alloc(owner, va).is_ok();
     super::mremap::move_prep(owner, t, old_addr, new_addr, old_len, &mut alloc)?;
-    // The file's own say on the move (Linux vm_ops->mremap: AIO's ring
-    // takes its new address as the context id), before anything moves
-    if let Some(f) = mm.find_vma(old_addr).and_then(|v| v.file().cloned()) {
-        f.f_op.mremap(&f, owner, new_addr, new_len)?;
-    }
-    mm.split_at(old_addr);
-    mm.split_at(old_addr + old_len);
-    let new_vma = mm
-        .find_vma_exact(old_addr)
-        .ok_or(KernelError::BadAddress)?
-        .clone_for_move(new_addr, new_addr + new_len);
+    let below = mm.find_vma(old_addr).map_or(old_addr, |v| v.start());
+    let new_vma = match move_vma_prep(mm, owner, from, to) {
+        Ok(v) => v,
+        Err(e) => {
+            // Whole again where the old range was split off
+            mm.merge_adjacent(old_addr);
+            mm.merge_adjacent(below);
+            return Err(e);
+        }
+    };
     // The signal return page moved (Linux special_mapping_mremap ->
     // vdso_mremap)
     if new_vma.flags().contains(VmFlags::SIGPAGE) {
@@ -1596,7 +1631,7 @@ fn move_mapping(
     // move_vma: copy_vma, move_page_tables under take_rmap_locks, then
     // the old range unmapped): a truncate or reclaim walking rmap always
     // finds the entries, at the old address or the new
-    mm.insert_vma(new_vma);
+    mm.insert_commit(new_vma);
     mm.add_total_vm(new_len / PAGE_SIZE);
     {
         let _rmap = inode.as_ref().map(|i| i.i_mapping().i_mmap.lock_write());

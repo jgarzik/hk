@@ -232,6 +232,14 @@ unsafe impl Send for AnonVma {}
 // mutation of `self.chain` holds `self.root.rwsem` (shared or exclusive).
 unsafe impl Sync for AnonVma {}
 
+/// Room for one more entry in `chain`, or ENOMEM: an allocation as far
+/// as fault injection goes (Linux allocates an anon_vma_chain for each),
+/// though the chain grows by doubling
+fn room(chain: &mut Vec<Avc>) -> Result<(), KernelError> {
+    crate::util::kmem::inject()?;
+    chain.try_reserve(1).map_err(|_| KernelError::OutOfMemory)
+}
+
 impl AnonVma {
     /// A new, empty root reverse map, or `ENOMEM`
     pub fn new() -> Result<Arc<Self>, KernelError> {
@@ -298,30 +306,46 @@ impl AnonVma {
 
     /// Link `vma` into this `AnonVma` (and all of `vma`'s ancestor `AnonVma`s
     /// when `self` is `vma`'s leaf `AnonVma`) under one write lock on their
-    /// shared `AnonVmaRoot` (Linux `anon_vma_chain_link`).
-    pub fn link(&self, vma: &Arc<Vma>, mm: &Weak<Mm>, pgd: u64) {
+    /// shared `AnonVmaRoot` (Linux `anon_vma_chain_link`). ENOMEM with
+    /// nothing linked (Linux anon_vma_clone, anon_vma_fork): room is
+    /// made in every chain before any entry goes in.
+    pub fn link(&self, vma: &Arc<Vma>, mm: &Weak<Mm>, pgd: u64) -> Result<(), KernelError> {
         let avc = Avc::new_anon(vma, mm, pgd);
         let is_leaf = vma
             .anon_vma()
             .is_some_and(|l| core::ptr::eq(Arc::as_ptr(l), self));
+        let ancestors: &[Arc<AnonVma>] = if is_leaf {
+            vma.anon_vma_ancestors()
+        } else {
+            &[]
+        };
         let _g = self.root.rwsem.write();
-        if is_leaf {
-            for av in vma.anon_vma_ancestors() {
-                assert!(Arc::ptr_eq(&av.root, &self.root));
-                // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
-                unsafe { av.chain_mut() }.push(avc.clone());
-            }
+        for av in ancestors {
+            assert!(Arc::ptr_eq(&av.root, &self.root));
+            // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
+            room(unsafe { av.chain_mut() })?;
+        }
+        // SAFETY: `_g` holds `self.root.rwsem` exclusively.
+        room(unsafe { self.chain_mut() })?;
+        for av in ancestors {
+            // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
+            unsafe { av.chain_mut() }.push(avc.clone());
         }
         // SAFETY: `_g` holds `self.root.rwsem` exclusively.
         unsafe { self.chain_mut() }.push(avc);
+        Ok(())
     }
 
-    /// Link `vma` into a file's `i_mmap` chain (page offset is `vma.offset() / PAGE_SIZE`).
-    pub fn link_file(&self, vma: &Arc<Vma>, mm: &Weak<Mm>, pgd: u64) {
+    /// Link `vma` into a file's `i_mmap` chain (page offset is
+    /// `vma.offset() / PAGE_SIZE`); ENOMEM
+    pub fn link_file(&self, vma: &Arc<Vma>, mm: &Weak<Mm>, pgd: u64) -> Result<(), KernelError> {
         let avc = Avc::new_file(vma, mm, pgd);
         let _g = self.root.rwsem.write();
         // SAFETY: `_g` holds `self.root.rwsem` exclusively.
-        unsafe { self.chain_mut() }.push(avc);
+        let chain = unsafe { self.chain_mut() };
+        room(chain)?;
+        chain.push(avc);
+        Ok(())
     }
 
     /// Unlink `vma` from this `AnonVma` or `i_mmap` chain (and all of `vma`'s
@@ -426,7 +450,7 @@ mod tests {
             VmFlags::ANONYMOUS,
             av.clone(),
         );
-        let moved = arc_nofail(orig.clone_for_move(0x50000, 0x52000));
+        let moved = arc_nofail(orig.clone_for_move(0x50000, 0x52000).unwrap());
         let c = Avc::new_anon(&moved, &Weak::new(), 1);
         assert_eq!(c.address(0x10), Some(0x50000));
         assert_eq!(c.address(0x11), Some(0x51000));
@@ -440,12 +464,12 @@ mod tests {
         let av = AnonVma::new().unwrap();
         let v1 = mk_vma(0x10000, 0x20000, &av);
         let v2 = mk_vma(0x10000, 0x20000, &av);
-        av.link(&v1, &Weak::new(), 1);
-        av.link(&v2, &Weak::new(), 2);
+        av.link(&v1, &Weak::new(), 1).unwrap();
+        av.link(&v2, &Weak::new(), 2).unwrap();
 
         // Live split: link upper half, shrink lower half — no relink needed
         let v1_hi = arc_nofail(v1.clone_for_split(0x18000).unwrap());
-        av.link(&v1_hi, &Weak::new(), 1);
+        av.link(&v1_hi, &Weak::new(), 1).unwrap();
         v1.set_end_locked(0x18000);
         assert_eq!(av.len(), 3);
         assert!(
@@ -466,15 +490,15 @@ mod tests {
     fn fork_hierarchy_isolates_child_pages_from_parent_and_siblings() {
         let parent_av = AnonVma::new().unwrap();
         let parent_vma = mk_vma(0x10000, 0x20000, &parent_av);
-        parent_av.link(&parent_vma, &Weak::new(), 1);
+        parent_av.link(&parent_vma, &Weak::new(), 1).unwrap();
 
         // Two forked children each get their own leaf AnonVma sharing parent's root
         let child1_vma = arc_nofail(parent_vma.clone_for_fork().unwrap());
         let child2_vma = arc_nofail(parent_vma.clone_for_fork().unwrap());
         let child1_av = child1_vma.anon_vma().unwrap().clone();
         let child2_av = child2_vma.anon_vma().unwrap().clone();
-        child1_av.link(&child1_vma, &Weak::new(), 2);
-        child2_av.link(&child2_vma, &Weak::new(), 3);
+        child1_av.link(&child1_vma, &Weak::new(), 2).unwrap();
+        child2_av.link(&child2_vma, &Weak::new(), 3).unwrap();
 
         // Parent's pages see parent + both children; each child's private pages see only itself
         assert_eq!(parent_av.len(), 3);
@@ -490,6 +514,29 @@ mod tests {
     }
 
     #[test]
+    fn link_without_memory_links_nowhere() {
+        use crate::mm::alloc::fault_inject::set_fail_nth;
+        let parent_av = AnonVma::new().unwrap();
+        let parent_vma = mk_vma(0x10000, 0x20000, &parent_av);
+        parent_av.link(&parent_vma, &Weak::new(), 1).unwrap();
+        let child_vma = arc_nofail(parent_vma.clone_for_fork().unwrap());
+        let child_av = child_vma.anon_vma().unwrap().clone();
+        // The parent's chain, then the child's own: either without room
+        // leaves the child's VMA in neither
+        for nth in 1..=2 {
+            set_fail_nth(nth);
+            let r = child_av.link(&child_vma, &Weak::new(), 2);
+            set_fail_nth(0);
+            assert_eq!(r, Err(KernelError::OutOfMemory), "failure point {nth}");
+            assert_eq!(parent_av.len(), 1);
+            assert!(child_av.is_empty());
+        }
+        child_av.link(&child_vma, &Weak::new(), 2).unwrap();
+        assert_eq!(parent_av.len(), 2);
+        assert_eq!(child_av.len(), 1);
+    }
+
+    #[test]
     fn live_prot_exec_and_mlock_visible_through_avc() {
         let mut map = crate::mm::VmaMap::new(0x7000_0000);
         let av = AnonVma::new().unwrap();
@@ -499,7 +546,8 @@ mod tests {
             Prot::READ | Prot::WRITE,
             VmFlags::ANONYMOUS,
             av.clone(),
-        ));
+        ))
+        .unwrap();
 
         // Initial snapshot: not exec, not locked
         let snap0 = av.read()[0].snapshot().unwrap();
@@ -524,7 +572,7 @@ mod tests {
         let av = AnonVma::new().unwrap();
         let vma = mk_vma(0x10000, 0x20000, &av);
         let weak_vma = Arc::downgrade(&vma);
-        av.link(&vma, &Weak::new(), 1);
+        av.link(&vma, &Weak::new(), 1).unwrap();
         assert_eq!(Arc::strong_count(&vma), 1);
 
         // Dropping the VMA drops strong count to 0 even if an Avc still holds Weak<Vma>

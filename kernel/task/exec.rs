@@ -1303,9 +1303,8 @@ fn exec_file(
 
     let loaded = load_exec_image(&file, pathname, &argv, &envp, unsafe_share)?;
 
-    // Point of no return (Linux begin_new_exec): failures below kill the
-    // process instead of returning to the old image.
-    let exec_event = begin_new_exec_state(in_exec, loaded.ident.secure)?;
+    // The new address space's VMAs, while a failure (ENOMEM) still
+    // returns to the old image: nothing of it is touched
     install_exec_vmas(
         &loaded.mm,
         exe_file,
@@ -1313,7 +1312,11 @@ fn exec_file(
         loaded.code,
         loaded.args,
         loaded.vmas,
-    );
+    )?;
+
+    // Point of no return (Linux begin_new_exec): failures below kill the
+    // process instead of returning to the old image.
+    let exec_event = begin_new_exec_state(in_exec, loaded.ident.secure)?;
 
     // exec_replace_image never returns: free everything owned here first.
     let LoadedExec {
@@ -1490,7 +1493,8 @@ fn begin_new_exec_state(
     Ok(exec_event)
 }
 
-/// Record the new executable's brk, exe file, code/arg layout, and VMAs on `mm`.
+/// Record the new executable's brk, exe file, code/arg layout, and VMAs
+/// on `mm`, the address space being built; ENOMEM
 fn install_exec_vmas(
     mm: &crate::mm::Mm,
     exe_file: DenyWrite,
@@ -1498,7 +1502,7 @@ fn install_exec_vmas(
     code: MmLayout,
     args: MmLayout,
     vmas: Vec<crate::mm::Vma>,
-) {
+) -> KernelResult<()> {
     let mut m = mm.mmap_write();
     m.set_brk(start_brk);
     m.set_exe(exe_file);
@@ -1513,9 +1517,11 @@ fn install_exec_vmas(
         if vma.flags().contains(crate::mm::VmFlags::SIGPAGE) {
             mm.set_sigpage(vma.start());
         }
-        m.add_total_vm(vma.size() / crate::mm::PAGE_SIZE);
-        m.insert_vma(vma);
+        let pages = vma.size() / crate::mm::PAGE_SIZE;
+        m.insert_vma(vma)?;
+        m.add_total_vm(pages);
     }
+    Ok(())
 }
 
 /// sys_execve - execute a program
