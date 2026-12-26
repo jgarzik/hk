@@ -296,13 +296,15 @@ impl Zone {
         self.span.get().expect("zone not initialized")
     }
 
-    /// The struct page of `pfn` (inside the span)
+    /// The struct page of `pfn`, which must be in the span and have one
+    /// (checked, as `pfn_to_page` checks: two compares and a bitmap
+    /// test keep this safe fn from reading outside the memory map)
     #[inline]
     pub fn page(&self, pfn: u64) -> &Page {
+        assert!(self.valid(pfn), "zone: no struct page for pfn {pfn:#x}");
         let at = self.span().map.wrapping_add(pfn as usize * 64);
-        // SAFETY: `init` mapped struct pages for the whole span's RAM
-        // sections; callers pass pfns of pages they own or buddies of
-        // them (same section)
+        // SAFETY: `init` mapped struct pages for the span's RAM
+        // sections, and `pfn` is in one (checked above)
         unsafe { &*(at as *const Page) }
     }
 

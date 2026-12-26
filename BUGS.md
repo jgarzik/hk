@@ -1346,12 +1346,6 @@ layout (file splits and moves), C6 redesign.
   `fs/seq_file.rs` module doc narrates a merge and a deleted file;
   `fs/chardev.rs` cites a nonexistent tty.txt; the `fs/mount/api.rs`
   module doc.
-- **mm: safe `Zone::page` dereferences `struct page` for any pfn** (C2).
-  `Zone::page` (`mm/alloc/page_alloc.rs`) indexes the page map unchecked
-  and the pub `Zone` refcount and split methods trust their pfn; only
-  `FrameAllocator::ours` validates. Restrict `Zone` to `pub(in
-  crate::mm::alloc)`; check the span in `Zone::page` or make it an
-  `unsafe fn`.
 - **mm: flag words are raw `u32`** (C2). `Gfp(pub u32)`
   (`mm/alloc/page_alloc.rs`), the `AS_*` flags of `AddressSpace`
   (`mm/cache/filemap.rs`) and `KmemCache.flags` (`mm/alloc/slab.rs`),
