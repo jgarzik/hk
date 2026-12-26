@@ -508,6 +508,19 @@ same-cred processes, can be linked on hk without `CAP_DAC_READ_SEARCH`; Linux
 gives `ENOENT`. The capability is checked in the caller's namespace (Linux:
 the opener's `user_ns`); hk has one user namespace.
 
+## SysV IPC gaps
+
+**Location**: `ipc/`
+
+- No `kernel.shm_rmid_forced`, and none of the other `kernel.shm*`,
+  `kernel.msg*` and `kernel.sem` sysctl files: the limits are
+  `IpcNamespace`'s fixed defaults, and segments behave as with
+  shm_rmid_forced 0. So there is no exit_shm either: Linux lists the
+  segments a task created (`sysvshm.shm_clist`), orphans them when it
+  exits or unshares its IPC namespace, and with the sysctl set
+  destroys an orphan once nothing is attached (exit_shm,
+  shm_destroy_orphaned).
+
 ## POSIX mqueue gaps
 
 **Location**: `ipc/mqueue.rs`

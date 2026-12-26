@@ -8,12 +8,21 @@
 //!   counts (used ids, pages, resident pages), SHM_STAT / SHM_STAT_ANY
 //!   by index return the full id, /proc/sysvipc/shm lists the segment,
 //!   /proc/meminfo Shmem counts its pages
+//! - SHM_CREATOR_GONE: a segment outlives its creator's
+//!   unshare(CLONE_NEWIPC) and exit (Linux exit_shm only orphans it
+//!   while kernel.shm_rmid_forced is 0, the default): the creator's own
+//!   attachment still works after the unshare, where the id and key
+//!   name nothing; afterwards the parent finds it by key, unattached,
+//!   with its contents
 
 use crate::harness::T;
 use crate::helpers::read_file;
 use crate::mm::reclaim::lifetime::meminfo;
 use hk_syscall::Space;
-use hk_syscall::{IPC_CREAT, Out, Shmctl, shm, sys_shmctl, sys_shmget};
+use hk_syscall::{
+    CLONE_NEWIPC, IPC_CREAT, Out, Shmctl, shm, sys_exit, sys_fork, sys_shmctl, sys_shmget,
+    sys_unshare, sys_wait4,
+};
 
 const ENOENT: i64 = -2;
 const EINVAL: i64 = -22;
@@ -22,6 +31,60 @@ const SHM_DEST: u64 = 0o1000;
 pub fn run_tests() {
     rmid_attached();
     info();
+    creator_gone();
+}
+
+/// The child of [`creator_gone`]: its exit status, a bit per failure
+fn creator(key: i32) -> u64 {
+    let mut vm = Space::new();
+    let id = sys_shmget(key, 4096, IPC_CREAT | 0o600) as i32;
+    let a = vm.shmat(id, 0, 0);
+    if id < 0 || a <= 0 {
+        return 1;
+    }
+    vm.put(a as u64, 7u64);
+    let mut bad = 0;
+    if sys_unshare(CLONE_NEWIPC) != 0 {
+        bad |= 2;
+    }
+    if vm.get::<u64>(a as u64) != 7 {
+        bad |= 4;
+    }
+    if stat(id, shm::IPC_STAT).1 != EINVAL {
+        bad |= 8;
+    }
+    if sys_shmget(key, 4096, 0) != ENOENT {
+        bad |= 16;
+    }
+    bad
+}
+
+fn creator_gone() {
+    let mut vm = Space::new();
+    let mut t = T::new(b"SHM_CREATOR_GONE");
+    let key = 0x1234_abce;
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_exit(creator(key));
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    t.eq(b"child", i64::from(st >> 8), 0);
+    let id = sys_shmget(key, 4096, 0) as i32;
+    if !t.ok(b"still there", id >= 0, i64::from(id)) {
+        return t.done();
+    }
+    let (ds, r) = stat(id, shm::IPC_STAT);
+    t.eq(b"stat", r, 0);
+    t.eq(b"nattch", ds[11] as i64, 0);
+    t.eq(b"not SHM_DEST", ((ds[2] >> 32) & SHM_DEST) as i64, 0);
+    let a = vm.shmat(id, 0, 0);
+    if t.ok(b"attach", a > 0, a) {
+        t.eq(b"contents", vm.get::<u64>(a as u64) as i64, 7);
+        vm.shmdt(a as u64);
+    }
+    t.eq(b"rmid", sys_shmctl(id, shm::IPC_RMID, 0), 0);
+    t.done();
 }
 
 /// shmid64_ds as 14 words (key: low half of word 0, mode: high half
