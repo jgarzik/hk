@@ -15,6 +15,11 @@
 //!   sees, still read-only to it (its own write faults); without force,
 //!   process_vm_writev there is EFAULT, and process_vm_readv of a page
 //!   never touched reads zeros (both fault pages in: Linux GUP)
+//! - PTRACE_FORCE_PROTNONE: PEEKTEXT and POKETEXT reach PROT_NONE
+//!   pages nobody has touched (Linux FOLL_FORCE: check_vma_flags,
+//!   faultin_page), in a 4KB mapping and in a 2MB-aligned one with
+//!   MADV_HUGEPAGE; the pages they bring in stay PROT_NONE to the
+//!   tracee, whose own read of each is SIGSEGV
 //! - PTRACE_UNKNOWN_EIO: an unknown request is ESRCH for a process the
 //!   caller does not trace, EIO for its stopped tracee
 //! - PTRACE_RESUME_SIG_EIO: a resume or detach with a signal past _NSIG
@@ -53,6 +58,7 @@ pub fn run_tests() {
     test_syscall_info();
     test_stop_kill();
     test_peek_dumpable();
+    test_force_protnone();
     test_poke_text();
     test_unknown_request();
     test_resume_sig_eio();
@@ -230,6 +236,74 @@ fn test_poke_text() {
         sys_wait4(pid, Some(&mut st), 0, None);
     }
     t.eq(b"step", step, 0);
+    t.done();
+}
+
+/// A TRACEME child stops, then reads the word at `addr` (PROT_NONE, never
+/// touched) and exits 5 if it could. The tracer peeks `addr` (zero),
+/// pokes and peeks back the page after it, then lets the child run: its
+/// read must be a SIGSEGV stop. 0, or the step that failed.
+fn force_protnone(addr: u64) -> i64 {
+    const PTRACE_POKETEXT: i64 = 4;
+    const SIGSEGV: i32 = 11;
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_ptrace(PTRACE_TRACEME, 0, 0, 0);
+        sys_kill(sys_getpid(), SIGSTOP);
+        // SAFETY: a mapped PROT_NONE page (expected SIGSEGV)
+        let w = unsafe { core::ptr::with_exposed_provenance::<u64>(addr as usize).read_volatile() };
+        sys_exit(5 + (w & 1));
+    }
+    let step = (|| {
+        if stop_sig(pid) != SIGSTOP as i32 {
+            return 1;
+        }
+        let mut w = 0x5555u64;
+        if sys_ptrace(PTRACE_PEEKTEXT, pid, addr, &mut w) != 0 || w != 0 {
+            return 2;
+        }
+        // SAFETY: the child has its own copy of the page
+        if unsafe { sys_ptrace_raw(PTRACE_POKETEXT, pid, addr + 4096, 0x3333) } != 0 {
+            return 3;
+        }
+        if sys_ptrace(PTRACE_PEEKTEXT, pid, addr + 4096, &mut w) != 0 || w != 0x3333 {
+            return 4;
+        }
+        sys_ptrace(PTRACE_CONT, pid, 0, 0);
+        // What the tracer brought in is still PROT_NONE to the tracee
+        if stop_sig(pid) != SIGSEGV {
+            return 5;
+        }
+        0
+    })();
+    sys_kill(pid, SIGKILL);
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    step
+}
+
+fn test_force_protnone() {
+    const MADV_HUGEPAGE: i32 = 14;
+    const HUGE: u64 = 2 << 20;
+    let mut t = T::new(b"PTRACE_FORCE_PROTNONE");
+    let mut vm = Space::new();
+    // Private anonymous PROT_NONE memory: two pages, and 4MB with its
+    // 2MB-aligned part asking for huge pages
+    let small = vm.mmap(0, 8192, 0, 0x22, -1, 0);
+    let big = vm.mmap(0, 2 * HUGE, 0, 0x22, -1, 0);
+    if !t.ok(b"mmap", small > 0 && big > 0, small.min(big)) {
+        return t.done();
+    }
+    let aligned = (big as u64 + HUGE - 1) & !(HUGE - 1);
+    t.eq(
+        b"MADV_HUGEPAGE",
+        vm.madvise(aligned, HUGE, MADV_HUGEPAGE),
+        0,
+    );
+    t.eq(b"4KB", force_protnone(small as u64), 0);
+    t.eq(b"2MB", force_protnone(aligned + 3 * 4096), 0);
+    vm.munmap(small as u64, 8192);
+    vm.munmap(big as u64, 2 * HUGE);
     t.done();
 }
 

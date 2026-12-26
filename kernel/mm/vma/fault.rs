@@ -96,9 +96,9 @@ fn access_ok(prot: Prot, access: Access) -> bool {
     }
 }
 
-/// Find the VMA of `addr` and check the access, unless it is `forced`;
-/// `Retry` if a stack must first grow down to it (needs the mmap_lock
-/// for writing)
+/// Find the VMA of `addr` and check the access, unless it is `forced`
+/// (a read: `handle_mm_fault_forced`); `Retry` if a stack must first
+/// grow down to it (needs the mmap_lock for writing)
 fn find_area(map: &VmaMap, addr: u64, access: Access, forced: bool) -> Result<Area, VmFault> {
     let Some(vma) = map.find_vma(addr) else {
         map.find_expandable_vma(addr).ok_or(VmFault::Segv)?;
@@ -116,8 +116,12 @@ fn area_of(vma: &super::Vma) -> Area {
     let c = vma.core();
     let shared = c.flags.contains(VmFlags::SHARED);
     let anon = c.flags.contains(VmFlags::ANONYMOUS);
+    // No 2MB page in an inaccessible VMA: hk has no protnone 2MB
+    // entry (`mprotect::split_huge`), so a fault that gets there (a
+    // forced one) maps 4KB pages, which are protnone
     let thp = anon
         && !shared
+        && !c.prot.is_empty()
         && !c.flags.contains(VmFlags::NOHUGEPAGE)
         && c.flags.contains(VmFlags::HUGEPAGE);
     Area {
@@ -224,14 +228,20 @@ pub fn handle_mm_fault(mm: &Mm, addr: u64, access: Access) -> Result<(), VmFault
     handle(mm, addr, access, false)
 }
 
-/// [`handle_mm_fault`] for a forced remote access (ptrace,
-/// /proc/pid/mem; Linux FOLL_FORCE, which check_vma_flags lets through
-/// whatever the VMA allows): the VMA's protection is not checked, and
-/// the page comes in with it, so in a PROT_NONE mapping as a protnone
-/// entry the remote access reads through. The caller has checked that
-/// the access may be forced (`remote::remote_vma`).
-pub(super) fn handle_mm_fault_forced(mm: &Mm, addr: u64, access: Access) -> Result<(), VmFault> {
-    handle(mm, addr, access, true)
+/// A read fault for a forced remote access (ptrace; Linux FOLL_FORCE,
+/// which check_vma_flags lets through a VMA that does not allow the
+/// access): the VMA's protection does not refuse it, which matters in
+/// a PROT_NONE mapping only (any other allows a read). Nothing the
+/// fault maps takes its permissions from the access: the page comes in
+/// with the VMA's own protection (Linux vm_page_prot), in a PROT_NONE
+/// mapping as a 4KB protnone entry that the remote access reads
+/// through and the task itself still faults on. There is no forced
+/// write fault: a forced write copies the page it finds
+/// (`unshare_for_write`, which keeps the mapping's protection too).
+/// The caller has checked that the access may be forced
+/// (`remote::remote_vma`).
+pub(super) fn handle_mm_fault_forced(mm: &Mm, addr: u64) -> Result<(), VmFault> {
+    handle(mm, addr, Access::Read, true)
 }
 
 fn handle(mm: &Mm, addr: u64, access: Access, forced: bool) -> Result<(), VmFault> {

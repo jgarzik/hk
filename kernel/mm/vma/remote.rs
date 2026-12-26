@@ -42,19 +42,19 @@ fn remote_vma(mm: &VmaMap, addr: u64, write: bool, force: bool) -> Result<&Vma, 
 }
 
 /// Fault page `addr` of `target` in, the mmap_lock not held (it takes
-/// it); EFAULT if it cannot be, EINTR on a fatal signal. With `force`
-/// the VMA's protection does not refuse it (Linux faultin_page under
-/// FOLL_FORCE): `remote_vma` admitted the access.
+/// it); EFAULT if it cannot be, EINTR on a fatal signal. A read fault
+/// with `force` is not refused by the VMA's protection (Linux
+/// faultin_page under FOLL_FORCE): `remote_vma` admitted the access. A
+/// write fault is one the VMA allows, forced or not.
 fn fault_in(target: &Mm, addr: u64, write: bool, force: bool) -> Result<(), KernelError> {
     use crate::mm::vma::fault::{Access, handle_mm_fault, handle_mm_fault_forced};
     if crate::signal::fatal_signal_pending() {
         return Err(KernelError::Interrupted);
     }
-    let access = if write { Access::Write } else { Access::Read };
-    let r = if force {
-        handle_mm_fault_forced(target, addr, access)
-    } else {
-        handle_mm_fault(target, addr, access)
+    let r = match (write, force) {
+        (true, _) => handle_mm_fault(target, addr, Access::Write),
+        (false, true) => handle_mm_fault_forced(target, addr),
+        (false, false) => handle_mm_fault(target, addr, Access::Read),
     };
     r.map_err(|_| KernelError::BadAddress)
 }

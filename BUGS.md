@@ -1554,6 +1554,15 @@ layout (file splits and moves), C6 redesign.
   restricts the callers, which comply. Return views limited to the
   fields with no drop glue; RCU-mode `permission` and `get_link` take
   the view.
+- **fs: there is no `/proc/<pid>/mem`** (C1). procfs
+  (`fs/filesystems/proc`) has no `mem` file in a pid directory, so an
+  open of `/proc/self/mem` is ENOENT; debuggers and sanitizers read and
+  write a process through it. Linux fs/proc/base.c proc_mem_operations:
+  `proc_mem_open` (PTRACE_MODE_ATTACH), `mem_rw` over access_remote_vm
+  with FOLL_FORCE as `proc_mem.force_override` allows.
+  `mm::vma::remote::access_remote_vm_read` and `_write` are the pieces.
+  `test_remote_cow_race` (`user/boot_tester/mm/accounting/mmlock.rs`)
+  skips its `/proc/self/mem` writes when the open fails.
 - **mm: brk ignores mlockall; mlock locks special mappings** (C1).
   `brk_grow` (`mm/vma/syscall.rs`) extends the heap by `set_end` or a
   new VMA without `def_flags`, counting `add_total_vm` only: MCL_FUTURE
