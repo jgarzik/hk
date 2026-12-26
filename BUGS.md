@@ -1550,13 +1550,6 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
-- **net: udp: a socket bound to a v4-mapped address may send to a
-  native IPv6 one** (C1). `UdpSock::sendmsg6` (`net/udp/mod.rs`) fails
-  EINVAL from a v4-mapped source address where Linux ip6_dst_lookup_tail
-  fails EAFNOSUPPORT, and `bind6` to a v4-mapped multicast or broadcast
-  address clears `saddr`, after which `connect6` and `sendmsg6` see no
-  v4-mapped source at all. Linux __inet6_bind keeps np->saddr for every
-  v4-mapped address. Test the bound address (`rcv_saddr`) too.
 - **net: IPV6_V6ONLY races with bind** (C1). `PingSock::setsockopt`
   (`net/inet/ping.rs`) sets IPV6_V6ONLY without `op`, and
   `TcpSock::bind6` (`net/tcp/ops.rs`) and `UdpSock::bind6` test

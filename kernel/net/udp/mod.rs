@@ -1188,20 +1188,19 @@ impl UdpSock {
             if !ok {
                 return Err(KernelError::AddressNotAvailable);
             }
-            let saddr = if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
-                Ipv6Addr::UNSPECIFIED
-            } else {
-                sa.addr
-            };
             let mut g = self.op.lock();
             if self.addr().sport != 0 {
                 return Err(KernelError::InvalidArgument);
             }
             let no_port = sa.port == 0 && self.inet.flag(af_inet::ipf::BIND_NO_PORT);
             {
+                // Linux __inet6_bind: np->saddr is the address for all
+                // but an IPv6 multicast one, so for a v4-mapped
+                // multicast or broadcast address as well, which no
+                // send has a route from
                 let mut st = self.addr.lock();
                 st.rcv_saddr = IpAddr::V6(sa.addr);
-                st.saddr = IpAddr::V6(saddr);
+                st.saddr = IpAddr::V6(sa.addr);
                 st.lscope = 0;
             }
             let p = if no_port {
@@ -1675,12 +1674,17 @@ impl UdpSock {
 
         self.autobind()?;
         let a = self.addr();
-        let laddr_bound = match a.saddr {
-            IpAddr::V6(v6) if !v6.is_ipv4_mapped() => v6,
-            IpAddr::V6(_) => return Err(KernelError::InvalidArgument),
-            IpAddr::V4(_) => Ipv6Addr::UNSPECIFIED,
+        // Linux udpv6_sendmsg: IPV6_PKTINFO's address if it names
+        // one, else the socket's; ip6_dst_lookup_tail: a v4-mapped
+        // source has no way to a native destination
+        let saddr_req = match (tx_cmsg.pktinfo_addr, a.saddr) {
+            (Some(req), _) if !req.is_unspecified() => req,
+            (_, IpAddr::V6(v6)) if v6.is_ipv4_mapped() => {
+                return Err(KernelError::AddressFamilyNotSupported);
+            }
+            (_, IpAddr::V6(v6)) => v6,
+            (_, IpAddr::V4(_)) => Ipv6Addr::UNSPECIFIED,
         };
-        let saddr_req = tx_cmsg.pktinfo_addr.unwrap_or(laddr_bound);
         let tclass = tx_cmsg.tclass.unwrap_or_else(|| inet6.tclass());
         let mut k = self.sk.out_key(NEXTHDR_UDP, a.sport, dport);
         (k.tos, k.mark) = (tclass, sockc.mark);
