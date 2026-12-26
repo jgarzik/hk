@@ -278,12 +278,28 @@ impl Key {
     ) -> Result<(), KernelError> {
         let _sem = self.payload.write();
         allow(self.uid(), self.gid())?;
-        if let Some(u) = uid {
+        if let Some(u) = uid.filter(|&u| u != self.uid()) {
+            self.move_quota(u)?;
             self.uid.store(u, Ordering::Relaxed);
         }
         if let Some(g) = gid {
             self.gid.store(g, Ordering::Relaxed);
         }
+        Ok(())
+    }
+
+    /// The key's quota charge moves to its new owner `uid` (Linux
+    /// keyctl_chown_key "transfer the quota burden to the new user"):
+    /// EDQUOT if that user is at its limit, and nothing moves. Under the
+    /// payload lock (key->sem), which every change of the charge holds.
+    fn move_quota(&self, uid: u32) -> Result<(), KernelError> {
+        let bytes = self.quota_bytes.load(Ordering::Relaxed);
+        if bytes == 0 {
+            return Ok(());
+        }
+        super::key_user_charge(uid, bytes)?;
+        super::key_user_uncharge(self.quota_uid.load(Ordering::Relaxed), bytes);
+        self.quota_uid.store(uid, Ordering::Relaxed);
         Ok(())
     }
 
@@ -382,13 +398,43 @@ impl Key {
             }
         }
 
-        let mut keys = self.keyring_keys.write();
-        if keys.iter().any(|k| k.serial == key.serial) {
-            return Ok(()); // Already linked, success
-        }
-        keys.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
-        keys.push(key.clone());
+        let displaced = {
+            let mut keys = self.keyring_keys.write();
+            if keys.iter().any(|k| k.serial == key.serial) {
+                return Ok(()); // Already linked, success
+            }
+            // A keyring holds one key of a type and description: the
+            // link takes the place of the one there (Linux __key_link:
+            // assoc_array_insert replaces the object with the same
+            // index key)
+            let same = keys
+                .iter()
+                .position(|k| k.type_name == key.type_name && k.description == key.description);
+            match same {
+                Some(i) => Some(core::mem::replace(&mut keys[i], key.clone())),
+                None => {
+                    keys.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+                    keys.push(key.clone());
+                    None
+                }
+            }
+        };
+        // The displaced link's reference goes after the lock (it may be
+        // the last)
+        drop(displaced);
         Ok(())
+    }
+
+    /// The key of `type_name` and `description` linked in this keyring
+    /// that add_key updates in place of making another (Linux
+    /// find_key_to_update): not a revoked or invalidated one
+    pub fn find_to_update(&self, type_name: &str, description: &str) -> Option<Arc<Key>> {
+        self.keyring_keys
+            .read()
+            .iter()
+            .find(|k| k.type_name == type_name && k.description == description)
+            .filter(|k| !matches!(k.state(), KeyState::Revoked | KeyState::Dead))
+            .cloned()
     }
 
     /// Unlink the key `key_serial` from this keyring
@@ -596,6 +642,47 @@ mod tests {
         }
         drop(cur);
         drop(top);
+    }
+
+    /// KEYCTL_CHOWN moves the key's quota charge to its new owner
+    /// (Linux keyctl_chown_key); a new owner at its limit is EDQUOT and
+    /// the key stays where it was
+    #[test]
+    fn chown_moves_quota() {
+        use super::super::{KEY_USERS, key_user_charge, key_user_uncharge};
+        // Uids no other test charges
+        let (a, b, full) = (0x7001_0001, 0x7001_0002, 0x7001_0003);
+        let used = |uid: u32| {
+            let users = KEY_USERS.read();
+            users.get(&uid).map_or((0, 0), |u| (u.nkeys, u.nbytes))
+        };
+        key_user_charge(a, 10).unwrap();
+        let key = Key::new(
+            1,
+            super::super::types::user_key_type(),
+            alloc::string::String::from("q"),
+            a,
+            0,
+            0,
+        );
+        key.set_quota(a, 10);
+
+        while key_user_charge(full, 1).is_ok() {}
+        let at_limit = used(full);
+        assert_eq!(
+            key.chown(Some(full), None, |_, _| Ok(())),
+            Err(KernelError::QuotaExceeded)
+        );
+        assert_eq!((key.uid(), used(a), used(full)), (a, (1, 10), at_limit));
+
+        key.chown(Some(b), None, |_, _| Ok(())).unwrap();
+        assert_eq!((key.uid(), used(a), used(b)), (b, (0, 0), (1, 10)));
+        // The charge is returned to the owner it moved to
+        drop(key);
+        assert_eq!(used(b), (0, 0));
+        for _ in 0..at_limit.0 {
+            key_user_uncharge(full, 1);
+        }
     }
 
     /// A keyring's children freed with it leave the serial tree too:

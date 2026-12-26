@@ -73,6 +73,20 @@ pub fn sys_add_key(
         return Err(KernelError::PermissionDenied);
     }
 
+    // A key of this type and description already in the keyring is
+    // updated when the type can be, and is the key returned (Linux
+    // __key_create_or_update -> find_key_to_update, __key_update: WRITE
+    // on that key). Otherwise the new key's link displaces it.
+    if key_type.can_update()
+        && let Some(old) = dest_keyring.find_to_update(&type_name, &description)
+    {
+        if !super::key::check_key_permission(&old, super::key::KEY_NEED_WRITE) {
+            return Err(KernelError::PermissionDenied);
+        }
+        key_type.update(&old, &payload)?;
+        return Ok(old.serial);
+    }
+
     // Charge the user's key quota (Linux key_alloc), EDQUOT past it
     let charge = description.len() + 1 + payload.len();
     super::key_user_charge(fsuid, charge)?;
@@ -114,20 +128,15 @@ pub fn sys_request_key(
     let description = user_str(desc_ptr, MAX_DESC_LEN)?;
     let (uid, gid) = current::with_current_cred(|cred| (cred.uid.raw(), cred.gid.raw()));
     let me = current::current();
+    // The destination first: made if it is a special keyring not there
+    // yet, WRITE on it (Linux request_key: lookup_user_key
+    // KEY_LOOKUP_CREATE, KEY_NEED_WRITE), its error the call's
+    let dest = super::keyctl::dest_keyring(dest_keyring, &me, uid, gid)?;
     let key = search_process_keyrings(&type_name, &description, &me).ok_or(KernelError::NoKey)?;
     if key.is_revoked() {
         return Err(KernelError::KeyRevoked);
     }
-    // Linking into the destination needs LINK on the key and WRITE
-    // on the destination (Linux request_key -> construct_get_dest_keyring
-    // / lookup_user_key)
-    if dest_keyring != 0
-        && let Ok(dest) = resolve_special_keyring(dest_keyring, false, &me, uid, gid)
-        && super::key::check_key_permission(&key, super::key::KEY_NEED_LINK)
-        && super::key::check_key_permission(&dest, super::key::KEY_NEED_WRITE)
-    {
-        let _ = keyring_link(&dest, &key);
-    }
+    super::keyctl::link_found(dest.as_deref(), &key)?;
     Ok(key.serial)
 }
 

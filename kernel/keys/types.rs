@@ -31,6 +31,11 @@ pub trait KeyType: Send + Sync {
     /// Update the key's payload
     fn update(&self, key: &Key, data: &[u8]) -> Result<(), KernelError>;
 
+    /// Whether the type has an update operation (Linux `key_type.update`
+    /// set): add_key then updates a key already in the keyring instead
+    /// of making another
+    fn can_update(&self) -> bool;
+
     /// Get the key's description string for KEYCTL_DESCRIBE
     ///
     /// Format: "type;uid;gid;perm;description"
@@ -70,6 +75,10 @@ impl KeyType for UserKeyType {
 
     fn update(&self, key: &Key, data: &[u8]) -> Result<(), KernelError> {
         key.update(data.to_vec())
+    }
+
+    fn can_update(&self) -> bool {
+        true
     }
 
     fn describe(&self, key: &Key) -> String {
@@ -130,6 +139,10 @@ impl KeyType for KeyringKeyType {
     fn update(&self, _key: &Key, _data: &[u8]) -> Result<(), KernelError> {
         // Keyrings cannot be updated via KEYCTL_UPDATE
         Err(KernelError::OperationNotSupported)
+    }
+
+    fn can_update(&self) -> bool {
+        false
     }
 
     fn describe(&self, key: &Key) -> String {

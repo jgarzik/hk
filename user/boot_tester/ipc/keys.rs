@@ -11,6 +11,15 @@
 //! - Test request_key finds existing key
 //! - Test keyctl CLEAR clears keyring
 //! - Test keyctl INVALIDATE removes key
+//! - KEY_ADD_UPDATES: add_key of a type and description the keyring
+//!   already holds updates that key and returns its serial (Linux
+//!   __key_create_or_update), a revoked one is not found
+//! - KEY_LINK_DISPLACES: a keyring holds one key of a type and
+//!   description; linking another takes the first one's place
+//! - KEY_REVOKE_WRITE: KEYCTL_REVOKE needs WRITE or SETATTR
+//! - KEY_INVALIDATE_SEARCH: KEYCTL_INVALIDATE needs SEARCH
+//! - KEY_SEARCH_DEST_ERR: KEYCTL_SEARCH and request_key return the
+//!   error of a destination that is no key or no keyring
 //! - KEY_SERIAL_RANDOM: serials are random (Linux key_alloc_serial), not
 //!   a counter a caller could predict or wrap: two keys made in a row
 //!   are not neighbours, and both are at least 3
@@ -22,7 +31,8 @@ use hk_syscall::{
     KEY_SPEC_PROCESS_KEYRING, KEY_SPEC_SESSION_KEYRING, KEY_SPEC_THREAD_KEYRING,
     KEY_SPEC_USER_KEYRING, KEYCTL_CLEAR, KEYCTL_DESCRIBE, KEYCTL_GET_KEYRING_ID, KEYCTL_INVALIDATE,
     KEYCTL_LINK, KEYCTL_READ, KEYCTL_REVOKE, KEYCTL_SETPERM, KEYCTL_UNLINK, sys_add_key,
-    sys_keyctl, sys_keyctl_get, sys_keyctl_join, sys_keyctl_update, sys_request_key,
+    sys_keyctl, sys_keyctl_get, sys_keyctl_join, sys_keyctl_search, sys_keyctl_update,
+    sys_request_key,
 };
 
 // Error codes
@@ -30,6 +40,14 @@ const EPERM: i64 = -1;
 const EINVAL: i64 = -22;
 const ENOKEY: i64 = -126;
 const EKEYREVOKED: i64 = -128;
+const EACCES: i64 = -13;
+const ENOTDIR: i64 = -20;
+
+/// Possessor permission bits (Linux KEY_POS_*)
+const KEY_POS_VIEW: u64 = 0x0100_0000;
+const KEY_POS_WRITE: u64 = 0x0400_0000;
+const KEY_POS_SEARCH: u64 = 0x0800_0000;
+const KEY_POS_SETATTR: u64 = 0x2000_0000;
 
 /// Run all keyring tests
 pub fn run_tests() {
@@ -45,6 +63,126 @@ pub fn run_tests() {
     test_keyctl_invalidate();
     test_key_serial_random();
     test_join_session_keyring();
+    test_add_key_updates();
+    test_link_displaces();
+    test_revoke_perm();
+    test_invalidate_perm();
+    test_search_dest_err();
+}
+
+/// Whether keyring `id` links the key `serial` (KEYCTL_READ of a
+/// keyring: its keys' serials)
+fn links(id: i32, serial: i64) -> bool {
+    let mut buf = [0u8; 1024];
+    let n = sys_keyctl_get(KEYCTL_READ, i64::from(id) as u64, &mut buf);
+    if n <= 0 || n as usize > buf.len() {
+        return false;
+    }
+    buf[..n as usize]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|c| i64::from(i32::from_ne_bytes(*c)) == serial)
+}
+
+/// add_key twice with one type and description: one key, the second
+/// payload (Linux find_key_to_update, __key_update)
+fn test_add_key_updates() {
+    let mut t = crate::harness::T::new(b"KEY_ADD_UPDATES");
+    let add = |p: &[u8]| sys_add_key(c"user", c"upd_key", p, KEY_SPEC_PROCESS_KEYRING);
+    let a = add(b"one");
+    let b = add(b"second");
+    t.ok(b"first", a > 0, a);
+    t.eq(b"same serial", b, a);
+    let mut buf = [0u8; 16];
+    let n = sys_keyctl_get(KEYCTL_READ, a as u64, &mut buf);
+    t.eq(b"len", n, 6);
+    t.ok(b"payload", &buf[..6] == b"second", n);
+    // A revoked key is not updated: a new key takes its place
+    t.eq(b"revoke", sys_keyctl(KEYCTL_REVOKE, a as u64, 0, 0, 0), 0);
+    let c = add(b"third");
+    t.ok(b"new key", c > 0 && c != a, c);
+    t.ok(b"old unlinked", !links(KEY_SPEC_PROCESS_KEYRING, a), a);
+    t.ok(b"new linked", links(KEY_SPEC_PROCESS_KEYRING, c), c);
+    t.done();
+}
+
+/// KEYCTL_LINK of a key into a keyring that holds another of its type
+/// and description: the link replaces that one (Linux __key_link)
+fn test_link_displaces() {
+    let mut t = crate::harness::T::new(b"KEY_LINK_DISPLACES");
+    let a = sys_add_key(c"user", c"disp_key", b"a", KEY_SPEC_THREAD_KEYRING);
+    let b = sys_add_key(c"user", c"disp_key", b"b", KEY_SPEC_PROCESS_KEYRING);
+    t.ok(b"two keys", a > 0 && b > 0 && a != b, b);
+    let thread = i64::from(KEY_SPEC_THREAD_KEYRING) as u64;
+    t.eq(b"link", sys_keyctl(KEYCTL_LINK, b as u64, thread, 0, 0), 0);
+    t.ok(b"second linked", links(KEY_SPEC_THREAD_KEYRING, b), b);
+    t.ok(b"first displaced", !links(KEY_SPEC_THREAD_KEYRING, a), a);
+    t.done();
+}
+
+/// KEYCTL_REVOKE: WRITE is enough, and so is SETATTR alone (Linux
+/// keyctl_revoke_key); neither is EACCES. Every mask keeps SEARCH: a
+/// key is possessed only if the search of the caller's keyrings may
+/// find it.
+fn test_revoke_perm() {
+    let mut t = crate::harness::T::new(b"KEY_REVOKE_WRITE");
+    let mk = |d: &CStr, perm: u64| {
+        let k = sys_add_key(c"user", d, b"x", KEY_SPEC_PROCESS_KEYRING);
+        (k, sys_keyctl(KEYCTL_SETPERM, k as u64, perm, 0, 0))
+    };
+    let revoke = |k: i64| sys_keyctl(KEYCTL_REVOKE, k as u64, 0, 0, 0);
+    let (w, r) = mk(c"rev_write", KEY_POS_VIEW | KEY_POS_SEARCH | KEY_POS_WRITE);
+    t.eq(b"setperm write", r, 0);
+    t.eq(b"write only", revoke(w), 0);
+    let (s, r) = mk(
+        c"rev_setattr",
+        KEY_POS_VIEW | KEY_POS_SEARCH | KEY_POS_SETATTR,
+    );
+    t.eq(b"setperm setattr", r, 0);
+    t.eq(b"setattr only", revoke(s), 0);
+    let (n, r) = mk(c"rev_none", KEY_POS_VIEW | KEY_POS_SEARCH);
+    t.eq(b"setperm none", r, 0);
+    t.eq(b"neither", revoke(n), EACCES);
+    t.done();
+}
+
+/// KEYCTL_INVALIDATE: SEARCH, not SETATTR (Linux keyctl_invalidate_key)
+fn test_invalidate_perm() {
+    let mut t = crate::harness::T::new(b"KEY_INVALIDATE_SEARCH");
+    let mk = |d: &CStr, perm: u64| {
+        let k = sys_add_key(c"user", d, b"x", KEY_SPEC_PROCESS_KEYRING);
+        (k, sys_keyctl(KEYCTL_SETPERM, k as u64, perm, 0, 0))
+    };
+    let inval = |k: i64| sys_keyctl(KEYCTL_INVALIDATE, k as u64, 0, 0, 0);
+    let (a, r) = mk(c"inv_setattr", KEY_POS_VIEW | KEY_POS_SETATTR);
+    t.eq(b"setperm setattr", r, 0);
+    t.eq(b"setattr only", inval(a), EACCES);
+    let (s, r) = mk(c"inv_search", KEY_POS_VIEW | KEY_POS_SEARCH);
+    t.eq(b"setperm search", r, 0);
+    t.eq(b"search only", inval(s), 0);
+    t.done();
+}
+
+/// A search's destination keyring is looked up first and its error is
+/// the call's: ENOKEY for a serial that names nothing, ENOTDIR for a
+/// key that is no keyring (Linux keyctl_keyring_search, request_key)
+fn test_search_dest_err() {
+    let mut t = crate::harness::T::new(b"KEY_SEARCH_DEST_ERR");
+    let k = sys_add_key(c"user", c"dest_find", b"x", KEY_SPEC_PROCESS_KEYRING);
+    let other = sys_add_key(c"user", c"dest_other", b"y", KEY_SPEC_PROCESS_KEYRING);
+    t.ok(b"keys", k > 0 && other > 0, k);
+    let ring = i64::from(KEY_SPEC_PROCESS_KEYRING) as u64;
+    let search = |dest: u64| sys_keyctl_search(ring, c"user", c"dest_find", dest);
+    // No key has a serial below 3
+    t.eq(b"search no dest", search(2), ENOKEY);
+    t.eq(b"search not keyring", search(other as u64), ENOTDIR);
+    t.eq(b"search", search(0), k);
+    let request = |dest: i32| sys_request_key(c"user", c"dest_find", None, dest);
+    t.eq(b"request no dest", request(2), ENOKEY);
+    t.eq(b"request not keyring", request(other as i32), ENOTDIR);
+    t.eq(b"request", request(0), k);
+    t.done();
 }
 
 /// Two keys made back to back get unrelated serials

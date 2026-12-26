@@ -1723,22 +1723,14 @@ layout (file splits and moves), C6 redesign.
   call tty_buffer_flush_work first, so a write then a non-blocking read
   on a pty pair always sees the data. Flush in `read`, no lock held,
   before the checks; give poll a sleepable flush step.
-- **keys: add_key never updates or replaces an existing key** (C1).
-  `sys_add_key` (`keys/syscall.rs`) always allocates a key and links it;
-  `Key::keyring_add` (`keys/key.rs`) dedups by serial only, so a
-  repeated add_key of one name returns new serials, leaves the old keys
-  linked and uses up the user's quota (EDQUOT). Linux
-  __key_create_or_update updates the key of that type and description in
-  the keyring (find_key_to_update), or __key_link displaces it. Do so
-  under the keyring's write lock.
-- **keys: keyctl revoke, invalidate, search and chown differ** (C1).
-  `keyctl_revoke` and `keyctl_invalidate` (`keys/keyctl.rs`) need
-  SETATTR; Linux keyctl_revoke_key needs WRITE, else SETATTR, and
-  keyctl_invalidate_key SEARCH. `keyctl_search` and `sys_request_key`
-  (`keys/syscall.rs`) succeed though the destination keyring did not
-  resolve or link (Linux returns the error). `Key::chown`
-  (`keys/key.rs`) leaves the quota charged to the old owner
-  (`quota_uid`; Linux keyctl_chown_key moves it). Follow Linux in each.
+- **keys: possession does not need SEARCH permission** (C1).
+  `keyring::possessed` (`keys/keyring.rs`) grants possession of any key
+  reachable from the caller's thread, process or session keyring
+  (`Key::keyring_reaches`). Linux lookup_user_key reaches it through
+  search_process_keyrings, whose keyring_search_iterator needs SEARCH
+  on the key and on each keyring it descends into: a key without
+  SEARCH for the caller is not possessed there, so its possessor
+  permissions do not apply. Test the permission in the reach walk.
 - **module: loader helpers dereference raw pointers from safe fns**
   (C1). `set_err` (`module/mod.rs`) is a safe fn that writes through its
   `*mut i32`; `KernelSymbol` (`abi/module.rs`) has pub raw fields and a
