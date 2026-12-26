@@ -1646,12 +1646,6 @@ layout (file splits and moves), C6 redesign.
   The exports that report failure through `set_err(err_out, ..)`
   (`module/drv_exports/` `blk.rs`, `dev.rs`, `dma.rs`, `input.rs`,
   `net.rs`, `pci.rs`, `tty.rs`) do not name `err_out` in `# Safety`.
-- **tests: task, signal and namespace gaps** (C1). No boot test covers
-  a synchronous fault under SA_RESETHAND
-  (`user/boot_tester/` resethand suite), ioprio_get of a group with a
-  class-NONE member, `PTRACE_SETOPTIONS` with bits above the low 32
-  (attach_errno suite), or a repeated `unshare(CLONE_NEWPID)` and an
-  unshare that fails part way (unshare suite).
 - **mm: a memcg OOM does not look again under the OOM lock** (C1).
   `memcontrol::mem_cgroup_out_of_memory` sleeps for `OOM_LOCK`
   uninterruptibly and runs the killer as soon as it has it. Linux
