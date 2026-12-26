@@ -498,6 +498,18 @@ impl WaitQueue {
             .map(|_| ())
     }
 
+    /// [`Self::wait_event_killable`] as an exclusive waiter (Linux
+    /// wait_event_killable_exclusive): one `wake_one` wakes one such
+    /// waiter; one that SIGKILL takes after it was picked passes the
+    /// wakeup on
+    pub fn wait_event_killable_exclusive<F: FnMut() -> bool>(
+        &self,
+        cond: F,
+    ) -> Result<(), KernelError> {
+        self.wait_common(cond, MAX_SCHEDULE_TIMEOUT, SleepState::Killable, true)
+            .map(|_| ())
+    }
+
     /// Sleep (uninterruptibly) until `cond()` is true or `timeout` ticks
     /// pass. Returns 0 if the timeout elapsed with `cond()` false, else the
     /// ticks left (at least 1), like Linux `wait_event_timeout`.

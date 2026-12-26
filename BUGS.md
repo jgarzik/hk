@@ -1642,10 +1642,6 @@ layout (file splits and moves), C6 redesign.
   a pointer with `as`, which `doc/UNSAFE.md` rule 7 says happens
   nowhere outside its named functions. Use pointer arithmetic or the
   rule's chokepoints.
-- **sync: `Completion::wait_killable` is not an exclusive wait** (C1).
-  `wait` and `wait_timeout` (`sync/completion.rs`) wait exclusively;
-  the killable one does not, so one `complete` wakes every killable
-  waiter for one to win. Linux's completion waits are all exclusive.
 - **module: `err_out` is missing from eleven exports' contracts** (C1).
   The exports that report failure through `set_err(err_out, ..)`
   (`module/drv_exports/` `blk.rs`, `dev.rs`, `dma.rs`, `input.rs`,
