@@ -250,9 +250,7 @@ pub(crate) fn populate_subsys_files(
     cg: &Arc<Cgroup>,
     controller: ControllerType,
 ) -> Result<(), KernelError> {
-    let Some(ops) = CGROUP_ROOT.get_controller(controller) else {
-        return Ok(());
-    };
+    let ops = CGROUP_ROOT.get_controller(controller);
     let dir = cg.kn();
     let (uid, gid) = dir.ugid();
     let files = ops.control_files();
@@ -283,9 +281,7 @@ pub(crate) fn populate_subsys_files(
 /// Remove the kernfs files for `controller` from `cg.kn()` (Linux
 /// `cgroup_addrm_files(..., is_add = false)`).
 pub(crate) fn clear_subsys_files(cg: &Cgroup, controller: ControllerType) {
-    let Some(ops) = CGROUP_ROOT.get_controller(controller) else {
-        return;
-    };
+    let ops = CGROUP_ROOT.get_controller(controller);
     let dir = cg.kn();
     for cf in ops.control_files() {
         dir.remove_child(cf.name.as_bytes());
@@ -466,9 +462,7 @@ fn handle_subtree_control_write(
             if added & bit == 0 {
                 continue;
             }
-            let Some(ops) = CGROUP_ROOT.get_controller(ctrl) else {
-                continue;
-            };
+            let ops = CGROUP_ROOT.get_controller(ctrl);
             let parent_css = cgroup.css(ctrl);
             for child in &children {
                 if child.css(ctrl).is_some() {
@@ -521,9 +515,7 @@ fn handle_subtree_control_write(
         if removed & bit == 0 {
             continue;
         }
-        let Some(ops) = CGROUP_ROOT.get_controller(ctrl) else {
-            continue;
-        };
+        let ops = CGROUP_ROOT.get_controller(ctrl);
         for child in &children {
             if let Some(css) = child.css(ctrl) {
                 clear_subsys_files(child, ctrl);
@@ -549,13 +541,11 @@ fn generate_subsys_file_content(
 ) -> Result<Vec<u8>, KernelError> {
     let css = cgroup.css(controller).ok_or(KernelError::NotFound)?;
 
-    if let Some(ops) = CGROUP_ROOT.get_controller(controller) {
-        for cf in ops.control_files() {
-            if cf.name == file_name
-                && let Some(read_fn) = cf.read
-            {
-                return read_fn(&css);
-            }
+    for cf in CGROUP_ROOT.get_controller(controller).control_files() {
+        if cf.name == file_name
+            && let Some(read_fn) = cf.read
+        {
+            return read_fn(&css);
         }
     }
 
@@ -571,13 +561,11 @@ fn handle_subsys_file_write(
 ) -> Result<(), KernelError> {
     let css = cgroup.css(controller).ok_or(KernelError::NotFound)?;
 
-    if let Some(ops) = CGROUP_ROOT.get_controller(controller) {
-        for cf in ops.control_files() {
-            if cf.name == file_name
-                && let Some(write_fn) = cf.write
-            {
-                return write_fn(&css, data);
-            }
+    for cf in CGROUP_ROOT.get_controller(controller).control_files() {
+        if cf.name == file_name
+            && let Some(write_fn) = cf.write
+        {
+            return write_fn(&css, data);
         }
     }
 
@@ -737,7 +725,9 @@ pub static CGROUPFS_TYPE: FileSystemType = FileSystemType::new_static(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cgroup::{cgroup_init, cgroup_init_early, cgroup_mkdir, cgroup_rmdir};
+    use crate::cgroup::{
+        CGROUP_MUTEX, cgroup_destroy_kn, cgroup_init, cgroup_init_early, cgroup_mkdir_mode,
+    };
     use crate::fs::dentry::LookupBits;
     use crate::fs::file::{DirContext, DirEntry, File, RwFlags, flags as fflags};
     use crate::fs::inode::{FileType, InodeMode};
@@ -752,6 +742,27 @@ mod tests {
     fn ensure_cgroup_init() {
         cgroup_init_early();
         cgroup_init();
+    }
+
+    /// A child cgroup with the default mode 0755
+    fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, KernelError> {
+        cgroup_mkdir_mode(parent, name, 0o755)
+    }
+
+    /// Remove a child cgroup by name, with no kernfs active reference
+    /// held on its directory
+    fn cgroup_rmdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<(), KernelError> {
+        let child_kn = {
+            let _hier = CGROUP_MUTEX.lock();
+            parent.lookup_child(name).ok_or(KernelError::NotFound)?.kn()
+        };
+        cgroup_destroy_kn(&child_kn, false)
+    }
+
+    /// A populated count change as `add_task` / `remove_task` make it
+    fn bump_populated(cg: &Cgroup, inc: bool) {
+        let (ns, mask, ov) = cg.update_populated_counts(inc);
+        cg.flush_populated_notify(ns, mask, ov);
     }
 
     fn mount_test_sb() -> crate::fs::superblock::SbActive {
@@ -810,7 +821,7 @@ mod tests {
         assert_eq!(read_chunk(&f, 64), b"populated 0\nfrozen 0\n");
 
         // Populated 0 -> 1 fires kernfs_notify.
-        cg.test_bump_populated(true);
+        bump_populated(&cg, true);
         let mask = f.f_op.poll(&f, None);
         assert_eq!(mask & (POLLPRI | POLLERR), POLLPRI | POLLERR);
 
@@ -838,7 +849,7 @@ mod tests {
         f.f_op.llseek(&f, 0, 0).expect("llseek 0");
         assert_eq!(read_chunk(&f, 64), b"populated 1\nfrozen 0\n");
 
-        cg.test_bump_populated(false);
+        bump_populated(&cg, false);
         assert_eq!(
             f.f_op.poll(&f, None) & (POLLPRI | POLLERR),
             POLLPRI | POLLERR
@@ -956,7 +967,7 @@ mod tests {
         assert_eq!(c1, b"populated ");
 
         // Mutate BOTH populated and frozen before the second chunk!
-        cg.test_bump_populated(true);
+        bump_populated(&cg, true);
         cg.set_frozen(true);
 
         // Continuing read must still finish the original snapshot ("0\nfrozen 0\n"),
@@ -971,7 +982,7 @@ mod tests {
         f.f_op.llseek(&f, 0, 0).expect("llseek 0");
         assert_eq!(read_chunk(&f, 64), b"populated 1\nfrozen 1\n");
 
-        cg.test_bump_populated(false);
+        bump_populated(&cg, false);
         cg.set_frozen(false);
         drop(f);
         drop(ev_dentry);

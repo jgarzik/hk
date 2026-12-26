@@ -273,7 +273,7 @@ impl Cgroup {
         self.subsys
             .read()
             .iter()
-            .filter_map(|(&c, css)| Some((css.clone(), CGROUP_ROOT.get_controller(c)?)))
+            .map(|(&c, css)| (css.clone(), CGROUP_ROOT.get_controller(c)))
             .collect()
     }
 
@@ -354,14 +354,6 @@ impl Cgroup {
         if let Some((ns, mask, ov)) = transition {
             self.flush_populated_notify(ns, mask, ov);
         }
-    }
-
-    /// Simulate a populated count change in host unit tests (exercises the
-    /// exact same `update_populated_counts` + `flush_populated_notify` path).
-    #[cfg(test)]
-    pub(crate) fn test_bump_populated(&self, inc: bool) {
-        let (ns, mask, ov) = self.update_populated_counts(inc);
-        self.flush_populated_notify(ns, mask, ov);
     }
 
     /// Removed by rmdir (Linux cgroup_is_dead)
@@ -648,11 +640,8 @@ impl CgroupRoot {
     }
 
     /// A controller's operations (Linux cgroup_subsys[]: a static table)
-    pub fn get_controller(
-        &self,
-        controller: ControllerType,
-    ) -> Option<&'static dyn CgroupSubsysOps> {
-        Some(controller_ops(controller))
+    pub fn get_controller(&self, controller: ControllerType) -> &'static dyn CgroupSubsysOps {
+        controller_ops(controller)
     }
 
     /// Every controller (Linux for_each_subsys)
@@ -744,8 +733,7 @@ pub fn cgroup_init() {
         if root_cg.css(controller).is_some() {
             continue;
         }
-        if let Some(ops) = root.get_controller(controller)
-            && let Ok(private) = ops.css_alloc(None)
+        if let Ok(private) = root.get_controller(controller).css_alloc(None)
             && let Ok(css) = CgroupSubsysState::new(&root_cg, Some(private))
         {
             if controller == ControllerType::Memory {
@@ -861,10 +849,8 @@ pub fn detach_task(t: &Task) {
     let pid = t.tid();
     if let Some(cg) = remove_task_cgroup(t) {
         for controller in cg.enabled_controllers() {
-            if let Some(css) = cg.css(controller)
-                && let Some(ops) = root.get_controller(controller)
-            {
-                ops.exit(&css, pid);
+            if let Some(css) = cg.css(controller) {
+                root.get_controller(controller).exit(&css, pid);
             }
         }
         cg.remove_task(t);
@@ -951,9 +937,8 @@ pub fn cgroup_mkdir_mode(
     let res: Result<(), KernelError> = (|| {
         cgroupfs::populate_core_files(&new_cg)?;
         for controller in root.registered_controllers() {
-            if parent.subtree_control_enabled(controller)
-                && let Some(ops) = root.get_controller(controller)
-            {
+            if parent.subtree_control_enabled(controller) {
+                let ops = root.get_controller(controller);
                 let parent_css = parent.css(controller);
                 let private = ops.css_alloc(parent_css.as_ref())?;
                 let css = CgroupSubsysState::new(&new_cg, Some(private))?;
@@ -976,12 +961,6 @@ pub fn cgroup_mkdir_mode(
     }
 
     Ok(new_cg)
-}
-
-/// Create a child cgroup with default mode `0o755` (for host unit tests).
-#[cfg(test)]
-pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, KernelError> {
-    cgroup_mkdir_mode(parent, name, 0o755)
 }
 
 /// Destroy the cgroup owning directory `kn` (Linux `cgroup_rmdir` /
@@ -1009,10 +988,8 @@ pub(crate) fn cgroup_destroy_kn(kn: &Arc<KNode>, break_active: bool) -> Result<(
     // Cleanup CSS for all controllers
     let root = CGROUP_ROOT.clone();
     for controller in child.enabled_controllers() {
-        if let Some(css) = child.remove_css(&mut hier, controller)
-            && let Some(ops) = root.get_controller(controller)
-        {
-            ops.css_free(&css);
+        if let Some(css) = child.remove_css(&mut hier, controller) {
+            root.get_controller(controller).css_free(&css);
         }
     }
 
@@ -1023,17 +1000,6 @@ pub(crate) fn cgroup_destroy_kn(kn: &Arc<KNode>, break_active: bool) -> Result<(
     kn.remove();
 
     Ok(())
-}
-
-/// Remove a child cgroup by name (for host unit tests not holding a kernfs
-/// active reference).
-#[cfg(test)]
-pub fn cgroup_rmdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<(), KernelError> {
-    let child_kn = {
-        let _hier = CGROUP_MUTEX.lock();
-        parent.lookup_child(name).ok_or(KernelError::NotFound)?.kn()
-    };
-    cgroup_destroy_kn(&child_kn, false)
 }
 
 // Helper functions for task integration (clone/exit)
@@ -1079,10 +1045,8 @@ pub fn can_fork(into: Option<Arc<Cgroup>>) -> Result<Option<ForkCg>, KernelError
         _lock: lock,
     };
     for controller in cg.enabled_controllers() {
-        if let Some(css) = cg.css(controller)
-            && let Some(ops) = CGROUP_ROOT.get_controller(controller)
-        {
-            ops.can_fork(&css)?;
+        if let Some(css) = cg.css(controller) {
+            CGROUP_ROOT.get_controller(controller).can_fork(&css)?;
             fc.charged.push(controller);
         }
     }
@@ -1103,10 +1067,8 @@ impl Drop for ForkCg {
     /// Linux cgroup_cancel_fork
     fn drop(&mut self) {
         for &controller in &self.charged {
-            if let Some(css) = self.cg.css(controller)
-                && let Some(ops) = CGROUP_ROOT.get_controller(controller)
-            {
-                ops.cancel_fork(&css);
+            if let Some(css) = self.cg.css(controller) {
+                CGROUP_ROOT.get_controller(controller).cancel_fork(&css);
             }
         }
     }
