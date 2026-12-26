@@ -157,24 +157,11 @@ fn getdents(fd: crate::task::Fd, dirp: UserPtr<u8>, count: u64, fmt: Fmt) -> Ker
 }
 
 /// sys_mkdir - create a directory
-///
-/// Creates a new directory at the given path.
-///
-/// # Arguments
-/// * `pathname_ptr` - User pointer to path string
-/// * `mode` - Permission bits for the new directory
-///
 pub fn sys_mkdir(pathname_ptr: UserPtr<u8>, mode: u32) -> KernelResult<()> {
     sys_mkdirat(AT_FDCWD, pathname_ptr, mode)
 }
 
 /// sys_mkdirat - create a directory relative to directory fd
-///
-/// # Arguments
-/// * `dirfd` - Directory fd for relative paths, or AT_FDCWD
-/// * `pathname_ptr` - User pointer to path string
-/// * `mode` - Permission bits for the new directory
-///
 pub fn sys_mkdirat(dirfd: i32, pathname_ptr: UserPtr<u8>, mode: u32) -> KernelResult<()> {
     let p = filename_create(dirfd, &getname(pathname_ptr, false)?, true)?;
     // vfs_mkdir: permission and sticky bits only, then umask; init_owner

@@ -318,15 +318,6 @@ fn creat_existing(d: Path, flags: u32) -> Result<(Path, bool), KernelError> {
 
 /// sys_openat - open a file relative to a directory file descriptor
 /// (64-bit: every file is O_LARGEFILE, Linux force_o_largefile)
-///
-/// # Arguments
-/// * `dirfd` - Directory file descriptor, or AT_FDCWD for current directory
-/// * `path_ptr` - User pointer to path string
-/// * `flags` - Open flags (O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, etc.)
-/// * `mode` - File mode for O_CREAT (permission bits)
-///
-/// # Returns
-/// The new file descriptor
 pub fn sys_openat(
     dirfd: i32,
     path_ptr: UserPtr<u8>,

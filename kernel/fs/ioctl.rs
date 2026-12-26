@@ -157,15 +157,8 @@ pub fn put_fionread(arg: u64, n: i64) -> Result<i64, KernelError> {
 
 /// sys_ioctl - device control
 ///
-/// Performs device-specific control operations.
-///
-/// # Arguments
-/// * `fd` - File descriptor
-/// * `cmd` - Ioctl command number
-/// * `arg` - Command-specific argument (often a pointer)
-///
-/// # Returns
-/// The command's value (0 for most)
+/// Performs device-specific control operations; returns the command's
+/// value (0 for most).
 pub fn sys_ioctl(fd: crate::task::Fd, cmd: u32, arg: u64) -> crate::util::error::KernelResult<i64> {
     let cmd = IoctlCmd::from_raw(cmd);
     let file = super::io::fget(fd)?;

@@ -20,25 +20,12 @@ use super::mount::MountRef;
 
 // symlink, symlinkat syscalls
 
-/// sys_symlink - create a symbolic link
-///
-/// Creates a symbolic link named linkpath pointing to target.
-///
-/// # Arguments
-/// * `target_ptr` - User pointer to target path string
-/// * `linkpath_ptr` - User pointer to link path string
-///
+/// sys_symlink - create a symbolic link named linkpath pointing to target
 pub fn sys_symlink(target_ptr: UserPtr<u8>, linkpath_ptr: UserPtr<u8>) -> KernelResult<()> {
     sys_symlinkat(target_ptr, AT_FDCWD, linkpath_ptr)
 }
 
 /// sys_symlinkat - create a symbolic link relative to directory fd
-///
-/// # Arguments
-/// * `target_ptr` - User pointer to target path string
-/// * `newdirfd` - Directory fd for linkpath, or AT_FDCWD
-/// * `linkpath_ptr` - User pointer to link path string
-///
 ///
 /// Linux do_symlinkat: the target is a name too (ENOENT if empty), the
 /// link a new name (filename_create); a file system without symlinks
@@ -67,15 +54,8 @@ pub(super) fn no_op_eperm(e: KernelError) -> KernelError {
 
 /// sys_readlink - read value of a symbolic link
 ///
-/// Reads the target of a symbolic link into a buffer.
-///
-/// # Arguments
-/// * `path_ptr` - User pointer to path string
-/// * `buf_ptr` - User buffer to store the target
-/// * `bufsiz` - Size of the buffer
-///
-/// # Returns
-/// Number of bytes placed in buffer (not null-terminated)
+/// Returns the number of bytes placed in the buffer (not
+/// NUL-terminated).
 pub fn sys_readlink(
     path_ptr: UserPtr<u8>,
     buf_ptr: UserPtr<u8>,
@@ -86,14 +66,7 @@ pub fn sys_readlink(
 
 /// sys_readlinkat - read value of a symbolic link relative to directory fd
 ///
-/// # Arguments
-/// * `dirfd` - Directory fd for relative paths, or AT_FDCWD
-/// * `path_ptr` - User pointer to path string
-/// * `buf_ptr` - User buffer to store the target
-/// * `bufsiz` - Size of the buffer
-///
-/// # Returns
-/// Number of bytes placed in buffer (not null-terminated)
+/// Returns the number of bytes placed in the buffer.
 ///
 /// Linux do_readlinkat: bufsiz is an int (<= 0 is EINVAL); an empty path
 /// names dirfd itself (an O_PATH symlink), which if no symlink is ENOENT,
@@ -142,14 +115,7 @@ pub fn sys_readlinkat(
 
 // link, linkat syscalls
 
-/// sys_link - create a hard link
-///
-/// Creates a new name for an existing file.
-///
-/// # Arguments
-/// * `oldpath_ptr` - User pointer to existing path
-/// * `newpath_ptr` - User pointer to new path
-///
+/// sys_link - create a hard link: a new name for an existing file
 pub fn sys_link(oldpath_ptr: UserPtr<u8>, newpath_ptr: UserPtr<u8>) -> KernelResult<()> {
     sys_linkat(AT_FDCWD, oldpath_ptr, AT_FDCWD, newpath_ptr, 0)
 }
@@ -187,14 +153,8 @@ fn link_source(dirfd: i32, path_ptr: UserPtr<u8>, flags: i32) -> KernelResult<Pa
 
 /// sys_linkat - create a hard link relative to directory fds
 ///
-/// # Arguments
-/// * `olddirfd` - Directory fd for oldpath, or AT_FDCWD
-/// * `oldpath_ptr` - User pointer to existing path
-/// * `newdirfd` - Directory fd for newpath, or AT_FDCWD
-/// * `newpath_ptr` - User pointer to new path
-/// * `flags` - AT_SYMLINK_FOLLOW to follow a final symlink in oldpath,
-///   AT_EMPTY_PATH to link `olddirfd` itself
-///
+/// `flags`: AT_SYMLINK_FOLLOW to follow a final symlink in oldpath,
+/// AT_EMPTY_PATH to link `olddirfd` itself.
 pub fn sys_linkat(
     olddirfd: i32,
     oldpath_ptr: UserPtr<u8>,
@@ -233,10 +193,6 @@ pub fn sys_linkat(
 ///
 /// Removes a directory entry for a file. If this was the last link to the file
 /// and no processes have it open, the file is deleted.
-///
-/// # Arguments
-/// * `pathname_ptr` - User pointer to path string
-///
 pub fn sys_unlink(pathname_ptr: UserPtr<u8>) -> KernelResult<()> {
     sys_unlinkat(AT_FDCWD, pathname_ptr, 0)
 }
@@ -244,12 +200,6 @@ pub fn sys_unlink(pathname_ptr: UserPtr<u8>) -> KernelResult<()> {
 /// sys_unlinkat - delete a name relative to a directory file descriptor
 ///
 /// If AT_REMOVEDIR is specified in flags, performs rmdir instead of unlink.
-///
-/// # Arguments
-/// * `dirfd` - Directory file descriptor, or AT_FDCWD for current directory
-/// * `pathname_ptr` - User pointer to path string
-/// * `flags` - Flags (AT_REMOVEDIR to remove directory)
-///
 ///
 /// Linux unlinkat + do_unlinkat: only AT_REMOVEDIR is a flag; a last
 /// name of "/", "." or ".." is EISDIR
@@ -285,23 +235,11 @@ fn rename_flags_ok(flags: u32) -> bool {
 }
 
 /// sys_rename - rename a file
-///
-/// # Arguments
-/// * `oldpath_ptr` - User pointer to existing path
-/// * `newpath_ptr` - User pointer to new path
-///
 pub fn sys_rename(oldpath_ptr: UserPtr<u8>, newpath_ptr: UserPtr<u8>) -> KernelResult<()> {
     sys_renameat2(AT_FDCWD, oldpath_ptr, AT_FDCWD, newpath_ptr, 0)
 }
 
 /// sys_renameat - rename a file relative to directory fds
-///
-/// # Arguments
-/// * `olddirfd` - Directory fd for oldpath, or AT_FDCWD
-/// * `oldpath_ptr` - User pointer to existing path
-/// * `newdirfd` - Directory fd for newpath, or AT_FDCWD
-/// * `newpath_ptr` - User pointer to new path
-///
 pub fn sys_renameat(
     olddirfd: i32,
     oldpath_ptr: UserPtr<u8>,
@@ -311,15 +249,7 @@ pub fn sys_renameat(
     sys_renameat2(olddirfd, oldpath_ptr, newdirfd, newpath_ptr, 0)
 }
 
-/// sys_renameat2 - rename a file with flags
-///
-/// # Arguments
-/// * `olddirfd` - Directory fd for oldpath, or AT_FDCWD
-/// * `oldpath_ptr` - User pointer to existing path
-/// * `newdirfd` - Directory fd for newpath, or AT_FDCWD
-/// * `newpath_ptr` - User pointer to new path
-/// * `flags` - RENAME_NOREPLACE, RENAME_EXCHANGE, etc.
-///
+/// sys_renameat2 - rename a file with flags (RENAME_*)
 pub fn sys_renameat2(
     olddirfd: i32,
     oldpath_ptr: UserPtr<u8>,

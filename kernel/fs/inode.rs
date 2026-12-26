@@ -391,14 +391,8 @@ pub trait InodeOps: Send + Sync {
     /// Rename a file or directory
     ///
     /// Moves the entry named `old_name` from `old_dir` to `new_dir` with name `new_name`.
-    /// If `new_name` already exists in `new_dir`, it is replaced (unless flags prevent it).
-    ///
-    /// # Arguments
-    /// * `old_dir` - Source directory inode
-    /// * `old_name` - Name of entry to rename
-    /// * `new_dir` - Destination directory inode
-    /// * `new_name` - New name for the entry
-    /// * `flags` - RENAME_* flags (NOREPLACE, EXCHANGE, etc.)
+    /// If `new_name` already exists in `new_dir`, it is replaced (unless
+    /// `flags`, RENAME_*, prevent it).
     fn rename(
         &self,
         old_dir: &Inode,
@@ -457,28 +451,17 @@ pub trait InodeOps: Send + Sync {
 
     // Extended attribute operations
 
-    /// Get an extended attribute value
+    /// Get the value of extended attribute `name` (e.g. "user.foo")
     ///
-    /// # Arguments
-    /// * `inode` - The inode to get the attribute from
-    /// * `name` - The attribute name (e.g., "user.foo")
-    /// * `value` - Buffer to store the attribute value (empty to query size)
-    ///
-    /// # Returns
-    /// The size of the attribute value on success.
-    /// If `value` is empty, returns the size that would be needed.
+    /// Returns the size of the value; an empty `value` asks for the
+    /// size alone.
     fn getxattr(&self, inode: &Inode, name: &[u8], value: &mut [u8]) -> Result<usize, KernelError> {
         let _ = (inode, name, value);
         Err(KernelError::OperationNotSupported)
     }
 
-    /// Set an extended attribute value
-    ///
-    /// # Arguments
-    /// * `inode` - The inode to set the attribute on
-    /// * `name` - The attribute name (e.g., "user.foo")
-    /// * `value` - The attribute value
-    /// * `flags` - XATTR_CREATE (fail if exists) or XATTR_REPLACE (fail if not exists)
+    /// Set an extended attribute value; `flags`: XATTR_CREATE (fail if
+    /// it exists) or XATTR_REPLACE (fail if it does not)
     fn setxattr(
         &self,
         inode: &Inode,
@@ -490,25 +473,16 @@ pub trait InodeOps: Send + Sync {
         Err(KernelError::OperationNotSupported)
     }
 
-    /// List extended attribute names
+    /// List extended attribute names into `list`, each NUL-terminated
     ///
-    /// # Arguments
-    /// * `inode` - The inode to list attributes from
-    /// * `list` - Buffer to store null-separated attribute names (empty to query size)
-    ///
-    /// # Returns
-    /// The total size of all attribute names (including null terminators).
-    /// If `list` is empty, returns the size that would be needed.
+    /// Returns the size of all the names with their terminators; an
+    /// empty `list` asks for the size alone.
     fn listxattr(&self, inode: &Inode, list: &mut [u8]) -> Result<usize, KernelError> {
         let _ = (inode, list);
         Err(KernelError::OperationNotSupported)
     }
 
     /// Remove an extended attribute
-    ///
-    /// # Arguments
-    /// * `inode` - The inode to remove the attribute from
-    /// * `name` - The attribute name to remove
     fn removexattr(&self, inode: &Inode, name: &[u8]) -> Result<(), KernelError> {
         let _ = (inode, name);
         Err(KernelError::OperationNotSupported)

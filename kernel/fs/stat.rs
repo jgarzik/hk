@@ -303,10 +303,6 @@ fn st_flags(mnt_flags: u32, sb: &super::SuperBlock) -> u64 {
 
 /// sys_fstatfs - get filesystem statistics by file descriptor
 ///
-/// # Arguments
-/// * `fd` - File descriptor
-/// * `buf` - User pointer to statfs structure to fill
-///
 /// The fd first, the copy last (Linux fstatfs: fd_statfs, copy_to_user)
 pub fn sys_fstatfs(fd: crate::task::Fd, buf: UserPtr<LinuxStatFs>) -> KernelResult<()> {
     let file = fget_raw(fd)?;

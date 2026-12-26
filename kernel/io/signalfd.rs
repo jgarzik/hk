@@ -335,14 +335,8 @@ impl FileOps for SignalfdFileOps {
     }
 }
 
-/// Create a signalfd file
-///
-/// # Arguments
-/// * `mask` - Signal mask to monitor
-/// * `sfd_flags` - SFD_CLOEXEC | SFD_NONBLOCK
-///
-/// # Returns
-/// FileRef for the new signalfd
+/// Create a signalfd file reporting the signals of `mask`; `sfd_flags`
+/// are SFD_CLOEXEC | SFD_NONBLOCK
 pub fn create_signalfd(mask: SigSet, sfd_flags: i32) -> Result<FileRef, KernelError> {
     let signalfd = Signalfd::new(mask)?;
 

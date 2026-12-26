@@ -77,11 +77,7 @@ pub fn ftruncate_file(file: &File, length: i64) -> KernelResult<()> {
 /// Truncates the file referred to by fd to the specified length.
 /// If the file was larger, the extra data is discarded.
 /// If the file was shorter, it is extended with null bytes.
-///
-/// # Arguments
-/// * `fd` - File descriptor (must be open for writing)
-/// * `length` - New file length
-///
+/// `fd` must be open for writing.
 pub fn sys_ftruncate(fd: Fd, length: i64) -> KernelResult<()> {
     if length < 0 {
         return Err(KernelError::InvalidArgument);
@@ -91,11 +87,6 @@ pub fn sys_ftruncate(fd: Fd, length: i64) -> KernelResult<()> {
 }
 
 /// sys_truncate - truncate a file to a specified length by path
-///
-/// # Arguments
-/// * `path_ptr` - User pointer to path string
-/// * `length` - New file length
-///
 pub fn sys_truncate(path_ptr: UserPtr<u8>, length: i64) -> KernelResult<()> {
     if length < 0 {
         return Err(KernelError::InvalidArgument);
@@ -143,21 +134,8 @@ pub mod falloc_mode {
 
 /// sys_fallocate - manipulate file space
 ///
-/// Preallocates or deallocates space in a file without doing I/O.
-///
-/// # Arguments
-/// * `fd` - File descriptor (must be open for writing)
-/// * `mode` - Operation mode (0 = allocate, or FALLOC_FL_* flags)
-/// * `offset` - Starting offset in file
-/// * `len` - Length of region to manipulate
-///
-/// # Errors
-/// * -EBADF: fd is not a valid file descriptor or not open for writing
-/// * -EINVAL: Invalid mode, offset, or len
-/// * -ENODEV: fd does not refer to a regular file
-/// * -ESPIPE: fd refers to a pipe or socket
-/// * -ENOSPC: Not enough space on device
-/// * -EOPNOTSUPP: Filesystem does not support this operation
+/// Preallocates or deallocates space in a file without doing I/O
+/// (`mode`: 0 to allocate, or FALLOC_FL_* flags).
 ///
 /// Linux ksys_fallocate + vfs_fallocate: the argument and file checks in
 /// Linux's order, then the filesystem's op under i_rwsem
@@ -218,12 +196,6 @@ pub fn vfs_fallocate(file: &File, mode: i32, offset: i64, len: i64) -> KernelRes
 ///
 /// Creates a copy of the file descriptor oldfd, using the lowest-numbered
 /// unused file descriptor for the new descriptor.
-///
-/// # Arguments
-/// * `oldfd` - File descriptor to duplicate
-///
-/// # Returns
-/// The new file descriptor
 pub fn sys_dup(oldfd: Fd) -> KernelResult<Fd> {
     // Linux ksys_dup: fget_raw, then get_unused_fd_flags + fd_install
     let file = super::io::fget_raw(oldfd)?;
@@ -233,14 +205,7 @@ pub fn sys_dup(oldfd: Fd) -> KernelResult<Fd> {
 /// sys_dup2 - duplicate a file descriptor to a specific number
 ///
 /// Makes newfd be a copy of oldfd, closing newfd first if necessary.
-/// If oldfd == newfd, just checks that oldfd is valid.
-///
-/// # Arguments
-/// * `oldfd` - File descriptor to duplicate
-/// * `newfd` - Target file descriptor number
-///
-/// # Returns
-/// newfd
+/// If oldfd == newfd, just checks that oldfd is valid. Returns newfd.
 pub fn sys_dup2(oldfd: Fd, newfd: Fd) -> KernelResult<Fd> {
     // If oldfd == newfd, just verify oldfd is valid
     if oldfd == newfd {
@@ -255,16 +220,8 @@ pub fn sys_dup2(oldfd: Fd, newfd: Fd) -> KernelResult<Fd> {
 
 /// sys_dup3 - duplicate a file descriptor with flags
 ///
-/// Like dup2, but with additional flags. Currently only O_CLOEXEC is supported.
-/// Unlike dup2, returns EINVAL if oldfd == newfd.
-///
-/// # Arguments
-/// * `oldfd` - File descriptor to duplicate
-/// * `newfd` - Target file descriptor number
-/// * `flags` - Flags (only O_CLOEXEC supported)
-///
-/// # Returns
-/// newfd
+/// Like dup2, but with flags (O_CLOEXEC is the only one, as in Linux).
+/// Unlike dup2, returns EINVAL if oldfd == newfd. Returns newfd.
 pub fn sys_dup3(oldfd: Fd, newfd: Fd, flags: u32) -> KernelResult<Fd> {
     // Only O_CLOEXEC is valid for dup3; dup3 requires oldfd != newfd
     // (unlike dup2)
@@ -298,32 +255,16 @@ fn dup_to(oldfd: Fd, newfd: Fd, fd_flags: u32) -> KernelResult<Fd> {
 ///
 /// Creates a pipe, a unidirectional data channel that can be used for
 /// interprocess communication. The array pipefd is used to return two
-/// file descriptors referring to the ends of the pipe.
-///
-/// # Arguments
-/// * `pipefd` - Pointer to int[2] array. pipefd[0] = read end, pipefd[1] = write end
-///
-/// # Returns
-/// * 0 on success
-/// * -EFAULT if pipefd is invalid
-/// * -EMFILE if too many file descriptors
+/// file descriptors referring to the ends of the pipe: pipefd[0] the
+/// read end, pipefd[1] the write end.
 pub fn sys_pipe(pipefd: UserPtr<[i32; 2]>) -> KernelResult<()> {
     sys_pipe2(pipefd, 0)
 }
 
 /// pipe2 - create a pipe with flags
 ///
-/// Like pipe(), but additionally allows flags to be specified.
-///
-/// # Arguments
-/// * `pipefd` - Pointer to int[2] array
-/// * `flags` - O_CLOEXEC | O_NONBLOCK | O_DIRECT (packet mode)
-///
-/// # Returns
-/// * 0 on success
-/// * -EFAULT if pipefd is invalid
-/// * -EINVAL if invalid flags
-/// * -EMFILE if too many file descriptors
+/// Like pipe(), with `flags`: O_CLOEXEC | O_NONBLOCK | O_DIRECT (packet
+/// mode).
 pub fn sys_pipe2(pipefd: UserPtr<[i32; 2]>, flags: u32) -> KernelResult<()> {
     use crate::fs::file::flags::{O_CLOEXEC, O_DIRECT, O_NONBLOCK};
     use crate::io::pipe::{FD_CLOEXEC, create_pipe};
@@ -411,12 +352,9 @@ fn path_cmd(cmd: i32) -> bool {
 
 /// sys_fcntl - file control operations
 ///
-/// # Returns
-/// * F_DUPFD/F_DUPFD_CLOEXEC: the new fd
-/// * F_GETFD: fd flags (FD_CLOEXEC)
-/// * F_GETFL: file status flags
-/// * F_GETOWN: the owner (a process group negative)
-/// * others: 0
+/// Returns the new fd for F_DUPFD and F_DUPFD_CLOEXEC, the fd flags
+/// (FD_CLOEXEC) for F_GETFD, the file status flags for F_GETFL, the
+/// owner (a process group negative) for F_GETOWN, 0 for the others.
 pub fn sys_fcntl(fd: Fd, cmd: i32, arg: u64) -> KernelResult<i64> {
     use fcntl_cmd::*;
 

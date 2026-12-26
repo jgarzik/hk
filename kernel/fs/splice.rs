@@ -51,17 +51,9 @@ const SPLICE_F_ALL: u32 = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SP
 
 /// Link pipe buffers for tee() operation
 ///
-/// Duplicates data from source pipe to destination pipe without consuming
-/// the source. This is done by incrementing page refcounts.
-///
-/// # Arguments
-/// * `src` - Source pipe
-/// * `dst` - Destination pipe
-/// * `len` - Maximum bytes to tee
-/// * `_flags` - Splice flags
-///
-/// # Returns
-/// Number of bytes tee'd
+/// Duplicates up to `len` bytes from source pipe to destination pipe
+/// without consuming the source: the buffers share the pages. Returns
+/// the number of bytes duplicated.
 pub fn link_pipe(src: &Pipe, dst: &Pipe, len: usize, _flags: u32) -> Result<usize, KernelError> {
     if core::ptr::eq(src, dst) {
         return Err(KernelError::InvalidArgument);
@@ -164,18 +156,9 @@ fn write_back_offset(
 
 /// sys_splice - move data between file and pipe
 ///
-/// At least one of fd_in or fd_out must be a pipe.
-///
-/// # Arguments
-/// * `fd_in` - Input file descriptor
-/// * `off_in` - Offset for input (NULL=0 to use file position)
-/// * `fd_out` - Output file descriptor
-/// * `off_out` - Offset for output (NULL=0 to use file position)
-/// * `len` - Maximum bytes to transfer
-/// * `flags` - Splice flags
-///
-/// # Returns
-/// Number of bytes transferred, or negative errno
+/// At least one of fd_in or fd_out must be a pipe. A NULL `off_in` or
+/// `off_out` uses the file position. Returns the number of bytes
+/// transferred.
 pub fn sys_splice(
     fd_in: crate::task::Fd,
     off_in: UserPtr<i64>,
@@ -513,16 +496,8 @@ fn pipe_page(gfp: Gfp) -> Option<Arc<PipePage>> {
 
 /// sys_tee - duplicate pipe content
 ///
-/// Both fd_in and fd_out must be pipes.
-///
-/// # Arguments
-/// * `fd_in` - Input pipe file descriptor
-/// * `fd_out` - Output pipe file descriptor
-/// * `len` - Maximum bytes to duplicate
-/// * `flags` - Splice flags
-///
-/// # Returns
-/// Number of bytes duplicated, or negative errno
+/// Both fd_in and fd_out must be pipes. Returns the number of bytes
+/// duplicated.
 pub fn sys_tee(
     fd_in: crate::task::Fd,
     fd_out: crate::task::Fd,
@@ -566,14 +541,7 @@ pub fn sys_tee(
 
 /// sys_vmsplice - splice user pages into pipe
 ///
-/// # Arguments
-/// * `fd` - Pipe file descriptor
-/// * `iov` - User iovec array pointer
-/// * `nr_segs` - Number of iovec entries
-/// * `flags` - Splice flags
-///
-/// # Returns
-/// Number of bytes spliced, or negative errno
+/// Returns the number of bytes spliced.
 pub fn sys_vmsplice(
     fd: crate::task::Fd,
     iov: UserPtr<IoVec>,
@@ -657,14 +625,8 @@ fn page_from_user(addr: u64, len: u64) -> KernelResult<PipeBuffer> {
 
 /// sys_sendfile64 - send file data to socket/file
 ///
-/// # Arguments
-/// * `out_fd` - Output file descriptor (usually socket)
-/// * `in_fd` - Input file descriptor
-/// * `offset` - Pointer to offset (NULL=0 to use file position)
-/// * `count` - Number of bytes to send
-///
-/// # Returns
-/// Number of bytes sent, or negative errno
+/// A NULL `offset` uses `in_fd`'s file position. Returns the number of
+/// bytes sent.
 pub fn sys_sendfile64(
     out_fd: crate::task::Fd,
     in_fd: crate::task::Fd,

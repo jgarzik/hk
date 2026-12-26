@@ -205,16 +205,8 @@ pub const IOPRIO_WHO_USER: i32 = 3;
 
 /// sys_ioprio_set - set I/O scheduling class and priority
 ///
-/// # Arguments
-/// * `which` - IOPRIO_WHO_PROCESS, IOPRIO_WHO_PGRP, or IOPRIO_WHO_USER
-/// * `who` - ID (pid, pgid, or uid) or 0 for current
-/// * `ioprio` - I/O priority value (class << 13 | level)
-///
-/// # Returns
-/// * 0 on success
-/// * -EINVAL for invalid arguments
-/// * -ESRCH if target not found
-/// * -EPERM if not permitted
+/// `which` is an IOPRIO_WHO_* and `who` the pid, pgid or uid it names
+/// (0: the caller's); `ioprio` is class << 13 | level.
 pub fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> KernelResult<()> {
     let ioprio = ioprio as u16;
     ioprio_check_cap(ioprio)?;
@@ -279,14 +271,8 @@ fn ioprio_owner_ok(t: &Task) -> bool {
 
 /// sys_ioprio_get - get I/O scheduling class and priority
 ///
-/// # Arguments
-/// * `which` - IOPRIO_WHO_PROCESS, IOPRIO_WHO_PGRP, or IOPRIO_WHO_USER
-/// * `who` - ID (pid, pgid, or uid) or 0 for current
-///
-/// # Returns
-/// * I/O priority value on success (class << 13 | level)
-/// * -EINVAL for invalid arguments
-/// * -ESRCH if target not found
+/// `which` is an IOPRIO_WHO_* and `who` the pid, pgid or uid it names
+/// (0: the caller's); the value returned is class << 13 | level.
 pub fn sys_ioprio_get(which: i32, who: i32) -> KernelResult<i64> {
     match which {
         IOPRIO_WHO_PROCESS => {

@@ -243,14 +243,7 @@ impl FileOps for EventfdFileOps {
     }
 }
 
-/// Create an eventfd file
-///
-/// # Arguments
-/// * `initval` - Initial counter value
-/// * `flags` - EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE
-///
-/// # Returns
-/// FileRef for the new eventfd
+/// Create an eventfd file with counter `initval`; `efd_flags` are EFD_*
 pub fn create_eventfd(initval: u64, efd_flags: i32) -> Result<FileRef, KernelError> {
     let eventfd = Eventfd::new(initval, efd_flags)?;
 

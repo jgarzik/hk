@@ -119,10 +119,6 @@ pub fn open_exec(path: Path) -> KernelResult<FileRef> {
 /// Returns the held locks; `trap()` is the parent that is an ancestor
 /// of the other, if one is: the source may not move into its own
 /// subtree.
-///
-/// # Arguments
-/// * `p1` - First directory dentry (typically old_parent)
-/// * `p2` - Second directory dentry (typically new_parent)
 pub fn lock_rename(p1: &DentryRef, p2: &DentryRef) -> RenameLock {
     let lock = |d: &DentryRef| d.get_inode().map(|i| i.lock_arc());
     let mut g = RenameLock {

@@ -845,13 +845,7 @@ impl FileOps for InotifyFileOps {
 
 // Syscall Interface
 
-/// Create a new inotify instance
-///
-/// # Arguments
-/// * `in_flags` - IN_CLOEXEC | IN_NONBLOCK
-///
-/// # Returns
-/// FileRef for the new inotify fd
+/// Create a new inotify instance; `in_flags` are IN_CLOEXEC | IN_NONBLOCK
 pub fn create_inotify(in_flags: i32) -> Result<FileRef, KernelError> {
     let inotify = Inotify::new()?;
 

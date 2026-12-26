@@ -52,13 +52,7 @@ pub fn sys_fchdir(fd: crate::task::Fd) -> KernelResult<()> {
 ///
 /// Changes the root directory of the calling process to the directory
 /// specified in path. This call does not change the current working directory.
-///
-/// # Errors
-/// * EFAULT - Invalid user pointer
-/// * ENOENT - Path not found
-/// * ENOTDIR - Path is not a directory
-/// * EACCES - No execute permission on path
-/// * EPERM - Caller lacks CAP_SYS_CHROOT capability
+/// EPERM without CAP_SYS_CHROOT.
 pub fn sys_chroot(path_ptr: UserPtr<u8>) -> KernelResult<()> {
     let path = chdir_target(path_ptr)?;
     // CAP_SYS_CHROOT is checked after the lookup, like Linux
@@ -73,13 +67,9 @@ pub fn sys_chroot(path_ptr: UserPtr<u8>) -> KernelResult<()> {
 
 /// sys_getcwd - get current working directory
 ///
-/// Returns the absolute pathname of the current working directory.
-///
-/// # Returns
-/// Length of the pathname (including null terminator); errors:
-/// - EFAULT: Invalid buffer address
-/// - ENOENT: Current directory doesn't exist
-/// - ERANGE: Buffer too small for pathname
+/// Copies out the absolute pathname of the current working directory
+/// and returns its length with the NUL terminator: ERANGE if the
+/// buffer is too small, ENOENT if the directory was removed.
 pub fn sys_getcwd(buf: UserPtr<u8>, size: u64) -> KernelResult<usize> {
     let fs = current_fs().ok_or(KernelError::NotFound)?;
 

@@ -231,14 +231,8 @@ impl Clone for FileLock {
 
 /// sys_flock - apply or remove an advisory lock on an open file
 ///
-/// # Arguments
-/// * `fd` - File descriptor
-/// * `operation` - Lock operation (LOCK_SH, LOCK_EX, LOCK_UN, optionally OR'd with LOCK_NB)
-///
-/// # Errors
-/// * EBADF: fd is not an open file descriptor
-/// * EINVAL: operation is invalid
-/// * EWOULDBLOCK: LOCK_NB was specified and lock is held by another
+/// `operation` is LOCK_SH, LOCK_EX or LOCK_UN, optionally with LOCK_NB:
+/// EWOULDBLOCK then if another open file description holds the lock.
 pub fn sys_flock(fd: crate::task::Fd, operation: i32) -> KernelResult<()> {
     // Validate operation - must be exactly one of SH, EX, or UN, with optional NB
     let lock_op = operation & !LOCK_NB;
