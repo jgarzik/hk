@@ -1039,6 +1039,11 @@ pub fn flush_workqueue_sync(wq: &'static Workqueue) {
         flush_workqueue(wq);
         return;
     }
+    assert!(
+        !wq.worker_is_current(),
+        "flush_workqueue_sync: the {} worker waits for its own queue",
+        wq.name
+    );
     let done = arc_nofail(Completion::new());
     let d = done.clone();
     let barrier = arc_nofail(IrqSpinlock::new(Work::new(move || d.complete_all())));
