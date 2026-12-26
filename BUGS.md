@@ -982,7 +982,7 @@ wait for or refuse pages pinned by other references (Linux
   (fail_futex, fail_usercopy, fail_make_request, fail_io_timeout,
   fail_function).
 - The heap's page refills (`mm::slab` `KernelPages`, `mm::vmalloc`
-  `alloc`) pass `Gfp::NOFAIL`, so fail_page_alloc never fails a
+  `alloc`) pass `Gfp::HEAP`, so fail_page_alloc never fails a
   kmalloc's slab refill as in Linux: the heap also serves infallible
   allocations, whose failure panics (failslab covers its fallible
   ones).
@@ -1016,7 +1016,8 @@ wait for or refuse pages pinned by other references (Linux
   page (BLKBSZSET up to 64K) gives its cache page-sized buffers, and
   bdev_getblk of such a block is EINVAL (Linux makes large folios of
   one block each, mapping_set_folio_min_order).
-- No __GFP_NOFAIL: bread and bdev_getblk fail ENOMEM when the
+- No __GFP_NOFAIL (the page allocator has no such flag, the heap no
+  per-call flags): bread and bdev_getblk fail ENOMEM when the
   device-cache page or its buffers cannot be allocated
   (`getblk_slow`), where Linux's (__bread_gfp, __getblk) retry until
   they can; their callers return it.

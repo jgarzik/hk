@@ -322,9 +322,9 @@ pub fn alloc(size: usize) -> *mut u8 {
     // SAFETY: the pages (and guard page) just taken from AREA, ours
     // alone until put back
     let mut area = unsafe { VmArea::new(va_of(p), pages) };
-    // NOFAIL: the heap's large blocks (its only user), as its slab
-    // pages (`mm::alloc::slab`)
-    let gfp = crate::mm::alloc::page_alloc::Gfp::KERNEL | crate::mm::alloc::page_alloc::Gfp::NOFAIL;
+    // The heap's large blocks (its only user), as its slab pages
+    // (`mm::alloc::slab`)
+    let gfp = crate::mm::alloc::page_alloc::Gfp::KERNEL | crate::mm::alloc::page_alloc::Gfp::HEAP;
     for i in 0..pages {
         let ok = crate::FRAME_ALLOCATOR.alloc_gfp(gfp).is_some_and(|pa| {
             // SAFETY: a fresh frame, ours, handed to the area

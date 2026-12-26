@@ -45,8 +45,10 @@ const KEEP_EMPTY: usize = 2;
 /// Where slabs come from: the page allocator through the direct map
 /// (host tests use their own)
 pub trait SlabPages: Sync {
-    /// A naturally aligned block of 2^order pages (its virtual address)
-    fn alloc(&self, order: u32) -> Option<usize>;
+    /// A naturally aligned block of 2^order pages (its virtual
+    /// address), with `gfp` added to the heap's own flags
+    /// (`Gfp::NORETRY` from a caller with a fallback)
+    fn alloc(&self, order: u32, gfp: Gfp) -> Option<usize>;
     /// Give back a block from `alloc`
     fn free(&self, base: usize, order: u32);
     /// The struct page of the block at `base`
@@ -374,8 +376,8 @@ impl KmemCache {
     // Slabs from the page allocator
 
     /// A new slab, all objects free, on the empty list
-    fn grow(&self) -> bool {
-        let Some(base) = self.src.alloc(self.order) else {
+    fn grow(&self, gfp: Gfp) -> bool {
+        let Some(base) = self.src.alloc(self.order, gfp) else {
             return false;
         };
         let pg = self.head(base);
@@ -516,6 +518,12 @@ impl KmemCache {
     /// GFP_KERNEL (reclaiming) where the caller may sleep (Linux
     /// cache_grow_begin enables interrupts for a blocking allocation).
     pub fn alloc(&self) -> *mut u8 {
+        self.alloc_gfp(Gfp::empty())
+    }
+
+    /// [`Self::alloc`] with `gfp` added to the flags of a new slab's
+    /// pages, if one has to be made
+    pub fn alloc_gfp(&self, gfp: Gfp) -> *mut u8 {
         loop {
             let obj = {
                 let _irq = local_irq_guard();
@@ -535,7 +543,7 @@ impl KmemCache {
             if obj != 0 {
                 return obj as *mut u8;
             }
-            if !self.grow() {
+            if !self.grow(gfp) {
                 return core::ptr::null_mut();
             }
         }
@@ -627,10 +635,8 @@ pub(crate) fn heap_gfp() -> Gfp {
 }
 
 impl SlabPages for KernelPages {
-    fn alloc(&self, order: u32) -> Option<usize> {
-        // NOFAIL: the heap backs infallible allocations, its failure a
-        // panic; failslab injects into its fallible ones
-        let pa = crate::FRAME_ALLOCATOR.alloc_pages(order, heap_gfp() | Gfp::NOFAIL)?;
+    fn alloc(&self, order: u32, gfp: Gfp) -> Option<usize> {
+        let pa = crate::FRAME_ALLOCATOR.alloc_pages(order, heap_gfp() | Gfp::HEAP | gfp)?;
         Some(crate::arch::phys_to_virt(pa) as usize)
     }
 
@@ -794,16 +800,16 @@ fn cache_for(size: usize, align: usize) -> Option<&'static KmemCache> {
     kmalloc_index(size, align).map(|i| &KMALLOC[i])
 }
 
-/// Allocate for `layout` (null if out of memory)
-pub fn kmalloc(size: usize, align: usize) -> *mut u8 {
+/// Allocate for `layout` (null if out of memory), with `gfp` added to
+/// the heap's flags for the pages it takes (`Gfp::NORETRY` from a
+/// caller with a fallback: Linux kvmalloc's kmalloc attempt)
+pub fn kmalloc(size: usize, align: usize, gfp: Gfp) -> *mut u8 {
     match cache_for(size, align) {
-        Some(c) => c.alloc(),
+        Some(c) => c.alloc_gfp(gfp),
         None => {
             let order = large_order(size, align);
-            // NOFAIL as the slab refills: the heap backs infallible
-            // allocations too (fallible callers have failslab)
             crate::FRAME_ALLOCATOR
-                .alloc_pages(order, heap_gfp() | Gfp::NOFAIL)
+                .alloc_pages(order, heap_gfp() | Gfp::HEAP | gfp)
                 .map_or(core::ptr::null_mut(), crate::arch::phys_to_virt)
         }
     }
@@ -963,7 +969,7 @@ pub mod tests {
     pub static HOST_PAGES: HostPages = HostPages::empty();
 
     impl SlabPages for HostPages {
-        fn alloc(&self, order: u32) -> Option<usize> {
+        fn alloc(&self, order: u32, _gfp: Gfp) -> Option<usize> {
             let l = Layout::from_size_align(4096 << order, 4096 << order).unwrap();
             // SAFETY: non-zero power-of-two layout for host test slab page.
             let p = unsafe { std::alloc::alloc(l) } as usize;
@@ -1249,7 +1255,7 @@ pub mod tests {
             if let Some(o) = c.list_alloc(&mut c.list_lock.lock()) {
                 break o;
             }
-            assert!(c.grow());
+            assert!(c.grow(Gfp::empty()));
         };
         let v: Vec<usize> = (0..500).map(|_| take()).collect();
         for o in v {

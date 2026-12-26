@@ -271,17 +271,27 @@ impl KernelAlloc {
 /// Largest block the slab serves (its biggest page order)
 const SLAB_MAX: usize = 4096 << crate::mm::alloc::page_alloc::MAX_ORDER;
 
-/// kvmalloc: the slab, else vmalloc for a block it cannot serve
+/// kvmalloc: the slab, else vmalloc for a block it cannot serve (Linux
+/// kvmalloc_node). Where vmalloc can step in (more than a page, of no
+/// more than page alignment), the contiguous attempt does not insist:
+/// one round of reclaim, no OOM kill, no warning (Linux
+/// kmalloc_gfp_adjust: __GFP_NORETRY | __GFP_NOWARN).
 fn kvmalloc(layout: Layout) -> *mut u8 {
+    use crate::mm::alloc::page_alloc::Gfp;
     let (size, align) = (layout.size(), layout.align());
+    let fallback = size > 4096 && align <= 4096;
     if size <= SLAB_MAX {
-        let p = crate::mm::alloc::slab::kmalloc(size, align);
-        // One page or less: vmalloc could not do better
-        if !p.is_null() || size <= 4096 {
+        let gfp = if fallback {
+            Gfp::NORETRY | Gfp::NOWARN
+        } else {
+            Gfp::empty()
+        };
+        let p = crate::mm::alloc::slab::kmalloc(size, align, gfp);
+        if !p.is_null() || !fallback {
             return p;
         }
     }
-    if align > 4096 {
+    if !fallback {
         return core::ptr::null_mut();
     }
     crate::mm::alloc::vmalloc::alloc(size)
@@ -302,7 +312,7 @@ pub fn kzalloc(size: usize) -> Option<core::ptr::NonNull<u8>> {
         unsafe { alloc::alloc::alloc(Layout::array::<u8>(size).ok()?) }
     } else {
         crate::sync::lockdep::might_alloc(size, 1);
-        crate::mm::alloc::slab::kmalloc(size, 1)
+        crate::mm::alloc::slab::kmalloc(size, 1, crate::mm::alloc::page_alloc::Gfp::empty())
     };
     let p = core::ptr::NonNull::new(p)?;
     // SAFETY: `size` bytes, just allocated for us

@@ -126,8 +126,8 @@ impl Pgdat {
     /// how far down the next goes. On failure an allocation from thread
     /// context (`Gfp::RECLAIM`) drains the per-CPU lists, reclaims and
     /// tries again, and when reclaim frees nothing the OOM killer runs
-    /// and it tries again (Linux __alloc_pages_slowpath; `Gfp::NOFAIL`
-    /// until it has a block); atomic and
+    /// and it tries again (Linux __alloc_pages_slowpath; with
+    /// `Gfp::NORETRY` one round of reclaim is all); atomic and
     /// opportunistic ones (a huge page the fault can do without) fail
     /// at once.
     #[track_caller]
@@ -165,17 +165,22 @@ impl Pgdat {
             self.drain_all();
             return self.get_page_from_freelist(order, gfp, true);
         }
-        let nofail = gfp.contains(Gfp::NOFAIL);
-        let mut since = None;
+        // "Do not loop if specifically requested": the caller has a
+        // fallback, which beats waiting and killing
+        let noretry = gfp.contains(Gfp::NORETRY);
         loop {
             // What this round's attempts may take from the reserves
             // (Linux: alloc_flags, set at "retry")
             let oom_reserves = matches!(reserves(), Reserves::Oom);
-            if let Some(p) = self.reclaim_retry(order, gfp) {
+            let rounds = if noretry { 1 } else { MAX_RECLAIM_RETRIES };
+            if let Some(p) = self.reclaim_retry(order, gfp, rounds) {
                 return Some(p);
             }
+            if noretry {
+                return None;
+            }
             // "Reclaim has failed us, start killing things"
-            let progress = match self.may_oom(order, gfp, &mut since) {
+            let progress = match self.may_oom(order, gfp) {
                 MayOom::Page(p) => return Some(p),
                 MayOom::Progress => true,
                 MayOom::NoProgress => false,
@@ -184,30 +189,18 @@ impl Pgdat {
             // an OOM victim that had its reserves this round does not
             // go round again ("Avoid allocations with no watermarks
             // from looping endlessly")
-            if progress && !oom_reserves {
-                continue;
-            }
-            if !nofail {
+            if !progress || oom_reserves {
                 return None;
             }
-            // "Make sure that __GFP_NOFAIL request doesn't leak out and
-            // make sure we always retry", helped by half of the minimum
-            // reserve (Linux ALLOC_MIN_RESERVE) and no more, which
-            // "could deplete whole memory reserves"
-            if let Some(p) = self.rmqueue_above(order, gfp, |z| Some(z.wmark(Wmark::Min) / 2)) {
-                return Some(p);
-            }
-            #[cfg(not(test))]
-            crate::task::sched::yield_now();
         }
     }
 
     /// Linux order: reclaim, drain, retry (should_reclaim_retry): allow up
     /// to 2 zero-progress rounds while aging clears initial PTE accessed
-    /// bits before giving up, at most MAX_RECLAIM_RETRIES total rounds.
-    fn reclaim_retry(&self, order: u32, gfp: Gfp) -> Option<u64> {
+    /// bits before giving up, at most `rounds` total rounds.
+    fn reclaim_retry(&self, order: u32, gfp: Gfp, rounds: usize) -> Option<u64> {
         let mut no_progress = 0usize;
-        for _ in 0..MAX_RECLAIM_RETRIES {
+        for _ in 0..rounds {
             let freed = direct_reclaim(gfp.zone_type());
             self.drain_all();
             if let Some(p) = self.get_page_from_freelist(order, gfp, true) {
@@ -232,18 +225,13 @@ impl Pgdat {
     /// kill that ran meanwhile satisfies; then the OOM killer, unless
     /// it would not help (an order above [`COSTLY_ORDER`], a
     /// ZONE_DMA32-only allocation: no progress). A kill, or one under
-    /// way, is progress, and so is anything for `Gfp::NOFAIL`, which
-    /// then gets one attempt at the whole reserve ("Help non-failing
-    /// allocations by giving them access to memory reserves"). The
-    /// caller goes round again after a tick, in which the victim gets
-    /// the CPU (Linux sleeps that tick in should_reclaim_retry).
-    ///
-    /// `since` is the tick this allocation first got here: a victim
-    /// that does not die within [`OOM_WAIT_TICKS`] (it waits for a lock
-    /// this caller holds, say) fails the allocation, where Linux's
-    /// oom_reaper would free its memory and let the next victim be
-    /// chosen.
-    fn may_oom(&self, order: u32, gfp: Gfp, since: &mut Option<u64>) -> MayOom {
+    /// way, is progress: the caller goes round again after a tick, in
+    /// which the victim gets the CPU (Linux sleeps that tick in
+    /// should_reclaim_retry). A victim that cannot die (it waits for a
+    /// lock this caller holds, say) does not hold the caller for ever:
+    /// `oom_reaper` takes its memory, or gives up on it, and the next
+    /// round finds memory or the next victim.
+    fn may_oom(&self, order: u32, gfp: Gfp) -> MayOom {
         use crate::mm::reclaim::oom_kill::{OomResult, OomScope, oom_trylock, out_of_memory};
         use crate::task::sched::{get_ticks, sleep_current_until};
         let Some(lock) = oom_trylock() else {
@@ -258,25 +246,17 @@ impl Pgdat {
         if order > COSTLY_ORDER || gfp.zone_type() != ZoneType::Normal {
             return MayOom::NoProgress;
         }
-        let nofail = gfp.contains(Gfp::NOFAIL);
-        if out_of_memory(lock, OomScope::System) == OomResult::NoVictim && !nofail {
+        if out_of_memory(lock, OomScope::System) == OomResult::NoVictim {
             return MayOom::NoProgress;
         }
-        if nofail && let Some(p) = self.rmqueue_above(order, gfp, |_| None) {
-            return MayOom::Page(p);
-        }
-        let now = get_ticks();
-        if !nofail && now - *since.get_or_insert(now) > OOM_WAIT_TICKS {
-            return MayOom::NoProgress;
-        }
-        sleep_current_until(now + 1);
+        sleep_current_until(get_ticks() + 1);
         MayOom::Progress
     }
 
     /// One attempt from each zone `gfp` may use, highest first, that
     /// leaves the zone `mark` pages and its lowmem reserve free; `None`
     /// takes whatever the zone has (Linux get_page_from_freelist with
-    /// the watermark its alloc_flags name, ALLOC_NO_WATERMARKS)
+    /// the watermark its alloc_flags name; ALLOC_NO_WATERMARKS)
     fn rmqueue_above(
         &self,
         order: u32,
@@ -427,15 +407,9 @@ const MAX_RECLAIM_RETRIES: usize = 16;
 /// PAGE_ALLOC_COSTLY_ORDER)
 const COSTLY_ORDER: u32 = 3;
 
-/// How long one allocation waits for OOM victims to die: 3 s, about
-/// what Linux's oom_reaper gives a victim before it lets go of it
-/// (OOM_REAPER_DELAY and its retries)
-const OOM_WAIT_TICKS: u64 = 3000 / crate::task::sched::TICK_MS;
-
 /// What the OOM step of the slowpath came to (`Pgdat::may_oom`)
 enum MayOom {
-    /// An attempt under the OOM lock, or a `Gfp::NOFAIL` one at the
-    /// reserves after the kill, got a block
+    /// The attempt under the OOM lock got a block
     Page(u64),
     /// A kill made, or one under way (Linux did_some_progress)
     Progress,
@@ -594,9 +568,7 @@ mod tests {
 
     /// The reserves below the minimum watermark go in the steps Linux
     /// gives them out in: none to a plain allocation, half to an OOM
-    /// victim or a `Gfp::NOFAIL` retry (ALLOC_OOM, ALLOC_MIN_RESERVE),
-    /// all to a `Gfp::NOFAIL` allocation after a kill and to reclaim
-    /// (ALLOC_NO_WATERMARKS)
+    /// victim (ALLOC_OOM), all to reclaim (ALLOC_NO_WATERMARKS)
     #[test]
     fn reserves_in_steps() {
         let t = split_node(0, 4096);

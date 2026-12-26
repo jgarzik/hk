@@ -69,12 +69,17 @@ bitflags::bitflags! {
         const MOVABLE = 1 << 5;
         /// Failure is expected; do not report it
         const NOWARN = 1 << 6;
-        /// The caller cannot handle a failure (Linux __GFP_NOFAIL): the
-        /// heap's own page refills, which back its infallible
-        /// allocations (failing them panics). Consulted only by fault
-        /// injection (`fault_inject`); the allocator does not retry for
-        /// it.
-        const NOFAIL = 1 << 7;
+        /// A page for the kernel heap (a slab's pages, a large block,
+        /// a vmalloc'ed one): fail_page_alloc leaves it alone
+        /// (`fault_inject`), because the heap also backs allocations
+        /// that cannot report a failure and panic; failslab covers its
+        /// fallible ones. Nothing else: the allocation fails as any
+        /// other (hk has no __GFP_NOFAIL).
+        const HEAP = 1 << 7;
+        /// The caller has a fallback: one round of reclaim, no retry
+        /// and no OOM kill (Linux __GFP_NORETRY; kvmalloc's contiguous
+        /// attempt, which falls back to vmalloc)
+        const NORETRY = 1 << 10;
         /// User data, highmem on 32-bit (Linux __GFP_HIGHMEM, part of
         /// GFP_HIGHUSER): a 64-bit kernel has no highmem zone, so only
         /// fault injection (fail_page_alloc's ignore-gfp-highmem) reads

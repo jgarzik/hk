@@ -9,8 +9,7 @@
 //! The injection points are Linux's two allocation ones:
 //! - failslab ([`should_failslab`]): the heap's fallible allocations
 //!   (`kalloc::try_box`, `try_arc`, `try_arc_cyclic`, `kmem`'s growth;
-//!   Linux slab_pre_alloc_hook). The `*_nofail` forms never get there
-//!   (Linux __GFP_NOFAIL).
+//!   Linux slab_pre_alloc_hook). The `*_nofail` forms never get there.
 //! - fail_page_alloc ([`should_fail_alloc_page`]): the page allocator
 //!   (Linux prepare_alloc_pages), coherent DMA memory included (Linux
 //!   dma-direct allocates pages).
@@ -120,9 +119,6 @@ fn should_fail_ex() -> bool {
 /// handler, else GFP_KERNEL).
 pub fn should_failslab() -> bool {
     let gfp = crate::mm::alloc::slab::heap_gfp();
-    if gfp.contains(Gfp::NOFAIL) {
-        return false;
-    }
     // A host test's countdown takes allocations that may sleep too (a
     // boot test sets ignore-gfp-wait to N for the same)
     if !cfg!(test) && FAILSLAB.ignore_gfp_reclaim.load(Relaxed) && gfp.contains(Gfp::RECLAIM) {
@@ -138,7 +134,8 @@ pub fn should_fail_alloc_page(gfp: Gfp, order: u32) -> bool {
     if order < f.min_order.load(Relaxed) {
         return false;
     }
-    if gfp.contains(Gfp::NOFAIL) {
+    // The heap's own pages: see `Gfp::HEAP`
+    if gfp.contains(Gfp::HEAP) {
         return false;
     }
     if f.ignore_gfp_highmem.load(Relaxed) && gfp.contains(Gfp::HIGHMEM) {
