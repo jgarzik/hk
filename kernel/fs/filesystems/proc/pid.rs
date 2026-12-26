@@ -1478,11 +1478,11 @@ fn readdir_emit_fds(t: &TaskRef, ino_base: u64, file_type: FileType, ctx: &mut D
 // `/proc/<pid>/task` Directory Ops
 // ============================================================================
 
-/// Live threads of task `t`'s thread group visible in `ns`.
+/// Live threads of task `t`'s thread group visible in `ns`; ENOMEM
 fn group_threads(
     t: &crate::task::Task,
     ns: &PidNamespace,
-) -> Vec<(*const crate::task::Task, crate::task::Tid, u32)> {
+) -> Result<Vec<(*const crate::task::Task, crate::task::Tid, u32)>, KernelError> {
     crate::task::tasklist::GlobalTaskTable::collect_group(t, |_, x| {
         if x.is_zombie() {
             return None;
@@ -1506,7 +1506,7 @@ impl InodeOps for PidTaskDirIops {
         let ns = opts::pid_ns(dir);
         let tp = ProcPid(crate::task::pid::find_pid(&ns, nr).ok_or(KernelError::NotFound)?);
         let thread = tp.task().ok_or(KernelError::NotFound)?;
-        let mine = group_threads(&t, &ns)
+        let mine = group_threads(&t, &ns)?
             .iter()
             .any(|&(x, _, _)| core::ptr::eq(x, Arc::as_ptr(&thread)));
         if !mine {
@@ -1549,7 +1549,7 @@ impl FileOps for PidTaskDirFops {
         if !emit_dots(file, &inode, ctx) {
             return Ok(());
         }
-        for (_, tid, nr) in group_threads(&t, &opts::pid_ns(&inode)) {
+        for (_, tid, nr) in group_threads(&t, &opts::pid_ns(&inode))? {
             if !ctx.emit(DirEntry {
                 ino: pid_ino(tid, 0),
                 file_type: FileType::Directory,

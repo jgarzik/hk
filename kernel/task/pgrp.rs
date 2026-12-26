@@ -111,10 +111,11 @@ pub fn sys_setsid() -> KernelResult<i64> {
     Ok(i64::from(super::pid::vnr(new_sid)))
 }
 
-/// Every thread of every process in group `pgid` (its pid links)
-pub fn pgrp_tasks(pgid: Pid) -> alloc::vec::Vec<TaskRef> {
+/// Every thread of every process in group `pgid` (its pid links), none
+/// if there is no such group; ENOMEM
+pub fn pgrp_tasks(pgid: Pid) -> KernelResult<alloc::vec::Vec<TaskRef>> {
     let Some(pg) = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, pgid) else {
-        return alloc::vec::Vec::new();
+        return Ok(alloc::vec::Vec::new());
     };
     GlobalTaskTable::collect_pgrp_threads(&pg, |_, t| Some(task_ref(t.task)))
 }

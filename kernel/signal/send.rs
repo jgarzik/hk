@@ -706,13 +706,6 @@ pub fn send_group_signal(t: &Task, sig: Signal, info: SendInfo) -> KernelResult<
     send_task(t, sig, info, PidType::Tgid, false)
 }
 
-/// [`send_group_signal`] as one of a signal to every process (Linux
-/// kill_something_info: group_send_sig_info(.., PIDTYPE_MAX)): a fork
-/// in progress delays it for its child
-pub fn send_all_signal(t: &Task, sig: Signal, info: SendInfo) -> KernelResult<()> {
-    send_task(t, sig, info, PidType::Pgid, false)
-}
-
 /// `sig` with `info` to task `t` (`ty` Pid) or its thread group (Tgid),
 /// with no permission check, by a caller that may hold TASKLIST (read
 /// or write) or spin locks: sent in place under `t`'s siglock, nothing
@@ -827,6 +820,49 @@ fn pgrp_send(
         ok |= ret.is_ok();
     }
     if ok { Ok(()) } else { ret }
+}
+
+/// `sig` with `info` once to every process the caller's pid namespace
+/// numbers above 1, but the caller's own, after `check` of it (Linux
+/// kill_something_info, pid -1): the last result that is not EPERM (a
+/// bad number's EINVAL, a send's error; 0 if every one was EPERM),
+/// ESRCH if there was no such process; `sig` None only checks.
+///
+/// The task list is walked under TASKLIST's read lock and each process
+/// sent to in place, as [`kill_pgrp_info`] does (Linux: for_each_process
+/// under tasklist_lock), nothing allocated but each signal's queue
+/// entry.
+pub fn kill_all_info(
+    sig: KillSig,
+    info: SendInfo,
+    check: impl Fn(&Task, Option<Signal>) -> KernelResult<()>,
+) -> KernelResult<()> {
+    let ns = crate::task::pid::current_pid_ns();
+    let me = crate::task::current::current_pid();
+    // Flushed entries go after TASKLIST
+    let mut gone = SigPending::new();
+    let rcu = crate::sync::rcu::read_lock();
+    let table = TASKLIST.read();
+    let mut ret = Ok(());
+    let mut found = false;
+    let procs = table.iter().map(|v| v.task).filter(|t| t.tid() == t.pid);
+    for t in procs.filter(|t| t.pid != me && t.tgid_nr_ns(ns, &rcu) > 1) {
+        let r = sig.and_then(|s| {
+            check(t, s)?;
+            s.map_or(Ok(()), |s| {
+                send_task_in(t, s, info, PidType::Pgid, false, false, &mut gone)
+            })
+        });
+        found = true;
+        if !matches!(r, Err(KernelError::NotPermitted)) {
+            ret = r;
+        }
+    }
+    if found {
+        ret
+    } else {
+        Err(KernelError::NoProcess)
+    }
 }
 
 /// `sig` from the kernel to each process of the group `pg` names (Linux

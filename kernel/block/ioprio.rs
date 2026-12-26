@@ -219,7 +219,7 @@ pub fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> KernelResult<()> {
             // (Linux walks the group under tasklist_lock and never sees
             // it); ESRCH if none was left
             let mut found = false;
-            for t in &crate::task::pgrp::pgrp_tasks(pgid) {
+            for t in &crate::task::pgrp::pgrp_tasks(pgid)? {
                 if crate::task::tasklist::TASKLIST.read().view(t).is_none() {
                     continue;
                 }
@@ -280,7 +280,7 @@ pub fn sys_ioprio_get(which: i32, who: i32) -> KernelResult<i64> {
             let pgid = crate::task::pid::from_vnr_or(who as u64, current_pgid())
                 .ok_or(KernelError::NoProcess)?;
 
-            let tasks = crate::task::pgrp::pgrp_tasks(pgid);
+            let tasks = crate::task::pgrp::pgrp_tasks(pgid)?;
             if tasks.is_empty() {
                 return Err(KernelError::NoProcess);
             }

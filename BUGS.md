@@ -923,6 +923,13 @@ last page and bss of each segment (copied).
 
 **Location**: `task/sched/fair.rs`, `task/sched/core.rs`
 
+- getpriority, setpriority, ioprio_get and ioprio_set of a process
+  group copy the group's threads first (`pgrp_tasks`, `task/pgrp.rs`;
+  `prio_tasks`, `task/sched/schedsys.rs`, also builds a `Vec` for one
+  task) and so can return ENOMEM; Linux walks the group in place under
+  tasklist_lock (do_each_pid_thread) and cannot. Walk under TASKLIST's
+  read lock, which `set_task_ioprio`'s allocation of an I/O context
+  must first leave.
 - EEVDF scans a list per pick and computes the average vruntime per use
   (Linux: an rbtree augmented with min_vruntime and incremental sums,
   O(log n)); fine for short run queues.
@@ -1261,12 +1268,6 @@ layout (file splits and moves), C6 redesign.
   pushes to a `Vec`, where Linux returns ENOMEM (__split_vma, dup_mmap);
   `remove_range` and `split_at` ignore a failed split. Allocate fallibly
   and return ENOMEM; merge `split_at` into `split_at_checked`.
-- **task: task-list snapshots allocate infallibly** (C1).
-  `GlobalTaskTable::collect` (`task/tasklist.rs`) sizes a
-  `Vec::with_capacity` by the task count for proc, mount, exit and
-  cgroup; `get_all_pids` (`task/current.rs`) copies every pid for
-  `kill_all` (Linux kill_something_info walks under tasklist_lock).
-  Reserve fallibly in `collect`; walk under RCU in `kill_all`.
 - **arch: x2APIC is partly wired** (C1). `X2APIC`
   (`arch/x86_64/lapic.rs`) switches only `send_ipi` to the MSR; `eoi`,
   `id`, the timer, `send_init` and `send_sipi` use MMIO, which is off
@@ -1829,7 +1830,7 @@ layout (file splits and moves), C6 redesign.
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
 - **task: TASKLIST is read-locked to reach lock-free `Task` fields**
-  (C4). `nproc_exec_check`, `kill_all`, `exec_replace_image`,
+  (C4). `nproc_exec_check`, `exec_replace_image`,
   `exit_current`, the `lookup_task_*` getters, `attach_refused` and
   `get_task_times` take the global lock, then read atomic or fixed
   fields. Read from `&Task`, with `Task::pid_alive` for liveness
@@ -2148,7 +2149,7 @@ layout (file splits and moves), C6 redesign.
   `prctl.rs`, `cred.rs`, `ucount.rs`, `fdtable.rs` and a `task/uapi.rs`.
 - **task: `task/proc.rs`, `current.rs` and `fdbits.rs` are misnamed**
   (C5). `task/proc.rs` is the clone/wait/exit syscall file and holds
-  `sys_sched_yield`; `task/current.rs` holds `get_all_pids` and
+  `sys_sched_yield`; `task/current.rs` holds
   `task_count`; `task/fdbits.rs` defines `FdTable`/`Fdt` and
   `task/fdtable.rs` `Files`. Linux: fork.c, exit.c, fs/file.c. Move into
   `fork.rs`, `exit.rs`, schedsys and `tasklist.rs`; merge the fd files.

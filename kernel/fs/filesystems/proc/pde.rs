@@ -643,7 +643,7 @@ fn readdir_emit_pids(root: &Inode, ctx: &mut DirContext<'_>) -> Result<(), Kerne
         }
         let nr = t.thread_pid()?.nr_in(&ns)?;
         Some((nr, crate::task::tasklist::task_ref(t.task)))
-    });
+    })?;
     // O(N log N) in-place heapsort avoids Rust's `small_sort_general` (832 B
     // stack scratch buffer) on `/proc` readdir.
     let n = pids.len();

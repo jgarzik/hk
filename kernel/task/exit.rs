@@ -10,7 +10,6 @@ use super::tasklist::{GlobalTaskTable, TASKLIST, TaskRef, TaskView, task_ref};
 use crate::signal::notify::{Told, Zombie, notify};
 use crate::task::{ExitState, Pid, Task, Tid};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 /// A thread of group `tgid` other than those in `but` will still
 /// report its leader when it leaves (Linux thread_group_empty is
@@ -383,81 +382,65 @@ fn forget_original_parent() {
     crate::task::ptrace::exit_ptrace();
     let me = task_ref(&current());
     crate::task::pidns::find_child_reaper(&me);
-    // Room for every child first: the moved list grows outside TASKLIST
-    // (only a notice's queue entry is made under it, GFP_ATOMIC)
-    let mut moved = Vec::new();
-    loop {
-        let n = TASKLIST.read().view(&me).map_or(0, |t| t.children.len());
-        moved.reserve(n + 1);
-        match reparent_children(&me, &mut moved) {
-            Moved::All => break,
-            Moved::Full => {}
-            Moved::Told(told, gone) => {
-                told.finish();
-                release(gone);
-            }
-        }
+    // Entries a pdeath stop signal or SIGCONT flushes: dropped at the
+    // end, with no lock held
+    let mut gone = crate::signal::SigPending::new();
+    while let Some((told, reaped)) = reparent_children(&me, &mut gone) {
+        told.finish();
+        release(reaped);
     }
-    // Then, with TASKLIST dropped (Linux forget_original_parent): each
-    // moved child's threads get their pdeath_signal, from this task
-    for c in &moved {
-        let deaths = GlobalTaskTable::collect_threads(c.pid, |_, t| {
-            let sig = t.task.pdeath_signal()?;
-            Some((task_ref(t.task), sig))
-        });
-        for (t, sig) in deaths {
-            let _ = crate::signal::send_group_signal(&t, sig, crate::signal::SendInfo::User);
+}
+
+/// Each thread of the adopted child process `pid` gets its
+/// pdeath_signal, from the exiting task (Linux forget_original_parent's
+/// reparent loop: group_send_sig_info under tasklist_lock): sent in
+/// place under the caller's TASKLIST hold, nothing allocated but each
+/// signal's queue entry
+fn pdeath_signals(table: &GlobalTaskTable, pid: Pid, gone: &mut crate::signal::SigPending) {
+    use crate::signal::{PidType, SendInfo, send_sig_info_in};
+    for t in table.threads(pid) {
+        if let Some(sig) = t.task.pdeath_signal() {
+            let _ = send_sig_info_in(t.task, sig, SendInfo::User, PidType::Tgid, gone);
         }
     }
 }
 
-/// How far [`reparent_children`] got
-enum Moved {
-    /// Every child moved
-    All,
-    /// `moved` has no room for the next
-    Full,
-    /// A zombie moved and its new parent told (it may be released)
-    Told(Told, Option<Reaped>),
-}
-
-/// Hand `me`'s children to their new parent ([`find_reaper`]). A
-/// zombie whose group is gone moving to another process tells its new
-/// parent in the same TASKLIST write section (Linux reparent_leader);
-/// one such move ends the pass.
-fn reparent_children(me: &TaskRef, moved: &mut Vec<TaskRef>) -> Moved {
+/// Hand `me`'s children to their new parent ([`find_reaper`]), each
+/// child's threads sent their pdeath_signal as it moves, all in one
+/// TASKLIST write section as in Linux. A zombie whose group is gone
+/// moving to another process tells its new parent in that section
+/// (Linux reparent_leader); one such move ends the pass, and what the
+/// caller finishes with the lock dropped is returned (the notice, and
+/// the zombie if its new parent ignores it). None once no child is
+/// left.
+fn reparent_children(
+    me: &TaskRef,
+    gone: &mut crate::signal::SigPending,
+) -> Option<(Told, Option<Reaped>)> {
     let mut table = TASKLIST.write();
     if table.view(me).is_none_or(|t| t.children.is_empty()) {
-        return Moved::All;
+        return None;
     }
-    let Some(reaper) = find_reaper(&table, me) else {
-        return Moved::All;
-    };
+    let reaper = find_reaper(&table, me)?;
     if Arc::ptr_eq(&reaper, me) {
-        return Moved::All;
+        return None;
     }
     let other = reaper.pid != me.pid;
     loop {
-        if moved.len() == moved.capacity() {
-            return Moved::Full;
-        }
-        let Some(c) = table
+        let c = table
             .view(me)
-            .and_then(|t| t.children.front().map(task_ref))
-        else {
-            return Moved::All;
-        };
+            .and_then(|t| t.children.front().map(task_ref))?;
         let tells = other && leader_waits(&table, c.pid);
         table.adopt(&c, &reaper, other);
-        moved.push(c.clone());
+        pdeath_signals(&table, c.pid, gone);
         if tells {
             let told = notify(&table, Zombie::Leader(c.pid));
-            let gone = if told.autoreap {
+            let reaped = if told.autoreap {
                 reap_locked(&mut table, c.pid)
             } else {
                 None
             };
-            return Moved::Told(told, gone);
+            return Some((told, reaped));
         }
     }
 }

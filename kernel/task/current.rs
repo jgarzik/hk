@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 
 use crate::arch::CurrentArch;
 use crate::arch::PerCpuOps;
-use crate::task::tasklist::{GlobalTaskTable, TASKLIST};
+use crate::task::tasklist::TASKLIST;
 use crate::task::{Cred, Gid, Pid, Task, Tid, UcountsRef, Uid};
 
 /// The boot CPU has per-CPU data (`init_bsp`); from then on every CPU
@@ -369,17 +369,6 @@ pub fn current_sid_vnr() -> u32 {
     me.task
         .session_rcu(&g)
         .map_or(0, |p| p.nr_ns(me.task.pid_ns()))
-}
-
-/// Get all unique PIDs in the system
-///
-/// Returns a sorted, deduplicated list of all process IDs.
-/// Used by kill(-1, sig) to signal all processes.
-pub fn get_all_pids() -> alloc::vec::Vec<Pid> {
-    let mut pids = GlobalTaskTable::collect_tasks(|_, t| Some(t.task.pid));
-    pids.sort_unstable();
-    pids.dedup();
-    pids
 }
 
 /// Get the current task's FsStruct (filesystem context)

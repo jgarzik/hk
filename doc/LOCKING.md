@@ -680,8 +680,10 @@ Global subsystem locks (TASKLIST, fd table `Files`)  ← NOT IRQ-safe;
     lock-free atomics, and x86-64 `iopl_emul` in `arch::ThreadStruct`;
     under TASKLIST and `alloc_lock` only leaves:
     FsStruct.seq (SeqLock leaf, taken under TASKLIST in exec's
-    `check_unsafe_fs` with no alloc_lock held, and elsewhere with no
-    task lock held);
+    `check_unsafe_fs` with no alloc_lock held, under TASKLIST's read
+    lock and each task's alloc_lock in pivot_root's `chroot_fs_refs`
+    (Linux tasklist_lock → task_lock → fs->lock), and elsewhere with
+    no task lock held);
     SigHand.siglock (its owned state: Task.sig including seccomp_filter,
     SignalStruct.jobctl and shared, and its action table); SignalStruct.rlim (IrqSpinlock leaf;
     setrlimit/prlimit64 read the old limit, decide (with the
@@ -1591,7 +1593,10 @@ children to another live thread
 of its group, else a live thread of the nearest ancestor process in
 its pid namespace that is a child subreaper
 (`SignalStruct.subreaper`), else its namespace's reaper
-(`forget_original_parent`, `adopt`); an exited non-leader thread
+(`forget_original_parent`, `adopt`), each child's threads sent their
+pdeath_signal in the write section that moves it (`pdeath_signals`,
+Linux group_send_sig_info in forget_original_parent's loop: TASKLIST →
+siglock, the queue entry the only allocation); an exited non-leader thread
 leaves the task list at once (Linux release_task), unless traced:
 then when its tracer reaps it or exits (Linux wait_task_zombie,
 exit_ptrace).
@@ -3823,7 +3828,8 @@ alloc_lock); lookup, readdir and the per-task files
 translate through the pid helpers (3.1.1 Pid namespaces): the hash
 and the task link under RCU
 (readdir and /proc/<pid>/task gather under it with no allocation,
-`collect_tasks`/`collect_threads`); status and stat number every pid
+`collect_tasks`/`collect_group`: counted under one read hold, room made
+with no lock held, ENOMEM if there is none, filled under another); status and stat number every pid
 under that read lock from the `Pid`s it keeps listed (lock-free).
 
 An open procfs file's `ProcOpen.seq` (sync::Mutex, Linux seq_file
@@ -4220,8 +4226,11 @@ Every mount, bind, MS_MOVE and pivot_root locks its target with
 the root of the topmost mount stacked on the path, under MOUNT_LOCK's
 locking read), then that dentry's i_rwsem, then NAMESPACE_SEM, then
 `where_to_mount` again, all released and repeated if it changed; pivot_root's chroot_fs_refs runs after both are
-released (TASKLIST read to collect the tasks, then each FsStruct.seq's
-write side, `replace_refs`).
+released: the task list walked in place under TASKLIST's read lock,
+each task's fs context under its alloc_lock and then FsStruct.seq's
+write side (`replace_refs`), as Linux chroot_fs_refs; nothing is
+allocated (it cannot fail by then), and the paths replaced are put
+with no lock held, a fixed batch per pass (`chroot_pass`).
 umount writes the filesystem back after releasing NAMESPACE_SEM
 (writeback takes inode locks; Linux syncs in deactivate_super after
 namespace_unlock). Mount ids come from `MNT_IDS` (`util::ida::Ida`,
@@ -5385,8 +5394,8 @@ state patterns.
    the task names, its siglock taken, rechecked; ESRCH once released)
    and holds it from its prepare to its last wakeup (`send_task_in`).
    No TASKLIST: a caller already holding it, read or write, sends in
-   place (a process-group walk, kill(-1), a child's notice,
-   exit_ptrace's EXITKILL, send_sigio, as Linux send_signal_locked
+   place (a process-group walk, kill(-1), a child's notice, a
+   parent-death signal, exit_ptrace's EXITKILL, send_sigio, as Linux send_signal_locked
    under tasklist_lock), the siglock taken inside it. What the send
    reads of the receiver comes from its siglock, RCU (credentials,
    sender numbering: `Task::pid_nr_ns`) or a racy load (`Task.ptrace`,

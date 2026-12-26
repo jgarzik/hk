@@ -880,7 +880,8 @@ pub static CGROUP_THREADGROUP_RWSEM: crate::sync::RwSem<()> = crate::sync::RwSem
 /// The threads of the process `pid` names in the caller's pid
 /// namespace (any of its threads; 0: the caller's): ESRCH if none
 /// (Linux cgroup_procs_write_start finds the task by find_task_by_vpid,
-/// then its group leader's whole group; exiting threads are skipped)
+/// then its group leader's whole group; exiting threads are skipped);
+/// ENOMEM
 pub fn thread_group(pid: Pid) -> Result<Vec<crate::task::tasklist::TaskRef>, KernelError> {
     use crate::task::current::current;
     use crate::task::tasklist::{GlobalTaskTable, find_task_by_vpid, task_ref};
@@ -889,9 +890,9 @@ pub fn thread_group(pid: Pid) -> Result<Vec<crate::task::tasklist::TaskRef>, Ker
     } else {
         find_task_by_vpid(pid).ok_or(KernelError::NoProcess)?
     };
-    Ok(GlobalTaskTable::collect_group(&t, |_, x| {
+    GlobalTaskTable::collect_group(&t, |_, x| {
         (!x.task.has_flag(crate::task::pf::EXITING)).then(|| task_ref(x.task))
-    }))
+    })
 }
 
 /// Create a child cgroup with permissions `mode` (Linux `cgroup_mkdir`: EINVAL

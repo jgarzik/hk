@@ -9,6 +9,9 @@
 //! fail too (Linux's default skips them).
 //!
 //! - FAULT_INJECT_<CALL>: one line per syscall, with the paths it ran
+//!   (among them the calls that gather tasks into a buffer the caller's
+//!   task count sizes: PROC_READDIR, TASK_READDIR, PRIO_PGRP and
+//!   CGROUP_PROCS, the last on a cgroup2 mount made for it)
 //! - FAULT_INJECT_EPOLL_ADD: an EPOLL_CTL_ADD without memory is ENOMEM
 //!   and leaves nothing (the next add is no EEXIST); one that succeeds
 //!   reports the file's events
@@ -23,10 +26,11 @@
 use crate::helpers::{print, print_num, println, skip};
 use core::ffi::CStr;
 use hk_syscall::{
-    EpollEvent, O_CREAT, O_RDONLY, O_RDWR, sys_close, sys_epoll_create1, sys_epoll_ctl,
-    sys_epoll_wait, sys_eventfd2, sys_exit, sys_fork, sys_inotify_init1, sys_lseek, sys_mkdir,
-    sys_mount, sys_open, sys_pipe2, sys_read, sys_rmdir, sys_signalfd4, sys_socket, sys_socketpair,
-    sys_timerfd_create, sys_umount2, sys_unlink, sys_wait4, sys_write,
+    EpollEvent, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, sys_close, sys_epoll_create1,
+    sys_epoll_ctl, sys_epoll_wait, sys_eventfd2, sys_exit, sys_fork, sys_getdents64,
+    sys_inotify_init1, sys_lseek, sys_mkdir, sys_mount, sys_open, sys_pipe2, sys_read, sys_rmdir,
+    sys_signalfd4, sys_socket, sys_socketpair, sys_timerfd_create, sys_umount2, sys_unlink,
+    sys_wait4, sys_write,
 };
 
 /// Most failure points one call is tried with
@@ -45,7 +49,7 @@ pub fn run_tests() {
     }
     let fd = fd as i32;
     let reach = Reach::new(false);
-    let calls: [Case; 10] = [
+    let calls: [Case; 13] = [
         (b"SOCKETPAIR", socketpair, close_pair),
         (b"SOCKET_INET", || sys_socket(2, 1, 0), close_one),
         (b"PIPE2", pipe2, close_pair),
@@ -56,11 +60,15 @@ pub fn run_tests() {
         (b"INOTIFY", || sys_inotify_init1(0), close_one),
         (b"CREAT", creat, close_one),
         (b"XATTR", xattr, |_| {}),
+        (b"PROC_READDIR", || getdents(c"/proc"), |_| {}),
+        (b"TASK_READDIR", || getdents(c"/proc/self/task"), |_| {}),
+        (b"PRIO_PGRP", prio_pgrp, |_| {}),
     ];
     for (name, call, undo) in calls {
         run(fd, name, call, undo);
     }
     run(fd, b"FORK", fork, |_| {});
+    cgroup_procs(fd);
     epoll_add(fd);
     cgroup_mkdir(fd);
     set(fd, 0);
@@ -109,6 +117,49 @@ fn cgroup_mkdir(fd: i32) {
         print_num(i64::from(leaked));
         println(b"");
     }
+}
+
+/// Read directory `path` to its end: 0, or the first error
+fn getdents(path: &CStr) -> i64 {
+    let fd = sys_open(path, O_RDONLY | O_DIRECTORY, 0);
+    if fd < 0 {
+        return fd;
+    }
+    let mut b = [0u8; 1024];
+    let mut r = sys_getdents64(fd as u64, &mut b[..]);
+    while r > 0 {
+        r = sys_getdents64(fd as u64, &mut b[..]);
+    }
+    sys_close(fd as u64);
+    r
+}
+
+/// getpriority of the caller's process group: 0, or the error
+fn prio_pgrp() -> i64 {
+    hk_syscall::sys_getpriority(hk_syscall::PRIO_PGRP, 0).min(0)
+}
+
+/// The root cgroup's cgroup.procs, read on a cgroup2 mount made for it
+fn cgroup_procs(fd: i32) {
+    let mp = c"/tmp/cgfi";
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(mp, 0o755);
+    sys_mount(Some(c"none"), mp, Some(c"cgroup2"), 0, None);
+    run(fd, b"CGROUP_PROCS", read_procs, |_| {});
+    sys_umount2(mp, 0);
+    sys_rmdir(mp);
+}
+
+/// One read of /tmp/cgfi/cgroup.procs: 0, or the error
+fn read_procs() -> i64 {
+    let f = sys_open(c"/tmp/cgfi/cgroup.procs", O_RDONLY, 0);
+    if f < 0 {
+        return f;
+    }
+    let mut b = [0u8; 256];
+    let r = sys_read(f as u64, &mut b);
+    sys_close(f as u64);
+    r.min(0)
 }
 
 /// Inject the 1st, 2nd, ... allocation failure into `call` until it gets

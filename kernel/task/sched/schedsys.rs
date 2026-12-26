@@ -96,7 +96,7 @@ fn prio_tasks(which: i32, who: u64) -> KernelResult<alloc::vec::Vec<TaskRef>> {
         PRIO_PGRP => {
             let pgid =
                 crate::task::pid::from_vnr_or(who, current_pgid()).ok_or(KernelError::NoProcess)?;
-            crate::task::pgrp::pgrp_tasks(pgid)
+            crate::task::pgrp::pgrp_tasks(pgid)?
         }
         _ => return Err(KernelError::InvalidArgument),
     })

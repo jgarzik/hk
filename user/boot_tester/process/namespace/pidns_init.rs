@@ -12,6 +12,11 @@
 //! - PIDNS_INIT_SIGNAL: from inside, SIGTERM and SIGKILL do not reach
 //!   Y while their action is SIG_DFL, SIGTERM with a handler does; from
 //!   X, SIGTERM does not either and SIGKILL kills it;
+//! - PIDNS_KILL_ALL: kill(-1) inside reaches every process of the
+//!   namespace but its init and the caller (Linux kill_something_info):
+//!   ESRCH while Y is alone, signal 0 probes, SIGTERM from a child
+//!   kills its siblings and neither Y nor itself, and X outside is not
+//!   reached;
 //! - PIDNS_SET_TID_1: clone3 set_tid into a namespace with no init yet
 //!   must name 1 (another number is EINVAL); once its init runs, a free
 //!   number works and 1 is EEXIST;
@@ -34,6 +39,7 @@ use hk_syscall::{
 const SIGCHLD: u64 = 17;
 const SIGHUP: i64 = 1;
 const SIGINT: i64 = 2;
+const ESRCH: i64 = -3;
 const ENOMEM: i64 = -12;
 const EEXIST: i64 = -17;
 const EINVAL: i64 = -22;
@@ -45,6 +51,7 @@ pub fn run_tests() {
     outer(b"PIDNS_REAPER", reaper);
     outer(b"PIDNS_INIT_EXIT", init_exit);
     outer(b"PIDNS_INIT_SIGNAL", init_signal);
+    outer(b"PIDNS_KILL_ALL", kill_all);
     outer(b"PIDNS_SET_TID_1", set_tid_1);
     outer(b"PIDNS_REBOOT", reboot);
 }
@@ -133,6 +140,28 @@ static TERMS: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn on_term(_: i32) {
     TERMS.store(terms() + 1, Ordering::Relaxed);
+}
+
+fn kill_all() -> i32 {
+    status(ns_child(|| {
+        let term = 100 + i64::from(SIGTERM);
+        // Alone: nobody to signal, even to probe
+        let alone = sys_kill(-1, 0);
+        let (a, b) = (child(hold), child(hold));
+        let probe = sys_kill(-1, 0);
+        // C signals everyone it may: A and B, not Y and not itself
+        let c = child(|| i32::from(sys_kill(-1, SIGTERM) != 0));
+        let (sc, sa, sb) = (status(c), status(a), status(b));
+        // Only Y is left
+        let after = sys_kill(-1, SIGTERM);
+        first_fail(&[
+            alone == ESRCH,
+            a == 2 && b == 3 && probe == 0,
+            sc == 0,
+            sa == term && sb == term,
+            after == ESRCH,
+        ])
+    })) as i32
 }
 
 fn terms() -> u32 {
