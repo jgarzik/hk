@@ -1469,12 +1469,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
 
-- **fs: getdents on a removed directory lists entries** (C1).
-  `File::readdir` (`fs/file.rs`) calls `f_op.readdir` whatever the
-  inode's state (`is_dead` only skips the atime update), so ramfs emits
-  "." and ".." for a removed directory. Linux iterate_dir returns ENOENT
-  for IS_DEADDIR without calling the filesystem. Return ENOENT there,
-  under the shared lock.
 - **fs: tee, sendfile and vmsplice miss argument checks** (C1). In
   `fs/splice.rs`: `sys_tee` takes unknown flags (Linux EINVAL, before
   the zero-length return); `do_sendfile` and `do_sendfile_to_file`

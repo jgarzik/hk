@@ -1150,16 +1150,19 @@ impl File {
         self.f_op.llseek(self, offset, whence)
     }
 
-    /// Read directory entries
+    /// Read directory entries; the caller holds the directory's i_rwsem
     pub fn readdir(&self, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         if !self.is_dir() {
             return Err(KernelError::NotDirectory);
         }
-        let r = self.f_op.readdir(self, ctx);
-        // Linux iterate_dir: a directory not yet removed
-        if let Some(i) = self.get_inode().filter(|i| !i.is_dead()) {
-            self.accessed(&i);
+        // Linux iterate_dir, under the directory's lock: a removed
+        // directory is ENOENT and its file system is not asked
+        let inode = self.get_inode().ok_or(KernelError::NotFound)?;
+        if inode.is_dead() {
+            return Err(KernelError::NotFound);
         }
+        let r = self.f_op.readdir(self, ctx);
+        self.accessed(&inode);
         r
     }
 
