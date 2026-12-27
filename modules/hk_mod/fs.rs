@@ -7,8 +7,8 @@ use core::mem::ManuallyDrop;
 use core::sync::atomic::AtomicU64;
 
 use crate::abi::{
-    FS_REQUIRES_DEV, HkBh, HkDentry, HkDentryOps, HkDirCtx, HkExportOps, HkFile, HkFound,
-    HkFsHandle, HkFsOps, HkIattr, HkInode, HkInodeAttr, HkSb, HkStatFs, HkTimespec, hk_bdev_bread,
+    FS_REQUIRES_DEV, HkDentry, HkDentryOps, HkDirCtx, HkExportOps, HkFile, HkFound, HkFsHandle,
+    HkFsOps, HkIattr, HkInode, HkInodeAttr, HkMapBh, HkSb, HkStatFs, HkTimespec, hk_bdev_bread,
     hk_bdev_getblk, hk_clean_bdev_aliases, hk_dentry_d_time, hk_dentry_inode, hk_dentry_set_d_time,
     hk_dir_emit, hk_dir_pos, hk_dir_set_pos, hk_file_inode, hk_icache_iget5, hk_icache_insert,
     hk_icache_lookup, hk_icache_lookup_ino, hk_icache_rehash, hk_icache_remove,
@@ -391,7 +391,7 @@ impl FsHandle {
         extern "C" fn tramp_get_block<F: FileSystem>(
             inode: *const HkInode,
             iblock: u64,
-            bh: *const HkBh,
+            bh: *const HkMapBh,
             create: bool,
         ) -> i32 {
             // SAFETY: kernel passes live `inode`.
@@ -407,7 +407,7 @@ impl FsHandle {
         extern "C" fn tramp_get_block_bmap<F: FileSystem>(
             inode: *const HkInode,
             iblock: u64,
-            bh: *const HkBh,
+            bh: *const HkMapBh,
         ) -> i32 {
             // SAFETY: kernel passes live `inode` and `bh`.
             match F::get_block_bmap(unsafe { Inode::from_raw(inode) }, iblock, unsafe {

@@ -12,7 +12,7 @@ use crate::block::dio::{self, AsyncIo, Extent};
 use crate::fs::file::{File, RwFlags};
 use crate::fs::inode::{Inode, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::pageio::buffer::BufferHead;
+use crate::fs::pageio::buffer::MapBh;
 use crate::mm::PAGE_SIZE;
 use crate::mm::cache::filemap;
 use crate::mm::vma::gup::PageSeg;
@@ -28,7 +28,7 @@ pub trait DirectIoOps {
         &self,
         inode: &Inode,
         iblock: u64,
-        bh: &BufferHead,
+        bh: &MapBh,
         create: bool,
     ) -> Result<(), KernelError>;
 
@@ -86,7 +86,7 @@ fn map_extents<O: DirectIoOps + ?Sized>(
     let bits = inode.blkbits();
     let bs = 1u64 << bits;
     let (end, size) = (pos + len as u64, inode.get_size());
-    let map_bh = BufferHead::new_map(0);
+    let map_bh = MapBh::new(0);
     let mut out: Vec<Extent> = Vec::new();
     let mut at = pos;
     while at < end {

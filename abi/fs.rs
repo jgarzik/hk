@@ -34,9 +34,15 @@ pub struct HkBdev {
     _opaque: [u8; 0],
 }
 
-/// Opaque handle to a kernel `BufferHead` (`BhRef` owned or `&BufferHead` borrowed per API).
+/// Opaque handle to a kernel page `BufferHead` (`BhRef` owned or `&BufferHead` borrowed per API).
 #[repr(C)]
 pub struct HkBh {
+    _opaque: [u8; 0],
+}
+
+/// Opaque handle to a kernel `MapBh` borrowed during `get_block` / `get_block_bmap`.
+#[repr(C)]
+pub struct HkMapBh {
     _opaque: [u8; 0],
 }
 
@@ -300,11 +306,11 @@ pub struct HkFsOps {
 
     // --- Block mapping & page cache / O_DIRECT hooks ---
     pub get_block: Option<
-        extern "C" fn(inode: *const HkInode, iblock: u64, bh: *const HkBh, create: bool) -> i32,
+        extern "C" fn(inode: *const HkInode, iblock: u64, bh: *const HkMapBh, create: bool) -> i32,
     >,
     /// Optional separate `get_block` for `bmap` (if null, `get_block` with `create=false` is used).
     pub get_block_bmap:
-        Option<extern "C" fn(inode: *const HkInode, iblock: u64, bh: *const HkBh) -> i32>,
+        Option<extern "C" fn(inode: *const HkInode, iblock: u64, bh: *const HkMapBh) -> i32>,
     /// Return a pointer to this inode's `AtomicU64` `mmu_private` field (for `cont_write_begin` & DIO).
     pub mmu_private_ptr: Option<extern "C" fn(inode: *const HkInode) -> *const AtomicU64>,
     pub write_failed: Option<extern "C" fn(inode: *const HkInode, to: u64)>,

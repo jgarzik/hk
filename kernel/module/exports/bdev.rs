@@ -6,11 +6,11 @@ use core::ffi::c_void;
 use crate::block::bdev::{self, BlockDevice};
 use crate::export_symbol;
 use crate::fs::inode::Inode;
-use crate::fs::pageio::buffer::{self, BhRef, BufferHead};
+use crate::fs::pageio::buffer::{self, BhRef, BufferHead, MapBh};
 use crate::fs::superblock::SuperBlock;
 use crate::util::error::KernelError;
 
-use super::super::fs_abi::{HkBdev, HkBh, HkInode, HkSb};
+use super::super::fs_abi::{HkBdev, HkBh, HkInode, HkMapBh, HkSb};
 use super::super::{err_to_i32, out_bytes, set_err};
 use super::fs_bridge::with_inode_mmb;
 
@@ -44,11 +44,21 @@ unsafe fn bdev_ref<'a>(bdev: *const HkBdev) -> &'a BlockDevice {
 /// Convert a borrowed `*const HkBh` to `&BufferHead`.
 ///
 /// # Safety
-/// `bh` must be a valid non-null pointer to a live `BufferHead` (either inside a
-/// `BhRef` owned handle or a borrowed map `BufferHead` during `get_block`).
+/// `bh` must be a valid non-null pointer to a live page `BufferHead` (held via a
+/// `BhRef` owned handle).
 unsafe fn bh_ref<'a>(bh: *const HkBh) -> &'a BufferHead {
     // SAFETY: caller contract.
     unsafe { &*bh.cast::<BufferHead>() }
+}
+
+/// Convert a borrowed `*const HkMapBh` to `&MapBh`.
+///
+/// # Safety
+/// `bh` must be a valid non-null pointer to a live `MapBh` borrowed during
+/// `get_block` / `get_block_bmap`.
+unsafe fn map_bh_ref<'a>(bh: *const HkMapBh) -> &'a MapBh {
+    // SAFETY: caller contract.
+    unsafe { &*bh.cast::<MapBh>() }
 }
 
 /// Box an owned `BhRef` into an opaque `*mut HkBh` pointing directly to its `BufferHead`.
@@ -469,16 +479,27 @@ pub unsafe extern "C" fn hk_bh_size(bh: *const HkBh) -> usize {
 }
 export_symbol!(hk_bh_size);
 
+/// Byte size of a map `bh` during `get_block`.
+///
+/// # Safety
+/// `bh` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_map_bh_size(bh: *const HkMapBh) -> usize {
+    // SAFETY: caller contract.
+    unsafe { map_bh_ref(bh) }.size()
+}
+export_symbol!(hk_map_bh_size);
+
 /// Set byte size of a map `bh` during `get_block`.
 ///
 /// # Safety
 /// `bh` must be valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_bh_set_size(bh: *const HkBh, size: usize) {
+pub unsafe extern "C" fn hk_map_bh_set_size(bh: *const HkMapBh, size: usize) {
     // SAFETY: caller contract.
-    unsafe { bh_ref(bh) }.set_size(size);
+    unsafe { map_bh_ref(bh) }.set_size(size);
 }
-export_symbol!(hk_bh_set_size);
+export_symbol!(hk_map_bh_set_size);
 
 /// Mark `bh` uptodate (after populating a fresh `getblk` buffer).
 ///
@@ -564,13 +585,13 @@ export_symbol!(hk_bh_wait);
 /// `bh` and `sb` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_bh_map(
-    bh: *const HkBh,
+    bh: *const HkMapBh,
     sb: *const HkSb,
     block: u64,
     is_new: bool,
 ) -> i32 {
     // SAFETY: caller contract.
-    let b = unsafe { bh_ref(bh) };
+    let b = unsafe { map_bh_ref(bh) };
     if is_new {
         b.set_new();
     }

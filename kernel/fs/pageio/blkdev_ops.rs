@@ -37,7 +37,7 @@ use crate::mm::cache::filemap::{self, Aops};
 use crate::uaccess::{UserPtr, ioctl_read, ioctl_write};
 use crate::util::error::KernelError;
 
-use super::buffer::{self, BufferHead};
+use super::buffer::{self, MapBh};
 use crate::block::dio;
 use crate::fs::file::{File, FileOps, RwFlags, generic_write_sync, seek};
 use crate::fs::iov_iter::{IovDest, IovSource};
@@ -401,7 +401,7 @@ pub struct BdevOwner(pub alloc::sync::Weak<BlockDevice>);
 fn blkdev_get_block(
     inode: &Inode,
     iblock: u64,
-    bh: &BufferHead,
+    bh: &MapBh,
     _create: bool,
 ) -> Result<(), KernelError> {
     let b = inode_bdev(inode)?;

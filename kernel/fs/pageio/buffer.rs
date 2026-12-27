@@ -93,10 +93,10 @@ const MAX_BUF_PER_PAGE: usize = PAGE_SIZE as usize / 512;
 /// The block mapping of a filesystem (Linux get_block_t): map block
 /// `iblock` of `inode` into `bh` (b_bdev, b_blocknr, BH_Mapped), with
 /// `create` allocating it (and setting BH_New) if it has none; `bh`'s
-/// size in, the bytes mapped from there out (a map buffer's, from
-/// `BufferHead::new_map`, may span blocks)
+/// size in, the bytes mapped from there out (a standalone [`MapBh`]
+/// may span blocks)
 pub type GetBlock =
-    fn(inode: &Inode, iblock: u64, bh: &BufferHead, create: bool) -> Result<(), KernelError>;
+    fn(inode: &Inode, iblock: u64, bh: &MapBh, create: bool) -> Result<(), KernelError>;
 
 // struct map_bh & struct buffer_head
 
@@ -255,9 +255,8 @@ impl MapBh {
 /// - Alive from `folio_alloc_buffers` to `free_buffer_head`, which only
 ///   `try_to_free_buffers` (no buffer of the ring busy, page lock and
 ///   `i_private_lock` held, ring detached) and the unwinding of a ring
-///   never attached call. A map buffer (`new_map`) is its owner's
-///   value instead, of no page and no ring, never shared: the rest
-///   holds for a page's buffers.
+///   never attached call. Only `folio_alloc_buffers` creates one:
+///   standalone `get_block` callers use [`MapBh`] instead.
 /// - `b_this_page` links the ring of its page; set before the ring is
 ///   attached, fixed until it is freed.
 /// - `b_folio` and `b_data` are fixed; while alive, its page is held by
@@ -289,17 +288,10 @@ pub struct BufferHead {
 }
 
 impl BufferHead {
-    /// A buffer of no page, for a get_block to map up to `size` bytes
-    /// into (Linux a buffer_head on the stack: mpage's map_bh,
-    /// generic_block_bmap's): never in a ring, locked or submitted
-    pub fn new_map(size: usize) -> Self {
-        Self::new(0, 0, size)
-    }
-
-    /// Forget a map buffer's mapping before the next get_block (Linux
-    /// map_bh->b_state = 0)
-    pub fn clear_state(&self) {
-        self.map.clear_state();
+    /// Borrow this page buffer's embedded [`MapBh`] for [`GetBlock`] / [`map_bh`].
+    #[inline]
+    pub fn as_map(&self) -> &MapBh {
+        &self.map
     }
 
     fn new(folio: u64, offset: usize, size: usize) -> Self {
@@ -380,10 +372,6 @@ impl BufferHead {
         self.map.new_block()
     }
 
-    pub fn set_new(&self) {
-        self.map.set_new();
-    }
-
     pub fn write_io_error(&self) -> bool {
         self.test(BH_WRITE_EIO)
     }
@@ -401,12 +389,6 @@ impl BufferHead {
     /// Size in bytes (Linux b_size)
     pub fn size(&self) -> usize {
         self.map.size()
-    }
-
-    /// The bytes a get_block mapped (Linux bh->b_size = ...): a page
-    /// buffer's block size again, under its page lock
-    pub fn set_size(&self, size: usize) {
-        self.map.set_size(size);
     }
 
     /// Offset of its data in its page (Linux bh_offset)
@@ -1481,7 +1463,7 @@ pub fn sb_getblk(sb: &SuperBlock, block: u64) -> Result<BhRef, KernelError> {
 
 /// A get_block's mapping of `bh` to block `block` of the filesystem's
 /// device, one block long (Linux map_bh)
-pub fn map_bh(bh: &BufferHead, sb: &SuperBlock, block: u64) -> Result<(), KernelError> {
+pub fn map_bh(bh: &MapBh, sb: &SuperBlock, block: u64) -> Result<(), KernelError> {
     bh.set_bdev(sb_bdev(sb)?);
     bh.set_mapped();
     bh.set_blocknr(block);
@@ -1745,7 +1727,7 @@ pub fn block_read_full_folio(inode: &Inode, page: FolioLock<'_>, get_block: GetB
         }
         if !bh.mapped() {
             let mut err = false;
-            if this < lblock && get_block(inode, this, bh, false).is_err() {
+            if this < lblock && get_block(inode, this, bh.as_map(), false).is_err() {
                 err = true;
                 page_error = true;
             }
@@ -1817,13 +1799,13 @@ fn block_write_full_folio_locked(
             bh.set_uptodate();
         } else if !bh.mapped() && bh.dirty() {
             debug_assert_eq!(bh.size() as u64, blocksize);
-            if let Err(e) = get_block(inode, block, bh, true) {
+            if let Err(e) = get_block(inode, block, bh.as_map(), true) {
                 err = Err(e);
                 break;
             }
             if bh.test_clear(BH_NEW) {
                 // Block device mappings never come here
-                clean_bdev_bh_alias(bh);
+                clean_bdev_bh_alias(bh.as_map());
             }
         }
     }
@@ -1919,7 +1901,7 @@ pub fn block_write_full_folio(
 
 /// A newly allocated block's device-cache alias stops being written
 /// (Linux clean_bdev_bh_alias)
-pub(crate) fn clean_bdev_bh_alias(bh: &BufferHead) {
+pub(crate) fn clean_bdev_bh_alias(bh: &MapBh) {
     if let Some(b) = bh.bdev() {
         clean_bdev_aliases(&b, bh.blocknr(), 1);
     }
@@ -1996,12 +1978,12 @@ pub fn block_write_begin_int(
         }
         bh.clear(BH_NEW);
         if !bh.mapped() {
-            if let Err(e) = get_block(inode, this, bh, true) {
+            if let Err(e) = get_block(inode, this, bh.as_map(), true) {
                 err = Err(e);
                 break;
             }
             if bh.new_block() {
-                clean_bdev_bh_alias(bh);
+                clean_bdev_bh_alias(bh.as_map());
                 if folio_up {
                     bh.clear(BH_NEW);
                     bh.set_uptodate();
@@ -2221,7 +2203,7 @@ pub fn block_truncate_page(
         .expect("a page's buffers cover it");
     let r = (|| {
         if !bh.mapped() {
-            get_block(inode, iblock, bh, false)?;
+            get_block(inode, iblock, bh.as_map(), false)?;
             // Unmapped? It's a hole - nothing to do
             if !bh.mapped() {
                 return Ok(());
@@ -2248,7 +2230,7 @@ pub fn block_truncate_page(
 /// The device block of file block `block` through `get_block`, without
 /// allocating; 0 for a hole or an error (Linux generic_block_bmap)
 pub fn generic_block_bmap(inode: &Inode, block: u64, get_block: GetBlock) -> u64 {
-    let tmp = BufferHead::new_map(buffer_size(inode));
+    let tmp = MapBh::new(buffer_size(inode));
     let _ = get_block(inode, block, &tmp, false);
     if tmp.mapped() { tmp.blocknr() } else { 0 }
 }
@@ -2938,8 +2920,8 @@ mod tests {
         let head = ring_of(0x6000, 1024);
         // SAFETY: the test's ring
         let h = unsafe { &*head };
-        h.map.set_mapped();
-        h.map.set_blocknr(99);
+        h.as_map().set_mapped();
+        h.as_map().set_blocknr(99);
         assert!(h.mapped());
         assert_eq!(h.blocknr(), 99);
         free(head);

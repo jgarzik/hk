@@ -20,7 +20,7 @@ use crate::fs::inode::{
     generic_fillattr, generic_update_time, setattr_copy, setattr_prepare,
 };
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::pageio::buffer::{self, BufferHead, MappingMetadataBhs};
+use crate::fs::pageio::buffer::{self, MapBh, MappingMetadataBhs};
 use crate::fs::pageio::fs_writeback::{SyncMode, WritebackControl, mark_inode_dirty};
 use crate::fs::pageio::mpage;
 use crate::fs::superblock::{
@@ -36,8 +36,8 @@ use super::super::fs_abi::{
     HK_ATTR_ATIME, HK_ATTR_ATIME_SET, HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_ATTR_CTIME,
     HK_ATTR_FORCE, HK_ATTR_GID, HK_ATTR_KILL_SGID, HK_ATTR_KILL_SUID, HK_ATTR_MODE, HK_ATTR_MTIME,
     HK_ATTR_MTIME_SET, HK_ATTR_OPEN, HK_ATTR_SIZE, HK_ATTR_TOUCH, HK_ATTR_UID, HK_TIME_ATIME,
-    HK_TIME_MTIME_CTIME, HkBh, HkDentry, HkDirCtx, HkFile, HkFound, HkFsOps, HkIattr, HkInode,
-    HkInodeAttr, HkSb, HkStatFs, HkTimespec,
+    HK_TIME_MTIME_CTIME, HkDentry, HkDirCtx, HkFile, HkFound, HkFsOps, HkIattr, HkInode,
+    HkInodeAttr, HkMapBh, HkSb, HkStatFs, HkTimespec,
 };
 use super::super::loader::Module;
 use super::super::{errno_to_err, errno_to_result};
@@ -402,7 +402,7 @@ impl ModuleFs {
         &self,
         inode: &Inode,
         iblock: u64,
-        bh: &BufferHead,
+        bh: &MapBh,
         create: bool,
     ) -> Result<(), KernelError> {
         let Some(f) = self.ops.get_block else {
@@ -411,7 +411,7 @@ impl ModuleFs {
         let rc = f(
             core::ptr::from_ref(inode).cast::<HkInode>(),
             iblock,
-            core::ptr::from_ref(bh).cast::<HkBh>(),
+            core::ptr::from_ref(bh).cast::<HkMapBh>(),
             create,
         );
         errno_to_result(rc)
@@ -481,7 +481,7 @@ impl DirectIoOps for ModuleFs {
         &self,
         inode: &Inode,
         iblock: u64,
-        bh: &BufferHead,
+        bh: &MapBh,
         create: bool,
     ) -> Result<(), KernelError> {
         self.call_get_block(inode, iblock, bh, create)
@@ -522,7 +522,7 @@ impl DirectIoOps for ModuleFs {
 pub(super) fn mod_get_block_trampoline(
     inode: &Inode,
     iblock: u64,
-    bh: &BufferHead,
+    bh: &MapBh,
     create: bool,
 ) -> Result<(), KernelError> {
     let fs = fs_of_inode(inode).ok_or(KernelError::Io)?;
@@ -532,7 +532,7 @@ pub(super) fn mod_get_block_trampoline(
 fn mod_get_block_bmap_trampoline(
     inode: &Inode,
     iblock: u64,
-    bh: &BufferHead,
+    bh: &MapBh,
     create: bool,
 ) -> Result<(), KernelError> {
     let fs = fs_of_inode(inode).ok_or(KernelError::Io)?;
@@ -540,7 +540,7 @@ fn mod_get_block_bmap_trampoline(
         let rc = f(
             core::ptr::from_ref(inode).cast::<HkInode>(),
             iblock,
-            core::ptr::from_ref(bh).cast::<HkBh>(),
+            core::ptr::from_ref(bh).cast::<HkMapBh>(),
         );
         return errno_to_result(rc);
     }

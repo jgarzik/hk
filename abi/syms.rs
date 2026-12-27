@@ -110,7 +110,7 @@ macro_rules! hk_syms_firmware {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/exports/bdev.rs` (40 symbols).
+/// Exported kernel symbols from `kernel/module/exports/bdev.rs` (41 symbols).
 #[macro_export]
 macro_rules! hk_syms_blk_fs {
     ($($mode:tt)+) => {
@@ -142,7 +142,8 @@ macro_rules! hk_syms_blk_fs {
             unsafe fn hk_bh_zero(bh: *const $crate::fs::HkBh, off: usize, len: usize);
             unsafe fn hk_bh_blocknr(bh: *const $crate::fs::HkBh) -> u64;
             unsafe fn hk_bh_size(bh: *const $crate::fs::HkBh) -> usize;
-            unsafe fn hk_bh_set_size(bh: *const $crate::fs::HkBh, size: usize);
+            unsafe fn hk_map_bh_size(bh: *const $crate::fs::HkMapBh) -> usize;
+            unsafe fn hk_map_bh_set_size(bh: *const $crate::fs::HkMapBh, size: usize);
             unsafe fn hk_bh_set_uptodate(bh: *const $crate::fs::HkBh);
             unsafe fn hk_bh_uptodate(bh: *const $crate::fs::HkBh) -> bool;
             unsafe fn hk_bh_write_io_error(bh: *const $crate::fs::HkBh) -> bool;
@@ -150,7 +151,7 @@ macro_rules! hk_syms_blk_fs {
             unsafe fn hk_bh_sync_dirty(bh: *const $crate::fs::HkBh) -> i32;
             unsafe fn hk_bh_write_dirty(bh: *const $crate::fs::HkBh);
             unsafe fn hk_bh_wait(bh: *const $crate::fs::HkBh);
-            unsafe fn hk_bh_map(bh: *const $crate::fs::HkBh, sb: *const $crate::fs::HkSb, block: u64, is_new: bool) -> i32;
+            unsafe fn hk_bh_map(bh: *const $crate::fs::HkMapBh, sb: *const $crate::fs::HkSb, block: u64, is_new: bool) -> i32;
             unsafe fn hk_inode_mmb_dirty(inode: *const $crate::fs::HkInode, bh: *const $crate::fs::HkBh) -> i32;
             unsafe fn hk_inode_mmb_sync(inode: *const $crate::fs::HkInode) -> i32;
             unsafe fn hk_inode_mmb_invalidate(inode: *const $crate::fs::HkInode);
@@ -712,7 +713,7 @@ mod tests {
 
     #[test]
     fn symbol_counts() {
-        assert_eq!(HK_IMPORTED_SYM_COUNT, 374);
-        assert_eq!(HK_VERIFIED_SYM_COUNT, 375);
+        assert_eq!(HK_IMPORTED_SYM_COUNT, 375);
+        assert_eq!(HK_VERIFIED_SYM_COUNT, 376);
     }
 }

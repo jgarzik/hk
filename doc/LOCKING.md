@@ -3197,7 +3197,7 @@ buffer lock.)
 - mpage (`fs/pageio/mpage.rs`, Linux fs/mpage.c; vfat files): a page whose
   blocks are contiguous on the disk is read or written in one bio of
   its own, mapped under its page lock through a map buffer (a
-  `BufferHead::new_map` value of the caller's, Linux an on-stack
+  `MapBh::new` value of the caller's, Linux an on-stack
   buffer_head, never shared); the bio's completion (hardirq) ends the
   page's read (unlocks it) or writeback. The synchronous ->writepage
   waits for the writeback to end under the page lock; its outcome,
