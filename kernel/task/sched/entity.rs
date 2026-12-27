@@ -193,8 +193,6 @@ pub struct SchedEntity {
 // task's CPU; `rq` is Sync itself, `rq_ref` is an atomic pointer to the
 // owning `Arc<Task>`, and every other field is atomic
 unsafe impl Sync for SchedEntity {}
-// SAFETY: as above; `rq_ref` points to this `Task`'s own `Arc` allocation
-unsafe impl Send for SchedEntity {}
 
 impl SchedEntity {
     /// A SCHED_NORMAL nice 0 entity in sleep state `state`

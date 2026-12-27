@@ -447,10 +447,11 @@ pub struct RcuRef<'a, T> {
     _lt: PhantomData<&'a T>,
 }
 
-// SAFETY: `RcuRef` acts as a shared borrow `&'a T` (plus `Arc` refcount inc)
-unsafe impl<T: Sync> Send for RcuRef<'_, T> {}
-// SAFETY: as above
-unsafe impl<T: Sync> Sync for RcuRef<'_, T> {}
+// SAFETY: `RcuRef` acts as a shared borrow `&'a T` and `get()` mints an owned
+// `Arc<T>` that can be dropped on another thread, matching `Arc<T>`'s bounds.
+unsafe impl<T: Send + Sync> Send for RcuRef<'_, T> {}
+// SAFETY: as above; `RcuRef: Copy` lets `&RcuRef` call `get()` from another thread.
+unsafe impl<T: Send + Sync> Sync for RcuRef<'_, T> {}
 
 impl<T> Clone for RcuRef<'_, T> {
     fn clone(&self) -> Self {

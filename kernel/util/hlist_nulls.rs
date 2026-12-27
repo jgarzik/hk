@@ -455,10 +455,12 @@ pub struct NullsRef<'a, A: NullsAdapter> {
     _a: PhantomData<fn() -> A>,
 }
 
-// SAFETY: `NullsRef` acts as a shared borrow `&'a A::Item` (plus `Arc` inc)
-unsafe impl<A: NullsAdapter> Send for NullsRef<'_, A> where A::Item: Sync {}
-// SAFETY: as above
-unsafe impl<A: NullsAdapter> Sync for NullsRef<'_, A> where A::Item: Sync {}
+// SAFETY: `NullsRef` acts as a shared borrow `&'a A::Item` and `arc()` mints
+// an owned `Arc<A::Item>` that can be dropped on another thread, matching
+// `Arc<A::Item>`'s `Send + Sync` bounds.
+unsafe impl<A: NullsAdapter> Send for NullsRef<'_, A> where A::Item: Send + Sync {}
+// SAFETY: as above; `&NullsRef` can call `arc()` from another thread.
+unsafe impl<A: NullsAdapter> Sync for NullsRef<'_, A> where A::Item: Send + Sync {}
 
 impl<A: NullsAdapter> Clone for NullsRef<'_, A> {
     fn clone(&self) -> Self {
