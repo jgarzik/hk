@@ -11,7 +11,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::abi::{IOSQE_ASYNC, IoUringSqe};
 use super::ops::cqe_count;
@@ -24,8 +24,11 @@ use crate::fs::iov::IoVec;
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::async_io;
 use crate::mm::vma::gup::{PageSeg, PinnedPages, PinnedSlice};
+use crate::task::current::current;
+use crate::task::task_work::task_work_run;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
+use crate::util::kmem::KVec;
 use crate::util::smallvec::SmallVec;
 
 /// How a read or write names its memory.
@@ -383,6 +386,67 @@ fn rw_one(
         crate::fs::io::file_readv(file, segs, at, flags)
     };
     r.map(cqe_count)
+}
+
+impl IoRing {
+    /// Note `f` as having polled requests in flight
+    fn poll_add(&self, f: &FileRef) -> KernelResult<()> {
+        let mut l = self.poll_files.lock();
+        if !l.iter().any(|x| FileRef::ptr_eq(x, f)) {
+            l.try_push(f.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Reap the polled requests once; with none in flight the list
+    /// empties
+    pub(super) fn poll_once(&self) {
+        let mut l = self.poll_files.lock();
+        if self.inflight.load(Ordering::Acquire) == 0 {
+            // Released after the lock: a last file reference may sleep
+            let old = core::mem::replace(&mut *l, KVec::new());
+            drop(l);
+            drop(old);
+            return;
+        }
+        for f in l.iter() {
+            f.f_op.iopoll(f);
+        }
+    }
+
+    /// GETEVENTS on an IOPOLL ring (Linux io_iopoll_check): poll for
+    /// `min` CQEs; it returns early with nothing in flight, on a signal
+    /// (EINTR) or when the task should give up the CPU (0, as Linux on
+    /// need_resched)
+    pub fn iopoll_check(&self, min: u32, consume_drop: bool) -> KernelResult<()> {
+        let min = min.min(self.rings.cq_entries());
+        task_work_run();
+        self.flush_overflow();
+        if self.take_dropped(consume_drop) {
+            return Err(KernelError::BadRequest);
+        }
+        if self.cq_events() != 0 {
+            return Ok(());
+        }
+        let me = current();
+        loop {
+            task_work_run();
+            if self.cq_events() >= min || self.inflight.load(Ordering::Acquire) == 0 {
+                return Ok(());
+            }
+            self.poll_once();
+            task_work_run();
+            if self.cq_events() >= min {
+                return Ok(());
+            }
+            if me.sigpending() {
+                return Err(KernelError::Interrupted);
+            }
+            if me.has_tif(crate::task::tif::NEED_RESCHED) {
+                return Ok(());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

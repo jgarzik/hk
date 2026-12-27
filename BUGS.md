@@ -1544,10 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **io: IOPOLL reaping sits in `io/io_uring/wait.rs`** (C5). `poll_add`,
-  `poll_once` and `iopoll_check` (Linux io_do_iopoll in rw.c) live in
-  `io/io_uring/wait.rs`. Move them beside `rw.rs` or into an
-  `iopoll.rs`.
 - **tty: tty core imports generic constants from serial_core** (C5).
   `tty/core.rs` and `tty/driver.rs` take `WAKEUP_CHARS`,
   `ASYNC_CLOSING_WAIT_NONE` and `SerialStruct` from `tty/serial_core.rs`
