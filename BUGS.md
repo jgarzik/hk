@@ -1687,12 +1687,6 @@ layout (file splits and moves), C6 redesign.
   the lazy purge with their own `FLUSH` mutex and an identical `unmap`.
   Linux has one vmap-area allocator (alloc_vmap_area). Reuse
   `vmalloc::Map` with a granularity parameter and one purge helper.
-- **mm: memcontrol charge slow path repeats itself** (C4).
-  `try_charge_current_inner` (`mm/memcontrol.rs`) stamps the page tag
-  with the same block at every success exit and repeats its retry in the
-  Killed and InProgress arms; `oom_synchronize` repeats the
-  `out_of_memory` match; `try_charge_hierarchy` only forwards. Add a
-  stamp helper and a retry helper; inline the wrapper.
 - **mm: kernel stacks have no per-CPU cache** (C4). Every
   `vmstack::alloc` and free takes the global `SLOTS` spinlock and maps
   or unmaps the stack; the module doc does not justify the global. Linux

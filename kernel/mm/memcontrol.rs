@@ -329,7 +329,7 @@ impl MemoryState {
         pages: u64,
         kind: ChargeKind,
     ) -> Result<(), Arc<MemoryState>> {
-        try_charge_hierarchy(self, (pages * PAGE_SIZE) as i64, kind, false)
+        try_charge_hierarchy(self, (pages * PAGE_SIZE) as i64, Some(kind), false)
     }
 
     /// Host-test hierarchical uncharge helper
@@ -406,7 +406,7 @@ pub fn bind_cgroup(css: &CgroupSubsysState, cg: &Arc<Cgroup>) {
 /// breakdown counter; when `None`, breakdown is tracked in per-CPU stock.
 /// On failure, rolls back every descendant already charged and returns the
 /// ancestor `MemoryState` whose `memory.max` was exceeded.
-fn try_charge_hierarchy_inner(
+fn try_charge_hierarchy(
     leaf: &Arc<MemoryState>,
     bytes: i64,
     kind: Option<ChargeKind>,
@@ -451,17 +451,6 @@ fn try_charge_hierarchy_inner(
     Ok(())
 }
 
-/// Try charging `bytes` hierarchically from `leaf` up to (but excluding) root,
-/// including breakdown accounting.
-fn try_charge_hierarchy(
-    leaf: &Arc<MemoryState>,
-    bytes: i64,
-    kind: ChargeKind,
-    force: bool,
-) -> Result<(), Arc<MemoryState>> {
-    try_charge_hierarchy_inner(leaf, bytes, Some(kind), force)
-}
-
 /// Fast-path charge using the local CPU's pre-charged stock before touching
 /// hierarchical global counters.
 #[cfg(not(test))]
@@ -489,7 +478,7 @@ fn try_charge_with_stock(
     let batch = pages.max(CHARGE_BATCH);
     if batch > pages {
         let batch_bytes = (batch.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
-        if try_charge_hierarchy_inner(leaf, batch_bytes, None, force).is_ok() {
+        if try_charge_hierarchy(leaf, batch_bytes, None, force).is_ok() {
             let extra = batch - pages;
             let displaced = {
                 let mut st = MEMCG_STOCK.this().0.lock();
@@ -514,7 +503,7 @@ fn try_charge_with_stock(
     }
 
     // 3. Exact fallback (near `memory.max` or large multi-page charge).
-    try_charge_hierarchy(leaf, bytes, kind, force)
+    try_charge_hierarchy(leaf, bytes, Some(kind), force)
 }
 
 /// Uncharge `bytes` from `leaf` and all its non-root ancestors.
@@ -675,9 +664,7 @@ fn try_charge_current_inner(
 
     // Fast path (per-CPU stock + batching)
     if try_charge_with_stock(&state, pages, kind, force).is_ok() {
-        if let Some(pg) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys)) {
-            pg.set_memcg_id(make_tag(kind, slot_id));
-        }
+        stamp_page(phys, kind, slot_id);
         return Ok(());
     }
 
@@ -689,13 +676,9 @@ fn try_charge_current_inner(
     // TASKLIST; uses non-blocking page trylock in vmscan).
     let mut last_over = None;
     for _ in 0..4u32 {
-        match try_charge_hierarchy(&state, bytes, kind, false) {
+        match try_charge_hierarchy(&state, bytes, Some(kind), false) {
             Ok(()) => {
-                if let Some(pg) =
-                    crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
-                {
-                    pg.set_memcg_id(make_tag(kind, slot_id));
-                }
+                stamp_page(phys, kind, slot_id);
                 return Ok(());
             }
             Err(over) => {
@@ -708,12 +691,8 @@ fn try_charge_current_inner(
                             &mask,
                         )
                     });
-                    if freed > 0 && try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
-                        if let Some(pg) =
-                            crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
-                        {
-                            pg.set_memcg_id(make_tag(kind, slot_id));
-                        }
+                    if freed > 0 && try_charge_hierarchy(&state, bytes, Some(kind), false).is_ok() {
+                        stamp_page(phys, kind, slot_id);
                         return Ok(());
                     }
                     if freed == 0 {
@@ -746,56 +725,62 @@ fn try_charge_current_inner(
     // attempt and one retry without a long sleep loop under VFS locks.
     if let Some(over) = last_over
         && let Some(oom_cg) = over.cgroup.get().and_then(Weak::upgrade)
+        && run_memcg_oom(&over, oom_cg, bytes as u64, false)
+        && !crate::signal::fatal_signal_pending()
+        && try_charge_hierarchy(&state, bytes, Some(kind), false).is_ok()
     {
-        let limit_pages = (over.max() / PAGE_SIZE).max(1);
-        match mem_cgroup_out_of_memory(&over, oom_cg, bytes as u64, limit_pages) {
-            MemcgOom::Killed => {
-                over.events_oom.fetch_add(1, Ordering::Relaxed);
-                over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
-                if !crate::signal::fatal_signal_pending() {
-                    crate::task::sched::yield_now();
-                    if try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
-                        if let Some(pg) =
-                            crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
-                        {
-                            pg.set_memcg_id(make_tag(kind, slot_id));
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-            MemcgOom::Retry => {
-                if !crate::signal::fatal_signal_pending()
-                    && try_charge_hierarchy(&state, bytes, kind, false).is_ok()
-                {
-                    if let Some(pg) =
-                        crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
-                    {
-                        pg.set_memcg_id(make_tag(kind, slot_id));
-                    }
-                    return Ok(());
-                }
-            }
-            MemcgOom::InProgress => {
-                if !crate::signal::fatal_signal_pending() {
-                    crate::task::sched::yield_now();
-                    if try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
-                        if let Some(pg) =
-                            crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
-                        {
-                            pg.set_memcg_id(make_tag(kind, slot_id));
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-            MemcgOom::NoVictim => {
-                over.events_oom.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        stamp_page(phys, kind, slot_id);
+        return Ok(());
     }
     cur.set_flag(crate::task::pf::MEMCG_OOM);
     Err(KernelError::OutOfMemory)
+}
+
+/// Tag `phys`'s `Page` with `(kind, slot_id)` after a successful memcg charge.
+#[cfg(not(test))]
+#[inline]
+fn stamp_page(phys: u64, kind: ChargeKind, slot_id: u16) {
+    if let Some(pg) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys)) {
+        pg.set_memcg_id(make_tag(kind, slot_id));
+    }
+}
+
+/// Run the memcg OOM killer on `over` (`oom_cg`), update `memory.events`
+/// counters, and pace retries; returns `true` if the caller should retry.
+#[cfg(not(test))]
+fn run_memcg_oom(
+    over: &MemoryState,
+    oom_cg: Arc<Cgroup>,
+    need_bytes: u64,
+    sleep_in_progress: bool,
+) -> bool {
+    let limit_pages = (over.max() / PAGE_SIZE).max(1);
+    match mem_cgroup_out_of_memory(over, oom_cg, need_bytes, limit_pages) {
+        MemcgOom::Killed => {
+            over.events_oom.fetch_add(1, Ordering::Relaxed);
+            over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
+            if !crate::signal::fatal_signal_pending() {
+                crate::task::sched::yield_now();
+            }
+            true
+        }
+        MemcgOom::Retry => true,
+        MemcgOom::InProgress => {
+            if !crate::signal::fatal_signal_pending() {
+                if sleep_in_progress {
+                    let wake = crate::task::sched::get_ticks().saturating_add(1);
+                    crate::task::sched::sleep_current_until(wake);
+                } else {
+                    crate::task::sched::yield_now();
+                }
+            }
+            true
+        }
+        MemcgOom::NoVictim => {
+            over.events_oom.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
 }
 
 #[cfg(not(test))]
@@ -870,29 +855,7 @@ pub fn oom_synchronize() -> bool {
         over.events_oom.fetch_add(1, Ordering::Relaxed);
         return false;
     };
-    let limit_pages = (over.max() / PAGE_SIZE).max(1);
-    match mem_cgroup_out_of_memory(&over, oom_cg, PAGE_SIZE, limit_pages) {
-        MemcgOom::Killed => {
-            over.events_oom.fetch_add(1, Ordering::Relaxed);
-            over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
-            if !crate::signal::fatal_signal_pending() {
-                crate::task::sched::yield_now();
-            }
-            true
-        }
-        MemcgOom::Retry => true,
-        MemcgOom::InProgress => {
-            if !crate::signal::fatal_signal_pending() {
-                let wake = crate::task::sched::get_ticks().saturating_add(1);
-                crate::task::sched::sleep_current_until(wake);
-            }
-            true
-        }
-        MemcgOom::NoVictim => {
-            over.events_oom.fetch_add(1, Ordering::Relaxed);
-            false
-        }
-    }
+    run_memcg_oom(&over, oom_cg, PAGE_SIZE, true)
 }
 
 #[cfg(test)]
@@ -1125,13 +1088,13 @@ mod tests {
         child.set_max(16384);
 
         // Two pages fit in both child (16K) and parent (8K)
-        assert!(try_charge_hierarchy(&child, 4096, ChargeKind::Anon, false).is_ok());
-        assert!(try_charge_hierarchy(&child, 4096, ChargeKind::File, false).is_ok());
+        assert!(try_charge_hierarchy(&child, 4096, Some(ChargeKind::Anon), false).is_ok());
+        assert!(try_charge_hierarchy(&child, 4096, Some(ChargeKind::File), false).is_ok());
         assert_eq!(child.current(), 8192);
         assert_eq!(parent.current(), 8192);
 
         // Third page breaches parent's 8K limit -> child must roll back cleanly
-        let err = try_charge_hierarchy(&child, 4096, ChargeKind::Anon, false).unwrap_err();
+        let err = try_charge_hierarchy(&child, 4096, Some(ChargeKind::Anon), false).unwrap_err();
         assert!(Arc::ptr_eq(&err, &parent));
         assert_eq!(child.current(), 8192);
         assert_eq!(parent.current(), 8192);
