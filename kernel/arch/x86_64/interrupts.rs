@@ -601,7 +601,7 @@ fn handle_exception(uframe: &UserFrame, vector: u64) {
 fn die(frame: &PtRegs, vector: u8, error_code: u64, cr2: u64) -> ! {
     crate::printk::set_oops_in_progress();
     let name = EXCEPTION_NAMES.get(vector as usize).copied().unwrap_or("?");
-    let cpu = crate::cpu::try_this_id().map_or(-1, i64::from);
+    let cpu = crate::cpu::this_id();
     printkln!(
         "Oops: {} (#{}) error {:#x} CPU {} tid {}",
         name,
@@ -830,7 +830,7 @@ fn report_irq(count: &AtomicU64) -> bool {
 /// handle_spurious_interrupt): the LAPIC's spurious vector is never
 /// acknowledged (SDM vol 3); any other is acknowledged if in service
 fn handle_spurious(vector: u8) {
-    let cpu = crate::cpu::try_this_id().map_or(-1, i64::from);
+    let cpu = crate::cpu::this_id();
     let report = report_irq(&SPURIOUS_COUNT);
     if vector == lapic::SPURIOUS_APIC_VECTOR {
         if report {
@@ -873,7 +873,7 @@ fn handle_apic_error() {
     if !report_irq(&APIC_ERROR_COUNT) {
         return;
     }
-    let cpu = crate::cpu::try_this_id().map_or(-1, i64::from);
+    let cpu = crate::cpu::this_id();
     printk!("APIC error on CPU{}: {:02x}", cpu, esr & 0xff);
     for (i, why) in REASONS.iter().enumerate() {
         if esr & (1 << i) != 0 {
@@ -885,13 +885,7 @@ fn handle_apic_error() {
 
 /// LAPIC timer interrupt
 fn handle_lapic_timer() {
-    // Track interrupt nesting depth
-    let Some(percpu) = super::percpu::try_current_cpu() else {
-        // Per-CPU not set up yet: re-arm the one-shot timer, EOI
-        lapic::set_next_event(crate::task::sched::TICK_NS);
-        lapic::eoi();
-        return;
-    };
+    let percpu = super::percpu::current_cpu();
 
     super::percpu::irq_depth_enter();
 

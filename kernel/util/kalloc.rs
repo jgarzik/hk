@@ -89,7 +89,7 @@ const NAMED: u64 = 1 << 63;
 /// where the GFP fails.
 pub fn with_gfp<R>(gfp: Gfp, f: impl FnOnce() -> R) -> R {
     use crate::arch::{CurrentArch, PerCpuOps};
-    if gfp.contains(Gfp::RECLAIM) || cfg!(test) || crate::cpu::try_this_id().is_none() {
+    if gfp.contains(Gfp::RECLAIM) || cfg!(test) {
         return f();
     }
     crate::arch::preempt_disable();
@@ -108,7 +108,10 @@ pub fn with_gfp<R>(gfp: Gfp, f: impl FnOnce() -> R) -> R {
 /// The GFP named by a [`with_gfp`] around this allocation, if any
 pub fn named_gfp() -> Option<Gfp> {
     use crate::arch::{CurrentArch, PerCpuOps};
-    let cx = GFP_CX.get(crate::cpu::try_this_id()?).load(Relaxed);
+    if cfg!(test) {
+        return None;
+    }
+    let cx = GFP_CX.this().load(Relaxed);
     let depth = u64::from(CurrentArch::interrupt_depth());
     if cx & NAMED == 0 || (cx >> 32) & 0x7fff_ffff != depth {
         return None;
@@ -124,7 +127,7 @@ pub fn named_gfp() -> Option<Gfp> {
 /// (`pf::KMALLOC_MAYFAIL`); an interrupt handler's allocations cannot
 /// wait in any case. `f` is the allocating call alone.
 pub fn may_fail<R>(f: impl FnOnce() -> R) -> R {
-    if cfg!(test) || crate::cpu::try_this_id().is_none() || crate::sync::in_interrupt() {
+    if cfg!(test) || crate::sync::in_interrupt() {
         return f();
     }
     crate::mm::memalloc_scope(crate::task::pf::KMALLOC_MAYFAIL, f)
@@ -132,7 +135,7 @@ pub fn may_fail<R>(f: impl FnOnce() -> R) -> R {
 
 /// This heap allocation is one of a [`may_fail`] scope
 pub fn in_may_fail() -> bool {
-    crate::cpu::try_this_id().is_some()
+    !cfg!(test)
         && !crate::sync::in_interrupt()
         && crate::task::current::current().has_flag(crate::task::pf::KMALLOC_MAYFAIL)
 }
@@ -344,9 +347,8 @@ fn reserved<R>(layout: Layout, make: impl FnOnce() -> R) -> Result<R, KernelErro
     if crate::mm::alloc::fault_inject::should_failslab() {
         return Err(KernelError::OutOfMemory);
     }
-    // Host tests (std's allocator) and CPUs without per-CPU data yet
-    // (early boot) allocate directly
-    if cfg!(test) || crate::cpu::try_this_id().is_none() {
+    // Host tests (std's allocator) allocate directly
+    if cfg!(test) {
         return Ok(make());
     }
     // ArcInner layouts are never zero-sized (the counts)
@@ -391,7 +393,10 @@ fn reserved<R>(layout: Layout, make: impl FnOnce() -> R) -> Result<R, KernelErro
 /// the caller set none.
 #[inline]
 pub fn take_reserved(layout: Layout) -> Option<*mut u8> {
-    let r = RESERVE.get(crate::cpu::try_this_id()?);
+    if cfg!(test) {
+        return None;
+    }
+    let r = RESERVE.this();
     if r.ptr.load(Relaxed).is_null()
         || !crate::sync::irqs_disabled()
         || r.size.load(Relaxed) != layout.size()

@@ -170,7 +170,7 @@ impl Drop for VmStack {
     /// free its pages and mark its `VMAP` slot dirty for lazy cross-CPU purge.
     fn drop(&mut self) {
         let base = self.base();
-        if crate::cpu::try_this_id().is_some() && CACHED_STACKS.this().push(base) {
+        if !cfg!(test) && CACHED_STACKS.this().push(base) {
             return;
         }
         debug_assert!(!crate::sync::in_interrupt());
@@ -227,7 +227,7 @@ impl Drop for StackSlot {
 /// [`CACHED_STACKS`] cache, falling back to `VMAP` + frame allocation.
 /// Thread context (slow path may flush every CPU's TLB).
 pub fn alloc() -> Option<VmStack> {
-    let stack = if crate::cpu::try_this_id().is_some()
+    let stack = if !cfg!(test)
         && let Some(base) = CACHED_STACKS.this().pop()
     {
         // SAFETY: `base` was parked in `CACHED_STACKS` by `VmStack::drop`

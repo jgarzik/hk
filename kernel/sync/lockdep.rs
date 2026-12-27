@@ -191,7 +191,6 @@ pub fn might_alloc(size: usize, align: usize) {
             return;
         }
         if crate::sync::in_interrupt()
-            || crate::cpu::try_this_id().is_none()
             || crate::util::kalloc::named_gfp().is_some()
             || !crate::system_state::checks_apply()
             || !crate::task::sched::can_sleep()
@@ -521,10 +520,17 @@ mod imp {
         false
     }
 
-    /// This CPU's lockdep slot once per-CPU data is live.
+    /// This CPU's lockdep slot (disabled in host tests where parallel threads
+    /// share slot 0).
     fn cpu() -> Option<&'static Cpu> {
-        crate::cpu::try_this_id()?;
-        Some(&CPUS.this().0)
+        #[cfg(test)]
+        {
+            None
+        }
+        #[cfg(not(test))]
+        {
+            Some(&CPUS.this().0)
+        }
     }
 
     /// Current task's sleeping-lock stack (only in thread context once a
@@ -533,7 +539,6 @@ mod imp {
         #[cfg(not(test))]
         {
             use crate::arch::{CurrentArch, PerCpuOps};
-            crate::cpu::try_this_id()?;
             let p = CurrentArch::current_task_ptr();
             if p.is_null() {
                 return None;

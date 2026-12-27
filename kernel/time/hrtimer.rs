@@ -153,7 +153,7 @@ impl HrTimer {
         if let Some(b) = base_ref(self.base.load(Ordering::Acquire)) {
             return b;
         }
-        let cpu = crate::cpu::try_this_id().unwrap_or(0);
+        let cpu = crate::cpu::this_id();
         let want = base_of(cpu, self.flags);
         let p = core::ptr::from_ref::<HrBase>(want).cast_mut();
         match self.base.compare_exchange(
@@ -199,7 +199,8 @@ impl HrTimer {
         // Publish MIGRATION_BASE while dropping the old lock so concurrent
         // lockers spin instead of racing on `here.q` before `self.base`
         // settles.
-        if let Some(cpu) = crate::cpu::try_this_id() {
+        if !cfg!(test) {
+            let cpu = crate::cpu::this_id();
             let here = base_of(cpu, self.flags);
             let me = core::ptr::from_ref::<HrTimer>(&self).addr();
             if !core::ptr::eq(base, here) && q.running != me {
@@ -220,7 +221,7 @@ impl HrTimer {
         q.insert(&self);
         drop(q);
         let cpu = base_cpu(base);
-        if crate::cpu::try_this_id() == Some(cpu) {
+        if !cfg!(test) && crate::cpu::this_id() == cpu {
             reprogram(cpu);
         }
         was
@@ -517,11 +518,7 @@ fn tick_fire(t: &HrTimer) {
 /// run the due HARD timers, wake `ktimers/N` for SOFT ones, program the
 /// next event. Before the clock runs (early boot) it is a plain tick.
 pub fn interrupt() {
-    let Some(cpu) = crate::cpu::try_this_id() else {
-        // One-shot: without a new event this CPU's clock stops
-        crate::arch::clockevent_next(TICK_NS);
-        return;
-    };
+    let cpu = crate::cpu::this_id();
     crate::sync::lockdep::irq_enter();
     crate::sync::rcu::clock_irq();
     if !crate::time::TIMEKEEPER.is_initialized() {

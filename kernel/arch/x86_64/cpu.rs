@@ -347,8 +347,7 @@ pub unsafe extern "C" fn set_kernel_stack(stack_top: u64) {
     unsafe {
         (*tables(crate::cpu::this_id())).tss.privilege_stack_table[0] = stack_top;
     }
-    // SAFETY: GS base is set before any task switch
-    let pc = unsafe { super::percpu::current_cpu() };
+    let pc = super::percpu::current_cpu();
     pc.top_of_stack.store(stack_top, Ordering::Relaxed);
 }
 

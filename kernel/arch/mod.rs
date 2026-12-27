@@ -958,28 +958,17 @@ impl PerCpuCommon {
 /// architecture-independent synchronization primitives.
 /// On x86-64, this is accessed via the GS segment. On aarch64, via TPIDR_EL1.
 pub trait PerCpuOps {
-    /// Shared per-CPU state for this CPU, or `None` before per-CPU init.
-    fn try_current_common() -> Option<&'static PerCpuCommon>;
+    /// Shared per-CPU state for this CPU (installed at the start of early
+    /// boot before any lock, printk, or interrupt).
+    fn current_common() -> &'static PerCpuCommon;
 
     /// Shared per-CPU state for logical CPU `cpu`, or `None` if out of range.
     fn common_of(cpu: u32) -> Option<&'static PerCpuCommon>;
 
-    /// Try to get the current CPU ID
-    ///
-    /// Returns None if per-CPU data is not yet initialized (early boot).
-    #[inline]
-    fn try_current_cpu_id() -> Option<u32> {
-        Self::try_current_common().map(PerCpuCommon::id)
-    }
-
-    /// The running task, null for the boot task (before the first
-    /// switch, or before per-CPU data exists)
+    /// The running task, null for the boot task (before the first switch)
     #[inline]
     fn current_task_ptr() -> *const crate::task::Task {
-        match Self::try_current_common() {
-            Some(c) => c.curr(),
-            None => crate::task::current::no_percpu_task(),
-        }
+        Self::current_common().curr()
     }
 
     /// Record the task this CPU switches to (the scheduler, with the
@@ -991,10 +980,8 @@ pub trait PerCpuOps {
     /// dereferences it.
     #[inline]
     unsafe fn set_current_task_ptr(p: *const crate::task::Task) {
-        if let Some(c) = Self::try_current_common() {
-            // SAFETY: the caller's
-            unsafe { c.set_curr(p) };
-        }
+        // SAFETY: the caller's
+        unsafe { Self::current_common().set_curr(p) };
     }
 
     /// The task running on CPU `cpu` (null for its boot task): a racy
@@ -1008,9 +995,7 @@ pub trait PerCpuOps {
     /// Get the interrupt nesting depth
     #[inline]
     fn interrupt_depth() -> u32 {
-        Self::try_current_common()
-            .map(PerCpuCommon::interrupt_depth)
-            .unwrap_or(0)
+        Self::current_common().interrupt_depth()
     }
 
     /// The interrupt this CPU is handling arrived from user mode (Linux
@@ -1018,7 +1003,7 @@ pub trait PerCpuOps {
     /// interrupted frame; false outside an interrupt
     #[inline]
     fn irq_from_user() -> bool {
-        Self::try_current_common().is_some_and(PerCpuCommon::irq_from_user)
+        Self::current_common().irq_from_user()
     }
 
     /// Whether logical CPU `cpu` has been brought online
@@ -1035,9 +1020,7 @@ pub trait PerCpuOps {
     /// Current preemption count on this CPU.
     #[inline]
     fn preempt_count() -> u32 {
-        Self::try_current_common()
-            .map(PerCpuCommon::preempt_count)
-            .unwrap_or(0)
+        Self::current_common().preempt_count()
     }
 
     /// Add `v` to the CPU-local word at `p`.

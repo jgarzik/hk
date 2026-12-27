@@ -343,7 +343,7 @@ impl CpuRunQueue {
             return;
         }
         curr.set_tif(crate::task::tif::NEED_RESCHED);
-        if crate::cpu::try_this_id() != Some(self.cpu) {
+        if crate::cpu::this_id() != self.cpu {
             crate::smp::smp_send_reschedule(self.cpu);
         }
     }
@@ -580,8 +580,8 @@ pub fn cpu_rq(cpu: u32) -> &'static PerCpuScheduler {
 /// This CPU's initialized run-queue / scheduler (Linux `this_rq`), or `None`
 /// before scheduler init or in host unit tests.
 pub fn this_rq() -> Option<&'static PerCpuScheduler> {
-    crate::cpu::try_this_id()
-        .map(cpu_rq)
+    (!cfg!(test))
+        .then(|| cpu_rq(crate::cpu::this_id()))
         .filter(|s| s.initialized.load(Ordering::Acquire))
 }
 
@@ -1573,7 +1573,7 @@ pub fn wait_task_inactive(p: &Task) -> bool {
 pub fn kick_process(t: &Task) {
     let cpu = t.cpu();
     let running = core::ptr::eq(CurrentArch::current_task_ptr_of(cpu), t);
-    if running && crate::cpu::try_this_id() != Some(cpu) {
+    if running && crate::cpu::this_id() != cpu {
         crate::smp::smp_send_reschedule(cpu);
     }
 }
@@ -1593,7 +1593,7 @@ pub fn ms_to_ticks(ms: u64) -> u64 {
 /// Advance the global jiffies tick counter and load average on CPU 0
 /// (Linux `do_timer`, called from `time::timer::update_process_times`).
 pub(crate) fn do_timer() {
-    if crate::cpu::try_this_id() == Some(0) {
+    if crate::cpu::this_id() == 0 {
         // CPU 0's tick alone writes it (Linux jiffies on the do_timer CPU)
         let t = TICK_COUNT.load(Ordering::Relaxed).wrapping_add(1);
         TICK_COUNT.store(t, Ordering::Relaxed);
@@ -1623,9 +1623,7 @@ pub(crate) fn account_tick(from_user: bool) {
 /// the running task's class tick (`NEED_RESCHED` acted on at the next return
 /// to user mode via `entry::exit_to_user_mode`).
 pub fn scheduler_tick() {
-    if let Some(cpu) = crate::cpu::try_this_id() {
-        balance_tick(cpu);
-    }
+    balance_tick(crate::cpu::this_id());
     // The running task's slice (Linux task_tick of its class): fair and
     // idle one tick, SCHED_RR its RR_TICKS, SCHED_FIFO and the stoppers
     // none (they run until they block or something higher wakes)

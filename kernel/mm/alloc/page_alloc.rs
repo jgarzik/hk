@@ -204,7 +204,7 @@ std::thread_local! {
 pub fn this_cpu() -> Option<usize> {
     #[cfg(not(test))]
     {
-        crate::cpu::try_this_id().map(|c| c as usize)
+        Some(crate::cpu::this_id() as usize)
     }
     #[cfg(test)]
     TEST_CPU.with(core::cell::Cell::get)

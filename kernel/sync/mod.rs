@@ -229,7 +229,6 @@ pub fn might_alloc_pages(order: u32) {
     #[cfg(not(test))]
     if in_atomic()
         && !in_interrupt()
-        && crate::cpu::try_this_id().is_some()
         && crate::system_state::checks_apply()
         && sched::can_sleep()
         && !crate::task::current::current().has_flag(crate::task::pf::MEMALLOC)

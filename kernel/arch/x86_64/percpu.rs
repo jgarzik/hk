@@ -104,57 +104,69 @@ pub fn get_percpu(cpu_id: u32) -> &'static ArchPerCpu {
     &PERCPU_ARRAY[cpu_id as usize]
 }
 
-/// The current CPU's per-CPU data, from `gs:0`
-///
-/// # Safety
-/// GS base must be this CPU's `ArchPerCpu` (`init_bsp`/`init_ap` ran on it).
+/// The current CPU's per-CPU data, from `gs:0` (safe because
+/// `init_bsp_early()` installs CPU 0's `MSR_GS_BASE` at the start of
+/// `_start` before any lock, printk, or interrupt, and every AP runs
+/// `init_ap()` first). Under host tests (`cfg(test)`), returns CPU 0's
+/// static slot without touching userspace `gs:0`.
 #[inline]
-pub unsafe fn current_cpu() -> &'static ArchPerCpu {
-    let ptr: *const ArchPerCpu;
-    // SAFETY: a load from GS:0, which the caller guarantees is mapped.
-    // nomem: reads only the self-pointer that never changes after init.
-    // Not pure: a task may resume on another CPU after any call that
-    // schedules, so the load must not be reused across one
-    unsafe {
-        ::core::arch::asm!(
-            "mov {}, gs:0",
-            out(reg) ptr,
-            options(nomem, nostack, preserves_flags)
-        );
+pub fn current_cpu() -> &'static ArchPerCpu {
+    #[cfg(test)]
+    {
+        &PERCPU_ARRAY[0]
     }
-    // SAFETY: GS:0 holds the address of an element of the static
-    // PERCPU_ARRAY (`init`), and ArchPerCpu is only shared (`&`)
-    unsafe { &*ptr }
+    #[cfg(not(test))]
+    {
+        let ptr: *const ArchPerCpu;
+        // SAFETY: `init_bsp_early()` (in `_start`) and `init_ap()` (in
+        // `ap_entry`) set `MSR_GS_BASE` to this CPU's static `ArchPerCpu`
+        // before any lock, printk, or interrupt runs.
+        // nomem: reads only the self-pointer that never changes after init.
+        // Not pure: a task may resume on another CPU after any call that
+        // schedules, so the load must not be reused across one.
+        unsafe {
+            ::core::arch::asm!(
+                "mov {}, gs:0",
+                out(reg) ptr,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        // SAFETY: GS:0 holds the address of an element of the static
+        // PERCPU_ARRAY (`init_bsp_early`/`init_ap`), and ArchPerCpu is only
+        // shared (`&`).
+        unsafe { &*ptr }
+    }
 }
 
-/// Try to get current CPU data (`None` before the boot CPU's per-CPU
-/// data exists): a load of `gs:0`, valid on every CPU running kernel code
-/// once `init_bsp` ran (an AP sets its GS base first thing, `init_ap`)
-#[inline]
-pub fn try_current_cpu() -> Option<&'static ArchPerCpu> {
-    if !crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
-        return None;
-    }
-    // SAFETY: GS base is this CPU's ArchPerCpu (see above)
-    unsafe { Some(current_cpu()) }
-}
-
-/// Initialize per-CPU data for the BSP (CPU 0)
-///
-/// This must be called early in boot, before any per-CPU access.
-pub fn init_bsp(apic_id: u32) {
+/// Initialize per-CPU data for the BSP (CPU 0) at the very start of `_start`,
+/// immediately after `cpu::init_gdt()`, before any lock, printk, or interrupt.
+pub fn init_bsp_early() {
+    let apic_id = super::lapic::current_apic_id();
     let percpu = get_percpu(0);
-    percpu.init(0, apic_id);
+    percpu.self_ptr.store(percpu.as_ptr(), Ordering::Relaxed);
+    percpu.apic_id.store(apic_id, Ordering::Relaxed);
+    percpu.common.init(0);
 
     // Set GS base to point to our per-CPU data; no user GS base yet
     // SAFETY: CPU 0's block in the static per-CPU array
     unsafe { set_gs_base(percpu.as_ptr() as u64) };
     write_user_gsbase(0);
-    crate::task::current::PERCPU_UP.store(true, Ordering::Release);
 
     // Mark BSP as online
     percpu.set_online();
     CPU_COUNT.store(1, Ordering::SeqCst);
+}
+
+/// Program `IA32_TSC_AUX` for CPU 0 after `cpu::check_cpu_features()` has
+/// verified RDTSCP support.
+pub fn set_tsc_aux_bsp() {
+    set_tsc_aux(0);
+}
+
+/// Record the BSP's final APIC ID (after `LocalApic::init`, in case x2APIC
+/// uses an ID > 255) and register CPU 0 with NUMA topology.
+pub fn init_bsp_late(apic_id: u32) {
+    get_percpu(0).apic_id.store(apic_id, Ordering::Relaxed);
     crate::mm::alloc::numa::cpu_up(0, u64::from(apic_id));
 }
 
@@ -298,10 +310,12 @@ pub const ARCH_SET_CPUID: i32 = 0x1012;
 /// cannot split one instruction (one that changes the field restores
 /// it before returning). No `nomem`: a compiler barrier, as Linux's
 /// `preempt_disable` has.
+#[cfg(not(test))]
 macro_rules! this_cpu_add {
     ($f:ident, $v:expr) => {
-        // SAFETY: GS base is this CPU's ArchPerCpu once PERCPU_UP is set (its
-        // callers check), and `common.$f` is a u32 field of it
+        // SAFETY: `MSR_GS_BASE` is installed to this CPU's static `ArchPerCpu`
+        // in `init_bsp_early()`/`init_ap()` before any lock, printk, or
+        // interrupt, and `common.$f` is a u32 field of it.
         unsafe {
             ::core::arch::asm!(
                 "add dword ptr gs:[{o}], {v:e}",
@@ -316,15 +330,15 @@ macro_rules! this_cpu_add {
 /// Disable preemption on the current CPU
 #[inline]
 pub fn preempt_disable() {
-    if crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
-        this_cpu_add!(preempt_count, 1u32);
-    }
+    #[cfg(not(test))]
+    this_cpu_add!(preempt_count, 1u32);
 }
 
 /// Enable preemption on the current CPU
 #[inline]
 pub fn preempt_enable() {
-    if crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
+    #[cfg(not(test))]
+    {
         debug_assert!(
             <X86_64Arch as PerCpuOps>::preempt_count() > 0,
             "preempt_enable called with preempt_count == 0"
@@ -336,39 +350,35 @@ pub fn preempt_enable() {
 /// Enter interrupt context on this CPU (`interrupt_depth` + 1)
 #[inline]
 pub fn irq_depth_enter() {
-    if crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
-        this_cpu_add!(interrupt_depth, 1u32);
-    }
+    #[cfg(not(test))]
+    this_cpu_add!(interrupt_depth, 1u32);
 }
 
 /// Leave interrupt context on this CPU (`interrupt_depth` - 1)
 #[inline]
 pub fn irq_depth_exit() {
-    if crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
-        this_cpu_add!(interrupt_depth, u32::MAX);
-    }
+    #[cfg(not(test))]
+    this_cpu_add!(interrupt_depth, u32::MAX);
 }
 
 /// Entering an interrupt that came from user mode or not (Linux `set_irq_regs`)
 #[inline]
 pub fn irq_regs_enter(user: bool) -> bool {
-    try_current_cpu().is_some_and(|p| p.common.irq_regs_enter(user))
+    current_cpu().common.irq_regs_enter(user)
 }
 
 /// Leaving the interrupt: restore the interrupted context's value
 #[inline]
 pub fn irq_regs_exit(old: bool) {
-    if let Some(p) = try_current_cpu() {
-        p.common.irq_regs_exit(old);
-    }
+    current_cpu().common.irq_regs_exit(old);
 }
 
 // PerCpuOps trait implementation
 
 impl PerCpuOps for X86_64Arch {
     #[inline]
-    fn try_current_common() -> Option<&'static PerCpuCommon> {
-        try_current_cpu().map(|p| &p.common)
+    fn current_common() -> &'static PerCpuCommon {
+        &current_cpu().common
     }
 
     #[inline]

@@ -215,16 +215,12 @@ fn irq_body(user: bool) {
     let old = super::percpu::irq_regs_enter(user);
     // In an interrupt handler from here to the end (in_atomic(), the
     // signal-context check)
-    let depth = super::percpu::try_current_cpu().map(|p| &p.common.interrupt_depth);
-    if let Some(d) = depth {
-        super::percpu::this_cpu_add(d, 1);
-    }
+    let depth = &super::percpu::current_cpu().common.interrupt_depth;
+    super::percpu::this_cpu_add(depth, 1);
     // On this CPU's IRQ stack, from either level (Linux
     // do_interrupt_handler)
     crate::irq_stack::run(irq_dispatch);
-    if let Some(d) = depth {
-        super::percpu::this_cpu_add(d, u32::MAX);
-    }
+    super::percpu::this_cpu_add(depth, u32::MAX);
     super::percpu::irq_regs_exit(old);
 }
 

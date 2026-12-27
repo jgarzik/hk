@@ -21,11 +21,9 @@ pub fn send_reschedule(cpu: u32) {
 }
 
 /// Raise the `irq_work` self-SGI on the current CPU (`irq_work::run`).
-/// No-op before per-CPU / GIC init; the first timer tick drains the queue.
+/// No-op before GIC init; the first timer tick drains the queue.
 pub fn send_irq_work_self() {
-    if let Some(cpu) = crate::cpu::try_this_id() {
-        super::gic::send_sgi_if_ready(mpidr(cpu), SGI_IRQ_WORK);
-    }
+    super::gic::send_sgi_if_ready(mpidr(crate::cpu::this_id()), SGI_IRQ_WORK);
 }
 
 /// SGI `intid` taken (IRQ entry, interrupts off): run its handler as an

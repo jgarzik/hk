@@ -133,7 +133,7 @@ impl TimerList {
         if let Some(b) = base_ref(self.base.load(Ordering::Acquire)) {
             return b;
         }
-        let want = base_of(crate::cpu::try_this_id().unwrap_or(0), self.flags);
+        let want = base_of(crate::cpu::this_id(), self.flags);
         let want = if want.ready() {
             want
         } else {
@@ -213,10 +213,8 @@ impl TimerList {
                 detached += 1;
             }
             let inside = || {
-                w.runner.is_caller(
-                    crate::cpu::try_this_id(),
-                    crate::task::current::current_tid(),
-                )
+                w.runner
+                    .is_caller(crate::cpu::this_id(), crate::task::current::current_tid())
             };
             if w.running != me || inside() {
                 return detached;
@@ -268,9 +266,9 @@ impl Runner {
     /// (interrupts off), is inside the callback. A HARD callback runs
     /// with interrupts off: while it runs, nothing else on its CPU
     /// reaches the base's lock.
-    fn is_caller(self, cpu: Option<u32>, tid: u64) -> bool {
+    fn is_caller(self, cpu: u32, tid: u64) -> bool {
         match self {
-            Self::Tick(c) => cpu == Some(c),
+            Self::Tick(c) => cpu == c,
             Self::Task(t) => tid == t,
         }
     }
@@ -475,9 +473,7 @@ pub fn init_cpu(cpu: u32) {
 /// Tick work of this CPU's timers (interrupt context): run the due
 /// HARD callbacks, wake `ktimers/N` if a SOFT one is due
 pub fn run_local() {
-    let Some(cpu) = crate::cpu::try_this_id() else {
-        return;
-    };
+    let cpu = crate::cpu::this_id();
     let now = get_ticks();
     let [hard, soft] = BASES.get(cpu);
     hard.run(now, Runner::Tick(cpu));
@@ -873,11 +869,10 @@ mod tests {
 
     #[test]
     fn runner_is_a_cpu_or_a_task() {
-        assert!(Runner::Tick(1).is_caller(Some(1), 0));
-        assert!(!Runner::Tick(1).is_caller(Some(0), 0));
-        assert!(!Runner::Tick(1).is_caller(None, 0));
-        assert!(Runner::Task(9).is_caller(Some(3), 9));
-        assert!(!Runner::Task(9).is_caller(Some(3), 0));
+        assert!(Runner::Tick(1).is_caller(1, 0));
+        assert!(!Runner::Tick(1).is_caller(0, 0));
+        assert!(Runner::Task(9).is_caller(3, 9));
+        assert!(!Runner::Task(9).is_caller(3, 0));
     }
 
     #[test]

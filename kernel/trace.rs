@@ -575,9 +575,7 @@ pub fn emit(ev: &TraceEvent, args: fmt::Arguments<'_>) {
     if !ev.enabled() {
         return;
     }
-    let Some(cpu) = crate::cpu::try_this_id() else {
-        return;
-    };
+    let cpu = crate::cpu::this_id();
     let Some(ring) = RINGS.get(cpu).get() else {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return;

@@ -20,9 +20,7 @@ pub fn send_reschedule(cpu: u32) {
 }
 
 /// Raise the `irq_work` self-IPI on the current CPU (`irq_work::run`).
-/// No-op before per-CPU / LAPIC init; the first timer tick drains the queue.
+/// No-op before LAPIC init; the first timer tick drains the queue.
 pub fn send_irq_work_self() {
-    if let Some(cpu) = crate::cpu::try_this_id() {
-        super::lapic::send_ipi_if_ready(apic_id(cpu), IRQ_WORK_VECTOR);
-    }
+    super::lapic::send_ipi_if_ready(apic_id(crate::cpu::this_id()), IRQ_WORK_VECTOR);
 }

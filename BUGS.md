@@ -1581,12 +1581,6 @@ layout (file splits and moves), C6 redesign.
   `in_irq`, `irq::Line::run`, arm64 `handle_sgi`, `hrtimer::interrupt`
   and `smp::poll`. Add generic `irq_enter`/`irq_exit` in `irq.rs` (Linux
   irq_enter_rcu), called once from `idt_dispatch` and `irq_body`.
-- **arch: late BSP per-CPU setup forces checks on every preempt path**
-  (C4). The control block of the boot CPU is installed from `smp::init`,
-  after interrupts and printk work, so x86 loads the `PERCPU_UP` flag on
-  every preempt and depth change and handlers branch on
-  `try_current_cpu`/`try_this_id`. Install the block in arch early init
-  before interrupts are enabled; drop `PERCPU_UP` and the fallbacks.
 - **arch: x86 AP boot stack bypasses vmstack** (C4). `allocate_ap_stack`
   (`arch/x86_64/smp.rs`) takes a fixed-size frame block through the
   direct map, with no guard page and its own `AP_STACK_SIZE`; arm64 uses

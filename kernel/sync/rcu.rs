@@ -145,9 +145,10 @@ pub fn cpu_online(cpu: u32) {
 /// comes after the grace period began, which this CPU saw (`GP_SEQ`
 /// odd, Acquire), as did a context switch that recorded it.
 fn report(now: bool) {
-    let Some(cpu) = crate::cpu::try_this_id() else {
+    if cfg!(test) {
         return;
-    };
+    }
+    let cpu = crate::cpu::this_id();
     let g = GP_SEQ.load(Ordering::Acquire);
     if g & 1 == 0 || !(now || SWITCHED.get(cpu).load(Ordering::Relaxed) == g) {
         return;
@@ -174,19 +175,21 @@ fn report(now: bool) {
 /// rcu_sched_clock_irq)
 pub fn clock_irq() {
     use crate::arch::{CurrentArch, PerCpuOps};
+    if cfg!(test) {
+        return;
+    }
     let quiet = crate::arch::preempt_count() == 0 && CurrentArch::interrupt_depth() == 1;
     report(quiet);
-    if let Some(cpu) = crate::cpu::try_this_id() {
-        cbs_ready_irq(cpu);
-    }
+    cbs_ready_irq(crate::cpu::this_id());
 }
 
 /// A context switch passed a quiescent state (Linux
 /// rcu_note_context_switch; rq lock held: reported later)
 pub fn note_context_switch() {
-    let Some(cpu) = crate::cpu::try_this_id() else {
+    if cfg!(test) {
         return;
-    };
+    }
+    let cpu = crate::cpu::this_id();
     let g = GP_SEQ.load(Ordering::Acquire);
     if g & 1 != 0 {
         SWITCHED.get(cpu).store(g, Ordering::Relaxed);
@@ -937,7 +940,7 @@ pub unsafe fn call_rcu(h: &RcuHead, func: RcuFn, arg: *const ()) {
 /// start of boot (no CPU id yet), when no other CPU runs a reader, so a
 /// release may happen at once
 pub fn can_queue() -> bool {
-    !cfg!(test) && crate::cpu::try_this_id().is_some()
+    !cfg!(test)
 }
 
 /// Release one reference to `a` after a grace period (Linux

@@ -144,7 +144,7 @@ impl PcpSlot {
             // SAFETY: own_slot: this CPU's word alone, nothing schedules
             Some(c) => unsafe { self.part(c).local_add(n as i64) },
             None => {
-                let cpu = crate::cpu::try_this_id().unwrap_or(0) as usize;
+                let cpu = crate::cpu::this_id() as usize;
                 self.part(cpu).fetch_add(n, Ordering::Relaxed);
             }
         }

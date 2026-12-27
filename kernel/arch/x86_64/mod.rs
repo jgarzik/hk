@@ -461,6 +461,10 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
     // SAFETY: first thing on the boot CPU: nothing used a per-CPU
     // variable yet
     unsafe { crate::cpu::setup_boot_area() };
+    // GDT must precede `percpu::init_bsp_early()` because `init_gdt()`
+    // loads `gs` with `KERNEL_DATA_SELECTOR`, which zeroes `MSR_GS_BASE`.
+    cpu::init_gdt();
+    percpu::init_bsp_early();
     // SAFETY: the bootloader's info structure (RDI), in memory the boot
     // tables map; it and its modules are reserved (memblock_init)
     unsafe { multiboot2::set_boot(multiboot_info) };
@@ -501,11 +505,11 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
 
 /// Early architecture initialization (before heap)
 pub fn early_init() {
-    // Initialize GDT and TSS (includes IST stacks)
-    cpu::init_gdt();
-
-    // Verify CPU features (x86-64, SSE2, NX)
+    // Verify CPU features (x86-64, SSE2, NX, RDTSCP)
     cpu::check_cpu_features();
+
+    // Now that RDTSCP support is verified, program BSP's IA32_TSC_AUX
+    percpu::set_tsc_aux_bsp();
 
     // Enable NX bit support in page tables (requires EFER.NXE)
     cpu::enable_nx();

@@ -469,10 +469,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     printkln!("!!! KERNEL PANIC !!!");
     printkln!("========================================");
 
-    // Print CPU ID if available
-    if let Some(cpu_id) = crate::cpu::try_this_id() {
-        printkln!("CPU: {}", cpu_id);
-    }
+    printkln!("CPU: {}", crate::cpu::this_id());
 
     // Print panic location
     if let Some(location) = info.location() {

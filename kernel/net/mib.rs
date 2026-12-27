@@ -73,7 +73,7 @@ impl<const N: usize> Mib<N> {
             // SAFETY: own_slot: this CPU's part alone, nothing schedules
             Some(c) => unsafe { self.parts[c].0[field].local_add(n as i64) },
             None => {
-                let cpu = crate::cpu::try_this_id().unwrap_or(0) as usize;
+                let cpu = crate::cpu::this_id() as usize;
                 let p = self.parts.get(cpu).unwrap_or(&self.parts[0]);
                 p.0[field].fetch_add(n, Ordering::Relaxed);
             }

@@ -45,11 +45,10 @@ pub fn init(cpu: u32) -> bool {
     vmstack::alloc().map(|s| set(cpu, s)).is_some()
 }
 
-/// Top of this CPU's IRQ stack, 0 before it has one (or before per-CPU
-/// data exists)
+/// Top of this CPU's IRQ stack, 0 before it has one
 #[inline]
 pub fn top() -> u64 {
-    crate::cpu::try_this_id().map_or(0, |c| IRQ_STACK.get(c).load(Ordering::Relaxed))
+    IRQ_STACK.get(crate::cpu::this_id()).load(Ordering::Relaxed)
 }
 
 /// `sp` is on the stack whose top is `top` (0: none)

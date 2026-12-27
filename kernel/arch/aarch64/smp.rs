@@ -65,8 +65,8 @@ unsafe extern "C" {
 pub fn init(cpus: &[HwCpuId]) -> usize {
     let boot_hwid = cpu::hw_id();
 
-    // Initialize BSP per-CPU data
-    percpu::init_bsp(boot_hwid);
+    // Register BSP with NUMA topology (`ArchPerCpu` was installed in `_start_rust`)
+    percpu::init_bsp_late(boot_hwid);
     match crate::mm::alloc::vmstack::alloc() {
         Some(s) => set_overflow_stack(0, s),
         None => printkln!("SMP: Failed to allocate the overflow stack for CPU 0"),

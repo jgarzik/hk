@@ -580,6 +580,7 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
     // SAFETY: first thing on the boot CPU: nothing used a per-CPU
     // variable yet
     unsafe { crate::cpu::setup_boot_area() };
+    percpu::init_bsp_early();
     // Initialize serial FIRST before anything else
     serial::init();
 

@@ -49,8 +49,8 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
     let lapic = LocalApic::get();
     let bsp_apic_id = lapic.id();
 
-    // Initialize BSP per-CPU data
-    percpu::init_bsp(bsp_apic_id);
+    // Finalize BSP APIC ID and NUMA topology (ArchPerCpu was installed in `_start`)
+    percpu::init_bsp_late(bsp_apic_id);
     printkln!("SMP_CPU_ONLINE: cpu=0 apic={}", bsp_apic_id);
     // Its IRQ stack, before it takes interrupts (Linux init_IRQ)
     if !crate::irq_stack::init(0) {
@@ -240,7 +240,7 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     }
 
     // Set up per-CPU GS base BEFORE loading GDT/IDT so any early exception,
-    // panic, or printk sees a valid `MSR_GS_BASE` while `PERCPU_UP == true`.
+    // panic, or printk sees a valid `MSR_GS_BASE` from the start.
     let cpu_id = percpu::init_ap(apic_id);
     debug_assert_eq!(cpu_id, boot_cpu_id);
 

@@ -144,10 +144,7 @@ pub fn set_next_event(delta_ns: u64) {
 /// handler (`hrtimer::interrupt`) programs the next event.
 pub fn handle_timer_irq() {
     // Update global timekeeper (only on CPU 0 to avoid contention)
-    if super::percpu::try_current_cpu()
-        .map(|p| p.id() == 0)
-        .unwrap_or(false)
-    {
+    if super::percpu::current_cpu().id() == 0 {
         crate::time::TIMEKEEPER.update();
     }
 

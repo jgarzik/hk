@@ -151,7 +151,7 @@ declared in `unsafe extern` blocks and only their addresses are used
   timer's data, an XArray slot, a slab free-list link),
   `uaccess::user_ptr` (a user address for the arch's copy routines;
   x86 has its own for XSAVE/XRSTOR's memory operand) and arm64's
-  `percpu::try_current_cpu` (TPIDR_EL1, the per-CPU base). All use
+  `percpu::current_cpu` (TPIDR_EL1, the per-CPU base). All use
   `with_exposed_provenance`. An `as` cast from an integer to a pointer
   is written nowhere else: one found is a bug. A value that is a
   pointer is kept as one (the per-CPU current task: `AtomicPtr<Task>`;

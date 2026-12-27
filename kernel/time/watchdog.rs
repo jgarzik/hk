@@ -51,9 +51,7 @@ fn touch(cpu: u32) {
 /// watchdog_timer_fn)
 pub fn tick() {
     let thresh = u64::from(THRESH.load(Ordering::Relaxed)) * crate::time::uapi::NSEC_PER_SEC as u64;
-    let Some(cpu) = crate::cpu::try_this_id() else {
-        return;
-    };
+    let cpu = crate::cpu::this_id();
     if thresh == 0 || !crate::time::TIMEKEEPER.is_initialized() {
         return;
     }

@@ -135,9 +135,13 @@ impl Drop for OutputGuard {
     }
 }
 
-/// This CPU, plus one (0 before its per-CPU data exists)
+/// This CPU, plus one (0 in host tests where parallel threads share slot 0)
 fn me() -> u32 {
-    crate::cpu::try_this_id().map_or(0, |c| c + 1)
+    if cfg!(test) {
+        0
+    } else {
+        crate::cpu::this_id() + 1
+    }
 }
 
 /// Take OUTPUT_LOCK: None when this CPU already holds it (a nested
