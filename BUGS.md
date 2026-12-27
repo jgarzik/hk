@@ -1558,12 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **net: neighbour tables share one global `TBL_LOCK`** (C4). ARP and ND
-  share `TBL_LOCK` (`net/core/neigh.rs`; Linux tbl->lock per table) with
-  no justification; `neigh.rs` docs and the order diagrams of
-  `doc/LOCKING.md` say `NeighTable.lock`; the doc of `TblLocked` is
-  garbled. Unify the name; then move the lock into `NeighTable` or
-  justify the global, `doc/LOCKING.md` in the same commit.
 - **net: init_net is a `LazyLock` and the notifier path forges an
   `RtnlGuard`** (C4). `INIT_NET_NS` (`net/netns.rs`) may first
   initialise under RTNL, so `notify_register_unpublished`

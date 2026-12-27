@@ -48,10 +48,17 @@
 //!
 //! ## Locking (thread context only; see doc/LOCKING.md)
 //!
-//! `NeighTable.lock` (`TblLocked`, Linux tbl->lock) -> `Neighbour.inner`
-//! (Linux neigh->lock) -> the timer base (an `ArcTimer` armed or deleted
-//! under `inner`). The table lock serializes the hash chains, the gc
-//! list and every device's list (their writers borrow `TblLocked`). No
+//! `TBL_LOCK` (`Spinlock<TblLocked>`, shared writer lock for `ARP_TBL` and
+//! `ND_TBL`; Linux uses per-table `tbl->lock`) -> `Neighbour.inner` (Linux
+//! neigh->lock) -> the timer base (an `ArcTimer` armed or deleted under
+//! `inner`). `TBL_LOCK` is a single global lock so its zero-sized
+//! `UniqueOwner` token (`TblLocked`) can statically prove exclusive write
+//! access to every `RcuHList` bucket chain, `NeighTable.lists`, and
+//! `NetDevice.{neighbours,neighbours6}` without per-bucket/per-device lock
+//! metadata or generic `NeighTable<O>` plumbing; all hot paths (`lookup`,
+//! `lookup_rcu`, `confirm_key`, dumps, `/proc/net/arp`) run locklessly under
+//! RCU and per-entry TX/state/timers take only `Neighbour.inner`, so the two
+//! tables share `TBL_LOCK` only on cold-path mutations, GC, and flush. No
 //! packet is transmitted, solicited, reported, or announced over netlink
 //! under either lock: state changes return actions and notification
 //! snapshots that run after unlocking.
@@ -809,10 +816,9 @@ pub struct NeighInfo {
     pub protocol: u8,
 }
 
-/// The data of a table's lock (Linux tbl->lock): the gc list, the
 /// Unique owner token held by [`TBL_LOCK`], proving exclusive write
-/// access to every neighbour table's lists, hash chains, and devices'
-/// neighbour lists.
+/// access to every neighbour table's GC/managed lists, hash chains, and
+/// devices' neighbour lists (Linux `tbl->lock`).
 pub struct TblLocked(());
 
 // SAFETY: one `TblLocked` exists, inside `TBL_LOCK`.
@@ -890,9 +896,9 @@ pub struct NeighTable {
     /// Linux tbl->gc_interval (ms; reported only) and gc_thresh1/2/3
     pub gc_interval: AtomicI64,
     pub gc_thresh: [AtomicI64; 3],
-    /// Linux tbl->lock
+    /// Per-table GC and managed lists, protected by [`TBL_LOCK`] (Linux tbl->lock)
     lists: crate::sync::LockedBy<TblLists, TblLocked>,
-    /// Linux tbl->nht: replaced under `lock`
+    /// Linux tbl->nht: replaced under [`TBL_LOCK`]
     nht: RcuArc<NeighHash>,
     /// Allocated entries (Linux atomic tbl->entries: neigh_alloc and
     /// neigh_destroy count them without the lock)
@@ -1253,7 +1259,7 @@ impl NeighTable {
     /// Unhash `n` and take it off its device's list (Linux
     /// hlist_del_rcu of hash and dev_list), mark it dead, and return
     /// `(dev, info)` so the caller announces `RTM_DELNEIGH` after
-    /// dropping `NeighTable.lock`, `Neighbour.inner`, and RCU; the
+    /// dropping `TBL_LOCK`, `Neighbour.inner`, and RCU; the
     /// hash's reference goes a grace period later
     /// (neigh_cleanup_and_release).
     fn unlink(
@@ -1588,7 +1594,7 @@ impl NeighTable {
     /// reference) finds it dead, its queue gone, NOARP if its address
     /// was valid, else NONE. RTM_DELNEIGH reports that state.
     /// Any drained queued `SkBuff`s are appended to `drop_q` so the caller
-    /// drops them outside `NeighTable.lock` and RCU.
+    /// drops them outside `TBL_LOCK` and RCU.
     fn flush_one(
         &self,
         o: &mut TblLocked,
