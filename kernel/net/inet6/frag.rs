@@ -484,14 +484,18 @@ pub struct Frag6Params {
     pub frag_id: u32,
 }
 
-/// Split an IPv6 upper-layer payload exceeding `p.mtu` into MTU-sized IPv6
-/// fragment `SkBuff`s (each starting at the 40-byte `Ipv6Hdr`).
+/// Split an IPv6 upper-layer payload in `skb` exceeding `p.mtu` into MTU-sized
+/// IPv6 fragment `SkBuff`s (each starting at the 40-byte `Ipv6Hdr`, Linux
+/// `ip6_fragment`). Reads chunks directly via `skb.view().copy_bits`, avoiding
+/// a full-payload intermediate copy.
 #[expect(
     clippy::vec_box,
     reason = "SkBuff is large and always heap-boxed across the net stack"
 )]
-pub fn fragment_ipv6(p: Frag6Params, payload: &[u8]) -> Result<Vec<Box<SkBuff>>, KernelError> {
-    if payload.len() > IPV6_MAXPLEN {
+pub fn fragment_ipv6(p: Frag6Params, skb: &SkBuff) -> Result<Vec<Box<SkBuff>>, KernelError> {
+    let payload = skb.view();
+    let payload_len = payload.len();
+    if payload_len > IPV6_MAXPLEN {
         return Err(KernelError::MessageTooLong);
     }
     let mtu = p.mtu.clamp(IPV6_MIN_MTU, u32::from(u16::MAX)) as usize;
@@ -502,16 +506,14 @@ pub fn fragment_ipv6(p: Frag6Params, payload: &[u8]) -> Result<Vec<Box<SkBuff>>,
     // The list is made whole before the first fragment: a push that
     // grew it would be an allocation with no error path
     let mut out = Vec::new();
-    crate::util::kmem::try_reserve(&mut out, payload.len().div_ceil(max_frag_payload))?;
+    crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+        crate::util::kmem::try_reserve(&mut out, payload_len.div_ceil(max_frag_payload))
+    })?;
     let mut offset = 0usize;
-    while offset < payload.len() {
-        let rem = payload.len() - offset;
-        let chunk_len = if rem > max_frag_payload {
-            max_frag_payload
-        } else {
-            rem
-        };
-        let more = offset + chunk_len < payload.len();
+    while offset < payload_len {
+        let rem = payload_len - offset;
+        let chunk_len = rem.min(max_frag_payload);
+        let more = offset + chunk_len < payload_len;
         let frag_off_word = ((offset as u16) & IP6_OFFSET) | u16::from(more);
         let ip6_plen = (FRAG6_HLEN + chunk_len) as u16;
         let ip6_hdr = Ipv6Hdr::build(
@@ -529,16 +531,23 @@ pub fn fragment_ipv6(p: Frag6Params, payload: &[u8]) -> Result<Vec<Box<SkBuff>>,
             frag_off: frag_off_word.to_be_bytes(),
             identification: p.frag_id.to_be_bytes(),
         };
-        let mut skb = SkBuff::alloc_tx(IPV6_HLEN + FRAG6_HLEN + chunk_len, Gfp::ATOMIC)
+        let mut frag = SkBuff::alloc_tx(IPV6_HLEN + FRAG6_HLEN + chunk_len, Gfp::ATOMIC)
             .ok_or(KernelError::OutOfMemory)?;
-        let dst = skb
+        let dst = frag
             .put(IPV6_HLEN + FRAG6_HLEN + chunk_len)
             .ok_or(KernelError::OutOfMemory)?;
         dst[..IPV6_HLEN].copy_from_slice(crate::util::pod::IntoBytes::as_bytes(&ip6_hdr));
         dst[IPV6_HLEN..IPV6_HLEN + FRAG6_HLEN]
             .copy_from_slice(crate::util::pod::IntoBytes::as_bytes(&frag_hdr));
-        dst[IPV6_HLEN + FRAG6_HLEN..].copy_from_slice(&payload[offset..offset + chunk_len]);
-        out.push(skb);
+        if !payload.copy_bits(offset, &mut dst[IPV6_HLEN + FRAG6_HLEN..]) {
+            return Err(KernelError::BadAddress);
+        }
+        // Linux ip6_copy_metadata / ip_frag_next
+        frag.mark = skb.mark;
+        frag.priority = skb.priority;
+        frag.dst_pending_confirm = offset == 0 && skb.dst_pending_confirm;
+        frag.sk = skb.sk.as_ref().map(|c| c.another(frag.truesize()));
+        out.push(frag);
         offset += chunk_len;
     }
     Ok(out)
@@ -575,6 +584,12 @@ mod tests {
         skb
     }
 
+    fn make_payload_skb(payload: &[u8]) -> Box<SkBuff> {
+        let mut skb = SkBuff::alloc(0, payload.len(), Gfp::KERNEL).unwrap();
+        skb.put_slice(payload).unwrap();
+        skb
+    }
+
     #[test]
     fn fragment_and_reassemble_in_order_and_reordered() {
         test_init();
@@ -585,6 +600,7 @@ mod tests {
         for i in 0..3000u32 {
             payload.push((i * 13 + 7) as u8);
         }
+        let payload_skb = make_payload_skb(&payload);
 
         // 1. Out-of-order reassembly (last, first, middle).
         let id1 = ipv6_select_ident();
@@ -599,7 +615,7 @@ mod tests {
                 mtu: 1280,
                 frag_id: id1,
             },
-            &payload,
+            &payload_skb,
         )
         .unwrap();
         assert_eq!(frags.len(), 3);
@@ -642,7 +658,7 @@ mod tests {
                 mtu: 1280,
                 frag_id: id2,
             },
-            &payload,
+            &payload_skb,
         )
         .unwrap();
         let mut completed2 = None;
@@ -666,6 +682,58 @@ mod tests {
         assert_eq!(nh2, 6);
         assert_eq!(off2, IPV6_HLEN);
         assert_eq!(&pkt2.head()[off2..], payload.as_slice());
+        assert_eq!(net.frags6.usage(), (0, 0));
+
+        // 3. Paged (non-linear) payload skb fragments and preserves metadata.
+        let mut paged = SkBuff::alloc(0, 128, Gfp::KERNEL).unwrap();
+        paged.put_slice(&payload[..100]).unwrap();
+        let mut pf = crate::mm::alloc::page_frag::PageFrag::new();
+        assert!(paged.append_frags(&mut pf, &payload[100..]));
+        paged.mark = 0x55aa;
+        paged.priority = 7;
+        paged.dst_pending_confirm = true;
+        let id3 = ipv6_select_ident();
+        let frags3 = fragment_ipv6(
+            Frag6Params {
+                saddr: src,
+                daddr: dst,
+                nexthdr: 17,
+                hop_limit: 64,
+                tclass: 0,
+                flow_label: 0,
+                mtu: 1280,
+                frag_id: id3,
+            },
+            &paged,
+        )
+        .unwrap();
+        assert_eq!(frags3.len(), 3);
+        for (idx, f) in frags3.iter().enumerate() {
+            assert_eq!(f.mark, 0x55aa);
+            assert_eq!(f.priority, 7);
+            assert_eq!(f.dst_pending_confirm, idx == 0);
+        }
+        let mut completed3 = None;
+        for skb in frags3 {
+            let fh = *<Frag6Hdr as crate::util::pod::FromBytes>::ref_from(
+                &skb.head()[IPV6_HLEN..IPV6_HLEN + FRAG6_HLEN],
+            )
+            .unwrap();
+            match net.frags6.add(net.passive(), skb, IPV6_HLEN, 6, fh) {
+                Reasm6::Pending => {}
+                Reasm6::Complete {
+                    packet,
+                    nexthdr,
+                    payload_off,
+                    ..
+                } => completed3 = Some((packet, nexthdr, payload_off)),
+                _ => panic!("unexpected paged reassembly result"),
+            }
+        }
+        let (pkt3, nh3, off3) = completed3.expect("paged reassembly completed");
+        assert_eq!(nh3, 17);
+        assert_eq!(off3, IPV6_HLEN);
+        assert_eq!(&pkt3.head()[off3..], payload.as_slice());
         assert_eq!(net.frags6.usage(), (0, 0));
 
         // 3. Atomic fragment (RFC 6946): offset == 0 && !MF bypasses queue.

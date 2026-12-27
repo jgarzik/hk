@@ -1585,10 +1585,6 @@ layout (file splits and moves), C6 redesign.
   reaches into `tcp::mem::rsv` for net.core.mem_pcpu_rsv. Linux: struct
   proto with sk_memory_allocated_add/sub. One `ProtoMem` type
   instantiated per protocol; the reserve knob moves to net core.
-- **net: `ip6_output` copies the payload to fragment** (C4).
-  `ip6_output` (`net/inet6/ipv6.rs`) copies the whole payload into a
-  `Vec` before `fragment_ipv6`; IPv4's fragment and Linux ip6_fragment
-  take the skb. Make `fragment_ipv6` take the skb.
 - **net: AF_UNIX keeps a parallel sk_wmem_alloc** (C4). `UnixSock.wmem`,
   `Wmem`, `UnixSock::wmem_wait` and `writable` (`net/unix/mod.rs`)
   re-implement `Sock.wmem_alloc`, `Charge`, `Sock::wmem_wait` and

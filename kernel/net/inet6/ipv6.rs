@@ -921,13 +921,10 @@ pub fn ip6_output(
 
     if total > mtu {
         if !skb.checksum_help() {
+            net.mib.ip6.inc(IPSTATS_MIB_FRAGFAILS);
             return Err(KernelError::OutOfMemory);
         }
-        let mut payload = crate::util::kmem::try_vec(payload_len, 0u8)?;
-        if !skb.view().copy_bits(0, &mut payload) {
-            return Err(KernelError::InvalidArgument);
-        }
-        let frags = fragment_ipv6(
+        let frags = match fragment_ipv6(
             Frag6Params {
                 saddr: rt.saddr,
                 daddr: rt.daddr,
@@ -938,8 +935,14 @@ pub fn ip6_output(
                 mtu: rt.mtu,
                 frag_id: ipv6_select_ident(),
             },
-            &payload,
-        )?;
+            &skb,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                net.mib.ip6.inc(IPSTATS_MIB_FRAGFAILS);
+                return Err(e);
+            }
+        };
         net.mib.ip6.inc(IPSTATS_MIB_FRAGOKS);
         for mut frag in frags {
             frag.dev = Some(Arc::clone(&rt.dev));
