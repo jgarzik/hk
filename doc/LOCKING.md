@@ -3237,10 +3237,12 @@ buffer lock.)
   its memory, and a vfat inode's list with it, goes a grace period
   after the eviction emptied the list).
 - `mark_buffer_dirty` never sleeps: the page's mapping is reached under
-  an RCU read guard (`filemap::folio_mapping`: a mapping is part of an
-  inode freed by RCU) for its count and DIRTY mark (`i_pages`); the
-  inode is marked dirty on `BdiWriteback` without acquiring or dropping
-  an `InodeRef` (avoiding `iput` in atomic/RCU context).
+  an RCU read guard (`filemap::folio_mapping` returning an `RcuMapping`
+  view, upgraded via `assume_live` under the page lock or on an open
+  block device's live `bd_inode`) for its count and DIRTY mark
+  (`i_pages`); the inode is marked dirty on `BdiWriteback` without
+  acquiring or dropping an `InodeRef` (avoiding `iput` in atomic/RCU
+  context).
 
 ### 3.3 Virtual File System (VFS)
 
@@ -3721,15 +3723,16 @@ d_path's " (deleted)", getcwd and pivot_root test.
 `Arc` of its inode (`Arc::into_raw`, null when negative): set and
 cleared under the dentry's d_lock held for writing inside a `d_seq`
 write section (Release), the reference dropped after the locks.
-`is_negative` is one Acquire load; `d_inode_rcu` borrows the inode for
-an RCU read guard with no lock and no reference (Linux
-READ_ONCE(dentry->d_inode)), sound because a writer clears the pointer
-before dropping its reference and the inode's memory is freed a grace
-period after its teardown (Inode free, above), so the reader may read
-its fields with no drop glue only; `get_inode` takes a reference from
-that with `Inode::igrab` (Linux igrab: refused once the last reference
-went, which happens only after the pointer was cleared), so neither
-stores to the dentry's lock word.
+`is_negative` is one Acquire load; `d_inode_rcu` returns a
+drop-glue-free `RcuInode` view for an RCU read guard with no lock and
+no reference (Linux `READ_ONCE(dentry->d_inode)`), sound because a
+writer clears the pointer before dropping its reference, the inode's
+memory is freed a grace period after its teardown (Inode free, above),
+and `RcuInode` projects only onto drop-glue-free fields or
+`i_callback`-freed slots without constructing `&Inode`; `get_inode`
+takes a reference from that with `RcuInode::igrab` (Linux igrab:
+refused once the last reference went, which happens only after the
+pointer was cleared), so neither stores to the dentry's lock word.
 
 A dentry is held through `DentryRef` (Linux dget/dput on d_lockref):
 the tree's two references, each child's `d_parent`, and every
@@ -3905,18 +3908,20 @@ writing; the lookup holds it shared); kernfs's directory revision
 (`KNode.rev`, Linux dir.rev, used by both sysfs and cgroup2: bumped as
 a child is linked or unlinked under KERNFS_RWSEM write and the
 directory's `children` lock held for writing; the lookup reads it with
-the find under that lock held for reading). Asked by an RCU walk
-(`LookupBits::RCU`, Linux LOOKUP_RCU; and a permission check's
-MAY_NOT_BLOCK) the dentry, directory and inode are borrowed under the
-guard with no reference and may be torn down already: the answer may
-read only fields with no drop glue and take nothing that sleeps, else
-it is ECHILD; kernfs (sysfs and cgroup2) and vfat (Linux
-kernfs_dop_revalidate, vfat_revalidate_ci) always are. procfs
-answers directly from `ProcfsInodeData` (`Inode::data::<ProcfsInodeData>()`, Linux proc_inode's pid
-put by ->free_inode: set before the inode is visible, dropped by
-`i_callback` a grace period after the teardown): the task through its
-`Pid` under a nested guard (pid_task), its owner taken over with
-`task_dump_owner` (credentials under RCU, the mm under task_lock, a
+the find under that lock held for reading). Asked by an RCU walk (`DentryOps.d_revalidate_rcu` through
+`Dentry::revalidate_rcu` with `LookupBits::RCU`, Linux `LOOKUP_RCU`;
+and `dac::permission_rcu` passing `PermInode::Rcu` with
+`MAY_NOT_BLOCK`, and `InodeOps::get_link_rcu`) the directory and inode
+are passed as `RcuInode` views restricted by type to drop-glue-free
+fields and `i_callback`-freed slots (`i_link`, `i_private`) and nothing
+may sleep, else the answer is ECHILD; filesystems without
+`d_revalidate_rcu` (kernfs for sysfs/cgroup2, and vfat) automatically
+return ECHILD from `Dentry::revalidate_rcu`. procfs answers directly
+from `ProcfsInodeData` (`RcuInode::data::<ProcfsInodeData>()`, Linux
+proc_inode's pid put by `->free_inode`: set before the inode is visible,
+dropped by `i_callback` a grace period after the teardown): the task
+through its `Pid` under a nested guard (pid_task), its owner taken over
+with `task_dump_owner` (credentials under RCU, the mm under task_lock, a
 spin leaf), hidepid and fd/ checks with the superblock's options and
 `ptrace::may_access_task` (TASKLIST read, task_lock: spin, no sleep);
 ECHILD where Linux is (PDE entries, fd/<n>, /proc/sys). Global `/proc`
@@ -4470,11 +4475,12 @@ it sleeps, takes a sleeping lock, allocates or drops a reference, and
 it stores to no shared dentry, inode or lock word. Its place
 (`RcuPath`: mount, dentry, inode, `d_seq` value, no references) moves
 by `__d_lookup_rcu` (each hit's `d_seq` sampled), the parent's `d_seq`
-checked after the lookup, the child's inode read with `d_inode_rcu`
-and checked against the child's sample before the walk stands on it
-(Linux nd->seq / nd->next_seq). The search permission is asked with
-MAY_NOT_BLOCK on the borrowed inode, a revalidation with LOOKUP_RCU
-(above: ECHILD where the answer needs more than RCU-readable fields).
+checked after the lookup, the child's inode read as an `RcuInode` with `d_inode_rcu` and checked
+against the child's sample before the walk stands on it (Linux
+nd->seq / nd->next_seq). The search permission is asked via
+`permission_rcu` (`PermInode::Rcu`, `MAY_NOT_BLOCK`), a revalidation
+via `Dentry::revalidate_rcu` (`LookupBits::RCU`: ECHILD where the
+answer needs ref-mode access).
 A dentry marked mounted is crossed in RCU mode (`follow_mount_rcu`,
 Linux __follow_mount_rcu): `__lookup_mnt` under the guard, the mount's
 root borrowed (`Mount::root_rcu`: the hash chain's reference keeps the

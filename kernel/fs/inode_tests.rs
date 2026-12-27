@@ -648,3 +648,59 @@ fn rcu_inode_and_perm_inode() {
         Err(KernelError::PermissionDenied)
     );
 }
+
+#[test]
+fn rcu_inode_fields_and_freeing_igrab() {
+    let i = Inode::alloc(InodeInit {
+        rdev: DevId::new(8, 3),
+        ..Inode::new(
+            4242,
+            InodeMode::symlink(),
+            500,
+            600,
+            0,
+            Timespec::from_secs(123),
+            None,
+            &NULL_INODE_OPS,
+        )
+    })
+    .unwrap();
+    i.set_link(alloc::boxed::Box::from(&b"/target/path"[..]));
+    i.set_data(0xCAFE_BABEu64).unwrap();
+    i.inc_iversion();
+    i.inc_iversion();
+
+    let rcu = i.as_rcu();
+    assert_eq!(rcu.ino(), 4242);
+    assert_eq!(rcu.iversion(), 2);
+    assert_eq!(rcu.rdev(), DevId::new(8, 3));
+    assert_eq!(rcu.i_link(), Some(&b"/target/path"[..]));
+    assert_eq!(rcu.data::<u64>(), Some(&0xCAFE_BABE));
+    assert!(rcu.ptr_eq(&i));
+
+    // Live inode: `RcuInode::igrab` succeeds and increments i_count.
+    let n = InodeRef::count(&i);
+    let grabbed = rcu.igrab().expect("live inode igrab");
+    assert!(InodeRef::ptr_eq(&grabbed, &i));
+    assert_eq!(InodeRef::count(&i), n + 1);
+    drop(grabbed);
+
+    // Simulate eviction in progress (`I_FREEING` with zero refcount path):
+    // `igrab` must fail while drop-glue-free fields and `i_callback` slots
+    // remain safely readable through `RcuInode`.
+    let old_count = i.i_count.swap(0, Ordering::AcqRel);
+    {
+        let l = i.i_lock.lock();
+        i.set_state(&l, I_FREEING);
+    }
+    assert!(rcu.igrab().is_none());
+    assert_eq!(rcu.ino(), 4242);
+    assert_eq!(rcu.iversion(), 2);
+    assert_eq!(rcu.i_link(), Some(&b"/target/path"[..]));
+    assert_eq!(rcu.data::<u64>(), Some(&0xCAFE_BABE));
+    {
+        let l = i.i_lock.lock();
+        i.clear_state(&l, I_FREEING);
+    }
+    i.i_count.store(old_count, Ordering::Release);
+}

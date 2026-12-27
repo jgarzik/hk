@@ -1624,19 +1624,6 @@ layout (file splits and moves), C6 redesign.
   simpledrm must imitate; Linux's seam is CRTC, plane and framebuffer
   callbacks. Names mix `Gfx*` and `Drm*`. Rename the seam to KMS terms
   with resource ids private to virtio_gpu; settle on the `Drm` prefix.
-- **fs: RCU readers get a whole `&Inode` after teardown dropped its
-  fields** (C6). `destroy_inode` (`fs/inode.rs`) drops `i_data`, `sb`,
-  `i_pipe`, `fsnotify`, `i_flctx` and `i_wb` at once and leaves only the
-  memory to the grace period (Linux i_callback), yet
-  `Dentry::d_inode_rcu` (`fs/dentry.rs`, safe) returns `&Inode` and
-  `filemap::folio_mapping` (`mm/cache/filemap.rs`, an `unsafe fn` whose
-  contract covers the page alone) `&AddressSpace`, on which the safe
-  `superblock()` and `i_mapping()` read dropped fields (`doc/UNSAFE.md`
-  rule 4); a doc comment alone restricts the callers, which comply.
-  Return views limited to the fields with no drop glue; RCU-mode
-  `permission` and `get_link` take the view. The inode operations of a
-  module filesystem take the same view, so the module ABI changes with
-  it.
 
 ## Review gaps, by phase
 

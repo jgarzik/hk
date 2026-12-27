@@ -1568,3 +1568,62 @@ pub fn drop_pagecache() {
         true
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::inode::{DevId, InodeMode, NULL_INODE_OPS, Timespec};
+
+    #[test]
+    fn rcu_mapping_host_views() {
+        let reg = Inode::alloc(Inode::new(
+            11,
+            InodeMode::regular(0o644),
+            0,
+            0,
+            0,
+            Timespec::from_secs(0),
+            None,
+            &NULL_INODE_OPS,
+        ))
+        .unwrap();
+        reg.i_mapping().set_aops(&NO_AOPS, Some(&reg));
+        let m_reg = RcuMapping(
+            core::ptr::NonNull::from(reg.i_mapping()),
+            core::marker::PhantomData,
+        );
+        assert_eq!(m_reg.host_rcu().map(|i| i.ino()), Some(11));
+        assert_eq!(m_reg.host_rdev(), None);
+        assert!(
+            m_reg
+                .host_igrab()
+                .is_some_and(|g| InodeRef::ptr_eq(&g, &reg))
+        );
+
+        let bdev = Inode::alloc(crate::fs::inode::InodeInit {
+            rdev: DevId::new(8, 1),
+            ..Inode::new(
+                12,
+                InodeMode::blockdev(0o600),
+                0,
+                0,
+                0,
+                Timespec::from_secs(0),
+                None,
+                &NULL_INODE_OPS,
+            )
+        })
+        .unwrap();
+        bdev.i_mapping().set_aops(&NO_AOPS, Some(&bdev));
+        let m_bdev = RcuMapping(
+            core::ptr::NonNull::from(bdev.i_mapping()),
+            core::marker::PhantomData,
+        );
+        assert_eq!(m_bdev.host_rdev(), Some(DevId::new(8, 1)));
+        assert!(
+            m_bdev
+                .host_igrab()
+                .is_some_and(|g| InodeRef::ptr_eq(&g, &bdev))
+        );
+    }
+}

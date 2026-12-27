@@ -411,3 +411,93 @@ fn lookup_without_parent_lock() {
     drop(r.remove_child(b"a"));
     assert!(r.lookup_child(b"a").is_none() && a.d_unhashed() && a.d_seq.read_retry(s));
 }
+
+/// `Dentry::revalidate_rcu`:
+/// - `d_op: None` returns `Ok(true)`,
+/// - `d_revalidate: Some` with `d_revalidate_rcu: None` returns `Err(ECHILD)`
+///   without calling `d_revalidate`,
+/// - `d_revalidate_rcu: Some` dispatches directly with `RcuInode` views.
+#[test]
+fn revalidate_rcu_fallback_and_dispatch() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static REF_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static RCU_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn ref_only(
+        _: &Inode,
+        _: &Dentry,
+        _: Option<&Inode>,
+        _: LookupBits,
+    ) -> Result<bool, KernelError> {
+        REF_CALLS.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    fn rcu_reval(
+        dir: crate::fs::inode::RcuInode<'_>,
+        _: &Dentry,
+        child: Option<crate::fs::inode::RcuInode<'_>>,
+        _: LookupBits,
+    ) -> Result<bool, KernelError> {
+        RCU_CALLS.fetch_add(1, Ordering::Relaxed);
+        Ok(dir.ino() == 1 && child.is_some_and(|c| c.ino() == 1))
+    }
+
+    static REF_ONLY_OPS: DentryOps = DentryOps {
+        d_revalidate: Some(ref_only),
+        ..DentryOps::NONE
+    };
+    static RCU_OPS: DentryOps = DentryOps {
+        d_revalidate: Some(ref_only),
+        d_revalidate_rcu: Some(rcu_reval),
+        ..DentryOps::NONE
+    };
+
+    // 1. No d_op -> valid
+    let r_none = DentryRef::new(Dentry::new_root(inode(), Weak::new())).unwrap();
+    let c_none = Dentry::alloc(&r_none, b"a", Some(inode())).unwrap();
+    let g = crate::sync::rcu::read_lock();
+    assert_eq!(
+        c_none.revalidate_rcu(
+            r_none.d_inode_rcu(&g).unwrap(),
+            c_none.d_inode_rcu(&g),
+            LookupBits::RCU,
+        ),
+        Ok(true)
+    );
+    drop(g);
+
+    // 2. Ref-only d_revalidate -> automatic ECHILD without calling ref_only
+    let before_ref = REF_CALLS.load(Ordering::Relaxed);
+    let r_ref = DentryRef::new(Dentry::new_root_op(inode(), &REF_ONLY_OPS)).unwrap();
+    let c_ref = Dentry::alloc(&r_ref, b"a", Some(inode())).unwrap();
+    let g = crate::sync::rcu::read_lock();
+    assert_eq!(
+        c_ref.revalidate_rcu(
+            r_ref.d_inode_rcu(&g).unwrap(),
+            c_ref.d_inode_rcu(&g),
+            LookupBits::RCU,
+        ),
+        Err(KernelError::NoChild)
+    );
+    drop(g);
+    assert_eq!(REF_CALLS.load(Ordering::Relaxed), before_ref);
+
+    // 3. RCU d_revalidate_rcu -> dispatches directly for positive and negative dentries
+    let before_rcu = RCU_CALLS.load(Ordering::Relaxed);
+    let r_rcu = DentryRef::new(Dentry::new_root_op(inode(), &RCU_OPS)).unwrap();
+    let c_pos = Dentry::alloc(&r_rcu, b"p", Some(inode())).unwrap();
+    let c_neg = Dentry::alloc(&r_rcu, b"n", None).unwrap();
+    let g = crate::sync::rcu::read_lock();
+    let dir_rcu = r_rcu.d_inode_rcu(&g).unwrap();
+    assert_eq!(
+        c_pos.revalidate_rcu(dir_rcu, c_pos.d_inode_rcu(&g), LookupBits::RCU),
+        Ok(true)
+    );
+    assert_eq!(
+        c_neg.revalidate_rcu(dir_rcu, c_neg.d_inode_rcu(&g), LookupBits::RCU),
+        Ok(false)
+    );
+    drop(g);
+    assert_eq!(RCU_CALLS.load(Ordering::Relaxed), before_rcu + 2);
+}
