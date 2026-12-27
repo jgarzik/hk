@@ -578,13 +578,7 @@ pub fn image_vmas(
 fn anon_vma(start: u64, end: u64, prot: crate::mm::Prot) -> crate::mm::Vma {
     use crate::mm::{VmFlags, Vma, vma::anon_vma::AnonVma};
     // Past exec's point of no return: failure cannot be reported
-    Vma::new_anon(
-        start,
-        end,
-        prot,
-        VmFlags::ANONYMOUS,
-        crate::util::kalloc::arc_nofail(AnonVma::default()),
-    )
+    Vma::new_anon(start, end, prot, VmFlags::ANONYMOUS, AnonVma::new_nofail())
 }
 
 /// A run of pages of a loaded image that one PT_LOAD segment owns

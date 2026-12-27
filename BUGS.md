@@ -1558,12 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **mm: file `i_mmap` reuses `AnonVma`** (C4). `AddressSpace.i_mmap`
-  (`mm/cache/filemap.rs`) is an `AnonVma` with `Avc.is_file` switching
-  offset semantics, so every `AddressSpace::new` allocates an
-  `Arc<AnonVmaRoot>` infallibly just to hold the rwsem. Linux embeds
-  i_mmap and i_mmap_rwsem. Factor a generic rmap chain with the lock
-  inline for files.
 - **mm: several bitmap VA allocators, lazy purge duplicated** (C4).
   `ioremap::Alloc`, `vmalloc::Map` and `vmstack::Slots` are separate
   range allocators over kernel VA; vmalloc and vmstack each implement

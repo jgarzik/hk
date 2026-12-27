@@ -3086,9 +3086,10 @@ buffer lock.)
 - The cache holds one reference per page; a MAP_SHARED PTE holds its
   own, so truncate or eviction (dropping only the cache's) never frees
   a page a mapping still uses.
-- `AddressSpace.i_mmap` (the anon_vma chain type, a sleeping RwSem;
-  Linux i_mmap_rwsem): every VMA mapping the file, updated on VMA
-  creation, split, merge, and removal (`link`/`unlink`) under the
+- `AddressSpace.i_mmap` (`mm::vma::anon_vma::IMmap`, an inline sleeping
+  `RwSem<Chain>` with a lockdep class distinct from `AnonVmaRoot.rwsem`;
+  Linux `i_mmap` + `i_mmap_rwsem`): every VMA mapping the file, updated on
+  VMA creation, split, merge, and removal (`link`/`unlink`) under the
   mmap_lock held for writing (`mmap_lock -> i_mmap`), read by truncate
   (`unmap_mapping_range`, under `i_rwsem`, with no `mmap_lock`: the
   chain keeps each listed VMA's page tables, since an unmap unlinks the

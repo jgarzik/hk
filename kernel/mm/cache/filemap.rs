@@ -36,7 +36,7 @@ use crate::mm::alloc::page::{
     Folio, FolioLock, LockedFolio, Page, PageFlags, PageGuard, phys_to_page,
 };
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
-use crate::mm::vma::anon_vma::AnonVma;
+use crate::mm::vma::anon_vma::IMmap;
 use crate::mm::vma::fault::VmFault;
 use crate::mm::{PAGE_SIZE, PhysAddr, offset_in_page};
 use crate::sync::Spinlock;
@@ -210,10 +210,10 @@ pub struct AddressSpace {
     /// Shared mappings that may write (VM_SHARED with VM_MAYWRITE), or
     /// below 0 while F_SEAL_WRITE denies them (Linux i_mmap_writable)
     writable: core::sync::atomic::AtomicI64,
-    /// Every VMA mapping the file (Linux i_mmap + i_mmap_rwsem; the
-    /// same chain type as an anon_vma's): written under the mmap_lock
-    /// held for writing, read by truncate and the reverse map
-    pub i_mmap: AnonVma,
+    /// Every VMA mapping the file (Linux `i_mmap` + inline `i_mmap_rwsem`):
+    /// written under `mmap_lock` held for writing, read by truncate and the
+    /// reverse map
+    pub i_mmap: IMmap,
     /// The inode it belongs to, for page dirtying to mark it dirty
     /// (Linux mapping->host; set with the aops by `set_aops`): null, or
     /// the inode whose `i_data` this is, set before any page is cached
@@ -248,7 +248,7 @@ impl AddressSpace {
             acct: Once::new(),
             seals: AtomicU32::new(0),
             writable: core::sync::atomic::AtomicI64::new(0),
-            i_mmap: AnonVma::default(),
+            i_mmap: IMmap::new(),
             host: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             wb_err: crate::util::errseq::ErrSeq::new(),
             i_private_lock: Spinlock::new(()),

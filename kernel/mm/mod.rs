@@ -203,7 +203,7 @@ fn link_reserve(v: &Vma) -> KernelResult<()> {
         av.reserve(v)?;
     }
     if let Some(i) = v.inode()
-        && let Err(e) = i.i_mapping().i_mmap.reserve(v)
+        && let Err(e) = i.i_mapping().i_mmap.reserve()
     {
         if let Some(av) = v.anon_vma() {
             av.unreserve(v);
@@ -219,7 +219,7 @@ fn link_unreserve(v: &Vma) {
         av.unreserve(v);
     }
     if let Some(i) = v.inode() {
-        i.i_mapping().i_mmap.unreserve(v);
+        i.i_mapping().i_mmap.unreserve();
     }
 }
 
@@ -345,9 +345,7 @@ impl VmaMap {
             if v.shared_maywrite() {
                 i.i_mapping().allow_writable();
             }
-            i.i_mapping()
-                .i_mmap
-                .link_file_reserved(v, &self.owner, self.pgd);
+            i.i_mapping().i_mmap.link_reserved(v, &self.owner, self.pgd);
         }
     }
 
@@ -1640,7 +1638,7 @@ mod tests {
             .read()
             .iter()
             .filter_map(|c| {
-                let s = c.snapshot()?;
+                let s = c.snapshot(false)?;
                 Some((s.start, s.end, s.pgoff, s.locked, s.exec))
             })
             .collect();
@@ -1764,7 +1762,7 @@ mod tests {
 
         // Strong count reached 0: stale Weak<Vma> upgrades to None.
         assert!(stale_avc.vma.upgrade().is_none());
-        assert!(stale_avc.snapshot().is_none());
+        assert!(stale_avc.snapshot(false).is_none());
     }
 
     /// BTreeMap VmaMap operations across thousands of VMAs: `find_vma`,
