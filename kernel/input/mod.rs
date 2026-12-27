@@ -10,8 +10,8 @@
 //!   `virtio_input`) can construct and register `InputDev`s directly.
 
 pub mod codes;
-pub mod evdev;
-pub mod uinput;
+mod evdev;
+mod uinput;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -44,7 +44,7 @@ pub const MSC_WORDS: usize = MSC_CNT.div_ceil(64);
 pub const SW_WORDS: usize = SW_CNT.div_ceil(64);
 pub const LED_WORDS: usize = LED_CNT.div_ceil(64);
 pub const SND_WORDS: usize = SND_CNT.div_ceil(64);
-pub const PROP_WORDS: usize = INPUT_PROP_CNT.div_ceil(64);
+const PROP_WORDS: usize = INPUT_PROP_CNT.div_ceil(64);
 
 /// Static capabilities describing an [`InputDev`].
 #[derive(Clone, Default)]
@@ -185,8 +185,8 @@ pub struct InputDev {
 }
 
 /// Default autorepeat delay (ms) and period (ms) matching Linux `input_enable_softrepeat`.
-pub const DEFAULT_REP_DELAY_MS: u32 = 250;
-pub const DEFAULT_REP_PERIOD_MS: u32 = 33;
+const DEFAULT_REP_DELAY_MS: u32 = 250;
+const DEFAULT_REP_PERIOD_MS: u32 = 33;
 
 /// Heap-allocate a zeroed `[InputAbsInfo; ABS_CNT]` (1,536 B) without placing
 /// the array on the kernel stack.

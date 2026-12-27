@@ -184,7 +184,7 @@ const CURSOR_UNDERLINE_HEIGHT: u32 = 2;
 /// `COLOR_TABLE` is an involution (swapping red<->blue and brown<->cyan), so
 /// `COLOR_TABLE[vga_idx]` yields the ANSI palette index.
 #[inline]
-pub fn vga_attr_colors(palette: &[u8; 48], attr: u8) -> (Color, Color) {
+fn vga_attr_colors(palette: &[u8; 48], attr: u8) -> (Color, Color) {
     let fg_ansi = COLOR_TABLE[(attr & 0x0f) as usize] as usize;
     let bg_ansi = COLOR_TABLE[((attr >> 4) & 0x0f) as usize] as usize;
     let fg = Color::new(
@@ -357,7 +357,7 @@ impl FbConState {
 }
 
 /// Global framebuffer console renderer (`Consw` implementation).
-pub struct FbCon {
+struct FbCon {
     /// Leaf lock under `Vc.draw` (`try_lock` only during rendering so panic
     /// paths can never deadlock if a panic nests inside a blit).
     state: IrqSpinlock<Option<FbConState>>,
@@ -371,13 +371,13 @@ impl FbCon {
     }
 
     /// True if a framebuffer surface has been attached.
-    pub fn is_active(&self) -> bool {
+    fn is_active(&self) -> bool {
         self.state.lock().is_some()
     }
 }
 
 /// Static framebuffer `Consw` instance.
-pub static FB_CON: FbCon = FbCon::new();
+static FB_CON: FbCon = FbCon::new();
 
 impl FbCon {
     /// Acquire `FB_CON.state`: blocking spinlock during normal rendering so SMP

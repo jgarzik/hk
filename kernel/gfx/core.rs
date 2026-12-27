@@ -39,9 +39,9 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_arc_with};
 
 /// Maximum framebuffer / dumb-buffer dimension (width or height) in pixels.
-pub const MAX_DUMB_DIM: u32 = 8192;
+const MAX_DUMB_DIM: u32 = 8192;
 /// Maximum number of heads per DRM device (bounded by `possible_crtcs: u32` bitmask).
-pub const MAX_HEADS: usize = 32;
+const MAX_HEADS: usize = 32;
 const MAX_DUMB_BUFFERS: usize = 256;
 const MAX_FRAMEBUFFERS: usize = 256;
 

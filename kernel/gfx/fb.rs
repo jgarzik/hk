@@ -116,7 +116,7 @@ impl Color {
     pub const WHITE: Color = Color::new(255, 255, 255);
 
     /// Convert to pixel value for given format
-    pub const fn to_pixel(self, format: PixelFormat) -> u32 {
+    const fn to_pixel(self, format: PixelFormat) -> u32 {
         match format {
             PixelFormat::Xrgb8888 | PixelFormat::Rgb888 => {
                 ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)

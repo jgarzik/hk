@@ -24,19 +24,19 @@ pub const SYN_DROPPED: u16 = 3;
 
 pub const KEY_MAX: usize = 0x2ff;
 pub const KEY_CNT: usize = KEY_MAX + 1;
-pub const REL_MAX: usize = 0x0f;
+const REL_MAX: usize = 0x0f;
 pub const REL_CNT: usize = REL_MAX + 1;
-pub const ABS_MAX: usize = 0x3f;
+const ABS_MAX: usize = 0x3f;
 pub const ABS_CNT: usize = ABS_MAX + 1;
-pub const MSC_MAX: usize = 0x07;
+const MSC_MAX: usize = 0x07;
 pub const MSC_CNT: usize = MSC_MAX + 1;
-pub const SW_MAX: usize = 0x10;
+const SW_MAX: usize = 0x10;
 pub const SW_CNT: usize = SW_MAX + 1;
-pub const LED_MAX: usize = 0x0f;
+const LED_MAX: usize = 0x0f;
 pub const LED_CNT: usize = LED_MAX + 1;
-pub const SND_MAX: usize = 0x07;
+const SND_MAX: usize = 0x07;
 pub const SND_CNT: usize = SND_MAX + 1;
-pub const INPUT_PROP_MAX: usize = 0x1f;
+const INPUT_PROP_MAX: usize = 0x1f;
 pub const INPUT_PROP_CNT: usize = INPUT_PROP_MAX + 1;
 
 // Repeat, LED, Misc, Sound, and Bus constants

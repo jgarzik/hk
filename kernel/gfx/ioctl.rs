@@ -23,43 +23,43 @@ const fn gfx_iowr<T>(nr: u8) -> u32 {
 // DRM ioctl command numbers (Linux ABI)
 
 /// Get driver version
-pub const GFX_IOCTL_VERSION: u32 = gfx_iowr::<GfxVersion>(0x00);
+const GFX_IOCTL_VERSION: u32 = gfx_iowr::<GfxVersion>(0x00);
 
 /// Get capabilities
-pub const GFX_IOCTL_GET_CAP: u32 = gfx_iowr::<GfxGetCap>(0x0c);
+const GFX_IOCTL_GET_CAP: u32 = gfx_iowr::<GfxGetCap>(0x0c);
 
 /// Get mode resources
-pub const GFX_IOCTL_MODE_GETRESOURCES: u32 = gfx_iowr::<GfxModeCardRes>(0xa0);
+const GFX_IOCTL_MODE_GETRESOURCES: u32 = gfx_iowr::<GfxModeCardRes>(0xa0);
 
 /// Get CRTC info
-pub const GFX_IOCTL_MODE_GETCRTC: u32 = gfx_iowr::<GfxModeCrtc>(0xa1);
+const GFX_IOCTL_MODE_GETCRTC: u32 = gfx_iowr::<GfxModeCrtc>(0xa1);
 
 /// Set CRTC
-pub const GFX_IOCTL_MODE_SETCRTC: u32 = gfx_iowr::<GfxModeCrtc>(0xa2);
+const GFX_IOCTL_MODE_SETCRTC: u32 = gfx_iowr::<GfxModeCrtc>(0xa2);
 
 /// Get encoder info
-pub const GFX_IOCTL_MODE_GETENCODER: u32 = gfx_iowr::<GfxModeGetEncoder>(0xa6);
+const GFX_IOCTL_MODE_GETENCODER: u32 = gfx_iowr::<GfxModeGetEncoder>(0xa6);
 
 /// Get connector info
-pub const GFX_IOCTL_MODE_GETCONNECTOR: u32 = gfx_iowr::<GfxModeGetConnector>(0xa7);
+const GFX_IOCTL_MODE_GETCONNECTOR: u32 = gfx_iowr::<GfxModeGetConnector>(0xa7);
 
 /// Add framebuffer
-pub const GFX_IOCTL_MODE_ADDFB: u32 = gfx_iowr::<GfxModeFbCmd>(0xae);
+const GFX_IOCTL_MODE_ADDFB: u32 = gfx_iowr::<GfxModeFbCmd>(0xae);
 
 /// Remove framebuffer
-pub const GFX_IOCTL_MODE_RMFB: u32 = gfx_iowr::<u32>(0xaf);
+const GFX_IOCTL_MODE_RMFB: u32 = gfx_iowr::<u32>(0xaf);
 
 /// Mark framebuffer regions dirty (Linux `DRM_IOCTL_MODE_DIRTYFB`)
-pub const GFX_IOCTL_MODE_DIRTYFB: u32 = gfx_iowr::<GfxModeFbDirtyCmd>(0xb1);
+const GFX_IOCTL_MODE_DIRTYFB: u32 = gfx_iowr::<GfxModeFbDirtyCmd>(0xb1);
 
 /// Create dumb buffer
-pub const GFX_IOCTL_MODE_CREATE_DUMB: u32 = gfx_iowr::<GfxModeCreateDumb>(0xb2);
+const GFX_IOCTL_MODE_CREATE_DUMB: u32 = gfx_iowr::<GfxModeCreateDumb>(0xb2);
 
 /// Map dumb buffer
-pub const GFX_IOCTL_MODE_MAP_DUMB: u32 = gfx_iowr::<GfxModeMapDumb>(0xb3);
+const GFX_IOCTL_MODE_MAP_DUMB: u32 = gfx_iowr::<GfxModeMapDumb>(0xb3);
 
 /// Destroy dumb buffer
-pub const GFX_IOCTL_MODE_DESTROY_DUMB: u32 = gfx_iowr::<GfxModeDestroyDumb>(0xb4);
+const GFX_IOCTL_MODE_DESTROY_DUMB: u32 = gfx_iowr::<GfxModeDestroyDumb>(0xb4);
 
 // Capability constants
 pub const GFX_CAP_DUMB_BUFFER: u64 = 0x1;
@@ -89,18 +89,18 @@ pub const GFX_MODE_ENCODER_VIRTUAL: u32 = 5;
 /// DRM version structure (matches Linux ABI)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxVersion {
-    pub version_major: i32,
-    pub version_minor: i32,
-    pub version_patchlevel: i32,
+struct GfxVersion {
+    version_major: i32,
+    version_minor: i32,
+    version_patchlevel: i32,
     /// Explicit padding (always zero; implicit in Linux drm_version)
-    pub _pad0: u32,
-    pub name_len: u64,
-    pub name: u64, // pointer
-    pub date_len: u64,
-    pub date: u64, // pointer
-    pub desc_len: u64,
-    pub desc: u64, // pointer
+    _pad0: u32,
+    name_len: u64,
+    name: u64, // pointer
+    date_len: u64,
+    date: u64, // pointer
+    desc_len: u64,
+    desc: u64, // pointer
 }
 crate::pod!(GfxVersion {
     version_major,
@@ -118,31 +118,31 @@ crate::pod!(GfxVersion {
 /// DRM get capability structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxGetCap {
-    pub capability: u64,
-    pub value: u64,
+struct GfxGetCap {
+    capability: u64,
+    value: u64,
 }
 crate::pod!(GfxGetCap { capability, value });
 
 /// Mode info structure (matches Linux gfx_mode_modeinfo)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxModeModeinfo {
-    pub clock: u32,
-    pub hdisplay: u16,
-    pub hsync_start: u16,
-    pub hsync_end: u16,
-    pub htotal: u16,
-    pub hskew: u16,
-    pub vdisplay: u16,
-    pub vsync_start: u16,
-    pub vsync_end: u16,
-    pub vtotal: u16,
-    pub vscan: u16,
-    pub vrefresh: u32,
-    pub flags: u32,
-    pub type_: u32,
-    pub name: [u8; 32],
+struct GfxModeModeinfo {
+    clock: u32,
+    hdisplay: u16,
+    hsync_start: u16,
+    hsync_end: u16,
+    htotal: u16,
+    hskew: u16,
+    vdisplay: u16,
+    vsync_start: u16,
+    vsync_end: u16,
+    vtotal: u16,
+    vscan: u16,
+    vrefresh: u32,
+    flags: u32,
+    type_: u32,
+    name: [u8; 32],
 }
 crate::pod!(GfxModeModeinfo {
     clock,
@@ -192,19 +192,19 @@ impl From<&GfxModeInfo> for GfxModeModeinfo {
 /// Mode card resources structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxModeCardRes {
-    pub fb_id_ptr: u64,
-    pub crtc_id_ptr: u64,
-    pub connector_id_ptr: u64,
-    pub encoder_id_ptr: u64,
-    pub count_fbs: u32,
-    pub count_crtcs: u32,
-    pub count_connectors: u32,
-    pub count_encoders: u32,
-    pub min_width: u32,
-    pub max_width: u32,
-    pub min_height: u32,
-    pub max_height: u32,
+struct GfxModeCardRes {
+    fb_id_ptr: u64,
+    crtc_id_ptr: u64,
+    connector_id_ptr: u64,
+    encoder_id_ptr: u64,
+    count_fbs: u32,
+    count_crtcs: u32,
+    count_connectors: u32,
+    count_encoders: u32,
+    min_width: u32,
+    max_width: u32,
+    min_height: u32,
+    max_height: u32,
 }
 crate::pod!(GfxModeCardRes {
     fb_id_ptr,
@@ -224,16 +224,16 @@ crate::pod!(GfxModeCardRes {
 /// Mode CRTC structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxModeCrtc {
-    pub set_connectors_ptr: u64,
-    pub count_connectors: u32,
-    pub crtc_id: u32,
-    pub fb_id: u32,
-    pub x: u32,
-    pub y: u32,
-    pub gamma_size: u32,
-    pub mode_valid: u32,
-    pub mode: GfxModeModeinfo,
+struct GfxModeCrtc {
+    set_connectors_ptr: u64,
+    count_connectors: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    x: u32,
+    y: u32,
+    gamma_size: u32,
+    mode_valid: u32,
+    mode: GfxModeModeinfo,
 }
 crate::pod!(GfxModeCrtc {
     set_connectors_ptr,
@@ -250,12 +250,12 @@ crate::pod!(GfxModeCrtc {
 /// Mode get encoder structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxModeGetEncoder {
-    pub encoder_id: u32,
-    pub encoder_type: u32,
-    pub crtc_id: u32,
-    pub possible_crtcs: u32,
-    pub possible_clones: u32,
+struct GfxModeGetEncoder {
+    encoder_id: u32,
+    encoder_type: u32,
+    crtc_id: u32,
+    possible_crtcs: u32,
+    possible_clones: u32,
 }
 crate::pod!(GfxModeGetEncoder {
     encoder_id,
@@ -268,23 +268,23 @@ crate::pod!(GfxModeGetEncoder {
 /// Mode get connector structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxModeGetConnector {
-    pub encoders_ptr: u64,
-    pub modes_ptr: u64,
-    pub props_ptr: u64,
-    pub prop_values_ptr: u64,
-    pub count_modes: u32,
-    pub count_props: u32,
-    pub count_encoders: u32,
-    pub encoder_id: u32,
-    pub connector_id: u32,
-    pub connector_type: u32,
-    pub connector_type_id: u32,
-    pub connection: u32,
-    pub mm_width: u32,
-    pub mm_height: u32,
-    pub subpixel: u32,
-    pub pad: u32,
+struct GfxModeGetConnector {
+    encoders_ptr: u64,
+    modes_ptr: u64,
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_modes: u32,
+    count_props: u32,
+    count_encoders: u32,
+    encoder_id: u32,
+    connector_id: u32,
+    connector_type: u32,
+    connector_type_id: u32,
+    connection: u32,
+    mm_width: u32,
+    mm_height: u32,
+    subpixel: u32,
+    pad: u32,
 }
 crate::pod!(GfxModeGetConnector {
     encoders_ptr,
@@ -330,14 +330,14 @@ crate::pod!(GfxModeFbCmd {
 /// Create dumb buffer structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxModeCreateDumb {
-    pub height: u32,
-    pub width: u32,
-    pub bpp: u32,
-    pub flags: u32,
-    pub handle: u32,
-    pub pitch: u32,
-    pub size: u64,
+struct GfxModeCreateDumb {
+    height: u32,
+    width: u32,
+    bpp: u32,
+    flags: u32,
+    handle: u32,
+    pitch: u32,
+    size: u64,
 }
 crate::pod!(GfxModeCreateDumb {
     height,
@@ -352,10 +352,10 @@ crate::pod!(GfxModeCreateDumb {
 /// Map dumb buffer structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxModeMapDumb {
-    pub handle: u32,
-    pub pad: u32,
-    pub offset: u64,
+struct GfxModeMapDumb {
+    handle: u32,
+    pad: u32,
+    offset: u64,
 }
 crate::pod!(GfxModeMapDumb {
     handle,
@@ -366,31 +366,31 @@ crate::pod!(GfxModeMapDumb {
 /// Destroy dumb buffer structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxModeDestroyDumb {
-    pub handle: u32,
+struct GfxModeDestroyDumb {
+    handle: u32,
 }
 crate::pod!(GfxModeDestroyDumb { handle });
 
 /// Clip rectangle for `DRM_IOCTL_MODE_DIRTYFB` (Linux `struct drm_clip_rect`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxClipRect {
-    pub x1: u16,
-    pub y1: u16,
-    pub x2: u16,
-    pub y2: u16,
+struct GfxClipRect {
+    x1: u16,
+    y1: u16,
+    x2: u16,
+    y2: u16,
 }
 crate::pod!(GfxClipRect { x1, y1, x2, y2 });
 
 /// Dirty framebuffer command (Linux `struct drm_mode_fb_dirty_cmd`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxModeFbDirtyCmd {
-    pub fb_id: u32,
-    pub flags: u32,
-    pub color: u32,
-    pub num_clips: u32,
-    pub clips_ptr: u64,
+struct GfxModeFbDirtyCmd {
+    fb_id: u32,
+    flags: u32,
+    color: u32,
+    num_clips: u32,
+    clips_ptr: u64,
 }
 crate::pod!(GfxModeFbDirtyCmd {
     fb_id,

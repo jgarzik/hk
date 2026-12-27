@@ -54,7 +54,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// DRM major device number (Linux convention)
-pub const GFX_MAJOR: u16 = 226;
+const GFX_MAJOR: u16 = 226;
 
 /// Monotonic per-open DRM file identifier (`0` is reserved for kernel/boot objects).
 static NEXT_DRM_FILE_ID: AtomicU64 = AtomicU64::new(1);
@@ -85,7 +85,7 @@ impl Drop for GfxOpenFile {
 /// DRM character device wrapper
 ///
 /// Implements CharDevice for a [`DrmCore`] instance, providing ioctl dispatch.
-pub struct GfxCharDevice {
+struct GfxCharDevice {
     /// The underlying DRM core device
     driver: Arc<DrmCore>,
     /// Device minor number

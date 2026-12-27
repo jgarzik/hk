@@ -301,7 +301,7 @@ impl Device {
     }
 
     /// DEVTYPE string (static or owned).
-    pub fn devtype_str(&self) -> Option<&str> {
+    fn devtype_str(&self) -> Option<&str> {
         self.devtype.as_deref()
     }
 
