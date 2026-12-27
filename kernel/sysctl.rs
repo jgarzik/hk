@@ -476,7 +476,7 @@ pub fn tables() -> &'static [&'static [Ctl]] {
         crate::mm::cache::writeback::WB_CTLS,
         crate::mm::MM_CTLS,
         crate::mm::cache::memfd::MEMFD_CTLS,
-        crate::task::fdbits::FS_CTLS,
+        crate::task::fdtable::FS_CTLS,
         crate::fs::dac::PROTECTED_CTLS,
         crate::io::pipe::PIPE_CTLS,
         crate::bpf::syscall::BPF_CTLS,

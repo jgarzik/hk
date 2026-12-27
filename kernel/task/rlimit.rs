@@ -214,7 +214,7 @@ fn check(resource: u32, new: &RLimit) -> KernelResult<()> {
     if new.rlim_cur > new.rlim_max {
         return Err(KernelError::InvalidArgument);
     }
-    if resource == RLIMIT_NOFILE && new.rlim_max > crate::task::fdbits::nr_open() {
+    if resource == RLIMIT_NOFILE && new.rlim_max > crate::task::fdtable::nr_open() {
         return Err(KernelError::NotPermitted);
     }
     Ok(())

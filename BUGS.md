@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **task: `task/proc.rs`, `current.rs` and `fdbits.rs` are misnamed**
-  (C5). `task/proc.rs` is the clone/wait/exit syscall file and holds
-  `sys_sched_yield`; `task/current.rs` holds
-  `task_count`; `task/fdbits.rs` defines `FdTable`/`Fdt` and
-  `task/fdtable.rs` `Files`. Linux: fork.c, exit.c, fs/file.c. Move into
-  `fork.rs`, `exit.rs`, schedsys and `tasklist.rs`; merge the fd files.
 - **task: `task/exec.rs` merges exec core, ELF loader and credential
   code** (C5). It holds Linux fs/exec.c logic, the binfmt_elf loader
   (`check_segments`, `load_elf_segments`, `apply_relocations`) and exec

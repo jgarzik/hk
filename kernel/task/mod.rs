@@ -9,8 +9,6 @@ pub mod cred;
 pub mod current;
 pub mod exec;
 pub mod exit;
-pub mod fdbits;
-pub use fdbits::FdTable;
 pub mod fdtable;
 pub mod fork;
 pub mod futex;

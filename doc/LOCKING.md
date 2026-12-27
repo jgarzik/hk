@@ -3251,7 +3251,7 @@ The VFS uses fine-grained locking with `SpinRwLock` for concurrent read access.
 
 #### Descriptor Tables (Linux files_struct)
 
-**Location:** `task/fdtable.rs`, `task/fdbits.rs` (`FdTable`, `Fdt`)
+**Location:** `task/fdtable.rs` (`Files`, `FdTable`, `Fdt`)
 
 The last `Arc<Files>` closes every descriptor, whoever drops it (a
 /proc reader too; Linux put_files_struct): its drop flushes and may
@@ -3263,7 +3263,7 @@ files_struct.count) and decides sharing for exec and unshare.
 `Files` (one per task, shared by CLONE_FILES) wraps the table's
 `Spinlock` (Linux `files->file_lock`), thread context only, a
 leaf: **nothing is allocated, flushed or closed under it**. The table
-(`task/fdbits.rs`: `Fdt`, Linux struct fdtable) is a fixed array of
+(`Fdt`, Linux struct fdtable) is a fixed array of
 `max_fds` slots with its open, close-on-exec and full bitmaps, all
 allocated with the lock dropped:
 - A new descriptor (`UnusedFd::alloc`, Linux alloc_fd) is reserved
