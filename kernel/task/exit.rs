@@ -150,8 +150,8 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
         // do_notify_parent); the tracer's process gets no child times
         let z = Zombie::Detached(tid);
         let ptracer_cred = table
-            .get_mut(tid)
-            .and_then(|mut v| crate::task::ptrace::ptrace_unlink(&mut v));
+            .task(tid)
+            .and_then(|t| crate::task::ptrace::ptrace_unlink(table, &t));
         let (told, gone) = tell(table, Some(z));
         let done = Unhashed {
             thread: None,
@@ -694,8 +694,8 @@ fn detach_zombie(table: &mut GlobalTaskTable, me: &Task) -> Option<Unhashed> {
         (None, crate::signal::notify::ignoring_children(table, me))
     };
     let ptracer_cred = table
-        .get_mut(tid)
-        .and_then(|mut v| crate::task::ptrace::ptrace_unlink(&mut v));
+        .task(tid)
+        .and_then(|t| crate::task::ptrace::ptrace_unlink(table, &t));
     if !leader {
         let mut u = unhash_thread(table, tid, z);
         u.ptracer_cred = ptracer_cred;
@@ -716,10 +716,10 @@ fn detach_zombie(table: &mut GlobalTaskTable, me: &Task) -> Option<Unhashed> {
 /// A zombie `me` traces, a leader first: its tid, pid, whether it
 /// leads, its real parent's pid
 fn traced_zombie(table: &GlobalTaskTable, me: &Task) -> Option<(Tid, Pid, bool, Pid)> {
-    let mine = |t: &TaskView<'_>| t.task.ptrace() != 0 && t.traced_by(me) && t.is_zombie();
     table
-        .find(|t| mine(t) && t.leader)
-        .or_else(|| table.find(|t| mine(t)))
+        .ptraced(me)
+        .find(|t| t.is_zombie() && t.leader)
+        .or_else(|| table.ptraced(me).find(|t| t.is_zombie()))
         .map(|t| (t.task.tid(), t.task.pid, t.leader, t.ppid()))
 }
 

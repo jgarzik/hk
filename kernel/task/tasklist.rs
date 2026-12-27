@@ -251,18 +251,6 @@ impl TaskViewMut<'_> {
     pub fn set_ptrace(&mut self, v: u32) {
         self.task.ptrace.store(v, Ordering::Relaxed);
     }
-
-    /// Its tracer becomes `p` (Linux __ptrace_link, __ptrace_unlink:
-    /// under tasklist_lock's write lock, which the view holds); `p` is
-    /// listed and not exiting, and the task is listed or joins the list
-    /// in this write section (the `Task` invariant)
-    pub fn set_tracer(&mut self, p: Option<&Task>) {
-        debug_assert!(p.is_none_or(|p| p.tasks_link.is_listed()));
-        // INVARIANT: the callers', under the write lock
-        self.task
-            .ptracer
-            .set(p.map_or(core::ptr::null(), core::ptr::from_ref));
-    }
 }
 
 // SAFETY: `new` is private to this module and called once, for TASKLIST
@@ -559,12 +547,62 @@ impl GlobalTaskTable {
         Some(t)
     }
 
+    /// Task `t`'s tracer becomes `p` (Linux __ptrace_link, __ptrace_unlink:
+    /// under tasklist_lock's write lock); `p` is listed and not exiting,
+    /// and `t` is listed or joins the list in this write section (the
+    /// `Task` invariant). Maintains each tracer's `ptraced` list.
+    pub fn set_tracer(&mut self, t: &Task, p: Option<&Task>) {
+        debug_assert!(p.is_none_or(|p| p.tasks_link.is_listed()));
+        if let Some(old) = t.tracer_locked(self).map(task_ref) {
+            if let Some(i) = old.inner().access_mut(self).as_mut()
+                && let Some(removed) = i.ptraced.remove(t)
+            {
+                // `t` is still listed in `TASKS` (or held by caller), so
+                // dropping `removed` never frees `Task` under TASKLIST.
+                debug_assert!(Arc::strong_count(&removed) >= 2);
+                drop(removed);
+            }
+            // `old` is still listed in `TASKS`.
+            debug_assert!(Arc::strong_count(&old) >= 2);
+            drop(old);
+        }
+        // INVARIANT: the callers', under the write lock
+        t.ptracer
+            .set(p.map_or(core::ptr::null(), core::ptr::from_ref));
+        if let Some(tracer) = p {
+            let tr = task_ref(t);
+            if let Some(i) = tracer.inner().access_mut(self).as_mut() {
+                i.ptraced.push_back(tr);
+            }
+        }
+    }
+
+    /// True if `tracer` currently traces at least one task (O(1),
+    /// Linux `!list_empty(&current->ptraced)`).
+    pub fn has_ptraced(&self, tracer: &Task) -> bool {
+        self.view(tracer).is_some_and(|v| !v.ptraced.is_empty())
+    }
+
+    /// The tasks `tracer` currently traces (Linux `tracer->ptraced`,
+    /// under tasklist_lock).
+    pub fn ptraced<'a>(&'a self, tracer: &'a Task) -> impl Iterator<Item = TaskView<'a>> {
+        let list = self.view(tracer).map(|v| &v.inner.ptraced);
+        let mut cur = list.and_then(|l| l.first());
+        core::iter::from_fn(move || {
+            let t = cur?;
+            cur = list.and_then(|l| l.next_ref(t));
+            Some(view(self, t))
+        })
+    }
+
     /// Listed task `t` leaves the list (Linux __unhash_process); see
     /// [`remove_task`](Self::remove_task)
     pub(super) fn unhash(&mut self, t: &TaskRef, release: bool) {
         let t = t.clone();
         self.unlink_child(&t);
         self.orphan_children(&t);
+        self.set_tracer(&t, None);
+        self.orphan_ptraced(&t);
         self.detach_pids(&t);
         let thread_pid = t.thread_pid.get_protected(self);
         if let Some(p) = &thread_pid {
@@ -640,6 +678,29 @@ impl GlobalTaskTable {
                 th.set_parent(None, self);
                 cur = self.next_thread(c.pid, &th);
             }
+        }
+    }
+
+    /// A task leaves the list with no tracees (Linux: exit detaches
+    /// them first, exit_ptrace). Any left is a bug, reported once as
+    /// TASK:FAIL; they are then unlinked and made to name no tracer,
+    /// so a `ptracer` link never outlives its target's listing (the
+    /// `Task` invariant `Task::tracer`'s RCU read rests on).
+    fn orphan_ptraced(&mut self, t: &Task) {
+        if self.inner_mut_of(t).ptraced.is_empty() {
+            return;
+        }
+        static REPORTED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        if !REPORTED.swap(true, Ordering::Relaxed) {
+            crate::printkln!("TASK:FAIL tid {} left the task list with tracees", t.tid());
+        }
+        while let Some(c) = self.inner_mut_of(t).ptraced.pop_front() {
+            c.ptracer.set(core::ptr::null());
+            // Tracee `c` is still listed in `TASKS`, so dropping `c` never
+            // frees `Task` under TASKLIST.
+            debug_assert!(Arc::strong_count(&c) >= 2);
+            drop(c);
         }
     }
 

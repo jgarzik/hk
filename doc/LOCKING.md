@@ -1572,10 +1572,18 @@ tracer not on its way out (PTRACE_ATTACH and PTRACE_SEIZE by the
 caller; PTRACE_TRACEME to the real parent, refused once the parent
 has PF_EXITING, Linux ptrace_traceme; CLONE_PTRACE copies the
 creator's link in the write section that lists the child, Linux
-ptrace_init_task), and cleared by `ptrace_unlink`, which an exiting
-tracer runs for every tracee (exit_ptrace, after PF_EXITING, before
-it leaves the list), so a listed task's tracer is listed. Read under
-TASKLIST (`Task::tracer_locked`, the views' `tracer`/`traced_by`) or
+ptrace_init_task), and cleared by `ptrace_unlink` (and `unhash`),
+which an exiting tracer runs for every tracee (exit_ptrace, after
+PF_EXITING, before it leaves the list), so a listed task's tracer is
+listed. Each tracer keeps its current tracees on `TaskInner.ptraced`
+(intrusive `OwnedList<PtraceEntry>`, link `Task.ptrace_entry` marked in
+`Task.ptrace_owner`, one strong reference each, maintained exclusively
+by `GlobalTaskTable::set_tracer` under TASKLIST's write lock; any left
+at `unhash` is reported once as `TASK:FAIL` and unlinked by
+`orphan_ptraced`): `exit_ptrace` checks `has_ptraced` in O(1) under
+TASKLIST's read lock and `detach_live`/`traced_zombie` walk only
+`table.ptraced(me)`. Read under TASKLIST (`Task::tracer_locked`, the
+views' `tracer`/`traced_by`) or
 under an RCU read guard (`Task::tracer`, Linux pid_alive(p) ?
 ptrace_parent(p): /proc status TracerPid, numbered through the
 tracer's thread pid, `Task::pid_nr_ns`); ptrace_signal's SI_USER

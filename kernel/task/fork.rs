@@ -595,15 +595,20 @@ fn inherit_ptrace_locked(
                 v.ptracer_cred.clone(),
             ))
         });
-    let seized = if let Some((pt, opts, tr, tr_cred)) = cur
-        && let Some(mut c) = table.view_mut(child)
-    {
+    let seized = if let Some((pt, opts, tr, tr_cred)) = cur {
         let pt = pt & !(PT_SYSCALL_TRACE | PT_SINGLESTEP);
-        c.set_ptrace(pt);
-        c.ptrace_options = opts;
-        c.set_tracer(Some(&tr));
-        c.ptracer_cred = tr_cred;
-        Some(pt & PT_SEIZED != 0)
+        let linked = if let Some(mut c) = table.view_mut(child) {
+            c.set_ptrace(pt);
+            c.ptrace_options = opts;
+            c.ptracer_cred = tr_cred;
+            true
+        } else {
+            false
+        };
+        linked.then(|| {
+            table.set_tracer(child, Some(&tr));
+            pt & PT_SEIZED != 0
+        })
     } else {
         None
     };

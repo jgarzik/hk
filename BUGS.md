@@ -1853,13 +1853,6 @@ layout (file splits and moves), C6 redesign.
   /chosen/stdout-path, of_setup_earlycon). Take the base from the DT
   stdout node; the console is set up before the device tree is read, so
   this reorders early boot.
-- **task: every exit scans the task table for tracees** (C4).
-  `exit_ptrace` (`task/ptrace.rs`) walks every task under TASKLIST's
-  read lock to learn whether the exiting one traces any, and
-  `detach_live` rescans under the write lock per tracee. Linux keeps a
-  per-tracer list (ptrace_link) and exit_ptrace tests list_empty. Keep a
-  per-tracer list or count, maintained by `set_tracer` under TASKLIST's
-  write lock.
 
 ### C5 layout
 

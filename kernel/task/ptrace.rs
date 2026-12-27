@@ -331,13 +331,13 @@ fn ptrace_traceme() -> KernelResult<i64> {
             .map(tasklist::task_ref)
     };
     let mut old_cred = None;
-    if let Some(p) = &parent
-        && let Some(mut task) = table.view_mut(&me)
-    {
-        // The parent becomes the tracer
-        task.set_ptrace(PT_PTRACED);
-        task.set_tracer(Some(&**p));
-        old_cred = task.ptracer_cred.replace(my_cred);
+    if let Some(p) = &parent {
+        if let Some(mut task) = table.view_mut(&me) {
+            // The parent becomes the tracer
+            task.set_ptrace(PT_PTRACED);
+            old_cred = task.ptracer_cred.replace(my_cred);
+        }
+        table.set_tracer(&me, Some(&**p));
     }
     drop(table);
     drop(old_cred);
@@ -368,19 +368,21 @@ fn ptrace_attach(target_pid: Pid) -> KernelResult<i64> {
     let mut gone = signal::SigPending::new();
     let old_cred = {
         let mut table = TASKLIST.write();
-        let mut target = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
+        let old = {
+            let mut target = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
 
-        // Not a task that has exited, nor one already traced (Linux
-        // ptrace_attach: exit_state, ptrace)
-        if target.is_zombie() || target.task.ptrace() != 0 {
-            return Err(KernelError::NotPermitted);
-        }
+            // Not a task that has exited, nor one already traced (Linux
+            // ptrace_attach: exit_state, ptrace)
+            if target.is_zombie() || target.task.ptrace() != 0 {
+                return Err(KernelError::NotPermitted);
+            }
 
-        // Set up tracing: the caller, running, is listed and not
-        // exiting (Linux ptrace_link to current)
-        target.set_ptrace(PT_PTRACED);
-        target.set_tracer(Some(&*current::current()));
-        let old = target.ptracer_cred.replace(tracer_cred);
+            // Set up tracing: the caller, running, is listed and not
+            // exiting (Linux ptrace_link to current)
+            target.set_ptrace(PT_PTRACED);
+            target.ptracer_cred.replace(tracer_cred)
+        };
+        table.set_tracer(&task, Some(&*current::current()));
 
         // SIGSTOP to stop it, in the section that attached (Linux
         // ptrace_attach: send_signal_locked(SIGSTOP, SEND_SIG_PRIV)
@@ -454,18 +456,20 @@ fn ptrace_seize(target_pid: Pid, addr: u64, data: u64) -> KernelResult<i64> {
     let tracer_cred = Task::cred_arc(&current::current());
     let old_cred = {
         let mut table = TASKLIST.write();
-        let mut target = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
+        let old = {
+            let mut target = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
 
-        // Not a task that has exited, nor one already traced
-        if target.is_zombie() || target.task.ptrace() != 0 {
-            return Err(KernelError::NotPermitted);
-        }
+            // Not a task that has exited, nor one already traced
+            if target.is_zombie() || target.task.ptrace() != 0 {
+                return Err(KernelError::NotPermitted);
+            }
 
-        // Set up tracing with SEIZED flag
-        target.set_ptrace(PT_PTRACED | PT_SEIZED);
-        target.set_tracer(Some(&*current::current()));
-        let old = target.ptracer_cred.replace(tracer_cred);
-        target.ptrace_options = options;
+            // Set up tracing with SEIZED flag
+            target.set_ptrace(PT_PTRACED | PT_SEIZED);
+            target.ptrace_options = options;
+            target.ptracer_cred.replace(tracer_cred)
+        };
+        table.set_tracer(&task, Some(&*current::current()));
         // A task in a group stop re-traps for its tracer
         signal::stop::attach_stopped(&task);
         old
@@ -499,8 +503,8 @@ fn ptrace_detach(target_pid: Pid, signal: u32) -> KernelResult<i64> {
     // __ptrace_detach's wakeup, under tasklist_lock)
     let old_cred = {
         let mut table = TASKLIST.write();
-        let mut t = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
         {
+            let t = table.view(&task).ok_or(KernelError::NoProcess)?;
             let rcu = crate::sync::rcu::read_lock();
             if let Some(g) = signal::lock_task_sighand(t.task, &rcu) {
                 let mut s = signal::sig_of(t.task, &g);
@@ -508,7 +512,7 @@ fn ptrace_detach(target_pid: Pid, signal: u32) -> KernelResult<i64> {
                 s.ptrace_code = sig.map_or(0, Signal::nr);
             }
         }
-        ptrace_unlink(&mut t)
+        ptrace_unlink(&mut table, &task)
     };
     frozen.disarm();
     drop(old_cred);
@@ -1231,14 +1235,20 @@ pub fn ptrace_signal(info: &mut crate::signal::SigInfo, sig: Signal) -> Option<S
 /// `ptracer_cred` to drop after TASKLIST is released.
 #[must_use]
 pub(crate) fn ptrace_unlink(
-    t: &mut tasklist::TaskViewMut<'_>,
+    table: &mut tasklist::GlobalTaskTable,
+    t: &Task,
 ) -> Option<alloc::sync::Arc<crate::task::Cred>> {
-    t.set_ptrace(0);
-    t.set_tracer(None);
-    t.ptrace_options = 0;
-    t.task.clear_tif(crate::task::tif::SYSCALL_TRACE);
-    signal::stop::unlink(t.task);
-    t.ptracer_cred.take()
+    let cred = if let Some(mut v) = table.view_mut(t) {
+        v.set_ptrace(0);
+        v.ptrace_options = 0;
+        v.ptracer_cred.take()
+    } else {
+        None
+    };
+    table.set_tracer(t, None);
+    t.clear_tif(crate::task::tif::SYSCALL_TRACE);
+    signal::stop::unlink(t);
+    cred
 }
 
 /// The exiting task's tracees are detached (Linux exit_ptrace), one per
@@ -1246,12 +1256,8 @@ pub(crate) fn ptrace_unlink(
 /// ones are killed; then the zombies ([`crate::task::exit::detach_zombies`])
 pub fn exit_ptrace() {
     let me = current::current();
-    // Most tasks trace nothing: look under the read lock first
-    let traces = TASKLIST
-        .read()
-        .iter()
-        .any(|t| t.task.ptrace() != 0 && t.traced_by(&me));
-    if !traces {
+    // Most tasks trace nothing: O(1) check on our own `ptraced` list
+    if !TASKLIST.read().has_ptraced(&me) {
         return;
     }
     while detach_live(&me) {}
@@ -1268,7 +1274,7 @@ fn detach_live(me: &crate::task::Task) -> bool {
     // SIGKILL flushes nothing; declared first, dropped after TASKLIST
     let mut gone = signal::SigPending::new();
     let mut table = TASKLIST.write();
-    let Some(v) = table.find(|t| t.task.ptrace() != 0 && t.traced_by(me) && !t.is_zombie()) else {
+    let Some(v) = table.ptraced(me).find(|t| !t.is_zombie()) else {
         return false;
     };
     let exitkill = v.ptrace_options & PTRACE_O_EXITKILL != 0;
@@ -1278,11 +1284,7 @@ fn detach_live(me: &crate::task::Task) -> bool {
         let kernel = signal::SendInfo::Kernel;
         let _ = signal::send_sig_info_in(&t, SIGKILL, kernel, signal::PidType::Pid, &mut gone);
     }
-    let old_cred = if let Some(mut v) = table.view_mut(&t) {
-        ptrace_unlink(&mut v)
-    } else {
-        None
-    };
+    let old_cred = ptrace_unlink(&mut table, &t);
     drop(table);
     drop(old_cred);
     true

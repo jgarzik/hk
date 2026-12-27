@@ -844,6 +844,10 @@ pub struct Task {
     /// invariant), read under TASKLIST ([`Task::parent_locked`]) or an
     /// RCU read guard ([`Task::parent`]), written under its write lock
     real_parent: crate::sync::rcu::RcuPtr<Task>,
+    /// Its place in its tracer's `ptraced` list (Linux `ptrace_entry`;
+    /// under TASKLIST), and that list's mark
+    pub ptrace_entry: crate::util::list::Link,
+    ptrace_owner: crate::util::list::Owner,
     /// The tracer while traced, else null (Linux task->parent while
     /// ptraced, ptrace_parent()): a task pointer, never a number, so a
     /// recycled tid never names it. No reference: valid while this task
@@ -924,6 +928,11 @@ pub struct TaskInner {
     /// or reparented (under TASKLIST)
     children: crate::util::list::ArcList<Sibling>,
 
+    /// Tasks it currently traces (Linux `ptraced`; their `ptrace_entry`
+    /// links): one strong reference each, maintained by
+    /// `GlobalTaskTable::set_tracer` under TASKLIST's write lock
+    ptraced: crate::util::list::OwnedList<PtraceEntry>,
+
     /// On its real parent's `children` (a group leader; Linux: only
     /// leaders are)
     in_children: bool,
@@ -955,6 +964,7 @@ impl TaskInner {
             pgd,
             leader: true,
             children: crate::util::list::ArcList::new(),
+            ptraced: crate::util::list::OwnedList::new(),
             in_children: false,
             ptrace_message: 0,
             ptrace_options: 0,
@@ -1025,6 +1035,10 @@ unsafe impl crate::util::list::Adapter for Sibling {
 // The adapter of `Task.thread_node` (thread groups), marked in
 // `thread_owner`
 crate::owned_adapter!(pub ThreadNode, Task, thread_node, thread_owner);
+
+// The adapter of `Task.ptrace_entry` (a tracer's `ptraced` list),
+// marked in `ptrace_owner`
+crate::owned_adapter!(pub PtraceEntry, Task, ptrace_entry, ptrace_owner);
 
 /// Initialization arguments for allocating a new [`Task`] via [`Task::alloc`].
 pub struct TaskInit {
@@ -1661,6 +1675,8 @@ macro_rules! task_literal {
             pgrp_link: crate::util::rcuhlist::HNode::new(),
             session_link: crate::util::rcuhlist::HNode::new(),
             real_parent: crate::sync::rcu::RcuPtr::null(),
+            ptrace_entry: crate::util::list::Link::new(),
+            ptrace_owner: crate::util::list::Owner::new(),
             ptracer: crate::sync::rcu::RcuPtr::null(),
             rcu: crate::sync::rcu::RcuHead::new(),
             sighand: crate::sync::rcu::RcuLockedArc::none(),
