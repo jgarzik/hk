@@ -941,4 +941,5 @@ impl ZoneOps for KernelZoneOps {
 }
 
 #[cfg(test)]
+#[path = "page_alloc_tests.rs"]
 pub(crate) mod tests;

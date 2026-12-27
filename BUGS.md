@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **tree-wide: large inline test modules** (C5). `net/udp/mod.rs`,
-  `fs/inode.rs`, `fs/libfs.rs`, `io/io_uring/mod.rs`,
-  `gfx/core.rs`, `mm/reclaim/vmscan.rs` and `mm/pgtable/walker.rs`
-  hold large inline tests; `mm/alloc/page_alloc/`
-  exists for `tests.rs` alone; net tests each redefine `stmt`, `jmp` and
-  `net_with_lo`. Extract to `tests` children; share builders.
 - **tree-wide: pub items used only in their own file** (C5). The crate
   is a binary, so no lint flags a `pub` or `pub(crate)` item whose only
   users are in its file (`syslog_read`, `LogBuf` in `printk/kmsg.rs`;
