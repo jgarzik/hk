@@ -140,6 +140,7 @@ pub(crate) fn kmain() -> ! {
     boot_platform_smp();
     hw::swiotlb::init();
     CurrentArch::power_enable();
+    ns::init_early();
     crate::net::init();
 
     let init = boot_scheduler();
@@ -224,6 +225,7 @@ fn boot_scheduler() -> task::tasklist::TaskRef {
         + mm::alloc::vmstack::THREAD_SIZE as u64;
 
     cgroup::cgroup_init_early();
+    ns::init();
     task::sched::init();
     let init = task::fork::spawn_init_user(task::fork::InitUserConfig {
         pgid: 0,

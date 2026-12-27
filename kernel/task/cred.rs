@@ -183,7 +183,7 @@ pub struct Cred {
     /// uid change is committed
     pub ucounts: UcountsRef,
     /// Owning user namespace (Linux `cred->user_ns`): `None` represents
-    /// `INIT_USER_NS` so static `INIT_CRED` and `const fn` constructors need
+    /// `init_user_ns()` so static `INIT_CRED` and `const fn` constructors need
     /// no runtime allocation; active reference while listed is kept in
     /// `TaskInner.user_ns` and moved by `commit_creds`.
     pub user_ns: UserNsRef,
@@ -195,8 +195,8 @@ pub struct Cred {
 
 /// A [`Cred`]'s user namespace reference (Linux `cred->user_ns`).
 ///
-/// `None` denotes the initial user namespace (`INIT_USER_NS`), keeping
-/// `Cred::root()` a `const fn` without touching `LazyLock` singletons.
+/// `None` denotes the initial user namespace (`init_user_ns()`), keeping
+/// `Cred::root()` a `const fn` without touching boot-time `Once` singletons.
 #[derive(Clone)]
 pub struct UserNsRef(Option<Arc<crate::ns::UserNamespace>>);
 
@@ -210,7 +210,7 @@ impl UserNsRef {
     pub fn get(&self) -> Arc<crate::ns::UserNamespace> {
         self.0
             .clone()
-            .unwrap_or_else(|| crate::ns::INIT_USER_NS.clone())
+            .unwrap_or_else(|| crate::ns::init_user_ns().clone())
     }
 }
 

@@ -579,7 +579,7 @@ mod tests {
     #[test]
     fn rate_limit_shared_global_and_per_peer() {
         crate::net::netns::net_ns_init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let dev =
             crate::net::vdev::new_dummy(alloc::string::String::from("dum0"), [0x02, 0, 0, 0, 0, 1])
                 .unwrap();

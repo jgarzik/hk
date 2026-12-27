@@ -158,7 +158,7 @@ impl PeerCred {
             crate::task::with_current_cred(|c| (c.euid.raw(), c.egid.raw(), c.groups.clone()));
         Self {
             pid: crate::task::pid::find_pid(
-                &crate::ns::INIT_PID_NS,
+                crate::ns::init_pid_ns(),
                 crate::task::current::current_pid() as u32,
             ),
             uid,

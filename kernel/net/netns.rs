@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
-use crate::ns::{INIT_USER_NS, Namespace, NsActive, NsCommon, NsRef, UserNamespace, inum, tree};
+use crate::ns::{Namespace, NsActive, NsCommon, NsRef, UserNamespace, init_user_ns, inum, tree};
 use crate::sync::IrqSpinlock;
 use crate::sync::SpinRwLock;
 use crate::task::workqueue::{Work, Workqueue};
@@ -300,7 +300,7 @@ impl NetNamespace {
     fn new_init() -> NetRef {
         let ns = Self::fresh_arc(
             NsCommon::init(inum::Inum::fixed(inum::NET_INIT)),
-            INIT_USER_NS.clone(),
+            init_user_ns().clone(),
         )
         .expect("init_net: no memory at boot");
         let lo = NetDevice::new_arc_nofail(
@@ -811,14 +811,14 @@ mod tests {
     use super::*;
     use crate::ns::{ActiveNsRef, CLONE_NEWNET, CLONE_NEWUSER, UidGidMap};
 
-    /// Create a listed child user namespace owned by `INIT_USER_NS`, not yet active.
+    /// Create a listed child user namespace owned by `init_user_ns()`,  not yet active.
     fn make_child_user_ns() -> Arc<UserNamespace> {
         let nodes = tree::Nodes::new().unwrap();
         let u = try_arc(UserNamespace {
             uid_map: UidGidMap::default(),
             gid_map: UidGidMap::default(),
             level: 1,
-            parent: Some(INIT_USER_NS.clone()),
+            parent: Some(init_user_ns().clone()),
             owner: 0,
             ns: NsCommon::new(inum::Inum::alloc().unwrap()),
         })

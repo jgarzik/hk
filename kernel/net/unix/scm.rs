@@ -80,7 +80,7 @@ impl Creds {
         let (uid, gid) = crate::task::with_current_cred(|c| (c.uid.raw(), c.gid.raw()));
         Self {
             pid: crate::task::pid::find_pid(
-                &crate::ns::INIT_PID_NS,
+                crate::ns::init_pid_ns(),
                 crate::task::current::current_pid() as u32,
             ),
             uid,

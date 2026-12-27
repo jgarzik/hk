@@ -756,7 +756,7 @@ fn alloc_task_struct(spec: &CopySpec<'_>) -> KernelResult<UnpublishedTask> {
                 sig: crate::signal::TaskSignalState::new(),
                 inner: TaskInner {
                     user_ns: Some(crate::ns::NsActive::new_initial(
-                        crate::ns::INIT_USER_NS.clone(),
+                        crate::ns::init_user_ns().clone(),
                     )),
                     exit_signal: crate::signal::ExitSignal::NONE,
                     ..TaskInner::new(ArchPageTable::kernel_root())
@@ -781,7 +781,7 @@ fn alloc_task_struct(spec: &CopySpec<'_>) -> KernelResult<UnpublishedTask> {
                 sig: crate::signal::TaskSignalState::new(),
                 inner: TaskInner {
                     user_ns: Some(crate::ns::NsActive::new_initial(
-                        crate::ns::INIT_USER_NS.clone(),
+                        crate::ns::init_user_ns().clone(),
                     )),
                     exit_signal: crate::signal::ExitSignal::SIGCHLD,
                     ..TaskInner::new(pgd)
@@ -1066,11 +1066,11 @@ pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
             guard.set_signal(PendingSignal::Fresh {
                 sighand: try_arc(crate::signal::SigHand::new())?,
                 signal: crate::signal::SignalStruct::alloc()?,
-                pgrp: crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, 0),
-                session: crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, 0),
+                pgrp: crate::task::pid::find_pgrp(crate::ns::init_pid_ns(), 0),
+                session: crate::task::pid::find_pgrp(crate::ns::init_pid_ns(), 0),
                 unkillable: false,
             });
-            guard.set_nsproxy(crate::ns::INIT_NSPROXY.clone());
+            guard.set_nsproxy(crate::ns::init_nsproxy().clone());
         }
         CopySpec::InitUser(cfg) => {
             guard.set_files(crate::task::fdtable::try_create_empty_fd_table()?);
@@ -1080,11 +1080,11 @@ pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
             guard.set_signal(PendingSignal::Fresh {
                 sighand: try_arc(crate::signal::SigHand::new())?,
                 signal: crate::signal::SignalStruct::alloc()?,
-                pgrp: crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, cfg.pgid),
-                session: crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, cfg.sid),
+                pgrp: crate::task::pid::find_pgrp(crate::ns::init_pid_ns(), cfg.pgid),
+                session: crate::task::pid::find_pgrp(crate::ns::init_pid_ns(), cfg.sid),
                 unkillable: true,
             });
-            guard.set_nsproxy(crate::ns::INIT_NSPROXY.clone());
+            guard.set_nsproxy(crate::ns::init_nsproxy().clone());
         }
         CopySpec::Fork { config, .. } => {
             let me = current();
@@ -1163,17 +1163,18 @@ pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
     let child_init = match &spec {
         CopySpec::Idle { .. } => false,
         CopySpec::Kthread { .. } | CopySpec::Umh { .. } => {
-            let pid = crate::task::pid::alloc_pid(&crate::ns::INIT_PID_NS)?;
+            let pid = crate::task::pid::alloc_pid(crate::ns::init_pid_ns())?;
             guard.assign_pid(pid, false);
             false
         }
         CopySpec::InitUser(_) => {
-            let pid =
-                crate::task::pid::alloc_pid_nr(&crate::ns::INIT_PID_NS, &[1]).inspect_err(|e| {
+            let pid = crate::task::pid::alloc_pid_nr(crate::ns::init_pid_ns(), &[1]).inspect_err(
+                |e| {
                     if *e == KernelError::AlreadyExists {
                         printkln!("init: pid 1 taken");
                     }
-                })?;
+                },
+            )?;
             guard.assign_pid(pid, false);
             true
         }
@@ -1502,7 +1503,7 @@ mod tests {
 
     #[test]
     fn unpublished_task_drop_unwinds_pid_and_ucounts() {
-        let ns = &crate::ns::INIT_PID_NS;
+        let ns = crate::ns::init_pid_ns();
         let ucounts = alloc_ucounts(Uid::new(51_001)).expect("alloc_ucounts");
         assert_eq!(ucounts.get(Ucount::Nproc), 0);
 
@@ -1554,7 +1555,7 @@ mod tests {
 
     #[test]
     fn unpublished_task_publish_commits_resources_cleanly() {
-        let ns = &crate::ns::INIT_PID_NS;
+        let ns = crate::ns::init_pid_ns();
         let ucounts = alloc_ucounts(Uid::new(51_002)).expect("alloc_ucounts");
         assert_eq!(ucounts.get(Ucount::Nproc), 0);
 
@@ -1618,7 +1619,7 @@ mod tests {
     #[test]
     fn unpublished_task_publish_error_unwinds_pid_and_ucounts() {
         let child_ns =
-            crate::ns::PidNamespace::clone_ns(&crate::ns::INIT_PID_NS, &crate::ns::INIT_USER_NS)
+            crate::ns::PidNamespace::clone_ns(crate::ns::init_pid_ns(), crate::ns::init_user_ns())
                 .expect("clone_ns");
         let ucounts = alloc_ucounts(Uid::new(51_003)).expect("alloc_ucounts");
         assert_eq!(ucounts.get(Ucount::Nproc), 0);
@@ -1652,7 +1653,7 @@ mod tests {
         assert!(matches!(res, Err(KernelError::OutOfMemory)));
 
         // Both namespace levels' PIDs and the Nproc charge must be unwound.
-        assert!(crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, root_nr).is_none());
+        assert!(crate::task::pid::find_pid(crate::ns::init_pid_ns(), root_nr).is_none());
         assert!(crate::task::pid::find_pid(&child_ns, child_nr).is_none());
         assert_eq!(ucounts.get(Ucount::Nproc), 0);
         assert!(TASKLIST.read().get(Tid::from(root_nr)).is_none());
@@ -1695,7 +1696,7 @@ mod tests {
         use crate::bpf::classic::{self, Insn};
         use crate::seccomp::{SECCOMP_MODE_FILTER, SECCOMP_RET_ALLOW, SeccompFilter};
 
-        let ns = &crate::ns::INIT_PID_NS;
+        let ns = crate::ns::init_pid_ns();
         let ucounts = alloc_ucounts(Uid::new(51_010)).expect("alloc_ucounts");
         let mut cred = Cred::root();
         cred.uid = Uid::new(51_010);

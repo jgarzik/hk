@@ -506,13 +506,15 @@ fn uncount(ns: &PidNamespace, g: &mut PidMapTable) -> bool {
 
 /// The process group and session of the boot task, number 0 (Linux
 /// init_struct_pid): never hashed, never freed; init starts in it
-pub static INIT_STRUCT_PID: spin::LazyLock<Arc<Pid>> = spin::LazyLock::new(|| {
+static INIT_STRUCT_PID: spin::Once<Arc<Pid>> = spin::Once::new();
+
+fn new_init_struct_pid() -> Arc<Pid> {
     // Boot-time static: failure cannot be reported
     arc_nofail(Pid {
         level: 0,
         numbers: box_nofail([UPid {
             nr: 0,
-            ns: crate::ns::INIT_PID_NS.clone(),
+            ns: crate::ns::init_pid_ns().clone(),
         }]),
         task: crate::sync::rcu::RcuPtr::null(),
         pgrp: RcuHListBare::new(),
@@ -523,13 +525,32 @@ pub static INIT_STRUCT_PID: spin::LazyLock<Arc<Pid>> = spin::LazyLock::new(|| {
         hash_ref: LockedBy::new(false),
         puts: crate::sync::rcu::RcuPuts::new(),
     })
-});
+}
+
+/// Initialize `init_struct_pid` at boot (after `ns::pid::init`).
+pub fn init() {
+    INIT_STRUCT_PID.call_once(new_init_struct_pid);
+}
+
+/// Borrow `init_struct_pid` (Linux `&init_struct_pid`).
+pub fn init_struct_pid() -> &'static Arc<Pid> {
+    #[cfg(not(test))]
+    {
+        INIT_STRUCT_PID
+            .get()
+            .expect("pid: init_struct_pid accessed before ns::init_early")
+    }
+    #[cfg(test)]
+    {
+        INIT_STRUCT_PID.call_once(new_init_struct_pid)
+    }
+}
 
 /// The process group (or session) numbered `nr` in `ns`: 0 in the root
-/// namespace is the boot one (`INIT_STRUCT_PID`)
+/// namespace is the boot one (`init_struct_pid`)
 pub fn find_pgrp(ns: &PidNamespace, nr: u64) -> Option<Arc<Pid>> {
     if nr == 0 {
-        return (ns.level == 0).then(|| INIT_STRUCT_PID.clone());
+        return (ns.level == 0).then(|| init_struct_pid().clone());
     }
     find_pid(ns, u32::try_from(nr).ok()?)
 }
@@ -564,7 +585,7 @@ pub fn nr_ns(nr: u64, ns: &PidNamespace) -> u32 {
         return n;
     }
     let g = crate::sync::rcu::read_lock();
-    find_pid_ns(&crate::ns::INIT_PID_NS, n, &g).map_or(0, |p| p.nr_ns(ns))
+    find_pid_ns(crate::ns::init_pid_ns(), n, &g).map_or(0, |p| p.nr_ns(ns))
 }
 
 /// Root number `nr` in the caller's namespace (Linux pid_vnr)
@@ -717,7 +738,7 @@ mod tests {
     #[test]
     fn idr_cyclic_and_reserved() {
         let child =
-            PidNamespace::clone_ns(&crate::ns::INIT_PID_NS, &crate::ns::INIT_USER_NS).unwrap();
+            PidNamespace::clone_ns(crate::ns::init_pid_ns(), crate::ns::init_user_ns()).unwrap();
         // First PID in a fresh child namespace is 1 (init).
         let p1 = alloc_pid(&child).unwrap();
         assert_eq!(p1.nr_ns(&child), 1);
@@ -745,7 +766,7 @@ mod tests {
 
         // Lookup works in both child and root namespaces.
         assert!(find_pid(&child, RESERVED_PIDS).is_some());
-        assert!(find_pid(&crate::ns::INIT_PID_NS, pw.nr()).is_some());
+        assert!(find_pid(crate::ns::init_pid_ns(), pw.nr()).is_some());
         assert!(find_pid(&child, 0).is_none());
 
         for p in [pw, p3, p2, p1] {
@@ -758,7 +779,7 @@ mod tests {
     /// not found, free to take again, not given back twice.
     #[test]
     fn release_while_held() {
-        let ns = &crate::ns::INIT_PID_NS;
+        let ns = crate::ns::init_pid_ns();
         let p = alloc_pid(ns).unwrap();
         let nr = p.nr();
         assert!(find_pid(ns, nr).is_some());

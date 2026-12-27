@@ -1346,7 +1346,7 @@ mod tests {
 
     #[test]
     fn net_ctl_handlers_and_global_mode() {
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let c_bool = NetCtl::bool("t/b", |s| &s.icmp_echo_ignore_all);
         let c_u8 = NetCtl::u8("t/u8", |s| &s.tcp_tw_reuse, 0, 2);
         let c_i32 = NetCtl::i32("t/i32", |s| &s.somaxconn, 0, i32::MAX);

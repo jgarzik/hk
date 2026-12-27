@@ -279,7 +279,7 @@ pub fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> KernelResult<()> {
 /// number, 0 its own group), if there is one
 fn group(who: i32) -> Option<Arc<crate::task::pid::Pid>> {
     let pgid = crate::task::pid::from_vnr_or(who as u64, current_pgid())?;
-    crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, pgid)
+    crate::task::pid::find_pgrp(crate::ns::init_pid_ns(), pgid)
 }
 
 /// May the caller change task `t`'s I/O priority (Linux

@@ -593,7 +593,7 @@ mod tests {
     #[test]
     fn fragment_and_reassemble_in_order_and_reordered() {
         test_init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let src = Ipv6Addr::LOOPBACK;
         let dst = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 2]);
         let mut payload = Vec::new();
@@ -768,7 +768,7 @@ mod tests {
     #[test]
     fn overlap_discards_queue_rfc5722() {
         test_init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let src = Ipv6Addr::LOOPBACK;
         let dst = Ipv6Addr::LOOPBACK;
 
@@ -892,7 +892,7 @@ mod tests {
         test_init();
         let nd = ndisc_init_for_test();
 
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         net.frags6.timeout_ms.store(10, Relaxed);
 
         let ops = Arc::new(CaptureOps {

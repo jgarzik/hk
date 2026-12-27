@@ -176,7 +176,7 @@ impl PidFileOps for PidNsOps {
             let t = pid.task().ok_or(KernelError::NoProcess)?;
             let ns = file
                 .get_inode()
-                .map_or_else(|| crate::ns::INIT_PID_NS.clone(), |i| opts::pid_ns(&i));
+                .map_or_else(|| crate::ns::init_pid_ns().clone(), |i| opts::pid_ns(&i));
             crate::fs::seq_file::try_generate(|m| (self.0)(&t, &ns, m))
         })
     }
@@ -1629,13 +1629,13 @@ fn gen_cgroup_content(t: &TaskRef, m: &mut SeqBuf) -> Result<(), KernelError> {
 }
 
 fn get_task_cgroup_path(t: &TaskRef) -> Vec<u8> {
-    use crate::ns::INIT_CGROUP_NS;
+    use crate::ns::init_cgroup_ns;
     let task_cgroup = t.cgroup.lock().clone();
     let Some(cgroup) = task_cgroup else {
         return Vec::from(b"/".as_slice());
     };
     let cgroup_ns = crate::task::current::current().nsproxy().map_or_else(
-        || INIT_CGROUP_NS.clone(),
+        || init_cgroup_ns().clone(),
         |ns| ns.cgroup_ns.passive().clone(),
     );
     cgroup_ns.translate_path(&cgroup)

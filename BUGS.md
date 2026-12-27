@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **tree-wide: some init singletons are `spin::LazyLock`** (C4). Most
-  globals are `spin::Once` set at a named boot phase in `main.rs`; the
-  init namespaces (`INIT_NSPROXY`, `INIT_*_NS`), `CGROUP_ROOT`,
-  `INIT_STRUCT_PID` and the key types are `LazyLock`, allocated on first
-  dereference, outside the mirrored Linux init order and invisible to
-  lockdep. Convert to `Once` set in the matching phase.
 - **tree-wide: overlong functions** (C4). Led by `copy_process` and
   `publish` in `task/fork.rs`, `ip6_local_deliver` in
   `net/inet6/ipv6.rs`, `setsockopt` in `net/inet6/af_inet6.rs`,

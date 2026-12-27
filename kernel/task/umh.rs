@@ -1,7 +1,7 @@
 //! Kernel usermode helper execution (Linux `kernel/umh.c`).
 //!
-//! Spawns a clean user-mode process in the initial namespaces (`INIT_NSPROXY`,
-//! `INIT_USER_NS`, `Cred::root()`, init mount namespace root `/`) that calls
+//! Spawns a clean user-mode process in the initial namespaces (`init_nsproxy()`,
+//! `init_user_ns()`, `Cred::root()`, init mount namespace root `/`) that calls
 //! `do_execve` directly, auto-reaps on exit (no zombie, no `SIGCHLD`), and
 //! wakes the caller with its wait status (or negative errno if exec failed).
 

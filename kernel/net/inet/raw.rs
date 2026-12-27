@@ -1645,7 +1645,7 @@ mod tests {
     /// raw packets and receives `EtherType::Ipv6` (`0x86DD`) in `SKF_AD_PROTOCOL`.
     #[test]
     fn ipv6_raw_cbpf_filter_drop_pass_and_trim() {
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let s = create_v6_in(net.clone(), 253).unwrap();
 
         // Filter: require SKF_AD_PROTOCOL == 0x86DD and byte[0] == 0xAA; if so,
@@ -1706,8 +1706,8 @@ mod tests {
     /// network namespaces sharing the same protocol number.
     #[test]
     fn raw_dual_stack_and_netns_isolation() {
-        let net_a = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
-        let net_b = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net_a = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
+        let net_b = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let v4_a = create_v4_in(net_a.clone(), 253).unwrap();
         let v6_a = create_v6_in(net_a.clone(), 253).unwrap();
         let v6_b = create_v6_in(net_b.clone(), 253).unwrap();
@@ -1751,7 +1751,7 @@ mod tests {
     /// overflow drops for IPv6 raw sockets.
     #[test]
     fn ipv6_raw_rxq_rmem_accounting_and_overflow() {
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let s = create_v6_in(net.clone(), 253).unwrap();
         // Force smallest rcvbuf so the second packet overflows.
         s.sk.set_rcvbuf(0, false);

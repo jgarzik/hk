@@ -60,7 +60,7 @@ fn last_pid() -> u32 {
     me.thread_pid
         .read(&g)
         .map(|p| p.ns().last_pid.load(Ordering::Relaxed))
-        .unwrap_or_else(|| crate::ns::INIT_PID_NS.last_pid.load(Ordering::Relaxed))
+        .unwrap_or_else(|| crate::ns::init_pid_ns().last_pid.load(Ordering::Relaxed))
 }
 
 /// Register `/proc/loadavg` (Linux `proc_loadavg_init`).

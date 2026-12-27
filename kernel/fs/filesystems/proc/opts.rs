@@ -229,14 +229,14 @@ pub fn with<R>(inode: &Inode, f: impl FnOnce(&ProcOpts) -> R) -> Option<R> {
 
 /// The pid namespace the procfs superblock `sb` shows
 pub fn sb_pid_ns(sb: &SuperBlock) -> Arc<PidNamespace> {
-    with_sb(sb, |o| o.pid_ns.clone()).unwrap_or_else(|| crate::ns::INIT_PID_NS.clone())
+    with_sb(sb, |o| o.pid_ns.clone()).unwrap_or_else(|| crate::ns::init_pid_ns().clone())
 }
 
 /// The pid namespace of the procfs `inode` is on
 pub fn pid_ns(inode: &Inode) -> Arc<PidNamespace> {
     inode
         .superblock()
-        .map_or_else(|| crate::ns::INIT_PID_NS.clone(), |sb| sb_pid_ns(sb))
+        .map_or_else(|| crate::ns::init_pid_ns().clone(), |sb| sb_pid_ns(sb))
 }
 
 #[cfg(test)]

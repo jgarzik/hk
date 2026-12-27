@@ -215,7 +215,7 @@ pub fn vpid_pgrp_vnr(nr: u64, session: bool) -> Option<u32> {
 ///   `new_pgid` in the caller's session
 pub fn set_task_pgid(caller_pid: Pid, target_pid: Pid, new_pgid: Pid) -> KernelResult<()> {
     // Found before TASKLIST (the pid hash's lock is not nested in it)
-    let target = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, new_pgid);
+    let target = crate::task::pid::find_pgrp(crate::ns::init_pid_ns(), new_pgid);
     let mut table = TASKLIST.write();
     // The caller's session, in the write section that changes the
     // group (Linux sys_setpgid: task_session(group_leader))

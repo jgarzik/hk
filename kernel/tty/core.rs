@@ -692,7 +692,7 @@ impl Tty {
                 let me = crate::task::current::current_tid();
                 let pid = u32::try_from(me)
                     .ok()
-                    .and_then(|n| crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, n))
+                    .and_then(|n| crate::task::pid::find_pid(crate::ns::init_pid_ns(), n))
                     .ok_or(KernelError::NoProcess)?;
                 (pid, PidType::Tgid)
             }

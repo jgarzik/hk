@@ -1749,7 +1749,7 @@ impl Task {
     /// The pid namespace it was created in (Linux task_active_pid_ns)
     #[inline]
     pub fn pid_ns(&self) -> &crate::ns::PidNamespace {
-        self.pid_ns.as_deref().unwrap_or(&crate::ns::INIT_PID_NS)
+        self.pid_ns.as_deref().unwrap_or(crate::ns::init_pid_ns())
     }
 
     /// Still in the task list, not yet reaped (Linux pid_alive): read
@@ -1900,7 +1900,7 @@ impl Task {
     pub fn get_pid_ns(&self) -> Arc<crate::ns::PidNamespace> {
         self.pid_ns
             .clone()
-            .unwrap_or_else(|| crate::ns::INIT_PID_NS.clone())
+            .unwrap_or_else(|| crate::ns::init_pid_ns().clone())
     }
 
     /// Take over thread ID `tid` (exec's exchange_tids, TASKLIST and
@@ -2232,7 +2232,7 @@ impl Task {
 pub fn self_exec_id(t: &Task) -> u64 {
     u32::try_from(t.pid)
         .ok()
-        .and_then(|n| crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, n))
+        .and_then(|n| crate::task::pid::find_pid(crate::ns::init_pid_ns(), n))
         .map_or(0, |p| p.exec_gen())
 }
 

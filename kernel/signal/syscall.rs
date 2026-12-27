@@ -272,7 +272,7 @@ fn user_thread_send(
     // Found and checked under RCU (Linux do_send_specific)
     let t = {
         let g = crate::sync::rcu::read_lock();
-        let t = crate::task::tasklist::pid_ns_task(tid, &crate::ns::INIT_PID_NS, &g)
+        let t = crate::task::tasklist::pid_ns_task(tid, crate::ns::init_pid_ns(), &g)
             .ok_or(KernelError::NoProcess)?;
         if tgid.is_some_and(|g| t.pid != g) {
             return Err(KernelError::NoProcess);

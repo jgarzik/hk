@@ -1213,7 +1213,7 @@ mod tests {
     /// replies and exposes `EtherType::Ipv6` (`0x86DD`) to `SKF_AD_PROTOCOL`.
     #[test]
     fn ipv6_ping_cbpf_filter_blocks_and_accepts() {
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let s = create_v6_in(net.clone()).unwrap();
         s.bind(&encode_sin6(Ipv6Addr::UNSPECIFIED, 0x2233, 0, 0))
             .unwrap();
@@ -1270,8 +1270,8 @@ mod tests {
     /// collision checking rejects duplicate binds when `SO_REUSEADDR` is off.
     #[test]
     fn ping_dual_stack_netns_isolation_and_atomic_ident() {
-        let net_a = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
-        let net_b = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net_a = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
+        let net_b = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
 
         let v4_a = create_v4_in(net_a.clone()).unwrap();
         let v6_a = create_v6_in(net_a.clone()).unwrap();
@@ -1341,7 +1341,7 @@ mod tests {
     /// overflow drops for IPv6 ping sockets.
     #[test]
     fn ipv6_ping_rxq_rmem_accounting_and_overflow() {
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let s = create_v6_in(net.clone()).unwrap();
         s.bind(&encode_sin6(Ipv6Addr::UNSPECIFIED, 0x7788, 0, 0))
             .unwrap();

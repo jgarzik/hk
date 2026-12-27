@@ -1146,7 +1146,7 @@ mod tests {
             dev::dev_add_pack(&IP_PT);
             dev::dev_add_pack(&IPV6_PT);
         });
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let lo = net.loopback().expect("loopback device");
         let r = rtnl::lock();
         lo.in6_dev().cnf.set(ci6::DAD_TRANSMITS, 0);

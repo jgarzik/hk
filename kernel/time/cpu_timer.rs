@@ -214,7 +214,7 @@ pub fn thread_sample(tid: Tid, s: Sample) -> Option<u64> {
     // Found and sampled under RCU (Linux cpu_timer_task_rcu,
     // cpu_clock_sample under rcu_read_lock)
     let g = crate::sync::rcu::read_lock();
-    crate::task::tasklist::pid_ns_task(tid, &crate::ns::INIT_PID_NS, &g)
+    crate::task::tasklist::pid_ns_task(tid, crate::ns::init_pid_ns(), &g)
         .map(|t| cpu_clock_sample(t, s))
 }
 

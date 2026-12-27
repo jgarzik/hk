@@ -933,7 +933,7 @@ pub fn sys_mq_notify(mqdes: crate::task::Fd, sevp_ptr: UserPtr<SigEvent>) -> Ker
     // Check if already registered (Linux do_mq_notify: EBUSY if any owner exists)
     let owner = u32::try_from(current_pid)
         .ok()
-        .and_then(|nr| crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, nr))
+        .and_then(|nr| crate::task::pid::find_pid(crate::ns::init_pid_ns(), nr))
         .ok_or(KernelError::NoProcess)?;
     let mut msgs = mq_ops.queue.messages.lock();
     if msgs.notify.is_some() {

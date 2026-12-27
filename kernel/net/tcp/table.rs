@@ -1200,7 +1200,7 @@ mod tests {
     #[test]
     fn bhash_dual_stack_conflicts() {
         init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let range = (40000, 40999);
         let lo4 = Ipv4Addr::new(127, 0, 0, 1);
         let other4 = Ipv4Addr::new(10, 0, 0, 1);
@@ -1350,7 +1350,7 @@ mod tests {
     #[test]
     fn lhash_dual_stack_lookup() {
         init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let port = 18081;
         let lo4 = Ipv4Addr::new(127, 0, 0, 1);
         let peer4 = Ipv4Addr::new(127, 0, 0, 2);
@@ -1409,7 +1409,7 @@ mod tests {
     #[test]
     fn ehash_dual_stack_lookup() {
         init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let lo4 = Ipv4Addr::new(127, 0, 0, 1);
         let peer4 = Ipv4Addr::new(127, 0, 0, 2);
         let t_v4 = Tuple::v4(lo4, 18082, peer4, 51000);

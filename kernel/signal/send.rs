@@ -683,7 +683,7 @@ pub fn proc_target(
     check: impl Fn(&Task, Option<Signal>) -> KernelResult<()>,
 ) -> KernelResult<TaskRef> {
     let g = crate::sync::rcu::read_lock();
-    let t = crate::task::tasklist::pid_ns_task(pid, &crate::ns::INIT_PID_NS, &g);
+    let t = crate::task::tasklist::pid_ns_task(pid, crate::ns::init_pid_ns(), &g);
     checked(t, sig, check)
 }
 
@@ -906,8 +906,8 @@ pub fn kill_pgrp(
     check: impl Fn(&Task, Option<Signal>) -> KernelResult<()>,
 ) -> KernelResult<()> {
     // The struct pid found before TASKLIST (PIDMAP_LOCK), dropped after
-    let pg =
-        crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, pgid).ok_or(KernelError::NoProcess)?;
+    let pg = crate::task::pid::find_pgrp(crate::ns::init_pid_ns(), pgid)
+        .ok_or(KernelError::NoProcess)?;
     kill_pgrp_info(&pg, sig, info, check)
 }
 

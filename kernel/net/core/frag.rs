@@ -934,7 +934,7 @@ mod tests {
         EXPIRED_COUNT.store(0, Ordering::SeqCst);
         EXPIRED_TAG.store(0, Ordering::SeqCst);
 
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let q = TEST_CACHE
             .find_or_create(&TEST_DIR, net.passive(), &TestKey(1), 4 << 20, 10, || {
                 TestMeta { tag: 0x55aa }

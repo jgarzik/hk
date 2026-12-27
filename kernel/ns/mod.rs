@@ -36,20 +36,19 @@ pub mod uts;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
-use spin::LazyLock;
 
-pub use crate::fs::mount::ns::{INIT_MNT_NS, MntEvents, MntNamespace, init_mnt_ns};
+pub use crate::fs::mount::ns::{MntEvents, MntNamespace, init_mnt_ns};
 pub use crate::net::netns::{ActiveNetRef, NetNamespace, NetRef};
-pub use cgroup::{CgroupNamespace, INIT_CGROUP_NS};
+pub use cgroup::{CgroupNamespace, init_cgroup_ns};
 pub use common::{ActiveNsRef, Namespace, NsActive, NsCommon, NsRef};
-pub use pid::{INIT_PID_NS, PidNamespace};
+pub use pid::{PidNamespace, init_pid_ns};
 pub use setns::sys_setns;
 #[cfg(test)]
 pub use user::UidGidMap;
-pub use user::{INIT_USER_NS, UserNamespace};
-pub use uts::{INIT_UTS_NS, UtsNamespace};
+pub use user::{UserNamespace, init_user_ns};
+pub use uts::{UtsNamespace, init_uts_ns};
 
-use crate::ipc::{INIT_IPC_NS, IpcNamespace};
+use crate::ipc::{IpcNamespace, init_ipc_ns};
 
 // Namespace Clone Flags (Linux compatible)
 
@@ -125,12 +124,12 @@ impl NsProxy {
     /// Create the initial (root) nsproxy
     fn new_init() -> Self {
         Self {
-            uts_ns: NsActive::new_initial(INIT_UTS_NS.clone()),
-            mnt_ns: NsActive::new_initial(INIT_MNT_NS.clone()),
-            pid_ns: NsActive::new_initial(INIT_PID_NS.clone()),
-            ipc_ns: NsActive::new_initial(INIT_IPC_NS.clone()),
+            uts_ns: NsActive::new_initial(init_uts_ns().clone()),
+            mnt_ns: NsActive::new_initial(init_mnt_ns().clone()),
+            pid_ns: NsActive::new_initial(init_pid_ns().clone()),
+            ipc_ns: NsActive::new_initial(init_ipc_ns().clone()),
             net_ns: ActiveNetRef::new(crate::net::init_net_ns()),
-            cgroup_ns: NsActive::new_initial(INIT_CGROUP_NS.clone()),
+            cgroup_ns: NsActive::new_initial(init_cgroup_ns().clone()),
         }
     }
 
@@ -228,7 +227,39 @@ impl NsProxy {
 /// Initial (root) namespace proxy
 ///
 /// All tasks inherit from this unless they create new namespaces.
-pub static INIT_NSPROXY: LazyLock<Arc<NsProxy>> = LazyLock::new(|| arc_nofail(NsProxy::new_init()));
+static INIT_NSPROXY: spin::Once<Arc<NsProxy>> = spin::Once::new();
+
+/// Initialize the early initial namespaces and `init_struct_pid` that do not
+/// depend on `init_net` or `CGROUP_ROOT` (called before `net::init()`).
+pub fn init_early() {
+    user::init();
+    uts::init();
+    pid::init();
+    crate::task::pid::init();
+    crate::ipc::init();
+    crate::fs::mount::ns::init();
+}
+
+/// Initialize the initial cgroup namespace (after `cgroup::cgroup_init_early`)
+/// and the initial `NsProxy` (after `net::init`).
+pub fn init() {
+    cgroup::init();
+    INIT_NSPROXY.call_once(|| arc_nofail(NsProxy::new_init()));
+}
+
+/// Borrow the initial (root) namespace proxy (Linux `&init_nsproxy`).
+pub fn init_nsproxy() -> &'static Arc<NsProxy> {
+    #[cfg(not(test))]
+    {
+        INIT_NSPROXY
+            .get()
+            .expect("ns: init_nsproxy accessed before ns::init")
+    }
+    #[cfg(test)]
+    {
+        INIT_NSPROXY.call_once(|| arc_nofail(NsProxy::new_init()))
+    }
+}
 
 // Task NS accessors - Task.nsproxy under its alloc_lock (Linux task_lock)
 
@@ -298,7 +329,9 @@ pub fn fork_nsproxy(
     if flags & both == both {
         return Err(KernelError::InvalidArgument);
     }
-    let parent_ns = current().nsproxy().unwrap_or_else(|| INIT_NSPROXY.clone());
+    let parent_ns = current()
+        .nsproxy()
+        .unwrap_or_else(|| init_nsproxy().clone());
     if ns_flags == 0 {
         return Ok(parent_ns);
     }
@@ -315,7 +348,7 @@ pub fn current_uts_ns() -> Arc<UtsNamespace> {
     current()
         .nsproxy()
         .map(|ns| ns.uts_ns.passive().clone())
-        .unwrap_or_else(|| INIT_UTS_NS.clone())
+        .unwrap_or_else(|| init_uts_ns().clone())
 }
 
 /// Get current task's mount namespace
@@ -326,7 +359,7 @@ pub fn current_mnt_ns() -> Arc<MntNamespace> {
     current()
         .nsproxy()
         .map(|ns| ns.mnt_ns.passive().clone())
-        .unwrap_or_else(|| INIT_MNT_NS.clone())
+        .unwrap_or_else(|| init_mnt_ns().clone())
 }
 
 /// Get current task's cgroup namespace
@@ -337,7 +370,7 @@ pub fn current_cgroup_ns() -> Arc<CgroupNamespace> {
     current()
         .nsproxy()
         .map(|ns| ns.cgroup_ns.passive().clone())
-        .unwrap_or_else(|| INIT_CGROUP_NS.clone())
+        .unwrap_or_else(|| init_cgroup_ns().clone())
 }
 
 /// Get current task's user namespace (from its credentials, Linux
@@ -353,7 +386,9 @@ pub fn is_current_namespace(ns: &NsRef) -> bool {
     if let NsRef::User(n) = ns {
         return Arc::ptr_eq(n, &current_user_ns());
     }
-    let np = current().nsproxy().unwrap_or_else(|| INIT_NSPROXY.clone());
+    let np = current()
+        .nsproxy()
+        .unwrap_or_else(|| init_nsproxy().clone());
     match ns {
         NsRef::Mnt(n) => Arc::ptr_eq(n, np.mnt_ns.passive()),
         NsRef::Uts(n) => Arc::ptr_eq(n, np.uts_ns.passive()),
@@ -402,7 +437,9 @@ pub fn unshare_nsproxy(
     if !may_create_namespaces(ns_flags) {
         return Err(KernelError::NotPermitted);
     }
-    let cur = current().nsproxy().unwrap_or_else(|| INIT_NSPROXY.clone());
+    let cur = current()
+        .nsproxy()
+        .unwrap_or_else(|| init_nsproxy().clone());
     cur.copy(ns_flags, user_ns, fs).map(Some)
 }
 

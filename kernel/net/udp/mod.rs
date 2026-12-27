@@ -2586,7 +2586,7 @@ mod tests {
     #[test]
     fn ipv6_and_dualstack_cbpf_filter() {
         table::init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let s = create_in(net.clone(), Family::Inet6).unwrap();
         s.inet6().set_flag(ip6f::V6ONLY, false);
         s.bind(&encode_sin6(Ipv6Addr::UNSPECIFIED, 41001, 0, 0))
@@ -2662,7 +2662,7 @@ mod tests {
     #[test]
     fn dualstack_mapped_rx_and_v6only_isolation() {
         table::init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
 
         // 1. Dual-stack [::]:41010 (`v6only = false`).
         let dual = create_in(net.clone(), Family::Inet6).unwrap();
@@ -2759,7 +2759,7 @@ mod tests {
     #[test]
     fn ipv6_autobind_atomic_and_dualstack_conflicts() {
         table::init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         // Narrow ephemeral range to 4 ports to test exhaustion and conflicts cleanly.
         net.port_range.set(50000, 50003);
 
@@ -2848,7 +2848,7 @@ mod tests {
     #[test]
     fn ipv6_reuseport_selection_and_rmem_accounting() {
         table::init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
 
         let s1 = create_in(net.clone(), Family::Inet6).unwrap();
         let s2 = create_in(net.clone(), Family::Inet6).unwrap();
@@ -2939,7 +2939,7 @@ mod tests {
             dev::dev_add_pack(&IP_PT);
             dev::dev_add_pack(&IPV6_PT);
         });
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let lo = net.loopback().expect("loopback device");
         let r = crate::net::rtnl::lock();
         lo.in6_dev()

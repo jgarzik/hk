@@ -269,14 +269,14 @@ pub fn sys_pidfd_send_signal(
             let nr =
                 u32::try_from(super::current::current_tid()).map_err(|_| KernelError::NoProcess)?;
             let p =
-                super::pid::find_pid(&crate::ns::INIT_PID_NS, nr).ok_or(KernelError::NoProcess)?;
+                super::pid::find_pid(crate::ns::init_pid_ns(), nr).ok_or(KernelError::NoProcess)?;
             (p, true)
         }
         PIDFD_SELF_THREAD_GROUP => {
             let nr =
                 u32::try_from(super::current::current_pid()).map_err(|_| KernelError::NoProcess)?;
             let p =
-                super::pid::find_pid(&crate::ns::INIT_PID_NS, nr).ok_or(KernelError::NoProcess)?;
+                super::pid::find_pid(crate::ns::init_pid_ns(), nr).ok_or(KernelError::NoProcess)?;
             (p, false)
         }
         _ => {

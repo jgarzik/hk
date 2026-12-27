@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 
 use super::{
     ActiveNetRef, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
-    CLONE_NEWUSER, CLONE_NEWUTS, CLONE_NS_FLAGS, INIT_NSPROXY, NsActive, NsProxy, NsRef, current,
+    CLONE_NEWUSER, CLONE_NEWUTS, CLONE_NS_FLAGS, NsActive, NsProxy, NsRef, current, init_nsproxy,
     switch_task_namespaces,
 };
 use crate::fs::FsStruct;
@@ -61,7 +61,9 @@ impl NsSet {
     /// context if a mount namespace is joined with others
     fn prepare(flags: u64) -> KernelResult<Self> {
         let nsproxy = if flags & !CLONE_NEWUSER != 0 {
-            let cur = current().nsproxy().unwrap_or_else(|| INIT_NSPROXY.clone());
+            let cur = current()
+                .nsproxy()
+                .unwrap_or_else(|| init_nsproxy().clone());
             Some(try_arc(cur.dup())?)
         } else {
             None

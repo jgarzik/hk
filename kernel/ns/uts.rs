@@ -19,7 +19,6 @@ use crate::util::kalloc::{arc_nofail, try_arc};
 use crate::util::string::{strscpy_pad, until_nul};
 use alloc::string::String;
 use alloc::sync::Arc;
-use spin::LazyLock;
 
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::{KernelError, KernelResult};
@@ -120,7 +119,7 @@ impl UtsNamespace {
 
         Self {
             name: SpinRwLock::new(name),
-            user_ns: super::INIT_USER_NS.clone(),
+            user_ns: super::init_user_ns().clone(),
             ns: super::NsCommon::init(super::inum::Inum::fixed(super::inum::UTS_INIT)),
         }
     }
@@ -151,12 +150,33 @@ impl UtsNamespace {
 ///
 /// The root UTS namespace used by all tasks unless they create
 /// a new one via clone(CLONE_NEWUTS) or unshare(CLONE_NEWUTS).
-pub static INIT_UTS_NS: LazyLock<Arc<UtsNamespace>> = LazyLock::new(|| {
+static INIT_UTS_NS: spin::Once<Arc<UtsNamespace>> = spin::Once::new();
+
+fn new_init_registered() -> Arc<UtsNamespace> {
     let ns = arc_nofail(UtsNamespace::new_init());
     // Linux uts_ns_init: ns_tree_add(&init_uts_ns)
     super::tree::add(&super::NsRef::Uts(ns.clone()), super::tree::Nodes::nofail());
     ns
-});
+}
+
+/// Initialize the initial UTS namespace at boot.
+pub fn init() {
+    INIT_UTS_NS.call_once(new_init_registered);
+}
+
+/// Borrow the initial (root) UTS namespace (Linux `&init_uts_ns`).
+pub fn init_uts_ns() -> &'static Arc<UtsNamespace> {
+    #[cfg(not(test))]
+    {
+        INIT_UTS_NS
+            .get()
+            .expect("ns: init_uts_ns accessed before ns::init_early")
+    }
+    #[cfg(test)]
+    {
+        INIT_UTS_NS.call_once(new_init_registered)
+    }
+}
 
 // Helper Functions
 

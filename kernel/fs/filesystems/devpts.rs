@@ -394,7 +394,7 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
     let mut opts = PtsOpts::default();
     parse_opts(data, &mut opts)?;
     // Linux devpts_init_fs_context
-    opts.reserve = Arc::ptr_eq(&crate::ns::current_mnt_ns(), &crate::ns::INIT_MNT_NS);
+    opts.reserve = Arc::ptr_eq(&crate::ns::current_mnt_ns(), crate::ns::init_mnt_ns());
 
     let now = crate::fs::inode::current_time();
     let root_inode = Inode::alloc(

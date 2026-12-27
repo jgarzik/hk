@@ -266,7 +266,7 @@ impl GlobalTaskTable {
     fn lookup(&self, tid: Tid) -> Option<&Task> {
         let nr = u32::try_from(tid).ok()?;
         let g = crate::sync::rcu::read_lock();
-        crate::task::pid::find_pid_ns(&crate::ns::INIT_PID_NS, nr, &g)?.task_locked(self)
+        crate::task::pid::find_pid_ns(crate::ns::init_pid_ns(), nr, &g)?.task_locked(self)
     }
 
     /// The task `pid` names (Linux pid_task under tasklist_lock)
@@ -888,7 +888,7 @@ pub static TASKLIST: SpinRwLock<GlobalTaskTable> = SpinRwLock::new(GlobalTaskTab
 
 /// A reference to task `tid` (a root number), found under RCU
 pub fn find_task(tid: Tid) -> Option<TaskRef> {
-    find_task_by_pid_ns(tid, &crate::ns::INIT_PID_NS)
+    find_task_by_pid_ns(tid, crate::ns::init_pid_ns())
 }
 
 /// The task `ns` numbers `nr`, no reference taken (Linux

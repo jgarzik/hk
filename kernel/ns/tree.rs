@@ -441,7 +441,7 @@ impl Iterator for Walk {
 mod tests {
     use super::*;
     use crate::ns::inum::Inum;
-    use crate::ns::{INIT_USER_NS, INIT_UTS_NS, NsActive, UidGidMap};
+    use crate::ns::{NsActive, UidGidMap, init_user_ns, init_uts_ns};
     use alloc::vec::Vec;
 
     /// A user namespace below the initial one, listed
@@ -451,7 +451,7 @@ mod tests {
             uid_map: UidGidMap::default(),
             gid_map: UidGidMap::default(),
             level: 1,
-            parent: Some(INIT_USER_NS.clone()),
+            parent: Some(init_user_ns().clone()),
             owner: 0,
             ns: NsCommon::new(Inum::alloc().unwrap()),
         })
@@ -462,7 +462,7 @@ mod tests {
 
     /// A UTS namespace owned by `owner`, listed and not yet active
     fn new_uts_ns(owner: &Arc<UserNamespace>) -> Arc<UtsNamespace> {
-        INIT_UTS_NS.clone_ns(owner).unwrap()
+        init_uts_ns().clone_ns(owner).unwrap()
     }
 
     /// A UTS namespace owned by `owner`, listed, held active
@@ -480,16 +480,16 @@ mod tests {
 
     #[test]
     fn initial_namespaces_listed() {
-        let u = lookup(Tree::All, INIT_USER_NS.ns.ns_id).unwrap();
-        assert!(matches!(u, NsRef::User(ref n) if Arc::ptr_eq(n, &INIT_USER_NS)));
-        let t = lookup(Tree::Type(CLONE_NEWUTS), INIT_UTS_NS.ns.ns_id).unwrap();
-        assert!(same(&t, &NsRef::Uts(INIT_UTS_NS.clone())));
+        let u = lookup(Tree::All, init_user_ns().ns.ns_id).unwrap();
+        assert!(matches!(u, NsRef::User(ref n) if Arc::ptr_eq(n, init_user_ns())));
+        let t = lookup(Tree::Type(CLONE_NEWUTS), init_uts_ns().ns.ns_id).unwrap();
+        assert!(same(&t, &NsRef::Uts(init_uts_ns().clone())));
         // The wrong type's tree does not have it
-        assert!(lookup(Tree::Type(CLONE_NEWPID), INIT_UTS_NS.ns.ns_id).is_none());
+        assert!(lookup(Tree::Type(CLONE_NEWPID), init_uts_ns().ns.ns_id).is_none());
         // Owned by the initial user namespace, which itself has no owner
-        let owned = Tree::owned_by(&INIT_USER_NS);
-        assert!(lookup(owned, INIT_UTS_NS.ns.ns_id).is_some());
-        assert!(lookup(owned, INIT_USER_NS.ns.ns_id).is_none());
+        let owned = Tree::owned_by(init_user_ns());
+        assert!(lookup(owned, init_uts_ns().ns.ns_id).is_some());
+        assert!(lookup(owned, init_user_ns().ns.ns_id).is_none());
     }
 
     #[test]
@@ -581,8 +581,8 @@ mod tests {
         assert!(lookup(Tree::All, id).is_none());
         assert!(lookup_at(Tree::owned_by(&u), 0).is_none());
         // The initial ones are always active, never counted
-        let init_g = NsActive::new_initial(INIT_UTS_NS.clone());
+        let init_g = NsActive::new_initial(init_uts_ns().clone());
         drop(init_g);
-        assert!(lookup(Tree::All, INIT_UTS_NS.ns.ns_id).is_some());
+        assert!(lookup(Tree::All, init_uts_ns().ns.ns_id).is_some());
     }
 }

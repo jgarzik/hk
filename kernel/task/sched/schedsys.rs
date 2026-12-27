@@ -62,7 +62,7 @@ fn for_each_prio_task(which: i32, who: i32, mut f: impl FnMut(&Task)) -> KernelR
         }
         PRIO_PGRP if who >= 0 => {
             let pgid = from_vnr_or(id, current_pgid());
-            if let Some(pg) = pgid.and_then(|n| find_pgrp(&crate::ns::INIT_PID_NS, n)) {
+            if let Some(pg) = pgid.and_then(|n| find_pgrp(crate::ns::init_pid_ns(), n)) {
                 let table = crate::task::tasklist::TASKLIST.read();
                 for t in table.pgrp_threads(&pg) {
                     f(t.task);

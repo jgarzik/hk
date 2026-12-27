@@ -854,7 +854,7 @@ mod tests {
         }
 
         crate::net::netns::net_ns_init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let sk = NlSock::test_subscribe(net, NETLINK_ROUTE, 0);
         let mut cursor = ChainCursor::new(SliceCursor(&[10, 20, 30]), SliceCursor(&[1, 2]));
         let mut ctx = DumpCtx::new(NLM_F_MULTI, 7, 1);

@@ -101,7 +101,7 @@ pub fn attach(
 /// (`mnt_already_visible`), whose locked flags the new mount then takes
 pub fn mount_too_revealing(sb: &SuperBlock, mnt_flags: &mut u32) -> bool {
     let ns = crate::ns::current_mnt_ns();
-    if Arc::ptr_eq(&ns.user_ns, &crate::ns::INIT_USER_NS) {
+    if Arc::ptr_eq(&ns.user_ns, crate::ns::init_user_ns()) {
         return false;
     }
     if sb.fs_type.fs_flags & crate::fs::superblock::fs_flags::FS_USERNS_MOUNT_RESTRICTED == 0 {

@@ -1477,7 +1477,7 @@ fn begin_new_exec_state(
     }
     crate::keys::keyring::exec_keyrings(&current());
     if let Ok(nr) = u32::try_from(current::current_pid())
-        && let Some(p) = crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, nr)
+        && let Some(p) = crate::task::pid::find_pid(crate::ns::init_pid_ns(), nr)
     {
         p.exec_done();
     }

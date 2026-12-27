@@ -11,7 +11,6 @@ use crate::task::TableCell;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::{Arc, Weak};
-use spin::LazyLock;
 
 /// Maximum PID namespace nesting level (same as Linux)
 pub const MAX_PID_NS_LEVEL: u32 = 32;
@@ -82,7 +81,7 @@ impl PidNamespace {
         let ns = arc_nofail(Self {
             level: 0,
             ns: super::NsCommon::init(super::inum::Inum::fixed(super::inum::PID_INIT)),
-            user_ns: super::INIT_USER_NS.clone(),
+            user_ns: super::init_user_ns().clone(),
             parent: None,
             idr: crate::util::idr::RcuIdr::new(),
             last_pid: core::sync::atomic::AtomicU32::new(0),
@@ -143,4 +142,23 @@ impl PidNamespace {
 /// Initial (root) PID namespace
 ///
 /// All processes belong to this namespace unless they create child namespaces.
-pub static INIT_PID_NS: LazyLock<Arc<PidNamespace>> = LazyLock::new(PidNamespace::new_init);
+static INIT_PID_NS: spin::Once<Arc<PidNamespace>> = spin::Once::new();
+
+/// Initialize the initial PID namespace at boot.
+pub fn init() {
+    INIT_PID_NS.call_once(PidNamespace::new_init);
+}
+
+/// Borrow the initial (root) PID namespace (Linux `&init_pid_ns`).
+pub fn init_pid_ns() -> &'static Arc<PidNamespace> {
+    #[cfg(not(test))]
+    {
+        INIT_PID_NS
+            .get()
+            .expect("ns: init_pid_ns accessed before ns::init_early")
+    }
+    #[cfg(test)]
+    {
+        INIT_PID_NS.call_once(PidNamespace::new_init)
+    }
+}
