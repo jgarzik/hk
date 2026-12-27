@@ -287,12 +287,6 @@ impl NetNamespace {
         let nodes = tree::Nodes::new()?;
         let common = NsCommon::new(inum::Inum::alloc()?);
         let ns = Self::fresh_arc(common, user_ns.clone())?;
-        // Linux tcp_sk_init: init_net's default congestion control
-        let ca = crate::net::INIT_NET_NS
-            .sysctl
-            .tcp_ca
-            .load(Ordering::Relaxed);
-        ns.sysctl.tcp_ca.store(ca, Ordering::Relaxed);
         // Linux devinet_init_net (devconf_inherit_init_net 0): init_net's
         // "all" and "default"
         ns.devconf_all
@@ -303,17 +297,9 @@ impl NetNamespace {
             .copy_from(&crate::net::INIT_NET_NS.devconf6_all);
         ns.devconf6_dflt
             .copy_from(&crate::net::INIT_NET_NS.devconf6_dflt);
-        // ... and its tcp_rmem / tcp_wmem
-        let init = &crate::net::INIT_NET_NS.sysctl;
-        for (d, s) in [
-            (&ns.sysctl.tcp_rmem, &init.tcp_rmem),
-            (&ns.sysctl.tcp_wmem, &init.tcp_wmem),
-        ] {
-            for (d, s) in d.iter().zip(s) {
-                d.store(s.load(Ordering::Relaxed), Ordering::Relaxed);
-            }
-        }
-        ns.sysctl.inherit(&crate::net::init_net_ns().sysctl);
+        // Linux tcp_sk_init: init_net's default congestion control and
+        // tcp_rmem / tcp_wmem
+        ns.sysctl.inherit(&crate::net::INIT_NET_NS.sysctl);
         Ok(Self::attach(ns, lo, nodes))
     }
 
@@ -479,13 +465,18 @@ impl NetNamespace {
         self.loopback.read().clone()
     }
 
-    /// The next ifindex to try (Linux dev_new_index's net->ifindex); under
-    /// RTNL, or before the namespace is published
-    fn next_ifindex_raw(&self) -> u32 {
-        let raw = self.next_ifindex.load(Ordering::Relaxed);
-        self.next_ifindex
-            .store(raw.wrapping_add(1), Ordering::Relaxed);
-        raw
+    /// Allocate the next unused ifindex in `1..=i32::MAX` (Linux
+    /// `dev_new_index`); under RTNL, or before the namespace is published.
+    fn alloc_next_ifindex(&self) -> u32 {
+        loop {
+            let raw = self.next_ifindex.load(Ordering::Relaxed);
+            self.next_ifindex
+                .store(raw.wrapping_add(1), Ordering::Relaxed);
+            let idx = raw & (i32::MAX as u32);
+            if idx > 0 && self.dev_get_by_index(idx).is_none() {
+                return idx;
+            }
+        }
     }
 
     /// Register `dev` in this namespace (Linux register_netdevice): give
@@ -506,13 +497,7 @@ impl NetNamespace {
             }
             want_idx
         } else {
-            loop {
-                let raw = self.next_ifindex_raw();
-                let candidate = raw & (i32::MAX as u32);
-                if candidate > 0 && self.dev_get_by_index(candidate).is_none() {
-                    break candidate;
-                }
-            }
+            self.alloc_next_ifindex()
         };
         dev.set_net(self, idx);
         dev.set_registered(&dev);
@@ -563,13 +548,7 @@ impl NetNamespace {
         if prefer > 0 && prefer <= i32::MAX as u32 && self.dev_get_by_index(prefer).is_none() {
             return prefer;
         }
-        loop {
-            let raw = self.next_ifindex_raw();
-            let idx = raw & (i32::MAX as u32);
-            if idx > 0 && self.dev_get_by_index(idx).is_none() {
-                return idx;
-            }
-        }
+        self.alloc_next_ifindex()
     }
 
     fn list_device_inner(&self, dev: Arc<NetDevice>) {

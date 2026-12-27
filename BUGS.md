@@ -1607,12 +1607,6 @@ layout (file splits and moves), C6 redesign.
   check. Add `Sock::set_filter`; move `sock_setsockopt`,
   `sock_getsockopt` and the SO_* constants from `net/socket.rs` to
   `net/sock.rs` (Linux net/core/sock.c).
-- **net: netns create and ifindex allocation repeat themselves** (C4).
-  `NetNamespace::create` copies `tcp_rmem`/`tcp_wmem` from init_net
-  inline, then `NetSysctl::inherit` copies them again; the
-  next-free-ifindex search is in both `register_device_inner` and
-  `alloc_ifindex_prefer` (Linux dev_index_reserve). Drop the loop; use
-  the one allocator.
 - **net: netlink builder `attr::Msg` allocates infallibly** (C4).
   `attr::Msg` (`net/netlink/attr.rs`) grows a `Vec` with no failure path
   beside `NlBuf` with `nlmsg_new` (preallocated, EMSGSIZE). Its users:

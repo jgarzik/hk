@@ -254,6 +254,8 @@ impl NetSysctl {
     /// What a new namespace takes over from the initial one, `init`
     /// (Linux tcp_sk_init)
     pub fn inherit(&self, init: &Self) {
+        self.tcp_ca
+            .store(init.tcp_ca.load(Ordering::Relaxed), Ordering::Relaxed);
         for (new, old) in [
             (&self.tcp_rmem, &init.tcp_rmem),
             (&self.tcp_wmem, &init.tcp_wmem),
