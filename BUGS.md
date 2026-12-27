@@ -1784,11 +1784,6 @@ layout (file splits and moves), C6 redesign.
   (`arch/aarch64/dtb.rs`) are written during single-threaded boot and
   read-only after; `TODO.md` lists the set. Introduce one write-once
   cell (`spin::Once` or a small `BootOnce<T>`) and convert the list.
-- **base: device model carries static and dynamic twins of each
-  callback** (C4). `DeviceInfo` and `Device` (`base/core.rs`) hold
-  `devnode`/`devnode_dyn`, `devtype`/`devtype_owned` and
-  `attrs`/`attrs_dyn`; the static `devnode` is only ever `None`. Keep
-  one field each; delete `devnode_fn`.
 - **boot: boot parameters are handled several ways** (C4).
   `parse_cmdline` (`cmdline.rs`) is an if-chain of setters;
   `KERNEL_PARAMS` is a second list filtering what init receives;

@@ -373,7 +373,7 @@ pub fn rtc_device_register(
         class: Some(rtc_class().clone()),
         devt: Some(devt),
         data: Some(data),
-        attrs: Some(rtc_attrs),
+        attrs: Some(&rtc_attrs),
         ..Default::default()
     }) {
         Ok(d) => d,

@@ -227,9 +227,17 @@ fn bdev_device_add(b: &Arc<BlockDevice>, parent: Option<&Arc<Device>>) {
         parent,
         class: Some(block_class().clone()),
         devt: Some(b.dev),
-        devtype: Some(if disk { "disk" } else { "partition" }),
+        devtype: Some(alloc::borrow::Cow::Borrowed(if disk {
+            "disk"
+        } else {
+            "partition"
+        })),
         data: Some(b.clone()),
-        attrs: Some(if disk { disk_attrs } else { part_attrs }),
+        attrs: Some(if disk {
+            &disk_attrs as &crate::base::core::AttrsFn<'_>
+        } else {
+            &part_attrs
+        }),
         ..DeviceInfo::named(&b.name)
     });
     match r {

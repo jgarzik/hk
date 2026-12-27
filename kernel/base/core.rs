@@ -18,6 +18,7 @@
 //! intrusive spin-leaf list: nothing allocates under either. sysfs
 //! changes take kernfs's locks (doc/LOCKING.md 3.3).
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -101,11 +102,13 @@ struct Added {
 /// Bus-specific data of a device (Linux: the structure embedding it)
 pub type DevData = Arc<dyn Any + Send + Sync>;
 
-/// Dynamic devnode callback for loadable `.ko` drivers.
-pub type DevnodeDynFn = Box<dyn Fn(&Arc<Device>) -> Option<DevNode> + Send + Sync>;
+/// Optional devtmpfs node naming/mode callback (Linux `device_type.devnode`;
+/// overrides `class.devnode` when set, e.g. `usb_device` -> `bus/usb/BBB/DDD`).
+pub type DevnodeFn = Box<dyn Fn(&Arc<Device>) -> Option<DevNode> + Send + Sync>;
 
-/// Dynamic attribute creation callback for loadable `.ko` drivers.
-pub type AttrsDynFn = Box<dyn FnOnce(&Arc<Device>) -> Result<(), KernelError>>;
+/// Creates a device's attribute files before it is announced (Linux
+/// `dev->groups` and the bus's `dev_groups`).
+pub type AttrsFn<'a> = dyn Fn(&Arc<Device>) -> Result<(), KernelError> + 'a;
 
 /// What `device_create` registers
 #[derive(Default)]
@@ -115,21 +118,14 @@ pub struct DeviceInfo<'a> {
     pub bus: Option<Arc<BusType>>,
     pub class: Option<Arc<Class>>,
     pub devt: Option<DevId>,
-    /// Optional devtmpfs node naming/mode callback (Linux `device_type.devnode`;
-    /// overrides `class.devnode` when set, e.g. `usb_device` -> `bus/usb/BBB/DDD`)
-    pub devnode: Option<fn(&Device) -> Option<DevNode>>,
-    /// Dynamic devnode callback (for loadable `.ko` drivers)
-    pub devnode_dyn: Option<DevnodeDynFn>,
-    /// DEVTYPE (Linux device_type.name)
-    pub devtype: Option<&'static str>,
-    /// Owned DEVTYPE (for loadable `.ko` drivers, freed on `Device` drop)
-    pub devtype_owned: Option<String>,
+    /// Optional devtmpfs node naming/mode callback (Linux `device_type.devnode`)
+    pub devnode: Option<DevnodeFn>,
+    /// DEVTYPE (Linux `device_type.name`)
+    pub devtype: Option<Cow<'static, str>>,
     pub data: Option<DevData>,
     /// Adds the device's attributes before it is announced (Linux
-    /// dev->groups and the bus's dev_groups)
-    pub attrs: Option<AttrsFn>,
-    /// Dynamic attribute creation callback (for loadable `.ko` drivers)
-    pub attrs_dyn: Option<AttrsDynFn>,
+    /// `dev->groups` and the bus's `dev_groups`)
+    pub attrs: Option<&'a AttrsFn<'a>>,
     /// Network namespace tag of its directory and class link (0: none;
     /// Linux kobject namespace of net devices)
     pub ns: u64,
@@ -138,9 +134,6 @@ pub struct DeviceInfo<'a> {
     /// /sys/devices/system)
     pub dir: Option<Arc<KNode>>,
 }
-
-/// Creates a device's attribute files
-pub type AttrsFn = fn(&Arc<Device>) -> Result<(), KernelError>;
 
 impl DeviceInfo<'_> {
     /// A device `name` with nothing else set
@@ -166,12 +159,9 @@ pub struct Device {
     /// does not alias into a single class.
     depth: u8,
     pub devt: Option<DevId>,
-    devnode_fn: Option<fn(&Device) -> Option<DevNode>>,
-    devnode_dyn: Option<DevnodeDynFn>,
-    pub devtype: Option<&'static str>,
-    devtype_owned: Option<String>,
+    devnode: Option<DevnodeFn>,
+    devtype: Option<Cow<'static, str>>,
     data: Option<DevData>,
-    attrs: Option<AttrsFn>,
     /// Network namespace tag (0: none); updated on `rename_ns`
     ns: AtomicU64,
     /// Explicit directory to go in (no parent device)
@@ -183,7 +173,7 @@ pub struct Device {
     /// What `add` registered so far, for `del` and failure unwinding
     added: Spinlock<Added>,
     /// The bound driver's state (Linux drvdata). Declared before `driver`,
-    /// `bus`, `class`, and `parent` (and `devnode_dyn` / `data` above) so
+    /// `bus`, `class`, and `parent` (and `devnode` / `data` above) so
     /// `.ko` destructors run while owning `Arc<Module>` references remain
     /// alive.
     bound: Spinlock<Option<Arc<dyn Bound>>>,
@@ -294,12 +284,7 @@ impl Device {
 
     /// devtmpfs name and mode (Linux device_get_devnode)
     pub fn devnode(self: &Arc<Self>) -> DevNode {
-        if let Some(f) = self.devnode_fn
-            && let Some(n) = f(self)
-        {
-            return n;
-        }
-        if let Some(ref f) = self.devnode_dyn
+        if let Some(ref f) = self.devnode
             && let Some(n) = f(self)
         {
             return n;
@@ -317,7 +302,7 @@ impl Device {
 
     /// DEVTYPE string (static or owned).
     pub fn devtype_str(&self) -> Option<&str> {
-        self.devtype.or(self.devtype_owned.as_deref())
+        self.devtype.as_deref()
     }
 
     /// SUBSYSTEM of its uevents: the bus, else the class (Linux
@@ -427,7 +412,7 @@ impl Device {
 
     /// Linux device_add: each step it completes is recorded, so a
     /// failure undoes exactly those (Linux's error unwinding)
-    fn add(self: &Arc<Self>, attrs_dyn: Option<AttrsDynFn>) -> Result<(), KernelError> {
+    fn add(self: &Arc<Self>, attrs: Option<&AttrsFn<'_>>) -> Result<(), KernelError> {
         let name = self.name();
         let ns = self.ns();
         let dir = {
@@ -465,10 +450,7 @@ impl Device {
             crate::fs::filesystems::ramfs::devtmpfs::device_add(&n.name, dt, self.is_blk(), mode);
             self.added.lock().devnode = true;
         }
-        if let Some(f) = self.attrs {
-            f(self)?;
-        }
-        if let Some(f) = attrs_dyn {
+        if let Some(f) = attrs {
             f(self)?;
         }
         if let Some(ref b) = self.bus {
@@ -563,15 +545,17 @@ impl Device {
 /// drivers and create child devices recursively, e.g. USB root hub ->
 /// interface -> ports).
 #[inline(never)]
-fn alloc_device(info: DeviceInfo<'_>) -> Result<(Arc<Device>, Option<AttrsDynFn>), KernelError> {
-    let attrs_dyn = info.attrs_dyn;
+fn alloc_device<'a>(
+    info: DeviceInfo<'a>,
+) -> Result<(Arc<Device>, Option<&'a AttrsFn<'a>>), KernelError> {
+    let attrs = info.attrs;
     let depth = info.parent.map_or(0, |p| p.depth.saturating_add(1));
     // The device lock's class: one per (depth, bus, class, type), the
     // names separated by bytes no name holds
     let lock_key = {
         let bus = info.bus.as_ref().map_or("", |b| &b.name);
         let class = info.class.as_ref().map_or("", |c| &c.name);
-        let dt = info.devtype.or(info.devtype_owned.as_deref()).unwrap_or("");
+        let dt = info.devtype.as_deref().unwrap_or("");
         let mut h = FNV1A_64_INIT ^ u64::from(depth);
         for part in [bus.as_bytes(), &[0xff], class.as_bytes(), &[0xfe]] {
             h = fnv1a_64(h, part);
@@ -585,12 +569,9 @@ fn alloc_device(info: DeviceInfo<'_>) -> Result<(Arc<Device>, Option<AttrsDynFn>
         bus: info.bus,
         class: info.class,
         devt: info.devt,
-        devnode_fn: info.devnode,
-        devnode_dyn: info.devnode_dyn,
+        devnode: info.devnode,
         devtype: info.devtype,
-        devtype_owned: info.devtype_owned,
         data: info.data,
-        attrs: info.attrs,
         ns: AtomicU64::new(info.ns),
         dir: info.dir,
         kobj: Once::new(),
@@ -604,13 +585,13 @@ fn alloc_device(info: DeviceInfo<'_>) -> Result<(Arc<Device>, Option<AttrsDynFn>
         knode_bus: crate::util::klist::KlistNode::new(),
         kset_link: crate::util::list::Link::new(),
     })?;
-    Ok((d, attrs_dyn))
+    Ok((d, attrs))
 }
 
 /// Create and register a device (Linux device_create)
 pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
-    let (d, attrs_dyn) = alloc_device(info)?;
-    if let Err(e) = d.add(attrs_dyn) {
+    let (d, attrs) = alloc_device(info)?;
+    if let Err(e) = d.add(attrs) {
         d.undo();
         return Err(e);
     }

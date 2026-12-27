@@ -451,7 +451,7 @@ pub fn pci_device_add(pci: PciDevice) -> Result<Arc<Device>, KernelError> {
         parent: Some(root),
         bus: Some(pci_bus().clone()),
         data: Some(data),
-        attrs: Some(pci_attrs),
+        attrs: Some(&pci_attrs),
         ..DeviceInfo::named(&name)
     })
 }

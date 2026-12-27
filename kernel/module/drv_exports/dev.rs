@@ -612,12 +612,12 @@ pub unsafe extern "C" fn hk_device_create(
             return core::ptr::null_mut();
         }
     };
-    let devtype_owned = if a.devtype.is_null() || a.devtype_len == 0 {
+    let devtype = if a.devtype.is_null() || a.devtype_len == 0 {
         None
     } else {
         // SAFETY: caller contract.
         match unsafe { str_from_raw(a.devtype, a.devtype_len) } {
-            Ok(s) => Some(String::from(s)),
+            Ok(s) => Some(alloc::borrow::Cow::Owned(String::from(s))),
             Err(e) => {
                 // SAFETY: `err_out` is null or writable (the caller's contract)
                 unsafe { set_err(err_out, e) };
@@ -642,14 +642,14 @@ pub unsafe extern "C" fn hk_device_create(
             }
         }
     };
-    let devnode_dyn = if let Some(f) = a.devnode {
+    let devnode = if let Some(f) = a.devnode {
         devnode_guard.disarm();
         let ctx_owned = DropCtx {
             ptr: a.devnode_ctx,
             drop_fn: a.drop_devnode_ctx,
         };
         match try_box(move |dev: &Arc<Device>| call_devnode(f, ctx_owned.as_ptr(), dev)) {
-            Ok(b) => Some(b as Box<dyn Fn(&Arc<Device>) -> Option<DevNode> + Send + Sync>),
+            Ok(b) => Some(b as crate::base::core::DevnodeFn),
             Err(e) => {
                 // SAFETY: `err_out` is null or writable (the caller's contract)
                 unsafe { set_err(err_out, e) };
@@ -659,26 +659,22 @@ pub unsafe extern "C" fn hk_device_create(
     } else {
         None
     };
-    let attrs_dyn = if let Some(f) = a.attrs {
-        let ctx_ptr = a.attrs_ctx;
-        match try_box(move |dev: &Arc<Device>| {
-            // SAFETY: module attrs callback contract.
-            let rc = unsafe { f(ctx_ptr, Arc::as_ptr(dev).cast::<HkDevice>()) };
-            if rc == 0 {
-                Ok(())
-            } else {
-                Err(errno_to_err(rc))
-            }
-        }) {
-            Ok(b) => Some(b as Box<dyn FnOnce(&Arc<Device>) -> Result<(), KernelError>>),
-            Err(e) => {
-                // SAFETY: `err_out` is null or writable (the caller's contract)
-                unsafe { set_err(err_out, e) };
-                return core::ptr::null_mut();
-            }
+    let attrs_cb;
+    let attrs = match a.attrs {
+        Some(f) => {
+            let ctx_ptr = a.attrs_ctx;
+            attrs_cb = move |dev: &Arc<Device>| {
+                // SAFETY: module attrs callback contract.
+                let rc = unsafe { f(ctx_ptr, Arc::as_ptr(dev).cast::<HkDevice>()) };
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(errno_to_err(rc))
+                }
+            };
+            Some(&attrs_cb as &crate::base::core::AttrsFn<'_>)
         }
-    } else {
-        None
+        None => None,
     };
 
     let parent_guard = if a.parent.is_null() {
@@ -716,13 +712,10 @@ pub unsafe extern "C" fn hk_device_create(
         bus,
         class,
         devt,
-        devnode: None,
-        devnode_dyn,
-        devtype: None,
-        devtype_owned,
+        devnode,
+        devtype,
         data,
-        attrs: None,
-        attrs_dyn,
+        attrs,
         ns: 0,
         dir: None,
     };

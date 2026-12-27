@@ -991,17 +991,15 @@ pub fn input_register_device(dev: Arc<InputDev>) -> Result<(), KernelError> {
     dev.dev_index.store(idx, Ordering::Release);
 
     let sysname = format!("input{}", idx);
-    let dev_for_attrs = Arc::clone(&dev);
-    let attrs: crate::base::core::AttrsDynFn =
-        try_box(move |d: &Arc<Device>| populate_input_sysfs_attrs(&dev_for_attrs, d))?;
     let sysfs_ref: crate::base::core::DevData = try_arc(InputSysfsRef(Arc::downgrade(&dev)))?;
     reg.devices
         .try_reserve(1)
         .map_err(|_| KernelError::OutOfMemory)?;
+    let attrs = |d: &Arc<Device>| populate_input_sysfs_attrs(&dev, d);
     let sdev = device_create(DeviceInfo {
         class: Some(input_class().clone()),
         data: Some(sysfs_ref),
-        attrs_dyn: Some(attrs),
+        attrs: Some(&attrs),
         ..DeviceInfo::named(&sysname)
     })?;
     *dev.sysfs_dev.lock() = Some(sdev);

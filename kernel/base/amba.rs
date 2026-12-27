@@ -191,7 +191,7 @@ pub fn amba_device_register(
         name,
         bus: Some(amba_bus().clone()),
         data: Some(data),
-        attrs: Some(amba_attrs),
+        attrs: Some(&amba_attrs),
         ..Default::default()
     })
 }

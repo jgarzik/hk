@@ -257,7 +257,7 @@ pub fn netdev_register_kobject(n: &Arc<NetDevice>) {
             parent,
             class: Some(net_class().clone()),
             data: Some(data),
-            attrs: Some(net_attrs),
+            attrs: Some(&net_attrs),
             ns: net.id,
             ..DeviceInfo::named(&n.name())
         })
