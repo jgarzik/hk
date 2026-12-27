@@ -1544,13 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **task: `task/exec.rs` merges exec core, ELF loader and credential
-  code** (C5). It holds Linux fs/exec.c logic, the binfmt_elf loader
-  (`check_segments`, `load_elf_segments`, `apply_relocations`) and exec
-  credentials (`exec_creds`, `mnt_may_suid`; Linux commoncap.c), with
-  functions after the tests module. Move the loader into
-  `task/binfmt_elf.rs`, beside the ELF parser; credentials to `cred.rs`
-  or `cap.rs`.
 - **signal: `signal/mod.rs` mixes types with fork, exec and sigaction
   code** (C5). After the signal types come the fork paths
   (`fork_signal`, `install_fork_signal`), `exec_signals` and

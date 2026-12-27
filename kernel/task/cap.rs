@@ -2,12 +2,16 @@
 //!
 //! Defines the [`Cap`] newtype, [`KernelCap`] 64-bit capability bitmask,
 //! all 41 Linux `CAP_*` constants (`CAP_CHOWN`..`CAP_CHECKPOINT_RESTORE`),
-//! [`securebits`], [`capable`], and set-uid/fsuid capability transition
-//! fixups (`cap_fix_setuid`, `cap_fix_setfsuid`).
+//! [`securebits`], [`capable`], set-uid/fsuid capability transition
+//! fixups (`cap_fix_setuid`, `cap_fix_setfsuid`), and exec credential
+//! computation (`exec_creds`, Linux `security/commoncap.c`).
 
-use super::cred::Cred;
+use super::cred::{Cred, Gid, Uid, prepare_creds};
 use super::current::{current, with_current_cred};
 use super::pf;
+use crate::fs::File;
+use crate::util::error::{KernelError, KernelResult};
+use alloc::sync::Arc;
 
 /// A single Linux capability number (`0..=40`).
 ///
@@ -287,4 +291,193 @@ pub fn capable(cap: Cap) -> bool {
         current().set_flag(pf::SUPERPRIV);
     }
     ok
+}
+
+/// Personality flags cleared on set-id or capability-gaining exec
+/// (Linux `PER_CLEAR_ON_SETID`: `READ_IMPLIES_EXEC | ADDR_NO_RANDOMIZE |
+/// ADDR_COMPAT_LAYOUT | MMAP_PAGE_ZERO`)
+const PER_CLEAR_ON_SETID: u32 = 0x0040_0000 | 0x0004_0000 | 0x0020_0000 | 0x0010_0000;
+
+/// Creds staged for the new image: the creds its auxv and identity
+/// report, the allocation to publish in `exec_replace_image` (None when
+/// they are identical to the caller's), whether the exec is secure
+/// (`bprm->secureexec`, AT_SECURE), whether effective/fs ids or
+/// permitted caps changed (`commit_creds` dumpability / pdeath_signal
+/// trigger), and personality bits to clear (`bprm->per_clear`)
+pub(super) struct ExecCreds {
+    pub(super) cred: Arc<Cred>,
+    pub(super) changed: bool,
+    pub(super) secure: bool,
+    pub(super) creds_raised: bool,
+    pub(super) per_clear: u32,
+}
+
+/// Mount allows set-id / file-capability elevation (Linux `mnt_may_suid`):
+/// fail-closed without a mount, refuses `MNT_NOSUID` and foreign or
+/// detached mounts outside the caller's mount namespace (`check_mnt`).
+fn mnt_may_suid(file: &File) -> bool {
+    file.mnt().is_some_and(|m| {
+        m.flags() & crate::fs::mount::MNT_NOSUID == 0 && crate::fs::mount::check_mnt(m)
+    })
+}
+
+/// Read set-id attributes and `security.capability` atomically from
+/// `file` under one shared `i_rwsem` hold (Linux `bprm_fill_uid` +
+/// `get_file_caps`), so a racing `chown`/`chmod`/`setxattr` can never
+/// pair old set-id bits with cleared file caps or a new owner.
+fn read_exec_privs(
+    file: &File,
+    no_new_privs: bool,
+    ns: &crate::ns::UserNamespace,
+    new: &mut Cred,
+    per_clear: &mut u32,
+) -> KernelResult<Option<crate::fs::dac::VfsFileCaps>> {
+    const S_ISUID: u16 = 0o4000;
+    const S_ISGID: u16 = 0o2000;
+    const S_IXGRP: u16 = 0o010;
+
+    if !mnt_may_suid(file) {
+        return Ok(None);
+    }
+    let Some(inode) = file.get_inode() else {
+        return Ok(None);
+    };
+    let (mode, uid, gid, may_exec, fcaps) = {
+        let _lock = inode.lock_shared();
+        let mode = inode.mode();
+        let fcaps = crate::fs::dac::read_vfs_cap(&inode, ns)?;
+        if !no_new_privs && mode.perm() & (S_ISUID | S_ISGID) != 0 {
+            (
+                mode,
+                inode.uid(),
+                inode.gid(),
+                crate::fs::dac::permission(&inode, crate::fs::MAY_EXEC).is_ok(),
+                fcaps,
+            )
+        } else {
+            (mode, 0, 0, false, fcaps)
+        }
+    };
+    if may_exec && ns.from_kuid(uid).is_some() && ns.from_kgid(gid).is_some() {
+        let perm = mode.perm();
+        if perm & S_ISUID != 0 {
+            *per_clear |= PER_CLEAR_ON_SETID;
+            new.euid = Uid::new(uid);
+        }
+        // A setgid bit without group execute is mandatory locking, not a
+        // privilege raise (Linux `bprm_fill_uid`)
+        if perm & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP {
+            *per_clear |= PER_CLEAR_ON_SETID;
+            new.egid = Gid::new(gid);
+        }
+    }
+    Ok(fcaps)
+}
+
+/// The new image's creds from the executable file (Linux
+/// `bprm_creds_from_file`: `bprm_fill_uid` for set-id bits, then
+/// `cap_bprm_creds_from_file` with file capabilities unconditionally on
+/// every exec). Always resets saved/fs ids to the effective ones and
+/// recomputes capability sets, even for a plain binary; downgrades any
+/// privilege gain under `no_new_privs`, `LSM_UNSAFE_SHARE` (`CLONE_FS`),
+/// or an incapable ptracer (`ptracer_cred`).
+pub(super) fn exec_creds(file: &File, unsafe_share: bool) -> KernelResult<ExecCreds> {
+    let me = current();
+    let no_new_privs = me.no_new_privs();
+    let ns = crate::ns::current_user_ns();
+
+    let mut new = prepare_creds()?;
+    let mut per_clear = 0u32;
+    let fcaps = read_exec_privs(file, no_new_privs, &ns, &mut new, &mut per_clear)?;
+
+    // Linux `cap_bprm_creds_from_file` (runs unconditionally on every exec)
+    let (secure, creds_raised, changed) = with_current_cred(|old| -> KernelResult<_> {
+        new.cap_permitted = CAP_EMPTY_SET;
+        let mut effective = false;
+        let mut has_fcap = false;
+        if let Some(fc) = fcaps {
+            // Linux `bprm_caps_from_vfs_caps`:
+            // pP' = (X & fP) | (pI & fI); EPERM if forced fP bits are missing
+            // with the legacy effective bit set
+            effective = fc.effective;
+            has_fcap = true;
+            new.cap_permitted = old
+                .cap_bset
+                .intersect(&fc.permitted)
+                .union(&old.cap_inheritable.intersect(&fc.inheritable));
+            if (fc.permitted.0 & !new.cap_permitted.0) != 0 && effective {
+                return Err(KernelError::NotPermitted);
+            }
+        }
+
+        let root_uid = ns.to_kuid(0).map(Uid::new);
+        // Linux `handle_privileged_root`: skipped when `SECBIT_NOROOT` is
+        // set, or when a setuid-root binary run by non-root also carries
+        // file capabilities (`has_fcap && __is_suid(root_uid, new)`)
+        let suid_root_with_fcap =
+            has_fcap && root_uid.is_some_and(|root| new.uid != root && new.euid == root);
+        if old.securebits & securebits::SECBIT_NOROOT == 0 && !suid_root_with_fcap {
+            if root_uid.is_some_and(|root| new.euid == root || new.uid == root) {
+                new.cap_permitted = old.cap_bset.union(&old.cap_inheritable);
+            }
+            if root_uid.is_some_and(|root| new.euid == root) {
+                effective = true;
+            }
+        }
+        let cap_gained = !new.cap_permitted.is_subset(&old.cap_permitted);
+        if cap_gained {
+            per_clear |= PER_CLEAR_ON_SETID;
+        }
+
+        let id_changed = new.euid != old.euid || !old.in_group(new.egid);
+        if (id_changed || cap_gained)
+            && (unsafe_share || no_new_privs || !crate::task::ptrace::ptracer_capable(&me))
+        {
+            // Downgrade: no new ids without CAP_SETUID (or under
+            // no_new_privs), and never more permitted caps than the caller
+            // had (Linux `cap_bprm_creds_from_file`)
+            if !capable(CAP_SETUID) || no_new_privs {
+                new.euid = new.uid;
+                new.egid = new.gid;
+            }
+            new.cap_permitted = new.cap_permitted.intersect(&old.cap_permitted);
+        }
+
+        new.suid = new.euid;
+        new.fsuid = new.euid;
+        new.sgid = new.egid;
+        new.fsgid = new.egid;
+
+        if has_fcap || id_changed {
+            new.cap_ambient = CAP_EMPTY_SET;
+        }
+        new.cap_permitted = new.cap_permitted.union(&new.cap_ambient);
+        new.cap_effective = if effective {
+            new.cap_permitted
+        } else {
+            new.cap_ambient
+        };
+        // Linux `cap_bprm_creds_from_file`: SECURE_KEEP_CAPS is always cleared on exec
+        new.securebits &= !securebits::SECBIT_KEEP_CAPS;
+
+        let secure = id_changed
+            || new.euid != old.uid
+            || new.egid != old.gid
+            || (root_uid.is_some_and(|root| new.uid != root)
+                && (effective || !new.cap_permitted.is_subset(&new.cap_ambient)));
+        let creds_raised = old.euid != new.euid
+            || old.egid != new.egid
+            || old.fsuid != new.fsuid
+            || old.fsgid != new.fsgid
+            || !new.cap_permitted.is_subset(&old.cap_permitted);
+        let changed = *new != *old;
+        Ok((secure, creds_raised, changed))
+    })?;
+    Ok(ExecCreds {
+        cred: new.into_arc(),
+        changed,
+        secure,
+        creds_raised,
+        per_clear,
+    })
 }
