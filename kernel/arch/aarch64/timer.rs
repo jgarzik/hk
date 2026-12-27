@@ -10,17 +10,20 @@
 //! - CNTP_CVAL_EL0: Physical timer compare value (absolute)
 
 use crate::printkln;
+use crate::sync::BootOnce;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 // CNTP_CTL_EL0 bits
 const CNTP_CTL_ENABLE: u64 = 1 << 0;
 
-/// Timer frequency in Hz (cached from CNTFRQ_EL0)
-static TIMER_FREQ: AtomicU64 = AtomicU64::new(0);
+/// Boot-once ARM Generic Timer calibration (cached from `CNTFRQ_EL0`).
+#[derive(Clone, Copy)]
+struct TimerConfig {
+    freq: u64,
+    ticks_per_ms: u64,
+}
 
-/// Timer ticks per millisecond
-static TICKS_PER_MS: AtomicU64 = AtomicU64::new(0);
+static TIMER_CFG: BootOnce<TimerConfig> = BootOnce::new();
 
 /// Read the counter frequency from CNTFRQ_EL0
 #[inline]
@@ -98,11 +101,8 @@ fn write_cval(val: u64) {
 pub fn init() {
     // Read and cache the timer frequency
     let freq = read_frequency();
-    TIMER_FREQ.store(freq, Ordering::Relaxed);
-
-    // Calculate ticks per millisecond
     let ticks_per_ms = freq / 1000;
-    TICKS_PER_MS.store(ticks_per_ms, Ordering::Relaxed);
+    TIMER_CFG.set(TimerConfig { freq, ticks_per_ms });
 
     printkln!("Timer: frequency {} Hz ({} ticks/ms)", freq, ticks_per_ms);
 
@@ -113,7 +113,7 @@ pub fn init() {
 /// Arm this CPU's timer to fire `interval_ms` from now and enable its
 /// interrupt (one shot: `set_next_event` re-arms it)
 pub fn start(interval_ms: u32) {
-    let ticks_per_ms = TICKS_PER_MS.load(Ordering::Relaxed);
+    let ticks_per_ms = TIMER_CFG.expect("Timer not initialized").ticks_per_ms;
     let tval = ticks_per_ms * u64::from(interval_ms);
 
     // Set countdown value
@@ -131,7 +131,7 @@ pub fn start(interval_ms: u32) {
 /// Program this CPU's timer interrupt `delta_ns` from now (the clock
 /// event device, Linux arch_timer_set_next_event; interrupts off)
 pub fn set_next_event(delta_ns: u64) {
-    let freq = TIMER_FREQ.load(Ordering::Relaxed);
+    let freq = TIMER_CFG.get().map_or(0, |c| c.freq);
     let cycles =
         (u128::from(delta_ns) * u128::from(freq) / 1_000_000_000).clamp(1, u128::from(u32::MAX));
     // An absolute compare value: no 32-bit countdown limit

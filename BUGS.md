@@ -1599,12 +1599,6 @@ layout (file splits and moves), C6 redesign.
   `read_user_gsbase`/`write_user_gsbase`, no-ops on arm64. Linux keeps
   both in thread_struct. Move them into each `ThreadStruct`, handled by
   arch `thread_switch`, `dup_thread` and `flush_thread`.
-- **arch: boot-once values are `Relaxed` atomics** (C4).
-  `LAPIC_TICKS_PER_MS` (`arch/x86_64/lapic.rs`), `TIMER_FREQ`,
-  `TICKS_PER_MS` (`arch/aarch64/timer.rs`) and `DTB_PHYS`
-  (`arch/aarch64/dtb.rs`) are written during single-threaded boot and
-  read-only after; `TODO.md` lists the set. Introduce one write-once
-  cell (`spin::Once` or a small `BootOnce<T>`) and convert the list.
 - **boot: boot parameters are handled several ways** (C4).
   `parse_cmdline` (`cmdline.rs`) is an if-chain of setters;
   `KERNEL_PARAMS` is a second list filtering what init receives;

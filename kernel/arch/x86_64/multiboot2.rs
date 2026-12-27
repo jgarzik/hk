@@ -4,8 +4,8 @@
 //! `set_boot` records it once, and everything else reads it as a byte
 //! slice (through the direct map) with bounds-checked accesses.
 
+use crate::sync::BootOnce;
 use crate::util::string::until_nul;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::phys_to_virt;
 
@@ -25,7 +25,7 @@ pub const MEMORY_AVAILABLE: u32 = 1;
 pub const FRAMEBUFFER_TYPE_RGB: u8 = 1;
 
 /// Physical address of the info structure (0: none)
-static INFO_PHYS: AtomicU64 = AtomicU64::new(0);
+static INFO_PHYS: BootOnce<u64> = BootOnce::new();
 
 /// Record the bootloader's info structure
 ///
@@ -35,12 +35,12 @@ static INFO_PHYS: AtomicU64 = AtomicU64::new(0);
 /// reserved for the kernel's life (`boot_ranges`), but for the
 /// initramfs, freed once unpacked (`initrd_range`).
 pub unsafe fn set_boot(pa: u64) {
-    INFO_PHYS.store(pa, Ordering::Relaxed);
+    INFO_PHYS.set(pa);
 }
 
 /// The info structure's physical address (0: none)
 pub fn boot_phys() -> u64 {
-    INFO_PHYS.load(Ordering::Relaxed)
+    INFO_PHYS.get_or(0)
 }
 
 /// The info structure as bytes: `total_size` long, clamped to [8, 1MB]

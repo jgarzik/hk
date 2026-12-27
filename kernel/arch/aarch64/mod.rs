@@ -583,10 +583,6 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
     // Initialize serial FIRST before anything else
     serial::init();
 
-    // SAFETY: the bootloader's DTB pointer (x0), in RAM the boot tables
-    // linear-map
-    unsafe { dtb::set_boot(dtb_ptr) };
-
     // Direct serial output for early boot debugging (bypasses console subsystem)
     serial::write_str(concat!(
         "hk ",
@@ -596,24 +592,25 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
 
     // ELF boot (QEMU -kernel ELF) passes x0=0 and places the DTB at RAM
     // start; Linux Image boot passes the DTB physical address in x0.
-    // Only scan when x0 did not supply a DTB.
-    if dtb_ptr == 0 {
+    // Only scan when x0 did not supply a DTB, then publish once.
+    let dtb_pa = if dtb_ptr != 0 {
+        dtb_ptr
+    } else {
         const DTB_MAGIC_BE: u32 = 0xd00dfeed;
         // SAFETY: the candidates are in the first RAM gigabyte, which the
         // boot tables linear-map
         let magic = |pa: u64| unsafe {
             ::core::ptr::read_volatile(crate::arch::phys_to_virt(pa) as *const u32)
         };
-        let found = [0x4000_0000, 0x4008_0000, 0x4400_0000, 0x4800_0000]
+        [0x4000_0000, 0x4008_0000, 0x4400_0000, 0x4800_0000]
             .into_iter()
             .chain((0x4200_0000u64..0x6000_0000).step_by(0x1000))
-            .find(|&pa| magic(pa).swap_bytes() == DTB_MAGIC_BE);
-        if let Some(pa) = found {
-            // SAFETY: RAM (the first gigabyte, linear-mapped) with the FDT
-            // magic
-            unsafe { dtb::set_boot(pa) };
-        }
-    }
+            .find(|&pa| magic(pa).swap_bytes() == DTB_MAGIC_BE)
+            .unwrap_or(0)
+    };
+    // SAFETY: either the bootloader's DTB pointer (x0), a scanned RAM
+    // address with valid FDT magic, or 0 (none); linear-mapped by boot tables
+    unsafe { dtb::set_boot(dtb_pa) };
 
     // CPU features and the RTC. The final page tables come next
     // (`kmap::init`); exception vectors and the GIC are set up from

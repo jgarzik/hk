@@ -6,16 +6,16 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::cpu::MPIDR_HWID_BITMASK;
 use crate::arch::{HwCpuId, phys_to_virt};
 use crate::dt::{DeviceTree, Node};
 use crate::mm::PAGE_SHIFT;
+use crate::sync::BootOnce;
 use crate::util::cpumask::NR_CPUS;
 
 /// Physical address of the boot DTB (0: none); set once by `set_boot`
-static DTB_PHYS: AtomicU64 = AtomicU64::new(0);
+static DTB_PHYS: BootOnce<u64> = BootOnce::new();
 
 /// Record the boot DTB
 ///
@@ -24,12 +24,12 @@ static DTB_PHYS: AtomicU64 = AtomicU64::new(0);
 /// direct map), at least 8 bytes, holding the bootloader's FDT if its
 /// magic matches; it stays reserved for the kernel's life.
 pub unsafe fn set_boot(pa: u64) {
-    DTB_PHYS.store(pa, Ordering::Relaxed);
+    DTB_PHYS.set(pa);
 }
 
 /// Physical address of the boot DTB (0: none)
 pub fn boot_phys() -> u64 {
-    DTB_PHYS.load(Ordering::Relaxed)
+    DTB_PHYS.get_or(0)
 }
 
 /// What the device tree says of the machine's interrupt controller and

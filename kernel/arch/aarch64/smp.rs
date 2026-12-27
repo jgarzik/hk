@@ -245,9 +245,7 @@ extern "C" fn ap_rust_entry(boot_data_phys: u64) -> ! {
     super::ptrace::debug_init_cpu();
 
     // Privileged Access Never, if the boot CPU found it implemented
-    if super::uaccess::pan_enabled() {
-        super::uaccess::pan_init_cpu();
-    }
+    super::uaccess::pan_init_cpu(false);
 
     // Initialize GIC for this CPU (redistributor + CPU interface)
     gic::init_cpu();

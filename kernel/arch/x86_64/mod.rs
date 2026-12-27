@@ -515,7 +515,7 @@ pub fn early_init() {
     // SMEP: prevents kernel from executing user pages
     // SMAP: prevents kernel from accessing user pages without explicit stac/clac
     uaccess::enable_smep();
-    uaccess::enable_smap();
+    uaccess::enable_smap(true);
 
     // Enable x87/SSE(/AVX) for user tasks; pick XSAVE or FXSAVE
     fpu::init_cpu(true);

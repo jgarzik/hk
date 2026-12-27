@@ -21,7 +21,7 @@
 //! XSAVE/XRSTOR (standard format) are used when the CPU supports them, with
 //! XCR0 = x87 | SSE (| AVX); otherwise FXSAVE/FXRSTOR (x87 + SSE only).
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::sync::BootOnce;
 
 use super::cpu::cpuid;
 
@@ -56,11 +56,23 @@ pub const MXCSR_DEFAULT: u32 = 0x1f80;
 /// Initial x87 control word
 const FCW_DEFAULT: u16 = 0x037f;
 
-static USE_XSAVE: AtomicBool = AtomicBool::new(false);
-/// XCR0 programmed on every CPU (0 without XSAVE)
-static XCR0: AtomicU64 = AtomicU64::new(0);
-/// Bytes of the standard-format XSAVE image for XCR0 (512 for FXSAVE)
-static XSTATE_SIZE: AtomicU32 = AtomicU32::new(512);
+/// Boot-once FP/SIMD save configuration probed on the BSP.
+#[derive(Clone, Copy)]
+struct FpuConfig {
+    use_xsave: bool,
+    /// XCR0 programmed on every CPU (0 without XSAVE)
+    xcr0: u64,
+    /// Bytes of the standard-format XSAVE image for XCR0 (512 for FXSAVE)
+    xstate_size: u32,
+}
+
+const DEFAULT_FPU_CFG: FpuConfig = FpuConfig {
+    use_xsave: false,
+    xcr0: 0,
+    xstate_size: 512,
+};
+
+static FPU_CFG: BootOnce<FpuConfig> = BootOnce::new();
 
 /// One FXSAVE/XSAVE image (64-byte aligned as XSAVE requires)
 #[repr(C, align(64))]
@@ -127,6 +139,7 @@ pub fn init_cpu(bsp: bool) {
     let mut cr4 = read_cr4() | CR4_OSFXSR | CR4_OSXMMEXCPT;
 
     if bsp {
+        let mut cfg = DEFAULT_FPU_CFG;
         let (_, _, ecx, _) = cpuid(1, 0);
         let has_xsave = ecx & (1 << 26) != 0;
         let has_avx = ecx & (1 << 28) != 0;
@@ -142,19 +155,23 @@ pub fn init_cpu(bsp: bool) {
             // EBX: size of the standard-format image for the enabled XCR0
             let (_, size, _, _) = cpuid(0xd, 0);
             if (size as usize) <= FPU_AREA_SIZE - FP_XSTATE_MAGIC2_SIZE {
-                XCR0.store(xcr0, Ordering::Relaxed);
-                XSTATE_SIZE.store(size, Ordering::Relaxed);
-                USE_XSAVE.store(true, Ordering::Release);
+                cfg = FpuConfig {
+                    use_xsave: true,
+                    xcr0,
+                    xstate_size: size,
+                };
             } else {
                 xsetbv(XFEATURE_X87 | XFEATURE_SSE);
                 write_cr4(cr4);
             }
         }
+        FPU_CFG.set(cfg);
     }
-    if USE_XSAVE.load(Ordering::Acquire) {
+    let cfg = FPU_CFG.get_or(DEFAULT_FPU_CFG);
+    if cfg.use_xsave {
         cr4 |= CR4_OSXSAVE;
         write_cr4(cr4);
-        xsetbv(XCR0.load(Ordering::Relaxed));
+        xsetbv(cfg.xcr0);
     } else {
         write_cr4(cr4);
     }
@@ -165,7 +182,7 @@ pub fn init_cpu(bsp: bool) {
 
 /// Whether XSAVE is in use
 pub fn use_xsave() -> bool {
-    USE_XSAVE.load(Ordering::Relaxed)
+    FPU_CFG.get_or(DEFAULT_FPU_CFG).use_xsave
 }
 
 /// Whether the AVX state is among `xfeatures`
@@ -175,12 +192,12 @@ pub fn has_avx(xfeatures: u64) -> bool {
 
 /// Enabled XSAVE features (XCR0; 0 without XSAVE)
 pub fn xfeatures() -> u64 {
-    XCR0.load(Ordering::Relaxed)
+    FPU_CFG.get_or(DEFAULT_FPU_CFG).xcr0
 }
 
 /// Size of a saved image (XSAVE standard format, or 512 for FXSAVE)
 pub fn xstate_size() -> usize {
-    XSTATE_SIZE.load(Ordering::Relaxed) as usize
+    FPU_CFG.get_or(DEFAULT_FPU_CFG).xstate_size as usize
 }
 
 /// Save this CPU's FP/SIMD registers into `area`

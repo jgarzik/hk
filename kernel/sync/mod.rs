@@ -18,6 +18,7 @@
 //! spinlock. Before scheduling is enabled (early boot) a contended
 //! sleeping lock spins.
 
+mod boot_once;
 pub mod completion;
 pub mod waitqueue;
 
@@ -34,6 +35,7 @@ mod seqlock;
 mod sole;
 pub mod spin;
 
+pub use boot_once::{BootFlag, BootOnce};
 pub use irqflags::{ParkedIrq, irqs_disabled, local_irq_guard};
 pub use locked_by::{
     InstanceCell, InstanceGuard, InstanceLock, InstanceRefMut, LockedBy, LockedByBoth,

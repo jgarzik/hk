@@ -359,20 +359,22 @@ pub fn cpu_has_smep() -> bool {
 }
 
 /// SMAP is on: `clac` exists, and the IDT entries clear AC with it
-/// (entry.rs)
-pub static SMAP_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// (entry.rs). `BootFlag` is `#[repr(transparent)]` 1-byte `AtomicBool`.
+pub static SMAP_ON: crate::sync::BootFlag = crate::sync::BootFlag::new();
 
-/// Enable SMAP if supported
+/// Enable SMAP if supported (`bsp == true` probes CPUID and records
+/// [`SMAP_ON`] once; APs follow the BSP's flag).
 ///
-/// Should be called during early kernel initialization.
 /// Once enabled, any kernel access to user pages without explicit
 /// `user_access_begin()`/`user_access_end()` will cause a page fault.
-pub fn enable_smap() {
-    if cpu_has_smap() {
-        SMAP_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+pub fn enable_smap(bsp: bool) {
+    if bsp && cpu_has_smap() {
+        SMAP_ON.enable();
+    }
+    if SMAP_ON.is_enabled() {
         let mut cr4: u64;
-        // SAFETY: CPUID confirmed SMAP support; setting CR4.SMAP enables
-        // supervisor-mode access prevention on this CPU.
+        // SAFETY: CPUID confirmed SMAP support on the BSP; setting CR4.SMAP
+        // enables supervisor-mode access prevention on this CPU.
         unsafe {
             ::core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
             cr4 |= CR4_SMAP;

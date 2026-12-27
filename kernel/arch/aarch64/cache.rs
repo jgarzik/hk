@@ -116,18 +116,16 @@ pub fn cache_invalidate_range(addr: *const u8, len: usize) {
     dsb_sy();
 }
 
-/// CTR_EL0, read once (0: not yet)
-static CTR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// CTR_EL0, read once
+static CTR: crate::sync::BootOnce<u64> = crate::sync::BootOnce::new();
 
 fn ctr() -> u64 {
-    use core::sync::atomic::Ordering;
-    let mut v = CTR.load(Ordering::Relaxed);
-    if v == 0 {
+    *CTR.get_or_init(|| {
+        let v: u64;
         // SAFETY: reads an ID register
         unsafe { asm!("mrs {}, ctr_el0", out(reg) v, options(nomem, nostack)) };
-        CTR.store(v, Ordering::Relaxed);
-    }
-    v
+        v
+    })
 }
 
 /// CTR_EL0.IDC: no D-cache clean needed for I/D coherence

@@ -257,7 +257,7 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     // syscall_init): SMEP/SMAP in CR4 and the SYSCALL MSRs (EFER.SCE,
     // STAR, LSTAR, SFMASK); EFER.NXE comes from the trampoline
     super::uaccess::enable_smep();
-    super::uaccess::enable_smap();
+    super::uaccess::enable_smap(false);
     super::syscall::init();
 
     // Enable local APIC for this AP, in the mode the BSP chose
