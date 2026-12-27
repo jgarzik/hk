@@ -31,7 +31,6 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use spin::LazyLock;
 
 use crate::task::{Pid, Task};
 use crate::util::error::KernelError;
@@ -668,7 +667,7 @@ fn controller_ops(c: ControllerType) -> &'static dyn CgroupSubsysOps {
 }
 
 /// Global unified cgroup hierarchy root
-pub static CGROUP_ROOT: LazyLock<Arc<CgroupRoot>> = LazyLock::new(|| arc_nofail(CgroupRoot::new()));
+pub static CGROUP_ROOT: CgroupRoot = CgroupRoot::new();
 
 /// The cgroup of task `t` (`Task.cgroup`, Linux task->cgroups)
 pub fn get_task_cgroup(t: &Task) -> Option<Arc<Cgroup>> {
@@ -702,7 +701,7 @@ pub fn remove_task_cgroup(t: &Task) -> Option<Arc<Cgroup>> {
 /// initial cgroup namespace points at), once at boot before anything reaches a
 /// cgroup; every cgroup2 mount shows this one hierarchy.
 pub fn cgroup_init_early() {
-    let root = CGROUP_ROOT.clone();
+    let root = &CGROUP_ROOT;
     let mut hier = CGROUP_MUTEX.lock();
     if root.root_cgroup().is_some() {
         return;
@@ -722,7 +721,7 @@ pub fn cgroup_init_early() {
 /// `cgroup_init`: `cgroup_init_subsys` for each), once at boot after
 /// [`cgroup_init_early`].
 pub fn cgroup_init() {
-    let root = CGROUP_ROOT.clone();
+    let root = &CGROUP_ROOT;
     let root_cg = root
         .root_cgroup()
         .expect("cgroup: cgroup_init_early runs first");
@@ -845,7 +844,7 @@ fn migrate_one(
 /// with the new set, or gone, never between the two.
 pub fn detach_task(t: &Task) {
     let _tg = CGROUP_THREADGROUP_RWSEM.read();
-    let root = CGROUP_ROOT.clone();
+    let root = &CGROUP_ROOT;
     let pid = t.tid();
     if let Some(cg) = remove_task_cgroup(t) {
         for controller in cg.enabled_controllers() {
@@ -912,7 +911,7 @@ pub fn cgroup_mkdir_mode(
     if parent.is_dead() {
         return Err(KernelError::NoDevice);
     }
-    let root = CGROUP_ROOT.clone();
+    let root = &CGROUP_ROOT;
 
     // Check if name already exists
     if parent.lookup_child(name).is_some() {
@@ -986,7 +985,7 @@ pub(crate) fn cgroup_destroy_kn(kn: &Arc<KNode>, break_active: bool) -> Result<(
     child.dead.store(true, Ordering::Release);
 
     // Cleanup CSS for all controllers
-    let root = CGROUP_ROOT.clone();
+    let root = &CGROUP_ROOT;
     for controller in child.enabled_controllers() {
         if let Some(css) = child.remove_css(&mut hier, controller) {
             root.get_controller(controller).css_free(&css);

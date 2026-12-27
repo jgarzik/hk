@@ -134,7 +134,7 @@ pub struct Key {
     keyring_keys: RwSem<Vec<Arc<Key>>>,
 
     /// Key type reference for polymorphic operations
-    key_type: Arc<dyn KeyType>,
+    key_type: &'static dyn KeyType,
 
     /// The user charged for this key and the bytes charged (Linux
     /// key_user quota). 0 bytes: not charged (internal keys). Set once
@@ -147,7 +147,7 @@ impl Key {
     /// A new key, to be placed in an `Arc` (fallibly or not)
     pub fn new(
         serial: KeySerial,
-        key_type: Arc<dyn KeyType>,
+        key_type: &'static dyn KeyType,
         description: String,
         uid: u32,
         gid: u32,
@@ -406,8 +406,8 @@ impl Key {
     }
 
     /// Get the key type
-    pub fn key_type(&self) -> &Arc<dyn KeyType> {
-        &self.key_type
+    pub fn key_type(&self) -> &'static dyn KeyType {
+        self.key_type
     }
 
     // Keyring-specific operations
@@ -727,16 +727,7 @@ mod tests {
     #[test]
     fn deep_keyring_chain_drops() {
         let ty = super::super::types::keyring_key_type();
-        let make = |n: i32| {
-            Arc::new(Key::new(
-                n,
-                ty.clone(),
-                alloc::string::String::from("k"),
-                0,
-                0,
-                0,
-            ))
-        };
+        let make = |n: i32| Arc::new(Key::new(n, ty, alloc::string::String::from("k"), 0, 0, 0));
         let top = make(1);
         let mut cur = top.clone();
         for n in 2..200_000 {
@@ -797,14 +788,7 @@ mod tests {
         let ty = super::super::types::keyring_key_type();
         let make = || {
             super::super::alloc_key(|serial| {
-                Key::new(
-                    serial,
-                    ty.clone(),
-                    alloc::string::String::from("k"),
-                    0,
-                    0,
-                    0,
-                )
+                Key::new(serial, ty, alloc::string::String::from("k"), 0, 0, 0)
             })
             .unwrap()
         };
