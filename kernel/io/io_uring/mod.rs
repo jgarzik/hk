@@ -134,8 +134,9 @@ pub struct IoRing {
     acct: Option<crate::task::UcountsRef>,
     ring_pages: u64,
     submit: Mutex<Submit>,
-    /// Armed `IORING_OP_POLL_ADD` requests (`PollReg`-backed)
-    pub(super) polls: Mutex<KVec<Arc<poll::PollArm>>>,
+    /// Armed `IORING_OP_POLL_ADD` requests (`PollReg`-backed), hashed by
+    /// `user_data` (`PollArm.regs` -> `polls`).
+    polls: Mutex<poll::PollHash>,
     /// Completion ring, overflow queue, and armed `HrTimer` timeouts
     pub(super) cq: IrqSpinlock<Cq>,
     /// `cq.overflow` holds CQEs (Linux IO_CHECK_CQ_OVERFLOW_BIT): set and
@@ -331,12 +332,14 @@ impl IoRing {
     fn new(sq: u32, cq: u32, flags: u32) -> KernelResult<Arc<Self>> {
         let rings = Rings::new(sq, cq)?;
         let wq = try_arc(WaitQueue::new())?;
+        let polls = poll::PollHash::try_new()?;
         let acct = rsrc::acct_user();
         let ring_pages = rings.pages();
         rsrc::account(acct.as_ref(), ring_pages)?;
         try_arc(Self::with_rings(
             rings,
             wq,
+            polls,
             flags & IORING_SETUP_IOPOLL != 0,
             acct,
             ring_pages,
@@ -348,6 +351,7 @@ impl IoRing {
     fn with_rings(
         rings: Rings,
         wq: Arc<WaitQueue>,
+        polls: poll::PollHash,
         iopoll: bool,
         acct: Option<crate::task::UcountsRef>,
         ring_pages: u64,
@@ -364,7 +368,7 @@ impl IoRing {
                 file_hint: 0,
                 bufs: None,
             }),
-            polls: Mutex::new(KVec::new()),
+            polls: Mutex::new(polls),
             cq: IrqSpinlock::new(Cq {
                 tail: 0,
                 overflow: KDeque::new(),
@@ -1329,6 +1333,7 @@ mod tests {
             Arc::new(Self::with_rings(
                 Rings::new_for_test(sq, cq),
                 Arc::new(WaitQueue::new()),
+                poll::PollHash::try_new().unwrap(),
                 false,
                 None,
                 0,
@@ -1342,10 +1347,7 @@ mod tests {
         }
 
         fn drain_poll_work(&self) {
-            let arms: Vec<Arc<poll::PollArm>> = {
-                let polls = self.polls.lock();
-                polls.iter().filter(|a| a.is_scheduled()).cloned().collect()
-            };
+            let arms = self.polls.lock().scheduled_arms();
             for arm in arms {
                 poll::poll_complete_work(&arm);
             }
@@ -3015,5 +3017,132 @@ mod tests {
             );
             assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[test]
+    fn count_timeouts_stay_sorted_and_flush_in_order() {
+        let ring = IoRing::new_for_test(16, 32);
+        let far_future = HrClock::Monotonic.now() + 60_000_000_000;
+        let arm_timeout = |ud: u64, count: u64| {
+            let req = IoReq::from_data_for_test(
+                &ring,
+                ud,
+                IORING_OP_TIMEOUT,
+                0,
+                None,
+                req::OpData::Timeout(req::TimeoutPrep {
+                    clock: HrClock::Monotonic,
+                    deadline: far_future,
+                    count,
+                    etime_success: false,
+                }),
+            );
+            assert!(matches!(
+                timeout::issue_timeout(req, IssueFlags::empty(), None),
+                IssueResult::Queued
+            ));
+        };
+
+        // Arm out of order + a timer-only timeout (count == 0).
+        arm_timeout(50, 5);
+        arm_timeout(99, 0);
+        arm_timeout(10, 1);
+        arm_timeout(30, 3);
+        arm_timeout(31, 3);
+
+        // Verify sorted head order: counts [1, 3, 3, 5] then timer-only [99].
+        let order: Vec<u64> = ring
+            .cq
+            .lock()
+            .timeouts
+            .iter()
+            .map(|a| a.user_data)
+            .collect();
+        assert_eq!(order, [10, 30, 31, 50, 99]);
+
+        // Post CQEs 1..=5 and verify each count timeout fires at its exact count.
+        ring.post_cqe(101, 0, 0);
+        assert_eq!(ring.rings.test_pop_cqe().unwrap().user_data, 101);
+        let c = ring.rings.test_pop_cqe().unwrap();
+        assert_eq!((c.user_data, c.res), (10, 0));
+        assert!(ring.rings.test_pop_cqe().is_none());
+
+        ring.post_cqe(102, 0, 0);
+        assert_eq!(ring.rings.test_pop_cqe().unwrap().user_data, 102);
+        assert!(ring.rings.test_pop_cqe().is_none());
+
+        ring.post_cqe(103, 0, 0);
+        assert_eq!(ring.rings.test_pop_cqe().unwrap().user_data, 103);
+        assert_eq!(ring.rings.test_pop_cqe().unwrap().user_data, 30);
+        assert_eq!(ring.rings.test_pop_cqe().unwrap().user_data, 31);
+        assert!(ring.rings.test_pop_cqe().is_none());
+
+        ring.post_cqe(104, 0, 0);
+        assert_eq!(ring.rings.test_pop_cqe().unwrap().user_data, 104);
+        assert!(ring.rings.test_pop_cqe().is_none());
+
+        ring.post_cqe(105, 0, 0);
+        assert_eq!(ring.rings.test_pop_cqe().unwrap().user_data, 105);
+        assert_eq!(ring.rings.test_pop_cqe().unwrap().user_data, 50);
+        assert!(ring.rings.test_pop_cqe().is_none());
+
+        // Only the timer-only timeout remains armed.
+        assert_eq!(ring.cq.lock().timeouts.len(), 1);
+        assert_eq!(timeout::cancel_timeouts(&ring, 99, false), 1);
+        assert!(ring.cq.lock().timeouts.is_empty());
+        timeout::reap_done_timeouts(&ring);
+    }
+
+    #[test]
+    fn poll_hash_single_all_and_tctx_cancel() {
+        let ring = IoRing::new_for_test(32, 64);
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(InodeMode::fifo(0o600), 0, &MOCK_POLL_FOPS, mock.clone());
+        let arm_poll = |ud: u64| {
+            let req = IoReq::from_data_for_test(
+                &ring,
+                ud,
+                IORING_OP_POLL_ADD,
+                0,
+                Some(file.clone()),
+                req::OpData::PollAdd {
+                    events: u32::from(POLLIN | POLLERR | POLLHUP),
+                    multishot: false,
+                },
+            );
+            assert!(matches!(
+                poll::issue_poll_add(req, IssueFlags::empty(), None),
+                IssueResult::Queued
+            ));
+        };
+
+        // Arm duplicates and distinct user_data values across hash buckets.
+        arm_poll(7);
+        arm_poll(7);
+        arm_poll(7);
+        for ud in 100..112 {
+            arm_poll(ud);
+        }
+        assert_eq!(ring.polls.lock().len(), 15);
+
+        // Single cancel removes exactly one `user_data == 7`.
+        assert_eq!(poll::cancel_polls(&ring, 7, false), 1);
+        assert_eq!(ring.polls.lock().len(), 14);
+        // `all == true` cancels the remaining two `user_data == 7`.
+        assert_eq!(poll::cancel_polls(&ring, 7, true), 2);
+        assert_eq!(ring.polls.lock().len(), 12);
+        // Non-existent user_data hits one bucket and cancels 0.
+        assert_eq!(poll::cancel_polls(&ring, 9999, true), 0);
+
+        // Waking polls completes them cleanly via O(1) PollHash::remove.
+        mock.ready.store(POLLIN, Ordering::Release);
+        mock.wq.wake_poll(u32::from(POLLIN));
+        ring.drain_poll_work();
+        assert!(ring.polls.lock().is_empty());
+        assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
     }
 }

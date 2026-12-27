@@ -6,11 +6,12 @@
 //! - `PollArm.regs` (sleeping `sync::Mutex<Vec<PollReg>>`): held across
 //!   `file.poll(Some(&mut pt))` during submission, across `file.poll(None)` and
 //!   disarm in `poll_complete_work`, and across disarm in cancel/teardown.
-//! - `IoRing.polls` (sleeping `sync::Mutex<KVec<Arc<PollArm>>>`): list of armed
-//!   polls; `poll_add` and `poll_complete_work` take `PollArm.regs` →
-//!   `IoRing.polls`; cancel and teardown pop `Arc<PollArm>`s under `IoRing.polls`
-//!   alone, drop `IoRing.polls`, and only then lock each `PollArm.regs`
-//!   (strictly acyclic).
+//! - `IoRing.polls` (sleeping `sync::Mutex<PollHash>`): hash table of armed
+//!   polls keyed by `user_data` (intrusive `ArcList<PollAdapter>` buckets,
+//!   Linux `ctx->cancel_table`); `poll_add` and `poll_complete_work` take
+//!   `PollArm.regs` → `IoRing.polls`; cancel and teardown unlink `Arc<PollArm>`s
+//!   under `IoRing.polls` alone (zero allocation), drop `IoRing.polls`, and only
+//!   then lock each `PollArm.regs` (strictly acyclic).
 //! - `PollArm.st` (`IrqSpinlock<PollArmState>`): leaf lock for wake scheduling
 //!   and completion arbitration (`scheduled`/`resched`/`completed`/`cancelled`).
 //!   `UringPollConsumer::wake()` runs under the polled file's `WaitQueue`
@@ -25,6 +26,7 @@
 //!   Disarming unlinks every `PollReg` (synchronizing against any in-flight
 //!   `wake()` under the `WaitQueue` lock) before dropping `Arc<PollArm>`.
 
+use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +44,7 @@ use crate::sync::{IrqSpinlock, Mutex};
 use crate::task::workqueue::Work;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
-use crate::util::kmem::KVec;
+use crate::util::list::{ArcList, Link};
 
 /// IRQ-safe wake/completion state of one armed [`PollArm`].
 #[derive(Default)]
@@ -77,6 +79,8 @@ enum PollTarget {
 
 /// One armed `IORING_OP_POLL_ADD` request backed by real [`PollReg`] entries.
 pub struct PollArm {
+    /// Intrusive link in `IoRing.polls` (`PollHash` bucket list).
+    link: Link,
     ring: Weak<IoRing>,
     owner_tctx: Weak<Tctx>,
     pub user_data: u64,
@@ -97,6 +101,126 @@ pub struct PollArm {
     regs: Mutex<Vec<PollReg>>,
     st: IrqSpinlock<PollArmState>,
     work: Arc<IrqSpinlock<Work>>,
+}
+
+crate::adapter!(pub PollAdapter, PollArm, link);
+
+/// Number of hash index bits for `PollHash` (64 buckets, heap-allocated so
+/// `IoRing` stays compact on the 16 KiB kernel stack).
+const POLL_HASH_BITS: u32 = 6;
+
+/// Intrusive hash table of armed [`PollArm`]s keyed by `user_data` (Linux
+/// `ctx->cancel_table`). Every insert, completion removal, and cancellation
+/// unlinks nodes in place with zero heap allocation.
+pub(super) struct PollHash {
+    buckets: Box<[ArcList<PollAdapter>]>,
+    len: usize,
+}
+
+impl PollHash {
+    pub(super) fn try_new() -> KernelResult<Self> {
+        let buckets =
+            crate::util::kmem::try_vec_with(1 << POLL_HASH_BITS, ArcList::new)?.into_boxed_slice();
+        Ok(Self { buckets, len: 0 })
+    }
+
+    #[inline]
+    fn bucket_idx(user_data: u64) -> usize {
+        crate::util::hash::hash_64(user_data, POLL_HASH_BITS) as usize
+    }
+
+    /// Insert an unlinked `PollArm` into its `user_data` bucket (O(1), infallible).
+    pub(super) fn insert(&mut self, arm: Arc<PollArm>) {
+        let idx = Self::bucket_idx(arm.user_data);
+        self.buckets[idx].push_back(arm);
+        self.len += 1;
+    }
+
+    /// Remove `arm` in O(1) if it is still linked in this table, returning the
+    /// table's `Arc` reference so the caller can drop it after unlocking.
+    pub(super) fn remove(&mut self, arm: &PollArm) -> Option<Arc<PollArm>> {
+        if !arm.link.is_linked() {
+            return None;
+        }
+        let idx = Self::bucket_idx(arm.user_data);
+        // SAFETY: `arm.link.is_linked()` is checked under `IoRing.polls`, and
+        // every `PollArm` is linked exclusively into `buckets[bucket_idx(user_data)]`.
+        let owned = unsafe { self.buckets[idx].remove(arm) };
+        self.len -= 1;
+        Some(owned)
+    }
+
+    /// Unlink one (`all == false`) or all (`all == true`) `PollArm`s with
+    /// `user_data == target` from the single matching bucket (zero allocation).
+    pub(super) fn take_by_user_data(&mut self, target: u64, all: bool) -> ArcList<PollAdapter> {
+        let mut out = ArcList::<PollAdapter>::new();
+        let idx = Self::bucket_idx(target);
+        let mut found = false;
+        self.buckets[idx].move_if(&mut out, |arm| {
+            if arm.user_data == target && (all || !found) {
+                found = true;
+                true
+            } else {
+                false
+            }
+        });
+        self.len -= out.len();
+        out
+    }
+
+    /// Unlink every `PollArm` matching `pred` in a single O(N + B) pass
+    /// (zero allocation).
+    pub(super) fn take_matching(
+        &mut self,
+        mut pred: impl FnMut(&PollArm) -> bool,
+    ) -> ArcList<PollAdapter> {
+        let mut out = ArcList::<PollAdapter>::new();
+        for bucket in self.buckets.iter_mut() {
+            bucket.move_if(&mut out, &mut pred);
+        }
+        self.len -= out.len();
+        out
+    }
+
+    /// Unlink every `PollArm` in the table for ring teardown (zero allocation).
+    pub(super) fn take_all(&mut self) -> ArcList<PollAdapter> {
+        let mut out = ArcList::<PollAdapter>::new();
+        for bucket in self.buckets.iter_mut() {
+            bucket.move_if(&mut out, |_| true);
+        }
+        self.len = 0;
+        out
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn scheduled_arms(&self) -> Vec<Arc<PollArm>> {
+        let mut out = Vec::new();
+        for bucket in self.buckets.iter() {
+            for arm in bucket.iter() {
+                if arm.is_scheduled() {
+                    // SAFETY: `arm` is owned by an `Arc<PollArm>` in `bucket`
+                    // while `IoRing.polls` is held.
+                    let cloned = unsafe {
+                        let ptr = core::ptr::from_ref(arm);
+                        Arc::increment_strong_count(ptr);
+                        Arc::from_raw(ptr)
+                    };
+                    out.push(cloned);
+                }
+            }
+        }
+        out
+    }
 }
 
 impl Drop for PollArm {
@@ -166,6 +290,7 @@ impl PollArm {
             }
         })?))?;
         let arm = try_arc(Self {
+            link: Link::new(),
             ring: Arc::downgrade(&req.ring),
             owner_tctx,
             user_data: req.user_data,
@@ -375,14 +500,14 @@ pub(super) fn poll_complete_work(arm: &Arc<PollArm>) {
 
     if finish_single {
         let dropped = PollArm::unlink_regs(&mut regs_guard);
-        if let Some(ring) = arm.ring.upgrade() {
-            let mut polls = ring.polls.lock();
-            if let Some(idx) = polls.iter().position(|p| Arc::ptr_eq(p, arm)) {
-                polls.remove(idx);
-            }
-        }
+        let removed = if let Some(ring) = arm.ring.upgrade() {
+            ring.polls.lock().remove(arm)
+        } else {
+            None
+        };
         drop(regs_guard);
         drop(dropped);
+        drop(removed);
         if let Some(ring) = arm.ring.upgrade() {
             IoReq::post_cqe_res(&ring, arm.user_data, arm.sqe_flags, post_mask as i32);
             if let Some(tail) = arm.tail.lock().take() {
@@ -413,12 +538,8 @@ fn end_orphan(arm: &Arc<PollArm>) {
     let Some(ring) = arm.ring.upgrade() else {
         return;
     };
-    {
-        let mut polls = ring.polls.lock();
-        if let Some(i) = polls.iter().position(|p| Arc::ptr_eq(p, arm)) {
-            polls.remove(i);
-        }
-    }
+    let removed = ring.polls.lock().remove(arm);
+    drop(removed);
     arm.cancel(&ring, false);
 }
 
@@ -580,11 +701,9 @@ pub(super) fn issue_poll_add_with_tail(
         if req.ring.closed.load(Ordering::Acquire) {
             Err(KernelError::Canceled)
         } else {
-            let r = polls.try_push(arm.clone());
-            if r.is_ok() {
-                arm.count_ring(&req.ring);
-            }
-            r
+            polls.insert(arm.clone());
+            arm.count_ring(&req.ring);
+            Ok(())
         }
     };
     if let Err(e) = push_res {
@@ -642,27 +761,9 @@ pub fn issue_poll_remove(
 /// `ring` whose `user_data == target`, posting `-ECANCELED` for each one
 /// actually cancelled. Returns the number cancelled.
 pub fn cancel_polls(ring: &IoRing, target: u64, all: bool) -> i32 {
-    let mut removed = KVec::<Arc<PollArm>>::new();
-    {
-        let mut polls = ring.polls.lock();
-        if all {
-            let matching = polls.iter().filter(|a| a.user_data == target).count();
-            let _ = removed.try_reserve(matching);
-        }
-        let mut found = false;
-        // One pass over the list; `removed` holds a clone before `retain`
-        // drops the slot, so no `PollArm` drops under `ring.polls`.
-        polls.retain(|arm| {
-            if arm.user_data == target && (all || !found) && removed.try_push(arm.clone()).is_ok() {
-                found = true;
-                false
-            } else {
-                true
-            }
-        });
-    }
+    let mut removed = ring.polls.lock().take_by_user_data(target, all);
     let mut cancelled = 0i32;
-    for arm in removed.into_vec() {
+    while let Some(arm) = removed.pop_front() {
         if arm.cancel(ring, arm.sqe_flags & IOSQE_IO_HARDLINK != 0) {
             cancelled += 1;
         }
@@ -673,31 +774,23 @@ pub fn cancel_polls(ring: &IoRing, target: u64, all: bool) -> i32 {
 /// Cancel the armed [`PollArm`]s on `ring` submitted by `owner`, at its
 /// exit or exec (`Tctx::cancel`, Linux io_poll_remove_all with
 /// io_match_task_safe): every one (`all`), or only those that hold an
-/// io_uring file. Allocation-free so OOM during exit cannot leave armed
-/// polls pinned.
+/// io_uring file. Single O(N + B) pass, allocation-free so OOM during exit
+/// cannot leave armed polls pinned.
 pub fn cancel_tctx_polls(ring: &IoRing, owner: &Tctx, all: bool) {
-    loop {
-        let arm = {
-            let mut polls = ring.polls.lock();
-            let pos = polls.iter().position(|a| {
-                a.owner_tctx.strong_count() > 0
-                    && core::ptr::eq(a.owner_tctx.as_ptr(), owner)
-                    && (all || a.tracked)
-            });
-            pos.map(|i| polls.remove(i))
-        };
-        let Some(arm) = arm else { break };
+    let mut removed = ring.polls.lock().take_matching(|a| {
+        a.owner_tctx.strong_count() > 0
+            && core::ptr::eq(a.owner_tctx.as_ptr(), owner)
+            && (all || a.tracked)
+    });
+    while let Some(arm) = removed.pop_front() {
         arm.cancel(ring, false);
     }
 }
 
 /// Disarm every remaining [`PollArm`] on `ring` during close / drop.
 pub fn teardown_polls(ring: &IoRing) {
-    let pending = {
-        let mut polls = ring.polls.lock();
-        core::mem::replace(&mut *polls, KVec::new())
-    };
-    for arm in pending.into_vec() {
+    let mut pending = ring.polls.lock().take_all();
+    while let Some(arm) = pending.pop_front() {
         let _ = arm.disarm(true);
         drop(arm.tail.lock().take());
         arm.release_inflight(ring);

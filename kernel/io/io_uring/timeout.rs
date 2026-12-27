@@ -352,10 +352,35 @@ pub(super) fn issue_timeout_with_tail(
             true
         } else {
             if prep.count > 0 {
-                arm.target_seq
-                    .store(cq.cq_seq.wrapping_add(prep.count), Ordering::Release);
+                let target_seq = cq.cq_seq.wrapping_add(prep.count);
+                arm.target_seq.store(target_seq, Ordering::Release);
+                // Keep count-based timeouts sorted ascending by `target_seq`
+                // at the front of `cq.timeouts`, ahead of timer-only entries
+                // (Linux `io_timeout_insert`); ties preserve FIFO order.
+                let after: Option<*const TimeoutArm> = cq
+                    .timeouts
+                    .iter()
+                    .take_while(|e| {
+                        e.has_count
+                            && (e
+                                .target_seq
+                                .load(Ordering::Acquire)
+                                .wrapping_sub(target_seq) as i64)
+                                <= 0
+                    })
+                    .last()
+                    .map(core::ptr::from_ref);
+                match after {
+                    Some(at) => {
+                        // SAFETY: `at` is a live node linked on `cq.timeouts`
+                        // under `ring.cq`; `arm` is newly allocated and unlinked.
+                        unsafe { cq.timeouts.insert_after(&*at, arm.clone()) };
+                    }
+                    None => cq.timeouts.push_front(arm.clone()),
+                }
+            } else {
+                cq.timeouts.push_back(arm.clone());
             }
-            cq.timeouts.push_back(arm.clone());
             // Start under `ring.cq` so `timeout_fire` can never acquire `ring.cq`
             // before `arm` is linked on `cq.timeouts` (order: `IoRing.cq` -> `HrBase.q`).
             arm.timer_pin().start(prep.deadline, prep.clock);
@@ -408,19 +433,24 @@ pub fn issue_timeout_remove(
 
 /// Complete any count-based [`TimeoutArm`]s whose `target_seq` has been reached
 /// by `cq.cq_seq`. Called under `IoRing.cq` lock after a non-timeout CQE is
-/// posted. Returns `true` if any completed timeout has a linked chain tail
-/// awaiting dispatch via `IoRing::schedule_timeout_tail_work`.
+/// posted. Because count-based timeouts are sorted ascending at the front of
+/// `cq.timeouts` ahead of timer-only entries (Linux `io_flush_timeouts`), this
+/// stops at the first unreached or non-count entry in O(1) when none fire.
+/// Returns `true` if any completed timeout has a linked chain tail awaiting
+/// dispatch via `IoRing::schedule_timeout_tail_work`.
 pub(super) fn flush_count_timeouts_locked(ring: &IoRing, cq: &mut Cq) -> bool {
-    if cq.timeouts.is_empty() {
-        return false;
-    }
     let seq = cq.cq_seq;
     let mut any_tail = false;
-    let mut keep = ArcList::<TimeoutAdapter>::new();
-    while let Some(arm) = cq.timeouts.pop_front() {
-        let reached =
-            arm.has_count && (seq.wrapping_sub(arm.target_seq.load(Ordering::Acquire)) as i64) >= 0;
-        if reached && !arm.done.swap(true, Ordering::AcqRel) {
+    while let Some(front) = cq.timeouts.front() {
+        if !front.has_count
+            || (seq.wrapping_sub(front.target_seq.load(Ordering::Acquire)) as i64) < 0
+        {
+            break;
+        }
+        let Some(arm) = cq.timeouts.pop_front() else {
+            break;
+        };
+        if !arm.done.swap(true, Ordering::AcqRel) {
             let _ = arm.timer.try_cancel();
             let ud = arm.user_data;
             let sqe_flags = arm.sqe_flags;
@@ -432,18 +462,16 @@ pub(super) fn flush_count_timeouts_locked(ring: &IoRing, cq: &mut Cq) -> bool {
             if sqe_flags & IOSQE_CQE_SKIP_SUCCESS == 0 {
                 ring.post_cqe_locked(cq, ud, 0, 0, false);
             }
-        } else {
-            keep.push_back(arm);
         }
     }
-    cq.timeouts = keep;
     any_tail
 }
 
 /// Shared cancellation core for [`cancel_timeouts`] and
-/// [`cancel_tctx_timeouts`]: removes matching armed timeouts under `IoRing.cq`,
-/// posts `-ECANCELED`, wakes CQ waiters, and synchronously cancels their
-/// `HrTimer`s + dispatches any linked tail strictly outside `IoRing.cq`.
+/// [`cancel_tctx_timeouts`]: unlinks matching armed timeouts in place under
+/// `IoRing.cq` (preserving sorted order without rebuilding the list), posts
+/// `-ECANCELED`, wakes CQ waiters, and synchronously cancels their `HrTimer`s
+/// + dispatches any linked tail strictly outside `IoRing.cq`.
 fn cancel_timeouts_matching(
     ring: &IoRing,
     mut pred: impl FnMut(&TimeoutArm, i32) -> bool,
@@ -454,33 +482,32 @@ fn cancel_timeouts_matching(
     let mut removed = ArcList::<TimeoutAdapter>::new();
     {
         let mut cq = ring.cq.lock();
-        let mut keep = ArcList::<TimeoutAdapter>::new();
-        while let Some(arm) = cq.timeouts.pop_front() {
-            if pred(&arm, cancelled) {
-                if !arm.done.swap(true, Ordering::AcqRel) {
-                    let _ = arm.timer.try_cancel();
-                    if arm.has_tail {
-                        let cont = respect_hardlink && (arm.sqe_flags & IOSQE_IO_HARDLINK != 0);
-                        arm.tail_continue.store(cont, Ordering::Release);
-                    }
-                    let ud = arm.user_data;
-                    removed.push_back(arm);
-                    ring.post_cqe_locked(
-                        &mut cq,
-                        ud,
-                        KernelError::Canceled.to_errno_neg(),
-                        0,
-                        false,
-                    );
-                    cancelled += 1;
-                } else {
-                    removed.push_back(arm);
-                }
+        let mut matched = 0i32;
+        cq.timeouts.move_if(&mut removed, |arm| {
+            if pred(arm, matched) {
+                matched += 1;
+                true
             } else {
-                keep.push_back(arm);
+                false
+            }
+        });
+        for arm in removed.iter() {
+            if !arm.done.swap(true, Ordering::AcqRel) {
+                let _ = arm.timer.try_cancel();
+                if arm.has_tail {
+                    let cont = respect_hardlink && (arm.sqe_flags & IOSQE_IO_HARDLINK != 0);
+                    arm.tail_continue.store(cont, Ordering::Release);
+                }
+                ring.post_cqe_locked(
+                    &mut cq,
+                    arm.user_data,
+                    KernelError::Canceled.to_errno_neg(),
+                    0,
+                    false,
+                );
+                cancelled += 1;
             }
         }
-        cq.timeouts = keep;
     }
     if cancelled > 0 {
         ring.cq_wake();
