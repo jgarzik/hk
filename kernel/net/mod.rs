@@ -44,7 +44,7 @@
 use alloc::sync::Arc;
 
 pub use crate::ns::current_net_ns;
-pub use netns::{INIT_NET_NS, NetNamespace, NetRef, init_net_ns};
+pub use netns::{NetNamespace, NetRef, init_net, init_net_ns};
 
 pub mod core;
 pub mod csum;

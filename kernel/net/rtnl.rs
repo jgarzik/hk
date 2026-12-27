@@ -190,15 +190,6 @@ pub fn call_netdevice_notifiers(
     }
 }
 
-/// Dispatch [`NetdevEvent::Register`] for a device in a brand-new, not-yet-published
-/// [`NetNamespace`] (`NetNamespace::attach`). No other task can observe `net`
-/// yet, so taking `RTNL` is unnecessary (and would deadlock if `INIT_NET_NS`
-/// initializes lazily while `RTNL` is already held).
-pub(crate) fn notify_register_unpublished(net: &NetNamespace, dev: &Arc<NetDevice>) {
-    let exclusive = RtnlGuard(None);
-    call_netdevice_notifiers(&exclusive, net, dev, NetdevEvent::Register);
-}
-
 fn inet_dev_event(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, event: NetdevEvent) {
     match event {
         NetdevEvent::Register => {
@@ -650,7 +641,7 @@ pub fn netns_exit(net: &Arc<crate::net::NetNamespace>) {
         let lo = devs.remove(pos);
         devs.push(lo);
     }
-    let init_net = &crate::net::INIT_NET_NS;
+    let init_net = crate::net::init_net();
     let r = lock();
     for dev in devs {
         // Linux default_device_exit_batch: non-virtual, non-loopback devices

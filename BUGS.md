@@ -1558,12 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **net: init_net is a `LazyLock` and the notifier path forges an
-  `RtnlGuard`** (C4). `INIT_NET_NS` (`net/netns.rs`) may first
-  initialise under RTNL, so `notify_register_unpublished`
-  (`net/rtnl.rs`) builds `RtnlGuard(None)` as proof. Linux creates
-  init_net at a fixed boot step (net_ns_init). Create it in a boot step
-  under a real RTNL hold; delete the forged guard.
 - **fs: ramfs rename is written per directory case** (C4).
   `RamfsInodeOps::rename_entries` handles the same-directory case and
   `do_cross_dir_rename` repeats the noreplace, exchange, type and

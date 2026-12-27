@@ -1401,7 +1401,7 @@ mod tests {
     /// never one whose memory is going
     #[test]
     fn the_table_holds_a_socket_until_its_release() {
-        let s = UnixSock::new(crate::net::netns::INIT_NET_NS.clone(), SOCK_DGRAM).unwrap();
+        let s = UnixSock::new(crate::net::init_net_ns(), SOCK_DGRAM).unwrap();
         let w = Arc::downgrade(&s);
         assert!(s.node.is_linked());
         drop(s);

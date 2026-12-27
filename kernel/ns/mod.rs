@@ -39,7 +39,7 @@ use alloc::sync::Arc;
 use spin::LazyLock;
 
 pub use crate::fs::mount::ns::{INIT_MNT_NS, MntEvents, MntNamespace, init_mnt_ns};
-pub use crate::net::netns::{ActiveNetRef, INIT_NET_NS, NetNamespace, NetRef};
+pub use crate::net::netns::{ActiveNetRef, NetNamespace, NetRef};
 pub use cgroup::{CgroupNamespace, INIT_CGROUP_NS};
 pub use common::{ActiveNsRef, Namespace, NsActive, NsCommon, NsRef};
 pub use pid::{INIT_PID_NS, PidNamespace};
@@ -129,7 +129,7 @@ impl NsProxy {
             mnt_ns: NsActive::new_initial(INIT_MNT_NS.clone()),
             pid_ns: NsActive::new_initial(INIT_PID_NS.clone()),
             ipc_ns: NsActive::new_initial(INIT_IPC_NS.clone()),
-            net_ns: ActiveNetRef::new(INIT_NET_NS.clone()),
+            net_ns: ActiveNetRef::new(crate::net::init_net_ns()),
             cgroup_ns: NsActive::new_initial(INIT_CGROUP_NS.clone()),
         }
     }
@@ -381,7 +381,7 @@ pub fn current_net_ns() -> NetRef {
     current()
         .nsproxy()
         .map(|ns| ns.net_ns.to_net_ref())
-        .unwrap_or_else(|| INIT_NET_NS.clone())
+        .unwrap_or_else(crate::net::init_net_ns)
 }
 
 /// The non-user namespaces unshare(2) moves the caller to for the

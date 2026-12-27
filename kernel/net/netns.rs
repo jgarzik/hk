@@ -21,7 +21,6 @@ use crate::ns::{INIT_USER_NS, Namespace, NsActive, NsCommon, NsRef, UserNamespac
 use crate::sync::IrqSpinlock;
 use crate::sync::SpinRwLock;
 use crate::task::workqueue::{Work, Workqueue};
-use spin::LazyLock;
 
 use crate::net::device::{DevList, LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::inet::fib::Fib;
@@ -286,17 +285,14 @@ impl NetNamespace {
         let ns = Self::fresh_arc(common, user_ns.clone())?;
         // Linux devinet_init_net (devconf_inherit_init_net 0): init_net's
         // "all" and "default"
-        ns.devconf_all
-            .copy_from(&crate::net::INIT_NET_NS.devconf_all);
-        ns.devconf_dflt
-            .copy_from(&crate::net::INIT_NET_NS.devconf_dflt);
-        ns.devconf6_all
-            .copy_from(&crate::net::INIT_NET_NS.devconf6_all);
-        ns.devconf6_dflt
-            .copy_from(&crate::net::INIT_NET_NS.devconf6_dflt);
+        let init = init_net();
+        ns.devconf_all.copy_from(&init.devconf_all);
+        ns.devconf_dflt.copy_from(&init.devconf_dflt);
+        ns.devconf6_all.copy_from(&init.devconf6_all);
+        ns.devconf6_dflt.copy_from(&init.devconf6_dflt);
         // Linux tcp_sk_init: init_net's default congestion control and
         // tcp_rmem / tcp_wmem
-        ns.sysctl.inherit(&crate::net::INIT_NET_NS.sysctl);
+        ns.sysctl.inherit(&init.sysctl);
         Ok(Self::attach(ns, lo, nodes))
     }
 
@@ -380,9 +376,13 @@ impl NetNamespace {
     /// walkers never observe a namespace without its loopback device.
     fn attach(ns: Arc<Self>, lo: Arc<NetDevice>, nodes: tree::Nodes) -> NetRef {
         // Loopback device: ifindex 1, down and without addresses until
-        // brought up (then 127.0.0.1/8, like Linux); namespace not yet visible.
-        let _ = ns.register_device_inner(None, Arc::clone(&lo), 0);
+        // brought up (then 127.0.0.1/8, like Linux). Register under a real
+        // RTNL hold (Linux `net_ns_init` / `setup_net` -> `loopback_net_init`
+        // -> `register_netdev`).
+        let rtnl = crate::net::rtnl::lock();
+        let _ = ns.register_device_at(&rtnl, Arc::clone(&lo), 0);
         *ns.loopback.write() = Some(lo);
+        drop(rtnl);
 
         let ns = NetRef::first(ns);
         // Linux setup_net: ns_tree_add_raw and list_add_tail_rcu under
@@ -497,12 +497,13 @@ impl NetNamespace {
         }
     }
 
-    /// Register `dev` in this namespace (Linux register_netdevice): give
-    /// it `want_idx` or the next free ifindex, tell the subscribers, then
-    /// list it. `rtnl` is None only for a namespace not yet published.
-    fn register_device_inner(
+    /// Register a network device in this namespace under RTNL (Linux
+    /// `register_netdevice`), honoring an optional requested `want_idx`
+    /// (`0` = allocate next unused in `1..=i32::MAX`; non-zero returns
+    /// `-EINVAL` if `> i32::MAX` or `-EBUSY` if already in use).
+    pub fn register_device_at(
         self: &Arc<Self>,
-        rtnl: Option<&crate::net::rtnl::RtnlGuard>,
+        rtnl: &crate::net::rtnl::RtnlGuard,
         dev: Arc<NetDevice>,
         want_idx: u32,
     ) -> Result<(), KernelError> {
@@ -522,34 +523,18 @@ impl NetNamespace {
         // Dispatch NETDEV_REGISTER to the subscribers, in their order
         // (in_dev/in6_dev init, IPv4+IPv6 netconf, FIB rules attach) before
         // publishing `dev` to RCU walkers via `list_device_inner`.
-        match rtnl {
-            Some(r) => crate::net::rtnl::call_netdevice_notifiers(
-                r,
-                self,
-                &dev,
-                crate::net::rtnl::NetdevEvent::Register,
-            ),
-            None => crate::net::rtnl::notify_register_unpublished(self, &dev),
-        }
+        crate::net::rtnl::call_netdevice_notifiers(
+            rtnl,
+            self,
+            &dev,
+            crate::net::rtnl::NetdevEvent::Register,
+        );
         self.list_device_inner(dev.clone());
         // Linux linkwatch_init_dev: reconcile pre-registration carrier state
         dev.linkwatch_init();
         // Sleeping sysfs work
         crate::net::sysfs::netdev_register_kobject(&dev);
         Ok(())
-    }
-
-    /// Register a network device in this namespace under RTNL, honoring an
-    /// optional requested `want_idx` (`0` = allocate next unused in
-    /// `1..=i32::MAX`; non-zero returns `-EINVAL` if `> i32::MAX` or `-EBUSY`
-    /// if already in use, matching Linux `register_netdevice`).
-    pub fn register_device_at(
-        self: &Arc<Self>,
-        rtnl: &crate::net::rtnl::RtnlGuard,
-        dev: Arc<NetDevice>,
-        want_idx: u32,
-    ) -> Result<(), KernelError> {
-        self.register_device_inner(Some(rtnl), dev, want_idx)
     }
 
     pub fn register_device(
@@ -655,10 +640,25 @@ impl NetDeviceOps for LoopbackOps {
 
 // Global Init Network Namespace
 
-/// Initial (root) network namespace
+/// Initial (root) network namespace (Linux `init_net`).
 ///
-/// Physical network devices are registered here. Created lazily on first access.
-pub static INIT_NET_NS: LazyLock<NetRef> = LazyLock::new(NetNamespace::new_init);
+/// Physical network devices are registered here. Initialized explicitly in
+/// [`net_ns_init`] during boot under a real RTNL hold.
+static INIT_NET_NS: spin::Once<NetRef> = spin::Once::new();
+
+/// Borrow the initial (root) network namespace (Linux `&init_net`).
+pub fn init_net() -> &'static NetRef {
+    #[cfg(not(test))]
+    {
+        INIT_NET_NS
+            .get()
+            .expect("netns: init_net accessed before net_ns_init")
+    }
+    #[cfg(test)]
+    {
+        INIT_NET_NS.call_once(NetNamespace::new_init)
+    }
+}
 
 /// Every network namespace (Linux net_namespace_list under net_rwsem,
 /// a sleeping lock): written at creation, read by the walkers; thread
@@ -679,9 +679,11 @@ static CLEANUP_LIST: AtomicPtr<NetNamespace> = AtomicPtr::new(null_mut());
 /// allocates nothing)
 static CLEANUP_WORK: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
 
-/// Make the teardown work (boot, before any namespace can go)
+/// Initialize the initial network namespace (`init_net`) and teardown work
+/// (Linux `net_ns_init`; boot, before any device or namespace can be created).
 pub fn net_ns_init() {
     CLEANUP_WORK.call_once(|| arc_nofail(IrqSpinlock::new(Work::new(cleanup_net))));
+    INIT_NET_NS.call_once(NetNamespace::new_init);
 }
 
 /// Start the teardown queue's worker (once the scheduler runs)
@@ -801,7 +803,7 @@ pub fn get_net_ns_by_fd(fd: u32) -> Result<NetRef, KernelError> {
 
 /// Get the init network namespace
 pub fn init_net_ns() -> NetRef {
-    INIT_NET_NS.clone()
+    init_net().clone()
 }
 
 #[cfg(test)]

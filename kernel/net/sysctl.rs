@@ -626,7 +626,7 @@ pub static DEV_DIRS: &[&DevDir] = &[
 
 /// `net` is the initial namespace (Linux net_eq(net, &init_net))
 pub fn is_init(net: &NetNamespace) -> bool {
-    let init: &NetNamespace = &crate::net::INIT_NET_NS;
+    let init: &NetNamespace = crate::net::init_net();
     core::ptr::eq(net, init)
 }
 
