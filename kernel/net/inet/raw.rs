@@ -764,7 +764,18 @@ impl RawSock {
             }
         });
         let tclass = tx_cmsg.tclass.unwrap_or_else(|| inet6.tclass());
-        ipv6::ip6_output(&self.sk.net, &rt, skb, proto, hops, tclass, 0)?;
+        ipv6::ip6_output(
+            &self.sk.net,
+            &rt,
+            skb,
+            ipv6::Ip6Tx {
+                nexthdr: proto,
+                hop_limit: hops,
+                tclass,
+                flow_label: 0,
+                mc_loop: inet6.flag(ip6f::MC_LOOP),
+            },
+        )?;
         Ok(len)
     }
 }

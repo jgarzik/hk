@@ -593,7 +593,19 @@ pub(crate) fn send_v6(
     };
     let rt = ip6_route_output(net, &fl).map_err(|_| SendErr::NoRoute)?;
     let hl = x.hops.unwrap_or(rt.hoplimit);
-    ipv6::ip6_output(net, &rt, skb, NEXTHDR_TCP, hl, x.tclass, 0).map_err(|e| match e {
+    ipv6::ip6_output(
+        net,
+        &rt,
+        skb,
+        ipv6::Ip6Tx {
+            nexthdr: NEXTHDR_TCP,
+            hop_limit: hl,
+            tclass: x.tclass,
+            flow_label: 0,
+            mc_loop: false,
+        },
+    )
+    .map_err(|e| match e {
         KernelError::NoBufferSpace => SendErr::Tx(TxErr::Dropped),
         _ => SendErr::Tx(TxErr::Failed),
     })

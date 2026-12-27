@@ -1560,13 +1560,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **net: IPv6 multicast loopback lives in UDP's send path** (C4).
-  `UdpSock::send_out6` copies each datagram to `udp6_rcv` for
-  IPV6_MULTICAST_LOOP, delivering inside the send (under `UdpSock.op`
-  for a corked one); `ip6_output` has no loop, so raw6 and ping6
-  senders get none. Linux loops back in ip6_finish_output2
-  (ip6_dev_loopback_xmit) for every protocol. Move the loop into
-  `ip6_output`; delete the UDP copy.
 - **net: ICMPv6 has a private rate limiter** (C4). `Icmpv6Rate`
   (`net/inet6/icmpv6.rs`) has a hard-coded rate, a non-atomic update
   that concurrent CPUs can both pass, and ignores the icmp sysctls and

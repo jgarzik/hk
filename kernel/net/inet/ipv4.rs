@@ -823,6 +823,7 @@ fn bcast_loopback(skb: &SkBuff) {
         .and_then(|c| crate::util::kalloc::try_box_gfp(c, gfp).ok());
     if let Some(mut c) = copy {
         c.pkt_type = ethernet::PktType::Loopback;
+        c.protocol = ethernet::EtherType::Ipv4;
         c.v4_or_init().bcast = true;
         c.owner = 0;
         crate::net::core::dev::netif_rx(c);

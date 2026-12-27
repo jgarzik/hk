@@ -277,14 +277,16 @@ pub fn ip6_route_input(
     daddr: Ipv6Addr,
     tclass: u8,
     flowlabel: u32,
+    looped: bool,
 ) -> Input6 {
     if daddr.is_multicast() {
         let scope = daddr.octets()[1] & 0x0f;
-        if scope == 0 || (scope == 1 && !in_dev.is_loopback()) {
+        let local_ok = in_dev.is_loopback() || looped;
+        if scope == 0 || (scope == 1 && !local_ok) {
             return Input6::Drop;
         }
         if daddr == Ipv6Addr::ALL_NODES_LINK_LOCAL
-            || (daddr == Ipv6Addr::ALL_NODES_IF_LOCAL && in_dev.is_loopback())
+            || (daddr == Ipv6Addr::ALL_NODES_IF_LOCAL && local_ok)
             || in_dev.in6_dev().mc_check(daddr)
         {
             return Input6::Local;

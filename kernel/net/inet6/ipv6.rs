@@ -538,8 +538,10 @@ pub fn ipv6_rcv(mut skb: Box<SkBuff>) {
     let saddr = hdr.src();
     let daddr = hdr.dst();
     let is_lo = dev.is_loopback();
+    let looped = skb.pkt_type == ethernet::PktType::Loopback;
     // RFC 4291: multicast source, IPv4-mapped on wire, loopback source on non-lo,
-    // multicast scope 0 (reserved), and interface-local multicast on non-lo are invalid.
+    // multicast scope 0 (reserved), and interface-local multicast on non-lo
+    // (unless locally looped back) are invalid.
     if saddr.is_multicast()
         || saddr.is_ipv4_mapped()
         || daddr.is_ipv4_mapped()
@@ -550,7 +552,7 @@ pub fn ipv6_rcv(mut skb: Box<SkBuff>) {
     }
     if daddr.is_multicast() {
         let scope = daddr.octets()[1] & 0x0f;
-        if scope == 0 || (scope == 1 && !is_lo) {
+        if scope == 0 || (scope == 1 && !(is_lo || looped)) {
             net.mib.ip6.inc(IPSTATS_MIB_INADDRERRORS);
             return;
         }
@@ -564,7 +566,15 @@ pub fn ipv6_rcv(mut skb: Box<SkBuff>) {
         tclass: hdr.tclass(),
     });
 
-    match ip6_route_input(&net, &dev, saddr, daddr, hdr.tclass(), hdr.flow_label()) {
+    match ip6_route_input(
+        &net,
+        &dev,
+        saddr,
+        daddr,
+        hdr.tclass(),
+        hdr.flow_label(),
+        looped,
+    ) {
         Input6::Local => ip6_local_deliver(&net, &dev, hdr, skb),
         Input6::Forward(rt) => ip6_forward(&net, &dev, hdr, &rt, skb),
         Input6::Drop => {
@@ -856,17 +866,81 @@ fn send_param_prob(net: &NetNamespace, dev: &Arc<NetDevice>, skb: &SkBuff, code:
     icmpv6::icmpv6_send(net, dev, skb, icmpv6::ty::PARAMPROB, code, ptr);
 }
 
+/// Transmit parameters for [`ip6_output`].
+#[derive(Clone, Copy)]
+pub struct Ip6Tx {
+    pub nexthdr: u8,
+    pub hop_limit: u8,
+    pub tclass: u8,
+    pub flow_label: u32,
+    pub mc_loop: bool,
+}
+
+/// Deliver one finished IPv6 packet or fragment to its next hop (Linux
+/// `ip6_finish_output2`): loops back multicast packets locally when `mc_loop`
+/// is set and the host belongs to the group, drops `hop_limit == 0` and
+/// interface-local multicast before wire transmit, accounts MIB counters, and
+/// hands to `ndisc::output`.
+fn ip6_finish_output2(
+    net: &NetNamespace,
+    rt: &Rt6Info,
+    skb: Box<SkBuff>,
+    hop_limit: u8,
+    mc_loop: bool,
+) -> Result<(), KernelError> {
+    if rt.daddr.is_multicast() {
+        let scope = rt.daddr.octets()[1] & 0x0f;
+        if !rt.dev.is_loopback()
+            && mc_loop
+            && (rt.daddr == Ipv6Addr::ALL_NODES_LINK_LOCAL
+                || rt.daddr == Ipv6Addr::ALL_NODES_IF_LOCAL
+                || rt.dev.in6_dev().mc_check(rt.daddr))
+        {
+            let gfp = crate::mm::alloc::page_alloc::Gfp::ATOMIC;
+            let copy = skb
+                .clone_gfp(gfp)
+                .and_then(|c| crate::util::kalloc::try_box_gfp(c, gfp).ok());
+            if let Some(mut c) = copy {
+                c.pkt_type = ethernet::PktType::Loopback;
+                c.protocol = EtherType::Ipv6;
+                c.owner = 0;
+                crate::net::core::dev::netif_rx(c);
+            }
+        }
+        if hop_limit == 0 {
+            net.mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
+            return Ok(());
+        }
+        net.mib.ip6.upd_po(
+            IPSTATS_MIB_OUTMCASTPKTS,
+            IPSTATS_MIB_OUTMCASTOCTETS,
+            skb.len(),
+        );
+        if scope <= 1 && !rt.dev.is_loopback() {
+            return Ok(());
+        }
+    }
+    net.mib
+        .ip6
+        .upd_po(IPSTATS_MIB_OUTPKTS, IPSTATS_MIB_OUTOCTETS, skb.len());
+    crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb)
+}
+
 /// Wrap upper-layer payload `skb` with a 40-byte `Ipv6Hdr`, fragmenting if
 /// needed, and transmit through `ndisc::output` (Linux `ip6_xmit` / `ip6_output`).
 pub fn ip6_output(
     net: &NetNamespace,
     rt: &Rt6Info,
     mut skb: Box<SkBuff>,
-    nexthdr: u8,
-    hop_limit: u8,
-    tclass: u8,
-    flow_label: u32,
+    tx: Ip6Tx,
 ) -> Result<(), KernelError> {
+    let Ip6Tx {
+        nexthdr,
+        hop_limit,
+        tclass,
+        flow_label,
+        mc_loop,
+    } = tx;
     let payload_len = skb.len();
     if payload_len > usize::from(u16::MAX) {
         return Err(KernelError::MessageTooLong);
@@ -896,10 +970,7 @@ pub fn ip6_output(
             tclass,
         });
         if crate::net::gso::validate_network_len(&mut skb, 0, mtu) {
-            net.mib
-                .ip6
-                .upd_po(IPSTATS_MIB_OUTPKTS, IPSTATS_MIB_OUTOCTETS, skb.len());
-            return crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb);
+            return ip6_finish_output2(net, rt, skb, hop_limit, mc_loop);
         }
         // Segments exceed current MTU: cut up in software and output each
         // segment (fragmenting if needed, Linux ip6_finish_output_gso).
@@ -912,7 +983,7 @@ pub fn ip6_output(
                 r = Err(KernelError::InvalidArgument);
                 continue;
             }
-            if let Err(e) = ip6_output(net, rt, s, nexthdr, hop_limit, tclass, flow_label) {
+            if let Err(e) = ip6_output(net, rt, s, tx) {
                 r = Err(e);
             }
         }
@@ -954,11 +1025,8 @@ pub fn ip6_output(
                 hop_limit,
                 tclass,
             });
-            net.mib
-                .ip6
-                .upd_po(IPSTATS_MIB_OUTPKTS, IPSTATS_MIB_OUTOCTETS, frag.len());
             net.mib.ip6.inc(IPSTATS_MIB_FRAGCREATES);
-            crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), frag)?;
+            ip6_finish_output2(net, rt, frag, hop_limit, mc_loop)?;
         }
         return Ok(());
     }
@@ -983,10 +1051,7 @@ pub fn ip6_output(
         hop_limit,
         tclass,
     });
-    net.mib
-        .ip6
-        .upd_po(IPSTATS_MIB_OUTPKTS, IPSTATS_MIB_OUTOCTETS, skb.len());
-    crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb)
+    ip6_finish_output2(net, rt, skb, hop_limit, mc_loop)
 }
 
 /// Neighbour output callback: prepend Ethernet header (`EtherType::Ipv6`) and

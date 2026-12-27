@@ -45,7 +45,9 @@ pub fn init() {
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::core::features;
 use crate::net::core::sock_reuseport::{self, ReuseCb};
-use crate::net::csum::{csum as raw_csum, csum_view, finish, pseudo};
+#[cfg(test)]
+use crate::net::csum::csum as raw_csum;
+use crate::net::csum::{csum_view, finish, pseudo};
 use crate::net::dgram;
 use crate::net::errqueue::{EE_ORIGIN_LOCAL, ExtErr};
 use crate::net::gso::{Gso, GsoType};
@@ -68,8 +70,10 @@ use crate::net::msg::{
     MSG_CONFIRM, MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_PROBE, RecvMsg, SendMsg, cmsgs,
 };
 use crate::net::netlink::sock_diag::{FullSock, InetDiagEntry, InetWant, Pos, SkMemInfo};
+#[cfg(test)]
+use crate::net::skb::Ip6Meta;
 use crate::net::skb::data::View;
-use crate::net::skb::{Ip6Meta, SkBuff, SkbCb};
+use crate::net::skb::{SkBuff, SkbCb};
 use crate::net::sock::{SHUTDOWN_MASK, SOL_SOCKET, Sock, sf};
 use crate::net::sockcm::SockCm;
 use crate::net::socket::{
@@ -797,59 +801,18 @@ impl UdpSock {
         }
         (skb.mark, skb.priority) = (d.mark, d.priority);
 
-        // Multicast loopback when MC_LOOP is set (skip when rt.dev is loopback
-        // since ip6_output will loop it back once).
-        if rt.daddr.is_multicast() && !rt.dev.is_loopback() && inet6.flag(ip6f::MC_LOOP) {
-            let chunk_size = if gso.is_gso() {
-                usize::from(d.gso)
-            } else {
-                data.len().max(1)
-            };
-            let chunks: &[u8] = data;
-            let mut off = 0;
-            loop {
-                let end = (off + chunk_size).min(chunks.len());
-                let seg = &chunks[off..end];
-                let sulen = UDP_HLEN + seg.len();
-                if let Some(mut copy) = SkBuff::alloc_tx(sulen, Gfp::ATOMIC)
-                    && let Some(cbuf) = copy.put(sulen)
-                {
-                    cbuf[0..2].copy_from_slice(&d.sport.to_be_bytes());
-                    cbuf[2..4].copy_from_slice(&d.dport.to_be_bytes());
-                    cbuf[4..6].copy_from_slice(&(sulen as u16).to_be_bytes());
-                    cbuf[6..8].fill(0);
-                    if !seg.is_empty() {
-                        cbuf[UDP_HLEN..].copy_from_slice(seg);
-                    }
-                    if !self.uflag(uf::NO_CHECK6_TX) {
-                        let init = ipv6::pseudo_header_checksum(
-                            rt.saddr,
-                            rt.daddr,
-                            NEXTHDR_UDP,
-                            sulen as u32,
-                        );
-                        let ck = finish(init, raw_csum(cbuf));
-                        let ck = if ck == 0 { 0xffff } else { ck };
-                        cbuf[6..8].copy_from_slice(&ck.to_be_bytes());
-                    }
-                    copy.dev = Some(Arc::clone(&rt.dev));
-                    copy.ip_protocol = NEXTHDR_UDP;
-                    copy.set_v6(Ip6Meta {
-                        saddr: rt.saddr,
-                        daddr: rt.daddr,
-                        hop_limit: hops,
-                        tclass,
-                    });
-                    udp6_rcv(copy);
-                }
-                off = end;
-                if off >= chunks.len() {
-                    break;
-                }
-            }
-        }
-
-        match ipv6::ip6_output(&self.sk.net, rt, skb, NEXTHDR_UDP, hops, tclass, 0) {
+        match ipv6::ip6_output(
+            &self.sk.net,
+            rt,
+            skb,
+            ipv6::Ip6Tx {
+                nexthdr: NEXTHDR_UDP,
+                hop_limit: hops,
+                tclass,
+                flow_label: 0,
+                mc_loop: inet6.flag(ip6f::MC_LOOP),
+            },
+        ) {
             Ok(()) => {
                 mib.udp6.inc(UDP_MIB_OUTDATAGRAMS);
                 Ok(())

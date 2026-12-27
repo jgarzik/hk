@@ -311,7 +311,18 @@ fn send_echo_reply(
         h[2..4].copy_from_slice(&ck.to_be_bytes());
     }
     net.mib.icmp6_out_count(ty::ECHO_REPLY);
-    let _ = ipv6::ip6_output(net, &rt, reply, NEXTHDR_ICMP, rt.hoplimit, 0, 0);
+    let _ = ipv6::ip6_output(
+        net,
+        &rt,
+        reply,
+        ipv6::Ip6Tx {
+            nexthdr: NEXTHDR_ICMP,
+            hop_limit: rt.hoplimit,
+            tclass: 0,
+            flow_label: 0,
+            mc_loop: false,
+        },
+    );
 }
 
 /// Hand an ICMPv6 error to the protocol of the packet it quotes
@@ -477,7 +488,18 @@ pub fn icmpv6_send(
     buf[2..4].copy_from_slice(&ck.to_be_bytes());
 
     net.mib.icmp6_out_count(err_type);
-    let _ = ipv6::ip6_output(net, &rt, out, NEXTHDR_ICMP, rt.hoplimit, 0, 0);
+    let _ = ipv6::ip6_output(
+        net,
+        &rt,
+        out,
+        ipv6::Ip6Tx {
+            nexthdr: NEXTHDR_ICMP,
+            hop_limit: rt.hoplimit,
+            tclass: 0,
+            flow_label: 0,
+            mc_loop: false,
+        },
+    );
 }
 
 /// Send an ICMPv6 Destination Unreachable / Port Unreachable error about `skb`
