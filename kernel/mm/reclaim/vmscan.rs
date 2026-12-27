@@ -366,7 +366,7 @@ impl ReclaimOps<'static> for KernelReclaimOps {
                 Ok(None)
             }
             FolioKind::Shmem { .. } => {
-                let Some(e) = filemap::shmem_pageout(phys) else {
+                let Some(e) = crate::mm::cache::shmem::shmem_pageout(phys) else {
                     return Err(ReclaimFate::Keep);
                 };
                 Ok(Some(e))

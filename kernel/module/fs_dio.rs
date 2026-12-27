@@ -143,13 +143,14 @@ fn invalidate_pages(inode: &Inode, pos: u64, count: usize) -> Result<(), KernelE
     let end = last(pos, count);
     filemap::write_and_wait_range(inode, pos, end)?;
     let p = PAGE_SIZE;
-    filemap::invalidate_pages2(inode, pos / p, end / p)
+    crate::mm::cache::truncate::invalidate_pages2(inode, pos / p, end / p)
 }
 
 fn invalidate_post(inode: &Inode, pos: u64, count: usize) {
     let p = PAGE_SIZE;
     if inode.i_mapping().nrpages() != 0
-        && filemap::invalidate_pages2(inode, pos / p, last(pos, count) / p).is_err()
+        && crate::mm::cache::truncate::invalidate_pages2(inode, pos / p, last(pos, count) / p)
+            .is_err()
     {
         filemap::dio_warn_stale_pagecache(inode);
     }
@@ -234,7 +235,7 @@ fn fallback(
         return short(e);
     }
     let p = PAGE_SIZE;
-    filemap::invalidate_clean(inode, at / p, end / p);
+    crate::mm::cache::truncate::invalidate_clean(inode, at / p, end / p);
     Ok(direct + n)
 }
 

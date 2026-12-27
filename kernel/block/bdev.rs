@@ -390,7 +390,7 @@ pub(super) fn bdev_del(st: &mut OpenState, partno: u16) -> Option<Arc<BlockDevic
     let b = st.part_tbl.get_mut(usize::from(partno))?.take()?;
     crate::fs::icache::remove_inode_hash(&b.bd_inode);
     b.mark_dead();
-    crate::mm::cache::filemap::unmap_mapping_range(b.bd_inode.i_mapping(), 0);
+    crate::mm::cache::truncate::unmap_mapping_range(b.bd_inode.i_mapping(), 0);
     kill_bdev(&b);
     Some(b)
 }
@@ -677,7 +677,7 @@ pub fn kill_bdev(bdev: &BlockDevice) {
         return;
     }
     crate::fs::pageio::buffer::invalidate_bh_lrus();
-    crate::mm::cache::filemap::invalidate(&bdev.bd_inode);
+    crate::mm::cache::truncate::invalidate(&bdev.bd_inode);
 }
 
 /// Drop the device cache's clean, unused pages (Linux invalidate_bdev:
@@ -688,7 +688,7 @@ pub fn invalidate_bdev(bdev: &BlockDevice) {
     }
     crate::fs::pageio::buffer::invalidate_bh_lrus();
     crate::mm::reclaim::lru::lru_add_drain_all();
-    crate::mm::cache::filemap::invalidate_clean(&bdev.bd_inode, 0, u64::MAX);
+    crate::mm::cache::truncate::invalidate_clean(&bdev.bd_inode, 0, u64::MAX);
 }
 
 /// A soft block size the device takes (Linux bdev_validate_blocksize:

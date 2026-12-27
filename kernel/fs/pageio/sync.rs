@@ -198,7 +198,7 @@ pub fn sys_fadvise64(fd: crate::task::Fd, offset: i64, len: i64, advice: i32) ->
                 _ => off.saturating_add(len as u64) / PAGE_SIZE,
             };
             if start < end {
-                filemap::invalidate_clean(&host, start, end - 1);
+                crate::mm::cache::truncate::invalidate_clean(&host, start, end - 1);
             }
         }
         _ => {}

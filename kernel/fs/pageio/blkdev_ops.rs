@@ -261,7 +261,7 @@ fn invalidate_pages(
         filemap::write_and_wait_range(&b.bd_inode, pos, end)?;
     }
     let p = PAGE_SIZE;
-    filemap::invalidate_pages2(&b.bd_inode, pos / p, end / p)
+    crate::mm::cache::truncate::invalidate_pages2(&b.bd_inode, pos / p, end / p)
 }
 
 /// Drop what a read cached over the range during a direct write (Linux
@@ -270,7 +270,8 @@ fn invalidate_pages(
 fn invalidate_post(b: &BlockDevice, pos: u64, count: usize) {
     let p = PAGE_SIZE;
     if b.bd_inode.i_mapping().nrpages() != 0
-        && filemap::invalidate_pages2(&b.bd_inode, pos / p, last(pos, count) / p).is_err()
+        && crate::mm::cache::truncate::invalidate_pages2(&b.bd_inode, pos / p, last(pos, count) / p)
+            .is_err()
     {
         filemap::dio_warn_stale_pagecache(&b.bd_inode);
     }
@@ -327,7 +328,7 @@ fn write_fallback(
         return short(e);
     }
     let p = PAGE_SIZE;
-    filemap::invalidate_clean(&b.bd_inode, at / p, end / p);
+    crate::mm::cache::truncate::invalidate_clean(&b.bd_inode, at / p, end / p);
     Ok(direct + n)
 }
 

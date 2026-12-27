@@ -769,7 +769,7 @@ export_symbol!(hk_inode_write_now);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_inode_truncate_pagecache(inode: *const HkInode, new_size: u64) {
     // SAFETY: caller contract.
-    filemap::truncate_pagecache(unsafe { inode_ref(inode) }, new_size);
+    crate::mm::cache::truncate::truncate_pagecache(unsafe { inode_ref(inode) }, new_size);
 }
 export_symbol!(hk_inode_truncate_pagecache);
 
@@ -780,7 +780,7 @@ export_symbol!(hk_inode_truncate_pagecache);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_inode_truncate_setsize(inode: *const HkInode, new_size: u64) {
     // SAFETY: caller contract.
-    filemap::truncate_setsize(unsafe { inode_ref(inode) }, new_size);
+    crate::mm::cache::truncate::truncate_setsize(unsafe { inode_ref(inode) }, new_size);
 }
 export_symbol!(hk_inode_truncate_setsize);
 

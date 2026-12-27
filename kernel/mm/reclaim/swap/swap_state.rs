@@ -257,7 +257,7 @@ pub fn try_to_unuse(si: &Arc<SwapInfo>) -> Result<(), KernelError> {
         if crate::sync::waitqueue::signal_pending() {
             return Err(KernelError::Interrupted);
         }
-        crate::mm::cache::filemap::unuse_shmem(si.swap_type)?;
+        crate::mm::cache::shmem::unuse_shmem(si.swap_type)?;
         unuse_mms(si.swap_type)?;
         drop_cache(si);
         crate::task::sched::cond_resched();

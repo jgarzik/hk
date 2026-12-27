@@ -2635,7 +2635,7 @@ pub struct Zone {
   - Swap-in (`shmem_swapin`) installs a locked `!PG_UPTODATE` page into
     `i_pages` under `i_pages.lock()` (under `invalidate_lock` read on
     read/fault/unuse), performs `swap_read_page` under the page lock, marks
-    uptodate, and calls `swap_free(e)`. `swapoff` (`filemap::unuse_shmem`)
+    uptodate, and calls `swap_free(e)`. `swapoff` (`shmem::unuse_shmem`)
     iterates superblocks (`s_umount` read) and `s_inodes` to swap back
     entries belonging to the deactivated swap device.
   - Global (`try_to_free_pages`) and memcg (`try_to_free_memcg_pages`)
@@ -6412,7 +6412,7 @@ Rules:
   blkdev_read_iter/blkdev_write_iter take none for direct I/O). The
   cache over the range is written back first (page lock -> i_pages,
   the writeback's own order) and, for a write, dropped before and
-  after (`filemap::invalidate_pages2`: page lock -> i_mmap read -> PTE
+  after (`truncate::invalidate_pages2`: page lock -> i_mmap read -> PTE
   lock to unmap, then i_pages; Linux invalidate_inode_pages2_range).
 - **Module direct I/O (`module/fs_dio.rs`, Linux fat_direct_IO over
   __blockdev_direct_IO with DIO_LOCKING):** the same bios and

@@ -43,12 +43,6 @@ use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::xarray::{MARK_DIRTY, MARK_WRITEBACK, XArray};
 
-pub use super::shmem::{falloc_range, shmem_pageout, unuse_shmem};
-pub use super::truncate::{
-    invalidate, invalidate_clean, invalidate_pages2, punch_range, truncate_pagecache,
-    truncate_setsize, unmap_mapping_range,
-};
-
 bitflags::bitflags! {
     /// A mapping's flags (Linux enum mapping_flags, AS_*)
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1683,7 +1677,7 @@ pub fn remove_mapping(m: &AddressSpace, phys: u64, index: u64, swap: Option<Swap
 pub fn shrink_cache(nr: usize) -> usize {
     let mut freed = 0;
     for_each_cache_inode(true, &mut |inode| {
-        freed += invalidate_clean(inode, 0, u64::MAX) as usize;
+        freed += super::truncate::invalidate_clean(inode, 0, u64::MAX) as usize;
         freed < nr
     });
     freed
@@ -1693,7 +1687,7 @@ pub fn shrink_cache(nr: usize) -> usize {
 /// drop every clean, unmapped page-cache page
 pub fn drop_pagecache() {
     for_each_cache_inode(false, &mut |inode| {
-        invalidate_clean(inode, 0, u64::MAX);
+        super::truncate::invalidate_clean(inode, 0, u64::MAX);
         true
     });
 }

@@ -477,7 +477,7 @@ fn shmem_falloc(inode: &Inode, start: u64, end: u64, max: u64) -> Result<(), Ker
     if max != 0 && aligned / ps - start / ps > max {
         return Err(KernelError::NoSpace);
     }
-    filemap::falloc_range(inode, start, end)
+    crate::mm::cache::shmem::falloc_range(inode, start, end)
 }
 
 /// Write guards for the source and target directories of a ramfs rename,
@@ -753,7 +753,7 @@ impl InodeOps for RamfsInodeOps {
             {
                 return Err(KernelError::NotPermitted);
             }
-            filemap::truncate_setsize(inode, length);
+            crate::mm::cache::truncate::truncate_setsize(inode, length);
         }
         crate::fs::inode::setattr_copy(inode, attr);
         Ok(())
@@ -852,7 +852,7 @@ impl InodeOps for RamfsInodeOps {
             }
             // The whole range: pages fallocated with KEEP_SIZE may lie
             // past i_size (Linux shmem_truncate_range ignores it)
-            filemap::punch_range(inode, offset, end);
+            crate::mm::cache::truncate::punch_range(inode, offset, end);
         } else {
             inode.newsize_ok(end)?;
             if sl & crate::mm::cache::memfd::F_SEAL_GROW != 0 && end > inode.get_size() {
