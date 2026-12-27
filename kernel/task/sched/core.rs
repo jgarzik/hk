@@ -1493,7 +1493,7 @@ fn move_queued_task(mut rq: crate::sync::IrqSpinlockGuard<'_, CpuRunQueue>, p: &
 /// it (the caller sleeps meanwhile, which for a task restricting itself
 /// is what lets the stopper find it off the CPU). EINVAL if no active
 /// CPU is in `mask`.
-pub fn set_cpus_allowed_ptr(p: &Task, mask: &crate::util::cpumask::CpuSet) -> KernelResult<()> {
+fn set_cpus_allowed_ptr(p: &Task, mask: &crate::util::cpumask::CpuSet) -> KernelResult<()> {
     let allowed = mask.and(&sched_cpus());
     if mask.and(&crate::smp::active_cpus()).is_empty() {
         return Err(KernelError::InvalidArgument);

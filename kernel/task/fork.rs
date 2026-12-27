@@ -155,7 +155,7 @@ enum CopySpec<'a> {
 }
 
 /// Unattached signal objects carried by [`UnpublishedTask`] until publication.
-pub(crate) enum PendingSignal {
+enum PendingSignal {
     /// Fork/clone signal objects (`ForkSignal` + `ForkDelay`).
     Fork {
         signal: crate::signal::ForkSignal,
@@ -172,7 +172,7 @@ pub(crate) enum PendingSignal {
 }
 
 /// Publication strategy for [`UnpublishedTask::publish`].
-pub(crate) enum PublishMode<'a> {
+enum PublishMode<'a> {
     /// Install as `cpu`'s idle task (outside `TASKLIST`, no PID).
     Idle { cpu: u32 },
     /// Insert into `TASKLIST` and attach asleep (no signal/fs/files).

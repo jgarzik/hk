@@ -25,66 +25,66 @@ use core::sync::atomic::Ordering;
 // Ptrace request codes (from Linux include/uapi/linux/ptrace.h)
 
 /// Indicate that this process is to be traced by its parent
-pub const PTRACE_TRACEME: i64 = 0;
+const PTRACE_TRACEME: i64 = 0;
 /// Read word at addr in tracee's memory
-pub const PTRACE_PEEKTEXT: i64 = 1;
+const PTRACE_PEEKTEXT: i64 = 1;
 /// Read word at addr in tracee's memory (same as PEEKTEXT on Linux)
-pub const PTRACE_PEEKDATA: i64 = 2;
+const PTRACE_PEEKDATA: i64 = 2;
 /// Read word at addr in tracee's USER area
-pub const PTRACE_PEEKUSER: i64 = 3;
+const PTRACE_PEEKUSER: i64 = 3;
 /// Write word at addr in tracee's memory
-pub const PTRACE_POKETEXT: i64 = 4;
+const PTRACE_POKETEXT: i64 = 4;
 /// Write word at addr in tracee's memory (same as POKETEXT on Linux)
-pub const PTRACE_POKEDATA: i64 = 5;
+const PTRACE_POKEDATA: i64 = 5;
 /// Write word at addr in tracee's USER area
-pub const PTRACE_POKEUSER: i64 = 6;
+const PTRACE_POKEUSER: i64 = 6;
 /// Continue the tracee
-pub const PTRACE_CONT: i64 = 7;
+const PTRACE_CONT: i64 = 7;
 /// Kill the tracee
-pub const PTRACE_KILL: i64 = 8;
+const PTRACE_KILL: i64 = 8;
 /// Single-step the tracee
-pub const PTRACE_SINGLESTEP: i64 = 9;
+const PTRACE_SINGLESTEP: i64 = 9;
 /// Get all general-purpose registers (x86-64)
-pub const PTRACE_GETREGS: i64 = 12;
+const PTRACE_GETREGS: i64 = 12;
 /// Set all general-purpose registers (x86-64)
-pub const PTRACE_SETREGS: i64 = 13;
+const PTRACE_SETREGS: i64 = 13;
 /// Get floating-point registers (x86-64)
-pub const PTRACE_GETFPREGS: i64 = 14;
+const PTRACE_GETFPREGS: i64 = 14;
 /// Set floating-point registers (x86-64)
-pub const PTRACE_SETFPREGS: i64 = 15;
+const PTRACE_SETFPREGS: i64 = 15;
 /// Attach to a process
-pub const PTRACE_ATTACH: i64 = 16;
+const PTRACE_ATTACH: i64 = 16;
 /// Detach from a process
-pub const PTRACE_DETACH: i64 = 17;
+const PTRACE_DETACH: i64 = 17;
 /// Continue but stop at next syscall entry/exit
-pub const PTRACE_SYSCALL: i64 = 24;
+const PTRACE_SYSCALL: i64 = 24;
 /// Set ptrace options
-pub const PTRACE_SETOPTIONS: i64 = 0x4200;
+const PTRACE_SETOPTIONS: i64 = 0x4200;
 /// Get last event message
-pub const PTRACE_GETEVENTMSG: i64 = 0x4201;
+const PTRACE_GETEVENTMSG: i64 = 0x4201;
 /// Get siginfo for last signal
-pub const PTRACE_GETSIGINFO: i64 = 0x4202;
+const PTRACE_GETSIGINFO: i64 = 0x4202;
 /// Set siginfo for next signal
-pub const PTRACE_SETSIGINFO: i64 = 0x4203;
+const PTRACE_SETSIGINFO: i64 = 0x4203;
 /// Get register set
-pub const PTRACE_GETREGSET: i64 = 0x4204;
+const PTRACE_GETREGSET: i64 = 0x4204;
 /// Set register set
-pub const PTRACE_SETREGSET: i64 = 0x4205;
+const PTRACE_SETREGSET: i64 = 0x4205;
 /// Attach without stopping the tracee
-pub const PTRACE_SEIZE: i64 = 0x4206;
+const PTRACE_SEIZE: i64 = 0x4206;
 /// Interrupt tracee
-pub const PTRACE_INTERRUPT: i64 = 0x4207;
+const PTRACE_INTERRUPT: i64 = 0x4207;
 /// Listen for events (after PTRACE_SEIZE)
-pub const PTRACE_LISTEN: i64 = 0x4208;
+const PTRACE_LISTEN: i64 = 0x4208;
 /// Peek at siginfo
-pub const PTRACE_PEEKSIGINFO: i64 = 0x4209;
+const PTRACE_PEEKSIGINFO: i64 = 0x4209;
 /// Get syscall info
-pub const PTRACE_GET_SYSCALL_INFO: i64 = 0x420e;
+const PTRACE_GET_SYSCALL_INFO: i64 = 0x420e;
 
 // Ptrace flags (stored in task->ptrace)
 
 /// Task is being ptraced
-pub const PT_PTRACED: u32 = 1 << 0;
+const PT_PTRACED: u32 = 1 << 0;
 /// Task was seized (PTRACE_SEIZE vs PTRACE_ATTACH)
 pub const PT_SEIZED: u32 = 1 << 1;
 /// Syscall tracing active (PTRACE_SYSCALL)
@@ -95,28 +95,28 @@ pub const PT_SINGLESTEP: u32 = 1 << 3;
 // Ptrace options (set via PTRACE_SETOPTIONS)
 
 /// Add 0x80 to signal number on syscall stop
-pub const PTRACE_O_TRACESYSGOOD: u32 = 1 << 0;
+const PTRACE_O_TRACESYSGOOD: u32 = 1 << 0;
 /// Stop on fork
-pub const PTRACE_O_TRACEFORK: u32 = 1 << 1;
+const PTRACE_O_TRACEFORK: u32 = 1 << 1;
 /// Stop on vfork
-pub const PTRACE_O_TRACEVFORK: u32 = 1 << 2;
+const PTRACE_O_TRACEVFORK: u32 = 1 << 2;
 /// Stop on clone
-pub const PTRACE_O_TRACECLONE: u32 = 1 << 3;
+const PTRACE_O_TRACECLONE: u32 = 1 << 3;
 /// Stop on exec
-pub const PTRACE_O_TRACEEXEC: u32 = 1 << 4;
+const PTRACE_O_TRACEEXEC: u32 = 1 << 4;
 /// Stop on vfork done
-pub const PTRACE_O_TRACEVFORKDONE: u32 = 1 << 5;
+const PTRACE_O_TRACEVFORKDONE: u32 = 1 << 5;
 /// Stop on exit
-pub const PTRACE_O_TRACEEXIT: u32 = 1 << 6;
+const PTRACE_O_TRACEEXIT: u32 = 1 << 6;
 /// Stop on seccomp event
-pub const PTRACE_O_TRACESECCOMP: u32 = 1 << 7;
+const PTRACE_O_TRACESECCOMP: u32 = 1 << 7;
 /// Don't stop when tracee exits
-pub const PTRACE_O_EXITKILL: u32 = 1 << 20;
+const PTRACE_O_EXITKILL: u32 = 1 << 20;
 /// Send SIGKILL to tracee if tracer exits
-pub const PTRACE_O_SUSPEND_SECCOMP: u32 = 1 << 21;
+const PTRACE_O_SUSPEND_SECCOMP: u32 = 1 << 21;
 
 /// All supported ptrace options
-pub const PTRACE_O_MASK: u32 = PTRACE_O_TRACESYSGOOD
+const PTRACE_O_MASK: u32 = PTRACE_O_TRACESYSGOOD
     | PTRACE_O_TRACEFORK
     | PTRACE_O_TRACEVFORK
     | PTRACE_O_TRACECLONE
@@ -136,7 +136,7 @@ pub const PTRACE_EVENT_VFORK: u32 = 2;
 /// Clone event
 pub const PTRACE_EVENT_CLONE: u32 = 3;
 /// Exec event
-pub const PTRACE_EVENT_EXEC: u32 = 4;
+const PTRACE_EVENT_EXEC: u32 = 4;
 /// Vfork done event
 pub const PTRACE_EVENT_VFORK_DONE: u32 = 5;
 /// Exit event
@@ -917,7 +917,7 @@ fn ptrace_setregs(target_pid: Pid, data: u64) -> KernelResult<i64> {
 /// wait with `code`, and the task sleeps until the tracer resumes it,
 /// detaches or exits, or SIGKILL. Returns the signal the tracer left to
 /// deliver (none when killed); untraced, `code` read as one.
-pub fn ptrace_stop(
+fn ptrace_stop(
     code: u32,
     info: Option<crate::signal::SigInfo>,
 ) -> (Option<Signal>, Option<crate::signal::SigInfo>) {

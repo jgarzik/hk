@@ -83,7 +83,7 @@ impl Pidfd {
     }
 }
 
-pub struct PidfdFileOps;
+struct PidfdFileOps;
 
 static PIDFD_FOPS: PidfdFileOps = PidfdFileOps;
 
@@ -123,7 +123,7 @@ impl FileOps for PidfdFileOps {
 /// pidfd_open's pidfd for task `pid` (Linux pidfd_prepare): ESRCH
 /// once its task is released, ENOENT for a thread that does not lead
 /// its group unless PIDFD_THREAD asks for a thread's
-pub fn open_pidfd(pid: Pid, file_flags: u32) -> Result<FileRef, KernelError> {
+fn open_pidfd(pid: Pid, file_flags: u32) -> Result<FileRef, KernelError> {
     // The caller's number (Linux pidfd_open: find_get_pid)
     let nr = u32::try_from(pid).map_err(|_| KernelError::NoProcess)?;
     let p = crate::task::pid::find_vpid(nr).ok_or(KernelError::NoProcess)?;
@@ -220,7 +220,7 @@ pub fn show_fdinfo(
 /// A pidfd's task (Linux pidfd_get_task: get_pid_task, under RCU):
 /// from its struct pid, never by number, so a reused number never
 /// reaches another process; EBADF for another file, ESRCH once gone
-pub fn pidfd_task(file: &File) -> Result<crate::task::tasklist::TaskRef, KernelError> {
+fn pidfd_task(file: &File) -> Result<crate::task::tasklist::TaskRef, KernelError> {
     let pidfd = get_pidfd(file).ok_or(KernelError::BadFd)?;
     crate::task::tasklist::get_pid_task(&pidfd.pid).ok_or(KernelError::NoProcess)
 }

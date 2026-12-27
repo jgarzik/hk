@@ -85,7 +85,7 @@ pub const CAP_SETUID: Cap = Cap::new(7);
 /// Transfer/remove capabilities
 pub const CAP_SETPCAP: Cap = Cap::new(8);
 /// Modify S_IMMUTABLE and S_APPEND attributes
-pub const CAP_LINUX_IMMUTABLE: Cap = Cap::new(9);
+const CAP_LINUX_IMMUTABLE: Cap = Cap::new(9);
 /// Bind to ports below 1024
 pub const CAP_NET_BIND_SERVICE: Cap = Cap::new(10);
 /// Allow broadcasting/multicasting
@@ -127,7 +127,7 @@ pub const CAP_AUDIT_CONTROL: Cap = Cap::new(30);
 /// Set file capabilities
 pub const CAP_SETFCAP: Cap = Cap::new(31);
 /// Override MAC access
-pub const CAP_MAC_OVERRIDE: Cap = Cap::new(32);
+const CAP_MAC_OVERRIDE: Cap = Cap::new(32);
 /// Configure syslog
 pub const CAP_SYSLOG: Cap = Cap::new(34);
 /// Trigger wake alarms

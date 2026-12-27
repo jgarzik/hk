@@ -137,7 +137,7 @@ impl Default for PrevCputime {
 /// as (utime, stime), each never below what `prev` last reported
 /// (Linux cputime_adjust): stime + utime == rtime, and both are
 /// monotonic while rtime is
-pub fn cputime_adjust(curr: &TaskCputime, prev: &PrevCputime) -> (u64, u64) {
+fn cputime_adjust(curr: &TaskCputime, prev: &PrevCputime) -> (u64, u64) {
     let mut p = prev.0.lock();
     let rtime = curr.sum_exec_runtime;
     // rtime behind what was reported (callers reordered by the lock):

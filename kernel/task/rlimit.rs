@@ -76,7 +76,7 @@ crate::pod!(RLimit { rlim_cur, rlim_max });
 
 impl RLimit {
     /// Unlimited resource limit
-    pub const INFINITY: Self = Self {
+    const INFINITY: Self = Self {
         rlim_cur: RLIM_INFINITY,
         rlim_max: RLIM_INFINITY,
     };
@@ -125,7 +125,7 @@ fn default_rlimits() -> [RLimit; RLIM_NLIMITS] {
 /// fit in an eighth of free memory, clamped to [MIN_THREADS,
 /// MAX_THREADS (FUTEX_TID_MASK)], computed once, at the global init's
 /// signal setup at boot
-pub fn max_threads() -> u64 {
+fn max_threads() -> u64 {
     const MIN_THREADS: u64 = 20;
     const MAX_THREADS: u64 = 0x3fff_ffff;
     static N: spin::Once<u64> = spin::Once::new();
@@ -160,7 +160,7 @@ pub fn get_task_rlimit(t: &Task, resource: u32) -> Option<RLimit> {
 /// Set task `t`'s resource limit (`SignalStruct::set_rlimit`: EINVAL,
 /// EPERM for an unprivileged raise of the hard limit; ESRCH for a
 /// kernel thread); the limit it replaced, read in the same hold as the store
-pub fn set_task_rlimit(t: &Task, resource: u32, new: RLimit) -> KernelResult<RLimit> {
+fn set_task_rlimit(t: &Task, resource: u32, new: RLimit) -> KernelResult<RLimit> {
     let signal = t.signal().ok_or(KernelError::NoProcess)?;
     let old = signal.set_rlimit(resource, new)?;
     // A finite CPU limit is watched from now (Linux update_rlimit_cpu)

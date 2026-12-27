@@ -55,7 +55,7 @@ static PID_MAX: AtomicU32 = AtomicU32::new(PID_MAX_DEFAULT);
 static TOTAL_FORKS: AtomicU64 = AtomicU64::new(0);
 
 /// Current `kernel.pid_max`
-pub fn pid_max() -> u32 {
+fn pid_max() -> u32 {
     PID_MAX.load(Ordering::Relaxed)
 }
 
@@ -533,7 +533,7 @@ pub fn init() {
 }
 
 /// Borrow `init_struct_pid` (Linux `&init_struct_pid`).
-pub fn init_struct_pid() -> &'static Arc<Pid> {
+fn init_struct_pid() -> &'static Arc<Pid> {
     #[cfg(not(test))]
     {
         INIT_STRUCT_PID

@@ -74,7 +74,7 @@ pub struct SegmentFlags {
 }
 
 impl SegmentFlags {
-    pub fn from_elf_flags(flags: u32) -> Self {
+    fn from_elf_flags(flags: u32) -> Self {
         Self {
             execute: flags & PF_X != 0,
             write: flags & PF_W != 0,
@@ -105,7 +105,7 @@ impl ElfSegment {
     /// start). None if there are none, or if the file offset is not
     /// congruent with the address (no mmap of it is possible); the
     /// partial last page and the bss are loaded otherwise.
-    pub fn file_pages(&self, base: u64, from: u64) -> Option<(u64, u64, u64)> {
+    fn file_pages(&self, base: u64, from: u64) -> Option<(u64, u64, u64)> {
         let start = self.vaddr.checked_add(base)?;
         if offset_in_page(start) != offset_in_page(self.offset) {
             return None;
@@ -129,12 +129,7 @@ impl ElfSegment {
     /// segment is loaded `base` higher: (offset in the page, offset in
     /// the file, length), clamped to the page, the segment's file part
     /// and the file actually read (`file_len`); None if none do
-    pub fn page_fill(
-        &self,
-        base: u64,
-        page: u64,
-        file_len: usize,
-    ) -> Option<(usize, usize, usize)> {
+    fn page_fill(&self, base: u64, page: u64, file_len: usize) -> Option<(usize, usize, usize)> {
         let start = self.vaddr.checked_add(base)?;
         if page.checked_add(PAGE_SIZE)? <= start {
             return None;
@@ -157,7 +152,7 @@ impl ElfSegment {
 
 /// A relocation entry (RELATIVE type only for PIE)
 #[derive(Debug, Clone, Copy)]
-pub struct ElfRelocation {
+struct ElfRelocation {
     /// Offset where to apply the relocation (relative to base)
     pub offset: u64,
     /// Addend to add to base address
@@ -384,7 +379,7 @@ impl ElfExecutable {
     /// Each R_*_RELATIVE relocation of the RELA table, read from `src`
     /// a chunk at a time (no copy of the table); a table cut short by
     /// the end of the file stops there
-    pub fn for_each_relocation<S: ElfSource + ?Sized>(
+    fn for_each_relocation<S: ElfSource + ?Sized>(
         &self,
         src: &S,
         f: &mut dyn FnMut(ElfRelocation),

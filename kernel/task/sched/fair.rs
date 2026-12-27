@@ -23,7 +23,7 @@ use super::entity::{SchedEntity, SeRq};
 
 /// The weight of nice 0 (Linux NICE_0_LOAD, without the fixed-point
 /// shift)
-pub const NICE_0_LOAD: u64 = 1024;
+const NICE_0_LOAD: u64 = 1024;
 
 /// SCHED_IDLE's weight (Linux WEIGHT_IDLEPRIO)
 const WEIGHT_IDLEPRIO: u64 = 3;

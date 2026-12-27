@@ -70,7 +70,7 @@ impl KThread {
 static NEXT_CPU: AtomicU32 = AtomicU32::new(0);
 
 /// Control block of the current task, if it is a kthread
-pub fn current_kthread() -> Option<Arc<KThread>> {
+fn current_kthread() -> Option<Arc<KThread>> {
     crate::task::current::current().kthread.lock().clone()
 }
 

@@ -15,23 +15,23 @@ use crate::util::error::{KernelError, KernelResult};
 
 // KCMP comparison types
 /// Compare file descriptors
-pub const KCMP_FILE: i32 = 0;
+const KCMP_FILE: i32 = 0;
 /// Compare memory address spaces (mm_struct)
-pub const KCMP_VM: i32 = 1;
+const KCMP_VM: i32 = 1;
 /// Compare file descriptor tables
-pub const KCMP_FILES: i32 = 2;
+const KCMP_FILES: i32 = 2;
 /// Compare filesystem context (cwd, root)
-pub const KCMP_FS: i32 = 3;
+const KCMP_FS: i32 = 3;
 /// Compare signal handlers
-pub const KCMP_SIGHAND: i32 = 4;
+const KCMP_SIGHAND: i32 = 4;
 /// Compare I/O context
-pub const KCMP_IO: i32 = 5;
+const KCMP_IO: i32 = 5;
 /// Compare SysV semaphore undo lists
-pub const KCMP_SYSVSEM: i32 = 6;
+const KCMP_SYSVSEM: i32 = 6;
 /// Compare epoll target fds (EOPNOTSUPP: BUGS.md)
-pub const KCMP_EPOLL_TFD: i32 = 7;
+const KCMP_EPOLL_TFD: i32 = 7;
 /// Number of comparison types
-pub const KCMP_TYPES: i32 = 8;
+const KCMP_TYPES: i32 = 8;
 
 /// Obfuscation cookies for pointer comparison (Linux kcmp_cookies): an
 /// XOR value and an odd multiplier per type, made once (Linux fills them

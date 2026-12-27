@@ -40,11 +40,7 @@ fn is_reaper(table: &GlobalTaskTable, ns: &PidNamespace, t: &TaskRef) -> bool {
 /// group as init's thread exits. The reference it replaces is the
 /// caller's to drop after unlocking.
 #[must_use]
-pub fn set_reaper(
-    table: &mut GlobalTaskTable,
-    ns: &PidNamespace,
-    t: &TaskRef,
-) -> Option<Weak<Task>> {
+fn set_reaper(table: &mut GlobalTaskTable, ns: &PidNamespace, t: &TaskRef) -> Option<Weak<Task>> {
     ns.reaper.access_mut(table).replace(Arc::downgrade(t))
 }
 

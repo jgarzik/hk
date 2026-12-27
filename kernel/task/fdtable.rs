@@ -368,7 +368,7 @@ impl<F: RcuRef> FdTable<F> {
 
     /// Whether descriptor `nr` needs a bigger table (Linux expand_files'
     /// checks): EMFILE at or past fs.nr_open
-    pub fn need_expand(&self, nr: usize) -> KernelResult<bool> {
+    fn need_expand(&self, nr: usize) -> KernelResult<bool> {
         if nr < self.max_fds() {
             return Ok(false);
         }
@@ -409,7 +409,7 @@ impl<F: RcuRef> FdTable<F> {
 
     /// Release the reserved or closed descriptor `fd` (Linux
     /// __put_unused_fd)
-    pub fn put_unused(&mut self, fd: Fd) {
+    fn put_unused(&mut self, fd: Fd) {
         let i = fd.index().expect("put_unused: negative fd");
         self.fdt.clear_open(i);
         self.next_fd = self.next_fd.min(i);
@@ -428,7 +428,7 @@ impl<F: RcuRef> FdTable<F> {
     /// Install `file` at `fd`, below max_fds, taking out the file there
     /// before, if any, for the caller to close after the unlock (Linux
     /// do_dup2): EBUSY for a descriptor reserved but not installed yet
-    pub fn dup2(&mut self, fd: usize, file: F, flags: u32) -> KernelResult<Option<F>> {
+    fn dup2(&mut self, fd: usize, file: F, flags: u32) -> KernelResult<Option<F>> {
         if !self.fdt.fd.is_some(fd) && self.fdt.is_open(fd) {
             return Err(KernelError::Busy);
         }
@@ -440,7 +440,7 @@ impl<F: RcuRef> FdTable<F> {
     /// Detach the lowest installed descriptor in `from..=hi` (Linux
     /// __range_close, one descriptor per lock hold; reserved ones are
     /// passed over)
-    pub fn close_next(&mut self, from: usize, hi: usize) -> Option<(usize, F)> {
+    fn close_next(&mut self, from: usize, hi: usize) -> Option<(usize, F)> {
         let end = hi.min(self.max_fds() - 1);
         let mut fd = from;
         loop {
@@ -458,7 +458,7 @@ impl<F: RcuRef> FdTable<F> {
     /// The lowest close-on-exec descriptor at or above `from`, its flag
     /// cleared and its file, if one is installed, detached (Linux
     /// do_close_on_exec, one descriptor per lock hold)
-    pub fn take_cloexec(&mut self, from: usize) -> Option<(usize, Option<F>)> {
+    fn take_cloexec(&mut self, from: usize) -> Option<(usize, Option<F>)> {
         let fd = find_next_bit(self.fdt.cloexec(), self.max_fds(), from);
         if fd >= self.max_fds() {
             return None;
@@ -494,7 +494,7 @@ impl<F: RcuRef> FdTable<F> {
 
     /// Slots a copy needs: through the last open descriptor, in whole
     /// words (Linux sane_fdtable_size)
-    pub fn sane_size(&self) -> usize {
+    fn sane_size(&self) -> usize {
         let max = self.max_fds();
         match find_last_bit(self.fdt.open(), max) {
             l if l < max => (l + 1).next_multiple_of(BITS),

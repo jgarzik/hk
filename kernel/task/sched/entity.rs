@@ -158,7 +158,7 @@ pub const RR_TICKS: u32 = 10;
 pub type TaskContext = <crate::arch::CurrentArch as crate::arch::ContextOps>::TaskContext;
 
 /// Number of priority levels (0-255)
-pub const NUM_PRIORITIES: usize = 256;
+const NUM_PRIORITIES: usize = 256;
 
 /// The fields of a task's entity owned by the lock of the run queue it
 /// is on (Linux plain sched_entity / sched_rt_entity fields under

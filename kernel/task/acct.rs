@@ -36,23 +36,23 @@ use crate::util::pod::IntoBytes;
 // Accounting Flags
 
 /// Process forked but didn't exec
-pub const AFORK: u8 = 0x01;
+const AFORK: u8 = 0x01;
 /// Used superuser privileges
-pub const ASU: u8 = 0x02;
+const ASU: u8 = 0x02;
 /// Dumped core
-pub const ACORE: u8 = 0x08;
+const ACORE: u8 = 0x08;
 /// Killed by a signal
-pub const AXSIG: u8 = 0x10;
+const AXSIG: u8 = 0x10;
 
 /// Accounting version
-pub const ACCT_VERSION: u8 = 3;
+const ACCT_VERSION: u8 = 3;
 
 // Accounting Record Structure (Linux ABI - acct_v3)
 
 /// Linux acct_v3 structure (64 bytes, every field naturally aligned)
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct AcctV3 {
+struct AcctV3 {
     /// Flags: AFORK, ASU, ACORE, AXSIG
     pub ac_flag: u8,
     /// Always ACCT_VERSION (3)
@@ -94,7 +94,7 @@ pub struct AcctV3 {
 }
 
 /// Size of acct_v3 record
-pub const ACCT_V3_SIZE: usize = core::mem::size_of::<AcctV3>();
+const ACCT_V3_SIZE: usize = core::mem::size_of::<AcctV3>();
 
 // Compile-time check that AcctV3 is 64 bytes
 const _: () = assert!(ACCT_V3_SIZE == 64);
@@ -133,7 +133,7 @@ fn nsec_to_ahz(ns: u64) -> u64 {
 
 /// comp_t: 13-bit mantissa, 3-bit base-8 exponent, rounded on the last
 /// bit shifted out; past its range 0xffff (Linux encode_comp_t)
-pub fn encode_comp_t(mut value: u64) -> u16 {
+fn encode_comp_t(mut value: u64) -> u16 {
     const MANTSIZE: u32 = 13;
     const EXPSIZE: u32 = 3;
     const MAXFRACT: u64 = (1 << MANTSIZE) - 1;

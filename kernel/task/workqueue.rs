@@ -90,7 +90,7 @@ use crate::task::sched::get_ticks;
 // Work Flags
 
 /// Work item state flags
-pub mod work_flags {
+mod work_flags {
     /// Work is pending execution
     pub const WORK_PENDING: u32 = 1 << 0;
     /// Work is currently executing

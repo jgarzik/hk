@@ -511,7 +511,7 @@ impl GlobalTaskTable {
     }
 
     /// The first thread of process `pid`
-    pub fn first_thread(&self, pid: Pid) -> Option<TaskRef> {
+    fn first_thread(&self, pid: Pid) -> Option<TaskRef> {
         match self.thread_list(pid) {
             Some(l) => l.front(),
             None => self.task(pid),
@@ -520,7 +520,7 @@ impl GlobalTaskTable {
 
     /// The thread after `t` in process `pid`'s list (Linux next_thread);
     /// None at the end or if `t` is not on it
-    pub fn next_thread(&self, pid: Pid, t: &Task) -> Option<TaskRef> {
+    fn next_thread(&self, pid: Pid, t: &Task) -> Option<TaskRef> {
         self.thread_list(pid)?.next(t)
     }
 

@@ -7,10 +7,10 @@
 //! leaving the CPU idle.
 
 /// Linux sched_rt_period_us default
-pub const RT_PERIOD_NS: u64 = crate::time::uapi::NSEC_PER_SEC as u64;
+const RT_PERIOD_NS: u64 = crate::time::uapi::NSEC_PER_SEC as u64;
 
 /// Linux sched_rt_runtime_us default
-pub const RT_RUNTIME_NS: u64 = 950_000_000;
+const RT_RUNTIME_NS: u64 = 950_000_000;
 
 /// A CPU's rt running time in its current period, under its rq lock
 pub struct RtBandwidth {

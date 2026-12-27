@@ -143,7 +143,7 @@ fn copy_args(
 }
 
 /// What the new image tells the program through the auxiliary vector
-pub struct ExecInfo<'a> {
+struct ExecInfo<'a> {
     /// Entry point (AT_ENTRY)
     pub entry: u64,
     /// Program headers in memory (AT_PHDR, AT_PHENT, AT_PHNUM)
@@ -609,7 +609,7 @@ fn check_unsafe_fs() -> (bool, Option<crate::fs::fsstruct::InExecGuard>) {
 /// Name, dumpability, credentials and personality flags a new image
 /// gets (Linux `begin_new_exec` sets them after `exec_mmap`, under
 /// `cred_guard_mutex` and `exec_update_lock`)
-pub struct ExecIdentity {
+struct ExecIdentity {
     pub name: [u8; 16],
     pub dumpable: u8,
     /// A secure exec (Linux `bprm->secureexec`)
@@ -1080,7 +1080,7 @@ fn exec_lookup(dirfd: i32, path: &[u8], flags: i32) -> KernelResult<crate::fs::P
 /// thread's release_task, then the leader's exit_state): any other
 /// thread still listed, a traced zombie until its tracer releases it,
 /// but the leader once it is a zombie
-pub fn exec_waits(me: &Task) -> bool {
+fn exec_waits(me: &Task) -> bool {
     TASKLIST
         .read()
         .threads(me.pid)
@@ -1092,7 +1092,7 @@ pub fn exec_waits(me: &Task) -> bool {
 /// its parent, exit signal and start time); the exited threads are
 /// removed from the table and returned, to be released by the caller
 /// after TASKLIST
-pub fn take_leadership(caller: &Task) -> Vec<TaskRef> {
+fn take_leadership(caller: &Task) -> Vec<TaskRef> {
     let (tgid, tid) = (caller.pid, caller.tid());
     // Room made before the write lock (nothing allocates under
     // TASKLIST): each thread of the group may be a removed zombie;
@@ -1223,7 +1223,7 @@ pub fn take_leadership(caller: &Task) -> Vec<TaskRef> {
 /// `mm`'s top-level table is loaded here. `syscall_nr` is the exec
 /// syscall's number, kept in the new frame (Linux start_thread),
 /// u64::MAX for an exec from the kernel.
-pub fn exec_replace_image(
+fn exec_replace_image(
     mm: crate::mm::MmRef,
     entry_point: u64,
     user_sp: u64,

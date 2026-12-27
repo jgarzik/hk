@@ -16,7 +16,7 @@ pub type Times = (u64, u64);
 
 /// Task `t`'s (utime_ns, stime_ns), adjusted (Linux
 /// task_cputime_adjusted); (0, 0) once it is reaped
-pub fn get_task_times(t: &Task) -> (u64, u64) {
+fn get_task_times(t: &Task) -> (u64, u64) {
     if t.pid_alive() {
         cputime::task_cputime_adjusted(t)
     } else {
@@ -26,7 +26,7 @@ pub fn get_task_times(t: &Task) -> (u64, u64) {
 
 /// Process `pid`'s (utime_ns, stime_ns), adjusted (Linux
 /// thread_group_cputime_adjusted)
-pub fn get_process_times(pid: Pid) -> (u64, u64) {
+fn get_process_times(pid: Pid) -> (u64, u64) {
     let table = TASKLIST.read();
     cputime::thread_group_cputime_adjusted(&table, pid)
 }
@@ -42,7 +42,7 @@ pub fn rusage_both(table: &GlobalTaskTable, pid: Pid) -> Times {
 }
 
 /// The calling process's children's CPU time (cutime, cstime)
-pub fn children_times() -> (u64, u64) {
+fn children_times() -> (u64, u64) {
     let table = TASKLIST.read();
     table
         .view(&current())
@@ -173,11 +173,11 @@ crate::pod!(Rusage {
 const _: () = assert!(core::mem::size_of::<Rusage>() == 144);
 
 /// RUSAGE_SELF - get resource usage of calling process
-pub const RUSAGE_SELF: i32 = 0;
+const RUSAGE_SELF: i32 = 0;
 /// RUSAGE_CHILDREN - get resource usage of terminated children
-pub const RUSAGE_CHILDREN: i32 = -1;
+const RUSAGE_CHILDREN: i32 = -1;
 /// RUSAGE_THREAD - get resource usage of calling thread
-pub const RUSAGE_THREAD: i32 = 1;
+const RUSAGE_THREAD: i32 = 1;
 
 /// sys_sysinfo - system-wide statistics: uptime, load averages, memory,
 /// swap and the number of tasks

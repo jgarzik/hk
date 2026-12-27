@@ -38,7 +38,7 @@ impl Uid {
     /// Superuser UID (`0`).
     pub const ROOT: Self = Self(0);
     /// Invalid / sentinel UID (`u32::MAX`, `-1` in `setre*`/`setres*`/`setfsuid`).
-    pub const INVALID: Self = Self(u32::MAX);
+    const INVALID: Self = Self(u32::MAX);
 
     /// Wrap a raw `u32` UID (at syscall/ABI or filesystem boundaries).
     #[inline]
@@ -93,7 +93,7 @@ impl Gid {
     /// Root GID (`0`).
     pub const ROOT: Self = Self(0);
     /// Invalid / sentinel GID (`u32::MAX`, `-1` in `setre*`/`setres*`/`setfsgid`).
-    pub const INVALID: Self = Self(u32::MAX);
+    const INVALID: Self = Self(u32::MAX);
 
     /// Wrap a raw `u32` GID (at syscall/ABI or filesystem boundaries).
     #[inline]
@@ -403,7 +403,7 @@ pub struct PreparedCred(Arc<Cred>);
 
 impl PreparedCred {
     /// Wrap a newly constructed [`Cred`] into a uniquely-owned draft.
-    pub fn from_cred(cred: Cred) -> Result<Self, KernelError> {
+    fn from_cred(cred: Cred) -> Result<Self, KernelError> {
         Ok(Self(try_arc(cred)?))
     }
 
@@ -816,13 +816,13 @@ pub fn transition_setfsgid(
 // Capability syscalls (capget, capset)
 
 /// Legacy 32-bit capability version
-pub const _LINUX_CAPABILITY_VERSION_1: u32 = 0x19980330;
+const _LINUX_CAPABILITY_VERSION_1: u32 = 0x19980330;
 /// Deprecated 64-bit capability version
-pub const _LINUX_CAPABILITY_VERSION_2: u32 = 0x20071026;
+const _LINUX_CAPABILITY_VERSION_2: u32 = 0x20071026;
 /// Current 64-bit capability version
-pub const _LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
+const _LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
 /// Number of u32s per capability set in version 3
-pub const _LINUX_CAPABILITY_U32S_3: usize = 2;
+const _LINUX_CAPABILITY_U32S_3: usize = 2;
 
 /// User-space capability header (for syscall ABI)
 ///

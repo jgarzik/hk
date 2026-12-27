@@ -125,7 +125,7 @@ impl Ucounts {
 
     /// The count is over `max`, an rlimit (Linux is_rlimit_overlimit:
     /// never for RLIM_INFINITY)
-    pub fn overlimit(&self, t: Ucount, max: u64) -> bool {
+    fn overlimit(&self, t: Ucount, max: u64) -> bool {
         max != super::rlimit::RLIM_INFINITY && self.get(t) > max
     }
 }
