@@ -5280,12 +5280,13 @@ with run-queue locks held, so it never wakes readers itself: it queues a
 lazy `irq_work` (`kmsg::WAKE_WORK`, Linux `wake_up_klogd_work`), drained
 from `update_process_times` -> `irq_work::tick()` with no locks held.
 Console deferred kicks (`console::KICK_WORK`, synchronized on unregister
-via `IrqWork::sync`) and deferred `fbcon` scanout flushes
+via `console::IN_KICK` with `SeqCst` ordering against `CONSOLE_REGISTRY`)
+and deferred `fbcon` scanout flushes
 (`fbcon::FBCON_FLUSH_IRQ_WORK`) use the same per-CPU lock-free `irq_work`
-facility (`irq_work.rs`: lock-free MPSC `LList`s `RAISED` and `LAZY` per
-CPU; `claim` `AcqRel` `fetch_or` pairs with `single`'s `SeqCst` fence;
-non-lazy work raises `IRQ_WORK_VECTOR` on x86-64 / `SGI_IRQ_WORK` on
-aarch64).
+facility (`irq_work.rs`: lock-free MPSC `LList`s `RAISED_LIST` and
+`LAZY_LIST` per CPU; `claim` `AcqRel` `fetch_or` pairs with `single`'s
+`SeqCst` fence; non-lazy work raises `IRQ_WORK_VECTOR` on x86-64 /
+`SGI_IRQ_WORK` on aarch64).
 
 **Rate limits** (`util/ratelimit.rs`, Linux lib/ratelimit.c): a
 `RatelimitState` (a caller's static: `buffer_io_error`,
@@ -7150,7 +7151,7 @@ Correct uses of atomics in hk:
 | `Mm` & `AddressSpace` (`mm/`) | `rss_pages`, `swap_ents`, `oom_skip`, `nrpages`, `wb_err`, `last_read_index`, `BG_LIMIT`/`DIRTY_LIMIT` | Lock-free counters/errseq and packed writeback limits; `last_read_index` stores only on change |
 | `Zone`, `Lruvec`, `SwapInfo`, `NUMA` (`mm/`) | `Lruvec.nr`, `SwapInfo.{inuse, flags}`, `TOTAL_SWAP_PAGES`, `CPU_NODE`, `NODE_ONLINE_MASK` | Single-writer `Sole::sole_add` under lock (`Lruvec.lock`, `SwapInfo.map`, `SWAP_INFO`); boot-immutable per-CPU `CPU_NODE` and `NODE_ONLINE_MASK` read lock-free |
 | `sync/` (`rcu`, `mutex`, `rwsem`, `waitqueue`, `lockdep`) | `GP_SEQ`, `Mutex.owner`, `RwSem.count`, `WaitEntry.wq`, `QSpinLock`/`QRwLock` words | Lock-free fast paths and RCU grace-period publication (Release/Acquire, `SeqCst` fence in `rcu::synchronize`); `GP_SEQ` uses single-writer store |
-| Top-level `kernel/*.rs` | `cpu::NR_CPU_IDS`, `irq::KSTAT`, `irq_work::{RAISED, LAZY, IrqWork.flags}`, `uaccess` `pagefault_disabled`, `trace` event flags & `TP_PRINTK`/`DROPPED`, `system_state::STATE`, `cmdline::SAVED_LEN`, `ksysfs` `UEVENT_SEQNUM`, `power::C_A_D` | Lock-free MPSC llists + `PENDING`/`BUSY` state machine (`AcqRel` claim + `SeqCst` fence in `irq_work::single`); Release/Acquire publication for `NR_CPU_IDS` and trace event flags; single-writer `Sole` for `KSTAT`/pagefault depth; Relaxed stats and boot-once flags |
+| Top-level `kernel/*.rs` | `cpu::NR_CPU_IDS`, `irq::KSTAT`, `irq_work::{RAISED_LIST, LAZY_LIST, IrqWork.flags}`, `console::IN_KICK`, `uaccess` `pagefault_disabled`, `trace` event flags & `TP_PRINTK`/`DROPPED`, `system_state::STATE`, `cmdline::SAVED_LEN`, `ksysfs` `UEVENT_SEQNUM`, `power::C_A_D` | Lock-free MPSC llists + `PENDING`/`BUSY` state machine (`AcqRel` claim + `SeqCst` fence in `irq_work::single`); `SeqCst`/`Release` drain counter (`IN_KICK`) for global singleton `KICK_WORK`; Release/Acquire publication for `NR_CPU_IDS` and trace event flags; single-writer `Sole` for `KSTAT`/pagefault depth; Relaxed stats and boot-once flags |
 | `arch/` (`x86_64`, `aarch64`) | `MmContext.arch.id`, `AsidAlloc.active`, `tlb_gen`, `cpumask`, `PerCpuCommon.preempt_count` | Release/Acquire ASID generation/publication, one cache-line-padded `ActiveSlot` per CPU for the active ASIDs, `SeqCst` `tlb_gen`, local unlocked `preempt_count` |
 | `time/` (`timer`, `hrtimer`, `cpu_timer`, `watchdog`, `time`) | `TimerList.pending`, `HrTimer.{base, pending}`, `SOFT_ACTIVATED`, `GroupCputimer.{active, sums, next}`, `Task.cpu_next`, `TimeKeeper` `SeqCount` + `spin::Once<ClockConfig>` | `Acquire`/`Release` on `HrTimer.base` (with `MIGRATION_BASE`) and `GroupCputimer.active`; `fetch_max` on `GroupCputimer.sums`; Relaxed pending/hint reads |
 | `ns/` (`common`, `net`, `user`, `inum`) | `NsCommon.{active, stashed, linked}`, `NetNamespace.{next_ifindex, dev_addr_genid}`, `NS_ID`, `memfd_noexec` | Lock-free active refcount and RCU-stashed dentry CAS; RTNL-serialized `Sole` for `next_ifindex`/`dev_addr_genid`; Release/Acquire sysctl flags |

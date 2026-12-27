@@ -287,10 +287,11 @@ impl<O: UniqueOwner> RcuIdr<O> {
         }
     }
 
-    /// Current cyclic allocation cursor under `O`.
-    pub fn cursor(&self, _owner: &O) -> u32 {
+    /// Current cyclic allocation cursor under `O` (stored as `u64` so
+    /// advancing past `u32::MAX` never truncates or wraps ambiguously).
+    pub fn cursor(&self, _owner: &O) -> u64 {
         // SAFETY: `O` is uniquely held by its lock, excluding writers.
-        unsafe { *self.idr.next.get() as u32 }
+        unsafe { *self.idr.next.get() }
     }
 
     /// Set the cyclic allocation cursor under `O`.

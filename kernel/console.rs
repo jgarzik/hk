@@ -24,6 +24,7 @@ use crate::fs::seq_file::SeqBuf;
 use crate::irq_work::IrqWork;
 use crate::sync::IrqSpinlock;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicUsize, Ordering, fence};
 
 /// Maximum number of console drivers that can be registered
 const MAX_CONSOLES: usize = 8;
@@ -568,7 +569,7 @@ fn register_console_ref(console: ConsoleRef, flags: ConsoleFlags) -> bool {
     .unwrap_or_else(|| (RegisterOutcome::rejected(), [const { None }; MAX_CONSOLES]));
 
     if removed_boots.iter().any(Option::is_some) {
-        KICK_WORK.sync();
+        wait_for_kick_drain();
     }
     drop(removed_boots);
 
@@ -606,9 +607,9 @@ pub fn unregister_console(name: &str) -> bool {
     };
     let was_removed = removed.is_some();
     if was_removed {
-        // Wait for any in-flight `KICK_WORK` IRQ holding a snapshot to finish
-        // before dropping `removed` / `con`.
-        KICK_WORK.sync();
+        // Wait for any in-flight `KICK_WORK` callback holding a snapshot to
+        // finish before dropping `removed` / `con`.
+        wait_for_kick_drain();
         crate::tty::console_active_changed();
     }
     drop(con);
@@ -618,7 +619,7 @@ pub fn unregister_console(name: &str) -> bool {
 
 /// RAII registration guard for a dynamically registered `.ko` console driver.
 /// Dropping the guard flushes and unregisters the console, waits for any
-/// in-flight `tick()` snapshot to finish, and drops the `Arc` outside all locks.
+/// in-flight `KICK_WORK` snapshot to finish, and drops the `Arc` outside all locks.
 pub struct ConsoleReg {
     console: Option<Arc<dyn ConsoleDriver>>,
 }
@@ -639,7 +640,7 @@ impl Drop for ConsoleReg {
         });
         if let Some((found, removed)) = res {
             if removed.is_some() {
-                KICK_WORK.sync();
+                wait_for_kick_drain();
                 crate::tty::console_active_changed();
             }
             drop(found);
@@ -735,12 +736,35 @@ pub(crate) fn console_write_oops_raw(data: &[u8]) {
     }
 }
 
+/// Number of CPUs currently inside `KICK_WORK` holding a console snapshot.
+///
+/// `KICK_WORK` is a global singleton shared across all consoles and may be
+/// re-queued by another console while one console unregisters, so `IrqWork::sync`
+/// cannot safely drain it (an overlapping execution on another CPU could clear
+/// `BUSY` early, or continuous prints could keep `PENDING` set). Instead,
+/// `KICK_WORK` increments `IN_KICK` (`SeqCst`) before taking `CONSOLE_REGISTRY`
+/// and decrements it (`Release`) after dropping `snapshot`, paired with the
+/// `SeqCst` fence in [`wait_for_kick_drain`].
+static IN_KICK: AtomicUsize = AtomicUsize::new(0);
+
+/// Wait until every in-flight `KICK_WORK` callback that may have snapshotted a
+/// just-unregistered console has dropped its snapshot.
+fn wait_for_kick_drain() {
+    fence(Ordering::SeqCst);
+    while IN_KICK.load(Ordering::Acquire) != 0 {
+        core::hint::spin_loop();
+    }
+}
+
 /// Deferred console kick (lazy `irq_work`, interrupt context, no lock held).
 static KICK_WORK: IrqWork = IrqWork::new_lazy(|_| {
+    IN_KICK.fetch_add(1, Ordering::SeqCst);
     let snapshot = CONSOLE_REGISTRY.lock().enabled_consoles_snapshot();
     for console in snapshot.iter().flatten() {
         console.as_driver().kick();
     }
+    drop(snapshot);
+    IN_KICK.fetch_sub(1, Ordering::Release);
 });
 
 /// From a console's write (any context, any lock held, run-queue locks

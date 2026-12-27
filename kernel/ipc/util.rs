@@ -215,15 +215,15 @@ impl<T> IpcIdsInner<T> {
         Some(unsafe { &*crate::util::addr::word::<T>(raw).cast_const() })
     }
 
-    /// Clone an `Arc<T>` for the object at slot `idx` while `self` is locked.
-    fn get_arc(&self, idx: u32) -> Option<Arc<T>> {
-        let raw = self.ipcs_idr.find(idx)?;
-        let ptr = crate::util::addr::word::<T>(raw).cast_const();
-        // SAFETY: every entry in `ipcs_idr` is a live `Arc::into_raw` owned by
-        // `self` until removed or destroyed.
+    /// Clone an `Arc<T>` from a borrowed reference returned by [`Self::get`]
+    /// while `self` is locked, avoiding a second IDR lookup.
+    fn clone_arc(&self, obj: &T) -> Arc<T> {
+        let ptr = core::ptr::from_ref(obj);
+        // SAFETY: `obj` was borrowed from a live `Arc::into_raw` entry owned
+        // by `self.ipcs_idr` while the table lock is held.
         unsafe {
             Arc::increment_strong_count(ptr);
-            Some(Arc::from_raw(ptr))
+            Arc::from_raw(ptr)
         }
     }
 
@@ -344,7 +344,7 @@ impl<T: IpcObject> IpcIds<T> {
         if let Some(obj) = inner.get(idx) {
             let perm = obj.perm();
             if perm.lock.lock().id == id && !perm.is_deleted() {
-                return inner.get_arc(idx);
+                return Some(inner.clone_arc(obj));
             }
         }
         None
@@ -431,7 +431,7 @@ impl<T: IpcObject> IpcIds<T> {
             && let Some(obj) = inner.get(idx)
             && !obj.perm().is_deleted()
         {
-            return inner.get_arc(idx);
+            return Some(inner.clone_arc(obj));
         }
         None
     }
@@ -507,7 +507,7 @@ impl<T: IpcObject> IpcIds<T> {
         let obj = inner.get(idx)?;
         let perm = obj.perm();
         let id = perm.lock.lock().id;
-        (!perm.is_deleted()).then(|| (inner.get_arc(idx).expect("locked IDR entry"), id))
+        (!perm.is_deleted()).then(|| (inner.clone_arc(obj), id))
     }
 
     /// The highest index in use, -1 if none (Linux ipc_get_maxidx)

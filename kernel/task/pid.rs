@@ -153,16 +153,17 @@ pub struct Pid {
     /// `release_numbers`; Linux `alloc_pid`'s `ns_ref_active_get` /
     /// `free_pid`'s `ns_ref_active_put`). Protected by `PIDMAP_LOCK`.
     active_ns: LockedBy<Option<crate::ns::NsActive<PidNamespace>>, PidMapTable>,
-    /// The hash holds a reference to it (one, taken as it is hashed:
-    /// Linux alloc_pid's count), dropped through `put_rcu` once it is
-    /// unhashed (`release_numbers`); protected by `PIDMAP_LOCK`.
+    /// The IDR holds one reference to this `Pid` (taken on publish in
+    /// `alloc_pid_nr`: Linux `alloc_pid`'s count), dropped through `put_rcu`
+    /// once removed from every namespace IDR (`release_numbers`); protected
+    /// by `PIDMAP_LOCK`.
     hash_ref: LockedBy<bool, PidMapTable>,
-    /// References dropped a grace period late (Linux delayed_put_pid):
+    /// References dropped a grace period late (Linux `delayed_put_pid`):
     /// a process's group or session link, read by RCU readers of
-    /// `SignalStruct.pgrp`/`session`, and the hash's own once it is unhashed,
-    /// read by RCU walkers of the hash (`put_rcu`); several may go in
-    /// one. Its drop may so run in `rcuc/N`, preemption off
-    /// (`release_numbers`: spin leaves only).
+    /// `SignalStruct.pgrp`/`session`, and the IDR's own reference once
+    /// removed, read by RCU lookups of `PidNamespace.idr` (`put_rcu`);
+    /// several may go in one. Its drop may so run in `rcuc/N`, preemption
+    /// off (`release_numbers`: spin leaves only).
     puts: crate::sync::rcu::RcuPuts,
 }
 
@@ -372,7 +373,7 @@ pub fn alloc_pid_nr(ns: &Arc<PidNamespace>, set_tid: &[u32]) -> Result<Arc<Pid>,
                         nr
                     }
                     None => {
-                        let pid_min = if u.ns.idr.cursor(&g) > RESERVED_PIDS {
+                        let pid_min = if u.ns.idr.cursor(&g) > u64::from(RESERVED_PIDS) {
                             RESERVED_PIDS.min(limit - 1)
                         } else {
                             1
@@ -718,11 +719,11 @@ impl Pid {
 }
 
 impl Drop for Pid {
-    /// Give its numbers back if it never got into the hash
-    /// (`alloc_pid_nr` failing to make its `Arc`); a hashed one is
-    /// dropped only after `release_numbers`, the hash holding a
-    /// reference until then. Fast-path skips `PIDMAP_LOCK` when already
-    /// unhashed (P2-22).
+    /// Release any numbers still published in namespace IDRs (a published
+    /// `Pid` is normally dropped only after `release_numbers`, since the IDR
+    /// holds a reference until then; an `alloc_pid_nr` failure before publish
+    /// leaves `active_ns == None`). Fast-path skips `PIDMAP_LOCK` when
+    /// already released (P2-22).
     fn drop(&mut self) {
         if self.active_ns.get_mut().is_none() {
             return;

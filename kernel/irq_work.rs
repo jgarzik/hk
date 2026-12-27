@@ -91,29 +91,17 @@ impl IrqWork {
     /// Wait until any queued or in-progress execution of `self` completes
     /// (`BUSY` clear; Linux `irq_work_sync`).
     ///
-    /// Must be called with interrupts enabled once SMP is running.
+    /// Callers must ensure no new [`IrqWork::queue`] calls can occur on `self`
+    /// before calling `sync()` (matching Linux `irq_work_sync`); otherwise a
+    /// concurrent re-execution on another CPU could clear `BUSY` while still
+    /// running. Must be called with interrupts enabled once SMP is running.
+    #[cfg(test)]
     pub fn sync(&self) {
-        #[cfg(not(test))]
-        {
-            if crate::sync::irqs_disabled() {
-                // Early single-CPU boot before interrupts are enabled: no
-                // remote CPU can be executing `self`, and a pending entry on
-                // CPU 0 has not started its callback yet.
-                debug_assert!(crate::cpu::num_online_cpus() <= 1);
-                return;
-            }
-            while self.flags.load(Ordering::Acquire) & BUSY != 0 {
-                core::hint::spin_loop();
-            }
-        }
-        #[cfg(test)]
-        {
-            // Host unit tests have no background tick thread to drain queued
-            // LAZY items; spin only if a callback is actively executing
-            // (`BUSY` set and `PENDING` cleared).
-            while self.flags.load(Ordering::Acquire) & (PENDING | BUSY) == BUSY {
-                core::hint::spin_loop();
-            }
+        // Host unit tests have no background tick thread to drain queued
+        // LAZY items; spin only if a callback is actively executing
+        // (`BUSY` set and `PENDING` cleared).
+        while self.flags.load(Ordering::Acquire) & (PENDING | BUSY) == BUSY {
+            core::hint::spin_loop();
         }
     }
 }
