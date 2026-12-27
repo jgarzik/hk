@@ -40,14 +40,7 @@ struct NullfsSuperOps;
 impl SuperOps for NullfsSuperOps {
     /// Linux simple_statfs
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok({
-            StatFs {
-                f_type: NULL_FS_MAGIC,
-                f_bsize: crate::mm::PAGE_SIZE,
-                f_namelen: 255,
-                ..StatFs::default()
-            }
-        })
+        crate::fs::libfs::simple_statfs(NULL_FS_MAGIC)
     }
 }
 

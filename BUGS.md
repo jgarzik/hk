@@ -1558,12 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **fs: tracefs and debugfs duplicate their superblock plumbing** (C4).
-  `fs/filesystems/tracefs.rs` and `fs/filesystems/debugfs.rs` carry
-  identical `FsInfo`, option struct, `OPT_SPECS`, `parse_opts`, remount,
-  `fill_super` and `kill_sb`; many filesystems hand-write the same
-  `StatFs`. Add libfs helpers: a uid/gid/mode options type and
-  `simple_statfs(magic)` (Linux simple_statfs).
 - **mm: file `i_mmap` reuses `AnonVma`** (C4). `AddressSpace.i_mmap`
   (`mm/cache/filemap.rs`) is an `AnonVma` with `Avc.is_file` switching
   offset semantics, so every `AddressSpace::new` allocates an

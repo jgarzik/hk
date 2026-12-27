@@ -23,15 +23,13 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use crate::fs::KernelError;
-use crate::fs::dentry::{Dentry, DentryRef};
+use crate::fs::dentry::DentryRef;
 use crate::fs::filesystems::kernfs::sysfs;
-use crate::fs::fs_parse::{OptSpec, OptVal, UnknownOptPolicy, fs_parse_bytes};
-use crate::fs::inode::{Inode, InodeAttr, InodeMode, InodeOps, InodeRef};
+use crate::fs::fs_parse::UnknownOptPolicy;
+use crate::fs::inode::{Inode, InodeAttr, InodeOps, InodeRef};
 use crate::fs::libfs::{self, PinnedFs, SimpleFileData, SimpleFs};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
-use crate::sync::Spinlock;
 use crate::task::Cred;
-use crate::util::kalloc::try_arc;
 
 /// A tracefs file's operations (Linux the file_operations and i_private
 /// given to tracefs_create_file); backed by [`libfs::SimpleFileOps`].
@@ -194,115 +192,40 @@ impl SuperOps for TracefsSops {
     }
 
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok(StatFs {
-            f_type: TRACEFS_MAGIC,
-            f_bsize: crate::mm::PAGE_SIZE,
-            f_namelen: 255,
-            ..StatFs::default()
-        })
+        libfs::simple_statfs(TRACEFS_MAGIC)
     }
 
     /// Linux tracefs_parse_param + tracefs_apply_options(remount): uid=,
     /// gid=, mode= (octal) set the root's, only those given; any other
-    /// option is EINVAL (vfs_parse_fs_param: "Unknown parameter")
+    /// option is EINVAL (vfs_parse_fs_param: "Unknown parameter"); a new
+    /// owner or group also propagates to every inode, clearing PERM_SET
     fn remount(&self, sb: &SuperBlock, _ro: bool, data: &[u8]) -> Result<(), KernelError> {
-        let o = parse_opts(data)?;
-        // tracefs_reconfigure: the superblock's options are the new ones,
-        // all of them (structure copy), then those given applied
-        let new = (
-            o.uid.unwrap_or(0),
-            o.gid.unwrap_or(0),
-            o.mode.unwrap_or(TRACEFS_DEFAULT_MODE),
-        );
-        with_fsi(sb, |f| *f.0.lock() = new);
-        apply_options(sb, &o)
+        let o =
+            libfs::simple_remount_opts(sb, data, UnknownOptPolicy::Reject, TRACEFS_DEFAULT_MODE)?;
+        if o.uid.is_none() && o.gid.is_none() {
+            return Ok(());
+        }
+        crate::fs::inode::for_each_sb_inode(sb, &mut |i| {
+            if let Some(t) = ti(i) {
+                if let Some(u) = o.uid {
+                    t.flags().fetch_and(!UID_PERM_SET, Ordering::AcqRel);
+                    i.set_uid(u);
+                }
+                if let Some(g) = o.gid {
+                    t.flags().fetch_and(!GID_PERM_SET, Ordering::AcqRel);
+                    i.set_gid(g);
+                }
+            }
+            true
+        });
+        Ok(())
     }
 
     /// Linux tracefs_show_options: uid, gid when not 0, mode when not
     /// the default
     fn show_options(&self, sb: &SuperBlock, out: &mut Vec<u8>) {
-        let Some((uid, gid, mode)) = with_fsi(sb, |f| *f.0.lock()) else {
-            return;
-        };
-        libfs::simple_show_uid_gid_mode(out, uid, gid, mode, TRACEFS_DEFAULT_MODE);
+        libfs::simple_show_opts(sb, out, TRACEFS_DEFAULT_MODE);
     }
-}
-
-/// The superblock's mount options (Linux tracefs_fs_info in s_fs_info:
-/// uid, gid, mode), a spin leaf: replaced by each mount or remount,
-/// read by show_options
-struct FsInfo(Spinlock<(u32, u32, u16)>);
-
-impl crate::fs::superblock::SuperBlockData for FsInfo {}
-
-/// `f` on the superblock's options
-fn with_fsi<R>(sb: &SuperBlock, f: impl FnOnce(&FsInfo) -> R) -> Option<R> {
-    sb.fs_info::<FsInfo>().map(|o| f(&o))
-}
-
-/// Linux tracefs_apply_options(sb, true): the root's mode, owner and
-/// group as given; a new owner or group goes to every inode, which
-/// follows the root's again (its PERM_SET flag cleared)
-fn apply_options(sb: &SuperBlock, o: &TraceOpts) -> Result<(), KernelError> {
-    let root = sb
-        .get_root()
-        .and_then(|r| r.get_inode())
-        .ok_or(KernelError::Io)?;
-    if let Some(m) = o.mode {
-        root.set_mode_perm(m);
-    }
-    if let Some(u) = o.uid {
-        root.set_uid(u);
-    }
-    if let Some(g) = o.gid {
-        root.set_gid(g);
-    }
-    if o.uid.is_none() && o.gid.is_none() {
-        return Ok(());
-    }
-    crate::fs::inode::for_each_sb_inode(sb, &mut |i| {
-        if let Some(t) = ti(i) {
-            if let Some(u) = o.uid {
-                t.flags().fetch_and(!UID_PERM_SET, Ordering::AcqRel);
-                i.set_uid(u);
-            }
-            if let Some(g) = o.gid {
-                t.flags().fetch_and(!GID_PERM_SET, Ordering::AcqRel);
-                i.set_gid(g);
-            }
-        }
-        true
-    });
-    Ok(())
-}
-
-/// tracefs's mount options (Linux tracefs_fs_info: each set if given)
-#[derive(Default)]
-struct TraceOpts {
-    uid: Option<u32>,
-    gid: Option<u32>,
-    mode: Option<u16>,
-}
-
-const OPT_SPECS: &[OptSpec] = &[
-    OptSpec::u32("uid"),
-    OptSpec::u32("gid"),
-    OptSpec::octal_mode("mode"),
-];
-
-/// Linux tracefs_param_specs (fsparam_uid, fsparam_gid, fsparam_u32oct)
-fn parse_opts(data: &[u8]) -> Result<TraceOpts, KernelError> {
-    let mut o = TraceOpts::default();
-    fs_parse_bytes(data, OPT_SPECS, UnknownOptPolicy::Reject, |k, v| {
-        match (k, v) {
-            ("uid", OptVal::U32(u)) => o.uid = Some(u),
-            ("gid", OptVal::U32(g)) => o.gid = Some(g),
-            ("mode", OptVal::OctalMode(m)) => o.mode = Some(m),
-            _ => return Err(KernelError::InvalidArgument),
-        }
-        Ok(())
-    })?;
-    Ok(o)
 }
 
 static TRACEFS_SOPS: TracefsSops = TracefsSops;
@@ -310,20 +233,7 @@ static TRACEFS_SOPS: TracefsSops = TracefsSops;
 /// Linux tracefs_fill_super: simple_fill_super's root directory (inode
 /// 1), then tracefs_apply_options(sb, false): the default mode
 fn fill_super(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
-    sb.set_d_op(&libfs::SIMPLE_DOPS);
-    let fsi = FsInfo(Spinlock::new((0, 0, TRACEFS_DEFAULT_MODE)));
-    sb.set_fs_info(crate::fs::superblock::FsInfo::new(try_arc(fsi)?)?);
-    let mode = InodeMode::directory(TRACEFS_DEFAULT_MODE);
-    let ri = libfs::simple_new_inode(
-        Some(sb),
-        1,
-        mode,
-        (0, 0),
-        &TRACEFS_IOPS,
-        SimpleFileData::new(None),
-    )?;
-    sb.set_root(DentryRef::new(Dentry::new_root(ri, Arc::downgrade(sb)))?);
-    Ok(())
+    libfs::simple_fill_super(sb, TRACEFS_DEFAULT_MODE, &TRACEFS_IOPS)
 }
 
 /// One superblock for every mount (Linux tracefs_get_tree:
@@ -336,16 +246,8 @@ fn mount(
     Ok(sb)
 }
 
-/// tracefs's kill_sb: kill_anon_super, then its options freed (Linux
-/// kill_anon_super alone, leaking the tracefs_fs_info its fill took
-/// from the fs_context)
-fn kill_sb(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
-    crate::fs::superblock::kill_anon_super(sb, g);
-    sb.kill_fs_info();
-}
-
 pub static TRACEFS_TYPE: FileSystemType =
-    FileSystemType::new_static("tracefs", fs_flags::FS_PSEUDO, mount, kill_sb);
+    FileSystemType::new_static("tracefs", fs_flags::FS_PSEUDO, mount, libfs::simple_kill_sb);
 
 /// Linux tracefs_init: /sys/kernel/tracing to mount it on, the type
 pub fn init() {
@@ -356,6 +258,8 @@ pub fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::dentry::Dentry;
+    use crate::fs::inode::InodeMode;
     use crate::fs::iov_iter::{IovDest, IovSource};
 
     struct Nop;

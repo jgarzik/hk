@@ -850,12 +850,7 @@ struct AutofsSuperOps;
 
 impl SuperOps for AutofsSuperOps {
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok(StatFs {
-            f_type: AUTOFS_SUPER_MAGIC,
-            f_bsize: crate::mm::PAGE_SIZE,
-            f_namelen: 255,
-            ..StatFs::default()
-        })
+        crate::fs::libfs::simple_statfs(AUTOFS_SUPER_MAGIC)
     }
 
     fn show_options(&self, sb: &SuperBlock, out: &mut Vec<u8>) {

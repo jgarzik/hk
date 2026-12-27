@@ -4080,10 +4080,11 @@ and hold count; Linux pin_fs_lock) is a spin leaf, thread context only
 (never taken in IRQ context, so no IRQ class): the check, the
 install and the count are one hold; the mount is made and put with it
 released.
-tracefs's mount options (`FsInfo`, Linux tracefs_fs_info) are a spin
-leaf, thread context only (never taken in IRQ context, so no IRQ
-class), replaced by a mount or remount and read by show_options; the
-owner an inode takes from the root (Linux set_tracefs_inode_owner) is
+tracefs's and debugfs's mount options (`libfs::SimpleFsInfo`, Linux
+tracefs_fs_info / debugfs_fs_info) are a spin leaf, thread context only
+(never taken in IRQ context, so no IRQ class), replaced by a mount or
+remount (`libfs::simple_remount_opts`) and read by `libfs::simple_show_opts`; the
+owner an inode takes from the root in tracefs (Linux set_tracefs_inode_owner) is
 written with no lock, by permission (an RCU walk's too) and getattr,
 from the root's ids and the inode's PERM_SET flags (atomics, as Linux
 writes i_uid there), the root's inode borrowed with no reference under
@@ -4094,8 +4095,8 @@ from an inode's RCU-freed data); a uid=/gid= remount walks the superblock's inod
 (`for_each_sb_inode`, Linux the tracefs_inodes RCU list) setting them.
 debugfs (`fs/filesystems/debugfs.rs`, Linux fs/debugfs) makes its entries the same
 way (`libfs::simple_create` under the parent's `i_rwsem`, its kernel
-mount a `PinnedFs`) and removes none; its mount options are a spin leaf
-like tracefs's. Its bool and u32 files read and write their values
+mount a `PinnedFs`) and removes none; its mount options share
+`libfs::SimpleFsInfo`. Its bool and u32 files read and write their values
 (the fault-injection knobs, `mm::fault_inject`) as atomics, with no
 lock, as Linux reads and writes the plain variables; the allocators
 read the knobs lock-free.

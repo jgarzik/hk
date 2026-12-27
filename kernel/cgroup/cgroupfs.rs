@@ -677,12 +677,7 @@ pub struct CgroupfsSuperOps;
 
 impl SuperOps for CgroupfsSuperOps {
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok(StatFs {
-            f_type: CGROUP2_SUPER_MAGIC,
-            f_bsize: crate::mm::PAGE_SIZE,
-            f_namelen: 255,
-            ..StatFs::default()
-        })
+        crate::fs::libfs::simple_statfs(CGROUP2_SUPER_MAGIC)
     }
 
     fn remount(&self, sb: &SuperBlock, ro: bool, data: &[u8]) -> Result<(), KernelError> {

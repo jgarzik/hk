@@ -23,14 +23,12 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::fs::KernelError;
-use crate::fs::dentry::{Dentry, DentryRef};
+use crate::fs::dentry::DentryRef;
 use crate::fs::filesystems::kernfs::sysfs;
-use crate::fs::fs_parse::{OptSpec, OptVal, UnknownOptPolicy, fs_parse_bytes};
-use crate::fs::inode::InodeMode;
+use crate::fs::fs_parse::UnknownOptPolicy;
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::libfs::{self, PinnedFs, SimpleFileData, SimpleFs};
+use crate::fs::libfs::{self, PinnedFs, SimpleFs};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
-use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 
 /// A debugfs file's operations (Linux the file_operations and data
@@ -146,64 +144,6 @@ pub fn create_u32(
     create_file(name, perm, parent, try_arc(DebugU32(v))?)
 }
 
-/// The superblock's mount options (Linux debugfs_fs_info: uid, gid,
-/// mode), a spin leaf: replaced by each mount or remount, read by
-/// show_options
-struct FsInfo(Spinlock<(u32, u32, u16)>);
-
-impl crate::fs::superblock::SuperBlockData for FsInfo {}
-
-/// debugfs's mount options, each set if given (Linux debugfs_fs_info's
-/// fields and its `opts` bits)
-#[derive(Default)]
-struct DebugOpts {
-    uid: Option<u32>,
-    gid: Option<u32>,
-    mode: Option<u16>,
-}
-
-const OPT_SPECS: &[OptSpec] = &[
-    OptSpec::u32("uid"),
-    OptSpec::u32("gid"),
-    OptSpec::octal_mode("mode"),
-];
-
-/// Linux debugfs_parse_param: uid=, gid=, mode= (octal), source=;
-/// anything else ignored ("traditionally debugfs has ignored all mount
-/// options"), a bad value EINVAL
-fn parse_opts(data: &[u8]) -> Result<DebugOpts, KernelError> {
-    let mut o = DebugOpts::default();
-    fs_parse_bytes(data, OPT_SPECS, UnknownOptPolicy::Ignore, |k, v| {
-        match (k, v) {
-            ("uid", OptVal::U32(u)) => o.uid = Some(u),
-            ("gid", OptVal::U32(g)) => o.gid = Some(g),
-            ("mode", OptVal::OctalMode(m)) => o.mode = Some(m),
-            _ => return Err(KernelError::InvalidArgument),
-        }
-        Ok(())
-    })?;
-    Ok(o)
-}
-
-/// Linux _debugfs_apply_options(sb, true): the root's mode, owner and
-/// group, only those given
-fn apply_options(sb: &SuperBlock, o: &DebugOpts) -> Result<(), KernelError> {
-    let root = sb
-        .get_root()
-        .and_then(|r| r.get_inode())
-        .ok_or(KernelError::Io)?;
-    if let Some(m) = o.mode {
-        root.set_mode_perm(m);
-    }
-    if let Some(u) = o.uid {
-        root.set_uid(u);
-    }
-    if let Some(g) = o.gid {
-        root.set_gid(g);
-    }
-    Ok(())
-}
-
 struct DebugfsSops;
 
 impl SuperOps for DebugfsSops {
@@ -212,36 +152,21 @@ impl SuperOps for DebugfsSops {
     }
 
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok(StatFs {
-            f_type: DEBUGFS_MAGIC,
-            f_bsize: crate::mm::PAGE_SIZE,
-            f_namelen: 255,
-            ..StatFs::default()
-        })
+        libfs::simple_statfs(DEBUGFS_MAGIC)
     }
 
     /// Linux debugfs_reconfigure: the superblock's options are the new
-    /// ones (structure copy), then those given applied
+    /// ones (structure copy), then those given applied; unknown options
+    /// are ignored ("traditionally debugfs has ignored all mount options")
     fn remount(&self, sb: &SuperBlock, _ro: bool, data: &[u8]) -> Result<(), KernelError> {
-        let o = parse_opts(data)?;
-        let new = (
-            o.uid.unwrap_or(0),
-            o.gid.unwrap_or(0),
-            o.mode.unwrap_or(DEBUGFS_DEFAULT_MODE),
-        );
-        if let Some(f) = sb.fs_info::<FsInfo>() {
-            *f.0.lock() = new;
-        }
-        apply_options(sb, &o)
+        libfs::simple_remount_opts(sb, data, UnknownOptPolicy::Ignore, DEBUGFS_DEFAULT_MODE)
+            .map(|_| ())
     }
 
     /// Linux debugfs_show_options: uid, gid when not 0, mode when not
     /// the default
     fn show_options(&self, sb: &SuperBlock, out: &mut Vec<u8>) {
-        let Some((uid, gid, mode)) = sb.fs_info::<FsInfo>().map(|f| *f.0.lock()) else {
-            return;
-        };
-        libfs::simple_show_uid_gid_mode(out, uid, gid, mode, DEBUGFS_DEFAULT_MODE);
+        libfs::simple_show_opts(sb, out, DEBUGFS_DEFAULT_MODE);
     }
 }
 
@@ -250,19 +175,7 @@ static DEBUGFS_SOPS: DebugfsSops = DebugfsSops;
 /// Linux debugfs_fill_super: simple_fill_super's root directory (inode
 /// 1), then debugfs_apply_options: the default mode, owned by root
 fn fill_super(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
-    sb.set_d_op(&libfs::SIMPLE_DOPS);
-    let fsi = FsInfo(Spinlock::new((0, 0, DEBUGFS_DEFAULT_MODE)));
-    sb.set_fs_info(crate::fs::superblock::FsInfo::new(try_arc(fsi)?)?);
-    let ri = libfs::simple_new_inode(
-        Some(sb),
-        1,
-        InodeMode::directory(DEBUGFS_DEFAULT_MODE),
-        (0, 0),
-        &libfs::SIMPLE_INODE_OPS,
-        SimpleFileData::new(None),
-    )?;
-    sb.set_root(DentryRef::new(Dentry::new_root(ri, Arc::downgrade(sb)))?);
-    Ok(())
+    libfs::simple_fill_super(sb, DEBUGFS_DEFAULT_MODE, &libfs::SIMPLE_INODE_OPS)
 }
 
 /// One superblock for every mount (Linux debugfs_get_tree:
@@ -275,15 +188,8 @@ fn mount(
     Ok(sb)
 }
 
-/// debugfs's kill_sb (Linux debugfs_kill_sb: kill_anon_super, then its
-/// options freed)
-fn kill_sb(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
-    crate::fs::superblock::kill_anon_super(sb, g);
-    sb.kill_fs_info();
-}
-
 pub static DEBUGFS_TYPE: FileSystemType =
-    FileSystemType::new_static("debugfs", fs_flags::FS_PSEUDO, mount, kill_sb);
+    FileSystemType::new_static("debugfs", fs_flags::FS_PSEUDO, mount, libfs::simple_kill_sb);
 
 /// Linux debugfs_init (a core initcall): /sys/kernel/debug to mount it
 /// on, the type
@@ -298,8 +204,9 @@ mod tests {
 
     #[test]
     fn options() {
-        let o = parse_opts(b"uid=5,mode=750,bogus,x=y\0").unwrap();
+        let o = libfs::SimpleOpts::parse(b"uid=5,mode=750,bogus,x=y\0", UnknownOptPolicy::Ignore)
+            .unwrap();
         assert_eq!((o.uid, o.gid, o.mode), (Some(5), None, Some(0o750)));
-        assert!(parse_opts(b"gid=abc").is_err());
+        assert!(libfs::SimpleOpts::parse(b"gid=abc", UnknownOptPolicy::Ignore).is_err());
     }
 }

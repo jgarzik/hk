@@ -19,6 +19,8 @@
 //! __simple_recursive_removal), across `d_invalidate` (which may take
 //! NAMESPACE_SEM) and the callback. `PinnedFs` is a spin leaf (Linux
 //! pin_fs_lock): the kernel mount is made and put with it released.
+//! `SimpleFsInfo` (mount uid/gid/mode options for tracefs and debugfs)
+//! is a spin leaf, thread context only.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -28,12 +30,27 @@ use core::sync::atomic::AtomicU32;
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef, LookupBits, d_invalidate};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, generic_llseek};
+use crate::fs::fs_parse::{OptSpec, OptVal, UnknownOptPolicy, fs_parse_bytes};
 use crate::fs::inode::{FileType, Found, Inode, InodeMode, InodeOps, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::mount::{Mount, MountRef};
-use crate::fs::superblock::{FileSystemType, FsContext, SuperBlock, vfs_get_tree};
+use crate::fs::superblock::{
+    FileSystemType, FsContext, FsInfo, SbUmount, StatFs, SuperBlock, SuperBlockData,
+    kill_anon_super, vfs_get_tree,
+};
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
+
+/// Linux `simple_statfs`: report `magic`, `PAGE_SIZE` block size, and
+/// `NAME_MAX` (255) filename length for in-memory and pseudo filesystems.
+pub fn simple_statfs(magic: u64) -> Result<StatFs, KernelError> {
+    Ok(StatFs {
+        f_type: magic,
+        f_bsize: crate::mm::PAGE_SIZE,
+        f_namelen: 255,
+        ..StatFs::default()
+    })
+}
 
 /// The generic fsync of a simple filesystem, with no disk flush (Linux
 /// simple_fsync_noflush): bytes [start, end] of the file written and
@@ -618,6 +635,127 @@ pub fn simple_show_uid_gid_mode(
     out.extend_from_slice(s.as_bytes());
 }
 
+/// Parsed `uid=`/`gid=`/`mode=` mount options for simple pseudo-filesystems
+/// (`tracefs`, `debugfs`), each set only if specified in mount data.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimpleOpts {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub mode: Option<u16>,
+}
+
+const SIMPLE_OPT_SPECS: &[OptSpec] = &[
+    OptSpec::u32("uid"),
+    OptSpec::u32("gid"),
+    OptSpec::octal_mode("mode"),
+];
+
+impl SimpleOpts {
+    /// Parse `uid=`, `gid=`, and octal `mode=` mount options using `unknown`
+    /// policy (`Ignore` for `debugfs`, `Reject` for `tracefs`).
+    pub fn parse(data: &[u8], unknown: UnknownOptPolicy) -> Result<Self, KernelError> {
+        let mut o = Self::default();
+        fs_parse_bytes(data, SIMPLE_OPT_SPECS, unknown, |k, v| {
+            match (k, v) {
+                ("uid", OptVal::U32(u)) => o.uid = Some(u),
+                ("gid", OptVal::U32(g)) => o.gid = Some(g),
+                ("mode", OptVal::OctalMode(m)) => o.mode = Some(m),
+                _ => return Err(KernelError::InvalidArgument),
+            }
+            Ok(())
+        })?;
+        Ok(o)
+    }
+}
+
+/// Per-superblock stored `(uid, gid, mode)` mount options for simple
+/// pseudo-filesystems (`tracefs`, `debugfs`). Spin leaf, thread context only:
+/// replaced by mount/remount and read by `show_options`.
+pub struct SimpleFsInfo(Spinlock<(u32, u32, u16)>);
+
+impl SuperBlockData for SimpleFsInfo {}
+
+/// Apply only the explicitly specified `uid`/`gid`/`mode` options to `sb`'s
+/// root inode.
+pub fn simple_apply_root_opts(sb: &SuperBlock, o: &SimpleOpts) -> Result<(), KernelError> {
+    let root = sb
+        .get_root()
+        .and_then(|r| r.get_inode())
+        .ok_or(KernelError::Io)?;
+    if let Some(m) = o.mode {
+        root.set_mode_perm(m);
+    }
+    if let Some(u) = o.uid {
+        root.set_uid(u);
+    }
+    if let Some(g) = o.gid {
+        root.set_gid(g);
+    }
+    Ok(())
+}
+
+/// Parse `uid=`/`gid=`/`mode=` mount options, replace the superblock's
+/// [`SimpleFsInfo`] with the new effective values (defaulting omitted fields
+/// to `0`/`0`/`default_mode`), apply specified fields to the root inode, and
+/// return the parsed [`SimpleOpts`] for any filesystem-specific follow-up.
+pub fn simple_remount_opts(
+    sb: &SuperBlock,
+    data: &[u8],
+    unknown: UnknownOptPolicy,
+    default_mode: u16,
+) -> Result<SimpleOpts, KernelError> {
+    let o = SimpleOpts::parse(data, unknown)?;
+    let new = (
+        o.uid.unwrap_or(0),
+        o.gid.unwrap_or(0),
+        o.mode.unwrap_or(default_mode),
+    );
+    if let Some(f) = sb.fs_info::<SimpleFsInfo>() {
+        *f.0.lock() = new;
+    }
+    simple_apply_root_opts(sb, &o)?;
+    Ok(o)
+}
+
+/// Emit `uid=`/`gid=`/`mode=` options from `sb`'s [`SimpleFsInfo`] for
+/// `SuperOps::show_options`.
+pub fn simple_show_opts(sb: &SuperBlock, out: &mut Vec<u8>, default_mode: u16) {
+    let Some((uid, gid, mode)) = sb.fs_info::<SimpleFsInfo>().map(|f| *f.0.lock()) else {
+        return;
+    };
+    simple_show_uid_gid_mode(out, uid, gid, mode, default_mode);
+}
+
+/// Populate a simple pseudo-filesystem superblock (`tracefs`, `debugfs`):
+/// attach [`SIMPLE_DOPS`], install default [`SimpleFsInfo`], and create root
+/// directory inode 1 with `default_mode` and `i_op`.
+pub fn simple_fill_super(
+    sb: &Arc<SuperBlock>,
+    default_mode: u16,
+    i_op: &'static dyn InodeOps,
+) -> Result<(), KernelError> {
+    sb.set_d_op(&SIMPLE_DOPS);
+    let fsi = SimpleFsInfo(Spinlock::new((0, 0, default_mode)));
+    sb.set_fs_info(FsInfo::new(try_arc(fsi)?)?);
+    let ri = simple_new_inode(
+        Some(sb),
+        1,
+        InodeMode::directory(default_mode),
+        (0, 0),
+        i_op,
+        SimpleFileData::new(None),
+    )?;
+    sb.set_root(DentryRef::new(Dentry::new_root(ri, Arc::downgrade(sb)))?);
+    Ok(())
+}
+
+/// Shared `kill_sb` for simple pseudo-filesystems using [`SimpleFsInfo`]:
+/// `kill_anon_super` followed by freeing `s_fs_info`.
+pub fn simple_kill_sb(sb: &SuperBlock, g: SbUmount<'_>) {
+    kill_anon_super(sb, g);
+    sb.kill_fs_info();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -827,6 +965,44 @@ mod tests {
                 RwFlags::empty()
             ),
             Err(KernelError::IsDirectory)
+        );
+    }
+
+    #[test]
+    fn simple_statfs_fields() {
+        let st = simple_statfs(0x1234_5678).unwrap();
+        assert_eq!(st.f_type, 0x1234_5678);
+        assert_eq!(st.f_bsize, crate::mm::PAGE_SIZE);
+        assert_eq!(st.f_namelen, 255);
+        assert_eq!(st.f_blocks, 0);
+    }
+
+    #[test]
+    fn simple_opts_parse() {
+        let o = SimpleOpts::parse(
+            b"uid=5,gid=7,mode=750,bogus,x=y\0",
+            UnknownOptPolicy::Ignore,
+        )
+        .unwrap();
+        assert_eq!(
+            o,
+            SimpleOpts {
+                uid: Some(5),
+                gid: Some(7),
+                mode: Some(0o750),
+            }
+        );
+        assert_eq!(
+            SimpleOpts::parse(b"uid=5,bogus", UnknownOptPolicy::Reject),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            SimpleOpts::parse(b"gid=abc", UnknownOptPolicy::Ignore),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            SimpleOpts::parse(b"mode=999", UnknownOptPolicy::Reject),
+            Err(KernelError::InvalidArgument)
         );
     }
 }
