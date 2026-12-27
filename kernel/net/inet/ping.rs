@@ -18,8 +18,8 @@
 //! `PingSock.op` (socket lock, sleeping `sync::Mutex` as Linux `lock_sock`:
 //! bind/connect/autobind/disconnect, socket calls only) -> `PING_TABLE.lock`
 //! (spin, Linux `ping_table.lock`, one for every namespace and family:
-//! identifier search and insert, removal, chain writes) -> `Inet.addr` (V4) /
-//! `Ping6Addr` (V6); `RxQueue` and `Sock.errq` are separate leaves. Receive
+//! identifier search and insert, removal, chain writes) -> `Inet.addr`;
+//! `RxQueue` and `Sock.errq` are separate leaves. Receive
 //! and error lookups walk a chain under RCU, take a reference to the match
 //! under the guard and queue after dropping it. A socket's table reference is
 //! released a grace period after it leaves (Linux `SOCK_RCU_FREE`), possibly
@@ -44,7 +44,7 @@ use crate::net::inet6::af_inet6::{
     parse_sin6_or_unspec, parse_tx_cmsg6,
 };
 use crate::net::inet6::icmpv6::{ICMPV6_HLEN, Icmp6Err, ty as icmp6_ty};
-use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_ICMP, pseudo_header_checksum};
+use crate::net::inet6::ipv6::{self, NEXTHDR_ICMP, pseudo_header_checksum};
 use crate::net::inet6::route::ip6_route_output;
 use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_OOB, MSG_PROBE, MSG_TRUNC, RecvMsg, SendMsg};
 use crate::net::socket::{
@@ -66,37 +66,15 @@ struct PingOp {
     hashed: bool,
 }
 
-/// IPv6 per-socket address and echo identifier state.
-#[derive(Clone, Copy, Default)]
-struct Ping6Addr {
-    laddr: Ipv6Addr,
-    lscope: u32,
-    raddr: Ipv6Addr,
-    rscope: u32,
-    /// Echo identifier (local "port", 0 = unbound).
-    sport: u16,
-    bound: bool,
-    addr_lock: bool,
-    port_lock: bool,
-}
-
-/// What an `AF_INET6` ping socket has besides (Linux ipv6_pinfo, which
-/// inet_sock.pinet6 points at)
-struct Ping6 {
-    inet6: Inet6,
-    addr: Spinlock<Ping6Addr>,
-}
-
 /// A dual-stack family-aware ping socket (`AF_INET` or `AF_INET6`).
 struct PingSock {
     sk: Sock,
     family: Family,
-    /// Every ping socket's (Linux inet_sock): an `AF_INET` socket's
-    /// addresses and options; of an `AF_INET6` one the bits both
-    /// families' options share and what `SOL_IP` sets
+    /// Family-neutral IP options and authoritative address/identifier tuple
+    /// (`inet.addr`, Spinlock leaf; Linux `inet_sock`).
     inet: Inet,
-    /// `Some` for an `AF_INET6` socket
-    v6: Option<Ping6>,
+    /// IPv6 socket options and multicast memberships (`Some` iff `AF_INET6`).
+    inet6: Option<Inet6>,
     /// Socket lock (Linux `lock_sock`, which sleeps)
     op: crate::sync::Mutex<PingOp>,
     connected: AtomicBool,
@@ -137,8 +115,8 @@ fn create_v4_in(net: crate::net::NetRef) -> Result<Arc<PingSock>, KernelError> {
     try_arc_cyclic(|me| PingSock {
         sk,
         family: Family::Inet,
-        inet: Inet::default(),
-        v6: None,
+        inet: Inet::new(Family::Inet),
+        inet6: None,
         op: crate::sync::Mutex::new(PingOp { hashed: false }),
         connected: AtomicBool::new(false),
         rxq: RxQueue::default(),
@@ -165,11 +143,8 @@ fn create_v6_in(net: crate::net::NetRef) -> Result<Arc<PingSock>, KernelError> {
     try_arc_cyclic(|me| PingSock {
         sk,
         family: Family::Inet6,
-        inet: Inet::default(),
-        v6: Some(Ping6 {
-            inet6,
-            addr: Spinlock::new(Ping6Addr::default()),
-        }),
+        inet: Inet::new(Family::Inet6),
+        inet6: Some(inet6),
         op: crate::sync::Mutex::new(PingOp { hashed: false }),
         connected: AtomicBool::new(false),
         rxq: RxQueue::default(),
@@ -181,20 +156,23 @@ fn create_v6_in(net: crate::net::NetRef) -> Result<Arc<PingSock>, KernelError> {
 
 impl PingSock {
     /// `IPV6_MTU`: the MTU of the way to the peer, none without one
-    fn mtu6(&self, addr: &Spinlock<Ping6Addr>) -> Option<u32> {
+    fn mtu6(&self) -> Option<u32> {
         if !self.connected.load(Ordering::Acquire) {
             return None;
         }
-        let a = *addr.lock();
+        let a = self.inet.get();
         let oif = if a.rscope != 0 {
             a.rscope
         } else {
             self.sk.bound_dev_if()
         };
         let k = self.sk.out_key(NEXTHDR_ICMP, 0, 0);
-        ip6_route_output(&self.sk.net, &k.flow6(a.raddr, a.laddr, oif))
-            .ok()
-            .map(|rt| rt.mtu)
+        ip6_route_output(
+            &self.sk.net,
+            &k.flow6(a.daddr.to_v6_mapped(), a.saddr.to_v6_mapped(), oif),
+        )
+        .ok()
+        .map(|rt| rt.mtu)
     }
 
     fn arc(&self) -> Arc<PingSock> {
@@ -202,30 +180,18 @@ impl PingSock {
     }
 
     fn deliver_proto(&self) -> DeliverProto<'_> {
-        match &self.v6 {
+        match &self.inet6 {
             None => DeliverProto::V4(&self.inet),
-            Some(v6) => DeliverProto::V6(&v6.inet6),
+            Some(inet6) => DeliverProto::V6(inet6),
         }
     }
 
     fn ident(&self) -> u16 {
-        match &self.v6 {
-            None => self.inet.get().sport,
-            Some(v6) => v6.addr.lock().sport,
-        }
+        self.inet.get().sport
     }
 
     fn set_ident(&self, id: u16) {
-        match &self.v6 {
-            None => self.inet.addr.lock().sport = id,
-            Some(Ping6 { addr, .. }) => {
-                let mut st = addr.lock();
-                st.sport = id;
-                if id != 0 {
-                    st.bound = true;
-                }
-            }
-        }
+        self.inet.addr.lock().sport = id;
     }
 
     /// Claim echo identifier `ident` (`0` = pick); caller holds `op`.
@@ -262,43 +228,22 @@ impl PingSock {
         let mut g = self.op.lock();
         self.connected.store(false, Ordering::Release);
         self.sk.set_bound_dev_if(0);
-        match &self.v6 {
-            None => {
-                let inet = &self.inet;
-                let unhash = {
-                    let mut a = inet.addr.lock();
-                    let u = IpAddr::unspec(Family::Inet);
-                    a.daddr = u;
-                    a.dport = 0;
-                    if !a.addr_lock {
-                        a.rcv_saddr = u;
-                        a.saddr = u;
-                    }
-                    !a.port_lock
-                };
-                if unhash {
-                    self.unhash_locked(&mut g);
-                    inet.addr.lock().sport = 0;
-                }
+        let unspec = IpAddr::unspec(self.family);
+        let unhash = {
+            let mut a = self.inet.addr.lock();
+            a.daddr = unspec;
+            a.dport = 0;
+            a.rscope = 0;
+            if !a.addr_lock {
+                a.rcv_saddr = unspec;
+                a.saddr = unspec;
+                a.lscope = 0;
             }
-            Some(Ping6 { addr, .. }) => {
-                let unhash = {
-                    let mut st = addr.lock();
-                    st.raddr = Ipv6Addr::UNSPECIFIED;
-                    st.rscope = 0;
-                    if !st.addr_lock {
-                        st.laddr = Ipv6Addr::UNSPECIFIED;
-                        st.lscope = 0;
-                    }
-                    !st.port_lock
-                };
-                if unhash {
-                    self.unhash_locked(&mut g);
-                    let mut st = addr.lock();
-                    st.sport = 0;
-                    st.bound = false;
-                }
-            }
+            !a.port_lock
+        };
+        if unhash {
+            self.unhash_locked(&mut g);
+            self.inet.addr.lock().sport = 0;
         }
     }
 
@@ -420,7 +365,6 @@ impl PingSock {
     fn sendmsg6(
         &self,
         inet6: &Inet6,
-        addr: &Spinlock<Ping6Addr>,
         m: &mut SendMsg<'_>,
         flags: i32,
     ) -> Result<usize, KernelError> {
@@ -442,8 +386,8 @@ impl PingSock {
             if !self.connected.load(Ordering::Acquire) {
                 return Err(KernelError::DestAddrRequired);
             }
-            let st = *addr.lock();
-            (st.raddr, st.rscope)
+            let a = self.inet.get();
+            (a.daddr.to_v6_mapped(), a.rscope)
         };
 
         let mut payload = m.data.take(len)?;
@@ -452,10 +396,8 @@ impl PingSock {
         }
 
         self.autobind()?;
-        let (ident, laddr) = {
-            let st = *addr.lock();
-            (st.sport, st.laddr)
-        };
+        let a = self.inet.get();
+        let (ident, laddr) = (a.sport, a.saddr.to_v6_mapped());
 
         let oif = tx_cmsg
             .pktinfo_ifindex
@@ -547,7 +489,7 @@ impl ProtoOps for PingSock {
     }
 
     fn release(&self) {
-        if let Some(Ping6 { inet6, .. }) = &self.v6 {
+        if let Some(inet6) = &self.inet6 {
             inet6.release_mc(&self.sk.net);
         }
         {
@@ -563,7 +505,7 @@ impl ProtoOps for PingSock {
 
     /// Linux `ping_bind`
     fn bind(&self, a: &[u8]) -> Result<(), KernelError> {
-        match &self.v6 {
+        match &self.inet6 {
             None => {
                 let inet = &self.inet;
                 let (addr, ident) = check_bind_addr4(&self.sk, inet, a)?;
@@ -591,7 +533,7 @@ impl ProtoOps for PingSock {
                 self.connected.store(false, Ordering::Release);
                 Ok(())
             }
-            Some(Ping6 { inet6, addr }) => {
+            Some(inet6) => {
                 let b = af_inet6::bind_check(
                     &self.sk,
                     &self.inet,
@@ -604,29 +546,25 @@ impl ProtoOps for PingSock {
                     },
                 )?;
                 let mut g = self.op.lock();
-                if addr.lock().bound {
+                if self.inet.get().sport != 0 {
                     return Err(KernelError::InvalidArgument);
                 }
-                {
-                    let mut st = addr.lock();
-                    st.laddr = b.addr;
-                    st.lscope = b.scope_id;
-                }
+                self.inet
+                    .set_saddrs(IpAddr::V6(b.addr), IpAddr::V6(b.saddr), b.scope_id);
                 let id = match self.get_port(&mut g, b.port) {
                     Ok(id) => id,
                     Err(e) => {
-                        let mut st = addr.lock();
-                        st.laddr = Ipv6Addr::UNSPECIFIED;
-                        st.lscope = 0;
+                        let u = IpAddr::unspec(Family::Inet6);
+                        self.inet.set_saddrs(u, u, 0);
                         return Err(e);
                     }
                 };
                 {
-                    let mut st = addr.lock();
+                    let mut st = self.inet.addr.lock();
                     st.sport = id;
-                    st.raddr = Ipv6Addr::UNSPECIFIED;
+                    st.daddr = IpAddr::unspec(Family::Inet6);
+                    st.dport = 0;
                     st.rscope = 0;
-                    st.bound = true;
                     st.addr_lock = !b.addr.is_unspecified();
                     st.port_lock = b.port != 0;
                 }
@@ -638,7 +576,7 @@ impl ProtoOps for PingSock {
 
     /// Linux `inet_dgram_connect` + `__ip4_datagram_connect` / `ip6_datagram_connect`
     fn connect(&self, a: &[u8], _nonblock: bool) -> Result<(), KernelError> {
-        match &self.v6 {
+        match &self.inet6 {
             None => {
                 let inet = &self.inet;
                 if af_inet::sa_family(a)? == AF_UNSPEC {
@@ -669,7 +607,7 @@ impl ProtoOps for PingSock {
                 self.connected.store(true, Ordering::Release);
                 Ok(())
             }
-            Some(Ping6 { addr, .. }) => {
+            Some(_) => {
                 let Some(sa) = parse_sin6_or_unspec(a)? else {
                     self.disconnect();
                     return Ok(());
@@ -677,10 +615,10 @@ impl ProtoOps for PingSock {
                 let mut g = self.op.lock();
                 self.autobind_locked(&mut g)?;
                 {
-                    let mut st = addr.lock();
-                    st.raddr = sa.addr;
+                    let mut st = self.inet.addr.lock();
+                    st.daddr = IpAddr::V6(sa.addr);
+                    st.dport = sa.port;
                     st.rscope = sa.scope_id;
-                    st.bound = true;
                 }
                 self.connected.store(true, Ordering::Release);
                 Ok(())
@@ -690,20 +628,15 @@ impl ProtoOps for PingSock {
 
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
         let connected = self.connected.load(Ordering::Acquire);
-        match &self.v6 {
+        let a = self.inet.get();
+        match &self.inet6 {
             None => {
-                let inet = &self.inet;
                 if peer {
-                    if !connected {
-                        return Err(KernelError::NotConnected);
-                    }
-                    let a = inet.get();
-                    if a.dport == 0 {
+                    if !connected || a.dport == 0 {
                         return Err(KernelError::NotConnected);
                     }
                     return Ok(af_inet::sin_bytes(a.daddr_v4(), a.dport));
                 }
-                let a = inet.get();
                 let addr = if a.rcv_saddr.is_unspecified() {
                     a.saddr_v4()
                 } else {
@@ -711,15 +644,19 @@ impl ProtoOps for PingSock {
                 };
                 Ok(af_inet::sin_bytes(addr, a.sport))
             }
-            Some(Ping6 { addr, .. }) => {
-                let st = *addr.lock();
+            Some(_) => {
                 let (ip, port, scope) = if peer {
                     if !connected {
                         return Err(KernelError::NotConnected);
                     }
-                    (st.raddr, 0, st.rscope)
+                    (a.daddr.to_v6_mapped(), 0, a.rscope)
                 } else {
-                    (st.laddr, st.sport, st.lscope)
+                    let ip = if a.rcv_saddr.is_unspecified() {
+                        a.saddr.to_v6_mapped()
+                    } else {
+                        a.rcv_saddr.to_v6_mapped()
+                    };
+                    (ip, a.sport, a.lscope)
                 };
                 Ok(encode_sin6(ip, port, 0, scope))
             }
@@ -747,13 +684,13 @@ impl ProtoOps for PingSock {
             return None;
         }
         let inet = &self.inet;
-        match &self.v6 {
+        match &self.inet6 {
             None => match level {
                 SOL_IP => Some(inet.setsockopt(&self.sk, opt, v)),
                 _ => Some(Err(KernelError::NoProtocolOption)),
             },
             // Linux ipv6_setsockopt: SOL_IP is ip_setsockopt's
-            Some(Ping6 { inet6, addr }) => match level {
+            Some(inet6) => match level {
                 SOL_IP => Some(inet.setsockopt(&self.sk, opt, v)),
                 SOL_IPV6 => {
                     // IPV6_V6ONLY is fixed once the socket has its
@@ -761,7 +698,7 @@ impl ProtoOps for PingSock {
                     // (Linux ipv6_setsockopt looks at inet_num under
                     // lock_sock)
                     let _g = (opt == af_inet6::IPV6_V6ONLY).then(|| self.op.lock());
-                    let num = addr.lock().sport != 0;
+                    let num = self.inet.get().sport != 0;
                     Some(inet6.setsockopt(&self.sk, inet, opt, v, num))
                 }
                 _ => Some(Err(KernelError::NoProtocolOption)),
@@ -774,15 +711,15 @@ impl ProtoOps for PingSock {
             return None;
         }
         let inet = &self.inet;
-        match &self.v6 {
+        match &self.inet6 {
             None => match level {
                 SOL_IP => Some(inet.getsockopt(opt)),
                 _ => Some(Err(KernelError::OperationNotSupported)),
             },
-            Some(Ping6 { inet6, addr }) => match level {
+            Some(inet6) => match level {
                 SOL_IP => Some(inet.getsockopt(opt)),
                 SOL_IPV6 => {
-                    let mtu = (opt == IPV6_MTU).then(|| self.mtu6(addr)).flatten();
+                    let mtu = (opt == IPV6_MTU).then(|| self.mtu6()).flatten();
                     Some(inet6.getsockopt(inet, opt, mtu))
                 }
                 _ => Some(Err(KernelError::NoProtocolOption)),
@@ -792,9 +729,9 @@ impl ProtoOps for PingSock {
 
     /// Linux `ping_v4_sendmsg` / `ping_v6_sendmsg`
     fn sendmsg(&self, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, KernelError> {
-        match &self.v6 {
+        match &self.inet6 {
             None => self.sendmsg4(&self.inet, m, flags),
-            Some(v6) => self.sendmsg6(&v6.inet6, &v6.addr, m, flags),
+            Some(inet6) => self.sendmsg6(inet6, m, flags),
         }
     }
 
@@ -805,13 +742,11 @@ impl ProtoOps for PingSock {
             return Err(KernelError::OperationNotSupported);
         }
         if flags & MSG_ERRQUEUE != 0 {
-            return match &self.v6 {
+            return match &self.inet6 {
                 None => af_inet::ip_recv_error(&self.sk, &self.inet, m),
-                Some(Ping6 { inet6, .. }) => {
-                    crate::net::errqueue::recv_error(&self.sk, m, |rx, c| {
-                        inet6.recv_cmsgs(c, rx);
-                    })
-                }
+                Some(inet6) => crate::net::errqueue::recv_error(&self.sk, m, |rx, c| {
+                    inet6.recv_cmsgs(c, rx);
+                }),
             };
         }
         let Some(d) = self.rxq.recv(&self.sk, flags)? else {
@@ -1013,26 +948,17 @@ fn ping_lookup(
         if dev != 0 && dev != dif {
             return false;
         }
-        match (&s.v6, daddr) {
-            (None, IpAddr::V4(d)) => {
-                let a = s.inet.get();
-                a.sport == ident && (a.rcv_saddr.is_unspecified() || a.rcv_saddr == IpAddr::V4(d))
-            }
-            (Some(Ping6 { addr, .. }), IpAddr::V6(d)) => {
-                let st = *addr.lock();
-                if !st.bound || st.sport != ident {
-                    return false;
-                }
-                if !st.laddr.is_unspecified() && st.laddr != d {
-                    return false;
-                }
-                if st.lscope != 0 && dif != 0 && st.lscope != dif {
-                    return false;
-                }
-                true
-            }
-            _ => false,
+        let a = s.inet.get();
+        if a.sport == 0 || a.sport != ident {
+            return false;
         }
+        if !a.rcv_saddr.is_unspecified() && a.rcv_saddr != daddr {
+            return false;
+        }
+        if a.lscope != 0 && dif != 0 && a.lscope != dif {
+            return false;
+        }
+        true
     })?;
     Some(s.get())
 }
@@ -1091,7 +1017,7 @@ pub fn ping_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     let Some(s) = ping_lookup(net, Family::Inet, ident, to, e.rx.ifindex) else {
         return;
     };
-    if s.v6.is_some() {
+    if s.inet6.is_some() {
         return;
     }
     let inet = &s.inet;
@@ -1127,7 +1053,7 @@ pub fn ping6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
     let Some(s) = ping_lookup(net, Family::Inet6, ident, to, e.ifindex) else {
         return;
     };
-    let Some(Ping6 { inet6, .. }) = &s.v6 else {
+    let Some(inet6) = &s.inet6 else {
         return;
     };
     if inet6.flag(ip6f::RECVERR) {
@@ -1145,6 +1071,7 @@ mod tests {
     use crate::net::EtherType;
     use crate::net::core::filter::{Filter, jmp, stmt};
     use crate::net::core::skb::{Ip4Meta, Ip6Meta};
+    use crate::net::inet6::ipv6::Ipv6Addr;
     use crate::net::socket::ProtoOps;
 
     fn make_echo6_reply(
@@ -1350,5 +1277,40 @@ mod tests {
 
         s.release();
         assert_eq!(s.rxq.rmem(), 0);
+    }
+
+    /// IPv6 ping sockets store addresses, identifier, and locks directly in
+    /// `Inet.addr`, and `disconnect` clears peer/ephemeral state consistently.
+    #[test]
+    fn ipv6_ping_uses_inet_addr() {
+        let net = crate::net::net_with_lo();
+        let s = create_v6_in(net).unwrap();
+        let lo6 = Ipv6Addr::LOOPBACK;
+
+        // Bind to [::1]:0x1234 -> populates Inet.addr directly.
+        s.bind(&encode_sin6(lo6, 0x1234, 0, 0)).unwrap();
+        let a = s.inet.get();
+        assert_eq!(a.rcv_saddr, IpAddr::V6(lo6));
+        assert_eq!(a.saddr, IpAddr::V6(lo6));
+        assert_eq!(a.sport, 0x1234);
+        assert!(a.addr_lock);
+        assert!(a.port_lock);
+
+        // Second bind fails EINVAL because sport != 0.
+        assert_eq!(
+            s.bind(&encode_sin6(lo6, 0x1235, 0, 0)),
+            Err(KernelError::InvalidArgument)
+        );
+
+        // Connect and disconnect: peer cleared, locked local addr/port kept.
+        s.connect(&encode_sin6(lo6, 0, 0, 0), false).unwrap();
+        assert_eq!(s.inet.get().daddr, IpAddr::V6(lo6));
+        s.connect(&[0u8; 2], false).unwrap();
+        let after = s.inet.get();
+        assert_eq!(after.daddr, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        assert_eq!(after.rcv_saddr, IpAddr::V6(lo6));
+        assert_eq!(after.sport, 0x1234);
+
+        s.release();
     }
 }

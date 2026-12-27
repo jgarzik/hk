@@ -1538,12 +1538,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C6 redesign
 
-- **net: several socket-address models** (C6). `TcpAddr` and `UdpAddr`
-  are field-identical, each mirrored by hand into the IPv4-only
-  `InetAddr` through `sync_inet_addr`; `Ping6Addr` and `Raw6State` are
-  further copies (Linux: one sock_common tuple). Make `Inet.addr` one
-  family-neutral tuple (raw6 and ping6 sockets gain an `Inet`); delete
-  the copies and both `sync_inet_addr`; update `doc/LOCKING.md`.
 - **net: `net/udp/mod.rs` carries per-family twins** (C6). The cork
   prelude, the bind commit, the connect rehash tail and skb construction
   are copied across `sendmsg4_to`/`sendmsg6`, `bind4`/`bind6`,
