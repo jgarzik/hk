@@ -34,7 +34,7 @@ pub struct SeqBuf {
 
 impl SeqBuf {
     /// Create a fixed-capacity buffer of `size` bytes.
-    pub fn with_size(size: usize) -> Self {
+    fn with_size(size: usize) -> Self {
         // Kernel-bounded: the generator's own data, doubled from a page.
         Self {
             buf: Vec::with_capacity(size),
@@ -44,7 +44,7 @@ impl SeqBuf {
     }
 
     /// [`Self::with_size`] for a size the caller's data sets: ENOMEM
-    pub fn try_with_size(size: usize) -> Result<Self, KernelError> {
+    fn try_with_size(size: usize) -> Result<Self, KernelError> {
         let mut buf = Vec::new();
         crate::util::kmem::try_reserve(&mut buf, size)?;
         Ok(Self {

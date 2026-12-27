@@ -60,7 +60,7 @@ use crate::util::hash::hash_64;
 crate::adapter!(pub HashA, Inode, i_hash_node);
 
 /// What `INODE_HASH_LOCK` guards: every bucket
-pub struct InodeHash(());
+struct InodeHash(());
 
 // SAFETY: one instance, `INODE_HASH_LOCK`'s, made here (the field is
 // private)

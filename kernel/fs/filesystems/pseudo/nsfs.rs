@@ -144,7 +144,7 @@ fn mnt_ns_adjoined_fd(
 
 /// A namespace file's operations (Linux ns_file_operations): it opens,
 /// has no read or write (EINVAL), and answers the NS_GET_* ioctls
-pub struct NsFileOps;
+struct NsFileOps;
 
 impl FileOps for NsFileOps {
     fn seekable(&self, _file: &File) -> bool {
@@ -281,7 +281,7 @@ fn ns_file(ns: NsRef) -> Result<crate::fs::FileRef, KernelError> {
     )
 }
 
-pub static NS_FILE_OPS: NsFileOps = NsFileOps;
+static NS_FILE_OPS: NsFileOps = NsFileOps;
 
 /// nsfs's dentry operations (Linux ns_dentry_operations): its names
 /// are plain bytes; a dentry's kill clears its namespace's stash

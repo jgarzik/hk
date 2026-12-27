@@ -183,7 +183,7 @@ pub fn mark_inode_dirty_sync(inode: &Inode) {
 /// page in its cache (Linux __folio_mark_dirty: its teardown waits for
 /// that lock, and the I_FREEING check here keeps one being freed off
 /// the lists); may run under a page lock, never a spinlock.
-pub fn __mark_inode_dirty(inode: &Inode, flags: u32) {
+fn __mark_inode_dirty(inode: &Inode, flags: u32) {
     // Linux smp_mb, paired with the one in __writeback_single_inode:
     // either this test sees the bits cleared or that one sees the
     // dirtying

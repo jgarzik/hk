@@ -14,7 +14,7 @@ use crate::fs::filesystems::kernfs::{self, KNode, KernfsRoot};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
 
 /// Linux SYSFS_MAGIC
-pub const SYSFS_MAGIC: u64 = 0x6265_6572;
+const SYSFS_MAGIC: u64 = 0x6265_6572;
 
 static ROOT: Once<Arc<KernfsRoot>> = Once::new();
 

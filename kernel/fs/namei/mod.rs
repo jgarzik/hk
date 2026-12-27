@@ -1200,7 +1200,7 @@ impl<'a> Nd<'a> {
     /// Walk all but the last component of `path` from `start` (Linux
     /// path_parentat): the parent must be a searchable directory; the
     /// last name is not looked up, only classified
-    pub fn parentat(
+    fn parentat(
         &self,
         start: Start<'_>,
         path: &[u8],
@@ -1675,7 +1675,7 @@ fn nondirs<'a>(a: Option<&'a InodeRef>, b: Option<&'a InodeRef>) -> [Option<&'a 
 /// parents' locks, so their link counts do not race a link or unlink in
 /// another directory. Directories are skipped: [`lock_rename_children`]
 /// orders those.
-pub fn lock_two_nondirs<'a>(a: Option<&'a InodeRef>, b: Option<&'a InodeRef>) -> NondirsLock<'a> {
+fn lock_two_nondirs<'a>(a: Option<&'a InodeRef>, b: Option<&'a InodeRef>) -> NondirsLock<'a> {
     let [x, y] = nondirs(a, b);
     let first = x.map(|i| i.lock());
     NondirsLock([first, y.map(|i| i.lock())])

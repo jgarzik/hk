@@ -36,7 +36,7 @@ use crate::task::Cred;
 pub use crate::fs::libfs::SimpleFileOps as TraceFops;
 
 /// Linux TRACEFS_MAGIC
-pub const TRACEFS_MAGIC: u64 = 0x7472_6163;
+const TRACEFS_MAGIC: u64 = 0x7472_6163;
 
 /// The root's mode without a mode= option (Linux TRACEFS_DEFAULT_MODE)
 const TRACEFS_DEFAULT_MODE: u16 = 0o700;
@@ -246,7 +246,7 @@ fn mount(
     Ok(sb)
 }
 
-pub static TRACEFS_TYPE: FileSystemType =
+static TRACEFS_TYPE: FileSystemType =
     FileSystemType::new_static("tracefs", fs_flags::FS_PSEUDO, mount, libfs::simple_kill_sb);
 
 /// Linux tracefs_init: /sys/kernel/tracing to mount it on, the type

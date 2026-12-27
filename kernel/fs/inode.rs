@@ -65,7 +65,7 @@ pub enum FileType {
 
 impl FileType {
     /// Convert from raw mode bits
-    pub fn from_mode(mode: u16) -> Option<Self> {
+    fn from_mode(mode: u16) -> Option<Self> {
         match mode & 0o170000 {
             0o100000 => Some(FileType::Regular),
             0o040000 => Some(FileType::Directory),
@@ -573,7 +573,7 @@ impl InodeTime {
 }
 
 /// Bits of `Inode.i_flags`
-pub mod iflags {
+mod iflags {
     /// Append-only file (Linux `S_APPEND`): attribute changes and truncate refused
     pub const S_APPEND: u32 = 1 << 2;
     /// Immutable file (Linux `S_IMMUTABLE`): no writes or attribute changes
@@ -860,7 +860,7 @@ impl<A: list::Adapter<Item = Inode>> InodeList<A> {
     ///
     /// # Safety
     /// `inode` is on this list.
-    pub unsafe fn iter_after(&self, inode: &Inode) -> impl Iterator<Item = &Inode> + '_ {
+    unsafe fn iter_after(&self, inode: &Inode) -> impl Iterator<Item = &Inode> + '_ {
         // SAFETY: on this list (the caller)
         let first = unsafe { self.list.next(inode) };
         // SAFETY: each is on this list, which the borrow keeps unchanged
@@ -1443,7 +1443,7 @@ impl Inode {
     }
 
     /// Immutable inode (Linux `IS_IMMUTABLE`)
-    pub fn is_immutable(&self) -> bool {
+    fn is_immutable(&self) -> bool {
         self.iflag(iflags::S_IMMUTABLE)
     }
 
@@ -1453,7 +1453,7 @@ impl Inode {
     }
 
     /// Append-only inode (Linux `IS_APPEND`)
-    pub fn is_append(&self) -> bool {
+    fn is_append(&self) -> bool {
         self.iflag(iflags::S_APPEND)
     }
 
@@ -1871,7 +1871,7 @@ impl Inode {
     }
 
     /// Direct I/Os in flight (Linux inode_dio_finished's count)
-    pub fn dio_count(&self) -> u32 {
+    fn dio_count(&self) -> u32 {
         self.i_dio_count.load(Ordering::Acquire)
     }
 
@@ -1951,7 +1951,7 @@ pub enum TimeUpdate {
 ///    e. `ATTR_TOUCH`: owner or `CAP_FOWNER`, else `MAY_WRITE` -> `EACCES` / `EROFS`
 /// 5. `ATTR_SIZE`: [`Inode::newsize_ok`] (`RLIMIT_FSIZE` -> `SIGXFSZ`+`EFBIG`,
 ///    `s_maxbytes` -> `EFBIG`, `S_SWAPFILE` -> `ETXTBSY`)
-pub fn setattr_prepare_as(c: &Cred, inode: &Inode, attr: &Iattr) -> Result<(), KernelError> {
+fn setattr_prepare_as(c: &Cred, inode: &Inode, attr: &Iattr) -> Result<(), KernelError> {
     if inode.is_immutable() {
         return Err(KernelError::NotPermitted);
     }
@@ -2031,7 +2031,7 @@ pub fn setattr_copy(inode: &Inode, attr: &Iattr) {
 /// validates via [`setattr_prepare`], rejects size changes with
 /// `OperationNotSupported`, and copies the remaining attributes via
 /// [`setattr_copy`].
-pub fn simple_setattr(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+fn simple_setattr(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
     setattr_prepare(inode, attr)?;
     if attr.size.is_some() {
         return Err(KernelError::OperationNotSupported);

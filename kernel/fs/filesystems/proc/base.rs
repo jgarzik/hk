@@ -706,7 +706,7 @@ macro_rules! pid_base_table {
 }
 
 /// Static entry table for `/proc/<pid>/` (Linux `tgid_base_stuff[]`).
-pub static TGID_BASE_STUFF: &[PidEntry] = pid_base_table!(PidEntry {
+static TGID_BASE_STUFF: &[PidEntry] = pid_base_table!(PidEntry {
     name: b"task",
     mode: 0o555,
     ino_slot: 120,
@@ -717,15 +717,15 @@ pub static TGID_BASE_STUFF: &[PidEntry] = pid_base_table!(PidEntry {
 },);
 
 /// Static entry table for `/proc/<pid>/task/<tid>/` (Linux `tid_base_stuff[]`).
-pub static TID_BASE_STUFF: &[PidEntry] = pid_base_table!();
+static TID_BASE_STUFF: &[PidEntry] = pid_base_table!();
 
 /// Look up `name` in a static `PidEntry` table.
-pub fn lookup_in_table(table: &'static [PidEntry], name: &[u8]) -> Option<&'static PidEntry> {
+fn lookup_in_table(table: &'static [PidEntry], name: &[u8]) -> Option<&'static PidEntry> {
     table.iter().find(|e| e.name == name)
 }
 
 /// Emit all entries of `table` into `ctx` for task `tid`.
-pub fn emit_table_entries(table: &'static [PidEntry], tid: Pid, ctx: &mut DirContext<'_>) -> bool {
+fn emit_table_entries(table: &'static [PidEntry], tid: Pid, ctx: &mut DirContext<'_>) -> bool {
     for entry in table {
         if !ctx.emit(DirEntry {
             ino: pid_ino(tid, u64::from(entry.ino_slot)),

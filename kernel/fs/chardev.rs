@@ -261,7 +261,7 @@ impl CharDevRegion {
 ///
 /// Maps single `DevId`s and contiguous minor ranges (`CharDevRegion`) to
 /// character device instances.
-pub struct CharDeviceRegistry {
+struct CharDeviceRegistry {
     devices: BTreeMap<DevId, Arc<dyn CharDevice>>,
     regions: Vec<CharDevRegion>,
 }
@@ -286,7 +286,7 @@ impl CharDeviceRegistry {
 
     /// Register a contiguous range `[first, first + count)` of character device
     /// numbers backed by `device` (Linux `register_chrdev_region` + `cdev_add`).
-    pub fn register_region(
+    fn register_region(
         &mut self,
         first: DevId,
         count: u32,
@@ -317,12 +317,12 @@ impl CharDeviceRegistry {
     }
 
     /// Unregister a single character device
-    pub fn unregister(&mut self, id: DevId) -> Option<Arc<dyn CharDevice>> {
+    fn unregister(&mut self, id: DevId) -> Option<Arc<dyn CharDevice>> {
         self.devices.remove(&id)
     }
 
     /// Unregister a previously registered minor range
-    pub fn unregister_region(&mut self, first: DevId, count: u32) -> Option<Arc<dyn CharDevice>> {
+    fn unregister_region(&mut self, first: DevId, count: u32) -> Option<Arc<dyn CharDevice>> {
         let idx = self
             .regions
             .iter()
@@ -331,7 +331,7 @@ impl CharDeviceRegistry {
     }
 
     /// Look up a character device by ID
-    pub fn get(&self, id: DevId) -> Option<Arc<dyn CharDevice>> {
+    fn get(&self, id: DevId) -> Option<Arc<dyn CharDevice>> {
         if let Some(dev) = self.devices.get(&id) {
             return Some(dev.clone());
         }
@@ -345,7 +345,7 @@ impl CharDeviceRegistry {
 /// Global character device registry instance (Linux chrdevs and
 /// cdev_map, each under a mutex: chrdevs_lock, cdev_map->lock):
 /// registration at probe, lookup at open only, all thread context
-pub static CHARDEV_REGISTRY: RwSem<CharDeviceRegistry> = RwSem::new(CharDeviceRegistry::new());
+static CHARDEV_REGISTRY: RwSem<CharDeviceRegistry> = RwSem::new(CharDeviceRegistry::new());
 
 /// Register a character device globally
 pub fn register_chardev(id: DevId, device: Arc<dyn CharDevice>) -> Result<(), KernelError> {

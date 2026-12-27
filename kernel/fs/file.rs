@@ -161,7 +161,7 @@ impl RwFlags {
     }
 
     /// The file flags' part (Linux iocb_flags)
-    pub const fn from_file(f: u32) -> Self {
+    const fn from_file(f: u32) -> Self {
         let mut r = Self::empty();
         if f & flags::O_APPEND != 0 {
             r = r.union(Self::APPEND);
@@ -229,7 +229,7 @@ bitflags::bitflags! {
 impl FMode {
     /// Base `FMode` bits derived from open flags and dentry inode type
     /// (`READ`, `WRITE`, `PATH`, `ATOMIC_POS`).
-    pub fn from_open_flags(open_flags: u32, dentry: &DentryRef) -> Self {
+    fn from_open_flags(open_flags: u32, dentry: &DentryRef) -> Self {
         if open_flags & flags::O_PATH != 0 {
             return Self::PATH;
         }
@@ -1144,12 +1144,7 @@ impl File {
 
     /// Write `buf` at `at` (None: the file position, which advances);
     /// see [`File::write_iter`].
-    pub fn write_at(
-        &self,
-        buf: &[u8],
-        at: Option<u64>,
-        flags: RwFlags,
-    ) -> Result<usize, KernelError> {
+    fn write_at(&self, buf: &[u8], at: Option<u64>, flags: RwFlags) -> Result<usize, KernelError> {
         self.write_iter(&mut IovSource::kernel(buf), at, flags)
     }
 

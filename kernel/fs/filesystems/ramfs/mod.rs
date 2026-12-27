@@ -51,7 +51,7 @@ use crate::fs::superblock::{FileSystemType, RAMFS_MAGIC, StatFs, SuperBlock, Sup
 
 /// Ramfs page I/O: there is no backing store, so a page not in the
 /// cache is a hole and reads as zeros (Linux ramfs simple_read_folio)
-pub struct RamfsAops;
+struct RamfsAops;
 
 impl Aops for RamfsAops {
     fn read_folio(
@@ -95,12 +95,12 @@ fn read_err(e: KernelError) -> KernelError {
     }
 }
 
-pub static RAMFS_AOPS: RamfsAops = RamfsAops;
+static RAMFS_AOPS: RamfsAops = RamfsAops;
 
 /// tmpfs page I/O: ramfs's, with the write seals (Linux
 /// shmem_write_begin: F_SEAL_WRITE / FUTURE_WRITE refuse a write,
 /// F_SEAL_GROW one past i_size, EPERM)
-pub struct TmpfsAops;
+struct TmpfsAops;
 
 impl Aops for TmpfsAops {
     fn read_folio(
@@ -160,7 +160,7 @@ fn file_mapping(sb: &SuperBlock, inode: &InodeRef) {
 }
 
 /// Ramfs inode private data
-pub struct RamfsInodeData {
+struct RamfsInodeData {
     /// Children (for directories) - maps name to inode
     pub children: RwSem<Children>,
 
@@ -200,7 +200,7 @@ struct XattrsInner {
 /// before the spin lock (Linux simple_xattr_alloc), and the list grows
 /// with it released (`kmem::spare`): nothing allocates under it.
 #[derive(Default)]
-pub struct Xattrs(SpinRwLock<XattrsInner>);
+struct Xattrs(SpinRwLock<XattrsInner>);
 
 impl Xattrs {
     fn find(v: &[Xattr], name: &[u8]) -> Result<usize, usize> {
@@ -368,7 +368,7 @@ impl Children {
     }
 
     /// Entries at position `pos` or later, in position order
-    pub fn iter_from(&self, pos: u64) -> impl Iterator<Item = (u64, &[u8], &InodeRef)> {
+    fn iter_from(&self, pos: u64) -> impl Iterator<Item = (u64, &[u8], &InodeRef)> {
         self.by_pos.range(pos..).filter_map(|(&p, name)| {
             self.by_name
                 .get(name)
@@ -379,7 +379,7 @@ impl Children {
 
 impl RamfsInodeData {
     /// Create empty file data (the data lives in the inode's mapping)
-    pub fn new_file() -> Self {
+    fn new_file() -> Self {
         Self {
             children: RwSem::new(Children::new()),
             xattrs: Xattrs::default(),
@@ -388,7 +388,7 @@ impl RamfsInodeData {
     }
 
     /// Create directory data
-    pub fn new_dir() -> Self {
+    fn new_dir() -> Self {
         Self {
             children: RwSem::new(Children::new()),
             xattrs: Xattrs::default(),
@@ -397,7 +397,7 @@ impl RamfsInodeData {
     }
 
     /// Symlink data (the target is the inode's `i_link`)
-    pub fn new_symlink() -> Self {
+    fn new_symlink() -> Self {
         Self::new_dir()
     }
 }
@@ -534,7 +534,7 @@ impl<'a> RenameDirs<'a> {
 }
 
 /// Ramfs inode operations
-pub struct RamfsInodeOps;
+struct RamfsInodeOps;
 
 impl RamfsInodeOps {
     /// Update directory entries for a same- or cross-directory rename,
@@ -1006,11 +1006,11 @@ impl InodeOps for RamfsInodeOps {
 }
 
 /// Static ramfs inode ops
-pub static RAMFS_INODE_OPS: RamfsInodeOps = RamfsInodeOps;
+static RAMFS_INODE_OPS: RamfsInodeOps = RamfsInodeOps;
 
 /// Ramfs file operations; tmpfs's (Linux shmem) read a hole without
 /// caching a page and take O_DIRECT
-pub struct RamfsFileOps {
+struct RamfsFileOps {
     shmem: bool,
 }
 
@@ -1128,14 +1128,14 @@ fn dot(name: &[u8], ino: u64) -> DirEntry {
 }
 
 /// Static ramfs file ops
-pub static RAMFS_FILE_OPS: RamfsFileOps = RamfsFileOps { shmem: false };
+static RAMFS_FILE_OPS: RamfsFileOps = RamfsFileOps { shmem: false };
 
 /// tmpfs file ops (Linux shmem_file_operations: shmem_file_read_iter
 /// reads a hole as zeros)
-pub static TMPFS_FILE_OPS: RamfsFileOps = RamfsFileOps { shmem: true };
+static TMPFS_FILE_OPS: RamfsFileOps = RamfsFileOps { shmem: true };
 
 /// Ramfs superblock operations
-pub struct RamfsSuperOps;
+struct RamfsSuperOps;
 
 impl SuperOps for RamfsSuperOps {
     /// Linux ramfs_mknod's d_make_persistent
@@ -1149,10 +1149,10 @@ impl SuperOps for RamfsSuperOps {
 }
 
 /// Static ramfs super ops
-pub static RAMFS_SUPER_OPS: RamfsSuperOps = RamfsSuperOps;
+static RAMFS_SUPER_OPS: RamfsSuperOps = RamfsSuperOps;
 
 /// Mount function for ramfs
-pub(crate) fn ramfs_mount(
+fn ramfs_mount(
     fc: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<crate::fs::superblock::SbLocked, KernelError> {
     let mode = root_mode(fc.data)?;
@@ -1406,7 +1406,7 @@ pub fn ramfs_fill_file(inode: &Inode, content: &[u8]) -> Result<(), KernelError>
 }
 
 /// Create a directory in ramfs with ownership and explicit timestamp
-pub fn ramfs_create_dir_with_timestamp(
+fn ramfs_create_dir_with_timestamp(
     parent: &DentryRef,
     name: &[u8],
     mode: InodeMode,

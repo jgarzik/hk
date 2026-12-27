@@ -119,7 +119,7 @@ struct Rcu<'g> {
 /// mount it was found in (Linux try_to_unlazy_next's dput, then
 /// terminate_walk's path_put), so no dentry outlives its mount.
 #[derive(Default)]
-pub(super) struct Puts {
+struct Puts {
     dentry: Option<DentryRef>,
     path: Option<Path>,
     link: Option<Path>,

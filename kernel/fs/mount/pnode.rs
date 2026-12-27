@@ -34,7 +34,7 @@ use crate::util::ida::Ida;
 /// Not a peer of the original: a slave of it (Linux CL_SLAVE)
 pub const CL_SLAVE: u32 = 0x02;
 /// A peer group of its own if it has none (Linux CL_MAKE_SHARED)
-pub const CL_MAKE_SHARED: u32 = 0x08;
+const CL_MAKE_SHARED: u32 = 0x08;
 /// No propagation at all (Linux CL_PRIVATE)
 pub const CL_PRIVATE: u32 = 0x10;
 
@@ -176,7 +176,7 @@ fn get(ns: &NsTree, p: MntPtr) -> MountRef {
 }
 
 /// The peer group of `m`, 0 if not shared; stable under NAMESPACE_SEM
-pub fn group_id(ns: &NsTree, m: &Mount) -> u32 {
+fn group_id(ns: &NsTree, m: &Mount) -> u32 {
     m.prop.access(ns).group_id
 }
 

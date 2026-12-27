@@ -38,7 +38,7 @@ use root::{AUTOFS_DOPS, AUTOFS_FILE_OPS, AUTOFS_INODE_OPS};
 use waitq::AutofsWaiter;
 
 /// `AUTOFS_SUPER_MAGIC` (Linux `include/uapi/linux/magic.h`).
-pub const AUTOFS_SUPER_MAGIC: u64 = 0x0187;
+const AUTOFS_SUPER_MAGIC: u64 = 0x0187;
 
 /// Autofs protocol v5 constants (`include/uapi/linux/auto_fs.h`).
 const AUTOFS_MIN_PROTO_VERSION: u32 = 3;
@@ -47,8 +47,8 @@ const AUTOFS_PROTO_VERSION: u32 = 5;
 const AUTOFS_PROTO_SUBVERSION: u32 = 5;
 
 pub const AUTOFS_TYPE_INDIRECT: u32 = 1;
-pub const AUTOFS_TYPE_DIRECT: u32 = 2;
-pub const AUTOFS_TYPE_OFFSET: u32 = 4;
+const AUTOFS_TYPE_DIRECT: u32 = 2;
+const AUTOFS_TYPE_OFFSET: u32 = 4;
 
 struct AutofsState {
     pipefd: i32,

@@ -97,9 +97,9 @@ pub fn sync_filesystem(sb: &crate::fs::superblock::SuperBlock) -> KernelResult<(
 }
 
 /// sync_file_range flags (Linux include/uapi/linux/fs.h)
-pub const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1;
-pub const SYNC_FILE_RANGE_WRITE: u32 = 2;
-pub const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
+const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1;
+const SYNC_FILE_RANGE_WRITE: u32 = 2;
+const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
 
 /// The page indexes [first, last] of bytes [offset, offset + nbytes)
 /// (nbytes 0: to the end of the file)
@@ -152,10 +152,10 @@ pub fn sys_sync_file_range(
 
 /// fadvise advice (Linux include/uapi/linux/fadvise.h; DONTNEED and
 /// NOREUSE are 4 and 5 on 64-bit architectures)
-pub const POSIX_FADV_NORMAL: i32 = 0;
-pub const POSIX_FADV_WILLNEED: i32 = 3;
-pub const POSIX_FADV_DONTNEED: i32 = 4;
-pub const POSIX_FADV_NOREUSE: i32 = 5;
+const POSIX_FADV_NORMAL: i32 = 0;
+const POSIX_FADV_WILLNEED: i32 = 3;
+const POSIX_FADV_DONTNEED: i32 = 4;
+const POSIX_FADV_NOREUSE: i32 = 5;
 
 /// Read the pages [first, last] of `inode` into its cache, up to EOF
 /// (Linux force_page_cache_readahead); errors are dropped, as advice

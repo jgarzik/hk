@@ -368,7 +368,7 @@ pub const SB_DIRSYNC: u32 = 128;
 /// The hold bit of a writer count (Linux WRITE_HOLD): while set, new
 /// writers wait; it shares the count's word, so one atomic operation
 /// orders a writer against a holder
-pub(super) const WRITE_HOLD: u64 = 1 << 63;
+const WRITE_HOLD: u64 = 1 << 63;
 
 /// Take write access on a writer count (Linux mnt_get_write_access):
 /// count first, wait out a hold (spinning: a holder holds MOUNT_LOCK and
@@ -756,7 +756,7 @@ pub fn reconfigure_super(sb: &SuperBlock, ro: bool, data: &[u8]) -> Result<(), K
 /// check). Then SB_DYING tells walkers and mounters. A superblock
 /// never given a root (a failed fill) has none of this: its fill put
 /// what it made (Linux).
-pub fn generic_shutdown_super(sb: &SuperBlock, g: SbUmount<'_>) {
+fn generic_shutdown_super(sb: &SuperBlock, g: SbUmount<'_>) {
     let root = sb.root.write().take();
     if let Some(root) = root {
         crate::io::inotify::sb_delete(sb);
@@ -1004,7 +1004,7 @@ pub fn sget(
 /// new (Linux get_tree_super: sget_fc, then fill_super under s_umount;
 /// SB_ACTIVE once filled). A failed fill shuts the new superblock down
 /// (deactivate_locked_super).
-pub fn get_tree_super(
+fn get_tree_super(
     fc: &FsContext<'_>,
     s_op: &'static dyn SuperOps,
     test: Option<&dyn Fn(&SuperBlock) -> bool>,
@@ -1356,7 +1356,7 @@ impl SuperBlock {
 
     /// Its mount set it up (Linux vfs_get_tree's SB_BORN): walkers and
     /// mounters waiting for it go on
-    pub fn set_born(&self) {
+    fn set_born(&self) {
         self.super_wake(SB_BORN);
     }
 
@@ -1554,7 +1554,7 @@ impl SuperBlock {
 
     /// A reference to its filesystem's data (an inode's RCU-read copy
     /// of procfs's options)
-    pub fn fs_info_arc(&self) -> Option<Arc<dyn SuperBlockData>> {
+    fn fs_info_arc(&self) -> Option<Arc<dyn SuperBlockData>> {
         let g = crate::sync::rcu::read_lock();
         let d = self.s_fs_info.read(&g).map(|d| d.0.clone());
         drop(g);

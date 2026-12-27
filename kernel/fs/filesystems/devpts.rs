@@ -45,7 +45,7 @@ use crate::util::ida::Ida;
 use crate::util::kalloc::try_arc;
 
 /// Linux DEVPTS_SUPER_MAGIC
-pub const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
+const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
 
 /// Linux NR_UNIX98_PTY_MAX: the minors of the pty slave major
 const PTY_HARD_MAX: u32 = 1 << crate::fs::chardev::MINORBITS;

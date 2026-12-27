@@ -69,23 +69,23 @@ use crate::util::error::KernelError;
 // State bits (Linux enum bh_state_bits)
 
 /// Contains valid data
-pub const BH_UPTODATE: u32 = 1 << 0;
+const BH_UPTODATE: u32 = 1 << 0;
 /// Is dirty
-pub const BH_DIRTY: u32 = 1 << 1;
+const BH_DIRTY: u32 = 1 << 1;
 /// Is locked
-pub const BH_LOCK: u32 = 1 << 2;
+const BH_LOCK: u32 = 1 << 2;
 /// Has been submitted for I/O
-pub const BH_REQ: u32 = 1 << 3;
+const BH_REQ: u32 = 1 << 3;
 /// Has a disk mapping
-pub const BH_MAPPED: u32 = 1 << 4;
+const BH_MAPPED: u32 = 1 << 4;
 /// Disk mapping was newly created by get_block
-pub const BH_NEW: u32 = 1 << 5;
+const BH_NEW: u32 = 1 << 5;
 /// Is under end_buffer_async_read I/O
 const BH_ASYNC_READ: u32 = 1 << 6;
 /// Is under end_buffer_async_write I/O
 const BH_ASYNC_WRITE: u32 = 1 << 7;
 /// I/O error on write
-pub const BH_WRITE_EIO: u32 = 1 << 8;
+const BH_WRITE_EIO: u32 = 1 << 8;
 
 /// Buffers a page holds at most (Linux MAX_BUF_PER_PAGE)
 const MAX_BUF_PER_PAGE: usize = PAGE_SIZE as usize / 512;
@@ -222,7 +222,7 @@ impl BufferHead {
         }
     }
 
-    pub fn clear_uptodate(&self) {
+    fn clear_uptodate(&self) {
         self.clear(BH_UPTODATE);
     }
 
@@ -482,7 +482,7 @@ fn bh_waitqueue(bh: &BufferHead) -> &'static crate::sync::waitqueue::WaitQueue {
 }
 
 /// Lock the buffer if free (Linux trylock_buffer)
-pub fn trylock_buffer(bh: &BufferHead) -> bool {
+fn trylock_buffer(bh: &BufferHead) -> bool {
     bh.b_state.fetch_or(BH_LOCK, Ordering::Acquire) & BH_LOCK == 0
 }
 
@@ -517,7 +517,7 @@ pub fn wait_on_buffer(bh: &BufferHead) {
 /// RAII guard holding `BH_LOCK` on a [`BufferHead`] (Linux `lock_buffer` /
 /// `unlock_buffer`). Dropping the guard unlocks the buffer and wakes waiters.
 #[must_use = "dropping a BufferGuard immediately unlocks the buffer"]
-pub struct BufferGuard<'a> {
+struct BufferGuard<'a> {
     bh: &'a BufferHead,
     armed: bool,
     _not_send: core::marker::PhantomData<*const ()>,
@@ -525,7 +525,7 @@ pub struct BufferGuard<'a> {
 
 impl<'a> BufferGuard<'a> {
     /// Lock `bh` and return an RAII guard (Linux `lock_buffer`).
-    pub fn lock(bh: &'a BufferHead) -> Self {
+    fn lock(bh: &'a BufferHead) -> Self {
         lock_buffer(bh);
         Self {
             bh,
@@ -535,7 +535,7 @@ impl<'a> BufferGuard<'a> {
     }
 
     /// Try to lock `bh` without sleeping (Linux `trylock_buffer`).
-    pub fn try_lock(bh: &'a BufferHead) -> Option<Self> {
+    fn try_lock(bh: &'a BufferHead) -> Option<Self> {
         // Lazy `then` (never `then_some`) so a failed try_lock never drops an armed guard.
         trylock_buffer(bh).then(|| Self {
             bh,
@@ -546,14 +546,14 @@ impl<'a> BufferGuard<'a> {
 
     /// The locked buffer head.
     #[inline]
-    pub fn bh(&self) -> &'a BufferHead {
+    fn bh(&self) -> &'a BufferHead {
         self.bh
     }
 
     /// Transfer ownership of `BH_LOCK` (e.g. to an async bio completion)
     /// without unlocking on drop.
     #[inline]
-    pub fn disarm(mut self) {
+    fn disarm(mut self) {
         self.armed = false;
     }
 }
@@ -601,7 +601,7 @@ pub(crate) fn folio_wait_writeback(phys: u64) {
 // Bio submission and completion (Linux bh_submit, bh_end_*)
 
 /// Buffer completion handler type (Linux `bh_end_io_t`).
-pub trait BhEndIo: crate::block::bio::BioRefCb<BufferHead> {}
+trait BhEndIo: crate::block::bio::BioRefCb<BufferHead> {}
 
 /// Truncate `bio` to `bdev`'s end, returning the bytes kept if it ran past EOD.
 fn bio_eod_keep(bdev: &BlockDevice, bio: &Bio) -> Option<usize> {
@@ -662,7 +662,7 @@ fn guard_bio_eod_bh(bdev: &BlockDevice, bio: &mut Bio, bh: &BufferHead) {
 /// block in one bio, `C::complete` called in the completion. The device is
 /// the caller's to keep until then (a mounted filesystem's, or one the
 /// caller holds while it waits).
-pub fn bh_submit<C: BhEndIo>(bh: &BufferHead, op: BioOp) {
+fn bh_submit<C: BhEndIo>(bh: &BufferHead, op: BioOp) {
     assert!(
         bh.locked() && bh.mapped(),
         "bh_submit: unlocked or unmapped buffer"
@@ -721,7 +721,7 @@ fn buffer_io_error(bh: &BufferHead, msg: &str) {
 
 /// A buffer read through a path of its own ended (Linux
 /// end_buffer_read_sync)
-pub fn end_buffer_read_sync(bh: &BufferHead, uptodate: bool) {
+fn end_buffer_read_sync(bh: &BufferHead, uptodate: bool) {
     if uptodate {
         bh.set_uptodate();
     } else {
@@ -877,7 +877,7 @@ fn end_buffer_async_write(bh: &BufferHead, ok: bool) {
 /// `s_wb_err` (Linux mapping_set_error). Any context (a bio
 /// completion): the mappings are reached under an RCU read guard and
 /// the superblocks without a reference (`filemap::mapping_set_error_raw`)
-pub fn mark_buffer_write_io_error(bh: &BufferHead) {
+fn mark_buffer_write_io_error(bh: &BufferHead) {
     bh.set(BH_WRITE_EIO);
     let g = crate::sync::rcu::read_lock();
     // SAFETY: a page's buffer, its page held by the ring's reference
@@ -1277,7 +1277,7 @@ pub fn bdev_getblk(bdev: &Arc<BlockDevice>, block: u64, size: usize) -> Result<B
 
 /// Read the locked buffer (Linux __bh_read): with `wait`, until done
 /// (EIO if it failed). Ownership of `BH_LOCK` transfers to `BhEndRead`.
-pub fn bh_read_locked(guard: BufferGuard<'_>, wait: bool) -> Result<(), KernelError> {
+fn bh_read_locked(guard: BufferGuard<'_>, wait: bool) -> Result<(), KernelError> {
     let bh = guard.bh();
     assert!(bh.locked());
     guard.disarm();
@@ -1298,7 +1298,7 @@ fn bh_read_nowait(bh: &BufferHead) {
 
 /// Start reading the buffer unless it is uptodate or locked (Linux
 /// bh_readahead)
-pub fn bh_readahead(bh: &BufferHead) {
+fn bh_readahead(bh: &BufferHead) {
     if !bh.uptodate()
         && let Some(guard) = BufferGuard::try_lock(bh)
         && !bh.uptodate()
@@ -1674,7 +1674,7 @@ pub fn block_read_full_folio(inode: &Inode, page: FolioLock<'_>, get_block: GetB
 /// synchronous and keeps the page locked: where Linux unlocks it after
 /// submitting, this waits for the writeback to end. EIO if a write
 /// failed (its buffer marked by `mark_buffer_write_io_error`).
-pub fn block_write_full_folio_locked(
+fn block_write_full_folio_locked(
     inode: &Inode,
     page: &FolioLock<'_>,
     get_block: GetBlock,
@@ -1806,7 +1806,7 @@ pub(crate) fn clean_bdev_bh_alias(bh: &BufferHead) {
 /// New buffers of the locked page in [from, to) are zeroed if the page
 /// is not uptodate, marked uptodate and dirty, and no longer new (Linux
 /// folio_zero_new_buffers)
-pub fn folio_zero_new_buffers(page: &FolioLock<'_>, from: usize, to: usize) {
+fn folio_zero_new_buffers(page: &FolioLock<'_>, from: usize, to: usize) {
     let phys = page.phys_u64();
     // SAFETY: `page` holds the page lock
     let Some(head) = (unsafe { folio_buffers(phys) }) else {
@@ -1918,7 +1918,7 @@ pub fn block_write_begin_int(
 /// Bytes [from, to) of the locked `page` were written: their buffers are
 /// uptodate and dirty, and the page uptodate if every buffer now is
 /// (Linux block_commit_write)
-pub fn block_commit_write(page: &FolioLock<'_>, from: usize, to: usize) {
+fn block_commit_write(page: &FolioLock<'_>, from: usize, to: usize) {
     let phys = page.phys_u64();
     // SAFETY: `page` holds the page lock
     let Some(head) = (unsafe { folio_buffers(phys) }) else {
@@ -2388,7 +2388,7 @@ fn remove_assoc_queue(bh: &BufferHead) {
 }
 
 /// Buffers are on the list (Linux mmb_has_buffers)
-pub fn mmb_has_buffers(mmb: &MappingMetadataBhs) -> bool {
+fn mmb_has_buffers(mmb: &MappingMetadataBhs) -> bool {
     !mmb.lock.lock().list.is_empty()
 }
 

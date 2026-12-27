@@ -33,7 +33,7 @@ use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps};
 use crate::task::Cred;
 
 /// statfs f_type (Linux NULL_FS_MAGIC, "NULL")
-pub const NULL_FS_MAGIC: u64 = 0x4E55_4C4C;
+const NULL_FS_MAGIC: u64 = 0x4E55_4C4C;
 
 struct NullfsSuperOps;
 

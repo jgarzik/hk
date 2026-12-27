@@ -87,7 +87,7 @@ impl Mount {
     }
 
     /// It still has a reference (Linux: not MNT_DOOMED)
-    pub(super) fn is_live(&self) -> bool {
+    fn is_live(&self) -> bool {
         !self.doomed.load(Ordering::Acquire)
     }
 }

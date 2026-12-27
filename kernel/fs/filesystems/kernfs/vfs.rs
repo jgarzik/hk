@@ -42,11 +42,11 @@ use crate::util::kalloc::try_arc;
 use crate::util::kmem::try_vec;
 
 /// Inode private data: the node
-pub struct KfInode(pub Arc<KNode>);
+struct KfInode(pub Arc<KNode>);
 
 /// A kernfs superblock's identity (Linux `struct kernfs_super_info`):
 /// its kernfs hierarchy root (`root`) and namespace tag (`ns`, 0 for untagged).
-pub struct KfSuper {
+struct KfSuper {
     pub root: Arc<KernfsRoot>,
     pub ns: u64,
 }
@@ -221,7 +221,7 @@ pub fn inode(sb: &Arc<SuperBlock>, kn: &Arc<KNode>) -> Result<InodeRef, KernelEr
     Ok(i)
 }
 
-pub struct KernfsIops;
+struct KernfsIops;
 
 impl InodeOps for KernfsIops {
     /// A mount point directory (Linux KERNFS_EMPTY_DIR)
@@ -339,10 +339,10 @@ impl InodeOps for KernfsIops {
     }
 }
 
-pub static KERNFS_IOPS: KernfsIops = KernfsIops;
+static KERNFS_IOPS: KernfsIops = KernfsIops;
 
 /// kernfs's dentry operations (Linux kernfs_dops)
-pub static KERNFS_DOPS: crate::fs::dentry::DentryOps = crate::fs::dentry::DentryOps {
+static KERNFS_DOPS: crate::fs::dentry::DentryOps = crate::fs::dentry::DentryOps {
     d_revalidate: Some(kernfs_revalidate),
     ..crate::fs::dentry::DentryOps::NONE
 };
@@ -432,7 +432,7 @@ impl OpenAttr {
     }
 }
 
-pub struct KernfsFops;
+struct KernfsFops;
 
 /// The node of an open binary attribute; None for any other file.
 /// Does NOT clone `Arc<dyn BinAttr>` outside `get_active()` so removal
@@ -725,7 +725,7 @@ impl FileOps for KernfsFops {
     }
 }
 
-pub static KERNFS_FOPS: KernfsFops = KernfsFops;
+static KERNFS_FOPS: KernfsFops = KernfsFops;
 
 #[cfg(test)]
 mod tests {

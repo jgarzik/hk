@@ -36,7 +36,7 @@ use crate::util::kalloc::try_arc;
 pub use crate::fs::libfs::SimpleFileOps as DebugFops;
 
 /// Linux DEBUGFS_MAGIC
-pub const DEBUGFS_MAGIC: u64 = 0x6462_6720;
+const DEBUGFS_MAGIC: u64 = 0x6462_6720;
 
 /// The root's mode without a mode= option (Linux DEBUGFS_DEFAULT_MODE)
 const DEBUGFS_DEFAULT_MODE: u16 = 0o700;
@@ -188,7 +188,7 @@ fn mount(
     Ok(sb)
 }
 
-pub static DEBUGFS_TYPE: FileSystemType =
+static DEBUGFS_TYPE: FileSystemType =
     FileSystemType::new_static("debugfs", fs_flags::FS_PSEUDO, mount, libfs::simple_kill_sb);
 
 /// Linux debugfs_init (a core initcall): /sys/kernel/debug to mount it

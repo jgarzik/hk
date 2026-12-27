@@ -34,10 +34,10 @@ use super::{
 };
 
 /// Root `/proc` inode number (Linux `PROC_ROOT_INO`).
-pub(super) const PROC_ROOT_INO: u64 = 1;
+const PROC_ROOT_INO: u64 = 1;
 
 /// Inode slot of `/proc/self` (`pid_ino(0, SELF_INO_SLOT)`).
-pub(super) const SELF_INO_SLOT: u64 = 999;
+const SELF_INO_SLOT: u64 = 999;
 
 /// First readdir position of PID entries in `/proc` root (Linux
 /// `FIRST_PROCESS_ENTRY`): static entries sit below it.
@@ -680,7 +680,7 @@ impl FileOps for PdeFileFops {
 pub(super) static PDE_FILE_FOPS: PdeFileFops = PdeFileFops;
 
 /// Inode operations for fixed `/proc` symlinks (`/proc/mounts`, `/proc/net`).
-pub(super) struct PdeLinkIops;
+struct PdeLinkIops;
 
 impl ProcInodeOps for PdeLinkIops {
     fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
@@ -701,10 +701,10 @@ impl ProcInodeOps for PdeLinkIops {
     }
 }
 
-pub(super) static PDE_LINK_IOPS: ProcIops<PdeLinkIops> = ProcIops(PdeLinkIops);
+static PDE_LINK_IOPS: ProcIops<PdeLinkIops> = ProcIops(PdeLinkIops);
 
 /// Inode operations for `/proc/self` (supports RCU `get_link`).
-pub(super) struct ProcSelfIops;
+struct ProcSelfIops;
 
 impl ProcInodeOps for ProcSelfIops {
     fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
@@ -724,4 +724,4 @@ impl ProcInodeOps for ProcSelfIops {
     }
 }
 
-pub(super) static PROC_SELF_IOPS: ProcIops<ProcSelfIops> = ProcIops(ProcSelfIops);
+static PROC_SELF_IOPS: ProcIops<ProcSelfIops> = ProcIops(ProcSelfIops);

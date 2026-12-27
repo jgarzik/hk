@@ -229,7 +229,7 @@ impl<'a> Segs<'a> {
 
 /// DMA memory `len` bytes at `addr` meets the device's alignment mask
 /// (Linux iov_iter_extract_bvecs: `(start | len) & mem_align_mask`)
-pub fn mem_aligned(addr: u64, len: usize, mask: usize) -> bool {
+fn mem_aligned(addr: u64, len: usize, mask: usize) -> bool {
     (addr | len as u64) & mask as u64 == 0
 }
 
@@ -637,7 +637,7 @@ impl<'a> IovSource<'a> {
     /// disabled and nothing faulted in (Linux
     /// copy_folio_from_iter_atomic): for a copy under a page lock, after
     /// `fault_in`. The bytes copied, maybe short or none.
-    pub fn copy_from_nofault(&mut self, buf: &mut [u8]) -> usize {
+    fn copy_from_nofault(&mut self, buf: &mut [u8]) -> usize {
         match &mut self.0 {
             Source::User(s) => s.step(buf.len(), &mut |a, n, at| {
                 pagefault_disable();

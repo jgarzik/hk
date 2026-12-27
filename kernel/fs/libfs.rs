@@ -428,7 +428,7 @@ fn simple_fops(file: &File) -> Option<Arc<dyn SimpleFileOps>> {
 /// Shared [`FileOps`] for simple pseudo-filesystems (`tracefs`, `debugfs`):
 /// dispatches regular files to [`SimpleFileData`]'s [`SimpleFileOps`] via
 /// [`File::with_pos`] and directories to `dcache_dir_*` / [`dcache_readdir`].
-pub struct SimpleFileFops;
+struct SimpleFileFops;
 
 impl FileOps for SimpleFileFops {
     fn open(&self, file: &File) -> Result<(), KernelError> {
@@ -490,7 +490,7 @@ impl FileOps for SimpleFileFops {
 }
 
 /// Static [`SimpleFileFops`] instance shared by `tracefs` and `debugfs`.
-pub static SIMPLE_FILE_FOPS: SimpleFileFops = SimpleFileFops;
+static SIMPLE_FILE_FOPS: SimpleFileFops = SimpleFileFops;
 
 /// Linux `simple_dir_inode_operations`: every entry lives in the dcache, so
 /// any lookup miss returns `ENOENT`.
@@ -615,13 +615,7 @@ pub fn simple_create_dir(
 
 /// Format standard `uid=`/`gid=`/`mode=` mount options for `SuperOps::show_options`,
 /// omitting default values (`uid == 0`, `gid == 0`, `mode == default_mode`).
-pub fn simple_show_uid_gid_mode(
-    out: &mut Vec<u8>,
-    uid: u32,
-    gid: u32,
-    mode: u16,
-    default_mode: u16,
-) {
+fn simple_show_uid_gid_mode(out: &mut Vec<u8>, uid: u32, gid: u32, mode: u16, default_mode: u16) {
     let mut s = alloc::string::String::new();
     if uid != 0 {
         let _ = write!(s, ",uid={uid}");
@@ -671,13 +665,13 @@ impl SimpleOpts {
 /// Per-superblock stored `(uid, gid, mode)` mount options for simple
 /// pseudo-filesystems (`tracefs`, `debugfs`). Spin leaf, thread context only:
 /// replaced by mount/remount and read by `show_options`.
-pub struct SimpleFsInfo(Spinlock<(u32, u32, u16)>);
+struct SimpleFsInfo(Spinlock<(u32, u32, u16)>);
 
 impl SuperBlockData for SimpleFsInfo {}
 
 /// Apply only the explicitly specified `uid`/`gid`/`mode` options to `sb`'s
 /// root inode.
-pub fn simple_apply_root_opts(sb: &SuperBlock, o: &SimpleOpts) -> Result<(), KernelError> {
+fn simple_apply_root_opts(sb: &SuperBlock, o: &SimpleOpts) -> Result<(), KernelError> {
     let root = sb
         .get_root()
         .and_then(|r| r.get_inode())

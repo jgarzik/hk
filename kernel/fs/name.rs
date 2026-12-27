@@ -90,7 +90,7 @@ impl fmt::Debug for FileName {
 
 /// Room for a name inside a dentry (Linux DNAME_INLINE_LEN on 64-bit,
 /// its last byte the NUL: names shorter than this stay inline)
-pub const DNAME_INLINE_LEN: usize = 40;
+const DNAME_INLINE_LEN: usize = 40;
 
 /// A dentry name's inline room in words (Linux DNAME_INLINE_WORDS)
 const DNAME_INLINE_WORDS: usize = DNAME_INLINE_LEN / 8;

@@ -50,7 +50,7 @@ crate::pod!(OpenHow {
 
 /// open_how.flags: only a regular file opens (EFTYPE); in the upper
 /// half, which open(2)'s int cannot reach (Linux OPENAT2_REGULAR)
-pub const OPENAT2_REGULAR: u64 = 1 << 32;
+const OPENAT2_REGULAR: u64 = 1 << 32;
 
 /// open_how.resolve (Linux include/uapi/linux/openat2.h)
 pub mod resolve {
@@ -71,10 +71,10 @@ pub mod resolve {
 }
 
 /// The first published open_how (Linux OPEN_HOW_SIZE_VER0)
-pub const OPEN_HOW_SIZE_VER0: usize = 24;
+const OPEN_HOW_SIZE_VER0: usize = 24;
 
 /// What an open does (Linux struct open_flags, fs/internal.h)
-pub struct OpenFlags {
+struct OpenFlags {
     /// The new file's f_flags before do_dentry_open's strip (O_CLOEXEC
     /// is the descriptor's, not the file's)
     flags: u32,
@@ -118,7 +118,7 @@ fn acc_bits(flags: u32) -> u32 {
 }
 
 /// Check `how` and work out the open (Linux build_open_flags)
-pub fn build_open_flags(how: &OpenHow) -> Result<OpenFlags, KernelError> {
+fn build_open_flags(how: &OpenHow) -> Result<OpenFlags, KernelError> {
     use resolve::*;
     let flags = how.flags & !u64::from(O_CLOEXEC);
     let regular = flags & OPENAT2_REGULAR != 0;
@@ -694,8 +694,8 @@ pub fn close_deferred(fd: crate::task::Fd) -> KernelResult<()> {
 }
 
 /// close_range(2) flags
-pub const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
-pub const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 
 /// close_range(fd, max_fd, flags) (Linux fs/file.c): close, or with
 /// CLOSE_RANGE_CLOEXEC mark close-on-exec, the open descriptors in

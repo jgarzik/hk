@@ -141,13 +141,13 @@ impl fmt::LowerHex for IoctlCmd {
 /// Bytes ready to read (Linux `FIONREAD` / `TIOCINQ` / `SIOCINQ`).
 pub const FIONREAD: IoctlCmd = IoctlCmd::from_raw(0x541B);
 /// Set/clear non-blocking mode (`O_NONBLOCK`, Linux `FIONBIO`).
-pub const FIONBIO: IoctlCmd = IoctlCmd::from_raw(0x5421);
+const FIONBIO: IoctlCmd = IoctlCmd::from_raw(0x5421);
 /// Clear close-on-exec flag (`FD_CLOEXEC`, Linux `FIONCLEX`).
-pub const FIONCLEX: IoctlCmd = IoctlCmd::from_raw(0x5450);
+const FIONCLEX: IoctlCmd = IoctlCmd::from_raw(0x5450);
 /// Set close-on-exec flag (`FD_CLOEXEC`, Linux `FIOCLEX`).
-pub const FIOCLEX: IoctlCmd = IoctlCmd::from_raw(0x5451);
+const FIOCLEX: IoctlCmd = IoctlCmd::from_raw(0x5451);
 /// Enable/disable async I/O notification (`O_ASYNC`, Linux `FIOASYNC`).
-pub const FIOASYNC: IoctlCmd = IoctlCmd::from_raw(0x5452);
+const FIOASYNC: IoctlCmd = IoctlCmd::from_raw(0x5452);
 
 /// Answer `FIONREAD` with `n` as the user's `int` (Linux `put_user` to
 /// `int __user *`, truncating).

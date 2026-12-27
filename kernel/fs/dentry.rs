@@ -1776,7 +1776,7 @@ pub fn dentry_state() -> Vec<i64> {
 }
 
 /// Number of unused dentries currently queued on `DENTRY_LRU`
-pub fn dcache_lru_count() -> usize {
+fn dcache_lru_count() -> usize {
     DENTRY_LRU.lock().list.len()
 }
 

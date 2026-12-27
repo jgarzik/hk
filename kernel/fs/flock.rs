@@ -26,13 +26,13 @@ use crate::util::error::{KernelError, KernelResult};
 // flock operation constants (Linux ABI)
 
 /// Shared lock (read lock)
-pub const LOCK_SH: i32 = 1;
+const LOCK_SH: i32 = 1;
 /// Exclusive lock (write lock)
-pub const LOCK_EX: i32 = 2;
+const LOCK_EX: i32 = 2;
 /// Non-blocking - return EWOULDBLOCK if lock not available
-pub const LOCK_NB: i32 = 4;
+const LOCK_NB: i32 = 4;
 /// Unlock
-pub const LOCK_UN: i32 = 8;
+const LOCK_UN: i32 = 8;
 
 // Lock state tracking
 
@@ -74,7 +74,7 @@ impl FileLock {
     /// Try to acquire a shared lock
     ///
     /// Returns Ok(()) if lock acquired, Err if would block or conflict
-    pub fn try_lock_shared(&mut self, pid: u64) -> Result<(), KernelError> {
+    fn try_lock_shared(&mut self, pid: u64) -> Result<(), KernelError> {
         match self.lock_type {
             LockType::None => {
                 // No lock held, acquire shared
@@ -106,7 +106,7 @@ impl FileLock {
     /// Try to acquire an exclusive lock
     ///
     /// Returns Ok(()) if lock acquired, Err if would block or conflict
-    pub fn try_lock_exclusive(&mut self, pid: u64) -> Result<(), KernelError> {
+    fn try_lock_exclusive(&mut self, pid: u64) -> Result<(), KernelError> {
         match self.lock_type {
             LockType::None => {
                 // No lock held, acquire exclusive

@@ -451,7 +451,7 @@ pub fn init() {
 // SuperBlock, DentryOps, and Mount
 
 /// Procfs superblock operations.
-pub struct ProcfsSuperOps;
+struct ProcfsSuperOps;
 
 impl SuperOps for ProcfsSuperOps {
     fn remount(&self, sb: &SuperBlock, _ro: bool, data: &[u8]) -> Result<(), KernelError> {
@@ -467,7 +467,7 @@ impl SuperOps for ProcfsSuperOps {
     }
 }
 
-pub static PROCFS_SUPER_OPS: ProcfsSuperOps = ProcfsSuperOps;
+static PROCFS_SUPER_OPS: ProcfsSuperOps = ProcfsSuperOps;
 
 static PROC_DENTRY_OPS: crate::fs::dentry::DentryOps = crate::fs::dentry::DentryOps {
     d_compare: Some(proc_sysctl::compare),

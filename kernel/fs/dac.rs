@@ -27,11 +27,11 @@ pub const MAY_WRITE: u32 = 2;
 /// Permission mask: may read
 pub const MAY_READ: u32 = 4;
 /// Permission mask: write is an append
-pub const MAY_APPEND: u32 = 8;
+const MAY_APPEND: u32 = 8;
 /// Permission mask: check comes from access()
 pub const MAY_ACCESS: u32 = 16;
 /// Permission mask: check comes from open()
-pub const MAY_OPEN: u32 = 32;
+const MAY_OPEN: u32 = 32;
 /// Permission mask: check comes from chdir()
 pub const MAY_CHDIR: u32 = 64;
 /// Permission mask: an RCU path walk asks, with no reference to the
@@ -381,7 +381,7 @@ pub fn validate_vfs_cap_set(value: &[u8]) -> Result<(), KernelError> {
 /// and v3 (24 bytes); returns `Ok(None)` if v3's `rootid` does not
 /// match the caller's user namespace root, `Err(InvalidArgument)` if
 /// malformed.
-pub fn parse_vfs_cap(
+fn parse_vfs_cap(
     raw: &[u8],
     ns: &crate::ns::UserNamespace,
 ) -> Result<Option<VfsFileCaps>, KernelError> {

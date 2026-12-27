@@ -72,7 +72,7 @@ pub static BLOCK_FILE_OPS: BlockFileOps = BlockFileOps;
 
 /// An open block device file's state (Linux the file's bdev and its
 /// private_data holder)
-pub struct BdevFile {
+struct BdevFile {
     pub bdev: Arc<BlockDevice>,
     /// Opened O_EXCL: claimed, its holder this state's address
     excl: bool,
