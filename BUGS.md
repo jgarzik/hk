@@ -1648,12 +1648,6 @@ layout (file splits and moves), C6 redesign.
   `tty/vt/ioctl.rs`, `tty_ioctl` in `tty/ioctl.rs`,
   `issue_poll_add_with_tail` in `io/io_uring/poll.rs`,
   `autofs_dev_ioctl` in `fs/filesystems/autofs/mod.rs`. Split each.
-- **arch/aarch64: ASID slots are inline per-CPU arrays** (C4).
-  `AsidAlloc.active` is a `[ActiveSlot; NR_CPUS]` (cache-line padded)
-  and `Inner.reserved` and `flush_pending` are `[_; NR_CPUS]`, against
-  rule 11 of `doc/LOCKING.md` 5.4 (per-CPU data lives in the per-CPU
-  areas). Linux: `DEFINE_PER_CPU(atomic64_t, active_asids)` and
-  `reserved_asids`. Move them to `percpu!` variables.
 - **arch: arm64 PL011 base is hard-coded** (C4).
   `arch/aarch64/serial.rs`: `PL011_PHYS` is QEMU virt's address, used
   for the boot console and to recognize the port in TIOCSSERIAL,
