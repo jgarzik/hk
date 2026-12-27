@@ -3,9 +3,9 @@
 //! This module defines the interface that all cgroup controllers must implement.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::any::Any;
 
+use crate::fs::seq_file::SeqBuf;
 use crate::task::Pid;
 use crate::util::error::KernelError;
 
@@ -122,7 +122,7 @@ pub trait CgroupSubsysOps: Send + Sync {
 }
 
 /// Type alias for control file read callback
-pub type ControlFileReadFn = fn(&CgroupSubsysState) -> Result<Vec<u8>, KernelError>;
+pub type ControlFileReadFn = fn(&CgroupSubsysState, &mut SeqBuf) -> Result<(), KernelError>;
 
 /// Type alias for control file write callback
 pub type ControlFileWriteFn = fn(&CgroupSubsysState, &[u8]) -> Result<(), KernelError>;

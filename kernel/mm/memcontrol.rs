@@ -21,14 +21,14 @@
 //!   `parent` chain, and on breach runs memcg-scoped reclaim before triggering
 //!   `mm::reclaim::oom_kill::out_of_memory(OomScope::Memcg)`.
 
-use alloc::format;
-use alloc::string::ToString;
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::any::Any;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use spin::Once;
+
+use crate::fs::seq_file::SeqBuf;
 
 use crate::sync::{IrqRwLock, IrqSpinlock};
 use crate::util::bitmap;
@@ -997,18 +997,15 @@ static MEMORY_FILES: [ControlFile; 4] = [
 ];
 
 /// Read memory.max
-fn memory_max_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
-    if let Some(state) = css.private_as::<MemoryState>() {
-        let max = state.max();
-        let content = if max == MEMORY_MAX_UNLIMITED {
-            "max\n".to_string()
-        } else {
-            format!("{}\n", max)
-        };
-        Ok(content.into_bytes())
+fn memory_max_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
+    let state = css.private_as::<MemoryState>().ok_or(KernelError::Io)?;
+    let max = state.max();
+    if max == MEMORY_MAX_UNLIMITED {
+        let _ = out.write_str("max\n");
     } else {
-        Err(KernelError::Io)
+        let _ = writeln!(out, "{max}");
     }
+    Ok(())
 }
 
 /// Write memory.max
@@ -1051,14 +1048,15 @@ fn parse_memory_size(s: &str) -> Result<u64, KernelError> {
 }
 
 /// Read memory.current
-fn memory_current_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
+fn memory_current_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
     let state = css.private_as::<MemoryState>().ok_or(KernelError::Io)?;
     drain_all_stocks(None);
-    Ok(format!("{}\n", state.current()).into_bytes())
+    let _ = writeln!(out, "{}", state.current());
+    Ok(())
 }
 
 /// Read memory.stat
-fn memory_stat_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
+fn memory_stat_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
     let state = css.private_as::<MemoryState>().ok_or(KernelError::Io)?;
     drain_all_stocks(None);
     let anon = state
@@ -1077,16 +1075,21 @@ fn memory_stat_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
         .kind_counter(ChargeKind::Shmem)
         .load(Ordering::Relaxed)
         .max(0);
-    Ok(format!("anon {anon}\nfile {file}\nkernel {kernel}\nshmem {shmem}\n").into_bytes())
+    let _ = writeln!(
+        out,
+        "anon {anon}\nfile {file}\nkernel {kernel}\nshmem {shmem}"
+    );
+    Ok(())
 }
 
 /// Read memory.events
-fn memory_events_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
+fn memory_events_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
     let state = css.private_as::<MemoryState>().ok_or(KernelError::Io)?;
     let max = state.events_max.load(Ordering::Relaxed);
     let oom = state.events_oom.load(Ordering::Relaxed);
     let oom_kill = state.events_oom_kill.load(Ordering::Relaxed);
-    Ok(format!("max {max}\noom {oom}\noom_kill {oom_kill}\n").into_bytes())
+    let _ = writeln!(out, "max {max}\noom {oom}\noom_kill {oom_kill}");
+    Ok(())
 }
 
 #[cfg(test)]

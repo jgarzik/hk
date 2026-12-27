@@ -1604,12 +1604,6 @@ layout (file splits and moves), C6 redesign.
   `S_IF*` in `fs/`; `CLOCK_*`, wait flags, `FD_CLOEXEC` in `time/`,
   `task/`, `io/pipe.rs`. One typed definition each, in the owning
   subsystem's uapi file; delete the copies and the casts between them.
-- **tree-wide: generated-text files use several buffer types** (C3).
-  `/proc/<pid>` files (`proc/pid.rs` `PidPubOps`, `PidNsOps`),
-  `/proc/net` files (`proc/proc_net.rs` `NetGen`) and cgroup control
-  files (`cgroup/subsys.rs` `ControlFile` `read`) are generators that
-  return a `Vec<u8>` built in a `String` or `Vec`. Give them the
-  `&mut SeqBuf` show shape of `proc_create_single`.
 
 ### C4 consolidation within one subsystem
 

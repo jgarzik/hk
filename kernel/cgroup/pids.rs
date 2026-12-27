@@ -11,13 +11,12 @@
 //! - `pids.events`: Read-only event counter ("max N")
 
 use crate::util::kalloc::try_arc;
-use alloc::format;
-use alloc::string::ToString;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::any::Any;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::fs::seq_file::SeqBuf;
 use crate::task::Pid;
 use crate::util::error::KernelError;
 
@@ -236,18 +235,15 @@ static PIDS_FILES: [ControlFile; 4] = [
 ];
 
 /// Read pids.max
-fn pids_max_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
-    if let Some(state) = css.private_as::<PidsState>() {
-        let max = state.max();
-        let content = if max == PIDS_MAX_UNLIMITED {
-            "max\n".to_string()
-        } else {
-            format!("{}\n", max)
-        };
-        Ok(content.into_bytes())
+fn pids_max_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
+    let state = css.private_as::<PidsState>().ok_or(KernelError::Io)?;
+    let max = state.max();
+    if max == PIDS_MAX_UNLIMITED {
+        let _ = out.write_str("max\n");
     } else {
-        Err(KernelError::Io)
+        let _ = writeln!(out, "{max}");
     }
+    Ok(())
 }
 
 /// One past the largest pids.max (Linux PIDS_MAX: PID_MAX_LIMIT + 1,
@@ -279,28 +275,23 @@ fn pids_max_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelErro
 }
 
 /// Read pids.current
-fn pids_current_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
-    if let Some(state) = css.private_as::<PidsState>() {
-        let content = format!("{}\n", state.current());
-        Ok(content.into_bytes())
-    } else {
-        Err(KernelError::Io)
-    }
+fn pids_current_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
+    let state = css.private_as::<PidsState>().ok_or(KernelError::Io)?;
+    let _ = writeln!(out, "{}", state.current());
+    Ok(())
 }
 
 /// Read pids.events
-fn pids_events_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
-    if let Some(state) = css.private_as::<PidsState>() {
-        let content = format!("max {}\n", state.events_max_count());
-        Ok(content.into_bytes())
-    } else {
-        Err(KernelError::Io)
-    }
+fn pids_events_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
+    let state = css.private_as::<PidsState>().ok_or(KernelError::Io)?;
+    let _ = writeln!(out, "max {}", state.events_max_count());
+    Ok(())
 }
 
 /// Read pids.events.local
-fn pids_events_local_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
+fn pids_events_local_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
     let state = css.private_as::<PidsState>().ok_or(KernelError::Io)?;
     let n = state.events_local_max.load(Ordering::Relaxed);
-    Ok(format!("max {}\n", n).into_bytes())
+    let _ = writeln!(out, "max {n}");
+    Ok(())
 }
