@@ -1096,7 +1096,13 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         if sk_is_tcp(sk) && !cap(crate::task::CAP_NET_ADMIN) {
             return Err(KernelError::NotPermitted);
         }
-        let f = try_arc(crate::net::core::filter::read_fprog(v)?)?;
+        // Match Linux sk_attach_filter: copy_bpf_fprog_from_user runs before
+        // SOCK_FILTER_LOCKED (EPERM), which runs before fprog validation.
+        let (n, ptr) = crate::net::core::filter::read_fprog_hdr(v)?;
+        if sk.filter_locked() {
+            return Err(KernelError::NotPermitted);
+        }
+        let f = try_arc(crate::net::core::filter::load_fprog(n, ptr)?)?;
         sk.set_filter(Some(f))?;
         return Ok(());
     }
@@ -1112,6 +1118,11 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         SO_ATTACH_BPF => {
             if v.len != 4 {
                 return Err(KernelError::InvalidArgument);
+            }
+            // Match Linux sk_attach_bpf -> __get_bpf: check SOCK_FILTER_LOCKED
+            // before bpf_prog_get_type so a bad fd on a locked socket returns EPERM.
+            if sk.filter_locked() {
+                return Err(KernelError::NotPermitted);
             }
             let (prog, prog_type) =
                 crate::bpf::fd::get_bpf_prog_info_from_fd(crate::task::Fd::from_raw(val))?;

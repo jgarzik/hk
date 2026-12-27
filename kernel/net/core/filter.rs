@@ -221,16 +221,21 @@ impl Filter {
 /// sizeof(struct sock_fprog) (64-bit)
 const FPROG_LEN: usize = 16;
 
-/// Parse `struct sock_fprog { u16 len; struct sock_filter *filter; }` from
-/// user space and validate/compile it into a `Filter` (Linux
-/// copy_bpf_fprog_from_user + __get_filter)
-pub fn read_fprog(v: crate::net::socket::OptIn) -> Result<Filter, KernelError> {
+/// Copy `struct sock_fprog { u16 len; struct sock_filter *filter; }` from
+/// user space (Linux `copy_bpf_fprog_from_user`), returning `(len, filter_ptr)`.
+pub fn read_fprog_hdr(v: crate::net::socket::OptIn) -> Result<(usize, u64), KernelError> {
     if v.len != FPROG_LEN {
         return Err(KernelError::InvalidArgument);
     }
     let b = v.bytes(FPROG_LEN)?;
     let n = crate::util::bytes::ne16(&b, 0).ok_or(KernelError::InvalidArgument)? as usize;
     let ptr = crate::util::bytes::ne64(&b, 8).ok_or(KernelError::InvalidArgument)?;
+    Ok((n, ptr))
+}
+
+/// Validate and compile a classic BPF filter from the `(len, filter_ptr)`
+/// copied by [`read_fprog_hdr`] (Linux `__get_filter`).
+pub fn load_fprog(n: usize, ptr: u64) -> Result<Filter, KernelError> {
     if ptr == 0 || n == 0 || n > BPF_MAXINSNS {
         return Err(KernelError::InvalidArgument);
     }
@@ -241,6 +246,14 @@ pub fn read_fprog(v: crate::net::socket::OptIn) -> Result<Filter, KernelError> {
     crate::util::kmem::try_reserve(&mut insns, n)?;
     insns.extend(raw.as_chunks::<8>().0.iter().map(Insn::from_bytes));
     Filter::new(insns)
+}
+
+/// Parse `struct sock_fprog { u16 len; struct sock_filter *filter; }` from
+/// user space and validate/compile it into a `Filter` (Linux
+/// copy_bpf_fprog_from_user + __get_filter)
+pub fn read_fprog(v: crate::net::socket::OptIn) -> Result<Filter, KernelError> {
+    let (n, ptr) = read_fprog_hdr(v)?;
+    load_fprog(n, ptr)
 }
 
 #[cfg(test)]
