@@ -2,7 +2,7 @@
 //! (Linux `io_uring/rw.c`), as [`IoReq`]s dispatched through the static
 //! [`super::opdef::OP_DEFS`] table.
 //!
-//! - `O_DIRECT` I/O on an async-DIO-capable file (`kiocb::can_async_dio`) pins
+//! - `O_DIRECT` I/O on an async-DIO-capable file (`async_io::can_async_dio`) pins
 //!   user pages (or slices a registered buffer) and issues asynchronously via
 //!   `FileOps::dio_submit` on `Arc<IoReq>` (implementing `AsyncIo`).
 //! - Buffered / stream / zero-length I/O tries a nonblocking `RwFlags::NOWAIT`
@@ -22,7 +22,7 @@ use crate::fs::FileRef;
 use crate::fs::file::{File, RwFlags};
 use crate::fs::iov::IoVec;
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::io::kiocb;
+use crate::io::async_io;
 use crate::mm::vma::gup::{PageSeg, PinnedPages, PinnedSlice};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
@@ -96,9 +96,9 @@ fn prep_rw_common(
     kind: Kind,
 ) -> KernelResult<OpData> {
     let file = file.ok_or(KernelError::BadFd)?;
-    kiocb::check_file_mode(file, write)?;
-    let raw_flags = kiocb::check_rw_flags(sqe.op_flags as i32)?;
-    let flags = kiocb::check_iopoll_flags(file, raw_flags, ring.iopoll)?;
+    async_io::check_file_mode(file, write)?;
+    let raw_flags = crate::fs::iov::rwf_check(sqe.op_flags as i32)?;
+    let flags = async_io::check_iopoll_flags(file, raw_flags, ring.iopoll)?;
     if sqe.off != u64::MAX && sqe.off > i64::MAX as u64 {
         return Err(KernelError::InvalidArgument);
     }
@@ -119,8 +119,8 @@ fn prep_rw_common(
             RwMem::User(Vec::new())
         }
         Kind::Buf if select => RwMem::User(Vec::new()),
-        Kind::Vec => RwMem::User(kiocb::import(sqe.addr, u64::from(sqe.len), true)?),
-        Kind::Buf => RwMem::User(kiocb::import(sqe.addr, u64::from(sqe.len), false)?),
+        Kind::Vec => RwMem::User(async_io::import(sqe.addr, u64::from(sqe.len), true)?),
+        Kind::Buf => RwMem::User(async_io::import(sqe.addr, u64::from(sqe.len), false)?),
     };
     Ok(OpData::Rw(RwData {
         write,
@@ -204,7 +204,7 @@ pub fn issue_rw(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>)
     // directly via `Arc<IoReq>: AsyncIo`.
     let try_dio = issue_flags.contains(IssueFlags::NONBLOCK)
         && !issue_flags.contains(IssueFlags::CHAIN)
-        && kiocb::can_async_dio(&file)
+        && async_io::can_async_dio(&file)
         && matches!(&req.data, OpData::Rw(rw) if rw.want_len() > 0);
     if try_dio {
         return issue_async_dio(req, &file);
@@ -259,7 +259,7 @@ fn issue_async_dio(mut req: IoReq, file: &FileRef) -> IssueResult {
             return done(Err(e));
         }
         let dio_mem = match &rw.mem {
-            RwMem::User(segs) => match kiocb::pin(segs, rw.write) {
+            RwMem::User(segs) => match async_io::pin(segs, rw.write) {
                 Ok(pp) => RwMem::DioPinned(pp),
                 Err(e) => return done(Err(e)),
             },
@@ -275,7 +275,7 @@ fn issue_async_dio(mut req: IoReq, file: &FileRef) -> IssueResult {
         rw.mem = dio_mem;
         rw.pos = pos;
         rw.cur_pos = cur_pos;
-        rw.flags = kiocb::resolve_flags(file.iocb_flags(), rw.flags);
+        rw.flags = file.resolve_rw_flags(rw.flags);
     }
 
     let tctx = match req.prepare_dio() {
@@ -391,19 +391,19 @@ mod tests {
 
     #[test]
     fn file_dsync_reaches_the_request() {
-        let f = kiocb::resolve_flags(RwFlags::DIRECT | RwFlags::DSYNC, RwFlags::empty());
+        let f = RwFlags::resolve(RwFlags::DIRECT | RwFlags::DSYNC, RwFlags::empty());
         assert!(f.contains(RwFlags::DSYNC) && f.contains(RwFlags::DIRECT));
-        let f = kiocb::resolve_flags(RwFlags::DIRECT | RwFlags::SYNC, RwFlags::NOWAIT);
+        let f = RwFlags::resolve(RwFlags::DIRECT | RwFlags::SYNC, RwFlags::NOWAIT);
         assert!(f.contains(RwFlags::SYNC) && f.contains(RwFlags::NOWAIT));
     }
 
     #[test]
     fn rwf_append_over_o_append() {
-        let f = kiocb::resolve_flags(RwFlags::DIRECT, RwFlags::APPEND);
+        let f = RwFlags::resolve(RwFlags::DIRECT, RwFlags::APPEND);
         assert!(f.contains(RwFlags::APPEND));
-        let f = kiocb::resolve_flags(RwFlags::APPEND, RwFlags::NOAPPEND);
+        let f = RwFlags::resolve(RwFlags::APPEND, RwFlags::NOAPPEND);
         assert!(!f.contains(RwFlags::APPEND) && !f.contains(RwFlags::NOAPPEND));
-        let f = kiocb::resolve_flags(RwFlags::APPEND, RwFlags::empty());
+        let f = RwFlags::resolve(RwFlags::APPEND, RwFlags::empty());
         assert!(f.contains(RwFlags::APPEND));
     }
 }

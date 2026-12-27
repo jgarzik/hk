@@ -1790,11 +1790,6 @@ layout (file splits and moves), C6 redesign.
   is a vector with linear removal and a quadratic `cancel_tctx_polls`.
   Linux io_flush_timeouts stops at the first unreached entry of a sorted
   list; polls use a cancel hash. Do the same.
-- **io: `io/kiocb.rs` is mostly pass-through wrappers** (C4).
-  `check_rw_flags` and `resolve_flags` forward to `fs::iov` and
-  `RwFlags`; `import_single`, `import_iovec` and `check_fmode` have no
-  outside callers; `io/aio/kiocb.rs` shares the name. Call the fs
-  helpers; rename.
 - **io: wakeup coalescing and per-task ring lists are built per user**
   (C4). aio (`PollIocb::schedule`) and io_uring
   (`PollArm::enqueue_work`) each implement the coalesced wakeup-to-work

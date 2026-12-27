@@ -23,7 +23,7 @@ use super::tctx::{Tctx, tctx};
 use super::{IoRing, Submit};
 use crate::block::dio::AsyncIo;
 use crate::fs::FileRef;
-use crate::io::kiocb;
+use crate::io::async_io;
 use crate::mm::vma::gup::PageSeg;
 use crate::net::syscall::KMsg;
 use crate::task::current::current;
@@ -181,7 +181,7 @@ pub enum IssueResult {
 #[inline]
 pub fn done(res: KernelResult<i32>) -> IssueResult {
     let v = res
-        .map_err(kiocb::restart_to_eintr)
+        .map_err(async_io::restart_to_eintr)
         .unwrap_or_else(KernelError::to_errno_neg);
     IssueResult::Done(v)
 }
@@ -499,7 +499,7 @@ impl IoReq {
             return self
                 .file
                 .as_ref()
-                .is_some_and(|f| !kiocb::is_bounded_file(f));
+                .is_some_and(|f| !async_io::is_bounded_file(f));
         }
         opdef::op_def(self.opcode).is_some_and(|d| d.flags.contains(OpFlags::UNBOUND_WQ))
     }
@@ -763,7 +763,7 @@ unsafe impl AsyncIo for IoReq {
             }
         } else {
             let v = res.map_or_else(
-                |e| kiocb::restart_to_eintr(e).to_errno_neg(),
+                |e| async_io::restart_to_eintr(e).to_errno_neg(),
                 super::ops::cqe_count,
             );
             self.res.store(v, Ordering::Relaxed);
